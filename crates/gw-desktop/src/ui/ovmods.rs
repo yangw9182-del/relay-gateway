@@ -52,12 +52,19 @@ fn head_pill(p: &Painter, col: &Colors, right: f32, y: f32, label: &str, fg: Col
 
 #[allow(clippy::too_many_arguments)]
 fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: usize) -> Option<usize> {
+    // v0.2.428：时间窗口改为带轨道的分段控件（参照 shadcn SegmentedControl / egui_sauge）——
+    // 轨道内嵌细边与浅投影，选中项为强调色晕染滑块 + 顶部高光。
+    let dark = col.dark;
     let n = labels.len().max(1) as f32;
-    let cw = (rect.width() / n).floor();
-    let f = pt::ui_font(11.0);
+    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
+    pt::shadow(ui.painter(), rect, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
+    pt::boxed(ui.painter(), rect, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+    let inset = 3.0;
+    let inner = rect.shrink(inset);
+    let cw = (inner.width() / n).floor();
     let mut hit = None;
     for (i, l) in labels.iter().enumerate() {
-        let r = Rect::from_min_size(Pos2::new(rect.min.x + i as f32 * cw, rect.min.y), Vec2::new(cw, rect.height()));
+        let r = Rect::from_min_size(Pos2::new(inner.min.x + i as f32 * cw, inner.min.y), Vec2::new(cw, inner.height()));
         let resp = ui.interact(r, egui::Id::new(("ovseg", rect.min.x as i32, rect.min.y as i32, i, active)), Sense::click())
             .on_hover_text(format!("切换到「{}」时间窗口{}", l, if i == active { "（当前）" } else { "" }));
         if resp.hovered() {
@@ -65,18 +72,20 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         }
         let on = i == active;
         let hov = resp.hovered();
+        let p = ui.painter();
         if on {
-            pt::shadow(ui.painter(), r.shrink(2.0), 7, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 28));
-            pt::boxed(ui.painter(), r.shrink(2.0), 7, col.surface, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
+            pt::shadow(p, r, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
+            pt::boxed(p, r, 8, thumb, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+            p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
         } else if hov {
-            pt::boxed(ui.painter(), r.shrink(2.0), 7, col.soft(if col.dark { 26 } else { 16 }), Stroke::new(1.0, pt::a(col.border, 0.75)));
+            pt::boxed(p, r, 8, pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 }), Stroke::new(1.0, pt::a(col.accent, 0.25)));
         }
-        p_text(ui.painter(), l, r.center(), 11.0, on || hov, if on { col.accent } else if hov { col.ink } else { col.muted });
+        p_text(p, l, r.center(), 11.0, on, if on { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             hit = Some(i);
         }
     }
-    let _ = f;
     hit
 }
 
@@ -519,27 +528,42 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let total = sum_ok + sum_fail;
     let has_data = !buckets.is_empty() && total > 0.0;
     // 标题已由通用卡片头绘制；内容区顶部只放模式切换与时间窗口
-    let head_h = 30.0;
-    // 视图模式图例（可点）
+    // v0.2.428：头部重做 —— 左侧时间窗口为 30 高带轨道分段控件；右侧五种视图模式合并为同风格分段轨道。
+    let head_h = 36.0;
     let modes: [(&str, &str); 5] = [("line", "折线"), ("column", "柱状"), ("bar", "条形"), ("donut", "环形"), ("detail", "明细")];
-    let mut mx = r.max.x;
-    for (mid, label) in modes.iter().rev() {
+    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
+    let m_inset = 3.0;
+    let m_gap = 2.0;
+    let mf = pt::ui_font(11.0);
+    let mut m_total = m_inset * 2.0 + m_gap * (modes.len() as f32 - 1.0);
+    for (_, label) in modes.iter() {
+        m_total += pt::tw(p, label, &mf) + 16.0;
+    }
+    let mtrack = Rect::from_min_size(Pos2::new(r.max.x - m_total, r.min.y), Vec2::new(m_total, 30.0));
+    pt::shadow(p, mtrack, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
+    pt::boxed(p, mtrack, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+    let mut mx = mtrack.min.x + m_inset;
+    for (mid, label) in modes.iter() {
         let active = mode == *mid;
-        let f = pt::ui_font(11.0);
-        let w = pt::tw(p, label, &f) + 14.0;
-        let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 20.0));
-        mx -= w + 2.0;
+        let w = pt::tw(p, label, &mf) + 16.0;
+        let mr = Rect::from_min_size(Pos2::new(mx, mtrack.min.y + m_inset), Vec2::new(w, mtrack.height() - m_inset * 2.0));
+        mx += w + m_gap;
         let resp = ui.interact(mr, egui::Id::new(("ovm", key, "tmode", mid)), Sense::click())
             .on_hover_text(format!("切换到「{}」视图{}", label, if active { "（当前）" } else { "" }));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        let hov = resp.hovered();
+        let pa = ui.painter();
         if active {
-            pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
-        } else if resp.hovered() {
-            pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
+            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
+            pt::shadow(pa, mr, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
+            pt::boxed(pa, mr, 8, thumb, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+            pa.hline(egui::Rangef::new(mr.min.x + 5.0, mr.max.x - 5.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+        } else if hov {
+            pt::boxed(pa, mr, 8, pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 }), Stroke::new(1.0, pt::a(col.accent, 0.25)));
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { col.accent } else { col.muted });
+        p.text(mr.center(), Align2::CENTER_CENTER, *label, mf.clone(), if active { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -547,8 +571,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             }
         }
     }
-    // 时间窗口
-    let segr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 2.0), Vec2::new(150.0, 22.0));
+    // 时间窗口（带轨道分段控件）
+    let segr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y), Vec2::new(168.0, 30.0));
     let labels = ["15 分钟", "30 分钟", "60 分钟"];
     let active = match app.series_min { 15 => 0, 60 => 2, _ => 1 };
     if let Some(i) = seg(ui, col, segr, &labels, active) {
