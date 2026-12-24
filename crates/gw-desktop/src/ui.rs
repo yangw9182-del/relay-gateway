@@ -3597,9 +3597,12 @@ impl NativeApp {
                         let gname = jstr(a, "group_name").to_string();
                         ui.label(RichText::new(trunc(&gname, 22)).size(12.2).strong().color(col.ink)).on_hover_text(&gname);
                         ui.label(RichText::new(trunc(&name, 24)).size(12.2).strong().color(col.ink)).on_hover_text(&name);
-                        ui.label(RichText::new(if jstr(a, "tier").is_empty() { "-" } else { jstr(a, "tier") }).size(12.0).color(col.muted));
+                        let a_tier = jstr(a, "tier");
+                        ui.label(RichText::new(if a_tier.is_empty() { "-" } else { a_tier }).size(12.0).color(col.muted))
+                            .on_hover_text(if a_tier.is_empty() { "未设置站点分级".to_string() } else { format!("站点分级：{}", a_tier) });
                         let a_models = jint(a, "models_count");
-                        ui.label(RichText::new(group_num(a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(group_num(a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace())
+                            .on_hover_text(format!("账号可用模型数：{} 个", group_num(a_models)));
                         let a_ok = jint(a, "ok");
                         let a_fail = jint(a, "fail");
                         let h = jf(a, "health");
@@ -3612,14 +3615,27 @@ impl NativeApp {
                         } else {
                             col.bad()
                         };
-                        ui.label(RichText::new(format!("{:.2}", h)).size(12.0).color(h_col).monospace());
+                        ui.label(RichText::new(format!("{:.2}", h)).size(12.0).color(h_col).monospace())
+                            .on_hover_text(format!("健康度 {:.2}（成功 {} · 失败 {}）；≥0.60 良好，≥0.30 一般，其余较差", h, group_num(a_ok), group_num(a_fail)));
                         let a_sf_col = if a_fail == 0 && a_ok > 0 { col.ok() } else if a_ok == 0 && a_fail > 0 { col.bad() } else { col.muted };
-                        ui.label(RichText::new(format!("{} / {}", group_num(a_ok), group_num(a_fail))).size(12.0).color(a_sf_col).monospace());
+                        ui.label(RichText::new(format!("{} / {}", group_num(a_ok), group_num(a_fail))).size(12.0).color(a_sf_col).monospace())
+                            .on_hover_text(format!("成功 {} 次 · 失败 {} 次", group_num(a_ok), group_num(a_fail)));
                         let a_ms = jint(a, "last_ms");
                         let a_ms_col = if a_ms <= 0 { col.muted } else if a_ms <= 1500 { col.ok() } else if a_ms <= 6000 { col.ink } else { col.warn() };
-                        ui.label(RichText::new(if a_ms > 0 { format!("{} ms", group_num(a_ms)) } else { "-".into() }).size(12.0).color(a_ms_col).monospace());
-                        ui.label(RichText::new(if jbool(a, "direct") { "直连".into() } else if jstr(a, "bound_proxy").is_empty() { "-".into() } else { trunc(jstr(a, "bound_proxy"), 18) }).size(11.5).color(col.muted).monospace());
-                        if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
+                        ui.label(RichText::new(if a_ms > 0 { format!("{} ms", group_num(a_ms)) } else { "-".into() }).size(12.0).color(a_ms_col).monospace())
+                            .on_hover_text(if a_ms > 0 { format!("最近一次调用耗时：{} ms", group_num(a_ms)) } else { "暂无最近调用耗时记录".to_string() });
+                        let a_proxy = if jbool(a, "direct") {
+                            "直连（未走代理出口）".to_string()
+                        } else if jstr(a, "bound_proxy").is_empty() {
+                            "未绑定代理出口".to_string()
+                        } else {
+                            format!("绑定代理出口：{}", jstr(a, "bound_proxy"))
+                        };
+                        ui.label(RichText::new(if jbool(a, "direct") { "直连".into() } else if jstr(a, "bound_proxy").is_empty() { "-".into() } else { trunc(jstr(a, "bound_proxy"), 18) }).size(11.5).color(col.muted).monospace())
+                            .on_hover_text(a_proxy);
+                        let b_toggle = btn_small(ui, col, if on { "停用" } else { "启用" })
+                            .on_hover_text(if on { "停用该账号：暂停调度此账号（不会删除）" } else { "启用该账号：恢复参与调度" });
+                        if b_toggle.clicked() {
                             ops.push((
                                 format!("/api/groups/{}/account", enc(&gid)),
                                 Some(json!({"name": name, "enabled": !on})),
@@ -3677,10 +3693,10 @@ impl NativeApp {
                     .color(col.muted),
             );
             ui.add_space(2.0);
-            if btn_small(ui, col, "刷新状态").clicked() {
+            if btn_small(ui, col, "刷新状态").on_hover_text("刷新反代状态：重新获取凭证、登录流程与反代池列表").clicked() {
                 refresh_view = true;
             }
-            if btn_small(ui, col, "打开 Web 面板").clicked() {
+            if btn_small(ui, col, "打开 Web 面板").on_hover_text("在系统浏览器中打开网关 Web 面板（登录反代页面）").clicked() {
                 open_panel = true;
             }
         });
@@ -3705,7 +3721,7 @@ impl NativeApp {
                         _ => pill(ui, col, "失败", col.bad()),
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn_ghost(ui, col, "取消").clicked() {
+                        if btn_ghost(ui, col, "取消").on_hover_text("取消当前登录流程：关闭浏览器授权 / 设备码等待").clicked() {
                             cancel_flow = true;
                         }
                     });
@@ -3755,10 +3771,10 @@ impl NativeApp {
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.accent));
                                 });
-                            if btn_small(ui, col, "复制授权码").clicked() {
+                            if btn_small(ui, col, "复制授权码").on_hover_text("复制一次性授权码到剪贴板").clicked() {
                                 copy_code = true;
                             }
-                            if !fl.verification_uri.is_empty() && btn_small(ui, col, "打开验证页").clicked() {
+                            if !fl.verification_uri.is_empty() && btn_small(ui, col, "打开验证页").on_hover_text("在系统浏览器中打开设备验证页，输入授权码完成登录").clicked() {
                                 let _ = crate::open_external(&fl.verification_uri);
                             }
                         });
@@ -3767,7 +3783,7 @@ impl NativeApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("授权地址：{}", trunc(&fl.auth_url, 96))).size(11.4).color(col.muted));
-                            if btn_small(ui, col, "重新打开浏览器").clicked() {
+                            if btn_small(ui, col, "重新打开浏览器").on_hover_text("重新在系统浏览器中打开 OAuth 授权地址").clicked() {
                                 reopen = true;
                             }
                         });
@@ -4472,9 +4488,14 @@ impl NativeApp {
                         } else {
                             ("0.00".to_string(), col.muted)
                         };
-                        ui.label(RichText::new(inc_txt).size(12.0).strong().color(inc_col).monospace());
-                        ui.label(RichText::new(format!("{:.2}", jf(r, "balance"))).size(12.0).color(col.ink).monospace());
-                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted).monospace());
+                        ui.label(RichText::new(inc_txt.clone()).size(12.0).strong().color(inc_col).monospace())
+                            .on_hover_text(format!("本次签到入账：{}", inc_txt));
+                        let rbal = jf(r, "balance");
+                        ui.label(RichText::new(format!("{:.2}", rbal)).size(12.0).color(col.ink).monospace())
+                            .on_hover_text(format!("签到后余额：{:.2}", rbal));
+                        let rts = jint(r, "ts");
+                        ui.label(RichText::new(ago(rts)).size(11.8).color(col.muted).monospace())
+                            .on_hover_text(format!("相对时间：{} · 点击「签到中心」可查看完整流水", ago(rts)));
                         row_end(ui);
                     }
                 });
@@ -4512,12 +4533,19 @@ impl NativeApp {
             let cap_n = jint(&data, "config").max(0);
             ui.add_space(2.0);
             pill(ui, col, &format!("已存 {} 条", group_num(stored_n)), if enabled { col.info() } else { col.warn() });
-            ui.label(RichText::new(format!("上限 {}", group_num(cap_n))).size(11.6).color(col.muted));
-            if !enabled && btn_primary(ui, col, "开启历史记录").clicked() {
-                ops.push(("/api/calls/history/config".into(), Some(json!({"enabled": true, "max_rows": 50000})), "已开启调用历史".into()));
+            ui.label(RichText::new(format!("上限 {}", group_num(cap_n))).size(11.6).color(col.muted))
+                .on_hover_text(format!("调用历史最多保存 {} 条，超出后按时间滚动清理", group_num(cap_n)));
+            if !enabled {
+                let b_open = btn_primary(ui, col, "开启历史记录").on_hover_text("开启调用历史记录：把后续调用写入历史（上限 50,000 条）");
+                if b_open.clicked() {
+                    ops.push(("/api/calls/history/config".into(), Some(json!({"enabled": true, "max_rows": 50000})), "已开启调用历史".into()));
+                }
             }
-            if enabled && btn_danger(ui, col, "清空历史").clicked() {
-                self.api.delete("/api/calls/history", Some("已清空调用历史".into()), vec!["stats", "series", "view"]);
+            if enabled {
+                let b_clear = btn_danger(ui, col, "清空历史").on_hover_text("清空全部已保存的调用历史记录（不可恢复）");
+                if b_clear.clicked() {
+                    self.api.delete("/api/calls/history", Some("已清空调用历史".into()), vec!["stats", "series", "view"]);
+                }
             }
         });
         ui.add_space(8.0);
@@ -4635,18 +4663,26 @@ impl NativeApp {
                     for s in rows {
                         ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).strong().color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
                         pill(ui, col, &jstr(s, "type"), col.info());
-                        ui.label(RichText::new(group_num(jint(s, "accounts"))).size(12.0).strong().color(col.ink).monospace());
+                        let s_acc = jint(s, "accounts");
+                        ui.label(RichText::new(group_num(s_acc)).size(12.0).strong().color(col.ink).monospace())
+                            .on_hover_text(format!("站点内账号数：{} 个", group_num(s_acc)));
                         let inc = jf(s, "today_in");
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
-                        ui.label(RichText::new(format!("{:+.2}", inc)).size(12.0).strong().color(inc_col).monospace());
-                        ui.label(RichText::new(format!("{:.2}", jf(s, "balance"))).size(12.0).color(col.ink).monospace());
+                        ui.label(RichText::new(format!("{:+.2}", inc)).size(12.0).strong().color(inc_col).monospace())
+                            .on_hover_text(format!("今日入账：{:+.2}", inc));
+                        let bal = jf(s, "balance");
+                        ui.label(RichText::new(format!("{:.2}", bal)).size(12.0).color(col.ink).monospace())
+                            .on_hover_text(format!("当前余额：{:.2}", bal));
                         let tok = jf(s, "est_tokens") as i64;
-                        ui.label(RichText::new(group_num(tok)).size(12.0).color(if tok > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(group_num(tok)).size(12.0).color(if tok > 0 { col.ink } else { col.muted }).monospace())
+                            .on_hover_text(format!("估算可消耗 Token：{}", group_num(tok)));
                         let lr = jstr(s, "last_run");
                         if lr.is_empty() {
-                            ui.label(RichText::new("从未").size(11.5).color(col.muted).monospace());
+                            ui.label(RichText::new("从未").size(11.5).color(col.muted).monospace())
+                                .on_hover_text("该站点尚未记录签到运行时间");
                         } else {
-                            ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(col.muted).monospace());
+                            ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(col.muted).monospace())
+                                .on_hover_text(format!("最近运行：{}", lr));
                         }
                         if jbool(s, "done_today") {
                             pill(ui, col, "已签", col.ok());

@@ -62037,6 +62037,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen44.png`（`shot.py 4268 screen44.png`，1891×1010），窗口已收回托盘。
 - 本版内容：代理出口池数值列打磨 —— 国家/地区分布数量与占比等宽、条形轨道强调混合底、出口样本地区/国家等宽与延迟三档语义色。
 
+## 4.500 v0.2.397：签到中心站点表数值列打磨 — 等宽数字与入账三态着色（视觉重做第三十四批）
+
+### 4.500.1 背景
+
+- 签到中心站点表（`tbl_sites`）数值列进入全站「等宽数字」统一后仍为比例字体：账号数、今日入账、余额、估算 Token 与最近运行时间混排时列宽跳动；今日入账只区分正数与其它，负值（扣减）与零值同色，语义不够精确。
+
+### 4.500.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_checkin` 站点表：
+  - 「账号」列改为加粗等宽墨色；「余额」列改等宽墨色；「最近运行」列改 11.5pt 等宽弱化色。
+  - 「今日入账」列改加粗等宽三态着色：正数成功色、负数危险色、零值弱化色。
+  - 「估算Token」列改等宽，数值 > 0 用墨色、为 0 用弱化色。
+
+### 4.500.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.500.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
