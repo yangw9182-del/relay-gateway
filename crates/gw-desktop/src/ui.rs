@@ -5482,30 +5482,79 @@ impl NativeApp {
                     row_end(ui);
                     for r in rows {
                         let ok = jbool(r, "ok");
-                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted).monospace());
+                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
+                            .on_hover_text(format!("相对时间：{}", ago(jint(r, "ts"))));
                         let h_model = jstr(r, "model");
                         let h_acc = jstr(r, "account");
-                        ui.label(RichText::new(trunc(h_model, 30)).size(12.0).strong().color(col.ink).monospace()).on_hover_text(h_model);
-                        ui.label(RichText::new(trunc(h_acc, 18)).size(12.0).color(col.muted).monospace()).on_hover_text(h_acc);
+                        // v0.2.454：模型名改等宽芯片（与监控流水 / 可用模型一致）。
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                            })
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(trunc(h_model, 30)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(h_model);
+                            });
+                        ui.label(RichText::new(trunc(h_acc, 18)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(h_acc);
                         let ms = jint(r, "ms");
                         let ms_col = if ms <= 1500 {
                             col.ok()
                         } else if ms <= 6000 {
-                            col.ink
+                            col.info()
                         } else {
                             col.warn()
                         };
-                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace())
-                            .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 墨色 · 其余警示色）", group_num(ms)));
-                        ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(11.8).color(col.muted).monospace())
-                            .on_hover_text(format!("Token：输入 {} · 输出 {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens"))));
+                        // v0.2.454：耗时改语义色芯片。
+                        egui::Frame::new()
+                            .fill(pt::a(ms_col, if col.dark { 0.12 } else { 0.07 }))
+                            .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("{} ms", group_num(ms))).size(10.8).strong().color(ms_col).monospace())
+                                    .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 蓝色 · 其余警示色）", group_num(ms)));
+                            });
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
+                                    .on_hover_text(format!("Token：输入 {} · 输出 {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens"))));
+                            });
                         let cost = jf(r, "cost_usd");
-                        ui.label(RichText::new(format!("{:.4}", cost)).size(11.8).color(if cost > 0.0 { col.ink } else { col.muted }).monospace())
-                            .on_hover_text(if cost > 0.0 { format!("本次调用费用：${:.4}（美元）", cost) } else { "本次调用费用：$0.0000（未计费或免费模型）".to_string() });
+                        // v0.2.454：费用改芯片（有费用→信息蓝淡底，零费用→淡灰描边占位）。
+                        egui::Frame::new()
+                            .fill(if cost > 0.0 { pt::a(col.info(), if col.dark { 0.12 } else { 0.07 }) } else { pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }) })
+                            .stroke(Stroke::new(1.0, if cost > 0.0 { pt::a(col.info(), if col.dark { 0.30 } else { 0.20 }) } else { pt::a(col.border, 0.72) }))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("{:.4}", cost)).size(10.8).strong().color(if cost > 0.0 { col.info() } else { pt::a(col.muted, 0.85) }).monospace())
+                                    .on_hover_text(if cost > 0.0 { format!("本次调用费用：${:.4}（美元）", cost) } else { "本次调用费用：$0.0000（未计费或免费模型）".to_string() });
+                            });
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         let note = jstr(r, "note");
-                        let note_col = if !ok && !note.is_empty() { col.bad() } else { col.muted };
-                        ui.label(RichText::new(trunc(note, 24)).size(11.5).color(note_col)).on_hover_text(note);
+                        if !ok && !note.is_empty() {
+                            // v0.2.454：失败备注改危险色淡底芯片（截断 + 悬停全文）。
+                            egui::Frame::new()
+                                .fill(pt::a(col.bad(), if col.dark { 0.11 } else { 0.065 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.bad(), if col.dark { 0.28 } else { 0.18 })))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(trunc(note, 24)).size(10.8).color(pt::a(col.bad(), 0.95))).on_hover_text(note);
+                                });
+                        } else {
+                            ui.label(RichText::new(trunc(note, 24)).size(11.5).color(pt::a(col.muted, 0.85))).on_hover_text(note);
+                        }
                         row_end(ui);
                     }
                 });
