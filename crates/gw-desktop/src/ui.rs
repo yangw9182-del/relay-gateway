@@ -6125,35 +6125,60 @@ impl NativeApp {
             ui.add_space(6.0);
         }
         ui.horizontal(|ui| {
-            if chip(ui, col, tab == 0, &format!("已安装（{}）", jarr(&data, "installed").len())) {
+            if chip(ui, col, tab == 0, &format!("已安装（{}）", group_num(jarr(&data, "installed").len() as i64))) {
                 tab = 0;
             }
-            if chip(ui, col, tab == 1, &format!("插件市场（{}）", jarr(&data, "plugins").len())) {
+            if chip(ui, col, tab == 1, &format!("插件市场（{}）", group_num(jarr(&data, "plugins").len() as i64))) {
                 tab = 1;
             }
             search_box(ui, col, "搜索插件…", &mut q, &mut q_changed);
             pill(ui, col, if jbool(&status, "enabled") { "运行时已启用" } else { "运行时未启用" }, if jbool(&status, "enabled") { col.ok() } else { col.warn() });
             // v0.2.421：运行时/worker 弱化文字改为信息色等宽徽章
             ui.add_space(2.0);
-            let rt_tone = col.info();
-            egui::Frame::new()
-                .fill(pt::a(rt_tone, if col.dark { 0.16 } else { 0.10 }))
-                .stroke(Stroke::new(1.0, pt::a(rt_tone, 0.32)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(6, 2))
+            let rt_tone = if jbool(&status, "worker_alive") { col.ok() } else { col.warn() };
+            // v0.2.456：运行时 / worker 徽章重做——光晕圆点 + 语义淡底 + 细描边 + 微投影 + 顶部高光。
+            let rt_frame = egui::Frame::new()
+                .fill(pt::a(rt_tone, if col.dark { 0.14 } else { 0.09 }))
+                .stroke(Stroke::new(
+                    1.0,
+                    pt::mix(pt::a(rt_tone, if col.dark { 0.42 } else { 0.32 }), col.border, if col.dark { 0.18 } else { 0.30 }),
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(8, 3))
+                .shadow(egui::Shadow {
+                    offset: [0, 1],
+                    blur: 3,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 40 } else { 12 }),
+                })
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · worker {}",
-                            if jstr(&status, "runtime").is_empty() { "-" } else { jstr(&status, "runtime") },
-                            if jbool(&status, "worker_alive") { "存活" } else { "未启动" }
-                        ))
-                        .size(10.6)
-                        .strong()
-                        .monospace()
-                        .color(if col.dark { rt_tone } else { pt::mix(rt_tone, col.ink, 0.30) }),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
+                        let dc = dot.center();
+                        let dp = ui.painter();
+                        dp.circle_filled(dc, 3.5, pt::a(rt_tone, if col.dark { 0.22 } else { 0.16 }));
+                        dp.circle_filled(dc, 2.0, rt_tone);
+                        dp.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.65, Color32::from_white_alpha(if col.dark { 100 } else { 170 }));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · worker {}",
+                                if jstr(&status, "runtime").is_empty() { "-" } else { jstr(&status, "runtime") },
+                                if jbool(&status, "worker_alive") { "存活" } else { "未启动" }
+                            ))
+                            .size(10.6)
+                            .strong()
+                            .monospace()
+                            .color(if col.dark { rt_tone } else { pt::mix(rt_tone, col.ink, 0.30) }),
+                        );
+                    });
                 });
+            let rtf = rt_frame.response.rect;
+            ui.painter().hline(
+                egui::Rangef::new(rtf.min.x + 6.0, rtf.max.x - 6.0),
+                rtf.min.y + 1.0,
+                Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 72 })),
+            );
         });
         ui.add_space(8.0);
         if q_changed {
@@ -6327,13 +6352,26 @@ impl NativeApp {
                                         }
                                     });
                                 });
-                                if kind == "provider" {
-                                    let hint = "provider 插件选项随插件加载：例如 zcode 的 free_first 控制是否优先使用免费额度（true = 优先免费额度）";
-                                    ui.label(RichText::new(hint).size(11.2).color(col.muted)).on_hover_text(hint);
+                                // v0.2.456：选项提示升级为信息色提示面板。
+                                let hint = if kind == "provider" {
+                                    "provider 插件选项随插件加载：例如 zcode 的 free_first 控制是否优先使用免费额度（true = 优先免费额度）"
                                 } else {
-                                    let hint = "对应 magpie 中间件的 ctx.options，例如 model-map 的 {\"mapping\": {...}}";
-                                    ui.label(RichText::new(hint).size(11.2).color(col.muted)).on_hover_text(hint);
-                                }
+                                    "对应 magpie 中间件的 ctx.options，例如 model-map 的 {\"mapping\": {...}}"
+                                };
+                                egui::Frame::new()
+                                    .fill(pt::a(col.info(), if col.dark { 0.10 } else { 0.065 }))
+                                    .stroke(Stroke::new(1.0, pt::a(col.info(), if col.dark { 0.26 } else { 0.20 })))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(9, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (ir, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+                                            ui.painter().rect_filled(ir, CornerRadius::same(2), pt::a(col.info(), 0.80));
+                                            ui.label(RichText::new(hint).size(11.2).color(pt::mix(col.muted, col.info(), 0.20))).on_hover_text(hint);
+                                        });
+                                    });
                                 // zcode：给 free_first 一个显式开关，避免手写 JSON
                                 if pkg.contains("zcode") {
                                     let parsed: Value = serde_json::from_str(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }).unwrap_or_else(|_| json!({}));
@@ -6387,7 +6425,14 @@ impl NativeApp {
                                     if defs.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
                                         let dtxt = format!("默认选项 {}", defs);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(RichText::new(trunc(&dtxt, 46)).size(10.8).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(&dtxt);
+                                            egui::Frame::new()
+                                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(RichText::new(trunc(&dtxt, 46)).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(&dtxt);
+                                                });
                                         });
                                     }
                                 });
@@ -6525,12 +6570,59 @@ impl NativeApp {
                     ui.add_space(8.0);
                 }
                 if shown < list.len() {
+                    // v0.2.456：加载更多升级为进度面板——左侧按钮、右侧已显示计数与细进度轨（强调色渐变 + 末端光点）。
                     let more_label = format!("显示更多（还有 {} 个）", group_num((list.len() - shown) as i64));
-                    ui.horizontal(|ui| {
-                        if btn_soft(ui, col, &more_label).on_hover_text("再加载 80 个市场插件").clicked() {
-                            show_more = true;
-                        }
-                    });
+                    let total_n = list.len();
+                    let frac = if total_n > 0 { (shown as f32 / total_n as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    let more_frame = egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.018 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(11, 7))
+                        .shadow(egui::Shadow {
+                            offset: [0, 1],
+                            blur: 4,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if btn_soft(ui, col, &more_label).on_hover_text("再加载 80 个市场插件").clicked() {
+                                    show_more = true;
+                                }
+                                let dk = col.dark;
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let cnt = format!("已显示 {} / {}", group_num(shown as i64), group_num(total_n as i64));
+                                    ui.label(RichText::new(&cnt).size(10.8).color(pt::a(col.muted, 0.92)).monospace());
+                                    let (tr, _) = ui.allocate_exact_size(Vec2::new(150.0, 12.0), Sense::hover());
+                                    let tp = ui.painter();
+                                    let track = Rect::from_min_size(Pos2::new(tr.min.x, tr.center().y - 2.0), Vec2::new(tr.width(), 4.0));
+                                    tp.rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if dk { 0.12 } else { 0.07 }));
+                                    tp.rect_stroke(
+                                        track,
+                                        CornerRadius::same(2),
+                                        Stroke::new(1.0, pt::a(col.border, 0.55)),
+                                        StrokeKind::Inside,
+                                    );
+                                    let fw = (track.width() * frac).max(3.0);
+                                    let fill = Rect::from_min_size(track.min, Vec2::new(fw, 4.0));
+                                    tp.rect_filled(fill, CornerRadius::same(2), pt::a(col.accent, 0.92));
+                                    let ex = fill.max.x;
+                                    tp.circle_filled(Pos2::new(ex, track.center().y), 4.2, pt::a(col.accent, if dk { 0.28 } else { 0.20 }));
+                                    tp.circle_filled(Pos2::new(ex, track.center().y), 2.2, pt::a(col.accent, 0.96));
+                                    tp.circle_filled(Pos2::new(ex - 0.6, track.center().y - 0.6), 0.8, Color32::from_white_alpha(if dk { 160 } else { 210 }));
+                                });
+                            });
+                        });
+                    let mf = more_frame.response.rect;
+                    ui.painter().hline(
+                        egui::Rangef::new(mf.min.x + 12.0, mf.max.x - 12.0),
+                        mf.min.y + 1.0,
+                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                    );
                 }
             }
         });
