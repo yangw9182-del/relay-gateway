@@ -1701,17 +1701,31 @@ impl NativeApp {
         } else {
             col.surface
         };
+        // v0.2.471：接口地址胶囊加双层投影（悬停叠加强调色光晕）+ 顶部白高光 + 混合同色描边。
+        if pill_hov {
+            pt::shadow(&p, pill, 11, [0, 2], 9, pt::a(col.accent, if dark { 0.30 } else { 0.18 }));
+        }
+        pt::shadow(&p, pill, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 42 } else { 13 }));
         let pill_bd = if pill_hov { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.85) };
         pt::boxed(&p, pill, 11, pill_fill, Stroke::new(1.0, pill_bd));
+        p.hline(egui::Rangef::new(pill.min.x + 7.0, pill.max.x - 7.0), pill.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 78 })));
         if pill_hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let dot_c = Pos2::new(pill.min.x + 13.0, cy);
-        p.circle_filled(dot_c, 5.5, pt::a(Tone::Green.c500(), 0.18));
+        let dot_c = Pos2::new(pill.min.x + 14.0, cy);
+        // 三层光晕点：外晕 + 细环 + 核心 + 左上白高光
+        p.circle_filled(dot_c, 6.4, pt::a(Tone::Green.c500(), if dark { 0.22 } else { 0.16 }));
+        p.circle_stroke(dot_c, 4.4, Stroke::new(1.0, pt::a(Tone::Green.c500(), 0.42)));
         p.circle_filled(dot_c, 3.0, Tone::Green.c500());
-        pt::tmono_l(&p, &self.listen, dot_c.x + 9.0, cy, 11.0, col.ink);
+        p.circle_filled(Pos2::new(dot_c.x - 0.8, dot_c.y - 0.8), 0.95, Color32::from_white_alpha(if dark { 120 } else { 180 }));
+        pt::tmono_l(&p, &self.listen, dot_c.x + 10.0, cy, 11.0, col.ink);
         let copy_x = pill.max.x - 16.0;
-        pt::icon(&p, Rect::from_center_size(Pos2::new(copy_x, cy), Vec2::splat(12.0)), Icon::Copy, if pill_hov { col.ink } else { col.muted }, 1.2);
+        if pill_hov {
+            let cbadge = Rect::from_center_size(Pos2::new(copy_x, cy), Vec2::splat(18.0));
+            p.rect_filled(cbadge, CornerRadius::same(6), pt::a(col.accent, if dark { 0.22 } else { 0.13 }));
+            p.rect_stroke(cbadge, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.accent, 0.44)), StrokeKind::Inside);
+        }
+        pt::icon(&p, Rect::from_center_size(Pos2::new(copy_x, cy), Vec2::splat(12.0)), Icon::Copy, if pill_hov { col.accent } else { col.muted }, if pill_hov { 1.35 } else { 1.2 });
         if r.clicked() {
             ui.ctx().copy_text(ep.clone());
             toast = Some(format!("已复制接口地址 {ep}"));
@@ -1788,12 +1802,23 @@ impl NativeApp {
                 if hov {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
+                // v0.2.471：工具按钮悬停加微投影 + 顶部高光；激活态加光晕投影 + 外圈光环 + 三层光晕圆点。
                 if $on {
-                    p.rect_filled(r, CornerRadius::same(8), col.accent_soft(if dark { 42 } else { 28 }));
-                    p.rect(r, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.42)), StrokeKind::Inside);
-                    p.circle_filled(Pos2::new(r.max.x - 6.0, r.min.y + 6.0), 2.0, col.accent);
+                    pt::shadow(&p, r, 8, [0, 2], 8, pt::a(col.accent, if dark { 0.32 } else { 0.20 }));
+                    pt::shadow(&p, r, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 42 } else { 14 }));
+                    p.rect_filled(r, CornerRadius::same(8), col.accent_soft(if dark { 44 } else { 30 }));
+                    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.56 } else { 0.44 })), StrokeKind::Inside);
+                    p.rect_stroke(r.expand(1.5), CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, if dark { 0.24 } else { 0.16 })), StrokeKind::Inside);
+                    p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 30 } else { 92 })));
+                    let dc = Pos2::new(r.max.x - 6.0, r.min.y + 6.0);
+                    p.circle_filled(dc, 4.4, pt::a(col.accent, if dark { 0.26 } else { 0.18 }));
+                    p.circle_filled(dc, 2.2, col.accent);
+                    p.circle_filled(Pos2::new(dc.x - 0.6, dc.y - 0.6), 0.7, Color32::from_white_alpha(if dark { 150 } else { 200 }));
                 } else if hov {
-                    p.rect_filled(r, CornerRadius::same(8), col.soft(if dark { 22 } else { 16 }));
+                    pt::shadow(&p, r, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+                    p.rect_filled(r, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.10 } else { 0.06 }));
+                    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, 0.26)), StrokeKind::Inside);
+                    p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 66 })));
                 }
                 let ic = if $on { col.accent } else if hov { col.ink } else { col.muted };
                 pt::icon(&p, Rect::from_center_size(r.center(), Vec2::splat(15.0)), $ic, ic, 1.5);
@@ -1829,9 +1854,18 @@ impl NativeApp {
         } else {
             col.surface
         };
+        // v0.2.471：主题按钮加双层投影（悬停叠强调光晕）+ 顶部白高光 + 左侧调色板徽章底盘。
+        if hov {
+            pt::shadow(&p, tr, 11, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.17 }));
+        }
+        pt::shadow(&p, tr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
         let tr_bd = if hov { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.85) };
         pt::boxed(&p, tr, 11, tr_fill, Stroke::new(1.0, tr_bd));
-        pt::icon(&p, Rect::from_center_size(Pos2::new(tr.min.x + 15.5, cy), Vec2::splat(15.0)), Icon::Palette, if hov { col.accent } else { col.muted }, 1.5);
+        p.hline(egui::Rangef::new(tr.min.x + 7.0, tr.max.x - 7.0), tr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 78 })));
+        let tbadge = Rect::from_min_size(Pos2::new(tr.min.x + 5.0, cy - 9.0), Vec2::splat(18.0));
+        p.rect_filled(tbadge, CornerRadius::same(6), pt::a(col.accent, if hov { if dark { 0.22 } else { 0.14 } } else { if dark { 0.12 } else { 0.08 } }));
+        p.rect_stroke(tbadge, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.accent, if hov { 0.44 } else { 0.26 })), StrokeKind::Inside);
+        pt::icon(&p, Rect::from_center_size(tbadge.center(), Vec2::splat(12.5)), Icon::Palette, if hov { col.accent } else { pt::mix(col.muted, col.accent, 0.30) }, 1.5);
         pt::tl(&p, label, tr.min.x + 28.0, cy, 11.5, false, if hov { col.ink } else { col.muted });
         if rt.clicked() {
             cycle_theme = true;
@@ -1868,19 +1902,28 @@ impl NativeApp {
         } else {
             pt::a(col.border, 0.85)
         };
+        // v0.2.471：搜索框恒常微投影 + 顶部内凹线；聚焦时强调色光晕 + 双层光环 + 底部强调线；kbd 胶囊加高光。
         if focused {
-            pt::shadow(&p, sr, 10, [0, 0], 8, pt::a(col.accent, if dark { 0.30 } else { 0.18 }));
+            pt::shadow(&p, sr, 10, [0, 2], 10, pt::a(col.accent, if dark { 0.32 } else { 0.20 }));
         }
+        pt::shadow(&p, sr, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 42 } else { 13 }));
         pt::boxed(&p, sr, 10, search_fill, Stroke::new(1.0, search_stroke));
+        p.hline(egui::Rangef::new(sr.min.x + 8.0, sr.max.x - 8.0), sr.min.y + 1.0, Stroke::new(1.0, pt::a(col.ink, if dark { 0.10 } else { 0.05 })));
         if focused {
-            p.rect_stroke(sr.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+            p.rect_stroke(sr.expand(1.5), CornerRadius::same(12), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
+            p.rect_stroke(sr.expand(3.0), CornerRadius::same(13), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
+            p.hline(egui::Rangef::new(sr.min.x + 14.0, sr.max.x - 14.0), sr.max.y - 0.5, Stroke::new(1.0, pt::a(col.accent, 0.34)));
+        } else if search_hov {
+            p.hline(egui::Rangef::new(sr.min.x + 14.0, sr.max.x - 14.0), sr.max.y - 0.5, Stroke::new(1.0, pt::a(col.accent, 0.22)));
         }
-        pt::icon(&p, Rect::from_center_size(Pos2::new(sr.min.x + 15.0, cy), Vec2::splat(13.0)), Icon::Search, col.muted, 1.4);
+        pt::icon(&p, Rect::from_center_size(Pos2::new(sr.min.x + 15.0, cy), Vec2::splat(13.0)), Icon::Search, if focused || search_hov { col.accent } else { col.muted }, 1.45);
         let kbd = "Ctrl+K";
         let kf = FontId::monospace(10.0);
         let kw = pt::tw(&p, kbd, &kf) + 12.0;
         let kr = Rect::from_min_size(Pos2::new(sr.max.x - kw - 6.0, cy - 10.0), Vec2::new(kw, 20.0));
+        pt::shadow(&p, kr, 5, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
         pt::boxed(&p, kr, 5, if dark { col.surface } else { Color32::WHITE }, Stroke::new(1.0, pt::a(col.border, 0.9)));
+        p.hline(egui::Rangef::new(kr.min.x + 3.0, kr.max.x - 3.0), kr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 110 })));
         pt::tm(&p, kbd, kr.center().x, cy, 10.0, false, col.muted);
         let te_x = sr.min.x + 28.0;
         let te_w = kr.min.x - 6.0 - te_x;
