@@ -64901,6 +64901,40 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen130.png`（1891×1010，已收回托盘）：运行概览页正常渲染（v0.2.482 状态、服务运行中、模块管理 14 块、五格核心指标 1.1 万 / 1.3 万 / 3,230 / 3,821 / 1,253、请求吞吐趋势空态与健康度环形图均正常）。
 - 本版内容（§4.585.2）：`ui.rs` 新增 `logs_q` / `logs_only_fail`（监控与流水页筛选状态）；`View::Logs` 数据源改为按筛选动态请求 `/api/calls?limit=60` 并按需追加 `&only_fail=1` 与 `&q=`；`view_logs` 新增筛选条：关键字搜索框、仅看失败开关、清空筛选按钮与 `pill_tip` 命中条数提示，副标题区分「实时」与「筛选命中」，空态区分无流水与筛选无匹配。
 
+## 4.586 v0.2.483：登录反代筛选深化 — 关键字搜索 · 状态筛选 · 账号级过滤 · 计数摘要（视觉重做第一百二十批）
+
+### 4.586.1 背景
+
+- 「登录反代」页面把全部供应商（WorkBuddy / Trae SOLO / Codex / Gemini / Qoder / CodeArts / 豆包等）及其名下所有账号平铺为一列卡片；账号多、标签多时：
+  - 无法按供应商名称 / 模型前缀 / 账号备注名 / user_id / 标签搜索定位某个账号；
+  - 无法只看已启用 / 未启用 / 有账号 / 存在「需重新登录」账号的供应商；
+  - 账号总数只有顶部一个总数，筛选后看不到当前可见了多少。
+- 原 4.586 计划（签到中心 KPI 千分位）经核对已在更早批次实现（`view_checkin` 的 state_sites / ck_fail / big_count 均已用 `group_num` 包裹），本版改为交付上述真实的登录反代筛选深化。
+
+### 4.586.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - `NativeApp` 新增字段 `q_subs: String`（默认空）与 `subs_filter: usize`（默认 0，仅界面态不落盘）。
+  - `view_subs` 在「提供商卡片」之前新增筛选区：
+    - 搜索框 `search_box`（提示「搜索供应商 / 号段 / 账号名 / 标签 / user_id…」），不区分大小写匹配供应商 id / name / prefix，以及任一账号的 label / name / user_id / tags；回车或输入变化即生效。
+    - 五个带实时计数的筛选 chip：`全部 N`、`已启用 N`、`未启用 N`、`有账号 N`、`需重登 N`（N 为该状态下供应商数；「需重登」= 名下存在 `needs_relogin=true` 的账号）。
+    - 两条计数摘要 `pill_tip`：「显示 x/y 个供应商」（筛选生效时用强调色）与「可见账号 N 个」，悬停说明口径；筛选生效时出现 `清空筛选` 幽灵按钮（一键清空关键字并恢复「全部」）。
+    - 无匹配时渲染 `empty_hint` 空态「没有符合当前筛选条件的供应商（可点「清空筛选」恢复全部）」。
+  - 供应商卡片循环改为遍历筛选后的 `providers`：
+    - 供应商本身命中（id / name / prefix 含关键字）时显示名下全部账号；
+    - 仅账号命中时，只显示命中的账号行；卡片底部脚注在部分命中时改为「筛选命中 m / 共 n 个账号 · 每 3 分钟自动为到期/临期账号续期」。
+  - 既有登录流程卡片、手动 Token 导入表单、第三方 Provider 插件区、账号行（启停 / 刷新 / 删除确认 / 过期胶囊 / 备注）与操作回填均保持不变。
+
+### 4.586.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（`gw-desktop` 92 条既有警告，`gw-api` 1 条，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.586.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
