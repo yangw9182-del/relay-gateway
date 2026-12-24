@@ -202,25 +202,44 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let mut x = lx;
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
-        pt::boxed(p, pr, 12, pt::a(col.ok(), if dark { 0.16 } else { 0.12 }), Stroke::new(1.0, pt::a(col.ok(), 0.32)));
-        p.circle_filled(Pos2::new(pr.min.x + 12.0, pr.center().y), 5.6, pt::a(col.ok(), if dark { 0.28 } else { 0.20 }));
-        p.circle_filled(Pos2::new(pr.min.x + 12.0, pr.center().y), 3.2, col.ok());
+        // v0.2.463：状态胶囊补微投影、顶部高光与三层光晕圆点（晕/环/芯/白芯），与全局 pill() 语言统一。
+        pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+        pt::boxed(p, pr, 11, pt::a(col.ok(), if dark { 0.16 } else { 0.12 }), Stroke::new(1.0, pt::mix(pt::a(col.ok(), if dark { 0.44 } else { 0.34 }), col.border, if dark { 0.22 } else { 0.34 })));
+        p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 76 })));
+        let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
+        p.circle_filled(dc, 6.2, pt::a(col.ok(), if dark { 0.24 } else { 0.18 }));
+        p.circle_stroke(dc, 4.2, Stroke::new(1.0, pt::a(col.ok(), 0.42)));
+        p.circle_filled(dc, 3.0, col.ok());
+        p.circle_filled(Pos2::new(dc.x - 0.8, dc.y - 0.8), 0.95, Color32::from_white_alpha(if dark { 120 } else { 180 }));
         pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, col.ok());
         x = pr.max.x + 6.0;
     }
     {
-        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w, pill_h));
-        pt::boxed(p, pr, 12, col.accent_soft(if dark { 40 } else { 26 }), Stroke::new(1.0, pt::a(col.accent, 0.28)));
-        pt::tl(p, &balance_pool, pr.min.x + 9.0, pr.center().y, 11.0, false, col.accent);
+        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w + 9.0, pill_h));
+        pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+        pt::boxed(p, pr, 11, pt::mix(col.surface, col.accent, if dark { 0.18 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.44 } else { 0.34 }), col.border, if dark { 0.20 } else { 0.30 })));
+        p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 72 })));
+        let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
+        p.circle_filled(adc, 4.6, pt::a(col.accent, if dark { 0.22 } else { 0.16 }));
+        p.circle_filled(adc, 2.4, col.accent);
+        p.circle_filled(Pos2::new(adc.x - 0.6, adc.y - 0.6), 0.75, Color32::from_white_alpha(if dark { 90 } else { 160 }));
+        pt::tl(p, &balance_pool, pr.min.x + 18.0, pr.center().y, 11.0, false, col.accent);
         x = pr.max.x + 6.0;
     }
     if let Some((label, ok)) = &st_pill {
         let tw = pt::tw(p, label, &pt::ui_font(11.0));
-        if x + tw + 18.0 <= left_max {
+        if x + tw + 29.0 <= left_max {
             let tone = if *ok { Tone::Green } else { Tone::Rose };
-            let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 18.0, pill_h));
-            pt::boxed(p, pr, 12, pt::a(tone.c500(), if dark { 0.18 } else { 0.12 }), Stroke::new(1.0, pt::a(tone.c500(), 0.30)));
-            pt::tl(p, label, pr.min.x + 9.0, pr.center().y, 11.0, false, if dark { tone.c500() } else { tone.c600() });
+            let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 29.0, pill_h));
+            let tc = if dark { tone.c500() } else { tone.c600() };
+            pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.18 } else { 0.12 }), Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.42 } else { 0.32 }), col.border, if dark { 0.22 } else { 0.34 })));
+            p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 72 })));
+            let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
+            p.circle_filled(sdc, 4.6, pt::a(tone.c500(), if dark { 0.24 } else { 0.18 }));
+            p.circle_filled(sdc, 2.4, tone.c500());
+            p.circle_filled(Pos2::new(sdc.x - 0.6, sdc.y - 0.6), 0.75, Color32::from_white_alpha(if dark { 90 } else { 160 }));
+            pt::tl(p, label, pr.min.x + 18.0, pr.center().y, 11.0, false, tc);
         }
     }
 
@@ -235,6 +254,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     // v0.2.426：地址/密钥芯片改为 12 圆角 + 微投影，悬停时叠加强调色描边。
     pt::shadow(p, cp, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
     pt::boxed(p, cp, 12, chip_bg, Stroke::new(1.0, chip_bd));
+    p.hline(egui::Rangef::new(cp.min.x + 8.0, cp.max.x - 8.0), cp.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 80 })));
     let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     let resp = ui
@@ -242,7 +262,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         .on_hover_text(format!("接入地址：{ep}\n点击复制到剪贴板"));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(cp, CornerRadius::same(12), col.accent_soft(if dark { 26 } else { 16 }));
+        pt::shadow(p, cp, 12, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
+        p.rect_filled(cp, CornerRadius::same(12), pt::mix(chip_bg, col.accent, if dark { 0.14 } else { 0.08 }));
         p.rect(cp, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, if resp.hovered() { col.accent } else { muted }, 1.25);
@@ -259,6 +280,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
     pt::shadow(p, kr, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
     pt::boxed(p, kr, 12, chip_bg, Stroke::new(1.0, chip_bd));
+    p.hline(egui::Rangef::new(kr.min.x + 8.0, kr.max.x - 8.0), kr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 80 })));
     let kresp = ui
         .interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click())
         .on_hover_text(if raw_key.is_empty() {
@@ -268,7 +290,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         });
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(kr, CornerRadius::same(12), col.accent_soft(if dark { 26 } else { 16 }));
+        pt::shadow(p, kr, 12, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
+        p.rect_filled(kr, CornerRadius::same(12), pt::mix(chip_bg, col.accent, if dark { 0.14 } else { 0.08 }));
         p.rect(kr, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
