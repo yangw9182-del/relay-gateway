@@ -895,15 +895,16 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     };
     let boot_ts = jint(stats, "boot_ts");
     let uptime = jint(stats, "uptime_ms");
-    head_pill(p, col, r.max.x - 2.0, r.min.y + 2.0, "OpenAI 兼容", Tone::Blue.c600());
+    // v0.2.430：状态胶囊与健康度卡对齐（y+4），行起点下移 2pt 并加行间发丝分隔线。
+    head_pill(p, col, r.max.x - 2.0, r.min.y + 4.0, "OpenAI 兼容", Tone::Blue.c600());
     let api = format!("http://{listen}/v1");
     let rows: [(&str, String, &str); 3] = [
         ("API 地址", api.clone(), "api"),
         ("内核架构", "Rust · axum + reqwest".to_string(), "engine"),
         ("启动时间", if boot_ts > 0 { format!("{} · 已运行 {}", fmt_hm(boot_ts / 1000), fmt_dur(uptime)) } else { "—".to_string() }, "boot"),
     ];
-    let mut y = r.min.y + 14.0;
-    for (label, val, tag) in rows.iter() {
+    let mut y = r.min.y + 16.0;
+    for (ri, (label, val, tag)) in rows.iter().enumerate() {
         if y + 22.0 > r.max.y - 34.0 {
             break;
         }
@@ -924,6 +925,9 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 out.toast = Some(format!("已复制 {api}"));
             }
         }
+        if ri + 1 < rows.len() {
+            p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 11.0, Stroke::new(1.0, pt::a(col.border, 0.45)));
+        }
         y += 22.0;
     }
     // 按钮
@@ -939,7 +943,15 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let fill = if hov { col.hover() } else { if dark { col.elevated } else { col.surface } };
-        pt::boxed(p, *br, 8, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.9) }));
+        if hov {
+            pt::shadow(p, *br, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 18 }));
+        } else {
+            pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
+        }
+        pt::boxed(p, *br, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
+        if hov {
+            p.hline(egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+        }
         p.text(br.center(), Align2::CENTER_CENTER, *label, pt::bold_font(11.5), if hov { col.ink } else { col.muted });
         if resp.clicked() {
             if i == 0 {
@@ -1000,6 +1012,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        // v0.2.430：常用运维瓦片重做 —— 图标徽章 + 微投影/悬停浮起投影 + 顶部高光；确认态叠加玫瑰色投影。
         let fill = if *hot {
             pt::a(Tone::Rose.c500(), if dark { 0.24 } else { 0.12 })
         } else if hov {
@@ -1009,15 +1022,34 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         } else {
             col.surface
         };
-        pt::boxed(p, br, 9, fill, Stroke::new(1.0, if *hot { pt::a(Tone::Rose.c500(), 0.5) } else if hov { pt::a(col.accent, 0.4) } else { pt::a(col.border, 0.85) }));
+        if *hot {
+            pt::shadow(p, br, 10, [0, 2], 8, pt::a(Tone::Rose.c500(), if dark { 0.42 } else { 0.28 }));
+        } else if hov {
+            pt::shadow(p, br, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 18 }));
+        } else {
+            pt::shadow(p, br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
+        }
+        pt::boxed(p, br, 10, fill, Stroke::new(1.0, if *hot { pt::a(Tone::Rose.c500(), 0.55) } else if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
+        if hov || *hot {
+            let hl = if *hot { pt::a(Tone::Rose.c500(), 0.28) } else { Color32::from_white_alpha(if dark { 26 } else { 60 }) };
+            p.hline(egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0), br.min.y + 1.0, Stroke::new(1.0, hl));
+        }
         let ic = if *hot { Tone::Rose.c600() } else { if dark { tone.c500() } else { tone.c600() } };
         let label_show = if *hot { "再次点击确认换绑" } else { *label };
         let lf = pt::bold_font(11.5);
         let lw = pt::tw(p, label_show, &lf);
-        let inner_w = lw + 26.0;
+        let badge_ok = br.width() >= lw + 24.0 + 7.0 + 20.0;
+        let inner_w = if badge_ok { 24.0 + 7.0 + lw } else { lw + 26.0 };
         let start = br.center().x - inner_w / 2.0;
-        pt::icon(p, Rect::from_center_size(Pos2::new(start + 7.0, br.center().y), Vec2::splat(13.0)), *icon, ic, 1.5);
-        pt::tl(p, label_show, start + 18.0, br.center().y, 11.5, true, if hov || *hot { col.ink } else { col.muted });
+        if badge_ok {
+            let bb = Rect::from_min_size(Pos2::new(start, br.center().y - 12.0), Vec2::splat(24.0));
+            p.rect_filled(bb, CornerRadius::same(7), if *hot { pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.16 }) } else { pt::a(ic, if dark { 0.22 } else { 0.12 }) });
+            pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(13.0)), *icon, ic, 1.6);
+            pt::tl(p, label_show, start + 31.0, br.center().y, 11.5, true, if hov || *hot { col.ink } else { col.muted });
+        } else {
+            pt::icon(p, Rect::from_center_size(Pos2::new(start + 7.0, br.center().y), Vec2::splat(13.0)), *icon, ic, 1.5);
+            pt::tl(p, label_show, start + 18.0, br.center().y, 11.5, true, if hov || *hot { col.ink } else { col.muted });
+        }
         if resp.clicked() {
             match i {
                 0 => out.posts.push(("/api/checkin/run", Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 8})), "已开始签到".into())),
