@@ -3485,17 +3485,22 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).strong().color(col.ink)).on_hover_text(jstr(g, "name"));
                         let g_path = jstr(g, "path");
                         ui.label(RichText::new(trunc(g_path, 28)).size(11.4).monospace().color(col.muted)).on_hover_text(g_path);
-                        ui.label(RichText::new(group_num(jint(g, "accounts"))).size(12.2).color(col.ink).monospace());
+                        let g_accounts = jint(g, "accounts");
+                        ui.label(RichText::new(group_num(g_accounts)).size(12.2).color(col.ink).monospace())
+                            .on_hover_text(format!("站点内托管账号数：{} 个", group_num(g_accounts)));
                         let g_alive = jint(g, "alive");
                         let g_cooled = jint(g, "cooled");
                         let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
-                        ui.label(RichText::new(format!("{}/{}", group_num(g_alive), group_num(g_cooled))).size(12.2).color(g_color).monospace());
+                        ui.label(RichText::new(format!("{}/{}", group_num(g_alive), group_num(g_cooled))).size(12.2).color(g_color).monospace())
+                            .on_hover_text(format!("存活 {} 个 · 冷却 {} 个", group_num(g_alive), group_num(g_cooled)));
                         let g_models = jint(g, "models");
-                        ui.label(RichText::new(group_num(g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(group_num(g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }).monospace())
+                            .on_hover_text(format!("站点可用模型数：{} 个", group_num(g_models)));
                         let g_ok = jint(g, "ok");
                         let g_fail = jint(g, "fail");
                         let g_sf_color = if g_fail == 0 && g_ok > 0 { col.ok() } else if g_ok == 0 && g_fail > 0 { col.bad() } else if g_ok > 0 && g_fail > 0 { col.ink } else { col.muted };
-                        ui.label(RichText::new(format!("{} / {}", group_num(g_ok), group_num(g_fail))).size(12.0).color(g_sf_color).monospace());
+                        ui.label(RichText::new(format!("{} / {}", group_num(g_ok), group_num(g_fail))).size(12.0).color(g_sf_color).monospace())
+                            .on_hover_text(format!("成功 {} 次 · 失败 {} 次", group_num(g_ok), group_num(g_fail)));
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {
@@ -4442,8 +4447,8 @@ impl NativeApp {
         });
         ui.add_space(10.0);
         card(ui, col, |ui| {
-            card_title(ui, col, "签到流水", "最近 300 条");
             let recent = jarr(&ck, "recent");
+            card_title(ui, col, "签到流水", &format!("最近 {} 条", group_num(recent.len().min(300) as i64)));
             if recent.is_empty() {
                 empty_hint(ui, col, ck.is_null(), "暂无签到流水");
             } else {
@@ -4490,8 +4495,8 @@ impl NativeApp {
         let sfail = jint(&sum, "fail");
         let rate = if st > 0 { sok as f64 / st as f64 * 100.0 } else { 0.0 };
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "历史调用", &group_num(st), &format!("成功率 {:.1}% · 失败 {}", rate, sfail), col.accent);
-            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", jint(&sum, "avg_ms")), &format!("首字 {} ms", jint(&sum, "ttft_avg_ms")), col.ink);
+            kpi(&mut cols[0], col, "历史调用", &group_num(st), &format!("成功率 {:.1}% · 失败 {}", rate, group_num(sfail)), col.accent);
+            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", group_num(jint(&sum, "avg_ms"))), &format!("首字 {} ms", group_num(jint(&sum, "ttft_avg_ms"))), col.ink);
             kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), col.info());
             kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", jf(&sum, "cost_usd")), &format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))), col.ok());
         });
@@ -4568,10 +4573,10 @@ impl NativeApp {
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "站点 / 今日成功", &format!("{} / {}", group_num(jint(&ck, "sites")), group_num(jint(&ck, "ok_today"))), &format!("状态站点 {}", jint(&ck, "state_sites")), col.accent);
-            kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", jint(&ck, "failing"), if jbool(&ck, "running") { "是" } else { "否" }), &format!("降级 {}", if jbool(&ck, "degraded") { "是" } else { "否" }), col.warn());
+            kpi(&mut cols[0], col, "站点 / 今日成功", &format!("{} / {}", group_num(jint(&ck, "sites")), group_num(jint(&ck, "ok_today"))), &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), col.accent);
+            kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", group_num(jint(&ck, "failing")), if jbool(&ck, "running") { "是" } else { "否" }), &format!("降级 {}", if jbool(&ck, "degraded") { "是" } else { "否" }), col.warn());
             kpi(&mut cols[2], col, "今日入账", &format!("+{}", fmt_money(jf(&ck, "today_in"))), &format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance"))), col.ok());
-            kpi(&mut cols[3], col, "估算 Token", &group_num((jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64), &format!("大额站点 {}", jint(&ck, "big_count")), col.info());
+            kpi(&mut cols[3], col, "估算 Token", &group_num((jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64), &format!("大额站点 {}", group_num(jint(&ck, "big_count"))), col.info());
         });
         ui.add_space(10.0);
         let mut q = self.q_sites.clone();
