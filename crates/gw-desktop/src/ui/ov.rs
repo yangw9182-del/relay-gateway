@@ -141,7 +141,7 @@ fn hover_elapsed(ctx: &egui::Context, id: egui::Id, hovered: bool) -> Option<f32
     Some(el)
 }
 
-fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id: &str, label: &str, active: bool, icon: Option<Icon>) -> bool {
+fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id: &str, label: &str, active: bool, icon: Option<Icon>, tip: &str) -> bool {
     let dark = col.dark;
     let f = pt::ui_font(12.0);
     let tw = pt::tw(p, label, &f);
@@ -178,7 +178,7 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
         tx += iw;
     }
     pt::tl(p, label, tx, pcy, 12.0, active, fg);
-    resp.clicked()
+    resp.on_hover_text(tip).clicked()
 }
 
 fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mut OvOut) {
@@ -191,14 +191,18 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let pcy = hy + 22.0;
     let base_fill = if dark { col.elevated } else { col.surface };
     let input_border = col.border;
-    // 标题
-    p.rect_filled(Rect::from_min_size(Pos2::new(hx, hy + 4.0), Vec2::new(3.0, 22.0)), CornerRadius::same(2), col.accent);
-    pt::tl(&p, "运行概览", hx + 12.0, hy + 14.0, 22.0, true, ink);
-    pt::tl(&p, "站点、账号与流量的实时总览 · 布局、图表与动效都按块定制", hx + 12.0, hy + 38.0, 12.5, false, muted);
+    // v0.2.425：页头标题区重构 —— 眉标小字 + 光晕强调竖条 + 23pt 主标题 + 副标题，排版层级更清晰。
+    pt::tl(&p, "CONTROL CENTER · LIVE OVERVIEW", hx + 15.0, hy + 7.0, 9.5, true, pt::a(col.accent, 0.92));
+    p.rect_filled(Rect::from_min_size(Pos2::new(hx - 3.0, hy + 11.0), Vec2::new(11.0, 32.0)), CornerRadius::same(6), col.accent_soft(18));
+    p.rect_filled(Rect::from_min_size(Pos2::new(hx - 1.0, hy + 13.0), Vec2::new(7.0, 28.0)), CornerRadius::same(4), col.accent_soft(28));
+    p.rect_filled(Rect::from_min_size(Pos2::new(hx + 1.0, hy + 15.0), Vec2::new(4.0, 24.0)), CornerRadius::same(2), col.accent);
+    pt::tl(&p, "运行概览", hx + 16.0, hy + 27.0, 23.0, true, ink);
+    pt::tl(&p, "站点、账号与流量的实时总览 · 布局、图表与动效都按块定制", hx + 16.0, hy + 49.0, 12.0, false, muted);
     let mut rx = r.max.x;
     // 刷新
     let rr = Rect::from_min_size(Pos2::new(rx - 32.0, pcy - 16.0), Vec2::splat(32.0));
     let resp = ui.interact(rr, egui::Id::new("ov_refresh"), Sense::click());
+    let resp = resp.on_hover_text("刷新全部数据：立即重新拉取站点、账号、流量与账本统计");
     let hov = resp.hovered();
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -217,6 +221,11 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     // 锁定
     let lr = Rect::from_min_size(Pos2::new(rx - 32.0, pcy - 16.0), Vec2::splat(32.0));
     let lresp = ui.interact(lr, egui::Id::new("ov_lock"), Sense::click());
+    let lresp = lresp.on_hover_text(if app.dash.locked {
+        "解锁布局：允许拖拽标题栏重排、四边四角缩放与双击标题改名"
+    } else {
+        "锁定布局：关闭拖拽、缩放与重命名，避免误触改动排版"
+    });
     let lhov = lresp.hovered();
     if lhov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -245,23 +254,62 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     rx -= 40.0;
     // 动效面板
     let fx_active = app.fx_panel || (app.motion.enabled && !app.motion.reduce_motion);
-    if ov_pill(&p, ui, col, pcy, &mut rx, "ov_mode_fx", "动效", fx_active, Some(Icon::Sparkles)) {
+    let fx_tip = if app.fx_panel {
+        "关闭「动效与性能」面板".to_string()
+    } else {
+        "打开「动效与性能」面板：全局动效开关、默认动效与预设".to_string()
+    };
+    if ov_pill(&p, ui, col, pcy, &mut rx, "ov_mode_fx", "动效", fx_active, Some(Icon::Sparkles), fx_tip.as_str()) {
         app.fx_panel = !app.fx_panel;
         app.mod_panel = false;
         app.ov_menu = None;
         app.ov_anchor = Some(Rect::from_center_size(Pos2::new(rx + 36.0, pcy), Vec2::new(60.0, 29.0)));
     }
-    // 预设
-    for (pid, id, label) in [
+    // v0.2.425：四个预设收拢为一枚分段控件 —— 圆角轨道 + 选中滑块（带投影与强调色描边）+ 悬停反馈。
+    let presets = [
         ("full", "ov_mode_all", "全部模块"),
         ("minimal", "ov_mode_min", "极简视图"),
         ("cost", "ov_mode_cost", "成本视图"),
         ("ops", "ov_mode_ops", "运维视图"),
-    ] {
-        let active = app.dash.preset == pid;
-        if ov_pill(&p, ui, col, pcy, &mut rx, id, label, active, None) {
-            let name = dash::PRESETS.iter().find(|x| x.id == pid).map(|x| x.name).unwrap_or(label);
-            if app.dash.preset == pid {
+    ];
+    let seg_f = pt::ui_font(12.0);
+    let seg_pad = 11.0;
+    let item_w: Vec<f32> = presets.iter().map(|(_, _, l)| pt::tw(&p, l, &seg_f) + seg_pad * 2.0).collect();
+    let seg_w: f32 = item_w.iter().sum::<f32>() + 6.0;
+    let seg_h = 31.0;
+    let seg = Rect::from_min_size(Pos2::new(rx - seg_w, pcy - seg_h / 2.0), Vec2::new(seg_w, seg_h));
+    rx -= seg_w + 6.0;
+    pt::shadow(&p, seg, 12, [0, 1], 3, pt::a(col.ink, if dark { 0.22 } else { 0.05 }));
+    let track_fill = pt::mix(base_fill, col.ink, if dark { 0.06 } else { 0.035 });
+    pt::boxed(&p, seg, 12, track_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
+    let mut sx = seg.min.x + 3.0;
+    for (i, (pid, id, label)) in presets.iter().enumerate() {
+        let active = app.dash.preset == *pid;
+        let ir = Rect::from_min_size(Pos2::new(sx, seg.min.y + 3.0), Vec2::new(item_w[i], seg_h - 6.0));
+        sx += item_w[i];
+        let resp = ui.interact(ir, egui::Id::new(*id), Sense::click());
+        let preset_tip = if active {
+            format!("当前预设：{}（已选中）", label)
+        } else {
+            format!("套用「{}」预设：一键排布该视图的模块组合", label)
+        };
+        let resp = resp.on_hover_text(preset_tip);
+        let hov = resp.hovered();
+        if hov {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if active {
+            pt::shadow(&p, ir, 9, [0, 1], 4, if dark { Color32::from_rgba_unmultiplied(0, 0, 0, 90) } else { Color32::from_rgba_unmultiplied(15, 23, 42, 26) });
+            let thumb = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.16 } else { 0.10 });
+            pt::boxed(&p, ir, 9, thumb, Stroke::new(1.0, pt::a(col.accent, 0.50)));
+        } else if hov {
+            pt::boxed(&p, ir, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.08 }), Stroke::NONE);
+        }
+        let fg = if active { col.accent } else if hov { col.ink } else { muted };
+        pt::tm(&p, label, ir.center().x, pcy, 12.0, active, fg);
+        if resp.clicked() {
+            let name = dash::PRESETS.iter().find(|x| x.id == *pid).map(|x| x.name).unwrap_or(label);
+            if app.dash.preset == *pid {
                 out.toast = Some(format!("当前已是「{name}」"));
             } else {
                 app.dash.apply_preset(pid);
@@ -274,14 +322,15 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         }
     }
     // 第二行：模块管理芯片 + 操作提示
-    let cy2 = hy + 74.0;
+    let cy2 = hy + 76.0;
     let n = app.dash.inst.len();
     let chip_lbl = "模块管理";
     let chip_cnt = format!("{n} 块");
     let f = pt::ui_font(12.0);
     let cw = 10.0 + 14.0 + 6.0 + pt::tw(&p, chip_lbl, &f) + 8.0 + pt::tw(&p, &chip_cnt, &pt::ui_font(11.0)) + 10.0;
     let chip = Rect::from_min_size(Pos2::new(hx, cy2 - 13.0), Vec2::new(cw, 26.0));
-    let cr = ui.interact(chip, egui::Id::new("ov_chip_modules"), Sense::click());
+    let cr = ui.interact(chip, egui::Id::new("ov_chip_modules"), Sense::click())
+        .on_hover_text("模块管理：勾选积木添加模块、套用预设或重置布局");
     if cr.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -384,7 +433,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         p.text(Pos2::new(er.center().x, er.center().y - 14.0), Align2::CENTER_CENTER, "总览还是空的", pt::bold_font(15.0), col.ink);
         p.text(Pos2::new(er.center().x, er.center().y + 8.0), Align2::CENTER_CENTER, "从「模块管理」勾选积木，或直接套用一个预设", pt::ui_font(12.0), col.muted);
         let br = Rect::from_center_size(Pos2::new(er.center().x, er.center().y + 36.0), Vec2::new(112.0, 28.0));
-        let resp = ui.interact(br, egui::Id::new("ov_empty_open"), Sense::click());
+        let resp = ui.interact(br, egui::Id::new("ov_empty_open"), Sense::click())
+            .on_hover_text("打开模块管理面板：勾选积木开始搭建总览");
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -585,7 +635,13 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 let br = Rect::from_min_size(Pos2::new(bx - 24.0, ctl_y), Vec2::splat(24.0));
                 bx -= 24.0;
                 let id = egui::Id::new(("ovctl", key.as_str(), *tag));
-                let resp = ui.interact(br, id, Sense::click());
+                let ctl_tip = match *tag {
+                    "mode" => "切换该模块的展示视图（图表 / 内容）",
+                    "fx" => "该模块的动效开关：逐项启用或停用此模块的动效",
+                    "dup" => "添加副本：复制该模块到总览",
+                    _ => "隐藏该模块（可在模块管理重新添加）",
+                };
+                let resp = ui.interact(br, id, Sense::click()).on_hover_text(ctl_tip);
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     p.rect_filled(br, CornerRadius::same(7), if *tag == "close" { pt::a(Tone::Rose.c500(), if dark { 0.24 } else { 0.12 }) } else { col.soft(70) });
@@ -668,6 +724,11 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     tre.on_hover_text("布局已锁定，点击标题栏左上角锁头解锁");
                 }
             } else {
+                let tre = tre.on_hover_text(if is_hero {
+                    "拖拽移动模块：拖动标题栏可重排位置"
+                } else {
+                    "拖拽移动模块：拖动标题栏重排位置；双击标题改名"
+                });
                 if tre.hovered() && !tre.dragged() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
@@ -699,7 +760,12 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     continue;
                 }
                 let zr2 = zr.intersect(Rect::from_min_max(Pos2::new(area.min.x, origin_y - 40.0), area.max));
-                let resp = ui.interact(zr2, egui::Id::new(("ovrz", key.as_str(), *zn)), Sense::drag());
+                let resp = ui.interact(zr2, egui::Id::new(("ovrz", key.as_str(), *zn)), Sense::drag())
+                    .on_hover_text(if *zn == 12 {
+                        "缩放模块：拖拽右下角握柄调整宽高（按网格对齐）"
+                    } else {
+                        "缩放模块：拖拽边缘调整宽高（按网格对齐）"
+                    });
                 if resp.hovered() {
                     ctx.set_cursor_icon(*cur);
                 }

@@ -2466,10 +2466,17 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
+    // v0.2.425：卡片标题层级升级 —— 强调色竖条加长并叠加柔和光晕，标题放大到 15pt 加粗，间距更从容。
     ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 14.0), Sense::hover());
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 16.0), Sense::hover());
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min - Vec2::new(1.5, 2.0), Vec2::new(7.0, 20.0)),
+            CornerRadius::same(4),
+            col.accent_soft(22),
+        );
         ui.painter().rect_filled(r, CornerRadius::same(2), col.accent);
-        let t_resp = ui.label(RichText::new(title).size(14.5).strong().color(col.ink));
+        let t_resp = ui.label(RichText::new(title).size(15.0).strong().color(col.ink));
         if !sub.is_empty() {
             ui.label(RichText::new(sub).size(11.8).color(col.muted));
         }
@@ -2477,7 +2484,7 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
         let tip = if sub.is_empty() { title.to_string() } else { format!("{} — {}", title, sub) };
         t_resp.on_hover_text(tip);
     });
-    ui.add_space(6.0);
+    ui.add_space(7.0);
 }
 
 fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Color32) {
