@@ -497,17 +497,44 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     if insts.is_empty() {
         let er = Rect::from_min_size(Pos2::new(origin_x, origin_y), Vec2::new(w, 132.0));
         let p = ui.painter().clone();
+        // v0.2.476：空态卡片重做——强调色柔光投影 + 淡染卡面 + 顶部白色高光 + 底部渐隐强调线。
         pt::card_shadow(&p, er, 14);
-        pt::boxed(&p, er, 14, pt::card_bg(col), Stroke::new(1.0, pt::a(col.border, 0.8)));
+        pt::shadow(&p, er, 14, [0, 6], 20, pt::a(col.accent, if col.dark { 0.14 } else { 0.09 }));
+        pt::boxed(
+            &p,
+            er,
+            14,
+            pt::mix(pt::card_bg(col), col.accent, if col.dark { 0.045 } else { 0.025 }),
+            Stroke::new(1.0, pt::mix(pt::a(col.border, 0.90), col.accent, if col.dark { 0.24 } else { 0.16 })),
+        );
+        p.hline(
+            egui::Rangef::new(er.min.x + 14.0, er.max.x - 14.0),
+            er.min.y + 1.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 24 } else { 90 })),
+        );
+        for (seg_x, seg_w, seg_a) in [(14.0f32, 72.0f32, 0.60f32), (86.0, 40.0, 0.32), (126.0, 22.0, 0.12)] {
+            p.hline(
+                egui::Rangef::new(er.min.x + seg_x, er.min.x + seg_x + seg_w),
+                er.max.y - 1.2,
+                Stroke::new(1.6, pt::a(col.accent, if col.dark { seg_a } else { seg_a * 0.85 })),
+            );
+        }
         p.text(Pos2::new(er.center().x, er.center().y - 14.0), Align2::CENTER_CENTER, "总览还是空的", pt::bold_font(15.0), col.ink);
         p.text(Pos2::new(er.center().x, er.center().y + 8.0), Align2::CENTER_CENTER, "从「模块管理」勾选积木，或直接套用一个预设", pt::ui_font(12.0), col.muted);
-        let br = Rect::from_center_size(Pos2::new(er.center().x, er.center().y + 36.0), Vec2::new(112.0, 28.0));
+        let br = Rect::from_center_size(Pos2::new(er.center().x, er.center().y + 36.0), Vec2::new(124.0, 30.0));
         let resp = ui.interact(br, egui::Id::new("ov_empty_open"), Sense::click())
             .on_hover_text("打开模块管理面板：勾选积木开始搭建总览");
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        pt::boxed(&p, br, 9, if resp.hovered() { pt::mix(col.accent, col.surface, 0.12) } else { col.accent }, Stroke::NONE);
+        pt::shadow(&p, br, 10, [0, 3], 10, pt::a(col.accent, if col.dark { if resp.hovered() { 0.44 } else { 0.32 } } else if resp.hovered() { 0.30 } else { 0.20 }));
+        pt::shadow(&p, br, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(2, 6, 23, if col.dark { 70 } else { 26 }));
+        pt::boxed(&p, br, 10, if resp.hovered() { pt::mix(col.accent, Color32::WHITE, 0.12) } else { col.accent }, Stroke::new(1.0, pt::a(Color32::WHITE, if resp.hovered() { 0.26 } else { 0.16 })));
+        p.hline(
+            egui::Rangef::new(br.min.x + 9.0, br.max.x - 9.0),
+            br.min.y + 1.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if resp.hovered() { 120 } else { 82 })),
+        );
         p.text(br.center(), Align2::CENTER_CENTER, "打开模块管理", pt::bold_font(12.0), Color32::WHITE);
         if resp.clicked() {
             app.mod_panel = true;
@@ -578,6 +605,14 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 };
                 p.rect_filled(r, CornerRadius::same(14), fill);
                 p.rect(r, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+                // v0.2.476：普通卡片顶部内缩 14px 叠加 1px 白色高光线，与全局 KPI/卡片语言统一。
+                if !glass {
+                    p.hline(
+                        egui::Rangef::new(r.min.x + 14.0, r.max.x - 14.0),
+                        r.min.y + 1.0,
+                        Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 84 })),
+                    );
+                }
             }
             if glass {
                 // 顶部玻璃高光
@@ -681,7 +716,11 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                             .collect();
                     }
                 }
-                pt::tl(&p, &shown, rect.min.x + 16.0 + tdx, tcy + tdy, 12.5, true, col.ink);
+                // v0.2.476：标题左侧加 3×12 强调色刻度与柔光晕，与全局卡片标题语言统一。
+                let tk = Rect::from_min_size(Pos2::new(rect.min.x + 9.0 + tdx, tcy + tdy - 6.0), Vec2::new(3.0, 12.0));
+                p.rect_filled(Rect::from_center_size(tk.center(), Vec2::new(9.0, 18.0)), CornerRadius::same(4), pt::a(col.accent, if dark { 0.16 } else { 0.11 }));
+                p.rect_filled(tk, CornerRadius::same(2), col.accent);
+                pt::tl(&p, &shown, rect.min.x + 17.0 + tdx, tcy + tdy, 12.5, true, col.ink);
                 // 标题旁副标题（模块说明）
                 if !tpl.desc.is_empty() {
                     let sf = pt::ui_font(11.0);
@@ -711,16 +750,33 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     _ => "隐藏该模块（可在模块管理重新添加）",
                 };
                 let resp = ui.interact(br, id, Sense::click()).on_hover_text(ctl_tip);
+                let is_open = matches!(&app.ov_menu, Some((k, kind)) if k == &key && ((*tag == "mode" && kind == "mode") || (*tag == "fx" && kind == "fx")));
+                // v0.2.476：控件徽章重做——悬停柔和投影 + 顶部高光，激活态强调色光晕与细外圈。
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    p.rect_filled(br, CornerRadius::same(7), if *tag == "close" { pt::a(Tone::Rose.c500(), if dark { 0.24 } else { 0.12 }) } else { col.soft(70) });
                 }
-                let is_open = matches!(&app.ov_menu, Some((k, kind)) if k == &key && ((*tag == "mode" && kind == "mode") || (*tag == "fx" && kind == "fx")));
                 if is_open {
-                    p.rect_filled(br, CornerRadius::same(7), col.accent_soft(if dark { 52 } else { 34 }));
+                    pt::shadow(&p, br, 8, [0, 2], 7, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
+                    pt::shadow(&p, br, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+                    p.rect_filled(br, CornerRadius::same(8), col.accent_soft(if dark { 52 } else { 36 }));
+                    p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.46 } else { 0.36 })), StrokeKind::Inside);
+                    p.rect_stroke(
+                        Rect::from_min_size(br.min - Vec2::splat(1.5), br.size() + Vec2::splat(3.0)),
+                        CornerRadius::same(9),
+                        Stroke::new(1.0, pt::a(col.accent, if dark { 0.20 } else { 0.14 })),
+                        StrokeKind::Inside,
+                    );
+                    p.hline(egui::Rangef::new(br.min.x + 6.0, br.max.x - 6.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 28 } else { 90 })));
+                } else if resp.hovered() {
+                    let is_close = *tag == "close";
+                    let hc = if is_close { Tone::Rose.c500() } else { col.ink };
+                    pt::shadow(&p, br, 8, [0, 1], 3, if is_close { pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.16 }) } else { Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }) });
+                    p.rect_filled(br, CornerRadius::same(8), if is_close { pt::a(Tone::Rose.c500(), if dark { 0.22 } else { 0.12 }) } else { col.soft(if dark { 78 } else { 66 }) });
+                    p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, pt::a(hc, if is_close { if dark { 0.40 } else { 0.30 } } else { if dark { 0.24 } else { 0.18 } })), StrokeKind::Inside);
+                    p.hline(egui::Rangef::new(br.min.x + 6.0, br.max.x - 6.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 70 })));
                 }
-                let ic_col = if resp.hovered() || is_open { if *tag == "close" && resp.hovered() { Tone::Rose.c600() } else { col.ink } } else { col.muted };
-                pt::icon(&p, Rect::from_center_size(br.center(), Vec2::splat(13.0)), *icon, ic_col, 1.4);
+                let ic_col = if is_open { col.accent } else if resp.hovered() { if *tag == "close" { Tone::Rose.c600() } else { col.ink } } else { col.muted };
+                pt::icon(&p, Rect::from_center_size(br.center(), Vec2::splat(13.5)), *icon, ic_col, if resp.hovered() || is_open { 1.55 } else { 1.4 });
                 if resp.clicked() {
                     match *tag {
                         "mode" | "fx" => {
@@ -847,11 +903,17 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 // 右下角可见握柄（锁定外始终显示一点点）
                 if *zn == 12 {
                     let mut gp = ui.painter().clone();
-                    gp.multiply_opacity(if resp.hovered() { 0.8 } else { 0.35 });
+                    let gh = resp.hovered();
+                    gp.multiply_opacity(if gh { 0.95 } else { 0.35 });
+                    if gh {
+                        // v0.2.476：悬停时握柄叠加淡强调色光晕底盘，提示可拖拽缩放。
+                        gp.circle_filled(Pos2::new(card.max.x - 7.5, card.max.y - 7.5), 11.0, pt::a(col.accent, if dark { 0.18 } else { 0.12 }));
+                    }
                     for k in 0..3 {
                         let o = 3.0 + k as f32 * 3.5;
-                        gp.circle_filled(Pos2::new(card.max.x - o, card.max.y - 3.0), 1.1, col.muted);
-                        gp.circle_filled(Pos2::new(card.max.x - 3.0, card.max.y - o), 1.1, col.muted);
+                        let dc = if gh && k == 0 { col.accent } else { col.muted };
+                        gp.circle_filled(Pos2::new(card.max.x - o, card.max.y - 3.0), 1.1, dc);
+                        gp.circle_filled(Pos2::new(card.max.x - 3.0, card.max.y - o), 1.1, dc);
                     }
                 }
             }
