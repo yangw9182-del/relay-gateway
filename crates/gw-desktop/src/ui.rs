@@ -3251,16 +3251,31 @@ fn loading_pill(ui: &mut Ui, col: &Colors) {
     let (rect, lresp) = ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::hover());
     lresp.on_hover_text("正在从网关加载数据：完成后自动替换为实际计数与列表");
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(14), pt::a(col.muted, if dark { 0.10 } else { 0.06 }));
-    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::a(col.border, 0.85)), StrokeKind::Inside);
+    // v0.2.442：加载胶囊重做 —— 淡染底 + 顶部高光 + 光晕呼吸点。
+    pt::shadow(p, rect, 14, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+    p.rect_filled(rect, CornerRadius::same(14), pt::mix(col.surface, col.accent, if dark { 0.09 } else { 0.05 }));
+    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.26 } else { 0.18 })), StrokeKind::Inside);
+    p.hline(
+        egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
+        rect.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 70 })),
+    );
     let cy = rect.center().y;
     for i in 0..3 {
         let phase = t * 3.2 - i as f32 * 0.55;
         let al = 0.35 + 0.65 * (0.5 + 0.5 * phase.sin());
         let cx = rect.min.x + 14.0 + i as f32 * 8.5;
-        p.circle_filled(Pos2::new(cx, cy), 2.4, pt::a(col.accent, al * 0.9));
+        let c = Pos2::new(cx, cy);
+        p.circle_filled(c, 6.0, pt::a(col.accent, al * if dark { 0.20 } else { 0.14 }));
+        p.circle_filled(c, 2.4, pt::a(col.accent, al * 0.95));
     }
-    p.text(Pos2::new(rect.min.x + 45.0, cy), Align2::LEFT_CENTER, "加载中", pt::ui_font(11.8), col.muted);
+    p.text(
+        Pos2::new(rect.min.x + 45.0, cy),
+        Align2::LEFT_CENTER,
+        "加载中",
+        pt::ui_font(11.8),
+        pt::mix(col.muted, col.accent, 0.22),
+    );
     ui.ctx().request_repaint();
 }
 
@@ -3272,14 +3287,42 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     let id = ui.next_auto_id();
     let focused = ui.memory(|m| m.has_focus(id));
     let p = ui.painter().clone();
-    let bg = if dark { col.elevated } else { col.surface };
-    let bd = if focused { pt::a(col.accent, 0.75) } else { pt::a(col.border, 0.85) };
+    // v0.2.442：搜索框悬停反馈 + 外投影 + 内凹顶部暗线 + 聚焦双层光环。
+    let hov = ui.rect_contains_pointer(rect) && !focused;
+    let bg = if focused {
+        if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
+    } else if hov {
+        col.hover()
+    } else if dark {
+        col.elevated
+    } else {
+        col.surface
+    };
+    pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+    let bd = if focused {
+        pt::a(col.accent, 0.78)
+    } else if hov {
+        pt::a(col.accent, 0.42)
+    } else {
+        pt::a(col.border, 0.90)
+    };
     p.rect_filled(rect, CornerRadius::same(10), bg);
     p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, bd), StrokeKind::Inside);
+    p.hline(
+        egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
+        rect.min.y + 1.0,
+        Stroke::new(1.0, pt::a(col.ink, if dark { 0.10 } else { 0.05 })),
+    );
     if focused {
-        p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(1.5), CornerRadius::same(12), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(3.0), CornerRadius::same(13), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
     }
-    pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, if focused { col.accent } else { col.muted }, 1.3);
+    p.hline(
+        egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
+        rect.max.y - 1.0,
+        Stroke::new(1.0, if focused { pt::a(col.accent, 0.30) } else { pt::a(col.ink, if dark { 0.05 } else { 0.03 }) }),
+    );
+    pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, if focused || hov { col.accent } else { col.muted }, 1.35);
     ui.interact(
         Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(18.0)),
         egui::Id::new(("rg_search_icon", id)),
@@ -3332,12 +3375,35 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     let id = ui.next_auto_id();
     let focused = ui.memory(|m| m.has_focus(id));
     let p = ui.painter().clone();
-    let bg = if dark { col.elevated } else { col.surface };
-    let bd = if focused { pt::a(col.accent, 0.75) } else { pt::a(col.border, 0.85) };
+    // v0.2.442：单行输入框与搜索框统一三态外观（悬停强调边、外投影、内凹顶部暗线、聚焦双层光环）。
+    let hov = ui.rect_contains_pointer(rect) && !focused;
+    let bg = if focused {
+        if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
+    } else if hov {
+        col.hover()
+    } else if dark {
+        col.elevated
+    } else {
+        col.surface
+    };
+    pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+    let bd = if focused {
+        pt::a(col.accent, 0.78)
+    } else if hov {
+        pt::a(col.accent, 0.42)
+    } else {
+        pt::a(col.border, 0.90)
+    };
     p.rect_filled(rect, CornerRadius::same(9), bg);
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
+    p.hline(
+        egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
+        rect.min.y + 1.0,
+        Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
+    );
     if focused {
-        p.rect_stroke(rect.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
     }
     let pad_y = if h >= 30.0 { 5.0 } else { 3.0 };
     let edit_rect = Rect::from_min_max(Pos2::new(rect.min.x + 9.0, rect.min.y + 1.0), Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0));
@@ -3361,10 +3427,17 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
 fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usize, mono: bool, size: f32, code: bool) -> egui::Response {
     let dark = col.dark;
     let bg = if dark { col.elevated } else { col.surface };
+    // v0.2.442：多行文本域加外投影，与单行输入框层次统一。
     let out = egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.90)))
         .corner_radius(CornerRadius::same(9))
+        .shadow(egui::Shadow {
+            offset: [0, 1],
+            blur: 3,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }),
+        })
         .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
             let mut te = egui::TextEdit::multiline(buf)
@@ -3381,9 +3454,15 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         });
     let resp = out.inner;
     let fr = out.response.rect;
+    ui.painter().hline(
+        egui::Rangef::new(fr.min.x + 7.0, fr.max.x - 7.0),
+        fr.min.y + 1.0,
+        Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
+    );
     if resp.has_focus() {
-        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.75)), StrokeKind::Inside);
-        ui.painter().rect_stroke(fr.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.78)), StrokeKind::Inside);
+        ui.painter().rect_stroke(fr.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
+        ui.painter().rect_stroke(fr.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
     }
     resp
 }
