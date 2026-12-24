@@ -1151,43 +1151,115 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        // v0.2.430：常用运维瓦片重做 —— 图标徽章 + 微投影/悬停浮起投影 + 顶部高光；确认态叠加玫瑰色投影。
+        // v0.2.468：常用运维瓦片重做 —— 圆角 11 + 双层投影（确认态玫瑰光环 / 悬停强调光晕）+ 常驻顶部高光；
+        // 图标徽章 26×26 圆角 8 带语义描边、投影与顶部高光；悬停时左侧出现强调色刻度。
+        let ic = if *hot { Tone::Rose.c600() } else { if dark { tone.c500() } else { tone.c600() } };
         let fill = if *hot {
-            pt::a(Tone::Rose.c500(), if dark { 0.24 } else { 0.12 })
+            pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.13 })
         } else if hov {
-            col.hover()
+            pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 })
         } else if dark {
             col.elevated
         } else {
             col.surface
         };
         if *hot {
-            pt::shadow(p, br, 10, [0, 2], 8, pt::a(Tone::Rose.c500(), if dark { 0.42 } else { 0.28 }));
+            pt::shadow(p, br, 11, [0, 4], 14, pt::a(Tone::Rose.c500(), if dark { 0.44 } else { 0.28 }));
+            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
         } else if hov {
-            pt::shadow(p, br, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 18 }));
+            pt::shadow(p, br, 11, [0, 3], 10, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
+            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 16 }));
         } else {
-            pt::shadow(p, br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
+            pt::shadow(p, br, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 13 }));
         }
-        pt::boxed(p, br, 10, fill, Stroke::new(1.0, if *hot { pt::a(Tone::Rose.c500(), 0.55) } else if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
-        if hov || *hot {
-            let hl = if *hot { pt::a(Tone::Rose.c500(), 0.28) } else { Color32::from_white_alpha(if dark { 26 } else { 60 }) };
-            p.hline(egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0), br.min.y + 1.0, Stroke::new(1.0, hl));
+        pt::boxed(
+            p,
+            br,
+            11,
+            fill,
+            Stroke::new(
+                1.0,
+                if *hot {
+                    pt::a(Tone::Rose.c500(), 0.58)
+                } else if hov {
+                    pt::a(col.accent, 0.52)
+                } else {
+                    pt::a(col.border, 0.95)
+                },
+            ),
+        );
+        p.hline(
+            egui::Rangef::new(br.min.x + 9.0, br.max.x - 9.0),
+            br.min.y + 1.0,
+            Stroke::new(
+                1.0,
+                if *hot {
+                    pt::a(Tone::Rose.c500(), 0.30)
+                } else if hov {
+                    Color32::from_white_alpha(if dark { 30 } else { 86 })
+                } else {
+                    Color32::from_white_alpha(if dark { 14 } else { 52 })
+                },
+            ),
+        );
+        if *hot {
+            let ring = br.expand(1.5);
+            p.rect(ring, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.2, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
+        } else if hov {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(br.min.x + 1.0, br.min.y + 9.0), Vec2::new(2.5, br.height() - 18.0)),
+                CornerRadius::same(1),
+                pt::a(col.accent, if dark { 0.82 } else { 0.72 }),
+            );
         }
-        let ic = if *hot { Tone::Rose.c600() } else { if dark { tone.c500() } else { tone.c600() } };
         let label_show = if *hot { "再次点击确认换绑" } else { *label };
         let lf = pt::bold_font(11.5);
         let lw = pt::tw(p, label_show, &lf);
-        let badge_ok = br.width() >= lw + 24.0 + 7.0 + 20.0;
-        let inner_w = if badge_ok { 24.0 + 7.0 + lw } else { lw + 26.0 };
-        let start = br.center().x - inner_w / 2.0;
+        let badge_ok = br.width() >= lw + 26.0 + 7.0 + 20.0;
+        let inner_w = if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };
+        let start = br.center().x - inner_w / 2.0 + if hov && !*hot { 1.0 } else { 0.0 };
+        let lbl_col = if hov || *hot { col.ink } else { pt::mix(col.muted, col.ink, if dark { 0.30 } else { 0.24 }) };
         if badge_ok {
-            let bb = Rect::from_min_size(Pos2::new(start, br.center().y - 12.0), Vec2::splat(24.0));
-            p.rect_filled(bb, CornerRadius::same(7), if *hot { pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.16 }) } else { pt::a(ic, if dark { 0.22 } else { 0.12 }) });
-            pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(13.0)), *icon, ic, 1.6);
-            pt::tl(p, label_show, start + 31.0, br.center().y, 11.5, true, if hov || *hot { col.ink } else { col.muted });
+            let bb = Rect::from_min_size(Pos2::new(start, br.center().y - 13.0), Vec2::splat(26.0));
+            pt::shadow(
+                p,
+                bb,
+                8,
+                [0, 1],
+                3,
+                if *hot {
+                    pt::a(Tone::Rose.c500(), if dark { 0.36 } else { 0.24 })
+                } else {
+                    pt::a(ic, if dark { 0.26 } else { 0.16 })
+                },
+            );
+            p.rect_filled(
+                bb,
+                CornerRadius::same(8),
+                if *hot {
+                    pt::a(Tone::Rose.c500(), if dark { 0.30 } else { 0.17 })
+                } else if hov {
+                    pt::a(ic, if dark { 0.28 } else { 0.15 })
+                } else {
+                    pt::a(ic, if dark { 0.20 } else { 0.11 })
+                },
+            );
+            p.rect_stroke(
+                bb,
+                CornerRadius::same(8),
+                Stroke::new(1.0, pt::a(ic, if *hot || hov { if dark { 0.48 } else { 0.36 } } else { if dark { 0.32 } else { 0.22 } })),
+                StrokeKind::Inside,
+            );
+            p.hline(
+                egui::Rangef::new(bb.min.x + 5.0, bb.max.x - 5.0),
+                bb.min.y + 1.0,
+                Stroke::new(1.0, Color32::from_white_alpha(if dark { 24 } else { 84 })),
+            );
+            pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(13.5)), *icon, ic, 1.65);
+            pt::tl(p, label_show, start + 33.0, br.center().y, 11.5, true, lbl_col);
         } else {
             pt::icon(p, Rect::from_center_size(Pos2::new(start + 7.0, br.center().y), Vec2::splat(13.0)), *icon, ic, 1.5);
-            pt::tl(p, label_show, start + 18.0, br.center().y, 11.5, true, if hov || *hot { col.ink } else { col.muted });
+            pt::tl(p, label_show, start + 18.0, br.center().y, 11.5, true, lbl_col);
         }
         if resp.clicked() {
             match i {

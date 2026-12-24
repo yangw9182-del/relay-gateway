@@ -64332,6 +64332,30 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.571 v0.2.468：视觉深化第四十六批 — 总览「常用运维」瓦片双层投影、语义图标徽章与确认态光环重做（视觉重做第一百零五批）
+
+### 4.571.1 背景
+
+- 总览页「常用运维」六枚操作瓦片（`crates/gw-desktop/src/ui/ovmods.rs` `ops`）仍是单层微投影 + 24×24 平涂图标徽章，悬停只是换底色 + 单投影，确认态只有玫瑰色底与描边；徽章没有语义描边、没有顶部高光，视作次级按钮层次偏弱。
+
+### 4.571.2 改动
+
+- `crates/gw-desktop/src/ui/ovmods.rs` `ops`：
+  - 瓦片圆角 11，投影升级为双层：确认态玫瑰色光晕 [0,4] 模糊 14（dark 0.44 / light 0.28）+ 中性 [0,1] 模糊 3；悬停强调色光晕 [0,3] 模糊 10（dark 0.28 / light 0.18）+ 中性 [0,1] 模糊 3；常态中性 [0,1] 模糊 4（dark 40 / light 13）。悬停填充改为强调色淡染 `mix(hover, accent)`。
+  - 顶部高光改为常驻（常态白 dark 14 / light 52，悬停 dark 30 / light 86，确认态玫瑰色 0.30），悬停时左侧新增 2.5×(h−18) 强调色刻度条；确认态额外套 1.2px 玫瑰色外圈光环（dark 0.34 / light 0.24）。
+  - 图标徽章放大为 26×26 圆角 8：语义色投影 [0,1] 模糊 3、淡染底（常态 dark 0.20 / light 0.11，悬停 dark 0.28 / light 0.15，确认态玫瑰 dark 0.30 / light 0.17）、语义色描边（常态 dark 0.32 / light 0.22，悬停或确认态 dark 0.48 / light 0.36）、顶部白色高光，图标 13.5pt / 线宽 1.65。
+  - 标签常态由纯 muted 混合 30%/24% ink 提升可读性；确认态文字「再次点击确认换绑」保持。
+- 旧版 4.571 微打磨（健康度视图模式按钮悬停提示）已在 v0.2.465 深度批的 `health` 重做中覆盖。
+
+### 4.571.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（91 条既有警告，无新增错误）。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.571.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
