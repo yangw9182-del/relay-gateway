@@ -5412,7 +5412,8 @@ impl NativeApp {
                 let pool = jstr(&settings, "balance_pool").to_string();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("号池选择").size(12.5).color(col.ink));
+                        ui.label(RichText::new("号池选择").size(12.5).color(col.ink))
+                            .on_hover_text("调度使用的账号池：全部 / 快速（低延迟优先）/ 慢速");
                     });
                     for (id, label) in [("all", "全部"), ("fast", "快速"), ("slow", "慢速")] {
                         if chip(ui, col, pool == id, label) && pool != id {
@@ -5423,7 +5424,8 @@ impl NativeApp {
                 let mode = jstr(&settings, "balance_mode").to_string();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("均衡模式").size(12.5).color(col.ink));
+                        ui.label(RichText::new("均衡模式").size(12.5).color(col.ink))
+                            .on_hover_text("账号均衡维度：按模型 = 同一模型账号间轮换，全局 = 所有账号统一轮换");
                     });
                     for (id, label) in [("model", "按模型"), ("global", "全局")] {
                         if chip(ui, col, mode == id, label) && mode != id {
@@ -5434,7 +5436,8 @@ impl NativeApp {
                 let scope = jstr(&settings, "proxy_scope").to_string();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("代理范围").size(12.5).color(col.ink));
+                        ui.label(RichText::new("代理范围").size(12.5).color(col.ink))
+                            .on_hover_text("哪些请求走代理出口：国内 / 海外 / 全部 / 关闭");
                     });
                     for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
                         if chip(ui, col, scope == id, label) && scope != id {
@@ -5452,17 +5455,20 @@ impl NativeApp {
                 }
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("国内出口目标数").size(12.5).color(col.ink));
+                        ui.label(RichText::new("国内出口目标数").size(12.5).color(col.ink))
+                            .on_hover_text("希望维持的国内代理出口可用账号数（整数）");
                     });
                     let mut tin = self.target_in.clone();
                     let mut dirty = false;
-                    if text_input(ui, col, &mut tin, "", 70.0, 28.0, false, 12.0).changed() {
+                    let r_tin = text_input(ui, col, &mut tin, "", 70.0, 28.0, false, 12.0)
+                        .on_hover_text("国内出口池目标数量，输入整数后点击右侧「保存」");
+                    if r_tin.changed() {
                         self.target_in = tin.clone();
                         self.target_dirty = true;
                         dirty = true;
                     }
                     let _ = dirty;
-                    if btn_primary(ui, col, "保存").clicked() {
+                    if btn_primary(ui, col, "保存").on_hover_text("把目标数写入配置并立即生效").clicked() {
                         if let Ok(n) = self.target_in.trim().parse::<i64>() {
                             self.target_dirty = false;
                             ops.push(("/api/proxy/target".into(), Some(json!({"pool_cn_target": n})), format!("国内出口目标已设为 {n}")));
@@ -5606,14 +5612,19 @@ impl NativeApp {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                 ui.painter().rect_filled(tk, CornerRadius::same(1), col.accent);
-                ui.label(RichText::new("新建子密钥").size(12.5).strong().color(col.ink));
+                ui.label(RichText::new("新建子密钥").size(12.5).strong().color(col.ink))
+                    .on_hover_text("创建后可在上方子密钥表中启用、停用或删除");
                 ui.add_space(3.0);
                 let mut name = self.new_key_name.clone();
                 let mut limit = self.new_key_limit.clone();
-                if text_input(ui, col, &mut name, "名称", 130.0, 28.0, false, 12.0).changed() {
+                let r_name = text_input(ui, col, &mut name, "名称", 130.0, 28.0, false, 12.0)
+                    .on_hover_text("子密钥名称（必填），供外部客户端接入识别");
+                if r_name.changed() {
                     self.new_key_name = name.clone();
                 }
-                if text_input(ui, col, &mut limit, "每日限额(可选)", 145.0, 28.0, false, 12.0).changed() {
+                let r_limit = text_input(ui, col, &mut limit, "每日限额(可选)", 145.0, 28.0, false, 12.0)
+                    .on_hover_text("每日请求上限（整数），留空或 0 表示不限次数");
+                if r_limit.changed() {
                     self.new_key_limit = limit.clone();
                 }
                 if btn_primary(ui, col, "创建子密钥").clicked() {

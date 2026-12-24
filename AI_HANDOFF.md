@@ -61952,6 +61952,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen41.png`（`shot.py 20444 screen41.png`，1891×1010），窗口已收回托盘。
 - 本版内容：授权流程卡片打磨 —— 授权登录流程卡片新增标题强调竖标、模式胶囊与一次性授权码胶囊框（仅视觉样式，不改变 OAuth 流程与接口）。
 
+## 4.497 v0.2.394：监控与流水「最近调用」数值列打磨 — 耗时三档语义色、首字与 Token 等宽对齐（视觉重做第三十一批）
+
+### 4.497.1 背景
+
+- 监控与流水页「最近调用」表格的耗时 / 首字 / Token 三列全部是同一墨色或弱化色的普通文字，没有等宽对齐，长列表里延迟异常值难以一眼分辨；调用历史页在 v0.2.390 已按三档给耗时上色，两页风格不一致。
+
+### 4.497.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_logs` 最近调用表格：
+  - 耗时列：按延迟三档着色（≤1500ms 成功色 / ≤6000ms 墨色 / >6000ms 警告色）并使用等宽字体。
+  - 首字列：有首字数据（>0）用墨色等宽，缺失（0）保持弱化色等宽。
+  - Token 列：改为弱化色等宽，`输入 / 输出` 数字列对齐。
+
+### 4.497.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.497.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
