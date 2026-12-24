@@ -3047,17 +3047,36 @@ fn fit_text_right(p: &egui::Painter, s: &str, maxw: f32, font: &FontId) -> Strin
 
 /// v0.2.368：复用 v0.2.367 的「键左 · 值右」规格行（带发丝分隔），供生态/设置等信息区统一使用。
 fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
+    // v0.2.443：规格行重做 —— 键名加粗、悬停强调高亮 + 左侧刻度 + 发丝线转强调色。
+    let dark = col.dark;
     for (i, (k, v, mono)) in rows.iter().enumerate() {
         let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
         let p = ui.painter().clone();
         let cy = rr.center().y;
-        p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::ui_font(11.8), col.muted);
+        let hov = rresp.hovered();
+        if hov {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0)),
+                CornerRadius::same(6),
+                pt::a(col.accent, if dark { 0.09 } else { 0.055 }),
+            );
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rr.min.x - 2.0, cy - 6.0), Vec2::new(3.0, 12.0)),
+                CornerRadius::same(2),
+                col.accent,
+            );
+        }
+        p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), if hov { pt::mix(col.muted, col.ink, 0.35) } else { col.muted });
         let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
         let show = fit_right(&p, v, &vf, rr.width() * 0.66);
         p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
         let _ = rresp.on_hover_text(format!("{}：{}", k, v));
         if i + 1 < rows.len() {
-            p.hline(egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0), rr.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.45)));
+            p.hline(
+                egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0),
+                rr.max.y - 0.5,
+                Stroke::new(1.0, if hov { pt::a(col.accent, 0.28) } else { pt::a(col.border, 0.45) }),
+            );
         }
     }
 }
@@ -6316,7 +6335,7 @@ impl NativeApp {
                 let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(hr, CornerRadius::ZERO, pt::a(col.border, 0.60));
                 ui.add_space(6.0);
-                // v0.2.367：信息区统一为「键左值右」的规格行（键 11.8 弱文本，值 12.2 右侧墨色等宽/常规），行间 0.45 alpha 发丝线。
+                // v0.2.443：信息区收进内嵌面板卡片（内凹底 + 协描边 + 微投影 + 顶部高光），行悬停强调高亮。
                 let rows: [(&str, String, bool); 5] = [
                     ("当前配置", self.config_path.display().to_string(), true),
                     ("内核地址", self.base_url.clone(), true),
@@ -6324,19 +6343,56 @@ impl NativeApp {
                     ("版本", self.version.to_string(), true),
                     ("隐私伪装统计", format!("已处理 {} 次 · {} 项", group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests")), group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items"))), false),
                 ];
-                for (i, (k, v, mono)) in rows.iter().enumerate() {
-                    let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-                    let p = ui.painter().clone();
-                    let cy = rr.center().y;
-                    p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), col.muted);
-                    let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
-                    let show = fit_right(&p, v, &vf, rr.width() * 0.66);
-                    p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
-                    let _ = resp.on_hover_text(v.as_str());
-                    if i + 1 < rows.len() {
-                        p.hline(egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0), rr.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.45)));
-                    }
-                }
+                let spec_frame = egui::Frame::new()
+                    .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+                    .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(11, 7))
+                    .shadow(egui::Shadow {
+                        offset: [0, 1],
+                        blur: 4,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (i, (k, v, mono)) in rows.iter().enumerate() {
+                            let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+                            let p = ui.painter().clone();
+                            let cy = rr.center().y;
+                            let hov = resp.hovered();
+                            if hov {
+                                p.rect_filled(
+                                    Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0)),
+                                    CornerRadius::same(6),
+                                    pt::a(col.accent, if col.dark { 0.09 } else { 0.055 }),
+                                );
+                                p.rect_filled(
+                                    Rect::from_min_size(Pos2::new(rr.min.x - 2.0, cy - 6.0), Vec2::new(3.0, 12.0)),
+                                    CornerRadius::same(2),
+                                    col.accent,
+                                );
+                            }
+                            p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), if hov { pt::mix(col.muted, col.ink, 0.35) } else { col.muted });
+                            let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
+                            let show = fit_right(&p, v, &vf, rr.width() * 0.66);
+                            p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
+                            let _ = resp.on_hover_text(v.as_str());
+                            if i + 1 < rows.len() {
+                                p.hline(
+                                    egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0),
+                                    rr.max.y - 0.5,
+                                    Stroke::new(1.0, if hov { pt::a(col.accent, 0.28) } else { pt::a(col.border, 0.45) }),
+                                );
+                            }
+                        }
+                    });
+                let fr = spec_frame.response.rect;
+                ui.painter().hline(
+                    egui::Rangef::new(fr.min.x + 12.0, fr.max.x - 12.0),
+                    fr.min.y + 1.0,
+                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                );
             });
         });
         ui.add_space(10.0);
