@@ -3506,7 +3506,10 @@ impl NativeApp {
                         } else {
                             pill(ui, col, "停用", col.muted);
                         }
-                        if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
+                        if btn_small(ui, col, if on { "停用" } else { "启用" })
+                            .on_hover_text(if on { "停用该站点：暂停其下分组参与调度（不会删除）" } else { "启用该站点：恢复其下分组参与调度" })
+                            .clicked()
+                        {
                             ops.push((
                                 format!("/api/groups/{}", enc(&id)),
                                 Some(json!({"enabled": !on})),
@@ -4485,11 +4488,16 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(c_acc, 20)).size(12.0).color(col.muted).monospace()).on_hover_text(c_acc);
                         let ms = jint(c, "ms");
                         let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.ink } else { col.warn() };
-                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace());
+                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace())
+                            .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 墨色 · 其余警示色）", group_num(ms)));
                         let ttft = jint(c, "ttft_ms");
                         let ttft_txt = if ttft > 0 { format!("{} ms", group_num(ttft)) } else { "-".to_string() };
-                        ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { col.ink } else { col.muted }).monospace());
-                        ui.label(RichText::new(format!("{} / {}", group_num(jint(c, "prompt_tokens")), group_num(jint(c, "completion_tokens")))).size(12.0).color(col.muted).monospace());
+                        ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { col.ink } else { col.muted }).monospace())
+                            .on_hover_text(if ttft > 0 { format!("首字延迟：{} ms（从请求到第一个 token）", group_num(ttft)) } else { "未记录首字延迟（可能为非流式调用或调用失败）".to_string() });
+                        let c_in = jint(c, "prompt_tokens");
+                        let c_out = jint(c, "completion_tokens");
+                        ui.label(RichText::new(format!("{} / {}", group_num(c_in), group_num(c_out))).size(12.0).color(col.muted).monospace())
+                            .on_hover_text(format!("Token 用量：输入 {} · 输出 {}（合计 {}）", group_num(c_in), group_num(c_out), group_num(c_in + c_out)));
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         row_end(ui);
@@ -5608,13 +5616,22 @@ impl NativeApp {
                     ops.push(("/api/sys/awake".into(), Some(json!({"enabled": awake})), if awake { "已开启防休眠".into() } else { "已关闭防休眠".into() }));
                 }
                 ui.horizontal(|ui| {
-                    if btn_small(ui, col, "重载配置").clicked() {
+                    if btn_small(ui, col, "重载配置")
+                        .on_hover_text("重载配置：重新读取 gateway_config.json 并立即应用（POST /api/reload）")
+                        .clicked()
+                    {
                         ops.push(("/api/reload".into(), None, "配置已重载".into()));
                     }
-                    if btn_small(ui, col, "打开配置目录").clicked() {
+                    if btn_small(ui, col, "打开配置目录")
+                        .on_hover_text("在系统文件管理器中打开配置文件所在目录")
+                        .clicked()
+                    {
                         crate::open_config_dir(&self.config_path);
                     }
-                    if btn_small(ui, col, "切换配置文件…").clicked() {
+                    if btn_small(ui, col, "切换配置文件…")
+                        .on_hover_text("切换配置文件：选择另一个 gateway_config.json，校验后重启进程加载新配置")
+                        .clicked()
+                    {
                         // 文件选择 + 写 pending_config.txt，退出后重启进程加载新配置
                         if let Some(p) = crate::pick_config_file_dialog() {
                             match validate_config(&p) {
@@ -5713,10 +5730,16 @@ impl NativeApp {
                         }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
+                            if btn_small(ui, col, if on { "停用" } else { "启用" })
+                                .on_hover_text(if on { "停用该子密钥：暂停其调用（可随时重新启用）" } else { "启用该子密钥：恢复其调用" })
+                                .clicked()
+                            {
                                 ops.push((format!("/api/keys/{}/toggle", enc(&id)), Some(json!({"enabled": !on})), if on { "子密钥已停用".into() } else { "子密钥已启用".into() }));
                             }
-                            if btn_danger(ui, col, "删除").clicked() {
+                            if btn_danger(ui, col, "删除")
+                                .on_hover_text("删除该子密钥：立即失效且不可恢复")
+                                .clicked()
+                            {
                                 self.api.delete(&format!("/api/keys/{}", enc(&id)), Some("子密钥已删除".into()), vec!["stats", "series", "view"]);
                             }
                         });
@@ -5747,7 +5770,10 @@ impl NativeApp {
                 if r_limit.changed() {
                     self.new_key_limit = limit.clone();
                 }
-                if btn_primary(ui, col, "创建子密钥").clicked() {
+                if btn_primary(ui, col, "创建子密钥")
+                    .on_hover_text("创建子密钥：按名称与每日限额新建一枚 API Key（POST /api/keys/new）")
+                    .clicked()
+                {
                     if self.new_key_name.trim().is_empty() {
                         self.toast = Some(("请填写子密钥名称".into(), Instant::now()));
                     } else {
