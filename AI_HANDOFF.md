@@ -62264,6 +62264,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen52.png`（`shot.py 10292 screen52.png`，1891×1010），窗口已收回托盘。
 - 本版内容：插件市场已安装插件卡片标题行语义刻度条 —— 标题行最左侧新增 3×12 语义刻度条（启用态强调色 `col.accent`，停用态弱化色），说明行缩进由 34pt 调整为 44pt 与刻度条对齐。
 
+## 4.508 v0.2.405：账号运维工具条汇总胶囊化（视觉重做第四十二批）
+
+### 4.508.1 背景
+
+- 账号运维页工具条在搜索框与状态筛选之后跟一段弱化小字「全部 N · 可用 N · 冷却 N · 停用 N」，与同页新增的 4 列 KPI 概览条、签到中心工具条的语义胶囊（已签 / 待签 / 跳过 / 失败）语言不一致，三态计数缺乏颜色区分。
+
+### 4.508.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_accounts` 工具条：
+  - 去掉原有的弱化文字汇总，在状态筛选下拉框后留 4pt 间距（项间距 5pt）。
+  - 改为三枚语义胶囊：可用（成功色，>0 亮起，否则弱化）、冷却（警告色，>0 亮起）、停用（信息色，>0 亮起）；数值使用千分位格式化，仅在 summary 存在时绘制。
+
+### 4.508.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.508.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

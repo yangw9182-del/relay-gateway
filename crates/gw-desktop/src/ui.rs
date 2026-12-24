@@ -1261,7 +1261,7 @@ impl NativeApp {
                                 .find(|(a, _)| a == &ak_key)
                                 .map(|(_, b)| !b.trim().is_empty())
                                 .unwrap_or(false);
-                            if btn_small_enabled(ui, col, has_key, "导入 API Key") {
+                            if btn_small_enabled(ui, col, has_key, "导入 API Key", "导入 API Key：用上方粘贴的密钥导入该 Provider 账号") {
                                 let mut im = serde_json::Map::new();
                                 let k = inputs
                                     .iter()
@@ -1746,7 +1746,7 @@ impl NativeApp {
         let tr = Rect::from_min_size(Pos2::new(x - tw_w, cy - 14.5), Vec2::new(tw_w, 29.0));
         let rt = ui
             .interact(tr, egui::Id::new("rg_tb_theme"), Sense::click())
-            .on_hover_text("切换主题");
+            .on_hover_text(format!("切换主题：当前「{}」，点击轮换 8 套主题", label));
         let hov = rt.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2024,8 +2024,13 @@ impl NativeApp {
         let br1 = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, btn_y), Vec2::new(bw, 22.5));
         let br2 = Rect::from_min_size(Pos2::new(br1.max.x + gap, btn_y), Vec2::new(bw, 22.5));
         let btn_stroke = Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(234, 238, 244) });
-        let r1 = ui.interact(br1, egui::Id::new("rg_sb_theme"), Sense::click());
-        let r2 = ui.interact(br2, egui::Id::new("rg_sb_cfg"), Sense::click());
+        let lbl = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
+        let r1 = ui
+            .interact(br1, egui::Id::new("rg_sb_theme"), Sense::click())
+            .on_hover_text(format!("切换主题：当前「{}」，点击轮换 8 套主题", lbl));
+        let r2 = ui
+            .interact(br2, egui::Id::new("rg_sb_cfg"), Sense::click())
+            .on_hover_text("打开配置目录：在系统文件管理器中打开 gateway_config.json 所在目录");
         if r1.hovered() || r2.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -2033,9 +2038,6 @@ impl NativeApp {
         let hov_stroke = Stroke::new(1.0, pt::a(col.accent, 0.48));
         pt::boxed(&p, br1, 8, if r1.hovered() { hov_fill } else { col.surface }, if r1.hovered() { hov_stroke } else { btn_stroke });
         pt::boxed(&p, br2, 8, if r2.hovered() { hov_fill } else { col.surface }, if r2.hovered() { hov_stroke } else { btn_stroke });
-        let lbl = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
-        let r1 = r1.on_hover_text(format!("切换主题：当前「{}」，点击轮换 8 套主题", lbl));
-        let r2 = r2.on_hover_text("打开配置目录：在系统文件管理器中打开 gateway_config.json 所在目录");
         let ic1 = if r1.hovered() { col.accent } else { muted_fg };
         let ic2 = if r2.hovered() { col.accent } else { muted_fg };
         pt::icon(&p, Rect::from_center_size(Pos2::new(br1.min.x + 17.0, br1.center().y), Vec2::splat(13.0)), Icon::Palette, ic1, 1.4);
@@ -2576,9 +2578,9 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
 }
 
 /// 小号次级按钮（带禁用态：禁用时中性底 + 淡字，且不可点击）
-fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bool {
-    let clicked = if enabled {
-        btn_small(ui, col, text).clicked()
+fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: &str) -> bool {
+    let resp = if enabled {
+        btn_small(ui, col, text)
     } else {
         btn_shell(
             ui,
@@ -2595,13 +2597,13 @@ fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bo
                 )
             },
         )
-        .clicked()
     };
-    enabled && clicked
+    let resp = resp.on_hover_text(if enabled { tip.to_string() } else { format!("暂不可用：{}", tip) });
+    enabled && resp.clicked()
 }
 
 /// 主操作按钮（带禁用态 + 悬停反馈）
-fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bool {
+fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: &str) -> bool {
     if enabled {
         let resp = btn_shell(
             ui,
@@ -2619,9 +2621,9 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> 
                 )
             },
         );
-        return resp.clicked();
+        return resp.on_hover_text(tip).clicked();
     }
-    btn_shell(
+    let resp = btn_shell(
         ui,
         egui::vec2(11.0, 5.0),
         8,
@@ -2636,6 +2638,7 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> 
             )
         },
     );
+    resp.on_hover_text(format!("暂不可用：{}", tip));
     false
 }
 
@@ -2727,7 +2730,7 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     };
     let hov_stroke = if selected { Stroke::new(1.0, pt::a(col.accent, 0.85)) } else { Stroke::new(1.0, pt::a(col.accent, 0.45)) };
     let act_fill = if selected { col.accent_soft(if col.dark { 84 } else { 62 }) } else { pt::mix(col.surface, col.ink, if col.dark { 0.12 } else { 0.08 }) };
-    btn_shell(
+    let resp = btn_shell(
         ui,
         egui::vec2(10.0, 4.0),
         14,
@@ -2738,7 +2741,12 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
                     .corner_radius(CornerRadius::same(14)),
             )
         },
-    )
+    );
+    resp.on_hover_text(if selected {
+        format!("当前已选中：{}", text)
+    } else {
+        format!("点击选择：{}", text)
+    })
     .clicked()
 }
 
@@ -3837,7 +3845,7 @@ impl NativeApp {
                             if cresp.changed() {
                                 fl.callback_in = cb_in.clone();
                             }
-                            if btn_primary_enabled(ui, col, !fl.callback_in.trim().is_empty(), "提交回调") {
+                            if btn_primary_enabled(ui, col, !fl.callback_in.trim().is_empty(), "提交回调", "提交回调：用粘贴的完整回调 URL 完成本次授权") {
                                 submit_cb = true;
                             }
                         });
@@ -3927,7 +3935,7 @@ impl NativeApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let can = !form.access_token.trim().is_empty();
-                    if btn_primary_enabled(ui, col, can, "保存并导入") {
+                    if btn_primary_enabled(ui, col, can, "保存并导入", "保存并导入：校验并导入该 access_token 为账号") {
                         save = true;
                     }
                     if !can {
