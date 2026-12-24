@@ -23,51 +23,81 @@ pub(super) fn head(
     let dark = col.dark;
     let sf = pt::ui_font(11.0);
     // 标题已由通用卡片头绘制；这里只画模式切换（右）与动态说明（左）
-    let mut mx = r.max.x - 2.0;
+    // v0.2.432：视图模式改为分段轨道（轨道底 + 强调色晕染滑块 + 顶部高光），与流量卡/健康卡保持一致。
+    let tf = pt::ui_font(11.0);
+    let gap = 2.0f32;
+    let inset = 3.0f32;
+    let mut items: Vec<(&str, &str, f32)> = Vec::new();
+    let mut total = inset * 2.0;
     for m in modes.iter().rev() {
-        let active = mode == *m;
         let label = dash::mode_label(m);
-        let f = pt::ui_font(10.5);
-        let w = pt::tw(p, label, &f) + 12.0;
-        if mx - w < r.min.x + 60.0 {
+        let w = pt::tw(p, label, &tf) + 16.0;
+        let used = total + w + if items.is_empty() { 0.0 } else { gap };
+        if r.max.x - 2.0 - used < r.min.x + 60.0 {
             break;
         }
-        let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 19.0));
-        mx -= w + 2.0;
-        let resp = ui.interact(mr, egui::Id::new(("ovm", key, "mode", *m)), Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if active {
-            pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
-        } else if resp.hovered() {
-            pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
-        }
-        p.text(mr.center(), Align2::CENTER_CENTER, label, f, if active { col.accent } else { col.muted });
-        if resp.clicked() {
-            if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
-                inst.mode = m.to_string();
-                out.dirty = true;
+        total = used;
+        items.push((m, label, w));
+    }
+    items.reverse();
+    let mut mx = r.max.x - 2.0;
+    if !items.is_empty() {
+        let track = Rect::from_min_size(Pos2::new(r.max.x - 2.0 - total, r.min.y), Vec2::new(total, 30.0));
+        let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
+        pt::shadow(p, track, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
+        pt::boxed(p, track, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+        let mut ix = track.min.x + inset;
+        for (m, label, w) in items.iter() {
+            let active = mode == *m;
+            let ir = Rect::from_min_size(Pos2::new(ix, track.min.y + inset), Vec2::new(*w, 30.0 - inset * 2.0));
+            ix += *w + gap;
+            let resp = ui.interact(ir, egui::Id::new(("ovm", key, "mode", *m)), Sense::click())
+                .on_hover_text(format!("切换到「{}」视图{}", label, if active { "（当前）" } else { "" }));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if active {
+                pt::shadow(p, ir, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
+                let fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.20 } else { 0.10 });
+                pt::boxed(p, ir, 8, fill, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+                p.hline(egui::Rangef::new(ir.min.x + 4.0, ir.max.x - 4.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+            } else if resp.hovered() {
+                let hf = pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 });
+                pt::boxed(p, ir, 8, hf, Stroke::new(1.0, pt::a(col.accent, 0.25)));
+            }
+            let fg = if active { col.accent } else if resp.hovered() { col.ink } else { col.muted };
+            p.text(ir.center(), Align2::CENTER_CENTER, label, tf.clone(), fg);
+            if resp.clicked() {
+                if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
+                    inst.mode = m.to_string();
+                    out.dirty = true;
+                }
             }
         }
+        mx = track.min.x - 4.0;
     }
     if !sub.is_empty() {
         let sub_max = mx - (r.min.x + 2.0) - 10.0;
         if sub_max > 40.0 {
             let ts = fit_text(p, sub, sub_max, &sf);
-            p.text(Pos2::new(r.min.x + 2.0, r.min.y + 11.0), Align2::LEFT_CENTER, ts, sf, col.muted);
+            p.text(Pos2::new(r.min.x + 2.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts, sf, col.muted);
         }
     }
-    r.min.y + 24.0
+    r.min.y + 34.0
 }
 
 fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &str) -> bool {
-    let f = pt::ui_font(10.5);
+    // v0.2.432：链接改为 11 号，悬停显示强调色柔底胶囊 + 细下划线。
+    let f = pt::ui_font(11.0);
     let w = pt::tw(p, label, &f);
-    let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 4.0, r.max.y - 18.0), Vec2::new(w + 4.0, 16.0));
-    let resp = ui.interact(lr, id, Sense::click());
+    let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 10.0, r.max.y - 20.0), Vec2::new(w + 10.0, 18.0));
+    let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
+    let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(lr, CornerRadius::same(6), col.accent_soft(if col.dark { 36 } else { 22 }));
+        let tx0 = lr.center().x - w * 0.5;
+        p.hline(egui::Rangef::new(tx0, tx0 + w - 10.0), lr.max.y - 4.0, Stroke::new(1.0, pt::a(col.accent, 0.55)));
     }
     p.text(lr.center(), Align2::CENTER_CENTER, label, f, if resp.hovered() { col.ink } else { col.accent });
     resp.clicked()
@@ -132,7 +162,7 @@ fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row
 
 #[allow(clippy::too_many_arguments)]
 fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
-    let mut buckets: [(&str, f64, f64); 5] = [("fast 极速", 0.0, 0.0), ("normal 正常", 0.0, 0.0), ("slow 慢速", 0.0, 0.0), ("未分级", 0.0, 0.0), ("其他", 0.0, 0.0)];
+    let mut buckets: [(&str, f64, f64); 5] = [("快速", 0.0, 0.0), ("标准", 0.0, 0.0), ("慢速", 0.0, 0.0), ("未分级", 0.0, 0.0), ("其他", 0.0, 0.0)];
     for g in &d.groups {
         let t = jstr(g, "tier").to_ascii_lowercase();
         let idx = match t.as_str() {
@@ -150,7 +180,7 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let total_alive: f64 = buckets.iter().map(|b| b.2).sum();
     let sub = if d.groups.is_empty() { "正在采样站点…".to_string() } else { format!("已采样 {} 个启用站点 · 活号合计 {}", fmt_int(d.groups.len() as i64), fmt_int(total_alive as i64)) };
     let body_top = head(app, ui, col, p, r, key, "站点分级与活号分布", &sub, &["column", "bar", "donut", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(body_top + 2.0 - 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
         return;
     }
@@ -179,9 +209,9 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
 
 fn idx_of(name: &str) -> usize {
     match name.chars().next() {
-        Some('f') => 0,
-        Some('n') => 1,
-        Some('s') => 2,
+        Some('快') => 0,
+        Some('标') => 1,
+        Some('慢') => 2,
         Some('未') => 3,
         _ => 4,
     }
@@ -221,7 +251,13 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             let alive = jf(g, "alive");
             let accts = jf(g, "accounts");
             let tier = jstr(g, "tier");
-            let tl = if tier.is_empty() { "未分级".to_string() } else { tier.to_string() };
+            let tl = match tier {
+                "" => "未分级".to_string(),
+                "fast" => "快速".to_string(),
+                "normal" => "标准".to_string(),
+                "slow" => "慢速".to_string(),
+                other => other.to_string(),
+            };
             entries.push((name, alive, format!("{} / {} 活号 · {tl}", fmt_int(alive as i64), fmt_int(accts as i64))));
         }
     }
@@ -278,7 +314,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     // 只看失败开关
     let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
-    let resp = ui.interact(tr, egui::Id::new(("ovm", key, "failonly")), Sense::click());
+    let resp = ui.interact(tr, egui::Id::new(("ovm", key, "failonly")), Sense::click())
+        .on_hover_text("只看失败：仅显示失败的调用记录，再次点击恢复全部");
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -309,13 +346,14 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let mf = pt::mono_font(10.5);
     let mut yy = body.min.y + 8.0;
     let rh = 20.0;
-    for c in rows {
+    for (ri, c) in rows.iter().enumerate() {
         if yy + 4.0 > body.max.y {
             break;
         }
         let ok = jbool(c, "ok");
         let ts = jint(c, "ts");
         let ms = jint(c, "ms");
+        let row_r = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.0), Pos2::new(body.max.x - 2.0, yy + 9.0));
         p.circle_filled(Pos2::new(body.min.x + 5.0, yy), 3.0, if ok { Tone::Green.c500() } else { Tone::Rose.c500() });
         p.text(Pos2::new(body.min.x + 14.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), col.muted);
         let model = jstr(c, "model");
@@ -327,6 +365,13 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let name = fit_text(p, if model.is_empty() { "（未知模型）" } else { model }, name_max.max(20.0), &f);
         p.text(Pos2::new(body.min.x + 50.0, yy), Align2::LEFT_CENTER, name, f.clone(), col.ink);
         p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, right_txt, mf.clone(), if ok { col.muted } else { Tone::Rose.c600() });
+        let mfull = if model.is_empty() { "（未知模型）" } else { model };
+        let row_hint = if ok {
+            format!("{} · {} · 成功 · {} ms", fmt_hm(ts), mfull, ms)
+        } else {
+            format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
+        };
+        ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
         yy += rh;
     }
 }
@@ -360,15 +405,18 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let mut nx = r.min.x + 2.0;
     let fy = r.max.y - 8.0;
     if running {
-        ch::badge(p, nx, fy, "正在后台分批执行签到…", Tone::Blue.c600(), pt::a(Tone::Blue.c500(), 0.14));
+        let bw = ch::badge(p, nx, fy, "正在后台分批执行签到…", Tone::Blue.c600(), pt::a(Tone::Blue.c500(), 0.14));
+        ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(bw, 18.0)), egui::Id::new(("ovm", key, "ckb", 0)), Sense::hover()).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
         nx += 140.0;
     }
     if degraded > 0.0 {
         let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), Tone::Amber.c600(), pt::a(Tone::Amber.c500(), 0.14));
+        ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 1)), Sense::hover()).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
         nx += w + 6.0;
     }
     if normal_tokens > 0.0 && nx + 120.0 < r.max.x {
-        ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), Tone::Violet.c600(), pt::a(Tone::Violet.c500(), 0.12));
+        let w = ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), Tone::Violet.c600(), pt::a(Tone::Violet.c500(), 0.12));
+        ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 2)), Sense::hover()).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
     }
 }
 
@@ -385,7 +433,7 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     let sub = if by.is_empty() {
         if enabled || enabled_flag { "暂无用量记录".to_string() } else { "启用用量账本后可看按模型统计".to_string() }
     } else {
-        format!("{} 个模型 · 按请求数排序", by.len())
+        format!("{} 个模型 · 按请求数排序", fmt_int(by.len() as i64))
     };
     let body_top = head(app, ui, col, p, r, key, "模型热度", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
@@ -427,8 +475,22 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
         total_fail += 1.0;
         let kind = jstr(c, "err_kind");
         let status = jint(c, "status");
-        let key_s = if !kind.is_empty() {
-            kind.to_string()
+        let kind_disp = match kind {
+            "auth" => "鉴权失败（密钥失效）",
+            "rate" => "限速（429）",
+            "net" => "网络超时 / 连接失败",
+            "upstream" => "上游服务错误",
+            "nobal" => "余额 / 额度不足",
+            "model" => "模型不可用",
+            "fake" => "假成功（返回内容异常）",
+            "client" => "客户端请求问题",
+            "refusal" => "内容安全拒答",
+            "unavailable" => "服务暂不可用",
+            "" => "",
+            other => other,
+        };
+        let key_s = if !kind_disp.is_empty() {
+            kind_disp.to_string()
         } else if status > 0 {
             format!("HTTP {status}")
         } else {
@@ -465,7 +527,7 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     let mut free: Vec<&Value> = d.models.iter().filter(|m| jbool(m, "free")).collect();
     free.sort_by(|a, b| jf(b, "accounts_alive").partial_cmp(&jf(a, "accounts_alive")).unwrap_or(std::cmp::Ordering::Equal));
     let total_alive: f64 = free.iter().map(|m| jf(m, "accounts_alive")).sum();
-    let sub = format!("{} 个免费模型 · {} 个活号可用", free.len(), fmt_int(total_alive as i64));
+    let sub = format!("{} 个免费模型 · {} 个活号可用", fmt_int(free.len() as i64), fmt_int(total_alive as i64));
     let body_top = head(app, ui, col, p, r, key, "免费模型", &sub, &["bar", "column", "donut", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
