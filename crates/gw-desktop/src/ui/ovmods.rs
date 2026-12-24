@@ -58,7 +58,8 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let mut hit = None;
     for (i, l) in labels.iter().enumerate() {
         let r = Rect::from_min_size(Pos2::new(rect.min.x + i as f32 * cw, rect.min.y), Vec2::new(cw, rect.height()));
-        let resp = ui.interact(r, egui::Id::new(("ovseg", rect.min.x as i32, rect.min.y as i32, i, active)), Sense::click());
+        let resp = ui.interact(r, egui::Id::new(("ovseg", rect.min.x as i32, rect.min.y as i32, i, active)), Sense::click())
+            .on_hover_text(format!("切换到「{}」时间窗口{}", l, if i == active { "（当前）" } else { "" }));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -104,7 +105,15 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let settings = stats.get("settings").cloned().unwrap_or(Value::Null);
     let balance_pool = {
         let s = jstr(&settings, "balance_pool").to_string();
-        if s.is_empty() { "round-robin".to_string() } else { s }
+        let raw = if s.is_empty() { "round-robin".to_string() } else { s };
+        match raw.as_str() {
+            "all" => "号池：全部".to_string(),
+            "fast" => "号池：快速".to_string(),
+            "slow" => "号池：慢速".to_string(),
+            "round-robin" => "号池：轮询".to_string(),
+            "" => "号池：全部".to_string(),
+            other => format!("号池：{}", other),
+        }
     };
     let selftest = stats.get("selftest").cloned().unwrap_or(Value::Null);
     let w = r.width();
@@ -139,7 +148,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     };
     let mf = FontId::monospace(11.5);
     let lf = pt::ui_font(12.0);
-    let pill_h = 21.0;
+    let pill_h = 22.0;
     let st_label = "服务运行中";
     let st_w = pt::tw(p, st_label, &pt::bold_font(11.0)) + 24.0;
     let bp_w = pt::tw(p, &balance_pool, &pt::ui_font(11.0)) + 18.0;
@@ -168,24 +177,28 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let top = ct + ((bot - btn_area - ct - block_h) * 0.5).max(0.0);
 
     // 标题（v0.2.363：上方加一行等宽眉题，标题/状态区层次更清晰）
+    // v0.2.426：主视觉标题区重做 —— 强调色眉标、双层光晕竖条与 22pt 主标题，视觉锚点更突出。
     let ty = top + 29.0;
-    pt::tmono_l(p, "LOCAL GATEWAY · CONTROL", lx, top + 7.0, 9.5, pt::a(muted, 0.85));
-    p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 10.0), Vec2::new(3.0, 20.0)), CornerRadius::same(2), col.accent);
-    pt::tl(p, "控制总览", lx + 11.0, ty, 20.0, true, col.ink);
+    pt::tmono_l(p, "LOCAL GATEWAY · CONTROL", lx, top + 6.0, 9.0, pt::a(col.accent, 0.80));
+    p.rect_filled(Rect::from_min_size(Pos2::new(lx - 3.0, ty - 13.0), Vec2::new(9.0, 26.0)), CornerRadius::same(5), col.accent_soft(18));
+    p.rect_filled(Rect::from_min_size(Pos2::new(lx - 1.0, ty - 11.0), Vec2::new(5.0, 22.0)), CornerRadius::same(3), col.accent_soft(30));
+    p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 11.0), Vec2::new(3.0, 22.0)), CornerRadius::same(2), col.accent);
+    pt::tl(p, "控制总览", lx + 13.0, ty, 22.0, true, col.ink);
 
     // 状态胶囊行
     let py = top + 42.0 + 6.0;
     let mut x = lx;
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
-        pt::boxed(p, pr, 11, pt::a(col.ok(), if dark { 0.16 } else { 0.12 }), Stroke::new(1.0, pt::a(col.ok(), 0.32)));
+        pt::boxed(p, pr, 12, pt::a(col.ok(), if dark { 0.16 } else { 0.12 }), Stroke::new(1.0, pt::a(col.ok(), 0.32)));
+        p.circle_filled(Pos2::new(pr.min.x + 12.0, pr.center().y), 5.6, pt::a(col.ok(), if dark { 0.28 } else { 0.20 }));
         p.circle_filled(Pos2::new(pr.min.x + 12.0, pr.center().y), 3.2, col.ok());
         pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, col.ok());
         x = pr.max.x + 6.0;
     }
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w, pill_h));
-        pt::boxed(p, pr, 11, col.accent_soft(if dark { 40 } else { 26 }), Stroke::new(1.0, pt::a(col.accent, 0.28)));
+        pt::boxed(p, pr, 12, col.accent_soft(if dark { 40 } else { 26 }), Stroke::new(1.0, pt::a(col.accent, 0.28)));
         pt::tl(p, &balance_pool, pr.min.x + 9.0, pr.center().y, 11.0, false, col.accent);
         x = pr.max.x + 6.0;
     }
@@ -194,7 +207,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         if x + tw + 18.0 <= left_max {
             let tone = if *ok { Tone::Green } else { Tone::Rose };
             let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 18.0, pill_h));
-            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.18 } else { 0.12 }), Stroke::new(1.0, pt::a(tone.c500(), 0.30)));
+            pt::boxed(p, pr, 12, pt::a(tone.c500(), if dark { 0.18 } else { 0.12 }), Stroke::new(1.0, pt::a(tone.c500(), 0.30)));
             pt::tl(p, label, pr.min.x + 9.0, pr.center().y, 11.0, false, if dark { tone.c500() } else { tone.c600() });
         }
     }
@@ -207,14 +220,18 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let chip_fg = col.ink;
     pt::tl(p, lab1, lx, cy, 12.0, false, muted);
     let cp = Rect::from_min_size(Pos2::new(chip1_x, cy - 11.0), Vec2::new(ep_w, 22.0));
-    pt::boxed(p, cp, 11, chip_bg, Stroke::new(1.0, chip_bd));
+    // v0.2.426：地址/密钥芯片改为 12 圆角 + 微投影，悬停时叠加强调色描边。
+    pt::shadow(p, cp, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
+    pt::boxed(p, cp, 12, chip_bg, Stroke::new(1.0, chip_bd));
     let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
-    let resp = ui.interact(cp, egui::Id::new(("ovm", key, "ep")), Sense::click());
+    let resp = ui
+        .interact(cp, egui::Id::new(("ovm", key, "ep")), Sense::click())
+        .on_hover_text(format!("接入地址：{ep}\n点击复制到剪贴板"));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(cp, CornerRadius::same(11), col.accent_soft(if dark { 26 } else { 16 }));
-        p.rect(cp, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
+        p.rect_filled(cp, CornerRadius::same(12), col.accent_soft(if dark { 26 } else { 16 }));
+        p.rect(cp, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, if resp.hovered() { col.accent } else { muted }, 1.25);
     if resp.clicked() {
@@ -228,12 +245,19 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     };
     pt::tl(p, lab2, k_lab_x, k_cy, 12.0, false, muted);
     let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
-    pt::boxed(p, kr, 11, chip_bg, Stroke::new(1.0, chip_bd));
-    let kresp = ui.interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click());
+    pt::shadow(p, kr, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
+    pt::boxed(p, kr, 12, chip_bg, Stroke::new(1.0, chip_bd));
+    let kresp = ui
+        .interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click())
+        .on_hover_text(if raw_key.is_empty() {
+            "入口密钥：当前未设置（免 Bearer 直连）".to_string()
+        } else {
+            "入口密钥：已脱敏显示\n点击复制完整密钥到剪贴板".to_string()
+        });
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(kr, CornerRadius::same(11), col.accent_soft(if dark { 26 } else { 16 }));
-        p.rect(kr, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
+        p.rect_filled(kr, CornerRadius::same(12), col.accent_soft(if dark { 26 } else { 16 }));
+        p.rect(kr, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
     let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
@@ -270,41 +294,70 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         btn_rects[3] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top + btn_h + gap), Vec2::new(bw, btn_h));
     }
     if !compact {
-        p.vline(bx1 - 10.0, egui::Rangef::new(ct + 8.0, bot - 8.0), Stroke::new(1.0, pt::a(col.border, 0.55)));
+        p.vline(bx1 - 10.0, egui::Rangef::new(ct + 8.0, bot - 8.0), Stroke::new(1.0, pt::a(col.border, 0.62)));
+        p.vline(bx1 - 9.0, egui::Rangef::new(ct + 14.0, bot - 14.0), Stroke::new(1.0, pt::a(col.accent, 0.16)));
     }
     for (i, (label, icon, tone, primary)) in actions.iter().enumerate() {
         let br = btn_rects[i];
         if br.max.y > r.max.y - 2.0 {
             continue;
         }
-        let resp = ui.interact(br, egui::Id::new(("ovm", key, "act", i)), Sense::click());
+        let act_hint = match i {
+            0 => "向网关自身发送一次快速自检请求（POST /api/test）",
+            1 => "刷新代理出口测速（POST /api/proxy/refresh）",
+            2 => "热重载网关配置（POST /api/reload）",
+            _ => "跳转到签到中心页面",
+        };
+        let resp = ui.interact(br, egui::Id::new(("ovm", key, "act", i)), Sense::click()).on_hover_text(act_hint);
         let hov = resp.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        // v0.2.426：快捷操作重做 —— 图标徽章 + 左对齐文案；主按钮强调色投影与顶部高光，次按钮 10 圆角 + 悬停浮起投影。
         let txt_w = pt::tw(p, label, &pt::bold_font(12.5));
         let mut draw_r = br;
         if hov && app.motion.enabled && !app.motion.reduce_motion {
             draw_r = br.translate(Vec2::new(0.0, -1.0));
         }
+        let badge_ok = draw_r.width() >= txt_w + 24.0 + 8.0 + 24.0;
+        let content_w = if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };
+        let gx = draw_r.center().x - content_w / 2.0;
+        let label_x = if badge_ok { gx + 32.0 } else { gx + 20.0 };
         if *primary {
             let base = col.accent;
             let fill = if hov { pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.14 }) } else { base };
-            pt::shadow(p, draw_r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 24 }));
-            p.rect_filled(draw_r, CornerRadius::same(9), fill);
+            let sk = if hov { pt::a(col.accent, if dark { 0.56 } else { 0.40 }) } else { Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 26 }) };
+            pt::shadow(p, draw_r, 10, [0, if hov { 3 } else { 2 }], if hov { 12 } else { 8 }, sk);
+            p.rect_filled(draw_r, CornerRadius::same(10), fill);
+            p.hline(egui::Rangef::new(draw_r.min.x + 10.0, draw_r.max.x - 10.0), draw_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 30 } else { 44 })));
             let fg = pt::primary_fg(col);
-            let gx = draw_r.center().x - (14.0 + 6.0 + txt_w) / 2.0;
-            pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, fg, 1.5);
-            pt::tl(p, label, gx + 20.0, draw_r.center().y, 12.5, true, fg);
+            if badge_ok {
+                let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
+                p.rect_filled(bb, CornerRadius::same(7), Color32::from_white_alpha(if dark { 26 } else { 40 }));
+                pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(14.0)), *icon, fg, 1.6);
+            } else {
+                pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, fg, 1.5);
+            }
+            pt::tl(p, label, label_x, draw_r.center().y, 12.5, true, fg);
         } else {
             let base = if dark { col.elevated } else { col.surface };
             let fill = if hov { col.hover() } else { base };
-            pt::boxed(p, draw_r, 9, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
+            if hov {
+                pt::shadow(p, draw_r, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 18 }));
+            } else {
+                pt::shadow(p, draw_r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
+            }
+            pt::boxed(p, draw_r, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
             let fg = col.ink;
             let ic = if i == 2 { if hov { col.ink } else { muted } } else if i == 0 { Tone::Blue.c500() } else { tone.c500() };
-            let gx = draw_r.center().x - (14.0 + 6.0 + txt_w) / 2.0;
-            pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, ic, 1.5);
-            pt::tl(p, label, gx + 20.0, draw_r.center().y, 12.5, true, fg);
+            if badge_ok {
+                let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
+                p.rect_filled(bb, CornerRadius::same(7), pt::a(ic, if dark { 0.22 } else { 0.12 }));
+                pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(14.0)), *icon, ic, 1.6);
+            } else {
+                pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, ic, 1.5);
+            }
+            pt::tl(p, label, label_x, draw_r.center().y, 12.5, true, fg);
         }
         if resp.clicked() {
             match i {
@@ -365,7 +418,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             continue;
         }
         let id = egui::Id::new(("ovm", key, "kpi", i));
-        let resp = ui.interact(cr, id, Sense::click());
+        let resp = ui.interact(cr, id, Sense::click())
+            .on_hover_text(format!("{}：{}\n点击打开对应页面", label, hint));
         let hov = resp.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -446,7 +500,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let w = pt::tw(p, label, &f) + 14.0;
         let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 20.0));
         mx -= w + 2.0;
-        let resp = ui.interact(mr, egui::Id::new(("ovm", key, "tmode", mid)), Sense::click());
+        let resp = ui.interact(mr, egui::Id::new(("ovm", key, "tmode", mid)), Sense::click())
+            .on_hover_text(format!("切换到「{}」视图{}", label, if active { "（当前）" } else { "" }));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -568,6 +623,14 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let failing = jint(&ck, "failing");
     let wildcard = jbool(&settings, "wildcard_fallback");
     let scope = jstr(&settings, "proxy_scope").to_string();
+    let scope_disp = match scope.as_str() {
+        "cn" => "国内".to_string(),
+        "foreign" => "海外".to_string(),
+        "all" => "全部".to_string(),
+        "off" => "关闭".to_string(),
+        "" => "—".to_string(),
+        other => other.to_string(),
+    };
     // 请求成功率优先；没有请求数据时回退到站点存活率
     let req = stats.get("req").cloned().unwrap_or(Value::Null);
     let req_ok = jf(&req, "ok");
@@ -593,7 +656,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         let w = pt::tw(p, label, &f) + 14.0;
         let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 20.0));
         mx -= w + 2.0;
-        let resp = ui.interact(mr, egui::Id::new(("ovm", key, "hmode", mid)), Sense::click());
+        let resp = ui.interact(mr, egui::Id::new(("ovm", key, "hmode", mid)), Sense::click())
+            .on_hover_text(format!("切换到「{}」视图{}", label, if active { "（当前）" } else { "" }));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -623,7 +687,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 ch::Row::new("签到异常", failing as f64, format!("{failing} 站"), if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c500() }),
             ];
             for c in countries.iter().take(4) {
-                rows.push(ch::Row::new(jstr(c, "code"), jf(c, "n"), fmt_int(jf(c, "n") as i64), Tone::Violet.c500()));
+                let c_code = jstr(c, "code");
+                let c_disp = if c_code.is_empty() || c_code == "??" { "未知".to_string() } else { c_code.to_string() };
+                rows.push(ch::Row::new(c_disp, jf(c, "n"), fmt_int(jf(c, "n") as i64), Tone::Violet.c500()));
             }
             ch::hbar(p, body, &rows, col, 24.0);
         }
@@ -632,7 +698,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let mut yy = body.min.y + 8.0;
             for (k, v) in [
                 ("站点存活率", format!("{site_ratio:.1}%（{} / {}）", fmt_int(alive as i64), fmt_int(groups as i64))),
-                ("代理作用域", if scope.is_empty() { "—".into() } else { scope.clone() }),
+                ("代理作用域", scope_disp.clone()),
                 ("通配模型兜底", if wildcard { "已启用".into() } else { "已关闭".into() }),
                 ("签到异常站点", format!("{failing} 站")),
                 ("出口库存", format!("{} 活 / {} 总", fmt_int(pool_alive as i64), fmt_int(pool_total as i64))),
@@ -659,13 +725,24 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
                 ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { Tone::Green } else { Tone::Amber }, true),
-                ("代理作用域", if scope.is_empty() { "—".to_string() } else { scope.clone() }, Tone::Blue, true),
+                ("代理作用域", scope_disp.clone(), Tone::Blue, true),
                 ("签到异常", if failing > 0 { format!("{failing} 站") } else { "无异常".to_string() }, if failing > 0 { Tone::Rose } else { Tone::Green }, false),
             ] {
                 if yy + 8.0 > body.max.y {
                     break;
                 }
                 p.circle_filled(Pos2::new(lx + 3.0, yy), 2.6, tone.c500());
+                let leg_tip = match k {
+                    "通配兜底" => format!("通配模型兜底：{}（找不到精确匹配的模型时是否允许按通配规则回退）", v),
+                    "代理作用域" => format!("代理作用域：{}（{}，当前出口代理范围）", v, if scope.is_empty() { "未设置".to_string() } else { scope.clone() }),
+                    "签到异常" => format!("签到异常：{}（近 24 小时内签到失败的站点数）", v),
+                    _ => format!("{}：{}", k, v),
+                };
+                let _ = ui.interact(
+                    Rect::from_min_max(Pos2::new(lx - 2.0, yy - 8.0), Pos2::new(body.max.x - 2.0, yy + 8.0)),
+                    egui::Id::new(("ovm", key, "hleg", k)),
+                    Sense::hover(),
+                ).on_hover_text(leg_tip);
                 p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.5), if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
@@ -679,7 +756,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let lrf = pt::ui_font(10.5);
                 let lrw = pt::tw(p, "管理出口 →", &lrf) + 4.0;
                 let lr = Rect::from_min_size(Pos2::new(body.max.x - lrw - 2.0, cy0 - 8.0), Vec2::new(lrw, 16.0));
-                let resp = ui.interact(lr, egui::Id::new(("ovm", key, "pool")), Sense::click());
+                let resp = ui.interact(lr, egui::Id::new(("ovm", key, "pool")), Sense::click()).on_hover_text("前往「代理出口池」页面管理出口");
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -697,7 +774,25 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                         break;
                     }
                     let n = jf(c, "n");
-                    p.text(Pos2::new(body.min.x + 2.0, by), Align2::LEFT_CENTER, jstr(c, "code"), pt::mono_font(10.5), col.ink);
+                    let c_code = jstr(c, "code");
+                    let c_unknown = c_code.is_empty() || c_code == "??";
+                    let c_disp = if c_unknown { "未知" } else { c_code };
+                    let c_total: f64 = countries.iter().map(|x| jf(x, "n")).sum::<f64>().max(1.0);
+                    let _ = ui.interact(
+                        Rect::from_min_max(Pos2::new(body.min.x, by - 7.0), Pos2::new(body.max.x, by + 7.0)),
+                        egui::Id::new(("ovm", key, "ctry", c_code)),
+                        Sense::hover(),
+                    ).on_hover_text(format!(
+                        "活跃出口地区 {}：{} 个出口（占全部活跃出口 {:.1}%）",
+                        if c_unknown { "未知（未识别国家 / 地区代码）" } else { c_code },
+                        fmt_int(n as i64),
+                        n / c_total * 100.0
+                    ));
+                    if c_unknown {
+                        p.text(Pos2::new(body.min.x + 2.0, by), Align2::LEFT_CENTER, c_disp, pt::ui_font(10.5), col.muted);
+                    } else {
+                        p.text(Pos2::new(body.min.x + 2.0, by), Align2::LEFT_CENTER, c_disp, pt::mono_font(10.5), col.ink);
+                    }
                     let tx0 = body.min.x + 34.0;
                     let tx1 = body.max.x - 44.0;
                     if tx1 > tx0 {
@@ -747,7 +842,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if *tag == "api" {
             let cr = Rect::from_center_size(Pos2::new(r.max.x - 12.0, y), Vec2::splat(18.0));
             pt::icon(p, Rect::from_center_size(cr.center(), Vec2::splat(12.0)), Icon::Copy, muted, 1.3);
-            let resp = ui.interact(cr, egui::Id::new(("ovm", key, "api")), Sense::click());
+            let resp = ui.interact(cr, egui::Id::new(("ovm", key, "api")), Sense::click()).on_hover_text("点击复制 API 地址");
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -765,7 +860,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let b1 = Rect::from_min_size(Pos2::new(r.min.x + 2.0, by), Vec2::new(bw - 4.0, bh));
     let b2 = Rect::from_min_size(Pos2::new(r.min.x + 2.0 + bw + 2.0, by), Vec2::new(bw - 4.0, bh));
     for (i, (label, br)) in [("重置冷却状态", b1), ("复制 cURL", b2)].iter().enumerate() {
-        let resp = ui.interact(*br, egui::Id::new(("ovm", key, "cbtn", i)), Sense::click());
+        let resp = ui.interact(*br, egui::Id::new(("ovm", key, "cbtn", i)), Sense::click()).on_hover_text(if i == 0 { "重置全部账号的冷却状态（POST /api/recheck）" } else { "复制 cURL 调用示例到剪贴板" });
         let hov = resp.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -802,6 +897,14 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         ("拉取新出口", Icon::Globe, Tone::Violet, false),
         ("全部换绑", Icon::Pip, Tone::Rose, armed),
     ];
+    let ops_hint = [
+        "一键签到：立即运行全部站点的签到任务",
+        "测速出口：校验并刷新代理出口池延迟",
+        "热重载：重新读取网关配置文件",
+        "在线试调：向网关自身发送一次模型自检请求",
+        "拉取新出口：从上游拉取并注册新的代理出口",
+        "全部换绑：把出口重新绑定到各托管账号（需再点一次确认）",
+    ];
     let gx0 = r.min.x;
     let gy0 = r.min.y + 4.0;
     let avail_w = r.width();
@@ -818,7 +921,8 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         if br.max.y > r.max.y + 1.0 {
             continue;
         }
-        let resp = ui.interact(br, egui::Id::new(("ovm", "ops", i)), Sense::click());
+        let resp = ui.interact(br, egui::Id::new(("ovm", "ops", i)), Sense::click())
+            .on_hover_text(ops_hint[i]);
         let hov = resp.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
