@@ -2008,8 +2008,9 @@ impl NativeApp {
             let clip = p.with_clip_rect(area);
             let mut yy = y + off;
             for (gi, (group, views)) in SIDEBAR.iter().enumerate() {
-                clip.rect_filled(Rect::from_min_size(Pos2::new(row_x + 4.0, yy + 1.5), Vec2::new(2.0, 9.0)), CornerRadius::same(1), pt::a(col.accent, 0.32));
-                pt::tl(&clip, group, row_x + 12.0, yy + 6.0, 10.5, true, muted_fg);
+                clip.circle_filled(Pos2::new(row_x + 8.0, yy + 6.0), 3.6, pt::a(col.accent, if dark { 0.18 } else { 0.12 }));
+                clip.circle_filled(Pos2::new(row_x + 8.0, yy + 6.0), 1.9, pt::a(col.accent, if dark { 0.78 } else { 0.68 }));
+                pt::tl(&clip, group, row_x + 15.0, yy + 6.0, 10.5, true, muted_fg);
                 yy += 22.0;
                 for v in *views {
                     let sel = self.view == *v;
@@ -2025,15 +2026,24 @@ impl NativeApp {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if sel {
-                        pt::shadow(&clip, row, 10, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.14 }));
-                        pt::paint_tex(&clip, &self.grads.active, row, 10, Stroke::new(1.0, pt::a(col.accent, if dark { 0.45 } else { 0.35 })));
-                        let bar = Rect::from_min_size(Pos2::new(row.min.x + 1.0, row.min.y + 8.0), Vec2::new(3.0, row.height() - 16.0));
+                        // v0.2.448：选中行加外层强调色投影 + 贴底暗影 + 顶部高光 + 叙述性左侧光晕条。
+                        pt::shadow(&clip, row, 11, [0, 5], 16, pt::a(col.accent, if dark { 0.30 } else { 0.20 }));
+                        pt::shadow(&clip, row, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 56 } else { 16 }));
+                        pt::paint_tex(&clip, &self.grads.active, row, 11, Stroke::new(1.0, pt::a(col.accent, if dark { 0.52 } else { 0.42 })));
+                        clip.hline(egui::Rangef::new(row.min.x + 10.0, row.max.x - 10.0), row.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 30 } else { 120 })));
+                        clip.rect_stroke(row, CornerRadius::same(11), Stroke::new(1.0, pt::a(col.accent, if dark { 0.16 } else { 0.10 })), StrokeKind::Inside);
+                        let halo = Rect::from_min_size(Pos2::new(row.min.x + 0.5, row.min.y + 7.0), Vec2::new(6.0, row.height() - 14.0));
+                        clip.rect_filled(halo, CornerRadius::same(3), pt::a(col.accent, if dark { 0.22 } else { 0.14 }));
+                        let bar = Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 9.0), Vec2::new(3.0, row.height() - 18.0));
                         clip.rect_filled(bar, CornerRadius::same(2), col.accent);
+                        clip.circle_filled(Pos2::new(bar.center().x, bar.min.y + 2.0), 1.3, Color32::from_white_alpha(if dark { 130 } else { 180 }));
                     } else if hov {
-                        let hf = pt::mix(pt::side_bg(col), col.accent, if dark { 0.10 } else { 0.07 });
-                        clip.rect_filled(row, CornerRadius::same(10), hf);
+                        let hf = pt::mix(pt::side_bg(col), col.accent, if dark { 0.11 } else { 0.07 });
+                        clip.rect_filled(row, CornerRadius::same(11), hf);
+                        clip.hline(egui::Rangef::new(row.min.x + 10.0, row.max.x - 10.0), row.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 70 })));
+                        clip.rect_stroke(row, CornerRadius::same(11), Stroke::new(1.0, pt::a(col.accent, if dark { 0.26 } else { 0.18 })), StrokeKind::Inside);
                         let hbar = Rect::from_min_size(Pos2::new(row.min.x + 1.0, row.min.y + 10.0), Vec2::new(3.0, row.height() - 20.0));
-                        clip.rect_filled(hbar, CornerRadius::same(2), pt::a(col.accent, 0.42));
+                        clip.rect_filled(hbar, CornerRadius::same(2), pt::a(col.accent, 0.46));
                     }
                     let fg = if sel || hov { col.ink } else { muted_fg };
                     let ic_c = if sel {
@@ -2043,7 +2053,14 @@ impl NativeApp {
                     } else {
                         muted_fg
                     };
-                    pt::icon(&clip, Rect::from_center_size(Pos2::new(row.min.x + 21.0, row.center().y), Vec2::splat(16.0)), nav_icon(*v), ic_c, 1.55);
+                    if sel || hov {
+                        clip.rect_filled(
+                            Rect::from_center_size(Pos2::new(row.min.x + 21.0, row.center().y), Vec2::new(24.0, 24.0)),
+                            CornerRadius::same(7),
+                            pt::a(col.accent, if sel { if dark { 0.18 } else { 0.11 } } else { if dark { 0.10 } else { 0.06 } }),
+                        );
+                    }
+                    pt::icon(&clip, Rect::from_center_size(Pos2::new(row.min.x + 21.0, row.center().y), Vec2::splat(16.0)), nav_icon(*v), ic_c, if sel { 1.75 } else { 1.55 });
                     pt::tl(&clip, v.label(), row.min.x + 38.0, row.center().y, 13.0, sel, fg);
                     if let Some(b) = &badges[view_bid(*v)] {
                         let bf = pt::ui_font(10.5);
@@ -2056,9 +2073,15 @@ impl NativeApp {
                         } else {
                             (if dark { col.elevated } else { Color32::from_rgb(248, 250, 252) }, muted_fg)
                         };
+                        if sel {
+                            pt::shadow(&clip, br, 9, [0, 2], 6, pt::a(col.accent, if dark { 0.34 } else { 0.22 }));
+                        } else {
+                            pt::shadow(&clip, br, 9, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
+                        }
                         clip.rect_filled(br, CornerRadius::same(9), bg);
+                        clip.hline(egui::Rangef::new(br.min.x + 4.0, br.max.x - 4.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if sel { if dark { 54 } else { 110 } } else if dark { 14 } else { 56 })));
                         if !sel {
-                            let bstroke = if hov { pt::a(col.accent, 0.32) } else { pt::a(col.border, 0.55) };
+                            let bstroke = if hov { pt::a(col.accent, 0.40) } else { pt::a(col.border, 0.70) };
                             clip.rect_stroke(br, CornerRadius::same(9), Stroke::new(1.0, bstroke), StrokeKind::Inside);
                         }
                         pt::tm(&clip, b, br.center().x, br.center().y, 10.5, sel, fgc);
@@ -2075,8 +2098,11 @@ impl NativeApp {
         let sep_y = rect.max.y - bottom_h;
         p.hline(rect.x_range(), sep_y, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(233, 237, 243) }));
         let card = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, sep_y + 0.8), Vec2::new(rect.width() - 24.0, 86.0));
-        pt::shadow(&p, card, 14, [0, 3], 12, if dark { Color32::from_rgba_unmultiplied(0, 0, 0, 80) } else { Color32::from_rgba_unmultiplied(15, 23, 42, 22) });
-        pt::paint_tex(&p, &self.grads.tele, card, 14, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(227, 234, 241) }));
+        pt::shadow(&p, card, 14, [0, 8], 22, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 70 } else { 26 }));
+        pt::shadow(&p, card, 14, [0, 2], 6, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 60 } else { 18 }));
+        pt::paint_tex(&p, &self.grads.tele, card, 14, Stroke::new(1.0, pt::mix(if dark { col.border } else { Color32::from_rgb(227, 234, 241) }, col.accent, if dark { 0.12 } else { 0.08 })));
+        p.hline(egui::Rangef::new(card.min.x + 14.0, card.max.x - 14.0), card.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 120 })));
+        p.hline(egui::Rangef::new(card.min.x + 14.0, card.min.x + 118.0), card.min.y + 31.2, Stroke::new(1.0, pt::a(col.border, if dark { 0.55 } else { 0.40 })));
         let _ = ui
             .interact(card, egui::Id::new("rg_sb_tele"), Sense::hover())
             .on_hover_text(format!(
@@ -2093,9 +2119,13 @@ impl NativeApp {
         let cl = card.min.x + 14.0;
         let crr = card.max.x - 14.0;
         let c1 = card.min.y + 18.5;
-        p.circle_filled(Pos2::new(cl + 4.0, c1), 5.5, pt::a(Tone::Green.c500(), 0.2));
-        p.circle_filled(Pos2::new(cl + 4.0, c1), 3.2, Tone::Green.c500());
-        pt::tl(&p, "Rust 引擎在线", cl + 13.0, c1, 12.0, true, col.ink);
+        let gp = Pos2::new(cl + 4.0, c1);
+        p.circle_filled(gp, 8.5, pt::a(Tone::Green.c500(), if dark { 0.12 } else { 0.09 }));
+        p.circle_filled(gp, 5.6, pt::a(Tone::Green.c500(), if dark { 0.20 } else { 0.16 }));
+        p.circle_stroke(gp, 4.6, Stroke::new(1.0, pt::a(Tone::Green.c500(), 0.42)));
+        p.circle_filled(gp, 3.2, Tone::Green.c500());
+        p.circle_filled(Pos2::new(gp.x - 0.9, gp.y - 0.9), 1.05, Color32::from_white_alpha(if dark { 120 } else { 170 }));
+        pt::tl(&p, "Rust 引擎在线", cl + 15.0, c1, 12.0, true, col.ink);
         pt::tmono_r(&p, &format!("v{}", self.version), crr, c1, 10.5, muted_fg);
         let c2 = card.min.y + 42.8;
         pt::tl(&p, "监听地址", cl, c2, 11.5, false, muted_fg);
@@ -2121,8 +2151,14 @@ impl NativeApp {
         }
         let hov_fill = pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 });
         let hov_stroke = Stroke::new(1.0, pt::a(col.accent, 0.48));
-        pt::boxed(&p, br1, 8, if r1.hovered() { hov_fill } else { col.surface }, if r1.hovered() { hov_stroke } else { btn_stroke });
-        pt::boxed(&p, br2, 8, if r2.hovered() { hov_fill } else { col.surface }, if r2.hovered() { hov_stroke } else { btn_stroke });
+        for (br, hovb) in [(br1, r1.hovered()), (br2, r2.hovered())] {
+            if hovb {
+                pt::shadow(&p, br, 9, [0, 2], 7, pt::a(col.accent, if dark { 0.30 } else { 0.18 }));
+                pt::shadow(&p, br, 9, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+            }
+            pt::boxed(&p, br, 9, if hovb { hov_fill } else { col.surface }, if hovb { hov_stroke } else { btn_stroke });
+            p.hline(egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if hovb { if dark { 34 } else { 130 } } else if dark { 16 } else { 90 })));
+        }
         let ic1 = if r1.hovered() { col.accent } else { muted_fg };
         let ic2 = if r2.hovered() { col.accent } else { muted_fg };
         pt::icon(&p, Rect::from_center_size(Pos2::new(br1.min.x + 17.0, br1.center().y), Vec2::splat(13.0)), Icon::Palette, ic1, 1.4);
