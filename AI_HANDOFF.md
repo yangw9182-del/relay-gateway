@@ -63567,7 +63567,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.548.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`d72b59d6f529b4f756d8b34f442af78a8882d677`；标签 `v0.2.445`（annotated tag 对象 `af230684196d4654ec8e388ba67dd640bb1652f1`）。
+- GitHub Actions：CI run `51573018197` — build 成功（success，43 步），产物已发布。
+- Release `496015633`：
+  - `RelayGateway-v0.2.445-Setup.exe`：14,737,904 B（asset id 934089451）。
+  - `relay-gateway-v0.2.445-windows-x64.zip`：34,476,981 B（asset id 934089452）。
+- 本机安装：旧进程 pid 19776（子进程 14832、5160）→ 新进程 pid 11176，WorkingSet 174.4 MB，窗口句柄 17236984，端口 8790 监听；health 版本 `0.2.445`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1933 / failing 2461 / ran_today 4639 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 17236984）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen93.png`（1891×1010，已收回托盘）：总览页（略向下滚动）与侧栏底部版本号 v0.2.445；全局卡片投影/顶部高光、卡片标题双层光晕与健康度卡片层次渲染正常。
+- 本版内容（§4.548.2）：全局 `card()` 投影加深（[0,4] blur18）并叠加顶部白色高光细线；`card_title()` 标题左侧改双层光晕（外 11×24 淡底 + 内 7×20 强调底），标题 15.2pt、副标题 95% 透明度、整行悬停；`page_header()` 底部边框下追加 3 段渐隐强调色短线（55%→30%→12%）。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
