@@ -4470,7 +4470,8 @@ impl NativeApp {
             kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", group_num(alive_models)), col.accent);
             kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), col.ink);
             kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", group_num(free_n)), col.ok());
-            kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, col.info());
+            let exp_tint = if exposed_n > 0 { col.warn() } else { col.info() };
+            kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, exp_tint);
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -4519,7 +4520,7 @@ impl NativeApp {
                     if jbool(m, "free") {
                         pill(ui, col, "免费", col.ok());
                     } else if jbool(m, "exposed") {
-                        pill(ui, col, "已暴露", col.info());
+                        pill(ui, col, "已暴露", col.warn());
                     } else {
                         pill(ui, col, "可用", col.muted);
                     }
@@ -4647,7 +4648,12 @@ impl NativeApp {
         let sfail = jint(&sum, "fail");
         let rate = if st > 0 { sok as f64 / st as f64 * 100.0 } else { 0.0 };
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "历史调用", &group_num(st), &format!("成功率 {:.1}% · 失败 {}", rate, group_num(sfail)), col.accent);
+            let call_sub = if st > 0 {
+                format!("成功率 {:.1}% · 失败 {}", rate, group_num(sfail))
+            } else {
+                "暂无调用记录".to_string()
+            };
+            kpi(&mut cols[0], col, "历史调用", &group_num(st), &call_sub, col.accent);
             kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", group_num(jint(&sum, "avg_ms"))), &format!("首字 {} ms", group_num(jint(&sum, "ttft_avg_ms"))), col.ink);
             kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), col.info());
             kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", jf(&sum, "cost_usd")), &format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))), col.ok());
@@ -4896,8 +4902,10 @@ impl NativeApp {
                     egui::Grid::new("tbl_countries").num_columns(5).with_row_color(tbl_rows_data(col)).spacing([12.0, 5.0]).show(ui, |ui| {
                         let bar_w = 160.0;
                         for c in countries.iter().take(24) {
-                            ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace())
-                                .on_hover_text(format!("国家 / 地区代码：{}", jstr(c, "code")));
+                            let c_code = jstr(c, "code");
+                            let c_disp = if c_code.is_empty() || c_code == "??" { "未知" } else { c_code };
+                            ui.label(RichText::new(c_disp).size(12.2).strong().color(if c_code == "??" { col.muted } else { col.ink }).monospace())
+                                .on_hover_text(format!("国家 / 地区代码：{}", if c_code.is_empty() { "未知" } else { c_code }));
                             let n = jint(c, "n");
                             ui.label(RichText::new(group_num(n)).size(12.0).strong().color(col.ink).monospace())
                                 .on_hover_text(format!("出口样本调用次数：{} 次", group_num(n)));
