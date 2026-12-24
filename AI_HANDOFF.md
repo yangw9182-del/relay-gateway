@@ -62058,7 +62058,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.500.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`5945ff21fdda35ee5352d3b9c6166e85056aba44`（tag `v0.2.397`，annotated tag obj `75d8188092f6792ddf3861c6bfa1cf2bd6f3ac32`）。
+- CI：GitHub Actions run `51481355762` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包与附到 Release，completed/success，39 步）。
+- 资产：Release id `495473419`；`RelayGateway-v0.2.397-Setup.exe` 14,691,077 B（asset id 931589354）；`relay-gateway-v0.2.397-windows-x64.zip` 34,365,766 B（asset id 931589352），由 `dl_asset.py v0.2.397` 取回。
+- 安装：`install_0397.ps1`（`mk_install_397.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 4268（及子进程 11952,6260）→ 启动 **pid 17076**，端口 8790，WS 108.3 MB，HWND 15729680；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.397`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1779，failing=3，ran_today=4639，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、10 个已安装、MCP 工具正常、HWND 15729680）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen45.png`（`shot.py 17076 screen45.png`，1891×1010），窗口已收回托盘。
+- 本版内容：签到中心站点表数值列打磨 —— 账号 / 余额 / 最近运行等宽、今日入账正负零三态着色、估算 Token 等宽与零值弱化。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
