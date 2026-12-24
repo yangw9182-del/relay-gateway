@@ -171,10 +171,32 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
     } else {
         (base_fill, pt::a(input_border, 0.95), col.muted)
     };
-    pt::boxed(p, r, 10, bg, Stroke::new(1.0, bd));
+    // v0.2.475：胶囊三态投影（选中强调色光晕 / 悬停柔和 / 常态微投影）+ 顶部高光 + 选中外圈光环。
+    if active {
+        pt::shadow(p, r, 11, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
+        pt::shadow(p, r, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+    } else if hov {
+        pt::shadow(p, r, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+    } else {
+        pt::shadow(p, r, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+    }
+    pt::boxed(p, r, 11, bg, Stroke::new(1.0, bd));
+    p.hline(
+        egui::Rangef::new(r.min.x + 7.0, r.max.x - 7.0),
+        r.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { if active { 30 } else if hov { 20 } else { 14 } } else { if active { 92 } else if hov { 66 } else { 54 } })),
+    );
+    if active {
+        p.rect_stroke(
+            r.expand(1.5),
+            CornerRadius::same(12),
+            Stroke::new(1.0, pt::a(col.accent, if dark { 0.22 } else { 0.15 })),
+            StrokeKind::Outside,
+        );
+    }
     let mut tx = r.min.x + 10.0;
     if let Some(ic) = icon {
-        pt::icon(p, Rect::from_center_size(Pos2::new(tx + 7.0, pcy), Vec2::splat(14.0)), ic, fg, 1.4);
+        pt::icon(p, Rect::from_center_size(Pos2::new(tx + 7.0, pcy), Vec2::splat(14.0)), ic, fg, if active || hov { 1.62 } else { 1.4 });
         tx += iw;
     }
     pt::tl(p, label, tx, pcy, 12.0, active, fg);
@@ -208,11 +230,19 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if hov {
-        pt::boxed(&p, rr, 10, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
+        pt::shadow(&p, rr, 11, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.17 }));
+        pt::shadow(&p, rr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+        pt::boxed(&p, rr, 11, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
     } else {
-        pt::boxed(&p, rr, 10, base_fill, Stroke::new(1.0, pt::a(input_border, 0.9)));
+        pt::shadow(&p, rr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+        pt::boxed(&p, rr, 11, base_fill, Stroke::new(1.0, pt::a(input_border, 0.9)));
     }
-    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(15.0)), Icon::Refresh, if hov { col.accent } else { muted }, 1.5);
+    p.hline(
+        egui::Rangef::new(rr.min.x + 7.0, rr.max.x - 7.0),
+        rr.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { if hov { 26 } else { 14 } } else { if hov { 78 } else { 54 } })),
+    );
+    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(15.0)), Icon::Refresh, if hov { col.accent } else { muted }, if hov { 1.65 } else { 1.5 });
     if resp.clicked() {
         out.force = true;
         out.toast = Some("已刷新全部数据".into());
@@ -232,12 +262,28 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     }
     let locked = app.dash.locked;
     if locked {
-        pt::boxed(&p, lr, 10, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
+        pt::shadow(&p, lr, 11, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+        pt::shadow(&p, lr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+        pt::boxed(&p, lr, 11, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
+        p.rect_stroke(
+            lr.expand(1.5),
+            CornerRadius::same(12),
+            Stroke::new(1.0, pt::a(col.accent, if dark { 0.22 } else { 0.15 })),
+            StrokeKind::Outside,
+        );
     } else if lhov {
-        pt::boxed(&p, lr, 10, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
+        pt::shadow(&p, lr, 11, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.17 }));
+        pt::shadow(&p, lr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+        pt::boxed(&p, lr, 11, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
     } else {
-        pt::boxed(&p, lr, 10, base_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
+        pt::shadow(&p, lr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+        pt::boxed(&p, lr, 11, base_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
     }
+    p.hline(
+        egui::Rangef::new(lr.min.x + 7.0, lr.max.x - 7.0),
+        lr.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { if locked || lhov { 26 } else { 14 } } else { if locked || lhov { 84 } else { 54 } })),
+    );
     let lic = if locked || lhov {
         col.accent
     } else {
@@ -279,9 +325,11 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let seg_h = 31.0;
     let seg = Rect::from_min_size(Pos2::new(rx - seg_w, pcy - seg_h / 2.0), Vec2::new(seg_w, seg_h));
     rx -= seg_w + 6.0;
-    pt::shadow(&p, seg, 12, [0, 1], 3, pt::a(col.ink, if dark { 0.22 } else { 0.05 }));
-    let track_fill = pt::mix(base_fill, col.ink, if dark { 0.06 } else { 0.035 });
-    pt::boxed(&p, seg, 12, track_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
+    pt::shadow(&p, seg, 12, [0, 2], 6, Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 38 } else { 12 }));
+    let track_fill = pt::mix(base_fill, col.ink, if dark { 0.085 } else { 0.05 });
+    pt::boxed(&p, seg, 12, track_fill, Stroke::new(1.0, pt::mix(input_border, col.ink, if dark { 0.10 } else { 0.05 })));
+    p.hline(egui::Rangef::new(seg.min.x + 7.0, seg.max.x - 7.0), seg.min.y + 1.0, Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.08 })));
+    p.hline(egui::Rangef::new(seg.min.x + 7.0, seg.max.x - 7.0), seg.max.y - 1.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 80 })));
     let mut sx = seg.min.x + 3.0;
     for (i, (pid, id, label)) in presets.iter().enumerate() {
         let active = app.dash.preset == *pid;
@@ -299,11 +347,16 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if active {
-            pt::shadow(&p, ir, 9, [0, 1], 4, if dark { Color32::from_rgba_unmultiplied(0, 0, 0, 90) } else { Color32::from_rgba_unmultiplied(15, 23, 42, 26) });
-            let thumb = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.16 } else { 0.10 });
-            pt::boxed(&p, ir, 9, thumb, Stroke::new(1.0, pt::a(col.accent, 0.50)));
+            pt::shadow(&p, ir, 8, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            pt::shadow(&p, ir, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 58 } else { 18 }));
+            let thumb = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.22 } else { 0.11 });
+            pt::boxed(&p, ir, 8, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.58 } else { 0.48 })));
+            p.hline(egui::Rangef::new(ir.min.x + 6.0, ir.max.x - 6.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 34 } else { 92 })));
+            p.hline(egui::Rangef::new(ir.min.x + 8.0, ir.max.x - 8.0), ir.max.y - 1.5, Stroke::new(1.0, pt::a(col.accent, 0.32)));
         } else if hov {
-            pt::boxed(&p, ir, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.08 }), Stroke::NONE);
+            pt::shadow(&p, ir, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+            pt::boxed(&p, ir, 8, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.30)));
+            p.hline(egui::Rangef::new(ir.min.x + 6.0, ir.max.x - 6.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 66 })));
         }
         let fg = if active { col.accent } else if hov { col.ink } else { muted };
         pt::tm(&p, label, ir.center().x, pcy, 12.0, active, fg);
@@ -342,9 +395,25 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     } else {
         base_fill
     };
-    let chip_bd = if chip_active { pt::a(col.accent, 0.55) } else { pt::a(input_border, 0.95) };
-    pt::boxed(&p, chip, 10, chip_bg, Stroke::new(1.0, chip_bd));
-    pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(14.0)), Icon::Grid, ink, 1.4);
+    let chip_bd = if chip_active { pt::a(col.accent, 0.55) } else if cr.hovered() { pt::a(col.accent, 0.42) } else { pt::a(input_border, 0.95) };
+    if chip_active {
+        pt::shadow(&p, chip, 11, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.17 }));
+        pt::shadow(&p, chip, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+    } else if cr.hovered() {
+        pt::shadow(&p, chip, 11, [0, 2], 7, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 54 } else { 16 }));
+    } else {
+        pt::shadow(&p, chip, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+    }
+    pt::boxed(&p, chip, 11, chip_bg, Stroke::new(1.0, chip_bd));
+    p.hline(
+        egui::Rangef::new(chip.min.x + 7.0, chip.max.x - 7.0),
+        chip.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { if chip_active || cr.hovered() { 28 } else { 14 } } else { if chip_active || cr.hovered() { 86 } else { 54 } })),
+    );
+    let ib = Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(18.0));
+    p.rect_filled(ib, CornerRadius::same(6), if chip_active { pt::a(col.accent, if dark { 0.20 } else { 0.12 }) } else { pt::mix(base_fill, col.ink, if dark { 0.06 } else { 0.035 }) });
+    p.rect_stroke(ib, CornerRadius::same(6), Stroke::new(1.0, if chip_active { pt::a(col.accent, 0.44) } else { pt::a(input_border, 0.80) }), StrokeKind::Inside);
+    pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(12.5)), Icon::Grid, if chip_active || cr.hovered() { col.accent } else { ink }, if chip_active || cr.hovered() { 1.6 } else { 1.4 });
     pt::tl(&p, chip_lbl, chip.min.x + 30.0, cy2, 12.0, false, ink);
     pt::tl(&p, &chip_cnt, chip.min.x + 30.0 + pt::tw(&p, chip_lbl, &f) + 8.0, cy2, 11.0, false, muted);
     if cr.clicked() {
