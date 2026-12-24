@@ -62151,6 +62151,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen48.png`（`shot.py 11848 screen48.png`，1891×1010），窗口已收回托盘。
 - 本版内容：设置页「路由与出口」卡片四行设置项标签统一放入 96pt 固定宽度列，芯片组、开关与输入框起点对齐同一纵向基线。
 
+## 4.504 v0.2.401：签到中心工具条分布胶囊化（视觉重做第三十八批）
+
+### 4.504.1 背景
+
+- 签到中心工具条在「立即签到 / 试运行」按钮右侧用一行 11.8pt 弱化文字展示当日分布（今日已签 N · 待签 N · 跳过 N · 失败 N），信息层级扁平，失败数与已签数没有语义色区分，也与全站胶囊语言不一致。
+
+### 4.504.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_checkin` 工具条：
+  - 把分布文字替换为四枚 `pill()` 语义胶囊，项间距 5pt：`已签 N`（>0 成功色 / 0 弱化）、`待签 N`（>0 警告色 / 0 弱化）、`跳过 N`（弱化色）、`失败 N`（>0 危险色 / 0 弱化）；
+  - 计数使用 `group_num()` 千分位格式化，加载完成（`data` 非空）后才显示。
+
+### 4.504.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.504.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

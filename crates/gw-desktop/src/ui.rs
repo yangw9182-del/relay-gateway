@@ -1022,7 +1022,7 @@ impl NativeApp {
                         pill(ui, col, "支持签到", col.info());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn_small(ui, col, if enabled { "停用" } else { "启用" }).clicked() {
+                        if btn_small(ui, col, if enabled { "停用" } else { "启用" }).on_hover_text(if enabled { "停用该第三方 Provider 插件：暂停其分组参与调度" } else { "启用该第三方 Provider 插件：恢复其分组参与调度" }).clicked() {
                             acts.push((
                                 "/api/providers/toggle",
                                 json!({"key": key, "enabled": !enabled}),
@@ -1030,13 +1030,13 @@ impl NativeApp {
                             ));
                         }
                         if signed_in {
-                            if jbool(p, "hasCheckin") && btn_small(ui, col, "签到").clicked() {
+                            if jbool(p, "hasCheckin") && btn_small(ui, col, "签到").on_hover_text("提交该 Provider 的每日签到（POST /api/providers/checkin）").clicked() {
                                 acts.push(("/api/providers/checkin", json!({"key": key}), "已提交签到"));
                             }
-                            if jbool(p, "hasUsage") && btn_small(ui, col, "查询额度").clicked() {
+                            if jbool(p, "hasUsage") && btn_small(ui, col, "查询额度").on_hover_text("查询该 Provider 的账号额度（POST /api/providers/usage）").clicked() {
                                 acts.push(("/api/providers/usage", json!({"key": key}), "已查询额度"));
                             }
-                            if btn_ghost(ui, col, "退出登录").clicked() {
+                            if btn_ghost(ui, col, "退出登录").on_hover_text("退出该 Provider 的登录：清除本地保存的凭证").clicked() {
                                 acts.push(("/api/providers/logout", json!({"key": key}), "已退出登录"));
                             }
                         }
@@ -1286,7 +1286,7 @@ impl NativeApp {
                                     "已导入 provider 凭证",
                                 ));
                             }
-                        } else if btn_primary(ui, col, "登录").clicked() {
+                        } else if btn_primary(ui, col, "登录").on_hover_text("提交填写内容并开始登录该 Provider").clicked() {
                             let mut im = serde_json::Map::new();
                             for pr in prompts.iter() {
                                 let pk = jstr(pr, "key");
@@ -1352,7 +1352,7 @@ impl NativeApp {
                         _ => pill(ui, col, "失败", col.bad()),
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn_ghost(ui, col, "取消").clicked() {
+                        if btn_ghost(ui, col, "取消").on_hover_text("取消当前登录流程：关闭浏览器授权 / 设备码等待").clicked() {
                             cancel = true;
                         }
                     });
@@ -1391,7 +1391,7 @@ impl NativeApp {
                                     ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.accent));
                                 });
                             ui.label(RichText::new("一次性授权码").size(11.6).color(col.muted));
-                            if btn_small(ui, col, "复制授权码").clicked() {
+                            if btn_small(ui, col, "复制授权码").on_hover_text("复制一次性授权码到剪贴板").clicked() {
                                 copy_code = true;
                             }
                         });
@@ -1401,7 +1401,7 @@ impl NativeApp {
                         ui.horizontal_wrapped(|ui| {
                             let show = if fl.url.is_empty() { &fl.verification_uri } else { &fl.url };
                             ui.label(RichText::new(format!("授权地址：{}", trunc(show, 110))).size(11.4).color(col.info()).monospace()).on_hover_text(show);
-                            if btn_small(ui, col, "重新打开浏览器").clicked() {
+                            if btn_small(ui, col, "重新打开浏览器").on_hover_text("重新在系统浏览器中打开 OAuth 授权地址").clicked() {
                                 reopen = true;
                             }
                         });
@@ -4664,10 +4664,10 @@ impl NativeApp {
                     filter_changed = true;
                 }
             }
-            if btn_primary(ui, col, "立即签到").clicked() {
+            if btn_primary(ui, col, "立即签到").on_hover_text("立即签到：对全部启用站点执行真实签到（POST /api/checkin/run）").clicked() {
                 ops.push(("/api/checkin/run".into(), Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 4})), "已触发签到任务".into()));
             }
-            if btn_soft(ui, col, "试运行").clicked() {
+            if btn_soft(ui, col, "试运行").on_hover_text("试运行：只演练不真正提交签到，用于检查站点与路径").clicked() {
                 ops.push(("/api/checkin/run".into(), Some(json!({"dry": true, "force": false, "only_names": [], "concurrency": 4})), "已触发试运行".into()));
             }
             if !data.is_null() {
