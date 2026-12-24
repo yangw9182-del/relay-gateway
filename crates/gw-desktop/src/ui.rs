@@ -5019,23 +5019,52 @@ impl NativeApp {
                 let tile_c = if connected { col.ok() } else { col.muted };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let (tile, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                    pt::boxed(
-                        ui.painter(),
+                    let (tile, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                    // v0.2.450：字母徽标改为 38×38 圆角 10 —— 微投影 + 顶部高光 + 连接态外光环，字母居中。
+                    if connected {
+                        pt::shadow(ui.painter(), tile, 10, [0, 3], 10, pt::a(tile_c, if col.dark { 0.34 } else { 0.22 }));
+                        ui.painter().rect_stroke(
+                            Rect::from_min_size(Pos2::new(tile.min.x - 2.0, tile.min.y - 2.0), Vec2::splat(42.0)),
+                            CornerRadius::same(12),
+                            Stroke::new(1.0, pt::a(tile_c, if col.dark { 0.26 } else { 0.20 })),
+                            StrokeKind::Inside,
+                        );
+                    } else {
+                        pt::shadow(ui.painter(), tile, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 40 } else { 12 }));
+                    }
+                    ui.painter().rect_filled(
                         tile,
-                        9,
-                        pt::a(tile_c, if connected { if col.dark { 0.20 } else { 0.14 } } else { if col.dark { 0.10 } else { 0.06 } }),
-                        Stroke::new(1.0, pt::a(tile_c, if connected { 0.42 } else { 0.22 })),
+                        CornerRadius::same(10),
+                        pt::a(tile_c, if connected { if col.dark { 0.22 } else { 0.15 } } else { if col.dark { 0.11 } else { 0.065 } }),
+                    );
+                    ui.painter().rect_stroke(
+                        tile,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0, pt::a(tile_c, if connected { 0.50 } else { 0.26 })),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().hline(
+                        egui::Rangef::new(tile.min.x + 7.0, tile.max.x - 7.0),
+                        tile.min.y + 1.0,
+                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 26 } else { 110 })),
                     );
                     let initial = name.chars().next().map(|ch| ch.to_ascii_uppercase().to_string()).unwrap_or_else(|| "?".into());
-                    pt::tl(ui.painter(), &initial, tile.min.x + 10.5, tile.center().y, 15.0, true, tile_c);
+                    pt::tm(ui.painter(), &initial, tile.center().x, tile.center().y, 16.0, true, tile_c);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             ui.label(RichText::new(name).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
                             let cproto = jstr(c, "protocol");
-                            ui.label(RichText::new(cproto).size(11.2).color(col.muted).monospace()).on_hover_text(format!("协议：{}", cproto));
+                            // v0.2.450：协议改为等宽芯片（圆角 6、内边距 6/1），悬停说明保持。
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(cproto).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(format!("协议：{}", cproto));
+                                });
                             let st_disp = if connected {
                                 if status.is_empty() || status == "connected" { "已连接" } else { status }
                             } else if status.is_empty() || status == "disconnected" {
@@ -5053,7 +5082,12 @@ impl NativeApp {
                             }
                         });
                         let cnote = jstr(c, "note");
-                        ui.label(RichText::new(cnote).size(12.0).color(col.muted)).on_hover_text(cnote);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (nt, _) = ui.allocate_exact_size(Vec2::new(2.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(nt, CornerRadius::same(1), pt::a(if connected { col.ok() } else { col.muted }, if connected { 0.70 } else { 0.45 }));
+                            ui.label(RichText::new(cnote).size(12.0).color(col.muted)).on_hover_text(cnote);
+                        });
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if connected {
@@ -5066,11 +5100,31 @@ impl NativeApp {
                     });
                 });
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    kv(ui, col, "配置", jstr(c, "config_path"));
-                    kv(ui, col, "地址", jstr(c, "base_url"));
-                });
+                // v0.2.450：配置/地址信息行包入淡底面板，增加层次并弱化与上方头部的竞争。
+                let info_frame = egui::Frame::new()
+                    .fill(pt::mix(col.surface, col.ink, if col.dark { 0.04 } else { 0.022 }))
+                    .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .shadow(egui::Shadow {
+                        offset: [0, 1],
+                        blur: 3,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            kv(ui, col, "配置", jstr(c, "config_path"));
+                            kv(ui, col, "地址", jstr(c, "base_url"));
+                        });
+                    });
+                let _ = info_frame;
+                ui.painter().hline(
+                    egui::Rangef::new(info_frame.response.rect.min.x + 10.0, info_frame.response.rect.max.x - 10.0),
+                    info_frame.response.rect.min.y + 1.0,
+                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 90 })),
+                );
             });
             ui.add_space(8.0);
         }
