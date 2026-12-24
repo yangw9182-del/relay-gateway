@@ -4216,7 +4216,14 @@ impl NativeApp {
                     // v0.2.362：标题前 3×12 强调色刻度（与卡片标题/card_title 同一视觉语言）
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(tk, CornerRadius::same(1), if on { col.accent } else { pt::a(col.muted, 0.55) });
+                    if on {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(Pos2::new(tk.min.x - 2.0, tk.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                            CornerRadius::same(4),
+                            col.accent_soft(if col.dark { 46 } else { 30 }),
+                        );
+                    }
+                    ui.painter().rect_filled(tk, CornerRadius::same(2), if on { col.accent } else { pt::a(col.muted, 0.55) });
                     ui.label(RichText::new(&name).size(14.0).strong().color(col.ink));
                     let pfx = jstr(p, "prefix");
                     ui.label(
@@ -4355,11 +4362,51 @@ impl NativeApp {
                             .as_ref()
                             .map(|(cp, ca)| cp == &id && ca == &aid)
                             .unwrap_or(false);
+                        let row_frame = egui::Frame::new()
+                            .fill(if relog {
+                                pt::a(col.bad(), if col.dark { 0.075 } else { 0.05 })
+                            } else if !a_on {
+                                pt::a(col.muted, if col.dark { 0.055 } else { 0.04 })
+                            } else {
+                                pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 })
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if relog { pt::a(col.bad(), 0.32) } else { pt::a(col.border, 0.80) },
+                            ))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let dotc = if relog {
+                                col.bad()
+                            } else if !a_on {
+                                col.muted
+                            } else if has_ref {
+                                col.ok()
+                            } else {
+                                col.info()
+                            };
+                            let (dot, _) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::hover());
+                            let dp = ui.painter();
+                            dp.circle_filled(dot.center(), 5.5, pt::a(dotc, if col.dark { 0.18 } else { 0.13 }));
+                            dp.circle_filled(dot.center(), 3.0, if a_on || relog { dotc } else { pt::a(dotc, 0.7) });
+                            dp.circle_filled(
+                                Pos2::new(dot.center().x - 0.9, dot.center().y - 0.9),
+                                1.0,
+                                Color32::from_white_alpha(if col.dark { 90 } else { 170 }),
+                            );
                             ui.label(RichText::new(trunc(&label, 30)).size(12.2).strong().color(col.ink)).on_hover_text(&label);
                             let tail = jstr(a, "token_tail");
                             if !tail.is_empty() {
-                                ui.label(RichText::new(format!("…{tail}")).size(10.8).color(col.muted).monospace());
+                                egui::Frame::new()
+                                    .fill(pt::mix(col.surface, col.ink, if col.dark { 0.08 } else { 0.05 }))
+                                    .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(5, 0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(format!("…{tail}")).size(10.4).color(pt::a(col.muted, 0.95)).monospace());
+                                    });
                             }
                             if relog {
                                 pill(ui, col, "需重新登录", col.bad());
@@ -4371,12 +4418,26 @@ impl NativeApp {
                                 pill(ui, col, "静态 Token", col.info());
                             }
                             if jint(a, "ok_count") > 0 {
-                                ui.label(RichText::new(format!("成功 {}", group_num(jint(a, "ok_count")))).size(11.0).color(col.ok()).monospace())
-                                    .on_hover_text(format!("该账号成功调用 {} 次", group_num(jint(a, "ok_count"))));
+                                egui::Frame::new()
+                                    .fill(pt::a(col.ok(), if col.dark { 0.14 } else { 0.085 }))
+                                    .stroke(Stroke::new(1.0, pt::a(col.ok(), if col.dark { 0.32 } else { 0.24 })))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(format!("成功 {}", group_num(jint(a, "ok_count")))).size(10.6).color(col.ok()).monospace())
+                                            .on_hover_text(format!("该账号成功调用 {} 次", group_num(jint(a, "ok_count"))));
+                                    });
                             }
                             if jint(a, "fail_count") > 0 {
-                                ui.label(RichText::new(format!("失败 {}", group_num(jint(a, "fail_count")))).size(11.0).color(col.bad()).monospace())
-                                    .on_hover_text(format!("该账号失败调用 {} 次", group_num(jint(a, "fail_count"))));
+                                egui::Frame::new()
+                                    .fill(pt::a(col.bad(), if col.dark { 0.14 } else { 0.085 }))
+                                    .stroke(Stroke::new(1.0, pt::a(col.bad(), if col.dark { 0.32 } else { 0.24 })))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(format!("失败 {}", group_num(jint(a, "fail_count")))).size(10.6).color(col.bad()).monospace())
+                                            .on_hover_text(format!("该账号失败调用 {} 次", group_num(jint(a, "fail_count"))));
+                                    });
                             }
                             let exp = jint(a, "expires_at") as u64;
                             if exp > 1000 {
@@ -4389,8 +4450,22 @@ impl NativeApp {
                                 } else {
                                     format!("剩余 {}m", rem / 60)
                                 };
-                                ui.label(RichText::new(txt).size(10.8).color(if rem == 0 { col.bad() } else { col.muted }).monospace())
-                                    .on_hover_text(if rem == 0 { "访问令牌已过期：请刷新令牌或重新登录".to_string() } else { format!("访问令牌剩余有效时间：{} 小时 {} 分钟", rem / 3600, (rem % 3600) / 60) });
+                                let exp_c = if rem == 0 {
+                                    col.bad()
+                                } else if rem < 1800 {
+                                    col.warn()
+                                } else {
+                                    col.muted
+                                };
+                                egui::Frame::new()
+                                    .fill(pt::a(exp_c, if rem == 0 { if col.dark { 0.16 } else { 0.10 } } else { if col.dark { 0.10 } else { 0.06 } }))
+                                    .stroke(Stroke::new(1.0, pt::a(exp_c, if rem == 0 { 0.40 } else { 0.26 })))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(txt).size(10.6).color(exp_c).monospace())
+                                            .on_hover_text(if rem == 0 { "访问令牌已过期：请刷新令牌或重新登录".to_string() } else { format!("访问令牌剩余有效时间：{} 小时 {} 分钟", rem / 3600, (rem % 3600) / 60) });
+                                    });
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if armed {
@@ -4453,6 +4528,7 @@ impl NativeApp {
                             notes.push((format!("标签 {}", tags.join(" · ")), format!("账号标签：{}", tags.join(" · ")), col.muted));
                         }
                         if !notes.is_empty() {
+                            ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_space(2.0);
                                 for (t, tip, c) in notes {
@@ -4460,18 +4536,27 @@ impl NativeApp {
                                 }
                             });
                         }
+                            });
+                        // v0.2.440：账号行卡悬停时叠加语义色内描边（轻量反馈，不改变布局）。
+                        let row_r = row_frame.response.rect;
+                        if ui.ctx().pointer_hover_pos().map(|pp| row_r.contains(pp)).unwrap_or(false) {
+                            ui.painter().rect(
+                                row_r,
+                                CornerRadius::same(9),
+                                Color32::TRANSPARENT,
+                                Stroke::new(1.0, pt::a(if relog { col.bad() } else { col.accent }, 0.42)),
+                                StrokeKind::Inside,
+                            );
+                        }
                         if ai + 1 < accts.len() {
-                            ui.add_space(5.0);
-                            let (lr1, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                            ui.painter().rect_filled(lr1, CornerRadius::ZERO, pt::a(col.border, 0.60));
-                            ui.add_space(5.0);
+                            ui.add_space(6.0);
                         }
                     }
                     if accts.len() > 0 {
                         ui.label(
                             RichText::new(format!(
                                 "共 {} 个账号 · 每 3 分钟自动为到期/临期账号续期（改进了失败标记与需重新登录提示）",
-                                accts.len()
+                                group_num(accts.len() as i64)
                             ))
                             .size(10.8)
                             .color(col.muted),
