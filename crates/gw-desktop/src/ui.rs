@@ -1620,7 +1620,8 @@ impl NativeApp {
         let pill_h = 22.0;
         let pill_w = 10.0 + 6.0 + 6.0 + ep_w + 6.0 + 12.0 + 10.0;
         let pill = Rect::from_min_size(Pos2::new(pill_x, cy - pill_h / 2.0), Vec2::new(pill_w, pill_h));
-        let r = ui.interact(pill, egui::Id::new("rg_top_endpoint"), Sense::click());
+        let r = ui.interact(pill, egui::Id::new("rg_top_endpoint"), Sense::click())
+            .on_hover_text(format!("网关接口地址：{}（点击复制）", ep));
         let pill_hov = r.hovered();
         let pill_fill = if pill_hov {
             pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.16 } else { 0.10 })
@@ -1938,6 +1939,11 @@ impl NativeApp {
                     let sel = self.view == *v;
                     let row = Rect::from_min_size(Pos2::new(row_x, yy), Vec2::new(row_w, row_h));
                     let resp = ui.interact(row, egui::Id::new(("rg_nav", gi, v.id())), Sense::click());
+                    let resp = resp.on_hover_text(if sel {
+                        format!("当前页面：{}", v.label())
+                    } else {
+                        format!("切换到「{}」", v.label())
+                    });
                     let hov = resp.hovered() && ui.rect_contains_pointer(area);
                     if hov {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2028,6 +2034,8 @@ impl NativeApp {
         pt::boxed(&p, br1, 8, if r1.hovered() { hov_fill } else { col.surface }, if r1.hovered() { hov_stroke } else { btn_stroke });
         pt::boxed(&p, br2, 8, if r2.hovered() { hov_fill } else { col.surface }, if r2.hovered() { hov_stroke } else { btn_stroke });
         let lbl = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
+        let r1 = r1.on_hover_text(format!("切换主题：当前「{}」，点击轮换 8 套主题", lbl));
+        let r2 = r2.on_hover_text("打开配置目录：在系统文件管理器中打开 gateway_config.json 所在目录");
         let ic1 = if r1.hovered() { col.accent } else { muted_fg };
         let ic2 = if r2.hovered() { col.accent } else { muted_fg };
         pt::icon(&p, Rect::from_center_size(Pos2::new(br1.min.x + 17.0, br1.center().y), Vec2::splat(13.0)), Icon::Palette, ic1, 1.4);
@@ -2904,7 +2912,12 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         if hov && !tip.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if enable { ui.interact(br, id, Sense::click()).clicked() } else { false }
+        if enable {
+            ui.interact(br, id, Sense::click()).on_hover_text(tip).clicked()
+        } else {
+            ui.interact(br, id, Sense::hover()).on_hover_text(format!("{}（{}）", label, tip));
+            false
+        }
     };
     let pw = 64.0;
     let gap = 6.0;
@@ -2923,10 +2936,12 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         // 中间留白处画一条淡竖线（表尾与分页视觉收束）
         let _ = p.vline(rect.min.x, egui::Rangef::new(cy, cy), Stroke::NONE);
     }
-    if draw_btn(ui, prev_x, pw, "上一页", offset > 0, egui::Id::new(("rg_pager", "prev", offset, total)), "") {
+    let prev_tip = if offset > 0 { "上一页：回退一页" } else { "已是第一页" };
+    let next_tip = if end < total { "下一页：前进一页" } else { "已是最后一页" };
+    if draw_btn(ui, prev_x, pw, "上一页", offset > 0, egui::Id::new(("rg_pager", "prev", offset, total)), prev_tip) {
         new_off = Some(offset.saturating_sub(limit));
     }
-    if draw_btn(ui, next_x, pw, "下一页", end < total, egui::Id::new(("rg_pager", "next", offset, total)), "") {
+    if draw_btn(ui, next_x, pw, "下一页", end < total, egui::Id::new(("rg_pager", "next", offset, total)), next_tip) {
         new_off = Some(offset.saturating_add(limit));
     }
     new_off
@@ -3053,7 +3068,8 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     }
     if has_text {
         let cr = Rect::from_center_size(Pos2::new(rect.max.x - 15.0, rect.center().y), Vec2::splat(16.0));
-        let cresp = ui.interact(cr, egui::Id::new(("rg_search_clear", id)), Sense::click());
+        let cresp = ui.interact(cr, egui::Id::new(("rg_search_clear", id)), Sense::click())
+            .on_hover_text("清空搜索内容");
         if cresp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             p.circle_filled(cr.center(), 8.0, col.soft(90));

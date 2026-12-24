@@ -62207,6 +62207,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen50.png`（`shot.py 7788 screen50.png`，1891×1010），窗口已收回托盘。
 - 本版内容：代理出口池工具条打磨 —— 「代理范围」标签改为 64pt 固定列宽、12pt 加粗墨色文字，「国内 / 海外 / 全部 / 关闭」范围芯片与标签纵向居中对齐，芯片间距收紧为 5.0，对齐设置页 96pt 行标签语言。
 
+## 4.506 v0.2.403：签到中心站点表细节打磨 — 站点名加粗、类型胶囊、空运行时间（视觉重做第四十批）
+
+### 4.506.1 背景
+
+- 签到中心站点表（`view_checkin` `tbl_sites`）里站点名是普通 12.2pt 文字，在密集表格中缺少主列层级；「类型」列只是一段 11.8pt 弱化文字，与全站胶囊语言不统一；从未运行过的站点「最近运行」为空白，看起来像数据缺失。
+
+### 4.506.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_checkin` 站点表行：
+  - 站点名改为 `strong()` 加粗，悬停仍显示完整站点名与消息。
+  - 类型列由纯文字改为 `pill(ui, col, &type, col.info())` 信息色胶囊（如 `newapi`）。
+  - 最近运行列为空时显示弱化文字「从未」，有值时维持 11.5pt 等宽弱化色。
+
+### 4.506.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.506.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
