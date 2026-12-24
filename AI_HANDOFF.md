@@ -64889,7 +64889,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.585.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`0ba8fbc86f073d8278a6c92a33b7827e21e8a10b`；标签 `v0.2.482`（annotated tag 对象 `9ae8872f0b13d1dfc385ca9c85778fd16cb6f056`）。
+- GitHub Actions：CI run `51668008533` — build 成功（success，16 步），产物已发布。
+- Release `496622308`：
+  - `RelayGateway-v0.2.482-Setup.exe`：14,938,012 B（asset id 936830372）。
+  - `relay-gateway-v0.2.482-windows-x64.zip`：34,940,734 B（asset id 936830375）。
+- 本机安装：旧进程 pid 6516（子进程 20016,16188）→ 新进程 pid 16340，WorkingSet 183.5 MB，窗口句柄 8521174，端口 8790 监听；health 版本 `0.2.482`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1253 / failing 0 / ran_today 3636 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 8521174）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen130.png`（1891×1010，已收回托盘）：运行概览页正常渲染（v0.2.482 状态、服务运行中、模块管理 14 块、五格核心指标 1.1 万 / 1.3 万 / 3,230 / 3,821 / 1,253、请求吞吐趋势空态与健康度环形图均正常）。
+- 本版内容（§4.585.2）：`ui.rs` 新增 `logs_q` / `logs_only_fail`（监控与流水页筛选状态）；`View::Logs` 数据源改为按筛选动态请求 `/api/calls?limit=60` 并按需追加 `&only_fail=1` 与 `&q=`；`view_logs` 新增筛选条：关键字搜索框、仅看失败开关、清空筛选按钮与 `pill_tip` 命中条数提示，副标题区分「实时」与「筛选命中」，空态区分无流水与筛选无匹配。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
