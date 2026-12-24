@@ -62745,6 +62745,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen69.png`（`shot.py 5876 screen69.png`，1891×1010），窗口已收回托盘。
 - 本版内容：插件市场工具条运行时徽章 —— 「运行时 node · worker 存活」弱化文字改为信息色圆角徽章（圆角 6、内边距 (6,2)、淡底 + 细描边，10.6pt 加粗等宽，空运行时以 `-` 占位，徽章前留 2pt 间距）。
 
+## 4.525 v0.2.422：账号运维表身份列加粗与悬停全文（视觉重做第五十九批）
+
+### 4.525.1 背景
+
+- 账号运维表中「站点」列截断到 22 字符后没有任何悬停提示，站点名较长时无法看全；站点与账号作为行内主标识都只是常规字重，与其他列表页（签到中心站点名已加粗）不统一。
+
+### 4.525.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_accounts` `tbl_accounts` 行：
+  - 「站点」列文字加粗，并补上 `on_hover_text` 显示完整站点名。
+  - 「账号」列文字同样加粗（已有悬停全文保持不变）。
+
+### 4.525.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.525.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
