@@ -64730,6 +64730,38 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen126.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.478 渲染正常，运行概览页加载正常，设置页新增「同模型调度」卡片（12 预设 / 范围 / 合并顺序与模式 / 反代通道 / 8787 分组链 / 按模型手动规则 / 调度解释）。
 - 本版内容（§4.581.2）：同模型调度——`routing_policy.rs` 新增 manual/fastest/free/weight 策略、`ScheduleScope`、`ModelSchedule`、`SchedulePreset` 与 12 个内置预设（反代族：主备顺序、额度优先、轮流平摊、用完再换、免费快过期先用；8787 分组族：商汤 sensenova 主力+辅助兜底、最快首字、小窗口优先、权重/低价优先；合并族：联合池、竞速对冲 3000ms、手动锁定），`RoutingPolicyConfig` 新增 preset/scope/combined_order/combined_mode/reverse_order/reverse_disabled/reverse_weights/group_order/group_disabled/group_weights/hedge_threshold_ms/model_rules 与 `apply_preset`/`effective_schedule`；`relay.rs` 把反代与 8787 分组拆成两个异步块，按 auto/reverse/groups/both 范围编排（回退或 `tokio::select!` 竞速对冲，软失败判定 5xx/503/502/504/403），`MaskMap` 加 Clone 复用；新增 `GET/POST /api/settings/schedule` 与扩展 `/api/routing/explain`（schedule/reverse 信息）；桌面设置页新增全宽「同模型调度」卡片（预设 chip、范围、合并顺序/模式、对冲阈值、反代通道启停、8787 分组链、按模型手动规则编辑器、调度解释、恢复默认）。
 
+## 4.582 v0.2.479：同模型调度卡可用性深化 — 状态摘要 · 预设族筛选 · 反代与 8787 分组链过滤 · 调度解释卡片（视觉重做第一百一十六批）
+
+### 4.582.1 背景
+
+- v0.2.478 首版「同模型调度」卡片已具备 12 个预设、范围/合并/对冲开关、反代通道与 8787 分组链、按模型手动规则和调度解释，但实际使用时暴露四个可用性问题：
+  - 不知道当前到底生效了什么：预设、范围、合并顺序/模式、对冲阈值、已选分组链、禁用通道数、手动规则数分散在各行，必须逐行辨认；
+  - 12 个预设平铺一长串，反代族 / 8787 分组族 / 合并族混在一起难以挑选；
+  - `/api/settings/schedule` 返回全部约 1.9 万个启用分组（响应约 3.6 MB），而面板只硬编码展示前 28 个，用户无法找到 `ark`、`openrouter` 等真正想要的分组；反代通道多起来后也需要过滤；
+  - 调度解释结果是一行行纯文本，评分因子与备注看不清。
+
+### 4.582.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 「同模型调度」卡片顶部新增「当前状态」摘要条：用语义色状态胶囊汇总 预设（含来源/释义悬停与「已自定义」标记）、调度范围、生效策略、合并顺序·模式、对冲阈值 ms、分组链项数、反代禁用数、手动规则数；`parse` 与 `pill_tip` 复用同一条实时数据（`policy` / `has_custom`）。
+  - 调度预设按族筛选：`全部 / 反代 / 8787分组 / 合并` 四个带计数的筛选 chip（存 `NativeApp.sched_fam`），当前族以外的预设不再渲染；当前预设下方补充一行「当前预设：名称 · 来源 · 描述」。
+  - 反代通道新增过滤输入框（`sched_q_rev`，按 id / 名称 / 描述不区分大小写匹配）与「已启用 x/y · 禁用 n 个」计数；chip 悬停补上模型数、通道 id 与当前动作。
+  - 8787 分组链新增过滤输入框（`sched_q_grp`，按分组 id / 名称匹配全部启用分组）：无过滤时显示前 48 个并提示可输入关键字搜索全部；有过滤时最多显示 80 个并显示「匹配 N 个分组」；同时新增「已选链」一行，按 `group_order` 顺序编号显示已选分组（点击即移除，维持顺序语义）；chip 悬停补上分组名称、权重、速度与入链/移出提示。
+  - 调度解释结果卡片化：状态行改为 `pill_tip` 语义胶囊（已知/未声明、反代订阅、provider_host、范围、策略、pin、锁定 lock、免费优先）；候选分组每行一张圆角淡底卡片，展示 `gid / acct → real_model`、主力/软失败/声明支持/能力待核实 胶囊、评分徽章，以及各评分因子 `name ×mul`（>1 绿色 / <1 警示色 / 其余弱化）与 `notes` 备注列表；顶部标注「共 N 行，显示前 K 行」。
+  - `wants()` 中 `/api/settings/schedule` 的 TTL 从 10s 放宽到 30s（该响应含全部分组目录、体积较大），写操作后仍通过 `apply_ops` 的强制刷新立即更新。
+  - 辅助函数：`pill` 拆为 `pill_core(…, tip)` + `pill` / 新增 `pill_tip`（带自定义悬停说明并返回 `Response` 的状态胶囊）；`chip_tip` / `routing_row` / `pager` 等既有辅助保持不变；新增 `NativeApp` 字段 `sched_fam`（默认 `"all"`）、`sched_q_rev`、`sched_q_grp`。
+- 说明：原 4.582 计划中的「接入站点表格数值列悬停说明」经核对已在 v0.2.458 实现于 `view_groups` `tbl_groups`（账号/存活/模型/成功失败列均已有 `on_hover_text`），本版改为交付上述真实的调度面板可用性深化。
+
+### 4.582.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（`gw-desktop` 维持 91 条既有警告，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.582.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
