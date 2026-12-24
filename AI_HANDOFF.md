@@ -64507,7 +64507,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.575.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`4500cc1fa5e35c4904820e8ed0e7099a9ede9714`；标签 `v0.2.472`（annotated tag 对象 `33000bdb95d41e445a9c28c3f338dda354d8b29a`）。
+- GitHub Actions：CI run `51618489634` — build 成功（success，16 步），产物已发布。
+- Release `496319648`：
+  - `RelayGateway-v0.2.472-Setup.exe`：14,744,901 B（asset id 935390793）。
+  - `relay-gateway-v0.2.472-windows-x64.zip`：34,479,154 B（asset id 935390796）。
+- 本机安装：旧进程 pid 10812（子进程 13492、6888）→ 新进程 pid 17000，WorkingSet 173.1 MB，窗口句柄 25887832，端口 8790 监听；health 版本 `0.2.472`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1211 / failing 0 / ran_today 2295 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 25887832）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen120.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.472 渲染正常，全部数据表表头带强调淡染与表头刻度渲染生效。
+- 本版内容（§4.575.2）：全局数据表重做——`tbl_rows` 表头带改为强调色淡染（暗 8.5% / 亮 5.0%）并预计算于闭包外；斑马纹微调为暗 2.4% / 亮 1.4%，`tbl_rows_data` 同步；`th()` 表头单元格加左侧 3×10 圆角 1 强调色刻度条（暗 66% / 亮 54%）+ 11.4pt 加粗文字（墨色混合 30%/38%），列名悬停说明保留。
 
 ## 4.576 v0.2.473：视觉深化第五十一批 — 图表空态胶囊与数值徽章体系重做（视觉重做第一百一十批）
 
@@ -64529,7 +64539,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.576.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`6ccca9a4d0b9ac01941937e3227f0ee9a6976d82`；标签 `v0.2.473`（annotated tag 对象 `0f53a60de3d7f0efc37f5b69050c6345699d484e`）。
+- GitHub Actions：CI run `51619845506` — build 成功（success，16 步），产物已发布。
+- Release `496328113`：
+  - `RelayGateway-v0.2.473-Setup.exe`：14,745,641 B（asset id 935426294）。
+  - `relay-gateway-v0.2.473-windows-x64.zip`：34,480,383 B（asset id 935426295）。
+- 本机安装：旧进程 pid 17000（子进程 2100、11104）→ 新进程 pid 10480，WorkingSet 172.7 MB，窗口句柄 46924636，端口 8790 监听；health 版本 `0.2.473`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1211 / failing 0 / ran_today 2310 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 46924636）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen121.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.473 渲染正常，总览页空态与脚注徽章层次生效。
+- 本版内容（§4.576.2）：图表空态与数值徽章重做——`empty_state()` 胶囊改圆角 13、高 26、远/近双层中性投影、强调色淡染卡面、顶部白高光与三层光晕点；`badge()` 加语义色投影 [0,2] blur6（alpha 0.20）+ 中性微投影、1px 语义色 30% 内描边、白高光 62 与左侧 2.5×9 刻度条，内边距 16→26；签到运行中徽章按实际宽度 `bw + 6.0` 推进避免与「降级」徽章重叠。
 
 ## 4.577 v0.2.474：视觉深化第五十二批 — 全局 KPI 瓦片双层投影、悬停语义光环与刻度光晕重做（视觉重做第一百一十一批）
 
@@ -64554,7 +64574,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.577.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`3f4f444adf6734269c9b3e924414cff681798b54`；标签 `v0.2.474`（annotated tag 对象 `c83d73bfc13a87c0b5e28c03974b0f5c5594bc26`）。
+- GitHub Actions：CI run `51624190470` — build 成功（success，16 步），产物已发布。
+- Release `496355851`：
+  - `RelayGateway-v0.2.474-Setup.exe`：14,745,292 B（asset id 935551619）。
+  - `relay-gateway-v0.2.474-windows-x64.zip`：34,480,442 B（asset id 935551620）。
+- 本机安装：旧进程 pid 10480（子进程 9112、5492）→ 新进程 pid 17396，WorkingSet 175.7 MB，窗口句柄 9766164，端口 8790 监听；health 版本 `0.2.474`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1213 / failing 0 / ran_today 2320 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 9766164）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen122.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.474 渲染正常，总览 KPI 瓦片双层投影与悬停光环渲染生效。
+- 本版内容（§4.577.2）：全局 KPI 瓦片重做——投影改槽位绘制（正式绘制前 `Shape::Noop` 占位，Frame 绘制后回填 `[0,3] blur14` 基底投影，悬停叠加语义色光晕 `[0,5] blur18` 暗 26% / 亮 17%）；顶部内缩 14px 白高光（暗 22 / 亮 84）；刻度条 3×12 加 9×18 圆角 5 语义色光晕底盘（暗 16% / 亮 11%），标签间距 7 并向语义色微染（暗 22% / 亮 16%）；数值 25.2pt、副标题 alpha 0.96；悬停加 1px 语义色外光环（expand 1.5，圆角 15）与底部 1.6px 三段渐隐线（0.60/0.32/0.12）。
 
 ## 4.578 v0.2.475：视觉深化第五十三批 — 总览页头胶囊、刷新/锁定按钮、预设分段轨道与模块管理芯片重做（视觉重做第一百一十二批）
 
@@ -64577,7 +64607,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.578.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`121c8dbca4e39ed8c56388bc9422a36960df01aa`；标签 `v0.2.475`（annotated tag 对象 `0b52bc5f8d772cdd1d2eab2d79a413300a11f0f5`）。
+- GitHub Actions：CI run `51627209176` — build 成功（success，16 步），产物已发布。
+- Release `496377486`：
+  - `RelayGateway-v0.2.475-Setup.exe`：14,749,004 B（asset id 935652078）。
+  - `relay-gateway-v0.2.475-windows-x64.zip`：34,488,239 B（asset id 935652075）。
+- 本机安装：旧进程 pid 17396（子进程 11412、18284）→ 新进程 pid 13068，WorkingSet 172.1 MB，窗口句柄 26281048，端口 8790 监听；health 版本 `0.2.475`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1213 / failing 0 / ran_today 2340 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 26281048）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen123.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.475 渲染正常，总览页头胶囊、按钮、预设分段与模块管理芯片层次生效。
+- 本版内容（§4.578.2）：总览页头重做——`ov_pill()` 三态投影（选中强调色光晕 [0,2] blur8 + 中性 [0,1] blur3，悬停 [0,1] blur4，常态微投影）、圆角 11、顶部白高光分档、选中态外侧 1px 强调色光环；刷新/锁定按钮悬停与激活加强调色光晕投影 + 顶部高光、图标悬停描边 1.65；预设分段轨道改内凹质感（上沿墨色内阴影、下沿白反光、下沉投影），滑块加强调色光晕 + 白高光 + 底部强调色细线、悬停淡染与 30% 描边；模块管理芯片三态投影、圆角 11、悬停强调描边与 18×18 圆角 6 图标微底盘。
 
 ## 4.579 v0.2.476：视觉深化第五十四批 — 总览卡片外壳高光、标题刻度光晕、右上角控件徽章与空态卡片重做（视觉重做第一百一十三批）
 
@@ -64601,7 +64641,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.579.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`4c67f8f61121cc77a7c9896392b6a1042815b722`；标签 `v0.2.476`（annotated tag 对象 `d9d4e171cb9289619606ec629f5638de65704b75`）。
+- GitHub Actions：CI run `51628090166` — build 成功（success，16 步），产物已发布。
+- Release `496380009`：
+  - `RelayGateway-v0.2.476-Setup.exe`：14,751,715 B（asset id 935663641）。
+  - `relay-gateway-v0.2.476-windows-x64.zip`：34,495,366 B（asset id 935663639）。
+- 本机安装：旧进程 pid 13068（子进程 6152、15220）→ 新进程 pid 17960，WorkingSet 173.5 MB，窗口句柄 9897236，端口 8790 监听；health 版本 `0.2.476`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1215 / failing 0 / ran_today 2350 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 9897236）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen124.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.476 渲染正常，总览卡片顶部高光、标题刻度光晕与右上角控件徽章生效。
+- 本版内容（§4.579.2）：总览卡片外壳重做——空态卡片加中性落影 + 强调色柔光投影（深 0.14 / 浅 0.09）+ 强调淡染卡面 + 强调混合描边 + 顶部 14px 白高光 + 底部三段渐隐强调线（72/40/22px，0.60/0.32/0.12），「打开模块管理」按钮 124×30、圆角 10、强调色光晕与白高光；非玻璃卡片外壳叠加顶部 14px 1px 白高光（深 22 / 浅 84）；卡片标题加 3×12 强调色刻度条 + 9×18 圆角 4 柔光晕（深 0.16 / 浅 0.11）；标题栏右上角控件激活态强调色光晕 + 内描边 0.46/0.36 + 外扩 1.5px 细光环，悬停态柔和投影徽章底（关闭键走玫瑰语义色），图标 13.5 描边 1.55；右下角缩放握柄悬停加 22px 强调淡底光晕。
 
 ## 4.580 v0.2.477：视觉深化第五十五批 — 命令面板悬停三态徽章、图标徽章反馈与状态栏双色分隔重做（视觉重做第一百一十四批）
 
@@ -64668,7 +64718,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.581.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`204e827e6888fd8d8aa544573325a7e5506307d2`；标签 `v0.2.478`（annotated tag 对象 `00ad63a9d53ccb20c9e765198d7e9ac26f9b9113`）。
+- GitHub Actions：CI run `51647371243` — build 成功（success，16 步），产物已发布。
+- Release `496503829`：
+  - `RelayGateway-v0.2.478-Setup.exe`：14,889,675 B（asset id 936242334）。
+  - `relay-gateway-v0.2.478-windows-x64.zip`：34,829,446 B（asset id 936242335）。
+- 本机安装：旧进程 pid 17960（子进程 19552、18560）→ 新进程 pid 9444，WorkingSet 170.6 MB，窗口句柄 26412120，端口 8790 监听；health 版本 `0.2.478`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1218 / failing 0 / ran_today 2360 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 26412120）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen126.png`（1891×1010，已收回托盘）：顶栏与侧栏版本号 v0.2.478 渲染正常，运行概览页加载正常，设置页新增「同模型调度」卡片（12 预设 / 范围 / 合并顺序与模式 / 反代通道 / 8787 分组链 / 按模型手动规则 / 调度解释）。
+- 本版内容（§4.581.2）：同模型调度——`routing_policy.rs` 新增 manual/fastest/free/weight 策略、`ScheduleScope`、`ModelSchedule`、`SchedulePreset` 与 12 个内置预设（反代族：主备顺序、额度优先、轮流平摊、用完再换、免费快过期先用；8787 分组族：商汤 sensenova 主力+辅助兜底、最快首字、小窗口优先、权重/低价优先；合并族：联合池、竞速对冲 3000ms、手动锁定），`RoutingPolicyConfig` 新增 preset/scope/combined_order/combined_mode/reverse_order/reverse_disabled/reverse_weights/group_order/group_disabled/group_weights/hedge_threshold_ms/model_rules 与 `apply_preset`/`effective_schedule`；`relay.rs` 把反代与 8787 分组拆成两个异步块，按 auto/reverse/groups/both 范围编排（回退或 `tokio::select!` 竞速对冲，软失败判定 5xx/503/502/504/403），`MaskMap` 加 Clone 复用；新增 `GET/POST /api/settings/schedule` 与扩展 `/api/routing/explain`（schedule/reverse 信息）；桌面设置页新增全宽「同模型调度」卡片（预设 chip、范围、合并顺序/模式、对冲阈值、反代通道启停、8787 分组链、按模型手动规则编辑器、调度解释、恢复默认）。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
