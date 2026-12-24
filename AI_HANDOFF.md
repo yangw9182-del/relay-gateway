@@ -61981,6 +61981,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen42.png`（`shot.py 13484 screen42.png`，1891×1010），窗口已收回托盘。
 - 本版内容：监控与流水「最近调用」数值列打磨 —— 耗时列三档语义色 + 等宽、首字列有值墨色/缺值弱化、Token 列弱化等宽对齐。
 
+## 4.498 v0.2.395：生态与账本价格表数值列打磨 — 价格等宽分层着色、来源条形轨道提亮（视觉重做第三十二批）
+
+### 4.498.1 背景
+
+- 生态与账本页价格表（输入 / 输出 / 缓存读 $/1M）三列价格均为弱化色比例字体，数字列没有对齐，列与列之间完全同色、无法一眼区分付费缓存读；右侧「按来源统计」的进度条轨道为纯弱化色淡底，与卡片底色几乎融为一体。
+
+### 4.498.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_ecosystem`：
+  - 价格表三列价格全部改为等宽字体；输入 / 输出价格使用墨色提升对比，缓存读价格大于 0 时用成功色、为 0 时保持弱化色。
+  - 「按来源统计」条形图轨道改为 `mix(surface, accent, 深 0.10 / 浅 0.07)` 的强调混合底；进度条长度大于 6pt 时在右端叠加 2pt 墨色（0.55）端点高光。
+
+### 4.498.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.498.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
