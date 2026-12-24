@@ -4379,7 +4379,9 @@ impl NativeApp {
             let pend_tint = if pend_c > 0 { col.warn() } else { col.ok() };
             let pend_sub = if pend_c > 0 { format!("支持自动接线 {}", group_num(auto_c)) } else { "全部客户端已连接".to_string() };
             kpi(&mut cols[2], col, "待接入", &group_num(pend_c), &pend_sub, pend_tint);
-            kpi(&mut cols[3], col, "协议覆盖", &group_num(protos.len() as i64), &format!("{}", protos.join(" · ")), col.info());
+            let proto_tint = if protos.is_empty() { col.muted } else { col.info() };
+            let proto_sub = if protos.is_empty() { "暂无协议数据".to_string() } else { protos.join(" · ") };
+            kpi(&mut cols[3], col, "协议覆盖", &group_num(protos.len() as i64), &proto_sub, proto_tint);
         });
         ui.add_space(6.0);
         // v0.2.429：网关地址行改为等宽地址芯片 + 已连接语义胶囊

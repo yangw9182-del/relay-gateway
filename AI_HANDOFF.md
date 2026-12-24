@@ -62659,6 +62659,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen66.png`（`shot.py 9288 screen66.png`，1891×1010），窗口已收回托盘。
 - 本版内容：可用模型页工具条计数胶囊化 —— 「共 N 个模型键」普通弱化文字改为 `pill()` 信息色胶囊，并留 4pt 间距、收紧项间距为 5.0。
 
+## 4.522 v0.2.419：调用历史表格行打磨 — 时间/账号等宽与失败行备注语义着色（视觉重做第五十六批）
+
+### 4.522.1 背景
+
+- 调用历史表（`tbl_callhist`）的时间与账号列仍是比例字体，扫读时数字列对不齐；备注列无论成功失败都使用弱化色，失败行的错误信息缺少语义强调。
+
+### 4.522.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_callhist` 历史表行：
+  - 时间列（相对时间）与账号列改用等宽字体。
+  - 备注列：失败且备注非空时用危险色，其余维持弱化色；悬停完整备注不变。
+
+### 4.522.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.522.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
