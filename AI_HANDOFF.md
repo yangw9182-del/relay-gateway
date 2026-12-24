@@ -62490,6 +62490,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen60.png`（`shot.py 5296 screen60.png`，1891×1010），窗口已收回托盘。
 - 本版内容：登录反代工具条打磨 —— 「账号总数 N」拆出为信息色胶囊（数字千分位），授权方式说明精简为一行弱化文字。
 
+## 4.516 v0.2.413：授权登录结果提示条 — 成功/失败改为带回点淡底提示条（视觉重做第五十批）
+
+### 4.516.1 背景
+
+- 登录反代页的授权登录卡片（`view_subs` 的 `sub_flow`）在校验失败或登录成功时，只显示一行红/绿文字，过弱且缺乏与全站一致的提示条语言。
+
+### 4.516.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_subs` 授权登录卡片：
+  - 登录失败提示改为语义色提示条：圆角 8、内边距 `(10,6)`、淡底（深 0.10 / 浅 0.07）+ 0.38 语义色描边，左侧 7pt 圆点（r3.5）同色，文字 11.8pt 保持语义色。
+  - 登录成功提示套用同款提示条，节奏与失败一致。
+  - 提示条与标题行间距由 4pt 调为 6pt。
+
+### 4.516.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.516.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

@@ -3686,8 +3686,14 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(&gname, 22)).size(12.2).strong().color(col.ink)).on_hover_text(&gname);
                         ui.label(RichText::new(trunc(&name, 24)).size(12.2).strong().color(col.ink)).on_hover_text(&name);
                         let a_tier = jstr(a, "tier");
-                        ui.label(RichText::new(if a_tier.is_empty() { "-" } else { a_tier }).size(12.0).color(col.muted))
-                            .on_hover_text(if a_tier.is_empty() { "未设置站点分级".to_string() } else { format!("站点分级：{}", a_tier) });
+                        let a_tier_disp = match a_tier {
+                            "fast" => "快速",
+                            "slow" => "慢速",
+                            "normal" => "标准",
+                            other => other,
+                        };
+                        ui.label(RichText::new(if a_tier.is_empty() { "-" } else { a_tier_disp }).size(12.0).color(if a_tier.is_empty() { col.muted } else if a_tier == "fast" { col.ok() } else if a_tier == "slow" { col.warn() } else { col.muted }))
+                            .on_hover_text(if a_tier.is_empty() { "未设置站点分级".to_string() } else { format!("站点分级：{}（{}）", a_tier_disp, a_tier) });
                         let a_models = jint(a, "models_count");
                         ui.label(RichText::new(group_num(a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace())
                             .on_hover_text(format!("账号可用模型数：{} 个", group_num(a_models)));
@@ -4834,7 +4840,15 @@ impl NativeApp {
                     row_end(ui);
                     for s in rows {
                         ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).strong().color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
-                        pill(ui, col, &jstr(s, "type"), col.info());
+                        let s_type = jstr(s, "type");
+                        let s_type_disp = match s_type {
+                            "" => "未知类型",
+                            "newapi" => "New API",
+                            "newapi-jwt" => "New API（JWT）",
+                            "xingya-checkin" => "星芽签到",
+                            other => other,
+                        };
+                        pill(ui, col, s_type_disp, col.info());
                         let s_acc = jint(s, "accounts");
                         ui.label(RichText::new(group_num(s_acc)).size(12.0).strong().color(col.ink).monospace())
                             .on_hover_text(format!("站点内账号数：{} 个", group_num(s_acc)));
@@ -5333,7 +5347,7 @@ impl NativeApp {
                                     ui.painter().rect_filled(tr, CornerRadius::same(1), col.accent);
                                     let opt_heading = format!("编辑 {} 的 JSON 选项", jstr(p, "name"));
                                     ui.label(RichText::new(&opt_heading).size(12.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", opt_heading, pkg));
-                                    pill(ui, col, "options", col.info());
+                                    pill(ui, col, "选项", col.info());
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if btn_ghost(ui, col, "格式化 JSON").on_hover_text("格式化 JSON：把当前选项文本重新按 2 空格缩进排版").clicked() {
                                             let raw = if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() };
