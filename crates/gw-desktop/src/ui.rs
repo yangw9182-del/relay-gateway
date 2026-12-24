@@ -4704,7 +4704,8 @@ impl NativeApp {
             let stored_n = jint(&data, "rows_stored");
             let cap_n = jint(&data, "config").max(0);
             ui.add_space(2.0);
-            pill(ui, col, &format!("已存 {} 条", group_num(stored_n)), if enabled { col.info() } else { col.warn() });
+            let stored_tint = if stored_n > 0 { col.info() } else { col.muted };
+            pill(ui, col, &format!("已存 {} 条", group_num(stored_n)), stored_tint);
             ui.label(RichText::new(format!("上限 {}", group_num(cap_n))).size(11.6).color(col.muted))
                 .on_hover_text(format!("调用历史最多保存 {} 条，超出后按时间滚动清理", group_num(cap_n)));
             if !enabled {

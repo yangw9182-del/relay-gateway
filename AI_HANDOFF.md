@@ -62519,6 +62519,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen61.png`（`shot.py 11076 screen61.png`，1891×1010），窗口已收回托盘。
 - 本版内容：授权登录结果提示条 —— 登录失败/成功提示改为语义色提示条（圆角 8、内边距 (10,6)、淡底 + 语义色描边、左侧圆点），标题行间距 4pt→6pt。
 
+## 4.517 v0.2.414：第三方 Provider 插件卡片标题刻度 — 已登录/未登录状态刻度条（视觉重做第五十一批）
+
+### 4.517.1 背景
+
+- 登录反代页底部「第三方 Provider 插件」卡片（`view_providers_section`）内每个 provider 的标题行只是粗体名称加胶囊，与全站统一的「3×12 语义刻度 + 间距 7」标题语言不一致，且插件区与上方反代池卡片视觉割裂。
+
+### 4.517.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_providers_section` 每个 provider 标题行：
+  - 行首新增 3×12 圆角刻度条：已登录为强调色 `accent`，未登录为弱化色 `a(muted, 0.55)`，与反代池卡片激活/未激活刻度同一规则。
+  - 行内 `item_spacing.x` 统一为 7.0。
+
+### 4.517.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.517.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
