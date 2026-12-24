@@ -997,19 +997,34 @@ impl NativeApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (pv_tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    // v0.2.444：已登录刻度加光晕，与登录反代 Provider 卡片刻度语言统一。
+                    if signed_in {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(Pos2::new(pv_tk.min.x - 2.0, pv_tk.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                            CornerRadius::same(4),
+                            col.accent_soft(if col.dark { 46 } else { 30 }),
+                        );
+                    }
                     ui.painter().rect_filled(
                         pv_tk,
-                        CornerRadius::same(1),
+                        CornerRadius::same(2),
                         if signed_in { col.accent } else { pt::a(col.muted, 0.55) },
                     );
                     ui.label(RichText::new(&label).size(13.5).strong().color(col.ink)).on_hover_text(format!("{} ({})", label, pid));
-                    ui.label(
-                        RichText::new(format!("{pid}*"))
-                            .size(11.0)
-                            .color(col.muted)
-                            .monospace(),
-                    )
-                    .on_hover_text(format!("Provider ID：{}", pid));
+                    egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.04 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.90)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{pid}*"))
+                                    .size(10.8)
+                                    .color(pt::a(col.muted, 0.95))
+                                    .monospace(),
+                            )
+                            .on_hover_text(format!("Provider ID：{}", pid));
+                        });
                     if signed_in {
                         pill(ui, col, "已登录", col.ok());
                     } else {
@@ -1066,7 +1081,28 @@ impl NativeApp {
                     }
                     if !bits.is_empty() {
                         let acc_txt = bits.join(" · ");
-                        ui.label(RichText::new(&acc_txt).size(11.5).color(acc_col).monospace()).on_hover_text(&acc_txt);
+                        // v0.2.444：账号信息行包入淡底面板，左侧语义色细刻 + 悬停全文。
+                        let atone = if acc_col == col.bad() {
+                            col.bad()
+                        } else if acc_col == col.warn() {
+                            col.warn()
+                        } else {
+                            col.muted
+                        };
+                        egui::Frame::new()
+                            .fill(pt::a(atone, if col.dark { 0.09 } else { 0.055 }))
+                            .stroke(Stroke::new(1.0, pt::a(atone, if col.dark { 0.28 } else { 0.20 })))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ak, _) = ui.allocate_exact_size(Vec2::new(2.5, 10.0), Sense::hover());
+                                    ui.painter().rect_filled(ak, CornerRadius::same(1), atone);
+                                    ui.label(RichText::new(&acc_txt).size(11.3).color(acc_col).monospace())
+                                        .on_hover_text(&acc_txt);
+                                });
+                            });
                     }
                 }
                 if !models.is_empty() {
@@ -1076,11 +1112,17 @@ impl NativeApp {
                         let info = col.info();
                         for m in models.iter().take(10) {
                             if let Some(ms) = m.as_str() {
-                                egui::Frame::new()
+                                let chip = egui::Frame::new()
                                     .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
                                     .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(7, 2))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 1],
+                                        blur: 3,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 9 }),
+                                    })
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(ms)
@@ -1089,10 +1131,36 @@ impl NativeApp {
                                                 .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) }),
                                         );
                                     });
+                                let cr = chip.response.rect;
+                                let hov = ui.rect_contains_pointer(cr);
+                                let cp = ui.painter();
+                                cp.hline(
+                                    egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
+                                    cr.min.y + 1.0,
+                                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
+                                );
+                                if hov {
+                                    cp.rect(
+                                        cr,
+                                        CornerRadius::same(7),
+                                        Color32::TRANSPARENT,
+                                        Stroke::new(1.0, pt::a(info, 0.55)),
+                                        StrokeKind::Inside,
+                                    );
+                                }
                             }
                         }
                         if models.len() > 10 {
-                            ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.6).color(col.muted));
+                            let rest: Vec<&str> = models.iter().skip(10).filter_map(|m| m.as_str()).collect();
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.4).color(col.muted))
+                                        .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 10, rest.join(" · ")));
+                                });
                         }
                     });
                 }
@@ -4368,13 +4436,21 @@ impl NativeApp {
                     ui.painter().rect_filled(tk, CornerRadius::same(2), if on { col.accent } else { pt::a(col.muted, 0.55) });
                     ui.label(RichText::new(&name).size(14.0).strong().color(col.ink));
                     let pfx = jstr(p, "prefix");
-                    ui.label(
-                        RichText::new(format!("{}*", pfx))
-                            .size(11.2)
-                            .color(col.muted)
-                            .monospace(),
-                    )
-                    .on_hover_text(format!("模型前缀：{}*", pfx));
+                    // v0.2.444：模型前缀改为等宽芯片（淡底 + 细边 + 顶部高光），悬停保留说明。
+                    egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.04 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.90)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{}*", pfx))
+                                    .size(10.8)
+                                    .color(pt::a(col.muted, 0.95))
+                                    .monospace(),
+                            )
+                            .on_hover_text(format!("模型前缀：{}*", pfx));
+                        });
                     if on {
                         pill(
                             ui,
@@ -4408,11 +4484,18 @@ impl NativeApp {
                         let info = col.info();
                         for m in models.iter().take(8) {
                             if let Some(ms) = m.as_str() {
-                                egui::Frame::new()
+                                // v0.2.444：模型芯片统一为圆角 7 + 微投影 + 顶部高光 + 悬停内描边。
+                                let chip = egui::Frame::new()
                                     .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
                                     .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(7, 2))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 1],
+                                        blur: 3,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 9 }),
+                                    })
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(ms)
@@ -4421,12 +4504,37 @@ impl NativeApp {
                                                 .monospace(),
                                         );
                                     });
+                                let cr = chip.response.rect;
+                                let hov = ui.rect_contains_pointer(cr);
+                                let cp = ui.painter();
+                                cp.hline(
+                                    egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
+                                    cr.min.y + 1.0,
+                                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
+                                );
+                                if hov {
+                                    cp.rect(
+                                        cr,
+                                        CornerRadius::same(7),
+                                        Color32::TRANSPARENT,
+                                        Stroke::new(1.0, pt::a(info, 0.55)),
+                                        StrokeKind::Inside,
+                                    );
+                                }
                             }
                         }
                         if models.len() > 8 {
                             let rest: Vec<&str> = models.iter().skip(8).filter_map(|m| m.as_str()).collect();
-                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.6).color(col.muted))
-                                .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 8, rest.join(" · ")));
+                            // v0.2.444：+N 改为带边芯片，悬停仍列出其余模型。
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.4).color(col.muted))
+                                        .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 8, rest.join(" · ")));
+                                });
                         }
                     });
                 }
