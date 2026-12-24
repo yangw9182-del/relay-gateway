@@ -209,8 +209,12 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             pt::boxed(child.painter(), ir, 12, if col.dark { col.elevated } else { col.canvas }, Stroke::new(1.0, pt::a(col.accent, 0.55)));
             child.painter().hline(egui::Rangef::new(ir.min.x + 12.0, ir.max.x - 12.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 70 })));
             let sb = Rect::from_center_size(Pos2::new(ir.min.x + 24.0, ir.center().y), Vec2::splat(28.0));
-            child.painter().rect_filled(sb, CornerRadius::same(8), pt::a(col.accent, if col.dark { 0.22 } else { 0.13 }));
-            pt::icon(child.painter(), Rect::from_center_size(sb.center(), Vec2::splat(15.0)), Icon::Search, col.accent, 1.7);
+            // v0.2.459：搜索图标徽章加微投影、顶部高光与同色细环。
+            pt::shadow(child.painter(), sb, 9, [0, 1], 3, pt::a(col.accent, if col.dark { 0.32 } else { 0.20 }));
+            child.painter().rect_filled(sb, CornerRadius::same(9), pt::a(col.accent, if col.dark { 0.22 } else { 0.13 }));
+            child.painter().rect(sb, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.40 } else { 0.30 })), StrokeKind::Inside);
+            child.painter().hline(egui::Rangef::new(sb.min.x + 5.0, sb.max.x - 5.0), sb.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 26 } else { 110 })));
+            pt::icon(child.painter(), Rect::from_center_size(sb.center(), Vec2::splat(15.0)), Icon::Search, col.accent, 1.75);
             let te_rect = Rect::from_min_max(Pos2::new(ir.min.x + 46.0, ir.min.y + 4.0), Pos2::new(ir.max.x - 12.0, ir.max.y - 4.0));
             let te = child.put(
                 te_rect,
@@ -225,6 +229,15 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             if app.cmd_focus {
                 te.request_focus();
                 app.cmd_focus = false;
+            }
+            // v0.2.459：聚焦时叠加双层强调色光环 + 底部强调色细线，输入焦点更明确。
+            if te.has_focus() {
+                let cp = child.painter();
+                let r1 = ir.expand(1.5);
+                cp.rect(r1, CornerRadius::same(13), Color32::TRANSPARENT, Stroke::new(2.0, pt::a(col.accent, if col.dark { 0.22 } else { 0.14 })), StrokeKind::Outside);
+                let r2 = ir.expand(3.0);
+                cp.rect(r2, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.10 } else { 0.07 })), StrokeKind::Outside);
+                cp.hline(egui::Rangef::new(ir.min.x + 14.0, ir.max.x - 14.0), ir.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.34)));
             }
             let changed = te.changed();
             if changed {
@@ -249,9 +262,16 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 if it.section != last_section {
                     last_section = it.section;
                     let gp = child.painter().with_clip_rect(list_clip);
-                    gp.rect_filled(Rect::from_min_size(Pos2::new(pos.x + 15.0, y + 5.0), Vec2::new(8.0, 14.0)), CornerRadius::same(3), pt::a(col.accent, 0.18));
-                    gp.rect_filled(Rect::from_min_size(Pos2::new(pos.x + 17.5, y + 7.0), Vec2::new(3.0, 10.0)), CornerRadius::same(2), pt::a(col.accent, 0.80));
-                    gp.text(Pos2::new(pos.x + 29.0, y + 12.0), Align2::LEFT_CENTER, it.section, pt::bold_font(10.8), col.muted);
+                    let sl = Rect::from_min_size(Pos2::new(pos.x + 15.0, y + 5.0), Vec2::new(8.0, 14.0));
+                    pt::shadow(&gp, sl, 4, [0, 1], 2, pt::a(col.accent, if col.dark { 0.26 } else { 0.16 }));
+                    gp.rect_filled(sl, CornerRadius::same(4), pt::a(col.accent, if col.dark { 0.20 } else { 0.14 }));
+                    gp.rect_filled(Rect::from_min_size(Pos2::new(pos.x + 17.5, y + 7.0), Vec2::new(3.0, 10.0)), CornerRadius::same(2), pt::a(col.accent, 0.84));
+                    let sf = pt::bold_font(10.8);
+                    gp.text(Pos2::new(pos.x + 29.0, y + 12.0), Align2::LEFT_CENTER, it.section, sf.clone(), col.muted);
+                    let sx0 = pos.x + 29.0 + pt::tw(&gp, it.section, &sf) + 10.0;
+                    gp.hline(egui::Rangef::new(sx0, sx0 + 64.0), y + 12.0, Stroke::new(1.0, pt::a(col.border, 0.62)));
+                    gp.hline(egui::Rangef::new(sx0 + 64.0, sx0 + 96.0), y + 12.0, Stroke::new(1.0, pt::a(col.border, 0.30)));
+                    gp.hline(egui::Rangef::new(sx0 + 96.0, sx0 + 116.0), y + 12.0, Stroke::new(1.0, pt::a(col.border, 0.14)));
                     y += 24.0;
                     if y + 38.0 > max_y {
                         break;
@@ -284,12 +304,20 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 }
                 let fg = if sel { col.accent } else { col.ink };
                 let ib = Rect::from_center_size(Pos2::new(r.min.x + 28.0, r.center().y), Vec2::splat(28.0));
-                child.painter().rect_filled(ib, CornerRadius::same(8), if sel { pt::a(col.accent, if col.dark { 0.24 } else { 0.14 }) } else { pt::a(col.muted, if col.dark { 0.16 } else { 0.09 }) });
-                pt::icon(child.painter(), Rect::from_center_size(ib.center(), Vec2::splat(15.0)), it.icon, if sel { col.accent } else { col.muted }, 1.6);
+                // v0.2.459：条目图标徽章加投影、顶部高光与选中态光环/细环。
+                if sel {
+                    let hp = child.painter();
+                    hp.rect(ib.expand(2.0), CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.24 } else { 0.16 })), StrokeKind::Outside);
+                }
+                pt::shadow(child.painter(), ib, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if sel { if col.dark { 56 } else { 20 } } else { if col.dark { 36 } else { 10 } }));
+                child.painter().rect_filled(ib, CornerRadius::same(9), if sel { pt::a(col.accent, if col.dark { 0.24 } else { 0.14 }) } else { pt::a(col.muted, if col.dark { 0.16 } else { 0.09 }) });
+                child.painter().rect(ib, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, if sel { pt::a(col.accent, if col.dark { 0.48 } else { 0.36 }) } else { pt::a(col.border, 0.55) }), StrokeKind::Inside);
+                child.painter().hline(egui::Rangef::new(ib.min.x + 5.0, ib.max.x - 5.0), ib.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if sel { if col.dark { 30 } else { 110 } } else { if col.dark { 16 } else { 60 } })));
+                pt::icon(child.painter(), Rect::from_center_size(ib.center(), Vec2::splat(15.0)), it.icon, if sel { col.accent } else { col.muted }, 1.65);
                 let lf = pt::bold_font(12.8);
                 let show = fit_text(child.painter(), &it.label, r.width() - 208.0, &lf);
                 pt::tl(child.painter(), &show, r.min.x + 50.0, r.center().y, 12.8, sel, fg);
-                pt::tr(child.painter(), &it.hint, r.max.x - 12.0, r.center().y, 10.5, false, col.muted);
+                pt::tr(child.painter(), &it.hint, r.max.x - 12.0, r.center().y, 10.5, false, if sel { pt::mix(col.muted, col.accent, 0.30) } else { col.muted });
                 if resp.hovered() && !sel {
                     app.cmd_sel = i;
                 }
@@ -299,7 +327,15 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 y += 38.0;
             }
             if items.is_empty() {
-                child.painter().text(Pos2::new(pos.x + width / 2.0, y + 18.0), Align2::CENTER_CENTER, "没有匹配的视图 / 站点 / 模型 / 操作", pt::ui_font(12.0), col.muted);
+                // v0.2.459：空态改为光晕圆盘 + 放大镜图标 + 主副文案。
+                let ec = Pos2::new(pos.x + width / 2.0, y + 22.0);
+                let ep = child.painter();
+                ep.circle_filled(ec + Vec2::new(0.0, 2.0), 22.0, pt::a(col.accent, if col.dark { 0.06 } else { 0.04 }));
+                ep.circle_filled(ec, 18.0, pt::a(col.accent, if col.dark { 0.14 } else { 0.09 }));
+                ep.circle_stroke(ec, 18.0, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.34 } else { 0.26 })));
+                pt::icon(ep, Rect::from_center_size(ec, Vec2::splat(17.0)), Icon::Search, col.accent, 1.7);
+                ep.text(Pos2::new(ec.x, ec.y + 36.0), Align2::CENTER_CENTER, "没有匹配的视图 / 站点 / 模型 / 操作", pt::ui_font(12.0), col.muted);
+                ep.text(Pos2::new(ec.x, ec.y + 53.0), Align2::CENTER_CENTER, "试试更短的关键词，或直接输入视图名", pt::ui_font(10.8), pt::a(col.muted, 0.80));
             }
             // —— 底部状态栏：Kbd 按键提示 + 结果计数 ——
             let fpy = footer_y + footer_h * 0.5;
@@ -312,6 +348,7 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 let kr = Rect::from_min_size(Pos2::new(kx, fpy - 8.5), Vec2::new(kw, 17.0));
                 pt::shadow(&p, kr, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 44 } else { 14 }));
                 pt::boxed(&p, kr, 6, pt::mix(col.surface, col.ink, if col.dark { 0.08 } else { 0.045 }), Stroke::new(1.0, pt::a(col.border, 0.95)));
+                p.hline(egui::Rangef::new(kr.min.x + 3.0, kr.max.x - 3.0), kr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 26 } else { 110 })));
                 pt::tmono_l(&p, k, kr.min.x + 5.0, fpy, 9.8, col.muted);
                 pt::tl(&p, lab, kr.max.x + 5.0, fpy, 10.5, false, col.muted);
                 kx = kr.max.x + 5.0 + pt::tw(&p, lab, &pt::ui_font(10.5)) + 14.0;
@@ -322,7 +359,11 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             let cr2 = Rect::from_min_size(Pos2::new(pos.x + width - 16.0 - cw2, fpy - 8.5), Vec2::new(cw2, 17.0));
             pt::shadow(&p, cr2, 9, [0, 1], 3, pt::a(col.accent, if col.dark { 0.30 } else { 0.20 }));
             pt::boxed(&p, cr2, 9, pt::mix(col.surface, col.accent, if col.dark { 0.16 } else { 0.10 }), Stroke::new(1.0, pt::a(col.accent, 0.38)));
-            p.text(Pos2::new(cr2.center().x, fpy), Align2::CENTER_CENTER, cnt, cf, col.accent);
+            p.hline(egui::Rangef::new(cr2.min.x + 7.0, cr2.max.x - 7.0), cr2.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 24 } else { 90 })));
+            let dot_c = Pos2::new(cr2.min.x + 8.0, fpy);
+            p.circle_filled(dot_c, 3.0, pt::a(col.accent, if col.dark { 0.24 } else { 0.18 }));
+            p.circle_filled(dot_c, 1.7, col.accent);
+            p.text(Pos2::new(cr2.center().x + 4.0, fpy), Align2::CENTER_CENTER, cnt, cf, col.accent);
             let _ = cw;
         });
     // 重建以取最新列表执行（cmd_query 可能在本帧变化）
