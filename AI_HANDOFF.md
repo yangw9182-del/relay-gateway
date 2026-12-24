@@ -64860,6 +64860,37 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen129.png`（1891×1010，已收回托盘）：运行概览页正常渲染（v0.2.481 状态、服务运行中、模块管理 14 块、五格核心指标 1.1 万 / 1.3 万 / 3,230 / 3,821 / 1,250、请求吞吐趋势与健康度环形图均正常）。
 - 本版内容（§4.584.2）：`ui.rs` 新增 `hist_q` / `hist_provider`（调用历史页状态）；`view_path` 的 CallHistory 分支解析并回写 `&q=` / `&provider=`；`view_callhist` 顶部新增筛选行：搜索框（模型 / 账号 / 模型键 / 账号名 / 备注…）、供应商下拉 `hist_provider_dd`（全部供应商 / 各供应商）、仅看失败开关、清空筛选按钮与 `pill_tip` 结果条数提示；空态区分「无历史」与「筛选无匹配」并提示清空筛选。
 
+## 4.585 v0.2.482：监控与流水筛选深化 — 关键字搜索 · 仅看失败 · 清空筛选 · 命中计数（视觉重做第一百一十九批）
+
+### 4.585.1 背景
+
+- 「监控与流水」页的「最近调用」卡片后端 `GET /api/calls`（`admin.rs::calls_list`）早已支持 `q`（跨 网关分组 / 模型 / 请求模型 / 真实模型 / 账号 / 备注 / 代理 / 错误类型 的关键字匹配）与 `only_fail=1`，但桌面端 `view_path()` 的 `View::Logs` 分支固定请求 `/api/calls?limit=60`，页面既不能搜索也无法只看失败；调用量大时只能从头逐行翻。
+- 原 4.585 计划中的「调用历史 KPI 千分位」经核对已在当前 `view_callhist` 中实现（失败计数、平均延迟、首字均使用 `group_num`），本版改为交付上述真实的监控与流水筛选能力。
+
+### 4.585.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - `NativeApp` 新增字段 `logs_q: String`（默认空）、`logs_only_fail: bool`（默认 false）。
+  - `view_path()` 的 `View::Logs` 分支改为动态拼接：`/api/calls?limit=60`，`logs_only_fail` 时追加 `&only_fail=1`，`logs_q` 非空时追加 `&q=<enc(q.trim())>`。
+  - `view_logs`（监控与流水）在「最近调用」卡片上方新增筛选栏：
+    - `search_box` 关键字输入（提示「搜索模型 / 账号 / 备注 / 网关分组…」），输入即触发刷新；
+    - `toggle_tip` 「仅看失败」（悬停说明：只保留状态失败的请求记录）；
+    - 存在任一筛选条件时显示 `btn_ghost` 「清空筛选」，点击同时清空关键字并关闭仅看失败；
+    - 右侧 `pill_tip` 「命中 N 条」（`summary.total` 为筛选后的命中总数；悬停显示命中数 / 显示条数 / 上限 60 / 是否已应用筛选），有筛选时高亮为强调色。
+  - 任一条件变化后写回状态并 `self.api.get_force(&vid, &self.view_path())` 立即重新请求。
+  - 「最近调用」卡片副标题动态化：未筛选显示「实时 · 最近 N 条」，筛选时显示「筛选命中 N 条 · 显示 M 条」。
+  - 空态区分：有筛选且无结果时提示「没有符合当前筛选条件的调用记录（可点「清空筛选」恢复）」，否则维持「暂无调用记录」。
+
+### 4.585.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（`gw-desktop` 维持 92 条既有警告，`gw-api` 1 条，零错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.585.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
