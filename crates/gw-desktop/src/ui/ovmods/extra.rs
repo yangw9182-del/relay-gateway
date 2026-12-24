@@ -120,7 +120,10 @@ fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row
                 if y + 10.0 > body.max.y {
                     break;
                 }
+                // v0.2.455：图例色点加淡光晕与白芯高光。
+                p.circle_filled(Pos2::new(c.x + rad + 18.0, y), 5.4, pt::a(r.color, if col.dark { 0.18 } else { 0.13 }));
                 p.circle_filled(Pos2::new(c.x + rad + 18.0, y), 3.0, r.color);
+                p.circle_filled(Pos2::new(c.x + rad + 17.3, y - 0.7), 0.85, Color32::from_white_alpha(if col.dark { 130 } else { 190 }));
                 let label = fit_text(p, &r.label, (body.max.x - (c.x + rad + 26.0)).max(10.0), &f);
                 p.text(Pos2::new(c.x + rad + 26.0, y), Align2::LEFT_CENTER, label, f.clone(), col.muted);
                 y += 17.0;
@@ -131,25 +134,71 @@ fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row
             ch::line_chart(p, body, &pts, rows.first().map(|r| r.color).unwrap_or(col.accent), Some(pt::a(col.accent, 0.10)), col, true);
         }
         "detail" => {
+            // v0.2.455：明细视图重做——表头底带 + 前三名奖牌圆环 + 行悬停强调高亮与刻度 + 数值信息色芯片。
+            let dark = col.dark;
             let f = pt::ui_font(11.0);
-            let fh = pt::bold_font(11.0);
-            let mut yy = body.min.y + 4.0;
-            p.text(Pos2::new(body.min.x + 4.0, yy), Align2::LEFT_CENTER, "#", fh.clone(), col.muted);
-            p.text(Pos2::new(body.min.x + 26.0, yy), Align2::LEFT_CENTER, "名称", fh.clone(), col.muted);
-            p.text(Pos2::new(body.max.x - 4.0, yy), Align2::RIGHT_CENTER, "数值", fh.clone(), col.muted);
-            yy += 9.0;
-            p.hline(body.x_range(), yy, Stroke::new(1.0, pt::a(col.border, 0.7)));
-            yy += 10.0;
+            let fh = pt::bold_font(10.8);
+            let hover = p.ctx().pointer_hover_pos();
+            let head_r = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + 1.0), Pos2::new(body.max.x, body.min.y + 23.0));
+            p.rect_filled(head_r, CornerRadius::same(6), pt::mix(col.surface, col.ink, if dark { 0.06 } else { 0.035 }));
+            p.hline(
+                egui::Rangef::new(head_r.min.x + 6.0, head_r.max.x - 6.0),
+                head_r.min.y + 1.0,
+                Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 70 })),
+            );
+            let hy = head_r.center().y;
+            p.text(Pos2::new(body.min.x + 14.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), col.muted);
+            p.text(Pos2::new(body.min.x + 42.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), col.muted);
+            p.text(Pos2::new(body.max.x - 11.0, hy), Align2::RIGHT_CENTER, "数值", fh.clone(), col.muted);
+            let mut yy = head_r.max.y + 11.0;
             for (i, r) in rows.iter().enumerate() {
-                if yy + 4.0 > body.max.y {
+                if yy + 9.0 > body.max.y {
                     break;
                 }
-                p.text(Pos2::new(body.min.x + 4.0, yy), Align2::LEFT_CENTER, format!("{}", i + 1), f.clone(), col.muted);
-                p.circle_filled(Pos2::new(body.min.x + 28.0, yy), 3.0, r.color);
-                let nm = fit_text(p, &r.label, body.width() - 120.0, &f);
-                p.text(Pos2::new(body.min.x + 36.0, yy), Align2::LEFT_CENTER, nm, f.clone(), col.ink);
-                p.text(Pos2::new(body.max.x - 4.0, yy), Align2::RIGHT_CENTER, &r.text, f.clone(), tone_ink(col, Tone::Blue));
-                yy += 19.0;
+                let row_r = Rect::from_min_max(Pos2::new(body.min.x, yy - 9.0), Pos2::new(body.max.x, yy + 9.0));
+                let hov = hover.map(|hp| row_r.contains(hp)).unwrap_or(false);
+                if hov {
+                    p.rect_filled(row_r, CornerRadius::same(6), pt::a(col.accent, if dark { 0.10 } else { 0.06 }));
+                    p.rect_filled(
+                        Rect::from_min_size(Pos2::new(row_r.min.x + 1.0, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)),
+                        CornerRadius::same(1),
+                        col.accent,
+                    );
+                }
+                // 排名：前三名用成功 / 信息 / 警示色圆环奖牌
+                let rx = body.min.x + 14.0;
+                if i < 3 {
+                    let (rc, rr) = match i {
+                        0 => (col.ok(), 7.4f32),
+                        1 => (col.info(), 7.0),
+                        _ => (col.warn(), 6.6),
+                    };
+                    p.circle_filled(Pos2::new(rx, yy), rr + 1.0, pt::a(rc, if dark { 0.16 } else { 0.11 }));
+                    p.circle_stroke(Pos2::new(rx, yy), rr, Stroke::new(1.0, pt::a(rc, 0.48)));
+                    p.text(Pos2::new(rx, yy), Align2::CENTER_CENTER, format!("{}", i + 1), pt::bold_font(10.0), rc);
+                } else {
+                    p.text(Pos2::new(rx, yy), Align2::CENTER_CENTER, format!("{}", i + 1), f.clone(), pt::a(col.muted, 0.90));
+                }
+                // 颜色点：淡光晕 + 核心 + 左上高光
+                let dx = body.min.x + 33.0;
+                p.circle_filled(Pos2::new(dx, yy), 5.4, pt::a(r.color, if dark { 0.16 } else { 0.12 }));
+                p.circle_filled(Pos2::new(dx, yy), 3.0, r.color);
+                p.circle_filled(Pos2::new(dx - 0.8, yy - 0.8), 0.9, Color32::from_white_alpha(if dark { 130 } else { 190 }));
+                let nm = fit_text(p, &r.label, (body.width() - 150.0).max(20.0), &f);
+                p.text(Pos2::new(body.min.x + 43.0, yy), Align2::LEFT_CENTER, nm, f.clone(), if hov { col.ink } else { col.ink });
+                // 数值：信息蓝淡底芯片
+                let vt = &r.text;
+                let vw = pt::tw(p, vt, &fh);
+                let chip_r = Rect::from_min_max(Pos2::new(body.max.x - vw - 21.0, yy - 8.0), Pos2::new(body.max.x - 2.0, yy + 8.0));
+                p.rect_filled(chip_r, CornerRadius::same(6), pt::a(col.info(), if dark { 0.13 } else { 0.08 }));
+                p.rect_stroke(
+                    chip_r,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, pt::a(col.info(), if dark { 0.32 } else { 0.22 })),
+                    StrokeKind::Inside,
+                );
+                p.text(Pos2::new(body.max.x - 11.0, yy), Align2::RIGHT_CENTER, vt, fh.clone(), tone_ink(col, Tone::Blue));
+                yy += 20.0;
             }
         }
         _ => {
