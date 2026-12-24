@@ -59,9 +59,26 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     // 轨道内嵌细边与浅投影，选中项为强调色晕染滑块 + 顶部高光。
     let dark = col.dark;
     let n = labels.len().max(1) as f32;
-    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
-    pt::shadow(ui.painter(), rect, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
-    pt::boxed(ui.painter(), rect, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+    // v0.2.466：轨道加微投影、内凹顶部暗线与底部高光，强化「凹槽 + 滑块」的层次对比。
+    pt::shadow(ui.painter(), rect, 12, [0, 2], 6, Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 38 } else { 12 }));
+    pt::boxed(
+        ui.painter(),
+        rect,
+        12,
+        track_fill,
+        Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 })),
+    );
+    ui.painter().hline(
+        egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
+        rect.min.y + 1.0,
+        Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.08 })),
+    );
+    ui.painter().hline(
+        egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
+        rect.max.y - 1.5,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 80 })),
+    );
     let inset = 3.0;
     let inner = rect.shrink(inset);
     let cw = (inner.width() / n).floor();
@@ -77,12 +94,16 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         let hov = resp.hovered();
         let p = ui.painter();
         if on {
-            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
-            pt::shadow(p, r, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
-            pt::boxed(p, r, 8, thumb, Stroke::new(1.0, pt::a(col.accent, 0.55)));
-            p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+            let thumb = pt::mix(col.surface, col.accent, if dark { 0.22 } else { 0.11 });
+            pt::shadow(p, r, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            pt::shadow(p, r, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 58 } else { 18 }));
+            pt::boxed(p, r, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.58 } else { 0.48 })));
+            p.hline(egui::Rangef::new(r.min.x + 6.0, r.max.x - 6.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 34 } else { 92 })));
+            p.hline(egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0), r.max.y - 1.5, Stroke::new(1.0, pt::a(col.accent, 0.32)));
         } else if hov {
-            pt::boxed(p, r, 8, pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 }), Stroke::new(1.0, pt::a(col.accent, 0.25)));
+            pt::shadow(p, r, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+            pt::boxed(p, r, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.30)));
+            p.hline(egui::Rangef::new(r.min.x + 6.0, r.max.x - 6.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 66 })));
         }
         p_text(p, l, r.center(), 11.0, on, if on { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
@@ -557,7 +578,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.428：头部重做 —— 左侧时间窗口为 30 高带轨道分段控件；右侧五种视图模式合并为同风格分段轨道。
     let head_h = 36.0;
     let modes: [(&str, &str); 5] = [("line", "折线"), ("column", "柱状"), ("bar", "条形"), ("donut", "环形"), ("detail", "明细")];
-    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
+    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
     let m_inset = 3.0;
     let m_gap = 2.0;
     let mf = pt::ui_font(11.0);
@@ -566,8 +587,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         m_total += pt::tw(p, label, &mf) + 16.0;
     }
     let mtrack = Rect::from_min_size(Pos2::new(r.max.x - m_total, r.min.y), Vec2::new(m_total, 30.0));
-    pt::shadow(p, mtrack, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
-    pt::boxed(p, mtrack, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+    pt::shadow(p, mtrack, 12, [0, 2], 6, Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 38 } else { 12 }));
+    pt::boxed(p, mtrack, 12, track_fill, Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 })));
+    p.hline(egui::Rangef::new(mtrack.min.x + 7.0, mtrack.max.x - 7.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.08 })));
+    p.hline(egui::Rangef::new(mtrack.min.x + 7.0, mtrack.max.x - 7.0), mtrack.max.y - 1.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 80 })));
     let mut mx = mtrack.min.x + m_inset;
     for (mid, label) in modes.iter() {
         let active = mode == *mid;
@@ -582,12 +605,16 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let hov = resp.hovered();
         let pa = ui.painter();
         if active {
-            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
-            pt::shadow(pa, mr, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
-            pt::boxed(pa, mr, 8, thumb, Stroke::new(1.0, pt::a(col.accent, 0.55)));
-            pa.hline(egui::Rangef::new(mr.min.x + 5.0, mr.max.x - 5.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+            let thumb = pt::mix(col.surface, col.accent, if dark { 0.22 } else { 0.11 });
+            pt::shadow(pa, mr, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            pt::shadow(pa, mr, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 58 } else { 18 }));
+            pt::boxed(pa, mr, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.58 } else { 0.48 })));
+            pa.hline(egui::Rangef::new(mr.min.x + 6.0, mr.max.x - 6.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 34 } else { 92 })));
+            pa.hline(egui::Rangef::new(mr.min.x + 8.0, mr.max.x - 8.0), mr.max.y - 1.5, Stroke::new(1.0, pt::a(col.accent, 0.32)));
         } else if hov {
-            pt::boxed(pa, mr, 8, pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 }), Stroke::new(1.0, pt::a(col.accent, 0.25)));
+            pt::shadow(pa, mr, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+            pt::boxed(pa, mr, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.30)));
+            pa.hline(egui::Rangef::new(mr.min.x + 6.0, mr.max.x - 6.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 66 })));
         }
         p.text(mr.center(), Align2::CENTER_CENTER, *label, mf.clone(), if active { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
@@ -647,23 +674,35 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             ch::badge(p, body.min.x + 4.0, body.min.y + 32.0, &format!("失败 {}", fmt_int(sum_fail as i64)), Tone::Rose.c600(), pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
         }
         "detail" => {
+            // v0.2.466：明细视图重做 —— 圆角表头带（淡染底 + 顶部高光）、行高 20、悬停强调高亮 + 左侧刻度、行间细线。
+            let dark_d = col.dark;
             let f = pt::ui_font(11.0);
-            let fh = pt::bold_font(11.0);
-            let mut yy = body.min.y + 4.0;
-            let rh = 19.0;
-            p.text(Pos2::new(body.min.x + 4.0, yy), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
-            p.text(Pos2::new(body.max.x - 90.0, yy), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
-            p.text(Pos2::new(body.max.x - 4.0, yy), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
-            yy += 8.0;
-            p.hline(body.x_range(), yy, Stroke::new(1.0, pt::a(col.border, 0.7)));
-            yy += rh * 0.5;
+            let fh = pt::bold_font(10.6);
+            let head = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
+            p.rect_filled(head, CornerRadius::same(6), pt::mix(col.surface, col.ink, if dark_d { 0.06 } else { 0.035 }));
+            p.hline(egui::Rangef::new(head.min.x + 6.0, head.max.x - 6.0), head.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark_d { 16 } else { 70 })));
+            p.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
+            p.text(Pos2::new(head.max.x - 90.0, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
+            p.text(Pos2::new(head.max.x - 11.0, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
+            let mut yy = head.max.y + 12.0;
+            let rh = 20.0;
+            let hover_y = ui.ctx().pointer_hover_pos().map(|pp| pp.y);
             for b in buckets.iter().rev() {
                 if yy + rh * 0.5 > body.max.y {
                     break;
                 }
-                p.text(Pos2::new(body.min.x + 4.0, yy), Align2::LEFT_CENTER, fmt_hm(b.0), f.clone(), col.ink);
+                let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.0), Pos2::new(body.max.x - 2.0, yy + 9.0));
+                let hov_row = hover_y.map(|hy| hy >= row.min.y && hy <= row.max.y).unwrap_or(false);
+                if hov_row {
+                    p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, if dark_d { 0.10 } else { 0.06 }));
+                    p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 4.0), Vec2::new(2.0, 10.0)), CornerRadius::same(1), col.accent);
+                }
+                p.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, fmt_hm(b.0), f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
                 p.text(Pos2::new(body.max.x - 90.0, yy), Align2::RIGHT_CENTER, fmt_int(b.1 as i64), f.clone(), Tone::Green.c500());
-                p.text(Pos2::new(body.max.x - 4.0, yy), Align2::RIGHT_CENTER, fmt_int(b.2 as i64), f.clone(), Tone::Rose.c600());
+                p.text(Pos2::new(body.max.x - 11.0, yy), Align2::RIGHT_CENTER, fmt_int(b.2 as i64), f.clone(), Tone::Rose.c600());
+                if (yy + rh * 0.5 + 1.0) <= body.max.y {
+                    p.hline(egui::Rangef::new(row.min.x + 8.0, row.max.x - 8.0), yy + rh * 0.5, Stroke::new(1.0, pt::a(col.border, 0.30)));
+                }
                 yy += rh;
             }
         }
