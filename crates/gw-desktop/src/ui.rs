@@ -4753,7 +4753,8 @@ impl NativeApp {
                         ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(11.8).color(col.muted).monospace())
                             .on_hover_text(format!("Token：输入 {} · 输出 {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens"))));
                         let cost = jf(r, "cost_usd");
-                        ui.label(RichText::new(format!("{:.4}", cost)).size(11.8).color(if cost > 0.0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(format!("{:.4}", cost)).size(11.8).color(if cost > 0.0 { col.ink } else { col.muted }).monospace())
+                            .on_hover_text(if cost > 0.0 { format!("本次调用费用：${:.4}（美元）", cost) } else { "本次调用费用：$0.0000（未计费或免费模型）".to_string() });
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         let note = jstr(r, "note");
                         let note_col = if !ok && !note.is_empty() { col.bad() } else { col.muted };
@@ -4835,7 +4836,7 @@ impl NativeApp {
                 empty_hint(ui, col, data.is_null(), "没有匹配的签到站点");
             } else {
                 egui::Grid::new("tbl_sites").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
-                    for h in ["站点", "类型", "账号", "今日", "余额", "估算Token", "最近运行", "状态"] {
+                    for h in ["站点", "类型", "账号", "今日", "余额", "估算 Token", "最近运行", "状态"] {
                         th(ui, col, h);
                     }
                     row_end(ui);
@@ -4855,7 +4856,8 @@ impl NativeApp {
                             .on_hover_text(format!("站点内账号数：{} 个", group_num(s_acc)));
                         let inc = jf(s, "today_in");
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
-                        ui.label(RichText::new(format!("{:+.2}", inc)).size(12.0).strong().color(inc_col).monospace())
+                        let inc_txt = if inc == 0.0 { "—".to_string() } else { format!("{:+.2}", inc) };
+                        ui.label(RichText::new(inc_txt).size(12.0).strong().color(inc_col).monospace())
                             .on_hover_text(format!("今日入账：{:+.2}", inc));
                         let bal = jf(s, "balance");
                         ui.label(RichText::new(format!("{:.2}", bal)).size(12.0).color(col.ink).monospace())

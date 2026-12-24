@@ -62575,6 +62575,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen63.png`（`shot.py 10348 screen63.png`，1891×1010），窗口已收回托盘。
 - 本版内容：第三方 Provider 模型芯片与登录方式徽章 —— 模型列表与登录方式徽章统一改为圆角 6 淡底细描边芯片（10.6pt 等宽 / 10.5pt 加粗）。
 
+## 4.519 v0.2.416：第三方 Provider 登录流程卡片打磨 — 状态刻度条、失败提示条与授权码芯片（视觉重做第五十三批）
+
+### 4.519.1 背景
+
+- 第三方 Provider 的登录流程卡片（`prov_flow`：浏览器 OAuth / 设备码 / 本地凭证）标题行只是普通加粗文字；失败信息是一行红字；一次性授权码只是 17pt 墨色文本，与授权登录卡片（v0.2.393）已统一的刻度条、提示条与授权码芯片语言不一致。
+
+### 4.519.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_providers_section` 登录流程卡片：
+  - 标题行：间距 7.0，左侧新增 3×12 状态语义刻度条（等待授权警告色 / 成功成功色 / 失败危险色）。
+  - 失败信息：改为危险色淡底（深 0.10 / 浅 0.07）+ 0.38 描边 + 圆角 8 的提示条，左侧圆点 + 11.8pt 危险色文字。
+  - 一次性授权码：改为强调色淡底（`mix(surface, accent, 深 0.10 / 浅 0.06)`）+ 0.35 强调描边 + 圆角 8 芯片，内为 18pt 加粗等宽强调色授权码，右侧跟随弱化标签「一次性授权码」与「复制授权码」按钮。
+
+### 4.519.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.519.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
