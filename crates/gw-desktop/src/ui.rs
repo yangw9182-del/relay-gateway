@@ -3624,7 +3624,9 @@ impl NativeApp {
                 let cool_tint = if cooled > 0 { col.warn() } else { col.muted };
                 let cool_sub = if cooled > 0 { format!("占比 {:.1}%", pct(cooled)) } else { "当前无账号冷却中".to_string() };
                 kpi(&mut cols[1], col, "冷却中", &group_num(cooled), &cool_sub, cool_tint);
-                kpi(&mut cols[2], col, "已停用", &group_num(disabled), &format!("占比 {:.1}%", pct(disabled)), col.info());
+                let dis_tint = if disabled > 0 { col.info() } else { col.muted };
+                let dis_sub = if disabled > 0 { format!("占比 {:.1}%", pct(disabled)) } else { "当前无停用账号".to_string() };
+                kpi(&mut cols[2], col, "已停用", &group_num(disabled), &dis_sub, dis_tint);
                 let abnormal = (all - alive - cooled - disabled).max(0);
                 let abn_tint = if abnormal > 0 { col.bad() } else { col.ok() };
                 kpi(&mut cols[3], col, "异常账号", &group_num(abnormal), if abnormal > 0 { "待检查 / 失败，请查看筛选" } else { "待检查 / 失败" }, abn_tint);
@@ -4370,7 +4372,9 @@ impl NativeApp {
         let pct_c = |n: i64| if total_c > 0 { n as f64 * 100.0 / total_c as f64 } else { 0.0 };
         ui.columns(4, |cols| {
             kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", group_num(inst_c)), col.accent);
-            kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &format!("连接率 {:.0}%", pct_c(conn_c)), col.ok());
+            let conn_tint = if conn_c > 0 { col.ok() } else { col.muted };
+            let conn_sub = if conn_c > 0 { format!("连接率 {:.0}%", pct_c(conn_c)) } else { "当前无已连接客户端".to_string() };
+            kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &conn_sub, conn_tint);
             let pend_c = (total_c - conn_c).max(0);
             let pend_tint = if pend_c > 0 { col.warn() } else { col.ok() };
             let pend_sub = if pend_c > 0 { format!("支持自动接线 {}", group_num(auto_c)) } else { "全部客户端已连接".to_string() };
