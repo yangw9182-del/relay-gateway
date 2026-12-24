@@ -4129,8 +4129,18 @@ impl NativeApp {
                             "normal" => "标准",
                             other => other,
                         };
-                        ui.label(RichText::new(if a_tier.is_empty() { "-" } else { a_tier_disp }).size(12.0).color(if a_tier.is_empty() { col.muted } else if a_tier == "fast" { col.ok() } else if a_tier == "slow" { col.warn() } else { col.muted }))
-                            .on_hover_text(if a_tier.is_empty() { "未设置站点分级".to_string() } else { format!("站点分级：{}（{}）", a_tier_disp, a_tier) });
+                        // v0.2.449：层级列改为语义淡染芯片（细边 + 圆角 6），悬停说明保持不变。
+                        let a_tier_col = if a_tier.is_empty() { col.muted } else if a_tier == "fast" { col.ok() } else if a_tier == "slow" { col.warn() } else { col.info() };
+                        let a_tier_txt = if a_tier.is_empty() { "-" } else { a_tier_disp };
+                        let a_tier_hover = if a_tier.is_empty() { "未设置站点分级".to_string() } else { format!("站点分级：{}（{}）", a_tier_disp, a_tier) };
+                        egui::Frame::new()
+                            .fill(pt::a(a_tier_col, if col.dark { 0.14 } else { 0.085 }))
+                            .stroke(Stroke::new(1.0, pt::a(a_tier_col, if col.dark { 0.36 } else { 0.24 })))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(a_tier_txt).size(10.8).strong().color(a_tier_col)).on_hover_text(&a_tier_hover);
+                            });
                         let a_models = jint(a, "models_count");
                         ui.label(RichText::new(group_num(a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace())
                             .on_hover_text(format!("账号可用模型数：{} 个", group_num(a_models)));
@@ -4146,15 +4156,50 @@ impl NativeApp {
                         } else {
                             col.bad()
                         };
-                        ui.label(RichText::new(format!("{:.2}", h)).size(12.0).color(h_col).monospace())
-                            .on_hover_text(format!("健康度 {:.2}（成功 {} · 失败 {}）；≥0.60 良好，≥0.30 一般，其余较差", h, group_num(a_ok), group_num(a_fail)));
+                        // v0.2.449：健康度改为 32px 迷你进度条 + 等宽数值，颜色沿用 ok / warn / bad 三档。
+                        let (hrect, hresp) = ui.allocate_exact_size(Vec2::new(64.0, 16.0), Sense::hover());
+                        hresp.on_hover_text(format!("健康度 {:.2}（成功 {} · 失败 {}）；≥0.60 良好，≥0.30 一般，其余较差", h, group_num(a_ok), group_num(a_fail)));
+                        let hp = ui.painter();
+                        let h_track = Rect::from_min_size(Pos2::new(hrect.min.x, hrect.center().y - 2.0), Vec2::new(32.0, 4.0));
+                        hp.rect_filled(h_track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if col.dark { 0.12 } else { 0.07 }));
+                        hp.rect_stroke(h_track, CornerRadius::same(2), Stroke::new(1.0, pt::a(col.border, 0.55)), StrokeKind::Inside);
+                        let h_fw = (32.0 * (h.clamp(0.0, 1.0) as f32)).max(if a_ok + a_fail == 0 { 0.0 } else { 3.0 });
+                        if h_fw > 0.0 {
+                            let h_fill = Rect::from_min_size(h_track.min, Vec2::new(h_fw, 4.0));
+                            hp.rect_filled(h_fill, CornerRadius::same(2), pt::a(h_col, 0.92));
+                            hp.circle_filled(Pos2::new(h_fill.max.x - 1.5, h_fill.center().y), 1.6, h_col);
+                            hp.circle_filled(Pos2::new(h_fill.max.x - 1.5, h_fill.center().y), 0.8, Color32::from_white_alpha(200));
+                        }
+                        pt::tmono_l(hp, &format!("{:.2}", h), hrect.min.x + 38.0, hrect.center().y, 11.6, h_col);
                         let a_sf_col = if a_fail == 0 && a_ok > 0 { col.ok() } else if a_ok == 0 && a_fail > 0 { col.bad() } else { col.muted };
-                        ui.label(RichText::new(format!("{} / {}", group_num(a_ok), group_num(a_fail))).size(12.0).color(a_sf_col).monospace())
-                            .on_hover_text(format!("成功 {} 次 · 失败 {} 次", group_num(a_ok), group_num(a_fail)));
+                        // v0.2.449：成功/失败计数改为语义淡染芯片，等宽数字。
+                        let a_sf_txt = format!("{} / {}", group_num(a_ok), group_num(a_fail));
+                        let a_sf_hover = format!("成功 {} 次 · 失败 {} 次", group_num(a_ok), group_num(a_fail));
+                        egui::Frame::new()
+                            .fill(pt::a(a_sf_col, if col.dark { 0.12 } else { 0.07 }))
+                            .stroke(Stroke::new(1.0, pt::a(a_sf_col, if col.dark { 0.30 } else { 0.20 })))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&a_sf_txt).size(10.8).color(a_sf_col).monospace()).on_hover_text(&a_sf_hover);
+                            });
                         let a_ms = jint(a, "last_ms");
                         let a_ms_col = if a_ms <= 0 { col.muted } else if a_ms <= 1500 { col.ok() } else if a_ms <= 6000 { col.ink } else { col.warn() };
-                        ui.label(RichText::new(if a_ms > 0 { format!("{} ms", group_num(a_ms)) } else { "-".into() }).size(12.0).color(a_ms_col).monospace())
-                            .on_hover_text(if a_ms > 0 { format!("最近一次调用耗时：{} ms", group_num(a_ms)) } else { "暂无最近调用耗时记录".to_string() });
+                        // v0.2.449：延迟列改为语义淡染芯片（≤1.5s 绿 / ≤6s 常规 / 更高警示色）。
+                        if a_ms > 0 {
+                            let a_ms_txt = format!("{} ms", group_num(a_ms));
+                            let a_ms_hover = format!("最近一次调用耗时：{} ms", group_num(a_ms));
+                            egui::Frame::new()
+                                .fill(pt::a(a_ms_col, if col.dark { 0.12 } else { 0.07 }))
+                                .stroke(Stroke::new(1.0, pt::a(a_ms_col, if col.dark { 0.30 } else { 0.20 })))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(7, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&a_ms_txt).size(10.8).color(a_ms_col).monospace()).on_hover_text(&a_ms_hover);
+                                });
+                        } else {
+                            ui.label(RichText::new("-").size(12.0).color(col.muted)).on_hover_text("暂无最近调用耗时记录");
+                        }
                         let a_proxy = if jbool(a, "direct") {
                             "直连（未走代理出口）".to_string()
                         } else if jstr(a, "bound_proxy").is_empty() {
