@@ -62179,6 +62179,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen49.png`（`shot.py 14256 screen49.png`，1891×1010），窗口已收回托盘。
 - 本版内容：签到中心工具条分布胶囊化 —— 「今日已签 / 待签 / 跳过 / 失败」由一行弱化文字改为四枚语义胶囊（已签成功色、待签警告色、跳过弱化色、失败危险色），计数改用 `group_num` 千分位。
 
+## 4.505 v0.2.402：代理出口池工具条打磨 — 代理范围标签固定列宽与墨色加粗（视觉重做第三十九批）
+
+### 4.505.1 背景
+
+- 代理出口池页工具条左侧的「代理范围」只是 12pt 弱化色普通标签，后接范围芯片时基线略有错位、层级偏弱，与设置页「路由与出口」卡片刚统一的 96pt 行标签语言不一致。
+
+### 4.505.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_pool` 工具条：
+  - 「代理范围」标签改为 64pt 固定列宽（`allocate_ui_with_layout` + 左到右居中）的 12pt 加粗墨色文字，范围芯片（国内 / 海外 / 全部 / 关闭）纵向上与标签居中对齐。
+  - 芯片行 `item_spacing.x` 收紧为 5.0，与其它工具条的胶囊间距统一。
+
+### 4.505.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.505.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
