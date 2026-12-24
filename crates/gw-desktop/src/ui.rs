@@ -262,6 +262,9 @@ pub struct NativeApp {
     accounts_offset: usize,
     q_models: String,
     models_show: usize,
+    // —— v0.2.485 可用模型：状态筛选与排序 ——
+    models_filter: usize,
+    models_sort: usize,
     q_sites: String,
     sites_filter: usize,
     sites_offset: usize,
@@ -270,6 +273,24 @@ pub struct NativeApp {
     market_show: usize,
     hist_only_fail: bool,
     hist_offset: usize,
+    // —— v0.2.481 调用历史筛选：关键字 / 供应商 ——
+    hist_q: String,
+    hist_provider: String,
+    // —— v0.2.483 登录反代筛选：关键字 / 状态 ——
+    q_subs: String,
+    subs_filter: usize,
+    // —— v0.2.482 监控与流水筛选：关键字 / 仅看失败 ——
+    logs_q: String,
+    logs_only_fail: bool,
+    // —— v0.2.484 代理出口池筛选：关键字 / 地区 / 仅看异常 / 国家展开 ——
+    pool_q: String,
+    pool_region: usize,
+    pool_ok_only: bool,
+    pool_c_all: bool,
+    // —— v0.2.486 生态与账本：价格表搜索 / 排序 / 展开全部 ——
+    eco_q: String,
+    eco_sort: usize,
+    eco_all: bool,
     // —— 输入缓冲 ——
     new_key_name: String,
     new_key_limit: String,
@@ -445,6 +466,8 @@ impl NativeApp {
             accounts_offset: 0,
             q_models: String::new(),
             models_show: 150,
+            models_filter: 0,
+            models_sort: 0,
             q_sites: String::new(),
             sites_filter: 0,
             sites_offset: 0,
@@ -453,6 +476,19 @@ impl NativeApp {
             market_show: 60,
             hist_only_fail: false,
             hist_offset: 0,
+            hist_q: String::new(),
+            hist_provider: String::new(),
+            q_subs: String::new(),
+            subs_filter: 0,
+            logs_q: String::new(),
+            logs_only_fail: false,
+            pool_q: String::new(),
+            pool_region: 0,
+            pool_ok_only: false,
+            pool_c_all: false,
+            eco_q: String::new(),
+            eco_sort: 0,
+            eco_all: false,
             new_key_name: String::new(),
             new_key_limit: String::new(),
             target_in: String::new(),
@@ -584,12 +620,32 @@ impl NativeApp {
             View::Subscriptions => "/api/subs".into(),
             View::Clients => "/api/clients".into(),
             View::Models => "/api/models".into(),
-            View::Logs => "/api/calls?limit=60".into(),
-            View::CallHistory => format!(
-                "/api/calls/history?limit=60&offset={}{}",
-                self.hist_offset,
-                if self.hist_only_fail { "&only_fail=1" } else { "" }
-            ),
+            View::Logs => {
+                // v0.2.482：监控与流水支持关键字 q 与仅看失败（后端 /api/calls 已支持）。
+                let mut lp = "/api/calls?limit=60".to_string();
+                if self.logs_only_fail {
+                    lp.push_str("&only_fail=1");
+                }
+                if !self.logs_q.trim().is_empty() {
+                    lp.push_str(&format!("&q={}", enc(self.logs_q.trim())));
+                }
+                lp
+            }
+            View::CallHistory => {
+                // v0.2.481：调用历史支持关键字 q 与供应商 provider 过滤（后端 callhist 已支持）。
+                let mut hp = format!(
+                    "/api/calls/history?limit=60&offset={}{}",
+                    self.hist_offset,
+                    if self.hist_only_fail { "&only_fail=1" } else { "" }
+                );
+                if !self.hist_q.trim().is_empty() {
+                    hp.push_str(&format!("&q={}", enc(self.hist_q.trim())));
+                }
+                if !self.hist_provider.is_empty() {
+                    hp.push_str(&format!("&provider={}", enc(&self.hist_provider)));
+                }
+                hp
+            }
             View::Checkin => {
                 const FL: [&str; 6] = ["all", "todo", "skip", "fail", "gateway", "big"];
                 let mut p = format!(
@@ -4875,12 +4931,104 @@ impl NativeApp {
         // ---------- §4.442 第三方 Provider 插件（zcode / copilot / minimax-design） ----------
         self.view_providers_section(ui, col);
 
+        // ---------- v0.2.483：供应商筛选条（关键字 / 状态 / 账号级搜索） ----------
+        let all_providers = jarr(&data, "providers").to_vec();
+        let mut sq = self.q_subs.clone();
+        let mut sq_changed = false;
+        let mut sfilter = self.subs_filter.min(4);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            search_box(ui, col, "搜索供应商 / 号段 / 账号名 / 标签 / user_id…", &mut sq, &mut sq_changed);
+            for (fi, flabel) in ["全部", "已启用", "未启用", "有账号", "需重登"].iter().enumerate() {
+                let cnt = all_providers
+                    .iter()
+                    .filter(|p| match fi {
+                        1 => jbool(p, "enabled"),
+                        2 => !jbool(p, "enabled"),
+                        3 => jint(p, "account_count") > 0,
+                        4 => jarr(p, "accounts").iter().any(|a| jbool(a, "needs_relogin")),
+                        _ => true,
+                    })
+                    .count();
+                if chip(ui, col, sfilter == fi, &format!("{} {}", flabel, cnt)) && sfilter != fi {
+                    sfilter = fi;
+                }
+            }
+        });
+        let sneedle = sq.trim().to_lowercase();
+        let p_hit = |p: &Value| -> bool {
+            let id = jstr(p, "id");
+            let name = jstr(p, "name");
+            let pfx = jstr(p, "prefix");
+            sneedle.is_empty()
+                || id.to_lowercase().contains(&sneedle)
+                || name.to_lowercase().contains(&sneedle)
+                || pfx.to_lowercase().contains(&sneedle)
+                || jarr(p, "accounts").iter().any(|a| {
+                    let lab = a.get("label").and_then(|x| x.as_str()).unwrap_or("");
+                    let nm = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    let uid = jstr(a, "user_id");
+                    let tags: String = jarr(a, "tags").iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(" ");
+                    lab.to_lowercase().contains(&sneedle)
+                        || nm.to_lowercase().contains(&sneedle)
+                        || uid.to_lowercase().contains(&sneedle)
+                        || tags.to_lowercase().contains(&sneedle)
+                })
+        };
+        let f_hit = |p: &Value| -> bool {
+            match sfilter {
+                1 => jbool(p, "enabled"),
+                2 => !jbool(p, "enabled"),
+                3 => jint(p, "account_count") > 0,
+                4 => jarr(p, "accounts").iter().any(|a| jbool(a, "needs_relogin")),
+                _ => true,
+            }
+        };
+        let providers: Vec<Value> = all_providers.iter().filter(|p| p_hit(p) && f_hit(p)).cloned().collect();
+        let acct_hits: usize = providers.iter().map(|p| jarr(p, "accounts").len()).sum();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            let filtered = !sneedle.is_empty() || sfilter != 0;
+            pill_tip(
+                ui,
+                col,
+                &format!("显示 {}/{} 个供应商", group_num(providers.len() as i64), group_num(all_providers.len() as i64)),
+                if filtered { col.accent } else { col.muted },
+                "按当前关键字与状态筛选后可见的供应商数 / 全部供应商数",
+            );
+            pill_tip(
+                ui,
+                col,
+                &format!("可见账号 {} 个", group_num(acct_hits as i64)),
+                if acct_hits > 0 { col.info() } else { col.muted },
+                "当前可见供应商卡片下挂载的账号总数（搜索词非空时仅显示命中供应商下的账号）",
+            );
+            if filtered && btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字并恢复「全部」状态筛选").clicked() {
+                sq.clear();
+                sfilter = 0;
+                sq_changed = true;
+            }
+        });
+        if sq_changed || sfilter != self.subs_filter {
+            self.q_subs = sq.trim().to_string();
+            self.subs_filter = sfilter;
+        }
+        if providers.is_empty() {
+            ui.add_space(4.0);
+            empty_hint(ui, col, false, "没有符合当前筛选条件的供应商（可点「清空筛选」恢复全部）");
+            ui.add_space(6.0);
+        }
+
         // ---------- 提供商卡片 ----------
-        let providers = jarr(&data, "providers").to_vec();
         for (i, p) in providers.iter().enumerate() {
             let id = jstr(p, "id").to_string();
             let name = jstr(p, "name").to_string();
             let on = jbool(p, "enabled");
+            // 供应商本身是否命中搜索词；若否且有关键字，则账号列表只显示命中的账号
+            let pself_hit = sneedle.is_empty()
+                || id.to_lowercase().contains(&sneedle)
+                || name.to_lowercase().contains(&sneedle)
+                || jstr(p, "prefix").to_lowercase().contains(&sneedle);
             let mob = jbool(p, "supports_browser_oauth");
             let mdev = jbool(p, "supports_device_code");
             let mloc = jbool(p, "supports_local_import");
@@ -5053,8 +5201,26 @@ impl NativeApp {
                         }
                     }
                 });
-                let accts = jarr(p, "accounts");
+                let accts_all = jarr(p, "accounts");
+                let accts: Vec<&Value> = if pself_hit {
+                    accts_all.iter().collect()
+                } else {
+                    accts_all
+                        .iter()
+                        .filter(|a| {
+                            let lab = a.get("label").and_then(|x| x.as_str()).unwrap_or("");
+                            let nm = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                            let uid = jstr(a, "user_id");
+                            let tags: String = jarr(a, "tags").iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(" ");
+                            lab.to_lowercase().contains(&sneedle)
+                                || nm.to_lowercase().contains(&sneedle)
+                                || uid.to_lowercase().contains(&sneedle)
+                                || tags.to_lowercase().contains(&sneedle)
+                        })
+                        .collect()
+                };
                 if !accts.is_empty() {
+                    let accts_shown = accts.len();
                     ui.add_space(7.0);
                     let (lr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                     ui.painter().rect_filled(lr, CornerRadius::ZERO, pt::a(col.border, 0.70));
@@ -5265,15 +5431,20 @@ impl NativeApp {
                             ui.add_space(6.0);
                         }
                     }
-                    if accts.len() > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "共 {} 个账号 · 每 3 分钟自动为到期/临期账号续期（改进了失败标记与需重新登录提示）",
-                                group_num(accts.len() as i64)
-                            ))
-                            .size(10.8)
-                            .color(col.muted),
+                    if accts_shown > 0 {
+                        let total_n = accts_all.len();
+                        let mut foot = format!(
+                            "共 {} 个账号 · 每 3 分钟自动为到期/临期账号续期（改进了失败标记与需重新登录提示）",
+                            group_num(accts_shown as i64)
                         );
+                        if accts_shown < total_n {
+                            foot = format!(
+                                "筛选命中 {} / 共 {} 个账号 · 每 3 分钟自动为到期/临期账号续期",
+                                group_num(accts_shown as i64),
+                                group_num(total_n as i64)
+                            );
+                        }
+                        ui.label(RichText::new(foot).size(10.8).color(col.muted));
                     }
                 }
             });
@@ -5526,16 +5697,52 @@ impl NativeApp {
             kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, exp_tint);
         });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        // v0.2.485：状态筛选计数（全部 / 免费 / 已暴露 / 有存活 / 无存活）。
+        let f_n = [
+            all_rows.len(),
+            all_rows.iter().filter(|m| jbool(m, "free")).count(),
+            all_rows.iter().filter(|m| jbool(m, "exposed")).count(),
+            all_rows.iter().filter(|m| jint(m, "accounts_alive") > 0).count(),
+            all_rows.iter().filter(|m| jint(m, "accounts_alive") <= 0).count(),
+        ];
+        let mut mfilter = self.models_filter.min(4);
+        let mut msort = self.models_sort.min(3);
+        let mut mfilter_changed = false;
+        let mut msort_changed = false;
+        let mut mclear = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索模型 ID / 名称…", &mut q, &mut q_changed);
-            ui.add_space(4.0);
-            ui.spacing_mut().item_spacing.x = 5.0;
-            pill(ui, col, &format!("共 {} 个模型键", group_num(jint(&data, "count"))), col.info());
+            for (i, label) in ["全部", "免费", "已暴露", "有存活", "无存活"].iter().enumerate() {
+                if chip(ui, col, mfilter == i, &format!("{} {}", label, group_num(f_n[i] as i64))) && mfilter != i {
+                    mfilter = i;
+                    mfilter_changed = true;
+                }
+            }
+            let sort_opts = ["默认排序", "存活账号 ↓", "拼写数 ↓", "模型键 A→Z"];
+            if let Some(i) = dropdown(ui, col, "models_sort_dd", 126.0, &sort_opts, msort) {
+                if i != msort {
+                    msort = i;
+                    msort_changed = true;
+                }
+            }
+            if !q.trim().is_empty() || mfilter > 0 || msort > 0 {
+                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字、状态筛选并恢复默认排序").clicked() {
+                    mclear = true;
+                }
+            }
         });
         ui.add_space(8.0);
-        if q_changed {
-            self.q_models = q;
+        if q_changed || mclear {
+            self.q_models = if mclear { String::new() } else { q };
             self.models_show = 150;
+        }
+        if mfilter_changed || mclear {
+            self.models_filter = if mclear { 0 } else { mfilter.min(4) };
+            self.models_show = 150;
+        }
+        if msort_changed || mclear {
+            self.models_sort = if mclear { 0 } else { msort.min(3) };
         }
         card(ui, col, |ui| {
             let rows = jarr(&data, "data");
@@ -5544,15 +5751,54 @@ impl NativeApp {
                 return;
             }
             let needle = self.q_models.trim().to_lowercase();
-            let filtered: Vec<&Value> = rows
+            let mf = self.models_filter.min(4);
+            let mut filtered: Vec<&Value> = rows
                 .iter()
                 .filter(|m| {
-                    needle.is_empty()
+                    let q_ok = needle.is_empty()
                         || jstr(m, "key").to_lowercase().contains(&needle)
-                        || jstr(m, "model").to_lowercase().contains(&needle)
+                        || jstr(m, "model").to_lowercase().contains(&needle);
+                    let f_ok = match mf {
+                        1 => jbool(m, "free"),
+                        2 => jbool(m, "exposed"),
+                        3 => jint(m, "accounts_alive") > 0,
+                        4 => jint(m, "accounts_alive") <= 0,
+                        _ => true,
+                    };
+                    q_ok && f_ok
                 })
                 .collect();
+            // v0.2.485：排序（存活账号↓ / 拼写数↓ / 模型键 A→Z），同值按模型键稳定排序。
+            match self.models_sort.min(3) {
+                1 => filtered.sort_by(|a, b| jint(b, "accounts_alive").cmp(&jint(a, "accounts_alive")).then_with(|| jstr(a, "key").cmp(jstr(b, "key")))),
+                2 => filtered.sort_by(|a, b| jint(b, "spellings_count").cmp(&jint(a, "spellings_count")).then_with(|| jstr(a, "key").cmp(jstr(b, "key")))),
+                3 => filtered.sort_by(|a, b| jstr(a, "key").cmp(jstr(b, "key"))),
+                _ => {}
+            }
+            let is_filtered = !needle.is_empty() || mf > 0 || self.models_sort.min(3) > 0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                let cnt_txt = if is_filtered {
+                    format!("显示 {} / {} 个模型键", group_num(filtered.len() as i64), group_num(jint(&data, "count")))
+                } else {
+                    format!("共 {} 个模型键", group_num(jint(&data, "count")))
+                };
+                pill_tip(ui, col, &cnt_txt, if is_filtered { col.accent } else { col.info() }, "按当前关键字 / 状态筛选后可见的模型键数 / 后端返回的模型键总数");
+                if self.models_sort.min(3) > 0 {
+                    let sname = ["默认排序", "存活账号 ↓", "拼写数 ↓", "模型键 A→Z"][self.models_sort.min(3)];
+                    pill_tip(ui, col, &format!("排序：{}", sname), col.info(), "当前排序方式；同值时按模型键升序保持稳定");
+                }
+            });
+            ui.add_space(4.0);
+            if filtered.is_empty() {
+                empty_hint(ui, col, false, "没有符合当前筛选条件的模型（可点「清空筛选」恢复全部）");
+                return;
+            }
             let shown = filtered.len().min(self.models_show);
+            if shown < filtered.len() {
+                ui.label(RichText::new(format!("当前显示前 {} 个 · 共匹配 {} 个", group_num(shown as i64), group_num(filtered.len() as i64))).size(11.2).color(col.muted))
+                    .on_hover_text("列表较长时默认只渲染前 150 个，点下方「显示更多」逐批展开");
+            }
             egui::Grid::new("tbl_models").num_columns(6).with_row_color(tbl_rows(col)).spacing([14.0, 7.0]).show(ui, |ui| {
                 for h in ["模型键", "模型名", "拼写数", "存活账号", "状态"] {
                     th(ui, col, h);
@@ -5645,12 +5891,73 @@ impl NativeApp {
             let ck_fail_l = jint(&ck, "failing");
             kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))), &format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" }), if ck_fail_l > 0 { col.warn() } else { col.ok() });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        // v0.2.482：筛选栏 —— 关键字搜索 + 仅看失败 + 清空筛选 + 命中计数（/api/calls 的 q / only_fail）。
+        let mut lq = self.logs_q.clone();
+        let mut lq_changed = false;
+        let mut lfail = self.logs_only_fail;
+        let mut lclear = false;
+        ui.horizontal(|ui| {
+            search_box(ui, col, "搜索模型 / 账号 / 备注 / 网关分组…", &mut lq, &mut lq_changed);
+            if toggle_tip(ui, col, &mut lfail, "仅看失败", "仅看失败：只保留最近调用中状态失败的请求记录") {
+                if lfail != self.logs_only_fail {
+                    self.logs_only_fail = lfail;
+                    let vid = self.view.id().to_string();
+                    self.api.get_force(&vid, &self.view_path());
+                }
+            }
+            let has_any = !lq.trim().is_empty() || lfail || self.logs_only_fail;
+            if has_any {
+                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字与「仅看失败」，恢复最近全部调用").clicked() {
+                    lclear = true;
+                    lfail = false;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ltot = jint(summary, "total");
+                let n_rows = jarr(&calls_doc, "calls").len();
+                let ltip = format!(
+                    "当前筛选命中 {} 条（显示最近 {} 条，上限 60 条）{}",
+                    group_num(ltot),
+                    n_rows,
+                    if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
+                );
+                pill_tip(
+                    ui,
+                    col,
+                    &format!("命中 {} 条", group_num(ltot)),
+                    if has_any { col.accent } else { col.muted },
+                    &ltip,
+                );
+            });
+        });
+        if lq_changed || lclear {
+            if lclear {
+                self.logs_q.clear();
+                self.logs_only_fail = false;
+            } else {
+                self.logs_q = lq.trim().to_string();
+            }
+            let vid = self.view.id().to_string();
+            self.api.get_force(&vid, &self.view_path());
+        }
+        ui.add_space(8.0);
         card(ui, col, |ui| {
-            card_title(ui, col, "最近调用", "实时");
+            let lrows_n = jarr(&calls_doc, "calls").len();
+            let lfil = !self.logs_q.trim().is_empty() || self.logs_only_fail;
+            let sub = if lfil {
+                format!("筛选命中 {} 条 · 显示 {} 条", group_num(jint(summary, "total")), lrows_n)
+            } else {
+                format!("实时 · 最近 {} 条", lrows_n)
+            };
+            card_title(ui, col, "最近调用", &sub);
             let rows = jarr(&calls_doc, "calls");
             if rows.is_empty() {
-                empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
+                if lfil {
+                    empty_hint(ui, col, calls_doc.is_null(), "没有符合当前筛选条件的调用记录（可点「清空筛选」恢复）");
+                } else {
+                    empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
+                }
             } else {
                 egui::Grid::new("tbl_calls").num_columns(7).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["模型", "账号", "耗时", "首字", "Token", "状态"] {
@@ -5796,12 +6103,88 @@ impl NativeApp {
             let cost_sub = if st > 0 { format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))) } else { "暂无费用记录".to_string() };
             kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", cost_sum), &cost_sub, cost_tint);
         });
+        let total = jint(&data, "total").max(0) as usize;
         ui.add_space(6.0);
+        // v0.2.481：筛选栏 —— 关键字搜索 + 供应商下拉 + 仅看失败 + 清空筛选 + 结果计数。
+        let mut hq = self.hist_q.clone();
+        let mut hq_changed = false;
+        let mut hprov = self.hist_provider.clone();
+        let mut hprov_changed = false;
+        let mut hclear = false;
+        let prov_list: Vec<String> = jarr(&data, "providers")
+            .iter()
+            .filter_map(|v| v.as_str().map(|x| x.to_string()))
+            .filter(|x| !x.is_empty())
+            .collect();
         ui.horizontal(|ui| {
+            search_box(ui, col, "搜索模型 / 账号 / 供应商 / 备注…", &mut hq, &mut hq_changed);
+            let mut popts: Vec<&str> = Vec::with_capacity(prov_list.len() + 1);
+            popts.push("全部供应商");
+            for p in &prov_list {
+                popts.push(p.as_str());
+            }
+            let psel = match prov_list.iter().position(|p| p == &hprov) {
+                Some(i) => i + 1,
+                None => 0,
+            };
+            let pwid = (150.0 + 4.0 * (popts[psel].chars().count().min(10) as f32)).min(280.0);
+            if let Some(i) = dropdown(ui, col, "hist_provider_dd", pwid, &popts, psel) {
+                let nv = if i == 0 { String::new() } else { popts[i].to_string() };
+                if nv != hprov {
+                    hprov = nv;
+                    hprov_changed = true;
+                }
+            }
             if toggle_tip(ui, col, &mut fail_only, "仅看失败", "仅看失败：只保留本次调用历史中状态失败的请求记录") {
                 self.hist_only_fail = fail_only;
                 self.hist_offset = 0;
             }
+            let has_any = !hq.trim().is_empty() || !hprov.is_empty() || fail_only || self.hist_only_fail;
+            if has_any {
+                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字、供应商与「仅看失败」，恢复全部调用历史").clicked() {
+                    hclear = true;
+                    fail_only = false;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let n_rows = jarr(&data, "rows").len();
+                let tip = format!(
+                    "当前筛选命中 {} 条（本页显示 {} 条，每页 60 条）{}",
+                    group_num(total as i64),
+                    n_rows,
+                    if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
+                );
+                pill_tip(
+                    ui,
+                    col,
+                    &format!("结果 {} 条", group_num(total as i64)),
+                    if has_any { col.accent } else { col.muted },
+                    &tip,
+                );
+                let np = prov_list.len();
+                pill_tip(
+                    ui,
+                    col,
+                    &format!("供应商 {} 个", group_num(np as i64)),
+                    if np > 0 { col.info() } else { col.muted },
+                    "调用历史中出现过的供应商去重列表（最多 200 个，按调用次数降序），可在上方下拉筛选",
+                );
+            });
+        });
+        if hq_changed || hprov_changed || hclear {
+            if hclear {
+                self.hist_q.clear();
+                self.hist_provider.clear();
+            } else {
+                self.hist_q = hq.trim().to_string();
+                self.hist_provider = hprov;
+            }
+            self.hist_offset = 0;
+            let vid = self.view.id().to_string();
+            self.api.get_force(&vid, &self.view_path());
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
             let enabled = jbool(&data, "enabled");
             pill(ui, col, if enabled { "历史记录已开启" } else { "历史记录未开启" }, if enabled { col.ok() } else { col.warn() });
             let stored_n = jint(&data, "rows_stored");
@@ -5825,11 +6208,15 @@ impl NativeApp {
             }
         });
         ui.add_space(8.0);
-        let total = jint(&data, "total").max(0) as usize;
         card(ui, col, |ui| {
             let rows = jarr(&data, "rows");
             if rows.is_empty() {
-                empty_hint(ui, col, data.is_null(), "暂无调用历史");
+                let filtered = !self.hist_q.trim().is_empty() || !self.hist_provider.is_empty() || self.hist_only_fail;
+                if filtered && !data.is_null() {
+                    empty_hint(ui, col, true, "没有符合当前筛选条件的调用历史（可点「清空筛选」恢复）");
+                } else {
+                    empty_hint(ui, col, data.is_null(), "暂无调用历史");
+                }
             } else {
                 egui::Grid::new("tbl_callhist").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["时间", "模型", "账号", "耗时", "Token", "费用($)", "状态", "备注"] {
@@ -6163,18 +6550,119 @@ impl NativeApp {
             }
         });
         ui.add_space(8.0);
+
+        // —— v0.2.484：出口池筛选条 ——
+        // 关键字同时匹配出口地址 / 国家代码 / 地区（样本）与国家代码（地区分布）；地区与「仅看异常」只作用于出口样本；
+        // 国家/地区分布默认只显示前 24 个，可一键展开全部或按关键字筛选。全部为客户端筛选，不额外请求接口。
+        let countries_all = jarr(&stats, "countries");
+        let samples_all = jarr(&data, "samples");
+        let mut pq = self.pool_q.clone();
+        let mut pq_changed = false;
+        let mut region = self.pool_region.min(3);
+        let mut region_changed = false;
+        let mut ok_only = self.pool_ok_only;
+        let mut ok_changed = false;
+        let mut clear_hit = false;
+        let s_region_idx = |r: &Value| -> usize {
+            match jstr(r, "region") {
+                "cn" => 1,
+                "foreign" => 2,
+                _ => 3,
+            }
+        };
+        let rcnt = |idx: usize| -> usize {
+            if idx == 0 {
+                samples_all.len()
+            } else {
+                samples_all.iter().filter(|x| s_region_idx(x) == idx).count()
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.label(RichText::new("筛选").size(11.5).strong().color(col.ink));
+            search_box(ui, col, "搜索出口地址 / 国家 / 地区…", &mut pq, &mut pq_changed);
+            for (idx, label) in [(0usize, "全部"), (1, "国内"), (2, "海外"), (3, "未知")] {
+                if chip_tip(ui, col, region == idx, &format!("{} {}", label, group_num(rcnt(idx) as i64)), &format!("按地区筛选出口样本：{}（{} 条）", label, group_num(rcnt(idx) as i64))) && region != idx {
+                    region = idx;
+                    region_changed = true;
+                }
+            }
+            if toggle_tip(ui, col, &mut ok_only, "仅看异常", "仅显示最近一次存活校验未通过的出口样本（ok=0）") {
+                ok_changed = true;
+            }
+            let active = !pq.trim().is_empty() || region != 0 || ok_only;
+            if active {
+                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字并恢复「全部」地区与「仅看异常」关闭").clicked() {
+                    clear_hit = true;
+                }
+            }
+        });
+        if pq_changed || region_changed || ok_changed || clear_hit {
+            if clear_hit {
+                pq.clear();
+                region = 0;
+                ok_only = false;
+            }
+            self.pool_q = pq.trim().to_string();
+            self.pool_region = region;
+            self.pool_ok_only = ok_only;
+        }
+        let needle = self.pool_q.trim().to_lowercase();
+        let region_cur = self.pool_region.min(3);
+        let ok_cur = self.pool_ok_only;
+        let s_hit = |x: &Value| -> bool {
+            if region_cur != 0 && s_region_idx(x) != region_cur {
+                return false;
+            }
+            if ok_cur && jint(x, "ok") > 0 {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            let rdisp = match jstr(x, "region") {
+                "cn" => "国内",
+                "foreign" => "海外",
+                _ => "未知",
+            };
+            jstr(x, "url").to_lowercase().contains(&needle)
+                || jstr(x, "country").to_lowercase().contains(&needle)
+                || jstr(x, "region").to_lowercase().contains(&needle)
+                || rdisp.contains(&needle)
+        };
+        let svis: Vec<&Value> = samples_all.iter().filter(|x| s_hit(x)).collect();
+        let c_hit = |c: &Value| -> bool {
+            if needle.is_empty() {
+                return true;
+            }
+            let code = jstr(c, "code");
+            let disp = if code.is_empty() || code == "??" { "未知" } else { code };
+            code.to_lowercase().contains(&needle) || disp.to_lowercase().contains(&needle)
+        };
+        let cvis: Vec<&Value> = countries_all.iter().filter(|c| c_hit(c)).collect();
+        if !needle.is_empty() || region_cur != 0 || ok_cur {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                pill_tip(ui, col, &format!("样本 {} / {}", group_num(svis.len() as i64), group_num(samples_all.len() as i64)), col.accent, "符合当前关键字 / 地区 / 仅看异常条件的出口样本数 / 全部样本数（样本卡最多显示前 30 条）");
+                pill_tip(ui, col, &format!("地区 {} / {}", group_num(cvis.len() as i64), group_num(countries_all.len() as i64)), col.info(), "符合关键字的地区数 / 全部地区数（地区卡默认显示前 24 个，可展开全部）");
+            });
+        }
+
+        ui.add_space(6.0);
         ui.columns(2, |cols| {
             card(&mut cols[0], col, |ui| {
                 card_title(ui, col, "国家 / 地区分布", &format!("刷新 {} · 验证 {}", ago(jint(&stats, "last_refresh")), ago(jint(&stats, "last_verify"))));
-                let countries = jarr(&stats, "countries");
-                if countries.is_empty() {
+                if countries_all.is_empty() {
                     empty_hint(ui, col, false, "暂无国家分布");
+                } else if cvis.is_empty() {
+                    empty_hint(ui, col, false, "没有匹配该关键字的地区（可点「清空筛选」恢复）");
                 } else {
-                    let maxn = countries.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
-                    let sumn: f32 = countries.iter().map(|x| jint(x, "n") as f32).sum::<f32>().max(1.0);
+                    let cap = if self.pool_c_all { cvis.len() } else { 24 };
+                    let maxn = cvis.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
+                    let sumn: f32 = countries_all.iter().map(|x| jint(x, "n") as f32).sum::<f32>().max(1.0);
                     egui::Grid::new("tbl_countries").num_columns(5).with_row_color(tbl_rows_data(col)).spacing([12.0, 5.0]).show(ui, |ui| {
                         let bar_w = 160.0;
-                        for c in countries.iter().take(24) {
+                        for c in cvis.iter().take(cap) {
                             let c_code = jstr(c, "code");
                             let c_disp = if c_code.is_empty() || c_code == "??" { "未知" } else { c_code };
                             ui.label(RichText::new(c_disp).size(12.2).strong().color(if c_code == "??" { col.muted } else { col.ink }).monospace())
@@ -6198,20 +6686,43 @@ impl NativeApp {
                             row_end(ui);
                         }
                     });
+                    // v0.2.484：超过 24 个地区时可展开全部 / 收起，并明确当前显示范围。
+                    if cvis.len() > 24 {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btxt = if self.pool_c_all { "收起（只显示前 24）".to_string() } else { format!("展开全部 {} 个地区", group_num(cvis.len() as i64)) };
+                            if btn_ghost(ui, col, &btxt)
+                                .on_hover_text("地区分布默认显示样本最多的前 24 个；可展开查看全部或再次收起")
+                                .clicked()
+                            {
+                                self.pool_c_all = !self.pool_c_all;
+                            }
+                            ui.label(RichText::new(format!("显示 {} / {}", group_num(cap.min(cvis.len()) as i64), group_num(cvis.len() as i64))).size(11.0).color(col.muted));
+                        });
+                    }
                 }
             });
             card(&mut cols[1], col, |ui| {
-                let samples = jarr(&data, "samples");
-                card_title(ui, col, "出口样本", &format!("最近 {} 条", group_num(samples.len().min(60) as i64)));
-                if samples.is_empty() {
+                let svis_len = svis.len();
+                let s_shown = svis_len.min(30);
+                let stitle = if needle.is_empty() && region_cur == 0 && !ok_cur {
+                    format!("最近 {} 条", group_num(samples_all.len().min(60) as i64))
+                } else {
+                    format!("匹配 {} 条 · 显示前 {}", group_num(svis_len as i64), group_num(s_shown as i64))
+                };
+                card_title(ui, col, "出口样本", &stitle);
+                if samples_all.is_empty() {
                     empty_hint(ui, col, false, "暂无样本");
+                } else if svis.is_empty() {
+                    empty_hint(ui, col, false, "没有符合当前筛选条件的出口样本（可点「清空筛选」恢复）");
                 } else {
                     egui::Grid::new("tbl_samples").num_columns(6).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["出口", "地区", "国家", "延迟", "状态"] {
                             th(ui, col, h);
                         }
                         row_end(ui);
-                        for s in samples.iter().take(30) {
+                        for s in svis.iter().take(30) {
                             let url = jstr(s, "url");
                             // v0.2.452：出口地址改等宽芯片。
                             egui::Frame::new()
@@ -6268,6 +6779,10 @@ impl NativeApp {
                             row_end(ui);
                         }
                     });
+                    if svis_len > 30 {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(format!("共匹配 {} 条，仅显示前 30 条；可用关键字或地区缩小范围", group_num(svis_len as i64))).size(10.8).color(col.muted));
+                    }
                 }
             });
         });
@@ -6297,17 +6812,73 @@ impl NativeApp {
         ui.add_space(10.0);
         ui.columns(2, |cols| {
             card(&mut cols[0], col, |ui| {
-                card_title(ui, col, "价格表", &format!("共 {} 条", group_num(jint(&ledger, "pricing_total"))));
                 let pricing = jarr(&ledger, "pricing");
+                let ptotal = jint(&ledger, "pricing_total").max(pricing.len() as i64);
+                // v0.2.486：价格表此前固定只渲染前 40 条且无法查找 / 排序；新增搜索、价格排序、匹配计数与展开全部。
+                let is_efilter = !self.eco_q.trim().is_empty() || self.eco_sort.min(3) > 0;
+                let psub = if is_efilter && !pricing.is_empty() {
+                    let needle0 = self.eco_q.trim().to_lowercase();
+                    let hit0 = pricing.iter().filter(|p| needle0.is_empty() || jstr(p, "id").to_lowercase().contains(&needle0)).count();
+                    format!("匹配 {} / {} 条", group_num(hit0 as i64), group_num(pricing.len() as i64))
+                } else {
+                    format!("共 {} 条", group_num(ptotal))
+                };
+                card_title(ui, col, "价格表", &psub);
                 if pricing.is_empty() {
                     empty_hint(ui, col, ledger.is_null(), "暂无价格数据");
                 } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        let mut eq = self.eco_q.clone();
+                        let mut e_changed = false;
+                        search_box(ui, col, "搜索模型名（价格表 id）…", &mut eq, &mut e_changed);
+                        let sort_opts = ["默认排序", "输入价 ↑（低→高）", "输出价 ↑（低→高）", "模型名 A→Z"];
+                        if let Some(i) = dropdown(ui, col, "eco_sort_dd", 158.0, &sort_opts, self.eco_sort.min(3)) {
+                            self.eco_sort = i.min(3);
+                        }
+                        if e_changed {
+                            self.eco_q = eq.clone();
+                        }
+                        if is_efilter && btn_ghost(ui, col, "清空筛选").on_hover_text("清空搜索词并恢复默认排序").clicked() {
+                            self.eco_q.clear();
+                            self.eco_sort = 0;
+                        }
+                        if self.eco_sort.min(3) > 0 {
+                            pill_tip(ui, col, &format!("排序：{}", sort_opts[self.eco_sort.min(3)]), col.info(), "当前价格表排序方式；同价时按模型名升序保持稳定");
+                        }
+                    });
+                    ui.add_space(2.0);
+                    let needle = self.eco_q.trim().to_lowercase();
+                    let mut filtered: Vec<&Value> = pricing
+                        .iter()
+                        .filter(|p| needle.is_empty() || jstr(p, "id").to_lowercase().contains(&needle))
+                        .collect();
+                    match self.eco_sort.min(3) {
+                        1 => filtered.sort_by(|a, b| {
+                            jf(a, "input_per_1m")
+                                .partial_cmp(&jf(b, "input_per_1m"))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| jstr(a, "id").cmp(jstr(b, "id")))
+                        }),
+                        2 => filtered.sort_by(|a, b| {
+                            jf(a, "output_per_1m")
+                                .partial_cmp(&jf(b, "output_per_1m"))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| jstr(a, "id").cmp(jstr(b, "id")))
+                        }),
+                        3 => filtered.sort_by(|a, b| jstr(a, "id").cmp(jstr(b, "id"))),
+                        _ => {}
+                    }
+                    let shown_n = if self.eco_all { filtered.len() } else { filtered.len().min(40) };
+                    if filtered.is_empty() {
+                        empty_hint(ui, col, false, "没有匹配该关键字的模型价格（可点「清空筛选」恢复）");
+                    } else {
                     egui::Grid::new("tbl_pricing").num_columns(5).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["模型", "输入/1M", "输出/1M", "缓存读/1M"] {
                             th(ui, col, h);
                         }
                         row_end(ui);
-                        for p in pricing.iter().take(40) {
+                        for p in filtered.iter().take(shown_n) {
                             let pid = jstr(p, "id");
                             // v0.2.447：模型名收进等宽芯片，与调用历史/站点表的芯片语言一致。
                             egui::Frame::new()
@@ -6342,6 +6913,25 @@ impl NativeApp {
                             row_end(ui);
                         }
                     });
+                    }
+                    if filtered.len() > 40 || self.eco_all {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            if self.eco_all {
+                                if btn_ghost(ui, col, "收起（只显示前 40）").on_hover_text("收起价格表，只渲染前 40 条").clicked() {
+                                    self.eco_all = false;
+                                }
+                            } else if btn_ghost(ui, col, &format!("展开全部（还有 {} 个）", group_num((filtered.len() - shown_n) as i64)))
+                                .on_hover_text("价格表条目较多时默认只渲染前 40 个，点击展开全部匹配条目")
+                                .clicked()
+                            {
+                                self.eco_all = true;
+                            }
+                            ui.label(RichText::new(format!("显示 {} / {}", group_num(shown_n as i64), group_num(filtered.len() as i64))).size(11.2).color(col.muted))
+                                .on_hover_text("当前渲染的价格条目数 / 筛选后匹配的条目总数");
+                        });
+                    }
                 }
             });
             card(&mut cols[1], col, |ui| {

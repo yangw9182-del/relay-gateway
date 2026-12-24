@@ -64817,6 +64817,39 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen128.png`（1891×1010，已收回托盘）：总览页正常渲染（v0.2.480 状态、服务运行中、模块管理 14 块、五格核心指标 1.1 万 / 1.3 万 / 3,230 / 3,821 / 1,247 与健康度环形图均正常）。
 - 本版内容（§4.583.2）：`dash.rs` 新增 `filter`（serde skip）、`MAX_INST=6`、`inst_count`/`inst_keys`；`ui/ovpanels.rs` 模块管理面板加模板搜索与清空、已显示/总数徽章、模板 ×N 实例徽章、描述截断、＋ 副本上限禁用与悬停、预设 chip 悬停说明含模块数、无匹配空态。
 
+## 4.584 v0.2.481：调用历史筛选深化 — 关键字搜索 · 供应商下拉 · 清空筛选 · 结果计数（视觉重做第一百一十八批）
+
+### 4.584.1 背景
+
+- 原 4.584 计划（签到流水副标题改为真实条数）经核对已在早期批次实现于 `ui.rs` `view_logs`（`ck_shown = recent.len().min(80)`，`最近 N 条 / 显示最近 N 条 · 共 M 条`），本版改为交付「调用历史」页真正的功能缺口：
+  - 后端 `GET /api/calls/history`（`gw-api` `admin.rs::calls_history` → `callhist.rs::query`）早已支持 `q`（对 model / req_model / real_model / account / provider / note / gid 做模糊匹配）与 `provider`（精确过滤），响应也带回 `providers`（去重供应商列表，最多 200 个，按调用次数降序）；
+  - 但桌面端「调用历史」页的 `view_path` 只拼 `limit=60&offset=N&only_fail=1`，页面上只有「仅看失败」开关，用户无法按关键字或供应商检索历史记录，只能用翻页大海捞针；筛选后无结果与「从未开启历史」也共用同一句空态。
+
+### 4.584.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - `NativeApp` 新增字段 `hist_q: String`、`hist_provider: String`（初始为空）。
+  - `view_path()` 的 `View::CallHistory` 分支改为块表达式：在 `limit/offset/only_fail` 基础上，`hist_q` 非空时追加 `&q=<urlenc>`，`hist_provider` 非空时追加 `&provider=<urlenc>`。
+  - `view_callhist` 筛选栏重做：
+    - 关键字搜索框 `search_box`（占位「搜索模型 / 账号 / 供应商 / 备注…」，252×30，与分组 / 账号 / 站点页同一控件）；
+    - 供应商下拉 `dropdown("hist_provider_dd", …)`：选项为「全部供应商」+ 响应 `providers` 列表，宽度随当前选中项字数在 150–280 之间自适应；
+    - 「仅看失败」`toggle_tip` 保留；有关键字 / 供应商 / 仅看失败任一筛选条件时出现「清空筛选」幽灵按钮（悬停说明会同时清空关键字、供应商并复位仅看失败）；
+    - 行右侧（`right_to_left`）新增两枚 `pill_tip` 计数胶囊：「结果 N 条」（有筛选时强调色；悬停显示命中总数、本页显示行数、每页 60 条、是否已应用筛选）与「供应商 N 个」（悬停说明去重列表最多 200 个、按调用次数降序、可在下拉筛选）；
+    - 任一筛选变化（搜索词、供应商下拉、清空）都会：回写 `hist_q` / `hist_provider`（搜索词去首尾空白）、重置 `hist_offset = 0`，并立即 `api.get_force(view.id(), view_path())` 强制刷新当前页（不等 6s TTL）。
+  - `total` 提前到筛选栏之前计算，供「结果 N 条」胶囊与分页器复用。
+  - 空态区分：有筛选条件且响应非空时显示「没有符合当前筛选条件的调用历史（可点「清空筛选」恢复）」，否则维持原「暂无调用历史」。
+  - 复用 `pill_tip`（v0.2.479 引入的带自定义悬停说明状态胶囊）；其余表格渲染（9 列网格、模型/耗时/Token/费用/备注芯片、分页）保持不变。
+
+### 4.584.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（`gw-desktop` 92 条既有警告，无新增错误；`gw-api` 1 条既有警告）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.584.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
