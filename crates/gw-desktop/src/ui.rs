@@ -4500,8 +4500,9 @@ impl NativeApp {
         let avg_spell = if total_models > 0 { spell_sum as f64 / total_models as f64 } else { 0.0 };
         ui.columns(4, |cols| {
             kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", group_num(alive_models)), col.accent);
-            kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), col.ink);
-            kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", group_num(free_n)), col.ok());
+            kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), col.info());
+            let alive_tint = if alive_sum > 0 { col.ok() } else { col.muted };
+            kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", group_num(free_n)), alive_tint);
             let exp_tint = if exposed_n > 0 { col.warn() } else { col.info() };
             kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, exp_tint);
         });
@@ -4655,10 +4656,11 @@ impl NativeApp {
                         } else if inc < 0.0 {
                             (format!("{:.2}", inc), col.bad())
                         } else {
-                            ("0.00".to_string(), col.muted)
+                            ("—".to_string(), col.muted)
                         };
+                        let inc_tip = if inc == 0.0 { "本次签到无余额变动".to_string() } else { format!("本次签到入账：{}", inc_txt) };
                         ui.label(RichText::new(inc_txt.clone()).size(12.0).strong().color(inc_col).monospace())
-                            .on_hover_text(format!("本次签到入账：{}", inc_txt));
+                            .on_hover_text(inc_tip);
                         let rbal = jf(r, "balance");
                         ui.label(RichText::new(format!("{:.2}", rbal)).size(12.0).color(col.ink).monospace())
                             .on_hover_text(format!("签到后余额：{:.2}", rbal));
@@ -4695,7 +4697,10 @@ impl NativeApp {
             let hs_ttft = jint(&sum, "ttft_avg_ms");
             kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &if st > 0 { format!("首字 {} ms", group_num(hs_ttft)) } else { "暂无延迟样本".to_string() }, if st > 0 { col.ink } else { col.muted });
             kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), if st > 0 { col.info() } else { col.muted });
-            kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", jf(&sum, "cost_usd")), &format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))), col.ok());
+            let cost_sum = jf(&sum, "cost_usd");
+            let cost_tint = if cost_sum > 0.0 { col.ok() } else if st > 0 { col.info() } else { col.muted };
+            let cost_sub = if st > 0 { format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))) } else { "暂无费用记录".to_string() };
+            kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", cost_sum), &cost_sub, cost_tint);
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -4787,7 +4792,9 @@ impl NativeApp {
             let ck_deg = jbool(&ck, "degraded");
             let ck_tint = if ck_fail == 0 && !ck_running && !ck_deg { col.ok() } else { col.warn() };
             kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", group_num(ck_fail), if ck_running { "是" } else { "否" }), &format!("降级 {}", if ck_deg { "是" } else { "否" }), ck_tint);
-            kpi(&mut cols[2], col, "今日入账", &format!("+{}", fmt_money(jf(&ck, "today_in"))), &format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance"))), col.ok());
+            let ck_today = jf(&ck, "today_in");
+            let ck_today_tint = if ck_today > 0.0 { col.ok() } else { col.muted };
+            kpi(&mut cols[2], col, "今日入账", &format!("+{}", fmt_money(ck_today)), &format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance"))), ck_today_tint);
             kpi(&mut cols[3], col, "估算 Token", &group_num((jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64), &format!("大额站点 {}", group_num(jint(&ck, "big_count"))), col.info());
         });
         ui.add_space(10.0);
@@ -5187,9 +5194,14 @@ impl NativeApp {
             let runtime = jstr(&status, "runtime");
             let runtime_sub = if runtime_on { "运行时已启用" } else { "运行时未启用" };
             ui.columns(4, |cols| {
+                let mkt_tint = if market_n > 0 { col.info() } else { col.muted };
+                let mkt_sub = if market_n > 0 { "社区市场可安装插件" } else { "社区市场暂无可用插件" };
+                let tp_n = tools_n + pages_n;
+                let tp_tint = if tp_n > 0 { col.ok() } else { col.muted };
+                let tp_sub = if tp_n > 0 { "已启用的工具与页面" } else { "暂无已启用的工具与页面" };
                 kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n)), col.accent);
-                kpi(&mut cols[1], col, "插件市场", &group_num(market_n), "社区市场可安装插件", col.info());
-                kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", group_num(tools_n), group_num(pages_n)), "已启用的工具与页面", col.ok());
+                kpi(&mut cols[1], col, "插件市场", &group_num(market_n), mkt_sub, mkt_tint);
+                kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", group_num(tools_n), group_num(pages_n)), tp_sub, tp_tint);
                 kpi(
                     &mut cols[3],
                     col,

@@ -62633,6 +62633,26 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen65.png`（`shot.py 11164 screen65.png`，1891×1010），窗口已收回托盘。
 - 本版内容：可用模型页模型表数值列打磨 —— 模型名改等宽；拼写数改 `group_num` 千分位等宽（>0 墨色，否则弱化色）；存活账号改千分位等宽（>0 成功色，否则危险色）。
 
+## 4.521 v0.2.418：可用模型工具条计数胶囊化 — 「共 N 个模型键」改为信息色胶囊（视觉重做第五十五批）
+
+### 4.521.1 背景
+
+- 可用模型页工具条里的「共 N 个模型键」仍是普通弱化文字，与已统一为信息胶囊的其他列表页工具条（接入站点、登录反代、调用历史等）不一致。
+
+### 4.521.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_models` 工具条：搜索框后的计数文字改为 `pill()` 信息色胶囊（`共 N 个模型键`，N 为 `/api/models` 的 `count`），并留 4pt 间距、收紧项间距为 5.0。
+
+### 4.521.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.521.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
