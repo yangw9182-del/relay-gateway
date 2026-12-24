@@ -61865,6 +61865,30 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen38.png`（`shot.py 8980 screen38.png`，1891×1010），窗口已收回托盘。
 - 本版内容：调用历史表格行打磨 —— `view_callhist` `tbl_callhist` 耗时列按三档分色（≤1500 ms 成功色 / ≤6000 ms 墨色 / >6000 ms 警告色）并改等宽；Token 与费用列改等宽、费用非零墨色强调。
 
+## 4.494 v0.2.391：接入站点表格数值列语义配色（视觉重做第二十八批）
+
+### 4.494.1 背景
+
+- 接入站点（`view_groups`）表格里「存活 / 模型 / 成功失败」三列全部使用同一种墨色或弱化色：冷却到 0 存活、无模型的站点与正常站点看起来没有区别；失败数为 0 或只有失败时也没有语义提示，与账号运维 / 调用历史等表格的语义着色语言不一致。
+
+### 4.494.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_groups` 表格数值列：
+  - 存活列（`alive/cooled`）：`alive > 0` 用成功色，否则 `cooled > 0` 用警告色，全 0 用弱化色。
+  - 模型数列：`models > 0` 用墨色，否则弱化色。
+  - 成功 / 失败列：`fail == 0 && ok > 0` 用成功色，`ok == 0 && fail > 0` 用失败色（语义红），其余保持弱化色。
+  - 其余列（站点、路径、账号、状态、操作）维持不变。
+
+### 4.494.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.494.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

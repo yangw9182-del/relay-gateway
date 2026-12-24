@@ -1002,13 +1002,14 @@ impl NativeApp {
                         CornerRadius::same(1),
                         if signed_in { col.accent } else { pt::a(col.muted, 0.55) },
                     );
-                    ui.label(RichText::new(&label).size(13.5).strong().color(col.ink));
+                    ui.label(RichText::new(&label).size(13.5).strong().color(col.ink)).on_hover_text(format!("{} ({})", label, pid));
                     ui.label(
                         RichText::new(format!("{pid}*"))
                             .size(11.0)
                             .color(col.muted)
                             .monospace(),
-                    );
+                    )
+                    .on_hover_text(format!("Provider ID：{}", pid));
                     if signed_in {
                         pill(ui, col, "已登录", col.ok());
                     } else {
@@ -1050,16 +1051,22 @@ impl NativeApp {
                         }
                     }
                     let exp = jint(acc, "expires");
+                    let mut acc_col = col.muted;
                     if exp > 0 {
                         let d = exp - now_secs();
                         if d > 0 {
                             bits.push(format!("{} 小时后到期", (d / 3600).max(1)));
+                            if d < 86400 {
+                                acc_col = col.warn();
+                            }
                         } else {
                             bits.push("已过期".into());
+                            acc_col = col.bad();
                         }
                     }
                     if !bits.is_empty() {
-                        ui.label(RichText::new(bits.join(" · ")).size(11.5).color(col.muted));
+                        let acc_txt = bits.join(" · ");
+                        ui.label(RichText::new(&acc_txt).size(11.5).color(acc_col).monospace()).on_hover_text(&acc_txt);
                     }
                 }
                 if !models.is_empty() {
@@ -3478,13 +3485,13 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).strong().color(col.ink)).on_hover_text(jstr(g, "name"));
                         let g_path = jstr(g, "path");
                         ui.label(RichText::new(trunc(g_path, 28)).size(11.4).monospace().color(col.muted)).on_hover_text(g_path);
-                        ui.label(RichText::new(format!("{}", jint(g, "accounts"))).size(12.2).color(col.ink).monospace());
+                        ui.label(RichText::new(group_num(jint(g, "accounts"))).size(12.2).color(col.ink).monospace());
                         let g_alive = jint(g, "alive");
                         let g_cooled = jint(g, "cooled");
                         let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
-                        ui.label(RichText::new(format!("{}/{}", g_alive, g_cooled)).size(12.2).color(g_color).monospace());
+                        ui.label(RichText::new(format!("{}/{}", group_num(g_alive), group_num(g_cooled))).size(12.2).color(g_color).monospace());
                         let g_models = jint(g, "models");
-                        ui.label(RichText::new(format!("{}", g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(group_num(g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }).monospace());
                         let g_ok = jint(g, "ok");
                         let g_fail = jint(g, "fail");
                         let g_sf_color = if g_fail == 0 && g_ok > 0 { col.ok() } else if g_ok == 0 && g_fail > 0 { col.bad() } else if g_ok > 0 && g_fail > 0 { col.ink } else { col.muted };
@@ -3931,7 +3938,7 @@ impl NativeApp {
                         pill(
                             ui,
                             col,
-                            &format!("已启用 · {}/{} 可用", jint(p, "active_count"), jint(p, "account_count")),
+                            &format!("已启用 · {}/{} 可用", group_num(jint(p, "active_count")), group_num(jint(p, "account_count"))),
                             col.ok(),
                         );
                     } else {
@@ -3948,7 +3955,8 @@ impl NativeApp {
                     });
                 });
                 ui.add_space(2.0);
-                ui.label(RichText::new(jstr(p, "description")).size(12.2).color(col.muted));
+                let pdesc = jstr(p, "description");
+                ui.label(RichText::new(pdesc).size(12.2).color(col.muted)).on_hover_text(pdesc);
                 let models = jarr(p, "models");
                 if !models.is_empty() {
                     ui.add_space(4.0);
@@ -5152,12 +5160,13 @@ impl NativeApp {
                                 let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                                 ui.painter().rect_filled(tick, CornerRadius::same(1), if has { col.accent } else { pt::a(col.muted, 0.55) });
                                 let (ktone, klabel) = plugin_badge(ui, col, &pkind);
-                                ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
+                                let pname = jstr(p, "name");
+                                ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
                                 pill(ui, col, klabel, ktone);
                                 if jbool(p, "community") {
                                     pill(ui, col, "社区", col.info());
                                 }
-                                ui.label(RichText::new(&pkg).size(11.0).color(pt::a(col.muted, 0.92)).monospace());
+                                ui.label(RichText::new(trunc(&pkg, 42)).size(11.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(&pkg);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if has {
                                         pill(ui, col, "已安装", col.ok());
@@ -5173,7 +5182,7 @@ impl NativeApp {
                             let sum = if jstr(p, "summary_zh").is_empty() { jstr(p, "summary_en") } else { jstr(p, "summary_zh") };
                             ui.horizontal(|ui| {
                                 ui.add_space(44.0);
-                                ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted));
+                                ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted)).on_hover_text(sum);
                             });
                         });
                     ui.add_space(8.0);
@@ -5490,16 +5499,17 @@ impl NativeApp {
                     ("内核地址", self.base_url.clone(), true),
                     ("入口密钥", if self.entry_key.is_empty() { "未设置（不校验）".into() } else { "已设置（Bearer）".into() }, false),
                     ("版本", self.version.to_string(), true),
-                    ("隐私伪装统计", format!("已处理 {} 次 · {} 项", jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests"), jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items")), false),
+                    ("隐私伪装统计", format!("已处理 {} 次 · {} 项", group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests")), group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items"))), false),
                 ];
                 for (i, (k, v, mono)) in rows.iter().enumerate() {
-                    let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+                    let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
                     let p = ui.painter().clone();
                     let cy = rr.center().y;
                     p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), col.muted);
                     let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
                     let show = fit_right(&p, v, &vf, rr.width() * 0.66);
                     p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
+                    let _ = resp.on_hover_text(v.as_str());
                     if i + 1 < rows.len() {
                         p.hline(egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0), rr.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.45)));
                     }
