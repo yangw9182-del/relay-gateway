@@ -5304,20 +5304,50 @@ impl NativeApp {
                     for c in rows {
                         let c_model = jstr(c, "model");
                         let c_acc = jstr(c, "account");
-                        ui.label(RichText::new(trunc(c_model, 36)).size(12.0).strong().color(col.ink).monospace()).on_hover_text(c_model);
-                        ui.label(RichText::new(trunc(c_acc, 20)).size(12.0).color(col.muted).monospace()).on_hover_text(c_acc);
+                        // v0.2.452：模型名改等宽芯片（与账号/模型/生态页语言统一）。
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                            })
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(trunc(c_model, 36)).size(11.4).strong().color(col.ink).monospace()).on_hover_text(c_model);
+                            });
+                        ui.label(RichText::new(trunc(c_acc, 20)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(c_acc);
                         let ms = jint(c, "ms");
-                        let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.ink } else { col.warn() };
-                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace())
-                            .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 墨色 · 其余警示色）", group_num(ms)));
+                        let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.info() } else { col.warn() };
+                        // v0.2.452：耗时改语义色芯片。
+                        egui::Frame::new()
+                            .fill(pt::a(ms_col, if col.dark { 0.12 } else { 0.07 }))
+                            .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("{} ms", group_num(ms))).size(10.8).strong().color(ms_col).monospace())
+                                    .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 蓝色 · 其余警示色）", group_num(ms)));
+                            });
                         let ttft = jint(c, "ttft_ms");
                         let ttft_txt = if ttft > 0 { format!("{} ms", group_num(ttft)) } else { "-".to_string() };
-                        ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { col.ink } else { col.muted }).monospace())
-                            .on_hover_text(if ttft > 0 { format!("首字延迟：{} ms（从请求到第一个 token）", group_num(ttft)) } else { "未记录首字延迟（可能为非流式调用或调用失败）".to_string() });
+                        let ttft_lbl = ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { pt::a(col.ink, 0.88) } else { col.muted }).monospace());
+                        ttft_lbl.on_hover_text(if ttft > 0 { format!("首字延迟：{} ms（从请求到第一个 token）", group_num(ttft)) } else { "未记录首字延迟（可能为非流式调用或调用失败）".to_string() });
                         let c_in = jint(c, "prompt_tokens");
                         let c_out = jint(c, "completion_tokens");
-                        ui.label(RichText::new(format!("{} / {}", group_num(c_in), group_num(c_out))).size(12.0).color(col.muted).monospace())
-                            .on_hover_text(format!("Token 用量：输入 {} · 输出 {}（合计 {}）", group_num(c_in), group_num(c_out), group_num(c_in + c_out)));
+                        // v0.2.452：Token 用量改淡底等宽芯片。
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("{} / {}", group_num(c_in), group_num(c_out))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
+                                    .on_hover_text(format!("Token 用量：输入 {} · 输出 {}（合计 {}）", group_num(c_in), group_num(c_out), group_num(c_in + c_out)));
+                            });
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         row_end(ui);
@@ -5359,10 +5389,18 @@ impl NativeApp {
                             ("—".to_string(), col.muted)
                         };
                         let inc_tip = if inc == 0.0 { "本次签到无余额变动".to_string() } else { format!("本次签到入账：{}", inc_txt) };
-                        ui.label(RichText::new(inc_txt.clone()).size(12.0).strong().color(inc_col).monospace())
-                            .on_hover_text(inc_tip);
+                        // v0.2.452：入账改语义色芯片（正绿 / 负红 / 零淡灰）。
+                        egui::Frame::new()
+                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, if col.dark { 0.13 } else { 0.08 }) })
+                            .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(inc_txt.clone()).size(10.8).strong().color(inc_col).monospace())
+                                    .on_hover_text(inc_tip);
+                            });
                         let rbal = jf(r, "balance");
-                        ui.label(RichText::new(format!("{:.2}", rbal)).size(12.0).color(col.ink).monospace())
+                        ui.label(RichText::new(format!("{:.2}", rbal)).size(12.0).color(pt::a(col.ink, 0.90)).monospace())
                             .on_hover_text(format!("签到后余额：{:.2}", rbal));
                         let rts = jint(r, "ts");
                         ui.label(RichText::new(ago(rts)).size(11.8).color(col.muted).monospace())
@@ -5679,9 +5717,15 @@ impl NativeApp {
                                 .on_hover_text(format!("出口样本调用次数：{} 次", group_num(n)));
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
                             let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 3.0), Vec2::new(bar_w, 4.0));
-                            ui.painter().rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 }));
+                            ui.painter().rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.06 }));
+                            ui.painter().rect_stroke(track, CornerRadius::same(2), Stroke::new(1.0, pt::a(col.border, 0.45)), StrokeKind::Inside);
                             let w = (n as f32 / maxn * bar_w).max(3.0);
-                            pt::paint_tex_cr(ui.painter(), &self.grads.region, Rect::from_min_size(track.min, Vec2::new(w, 4.0)), CornerRadius::same(3), Stroke::NONE);
+                            let fill_r = Rect::from_min_size(track.min, Vec2::new(w, 4.0));
+                            pt::paint_tex_cr(ui.painter(), &self.grads.region, fill_r, CornerRadius::same(2), Stroke::NONE);
+                            // v0.2.452：条形末端光点（与生态与账本来源统计条一致）。
+                            let tip = Pos2::new(fill_r.max.x - 1.0, fill_r.center().y);
+                            ui.painter().circle_filled(tip, 3.0, pt::a(col.accent, if col.dark { 0.30 } else { 0.22 }));
+                            ui.painter().circle_filled(tip, 1.4, Color32::from_white_alpha(if col.dark { 190 } else { 220 }));
                             ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted).monospace())
                                 .on_hover_text(format!("占全部样本的比例：{:.1}%（{} / {}）", n as f32 / sumn * 100.0, group_num(n), group_num(sumn as i64)));
                             row_end(ui);
@@ -5702,7 +5746,15 @@ impl NativeApp {
                         row_end(ui);
                         for s in samples.iter().take(30) {
                             let url = jstr(s, "url");
-                            ui.label(RichText::new(trunc(&url, 36)).size(11.5).color(col.ink).monospace()).on_hover_text(url);
+                            // v0.2.452：出口地址改等宽芯片。
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(trunc(&url, 36)).size(10.8).strong().color(col.ink).monospace()).on_hover_text(url);
+                                });
                             let s_region = jstr(s, "region");
                             let s_region_disp = match s_region {
                                 "cn" => "国内",
@@ -5716,15 +5768,28 @@ impl NativeApp {
                             ui.label(RichText::new(s_country).size(11.4).color(col.muted).monospace())
                                 .on_hover_text(if s_country.is_empty() { "未知国家 / 地区".to_string() } else { format!("出口所属国家 / 地区：{}", s_country) });
                             let lat = jint(s, "latency_ms");
-                            let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.ink } else { col.warn() };
-                            ui.label(RichText::new(format!("{} ms", group_num(lat))).size(11.6).color(lat_col).monospace())
-                                .on_hover_text(if jint(s, "ok") <= 0 { format!("最近一次验证失败 · 记录延迟 {} ms", group_num(lat)) } else { format!("最近一次验证延迟：{} ms", group_num(lat)) });
+                            let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.info() } else { col.warn() };
+                            // v0.2.452：延迟改语义色芯片。
+                            egui::Frame::new()
+                                .fill(pt::a(lat_col, if col.dark { 0.12 } else { 0.07 }))
+                                .stroke(Stroke::new(1.0, pt::a(lat_col, if col.dark { 0.30 } else { 0.20 })))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(format!("{} ms", group_num(lat))).size(10.8).strong().color(lat_col).monospace())
+                                        .on_hover_text(if jint(s, "ok") <= 0 { format!("最近一次验证失败 · 记录延迟 {} ms", group_num(lat)) } else { format!("最近一次验证延迟：{} ms", group_num(lat)) });
+                                });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
+                                let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
                                 let dot = if jint(s, "ok") > 0 { col.ok() } else { col.bad() };
-                                ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 3.0, pt::a(dot, 0.22));
-                                ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 1.6, dot);
+                                let dc = Pos2::new(dr.min.x + 5.0, dr.center().y);
+                                let dp = ui.painter();
+                                // v0.2.452：状态点改三层光晕（外晕 / 细环 / 核心）。
+                                dp.circle_filled(dc, 5.0, pt::a(dot, if col.dark { 0.14 } else { 0.11 }));
+                                dp.circle_stroke(dc, 3.4, Stroke::new(1.0, pt::a(dot, 0.42)));
+                                dp.circle_filled(dc, 2.2, dot);
+                                dp.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.7, Color32::from_white_alpha(if col.dark { 120 } else { 180 }));
                                 if jint(s, "ok") > 0 {
                                     ui.label(RichText::new("可用").size(11.5).strong().color(col.ok()))
                                         .on_hover_text("最近一次存活校验通过，可用于新绑定");
