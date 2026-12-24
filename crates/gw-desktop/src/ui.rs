@@ -4568,10 +4568,15 @@ impl NativeApp {
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
         let summary = calls_doc.get("summary").unwrap_or(&Value::Null);
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "近期调用", &group_num(jint(summary, "total")), &format!("成功 {} · 失败 {}", group_num(jint(summary, "ok")), group_num(jint(summary, "fail"))), col.accent);
-            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", group_num(jint(summary, "avg_ms"))), &format!("首字 {} ms", group_num(jint(summary, "ttft_avg_ms"))), col.ink);
-            kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), col.info());
-            kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))), &format!("失败 {} · 运行中 {}", group_num(jint(&ck, "failing")), if jbool(&ck, "running") { "是" } else { "否" }), col.ok());
+            let lg_tot = jint(summary, "total");
+            let lg_sub = if lg_tot > 0 { format!("成功 {} · 失败 {}", group_num(jint(summary, "ok")), group_num(jint(summary, "fail"))) } else { "暂无调用记录".to_string() };
+            kpi(&mut cols[0], col, "近期调用", &group_num(lg_tot), &lg_sub, if lg_tot > 0 { col.accent } else { col.muted });
+            let lg_avg = jint(summary, "avg_ms");
+            let lg_ttft = jint(summary, "ttft_avg_ms");
+            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &if lg_tot > 0 { format!("首字 {} ms", group_num(lg_ttft)) } else { "暂无延迟样本".to_string() }, if lg_tot > 0 { col.ink } else { col.muted });
+            kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), if lg_tot > 0 { col.info() } else { col.muted });
+            let ck_fail_l = jint(&ck, "failing");
+            kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))), &format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" }), if ck_fail_l > 0 { col.warn() } else { col.ok() });
         });
         ui.add_space(10.0);
         card(ui, col, |ui| {
@@ -4676,8 +4681,10 @@ impl NativeApp {
                 "暂无调用记录".to_string()
             };
             kpi(&mut cols[0], col, "历史调用", &group_num(st), &call_sub, col.accent);
-            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", group_num(jint(&sum, "avg_ms"))), &format!("首字 {} ms", group_num(jint(&sum, "ttft_avg_ms"))), col.ink);
-            kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), col.info());
+            let hs_avg = jint(&sum, "avg_ms");
+            let hs_ttft = jint(&sum, "ttft_avg_ms");
+            kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &if st > 0 { format!("首字 {} ms", group_num(hs_ttft)) } else { "暂无延迟样本".to_string() }, if st > 0 { col.ink } else { col.muted });
+            kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), if st > 0 { col.info() } else { col.muted });
             kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", jf(&sum, "cost_usd")), &format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))), col.ok());
         });
         ui.add_space(6.0);
@@ -4969,8 +4976,14 @@ impl NativeApp {
                             let url = jstr(s, "url");
                             ui.label(RichText::new(trunc(&url, 36)).size(11.5).color(col.ink).monospace()).on_hover_text(url);
                             let s_region = jstr(s, "region");
-                            ui.label(RichText::new(s_region).size(11.4).color(col.muted).monospace())
-                                .on_hover_text(if s_region.is_empty() { "未知地区".to_string() } else { format!("出口所属地区：{}", s_region) });
+                            let s_region_disp = match s_region {
+                                "cn" => "国内",
+                                "foreign" => "海外",
+                                "" | "unknown" => "未知",
+                                other => other,
+                            };
+                            ui.label(RichText::new(s_region_disp).size(11.4).color(col.muted))
+                                .on_hover_text(if s_region.is_empty() || s_region == "unknown" { "未知地区".to_string() } else { format!("出口所属地区：{}", s_region_disp) });
                             let s_country = jstr(s, "country");
                             ui.label(RichText::new(s_country).size(11.4).color(col.muted).monospace())
                                 .on_hover_text(if s_country.is_empty() { "未知国家 / 地区".to_string() } else { format!("出口所属国家 / 地区：{}", s_country) });
@@ -5010,10 +5023,16 @@ impl NativeApp {
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         let ov = ledger.get("overview").cloned().unwrap_or(Value::Null);
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "账本请求", &group_num(jint(&ov, "requests")), &format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0), col.accent);
+            let ov_req = jint(&ov, "requests");
+            let led_on = jbool(&ledger, "enabled");
+            let req_sub = if ov_req > 0 { format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0) } else { "暂无账本请求".to_string() };
+            kpi(&mut cols[0], col, "账本请求", &group_num(ov_req), &req_sub, if ov_req > 0 { col.accent } else { col.muted });
             kpi(&mut cols[1], col, "成本(USD)", &format!("${:.4}", jf(&ov, "cost_usd")), &format!("≈ ¥{:.4} · 汇率 {}", jf(&ov, "cost_cny"), jf(&ledger, "usd_cny_rate")), col.ink);
             kpi(&mut cols[2], col, "Token 用量", &group_num(jint(&ov, "prompt_tokens") + jint(&ov, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&ov, "prompt_tokens")), group_num(jint(&ov, "completion_tokens"))), col.info());
-            kpi(&mut cols[3], col, "平均首字", &format!("{} ms", group_num(jint(&ov, "avg_ttft_ms"))), &format!("账本{}", if jbool(&ledger, "enabled") { "已开启" } else { "未开启" }), col.ok());
+            let ttft = jint(&ov, "avg_ttft_ms");
+            let ttft_val = if led_on && ttft > 0 { format!("{} ms", group_num(ttft)) } else { "—".to_string() };
+            let ttft_sub = if led_on { if ttft > 0 { "账本已开启".to_string() } else { "暂无首字样本".to_string() } } else { "账本未开启".to_string() };
+            kpi(&mut cols[3], col, "平均首字", &ttft_val, &ttft_sub, if led_on { col.ok() } else { col.muted });
         });
         ui.add_space(10.0);
         ui.columns(2, |cols| {

@@ -62461,6 +62461,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen59.png`（`shot.py 16856 screen59.png`，1891×1010），窗口已收回托盘。
 - 本版内容：账号运维表格健康度语义修正与代理列等宽 —— 无样本账号健康度改显弱化色，代理列改为等宽字体。
 
+## 4.515 v0.2.412：登录反代工具条打磨 — 账号总数胶囊与说明精简（视觉重做第四十九批）
+
+### 4.515.1 背景
+
+- 登录反代页工具条把「账号总数 N」与一长串授权方式说明（浏览器 OAuth / 设备码授权 / 一键导入本机凭证 / 手动粘贴 Token）挤在同一行弱化文字里，信息层级不清晰，数字也未走统一的胶囊语言。
+
+### 4.515.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_subs` 工具条：
+  - 「账号总数 N」拆出为信息色胶囊（`pill(..., col.info())`，数字用千分位 `group_num`）。
+  - 授权方式说明精简为「用浏览器 OAuth / 设备码授权，或一键导入本机凭证、手动粘贴 Token」，保留 11.8pt 弱化色。
+  - 工具条 `item_spacing.x` 设为 6.0，说明与「刷新状态」按钮之间留 2pt 间距。
+
+### 4.515.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.515.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
