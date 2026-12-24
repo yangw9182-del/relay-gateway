@@ -5590,7 +5590,33 @@ impl NativeApp {
                     }
                     row_end(ui);
                     for s in rows {
-                        ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).strong().color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
+                        // v0.2.453：站点名左侧加状态刻度，便于在长表里定位待签 / 失败站点。
+                        let s_done = jbool(s, "done_today");
+                        let s_skip = jbool(s, "skip");
+                        let s_fail = !s_done && !s_skip && jstr(s, "msg").contains("失败");
+                        let tick_col = if s_done {
+                            col.ok()
+                        } else if s_fail {
+                            col.bad()
+                        } else if s_skip {
+                            col.muted
+                        } else {
+                            col.accent
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                            if s_done || s_fail {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(Pos2::new(tr.min.x - 2.0, tr.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                                    CornerRadius::same(4),
+                                    pt::a(tick_col, if col.dark { 0.26 } else { 0.16 }),
+                                );
+                            }
+                            ui.painter().rect_filled(tr, CornerRadius::same(2), pt::a(tick_col, if s_done || s_fail { 0.95 } else { 0.55 }));
+                            ui.label(RichText::new(trunc(jstr(s, "name"), 32)).size(12.2).strong().color(col.ink))
+                                .on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
+                        });
                         let s_type = jstr(s, "type");
                         let s_type_disp = match s_type {
                             "" => "未知类型",
@@ -5601,25 +5627,61 @@ impl NativeApp {
                         };
                         pill(ui, col, s_type_disp, col.info());
                         let s_acc = jint(s, "accounts");
-                        ui.label(RichText::new(group_num(s_acc)).size(12.0).strong().color(col.ink).monospace())
-                            .on_hover_text(format!("站点内账号数：{} 个", group_num(s_acc)));
+                        // v0.2.453：数值列统一为芯片（中性淡底 / 正负语义色 / 等宽加粗 + 悬停说明）。
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(group_num(s_acc)).size(10.8).strong().color(pt::a(col.ink, 0.92)).monospace())
+                                    .on_hover_text(format!("站点内账号数：{} 个", group_num(s_acc)));
+                            });
                         let inc = jf(s, "today_in");
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
                         let inc_txt = if inc == 0.0 { "—".to_string() } else { format!("{:+.2}", inc) };
-                        ui.label(RichText::new(inc_txt).size(12.0).strong().color(inc_col).monospace())
-                            .on_hover_text(format!("今日入账：{:+.2}", inc));
+                        egui::Frame::new()
+                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, if col.dark { 0.13 } else { 0.08 }) })
+                            .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(inc_txt).size(10.8).strong().color(inc_col).monospace())
+                                    .on_hover_text(format!("今日入账：{:+.2}", inc));
+                            });
                         let bal = jf(s, "balance");
-                        ui.label(RichText::new(format!("{:.2}", bal)).size(12.0).color(col.ink).monospace())
-                            .on_hover_text(format!("当前余额：{:.2}", bal));
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("{:.2}", bal)).size(10.8).color(pt::a(col.ink, 0.92)).monospace())
+                                    .on_hover_text(format!("当前余额：{:.2}", bal));
+                            });
                         let tok = jf(s, "est_tokens") as i64;
-                        ui.label(RichText::new(group_num(tok)).size(12.0).color(if tok > 0 { col.ink } else { col.muted }).monospace())
-                            .on_hover_text(format!("估算可消耗 Token：{}", group_num(tok)));
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(group_num(tok)).size(10.8).color(if tok > 0 { pt::a(col.ink, 0.92) } else { pt::a(col.muted, 0.85) }).monospace())
+                                    .on_hover_text(format!("估算可消耗 Token：{}", group_num(tok)));
+                            });
                         let lr = jstr(s, "last_run");
                         if lr.is_empty() {
-                            ui.label(RichText::new("从未").size(11.5).color(col.muted).monospace())
-                                .on_hover_text("该站点尚未记录签到运行时间");
+                            egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.72)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("从未").size(10.8).color(pt::a(col.muted, 0.88)).monospace())
+                                        .on_hover_text("该站点尚未记录签到运行时间");
+                                });
                         } else {
-                            ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(col.muted).monospace())
+                            ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(pt::a(col.muted, 0.92)).monospace())
                                 .on_hover_text(format!("最近运行：{}", lr));
                         }
                         if jbool(s, "done_today") {
