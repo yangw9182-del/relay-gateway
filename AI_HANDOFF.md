@@ -63028,7 +63028,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.533.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`2c6d6c5eae44f29f87e49e724d57c616a51a287d`（tag `v0.2.430`，annotated tag obj `9a2aa1ab3bff652b17a9807185cedf5dfba424aa`）。
+- CI：GitHub Actions run `51549371213` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包与附到 Release，completed/success，49 步）。
+- 资产：Release id `495859141`；`RelayGateway-v0.2.430-Setup.exe` 14,715,240 B（asset id 933433498）；`relay-gateway-v0.2.430-windows-x64.zip` 34,419,374 B（asset id 933433500），由 `dl_asset.py v0.2.430` 取回。
+- 安装：`install_0430.ps1`（`mk_install_430.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 13076（及子进程 5496,20448）→ 启动 **pid 5268**，端口 8790，WS 约 156.1 MB（163680256；安装脚本首次采样 120.7 MB），HWND 5179024；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.430`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1933，failing=2461，ran_today=4639，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、10 个已安装、MCP 工具正常、HWND 5179024）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen78.png`（`shot.py 5268 screen78.png`，1891×1010），窗口已收回托盘；可见运行概览页头、英雄卡、KPI 瓦片、流量卡与健康度卡深度视觉层次。
+- 本版内容：视觉深化第八批 —— 运行概览常用运维瓦片与客户端接入凭证卡层次重做：`ovmods.rs` `connect()` 状态胶囊对齐到 `y+4`，三行信息起点下移 2pt 并在行间加 0.45 发丝分隔线，底部「重置冷却状态 / 复制 cURL」两按钮圆角 8 → 10 并加 `[0,1]` 微投影、悬停 `[0,2]` 浮起投影与顶部高光线；`ops()` 六个运维瓦片圆角 9 → 10，常态 `[0,1]` 微投影、悬停 `[0,2]` 投影、确认态「全部换绑」玫瑰色光晕投影，悬停/确认态顶部高光，宽度足够时改为 24×24 图标徽章 + 左对齐文案；全部 id、POST 请求、悬停提示与二次确认逻辑保持不变。同版含信息芯片 `kv()` 加粗与悬停全文（源码中已有）。
 
 ## 4.534 v0.2.431：视觉深化第九批 — 命令面板（Ctrl+K）整体层次重做（视觉重做第六十八批）
 
