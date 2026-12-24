@@ -2433,10 +2433,13 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 14.0), Sense::hover());
         ui.painter().rect_filled(r, CornerRadius::same(2), col.accent);
-        ui.label(RichText::new(title).size(14.5).strong().color(col.ink));
+        let t_resp = ui.label(RichText::new(title).size(14.5).strong().color(col.ink));
         if !sub.is_empty() {
             ui.label(RichText::new(sub).size(11.8).color(col.muted));
         }
+        // v0.2.510：卡片标题悬停给出「标题 — 副标题」完整说明（无副标题时只显示标题）
+        let tip = if sub.is_empty() { title.to_string() } else { format!("{} — {}", title, sub) };
+        t_resp.on_hover_text(tip);
     });
     ui.add_space(6.0);
 }
@@ -2445,7 +2448,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
     // v0.2.360：与运行概览的 KPI 瓦片统一 —— 中性卡面 + 语义色细色标，数值用墨色保证对比度。
     let bg = pt::card_bg(col);
     let stroke = pt::mix(col.border, tint, if col.dark { 0.14 } else { 0.10 });
-    egui::Frame::new()
+    let resp = egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, stroke))
         .corner_radius(CornerRadius::same(12))
@@ -2466,11 +2469,17 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
                 }
             });
         });
+    let tip = if sub.is_empty() {
+        format!("{}：{}", label, value)
+    } else {
+        format!("{}：{}（{}）", label, value, sub)
+    };
+    resp.response.on_hover_text(tip);
 }
 
 fn pill(ui: &mut Ui, col: &Colors, text: &str, fg: Color32) {
     let _ = col;
-    egui::Frame::new()
+    let resp = egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 24))
         .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 54)))
         .corner_radius(CornerRadius::same(9))
@@ -2478,6 +2487,8 @@ fn pill(ui: &mut Ui, col: &Colors, text: &str, fg: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.2).color(fg));
         });
+    // v0.2.510：状态胶囊悬停显示完整文本（窄列被截断时也能读全）
+    resp.response.on_hover_text(format!("状态：{}", text));
 }
 
 /// 内部：给一次按钮绘制注入 inactive / hovered / active 三态外观。
@@ -2838,13 +2849,14 @@ fn fit_text_right(p: &egui::Painter, s: &str, maxw: f32, font: &FontId) -> Strin
 /// v0.2.368：复用 v0.2.367 的「键左 · 值右」规格行（带发丝分隔），供生态/设置等信息区统一使用。
 fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
     for (i, (k, v, mono)) in rows.iter().enumerate() {
-        let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
         let p = ui.painter().clone();
         let cy = rr.center().y;
         p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::ui_font(11.8), col.muted);
         let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
         let show = fit_right(&p, v, &vf, rr.width() * 0.66);
         p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
+        let _ = rresp.on_hover_text(format!("{}：{}", k, v));
         if i + 1 < rows.len() {
             p.hline(egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0), rr.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.45)));
         }

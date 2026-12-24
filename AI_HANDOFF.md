@@ -62292,6 +62292,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen53.png`（`shot.py 16720 screen53.png`，1891×1010），窗口已收回托盘。
 - 本版内容：账号运维工具条汇总胶囊化 —— 去掉弱化文字汇总，状态筛选下拉框后留 4pt 间距、项间距收紧为 5pt，改为三枚语义胶囊：可用（成功色，>0 亮起否则弱化）、冷却（警告色，>0 亮起）、停用（信息色，>0 亮起），数值使用千分位，仅在 summary 存在时绘制。
 
+## 4.509 v0.2.406：插件市场社区列表卡片标题行刻度条（视觉重做第四十三批）
+
+### 4.509.1 背景
+
+- v0.2.404 给「已安装」标签页的插件卡片标题行加了 3×12 语义刻度条，但「社区市场」标签页的插件卡片仍是普通标题行，没有左侧色标，已安装 / 可安装状态只能靠右侧胶囊辨认，两个标签页的卡片语言不统一。
+
+### 4.509.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_plugins` 社区市场插件卡片：
+  - 标题行最左侧新增 3×12 语义刻度条：已安装（`has`）为强调色 `col.accent`，未安装为 `pt::a(col.muted, 0.55)`。
+  - 说明行缩进由 34pt 调整为 44pt，与刻度条 + 间距对齐。
+
+### 4.509.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.509.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
