@@ -354,15 +354,28 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let f = pt::bold_font(10.8);
     for (label, tone) in items.iter() {
         let tw = pt::tw(p, label, &f);
-        let pr = Rect::from_min_size(Pos2::new(bx - tw - 16.0, r.min.y + 3.0), Vec2::new(tw + 16.0, 22.0));
+        // v0.2.469：统计胶囊加三层光晕点（外光晕 / 细环 / 芯点 + 左上白高光），语义混合描边与顶部高光。
+        let pr = Rect::from_min_size(Pos2::new(bx - tw - 27.0, r.min.y + 3.0), Vec2::new(tw + 27.0, 22.0));
         if pr.min.x < r.min.x + 8.0 {
             break;
         }
-        bx -= tw + 20.0;
+        bx -= tw + 31.0;
         pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
-        pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(tone.c500(), 0.32)));
-        p.hline(egui::Rangef::new(pr.min.x + 6.0, pr.max.x - 6.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 70 })));
-        p.text(pr.center(), Align2::CENTER_CENTER, *label, f.clone(), if dark { tone.c500() } else { tone.c600() });
+        pt::boxed(
+            p,
+            pr,
+            11,
+            pt::a(tone.c500(), if dark { 0.16 } else { 0.10 }),
+            Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.42 } else { 0.32 }), col.border, if dark { 0.24 } else { 0.34 })),
+        );
+        p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 74 })));
+        let dc = Pos2::new(pr.min.x + 10.5, pr.center().y);
+        let tcol = if dark { tone.c500() } else { tone.c600() };
+        p.circle_filled(dc, 5.6, pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }));
+        p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
+        p.circle_filled(dc, 2.4, tcol);
+        p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.65, Color32::from_white_alpha(if dark { 110 } else { 170 }));
+        p.text(Pos2::new(pr.min.x + 18.0, pr.center().y), Align2::LEFT_CENTER, *label, f.clone(), tcol);
     }
     // 只看失败开关
     let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
@@ -373,15 +386,42 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     let on = app.ov_fail_only;
     if resp.hovered() || on {
-        p.rect_filled(tr, CornerRadius::same(6), if on { pt::a(Tone::Rose.c500(), if dark { 0.14 } else { 0.09 }) } else { col.hover() });
+        p.rect_filled(
+            tr,
+            CornerRadius::same(7),
+            if on { pt::a(Tone::Rose.c500(), if dark { 0.16 } else { 0.10 }) } else { pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 }) },
+        );
+        if resp.hovered() && !on {
+            p.rect_stroke(tr, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.accent, 0.42)), StrokeKind::Inside);
+        }
+        if on {
+            p.rect_stroke(tr, CornerRadius::same(7), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.44 } else { 0.32 }) ), StrokeKind::Inside);
+        }
     }
-    let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 9.0, tr.center().y), Vec2::splat(12.0));
-    pt::boxed(p, box_r, 4, if on { Tone::Rose.c500() } else { Color32::TRANSPARENT }, Stroke::new(1.0, if on { Tone::Rose.c500() } else { pt::a(col.muted, 0.85) }));
+    let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 10.0, tr.center().y), Vec2::splat(14.0));
     if on {
-        p.line_segment([Pos2::new(box_r.min.x + 2.8, box_r.center().y + 0.2), Pos2::new(box_r.min.x + 5.2, box_r.center().y + 2.6)], Stroke::new(1.5, Color32::WHITE));
-        p.line_segment([Pos2::new(box_r.min.x + 5.2, box_r.center().y + 2.6), Pos2::new(box_r.max.x - 2.4, box_r.min.y + 3.2)], Stroke::new(1.5, Color32::WHITE));
+        pt::shadow(p, box_r, 5, [0, 1], 4, pt::a(Tone::Rose.c500(), if dark { 0.42 } else { 0.28 }));
+        pt::boxed(p, box_r, 5, Tone::Rose.c500(), Stroke::new(1.0, Tone::Rose.c500()));
+        p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 40 } else { 80 })));
+        p.line_segment([Pos2::new(box_r.min.x + 3.4, box_r.center().y + 0.4), Pos2::new(box_r.min.x + 6.0, box_r.center().y + 3.0)], Stroke::new(1.6, Color32::WHITE));
+        p.line_segment([Pos2::new(box_r.min.x + 6.0, box_r.center().y + 3.0), Pos2::new(box_r.max.x - 3.2, box_r.min.y + 4.2)], Stroke::new(1.6, Color32::WHITE));
+    } else {
+        pt::boxed(
+            p,
+            box_r,
+            5,
+            pt::mix(col.surface, col.ink, if dark { 0.05 } else { 0.03 }),
+            Stroke::new(1.0, if resp.hovered() { pt::a(col.accent, 0.60) } else { pt::a(col.muted, 0.80) }),
+        );
+        p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
     }
-    p.text(Pos2::new(box_r.max.x + 6.0, tr.center().y), Align2::LEFT_CENTER, "只看失败", if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) }, if on { col.ink } else if resp.hovered() { col.ink } else { col.muted });
+    p.text(
+        Pos2::new(box_r.max.x + 6.0, tr.center().y),
+        Align2::LEFT_CENTER,
+        "只看失败",
+        if on { pt::bold_font(11.0) } else if resp.hovered() { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
+        if on { Tone::Rose.c600() } else if resp.hovered() { col.ink } else { col.muted },
+    );
     if resp.clicked() {
         app.ov_fail_only = !on;
     }
@@ -425,33 +465,57 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
         };
         let rresp = ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
+        // v0.2.469：行悬停改为强调淡染 + 左侧 2×10 刻度 + 语义色内描边；状态点升级三层光晕点。
         if rresp.hovered() {
-            p.rect_filled(row_r, CornerRadius::same(7), col.hover());
-            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.34 } else { 0.26 })), StrokeKind::Inside);
+            p.rect_filled(row_r, CornerRadius::same(7), pt::a(tone.c500(), if dark { 0.12 } else { 0.075 }));
+            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.40 } else { 0.30 })), StrokeKind::Inside);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 5.5), Vec2::new(2.0, 10.0)),
+                CornerRadius::same(1),
+                pt::a(tone.c500(), if dark { 0.88 } else { 0.76 }),
+            );
         }
         if ri + 1 < nrows && !rresp.hovered() {
-            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, 0.38)));
+            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, 0.34)));
         }
-        let dx = body.min.x + 6.0;
-        p.circle_filled(Pos2::new(dx, yy), 5.2, pt::a(tone.c500(), if dark { 0.26 } else { 0.18 }));
-        p.circle_filled(Pos2::new(dx, yy), 3.0, tone.c500());
-        p.text(Pos2::new(dx + 10.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), col.muted);
+        let dx = body.min.x + 9.0;
+        let dot_c = Pos2::new(dx, yy);
+        let tcol = if dark { tone.c500() } else { tone.c600() };
+        p.circle_filled(dot_c, 5.8, pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
+        p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
+        p.circle_filled(dot_c, 2.6, tcol);
+        p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
+        p.text(Pos2::new(dx + 12.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), if rresp.hovered() { pt::a(col.ink, 0.82) } else { pt::a(col.muted, 0.95) });
         let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
         let name_max = body.width() - 74.0 - rw - 10.0;
         let name = fit_text(p, mfull, name_max.max(20.0), &f);
         p.text(Pos2::new(body.min.x + 54.0, yy), Align2::LEFT_CENTER, name, f.clone(), col.ink);
         if !ok {
-            // 失败行：HTTP 状态小徽章 + 耗时
+            // 失败行：HTTP 状态徽章（圆角 6 + 玫瑰投影 + 顶部高光）+ 耗时语义芯片
             let sw = pt::tw(p, &status_txt, &mf);
             let time_txt = format!("{ms} ms");
             let tw2 = pt::tw(p, &time_txt, &mf);
-            let badge_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - tw2 - 8.0 - sw - 12.0, yy - 8.0), Vec2::new(sw + 12.0, 16.0));
-            pt::boxed(p, badge_r, 8, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), 0.32)));
+            let chip_w = tw2 + 12.0;
+            let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
+            let badge_r = Rect::from_min_size(Pos2::new(time_r.min.x - 6.0 - sw - 12.0, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
+            pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
+            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), 0.36)));
+            p.hline(egui::Rangef::new(badge_r.min.x + 4.0, badge_r.max.x - 4.0), badge_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 76 })));
             p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), Tone::Rose.c600());
-            p.text(Pos2::new(body.max.x - 6.0, yy), Align2::RIGHT_CENTER, &time_txt, mf.clone(), Tone::Rose.c600());
+            pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.14 } else { 0.085 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.32 } else { 0.24 })));
+            p.text(time_r.center(), Align2::CENTER_CENTER, &time_txt, mf.clone(), if dark { Tone::Rose.c500() } else { Tone::Rose.c600() });
         } else {
-            p.text(Pos2::new(body.max.x - 6.0, yy), Align2::RIGHT_CENTER, right_txt, mf.clone(), col.muted);
+            let chip_w = rw + 12.0;
+            let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
+            pt::boxed(
+                p,
+                time_r,
+                6,
+                pt::mix(col.surface, col.ink, if dark { 0.06 } else { 0.035 }),
+                Stroke::new(1.0, pt::a(col.border, 0.86)),
+            );
+            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), pt::a(col.ink, 0.86));
         }
         yy += rh;
     }
