@@ -2407,34 +2407,48 @@ impl eframe::App for NativeApp {
 
 /// §4.437：非概览视图的页头（竖条 + 标题 + 副标题），统一复刻观感。
 fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
-    let (rect, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::hover());
+    let (rect, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
     if subtitle.is_empty() {
         hresp.on_hover_text(title);
     } else {
         hresp.on_hover_text(format!("{} — {}", title, subtitle));
     }
     let p = ui.painter().clone();
-    // 左侧强调色圆角竖条 + 柔和光晕
-    let tick = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0), Vec2::new(4.0, 24.0));
-    p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x - 2.0, rect.min.y + 1.0), Vec2::new(10.0, 28.0)), CornerRadius::same(6), col.accent_soft(18));
+    // v0.2.423：页头加高为 56pt，强调竖条更修长并叠加渐变光晕，标题放大到 23pt。
+    let tick = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 7.0), Vec2::new(4.0, 30.0));
+    p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x - 3.0, rect.min.y + 4.0), Vec2::new(12.0, 36.0)), CornerRadius::same(7), col.accent_soft(16));
+    p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x - 1.0, rect.min.y + 6.0), Vec2::new(8.0, 32.0)), CornerRadius::same(5), col.accent_soft(26));
     p.rect_filled(tick, CornerRadius::same(3), col.accent);
-    pt::tl(&p, title, rect.min.x + 18.0, rect.min.y + 14.0, 21.0, true, col.ink);
-    pt::tl(&p, subtitle, rect.min.x + 18.0, rect.min.y + 38.0, 12.0, false, col.muted);
+    pt::tl(&p, title, rect.min.x + 18.0, rect.min.y + 17.0, 23.0, true, col.ink);
+    pt::tl(&p, subtitle, rect.min.x + 18.0, rect.min.y + 43.0, 12.5, false, col.muted);
     // v0.2.357：标题区底部细分割线，让页头与内容区层次更清晰
     p.hline(
         rect.min.x..=rect.max.x,
         rect.max.y - 0.5,
         Stroke::new(1.0, pt::a(col.border, 0.75)),
     );
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 }
 
 fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // v0.2.423：卡片增加真实投影与更柔和的描边，拉开画布与内容的层次。
+    let stroke = pt::mix(col.border, col.ink, if col.dark { 0.10 } else { 0.05 });
+    let shadow = egui::Shadow {
+        offset: [0, 3],
+        blur: 14,
+        spread: 0,
+        color: if col.dark {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 70)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+        },
+    };
     egui::Frame::new()
         .fill(col.surface)
-        .stroke(Stroke::new(1.0, col.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(shadow)
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -2459,24 +2473,36 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
 
 fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Color32) {
     // v0.2.360：与运行概览的 KPI 瓦片统一 —— 中性卡面 + 语义色细色标，数值用墨色保证对比度。
-    let bg = pt::card_bg(col);
-    let stroke = pt::mix(col.border, tint, if col.dark { 0.14 } else { 0.10 });
+    // v0.2.423：KPI 瓦片增加柔和投影、语义色微染卡面与更醒目的大号数值。
+    let bg = pt::mix(pt::card_bg(col), tint, if col.dark { 0.07 } else { 0.03 });
+    let stroke = pt::mix(col.border, tint, if col.dark { 0.20 } else { 0.14 });
+    let shadow = egui::Shadow {
+        offset: [0, 3],
+        blur: 14,
+        spread: 0,
+        color: if col.dark {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 70)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
+        },
+    };
     let resp = egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(16, 11))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(shadow)
+        .inner_margin(Margin::symmetric(17, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(74.0);
+            ui.set_min_height(78.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
-                    ui.painter().rect_filled(tr, CornerRadius::same(1), tint);
+                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 11.0), Sense::hover());
+                    ui.painter().rect_filled(tr, CornerRadius::same(2), tint);
                     ui.label(RichText::new(label).size(11.8).strong().color(col.muted));
                 });
-                ui.label(RichText::new(value).size(23.5).strong().color(col.ink));
+                ui.label(RichText::new(value).size(24.5).strong().color(col.ink));
                 if !sub.is_empty() {
                     ui.label(RichText::new(sub).size(11.2).color(col.muted));
                 }
