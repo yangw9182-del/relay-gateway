@@ -2399,7 +2399,12 @@ impl eframe::App for NativeApp {
 
 /// §4.437：非概览视图的页头（竖条 + 标题 + 副标题），统一复刻观感。
 fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::hover());
+    let (rect, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::hover());
+    if subtitle.is_empty() {
+        hresp.on_hover_text(title);
+    } else {
+        hresp.on_hover_text(format!("{} — {}", title, subtitle));
+    }
     let p = ui.painter().clone();
     // 左侧强调色圆角竖条 + 柔和光晕
     let tick = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0), Vec2::new(4.0, 24.0));
@@ -2711,7 +2716,8 @@ fn plugin_kind_meta(kind: &str) -> (Icon, Tone, &'static str) {
 fn plugin_badge(ui: &mut Ui, col: &Colors, kind: &str) -> (Color32, &'static str) {
     let (kic, ktone, klabel) = plugin_kind_meta(kind);
     let tone = if col.dark { ktone.c500() } else { ktone.c600() };
-    let (br, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    let (br, bresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    bresp.on_hover_text(format!("插件类型：{}", klabel));
     let p = ui.painter();
     p.rect_filled(br, CornerRadius::same(8), pt::a(ktone.c500(), if col.dark { 0.15 } else { 0.10 }));
     p.rect_stroke(
@@ -4224,28 +4230,28 @@ impl NativeApp {
                                 }
                             });
                         });
-                        let mut notes: Vec<(String, Color32)> = Vec::new();
+                        let mut notes: Vec<(String, String, Color32)> = Vec::new();
                         if relog {
                             let r = jstr(a, "relogin_reason");
-                            notes.push((if r.is_empty() { "该账号的刷新凭证已失效，请重新登录或重新导入".to_string() } else { r.to_string() }, col.bad()));
+                            notes.push((if r.is_empty() { "该账号的刷新凭证已失效，请重新登录或重新导入".to_string() } else { r.to_string() }, format!("需重新登录：{}", if r.is_empty() { "该账号的刷新凭证已失效，自动续期已停止" } else { r }), col.bad()));
                         }
                         let le = jstr(a, "last_error");
                         if !le.is_empty() {
-                            notes.push((format!("最近错误：{}", trunc(le, 120)), col.bad()));
+                            notes.push((format!("最近错误：{}", trunc(le, 120)), format!("最近错误（完整）：{}", le), col.bad()));
                         }
                         let uid = jstr(a, "user_id");
                         if !uid.is_empty() {
-                            notes.push((format!("user_id {uid}"), col.muted));
+                            notes.push((format!("user_id {uid}"), format!("上游账号 user_id：{uid}"), col.muted));
                         }
                         let tags: Vec<String> = jarr(a, "tags").iter().filter_map(|t| t.as_str().map(|x| x.to_string())).collect();
                         if !tags.is_empty() {
-                            notes.push((format!("标签 {}", tags.join(" · ")), col.muted));
+                            notes.push((format!("标签 {}", tags.join(" · ")), format!("账号标签：{}", tags.join(" · ")), col.muted));
                         }
                         if !notes.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_space(2.0);
-                                for (t, c) in notes {
-                                    ui.label(RichText::new(t).size(11.0).color(c));
+                                for (t, tip, c) in notes {
+                                    ui.label(RichText::new(t).size(11.0).color(c)).on_hover_text(tip);
                                 }
                             });
                         }
@@ -4672,8 +4678,10 @@ impl NativeApp {
                         } else {
                             col.warn()
                         };
-                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace());
-                        ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(11.8).color(col.muted).monospace());
+                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace())
+                            .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 墨色 · 其余警示色）", group_num(ms)));
+                        ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(11.8).color(col.muted).monospace())
+                            .on_hover_text(format!("Token：输入 {} · 输出 {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens"))));
                         let cost = jf(r, "cost_usd");
                         ui.label(RichText::new(format!("{:.4}", cost)).size(11.8).color(if cost > 0.0 { col.ink } else { col.muted }).monospace());
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
@@ -4860,15 +4868,18 @@ impl NativeApp {
                     egui::Grid::new("tbl_countries").num_columns(5).with_row_color(tbl_rows_data(col)).spacing([12.0, 5.0]).show(ui, |ui| {
                         let bar_w = 160.0;
                         for c in countries.iter().take(24) {
-                            ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace());
+                            ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace())
+                                .on_hover_text(format!("国家 / 地区代码：{}", jstr(c, "code")));
                             let n = jint(c, "n");
-                            ui.label(RichText::new(group_num(n)).size(12.0).strong().color(col.ink).monospace());
+                            ui.label(RichText::new(group_num(n)).size(12.0).strong().color(col.ink).monospace())
+                                .on_hover_text(format!("出口样本调用次数：{} 次", group_num(n)));
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
                             let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 3.0), Vec2::new(bar_w, 4.0));
                             ui.painter().rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 }));
                             let w = (n as f32 / maxn * bar_w).max(3.0);
                             pt::paint_tex_cr(ui.painter(), &self.grads.region, Rect::from_min_size(track.min, Vec2::new(w, 4.0)), CornerRadius::same(3), Stroke::NONE);
-                            ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted).monospace());
+                            ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted).monospace())
+                                .on_hover_text(format!("占全部样本的比例：{:.1}%（{} / {}）", n as f32 / sumn * 100.0, group_num(n), group_num(sumn as i64)));
                             row_end(ui);
                         }
                     });
@@ -4971,7 +4982,8 @@ impl NativeApp {
                 let running = jbool(&st, "running");
                 ui.horizontal(|ui| {
                     pill(ui, col, if running { "运行中" } else { "未启动" }, if running { col.ok() } else { col.muted });
-                    ui.label(RichText::new(format!("监听 {}", jstr(&st, "bind"))).size(12.0).color(col.ink).monospace());
+                    ui.label(RichText::new(format!("监听 {}", jstr(&st, "bind"))).size(12.0).color(col.ink).monospace())
+                        .on_hover_text(format!("抓包代理监听地址：{}（仅本机回环，用于 HTTPS 解密抓包）", jstr(&st, "bind")));
                     let toggled = if running {
                         btn_danger(ui, col, "停止")
                             .on_hover_text("停止 HTTPS 抓包代理：关闭本地监听并释放 CA 抓包（POST /api/https enabled=false）")
