@@ -1584,10 +1584,13 @@ impl NativeApp {
         let p = ui.painter().clone();
         let dark = col.dark;
         let h = rect.height();
-        // 背景 + 底部发丝线 + 柔和落影
+        // v0.2.424：顶栏改为纵向渐隐带 + 顶部强调色细条 + 底部发丝线与落影，层次更立体。
         p.rect_filled(rect, CornerRadius::ZERO, pt::title_bg(col));
+        pt::paint_tex_cr(&p, &self.grads.band, rect, CornerRadius::ZERO, Stroke::NONE);
+        pt::paint_tex_cr(&p, &self.grads.region, Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)), CornerRadius::ZERO, Stroke::NONE);
         let hl = pt::hairline(col);
         p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, hl));
+        pt::shadow(&p, Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - 1.0), Pos2::new(rect.max.x, rect.max.y)), 0, [0, 2], 8, pt::a(col.ink, if dark { 0.35 } else { 0.08 }));
         let _ = h;
         // 空余区域可拖拽 / 双击最大化
         let drag_resp = ui.interact(rect, egui::Id::new("rg_topbar_drag"), Sense::click_and_drag());
@@ -1608,7 +1611,7 @@ impl NativeApp {
         let mut toggle_max = false;
         // ---- 左：Logo + 标题 + 接口地址胶囊 ----
         let logo = Rect::from_min_size(Pos2::new(rect.min.x + 19.0, cy - 12.0), Vec2::splat(24.0));
-        pt::shadow(&p, logo, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, 60));
+        pt::shadow(&p, logo, 8, [0, 2], 8, Color32::from_rgba_unmultiplied(15, 23, 42, 70));
         pt::paint_tex(&p, &self.grads.logo, logo, 8, Stroke::NONE);
         pt::icon(&p, Rect::from_center_size(logo.center(), Vec2::splat(15.0)), Icon::Activity, Color32::WHITE, 1.7);
         pt::tl(&p, "Relay Gateway", logo.max.x + 10.0, cy, 13.5, true, col.ink);
@@ -1797,6 +1800,9 @@ impl NativeApp {
         } else {
             pt::a(col.border, 0.85)
         };
+        if focused {
+            pt::shadow(&p, sr, 10, [0, 0], 8, pt::a(col.accent, if dark { 0.30 } else { 0.18 }));
+        }
         pt::boxed(&p, sr, 10, search_fill, Stroke::new(1.0, search_stroke));
         if focused {
             p.rect_stroke(sr.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
@@ -1881,6 +1887,8 @@ impl NativeApp {
         let p = ui.painter().clone();
         let dark = col.dark;
         p.rect_filled(rect, CornerRadius::ZERO, pt::side_bg(col));
+        pt::paint_tex_cr(&p, &self.grads.band, rect, CornerRadius::ZERO, Stroke::NONE);
+        pt::paint_tex_cr(&p, &self.grads.tele, Rect::from_min_size(rect.min, Vec2::new(rect.width(), 96.0)), CornerRadius::ZERO, Stroke::NONE);
         let hl = pt::hairline(col);
         p.vline(rect.max.x - 0.5, rect.y_range(), Stroke::new(1.0, hl));
         // 底部状态区的高度（固定贴底）
@@ -1949,7 +1957,7 @@ impl NativeApp {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if sel {
-                        pt::shadow(&clip, row, 10, [0, 1], 4, pt::a(col.accent, if dark { 0.20 } else { 0.10 }));
+                        pt::shadow(&clip, row, 10, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.14 }));
                         pt::paint_tex(&clip, &self.grads.active, row, 10, Stroke::new(1.0, pt::a(col.accent, if dark { 0.45 } else { 0.35 })));
                         let bar = Rect::from_min_size(Pos2::new(row.min.x + 1.0, row.min.y + 8.0), Vec2::new(3.0, row.height() - 16.0));
                         clip.rect_filled(bar, CornerRadius::same(2), col.accent);
@@ -1999,7 +2007,8 @@ impl NativeApp {
         let sep_y = rect.max.y - bottom_h;
         p.hline(rect.x_range(), sep_y, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(233, 237, 243) }));
         let card = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, sep_y + 0.8), Vec2::new(rect.width() - 24.0, 86.0));
-        pt::paint_tex(&p, &self.grads.tele, card, 12, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(227, 234, 241) }));
+        pt::shadow(&p, card, 14, [0, 3], 12, if dark { Color32::from_rgba_unmultiplied(0, 0, 0, 80) } else { Color32::from_rgba_unmultiplied(15, 23, 42, 22) });
+        pt::paint_tex(&p, &self.grads.tele, card, 14, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(227, 234, 241) }));
         let _ = ui
             .interact(card, egui::Id::new("rg_sb_tele"), Sense::hover())
             .on_hover_text(format!(
@@ -2573,16 +2582,32 @@ fn btn_shell<R>(
 
 /// 主操作按钮（强调色实底 + 悬停加深）
 fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    // v0.2.424：主按钮增加强调色柔和投影与顶部内高光，圆角 8 → 10，按下时投影减弱。
     let fg = pt::primary_fg(col);
     let base = col.accent;
     let hov = pt::mix(col.accent, col.ink, if col.dark { 0.12 } else { 0.14 });
     let act = pt::mix(col.accent, col.ink, if col.dark { 0.22 } else { 0.24 });
-    btn_shell(ui, egui::vec2(12.0, 6.0), 8, [(base, Stroke::NONE), (hov, Stroke::NONE), (act, Stroke::NONE)], |ui| {
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(ui, egui::vec2(13.0, 6.5), 10, [(base, Stroke::NONE), (hov, Stroke::NONE), (act, Stroke::NONE)], |ui| {
         ui.add(
-            egui::Button::new(RichText::new(text).size(12.8).strong().color(fg))
-                .corner_radius(CornerRadius::same(8)),
+            egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
+                .corner_radius(CornerRadius::same(10)),
         )
-    })
+    });
+    let r = resp.rect;
+    let lift = if resp.is_pointer_button_down_on() { 0.45 } else { 1.0 };
+    let sh = egui::Shadow {
+        offset: [0, if lift > 0.9 { 3 } else { 1 }],
+        blur: 10,
+        spread: 0,
+        color: pt::a(col.accent, (if col.dark { 0.46 } else { 0.32 }) * lift),
+    };
+    ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 10)));
+    ui.painter().line_segment(
+        [Pos2::new(r.min.x + 9.0, r.min.y + 1.0), Pos2::new(r.max.x - 9.0, r.min.y + 1.0)],
+        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 30 } else { 46 })),
+    );
+    resp
 }
 
 /// 次级操作按钮（强调色浅底 + 悬停加浓）
