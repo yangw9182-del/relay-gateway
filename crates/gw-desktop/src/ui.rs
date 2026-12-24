@@ -3142,6 +3142,63 @@ fn toggle_tip(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str, tip: &str) 
     ch
 }
 
+/// v0.2.461：设置页「路由与出口」选项行——圆角淡底行框 + 悬停强调色内描边与顶部高光 + 刻度光晕。
+fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
+    let dark = col.dark;
+    let rr = egui::Frame::new()
+        .fill(pt::mix(col.surface, col.ink, if dark { 0.03 } else { 0.018 }))
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(104.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(Pos2::new(ltk.min.x - 2.0, ltk.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                        CornerRadius::same(4),
+                        col.accent_soft(if dark { 40 } else { 26 }),
+                    );
+                    ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.86));
+                    ui.label(RichText::new(label).size(12.2).strong().color(col.ink)).on_hover_text(tip);
+                });
+                add(ui);
+            });
+        });
+    let r = rr.response.rect;
+    let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false);
+    if hov {
+        let p = ui.painter();
+        p.rect(r, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.40)), StrokeKind::Inside);
+        p.hline(
+            egui::Rangef::new(r.min.x + 12.0, r.max.x - 12.0),
+            r.min.y + 1.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 60 })),
+        );
+    }
+}
+
+/// v0.2.461：分段选择轨道——内凹槽底 + 3px 内衬，内嵌已带投影的 chip 胶囊。
+fn seg_track(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui)) {
+    let dark = col.dark;
+    let tr = egui::Frame::new()
+        .fill(pt::mix(col.surface, col.ink, if dark { 0.075 } else { 0.045 }))
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.70)))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal(|ui| add(ui));
+        });
+    let r = tr.response.rect;
+    ui.painter().hline(
+        egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0),
+        r.max.y - 1.5,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })),
+    );
+}
+
 /// 同 `toggle`，额外返回可挂提示/悬停的 `Response`。
 fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egui::Response) {
     let font = FontId::proportional(12.6);
@@ -7035,50 +7092,53 @@ impl NativeApp {
             card(&mut cols[0], col, |ui| {
                 card_title(ui, col, "路由与出口", "实时生效");
                 let pool = jstr(&settings, "balance_pool").to_string();
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
-                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
-                        ui.label(RichText::new("号池选择").size(12.2).strong().color(col.ink))
-                            .on_hover_text("调度使用的账号池：全部 / 快速（低延迟优先）/ 慢速");
-                    });
-                    for (id, label) in [("all", "全部"), ("fast", "快速"), ("slow", "慢速")] {
-                        if chip(ui, col, pool == id, label) && pool != id {
-                            ops.push(("/api/settings/pool".into(), Some(json!({"pool": id})), format!("号池已切换为 {label}")));
-                        }
-                    }
-                });
+                routing_row(
+                    ui,
+                    col,
+                    "号池选择",
+                    "调度使用的账号池：全部 / 快速（低延迟优先）/ 慢速",
+                    |ui| {
+                        seg_track(ui, col, |ui| {
+                            for (id, label) in [("all", "全部"), ("fast", "快速"), ("slow", "慢速")] {
+                                if chip(ui, col, pool == id, label) && pool != id {
+                                    ops.push(("/api/settings/pool".into(), Some(json!({"pool": id})), format!("号池已切换为 {label}")));
+                                }
+                            }
+                        });
+                    },
+                );
                 let mode = jstr(&settings, "balance_mode").to_string();
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
-                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
-                        ui.label(RichText::new("均衡模式").size(12.2).strong().color(col.ink))
-                            .on_hover_text("账号均衡维度：按模型 = 同一模型账号间轮换，全局 = 所有账号统一轮换");
-                    });
-                    for (id, label) in [("model", "按模型"), ("global", "全局")] {
-                        if chip(ui, col, mode == id, label) && mode != id {
-                            ops.push(("/api/settings/balance".into(), Some(json!({"mode": id})), format!("均衡模式已切换为 {label}")));
-                        }
-                    }
-                });
+                routing_row(
+                    ui,
+                    col,
+                    "均衡模式",
+                    "账号均衡维度：按模型 = 同一模型账号间轮换，全局 = 所有账号统一轮换",
+                    |ui| {
+                        seg_track(ui, col, |ui| {
+                            for (id, label) in [("model", "按模型"), ("global", "全局")] {
+                                if chip(ui, col, mode == id, label) && mode != id {
+                                    ops.push(("/api/settings/balance".into(), Some(json!({"mode": id})), format!("均衡模式已切换为 {label}")));
+                                }
+                            }
+                        });
+                    },
+                );
                 let scope = jstr(&settings, "proxy_scope").to_string();
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
-                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
-                        ui.label(RichText::new("代理范围").size(12.2).strong().color(col.ink))
-                            .on_hover_text("哪些请求走代理出口：国内 / 海外 / 全部 / 关闭");
-                    });
-                    for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
-                        if chip(ui, col, scope == id, label) && scope != id {
-                            ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
-                        }
-                    }
-                });
+                routing_row(
+                    ui,
+                    col,
+                    "代理范围",
+                    "哪些请求走代理出口：国内 / 海外 / 全部 / 关闭",
+                    |ui| {
+                        seg_track(ui, col, |ui| {
+                            for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
+                                if chip(ui, col, scope == id, label) && scope != id {
+                                    ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
+                                }
+                            }
+                        });
+                    },
+                );
                 let mut wildcard = jbool(&settings, "wildcard_fallback");
                 if toggle_tip(ui, col, &mut wildcard, "通配模型回退", "通配模型回退：找不到精确匹配的模型时，允许按通配规则回退到可用渠道") {
                     ops.push(("/api/settings/wildcard".into(), Some(json!({"on": wildcard})), if wildcard { "已开启通配回退".into() } else { "已关闭通配回退".into() }));
@@ -7087,31 +7147,30 @@ impl NativeApp {
                 if toggle_tip(ui, col, &mut masking, "隐私伪装（请求头指纹）", "隐私伪装：改写转发请求的头指纹，降低上游识别为同一客户端的概率") {
                     ops.push(("/api/settings/masking".into(), Some(json!({"on": masking})), if masking { "已开启隐私伪装".into() } else { "已关闭隐私伪装".into() }));
                 }
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
-                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
-                        ui.label(RichText::new("国内出口目标数").size(12.2).strong().color(col.ink))
-                            .on_hover_text("希望维持的国内代理出口可用账号数（整数）");
-                    });
-                    let mut tin = self.target_in.clone();
-                    let mut dirty = false;
-                    let r_tin = text_input(ui, col, &mut tin, "", 70.0, 28.0, false, 12.0)
-                        .on_hover_text("国内出口池目标数量，输入整数后点击右侧「保存」");
-                    if r_tin.changed() {
-                        self.target_in = tin.clone();
-                        self.target_dirty = true;
-                        dirty = true;
-                    }
-                    let _ = dirty;
-                    if btn_primary(ui, col, "保存").on_hover_text("把目标数写入配置并立即生效").clicked() {
-                        if let Ok(n) = self.target_in.trim().parse::<i64>() {
-                            self.target_dirty = false;
-                            ops.push(("/api/proxy/target".into(), Some(json!({"pool_cn_target": n})), format!("国内出口目标已设为 {n}")));
+                routing_row(
+                    ui,
+                    col,
+                    "国内出口目标数",
+                    "希望维持的国内代理出口可用账号数（整数）",
+                    |ui| {
+                        let mut tin = self.target_in.clone();
+                        let mut dirty = false;
+                        let r_tin = text_input(ui, col, &mut tin, "", 70.0, 28.0, false, 12.0)
+                            .on_hover_text("国内出口池目标数量，输入整数后点击右侧「保存」");
+                        if r_tin.changed() {
+                            self.target_in = tin.clone();
+                            self.target_dirty = true;
+                            dirty = true;
                         }
-                    }
-                });
+                        let _ = dirty;
+                        if btn_primary(ui, col, "保存").on_hover_text("把目标数写入配置并立即生效").clicked() {
+                            if let Ok(n) = self.target_in.trim().parse::<i64>() {
+                                self.target_dirty = false;
+                                ops.push(("/api/proxy/target".into(), Some(json!({"pool_cn_target": n})), format!("国内出口目标已设为 {n}")));
+                            }
+                        }
+                    },
+                );
             });
             // 系统
             card(&mut cols[1], col, |ui| {

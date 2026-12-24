@@ -64111,6 +64111,31 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen108.png`（1891×1010，已收回托盘）：总览页与侧栏底部版本号 v0.2.460，核心指标卡片、健康度环形图与出口分布渲染正常。
 - 本版内容（§4.563.2）：全局自绘控件深度重做——`dropdown()` 触发框三态投影/顶部高光/展开底部强调细线，弹层圆角 12 双层阴影，选项行选中锚点刻度 + 高光 + 粗体；`pager()` 翻页按钮悬停强调投影与顶部高光，页码芯片强调淡染 + 刻度 + 投影；`empty_hint()` 空徽章升级为 40×40 三层光晕圆盘 + 白色高光弧，加载骨骼条顶部高光。
 
+## 4.564 v0.2.461：视觉深化第三十九批 — 设置页「路由与出口」选项行与分段选择轨道重做（视觉重做第九十八批）
+
+### 4.564.1 背景
+
+- 设置页「路由与出口」卡片里的四行选项（号池选择 / 均衡模式 / 代理范围 / 国内出口目标数）在 v0.2.457 只加了 3×10 刻度条，随后是散排的 `ui.horizontal`：没有行容器、没有悬停反馈，chip 直接摆在卡片底色上，分段选择的「轨道 + 滑块」隐喻不成立；toggle_tip 行和输入框行也混在同一个平面里，视觉节奏松散。
+
+### 4.564.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增模块级辅助 `routing_row(ui, col, label, tip, add)`：圆角 10 淡底行框（`mix(surface, ink, 0.03/0.018)`）+ 边框 0.82 + 内边距 (10,5)；左侧刻度条升级为 7×16 圆角 4 强调色光晕（0.40/0.26 淡染）+ 3×12 核心（0.86），标签 12.2 粗体保留 `on_hover_text(tip)`；整行悬停时叠加 1px 强调色内描边（0.40）与内缩 12px 的顶部白色高光（18/60）。
+  - 新增模块级辅助 `seg_track(ui, col, add)`：内凹槽底（`mix(surface, ink, 0.075/0.045)`）+ 边框 0.70 + 圆角 14 + 内衬 3px，底部内缩 8px 一条 1px 白色反光线（22/90），内部 `add` 渲染带投影的 `chip()` 胶囊，行内间距 4px。
+  - 「号池选择」（全部 / 快速 / 慢速）、「均衡模式」（按模型 / 全局）、「代理范围」（国内 / 海外 / 全部 / 关闭）三行改用 `routing_row` + `seg_track` 包裹原有 `chip()` 循环，逻辑与 `ops.push` 完全不变。
+  - 「国内出口目标数」行改用 `routing_row` 包裹 `text_input` + `btn_primary("保存")`，保留原有悬停提示、`target_dirty` 置位与 `/api/proxy/target` 提交。
+  - 「通配模型回退」「隐私伪装（请求头指纹）」两个 `toggle_tip` 行保持原位（开关本体已在 v0.2.438 深度重做）。
+
+### 4.564.3 本地验证
+
+- `python -X utf8 patch_0461_deep.py`：`ui.rs 461 deep ok 383621`。
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（`gw-desktop` 91 warnings，与基线一致）。
+- 未在本地执行 release 构建（发布由 GitHub Actions `build.yml` 完成）。
+
+### 4.564.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
