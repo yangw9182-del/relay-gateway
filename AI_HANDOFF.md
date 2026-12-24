@@ -64307,6 +64307,31 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.570 v0.2.467：视觉深化第四十五批 — 总览「连接」卡片地址芯片、复制徽章、双色分隔线与图标按钮重做（视觉重做第一百零四批）
+
+### 4.570.1 背景
+
+- 总览页「客户端接入」卡片（`crates/gw-desktop/src/ui/ovmods.rs` `connect`）中：三行信息（API 地址 / 内核架构 / 启动时间）只是纯文本 + 单根 hairline；API 地址没有容器与「可复制」的视觉提示，复制图标是裸图标；底部两枚按钮无图标、悬停只换底色，整体信息层次偏平。
+
+### 4.570.2 改动
+
+- `crates/gw-desktop/src/ui/ovmods.rs` `connect`：
+  - 行标签：左侧加强调色 2.5×9 刻度（dark 0.72 / light 0.62），标签改为 11.2pt 粗体并混合 34%/28% ink 提升对比；非 API 行数值起点保持。
+  - API 地址：改为等宽芯片（圆角 6，淡染底 mix surface/ink dark 0.065 / light 0.035，描边 0.86，微弱投影 [0,1] 模糊 2，顶部白色高光 dark 16 / light 64），文字 11.5pt 等宽 90% ink。
+  - 复制图标：改为 20×20 圆角 7 徽章（淡染底 + 描边 + 顶部高光）；悬停时强调色淡染底（dark 0.18 / light 0.10）、强调色描边 0.52、强调色聚光投影 [0,1] 模糊 4 与强调色图标。
+  - 行间分隔：双色发丝线（border 0.50 + 下方白线 dark 12 / light 56）+ 左侧 22×1.6 强调色段（0.66）。
+  - 底部按钮（重置冷却状态 / 复制 cURL）：左侧加语义图标（Refresh / Copy）并将文字改为 11.4pt 粗体居中排布；悬停改为强调色淡染底 + 强调色光晕投影（dark 0.26 / light 0.16）+ 强调色描边 0.52 + 顶部高光（dark 30 / light 96），常驻顶部高光（dark 14 / light 52），图标随悬停转为强调色。
+- 旧版 4.570 微打磨（请求流量视图模式按钮悬停提示）已在 v0.2.466 深度批中随模式轨道重做一并覆盖。
+
+### 4.570.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（91 条既有警告，无新增错误）。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.570.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

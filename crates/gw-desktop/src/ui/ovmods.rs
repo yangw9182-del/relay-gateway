@@ -985,25 +985,67 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if y + 22.0 > r.max.y - 34.0 {
             break;
         }
-        p.text(Pos2::new(r.min.x + 2.0, y), Align2::LEFT_CENTER, *label, pt::ui_font(11.5), muted);
+        // v0.2.467：标签左侧加强调色刻度、标签文字加粗并略微上提对比度。
+        p.rect_filled(
+            Rect::from_min_size(Pos2::new(r.min.x + 2.0, y - 4.5), Vec2::new(2.5, 9.0)),
+            CornerRadius::same(1),
+            pt::a(col.accent, if dark { 0.72 } else { 0.62 }),
+        );
+        p.text(
+            Pos2::new(r.min.x + 10.0, y),
+            Align2::LEFT_CENTER,
+            *label,
+            pt::bold_font(11.2),
+            pt::mix(muted, col.ink, if dark { 0.34 } else { 0.28 }),
+        );
         let vf = if *tag == "api" { FontId::monospace(11.5) } else { pt::ui_font(11.5) };
-        let vw = (r.width() - 96.0).max(60.0);
+        let vw = (r.width() - (if *tag == "api" { 126.0 } else { 100.0 })).max(60.0);
         let show = fit_text(p, val, vw, &vf);
-        p.text(Pos2::new(r.min.x + 76.0, y), Align2::LEFT_CENTER, show, vf, col.ink);
+        if *tag != "api" {
+            p.text(Pos2::new(r.min.x + 76.0, y), Align2::LEFT_CENTER, show.clone(), vf.clone(), col.ink);
+        }
         if *tag == "api" {
-            let cr = Rect::from_center_size(Pos2::new(r.max.x - 12.0, y), Vec2::splat(18.0));
-            pt::icon(p, Rect::from_center_size(cr.center(), Vec2::splat(12.0)), Icon::Copy, muted, 1.3);
+            // API 地址：等宽芯片（淡染底 + 细描边 + 微投影 + 顶部高光）；复制图标改为 20×20 圆角徽章，悬停强调色高亮。
+            let vw_fit = pt::tw(p, &show, &vf);
+            let chip = Rect::from_min_size(Pos2::new(r.min.x + 72.0, y - 9.5), Vec2::new(vw_fit + 14.0, 19.0));
+            pt::shadow(p, chip, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 22 } else { 6 }));
+            p.rect_filled(chip, CornerRadius::same(6), pt::mix(col.surface, col.ink, if dark { 0.065 } else { 0.035 }));
+            p.rect_stroke(chip, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.border, 0.86)), StrokeKind::Inside);
+            p.hline(egui::Rangef::new(chip.min.x + 5.0, chip.max.x - 5.0), chip.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 64 })));
+            p.text(Pos2::new(chip.min.x + 7.0, y), Align2::LEFT_CENTER, show, vf, pt::a(col.ink, 0.90));
+            let cr = Rect::from_center_size(Pos2::new(r.max.x - 12.0, y), Vec2::splat(20.0));
             let resp = ui.interact(cr, egui::Id::new(("ovm", key, "api")), Sense::click()).on_hover_text("点击复制 API 地址");
-            if resp.hovered() {
+            let hov = resp.hovered();
+            if hov {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                pt::shadow(p, cr, 7, [0, 1], 4, pt::a(col.accent, if dark { 0.30 } else { 0.18 }));
             }
+            p.rect_filled(
+                cr,
+                CornerRadius::same(7),
+                if hov { pt::mix(col.surface, col.accent, if dark { 0.18 } else { 0.10 }) } else { pt::mix(col.surface, col.ink, if dark { 0.06 } else { 0.035 }) },
+            );
+            p.rect_stroke(
+                cr,
+                CornerRadius::same(7),
+                Stroke::new(1.0, if hov { pt::a(col.accent, 0.52) } else { pt::a(col.border, 0.86) }),
+                StrokeKind::Inside,
+            );
+            p.hline(egui::Rangef::new(cr.min.x + 4.0, cr.max.x - 4.0), cr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 70 })));
+            pt::icon(p, Rect::from_center_size(cr.center(), Vec2::splat(11.5)), Icon::Copy, if hov { col.accent } else { muted }, 1.35);
             if resp.clicked() {
                 out.copy = Some(api.clone());
                 out.toast = Some(format!("已复制 {api}"));
             }
         }
         if ri + 1 < rows.len() {
-            p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 11.0, Stroke::new(1.0, pt::a(col.border, 0.45)));
+            p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 11.0, Stroke::new(1.0, pt::a(col.border, 0.50)));
+            p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 12.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 12 } else { 56 })));
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(r.min.x + 2.0, y + 10.2), Vec2::new(22.0, 1.6)),
+                CornerRadius::same(1),
+                pt::a(col.accent, 0.66),
+            );
         }
         y += 22.0;
     }
@@ -1019,17 +1061,37 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let fill = if hov { col.hover() } else { if dark { col.elevated } else { col.surface } };
+        // v0.2.467：按钮加图标、悬停强调色淡染底、常驻顶部高光与语义图标色。
+        let fill = if hov {
+            pt::mix(col.hover(), col.accent, if dark { 0.07 } else { 0.04 })
+        } else if dark {
+            col.elevated
+        } else {
+            col.surface
+        };
         if hov {
-            pt::shadow(p, *br, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 18 }));
+            pt::shadow(p, *br, 10, [0, 2], 7, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
         } else {
             pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
         }
-        pt::boxed(p, *br, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
-        if hov {
-            p.hline(egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
-        }
-        p.text(br.center(), Align2::CENTER_CENTER, *label, pt::bold_font(11.5), if hov { col.ink } else { col.muted });
+        pt::boxed(p, *br, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.52) } else { pt::a(col.border, 0.95) }));
+        p.hline(
+            egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0),
+            br.min.y + 1.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 })),
+        );
+        let bf = pt::bold_font(11.4);
+        let tw_b = pt::tw(p, label, &bf);
+        let bx0 = br.center().x - (tw_b + 15.0) * 0.5;
+        pt::icon(
+            p,
+            Rect::from_min_size(Pos2::new(bx0, br.center().y - 6.0), Vec2::splat(12.0)),
+            if i == 0 { Icon::Refresh } else { Icon::Copy },
+            if hov { col.accent } else { muted },
+            1.3,
+        );
+        p.text(Pos2::new(bx0 + 16.0, br.center().y), Align2::LEFT_CENTER, *label, bf, if hov { col.ink } else { muted });
         if resp.clicked() {
             if i == 0 {
                 out.posts.push(("/api/recheck", None, "已重置冷却".into()));
