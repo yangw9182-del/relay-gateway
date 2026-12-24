@@ -576,7 +576,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     if running {
         let bw = ch::badge(p, nx, fy, "正在后台分批执行签到…", Tone::Blue.c600(), pt::a(Tone::Blue.c500(), 0.14));
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(bw, 18.0)), egui::Id::new(("ovm", key, "ckb", 0)), Sense::hover()).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
-        nx += 140.0;
+        nx += bw + 6.0;
     }
     if degraded > 0.0 {
         let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), Tone::Amber.c600(), pt::a(Tone::Amber.c500(), 0.14));

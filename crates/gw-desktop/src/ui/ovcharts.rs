@@ -261,13 +261,26 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
             p.extend(shapes);
         }
     }
+    // v0.2.473：空态胶囊重做——圆角 13、双层投影、强调色混合描边、顶部高光、左侧三层光晕点，与全局 pill 语言统一。
     let f = pt::ui_font(11.5);
-    let cw = (pt::tw(p, label, &f) + 24.0).min(rect.width() - 8.0);
-    let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 24.0));
-    pt::shadow(p, c, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 16));
-    pt::boxed(p, c, 12, col.surface, Stroke::new(1.0, pt::a(col.border, if dark { 0.9 } else { 0.85 })));
-    p.circle_filled(Pos2::new(c.min.x + 11.0, c.center().y), 2.4, pt::a(col.accent, 0.85));
-    pt::tm(p, label, c.center().x + 5.0, c.center().y, 11.5, false, muted);
+    let cw = (pt::tw(p, label, &f) + 34.0).min(rect.width() - 8.0);
+    let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 26.0));
+    pt::shadow(p, c, 13, [0, 2], 8, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+    pt::shadow(p, c, 13, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 32 } else { 8 }));
+    pt::boxed(
+        p,
+        c,
+        13,
+        pt::mix(col.surface, col.accent, if dark { 0.06 } else { 0.035 }),
+        Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.30 } else { 0.20 }), col.border, if dark { 0.30 } else { 0.40 })),
+    );
+    p.hline(egui::Rangef::new(c.min.x + 9.0, c.max.x - 9.0), c.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 80 })));
+    let dc = Pos2::new(c.min.x + 14.5, c.center().y);
+    p.circle_filled(dc, 5.2, pt::a(col.accent, if dark { 0.18 } else { 0.13 }));
+    p.circle_stroke(dc, 3.4, Stroke::new(1.0, pt::a(col.accent, 0.42)));
+    p.circle_filled(dc, 2.0, col.accent);
+    p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.65, Color32::from_white_alpha(if dark { 110 } else { 170 }));
+    pt::tm(p, label, c.center().x + 5.0, c.center().y, 11.5, false, pt::mix(muted, col.ink, if dark { 0.14 } else { 0.10 }));
 }
 
 /// 富空态（v0.2.363）：淡虚线底 + 强调色图标圆盘 + 标题 + 说明。
@@ -316,12 +329,20 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
 /// 小胶囊（数值徽标），返回宽度。
 pub(super) fn badge(p: &Painter, x: f32, cy: f32, text: &str, fg: Color32, bg: Color32) -> f32 {
     // v0.2.436：数值徽标加顶部高光、微投影与 10 圆角。
+    // v0.2.473：数值徽章补语义色微投影、提取描边、左侧语义刻度条与更宽内边距，层次与表格芯片统一。
     let f = pt::bold_font(10.5);
-    let w = pt::tw(p, text, &f) + 16.0;
+    let w = pt::tw(p, text, &f) + 26.0;
     let r = Rect::from_min_size(Pos2::new(x, cy - 9.5), Vec2::new(w, 19.0));
-    pt::shadow(p, r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 18));
+    pt::shadow(p, r, 10, [0, 2], 6, pt::a(fg, 0.20));
+    pt::shadow(p, r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 24));
     p.rect_filled(r, CornerRadius::same(10), bg);
-    p.hline(egui::Rangef::new(r.min.x + 4.0, r.max.x - 4.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(56)));
-    pt::tm(p, text, r.center().x, cy, 10.5, true, fg);
+    p.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, pt::a(fg, 0.30)), StrokeKind::Inside);
+    p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(62)));
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(r.min.x + 6.0, cy - 4.5), Vec2::new(2.5, 9.0)),
+        CornerRadius::same(1),
+        pt::a(fg, 0.82),
+    );
+    pt::tm(p, text, r.center().x + 3.0, cy, 10.5, true, fg);
     w
 }
