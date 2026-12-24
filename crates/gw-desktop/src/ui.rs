@@ -4284,7 +4284,8 @@ impl NativeApp {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(7, 2))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(gw).size(11.4).monospace().color(col.ink));
+                    ui.label(RichText::new(gw).size(11.4).monospace().color(col.ink))
+                        .on_hover_text(format!("网关基础地址：{}（客户端接入时填写的地址）", gw));
                 });
             let conn_n = jint(&data, "connected");
             pill(ui, col, &format!("已连接 {}", group_num(conn_n)), if conn_n > 0 { col.ok() } else { col.muted });
@@ -4331,10 +4332,10 @@ impl NativeApp {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if connected {
-                            if btn_danger(ui, col, "断开").clicked() {
+                            if btn_danger(ui, col, "断开").on_hover_text("断开该客户端：关闭当前本地连接（可随时重新接入）").clicked() {
                                 ops.push((format!("/api/clients/{}/disconnect", enc(&id)), None, "已断开".into()));
                             }
-                        } else if btn_small(ui, col, "接入").clicked() {
+                        } else if btn_small(ui, col, "接入").on_hover_text("接入该客户端：调用客户端接入接口建立本地连接").clicked() {
                             ops.push((format!("/api/clients/{}/connect", enc(&id)), None, "已接入".into()));
                         }
                     });
@@ -4382,9 +4383,9 @@ impl NativeApp {
         let total_models = all_rows.len() as i64;
         let avg_spell = if total_models > 0 { spell_sum as f64 / total_models as f64 } else { 0.0 };
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", alive_models), col.accent);
+            kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", group_num(alive_models)), col.accent);
             kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), col.ink);
-            kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", free_n), col.ok());
+            kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", group_num(free_n)), col.ok());
             kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, col.info());
         });
         ui.add_space(6.0);
@@ -4426,9 +4427,11 @@ impl NativeApp {
                     ui.label(RichText::new(trunc(mkey, 52)).size(12.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
                     ui.label(RichText::new(trunc(mname, 34)).size(12.0).color(col.muted).monospace()).on_hover_text(mname);
                     let sp = jint(m, "spellings_count");
-                    ui.label(RichText::new(group_num(sp)).size(12.0).color(if sp > 0 { col.ink } else { col.muted }).monospace());
+                    ui.label(RichText::new(group_num(sp)).size(12.0).color(if sp > 0 { col.ink } else { col.muted }).monospace())
+                        .on_hover_text(format!("拼写别名数：{} 个（同一模型的不同写法）", group_num(sp)));
                     let al = jint(m, "accounts_alive");
-                    ui.label(RichText::new(group_num(al)).size(12.0).color(if al > 0 { col.ok() } else { col.bad() }).monospace());
+                    ui.label(RichText::new(group_num(al)).size(12.0).color(if al > 0 { col.ok() } else { col.bad() }).monospace())
+                        .on_hover_text(if al > 0 { format!("当前存活账号数：{} 个", group_num(al)) } else { "暂无存活账号可调度".to_string() });
                     if jbool(m, "free") {
                         pill(ui, col, "免费", col.ok());
                     } else if jbool(m, "exposed") {
@@ -4441,7 +4444,7 @@ impl NativeApp {
             });
             if shown < filtered.len() {
                 ui.add_space(6.0);
-                if btn_ghost(ui, col, &format!("显示更多（还有 {} 个）", group_num((filtered.len() - shown) as i64))).clicked() {
+                if btn_ghost(ui, col, &format!("显示更多（还有 {} 个）", group_num((filtered.len() - shown) as i64))).on_hover_text("再加载 200 个模型键").clicked() {
                     show_more = true;
                 }
             }
@@ -4869,7 +4872,7 @@ impl NativeApp {
             kpi(&mut cols[0], col, "账本请求", &group_num(jint(&ov, "requests")), &format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0), col.accent);
             kpi(&mut cols[1], col, "成本(USD)", &format!("${:.4}", jf(&ov, "cost_usd")), &format!("≈ ¥{:.4} · 汇率 {}", jf(&ov, "cost_cny"), jf(&ledger, "usd_cny_rate")), col.ink);
             kpi(&mut cols[2], col, "Token 用量", &group_num(jint(&ov, "prompt_tokens") + jint(&ov, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&ov, "prompt_tokens")), group_num(jint(&ov, "completion_tokens"))), col.info());
-            kpi(&mut cols[3], col, "平均首字", &format!("{} ms", jint(&ov, "avg_ttft_ms")), &format!("账本{}", if jbool(&ledger, "enabled") { "已开启" } else { "未开启" }), col.ok());
+            kpi(&mut cols[3], col, "平均首字", &format!("{} ms", group_num(jint(&ov, "avg_ttft_ms"))), &format!("账本{}", if jbool(&ledger, "enabled") { "已开启" } else { "未开启" }), col.ok());
         });
         ui.add_space(10.0);
         ui.columns(2, |cols| {
@@ -4887,9 +4890,15 @@ impl NativeApp {
                         for p in pricing.iter().take(40) {
                             let pid = jstr(p, "id");
                             ui.label(RichText::new(trunc(pid, 38)).size(11.8).strong().color(col.ink).monospace()).on_hover_text(pid);
-                            ui.label(RichText::new(format!("${:.3}", jf(p, "input_per_1m"))).size(11.8).color(col.ink).monospace());
-                            ui.label(RichText::new(format!("${:.3}", jf(p, "output_per_1m"))).size(11.8).color(col.ink).monospace());
-                            ui.label(RichText::new(format!("${:.3}", jf(p, "cache_read_per_1m"))).size(11.8).color(if jf(p, "cache_read_per_1m") > 0.0 { col.ok() } else { col.muted }).monospace());
+                            let p_in = jf(p, "input_per_1m");
+                            ui.label(RichText::new(format!("${:.3}", p_in)).size(11.8).color(col.ink).monospace())
+                                .on_hover_text(format!("输入价格：${:.3} / 1M tokens", p_in));
+                            let p_out = jf(p, "output_per_1m");
+                            ui.label(RichText::new(format!("${:.3}", p_out)).size(11.8).color(col.ink).monospace())
+                                .on_hover_text(format!("输出价格：${:.3} / 1M tokens", p_out));
+                            let p_cache = jf(p, "cache_read_per_1m");
+                            ui.label(RichText::new(format!("${:.3}", p_cache)).size(11.8).color(if p_cache > 0.0 { col.ok() } else { col.muted }).monospace())
+                                .on_hover_text(if p_cache > 0.0 { format!("缓存读价格：${:.3} / 1M tokens", p_cache) } else { "未提供缓存读取价格（按原价计费）".to_string() });
                             row_end(ui);
                         }
                     });
@@ -4903,9 +4912,13 @@ impl NativeApp {
                     pill(ui, col, if running { "运行中" } else { "未启动" }, if running { col.ok() } else { col.muted });
                     ui.label(RichText::new(format!("监听 {}", jstr(&st, "bind"))).size(12.0).color(col.ink).monospace());
                     let toggled = if running {
-                        btn_danger(ui, col, "停止").clicked()
+                        btn_danger(ui, col, "停止")
+                            .on_hover_text("停止 HTTPS 抓包代理：关闭本地监听并释放 CA 抓包（POST /api/https enabled=false）")
+                            .clicked()
                     } else {
-                        btn_small(ui, col, "启动").clicked()
+                        btn_small(ui, col, "启动")
+                            .on_hover_text("启动 HTTPS 抓包代理：在本地启动监听并使用本地 CA 解密抓包")
+                            .clicked()
                     };
                     if toggled {
                         ops.push(("/api/https".into(), Some(json!({"enabled": !running, "bind": null})), if running { "HTTPS 已停止".into() } else { "HTTPS 已启动".into() }));
@@ -4992,9 +5005,9 @@ impl NativeApp {
             let runtime = jstr(&status, "runtime");
             let runtime_sub = if runtime_on { "运行时已启用" } else { "运行时未启用" };
             ui.columns(4, |cols| {
-                kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {enabled_n} · 本机 {local_n}"), col.accent);
+                kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n)), col.accent);
                 kpi(&mut cols[1], col, "插件市场", &group_num(market_n), "社区市场可安装插件", col.info());
-                kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", tools_n, pages_n), "已启用的工具与页面", col.ok());
+                kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", group_num(tools_n), group_num(pages_n)), "已启用的工具与页面", col.ok());
                 kpi(
                     &mut cols[3],
                     col,
@@ -5098,26 +5111,37 @@ impl NativeApp {
                         let pname = jstr(p, "name");
                         ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
                         pill(ui, col, klabel, ktone);
-                        ui.label(RichText::new(format!("v{}", jstr(p, "version"))).size(11.2).color(col.muted).monospace());
+                        ui.label(RichText::new(format!("v{}", jstr(p, "version"))).size(11.2).color(col.muted).monospace())
+                            .on_hover_text(format!("插件版本：v{}", jstr(p, "version")));
                         if on {
                             pill(ui, col, "已启用", col.ok());
                         } else {
                             pill(ui, col, "已停用", col.muted);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if btn_danger(ui, col, "卸载").clicked() {
+                            let b_un = btn_danger(ui, col, "卸载")
+                                .on_hover_text(format!("卸载 {}：从本机移除该插件并停止其运行时（不可恢复）", pkg));
+                            if b_un.clicked() {
                                 ops.push(("/api/plugins/market/uninstall".into(), Some(json!({"package": pkg})), format!("已卸载 {}", pkg)));
                             }
-                            if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
+                            let b_tg = btn_small(ui, col, if on { "停用" } else { "启用" })
+                                .on_hover_text(if on { "停用该插件：保留安装但不再加载其工具 / 页面" } else { "启用该插件：恢复加载其工具 / 页面" });
+                            if b_tg.clicked() {
                                 ops.push(("/api/plugins/market/toggle".into(), Some(json!({"package": pkg, "enabled": !on})), if on { "插件已停用".into() } else { "插件已启用".into() }));
                             }
                             // 只有 kind == "page" 的插件会提供独立页面；其它类型（middleware / tools / agent / provider）不产生界面入口
-                            if on && kind == "page" && btn_small(ui, col, "打开页面").clicked() {
-                                let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
-                                let _ = crate::open_external(&url);
+                            if on && kind == "page" {
+                                let b_page = btn_small(ui, col, "打开页面")
+                                    .on_hover_text("在系统浏览器中打开该插件的独立页面");
+                                if b_page.clicked() {
+                                    let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
+                                    let _ = crate::open_external(&url);
+                                }
                             }
                             // §4.438：每个已安装插件都有「选项」配置入口（zcode 的 free_first 等）
-                            if btn_ghost(ui, col, if editing { "关闭选项" } else { "选项" }).clicked() {
+                            let b_opt = btn_ghost(ui, col, if editing { "关闭选项" } else { "选项" })
+                                .on_hover_text(if editing { "关闭 JSON 选项编辑器（未保存的修改会被丢弃）" } else { "打开该插件的 JSON 选项编辑器" });
+                            if b_opt.clicked() {
                                 if editing {
                                     opt_close = true;
                                 } else {
@@ -5150,7 +5174,7 @@ impl NativeApp {
                                     ui.label(RichText::new(&opt_heading).size(12.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", opt_heading, pkg));
                                     pill(ui, col, "options", col.info());
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if btn_ghost(ui, col, "格式化 JSON").clicked() {
+                                        if btn_ghost(ui, col, "格式化 JSON").on_hover_text("格式化 JSON：把当前选项文本重新按 2 空格缩进排版").clicked() {
                                             let raw = if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() };
                                             if let Ok(v) = serde_json::from_str::<Value>(raw) {
                                                 opt_text = serde_json::to_string_pretty(&v).unwrap_or_else(|_| opt_text.clone());
@@ -5198,10 +5222,14 @@ impl NativeApp {
                                         });
                                 }
                                 ui.horizontal(|ui| {
-                                    if btn_primary(ui, col, "保存选项").clicked() {
+                                    let b_save = btn_primary(ui, col, "保存选项")
+                                        .on_hover_text("保存选项：校验 JSON 并写入该插件配置（POST /api/plugins/market/options）");
+                                    if b_save.clicked() {
                                         opt_save = true;
                                     }
-                                    if btn_ghost(ui, col, "取消").clicked() {
+                                    let b_cancel = btn_ghost(ui, col, "取消")
+                                        .on_hover_text("关闭编辑器并放弃未保存的修改");
+                                    if b_cancel.clicked() {
                                         opt_close = true;
                                     }
                                     let defs = p.get("default_options").cloned().unwrap_or(Value::Null);
@@ -5264,12 +5292,20 @@ impl NativeApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if has {
                                         pill(ui, col, "已安装", col.ok());
-                                        if page_ready && btn_small(ui, col, "打开页面").clicked() {
-                                            let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
-                                            let _ = crate::open_external(&url);
+                                        if page_ready {
+                                            let b_page = btn_small(ui, col, "打开页面")
+                                                .on_hover_text("在系统浏览器中打开该插件的独立页面");
+                                            if b_page.clicked() {
+                                                let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
+                                                let _ = crate::open_external(&url);
+                                            }
                                         }
-                                    } else if jbool(p, "installable") && btn_primary(ui, col, "安装").clicked() {
-                                        ops.push(("/api/plugins/market/install".into(), Some(json!({"package": pkg})), format!("已安装 {}", pkg)));
+                                    } else if jbool(p, "installable") {
+                                        let b_inst = btn_primary(ui, col, "安装")
+                                            .on_hover_text(format!("安装 {} 到本机（POST /api/plugins/market/install）", pkg));
+                                        if b_inst.clicked() {
+                                            ops.push(("/api/plugins/market/install".into(), Some(json!({"package": pkg})), format!("已安装 {}", pkg)));
+                                        }
                                     }
                                 });
                             });
@@ -5284,7 +5320,7 @@ impl NativeApp {
                 if shown < list.len() {
                     let more_label = format!("显示更多（还有 {} 个）", group_num((list.len() - shown) as i64));
                     ui.horizontal(|ui| {
-                        if btn_soft(ui, col, &more_label).clicked() {
+                        if btn_soft(ui, col, &more_label).on_hover_text("再加载 80 个市场插件").clicked() {
                             show_more = true;
                         }
                     });
