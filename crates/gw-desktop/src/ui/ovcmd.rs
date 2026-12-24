@@ -205,9 +205,17 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             // 输入框
             let (ir, _) = child.allocate_exact_size(Vec2::new(cw, input_h), Sense::hover());
             // v0.2.431：搜索框 12 圆角 + 强调色柔光 + 搜索图标徽章。
+            // v0.2.477：输入框悬停态加强调色投影与更高对比描边，底部加强调色细线。
+            let ir_hov = child.ctx().pointer_hover_pos().map(|pp| ir.contains(pp)).unwrap_or(false);
+            if ir_hov {
+                pt::shadow(child.painter(), ir, 12, [0, 3], 14, pt::a(col.accent, if col.dark { 0.30 } else { 0.18 }));
+            }
             pt::shadow(child.painter(), ir, 12, [0, 2], 10, pt::a(col.accent, if col.dark { 0.24 } else { 0.14 }));
-            pt::boxed(child.painter(), ir, 12, if col.dark { col.elevated } else { col.canvas }, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+            pt::boxed(child.painter(), ir, 12, if col.dark { col.elevated } else { col.canvas }, Stroke::new(1.0, pt::a(col.accent, if ir_hov { 0.72 } else { 0.55 })));
             child.painter().hline(egui::Rangef::new(ir.min.x + 12.0, ir.max.x - 12.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 70 })));
+            if ir_hov {
+                child.painter().hline(egui::Rangef::new(ir.min.x + 14.0, ir.max.x - 14.0), ir.max.y - 0.5, Stroke::new(1.0, pt::a(col.accent, 0.22)));
+            }
             let sb = Rect::from_center_size(Pos2::new(ir.min.x + 24.0, ir.center().y), Vec2::splat(28.0));
             // v0.2.459：搜索图标徽章加微投影、顶部高光与同色细环。
             pt::shadow(child.painter(), sb, 9, [0, 1], 3, pt::a(col.accent, if col.dark { 0.32 } else { 0.20 }));
@@ -286,13 +294,19 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 ));
                 // v0.2.431：选中行强调色晕染 + 近距投影 + 顶部高光 + 光晕竖条；图标改为 28×28 圆角徽章。
                 let sel = i == app.cmd_sel;
+                let hov_row = resp.hovered() && !sel;
+                if hov_row {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 if sel || resp.hovered() {
                     if sel {
                         child.painter().hline(egui::Rangef::new(r.min.x + 10.0, r.max.x - 10.0), r.max.y - 0.5, Stroke::new(1.0, pt::a(col.accent, 0.18)));
                     }
-                    let bg = if sel { col.accent_soft(if col.dark { 56 } else { 36 }) } else { col.soft(60) };
+                    let bg = if sel { col.accent_soft(if col.dark { 56 } else { 36 }) } else { pt::mix(col.hover(), col.accent, if col.dark { 0.07 } else { 0.04 }) };
                     if sel {
                         pt::shadow(child.painter(), r, 10, [0, 1], 6, pt::a(col.accent, if col.dark { 0.26 } else { 0.18 }));
+                    } else if hov_row {
+                        pt::shadow(child.painter(), r, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 44 } else { 14 }));
                     }
                     child.painter().rect_filled(r, CornerRadius::same(10), bg);
                     if sel {
@@ -300,6 +314,11 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                         child.painter().hline(egui::Rangef::new(r.min.x + 12.0, r.max.x - 12.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 20 } else { 70 })));
                         child.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.center().y - 10.0), Vec2::new(9.0, 20.0)), CornerRadius::same(4), pt::a(col.accent, if col.dark { 0.26 } else { 0.18 }));
                         child.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x + 5.0, r.center().y - 8.0), Vec2::new(3.0, 16.0)), CornerRadius::same(2), col.accent);
+                    } else if hov_row {
+                        // v0.2.477：未选中行悬停时补全轻量徽章语言——细描边、顶部白高光与左侧刻度。
+                        child.painter().rect(r, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.24 } else { 0.18 })), StrokeKind::Inside);
+                        child.painter().hline(egui::Rangef::new(r.min.x + 12.0, r.max.x - 12.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })));
+                        child.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x + 3.0, r.center().y - 8.0), Vec2::new(2.5, 16.0)), CornerRadius::same(1), pt::a(col.accent, 0.62));
                     }
                 }
                 let fg = if sel { col.accent } else { col.ink };
@@ -309,15 +328,15 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                     let hp = child.painter();
                     hp.rect(ib.expand(2.0), CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.24 } else { 0.16 })), StrokeKind::Outside);
                 }
-                pt::shadow(child.painter(), ib, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if sel { if col.dark { 56 } else { 20 } } else { if col.dark { 36 } else { 10 } }));
-                child.painter().rect_filled(ib, CornerRadius::same(9), if sel { pt::a(col.accent, if col.dark { 0.24 } else { 0.14 }) } else { pt::a(col.muted, if col.dark { 0.16 } else { 0.09 }) });
-                child.painter().rect(ib, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, if sel { pt::a(col.accent, if col.dark { 0.48 } else { 0.36 }) } else { pt::a(col.border, 0.55) }), StrokeKind::Inside);
-                child.painter().hline(egui::Rangef::new(ib.min.x + 5.0, ib.max.x - 5.0), ib.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if sel { if col.dark { 30 } else { 110 } } else { if col.dark { 16 } else { 60 } })));
-                pt::icon(child.painter(), Rect::from_center_size(ib.center(), Vec2::splat(15.0)), it.icon, if sel { col.accent } else { col.muted }, 1.65);
+                pt::shadow(child.painter(), ib, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if sel { if col.dark { 56 } else { 20 } } else if hov_row { if col.dark { 48 } else { 16 } } else { if col.dark { 36 } else { 10 } }));
+                child.painter().rect_filled(ib, CornerRadius::same(9), if sel { pt::a(col.accent, if col.dark { 0.24 } else { 0.14 }) } else if hov_row { pt::a(col.accent, if col.dark { 0.11 } else { 0.065 }) } else { pt::a(col.muted, if col.dark { 0.16 } else { 0.09 }) });
+                child.painter().rect(ib, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, if sel { pt::a(col.accent, if col.dark { 0.48 } else { 0.36 }) } else if hov_row { pt::a(col.accent, if col.dark { 0.34 } else { 0.24 }) } else { pt::a(col.border, 0.55) }), StrokeKind::Inside);
+                child.painter().hline(egui::Rangef::new(ib.min.x + 5.0, ib.max.x - 5.0), ib.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if sel { if col.dark { 30 } else { 110 } } else if hov_row { if col.dark { 20 } else { 72 } } else { if col.dark { 16 } else { 60 } })));
+                pt::icon(child.painter(), Rect::from_center_size(ib.center(), Vec2::splat(15.0)), it.icon, if sel { col.accent } else if hov_row { pt::mix(col.muted, col.accent, 0.40) } else { col.muted }, 1.65);
                 let lf = pt::bold_font(12.8);
                 let show = fit_text(child.painter(), &it.label, r.width() - 208.0, &lf);
                 pt::tl(child.painter(), &show, r.min.x + 50.0, r.center().y, 12.8, sel, fg);
-                pt::tr(child.painter(), &it.hint, r.max.x - 12.0, r.center().y, 10.5, false, if sel { pt::mix(col.muted, col.accent, 0.30) } else { col.muted });
+                pt::tr(child.painter(), &it.hint, r.max.x - 12.0, r.center().y, 10.5, false, if sel { pt::mix(col.muted, col.accent, 0.30) } else if hov_row { pt::mix(col.muted, col.ink, 0.42) } else { col.muted });
                 if resp.hovered() && !sel {
                     app.cmd_sel = i;
                 }
@@ -340,7 +359,10 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             // —— 底部状态栏：Kbd 按键提示 + 结果计数 ——
             let fpy = footer_y + footer_h * 0.5;
             let p = child.painter().with_clip_rect(frame_rect);
-            p.hline((pos.x + 14.0)..=(pos.x + width - 14.0), footer_y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+            // v0.2.477：状态栏分隔线改为双色发丝线 + 左侧 22px 强调色短段。
+            p.hline((pos.x + 14.0)..=(pos.x + width - 14.0), footer_y, Stroke::new(1.0, pt::a(col.border, 0.58)));
+            p.hline((pos.x + 14.0)..=(pos.x + width - 14.0), footer_y + 1.3, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 12 } else { 56 })));
+            p.rect_filled(Rect::from_min_size(Pos2::new(pos.x + 16.0, footer_y - 0.8), Vec2::new(22.0, 1.6)), CornerRadius::same(1), pt::a(col.accent, 0.70));
             let mut kx = pos.x + 16.0;
             for (k, lab) in [("↑↓", "选择"), ("Enter", "执行"), ("Esc", "关闭")] {
                 let kf = FontId::monospace(9.8);
