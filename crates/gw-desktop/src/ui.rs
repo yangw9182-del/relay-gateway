@@ -6886,7 +6886,10 @@ impl NativeApp {
                 let pool = jstr(&settings, "balance_pool").to_string();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("号池选择").size(12.5).color(col.ink))
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
+                        ui.label(RichText::new("号池选择").size(12.2).strong().color(col.ink))
                             .on_hover_text("调度使用的账号池：全部 / 快速（低延迟优先）/ 慢速");
                     });
                     for (id, label) in [("all", "全部"), ("fast", "快速"), ("slow", "慢速")] {
@@ -6898,7 +6901,10 @@ impl NativeApp {
                 let mode = jstr(&settings, "balance_mode").to_string();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("均衡模式").size(12.5).color(col.ink))
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
+                        ui.label(RichText::new("均衡模式").size(12.2).strong().color(col.ink))
                             .on_hover_text("账号均衡维度：按模型 = 同一模型账号间轮换，全局 = 所有账号统一轮换");
                     });
                     for (id, label) in [("model", "按模型"), ("global", "全局")] {
@@ -6910,7 +6916,10 @@ impl NativeApp {
                 let scope = jstr(&settings, "proxy_scope").to_string();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("代理范围").size(12.5).color(col.ink))
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
+                        ui.label(RichText::new("代理范围").size(12.2).strong().color(col.ink))
                             .on_hover_text("哪些请求走代理出口：国内 / 海外 / 全部 / 关闭");
                     });
                     for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
@@ -6929,7 +6938,10 @@ impl NativeApp {
                 }
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("国内出口目标数").size(12.5).color(col.ink))
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.78));
+                        ui.label(RichText::new("国内出口目标数").size(12.2).strong().color(col.ink))
                             .on_hover_text("希望维持的国内代理出口可用账号数（整数）");
                     });
                     let mut tin = self.target_in.clone();
@@ -7079,33 +7091,77 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(kname, 28)).size(12.2).strong().color(col.ink))
                             .on_hover_text(format!("{} ({})", kname, id));
                         let kmasked = jstr(k, "masked");
-                        ui.label(RichText::new(kmasked).size(11.8).color(col.muted).monospace())
-                            .on_hover_text(format!("密钥：{}", kmasked));
+                        // v0.2.457：密钥遮罩收进等宽芯片（淡墨底 + 协描边 + 微投影），与模型键 / 站名芯片统一。
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                            })
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(kmasked).size(11.0).color(pt::a(col.ink, 0.88)).monospace())
+                                    .on_hover_text(format!("密钥：{}", kmasked));
+                            });
                         let used_today = jint(k, "used_today");
                         let total_reqs = jint(k, "total_reqs");
-                        ui.label(
-                            RichText::new(format!("{} / {}", group_num(used_today), group_num(total_reqs)))
-                                .size(12.0)
-                                .color(if total_reqs > 0 { col.ink } else { col.muted })
-                                .monospace(),
-                        )
-                        .on_hover_text(format!(
-                            "今日 {} 次 · 累计 {} 次",
-                            group_num(used_today),
-                            group_num(total_reqs)
-                        ));
+                        let use_tone = if total_reqs > 0 { col.info() } else { col.muted };
+                        egui::Frame::new()
+                            .fill(pt::a(use_tone, if total_reqs > 0 { if col.dark { 0.13 } else { 0.08 } } else { if col.dark { 0.07 } else { 0.045 } }))
+                            .stroke(Stroke::new(
+                                1.0,
+                                pt::a(use_tone, if total_reqs > 0 { if col.dark { 0.34 } else { 0.24 } } else { 0.66 }),
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} / {}", group_num(used_today), group_num(total_reqs)))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(if total_reqs > 0 { if col.dark { use_tone } else { pt::mix(use_tone, col.ink, 0.30) } } else { col.muted })
+                                        .monospace(),
+                                )
+                                .on_hover_text(format!(
+                                    "今日 {} 次 · 累计 {} 次",
+                                    group_num(used_today),
+                                    group_num(total_reqs)
+                                ));
+                            });
                         let daily_limit = jint(k, "daily_limit");
-                        ui.label(
-                            RichText::new(if daily_limit > 0 { group_num(daily_limit) } else { "不限".into() })
-                                .size(12.0)
-                                .color(if daily_limit > 0 { col.ink } else { col.muted })
-                                .monospace(),
-                        )
-                        .on_hover_text(if daily_limit > 0 {
-                            format!("每日限额 {} 次", group_num(daily_limit))
-                        } else {
-                            "未设置每日限额（不限次数）".to_string()
-                        });
+                        let lim_tone = if daily_limit > 0 { col.accent } else { col.muted };
+                        egui::Frame::new()
+                            .fill(pt::a(lim_tone, if daily_limit > 0 { if col.dark { 0.13 } else { 0.08 } } else { if col.dark { 0.07 } else { 0.045 } }))
+                            .stroke(Stroke::new(
+                                1.0,
+                                pt::a(lim_tone, if daily_limit > 0 { if col.dark { 0.34 } else { 0.24 } } else { 0.66 }),
+                            ))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 3,
+                                spread: 0,
+                                color: pt::a(lim_tone, if daily_limit > 0 { if col.dark { 0.20 } else { 0.12 } } else { 0.0 }),
+                            })
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(if daily_limit > 0 { group_num(daily_limit) } else { "不限".into() })
+                                        .size(10.8)
+                                        .strong()
+                                        .color(if daily_limit > 0 { if col.dark { col.accent } else { pt::mix(col.accent, col.ink, 0.25) } } else { col.muted })
+                                        .monospace(),
+                                )
+                                .on_hover_text(if daily_limit > 0 {
+                                    format!("每日限额 {} 次", group_num(daily_limit))
+                                } else {
+                                    "未设置每日限额（不限次数）".to_string()
+                                });
+                            });
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {
@@ -7131,16 +7187,33 @@ impl NativeApp {
                 });
             }
             ui.add_space(10.0);
-            let (hrk, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(hrk, CornerRadius::ZERO, pt::a(col.border, 0.55));
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(tk, CornerRadius::same(1), col.accent);
-                ui.label(RichText::new("新建子密钥").size(12.5).strong().color(col.ink))
-                    .on_hover_text("创建后可在上方子密钥表中启用、停用或删除");
-                ui.add_space(3.0);
+            // v0.2.457：新建子密钥区升级为内嵌面板（刻度光晕标题 + 淡墨底 + 协描边 + 微投影 + 顶部高光）。
+            let new_key_frame = egui::Frame::new()
+                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.018 }))
+                .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(11, 8))
+                .shadow(egui::Shadow {
+                    offset: [0, 1],
+                    blur: 4,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
+                })
+                .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(Pos2::new(tk.min.x - 2.0, tk.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                        CornerRadius::same(4),
+                        col.accent_soft(if col.dark { 40 } else { 26 }),
+                    );
+                    ui.painter().rect_filled(tk, CornerRadius::same(2), col.accent);
+                    ui.label(RichText::new("新建子密钥").size(12.5).strong().color(col.ink))
+                        .on_hover_text("创建后可在上方子密钥表中启用、停用或删除");
+                    ui.add_space(3.0);
                 let mut name = self.new_key_name.clone();
                 let mut limit = self.new_key_limit.clone();
                 let r_name = text_input(ui, col, &mut name, "名称", 130.0, 28.0, false, 12.0)
@@ -7170,7 +7243,14 @@ impl NativeApp {
                         self.new_key_limit.clear();
                     }
                 }
-            });
+                });
+                });
+            let nkf = new_key_frame.response.rect;
+            ui.painter().hline(
+                egui::Rangef::new(nkf.min.x + 12.0, nkf.max.x - 12.0),
+                nkf.min.y + 1.0,
+                Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+            );
         });
         apply_ops(self, &ops);
     }
