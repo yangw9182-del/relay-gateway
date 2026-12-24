@@ -6240,32 +6240,88 @@ impl NativeApp {
                         {
                             let p = ui.painter();
                             let hot = resp.hovered() || selected;
+                            let dark_t = cc.dark;
+                            // v0.2.446：三态投影 —— 常态微投影、悬停浮起投影、选中强调色光晕投影。
                             if selected {
-                                pt::shadow(p, rect, 11, [0, 1], 5, pt::a(cc.accent, 0.22));
+                                pt::shadow(p, rect, 12, [0, 5], 16, pt::a(cc.accent, if dark_t { 0.30 } else { 0.24 }));
+                                pt::shadow(p, rect, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 60 } else { 20 }));
+                            } else if resp.hovered() {
+                                pt::shadow(p, rect, 12, [0, 3], 10, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 64 } else { 24 }));
+                            } else {
+                                pt::shadow(p, rect, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 40 } else { 12 }));
                             }
                             let border = if selected {
                                 cc.accent
                             } else if resp.hovered() {
-                                pt::mix(cc.border, cc.accent, 0.55)
+                                pt::mix(cc.border, cc.accent, 0.58)
                             } else {
-                                cc.border
+                                pt::a(cc.border, 0.94)
                             };
-                            p.rect(
+                            p.rect_filled(rect, CornerRadius::same(12), cc.surface);
+                            // 选中态：表面向强调色轻染 + 内侧高光，形成「抬起」的实体感。
+                            if selected {
+                                p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, if dark_t { 0.07 } else { 0.04 }));
+                            } else if resp.hovered() {
+                                p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, if dark_t { 0.04 } else { 0.025 }));
+                            }
+                            // 顶部高光发丝线。
+                            p.hline(
+                                egui::Rangef::new(rect.min.x + 10.0, rect.max.x - 10.0),
+                                rect.min.y + 1.0,
+                                Stroke::new(1.0, Color32::from_white_alpha(if dark_t { 22 } else { 80 })),
+                            );
+                            // 底部内阴影线（增强厚度感）。
+                            p.hline(
+                                egui::Rangef::new(rect.min.x + 12.0, rect.max.x - 12.0),
+                                rect.max.y - 1.0,
+                                Stroke::new(1.0, pt::a(cc.ink, if dark_t { 0.10 } else { 0.04 })),
+                            );
+                            p.rect_stroke(
                                 rect,
-                                CornerRadius::same(11),
-                                cc.surface,
+                                CornerRadius::same(12),
                                 Stroke::new(if selected { 1.8 } else { 1.0 }, border),
                                 egui::StrokeKind::Inside,
                             );
+                            // 选中：外侧强调色光环；悬停：外侧细环。
+                            if selected {
+                                p.rect_stroke(
+                                    rect.expand(2.0),
+                                    CornerRadius::same(14),
+                                    Stroke::new(1.5, pt::a(cc.accent, if dark_t { 0.30 } else { 0.22 })),
+                                    egui::StrokeKind::Outside,
+                                );
+                            } else if resp.hovered() {
+                                p.rect_stroke(
+                                    rect.expand(1.5),
+                                    CornerRadius::same(13),
+                                    Stroke::new(1.0, pt::a(cc.accent, if dark_t { 0.24 } else { 0.18 })),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
                             // 左侧迷你界面缩略图：画布底 + 侧栏条 + 强调色主按钮 + 卡片块
                             let prev = Rect::from_min_size(rect.min + Vec2::new(10.0, 9.0), Vec2::new(36.0, 46.0));
-                            p.rect_filled(prev, CornerRadius::same(7), cc.canvas);
-                            let side = Rect::from_min_size(prev.min, Vec2::new(8.0, prev.height()));
+                            // v0.2.446：缩略图加微投影、顶部高光与描边，模拟真实窗口的层次。
+                            pt::shadow(p, prev, 8, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if cc.dark { 90 } else { 34 }));
+                            p.rect_filled(prev, CornerRadius::same(8), cc.canvas);
+                            p.rect_stroke(
+                                prev,
+                                CornerRadius::same(8),
+                                Stroke::new(1.0, if selected { pt::a(cc.accent, 0.62) } else { pt::a(cc.border, 0.95) }),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.hline(
+                                egui::Rangef::new(prev.min.x + 4.0, prev.max.x - 4.0),
+                                prev.min.y + 1.0,
+                                Stroke::new(1.0, Color32::from_white_alpha(if cc.dark { 26 } else { 90 })),
+                            );
+                            let side = Rect::from_min_size(prev.min + Vec2::new(1.0, 1.0), Vec2::new(8.0, prev.height() - 2.0));
                             p.rect_filled(
                                 side,
                                 CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 },
                                 cc.sidebar,
                             );
+                            // 侧栏底部迷你头像/状态点。
+                            p.circle_filled(Pos2::new(side.center().x, prev.max.y - 7.0), 1.8, pt::a(cc.accent, 0.85));
                             p.rect_filled(
                                 Rect::from_min_size(Pos2::new(side.min.x + 2.0, side.min.y + 6.0), Vec2::new(4.0, 10.0)),
                                 CornerRadius::same(1),
@@ -6314,19 +6370,18 @@ impl NativeApp {
                                     p.circle_filled(Pos2::new(rect.min.x + 60.0 + j as f32 * 11.0, rect.min.y + 42.0), 3.0, *c);
                                 }
                             }
-                            // 选中角标：右上角实心圆点 + 内白点
+                            // 选中角标：右上角三层光环（光晕 + 实心圆 + 白色勾点），悬停为空心圆环。
                             if selected {
                                 let cpos = Pos2::new(rect.max.x - 15.0, rect.min.y + 15.0);
-                                p.circle_filled(cpos, 6.5, cc.accent);
+                                p.circle_filled(cpos, 10.5, pt::a(cc.accent, if cc.dark { 0.20 } else { 0.15 }));
+                                p.circle_stroke(cpos, 8.2, Stroke::new(1.0, pt::a(cc.accent, 0.42)));
+                                p.circle_filled(cpos, 6.4, cc.accent);
+                                p.circle_filled(Pos2::new(cpos.x - 0.6, cpos.y - 0.8), 1.4, Color32::from_white_alpha(if cc.dark { 70 } else { 120 }));
                                 p.circle_filled(cpos, 2.4, pt::primary_fg(&cc));
                             } else if hot {
-                                p.rect(
-                                    rect,
-                                    CornerRadius::same(11),
-                                    Color32::TRANSPARENT,
-                                    Stroke::new(1.0, pt::a(cc.accent, 0.18)),
-                                    egui::StrokeKind::Outside,
-                                );
+                                let cpos = Pos2::new(rect.max.x - 15.0, rect.min.y + 15.0);
+                                p.circle_stroke(cpos, 6.0, Stroke::new(1.0, pt::a(cc.accent, 0.40)));
+                                p.circle_filled(cpos, 2.0, pt::a(cc.accent, 0.35));
                             }
                         }
                         if resp.clicked() && !selected {
