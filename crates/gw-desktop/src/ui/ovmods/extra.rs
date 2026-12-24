@@ -42,10 +42,13 @@ pub(super) fn head(
     items.reverse();
     let mut mx = r.max.x - 2.0;
     if !items.is_empty() {
+        // v0.2.470：模式轨道统一为加深淡染凹槽（下投影 + 混合描边 + 内凹顶线 + 底部白高光），与总览 seg / 流量模式轨一致。
         let track = Rect::from_min_size(Pos2::new(r.max.x - 2.0 - total, r.min.y), Vec2::new(total, 30.0));
-        let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
-        pt::shadow(p, track, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
-        pt::boxed(p, track, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+        let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+        pt::shadow(p, track, 12, [0, 2], 6, Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 38 } else { 12 }));
+        pt::boxed(p, track, 12, track_fill, Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 })));
+        p.hline(egui::Rangef::new(track.min.x + 7.0, track.max.x - 7.0), track.min.y + 1.0, Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.08 })));
+        p.hline(egui::Rangef::new(track.min.x + 7.0, track.max.x - 7.0), track.max.y - 1.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 80 })));
         let mut ix = track.min.x + inset;
         for (m, label, w) in items.iter() {
             let active = mode == *m;
@@ -57,16 +60,20 @@ pub(super) fn head(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if active {
-                pt::shadow(p, ir, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
-                let fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.20 } else { 0.10 });
-                pt::boxed(p, ir, 8, fill, Stroke::new(1.0, pt::a(col.accent, 0.55)));
-                p.hline(egui::Rangef::new(ir.min.x + 4.0, ir.max.x - 4.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+                let thumb = pt::mix(col.surface, col.accent, if dark { 0.22 } else { 0.11 });
+                pt::shadow(p, ir, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+                pt::shadow(p, ir, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 58 } else { 18 }));
+                pt::boxed(p, ir, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.58 } else { 0.48 })));
+                p.hline(egui::Rangef::new(ir.min.x + 6.0, ir.max.x - 6.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 34 } else { 92 })));
+                p.hline(egui::Rangef::new(ir.min.x + 8.0, ir.max.x - 8.0), ir.max.y - 1.5, Stroke::new(1.0, pt::a(col.accent, 0.32)));
             } else if resp.hovered() {
-                let hf = pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 });
-                pt::boxed(p, ir, 8, hf, Stroke::new(1.0, pt::a(col.accent, 0.25)));
+                pt::shadow(p, ir, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
+                pt::boxed(p, ir, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.30)));
+                p.hline(egui::Rangef::new(ir.min.x + 6.0, ir.max.x - 6.0), ir.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 66 })));
             }
             let fg = if active { col.accent } else if resp.hovered() { col.ink } else { col.muted };
-            p.text(ir.center(), Align2::CENTER_CENTER, label, tf.clone(), fg);
+            let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
+            p.text(ir.center(), Align2::CENTER_CENTER, label, ff, fg);
             if resp.clicked() {
                 if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                     inst.mode = m.to_string();
@@ -79,8 +86,14 @@ pub(super) fn head(
     if !sub.is_empty() {
         let sub_max = mx - (r.min.x + 2.0) - 10.0;
         if sub_max > 40.0 {
-            let ts = fit_text(p, sub, sub_max, &sf);
-            p.text(Pos2::new(r.min.x + 2.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts, sf, col.muted);
+            let ts = fit_text(p, sub, (sub_max - 9.0).max(20.0), &sf);
+            // v0.2.470：说明文字前加 2.5×9 强调色刻度，与配置项标签/表格状态刻度统一。
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 11.5), Vec2::new(2.5, 9.0)),
+                CornerRadius::same(1),
+                pt::a(col.accent, if dark { 0.72 } else { 0.62 }),
+            );
+            p.text(Pos2::new(r.min.x + 10.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts, sf, pt::a(col.muted, 0.96));
         }
     }
     r.min.y + 34.0
@@ -93,13 +106,21 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 10.0, r.max.y - 20.0), Vec2::new(w + 10.0, 18.0));
     let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
     let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
-    if resp.hovered() {
+    // v0.2.470：悬停胶囊加双层强调投影 + 同色内描边 + 顶部高光，静态时加微弱强调色底点。
+    let hov = resp.hovered();
+    if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(lr, CornerRadius::same(6), col.accent_soft(if col.dark { 36 } else { 22 }));
+        pt::shadow(p, lr, 7, [0, 2], 7, pt::a(col.accent, if col.dark { 0.26 } else { 0.16 }));
+        pt::shadow(p, lr, 7, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 40 } else { 12 }));
+        pt::boxed(p, lr, 7, col.accent_soft(if col.dark { 40 } else { 26 }), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.44 } else { 0.34 })));
+        p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 28 } else { 92 })));
         let tx0 = lr.center().x - w * 0.5;
-        p.hline(egui::Rangef::new(tx0, tx0 + w - 10.0), lr.max.y - 4.0, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+        p.hline(egui::Rangef::new(tx0 + 1.0, tx0 + w - 10.0), lr.max.y - 3.0, Stroke::new(1.0, pt::a(col.accent, 0.60)));
+    } else {
+        p.circle_filled(Pos2::new(lr.min.x + 4.0, lr.center().y), 1.8, pt::a(col.accent, 0.55));
     }
-    p.text(lr.center(), Align2::CENTER_CENTER, label, f, if resp.hovered() { col.ink } else { col.accent });
+    let dx = if hov { 1.5 } else { 0.0 };
+    p.text(Pos2::new(lr.center().x + dx, lr.center().y), Align2::CENTER_CENTER, label, f, if hov { col.ink } else { col.accent });
     resp.clicked()
 }
 
@@ -190,13 +211,16 @@ fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row
                 let vt = &r.text;
                 let vw = pt::tw(p, vt, &fh);
                 let chip_r = Rect::from_min_max(Pos2::new(body.max.x - vw - 21.0, yy - 8.0), Pos2::new(body.max.x - 2.0, yy + 8.0));
+                // v0.2.470：数值信息芯片补信息色微投影与顶部高光，悬停行提亮描边。
+                pt::shadow(p, chip_r, 6, [0, 1], 3, pt::a(col.info(), if dark { 0.24 } else { 0.14 }));
                 p.rect_filled(chip_r, CornerRadius::same(6), pt::a(col.info(), if dark { 0.13 } else { 0.08 }));
                 p.rect_stroke(
                     chip_r,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, pt::a(col.info(), if dark { 0.32 } else { 0.22 })),
+                    Stroke::new(1.0, pt::a(col.info(), if hov { if dark { 0.50 } else { 0.38 } } else if dark { 0.32 } else { 0.22 })),
                     StrokeKind::Inside,
                 );
+                p.hline(egui::Rangef::new(chip_r.min.x + 4.0, chip_r.max.x - 4.0), chip_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 70 })));
                 p.text(Pos2::new(body.max.x - 11.0, yy), Align2::RIGHT_CENTER, vt, fh.clone(), tone_ink(col, Tone::Blue));
                 yy += 20.0;
             }
