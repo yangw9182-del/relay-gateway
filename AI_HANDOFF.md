@@ -62547,6 +62547,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen62.png`（`shot.py 20124 screen62.png`，1891×1010），窗口已收回托盘。
 - 本版内容：第三方 Provider 插件卡片标题刻度 —— 每个 provider 标题行行首新增 3×12 圆角刻度条（已登录 `accent`，未登录 `a(muted, 0.55)`），行内间距统一 7.0，与反代池卡片刻度规则一致。
 
+## 4.518 v0.2.415：第三方 Provider 模型芯片与登录方式徽章 — 统一圆角芯片（视觉重做第五十二批）
+
+### 4.518.1 背景
+
+- 第三方 Provider 插件的模型列表与登录方式徽章此前用 `background_color` 贴底文字（无圆角无描边），与反代池卡片的等宽圆角芯片语言不一致，深浅主题下边界也不清晰。
+
+### 4.518.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_providers_section`：
+  - 模型列表：改为 `egui::Frame` 圆角 6、内边距 `(6,2)`、信息色淡底（深 0.15 / 浅 0.085）+ 细描边（深 0.32 / 浅 0.26），文字 10.6pt 等宽（浅色下向墨色混合 0.30 提升对比），项间距 `(5,5)` 自动换行；`+N` 余量标签同步 10.6pt。
+  - 登录方式徽章（`API Key` / `浏览器登录`）：改为同款圆角 6 芯片，语义色淡底（深 0.16 / 浅 0.10）+ 0.32 描边 + 10.5pt 加粗。
+
+### 4.518.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.518.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
