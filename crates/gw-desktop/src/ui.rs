@@ -3057,18 +3057,71 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     };
     let hov_stroke = if selected { Stroke::new(1.0, pt::a(col.accent, 0.85)) } else { Stroke::new(1.0, pt::a(col.accent, 0.45)) };
     let act_fill = if selected { col.accent_soft(if col.dark { 84 } else { 62 }) } else { pt::mix(col.surface, col.ink, if col.dark { 0.12 } else { 0.08 }) };
+    // v0.2.458：筛选芯片重做——选中态文字加粗，三态投影（选中强调色光环 / 悬停浮起 / 常态微投影），
+    // 顶部白色高光线与选中外细环，与按钮 / 导航选中态语言统一。
+    let slot = ui.painter().add(egui::Shape::Noop);
     let resp = btn_shell(
         ui,
         egui::vec2(10.0, 4.0),
         14,
         [(fill, stroke), (hov_fill, hov_stroke), (act_fill, hov_stroke)],
         |ui| {
-            ui.add(
-                egui::Button::new(RichText::new(text).size(12.0).color(fg))
-                    .corner_radius(CornerRadius::same(14)),
-            )
+            let mut rt = RichText::new(text).size(12.0).color(fg);
+            if selected {
+                rt = rt.strong();
+            }
+            ui.add(egui::Button::new(rt).corner_radius(CornerRadius::same(14)))
         },
     );
+    let r = resp.rect;
+    let sh = if selected {
+        egui::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: pt::a(col.accent, if col.dark { 0.32 } else { 0.22 }),
+        }
+    } else if resp.hovered() {
+        egui::Shadow {
+            offset: [0, 2],
+            blur: 6,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 50 } else { 16 }),
+        }
+    } else {
+        egui::Shadow {
+            offset: [0, 1],
+            blur: 3,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 36 } else { 10 }),
+        }
+    };
+    ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 14)));
+    {
+        let p = ui.painter();
+        p.hline(
+            egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0),
+            r.min.y + 1.0,
+            Stroke::new(
+                1.0,
+                Color32::from_white_alpha(if selected {
+                    if col.dark { 34 } else { 78 }
+                } else if col.dark {
+                    16
+                } else {
+                    52
+                }),
+            ),
+        );
+        if selected {
+            p.rect_stroke(
+                r.expand(1.5),
+                CornerRadius::same(15),
+                Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.28 } else { 0.18 })),
+                StrokeKind::Outside,
+            );
+        }
+    }
     resp.on_hover_text(if selected {
         format!("当前已选中：{}", text)
     } else {
@@ -4002,21 +4055,77 @@ impl NativeApp {
                                     .on_hover_text(g_path);
                             });
                         let g_accounts = jint(g, "accounts");
-                        ui.label(RichText::new(group_num(g_accounts)).size(12.2).color(col.ink).monospace())
-                            .on_hover_text(format!("站点内托管账号数：{} 个", group_num(g_accounts)));
+                        // v0.2.458：接入站点表格数值列收进语义 / 中性芯片，与账号运维 / 调用历史表格统一。
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(group_num(g_accounts)).size(10.8).color(if g_accounts > 0 { col.ink } else { col.muted }).monospace())
+                                    .on_hover_text(format!("站点内托管账号数：{} 个", group_num(g_accounts)));
+                            });
                         let g_alive = jint(g, "alive");
                         let g_cooled = jint(g, "cooled");
                         let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
-                        ui.label(RichText::new(format!("{}/{}", group_num(g_alive), group_num(g_cooled))).size(12.2).color(g_color).monospace())
-                            .on_hover_text(format!("存活 {} 个 · 冷却 {} 个", group_num(g_alive), group_num(g_cooled)));
+                        let av_is_muted = g_alive <= 0 && g_cooled <= 0;
+                        egui::Frame::new()
+                            .fill(pt::a(g_color, if av_is_muted { if col.dark { 0.07 } else { 0.045 } } else if col.dark { 0.13 } else { 0.08 }))
+                            .stroke(Stroke::new(
+                                1.0,
+                                pt::a(g_color, if av_is_muted { 0.62 } else if col.dark { 0.34 } else { 0.24 })),
+                            )
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}/{}", group_num(g_alive), group_num(g_cooled)))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(if av_is_muted { col.muted } else if col.dark { g_color } else { pt::mix(g_color, col.ink, 0.28) })
+                                        .monospace(),
+                                )
+                                .on_hover_text(format!("存活 {} 个 · 冷却 {} 个", group_num(g_alive), group_num(g_cooled)));
+                            });
                         let g_models = jint(g, "models");
-                        ui.label(RichText::new(group_num(g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }).monospace())
-                            .on_hover_text(format!("站点可用模型数：{} 个", group_num(g_models)));
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(group_num(g_models)).size(10.8).color(if g_models > 0 { pt::a(col.ink, 0.92) } else { col.muted }).monospace())
+                                    .on_hover_text(format!("站点可用模型数：{} 个", group_num(g_models)));
+                            });
                         let g_ok = jint(g, "ok");
                         let g_fail = jint(g, "fail");
-                        let g_sf_color = if g_fail == 0 && g_ok > 0 { col.ok() } else if g_ok == 0 && g_fail > 0 { col.bad() } else if g_ok > 0 && g_fail > 0 { col.ink } else { col.muted };
-                        ui.label(RichText::new(format!("{} / {}", group_num(g_ok), group_num(g_fail))).size(12.0).color(g_sf_color).monospace())
-                            .on_hover_text(format!("成功 {} 次 · 失败 {} 次", group_num(g_ok), group_num(g_fail)));
+                        let (g_sf_color, sf_muted) = if g_fail == 0 && g_ok > 0 {
+                            (col.ok(), false)
+                        } else if g_ok == 0 && g_fail > 0 {
+                            (col.bad(), false)
+                        } else if g_ok > 0 && g_fail > 0 {
+                            (col.warn(), false)
+                        } else {
+                            (col.muted, true)
+                        };
+                        egui::Frame::new()
+                            .fill(pt::a(g_sf_color, if sf_muted { if col.dark { 0.07 } else { 0.045 } } else if col.dark { 0.13 } else { 0.08 }))
+                            .stroke(Stroke::new(
+                                1.0,
+                                pt::a(g_sf_color, if sf_muted { 0.62 } else if col.dark { 0.34 } else { 0.24 })),
+                            )
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} / {}", group_num(g_ok), group_num(g_fail)))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(if sf_muted { col.muted } else if col.dark { g_sf_color } else { pt::mix(g_sf_color, col.ink, 0.28) })
+                                        .monospace(),
+                                )
+                                .on_hover_text(format!("成功 {} 次 · 失败 {} 次", group_num(g_ok), group_num(g_fail)));
+                            });
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {
