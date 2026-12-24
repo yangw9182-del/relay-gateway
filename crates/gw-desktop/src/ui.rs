@@ -2516,23 +2516,37 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
         rect.max.y - 0.5,
         Stroke::new(1.0, pt::a(col.border, 0.75)),
     );
+    // v0.2.445：分割线下方叠加强调色渐隐段（3 段递减透明度），页头收束更有指向性。
+    let seg = 64.0_f32;
+    for (k, al) in [(0.0_f32, 0.55_f32), (1.0, 0.30), (2.0, 0.12)] {
+        let x0 = rect.min.x + k * seg;
+        let x1 = x0 + seg;
+        if x0 < rect.max.x {
+            p.hline(
+                egui::Rangef::new(x0, x1.min(rect.max.x)),
+                rect.max.y - 0.5,
+                Stroke::new(1.6, pt::a(col.accent, al)),
+            );
+        }
+    }
     ui.add_space(12.0);
 }
 
 fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     // v0.2.423：卡片增加真实投影与更柔和的描边，拉开画布与内容的层次。
     let stroke = pt::mix(col.border, col.ink, if col.dark { 0.10 } else { 0.05 });
+    // v0.2.445：投影加深到 [0,4] blur 18，层次更立体。
     let shadow = egui::Shadow {
-        offset: [0, 3],
-        blur: 14,
+        offset: [0, 4],
+        blur: 18,
         spread: 0,
         color: if col.dark {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 70)
+            Color32::from_rgba_unmultiplied(0, 0, 0, 84)
         } else {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+            Color32::from_rgba_unmultiplied(15, 23, 42, 22)
         },
     };
-    egui::Frame::new()
+    let out = egui::Frame::new()
         .fill(col.surface)
         .stroke(Stroke::new(1.0, stroke))
         .corner_radius(CornerRadius::same(12))
@@ -2541,29 +2555,41 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        })
-        .inner
+        });
+    // v0.2.445：卡片顶部内缩 14px 叠加 1px 白色高光线，模拟光源从上方打在卡沿。
+    let cr = out.response.rect;
+    ui.painter().hline(
+        egui::Rangef::new(cr.min.x + 14.0, cr.max.x - 14.0),
+        cr.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 20 } else { 80 })),
+    );
+    out.inner
 }
 
 fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
     // v0.2.425：卡片标题层级升级 —— 强调色竖条加长并叠加柔和光晕，标题放大到 15pt 加粗，间距更从容。
-    ui.horizontal(|ui| {
+    // v0.2.445：刻度光晕升级为双层（外层 11×24 柔光 + 内层 7×20），悬停说明挂整行。
+    let tip = if sub.is_empty() { title.to_string() } else { format!("{} — {}", title, sub) };
+    let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 16.0), Sense::hover());
         ui.painter().rect_filled(
+            Rect::from_min_size(r.min - Vec2::new(3.5, 4.0), Vec2::new(11.0, 24.0)),
+            CornerRadius::same(6),
+            col.accent_soft(if col.dark { 16 } else { 12 }),
+        );
+        ui.painter().rect_filled(
             Rect::from_min_size(r.min - Vec2::new(1.5, 2.0), Vec2::new(7.0, 20.0)),
             CornerRadius::same(4),
-            col.accent_soft(22),
+            col.accent_soft(if col.dark { 30 } else { 22 }),
         );
         ui.painter().rect_filled(r, CornerRadius::same(2), col.accent);
-        let t_resp = ui.label(RichText::new(title).size(15.0).strong().color(col.ink));
+        ui.label(RichText::new(title).size(15.2).strong().color(col.ink));
         if !sub.is_empty() {
-            ui.label(RichText::new(sub).size(11.8).color(col.muted));
+            ui.label(RichText::new(sub).size(11.8).color(pt::a(col.muted, 0.95)));
         }
-        // v0.2.510：卡片标题悬停给出「标题 — 副标题」完整说明（无副标题时只显示标题）
-        let tip = if sub.is_empty() { title.to_string() } else { format!("{} — {}", title, sub) };
-        t_resp.on_hover_text(tip);
     });
+    row.response.on_hover_text(tip);
     ui.add_space(7.0);
 }
 
