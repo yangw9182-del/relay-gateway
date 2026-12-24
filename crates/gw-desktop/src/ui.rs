@@ -4070,11 +4070,13 @@ fn tbl_rows(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + S
     let dark = col.dark;
     let surf = col.surface;
     let ink = col.ink;
+    // v0.2.472：表头带改为强调色淡染（略强于旧中性灰），让表头与数据行形成清晰层次。
+    let head = pt::mix(surf, col.accent, if dark { 0.085 } else { 0.050 });
     move |row: usize, _style: &egui::Style| -> Option<Color32> {
         if row == 0 {
-            Some(pt::mix(surf, ink, if dark { 0.060 } else { 0.042 }))
+            Some(head)
         } else if row % 2 == 0 {
-            Some(pt::mix(surf, ink, if dark { 0.026 } else { 0.015 }))
+            Some(pt::mix(surf, ink, if dark { 0.024 } else { 0.014 }))
         } else {
             None
         }
@@ -4088,7 +4090,7 @@ fn tbl_rows_data(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32
     let ink = col.ink;
     move |row: usize, _style: &egui::Style| -> Option<Color32> {
         if row % 2 == 1 {
-            Some(pt::mix(surf, ink, if dark { 0.026 } else { 0.015 }))
+            Some(pt::mix(surf, ink, if dark { 0.024 } else { 0.014 }))
         } else {
             None
         }
@@ -4108,9 +4110,19 @@ fn row_end(ui: &mut Ui) {
 
 /// v0.2.358：统一表头单元格（略深于 muted，小号加粗，表头带底色由 `tbl_rows` 提供）。
 fn th(ui: &mut Ui, col: &Colors, h: &str) {
-    let c = pt::mix(col.muted, col.ink, if col.dark { 0.22 } else { 0.30 });
-    ui.label(RichText::new(h).size(11.4).strong().color(c))
-        .on_hover_text(format!("列名：{}（行悬停可看完整说明）", h));
+    // v0.2.472：表头单元格加左侧强调刻度条，与卡片标题/页头刻度体系统一。
+    let c = pt::mix(col.muted, col.ink, if col.dark { 0.30 } else { 0.38 });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+        ui.painter().rect_filled(
+            tr,
+            CornerRadius::same(1),
+            pt::a(col.accent, if col.dark { 0.66 } else { 0.54 }),
+        );
+        ui.label(RichText::new(h).size(11.4).strong().color(c))
+            .on_hover_text(format!("列名：{}（行悬停可看完整说明）", h));
+    });
 }
 
 // =====================================================================
