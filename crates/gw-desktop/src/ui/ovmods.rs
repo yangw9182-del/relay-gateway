@@ -395,6 +395,10 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     let today_in = jf(&ck, "today_in");
     let normal_tokens = jf(ckst, "normal_tokens").max(today_in);
     let site_ratio = if groups > 0.0 { (groups_alive / groups * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    // v0.2.427：各瓦片底部进度条比例（-1 表示不画进度条）。
+    let pool_ratio = if pool_total > 0.0 { (pool_alive / pool_total).clamp(0.0, 1.0) } else { -1.0 };
+    let ck_ratio = if sites > 0.0 { (ok_today / sites).clamp(0.0, 1.0) } else { -1.0 };
+    let ratios: [f64; 5] = [site_ratio / 100.0, -1.0, -1.0, pool_ratio, ck_ratio];
     let items: [(&str, Icon, Tone, f64, String, String, View); 5] = [
         ("活跃站点", Icon::Server, Tone::Green, groups_alive, format!("/ {}", fmt_compact(groups)), format!("启用 {} 站 · 存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio), View::Groups),
         ("托管账号", Icon::Users, Tone::Blue, accounts, String::new(), "跨全部分组池自动轮换".into(), View::Accounts),
@@ -425,44 +429,69 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let lift = if hov && app.motion.enabled && !app.motion.reduce_motion {
-            -1.5 * ui.ctx().animate_bool_with_time(id.with("hov"), true, 0.15)
+            -2.0 * ui.ctx().animate_bool_with_time(id.with("hov"), true, 0.15)
         } else {
             0.0
         };
         let draw = cr.translate(Vec2::new(0.0, lift));
+        let tone_c = if dark { tone.c500() } else { tone.c600() };
         let tex = &app.grads.tone[i % app.grads.tone.len()];
-        pt::paint_tex(p, tex, draw, 14, Stroke::new(1.0, if hov { pt::a(col.accent, 0.50) } else { pt::a(col.border, if dark { 0.95 } else { 0.9 }) }));
-        // 左侧细色条（语义色仅此一处点缀）
-        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.min.y + 13.0), Vec2::new(3.0, 10.0)), CornerRadius::same(1), tone.c500());
-        pt::tl(p, label, draw.min.x + 24.0, draw.min.y + 18.0, 11.5, true, col.muted);
-        // 图标胶囊：语义色淡底 + 同色细边（v0.2.363：给卡片一点色彩锚点，不染整张卡）
-        let ib = Rect::from_min_size(Pos2::new(draw.max.x - 42.0, draw.min.y + 10.0), Vec2::splat(28.0));
-        p.rect_filled(ib, CornerRadius::same(8), pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }));
-        p.rect_stroke(ib, CornerRadius::same(8), Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
-        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), *icon, if dark { tone.c500() } else { tone.c600() }, 1.5);
+        // v0.2.427：瓦片层次重做 —— 分层投影（悬停叠加语义色光晕）、16 圆角语义色描边、顶部玻璃高光。
+        if hov {
+            pt::shadow(p, draw, 16, [0, 6], 16, pt::a(tone.c500(), if dark { 0.26 } else { 0.18 }));
+            pt::shadow(p, draw, 16, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 22 }));
+        } else {
+            pt::shadow(p, draw, 16, [0, 2], 8, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
+        }
+        let edge = if hov { pt::a(tone.c500(), if dark { 0.62 } else { 0.50 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
+        pt::paint_tex(p, tex, draw, 16, Stroke::new(1.0, edge));
+        p.hline(egui::Rangef::new(draw.min.x + 15.0, draw.max.x - 15.0), draw.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 78 })));
+        // 左侧细色条 + 柔光晕
+        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 13.0, draw.min.y + 11.0), Vec2::new(7.0, 16.0)), CornerRadius::same(4), pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }));
+        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.min.y + 13.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), tone.c500());
+        pt::tl(p, label, draw.min.x + 27.0, draw.min.y + 19.0, 11.5, true, col.muted);
+        // 图标胶囊：语义色淡底 + 同色细边 + 柔光投影
+        let ib = Rect::from_min_size(Pos2::new(draw.max.x - 46.0, draw.min.y + 10.0), Vec2::splat(32.0));
+        pt::shadow(p, ib, 10, [0, 2], 5, pt::a(tone.c500(), if dark { 0.26 } else { if hov { 0.22 } else { 0.14 } }));
+        p.rect_filled(ib, CornerRadius::same(10), pt::a(tone.c500(), if dark { if hov { 0.22 } else { 0.16 } } else { if hov { 0.15 } else { 0.11 } }));
+        p.rect_stroke(ib, CornerRadius::same(10), Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.34 } else { 0.26 })), StrokeKind::Inside);
+        p.hline(egui::Rangef::new(ib.min.x + 7.0, ib.max.x - 7.0), ib.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 96 })));
+        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(16.0)), *icon, tone_c, 1.55);
         let v = if do_count {
             ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.6) as f64
         } else {
             *val
         };
         let vtxt = if *val >= 10000.0 || label == &"活跃站点" { fmt_compact(v) } else { group_num(v.round() as i64) };
-        let tone_c = col.ink;
-        let vy = draw.min.y + 49.0;
-        let vfont = pt::bold_font(if cw < 150.0 { 22.0 } else { 27.0 });
+        let vy = draw.min.y + 52.0;
+        let vfont = pt::bold_font(if cw < 150.0 { 23.0 } else { 30.0 });
         let vw = pt::tw(p, &vtxt, &vfont);
-        p.text(Pos2::new(draw.min.x + 15.0, vy), Align2::LEFT_CENTER, &vtxt, vfont, tone_c);
+        p.text(Pos2::new(draw.min.x + 15.0, vy), Align2::LEFT_CENTER, &vtxt, vfont, col.ink);
         if !total.is_empty() {
-            let tf = pt::ui_font(12.5);
+            let tf = pt::ui_font(13.0);
             let tw = pt::tw(p, total, &tf);
-            if 15.0 + vw + 6.0 + tw < cw - 6.0 {
-                p.text(Pos2::new(draw.min.x + 15.0 + vw + 6.0, vy + 4.0), Align2::LEFT_CENTER, total, tf, col.muted);
+            if 15.0 + vw + 6.0 + tw < cw - 8.0 {
+                p.text(Pos2::new(draw.min.x + 15.0 + vw + 6.0, vy + 6.0), Align2::LEFT_CENTER, total, tf, col.muted);
             }
         }
         let hf = pt::ui_font(11.0);
-        let hint_show = fit_text(p, hint, cw - 40.0, &hf);
-        p.text(Pos2::new(draw.min.x + 15.0, draw.max.y - 17.0), Align2::LEFT_CENTER, clean_inline(&hint_show), hf, col.muted);
+        let hint_show = fit_text(p, hint, cw - 42.0, &hf);
+        let hy = draw.max.y - 19.0;
+        p.text(Pos2::new(draw.min.x + 15.0, hy), Align2::LEFT_CENTER, clean_inline(&hint_show), hf, col.muted);
+        // 底部进度条：有比例数据的瓦片绘制语义色进度轨道
+        let ratio = ratios[i] as f32;
+        if ratio >= 0.0 && cw >= 120.0 {
+            let trk = Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.max.y - 10.0), Vec2::new(draw.width() - 30.0, 4.0));
+            p.rect_filled(trk, CornerRadius::same(2), pt::a(tone.c500(), if dark { 0.18 } else { 0.13 }));
+            let fw = (trk.width() * ratio).max(4.0).min(trk.width());
+            let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
+            p.rect_filled(fill, CornerRadius::same(2), if dark { tone.c500() } else { tone.c600() });
+            p.circle_filled(Pos2::new(fill.max.x - 2.0, fill.center().y), 2.0, Color32::from_white_alpha(if dark { 200 } else { 140 }));
+        }
         if hov {
-            p.text(Pos2::new(draw.max.x - 14.0, draw.max.y - 17.0), Align2::RIGHT_CENTER, "→", pt::ui_font(12.0), if dark { tone.c500() } else { tone.c600() });
+            let ab = Rect::from_min_size(Pos2::new(draw.max.x - 32.0, draw.max.y - 28.0), Vec2::splat(18.0));
+            p.rect_filled(ab, CornerRadius::same(6), pt::a(tone.c500(), if dark { 0.20 } else { 0.13 }));
+            p.text(ab.center(), Align2::CENTER_CENTER, "→", pt::bold_font(11.5), tone_c);
         }
         if resp.clicked() {
             out.go_view = Some(*dest);
