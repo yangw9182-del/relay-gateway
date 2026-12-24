@@ -3850,7 +3850,9 @@ impl NativeApp {
                     ui.label(RichText::new(format!("导入 {pname} 凭证")).size(13.5).strong().color(col.ink));
                     pill(ui, col, "手动 Token", col.info());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn_ghost(ui, col, "取消").clicked() {
+                        let b_cancel = btn_ghost(ui, col, "取消")
+                            .on_hover_text("关闭手动 Token 导入表单（已填写内容将被丢弃）");
+                        if b_cancel.clicked() {
                             cancel = true;
                         }
                     });
@@ -3968,7 +3970,9 @@ impl NativeApp {
                         pill(ui, col, "未启用（零开销）", col.muted);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
+                        let b_toggle = btn_small(ui, col, if on { "停用" } else { "启用" })
+                            .on_hover_text(if on { "停用该提供商的登录反代池：释放全部反代会话" } else { "启用该提供商的登录反代池" });
+                        if b_toggle.clicked() {
                             ops.push((
                                 format!("/api/subs/{}/toggle", enc(&id)),
                                 Some(json!({"enabled": !on})),
@@ -4016,20 +4020,34 @@ impl NativeApp {
                     ui.allocate_ui_with_layout(Vec2::new(72.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new("登录与凭证").size(11.6).strong().color(col.muted));
                     });
-                    if mloc && btn_small(ui, col, "一键本机导入").clicked() {
-                        ops.push((
-                            format!("/api/subs/{}/import-local", enc(&id)),
-                            Some(json!({})),
-                            String::new(),
-                        ));
+                    if mloc {
+                        let b_loc = btn_small(ui, col, "一键本机导入")
+                            .on_hover_text("本机导入：扫描本机已登录的凭证并导入为该提供商账号");
+                        if b_loc.clicked() {
+                            ops.push((
+                                format!("/api/subs/{}/import-local", enc(&id)),
+                                Some(json!({})),
+                                String::new(),
+                            ));
+                        }
                     }
-                    if mob && btn_small(ui, col, "浏览器 OAuth 登录").clicked() {
-                        logins.push((id.clone(), "browser".to_string()));
+                    if mob {
+                        let b_oauth = btn_small(ui, col, "浏览器 OAuth 登录")
+                            .on_hover_text("在系统浏览器中打开授权页完成 OAuth 登录");
+                        if b_oauth.clicked() {
+                            logins.push((id.clone(), "browser".to_string()));
+                        }
                     }
-                    if mdev && btn_small(ui, col, "Device Code 授权").clicked() {
-                        logins.push((id.clone(), "device".to_string()));
+                    if mdev {
+                        let b_dev = btn_small(ui, col, "Device Code 授权")
+                            .on_hover_text("设备码授权：在浏览器中输入一次性授权码完成登录");
+                        if b_dev.clicked() {
+                            logins.push((id.clone(), "device".to_string()));
+                        }
                     }
-                    if btn_small(ui, col, "手动导入 Token").clicked() {
+                    let b_manual = btn_small(ui, col, "手动导入 Token")
+                        .on_hover_text("手动粘贴 access_token / refresh_token 导入账号");
+                    if b_manual.clicked() {
                         token_sel = Some((id.clone(), name.clone()));
                     }
                     let can_checkin = matches!(
@@ -4037,7 +4055,9 @@ impl NativeApp {
                         "workbuddy" | "workbuddy_intl" | "trae" | "qoder" | "codearts" | "doubao"
                     );
                     if can_checkin && jint(p, "account_count") > 0 {
-                        if btn_small(ui, col, "签到 & 领活动").clicked() {
+                        let b_ck = btn_small(ui, col, "签到 & 领活动")
+                            .on_hover_text("签到并领取该提供商的每日活动奖励");
+                        if b_ck.clicked() {
                             ops.push((
                                 format!("/api/subs/{}/checkin", enc(&id)),
                                 Some(json!({})),
@@ -4084,10 +4104,12 @@ impl NativeApp {
                                 pill(ui, col, "静态 Token", col.info());
                             }
                             if jint(a, "ok_count") > 0 {
-                                ui.label(RichText::new(format!("成功 {}", group_num(jint(a, "ok_count")))).size(11.0).color(col.ok()).monospace());
+                                ui.label(RichText::new(format!("成功 {}", group_num(jint(a, "ok_count")))).size(11.0).color(col.ok()).monospace())
+                                    .on_hover_text(format!("该账号成功调用 {} 次", group_num(jint(a, "ok_count"))));
                             }
                             if jint(a, "fail_count") > 0 {
-                                ui.label(RichText::new(format!("失败 {}", group_num(jint(a, "fail_count")))).size(11.0).color(col.bad()).monospace());
+                                ui.label(RichText::new(format!("失败 {}", group_num(jint(a, "fail_count")))).size(11.0).color(col.bad()).monospace())
+                                    .on_hover_text(format!("该账号失败调用 {} 次", group_num(jint(a, "fail_count"))));
                             }
                             let exp = jint(a, "expires_at") as u64;
                             if exp > 1000 {
@@ -4100,32 +4122,43 @@ impl NativeApp {
                                 } else {
                                     format!("剩余 {}m", rem / 60)
                                 };
-                                ui.label(RichText::new(txt).size(10.8).color(if rem == 0 { col.bad() } else { col.muted }).monospace());
+                                ui.label(RichText::new(txt).size(10.8).color(if rem == 0 { col.bad() } else { col.muted }).monospace())
+                                    .on_hover_text(if rem == 0 { "访问令牌已过期：请刷新令牌或重新登录".to_string() } else { format!("访问令牌剩余有效时间：{} 小时 {} 分钟", rem / 3600, (rem % 3600) / 60) });
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if armed {
-                                    if btn_danger(ui, col, "确认删除").clicked() {
+                                    let b_del2 = btn_danger(ui, col, "确认删除")
+                                        .on_hover_text("确认删除该账号：此操作不可恢复");
+                                    if b_del2.clicked() {
                                         dels.push((
                                             format!("/api/subs/{}/accounts/{}", enc(&id), enc(&aid)),
                                             "账号已删除".into(),
                                         ));
                                         self.sub_confirm = None;
                                     }
-                                    if btn_ghost(ui, col, "取消").clicked() {
+                                    let b_no = btn_ghost(ui, col, "取消")
+                                        .on_hover_text("取消删除：保留该账号");
+                                    if b_no.clicked() {
                                         self.sub_confirm = None;
                                     }
                                 } else {
-                                    if btn_danger(ui, col, "删除").clicked() {
+                                    let b_del = btn_danger(ui, col, "删除")
+                                        .on_hover_text("删除该账号：需再次点击确认");
+                                    if b_del.clicked() {
                                         self.sub_confirm = Some((id.clone(), aid.clone()));
                                     }
-                                    if btn_small(ui, col, if a_on { "停用" } else { "启用" }).clicked() {
+                                    let b_aon = btn_small(ui, col, if a_on { "停用" } else { "启用" })
+                                        .on_hover_text(if a_on { "停用该账号：暂停该账号参与反代调度" } else { "启用该账号：恢复参与反代调度" });
+                                    if b_aon.clicked() {
                                         ops.push((
                                             format!("/api/subs/{}/accounts/{}", enc(&id), enc(&aid)),
                                             Some(json!({"enabled": !a_on})),
                                             if a_on { "账号已停用".into() } else { "账号已启用".into() },
                                         ));
                                     }
-                                    if btn_small(ui, col, "刷新").clicked() {
+                                    let b_ref = btn_small(ui, col, "刷新")
+                                        .on_hover_text("立即刷新该账号的访问令牌（使用 refresh_token）");
+                                    if b_ref.clicked() {
                                         ops.push((
                                             format!("/api/subs/{}/accounts/{}/refresh", enc(&id), enc(&aid)),
                                             Some(json!({})),
@@ -4720,9 +4753,9 @@ impl NativeApp {
             kpi(&mut cols[0], col, "代理总数", &group_num(jint(&stats, "total")), "全部来源", col.ink);
             kpi(&mut cols[1], col, "存活", &group_num(jint(&stats, "alive")), "最近验证通过", col.ok());
             kpi(&mut cols[2], col, "国内出口", &group_num(jint(&stats, "cn")), "CN", col.accent);
-            kpi(&mut cols[3], col, "海外出口", &group_num(jint(&stats, "foreign")), &format!("未知地区 {}", jint(&stats, "unknown_region")), col.info());
+            kpi(&mut cols[3], col, "海外出口", &group_num(jint(&stats, "foreign")), &format!("未知地区 {}", group_num(jint(&stats, "unknown_region"))), col.info());
             let schemes = data.get("schemes").cloned().unwrap_or(Value::Null);
-            kpi(&mut cols[4], col, "协议分布", &format!("{} / {}", jint(&schemes, "http"), jint(&schemes, "socks")), "HTTP / SOCKS", col.muted);
+            kpi(&mut cols[4], col, "协议分布", &format!("{} / {}", group_num(jint(&schemes, "http")), group_num(jint(&schemes, "socks"))), "HTTP / SOCKS", col.muted);
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -4737,13 +4770,16 @@ impl NativeApp {
                 }
             }
             ui.add_space(12.0);
-            if btn_small(ui, col, "刷新代理池").clicked() {
+            let b_refresh = btn_small(ui, col, "刷新代理池").on_hover_text("刷新代理池：重新拉取并注册代理出口（不验证存活）");
+            if b_refresh.clicked() {
                 ops.push(("/api/proxy/refresh".into(), Some(json!({"verify": false, "limit": 0})), "已触发代理池刷新".into()));
             }
-            if btn_small(ui, col, "验证存活").clicked() {
+            let b_verify = btn_small(ui, col, "验证存活").on_hover_text("验证存活：对出口池节点发起存活与延迟校验");
+            if b_verify.clicked() {
                 ops.push(("/api/proxy/refresh".into(), Some(json!({"verify": true, "limit": 0})), "已触发存活验证".into()));
             }
-            if btn_small(ui, col, "全部换新出口").clicked() {
+            let b_rebind = btn_small(ui, col, "全部换新出口").on_hover_text("全部换新出口：为所有托管账号重新绑定出口（POST /api/proxy/rebind）");
+            if b_rebind.clicked() {
                 ops.push(("/api/proxy/rebind".into(), Some(json!({"account": null})), "已触发全部换新出口".into()));
             }
         });
@@ -4775,8 +4811,8 @@ impl NativeApp {
                 }
             });
             card(&mut cols[1], col, |ui| {
-                card_title(ui, col, "出口样本", "最近 60 条");
                 let samples = jarr(&data, "samples");
+                card_title(ui, col, "出口样本", &format!("最近 {} 条", group_num(samples.len().min(60) as i64)));
                 if samples.is_empty() {
                     empty_hint(ui, col, false, "暂无样本");
                 } else {
@@ -4788,11 +4824,16 @@ impl NativeApp {
                         for s in samples.iter().take(30) {
                             let url = jstr(s, "url");
                             ui.label(RichText::new(trunc(&url, 36)).size(11.5).color(col.ink).monospace()).on_hover_text(url);
-                            ui.label(RichText::new(jstr(s, "region")).size(11.4).color(col.muted).monospace());
-                            ui.label(RichText::new(jstr(s, "country")).size(11.4).color(col.muted).monospace());
+                            let s_region = jstr(s, "region");
+                            ui.label(RichText::new(s_region).size(11.4).color(col.muted).monospace())
+                                .on_hover_text(if s_region.is_empty() { "未知地区".to_string() } else { format!("出口所属地区：{}", s_region) });
+                            let s_country = jstr(s, "country");
+                            ui.label(RichText::new(s_country).size(11.4).color(col.muted).monospace())
+                                .on_hover_text(if s_country.is_empty() { "未知国家 / 地区".to_string() } else { format!("出口所属国家 / 地区：{}", s_country) });
                             let lat = jint(s, "latency_ms");
                             let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.ink } else { col.warn() };
-                            ui.label(RichText::new(format!("{} ms", group_num(lat))).size(11.6).color(lat_col).monospace());
+                            ui.label(RichText::new(format!("{} ms", group_num(lat))).size(11.6).color(lat_col).monospace())
+                                .on_hover_text(if jint(s, "ok") <= 0 { format!("最近一次验证失败 · 记录延迟 {} ms", group_num(lat)) } else { format!("最近一次验证延迟：{} ms", group_num(lat)) });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
@@ -4800,9 +4841,11 @@ impl NativeApp {
                                 ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 3.0, pt::a(dot, 0.22));
                                 ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 1.6, dot);
                                 if jint(s, "ok") > 0 {
-                                    ui.label(RichText::new("可用").size(11.5).strong().color(col.ok()));
+                                    ui.label(RichText::new("可用").size(11.5).strong().color(col.ok()))
+                                        .on_hover_text("最近一次存活校验通过，可用于新绑定");
                                 } else {
-                                    ui.label(RichText::new("异常").size(11.5).strong().color(col.bad()));
+                                    ui.label(RichText::new("异常").size(11.5).strong().color(col.bad()))
+                                        .on_hover_text("最近一次存活校验未通过，建议换新出口或重新验证");
                                 }
                             });
                             row_end(ui);

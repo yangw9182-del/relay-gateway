@@ -62066,6 +62066,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen45.png`（`shot.py 17076 screen45.png`，1891×1010），窗口已收回托盘。
 - 本版内容：签到中心站点表数值列打磨 —— 账号 / 余额 / 最近运行等宽、今日入账正负零三态着色、估算 Token 等宽与零值弱化。
 
+## 4.501 v0.2.398：设置页子密钥表数值列打磨（视觉重做第三十五批）
+
+### 4.501.1 背景
+
+- 设置页「子密钥（API Keys）」表格中「今日/总请求」与「限额」两列为普通比例字体、单一墨色/弱化色：请求量上千位时不带千分位，零请求与有请求无法一眼区分，与全站数值列（等宽、语义分色）的语言不统一。
+
+### 4.501.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_settings` `tbl_keys` 行：
+  - 「今日/总请求」：改为等宽数字并加千分位（`used_today / total_reqs`）；`total_reqs > 0` 用墨色，否则用弱化色。
+  - 「限额」：有日限额时等宽墨色并加千分位，未设限额仍为弱化色等宽「不限」。
+  - 名称、密钥掩码、状态胶囊与操作按钮保持不变。
+
+### 4.501.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.501.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
