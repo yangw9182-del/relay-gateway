@@ -29,59 +29,100 @@ fn toggle_row(ui: &mut Ui, col: &Colors, w: f32, label: &str, sub: &str, on: boo
     } else {
         resp.on_hover_text(format!("点击切换「{}」· {}", label, sub))
     };
-    let p = ui.painter();
     let hov = resp.hovered();
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(rect, CornerRadius::same(10), col.soft(60));
-        p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.22 } else { 0.16 })), StrokeKind::Inside);
+    }
+    let p = ui.painter();
+    // v0.2.464：开关行悬停淡染面板 + 强调色刻度；轨道开启加光晕；滑块加投影与细环。
+    if hov {
+        let hr = rect.expand2(Vec2::new(0.0, 1.0));
+        pt::shadow(p, hr, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }));
+        p.rect_filled(hr, CornerRadius::same(10), pt::mix(col.surface, col.accent, if col.dark { 0.07 } else { 0.045 }));
+        p.rect_stroke(hr, CornerRadius::same(10), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.28 } else { 0.20 })), StrokeKind::Inside);
+        p.hline(egui::Rangef::new(hr.min.x + 10.0, hr.max.x - 10.0), hr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 64 })));
+        p.rect_filled(Rect::from_min_size(Pos2::new(hr.min.x + 3.0, hr.center().y - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), pt::a(col.accent, 0.86));
     }
     let cy = rect.min.y + 15.0;
-    pt::tl(p, label, rect.min.x + 4.0, cy, 12.5, true, col.ink);
+    let lx = rect.min.x + if hov { 12.0 } else { 4.0 };
+    pt::tl(p, label, lx, cy, 12.5, true, if hov { pt::mix(col.ink, col.accent, 0.22) } else { col.ink });
     if !sub.is_empty() {
-        pt::tl(p, sub, rect.min.x + 4.0, rect.min.y + 29.0, 10.5, false, col.muted);
+        pt::tl(p, sub, lx, rect.min.y + 29.0, 10.5, false, pt::a(col.muted, if hov { 1.0 } else { 0.92 }));
     }
     let sw = Rect::from_min_size(Pos2::new(rect.max.x - 38.0, cy - 9.0), Vec2::new(34.0, 18.0));
     let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.14).clamp(0.0, 1.0);
-    let bg = pt::mix(pt::a(col.muted, 0.32), Tone::Green.c500(), t);
+    let on_col = Tone::Green.c500();
+    let bg = pt::mix(pt::a(col.muted, 0.32), on_col, t);
     pt::shadow(p, sw, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 46 } else { 16 }));
+    if t > 0.04 {
+        pt::shadow(p, sw, 9, [0, 2], 8, pt::a(on_col, 0.26 * t));
+    }
     p.rect_filled(sw, CornerRadius::same(9), bg);
     p.hline(egui::Rangef::new(sw.min.x + 5.0, sw.max.x - 5.0), sw.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 24 } else { 56 })));
+    p.rect_stroke(sw, CornerRadius::same(9), Stroke::new(1.0, pt::a(on_col, 0.30 * t)), StrokeKind::Inside);
     let kx = sw.min.x + 9.0 + (sw.max.x - sw.min.x - 18.0) * t;
-    p.circle_filled(Pos2::new(kx, sw.center().y), 7.0, Color32::WHITE);
-    if t > 0.05 {
-        p.circle_stroke(Pos2::new(kx, sw.center().y), 7.0, Stroke::new(0.8, pt::a(Tone::Green.c600(), 0.35 * t)));
+    let kc = Pos2::new(kx, sw.center().y);
+    if t > 0.04 {
+        p.circle_filled(kc, 9.6, pt::a(on_col, 0.16 * t));
     }
+    pt::shadow(p, Rect::from_center_size(kc, Vec2::splat(14.0)), 7, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 104 } else { 56 }));
+    p.circle_filled(kc, 7.0, Color32::WHITE);
+    p.circle_stroke(kc, 7.0, Stroke::new(1.0, pt::a(on_col, 0.32 * t)));
     resp.clicked()
 }
 
 fn chip(ui: &mut Ui, col: &Colors, label: &str, desc: &str, cost: u8, on: bool, dim: bool) -> bool {
     let f = pt::bold_font(11.0);
     let p = ui.painter().clone();
-    let dots = "●".repeat(cost as usize) + &"○".repeat((3 - cost) as usize);
+    let pip_w = 18.0;
     let tw = pt::tw(&p, label, &f);
-    let dw = pt::tw(&p, &dots, &pt::ui_font(8.0));
-    let w = 12.0 + tw + 6.0 + dw + 8.0;
+    let w = 12.0 + tw + 6.0 + pip_w + 8.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
     let tip = if desc.is_empty() {
-        format!("{} · 开销 {} / 3（● 越多越耗性能）", label, cost)
+        format!("{} · 开销 {} / 3（圆点越多越耗性能）", label, cost)
     } else {
-        format!("{} — {}\n开销 {} / 3（● 越多越耗性能）", label, desc, cost)
+        format!("{} — {}\n开销 {} / 3（圆点越多越耗性能）", label, desc, cost)
     };
     let resp = resp.on_hover_text(tip);
     let hov = resp.hovered();
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let bg = if on { col.accent_soft(if col.dark { 52 } else { 34 }) } else if hov { col.hover() } else { pt::a(col.muted, if col.dark { 0.10 } else { 0.06 }) };
-    let bd = if on { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.9) };
+    let bg = if on {
+        pt::mix(col.surface, col.accent, if col.dark { 0.22 } else { 0.12 })
+    } else if hov {
+        pt::mix(col.surface, col.accent, if col.dark { 0.11 } else { 0.065 })
+    } else {
+        pt::a(col.muted, if col.dark { 0.10 } else { 0.06 })
+    };
+    let bd = if on {
+        pt::a(col.accent, 0.56)
+    } else if hov {
+        pt::a(col.accent, 0.30)
+    } else {
+        pt::a(col.border, 0.90)
+    };
     let p = ui.painter();
+    // v0.2.464：动效胶囊重做 —— 选中强调色投影 + 顶部高光 + 左侧刻度，开销改为三枚圆点指示。
     if on {
-        pt::shadow(p, rect, 9, [0, 1], 4, pt::a(col.accent, if col.dark { 0.34 } else { 0.20 }));
+        pt::shadow(p, rect, 9, [0, 2], 8, pt::a(col.accent, if col.dark { 0.30 } else { 0.18 }));
     }
+    pt::shadow(p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 44 } else { 14 }));
     pt::boxed(p, rect, 9, bg, Stroke::new(1.0, bd));
+    if on || hov {
+        p.hline(
+            egui::Rangef::new(rect.min.x + 6.0, rect.max.x - 6.0),
+            rect.min.y + 1.0,
+            Stroke::new(
+                1.0,
+                Color32::from_white_alpha(if on {
+                    if col.dark { 26 } else { 72 }
+                } else if col.dark { 14 } else { 50 }),
+            ),
+        );
+    }
     if on {
-        p.hline(egui::Rangef::new(rect.min.x + 6.0, rect.max.x - 6.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 22 } else { 60 })));
+        p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 3.0, rect.center().y - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
     }
     let fg = if dim {
         pt::a(col.muted, 0.5)
@@ -93,7 +134,15 @@ fn chip(ui: &mut Ui, col: &Colors, label: &str, desc: &str, cost: u8, on: bool, 
         col.muted
     };
     pt::tl(p, label, rect.min.x + 12.0, rect.center().y, 11.0, true, fg);
-    p.text(Pos2::new(rect.min.x + 12.0 + tw + 6.0, rect.center().y - 4.0), Align2::LEFT_CENTER, &dots, pt::ui_font(8.0), pt::a(fg, 0.75));
+    let px = rect.min.x + 12.0 + tw + 6.0 + 2.2;
+    for i in 0..3u8 {
+        let c = Pos2::new(px + i as f32 * 5.6, rect.center().y + 0.4);
+        if i < cost {
+            p.circle_filled(c, 2.2, pt::a(fg, if dim { 0.55 } else { 0.90 }));
+        } else {
+            p.circle_stroke(c, 1.9, Stroke::new(1.0, pt::a(fg, if dim { 0.28 } else { 0.42 })));
+        }
+    }
     resp.clicked()
 }
 
@@ -158,17 +207,28 @@ fn fx_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, a
                     ch = true;
                 }
                 ui.add_space(6.0);
-                let (dr, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-                ui.painter().hline(dr.x_range(), dr.center().y, Stroke::new(1.0, pt::a(col.border, 0.8)));
-                ui.add_space(6.0);
-                let (tr, tr_resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                let (dr, _) = ui.allocate_exact_size(Vec2::new(w, 3.0), Sense::hover());
+                ui.painter().hline(dr.x_range(), dr.min.y, Stroke::new(1.0, pt::a(col.border, 0.70)));
+                ui.painter().hline(dr.x_range(), dr.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 60 })));
+                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(dr.min.x, dr.min.y - 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
+                ui.add_space(5.0);
+                let (tr, tr_resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
                 let _ = tr_resp.on_hover_text(format!(
                     "已开启 {} / {} 项默认动效：之后新添加的模块积木默认继承这些开关",
                     group_num(app.motion.defaults.len() as i64),
                     group_num(dash::FX.len() as i64)
                 ));
-                pt::tl(ui.painter(), "默认动效（新积木默认继承）", tr.min.x, tr.center().y, 11.5, true, col.ink);
-                pt::tr(ui.painter(), &format!("{} / {} 开启", group_num(app.motion.defaults.len() as i64), group_num(dash::FX.len() as i64)), tr.max.x, tr.center().y, 10.5, false, col.muted);
+                let tp = ui.painter();
+                tp.rect_filled(Rect::from_min_size(Pos2::new(tr.min.x, tr.center().y - 8.0), Vec2::new(7.0, 16.0)), CornerRadius::same(4), col.accent_soft(if col.dark { 40 } else { 26 }));
+                tp.rect_filled(Rect::from_min_size(Pos2::new(tr.min.x + 2.0, tr.center().y - 6.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), pt::a(col.accent, 0.86));
+                pt::tl(tp, "默认动效（新积木默认继承）", tr.min.x + 13.0, tr.center().y, 11.5, true, col.ink);
+                let cnt = format!("{} / {} 开启", group_num(app.motion.defaults.len() as i64), group_num(dash::FX.len() as i64));
+                let cf = pt::bold_font(10.2);
+                let cw = pt::tw(tp, &cnt, &cf) + 16.0;
+                let cbr = Rect::from_min_size(Pos2::new(tr.max.x - cw, tr.center().y - 9.0), Vec2::new(cw, 18.0));
+                tp.rect_filled(cbr, CornerRadius::same(6), pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }));
+                tp.rect_stroke(cbr, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.border, 0.86)), StrokeKind::Inside);
+                tp.text(Pos2::new(cbr.center().x, cbr.center().y), Align2::CENTER_CENTER, &cnt, cf, pt::a(col.muted, 0.96));
                 let _ = (tr, dr);
                 // 16 枚动效胶囊，自动换行
                 ui.horizontal_wrapped(|ui| {
@@ -203,7 +263,13 @@ fn fx_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, a
                 } else {
                     "微交互 150ms · 入场 250–400ms · 仅 transform / opacity"
                 };
-                pt::tl(ui.painter(), note, sr.min.x, sr.center().y, 10.5, false, col.muted);
+                let np = ui.painter();
+                let nrect = Rect::from_min_size(Pos2::new(sr.min.x, sr.center().y - 14.0), Vec2::new(w, 28.0));
+                np.rect_filled(nrect, CornerRadius::same(9), pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.024 }));
+                np.rect_stroke(nrect, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.border, 0.82)), StrokeKind::Inside);
+                np.hline(egui::Rangef::new(nrect.min.x + 10.0, nrect.max.x - 10.0), nrect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })));
+                np.rect_filled(Rect::from_min_size(Pos2::new(nrect.min.x + 9.0, nrect.center().y - 6.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), pt::a(col.accent, if !app.motion.enabled || app.motion.reduce_motion { 0.50 } else { 0.86 }));
+                pt::tl(np, note, nrect.min.x + 18.0, nrect.center().y, 10.5, false, pt::mix(col.muted, col.ink, 0.18));
                 if ch {
                     app.save_prefs();
                 }
@@ -285,9 +351,11 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     }
                 });
                 ui.add_space(4.0);
-                let (dr, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-                ui.painter().hline(dr.x_range(), dr.center().y, Stroke::new(1.0, pt::a(col.border, 0.8)));
-                ui.add_space(2.0);
+                let (dr, _) = ui.allocate_exact_size(Vec2::new(w, 3.0), Sense::hover());
+                ui.painter().hline(dr.x_range(), dr.min.y, Stroke::new(1.0, pt::a(col.border, 0.70)));
+                ui.painter().hline(dr.x_range(), dr.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 60 })));
+                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(dr.min.x, dr.min.y - 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
+                ui.add_space(1.0);
                 // 模板列表
                 for t in dash::TEMPLATES.iter() {
                     let on = app.dash.has(t.id);
@@ -295,8 +363,13 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     let resp = resp.on_hover_text(format!("{} — {}\n点击{}该模块", t.title, t.desc, if on { "隐藏" } else { "显示" }));
                     let hov = resp.hovered();
                     if hov {
-                        ui.painter().rect_filled(rect, CornerRadius::same(10), col.soft(60));
-                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.22 } else { 0.16 })), StrokeKind::Inside);
+                        let rp0 = ui.painter();
+                        pt::shadow(rp0, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 10 }));
+                        rp0.rect_filled(rect, CornerRadius::same(10), pt::mix(col.surface, col.accent, if col.dark { 0.08 } else { 0.05 }));
+                        rp0.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
+                        rp0.hline(egui::Rangef::new(rect.min.x + 10.0, rect.max.x - 10.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 64 })));
+                    } else if on {
+                        ui.painter().rect_filled(rect, CornerRadius::same(10), pt::a(col.accent, if col.dark { 0.045 } else { 0.03 }));
                     }
                     let cb = Rect::from_center_size(Pos2::new(rect.min.x + 14.0, rect.center().y), Vec2::splat(15.0));
                     let cr = ui.interact(cb, egui::Id::new(("rg_mod_cb", t.id)), Sense::click()).on_hover_text(if on { "取消勾选：隐藏该模块" } else { "勾选：显示该模块" });
@@ -305,9 +378,19 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     }
                     let bg = if on { col.accent } else { Color32::TRANSPARENT };
                     if on {
-                        pt::shadow(ui.painter(), cb, 6, [0, 1], 4, pt::a(col.accent, if col.dark { 0.40 } else { 0.26 }));
+                        pt::shadow(ui.painter(), cb, 6, [0, 2], 6, pt::a(col.accent, if col.dark { 0.38 } else { 0.24 }));
                     }
-                    pt::boxed(ui.painter(), cb, 6, bg, Stroke::new(1.2, if on { col.accent } else { pt::a(col.muted, 0.7) }));
+                    let cbd = if on {
+                        pt::a(col.accent, 1.0)
+                    } else if cr.hovered() || hov {
+                        pt::a(col.accent, 0.60)
+                    } else {
+                        pt::a(col.muted, 0.62)
+                    };
+                    pt::boxed(ui.painter(), cb, 6, bg, Stroke::new(1.2, cbd));
+                    if on {
+                        ui.painter().hline(egui::Rangef::new(cb.min.x + 3.0, cb.max.x - 3.0), cb.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 40 } else { 90 })));
+                    }
                     if on {
                         ui.painter().line_segment([Pos2::new(cb.min.x + 3.5, cb.center().y), Pos2::new(cb.min.x + 6.5, cb.center().y + 3.0)], Stroke::new(1.8, Color32::WHITE));
                         ui.painter().line_segment([Pos2::new(cb.min.x + 6.5, cb.center().y + 3.0), Pos2::new(cb.max.x - 3.0, cb.min.y + 4.0)], Stroke::new(1.8, Color32::WHITE));
@@ -324,8 +407,9 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     let pr = ui.interact(plus, egui::Id::new(("rg_mod_add", t.id)), Sense::click()).on_hover_text(format!("添加一个「{}」的副本实例", t.title));
                     if pr.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(plus, CornerRadius::same(7), col.soft(80));
-                        ui.painter().rect_stroke(plus, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.24 } else { 0.18 })), StrokeKind::Inside);
+                        pt::shadow(ui.painter(), plus, 7, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 36 } else { 12 }));
+                        ui.painter().rect_filled(plus, CornerRadius::same(7), pt::mix(col.surface, col.accent, if col.dark { 0.14 } else { 0.09 }));
+                        ui.painter().rect_stroke(plus, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.40 } else { 0.28 })), StrokeKind::Inside);
                     }
                     let rp = ui.painter();
                     let c = plus.center();
@@ -344,9 +428,11 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     }
                 }
                 ui.add_space(4.0);
-                let (dr2, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-                ui.painter().hline(dr2.x_range(), dr2.center().y, Stroke::new(1.0, pt::a(col.border, 0.8)));
-                ui.add_space(4.0);
+                let (dr2, _) = ui.allocate_exact_size(Vec2::new(w, 3.0), Sense::hover());
+                ui.painter().hline(dr2.x_range(), dr2.min.y, Stroke::new(1.0, pt::a(col.border, 0.70)));
+                ui.painter().hline(dr2.x_range(), dr2.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 60 })));
+                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(dr2.min.x, dr2.min.y - 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
+                ui.add_space(3.0);
                 // 底部操作
                 let bw = (w - 10.0) / 2.0;
                 let mut acts: Vec<(&str, Rect, egui::Id)> = Vec::new();
@@ -514,8 +600,10 @@ fn menu(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, ancho
                     } else {
                         "圆点越多表示该动效开销越大（● 轻量 / ●● 中等 / ●●● 重动效）；省电模式下自动停用 ●●●"
                     };
-                    ui.painter().circle_filled(Pos2::new(sr.min.x + 3.0, sr.center().y + 4.0), 2.0, pt::a(col.accent, if disabled { 0.35 } else { 0.70 }));
-                    pt::tl(ui.painter(), note, sr.min.x + 11.0, sr.center().y + 4.0, 10.0, false, col.muted);
+                    let ncx = Pos2::new(sr.min.x + 4.0, sr.center().y + 4.0);
+                    ui.painter().circle_filled(ncx, 4.4, pt::a(col.accent, if disabled { 0.12 } else { 0.20 }));
+                    ui.painter().circle_filled(ncx, 2.2, pt::a(col.accent, if disabled { 0.45 } else { 0.86 }));
+                    pt::tl(ui.painter(), note, sr.min.x + 13.0, sr.center().y + 4.0, 10.0, false, pt::mix(col.muted, col.ink, 0.12));
                     let _ = sr_resp.on_hover_text(note_tip);
                 }
             });
