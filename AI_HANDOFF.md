@@ -63732,6 +63732,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.554 v0.2.451：生态与账本计数千分位 — 价格表条数与 HTTPS 已捕获次数（视觉重做第八十八批）
+
+### 4.554.1 背景
+
+- 生态与账本页的两处计数没有千分位：价格表卡片副标题「共 N 条」直接输出整数；「HTTPS 抓包与信任」规格行里的「已捕获 N」也直接输出整数，与全站 `group_num` 数值格式不统一。
+
+### 4.554.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_ecosystem`：
+  - 价格表 `card_title` 副标题改用 `group_num(jint(&ledger, "pricing_total"))`。
+  - 「抓包」规格行的 `captured_count` 改用 `group_num` 千分位格式化。
+
+### 4.554.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.554.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

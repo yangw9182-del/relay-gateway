@@ -5205,14 +5205,51 @@ impl NativeApp {
                 for m in filtered.iter().take(shown) {
                     let mkey = jstr(m, "key");
                     let mname = jstr(m, "model");
-                    ui.label(RichText::new(trunc(mkey, 52)).size(12.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
-                    ui.label(RichText::new(trunc(mname, 34)).size(12.0).color(col.muted).monospace()).on_hover_text(mname);
+                    // v0.2.451：模型键改为等宽芯片，与账号运维/生态账本的模型芯片语言统一。
+                    egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .shadow(egui::Shadow {
+                            offset: [0, 1],
+                            blur: 2,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                        })
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(trunc(mkey, 52)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
+                        });
+                    ui.label(RichText::new(trunc(mname, 34)).size(11.6).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(mname);
                     let sp = jint(m, "spellings_count");
-                    ui.label(RichText::new(group_num(sp)).size(12.0).color(if sp > 0 { col.ink } else { col.muted }).monospace())
-                        .on_hover_text(format!("拼写别名数：{} 个（同一模型的不同写法）", group_num(sp)));
+                    // v0.2.451：拼写数改为语义芯片（>0 信息色，0 弱化短横线）。
+                    if sp > 0 {
+                        let sp_tip = format!("拼写别名数：{} 个（同一模型的不同写法）", group_num(sp));
+                        let sp_txt = group_num(sp);
+                        egui::Frame::new()
+                            .fill(pt::a(col.info(), if col.dark { 0.13 } else { 0.08 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.info(), if col.dark { 0.32 } else { 0.22 })))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&sp_txt).size(10.8).strong().color(col.info()).monospace()).on_hover_text(&sp_tip);
+                            });
+                    } else {
+                        ui.label(RichText::new("-").size(12.0).color(pt::a(col.muted, 0.80))).on_hover_text(format!("拼写别名数：{} 个（同一模型的不同写法）", group_num(sp)));
+                    }
                     let al = jint(m, "accounts_alive");
-                    ui.label(RichText::new(group_num(al)).size(12.0).color(if al > 0 { col.ok() } else { col.bad() }).monospace())
-                        .on_hover_text(if al > 0 { format!("当前存活账号数：{} 个", group_num(al)) } else { "暂无存活账号可调度".to_string() });
+                    // v0.2.451：存活账号改为语义芯片（有存活→成功色，否则→危险色）。
+                    let al_tone = if al > 0 { col.ok() } else { col.bad() };
+                    let al_txt = group_num(al);
+                    let al_tip = if al > 0 { format!("当前存活账号数：{} 个", group_num(al)) } else { "暂无存活账号可调度".to_string() };
+                    egui::Frame::new()
+                        .fill(pt::a(al_tone, if col.dark { 0.13 } else { 0.08 }))
+                        .stroke(Stroke::new(1.0, pt::a(al_tone, if col.dark { 0.32 } else { 0.22 })))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&al_txt).size(10.8).strong().color(al_tone).monospace()).on_hover_text(&al_tip);
+                        });
                     if jbool(m, "free") {
                         pill(ui, col, "免费", col.ok());
                     } else if jbool(m, "exposed") {
