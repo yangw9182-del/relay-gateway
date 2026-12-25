@@ -65283,6 +65283,41 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen138.png`（1891×1010，已收回托盘）：运行概览页（主题「雅白云母」= Catppuccin Latte）：奶白蓝灰画布 + 纯白卡片，强调色钴蓝 #1E66F5；顶栏接口胶囊绿点、搜索框、主题胶囊、侧栏选中行淡蓝底 + 左侧蓝条；主视觉卡浅蓝渐变 + 钴蓝「签到中心」主按钮，快捷操作图标徽章恢复语义色；五联 KPI 卡为中性表面 + 语义色细色标 / 淡色图标容器（绿 / 蓝 / 紫 / 绿 / 琥珀）与语义色进度条；健康度环形图与活跃代理地区条形图为柔和饱和色。
 - 本版内容（§4.593.2）：主题色板改用高星开源配色方案（保持 8 套主题 id / label / 顺序不变）：`theme.rs` 中雅白云母 ← Catppuccin Latte（canvas #EFF1F5 / surface #FFFFFF / accent #1E66F5 钴蓝）、石墨轻雾 ← Gruvbox Dark Soft（改为深色主题，暖炭灰 + 琥珀黄 #FABD2F）、深邃炭黑 ← Catppuccin Mocha（#11111B / accent #89B4FA）、暗夜极光 ← Tokyo Night（#1A1B26 / accent #7AA2F7）、墨韵松林 ← Everforest Dark Medium（#2D353B / accent #A7C080）、樱雾晨光 ← Rosé Pine Dawn（#FAF4ED / accent #B4637A）、戈壁暖沙 ← Solarized Light（#FDF6E3 / accent #CB4B16）、北境冷杉 ← Nord（#2E3440 / accent #88C0D0）；`Tone` 语义色 c500/c600 与 `Colors::ok/warn` 恢复清晰饱和的柔和值（Green #10B981 / #059669、Blue #0EA5E9 / #0284C7、Violet #8B5CF6 / #7C3AED、Amber #F59E0B / #D97706、Rose #F43F5E / #E11D48）；`ui/ov.rs tone_ink` 浅色语义墨色改用清晰深阶（#047857 / #0369A1 / #6D28D9 / #B45309 / #BE123C）；`ui/ovmods.rs` 五联 KPI 左侧色标 / 图标容器（淡语义底 + 语义描边 + 语义图标）/ 进度条轨道与填充 / 悬停光晕与箭头徽标全部恢复语义色，主视觉快捷操作非主按钮徽章与运维磁贴图标恢复语义色（危险态仍为玫瑰色）；`ui/ovmods/extra.rs` 统计徽章文字语义混色提高到 0.45。交互 ID、提示文案、8 套主题与功能不变，动效结束即停止请求重绘。
 
+## 4.594 v0.2.491：主题扩到 16 套 —— 高星开源配色再加 8 套（Dracula · Kanagawa · Night Owl · Monokai · Ayu · Solarized Dark · Gruvbox Light · Flexoki），外观主题网格动态行数（视觉重做第一百二十八批）
+
+### 4.594.1 背景
+
+- 用户在 v0.2.490（高星开源配色）上线后反馈「感觉什么变化啊」，对比截图确认默认主题「雅白云母」仍是浅色白卡片、与上一版观感差异有限；用户随后明确要求：「多出几套主题不就得了」。
+- 结论：不再反复调默认主题，而是把可切换主题从 8 套扩到 **16 套**，全部取自 GitHub 高星开源配色项目，让用户直接挑喜欢的暗色 / 亮色风格。
+- 约束：纯 Rust egui/eframe 0.38.1 + glow，不改 `desktop/` React 面板；原有 8 套主题的 id / label / 顺序（索引 0–7）保持不变，偏好里记住的主题继续生效；控件 ID / 提示文案 / 交互与空闲零重绘策略不变。
+
+### 4.594.2 改动
+
+- **`crates/gw-desktop/src/theme.rs`**：
+  - `THEMES` 由 `[Palette; 8]` 改为 `&[Palette]` 切片常量，并在末尾追加 8 套高星开源配色（索引 8–15，名称 / 配色 / 来源）：
+    - 德古拉夜 ← **Dracula**（★ ≈ 23.6k，深色）：canvas `[40,42,54]`（#282A36）/ sidebar `[33,34,44]`（#21222C）/ surface `[52,55,70]` / elevated `[68,71,90]` / ink `[248,248,242]`（#F8F8F2）/ muted `[154,162,205]` / border `[68,71,90]`（#44475A）/ accent **玫紫 `[189,147,249]`（#BD93F9）**；id `dracula`。
+    - 神奈川浪 ← **Kanagawa**（★ ≈ 6.5k，深色）：canvas `[31,31,40]`（#1F1F28）/ sidebar `[22,22,29]`（#16161D）/ surface `[42,42,55]`（#2A2A37）/ elevated `[54,54,70]`（#363646）/ ink `[220,215,186]`（#DCD7BA）/ muted `[137,134,122]` / border `[54,54,70]` / accent **浪花蓝 `[126,156,216]`（#7E9CD8）**；id `kanagawa`。
+    - 夜猫深蓝 ← **Night Owl**（★ ≈ 3.0k，深色）：canvas `[1,22,39]`（#011627）/ sidebar `[1,14,26]`（#010E1A）/ surface `[11,41,66]`（#0B2942）/ elevated `[29,59,83]`（#1D3B53）/ ink `[214,222,235]`（#D6DEEB）/ muted `[130,160,186]` / border `[29,59,83]` / accent **星蓝 `[130,170,255]`（#82AAFF）**；id `nightowl`。
+    - 莫诺凯粉 ← **Monokai**（★ ≈ 1.5k，深色）：canvas `[39,40,34]`（#272822）/ sidebar `[30,31,28]` / surface `[46,47,42]` / elevated `[62,61,50]`（#3E3D32）/ ink `[248,248,242]` / muted `[160,156,140]` / border `[73,72,62]`（#49483E）/ accent **亮粉 `[249,38,114]`（#F92672）**；id `monokai`。
+    - 阿尤暖橙 ← **Ayu Mirage**（★ ≈ 1.8k，深色）：canvas `[31,36,48]`（#1F2430）/ sidebar `[28,33,43]` / surface `[35,40,52]` / elevated `[52,58,73]`（#343A49）/ ink `[204,202,194]`（#CCCAC2）/ muted `[138,145,153]` / border `[52,58,73]` / accent **暖橙 `[255,204,102]`（#FFCC66）**；id `ayu`。
+    - 深海青蓝 ← **Solarized Dark**（★ ≈ 6.6k，深色）：canvas `[0,43,54]`（#002B36）/ sidebar `[7,54,66]`（#073642）/ surface `[10,56,69]` / elevated `[18,75,90]` / ink `[160,175,175]`（#A0AFAF）/ muted `[125,147,155]` / border `[20,75,90]` / accent **海蓝 `[38,139,210]`（#268BD2）**；id `solardark`。
+    - 复古暖纸 ← **Gruvbox Light**（★ ≈ 15.9k，浅色）：canvas `[251,241,199]`（#FBF1C7）/ sidebar `[235,219,178]`（#EBDBB2）/ surface `[249,245,215]`（#F9F5D7）/ elevated `[235,219,178]` / ink `[60,56,54]`（#3C3836）/ muted `[124,111,100]` / border `[213,196,161]`（#D5C4A1）/ accent **铁锈橙 `[175,58,3]`（#AF3A03）**；id `gruvlight`。
+    - 纸墨暖橙 ← **Flexoki Light**（★ ≈ 4.0k，浅色）：canvas `[245,243,233]` / sidebar `[231,229,218]` / surface `[255,252,240]`（#FFFCF0）/ elevated `[240,238,227]` / ink `[16,15,15]`（#100F0F）/ muted `[111,110,105]` / border `[218,216,206]` / accent **赭橙 `[188,82,21]`（#BC5215）**；id `flexoki`。
+  - 模块文档注释同步更新为「16 套主题，取自高星开源配色项目」。
+- **`crates/gw-desktop/src/ui.rs`**：
+  - 设置页「外观主题」卡片：副标题改为动态 `format!("{} 套高星开源配色，点击即切换并记住", theme::THEMES.len())`；主题网格从固定 2 行改为按主题数动态计算行数 `rows_n = (THEMES.len() + cols_n - 1) / cols_n`（16 套 = 4 行 × 4 列），行间距只加在行与行之间（`if row + 1 < rows_n`），不再在最后一行后留空。
+  - 顶栏主题按钮 `rg_tb_theme` 与侧栏主题按钮 `rg_sb_theme` 的悬停提示由写死「8 套主题」改为动态 `theme::THEMES.len()` 套。
+  - 其余逻辑（`cycle_theme` 轮换取模、主题切换 220ms 交叉淡入、偏好持久化、命令面板 `ThemeIdx`）均基于 `THEMES.len()` / `.get(i)`，无需改动即兼容 16 套。
+
+### 4.594.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0），`gw-desktop` 100 条警告（均为既有未使用函数 / 已弃用 API 警告，无错误、无新增未使用变量警告）。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.594.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

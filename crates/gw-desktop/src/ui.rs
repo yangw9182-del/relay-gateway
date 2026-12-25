@@ -1915,7 +1915,7 @@ impl NativeApp {
         let tr = Rect::from_min_size(Pos2::new(x - tw_w, cy - 15.0), Vec2::new(tw_w, 30.0));
         let rt = ui
             .interact(tr, egui::Id::new("rg_tb_theme"), Sense::click())
-            .on_hover_text(format!("切换主题：当前「{}」，点击轮换 8 套主题", label));
+            .on_hover_text(format!("切换主题：当前「{}」，点击轮换 {} 套主题", label, theme::THEMES.len()));
         if rt.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -2206,7 +2206,7 @@ impl NativeApp {
         let lbl = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
         let r1 = ui
             .interact(br1, egui::Id::new("rg_sb_theme"), Sense::click())
-            .on_hover_text(format!("切换主题：当前「{}」，点击轮换 8 套主题", lbl));
+            .on_hover_text(format!("切换主题：当前「{}」，点击轮换 {} 套主题", lbl, theme::THEMES.len()));
         let r2 = ui
             .interact(br2, egui::Id::new("rg_sb_cfg"), Sense::click())
             .on_hover_text("打开配置目录：在系统文件管理器中打开 gateway_config.json 所在目录");
@@ -7521,15 +7521,16 @@ impl NativeApp {
         }
         // 外观
         card(ui, col, |ui| {
-            card_title(ui, col, "外观主题", "8 套配色，点击即切换并记住");
+            card_title(ui, col, "外观主题", &format!("{} 套高星开源配色，点击即切换并记住", theme::THEMES.len()));
             let mut pick: Option<usize> = None;
-            // v0.2.359：固定 4 列网格（8 套主题 = 2 行 × 4 列，等宽铺满），旧版 152px 卡片在宽窗下会把第 8 张挤到第二行单独成行。
+            // v0.2.359：固定 4 列网格（等宽铺满）；v0.2.491：行数随主题数动态计算（16 套 = 4 行 × 4 列）。
             let gap = 8.0_f32;
             let cols_n = 4usize;
+            let rows_n = (theme::THEMES.len() + cols_n - 1) / cols_n;
             let avail_w = ui.available_width();
             let cw = (((avail_w - gap * (cols_n as f32 - 1.0)) / cols_n as f32).floor()).max(150.0);
             let ch = 64.0_f32;
-            for row in 0..2 {
+            for row in 0..rows_n {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for cix in 0..cols_n {
@@ -7698,7 +7699,7 @@ impl NativeApp {
                         }
                     }
                 });
-                if row == 0 {
+                if row + 1 < rows_n {
                     ui.add_space(gap);
                 }
             }

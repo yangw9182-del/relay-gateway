@@ -1,5 +1,7 @@
-//! §4.435：自绘 UI 的 8 套主题（与旧 Web 面板 `desktop/src/lib/themes.ts` 色板一一对应）
-//! 以及 egui 样式/字体注入。纯 Rust 绘制，不依赖任何 WebView。
+//! §4.435：自绘 UI 的多套主题（v0.2.491 起共 16 套，全部取自 GitHub 高星开源配色项目：
+//! Catppuccin / Gruvbox / Tokyo Night / Everforest / Rosé Pine / Solarized / Nord /
+//! Dracula / Kanagawa / Night Owl / Monokai / Ayu / Flexoki）以及 egui 样式/字体注入。
+//! 纯 Rust 绘制，不依赖任何 WebView。
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, ThemePreference, Visuals,
@@ -21,7 +23,7 @@ pub struct Palette {
     pub accent: [u8; 3],
 }
 
-pub const THEMES: [Palette; 8] = [
+pub const THEMES: &[Palette] = &[
     // v0.2.490：主题色板改用高星开源配色方案（Catppuccin / Gruvbox / Tokyo Night / Everforest / Rosé Pine / Solarized / Nord）
     // 0) 雅白云母 ← Catppuccin Latte（浅色）：奶白蓝灰底 + 纯白卡片 + 钴蓝强调
     Palette {
@@ -134,6 +136,121 @@ pub const THEMES: [Palette; 8] = [
         muted: [143, 156, 178],
         border: [76, 86, 106],
         accent: [136, 192, 208],
+    },
+    // v0.2.491：在原有 8 套高星配色之上再扩 8 套（共 16 套），全部来自 GitHub 高星开源主题：
+    // Dracula（★23.6k）/ Gruvbox Light（★15.9k）/ Solarized Dark（★6.6k）/ Kanagawa（★6.5k）/
+    // Flexoki（★4.0k）/ Night Owl（★3.0k）/ Ayu（★1.8k）/ Monokai（★1.5k）。
+    // 8) 德古拉夜 ← Dracula（深色）：暗紫灰底 + 玫紫强调
+    Palette {
+        id: "dracula",
+        label: "德古拉夜",
+        dark: true,
+        canvas: [40, 42, 54],
+        sidebar: [33, 34, 44],
+        surface: [52, 55, 70],
+        elevated: [68, 71, 90],
+        ink: [248, 248, 242],
+        muted: [154, 162, 205],
+        border: [68, 71, 90],
+        accent: [189, 147, 249],
+    },
+    // 9) 神奈川浪 ← Kanagawa（深色）：墨蓝和纸底 + 浪花蓝强调
+    Palette {
+        id: "kanagawa",
+        label: "神奈川浪",
+        dark: true,
+        canvas: [31, 31, 40],
+        sidebar: [22, 22, 29],
+        surface: [42, 42, 55],
+        elevated: [54, 54, 70],
+        ink: [220, 215, 186],
+        muted: [137, 134, 122],
+        border: [54, 54, 70],
+        accent: [126, 156, 216],
+    },
+    // 10) 夜猫深蓝 ← Night Owl（深色）：午夜深海蓝底 + 星蓝强调
+    Palette {
+        id: "nightowl",
+        label: "夜猫深蓝",
+        dark: true,
+        canvas: [1, 22, 39],
+        sidebar: [1, 14, 26],
+        surface: [11, 41, 66],
+        elevated: [29, 59, 83],
+        ink: [214, 222, 235],
+        muted: [130, 160, 186],
+        border: [29, 59, 83],
+        accent: [130, 170, 255],
+    },
+    // 11) 莫诺凯粉 ← Monokai（深色）：炭褐底 + 亮粉强调
+    Palette {
+        id: "monokai",
+        label: "莫诺凯粉",
+        dark: true,
+        canvas: [39, 40, 34],
+        sidebar: [30, 31, 28],
+        surface: [46, 47, 42],
+        elevated: [62, 61, 50],
+        ink: [248, 248, 242],
+        muted: [160, 156, 140],
+        border: [73, 72, 62],
+        accent: [249, 38, 114],
+    },
+    // 12) 阿尤暖橙 ← Ayu Mirage（深色）：蓝灰夜底 + 暖橙强调
+    Palette {
+        id: "ayu",
+        label: "阿尤暖橙",
+        dark: true,
+        canvas: [31, 36, 48],
+        sidebar: [28, 33, 43],
+        surface: [35, 40, 52],
+        elevated: [52, 58, 73],
+        ink: [204, 202, 194],
+        muted: [138, 145, 153],
+        border: [52, 58, 73],
+        accent: [255, 204, 102],
+    },
+    // 13) 深海青蓝 ← Solarized Dark（深色）：墨青底 + 海蓝强调
+    Palette {
+        id: "solardark",
+        label: "深海青蓝",
+        dark: true,
+        canvas: [0, 43, 54],
+        sidebar: [7, 54, 66],
+        surface: [10, 56, 69],
+        elevated: [18, 75, 90],
+        ink: [160, 175, 175],
+        muted: [125, 147, 155],
+        border: [20, 75, 90],
+        accent: [38, 139, 210],
+    },
+    // 14) 复古暖纸 ← Gruvbox Light（浅色）：米黄纸底 + 铁锈橙强调
+    Palette {
+        id: "gruvlight",
+        label: "复古暖纸",
+        dark: false,
+        canvas: [251, 241, 199],
+        sidebar: [235, 219, 178],
+        surface: [249, 245, 215],
+        elevated: [235, 219, 178],
+        ink: [60, 56, 54],
+        muted: [124, 111, 100],
+        border: [213, 196, 161],
+        accent: [175, 58, 3],
+    },
+    // 15) 纸墨暖橙 ← Flexoki Light（浅色）：象牙纸底 + 赭橙强调
+    Palette {
+        id: "flexoki",
+        label: "纸墨暖橙",
+        dark: false,
+        canvas: [245, 243, 233],
+        sidebar: [231, 229, 218],
+        surface: [255, 252, 240],
+        elevated: [240, 238, 227],
+        ink: [16, 15, 15],
+        muted: [111, 110, 105],
+        border: [218, 216, 206],
+        accent: [188, 82, 21],
     },
 ];
 
