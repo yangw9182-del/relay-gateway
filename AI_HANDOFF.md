@@ -65160,7 +65160,18 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.591.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`263b6755a7c4b2c7c7aca6b76b410f6e286f96c8`；标签 `v0.2.488`（annotated tag 对象 `67b8c2860139b3b177f176755646a676d7850ad4`）。
+- GitHub Actions：CI run `51712964652` — build 成功（success），产物已发布。
+- Release `496871759`：
+  - `RelayGateway-v0.2.488-Setup.exe`：15210009 B（asset id 938189165）。
+  - `relay-gateway-v0.2.488-windows-x64.zip`：35563286 B（asset id 938189161）。
+- 本机安装：旧进程 pid 14684（子进程 20436,15992）→ 新进程 pid 8728，WorkingSet 170.4 MB，窗口句柄 38798408，端口 8790 监听；health 版本 `0.2.488`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1770 / failing 4 / ran_today 4537 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、CPU 采样可见 3.0 / 最小化 0.0 / 恢复 0.8 秒级、HWND 38798408）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 本地 `cargo check -p gw-desktop --offline` 通过（exit 0，`gw-desktop` 警告 100 条，基线 92）。
+- 截图 `screen136.png`（1891×1010，已收回托盘）：运行概览页（新主题「雅白云母」+ Lucide 图标字体 + 扁平组件语言）：顶栏平实表面 + 细底线，接口胶囊淡绿点与悬停复制图标，搜索框单层描边，右侧工具按钮与主题胶囊改为扁平描边；侧栏导航分组纯文字标签、选中行淡强调底 + 左侧 3px 滑动指示条与 Lucide 图标、徽标扁平化，底部遥测卡与两个快捷按钮扁平化；页头单条强调竖条 + 短强调底线；总览各卡片改为单层平实表面 + 1px 描边 + 单层轻投影；五联 KPI 卡为中性表面 + 左侧单条语义色标 + 扁平图标容器；分段控件去掉投影与高光线；所有图标为 Lucide 线性字形。
+- 本版内容（§4.591.2）：自绘 UI 全面视觉重做：`theme.rs` 重塑 8 套主题色板（中性灰阶 + 单一克制强调色）并新增 `icon_font`，`install_fonts` 内嵌 `assets/lucide.ttf` 注册独立字体族 `icon`；`paint.rs` 删除手绘 `Ico` 图标系统，改为 `icon_glyph` 码点映射 + 字体字形绘制（36 个 `Icon` 变体全量替换），语义色助手改为纯主题推导，`Grads` 贴图去彩虹化（hero/tone 近中性、tele/band 纯中性、canvas 去压暗带）；`ui.rs` 重写顶栏与侧栏（扁平表面、动画悬停过渡 `animate_bool_with_time`、侧栏选中指示条滑动动画、主题切换交叉淡入 `theme_fade/theme_from` 220ms、视图切换 200ms 淡入 + 6pt 上滑），扁平化 `page_header/card/card_title/kpi/pill_core/plugin_badge/chip` 与全部按钮（去投影槽位、白高光线、多环光晕）；`ui/ov.rs` 与 `ui/ovmods.rs` 总览卡片外壳 / 头部胶囊 / 分段控件 / 五联 KPI 去白高光线、双层投影与多层光晕，统一 12 圆角；全部交互 ID、提示文案、8 套主题与功能保持不变，动效结束即停止请求重绘。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
