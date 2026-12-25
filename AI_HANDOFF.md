@@ -65899,7 +65899,18 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.605.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`99bf7081591d26bde77a896c9988c3e490d945c4`；标签 `v0.2.502`（annotated tag 对象 `620c94a47ec54090639677b889df9b041ea3c63e`）。
+- GitHub Actions：CI run `51853407721` — build 成功（success），产物已发布。
+- Release `497766428`：
+  - `RelayGateway-v0.2.502-Setup.exe`：15245972 B（asset id 942985399）。
+  - `relay-gateway-v0.2.502-windows-x64.zip`：35656250 B（asset id 942985398）。
+- 本机安装：旧进程 pid 66868（子进程 79476,80320）→ 新进程 pid 43224，WorkingSet 173.4 MB，窗口句柄 17958332，端口 8790 监听；health 版本 `0.2.502`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1667 / failing 0 / ran_today 3372 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 17958332、CPU 采样 可见 4.7 / 最小化 0.3 / 恢复 0.2）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 本地 `cargo check -p gw-desktop --offline` 通过（exit 0，gw-desktop 106 条警告：`Id::new` 弃用 99 条 + `vertical_align` 3 条 + `Tone::ALL` / `provider` / `fmt_uptime` / `toggle` / `ScopedGate` 5 条；gw-api 1 条；无错误、无新增未使用函数 / 字段）。
+- 截图 `screen152.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.502）：蓝色发光渐变 Logo + 带三层绿点的接口胶囊；侧栏选中「运行概览」渐变玻璃胶囊 + 顶高光，遥测卡「Rust 引擎在线 v0.2.502 / 127.0.0.1:8790 / 连续运行 4 分 04 秒」，侧栏计数 签到中心 1,667 / 出口池 3,857 / 可用模型 3,230 / 监控与流水 13；hero 控制总览卡贴 grads.hero 径向底纹 + 顶部玻璃棚光 + 玻璃状态胶囊 + 渐变发光「签到中心」主按钮；5 块语义色渐变 KPI 瓦片带 kpi_pill 图标容器与悬停提示；请求吞吐趋势卡（折线视图）出现真实数据：顶部读数条「成功率 69.2% · 峰值 3 (06:04) · P95 桶 3 · 活跃桶 5/30」，nice 刻度 0–3 + 虚线网格 + 时间轴 05:38–06:06，绿/玫瑰双折线三遍描边（外层柔光 + 光晕 + 亮芯）+ 渐变面积，峰值竖虚线 + 底部三角 + 「峰值 3」标签，末端发光点，底注「成功率 69.2% · 共 13 次 / 最新点 06:07」；页头与卡片内分段控件均带强调色滑动滑块；健康度卡环形图渐变弧 + 三层发光图例点 + 琥珀色 pct_pill「成功 69.2%」，Top 5 地区渐变条 GB 1,405 / US 480 / 未知 411 / ID 244 / NL 120。注：此截图中健康度环形图中心读数因半径小而截断为「69.…」，已在 v0.2.503 修复（中心读数自动缩小字号）。
+- 本版内容（§4.605.2）：`ui/ovcharts.rs`（约 86 KB，第三轮）：`touch_repaint` 改为仅指针移动中（is_moving / any_down / 最近 0.12s 有移动）才请求重绘，静止悬停零重绘；`stat_strip` 溢出重排（剩余 ≥16px 先 fit_text 截断、否则停止并补「…」溢出点 + 隐藏计数）；`hbar` 悬停整行柔光 + 强调淡染 + top_hl + 左刻度 + 轨道发光，轨道 <56px 隐藏标尺，左标签与右值 fit_text 截断裁剪，右值 `%` 套 fmt_pct_auto，非悬停压暗 0.45→0.50；`vbar` 交替斑马柱槽 + 每槽竖向渐隐轨道背板，峰值读数与普通柱读数防重叠/钳制，悬停非峰值列其它柱压暗 0.60，低短柱深色下提亮，X 轴标签独立一趟绘制（首列靠左 / 末列靠右 / 其余居中）并预算步距 + fit_text；`donut` >6 正段施加 4.2° 最小视角并从大段按比例回收，深色底环提亮，悬停段双层外光晕，中心读数按内圆宽度自动缩放并 fit_text，悬停副文「占比 xx.x%」；`area_gradient` 新增 mid_k（浅色衰减更快更清透）；`line_frame` Y 刻度随高度自适应（2/3/4 格）；`ref_tag` 返回标签矩形，P95 贴顶隐藏标签，peak=1 且 P95=1 时峰值标签下移半行避让；末端值 0 退化为基线小点；空桶悬停显示单行玻璃「无请求」并跳过数据点；空态新增 `empty_backdrop`（极淡直角网格 + 三层柔焦椭圆光圈 + 虚线椭圆轮廓 + 两枚轨道节点微光点）。`ui/ovmods.rs`：traffic 明细视图新增 暂无时间桶数据 空行态与「其余 N 个时间桶在下方滚动可见」提示，悬停重绘同样收紧为仅指针移动时；health 环形视图窄卡降级（环宽 6.5→5.5、半径上限下调、左留白 14→6、隐藏 12 等分刻度环、图例 11.5→10.8 且 fit_text 截断）。`ui.rs`（9542 行，子页面第二轮）：新增 `chip_lit()`；card_title 3px 强调竖条 + 光晕 + 顶部光斑；kpi 悬停语义淡染缓动 + 顶部高光；toggle_r 悬停、routing_row 投影/柔光；pager 玻璃托盘；dropdown 弹层强调淡染 + glass_sheen + 角部渐变 + 顶部分段渐隐强调条；th / tbl_rows 表头带加深 + 文字提亮 + 渐隐强调下划线；设置页 spec_frame 悬停缓动、候选评分卡、因子芯片；providers_section / subs / plugins / ecosystem / checkin / pool / callhist / logs / clients / models / accounts 各处芯片与卡片统一玻璃质感。后端：`gw-api/src/callhist.rs` 新增 `fmt_ts_local` 修复 CSV 导出 time 列（毫秒时间戳转本地时间）、`nearest_rank_pct` 修正 t2s 百分位（p 用 0–100 刻度）、t2s 查询 ORDER BY ms DESC 改 ORDER BY id DESC、`csv_escape` 增加  转义；`gw-api/src/admin.rs` 新增 `norm_ts_ms`（<1e12 视为秒 ×1000）统一 /api/calls/history 与 /api/calls/export 的 from/to，summary 增加 additive 别名 attempts / fail_attempts；新增 4 个单测并扩展 4 个既有测试。`cargo test -p gw-api -p gw-runtime --offline` 全过：gw-api 117 passed / gw-runtime 268 passed。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
