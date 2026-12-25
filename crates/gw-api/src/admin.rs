@@ -517,6 +517,8 @@ impl CallSummaryAcc {
             "total": total,
             "ok": ok_n,
             "fail": fail_n,
+            "fail_attempts": fail_n,
+            "attempts": total_u64,
             "success_pct": success_pct,
             "fail_pct": fail_pct,
             "avg_ms": avg_ms,
@@ -643,6 +645,15 @@ pub async fn calls_history(
     Json(body).into_response()
 }
 
+/// 时间戳参数兼容秒与毫秒：小于 1e12 视作秒级并换算成毫秒，否则原样返回。
+fn norm_ts_ms(v: u64) -> u64 {
+    if v < 1_000_000_000_000 {
+        v.saturating_mul(1000)
+    } else {
+        v
+    }
+}
+
 /// 把 `/api/calls/history` 与 `/api/calls/export` 共用的查询参数映射为 `CallHistQuery`。
 /// 两个端点参数口径保持完全一致（含 `status`），仅默认 `limit` 不同。
 fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> crate::callhist::CallHistQuery {
@@ -652,8 +663,10 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
         only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
         ..Default::default()
     };
-    p.from = q.get("from").and_then(|s| s.parse().ok());
-    p.to = q.get("to").and_then(|s| s.parse().ok());
+    // 旧 React 面板（desktop/src/pages/CallHistory.tsx）传秒级 from（ts 落盘是毫秒）：
+    // < 1e12 的值按秒解释并 ×1000，已是毫秒的原样保留，两种传法都兼容。
+    p.from = q.get("from").and_then(|s| s.parse().ok()).map(norm_ts_ms);
+    p.to = q.get("to").and_then(|s| s.parse().ok()).map(norm_ts_ms);
     p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
     p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
     p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
@@ -6793,6 +6806,9 @@ mod tests {
         // v0.2.500 新增：成功率/失败率与成功耗时分位（400、1000 两条 ok 样本）
         assert_eq!(s["success_pct"], 66.7);
         assert_eq!(s["fail_pct"], 33.3);
+        // 与 /api/stats.sla 对齐的别名：attempts = total，fail_attempts = fail（尝试级失败数）。
+        assert_eq!(s["attempts"], 3);
+        assert_eq!(s["fail_attempts"], 1);
         assert_eq!(s["ok_n"], 2);
         assert_eq!(s["t2s_p50_ms"], 400);
         assert_eq!(s["t2s_p90_ms"], 1000);
@@ -6823,6 +6839,32 @@ mod tests {
     }
 
     #[test]
+    fn callhist_query_from_accepts_seconds_and_milliseconds_for_from_to() {
+        use super::callhist_query_from;
+        use std::collections::HashMap;
+        // 旧 React 面板传秒级（< 1e12）应换算为毫秒；已是毫秒的原样保留。
+        let mut q = HashMap::new();
+        q.insert("from".to_string(), "1700000000".to_string());
+        q.insert("to".to_string(), "1700003600".to_string());
+        let p = callhist_query_from(&q, 100);
+        assert_eq!(p.from, Some(1_700_000_000_000));
+        assert_eq!(p.to, Some(1_700_003_600_000));
+        // 导出与历史同一套映射。
+        let exp = callhist_query_from(&q, 50_000);
+        assert_eq!(exp.from, Some(1_700_000_000_000));
+        assert_eq!(exp.to, Some(1_700_003_600_000));
+        // 毫秒输入（>= 1e12）不重复乘 1000。
+        q.insert("from".to_string(), "1700000000123".to_string());
+        q.insert("to".to_string(), "1700003600456".to_string());
+        let m = callhist_query_from(&q, 100);
+        assert_eq!(m.from, Some(1_700_000_000_123));
+        assert_eq!(m.to, Some(1_700_003_600_456));
+        // 非法值忽略（不变成 0 过滤掉全部记录）。
+        q.insert("from".to_string(), "bad".to_string());
+        assert_eq!(callhist_query_from(&q, 100).from, None);
+    }
+
+    #[test]
     fn call_summary_is_zeroed_without_records() {
         let s = CallSummaryAcc::default().into_json();
         assert_eq!(s["total"], 0);
@@ -6833,6 +6875,8 @@ mod tests {
         assert_eq!(s["recovery_rate_pct"], 0.0);
         assert_eq!(s["success_pct"], 0.0);
         assert_eq!(s["fail_pct"], 0.0);
+        assert_eq!(s["attempts"], 0);
+        assert_eq!(s["fail_attempts"], 0);
         assert_eq!(s["ok_n"], 0);
         assert_eq!(s["t2s_p50_ms"], 0);
         assert_eq!(s["t2s_p90_ms"], 0);

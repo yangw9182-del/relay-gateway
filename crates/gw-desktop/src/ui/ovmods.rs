@@ -890,11 +890,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let rh = 20.0;
             let hover_pos = ui.ctx().pointer_hover_pos().filter(|hp| body.contains(*hp));
             let mut hover_row: Option<(Rect, usize)> = None;
+            let mut rows_drawn = 0usize;
+            let mut rows_total = 0usize;
             let rev: Vec<&(i64, f64, f64)> = buckets.iter().rev().collect();
             for (ri, b) in rev.iter().enumerate() {
+                rows_total += 1;
                 if yy + rh * 0.5 > body.max.y {
                     break;
                 }
+                rows_drawn += 1;
                 let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
                 let hov_row = hover_pos.map(|hp| hp.y >= row.min.y && hp.y <= row.max.y).unwrap_or(false);
                 if hov_row {
@@ -922,8 +926,20 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
                 yy += rh;
             }
-            if hover_row.is_some() {
-                // 仅在悬停时请求重绘，保证指针移出后行高亮与浮层立刻清除。
+            // 明细空行态：数据桶全为 0 或有效行不足时，表头下给出简洁提示而不留大片白板。
+            if rows_drawn == 0 {
+                let ey = yy + 12.0;
+                if ey + 8.0 <= body.max.y {
+                    p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, if buckets.is_empty() { "暂无时间桶数据" } else { "当前窗口内暂无可展示的请求明细" }, pt::ui_font(11.0), pt::a(col.muted, 0.85));
+                }
+            } else if rows_drawn < rows_total && rows_drawn <= 2 {
+                // 有效行很少时补一行弱化的省略提示，避免看起来像数据丢了。
+                let ny = (yy + 2.0).min(body.max.y - 4.0);
+                let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(body.min.x + 8.0, ny - 7.0), Pos2::new(body.max.x - 8.0, ny + 7.0)));
+                ot.text(Pos2::new(body.center().x, ny), Align2::CENTER_CENTER, format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), pt::ui_font(10.0), pt::a(col.muted, 0.70));
+            }
+            if hover_row.is_some() && ui.ctx().input(|i| i.pointer.is_moving() || i.pointer.any_down() || i.pointer.time_since_last_movement() < 0.12) {
+                // 仅在指针移动 / 按键时请求重绘，保证指针移出后行高亮立刻清除且静止悬停零重绘。
                 ui.ctx().request_repaint();
             }
             if let Some((row, ri)) = hover_row {
@@ -1310,13 +1326,15 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let top_h = if show_small { 78.0f32 } else { 63.0f32 };
             let div_y = body.min.y + top_h;
             let cy0 = div_y + 14.0;
-            // 半径给环外 12 等分刻度环留余量（刻度外沿 ≈ rad + 9.7，须落在上半区内部不被裁切）。
-            let rad = (top_h * 0.5 - 11.0).clamp(16.0, 28.0);
-            let c = Pos2::new(body.min.x + 14.0 + rad + 3.5, body.min.y + top_h * 0.5);
+            // 窄卡片（宽 < 240）降级：缩小环形与左留白、隐藏环外 12 刻度环，把宽度让给右侧图例文字。
+            let narrow = body.width() < 240.0;
+            let ring_sw = if narrow { 5.5 } else { 6.5 };
+            let rad = if narrow { (top_h * 0.5 - 7.0).clamp(15.0, 22.0) } else { (top_h * 0.5 - 11.0).clamp(16.0, 28.0) };
+            let c = Pos2::new(body.min.x + if narrow { 6.0 } else { 14.0 } + rad + 3.5, body.min.y + top_h * 0.5);
             // v0.2.500：环形两层读数 —— 内环 = 评分（成功/活站），余量轨以极淡色示意；外沿加一圈细刻环增强仪表感。
-            ch::donut(p, c, rad, 6.5, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
-            // 环外细刻度环（12 等分，每 3 格稍长），只做静态装饰
-            if rad >= 20.0 {
+            ch::donut(p, c, rad, ring_sw, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
+            // 环外细刻度环（12 等分，每 3 格稍长），只做静态装饰；窄卡片或小半径时隐藏。
+            if rad >= 20.0 && !narrow {
                 let r_out = rad + 6.5;
                 for k in 0..12 {
                     let a = (k as f32 * 30.0 - 90.0).to_radians();
@@ -1329,7 +1347,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 }
             }
             // 环下方小字：成功率 / 失败率（请求级有数据时）或站点存活率
-            let lx = c.x + rad + 3.5 + 16.0;
+            let lx = c.x + rad + 3.5 + if narrow { 10.0 } else { 16.0 };
+            let legend_budget = (body.max.x - 2.0 - (lx + 12.0)).max(20.0);
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
                 ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { Tone::Green } else { Tone::Amber }, true),
@@ -1355,7 +1374,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     egui::Id::new(("ovm", key, "hleg", k)),
                     Sense::hover(),
                 ).on_hover_text(leg_tip);
-                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
+                let kf = pt::ui_font(if narrow { 10.8 } else { 11.5 });
+                let kt = super::ov::fit_text(p, k, legend_budget * 0.62, &kf);
+                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, &kt, kf, col.muted);
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.5), if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
             }

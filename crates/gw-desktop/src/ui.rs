@@ -1060,7 +1060,7 @@ impl NativeApp {
                 "zcode / GitHub Copilot / MiniMax Design 等 · 浏览器 OAuth 或 API Key 登录后自动参与反代，模型自动出现在 /v1/models",
             );
             if pv.is_null() {
-                ui.label(RichText::new("Provider 插件目录加载中…").size(12.0).color(col.muted));
+                empty_hint(ui, col, true, "Provider 插件目录加载中…");
                 return;
             }
             let le = jstr(&pv, "last_error").to_string();
@@ -1068,11 +1068,7 @@ impl NativeApp {
                 ui.label(RichText::new(format!("运行时提示：{le}")).size(11.5).color(col.warn()));
             }
             if provs.is_empty() {
-                ui.label(
-                    RichText::new("未发现可用的 provider 插件（需要已安装且启用的 provider 类插件）")
-                        .size(12.0)
-                        .color(col.muted),
-                );
+                empty_hint(ui, col, false, "未发现可用的 provider 插件（需要已安装且启用的 provider 类插件）");
             }
             for p in provs.iter() {
                 let key = jstr(p, "key").to_string();
@@ -1183,20 +1179,29 @@ impl NativeApp {
                         } else {
                             col.muted
                         };
-                        egui::Frame::new()
+                        let acc_chip = egui::Frame::new()
                             .fill(pt::a(atone, if col.dark { 0.09 } else { 0.055 }))
                             .stroke(Stroke::new(1.0, pt::a(atone, if col.dark { 0.28 } else { 0.20 })))
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(Margin::symmetric(8, 3))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 3,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
+                            })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let (ak, _) = ui.allocate_exact_size(Vec2::new(2.5, 10.0), Sense::hover());
+                                    pt::glow(ui.painter(), ak, 1, atone, if col.dark { 0.34 } else { 0.22 }, 4);
                                     ui.painter().rect_filled(ak, CornerRadius::same(1), atone);
                                     ui.label(RichText::new(&acc_txt).size(11.3).color(acc_col).monospace())
                                         .on_hover_text(&acc_txt);
                                 });
                             });
+                        let ar = acc_chip.response.rect;
+                        pt::top_hl(ui.painter(), ar, 7, col.dark, 0.60);
                     }
                 }
                 if !models.is_empty() {
@@ -1227,18 +1232,21 @@ impl NativeApp {
                                     });
                                 let cr = chip.response.rect;
                                 let hov = ui.rect_contains_pointer(cr);
+                                // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与订阅页模型芯片一致。
+                                let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("pvm_hov"), hov, 0.12);
                                 let cp = ui.painter();
                                 cp.hline(
                                     egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
                                     cr.min.y + 1.0,
                                     Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
                                 );
-                                if hov {
+                                if chv > 0.004 {
+                                    pt::glow(cp, cr, 7, info, (if col.dark { 0.26 } else { 0.16 }) * chv, 7);
                                     cp.rect(
                                         cr,
                                         CornerRadius::same(7),
                                         Color32::TRANSPARENT,
-                                        Stroke::new(1.0, pt::a(info, 0.55)),
+                                        Stroke::new(1.0, pt::a(info, 0.55 * chv)),
                                         StrokeKind::Inside,
                                     );
                                 }
@@ -1313,11 +1321,18 @@ impl NativeApp {
                     let prompts = jarr(m, "prompts");
                     ui.horizontal_wrapped(|ui| {
                         let tone = if mtype == "api" { col.warn() } else { col.info() };
-                        egui::Frame::new()
+                        // v0.2.502：登录方式徽章补微落影 + 顶部受光，与 pill / plugin_badge 玻璃语言一致。
+                        let mt_chip = egui::Frame::new()
                             .fill(pt::a(tone, if col.dark { 0.16 } else { 0.10 }))
-                            .stroke(Stroke::new(1.0, pt::a(tone, 0.32)))
+                            .stroke(Stroke::new(1.0, pt::a(tone, if col.dark { 0.36 } else { 0.30 })))
                             .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(6, 2))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 3,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(if mtype == "api" { "API Key" } else { "浏览器登录" })
@@ -1326,6 +1341,13 @@ impl NativeApp {
                                         .color(tone),
                                 );
                             });
+                        let mr = mt_chip.response.rect;
+                        ui.painter().hline(
+                            egui::Rangef::new(mr.min.x + 4.0, mr.max.x - 4.0),
+                            mr.min.y + 1.0,
+                            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 62 })),
+                        );
+                        pt::top_hl(ui.painter(), mr, 6, col.dark, 0.70);
                         ui.label(RichText::new(&mlabel).size(12.0).color(col.ink));
                         // §4.442：select 提示（部署类型 / 站点）→ 小型下拉框；其值决定后续 text 提示是否显示
                         let mut sel_vals: Vec<(String, String)> = Vec::new();
@@ -2840,6 +2862,18 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     ui.add_space(12.0);
 }
 
+/// v0.2.502：小芯片玻璃受光 —— 顶部内受光发丝线 + 顶缘高光（与 pill / 徽章同一套受光语言）。
+fn chip_lit(p: &Painter, r: Rect, cr: u8, dark: bool) {
+    if r.width() > 10.0 && r.height() > 6.0 {
+        p.hline(
+            egui::Rangef::new(r.min.x + 4.0, r.max.x - 4.0),
+            r.min.y + 1.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 62 })),
+        );
+    }
+    pt::top_hl(p, r, cr, dark, 0.60);
+}
+
 fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     // v0.2.497：卡片恢复光影 —— 柔和环境投影 + 紧贴落影 + 顶部高光描边。
     // v0.2.5xx：与概览卡片统一玻璃光影 —— 双侧落影、内侧顶部柔光、左上强调色余光与底部受光发丝线。
@@ -2898,6 +2932,17 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
     let full_w = ui.available_width();
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
+        // v0.2.502：分组标题补回强调色竖条徽章（带柔光晕与顶部受光），统一各页卡片标题层次。
+        let dark = col.dark;
+        let (tb, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
+        let p = ui.painter();
+        pt::glow(p, tb, 2, col.accent, if dark { 0.34 } else { 0.22 }, 6);
+        p.rect_filled(tb, CornerRadius::same(2), col.accent);
+        p.rect_filled(
+            Rect::from_min_size(tb.min, Vec2::new(1.0, tb.height() * 0.5)),
+            CornerRadius::same(1),
+            pt::a(Color32::WHITE, if dark { 0.32 } else { 0.24 }),
+        );
         ui.label(RichText::new(title).size(14.5).strong().color(col.ink));
         if !sub.is_empty() {
             ui.label(RichText::new(sub).size(11.8).color(col.muted));
@@ -2908,6 +2953,10 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
     // v0.2.5xx：标题下沿加一条极淡发丝线 + 左端强调色光扫，强化卡片内标题的玻璃受光层次（纯绘制，不占布局）。
     let p = ui.painter();
     let ly = r.max.y + 3.0;
+    // v0.2.502：标题下沿补一条极淡的顶部强调柔光棚（仅卡片标题处露头），让分组标题背后有玻璃受光。
+    if full_w > 80.0 {
+        soft_bloom(p, r, Pos2::new(r.min.x + 48.0, r.min.y + r.height() * 0.45), 78.0, 18.0, col.accent, if col.dark { 0.055 } else { 0.040 }, 14);
+    }
     let x1 = (r.min.x + full_w).max(r.min.x);
     p.hline(egui::Rangef::new(r.min.x, x1), ly, Stroke::new(1.0, pt::a(col.border, 0.42)));
     if x1 > r.min.x + 8.0 {
@@ -2926,19 +2975,29 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
     // v0.2.495：KPI 瓦片保持中性表面 + 单细色标；投影收敛为发丝落影，悬停只叠加语义色描边（不再发光）。
     let dark = col.dark;
     let slot_base = ui.painter().add(egui::Shape::Noop);
+    let mut fx_slot = None;
     let resp = egui::Frame::new()
         .fill(col.surface)
         .stroke(Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.06 } else { 0.03 })))
         .corner_radius(CornerRadius::same(pt::R_CARD))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
+            // v0.2.5xx：KPI 瓦片内侧加语义色顶部柔光 + 左上角落余光，与卡片 / 概览瓦片同一套玻璃受光。
+            fx_slot = Some(ui.painter().add(egui::Shape::Noop));
             ui.set_width(ui.available_width());
             ui.set_min_height(78.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    // v0.2.502：KPI 标题刻度条补柔光晕与上半段内受光，与卡片标题刻度统一。
+                    pt::glow(ui.painter(), tr, 2, tint, if dark { 0.32 } else { 0.20 }, 5);
                     ui.painter().rect_filled(tr, CornerRadius::same(2), tint);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(tr.min, Vec2::new(1.0, tr.height() * 0.5)),
+                        CornerRadius::same(1),
+                        pt::a(Color32::WHITE, if dark { 0.30 } else { 0.24 }),
+                    );
                     ui.label(RichText::new(label).size(11.8).strong().color(col.muted));
                 });
                 ui.label(RichText::new(value).size(25.2).strong().color(col.ink));
@@ -2972,6 +3031,27 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
         ]),
     );
     let p = ui.painter();
+    if let Some(slot) = fx_slot {
+        let mut fx: Vec<egui::Shape> = Vec::new();
+        // v0.2.502：KPI 瓦片悬停时表面向语义色轻染（置于背景之后、内容之前，随 hv 缓动）。
+        if hv > 0.004 {
+            fx.push(egui::Shape::Rect(egui::epaint::RectShape::filled(
+                r,
+                cr,
+                pt::a(tint, if dark { 0.055 } else { 0.035 } * hv),
+            )));
+        }
+        // v0.2.502：KPI 瓦片悬停时顶部语义色柔光随 hv 略增强，反馈更连贯。
+        if let Some(s) = glass_sheen(r, pt::R_CARD, pt::a(tint, (if dark { 0.070 } else { 0.055 }) + (if dark { 0.035 } else { 0.030 }) * hv), (r.height() * 0.32).min(48.0)) {
+            fx.push(s);
+        }
+        if let Some(s) = glass_corner_grad(r, pt::R_CARD, tint, if dark { 0.055 } else { 0.045 }) {
+            fx.push(s);
+        }
+        if !fx.is_empty() {
+            p.set(slot, egui::Shape::Vec(fx));
+        }
+    }
     pt::top_hl(p, r, pt::R_CARD, dark, 0.95);
     if hv > 0.001 {
         pt::glow(p, r, pt::R_CARD, tint, 0.30 * hv, 12);
@@ -3353,6 +3433,15 @@ fn plugin_badge(ui: &mut Ui, col: &Colors, kind: &str) -> (Color32, &'static str
         Stroke::new(1.0, pt::a(ktone.c500(), if col.dark { 0.42 } else { 0.30 })),
         StrokeKind::Inside,
     );
+    // v0.2.502：徽章底加顶部语义色玻璃棚光与内圈顶部受光，图标徽章更有立体层次。
+    if let Some(s) = glass_sheen(br, 8, pt::a(ktone.c500(), if col.dark { 0.20 } else { 0.12 }), br.height() * 0.55) {
+        p.add(s);
+    }
+    p.hline(
+        egui::Rangef::new(br.min.x + 5.0, br.max.x - 5.0),
+        br.min.y + 2.5,
+        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 26 } else { 96 })),
+    );
     pt::top_hl(p, br, 8, col.dark, 0.85);
     pt::icon(p, Rect::from_center_size(br.center(), Vec2::splat(15.0)), kic, tone, 1.55);
     (tone, klabel)
@@ -3447,6 +3536,7 @@ fn toggle_tip(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str, tip: &str) 
 /// v0.2.461：设置页「路由与出口」选项行——圆角淡底行框 + 悬停强调色内描边与顶部高光 + 刻度光晕。
 fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
     let dark = col.dark;
+    let row_slot = ui.painter().add(egui::Shape::Noop);
     let rr = egui::Frame::new()
         .fill(pt::mix(col.surface, col.ink, if dark { 0.03 } else { 0.018 }))
         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -3457,6 +3547,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
                 ui.allocate_ui_with_layout(Vec2::new(104.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    pt::glow(ui.painter(), ltk, 2, col.accent, if dark { 0.30 } else { 0.20 }, 5);
                     ui.painter().rect_filled(
                         Rect::from_min_size(Pos2::new(ltk.min.x - 2.0, ltk.min.y - 2.0), Vec2::new(7.0, 16.0)),
                         CornerRadius::same(4),
@@ -3472,6 +3563,30 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
     let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false);
     // v0.2.5xx：悬停描边 / 顶部高光做 120ms 缓动淡入（与 KPI 瓦片一致，静止后不再请求重绘）。
     let hv = ui.ctx().animate_bool_with_time(rr.response.id.with("rhov"), hov, 0.12);
+    // v0.2.502：设置行常态补一层微落影 + 悬停时行底淡染强调色玻璃态（缓动，静止不重绘）。
+    {
+        let p = ui.painter();
+        let sh = egui::Shadow {
+            offset: [0, 1],
+            blur: 3,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 9 }),
+        };
+        let mut back: Vec<egui::Shape> = vec![egui::Shape::Rect(sh.as_shape(r, 10))];
+        if hv > 0.004 {
+            let gl = egui::Shadow {
+                offset: [0, 1],
+                blur: 7,
+                spread: 0,
+                color: pt::a(col.accent, (if dark { 0.18 } else { 0.11 }) * hv),
+            };
+            back.push(egui::Shape::Rect(gl.as_shape(r, 10)));
+        }
+        p.set(row_slot, egui::Shape::Vec(back));
+        if hv > 0.004 {
+            p.rect_filled(r, CornerRadius::same(10), pt::a(col.accent, (if dark { 0.060 } else { 0.038 }) * hv));
+        }
+    }
     if hv > 0.004 {
         let p = ui.painter();
         p.rect(
@@ -3537,6 +3652,14 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
         *on = !*on;
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // v0.2.502：开关行悬停时行底淡染强调色 + 顶部柔光，作为「整行可点」的玻璃态反馈。
+    let tv_hv = ui.ctx().animate_bool_with_time(resp.id.with("tghov"), resp.hovered(), 0.12);
+    let wash_r = rect.expand2(Vec2::new(6.0, 2.0));
+    if tv_hv > 0.004 {
+        let wp = ui.painter();
+        wp.rect_filled(wash_r, CornerRadius::same(8), pt::a(col.accent, (if col.dark { 0.075 } else { 0.048 }) * tv_hv));
+        pt::top_hl(wp, wash_r, 8, col.dark, 0.45 * tv_hv);
+    }
     let p = ui.painter();
     let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.center().y - 10.0), Vec2::new(38.0, 20.0));
     let off = pt::mix(col.surface, col.ink, if col.dark { 0.24 } else { 0.17 });
@@ -3726,10 +3849,18 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         start, end, group_num(total as i64), group_num(limit as i64), page, pages
     ));
     let p = ui.painter().clone();
+    // v0.2.502：分页条整体收进玻璃底托（淡强调色染 + 微投影 + 顶部受光 + 优柔描边），与卡片玻璃语言统一。
+    pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 9 }));
+    p.rect_filled(rect, CornerRadius::same(10), pt::mix(col.surface, col.accent, if dark { 0.045 } else { 0.028 }));
+    if let Some(s) = glass_sheen(rect, 10, pt::a(col.accent, if dark { 0.055 } else { 0.042 }), rect.height() * 0.55) {
+        p.add(s);
+    }
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.22), 0.85)), StrokeKind::Inside);
+    pt::top_hl(&p, rect, 10, dark, 0.75);
     // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
     let f = pt::ui_font(12.0);
     let fb = pt::bold_font(12.0);
-    let mut x = rect.min.x + 2.0;
+    let mut x = rect.min.x + 12.0;
     let cy = rect.center().y;
     let segs: [(&str, bool, Color32); 5] = [
         ("第 ", false, col.muted),
@@ -3783,7 +3914,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     };
     let pw = 64.0;
     let gap = 6.0;
-    let next_x = rect.max.x - pw;
+    let next_x = rect.max.x - 8.0 - pw;
     let prev_x = next_x - gap - pw;
     // 页码胶囊（上一页/下一页 中间）
     let chip_w = 72.0;
@@ -3846,12 +3977,14 @@ fn empty_icon(text: &str) -> Icon {
 
 fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
     ui.add_space(8.0);
-    egui::Frame::new()
+    let mut eh_fx_slot = None;
+    let eh = egui::Frame::new()
         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.025 } else { 0.014 }))
         .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(16, 24))
         .show(ui, |ui| {
+            eh_fx_slot = Some(ui.painter().add(egui::Shape::Noop));
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 if loading {
@@ -3885,6 +4018,14 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                 }
             });
         });
+    // v0.2.5xx：空态面板补齐玻璃受光 —— 顶部强调色柔光 + 顶部高光发丝线。
+    let r = eh.response.rect;
+    if let Some(slot) = eh_fx_slot {
+        if let Some(s) = glass_sheen(r, 12, pt::a(col.accent, if col.dark { 0.070 } else { 0.055 }), (r.height() * 0.34).min(64.0)) {
+            ui.painter().set(slot, s);
+        }
+    }
+    pt::top_hl(ui.painter(), r, 12, col.dark, 0.70);
     ui.add_space(8.0);
 }
 
@@ -4075,6 +4216,8 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
 fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usize, mono: bool, size: f32, code: bool) -> egui::Response {
     let dark = col.dark;
     let bg = if dark { col.elevated } else { col.surface };
+    // v0.2.5xx：聚焦时在 Frame 背后叠一层强调色柔光，与单行输入框 / 搜索框统一。
+    let glow_slot = ui.painter().add(egui::Shape::Noop);
     // v0.2.442：多行文本域加外投影，与单行输入框层次统一。
     let out = egui::Frame::new()
         .fill(bg)
@@ -4108,6 +4251,13 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
     );
     if resp.has_focus() {
+        let gl = egui::Shadow {
+            offset: [0, 1],
+            blur: 11,
+            spread: 0,
+            color: pt::a(col.accent, if dark { 0.28 } else { 0.16 }),
+        };
+        ui.painter().set(glow_slot, egui::Shape::Rect(gl.as_shape(fr, 9)));
         ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.78)), StrokeKind::Inside);
         ui.painter().rect_stroke(fr.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
         ui.painter().rect_stroke(fr.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
@@ -4183,8 +4333,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let pop_w = pop_w.min(360.0);
     // v0.2.460：弹层改用强调色混合描边 + 双层投影（远距柔影 + 近距硬影）。
     let frame = egui::Frame::new()
-        .fill(col.surface)
-        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.18 } else { 0.10 })))
+        .fill(pt::mix(col.surface, col.accent, if dark { 0.040 } else { 0.020 }))
+        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.24 } else { 0.14 })))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(5, 5))
         .shadow(egui::Shadow {
@@ -4207,6 +4357,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
         .frame(frame)
         .show(|ui| {
+            // v0.2.502：下拉弹层玻璃顶层 —— 顶部强调色柔光棚 + 渐隐受光线，插在选项之上之前。
+            let pop_slot = ui.painter().add(egui::Shape::Noop);
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, opt) in options.iter().enumerate() {
                 let on = i == cur;
@@ -4242,6 +4394,27 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                     picked = Some(i);
                     egui::Popup::close_id(ui.ctx(), popup_id);
                 }
+            }
+            let pr = ui.min_rect().expand2(Vec2::new(5.0, 4.0));
+            let mut fx: Vec<egui::Shape> = Vec::new();
+            if let Some(s) = glass_sheen(pr, 12, pt::a(col.accent, if dark { 0.085 } else { 0.065 }), (pr.height() * 0.28).min(56.0)) {
+                fx.push(s);
+            }
+            if let Some(s) = glass_corner_grad(pr, 12, col.accent, if dark { 0.07 } else { 0.055 }) {
+                fx.push(s);
+            }
+            if !fx.is_empty() {
+                ui.painter().set(pop_slot, egui::Shape::Vec(fx));
+            }
+            pt::top_hl(ui.painter(), pr, 12, dark, 0.85);
+            if pr.width() > 36.0 {
+                let gw = ((pr.width() - 24.0) * 0.55).max(24.0);
+                pt::grad_rect_h(
+                    ui.painter(),
+                    Rect::from_min_size(Pos2::new(pr.min.x + 12.0, pr.min.y + 0.5), Vec2::new(gw, 1.5)),
+                    pt::a(col.accent, if dark { 0.62 } else { 0.48 }),
+                    pt::a(col.accent, 0.0),
+                );
             }
         });
     picked
@@ -4401,7 +4574,8 @@ fn tbl_rows(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + S
     let dark = col.dark;
     let surf = col.surface;
     // v0.2.472：表头带改为强调色淡染（略强于旧中性灰），让表头与数据行形成清晰层次。
-    let head = pt::mix(surf, col.accent, if dark { 0.085 } else { 0.050 });
+    // v0.2.502：表头带略加深并向表面方向收一档，与悬停行高亮层次拉开；数据行斑马纹保持通透。
+    let head = pt::mix(surf, col.accent, if dark { 0.115 } else { 0.066 });
     // v0.2.499：数据行改用「强调色微染 + 表面」替代纯灰斑马纹，行间层次更通透。
     let zebra = pt::mix(surf, col.accent, if dark { 0.030 } else { 0.018 });
     move |row: usize, _style: &egui::Style| -> Option<Color32> {
@@ -4443,8 +4617,8 @@ fn row_end(ui: &mut Ui) {
 /// v0.2.358：统一表头单元格（略深于 muted，小号加粗，表头带底色由 `tbl_rows` 提供）。
 fn th(ui: &mut Ui, col: &Colors, h: &str) {
     // v0.2.472：表头单元格加左侧强调刻度条，与卡片标题/页头刻度体系统一。
-    let c = pt::mix(col.muted, col.ink, if col.dark { 0.30 } else { 0.38 });
-    ui.horizontal(|ui| {
+    let c = pt::mix(col.muted, col.ink, if col.dark { 0.36 } else { 0.44 });
+    let band = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
         // v0.2.499：表头刻度条加一层柔光晕，与卡片标题 / 页头刻度光影统一。
@@ -4458,6 +4632,17 @@ fn th(ui: &mut Ui, col: &Colors, h: &str) {
         ui.label(RichText::new(h).size(11.4).strong().color(c))
             .on_hover_text(format!("列名：{}（行悬停可看完整说明）", h));
     });
+    // v0.2.502：表头单元底下补一条极淡的强调色渐隐受光线，强化表头带与数据行的分隔层次。
+    let br = band.response.rect;
+    let sw = br.width().min(72.0);
+    if sw > 8.0 {
+        pt::grad_rect_h(
+            ui.painter(),
+            Rect::from_min_size(Pos2::new(br.min.x, br.max.y + 1.0), Vec2::new(sw, 1.0)),
+            pt::a(col.accent, if col.dark { 0.50 } else { 0.38 }),
+            pt::a(col.accent, 0.0),
+        );
+    }
 }
 
 // =====================================================================
@@ -5303,18 +5488,21 @@ impl NativeApp {
                                     });
                                 let cr = chip.response.rect;
                                 let hov = ui.rect_contains_pointer(cr);
+                                // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与 Provider 区块模型芯片一致。
+                                let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("subm_hov"), hov, 0.12);
                                 let cp = ui.painter();
                                 cp.hline(
                                     egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
                                     cr.min.y + 1.0,
                                     Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
                                 );
-                                if hov {
+                                if chv > 0.004 {
+                                    pt::glow(cp, cr, 7, info, (if col.dark { 0.26 } else { 0.16 }) * chv, 7);
                                     cp.rect(
                                         cr,
                                         CornerRadius::same(7),
                                         Color32::TRANSPARENT,
-                                        Stroke::new(1.0, pt::a(info, 0.55)),
+                                        Stroke::new(1.0, pt::a(info, 0.55 * chv)),
                                         StrokeKind::Inside,
                                     );
                                 }
@@ -5708,7 +5896,8 @@ impl NativeApp {
             ui.label(RichText::new("网关地址").size(11.6).strong().color(col.muted));
             let gw = jstr(&data, "gateway_base");
             // v0.2.429：地址芯片重做 —— 9 圆角中性表面 + 微投影 + 0.95 细边，等宽 11.6 号。
-            egui::Frame::new()
+            // v0.2.502：网关地址芯片补顶部玻璃受光发丝线与顶缘高光。
+            let gw_chip = egui::Frame::new()
                 .fill(pt::mix(if col.dark { col.elevated } else { col.surface }, col.ink, if col.dark { 0.04 } else { 0.025 }))
                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.95)))
                 .corner_radius(CornerRadius::same(9))
@@ -5718,6 +5907,7 @@ impl NativeApp {
                     ui.label(RichText::new(gw).size(11.6).monospace().color(col.ink))
                         .on_hover_text(format!("网关基础地址：{}（客户端接入时填写的地址）", gw));
                 });
+            chip_lit(ui.painter(), gw_chip.response.rect, 9, col.dark);
             let conn_n = jint(&data, "connected");
             pill(ui, col, &format!("已连接 {}", group_num(conn_n)), if conn_n > 0 { col.ok() } else { col.muted });
         });
@@ -5770,14 +5960,22 @@ impl NativeApp {
                             ui.label(RichText::new(name).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
                             let cproto = jstr(c, "protocol");
                             // v0.2.450：协议改为等宽芯片（圆角 6、内边距 6/1），悬停说明保持。
-                            egui::Frame::new()
+                            // v0.2.502：协议芯片补微投影 + 玻璃受光，与其它页芯片统一。
+                            let cp_chip = egui::Frame::new()
                                 .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 1],
+                                    blur: 2,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(cproto).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(format!("协议：{}", cproto));
                                 });
+                            chip_lit(ui.painter(), cp_chip.response.rect, 6, col.dark);
                             let st_disp = if connected {
                                 if status.is_empty() || status == "connected" { "已连接" } else { status }
                             } else if status.is_empty() || status == "disconnected" {
@@ -5814,6 +6012,7 @@ impl NativeApp {
                 });
                 ui.add_space(6.0);
                 // v0.2.450：配置/地址信息行包入淡底面板，增加层次并弱化与上方头部的竞争。
+                let mut info_slot = None;
                 let info_frame = egui::Frame::new()
                     .fill(pt::mix(col.surface, col.ink, if col.dark { 0.04 } else { 0.022 }))
                     .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -5826,18 +6025,26 @@ impl NativeApp {
                         color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
                     })
                     .show(ui, |ui| {
+                        info_slot = Some(ui.painter().add(egui::Shape::Noop));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             kv(ui, col, "配置", jstr(c, "config_path"));
                             kv(ui, col, "地址", jstr(c, "base_url"));
                         });
                     });
-                let _ = info_frame;
+                let ir = info_frame.response.rect;
+                // v0.2.502：配置面板补顶部强调柔光棚 + 顶缘高光（插在内容之下），与生态内嵌面板统一。
+                if let Some(slot) = info_slot {
+                    if let Some(s) = glass_sheen(ir, 9, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (ir.height() * 0.45).min(30.0)) {
+                        ui.painter().set(slot, s);
+                    }
+                }
                 ui.painter().hline(
-                    egui::Rangef::new(info_frame.response.rect.min.x + 10.0, info_frame.response.rect.max.x - 10.0),
-                    info_frame.response.rect.min.y + 1.0,
+                    egui::Rangef::new(ir.min.x + 10.0, ir.max.x - 10.0),
+                    ir.min.y + 1.0,
                     Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 90 })),
                 );
+                pt::top_hl(ui.painter(), ir, 9, col.dark, 0.75);
             });
             ui.add_space(8.0);
         }
@@ -5994,7 +6201,7 @@ impl NativeApp {
                     let mkey = jstr(m, "key");
                     let mname = jstr(m, "model");
                     // v0.2.451：模型键改为等宽芯片，与账号运维/生态账本的模型芯片语言统一。
-                    egui::Frame::new()
+                    let mk_chip = egui::Frame::new()
                         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                         .corner_radius(CornerRadius::same(6))
@@ -6008,6 +6215,7 @@ impl NativeApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new(trunc(mkey, 52)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
                         });
+                    chip_lit(ui.painter(), mk_chip.response.rect, 6, col.dark);
                     ui.label(RichText::new(trunc(mname, 34)).size(11.6).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(mname);
                     let sp = jint(m, "spellings_count");
                     // v0.2.451：拼写数改为语义芯片（>0 信息色，0 弱化短横线）。
@@ -6179,7 +6387,7 @@ impl NativeApp {
                         let c_model = jstr(c, "model");
                         let c_acc = jstr(c, "account");
                         // v0.2.452：模型名改等宽芯片（与账号/模型/生态页语言统一）。
-                        egui::Frame::new()
+                        let cm_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
@@ -6193,11 +6401,12 @@ impl NativeApp {
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(c_model, 36)).size(11.4).strong().color(col.ink).monospace()).on_hover_text(c_model);
                             });
+                        chip_lit(ui.painter(), cm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(c_acc, 20)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(c_acc);
                         let ms = jint(c, "ms");
                         let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.info() } else { col.warn() };
                         // v0.2.452：耗时改语义色芯片。
-                        egui::Frame::new()
+                        let ms_chip = egui::Frame::new()
                             .fill(pt::a(ms_col, if col.dark { 0.12 } else { 0.07 }))
                             .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
                             .corner_radius(CornerRadius::same(6))
@@ -6206,6 +6415,7 @@ impl NativeApp {
                                 ui.label(RichText::new(format!("{} ms", group_num(ms))).size(10.8).strong().color(ms_col).monospace())
                                     .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 蓝色 · 其余警示色）", group_num(ms)));
                             });
+                        chip_lit(ui.painter(), ms_chip.response.rect, 6, col.dark);
                         let ttft = jint(c, "ttft_ms");
                         let ttft_txt = if ttft > 0 { format!("{} ms", group_num(ttft)) } else { "-".to_string() };
                         let ttft_lbl = ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { pt::a(col.ink, 0.88) } else { col.muted }).monospace());
@@ -6226,15 +6436,22 @@ impl NativeApp {
                         let c_in = jint(c, "prompt_tokens");
                         let c_out = jint(c, "completion_tokens");
                         // v0.2.452：Token 用量改淡底等宽芯片。
-                        egui::Frame::new()
+                        let tk_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} / {}", group_num(c_in), group_num(c_out))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
                                     .on_hover_text(format!("Token 用量：输入 {} · 输出 {}（合计 {}）", group_num(c_in), group_num(c_out), group_num(c_in + c_out)));
                             });
+                        chip_lit(ui.painter(), tk_chip.response.rect, 6, col.dark);
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                         // v0.2.487：重试后成功的请求标注「恢复成功」，悬停给尝试次数。
                         let c_rec = jbool(c, "recovered");
@@ -6283,15 +6500,31 @@ impl NativeApp {
                         };
                         let inc_tip = if inc == 0.0 { "本次签到无余额变动".to_string() } else { format!("本次签到入账：{}", inc_txt) };
                         // v0.2.452：入账改语义色芯片（正绿 / 负红 / 零淡灰）。
-                        egui::Frame::new()
+                        // v0.2.502：芯片补微落影 + 顶部受光发丝线（语义色芯片统一玻璃态）。
+                        let inc_chip = egui::Frame::new()
                             .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, if col.dark { 0.13 } else { 0.08 }) })
                             .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(inc_txt.clone()).size(10.8).strong().color(inc_col).monospace())
                                     .on_hover_text(inc_tip);
                             });
+                        let icr = inc_chip.response.rect;
+                        if inc != 0.0 {
+                            ui.painter().hline(
+                                egui::Rangef::new(icr.min.x + 4.0, icr.max.x - 4.0),
+                                icr.min.y + 1.0,
+                                Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 62 })),
+                            );
+                        }
+                        pt::top_hl(ui.painter(), icr, 6, col.dark, 0.55);
                         let rbal = jf(r, "balance");
                         ui.label(RichText::new(format!("{:.2}", rbal)).size(12.0).color(pt::a(col.ink, 0.90)).monospace())
                             .on_hover_text(format!("签到后余额：{:.2}", rbal));
@@ -6489,7 +6722,7 @@ impl NativeApp {
                         let h_model = jstr(r, "model");
                         let h_acc = jstr(r, "account");
                         // v0.2.454：模型名改等宽芯片（与监控流水 / 可用模型一致）。
-                        egui::Frame::new()
+                        let hm_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
@@ -6503,6 +6736,7 @@ impl NativeApp {
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(h_model, 30)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(h_model);
                             });
+                        chip_lit(ui.painter(), hm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(h_acc, 18)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(h_acc);
                         let ms = jint(r, "ms");
                         let ms_col = if ms <= 1500 {
@@ -6513,7 +6747,7 @@ impl NativeApp {
                             col.warn()
                         };
                         // v0.2.454：耗时改语义色芯片。
-                        egui::Frame::new()
+                        let hms_chip = egui::Frame::new()
                             .fill(pt::a(ms_col, if col.dark { 0.12 } else { 0.07 }))
                             .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
                             .corner_radius(CornerRadius::same(6))
@@ -6526,6 +6760,7 @@ impl NativeApp {
                                         if jint(r, "gen_ms") > 0 { format!(" · 生成阶段 {} ms", group_num(jint(r, "gen_ms"))) } else { String::new() }
                                     ));
                             });
+                        chip_lit(ui.painter(), hms_chip.response.rect, 6, col.dark);
                         // v0.2.487：生成速率列（completion_tokens / 生成阶段 ms）。
                         let r_gtps = jf(r, "gen_tps");
                         let r_gtps_txt = if r_gtps > 0.0 { format!("{:.1} t/s", r_gtps) } else { "-".to_string() };
@@ -6535,26 +6770,40 @@ impl NativeApp {
                             } else {
                                 "无生成速率（未返回 usage 输出 token，或非成功请求）".to_string()
                             });
-                        egui::Frame::new()
+                        let htk_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
                                     .on_hover_text(format!("Token：输入 {} · 输出 {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens"))));
                             });
+                        chip_lit(ui.painter(), htk_chip.response.rect, 6, col.dark);
                         let cost = jf(r, "cost_usd");
                         // v0.2.454：费用改芯片（有费用→信息蓝淡底，零费用→淡灰描边占位）。
-                        egui::Frame::new()
+                        let hcost_chip = egui::Frame::new()
                             .fill(if cost > 0.0 { pt::a(col.info(), if col.dark { 0.12 } else { 0.07 }) } else { pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }) })
                             .stroke(Stroke::new(1.0, if cost > 0.0 { pt::a(col.info(), if col.dark { 0.30 } else { 0.20 }) } else { pt::a(col.border, 0.72) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{:.4}", cost)).size(10.8).strong().color(if cost > 0.0 { col.info() } else { pt::a(col.muted, 0.85) }).monospace())
                                     .on_hover_text(if cost > 0.0 { format!("本次调用费用：${:.4}（美元）", cost) } else { "本次调用费用：$0.0000（未计费或免费模型）".to_string() });
                             });
+                        chip_lit(ui.painter(), hcost_chip.response.rect, 6, col.dark);
                         let r_rec = jbool(r, "recovered");
                         if ok && r_rec {
                             pill_tip(ui, col, "恢复成功", col.ok(), &format!("第 {} 次尝试成功（此前已有失败尝试）", jint(r, "attempt")));
@@ -6702,47 +6951,76 @@ impl NativeApp {
                         pill(ui, col, s_type_disp, col.info());
                         let s_acc = jint(s, "accounts");
                         // v0.2.453：数值列统一为芯片（中性淡底 / 正负语义色 / 等宽加粗 + 悬停说明）。
-                        egui::Frame::new()
+                        // v0.2.502：数值芯片补微落影 + 玻璃受光（顶部内受光线 / 顶缘高光），与调用历史表格芯片统一。
+                        let acc_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(s_acc)).size(10.8).strong().color(pt::a(col.ink, 0.92)).monospace())
                                     .on_hover_text(format!("站点内账号数：{} 个", group_num(s_acc)));
                             });
+                        chip_lit(ui.painter(), acc_chip.response.rect, 6, col.dark);
                         let inc = jf(s, "today_in");
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
                         let inc_txt = if inc == 0.0 { "—".to_string() } else { format!("{:+.2}", inc) };
-                        egui::Frame::new()
+                        let inc_chip2 = egui::Frame::new()
                             .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, if col.dark { 0.13 } else { 0.08 }) })
                             .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(inc_txt).size(10.8).strong().color(inc_col).monospace())
                                     .on_hover_text(format!("今日入账：{:+.2}", inc));
                             });
+                        chip_lit(ui.painter(), inc_chip2.response.rect, 6, col.dark);
                         let bal = jf(s, "balance");
-                        egui::Frame::new()
+                        let bal_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{:.2}", bal)).size(10.8).color(pt::a(col.ink, 0.92)).monospace())
                                     .on_hover_text(format!("当前余额：{:.2}", bal));
                             });
+                        chip_lit(ui.painter(), bal_chip.response.rect, 6, col.dark);
                         let tok = jf(s, "est_tokens") as i64;
-                        egui::Frame::new()
+                        let tok_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(tok)).size(10.8).color(if tok > 0 { pt::a(col.ink, 0.92) } else { pt::a(col.muted, 0.85) }).monospace())
                                     .on_hover_text(format!("估算可消耗 Token：{}", group_num(tok)));
                             });
+                        chip_lit(ui.painter(), tok_chip.response.rect, 6, col.dark);
                         let lr = jstr(s, "last_run");
                         if lr.is_empty() {
                             egui::Frame::new()
@@ -7007,14 +7285,22 @@ impl NativeApp {
                         for s in svis.iter().take(30) {
                             let url = jstr(s, "url");
                             // v0.2.452：出口地址改等宽芯片。
-                            egui::Frame::new()
+                            // v0.2.502：出口地址芯片补微落影 + 玻璃受光（与签到 / 调用历史数值芯片统一）。
+                            let url_chip = egui::Frame::new()
                                 .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 1],
+                                    blur: 2,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(&url, 36)).size(10.8).strong().color(col.ink).monospace()).on_hover_text(url);
                                 });
+                            chip_lit(ui.painter(), url_chip.response.rect, 6, col.dark);
                             let s_region = jstr(s, "region");
                             let s_region_disp = match s_region {
                                 "cn" => "国内",
@@ -7030,15 +7316,22 @@ impl NativeApp {
                             let lat = jint(s, "latency_ms");
                             let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.info() } else { col.warn() };
                             // v0.2.452：延迟改语义色芯片。
-                            egui::Frame::new()
+                            let lat_chip = egui::Frame::new()
                                 .fill(pt::a(lat_col, if col.dark { 0.12 } else { 0.07 }))
                                 .stroke(Stroke::new(1.0, pt::a(lat_col, if col.dark { 0.30 } else { 0.20 })))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 1],
+                                    blur: 2,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(format!("{} ms", group_num(lat))).size(10.8).strong().color(lat_col).monospace())
                                         .on_hover_text(if jint(s, "ok") <= 0 { format!("最近一次验证失败 · 记录延迟 {} ms", group_num(lat)) } else { format!("最近一次验证延迟：{} ms", group_num(lat)) });
                                 });
+                            chip_lit(ui.painter(), lat_chip.response.rect, 6, col.dark);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
@@ -7163,14 +7456,22 @@ impl NativeApp {
                         for p in filtered.iter().take(shown_n) {
                             let pid = jstr(p, "id");
                             // v0.2.447：模型名收进等宽芯片，与调用历史/站点表的芯片语言一致。
-                            egui::Frame::new()
+                            // v0.2.502：价格表模型芯片补微落影 + 玻璃受光，与其它页芯片统一。
+                            let pm_chip = egui::Frame::new()
                                 .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 1],
+                                    blur: 2,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(pid, 34)).size(11.0).color(col.ink).monospace()).on_hover_text(pid);
                                 });
+                            chip_lit(ui.painter(), pm_chip.response.rect, 6, col.dark);
                             let p_in = jf(p, "input_per_1m");
                             ui.label(RichText::new(format!("${:.3}", p_in)).size(11.8).strong().color(col.ink).monospace())
                                 .on_hover_text(format!("输入价格：${:.3} / 1M tokens", p_in));
@@ -7179,15 +7480,22 @@ impl NativeApp {
                                 .on_hover_text(format!("输出价格：${:.3} / 1M tokens", p_out));
                             let p_cache = jf(p, "cache_read_per_1m");
                             if p_cache > 0.0 {
-                                egui::Frame::new()
+                                let pc_chip = egui::Frame::new()
                                     .fill(pt::a(col.ok(), if col.dark { 0.14 } else { 0.085 }))
                                     .stroke(Stroke::new(1.0, pt::a(col.ok(), if col.dark { 0.32 } else { 0.24 })))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(6, 1))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 1],
+                                        blur: 2,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                    })
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(format!("${:.3}", p_cache)).size(10.8).color(col.ok()).monospace())
                                             .on_hover_text(format!("缓存读价格：${:.3} / 1M tokens", p_cache));
                                     });
+                                chip_lit(ui.painter(), pc_chip.response.rect, 6, col.dark);
                             } else {
                                 ui.label(RichText::new(format!("${:.3}", p_cache)).size(11.8).color(pt::a(col.muted, 0.85)).monospace())
                                     .on_hover_text("未提供缓存读取价格（按原价计费）".to_string());
@@ -7264,6 +7572,7 @@ impl NativeApp {
                 ui.add_space(7.0);
                 // v0.2.462：CA 信息块收进淡底内嵌面板（与设置页「系统与启动」面板语言一致）。
                 {
+                    let mut pnl_slot = None;
                     let pnl = egui::Frame::new()
                         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -7276,6 +7585,7 @@ impl NativeApp {
                             color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
                         })
                         .show(ui, |ui| {
+                            pnl_slot = Some(ui.painter().add(egui::Shape::Noop));
                             spec_rows(ui, col, &[
                                 ("CA 证书", jstr(&st, "ca_cert_path").to_string(), true),
                                 ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
@@ -7283,15 +7593,23 @@ impl NativeApp {
                             ]);
                         });
                     let pr = pnl.response.rect;
+                    // v0.2.502：内嵌面板补顶部强调柔光棚与顶部受光发丝线（插在内容之下），与玻璃卡片受光语言统一。
+                    if let Some(slot) = pnl_slot {
+                        if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (pr.height() * 0.45).min(34.0)) {
+                            ui.painter().set(slot, s);
+                        }
+                    }
                     ui.painter().hline(
                         egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
                         pr.min.y + 1.0,
                         Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
                     );
+                    pt::top_hl(ui.painter(), pr, 10, col.dark, 0.80);
                 }
                 ui.add_space(10.0);
                 card_title(ui, col, "系统状态", "");
                 {
+                    let mut pnl_slot = None;
                     let pnl = egui::Frame::new()
                         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -7304,6 +7622,7 @@ impl NativeApp {
                             color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
                         })
                         .show(ui, |ui| {
+                            pnl_slot = Some(ui.painter().add(egui::Shape::Noop));
                             spec_rows(ui, col, &[
                                 ("版本", jstr(&sys, "version").to_string(), true),
                                 ("开机自启", if jbool(&sys, "autostart") { "已开启".into() } else { "未开启".into() }, false),
@@ -7311,11 +7630,17 @@ impl NativeApp {
                             ]);
                         });
                     let pr = pnl.response.rect;
+                    if let Some(slot) = pnl_slot {
+                        if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (pr.height() * 0.45).min(34.0)) {
+                            ui.painter().set(slot, s);
+                        }
+                    }
                     ui.painter().hline(
                         egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
                         pr.min.y + 1.0,
                         Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
                     );
+                    pt::top_hl(ui.painter(), pr, 10, col.dark, 0.80);
                 }
                 ui.add_space(10.0);
                 card_title(ui, col, "按来源统计", "");
@@ -7331,16 +7656,22 @@ impl NativeApp {
                         let p = ui.painter().clone();
                         let pfull = jstr(pt_entry, "provider");
                         // v0.2.447：行悬停强调高亮 + 左侧刻度，弱化长列表的阅读负担。
-                        if resp.hovered() {
+                        // v0.2.502：悬停淡染 / 顶部受光 / 左侧刻度改为 120ms 缓动，刻度加柔光晕（静止不重绘）。
+                        let bhv = ui.ctx().animate_bool_with_time(resp.id.with("byp_hov"), resp.hovered(), 0.12);
+                        if bhv > 0.004 {
+                            let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
                             p.rect_filled(
-                                Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0)),
+                                bg_r,
                                 CornerRadius::same(6),
-                                pt::a(col.accent, if col.dark { 0.09 } else { 0.055 }),
+                                pt::a(col.accent, (if col.dark { 0.09 } else { 0.055 }) * bhv),
                             );
+                            pt::top_hl(&p, bg_r, 6, col.dark, 0.55 * bhv);
+                            let tick_r = Rect::from_min_size(Pos2::new(rr.min.x - 2.0, rr.center().y - 8.0), Vec2::new(3.0, 16.0));
+                            pt::glow(&p, tick_r, 2, col.accent, (if col.dark { 0.34 } else { 0.22 }) * bhv, 5);
                             p.rect_filled(
-                                Rect::from_min_size(Pos2::new(rr.min.x - 2.0, rr.center().y - 8.0), Vec2::new(3.0, 16.0)),
+                                tick_r,
                                 CornerRadius::same(2),
-                                col.accent,
+                                pt::a(col.accent, bhv),
                             );
                         }
                         let _ = resp.on_hover_text(format!(
@@ -7542,6 +7873,7 @@ impl NativeApp {
                         // v0.2.404：启用态标题行左侧语义刻度条（与总览浮层 / 卡片语言统一）
                         let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                         if on {
+                            pt::glow(ui.painter(), tick, 2, col.accent, if col.dark { 0.36 } else { 0.24 }, 6);
                             ui.painter().rect_filled(
                                 Rect::from_min_size(Pos2::new(tick.min.x - 2.0, tick.min.y - 2.0), Vec2::new(7.0, 16.0)),
                                 CornerRadius::same(4),
@@ -7553,6 +7885,13 @@ impl NativeApp {
                             CornerRadius::same(2),
                             if on { col.accent } else { pt::a(col.muted, 0.55) },
                         );
+                        if on {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(tick.min, Vec2::new(1.0, tick.height() * 0.5)),
+                                CornerRadius::same(1),
+                                pt::a(Color32::WHITE, if col.dark { 0.32 } else { 0.24 }),
+                            );
+                        }
                         let (ktone, klabel) = plugin_badge(ui, col, &kind);
                         let pname = jstr(p, "name");
                         ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
@@ -7761,20 +8100,30 @@ impl NativeApp {
                             hp.add(egui::Shape::Rect(gl.as_shape(card_r, 12)));
                         }
                     }
-                    if hov_card && !editing_prev {
+                    if hv > 0.004 {
+                        // v0.2.502：悬停内描边与顶部受光线改为随 hv 缓动，并叠一条顶部强调渐隐线贯穿卡片上沿。
                         let hp = ui.painter();
                         hp.rect(
                             card_r,
                             CornerRadius::same(12),
                             Color32::TRANSPARENT,
-                            Stroke::new(1.0, pt::a(col.accent, 0.42)),
+                            Stroke::new(1.0, pt::a(col.accent, 0.44 * hv)),
                             StrokeKind::Inside,
                         );
                         hp.hline(
                             egui::Rangef::new(card_r.min.x + 14.0, card_r.max.x - 14.0),
                             card_r.min.y + 1.0,
-                            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 60 })),
+                            Stroke::new(1.0, Color32::from_white_alpha((((if col.dark { 18.0 } else { 60.0 }) * hv).round()) as u8)),
                         );
+                        let gw = (card_r.width() - 24.0).max(0.0);
+                        if gw > 8.0 {
+                            pt::grad_rect_h(
+                                hp,
+                                Rect::from_min_size(Pos2::new(card_r.min.x + 12.0, card_r.max.y - 1.5), Vec2::new(gw, 1.5)),
+                                pt::a(col.accent, 0.0),
+                                pt::a(col.accent, (if col.dark { 0.72 } else { 0.58 }) * hv),
+                            );
+                        }
                     }
                     ui.add_space(8.0);
                 }
@@ -7821,6 +8170,7 @@ impl NativeApp {
                                 ui.spacing_mut().item_spacing.x = 7.0;
                                 let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                                 if has {
+                                    pt::glow(ui.painter(), tick, 2, col.accent, if col.dark { 0.36 } else { 0.24 }, 6);
                                     ui.painter().rect_filled(
                                         Rect::from_min_size(Pos2::new(tick.min.x - 2.0, tick.min.y - 2.0), Vec2::new(7.0, 16.0)),
                                         CornerRadius::same(4),
@@ -7828,6 +8178,13 @@ impl NativeApp {
                                     );
                                 }
                                 ui.painter().rect_filled(tick, CornerRadius::same(2), if has { col.accent } else { pt::a(col.muted, 0.55) });
+                                if has {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(tick.min, Vec2::new(1.0, tick.height() * 0.5)),
+                                        CornerRadius::same(1),
+                                        pt::a(Color32::WHITE, if col.dark { 0.32 } else { 0.24 }),
+                                    );
+                                }
                                 let (ktone, klabel) = plugin_badge(ui, col, &pkind);
                                 let pname = jstr(p, "name");
                                 ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
@@ -7898,20 +8255,30 @@ impl NativeApp {
                             hp.add(egui::Shape::Rect(gl.as_shape(card_r, 12)));
                         }
                     }
-                    if hov_card {
+                    if hv > 0.004 {
+                        // v0.2.502：悬停内描边 / 顶部受光线缓动 + 底部强调渐隐线，市场卡片悬停更有流光层次。
                         let hp = ui.painter();
                         hp.rect(
                             card_r,
                             CornerRadius::same(12),
                             Color32::TRANSPARENT,
-                            Stroke::new(1.0, pt::a(col.accent, 0.46)),
+                            Stroke::new(1.0, pt::a(col.accent, 0.48 * hv)),
                             StrokeKind::Inside,
                         );
                         hp.hline(
                             egui::Rangef::new(card_r.min.x + 14.0, card_r.max.x - 14.0),
                             card_r.min.y + 1.0,
-                            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 60 })),
+                            Stroke::new(1.0, Color32::from_white_alpha((((if col.dark { 18.0 } else { 60.0 }) * hv).round()) as u8)),
                         );
+                        let gw = (card_r.width() - 24.0).max(0.0);
+                        if gw > 8.0 {
+                            pt::grad_rect_h(
+                                hp,
+                                Rect::from_min_size(Pos2::new(card_r.min.x + 12.0, card_r.max.y - 1.5), Vec2::new(gw, 1.5)),
+                                pt::a(col.accent, 0.0),
+                                pt::a(col.accent, (if col.dark { 0.76 } else { 0.60 }) * hv),
+                            );
+                        }
                     }
                     ui.add_space(8.0);
                 }
@@ -8370,6 +8737,7 @@ impl NativeApp {
                     ("版本", self.version.to_string(), true),
                     ("隐私伪装统计", format!("已处理 {} 次 · {} 项", group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests")), group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items"))), false),
                 ];
+                let mut sf_slot = None;
                 let spec_frame = egui::Frame::new()
                     .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
                     .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -8382,25 +8750,30 @@ impl NativeApp {
                         color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
                     })
                     .show(ui, |ui| {
+                        sf_slot = Some(ui.painter().add(egui::Shape::Noop));
                         ui.set_width(ui.available_width());
                         for (i, (k, v, mono)) in rows.iter().enumerate() {
                             let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
                             let p = ui.painter().clone();
                             let cy = rr.center().y;
-                            let hov = resp.hovered();
+                            // v0.2.502：行悬停淡染 / 刻度 / 顶部高光 / 发丝线改 120ms 缓动，与 spec_rows 同步。
+                            let hv = ui.ctx().animate_bool_with_time(resp.id.with("sf_hov"), resp.hovered(), 0.12);
+                            let hov = hv > 0.004;
                             if hov {
+                                let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
                                 p.rect_filled(
-                                    Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0)),
+                                    bg_r,
                                     CornerRadius::same(6),
-                                    pt::a(col.accent, if col.dark { 0.09 } else { 0.055 }),
+                                    pt::a(col.accent, (if col.dark { 0.09 } else { 0.055 }) * hv),
                                 );
+                                pt::top_hl(&p, bg_r, 6, col.dark, 0.55 * hv);
                                 p.rect_filled(
                                     Rect::from_min_size(Pos2::new(rr.min.x - 2.0, cy - 6.0), Vec2::new(3.0, 12.0)),
                                     CornerRadius::same(2),
-                                    col.accent,
+                                    pt::a(col.accent, hv),
                                 );
                             }
-                            p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), if hov { pt::mix(col.muted, col.ink, 0.35) } else { col.muted });
+                            p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), pt::mix(col.muted, col.ink, 0.35 * hv));
                             let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
                             let show = fit_right(&p, v, &vf, rr.width() * 0.66);
                             p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
@@ -8409,17 +8782,31 @@ impl NativeApp {
                                 p.hline(
                                     egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0),
                                     rr.max.y - 0.5,
-                                    Stroke::new(1.0, if hov { pt::a(col.accent, 0.28) } else { pt::a(col.border, 0.45) }),
+                                    Stroke::new(1.0, pt::a(col.border, 0.45)),
                                 );
+                                if hov {
+                                    p.hline(
+                                        egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0),
+                                        rr.max.y - 0.5,
+                                        Stroke::new(1.0, pt::a(col.accent, 0.28 * hv)),
+                                    );
+                                }
                             }
                         }
                     });
                 let fr = spec_frame.response.rect;
+                // v0.2.502：信息面板补顶部强调柔光棚 + 顶部受光发丝线（插在内容之下）。
+                if let Some(slot) = sf_slot {
+                    if let Some(s) = glass_sheen(fr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (fr.height() * 0.45).min(34.0)) {
+                        ui.painter().set(slot, s);
+                    }
+                }
                 ui.painter().hline(
                     egui::Rangef::new(fr.min.x + 12.0, fr.max.x - 12.0),
                     fr.min.y + 1.0,
                     Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
                 );
+                pt::top_hl(ui.painter(), fr, 10, col.dark, 0.80);
             });
         });
         ui.add_space(10.0);
@@ -8591,7 +8978,7 @@ impl NativeApp {
                 // —— 反代通道开关（单独调动反代，可按名称/描述过滤）——
                 routing_row(ui, col, "反代通道", "单独控制允许承接的反代通道：可先按名称/描述过滤，点击禁用/启用（写入 reverse_disabled）", |ui| {
                     if reverse.is_empty() {
-                        ui.label(RichText::new("尚无已启用的反代通道").size(12.0).color(col.muted));
+                        empty_hint(ui, col, false, "尚无已启用的反代通道");
                     } else {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
@@ -8872,12 +9259,21 @@ impl NativeApp {
                                 let dark = col.dark;
                                 for row in rows.iter().take(8) {
                                     let sc = row.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                                    egui::Frame::new()
+                                    // v0.2.502：候选评分卡片玻璃化 —— 圆角 9 + 发丝落影 + 顶部高光 + 悬停淡染/强调描边（缓动）。
+                                    let mut ex_slot = None;
+                                    let ex_resp = egui::Frame::new()
                                         .fill(pt::mix(col.surface, col.ink, if dark { 0.035 } else { 0.02 }))
                                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.78)))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(9, 5))
+                                        .shadow(egui::Shadow {
+                                            offset: [0, 1],
+                                            blur: 3,
+                                            spread: 0,
+                                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 9 }),
+                                        })
                                         .show(ui, |ui| {
+                                            ex_slot = Some(ui.painter().add(egui::Shape::Noop));
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                                 ui.label(RichText::new(format!("{} / {}", jstr(row, "gid"), jstr(row, "acct"))).size(11.4).strong().color(col.ink).monospace())
@@ -8906,8 +9302,16 @@ impl NativeApp {
                                                         let nm = jstr(f, "name");
                                                         let mul = f.get("mul").and_then(Value::as_f64).unwrap_or(1.0);
                                                         let fcol = if mul > 1.05 { col.ok() } else if mul < 0.95 { col.warn() } else { col.muted };
-                                                        ui.label(RichText::new(format!("{} ×{:.2}", nm, mul)).size(10.6).color(fcol).monospace())
-                                                            .on_hover_text(format!("因子 {}：乘数 ×{:.2}（>1 加权 · <1 折减）", nm, mul));
+                                                        // v0.2.502：因子标签收进语义色淡染芯片（细描边 + 顶部受光），乘数层次一眼可辨。
+                                                        egui::Frame::new()
+                                                            .fill(pt::a(fcol, if dark { if mul > 1.05 || mul < 0.95 { 0.13 } else { 0.07 } } else if mul > 1.05 || mul < 0.95 { 0.085 } else { 0.045 }))
+                                                            .stroke(Stroke::new(1.0, pt::a(fcol, if mul > 1.05 || mul < 0.95 { if dark { 0.32 } else { 0.24 } } else { 0.34 })))
+                                                            .corner_radius(CornerRadius::same(5))
+                                                            .inner_margin(Margin::symmetric(5, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(RichText::new(format!("{} ×{:.2}", nm, mul)).size(10.6).color(fcol).monospace())
+                                                                    .on_hover_text(format!("因子 {}：乘数 ×{:.2}（>1 加权 · <1 折减）", nm, mul));
+                                                            });
                                                     }
                                                 });
                                             }
@@ -8917,6 +9321,20 @@ impl NativeApp {
                                                 }
                                             }
                                         });
+                                    let er = ex_resp.response.rect;
+                                    let ehv = ui.ctx().animate_bool_with_time(ex_resp.response.id.with("ex_hov"), ex_resp.response.hovered(), 0.12);
+                                    if ehv > 0.004 {
+                                        let ep = ui.painter();
+                                        ep.rect(er, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.42 * ehv)), StrokeKind::Inside);
+                                        ep.rect_filled(Rect::from_min_size(Pos2::new(er.min.x, er.min.y + 5.0), Vec2::new(2.5, (er.height() - 10.0).max(6.0))), CornerRadius::same(1), pt::a(col.accent, ehv));
+                                        if let Some(slot) = ex_slot {
+                                            if let Some(s) = glass_sheen(er, 9, pt::a(col.accent, (if dark { 0.075 } else { 0.055 }) * ehv), (er.height() * 0.45).min(30.0)) {
+                                                ep.set(slot, s);
+                                            }
+                                        }
+                                    }
+                                    pt::top_hl(ui.painter(), er, 9, dark, 0.65);
+                                    ui.add_space(3.0);
                                 }
                             }
                         }
@@ -8945,7 +9363,7 @@ impl NativeApp {
                             .on_hover_text(format!("{} ({})", kname, id));
                         let kmasked = jstr(k, "masked");
                         // v0.2.457：密钥遮罩收进等宽芯片（淡墨底 + 协描边 + 微投影），与模型键 / 站名芯片统一。
-                        egui::Frame::new()
+                        let km_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
@@ -8960,6 +9378,7 @@ impl NativeApp {
                                 ui.label(RichText::new(kmasked).size(11.0).color(pt::a(col.ink, 0.88)).monospace())
                                     .on_hover_text(format!("密钥：{}", kmasked));
                             });
+                        chip_lit(ui.painter(), km_chip.response.rect, 6, col.dark);
                         let used_today = jint(k, "used_today");
                         let total_reqs = jint(k, "total_reqs");
                         let use_tone = if total_reqs > 0 { col.info() } else { col.muted };

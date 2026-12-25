@@ -278,6 +278,8 @@ impl CallHistStore {
                     "total": r.get::<_, i64>(0)?,
                     "ok": r.get::<_, i64>(1)?,
                     "fail": r.get::<_, i64>(2)?,
+                    "fail_attempts": r.get::<_, i64>(2)?,
+                    "attempts": r.get::<_, i64>(0)?,
                     "avg_ms": r.get::<_, f64>(3)?,
                     "ttft_avg_ms": r.get::<_, f64>(4)?,
                     "prompt_tokens": r.get::<_, i64>(5)?,
@@ -303,25 +305,21 @@ impl CallHistStore {
             format!("{where_sql} AND ok=1")
         };
         let mut lats: Vec<u64> = Vec::new();
+        // 取最近 5 万条成功样本（按自增 id 倒序），再排序取分位。
+        // 旧写法 `ORDER BY ms DESC LIMIT 50000` 在超过 5 万条时只留下最慢的一批，分位会偏高。
         if let Ok(mut stmt) = conn.prepare(&format!(
-            "SELECT ms FROM call_history {ok_where} ORDER BY ms DESC LIMIT 50000"
+            "SELECT ms FROM call_history {ok_where} ORDER BY id DESC LIMIT 50000"
         )) {
             if let Ok(it) = stmt.query_map(args.as_slice(), |r| r.get::<_, i64>(0)) {
                 lats = it.flatten().filter(|v| *v > 0).map(|v| v as u64).collect();
             }
         }
         lats.sort_unstable();
-        let pct_at = |p: f64| -> u64 {
-            if lats.is_empty() {
-                return 0;
-            }
-            let idx = (((lats.len() - 1) as f64) * p).round() as usize;
-            lats[idx.min(lats.len() - 1)]
-        };
+        let pct_at = |p: f64| -> u64 { nearest_rank_pct(&lats, p) };
         let ok_n = lats.len() as u64;
-        let t2s_p50 = pct_at(0.50);
-        let t2s_p90 = pct_at(0.90);
-        let t2s_p95 = pct_at(0.95);
+        let t2s_p50 = pct_at(50.0);
+        let t2s_p90 = pct_at(90.0);
+        let t2s_p95 = pct_at(95.0);
         let recovered = summary.get("recovered").and_then(Value::as_i64).unwrap_or(0);
         let fail_n = summary.get("fail").and_then(Value::as_i64).unwrap_or(0);
         let ok_i = summary.get("ok").and_then(Value::as_i64).unwrap_or(0);
@@ -344,7 +342,7 @@ impl CallHistStore {
             o.insert("t2s_p50_ms".into(), json!(t2s_p50));
             o.insert("t2s_p90_ms".into(), json!(t2s_p90));
             o.insert("t2s_p95_ms".into(), json!(t2s_p95));
-            o.insert("t2s_p99_ms".into(), json!(pct_at(0.99)));
+            o.insert("t2s_p99_ms".into(), json!(pct_at(99.0)));
             o.insert("ok_n".into(), json!(ok_n));
             o.insert("recovery_rate_pct".into(), json!((recovery_rate * 10.0).round() / 10.0));
         }
@@ -571,7 +569,7 @@ fn open_ro(db_path: &Path) -> Result<Connection, String> {
 
 fn empty_summary() -> Value {
     json!({
-        "total": 0, "ok": 0, "fail": 0, "avg_ms": 0.0, "ttft_avg_ms": 0.0,
+        "total": 0, "ok": 0, "fail": 0, "fail_attempts": 0, "attempts": 0, "avg_ms": 0.0, "ttft_avg_ms": 0.0,
         "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0,
         "ok_avg_ms": 0.0, "gen_tps_avg": 0.0, "recovered": 0, "ttft_stream_avg_ms": 0.0,
         "ttft_legacy_avg_ms": 0.0, "success_pct": 0.0, "fail_pct": 0.0,
@@ -587,8 +585,33 @@ fn empty_page(enabled: bool) -> Value {
     })
 }
 
+/// 近邻秩百分位（`p` 取 0–100，口径同 `history::RouteMetric::percentile_sorted`）：
+/// 空样本返回 0，`idx = ceil(p/100 * n) - 1` 并夹到 `n-1`，单元素返回该元素本身。
+fn nearest_rank_pct(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let n = sorted.len();
+    let idx = ((p / 100.0 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    sorted[idx]
+}
+
+/// 把调用记录的毫秒时间戳格式化为本地 `YYYY-MM-DD HH:MM:SS`（CSV `time` 列用）。
+fn fmt_ts_local(ts_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ts_ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
+    // 含 CR 也必须加引号（Excel / 严格 RFC 4180 解析器会把裸 CR 当成截断）。
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -605,13 +628,8 @@ fn csv_line(r: &Value) -> String {
             .unwrap_or_default()
     };
     let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
-    let time = chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default();
+    // ts 是毫秒时间戳（1_700_000_000_000 级）；旧实现当秒传给 from_timestamp 会得到空字符串。
+    let time = fmt_ts_local(ts);
     let b = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
     let n = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0).to_string();
     [
@@ -853,6 +871,10 @@ mod tests {
         let v = store.query(&CallHistQuery::default());
         assert_eq!(v["total"], 3, "{v}");
         assert_eq!(v["summary"]["ttft_stream_avg_ms"], 200.0);
+        // 两条 ok 记录 ms 都是 500：分位（空/单/多元素边界由 nearest_rank_pct 单测覆盖）应为 500。
+        assert_eq!(v["summary"]["ok_n"], 2);
+        assert_eq!(v["summary"]["t2s_p50_ms"], 500);
+        assert_eq!(v["summary"]["t2s_p99_ms"], 500);
         let q429 = CallHistQuery {
             status: Some(429),
             ..Default::default()
@@ -868,6 +890,75 @@ mod tests {
         store.clear().unwrap();
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_time_column_formats_millisecond_timestamp() {
+        let row = json!({
+            "id": 1i64,
+            "ts": 1_700_000_000_000i64,
+            "gid": "g1",
+            "provider": "api.openai.com",
+            "model": "gpt-4o",
+            "account": "acct1",
+            "stream": false,
+            "ms": 500,
+            "ok": true,
+            "note": "",
+            "protocol": "chat",
+            "req_model": "gpt-4o",
+            "real_model": "gpt-4o",
+            "status": 200,
+            "ttft_ms": 0,
+            "prompt_tokens": 1,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "client_key": "",
+            "proxy": "",
+            "attempt": 1,
+            "err_kind": "",
+            "cost_usd": 0.0,
+            "total_ms": 500,
+            "gen_ms": 500,
+            "gen_tps": 4.0,
+            "recovered": false,
+        });
+        let line = csv_line(&row);
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols[0], "1700000000000");
+        // time 列应按毫秒解释：格式为 `YYYY-MM-DD HH:MM:SS` 而非空串。
+        assert_eq!(cols[1], fmt_ts_local(1_700_000_000_000));
+        assert_eq!(cols[1].len(), 19, "time 列格式不对: {}", cols[1]);
+        assert!(cols[1].starts_with("2023-11-"), "{}", cols[1]);
+        // 0 是合法时间戳（1970-01-01 本地时区）；超出 chrono 范围的极端值不 panic，返回空串。
+        assert_eq!(fmt_ts_local(0).len(), 19);
+        assert_eq!(fmt_ts_local(i64::MAX), "");
+    }
+
+    #[test]
+    fn csv_escape_quotes_cr_lf_comma_and_quote() {
+        assert_eq!(csv_escape("plain"), "plain");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_escape("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(csv_escape("line1\rline2"), "\"line1\rline2\"");
+        assert_eq!(csv_escape("crlf\r\nend"), "\"crlf\r\nend\"");
+    }
+
+    #[test]
+    fn nearest_rank_pct_handles_empty_single_and_boundaries() {
+        assert_eq!(nearest_rank_pct(&[], 50.0), 0);
+        assert_eq!(nearest_rank_pct(&[], 99.0), 0);
+        assert_eq!(nearest_rank_pct(&[42], 50.0), 42);
+        assert_eq!(nearest_rank_pct(&[42], 90.0), 42);
+        assert_eq!(nearest_rank_pct(&[42], 99.0), 42);
+        let v = [10u64, 20, 30, 40, 50];
+        assert_eq!(nearest_rank_pct(&v, 50.0), 30);
+        assert_eq!(nearest_rank_pct(&v, 90.0), 50);
+        assert_eq!(nearest_rank_pct(&v, 95.0), 50);
+        assert_eq!(nearest_rank_pct(&v, 99.0), 50);
+        assert_eq!(nearest_rank_pct(&v, 0.0), 10);
+        assert_eq!(nearest_rank_pct(&v, 100.0), 50);
     }
 
     #[test]
@@ -906,6 +997,11 @@ mod tests {
         assert_eq!(empty["success_pct"], 0.0);
         assert_eq!(empty["fail_pct"], 0.0);
         assert_eq!(empty["ttft_legacy_avg_ms"], 0.0);
+        // 与 /api/calls、/api/stats.summary 对齐的别名（空库必须为 0 且不为 null）。
+        assert_eq!(empty["attempts"], 0);
+        assert_eq!(empty["fail_attempts"], 0);
+        assert_eq!(v["summary"]["attempts"], 1);
+        assert_eq!(v["summary"]["fail_attempts"], 0);
         // CSV 导出含表头与数据行
         let csv = store.export_csv(&CallHistQuery::default());
         assert!(csv.starts_with("ts,time,"));
