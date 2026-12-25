@@ -65116,6 +65116,52 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen135.png`（1891×1010，已收回托盘）：运行概览页正常渲染（v0.2.487 状态、服务运行中、模块管理 14 块、五格核心指标正常、请求吞吐趋势空态与健康度环形图正常，health 卡描述已更新为「成功率 · 商汤承接 · 首字 · 成功耗时 · 出口地域」）。
 - 本版内容（§4.590.2）：统计口径全面对齐成熟网关实践：后端 `gw-runtime/state.rs`、`gw-api/{history,relay,callhist,admin}.rs` 修正 TTFT 仅记流式成功、流式尾部 usage 解析 Token、`total_ms/gen_ms/gen_tps/recovered`、`is_primary` 与 registry 主力集合一致，并派生 `success_pct / primary_success_pct / other_success_pct / primary_share_pct / primary_token_share_pct / ok_avg_ms / t2s_p50|p90|p95_ms / gen_tps / e2e_tps / recovery_rate_pct` 与顶层 `sla` 摘要；`callhist` 新增 4 列（旧库自动迁移）与成功耗时 P50/P90/P95/P99 汇总；桌面端 `ovmods.rs` 健康度卡 bar/detail 模式展示 SLA 行，`ovmods/extra.rs` 热门调度与最近调用卡展示成功率 / 商汤承接 / 首字 / 生成速率 / 恢复，`ui.rs` 监控与流水、调用历史页 KPI、速率列与「恢复成功」徽章，`dash.rs` 模板描述同步。
 
+## 4.591 v0.2.488：自绘 UI 全面视觉重做 —— 8 套主题色板重塑 · 扁平组件语言与布局收敛 · Lucide 图标字体替换手绘图标 · 悬停 / 选中 / 主题切换动效（视觉重做第一百二十五批）
+
+### 4.591.1 背景
+
+- 用户反馈：「ui不协调，配色太丑，组件布局混乱，图标感觉跟小学生画的一样，动效几乎没有」。原自绘 UI（egui/eframe + glow，`crates/gw-desktop/src/{theme,paint,ui}.rs` 与 `ui/ov*.rs`）存在四类问题：
+  1. **配色**：8 套主题的中性色带冷蓝偏色（如雅白 `[240,242,246]` 画布 + `[253,254,253]` 硬编码近白顶栏）、强调色过饱和（天空蓝 / 翡翠绿 / 洋红）且缺少统一色阶，深色主题表面带明显蓝调，产生「脏、花」的观感。
+  2. **布局与装饰**：顶栏叠了渐隐带贴图 + 顶部 2px 渐变条 + 落影；侧栏叠顶部光晕贴图；卡片 / KPI / 胶囊 / 按钮普遍带双层投影、白色高光线、外扩光环、底部三段渐隐线；主视觉 Hero 卡与五联 KPI 卡是多色极光径向渐变，界面「彩虹化」、层次互相抢戏。
+  3. **图标**：`paint.rs` 中 36 个 `Icon` 变体全部用手绘线段 / 圆弧 / 折线拼成（`struct Ico` 的 `ln/arc/poly`），线宽与比例不统一，呈现「小学生画图」观感。
+  4. **动效**：除视图切换 160ms 淡入、总览卡片入场 / 悬停上浮、数字递增外，顶栏工具按钮、侧栏导航、窗口按钮、搜索框、主题按钮等全部是瞬时硬切，没有悬停过渡、选中指示条滑动、主题切换过渡。
+- 约束：纯 Rust egui/eframe 0.38.1 + glow，不改 `desktop/` React 面板；保留 8 套主题与全部交互行为、控件 ID、提示文案；所有动效空闲时必须停止请求重绘（保持空载 CPU 接近 0）。
+
+### 4.591.2 改动
+
+- **`crates/gw-desktop/assets/lucide.ttf`（新增，679,720 B）**：内嵌 Lucide 线性图标字体（UPM 1000，1544 个预描边轮廓字形），经 `include_bytes!` 编入二进制，零外部文件依赖。
+- **`crates/gw-desktop/src/theme.rs`**：
+  - 重塑 8 套主题色板（保持 id / label / 顺序不变），统一为「中性灰阶 + 单一克制强调色」：
+    - 雅白云母（浅）：canvas `[243,245,248]` / sidebar `[250,251,253]` / surface `[255,255,255]` / elevated `[246,248,251]` / ink `[24,27,34]` / muted `[100,108,122]` / border `[224,229,236]` / accent `[37,99,235]`；
+    - 石墨轻雾（浅）：`[230,232,237]` / `[237,239,243]` / `[250,250,251]` / `[240,242,246]` / ink `[25,28,35]` / muted `[88,97,112]` / border `[208,213,222]` / accent 由亮蓝改为石墨蓝灰 `[51,65,85]`；
+    - 深邃炭黑（深）：canvas `[10,10,12]` … elevated `[30,30,35]`，accent 由天空蓝改为靛蓝 `[129,140,248]`；
+    - 暗夜极光（深）：accent `[96,165,250]`，表面蓝调收敛；
+    - 墨韵松林（深）：accent `[72,199,142]`；
+    - 樱雾晨光（浅）：accent `[196,64,120]`；
+    - 戈壁暖沙（浅）：accent `[173,92,38]`；
+    - 北境冷杉（深）：沿用 `[136,192,208]`。
+  - 新增 `pub fn icon_font(size) -> FontId`（`FontFamily::Name("icon")`）；`install_fonts` 末尾通过 `FontInsert::new("lucide-icon", FontData::from_static(include_bytes!("../assets/lucide.ttf")), …)` 将图标字体注册为独立字体族 `icon`（`FontPriority::Highest`）。
+- **`crates/gw-desktop/src/paint.rs`**：
+  - **图标**：删除 `struct Ico` 与 36 个手绘 match 分支，改为 `pub fn icon_glyph(kind: Icon) -> char` 码点映射 + `icon()` 用 `layout_no_wrap` 居中绘制字形（尺寸按 `rect` 较大边 × 1.12 × 由旧 `sw` 参数推导的轻度缩放系数）；`Icon` 枚举与 `icon()`/`boxed()` 签名保持不变，全部调用点无需改动。
+  - **语义色助手去硬编码**：`title_bg = col.surface`、`side_bg = col.sidebar`、`card_bg = col.surface`、`hairline = mix(border, surface, dark ? 0.26 : 0.30)`，不再写死近白冷灰。
+  - **`Grads::build` 贴图去彩虹化（字段名全部保留）**：`hero` 改为中性表面 + 两层极淡强调色径向晕；`tone[5]` 由五色极光改为中性表面 + 约 2.6%~3.4% 语义色倾向；`tele`、`band` 改为纯中性底色；`active` 降低强调混入；`canvas` 去掉顶部压暗带、左上强调晕减弱至 2.8%/5%。`linear_v` 标注 `#[allow(dead_code)]`；同时给既有的 `sky*`/`indigo500`/`zinc900` 与 `Grads` 旧字段加 `#[allow(dead_code)]`、移除不再使用的 `Vec2` 导入，使警告数从 109 回落到 100（基线 92）。
+- **`crates/gw-desktop/src/ui.rs`**（8,879 → 8,611 行）：
+  - **顶栏 `top_bar` 重写**：去渐隐带 / 顶部渐变条 / 落影，改为平实 `title_bg` + 单条底线；Logo 去投影；接口地址胶囊改 1px 描边 + 淡绿点 + 悬停平滑染强调色与复制图标淡入；窗口三键（关闭 / 最大化 / 最小化）与工具按钮（置顶 / 设置 / 刷新 / 命令面板）及主题胶囊全部改为 `ctx.animate_bool_with_time(…, 0.12~0.14s)` 驱动的悬停过渡（底色 / 描边 / 图标色连续插值），置顶等激活态改为淡强调底 + 细边（去多层光晕、光环、圆点、白高光）；搜索框扁平化：单层 1px 描边 + 聚焦单层柔和外环，去投影与双光环。
+  - **侧栏 `sidebar` 重写**：去光晕贴图与 `grads.active` 双层投影，改平实底色 + 右侧发丝线；分组标签只留文字；导航行悬停用 `animate_bool_with_time` 0.12s 平滑加灰；选中行 = 强调色淡底圆角块 + 强调色图标 + 加粗墨色标题 + 淡强调徽标；**新增选中指示条滑动动画** —— 左侧 3px 强调色圆角条按指数插值（0.28）滑向当前选中行，到位后停止请求重绘；徽标去掉投影与高光线；底部遥测卡扁平化（单层表面 + 1px 边），绿点改为光晕 + 实心点两层，两个快捷按钮（主题 / 配置目录）改为动画悬停并保留全部 ID 与行为。
+  - **基础控件扁平化**：`page_header` 去双层光晕，单条 3×26 强调竖条 + 22pt 标题 + 底线短强调段；`card` 单层 `[0,1]/4` 轻投影 + 1px 混合描边、去顶部白高光线；`card_title` 单条 3×14 强调竖标（去光晕）；`kpi` 改中性表面 + 细色标 + 悬停动画叠加语义色淡光晕与描边；`pill_core` 去高光线与高光点；`btn_primary / btn_soft / btn_small / btn_primary_enabled / btn_ghost / btn_danger` 全部去投影槽位与白色顶部高光线、改为扁平填充 + 描边层次；`plugin_badge` 与 `chip` 去投影 / 高光线 / 外细环。
+  - **动效新增**：主题切换交叉淡入 —— 新增 `theme_fade: Instant` / `theme_from: usize` 字段，`cycle_theme` 与设置页主题卡点击均记录旧主题并触发，在 `App::ui` 末尾以 `Order::Foreground` 图层用旧主题画布色 220ms 三次缓出淡出覆盖，结束后不再请求重绘；视图切换淡入由 160ms 延长为 200ms 并叠加 6pt 轻微上滑（`multiply_opacity(e)` + `add_space((1-e)*6)`）。
+- **`crates/gw-desktop/src/ui/ov.rs`**：总览卡片外壳去顶部白高光线、圆角统一 14 → 12，双层落影合并为单层克制投影（悬停仅小幅加深）；保留入场 / 悬停 / 玻璃等既有动效逻辑。
+- **`crates/gw-desktop/src/ui/ovmods.rs`**：`head_pill`、`seg` 分段控件、`kpi` 五联卡全部去投影 / 高光线 / 凹槽暗线 / 多层光晕；KPI 瓦片左侧改为单条 3×12 语义色标、图标容器由 32 → 30 且扁平化；进度条去掉末端白色高光点；`row_click` 保留并标注 `#[allow(dead_code)]`。
+
+### 4.591.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0），`gw-desktop` 警告 100 条（基线 92；新增均为既有死代码类 `#[allow(dead_code)]` 处理后的残留，见 §4.591.2，无新增错误）。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.591.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

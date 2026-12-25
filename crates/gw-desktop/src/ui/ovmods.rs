@@ -47,9 +47,8 @@ fn head_pill(p: &Painter, col: &Colors, right: f32, y: f32, label: &str, fg: Col
     let f = pt::ui_font(11.0);
     let tw = pt::tw(p, label, &f);
     let r = Rect::from_min_size(Pos2::new(right - tw - 20.0, y), Vec2::new(tw + 20.0, 22.0));
-    pt::shadow(p, r, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 44 } else { 14 }));
-    pt::boxed(p, r, 11, pt::a(fg, if col.dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(fg, 0.32)));
-    p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 20 } else { 70 })));
+    // v0.2.488：扁平状态胶囊 —— 淡语义底 + 细边，去掉投影与高光线。
+    pt::boxed(p, r, 11, pt::a(fg, if col.dark { 0.16 } else { 0.10 }), Stroke::new(1.0, pt::a(fg, 0.30)));
     p.text(r.center(), Align2::CENTER_CENTER, label, f, fg);
 }
 
@@ -60,24 +59,13 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let dark = col.dark;
     let n = labels.len().max(1) as f32;
     let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
-    // v0.2.466：轨道加微投影、内凹顶部暗线与底部高光，强化「凹槽 + 滑块」的层次对比。
-    pt::shadow(ui.painter(), rect, 12, [0, 2], 6, Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 38 } else { 12 }));
+    // v0.2.488：分段控件扁平化 —— 纯中性轨道 + 单层描边，去掉投影 / 凹线 / 高光线。
     pt::boxed(
         ui.painter(),
         rect,
         12,
         track_fill,
         Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 })),
-    );
-    ui.painter().hline(
-        egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
-        rect.min.y + 1.0,
-        Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.08 })),
-    );
-    ui.painter().hline(
-        egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
-        rect.max.y - 1.5,
-        Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 80 })),
     );
     let inset = 3.0;
     let inner = rect.shrink(inset);
@@ -94,16 +82,10 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         let hov = resp.hovered();
         let p = ui.painter();
         if on {
-            let thumb = pt::mix(col.surface, col.accent, if dark { 0.22 } else { 0.11 });
-            pt::shadow(p, r, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
-            pt::shadow(p, r, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 58 } else { 18 }));
-            pt::boxed(p, r, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.58 } else { 0.48 })));
-            p.hline(egui::Rangef::new(r.min.x + 6.0, r.max.x - 6.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 34 } else { 92 })));
-            p.hline(egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0), r.max.y - 1.5, Stroke::new(1.0, pt::a(col.accent, 0.32)));
+            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
+            pt::boxed(p, r, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.52 } else { 0.42 })));
         } else if hov {
-            pt::shadow(p, r, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
-            pt::boxed(p, r, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.30)));
-            p.hline(egui::Rangef::new(r.min.x + 6.0, r.max.x - 6.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 66 })));
+            pt::boxed(p, r, 9, pt::mix(track_fill, col.accent, if dark { 0.12 } else { 0.07 }), Stroke::new(1.0, pt::a(col.accent, 0.26)));
         }
         p_text(p, l, r.center(), 11.0, on, if on { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
@@ -119,6 +101,7 @@ fn p_text(p: &Painter, s: &str, center: Pos2, size: f32, bold: bool, color: Colo
 }
 
 /// 行内「名称 …… 值」明细行；返回是否点击。
+#[allow(dead_code)]
 fn row_click(ui: &mut Ui, r: Rect, id: egui::Id, col: &Colors) -> bool {
     let resp = ui.interact(r, id, Sense::click());
     if resp.hovered() {
@@ -492,27 +475,23 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let draw = cr.translate(Vec2::new(0.0, lift));
         let tone_c = if dark { tone.c500() } else { tone.c600() };
         let tex = &app.grads.tone[i % app.grads.tone.len()];
-        // v0.2.427：瓦片层次重做 —— 分层投影（悬停叠加语义色光晕）、16 圆角语义色描边、顶部玻璃高光。
+        // v0.2.488：瓦片扁平化 —— 单层克制投影 + 中性描边（悬停浅染语义色），去掉顶部高光线与多层光晕。
         if hov {
-            pt::shadow(p, draw, 16, [0, 6], 16, pt::a(tone.c500(), if dark { 0.26 } else { 0.18 }));
-            pt::shadow(p, draw, 16, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 22 }));
+            pt::shadow(p, draw, 12, [0, 4], 12, pt::a(tone.c500(), if dark { 0.16 } else { 0.10 }));
+            pt::shadow(p, draw, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 18 }));
         } else {
-            pt::shadow(p, draw, 16, [0, 2], 8, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
+            pt::shadow(p, draw, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 14 }));
         }
-        let edge = if hov { pt::a(tone.c500(), if dark { 0.62 } else { 0.50 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
-        pt::paint_tex(p, tex, draw, 16, Stroke::new(1.0, edge));
-        p.hline(egui::Rangef::new(draw.min.x + 15.0, draw.max.x - 15.0), draw.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 78 })));
-        // 左侧细色条 + 柔光晕
-        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 13.0, draw.min.y + 11.0), Vec2::new(7.0, 16.0)), CornerRadius::same(4), pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }));
-        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.min.y + 13.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), tone.c500());
-        pt::tl(p, label, draw.min.x + 27.0, draw.min.y + 19.0, 11.5, true, col.muted);
-        // 图标胶囊：语义色淡底 + 同色细边 + 柔光投影
-        let ib = Rect::from_min_size(Pos2::new(draw.max.x - 46.0, draw.min.y + 10.0), Vec2::splat(32.0));
-        pt::shadow(p, ib, 10, [0, 2], 5, pt::a(tone.c500(), if dark { 0.26 } else { if hov { 0.22 } else { 0.14 } }));
-        p.rect_filled(ib, CornerRadius::same(10), pt::a(tone.c500(), if dark { if hov { 0.22 } else { 0.16 } } else { if hov { 0.15 } else { 0.11 } }));
-        p.rect_stroke(ib, CornerRadius::same(10), Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.34 } else { 0.26 })), StrokeKind::Inside);
-        p.hline(egui::Rangef::new(ib.min.x + 7.0, ib.max.x - 7.0), ib.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 96 })));
-        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(16.0)), *icon, tone_c, 1.55);
+        let edge = if hov { pt::a(pt::mix(col.border, tone.c500(), 0.45), if dark { 0.72 } else { 0.60 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
+        pt::paint_tex(p, tex, draw, 12, Stroke::new(1.0, edge));
+        // 左侧单条细色标
+        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 14.0, draw.min.y + 13.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), tone.c500());
+        pt::tl(p, label, draw.min.x + 23.0, draw.min.y + 19.0, 11.5, true, col.muted);
+        // 图标容器：扁平语义淡底 + 细边
+        let ib = Rect::from_min_size(Pos2::new(draw.max.x - 44.0, draw.min.y + 11.0), Vec2::splat(30.0));
+        p.rect_filled(ib, CornerRadius::same(9), pt::a(tone.c500(), if dark { if hov { 0.20 } else { 0.14 } } else { if hov { 0.13 } else { 0.09 } }));
+        p.rect_stroke(ib, CornerRadius::same(9), Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
+        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), *icon, tone_c, 1.55);
         let v = if do_count {
             ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.6) as f64
         } else {
@@ -542,7 +521,6 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             let fw = (trk.width() * ratio).max(4.0).min(trk.width());
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
             p.rect_filled(fill, CornerRadius::same(2), if dark { tone.c500() } else { tone.c600() });
-            p.circle_filled(Pos2::new(fill.max.x - 2.0, fill.center().y), 2.0, Color32::from_white_alpha(if dark { 200 } else { 140 }));
         }
         if hov {
             let ab = Rect::from_min_size(Pos2::new(draw.max.x - 32.0, draw.max.y - 28.0), Vec2::splat(18.0));

@@ -5,29 +5,35 @@
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Vec2,
+    TextureHandle, TextureOptions,
 };
 use eframe::egui::{epaint::RectShape, ColorImage};
 
-pub use crate::theme::{bold_font, mono_font, ui_font};
+pub use crate::theme::{bold_font, icon_font, mono_font, ui_font};
 use crate::theme::{Colors, Tone};
 
 // ---------- 语义色 ----------
+#[allow(dead_code)]
 pub fn sky400() -> Color32 {
     Color32::from_rgb(56, 189, 248)
 }
+#[allow(dead_code)]
 pub fn sky500() -> Color32 {
     Color32::from_rgb(14, 165, 233)
 }
+#[allow(dead_code)]
 pub fn sky600() -> Color32 {
     Color32::from_rgb(2, 132, 199)
 }
+#[allow(dead_code)]
 pub fn sky700() -> Color32 {
     Color32::from_rgb(3, 105, 161)
 }
+#[allow(dead_code)]
 pub fn indigo500() -> Color32 {
     Color32::from_rgb(99, 102, 241)
 }
+#[allow(dead_code)]
 pub fn zinc900() -> Color32 {
     Color32::from_rgb(24, 24, 27)
 }
@@ -47,36 +53,21 @@ pub fn mix(x: Color32, y: Color32, t: f32) -> Color32 {
 }
 
 pub fn title_bg(col: &Colors) -> Color32 {
-    if col.dark {
-        col.surface
-    } else {
-        Color32::from_rgb(253, 254, 253)
-    }
+    col.surface
 }
 
 pub fn side_bg(col: &Colors) -> Color32 {
-    if col.dark {
-        col.sidebar
-    } else {
-        Color32::from_rgb(253, 254, 254)
-    }
+    col.sidebar
 }
 
+/// v0.2.488：发丝线统一由主题边框色推导，不再写死冷灰。
 pub fn hairline(col: &Colors) -> Color32 {
-    if col.dark {
-        col.border
-    } else {
-        Color32::from_rgb(232, 237, 243)
-    }
+    mix(col.border, col.surface, if col.dark { 0.25 } else { 0.30 })
 }
 
-/// 卡片底色（略偏冷白，对应 .apple-card 的 surface 叠在画布上的观感）。
+/// 卡片底色：与主题表面一致，保持画布 / 卡片 / 浮层三级中性层次。
 pub fn card_bg(col: &Colors) -> Color32 {
-    if col.dark {
-        col.surface
-    } else {
-        Color32::from_rgb(251, 252, 253)
-    }
+    col.surface
 }
 
 pub fn primary_fg(col: &Colors) -> Color32 {
@@ -89,6 +80,7 @@ pub fn primary_fg(col: &Colors) -> Color32 {
 
 // ---------- 渐变贴图 ----------
 
+#[allow(dead_code)]
 pub struct Grads {
     pub hero: TextureHandle,
     pub tone: [TextureHandle; 5],
@@ -136,6 +128,7 @@ fn radial(
     }
 }
 
+#[allow(dead_code)]
 fn linear_v(dst: &mut [f32; 3], y: f32, col: [f32; 3], a0: f32, end: f32) {
     let t = y / end;
     if t < 1.0 {
@@ -172,49 +165,28 @@ fn tex(
 impl Grads {
     pub fn build(ctx: &egui::Context, col: &Colors) -> Self {
         let dark = col.dark;
-        // Hero 渐变（按目标截图 v0.2.333 拟合）：左上天空蓝 → 右上靛紫 → 底部薄荷绿 + 顶部白色高光
-        let hero_base = if dark {
-            crgb(col.surface)
-        } else {
-            [250.0, 251.0, 252.0]
-        };
-        // v0.2.356：墨守克制的单色倾向 —— 近白底 + 强调色微弱光晕（去彩虹极光）
-        let (sa, va, wa, we) = if dark {
-            (0.20, 0.10, 0.05, 0.55)
-        } else {
-            (0.115, 0.055, 0.55, 1.0)
-        };
+        // v0.2.488：主视觉卡改为中性表面 + 极淡的强调色左上晕染（单层、克制，去彩虹极光）
         let acc_rgb = crgb(col.accent);
+        let hero_base = crgb(col.surface);
+        let (ha, hb) = if dark { (0.13, 0.055) } else { (0.055, 0.022) };
         let hero = tex(ctx, "rg_hero", 160, 80, move |x, y| {
             let mut c = hero_base;
-            linear_v(&mut c, y, [255.0, 255.0, 255.0], wa, we);
-            radial(&mut c, x, y, 0.14, 0.12, 0.58, 1.85, acc_rgb, sa, 0.62);
-            radial(&mut c, x, y, 0.90, 0.98, 0.46, 1.35, acc_rgb, va, 0.70);
+            radial(&mut c, x, y, 0.10, 0.05, 0.78, 1.55, acc_rgb, ha, 0.74);
+            radial(&mut c, x, y, 0.96, 0.06, 0.46, 1.15, acc_rgb, hb, 0.70);
             c
         });
-        // KPI 五联卡注色（绿 / 蓝 / 紫 / 绿 / 琥珀），按目标截图逐卡拟合
-        // v0.2.356：KPI 卡底色改为中性表面 + 极淡的色相倾向（只保留左上角 10% 以内），
-        // 让语义色只在图标/数字/色条上出现，卡片本身洁净、对比明确。
+        // KPI 五联卡：中性卡面 + 几乎不可见的语义色倾向（语义色只出现在图标 / 进度条上）
         let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Green, Tone::Amber];
         let tone = std::array::from_fn(|i| {
             let rgb = crgb(tones[i].c500());
             let nm = format!("rg_tone_{}", i);
-            if dark {
-                let base = crgb(card_bg(col));
-                tex(ctx, &nm, 96, 48, move |x, y| {
-                    let mut c = base;
-                    over(&mut c, [255.0, 255.0, 255.0], 0.035 * (1.0 - y));
-                    radial(&mut c, x, y, -0.08, -0.12, 1.30, 1.70, rgb, 0.075, 1.0);
-                    c
-                })
-            } else {
-                let base = crgb(card_bg(col));
-                tex(ctx, &nm, 96, 48, move |x, y| {
-                    let mut c = base;
-                    radial(&mut c, x, y, -0.05, -0.10, 1.35, 1.75, rgb, 0.085, 1.0);
-                    c
-                })
-            }
+            let base = crgb(col.surface);
+            let ta = if dark { 0.034 } else { 0.026 };
+            tex(ctx, &nm, 96, 48, move |x, y| {
+                let mut c = base;
+                radial(&mut c, x, y, 0.0, -0.05, 1.20, 1.55, rgb, ta, 1.0);
+                c
+            })
         });
         // 地域条：主题强调色 → 向 ink 略混（不再写死 sky→indigo）
         let (r0, r1) = (crgb(col.accent), crgb(mix(col.accent, col.ink, if dark { 0.0 } else { 0.22 })));
@@ -244,37 +216,23 @@ impl Grads {
             let base = crgb(col.elevated);
             tex(ctx, "rg_active", 32, 32, move |_, y| {
                 let mut c = base;
-                over(&mut c, acc_sb, 0.20 - 0.09 * y);
+                over(&mut c, acc_sb, 0.16 - 0.06 * y);
                 c
             })
         } else {
             let base = crgb(col.surface);
             tex(ctx, "rg_active", 32, 32, move |_, y| {
                 let mut c = base;
-                over(&mut c, acc_sb, 0.115 - 0.045 * y);
+                over(&mut c, acc_sb, 0.09 - 0.03 * y);
                 c
             })
         };
-        // 侧栏遥测卡：中性底色 + 顶部 6% 强调色细光晕
+        // 侧栏遥测卡：纯中性底色（去顶部光晕）
         let tele_base = crgb(card_bg(col));
-        let acc = crgb(col.accent);
-        let tele = tex(ctx, "rg_tele", 8, 64, move |_, y| {
-            let mut c = tele_base;
-            let al = if y < 0.18 { 0.10 * (1.0 - y / 0.18) } else { 0.0 };
-            over(&mut c, acc, al);
-            c
-        });
-        // 底部卡片表头渐隐带（中性，几乎与卡面同色，仅顶部略深）
-        let band = {
-            let base = crgb(card_bg(col));
-            let shade = if dark { [255.0, 255.0, 255.0] } else { [15.0, 23.0, 42.0] };
-            let a0 = if dark { 0.05 } else { 0.035 };
-            tex(ctx, "rg_band", 8, 32, move |_, y| {
-                let mut c = base;
-                over(&mut c, shade, a0 * (1.0 - y));
-                c
-            })
-        };
+        let tele = tex(ctx, "rg_tele", 8, 64, move |_, _| tele_base);
+        // 底部卡片表头带：纯中性（去渐隐）
+        let band_base = crgb(card_bg(col));
+        let band = tex(ctx, "rg_band", 8, 32, move |_, _| band_base);
         // KPI 表头渐隐带：中性表面 + 极淡强调色（旧版天蓝渐隐过时，改为中性）
         let kpi_band = {
             let base = crgb(card_bg(col));
@@ -303,20 +261,17 @@ impl Grads {
                 c
             })
         };
-        // 画布环境光：洁净的画布色 + 左上角极淡的主题强调色晕（不再大面积蓝灰渐变）
+        // 画布环境光：纯画布色 + 左上角极淡的强调色晕（更干净，去顶部压暗带）
         let base = crgb(col.canvas);
-        let shadow_c = [15.0, 23.0, 42.0];
         let canvas = tex(ctx, "rg_canvas", 192, 96, move |x, y| {
             let mut c = base;
-            let dx = x / 0.42;
-            let dy = y / 0.26;
+            let dx = x / 0.46;
+            let dy = y / 0.30;
             let d = (dx * dx + dy * dy).sqrt();
             if d < 1.0 {
-                let k = (1.0 - d).powf(1.6) * if dark { 0.10 } else { 0.055 };
+                let k = (1.0 - d).powf(1.8) * if dark { 0.05 } else { 0.028 };
                 over(&mut c, crgb(col.accent), k);
             }
-            let sa = if dark { 0.30 } else { 0.06 } * (1.0 - (y / 0.012)).max(0.0);
-            over(&mut c, shadow_c, sa);
             c
         });
         Self {
@@ -465,7 +420,7 @@ pub fn fmt_hm(ts: i64) -> String {
     format!("{:02}:{:02}", s / 3600, (s % 3600) / 60)
 }
 
-// ---------- 线性图标 ----------
+// ---------- 线性图标（v0.2.488：Lucide 图标字体，预描边字形按码点绘制） ----------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -506,260 +461,63 @@ pub enum Icon {
     Target,
 }
 
-struct Ico<'a> {
-    p: &'a Painter,
-    r: Rect,
-    s: Stroke,
-}
-
-impl Ico<'_> {
-    fn pt(&self, x: f32, y: f32) -> Pos2 {
-        Pos2::new(self.r.min.x + x * self.r.width(), self.r.min.y + y * self.r.height())
-    }
-    fn ln(&self, x0: f32, y0: f32, x1: f32, y1: f32) {
-        self.p.line_segment([self.pt(x0, y0), self.pt(x1, y1)], self.s);
-    }
-    fn poly(&self, pts: &[(f32, f32)], close: bool) {
-        let mut v: Vec<Pos2> = pts.iter().map(|(x, y)| self.pt(*x, *y)).collect();
-        if close {
-            v.push(self.pt(pts[0].0, pts[0].1));
-        }
-        self.p.add(Shape::line(v, self.s));
-    }
-    fn rect(&self, x0: f32, y0: f32, x1: f32, y1: f32, rad: u8) {
-        let r = Rect::from_min_max(self.pt(x0, y0), self.pt(x1, y1));
-        self.p.rect_stroke(r, CornerRadius::same(rad), self.s, StrokeKind::Middle);
-    }
-    fn circle(&self, cx: f32, cy: f32, r: f32) {
-        self.p.circle_stroke(self.pt(cx, cy), r * self.r.width(), self.s);
-    }
-    fn dot(&self, cx: f32, cy: f32, r: f32) {
-        self.p.circle_filled(self.pt(cx, cy), r * self.r.width(), self.s.color);
-    }
-    fn arc(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
-        let steps = (((a1 - a0).abs() / 9.0).ceil() as usize).max(4);
-        let mut pts = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let ang = (a0 + (a1 - a0) * t).to_radians();
-            pts.push(self.pt(cx + r * ang.cos(), cy + r * ang.sin()));
-        }
-        self.p.add(Shape::line(pts, self.s));
-    }
-}
-
-/// 在 `rect`（正方形，通常 16pt 或 14pt）内绘制线性图标。
-pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
-    let side = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    let i = Ico {
-        p,
-        r,
-        s: Stroke::new(sw, color),
+/// 图标到 Lucide 字形码点的映射（lucide.ttf，UPM 1000）。
+pub fn icon_glyph(kind: Icon) -> char {
+    let cp: u32 = match kind {
+        Icon::Dashboard => 0xE1C0,
+        Icon::Server => 0xE156,
+        Icon::Users => 0xE1A3,
+        Icon::Key => 0xE4A7,
+        Icon::Plug => 0xE382,
+        Icon::Cpu => 0xE0AD,
+        Icon::ListOrdered => 0xE1D0,
+        Icon::History => 0xE1F4,
+        Icon::CalendarCheck => 0xE2B6,
+        Icon::Globe => 0xE0EB,
+        Icon::Layers => 0xE52D,
+        Icon::Blocks => 0xE4FE,
+        Icon::Sliders => 0xE299,
+        Icon::Palette => 0xE1DC,
+        Icon::FolderOpen => 0xE246,
+        Icon::Activity => 0xE038,
+        Icon::Copy => 0xE0A2,
+        Icon::Search => 0xE154,
+        Icon::Command => 0xE09E,
+        Icon::Refresh => 0xE148,
+        Icon::Pip => 0xE3B2,
+        Icon::Minus => 0xE11F,
+        Icon::Square => 0xE16A,
+        Icon::Restore => 0xE0A2,
+        Icon::X => 0xE1B1,
+        Icon::Lock => 0xE10E,
+        Icon::Sparkles => 0xE416,
+        Icon::Zap => 0xE1B3,
+        Icon::Gauge => 0xE1BE,
+        Icon::Grid => 0xE104,
+        Icon::Rows => 0xE58E,
+        Icon::BarChart => 0xE2A2,
+        Icon::PieChart => 0xE06F,
+        Icon::LineChart => 0xE2A4,
+        Icon::Target => 0xE183,
     };
-    match kind {
-        Icon::Activity => {
-            i.poly(&[(0.04, 0.54), (0.28, 0.54), (0.40, 0.18), (0.60, 0.84), (0.73, 0.46), (0.96, 0.46)], false);
-        }
-        Icon::Dashboard => {
-            // 布局网格：外圆角框 + 偏左通高竖线 + 偏上通宽横线（上排左格窄、下排左列窄）
-            i.rect(0.09, 0.11, 0.91, 0.89, 2);
-            i.ln(0.36, 0.11, 0.36, 0.89);
-            i.ln(0.09, 0.34, 0.91, 0.34);
-        }
-        Icon::Server => {
-            i.rect(0.10, 0.12, 0.90, 0.46, 2);
-            i.rect(0.10, 0.54, 0.90, 0.88, 2);
-            i.dot(0.24, 0.29, 0.035);
-            i.dot(0.24, 0.71, 0.035);
-        }
-        Icon::Users => {
-            i.circle(0.40, 0.34, 0.15);
-            i.arc(0.40, 0.86, 0.30, 195.0, 345.0);
-            i.circle(0.74, 0.40, 0.11);
-            i.arc(0.78, 0.86, 0.24, 250.0, 330.0);
-        }
-        Icon::Key => {
-            i.circle(0.33, 0.36, 0.18);
-            i.ln(0.46, 0.49, 0.88, 0.88);
-            i.ln(0.72, 0.74, 0.86, 0.60);
-            i.ln(0.84, 0.84, 0.94, 0.72);
-        }
-        Icon::Plug => {
-            i.ln(0.35, 0.06, 0.35, 0.34);
-            i.ln(0.65, 0.06, 0.65, 0.34);
-            i.poly(&[(0.20, 0.34), (0.80, 0.34), (0.78, 0.62), (0.50, 0.74), (0.22, 0.62)], true);
-            i.ln(0.50, 0.74, 0.50, 0.96);
-        }
-        Icon::Cpu => {
-            i.rect(0.24, 0.24, 0.76, 0.76, 2);
-            i.rect(0.40, 0.40, 0.60, 0.60, 1);
-            for t in [0.34f32, 0.50, 0.66] {
-                i.ln(t, 0.06, t, 0.24);
-                i.ln(t, 0.76, t, 0.94);
-                i.ln(0.06, t, 0.24, t);
-                i.ln(0.76, t, 0.94, t);
-            }
-        }
-        Icon::ListOrdered => {
-            for (y, w) in [(0.24f32, 0.72f32), (0.50, 0.60), (0.76, 0.76)] {
-                i.dot(0.14, y, 0.04);
-                i.ln(0.30, y, w, y);
-            }
-        }
-        Icon::History => {
-            i.arc(0.50, 0.52, 0.38, -60.0, 250.0);
-            i.poly(&[(0.50, 0.14), (0.36, 0.16), (0.46, 0.30)], false);
-            i.ln(0.50, 0.52, 0.50, 0.34);
-            i.ln(0.50, 0.52, 0.64, 0.58);
-        }
-        Icon::CalendarCheck => {
-            i.rect(0.10, 0.20, 0.90, 0.90, 2);
-            i.ln(0.10, 0.42, 0.90, 0.42);
-            i.ln(0.34, 0.06, 0.34, 0.26);
-            i.ln(0.66, 0.06, 0.66, 0.26);
-            i.poly(&[(0.32, 0.66), (0.45, 0.78), (0.70, 0.54)], false);
-        }
-        Icon::Globe => {
-            i.circle(0.5, 0.5, 0.40);
-            i.ln(0.10, 0.50, 0.90, 0.50);
-            i.arc(0.5, 0.5, 0.40, -90.0, 90.0);
-            let mut pts = vec![];
-            for k in 0..=12 {
-                let t = k as f32 / 12.0;
-                pts.push((0.5 + 0.19 * (t * 360.0).to_radians().sin(), 0.5 + 0.40 * (t - 0.5) * 2.0));
-            }
-            i.poly(&pts, false);
-        }
-        Icon::Layers => {
-            i.poly(&[(0.50, 0.08), (0.92, 0.30), (0.50, 0.52), (0.08, 0.30)], true);
-            i.poly(&[(0.08, 0.50), (0.50, 0.72), (0.92, 0.50)], false);
-            i.poly(&[(0.08, 0.68), (0.50, 0.90), (0.92, 0.68)], false);
-        }
-        Icon::Blocks => {
-            i.rect(0.12, 0.12, 0.46, 0.46, 2);
-            i.rect(0.56, 0.10, 0.88, 0.38, 2);
-            i.rect(0.56, 0.54, 0.90, 0.88, 2);
-            i.rect(0.12, 0.58, 0.44, 0.88, 2);
-        }
-        Icon::Sliders => {
-            for (y, k) in [(0.24f32, 0.36f32), (0.50, 0.66), (0.76, 0.46)] {
-                i.ln(0.08, y, 0.92, y);
-                i.dot(k, y, 0.09);
-                i.p.circle_stroke(i.pt(k, y), 0.08 * i.r.width(), Stroke::new(i.s.width, i.s.color));
-            }
-        }
-        Icon::Palette => {
-            i.arc(0.5, 0.5, 0.40, 20.0, 330.0);
-            i.poly(&[(0.5, 0.9), (0.42, 0.82), (0.52, 0.74)], false);
-            i.dot(0.34, 0.42, 0.05);
-            i.dot(0.52, 0.30, 0.05);
-            i.dot(0.70, 0.44, 0.05);
-        }
-        Icon::FolderOpen => {
-            i.poly(&[(0.10, 0.82), (0.10, 0.24), (0.40, 0.24), (0.50, 0.36), (0.86, 0.36), (0.86, 0.46)], false);
-            i.poly(&[(0.10, 0.82), (0.24, 0.50), (0.94, 0.50), (0.80, 0.82)], true);
-        }
-        Icon::Copy => {
-            i.rect(0.12, 0.12, 0.62, 0.62, 2);
-            i.rect(0.38, 0.38, 0.88, 0.88, 2);
-        }
-        Icon::Search => {
-            i.circle(0.42, 0.42, 0.27);
-            i.ln(0.62, 0.62, 0.90, 0.90);
-        }
-        Icon::Command => {
-            i.rect(0.30, 0.30, 0.70, 0.70, 2);
-            for (cx, cy) in [(0.26f32, 0.26f32), (0.74, 0.26), (0.26, 0.74), (0.74, 0.74)] {
-                i.circle(cx, cy, 0.14);
-            }
-            i.ln(0.40, 0.26, 0.12, 0.26);
-            i.ln(0.26, 0.40, 0.26, 0.12);
-            i.ln(0.60, 0.26, 0.88, 0.26);
-            i.ln(0.74, 0.40, 0.74, 0.12);
-            i.ln(0.40, 0.74, 0.12, 0.74);
-            i.ln(0.26, 0.60, 0.26, 0.88);
-            i.ln(0.60, 0.74, 0.88, 0.74);
-            i.ln(0.74, 0.60, 0.74, 0.88);
-        }
-        Icon::Refresh => {
-            i.arc(0.5, 0.5, 0.36, 40.0, 320.0);
-            i.poly(&[(0.76, 0.24), (0.80, 0.42), (0.62, 0.38)], false);
-            i.arc(0.5, 0.5, 0.36, 220.0, 140.0);
-            i.poly(&[(0.24, 0.76), (0.20, 0.58), (0.38, 0.62)], false);
-        }
-        Icon::Pip => {
-            i.rect(0.08, 0.16, 0.92, 0.84, 2);
-            i.rect(0.54, 0.54, 0.84, 0.76, 1);
-        }
-        Icon::Minus => i.ln(0.2, 0.5, 0.8, 0.5),
-        Icon::Square => i.rect(0.22, 0.22, 0.78, 0.78, 1),
-        Icon::Restore => {
-            // 叠放的两个圆角方框（最大化后还原）
-            i.rect(0.30, 0.16, 0.86, 0.72, 1);
-            i.poly(&[(0.24, 0.30), (0.14, 0.30), (0.14, 0.86), (0.70, 0.86), (0.70, 0.76)], false);
-        }
-        Icon::X => {
-            i.ln(0.2, 0.2, 0.8, 0.8);
-            i.ln(0.8, 0.2, 0.2, 0.8);
-        }
-        Icon::Lock => {
-            i.rect(0.20, 0.46, 0.80, 0.88, 2);
-            i.arc(0.5, 0.46, 0.22, 180.0, 360.0);
-        }
-        Icon::Sparkles => {
-            i.poly(&[(0.42, 0.10), (0.48, 0.32), (0.70, 0.38), (0.48, 0.44), (0.42, 0.66), (0.36, 0.44), (0.14, 0.38), (0.36, 0.32)], true);
-            i.dot(0.78, 0.72, 0.06);
-            i.ln(0.78, 0.56, 0.78, 0.88);
-            i.ln(0.62, 0.72, 0.94, 0.72);
-        }
-        Icon::Zap => {
-            i.poly(&[(0.58, 0.05), (0.20, 0.56), (0.46, 0.56), (0.40, 0.95), (0.82, 0.42), (0.55, 0.42)], true);
-        }
-        Icon::Gauge => {
-            i.arc(0.5, 0.62, 0.38, 180.0, 360.0);
-            i.ln(0.50, 0.62, 0.68, 0.34);
-            i.dot(0.50, 0.62, 0.06);
-        }
-        Icon::Target => {
-            i.circle(0.5, 0.5, 0.38);
-            i.circle(0.5, 0.5, 0.18);
-            i.dot(0.5, 0.5, 0.05);
-        }
-        Icon::Grid => {
-            i.rect(0.10, 0.10, 0.44, 0.44, 2);
-            i.rect(0.56, 0.10, 0.90, 0.44, 2);
-            i.rect(0.10, 0.56, 0.44, 0.90, 2);
-            i.rect(0.56, 0.56, 0.90, 0.90, 2);
-        }
-        Icon::Rows => {
-            // 三行堆叠（无圆点）：外框 + 两条通宽横线（右卡/图标胶囊首项）
-            i.rect(0.10, 0.11, 0.90, 0.89, 2);
-            i.ln(0.10, 0.37, 0.90, 0.37);
-            i.ln(0.10, 0.61, 0.90, 0.61);
-        }
-        Icon::BarChart => {
-            // L 形坐标轴 + 三根竖柱（短 / 高 / 中）
-            i.ln(0.15, 0.10, 0.15, 0.87);
-            i.ln(0.15, 0.87, 0.92, 0.87);
-            i.ln(0.375, 0.55, 0.375, 0.87);
-            i.ln(0.58, 0.22, 0.58, 0.87);
-            i.ln(0.81, 0.34, 0.81, 0.87);
-        }
-        Icon::PieChart => {
-            // 圆环在右上留缺口 + 右上 1/4 扇形切片（圆心 (0.50,0.50)，半径 0.40）
-            i.arc(0.50, 0.50, 0.40, 15.0, 255.0);
-            i.ln(0.50, 0.50, 0.50, 0.10);
-            i.ln(0.50, 0.50, 0.90, 0.50);
-            i.arc(0.50, 0.50, 0.40, -90.0, 0.0);
-        }
-        Icon::LineChart => {
-            // L 形坐标轴 + 上部锯齿折线
-            i.ln(0.14, 0.10, 0.14, 0.87);
-            i.ln(0.14, 0.87, 0.90, 0.87);
-            i.poly(&[(0.24, 0.58), (0.37, 0.42), (0.50, 0.55), (0.63, 0.40), (0.80, 0.56)], false);
-        }
+    char::from_u32(cp).unwrap_or('\u{e038}')
+}
+
+/// 在 `rect` 内居中绘制线性图标。
+/// `sw` 为旧版手绘线宽参数，保留签名以兼容调用方；图标字体字形自带描边，仅用它做轻微视觉缩放。
+pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
+    let base = rect.width().max(rect.height());
+    if base <= 1.0 {
+        return;
     }
+    // Lucide 图形占 em 框约 0.86，放大 1.12 让图形贴满 rect；线宽参数略微影响视觉大小（1.4~1.8 -> 1.0）。
+    let k = (0.94 + (sw - 1.0) * 0.12).clamp(0.86, 1.06);
+    let size = base * 1.12 * k;
+    let f = icon_font(size);
+    let galley = p.layout_no_wrap(icon_glyph(kind).to_string(), f, color);
+    let gs = galley.size();
+    let pos = Pos2::new(rect.center().x - gs.x * 0.5, rect.center().y - gs.y * 0.5);
+    p.galley(pos, galley, color);
 }
 
 /// 圆角矩形小工具（填充 + 可选描边）。

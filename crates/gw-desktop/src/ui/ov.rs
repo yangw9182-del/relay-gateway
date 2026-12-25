@@ -584,18 +584,15 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             let r = rect;
             let glass = motion.glass;
             let hover_edge = hovered && motion.enabled && !motion.reduce_motion;
-            // 落影
-            if lift_fx && lift_e > 0.01 {
-                let c = Color32::from_rgba_unmultiplied(15, 23, 42, (20.0 + 14.0 * lift_e) as u8);
-                pt::shadow(&p, r, 14, [0, (5.0 + 6.0 * lift_e) as i8], (20.0 + 10.0 * lift_e) as u8, c);
-            } else {
-                pt::shadow(&p, r, 14, [0, 2], 10, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 16 }));
-            }
+            // 落影（v0.2.488：单层克制投影，悬停仅轻微加深）
+            let sh_a = (if dark { 34.0 } else { 14.0 }) + if lift_fx { 14.0 * lift_e } else { 0.0 };
+            let sh_o = (2.0 + 2.0 * if lift_fx { lift_e } else { 0.0 }).round() as i8;
+            pt::shadow(&p, r, 12, [0, sh_o], if lift_fx && lift_e > 0.01 { 12 } else { 8 }, Color32::from_rgba_unmultiplied(15, 23, 42, sh_a as u8));
             // 卡面
             let bd = if hovered && hover_edge { pt::a(col.accent, if dark { 0.6 } else { 0.5 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.9 }) };
             if tpl.id == "hero" {
                 // Hero 卡：极光渐变贴图（天空蓝 → 靛紫 → 薄荷绿 + 顶部白色高光）
-                pt::paint_tex_cr(&p, &app.grads.hero, r, CornerRadius::same(14), Stroke::new(1.0, bd));
+                pt::paint_tex_cr(&p, &app.grads.hero, r, CornerRadius::same(12), Stroke::new(1.0, bd));
             } else {
                 let fill = if glass {
                     let base = if dark { col.elevated } else { col.surface };
@@ -603,16 +600,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 } else {
                     pt::card_bg(col)
                 };
-                p.rect_filled(r, CornerRadius::same(14), fill);
-                p.rect(r, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
-                // v0.2.476：普通卡片顶部内缩 14px 叠加 1px 白色高光线，与全局 KPI/卡片语言统一。
-                if !glass {
-                    p.hline(
-                        egui::Rangef::new(r.min.x + 14.0, r.max.x - 14.0),
-                        r.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 84 })),
-                    );
-                }
+                p.rect_filled(r, CornerRadius::same(12), fill);
+                p.rect(r, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
             }
             if glass {
                 // 顶部玻璃高光
