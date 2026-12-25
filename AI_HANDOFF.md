@@ -65316,7 +65316,18 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.594.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`909c314dcb1a8347e3c1a019f890b448c35fedf1`；标签 `v0.2.491`（annotated tag 对象 `fe84c8bf208e5fb7b6dfec42b70fa8797774bf78`）。
+- GitHub Actions：CI run `51765639667` — build 成功（success），产物已发布。
+- Release `497180122`：
+  - `RelayGateway-v0.2.491-Setup.exe`：15140542 B（asset id 939865534）。
+  - `relay-gateway-v0.2.491-windows-x64.zip`：35395454 B（asset id 939865530）。
+- 本机安装：旧进程 pid 20468（子进程 18140,19160）→ 新进程 pid 17844，WorkingSet 174.4 MB，窗口句柄 63243350，端口 8790 监听；health 版本 `0.2.491`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1940 / failing 2423 / ran_today 4537 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、CPU 采样可见 4.7 / 最小化 0.2 / 恢复 0.9 秒级、HWND 63243350）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 本地 `cargo check -p gw-desktop --offline` 通过（exit 0，gw-desktop 100 条警告，无错误、无新增未使用变量警告）。
+- 截图 `screen139.png`（1891×1010，已收回托盘）：运行概览页（主题「雅白云母」= Catppuccin Latte）：左下角版本号 v0.2.491，顶栏主题胶囊与侧栏底栏仍显示当前主题；界面其余与 v0.2.490 一致（钴蓝 #1E66F5 强调色 + 语义色 KPI 图标 / 进度条 / 快捷操作徽章），16 套主题可在设置页「外观主题」4×4 网格查看与切换，顶栏 / 侧栏主题按钮 / 命令面板 / 快捷键均按 16 套轮换。
+- 本版内容（§4.594.2）：主题扩到 16 套（保持原有 8 套 id / label / 顺序不变，新增 8 套高星开源配色）：`theme.rs` 中 `THEMES` 由固定数组 `[Palette; 8]` 改为切片 `&[Palette]`，追加 Dracula（德古拉夜，深色，canvas #282A36 / accent #BD93F9）、Kanagawa（神奈川浪，深色，#1F1F28 / #7E9CD8）、Night Owl（夜猫深蓝，深色，#011627 / #82AAFF）、Monokai（莫诺凯粉，深色，#272822 / #F92672）、Ayu Mirage（阿尤暖橙，深色，#1F2430 / #FFCC66）、Solarized Dark（深海青蓝，深色，#002B36 / #268BD2）、Gruvbox Light（复古暖纸，浅色，#FBF1C7 / #AF3A03）、Flexoki（纸墨暖橙，浅色，#F5F3E9 / #BC5215）；`ui.rs` 顶栏 / 侧栏主题按钮提示改为动态数量（`theme::THEMES.len()`），设置页「外观主题」卡片标题显示「16 套高星开源配色」，网格由固定 2 行改为按主题数量动态计算行数（`rows_n = (len + cols_n - 1) / cols_n`，末行不再追加多余间距），16 套主题呈 4×4 网格；命令面板与主题循环仍按 `THEMES` 自动枚举 16 套。交互 ID、提示文案、动效与空闲零重绘约束不变。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
