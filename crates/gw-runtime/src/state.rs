@@ -569,6 +569,17 @@ impl State {
         self.bump_series_at(ok, now_ms() / 1000);
     }
 
+    /// 记录一次请求结果：同步 `req_ok/req_fail` 总量与分钟桶，避免两条计数口径漂移。
+    /// 显式失败分支（如模型不可用 / 订阅池暂无可用账号）也应调用它。
+    pub fn note_http_result(&self, ok: bool) {
+        if ok {
+            self.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.bump_series(ok);
+    }
+
     /// 指定时间戳版本的 `bump_series`（秒级，单调测试用）。
     fn bump_series_at(&self, ok: bool, now_secs: u64) {
         let bucket = now_secs - now_secs % 60;
@@ -597,7 +608,7 @@ impl State {
         self.series_at(minutes, now_ms() / 1000)
     }
 
-    /// 指定时间戳版本的 `series`；返回按分钟升序、含当前分钟共 `minutes + 1` 个桶，
+    /// 指定时间戳版本的 `series`；返回按分钟升序、含当前分钟共 `minutes` 个桶，
     /// 无请求的分钟补零（老消费方只读 `ts/ok/fail`，补零不影响其求和）。
     pub fn series_at(&self, minutes: u64, now_secs: u64) -> Vec<Sample> {
         let bucket = now_secs - now_secs % 60;
@@ -777,5 +788,20 @@ mod tests {
         let out3 = fill_series_window(1, base, &sealed, &dup);
         assert_eq!(out3.len(), 1);
         assert_eq!((out3[0].ok, out3[0].fail), (4, 3));
+    }
+
+    #[test]
+    fn note_http_result_keeps_req_counters_and_series_in_sync() {
+        let st = State::new();
+        st.note_http_result(true);
+        st.note_http_result(false);
+        st.note_http_result(false);
+        assert_eq!(st.req_ok.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(st.req_fail.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let out = st.series(5);
+        let sum_ok: u64 = out.iter().map(|s| s.ok).sum();
+        let sum_fail: u64 = out.iter().map(|s| s.fail).sum();
+        assert_eq!(sum_ok, 1);
+        assert_eq!(sum_fail, 2);
     }
 }

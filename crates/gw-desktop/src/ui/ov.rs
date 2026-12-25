@@ -180,7 +180,26 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
     }
     pt::shadow(p, r, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
     pt::boxed(p, r, pt::R_CTRL, bg, Stroke::new(1.0, bd));
-    pt::top_hl(p, r, pt::R_CTRL, dark, 0.9);
+    // v0.2.5xx：胶囊玻璃化 —— 顶部内侧柔光 + 底部内侧受光，激活态更凸、普通态也有受光。
+    let (g_top, g_bot) = if active {
+        (
+            pt::a(col.accent, if dark { 0.20 } else { 0.12 }),
+            pt::a(col.accent, if dark { 0.02 } else { 0.015 }),
+        )
+    } else if hov {
+        (
+            pt::a(Color32::WHITE, if dark { 0.09 } else { 0.55 }),
+            pt::a(Color32::WHITE, 0.0),
+        )
+    } else {
+        (
+            pt::a(Color32::WHITE, if dark { 0.045 } else { 0.35 }),
+            pt::a(Color32::WHITE, 0.0),
+        )
+    };
+    grad_v_round(p, r, pt::R_CTRL, g_top, g_bot);
+    card_bottom_lit(p, r, pt::R_CTRL, Color32::WHITE, if active { if dark { 0.12 } else { 0.14 } } else if hov { if dark { 0.09 } else { 0.10 } } else { if dark { 0.04 } else { 0.0 } });
+    pt::top_hl(p, r, pt::R_CTRL, dark, if active { 1.0 } else { 0.9 });
     let mut tx = r.min.x + 10.0;
     if let Some(ic) = icon {
         pt::icon(p, Rect::from_center_size(Pos2::new(tx + 7.0, pcy), Vec2::splat(14.0)), ic, fg, if active || hov { 1.62 } else { 1.4 });
@@ -201,6 +220,8 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let base_fill = if dark { col.elevated } else { col.surface };
     let input_border = col.border;
     // v0.2.495：去掉全大写眉标与三层光晕竖条，用 22pt 标题 + 12.5pt 说明直接建立层级。
+    // v0.2.5xx：页头光影层次 —— 标题后方一团极淡的强调色柔光晕（静态，不驱动重绘；椭圆完整落在页头内，不产生硬裁切）。
+    soft_bloom(&p, r, Pos2::new(hx + 132.0, hy + 40.0), 132.0, 44.0, col.accent, if dark { 0.11 } else { 0.07 }, 18);
     pt::tl(&p, "运行概览", hx, hy + 20.0, 22.0, true, ink);
     pt::tl(&p, "站点、账号与流量的实时总览，可拖拽重排并逐块定制", hx, hy + 44.0, 12.5, false, muted);
     let mut rx = r.max.x;
@@ -332,10 +353,13 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         });
     }
     let thumb_r = Rect::from_min_size(Pos2::new(cur_sx, seg.min.y + 3.0), Vec2::new(cur_sw, seg_h - 6.0));
-    let thumb_fill = if dark { pt::mix(col.elevated, col.accent, 0.14) } else { col.surface };
-    pt::glow(&p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
+    let thumb_fill = if dark { pt::mix(col.elevated, col.accent, 0.16) } else { col.surface };
+    pt::glow(&p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.32 } else { 0.22 }, 9);
     pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.15 }));
     pt::boxed(&p, thumb_r, pt::R_SMALL, thumb_fill, Stroke::new(1.0, pt::a(pt::mix(input_border, col.accent, 0.58), if dark { 0.92 } else { 0.88 })));
+    // 滑块顶部内侧强调色柔光 + 底部内侧受光：让激活项像一片凸起的玻璃。
+    card_sheen(&p, thumb_r, pt::R_SMALL, pt::a(col.accent, if dark { 0.16 } else { 0.11 }), (thumb_r.height() * 0.55).min(18.0));
+    card_bottom_lit(&p, thumb_r, pt::R_SMALL, Color32::WHITE, if dark { 0.10 } else { 0.10 });
     pt::top_hl(&p, thumb_r, pt::R_SMALL, dark, 0.95);
     let mut sx = seg.min.x + 3.0;
     for (i, (pid, id, label)) in presets.iter().enumerate() {
@@ -354,10 +378,23 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if !active && hov {
-            pt::boxed(&p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.07 } else { 0.05 }), Stroke::NONE);
+            // 悬停未选中项：一层极淡的玻璃底 + 细描边 + 顶部微光。
+            let hr = ir.shrink(1.0);
+            pt::boxed(&p, hr, pt::R_SMALL.saturating_sub(1), pt::mix(track_fill, col.accent, if dark { 0.10 } else { 0.055 }), Stroke::new(1.0, pt::a(col.accent, if dark { 0.22 } else { 0.16 })));
+            pt::top_hl(&p, hr, pt::R_SMALL.saturating_sub(1), dark, 0.55);
         }
         let fg = if active { col.accent } else if hov { col.ink } else { muted };
         pt::tm(&p, label, ir.center().x, pcy, 12.0, active, fg);
+        if active {
+            // 选中项底部 1px 强调色指示短线（分段控件的锚点），两端渐隐。
+            let iw2 = (item_w[i] * 0.34).clamp(10.0, 34.0);
+            let cx = ir.center().x;
+            let y = thumb_r.max.y - 2.0;
+            let clear = pt::a(col.accent, 0.0);
+            let ac = pt::a(col.accent, if dark { 0.85 } else { 0.75 });
+            pt::grad_rect_h(&p, Rect::from_min_max(Pos2::new(cx - iw2 * 0.5, y - 0.5), Pos2::new(cx, y + 0.5)), clear, ac);
+            pt::grad_rect_h(&p, Rect::from_min_max(Pos2::new(cx, y - 0.5), Pos2::new(cx + iw2 * 0.5, y + 0.5)), ac, clear);
+        }
         if resp.clicked() {
             let name = dash::PRESETS.iter().find(|x| x.id == *pid).map(|x| x.name).unwrap_or(label);
             if app.dash.preset == *pid {
@@ -498,6 +535,9 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             pt::card_bg(col),
             Stroke::new(1.0, pt::mix(col.border, col.ink, if col.dark { 0.08 } else { 0.04 })),
         );
+        // v0.2.5xx：空态卡沿用同一套玻璃语言（通用顶部柔光 + 底部内侧受光）。
+        card_sheen(&p, er, pt::R_CARD, pt::a(col.accent, if col.dark { 0.085 } else { 0.065 }), 48.0);
+        card_bottom_lit(&p, er, pt::R_CARD, Color32::WHITE, if col.dark { 0.055 } else { 0.0 });
         p.text(Pos2::new(er.center().x, er.center().y - 14.0), Align2::CENTER_CENTER, "总览还是空的", pt::bold_font(15.0), col.ink);
         p.text(Pos2::new(er.center().x, er.center().y + 8.0), Align2::CENTER_CENTER, "从「模块管理」勾选积木，或直接套用一个预设", pt::ui_font(12.0), col.muted);
         let br = Rect::from_center_size(Pos2::new(er.center().x, er.center().y + 36.0), Vec2::new(124.0, 30.0));
@@ -568,14 +608,21 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             p.multiply_opacity(opacity);
             let r = rect;
             let glass = motion.glass;
+            // v0.2.5xx：卡片外壳玻璃化精修 —— 悬停强调色环境光 + 双侧光晕 + 顶部高光 + 通用顶部柔光 + 底部内侧受光 + 角落 Bloom。
             let hover_edge = motion.enabled && !motion.reduce_motion && lift_e > 0.002;
             let is_hero_card = tpl.id == "hero";
             let cr = pt::R_CARD;
-            pt::card_elev(&p, r, dark, if lift_fx { lift_e } else { 0.0 });
-            if hover_edge {
-                pt::glow(&p, r, cr, col.accent, (if dark { 0.34 } else { 0.24 }) * lift_e, 16);
+            let lift_a = if lift_fx { lift_e.clamp(0.0, 1.0) } else { 0.0 };
+            pt::card_elev(&p, r, dark, lift_a);
+            let halo_a = if hover_edge {
+                (if dark { 0.34 } else { 0.24 }) * lift_a
             } else if is_hero_card {
-                pt::glow(&p, r, cr, col.accent, if dark { 0.18 } else { 0.10 }, 18);
+                if dark { 0.18 } else { 0.10 }
+            } else {
+                0.0
+            };
+            if halo_a > 0.004 {
+                pt::glow(&p, r, cr, col.accent, halo_a, if hover_edge { 16 } else { 18 });
             }
             let bd = if hover_edge {
                 pt::mix(col.border, col.accent, (if dark { 0.62 } else { 0.50 }) * lift_e)
@@ -598,20 +645,69 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             }
             // Studio glass tapered top specular highlight
             pt::top_hl(&p, r, cr, dark, if is_hero_card { 1.15 } else { 0.95 });
-            if glass {
-                // 顶部玻璃高光
-                let sheen = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + (r.height() * 0.38).min(64.0)));
-                let mut m = egui::Mesh::default();
-                let c0 = Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 16 } else { 72 });
-                let c1 = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
-                let idx = |m: &mut egui::Mesh, pt: Pos2, c: Color32| -> u32 { let k = m.vertices.len() as u32; m.colored_vertex(pt, c); k };
-                let a0 = idx(&mut m, sheen.left_top(), c0);
-                let b0 = idx(&mut m, sheen.right_top(), c0);
-                let c2 = idx(&mut m, sheen.right_bottom(), c1);
-                let d0 = idx(&mut m, sheen.left_bottom(), c1);
-                m.add_triangle(a0, b0, c2);
-                m.add_triangle(a0, c2, d0);
-                p.add(egui::Shape::mesh(m));
+            // 通用顶部柔光：普通卡 / 玻璃卡 / 悬停卡各一档极低透明度；hero 非玻璃已由烘焙贴图承担，不重复叠加。
+            if !(is_hero_card && !glass) {
+                let (sheen_top, sheen_depth) = if glass {
+                    (
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 24 } else { 96 }),
+                        (r.height() * 0.38).min(64.0),
+                    )
+                } else if is_hero_card {
+                    (
+                        pt::a(Color32::WHITE, if dark { 0.055 } else { 0.10 }),
+                        (r.height() * 0.34).min(58.0),
+                    )
+                } else {
+                    let hover_k = if hover_edge { lift_a } else { 0.0 };
+                    (
+                        pt::a(
+                            col.accent,
+                            (if dark { 0.075 } else { 0.075 }) + (if dark { 0.055 } else { 0.07 }) * hover_k,
+                        ),
+                        (r.height() * 0.30).min(52.0),
+                    )
+                };
+                card_sheen(&p, r, cr, sheen_top, sheen_depth);
+            }
+            // 底部内侧受光发丝线（光源自下反射；悬停时更亮一点）。
+            let bottom_lit = if hover_edge {
+                (if dark { 0.14 } else { 0.16 }) * lift_a + if is_hero_card { 0.05 } else { 0.0 }
+            } else if is_hero_card {
+                if dark { 0.10 } else { 0.07 }
+            } else if dark {
+                0.055
+            } else {
+                0.0
+            };
+            card_bottom_lit(&p, r, cr, Color32::WHITE, bottom_lit);
+            // 角落 Bloom：左上强调色余光（与顶部高光衔接），悬停时略微增强；hero 额外加一团右上副色反光。
+            let inner_clip = r.shrink(1.0);
+            let bloom_k = if hover_edge { lift_a } else { 0.0 };
+            soft_bloom(
+                &p,
+                inner_clip,
+                Pos2::new(r.min.x + r.width() * 0.10, r.min.y + 1.0),
+                (r.width() * 0.42).max(90.0),
+                66.0,
+                col.accent,
+                (if dark { 0.075 } else { 0.06 }) + (if dark { 0.055 } else { 0.055 }) * bloom_k,
+                16,
+            );
+            if is_hero_card {
+                soft_bloom(
+                    &p,
+                    inner_clip,
+                    Pos2::new(r.max.x - r.width() * 0.06, r.min.y + 2.0),
+                    (r.width() * 0.34).max(80.0),
+                    62.0,
+                    pt::mix(col.accent, Tone::Violet.c500(), if dark { 0.45 } else { 0.32 }),
+                    if hover_edge {
+                        (if dark { 0.09 } else { 0.065 }) + 0.03 * lift_a
+                    } else {
+                        if dark { 0.09 } else { 0.065 }
+                    },
+                    14,
+                );
             }
             draw_card_fx(&ctx, ui, &p, r, col, inst0, &motion, hovered, lift_e);
         }
@@ -670,6 +766,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 if app.rename_focus {
                     resp.request_focus();
                     app.rename_focus = false;
+                }
+                if resp.has_focus() {
+                    // 改名输入框聚焦：极淡柔光提示正在编辑（先画光晕再描边）。
+                    pt::glow(&p, er, 6, col.accent, if dark { 0.22 } else { 0.14 }, 7);
                 }
                 p.rect(er, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.65)), StrokeKind::Inside);
                 let esc = ctx.input(|k| k.key_pressed(egui::Key::Escape));
@@ -732,25 +832,76 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 };
                 let resp = ui.interact(br, id, Sense::click()).on_hover_text(ctl_tip);
                 let is_open = matches!(&app.ov_menu, Some((k, kind)) if k == &key && ((*tag == "mode" && kind == "mode") || (*tag == "fx" && kind == "fx")));
-                // v0.2.495：标题栏控件扁平化 —— 展开态淡强调底 + 细边，悬停仅铺一层柔和底，不再嵌套描边。
-                if resp.hovered() {
+                // v0.2.5xx：控件玻璃态精修 —— 悬停 光晕 + 渐变底 + 细描边 + 顶部高光 + 按下内收；关闭键走玫瑰语义。
+                let hov = resp.hovered();
+                let pressed = hov && resp.is_pointer_button_down_on();
+                let is_close = *tag == "close";
+                let rose = Tone::Rose.c500();
+                if hov {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if is_open {
-                    pt::glow(&p, br, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.20 }, 8);
-                    p.rect_filled(br, CornerRadius::same(pt::R_SMALL), col.accent_soft(if dark { 52 } else { 36 }));
-                    p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.34 })), StrokeKind::Inside);
-                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.85);
-                } else if resp.hovered() {
-                    let is_close = *tag == "close";
-                    if is_close {
-                        pt::glow(&p, br, pt::R_SMALL, Tone::Rose.c500(), if dark { 0.34 } else { 0.22 }, 8);
+                    pt::glow(&p, br, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.22 }, 9);
+                    p.rect_filled(br, CornerRadius::same(pt::R_SMALL), col.accent_soft(if dark { 44 } else { 30 }));
+                    grad_v_round(
+                        &p,
+                        br,
+                        pt::R_SMALL,
+                        pt::a(col.accent, if dark { 0.28 } else { 0.19 }),
+                        pt::a(col.accent, if dark { 0.12 } else { 0.08 }),
+                    );
+                    p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, pt::a(col.accent, if dark { 0.50 } else { 0.40 })), StrokeKind::Inside);
+                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.9);
+                } else if hov {
+                    let (gc, grad_top, grad_bot, fill_k) = if is_close {
+                        (
+                            rose,
+                            pt::a(rose, if dark { 0.30 } else { 0.18 }),
+                            pt::a(rose, if dark { 0.10 } else { 0.07 }),
+                            pt::a(rose, if dark { 0.14 } else { 0.08 }),
+                        )
+                    } else {
+                        (
+                            col.accent,
+                            pt::a(col.accent, if dark { 0.20 } else { 0.12 }),
+                            pt::a(col.accent, if dark { 0.06 } else { 0.045 }),
+                            col.soft(if dark { 56 } else { 44 }),
+                        )
+                    };
+                    pt::glow(&p, br, pt::R_SMALL, gc, if pressed { if dark { 0.24 } else { 0.16 } } else if dark { 0.36 } else { 0.24 }, 9);
+                    p.rect_filled(br, CornerRadius::same(pt::R_SMALL), fill_k);
+                    if pressed {
+                        grad_v_round(
+                            &p,
+                            br,
+                            pt::R_SMALL,
+                            pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.24 } else { 0.10 }),
+                            pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.04 } else { 0.0 }),
+                        );
+                    } else {
+                        grad_v_round(&p, br, pt::R_SMALL, grad_top, grad_bot);
                     }
-                    p.rect_filled(br, CornerRadius::same(pt::R_SMALL), if is_close { pt::a(Tone::Rose.c500(), if dark { 0.22 } else { 0.12 }) } else { col.soft(if dark { 78 } else { 66 }) });
-                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.7);
+                    p.rect_stroke(
+                        br,
+                        CornerRadius::same(pt::R_SMALL),
+                        Stroke::new(1.0, pt::a(gc, if is_close { if dark { 0.42 } else { 0.34 } } else if dark { 0.38 } else { 0.30 })),
+                        StrokeKind::Inside,
+                    );
+                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.82);
                 }
-                let ic_col = if is_open { col.accent } else if resp.hovered() { if *tag == "close" { Tone::Rose.c600() } else { col.ink } } else { col.muted };
-                pt::icon(&p, Rect::from_center_size(br.center(), Vec2::splat(13.5)), *icon, ic_col, if resp.hovered() || is_open { 1.55 } else { 1.4 });
+                let ic_col = if is_open {
+                    col.accent
+                } else if hov {
+                    if is_close {
+                        if dark { Tone::Rose.c500() } else { Tone::Rose.c600() }
+                    } else {
+                        col.ink
+                    }
+                } else {
+                    col.muted
+                };
+                let ic_rect = Rect::from_center_size(br.center() + Vec2::new(0.0, if pressed { 0.5 } else { 0.0 }), Vec2::splat(13.5));
+                pt::icon(&p, ic_rect, *icon, ic_col, if hov || is_open { 1.55 } else { 1.4 });
                 if resp.clicked() {
                     match *tag {
                         "mode" | "fx" => {
@@ -868,6 +1019,62 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 if resp.hovered() {
                     ctx.set_cursor_icon(*cur);
                 }
+                // v0.2.5xx：悬停边缘时沿对应卡边描一道很淡的强调色高光线；拖拽缩放中保持可见。
+                let sizing_me = matches!(&app.ov_drag, Some(d) if d.key == key && d.mode == *zn);
+                let zone_active = resp.hovered() || sizing_me;
+                if zone_active {
+                    let ea = if sizing_me { 0.62 } else { 0.50 };
+                    let ec = pt::a(col.accent, ea);
+                    let halo_a = if sizing_me { 0.12 } else { 0.08 };
+                    let clear = pt::a(col.accent, 0.0);
+                    let eq = 8.0f32;
+                    let z = *zn;
+                    let mut ep = ui.painter().clone();
+                    ep.multiply_opacity(opacity);
+                    if z >= 5 {
+                        // 角区：仅描出该角对应的两条短边 + 一团柔光
+                        let l = z == 5 || z == 9;
+                        let t = z == 5 || z == 10;
+                        let cx = if l { card.min.x + 1.0 } else { card.max.x - 1.0 };
+                        let cy = if t { card.min.y + 1.0 } else { card.max.y - 1.0 };
+                        let hx = if l { cx + eq } else { cx - eq };
+                        let hy = if t { cy + eq } else { cy - eq };
+                        soft_bloom(&ep, Rect::from_min_max(card.min + Vec2::splat(1.0), card.max - Vec2::splat(1.0)), Pos2::new(cx, cy), 20.0, 20.0, col.accent, if sizing_me { 0.22 } else { 0.16 }, 10);
+                        ep.line_segment([Pos2::new(cx, cy), Pos2::new(hx, cy)], Stroke::new(1.6, ec));
+                        ep.line_segment([Pos2::new(cx, cy), Pos2::new(cx, hy)], Stroke::new(1.6, ec));
+                    } else {
+                        if z & 1 != 0 || z & 2 != 0 {
+                            let left_edge = z & 1 != 0;
+                            let x = if left_edge { card.min.x + 0.8 } else { card.max.x - 0.8 };
+                            let y0 = card.min.y + 10.0;
+                            let y1 = card.max.y - 10.0;
+                            if y1 > y0 + 4.0 {
+                                let mid = (y0 + y1) * 0.5;
+                                // 光晕：向卡内一侧偏移的 4px 渐隐带
+                                let hx0 = if left_edge { x } else { x - 4.0 };
+                                pt::grad_rect_v(&ep, Rect::from_min_max(Pos2::new(hx0, y0), Pos2::new(hx0 + 4.0, mid)), clear, pt::a(col.accent, halo_a));
+                                pt::grad_rect_v(&ep, Rect::from_min_max(Pos2::new(hx0, mid), Pos2::new(hx0 + 4.0, y1)), pt::a(col.accent, halo_a), clear);
+                                // 亮线
+                                pt::grad_rect_v(&ep, Rect::from_min_max(Pos2::new(x - 0.8, y0), Pos2::new(x + 0.8, mid)), clear, ec);
+                                pt::grad_rect_v(&ep, Rect::from_min_max(Pos2::new(x - 0.8, mid), Pos2::new(x + 0.8, y1)), ec, clear);
+                            }
+                        }
+                        if z & 4 != 0 || z & 8 != 0 {
+                            let top_edge = z & 4 != 0;
+                            let y = if top_edge { card.min.y + 0.8 } else { card.max.y - 0.8 };
+                            let x0 = card.min.x + 10.0;
+                            let x1 = card.max.x - 10.0;
+                            if x1 > x0 + 4.0 {
+                                let mid = (x0 + x1) * 0.5;
+                                let hy0 = if top_edge { y } else { y - 4.0 };
+                                pt::grad_rect_h(&ep, Rect::from_min_max(Pos2::new(x0, hy0), Pos2::new(mid, hy0 + 4.0)), clear, pt::a(col.accent, halo_a));
+                                pt::grad_rect_h(&ep, Rect::from_min_max(Pos2::new(mid, hy0), Pos2::new(x1, hy0 + 4.0)), pt::a(col.accent, halo_a), clear);
+                                pt::grad_rect_h(&ep, Rect::from_min_max(Pos2::new(x0, y - 0.8), Pos2::new(mid, y + 0.8)), clear, ec);
+                                pt::grad_rect_h(&ep, Rect::from_min_max(Pos2::new(mid, y - 0.8), Pos2::new(x1, y + 0.8)), ec, clear);
+                            }
+                        }
+                    }
+                }
                 if resp.drag_started() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         app.ov_drag = Some(OvDrag { key: key.clone(), mode: *zn, start: pos, ox: gx, oy: gy, ow: gw, oh: gh });
@@ -877,17 +1084,27 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 // 右下角可见握柄（锁定外始终显示一点点）
                 if *zn == 12 {
                     let mut gp = ui.painter().clone();
-                    let gh = resp.hovered();
-                    gp.multiply_opacity(if gh { 0.95 } else { 0.35 });
+                    gp.multiply_opacity(opacity);
+                    let gh = resp.hovered() || sizing_me;
+                    let grip_a = if gh { 0.95 } else { 0.38 };
+                    let gc = Pos2::new(card.max.x - 7.5, card.max.y - 7.5);
                     if gh {
-                        // v0.2.476：悬停时握柄叠加淡强调色光晕底盘，提示可拖拽缩放。
-                        gp.circle_filled(Pos2::new(card.max.x - 7.5, card.max.y - 7.5), 11.0, pt::a(col.accent, if dark { 0.18 } else { 0.12 }));
+                        // v0.2.5xx：悬停 / 缩放中 —— 强调色柔光 Bloom + 光晕底盘 + 外环，握柄点更清晰。
+                        soft_bloom(&gp, Rect::from_min_max(card.min + Vec2::splat(1.0), card.max - Vec2::splat(1.0)), gc, 24.0, 24.0, col.accent, if sizing_me { 0.34 } else { 0.26 }, 10);
+                        gp.circle_stroke(gc, 8.6, Stroke::new(1.0, pt::a(col.accent, if sizing_me { 0.50 } else { 0.34 })));
                     }
+                    gp.circle_filled(gc, if gh { 11.5 } else { 10.0 }, pt::a(col.accent, if gh { if dark { 0.20 } else { 0.14 } } else { if dark { 0.07 } else { 0.04 } }));
+                    let dot_on = if dark { col.accent } else { col.accent };
                     for k in 0..3 {
-                        let o = 3.0 + k as f32 * 3.5;
-                        let dc = if gh && k == 0 { col.accent } else { col.muted };
-                        gp.circle_filled(Pos2::new(card.max.x - o, card.max.y - 3.0), 1.1, dc);
-                        gp.circle_filled(Pos2::new(card.max.x - 3.0, card.max.y - o), 1.1, dc);
+                        let o = 3.4 + k as f32 * 3.6;
+                        let rad = 1.15 + if gh && k == 0 { 0.25 } else { 0.0 };
+                        let dc = if gh && k == 0 { dot_on } else { pt::a(col.muted, grip_a) };
+                        gp.circle_filled(Pos2::new(card.max.x - o, card.max.y - 3.2), rad, dc);
+                        gp.circle_filled(Pos2::new(card.max.x - 3.2, card.max.y - o), rad, dc);
+                        if gh && k == 0 {
+                            gp.circle_filled(Pos2::new(card.max.x - o - 0.35, card.max.y - 3.55), 0.45, pt::a(Color32::WHITE, 0.62));
+                            gp.circle_filled(Pos2::new(card.max.x - 3.55, card.max.y - o - 0.35), 0.45, pt::a(Color32::WHITE, 0.62));
+                        }
                     }
                 }
             }
@@ -976,6 +1193,140 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     ovpanels::draw(app, &ctx, col);
 }
 
+/// 卡片内侧顶部柔光渐变（3 行网格：顶边按圆角内收、中段柔和过渡、底部完全透明）。
+fn card_sheen(p: &Painter, r: Rect, cr: u8, top: Color32, depth: f32) {
+    if depth <= 2.0 || r.width() <= 24.0 || top.a() == 0 {
+        return;
+    }
+    let rows: [(f32, f32, f32); 3] = [(0.0, cr as f32 * 0.85, 1.0), (0.36, cr as f32 * 0.42, 0.40), (1.0, 0.0, 0.0)];
+    let y0 = r.min.y + 1.0;
+    let y1 = (y0 + depth).min(r.max.y - 1.0);
+    if y1 <= y0 + 1.0 {
+        return;
+    }
+    let clip = p.with_clip_rect(r.shrink(1.0));
+    let mut m = egui::Mesh::default();
+    for (t, inset, k) in rows {
+        let y = y0 + (y1 - y0) * t;
+        // Color32 内部为预乘存储：只缩放 alpha 通道，颜色与 alpha 同比衰减，避免二次预乘变黑。
+        let c = Color32::from_rgba_premultiplied(top.r(), top.g(), top.b(), (top.a() as f32 * k).round() as u8);
+        m.colored_vertex(Pos2::new(r.min.x + 1.0 + inset, y), c);
+        m.colored_vertex(Pos2::new(r.max.x - 1.0 - inset, y), c);
+    }
+    for k in 0..2u32 {
+        let b = k * 2;
+        m.add_triangle(b, b + 1, b + 3);
+        m.add_triangle(b, b + 3, b + 2);
+    }
+    clip.add(egui::Shape::mesh(m));
+}
+
+/// 底部内侧受光发丝线（中间亮、两端渐隐，仅 1px 高）。
+fn card_bottom_lit(p: &Painter, r: Rect, cr: u8, color: Color32, alpha: f32) {
+    if r.width() <= 36.0 || r.height() <= 10.0 || alpha <= 0.004 {
+        return;
+    }
+    let h = (cr as f32).max(2.0).min(r.width() * 0.3);
+    let x0 = r.min.x + h;
+    let x1 = r.max.x - h;
+    if x1 <= x0 + 2.0 {
+        return;
+    }
+    let xm = (x0 + x1) * 0.5;
+    let y = r.max.y - 1.0;
+    let edge = pt::a(color, alpha * 0.08);
+    let mid = pt::a(color, alpha);
+    let mut m = egui::Mesh::default();
+    let i0 = m.vertices.len() as u32;
+    m.colored_vertex(Pos2::new(x0, y), edge);
+    m.colored_vertex(Pos2::new(x0, y - 1.0), edge);
+    m.colored_vertex(Pos2::new(xm, y), mid);
+    m.colored_vertex(Pos2::new(xm, y - 1.0), mid);
+    m.colored_vertex(Pos2::new(x1, y), edge);
+    m.colored_vertex(Pos2::new(x1, y - 1.0), edge);
+    m.add_triangle(i0, i0 + 1, i0 + 2);
+    m.add_triangle(i0 + 1, i0 + 3, i0 + 2);
+    m.add_triangle(i0 + 2, i0 + 3, i0 + 4);
+    m.add_triangle(i0 + 3, i0 + 5, i0 + 4);
+    p.add(egui::Shape::mesh(m));
+}
+
+/// 柔和径向光斑（两圈扇面：中心亮核 → 中圈淡化 → 外圈透明）。用于卡片角落 Bloom 与页头标题光晕。
+#[allow(clippy::too_many_arguments)]
+fn soft_bloom(p: &Painter, clip_r: Rect, center: Pos2, rx: f32, ry: f32, color: Color32, alpha: f32, segs: usize) {
+    if alpha <= 0.004 || rx <= 0.5 || ry <= 0.5 || segs < 3 {
+        return;
+    }
+    // egui 的线性渐变网格是预乘 alpha：白色 / 强调色都按预乘写入，避免二次预乘发暗或发灰。
+    let c0 = Color32::from_rgba_premultiplied(
+        (color.r() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
+        (color.g() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
+        (color.b() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
+        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    );
+    let cm_a = alpha * 0.42;
+    let cm = Color32::from_rgba_premultiplied(
+        (color.r() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
+        (color.g() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
+        (color.b() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
+        (cm_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    );
+    let c1 = Color32::TRANSPARENT;
+    let clip = p.with_clip_rect(clip_r);
+    let mut m = egui::Mesh::default();
+    let ci = m.vertices.len() as u32;
+    m.colored_vertex(center, c0);
+    for k in 0..segs {
+        let ang = k as f32 / segs as f32 * std::f32::consts::TAU;
+        m.colored_vertex(center + Vec2::new(ang.cos() * rx * 0.5, ang.sin() * ry * 0.5), cm);
+    }
+    for k in 0..segs {
+        let ang = k as f32 / segs as f32 * std::f32::consts::TAU;
+        m.colored_vertex(center + Vec2::new(ang.cos() * rx, ang.sin() * ry), c1);
+    }
+    let mid0 = ci + 1;
+    let out0 = ci + 1 + segs as u32;
+    for k in 0..segs as u32 {
+        let k2 = (k + 1) % segs as u32;
+        m.add_triangle(ci, mid0 + k, mid0 + k2);
+        m.add_triangle(mid0 + k, out0 + k, out0 + k2);
+        m.add_triangle(mid0 + k, out0 + k2, mid0 + k2);
+    }
+    clip.add(egui::Shape::mesh(m));
+}
+
+/// 圆角竖向渐变（按行切片近似圆角；仅用于小尺寸控件，行数 4–10，开销极低）。
+fn grad_v_round(p: &Painter, r: Rect, cr: u8, top: Color32, bot: Color32) {
+    if r.width() <= 2.0 || r.height() <= 2.0 || (top.a() == 0 && bot.a() == 0) {
+        return;
+    }
+    let rad = (cr as f32).min(r.width() * 0.5).min(r.height() * 0.5);
+    let rows = ((r.height() / 3.0).ceil() as usize).clamp(4, 10);
+    let rh = r.height() / rows as f32;
+    let inset = |d: f32| -> f32 {
+        if d >= rad || rad <= 0.0 {
+            0.0
+        } else {
+            let k = rad - d.max(0.0);
+            rad - (rad * rad - k * k).max(0.0).sqrt()
+        }
+    };
+    let lerp = |a: Color32, b: Color32, t: f32| -> Color32 {
+        let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).clamp(0.0, 255.0).round() as u8;
+        Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+    };
+    for i in 0..rows {
+        let t0 = i as f32 / rows as f32;
+        let t1 = (i + 1) as f32 / rows as f32;
+        let y0 = r.min.y + t0 * r.height();
+        let y1 = y0 + rh + 0.35;
+        let ins = inset(y0 - r.min.y).max(inset(r.max.y - y0 - rh));
+        let c = lerp(top, bot, (t0 + t1) * 0.5);
+        let strip = Rect::from_min_max(Pos2::new(r.min.x + ins, y0), Pos2::new(r.max.x - ins, y1));
+        p.rect_filled(strip, CornerRadius::ZERO, c);
+    }
+}
+
 /// 卡片上的复合动效：Spotlight / Border Beam / Shimmer / Marquee / Tilt。
 /// 全部只在悬停时出现，并且 `hover_elapsed` 最多驱动 1 秒重绘，之后静止。
 #[allow(clippy::too_many_arguments)]
@@ -1037,11 +1388,19 @@ fn draw_card_fx(ctx: &egui::Context, _ui: &mut Ui, p: &Painter, r: Rect, col: &C
                     let fade = 1.0 - k as f32 / segs as f32;
                     let a = fade * fade * (if dark { 0.95 } else { 0.85 });
                     let pts: Vec<Pos2> = (0..=6).map(|j| at(t0 + (t1 - t0) * j as f32 / 6.0)).collect();
+                    // 外层宽描边作柔光晕，内层细线作光束本体。
+                    clip.add(egui::Shape::line(pts.clone(), Stroke::new(5.0, pt::a(col.accent, a * 0.22))));
+                    if k < 3 {
+                        clip.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, pt::a(Color32::WHITE, a * 0.72))));
+                    }
                     clip.add(egui::Shape::line(pts, Stroke::new(2.2, pt::a(col.accent, a))));
                 }
                 let hp = at(head);
-                clip.circle_filled(hp, 3.2, pt::a(Color32::WHITE, 0.9));
-                clip.circle_filled(hp, 6.0, pt::a(col.accent, 0.32));
+                // 柔和光晕 → 强调色光核 → 白色高光芯
+                clip.circle_filled(hp, 9.0, pt::a(col.accent, 0.20));
+                clip.circle_filled(hp, 5.0, pt::a(col.accent, 0.42));
+                clip.circle_filled(hp, 3.0, pt::a(Color32::WHITE, 0.92));
+                clip.circle_filled(hp, 1.5, Color32::WHITE);
             }
             if inst.fx_on(motion, "shimmer") && el < 0.9 {
                 let k = (el / 0.9).clamp(0.0, 1.0);
@@ -1058,16 +1417,35 @@ fn draw_card_fx(ctx: &egui::Context, _ui: &mut Ui, p: &Painter, r: Rect, col: &C
                 ];
                 let alpha = if dark { 0.10 } else { 0.28 };
                 let clip2 = p.with_clip_rect(Rect::from_min_max(r.min + Vec2::splat(1.0), Pos2::new(r.max.x - 1.0, bot)));
-                clip2.add(egui::Shape::convex_polygon(poly, Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 255.0) as u8), Stroke::NONE));
+                clip2.add(egui::Shape::convex_polygon(poly, Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 0.55 * 255.0) as u8), Stroke::NONE));
+                // v0.2.5xx：复用顶部柔光带思路 —— 在条带内叠加一层更窄、更亮的强调色反光，营造玻璃折射的层次。
+                let acc = pt::a(col.accent, if dark { 0.10 } else { 0.07 });
+                let poly2 = vec![
+                    Pos2::new(x + band_w * 0.28, top),
+                    Pos2::new(x + band_w * 0.46, top),
+                    Pos2::new(x + band_w * 0.46 - skew, bot),
+                    Pos2::new(x + band_w * 0.28 - skew, bot),
+                ];
+                clip2.add(egui::Shape::convex_polygon(poly2, acc, Stroke::NONE));
             }
             if inst.fx_on(motion, "marquee") && el < 1.0 {
                 let k = el.clamp(0.0, 1.0);
-                let y = r.max.y - 2.2;
+                let y = r.max.y - 2.4;
                 let wbar = (r.width() * 0.3).max(24.0);
                 let x = r.min.x + (r.width() - wbar) * k;
                 let bar = Rect::from_min_size(Pos2::new(x, y), Vec2::new(wbar, 2.0));
                 let clip3 = p.with_clip_rect(Rect::from_min_max(r.min, r.max - Vec2::splat(1.0)));
-                clip3.rect_filled(bar, CornerRadius::same(1), pt::a(col.accent, 0.55));
+                // 尾迹渐隐 → 头部明亮：一条带拖尾的强调色光条 + 很淡的底边余晖。
+                let clear = pt::a(col.accent, 0.0);
+                let mid = pt::a(col.accent, 0.62);
+                let head = pt::a(col.accent, 0.95);
+                pt::grad_rect_h(&clip3, bar, clear, mid);
+                let bar2 = Rect::from_min_size(Pos2::new(x + wbar * 0.55, y), Vec2::new(wbar * 0.45, 2.0));
+                pt::grad_rect_h(&clip3, bar2, mid, head);
+                // 头部高光点与柔光
+                let hx = x + wbar;
+                clip3.circle_filled(Pos2::new(hx - 1.5, y + 1.0), 4.0, pt::a(col.accent, 0.26));
+                clip3.circle_filled(Pos2::new(hx - 1.5, y + 1.0), 1.6, Color32::from_rgba_unmultiplied(255, 255, 255, 216));
             }
         }
     }

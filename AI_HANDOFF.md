@@ -65718,6 +65718,48 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen149.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.499 图表观感重做版）：顶栏蓝色渐变发光 Logo、带三层绿色在线光点的接口胶囊、搜索框（聚焦态强调色环）、主题芯片；侧栏「运行概览」选中渐变胶囊 + 外发光 + 顶部渐隐高光，指示条柔光，底部遥测卡蓝光 + 三层绿点显示「Rust 引擎在线 v0.2.499 / 127.0.0.1:8790 / 连续运行 56 秒」；页头「运行概览」标题区、预设分段控件「全部模块 / 极简视图 / 成本视图 / 运维视图」带强调色滑动滑块与投影，「动效」玻璃胶囊、锁定 / 刷新按钮带柔光与投影；控制总览主视觉卡贴用 grads.hero 径向渐变 + 顶部玻璃棚光，状态胶囊三层发光圆点，地址 / 密钥芯片微投影，「签到中心」主按钮蓝色竖向渐变 + 外发光 + 顶部高光，次按钮带投影与语义色图标徽章；核心指标 5 块语义色渐变瓦片 + 悬停时叠加 grads.kpi_band 顶光 + 双层投影 + 彩色图标容器（grads.kpi_pill）+ 底部进度条柔光；请求吞吐趋势卡：时间窗「15 分钟 / 30 分钟 / 60 分钟」与视图「折线 / 柱状 / 条形 / 环形 / 明细」两组分段控件均为凹槽轨道 + 滑动强调色滑块（投影 + 柔光 + 顶部高光），无流量时显示新版富空态（虚线网格底纹 + 竖向渐变玻璃图标底板 + 呼吸柔光 + 主副文案）；健康度与出口分布卡：「环形 / 条形 / 明细」分段带滑动滑块，右上角「站点 56%」为琥珀渐变 pct_pill 玻璃胶囊（投影 + 柔光），56% 环形图带底环 + 内外沿受光线 + 中心底光，图例为三层发光信标点（通配兜底 / 代理作用域 / 签到异常）；活跃代理地区 Top 5 条形图为玻璃轨道 + 圆角渐变条 + 顶部内嵌高光 + 末端三层发光信标；鼠标悬停「今日签到」KPI 瓦片时可见抬升 + 强调色铺光与中文 tooltip。
 - 本版内容（§4.602.2）：○ 图表引擎整体重写：`ui/ovcharts.rs` 由 432 行扩至约 1026 行，新增 `clean/over/nice_axis/h_dash/top_cap/glass_tip/grad_box_v/touch_repaint` 等私有底座（不新增 `Id::new`，仅悬停命中时重绘一次）；柱状图（vbar）改自适应 Y 轴槽 + nice 刻度 + 虚线网格 + 基线内阴影 + 三段渐变柱 + 圆角高光帽 + 分级光晕 + X 轴标签抽稀 + 悬停整列高亮与玻璃读数浮层；条形图（hbar）加 0/25/50/75/100% 虚线标尺轨道 + 胶囊渐变条 + 末端三层信标 + 悬停行刻度/其余行淡化 + 玻璃浮层；环形图（donut）加底环受光线 + 中心底光 + 弧段外光环 + 圆角发光端帽 + 悬停切换中心读数；折线图新增 `line_chart2_ts` 带时间轴刻度版本（nice 刻度 + 虚线网格 + 三停渐变面积 + 三遍描边 + 端点三层光晕 + 悬停准线与玻璃浮层）；富空态加虚线底纹与渐变图标底板。○ 前端细节：`ovmods.rs` traffic 柱状/折线改传时间标签与 `line_chart2_ts`，KPI 瓦片悬停叠加 `grads.kpi_band`；`extra.rs` 各积木空态升级、`mode_chart` 增 `band` 参数实现环形图例玻璃卡 / 折线玻璃图例条 / 明细渐变圆角表头与前三名徽章、calls 语义光效与渐变表头；`ovpanels.rs` 新增 `glass_shell()` 用于动效面板 / 模块管理 / 右键菜单玻璃外壳；`ovcmd.rs` 命令面板多层光影 + 选中渐变胶囊 + 立体键帽；`ui.rs` 表头竖条柔光与高光、表头斑马纹改强调色微染、下拉展开柔光 + 顶高光、页标题下强调色渐隐光带。○ 后端图表数据：`gw-runtime/src/state.rs` 新增 `fill_series_window` 固定分钟桶补零（+6 单测）；`gw-api/src/admin.rs` `series_json` 每桶补 `total/success_pct/empty` 与顶层 `window_minutes/from_ts/to_ts/summary`，`/api/stats` 顶层新增 `summary`（与 `/api/calls` 共用 `CallSummaryAcc`，+2 单测）；`history.rs` `overall` 新增 `other_share_pct`（+4 单测）；`relay.rs` 503 全挂分支同步计入失败曲线。`cargo test -p gw-api -p gw-runtime --offline` 通过（gw-api 110 / gw-runtime 266）。
 
+## 4.603 v0.2.500：子页面与公共控件流光玻璃精修 ＋ 卡片外壳 / 卡片控件 / 缩放手柄强化 ＋ 后端图表聚合补充（多子智能体并行第 4 轮）
+
+### 4.603.1 背景
+
+- 接续 v0.2.499（图表成熟数据可视化重做），本轮在 3 个并行子智能体（文件所有权互不重叠）协作下继续精修：
+  - A 子页面与控件：`crates/gw-desktop/src/ui.rs`；
+  - B 后端图表聚合第 2 轮：`gw-api` / `gw-runtime`；
+  - C 总览卡片外壳：`crates/gw-desktop/src/ui/ov.rs`；
+  - 主会话：合并审查、编译与后端测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID 与低空闲 CPU（仍只在过渡 / 悬停期间请求重绘，无常驻动画）。
+
+### 4.603.2 改动
+
+- **`crates/gw-desktop/src/ui.rs`（子页面与公共控件）**
+  - 设置页 / 接入站点 / 账号 / 订阅 / 客户端 / 模型 / 日志 / 调用历史 / 签到 / 出口池 / 生态 / 插件等子页面与公共控件（kpi / pill / btn_* / chip / text_input / text_area / dropdown 弹层 / pager / seg_track / routing_row / toggle_r / page_header / card_title / empty_hint / loading_pill / spec_rows / kv / th / tbl_rows / row_end）统一为与总览一致的流光玻璃层次：投影 + 浅色主题顶部渐隐高光 + 强调色外发光 + 玻璃态描边，按压态下沉；既有 `Id` / tooltip / 文案 / 布局全部保留。
+  - `ui.rs` 行数由 8624 增至约 8800 行（501908 字节）。
+- **`crates/gw-desktop/src/ui/ov.rs`（总览卡片外壳；新私有绘制辅助函数位于文件末尾）**
+  - 新增 `card_sheen()`（三层网格圆角卡片顶部内侧柔光）、`card_bottom_lit()`（底部内侧 1px 中段亮两端渐隐的受光细线）、`soft_bloom()`（两圈扇面径向柔光，预乘 alpha 写入避免二次预乘）、`grad_v_round()`（圆角控件竖向渐变，4–10 行切片）。
+  - 卡片外壳：文字 / 图表卡新增极淡强调色顶部柔光（暗色 0.075、亮色 0.075，悬停最多再加约 0.07）+ 暗色主题常驻底部受光细线（悬停增强）+ 悬停左上角强调色 Bloom；`hero` 卡非 glass 模式由 `hero` 贴图承担顶部柔光并叠加极淡白色柔光 + 底部受光细线 + 右上角 Violet 反光 Bloom（暗 0.09 / 亮 0.065，悬停 +0.03）；`glass` 模式顶部高光原硬边 `Rect` 改 3 行网格柔光（白色；暗 24/255、亮 96/255，高 64px），保留原 `top_hl`；空态卡复用同一套顶部柔光与底部受光。
+  - 页头 `draw_header`：标题后加静态强调色椭圆柔光（暗 0.11 / 亮 0.07，132×44，不驱动重绘）；预设分段选中滑块填充略强调（mix 0.16）+ 顶部强调柔光 + 底部受光细线 + 激活项底部 1px 居中渐隐强调短线，未选中悬停改极淡强调底 + 细描边 + 顶部微光（`rg_ov_seg_x` / `rg_ov_seg_w` 等动画逻辑与中文提示未动）。
+  - `ov_pill`：顶部柔光（激活强调 / 悬停白 / 常规极淡白）+ 底部内侧受光细线（激活更强），激活态 `top_hl` 强度提到 1.0。
+  - 卡片 24×24 控件（mode / fx / dup / close，Id `("ovctl", key, tag)` 与四条中文 tooltip 保留）：展开态光晕增强（暗 0.30 / 亮 0.22，blur 9）+ 圆角竖向强调渐变 + 强调描边 + 顶高光；悬停新增按下检测 `pressed = hov && is_pointer_button_down_on()`，按下态光晕减弱 + 顶部压暗渐变 + 图标下沉 0.5px；关闭键统一 Rose 渐变 / 描边 / 光晕 / 图标色；改名输入框聚焦时加极淡聚焦光晕。
+  - 缩放边缘与右下角握柄：悬停或缩放任意边 / 角时沿卡边描 1.6px 强调色渐变高光线（两端渐隐）+ 边区 4px 向内减弱光晕带 / 角区 `soft_bloom` 提亮角点；zone 12 右下角常驻淡底盘 + 3 对对角圆点，悬停 / 缩放中 24px 强调 Bloom + 外环 + 更亮底盘 + 第一对圆点高亮（强调色 + 0.45px 白高光）；不新增 `Id`，`ovrz` 区域与 tooltip 不变。
+  - `draw_card_fx`：触发条件、`motion.enabled` / `reduce_motion` 门控、`hover_elapsed` 1 秒上限不变；Border Beam 改三层（5px 柔光晕 + 2.2px 强调本体 + 前 3 段 1px 白高光芯），头部光点升级为 9px 强调晕 + 5px 光核 + 3px 白芯 + 1.5px 纯白点；Shimmer 条带叠加更窄强调色反光多边形；Marquee 改尾迹透明 → 中段强调 → 头部高亮的渐变色拖尾光条 + 柔光点 + 白芯。
+- **`crates/gw-api` / `crates/gw-runtime`（后端图表聚合补充，additive 向后兼容）**
+  - `admin.rs` `series_json()`（`/api/series`）：每桶新增 `fail_pct`；`summary` 新增 `error_pct`、`peak_ts`（并列峰值取最早桶）、`max_fail`、`p95`（活跃桶请求量近邻秩）、`peak_avg`；旧字段 `minutes / bucket_secs / count / series[{ts, ok, fail, total, success_pct, empty}]` 与 summary 旧字段不变。
+  - `admin.rs` 新增 `request_stats_json()` 接入 `/api/stats.req`：保留 `ok / fail / last_client_ts`，新增 `total`、`success_pct`、`fail_pct`。
+  - `CallSummaryAcc`（`/api/calls.summary` 与 `/api/stats.summary` 共用）：新增 `success_pct`、`fail_pct`、`ok_n`、`t2s_p50_ms`、`t2s_p90_ms`、`t2s_p95_ms`（与 `route_detail` 同近邻秩规则，热环最多 200 条上限）；旧字段不变。
+  - `history.rs` `HistStore::overall()`（`/api/stats.sla`）：新增 `fail`、`fail_pct`、`avg_ms`（尝试级 `ok_lat_sum_ms / attempts`）。
+  - `callhist.rs` `/api/calls/history` summary：SQL 新增 `ttft_legacy_avg_ms`（`ttft_ms>0 ? ttft_ms : ms` 均值）与 `success_pct`、`fail_pct`，`empty_summary()` 同步补齐避免空库与有数据形状不一致。
+  - `gw-runtime/src/state.rs` 新增 `State::note_http_result(ok)` 一次性同步 `req_ok / req_fail` 与分钟桶；`relay.rs` 订阅直通 `subscription_unavailable`（503）分支改为调用 `note_http_result(false)`，使 `stats.req.fail` 与 `/api/series` 总数一致；修正 `series_at` 注释为实际返回 `minutes` 桶。
+  - 前端未改调用方式：`traffic` 的 `has_data = !buckets.is_empty() && total > 0` 语义不变（全零桶仍显示富空态）。
+
+### 4.603.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 106 条既有警告（`Id::new` 弃用等，与基线持平，无新增未使用项），`gw-api` 1 条既有警告。
+- `cargo test -p gw-api -p gw-runtime --offline`：`gw-api` 111 passed / 0 failed，`gw-runtime` 267 passed / 0 failed（新增后端聚合断言与 `note_http_result` 同步测试）。
+
+### 4.603.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

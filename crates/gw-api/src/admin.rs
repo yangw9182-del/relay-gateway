@@ -107,8 +107,11 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     let mut sum_ok = 0u64;
     let mut sum_fail = 0u64;
     let mut peak = 0u64;
+    let mut peak_ts = 0u64;
+    let mut max_fail = 0u64;
     let mut active = 0u64;
     let mut empty = 0u64;
+    let mut active_totals: Vec<u64> = Vec::new();
     let pts: Vec<Value> = samples
         .iter()
         .map(|s| {
@@ -118,11 +121,22 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
             } else {
                 0.0
             };
+            let fail_pct = if tot > 0 {
+                ((s.fail as f64) * 1000.0 / tot as f64).round() / 10.0
+            } else {
+                0.0
+            };
             sum_ok += s.ok;
             sum_fail += s.fail;
-            peak = peak.max(tot);
+            // 峰值桶：严格大于才更新，多个并列峰值时取最早那个（升序桶里更直观）。
+            if tot > peak {
+                peak = tot;
+                peak_ts = s.ts;
+            }
+            max_fail = max_fail.max(s.fail);
             if tot > 0 {
                 active += 1;
+                active_totals.push(tot);
             } else {
                 empty += 1;
             }
@@ -132,6 +146,7 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
                 "fail": s.fail,
                 "total": tot,
                 "success_pct": pct,
+                "fail_pct": fail_pct,
                 "empty": tot == 0,
             })
         })
@@ -142,10 +157,31 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     } else {
         0.0
     };
+    let error_pct = if total > 0 {
+        ((sum_fail as f64) * 1000.0 / total as f64).round() / 10.0
+    } else {
+        0.0
+    };
     let active_avg = if samples.is_empty() {
         0.0
     } else {
         (total as f64 / samples.len() as f64 * 100.0).round() / 100.0
+    };
+    // 活跃桶请求量的 p95（近邻秩，口径同 history::RouteMetric::percentile_sorted）：
+    // 看"忙碌时段的典型峰值"，空桶不参与，避免稀疏窗口被 0 拉低。
+    active_totals.sort_unstable();
+    let p95 = if active_totals.is_empty() {
+        0
+    } else {
+        let idx = ((0.95 * active_totals.len() as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(active_totals.len() - 1);
+        active_totals[idx]
+    };
+    let peak_avg = if active > 0 {
+        (total as f64 / active as f64 * 100.0).round() / 100.0
+    } else {
+        0.0
     };
     let from_ts = samples.first().map(|s| s.ts).unwrap_or(0);
     let to_ts = samples.last().map(|s| s.ts).unwrap_or(0);
@@ -162,7 +198,12 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
             "fail": sum_fail,
             "total": total,
             "success_pct": success_pct,
+            "error_pct": error_pct,
             "peak": peak,
+            "peak_ts": peak_ts,
+            "max_fail": max_fail,
+            "p95": p95,
+            "peak_avg": peak_avg,
             "avg": active_avg,
             "active_buckets": active,
             "empty_buckets": empty,
@@ -383,6 +424,8 @@ struct CallSummaryAcc {
     tps_n: u64,
     sum_tps: f64,
     recovered_n: u64,
+    // v0.2.500：热环（最多 200 条）成功耗时样本，供 summary 给出 t2s 分位（与 /api/sla 口径对齐）。
+    ok_lats: Vec<u32>,
 }
 
 impl CallSummaryAcc {
@@ -390,6 +433,10 @@ impl CallSummaryAcc {
         self.total += 1;
         if c.ok {
             self.ok_n += 1;
+            // 只统计有耗时的成功请求（与 history::record_route 的 ok_lats 入样本条件一致）。
+            if c.ms > 0 {
+                self.ok_lats.push(c.ms.min(u32::MAX as u64) as u32);
+            }
         }
         self.sum_ms = self.sum_ms.saturating_add(c.ms);
         self.sum_ttft = self
@@ -436,20 +483,51 @@ impl CallSummaryAcc {
             0.0
         };
         let fail_n = total.saturating_sub(ok_n) as u64;
+        let total_u64 = total as u64;
+        let success_pct = if total_u64 > 0 {
+            (ok_n as f64 * 1000.0 / total_u64 as f64).round() / 10.0
+        } else {
+            0.0
+        };
+        let fail_pct = if total_u64 > 0 {
+            (fail_n as f64 * 1000.0 / total_u64 as f64).round() / 10.0
+        } else {
+            0.0
+        };
         let recovery_rate_pct = if self.recovered_n + fail_n > 0 {
             (self.recovered_n as f64 * 1000.0 / (self.recovered_n + fail_n) as f64).round() / 10.0
         } else {
             0.0
         };
+        // 成功耗时分位：与 /api/sla、/api/calls/history 同口径，按 ms 升序取近邻秩。
+        let ok_lat_n = self.ok_lats.len();
+        let mut ok_lats = self.ok_lats;
+        ok_lats.sort_unstable();
+        let ok_lat_pct = |p: f64| -> u64 {
+            if ok_lats.is_empty() {
+                return 0;
+            }
+            let n = ok_lats.len();
+            let idx = ((p / 100.0 * n as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1);
+            ok_lats[idx] as u64
+        };
         json!({
             "total": total,
             "ok": ok_n,
             "fail": fail_n,
+            "success_pct": success_pct,
+            "fail_pct": fail_pct,
             "avg_ms": avg_ms,
             "ttft_avg_ms": ttft_stream_avg_ms,
             "ttft_stream_avg_ms": ttft_stream_avg_ms,
             "ttft_legacy_avg_ms": legacy_ttft,
             "ok_avg_ms": ok_avg_ms,
+            "ok_n": ok_lat_n,
+            "t2s_p50_ms": ok_lat_pct(50.0),
+            "t2s_p90_ms": ok_lat_pct(90.0),
+            "t2s_p95_ms": ok_lat_pct(95.0),
             "gen_tps_avg": gen_tps_avg,
             "recovered": self.recovered_n,
             "recovery_rate_pct": recovery_rate_pct,
@@ -458,6 +536,26 @@ impl CallSummaryAcc {
             "cached_tokens": self.sum_cached,
         })
     }
+}
+
+/// `/api/stats.req` 的纯函数构造：保留旧字段 `ok/fail/last_client_ts`，新增总量与成功率。
+fn request_stats_json(ok: u64, fail: u64, last_client_ts: u64) -> Value {
+    let total = ok.saturating_add(fail);
+    let pct = |n: u64| -> f64 {
+        if total > 0 {
+            (n as f64 * 1000.0 / total as f64).round() / 10.0
+        } else {
+            0.0
+        }
+    };
+    json!({
+        "ok": ok,
+        "fail": fail,
+        "total": total,
+        "success_pct": pct(ok),
+        "fail_pct": pct(fail),
+        "last_client_ts": last_client_ts,
+    })
 }
 
 pub async fn calls_list(
@@ -858,11 +956,11 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         "boot_ts": ctx.state.boot_ts,
         "uptime_ms": now.saturating_sub(ctx.started_at),
         "engine": "rust",
-        "req": {
-            "ok": ctx.state.req_ok.load(std::sync::atomic::Ordering::Relaxed),
-            "fail": ctx.state.req_fail.load(std::sync::atomic::Ordering::Relaxed),
-            "last_client_ts": ctx.state.last_client_ts.load(std::sync::atomic::Ordering::Relaxed),
-        },
+        "req": request_stats_json(
+            ctx.state.req_ok.load(std::sync::atomic::Ordering::Relaxed),
+            ctx.state.req_fail.load(std::sync::atomic::Ordering::Relaxed),
+            ctx.state.last_client_ts.load(std::sync::atomic::Ordering::Relaxed),
+        ),
         "totals": {
             "groups": group_count,
             "groups_enabled": enabled_groups,
@@ -6578,7 +6676,7 @@ mod tests {
 
     // ---------- v0.2.499：/api/series 与 stats.summary 单测 ----------
 
-    use super::{series_json, CallSummaryAcc};
+    use super::{request_stats_json, series_json, CallSummaryAcc};
     use gw_runtime::state::Sample;
 
     #[test]
@@ -6607,13 +6705,19 @@ mod tests {
         assert_eq!(arr[1]["total"], 4);
         assert_eq!(arr[1]["empty"], false);
         assert_eq!(arr[1]["success_pct"], 75.0);
+        assert_eq!(arr[1]["fail_pct"], 25.0);
         assert_eq!(arr[2]["empty"], true);
         let s = &v["summary"];
         assert_eq!(s["ok"], 3);
         assert_eq!(s["fail"], 1);
         assert_eq!(s["total"], 4);
         assert_eq!(s["success_pct"], 75.0);
+        assert_eq!(s["error_pct"], 25.0);
         assert_eq!(s["peak"], 4);
+        assert_eq!(s["peak_ts"], 1_800_000_060u64);
+        assert_eq!(s["max_fail"], 1);
+        assert_eq!(s["p95"], 4);
+        assert_eq!(s["peak_avg"], 4.0);
         assert_eq!(s["active_buckets"], 1);
         assert_eq!(s["empty_buckets"], 2);
         assert_eq!(s["avg"], 1.33);
@@ -6628,9 +6732,27 @@ mod tests {
         let s = &v["summary"];
         assert_eq!(s["total"], 0);
         assert_eq!(s["success_pct"], 0.0);
+        assert_eq!(s["error_pct"], 0.0);
+        assert_eq!(s["peak_ts"], 0);
+        assert_eq!(s["p95"], 0);
         assert_eq!(s["avg"], 0.0);
         assert_eq!(s["active_buckets"], 0);
         assert_eq!(s["empty_buckets"], 0);
+    }
+
+    #[test]
+    fn request_stats_json_keeps_legacy_and_adds_rates() {
+        let v = request_stats_json(9, 1, 123);
+        assert_eq!(v["ok"], 9);
+        assert_eq!(v["fail"], 1);
+        assert_eq!(v["total"], 10);
+        assert_eq!(v["success_pct"], 90.0);
+        assert_eq!(v["fail_pct"], 10.0);
+        assert_eq!(v["last_client_ts"], 123);
+        let z = request_stats_json(0, 0, 0);
+        assert_eq!(z["total"], 0);
+        assert_eq!(z["success_pct"], 0.0);
+        assert_eq!(z["fail_pct"], 0.0);
     }
 
     fn sample_call(ok: bool, ms: u64, stream: bool, ttft_ms: u64, gen_tps: f32, recovered: bool) -> gw_runtime::state::CallRecord {
@@ -6674,6 +6796,13 @@ mod tests {
         assert_eq!(s["prompt_tokens"], 30);
         assert_eq!(s["completion_tokens"], 12);
         assert_eq!(s["cached_tokens"], 3);
+        // v0.2.500 新增：成功率/失败率与成功耗时分位（400、1000 两条 ok 样本）
+        assert_eq!(s["success_pct"], 66.7);
+        assert_eq!(s["fail_pct"], 33.3);
+        assert_eq!(s["ok_n"], 2);
+        assert_eq!(s["t2s_p50_ms"], 400);
+        assert_eq!(s["t2s_p90_ms"], 1000);
+        assert_eq!(s["t2s_p95_ms"], 1000);
     }
 
     #[test]
@@ -6685,5 +6814,11 @@ mod tests {
         assert_eq!(s["ok_avg_ms"], 0);
         assert_eq!(s["gen_tps_avg"], 0.0);
         assert_eq!(s["recovery_rate_pct"], 0.0);
+        assert_eq!(s["success_pct"], 0.0);
+        assert_eq!(s["fail_pct"], 0.0);
+        assert_eq!(s["ok_n"], 0);
+        assert_eq!(s["t2s_p50_ms"], 0);
+        assert_eq!(s["t2s_p90_ms"], 0);
+        assert_eq!(s["t2s_p95_ms"], 0);
     }
 }

@@ -1665,6 +1665,7 @@ pub async fn relay_any(
         {
             return sub_resp;
         }
+        ctx.state.note_http_result(false);
         return wire_error(
             wire,
             StatusCode::SERVICE_UNAVAILABLE,

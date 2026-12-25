@@ -269,7 +269,8 @@ impl CallHistStore {
                         COALESCE(AVG(CASE WHEN ok=1 THEN ms END),0),
                         COALESCE(AVG(CASE WHEN ok=1 AND gen_tps>0 THEN gen_tps END),0),
                         COALESCE(SUM(CASE WHEN ok=1 AND recovered=1 THEN 1 ELSE 0 END),0),
-                        COALESCE(AVG(CASE WHEN ok=1 AND stream=1 THEN ttft_ms END),0)
+                        COALESCE(AVG(CASE WHEN ok=1 AND stream=1 THEN ttft_ms END),0),
+                        COALESCE(AVG(CASE WHEN ttft_ms>0 THEN ttft_ms ELSE ms END),0)
                  FROM call_history {where_sql}"
             );
             conn.query_row(&sql, args.as_slice(), |r| {
@@ -287,6 +288,8 @@ impl CallHistStore {
                     "gen_tps_avg": r.get::<_, f64>(10)?,
                     "recovered": r.get::<_, i64>(11)?,
                     "ttft_stream_avg_ms": r.get::<_, f64>(12)?,
+                    // v0.2.500：新增 legacy 首字均值与成功率，字段与 /api/calls、/api/stats.summary 对齐。
+                    "ttft_legacy_avg_ms": r.get::<_, f64>(13)?,
                 }))
             })
             .unwrap_or_else(|_| empty_summary())
@@ -321,12 +324,23 @@ impl CallHistStore {
         let t2s_p95 = pct_at(0.95);
         let recovered = summary.get("recovered").and_then(Value::as_i64).unwrap_or(0);
         let fail_n = summary.get("fail").and_then(Value::as_i64).unwrap_or(0);
+        let ok_i = summary.get("ok").and_then(Value::as_i64).unwrap_or(0);
+        let total_i = summary.get("total").and_then(Value::as_i64).unwrap_or(0);
         let recovery_rate = if recovered + fail_n > 0 {
             recovered as f64 * 100.0 / (recovered + fail_n) as f64
         } else {
             0.0
         };
+        let pct = |n: i64| -> f64 {
+            if total_i > 0 {
+                (n as f64 * 1000.0 / total_i as f64).round() / 10.0
+            } else {
+                0.0
+            }
+        };
         if let Some(o) = summary.as_object_mut() {
+            o.insert("success_pct".into(), json!(pct(ok_i)));
+            o.insert("fail_pct".into(), json!(pct(fail_n)));
             o.insert("t2s_p50_ms".into(), json!(t2s_p50));
             o.insert("t2s_p90_ms".into(), json!(t2s_p90));
             o.insert("t2s_p95_ms".into(), json!(t2s_p95));
@@ -560,6 +574,7 @@ fn empty_summary() -> Value {
         "total": 0, "ok": 0, "fail": 0, "avg_ms": 0.0, "ttft_avg_ms": 0.0,
         "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0,
         "ok_avg_ms": 0.0, "gen_tps_avg": 0.0, "recovered": 0, "ttft_stream_avg_ms": 0.0,
+        "ttft_legacy_avg_ms": 0.0, "success_pct": 0.0, "fail_pct": 0.0,
         "t2s_p50_ms": 0, "t2s_p90_ms": 0, "t2s_p95_ms": 0, "t2s_p99_ms": 0,
         "ok_n": 0, "recovery_rate_pct": 0.0
     })
@@ -832,6 +847,14 @@ mod tests {
         assert_eq!(v["total"], 1, "应有 1 条记录: {v}");
         assert_eq!(v["rows"][0]["provider"], "api.openai.com");
         assert_eq!(v["rows"][0]["model"], "gpt-4o");
+        // v0.2.500：summary 补齐成功率与 legacy 首字口径（全空库/有记录都应存在）
+        assert!(v["summary"].get("success_pct").is_some());
+        assert!(v["summary"].get("fail_pct").is_some());
+        assert!(v["summary"].get("ttft_legacy_avg_ms").is_some());
+        let empty = empty_summary();
+        assert_eq!(empty["success_pct"], 0.0);
+        assert_eq!(empty["fail_pct"], 0.0);
+        assert_eq!(empty["ttft_legacy_avg_ms"], 0.0);
         // CSV 导出含表头与数据行
         let csv = store.export_csv(&CallHistQuery::default());
         assert!(csv.starts_with("ts,time,"));

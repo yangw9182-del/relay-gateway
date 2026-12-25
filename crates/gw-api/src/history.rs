@@ -350,10 +350,22 @@ impl HistStore {
             0.0
         };
         let fail_req = m.rec_ok + m.final_fail;
+        // v0.2.500（仅新增字段，向后兼容）：
+        // - fail / fail_pct：尝试级失败数与失败率（= 100 - success_pct），方便画仪表盘；
+        // - avg_ms：尝试级均值耗时（成功耗时累计 / 全部尝试数），与旧字段 ok_avg_ms（只算成功）互补。
+        let fail_attempts = attempts.saturating_sub(ok);
+        let avg_ms = if attempts > 0 {
+            m.ok_lat_sum_ms / attempts
+        } else {
+            0
+        };
         json!({
             "attempts": attempts,
             "ok": ok,
             "success_pct": RouteMetric::pct(ok, attempts),
+            "fail": fail_attempts,
+            "fail_pct": RouteMetric::pct(fail_attempts, attempts),
+            "avg_ms": avg_ms,
             "primary_attempts": m.primary_attempts,
             "primary_ok": m.primary_ok,
             "other_attempts": m.other_attempts,
@@ -524,6 +536,10 @@ mod tests {
         assert_eq!(o["attempts"], 5);
         assert_eq!(o["ok"], 3);
         assert_eq!(o["success_pct"], 60.0);
+        // v0.2.500 新增：尝试级失败数/失败率与均值耗时（成功耗时累计 6000 / 5 = 1200）。
+        assert_eq!(o["fail"], 2);
+        assert_eq!(o["fail_pct"], 40.0);
+        assert_eq!(o["avg_ms"], 1200);
         assert_eq!(o["primary_attempts"], 3);
         assert_eq!(o["primary_ok"], 2);
         assert_eq!(o["other_attempts"], 2);
@@ -552,6 +568,9 @@ mod tests {
         let o = h.overall();
         assert_eq!(o["attempts"], 0);
         assert_eq!(o["success_pct"], 0.0);
+        assert_eq!(o["fail"], 0);
+        assert_eq!(o["fail_pct"], 0.0);
+        assert_eq!(o["avg_ms"], 0);
         assert_eq!(o["primary_share_pct"], 0.0);
         assert_eq!(o["other_share_pct"], 0.0);
         assert_eq!(o["recovery_rate_pct"], 0.0);

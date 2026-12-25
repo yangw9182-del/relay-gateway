@@ -2667,6 +2667,157 @@ impl eframe::App for NativeApp {
 // 通用小部件
 // =====================================================================
 
+/// 卡片内侧顶部柔光渐变（3 行网格：顶边按圆角内收、中段柔和过渡、底部完全透明）。
+/// 与概览卡片同一套玻璃光影语言；返回 Shape 以便插入 Frame 背景之后、内容之前的槽位。
+fn glass_sheen(r: Rect, cr: u8, top: Color32, depth: f32) -> Option<egui::Shape> {
+    if depth <= 2.0 || r.width() <= 24.0 || top.a() == 0 {
+        return None;
+    }
+    let rows: [(f32, f32, f32); 3] = [(0.0, cr as f32 * 0.85, 1.0), (0.36, cr as f32 * 0.42, 0.40), (1.0, 0.0, 0.0)];
+    let y0 = r.min.y + 1.0;
+    let y1 = (y0 + depth).min(r.max.y - 1.0);
+    if y1 <= y0 + 1.0 {
+        return None;
+    }
+    let mut m = egui::Mesh::default();
+    for (t, inset, k) in rows {
+        let y = y0 + (y1 - y0) * t;
+        let c = Color32::from_rgba_premultiplied(top.r(), top.g(), top.b(), (top.a() as f32 * k).round() as u8);
+        m.colored_vertex(Pos2::new(r.min.x + 1.0 + inset, y), c);
+        m.colored_vertex(Pos2::new(r.max.x - 1.0 - inset, y), c);
+    }
+    for k in 0..2u32 {
+        let b = k * 2;
+        m.add_triangle(b, b + 1, b + 3);
+        m.add_triangle(b, b + 3, b + 2);
+    }
+    Some(egui::Shape::mesh(m))
+}
+
+/// 底部内侧受光发丝线（中间亮、两端渐隐，仅 1px 高）。
+fn glass_bottom_lit(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui::Shape> {
+    if r.width() <= 36.0 || r.height() <= 10.0 || alpha <= 0.004 {
+        return None;
+    }
+    let h = (cr as f32).max(2.0).min(r.width() * 0.3);
+    let x0 = r.min.x + h;
+    let x1 = r.max.x - h;
+    if x1 <= x0 + 2.0 {
+        return None;
+    }
+    let xm = (x0 + x1) * 0.5;
+    let y = r.max.y - 1.0;
+    let edge = pt::a(color, alpha * 0.08);
+    let mid = pt::a(color, alpha);
+    let mut m = egui::Mesh::default();
+    let i0 = m.vertices.len() as u32;
+    m.colored_vertex(Pos2::new(x0, y), edge);
+    m.colored_vertex(Pos2::new(x0, y - 1.0), edge);
+    m.colored_vertex(Pos2::new(xm, y), mid);
+    m.colored_vertex(Pos2::new(xm, y - 1.0), mid);
+    m.colored_vertex(Pos2::new(x1, y), edge);
+    m.colored_vertex(Pos2::new(x1, y - 1.0), edge);
+    m.add_triangle(i0, i0 + 1, i0 + 2);
+    m.add_triangle(i0 + 1, i0 + 3, i0 + 2);
+    m.add_triangle(i0 + 2, i0 + 3, i0 + 4);
+    m.add_triangle(i0 + 3, i0 + 5, i0 + 4);
+    Some(egui::Shape::mesh(m))
+}
+
+/// 左上角强调色余光（矩形内双向渐隐网格，完全落在卡片内部，无需裁剪）。
+fn glass_corner_grad(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui::Shape> {
+    if alpha <= 0.004 || r.width() <= 24.0 || r.height() <= 16.0 {
+        return None;
+    }
+    let w = (r.width() * 0.46).clamp(96.0, 360.0).min(r.width() - 2.0);
+    let h = (r.height() * 0.50).clamp(20.0, 76.0).min(r.height() - 2.0);
+    if w <= 4.0 || h <= 4.0 {
+        return None;
+    }
+    let xs = [0.0_f32, 0.24, 0.58, 1.0];
+    let kx = [1.0_f32, 0.56, 0.16, 0.0];
+    let ys = [0.0_f32, 0.34, 0.68, 1.0];
+    let ky = [1.0_f32, 0.46, 0.14, 0.0];
+    let x0 = r.min.x + 1.0;
+    let y0 = r.min.y + 1.0;
+    let mut m = egui::Mesh::default();
+    for (j, (&ty, &kyv)) in ys.iter().zip(ky.iter()).enumerate() {
+        let inset = if j == 0 {
+            cr as f32 * 0.85
+        } else if j == 1 {
+            cr as f32 * 0.42
+        } else {
+            0.0
+        };
+        let y = y0 + (h * ty).min(h - 1.0);
+        for (&tx, &kxv) in xs.iter().zip(kx.iter()) {
+            let left = x0 + inset;
+            let right = x0 + w - inset;
+            let x = left + (right - left) * tx;
+            let ca = alpha * kxv * kyv;
+            let au = (ca * 255.0).round().clamp(0.0, 255.0) as u8;
+            let pr = ((color.r() as f32 * ca).round() as u8).min(au);
+            let pg = ((color.g() as f32 * ca).round() as u8).min(au);
+            let pb = ((color.b() as f32 * ca).round() as u8).min(au);
+            m.colored_vertex(Pos2::new(x, y), Color32::from_rgba_premultiplied(pr, pg, pb, au));
+        }
+    }
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let a = j * 4 + i;
+            let b = a + 1;
+            let c = a + 4;
+            let d = c + 1;
+            m.add_triangle(a, b, d);
+            m.add_triangle(a, d, c);
+        }
+    }
+    Some(egui::Shape::mesh(m))
+}
+
+/// 柔和径向光斑（两圈扇面：中心亮核 → 中圈淡化 → 外圈透明）。用于页头标题光晕。
+#[allow(clippy::too_many_arguments)]
+fn soft_bloom(p: &Painter, clip_r: Rect, center: Pos2, rx: f32, ry: f32, color: Color32, alpha: f32, segs: usize) {
+    if alpha <= 0.004 || rx <= 0.5 || ry <= 0.5 || segs < 3 {
+        return;
+    }
+    let c0 = Color32::from_rgba_premultiplied(
+        (color.r() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
+        (color.g() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
+        (color.b() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
+        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    );
+    let cm_a = alpha * 0.42;
+    let cm = Color32::from_rgba_premultiplied(
+        (color.r() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
+        (color.g() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
+        (color.b() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
+        (cm_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    );
+    let c1 = Color32::TRANSPARENT;
+    let clip = p.with_clip_rect(clip_r);
+    let mut m = egui::Mesh::default();
+    let ci = m.vertices.len() as u32;
+    m.colored_vertex(center, c0);
+    for k in 0..segs {
+        let ang = k as f32 / segs as f32 * std::f32::consts::TAU;
+        m.colored_vertex(center + Vec2::new(ang.cos() * rx * 0.5, ang.sin() * ry * 0.5), cm);
+    }
+    for k in 0..segs {
+        let ang = k as f32 / segs as f32 * std::f32::consts::TAU;
+        m.colored_vertex(center + Vec2::new(ang.cos() * rx, ang.sin() * ry), c1);
+    }
+    let mid0 = ci + 1;
+    let out0 = ci + 1 + segs as u32;
+    for k in 0..segs as u32 {
+        let k2 = (k + 1) % segs as u32;
+        m.add_triangle(ci, mid0 + k, mid0 + k2);
+        m.add_triangle(mid0 + k, out0 + k, out0 + k2);
+        m.add_triangle(mid0 + k, out0 + k2, mid0 + k2);
+    }
+    clip.add(egui::Shape::mesh(m));
+}
+
 /// §4.437：非概览视图的页头（竖条 + 标题 + 副标题），统一复刻观感。
 fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     let (rect, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
@@ -2676,6 +2827,8 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
         hresp.on_hover_text(format!("{} — {}", title, subtitle));
     }
     let p = ui.painter().clone();
+    // v0.2.5xx：页头光影层次 —— 标题后方一团极淡的强调色柔光晕（静态，不驱动重绘；椭圆完整落在页头内）。
+    soft_bloom(&p, rect, Pos2::new(rect.min.x + 132.0, rect.min.y + 40.0), 132.0, 44.0, col.accent, if col.dark { 0.11 } else { 0.07 }, 18);
     // v0.2.495：去掉装饰性竖条与两段强调下划线，仅保留标题 / 副标题层级与一条发丝分隔线。
     pt::tl(&p, title, rect.min.x, rect.min.y + 18.0, 22.0, true, col.ink);
     pt::tl(&p, subtitle, rect.min.x, rect.min.y + 43.0, 12.5, false, col.muted);
@@ -2689,38 +2842,60 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
 
 fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     // v0.2.497：卡片恢复光影 —— 柔和环境投影 + 紧贴落影 + 顶部高光描边。
+    // v0.2.5xx：与概览卡片统一玻璃光影 —— 双侧落影、内侧顶部柔光、左上强调色余光与底部受光发丝线。
     let dark = col.dark;
+    let cr = pt::R_CARD;
     let stroke = pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 });
-    let shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 14,
-        spread: 0,
-        color: if dark {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 52)
-        } else {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 20)
-        },
-    };
+    let back_slot = ui.painter().add(egui::Shape::Noop);
     let resp = egui::Frame::new()
         .fill(col.surface)
         .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(pt::R_CARD))
-        .shadow(shadow)
+        .corner_radius(CornerRadius::same(cr))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
+            let fx_slot = ui.painter().add(egui::Shape::Noop);
             ui.set_width(ui.available_width());
-            add(ui)
+            (add(ui), fx_slot)
         });
+    let (inner, fx_slot) = resp.inner;
     let p = ui.painter().clone();
     let r = resp.response.rect;
-    pt::shadow(&p, r, pt::R_CARD, [0, 1], 2, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-    pt::top_hl(&p, r, pt::R_CARD, dark, 0.95);
-    resp.inner
+    // 双层卡片落影（环境柔影 + 紧贴落影），插在 Frame 背景之前。
+    let amb = egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 18 }),
+    };
+    let con = egui::Shadow {
+        offset: [0, 1],
+        blur: 2,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 15 }),
+    };
+    p.set(back_slot, egui::Shape::Vec(vec![egui::Shape::Rect(amb.as_shape(r, cr)), egui::Shape::Rect(con.as_shape(r, cr))]));
+    // 内侧柔光层：插在 Frame 背景之后、内容之前（不遮挡子控件）。
+    let mut fx: Vec<egui::Shape> = Vec::new();
+    if let Some(s) = glass_sheen(r, cr, pt::a(col.accent, 0.075), (r.height() * 0.30).min(52.0)) {
+        fx.push(s);
+    }
+    if let Some(s) = glass_corner_grad(r, cr, col.accent, if dark { 0.075 } else { 0.06 }) {
+        fx.push(s);
+    }
+    if let Some(s) = glass_bottom_lit(r, cr, Color32::WHITE, if dark { 0.055 } else { 0.0 }) {
+        fx.push(s);
+    }
+    if !fx.is_empty() {
+        p.set(fx_slot, egui::Shape::Vec(fx));
+    }
+    pt::top_hl(&p, r, cr, dark, 0.95);
+    inner
 }
 
 fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
     // v0.2.495：去掉与页头 / 卡片标题重复的强调色竖标，靠字号与字重建立层级。
     let tip = if sub.is_empty() { title.to_string() } else { format!("{} — {}", title, sub) };
+    let full_w = ui.available_width();
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(RichText::new(title).size(14.5).strong().color(col.ink));
@@ -2728,7 +2903,22 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
             ui.label(RichText::new(sub).size(11.8).color(col.muted));
         }
     });
+    let r = row.response.rect;
     row.response.on_hover_text(tip);
+    // v0.2.5xx：标题下沿加一条极淡发丝线 + 左端强调色光扫，强化卡片内标题的玻璃受光层次（纯绘制，不占布局）。
+    let p = ui.painter();
+    let ly = r.max.y + 3.0;
+    let x1 = (r.min.x + full_w).max(r.min.x);
+    p.hline(egui::Rangef::new(r.min.x, x1), ly, Stroke::new(1.0, pt::a(col.border, 0.42)));
+    if x1 > r.min.x + 8.0 {
+        let aw = ((x1 - r.min.x) * 0.22).clamp(24.0, 96.0);
+        pt::grad_rect_h(
+            p,
+            Rect::from_min_size(Pos2::new(r.min.x, ly - 0.75), Vec2::new(aw, 1.5)),
+            pt::a(col.accent, if col.dark { 0.62 } else { 0.50 }),
+            pt::a(col.accent, 0.0),
+        );
+    }
     ui.add_space(8.0);
 }
 
@@ -2967,6 +3157,7 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
 /// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距 + 悬停柔光）
 fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let a = col.accent;
+    let slot = ui.painter().add(egui::Shape::Noop);
     let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
@@ -2983,7 +3174,18 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
             )
         },
     );
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65);
+    // v0.2.5xx：悬停时加一层强调色柔光 + 落影，小按钮也有抬起反馈。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    if hv > 0.01 {
+        let g = egui::Shadow {
+            offset: [0, 1],
+            blur: 7,
+            spread: 0,
+            color: pt::a(a, (if col.dark { 0.22 } else { 0.14 }) * hv),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
+    }
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65 + 0.20 * hv);
     resp
 }
 
@@ -3055,6 +3257,7 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
 
 /// 中性小按钮（取消 / 关闭选项 / 次要动作）
 fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    let slot = ui.painter().add(egui::Shape::Noop);
     let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
@@ -3071,13 +3274,25 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
             )
         },
     );
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65);
+    // v0.2.5xx：悬停柔光 + 微落影，与 btn_soft / btn_small 同一套光影反馈。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    if hv > 0.01 {
+        let g = egui::Shadow {
+            offset: [0, 1],
+            blur: 7,
+            spread: 0,
+            color: pt::a(col.accent, (if col.dark { 0.18 } else { 0.11 }) * hv),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
+    }
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65 + 0.20 * hv);
     resp
 }
 
 /// 危险操作小按钮（删除 / 卸载 / 断开 / 清空）
 fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let bad = col.bad();
+    let slot = ui.painter().add(egui::Shape::Noop);
     let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
@@ -3094,7 +3309,18 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
             )
         },
     );
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.60);
+    // v0.2.5xx：危险按钮悬停时叠一层红色柔光，警示层级更明确。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    if hv > 0.01 {
+        let g = egui::Shadow {
+            offset: [0, 1],
+            blur: 7,
+            spread: 0,
+            color: pt::a(bad, (if col.dark { 0.20 } else { 0.13 }) * hv),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
+    }
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.60 + 0.20 * hv);
     resp
 }
 
@@ -3167,15 +3393,26 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
             ui.add(egui::Button::new(rt).corner_radius(CornerRadius::same(14)))
         },
     );
+    // v0.2.5xx：选中态保留强调色落影；未选中悬停时也叠一层极淡落影与顶部高光，筛选胶囊不再显得扁平。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("chv"), resp.hovered(), 0.12);
     if selected {
         let g = egui::Shadow {
             offset: [0, 1],
             blur: 8,
             spread: 0,
-            color: pt::a(col.accent, if col.dark { 0.28 } else { 0.18 }),
+            color: pt::a(col.accent, (if col.dark { 0.28 } else { 0.18 }) + 0.10 * hv),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
-        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, 0.85);
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, 0.85 + 0.15 * hv);
+    } else if hv > 0.01 {
+        let g = egui::Shadow {
+            offset: [0, 1],
+            blur: 6,
+            spread: 0,
+            color: pt::a(col.accent, (if col.dark { 0.16 } else { 0.10 }) * hv),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, 0.45 + 0.35 * hv);
     }
     resp.on_hover_text(if selected {
         format!("当前已选中：{}", text)
@@ -3233,13 +3470,22 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
         });
     let r = rr.response.rect;
     let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false);
-    if hov {
+    // v0.2.5xx：悬停描边 / 顶部高光做 120ms 缓动淡入（与 KPI 瓦片一致，静止后不再请求重绘）。
+    let hv = ui.ctx().animate_bool_with_time(rr.response.id.with("rhov"), hov, 0.12);
+    if hv > 0.004 {
         let p = ui.painter();
-        p.rect(r, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.40)), StrokeKind::Inside);
+        p.rect(
+            r,
+            CornerRadius::same(10),
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, pt::a(col.accent, 0.40 * hv)),
+            StrokeKind::Inside,
+        );
+        pt::top_hl(p, r, 10, dark, 0.55 * hv);
         p.hline(
             egui::Rangef::new(r.min.x + 12.0, r.max.x - 12.0),
             r.min.y + 1.0,
-            Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 60 })),
+            Stroke::new(1.0, Color32::from_white_alpha(((if dark { 18.0 } else { 60.0 }) * hv).round() as u8)),
         );
     }
 }
@@ -3247,6 +3493,8 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
 /// v0.2.461：分段选择轨道——内凹槽底 + 3px 内衬，内嵌已带投影的 chip 胶囊。
 fn seg_track(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui)) {
     let dark = col.dark;
+    // v0.2.5xx：内凹槽加微落影 + 顶部内暗线 + 底部受光发丝线（与总览分段控件同一套内凹光影）。
+    let slot = ui.painter().add(egui::Shape::Noop);
     let tr = egui::Frame::new()
         .fill(pt::mix(col.surface, col.ink, if dark { 0.075 } else { 0.045 }))
         .stroke(Stroke::new(1.0, pt::a(col.border, 0.70)))
@@ -3257,7 +3505,20 @@ fn seg_track(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui)) {
             ui.horizontal(|ui| add(ui));
         });
     let r = tr.response.rect;
-    ui.painter().hline(
+    let p = ui.painter();
+    let sh = egui::Shadow {
+        offset: [0, 1],
+        blur: 3,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 10 }),
+    };
+    p.set(slot, egui::Shape::Rect(sh.as_shape(r, 14)));
+    p.hline(
+        egui::Rangef::new(r.min.x + 10.0, r.max.x - 10.0),
+        r.min.y + 1.0,
+        Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })),
+    );
+    p.hline(
         egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0),
         r.max.y - 1.5,
         Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })),
@@ -3353,25 +3614,29 @@ fn fit_text_right(p: &egui::Painter, s: &str, maxw: f32, font: &FontId) -> Strin
 /// v0.2.368：复用 v0.2.367 的「键左 · 值右」规格行（带发丝分隔），供生态/设置等信息区统一使用。
 fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
     // v0.2.443：规格行重做 —— 键名加粗、悬停强调高亮 + 左侧刻度 + 发丝线转强调色。
+    // v0.2.5xx：悬停高亮 / 刻度 / 发丝线做 120ms 缓动淡入，不再瞬切。
     let dark = col.dark;
     for (i, (k, v, mono)) in rows.iter().enumerate() {
         let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
         let p = ui.painter().clone();
         let cy = rr.center().y;
-        let hov = rresp.hovered();
+        let hv = ui.ctx().animate_bool_with_time(rresp.id.with("sphov"), rresp.hovered(), 0.12);
+        let hov = hv > 0.004;
         if hov {
+            let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
             p.rect_filled(
-                Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0)),
+                bg_r,
                 CornerRadius::same(6),
-                pt::a(col.accent, if dark { 0.09 } else { 0.055 }),
+                pt::a(col.accent, (if dark { 0.09 } else { 0.055 }) * hv),
             );
+            pt::top_hl(&p, bg_r, 6, dark, 0.55 * hv);
             p.rect_filled(
                 Rect::from_min_size(Pos2::new(rr.min.x - 2.0, cy - 6.0), Vec2::new(3.0, 12.0)),
                 CornerRadius::same(2),
-                col.accent,
+                pt::a(col.accent, hv),
             );
         }
-        p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), if hov { pt::mix(col.muted, col.ink, 0.35) } else { col.muted });
+        p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), pt::mix(col.muted, col.ink, 0.35 * hv));
         let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
         let show = fit_right(&p, v, &vf, rr.width() * 0.66);
         p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
@@ -3380,7 +3645,7 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
             p.hline(
                 egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0),
                 rr.max.y - 0.5,
-                Stroke::new(1.0, if hov { pt::a(col.accent, 0.28) } else { pt::a(col.border, 0.45) }),
+                Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, hv), 0.45 - 0.17 * hv)),
             );
         }
     }
@@ -3391,7 +3656,8 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     let dark = col.dark;
     let max_v = (ui.available_width() - 64.0).clamp(120.0, 520.0);
     let vshow = trunc(v, if dark { 96 } else { 96 });
-    egui::Frame::new()
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let fr = egui::Frame::new()
         .fill(if dark { pt::a(col.elevated, 0.85) } else { pt::a(col.surface, 1.0) })
         .stroke(Stroke::new(1.0, pt::a(col.border, 0.70)))
         .corner_radius(CornerRadius::same(8))
@@ -3407,6 +3673,38 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
                 ui.label(RichText::new(vshow).size(11.6).color(col.ink).monospace()).on_hover_text(v);
             }
         });
+    // v0.2.5xx：信息芯片补上微落影 + 顶部高光，悬停时叠一层强调色柔光与描边（插在 Frame 背景之前，不遮挡文字）。
+    let r = fr.response.rect;
+    let hov = ui.rect_contains_pointer(r);
+    let hv = ui.ctx().animate_bool_with_time(fr.response.id.with("kvhov"), hov, 0.12);
+    let mut back: Vec<egui::Shape> = Vec::new();
+    let sh = egui::Shadow {
+        offset: [0, 1],
+        blur: 3,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 10 }),
+    };
+    back.push(egui::Shape::Rect(sh.as_shape(r, 8)));
+    if hv > 0.01 {
+        let gl = egui::Shadow {
+            offset: [0, 1],
+            blur: 8,
+            spread: 0,
+            color: pt::a(col.accent, (if dark { 0.20 } else { 0.12 }) * hv),
+        };
+        back.push(egui::Shape::Rect(gl.as_shape(r, 8)));
+    }
+    ui.painter().set(slot, egui::Shape::Vec(back));
+    pt::top_hl(ui.painter(), r, 8, dark, 0.55 + 0.35 * hv);
+    if hv > 0.01 {
+        ui.painter().rect(
+            r,
+            CornerRadius::same(8),
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, pt::a(col.accent, 0.42 * hv)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 /// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
@@ -7210,6 +7508,7 @@ impl NativeApp {
                     let editing = opt_pkg_cur.as_deref() == Some(pkg.as_str());
                     // v0.2.359：每个插件独立圆角卡片（不再用裸分隔线），启用态左缘加一条细语义色条。
                     let editing_prev = editing;
+                    let mut card_fx_slot = None;
                     let card_resp = egui::Frame::new()
                         .fill(if editing_prev { col.surface } else { pt::card_bg(col) })
                         .stroke(Stroke::new(
@@ -7236,6 +7535,7 @@ impl NativeApp {
                             ),
                         })
                         .show(ui, |ui| {
+                    card_fx_slot = Some(ui.painter().add(egui::Shape::Noop));
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
@@ -7433,8 +7733,34 @@ impl NativeApp {
                     }
                         });
                     // v0.2.439：卡片悬停时叠加内描边与顶部高光（轻量反馈，不改变布局）。
+                    // v0.2.5xx：嵌套插件卡片补齐玻璃光影 —— 顶部强调色柔光 + 左上角落余光 + 悬停强调色外发光与抬升落影。
                     let card_r = card_resp.response.rect;
                     let hov_card = ui.ctx().pointer_hover_pos().map(|pp| card_r.contains(pp)).unwrap_or(false);
+                    let hv = ui.ctx().animate_bool_with_time(card_resp.response.id.with("plghov"), hov_card && !editing_prev, 0.12);
+                    {
+                        let hp = ui.painter();
+                        let mut fx: Vec<egui::Shape> = Vec::new();
+                        if let Some(s) = glass_sheen(card_r, 12, pt::a(col.accent, if col.dark { 0.070 } else { 0.060 }), (card_r.height() * 0.30).min(48.0)) {
+                            fx.push(s);
+                        }
+                        if let Some(s) = glass_corner_grad(card_r, 12, col.accent, if col.dark { 0.065 } else { 0.050 }) {
+                            fx.push(s);
+                        }
+                        if let Some(slot) = card_fx_slot {
+                            if !fx.is_empty() {
+                                hp.set(slot, egui::Shape::Vec(fx));
+                            }
+                        }
+                        if hv > 0.004 {
+                            let gl = egui::Shadow {
+                                offset: [0, 2],
+                                blur: 12,
+                                spread: 0,
+                                color: pt::a(col.accent, (if col.dark { 0.24 } else { 0.16 }) * hv),
+                            };
+                            hp.add(egui::Shape::Rect(gl.as_shape(card_r, 12)));
+                        }
+                    }
                     if hov_card && !editing_prev {
                         let hp = ui.painter();
                         hp.rect(
@@ -7475,6 +7801,7 @@ impl NativeApp {
                     let hit = installed.iter().find(|(x, _, _)| x == &pkg);
                     let has = hit.is_some();
                     let page_ready = hit.map(|(_, k, on)| k == "page" && *on).unwrap_or(false);
+                    let mut card_fx_slot = None;
                     let card_resp = egui::Frame::new()
                         .fill(pt::card_bg(col))
                         .stroke(Stroke::new(1.0, if has { pt::a(col.accent, 0.30) } else { pt::a(col.border, 0.92) }))
@@ -7487,6 +7814,7 @@ impl NativeApp {
                             color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { if has { 64 } else { 50 } } else { if has { 22 } else { 15 } }),
                         })
                         .show(ui, |ui| {
+                            card_fx_slot = Some(ui.painter().add(egui::Shape::Noop));
                             ui.set_width(ui.available_width());
                             let pkind = jstr(p, "kind").to_string();
                             ui.horizontal(|ui| {
@@ -7542,8 +7870,34 @@ impl NativeApp {
                             });
                         });
                     // v0.2.439：市场卡片悬停内描边 + 顶部高光。
+                    // v0.2.5xx：市场卡片补齐玻璃光影 —— 顶部柔光 + 左上角落余光 + 悬停强调色外发光。
                     let card_r = card_resp.response.rect;
                     let hov_card = ui.ctx().pointer_hover_pos().map(|pp| card_r.contains(pp)).unwrap_or(false);
+                    let hv = ui.ctx().animate_bool_with_time(card_resp.response.id.with("mkt_hov"), hov_card, 0.12);
+                    {
+                        let hp = ui.painter();
+                        let mut fx: Vec<egui::Shape> = Vec::new();
+                        if let Some(s) = glass_sheen(card_r, 12, pt::a(col.accent, if col.dark { 0.070 } else { 0.060 }), (card_r.height() * 0.30).min(48.0)) {
+                            fx.push(s);
+                        }
+                        if let Some(s) = glass_corner_grad(card_r, 12, col.accent, if col.dark { 0.065 } else { 0.050 }) {
+                            fx.push(s);
+                        }
+                        if let Some(slot) = card_fx_slot {
+                            if !fx.is_empty() {
+                                hp.set(slot, egui::Shape::Vec(fx));
+                            }
+                        }
+                        if hv > 0.004 {
+                            let gl = egui::Shadow {
+                                offset: [0, 2],
+                                blur: 12,
+                                spread: 0,
+                                color: pt::a(col.accent, (if col.dark { 0.24 } else { 0.16 }) * hv),
+                            };
+                            hp.add(egui::Shape::Rect(gl.as_shape(card_r, 12)));
+                        }
+                    }
                     if hov_card {
                         let hp = ui.painter();
                         hp.rect(
