@@ -191,6 +191,26 @@ struct Cand {
 /// 2. 否则只用"确实声明了该模型"的站
 /// 3. 否则用全部可用站
 /// 最后再优先收窄到入口组，且溢出站必须是白名单（入口组/出过字/清单有）。
+/// 跨站兜底时的"同模型名"判定（对齐 8787 `_same_model_name`）：
+/// 忽略大小写完全相同，或剥掉版本尾巴 / 中转前缀后的归一 key 相同。
+/// 不同型号（如 deepseek-flash 与 qwen-72b）不算同模型，避免把请求带着死模型名甩到别站。
+fn same_model_name(real: &str, want: &str) -> bool {
+    if real.is_empty() || want.is_empty() {
+        return false;
+    }
+    if real.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    let norm = |m: &str| {
+        model_key(&gw_core::model::strip_version_tail(
+            &gw_core::model::strip_relay_junk(m),
+        ))
+    };
+    let a = norm(real);
+    let b = norm(want);
+    !a.is_empty() && a == b
+}
+
 pub fn pick(
     snap: &Snapshot,
     state: &State,
@@ -313,6 +333,9 @@ pub fn pick(
         .filter(|i| snap.is_primary(**i))
         .count();
 
+    // 全池无候选时，记录最短的冷却剩余时间（对齐 8787 `fallen` 最短冷却回退）：
+    // ≤15 秒的短冷却直接把 wait_ms 回给上层原地等，而不是立刻报全池不可用。
+    let mut cool_wait_ms: u64 = 0;
     'grp: for (pos, gi) in group_ids.iter().enumerate() {
         let gi = *gi;
         // 主力集扫完且已有候选 → 收工，不再扫上万个签到站。
@@ -382,6 +405,19 @@ pub fn pick(
                 Some(m) => m,
                 None => continue,
             };
+            // 跨站兜底同模型限制（对齐 8787 非入口组 `_spill_same_only`，组可用
+            // `extra.spill_same_model_only=false` 关闭）：非主力组只接同名模型，避免把请求
+            // 换个模型发到别站。主力组/入口组不受限（它们本来就声明/别名为该模型）。
+            if !primary_group
+                && g.cfg
+                    .extra
+                    .get("spill_same_model_only")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true)
+                && !same_model_name(&real, &ctx.model)
+            {
+                continue;
+            }
             // "声明"= 站方清单命中，或账号/组清单里有该模型。
             // 无清单组的宽松放行不算声明——否则上万家什么都不写的站都被当成本事。
             let declares = inv_hit
@@ -429,6 +465,10 @@ pub fn pick(
                     {
                         soft = true;
                     } else {
+                        let rem = hard_until.saturating_sub(now);
+                        if rem > 0 && (cool_wait_ms == 0 || rem < cool_wait_ms) {
+                            cool_wait_ms = rem;
+                        }
                         continue;
                     }
                 }
@@ -520,12 +560,26 @@ pub fn pick(
     }
 
     if cands.is_empty() {
-        let wait_ms = ctx.pace_wait_ms;
-        let msg = if wait_ms > 0 {
+        let pace_wait = ctx.pace_wait_ms;
+        // 对齐 8787：冷却剩余 ≤15 秒值得原地等；更长的冷却快速失败让调用方换模型/稍后重试。
+        let short_cool = cool_wait_ms > 0 && cool_wait_ms <= 15_000;
+        let wait_ms = if pace_wait > 0 {
+            pace_wait
+        } else if short_cool {
+            cool_wait_ms
+        } else {
+            0
+        };
+        let msg = if pace_wait > 0 {
             // 节流场景：不是"没有号"，是"号都在喘气"。
             // 这里明确告诉上层要等多久，避免它把整池号再刷一遍。
             format!(
                 "主力账号均在节流窗口内，最早 {}ms 后可重试（不换号，原地等更快）",
+                pace_wait
+            )
+        } else if short_cool {
+            format!(
+                "可用账号均在短冷却中，最早 {}ms 后可重试",
                 wait_ms
             )
         } else if rate_cooled > 0 {
@@ -552,25 +606,48 @@ pub fn pick(
     // - 亲和 `session` / `strict`：用户显式要会话粘滞，此时 session 优先于主力，
     //   不再看 primary_live；strict 还会通过 `affinity_hint` 下发 fork 回找的账号名。
     // - 记录自带 `gid + who`，跨组也认（旧实现只在同一组里找账号名）。
+    // 入口 + 主力组集合（对齐 8787 `_entry_has_alive` / `_funnel_gids`）：
+    // 任一主力组还有未冷却且支持该模型的活号，就视为"主力还有余量"，
+    // 粘滞到非主力组的会话必须回主力选路（用户口径：主力还有余量不能直接走其他站）。
+    let entry_set: HashSet<&str> = snap
+        .entry_gid
+        .iter()
+        .map(|e| snap.groups[*e].id.as_str())
+        .chain(
+            snap.primary_order
+                .iter()
+                .filter_map(|i| snap.group_by_idx(*i).map(|g| g.id.as_str())),
+        )
+        .collect();
+    let entry_live_now = cands
+        .iter()
+        .any(|c| !c.soft && entry_set.contains(c.gid.as_str()));
+    let non_primary_stick_blocked = |gid: &str| -> bool {
+        !ctx.affinity_session && entry_live_now && !entry_set.contains(gid)
+    };
     let primary_live = cands.iter().any(|c| c.primary && !c.soft);
     let sticky_allowed = ctx.affinity_session || !primary_live;
     if sticky_allowed {
         if let Some(hint) = ctx.affinity_hint.clone() {
-            if let Some(c) = cands
-                .iter()
-                .find(|c| c.gid == hint.gid && c.name == hint.who && !c.soft)
-            {
-                return Ok(Some(take(c, state, ctx)));
+            if !non_primary_stick_blocked(&hint.gid) {
+                if let Some(c) = cands
+                    .iter()
+                    .find(|c| c.gid == hint.gid && c.name == hint.who && !c.soft)
+                {
+                    return Ok(Some(take(c, state, ctx)));
+                }
             }
         }
         if !ctx.sticky_key.is_empty() {
             let now = now_millis();
             if let Some(st) = crate::affinity::global().get(&ctx.sticky_key, now) {
-                if let Some(c) = cands
-                    .iter()
-                    .find(|c| c.gid == st.gid && c.name == st.who && !c.soft)
-                {
-                    return Ok(Some(take(c, state, ctx)));
+                if !non_primary_stick_blocked(&st.gid) {
+                    if let Some(c) = cands
+                        .iter()
+                        .find(|c| c.gid == st.gid && c.name == st.who && !c.soft)
+                    {
+                        return Ok(Some(take(c, state, ctx)));
+                    }
                 }
             }
         }
@@ -581,13 +658,14 @@ pub fn pick(
     // 入口组（商汤）还有活号就只在它里面挑——这是生产口径：
     // 主力没打满之前不要碰其它站，否则一次 429 就会把请求甩到慢站上，
     // 首字延迟从 1s 变 40s，而商汤那边其实还有 20 多个号闲着。
-    if let Some(e) = snap.entry_gid {
+    // 入口组 + 全部主力组（tier=fast）任一有活号就只在主力集里挑（对齐 8787 `_entry_has_alive`）。
+    if snap.entry_gid.is_some() && entry_live_now {
         let entry_live: Vec<usize> = idxs
             .iter()
             .copied()
             .filter(|i| {
                 let c = &cands[*i];
-                !c.soft && c.gid == snap.groups[e].id
+                !c.soft && entry_set.contains(c.gid.as_str())
             })
             .collect();
         if !entry_live.is_empty() {
@@ -738,9 +816,9 @@ pub fn report_ok(state: &State, ctx: &PickCtx, pick: &Pick, ms: u64) {
         pace::note_ok(&pick.gid, &pick.acct_name, crate::state::now_ms());
     }
     if pick.pool_shared {
-        // 共享池成功后**不清零**，只让出一个位置并把闸门至少再哑 250ms：
-        // 实测池子的空档是秒级抖动出来的，一次性放开会让下一波并发全撞回去。
-        pace::gate_ok(&pick.gid, crate::state::now_ms());
+        // 共享池成功（对齐 8787 z129_pool_feedback ok 档）：清零连续 429 计数，
+        // 把本次耗时记为 RTT 样本（槽宽自适应），并把闸门至少再哑 40ms。
+        pace::gate_ok_ms(&pick.gid, crate::state::now_ms(), ms);
     }
     state.record_route(&ctx.model, &pick.gid, true);
 }
@@ -1289,6 +1367,92 @@ mod tests {
             .expect("应能选号")
             .expect("应有候选");
         assert_eq!(picked.gid, "sensenova");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_model_name_matches_case_version_and_rejects_other_family() {
+        assert!(same_model_name("m1", "m1"));
+        assert!(same_model_name("DeepSeek-Flash", "deepseek-flash"));
+        assert!(same_model_name("deepseek-flash-20260101", "deepseek-flash"));
+        assert!(!same_model_name("m1", "m2"));
+        assert!(!same_model_name("deepseek-flash", "qwen-72b"));
+        assert!(!same_model_name("", ""));
+    }
+
+    #[test]
+    fn entry_set_includes_main_groups_and_stick_returns_to_primary() {
+        // 入口 sensenova(a1/a2) + 另一主力组 hms_100milionseek(c1, tier=fast) + 慢站 zz_slow(b1)。
+        // a1/a2 都处于限速冷却(soft) 时，主力集 hms 仍有活号 → 不能溢出到 zz_slow，也不能粘滞到慢站。
+        const CFG3: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "sensenova": {
+              "path": "/sen", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "accounts": [
+                {"name": "a1", "key": "k1", "models": ["m1"]},
+                {"name": "a2", "key": "k2", "models": ["m1"]}
+              ]
+            },
+            "hms_100milionseek": {
+              "path": "/hms", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "c1", "key": "k3", "models": ["m1"]}]
+            },
+            "zz_slow": {
+              "path": "/zz", "tier": "slow", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "b1", "key": "k4", "models": ["m1"]}]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_496_{}_{}_entryset",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG3).expect("写测试配置");
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+        let state = State::new();
+        let key = "t496|entryset|stick-slow";
+        preseed(key, "zz_slow", "b1", "m1");
+        let mut ctx = PickCtx::new("m1", key);
+        let p = pick(&snap, &state, &mut ctx).expect("选号").expect("有候选");
+        assert_eq!(p.gid, "sensenova", "主力有活号时粘滞到慢站必须被丢弃");
+        // 让入口两个号都进入限速冷却（只标记 rate_until，不算软冷却以外的硬冷却）。
+        let now = now_millis();
+        for who in ["a1", "a2"] {
+            let st = state.acct("sensenova", who);
+            st.rate_until
+                .store(now + ttl::RATE_COOL * 1000, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut ctx2 = PickCtx::new("m1", key);
+        let p2 = pick(&snap, &state, &mut ctx2).expect("选号").expect("有候选");
+        assert_eq!(p2.gid, "hms_100milionseek", "入口冷却后应在主力集内换站，而不是溢出慢站");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_cooldown_returns_wait_ms_for_retry() {
+        let (dir, snap) = snapshot_for("coolwait");
+        let state = State::new();
+        let now = now_millis();
+        for who in ["a1", "a2"] {
+            let st = state.acct("sensenova", who);
+            // 12 秒 > FUNNEL_SOFT(10s) 垫底窗口，全部硬冷却排除；又 ≤15 秒属于"值得原地等"的短冷却。
+            st.cool_until.store(now + 12_000, std::sync::atomic::Ordering::Relaxed);
+        }
+        // 只允许入口组（restrict_gid），形成"全池只剩短冷却"。
+        let mut ctx = PickCtx::new("m1", "t496|coolwait");
+        ctx.restrict_gid = Some("sensenova".to_string());
+        let err = pick(&snap, &state, &mut ctx).expect_err("应返回等待而不是 Ok");
+        assert!(err.retry_later, "短冷却应可稍后重试");
+        assert!(
+            err.wait_ms > 8_000 && err.wait_ms <= 12_000,
+            "短冷却 wait_ms 应在剩余冷却范围内: {}",
+            err.wait_ms
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

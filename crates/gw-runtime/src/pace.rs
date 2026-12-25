@@ -29,6 +29,7 @@
 //! 池子总量是固定的**。所以对共享池节流的是**组**（发车槽），不是账号。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -40,14 +41,31 @@ pub const ACCT_PACE_429_MS: u64 = 15_000;
 /// 账号级静默上限，防止一个号被无限期挂住。
 pub const ACCT_PACE_MAX_MS: u64 = 30_000;
 
-/// 共享池发车槽：健康时的槽宽。
-pub const POOL_SLOT_MIN_MS: u64 = 80;
-/// 共享池发车槽：最近有 429 时的槽宽（放慢，但不要慢到把延迟全睡掉）。
-pub const POOL_SLOT_MAX_MS: u64 = 300;
-/// 共享池一次成功后的额外让位（慢降快升，不清零）。
-pub const POOL_OK_GAP_MS: u64 = 250;
-/// 共享池空闲这么久就把积压的槽位清零。
-pub const POOL_IDLE_RESET_MS: u64 = 8_000;
+/// 共享池发车槽：没有 429 时的基础槽宽（对齐 8787 `POOL_SHARED_SLOT_MIN` 0.06s）。
+pub const POOL_SLOT_MIN_MS: u64 = 60;
+/// 共享池发车槽：连续 429 时的槽宽上限（对齐 8787 `POOL_SHARED_SLOT_MAX` 0.12s）。
+pub const POOL_SLOT_MAX_MS: u64 = 120;
+/// 共享池一次成功后的额外让位（对齐 8787 `Z129_POOL_OK_RELEASE` 0.04s）。
+pub const POOL_OK_GAP_MS: u64 = 40;
+/// RTT 自适应槽宽：单次往返耗时 × 0.004，夹在 [3ms, 10ms]（对齐 8787 P2-Z50）。
+pub const POOL_SLOT_W_RTT_FLOOR_MS: f64 = 3.0;
+pub const POOL_SLOT_W_RTT_CEIL_MS: f64 = 10.0;
+/// 冷启动（还没有成功 RTT 样本）按 15ms 计（8787 `POOL_SHARED_SLOT_RTT_CAP`）。
+pub const POOL_SLOT_RTT_COLD_MS: f64 = 15.0;
+/// 连续 429 惩罚倍率后的槽宽夹在 [4ms, 24ms]（8787 `pool_gate_reserve`）。
+pub const POOL_SLOT_W_FLOOR_MS: f64 = 4.0;
+pub const POOL_SLOT_W_CEIL_MS: f64 = 24.0;
+/// 排到这么久就视为队尾：直接告知等待时长但不再往后占槽，避免雪崩（8787 `POOL_SHARED_TAIL_WAIT`）。
+pub const POOL_TAIL_WAIT_MS: u64 = 6_000;
+/// 共享池池级 429 反馈：组闸门指数退避 1.1s × 1.2^(n-1)，封顶 2.2s，再加 0..120ms 抖动。
+pub const POOL_429_GAP_BASE_MS: f64 = 1_100.0;
+pub const POOL_429_GAP_ESC: f64 = 1.2;
+pub const POOL_429_GAP_MAX_MS: f64 = 2_200.0;
+pub const POOL_429_JITTER_MS: u64 = 120;
+/// 组闸门连续 429 计数 n 每秒衰减 0.3（8787 `POOL_SHARED_DECAY`）。
+pub const POOL_DECAY_PER_SEC: f64 = 0.3;
+/// 最近成功 RTT 样本数。
+const POOL_OK_SAMPLES: usize = 8;
 /// 单次选号最多让上层等多久（与生产网关 `PACE_MAX_WAIT` 一致）。
 pub const MAX_WAIT_MS: u64 = 8_000;
 
@@ -61,13 +79,17 @@ struct PaceEntry {
     n: u32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct GateEntry {
     /// 下一个可用槽位
     until_ms: u64,
-    /// 积压发车数
-    n: u32,
+    /// 连续池级 429 计数（成功清零，随时间衰减）
+    n: f64,
+    /// n 最近一次变化的时刻（衰减基准）
+    nt_ms: u64,
     last_ms: u64,
+    /// 最近成功请求的耗时样本（毫秒），用于 RTT 自适应槽宽
+    ok_dts: Vec<u64>,
 }
 
 static PACE: Mutex<Option<HashMap<(String, String), PaceEntry>>> = Mutex::new(None);
@@ -125,6 +147,10 @@ pub fn note_rate(gid: &str, acct: &str, now: u64, pool_level: bool) {
         };
         e.next_ok_ms = now + ms;
     });
+    if pool_level {
+        // 共享池池级 429：整组一个池子被打穿，同步推高组闸门（8787 z129_pool_feedback）。
+        gate_rate(gid, now);
+    }
 }
 
 /// 记一次成功：重置退避，并从此刻起重新计 3 秒间隔。
@@ -145,45 +171,104 @@ pub fn gate_wait(gid: &str, now: u64) -> u64 {
     })
 }
 
+/// 抖动：0..=120ms（无 rand 依赖的 splitmix64 低位）。
+fn jitter_ms() -> u64 {
+    static JIT: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut x = JIT.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x % (POOL_429_JITTER_MS + 1)
+}
+
+fn median_rtt(ok: &[u64]) -> f64 {
+    if ok.is_empty() {
+        return POOL_SLOT_RTT_COLD_MS;
+    }
+    let mut v = ok.to_vec();
+    v.sort_unstable();
+    let m = v.len() / 2;
+    if v.len() % 2 == 0 {
+        (v[m - 1] + v[m]) as f64 / 2.0
+    } else {
+        v[m] as f64
+    }
+}
+
 /// 原子预约一个发车槽，返回需要等待的毫秒数。
 ///
-/// 槽宽随积压增长：空闲用 80ms，有积压用 300ms；同时最多积压
-/// `POOL_SLOT_MAX_MS` 这么久，超出的请求立刻放行（宁可撞一下也不要睡死）。
+/// 对齐 8787 `pool_gate_reserve`（P2-Z9/Z50/Z55 实测）：
+/// - 连续 429 计数 `n` 每秒衰减 0.3；成功清零；
+/// - 槽宽按最近成功 RTT 中位数自适应：`clamp(rtt × 0.004, 3ms, 10ms)`，
+///   再乘 429 惩罚 `1 + 2×min(1, n/4)`，夹在 [4ms, 24ms] 且不超过 `POOL_SLOT_MAX_MS`；
+/// - 队尾（等待 ≥ `POOL_TAIL_WAIT_MS`）只返回等待时长，不再往后推进 `until`，
+///   避免一批并发最后几笔被反复踢出本组形成雪崩。
 pub fn reserve(gid: &str, now: u64) -> u64 {
     with_gate(|m| {
         let e = m.entry(gid.to_string()).or_default();
-        if e.last_ms == 0 || now.saturating_sub(e.last_ms) > POOL_IDLE_RESET_MS {
-            e.n = 0;
+        if e.nt_ms == 0 {
+            e.nt_ms = now;
         }
-        // 槽宽只在真的有积压时才放大：1~3 辆用 80ms（允许突发），
-        // 积压到 4 辆以上放慢到 300ms（说明可能在撞 429）。
-        let w = if e.n >= 4 {
-            POOL_SLOT_MAX_MS
-        } else {
-            POOL_SLOT_MIN_MS
-        };
+        if now > e.nt_ms {
+            let dec = (now - e.nt_ms) as f64 / 1000.0 * POOL_DECAY_PER_SEC;
+            if dec > 0.0 {
+                e.n = (e.n - dec).max(0.0);
+                e.nt_ms = now;
+            }
+        }
+        let rtt = median_rtt(&e.ok_dts);
+        let w_rtt = (rtt * 0.004).clamp(POOL_SLOT_W_RTT_FLOOR_MS, POOL_SLOT_W_RTT_CEIL_MS);
+        let pen = 1.0 + 2.0 * (e.n / 4.0).min(1.0);
+        let w = (w_rtt * pen)
+            .clamp(POOL_SLOT_W_FLOOR_MS, POOL_SLOT_W_CEIL_MS)
+            .min(POOL_SLOT_MAX_MS as f64);
         let slot = e.until_ms.max(now);
         let wait = slot.saturating_sub(now);
         e.last_ms = now;
-        if wait > POOL_SLOT_MAX_MS {
-            e.until_ms = now + POOL_SLOT_MAX_MS;
-            POOL_SLOT_MAX_MS
-        } else {
-            e.until_ms = slot + w;
-            e.n = e.n.saturating_add(1);
-            wait
+        if wait >= POOL_TAIL_WAIT_MS {
+            return wait;
         }
+        e.until_ms = slot + w.round() as u64;
+        e.nt_ms = now;
+        wait
     })
 }
 
-/// 共享池一次成功后让出一点位置（慢降快升，不清零）。
+/// 共享池一次成功：清零连续 429 计数并把闸门至少再哑 `POOL_OK_GAP_MS`（不清空 `until`）。
 pub fn gate_ok(gid: &str, now: u64) {
+    gate_ok_ms(gid, now, 0);
+}
+
+/// 共享池一次成功并带回本次耗时（毫秒，0 = 未知）：记录 RTT 样本供槽宽自适应。
+pub fn gate_ok_ms(gid: &str, now: u64, rtt_ms: u64) {
     with_gate(|m| {
         if let Some(e) = m.get_mut(gid) {
-            e.n = e.n.saturating_sub(1);
+            e.n = 0.0;
+            e.nt_ms = now;
+            if rtt_ms > 0 {
+                e.ok_dts.push(rtt_ms);
+                if e.ok_dts.len() > POOL_OK_SAMPLES {
+                    e.ok_dts.remove(0);
+                }
+            }
             e.until_ms = e.until_ms.max(now + POOL_OK_GAP_MS);
             e.last_ms = now;
         }
+    });
+}
+
+/// 共享池池级 429 反馈（8787 `z129_pool_feedback` pool 档）：n 加一（封顶 8），
+/// 组闸门至少再等 `min(2200, 1100×1.2^(n-1)) + 0..120ms 抖动`。
+pub fn gate_rate(gid: &str, now: u64) {
+    with_gate(|m| {
+        let e = m.entry(gid.to_string()).or_default();
+        e.n = (e.n + 1.0).min(8.0);
+        let exp = POOL_429_GAP_ESC.powi(((e.n as i32) - 1).clamp(0, 6));
+        let gap = (POOL_429_GAP_BASE_MS * exp).min(POOL_429_GAP_MAX_MS);
+        let until = now + gap.round() as u64 + jitter_ms();
+        e.until_ms = e.until_ms.max(until);
+        e.nt_ms = now;
+        e.last_ms = now;
     });
 }
 
@@ -248,10 +333,10 @@ mod tests {
         let w0 = reserve("t_pool", now);
         assert_eq!(w0, 0, "空池第一辆直接放行");
         let w1 = reserve("t_pool", now);
-        assert_eq!(w1, POOL_SLOT_MIN_MS, "第二辆等一个基础槽");
-        // 猛冲 40 次，必须被封在 POOL_SLOT_MAX_MS 以内，不能睡死。
+        assert_eq!(w1, POOL_SLOT_W_FLOOR_MS as u64, "第二辆等一个基础槽（冷启动 RTT → 4ms 下限）");
+        // 连续预约 24 次，单次等待必须保持很短（每笔槽宽 4ms），不会睡死。
         let mut max_seen = 0;
-        for i in 1..40 {
+        for i in 1..25 {
             max_seen = max_seen.max(reserve("t_pool", now + i));
         }
         assert!(max_seen <= POOL_SLOT_MAX_MS, "积压不能突破上限：{max_seen}");
@@ -265,10 +350,104 @@ mod tests {
         for i in 0..5 {
             reserve("t_idle", now + i);
         }
-        // 空闲超过 8 秒后积压清零，下一辆回到基础槽宽（应等 0，而非 300）。
-        let later = now + POOL_IDLE_RESET_MS + 10;
-        assert_eq!(reserve("t_idle", later), 0, "积压清零后的第一辆直接放行");
-        assert_eq!(reserve("t_idle", later), POOL_SLOT_MIN_MS);
+        // 8787 语义：计数 n 只在 429 时累加并随时间衰减；连续发车只会推 `until`，
+        // 空闲 10 秒后槽位自然到期（`until <= now`），队首回到 wait 0、第二辆回 4ms 下限。
+        let later = now + 10_000;
+        assert_eq!(reserve("t_idle", later), 0, "积压自然过期后的第一辆直接放行");
+        assert_eq!(reserve("t_idle", later), POOL_SLOT_W_FLOOR_MS as u64);
+    }
+
+    #[test]
+    fn pool_gate_rtt_adaptive_slots() {
+        let now = 3_500_000u64;
+        let g = "t_496_rtt";
+        assert_eq!(reserve(g, now), 0);
+        // 记一个 2000ms 的成功 RTT：w_rtt = clamp(2000×0.004=8, 3, 10) = 8ms，n=0 → pen=1 → 8ms。
+        gate_ok_ms(g, now, 2000);
+        assert_eq!(gate_wait(g, now), POOL_OK_GAP_MS);
+        // 此时 until=now+40（OK 让位）：预约等 40ms，并把 until 推进 8ms → now+48。
+        assert_eq!(reserve(g, now), 40);
+        assert_eq!(reserve(g, now), 48);
+        // 两次池级 429 把 n 推到 2；5 秒后 n 衰减到 0.5 → pen = 1+2×0.125 = 1.25 → 槽宽 10ms。
+        let g2 = "t_496_rtt_pen";
+        assert_eq!(reserve(g2, now), 0);
+        gate_ok_ms(g2, now, 2000);
+        gate_rate(g2, now);
+        gate_rate(g2, now);
+        let t2 = now + 5_000;
+        assert_eq!(gate_wait(g2, t2), 0, "退避窗口已过");
+        assert_eq!(reserve(g2, t2), 0);
+        assert_eq!(reserve(g2, t2), 10);
+        assert_eq!(reserve(g2, t2), 20);
+    }
+
+    #[test]
+    fn pool_gate_tail_wait_does_not_advance() {
+        let now = 3_600_000u64;
+        let g = "t_496_tail";
+        with_gate(|m| {
+            m.insert(
+                g.to_string(),
+                GateEntry {
+                    until_ms: now + 6_500,
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(reserve(g, now), 6_500, "队尾直接告知等待时长");
+        with_gate(|m| {
+            assert_eq!(m.get(g).unwrap().until_ms, now + 6_500, "队尾不再推进 until");
+        });
+    }
+
+    #[test]
+    fn pool_429_backoff_feedback() {
+        let now = 3_700_000u64;
+        let g = "t_496_fb";
+        // 池级 429：n=1 → gap=1100 + jitter(0..120)。
+        note_rate(g, "a", now, true);
+        let w1 = gate_wait(g, now);
+        assert!(w1 >= 1100 && w1 <= 1220, "w1={w1}");
+        // 再 429：n=2 → gap=1320 + jitter。
+        note_rate(g, "a", now, true);
+        let w2 = gate_wait(g, now);
+        assert!(w2 >= 1320 && w2 <= 1440, "w2={w2}");
+        // 连续 429 封顶 n=8 → gap ≤ 2200 + 120。
+        for _ in 0..10 {
+            note_rate(g, "a", now, true);
+        }
+        let wmax = gate_wait(g, now);
+        assert!(wmax <= 2200 + 120, "wmax={wmax}");
+        {
+            let mut nv = 0.0;
+            with_gate(|m| {
+                nv = m.get(g).unwrap().n;
+            });
+            assert!((nv - 8.0).abs() < 1e-9, "n 封顶 8: {nv}");
+        }
+        // 成功清零 n；衰减：伪造 n=4 后 10 秒 → n≈1。
+        gate_ok_ms(g, now, 300);
+        assert_eq!(gate_wait(g, now + 2200 + 121), 0);
+        let g2 = "t_496_decay";
+        with_gate(|m| {
+            m.insert(
+                g2.to_string(),
+                GateEntry {
+                    n: 4.0,
+                    nt_ms: now,
+                    ..Default::default()
+                },
+            );
+        });
+        reserve(g2, now + 10_000);
+        with_gate(|m| {
+            let e = m.get(g2).unwrap();
+            assert!((e.n - 1.0).abs() < 1e-6, "n 衰减到约 1: {}", e.n);
+        });
+        // 非池级 429 不触碰组闸门。
+        let g3 = "t_496_acct_only";
+        note_rate(g3, "a", now, false);
+        assert_eq!(gate_wait(g3, now), 0);
     }
 
     #[test]
@@ -491,73 +670,57 @@ mod tests {
     fn reserve_gate_ok_and_gate_wait_direct_edges() {
         let now = 7_000_000u64;
         let g = "t_4413_gate_seq";
-        // 空池第一辆 0；积压 1~3 辆槽宽 80；第 5 辆 n 已到 4，槽宽切 300 但
-        // 等待超过 300 时被封顶并立刻放行 300。
+        // 冷启动 RTT=15ms → w_rtt 夹到 3ms → 槽宽下限 4ms；连续预约偏移 0/4/8/12/16…。
         assert_eq!(reserve(g, now), 0);
-        assert_eq!(gate_wait(g, now), POOL_SLOT_MIN_MS);
-        assert_eq!(reserve(g, now), 80);
-        assert_eq!(reserve(g, now), 160);
-        assert_eq!(reserve(g, now), 240);
-        assert_eq!(gate_wait(g, now), 320);
-        assert_eq!(reserve(g, now), 300, "wait 320 > 300 封顶");
-        assert_eq!(gate_wait(g, now), 300);
-        assert_eq!(reserve(g, now), 300);
-        assert_eq!(gate_wait(g, now), 600);
+        assert_eq!(gate_wait(g, now), 4);
+        assert_eq!(reserve(g, now), 4);
+        assert_eq!(reserve(g, now), 8);
+        assert_eq!(reserve(g, now), 12);
+        assert_eq!(gate_wait(g, now), 16);
+        assert_eq!(reserve(g, now), 16);
+        assert_eq!(reserve(g, now), 20);
+        assert_eq!(gate_wait(g, now), 24);
         assert_eq!(reserve("t_4413_gate_other", now), 0, "别的组独立");
 
         // gate_wait 的 saturating_sub 边界。
         let g_wait = "t_4413_gate_wait";
         assert_eq!(gate_wait(g_wait, now), 0);
         assert_eq!(reserve(g_wait, now), 0);
-        assert_eq!(gate_wait(g_wait, now), 80);
-        assert_eq!(gate_wait(g_wait, now + 79), 1);
-        assert_eq!(gate_wait(g_wait, now + 80), 0);
+        assert_eq!(gate_wait(g_wait, now), 4);
+        assert_eq!(gate_wait(g_wait, now + 3), 1);
+        assert_eq!(gate_wait(g_wait, now + 4), 0);
         assert_eq!(gate_wait(g_wait, now + 5_000), 0);
 
-        // gate_ok：缺条目什么都不做；有条目 n 减一、until 至少 now+250、last 更新。
+        // gate_ok：缺条目什么都不做；有条目 n 清零、until 至少 now+40ms、last 更新。
         assert_eq!(gate_wait("t_4413_gate_missing", now), 0);
         gate_ok("t_4413_gate_missing", now);
         assert_eq!(gate_wait("t_4413_gate_missing", now), 0);
 
         gate_ok(g, now);
-        // 此时 until=now+600 比 now+250 晚，保留 600；n 由 5→4。
-        assert_eq!(gate_wait(g, now), 600);
+        // 此时 until=now+24 早于 now+40，抬到 now+40。
+        assert_eq!(gate_wait(g, now), POOL_OK_GAP_MS);
         gate_ok(g, now + 500);
-        // max(now+600, now+750) = now+750，从 now+500 看是 250。
-        assert_eq!(gate_wait(g, now + 500), 250);
-        assert_eq!(gate_wait(g, now + 750), 0);
+        // max(now+40, now+540) = now+540，从 now+500 看是 40。
+        assert_eq!(gate_wait(g, now + 500), POOL_OK_GAP_MS);
+        assert_eq!(gate_wait(g, now + 540), 0);
 
         let g_ok = "t_4413_gate_ok";
         assert_eq!(reserve(g_ok, now), 0);
         gate_ok(g_ok, now);
-        assert_eq!(
-            gate_wait(g_ok, now),
-            POOL_OK_GAP_MS,
-            "空闲后 gate_ok 直接把 until 抬到 now+250"
-        );
-        // n 不会下溢：空条目已 n=0，再连叫两次 gate_ok 也仍能发车。
+        assert_eq!(gate_wait(g_ok, now), POOL_OK_GAP_MS, "gate_ok 把 until 抬到 now+40");
         gate_ok(g_ok, now + 1_000);
         assert_eq!(gate_wait(g_ok, now + 1_000), POOL_OK_GAP_MS);
 
-        // 空闲重置边界：elapsed == POOL_IDLE_RESET_MS 不重置 n（仍走 300 槽宽），
-        // elapsed 多 1ms 才清零回 80 槽宽。
-        let g8k = "t_4413_gate_8k";
-        for _ in 0..4 {
-            reserve(g8k, now);
-        }
-        // 4 次后 n=4, until=now+320。恰好 8000ms 后：不重置。
-        assert_eq!(reserve(g8k, now + POOL_IDLE_RESET_MS), 0);
-        // 紧接 1ms 后：n 已是 5，槽宽 300，wait=298（until=now+8300）。
-        assert_eq!(reserve(g8k, now + POOL_IDLE_RESET_MS + 1), 299);
-
-        let g_reset = "t_4413_gate_reset";
-        for _ in 0..4 {
-            reserve(g_reset, now);
-        }
-        // 8001ms 后：n 清零 → 槽宽 80，第一辆 wait 0，第二辆 80，第三辆 160。
-        let t2 = now + POOL_IDLE_RESET_MS + 1;
-        assert_eq!(reserve(g_reset, t2), 0);
-        assert_eq!(reserve(g_reset, t2), 80);
-        assert_eq!(reserve(g_reset, t2), 160);
+        // 高 RTT 样本下的槽宽：gate_ok_ms(now, 2500) → w_rtt=clamp(10,3,10)=10ms，
+        // 过了 OK 让位（now+40）再预约，槽宽按 10ms 计。
+        let g_rtt = "t_4413_gate_rtt";
+        assert_eq!(reserve(g_rtt, now), 0);
+        gate_ok_ms(g_rtt, now, 2500);
+        let t2 = now + POOL_OK_GAP_MS;
+        assert_eq!(gate_wait(g_rtt, t2), 0);
+        assert_eq!(reserve(g_rtt, t2), 0);
+        assert_eq!(reserve(g_rtt, t2), 10);
+        assert_eq!(reserve(g_rtt, t2), 20);
+        assert_eq!(gate_wait(g_rtt, t2), 30);
     }
 }

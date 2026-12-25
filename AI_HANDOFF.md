@@ -65512,6 +65512,39 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen143.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，移除 macOS 风后按设计规范重做）：窗口按钮回到右上角常规的最小化 / 最大化 / 关闭（不再有左上角交通灯）；页头去掉全大写眉标「CONTROL CENTER · LIVE OVERVIEW」与三层光晕竖条，直接以 22pt「运行概览」+ 12.5pt 说明起排，右侧「全部模块 / 极简视图 / 成本视图 / 运维视图」分段与「动效」胶囊为扁平淡轨道 + 发丝描边，刷新 / 锁定按钮同样去投影；第二行「模块管理 14 块」芯片去投影，提示文案改用逗号；控制总览卡不再使用极光渐变贴图，与其余卡片同一中性白底 + 发丝描边 + 单层发丝落影，去掉「LOCAL GATEWAY · CONTROL」眉标与竖条，20pt「控制总览」直接起排，状态胶囊与接入地址 / 入口密钥芯片保留语义圆点与发丝边，右侧 2×2 操作按钮（快速自检 / 测速出口 / 重载 / 签到中心）仅保留签到中心为实心强调主按钮；核心指标 5 块瓦片去掉左侧色标与彩色光晕，图标徽章 / 语义数值 / 进度条保留，悬停不再出现右下角「→」贴片；请求吞吐趋势与健康度卡片标题去掉左侧色标，空态、环形 56% 与 Top 5 细条保持不变；侧栏为原版浅色强调胶囊 + 左侧滑动选条，底部「Rust 引擎在线 v0.2.495」；左下版本号 v0.2.495。
 - 本版内容（§4.598.2）：按已安装的三套设计 skills（frontend-design / emil-design-eng / make-interfaces-feel-better）重做界面视觉：`paint.rs` 新增圆角 token `R_CARD 12 / R_CTRL 8 / R_SMALL 6` 与统一卡片投影 `card_elev`（静止仅一道发丝落影，悬停抬升时渐深，只表达层级、不透染语义色）；`ui/ov.rs` 页头删除全大写眉标与三层光晕竖条、刷新 / 锁定按钮与「模块管理」芯片扁平化（去投影 / 顶部高光 / 选中外圈），预设分段改为淡轨道 + 发丝边 + 中性选中块，空态改为中性卡面 + 单一实心按钮，卡片外壳去掉 Hero 极光渐变改用同一中性卡面 + `card_elev`，标题去色标并从 x+14 起排 13pt，标题栏控件去嵌套描边，悬停抬升 2.0→1.5px、时长 0.15→0.12s；`ui/ovmods.rs` 控制总览去等宽眉标与竖条改 20pt 标题、双分隔线改单发丝线、地址 / 密钥芯片圆角 8→6，快捷操作补齐按压态（下沉 1px + 加深底色）；KPI 瓦片去左侧色标与彩色光晕改 `card_elev`、悬停抬升 2.0→1.0px、计数动画 0.6→0.4s、去掉悬停「→」贴片，分段控件用 token 圆角；`ui.rs` 页头去竖条与两段强调下划线，卡片标题去色标并调大字号，`card` 与 `kpi` 投影收敛为发丝落影（KPI 悬停只叠加语义色描边、不再发光），toast 增加 0.14s 退出淡出（进入 0.18→0.16s）、视图切换淡入 0.20→0.14s 且不再叠加位移，主题点击淡入 0.22→0.16s、键盘主题轮换改为立即生效；`ui/ovcmd.rs` 命令面板去掉入场动画立即呈现；`dash.rs` / `ovmods.rs` 多处「·」式元信息文案改为逗号；所有视图 / 控件 Id、提示、交互与展示模式保持不变。
 
+## 4.599 v0.2.496：按 8787 实测调度升级共享池发车槽与选号策略 —— RTT 自适应槽宽 / 429 反馈退避 / 主力集判活 / 粘滞回主力 / 跨站同模型限制 / 短冷却回退（调度同步第一百三十三批）
+
+### 4.599.1 背景
+
+- 用户反馈「现在8787的调度很好用，你更新一下」：8787 Python 网关（`smart_gateway.py`，12/23 的 z129–z131 调优）近期的调度改造在共享池节流、主力组判活、粘滞、跨站兜底上效果很好；Rust 网关 `gw-runtime` 的 `pace.rs` / `picker.rs` 仍是 12/16–12/20 的旧实现（固定 80/300ms 发车槽、只认 entry 单组判活、跨站兜底不校验同模型、无可用账号直接报错不告诉调用方多久可重试）。
+- 本版把 8787 已被实测验证的六项调度逻辑移植到 Rust 网关运行时（`crates/gw-runtime/src/pace.rs`、`picker.rs`），不改变任何视图 / 控件 / 配置格式。
+
+### 4.599.2 改动
+
+- **`crates/gw-runtime/src/pace.rs`（共享池发车槽）**：
+  - 常量对齐 8787：`POOL_SLOT_MIN_MS 80→60`、`POOL_SLOT_MAX_MS 300→120`、`POOL_OK_GAP_MS 250→40`，新增 `POOL_SLOT_W_RTT_FLOOR_MS 3.0 / CEIL 10.0`、`POOL_SLOT_RTT_COLD_MS 15.0`、`POOL_SLOT_W_FLOOR_MS 4.0 / CEIL 24.0`、`POOL_TAIL_WAIT_MS 6_000`、`POOL_429_GAP_BASE_MS 1_100.0 / ESC 1.2 / MAX 2_200.0 / JITTER 120`、`POOL_DECAY_PER_SEC 0.3`；移除 `POOL_IDLE_RESET_MS`。
+  - `GateEntry` 扩展为 `{ until_ms, n: f64, nt_ms, last_ms, ok_dts: Vec<u64> }`（最近 8 个成功耗时样本）。
+  - `reserve()` 改为 8787 的 RTT 自适应槽宽：连续 429 计数 `n` 按时间以 0.3/s 衰减；槽宽 `w = clamp(clamp(median_rtt×0.004, 3, 10) × (1 + 2×min(n/4, 1)), 4, 24)ms`（冷启动 15ms）；排队等待 `≥ POOL_TAIL_WAIT_MS(6s)` 时直接返回等待时间、不推进队尾槽（尾请求不占槽，避免雪崩）。
+  - `gate_ok()` → 委托 `gate_ok_ms(gid, now, rtt_ms)`：清零 `n`、记录成功耗时样本、`until = max(until, now+40ms)`。
+  - 新增 `gate_rate(gid, now)`：共享池级 429 反馈 —— `n = min(n+1, 8)`，组级回血间隔 `gap = min(2200, 1100×1.2^(n-1))` + 0–120ms 抖动，`until = max(until, now+gap+jitter)`；`note_rate(..., pool_level=true)` 自动触发。
+- **`crates/gw-runtime/src/picker.rs`（选号策略）**：
+  - `report_ok` 的共享池反馈改用 `pace::gate_ok_ms(&pick.gid, now_ms, ms)`，把本次成功耗时作为 RTT 样本。
+  - 主力集判活：`entry_set` = entry 组 + 全部 `primary_order` 主力组；这些组里尚有非软候选时，粘滞目标若不是主力组则本次忽略粘滞（回主力），窄化候选也保留整个主力集（原实现只认 entry 单组）。
+  - 跨站兜底同模型限制：非主力组默认只允许真实模型名与请求模型同名（忽略大小写，或 `model_key(strip_version_tail(strip_relay_junk()))` 相等）；组可通过 `extra.spill_same_model_only=false` 关闭。
+  - 短冷却回退：无候选时记录最短硬冷却剩余时间，若 ≤15s 则在 `PickError.wait_ms` 中返回该剩余毫秒并给出「可用账号均在短冷却中，最早 Nms 后可重试」，调用方原地等待重试而不是白换号。
+  - 新增单元测试：`same_model_name_matches_case_version_and_rejects_other_family`、`entry_set_includes_main_groups_and_stick_returns_to_primary`、`short_cooldown_returns_wait_ms_for_retry`；`pace.rs` 新增 `pool_gate_rtt_adaptive_slots`、`pool_gate_tail_wait_does_not_advance`、`pool_429_backoff_feedback` 并同步改写既有发车槽测试。
+- 未改动桌面端 / API / 配置字段 / 视图与控件 Id。
+
+### 4.599.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo test -p gw-runtime --offline --lib`：通过（exit 0），260 passed / 0 failed（`pace` 12 passed、`picker::tests` 10 passed）。
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0），`gw-desktop` 96 条警告，`gw-api` 1 条既有警告；无错误、无新增未使用 / 弃用警告。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.599.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
