@@ -2680,6 +2680,10 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     pt::tl(&p, title, rect.min.x, rect.min.y + 18.0, 22.0, true, col.ink);
     pt::tl(&p, subtitle, rect.min.x, rect.min.y + 43.0, 12.5, false, col.muted);
     p.hline(rect.min.x..=rect.max.x, rect.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.75)));
+    // v0.2.499: accent light sweep under the title + fading accent underglow on the rule
+    let dark = col.dark;
+    pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(rect.min.x, rect.max.y - 0.5), Vec2::new(160.0_f32.min(rect.width() * 0.35), 1.5)), pt::a(col.accent, if dark { 0.72 } else { 0.62 }), pt::a(col.accent, 0.0));
+    pt::glow(&p, Rect::from_min_size(Pos2::new(rect.min.x, rect.max.y - 2.0), Vec2::new(96.0_f32.min(rect.width() * 0.25), 2.0)), 1, col.accent, if dark { 0.28 } else { 0.18 }, 8);
     ui.add_space(12.0);
 }
 
@@ -3840,10 +3844,16 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         pt::shadow(&p, rect, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
     }
     pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+    // v0.2.499：开 / 悬停时加一层强调色外发光，控件状态更立体。
+    if open {
+        pt::glow(&p, rect, 9, col.accent, if dark { 0.26 } else { 0.16 }, 10);
+    } else if hov {
+        pt::glow(&p, rect, 9, col.accent, if dark { 0.14 } else { 0.08 }, 8);
+    }
     p.rect_filled(rect, CornerRadius::same(9), fill);
     let bd = if open || hov { pt::a(col.accent, 0.62) } else { pt::a(col.border, 0.90) };
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
-    p.hline(egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if open { if dark { 28 } else { 100 } } else if dark { 14 } else { 56 })));
+    pt::top_hl(&p, rect, 9, dark, if open || hov { 1.0 } else { 0.7 });
     if open {
         p.hline(egui::Rangef::new(rect.min.x + 9.0, rect.max.x - 9.0), rect.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.32)));
     }
@@ -4092,14 +4102,15 @@ fn trunc(s: &str, n: usize) -> String {
 fn tbl_rows(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + Send + Sync + 'static {
     let dark = col.dark;
     let surf = col.surface;
-    let ink = col.ink;
     // v0.2.472：表头带改为强调色淡染（略强于旧中性灰），让表头与数据行形成清晰层次。
     let head = pt::mix(surf, col.accent, if dark { 0.085 } else { 0.050 });
+    // v0.2.499：数据行改用「强调色微染 + 表面」替代纯灰斑马纹，行间层次更通透。
+    let zebra = pt::mix(surf, col.accent, if dark { 0.030 } else { 0.018 });
     move |row: usize, _style: &egui::Style| -> Option<Color32> {
         if row == 0 {
             Some(head)
         } else if row % 2 == 0 {
-            Some(pt::mix(surf, ink, if dark { 0.024 } else { 0.014 }))
+            Some(zebra)
         } else {
             None
         }
@@ -4110,10 +4121,10 @@ fn tbl_rows(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + S
 fn tbl_rows_data(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + Send + Sync + 'static {
     let dark = col.dark;
     let surf = col.surface;
-    let ink = col.ink;
+    let zebra = pt::mix(surf, col.accent, if dark { 0.030 } else { 0.018 });
     move |row: usize, _style: &egui::Style| -> Option<Color32> {
         if row % 2 == 1 {
-            Some(pt::mix(surf, ink, if dark { 0.024 } else { 0.014 }))
+            Some(zebra)
         } else {
             None
         }
@@ -4138,10 +4149,13 @@ fn th(ui: &mut Ui, col: &Colors, h: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+        // v0.2.499：表头刻度条加一层柔光晕，与卡片标题 / 页头刻度光影统一。
+        pt::glow(ui.painter(), tr, 2, col.accent, if col.dark { 0.34 } else { 0.22 }, 5);
+        ui.painter().rect_filled(tr, CornerRadius::same(2), col.accent);
         ui.painter().rect_filled(
-            tr,
+            Rect::from_min_size(tr.min, Vec2::new(1.0, tr.height() * 0.5)),
             CornerRadius::same(1),
-            pt::a(col.accent, if col.dark { 0.66 } else { 0.54 }),
+            pt::a(Color32::WHITE, if col.dark { 0.30 } else { 0.22 }),
         );
         ui.label(RichText::new(h).size(11.4).strong().color(c))
             .on_hover_text(format!("列名：{}（行悬停可看完整说明）", h));

@@ -65663,6 +65663,50 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen146.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.498 流光玻璃版）：顶栏 Logo 渐隐玻璃受光高光与投影，接口胶囊三层绿点 + 投影，搜索框聚焦外发光，主题芯片 / 工具按钮投影高光；侧栏「运行概览」选中胶囊为强调色渐变 + 渐隐顶高光 + 外发光，底部遥测卡渐隐高光与三层绿点；画布三团环境光；页头「全部模块 / 极简视图 / 成本视图 / 运维视图」为浅凹槽轨道 + 滑动强调色滑块（投影 + 强调色柔光），「动效」胶囊起光晕；控制总览卡（hero）贴用三团径向 + 玻璃顶棚渐隐高光底纹，状态胶囊三层光晕圆点，接入地址 / 入口密钥芯片微投影，「签到中心」主按钮为强调色竖向渐变 + 外发光 + 渐隐顶高光，次按钮带投影与语义图标徽章；核心指标 5 块瓦片为绿 / 蓝 / 紫 / 绿 / 琥珀语义渐变 + 顶部玻璃受光 + 双层投影 + 语义色图标容器（grads.kpi_pill 渐变底 + 光晕）；请求吞吐趋势卡时间窗口「30 分钟」与视图模式「折线」均为浅凹槽 + 滑动滑块，空态为玻璃图标徽章；健康度与出口分布卡右上「站点 56%」胶囊使用琥珀柔光底（grads.pct_pill），环形图 56% 琥珀渐变弧段带外光环，图例为三层发光信标点（光晕 / 实心 / 白芯），活跃代理地区 Top 5 横条为横向渐变 + 末端信标光点；卡片外壳双层投影 + 渐隐顶高光。
 - 本版内容（§4.601.2）：桌面端 Luminous Glassmorphism 流光玻璃重做：`theme.rs` 新增 3 套高定主题（luminous 曜石流光 / aurora 极光琉璃 / pearl 晨曦琉璃）共 19 套，原 16 套 ID 不动；`paint.rs` 的 `top_hl` 改为 Mesh 两端渐隐玻璃受光线，新增 `grad_rect_v` / `grad_rect_h` 硬件加速渐变矩形，增强 hero / tone / canvas 烘焙贴图；`ovcharts.rs` 的 hbar / vbar / donut / line_chart / line_chart2 / empty_state / badge 全面流光化（渐变柱条、末端信标、外光环、双遍流光折线、三层发光端点、带投影悬浮读数）；`ov.rs` hero 正式贴用 `grads.hero`、卡片悬停双向平滑过渡、页头预设分段滑动强调色滑块；`ovmods.rs` KPI 瓦片悬停双向过渡 + `kpi_pill` / `kpi_band` 受光渐变、`seg()` / traffic 视图模式与 health 视图模式切换器滑动滑块、traffic 明细表头用 `grads.band`、health 图例发光信标、`head_pill` 用 `grads.pct_pill`；`ovmods/extra.rs` 的 `head()` 模式轨道浅凹槽 + 滑动强调色滑块（覆盖 tiers / hot / checkin / model_rank / fail_rank / free_quota / cost），环形图图例发光信标；`ovpanels.rs` / `ovcmd.rs` 面板与命令面板加深投影与强调色描边；`ui.rs` 通用按钮 / 徽章 / 芯片 / 分页 / 输入框全部去扁平化并加投影、悬停发光与渐隐高光，视图淡入 0.18s ease-out。所有既有 Id / tooltip / 布局 / 交互保持不变。
 
+## 4.602 v0.2.499：图表观感重做（成熟数据可视化质感）＋ 前端细节精修 ＋ 后端图表数据补齐（多子智能体并行）
+
+### 4.602.1 背景
+
+- 用户反馈：「那个柱状图，那些图表，做得太简陋了，推导重新完善一下，去找找成熟的。」并要求高并发、多派子智能体、前后端一起完善。
+- 本轮由主会话 + 3 个并行子智能体完成（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs` 的 `traffic()` 图表调用段；
+  - B 前端其它：`ui/ovmods/extra.rs`、`ui/ovpanels.rs`、`ui/ovcmd.rs`；
+  - C 后端：`gw-api`、`gw-runtime`；
+  - 主会话：`ui.rs` 表格 / 下拉 / 页头细节、合并审查、编译与测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（仍只在悬停命中时请求一次重绘，无常驻动画）。
+
+### 4.602.2 改动
+
+- **`crates/gw-desktop/src/ui/ovcharts.rs`（约 1026 行，原 432 行；既有公开签名全部兼容）**
+  - 新增私有底座：`clean()`（清洗 NaN / 无穷 / 负数）、`over()`（半透明色叠到不透明底避免预乘偏暗）、`nice_axis()`（1 / 2 / 2.5 / 5 / 10 阶梯取整刻度）、`h_dash()` 虚线网格、`top_cap()` 顶部渐隐受光帽、`glass_tip()` 玻璃读数浮层（双层投影 + 语义色描边 + 顶高光）、`grad_box_v()` 渐变网格、`touch_repaint()`（仅悬停命中时重绘一次）；全文件未新增 `Id::new`。
+  - `vbar`：Y 轴槽宽随刻度文本自适应（窄布局自动隐藏）、nice 刻度 + 虚线横向网格 + 基线轴 + 基线内阴影；柱体三段渐变（顶亮 → 中段饱和 → 柱底向底色淡出）+ 顶部圆角帽 + 高光帽 + 柱顶亮线 + 按峰谷分级的外发光；X 轴标签约每 40px 抽稀并居中裁剪；悬停列整列淡染 + 顶部强调细线 + 基线加粗 + 顶部玻璃浮层（色点 + 时间 + 大号读数 + 引导线）；零值不画柱。
+  - `hbar`：窄布局自适应（<200px 去刻度槽）；轨道带 0 / 25% / 50% / 75% / 100% 标尺（端点实线、中间虚线）；条体为圆角胶囊底 + 内嵌竖向渐变 + 顶部内嵌高光条 + 末端三层发光信标（光晕 / 亮芯 / 白高光）；悬停行淡染 + 左侧 2px 强调刻度、其余行整体淡化、数值变亮，上方（贴顶则下方）弹出玻璃浮层「标签 + 值 · 占峰值 xx%」。
+  - `donut`：底环 + 内外沿受光细线 + 中心微弱径向底光；分段间隙按比例自适应；每段柔光外环 + 主弧 + 上半受光细线 + 下半暗边 + 弧两端圆角发光帽（白芯点）；悬停某段时该段外环增强、其余淡化，中心切换显示该段读数与百分比。
+  - `line_chart` / `line_chart2_ts`（新增带时间轴标签版本，`traffic()` 默认折线视图使用；原 `line_chart2` 已移除以免未使用告警）：nice 刻度 + 虚线网格 + 自适应 Y 轴槽宽 + 时间轴短刻度（抽稀对齐，首尾标签贴边）；面积改三停渐变（顶色 → 55% 厚度处 36% 透明 → 基线透明）+ 面积底部渐隐基线；折线三遍描边（外层柔光 + 中层光晕 + 高亮芯线）；稀疏点画底色描边圆点；端点三层光晕 + 白芯；失败线末点小光点（值为 0 不画）；悬停竖准线 + 顶圆点 + 发光数据点 + 玻璃浮层（单值居中 / 双行带色点图例并按较高曲线定位，全部钳制在绘图区内）。
+  - `empty_state` / `empty_state_rich`：底纹改虚线；空态胶囊左右留白并裁剪防长文案溢出；富空态图标底板加竖向渐变；`badge` 保持玻璃胶囊。
+  - `ovmods.rs` `traffic()`：柱状视图改 `fmt_hm(ts)` 时间标签 + 紧凑读数（失败多于成功用玫瑰色，否则绿色）；折线视图改调 `ch::line_chart2_ts` 传入 `fmt_hm` 时间轴；其余视图未动。
+- **`crates/gw-desktop/src/ui/ovmods/extra.rs`**
+  - `link()` 悬停玻璃态（强调柔光 + 投影 + 混色描边 + 顶高光 + 加粗下划线）；新增 `empty_rich()`，各积木空态在空间足够时用带图标富空态；`head()` 说明刻度补柔光晕。
+  - `mode_chart()` 签名新增 `band: &TextureHandle`（7 处调用同步传 `&app.grads.band`）：环形图图例改左侧玻璃卡（渐变底 + 光晕信标 + 占比 + 迷你占比条）、折线顶部加玻璃图例条、明细表改圆角渐变表头 + 顶高光 + 悬停行渐隐底 / 内描边 / 发光刻度 + 前三名语义玻璃序号徽章 + 迷你占比条；新增 `tone_of(Color32) -> Tone`。
+  - `calls`：统计胶囊加语义 glow / 投影 / 顶部语义渐变 / 混色描边 / `top_hl` / 三层发光圆点；「只看失败」开关开启 / 悬停加柔光与渐变色；新增 `grads.band` 渐变表头 + 顶高光；悬停行语义色玻璃态；失败徽章与耗时芯片加 glow / `top_hl` / 语义字色。
+- **`crates/gw-desktop/src/ui/ovpanels.rs`**：新增 `glass_shell()`（`ShapeIdx` 底槽回填接触影 + 冷色深影 + 顶部强调棚光 + 双层混色描边 + `top_hl` + 底部受光收边）；`fx_panel` / `mod_panel` / `menu` 全部改玻璃外壳，标题竖条柔光、关闭按钮玫瑰玻璃态；`toggle_row` / `chip` 悬停玻璃态、开启常驻左刻度、开关统一 `col.accent` 并加光点；预设胶囊 / 模板行 / 复选框 / 实例计数徽章 / 「＋」/ 搜索空态 / 分隔线（两端渐隐 + 发光短段）/ 底部按钮均玻璃化；右键菜单选中行柔光渐变 + 顶高光 + 发光刻度、底部 note 改玻璃提示条。
+- **`crates/gw-desktop/src/ui/ovcmd.rs`**：命令面板（Ctrl+K）第三层强调柔光 + 远距投影 + 顶部棚光 + 左上高光带 + 内环细白线 + 底部两端渐隐强调线 + `top_hl`；输入区搜索徽章玻璃化、聚焦时外扩柔光 + 双层轮廓环 + 底部渐隐强调线 + 中部发光核 + 顶内高光；分组标题徽标发光 + 左刻度 + 菱形强调点 + 渐隐分隔线与中点发光点；列表选中行改强调色渐变胶囊（柔光 + 双向渐变 + 顶高光 + 发光刻度柱带白芯 + 底强调线）；图标徽章与底部 Keycap 键帽立体化、结果计数徽章玻璃化、空态大图标加多层光环。
+- **`crates/gw-desktop/src/ui.rs`（主会话）**：`th()` 表头竖条加光晕 + 上半白高光；`tbl_rows` / `tbl_rows_data` 斑马纹改为强调色微染（先算好颜色避免闭包捕获 `&Colors` 生命周期问题）；`dropdown()` 展开时强调色外发光（悬停淡发光）+ `top_hl`；`page_header()` 标题下加 160px 强调色渐隐光带 + 底部辉光。
+- **`crates/gw-runtime/src/state.rs`（后端 C）**：`Sample` 加 `Debug, PartialEq, Eq`；新增 `bump_series_at(ok, now_secs)` / `series_at(minutes, now_secs)`（旧接口委托）与纯函数 `fill_series_window()`：`/api/series` 固定返回 `minutes` 个升序分钟桶（从 `bucket-(minutes-1)*60` 到当前分钟），无请求分钟补 `{ts, ok:0, fail:0}`，过滤陈旧 / 零值 `cur` 与窗口外封存桶，同分钟 `sealed` 与 `cur` 合并；新增 6 个单测。
+- **`crates/gw-api/src/admin.rs`**：`series()` 重构为纯函数 `series_json()`：保留旧字段 `minutes / bucket_secs / count / series[{ts, ok, fail}]`，每桶新增 `total / success_pct / empty`，顶层新增 `window_minutes / from_ts / to_ts / summary{ok, fail, total, success_pct, peak, avg, active_buckets, empty_buckets}`；抽取 `CallSummaryAcc` 供 `/api/calls` 与 `/api/stats` 共用（`stats_body()` 顶层新增 `summary`，lite 与非 lite 都有，字段与 `/api/calls.summary` 一致，含 `total / ok / fail / avg_ms / ttft_avg_ms / ttft_stream_avg_ms / ttft_legacy_avg_ms / ok_avg_ms / gen_tps_avg / recovered / recovery_rate_pct / prompt_tokens / completion_tokens / cached_tokens`）；新增 2 个单测；未删除 / 重命名任何旧字段。
+- **`crates/gw-api/src/history.rs`**：`overall()` 新增 `other_share_pct`（与 `primary_share_pct` 互补）；新增 4 个单测（`pct` / `percentile_sorted` / `overall` / 空样本）。
+- **`crates/gw-api/src/relay.rs`**：`caps.all_down()` 的 503 分支在 `req_fail.fetch_add(1)` 后补 `ctx.state.bump_series(false)`，使 `stats.req.fail` 与 `/api/series` 失败总数一致。
+- 未改动任何视图集合 / 关键 `Id` / tooltip 文案 / 布局逻辑 / 19 套主题；未在本地执行 release 构建。
+
+### 4.602.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 106 条既有警告（`Id::new` 弃用等，与 v0.2.498 持平，已移除新版未使用的 `line_chart2`），`gw-api` 1 条既有 `ScopedGate` 警告；无新增未使用项。
+- `cargo test -p gw-api -p gw-runtime --offline`：`gw-api` 110 passed / 0 failed（新增 4 个），`gw-runtime` 266 passed / 0 failed（新增 6 个）；其余 0 test 目标通过。
+
+### 4.602.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

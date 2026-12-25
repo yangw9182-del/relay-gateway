@@ -416,7 +416,7 @@ pub struct CallRecord {
 }
 
 /// 一分钟粒度的时序采样点（面板折线图用）。
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub ts: u64,
     pub ok: u64,
@@ -566,8 +566,12 @@ impl State {
 
     /// 记一次结果进分钟桶（跨分钟自动封存，最多保留 3 小时）。
     pub fn bump_series(&self, ok: bool) {
-        let now = now_ms() / 1000;
-        let bucket = now - now % 60;
+        self.bump_series_at(ok, now_ms() / 1000);
+    }
+
+    /// 指定时间戳版本的 `bump_series`（秒级，单调测试用）。
+    fn bump_series_at(&self, ok: bool, now_secs: u64) {
+        let bucket = now_secs - now_secs % 60;
         let mut cur = self.cur.lock();
         if cur.ts != bucket {
             if cur.ts != 0 {
@@ -590,20 +594,23 @@ impl State {
 
     /// 取最近 `minutes` 分钟的采样点（含当前分钟）。
     pub fn series(&self, minutes: u64) -> Vec<Sample> {
-        let now = now_ms() / 1000;
-        let from = (now - now % 60).saturating_sub(minutes * 60);
-        let mut out: Vec<Sample> = self
+        self.series_at(minutes, now_ms() / 1000)
+    }
+
+    /// 指定时间戳版本的 `series`；返回按分钟升序、含当前分钟共 `minutes + 1` 个桶，
+    /// 无请求的分钟补零（老消费方只读 `ts/ok/fail`，补零不影响其求和）。
+    pub fn series_at(&self, minutes: u64, now_secs: u64) -> Vec<Sample> {
+        let bucket = now_secs - now_secs % 60;
+        let from = bucket.saturating_sub(minutes * 60);
+        let sealed: Vec<Sample> = self
             .series
             .lock()
             .iter()
-            .filter(|s| s.ts >= from)
+            .filter(|s| s.ts >= from && s.ts <= bucket)
             .cloned()
             .collect();
         let cur = self.cur.lock().clone();
-        if cur.ts >= from && cur.ts != 0 {
-            out.push(cur);
-        }
-        out
+        fill_series_window(minutes, bucket, &sealed, &cur)
     }
 
     pub fn note_hot_model(&self, model: &str) {
@@ -618,7 +625,157 @@ impl State {
     }
 }
 
+/// 把已封存桶与当前桶铺成固定的 `minutes` 个分钟桶（升序，含 `bucket` 当前分钟，空分钟补零）。
+fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample) -> Vec<Sample> {
+    if minutes == 0 {
+        return Vec::new();
+    }
+    let from = bucket.saturating_sub((minutes - 1) * 60);
+    let mut acc: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
+    for s in sealed.iter().chain(std::iter::once(cur)) {
+        if s.ts == 0 || s.ts < from || s.ts > bucket {
+            continue;
+        }
+        let e = acc.entry(s.ts).or_insert((0, 0));
+        e.0 += s.ok;
+        e.1 += s.fail;
+    }
+    (0..minutes)
+        .map(|i| {
+            let ts = from + i * 60;
+            let (ok, fail) = acc.get(&ts).copied().unwrap_or((0, 0));
+            Sample { ts, ok, fail }
+        })
+        .collect()
+}
+
 /// 毫秒时间戳（对外别名，避免各模块各写一份）。
 pub fn now_millis() -> u64 {
     now_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fill_series_window, Sample, State};
+
+    #[test]
+    fn bump_cross_minute_seals_previous_bucket() {
+        let st = State::new();
+        st.bump_series_at(true, 1_800_000_030);
+        st.bump_series_at(false, 1_800_000_050);
+        st.bump_series_at(true, 1_800_000_070);
+        let cur = st.cur.lock().clone();
+        assert_eq!(cur.ts, 1_800_000_060);
+        assert_eq!((cur.ok, cur.fail), (1, 0));
+        let sealed = st.series.lock().clone();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].ts, 1_800_000_000);
+        assert_eq!((sealed[0].ok, sealed[0].fail), (1, 1));
+    }
+
+    #[test]
+    fn series_at_fills_empty_minutes_in_ascending_order() {
+        let st = State::new();
+        let base = 1_800_000_000u64;
+        // 当前分钟为 base + 120，只在 base 与 base + 60 有数据，base + 120 空闲。
+        st.bump_series_at(true, base + 10);
+        st.bump_series_at(false, base + 20);
+        st.bump_series_at(true, base + 75);
+        st.bump_series_at(true, base + 80);
+        let out = st.series_at(5, base + 125);
+        assert_eq!(out.len(), 5);
+        let ts: Vec<u64> = out.iter().map(|s| s.ts).collect();
+        assert_eq!(
+            ts,
+            vec![base - 120, base - 60, base, base + 60, base + 120]
+        );
+        assert!(ts.windows(2).all(|w| w[1] - w[0] == 60));
+        assert_eq!((out[0].ok, out[0].fail), (0, 0));
+        assert_eq!((out[1].ok, out[1].fail), (0, 0));
+        assert_eq!((out[2].ok, out[2].fail), (1, 1));
+        assert_eq!((out[3].ok, out[3].fail), (2, 0));
+        assert_eq!((out[4].ok, out[4].fail), (0, 0));
+    }
+
+    #[test]
+    fn series_at_without_any_traffic_is_all_zero() {
+        let st = State::new();
+        let out = st.series_at(15, 1_800_000_125);
+        assert_eq!(out.len(), 15);
+        assert!(out.iter().all(|s| s.ok == 0 && s.fail == 0));
+        let first = out.first().unwrap().ts;
+        let last = out.last().unwrap().ts;
+        assert_eq!(last, 1_800_000_120);
+        assert_eq!(last - first, 14 * 60);
+    }
+
+    #[test]
+    fn series_at_excludes_stale_sealed_buckets() {
+        let st = State::new();
+        let base = 1_800_000_000u64;
+        for m in 0..10u64 {
+            st.bump_series_at(true, base + m * 60 + 5);
+        }
+        // clock 走到 base + 10 分钟但还没有新请求：cur 仍停在 base+9，窗口只取 base+8/9/10。
+        let out = st.series_at(3, base + 10 * 60 + 30);
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out.iter().map(|s| s.ts).collect::<Vec<_>>(),
+            vec![base + 8 * 60, base + 9 * 60, base + 10 * 60]
+        );
+        assert_eq!(out[0].ok, 1);
+        assert_eq!(out[1].ok, 1);
+        assert_eq!(out[2].ok, 0);
+        // 再推进很多分钟，cur 已滚出窗口，不能丢进错误的位置。
+        let later = st.series_at(2, base + 50 * 60 + 1);
+        assert_eq!(later.len(), 2);
+        assert!(later.iter().all(|s| s.ok == 0 && s.fail == 0));
+    }
+
+    #[test]
+    fn series_keeps_at_most_180_sealed_buckets() {
+        let st = State::new();
+        let base = 1_800_000_000u64;
+        for m in 0..200u64 {
+            st.bump_series_at(true, base + m * 60 + 1);
+        }
+        assert_eq!(st.series.lock().len(), 180);
+        let out = st.series_at(180, base + 199 * 60 + 10);
+        assert_eq!(out.len(), 180);
+        assert!(out.iter().all(|s| s.ok == 1 && s.fail == 0));
+    }
+
+    #[test]
+    fn fill_series_window_handles_zero_minutes_and_old_current() {
+        assert!(fill_series_window(0, 1_800_000_000, &[], &Sample::default()).is_empty());
+        let base = 1_800_000_000u64;
+        let sealed = vec![Sample {
+            ts: base,
+            ok: 3,
+            fail: 1,
+        }];
+        // 默认零值 cur（ts=0）与窗口外的陈旧 cur 都不能混入当前窗口。
+        let zero = Sample::default();
+        let out = fill_series_window(2, base, &sealed, &zero);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].ts, out[0].ok, out[0].fail), (base - 60, 0, 0));
+        assert_eq!((out[1].ts, out[1].ok, out[1].fail), (base, 3, 1));
+        let old = Sample {
+            ts: base - 600,
+            ok: 9,
+            fail: 9,
+        };
+        let out2 = fill_series_window(2, base, &sealed, &old);
+        assert_eq!(out2.len(), 2);
+        assert_eq!((out2[1].ts, out2[1].ok, out2[1].fail), (base, 3, 1));
+        // 同一分钟同时出现在 sealed 与 cur 时按计数合并，不丢数据。
+        let dup = Sample {
+            ts: base,
+            ok: 1,
+            fail: 2,
+        };
+        let out3 = fill_series_window(1, base, &sealed, &dup);
+        assert_eq!(out3.len(), 1);
+        assert_eq!((out3[0].ok, out3[0].fail), (4, 3));
+    }
 }

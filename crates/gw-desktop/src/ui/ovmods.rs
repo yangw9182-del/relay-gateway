@@ -752,7 +752,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 .rev()
                 .step_by(step.max(1))
                 .take(n)
-                .map(|b| ch::Row::new(fmt_hm(b.0), b.1 + b.2, String::new(), Tone::Green.c500()))
+                .map(|b| {
+                    // v0.2.499：柱状视图带紧凑数值，宽槽时显示柱顶值，悬停浮层显示完整读数。
+                    let c = b.1 + b.2;
+                    let txt = fmt_compact(c);
+                    let colr = if b.2 > b.1 && b.2 > 0.0 { Tone::Rose.c500() } else { Tone::Green.c500() };
+                    ch::Row::new(fmt_hm(b.0), c, txt, colr)
+                })
                 .collect();
             ch::vbar(p, body, &rows, col);
         }
@@ -810,7 +816,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         _ => {
             let ok: Vec<f64> = buckets.iter().map(|b| b.1).collect();
             let fail: Vec<f64> = buckets.iter().map(|b| b.2).collect();
-            ch::line_chart2(p, body, &ok, &fail, col);
+            // v0.2.499：把采集时间点传给多折线，绘制抽稀对齐的时间轴标签。
+            let ts: Vec<String> = buckets.iter().map(|b| fmt_hm(b.0)).collect();
+            ch::line_chart2_ts(p, body, &ok, &fail, &ts, col);
             let rate = if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
             let foot_y = body.max.y + 2.0;
             if foot_y < r.max.y {

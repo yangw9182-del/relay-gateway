@@ -86,6 +86,9 @@ fn key_tail(key: &str) -> String {
 // ---------------- 读 ----------------
 
 /// `GET /api/series?minutes=30` — 分钟级请求时序（面板折线图）。
+///
+/// v0.2.499：窗口固定为 `minutes` 个升序分钟桶（含当前分钟，空分钟补零）。
+/// 老字段 `minutes/bucket_secs/count/series[{ts,ok,fail}]` 保持原样，仅新增派生字段。
 pub async fn series(
     State(ctx): State<Ctx>,
     Query(q): Query<HashMap<String, String>>,
@@ -95,19 +98,76 @@ pub async fn series(
         .and_then(|v| v.parse().ok())
         .unwrap_or(30)
         .clamp(5, 180);
-    let pts: Vec<Value> = ctx
-        .state
-        .series(minutes)
-        .into_iter()
-        .map(|s| json!({"ts": s.ts, "ok": s.ok, "fail": s.fail}))
+    let samples = ctx.state.series(minutes);
+    Json(series_json(minutes, &samples)).into_response()
+}
+
+/// 把分钟桶铺成 `/api/series` 响应体（纯函数，便于单测）。
+fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
+    let mut sum_ok = 0u64;
+    let mut sum_fail = 0u64;
+    let mut peak = 0u64;
+    let mut active = 0u64;
+    let mut empty = 0u64;
+    let pts: Vec<Value> = samples
+        .iter()
+        .map(|s| {
+            let tot = s.ok + s.fail;
+            let pct = if tot > 0 {
+                ((s.ok as f64) * 1000.0 / tot as f64).round() / 10.0
+            } else {
+                0.0
+            };
+            sum_ok += s.ok;
+            sum_fail += s.fail;
+            peak = peak.max(tot);
+            if tot > 0 {
+                active += 1;
+            } else {
+                empty += 1;
+            }
+            json!({
+                "ts": s.ts,
+                "ok": s.ok,
+                "fail": s.fail,
+                "total": tot,
+                "success_pct": pct,
+                "empty": tot == 0,
+            })
+        })
         .collect();
-    Json(json!({
+    let total = sum_ok + sum_fail;
+    let success_pct = if total > 0 {
+        ((sum_ok as f64) * 1000.0 / total as f64).round() / 10.0
+    } else {
+        0.0
+    };
+    let active_avg = if samples.is_empty() {
+        0.0
+    } else {
+        (total as f64 / samples.len() as f64 * 100.0).round() / 100.0
+    };
+    let from_ts = samples.first().map(|s| s.ts).unwrap_or(0);
+    let to_ts = samples.last().map(|s| s.ts).unwrap_or(0);
+    json!({
         "minutes": minutes,
         "bucket_secs": 60,
         "count": pts.len(),
         "series": pts,
-    }))
-    .into_response()
+        "window_minutes": minutes,
+        "from_ts": from_ts,
+        "to_ts": to_ts,
+        "summary": {
+            "ok": sum_ok,
+            "fail": sum_fail,
+            "total": total,
+            "success_pct": success_pct,
+            "peak": peak,
+            "avg": active_avg,
+            "active_buckets": active,
+            "empty_buckets": empty,
+        },
+    })
 }
 
 #[derive(Deserialize)]
@@ -305,6 +365,101 @@ fn call_to_json(c: &gw_runtime::state::CallRecord) -> Value {
     })
 }
 
+/// 最近调用记录（热环 200 条）的汇总口径，`/api/calls` 与 `/api/stats.summary` 共用。
+#[derive(Default)]
+struct CallSummaryAcc {
+    total: usize,
+    ok_n: usize,
+    sum_ms: u64,
+    sum_ttft: u64,
+    sum_pt: u64,
+    sum_ct: u64,
+    sum_cached: u64,
+    // v0.2.487：口径拆分 —— 首字只统计「成功 + 真流式」；成功耗时只统计 ok；TPS 只统计有输出的成功请求。
+    ok_n_for_ms: u64,
+    sum_ok_ms: u64,
+    stream_ttft_n: u64,
+    sum_stream_ttft: u64,
+    tps_n: u64,
+    sum_tps: f64,
+    recovered_n: u64,
+}
+
+impl CallSummaryAcc {
+    fn add(&mut self, c: &gw_runtime::state::CallRecord) {
+        self.total += 1;
+        if c.ok {
+            self.ok_n += 1;
+        }
+        self.sum_ms = self.sum_ms.saturating_add(c.ms);
+        self.sum_ttft = self
+            .sum_ttft
+            .saturating_add(if c.ttft_ms > 0 { c.ttft_ms } else { c.ms });
+        self.sum_pt = self.sum_pt.saturating_add(c.prompt_tokens);
+        self.sum_ct = self.sum_ct.saturating_add(c.completion_tokens);
+        self.sum_cached = self.sum_cached.saturating_add(c.cached_tokens);
+        if c.ok {
+            self.ok_n_for_ms += 1;
+            self.sum_ok_ms = self.sum_ok_ms.saturating_add(c.ms);
+            if c.stream && c.ttft_ms > 0 {
+                self.stream_ttft_n += 1;
+                self.sum_stream_ttft = self.sum_stream_ttft.saturating_add(c.ttft_ms);
+            }
+            if c.gen_tps > 0.0 {
+                self.tps_n += 1;
+                self.sum_tps += c.gen_tps as f64;
+            }
+            if c.recovered {
+                self.recovered_n += 1;
+            }
+        }
+    }
+
+    fn into_json(self) -> Value {
+        let total = self.total;
+        let ok_n = self.ok_n;
+        let avg_ms = if total > 0 { self.sum_ms / total as u64 } else { 0 };
+        let legacy_ttft = if total > 0 { self.sum_ttft / total as u64 } else { 0 };
+        let ttft_stream_avg_ms = if self.stream_ttft_n > 0 {
+            self.sum_stream_ttft / self.stream_ttft_n
+        } else {
+            0
+        };
+        let ok_avg_ms = if self.ok_n_for_ms > 0 {
+            self.sum_ok_ms / self.ok_n_for_ms
+        } else {
+            0
+        };
+        let gen_tps_avg = if self.tps_n > 0 {
+            (self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let fail_n = total.saturating_sub(ok_n) as u64;
+        let recovery_rate_pct = if self.recovered_n + fail_n > 0 {
+            (self.recovered_n as f64 * 1000.0 / (self.recovered_n + fail_n) as f64).round() / 10.0
+        } else {
+            0.0
+        };
+        json!({
+            "total": total,
+            "ok": ok_n,
+            "fail": fail_n,
+            "avg_ms": avg_ms,
+            "ttft_avg_ms": ttft_stream_avg_ms,
+            "ttft_stream_avg_ms": ttft_stream_avg_ms,
+            "ttft_legacy_avg_ms": legacy_ttft,
+            "ok_avg_ms": ok_avg_ms,
+            "gen_tps_avg": gen_tps_avg,
+            "recovered": self.recovered_n,
+            "recovery_rate_pct": recovery_rate_pct,
+            "prompt_tokens": self.sum_pt,
+            "completion_tokens": self.sum_ct,
+            "cached_tokens": self.sum_cached,
+        })
+    }
+}
+
 pub async fn calls_list(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
@@ -324,22 +479,7 @@ pub async fn calls_list(
 
     let guard = ctx.state.calls.lock();
     let mut rows = Vec::new();
-    let mut total = 0usize;
-    let mut ok_n = 0usize;
-    let mut sum_ms = 0u64;
-    let mut sum_ttft = 0u64;
-    let mut sum_pt = 0u64;
-    let mut sum_ct = 0u64;
-    let mut sum_cached = 0u64;
-    // v0.2.487：口径拆分 —— 首字只统计「成功 + 真流式」；成功耗时只统计 ok；TPS 只统计有输出的成功请求。
-    let mut ok_n_for_ms = 0u64;
-    let mut sum_ok_ms = 0u64;
-    let mut stream_ttft_n = 0u64;
-    let mut sum_stream_ttft = 0u64;
-    let mut tps_n = 0u64;
-    let mut sum_tps = 0f64;
-    let mut recovered_n = 0u64;
-
+    let mut acc = CallSummaryAcc::default();
     for c in guard.iter().rev() {
         if only_fail && c.ok {
             continue;
@@ -363,64 +503,15 @@ pub async fn calls_list(
         {
             continue;
         }
-        total += 1;
-        if c.ok {
-            ok_n += 1;
-        }
-        sum_ms = sum_ms.saturating_add(c.ms);
-        sum_ttft = sum_ttft.saturating_add(if c.ttft_ms > 0 { c.ttft_ms } else { c.ms });
-        sum_pt = sum_pt.saturating_add(c.prompt_tokens);
-        sum_ct = sum_ct.saturating_add(c.completion_tokens);
-        sum_cached = sum_cached.saturating_add(c.cached_tokens);
-        if c.ok {
-            ok_n_for_ms += 1;
-            sum_ok_ms = sum_ok_ms.saturating_add(c.ms);
-            if c.stream && c.ttft_ms > 0 {
-                stream_ttft_n += 1;
-                sum_stream_ttft = sum_stream_ttft.saturating_add(c.ttft_ms);
-            }
-            if c.gen_tps > 0.0 {
-                tps_n += 1;
-                sum_tps += c.gen_tps as f64;
-            }
-            if c.recovered {
-                recovered_n += 1;
-            }
-        }
+        acc.add(c);
         if rows.len() < limit {
             rows.push(call_to_json(c));
         }
     }
-    let avg_ms = if total > 0 { sum_ms / total as u64 } else { 0 };
-    let legacy_ttft = if total > 0 { sum_ttft / total as u64 } else { 0 };
-    let ttft_stream_avg_ms = if stream_ttft_n > 0 { sum_stream_ttft / stream_ttft_n } else { 0 };
-    let ok_avg_ms = if ok_n_for_ms > 0 { sum_ok_ms / ok_n_for_ms } else { 0 };
-    let gen_tps_avg = if tps_n > 0 { (sum_tps / tps_n as f64 * 100.0).round() / 100.0 } else { 0.0 };
-    let fail_n = total.saturating_sub(ok_n) as u64;
-    let recovery_rate_pct = if recovered_n + fail_n > 0 {
-        (recovered_n as f64 * 1000.0 / (recovered_n + fail_n) as f64).round() / 10.0
-    } else {
-        0.0
-    };
     Json(json!({
         "ok": true,
         "calls": rows,
-        "summary": {
-            "total": total,
-            "ok": ok_n,
-            "fail": total.saturating_sub(ok_n),
-            "avg_ms": avg_ms,
-            "ttft_avg_ms": ttft_stream_avg_ms,
-            "ttft_stream_avg_ms": ttft_stream_avg_ms,
-            "ttft_legacy_avg_ms": legacy_ttft,
-            "ok_avg_ms": ok_avg_ms,
-            "gen_tps_avg": gen_tps_avg,
-            "recovered": recovered_n,
-            "recovery_rate_pct": recovery_rate_pct,
-            "prompt_tokens": sum_pt,
-            "completion_tokens": sum_ct,
-            "cached_tokens": sum_cached,
-        }
+        "summary": acc.into_json(),
     }))
     .into_response()
 }
@@ -745,13 +836,21 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
     routes.sort_by(|a, b| b["attempts"].as_u64().cmp(&a["attempts"].as_u64()));
     routes.truncate(if lite { 12 } else { 200 });
 
-    let calls: Vec<Value> = {
+    // v0.2.499：概览积木（calls）在热环为空时用 `stats.summary.avg_ms` 兜底，
+    // 同时 `stats.summary` 给出与 `/api/calls` 完全一致的最近 200 条汇总口径。
+    let (calls, call_summary): (Vec<Value>, Value) = {
         let q = ctx.state.calls.lock();
-        q.iter()
+        let mut acc = CallSummaryAcc::default();
+        for c in q.iter() {
+            acc.add(c);
+        }
+        let rows: Vec<Value> = q
+            .iter()
             .rev()
             .take(if lite { 20 } else { 80 })
             .map(call_to_json)
-            .collect()
+            .collect();
+        (rows, acc.into_json())
     };
 
     let mut body = json!({
@@ -806,6 +905,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         "routes": routes,
         "sla": ctx.hist.overall(),
         "calls": calls,
+        "summary": call_summary,
         "selftest": ctx.last_selftest.lock().clone(),
         "masking": {
             "enabled": ctx.masking_enabled(),
@@ -6474,5 +6574,116 @@ mod tests {
         assert!(contains_ascii_ci("OpenAI-Relay_01", "relay_0"));
         assert!(!contains_ascii_ci("Short", "muchlonger"));
         assert!(contains_ascii_ci("测试站点Gpt", "gpt"));
+    }
+
+    // ---------- v0.2.499：/api/series 与 stats.summary 单测 ----------
+
+    use super::{series_json, CallSummaryAcc};
+    use gw_runtime::state::Sample;
+
+    #[test]
+    fn series_json_keeps_old_fields_and_adds_bucket_derivatives() {
+        let samples = vec![
+            Sample { ts: 1_800_000_000, ok: 0, fail: 0 },
+            Sample { ts: 1_800_000_060, ok: 3, fail: 1 },
+            Sample { ts: 1_800_000_120, ok: 0, fail: 0 },
+        ];
+        let v = series_json(3, &samples);
+        assert_eq!(v["minutes"], 3);
+        assert_eq!(v["bucket_secs"], 60);
+        assert_eq!(v["count"], 3);
+        assert_eq!(v["window_minutes"], 3);
+        assert_eq!(v["from_ts"], 1_800_000_000u64);
+        assert_eq!(v["to_ts"], 1_800_000_120u64);
+        let arr = v["series"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        // 旧字段保持原样
+        assert_eq!(arr[1]["ts"], 1_800_000_060u64);
+        assert_eq!(arr[1]["ok"], 3);
+        assert_eq!(arr[1]["fail"], 1);
+        // 新字段：total / success_pct / empty
+        assert_eq!(arr[0]["total"], 0);
+        assert_eq!(arr[0]["empty"], true);
+        assert_eq!(arr[1]["total"], 4);
+        assert_eq!(arr[1]["empty"], false);
+        assert_eq!(arr[1]["success_pct"], 75.0);
+        assert_eq!(arr[2]["empty"], true);
+        let s = &v["summary"];
+        assert_eq!(s["ok"], 3);
+        assert_eq!(s["fail"], 1);
+        assert_eq!(s["total"], 4);
+        assert_eq!(s["success_pct"], 75.0);
+        assert_eq!(s["peak"], 4);
+        assert_eq!(s["active_buckets"], 1);
+        assert_eq!(s["empty_buckets"], 2);
+        assert_eq!(s["avg"], 1.33);
+    }
+
+    #[test]
+    fn series_json_handles_empty_window() {
+        let v = series_json(30, &[]);
+        assert_eq!(v["count"], 0);
+        assert_eq!(v["from_ts"], 0);
+        assert_eq!(v["to_ts"], 0);
+        let s = &v["summary"];
+        assert_eq!(s["total"], 0);
+        assert_eq!(s["success_pct"], 0.0);
+        assert_eq!(s["avg"], 0.0);
+        assert_eq!(s["active_buckets"], 0);
+        assert_eq!(s["empty_buckets"], 0);
+    }
+
+    fn sample_call(ok: bool, ms: u64, stream: bool, ttft_ms: u64, gen_tps: f32, recovered: bool) -> gw_runtime::state::CallRecord {
+        gw_runtime::state::CallRecord {
+            ms,
+            ok,
+            stream,
+            ttft_ms,
+            gen_tps,
+            recovered,
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            cached_tokens: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn call_summary_matches_between_stats_and_calls() {
+        let mut acc = CallSummaryAcc::default();
+        acc.add(&sample_call(true, 400, true, 100, 20.0, false));
+        acc.add(&sample_call(true, 1000, false, 0, 0.0, true));
+        acc.add(&sample_call(false, 600, false, 0, 0.0, false));
+        let s = acc.into_json();
+        assert_eq!(s["total"], 3);
+        assert_eq!(s["ok"], 2);
+        assert_eq!(s["fail"], 1);
+        // avg_ms 是全部请求的 ms 均值：(400+1000+600)/3 = 666
+        assert_eq!(s["avg_ms"], 666);
+        // 流式首字均值只含「成功 + 真流式 + ttft>0」
+        assert_eq!(s["ttft_stream_avg_ms"], 100);
+        assert_eq!(s["ttft_avg_ms"], 100);
+        // legacy 首字：ttft_ms<=0 回退 ms，(100+1000+600)/3 = 566
+        assert_eq!(s["ttft_legacy_avg_ms"], 566);
+        // 成功耗时均值只含 ok：(400+1000)/2 = 700
+        assert_eq!(s["ok_avg_ms"], 700);
+        assert_eq!(s["gen_tps_avg"], 20.0);
+        assert_eq!(s["recovered"], 1);
+        // recovery_rate = 1 / (1 + 1) = 50%
+        assert_eq!(s["recovery_rate_pct"], 50.0);
+        assert_eq!(s["prompt_tokens"], 30);
+        assert_eq!(s["completion_tokens"], 12);
+        assert_eq!(s["cached_tokens"], 3);
+    }
+
+    #[test]
+    fn call_summary_is_zeroed_without_records() {
+        let s = CallSummaryAcc::default().into_json();
+        assert_eq!(s["total"], 0);
+        assert_eq!(s["avg_ms"], 0);
+        assert_eq!(s["ttft_stream_avg_ms"], 0);
+        assert_eq!(s["ok_avg_ms"], 0);
+        assert_eq!(s["gen_tps_avg"], 0.0);
+        assert_eq!(s["recovery_rate_pct"], 0.0);
     }
 }

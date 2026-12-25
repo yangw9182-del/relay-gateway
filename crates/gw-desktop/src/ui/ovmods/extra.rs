@@ -115,11 +115,10 @@ pub(super) fn head(
         if sub_max > 40.0 {
             let ts = fit_text(p, sub, (sub_max - 9.0).max(20.0), &sf);
             // v0.2.470：说明文字前加 2.5×9 强调色刻度，与配置项标签/表格状态刻度统一。
-            p.rect_filled(
-                Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 11.5), Vec2::new(2.5, 9.0)),
-                CornerRadius::same(1),
-                pt::a(col.accent, if dark { 0.72 } else { 0.62 }),
-            );
+            // v0.2.499：刻度补柔光晕，与 calls 表头 / 浮层行刻度呼应。
+            let stk = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 11.5), Vec2::new(2.5, 9.0));
+            pt::glow(p, stk, 1, col.accent, if dark { 0.42 } else { 0.28 }, 4);
+            p.rect_filled(stk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.78 } else { 0.66 }));
             p.text(Pos2::new(r.min.x + 10.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts, sf, pt::a(col.muted, 0.96));
         }
     }
@@ -127,8 +126,10 @@ pub(super) fn head(
 }
 
 fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &str) -> bool {
-    // v0.2.492：链接扁平化 —— 仅悬停浅染底与下划线，无投影、无高光。
+    // v0.2.499：链接恢复轻量玻璃悬停态 —— 淡染底 + 强调色柔光描边 + 渐隐顶部高光 + 下划线。
+    let dark = col.dark;
     let f = pt::ui_font(11.0);
+    let fh = pt::bold_font(11.0);
     let w = pt::tw(p, label, &f);
     let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 10.0, r.max.y - 20.0), Vec2::new(w + 10.0, 18.0));
     let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
@@ -136,15 +137,30 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let hov = resp.hovered();
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        pt::boxed(p, lr, 5, col.accent_soft(if col.dark { 34 } else { 22 }), Stroke::NONE);
-        let tx0 = lr.center().x - w * 0.5;
-        p.hline(egui::Rangef::new(tx0 + 1.0, tx0 + w - 8.0), lr.max.y - 3.0, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+        pt::glow(p, lr, 5, col.accent, if dark { 0.16 } else { 0.10 }, 7);
+        pt::shadow(p, lr, 5, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 }));
+        pt::boxed(p, lr, 5, col.accent_soft(if dark { 38 } else { 24 }), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })));
+        pt::top_hl(p, lr, 5, dark, 0.85);
+        let tx0 = lr.center().x - pt::tw(p, label, &fh) * 0.5;
+        let tx1 = lr.center().x + pt::tw(p, label, &fh) * 0.5;
+        p.hline(egui::Rangef::new(tx0 + 1.0, tx1), lr.max.y - 3.0, Stroke::new(1.0, pt::a(col.accent, 0.62)));
     }
-    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, if hov { col.ink } else { col.accent });
+    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, if hov { fh } else { f }, if hov { col.ink } else { col.accent });
     resp.clicked()
 }
 
-fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row], center_main: &str, center_sub: &str) {
+/// 空态统一：高度 / 宽度足够时用带图标的富空态，否则降级为紧凑胶囊，文案保持原样。
+fn empty_rich(p: &Painter, body: Rect, col: &Colors, icon: Icon, title: &str, sub: &str) {
+    if body.height() >= 100.0 && body.width() >= 150.0 {
+        ch::empty_state_rich(p, body, col, icon, title, sub);
+    } else {
+        ch::empty_state(p, body, col, title);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str, body: Rect, rows: &[ch::Row], center_main: &str, center_sub: &str) {
+    let dark = col.dark;
     match mode {
         "column" => {
             ch::vbar(p, body, rows, col);
@@ -154,71 +170,178 @@ fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row
             let c = Pos2::new(body.center().x, body.center().y);
             let rad = (body.width().min(body.height()) * 0.34).clamp(20.0, 56.0);
             ch::donut(p, c, rad, 7.0, &segs, center_main, center_sub, col);
-            // 图例（左上）
+            // v0.2.499：图例重做 —— 左侧玻璃图例卡（渐变底带 + 描边 + 顶高光）+ 三层发光信标 + 右对齐数值。
+            let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
+            let total: f64 = rows.iter().map(|r| r.value.max(0.0)).sum();
+            let n = rows.len().min(5);
+            if n == 0 {
+                return;
+            }
             let f = pt::ui_font(10.5);
-            let mut y = body.min.y + 8.0;
-            for r in rows.iter().take(5) {
-                if y + 10.0 > body.max.y {
-                    break;
+            let fv = pt::mono_font(9.8);
+            let lx = c.x + rad + 16.0;
+            let lw = body.max.x - lx;
+            if lw >= 74.0 {
+                let row_h = 17.0f32;
+                let lr = Rect::from_min_max(Pos2::new(lx, body.min.y + 1.0), Pos2::new(body.max.x, (body.min.y + 1.0 + n as f32 * row_h + 8.0).min(body.max.y)));
+                pt::shadow(p, lr, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 }));
+                pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.border, if dark { 0.62 } else { 0.72 })));
+                pt::top_hl(p, lr, 8, dark, 0.8);
+                let mut y = lr.min.y + 4.0 + row_h * 0.5;
+                for (i, r) in rows.iter().take(n).enumerate() {
+                    if y + 7.0 > lr.max.y {
+                        break;
+                    }
+                    let dc = Pos2::new(lx + 11.0, y);
+                    p.circle_filled(dc, 6.0, pt::a(r.color, if dark { 0.20 } else { 0.14 }));
+                    p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(r.color, if dark { 0.36 } else { 0.28 })));
+                    p.circle_filled(dc, 2.6, r.color);
+                    p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
+                    let pct_txt = if total > 0.0 { format!("{:.0}%", r.value.max(0.0) / total * 100.0) } else { String::new() };
+                    let pw = if pct_txt.is_empty() { 0.0 } else { pt::tw(p, &pct_txt, &fv) + 8.0 };
+                    let lab_max = (lr.max.x - 8.0 - pw - (lx + 21.0)).max(10.0);
+                    let label = fit_text(p, &r.label, lab_max, &f);
+                    p.text(Pos2::new(lx + 21.0, y), Align2::LEFT_CENTER, label, f.clone(), col.ink);
+                    if !pct_txt.is_empty() {
+                        p.text(Pos2::new(lr.max.x - 8.0, y), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::a(col.muted, 0.96));
+                    }
+                    // 行内迷你占比条（底部 2px）
+                    let bw = (lr.max.x - 8.0 - (lx + 21.0)).max(0.0);
+                    let by = y + row_h * 0.5 - 1.0;
+                    if bw > 12.0 && i + 1 < n {
+                        let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
+                        p.rect_filled(Rect::from_min_size(Pos2::new(lx + 21.0, by), Vec2::new(bw, 1.6)), CornerRadius::same(1), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
+                        if frac > 0.0 {
+                            pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lx + 21.0, by), Vec2::new((bw * frac).max(2.0), 1.6)), pt::mix(r.color, col.surface, 0.25), r.color);
+                        }
+                    }
+                    y += row_h;
                 }
-                // v0.2.498 图例信标：柔光晕 + 白芯点
-                let dc = Pos2::new(c.x + rad + 18.0, y);
-                p.circle_filled(dc, 6.0, pt::a(r.color, if col.dark { 0.18 } else { 0.13 }));
-                p.circle_filled(dc, 3.0, r.color);
-                p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.9, pt::a(Color32::WHITE, 0.55));
-                let label = fit_text(p, &r.label, (body.max.x - (c.x + rad + 26.0)).max(10.0), &f);
-                p.text(Pos2::new(c.x + rad + 26.0, y), Align2::LEFT_CENTER, label, f.clone(), col.muted);
-                y += 17.0;
             }
         }
         "line" => {
+            // v0.2.499：折线视图顶部加玻璃图例条（系列色信标 + 中心值说明）。
             let pts: Vec<f64> = rows.iter().map(|r| r.value).collect();
-            ch::line_chart(p, body, &pts, rows.first().map(|r| r.color).unwrap_or(col.accent), Some(pt::a(col.accent, 0.10)), col, true);
+            let lc = rows.first().map(|r| r.color).unwrap_or(col.accent);
+            let plot = if body.height() >= 68.0 && !center_sub.is_empty() {
+                let lr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + 1.0), Pos2::new(body.max.x, body.min.y + 23.0));
+                pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+                pt::top_hl(p, lr, 6, dark, 0.8);
+                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+                let cy = lr.center().y;
+                let bg_c = Pos2::new(lr.min.x + 12.0, cy);
+                p.circle_filled(bg_c, 3.0, lc);
+                p.circle_filled(Pos2::new(bg_c.x - 0.7, bg_c.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
+                let first = fit_text(p, &rows[0].label, (lr.width() * 0.5 - 24.0).max(20.0), &pt::ui_font(10.5));
+                p.text(Pos2::new(lr.min.x + 20.0, cy), Align2::LEFT_CENTER, first, pt::ui_font(10.5), pt::mix(col.muted, col.ink, 0.30));
+                if !center_main.is_empty() {
+                    p.text(Pos2::new(lr.max.x - 10.0, cy), Align2::RIGHT_CENTER, format!("{} {}", center_sub, center_main), pt::mono_font(9.8), col.muted);
+                }
+                Rect::from_min_max(Pos2::new(body.min.x, lr.max.y + 5.0), body.max)
+            } else {
+                body
+            };
+            ch::line_chart(p, plot, &pts, lc, Some(pt::a(col.accent, 0.10)), col, true);
         }
         "detail" => {
-            // v0.2.455：明细视图重做——表头底带 + 前三名奖牌圆环 + 行悬停强调高亮与刻度 + 数值信息色芯片。
-            let dark = col.dark;
+            // v0.2.499：明细视图精修 —— grads.band 圆角表头 + 顶高光；行悬停渐变底 + 左侧刻度 + 语义色信标；
+            // 前三名序号徽章；右对齐加粗数值（悬停强调）。
             let f = pt::ui_font(11.0);
-            let fh = pt::bold_font(10.8);
+            let fh = pt::bold_font(10.6);
+            let fnum = pt::bold_font(11.0);
             let hover = p.ctx().pointer_hover_pos();
-            let head_r = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + 1.0), Pos2::new(body.max.x, body.min.y + 23.0));
+            let head_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
+            pt::paint_tex(p, band, head_r, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+            pt::top_hl(p, head_r, 6, dark, 0.8);
             p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
             let hy = head_r.center().y;
-            p.text(Pos2::new(body.min.x + 14.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), col.muted);
-            p.text(Pos2::new(body.min.x + 42.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), col.muted);
-            p.text(Pos2::new(body.max.x - 11.0, hy), Align2::RIGHT_CENTER, "数值", fh.clone(), col.muted);
-            let mut yy = head_r.max.y + 11.0;
+            p.text(Pos2::new(body.min.x + 13.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), pt::a(col.muted, 0.92));
+            p.text(Pos2::new(body.min.x + 46.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), pt::a(col.muted, 0.92));
+            p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "数值", fh.clone(), pt::a(col.muted, 0.92));
+            let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
+            let mut yy = head_r.max.y + 12.0;
+            let nrows = rows.len();
             for (i, r) in rows.iter().enumerate() {
                 if yy + 9.0 > body.max.y {
                     break;
                 }
-                let row_r = Rect::from_min_max(Pos2::new(body.min.x, yy - 9.0), Pos2::new(body.max.x, yy + 9.0));
+                let row_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, yy - 9.0), Pos2::new(body.max.x - 1.0, yy + 9.0));
                 let hov = hover.map(|hp| row_r.contains(hp)).unwrap_or(false);
                 if hov {
-                    p.rect_filled(row_r, CornerRadius::same(6), pt::a(col.accent, if dark { 0.10 } else { 0.06 }));
+                    // 悬停：横向强调色渐隐底（左实右虚）+ 内描边 + 顶部微高光 + 左侧 2×11 刻度。
+                    let l = pt::a(r.color, if dark { 0.20 } else { 0.13 });
+                    let rt = pt::a(r.color, if dark { 0.035 } else { 0.015 });
+                    pt::grad_rect_h(p, row_r, l, rt);
+                    p.rect(row_r, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, if dark { 0.38 } else { 0.26 })), StrokeKind::Inside);
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), row_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 70 })));
+                    pt::shadow(p, Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)), 1, [0, 1], 3, pt::a(r.color, if dark { 0.50 } else { 0.34 }));
                     p.rect_filled(
-                        Rect::from_min_size(Pos2::new(row_r.min.x + 1.0, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)),
+                        Rect::from_min_size(Pos2::new(row_r.min.x + 2.5, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)),
                         CornerRadius::same(1),
-                        col.accent,
+                        pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }),
                     );
+                } else if i + 1 < nrows {
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, 0.30)));
                 }
-                // 排名：前三位加粗着色，其余弱化数字；扁平色点。
-                let rx = body.min.x + 14.0;
-                let rank_c = if i < 3 { tone_ink(col, Tone::Blue) } else { col.muted };
-                p.text(Pos2::new(rx, yy), Align2::CENTER_CENTER, format!("{}", i + 1), if i < 3 { pt::bold_font(10.5) } else { f.clone() }, rank_c);
-                let dx = body.min.x + 33.0;
-                p.circle_filled(Pos2::new(dx, yy), 3.0, r.color);
-                let nm = fit_text(p, &r.label, (body.width() - 150.0).max(20.0), &f);
-                p.text(Pos2::new(body.min.x + 43.0, yy), Align2::LEFT_CENTER, nm, f.clone(), if hov { col.ink } else { col.ink });
-                // 数值：右对齐加粗数字（无芯片底）
+                // 排名：前三名玻璃序号徽章（语义色），其余弱化数字。
+                let rx = body.min.x + 13.0;
+                if i < 3 {
+                    let mr = Rect::from_center_size(Pos2::new(rx, yy), Vec2::new(18.0, 14.0));
+                    let mc = r.color;
+                    pt::shadow(p, mr, 4, [0, 1], 2, pt::a(mc, if dark { 0.30 } else { 0.18 }));
+                    pt::boxed(p, mr, 4, pt::a(mc, if dark { 0.20 } else { 0.12 }), Stroke::new(1.0, pt::a(mc, if dark { 0.46 } else { 0.34 })));
+                    p.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 96 })));
+                    p.text(mr.center(), Align2::CENTER_CENTER, format!("{}", i + 1), pt::bold_font(9.6), tone_ink(col, tone_of(r.color)));
+                } else {
+                    p.text(Pos2::new(rx, yy), Align2::CENTER_CENTER, format!("{}", i + 1), pt::ui_font(10.2), pt::a(col.muted, 0.82));
+                }
+                // 名称前语义色信标（光晕 + 实心 + 白芯）。
+                let dx = body.min.x + 34.0;
+                let dc = Pos2::new(dx, yy);
+                p.circle_filled(dc, 5.4, pt::a(r.color, if dark { 0.18 } else { 0.12 }));
+                p.circle_filled(dc, 2.7, r.color);
+                p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.8, pt::a(Color32::WHITE, 0.60));
+                // 右侧数值宽度，为名称预留足够空间。
+                let vw = pt::tw(p, &r.text, &fnum);
+                let name_max = (body.width() - 46.0 - vw - 22.0).max(20.0);
+                let nm = fit_text(p, &r.label, name_max, &f);
+                p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), col.ink);
+                // 名称与数值之间的迷你占比条（悬停时更明显）。
+                let bar_x0 = body.min.x + 50.0 + pt::tw(p, &nm, &f) + 10.0;
+                let bar_x1 = body.max.x - 14.0 - vw - 10.0;
+                if bar_x1 - bar_x0 > 24.0 {
+                    let bw = bar_x1 - bar_x0;
+                    let br = Rect::from_min_size(Pos2::new(bar_x0, yy - 1.3), Vec2::new(bw, 2.6));
+                    p.rect_filled(br, CornerRadius::same(2), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
+                    let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
+                    if frac > 0.0 {
+                        let fr = Rect::from_min_size(br.min, Vec2::new((bw * frac).max(2.0), 2.6));
+                        pt::grad_rect_h(p, fr, pt::mix(r.color, col.surface, if dark { 0.35 } else { 0.22 }), pt::mix(r.color, Color32::WHITE, if dark { 0.20 } else { 0.04 }));
+                    }
+                }
+                // 数值：右对齐加粗数字，悬停提亮为强调色。
                 let vt = &r.text;
-                p.text(Pos2::new(body.max.x - 8.0, yy), Align2::RIGHT_CENTER, vt, fh.clone(), if hov { tone_ink(col, Tone::Blue) } else { pt::mix(col.ink, col.info(), 0.25) });
+                p.text(Pos2::new(body.max.x - 10.0, yy), Align2::RIGHT_CENTER, vt, fnum.clone(), if hov { col.accent } else { pt::mix(col.ink, col.info(), if dark { 0.22 } else { 0.30 }) });
                 yy += 20.0;
             }
         }
         _ => {
             ch::hbar(p, body, rows, col, 24.0);
         }
+    }
+}
+
+fn tone_of(c: Color32) -> Tone {
+    if c == Tone::Green.c500() {
+        Tone::Green
+    } else if c == Tone::Violet.c500() {
+        Tone::Violet
+    } else if c == Tone::Amber.c500() {
+        Tone::Amber
+    } else if c == Tone::Rose.c500() {
+        Tone::Rose
+    } else {
+        Tone::Blue
     }
 }
 
@@ -249,7 +372,7 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         return;
     }
     if d.groups.is_empty() {
-        ch::empty_state(p, body, col, "正在采样站点…");
+        empty_rich(p, body, col, Icon::Server, "正在采样站点…", "首批站点返回后按分级统计活号分布");
         return;
     }
     let rows: Vec<ch::Row> = buckets
@@ -265,7 +388,7 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         .collect();
     let _ = total_sites;
     let main = fmt_int(total_alive as i64);
-    mode_chart(p, col, mode, body, &rows, &main, "活号");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &main, "活号");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看站点 →") {
         out.go_view = Some(View::Groups);
     }
@@ -349,7 +472,7 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         return;
     }
     if entries.is_empty() {
-        ch::empty_state(p, body, col, "暂无调度数据");
+        empty_rich(p, body, col, Icon::Activity, "暂无调度数据", "发起模型调用后按调度尝试次数排序展示热门模型");
         return;
     }
     let rows: Vec<ch::Row> = entries
@@ -358,7 +481,7 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         .map(|(i, (name, v, txt))| ch::Row::new(name.clone(), *v, txt.clone(), ch::hue(i)))
         .collect();
     let total: f64 = entries.iter().map(|e| e.1).sum();
-    mode_chart(p, col, mode, body, &rows, &fmt_compact(total), "合计");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_compact(total), "合计");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看站点 →") {
         out.go_view = Some(View::Groups);
     }
@@ -408,29 +531,37 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let f = pt::bold_font(10.8);
     for (label, tone) in items.iter() {
         let tw = pt::tw(p, label, &f);
-        // v0.2.469：统计胶囊加三层光晕点（外光晕 / 细环 / 芯点 + 左上白高光），语义混合描边与顶部高光。
-        let pr = Rect::from_min_size(Pos2::new(bx - tw - 27.0, r.min.y + 3.0), Vec2::new(tw + 27.0, 22.0));
+        // v0.2.499：统计胶囊玻璃化 —— 中性表面保留（不整体染色），叠加语义柔光 / 渐隐顶部高光 / 轻投影 /
+        // 语义混色细描边，圆点升级三层发光信标（外晕 / 细环 / 芯点 + 白高光）。
+        let pr = Rect::from_min_size(Pos2::new(bx - tw - 29.0, r.min.y + 3.0), Vec2::new(tw + 29.0, 22.0));
         if pr.min.x < r.min.x + 8.0 {
             break;
         }
-        bx -= tw + 31.0;
-        // v0.2.489：统计胶囊中性化 —— 中性表面 + 1px 描边 + 单个语义色圆点，去掉投影 / 高光线 / 多层光环。
+        bx -= tw + 33.0;
+        let tcol = if dark { tone.c500() } else { tone.c600() };
+        pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
+        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+        let glass_base = if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) };
+        pt::grad_rect_v(p, pr.shrink2(Vec2::new(6.0, 2.5)), pt::a(tone.c500(), if dark { 0.10 } else { 0.05 }), pt::a(tone.c500(), 0.0));
         pt::boxed(
             p,
             pr,
             11,
-            pt::mix(col.surface, col.ink, if dark { 0.05 } else { 0.03 }),
-            Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })),
+            glass_base,
+            Stroke::new(1.0, pt::mix(tone.c500(), col.border, if dark { 0.62 } else { 0.70 })),
         );
-        let dc = Pos2::new(pr.min.x + 10.5, pr.center().y);
-        let tcol = if dark { tone.c500() } else { tone.c600() };
-        p.circle_filled(dc, 2.4, tcol);
+        pt::top_hl(p, pr, 11, dark, 0.9);
+        let dc = Pos2::new(pr.min.x + 11.0, pr.center().y);
+        p.circle_filled(dc, 5.0, pt::a(tone.c500(), if dark { 0.18 } else { 0.13 }));
+        p.circle_stroke(dc, 3.3, Stroke::new(1.0, pt::a(tone.c500(), 0.40)));
+        p.circle_filled(dc, 2.2, tcol);
+        p.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.7, pt::a(Color32::WHITE, 0.62));
         p.text(
-            Pos2::new(pr.min.x + 18.0, pr.center().y),
+            Pos2::new(pr.min.x + 19.0, pr.center().y),
             Align2::LEFT_CENTER,
             label.as_str(),
             f.clone(),
-            pt::mix(col.ink, tcol, 0.45),
+            pt::mix(col.ink, tcol, 0.42),
         );
     }
     // 只看失败开关
@@ -442,17 +573,20 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     let on = app.ov_fail_only;
     if resp.hovered() || on {
-        p.rect_filled(
-            tr,
-            CornerRadius::same(7),
-            if on { pt::a(Tone::Rose.c500(), if dark { 0.16 } else { 0.10 }) } else { pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 }) },
-        );
-        if resp.hovered() && !on {
-            p.rect_stroke(tr, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.accent, 0.42)), StrokeKind::Inside);
-        }
         if on {
-            p.rect_stroke(tr, CornerRadius::same(7), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.44 } else { 0.32 }) ), StrokeKind::Inside);
+            pt::glow(p, tr, 7, Tone::Rose.c500(), if dark { 0.20 } else { 0.12 }, 8);
+            pt::shadow(p, tr, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 }));
         }
+        let base_fill = if on { pt::a(Tone::Rose.c500(), if dark { 0.16 } else { 0.10 }) } else { pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 }) };
+        pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.32 }) } else { pt::a(col.accent, 0.42) }));
+        // 玻璃渐隐：上沿贴色、下沿透明，配合渐隐顶部高光。
+        pt::grad_rect_v(
+            p,
+            tr.shrink2(Vec2::new(4.0, 2.0)),
+            if on { pt::a(Tone::Rose.c500(), if dark { 0.10 } else { 0.06 }) } else { pt::a(col.accent, if dark { 0.08 } else { 0.05 }) },
+            if on { pt::a(Tone::Rose.c500(), 0.0) } else { pt::a(col.accent, 0.0) },
+        );
+        pt::top_hl(p, tr, 7, dark, 0.8);
     }
     let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 10.0, tr.center().y), Vec2::splat(14.0));
     if on {
@@ -490,13 +624,24 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     let rows: Vec<&Value> = arr.iter().filter(|c| !app.ov_fail_only || !jbool(c, "ok")).collect();
     if rows.is_empty() {
-        ch::empty_state(p, body, col, if app.ov_fail_only { "暂无失败调用" } else { "暂无调用记录" });
+        empty_rich(p, body, col, Icon::History, if app.ov_fail_only { "暂无失败调用" } else { "暂无调用记录" }, if app.ov_fail_only { "关闭「只看失败」可查看全部调用流水" } else { "发起模型调用后，这里按时间倒序展示最近调用" });
         return;
     }
-    // v0.2.433：行距 20 → 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
+    // v0.2.499：表头采用 traffic 明细同款 grads.band 玻璃带（圆角 6 + 顶高光 + 发丝底线），
+    // 列语义：时间（状态信标）/ 模型 / 耗时·状态。
+    let fh = pt::bold_font(10.4);
+    let head_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 21.0));
+    pt::paint_tex(p, &app.grads.band, head_r, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+    pt::top_hl(p, head_r, 6, dark, 0.8);
+    p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+    let hy = head_r.center().y;
+    p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), pt::a(col.muted, 0.92));
+    p.text(Pos2::new(body.min.x + 54.0, hy), Align2::LEFT_CENTER, "模型", fh.clone(), pt::a(col.muted, 0.92));
+    p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), pt::a(col.muted, 0.92));
+    // v0.2.433：行距 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
     let f = pt::bold_font(11.2);
     let mf = pt::mono_font(10.5);
-    let mut yy = body.min.y + 11.0;
+    let mut yy = head_r.max.y + 12.0;
     let rh = 24.0;
     let nrows = rows.len();
     for (ri, c) in rows.iter().enumerate() {
@@ -533,15 +678,17 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
         };
         let rresp = ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
-        // v0.2.469：行悬停改为强调淡染 + 左侧 2×10 刻度 + 语义色内描边；状态点升级三层光晕点。
+        // v0.2.499：行悬停改为语义色玻璃态 —— 左侧实色右侧渐隐底 + 渐隐顶部高光 + 语义内描边 +
+        // 发光左侧 2×10 刻度；状态点保持三层光晕信标。
         if rresp.hovered() {
-            p.rect_filled(row_r, CornerRadius::same(7), pt::a(tone.c500(), if dark { 0.12 } else { 0.075 }));
-            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.40 } else { 0.30 })), StrokeKind::Inside);
-            p.rect_filled(
-                Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 5.5), Vec2::new(2.0, 10.0)),
-                CornerRadius::same(1),
-                pt::a(tone.c500(), if dark { 0.88 } else { 0.76 }),
-            );
+            let r0 = pt::a(tone.c500(), if dark { 0.15 } else { 0.09 });
+            p.rect_filled(row_r, CornerRadius::same(7), pt::a(tone.c500(), if dark { 0.055 } else { 0.035 }));
+            pt::grad_rect_h(p, row_r.shrink2(Vec2::new(1.5, 1.5)), r0, pt::a(tone.c500(), 0.0));
+            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.42 } else { 0.30 })), StrokeKind::Inside);
+            pt::top_hl(p, row_r, 7, dark, 0.75);
+            let tick = Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 5.5), Vec2::new(2.0, 10.0));
+            pt::glow(p, tick, 1, tone.c500(), if dark { 0.55 } else { 0.34 }, 4);
+            p.rect_filled(tick, CornerRadius::same(1), pt::mix(tone.c500(), Color32::WHITE, if dark { 0.16 } else { 0.0 }));
         }
         if ri + 1 < nrows && !rresp.hovered() {
             p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, 0.34)));
@@ -567,12 +714,14 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             let chip_w = tw2 + 12.0;
             let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
             let badge_r = Rect::from_min_size(Pos2::new(time_r.min.x - 6.0 - sw - 12.0, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
+            pt::glow(p, badge_r, 6, Tone::Rose.c500(), if dark { 0.20 } else { 0.12 }, 6);
             pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
-            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), 0.36)));
-            p.hline(egui::Rangef::new(badge_r.min.x + 4.0, badge_r.max.x - 4.0), badge_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 76 })));
-            p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), Tone::Rose.c600());
+            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
+            pt::top_hl(p, badge_r, 6, dark, 0.95);
+            p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), tone_ink(col, Tone::Rose));
             pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.14 } else { 0.085 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.32 } else { 0.24 })));
-            p.text(time_r.center(), Align2::CENTER_CENTER, &time_txt, mf.clone(), if dark { Tone::Rose.c500() } else { Tone::Rose.c600() });
+            pt::top_hl(p, time_r, 6, dark, 0.65);
+            p.text(time_r.center(), Align2::CENTER_CENTER, &time_txt, mf.clone(), pt::mix(tone_ink(col, Tone::Rose), col.ink, 0.10));
         } else {
             let chip_w = rw + 12.0;
             let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
@@ -583,7 +732,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 pt::mix(col.surface, col.ink, if dark { 0.06 } else { 0.035 }),
                 Stroke::new(1.0, pt::a(col.border, 0.86)),
             );
-            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), pt::a(col.ink, 0.86));
+            pt::top_hl(p, time_r, 6, dark, 0.7);
+            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), if rresp.hovered() { pt::mix(col.ink, col.accent, 0.34) } else { pt::a(col.ink, 0.86) });
         }
         yy += rh;
     }
@@ -613,7 +763,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         ch::Row::new("今日失败", failing, fmt_int(failing as i64), Tone::Rose.c500()),
         ch::Row::new("尚未签到", (sites - ok_today - failing).max(0.0), fmt_int((sites - ok_today - failing).max(0.0) as i64), pt::a(col.muted, 0.3)),
     ];
-    mode_chart(p, col, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
     // 状态脚注
     let mut nx = r.min.x + 2.0;
     let fy = r.max.y - 8.0;
@@ -654,7 +804,7 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         return;
     }
     if rows_v.is_empty() {
-        ch::empty_state(p, body, col, "暂无账本数据");
+        empty_rich(p, body, col, Icon::BarChart, "暂无账本数据", if enabled || enabled_flag { "账本中还没有模型调用记录" } else { "启用用量账本后可看按模型统计" });
         return;
     }
     let lim = if mode == "detail" { 8 } else { 6 };
@@ -671,7 +821,7 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         })
         .collect();
     let total: f64 = taken.iter().map(|m| jf(m, "requests")).sum();
-    mode_chart(p, col, mode, body, &rows, &fmt_compact(total), "请求");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_compact(total), "请求");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看账本 →") {
         out.go_view = Some(View::Ecosystem);
     }
@@ -723,11 +873,11 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
         return;
     }
     if map.is_empty() {
-        ch::empty_state(p, body, col, "暂无失败记录");
+        empty_rich(p, body, col, Icon::Activity, "暂无失败记录", "最近调用全部成功，未发现可归类的失败原因");
         return;
     }
     let rows: Vec<ch::Row> = map.iter().take(6).enumerate().map(|(i, (k, v))| ch::Row::new(k.clone(), *v, format!("{} 次", fmt_int(*v as i64)), ch::hue(i))).collect();
-    mode_chart(p, col, mode, body, &rows, &fmt_int(total_fail as i64), "失败");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_int(total_fail as i64), "失败");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看流水 →") {
         out.go_view = Some(View::Logs);
     }
@@ -747,7 +897,11 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         return;
     }
     if free.is_empty() {
-        ch::empty_state(p, body, col, if d.models.is_empty() { "正在采样模型列表…" } else { "暂无免费模型" });
+        if d.models.is_empty() {
+            empty_rich(p, body, col, Icon::Cpu, "正在采样模型列表…", "模型列表返回后按活号数排序展示免费模型");
+        } else {
+            empty_rich(p, body, col, Icon::Sparkles, "暂无免费模型", "当前站点未声明免费模型，或免费模型暂无可用账号");
+        }
         return;
     }
     let lim = if mode == "detail" { 9 } else { 6 };
@@ -764,7 +918,7 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             ch::Row::new(name.to_string(), alive, format!("{} 活号", fmt_int(alive as i64)), ch::hue(i))
         })
         .collect();
-    mode_chart(p, col, mode, body, &rows, &fmt_int(total_alive as i64), "活号");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_int(total_alive as i64), "活号");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看模型 →") {
         out.go_view = Some(View::Models);
     }
@@ -790,7 +944,11 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         return;
     }
     if models.is_empty() {
-        ch::empty_state(p, body, col, if enabled { "暂无花费记录" } else { "账本未启用，仅为估算" });
+        if enabled {
+            empty_rich(p, body, col, Icon::BarChart, "暂无花费记录", "账本中还没有产生费用的模型调用");
+        } else {
+            empty_rich(p, body, col, Icon::BarChart, "账本未启用，仅为估算", "在生态账本中启用用量账本后可按模型统计花费");
+        }
         return;
     }
     let lim = if mode == "detail" { 8 } else { 6 };
@@ -804,7 +962,7 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             ch::Row::new(name, cny, format!("¥{cny:.2}"), ch::hue(i))
         })
         .collect();
-    mode_chart(p, col, mode, body, &rows, &format!("¥{cost_cny:.2}"), "合计");
+    mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("¥{cost_cny:.2}"), "合计");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看账本 →") {
         out.go_view = Some(View::Ecosystem);
     }

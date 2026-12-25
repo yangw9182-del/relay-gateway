@@ -1858,6 +1858,9 @@ pub async fn relay_any(
         if let Some(c) = caps.as_ref() {
             if c.all_down() {
                 ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
+                // 与其它失败分支保持一致：总失败数 +1 时分钟桶也记一次失败，
+                // 否则 stats.req.fail 会与 /api/series 的总数对不上。
+                ctx.state.bump_series(false);
                 return wire_error(
                     wire,
                     StatusCode::SERVICE_UNAVAILABLE,

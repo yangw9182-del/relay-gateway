@@ -361,6 +361,7 @@ impl HistStore {
             "primary_success_pct": RouteMetric::pct(m.primary_ok, m.primary_attempts),
             "other_success_pct": RouteMetric::pct(m.other_ok, m.other_attempts),
             "primary_share_pct": RouteMetric::pct(m.primary_ok, ok),
+            "other_share_pct": RouteMetric::pct(m.other_ok, ok),
             "primary_token_share_pct": RouteMetric::pct(m.primary_tokens, m.primary_tokens + m.other_tokens),
             "ttft_avg_ms": ttft_avg,
             "ttft_n": m.ttft_n,
@@ -466,5 +467,94 @@ impl HistStore {
             max_tokens,
             avg_tps,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HistStore, RouteMetric, RouteSample};
+
+    #[test]
+    fn pct_rounds_to_one_decimal_and_handles_zero_den() {
+        assert_eq!(RouteMetric::pct(0, 0), 0.0);
+        assert_eq!(RouteMetric::pct(1, 3), 33.3);
+        assert_eq!(RouteMetric::pct(2, 3), 66.7);
+        assert_eq!(RouteMetric::pct(3, 3), 100.0);
+        assert_eq!(RouteMetric::pct(u64::MAX, u64::MAX), 100.0);
+    }
+
+    #[test]
+    fn percentile_sorted_uses_nearest_rank() {
+        assert_eq!(RouteMetric::percentile_sorted(&[], 50.0), 0);
+        let v = [10u32, 20, 30, 40, 50];
+        assert_eq!(RouteMetric::percentile_sorted(&v, 50.0), 30);
+        assert_eq!(RouteMetric::percentile_sorted(&v, 90.0), 50);
+        assert_eq!(RouteMetric::percentile_sorted(&v, 95.0), 50);
+        // 越界百分位夹到端点，不会 panic。
+        assert_eq!(RouteMetric::percentile_sorted(&v, 0.0), 10);
+        assert_eq!(RouteMetric::percentile_sorted(&v, 100.0), 50);
+    }
+
+    #[test]
+    fn overall_aggregates_primary_and_other_shares() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent__.json"));
+        let sample = |primary: bool, ok: bool, total_ms: u64, ttft_ms: u64, ct: u64, attempt: u8| RouteSample {
+            primary,
+            ok,
+            ms: if ttft_ms > 0 { ttft_ms } else { total_ms },
+            stream: ttft_ms > 0,
+            ttft_ms,
+            total_ms,
+            gen_ms: total_ms.saturating_sub(ttft_ms),
+            attempt,
+            completion_tokens: ct,
+        };
+        // 主力：2 次成功（其中 1 次被救回），1 次失败。
+        h.record_route("m", &sample(true, true, 1000, 300, 50, 1));
+        h.record_route("m", &sample(true, true, 2000, 500, 80, 2));
+        h.record_route("m", &sample(true, false, 0, 0, 0, 1));
+        // 其他站：1 次成功，1 次失败。
+        h.record_route("m", &sample(false, true, 3000, 0, 20, 1));
+        h.record_route("m", &sample(false, false, 0, 0, 0, 1));
+        h.record_final_fail("m");
+        // 空模型名不应写入任何指标。
+        h.record_route("", &sample(true, true, 500, 0, 10, 1));
+
+        let o = h.overall();
+        assert_eq!(o["attempts"], 5);
+        assert_eq!(o["ok"], 3);
+        assert_eq!(o["success_pct"], 60.0);
+        assert_eq!(o["primary_attempts"], 3);
+        assert_eq!(o["primary_ok"], 2);
+        assert_eq!(o["other_attempts"], 2);
+        assert_eq!(o["other_ok"], 1);
+        assert_eq!(o["primary_share_pct"], 66.7);
+        assert_eq!(o["other_share_pct"], 33.3);
+        assert_eq!(o["primary_token_share_pct"], 86.7);
+        // TTFT 只统计流式成功： (300+500)/2 = 400。
+        assert_eq!(o["ttft_avg_ms"], 400);
+        assert_eq!(o["ttft_n"], 2);
+        // 成功耗时均值只算 ok 请求：(1000+2000+3000)/3 = 2000。
+        assert_eq!(o["ok_avg_ms"], 2000);
+        assert_eq!(o["ok_n"], 3);
+        assert_eq!(o["recovered"], 1);
+        assert_eq!(o["final_fail"], 1);
+        // recovery_rate = rec_ok / (rec_ok + final_fail) = 50%。
+        assert_eq!(o["recovery_rate_pct"], 50.0);
+        assert_eq!(o["completion_tokens"], 150);
+        // 生成期耗时：700 + 1500 + 3000 = 5200ms，150 tok => 28.85 tps。
+        assert_eq!(o["gen_tps"], 28.85);
+    }
+
+    #[test]
+    fn overall_is_zeroed_without_samples() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent__.json"));
+        let o = h.overall();
+        assert_eq!(o["attempts"], 0);
+        assert_eq!(o["success_pct"], 0.0);
+        assert_eq!(o["primary_share_pct"], 0.0);
+        assert_eq!(o["other_share_pct"], 0.0);
+        assert_eq!(o["recovery_rate_pct"], 0.0);
+        assert_eq!(o["gen_tps"], 0.0);
     }
 }
