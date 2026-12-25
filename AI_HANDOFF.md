@@ -65543,7 +65543,18 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.599.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`70bcc434506099a15427a767247b31fad1f0bbf9`；标签 `v0.2.496`（annotated tag 对象 `fd6f0a5c333e07cb123e8d1a918c7990a029513e`）。
+- GitHub Actions：CI run `51815811928` — build 成功（success），产物已发布。
+- Release `497520398`：
+  - `RelayGateway-v0.2.496-Setup.exe`：15128687 B（asset id 941656444）。
+  - `relay-gateway-v0.2.496-windows-x64.zip`：35374264 B（asset id 941656449）。
+- 本机安装：旧进程 pid 5052（子进程 15020,9412）→ 新进程 pid 26492，WorkingSet 169.5 MB，窗口句柄 63571030，端口 8790 监听；health 版本 `0.2.496`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 935 / failing 0 / ran_today 1188 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、CPU 采样可见 6.4 / 最小化 0.2 / 恢复 0.8 秒级、HWND 63571030）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 本地 `cargo test -p gw-runtime --offline --lib` 通过（exit 0，260 passed / 0 failed）；`cargo check -p gw-desktop --offline` 通过（exit 0，gw-desktop 96 条警告，gw-api 1 条；无错误、无新增未使用 / 弃用警告）。
+- 截图 `screen144.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，布局与 v0.2.495 一致）：右上角最小化 / 最大化 / 关闭常规窗口按钮；页头 22pt「运行概览」+ 说明文案，右侧「全部模块 / 极简视图 / 成本视图 / 运维视图」分段、「动效」胶囊、刷新与锁定按钮保持扁平淡轨道 + 发丝描边；控制总览卡为中性白底 + 发丝边 + 单层落影，左侧「控制总览」20pt 标题 + 服务运行中 / 号池全部状态胶囊 + 接入地址 127.0.0.1:8790/v1 与入口密钥芯片，右侧 2×2 操作按钮仅签到中心为实心强调主按钮；核心指标 5 块瓦片（活跃站点 1.1 万、托管账号 1.3 万、可用模型 3,230、代理出口 3,844、今日签到 935）无侧色标与光晕；请求吞吐趋势空态、健康度环形 56% 与活跃代理地区 Top 5 细条保持不变；侧栏选中「运行概览」浅色强调胶囊，底部「Rust 引擎在线 v0.2.496」，左下版本号 v0.2.496。
+- 本版内容（§4.599.2）：把 8787 Python 网关（smart_gateway.py）已实测的调度逻辑移植到 Rust 网关运行时：`pace.rs` 共享池发车槽改为 8787 的 RTT 自适应算法（60/120ms 基础槽宽、槽宽 clamp(clamp(RTT 中位数×0.004,3,10ms)×(1+2×min(n/4,1)),4,24)ms、连续 429 计数 n 每秒衰减 0.3、排队 ≥6s 视为队尾只返回等待时长不推进槽位、成功清零 n 并记录最近 8 个 RTT 样本且至少让位 40ms、池级 429 反馈按 1.1s×1.2^(n-1) 封顶 2.2s 再加 0–120ms 抖动推高组闸门），`note_rate(..., pool_level=true)` 触发 `gate_rate`，`gate_ok_ms` 替代旧 `gate_ok`；`picker.rs` 主力集判活扩为 entry 组 + 全部 tier=fast 主力组（任一有非软候选即忽略粘滞到非主力组，并把候选窄化到整个主力集），`report_ok` 共享池反馈改传本次耗时作为 RTT 样本，非主力组跨站兜底默认要求真实模型名与请求模型同名（忽略大小写或版本尾巴 / 中转前缀归一后相同，组可用 `extra.spill_same_model_only=false` 关闭），无候选时记录最短硬冷却剩余并 ≤15s 时写入 `PickError.wait_ms` 与「可用账号均在短冷却中，最早 Nms 后可重试」提示供调用方原地等待；新增 pace 3 个 / picker 3 个单元测试并改写旧发车槽测试。桌面端 / API / 配置字段 / 视图与控件 Id 均未改动。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
