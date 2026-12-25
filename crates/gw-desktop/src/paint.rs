@@ -261,16 +261,27 @@ impl Grads {
                 c
             })
         };
-        // 画布环境光：纯画布色 + 左上角极淡的强调色晕（更干净，去顶部压暗带）
+        // v0.2.493：画布环境光对齐旧 Web 面板 —— 纯画布色 + 两团极淡强调色径向光
+        // （左上 1100×640 at 14% -10% α0.085 浅 / 0.10 深；右下 900×560 at 100% 112% α0.065 浅 / 0.07 深）。
         let base = crgb(col.canvas);
+        let accent = crgb(col.accent);
+        let a_tl = if dark { 0.10 } else { 0.085 };
+        let a_br = if dark { 0.07 } else { 0.065 };
         let canvas = tex(ctx, "rg_canvas", 192, 96, move |x, y| {
             let mut c = base;
-            let dx = x / 0.46;
-            let dy = y / 0.30;
+            // 左上光团
+            let dx = (x - 0.14) / 0.44;
+            let dy = (y + 0.10) / 0.34;
             let d = (dx * dx + dy * dy).sqrt();
             if d < 1.0 {
-                let k = (1.0 - d).powf(1.8) * if dark { 0.05 } else { 0.028 };
-                over(&mut c, crgb(col.accent), k);
+                over(&mut c, accent, (1.0 - d).powf(1.8) * a_tl);
+            }
+            // 右下光团
+            let dx2 = (x - 1.0) / 0.40;
+            let dy2 = (y - 1.12) / 0.32;
+            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+            if d2 < 1.0 {
+                over(&mut c, accent, (1.0 - d2).powf(1.8) * a_br);
             }
             c
         });
