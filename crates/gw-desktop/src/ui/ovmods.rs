@@ -61,7 +61,7 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     pt::boxed(
         ui.painter(),
         rect,
-        9,
+        pt::R_CTRL,
         track_fill,
         Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })),
     );
@@ -81,9 +81,9 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         let hov = resp.hovered();
         let p = ui.painter();
         if on {
-            pt::boxed(p, r, 6, thumb_bg, Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })));
+            pt::boxed(p, r, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })));
         } else if hov {
-            pt::boxed(p, r, 6, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
+            pt::boxed(p, r, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
         p_text(p, l, r.center(), 11.0, on, if on { col.ink } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
@@ -170,7 +170,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let ok = jbool(&selftest, "ok");
         let ms = jint(&selftest, "ms");
         let status = jint(&selftest, "status");
-        Some((if ok { format!("自检正常 · {ms}ms") } else { format!("自检异常 HTTP {status}") }, ok))
+        Some((if ok { format!("自检正常 {ms}ms") } else { format!("自检异常 HTTP {status}") }, ok))
     } else {
         None
     };
@@ -190,12 +190,9 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let btn_area = if compact { 30.0 + 14.0 } else { 0.0 };
     let top = ct + ((bot - btn_area - ct - block_h) * 0.5).max(0.0);
 
-    // 标题（v0.2.363：上方加一行等宽眉题，标题/状态区层次更清晰）
-    // v0.2.426：主视觉标题区重做 —— 强调色眉标、双层光晕竖条与 22pt 主标题，视觉锚点更突出。
+    // v0.2.495：去掉等宽全大写眉标与强调竖条，20pt 标题直接起排。
     let ty = top + 29.0;
-    pt::tmono_l(p, "LOCAL GATEWAY · CONTROL", lx, top + 6.0, 9.0, pt::a(col.accent, 0.80));
-    p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 11.0), Vec2::new(3.0, 22.0)), CornerRadius::same(1), col.accent);
-    pt::tl(p, "控制总览", lx + 13.0, ty, 22.0, true, col.ink);
+    pt::tl(p, "控制总览", lx, ty, 20.0, true, col.ink);
 
     // 状态胶囊行
     let py = top + 42.0 + 6.0;
@@ -239,7 +236,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     pt::tl(p, lab1, lx, cy, 12.0, false, muted);
     let cp = Rect::from_min_size(Pos2::new(chip1_x, cy - 11.0), Vec2::new(ep_w, 22.0));
     // v0.2.426：地址/密钥芯片改为 12 圆角 + 微投影，悬停时叠加强调色描边。
-    pt::boxed(p, cp, 8, chip_bg, Stroke::new(1.0, chip_bd));
+    pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     let resp = ui
@@ -247,8 +244,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         .on_hover_text(format!("接入地址：{ep}\n点击复制到剪贴板"));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(cp, CornerRadius::same(8), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
-        p.rect(cp, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
+        p.rect_filled(cp, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
+        p.rect(cp, CornerRadius::same(pt::R_SMALL), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, if resp.hovered() { col.accent } else { muted }, 1.25);
     if resp.clicked() {
@@ -262,7 +259,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     };
     pt::tl(p, lab2, k_lab_x, k_cy, 12.0, false, muted);
     let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
-    pt::boxed(p, kr, 8, chip_bg, Stroke::new(1.0, chip_bd));
+    pt::boxed(p, kr, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     let kresp = ui
         .interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click())
         .on_hover_text(if raw_key.is_empty() {
@@ -272,8 +269,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         });
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(kr, CornerRadius::same(8), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
-        p.rect(kr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
+        p.rect_filled(kr, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
+        p.rect(kr, CornerRadius::same(pt::R_SMALL), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
     let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
@@ -310,8 +307,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         btn_rects[3] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top + btn_h + gap), Vec2::new(bw, btn_h));
     }
     if !compact {
+        // v0.2.495：左右分区的双线改为单条发丝分隔线。
         p.vline(bx1 - 10.0, egui::Rangef::new(ct + 8.0, bot - 8.0), Stroke::new(1.0, pt::a(col.border, 0.62)));
-        p.vline(bx1 - 9.0, egui::Rangef::new(ct + 14.0, bot - 14.0), Stroke::new(1.0, pt::a(col.accent, 0.16)));
     }
     for (i, (label, icon, tone, primary)) in actions.iter().enumerate() {
         let br = btn_rects[i];
@@ -326,13 +323,16 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         };
         let resp = ui.interact(br, egui::Id::new(("ovm", key, "act", i)), Sense::click()).on_hover_text(act_hint);
         let hov = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        // v0.2.426：快捷操作重做 —— 图标徽章 + 左对齐文案；主按钮强调色投影与顶部高光，次按钮 10 圆角 + 悬停浮起投影。
+        // v0.2.495：快捷操作补齐按压态（下沉 1px + 加深底色）；悬停仅在开启动效时上浮 1px；去掉主按钮投影残留。
         let txt_w = pt::tw(p, label, &pt::bold_font(12.5));
         let mut draw_r = br;
-        if hov && app.motion.enabled && !app.motion.reduce_motion {
+        if pressed {
+            draw_r = br.translate(Vec2::new(0.0, 1.0));
+        } else if hov && app.motion.enabled && !app.motion.reduce_motion {
             draw_r = br.translate(Vec2::new(0.0, -1.0));
         }
         let badge_ok = draw_r.width() >= txt_w + 24.0 + 8.0 + 24.0;
@@ -340,11 +340,14 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let gx = draw_r.center().x - content_w / 2.0;
         let label_x = if badge_ok { gx + 32.0 } else { gx + 20.0 };
         if *primary {
-            let base = col.accent;
-            let fill = if hov { pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.14 }) } else { base };
-            let sk = if hov { pt::a(col.accent, if dark { 0.56 } else { 0.40 }) } else { Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 26 }) };
-            let _ = sk;
-            p.rect_filled(draw_r, CornerRadius::same(8), fill);
+            let fill = if pressed {
+                pt::mix(col.accent, col.ink, if dark { 0.26 } else { 0.30 })
+            } else if hov {
+                pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.14 })
+            } else {
+                col.accent
+            };
+            p.rect_filled(draw_r, CornerRadius::same(pt::R_CTRL), fill);
             let fg = pt::primary_fg(col);
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
@@ -356,10 +359,21 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             pt::tl(p, label, label_x, draw_r.center().y, 12.5, true, fg);
         } else {
             let base = if dark { col.elevated } else { col.surface };
-            let fill = if hov { col.hover() } else { base };
-            pt::boxed(p, draw_r, 8, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
+            let fill = if pressed {
+                pt::mix(base, col.ink, if dark { 0.10 } else { 0.06 })
+            } else if hov {
+                col.hover()
+            } else {
+                base
+            };
+            pt::boxed(
+                p,
+                draw_r,
+                pt::R_CTRL,
+                fill,
+                Stroke::new(1.0, if pressed || hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }),
+            );
             let fg = col.ink;
-            // v0.2.490：图标徽章恢复各自语义色（淡语义底 + 语义色图标，悬停加深）。
             let tone_c = if dark { tone.c500() } else { tone.c600() };
             let ic = tone_c;
             if badge_ok {
@@ -367,7 +381,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
                 p.rect_filled(
                     bb,
                     CornerRadius::same(7),
-                    pt::a(tone.c500(), if dark { if hov { 0.28 } else { 0.19 } } else { if hov { 0.18 } else { 0.12 } }),
+                    pt::a(tone.c500(), if dark { if hov || pressed { 0.28 } else { 0.19 } } else { if hov || pressed { 0.18 } else { 0.12 } }),
                 );
                 pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(14.0)), *icon, ic, 1.6);
             } else {
@@ -416,10 +430,10 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     let ck_ratio = if sites > 0.0 { (ok_today / sites).clamp(0.0, 1.0) } else { -1.0 };
     let ratios: [f64; 5] = [site_ratio / 100.0, -1.0, -1.0, pool_ratio, ck_ratio];
     let items: [(&str, Icon, Tone, f64, String, String, View); 5] = [
-        ("活跃站点", Icon::Server, Tone::Green, groups_alive, format!("/ {}", fmt_compact(groups)), format!("启用 {} 站 · 存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio), View::Groups),
+        ("活跃站点", Icon::Server, Tone::Green, groups_alive, format!("/ {}", fmt_compact(groups)), format!("启用 {} 站，存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio), View::Groups),
         ("托管账号", Icon::Users, Tone::Blue, accounts, String::new(), "跨全部分组池自动轮换".into(), View::Accounts),
         ("可用模型", Icon::Cpu, Tone::Violet, models as f64, String::new(), "支持多站点模糊别名路由".into(), View::Models),
-        ("代理出口", Icon::Globe, if pool_alive > 0.0 { Tone::Green } else { Tone::Rose }, pool_alive, String::new(), format!("库存 {} · 国内 {} 节点", fmt_compact(pool_total), fmt_compact(pool_cn)), View::Pool),
+        ("代理出口", Icon::Globe, if pool_alive > 0.0 { Tone::Green } else { Tone::Rose }, pool_alive, String::new(), format!("库存 {}，国内 {} 节点", fmt_compact(pool_total), fmt_compact(pool_cn)), View::Pool),
         ("今日签到", Icon::CalendarCheck, if failing > 0 { Tone::Amber } else { Tone::Violet }, ok_today, format!("/ {}", fmt_compact(sites)), if running { "正在后台分批执行签到…".into() } else if normal_tokens > 0.0 { format!("普通约 {} tok · 今日 +{}", fmt_compact(normal_tokens), fmt_compact(today_in)) } else { format!("今日入账 {} · 异常 {}", fmt_compact(today_in), failing) }, View::Checkin),
     ];
     let n_cols = if r.width() >= 760.0 { 5 } else if r.width() >= 470.0 { 3 } else { 2 };
@@ -444,28 +458,20 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let lift = if hov && app.motion.enabled && !app.motion.reduce_motion {
-            -2.0 * ui.ctx().animate_bool_with_time(id.with("hov"), true, 0.15)
+        let lift_e = if hov && app.motion.enabled && !app.motion.reduce_motion {
+            ui.ctx().animate_bool_with_time(id.with("hov"), true, 0.12)
         } else {
             0.0
         };
+        let lift = -1.0 * lift_e;
         let draw = cr.translate(Vec2::new(0.0, lift));
         let tone_c = if dark { tone.c500() } else { tone.c600() };
-        // v0.2.490：语义色恢复清晰饱和（只用于色标 / 图标 / 进度条，卡片面仍为中性表面）。
-        let tone_soft = tone_c;
+        // v0.2.495：瓦片与卡片同一阴影层级（发丝落影），悬停不再发光，只浅染语义色描边；去掉与图标重复的左侧色标。
         let tex = &app.grads.tone[i % app.grads.tone.len()];
-        // v0.2.488：瓦片扁平化 —— 单层克制投影 + 中性描边（悬停浅染语义色），去掉顶部高光线与多层光晕。
-        if hov {
-            pt::shadow(p, draw, 12, [0, 4], 12, pt::a(tone.c500(), if dark { 0.22 } else { 0.14 }));
-            pt::shadow(p, draw, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 18 }));
-        } else {
-            pt::shadow(p, draw, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 14 }));
-        }
+        pt::card_elev(p, draw, dark, lift_e);
         let edge = if hov { pt::a(pt::mix(col.border, tone.c500(), 0.55), if dark { 0.78 } else { 0.64 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
-        pt::paint_tex(p, tex, draw, 12, Stroke::new(1.0, edge));
-        // 左侧单条细色标
-        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 14.0, draw.min.y + 13.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), tone_soft);
-        pt::tl(p, label, draw.min.x + 23.0, draw.min.y + 19.0, 11.5, true, col.muted);
+        pt::paint_tex(p, tex, draw, pt::R_CARD, Stroke::new(1.0, edge));
+        pt::tl(p, label, draw.min.x + 15.0, draw.min.y + 19.0, 11.5, true, col.muted);
         // 图标容器：扁平语义淡底 + 细边
         let ib = Rect::from_min_size(Pos2::new(draw.max.x - 44.0, draw.min.y + 11.0), Vec2::splat(30.0));
         // v0.2.490：图标容器恢复语义色淡底 + 同色细边（悬停加深），图标为饱和语义色。
@@ -482,7 +488,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         );
         pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), *icon, tone_c, 1.55);
         let v = if do_count {
-            ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.6) as f64
+            ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.4) as f64
         } else {
             *val
         };
@@ -511,11 +517,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
             p.rect_filled(fill, CornerRadius::same(2), if dark { tone.c500() } else { tone.c600() });
         }
-        if hov {
-            let ab = Rect::from_min_size(Pos2::new(draw.max.x - 32.0, draw.max.y - 28.0), Vec2::splat(18.0));
-            p.rect_filled(ab, CornerRadius::same(6), pt::a(tone.c500(), if dark { 0.24 } else { 0.15 }));
-            p.text(ab.center(), Align2::CENTER_CENTER, "→", pt::bold_font(11.5), tone_c);
-        }
+        // v0.2.495：去掉悬停时右下角浮现的「→」贴片（整卡可点 + 指针已足够表达可跳转）。
         if resp.clicked() {
             out.go_view = Some(*dest);
         }
@@ -670,7 +672,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let rate = if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
             let foot_y = body.max.y + 2.0;
             if foot_y < r.max.y {
-                pt::tmono_l(p, &format!("成功率 {rate:.1}% · 总 {} 次", fmt_int(total as i64)), body.min.x, foot_y + 6.0, 11.0, col.muted);
+                pt::tmono_l(p, &format!("成功率 {rate:.1}% · 共 {} 次", fmt_int(total as i64)), body.min.x, foot_y + 6.0, 11.0, col.muted);
                 if let Some(last) = buckets.last() {
                     pt::tmono_r(p, &format!("最新点 {}", fmt_hm(last.0)), body.max.x, foot_y + 6.0, 11.0, col.muted);
                 }

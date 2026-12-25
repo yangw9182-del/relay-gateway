@@ -116,10 +116,8 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
     // 背景遮罩：点击空白处关闭
     let back = egui::Area::new(egui::Id::new("rg_cmd_back")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-        let open = ctx.animate_bool_with_time(egui::Id::new("rg_cmd_fade"), true, 0.2);
-        if open < 1.0 {
-            ctx.request_repaint();
-        }
+        // v0.2.495：命令面板由键盘触发（高频操作），按动效规范不做入场动画，立即呈现。
+        let open = 1.0f32;
         ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(8, 12, 20, (110.0 * open) as u8));
         if resp.clicked() {
             app.cmd_open = false;
@@ -157,19 +155,12 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
         exec = Some(app.cmd_sel);
     }
     let x = screen.center().x - width / 2.0;
-    let fade0 = ctx.animate_bool_with_time(egui::Id::new("rg_cmd_pop"), true, 0.2);
-    if fade0 < 1.0 {
-        ctx.request_repaint();
-    }
-    let pos = Pos2::new(x, top + (1.0 - fade0) * 10.0);
+    let pos = Pos2::new(x, top);
     egui::Area::new(egui::Id::new("rg_cmd_palette"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            let fade = ctx.animate_bool_with_time(egui::Id::new("rg_cmd_pop"), true, 0.2);
-            if fade < 1.0 {
-                ctx.request_repaint();
-            }
+            let fade = 1.0f32;
             // 预估列表高度（最多展示 9 条；区块标题各占 22px）
             let mut list_h = 0.0f32;
             let mut last_s0 = "";

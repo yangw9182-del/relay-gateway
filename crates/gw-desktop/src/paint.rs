@@ -324,6 +324,25 @@ pub fn shadow(p: &Painter, rect: Rect, cr: u8, offset: [i8; 2], blur: u8, color:
     p.add(Shape::Rect(s.as_shape(rect, cr)));
 }
 
+/// v0.2.495：设计 token —— 圆角阶梯（卡片 / 控件 / 小元素）。
+pub const R_CARD: u8 = 12;
+pub const R_CTRL: u8 = 8;
+pub const R_SMALL: u8 = 6;
+
+/// v0.2.495：统一的卡片单层投影 —— 静止时仅一道发丝级落影，悬停抬升时渐进加深，只表达层级、不透染语义色。
+pub fn card_elev(p: &Painter, rect: Rect, dark: bool, lift: f32) {
+    let lift = lift.clamp(0.0, 1.0);
+    let o = (1.0 + 3.0 * lift).round() as i8;
+    let b = (2.0 + 12.0 * lift).round() as u8;
+    let a = if dark {
+        (26.0 + 26.0 * lift).round() as u8
+    } else {
+        (10.0 + 14.0 * lift).round() as u8
+    };
+    shadow(p, rect, R_CARD, [0, o], b, Color32::from_rgba_unmultiplied(15, 23, 42, a));
+}
+
+#[allow(dead_code)]
 pub fn card_shadow(p: &Painter, rect: Rect, cr: u8) {
     shadow(
         p,

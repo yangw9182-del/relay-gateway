@@ -1,9 +1,8 @@
-//! §4.435：自绘 UI 的多套主题（v0.2.491 起 16 套高星开源配色：
+//! §4.435：自绘 UI 的多套主题（v0.2.491 起共 16 套，全部取自 GitHub 高星开源配色项目：
 //! Catppuccin / Gruvbox / Tokyo Night / Everforest / Rosé Pine / Solarized / Nord /
-//! Dracula / Kanagawa / Night Owl / Monokai / Ayu / Flexoki；v0.2.494 追加 2 套 macOS 设计语言
-//! 主题 —— 浅色 / 深色，带 `mac` 标记，启用 macOS 风格布局：交通灯窗口按钮、侧栏实心蓝胶囊选中、
-//! 更大圆角与更柔投影的卡片；共 18 套）以及 egui 样式/字体注入。
+//! Dracula / Kanagawa / Night Owl / Monokai / Ayu / Flexoki）以及 egui 样式/字体注入。
 //! 纯 Rust 绘制，不依赖任何 WebView。
+//! v0.2.495：移除 v0.2.494 的 macOS 主题与布局，恢复 16 套配色。
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, ThemePreference, Visuals,
@@ -15,8 +14,6 @@ pub struct Palette {
     pub id: &'static str,
     pub label: &'static str,
     pub dark: bool,
-    /// v0.2.494：是否启用 macOS 风格布局（交通灯标题栏 / 实心蓝侧栏胶囊 / 大圆角卡片）。
-    pub mac: bool,
     pub canvas: [u8; 3],
     pub sidebar: [u8; 3],
     pub surface: [u8; 3],
@@ -35,7 +32,6 @@ pub const THEMES: &[Palette] = &[
         id: "porcelain",
         label: "雅白云母",
         dark: false,
-        mac: false,
         canvas: [240, 242, 246],
         sidebar: [255, 255, 255],
         surface: [255, 255, 255],
@@ -50,7 +46,6 @@ pub const THEMES: &[Palette] = &[
         id: "graphite",
         label: "石墨轻雾",
         dark: false,
-        mac: false,
         canvas: [232, 234, 239],
         sidebar: [228, 231, 237],
         surface: [249, 250, 251],
@@ -65,7 +60,6 @@ pub const THEMES: &[Palette] = &[
         id: "obsidian",
         label: "深邃炭黑",
         dark: true,
-        mac: false,
         canvas: [9, 9, 11],
         sidebar: [16, 16, 20],
         surface: [22, 22, 26],
@@ -80,7 +74,6 @@ pub const THEMES: &[Palette] = &[
         id: "midnight",
         label: "暗夜极光",
         dark: true,
-        mac: false,
         canvas: [6, 11, 23],
         sidebar: [11, 18, 34],
         surface: [16, 26, 48],
@@ -95,7 +88,6 @@ pub const THEMES: &[Palette] = &[
         id: "forest",
         label: "墨韵松林",
         dark: true,
-        mac: false,
         canvas: [6, 17, 13],
         sidebar: [10, 26, 20],
         surface: [15, 36, 28],
@@ -110,7 +102,6 @@ pub const THEMES: &[Palette] = &[
         id: "sakura",
         label: "樱雾晨光",
         dark: false,
-        mac: false,
         canvas: [247, 238, 241],
         sidebar: [255, 247, 249],
         surface: [255, 255, 255],
@@ -125,7 +116,6 @@ pub const THEMES: &[Palette] = &[
         id: "sand",
         label: "戈壁暖沙",
         dark: false,
-        mac: false,
         canvas: [241, 235, 224],
         sidebar: [251, 247, 239],
         surface: [255, 253, 248],
@@ -140,7 +130,6 @@ pub const THEMES: &[Palette] = &[
         id: "nord",
         label: "北境冷杉",
         dark: true,
-        mac: false,
         canvas: [46, 52, 64],
         sidebar: [51, 58, 71],
         surface: [59, 66, 82],
@@ -158,7 +147,6 @@ pub const THEMES: &[Palette] = &[
         id: "dracula",
         label: "德古拉夜",
         dark: true,
-        mac: false,
         canvas: [40, 42, 54],
         sidebar: [33, 34, 44],
         surface: [52, 55, 70],
@@ -173,7 +161,6 @@ pub const THEMES: &[Palette] = &[
         id: "kanagawa",
         label: "神奈川浪",
         dark: true,
-        mac: false,
         canvas: [31, 31, 40],
         sidebar: [22, 22, 29],
         surface: [42, 42, 55],
@@ -188,7 +175,6 @@ pub const THEMES: &[Palette] = &[
         id: "nightowl",
         label: "夜猫深蓝",
         dark: true,
-        mac: false,
         canvas: [1, 22, 39],
         sidebar: [1, 14, 26],
         surface: [11, 41, 66],
@@ -203,7 +189,6 @@ pub const THEMES: &[Palette] = &[
         id: "monokai",
         label: "莫诺凯粉",
         dark: true,
-        mac: false,
         canvas: [39, 40, 34],
         sidebar: [30, 31, 28],
         surface: [46, 47, 42],
@@ -218,7 +203,6 @@ pub const THEMES: &[Palette] = &[
         id: "ayu",
         label: "阿尤暖橙",
         dark: true,
-        mac: false,
         canvas: [31, 36, 48],
         sidebar: [28, 33, 43],
         surface: [35, 40, 52],
@@ -233,7 +217,6 @@ pub const THEMES: &[Palette] = &[
         id: "solardark",
         label: "深海青蓝",
         dark: true,
-        mac: false,
         canvas: [0, 43, 54],
         sidebar: [7, 54, 66],
         surface: [10, 56, 69],
@@ -248,7 +231,6 @@ pub const THEMES: &[Palette] = &[
         id: "gruvlight",
         label: "复古暖纸",
         dark: false,
-        mac: false,
         canvas: [251, 241, 199],
         sidebar: [235, 219, 178],
         surface: [249, 245, 215],
@@ -263,7 +245,6 @@ pub const THEMES: &[Palette] = &[
         id: "flexoki",
         label: "纸墨暖橙",
         dark: false,
-        mac: false,
         canvas: [245, 243, 233],
         sidebar: [231, 229, 218],
         surface: [255, 252, 240],
@@ -272,37 +253,6 @@ pub const THEMES: &[Palette] = &[
         muted: [111, 110, 105],
         border: [218, 216, 206],
         accent: [188, 82, 21],
-    },
-    // v0.2.494：追加 2 套 macOS 设计语言主题（索引 16–17）—— 具体 `mac: true`，启用 macOS 风格布局。
-    // 16) macOS 浅色：系统灰底 + 纯白卡片 + 近黑正文 + Apple 系统蓝 #0071E3
-    Palette {
-        id: "macos",
-        label: "macOS 浅色",
-        dark: false,
-        mac: true,
-        canvas: [238, 238, 242],
-        sidebar: [242, 242, 247],
-        surface: [255, 255, 255],
-        elevated: [245, 245, 250],
-        ink: [29, 29, 31],
-        muted: [110, 110, 118],
-        border: [209, 209, 214],
-        accent: [0, 113, 227],
-    },
-    // 17) macOS 深色：深石墨底 + 分层深灰卡片 + 亮白正文 + 深色模式系统蓝 #0A84FF
-    Palette {
-        id: "macosdark",
-        label: "macOS 深色",
-        dark: true,
-        mac: true,
-        canvas: [24, 24, 26],
-        sidebar: [32, 32, 35],
-        surface: [36, 36, 39],
-        elevated: [54, 54, 58],
-        ink: [245, 245, 247],
-        muted: [152, 152, 157],
-        border: [72, 72, 76],
-        accent: [10, 132, 255],
     },
 ];
 
@@ -387,8 +337,6 @@ pub struct Colors {
     pub border: Color32,
     pub accent: Color32,
     pub dark: bool,
-    /// v0.2.494：macOS 风格布局开关（来自 Palette.mac）。
-    pub mac: bool,
 }
 
 impl Colors {
@@ -403,7 +351,6 @@ impl Colors {
             border: c(p.border),
             accent: c(p.accent),
             dark: p.dark,
-            mac: p.mac,
         }
     }
     /// 语义色（成功绿 / 警告黄 / 失败红），按深浅色微调保证对比度。
@@ -482,8 +429,8 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
     v.faint_bg_color = crate::paint::mix(col.surface, col.ink, if p.dark { 0.035 } else { 0.022 });
     v.override_text_color = Some(col.ink);
     v.window_stroke = Stroke::new(1.0, col.border);
-    v.window_corner_radius = CornerRadius::same(if p.mac { 14 } else { 10 });
-    v.menu_corner_radius = CornerRadius::same(if p.mac { 10 } else { 8 });
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
     v.hyperlink_color = col.accent;
     v.selection.bg_fill = col.accent_soft(60);
     v.selection.stroke = Stroke::new(1.0, col.accent);
