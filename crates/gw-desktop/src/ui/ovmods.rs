@@ -336,7 +336,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         p.vline(bx1 - 10.0, egui::Rangef::new(ct + 8.0, bot - 8.0), Stroke::new(1.0, pt::a(col.border, 0.62)));
         p.vline(bx1 - 9.0, egui::Rangef::new(ct + 14.0, bot - 14.0), Stroke::new(1.0, pt::a(col.accent, 0.16)));
     }
-    for (i, (label, icon, tone, primary)) in actions.iter().enumerate() {
+    for (i, (label, icon, _tone, primary)) in actions.iter().enumerate() {
         let br = btn_rects[i];
         if br.max.y > r.max.y - 2.0 {
             continue;
@@ -366,9 +366,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let base = col.accent;
             let fill = if hov { pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.14 }) } else { base };
             let sk = if hov { pt::a(col.accent, if dark { 0.56 } else { 0.40 }) } else { Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 26 }) };
-            pt::shadow(p, draw_r, 10, [0, if hov { 3 } else { 2 }], if hov { 12 } else { 8 }, sk);
+            let _ = sk;
             p.rect_filled(draw_r, CornerRadius::same(10), fill);
-            p.hline(egui::Rangef::new(draw_r.min.x + 10.0, draw_r.max.x - 10.0), draw_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 30 } else { 44 })));
             let fg = pt::primary_fg(col);
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
@@ -381,17 +380,22 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         } else {
             let base = if dark { col.elevated } else { col.surface };
             let fill = if hov { col.hover() } else { base };
-            if hov {
-                pt::shadow(p, draw_r, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 18 }));
-            } else {
-                pt::shadow(p, draw_r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
-            }
+            pt::shadow(p, draw_r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
             pt::boxed(p, draw_r, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
             let fg = col.ink;
-            let ic = if i == 2 { if hov { col.ink } else { muted } } else if i == 0 { Tone::Blue.c500() } else { tone.c500() };
+            // v0.2.489：图标徽章统一为中性（墨色图标 + 淡墨底），不再按操作染彩虹语义色；悬停仅提亮。
+            let ic = if hov { col.ink } else { pt::mix(muted, col.ink, 0.35) };
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
-                p.rect_filled(bb, CornerRadius::same(7), pt::a(ic, if dark { 0.22 } else { 0.12 }));
+                p.rect_filled(
+                    bb,
+                    CornerRadius::same(7),
+                    if hov {
+                        pt::a(col.accent, if dark { 0.16 } else { 0.10 })
+                    } else {
+                        pt::a(col.ink, if dark { 0.07 } else { 0.05 })
+                    },
+                );
                 pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(14.0)), *icon, ic, 1.6);
             } else {
                 pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, ic, 1.5);
@@ -474,24 +478,49 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         };
         let draw = cr.translate(Vec2::new(0.0, lift));
         let tone_c = if dark { tone.c500() } else { tone.c600() };
+        // v0.2.489：语义色收敛 —— 卡片整体走中性表面，语义色只以极淡的色标 / 圆点出现。
+        let tone_soft = pt::mix(col.muted, tone_c, 0.55);
         let tex = &app.grads.tone[i % app.grads.tone.len()];
         // v0.2.488：瓦片扁平化 —— 单层克制投影 + 中性描边（悬停浅染语义色），去掉顶部高光线与多层光晕。
         if hov {
-            pt::shadow(p, draw, 12, [0, 4], 12, pt::a(tone.c500(), if dark { 0.16 } else { 0.10 }));
+            pt::shadow(p, draw, 12, [0, 4], 12, pt::a(col.ink, if dark { 0.22 } else { 0.10 }));
             pt::shadow(p, draw, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 18 }));
         } else {
             pt::shadow(p, draw, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 14 }));
         }
-        let edge = if hov { pt::a(pt::mix(col.border, tone.c500(), 0.45), if dark { 0.72 } else { 0.60 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
+        let edge = if hov { pt::a(pt::mix(col.border, tone_soft, 0.55), if dark { 0.88 } else { 0.80 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
         pt::paint_tex(p, tex, draw, 12, Stroke::new(1.0, edge));
         // 左侧单条细色标
-        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 14.0, draw.min.y + 13.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), tone.c500());
+        p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 14.0, draw.min.y + 13.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), tone_soft);
         pt::tl(p, label, draw.min.x + 23.0, draw.min.y + 19.0, 11.5, true, col.muted);
         // 图标容器：扁平语义淡底 + 细边
         let ib = Rect::from_min_size(Pos2::new(draw.max.x - 44.0, draw.min.y + 11.0), Vec2::splat(30.0));
-        p.rect_filled(ib, CornerRadius::same(9), pt::a(tone.c500(), if dark { if hov { 0.20 } else { 0.14 } } else { if hov { 0.13 } else { 0.09 } }));
-        p.rect_stroke(ib, CornerRadius::same(9), Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
-        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), *icon, tone_c, 1.55);
+        // v0.2.489：图标容器改为中性浮层底 + 1px 描边（悬停染强调色），图标为「墨色 + 极淡语义倾向」。
+        p.rect_filled(
+            ib,
+            CornerRadius::same(9),
+            if hov {
+                pt::a(col.accent, if dark { 0.16 } else { 0.10 })
+            } else {
+                pt::mix(col.surface, col.ink, if dark { 0.06 } else { 0.035 })
+            },
+        );
+        p.rect_stroke(
+            ib,
+            CornerRadius::same(9),
+            Stroke::new(
+                1.0,
+                if hov { pt::a(col.accent, 0.42) } else { pt::a(col.border, if dark { 0.95 } else { 0.85 }) },
+            ),
+            StrokeKind::Inside,
+        );
+        pt::icon(
+            p,
+            Rect::from_center_size(ib.center(), Vec2::splat(15.0)),
+            *icon,
+            if hov { col.ink } else { pt::mix(col.muted, tone_c, 0.45) },
+            1.55,
+        );
         let v = if do_count {
             ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.6) as f64
         } else {
@@ -517,15 +546,15 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let ratio = ratios[i] as f32;
         if ratio >= 0.0 && cw >= 120.0 {
             let trk = Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.max.y - 10.0), Vec2::new(draw.width() - 30.0, 4.0));
-            p.rect_filled(trk, CornerRadius::same(2), pt::a(tone.c500(), if dark { 0.18 } else { 0.13 }));
+            p.rect_filled(trk, CornerRadius::same(2), pt::a(col.ink, if dark { 0.14 } else { 0.07 }));
             let fw = (trk.width() * ratio).max(4.0).min(trk.width());
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
-            p.rect_filled(fill, CornerRadius::same(2), if dark { tone.c500() } else { tone.c600() });
+            p.rect_filled(fill, CornerRadius::same(2), pt::mix(col.muted, tone_c, 0.72));
         }
         if hov {
             let ab = Rect::from_min_size(Pos2::new(draw.max.x - 32.0, draw.max.y - 28.0), Vec2::splat(18.0));
-            p.rect_filled(ab, CornerRadius::same(6), pt::a(tone.c500(), if dark { 0.20 } else { 0.13 }));
-            p.text(ab.center(), Align2::CENTER_CENTER, "→", pt::bold_font(11.5), tone_c);
+            p.rect_filled(ab, CornerRadius::same(6), pt::a(col.ink, if dark { 0.16 } else { 0.09 }));
+            p.text(ab.center(), Align2::CENTER_CENTER, "→", pt::bold_font(11.5), col.ink);
         }
         if resp.clicked() {
             out.go_view = Some(*dest);
@@ -1188,7 +1217,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
     let rows = (6 + cols - 1) / cols;
     let bw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(60.0);
     let bh = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).floor().clamp(26.0, 52.0);
-    for (i, (label, icon, tone, hot)) in items.iter().enumerate() {
+    for (i, (label, icon, _tone, hot)) in items.iter().enumerate() {
         let bx = gx0 + (i % cols) as f32 * (bw + gap);
         let by = gy0 + (i / cols) as f32 * (bh + gap);
         let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, bh));
@@ -1203,7 +1232,14 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         }
         // v0.2.468：常用运维瓦片重做 —— 圆角 11 + 双层投影（确认态玫瑰光环 / 悬停强调光晕）+ 常驻顶部高光；
         // 图标徽章 26×26 圆角 8 带语义描边、投影与顶部高光；悬停时左侧出现强调色刻度。
-        let ic = if *hot { Tone::Rose.c600() } else { if dark { tone.c500() } else { tone.c600() } };
+        // v0.2.489：运维瓦片图标统一墨色（仅确认态保留玫瑰色），去掉彩虹语义与投影 / 白色高光。
+        let ic = if *hot {
+            if dark { Tone::Rose.c500() } else { Tone::Rose.c600() }
+        } else if hov {
+            col.ink
+        } else {
+            pt::mix(col.muted, col.ink, 0.35)
+        };
         let fill = if *hot {
             pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.13 })
         } else if hov {
@@ -1214,13 +1250,10 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
             col.surface
         };
         if *hot {
-            pt::shadow(p, br, 11, [0, 4], 14, pt::a(Tone::Rose.c500(), if dark { 0.44 } else { 0.28 }));
-            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
-        } else if hov {
-            pt::shadow(p, br, 11, [0, 3], 10, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
-            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 48 } else { 16 }));
+            pt::shadow(p, br, 11, [0, 3], 12, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
+            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 13 }));
         } else {
-            pt::shadow(p, br, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 13 }));
+            pt::shadow(p, br, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 12 }));
         }
         pt::boxed(
             p,
@@ -1235,20 +1268,6 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                     pt::a(col.accent, 0.52)
                 } else {
                     pt::a(col.border, 0.95)
-                },
-            ),
-        );
-        p.hline(
-            egui::Rangef::new(br.min.x + 9.0, br.max.x - 9.0),
-            br.min.y + 1.0,
-            Stroke::new(
-                1.0,
-                if *hot {
-                    pt::a(Tone::Rose.c500(), 0.30)
-                } else if hov {
-                    Color32::from_white_alpha(if dark { 30 } else { 86 })
-                } else {
-                    Color32::from_white_alpha(if dark { 14 } else { 52 })
                 },
             ),
         );
@@ -1271,18 +1290,6 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         let lbl_col = if hov || *hot { col.ink } else { pt::mix(col.muted, col.ink, if dark { 0.30 } else { 0.24 }) };
         if badge_ok {
             let bb = Rect::from_min_size(Pos2::new(start, br.center().y - 13.0), Vec2::splat(26.0));
-            pt::shadow(
-                p,
-                bb,
-                8,
-                [0, 1],
-                3,
-                if *hot {
-                    pt::a(Tone::Rose.c500(), if dark { 0.36 } else { 0.24 })
-                } else {
-                    pt::a(ic, if dark { 0.26 } else { 0.16 })
-                },
-            );
             p.rect_filled(
                 bb,
                 CornerRadius::same(8),
@@ -1299,11 +1306,6 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                 CornerRadius::same(8),
                 Stroke::new(1.0, pt::a(ic, if *hot || hov { if dark { 0.48 } else { 0.36 } } else { if dark { 0.32 } else { 0.22 } })),
                 StrokeKind::Inside,
-            );
-            p.hline(
-                egui::Rangef::new(bb.min.x + 5.0, bb.max.x - 5.0),
-                bb.min.y + 1.0,
-                Stroke::new(1.0, Color32::from_white_alpha(if dark { 24 } else { 84 })),
             );
             pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(13.5)), *icon, ic, 1.65);
             pt::tl(p, label_show, start + 33.0, br.center().y, 11.5, true, lbl_col);

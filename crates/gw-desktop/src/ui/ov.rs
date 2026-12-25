@@ -56,11 +56,12 @@ pub(super) fn tone_ink(col: &Colors, t: Tone) -> Color32 {
         t.c500()
     } else {
         match t {
-            Tone::Green => Color32::from_rgb(6, 95, 70),
-            Tone::Blue => Color32::from_rgb(7, 89, 133),
-            Tone::Violet => Color32::from_rgb(109, 40, 217),
-            Tone::Amber => Color32::from_rgb(146, 64, 14),
-            Tone::Rose => Color32::from_rgb(159, 18, 57),
+            // v0.2.489：与去饱和后的 Tone 色板对齐（低饱和、偏墨色）。
+            Tone::Green => Color32::from_rgb(16, 104, 80),
+            Tone::Blue => Color32::from_rgb(40, 80, 138),
+            Tone::Violet => Color32::from_rgb(78, 66, 138),
+            Tone::Amber => Color32::from_rgb(130, 88, 30),
+            Tone::Rose => Color32::from_rgb(138, 50, 62),
         }
     }
 }

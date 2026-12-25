@@ -26,105 +26,105 @@ pub const THEMES: [Palette; 8] = [
         id: "porcelain",
         label: "雅白云母",
         dark: false,
-        canvas: [243, 245, 248],
-        sidebar: [250, 251, 253],
+        canvas: [244, 245, 248],
+        sidebar: [255, 255, 255],
         surface: [255, 255, 255],
-        elevated: [246, 248, 251],
-        ink: [24, 27, 34],
-        muted: [100, 108, 122],
-        border: [224, 229, 236],
-        accent: [37, 99, 235],
+        elevated: [246, 247, 249],
+        ink: [17, 17, 20],
+        muted: [113, 113, 122],
+        border: [228, 228, 231],
+        accent: [24, 24, 27],
     },
     Palette {
         id: "graphite",
         label: "石墨轻雾",
         dark: false,
-        canvas: [230, 232, 237],
-        sidebar: [237, 239, 243],
+        canvas: [232, 234, 238],
+        sidebar: [238, 240, 243],
         surface: [250, 250, 251],
-        elevated: [240, 242, 246],
-        ink: [25, 28, 35],
-        muted: [88, 97, 112],
-        border: [208, 213, 222],
-        accent: [51, 65, 85],
+        elevated: [240, 242, 245],
+        ink: [24, 27, 33],
+        muted: [96, 104, 117],
+        border: [212, 217, 225],
+        accent: [45, 55, 72],
     },
     Palette {
         id: "obsidian",
         label: "深邃炭黑",
         dark: true,
-        canvas: [10, 10, 12],
-        sidebar: [15, 15, 18],
-        surface: [22, 22, 26],
-        elevated: [30, 30, 35],
-        ink: [242, 243, 245],
-        muted: [158, 161, 170],
-        border: [40, 41, 47],
-        accent: [129, 140, 248],
+        canvas: [9, 9, 11],
+        sidebar: [14, 14, 17],
+        surface: [20, 20, 24],
+        elevated: [28, 28, 33],
+        ink: [244, 244, 245],
+        muted: [160, 160, 170],
+        border: [40, 40, 46],
+        accent: [244, 244, 245],
     },
     Palette {
         id: "midnight",
         label: "暗夜极光",
         dark: true,
-        canvas: [7, 10, 18],
-        sidebar: [11, 16, 28],
-        surface: [16, 23, 39],
-        elevated: [22, 31, 52],
-        ink: [228, 235, 247],
-        muted: [143, 155, 177],
-        border: [30, 42, 68],
-        accent: [96, 165, 250],
+        canvas: [8, 11, 19],
+        sidebar: [12, 17, 29],
+        surface: [16, 23, 38],
+        elevated: [22, 31, 50],
+        ink: [228, 234, 244],
+        muted: [142, 153, 173],
+        border: [31, 42, 64],
+        accent: [140, 170, 225],
     },
     Palette {
         id: "forest",
         label: "墨韵松林",
         dark: true,
-        canvas: [8, 15, 12],
-        sidebar: [12, 21, 17],
-        surface: [16, 27, 22],
-        elevated: [22, 36, 30],
-        ink: [228, 240, 233],
-        muted: [140, 165, 152],
-        border: [30, 48, 40],
-        accent: [72, 199, 142],
+        canvas: [9, 14, 12],
+        sidebar: [12, 20, 17],
+        surface: [16, 26, 22],
+        elevated: [22, 35, 29],
+        ink: [229, 238, 233],
+        muted: [139, 160, 150],
+        border: [32, 47, 40],
+        accent: [120, 185, 150],
     },
     Palette {
         id: "sakura",
         label: "樱雾晨光",
         dark: false,
-        canvas: [246, 239, 241],
-        sidebar: [253, 247, 249],
+        canvas: [246, 240, 242],
+        sidebar: [252, 247, 249],
         surface: [255, 254, 254],
-        elevated: [251, 244, 246],
-        ink: [42, 29, 35],
-        muted: [118, 98, 107],
-        border: [236, 221, 227],
-        accent: [196, 64, 120],
+        elevated: [250, 244, 246],
+        ink: [38, 30, 34],
+        muted: [116, 100, 108],
+        border: [234, 223, 228],
+        accent: [176, 84, 112],
     },
     Palette {
         id: "sand",
         label: "戈壁暖沙",
         dark: false,
-        canvas: [240, 235, 226],
-        sidebar: [249, 245, 238],
+        canvas: [241, 237, 229],
+        sidebar: [249, 246, 240],
         surface: [255, 253, 249],
-        elevated: [247, 242, 234],
-        ink: [42, 35, 27],
-        muted: [110, 99, 85],
-        border: [227, 219, 205],
-        accent: [173, 92, 38],
+        elevated: [247, 243, 236],
+        ink: [40, 35, 28],
+        muted: [112, 102, 90],
+        border: [228, 222, 212],
+        accent: [146, 104, 72],
     },
     Palette {
         id: "nord",
         label: "北境冷杉",
         dark: true,
-        canvas: [43, 48, 59],
+        canvas: [43, 48, 58],
         sidebar: [50, 56, 68],
         surface: [58, 65, 79],
         elevated: [67, 75, 91],
         ink: [232, 236, 243],
-        muted: [188, 197, 211],
+        muted: [186, 195, 209],
         border: [77, 87, 105],
-        accent: [136, 192, 208],
+        accent: [150, 180, 196],
     },
 ];
 
@@ -146,22 +146,23 @@ impl Tone {
     pub const ALL: [Tone; 4] = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Amber];
     /// tailwind *-500（用于圆点、描边、图标、进度条）。
     pub fn c500(self) -> Color32 {
+        // v0.2.489：语义色统一降饱和，色彩只作提示不再是彩虹。
         match self {
-            Tone::Green => Color32::from_rgb(16, 185, 129),
-            Tone::Blue => Color32::from_rgb(14, 165, 233),
-            Tone::Violet => Color32::from_rgb(139, 92, 246),
-            Tone::Amber => Color32::from_rgb(245, 158, 11),
-            Tone::Rose => Color32::from_rgb(244, 63, 94),
+            Tone::Green => Color32::from_rgb(46, 170, 130),
+            Tone::Blue => Color32::from_rgb(84, 130, 200),
+            Tone::Violet => Color32::from_rgb(126, 110, 190),
+            Tone::Amber => Color32::from_rgb(206, 156, 74),
+            Tone::Rose => Color32::from_rgb(208, 96, 108),
         }
     }
-    /// tailwind *-600（用于大号数字文本）。
+    /// 深一档语义色（用于大号数字文本）。
     pub fn c600(self) -> Color32 {
         match self {
-            Tone::Green => Color32::from_rgb(5, 150, 105),
-            Tone::Blue => Color32::from_rgb(2, 132, 199),
-            Tone::Violet => Color32::from_rgb(124, 58, 237),
-            Tone::Amber => Color32::from_rgb(217, 119, 6),
-            Tone::Rose => Color32::from_rgb(225, 29, 72),
+            Tone::Green => Color32::from_rgb(24, 140, 104),
+            Tone::Blue => Color32::from_rgb(58, 104, 172),
+            Tone::Violet => Color32::from_rgb(102, 88, 168),
+            Tone::Amber => Color32::from_rgb(176, 124, 44),
+            Tone::Rose => Color32::from_rgb(180, 70, 84),
         }
     }
 }
@@ -181,7 +182,7 @@ pub fn ui_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-/// Lucide 线性图标字体族（预描边字形，直接按字符码点绘制）。
+/// Phosphor Light 图标字体族（预描边字形，直接按字符码点绘制）。
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icon".into()))
 }
@@ -227,16 +228,16 @@ impl Colors {
     /// 语义色（成功绿 / 警告黄 / 失败红），按深浅色微调保证对比度。
     pub fn ok(&self) -> Color32 {
         if self.dark {
-            Color32::from_rgb(52, 211, 153)
+            Color32::from_rgb(86, 196, 150)
         } else {
-            Color32::from_rgb(5, 150, 105)
+            Color32::from_rgb(20, 140, 104)
         }
     }
     pub fn warn(&self) -> Color32 {
         if self.dark {
-            Color32::from_rgb(251, 191, 36)
+            Color32::from_rgb(214, 164, 76)
         } else {
-            Color32::from_rgb(180, 83, 9)
+            Color32::from_rgb(170, 120, 40)
         }
     }
     pub fn bad(&self) -> Color32 {
@@ -437,14 +438,14 @@ pub fn install_fonts(ctx: &egui::Context) {
             bold_families,
         ));
     }
-    // v0.2.488：内嵌 Lucide 线性图标字体（预描边轮廓字形），注册为独立字体族 "icon"。
+    // v0.2.489：内嵌 Phosphor Light 图标字体（细线几何风格，轮廓字形按码点绘制），注册为独立字体族 "icon"。
     let icon_families = vec![egui::epaint::text::InsertFontFamily {
         family: FontFamily::Name("icon".into()),
         priority: egui::epaint::text::FontPriority::Highest,
     }];
     ctx.add_font(egui::epaint::text::FontInsert::new(
-        "lucide-icon",
-        egui::FontData::from_static(include_bytes!("../assets/lucide.ttf")),
+        "phosphor-light-icon",
+        egui::FontData::from_static(include_bytes!("../assets/phosphor-light.ttf")),
         icon_families,
     ));
 }

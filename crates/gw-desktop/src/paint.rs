@@ -461,46 +461,46 @@ pub enum Icon {
     Target,
 }
 
-/// 图标到 Lucide 字形码点的映射（lucide.ttf，UPM 1000）。
+/// 图标到 Phosphor Light 字形码点的映射（phosphor-light.ttf，UPM 1024）。
 pub fn icon_glyph(kind: Icon) -> char {
     let cp: u32 = match kind {
-        Icon::Dashboard => 0xE1C0,
-        Icon::Server => 0xE156,
-        Icon::Users => 0xE1A3,
-        Icon::Key => 0xE4A7,
-        Icon::Plug => 0xE382,
-        Icon::Cpu => 0xE0AD,
-        Icon::ListOrdered => 0xE1D0,
-        Icon::History => 0xE1F4,
-        Icon::CalendarCheck => 0xE2B6,
-        Icon::Globe => 0xE0EB,
-        Icon::Layers => 0xE52D,
-        Icon::Blocks => 0xE4FE,
-        Icon::Sliders => 0xE299,
-        Icon::Palette => 0xE1DC,
-        Icon::FolderOpen => 0xE246,
-        Icon::Activity => 0xE038,
-        Icon::Copy => 0xE0A2,
-        Icon::Search => 0xE154,
-        Icon::Command => 0xE09E,
-        Icon::Refresh => 0xE148,
-        Icon::Pip => 0xE3B2,
-        Icon::Minus => 0xE11F,
-        Icon::Square => 0xE16A,
-        Icon::Restore => 0xE0A2,
-        Icon::X => 0xE1B1,
-        Icon::Lock => 0xE10E,
-        Icon::Sparkles => 0xE416,
-        Icon::Zap => 0xE1B3,
-        Icon::Gauge => 0xE1BE,
-        Icon::Grid => 0xE104,
-        Icon::Rows => 0xE58E,
-        Icon::BarChart => 0xE2A2,
-        Icon::PieChart => 0xE06F,
-        Icon::LineChart => 0xE2A4,
-        Icon::Target => 0xE183,
+        Icon::Dashboard => 0xE2C4,
+        Icon::Server => 0xE1DE,
+        Icon::Users => 0xE68E,
+        Icon::Key => 0xE2D6,
+        Icon::Plug => 0xEB5A,
+        Icon::Cpu => 0xE610,
+        Icon::ListOrdered => 0xE2F6,
+        Icon::History => 0xE1A0,
+        Icon::CalendarCheck => 0xE712,
+        Icon::Globe => 0xE28C,
+        Icon::Layers => 0xE468,
+        Icon::Blocks => 0xE464,
+        Icon::Sliders => 0xE434,
+        Icon::Palette => 0xE6C8,
+        Icon::FolderOpen => 0xE256,
+        Icon::Activity => 0xE000,
+        Icon::Copy => 0xE1CA,
+        Icon::Search => 0xE30C,
+        Icon::Command => 0xE1C4,
+        Icon::Refresh => 0xE036,
+        Icon::Pip => 0xE3E2,
+        Icon::Minus => 0xE32A,
+        Icon::Square => 0xE45E,
+        Icon::Restore => 0xE1CA,
+        Icon::X => 0xE4F6,
+        Icon::Lock => 0xE2FA,
+        Icon::Sparkles => 0xE6A2,
+        Icon::Zap => 0xE2DE,
+        Icon::Gauge => 0xE628,
+        Icon::Grid => 0xE296,
+        Icon::Rows => 0xE5A2,
+        Icon::BarChart => 0xE150,
+        Icon::PieChart => 0xE15A,
+        Icon::LineChart => 0xE154,
+        Icon::Target => 0xE47C,
     };
-    char::from_u32(cp).unwrap_or('\u{e038}')
+    char::from_u32(cp).unwrap_or('\u{e000}')
 }
 
 /// 在 `rect` 内居中绘制线性图标。
@@ -510,9 +510,10 @@ pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
     if base <= 1.0 {
         return;
     }
-    // Lucide 图形占 em 框约 0.86，放大 1.12 让图形贴满 rect；线宽参数略微影响视觉大小（1.4~1.8 -> 1.0）。
-    let k = (0.94 + (sw - 1.0) * 0.12).clamp(0.86, 1.06);
-    let size = base * 1.12 * k;
+    // v0.2.489：Phosphor 字形占满 em 框（yMin -64 / yMax 960，UPM 1024），按 rect 尺寸 1:1 绘制；
+    // 旧线宽参数仅做轻微视觉缩放（sw 1.4~1.7 -> k 0.95~0.98），保持各个调用点的视觉协调。
+    let k = (0.93 + (sw - 1.0) * 0.08).clamp(0.88, 1.02);
+    let size = base * k;
     let f = icon_font(size);
     let galley = p.layout_no_wrap(icon_glyph(kind).to_string(), f, color);
     let gs = galley.size();

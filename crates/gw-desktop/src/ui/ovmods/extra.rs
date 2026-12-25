@@ -423,22 +423,24 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             break;
         }
         bx -= tw + 31.0;
-        pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+        // v0.2.489：统计胶囊中性化 —— 中性表面 + 1px 描边 + 单个语义色圆点，去掉投影 / 高光线 / 多层光环。
         pt::boxed(
             p,
             pr,
             11,
-            pt::a(tone.c500(), if dark { 0.16 } else { 0.10 }),
-            Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.42 } else { 0.32 }), col.border, if dark { 0.24 } else { 0.34 })),
+            pt::mix(col.surface, col.ink, if dark { 0.05 } else { 0.03 }),
+            Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })),
         );
-        p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 74 })));
         let dc = Pos2::new(pr.min.x + 10.5, pr.center().y);
         let tcol = if dark { tone.c500() } else { tone.c600() };
-        p.circle_filled(dc, 5.6, pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }));
-        p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dc, 2.4, tcol);
-        p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.65, Color32::from_white_alpha(if dark { 110 } else { 170 }));
-        p.text(Pos2::new(pr.min.x + 18.0, pr.center().y), Align2::LEFT_CENTER, label.as_str(), f.clone(), tcol);
+        p.text(
+            Pos2::new(pr.min.x + 18.0, pr.center().y),
+            Align2::LEFT_CENTER,
+            label.as_str(),
+            f.clone(),
+            pt::mix(col.ink, tcol, 0.30),
+        );
     }
     // 只看失败开关
     let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
