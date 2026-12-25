@@ -173,12 +173,14 @@ impl Grads {
         let acc_rgb = crgb(col.accent);
         let sec_rgb = crgb(mix(col.accent, Tone::Violet.c500(), if dark { 0.45 } else { 0.32 }));
         let hero_base = crgb(col.surface);
-        let (ha, hb, hc) = if dark { (0.30, 0.15, 0.07) } else { (0.20, 0.09, 0.035) };
+        let (ha, hb, hc) = if dark { (0.34, 0.18, 0.09) } else { (0.22, 0.11, 0.045) };
         let hero = tex(ctx, "rg_hero", 160, 80, move |x, y| {
             let mut c = hero_base;
-            radial(&mut c, x, y, 0.08, 0.02, 0.72, 1.50, acc_rgb, ha, 0.80);
-            radial(&mut c, x, y, 0.98, 0.08, 0.44, 1.10, sec_rgb, hb, 0.72);
-            radial(&mut c, x, y, 0.55, 1.30, 0.62, 0.85, acc_rgb, hc, 0.9);
+            radial(&mut c, x, y, 0.06, -0.02, 0.76, 1.55, acc_rgb, ha, 0.86);
+            radial(&mut c, x, y, 0.96, 0.06, 0.48, 1.15, sec_rgb, hb, 0.78);
+            radial(&mut c, x, y, 0.52, 1.28, 0.66, 0.88, acc_rgb, hc, 0.92);
+            // Subtle top-down studio glass sheen
+            linear_v(&mut c, y, [255.0, 255.0, 255.0], if dark { 0.045 } else { 0.18 }, 0.45);
             c
         });
         // KPI 五联卡：卡面 + 语义色左上柔光 + 右下深色收边（语义色有存在感但不抢数字）。
@@ -188,11 +190,12 @@ impl Grads {
             let rgb2 = crgb(tones[i].c600());
             let nm = format!("rg_tone_{}", i);
             let base = crgb(col.surface);
-            let (ta, tb) = if dark { (0.13, 0.05) } else { (0.095, 0.03) };
+            let (ta, tb) = if dark { (0.16, 0.065) } else { (0.115, 0.04) };
             tex(ctx, &nm, 96, 48, move |x, y| {
                 let mut c = base;
-                radial(&mut c, x, y, 0.0, -0.05, 1.10, 1.45, rgb, ta, 1.0);
-                radial(&mut c, x, y, 1.05, 1.10, 0.80, 1.00, rgb2, tb, 0.9);
+                radial(&mut c, x, y, 0.0, -0.06, 1.15, 1.50, rgb, ta, 1.0);
+                radial(&mut c, x, y, 1.05, 1.08, 0.85, 1.05, rgb2, tb, 0.92);
+                linear_v(&mut c, y, [255.0, 255.0, 255.0], if dark { 0.035 } else { 0.14 }, 0.42);
                 c
             })
         });
@@ -302,26 +305,26 @@ impl Grads {
         let base = crgb(col.canvas);
         let accent = crgb(col.accent);
         let sec = sec_rgb;
-        let (a_tl, a_tr, a_br) = if dark { (0.22, 0.11, 0.13) } else { (0.17, 0.07, 0.10) };
+        let (a_tl, a_tr, a_br) = if dark { (0.26, 0.14, 0.16) } else { (0.19, 0.09, 0.12) };
         let canvas = tex(ctx, "rg_canvas", 192, 96, move |x, y| {
             let mut c = base;
-            let dx = (x - 0.14) / 0.46;
-            let dy = (y + 0.10) / 0.36;
+            let dx = (x - 0.12) / 0.50;
+            let dy = (y + 0.08) / 0.40;
             let d = (dx * dx + dy * dy).sqrt();
             if d < 1.0 {
-                over(&mut c, accent, (1.0 - d).powf(1.7) * a_tl);
+                over(&mut c, accent, (1.0 - d).powf(1.65) * a_tl);
             }
-            let dx1 = (x - 0.94) / 0.46;
-            let dy1 = (y + 0.06) / 0.30;
+            let dx1 = (x - 0.94) / 0.48;
+            let dy1 = (y + 0.04) / 0.34;
             let d1 = (dx1 * dx1 + dy1 * dy1).sqrt();
             if d1 < 1.0 {
-                over(&mut c, sec, (1.0 - d1).powf(1.7) * a_tr);
+                over(&mut c, sec, (1.0 - d1).powf(1.65) * a_tr);
             }
-            let dx2 = (x - 1.0) / 0.42;
-            let dy2 = (y - 1.10) / 0.34;
+            let dx2 = (x - 0.98) / 0.46;
+            let dy2 = (y - 1.08) / 0.38;
             let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
             if d2 < 1.0 {
-                over(&mut c, accent, (1.0 - d2).powf(1.8) * a_br);
+                over(&mut c, accent, (1.0 - d2).powf(1.75) * a_br);
             }
             c
         });
@@ -428,21 +431,69 @@ pub fn glow(p: &Painter, rect: Rect, cr: u8, color: Color32, alpha: f32, blur: u
 }
 
 /// v0.2.497：顶部内侧高光线 —— 给面板 / 卡片 / 胶囊加一道顶部受光。
+/// 升级为渐隐高光（两端透明、中间锐利受光），模拟 studio glass 顶部折射。
 pub fn top_hl(p: &Painter, rect: Rect, cr: u8, dark: bool, strength: f32) {
-    if rect.width() <= 4.0 || rect.height() <= 4.0 {
+    if rect.width() <= 6.0 || rect.height() <= 4.0 {
         return;
     }
     let r = CornerRadius::same(cr);
     let k = strength.clamp(0.0, 1.5);
-    let al = if dark { 0.085 * k } else { 0.90 * k };
-    let h = (r.nw as f32).max(1.0).min(rect.height() * 0.45);
-    let line = Rect::from_min_max(
-        egui::pos2(rect.min.x + h, rect.min.y + 0.5),
-        egui::pos2(rect.max.x - h, rect.min.y + 0.5),
-    );
-    if line.width() > 0.0 {
-        p.hline(line.x_range(), line.min.y, Stroke::new(1.0, a(Color32::WHITE, al)));
+    let al = if dark { 0.13 * k } else { 0.92 * k };
+    let h = (r.nw as f32).max(2.0).min(rect.height() * 0.45);
+    let x0 = rect.min.x + h;
+    let x1 = rect.max.x - h;
+    if x1 <= x0 + 2.0 {
+        return;
     }
+    let y = rect.min.y + 0.5;
+    let xm = (x0 + x1) * 0.5;
+    let edge = a(Color32::WHITE, al * 0.08);
+    let mid = a(Color32::WHITE, al);
+    let mut m = egui::Mesh::default();
+    let i0 = m.vertices.len() as u32;
+    m.colored_vertex(egui::pos2(x0, y), edge);
+    m.colored_vertex(egui::pos2(x0, y + 1.0), edge);
+    m.colored_vertex(egui::pos2(xm, y), mid);
+    m.colored_vertex(egui::pos2(xm, y + 1.0), mid);
+    m.colored_vertex(egui::pos2(x1, y), edge);
+    m.colored_vertex(egui::pos2(x1, y + 1.0), edge);
+    m.add_triangle(i0, i0 + 1, i0 + 2);
+    m.add_triangle(i0 + 1, i0 + 3, i0 + 2);
+    m.add_triangle(i0 + 2, i0 + 3, i0 + 4);
+    m.add_triangle(i0 + 3, i0 + 5, i0 + 4);
+    p.add(Shape::mesh(m));
+}
+
+/// 硬件加速双色竖向渐变填充矩形。
+pub fn grad_rect_v(p: &Painter, rect: Rect, top: Color32, bot: Color32) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut m = egui::Mesh::default();
+    let i0 = m.vertices.len() as u32;
+    m.colored_vertex(rect.left_top(), top);
+    m.colored_vertex(rect.right_top(), top);
+    m.colored_vertex(rect.right_bottom(), bot);
+    m.colored_vertex(rect.left_bottom(), bot);
+    m.add_triangle(i0, i0 + 1, i0 + 2);
+    m.add_triangle(i0, i0 + 2, i0 + 3);
+    p.add(Shape::mesh(m));
+}
+
+/// 硬件加速双色横向渐变填充矩形。
+pub fn grad_rect_h(p: &Painter, rect: Rect, left: Color32, right: Color32) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut m = egui::Mesh::default();
+    let i0 = m.vertices.len() as u32;
+    m.colored_vertex(rect.left_top(), left);
+    m.colored_vertex(rect.right_top(), right);
+    m.colored_vertex(rect.right_bottom(), right);
+    m.colored_vertex(rect.left_bottom(), left);
+    m.add_triangle(i0, i0 + 1, i0 + 2);
+    m.add_triangle(i0, i0 + 2, i0 + 3);
+    p.add(Shape::mesh(m));
 }
 
 
@@ -646,7 +697,7 @@ pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
     }
     // v0.2.489：Phosphor 字形占满 em 框（yMin -64 / yMax 960，UPM 1024），按 rect 尺寸 1:1 绘制；
     // 旧线宽参数仅做轻微视觉缩放（sw 1.4~1.7 -> k 0.95~0.98），保持各个调用点的视觉协调。
-    let k = (0.93 + (sw - 1.0) * 0.08).clamp(0.88, 1.02);
+    let k = (0.96 + (sw - 1.0) * 0.08).clamp(0.90, 1.05);
     let size = base * k;
     let f = icon_font(size);
     let galley = p.layout_no_wrap(icon_glyph(kind).to_string(), f, color);

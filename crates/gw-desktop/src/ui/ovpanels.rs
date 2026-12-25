@@ -147,17 +147,17 @@ fn chip(ui: &mut Ui, col: &Colors, label: &str, desc: &str, cost: u8, on: bool, 
 }
 
 fn panel_frame(col: &Colors) -> egui::Frame {
-    // v0.2.435：浮层面板圆角 14 → 16，强调色混合描边，投影更深更柔（远层 [0,14] 模糊 36）。
+    // Luminous studio glass floating panel with deeper ambient shadow and accent-tinted hairline border
     egui::Frame::new()
         .fill(col.surface)
-        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if col.dark { 0.22 } else { 0.14 })))
+        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if col.dark { 0.28 } else { 0.18 })))
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::same(16))
         .shadow(egui::Shadow {
-            offset: [0, 14],
-            blur: 36,
+            offset: [0, 16],
+            blur: 42,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(2, 6, 23, if col.dark { 130 } else { 44 }),
+            color: Color32::from_rgba_unmultiplied(2, 6, 23, if col.dark { 155 } else { 52 }),
         })
 }
 

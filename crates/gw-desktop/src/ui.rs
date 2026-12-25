@@ -2604,9 +2604,10 @@ impl eframe::App for NativeApp {
                     .show(ui, |ui| {
                         // v0.2.361：视图切换交叉淡入（160ms，ease-out）—— 仅对正文区域做透明度过渡，不影响侧栏/顶栏
                         // v0.2.495：视图切换只做 140ms 透明度过渡，不再叠加位移（避免布局跳动）。
-                        let fade_t = (self.view_fade.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+                        let fade_t = (self.view_fade.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
                         if fade_t < 1.0 {
-                            let e = 1.0 - (1.0 - fade_t) * (1.0 - fade_t);
+                            let inv = 1.0 - fade_t;
+                            let e = 1.0 - inv * inv * inv;
                             ui.multiply_opacity(e);
                             ui.ctx().request_repaint();
                         }
@@ -2879,33 +2880,63 @@ fn btn_shell<R>(
     .inner
 }
 
-/// 主操作按钮（强调色实底 + 悬停加深）
+/// 主操作按钮（强调色实底 + 悬停发光 + 顶部高光 + 按下加深）
 fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    // v0.2.488：扁平主按钮 —— 去掉投影槽位与顶部高光，仅保留悬停加深 / 按下更深的层次。
     let fg = pt::primary_fg(col);
     let base = col.accent;
-    let hov = pt::mix(col.accent, col.ink, if col.dark { 0.10 } else { 0.12 });
+    let hov = pt::mix(col.accent, Color32::WHITE, if col.dark { 0.14 } else { 0.08 });
     let act = pt::mix(col.accent, col.ink, if col.dark { 0.20 } else { 0.22 });
-    btn_shell(ui, egui::vec2(13.0, 6.5), 9, [(base, Stroke::NONE), (hov, Stroke::NONE), (act, Stroke::NONE)], |ui| {
-        ui.add(
-            egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
-                .corner_radius(CornerRadius::same(9)),
-        )
-    })
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(
+        ui,
+        egui::vec2(13.0, 6.5),
+        9,
+        [
+            (base, Stroke::new(1.0, pt::a(Color32::WHITE, if col.dark { 0.18 } else { 0.24 }))),
+            (hov, Stroke::new(1.0, pt::a(Color32::WHITE, if col.dark { 0.30 } else { 0.38 }))),
+            (act, Stroke::new(1.0, pt::a(col.accent, 0.70))),
+        ],
+        |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
+                    .corner_radius(CornerRadius::same(9)),
+            )
+        },
+    );
+    let r = resp.rect;
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    let pressed = resp.is_pointer_button_down_on();
+    if !pressed {
+        let g = egui::Shadow {
+            offset: [0, 2],
+            blur: (10.0 + 4.0 * hv).round() as u8,
+            spread: 0,
+            color: pt::a(col.accent, (if col.dark { 0.34 } else { 0.24 }) + 0.14 * hv),
+        };
+        let s = egui::Shadow {
+            offset: [0, 2],
+            blur: 5,
+            spread: 0,
+            color: pt::a(Color32::from_rgb(15, 23, 42), if col.dark { 0.42 } else { 0.16 }),
+        };
+        ui.painter().set(slot, egui::Shape::Vec(vec![egui::Shape::Rect(g.as_shape(r, 9)), egui::Shape::Rect(s.as_shape(r, 9))]));
+    }
+    pt::top_hl(ui.painter(), r, 9, false, if pressed { 0.25 } else { 0.55 + 0.25 * hv });
+    resp
 }
 
-/// 次级操作按钮（强调色浅底 + 悬停加浓）
+/// 次级操作按钮（强调色浅底 + 细描边 + 悬停柔光）
 fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    // v0.2.488：扁平次级按钮 —— 强调色浅底 + 细描边，去掉投影与顶部高光。
     let a = col.accent;
-    btn_shell(
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(
         ui,
         egui::vec2(12.0, 6.0),
         9,
         [
-            (col.accent_soft(if col.dark { 28 } else { 20 }), Stroke::new(1.0, col.accent_soft(if col.dark { 70 } else { 64 }))),
-            (col.accent_soft(if col.dark { 48 } else { 34 }), Stroke::new(1.0, pt::a(a, 0.45))),
-            (col.accent_soft(if col.dark { 68 } else { 50 }), Stroke::new(1.0, pt::a(a, 0.60))),
+            (col.accent_soft(if col.dark { 30 } else { 20 }), Stroke::new(1.0, col.accent_soft(if col.dark { 82 } else { 70 }))),
+            (col.accent_soft(if col.dark { 52 } else { 36 }), Stroke::new(1.0, pt::a(a, 0.55))),
+            (col.accent_soft(if col.dark { 72 } else { 52 }), Stroke::new(1.0, pt::a(a, 0.72))),
         ],
         |ui| {
             ui.add(
@@ -2913,21 +2944,33 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
                     .corner_radius(CornerRadius::same(9)),
             )
         },
-    )
+    );
+    let r = resp.rect;
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    if hv > 0.01 {
+        let g = egui::Shadow {
+            offset: [0, 1],
+            blur: 8,
+            spread: 0,
+            color: pt::a(a, (if col.dark { 0.24 } else { 0.16 }) * hv),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(r, 9)));
+    }
+    pt::top_hl(ui.painter(), r, 9, col.dark, 0.75);
+    resp
 }
 
-/// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距 + 悬停反馈）
+/// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距 + 悬停柔光）
 fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    // v0.2.488：扁平小号次级按钮 —— 去掉投影槽位，悬停仅平滑加深浅强调底。
     let a = col.accent;
-    btn_shell(
+    let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
         8,
         [
-            (col.accent_soft(if col.dark { 26 } else { 18 }), Stroke::new(1.0, col.accent_soft(if col.dark { 66 } else { 58 }))),
-            (col.accent_soft(if col.dark { 46 } else { 32 }), Stroke::new(1.0, pt::a(a, 0.45))),
-            (col.accent_soft(if col.dark { 64 } else { 48 }), Stroke::new(1.0, pt::a(a, 0.62))),
+            (col.accent_soft(if col.dark { 28 } else { 18 }), Stroke::new(1.0, col.accent_soft(if col.dark { 76 } else { 64 }))),
+            (col.accent_soft(if col.dark { 50 } else { 34 }), Stroke::new(1.0, pt::a(a, 0.52))),
+            (col.accent_soft(if col.dark { 68 } else { 50 }), Stroke::new(1.0, pt::a(a, 0.68))),
         ],
         |ui| {
             ui.add(
@@ -2935,7 +2978,9 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
                     .corner_radius(CornerRadius::same(8)),
             )
         },
-    )
+    );
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65);
+    resp
 }
 
 /// 小号次级按钮（带禁用态：禁用时中性底 + 淡字，且不可点击）
@@ -3006,15 +3051,14 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
 
 /// 中性小按钮（取消 / 关闭选项 / 次要动作）
 fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    // v0.2.488：扁平中性按钮 —— 去掉投影与高光线。
-    btn_shell(
+    let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
         8,
         [
-            (pt::mix(col.surface, col.ink, if col.dark { 0.04 } else { 0.03 }), Stroke::new(1.0, col.border)),
-            (pt::mix(col.surface, col.ink, if col.dark { 0.08 } else { 0.055 }), Stroke::new(1.0, pt::a(col.accent, 0.40))),
-            (pt::mix(col.surface, col.ink, if col.dark { 0.13 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.55))),
+            (pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.03 }), Stroke::new(1.0, col.border)),
+            (pt::mix(col.surface, col.accent, if col.dark { 0.12 } else { 0.07 }), Stroke::new(1.0, pt::a(col.accent, 0.46))),
+            (pt::mix(col.surface, col.accent, if col.dark { 0.18 } else { 0.12 }), Stroke::new(1.0, pt::a(col.accent, 0.62))),
         ],
         |ui| {
             ui.add(
@@ -3022,21 +3066,22 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
                     .corner_radius(CornerRadius::same(8)),
             )
         },
-    )
+    );
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65);
+    resp
 }
 
 /// 危险操作小按钮（删除 / 卸载 / 断开 / 清空）
 fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    // v0.2.488：扁平危险按钮 —— 危险色淡底 + 细描边，去掉投影与高光线。
     let bad = col.bad();
-    btn_shell(
+    let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
         8,
         [
-            (pt::a(bad, if col.dark { 0.10 } else { 0.07 }), Stroke::new(1.0, pt::a(bad, 0.30))),
-            (pt::a(bad, if col.dark { 0.17 } else { 0.12 }), Stroke::new(1.0, pt::a(bad, 0.50))),
-            (pt::a(bad, if col.dark { 0.25 } else { 0.18 }), Stroke::new(1.0, pt::a(bad, 0.66))),
+            (pt::a(bad, if col.dark { 0.12 } else { 0.08 }), Stroke::new(1.0, pt::a(bad, 0.34))),
+            (pt::a(bad, if col.dark { 0.20 } else { 0.14 }), Stroke::new(1.0, pt::a(bad, 0.56))),
+            (pt::a(bad, if col.dark { 0.28 } else { 0.22 }), Stroke::new(1.0, pt::a(bad, 0.72))),
         ],
         |ui| {
             ui.add(
@@ -3044,7 +3089,9 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
                     .corner_radius(CornerRadius::same(8)),
             )
         },
-    )
+    );
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.60);
+    resp
 }
 
 /// 筛选胶囊（单选切换）
@@ -3060,29 +3107,31 @@ fn plugin_kind_meta(kind: &str) -> (Icon, Tone, &'static str) {
     }
 }
 
-/// 插件卡片左侧 28×28 类型徽章（语义色淡底 + 同色细边 + 图标）。
+/// 插件卡片左侧 28×28 类型徽章（语义色淡底 + 同色细边 + 柔和投影 + 顶部高光 + 图标）。
 fn plugin_badge(ui: &mut Ui, col: &Colors, kind: &str) -> (Color32, &'static str) {
     let (kic, ktone, klabel) = plugin_kind_meta(kind);
     let tone = if col.dark { ktone.c500() } else { ktone.c600() };
     let (br, bresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
     bresp.on_hover_text(format!("插件类型：{}", klabel));
     let p = ui.painter();
-    // v0.2.488：徽章扁平化 —— 语义色淡底 + 细边 + 图标（去掉投影与高光线）。
-    p.rect_filled(br, CornerRadius::same(8), pt::a(ktone.c500(), if col.dark { 0.16 } else { 0.10 }));
+    pt::glow(p, br, 8, ktone.c500(), if col.dark { 0.26 } else { 0.16 }, 7);
+    pt::shadow(p, br, 8, [0, 1], 3, pt::a(ktone.c500(), if col.dark { 0.30 } else { 0.18 }));
+    p.rect_filled(br, CornerRadius::same(8), pt::a(ktone.c500(), if col.dark { 0.18 } else { 0.11 }));
     p.rect_stroke(
         br,
         CornerRadius::same(8),
-        Stroke::new(1.0, pt::a(ktone.c500(), if col.dark { 0.34 } else { 0.24 })),
+        Stroke::new(1.0, pt::a(ktone.c500(), if col.dark { 0.42 } else { 0.30 })),
         StrokeKind::Inside,
     );
+    pt::top_hl(p, br, 8, col.dark, 0.85);
     pt::icon(p, Rect::from_center_size(br.center(), Vec2::splat(15.0)), kic, tone, 1.55);
     (tone, klabel)
 }
 
 fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
-    // v0.2.488：筛选芯片扁平化 —— 去掉投影槽位 / 高光线 / 外细环，选中态改用半透明强调底 + 强调描边。
+    let slot = ui.painter().add(egui::Shape::Noop);
     let (fill, stroke, fg) = if selected {
-        (col.accent_soft(if col.dark { 40 } else { 26 }), Stroke::new(1.0, pt::a(col.accent, 0.75)), col.accent)
+        (col.accent_soft(if col.dark { 46 } else { 28 }), Stroke::new(1.0, pt::a(col.accent, 0.78)), col.accent)
     } else {
         (
             pt::mix(col.surface, col.ink, if col.dark { 0.04 } else { 0.028 }),
@@ -3091,13 +3140,13 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
         )
     };
     let hov_fill = if selected {
-        col.accent_soft(if col.dark { 56 } else { 38 })
+        col.accent_soft(if col.dark { 62 } else { 42 })
     } else {
         col.hover()
     };
-    let hov_stroke = Stroke::new(1.0, pt::a(col.accent, if selected { 0.85 } else { 0.40 }));
+    let hov_stroke = Stroke::new(1.0, pt::a(col.accent, if selected { 0.88 } else { 0.45 }));
     let act_fill = if selected {
-        col.accent_soft(if col.dark { 76 } else { 54 })
+        col.accent_soft(if col.dark { 80 } else { 58 })
     } else {
         pt::mix(col.surface, col.ink, if col.dark { 0.11 } else { 0.075 })
     };
@@ -3114,6 +3163,16 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
             ui.add(egui::Button::new(rt).corner_radius(CornerRadius::same(14)))
         },
     );
+    if selected {
+        let g = egui::Shadow {
+            offset: [0, 1],
+            blur: 8,
+            spread: 0,
+            color: pt::a(col.accent, if col.dark { 0.28 } else { 0.18 }),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, 0.85);
+    }
     resp.on_hover_text(if selected {
         format!("当前已选中：{}", text)
     } else {
@@ -3407,7 +3466,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         p.rect_filled(br, CornerRadius::same(8), bg);
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
         if enable {
-            p.hline(egui::Rangef::new(br.min.x + 7.0, br.max.x - 7.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if hov { if dark { 30 } else { 104 } } else if dark { 16 } else { 62 })));
+            pt::top_hl(&p, br, 8, dark, if hov { 1.0 } else { 0.75 });
         }
         p.text(br.center(), Align2::CENTER_CENTER, label, if hov && enable { pt::bold_font(11.8) } else { pt::ui_font(11.8) }, if !enable { pt::a(col.muted, 0.55) } else if hov { col.accent } else { col.ink });
         if hov && !tip.is_empty() {
@@ -3432,7 +3491,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
     p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 }));
     p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })), StrokeKind::Inside);
-    p.hline(egui::Rangef::new(cr.min.x + 7.0, cr.max.x - 7.0), cr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 24 } else { 92 })));
+    pt::top_hl(&p, cr, 8, dark, 0.95);
     p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
     p.text(Pos2::new(cr.min.x + 14.0, cy), Align2::LEFT_CENTER, &format!("{}", page), pt::bold_font(12.5), col.accent);
     let pg_s = format!("{}", page);
@@ -3509,14 +3568,16 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     ui.ctx().request_repaint();
                 } else {
                     // v0.2.460：圆形图标徽章改为三层光环（外晕 + 淡染底盘 + 细环），图标线条略加粗。
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
                     let ic_c = ir.center();
                     let ip = ui.painter();
-                    ip.circle_filled(ic_c, 20.0, pt::a(col.accent, if col.dark { 0.06 } else { 0.04 }));
-                    ip.circle_filled(ic_c, 15.0, pt::a(col.accent, if col.dark { 0.13 } else { 0.085 }));
-                    ip.circle_stroke(ic_c, 15.0, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.34 } else { 0.24 })));
-                    ip.circle_stroke(ic_c + Vec2::new(-3.0, -3.0), 6.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 70 })));
-                    pt::icon(ip, Rect::from_center_size(ic_c, Vec2::splat(15.0)), empty_icon(text), col.accent, 1.55);
+                    let tr = Rect::from_center_size(ic_c, Vec2::splat(36.0));
+                    pt::glow(ip, tr, 18, col.accent, if col.dark { 0.28 } else { 0.16 }, 12);
+                    ip.circle_filled(ic_c, 21.0, pt::a(col.accent, if col.dark { 0.08 } else { 0.05 }));
+                    ip.circle_filled(ic_c, 15.5, pt::a(col.accent, if col.dark { 0.16 } else { 0.10 }));
+                    ip.circle_stroke(ic_c, 15.5, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.42 } else { 0.28 })));
+                    ip.circle_stroke(ic_c + Vec2::new(-3.0, -3.0), 6.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 22 } else { 85 })));
+                    pt::icon(ip, Rect::from_center_size(ic_c, Vec2::splat(16.0)), empty_icon(text), col.accent, 1.6);
                     ui.add_space(6.0);
                     ui.label(RichText::new(text).size(12.8).strong().color(pt::mix(col.ink, col.muted, 0.35))).on_hover_text(format!("空列表提示：{}", text));
                 }
@@ -3534,14 +3595,11 @@ fn loading_pill(ui: &mut Ui, col: &Colors) {
     lresp.on_hover_text("正在从网关加载数据：完成后自动替换为实际计数与列表");
     let p = ui.painter();
     // v0.2.442：加载胶囊重做 —— 淡染底 + 顶部高光 + 光晕呼吸点。
+    pt::glow(p, rect, 14, col.accent, if dark { 0.20 } else { 0.12 }, 10);
     pt::shadow(p, rect, 14, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
-    p.rect_filled(rect, CornerRadius::same(14), pt::mix(col.surface, col.accent, if dark { 0.09 } else { 0.05 }));
-    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.26 } else { 0.18 })), StrokeKind::Inside);
-    p.hline(
-        egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
-        rect.min.y + 1.0,
-        Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 70 })),
-    );
+    p.rect_filled(rect, CornerRadius::same(14), pt::mix(col.surface, col.accent, if dark { 0.11 } else { 0.06 }));
+    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.32 } else { 0.22 })), StrokeKind::Inside);
+    pt::top_hl(p, rect, 14, dark, 0.9);
     let cy = rect.center().y;
     for i in 0..3 {
         let phase = t * 3.2 - i as f32 * 0.55;
@@ -3580,6 +3638,9 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     } else {
         col.surface
     };
+    if focused {
+        pt::glow(&p, rect, 10, col.accent, if dark { 0.30 } else { 0.18 }, 12);
+    }
     pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
     let bd = if focused {
         pt::a(col.accent, 0.78)
@@ -3668,6 +3729,9 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     } else {
         col.surface
     };
+    if focused {
+        pt::glow(&p, rect, 9, col.accent, if dark { 0.28 } else { 0.16 }, 11);
+    }
     pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
     let bd = if focused {
         pt::a(col.accent, 0.78)

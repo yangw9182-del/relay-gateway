@@ -45,7 +45,45 @@ pub(super) fn head(
         // v0.2.470：模式轨道统一为加深淡染凹槽（下投影 + 混合描边 + 内凹顶线 + 底部白高光），与总览 seg / 流量模式轨一致。
         let track = Rect::from_min_size(Pos2::new(r.max.x - 2.0 - total, r.min.y), Vec2::new(total, 30.0));
         let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+        // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（光晕 / 投影 / 顶部高光），与流量卡 / 健康卡 / 页头预设分段统一。
+        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
+        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
+        pt::shadow(p, track, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
         pt::boxed(p, track, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })));
+        let act_idx = items.iter().position(|(m, _, _)| mode == *m).unwrap_or(0);
+        let mut th_x = track.min.x + inset;
+        for (k, (_, _, w)) in items.iter().enumerate() {
+            if k < act_idx {
+                th_x += *w + gap;
+            }
+        }
+        let th_w = items[act_idx].2;
+        let tx_id = egui::Id::new(("ovm_head_x", key));
+        let tw_id = egui::Id::new(("ovm_head_w", key));
+        let mut cur_tx = ui.ctx().data(|d| d.get_temp::<f32>(tx_id)).unwrap_or(th_x);
+        let mut cur_tw = ui.ctx().data(|d| d.get_temp::<f32>(tw_id)).unwrap_or(th_w);
+        if (th_x - cur_tx).abs() > 0.3 || (th_w - cur_tw).abs() > 0.3 {
+            cur_tx += (th_x - cur_tx) * 0.28;
+            cur_tw += (th_w - cur_tw) * 0.28;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(tx_id, cur_tx);
+                d.insert_temp(tw_id, cur_tw);
+            });
+            ui.ctx().request_repaint();
+        } else if (cur_tx - th_x).abs() > 0.001 || (cur_tw - th_w).abs() > 0.001 {
+            cur_tx = th_x;
+            cur_tw = th_w;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(tx_id, cur_tx);
+                d.insert_temp(tw_id, cur_tw);
+            });
+        }
+        let thumb_r = Rect::from_min_size(Pos2::new(cur_tx, track.min.y + inset), Vec2::new(cur_tw, track.height() - inset * 2.0));
+        let thumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
+        pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.26 } else { 0.16 }, 8);
+        pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.14 }));
+        pt::boxed(p, thumb_r, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), if dark { 0.92 } else { 0.88 })));
+        pt::top_hl(p, thumb_r, pt::R_SMALL, dark, 0.9);
         let mut ix = track.min.x + inset;
         for (m, label, w) in items.iter() {
             let active = mode == *m;
@@ -56,13 +94,11 @@ pub(super) fn head(
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if active {
-                let thumb = if dark { pt::mix(col.surface, col.ink, 0.12) } else { col.surface };
-                pt::boxed(p, ir, 6, thumb, Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })));
-            } else if resp.hovered() {
-                pt::boxed(p, ir, 6, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
+            let hov = resp.hovered();
+            if !active && hov {
+                pt::boxed(p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
             }
-            let fg = if active || resp.hovered() { col.ink } else { col.muted };
+            let fg = if active { col.accent } else if hov { col.ink } else { col.muted };
             let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
             p.text(ir.center(), Align2::CENTER_CENTER, label, ff, fg);
             if resp.clicked() {
@@ -125,7 +161,11 @@ fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row
                 if y + 10.0 > body.max.y {
                     break;
                 }
-                p.circle_filled(Pos2::new(c.x + rad + 18.0, y), 3.0, r.color);
+                // v0.2.498 图例信标：柔光晕 + 白芯点
+                let dc = Pos2::new(c.x + rad + 18.0, y);
+                p.circle_filled(dc, 6.0, pt::a(r.color, if col.dark { 0.18 } else { 0.13 }));
+                p.circle_filled(dc, 3.0, r.color);
+                p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.9, pt::a(Color32::WHITE, 0.55));
                 let label = fit_text(p, &r.label, (body.max.x - (c.x + rad + 26.0)).max(10.0), &f);
                 p.text(Pos2::new(c.x + rad + 26.0, y), Align2::LEFT_CENTER, label, f.clone(), col.muted);
                 y += 17.0;

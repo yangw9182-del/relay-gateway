@@ -186,11 +186,11 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             let frame_rect = Rect::from_min_size(pos, Vec2::new(width, frame_h));
             let p = ui.painter().clone();
             // v0.2.431：命令面板重做 —— 远/近双层投影，强调色混入描边与顶部高光，圆角 18。
-            pt::shadow(&p, frame_rect, 18, [0, 18], 48, Color32::from_rgba_unmultiplied(2, 6, 23, (70.0 * fade) as u8));
-            pt::shadow(&p, frame_rect, 18, [0, 3], 10, Color32::from_rgba_unmultiplied(15, 23, 42, ((if col.dark { 90.0 } else { 34.0 }) * fade) as u8));
+            pt::shadow(&p, frame_rect, 18, [0, 20], 54, Color32::from_rgba_unmultiplied(2, 6, 23, (88.0 * fade) as u8));
+            pt::shadow(&p, frame_rect, 18, [0, 3], 12, Color32::from_rgba_unmultiplied(15, 23, 42, ((if col.dark { 105.0 } else { 40.0 }) * fade) as u8));
             p.rect_filled(frame_rect, CornerRadius::same(18), col.surface);
-            p.rect(frame_rect, CornerRadius::same(18), Color32::TRANSPARENT, Stroke::new(1.0, pt::mix(col.border, col.accent, if col.dark { 0.24 } else { 0.16 })), StrokeKind::Inside);
-            p.hline(egui::Rangef::new(frame_rect.min.x + 18.0, frame_rect.max.x - 18.0), frame_rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 22 } else { 90 })));
+            p.rect(frame_rect, CornerRadius::same(18), Color32::TRANSPARENT, Stroke::new(1.0, pt::mix(col.border, col.accent, if col.dark { 0.30 } else { 0.20 })), StrokeKind::Inside);
+            pt::top_hl(&p, frame_rect, 18, col.dark, 1.1);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(frame_rect.shrink2(Vec2::new(14.0, 12.0))));
             let cw = width - 28.0;
             // 输入框

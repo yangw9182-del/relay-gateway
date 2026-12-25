@@ -254,6 +254,48 @@ pub const THEMES: &[Palette] = &[
         border: [218, 216, 206],
         accent: [188, 82, 21],
     },
+    // 16) 曜石流光（深色）：Linear / Raycast 高端流光美学，冷曜石底 + 电光天蓝
+    Palette {
+        id: "luminous",
+        label: "曜石流光",
+        dark: true,
+        canvas: [9, 11, 16],
+        sidebar: [12, 15, 22],
+        surface: [17, 21, 30],
+        elevated: [24, 30, 43],
+        ink: [240, 244, 250],
+        muted: [148, 160, 184],
+        border: [38, 48, 68],
+        accent: [56, 189, 248],
+    },
+    // 17) 极光琉璃（深色）：午夜靛蓝底 + 柔紫靛强调
+    Palette {
+        id: "aurora",
+        label: "极光琉璃",
+        dark: true,
+        canvas: [7, 9, 20],
+        sidebar: [10, 13, 28],
+        surface: [15, 20, 38],
+        elevated: [22, 30, 56],
+        ink: [238, 242, 255],
+        muted: [150, 160, 198],
+        border: [32, 43, 74],
+        accent: [129, 140, 248],
+    },
+    // 18) 晨曦琉璃（浅色）：高定瓷白底 + 蓝宝石强调
+    Palette {
+        id: "pearl",
+        label: "晨曦琉璃",
+        dark: false,
+        canvas: [242, 245, 250],
+        sidebar: [250, 252, 255],
+        surface: [255, 255, 255],
+        elevated: [245, 248, 252],
+        ink: [15, 23, 42],
+        muted: [94, 108, 132],
+        border: [218, 226, 238],
+        accent: [2, 132, 199],
+    },
 ];
 
 pub fn theme_index(id: &str) -> usize {

@@ -304,6 +304,39 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         seg.max.y - 0.5,
         Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.70 })),
     );
+    // Sliding animated active thumb behind preset labels
+    let active_idx = presets.iter().position(|(pid, _, _)| app.dash.preset == *pid).unwrap_or(0);
+    let mut target_sx = seg.min.x + 3.0;
+    for k in 0..active_idx {
+        target_sx += item_w[k];
+    }
+    let target_sw = item_w[active_idx];
+    let sx_id = egui::Id::new("rg_ov_seg_x");
+    let sw_id = egui::Id::new("rg_ov_seg_w");
+    let mut cur_sx = ui.ctx().data(|d| d.get_temp::<f32>(sx_id)).unwrap_or(target_sx);
+    let mut cur_sw = ui.ctx().data(|d| d.get_temp::<f32>(sw_id)).unwrap_or(target_sw);
+    if (target_sx - cur_sx).abs() > 0.3 || (target_sw - cur_sw).abs() > 0.3 {
+        cur_sx += (target_sx - cur_sx) * 0.28;
+        cur_sw += (target_sw - cur_sw) * 0.28;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(sx_id, cur_sx);
+            d.insert_temp(sw_id, cur_sw);
+        });
+        ui.ctx().request_repaint();
+    } else if (cur_sx - target_sx).abs() > 0.001 || (cur_sw - target_sw).abs() > 0.001 {
+        cur_sx = target_sx;
+        cur_sw = target_sw;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(sx_id, cur_sx);
+            d.insert_temp(sw_id, cur_sw);
+        });
+    }
+    let thumb_r = Rect::from_min_size(Pos2::new(cur_sx, seg.min.y + 3.0), Vec2::new(cur_sw, seg_h - 6.0));
+    let thumb_fill = if dark { pt::mix(col.elevated, col.accent, 0.14) } else { col.surface };
+    pt::glow(&p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
+    pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.15 }));
+    pt::boxed(&p, thumb_r, pt::R_SMALL, thumb_fill, Stroke::new(1.0, pt::a(pt::mix(input_border, col.accent, 0.58), if dark { 0.92 } else { 0.88 })));
+    pt::top_hl(&p, thumb_r, pt::R_SMALL, dark, 0.95);
     let mut sx = seg.min.x + 3.0;
     for (i, (pid, id, label)) in presets.iter().enumerate() {
         let active = app.dash.preset == *pid;
@@ -320,14 +353,7 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if active {
-            // v0.2.497：选中滑块恢复投影 + 强调色柔光 + 顶部高光。
-            let thumb = if dark { pt::mix(col.elevated, col.accent, 0.10) } else { col.surface };
-            pt::glow(&p, ir, pt::R_SMALL, col.accent, if dark { 0.26 } else { 0.18 }, 8);
-            pt::shadow(&p, ir, pt::R_SMALL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.14 }));
-            pt::boxed(&p, ir, pt::R_SMALL, thumb, Stroke::new(1.0, pt::a(pt::mix(input_border, col.accent, 0.55), if dark { 0.92 } else { 0.86 })));
-            pt::top_hl(&p, ir, pt::R_SMALL, dark, 0.9);
-        } else if hov {
+        if !active && hov {
             pt::boxed(&p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.07 } else { 0.05 }), Stroke::NONE);
         }
         let fg = if active { col.accent } else if hov { col.ink } else { muted };
@@ -526,8 +552,12 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         // —— 悬停检测（浮层打开时不让底下卡片跟着动）
         let hovered = !panels_open && ui.rect_contains_pointer(card);
         let lift_fx = inst0.fx_on(&motion, "hoverLift") || inst0.fx_on(&motion, "easing");
-        let lift_e = if hovered && lift_fx { ctx.animate_bool_with_time(egui::Id::new(("ovhov", key.as_str())), true, 0.12) } else { 0.0 };
-        let dy = appear_dy - 1.5 * lift_e;
+        let lift_e = if lift_fx {
+            ctx.animate_bool_with_time(egui::Id::new(("ovhov", key.as_str())), hovered, 0.15)
+        } else {
+            0.0
+        };
+        let dy = appear_dy - 2.0 * lift_e;
         let dx = appear_dx;
         let rect = card.translate(Vec2::new(dx, dy));
         let opacity = a.clamp(0.0, 1.0);
@@ -538,25 +568,36 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             p.multiply_opacity(opacity);
             let r = rect;
             let glass = motion.glass;
-            let hover_edge = hovered && motion.enabled && !motion.reduce_motion;
-            // v0.2.495：统一卡片语言 —— 所有模块（含控制总览）同一中性卡面 + 发丝描边 + 单层发丝落影，悬停仅抬升 1.5px。
+            let hover_edge = motion.enabled && !motion.reduce_motion && lift_e > 0.002;
+            let is_hero_card = tpl.id == "hero";
             let cr = pt::R_CARD;
             pt::card_elev(&p, r, dark, if lift_fx { lift_e } else { 0.0 });
-            // v0.2.497：悬停时叠加强调色外发光（随抬升动画渐入）。
             if hover_edge {
-                pt::glow(&p, r, cr, col.accent, (if dark { 0.30 } else { 0.22 }) * lift_e.max(0.0), 14);
+                pt::glow(&p, r, cr, col.accent, (if dark { 0.34 } else { 0.24 }) * lift_e, 16);
+            } else if is_hero_card {
+                pt::glow(&p, r, cr, col.accent, if dark { 0.18 } else { 0.10 }, 18);
             }
-            let bd = if hovered && hover_edge { pt::a(col.accent, if dark { 0.6 } else { 0.5 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.9 }) };
-            let fill = if glass {
-                let base = if dark { col.elevated } else { col.surface };
-                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 205 } else { 215 })
+            let bd = if hover_edge {
+                pt::mix(col.border, col.accent, (if dark { 0.62 } else { 0.50 }) * lift_e)
+            } else if is_hero_card {
+                pt::mix(col.border, col.accent, if dark { 0.28 } else { 0.18 })
             } else {
-                pt::card_bg(col)
+                pt::a(col.border, if dark { 0.95 } else { 0.9 })
             };
-            p.rect_filled(r, CornerRadius::same(cr), fill);
-            p.rect(r, CornerRadius::same(cr), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
-            // v0.2.497：卡面顶部高光线 —— 让中性卡面重新有"受光"的立体感。
-            pt::top_hl(&p, r, cr, dark, 0.95);
+            if is_hero_card && !glass {
+                pt::paint_tex(&p, &app.grads.hero, r, cr, Stroke::new(1.0, bd));
+            } else {
+                let fill = if glass {
+                    let base = if dark { col.elevated } else { col.surface };
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 205 } else { 215 })
+                } else {
+                    pt::card_bg(col)
+                };
+                p.rect_filled(r, CornerRadius::same(cr), fill);
+                p.rect(r, CornerRadius::same(cr), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+            }
+            // Studio glass tapered top specular highlight
+            pt::top_hl(&p, r, cr, dark, if is_hero_card { 1.15 } else { 0.95 });
             if glass {
                 // 顶部玻璃高光
                 let sheen = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + (r.height() * 0.38).min(64.0)));

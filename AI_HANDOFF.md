@@ -65609,6 +65609,49 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen145.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.497 光影版）：顶栏左侧蓝色渐变发光 Logo + 带投影与三层绿色在线光点的接口胶囊，右侧搜索框带落影与顶部内阴影、主题芯片带投影高光；画布三团柔光（左上强调蓝 / 右上淡紫 / 右下收束），侧栏选中「运行概览」为强调色渐变胶囊 + 外发光 + 顶部高光，指示条带柔光，底部遥测卡带两层投影 + 顶部蓝色柔光 + 三层绿点，左下「雅白云母 / 配置目录」按钮带投影与高光；页头「全部模块 / 极简视图 / 成本视图 / 运维视图」分段为浅凹槽 + 选中滑块投影柔光，「动效」胶囊起光晕，刷新 / 锁定按钮带投影高光；控制总览卡为双层投影 + 顶部高光线，状态胶囊带三层光晕圆点与柔光，接入地址 / 入口密钥芯片带微投影，「签到中心」主按钮为蓝色竖向渐变 + 外发光 + 顶部高光，次按钮带投影与语义色图标徽章；核心指标 5 块瓦片恢复绿 / 蓝 / 紫 / 绿 / 琥珀语义色渐变底纹 + 双层投影 + 顶部高光 + 彩色图标徽章；健康度环形 56% 与活跃代理地区 Top 5 细条保留。
 - 本版内容（§4.600.2）：桌面端恢复光影层次：`paint.rs` 新增 `glow` 强调色外发光与 `top_hl` 顶部高光，`card_elev` 升级为双层投影，`Grads` 新增顶栏底纹 `topbar` 与主按钮渐变 `cta`，重做 hero / tone / region / logo / active / tele / band / kpi_band / kpi_pill / pct_pill / canvas 渐变贴图；`ui.rs` 顶栏与侧栏恢复底纹、落影、光晕、三层绿色光点与渐变选中态，`card()` / `kpi()` / `pill_core` 恢复双层投影与高光；`ov.rs` 页头控件与总览卡片恢复投影、外发光与顶部高光；`ovmods.rs` 状态胶囊、控制总览按钮（签到中心主按钮竖向渐变 + 强调色光晕）、接入地址芯片、核心指标瓦片与进度条全部恢复语义色渐变与光影。所有视图 / 控件 Id / 交互保持不变。
 
+## 4.601 v0.2.498：Luminous Glassmorphism 流光玻璃 —— 三套高定主题 / 图表流光 / 滑块分段 / 玻璃浮层（视觉精修第二十四批）
+
+### 4.601.1 背景
+
+- 接续 v0.2.497（恢复光影层次）。用户要求继续优化前端观感，并指定先读 `docs/frontend_ui_handoff_v0.2.497.md` 交接文档、按其中硬约束执行。
+- 本版在前两轮「流光玻璃」基础上补齐未精修部分：新增 3 套高定主题（共 19 套，原 16 套 ID 与配色不变）、图表原语全面流光化、分段控件统一滑动强调色滑块、玻璃浮层与通用按钮去扁平化；全部保持既有 `egui::Id`、tooltip 文案、布局尺寸、动效开关与低空闲 CPU（仅过渡期间 `request_repaint`，其余全部为静态烘焙贴图）。
+
+### 4.601.2 改动
+
+- **`crates/gw-desktop/src/theme.rs`**：`THEMES` 由 16 套扩为 19 套，新增 `luminous`（曜石流光，深色）、`aurora`（极光琉璃，深色）、`pearl`（晨曦琉璃，浅色），原 16 套 `id` / 配色 / 顺序未动；`theme_index` 兼容。
+- **`crates/gw-desktop/src/paint.rs`**：
+  - `top_hl` 由整条直线改为 **Mesh 两端渐隐的玻璃受光线**（中部最亮、两端按圆角内缩渐隐至 8%）。
+  - 新增 `grad_rect_v(p, rect, top, bot)` / `grad_rect_h(p, rect, left, right)` 硬件加速的竖向 / 横向渐变矩形（4 顶点 Mesh），供图表与控件做无贴图渐变。
+  - 增强 `hero`（顶部主光 + 紫罗兰副光 + 玻璃顶棚高光）、`tone[5]`（语义色径向渐变 + 顶部玻璃高光）、`canvas`（三团背景环境光）烘焙贴图；图标光学系数微调。
+- **`crates/gw-desktop/src/ui/ovcharts.rs`（图表原语）**：
+  - `hbar` 横向渐变填充 + 末端信标光点；`vbar` 竖向渐变柱体 + 顶部柔光帽；
+  - `donut` 弧段外光环；`line_chart` / `line_chart2` 改为**双遍流光折线**（底层宽柔光 + 上层亮线） + 三层发光端点 + 带投影的悬浮读数浮层；
+  - `empty_state` 空态与 `badge` 徽章更新为玻璃质感。
+- **`crates/gw-desktop/src/ui/ov.rs`（运行概览卡片外壳与页头）**：
+  - 主视觉卡（hero）正式贴用 `grads.hero` 渐变底纹；修复卡片悬停 `animate_bool_with_time` 进出双向平滑过渡；
+  - 页头预设分段控件加**滑动强调色滑块**（过渡 Id `rg_ov_seg_x` / `rg_ov_seg_w`），轨道改为浅凹槽。
+- **`crates/gw-desktop/src/ui/ovmods.rs`（总览积木内容）**：
+  - 核心指标瓦片悬停双向平滑过渡，图标容器叠用 `grads.kpi_pill`，悬停中段叠 `grads.kpi_band` 受光渐变；
+  - 时间窗口 `seg()` 与 `traffic()` 视图模式切换器加滑动滑块（Id `ovseg_sl`、`ovm_tmode_x` / `ovm_tmode_w`）；
+  - `traffic` 明细表头启用 `grads.band`；`health` 图例改为三层发光信标点（光晕 + 实心 + 白芯高光）；
+  - `health()` 视图模式切换器（环形 / 条形 / 明细）同样改为滑动强调色滑块（Id `ovm_hmode_x` / `ovm_hmode_w`），轨道加深内阴影与底部高光；
+  - 右上角胶囊 `head_pill` 签名改为接收贴图，使用 `grads.pct_pill` 琥珀柔光底 + 语义描边 + 光晕 / 投影 / 渐隐高光（health 百分比胶囊与 connect「OpenAI 兼容」胶囊共用）。
+- **`crates/gw-desktop/src/ui/ovmods/extra.rs`（其余积木）**：
+  - `head()` 模式切换轨道改为浅凹槽（顶部内阴影 + 底部高光 + 投影），并为所有使用它的积木（tiers / hot / checkin / model_rank / fail_rank / free_quota / cost 等）统一加**滑动强调色滑块**（Id `ovm_head_x` / `ovm_head_w`），保留原每项交互 Id `("ovm", key, "mode", *m)` 与提示文案；
+  - `mode_chart` 环形图图例点改为光晕 + 实心 + 白芯高光信标。
+- **`crates/gw-desktop/src/ui/ovpanels.rs` / `crates/gw-desktop/src/ui/ovcmd.rs`**：`panel_frame` 与命令面板（Ctrl+K）加深投影、强化强调色描边与渐隐高光。
+- **`crates/gw-desktop/src/ui.rs`（通用控件）**：`btn_primary / btn_soft / btn_small / btn_ghost / btn_danger / plugin_badge / chip` 全部去扁平化（投影 / 悬停发光 / 渐隐高光 / 按压态）；`pager / empty_hint / loading_pill` 统一渐隐高光与外发光；`search_box / text_input` 聚焦外发光；`view_fade` 改为 0.18s 三次 ease-out。
+- 未改动任何视图 / 控件 Id / 提示文案 / 交互逻辑 / 配置字段。
+
+### 4.601.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0），`gw-desktop` 106 条警告（其中 `Id::new` 弃用 99 条，较 v0.2.497 的 90 条新增 9 处；其余为既有 `vertical_align` 3 条与 `Tone::ALL` / `provider` / `fmt_uptime` / `toggle` / `ScopedGate` 5 条），`gw-api` 1 条既有警告；无错误、无新增未使用函数 / 字段（`grads.kpi_band` 与 `grads.pct_pill` 本版均已启用）。
+- 未改动 `gw-runtime` / `gw-api` 业务逻辑，未重跑其单测；未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.601.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

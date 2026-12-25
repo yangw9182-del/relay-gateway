@@ -65,13 +65,18 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         }
         let lp = p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(track_x0 - 4.0, rect.max.y)));
         lp.text(Pos2::new(rect.min.x, cy), Align2::LEFT_CENTER, &r.label, f_lab.clone(), col.ink);
-        let track = Rect::from_min_max(Pos2::new(track_x0, cy - 2.0), Pos2::new(track_x1, cy + 2.0));
-        p.rect_filled(track, CornerRadius::same(2), track_c(col));
+        let track = Rect::from_min_max(Pos2::new(track_x0, cy - 2.5), Pos2::new(track_x1, cy + 2.5));
+        p.rect_filled(track, CornerRadius::same(3), track_c(col));
         let frac = (r.value / maxv).clamp(0.0, 1.0) as f32;
-        let w = (frac * track.width()).max(if r.value > 0.0 { 3.0 } else { 0.0 }).min(track.width());
+        let w = (frac * track.width()).max(if r.value > 0.0 { 4.0 } else { 0.0 }).min(track.width());
         if w > 0.0 {
-            let fr = Rect::from_min_size(track.min, Vec2::new(w, 4.0));
-            p.rect_filled(fr, CornerRadius::same(2), r.color);
+            let fr = Rect::from_min_size(track.min, Vec2::new(w, 5.0));
+            let c_start = pt::mix(r.color, col.surface, if col.dark { 0.25 } else { 0.18 });
+            let c_end = pt::mix(r.color, Color32::WHITE, if col.dark { 0.22 } else { 0.05 });
+            pt::glow(p, fr, 3, r.color, if col.dark { 0.34 } else { 0.20 }, 6);
+            pt::grad_rect_h(p, fr, c_start, c_end);
+            p.circle_filled(Pos2::new(fr.max.x - 1.5, cy), 2.6, pt::a(c_end, 0.95));
+            p.circle_filled(Pos2::new(fr.max.x - 1.5, cy), 1.1, pt::a(Color32::WHITE, 0.72));
         }
         p.text(Pos2::new(rect.max.x, cy), Align2::RIGHT_CENTER, &r.text, f_val.clone(), col.muted);
         n += 1;
@@ -115,8 +120,12 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let h = ((base_y - top_y) * frac).max(if r.value > 0.0 { 1.5 } else { 0.0 });
         if h > 0.0 {
             let br = Rect::from_min_max(Pos2::new(cx - bw / 2.0, base_y - h), Pos2::new(cx + bw / 2.0, base_y));
-            let cr = CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 };
-            p.rect_filled(br, cr, r.color);
+            let cr = CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 };
+            let c_top = pt::mix(r.color, Color32::WHITE, if col.dark { 0.18 } else { 0.06 });
+            let c_bot = pt::a(r.color, if col.dark { 0.42 } else { 0.58 });
+            pt::glow(p, br, 2, r.color, if col.dark { 0.28 } else { 0.16 }, 7);
+            pt::grad_rect_v(p, br, c_top, c_bot);
+            p.rect_filled(Rect::from_min_size(br.min, Vec2::new(bw, 2.0f32.min(h))), cr, c_top);
             if !r.text.is_empty() && slot >= 22.0 {
                 p.text(Pos2::new(cx, base_y - h - 7.0), Align2::CENTER_CENTER, &r.text, f_val.clone(), col.muted);
             }
@@ -158,6 +167,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                     let ang = (from + (to - from) * i as f32 / steps as f32).to_radians();
                     pts.push(Pos2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin()));
                 }
+                // Soft ambient glow ring behind the active arc
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 4.0, pt::a(*c, if dark { 0.22 } else { 0.14 }))));
                 p.add(egui::Shape::line(pts, Stroke::new(sw, *c)));
             }
             start += deg;
@@ -257,20 +268,24 @@ pub(super) fn line_chart(p: &Painter, rect: Rect, pts: &[f64], color: Color32, f
     let y_of = |v: f64| -> f32 { plot.max.y - (v / maxv).clamp(0.0, 1.0) as f32 * plot.height() };
     let raw: Vec<Pos2> = pts.iter().enumerate().map(|(i, v)| Pos2::new(x_of(i), y_of(*v))).collect();
     let curve = smooth_line(&raw, plot.min.y, plot.max.y);
-    let top_a = if dark { 0.26 } else { 0.18 };
+    let top_a = if dark { 0.34 } else { 0.22 };
     let has_fill = fill.is_some();
     if has_fill {
         area_gradient(p, &curve, plot.max.y, pt::a(color, top_a));
     }
-    p.add(egui::Shape::line(curve, Stroke::new(2.0, color)));
+    // Dual-pass luminous stroke: soft ambient bloom beneath crisp core curve
+    p.add(egui::Shape::line(curve.clone(), Stroke::new(5.5, pt::a(color, if dark { 0.22 } else { 0.14 }))));
+    p.add(egui::Shape::line(curve, Stroke::new(2.0, pt::mix(color, Color32::WHITE, if dark { 0.14 } else { 0.0 }))));
     if n <= 12 {
         for pt in &raw {
-            p.circle_filled(*pt, 1.7, color);
+            p.circle_filled(*pt, 2.0, color);
         }
     }
     if let Some(last) = raw.last() {
-        p.circle_filled(*last, 3.4, color);
-        p.circle_filled(*last, 1.5, col.surface);
+        p.circle_filled(*last, 8.0, pt::a(color, if dark { 0.20 } else { 0.14 }));
+        p.circle_filled(*last, 5.0, pt::a(color, if dark { 0.38 } else { 0.28 }));
+        p.circle_filled(*last, 3.2, color);
+        p.circle_filled(*last, 1.3, Color32::WHITE);
     }
     // 悬停：竖线 + 数值标签
     if let Some(hp) = p.ctx().pointer_hover_pos() {
@@ -287,9 +302,11 @@ pub(super) fn line_chart(p: &Painter, rect: Rect, pts: &[f64], color: Color32, f
             let f = pt::mono_font(9.5);
             let tw = pt::tw(p, &txt, &f) + 12.0;
             let bx = (hx - tw * 0.5).clamp(plot.min.x, plot.max.x - tw);
-            let br = Rect::from_min_size(Pos2::new(bx, plot.min.y - 2.0), Vec2::new(tw, 17.0));
-            p.rect_filled(br, CornerRadius::same(4), col.elevated);
-            p.rect_stroke(br, CornerRadius::same(4), Stroke::new(1.0, pt::a(col.border, 0.9)), StrokeKind::Inside);
+            let br = Rect::from_min_size(Pos2::new(bx, plot.min.y - 2.0), Vec2::new(tw, 19.0));
+            pt::shadow(p, br, 6, [0, 3], 10, pt::a(Color32::from_rgb(2, 6, 23), if dark { 0.52 } else { 0.18 }));
+            p.rect_filled(br, CornerRadius::same(6), col.elevated);
+            p.rect_stroke(br, CornerRadius::same(6), Stroke::new(1.0, pt::mix(col.border, color, 0.45)), StrokeKind::Inside);
+            pt::top_hl(p, br, 6, dark, 0.85);
             p.text(br.center(), Align2::CENTER_CENTER, &txt, f, col.ink);
         }
     }
@@ -312,23 +329,27 @@ pub(super) fn line_chart2(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], col
     let flr: Vec<Pos2> = (0..n).map(|i| Pos2::new(x_of(i), y_of(fail[i]))).collect();
     let okc_curve = smooth_line(&okr, plot.min.y, plot.max.y);
     let flc_curve = smooth_line(&flr, plot.min.y, plot.max.y);
-    area_gradient(p, &okc_curve, plot.max.y, pt::a(okc, if dark { 0.26 } else { 0.18 }));
-    area_gradient(p, &flc_curve, plot.max.y, pt::a(flc, if dark { 0.10 } else { 0.07 }));
-    p.add(egui::Shape::line(flc_curve, Stroke::new(1.5, pt::a(flc, 0.85))));
-    p.add(egui::Shape::line(okc_curve, Stroke::new(2.0, okc)));
+    area_gradient(p, &okc_curve, plot.max.y, pt::a(okc, if dark { 0.34 } else { 0.22 }));
+    area_gradient(p, &flc_curve, plot.max.y, pt::a(flc, if dark { 0.14 } else { 0.09 }));
+    p.add(egui::Shape::line(flc_curve.clone(), Stroke::new(4.0, pt::a(flc, if dark { 0.18 } else { 0.11 }))));
+    p.add(egui::Shape::line(flc_curve, Stroke::new(1.6, pt::a(flc, 0.88))));
+    p.add(egui::Shape::line(okc_curve.clone(), Stroke::new(5.5, pt::a(okc, if dark { 0.22 } else { 0.14 }))));
+    p.add(egui::Shape::line(okc_curve, Stroke::new(2.0, pt::mix(okc, Color32::WHITE, if dark { 0.12 } else { 0.0 }))));
     if n <= 12 {
         for pt in &okr {
-            p.circle_filled(*pt, 1.7, okc);
+            p.circle_filled(*pt, 2.0, okc);
         }
         for (i, pt) in flr.iter().enumerate() {
             if fail[i] > 0.0 {
-                p.circle_filled(*pt, 1.7, flc);
+                p.circle_filled(*pt, 2.0, flc);
             }
         }
     }
     if let Some(last) = okr.last() {
-        p.circle_filled(*last, 3.4, okc);
-        p.circle_filled(*last, 1.5, col.surface);
+        p.circle_filled(*last, 8.0, pt::a(okc, if dark { 0.20 } else { 0.14 }));
+        p.circle_filled(*last, 5.0, pt::a(okc, if dark { 0.38 } else { 0.28 }));
+        p.circle_filled(*last, 3.2, okc);
+        p.circle_filled(*last, 1.3, Color32::WHITE);
     }
     // 悬停：竖线 + 成功 / 失败双读数浮层
     if let Some(hp) = p.ctx().pointer_hover_pos() {
@@ -347,8 +368,10 @@ pub(super) fn line_chart2(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], col
             let bx = (hx - w * 0.5).clamp(plot.min.x, plot.max.x - w);
             let by = (okr[i].y - 40.0).max(plot.min.y - 2.0);
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, 34.0));
-            p.rect_filled(br, CornerRadius::same(4), col.elevated);
-            p.rect_stroke(br, CornerRadius::same(4), Stroke::new(1.0, pt::a(col.border, 0.9)), StrokeKind::Inside);
+            pt::shadow(p, br, 7, [0, 4], 12, pt::a(Color32::from_rgb(2, 6, 23), if dark { 0.56 } else { 0.20 }));
+            p.rect_filled(br, CornerRadius::same(7), col.elevated);
+            p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, pt::mix(col.border, col.accent, 0.38)), StrokeKind::Inside);
+            pt::top_hl(p, br, 7, dark, 0.85);
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 9.5), Align2::LEFT_CENTER, &t1, f.clone(), pt::mix(okc, col.ink, 0.15));
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 24.5), Align2::LEFT_CENTER, &t2, f.clone(), pt::mix(flc, col.ink, 0.15));
         }
@@ -367,15 +390,21 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     }
     let f = pt::ui_font(11.5);
     let cw = (pt::tw(p, label, &f) + 30.0).min(rect.width() - 8.0);
-    let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 26.0));
+    let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 28.0));
+    pt::glow(p, c, 8, col.accent, if dark { 0.20 } else { 0.12 }, 10);
+    pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.10 }));
     pt::boxed(
         p,
         c,
-        6,
-        pt::mix(col.surface, col.accent, if dark { 0.06 } else { 0.035 }),
-        Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.30 } else { 0.20 }), col.border, if dark { 0.40 } else { 0.48 })),
+        8,
+        pt::mix(col.surface, col.accent, if dark { 0.08 } else { 0.04 }),
+        Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.36 } else { 0.24 }), col.border, if dark { 0.35 } else { 0.45 })),
     );
-    p.circle_filled(Pos2::new(c.min.x + 12.0, c.center().y), 2.4, col.accent);
+    pt::top_hl(p, c, 8, dark, 0.9);
+    let dc = Pos2::new(c.min.x + 12.0, c.center().y);
+    p.circle_filled(dc, 4.8, pt::a(col.accent, if dark { 0.22 } else { 0.16 }));
+    p.circle_filled(dc, 2.4, col.accent);
+    p.circle_filled(Pos2::new(dc.x - 0.5, dc.y - 0.5), 0.7, pt::a(Color32::WHITE, 0.7));
     pt::tm(p, label, c.center().x + 4.0, c.center().y, 11.5, false, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.12 }));
 }
 
@@ -393,10 +422,13 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let sub_h = if sub.is_empty() { 0.0 } else { 20.0 };
     let tot_h = 42.0 + 12.0 + 18.0 + sub_h;
     let top = (rect.center().y - tot_h * 0.5).max(rect.min.y + 4.0);
-    let tile = Rect::from_center_size(Pos2::new(cx, top + 21.0), Vec2::splat(42.0));
-    p.rect_filled(tile, CornerRadius::same(10), pt::a(col.accent, if dark { 0.12 } else { 0.08 }));
-    p.rect_stroke(tile, CornerRadius::same(10), Stroke::new(1.0, pt::a(col.accent, if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
-    pt::icon(p, Rect::from_center_size(tile.center(), Vec2::splat(19.0)), icon, col.accent, 1.55);
+    let tile = Rect::from_center_size(Pos2::new(cx, top + 21.0), Vec2::splat(44.0));
+    pt::glow(p, tile, 12, col.accent, if dark { 0.30 } else { 0.18 }, 14);
+    pt::shadow(p, tile, 12, [0, 3], 8, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.12 }));
+    p.rect_filled(tile, CornerRadius::same(12), pt::a(col.accent, if dark { 0.16 } else { 0.10 }));
+    p.rect_stroke(tile, CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.30 })), StrokeKind::Inside);
+    pt::top_hl(p, tile, 12, dark, 0.9);
+    pt::icon(p, Rect::from_center_size(tile.center(), Vec2::splat(20.0)), icon, col.accent, 1.6);
     pt::tm(p, title, cx, top + 42.0 + 12.0, 13.0, true, col.ink);
     if !sub.is_empty() {
         pt::tm(p, sub, cx, top + 42.0 + 12.0 + 18.0, 11.0, false, muted);
@@ -408,8 +440,11 @@ pub(super) fn badge(p: &Painter, x: f32, cy: f32, text: &str, fg: Color32, bg: C
     let f = pt::bold_font(10.5);
     let w = pt::tw(p, text, &f) + 16.0;
     let r = Rect::from_min_size(Pos2::new(x, cy - 9.5), Vec2::new(w, 19.0));
-    p.rect_filled(r, CornerRadius::same(6), bg);
-    p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, pt::a(fg, 0.24)), StrokeKind::Inside);
+    pt::glow(p, r, 7, fg, 0.16, 6);
+    pt::shadow(p, r, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), 0.14));
+    p.rect_filled(r, CornerRadius::same(7), bg);
+    p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, pt::a(fg, 0.32)), StrokeKind::Inside);
+    pt::top_hl(p, r, 7, false, 0.40);
     p.text(r.center(), Align2::CENTER_CENTER, text, f, fg);
     w
 }
