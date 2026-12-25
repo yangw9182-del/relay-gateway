@@ -585,15 +585,17 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             let r = rect;
             let glass = motion.glass;
             let hover_edge = hovered && motion.enabled && !motion.reduce_motion;
-            // 落影（v0.2.488：单层克制投影，悬停仅轻微加深）
+            // 落影（v0.2.488：单层克制投影，悬停仅轻微加深；v0.2.494 macOS 主题更大圆角 + 更柔扩散）
+            let mac = col.mac;
+            let cr = if mac { 14 } else { 12 };
             let sh_a = (if dark { 34.0 } else { 14.0 }) + if lift_fx { 14.0 * lift_e } else { 0.0 };
             let sh_o = (2.0 + 2.0 * if lift_fx { lift_e } else { 0.0 }).round() as i8;
-            pt::shadow(&p, r, 12, [0, sh_o], if lift_fx && lift_e > 0.01 { 12 } else { 8 }, Color32::from_rgba_unmultiplied(15, 23, 42, sh_a as u8));
+            pt::shadow(&p, r, cr, [0, sh_o], if lift_fx && lift_e > 0.01 { if mac { 16 } else { 12 } } else { if mac { 12 } else { 8 } }, Color32::from_rgba_unmultiplied(15, 23, 42, sh_a as u8));
             // 卡面
             let bd = if hovered && hover_edge { pt::a(col.accent, if dark { 0.6 } else { 0.5 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.9 }) };
             if tpl.id == "hero" {
                 // Hero 卡：极光渐变贴图（天空蓝 → 靛紫 → 薄荷绿 + 顶部白色高光）
-                pt::paint_tex_cr(&p, &app.grads.hero, r, CornerRadius::same(12), Stroke::new(1.0, bd));
+                pt::paint_tex_cr(&p, &app.grads.hero, r, CornerRadius::same(cr), Stroke::new(1.0, bd));
             } else {
                 let fill = if glass {
                     let base = if dark { col.elevated } else { col.surface };
@@ -601,8 +603,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 } else {
                     pt::card_bg(col)
                 };
-                p.rect_filled(r, CornerRadius::same(12), fill);
-                p.rect(r, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+                p.rect_filled(r, CornerRadius::same(cr), fill);
+                p.rect(r, CornerRadius::same(cr), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
             }
             if glass {
                 // 顶部玻璃高光

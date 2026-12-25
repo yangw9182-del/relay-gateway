@@ -187,8 +187,16 @@ pub fn load_prefs() -> Prefs {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
+    // v0.2.494：升级到含 macOS 主题的版本后，首次启动默认体验「macOS 浅色」（只迁移一次：
+    // save_prefs 会写入 macos_seen=true，之后用户在设置里选择的任意主题都会照常记住）。
+    let seen_mac = v.get("macos_seen").and_then(|x| x.as_bool()).unwrap_or(false);
+    let theme = if seen_mac {
+        v.get("theme").and_then(|x| x.as_str()).unwrap_or("porcelain").to_string()
+    } else {
+        "macos".to_string()
+    };
     Prefs {
-        theme: v.get("theme").and_then(|x| x.as_str()).unwrap_or("porcelain").to_string(),
+        theme,
         view: v.get("view").and_then(|x| x.as_str()).unwrap_or("overview").to_string(),
         dash: v.get("dash").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default(),
         motion: v.get("motion").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default(),
@@ -573,6 +581,7 @@ impl NativeApp {
             "view": self.view.id(),
             "dash": self.dash,
             "motion": self.motion,
+            "macos_seen": true,
         })
         .to_string();
         let _ = gw_runtime::registry::atomic_write(&dir.join("ui_prefs.json"), body.as_bytes());
@@ -1769,7 +1778,9 @@ impl NativeApp {
         let mut close_win = false;
         let mut toggle_max = false;
         // ---- 左：Logo + 标题 + 接口地址胶囊 ----
-        let logo = Rect::from_min_size(Pos2::new(rect.min.x + 19.0, cy - 12.0), Vec2::splat(24.0));
+        // v0.2.494：macOS 主题在左侧放交通灯按钮，Logo 让位右移；其余主题仍在 Logo 右侧放主题胶囊。
+        let logo_x = if col.mac { rect.min.x + 90.0 } else { rect.min.x + 19.0 };
+        let logo = Rect::from_min_size(Pos2::new(logo_x, cy - 12.0), Vec2::splat(24.0));
         pt::paint_tex(&p, &self.grads.logo, logo, 7, Stroke::NONE);
         pt::icon(&p, Rect::from_center_size(logo.center(), Vec2::splat(14.0)), Icon::Activity, Color32::WHITE, 1.7);
         pt::tl(&p, "Relay Gateway", logo.max.x + 10.0, cy, 13.5, true, col.ink);
@@ -1814,69 +1825,108 @@ impl NativeApp {
         let ctrl_w = 36.0;
         let ctrl_h = 30.0;
         let maxed = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-        // 关闭
-        let xr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
-        let rx = ui.interact(xr, egui::Id::new("rg_win_close"), Sense::click()).on_hover_text("隐藏到托盘");
-        if rx.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if col.mac {
+            // v0.2.494：macOS 交通灯窗口按钮（左：红关闭 / 黄最小化到托盘 / 绿最大化·还原）——
+            // 22×30 命中区承载原有 rg_win_* Id / 提示；悬停透出深色字形，其它时候为纯色圆点。
+            let tl_y = cy;
+            let mac_btn = |p: &egui::Painter, ui: &mut Ui, cx: f32, id: &str, base: (u8, u8, u8), glyph: Icon, tip: &str| -> bool {
+                let r = Rect::from_min_size(Pos2::new(cx - 11.0, cy - 15.0), Vec2::new(22.0, 30.0));
+                let resp = ui.interact(r, egui::Id::new(id), Sense::click()).on_hover_text(tip);
+                let hov = resp.hovered();
+                if hov {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let hv = ui.ctx().animate_bool_with_time(egui::Id::new(id).with("hv"), hov, 0.10);
+                let bc = Color32::from_rgb(base.0, base.1, base.2);
+                let fill = pt::mix(bc, Color32::from_rgb(0, 0, 0), 0.14 * hv);
+                p.circle_filled(Pos2::new(cx, tl_y), 6.0, fill);
+                p.circle_stroke(Pos2::new(cx, tl_y), 5.6, Stroke::new(1.0, pt::a(Color32::from_rgb(0, 0, 0), 0.10)));
+                if hv > 0.02 {
+                    pt::icon(
+                        p,
+                        Rect::from_center_size(Pos2::new(cx, tl_y), Vec2::splat(8.0)),
+                        glyph,
+                        pt::a(Color32::from_rgb(0, 0, 0), 0.62 * hv),
+                        1.8,
+                    );
+                }
+                resp.clicked()
+            };
+            let tl = rect.min.x + 22.0;
+            if mac_btn(&p, ui, tl, "rg_win_close", (255, 95, 87), Icon::X, "隐藏到托盘") {
+                close_win = true;
+            }
+            if mac_btn(&p, ui, tl + 21.0, "rg_win_min", (254, 188, 46), Icon::Minus, "最小化到托盘") {
+                close_win = true;
+            }
+            if mac_btn(&p, ui, tl + 42.0, "rg_win_max", (40, 200, 64), if maxed { Icon::Restore } else { Icon::Square }, if maxed { "还原" } else { "最大化" }) {
+                toggle_max = true;
+            }
+        } else {
+            // 关闭
+            let xr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
+            let rx = ui.interact(xr, egui::Id::new("rg_win_close"), Sense::click()).on_hover_text("隐藏到托盘");
+            if rx.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let xhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_close").with("hv"), rx.hovered(), 0.12);
+            if xhv > 0.001 {
+                p.rect_filled(xr, CornerRadius::same(7), pt::a(Tone::Rose.c500(), xhv));
+            }
+            pt::icon(&p, Rect::from_center_size(xr.center(), Vec2::splat(13.0)), Icon::X, pt::mix(col.muted, Color32::WHITE, xhv), 1.5);
+            if rx.clicked() {
+                close_win = true;
+            }
+            x -= ctrl_w;
+            // 最大化
+            let xmr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
+            let rxm = ui
+                .interact(xmr, egui::Id::new("rg_win_max"), Sense::click())
+                .on_hover_text(if maxed { "还原" } else { "最大化" });
+            if rxm.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let mhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_max").with("hv"), rxm.hovered(), 0.12);
+            if mhv > 0.001 {
+                p.rect_filled(xmr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * mhv));
+            }
+            pt::icon(
+                &p,
+                Rect::from_center_size(xmr.center(), Vec2::splat(12.0)),
+                if maxed { Icon::Restore } else { Icon::Square },
+                pt::mix(col.muted, col.ink, mhv),
+                1.4,
+            );
+            if rxm.clicked() {
+                toggle_max = true;
+            }
+            x -= ctrl_w;
+            // 最小化到托盘
+            let xnr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
+            let rxn = ui
+                .interact(xnr, egui::Id::new("rg_win_min"), Sense::click())
+                .on_hover_text("最小化到托盘");
+            if rxn.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let nhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_min").with("hv"), rxn.hovered(), 0.12);
+            if nhv > 0.001 {
+                p.rect_filled(xnr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * nhv));
+            }
+            pt::icon(
+                &p,
+                Rect::from_center_size(xnr.center(), Vec2::splat(13.0)),
+                Icon::Minus,
+                pt::mix(col.muted, col.ink, nhv),
+                1.5,
+            );
+            if rxn.clicked() {
+                close_win = true;
+            }
+            x -= ctrl_w + 6.0;
+            p.vline(x - 4.0, (cy - 9.0)..=(cy + 9.0), Stroke::new(1.0, hl));
+            x -= 6.0;
         }
-        let xhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_close").with("hv"), rx.hovered(), 0.12);
-        if xhv > 0.001 {
-            p.rect_filled(xr, CornerRadius::same(7), pt::a(Tone::Rose.c500(), xhv));
-        }
-        pt::icon(&p, Rect::from_center_size(xr.center(), Vec2::splat(13.0)), Icon::X, pt::mix(col.muted, Color32::WHITE, xhv), 1.5);
-        if rx.clicked() {
-            close_win = true;
-        }
-        x -= ctrl_w;
-        // 最大化
-        let xmr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
-        let rxm = ui
-            .interact(xmr, egui::Id::new("rg_win_max"), Sense::click())
-            .on_hover_text(if maxed { "还原" } else { "最大化" });
-        if rxm.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let mhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_max").with("hv"), rxm.hovered(), 0.12);
-        if mhv > 0.001 {
-            p.rect_filled(xmr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * mhv));
-        }
-        pt::icon(
-            &p,
-            Rect::from_center_size(xmr.center(), Vec2::splat(12.0)),
-            if maxed { Icon::Restore } else { Icon::Square },
-            pt::mix(col.muted, col.ink, mhv),
-            1.4,
-        );
-        if rxm.clicked() {
-            toggle_max = true;
-        }
-        x -= ctrl_w;
-        // 最小化到托盘
-        let xnr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
-        let rxn = ui
-            .interact(xnr, egui::Id::new("rg_win_min"), Sense::click())
-            .on_hover_text("最小化到托盘");
-        if rxn.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let nhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_min").with("hv"), rxn.hovered(), 0.12);
-        if nhv > 0.001 {
-            p.rect_filled(xnr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * nhv));
-        }
-        pt::icon(
-            &p,
-            Rect::from_center_size(xnr.center(), Vec2::splat(13.0)),
-            Icon::Minus,
-            pt::mix(col.muted, col.ink, nhv),
-            1.5,
-        );
-        if rxn.clicked() {
-            close_win = true;
-        }
-        x -= ctrl_w + 6.0;
-        p.vline(x - 4.0, (cy - 9.0)..=(cy + 9.0), Stroke::new(1.0, hl));
-        x -= 6.0;
         // 工具按钮（从右到左：置顶、密钥、主题、刷新、命令面板）
         macro_rules! icon_tool {
             ($x:expr, $id:expr, $ic:expr, $tip:expr, $on:expr) => {{
@@ -2128,13 +2178,20 @@ impl NativeApp {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let hv = ui.ctx().animate_bool_with_time(egui::Id::new(("rg_navh", v.id())), hov && !sel, 0.12);
+                    // v0.2.494：macOS 主题选中行为实心系统蓝胶囊（白字白图标），其余主题保持淡强调色底。
                     if sel {
-                        clip.rect_filled(row, CornerRadius::same(9), col.accent_soft(if dark { 24 } else { 18 }));
+                        if col.mac {
+                            clip.rect_filled(row, CornerRadius::same(8), col.accent);
+                        } else {
+                            clip.rect_filled(row, CornerRadius::same(9), col.accent_soft(if dark { 24 } else { 18 }));
+                        }
                     } else if hv > 0.001 {
                         clip.rect_filled(row, CornerRadius::same(9), pt::mix(pt::side_bg(col), col.ink, if dark { 0.055 } else { 0.035 } * hv));
                     }
-                    let fg = if sel { col.ink } else { pt::mix(muted_fg, col.ink, hv) };
-                    let ic_c = if sel { col.accent } else { pt::mix(muted_fg, col.ink, 0.55 * hv) };
+                    let sel_fg = if col.mac { Color32::WHITE } else { col.ink };
+                    let sel_ic = if col.mac { Color32::WHITE } else { col.accent };
+                    let fg = if sel { sel_fg } else { pt::mix(muted_fg, col.ink, hv) };
+                    let ic_c = if sel { sel_ic } else { pt::mix(muted_fg, col.ink, 0.55 * hv) };
                     pt::icon(
                         &clip,
                         Rect::from_center_size(Pos2::new(row.min.x + 21.0, row.center().y), Vec2::splat(16.0)),
@@ -2148,7 +2205,11 @@ impl NativeApp {
                         let bw = pt::tw(&clip, b, &bf) + 12.0;
                         let br = Rect::from_min_size(Pos2::new(row.max.x - bw - 8.0, row.center().y - 9.0), Vec2::new(bw, 18.0));
                         let (bg, fgc) = if sel {
-                            (col.accent_soft(if dark { 44 } else { 28 }), col.accent)
+                            if col.mac {
+                                (Color32::from_rgba_unmultiplied(255, 255, 255, 56), Color32::WHITE)
+                            } else {
+                                (col.accent_soft(if dark { 44 } else { 28 }), col.accent)
+                            }
                         } else {
                             (
                                 if dark { col.elevated } else { Color32::from_rgb(240, 243, 247) },
@@ -2165,9 +2226,11 @@ impl NativeApp {
                 }
                 yy += 10.0;
             }
-            // 滑动选中条（画在所有行之上）
-            let ib = Rect::from_min_size(Pos2::new(row_x + 2.0, ind_y + off + row_h * 0.20), Vec2::new(3.0, row_h * 0.60));
-            clip.rect_filled(ib, CornerRadius::same(2), col.accent);
+            // 滑动选中条（画在所有行之上；v0.2.494 macOS 主题改用实心硬胶囊，不再画左侧滑条）
+            if !col.mac {
+                let ib = Rect::from_min_size(Pos2::new(row_x + 2.0, ind_y + off + row_h * 0.20), Vec2::new(3.0, row_h * 0.60));
+                clip.rect_filled(ib, CornerRadius::same(2), col.accent);
+            }
         }
         // ---- 底部：遥测卡 + 两个按钮 ----
         let sep_y = rect.max.y - bottom_h;
@@ -7521,7 +7584,7 @@ impl NativeApp {
         }
         // 外观
         card(ui, col, |ui| {
-            card_title(ui, col, "外观主题", &format!("{} 套高星开源配色，点击即切换并记住", theme::THEMES.len()));
+            card_title(ui, col, "外观主题", &format!("{} 套配色（含 macOS 浅色 / 深色），点击即切换并记住", theme::THEMES.len()));
             let mut pick: Option<usize> = None;
             // v0.2.359：固定 4 列网格（等宽铺满）；v0.2.491：行数随主题数动态计算（16 套 = 4 行 × 4 列）。
             let gap = 8.0_f32;
