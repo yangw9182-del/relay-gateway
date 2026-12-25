@@ -22,109 +22,118 @@ pub struct Palette {
 }
 
 pub const THEMES: [Palette; 8] = [
+    // v0.2.490：主题色板改用高星开源配色方案（Catppuccin / Gruvbox / Tokyo Night / Everforest / Rosé Pine / Solarized / Nord）
+    // 0) 雅白云母 ← Catppuccin Latte（浅色）：奶白蓝灰底 + 纯白卡片 + 钴蓝强调
     Palette {
         id: "porcelain",
         label: "雅白云母",
         dark: false,
-        canvas: [244, 245, 248],
-        sidebar: [255, 255, 255],
+        canvas: [239, 241, 245],
+        sidebar: [230, 233, 239],
         surface: [255, 255, 255],
-        elevated: [246, 247, 249],
-        ink: [17, 17, 20],
-        muted: [113, 113, 122],
-        border: [228, 228, 231],
-        accent: [24, 24, 27],
+        elevated: [243, 245, 249],
+        ink: [76, 79, 105],
+        muted: [108, 111, 133],
+        border: [204, 208, 218],
+        accent: [30, 102, 245],
     },
+    // 1) 石墨轻雾 ← Gruvbox Dark Soft（暖炭灰）：暖灰底 + 暖米白文字 + 琥珀黄强调
     Palette {
         id: "graphite",
         label: "石墨轻雾",
-        dark: false,
-        canvas: [232, 234, 238],
-        sidebar: [238, 240, 243],
-        surface: [250, 250, 251],
-        elevated: [240, 242, 245],
-        ink: [24, 27, 33],
-        muted: [96, 104, 117],
-        border: [212, 217, 225],
-        accent: [45, 55, 72],
+        dark: true,
+        canvas: [40, 40, 40],
+        sidebar: [50, 48, 47],
+        surface: [60, 56, 54],
+        elevated: [80, 73, 69],
+        ink: [235, 219, 178],
+        muted: [168, 153, 132],
+        border: [88, 81, 77],
+        accent: [250, 189, 47],
     },
+    // 2) 深邃炭黑 ← Catppuccin Mocha（深色）：深蓝紫黑底 + 柔和薰衣草蓝强调
     Palette {
         id: "obsidian",
         label: "深邃炭黑",
         dark: true,
-        canvas: [9, 9, 11],
-        sidebar: [14, 14, 17],
-        surface: [20, 20, 24],
-        elevated: [28, 28, 33],
-        ink: [244, 244, 245],
-        muted: [160, 160, 170],
-        border: [40, 40, 46],
-        accent: [244, 244, 245],
+        canvas: [17, 17, 27],
+        sidebar: [24, 24, 37],
+        surface: [30, 30, 46],
+        elevated: [49, 50, 68],
+        ink: [205, 214, 244],
+        muted: [147, 153, 178],
+        border: [69, 71, 90],
+        accent: [137, 180, 250],
     },
+    // 3) 暗夜极光 ← Tokyo Night Night（深蓝夜空）：墨蓝底 + 电光蓝强调
     Palette {
         id: "midnight",
         label: "暗夜极光",
         dark: true,
-        canvas: [8, 11, 19],
-        sidebar: [12, 17, 29],
-        surface: [16, 23, 38],
-        elevated: [22, 31, 50],
-        ink: [228, 234, 244],
-        muted: [142, 153, 173],
-        border: [31, 42, 64],
-        accent: [140, 170, 225],
+        canvas: [26, 27, 38],
+        sidebar: [22, 22, 30],
+        surface: [36, 40, 59],
+        elevated: [41, 46, 66],
+        ink: [192, 202, 245],
+        muted: [125, 137, 177],
+        border: [45, 51, 75],
+        accent: [122, 162, 247],
     },
+    // 4) 墨韵松林 ← Everforest Dark Medium（森系）：灰绿底 + 苔藓绿强调
     Palette {
         id: "forest",
         label: "墨韵松林",
         dark: true,
-        canvas: [9, 14, 12],
-        sidebar: [12, 20, 17],
-        surface: [16, 26, 22],
-        elevated: [22, 35, 29],
-        ink: [229, 238, 233],
-        muted: [139, 160, 150],
-        border: [32, 47, 40],
-        accent: [120, 185, 150],
+        canvas: [45, 53, 59],
+        sidebar: [52, 63, 68],
+        surface: [61, 72, 77],
+        elevated: [71, 82, 88],
+        ink: [211, 198, 170],
+        muted: [150, 156, 143],
+        border: [83, 96, 102],
+        accent: [167, 192, 128],
     },
+    // 5) 樱雾晨光 ← Rosé Pine Dawn（浅色）：暖粉白底 + 梅紫墨色 + 玫瑰强调
     Palette {
         id: "sakura",
         label: "樱雾晨光",
         dark: false,
-        canvas: [246, 240, 242],
-        sidebar: [252, 247, 249],
-        surface: [255, 254, 254],
-        elevated: [250, 244, 246],
-        ink: [38, 30, 34],
-        muted: [116, 100, 108],
-        border: [234, 223, 228],
-        accent: [176, 84, 112],
+        canvas: [250, 244, 237],
+        sidebar: [255, 250, 243],
+        surface: [255, 250, 243],
+        elevated: [244, 237, 232],
+        ink: [87, 82, 121],
+        muted: [137, 132, 152],
+        border: [223, 218, 217],
+        accent: [180, 99, 122],
     },
+    // 6) 戈壁暖沙 ← Solarized Light（经典暖纸）：羊皮纸底 + 蓝灰墨色 + 赭橙强调
     Palette {
         id: "sand",
         label: "戈壁暖沙",
         dark: false,
-        canvas: [241, 237, 229],
-        sidebar: [249, 246, 240],
-        surface: [255, 253, 249],
-        elevated: [247, 243, 236],
-        ink: [40, 35, 28],
-        muted: [112, 102, 90],
-        border: [228, 222, 212],
-        accent: [146, 104, 72],
+        canvas: [253, 246, 227],
+        sidebar: [238, 232, 213],
+        surface: [254, 250, 238],
+        elevated: [246, 239, 220],
+        ink: [88, 110, 117],
+        muted: [120, 138, 143],
+        border: [222, 214, 190],
+        accent: [203, 75, 22],
     },
+    // 7) 北境冷杉 ← Nord（极地冷蓝）：北极蓝灰底 + 冰蓝强调
     Palette {
         id: "nord",
         label: "北境冷杉",
         dark: true,
-        canvas: [43, 48, 58],
-        sidebar: [50, 56, 68],
-        surface: [58, 65, 79],
-        elevated: [67, 75, 91],
-        ink: [232, 236, 243],
-        muted: [186, 195, 209],
-        border: [77, 87, 105],
-        accent: [150, 180, 196],
+        canvas: [46, 52, 64],
+        sidebar: [52, 58, 71],
+        surface: [59, 66, 82],
+        elevated: [67, 76, 94],
+        ink: [236, 239, 244],
+        muted: [143, 156, 178],
+        border: [76, 86, 106],
+        accent: [136, 192, 208],
     },
 ];
 
@@ -146,23 +155,23 @@ impl Tone {
     pub const ALL: [Tone; 4] = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Amber];
     /// tailwind *-500（用于圆点、描边、图标、进度条）。
     pub fn c500(self) -> Color32 {
-        // v0.2.489：语义色统一降饱和，色彩只作提示不再是彩虹。
+        // v0.2.490：语义色恢复清晰可辨的柔和饱和值（随高星主题色板协调）。
         match self {
-            Tone::Green => Color32::from_rgb(46, 170, 130),
-            Tone::Blue => Color32::from_rgb(84, 130, 200),
-            Tone::Violet => Color32::from_rgb(126, 110, 190),
-            Tone::Amber => Color32::from_rgb(206, 156, 74),
-            Tone::Rose => Color32::from_rgb(208, 96, 108),
+            Tone::Green => Color32::from_rgb(16, 185, 129),
+            Tone::Blue => Color32::from_rgb(14, 165, 233),
+            Tone::Violet => Color32::from_rgb(139, 92, 246),
+            Tone::Amber => Color32::from_rgb(245, 158, 11),
+            Tone::Rose => Color32::from_rgb(244, 63, 94),
         }
     }
     /// 深一档语义色（用于大号数字文本）。
     pub fn c600(self) -> Color32 {
         match self {
-            Tone::Green => Color32::from_rgb(24, 140, 104),
-            Tone::Blue => Color32::from_rgb(58, 104, 172),
-            Tone::Violet => Color32::from_rgb(102, 88, 168),
-            Tone::Amber => Color32::from_rgb(176, 124, 44),
-            Tone::Rose => Color32::from_rgb(180, 70, 84),
+            Tone::Green => Color32::from_rgb(5, 150, 105),
+            Tone::Blue => Color32::from_rgb(2, 132, 199),
+            Tone::Violet => Color32::from_rgb(124, 58, 237),
+            Tone::Amber => Color32::from_rgb(217, 119, 6),
+            Tone::Rose => Color32::from_rgb(225, 29, 72),
         }
     }
 }
@@ -228,16 +237,16 @@ impl Colors {
     /// 语义色（成功绿 / 警告黄 / 失败红），按深浅色微调保证对比度。
     pub fn ok(&self) -> Color32 {
         if self.dark {
-            Color32::from_rgb(86, 196, 150)
+            Color32::from_rgb(52, 211, 153)
         } else {
-            Color32::from_rgb(20, 140, 104)
+            Color32::from_rgb(5, 150, 105)
         }
     }
     pub fn warn(&self) -> Color32 {
         if self.dark {
-            Color32::from_rgb(214, 164, 76)
+            Color32::from_rgb(251, 191, 36)
         } else {
-            Color32::from_rgb(170, 120, 40)
+            Color32::from_rgb(180, 83, 9)
         }
     }
     pub fn bad(&self) -> Color32 {

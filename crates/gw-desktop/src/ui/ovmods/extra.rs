@@ -439,7 +439,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             Align2::LEFT_CENTER,
             label.as_str(),
             f.clone(),
-            pt::mix(col.ink, tcol, 0.30),
+            pt::mix(col.ink, tcol, 0.45),
         );
     }
     // 只看失败开关

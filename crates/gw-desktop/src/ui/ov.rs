@@ -56,12 +56,12 @@ pub(super) fn tone_ink(col: &Colors, t: Tone) -> Color32 {
         t.c500()
     } else {
         match t {
-            // v0.2.489：与去饱和后的 Tone 色板对齐（低饱和、偏墨色）。
-            Tone::Green => Color32::from_rgb(16, 104, 80),
-            Tone::Blue => Color32::from_rgb(40, 80, 138),
-            Tone::Violet => Color32::from_rgb(78, 66, 138),
-            Tone::Amber => Color32::from_rgb(130, 88, 30),
-            Tone::Rose => Color32::from_rgb(138, 50, 62),
+            // v0.2.490：与高星主题的饱和语义色对齐（浅色下取 tone-700 保证对比度）。
+            Tone::Green => Color32::from_rgb(4, 120, 87),
+            Tone::Blue => Color32::from_rgb(3, 105, 161),
+            Tone::Violet => Color32::from_rgb(109, 40, 217),
+            Tone::Amber => Color32::from_rgb(180, 83, 9),
+            Tone::Rose => Color32::from_rgb(190, 18, 60),
         }
     }
 }

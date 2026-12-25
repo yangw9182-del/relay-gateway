@@ -65227,6 +65227,51 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen137.png`（1891×1010，已收回托盘）：运行概览页（主题「雅白云母」近单色方案）：强调色改为近黑 #18181B，画布 / 卡片为克制中性灰白，顶栏接口胶囊绿点、搜索框、主题胶囊、侧栏选中行淡黑底 + 左侧黑条；总览主视觉卡与五联 KPI 卡全部中性表面，语义色只保留在极细色条 / 小圆点 / 进度条上（整幅几乎黑白灰）；全部图标换成 Phosphor Light 纤细线性字形，线条更细更匀、尺寸略收敛。
 - 本版内容（§4.592.2）：高端化视觉重做第二轮：`theme.rs` 将 8 套主题全部降饱和为近单色克制方案（雅白 canvas #F4F5F8 / accent #18181B 近黑、炭黑 accent #F4F4F5 近白、石墨 slate、暗夜 / 松林 / 樱雾 / 暖沙 / 北境均改为低饱和强调色），`Tone` 语义色 c500/c600 与 `Colors::ok/warn` 整体降饱和；`assets/phosphor-light.ttf` 替换 `lucide.ttf`（FontInsert `phosphor-light-icon`，`paint.rs icon_glyph` 全部改为 Phosphor 码点，`icon()` 缩放系数调整为 k=0.93+0.08·(sw−1)）；`ui/ov.rs tone_ink` 浅色语义墨色柔化；`ui/ovmods.rs` 五联 KPI 图标容器 / 左侧色条 / 进度条 / 悬停光晕去彩虹化（改用中性底 + 与 muted 混合的柔和语义色），主视觉动作徽章与运维磁贴改为中性 / 强调色，仅高亮危险态保留柔化 Rose，去掉主视觉主按钮投影与白高光线；`ui/ovmods/extra.rs` 统计徽章扁平化。交互 ID、提示文案、8 套主题与功能不变，动效结束即停止请求重绘。
 
+## 4.593 v0.2.490：高星开源配色重做 —— Catppuccin Latte/Mocha · Gruvbox · Tokyo Night · Everforest · Rosé Pine · Solarized · Nord 八套主题 · 语义色恢复清晰饱和（视觉重做第一百二十七批）
+
+### 4.593.1 背景
+
+- 用户在 v0.2.489 之后反馈：「更丑了，你应该找星星高的配色」。
+- 复盘 v0.2.489：为追求「高级感」把 8 套主题全部降成近单色灰阶（雅白云母强调色近黑 `[24,24,27]`、深邃炭黑强调色近白 `[244,244,245]`），同时把 `Tone` 语义色（绿 / 蓝 / 紫 / 琥珀 / 玫瑰）和 `Colors::ok/warn` 整体去饱和，总览 KPI 卡图标容器、Hero 动作徽章、运维磁贴全部改成中性墨色 —— 界面变成一整片灰白 / 灰黑，失去色彩层次，预算「更丑」。
+- 本次改为直接采用 GitHub 高星开源主题的成熟色板（全部来自经过大量用户验证的开源配色项目）：
+  - Catppuccin（★ ≈ 20.1k）Latte（浅）/ Mocha（深）；
+  - Gruvbox（★ ≈ 15.9k）Dark Soft；
+  - Tokyo Night（★ ≈ 8.4k）Night；
+  - Everforest（★ ≈ 4.3k）Dark Medium；
+  - Rosé Pine（★ ≈ 1.6k）Dawn；
+  - Solarized（★ ≈ 16.0k）Light；
+  - Nord（★ ≈ 6.9k）。
+- 约束：纯 Rust egui/eframe 0.38.1 + glow，不改 `desktop/` React 面板；保留 8 套主题 id / label / 顺序、全部交互行为、控件 ID、提示文案；持续遵守空闲零重绘。
+
+### 4.593.2 改动
+
+- **`crates/gw-desktop/src/theme.rs`**：
+  - 8 套主题色板全部替换为高星开源配色（id / label / 顺序不变）：
+    - 雅白云母（浅）← **Catppuccin Latte**：canvas `[239,241,245]`（#EFF1F5）/ sidebar `[230,233,239]`（#E6E9EF）/ surface `[255,255,255]` / elevated `[243,245,249]` / ink `[76,79,105]`（#4C4F69）/ muted `[108,111,133]` / border `[204,208,218]`（#CCD0DA）/ accent **钴蓝 `[30,102,245]`（#1E66F5）**；
+    - 石墨轻雾 ← **Gruvbox Dark Soft**（主题由浅色改为深色 `dark: true`，暖炭灰底）：canvas `[40,40,40]`（#282828）/ sidebar `[50,48,47]`（#32302F）/ surface `[60,56,54]`（#3C3836）/ elevated `[80,73,69]`（#504945）/ ink `[235,219,178]`（#EBDCB2）/ muted `[168,153,132]`（#A89984）/ border `[88,81,77]` / accent **琥珀黄 `[250,189,47]`（#FABD2F）**；
+    - 深邃炭黑（深）← **Catppuccin Mocha**：canvas `[17,17,27]`（#11111B）/ sidebar `[24,24,37]`（#181825）/ surface `[30,30,46]`（#1E1E2E）/ elevated `[49,50,68]`（#313244）/ ink `[205,214,244]`（#CDD6F4）/ muted `[147,153,178]`（#9399B2）/ border `[69,71,90]`（#45475A）/ accent **薰衣草蓝 `[137,180,250]`（#89B4FA）**；
+    - 暗夜极光（深）← **Tokyo Night Night**：canvas `[26,27,38]`（#1A1B26）/ sidebar `[22,22,30]`（#16161E）/ surface `[36,40,59]`（#24283B）/ elevated `[41,46,66]`（#292E42）/ ink `[192,202,245]`（#C0CAF5）/ muted `[125,137,177]`（#7D89B1）/ border `[45,51,75]`（#2D334B）/ accent **电光蓝 `[122,162,247]`（#7AA2F7）**；
+    - 墨韵松林（深）← **Everforest Dark Medium**：canvas `[45,53,59]`（#2D353B）/ sidebar `[52,63,68]`（#343F44）/ surface `[61,72,77]`（#3D484D）/ elevated `[71,82,88]`（#475258）/ ink `[211,198,170]`（#D3C6AA）/ muted `[150,156,143]` / border `[83,96,102]`（#536066）/ accent **苔藓绿 `[167,192,128]`（#A7C080）**；
+    - 樱雾晨光（浅）← **Rosé Pine Dawn**：canvas `[250,244,237]`（#FAF4ED）/ sidebar `[255,250,243]`（#FFFAF3）/ surface `[255,250,243]` / elevated `[244,237,232]`（#F4EDE8）/ ink `[87,82,121]`（#575279）/ muted `[137,132,152]`（#898492）/ border `[223,218,217]`（#DFDAD9）/ accent **玫瑰梅 `[180,99,122]`（#B4637A）**；
+    - 戈壁暖沙（浅）← **Solarized Light**：canvas `[253,246,227]`（#FDF6E3）/ sidebar `[238,232,213]`（#EEE8D5）/ surface `[254,250,238]` / elevated `[246,239,220]`（#F6EFDC）/ ink `[88,110,117]`（#586E75）/ muted `[120,138,143]`（#788A8F）/ border `[222,214,190]`（#DED6BE）/ accent **赭橙 `[203,75,22]`（#CB4B16）**；
+    - 北境冷杉（深）← **Nord**：canvas `[46,52,64]`（#2E3440）/ sidebar `[52,58,71]`（#343A47）/ surface `[59,66,82]`（#3B4252）/ elevated `[67,76,94]`（#434C5E）/ ink `[236,239,244]`（#ECEFF4）/ muted `[143,156,178]`（#8F9CB2）/ border `[76,86,106]` / accent **冰蓝 `[136,192,208]`（#88C0D0）**。
+  - **语义色恢复清晰饱和**：`Tone` c500 恢复为 Green `(16,185,129)` / Blue `(14,165,233)` / Violet `(139,92,246)` / Amber `(245,158,11)` / Rose `(244,63,94)`，c600 为 Green `(5,150,105)` / Blue `(2,132,199)` / Violet `(124,58,237)` / Amber `(217,119,6)` / Rose `(225,29,72)`；`Colors::ok()` 深 `(52,211,153)` / 浅 `(5,150,105)`，`Colors::warn()` 深 `(251,191,36)` / 浅 `(180,83,9)`。
+- **`crates/gw-desktop/src/ui/ov.rs`**：`tone_ink()` 浅色语义墨色恢复为饱和语义的深色档 —— Green `(4,120,87)`、Blue `(3,105,161)`、Violet `(109,40,217)`、Amber `(180,83,9)`、Rose `(190,18,60)`。
+- **`crates/gw-desktop/src/ui/ovmods.rs`**：
+  - 五联 KPI 卡：`tone_soft` 取消与 muted 混合，直接使用饱和语义色 `tone_c` —— 左侧细色标、图标着色返回饱和语义色；图标容器恢复「语义色淡底 + 同色细边」（深色悬停 0.26 / 常态 0.17，浅色 0.17 / 0.11；描边 0.60 / 0.38 与 0.50 / 0.30）；悬停投影改回语义色光晕；进度条轨道改 `a(tone.c500(), 0.20/0.14)`、填充恢复语义色 `c500/c600`；悬停箭头徽标恢复语义色淡底 + 语义色箭头；卡片面仍保持中性表面。
+  - Hero 快捷操作：次按钮图标徽章恢复各自语义色（淡语义底 + 饱和语义色图标，悬停加深）；主按钮保持扁平强调色不变。
+  - 常用运维瓦片：图标恢复各自语义色（深 `c500` / 浅 `c600`，确认态与热态保留 Rose）；恢复 `tone` 循环变量（原 `_tone`）。
+- **`crates/gw-desktop/src/ui/ovmods/extra.rs`**：统计胶囊文字与语义色的混色比例由 0.30 提高到 0.45，色彩更清晰可辨。
+
+### 4.593.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0），无编译错误无未使用变量警告（`tone` 变量恢复使用后 v0.2.489 的 `_tone` 临时处理已还原）。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.593.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
