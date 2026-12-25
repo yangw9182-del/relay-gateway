@@ -65997,7 +65997,18 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.607.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`ac3631b74a43f23d18bb576c46068443a506bf70`；标签 `v0.2.504`（annotated tag 对象 `faffb99c7b621fa2d344ffc5215c412dc95994d7`）。
+- GitHub Actions：CI run `51862764935` — build 成功（success），产物已发布。
+- Release `497824810`：
+  - `RelayGateway-v0.2.504-Setup.exe`：15270526 B（asset id 943296337）。
+  - `relay-gateway-v0.2.504-windows-x64.zip`：35711832 B（asset id 943296341）。
+- 本机安装：旧进程 pid 37412（子进程 54912,62124）→ 新进程 pid 63520，WorkingSet 26.6 MB，窗口句柄 85526192，端口 8790 监听；health 版本 `0.2.504`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1720 / failing 2 / ran_today 3372 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 85526192、CPU 采样 可见 3.1 / 最小化 0.2 / 恢复 0.2）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 本地 `cargo check -p gw-desktop --offline` 通过（exit 0，gw-desktop 106 条警告：`Id::new` 弃用 99 条 + `vertical_align` 3 条 + `Tone::ALL` / `provider` / `fmt_uptime` / `toggle` / `ScopedGate` 5 条；gw-api 1 条；无错误、无新增未使用函数 / 字段）。
+- 截图 `screen154.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.504）：顶栏 Logo、接口胶囊、搜索框、主题芯片与左侧栏正常；侧栏徽章「监控与流水 13 / 签到中心 1,721 / 代理出口池 3,863」，底部遥测卡「Rust 引擎在线 v0.2.504 / 127.0.0.1:8790 / 连续运行 4 分 19 秒」；控制总览主视觉卡与 5 张 KPI 瓦片（1.1万 / 1.3万 / 3,230 / 3,863 / 1,721）悬停提示「今日签到：普通约 30010 亿 tok · 今日 +30010 亿」正常；请求吞吐趋势卡（折线视图）：顶部读数条扩展为「成功率 69.2% · 失败率 30.8% · 峰值 3 (07:28) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 最大失败 2」（消费后端 error_pct / max_fail / peak_avg / avg 新字段），Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 07:02–07:30，绿 / 玫瑰双折线三遍描边 + 渐变面积 + 峰值「峰值 3」标注线避让，底部新脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 07:31」；健康度与出口分布卡：环形图中心完整显示「69.2%」+「成功率」，外圈刻度环与发光端帽正常，图例三层发光圆点（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 2 站」，右上琥珀色 pct_pill「成功 69.2%」，下方活跃代理地区 Top 5 渐变条 GB 1,405 / US 480 / 未知 416 / ID 245 / NL 120。
+- 本版内容（§4.607.2）：前端主会话（`ui/ovcharts.rs`）：`Row::with_hint` 与 `hbar`/`vbar` 悬停浮层第三行；`vbar` 柱槽悬停权重 120ms 缓动（`Id::unique(('ovc_vbar_hov', x, y, i))`）+ 柱底微圆角端帽；`donut` 每段权重缓动、中心读数交叉淡化 + 2.5px 位移；新增 `dark_boost(col)` 为极暗主题补偿网格 / 轴线 / 轨道 / 刻度可读性；`hbar` 悬停时轨道刻度整体提亮。前端 A（`ui/ovmods.rs`）：`stat_strip` 在 column/bar/line 读数条补入「失败率（error_pct）」「活跃均值（peak_avg）」「最大失败（max_fail）」；column 每柱 hint「成功 x · 失败 y · 成功 z%」；bar 成功/失败行占窗口百分比 hint；donut 旁注扩为 5 项（P95 耗时 / 成功均值 / 峰值桶 / 失败率 / 活跃均值）；line 脚注 `fit_text` 截断防重叠；detail 浮层加高 12px 显示「该桶 vs 活跃均值」对比并夹紧位置；health detail 键值互相 `fit_text` 截断、ring 图例按 `legend_budget` 避让、深色余量轨 alpha 0.16→0.22。前端 B（`ui.rs`、`ui/ovmods/extra.rs`）：新增 `micro_tile` 玻璃微瓦片；设置页「服务健康与 SLA」卡重组为「请求入口」/「路由 SLA」两块玻璃仪表瓦片，新增成功率进度条与 SLA T2S P50/P90/P95/P99 分位条（P99 回退 `stats.summary.t2s_p99_ms`）；info_frame / ecosystem pnl / plugins more_frame / settings spec_frame / new_key_frame 补齐玻璃光影；subs 账号行 120ms 缓动悬停；extra.rs `link` 悬停缓动、mode_chart 环形图例表头 + 迷你占比条、折线范围读数、明细斑马纹与「峰」徽章、`foot_rule` 细分隔线接入 8 个积木。后端 C（`gw-api/src/{admin,callhist,history}.rs`、`gw-runtime/src/{state,picker}.rs`，未触碰 `sub_relay.rs`）：`export_csv` 支持 `OFFSET` 饱和分页；`build_where` 新增 `protocol` 过滤并修剪 `q`；`CallHistQuery` 新增 `protocol` 字段与手写 `Default(limit=100)`；`/api/calls/history`、`/api/calls/export` 透传 `protocol`（忽略空串与 all/ALL）；`/api/stats` 路由新增 `fail`/`fail_pct`（`route_fail_fields`）；`gen_tps` 过滤 NaN/Inf；`percentile_sorted` 边界钳制；history/state 计数全部饱和加；picker `release` inflight 饱和减防 0 回绕锁死并发闸。验证：`cargo check -p gw-desktop --offline` exit 0，gw-desktop 106 warnings（持平）/ gw-api 1；`cargo test -p gw-api -p gw-runtime --offline` exit 0，gw-api **124 passed** / gw-runtime **270 passed**（新增 7 个单测）；verify_0331 全通过无 FAIL（CPU 可见 3.1 / 最小化 0.2 / 恢复 0.2，HWND 85526192）；chk_391 health 0.2.504 ok_today 1720 / failing 2 / ran_today 3372 / degraded 0，日志 400 行 0 异常。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
