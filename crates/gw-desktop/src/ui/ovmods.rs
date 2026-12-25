@@ -47,8 +47,11 @@ fn head_pill(p: &Painter, col: &Colors, right: f32, y: f32, label: &str, fg: Col
     let f = pt::ui_font(11.0);
     let tw = pt::tw(p, label, &f);
     let r = Rect::from_min_size(Pos2::new(right - tw - 20.0, y), Vec2::new(tw + 20.0, 22.0));
-    // v0.2.488：扁平状态胶囊 —— 淡语义底 + 细边，去掉投影与高光线。
-    pt::boxed(p, r, 11, pt::a(fg, if col.dark { 0.16 } else { 0.10 }), Stroke::new(1.0, pt::a(fg, 0.30)));
+    // v0.2.497：状态胶囊恢复语义投影 + 顶部高光线。
+    pt::glow(p, r, 11, fg, if col.dark { 0.20 } else { 0.14 }, 8);
+    pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if col.dark { 0.34 } else { 0.10 }));
+    pt::boxed(p, r, 11, pt::a(fg, if col.dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(fg, 0.34)));
+    pt::top_hl(p, r, 11, col.dark, 0.85);
     p.text(r.center(), Align2::CENTER_CENTER, label, f, fg);
 }
 
@@ -58,8 +61,12 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let dark = col.dark;
     let n = labels.len().max(1) as f32;
     let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+    let tp = ui.painter();
+    // v0.2.497：轨道内凹（顶部内阴影 + 底部高光），滑块恢复投影 / 强调色柔光。
+    tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.08 })));
+    tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
     pt::boxed(
-        ui.painter(),
+        tp,
         rect,
         pt::R_CTRL,
         track_fill,
@@ -81,7 +88,10 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         let hov = resp.hovered();
         let p = ui.painter();
         if on {
-            pt::boxed(p, r, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })));
+            pt::glow(p, r, pt::R_SMALL, col.accent, if dark { 0.24 } else { 0.16 }, 7);
+            pt::shadow(p, r, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.14 }));
+            pt::boxed(p, r, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.40), if dark { 0.92 } else { 0.85 })));
+            pt::top_hl(p, r, pt::R_SMALL, dark, 0.85);
         } else if hov {
             pt::boxed(p, r, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
@@ -199,18 +209,30 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let mut x = lx;
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
-        // v0.2.463：状态胶囊补微投影、顶部高光与三层光晕圆点（晕/环/芯/白芯），与全局 pill() 语言统一。
-        pt::boxed(p, pr, 11, pt::a(col.ok(), if dark { 0.14 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(col.ok(), if dark { 0.42 } else { 0.32 }), col.border, if dark { 0.26 } else { 0.38 })));
+        // v0.2.497：状态胶囊恢复语义光晕 / 微投影 / 顶部高光 / 三层光晕圆点（晕 / 环 / 芯 / 白芯）。
+        let okc = col.ok();
+        pt::glow(p, pr, 11, okc, if dark { 0.22 } else { 0.16 }, 9);
+        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+        pt::boxed(p, pr, 11, pt::a(okc, if dark { 0.16 } else { 0.11 }), Stroke::new(1.0, pt::mix(pt::a(okc, if dark { 0.46 } else { 0.34 }), col.border, if dark { 0.24 } else { 0.36 })));
+        pt::top_hl(p, pr, 11, dark, 0.85);
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
-        p.circle_filled(dc, 3.0, col.ok());
-        pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, col.ok());
+        p.circle_filled(dc, 6.2, pt::a(okc, if dark { 0.14 } else { 0.12 }));
+        p.circle_filled(dc, 4.2, pt::a(okc, if dark { 0.30 } else { 0.26 }));
+        p.circle_filled(dc, 2.8, okc);
+        p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.85, pt::a(Color32::WHITE, 0.68));
+        pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, okc);
         x = pr.max.x + 6.0;
     }
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w + 9.0, pill_h));
-        pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.12 } else { 0.08 }), Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.34 } else { 0.26 }), col.border, if dark { 0.32 } else { 0.42 })));
+        pt::glow(p, pr, 11, col.accent, if dark { 0.20 } else { 0.14 }, 9);
+        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+        pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.38 } else { 0.28 }), col.border, if dark { 0.30 } else { 0.40 })));
+        pt::top_hl(p, pr, 11, dark, 0.85);
         let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
+        p.circle_filled(adc, 5.2, pt::a(col.accent, if dark { 0.16 } else { 0.13 }));
         p.circle_filled(adc, 2.4, col.accent);
+        p.circle_filled(Pos2::new(adc.x - 0.55, adc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
         pt::tl(p, &balance_pool, pr.min.x + 18.0, pr.center().y, 11.0, false, pt::mix(col.ink, col.accent, 0.45));
         x = pr.max.x + 6.0;
     }
@@ -220,9 +242,14 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let tone = if *ok { Tone::Green } else { Tone::Rose };
             let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 29.0, pill_h));
             let tc = if dark { tone.c500() } else { tone.c600() };
-            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.14 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.36 } else { 0.28 }), col.border, if dark { 0.30 } else { 0.42 })));
+            pt::glow(p, pr, 11, tone.c500(), if dark { 0.20 } else { 0.14 }, 9);
+            pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.38 } else { 0.30 }), col.border, if dark { 0.28 } else { 0.40 })));
+            pt::top_hl(p, pr, 11, dark, 0.85);
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
+            p.circle_filled(sdc, 5.2, pt::a(tone.c500(), if dark { 0.16 } else { 0.13 }));
             p.circle_filled(sdc, 2.4, tone.c500());
+            p.circle_filled(Pos2::new(sdc.x - 0.55, sdc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
             pt::tl(p, label, pr.min.x + 18.0, pr.center().y, 11.0, false, tc);
         }
     }
@@ -235,13 +262,19 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let chip_fg = col.ink;
     pt::tl(p, lab1, lx, cy, 12.0, false, muted);
     let cp = Rect::from_min_size(Pos2::new(chip1_x, cy - 11.0), Vec2::new(ep_w, 22.0));
-    // v0.2.426：地址/密钥芯片改为 12 圆角 + 微投影，悬停时叠加强调色描边。
-    pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
-    let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
-    p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     let resp = ui
         .interact(cp, egui::Id::new(("ovm", key, "ep")), Sense::click())
         .on_hover_text(format!("接入地址：{ep}\n点击复制到剪贴板"));
+    // v0.2.497：地址/密钥芯片恢复微投影 + 顶部高光，悬停时叠加强调色描边与柔光。
+    if !resp.hovered() {
+        pt::shadow(p, cp, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.12 }));
+    } else {
+        pt::glow(p, cp, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
+    }
+    pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
+    pt::top_hl(p, cp, pt::R_SMALL, dark, 0.85);
+    let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
+    p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         p.rect_filled(cp, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
@@ -259,7 +292,6 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     };
     pt::tl(p, lab2, k_lab_x, k_cy, 12.0, false, muted);
     let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
-    pt::boxed(p, kr, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     let kresp = ui
         .interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click())
         .on_hover_text(if raw_key.is_empty() {
@@ -267,6 +299,13 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         } else {
             "入口密钥：已脱敏显示\n点击复制完整密钥到剪贴板".to_string()
         });
+    if !kresp.hovered() {
+        pt::shadow(p, kr, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.12 }));
+    } else {
+        pt::glow(p, kr, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
+    }
+    pt::boxed(p, kr, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
+    pt::top_hl(p, kr, pt::R_SMALL, dark, 0.85);
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         p.rect_filled(kr, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
@@ -307,8 +346,34 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         btn_rects[3] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top + btn_h + gap), Vec2::new(bw, btn_h));
     }
     if !compact {
-        // v0.2.495：左右分区的双线改为单条发丝分隔线。
-        p.vline(bx1 - 10.0, egui::Rangef::new(ct + 8.0, bot - 8.0), Stroke::new(1.0, pt::a(col.border, 0.62)));
+        // v0.2.497：分隔线恢复渐隐光带（强调色柔光芯 + 两端渐隐）。
+        let vx = bx1 - 10.0;
+        let vy0 = ct + 8.0;
+        let vy1 = bot - 8.0;
+        let (d0, d1) = (vy0 + 10.0, vy1 - 10.0);
+        p.vline(vx, egui::Rangef::new(d0, d1), Stroke::new(1.0, pt::a(col.accent, if dark { 0.24 } else { 0.18 })));
+        let mut m = egui::Mesh::default();
+        let tr = Color32::TRANSPARENT;
+        let cc = pt::a(col.border, 0.85);
+        let (t0, t1, b0, b1) = (
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx - 0.5, vy0), tr); k },
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx + 0.5, vy0), tr); k },
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx - 0.5, d0), cc); k },
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx + 0.5, d0), cc); k },
+        );
+        let (t2, t3, b2, b3) = (
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx - 0.5, d1), cc); k },
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx + 0.5, d1), cc); k },
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx - 0.5, vy1), tr); k },
+            { let k = m.vertices.len() as u32; m.colored_vertex(Pos2::new(vx + 0.5, vy1), tr); k },
+        );
+        m.add_triangle(t0, t1, b1);
+        m.add_triangle(t0, b1, b0);
+        m.add_triangle(b0, b1, b2);
+        m.add_triangle(b0, b2, t2);
+        m.add_triangle(t2, b2, b3);
+        m.add_triangle(t2, b3, t3);
+        p.add(egui::Shape::mesh(m));
     }
     for (i, (label, icon, tone, primary)) in actions.iter().enumerate() {
         let br = btn_rects[i];
@@ -340,14 +405,19 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let gx = draw_r.center().x - content_w / 2.0;
         let label_x = if badge_ok { gx + 32.0 } else { gx + 20.0 };
         if *primary {
-            let fill = if pressed {
-                pt::mix(col.accent, col.ink, if dark { 0.26 } else { 0.30 })
-            } else if hov {
-                pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.14 })
+            // v0.2.497：主按钮恢复强调色光晕 + 投影；常态用竖向高光渐变贴图，悬停/按压切为实体加深色保持反馈明确。
+            let cr8 = CornerRadius::same(pt::R_CTRL);
+            if pressed {
+                p.rect_filled(draw_r, cr8, pt::mix(col.accent, col.ink, if dark { 0.26 } else { 0.30 }));
             } else {
-                col.accent
-            };
-            p.rect_filled(draw_r, CornerRadius::same(pt::R_CTRL), fill);
+                pt::glow(p, draw_r, pt::R_CTRL, col.accent, if hov { if dark { 0.56 } else { 0.44 } } else { if dark { 0.42 } else { 0.32 } }, 12);
+                pt::shadow(p, draw_r, pt::R_CTRL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.22 }));
+                pt::paint_tex(p, &app.grads.cta, draw_r, pt::R_CTRL, Stroke::new(1.0, pt::a(pt::mix(col.accent, Color32::WHITE, 0.35), if dark { 0.42 } else { 0.50 })));
+                if hov {
+                    p.rect_filled(draw_r, cr8, pt::a(if dark { Color32::WHITE } else { col.ink }, if dark { 0.08 } else { 0.10 }));
+                }
+            }
+            pt::top_hl(p, draw_r, pt::R_CTRL, false, 0.55);
             let fg = pt::primary_fg(col);
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
@@ -366,6 +436,11 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             } else {
                 base
             };
+            // v0.2.497：次按钮恢复投影 + 顶部高光 + 悬停强调色柔光。
+            if !pressed {
+                pt::glow(p, draw_r, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.20 } * if hov { 1.0 } else { 0.0 }, 11);
+                pt::shadow(p, draw_r, pt::R_CTRL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
+            }
             pt::boxed(
                 p,
                 draw_r,
@@ -373,16 +448,19 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
                 fill,
                 Stroke::new(1.0, if pressed || hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }),
             );
+            pt::top_hl(p, draw_r, pt::R_CTRL, dark, 0.9);
             let fg = col.ink;
             let tone_c = if dark { tone.c500() } else { tone.c600() };
             let ic = tone_c;
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
+                pt::shadow(p, bb, 7, [0, 1], 3, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
                 p.rect_filled(
                     bb,
                     CornerRadius::same(7),
                     pt::a(tone.c500(), if dark { if hov || pressed { 0.28 } else { 0.19 } } else { if hov || pressed { 0.18 } else { 0.12 } }),
                 );
+                pt::top_hl(p, bb, 7, dark, 0.75);
                 pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(14.0)), *icon, ic, 1.6);
             } else {
                 pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, ic, 1.5);
@@ -466,26 +544,31 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let lift = -1.0 * lift_e;
         let draw = cr.translate(Vec2::new(0.0, lift));
         let tone_c = if dark { tone.c500() } else { tone.c600() };
-        // v0.2.495：瓦片与卡片同一阴影层级（发丝落影），悬停不再发光，只浅染语义色描边；去掉与图标重复的左侧色标。
+        // v0.2.497：瓦片恢复光影 —— 语义色渐变底纹 + 两层落影 + 顶部高光；悬停叠语义色光晕与外发光。
         let tex = &app.grads.tone[i % app.grads.tone.len()];
-        pt::card_elev(p, draw, dark, lift_e);
-        let edge = if hov { pt::a(pt::mix(col.border, tone.c500(), 0.55), if dark { 0.78 } else { 0.64 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
+        pt::card_elev(p, draw, dark, lift_e.max(0.35));
+        if hov {
+            pt::glow(p, draw, pt::R_CARD, tone.c500(), if dark { 0.34 } else { 0.24 } * lift_e.max(0.0), 12);
+        }
+        let edge = if hov { pt::a(pt::mix(col.border, tone.c500(), 0.60), if dark { 0.82 } else { 0.70 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.88 }) };
         pt::paint_tex(p, tex, draw, pt::R_CARD, Stroke::new(1.0, edge));
+        pt::top_hl(p, draw, pt::R_CARD, dark, 0.95);
         pt::tl(p, label, draw.min.x + 15.0, draw.min.y + 19.0, 11.5, true, col.muted);
-        // 图标容器：扁平语义淡底 + 细边
+        // 图标容器：语义色淡底 + 细边 + 彩色投影 + 顶部高光
         let ib = Rect::from_min_size(Pos2::new(draw.max.x - 44.0, draw.min.y + 11.0), Vec2::splat(30.0));
-        // v0.2.490：图标容器恢复语义色淡底 + 同色细边（悬停加深），图标为饱和语义色。
+        pt::shadow(p, ib, 9, [0, 2], 5, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
         p.rect_filled(
             ib,
             CornerRadius::same(9),
-            pt::a(tone.c500(), if dark { if hov { 0.26 } else { 0.17 } } else { if hov { 0.17 } else { 0.11 } }),
+            pt::a(tone.c500(), if dark { if hov { 0.28 } else { 0.19 } } else { if hov { 0.18 } else { 0.12 } }),
         );
         p.rect_stroke(
             ib,
             CornerRadius::same(9),
-            Stroke::new(1.0, pt::a(tone.c500(), if dark { if hov { 0.60 } else { 0.38 } } else { if hov { 0.50 } else { 0.30 } })),
+            Stroke::new(1.0, pt::a(tone.c500(), if dark { if hov { 0.62 } else { 0.42 } } else { if hov { 0.52 } else { 0.32 } })),
             StrokeKind::Inside,
         );
+        pt::top_hl(p, ib, 9, dark, 0.8);
         pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), *icon, tone_c, 1.55);
         let v = if do_count {
             ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.4) as f64
@@ -515,7 +598,10 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             p.rect_filled(trk, CornerRadius::same(2), pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
             let fw = (trk.width() * ratio).max(4.0).min(trk.width());
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
-            p.rect_filled(fill, CornerRadius::same(2), if dark { tone.c500() } else { tone.c600() });
+            // v0.2.497：进度条恢复柔光 + 微高光。
+            pt::glow(p, fill, 2, tone.c500(), if dark { 0.50 } else { 0.34 }, 6);
+            p.rect_filled(fill, CornerRadius::same(2), if dark { pt::mix(tone.c500(), Color32::WHITE, 0.12) } else { tone.c600() });
+            p.hline(egui::Rangef::new(fill.min.x + 2.0, fill.max.x - 2.0), fill.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, 0.34)));
         }
         // v0.2.495：去掉悬停时右下角浮现的「→」贴片（整卡可点 + 指针已足够表达可跳转）。
         if resp.clicked() {

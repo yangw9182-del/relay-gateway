@@ -172,8 +172,15 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
     } else {
         (base_fill, pt::a(input_border, 0.95), col.muted)
     };
-    // v0.2.495：扁平化 —— 去掉投影 / 顶部高光线 / 选中外圈，状态只靠底色 + 描边 + 文字色区分。
+    // v0.2.497：恢复投影 / 顶部高光线 / 选中强调色外圈。
+    if active {
+        pt::glow(p, r, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 }, 9);
+    } else if hov {
+        pt::glow(p, r, pt::R_CTRL, col.accent, if dark { 0.20 } else { 0.14 }, 9);
+    }
+    pt::shadow(p, r, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
     pt::boxed(p, r, pt::R_CTRL, bg, Stroke::new(1.0, bd));
+    pt::top_hl(p, r, pt::R_CTRL, dark, 0.9);
     let mut tx = r.min.x + 10.0;
     if let Some(ic) = icon {
         pt::icon(p, Rect::from_center_size(Pos2::new(tx + 7.0, pcy), Vec2::splat(14.0)), ic, fg, if active || hov { 1.62 } else { 1.4 });
@@ -205,12 +212,15 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    // v0.2.495：页头工具按钮扁平化（发丝描边 + 悬停淡染），不再投影与顶部高光。
+    // v0.2.497：页头工具按钮恢复光影 —— 投影 + 顶部高光 + 悬停强调色光晕。
+    pt::glow(&p, rr, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 } * if hov { 1.0 } else { 0.0 }, 10);
+    pt::shadow(&p, rr, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
     if hov {
         pt::boxed(&p, rr, pt::R_CTRL, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
     } else {
         pt::boxed(&p, rr, pt::R_CTRL, base_fill, Stroke::new(1.0, pt::a(input_border, 0.9)));
     }
+    pt::top_hl(&p, rr, pt::R_CTRL, dark, 0.9);
     pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(15.0)), Icon::Refresh, if hov { col.accent } else { muted }, if hov { 1.65 } else { 1.5 });
     if resp.clicked() {
         out.force = true;
@@ -230,6 +240,8 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let locked = app.dash.locked;
+    pt::glow(&p, lr, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 } * if locked { 1.0 } else if lhov { 0.7 } else { 0.0 }, 10);
+    pt::shadow(&p, lr, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
     if locked {
         pt::boxed(&p, lr, pt::R_CTRL, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
     } else if lhov {
@@ -237,6 +249,7 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     } else {
         pt::boxed(&p, lr, pt::R_CTRL, base_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
     }
+    pt::top_hl(&p, lr, pt::R_CTRL, dark, 0.9);
     let lic = if locked || lhov {
         col.accent
     } else {
@@ -277,9 +290,20 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let seg_w: f32 = item_w.iter().sum::<f32>() + 6.0;
     let seg_h = 31.0;
     let seg = Rect::from_min_size(Pos2::new(rx - seg_w, pcy - seg_h / 2.0), Vec2::new(seg_w, seg_h));
-    // v0.2.495：分段控件扁平化 —— 淡轨道 + 发丝描边，选中块为中性表面 + 细边，不再发光。
+    // v0.2.497：分段控件轨道置于浅凹槽（顶部内阴影 + 底部高光），滑块恢复投影与柔光。
     let track_fill = pt::mix(base_fill, col.ink, if dark { 0.085 } else { 0.05 });
+    pt::shadow(&p, seg, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
     pt::boxed(&p, seg, pt::R_CTRL, track_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
+    p.hline(
+        egui::Rangef::new(seg.min.x + pt::R_CTRL as f32, seg.max.x - pt::R_CTRL as f32),
+        seg.min.y + 1.0,
+        Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 })),
+    );
+    p.hline(
+        egui::Rangef::new(seg.min.x + pt::R_CTRL as f32, seg.max.x - pt::R_CTRL as f32),
+        seg.max.y - 0.5,
+        Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.70 })),
+    );
     let mut sx = seg.min.x + 3.0;
     for (i, (pid, id, label)) in presets.iter().enumerate() {
         let active = app.dash.preset == *pid;
@@ -297,8 +321,12 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if active {
-            let thumb = if dark { pt::mix(col.elevated, col.ink, 0.06) } else { col.surface };
-            pt::boxed(&p, ir, pt::R_SMALL, thumb, Stroke::new(1.0, pt::a(pt::mix(input_border, col.accent, 0.40), if dark { 0.90 } else { 0.85 })));
+            // v0.2.497：选中滑块恢复投影 + 强调色柔光 + 顶部高光。
+            let thumb = if dark { pt::mix(col.elevated, col.accent, 0.10) } else { col.surface };
+            pt::glow(&p, ir, pt::R_SMALL, col.accent, if dark { 0.26 } else { 0.18 }, 8);
+            pt::shadow(&p, ir, pt::R_SMALL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.14 }));
+            pt::boxed(&p, ir, pt::R_SMALL, thumb, Stroke::new(1.0, pt::a(pt::mix(input_border, col.accent, 0.55), if dark { 0.92 } else { 0.86 })));
+            pt::top_hl(&p, ir, pt::R_SMALL, dark, 0.9);
         } else if hov {
             pt::boxed(&p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.07 } else { 0.05 }), Stroke::NONE);
         }
@@ -340,8 +368,15 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         base_fill
     };
     let chip_bd = if chip_active { pt::a(col.accent, 0.55) } else if cr.hovered() { pt::a(col.accent, 0.42) } else { pt::a(input_border, 0.95) };
-    // v0.2.495：芯片扁平化 —— 与页头其它控件统一为发丝描边，无投影与高光线。
+    // v0.2.497：芯片恢复投影 + 顶部高光 + 展开态强调色柔光。
+    if chip_active {
+        pt::glow(&p, chip, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 }, 10);
+    } else if cr.hovered() {
+        pt::glow(&p, chip, pt::R_CTRL, col.accent, if dark { 0.18 } else { 0.12 }, 10);
+    }
+    pt::shadow(&p, chip, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.11 }));
     pt::boxed(&p, chip, pt::R_CTRL, chip_bg, Stroke::new(1.0, chip_bd));
+    pt::top_hl(&p, chip, pt::R_CTRL, dark, 0.9);
     let ib = Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(18.0));
     p.rect_filled(ib, CornerRadius::same(pt::R_SMALL), if chip_active { pt::a(col.accent, if dark { 0.20 } else { 0.12 }) } else { pt::mix(base_fill, col.ink, if dark { 0.06 } else { 0.035 }) });
     pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(12.5)), Icon::Grid, if chip_active || cr.hovered() { col.accent } else { ink }, if chip_active || cr.hovered() { 1.6 } else { 1.4 });
@@ -507,6 +542,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             // v0.2.495：统一卡片语言 —— 所有模块（含控制总览）同一中性卡面 + 发丝描边 + 单层发丝落影，悬停仅抬升 1.5px。
             let cr = pt::R_CARD;
             pt::card_elev(&p, r, dark, if lift_fx { lift_e } else { 0.0 });
+            // v0.2.497：悬停时叠加强调色外发光（随抬升动画渐入）。
+            if hover_edge {
+                pt::glow(&p, r, cr, col.accent, (if dark { 0.30 } else { 0.22 }) * lift_e.max(0.0), 14);
+            }
             let bd = if hovered && hover_edge { pt::a(col.accent, if dark { 0.6 } else { 0.5 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.9 }) };
             let fill = if glass {
                 let base = if dark { col.elevated } else { col.surface };
@@ -516,6 +555,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             };
             p.rect_filled(r, CornerRadius::same(cr), fill);
             p.rect(r, CornerRadius::same(cr), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+            // v0.2.497：卡面顶部高光线 —— 让中性卡面重新有"受光"的立体感。
+            pt::top_hl(&p, r, cr, dark, 0.95);
             if glass {
                 // 顶部玻璃高光
                 let sheen = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + (r.height() * 0.38).min(64.0)));
@@ -655,11 +696,17 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if is_open {
+                    pt::glow(&p, br, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.20 }, 8);
                     p.rect_filled(br, CornerRadius::same(pt::R_SMALL), col.accent_soft(if dark { 52 } else { 36 }));
                     p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.34 })), StrokeKind::Inside);
+                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.85);
                 } else if resp.hovered() {
                     let is_close = *tag == "close";
+                    if is_close {
+                        pt::glow(&p, br, pt::R_SMALL, Tone::Rose.c500(), if dark { 0.34 } else { 0.22 }, 8);
+                    }
                     p.rect_filled(br, CornerRadius::same(pt::R_SMALL), if is_close { pt::a(Tone::Rose.c500(), if dark { 0.22 } else { 0.12 }) } else { col.soft(if dark { 78 } else { 66 }) });
+                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.7);
                 }
                 let ic_col = if is_open { col.accent } else if resp.hovered() { if *tag == "close" { Tone::Rose.c600() } else { col.ink } } else { col.muted };
                 pt::icon(&p, Rect::from_center_size(br.center(), Vec2::splat(13.5)), *icon, ic_col, if resp.hovered() || is_open { 1.55 } else { 1.4 });
