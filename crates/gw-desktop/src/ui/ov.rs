@@ -706,11 +706,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                             .collect();
                     }
                 }
-                // v0.2.476：标题左侧加 3×12 强调色刻度与柔光晕，与全局卡片标题语言统一。
-                let tk = Rect::from_min_size(Pos2::new(rect.min.x + 9.0 + tdx, tcy + tdy - 6.0), Vec2::new(3.0, 12.0));
-                p.rect_filled(Rect::from_center_size(tk.center(), Vec2::new(9.0, 18.0)), CornerRadius::same(4), pt::a(col.accent, if dark { 0.16 } else { 0.11 }));
-                p.rect_filled(tk, CornerRadius::same(2), col.accent);
-                pt::tl(&p, &shown, rect.min.x + 17.0 + tdx, tcy + tdy, 12.5, true, col.ink);
+                // v0.2.492：标题左侧 3×12 强调色刻度（去掉柔光晕，更克制）。
+                let tk = Rect::from_min_size(Pos2::new(rect.min.x + 12.0 + tdx, tcy + tdy - 6.0), Vec2::new(3.0, 12.0));
+                p.rect_filled(tk, CornerRadius::same(1), col.accent);
+                pt::tl(&p, &shown, rect.min.x + 20.0 + tdx, tcy + tdy, 12.5, true, col.ink);
                 // 标题旁副标题（模块说明）
                 if !tpl.desc.is_empty() {
                     let sf = pt::ui_font(11.0);
@@ -718,7 +717,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     let sub_max = title_area_w - stw - 12.0;
                     if sub_max > 30.0 {
                         let sd = fit_text(&p, tpl.desc, sub_max, &sf);
-                        p.text(Pos2::new(rect.min.x + 16.0 + stw + 10.0 + tdx, tcy + tdy), Align2::LEFT_CENTER, sd, sf, col.muted);
+                        p.text(Pos2::new(rect.min.x + 19.0 + stw + 10.0 + tdx, tcy + tdy), Align2::LEFT_CENTER, sd, sf, col.muted);
                     }
                 }
                 if motion.glass {
@@ -746,24 +745,13 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if is_open {
-                    pt::shadow(&p, br, 8, [0, 2], 7, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
-                    pt::shadow(&p, br, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
-                    p.rect_filled(br, CornerRadius::same(8), col.accent_soft(if dark { 52 } else { 36 }));
-                    p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.46 } else { 0.36 })), StrokeKind::Inside);
-                    p.rect_stroke(
-                        Rect::from_min_size(br.min - Vec2::splat(1.5), br.size() + Vec2::splat(3.0)),
-                        CornerRadius::same(9),
-                        Stroke::new(1.0, pt::a(col.accent, if dark { 0.20 } else { 0.14 })),
-                        StrokeKind::Inside,
-                    );
-                    p.hline(egui::Rangef::new(br.min.x + 6.0, br.max.x - 6.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 28 } else { 90 })));
+                    p.rect_filled(br, CornerRadius::same(6), col.accent_soft(if dark { 52 } else { 36 }));
+                    p.rect_stroke(br, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.34 })), StrokeKind::Inside);
                 } else if resp.hovered() {
                     let is_close = *tag == "close";
                     let hc = if is_close { Tone::Rose.c500() } else { col.ink };
-                    pt::shadow(&p, br, 8, [0, 1], 3, if is_close { pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.16 }) } else { Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }) });
-                    p.rect_filled(br, CornerRadius::same(8), if is_close { pt::a(Tone::Rose.c500(), if dark { 0.22 } else { 0.12 }) } else { col.soft(if dark { 78 } else { 66 }) });
-                    p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, pt::a(hc, if is_close { if dark { 0.40 } else { 0.30 } } else { if dark { 0.24 } else { 0.18 } })), StrokeKind::Inside);
-                    p.hline(egui::Rangef::new(br.min.x + 6.0, br.max.x - 6.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 70 })));
+                    p.rect_filled(br, CornerRadius::same(6), if is_close { pt::a(Tone::Rose.c500(), if dark { 0.22 } else { 0.12 }) } else { col.soft(if dark { 78 } else { 66 }) });
+                    p.rect_stroke(br, CornerRadius::same(6), Stroke::new(1.0, pt::a(hc, if is_close { if dark { 0.40 } else { 0.30 } } else { if dark { 0.24 } else { 0.18 } })), StrokeKind::Inside);
                 }
                 let ic_col = if is_open { col.accent } else if resp.hovered() { if *tag == "close" { Tone::Rose.c600() } else { col.ink } } else { col.muted };
                 pt::icon(&p, Rect::from_center_size(br.center(), Vec2::splat(13.5)), *icon, ic_col, if resp.hovered() || is_open { 1.55 } else { 1.4 });

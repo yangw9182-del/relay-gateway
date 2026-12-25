@@ -54,23 +54,22 @@ fn head_pill(p: &Painter, col: &Colors, right: f32, y: f32, label: &str, fg: Col
 
 #[allow(clippy::too_many_arguments)]
 fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: usize) -> Option<usize> {
-    // v0.2.428：时间窗口改为带轨道的分段控件（参照 shadcn SegmentedControl / egui_sauge）——
-    // 轨道内嵌细边与浅投影，选中项为强调色晕染滑块 + 顶部高光。
+    // v0.2.492：分段控件扁平化 —— 淡轨道 + 白色 / 提亮滑块 + 细边，无投影、无高光线。
     let dark = col.dark;
     let n = labels.len().max(1) as f32;
     let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
-    // v0.2.488：分段控件扁平化 —— 纯中性轨道 + 单层描边，去掉投影 / 凹线 / 高光线。
     pt::boxed(
         ui.painter(),
         rect,
-        12,
+        9,
         track_fill,
-        Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 })),
+        Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })),
     );
     let inset = 3.0;
     let inner = rect.shrink(inset);
     let cw = (inner.width() / n).floor();
     let mut hit = None;
+    let thumb_bg = if dark { pt::mix(col.surface, col.ink, 0.12) } else { col.surface };
     for (i, l) in labels.iter().enumerate() {
         let r = Rect::from_min_size(Pos2::new(inner.min.x + i as f32 * cw, inner.min.y), Vec2::new(cw, inner.height()));
         let resp = ui.interact(r, egui::Id::new(("ovseg", rect.min.x as i32, rect.min.y as i32, i, active)), Sense::click())
@@ -82,12 +81,11 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         let hov = resp.hovered();
         let p = ui.painter();
         if on {
-            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
-            pt::boxed(p, r, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.52 } else { 0.42 })));
+            pt::boxed(p, r, 6, thumb_bg, Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })));
         } else if hov {
-            pt::boxed(p, r, 9, pt::mix(track_fill, col.accent, if dark { 0.12 } else { 0.07 }), Stroke::new(1.0, pt::a(col.accent, 0.26)));
+            pt::boxed(p, r, 6, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
-        p_text(p, l, r.center(), 11.0, on, if on { col.accent } else if hov { col.ink } else { col.muted });
+        p_text(p, l, r.center(), 11.0, on, if on { col.ink } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             hit = Some(i);
         }
@@ -196,9 +194,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     // v0.2.426：主视觉标题区重做 —— 强调色眉标、双层光晕竖条与 22pt 主标题，视觉锚点更突出。
     let ty = top + 29.0;
     pt::tmono_l(p, "LOCAL GATEWAY · CONTROL", lx, top + 6.0, 9.0, pt::a(col.accent, 0.80));
-    p.rect_filled(Rect::from_min_size(Pos2::new(lx - 3.0, ty - 13.0), Vec2::new(9.0, 26.0)), CornerRadius::same(5), col.accent_soft(18));
-    p.rect_filled(Rect::from_min_size(Pos2::new(lx - 1.0, ty - 11.0), Vec2::new(5.0, 22.0)), CornerRadius::same(3), col.accent_soft(30));
-    p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 11.0), Vec2::new(3.0, 22.0)), CornerRadius::same(2), col.accent);
+    p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 11.0), Vec2::new(3.0, 22.0)), CornerRadius::same(1), col.accent);
     pt::tl(p, "控制总览", lx + 13.0, ty, 22.0, true, col.ink);
 
     // 状态胶囊行
@@ -207,27 +203,18 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
         // v0.2.463：状态胶囊补微投影、顶部高光与三层光晕圆点（晕/环/芯/白芯），与全局 pill() 语言统一。
-        pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
-        pt::boxed(p, pr, 11, pt::a(col.ok(), if dark { 0.16 } else { 0.12 }), Stroke::new(1.0, pt::mix(pt::a(col.ok(), if dark { 0.44 } else { 0.34 }), col.border, if dark { 0.22 } else { 0.34 })));
-        p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 76 })));
+        pt::boxed(p, pr, 11, pt::a(col.ok(), if dark { 0.14 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(col.ok(), if dark { 0.42 } else { 0.32 }), col.border, if dark { 0.26 } else { 0.38 })));
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
-        p.circle_filled(dc, 6.2, pt::a(col.ok(), if dark { 0.24 } else { 0.18 }));
-        p.circle_stroke(dc, 4.2, Stroke::new(1.0, pt::a(col.ok(), 0.42)));
         p.circle_filled(dc, 3.0, col.ok());
-        p.circle_filled(Pos2::new(dc.x - 0.8, dc.y - 0.8), 0.95, Color32::from_white_alpha(if dark { 120 } else { 180 }));
         pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, col.ok());
         x = pr.max.x + 6.0;
     }
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w + 9.0, pill_h));
-        pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
-        pt::boxed(p, pr, 11, pt::mix(col.surface, col.accent, if dark { 0.18 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.44 } else { 0.34 }), col.border, if dark { 0.20 } else { 0.30 })));
-        p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 72 })));
+        pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.12 } else { 0.08 }), Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.34 } else { 0.26 }), col.border, if dark { 0.32 } else { 0.42 })));
         let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
-        p.circle_filled(adc, 4.6, pt::a(col.accent, if dark { 0.22 } else { 0.16 }));
         p.circle_filled(adc, 2.4, col.accent);
-        p.circle_filled(Pos2::new(adc.x - 0.6, adc.y - 0.6), 0.75, Color32::from_white_alpha(if dark { 90 } else { 160 }));
-        pt::tl(p, &balance_pool, pr.min.x + 18.0, pr.center().y, 11.0, false, col.accent);
+        pt::tl(p, &balance_pool, pr.min.x + 18.0, pr.center().y, 11.0, false, pt::mix(col.ink, col.accent, 0.45));
         x = pr.max.x + 6.0;
     }
     if let Some((label, ok)) = &st_pill {
@@ -236,13 +223,9 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let tone = if *ok { Tone::Green } else { Tone::Rose };
             let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 29.0, pill_h));
             let tc = if dark { tone.c500() } else { tone.c600() };
-            pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
-            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.18 } else { 0.12 }), Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.42 } else { 0.32 }), col.border, if dark { 0.22 } else { 0.34 })));
-            p.hline(egui::Rangef::new(pr.min.x + 7.0, pr.max.x - 7.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 72 })));
+            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.14 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.36 } else { 0.28 }), col.border, if dark { 0.30 } else { 0.42 })));
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
-            p.circle_filled(sdc, 4.6, pt::a(tone.c500(), if dark { 0.24 } else { 0.18 }));
             p.circle_filled(sdc, 2.4, tone.c500());
-            p.circle_filled(Pos2::new(sdc.x - 0.6, sdc.y - 0.6), 0.75, Color32::from_white_alpha(if dark { 90 } else { 160 }));
             pt::tl(p, label, pr.min.x + 18.0, pr.center().y, 11.0, false, tc);
         }
     }
@@ -256,9 +239,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     pt::tl(p, lab1, lx, cy, 12.0, false, muted);
     let cp = Rect::from_min_size(Pos2::new(chip1_x, cy - 11.0), Vec2::new(ep_w, 22.0));
     // v0.2.426：地址/密钥芯片改为 12 圆角 + 微投影，悬停时叠加强调色描边。
-    pt::shadow(p, cp, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
-    pt::boxed(p, cp, 12, chip_bg, Stroke::new(1.0, chip_bd));
-    p.hline(egui::Rangef::new(cp.min.x + 8.0, cp.max.x - 8.0), cp.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 80 })));
+    pt::boxed(p, cp, 8, chip_bg, Stroke::new(1.0, chip_bd));
     let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     let resp = ui
@@ -266,9 +247,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         .on_hover_text(format!("接入地址：{ep}\n点击复制到剪贴板"));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        pt::shadow(p, cp, 12, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
-        p.rect_filled(cp, CornerRadius::same(12), pt::mix(chip_bg, col.accent, if dark { 0.14 } else { 0.08 }));
-        p.rect(cp, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
+        p.rect_filled(cp, CornerRadius::same(8), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
+        p.rect(cp, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, if resp.hovered() { col.accent } else { muted }, 1.25);
     if resp.clicked() {
@@ -282,9 +262,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     };
     pt::tl(p, lab2, k_lab_x, k_cy, 12.0, false, muted);
     let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
-    pt::shadow(p, kr, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
-    pt::boxed(p, kr, 12, chip_bg, Stroke::new(1.0, chip_bd));
-    p.hline(egui::Rangef::new(kr.min.x + 8.0, kr.max.x - 8.0), kr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 80 })));
+    pt::boxed(p, kr, 8, chip_bg, Stroke::new(1.0, chip_bd));
     let kresp = ui
         .interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click())
         .on_hover_text(if raw_key.is_empty() {
@@ -294,9 +272,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         });
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        pt::shadow(p, kr, 12, [0, 2], 8, pt::a(col.accent, if dark { 0.28 } else { 0.18 }));
-        p.rect_filled(kr, CornerRadius::same(12), pt::mix(chip_bg, col.accent, if dark { 0.14 } else { 0.08 }));
-        p.rect(kr, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
+        p.rect_filled(kr, CornerRadius::same(8), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
+        p.rect(kr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
     let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
@@ -367,7 +344,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let fill = if hov { pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.14 }) } else { base };
             let sk = if hov { pt::a(col.accent, if dark { 0.56 } else { 0.40 }) } else { Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 26 }) };
             let _ = sk;
-            p.rect_filled(draw_r, CornerRadius::same(10), fill);
+            p.rect_filled(draw_r, CornerRadius::same(8), fill);
             let fg = pt::primary_fg(col);
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
@@ -380,8 +357,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         } else {
             let base = if dark { col.elevated } else { col.surface };
             let fill = if hov { col.hover() } else { base };
-            pt::shadow(p, draw_r, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 12 }));
-            pt::boxed(p, draw_r, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
+            pt::boxed(p, draw_r, 8, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }));
             let fg = col.ink;
             // v0.2.490：图标徽章恢复各自语义色（淡语义底 + 语义色图标，悬停加深）。
             let tone_c = if dark { tone.c500() } else { tone.c600() };
@@ -578,10 +554,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         m_total += pt::tw(p, label, &mf) + 16.0;
     }
     let mtrack = Rect::from_min_size(Pos2::new(r.max.x - m_total, r.min.y), Vec2::new(m_total, 30.0));
-    pt::shadow(p, mtrack, 12, [0, 2], 6, Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 38 } else { 12 }));
-    pt::boxed(p, mtrack, 12, track_fill, Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.10 } else { 0.05 })));
-    p.hline(egui::Rangef::new(mtrack.min.x + 7.0, mtrack.max.x - 7.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.08 })));
-    p.hline(egui::Rangef::new(mtrack.min.x + 7.0, mtrack.max.x - 7.0), mtrack.max.y - 1.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 80 })));
+    pt::boxed(p, mtrack, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })));
     let mut mx = mtrack.min.x + m_inset;
     for (mid, label) in modes.iter() {
         let active = mode == *mid;
@@ -596,18 +569,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let hov = resp.hovered();
         let pa = ui.painter();
         if active {
-            let thumb = pt::mix(col.surface, col.accent, if dark { 0.22 } else { 0.11 });
-            pt::shadow(pa, mr, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
-            pt::shadow(pa, mr, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 58 } else { 18 }));
-            pt::boxed(pa, mr, 9, thumb, Stroke::new(1.0, pt::a(col.accent, if dark { 0.58 } else { 0.48 })));
-            pa.hline(egui::Rangef::new(mr.min.x + 6.0, mr.max.x - 6.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 34 } else { 92 })));
-            pa.hline(egui::Rangef::new(mr.min.x + 8.0, mr.max.x - 8.0), mr.max.y - 1.5, Stroke::new(1.0, pt::a(col.accent, 0.32)));
+            let thumb = if dark { pt::mix(col.surface, col.ink, 0.12) } else { col.surface };
+            pt::boxed(pa, mr, 6, thumb, Stroke::new(1.0, pt::a(col.border, if dark { 0.95 } else { 0.85 })));
         } else if hov {
-            pt::shadow(pa, mr, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 10 }));
-            pt::boxed(pa, mr, 9, pt::mix(track_fill, col.accent, if dark { 0.16 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.30)));
-            pa.hline(egui::Rangef::new(mr.min.x + 6.0, mr.max.x - 6.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 66 })));
+            pt::boxed(pa, mr, 6, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, mf.clone(), if active { col.accent } else if hov { col.ink } else { col.muted });
+        p.text(mr.center(), Align2::CENTER_CENTER, *label, if active { pt::bold_font(11.0) } else { mf.clone() }, if active || hov { col.ink } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -660,7 +627,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let rate = if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
             let c = Pos2::new(body.center().x, body.center().y);
             let rad = (body.width().min(body.height()) * 0.34).clamp(24.0, 60.0);
-            ch::donut(p, c, rad, 10.0, &[(sum_ok, Tone::Green.c500()), (sum_fail, Tone::Rose.c500())], &format!("{rate:.0}%"), "成功率", col);
+            ch::donut(p, c, rad, 7.0, &[(sum_ok, Tone::Green.c500()), (sum_fail, Tone::Rose.c500())], &format!("{rate:.0}%"), "成功率", col);
             ch::badge(p, body.min.x + 4.0, body.min.y + 10.0, &format!("成功 {}", fmt_int(sum_ok as i64)), Tone::Green.c600(), pt::a(Tone::Green.c500(), if dark { 0.18 } else { 0.12 }));
             ch::badge(p, body.min.x + 4.0, body.min.y + 32.0, &format!("失败 {}", fmt_int(sum_fail as i64)), Tone::Rose.c600(), pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
         }
@@ -670,8 +637,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let f = pt::ui_font(11.0);
             let fh = pt::bold_font(10.6);
             let head = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
-            p.rect_filled(head, CornerRadius::same(6), pt::mix(col.surface, col.ink, if dark_d { 0.06 } else { 0.035 }));
-            p.hline(egui::Rangef::new(head.min.x + 6.0, head.max.x - 6.0), head.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark_d { 16 } else { 70 })));
+            p.hline(egui::Rangef::new(head.min.x, head.max.x), head.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
             p.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
             p.text(Pos2::new(head.max.x - 90.0, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
             p.text(Pos2::new(head.max.x - 11.0, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
@@ -922,7 +888,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let cy0 = div_y + 14.0;
             let rad = ((top_h - 4.0) * 0.5 - 3.5).clamp(18.0, 34.0);
             let c = Pos2::new(body.min.x + 14.0 + rad + 3.5, body.min.y + top_h * 0.5);
-            ch::donut(p, c, rad, 8.0, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
+            ch::donut(p, c, rad, 6.5, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
             let lx = c.x + rad + 3.5 + 16.0;
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
@@ -934,9 +900,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     break;
                 }
                 let dc = Pos2::new(lx + 3.0, yy);
-                p.circle_filled(dc, 5.6, pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
                 p.circle_filled(dc, 3.0, tone.c500());
-                p.circle_filled(Pos2::new(dc.x - 0.8, dc.y - 0.8), 0.95, Color32::from_white_alpha(if dark { 150 } else { 200 }));
                 let leg_tip = match k {
                     "通配兜底" => format!("通配模型兜底：{}（找不到精确匹配的模型时是否允许按通配规则回退）", v),
                     "代理作用域" => format!("代理作用域：{}（{}，当前出口代理范围）", v, if scope.is_empty() { "未设置".to_string() } else { scope.clone() }),
@@ -954,9 +918,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
             // 分隔线
             if div_y + 34.0 < body.max.y {
-                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.65)));
-                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
-                p.rect_filled(Rect::from_min_size(Pos2::new(body.min.x + 2.0, div_y - 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
+                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.70)));
             }
             if cy0 + 12.0 < body.max.y {
                 p.text(Pos2::new(body.min.x + 2.0, cy0), Align2::LEFT_CENTER, "活跃代理地区 Top 5", pt::bold_font(11.0), col.muted);
@@ -1003,15 +965,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let tx0 = body.min.x + 34.0;
                     let tx1 = body.max.x - 44.0;
                     if tx1 > tx0 {
-                        let trk = Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx1, by + 3.0));
-                        p.rect_filled(trk, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.10 } else { 0.06 }));
-                        p.rect_stroke(trk, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, 0.48)), StrokeKind::Inside);
-                        let wfill = ((tx1 - tx0) * (n / mx_n).clamp(0.0, 1.0) as f32).max(3.0);
-                        let bar = Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx0 + wfill, by + 3.0));
-                        pt::paint_tex_cr(p, &app.grads.region, bar, CornerRadius::same(3), Stroke::NONE);
-                        let dc = Pos2::new(bar.max.x - 1.5, by);
-                        p.circle_filled(dc, 3.2, pt::a(col.accent, if dark { 0.30 } else { 0.22 }));
-                        p.circle_filled(dc, 1.5, Color32::from_white_alpha(if dark { 190 } else { 225 }));
+                        let trk = Rect::from_min_max(Pos2::new(tx0, by - 2.0), Pos2::new(tx1, by + 2.0));
+                        p.rect_filled(trk, CornerRadius::same(2), pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.06 }));
+                        let wfill = ((tx1 - tx0) * (n / mx_n).clamp(0.0, 1.0) as f32).max(2.5);
+                        let bar = Rect::from_min_max(Pos2::new(tx0, by - 2.0), Pos2::new(tx0 + wfill, by + 2.0));
+                        p.rect_filled(bar, CornerRadius::same(2), pt::a(col.accent, 0.85));
                     }
                     pt::tmono_r(p, &fmt_int(n as i64), body.max.x - 2.0, by, 10.5, col.muted);
                     by += 15.5;
