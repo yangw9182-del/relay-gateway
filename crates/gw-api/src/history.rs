@@ -90,6 +90,13 @@ impl RouteMetric {
         if v.is_empty() {
             return 0;
         }
+        // NaN / 负值 / 0 百分位夹到首个元素，+Inf / >=100 夹到末元素。
+        if p.is_nan() || p <= 0.0 {
+            return v[0] as u64;
+        }
+        if p >= 100.0 {
+            return *v.last().unwrap_or(&0) as u64;
+        }
         let n = v.len();
         let idx = ((p / 100.0 * n as f64).ceil() as usize)
             .saturating_sub(1)
@@ -214,9 +221,9 @@ impl HistStore {
             .entry((Arc::from(gid), Arc::from(model), h))
             .or_insert((0, 0));
         if ok {
-            e.0 += 1;
+            e.0 = e.0.saturating_add(1);
         } else {
-            e.1 += 1;
+            e.1 = e.1.saturating_add(1);
         }
     }
 
@@ -228,11 +235,10 @@ impl HistStore {
         let day: Box<str> = utc_day_str().into_boxed_str();
         let mut g = self.inner.lock();
         let e = g.tok.entry(h).or_insert((0, 0));
-        e.0 += tokens;
-        e.1 += 1;
-        *g.day_gid_tokens
-            .entry((day, Arc::from(gid)))
-            .or_insert(0) += tokens;
+        e.0 = e.0.saturating_add(tokens);
+        e.1 = e.1.saturating_add(1);
+        let d = g.day_gid_tokens.entry((day, Arc::from(gid))).or_insert(0);
+        *d = d.saturating_add(tokens);
     }
 
     pub fn day_used(&self, gid: &str) -> u64 {
@@ -251,48 +257,48 @@ impl HistStore {
         let mut g = self.inner.lock();
         let rm = g.routes.entry(model.to_string()).or_default();
         if s.primary {
-            rm.primary_attempts += 1;
+            rm.primary_attempts = rm.primary_attempts.saturating_add(1);
             if s.ok {
-                rm.primary_ok += 1;
+                rm.primary_ok = rm.primary_ok.saturating_add(1);
             }
         } else {
-            rm.other_attempts += 1;
+            rm.other_attempts = rm.other_attempts.saturating_add(1);
             if s.ok {
-                rm.other_ok += 1;
+                rm.other_ok = rm.other_ok.saturating_add(1);
             }
         }
         if !s.ok {
             return;
         }
         if s.ttft_ms > 0 {
-            rm.ttft_sum_ms += s.ttft_ms;
-            rm.ttft_n += 1;
+            rm.ttft_sum_ms = rm.ttft_sum_ms.saturating_add(s.ttft_ms);
+            rm.ttft_n = rm.ttft_n.saturating_add(1);
             if s.primary {
-                rm.primary_ttft_sum_ms += s.ttft_ms;
-                rm.primary_ttft_n += 1;
+                rm.primary_ttft_sum_ms = rm.primary_ttft_sum_ms.saturating_add(s.ttft_ms);
+                rm.primary_ttft_n = rm.primary_ttft_n.saturating_add(1);
             } else {
-                rm.other_ttft_sum_ms += s.ttft_ms;
-                rm.other_ttft_n += 1;
+                rm.other_ttft_sum_ms = rm.other_ttft_sum_ms.saturating_add(s.ttft_ms);
+                rm.other_ttft_n = rm.other_ttft_n.saturating_add(1);
             }
         }
         if s.total_ms > 0 {
-            rm.ok_lat_sum_ms += s.total_ms;
-            rm.ok_lat_n += 1;
+            rm.ok_lat_sum_ms = rm.ok_lat_sum_ms.saturating_add(s.total_ms);
+            rm.ok_lat_n = rm.ok_lat_n.saturating_add(1);
             if rm.ok_lats.len() >= RouteMetric::LAT_RING {
                 rm.ok_lats.pop_front();
             }
             rm.ok_lats.push_back(s.total_ms.min(u32::MAX as u64) as u32);
         }
         if s.attempt > 1 {
-            rm.rec_ok += 1;
+            rm.rec_ok = rm.rec_ok.saturating_add(1);
         }
         if s.completion_tokens > 0 {
-            rm.comp_tokens += s.completion_tokens;
-            rm.gen_ms_sum += s.gen_ms;
+            rm.comp_tokens = rm.comp_tokens.saturating_add(s.completion_tokens);
+            rm.gen_ms_sum = rm.gen_ms_sum.saturating_add(s.gen_ms);
             if s.primary {
-                rm.primary_tokens += s.completion_tokens;
+                rm.primary_tokens = rm.primary_tokens.saturating_add(s.completion_tokens);
             } else {
-                rm.other_tokens += s.completion_tokens;
+                rm.other_tokens = rm.other_tokens.saturating_add(s.completion_tokens);
             }
         }
     }
@@ -303,7 +309,8 @@ impl HistStore {
             return;
         }
         let mut g = self.inner.lock();
-        g.routes.entry(model.to_string()).or_default().final_fail += 1;
+        let e = g.routes.entry(model.to_string()).or_default();
+        e.final_fail = e.final_fail.saturating_add(1);
     }
 
     /// 全模型聚合 SLA 口径（面板总览用）。
@@ -312,29 +319,29 @@ impl HistStore {
         let mut m = RouteMetric::default();
         let mut all_lats: Vec<u32> = Vec::new();
         for rm in g.routes.values() {
-            m.primary_attempts += rm.primary_attempts;
-            m.primary_ok += rm.primary_ok;
-            m.other_attempts += rm.other_attempts;
-            m.other_ok += rm.other_ok;
-            m.ttft_sum_ms += rm.ttft_sum_ms;
-            m.ttft_n += rm.ttft_n;
-            m.primary_ttft_sum_ms += rm.primary_ttft_sum_ms;
-            m.primary_ttft_n += rm.primary_ttft_n;
-            m.other_ttft_sum_ms += rm.other_ttft_sum_ms;
-            m.other_ttft_n += rm.other_ttft_n;
-            m.ok_lat_sum_ms += rm.ok_lat_sum_ms;
-            m.ok_lat_n += rm.ok_lat_n;
-            m.rec_ok += rm.rec_ok;
-            m.final_fail += rm.final_fail;
-            m.comp_tokens += rm.comp_tokens;
-            m.gen_ms_sum += rm.gen_ms_sum;
-            m.primary_tokens += rm.primary_tokens;
-            m.other_tokens += rm.other_tokens;
+            m.primary_attempts = m.primary_attempts.saturating_add(rm.primary_attempts);
+            m.primary_ok = m.primary_ok.saturating_add(rm.primary_ok);
+            m.other_attempts = m.other_attempts.saturating_add(rm.other_attempts);
+            m.other_ok = m.other_ok.saturating_add(rm.other_ok);
+            m.ttft_sum_ms = m.ttft_sum_ms.saturating_add(rm.ttft_sum_ms);
+            m.ttft_n = m.ttft_n.saturating_add(rm.ttft_n);
+            m.primary_ttft_sum_ms = m.primary_ttft_sum_ms.saturating_add(rm.primary_ttft_sum_ms);
+            m.primary_ttft_n = m.primary_ttft_n.saturating_add(rm.primary_ttft_n);
+            m.other_ttft_sum_ms = m.other_ttft_sum_ms.saturating_add(rm.other_ttft_sum_ms);
+            m.other_ttft_n = m.other_ttft_n.saturating_add(rm.other_ttft_n);
+            m.ok_lat_sum_ms = m.ok_lat_sum_ms.saturating_add(rm.ok_lat_sum_ms);
+            m.ok_lat_n = m.ok_lat_n.saturating_add(rm.ok_lat_n);
+            m.rec_ok = m.rec_ok.saturating_add(rm.rec_ok);
+            m.final_fail = m.final_fail.saturating_add(rm.final_fail);
+            m.comp_tokens = m.comp_tokens.saturating_add(rm.comp_tokens);
+            m.gen_ms_sum = m.gen_ms_sum.saturating_add(rm.gen_ms_sum);
+            m.primary_tokens = m.primary_tokens.saturating_add(rm.primary_tokens);
+            m.other_tokens = m.other_tokens.saturating_add(rm.other_tokens);
             all_lats.extend(rm.ok_lats.iter().copied());
         }
         all_lats.sort_unstable();
-        let attempts = m.primary_attempts + m.other_attempts;
-        let ok = m.primary_ok + m.other_ok;
+        let attempts = m.primary_attempts.saturating_add(m.other_attempts);
+        let ok = m.primary_ok.saturating_add(m.other_ok);
         let ttft_avg = if m.ttft_n > 0 { m.ttft_sum_ms / m.ttft_n } else { 0 };
         let p_ttft = if m.primary_ttft_n > 0 { m.primary_ttft_sum_ms / m.primary_ttft_n } else { 0 };
         let o_ttft = if m.other_ttft_n > 0 { m.other_ttft_sum_ms / m.other_ttft_n } else { 0 };
@@ -349,7 +356,7 @@ impl HistStore {
         } else {
             0.0
         };
-        let fail_req = m.rec_ok + m.final_fail;
+        let fail_req = m.rec_ok.saturating_add(m.final_fail);
         // v0.2.500（仅新增字段，向后兼容）：
         // - fail / fail_pct：尝试级失败数与失败率（= 100 - success_pct），方便画仪表盘；
         // - avg_ms：尝试级均值耗时（成功耗时累计 / 全部尝试数），与旧字段 ok_avg_ms（只算成功）互补。
@@ -374,7 +381,10 @@ impl HistStore {
             "other_success_pct": RouteMetric::pct(m.other_ok, m.other_attempts),
             "primary_share_pct": RouteMetric::pct(m.primary_ok, ok),
             "other_share_pct": RouteMetric::pct(m.other_ok, ok),
-            "primary_token_share_pct": RouteMetric::pct(m.primary_tokens, m.primary_tokens + m.other_tokens),
+            "primary_token_share_pct": RouteMetric::pct(
+                m.primary_tokens,
+                m.primary_tokens.saturating_add(m.other_tokens),
+            ),
             "ttft_avg_ms": ttft_avg,
             "ttft_n": m.ttft_n,
             "primary_ttft_avg_ms": p_ttft,
@@ -408,8 +418,8 @@ impl HistStore {
                     continue;
                 }
                 let e = agg.entry((gid.clone(), model.clone())).or_insert((0, 0));
-                e.0 += *ok;
-                e.1 += *fail;
+                e.0 = e.0.saturating_add(*ok);
+                e.1 = e.1.saturating_add(*fail);
             }
         }
         let mut rows: Vec<MatrixRow> = agg
@@ -454,8 +464,8 @@ impl HistStore {
                 let step = (series.len() as f64 / p as f64).ceil() as usize;
                 let mut down = Vec::with_capacity(p);
                 for chunk in series.chunks(step.max(1)) {
-                    let tokens = chunk.iter().map(|x| x.tokens).sum();
-                    let reqs = chunk.iter().map(|x| x.reqs).sum();
+                    let tokens = chunk.iter().fold(0u64, |a, x| a.saturating_add(x.tokens));
+                    let reqs = chunk.iter().fold(0u64, |a, x| a.saturating_add(x.reqs));
                     if let Some(last) = chunk.last() {
                         down.push(TrendPoint {
                             hour: last.hour,
@@ -468,8 +478,12 @@ impl HistStore {
                 series = down;
             }
         }
-        let total_tokens: u64 = series.iter().map(|x| x.tokens).sum();
-        let total_reqs: u64 = series.iter().map(|x| x.reqs).sum();
+        let total_tokens: u64 = series
+            .iter()
+            .fold(0u64, |a, x| a.saturating_add(x.tokens));
+        let total_reqs: u64 = series
+            .iter()
+            .fold(0u64, |a, x| a.saturating_add(x.reqs));
         let max_tokens = series.iter().map(|x| x.tokens).max().unwrap_or(0);
         let avg_tps = ((total_tokens as f64 / win_secs.max(1) as f64) * 100.0).round() / 100.0;
         TrendSummary {
@@ -575,5 +589,45 @@ mod tests {
         assert_eq!(o["other_share_pct"], 0.0);
         assert_eq!(o["recovery_rate_pct"], 0.0);
         assert_eq!(o["gen_tps"], 0.0);
+    }
+
+    #[test]
+    fn percentile_and_record_saturate_on_extreme_values() {
+        use super::RouteMetric;
+        let v = [10u32, 20, 30, 40, 50];
+        // 非有限 / 负 / 0 百分位夹到首个元素，>100 夹到末元素，不 panic、不 NaN 索引。
+        assert_eq!(RouteMetric::percentile_sorted(&v, f64::NAN), 10);
+        assert_eq!(RouteMetric::percentile_sorted(&v, -5.0), 10);
+        assert_eq!(RouteMetric::percentile_sorted(&v, f64::INFINITY), 50);
+        assert_eq!(RouteMetric::percentile_sorted(&v, 150.0), 50);
+        assert_eq!(RouteMetric::percentile_sorted(&[7], f64::NAN), 7);
+
+        // record_route 在极端计数下饱和不 panic（lat / tokens / attempts 均走 saturating）。
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent__.json"));
+        let s = RouteSample {
+            primary: true,
+            ok: true,
+            ms: u64::MAX,
+            stream: true,
+            ttft_ms: u64::MAX,
+            total_ms: u64::MAX,
+            gen_ms: u64::MAX,
+            attempt: 2,
+            completion_tokens: u64::MAX,
+        };
+        h.record_route("sat", &s);
+        h.record_route("sat", &s);
+        h.record_final_fail("sat");
+        let rm = h.route_detail("sat").expect("应有记录");
+        assert_eq!(rm.primary_attempts, 2);
+        assert_eq!(rm.ok_lat_sum_ms, u64::MAX, "耗时累加饱和");
+        assert_eq!(rm.ttft_sum_ms, u64::MAX);
+        assert_eq!(rm.primary_tokens, u64::MAX);
+        assert_eq!(rm.ok_lats.len(), 2);
+        assert_eq!(rm.ok_lats[0], u32::MAX, "超过 u32::MAX 的耗时夹到上限");
+        let o = h.overall();
+        assert!(o["success_pct"].is_number(), "极端值下 success_pct 仍是有限数: {o}");
+        assert_eq!(o["success_pct"], 100.0);
+        assert_eq!(o["fail"], 0);
     }
 }

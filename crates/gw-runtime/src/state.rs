@@ -572,11 +572,9 @@ impl State {
     /// 记录一次请求结果：同步 `req_ok/req_fail` 总量与分钟桶，避免两条计数口径漂移。
     /// 显式失败分支（如模型不可用 / 订阅池暂无可用账号）也应调用它。
     pub fn note_http_result(&self, ok: bool) {
-        if ok {
-            self.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        // v0.2.504：用饱和计数，长期运行（或测试注入极端值）不因 u64 回绕把总量归零。
+        saturating_fetch_add(&self.req_ok, ok);
+        saturating_fetch_add(&self.req_fail, !ok);
         self.bump_series(ok);
     }
 
@@ -597,9 +595,9 @@ impl State {
             cur.fail = 0;
         }
         if ok {
-            cur.ok += 1;
+            cur.ok = cur.ok.saturating_add(1);
         } else {
-            cur.fail += 1;
+            cur.fail = cur.fail.saturating_add(1);
         }
     }
 
@@ -640,6 +638,16 @@ impl State {
     }
 }
 
+/// 对 u64 原子计数做饱和自增（`fetch_update` 失败时重试），u64::MAX 后不再回绕。
+fn saturating_fetch_add(c: &AtomicU64, on: bool) {
+    if !on {
+        return;
+    }
+    let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_add(1))
+    });
+}
+
 /// 把已封存桶与当前桶铺成固定的 `minutes` 个分钟桶（升序，含 `bucket` 当前分钟，空分钟补零）。
 fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample) -> Vec<Sample> {
     if minutes == 0 {
@@ -652,8 +660,8 @@ fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample
             continue;
         }
         let e = acc.entry(s.ts).or_insert((0, 0));
-        e.0 += s.ok;
-        e.1 += s.fail;
+        e.0 = e.0.saturating_add(s.ok);
+        e.1 = e.1.saturating_add(s.fail);
     }
     (0..minutes)
         .map(|i| {
@@ -824,5 +832,31 @@ mod tests {
         let sum_fail: u64 = out.iter().map(|s| s.fail).sum();
         assert_eq!(sum_ok, 1);
         assert_eq!(sum_fail, 2);
+    }
+
+    #[test]
+    fn req_counters_and_fill_series_window_saturate_without_wrap() {
+        use std::sync::atomic::Ordering;
+        let st = State::new();
+        st.req_ok.store(u64::MAX, Ordering::Relaxed);
+        st.req_fail.store(u64::MAX, Ordering::Relaxed);
+        st.note_http_result(true);
+        st.note_http_result(false);
+        assert_eq!(st.req_ok.load(Ordering::Relaxed), u64::MAX, "不应回绕为 0");
+        assert_eq!(st.req_fail.load(Ordering::Relaxed), u64::MAX);
+        // 即使原子计数已在 MAX，series 自身也不回绕。
+        let cur = st.cur.lock().clone();
+        assert_eq!(cur.ok, 1);
+        assert_eq!(cur.fail, 1);
+
+        let base = 1_800_000_000u64;
+        let sealed = vec![
+            Sample { ts: base, ok: u64::MAX, fail: 0 },
+            Sample { ts: base, ok: 5, fail: u64::MAX },
+        ];
+        let out = fill_series_window(1, base, &sealed, &Sample::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ok, u64::MAX, "sealed 合并饱和");
+        assert_eq!(out[0].fail, u64::MAX, "fail 合并饱和");
     }
 }

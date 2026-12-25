@@ -3055,6 +3055,9 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
         }
     }
     pt::top_hl(p, r, pt::R_CARD, dark, 0.95);
+    if let Some(s) = glass_bottom_lit(r, pt::R_CARD, Color32::WHITE, if dark { 0.055 + 0.03 * hv } else { 0.0 }) {
+        p.add(s);
+    }
     if hv > 0.001 {
         pt::glow(p, r, pt::R_CARD, tint, 0.30 * hv, 12);
         p.rect_stroke(
@@ -3070,6 +3073,69 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
         format!("{}：{}（{}）", label, value, sub)
     };
     resp.response.on_hover_text(tip);
+}
+
+/// v0.2.504：玻璃小瓦片 —— 用于 SLA / 服务健康等仪表型卡片内的指标块。
+/// 与 KPI 瓦片同一套受光语言（顶部语义柔光 + 左上角落余光 + 底部受光发丝线 + 顶缘高光），
+/// 但尺寸更紧凑、可放在任意 horizontal 流中；仅当指针悬停时做 120ms 描边缓动（无常驻重绘）。
+fn micro_tile(ui: &mut Ui, col: &Colors, tint: Color32, width: f32, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    let dark = col.dark;
+    let cr = 10u8;
+    let slot_base = ui.painter().add(egui::Shape::Noop);
+    let mut fx_slot = None;
+    let resp = egui::Frame::new()
+        .fill(pt::mix(col.surface, col.ink, if dark { 0.022 } else { 0.012 }))
+        .stroke(Stroke::new(1.0, pt::mix(col.border, col.ink, if dark { 0.07 } else { 0.03 })))
+        .corner_radius(CornerRadius::same(cr))
+        .inner_margin(Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            fx_slot = Some(ui.painter().add(egui::Shape::Noop));
+            ui.set_width(width);
+            add(ui);
+        });
+    let r = resp.response.rect;
+    let hov = ui.rect_contains_pointer(r);
+    let hv = ui.ctx().animate_bool_with_time(resp.response.id.with("mt_hov"), hov, 0.12);
+    let sh = egui::Shadow {
+        offset: [0, (1.0 + 1.0 * hv).round() as i8],
+        blur: (3.0 + 2.0 * hv).round() as u8,
+        spread: 0,
+        color: pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 + 0.10 * hv } else { 0.09 + 0.04 * hv }),
+    };
+    ui.painter().set(slot_base, egui::Shape::Rect(sh.as_shape(r, cr)));
+    let p = ui.painter();
+    if let Some(slot) = fx_slot {
+        let mut fx: Vec<egui::Shape> = Vec::new();
+        if let Some(s) = glass_sheen(r, cr, pt::a(tint, if dark { 0.075 } else { 0.050 }), (r.height() * 0.42).min(42.0)) {
+            fx.push(s);
+        }
+        if let Some(s) = glass_corner_grad(r, cr, tint, if dark { 0.060 } else { 0.045 }) {
+            fx.push(s);
+        }
+        if let Some(s) = glass_bottom_lit(r, cr, Color32::WHITE, if dark { 0.055 + 0.02 * hv } else { 0.0 }) {
+            fx.push(s);
+        }
+        if hv > 0.004 {
+            fx.push(egui::Shape::Rect(egui::epaint::RectShape::filled(
+                r,
+                CornerRadius::same(cr),
+                pt::a(tint, if dark { 0.045 } else { 0.028 } * hv),
+            )));
+        }
+        if !fx.is_empty() {
+            p.set(slot, egui::Shape::Vec(fx));
+        }
+    }
+    pt::top_hl(p, r, cr, dark, 0.90);
+    if hv > 0.004 {
+        p.rect_stroke(
+            r,
+            CornerRadius::same(cr),
+            Stroke::new(1.0, pt::a(pt::mix(col.border, tint, 0.55), 0.35 + 0.65 * hv)),
+            StrokeKind::Inside,
+        );
+    }
+    resp.response
 }
 
 fn pill(ui: &mut Ui, col: &Colors, text: &str, fg: Color32) {
@@ -5681,8 +5747,9 @@ impl NativeApp {
                             } else {
                                 pill(ui, col, "静态 Token", col.info());
                             }
+                            // v0.2.504：成功 / 失败次数芯片补顶缘高光（chip_lit），与账号页 / 模型页芯片受光统一。
                             if jint(a, "ok_count") > 0 {
-                                egui::Frame::new()
+                                let ok_chip = egui::Frame::new()
                                     .fill(pt::a(col.ok(), if col.dark { 0.14 } else { 0.085 }))
                                     .stroke(Stroke::new(1.0, pt::a(col.ok(), if col.dark { 0.32 } else { 0.24 })))
                                     .corner_radius(CornerRadius::same(6))
@@ -5691,9 +5758,10 @@ impl NativeApp {
                                         ui.label(RichText::new(format!("成功 {}", group_num(jint(a, "ok_count")))).size(10.6).color(col.ok()).monospace())
                                             .on_hover_text(format!("该账号成功调用 {} 次", group_num(jint(a, "ok_count"))));
                                     });
+                                chip_lit(ui.painter(), ok_chip.response.rect, 6, col.dark);
                             }
                             if jint(a, "fail_count") > 0 {
-                                egui::Frame::new()
+                                let fail_chip = egui::Frame::new()
                                     .fill(pt::a(col.bad(), if col.dark { 0.14 } else { 0.085 }))
                                     .stroke(Stroke::new(1.0, pt::a(col.bad(), if col.dark { 0.32 } else { 0.24 })))
                                     .corner_radius(CornerRadius::same(6))
@@ -5702,6 +5770,7 @@ impl NativeApp {
                                         ui.label(RichText::new(format!("失败 {}", group_num(jint(a, "fail_count")))).size(10.6).color(col.bad()).monospace())
                                             .on_hover_text(format!("该账号失败调用 {} 次", group_num(jint(a, "fail_count"))));
                                     });
+                                chip_lit(ui.painter(), fail_chip.response.rect, 6, col.dark);
                             }
                             let exp = jint(a, "expires_at") as u64;
                             if exp > 1000 {
@@ -5802,14 +5871,35 @@ impl NativeApp {
                         }
                             });
                         // v0.2.440：账号行卡悬停时叠加语义色内描边（轻量反馈，不改变布局）。
+                        // v0.2.504：悬停升级为 120ms 缓动 —— 内描边 + 柔光 + 顶部高光 + 左侧刻度，
+                        // 与 calls 行 / 生态账本行同一套玻璃行悬停语言（不新增 Id，复用响应 Id 子盐）。
                         let row_r = row_frame.response.rect;
-                        if ui.ctx().pointer_hover_pos().map(|pp| row_r.contains(pp)).unwrap_or(false) {
-                            ui.painter().rect(
+                        let row_hov = ui.ctx().pointer_hover_pos().map(|pp| row_r.contains(pp)).unwrap_or(false);
+                        let rhv = ui.ctx().animate_bool_with_time(row_frame.response.id.with("sub_acct_hov"), row_hov, 0.12);
+                        if rhv > 0.004 {
+                            let rc = if relog { col.bad() } else { col.accent };
+                            let rp = ui.painter();
+                            pt::glow(rp, row_r, 9, rc, (if col.dark { 0.20 } else { 0.12 }) * rhv, 10);
+                            rp.rect_filled(
+                                row_r,
+                                CornerRadius::same(9),
+                                pt::a(rc, (if col.dark { 0.055 } else { 0.030 }) * rhv),
+                            );
+                            rp.rect(
                                 row_r,
                                 CornerRadius::same(9),
                                 Color32::TRANSPARENT,
-                                Stroke::new(1.0, pt::a(if relog { col.bad() } else { col.accent }, 0.42)),
+                                Stroke::new(1.0, pt::a(rc, 0.44 * rhv)),
                                 StrokeKind::Inside,
+                            );
+                            pt::top_hl(rp, row_r, 9, col.dark, 0.70 * rhv);
+                            rp.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(row_r.min.x + 1.5, row_r.min.y + 5.0),
+                                    Vec2::new(2.2, (row_r.height() - 10.0).max(6.0)),
+                                ),
+                                CornerRadius::same(1),
+                                pt::a(rc, 0.90 * rhv),
                             );
                         }
                         if ai + 1 < accts.len() {
@@ -6045,9 +6135,20 @@ impl NativeApp {
                     });
                 let ir = info_frame.response.rect;
                 // v0.2.502：配置面板补顶部强调柔光棚 + 顶缘高光（插在内容之下），与生态内嵌面板统一。
+                // v0.2.504：深色主题再补一层底部受光发丝线 + 左上角强调余光，内嵌面板不再像平贴色块。
                 if let Some(slot) = info_slot {
+                    let mut fx: Vec<egui::Shape> = Vec::new();
                     if let Some(s) = glass_sheen(ir, 9, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (ir.height() * 0.45).min(30.0)) {
-                        ui.painter().set(slot, s);
+                        fx.push(s);
+                    }
+                    if let Some(s) = glass_corner_grad(ir, 9, col.accent, if col.dark { 0.040 } else { 0.028 }) {
+                        fx.push(s);
+                    }
+                    if let Some(s) = glass_bottom_lit(ir, 9, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                        fx.push(s);
+                    }
+                    if !fx.is_empty() {
+                        ui.painter().set(slot, egui::Shape::Vec(fx));
                     }
                 }
                 ui.painter().hline(
@@ -7667,9 +7768,20 @@ impl NativeApp {
                         });
                     let pr = pnl.response.rect;
                     // v0.2.502：内嵌面板补顶部强调柔光棚与顶部受光发丝线（插在内容之下），与玻璃卡片受光语言统一。
+                    // v0.2.504：深色主题再补底部受光 + 左上角强调余光，与其它内嵌玻璃面板一致。
                     if let Some(slot) = pnl_slot {
+                        let mut fx: Vec<egui::Shape> = Vec::new();
                         if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (pr.height() * 0.45).min(34.0)) {
-                            ui.painter().set(slot, s);
+                            fx.push(s);
+                        }
+                        if let Some(s) = glass_corner_grad(pr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
+                            fx.push(s);
+                        }
+                        if let Some(s) = glass_bottom_lit(pr, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                            fx.push(s);
+                        }
+                        if !fx.is_empty() {
+                            ui.painter().set(slot, egui::Shape::Vec(fx));
                         }
                     }
                     ui.painter().hline(
@@ -7704,8 +7816,18 @@ impl NativeApp {
                         });
                     let pr = pnl.response.rect;
                     if let Some(slot) = pnl_slot {
+                        let mut fx: Vec<egui::Shape> = Vec::new();
                         if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (pr.height() * 0.45).min(34.0)) {
-                            ui.painter().set(slot, s);
+                            fx.push(s);
+                        }
+                        if let Some(s) = glass_corner_grad(pr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
+                            fx.push(s);
+                        }
+                        if let Some(s) = glass_bottom_lit(pr, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                            fx.push(s);
+                        }
+                        if !fx.is_empty() {
+                            ui.painter().set(slot, egui::Shape::Vec(fx));
                         }
                     }
                     ui.painter().hline(
@@ -8404,6 +8526,11 @@ impl NativeApp {
                             });
                         });
                     let mf = more_frame.response.rect;
+                    // v0.2.504：折叠更多面板补齐底部受光 + 顶缘高光，与内嵌玻璃面板同族。
+                    if let Some(s) = glass_bottom_lit(mf, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                        ui.painter().add(s);
+                    }
+                    pt::top_hl(ui.painter(), mf, 10, col.dark, 0.75);
                     ui.painter().hline(
                         egui::Rangef::new(mf.min.x + 12.0, mf.max.x - 12.0),
                         mf.min.y + 1.0,
@@ -8680,156 +8807,269 @@ impl NativeApp {
             ui.add_space(10.0);
             card(ui, col, |ui| {
                 card_title(ui, col, "服务健康与 SLA", "来自 /api/stats.req 与 /api/stats.sla · 随 stats 轮询实时刷新");
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                    if req_has {
-                        let rq_total = if req_s.get("total").is_some() {
-                            jint(&req_s, "total")
-                        } else {
-                            jint(&req_s, "ok") + jint(&req_s, "fail")
-                        };
-                        let rq_spct = if req_s.get("success_pct").is_some() {
-                            jf(&req_s, "success_pct").clamp(0.0, 100.0)
-                        } else if rq_total > 0 {
-                            jint(&req_s, "ok") as f64 / rq_total as f64 * 100.0
-                        } else {
-                            0.0
-                        };
-                        let rq_fpct = if req_s.get("fail_pct").is_some() {
-                            jf(&req_s, "fail_pct").clamp(0.0, 100.0)
-                        } else if rq_total > 0 {
-                            (100.0 - rq_spct).max(0.0)
-                        } else {
-                            0.0
-                        };
-                        let rq_tone = if rq_total <= 0 {
-                            col.muted
-                        } else if rq_spct >= 95.0 {
-                            col.ok()
-                        } else if rq_spct >= 80.0 {
-                            col.warn()
-                        } else {
-                            col.bad()
-                        };
-                        pill_tip(
-                            ui,
-                            col,
-                            &format!("请求总量 {}", group_num(rq_total)),
-                            if rq_total > 0 { col.accent } else { col.muted },
-                            "stats.req.total：入口请求总数（= 成功 + 失败）",
-                        );
-                        pill_tip(
-                            ui,
-                            col,
-                            &format!("请求成功率 {:.1}%", rq_spct),
-                            rq_tone,
-                            &format!(
-                                "stats.req.success_pct：成功 {} 次 / 失败 {} 次",
-                                group_num(jint(&req_s, "ok")),
-                                group_num(jint(&req_s, "fail"))
-                            ),
-                        );
-                        if req_s.get("fail_pct").is_some() || rq_total > 0 {
-                            pill_tip(
-                                ui,
-                                col,
-                                &format!("请求失败率 {:.1}%", rq_fpct),
-                                if rq_fpct > 0.0 { col.bad() } else { col.ok() },
-                                &format!("stats.req.fail_pct：失败 {} 次 / 总量 {} 次", group_num(jint(&req_s, "fail")), group_num(rq_total)),
-                            );
-                        }
+                // v0.2.504：健康与 SLA 细化为玻璃瓦片 —— 左侧「请求入口」/「路由 SLA」两块并列仪表瓦片
+                // （成功率进度条 + 数值芯片 + T2S 分位条），缺失字段仍按原口径自动隐藏；
+                // 所有原 pill_tip 文案 / tooltip 语义 / 统计口径保持不变。
+                let dark_h = col.dark;
+                let tile_gap = 10.0_f32;
+                // —— 请求入口瓦片数据 ——
+                let rq_total = if req_s.get("total").is_some() { jint(&req_s, "total") } else { jint(&req_s, "ok") + jint(&req_s, "fail") };
+                let rq_spct = if req_s.get("success_pct").is_some() {
+                    jf(&req_s, "success_pct").clamp(0.0, 100.0)
+                } else if rq_total > 0 {
+                    jint(&req_s, "ok") as f64 / rq_total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let rq_fpct = if req_s.get("fail_pct").is_some() {
+                    jf(&req_s, "fail_pct").clamp(0.0, 100.0)
+                } else if rq_total > 0 {
+                    (100.0 - rq_spct).max(0.0)
+                } else {
+                    0.0
+                };
+                let rq_tone = if rq_total <= 0 {
+                    col.muted
+                } else if rq_spct >= 95.0 {
+                    col.ok()
+                } else if rq_spct >= 80.0 {
+                    col.warn()
+                } else {
+                    col.bad()
+                };
+                // —— 路由 SLA 瓦片数据 ——
+                let sl_att = if sla_s.get("attempts").is_some() { jint(&sla_s, "attempts") } else { jint(&sla_s, "ok") + jint(&sla_s, "fail") };
+                let sl_spct = jf(&sla_s, "success_pct").clamp(0.0, 100.0);
+                let sl_fail = jint(&sla_s, "fail");
+                let sl_fpct = if sla_s.get("fail_pct").is_some() {
+                    jf(&sla_s, "fail_pct").clamp(0.0, 100.0)
+                } else {
+                    (100.0 - sl_spct).max(0.0)
+                };
+                let sl_tone = if sl_att <= 0 {
+                    col.muted
+                } else if sl_spct >= 95.0 {
+                    col.ok()
+                } else if sl_spct >= 80.0 {
+                    col.warn()
+                } else {
+                    col.bad()
+                };
+                let sl_avg = jint(&sla_s, "avg_ms");
+                let sl_p50 = jint(&sla_s, "t2s_p50_ms");
+                let sl_p90 = jint(&sla_s, "t2s_p90_ms");
+                let sl_p95 = jint(&sla_s, "t2s_p95_ms");
+                let sl_p99 = jint(&sla_s, "t2s_p99_ms").max(jint(stats.get("summary").unwrap_or(&Value::Null), "t2s_p99_ms"));
+                // v0.2.504：玻璃瓦片布局 —— 两张仪表瓦片各占一半宽度；仅当某侧数据缺失时单瓦片铺满。
+                let both_tiles = req_has && sla_has;
+                let tile_w = if both_tiles {
+                    ((ui.available_width() - tile_gap) * 0.5 - 24.0).max(200.0)
+                } else {
+                    (ui.available_width() - 24.0).max(200.0)
+                };
+                let head_f = |ui: &mut Ui, title: &str, tone: Color32| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (tr, _) = ui.allocate_exact_size(Vec2::new(2.5, 11.0), Sense::hover());
+                        pt::glow(ui.painter(), tr, 1, tone, if dark_h { 0.38 } else { 0.24 }, 4);
+                        ui.painter().rect_filled(tr, CornerRadius::same(1), pt::a(tone, if dark_h { 0.82 } else { 0.70 }));
+                        ui.label(RichText::new(title).size(11.6).strong().color(col.muted));
+                    });
+                };
+                let meter = |ui: &mut Ui, pct: f32, tone: Color32| {
+                    let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                    let mp = ui.painter().clone();
+                    mp.rect_filled(mr, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark_h { 0.11 } else { 0.075 }));
+                    mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.22 } else { 0.08 })));
+                    let frac = (pct / 100.0).clamp(0.0, 1.0);
+                    let ok_w = if frac > 0.0 { (mr.width() * frac).max(4.0) } else { 0.0 };
+                    if ok_w > 0.0 {
+                        let fr = Rect::from_min_size(mr.min, Vec2::new(ok_w, mr.height()));
+                        pt::glow(&mp, fr, 3, tone, if dark_h { 0.24 } else { 0.16 }, 5);
+                        mp.rect_filled(fr, CornerRadius::same(3), pt::a(tone, if dark_h { 0.80 } else { 0.84 }));
+                        pt::grad_rect_v(&mp, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, if dark_h { 0.20 } else { 0.34 }), Color32::TRANSPARENT);
                     }
-                    if sla_has {
-                        let sl_att = if sla_s.get("attempts").is_some() { jint(&sla_s, "attempts") } else { jint(&sla_s, "ok") + jint(&sla_s, "fail") };
-                        let sl_spct = jf(&sla_s, "success_pct").clamp(0.0, 100.0);
-                        let sl_fail = jint(&sla_s, "fail");
-                        let sl_fpct = if sla_s.get("fail_pct").is_some() {
-                            jf(&sla_s, "fail_pct").clamp(0.0, 100.0)
-                        } else {
-                            (100.0 - sl_spct).max(0.0)
-                        };
-                        let sl_avg = jint(&sla_s, "avg_ms");
-                        pill_tip(
-                            ui,
-                            col,
-                            &format!("SLA 尝试 {}", group_num(sl_att)),
-                            if sl_att > 0 { col.info() } else { col.muted },
-                            "stats.sla.attempts：SLA 统计窗口内全部路由尝试次数（含重试）",
-                        );
-                        pill_tip(
-                            ui,
-                            col,
-                            &format!("SLA 成功率 {:.1}%", sl_spct),
-                            if sl_att <= 0 {
-                                col.muted
-                            } else if sl_spct >= 95.0 {
-                                col.ok()
-                            } else if sl_spct >= 80.0 {
-                                col.warn()
-                            } else {
-                                col.bad()
-                            },
-                            &format!("stats.sla.success_pct：成功 {} 次 / 尝试 {} 次", group_num(jint(&sla_s, "ok")), group_num(sl_att)),
-                        );
-                        if sla_s.get("fail_pct").is_some() || sl_fail > 0 {
-                            pill_tip(
-                                ui,
-                                col,
-                                &format!("SLA 失败率 {:.1}%（{} 次）", sl_fpct, group_num(sl_fail)),
-                                if sl_fpct > 0.0 { col.bad() } else { col.ok() },
-                                &format!("stats.sla.fail_pct / fail：失败尝试 {} 次 / 尝试 {} 次", group_num(sl_fail), group_num(sl_att)),
-                            );
+                };
+                let tiles_row = |ui: &mut Ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = tile_gap;
+                        if req_has {
+                            micro_tile(ui, col, rq_tone, tile_w, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.horizontal(|ui| {
+                                    head_f(ui, "请求入口", rq_tone);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        pill_tip(
+                                            ui,
+                                            col,
+                                            &format!("请求总量 {}", group_num(rq_total)),
+                                            if rq_total > 0 { col.accent } else { col.muted },
+                                            "stats.req.total：入口请求总数（= 成功 + 失败）",
+                                        );
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(format!("{rq_spct:.1}%")).size(21.0).strong().color(rq_tone));
+                                    ui.label(RichText::new(format!("成功 {} · 失败 {}", group_num(jint(&req_s, "ok")), group_num(jint(&req_s, "fail")))).size(10.8).color(col.muted));
+                                });
+                                // 成功率进度条：绿条承载成功占比，右端玫瑰残段承载失败占比（完整 100%）。
+                                // v0.2.504：与右侧 SLA 瓦片统一改用 6px 柔光轨道 + 顶部高光 + 发光端头。
+                                let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                                let mp = ui.painter().clone();
+                                mp.rect_filled(mr, CornerRadius::same(3), pt::a(col.bad(), if dark_h { 0.16 } else { 0.11 }));
+                                mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.22 } else { 0.08 })));
+                                let frac = (rq_spct / 100.0).clamp(0.0, 1.0) as f32;
+                                let ok_w = if rq_total > 0 && frac > 0.0 { (mr.width() * frac).max(4.0) } else { 0.0 };
+                                if ok_w > 0.0 {
+                                    let fr = Rect::from_min_size(mr.min, Vec2::new(ok_w, mr.height()));
+                                    let gc = if rq_total > 0 { rq_tone } else { col.muted };
+                                    pt::glow(&mp, fr, 3, gc, if dark_h { 0.24 } else { 0.16 }, 5);
+                                    mp.rect_filled(fr, CornerRadius::same(3), pt::a(gc, if dark_h { 0.80 } else { 0.84 }));
+                                    pt::grad_rect_v(&mp, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, if dark_h { 0.20 } else { 0.34 }), Color32::TRANSPARENT);
+                                    if ok_w > 6.0 {
+                                        mp.circle_filled(Pos2::new(fr.max.x - 1.5, fr.center().y), 2.2, pt::a(Color32::WHITE, if dark_h { 0.42 } else { 0.58 }));
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                    pill_tip(
+                                        ui,
+                                        col,
+                                        &format!("请求成功率 {:.1}%", rq_spct),
+                                        rq_tone,
+                                        &format!(
+                                            "stats.req.success_pct：成功 {} 次 / 失败 {} 次",
+                                            group_num(jint(&req_s, "ok")),
+                                            group_num(jint(&req_s, "fail"))
+                                        ),
+                                    );
+                                    if req_s.get("fail_pct").is_some() || rq_total > 0 {
+                                        pill_tip(
+                                            ui,
+                                            col,
+                                            &format!("请求失败率 {:.1}%", rq_fpct),
+                                            if rq_fpct > 0.0 { col.bad() } else { col.ok() },
+                                            &format!("stats.req.fail_pct：失败 {} 次 / 总量 {} 次", group_num(jint(&req_s, "fail")), group_num(rq_total)),
+                                        );
+                                    }
+                                });
+                            });
                         }
-                        if sl_avg > 0 {
-                            pill_tip(
-                                ui,
-                                col,
-                                &format!("SLA 平均延迟 {}", fmt_lat(sl_avg)),
-                                col.ink,
-                                &format!(
-                                    "stats.sla.avg_ms：尝试级均值耗时 {} ms · 成功均值 {} ms",
-                                    group_num(sl_avg),
-                                    group_num(jint(&sla_s, "ok_avg_ms"))
-                                ),
-                            );
+                        if sla_has {
+                            micro_tile(ui, col, sl_tone, tile_w, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.horizontal(|ui| {
+                                    head_f(ui, "路由 SLA", sl_tone);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        pill_tip(
+                                            ui,
+                                            col,
+                                            &format!("SLA 尝试 {}", group_num(sl_att)),
+                                            if sl_att > 0 { col.info() } else { col.muted },
+                                            "stats.sla.attempts：SLA 统计窗口内全部路由尝试次数（含重试）",
+                                        );
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(format!("{sl_spct:.1}%")).size(21.0).strong().color(sl_tone));
+                                    ui.label(RichText::new(format!("成功 {} · 尝试 {}", group_num(jint(&sla_s, "ok")), group_num(sl_att))).size(12.0).color(col.muted));
+                                });
+                                meter(ui, sl_spct as f32, if sl_att > 0 { sl_tone } else { col.muted });
+                                // T2S 分位条：P50 / P90 / P95 / P99（>0 才展示，保持旧后端兼容）。
+                                if sl_p50 > 0 || sl_p90 > 0 || sl_p95 > 0 || sl_p99 > 0 {
+                                    let qmax = [sl_p50, sl_p90, sl_p95, sl_p99].into_iter().max().unwrap_or(0).max(1) as f32;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        for (ql, qv, qcol) in [
+                                            ("P50", sl_p50, col.ok()),
+                                            ("P90", sl_p90, col.info()),
+                                            ("P95", sl_p95, col.warn()),
+                                            ("P99", sl_p99, col.bad()),
+                                        ] {
+                                            if qv <= 0 { continue; }
+                                            let frac = (qv as f32 / qmax).clamp(0.12, 1.0);
+                                            let qw = ((ui.available_width() - 15.0) / 4.0).max(44.0);
+                                            let (qr, qresp) = ui.allocate_exact_size(Vec2::new(qw, 34.0), Sense::hover());
+                                            let qp = ui.painter().clone();
+                                            qp.rect_filled(qr, CornerRadius::same(5), pt::a(qcol, if dark_h { 0.085 } else { 0.06 }));
+                                            qp.rect_stroke(qr, CornerRadius::same(5), Stroke::new(1.0, pt::a(qcol, if dark_h { 0.22 } else { 0.16 })), StrokeKind::Inside);
+                                            pt::top_hl(&qp, qr, 5, dark_h, 0.65);
+                                            let bar = Rect::from_min_max(Pos2::new(qr.min.x + 4.0, qr.max.y - 7.0), Pos2::new(qr.max.x - 4.0, qr.max.y - 4.0));
+                                            qp.rect_filled(bar, CornerRadius::same(2), pt::a(col.ink, if dark_h { 0.10 } else { 0.06 }));
+                                            let br_f = Rect::from_min_size(bar.min, Vec2::new((bar.width() * frac).max(2.0), bar.height()));
+                                            pt::grad_rect_h(&qp, br_f, pt::mix(qcol, col.surface, 0.35), qcol);
+                                            qp.text(Pos2::new(qr.min.x + 5.0, qr.min.y + 9.0), Align2::LEFT_CENTER, ql, pt::bold_font(9.4), pt::mix(col.muted, col.ink, 0.25));
+                                            qp.text(Pos2::new(qr.max.x - 4.0, qr.min.y + 9.0), Align2::RIGHT_CENTER, fmt_lat(qv), pt::mono_font(9.4), pt::mix(col.ink, qcol, 0.30));
+                                            let _ = qresp.on_hover_text(format!("SLA T2S {} {}", ql, fmt_lat(qv)));
+                                        }
+                                    });
+                                }
+                                // 原始 T2S 汇总胶囊（保留既有 tooltip 文案与口径 P50/P90/P95）。
+                                let mut ps_tip: Vec<String> = Vec::new();
+                                if sl_p50 > 0 { ps_tip.push(format!("P50 {}", fmt_lat(sl_p50))); }
+                                if sl_p90 > 0 { ps_tip.push(format!("P90 {}", fmt_lat(sl_p90))); }
+                                if sl_p95 > 0 { ps_tip.push(format!("P95 {}", fmt_lat(sl_p95))); }
+                                if !ps_tip.is_empty() {
+                                    pill_tip(
+                                        ui,
+                                        col,
+                                        &format!("SLA T2S {}", ps_tip.join(" · ")),
+                                        col.accent,
+                                        "stats.sla.t2s_p50_ms / t2s_p90_ms / t2s_p95_ms：成功请求耗时（time-to-second-token）分位",
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                    pill_tip(
+                                        ui,
+                                        col,
+                                        &format!("SLA 成功率 {:.1}%", sl_spct),
+                                        sl_tone,
+                                        &format!("stats.sla.success_pct：成功 {} 次 / 尝试 {} 次", group_num(jint(&sla_s, "ok")), group_num(sl_att)),
+                                    );
+                                    if sla_s.get("fail_pct").is_some() || sl_fail > 0 {
+                                        pill_tip(
+                                            ui,
+                                            col,
+                                            &format!("SLA 失败率 {:.1}%（{} 次）", sl_fpct, group_num(sl_fail)),
+                                            if sl_fpct > 0.0 { col.bad() } else { col.ok() },
+                                            &format!("stats.sla.fail_pct / fail：失败尝试 {} 次 / 尝试 {} 次", group_num(sl_fail), group_num(sl_att)),
+                                        );
+                                    }
+                                    if sl_avg > 0 {
+                                        pill_tip(
+                                            ui,
+                                            col,
+                                            &format!("SLA 平均延迟 {}", fmt_lat(sl_avg)),
+                                            col.ink,
+                                            &format!(
+                                                "stats.sla.avg_ms：尝试级均值耗时 {} ms · 成功均值 {} ms",
+                                                group_num(sl_avg),
+                                                group_num(jint(&sla_s, "ok_avg_ms"))
+                                            ),
+                                        );
+                                    }
+                                    if sla_s.get("other_share_pct").is_some() {
+                                        let sl_other = jf(&sla_s, "other_share_pct").clamp(0.0, 100.0);
+                                        pill_tip(
+                                            ui,
+                                            col,
+                                            &format!("他站占比 {:.1}%", sl_other),
+                                            if sl_other > 0.0 { col.info() } else { col.muted },
+                                            &format!(
+                                                "stats.sla.other_share_pct：非主站成功次数占成功合计 {} 次的比例",
+                                                group_num(jint(&sla_s, "ok"))
+                                            ),
+                                        );
+                                    }
+                                });
+                            });
                         }
-                        if sla_s.get("other_share_pct").is_some() {
-                            let sl_other = jf(&sla_s, "other_share_pct").clamp(0.0, 100.0);
-                            pill_tip(
-                                ui,
-                                col,
-                                &format!("他站占比 {:.1}%", sl_other),
-                                if sl_other > 0.0 { col.info() } else { col.muted },
-                                &format!(
-                                    "stats.sla.other_share_pct：非主站成功次数占成功合计 {} 次的比例",
-                                    group_num(jint(&sla_s, "ok"))
-                                ),
-                            );
-                        }
-                        let sl_p50 = jint(&sla_s, "t2s_p50_ms");
-                        let sl_p90 = jint(&sla_s, "t2s_p90_ms");
-                        let sl_p95 = jint(&sla_s, "t2s_p95_ms");
-                        let mut ps: Vec<String> = Vec::new();
-                        if sl_p50 > 0 {
-                            ps.push(format!("P50 {}", fmt_lat(sl_p50)));
-                        }
-                        if sl_p90 > 0 {
-                            ps.push(format!("P90 {}", fmt_lat(sl_p90)));
-                        }
-                        if sl_p95 > 0 {
-                            ps.push(format!("P95 {}", fmt_lat(sl_p95)));
-                        }
-                        if !ps.is_empty() {
-                            pill_tip(
-                                ui,
-                                col,
-                                &format!("SLA T2S {}", ps.join(" · ")),
-                                col.accent,
-                                "stats.sla.t2s_p50_ms / t2s_p90_ms / t2s_p95_ms：成功请求耗时（time-to-second-token）分位",
-                            );
-                        }
-                    }
-                });
+                    });
+                };
+                tiles_row(ui);
             });
         }
         ui.add_space(10.0);
@@ -9034,9 +9274,20 @@ impl NativeApp {
                     });
                 let fr = spec_frame.response.rect;
                 // v0.2.502：信息面板补顶部强调柔光棚 + 顶部受光发丝线（插在内容之下）。
+                // v0.2.504：再叠一层底部受光（深色主题），长列表面板深色底不再显闷。
                 if let Some(slot) = sf_slot {
+                    let mut fx: Vec<egui::Shape> = Vec::new();
                     if let Some(s) = glass_sheen(fr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (fr.height() * 0.45).min(34.0)) {
-                        ui.painter().set(slot, s);
+                        fx.push(s);
+                    }
+                    if let Some(s) = glass_corner_grad(fr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
+                        fx.push(s);
+                    }
+                    if let Some(s) = glass_bottom_lit(fr, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                        fx.push(s);
+                    }
+                    if !fx.is_empty() {
+                        ui.painter().set(slot, egui::Shape::Vec(fx));
                     }
                 }
                 ui.painter().hline(
@@ -9699,6 +9950,7 @@ impl NativeApp {
             ui.add_space(10.0);
             ui.add_space(10.0);
             // v0.2.457：新建子密钥区升级为内嵌面板（刻度光晕标题 + 淡墨底 + 协描边 + 微投影 + 顶部高光）。
+            let mut nk_slot = None;
             let new_key_frame = egui::Frame::new()
                 .fill(pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.018 }))
                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -9711,6 +9963,7 @@ impl NativeApp {
                     color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
                 })
                 .show(ui, |ui| {
+                nk_slot = Some(ui.painter().add(egui::Shape::Noop));
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
@@ -9756,6 +10009,23 @@ impl NativeApp {
                 });
                 });
             let nkf = new_key_frame.response.rect;
+            // v0.2.504：新建子密钥面板补齐 强调柔光底 + 底部受光 + 顶缘柔光，与系统信息等内嵌玻璃面板统一。
+            if let Some(slot) = nk_slot {
+                let mut fx: Vec<egui::Shape> = Vec::new();
+                if let Some(s) = glass_sheen(nkf, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (nkf.height() * 0.45).min(34.0)) {
+                    fx.push(s);
+                }
+                if let Some(s) = glass_corner_grad(nkf, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
+                    fx.push(s);
+                }
+                if let Some(s) = glass_bottom_lit(nkf, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                    fx.push(s);
+                }
+                if !fx.is_empty() {
+                    ui.painter().set(slot, egui::Shape::Vec(fx));
+                }
+            }
+            pt::top_hl(ui.painter(), nkf, 10, col.dark, 0.75);
             ui.painter().hline(
                 egui::Rangef::new(nkf.min.x + 12.0, nkf.max.x - 12.0),
                 nkf.min.y + 1.0,

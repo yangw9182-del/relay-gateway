@@ -758,13 +758,19 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
 
 /// 释放一次占用（无论成功失败都要调，否则 inflight 永远涨）。
 pub fn release(state: &State, gid: &str, acct_name: &str) {
+    // v0.2.504：用饱和自减，防止重复 release（Drop 守卫 + 显式释放叠加等）把
+    // AtomicU32 从 0 回绕成 4_294_967_295，进而永久触发组级/账号级硬并发闸。
     let st = state.acct(gid, acct_name);
-    st.inflight
-        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    state
-        .group(gid)
-        .inflight
-        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    saturating_dec(&st.inflight);
+    saturating_dec(&state.group(gid).inflight);
+}
+
+fn saturating_dec(c: &std::sync::atomic::AtomicU32) {
+    let _ = c.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |v| Some(v.saturating_sub(1)),
+    );
 }
 
 /// 记录一次失败并施加冷却。
@@ -1453,6 +1459,29 @@ mod tests {
             "短冷却 wait_ms 应在剩余冷却范围内: {}",
             err.wait_ms
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_decrements_inflight_and_saturates_at_zero() {
+        let (dir, snap) = snapshot_for("release-sat");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t504|release-sat");
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        let acct = state.acct(&picked.gid, &picked.acct_name);
+        let grp = state.group(&picked.gid);
+        assert_eq!(acct.inflight.load(Ordering::Relaxed), 1);
+        assert_eq!(grp.inflight.load(Ordering::Relaxed), 1);
+        release(&state, &picked.gid, &picked.acct_name);
+        assert_eq!(acct.inflight.load(Ordering::Relaxed), 0);
+        assert_eq!(grp.inflight.load(Ordering::Relaxed), 0);
+        // 重复 release（Drop 守卫叠加等）：饱和在 0，绝不回绕成 u32::MAX。
+        release(&state, &picked.gid, &picked.acct_name);
+        release(&state, &picked.gid, &picked.acct_name);
+        assert_eq!(acct.inflight.load(Ordering::Relaxed), 0, "账号 inflight 不得下溢");
+        assert_eq!(grp.inflight.load(Ordering::Relaxed), 0, "组 inflight 不得下溢");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

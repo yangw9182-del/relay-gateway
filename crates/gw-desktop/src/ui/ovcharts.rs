@@ -1,5 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
 //! v0.2.499：图表原语重做（成熟数据可视化质感）——
+//! v0.2.504：图表第四轮精进（数据密度 + 动效 + 主题可读性）——
+//! - vbar：悬停列 120ms 缓动（仅过渡期重绘，静止零重绘）、柱底微圆角过渡、悬停浮层第三行 hint（成功/失败/成功率）；
+//! - hbar：悬停时轨道刻度提亮 + 极暗主题亮度补偿；Row::with_hint 浮层第三行；
+//! - donut：悬停段 120ms 缓动（其它段平滑压暗、中心读数交叉淡化 + 微位移、悬停外晕渐入），深色底环按亮度分档；
+//! - dark_boost：极暗深色主题（obsidian/midnight/luminous/aurora 等）网格 / 轴线 / 刻度 / 参考线 / 低值柱按表面亮度补偿一档；
+//! - line_chart / line_chart2_ts_summary：P95 / 峰值参考线在极暗主题下提亮。
 //! v0.2.502：图表第三轮精进（观感 + 稳健性）——
 //! - vbar：柱槽交替斑马纹 + 渐隐轨道背板、柱顶读数防越界与避让、首尾 X 轴标签对齐截断、低短柱深色可见度；
 //! - hbar：悬停整行柔光 + 顶高光、轨道标尺窄宽隐藏、读数统一格式化与自适应裁剪、长标签省略截断；
@@ -22,17 +28,23 @@ pub(super) fn hue(i: usize) -> Color32 {
     }
 }
 
-/// 图表行：标签、数值、右侧展示文本、颜色。
+/// 图表行：标签、数值、右侧展示文本、颜色、可选补充说明（悬停浮层第二行）。
 pub(super) struct Row {
     pub label: String,
     pub value: f64,
     pub text: String,
     pub color: Color32,
+    pub hint: String,
 }
 
 impl Row {
     pub(super) fn new(label: impl Into<String>, value: f64, text: impl Into<String>, color: Color32) -> Self {
-        Row { label: label.into(), value, text: text.into(), color }
+        Row { label: label.into(), value, text: text.into(), color, hint: String::new() }
+    }
+    /// v0.2.504：可选补充说明（仅在悬停浮层中显示，不占常驻排版空间）。
+    pub(super) fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
     }
 }
 
@@ -76,16 +88,28 @@ fn nice_axis(raw_max: f64, target: usize) -> (f64, Vec<f64>) {
     (top.max(1e-9), ticks)
 }
 
+/// v0.2.504：深色主题按表面亮度分档 —— 极暗表面（obsidian / midnight / luminous / aurora）上
+/// 网格线、轴线、轨道底纹与低值柱的对比度会明显偏低，按亮度补偿一档 alpha；较亮深色（nord / dracula）
+/// 与浅色主题保持原档，避免过曝。
+fn dark_boost(col: &Colors) -> f32 {
+    if !col.dark {
+        return 1.0;
+    }
+    let s = col.surface;
+    let lum = (0.2126 * s.r() as f32 + 0.7152 * s.g() as f32 + 0.0722 * s.b() as f32) / 255.0;
+    if lum < 0.105 { 1.28 } else if lum < 0.16 { 1.16 } else { 1.0 }
+}
+
 fn grid_c(col: &Colors) -> Color32 {
-    pt::a(col.ink, if col.dark { 0.085 } else { 0.07 })
+    pt::a(col.ink, if col.dark { (0.085 * dark_boost(col)).min(0.13) } else { 0.07 })
 }
 
 fn axis_c(col: &Colors) -> Color32 {
-    pt::a(col.ink, if col.dark { 0.22 } else { 0.18 })
+    pt::a(col.ink, if col.dark { (0.22 * dark_boost(col)).min(0.32) } else { 0.18 })
 }
 
 fn track_c(col: &Colors) -> Color32 {
-    pt::mix(col.surface, col.ink, if col.dark { 0.085 } else { 0.06 })
+    pt::mix(col.surface, col.ink, if col.dark { (0.085 * dark_boost(col)).min(0.13) } else { 0.06 })
 }
 
 /// 横向虚线（网格线）；过短退化为细实线。
@@ -145,6 +169,11 @@ fn top_cap(p: &Painter, rect: Rect, al: f32) {
     m.add_triangle(i0 + 2, i0 + 3, i0 + 4);
     m.add_triangle(i0 + 3, i0 + 5, i0 + 4);
     p.add(egui::Shape::mesh(m));
+}
+
+/// 单行清洗：去掉换行避免撑破浮层高度。
+fn clean_inline(s: &str) -> String {
+    s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
 
 /// 玻璃读数浮层：投影 + 抬升底 + 语义色细描边 + 顶部受光，返回浮层矩形。
@@ -468,12 +497,16 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         touch_repaint(p);
     }
     // 轨标尺：极窄宽度（轨道 < 56px）下隐藏，避免刻度线把轨道切成碎片。
+    // v0.2.504：有悬停行时刻度整体略提亮（+40%），轨道层级更清晰；极暗深色主题按亮度补偿。
+    let tick_hov = if hover_row.is_some() { 1.40 } else { 1.0 };
+    let tick_boost = dark_boost(col).min(1.18) * tick_hov;
     let track_w = track_x1 - track_x0;
     if track_w >= 56.0 {
         let n_ticks = 4usize;
         for k in 0..=n_ticks {
             let gx = track_x0 + track_w * k as f32 / n_ticks as f32;
-            let a = if k == 0 || k == n_ticks { if dark { 0.10 } else { 0.08 } } else { if dark { 0.055 } else { 0.045 } };
+            let a_base = if k == 0 || k == n_ticks { if dark { 0.10 } else { 0.08 } } else { if dark { 0.055 } else { 0.045 } };
+            let a = (a_base * tick_boost).min(if k == 0 || k == n_ticks { 0.22 } else { 0.14 });
             let gc = pt::a(col.ink, a);
             if k == 0 || k == n_ticks {
                 p.vline(gx, egui::Rangef::new(rect.min.y + 2.0, rect.max.y - 2.0), Stroke::new(1.0, gc));
@@ -578,8 +611,13 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         };
         let tf = pt::ui_font(10.5);
         let vf = pt::bold_font(11.0);
-        let w = (pt::tw(p, &label, &tf) + 12.0).max(pt::tw(p, &valtxt, &vf) + 12.0).max(96.0);
-        let h = 38.0;
+        // v0.2.504：可选补充说明（Row::with_hint）作为第三行弱化文字展示。
+        let hint = clean_inline(&r.hint);
+        let has_hint = !hint.is_empty();
+        let hf = pt::ui_font(10.0);
+        let hw = if has_hint { pt::tw(p, &hint, &hf) + 12.0 } else { 0.0 };
+        let w = (pt::tw(p, &label, &tf) + 12.0).max(pt::tw(p, &valtxt, &vf) + 12.0).max(hw).max(96.0);
+        let h = if has_hint { 52.0 } else { 38.0 };
         let bx = (end_x - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
         let mut by = row_r.min.y - h - 3.0;
         if by < rect.min.y - 8.0 {
@@ -589,6 +627,10 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let br = glass_tip(p, br, col, r.color, 7);
         p.text(Pos2::new(br.min.x + 6.0, br.min.y + 10.0), Align2::LEFT_CENTER, &label, tf, col.muted);
         p.text(Pos2::new(br.min.x + 6.0, br.min.y + 25.5), Align2::LEFT_CENTER, &valtxt, vf, pt::mix(r.color, col.ink, if col.dark { 0.25 } else { 0.30 }));
+        if has_hint {
+            let hh = super::ov::fit_text(p, &hint, w - 12.0, &hf);
+            p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, col.muted);
+        }
     }
     n
 }
@@ -632,7 +674,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 Align2::RIGHT_CENTER,
                 crate::paint::fmt_compact(t),
                 f_ax.clone(),
-                pt::a(col.muted, 0.85),
+                pt::a(col.muted, (0.85 * dark_boost(col).min(1.1)).min(1.0)),
             );
         }
     }
@@ -689,16 +731,26 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         .pointer_hover_pos()
         .filter(|hp| hp.x >= plot.min.x && hp.x <= plot.max.x && hp.y >= rect.min.y && hp.y <= base_y + 3.0)
         .map(|hp| (((hp.x - plot.min.x) / slot.max(1.0)).floor() as usize).min(n - 1));
-    if hovered.is_some() {
+    // v0.2.504：悬停高亮 120ms 缓动 —— 每个槽位独立记忆悬停权重（先为全部槽位建立 0 态，
+    // 首次悬停即可从 0 平滑升到 1）；animate_bool_with_time 只在过渡期间自行请求重绘，
+    // 过渡结束后的静止悬停不再产生任何重绘帧（零常驻动画）。
+    let any_hov = hovered.is_some();
+    let mut hov_w: Vec<f32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let aid = egui::Id::unique(("ovc_vbar_hov", rect.min.x as i32, rect.min.y as i32, i));
+        hov_w.push(p.ctx().animate_bool_with_time(aid, hovered == Some(i), 0.12));
+    }
+    if any_hov {
         touch_repaint(p);
     }
-    // 悬停整列淡染背景条（先画，柱体盖在上面）
+    // 悬停整列淡染背景条（先画，柱体盖在上面）：透明度随缓动权重渐入渐出
     if let Some(hi) = hovered {
+        let w_hi = hov_w.get(hi).copied().unwrap_or(1.0).clamp(0.0, 1.0);
         let cx0 = plot.min.x + slot * hi as f32;
         let col_r = Rect::from_min_max(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Pos2::new(cx0 + slot - 1.0, base_y));
-        fill_box(p, col_r, CornerRadius::same(5), pt::a(col.accent, if dark { 0.10 } else { 0.065 }));
-        fill_box(p, Rect::from_min_size(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Vec2::new(slot - 2.0, 2.0)), CornerRadius::same(1), pt::a(col.accent, 0.70));
-        p.hline(egui::Rangef::new(cx0 + 2.0, cx0 + slot - 2.0), base_y, Stroke::new(1.5, col.accent));
+        fill_box(p, col_r, CornerRadius::same(5), pt::a(col.accent, (if dark { 0.10 } else { 0.065 }) * w_hi));
+        fill_box(p, Rect::from_min_size(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Vec2::new(slot - 2.0, 2.0)), CornerRadius::same(1), pt::a(col.accent, 0.70 * w_hi));
+        p.hline(egui::Rangef::new(cx0 + 2.0, cx0 + slot - 2.0), base_y, Stroke::new(1.5, pt::a(col.accent, 0.90 * w_hi)));
     }
     let mut hover_bar_rect: Option<Rect> = None;
     let mut peak_lab: Option<Rect> = None;
@@ -716,14 +768,19 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let cr = CornerRadius { nw: rr.round() as u8, ne: rr.round() as u8, sw: 0, se: 0 };
             let is_peak = peak_idx == Some(i);
             let base_c = r.color;
-            let dim_k = if dimmed { 0.60 } else { 1.0 };
+            // v0.2.504：悬停权重 0→1（120ms 缓动），柱体压暗 / 辉光 / 顶高光随权重平滑过渡。
+            let hv = hov_w.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let dim_k = if dimmed { 1.0 - 0.40 * (1.0 - hv) } else { 1.0 };
             // 低值短柱（h < 8px）在深色主题下底端渐隐会几乎看不见：抬亮底部混色并保留更强辉光。
             let short = h < 8.0;
+            let dboost = dark_boost(col);
             let c_top = pt::mix(base_c, Color32::WHITE, if dark { if is_peak { 0.30 } else if short { 0.30 } else { 0.20 } } else { if is_peak { 0.12 } else if short { 0.10 } else { 0.06 } });
             let c_mid = pt::mix(base_c, col.surface, if dark { 0.10 } else { 0.08 });
-            let c_bot = pt::mix(base_c, col.surface, if dark { if short { 0.26 } else { 0.52 } } else { if short { 0.42 } else { 0.62 } });
-            let glow_a = if dimmed { 0.10 } else if is_hov { if dark { 0.50 } else { 0.32 } } else if is_peak { if dark { 0.36 } else { 0.22 } } else if short { if dark { 0.30 } else { 0.18 } } else { if dark { 0.22 } else { 0.13 } };
-            pt::glow(p, br, cr.nw, base_c, glow_a, if is_hov { 10 } else { 7 });
+            let c_bot = pt::mix(base_c, col.surface, if dark { if short { 0.26 / dboost } else { 0.52 } } else { if short { 0.42 } else { 0.62 } });
+            let g_base = if is_peak { if dark { 0.36 } else { 0.22 } } else if short { if dark { 0.30 } else { 0.18 } } else { if dark { 0.22 } else { 0.13 } };
+            let g_hov = if dark { 0.50 } else { 0.32 };
+            let glow_a = if dimmed { 0.10 + (g_hov - 0.10) * hv } else { g_base + (g_hov - g_base) * hv };
+            pt::glow(p, br, cr.nw, base_c, glow_a, if is_hov || hv > 0.3 { 10 } else { 7 });
             // 柱体三段渐变：底部向底色淡出（玻璃柱底），顶部鲜亮
             {
                 let mut m = egui::epaint::Mesh::default();
@@ -753,7 +810,15 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             if h > 1.5 {
                 let cap_h = (rr * 1.1).min(h * 0.5).max(1.0);
                 fill_box(p, Rect::from_min_size(br.min, Vec2::new(bw, cap_h)), cr, pt::a(c_top, dim_k));
-                top_cap(p, br, if dimmed { 0.24 } else if is_hov { 0.86 } else { 0.62 });
+                let cap_a = if dimmed { 0.24 + (0.86 - 0.24) * hv } else { 0.62 + (0.86 - 0.62) * hv };
+                top_cap(p, br, cap_a);
+            }
+            // v0.2.504：柱底微圆角过渡（底部淡出段小圆角端帽，避免直角硬切在基线上）
+            if h > 3.0 && bw >= 4.0 {
+                let brr = (bw * 0.22).clamp(1.0, 2.5).round() as u8;
+                let bcr = CornerRadius { nw: 0, ne: 0, sw: brr, se: brr };
+                let bot_h = (h * 0.22).clamp(1.2, 3.0);
+                fill_box(p, Rect::from_min_max(Pos2::new(br.min.x, br.max.y - bot_h), br.max), bcr, pt::a(c_bot, dim_k * 0.92));
             }
             // 柱顶语义色亮线（像 TradingView 的 close tick）
             if h > 3.0 && bw >= 5.0 {
@@ -821,15 +886,19 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             lp.text(Pos2::new(tx, base_y + 10.0), align, &lab, f_lab.clone(), if is_hov { col.ink } else { col.muted });
         }
     }
-    // 悬停浮层：顶部居中显示标签 + 值
+    // 悬停浮层：顶部居中显示标签 + 值（v0.2.504：可选补充说明 hint 作为第三行）
     if let Some(hi) = hovered {
         let r = &rows[hi];
         let label = super::ov::fit_text(p, &r.label, 130.0, &pt::ui_font(10.5));
         let val = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         let tf = pt::ui_font(10.5);
         let vf = pt::bold_font(11.0);
-        let w = (pt::tw(p, &label, &tf) + 12.0).max(pt::tw(p, &val, &vf) + 12.0).max(88.0);
-        let h = 38.0;
+        let hint = clean_inline(&r.hint);
+        let has_hint = !hint.is_empty();
+        let hf = pt::ui_font(10.0);
+        let hw = if has_hint { pt::tw(p, &hint, &hf).min(rect.width() - 16.0) + 12.0 } else { 0.0 };
+        let w = (pt::tw(p, &label, &tf) + 12.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min((rect.width() - 4.0).max(88.0));
+        let h = if has_hint { 52.0 } else { 38.0 };
         let cx = plot.min.x + slot * (hi as f32 + 0.5);
         let bx = (cx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
         // 浮层停在绘图区顶部内侧（ECharts axisPointer 风格），避免被卡片裁剪；
@@ -841,6 +910,10 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
         p.text(Pos2::new(br.min.x + 15.0, br.min.y + 11.0), Align2::LEFT_CENTER, &label, tf, col.muted);
         p.text(Pos2::new(br.min.x + 6.0, br.min.y + 26.0), Align2::LEFT_CENTER, &val, vf, pt::mix(r.color, col.ink, if dark { 0.30 } else { 0.40 }));
+        if has_hint {
+            let hh = super::ov::fit_text(p, &hint, w - 12.0, &hf);
+            p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, col.muted);
+        }
         // 从浮层指向柱顶的引导线（若柱顶在浮层下方）
         if let Some(bar_r) = hover_bar_rect {
             let ax = cx.clamp(br.min.x + 8.0, br.max.x - 8.0);
@@ -938,20 +1011,35 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             }
         }
     }
-    // 底环：柔和轨道 + 内沿微光（深色主题由 col.ink 提亮一档保证可见度）
+    // 底环：柔和轨道 + 内沿微光（深色主题按表面亮度分档提亮，极暗主题下底环仍清晰但不刺眼）
+    let boost = dark_boost(col);
     let track_c = if dark {
-        pt::a(Color32::WHITE, 0.115)
+        pt::a(Color32::WHITE, (0.115 * boost).min(0.18))
     } else {
         Color32::from_rgba_unmultiplied(140, 150, 165, 42)
     };
     p.circle_stroke(center, radius, Stroke::new(sw, track_c));
     if dark {
-        p.circle_stroke(center, radius - sw * 0.5 + 0.6, Stroke::new(1.0, pt::a(Color32::WHITE, 0.06)));
+        p.circle_stroke(center, radius - sw * 0.5 + 0.6, Stroke::new(1.0, pt::a(Color32::WHITE, 0.06 * boost)));
     } else {
         p.circle_stroke(center, radius - sw * 0.5 + 0.6, Stroke::new(1.0, pt::a(Color32::WHITE, 0.55)));
     }
     // 中心微弱径向底光（用低透明圆近似，避免大额外径）
     p.circle_filled(center, (radius - sw * 0.5).max(0.0) * 0.86, pt::a(col.ink, if dark { 0.035 } else { 0.025 }));
+    // v0.2.504：悬停段 120ms 缓动权重（每段独立；首次悬停即从 0 平滑升到 1，静止后不再重绘）。
+    let mut seg_hw: Vec<f32> = Vec::with_capacity(segs.len());
+    for i in 0..segs.len() {
+        let aid = egui::Id::unique(("ovc_donut_hov", center.x as i32, center.y as i32, radius as i32, i));
+        seg_hw.push(p.ctx().animate_bool_with_time(aid, hover_seg == Some(i), 0.12));
+    }
+    // v0.2.504：悬停段 120ms 缓动权重（每段独立；首次悬停即从 0 平滑升到 1，静止后不再重绘）。
+    let mut seg_hw: Vec<f32> = Vec::with_capacity(segs.len());
+    for i in 0..segs.len() {
+        let aid = egui::Id::unique(("ovc_donut_hov", center.x as i32, center.y as i32, radius as i32, i));
+        seg_hw.push(p.ctx().animate_bool_with_time(aid, hover_seg == Some(i), 0.12));
+    }
+    // 任意段被悬停的综合权重（0=无悬停，1=完全悬停），驱动「其它段压暗」与中心读数切换的平滑过渡。
+    let any_hw = seg_hw.iter().cloned().fold(0.0f32, f32::max).clamp(0.0, 1.0);
     let mut hover_read: Option<(f64, f32, Color32)> = None;
     if total > 0.0 {
         for (i, (v, c)) in segs.iter().enumerate() {
@@ -964,86 +1052,71 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             if to <= from {
                 continue;
             }
-            let is_hov = hover_seg == Some(i);
-            let other_hov = hover_seg.is_some() && !is_hov;
-            let steps = (((to - from) / 2.2).ceil() as usize).max(2);
-            let mut pts = Vec::with_capacity(steps + 1);
-            for k in 0..=steps {
-                let a = (from + (to - from) * k as f32 / steps as f32).to_radians();
+            let hw = seg_hw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            // 本段压暗系数：被悬停段保持 1.0，其余段随 any_hw 平滑降到 0.42。
+            let ca = 1.0 - 0.58 * any_hw * (1.0 - hw);
+            let step_n = (((to - from) / 2.2).ceil() as usize).max(2);
+            let mut pts = Vec::with_capacity(step_n + 1);
+            for k in 0..=step_n {
+                let a = (from + (to - from) * k as f32 / step_n as f32).to_radians();
                 pts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
             }
-            let ca = if other_hov { 0.42 } else { 1.0 };
             let c_eff = over(pt::a(*c, ca), col.surface);
-            // 外层柔光环：悬停段改为双层渐层光环（外宽内淡 → 内窄稍亮），边缘更柔和
-            let halo = if is_hov { if dark { 0.42 } else { 0.26 } } else if other_hov { 0.05 } else { if dark { 0.22 } else { 0.14 } };
-            if is_hov {
-                p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 11.0, pt::a(*c, halo * 0.45))));
-                p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 6.0, pt::a(*c, halo * 0.75))));
+            // 外层柔光环：基础晕 → 悬停双层渐层光环（外宽内淡 → 内窄稍亮），按 hw 平滑插值。
+            let halo_base = if dark { 0.22 * boost.min(1.15) } else { 0.14 };
+            let halo_hov = if dark { 0.42 } else { 0.26 };
+            let halo = (halo_base + (halo_hov - halo_base) * hw) * (1.0 - any_hw * (1.0 - hw) * 0.78);
+            if hw > 0.02 {
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 4.5 + 6.5 * hw, pt::a(*c, halo * (0.55 + 0.45 * (1.0 - hw))))));
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 4.5 + 1.5 * hw, pt::a(*c, halo * (0.80 + 0.20 * hw)))));
             } else {
                 p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 4.5, pt::a(*c, halo))));
             }
             // 主弧
             p.add(egui::Shape::line(pts.clone(), Stroke::new(sw, c_eff)));
-            // 上半弧高光（细亮线，模拟受光）
-            let mut hi_pts = Vec::with_capacity(pts.len() + 3);
-            let mut lo_pts = Vec::with_capacity(pts.len() + 3);
-            for k in 0..=steps {
-                let a = (from + (to - from) * k as f32 / steps as f32).to_radians();
+            // 上/下弧高光（细亮线，模拟受光；悬停段略提亮）
+            let mut hi_pts = Vec::with_capacity(step_n + 1);
+            let mut lo_pts = Vec::with_capacity(step_n + 1);
+            for k in 0..=step_n {
+                let a = (from + (to - from) * k as f32 / step_n as f32).to_radians();
                 hi_pts.push(Pos2::new(center.x + (radius - sw * 0.22) * a.cos(), center.y + (radius - sw * 0.22) * a.sin()));
                 lo_pts.push(Pos2::new(center.x + (radius + sw * 0.22) * a.cos(), center.y + (radius + sw * 0.22) * a.sin()));
             }
-            if sw >= 5.0 && !other_hov {
-                p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, if dark { 0.24 } else { 0.40 }))));
-                p.add(egui::Shape::line(lo_pts, Stroke::new((sw * 0.18).clamp(1.0, 2.4), pt::a(pt::mix(*c, Color32::BLACK, 0.3), 0.16))));
+            if sw >= 5.0 {
+                p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, (if dark { 0.24 } else { 0.40 }) * ca))));
+                p.add(egui::Shape::line(lo_pts, Stroke::new((sw * 0.18).clamp(1.0, 2.4), pt::a(pt::mix(*c, Color32::BLACK, 0.3), 0.16 * ca))));
             }
-            // 圆角端点发光帽：在弧的两端各画一枚小圆；悬停段端帽加亮起晕并提亮端点高光。
+            // 圆角端点发光帽：在弧的两端各画一枚小圆；悬停段端帽按 hw 渐亮起晕并提亮端点高光。
             if (to - from) > 1.2 && sw >= 3.5 {
                 for ang in [from, to] {
                     let a = ang.to_radians();
                     let ep = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
-                    if is_hov {
-                        p.circle_filled(ep, sw * 0.5 + 2.8, pt::a(*c, if dark { 0.30 } else { 0.22 }));
-                        p.circle_filled(ep, sw * 0.5 + 0.9, pt::a(pt::mix(*c, Color32::WHITE, 0.40), 0.95));
+                    if hw > 0.02 {
+                        p.circle_filled(ep, sw * 0.5 + 0.9 + 1.9 * hw, pt::a(*c, (if dark { 0.30 } else { 0.22 }) * hw));
+                        p.circle_filled(ep, sw * 0.5 + 0.9, pt::a(pt::mix(*c, Color32::WHITE, 0.40), 0.95 * hw));
                     }
                     p.circle_filled(ep, sw * 0.5, c_eff);
-                    if is_hov {
-                        p.circle_stroke(ep, sw * 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.62 } else { 0.78 })));
+                    if hw > 0.02 {
+                        p.circle_stroke(ep, sw * 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, (if dark { 0.62 } else { 0.78 }) * hw)));
                     }
-                    if !other_hov {
-                        let tip = Pos2::new(center.x + (radius - sw * 0.18) * a.cos(), center.y + (radius - sw * 0.18) * a.sin());
-                        p.circle_filled(tip, (sw * 0.16).clamp(0.8, 2.0), pt::a(Color32::WHITE, if is_hov { 0.92 } else { 0.52 }));
-                    }
+                    let tip = Pos2::new(center.x + (radius - sw * 0.18) * a.cos(), center.y + (radius - sw * 0.18) * a.sin());
+                    p.circle_filled(tip, (sw * 0.16).clamp(0.8, 2.0), pt::a(Color32::WHITE, (0.52 + 0.40 * hw) * ca));
                 }
             }
-            if is_hov {
+            if hover_seg == Some(i) {
                 hover_read = Some((vv, frac * 100.0, *c));
             }
         }
     }
-    // 中心读数：悬停段时切换为段读数，否则显示主读数。
-    // 按内圆可用宽（内径 × 0.92）自动缩放字号并裁剪主读数，小半径环也不溢出；主/副文统一基线与行距。
+    // 中心读数：悬停段时切换为段读数，否则显示主读数；切换按 any_hw 交叉淡化 + 轻微位移，避免硬切跳变。
+    // 按内圆可用宽（内径 × 0.90）自动缩放字号并裁剪，小半径环也不溢出；主/副文统一基线与行距。
     let inner_w = ((radius - sw * 0.5) * 2.0 * 0.90).max(16.0);
     let cy_main = center.y - (radius * 0.10).clamp(2.0, 5.0);
     let cy_sub = center.y + (radius * 0.34).clamp(9.0, 14.0);
-    if let Some((v, pct, c)) = hover_read {
-        let vtxt = crate::paint::fmt_compact(v);
-        let mut sz = (radius * 0.42).clamp(11.0, 19.0);
-        loop {
-            let f = pt::bold_font(sz);
-            if sz <= 9.5 || pt::tw(p, &vtxt, &f) <= inner_w {
-                break;
-            }
-            sz -= 0.5;
-        }
-        let f_main = pt::bold_font(sz);
-        let vt = super::ov::fit_text(p, &vtxt, inner_w, &f_main);
-        p.text(Pos2::new(center.x, cy_main), Align2::CENTER_CENTER, &vt, f_main, pt::mix(c, col.ink, if dark { 0.35 } else { 0.45 }));
-        // 悬停副文：带「占比」前缀的百分比，与主读数层级清晰。
-        let sub = format!("占比 {pct:.1}%");
-        let f_sub = pt::ui_font((radius * 0.24).clamp(8.2, 10.2));
-        let st = super::ov::fit_text(p, &sub, inner_w, &f_sub);
-        p.text(Pos2::new(center.x, cy_sub), Align2::CENTER_CENTER, &st, f_sub, col.muted);
-    } else {
+    // 主读数（未悬停时）：alpha = 1 - any_hw，向上微移淡出
+    let main_a = (1.0 - any_hw).clamp(0.0, 1.0);
+    if main_a > 0.01 {
+        let dy = -2.5 * any_hw;
         if !center_main.is_empty() {
             // v0.2.503: 小半径环（如健康度卡片）先自动缩小字号放下完整读数，实在放不下才省略。
             let mut sz = (radius * 0.44).clamp(11.0, 19.0);
@@ -1056,12 +1129,36 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             }
             let f_main = pt::bold_font(sz);
             let mt = super::ov::fit_text(p, center_main, inner_w, &f_main);
-            p.text(Pos2::new(center.x, cy_main), Align2::CENTER_CENTER, &mt, f_main, col.ink);
+            p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &mt, f_main, pt::a(col.ink, main_a));
         }
         if !center_sub.is_empty() {
             let f_sub = pt::ui_font((radius * 0.25).clamp(8.2, 10.2));
             let st = super::ov::fit_text(p, center_sub, inner_w, &f_sub);
-            p.text(Pos2::new(center.x, cy_sub), Align2::CENTER_CENTER, &st, f_sub, col.muted);
+            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(col.muted, main_a));
+        }
+    }
+    // 悬停段读数：alpha = any_hw，自下方微移淡入
+    if let Some((v, pct, c)) = hover_read {
+        let hov_a = any_hw.clamp(0.0, 1.0);
+        if hov_a > 0.01 {
+            let dy = 2.5 * (1.0 - hov_a);
+            let vtxt = crate::paint::fmt_compact(v);
+            let mut sz = (radius * 0.42).clamp(11.0, 19.0);
+            loop {
+                let f = pt::bold_font(sz);
+                if sz <= 9.5 || pt::tw(p, &vtxt, &f) <= inner_w {
+                    break;
+                }
+                sz -= 0.5;
+            }
+            let f_main = pt::bold_font(sz);
+            let vt = super::ov::fit_text(p, &vtxt, inner_w, &f_main);
+            p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &vt, f_main, pt::a(pt::mix(c, col.ink, if dark { 0.35 } else { 0.45 }), hov_a));
+            // 悬停副文：带「占比」前缀的百分比，与主读数层级清晰。
+            let sub = format!("占比 {pct:.1}%");
+            let f_sub = pt::ui_font((radius * 0.24).clamp(8.2, 10.2));
+            let st = super::ov::fit_text(p, &sub, inner_w, &f_sub);
+            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(col.muted, hov_a));
         }
     }
 }
@@ -1176,7 +1273,7 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 Align2::RIGHT_CENTER,
                 crate::paint::fmt_compact(t),
                 f_ax.clone(),
-                pt::a(col.muted, 0.85),
+                pt::a(col.muted, (0.85 * dark_boost(col).min(1.1)).min(1.0)),
             );
         }
     }
@@ -1208,7 +1305,7 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 } else {
                     Align2::CENTER_CENTER
                 };
-                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, lab, fl.clone(), pt::a(col.muted, 0.88));
+                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, lab, fl.clone(), pt::a(col.muted, (0.88 * dark_boost(col).min(1.1)).min(1.0)));
             }
         }
     }
@@ -1294,7 +1391,7 @@ fn line_chart_impl(
         if s.p95 > 0.0 {
             let py = y_of(s.p95);
             if py > plot.min.y + 2.0 && py < plot.max.y - 2.0 {
-                h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), if dark { 0.62 } else { 0.58 }), 4.0, 3.5);
+                h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }), 4.0, 3.5);
                 // P95 贴近轴上限（线与顶部刻度重合）时不打标签，避免与 Y 轴 / 峰值标签挤压。
                 if plot.width() >= 120.0 && plot.height() >= 46.0 && py > plot.min.y + 12.0 && s.p95 < axis_max * 0.999 {
                     // 参考标签默认贴在线的上方；贴近绘图区顶时改放线下方，避免与峰值标签重叠。
@@ -1312,7 +1409,7 @@ fn line_chart_impl(
                 if clean(pts[pi]) > 0.0 && (clean(pts[pi]) - s.peak).abs() <= s.peak * 0.02 + 1.0 {
                     let px = x_of(pi);
                     let peak_c = pt::mix(color, Color32::WHITE, if dark { 0.20 } else { 0.05 });
-                    v_dash(p, px, plot.min.y + 14.0, plot.max.y, pt::a(peak_c, if dark { 0.46 } else { 0.40 }), 3.0, 3.5);
+                    v_dash(p, px, plot.min.y + 14.0, plot.max.y, pt::a(peak_c, if dark { 0.46 * dark_boost(col).min(1.15) } else { 0.40 }), 3.0, 3.5);
                     if plot.width() >= 110.0 && plot.height() >= 46.0 {
                         let lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
                         let f = pt::bold_font(9.0);
@@ -1432,7 +1529,7 @@ fn line_chart2_impl(
             let py = y_of(s.p95);
             if py > plot.min.y + 12.0 && py < plot.max.y - 2.0 {
                 let pcol = Tone::Amber.c500();
-                h_dash(p, plot.min.x, plot.max.x, py, pt::a(pcol, if dark { 0.58 } else { 0.52 }), 4.5, 3.5);
+                h_dash(p, plot.min.x, plot.max.x, py, pt::a(pcol, if dark { 0.58 * dark_boost(col).min(1.12) } else { 0.52 }), 4.5, 3.5);
                 // P95 紧贴 Y 轴上限（与顶部刻度重合）时不打标签，避免标签压住 Y 轴刻度。
                 if show_tag && s.p95 < axis_max * 0.999 {
                     let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { py + 9.5 };
@@ -1457,7 +1554,7 @@ fn line_chart2_impl(
             if let Some(pi) = pi {
                 let px = x_of(pi);
                 let pcol = pt::mix(okc, Color32::WHITE, if dark { 0.18 } else { 0.04 });
-                v_dash(p, px, plot.min.y + 15.0, plot.max.y, pt::a(pcol, if dark { 0.44 } else { 0.38 }), 3.0, 3.5);
+                v_dash(p, px, plot.min.y + 15.0, plot.max.y, pt::a(pcol, if dark { 0.44 * dark_boost(col).min(1.15) } else { 0.38 }), 3.0, 3.5);
                 // 峰值桶底标高亮小三角
                 let tri = vec![
                     Pos2::new(px, plot.max.y - 1.0),

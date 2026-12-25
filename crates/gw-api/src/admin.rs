@@ -452,7 +452,8 @@ impl CallSummaryAcc {
                 self.stream_ttft_n += 1;
                 self.sum_stream_ttft = self.sum_stream_ttft.saturating_add(c.ttft_ms);
             }
-            if c.gen_tps > 0.0 {
+            // v0.2.504：仅统计有限正值，NaN/Inf 不得污染 gen_tps_avg（旧行为会整个变 NaN）。
+            if c.gen_tps.is_finite() && c.gen_tps > 0.0 {
                 self.tps_n += 1;
                 self.sum_tps += c.gen_tps as f64;
             }
@@ -539,6 +540,14 @@ impl CallSummaryAcc {
             "cached_tokens": self.sum_cached,
         })
     }
+}
+
+/// 路由条目的尝试级失败数与失败率（v0.2.504，与 /api/stats.sla 的 fail/fail_pct 同口径）。
+fn route_fail_fields(rm: &crate::history::RouteMetric) -> (u64, f64) {
+    let attempts = rm.primary_attempts.saturating_add(rm.other_attempts);
+    let fail = attempts.saturating_sub(rm.primary_ok.saturating_add(rm.other_ok));
+    let pct = (crate::history::RouteMetric::pct(fail, attempts) * 10.0).round() / 10.0;
+    (fail, pct)
 }
 
 /// `/api/stats.req` 的纯函数构造：保留旧字段 `ok/fail/last_client_ts`，新增总量与成功率。
@@ -699,6 +708,11 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
     p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
     p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
     p.status = q.get("status").and_then(|s| s.parse().ok());
+    // v0.2.504：补上与 /api/calls 对齐的 protocol 过滤（空串/"all" 视为不过滤）。
+    p.protocol = q
+        .get("protocol")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
     p
 }
@@ -909,6 +923,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                 } else {
                     0.0
                 };
+                let (rm_fail, rm_fail_pct) = route_fail_fields(&rm);
                 let e2e_tps = if rm.ok_lat_sum_ms > 0 {
                     r2(rm.comp_tokens as f64 * 1000.0 / rm.ok_lat_sum_ms as f64)
                 } else {
@@ -958,6 +973,10 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "t2s_p90_ms": rm.lat_percentile(0.90),
                     "t2s_p95_ms": rm.lat_percentile(0.95),
                     "t2s_p99_ms": rm.lat_percentile(0.99),
+                    // v0.2.504：与 /api/stats.sla、/api/stats.summary 对齐的尝试级失败率字段
+                    // （只新增，旧字段 attempts/ok/success_pct 原样保留）。
+                    "fail": rm_fail,
+                    "fail_pct": rm_fail_pct,
                     "gen_tps": gen_tps,
                     "e2e_tps": e2e_tps,
                     "completion_tokens": rm.comp_tokens,
@@ -6946,5 +6965,83 @@ mod tests {
         let exp = callhist_query_from(&q, 50_000);
         assert_eq!(exp.limit, CALLHIST_EXPORT_MAX_LIMIT);
         assert_eq!(exp.offset, LIST_MAX_OFFSET);
+    }
+
+    // ---------- v0.2.504：加性补齐测试 ----------
+
+    #[test]
+    fn callhist_query_from_maps_protocol_and_ignores_blank_or_all() {
+        use super::callhist_query_from;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        q.insert("protocol".to_string(), " Responses ".to_string());
+        assert_eq!(
+            callhist_query_from(&q, 100).protocol.as_deref(),
+            Some("Responses")
+        );
+        assert_eq!(
+            callhist_query_from(&q, 50_000).protocol.as_deref(),
+            Some("Responses"),
+            "导出与历史同一套协议过滤"
+        );
+        for blank in ["", "   ", "all", "ALL"] {
+            q.insert("protocol".to_string(), blank.to_string());
+            assert_eq!(callhist_query_from(&q, 100).protocol, None, "{blank:?}");
+        }
+        // 旧参数缺省 → None（不过滤，向后兼容）。
+        let empty = HashMap::new();
+        assert_eq!(callhist_query_from(&empty, 100).protocol, None);
+        assert_eq!(callhist_query_from(&empty, 100).status, None);
+    }
+
+    #[test]
+    fn route_fail_fields_match_sla_semantics_and_saturate() {
+        use super::route_fail_fields;
+        use crate::history::RouteMetric;
+        // 3 次主力尝试 1 成功 + 1 次其他尝试 1 成功 → attempts=4 ok=2 fail=2 fail_pct=50.0。
+        let rm = RouteMetric {
+            primary_attempts: 3,
+            primary_ok: 1,
+            other_attempts: 1,
+            other_ok: 1,
+            ..Default::default()
+        };
+        assert_eq!(route_fail_fields(&rm), (2, 50.0));
+        // 无样本：不除零、不 NaN。
+        let zero = RouteMetric::default();
+        assert_eq!(route_fail_fields(&zero), (0, 0.0));
+        // 饱和：u64::MAX 尝试 + 0 成功不会溢出；ok 超出 attempts 时用饱和减法不 panic。
+        let huge = RouteMetric {
+            primary_attempts: u64::MAX,
+            other_attempts: u64::MAX,
+            primary_ok: 0,
+            other_ok: 0,
+            ..Default::default()
+        };
+        let (f, p) = route_fail_fields(&huge);
+        assert_eq!(f, u64::MAX, "attempts 饱和为 MAX，fail 也是 MAX");
+        assert_eq!(p, 100.0);
+        let over = RouteMetric {
+            primary_attempts: 1,
+            primary_ok: 5,
+            ..Default::default()
+        };
+        assert_eq!(route_fail_fields(&over), (0, 0.0));
+    }
+
+    #[test]
+    fn call_summary_ignores_non_finite_gen_tps() {
+        let mut acc = CallSummaryAcc::default();
+        acc.add(&sample_call(true, 400, false, 0, f32::NAN, false));
+        acc.add(&sample_call(true, 500, false, 0, f32::INFINITY, false));
+        acc.add(&sample_call(true, 600, false, 0, 20.0, false));
+        let s = acc.into_json();
+        assert_eq!(s["gen_tps_avg"], 20.0, "NaN/Inf 不得污染均值: {s}");
+        let only_bad = {
+            let mut a = CallSummaryAcc::default();
+            a.add(&sample_call(true, 400, false, 0, f32::NAN, false));
+            a.into_json()
+        };
+        assert_eq!(only_bad["gen_tps_avg"], 0.0);
     }
 }

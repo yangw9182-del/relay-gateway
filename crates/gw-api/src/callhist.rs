@@ -380,6 +380,9 @@ impl CallHistStore {
     }
 
     /// 导出 CSV（受 `limit` 限制，默认最多 5 万行）。
+    ///
+    /// v0.2.504：补上 `OFFSET`（与历史分页口径一致；`offset=0` 时与旧行为逐字节一致），
+    /// 避免 `offset` 参数在导出路径被静默忽略。
     pub fn export_csv(&self, p: &CallHistQuery) -> String {
         let mut out = String::from(
             "ts,time,gid,provider,model,account,stream,ms,ok,status,protocol,req_model,real_model,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,note\n",
@@ -397,9 +400,11 @@ impl CallHistStore {
         let (where_sql, binds) = build_where(p);
         let args = bind_refs(&binds);
         let limit = p.limit.clamp(1, 50_000) as i64;
+        // usize::MAX 直接 as i64 会回绕成 -1；先饱和到 i64::MAX（与 query 一致）。
+        let offset = p.offset.min(i64::MAX as usize) as i64;
         let sql = format!(
             "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
-             FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit}"
+             FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(iter) = stmt.query_map(args.as_slice(), row_to_json) {
@@ -533,11 +538,25 @@ fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
         let n = binds.len() + 1;
         arg(&mut wheres, &mut binds, format!("status = ?{n}"), Sql::Integer(v as i64));
     }
+    // v0.2.504：`/api/calls` 支持 protocol 过滤，持久化历史与导出此前漏了同一口径。
+    // 大小写不敏感（SQLite LOWER 对 ASCII 协议名足够），空串视为不过滤。
+    if let Some(v) = p.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let n = binds.len() + 1;
+        arg(
+            &mut wheres,
+            &mut binds,
+            format!("LOWER(protocol) = LOWER(?{n})"),
+            Sql::Text(v.to_string()),
+        );
+    }
     if p.only_fail {
         wheres.push("ok = 0".to_string());
     }
     if let Some(v) = p.q.clone().filter(|s| !s.trim().is_empty()) {
         let n = binds.len() + 1;
+        // 判空用的是 trim 后的串，绑定也必须用 trim 后的串：旧写法绑 `% 原文 %`
+        // 会把首尾空格带进 LIKE，导致搜索框" foo "永远搜不到。
+        let v = v.trim();
         arg(
             &mut wheres,
             &mut binds,
@@ -680,7 +699,7 @@ fn csv_line(r: &Value) -> String {
 }
 
 /// 查询参数。
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CallHistQuery {
     #[serde(default)]
     pub from: Option<u64>,
@@ -694,6 +713,9 @@ pub struct CallHistQuery {
     pub model: Option<String>,
     #[serde(default)]
     pub status: Option<u16>,
+    /// v0.2.504：协议过滤（chat / responses / anthropic / gemini …，大小写不敏感）。
+    #[serde(default)]
+    pub protocol: Option<String>,
     #[serde(default)]
     pub only_fail: bool,
     #[serde(default)]
@@ -702,6 +724,27 @@ pub struct CallHistQuery {
     pub limit: usize,
     #[serde(default)]
     pub offset: usize,
+}
+
+// v0.2.504：此前 `derive(Default)` 让 `CallHistQuery::default().limit == 0`，与 serde 缺省
+// 的 `default_limit()`(=100) 不一致——经由 JSON 缺省 limit 会变成 1（clamp 下限）。
+// 手写 Default 对齐反序列化口径（limit=100, offset=0）。
+impl Default for CallHistQuery {
+    fn default() -> Self {
+        Self {
+            from: None,
+            to: None,
+            provider: None,
+            account: None,
+            model: None,
+            status: None,
+            protocol: None,
+            only_fail: false,
+            q: None,
+            limit: default_limit(),
+            offset: 0,
+        }
+    }
 }
 
 fn default_limit() -> usize {
@@ -1020,6 +1063,82 @@ mod tests {
         assert_eq!(nearest_rank_pct(&v, 99.0), 50);
         assert_eq!(nearest_rank_pct(&v, 0.0), 10);
         assert_eq!(nearest_rank_pct(&v, 100.0), 50);
+    }
+
+    #[test]
+    fn callhist_query_protocol_q_trim_and_export_offset_additive() {
+        let dir = std::env::temp_dir().join(format!("gwcallhist_e_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mk = |ts: u64, protocol: &str, model: &str| {
+                let mut r = CallRecord::default();
+                r.ts = ts;
+                r.gid = "g1".into();
+                r.model = model.into();
+                r.account = "acct1".into();
+                r.ok = true;
+                r.status = 200;
+                r.protocol = protocol.into();
+                r
+            };
+            store.record(mk(1_700_000_000_000, "chat", "gpt-4o"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_100, "responses", "gpt-4o"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_200, "anthropic", "claude-sonnet"), "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        // protocol 过滤：精确匹配、大小写不敏感、trim；空串不过滤。
+        let q_proto = CallHistQuery {
+            protocol: Some("  Responses ".into()),
+            ..Default::default()
+        };
+        let v = store.query(&q_proto);
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["rows"][0]["protocol"], "responses");
+        assert_eq!(v["summary"]["total"], 1, "summary 也要受同样的 where 约束");
+        // 导出路径同样生效（与 /api/calls 的协议过滤口径对齐）。
+        let csv = store.export_csv(&q_proto);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2, "表头 + 1 条 responses: {csv}");
+        assert!(lines[1].contains("responses") && !lines[1].contains("anthropic"));
+        // 空白协议名视为不过滤。
+        let v_blank = store.query(&CallHistQuery {
+            protocol: Some("  ".into()),
+            ..Default::default()
+        });
+        assert_eq!(v_blank["total"], 3, "{v_blank}");
+        // q 首尾空白：判定用 trim 后，绑定也必须 trim 后，否则 `" gpt "` 搜不到。
+        let v_q = store.query(&CallHistQuery {
+            q: Some("  claude  ".into()),
+            ..Default::default()
+        });
+        assert_eq!(v_q["total"], 1, "{v_q}");
+        assert_eq!(v_q["rows"][0]["model"], "claude-sonnet");
+        // CSV 导出支持 offset（与历史分页同口径），默认 offset=0 行为不变。
+        let all = store.export_csv(&CallHistQuery::default());
+        assert_eq!(all.lines().count(), 4);
+        let page = store.export_csv(&CallHistQuery {
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        });
+        assert_eq!(page.lines().count(), 2, "表头 + 1 行: {page}");
+        assert!(page.contains("responses"), "第二新的一行: {page}");
+        // offset 超过行数 → 只有表头，不 panic、不回绕。
+        let empty = store.export_csv(&CallHistQuery {
+            offset: usize::MAX,
+            ..Default::default()
+        });
+        assert_eq!(empty.lines().count(), 1);
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
