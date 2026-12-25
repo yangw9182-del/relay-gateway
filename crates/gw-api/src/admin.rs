@@ -530,6 +530,7 @@ impl CallSummaryAcc {
             "t2s_p50_ms": ok_lat_pct(50.0),
             "t2s_p90_ms": ok_lat_pct(90.0),
             "t2s_p95_ms": ok_lat_pct(95.0),
+            "t2s_p99_ms": ok_lat_pct(99.0),
             "gen_tps_avg": gen_tps_avg,
             "recovered": self.recovered_n,
             "recovery_rate_pct": recovery_rate_pct,
@@ -571,11 +572,7 @@ pub async fn calls_list(
     let only_fail = q.get("only_fail").is_some_and(|v| v == "1" || v == "true");
     let proto = q.get("protocol").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let needle = q.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let limit = q
-        .get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(200)
-        .clamp(1, 200);
+    let limit = list_limit_from(&q, 200, 200);
 
     let guard = ctx.state.calls.lock();
     let mut rows = Vec::new();
@@ -654,12 +651,43 @@ fn norm_ts_ms(v: u64) -> u64 {
     }
 }
 
+/// 列表端点分页参数上限。
+///
+/// - `LIST_MAX_OFFSET`：拦住无意义的超大偏移，同时避免 `offset + limit` 溢出、
+///   SQLite `OFFSET` 由 `usize` 转 `i64` 后变成负数；
+/// - 调用历史单页上限与 `callhist::query` 内部 clamp 对齐（500），
+///   CSV 导出上限与 `callhist::export_csv` 内部 clamp 对齐（50_000）。
+const LIST_MAX_OFFSET: usize = 1_000_000;
+const CALLHIST_HISTORY_MAX_LIMIT: usize = 500;
+const CALLHIST_EXPORT_MAX_LIMIT: usize = 50_000;
+
+/// 统一解析列表端点的 `limit`：缺省/非法回落默认值，并钳到 `[1, max]`。
+fn list_limit_from(q: &HashMap<String, String>, default: usize, max: usize) -> usize {
+    q.get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+/// 统一解析列表端点的 `offset`：缺省/非法为 0，超过 `LIST_MAX_OFFSET` 钳到上限。
+fn list_offset_from(q: &HashMap<String, String>) -> usize {
+    q.get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(LIST_MAX_OFFSET)
+}
+
 /// 把 `/api/calls/history` 与 `/api/calls/export` 共用的查询参数映射为 `CallHistQuery`。
-/// 两个端点参数口径保持完全一致（含 `status`），仅默认 `limit` 不同。
+/// 两个端点参数口径保持完全一致（含 `status`），仅默认 `limit` 与上限不同。
 fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> crate::callhist::CallHistQuery {
+    let max_limit = if default_limit >= CALLHIST_EXPORT_MAX_LIMIT {
+        CALLHIST_EXPORT_MAX_LIMIT
+    } else {
+        CALLHIST_HISTORY_MAX_LIMIT
+    };
     let mut p = crate::callhist::CallHistQuery {
-        limit: q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(default_limit),
-        offset: q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0),
+        limit: list_limit_from(q, default_limit, max_limit),
+        offset: list_offset_from(q),
         only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
         ..Default::default()
     };
@@ -929,6 +957,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "t2s_p50_ms": rm.lat_percentile(0.50),
                     "t2s_p90_ms": rm.lat_percentile(0.90),
                     "t2s_p95_ms": rm.lat_percentile(0.95),
+                    "t2s_p99_ms": rm.lat_percentile(0.99),
                     "gen_tps": gen_tps,
                     "e2e_tps": e2e_tps,
                     "completion_tokens": rm.comp_tokens,
@@ -1304,12 +1333,8 @@ pub async fn groups(
     let only_alive = q.get("alive").is_some_and(|v| v == "1" || v == "true");
     let only_on = q.get("enabled").is_some_and(|v| v == "1" || v == "true");
     let tier_eq = q.get("tier").map(|s| s.trim().to_string()).unwrap_or_default();
-    let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let limit: usize = q
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200)
-        .min(2000);
+    let offset = list_offset_from(&q);
+    let limit = list_limit_from(&q, 200, 2000);
 
     // 先只算"筛选 + 排序键"，页内才建 JSON。
     //
@@ -1772,12 +1797,8 @@ pub async fn checkin_sites(
     let now_s = now_millis() / 1000;
     let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
     let filter = q.get("filter").cloned().unwrap_or_else(|| "all".into());
-    let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0usize);
-    let limit = q
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(120usize)
-        .clamp(1, 500);
+    let offset = list_offset_from(&q);
+    let limit = list_limit_from(&q, 120, 500);
 
     let mut matched: Vec<Value> = Vec::new();
     // 全量状态分布：只在首屏（offset==0）算一次，与 filter 无关。
@@ -1870,7 +1891,11 @@ pub async fn checkin_sites(
         }));
         // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"。
         // 但首屏要算全量 dist，必须扫完全部站点，否则分布只覆盖前 limit+1 个站。
-        if !want_dist && filter == "all" && needle.is_empty() && matched.len() >= offset + limit + 1 {
+        if !want_dist
+            && filter == "all"
+            && needle.is_empty()
+            && matched.len() >= offset.saturating_add(limit).saturating_add(1)
+        {
             break;
         }
     }
@@ -3093,12 +3118,8 @@ pub async fn accounts_list(
     let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let tier_eq = q.get("tier").map(|s| s.trim().to_string()).unwrap_or_default();
     let status = q.get("status").map(String::as_str).unwrap_or("all");
-    let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let limit: usize = q
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(120)
-        .clamp(1, 500);
+    let offset = list_offset_from(&q);
+    let limit = list_limit_from(&q, 120, 500);
     let bindings: HashMap<String, String> = ctx
         .pool
         .bindings()
@@ -6813,6 +6834,7 @@ mod tests {
         assert_eq!(s["t2s_p50_ms"], 400);
         assert_eq!(s["t2s_p90_ms"], 1000);
         assert_eq!(s["t2s_p95_ms"], 1000);
+        assert_eq!(s["t2s_p99_ms"], 1000);
     }
 
     #[test]
@@ -6881,5 +6903,48 @@ mod tests {
         assert_eq!(s["t2s_p50_ms"], 0);
         assert_eq!(s["t2s_p90_ms"], 0);
         assert_eq!(s["t2s_p95_ms"], 0);
+        assert_eq!(s["t2s_p99_ms"], 0);
+    }
+
+    #[test]
+    fn list_pagination_clamps_limit_and_offset() {
+        use super::{
+            callhist_query_from, list_limit_from, list_offset_from, CALLHIST_EXPORT_MAX_LIMIT,
+            CALLHIST_HISTORY_MAX_LIMIT, LIST_MAX_OFFSET,
+        };
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        // 缺省/非法值回落默认值并受上限约束。
+        assert_eq!(list_limit_from(&q, 120, 500), 120);
+        assert_eq!(list_offset_from(&q), 0);
+        q.insert("limit".to_string(), "0".to_string());
+        q.insert("offset".to_string(), "abc".to_string());
+        assert_eq!(list_limit_from(&q, 120, 500), 1);
+        assert_eq!(list_offset_from(&q), 0);
+        // 负数字符串无法解析为 usize：回退默认值/0。
+        q.insert("limit".to_string(), "-5".to_string());
+        assert_eq!(list_limit_from(&q, 120, 500), 120);
+        // 超上限与极大 offset 被钳制，不溢出。
+        q.insert("limit".to_string(), "999999999999999999999".to_string());
+        q.insert("offset".to_string(), format!("{}", usize::MAX));
+        let huge_limit = q
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok());
+        // 超 usize::MAX 的字符串解析失败 -> 默认值；恰好 usize::MAX 则钳到上限。
+        assert_eq!(huge_limit, None);
+        assert_eq!(list_limit_from(&q, 120, 500), 120);
+        assert_eq!(list_offset_from(&q), LIST_MAX_OFFSET);
+        q.insert("limit".to_string(), format!("{}", usize::MAX));
+        assert_eq!(list_limit_from(&q, 120, 500), 500);
+        assert_eq!(list_limit_from(&q, 200, 2000), 2000);
+        // 历史页与导出页各自的上限口径。
+        q.insert("limit".to_string(), "999999".to_string());
+        q.insert("offset".to_string(), "999999999".to_string());
+        let hist = callhist_query_from(&q, 100);
+        assert_eq!(hist.limit, CALLHIST_HISTORY_MAX_LIMIT);
+        assert_eq!(hist.offset, LIST_MAX_OFFSET);
+        let exp = callhist_query_from(&q, 50_000);
+        assert_eq!(exp.limit, CALLHIST_EXPORT_MAX_LIMIT);
+        assert_eq!(exp.offset, LIST_MAX_OFFSET);
     }
 }

@@ -348,7 +348,8 @@ impl CallHistStore {
         }
 
         let limit = p.limit.clamp(1, 500) as i64;
-        let offset = p.offset as i64;
+        // usize::MAX 直接 as i64 会回绕成 -1；先饱和到 i64::MAX。
+        let offset = p.offset.min(i64::MAX as usize) as i64;
         let rows: Vec<Value> = {
             let sql = format!(
                 "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
@@ -489,11 +490,22 @@ fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
     };
     if let Some(v) = p.from {
         let n = binds.len() + 1;
-        arg(&mut wheres, &mut binds, format!("ts >= ?{n}"), Sql::Integer(v as i64));
+        // 超过 i64::MAX 的 u64 直接 as i64 会变负数（反向过滤所有记录）；饱和到 i64::MAX。
+        arg(
+            &mut wheres,
+            &mut binds,
+            format!("ts >= ?{n}"),
+            Sql::Integer(v.min(i64::MAX as u64) as i64),
+        );
     }
     if let Some(v) = p.to {
         let n = binds.len() + 1;
-        arg(&mut wheres, &mut binds, format!("ts <= ?{n}"), Sql::Integer(v as i64));
+        arg(
+            &mut wheres,
+            &mut binds,
+            format!("ts <= ?{n}"),
+            Sql::Integer(v.min(i64::MAX as u64) as i64),
+        );
     }
     if let Some(v) = p.provider.clone().filter(|s| !s.is_empty()) {
         let n = binds.len() + 1;
@@ -943,6 +955,55 @@ mod tests {
         assert_eq!(csv_escape("line1\nline2"), "\"line1\nline2\"");
         assert_eq!(csv_escape("line1\rline2"), "\"line1\rline2\"");
         assert_eq!(csv_escape("crlf\r\nend"), "\"crlf\r\nend\"");
+    }
+
+    #[test]
+    fn build_where_saturates_from_to_and_query_tolerates_max_offset() {
+        use rusqlite::types::Value as Sql;
+        // from/to 超过 i64::MAX 不得回绕为负数：from 退化到 i64::MAX（不会匹配任何记录），
+        // to 退化到 i64::MAX（覆盖全部记录），而不是反向过滤。
+        let (sql, binds) = build_where(&CallHistQuery {
+            from: Some(u64::MAX),
+            to: Some(u64::MAX),
+            ..Default::default()
+        });
+        assert_eq!(sql, "WHERE ts >= ?1 AND ts <= ?2");
+        assert_eq!(binds.len(), 2);
+        match (&binds[0], &binds[1]) {
+            (Sql::Integer(a), Sql::Integer(b)) => {
+                assert_eq!(*a, i64::MAX);
+                assert_eq!(*b, i64::MAX);
+            }
+            _ => panic!("from/to 应绑定为 INTEGER"),
+        }
+        // usize::MAX offset 在 query 中饱和为 i64::MAX，不应变成 -1 或报错。
+        let dir = std::env::temp_dir().join(format!("gwcallhist_d_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mut rec = CallRecord::default();
+            rec.ts = 1_700_000_000_000;
+            rec.gid = "g1".into();
+            rec.model = "m".into();
+            store.record(rec, "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let v = store.query(&CallHistQuery {
+            offset: usize::MAX,
+            ..Default::default()
+        });
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["rows"].as_array().map(|a| a.len()), Some(0), "{v}");
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

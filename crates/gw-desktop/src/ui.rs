@@ -2099,7 +2099,9 @@ impl NativeApp {
                     badges[view_bid(View::Groups)] = Some(fmt_compact(jf(totals, "groups_alive")));
                     badges[view_bid(View::Accounts)] = Some(fmt_compact(jf(totals, "accounts")));
                     badges[view_bid(View::Models)] = Some(group_num(jint(totals, "models")));
-                    badges[view_bid(View::Logs)] = Some(group_num(jint(req, "ok") + jint(req, "fail")));
+                    // v0.2.500：优先使用 /api/stats.req 的总请求数 total，旧后端缺失时回退 ok + fail。
+                    let req_total = if req.get("total").is_some() { jint(req, "total") } else { jint(req, "ok") + jint(req, "fail") };
+                    badges[view_bid(View::Logs)] = Some(group_num(req_total));
                     badges[view_bid(View::Checkin)] = Some(if jbool(ck, "running") {
                         "执行中".into()
                     } else {
@@ -3688,6 +3690,15 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let lcol = if resp.hovered() { pt::mix(col.ink, col.accent, 0.35) } else { col.ink };
     p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, lcol);
     (changed, resp)
+}
+
+/// v0.2.500：延迟紧凑格式化 —— <1s 显示毫秒，≥1s 显示秒（保留 2 位小数）。
+fn fmt_lat(ms: i64) -> String {
+    if ms >= 1000 {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
 }
 
 /// 金额千分位格式化（保留 2 位小数）
@@ -6279,8 +6290,25 @@ impl NativeApp {
             // v0.2.487：恢复口径 —— 至少失败一次后重试最终成功的次数与恢复率。
             let lg_rec = jint(summary, "recovered");
             let lg_rrate = jf(summary, "recovery_rate_pct");
+            // v0.2.500：优先取后端 success_pct / fail_pct，缺失时按 ok/total 回退。
+            let lg_ok_n = jint(summary, "ok");
+            let lg_fail_n = jint(summary, "fail");
+            let lg_spct = if summary.get("success_pct").is_some() {
+                jf(summary, "success_pct")
+            } else if lg_tot > 0 {
+                lg_ok_n as f64 / lg_tot as f64 * 100.0
+            } else {
+                0.0
+            };
+            let lg_fpct = if summary.get("fail_pct").is_some() {
+                jf(summary, "fail_pct")
+            } else if lg_tot > 0 {
+                lg_fail_n as f64 / lg_tot as f64 * 100.0
+            } else {
+                0.0
+            };
             let lg_sub = if lg_tot > 0 {
-                let mut t = format!("成功 {} · 失败 {}", group_num(jint(summary, "ok")), group_num(jint(summary, "fail")));
+                let mut t = format!("成功率 {:.1}% · 失败率 {:.1}% · 成功 {} / 失败 {}", lg_spct, lg_fpct, group_num(lg_ok_n), group_num(lg_fail_n));
                 if lg_rec > 0 {
                     t.push_str(&format!(" · 恢复 {}（{:.1}%）", group_num(lg_rec), lg_rrate));
                 }
@@ -6304,6 +6332,25 @@ impl NativeApp {
             };
             if lg_tot > 0 && lg_gtps > 0.0 {
                 lg_lat_sub.push_str(&format!(" · {lg_gtps:.1} tok/s"));
+            }
+            // v0.2.500：追加 T2S 分位（P50/P90/P95），仅 >0 时展示，旧后端缺失则跳过。
+            let lg_p50 = jint(summary, "t2s_p50_ms");
+            let lg_p90 = jint(summary, "t2s_p90_ms");
+            let lg_p95 = jint(summary, "t2s_p95_ms");
+            if lg_tot > 0 {
+                let mut ps: Vec<String> = Vec::new();
+                if lg_p50 > 0 {
+                    ps.push(format!("P50 {}", fmt_lat(lg_p50)));
+                }
+                if lg_p90 > 0 {
+                    ps.push(format!("P90 {}", fmt_lat(lg_p90)));
+                }
+                if lg_p95 > 0 {
+                    ps.push(format!("P95 {}", fmt_lat(lg_p95)));
+                }
+                if !ps.is_empty() {
+                    lg_lat_sub.push_str(&format!(" · {}", ps.join(" · ")));
+                }
             }
             kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 { col.ink } else { col.muted });
             kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), if lg_tot > 0 { col.info() } else { col.muted });
@@ -6550,12 +6597,26 @@ impl NativeApp {
         let sok = jint(&sum, "ok");
         let sfail = jint(&sum, "fail");
         let rate = if st > 0 { sok as f64 / st as f64 * 100.0 } else { 0.0 };
+        // v0.2.500：后端 summary 新增 success_pct / fail_pct，缺失时回退本地计算。
+        let hs_spct = if sum.get("success_pct").is_some() {
+            jf(&sum, "success_pct")
+        } else {
+            rate
+        };
+        let hs_fpct = if sum.get("fail_pct").is_some() {
+            jf(&sum, "fail_pct")
+        } else if st > 0 {
+            (100.0 - hs_spct).max(0.0)
+        } else {
+            0.0
+        };
         ui.columns(4, |cols| {
             // v0.2.487：历史调用 KPI 追加 SLA 口径 —— 恢复率 / 成功耗时 P50/P90/P95 / 流式首字 / 生成速率。
+            // v0.2.500：成功率 / 失败率优先取后端 success_pct / fail_pct；T2S 分位仅 >0 时展示。
             let hs_rec = jint(&sum, "recovered");
             let hs_rrate = jf(&sum, "recovery_rate_pct");
             let call_sub = if st > 0 {
-                let mut t = format!("成功率 {:.1}% · 失败 {}", rate, group_num(sfail));
+                let mut t = format!("成功率 {:.1}% · 失败 {} 次（{:.1}%）", hs_spct, group_num(sfail), hs_fpct);
                 if hs_rec > 0 {
                     t.push_str(&format!(" · 恢复 {}（{:.1}%）", group_num(hs_rec), hs_rrate));
                 }
@@ -6573,7 +6634,7 @@ impl NativeApp {
             let hs_okn = jint(&sum, "ok_n");
             let mut hs_lat_sub = if st > 0 {
                 if hs_okn > 0 {
-                    format!("成功均值 {} ms · 首字(流式) {} ms · P50 {} ms", group_num(hs_ok_avg), group_num(hs_ttft), group_num(hs_p50))
+                    format!("成功均值 {} ms · 首字(流式) {} ms", group_num(hs_ok_avg), group_num(hs_ttft))
                 } else {
                     format!("首字(流式) {} ms", group_num(hs_ttft))
                 }
@@ -6581,7 +6642,19 @@ impl NativeApp {
                 "暂无延迟样本".to_string()
             };
             if st > 0 && hs_okn > 0 {
-                hs_lat_sub.push_str(&format!(" · P90 {} · P95 {}", group_num(hs_p90), group_num(hs_p95)));
+                let mut ps: Vec<String> = Vec::new();
+                if hs_p50 > 0 {
+                    ps.push(format!("P50 {}", fmt_lat(hs_p50)));
+                }
+                if hs_p90 > 0 {
+                    ps.push(format!("P90 {}", fmt_lat(hs_p90)));
+                }
+                if hs_p95 > 0 {
+                    ps.push(format!("P95 {}", fmt_lat(hs_p95)));
+                }
+                if !ps.is_empty() {
+                    hs_lat_sub.push_str(&format!(" · {}", ps.join(" · ")));
+                }
             }
             kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 { col.ink } else { col.muted });
             let hs_gtps = jf(&sum, "gen_tps_avg");
@@ -8594,6 +8667,171 @@ impl NativeApp {
                 }
             }
         });
+        // v0.2.500：服务健康与 SLA 概览 —— 展示 /api/stats.req 与 /api/stats.sla 的新增指标（缺失时自动隐藏）。
+        let req_s = stats.get("req").cloned().unwrap_or(Value::Null);
+        let sla_s = stats.get("sla").cloned().unwrap_or(Value::Null);
+        let req_has = !req_s.is_null() && (req_s.get("success_pct").is_some() || req_s.get("total").is_some());
+        let sla_has = !sla_s.is_null()
+            && (sla_s.get("success_pct").is_some()
+                || sla_s.get("fail_pct").is_some()
+                || sla_s.get("avg_ms").is_some()
+                || sla_s.get("other_share_pct").is_some());
+        if req_has || sla_has {
+            ui.add_space(10.0);
+            card(ui, col, |ui| {
+                card_title(ui, col, "服务健康与 SLA", "来自 /api/stats.req 与 /api/stats.sla · 随 stats 轮询实时刷新");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    if req_has {
+                        let rq_total = if req_s.get("total").is_some() {
+                            jint(&req_s, "total")
+                        } else {
+                            jint(&req_s, "ok") + jint(&req_s, "fail")
+                        };
+                        let rq_spct = if req_s.get("success_pct").is_some() {
+                            jf(&req_s, "success_pct").clamp(0.0, 100.0)
+                        } else if rq_total > 0 {
+                            jint(&req_s, "ok") as f64 / rq_total as f64 * 100.0
+                        } else {
+                            0.0
+                        };
+                        let rq_fpct = if req_s.get("fail_pct").is_some() {
+                            jf(&req_s, "fail_pct").clamp(0.0, 100.0)
+                        } else if rq_total > 0 {
+                            (100.0 - rq_spct).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let rq_tone = if rq_total <= 0 {
+                            col.muted
+                        } else if rq_spct >= 95.0 {
+                            col.ok()
+                        } else if rq_spct >= 80.0 {
+                            col.warn()
+                        } else {
+                            col.bad()
+                        };
+                        pill_tip(
+                            ui,
+                            col,
+                            &format!("请求总量 {}", group_num(rq_total)),
+                            if rq_total > 0 { col.accent } else { col.muted },
+                            "stats.req.total：入口请求总数（= 成功 + 失败）",
+                        );
+                        pill_tip(
+                            ui,
+                            col,
+                            &format!("请求成功率 {:.1}%", rq_spct),
+                            rq_tone,
+                            &format!(
+                                "stats.req.success_pct：成功 {} 次 / 失败 {} 次",
+                                group_num(jint(&req_s, "ok")),
+                                group_num(jint(&req_s, "fail"))
+                            ),
+                        );
+                        if req_s.get("fail_pct").is_some() || rq_total > 0 {
+                            pill_tip(
+                                ui,
+                                col,
+                                &format!("请求失败率 {:.1}%", rq_fpct),
+                                if rq_fpct > 0.0 { col.bad() } else { col.ok() },
+                                &format!("stats.req.fail_pct：失败 {} 次 / 总量 {} 次", group_num(jint(&req_s, "fail")), group_num(rq_total)),
+                            );
+                        }
+                    }
+                    if sla_has {
+                        let sl_att = if sla_s.get("attempts").is_some() { jint(&sla_s, "attempts") } else { jint(&sla_s, "ok") + jint(&sla_s, "fail") };
+                        let sl_spct = jf(&sla_s, "success_pct").clamp(0.0, 100.0);
+                        let sl_fail = jint(&sla_s, "fail");
+                        let sl_fpct = if sla_s.get("fail_pct").is_some() {
+                            jf(&sla_s, "fail_pct").clamp(0.0, 100.0)
+                        } else {
+                            (100.0 - sl_spct).max(0.0)
+                        };
+                        let sl_avg = jint(&sla_s, "avg_ms");
+                        pill_tip(
+                            ui,
+                            col,
+                            &format!("SLA 尝试 {}", group_num(sl_att)),
+                            if sl_att > 0 { col.info() } else { col.muted },
+                            "stats.sla.attempts：SLA 统计窗口内全部路由尝试次数（含重试）",
+                        );
+                        pill_tip(
+                            ui,
+                            col,
+                            &format!("SLA 成功率 {:.1}%", sl_spct),
+                            if sl_att <= 0 {
+                                col.muted
+                            } else if sl_spct >= 95.0 {
+                                col.ok()
+                            } else if sl_spct >= 80.0 {
+                                col.warn()
+                            } else {
+                                col.bad()
+                            },
+                            &format!("stats.sla.success_pct：成功 {} 次 / 尝试 {} 次", group_num(jint(&sla_s, "ok")), group_num(sl_att)),
+                        );
+                        if sla_s.get("fail_pct").is_some() || sl_fail > 0 {
+                            pill_tip(
+                                ui,
+                                col,
+                                &format!("SLA 失败率 {:.1}%（{} 次）", sl_fpct, group_num(sl_fail)),
+                                if sl_fpct > 0.0 { col.bad() } else { col.ok() },
+                                &format!("stats.sla.fail_pct / fail：失败尝试 {} 次 / 尝试 {} 次", group_num(sl_fail), group_num(sl_att)),
+                            );
+                        }
+                        if sl_avg > 0 {
+                            pill_tip(
+                                ui,
+                                col,
+                                &format!("SLA 平均延迟 {}", fmt_lat(sl_avg)),
+                                col.ink,
+                                &format!(
+                                    "stats.sla.avg_ms：尝试级均值耗时 {} ms · 成功均值 {} ms",
+                                    group_num(sl_avg),
+                                    group_num(jint(&sla_s, "ok_avg_ms"))
+                                ),
+                            );
+                        }
+                        if sla_s.get("other_share_pct").is_some() {
+                            let sl_other = jf(&sla_s, "other_share_pct").clamp(0.0, 100.0);
+                            pill_tip(
+                                ui,
+                                col,
+                                &format!("他站占比 {:.1}%", sl_other),
+                                if sl_other > 0.0 { col.info() } else { col.muted },
+                                &format!(
+                                    "stats.sla.other_share_pct：非主站成功次数占成功合计 {} 次的比例",
+                                    group_num(jint(&sla_s, "ok"))
+                                ),
+                            );
+                        }
+                        let sl_p50 = jint(&sla_s, "t2s_p50_ms");
+                        let sl_p90 = jint(&sla_s, "t2s_p90_ms");
+                        let sl_p95 = jint(&sla_s, "t2s_p95_ms");
+                        let mut ps: Vec<String> = Vec::new();
+                        if sl_p50 > 0 {
+                            ps.push(format!("P50 {}", fmt_lat(sl_p50)));
+                        }
+                        if sl_p90 > 0 {
+                            ps.push(format!("P90 {}", fmt_lat(sl_p90)));
+                        }
+                        if sl_p95 > 0 {
+                            ps.push(format!("P95 {}", fmt_lat(sl_p95)));
+                        }
+                        if !ps.is_empty() {
+                            pill_tip(
+                                ui,
+                                col,
+                                &format!("SLA T2S {}", ps.join(" · ")),
+                                col.accent,
+                                "stats.sla.t2s_p50_ms / t2s_p90_ms / t2s_p95_ms：成功请求耗时（time-to-second-token）分位",
+                            );
+                        }
+                    }
+                });
+            });
+        }
         ui.add_space(10.0);
         ui.columns(2, |cols| {
             // 路由与出口

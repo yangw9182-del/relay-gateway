@@ -1045,7 +1045,16 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         p.text(Pos2::new(center.x, cy_sub), Align2::CENTER_CENTER, &st, f_sub, col.muted);
     } else {
         if !center_main.is_empty() {
-            let f_main = pt::bold_font((radius * 0.44).clamp(11.0, 19.0));
+            // v0.2.503: 小半径环（如健康度卡片）先自动缩小字号放下完整读数，实在放不下才省略。
+            let mut sz = (radius * 0.44).clamp(11.0, 19.0);
+            loop {
+                let f = pt::bold_font(sz);
+                if sz <= 8.5 || pt::tw(p, center_main, &f) <= inner_w {
+                    break;
+                }
+                sz -= 0.5;
+            }
+            let f_main = pt::bold_font(sz);
             let mt = super::ov::fit_text(p, center_main, inner_w, &f_main);
             p.text(Pos2::new(center.x, cy_main), Align2::CENTER_CENTER, &mt, f_main, col.ink);
         }
