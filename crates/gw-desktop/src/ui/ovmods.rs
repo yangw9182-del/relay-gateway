@@ -648,8 +648,30 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     }
     let sum_ok: f64 = buckets.iter().map(|b| b.1).sum();
     let sum_fail: f64 = buckets.iter().map(|b| b.2).sum();
+    // v0.2.500：优先使用 /api/series 的 summary（成功率 / 峰值桶 / P95 / 活跃桶），
+    // 旧后端缺失 summary 时由桶序列本地同口径推算。
+    let ts_seq: Vec<i64> = buckets.iter().map(|b| b.0).collect();
+    let ok_seq: Vec<f64> = buckets.iter().map(|b| b.1).collect();
+    let fail_seq: Vec<f64> = buckets.iter().map(|b| b.2).collect();
+    let sum = ch::SeriesSummary::parse(&d.series, &ts_seq, &ok_seq, &fail_seq);
     let total = sum_ok + sum_fail;
     let has_data = !buckets.is_empty() && total > 0.0;
+    let rate = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
+    // 成功耗时样本（/api/stats.summary 新增 t2s_p95_ms / ok_avg_ms / ok_n；缺失时回退 stats.sla 同口径字段）。
+    let stats_sum = d.stats.get("summary").cloned().unwrap_or(Value::Null);
+    let sla_sum = d.stats.get("sla").cloned().unwrap_or(Value::Null);
+    let lat_p95 = {
+        let v = jf(&stats_sum, "t2s_p95_ms");
+        if v > 0.0 { v } else { jf(&sla_sum, "t2s_p95_ms") }
+    };
+    let lat_avg = {
+        let v = jf(&stats_sum, "ok_avg_ms");
+        if v > 0.0 { v } else { jf(&sla_sum, "ok_avg_ms") }
+    };
+    let lat_n = {
+        let v = jf(&stats_sum, "ok_n");
+        if v > 0.0 { v } else { jf(&sla_sum, "ok_n") }
+    };
     // 标题已由通用卡片头绘制；内容区顶部只放模式切换与时间窗口
     // v0.2.428：头部重做 —— 左侧时间窗口为 30 高带轨道分段控件；右侧五种视图模式合并为同风格分段轨道。
     let head_h = 36.0;
@@ -745,6 +767,28 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     }
     match mode {
         "column" => {
+            // v0.2.500：柱状视图顶部加 summary 读数条（成功率 / 峰值桶 / P95 / 活跃桶）；
+            // 空间足够时读数条独立占一行，窄布局下退化为柱区内的浮层读数条。
+            let peak_txt = if sum.peak > 0.0 {
+                format!("{} ({})", fmt_compact(sum.peak), if sum.peak_ts > 0 { fmt_hm(sum.peak_ts) } else { "—".to_string() })
+            } else {
+                "—".to_string()
+            };
+            let strip_items = [
+                ("成功率".to_string(), ch::fmt_pct_auto(rate), if rate >= 85.0 { Tone::Green.c500() } else if rate >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() }),
+                ("峰值".to_string(), peak_txt, Tone::Blue.c500()),
+                ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
+                ("活跃桶".to_string(), format!("{}", sum.active_buckets), col.muted),
+            ];
+            let strip_h = 18.0f32;
+            let mut chart = body;
+            // 读数条独占一行并按可用宽度自动截断（stat_strip 内部裁切）；高度不足时直接不占位，不叠压柱区。
+            if body.height() >= 110.0 && body.width() >= 190.0 {
+                let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
+                ch::stat_strip(p, sr, col, &strip_items);
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
+            }
             let n = buckets.len().min(48);
             let step = buckets.len() / n.max(1);
             let rows: Vec<ch::Row> = buckets
@@ -760,71 +804,211 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     ch::Row::new(fmt_hm(b.0), c, txt, colr)
                 })
                 .collect();
-            ch::vbar(p, body, &rows, col);
+            ch::vbar(p, chart, &rows, col);
         }
         "bar" => {
             let rows = vec![
                 ch::Row::new("成功", sum_ok, fmt_int(sum_ok as i64), Tone::Green.c500()),
                 ch::Row::new("失败", sum_fail, fmt_int(sum_fail as i64), Tone::Rose.c500()),
             ];
-            ch::hbar(p, body, &rows, col, 26.0);
-            let peak = buckets.iter().map(|b| b.1 + b.2).fold(0.0f64, f64::max);
-            let _ = peak;
+            // 顶部读数条：成功率 · 峰值桶 · P95 桶 · 活跃桶（宽布局时与柱形图一致）
+            let strip_items = [
+                ("成功率".to_string(), ch::fmt_pct_auto(rate), if rate >= 85.0 { Tone::Green.c500() } else if rate >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() }),
+                ("失败率".to_string(), ch::fmt_pct_auto(sum.error_pct), Tone::Rose.c500()),
+                ("峰值桶".to_string(), if sum.peak > 0.0 { format!("{} ({})", fmt_compact(sum.peak), if sum.peak_ts > 0 { fmt_hm(sum.peak_ts) } else { "—".to_string() }) } else { "—".to_string() }, Tone::Blue.c500()),
+                ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
+            ];
+            let strip_h = 18.0f32;
+            let mut chart = body;
+            if body.height() >= 96.0 && body.width() >= 220.0 {
+                let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
+                ch::stat_strip(p, sr, col, &strip_items);
+                chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 3.0), body.max);
+            }
+            ch::hbar(p, chart, &rows, col, 26.0);
         }
         "donut" => {
-            let rate = if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
-            let c = Pos2::new(body.center().x, body.center().y);
-            let rad = (body.width().min(body.height()) * 0.34).clamp(24.0, 60.0);
-            ch::donut(p, c, rad, 7.0, &[(sum_ok, Tone::Green.c500()), (sum_fail, Tone::Rose.c500())], &format!("{rate:.0}%"), "成功率", col);
+            let rate_s = ch::fmt_pct_auto(rate);
+            // v0.2.500：环形缩小一档并略上移，给中心读数与下方旁注（P95/均值耗时）留出呼吸空间。
+            let has_note = body.height() >= 150.0 && lat_n > 0.0 && (lat_p95 > 0.0 || lat_avg > 0.0);
+            let rad = (body.width().min(body.height()) * if has_note { 0.30 } else { 0.34 }).clamp(22.0, if has_note { 54.0 } else { 60.0 });
+            let cyc = if has_note { body.center().y - 12.0 } else { body.center().y };
+            let c = Pos2::new(body.center().x, cyc);
+            ch::donut(p, c, rad, 7.0, &[(sum_ok, Tone::Green.c500()), (sum_fail, Tone::Rose.c500())], &rate_s, "成功率", col);
             ch::badge(p, body.min.x + 4.0, body.min.y + 10.0, &format!("成功 {}", fmt_int(sum_ok as i64)), Tone::Green.c600(), pt::a(Tone::Green.c500(), if dark { 0.18 } else { 0.12 }));
             ch::badge(p, body.min.x + 4.0, body.min.y + 32.0, &format!("失败 {}", fmt_int(sum_fail as i64)), Tone::Rose.c600(), pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
+            // 右侧旁注：P95 / 均值耗时 + 峰值桶（窄宽度自动隐藏，避免挤压环形）
+            if body.width() >= 230.0 && body.height() >= 96.0 {
+                let rx = (c.x + rad + 18.0).min(body.max.x - 88.0);
+                if rx > c.x + rad + 10.0 {
+                    let ry0 = c.y - 16.0;
+                    let f_k = pt::ui_font(10.2);
+                    let f_v = pt::bold_font(11.2);
+                    let mut ry = ry0;
+                    for (k, v, vc) in [
+                        ("P95 耗时", ch::fmt_ms(lat_p95), Tone::Amber.c500()),
+                        ("成功均值", ch::fmt_ms(lat_avg), Tone::Blue.c500()),
+                        ("峰值桶", if sum.peak > 0.0 { format!("{} ({})", fmt_compact(sum.peak), fmt_hm(sum.peak_ts)) } else { "—".to_string() }, Tone::Violet.c500()),
+                    ] {
+                        if ry + 18.0 > body.max.y - 4.0 {
+                            break;
+                        }
+                        p.text(Pos2::new(rx, ry), Align2::LEFT_CENTER, k, f_k.clone(), col.muted);
+                        p.text(Pos2::new(rx, ry + 12.5), Align2::LEFT_CENTER, v, f_v.clone(), pt::mix(vc, col.ink, if dark { 0.30 } else { 0.42 }));
+                        ry += 27.5;
+                    }
+                    // 旁注左侧竖向细分隔线
+                    let lx = c.x + rad + 9.0;
+                    if lx > c.x + rad + 4.0 && ry0 > c.y - rad {
+                        p.vline(lx, egui::Rangef::new(c.y - rad * 0.72, (c.y + rad * 0.72).min(body.max.y - 4.0)), Stroke::new(1.0, pt::a(col.border, 0.60)));
+                    }
+                }
+            }
         }
         "detail" => {
-            // v0.2.466：明细视图重做 —— 圆角表头带（淡染底 + 顶部高光）、行高 20、悬停强调高亮 + 左侧刻度、行间细线。
+            // v0.2.500：明细视图四列右对齐 —— 时间 | 成功 | 失败 | 成功率（窄布局隐藏成功率列）；悬停行浮层给出分桶占比。
             let dark_d = col.dark;
             let f = pt::ui_font(11.0);
             let fh = pt::bold_font(10.6);
+            let fm = pt::mono_font(10.8);
             let head = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
             pt::paint_tex(p, &app.grads.band, head, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
             pt::top_hl(p, head, 6, dark_d, 0.8);
             p.hline(egui::Rangef::new(head.min.x, head.max.x), head.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+            let show_pct = body.width() >= 250.0;
+            // 列顺序：时间 | 成功 | 失败 | 成功率（右对齐列位从右往左排，窄布局隐藏成功率）
+            let x_pct_col = head.max.x - 10.0;
+            let x_fail_col = if show_pct { x_pct_col - 62.0 } else { head.max.x - 10.0 };
+            let x_ok_col = x_fail_col - 64.0;
             p.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
-            p.text(Pos2::new(head.max.x - 90.0, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
-            p.text(Pos2::new(head.max.x - 11.0, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
+            p.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
+            p.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
+            if show_pct {
+                p.text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), col.muted);
+            }
             let mut yy = head.max.y + 12.0;
             let rh = 20.0;
-            let hover_y = ui.ctx().pointer_hover_pos().map(|pp| pp.y);
-            for b in buckets.iter().rev() {
+            let hover_pos = ui.ctx().pointer_hover_pos().filter(|hp| body.contains(*hp));
+            let mut hover_row: Option<(Rect, usize)> = None;
+            let rev: Vec<&(i64, f64, f64)> = buckets.iter().rev().collect();
+            for (ri, b) in rev.iter().enumerate() {
                 if yy + rh * 0.5 > body.max.y {
                     break;
                 }
-                let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.0), Pos2::new(body.max.x - 2.0, yy + 9.0));
-                let hov_row = hover_y.map(|hy| hy >= row.min.y && hy <= row.max.y).unwrap_or(false);
+                let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
+                let hov_row = hover_pos.map(|hp| hp.y >= row.min.y && hp.y <= row.max.y).unwrap_or(false);
                 if hov_row {
-                    p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, if dark_d { 0.10 } else { 0.06 }));
-                    p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 4.0), Vec2::new(2.0, 10.0)), CornerRadius::same(1), col.accent);
+                    p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, if dark_d { 0.10 } else { 0.055 }));
+                    // 左侧强调刻度 + 顶部细高光
+                    p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 3.5), Vec2::new(2.0, 12.0)), CornerRadius::same(1), col.accent);
+                    pt::top_hl(p, row, 6, dark_d, 0.65);
+                    hover_row = Some((row, ri));
                 }
+                let bt = b.1 + b.2;
                 p.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, fmt_hm(b.0), f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
-                p.text(Pos2::new(body.max.x - 90.0, yy), Align2::RIGHT_CENTER, fmt_int(b.1 as i64), f.clone(), Tone::Green.c500());
-                p.text(Pos2::new(body.max.x - 11.0, yy), Align2::RIGHT_CENTER, fmt_int(b.2 as i64), f.clone(), Tone::Rose.c600());
+                p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, fmt_int(b.1 as i64), fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
+                p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, fmt_int(b.2 as i64), fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                if show_pct {
+                    if bt > 0.0 {
+                        let pct = (b.1 / bt * 100.0).clamp(0.0, 100.0);
+                        let pc = if pct >= 85.0 { Tone::Green.c500() } else if pct >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
+                        p.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, ch::fmt_pct_auto(pct), fm.clone(), pt::mix(pc, col.ink, if dark_d { 0.22 } else { 0.30 }));
+                    } else {
+                        p.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, "—", fm.clone(), pt::a(col.muted, 0.55));
+                    }
+                }
                 if (yy + rh * 0.5 + 1.0) <= body.max.y {
                     p.hline(egui::Rangef::new(row.min.x + 8.0, row.max.x - 8.0), yy + rh * 0.5, Stroke::new(1.0, pt::a(col.border, 0.30)));
                 }
                 yy += rh;
             }
+            if hover_row.is_some() {
+                // 仅在悬停时请求重绘，保证指针移出后行高亮与浮层立刻清除。
+                ui.ctx().request_repaint();
+            }
+            if let Some((row, ri)) = hover_row {
+                // 悬停浮层：分桶占比小条 + 成功 / 失败读数
+                let b = rev[ri];
+                let bt = b.1 + b.2;
+                let ok_p = if bt > 0.0 { (b.1 / bt * 100.0) as f32 } else { 0.0 };
+                let w = 208.0f32.min(body.width() - 4.0).max(120.0);
+                let h = 44.0;
+                let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
+                let mut by = row.min.y - h - 5.0;
+                if by < body.min.y + 1.0 {
+                    by = (row.max.y + 5.0).min((body.max.y - h - 1.0).max(body.min.y + 1.0));
+                }
+                let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, h));
+                let br = ch::glass_tip(p, br, col, col.accent, 7);
+                let tf = pt::ui_font(10.3);
+                let bf = pt::bold_font(10.8);
+                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, fmt_hm(b.0), tf.clone(), col.muted);
+                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 11.5), Align2::RIGHT_CENTER, format!("共 {} 次", fmt_int(bt.round() as i64)), bf.clone(), col.ink);
+                // 占比条：成功绿 + 失败玫瑰
+                let bx0 = br.min.x + 8.0;
+                let bw = w - 16.0;
+                let bar = Rect::from_min_size(Pos2::new(bx0, br.min.y + 21.0), Vec2::new(bw, 7.0));
+                p.rect_filled(bar, CornerRadius::same(3), pt::mix(col.surface, col.ink, if col.dark { 0.08 } else { 0.06 }));
+                if bt > 0.0 && bw > 8.0 {
+                    let okc = Tone::Green.c500();
+                    let flc = Tone::Rose.c500();
+                    let ow = bw * ok_p / 100.0;
+                    if ow > 0.5 {
+                        p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(ow.max(3.0), 7.0)), CornerRadius::same(3), okc);
+                    }
+                    let rest = bw - ow;
+                    if rest > 0.5 && b.2 > 0.0 {
+                        let fr = Rect::from_min_max(Pos2::new(bx0 + ow, bar.min.y), bar.max);
+                        p.rect_filled(fr, CornerRadius::same(3), flc);
+                    }
+                }
+                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), tf.clone(), pt::mix(Tone::Green.c500(), col.ink, 0.18));
+                let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
+                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), tf, pt::mix(Tone::Rose.c500(), col.ink, 0.18));
+            }
         }
         _ => {
             let ok: Vec<f64> = buckets.iter().map(|b| b.1).collect();
             let fail: Vec<f64> = buckets.iter().map(|b| b.2).collect();
+            // v0.2.500：折线默认视图 —— 顶部 summary 读数条（成功率 / 峰值桶 / P95 / 活跃桶），
+            // 折线图内叠加峰值桶垂直虚线 + P95 水平虚线（summary 传给富折线函数，旧函数保持兼容）。
+            let strip_items = [
+                ("成功率".to_string(), ch::fmt_pct_auto(rate), if rate >= 85.0 { Tone::Green.c500() } else if rate >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() }),
+                (
+                    "峰值".to_string(),
+                    if sum.peak > 0.0 {
+                        format!("{} ({})", fmt_compact(sum.peak), if sum.peak_ts > 0 { fmt_hm(sum.peak_ts) } else { "—".to_string() })
+                    } else {
+                        "—".to_string()
+                    },
+                    Tone::Blue.c500(),
+                ),
+                ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
+                ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
+            ];
+            let strip_h = 18.0f32;
+            let mut plot = body;
+            if body.height() >= 86.0 && body.width() >= 190.0 {
+                let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
+                ch::stat_strip(p, sr, col, &strip_items);
+                // 读数条下方细分隔线（与绘图区留缝）
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                plot = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
+            }
+            // 底部脚注（成功率 / 总请求 / 最新点）：仅在高度充足时单独预留一行，避免挤压绘图区。
+            let reserve_foot = plot.height() >= 118.0;
+            if reserve_foot {
+                plot.max.y -= 26.0;
+            }
             // v0.2.499：把采集时间点传给多折线，绘制抽稀对齐的时间轴标签。
             let ts: Vec<String> = buckets.iter().map(|b| fmt_hm(b.0)).collect();
-            ch::line_chart2_ts(p, body, &ok, &fail, &ts, col);
-            let rate = if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
-            let foot_y = body.max.y + 2.0;
-            if foot_y < r.max.y {
-                pt::tmono_l(p, &format!("成功率 {rate:.1}% · 共 {} 次", fmt_int(total as i64)), body.min.x, foot_y + 6.0, 11.0, col.muted);
+            ch::line_chart2_ts_summary(p, plot, &ok, &fail, &ts, col, &sum);
+            if reserve_foot {
+                let fy = body.max.y - 6.0;
+                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), fy - 8.5, Stroke::new(1.0, pt::a(col.border, 0.35)));
+                pt::tmono_l(p, &format!("成功率 {rate:.1}% · 共 {} 次", fmt_int(total as i64)), body.min.x + 2.0, fy, 10.6, col.muted);
                 if let Some(last) = buckets.last() {
-                    pt::tmono_r(p, &format!("最新点 {}", fmt_hm(last.0)), body.max.x, foot_y + 6.0, 11.0, col.muted);
+                    pt::tmono_r(p, &format!("最新点 {}", fmt_hm(last.0)), body.max.x - 2.0, fy, 10.6, col.muted);
                 }
             }
         }
@@ -862,8 +1046,26 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let req = stats.get("req").cloned().unwrap_or(Value::Null);
     let req_ok = jf(&req, "ok");
     let req_fail = jf(&req, "fail");
-    let req_total = req_ok + req_fail;
-    let rate = if req_total > 0.0 { (req_ok / req_total * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    let req_total = {
+        let t = jf(&req, "total");
+        if t > 0.0 { t } else { req_ok + req_fail }
+    };
+    // v0.2.500：/api/stats.req 新增 success_pct / fail_pct / total；缺失时由 ok / fail 本地计算。
+    let req_rate = if req.get("success_pct").is_some() {
+        jf(&req, "success_pct").clamp(0.0, 100.0)
+    } else if req_total > 0.0 {
+        (req_ok / req_total * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let req_fail_pct = if req.get("fail_pct").is_some() {
+        jf(&req, "fail_pct").clamp(0.0, 100.0)
+    } else if req_total > 0.0 {
+        (req_fail / req_total * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let rate = req_rate;
     let score = if req_total > 0.0 { rate } else { site_ratio };
     let (ring_col, pill_fg) = if score >= 85.0 {
         (Tone::Green.c500(), Tone::Green.c600())
@@ -982,7 +1184,31 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let c_disp = if c_code.is_empty() || c_code == "??" { "未知".to_string() } else { c_code.to_string() };
                 rows.push(ch::Row::new(c_disp, jf(c, "n"), fmt_int(jf(c, "n") as i64), Tone::Violet.c500()));
             }
-            ch::hbar(p, body, &rows, col, 24.0);
+            // v0.2.500：条形视图顶部成功率 / 失败率小字摘要（请求级；无请求数据时显示站点存活率），
+            // 全部行放不下时只在高度足够时占一行，避免挤压无效行。
+            let row_h_b = 24.0f32;
+            let fits_all = rows.len() as f32 * row_h_b + 4.0 <= body.height();
+            let summary_h = 17.0f32;
+            let mut chart = body;
+            if body.width() >= 200.0 && body.height() >= 110.0 && (fits_all || body.height() >= (rows.len().min(6) as f32 * row_h_b + summary_h + 6.0)) {
+                let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + summary_h));
+                let items = if req_total > 0.0 {
+                    vec![
+                        ("成功率".to_string(), format!("{rate:.1}%"), ring_col),
+                        ("失败率".to_string(), format!("{req_fail_pct:.1}%"), Tone::Rose.c500()),
+                        ("请求".to_string(), fmt_int(req_total.round() as i64), col.muted),
+                    ]
+                } else {
+                    vec![
+                        ("站点存活率".to_string(), format!("{site_ratio:.1}%"), ring_col),
+                        ("站点".to_string(), format!("{} / {}", fmt_int(alive as i64), fmt_int(groups as i64)), col.muted),
+                    ]
+                };
+                ch::stat_strip(p, sr, col, &items);
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
+            }
+            ch::hbar(p, chart, &rows, col, row_h_b);
         }
         "detail" => {
             let f = pt::ui_font(11.5);
@@ -1006,8 +1232,17 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let sla_rec = jf(&sla, "recovered");
             let sla_ff = jf(&sla, "final_fail");
             let sla_rrate = jf(&sla, "recovery_rate_pct");
+            let sla_fail_n = jf(&sla, "fail");
+            let sla_fail_pct = jf(&sla, "fail_pct");
+            let sla_avg_attempt = jf(&sla, "avg_ms");
             let sla_detail_rate = if sla_att > 0.0 {
-                format!("{sla_rate:.1}%（{} / {}）", fmt_compact(sla_ok), fmt_compact(sla_att))
+                format!(
+                    "{sla_rate:.1}%（{} / {}）· 失败 {}（{:.1}%）",
+                    fmt_compact(sla_ok),
+                    fmt_compact(sla_att),
+                    fmt_compact(sla_fail_n),
+                    if sla_fail_pct > 0.0 { sla_fail_pct } else { (100.0 - sla_rate).max(0.0) }
+                )
             } else {
                 "暂无数据".to_string()
             };
@@ -1027,7 +1262,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 "暂无生成样本".to_string()
             };
             let sla_detail_t2s = if sla_ok > 0.0 {
-                format!("P50 {sla_p50:.0} / P90 {sla_p90:.0} / P95 {sla_p95:.0} ms · 均值 {sla_avg:.0}")
+                if sla_avg_attempt > 0.0 {
+                    format!("P50 {sla_p50:.0} / P90 {sla_p90:.0} / P95 {sla_p95:.0} ms · 成功均值 {sla_avg:.0} · 尝试均值 {sla_avg_attempt:.0}")
+                } else {
+                    format!("P50 {sla_p50:.0} / P90 {sla_p90:.0} / P95 {sla_p95:.0} ms · 均值 {sla_avg:.0}")
+                }
             } else {
                 "暂无成功样本".to_string()
             };
@@ -1063,15 +1302,33 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
         }
         _ => {
-            let score_txt = format!("{score:.0}%");
+            let score_txt = ch::fmt_pct_auto(score);
             let score_sub = if req_total > 0.0 { "成功率" } else { "活站率" };
-            // 上半区 = 环形 + 图例（固定高度）；下半区 = 分隔线 + 活跃代理地区
-            let top_h = 63.0f32;
+            // 上半区 = 环形 + 图例；下半区 = 分隔线 + 活跃代理地区。
+            // 高度充裕时上半区多留一行给「成功率 / 失败率」小字；紧凑布局保持 63 高不挤占 Top 5。
+            let show_small = req_total > 0.0 && body.height() >= 190.0 && body.width() >= 230.0;
+            let top_h = if show_small { 78.0f32 } else { 63.0f32 };
             let div_y = body.min.y + top_h;
             let cy0 = div_y + 14.0;
-            let rad = ((top_h - 4.0) * 0.5 - 3.5).clamp(18.0, 34.0);
+            // 半径给环外 12 等分刻度环留余量（刻度外沿 ≈ rad + 9.7，须落在上半区内部不被裁切）。
+            let rad = (top_h * 0.5 - 11.0).clamp(16.0, 28.0);
             let c = Pos2::new(body.min.x + 14.0 + rad + 3.5, body.min.y + top_h * 0.5);
+            // v0.2.500：环形两层读数 —— 内环 = 评分（成功/活站），余量轨以极淡色示意；外沿加一圈细刻环增强仪表感。
             ch::donut(p, c, rad, 6.5, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
+            // 环外细刻度环（12 等分，每 3 格稍长），只做静态装饰
+            if rad >= 20.0 {
+                let r_out = rad + 6.5;
+                for k in 0..12 {
+                    let a = (k as f32 * 30.0 - 90.0).to_radians();
+                    let long = k % 3 == 0;
+                    let r0 = r_out + if long { 0.0 } else { 1.2 };
+                    let r1 = r_out + if long { 3.2 } else { 2.2 };
+                    let p0 = Pos2::new(c.x + r0 * a.cos(), c.y + r0 * a.sin());
+                    let p1 = Pos2::new(c.x + r1 * a.cos(), c.y + r1 * a.sin());
+                    p.line_segment([p0, p1], Stroke::new(1.0, pt::a(col.ink, if dark { if long { 0.16 } else { 0.08 } } else { if long { 0.14 } else { 0.07 } })));
+                }
+            }
+            // 环下方小字：成功率 / 失败率（请求级有数据时）或站点存活率
             let lx = c.x + rad + 3.5 + 16.0;
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
@@ -1101,6 +1358,22 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.5), if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
+            }
+            // 第四行：成功率 / 失败率小字（请求级有数据且高度充裕时；不压分隔线）
+            if show_small && yy + 6.0 <= div_y - 2.0 {
+                let f_s = pt::ui_font(10.3);
+                let ok_c = pt::mix(ring_col, col.ink, if dark { 0.25 } else { 0.35 });
+                let fl_c = pt::mix(Tone::Rose.c500(), col.ink, if dark { 0.22 } else { 0.30 });
+                let t1 = format!("成功 {:.1}%", rate);
+                let t2 = format!("失败 {:.1}%", req_fail_pct);
+                let w1 = pt::tw(p, &t1, &f_s);
+                let w2 = pt::tw(p, &t2, &f_s);
+                let x1 = lx + 12.0;
+                let x2 = (x1 + w1 + 12.0).min(body.max.x - 2.0 - w2);
+                if x2 > x1 + w1 + 4.0 {
+                    p.text(Pos2::new(x1, yy), Align2::LEFT_CENTER, &t1, f_s.clone(), ok_c);
+                    p.text(Pos2::new(x2, yy), Align2::LEFT_CENTER, &t2, f_s, fl_c);
+                }
             }
             // 分隔线
             if div_y + 34.0 < body.max.y {

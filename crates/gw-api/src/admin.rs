@@ -632,11 +632,22 @@ pub async fn calls_history(
         return r;
     }
     let cfg = ctx.callhist.config();
+    let p = callhist_query_from(&q, 100);
+
+    let mut body = ctx.callhist.query(&p);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("config".into(), json!({"max_rows": cfg.max_rows}));
+        obj.insert("rows_stored".into(), json!(ctx.callhist.row_count()));
+        obj.insert("ledger_enabled".into(), json!(ctx.ledger.is_enabled()));
+    }
+    Json(body).into_response()
+}
+
+/// 把 `/api/calls/history` 与 `/api/calls/export` 共用的查询参数映射为 `CallHistQuery`。
+/// 两个端点参数口径保持完全一致（含 `status`），仅默认 `limit` 不同。
+fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> crate::callhist::CallHistQuery {
     let mut p = crate::callhist::CallHistQuery {
-        limit: q
-            .get("limit")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(100),
+        limit: q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(default_limit),
         offset: q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0),
         only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
         ..Default::default()
@@ -648,14 +659,7 @@ pub async fn calls_history(
     p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
     p.status = q.get("status").and_then(|s| s.parse().ok());
     p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
-
-    let mut body = ctx.callhist.query(&p);
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("config".into(), json!({"max_rows": cfg.max_rows}));
-        obj.insert("rows_stored".into(), json!(ctx.callhist.row_count()));
-        obj.insert("ledger_enabled".into(), json!(ctx.ledger.is_enabled()));
-    }
-    Json(body).into_response()
+    p
 }
 
 /// `POST /api/calls/history/config` — 开关持久化与保留行数。
@@ -699,17 +703,7 @@ pub async fn calls_export(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let mut p = crate::callhist::CallHistQuery {
-        limit: q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50_000),
-        only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
-        ..Default::default()
-    };
-    p.from = q.get("from").and_then(|s| s.parse().ok());
-    p.to = q.get("to").and_then(|s| s.parse().ok());
-    p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
-    p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
-    p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
-    p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
+    let p = callhist_query_from(&q, 50_000);
     let csv = ctx.callhist.export_csv(&p);
     (
         StatusCode::OK,
@@ -6803,6 +6797,29 @@ mod tests {
         assert_eq!(s["t2s_p50_ms"], 400);
         assert_eq!(s["t2s_p90_ms"], 1000);
         assert_eq!(s["t2s_p95_ms"], 1000);
+    }
+
+    #[test]
+    fn callhist_query_from_maps_status_and_defaults_for_history_and_export() {
+        use super::callhist_query_from;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        q.insert("status".to_string(), "429".to_string());
+        q.insert("only_fail".to_string(), "1".to_string());
+        q.insert("provider".to_string(), " api.openai.com ".to_string());
+        let hist = callhist_query_from(&q, 100);
+        assert_eq!(hist.status, Some(429));
+        assert!(hist.only_fail);
+        assert_eq!(hist.limit, 100);
+        assert_eq!(hist.offset, 0);
+        assert_eq!(hist.provider.as_deref(), Some(" api.openai.com "));
+        let exp = callhist_query_from(&q, 50_000);
+        assert_eq!(exp.status, Some(429));
+        assert_eq!(exp.limit, 50_000);
+        q.insert("limit".to_string(), "7".to_string());
+        assert_eq!(callhist_query_from(&q, 100).limit, 7);
+        q.insert("status".to_string(), "bad".to_string());
+        assert_eq!(callhist_query_from(&q, 100).status, None);
     }
 
     #[test]

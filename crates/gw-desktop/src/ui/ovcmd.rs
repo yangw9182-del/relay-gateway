@@ -281,10 +281,21 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             let mut y = ir.max.y + 8.0;
             let footer_y = frame_rect.max.y - 12.0 - footer_h;
             let max_y = footer_y - 4.0;
+            let mut drawn_items = 0usize;
+            // v0.2.501：分组标题右侧追加该组条数（如「×3」），扫视时知道每组规模；不交互、不新增 Id。
+            let mut sec_counts: Vec<(&str, usize)> = Vec::new();
+            for it in items.iter() {
+                if let Some(e) = sec_counts.iter_mut().find(|(s, _)| *s == it.section) {
+                    e.1 += 1;
+                } else {
+                    sec_counts.push((it.section, 1));
+                }
+            }
             for (i, it) in items.iter().enumerate() {
                 if y + 38.0 > max_y {
                     break;
                 }
+                drawn_items += 1;
                 if it.section != last_section {
                     last_section = it.section;
                     let gp = child.painter().with_clip_rect(list_clip);
@@ -312,6 +323,18 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                     let md = Pos2::new(sx0 + seg, y + 12.0);
                     gp.circle_filled(md, 3.0, pt::a(col.accent, if gd { 0.14 } else { 0.10 }));
                     gp.circle_filled(md, 1.3, pt::a(col.accent, 0.66));
+                    // 分组条数徽章（右对齐、极小号等宽，弱化不抢戏）
+                    if let Some((_, sc)) = sec_counts.iter().find(|(s, _)| *s == it.section) {
+                        let sc_txt = format!("×{}", sc);
+                        let scf = pt::mono_font(9.4);
+                        let scw = pt::tw(&gp, &sc_txt, &scf) + 12.0;
+                        let scr = Rect::from_min_size(Pos2::new(pos.x + width - 26.0 - scw, y + 3.0), Vec2::new(scw, 16.0));
+                        let sc_strength = if *sc > 1 { if gd { 0.16 } else { 0.11 } } else { 0.0 };
+                        if sc_strength > 0.0 {
+                            pt::boxed(&gp, scr, 5, pt::a(col.accent, sc_strength), Stroke::new(1.0, pt::a(col.accent, if gd { 0.30 } else { 0.22 })));
+                        }
+                        gp.text(scr.center(), Align2::CENTER_CENTER, &sc_txt, scf, if *sc > 1 { pt::mix(col.muted, col.accent, if gd { 0.46 } else { 0.52 }) } else { pt::a(col.muted, 0.78) });
+                    }
                     y += 24.0;
                     if y + 38.0 > max_y {
                         break;
@@ -399,6 +422,24 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                     exec = Some(i);
                 }
                 y += 38.0;
+            }
+            // v0.2.501：列表右侧迷你滚动指示条（仅当结果超出可视范围时显示）—— 轨道 + 按选中比例定位的强调滑块。
+            if drawn_items > 0 && drawn_items < n {
+                let tp = child.painter();
+                let cd = col.dark;
+                let track = Rect::from_min_max(Pos2::new(pos.x + width - 9.0, ir.max.y + 12.0), Pos2::new(pos.x + width - 5.5, (y - 2.0).min(max_y - 2.0)));
+                if track.height() > 12.0 {
+                    tp.rect_filled(track, CornerRadius::same(2), pt::a(col.ink, if cd { 0.10 } else { 0.065 }));
+                    tp.hline(egui::Rangef::new(track.min.x + 1.0, track.max.x - 1.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if cd { 0.26 } else { 0.10 })));
+                    let frac = (drawn_items as f32 / n as f32).clamp(0.08, 1.0);
+                    let th = (track.height() * frac).max(14.0);
+                    let span = (track.height() - th).max(0.0);
+                    let prog = if n > 1 { (app.cmd_sel as f32 / (n - 1) as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    let tr = Rect::from_min_size(Pos2::new(track.min.x, track.min.y + span * prog), Vec2::new(track.width(), th));
+                    pt::glow(tp, tr, 2, col.accent, if cd { 0.34 } else { 0.22 }, 4);
+                    tp.rect_filled(tr, CornerRadius::same(2), pt::a(col.accent, if cd { 0.72 } else { 0.62 }));
+                    tp.rect_filled(Rect::from_min_size(Pos2::new(tr.min.x + 0.9, tr.min.y + 1.5), Vec2::new(0.9, (th - 3.0).max(1.0))), CornerRadius::same(1), Color32::from_white_alpha(if cd { 70 } else { 130 }));
+                }
             }
             if items.is_empty() {
                 // v0.2.459：空态改为光晕圆盘 + 放大镜图标 + 主副文案。

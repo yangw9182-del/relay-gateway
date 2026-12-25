@@ -269,7 +269,7 @@ impl CallHistStore {
                         COALESCE(AVG(CASE WHEN ok=1 THEN ms END),0),
                         COALESCE(AVG(CASE WHEN ok=1 AND gen_tps>0 THEN gen_tps END),0),
                         COALESCE(SUM(CASE WHEN ok=1 AND recovered=1 THEN 1 ELSE 0 END),0),
-                        COALESCE(AVG(CASE WHEN ok=1 AND stream=1 THEN ttft_ms END),0),
+                        COALESCE(AVG(CASE WHEN ok=1 AND stream=1 AND ttft_ms>0 THEN ttft_ms END),0),
                         COALESCE(AVG(CASE WHEN ttft_ms>0 THEN ttft_ms ELSE ms END),0)
                  FROM call_history {where_sql}"
             );
@@ -816,6 +816,57 @@ mod tests {
         assert_eq!(v["enabled"], false);
         assert_eq!(v["total"], 0);
         assert_eq!(store.row_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttft_stream_avg_ignores_zero_ttft_and_status_filter_works_in_query_and_export() {
+        let dir = std::env::temp_dir().join(format!("gwcallhist_c_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mk = |ts: u64, ok: bool, stream: bool, ttft_ms: u64, status: u16, model: &str| {
+                let mut r = CallRecord::default();
+                r.ts = ts;
+                r.gid = "g1".into();
+                r.model = model.into();
+                r.account = "acct1".into();
+                r.ok = ok;
+                r.stream = stream;
+                r.ms = 500;
+                r.ttft_ms = ttft_ms;
+                r.status = status;
+                r
+            };
+            // 流式成功但 ttft=0 的样本不得计入 ttft_stream_avg_ms；另一条 ttft=200 的才是有效样本。
+            store.record(mk(1_700_000_000_000, true, true, 0, 200, "ok-zero-ttft"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_100, true, true, 200, 200, "ok-ttft"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_200, false, false, 0, 429, "rate-limited"), "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let v = store.query(&CallHistQuery::default());
+        assert_eq!(v["total"], 3, "{v}");
+        assert_eq!(v["summary"]["ttft_stream_avg_ms"], 200.0);
+        let q429 = CallHistQuery {
+            status: Some(429),
+            ..Default::default()
+        };
+        let v2 = store.query(&q429);
+        assert_eq!(v2["total"], 1, "{v2}");
+        assert_eq!(v2["rows"][0]["model"], "rate-limited");
+        let csv = store.export_csv(&q429);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2, "表头 + 1 条 status=429");
+        assert!(lines[1].contains("rate-limited"));
+        assert!(!lines[1].contains("ok-ttft"));
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

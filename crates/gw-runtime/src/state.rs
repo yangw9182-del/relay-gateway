@@ -611,8 +611,12 @@ impl State {
     /// 指定时间戳版本的 `series`；返回按分钟升序、含当前分钟共 `minutes` 个桶，
     /// 无请求的分钟补零（老消费方只读 `ts/ok/fail`，补零不影响其求和）。
     pub fn series_at(&self, minutes: u64, now_secs: u64) -> Vec<Sample> {
+        if minutes == 0 {
+            return Vec::new();
+        }
         let bucket = now_secs - now_secs % 60;
-        let from = bucket.saturating_sub(minutes * 60);
+        // 与 fill_series_window 同一窗口下界（含当前分钟共 minutes 个桶），避免多锁/多克隆一个窗口外桶。
+        let from = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
         let sealed: Vec<Sample> = self
             .series
             .lock()
@@ -641,7 +645,7 @@ fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample
     if minutes == 0 {
         return Vec::new();
     }
-    let from = bucket.saturating_sub((minutes - 1) * 60);
+    let from = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
     let mut acc: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
     for s in sealed.iter().chain(std::iter::once(cur)) {
         if s.ts == 0 || s.ts < from || s.ts > bucket {
@@ -788,6 +792,23 @@ mod tests {
         let out3 = fill_series_window(1, base, &sealed, &dup);
         assert_eq!(out3.len(), 1);
         assert_eq!((out3[0].ok, out3[0].fail), (4, 3));
+    }
+
+    #[test]
+    fn series_at_zero_minutes_is_empty_and_one_minute_only_keeps_current_bucket() {
+        let st = State::new();
+        let base = 1_800_000_000u64;
+        st.bump_series_at(true, base + 10);
+        assert!(st.series_at(0, base + 30).is_empty());
+        // 跨入下一分钟：base 封存为 ok=1，当前桶 base+60 记失败。
+        st.bump_series_at(false, base + 65);
+        let one = st.series_at(1, base + 70);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].ts, one[0].ok, one[0].fail), (base + 60, 0, 1));
+        let two = st.series_at(2, base + 70);
+        assert_eq!(two.len(), 2);
+        assert_eq!((two[0].ts, two[0].ok, two[0].fail), (base, 1, 0));
+        assert_eq!((two[1].ts, two[1].ok, two[1].fail), (base + 60, 0, 1));
     }
 
     #[test]

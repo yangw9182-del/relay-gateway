@@ -120,8 +120,7 @@ async fn take_body_room(
         Ok(g) => Ok(g),
         Err(full) => {
             tracing::warn!(mib = n >> 20, held_mib = full.held >> 20, "请求体等房超时，回 503（§4.246）");
-            ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
-            ctx.state.bump_series(false);
+            ctx.state.note_http_result(false);
             Err(wire_error(
                 wire,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1850,18 +1849,16 @@ pub async fn relay_any(
             if !suggestions.is_empty() && wire == Wire::Chat {
                 body["error"]["suggestions"] = json!(suggestions);
             }
-            ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
-            ctx.state.bump_series(false);
+            ctx.state.note_http_result(false);
             return (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
         }
 
         let caps = ctx.caps.for_model(&model);
         if let Some(c) = caps.as_ref() {
             if c.all_down() {
-                ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
                 // 与其它失败分支保持一致：总失败数 +1 时分钟桶也记一次失败，
                 // 否则 stats.req.fail 会与 /api/series 的总数对不上。
-                ctx.state.bump_series(false);
+                ctx.state.note_http_result(false);
                 return wire_error(
                     wire,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -2175,8 +2172,7 @@ pub async fn relay_any(
                         let cli_ms = t_req.elapsed().as_millis() as u64;
                         picker::report_ok(&ctx.state, &ctxp, &picked, cli_ms);
                         picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                        ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
-                        ctx.state.bump_series(true);
+                        ctx.state.note_http_result(true);
                         crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                             ts: gw_runtime::state::now_millis(),
                             gid: picked.gid.clone(),
@@ -2754,8 +2750,7 @@ pub async fn relay_any(
                         )),
                     });
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                    ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
-                    ctx.state.bump_series(true);
+                    ctx.state.note_http_result(true);
                     crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                         ts: gw_runtime::state::now_millis(),
                         gid: picked.gid.clone(),
@@ -2973,8 +2968,7 @@ pub async fn relay_any(
                         cached: 0,
                         tk: 0,
                     };
-                    ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
-                    ctx.state.bump_series(true);
+                    ctx.state.note_http_result(true);
 
                     let guard = InflightDropGuard {
                         state: ctx.state.clone(),
@@ -3055,8 +3049,7 @@ pub async fn relay_any(
             ErrKind::Refusal => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::BAD_GATEWAY,
         };
-        ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
-        ctx.state.bump_series(false);
+        ctx.state.note_http_result(false);
         ctx.hist.record_final_fail(&ctxp.model);
         let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
         if !pushed_call {

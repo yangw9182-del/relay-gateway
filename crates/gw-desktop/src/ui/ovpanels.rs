@@ -49,8 +49,13 @@ fn toggle_row(ui: &mut Ui, col: &Colors, w: f32, label: &str, sub: &str, on: boo
         pt::glow(&p, tick, 1, col.accent, if dark { 0.50 } else { 0.32 }, 4);
         p.rect_filled(tick, CornerRadius::same(2), pt::a(col.accent, 0.88));
     } else if on {
-        // 开启态常驻极淡强调色左刻度，便于扫视开关列表。
-        p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 3.0, rect.center().y - 6.0), Vec2::new(2.0, 12.0)), CornerRadius::same(1), pt::a(col.accent, if dark { 0.42 } else { 0.30 }));
+        // v0.2.501：开启态不再只留一根孤立刻度 —— 补极淡强调色玻璃底 + 发丝描边 + 顶高光，与悬停态保持同一语言。
+        p.rect_filled(rect, CornerRadius::same(10), pt::mix(col.surface, col.accent, if dark { 0.032 } else { 0.020 }));
+        p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 5.0, rect.min.y + 2.0), Vec2::new(rect.width() - 10.0, 1.0)), CornerRadius::same(1), Color32::from_white_alpha(if dark { 8 } else { 42 }));
+        p.rect(rect, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if dark { 0.10 } else { 0.07 })), StrokeKind::Inside);
+        let otick = Rect::from_min_size(Pos2::new(rect.min.x + 3.0, rect.center().y - 6.0), Vec2::new(2.0, 12.0));
+        pt::glow(&p, otick, 1, col.accent, if dark { 0.24 } else { 0.16 }, 4);
+        p.rect_filled(otick, CornerRadius::same(1), pt::a(col.accent, if dark { 0.56 } else { 0.44 }));
     }
     let cy = rect.min.y + 15.0;
     let lx = rect.min.x + if hov { 12.0 } else { 4.0 };
@@ -60,6 +65,37 @@ fn toggle_row(ui: &mut Ui, col: &Colors, w: f32, label: &str, sub: &str, on: boo
     }
     let sw = Rect::from_min_size(Pos2::new(rect.max.x - 38.0, cy - 9.0), Vec2::new(34.0, 18.0));
     let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.14).clamp(0.0, 1.0);
+    // v0.2.501：开关左侧补状态文字（开启 / 关闭），随动画插值淡入淡出，扫视时不用逐个看滑块位置。
+    {
+        let st_txt = "已开启";
+        let st_off = "已关闭";
+        let s_act = pt::bold_font(10.2);
+        let s_ina = pt::ui_font(10.2);
+        let w_on = pt::tw(&p, st_txt, &s_act);
+        let w_off = pt::tw(&p, st_off, &s_ina);
+        let sx = sw.min.x - 8.0;
+        let a_on = t.clamp(0.0, 1.0);
+        let a_off = 1.0 - a_on;
+        if a_on > 0.02 {
+            p.text(
+                Pos2::new(sx, cy),
+                Align2::RIGHT_CENTER,
+                st_txt,
+                s_act,
+                pt::a(pt::mix(col.accent, col.ink, 0.10), a_on * if hov { 1.0 } else { 0.86 }),
+            );
+        }
+        if a_off > 0.02 {
+            p.text(
+                Pos2::new(sx, cy),
+                Align2::RIGHT_CENTER,
+                st_off,
+                s_ina,
+                pt::a(col.muted, a_off * if hov { 0.95 } else { 0.72 }),
+            );
+        }
+        let _ = (w_on, w_off);
+    }
     // v0.2.499：开关配色统一为强调色（与 ui.rs toggle_r 一致），轨道加内高光与细描边，滑块投影 + 细环。
     let on_col = col.accent;
     let off_col = pt::mix(col.surface, col.ink, if dark { 0.26 } else { 0.19 });
@@ -244,6 +280,15 @@ fn fx_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, a
                 p.rect_filled(bar, CornerRadius::same(2), col.accent);
                 pt::tl(&p, "动效与性能", hr.min.x + 12.0, hr.min.y + 11.0, 15.0, true, col.ink);
                 pt::tl(&p, "全局开关 · 卡片右上角的动效按钮可逐块微调", hr.min.x + 12.0, hr.min.y + 28.0, 10.8, false, col.muted);
+                // v0.2.501：标题区底部发丝分隔线（中部实、两端渐隐），把标题与开关列表在节奏上分开。
+                let hx0 = hr.min.x + 2.0;
+                let hx1 = hr.max.x - 30.0;
+                let hmid = (hx0 + hx1) * 0.5;
+                if hx1 - hx0 > 40.0 {
+                    pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(hx0, hr.max.y - 2.0), Vec2::new((hmid - hx0).max(0.0), 1.0)), pt::a(col.border, 0.0), pt::a(col.border, 0.55));
+                    pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(hmid, hr.max.y - 2.0), Vec2::new((hx1 - hmid).max(0.0), 1.0)), pt::a(col.border, 0.55), pt::a(col.border, 0.0));
+                    p.hline(egui::Rangef::new(hmid - 22.0, hmid + 22.0), hr.max.y - 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 60 })));
+                }
                 let xr = Rect::from_min_size(Pos2::new(hr.max.x - 22.0, hr.min.y + 1.0), Vec2::splat(22.0));
                 let xresp = ui.interact(xr, egui::Id::new("rg_fx_close"), Sense::click()).on_hover_text("关闭「动效与性能」面板");
                 if xresp.hovered() {
@@ -390,6 +435,15 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                 p.rect_filled(bar, CornerRadius::same(2), col.accent);
                 pt::tl(&p, "模块管理", hr.min.x + 12.0, hr.min.y + 11.0, 15.0, true, col.ink);
                 pt::tl(&p, "勾选显示内置模板；「＋」可添加同一模板的多个副本", hr.min.x + 12.0, hr.min.y + 28.0, 10.8, false, col.muted);
+                // v0.2.501：标题区底部发丝分隔线（中部实、两端渐隐），与动效面板标题区统一。
+                let hx0 = hr.min.x + 2.0;
+                let hx1 = hr.max.x - 30.0;
+                let hmid = (hx0 + hx1) * 0.5;
+                if hx1 - hx0 > 40.0 {
+                    pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(hx0, hr.max.y - 2.0), Vec2::new((hmid - hx0).max(0.0), 1.0)), pt::a(col.border, 0.0), pt::a(col.border, 0.55));
+                    pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(hmid, hr.max.y - 2.0), Vec2::new((hx1 - hmid).max(0.0), 1.0)), pt::a(col.border, 0.55), pt::a(col.border, 0.0));
+                    p.hline(egui::Rangef::new(hmid - 22.0, hmid + 22.0), hr.max.y - 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 60 })));
+                }
                 let xr = Rect::from_min_size(Pos2::new(hr.max.x - 22.0, hr.min.y + 1.0), Vec2::splat(22.0));
                 let xresp = ui.interact(xr, egui::Id::new("rg_mod_close"), Sense::click()).on_hover_text("关闭「模块管理」面板");
                 if xresp.hovered() {
@@ -450,7 +504,11 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                         let p2 = ui.painter().clone();
                         let f = pt::bold_font(11.0);
                         let tw = pt::tw(&p2, ps.name, &f);
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 20.0, 26.0), Sense::click());
+                        // v0.2.501：预设胶囊追加模块数（右侧小号等宽数字），不用悬浮即可判断预设规模。
+                        let cnt_f = pt::mono_font(9.2);
+                        let cnt_txt = format!("{}", ps.modules.len());
+                        let cnt_w = pt::tw(&p2, &cnt_txt, &cnt_f);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + cnt_w + 30.0, 26.0), Sense::click());
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -483,7 +541,15 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                             pt::glow(&p2, tick, 1, col.accent, if pdark { 0.46 } else { 0.30 }, 4);
                             p2.rect_filled(tick, CornerRadius::same(1), col.accent);
                         }
-                        p2.text(Pos2::new(rect.center().x + if on { 1.5 } else { 0.0 }, rect.center().y), Align2::CENTER_CENTER, ps.name, f, if on { col.accent } else { col.ink });
+                        let name_x = rect.min.x + 12.0;
+                        p2.text(Pos2::new(name_x, rect.center().y), Align2::LEFT_CENTER, ps.name, f, if on { col.accent } else { col.ink });
+                        p2.text(
+                            Pos2::new(rect.max.x - 9.0, rect.center().y + 0.3),
+                            Align2::RIGHT_CENTER,
+                            &cnt_txt,
+                            cnt_f,
+                            if on { pt::a(col.accent, if pdark { 0.72 } else { 0.68 }) } else { pt::a(col.muted, 0.82) },
+                        );
                         // v0.2.480：预设悬停补充模块数与当前态说明。
                         let ps_tip = format!(
                             "{}\n{} · 预设包含 {} 个模块{}",
@@ -608,15 +674,13 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     let desc_x = rect.min.x + 30.0 + tw + 8.0;
                     let desc_max = rect.max.x - 30.0 - badge_w - 8.0;
                     let desc_room = (desc_max - desc_x).max(0.0);
+                    // v0.2.501：说明文字改为按剩余宽度裁剪并补省略号（此前是硬截断，末尾字符被切半）。
                     let desc_txt = if desc_room < 24.0 {
                         String::new()
                     } else {
-                        let mut d = t.desc.to_string();
                         let df = pt::ui_font(10.5);
-                        while !d.is_empty() && pt::tw(ui.painter(), &d, &df) > desc_room {
-                            d.pop();
-                        }
-                        d
+                        let cut = t.desc.chars().take(40).collect::<String>();
+                        super::ov::fit_text(ui.painter(), &cut, desc_room, &df)
                     };
                     if !desc_txt.is_empty() {
                         pt::tl(ui.painter(), &desc_txt, desc_x, rect.center().y, 10.5, false, col.muted);
@@ -842,14 +906,27 @@ fn menu(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, ancho
                             pt::glow(mp, tick, 1, col.accent, if dark { 0.50 } else { 0.32 }, 4);
                             mp.rect_filled(tick, CornerRadius::same(2), col.accent);
                         } else if resp.hovered() {
+                            // v0.2.501：悬停行补齐柔光 + 渐隐底 + 发光刻度 + 顶高光，与选中行同一玻璃语言但更克制。
                             let mp = ui.painter();
                             let hr2 = r.expand2(Vec2::new(0.0, 1.0));
+                            pt::glow(mp, hr2, 9, col.accent, if dark { 0.12 } else { 0.08 }, 8);
                             pt::shadow(mp, hr2, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 12 }));
                             pt::boxed(mp, hr2, 9, pt::mix(col.surface, col.accent, if dark { 0.12 } else { 0.08 }), Stroke::new(1.0, pt::a(col.accent, 0.32)));
+                            pt::grad_rect_h(mp, Rect::from_min_size(hr2.min + Vec2::new(1.5, 1.5), Vec2::new(hr2.width() * 0.55 - 1.5, hr2.height() - 3.0)), pt::a(col.accent, if dark { 0.10 } else { 0.06 }), pt::a(col.accent, 0.0));
                             pt::top_hl(mp, hr2, 9, dark, 0.8);
-                            mp.rect_filled(Rect::from_min_size(Pos2::new(hr2.min.x + 3.0, hr2.center().y - 6.0), Vec2::new(2.5, 12.0)), CornerRadius::same(1), pt::a(col.accent, 0.62));
+                            let htick = Rect::from_min_size(Pos2::new(hr2.min.x + 3.0, hr2.center().y - 6.0), Vec2::new(2.5, 12.0));
+                            pt::glow(mp, htick, 1, col.accent, if dark { 0.40 } else { 0.24 }, 4);
+                            mp.rect_filled(htick, CornerRadius::same(1), pt::a(col.accent, 0.68));
                         }
-                        pt::tl(ui.painter(), dash::mode_label(m), r.min.x + 12.0, r.center().y, 12.0, on, if on { col.accent } else { col.ink });
+                        pt::tl(
+                            ui.painter(),
+                            dash::mode_label(m),
+                            r.min.x + 12.0,
+                            r.center().y,
+                            12.0,
+                            on || resp.hovered(),
+                            if on { col.accent } else if resp.hovered() { pt::mix(col.ink, col.accent, 0.38) } else { col.ink },
+                        );
                         if let Some(t) = dash::tpl(&app.dash.inst.iter().find(|i| i.key == key).map(|i| i.tpl.clone()).unwrap_or_default()) {
                             let _ = t;
                         }

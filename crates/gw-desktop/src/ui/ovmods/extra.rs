@@ -119,7 +119,15 @@ pub(super) fn head(
             let stk = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 11.5), Vec2::new(2.5, 9.0));
             pt::glow(p, stk, 1, col.accent, if dark { 0.42 } else { 0.28 }, 4);
             p.rect_filled(stk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.78 } else { 0.66 }));
-            p.text(Pos2::new(r.min.x + 10.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts, sf, pt::a(col.muted, 0.96));
+            let ts_w = pt::tw(p, &ts, &sf);
+            p.text(Pos2::new(r.min.x + 10.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts.clone(), sf.clone(), pt::a(col.muted, 0.96));
+            // v0.2.501：副标题后接超淡引导线（渐隐），与右侧模式轨之间的留白更完整，各积木头部节奏一致。
+            let lead_x0 = r.min.x + 10.0 + ts_w + 9.0;
+            let lead_x1 = mx - 2.0;
+            if lead_x1 - lead_x0 > 22.0 {
+                let ld = ((lead_x1 - lead_x0).min(96.0)).max(16.0);
+                pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lead_x0, r.min.y + 16.5), Vec2::new(ld, 1.0)), pt::a(col.border, if dark { 0.60 } else { 0.62 }), pt::a(col.border, 0.0));
+            }
         }
     }
     r.min.y + 34.0
@@ -255,12 +263,18 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             pt::top_hl(p, head_r, 6, dark, 0.8);
             p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
             let hy = head_r.center().y;
+            // v0.2.501：明细表头三列对齐精修 —— # 徽章列（中心 x=+13）/ 名称列（起笔 x=+44，与行内名称同基准）/
+            // 数值右对齐；表头文字前加 2.5×8 强调刻度，与卡片头说明刻度语言一致。
+            let htk = Rect::from_min_size(Pos2::new(body.min.x + 36.0, hy - 4.0), Vec2::new(2.5, 8.0));
+            pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
+            p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.72 } else { 0.60 }));
             p.text(Pos2::new(body.min.x + 13.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), pt::a(col.muted, 0.92));
-            p.text(Pos2::new(body.min.x + 46.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), pt::a(col.muted, 0.92));
+            p.text(Pos2::new(body.min.x + 44.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), pt::a(col.muted, 0.92));
             p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "数值", fh.clone(), pt::a(col.muted, 0.92));
             let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
             let mut yy = head_r.max.y + 12.0;
             let nrows = rows.len();
+            let mut drawn_n = 0usize;
             for (i, r) in rows.iter().enumerate() {
                 if yy + 9.0 > body.max.y {
                     break;
@@ -322,7 +336,17 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // 数值：右对齐加粗数字，悬停提亮为强调色。
                 let vt = &r.text;
                 p.text(Pos2::new(body.max.x - 10.0, yy), Align2::RIGHT_CENTER, vt, fnum.clone(), if hov { col.accent } else { pt::mix(col.ink, col.info(), if dark { 0.22 } else { 0.30 }) });
+                drawn_n += 1;
                 yy += 20.0;
+            }
+            // v0.2.501：明细底部汇总条 —— 仅在还有行未显示时绘制（被截断提示），内容为「已显示 n / 总 N 项」。
+            if drawn_n > 0 && drawn_n < nrows && yy + 18.0 <= body.max.y {
+                let fy = yy + 1.0;
+                p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), fy, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                let cnt_txt = format!("已显示 {} / {} 项", drawn_n, nrows);
+                p.text(Pos2::new(body.min.x + 12.0, fy + 8.0), Align2::LEFT_CENTER, cnt_txt, pt::ui_font(10.0), pt::a(col.muted, 0.90));
+                let rest_txt = format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n);
+                p.text(Pos2::new(body.max.x - 10.0, fy + 8.0), Align2::RIGHT_CENTER, rest_txt, pt::ui_font(10.0), pt::a(col.muted, 0.78));
             }
         }
         _ => {
@@ -635,8 +659,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     pt::top_hl(p, head_r, 6, dark, 0.8);
     p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
     let hy = head_r.center().y;
+    // v0.2.501：三列对齐 —— 时间列等宽起笔（固定 x 基准）：状态信标 / 时间 / 模型 / 右对齐「耗时 · 状态」。
     p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), pt::a(col.muted, 0.92));
-    p.text(Pos2::new(body.min.x + 54.0, hy), Align2::LEFT_CENTER, "模型", fh.clone(), pt::a(col.muted, 0.92));
+    p.text(Pos2::new(body.min.x + 92.0, hy), Align2::LEFT_CENTER, "模型", fh.clone(), pt::a(col.muted, 0.92));
     p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), pt::a(col.muted, 0.92));
     // v0.2.433：行距 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
     let f = pt::bold_font(11.2);
@@ -644,10 +669,21 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let mut yy = head_r.max.y + 12.0;
     let rh = 24.0;
     let nrows = rows.len();
+    // v0.2.501：可见行数（用于右侧迷你滚动指示条，不新增 Id）。
+    let mut vis_rows = 0usize;
+    {
+        let mut vy = head_r.max.y + 12.0;
+        while vy + 9.0 <= body.max.y {
+            vis_rows += 1;
+            vy += rh;
+        }
+    }
+    let mut drawn_rows = 0usize;
     for (ri, c) in rows.iter().enumerate() {
         if yy + 9.0 > body.max.y {
             break;
         }
+        drawn_rows = ri + 1;
         let ok = jbool(c, "ok");
         let ts = jint(c, "ts");
         let ms = jint(c, "ms");
@@ -700,12 +736,19 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dot_c, 2.6, tcol);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
-        p.text(Pos2::new(dx + 12.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), if rresp.hovered() { pt::a(col.ink, 0.82) } else { pt::a(col.muted, 0.95) });
+        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), if rresp.hovered() { pt::a(col.ink, 0.82) } else { pt::a(col.muted, 0.95) });
         let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
-        let name_max = body.width() - 74.0 - rw - 10.0;
+        let name_max = body.width() - 92.0 - 16.0 - rw - 10.0;
         let name = fit_text(p, mfull, name_max.max(20.0), &f);
-        p.text(Pos2::new(body.min.x + 54.0, yy), Align2::LEFT_CENTER, name, f.clone(), col.ink);
+        // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
+        p.text(
+            Pos2::new(body.min.x + 92.0, yy),
+            Align2::LEFT_CENTER,
+            name,
+            f.clone(),
+            if rresp.hovered() { col.ink } else if ok { col.ink } else { pt::mix(col.ink, Tone::Rose.c500(), if dark { 0.16 } else { 0.20 }) },
+        );
         if !ok {
             // 失败行：HTTP 状态徽章（圆角 6 + 玫瑰投影 + 顶部高光）+ 耗时语义芯片
             let sw = pt::tw(p, &status_txt, &mf);
@@ -737,12 +780,23 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         }
         yy += rh;
     }
+    // v0.2.501：右侧迷你滚动指示条（仅当列表超出可视行数时出现，无交互、无新 Id）。
+    if rows.len() > vis_rows && drawn_rows > vis_rows {
+        let track = Rect::from_min_max(Pos2::new(body.max.x - 2.5, head_r.max.y + 3.0), Pos2::new(body.max.x - 0.5, body.max.y - 2.0));
+        p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
+        let frac = (vis_rows as f32 / rows.len() as f32).clamp(0.12, 1.0);
+        let thumb_h = (track.height() * frac).max(10.0);
+        let thumb = Rect::from_min_size(track.min, Vec2::new(track.width(), thumb_h));
+        p.rect_filled(thumb, CornerRadius::same(1), pt::a(col.accent, if dark { 0.52 } else { 0.42 }));
+        p.rect_filled(Rect::from_min_size(Pos2::new(thumb.min.x + 0.5, thumb.min.y + 1.0), Vec2::new(1.0, (thumb_h - 2.0).max(1.0))), CornerRadius::same(1), Color32::from_white_alpha(if dark { 60 } else { 120 }));
+    }
 }
 
 // ---------------------------------------------------------------- 签到概览（checkinCal）
 
 #[allow(clippy::too_many_arguments)]
 fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let dark = col.dark;
     let ck = &d.ck;
     let ok_today = jf(ck, "ok_today");
     let sites = jf(ck, "sites");
@@ -752,16 +806,31 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let normal_tokens = jf(ck, "normal_tokens");
     let degraded = jf(ck, "degraded");
     let rate = if sites > 0.0 { (ok_today / sites * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-    let sub = format!("成功 {} · 失败 {} · 今日入账 {}", fmt_int(ok_today as i64), fmt_int(failing as i64), fmt_compact(today_in));
+    let sub = if sites > 0.0 {
+        format!("成功 {} · 失败 {} · 今日入账 {} · 签到率 {:.0}%", fmt_int(ok_today as i64), fmt_int(failing as i64), fmt_compact(today_in), rate)
+    } else {
+        format!("今日入账 {} · 等待站点签到状态", fmt_compact(today_in))
+    };
     let body_top = head(app, ui, col, p, r, key, "签到概览", &sub, &["donut", "bar", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
         return;
     }
+    // v0.2.501：没有站点数据时不再画空环，改为富空态；同时脚注仍显示运行中状态。
+    if sites <= 0.0 && d.ck.is_null() {
+        empty_rich(p, body, col, Icon::CalendarCheck, "正在读取签到状态…", "签到状态返回后展示今日成功 / 失败 / 尚未签到分布");
+        return;
+    }
+    if sites <= 0.0 {
+        empty_rich(p, body, col, Icon::CalendarCheck, "暂无启用站点", "在接入站点中启用站点后，这里展示今日签到进度与分布");
+        return;
+    }
+    let pending = (sites - ok_today - failing).max(0.0);
     let rows = vec![
         ch::Row::new("今日成功", ok_today, fmt_int(ok_today as i64), Tone::Green.c500()),
         ch::Row::new("今日失败", failing, fmt_int(failing as i64), Tone::Rose.c500()),
-        ch::Row::new("尚未签到", (sites - ok_today - failing).max(0.0), fmt_int((sites - ok_today - failing).max(0.0) as i64), pt::a(col.muted, 0.3)),
+        // v0.2.501：未签到行改用中性灰蓝而不是半透明灰，明细模式排名徽章与条色不再被误判成蓝色。
+        ch::Row::new("尚未签到", pending, fmt_int(pending as i64), pt::mix(col.muted, col.info(), if col.dark { 0.22 } else { 0.18 })),
     ];
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
     // 状态脚注
@@ -780,6 +849,34 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     if normal_tokens > 0.0 && nx + 120.0 < r.max.x {
         let w = ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), Tone::Violet.c600(), pt::a(Tone::Violet.c500(), 0.12));
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 2)), Sense::hover()).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
+        nx += w + 6.0;
+    }
+    // v0.2.501：脚注右侧追加「今日进度」迷你进度条（不交互、不新增 Id）—— 轨道 / 渐变填充 / 发光端头 / 右对齐计数。
+    let rlab = format!("{} / {}", fmt_int(ok_today as i64), fmt_int(sites as i64));
+    let rf = pt::mono_font(9.8);
+    let rlw = pt::tw(p, &rlab, &rf);
+    let bar_x1 = r.max.x - 4.0 - rlw - 8.0;
+    let bar_x0 = (nx + 14.0).max(bar_x1 - 96.0);
+    if bar_x1 - bar_x0 >= 28.0 && nx + 10.0 < bar_x0 {
+        let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_x1 - bar_x0, 5.0));
+        p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.11 } else { 0.075 }));
+        p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })));
+        let frac = (ok_today / sites).clamp(0.0, 1.0) as f32;
+        if frac > 0.0 {
+            let fw = (track.width() * frac).max(3.0);
+            let fr = Rect::from_min_size(track.min, Vec2::new(fw, track.height()));
+            let gcol = if failing > 0.0 { Tone::Amber.c500() } else { Tone::Green.c500() };
+            if frac >= 0.999 {
+                pt::glow(p, fr, 3, gcol, if dark { 0.36 } else { 0.24 }, 6);
+            }
+            p.rect_filled(fr, CornerRadius::same(3), pt::a(gcol, if dark { 0.78 } else { 0.84 }));
+            pt::grad_rect_v(p, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, if dark { 0.20 } else { 0.34 }), Color32::TRANSPARENT);
+            if fw > 4.0 {
+                let hx = fr.max.x - 1.5;
+                p.circle_filled(Pos2::new(hx, fr.center().y), 2.4, pt::a(Color32::WHITE, if dark { 0.43 } else { 0.59 }));
+            }
+        }
+        p.text(Pos2::new(r.max.x - 4.0, fy), Align2::RIGHT_CENTER, &rlab, rf, pt::a(col.muted, 0.96));
     }
 }
 
@@ -809,6 +906,7 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     }
     let lim = if mode == "detail" { 8 } else { 6 };
     let taken: Vec<&Value> = rows_v.into_iter().take(lim).collect();
+    let total: f64 = taken.iter().map(|m| jf(m, "requests")).sum();
     let rows: Vec<ch::Row> = taken
         .iter()
         .enumerate()
@@ -816,11 +914,15 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             let name = jstr(m, "model").to_string();
             let req = jf(m, "requests");
             let ms = jf(m, "avg_ms");
-            let txt = format!("{} 次 · {:.0}ms", fmt_compact(req), ms);
+            // v0.2.501：明细模式追加「请求占比」，与 mode_chart 右上角百分比口径一致。
+            let txt = if mode == "detail" && total > 0.0 {
+                format!("{} 次 · {:.0}ms · {:.0}%", fmt_compact(req), ms, req.max(0.0) / total * 100.0)
+            } else {
+                format!("{} 次 · {:.0}ms", fmt_compact(req), ms)
+            };
             ch::Row::new(name, req, txt, ch::hue(i))
         })
         .collect();
-    let total: f64 = taken.iter().map(|m| jf(m, "requests")).sum();
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_compact(total), "请求");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看账本 →") {
         out.go_view = Some(View::Ecosystem);
@@ -876,7 +978,20 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
         empty_rich(p, body, col, Icon::Activity, "暂无失败记录", "最近调用全部成功，未发现可归类的失败原因");
         return;
     }
-    let rows: Vec<ch::Row> = map.iter().take(6).enumerate().map(|(i, (k, v))| ch::Row::new(k.clone(), *v, format!("{} 次", fmt_int(*v as i64)), ch::hue(i))).collect();
+    // v0.2.501：明细模式补充「占失败总数比例」，柱状 / 环形沿用纯次数文案。
+    let rows: Vec<ch::Row> = map
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, (k, v))| {
+            let txt = if mode == "detail" && total_fail > 0.0 {
+                format!("{} 次 · {:.0}%", fmt_int(*v as i64), v.max(0.0) / total_fail * 100.0)
+            } else {
+                format!("{} 次", fmt_int(*v as i64))
+            };
+            ch::Row::new(k.clone(), *v, txt, ch::hue(i))
+        })
+        .collect();
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_int(total_fail as i64), "失败");
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看流水 →") {
         out.go_view = Some(View::Logs);
@@ -915,7 +1030,9 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
                 if md.is_empty() { jstr(m, "key") } else { md }
             };
             let alive = jf(m, "accounts_alive");
-            ch::Row::new(name.to_string(), alive, format!("{} 活号", fmt_int(alive as i64)), ch::hue(i))
+            // v0.2.501：免费额度明细补充「占总额比例」芯片，比裸活号数更有信息量。
+            let pct = if total_alive > 0.0 { alive.max(0.0) / total_alive * 100.0 } else { 0.0 };
+            ch::Row::new(name.to_string(), alive, format!("{} 活号 · {pct:.0}%", fmt_int(alive as i64)), ch::hue(i))
         })
         .collect();
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_int(total_alive as i64), "活号");
@@ -937,7 +1054,12 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let rate = jf(ledger, "usd_cny_rate");
     let mut models: Vec<&Value> = jarr(ledger, "by_model").iter().filter(|m| jf(m, "cost_cny") > 0.0).collect();
     models.sort_by(|a, b| jf(b, "cost_cny").partial_cmp(&jf(a, "cost_cny")).unwrap_or(std::cmp::Ordering::Equal));
-    let sub = format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 汇率 {rate:.2}", fmt_int(requests as i64));
+    // v0.2.501：副标题追加「均次花费」，直观看出成本结构；请求数为 0 时省略。
+    let sub = if requests > 0.0 {
+        format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 均 ¥{:.3}/次 · 汇率 {rate:.2}", fmt_int(requests as i64), cost_cny / requests.max(1.0))
+    } else {
+        format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 汇率 {rate:.2}", fmt_int(requests as i64))
+    };
     let body_top = head(app, ui, col, p, r, key, "成本估算", &sub, &["column", "bar", "donut", "line", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
@@ -959,7 +1081,13 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         .map(|(i, m)| {
             let name = jstr(m, "model").to_string();
             let cny = jf(m, "cost_cny");
-            ch::Row::new(name, cny, format!("¥{cny:.2}"), ch::hue(i))
+            // v0.2.501：明细模式追加「花费占比」，与底部汇总一致。
+            let txt = if mode == "detail" && cost_cny > 0.0 {
+                format!("¥{cny:.2} · {:.0}%", cny.max(0.0) / cost_cny * 100.0)
+            } else {
+                format!("¥{cny:.2}")
+            };
+            ch::Row::new(name, cny, txt, ch::hue(i))
         })
         .collect();
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("¥{cost_cny:.2}"), "合计");

@@ -146,7 +146,7 @@ fn top_cap(p: &Painter, rect: Rect, al: f32) {
 }
 
 /// 玻璃读数浮层：投影 + 抬升底 + 语义色细描边 + 顶部受光，返回浮层矩形。
-fn glass_tip(p: &Painter, br: Rect, col: &Colors, edge: Color32, cr: u8) -> Rect {
+pub(super) fn glass_tip(p: &Painter, br: Rect, col: &Colors, edge: Color32, cr: u8) -> Rect {
     let dark = col.dark;
     pt::shadow(p, br, cr, [0, 4], 12, pt::a(Color32::from_rgb(2, 6, 23), if dark { 0.56 } else { 0.20 }));
     pt::shadow(p, br, cr, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.40 } else { 0.12 }));
@@ -159,6 +159,226 @@ fn glass_tip(p: &Painter, br: Rect, col: &Colors, edge: Color32, cr: u8) -> Rect
 /// 悬停列/行时请求一次重绘，以便指针移出后能清掉高亮（不常驻动画）。
 fn touch_repaint(p: &Painter) {
     p.ctx().request_repaint();
+}
+
+/// 竖向虚线（峰值标注引导线）；过短退化为细实线。
+fn v_dash(p: &Painter, x: f32, y0: f32, y1: f32, color: Color32, dash: f32, gap: f32) {
+    if y1 - y0 < dash * 2.0 {
+        p.vline(x, egui::Rangef::new(y0, y1), Stroke::new(1.0, color));
+        return;
+    }
+    let mut y = y0;
+    while y < y1 {
+        let e = (y + dash).min(y1);
+        p.vline(x, egui::Rangef::new(y, e), Stroke::new(1.0, color));
+        y += dash + gap;
+    }
+}
+
+/// 耗时展示：≥ 1 s 用秒（两位小数），否则整数毫秒；0 / 非数显示 "—"。
+pub(super) fn fmt_ms(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        return "—".to_string();
+    }
+    if v >= 1000.0 {
+        format!("{:.2} s", v / 1000.0)
+    } else {
+        format!("{:.0} ms", v)
+    }
+}
+
+/// 百分比自动精度：整数百分比不带小数，否则保留 1 位（99.96 不会显示成 100%）。
+pub(super) fn fmt_pct_auto(v: f64) -> String {
+    let v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+    if (v - v.round()).abs() < 0.005 {
+        format!("{v:.0}%")
+    } else {
+        format!("{v:.1}%")
+    }
+}
+
+/// /api/series 的窗口汇总读数（v0.2.500 后端提供 summary；字段缺失时由桶数据本地推算，向后兼容旧后端）。
+pub(super) struct SeriesSummary {
+    pub ok: f64,
+    pub fail: f64,
+    pub total: f64,
+    pub success_pct: f64,
+    pub error_pct: f64,
+    pub peak: f64,
+    pub peak_ts: i64,
+    pub max_fail: f64,
+    pub p95: f64,
+    pub peak_avg: f64,
+    pub avg: f64,
+    pub active_buckets: usize,
+    pub empty_buckets: usize,
+    /// 峰值桶在传入序列中的下标（按时间戳匹配；找不到时回退 total 最大且并列取最早；再不行回退 peak_ts 匹配失败返回 None）。
+    pub peak_idx: Option<usize>,
+}
+
+impl SeriesSummary {
+    pub(super) fn parse(root: &Value, ts: &[i64], ok: &[f64], fail: &[f64]) -> Self {
+        let n = ts.len().min(ok.len()).min(fail.len());
+        let mut sum_ok = 0.0f64;
+        let mut sum_fail = 0.0f64;
+        let mut peak = 0.0f64;
+        let mut peak_ts = 0i64;
+        let mut max_fail = 0.0f64;
+        let mut active: Vec<f64> = Vec::new();
+        for i in 0..n {
+            let o = ok[i].max(0.0);
+            let f = fail[i].max(0.0);
+            let t = o + f;
+            sum_ok += o;
+            sum_fail += f;
+            max_fail = max_fail.max(f);
+            // 并列峰值取最早桶
+            if t > peak {
+                peak = t;
+                peak_ts = ts[i];
+            }
+            if t > 0.0 {
+                active.push(t);
+            }
+        }
+        let total = sum_ok + sum_fail;
+        let active_n = active.len();
+        let empty_n = n.saturating_sub(active_n);
+        let pct = |part: f64| -> f64 {
+            if total > 0.0 {
+                ((part * 1000.0 / total).round()) / 10.0
+            } else {
+                0.0
+            }
+        };
+        active.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p95 = if active.is_empty() {
+            0.0
+        } else {
+            let idx = ((0.95 * active.len() as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(active.len() - 1);
+            active[idx]
+        };
+        let mut out = Self {
+            ok: sum_ok,
+            fail: sum_fail,
+            total,
+            success_pct: pct(sum_ok),
+            error_pct: pct(sum_fail),
+            peak,
+            peak_ts,
+            max_fail,
+            p95,
+            peak_avg: if active_n > 0 { ((total / active_n as f64) * 100.0).round() / 100.0 } else { 0.0 },
+            avg: if n > 0 { ((total / n as f64) * 100.0).round() / 100.0 } else { 0.0 },
+            active_buckets: active_n,
+            empty_buckets: empty_n,
+            peak_idx: None,
+        };
+        let s = root.get("summary").cloned().unwrap_or(Value::Null);
+        if s.is_object() {
+            let num = |k: &str, d: f64| -> f64 { s.get(k).and_then(|x| x.as_f64()).unwrap_or(d) };
+            out.ok = num("ok", out.ok);
+            out.fail = num("fail", out.fail);
+            out.total = num("total", out.total);
+            out.success_pct = if s.get("success_pct").is_some() {
+                num("success_pct", out.success_pct)
+            } else {
+                pct(out.ok)
+            };
+            out.error_pct = if s.get("error_pct").is_some() {
+                num("error_pct", out.error_pct)
+            } else {
+                pct(out.fail)
+            };
+            out.peak = num("peak", out.peak);
+            out.peak_ts = s.get("peak_ts").and_then(|x| x.as_i64()).unwrap_or(out.peak_ts);
+            out.max_fail = num("max_fail", out.max_fail);
+            out.p95 = num("p95", out.p95);
+            out.peak_avg = num("peak_avg", out.peak_avg);
+            out.avg = num("avg", out.avg);
+            out.active_buckets = s
+                .get("active_buckets")
+                .and_then(|x| x.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(out.active_buckets);
+            out.empty_buckets = s
+                .get("empty_buckets")
+                .and_then(|x| x.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(out.empty_buckets);
+        }
+        // 峰值桶定位：优先按后端 peak_ts（秒）精确匹配桶时间戳；旧后端 / 时间戳缺失时按 total 最大且并列取最早。
+        if out.peak > 0.0 {
+            let ts_peak = if out.peak_ts > 0 {
+                ts.iter().position(|&t| t == out.peak_ts)
+            } else {
+                None
+            };
+            out.peak_idx = ts_peak.or_else(|| {
+                let mut best: Option<(usize, f64)> = None;
+                for i in 0..n {
+                    let t = clean(ok[i]) + clean(fail[i]);
+                    match best {
+                        Some((_, bt)) if t <= bt + 1e-9 => {}
+                        _ => best = Some((i, t)),
+                    }
+                }
+                best.filter(|(_, t)| (*t - out.peak).abs() <= out.peak * 0.02 + 1.0).map(|(i, _)| i)
+            });
+        }
+        out
+    }
+}
+
+/// 紧凑读数条：彩色信标 + 柔和标签 + 加粗值，按可用宽度自动截断；返回占用宽度。
+pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String, String, Color32)]) -> f32 {
+    if rect.width() < 24.0 {
+        return 0.0;
+    }
+    let dark = col.dark;
+    let fl = pt::ui_font(10.5);
+    let fv = pt::bold_font(10.8);
+    let clip = p.with_clip_rect(rect);
+    let cy = rect.center().y;
+    let mut x = rect.min.x + 3.0;
+    let mut drawn = 0usize;
+    for (label, value, vc) in items {
+        let wl = pt::tw(p, label, &fl);
+        let wv = pt::tw(p, value, &fv);
+        let dot_w = 10.0;
+        let sep = if drawn > 0 { 15.0 } else { 0.0 };
+        let need = sep + dot_w + wl + 5.0 + wv;
+        if x + need > rect.max.x - 2.0 {
+            break;
+        }
+        if drawn > 0 {
+            clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
+        }
+        x += sep;
+        clip.circle_filled(Pos2::new(x + 3.2, cy), 2.6, pt::a(*vc, 0.22));
+        clip.circle_filled(Pos2::new(x + 3.2, cy), 1.65, *vc);
+        x += dot_w;
+        clip.text(
+            Pos2::new(x, cy),
+            Align2::LEFT_CENTER,
+            label,
+            fl.clone(),
+            pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }),
+        );
+        x += wl + 5.0;
+        clip.text(
+            Pos2::new(x, cy),
+            Align2::LEFT_CENTER,
+            value,
+            fv.clone(),
+            pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }),
+        );
+        x += wv;
+        drawn += 1;
+    }
+    (x - rect.min.x + 3.0).clamp(0.0, rect.width())
 }
 
 // ============================================================ 横向条形图
@@ -286,7 +506,14 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let r = &rows[i];
         let label = super::ov::fit_text(p, &r.label, 140.0, &pt::ui_font(10.5));
         let pct = if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 };
-        let valtxt = format!("{}  ·  占峰值 {pct:.0}%", if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() });
+        let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
+        // 语义：文本本身已是百分比（如健康度条形图的成功率 / 存活率）时不再追加「占峰值」，
+        // 避免出现「87.3% · 占峰值 100%」这类误导读数；其余（计数类）保留占比。
+        let valtxt = if shown.ends_with('%') {
+            shown
+        } else {
+            format!("{shown}  ·  占峰值 {pct:.0}%")
+        };
         let tf = pt::ui_font(10.5);
         let vf = pt::bold_font(11.0);
         let w = (pt::tw(p, &label, &tf) + 12.0).max(pt::tw(p, &valtxt, &vf) + 12.0).max(96.0);
@@ -318,7 +545,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let maxv_real = vals.iter().cloned().fold(0.0f64, f64::max);
     let n = rows.len();
     let base_y = rect.max.y - lab_h;
-    let top_y = rect.min.y + 12.0; // 顶部留出浮层 / 峰值标签空间
+    let top_y = rect.min.y + 16.0; // 顶部留出浮层 / 峰值标签空间
     if base_y - top_y < 14.0 {
         return 0;
     }
@@ -443,12 +670,20 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let tl = Rect::from_min_size(Pos2::new(br.min.x + 1.0, br.min.y), Vec2::new(bw - 2.0, 1.4));
                 p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(tl, CornerRadius::same(1), pt::a(pt::mix(base_c, Color32::WHITE, 0.45), if dimmed { 0.22 } else { 0.72 }))));
             }
-            // 柱顶小数值：仅宽槽且非悬停时显示，弱化避免拥挤
-            if !r.text.is_empty() && slot >= 22.0 && !is_hov && v > 0.0 {
-                p.text(Pos2::new(cx, base_y - h - 7.0), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(col.muted, if dimmed { 0.45 } else { 0.78 }));
-            }
             if is_hov {
                 hover_bar_rect = Some(br);
+            }
+            // 峰值桶强调：柱顶亮芯光点 + 数值；宽槽显示数值，悬停时换成浮动读数条。
+            if is_peak && !r.text.is_empty() && v > 0.0 && !dimmed {
+                // 峰值柱：柱顶常驻加粗读数（悬停时由顶部浮层给出同一读数，避免两处重复/遮挡）。
+                if !is_hov && slot >= 16.0 {
+                    p.text(Pos2::new(cx, base_y - h - 7.5), Align2::CENTER_CENTER, &r.text, pt::bold_font(9.0), pt::mix(base_c, col.ink, if dark { 0.30 } else { 0.35 }));
+                }
+                // 柱顶亮芯光点
+                p.circle_filled(Pos2::new(cx, base_y - h), 2.2, pt::a(Color32::WHITE, if dark { 0.85 } else { 0.55 }));
+            } else if !r.text.is_empty() && slot >= 24.0 && !is_hov && v > 0.0 {
+                // 普通柱顶小数值：仅宽槽且非悬停时显示，弱化避免拥挤
+                p.text(Pos2::new(cx, base_y - h - 7.5), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(col.muted, if dimmed { 0.45 } else { 0.78 }));
             }
         }
         // X 轴标签：居中于槽位，抽稀显示
@@ -510,6 +745,15 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     // 悬停命中：仅当指针落在环带内（中心到指针距离接近 radius）
     let mut hover_seg: Option<usize> = None;
     let total: f64 = segs.iter().map(|s| clean(s.0)).sum();
+    // 单段占满整环（如 100% 成功率，或附带 0 值余量段）时不切缺口，否则满环会被切出缺口。
+    let full_ring = segs
+        .iter()
+        .filter(|s| clean(s.0) > 0.0)
+        .count()
+        == 1
+        && segs
+            .iter()
+            .any(|s| clean(s.0) / total.max(1e-12) >= 0.9995);
     let mut angles: Vec<(f32, f32)> = Vec::with_capacity(segs.len());
     {
         let pos_n = segs.iter().filter(|s| clean(s.0) > 0.0).count();
@@ -518,8 +762,12 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         for (v, _) in segs {
             let frac = if total > 0.0 { (clean(*v) / total) as f32 } else { 0.0 };
             let deg = frac * 360.0;
-            let g = gap.min(deg * 0.45);
-            angles.push((start + g * 0.5, start + deg - g * 0.5));
+            if full_ring {
+                angles.push((start, start + deg));
+            } else {
+                let g = gap.min(deg * 0.45);
+                angles.push((start + g * 0.5, start + deg - g * 0.5));
+            }
             start += deg;
         }
     }
@@ -593,15 +841,22 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                 p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, if dark { 0.24 } else { 0.40 }))));
                 p.add(egui::Shape::line(lo_pts, Stroke::new((sw * 0.18).clamp(1.0, 2.4), pt::a(pt::mix(*c, Color32::BLACK, 0.3), 0.16))));
             }
-            // 圆角端点发光帽：在弧的两端各画一枚小圆
+            // 圆角端点发光帽：在弧的两端各画一枚小圆；悬停段端帽加亮起晕并提亮端点高光。
             if (to - from) > 1.2 && sw >= 3.5 {
                 for ang in [from, to] {
                     let a = ang.to_radians();
                     let ep = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
+                    if is_hov {
+                        p.circle_filled(ep, sw * 0.5 + 2.8, pt::a(*c, if dark { 0.30 } else { 0.22 }));
+                        p.circle_filled(ep, sw * 0.5 + 0.9, pt::a(pt::mix(*c, Color32::WHITE, 0.40), 0.95));
+                    }
                     p.circle_filled(ep, sw * 0.5, c_eff);
+                    if is_hov {
+                        p.circle_stroke(ep, sw * 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.62 } else { 0.78 })));
+                    }
                     if !other_hov {
                         let tip = Pos2::new(center.x + (radius - sw * 0.18) * a.cos(), center.y + (radius - sw * 0.18) * a.sin());
-                        p.circle_filled(tip, (sw * 0.16).clamp(0.8, 2.0), pt::a(Color32::WHITE, if is_hov { 0.78 } else { 0.52 }));
+                        p.circle_filled(tip, (sw * 0.16).clamp(0.8, 2.0), pt::a(Color32::WHITE, if is_hov { 0.92 } else { 0.52 }));
                     }
                 }
             }
@@ -716,7 +971,7 @@ fn area_base_line(p: &Painter, x0: f32, x1: f32, y: f32, color: Color32, al: f32
 fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ticks: Option<&[String]>) -> (Rect, f64) {
     let gutter = if rect.width() >= 150.0 { 34.0 } else { 0.0 };
     let lab_h = if x_ticks.is_some() { 16.0 } else { 0.0 };
-    let top_pad = 10.0f32;
+    let top_pad = 14.0f32;
     let plot = Rect::from_min_max(
         Pos2::new(rect.min.x + gutter, rect.min.y + top_pad),
         Pos2::new(rect.max.x, rect.max.y - lab_h),
@@ -778,16 +1033,61 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
 
 /// 折线图：`pts` 为数值序列，可带面积渐变填充；虚线网格 + nice 刻度，悬停显示准线、发光数据点与玻璃浮层。
 pub(super) fn line_chart(p: &Painter, rect: Rect, pts: &[f64], color: Color32, fill: Option<Color32>, col: &Colors, grid: bool) {
-    line_chart_impl(p, rect, pts, None, color, fill, col, grid);
+    line_chart_impl(p, rect, pts, None, color, fill, col, grid, None);
+}
+
+/// 带时间轴标签的多折线（总览吞吐趋势默认视图使用，时间轴抽稀对齐）。
+/// 保留旧入口签名供调用方兼容；traffic 默认视图已改用带 summary 参考层的 `line_chart2_ts_summary`。
+#[allow(dead_code)]
+pub(super) fn line_chart2_ts(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], ts: &[String], col: &Colors) {
+    let n = ok.len().min(fail.len());
+    let ticks = if ts.len() >= n && n >= 2 { Some(&ts[ts.len() - n..]) } else { None };
+    line_chart2_impl(p, rect, ok, fail, ticks, col, None);
+}
+
+/// 富折线（v0.2.500）：在旧 `line_chart2_ts` 基础上叠加 summary 参考层——
+/// 峰值桶垂直虚线 + 顶部峰值小标签、P95 水平参考虚线 + 右侧读数、更宽的 Y 轴上限（保证参考线落在绘图区内）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn line_chart2_ts_summary(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], ts: &[String], col: &Colors, sum: &SeriesSummary) {
+    let n = ok.len().min(fail.len());
+    let ticks = if ts.len() >= n && n >= 2 { Some(&ts[ts.len() - n..]) } else { None };
+    line_chart2_impl(p, rect, ok, fail, ticks, col, Some(sum));
+}
+
+/// 在 plot 内画参考线的小标签（带半透明底片保证任何主题下可读）。
+fn ref_tag(p: &Painter, col: &Colors, x: f32, y: f32, text: &str, fg: Color32, align_right: bool) {
+    let dark = col.dark;
+    let f = pt::bold_font(9.0);
+    let w = pt::tw(p, text, &f) + 9.0;
+    let bx = if align_right { x - w } else { x };
+    let r = Rect::from_min_size(Pos2::new(bx, y - 7.0), Vec2::new(w, 14.0));
+    let bg = pt::a(pt::mix(col.elevated, col.surface, 0.25), if dark { 0.86 } else { 0.90 });
+    p.rect_filled(r, CornerRadius::same(3), bg);
+    p.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, pt::a(fg, 0.34)), StrokeKind::Inside);
+    p.text(r.center(), Align2::CENTER_CENTER, text, f, pt::mix(fg, col.ink, if dark { 0.42 } else { 0.48 }));
 }
 
 #[allow(clippy::too_many_arguments)]
-fn line_chart_impl(p: &Painter, rect: Rect, pts: &[f64], x_ticks: Option<&[String]>, color: Color32, fill: Option<Color32>, col: &Colors, grid: bool) {
+fn line_chart_impl(
+    p: &Painter,
+    rect: Rect,
+    pts: &[f64],
+    x_ticks: Option<&[String]>,
+    color: Color32,
+    fill: Option<Color32>,
+    col: &Colors,
+    grid: bool,
+    sum: Option<&SeriesSummary>,
+) {
     if pts.len() < 2 || rect.height() < 16.0 || rect.width() < 24.0 {
         return;
     }
     let dark = col.dark;
-    let maxv = pts.iter().map(|v| clean(*v)).fold(0.0f64, f64::max).max(1e-9);
+    let mut maxv = pts.iter().map(|v| clean(*v)).fold(0.0f64, f64::max);
+    if let Some(s) = sum {
+        maxv = maxv.max(clean(s.peak)).max(clean(s.p95));
+    }
+    let maxv = maxv.max(1e-9);
     let (plot, axis_max) = line_frame(p, rect, maxv, col, grid, x_ticks);
     if plot.height() < 4.0 || plot.width() < 4.0 {
         return;
@@ -801,6 +1101,40 @@ fn line_chart_impl(p: &Painter, rect: Rect, pts: &[f64], x_ticks: Option<&[Strin
     if fill.is_some() {
         area_gradient(p, &curve, plot.max.y, pt::a(color, top_a));
         area_base_line(p, plot.min.x, plot.max.x, plot.max.y, color, if dark { 0.55 } else { 0.42 });
+    }
+    // 参考线（P95 水平 / 峰值垂直）：画在曲线之下、面积之上
+    if let Some(s) = sum {
+        if s.p95 > 0.0 {
+            let py = y_of(s.p95);
+            if py > plot.min.y + 2.0 && py < plot.max.y - 2.0 {
+                h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), if dark { 0.62 } else { 0.58 }), 4.0, 3.5);
+                if plot.width() >= 120.0 && plot.height() >= 46.0 {
+                    // 参考标签默认贴在线的上方；贴近绘图区顶时改放线下方，避免与峰值标签重叠。
+                    let ty = if py - 10.0 > plot.min.y + 14.0 { py - 9.5 } else { py + 9.5 };
+                    ref_tag(p, col, plot.max.x - 2.0, ty, &format!("P95 {}", crate::paint::fmt_compact(s.p95)), Tone::Amber.c500(), true);
+                }
+            }
+        }
+        if s.peak > 0.0 {
+            if let Some(pi) = (0..n).max_by(|&a, &b| {
+                let ta = clean(pts[a]);
+                let tb = clean(pts[b]);
+                ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if clean(pts[pi]) > 0.0 && (clean(pts[pi]) - s.peak).abs() <= s.peak * 0.02 + 1.0 {
+                    let px = x_of(pi);
+                    let peak_c = pt::mix(color, Color32::WHITE, if dark { 0.20 } else { 0.05 });
+                    v_dash(p, px, plot.min.y + 14.0, plot.max.y, pt::a(peak_c, if dark { 0.46 } else { 0.40 }), 3.0, 3.5);
+                    if plot.width() >= 110.0 && plot.height() >= 46.0 {
+                        let lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
+                        let f = pt::bold_font(9.0);
+                        let lw = pt::tw(p, &lab, &f) + 9.0;
+                        let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
+                        ref_tag(p, col, lx, plot.min.y + 5.0, &lab, peak_c, false);
+                    }
+                }
+            }
+        }
     }
     // 双遍流光折线：外层柔光 + 内层高亮芯线
     p.add(egui::Shape::line(curve.clone(), Stroke::new(if dark { 6.0 } else { 5.0 }, pt::a(color, if dark { 0.20 } else { 0.12 }))));
@@ -827,8 +1161,10 @@ fn line_chart_impl(p: &Painter, rect: Rect, pts: &[f64], x_ticks: Option<&[Strin
             let i = (((hp.x - plot.min.x) / plot.width().max(1.0)) * (n - 1) as f32).round() as usize;
             let i = i.min(n - 1);
             let hx = raw[i].x;
+            // 水平读数辅助线（从左侧轴到悬停点，极淡）
+            h_dash(p, plot.min.x, hx, raw[i].y, pt::a(color, if dark { 0.26 } else { 0.20 }), 2.5, 3.5);
             p.vline(hx, plot.y_range(), Stroke::new(1.0, pt::a(col.ink, if dark { 0.30 } else { 0.20 })));
-            // 准线顶部小三角
+            // 准线顶部标记点
             p.circle_filled(Pos2::new(hx, plot.min.y), 2.2, pt::a(color, 0.85));
             // 高亮数据点
             p.circle_filled(raw[i], 7.0, pt::a(color, 0.20));
@@ -847,14 +1183,16 @@ fn line_chart_impl(p: &Painter, rect: Rect, pts: &[f64], x_ticks: Option<&[Strin
     }
 }
 
-/// 带时间轴标签的多折线（总览吞吐趋势默认视图使用，时间轴抽稀对齐）。
-pub(super) fn line_chart2_ts(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], ts: &[String], col: &Colors) {
-    let n = ok.len().min(fail.len());
-    let ticks = if ts.len() >= n && n >= 2 { Some(&ts[ts.len() - n..]) } else { None };
-    line_chart2_impl(p, rect, ok, fail, ticks, col);
-}
-
-fn line_chart2_impl(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], x_ticks: Option<&[String]>, col: &Colors) {
+#[allow(clippy::too_many_arguments)]
+fn line_chart2_impl(
+    p: &Painter,
+    rect: Rect,
+    ok: &[f64],
+    fail: &[f64],
+    x_ticks: Option<&[String]>,
+    col: &Colors,
+    sum: Option<&SeriesSummary>,
+) {
     if ok.len() < 2 || rect.height() < 16.0 || rect.width() < 24.0 {
         return;
     }
@@ -863,8 +1201,11 @@ fn line_chart2_impl(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], x_ticks: 
     if n < 2 {
         return;
     }
-    let maxv = ok.iter().chain(fail.iter()).map(|v| clean(*v)).fold(0.0f64, f64::max).max(1e-9);
-    let (plot, axis_max) = line_frame(p, rect, maxv, col, true, x_ticks);
+    let mut maxv = ok.iter().chain(fail.iter()).map(|v| clean(*v)).fold(0.0f64, f64::max);
+    if let Some(s) = sum {
+        maxv = maxv.max(clean(s.peak)).max(clean(s.p95));
+    }
+    let (plot, axis_max) = line_frame(p, rect, maxv.max(1e-9), col, true, x_ticks);
     if plot.height() < 4.0 || plot.width() < 4.0 {
         return;
     }
@@ -881,6 +1222,55 @@ fn line_chart2_impl(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], x_ticks: 
     area_gradient(p, &ok_curve, plot.max.y, pt::a(okc, if dark { 0.36 } else { 0.24 }));
     // 底部基线：重申语义色渐隐线
     area_base_line(p, plot.min.x, plot.max.x, plot.max.y, okc, if dark { 0.40 } else { 0.28 });
+    // 参考层：P95 水平虚线 + 峰值桶垂直虚线（summary 提供时）
+    if let Some(s) = sum {
+        let show_tag = plot.width() >= 130.0 && plot.height() >= 54.0;
+        if s.p95 > 0.0 {
+            let py = y_of(s.p95);
+            if py > plot.min.y + 12.0 && py < plot.max.y - 2.0 {
+                let pcol = Tone::Amber.c500();
+                h_dash(p, plot.min.x, plot.max.x, py, pt::a(pcol, if dark { 0.58 } else { 0.52 }), 4.5, 3.5);
+                if show_tag {
+                    let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { py + 9.5 };
+                    ref_tag(p, col, plot.max.x - 3.0, ty, &format!("P95 {}", crate::paint::fmt_compact(s.p95)), pcol, true);
+                }
+            }
+        }
+        if s.peak > 0.0 {
+            // 峰值桶：优先用 summary 按 peak_ts 定位的桶下标（SeriesSummary::peak_idx）；
+            // 缺失时按 total 最大且并列取最早（与后端 summary.peak 同口径），并与 summary.peak 容差校验。
+            let pi = s.peak_idx.filter(|&i| i < n).or_else(|| {
+                let mut best: Option<(usize, f64)> = None;
+                for i in 0..n {
+                    let t = clean(ok[i]) + clean(fail[i]);
+                    match best {
+                        Some((_, bt)) if t <= bt + 1e-9 => {}
+                        _ => best = Some((i, t)),
+                    }
+                }
+                best.filter(|(_, t)| (*t - s.peak).abs() <= s.peak * 0.02 + 1.0).map(|(i, _)| i)
+            });
+            if let Some(pi) = pi {
+                let px = x_of(pi);
+                let pcol = pt::mix(okc, Color32::WHITE, if dark { 0.18 } else { 0.04 });
+                v_dash(p, px, plot.min.y + 15.0, plot.max.y, pt::a(pcol, if dark { 0.44 } else { 0.38 }), 3.0, 3.5);
+                // 峰值桶底标高亮小三角
+                let tri = vec![
+                    Pos2::new(px, plot.max.y - 1.0),
+                    Pos2::new(px - 3.6, plot.max.y + 3.6),
+                    Pos2::new(px + 3.6, plot.max.y + 3.6),
+                ];
+                p.add(egui::Shape::convex_polygon(tri, pt::a(pcol, 0.95), Stroke::NONE));
+                if show_tag {
+                    let lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
+                    let f = pt::bold_font(9.0);
+                    let lw = pt::tw(p, &lab, &f) + 9.0;
+                    let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
+                    ref_tag(p, col, lx, plot.min.y + 5.5, &lab, pcol, false);
+                }
+            }
+        }
+    }
     // 失败线：柔光 + 细芯
     p.add(egui::Shape::line(fl_curve.clone(), Stroke::new(if dark { 4.5 } else { 3.8 }, pt::a(flc, if dark { 0.18 } else { 0.10 }))));
     p.add(egui::Shape::line(fl_curve, Stroke::new(1.5, pt::a(pt::mix(flc, Color32::WHITE, if dark { 0.10 } else { 0.0 }), 0.92))));
@@ -920,6 +1310,11 @@ fn line_chart2_impl(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], x_ticks: 
             touch_repaint(p);
             let i = ((((hp.x - plot.min.x) / plot.width().max(1.0)) * (n - 1) as f32).round() as usize).min(n - 1);
             let hx = okr[i].x;
+            // 水平辅助线：两级读数到 Y 轴的淡虚线
+            h_dash(p, plot.min.x, hx, okr[i].y, pt::a(okc, if dark { 0.28 } else { 0.20 }), 2.5, 3.5);
+            if clean(fail[i]) > 0.0 {
+                h_dash(p, plot.min.x, hx, flr[i].y, pt::a(flc, if dark { 0.28 } else { 0.20 }), 2.5, 3.5);
+            }
             p.vline(hx, plot.y_range(), Stroke::new(1.0, pt::a(col.ink, if dark { 0.30 } else { 0.20 })));
             p.circle_filled(Pos2::new(hx, plot.min.y), 2.2, pt::a(okc, 0.85));
             for (pt, c) in [(okr[i], okc), (flr[i], flc)] {
