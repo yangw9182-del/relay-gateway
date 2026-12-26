@@ -1125,7 +1125,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         p.circle_filled(dc, 2.3, *vc);
                         p.circle_filled(Pos2::new(dc.x - 0.5, dc.y - 0.5), 0.7, pt::a(Color32::WHITE, 0.66));
                         let vfont = if k.starts_with("P95") || k.contains("均值") || k.contains("率") { &f_m } else { &f_v };
-                        let vt = fit_text(p, v, (card_r.width() * 0.56).max(30.0), vfont);
+                        // v0.2.522：极窄旁注卡（card_r.width 96–104px）下值宽预算上限须给键列留足 ≥ 18px ——
+                        // 旧式 0.56·w 在 96px 卡取 53.8px（键列只剩 14.2px，被 max(18) 撑到 18px，键尾与值首重叠约 2px）；
+                        // 值宽上限同时夹到 w − 18(左留) − 6(键值气口) − 18(键最小宽) − 4(右留) = w − 46，宽卡结果不变。
+                        let vt_budget = ((card_r.width() * 0.56).max(30.0)).min((card_r.width() - 46.0).max(16.0));
+                        let vt = fit_text(p, v, vt_budget, vfont);
                         let vw = pt::tw(p, &vt, vfont);
                         let k_budget = (card_r.width() - 18.0 - 6.0 - vw - 4.0).max(18.0);
                         let kt = fit_text(p, k, k_budget, &f_k);
@@ -1343,7 +1347,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let bx0 = br.min.x + 8.0;
                 let bw = w - 16.0;
                 let bar = Rect::from_min_size(Pos2::new(bx0, br.min.y + 21.0), Vec2::new(bw, 7.0));
-                p.rect_filled(bar, CornerRadius::same(3), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.06 }));
+                p.rect_filled(bar, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark_d { 0.10 } else { 0.06 }));
                 if bt > 0.0 && bw > 8.0 {
                     let okc = Tone::Green.c500();
                     let flc = Tone::Rose.c500();
@@ -1352,7 +1356,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(ow.max(3.0), 7.0)), CornerRadius::same(3), okc);
                         // 条顶细高光
                         if ow > 6.0 {
-                            p.hline(egui::Rangef::new(bar.min.x + 2.0, bar.min.x + ow - 2.0), bar.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if col.dark { 0.30 } else { 0.45 })));
+                            p.hline(egui::Rangef::new(bar.min.x + 2.0, bar.min.x + ow - 2.0), bar.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if dark_d { 0.30 } else { 0.45 })));
                         }
                     }
                     let rest = bw - ow;
@@ -1364,7 +1368,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     }
                 }
                 // v0.2.513：明细浮层成功 / 失败行色与极暗主题口径统一（深色向 ink 靠拢 0.34，较 0.18 提高约 16% 亮度），小字更清晰；浅色保持 0.18。
-                let (ok_tone, fail_tone) = if dark { (0.34, 0.34) } else { (0.18, 0.18) };
+                let (ok_tone, fail_tone) = if dark_d { (0.34, 0.34) } else { (0.18, 0.18) };
                 let ok_line = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
                 p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
                 let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };

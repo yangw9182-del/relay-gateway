@@ -1055,13 +1055,18 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         };
         // v0.2.515：按浮层实际高度逐行降级 —— 高度足够才画标签 / 读数 / 第三行，极矮浮层只保留居中的读数行。
         // v0.2.516：标签自 br.min.x + 15 起绘，旧预算 w - 12 在窄浮层会越过右缘 3px；改为按实际起始 x 与右留 4px 计算（至少 8px）。
+        // v0.2.522：与 vbar 顶部浮层同口径 —— 极窄浮层（w < 68px）隐藏小色点、标签自 +6 起绘，
+        // 旧式固定 +15 起始在 w = 24–31px 时 8px 预算下限会把文字撑出右缘 4px 气口（贴到圆角边）。
         let show_label = br.height() >= 30.0;
         let show_info = has_info && br.height() >= 48.0;
+        let dot_lab = w >= 68.0;
         if show_label {
-            let lx = br.min.x + 15.0;
+            let lx = if dot_lab { br.min.x + 15.0 } else { br.min.x + 6.0 };
             let ltxt = super::ov::fit_text(p, &label, (br.max.x - 4.0 - lx).max(8.0), &tf);
             // 小色点 + 标签（与 vbar 顶部浮层同一语言）
-            p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
+            if dot_lab {
+                p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
+            }
             p.text(Pos2::new(lx, br.min.y + 11.0), Align2::LEFT_CENTER, &ltxt, tf, sub_c);
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 25.5), Align2::LEFT_CENTER, &vtxt, vf, vc);
         } else {
@@ -1996,11 +2001,25 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
             let min_gap = pt::tw(p, "00:00", &fl) + 16.0;
             let every = ((min_gap / step_w.max(1.0)).ceil() as usize).max(1);
             // 抽稀：从首标签开始每 every 个显示一个；末标签与前一个显示位置距离过近时让位，避免重叠。
+            // v0.2.522：末标签让位判定补上「中间标签半宽」气口 —— 中间标签居中、其右半约 16–18px，
+            // 旧式仅按列表下标间距 ≥ every 判定（every=2 时只要间距 ≥ 2 步就显示），实际像素间距刚过 min_gap 时
+            // 居中标签的右半仍与右对齐的末标签左缘相碰；改为按实际像素间距与标签宽比较。
+            let last_i = xs.len() - 1;
             let mut last_shown: Option<usize> = None;
             for (i, lab) in xs.iter().enumerate() {
                 let is_last = i + 1 == xs.len();
                 let visible = if is_last {
-                    last_shown.map(|p_i| i - p_i >= every).unwrap_or(true)
+                    last_shown.map(|p_i| {
+                        let gap_px = (last_i - p_i) as f32 * step_w;
+                        if p_i == 0 {
+                            // 首标签左对齐：右缘距中心约整枚标签宽，末标签左缘再留 6px 气口。
+                            gap_px >= pt::tw(p, &xs[p_i], &fl) + 12.0
+                        } else {
+                            // 中间标签居中：右半宽 = 标签宽 / 2，末标签左缘再留 6px 气口。
+                            gap_px >= pt::tw(p, &xs[p_i], &fl) * 0.5 + 12.0
+                        }
+                    })
+                    .unwrap_or(true)
                 } else {
                     i % every == 0
                 };
@@ -2232,7 +2251,9 @@ fn line_chart_impl(
             let txt = crate::paint::fmt_compact(clean(pts[i]));
             let f = pt::mono_font(9.5);
             // v0.2.515：极窄图（rect 宽 24–40px）下浮层宽同样受 rect 约束，读数按可用宽省略，不越出卡片右缘。
-            let tw_avail = (rect.width() - 4.0).max(24.0);
+            // v0.2.522：可用宽下限 24 → 16 —— entry 门槛 rect.width ≥ 24，旧下限在 rect 宽 24–27px 时
+            // 仍把浮层撑到 24px（左缘 rect.min.x+2、右缘越出 card 2px）；下限 16 后 tw ≤ rect.width-4，左右各留 2px。
+            let tw_avail = (rect.width() - 4.0).max(16.0);
             let tw = (pt::tw(p, &txt, &f) + 14.0).min(tw_avail);
             let txt = super::ov::fit_text(p, &txt, (tw - 8.0).max(8.0), &f);
             // v0.2.520：浮层先夹在 rect 内；仅当 plot 容得下完整浮层时才再收进 plot。

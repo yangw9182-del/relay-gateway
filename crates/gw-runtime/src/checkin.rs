@@ -2097,7 +2097,7 @@ pub fn is_hopeless(msg: &str) -> bool {
 
 /// 从站点文案里抠奖励额度：`入账+500000` / `奖励 +1.5`。
 pub fn parse_reward(msg: &str) -> f64 {
-    let mut total = 0.0;
+    let mut total: f64 = 0.0;
     for seg in msg.split('入').skip(1) {
         // 形如 "账+500000" / "账 + 12.5"
         let rest = seg.trim_start_matches('账').trim_start();
@@ -2107,7 +2107,10 @@ pub fn parse_reward(msg: &str) -> f64 {
             .take_while(|c| c.is_ascii_digit() || *c == '.')
             .collect();
         if let Ok(v) = num.parse::<f64>() {
-            total += v;
+            // v0.2.522：上游文案可注入 `入账+999…`（f64 溢出为 +Inf）；非有限值不计入。
+            if v.is_finite() {
+                total += v;
+            }
         }
     }
     total
@@ -2128,7 +2131,10 @@ pub fn parse_msg_in(msg: &str) -> f64 {
             }
             if j > start {
                 if let Ok(v) = msg[start..j].parse::<f64>() {
-                    total += v;
+                    // v0.2.522：与 parse_reward 同口径，非有限值不计入。
+                    if v.is_finite() {
+                        total += v;
+                    }
                 }
             }
             i = j;
@@ -2140,7 +2146,17 @@ pub fn parse_msg_in(msg: &str) -> f64 {
 }
 
 pub fn round4(v: f64) -> f64 {
-    (v * 10000.0).round() / 10000.0
+    // v0.2.522：非有限输入（NaN/±Inf）原样会污染 JSON（serde 序列化为 null）；归零。
+    // 有限输入保持原有四位小数舍入口径逐位不变。
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 10000.0).round() / 10000.0;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -3382,5 +3398,39 @@ mod tests {
         assert!(!aux.nontarget_active("nt_old", now));
         assert!(!aux.nontarget_active("missing", now));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_reward_and_parse_msg_in_ignore_non_finite_amounts() {
+        // v0.2.522：超长数字串溢出成 +Inf 时不计入；末尾出现 NaN/Inf 时合计仍有限。
+        let huge = "9".repeat(400);
+        let msg = format!("入账+{huge}");
+        assert_eq!(parse_reward(&msg), 0.0, "溢出 +Inf 不得计入 parse_reward");
+        assert_eq!(parse_msg_in(&msg), 0.0, "溢出 +Inf 不得计入 parse_msg_in");
+        let mixed = format!("入账+1 入账+{huge} 入账+2");
+        assert_eq!(parse_reward(&mixed), 3.0);
+        assert_eq!(parse_msg_in(&mixed), 3.0);
+        // 正常值保持原口径。
+        assert_eq!(parse_reward("入账+12.5"), 12.5);
+        assert_eq!(parse_msg_in("入账+12.5"), 12.5);
+        // 超出 f64 精度的合法大数仍保留（本身有限）。
+        assert!(parse_reward("入账+1e0").is_finite());
+    }
+
+    #[test]
+    fn round4_sanitizes_non_finite_and_keeps_finite_unchanged() {
+        // v0.2.522：非有限归零，有限四位小数舍入逐位不变。
+        assert_eq!(round4(f64::NAN), 0.0);
+        assert_eq!(round4(f64::INFINITY), 0.0);
+        assert_eq!(round4(f64::NEG_INFINITY), 0.0);
+        assert_eq!(round4(1.23456), 1.2346);
+        assert_eq!(round4(0.00004), 0.0);
+        assert_eq!(round4(-1.23456), -1.2346);
+        assert_eq!(round4(0.0), 0.0);
+        // 极大有限值乘 10000 溢出为 +Inf 后归零，不把 +Inf 外泄；1e300 乘 10000 仍有限，原样保留。
+        assert_eq!(round4(f64::MAX), 0.0);
+        assert_eq!(round4(1.0e300), 1.0e300);
+        assert_eq!(round4(1.0e306), 0.0);
+        assert!(round4(1.0e306).is_finite());
     }
 }

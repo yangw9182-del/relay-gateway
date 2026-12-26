@@ -111,8 +111,10 @@ fn val_num(v: Option<&Value>) -> Option<f64> {
     let v = v?;
     match v {
         Value::Bool(_) => None,
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        // v0.2.522：字符串数字可能是 `inf`/`NaN`/溢出大数，非有限值一律视为缺失，
+        // 避免奖励/余额/额度被污染成非有限并在 JSON 中变成 null。
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }
@@ -1625,6 +1627,12 @@ mod tests {
         assert_eq!(val_num(Some(&json!(""))), None);
         assert_eq!(val_num(Some(&json!(null))), None);
         assert_eq!(val_num(Some(&json!([1]))), None);
+        // v0.2.522：非有限字符串（inf/NaN/溢出）不得作为数值透出。
+        for bad in ["inf", "-inf", "Infinity", "NaN", "1e999", "9".repeat(400).as_str()] {
+            assert_eq!(val_num(Some(&json!(bad))), None, "{bad}");
+        }
+        assert_eq!(val_num(Some(&json!("1e308"))), Some(1e308));
+        assert_eq!(val_num(Some(&json!("-0.5"))), Some(-0.5));
 
         for (v, want) in [
             (json!(true), true),

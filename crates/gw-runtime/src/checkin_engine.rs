@@ -371,11 +371,14 @@ impl Net {
 }
 
 fn secs_f64(v: &Value) -> Option<f64> {
-    match v {
+    // v0.2.522：`inf`/`NaN`/溢出数字串解析为非有限值后，`as i64` 会饱和成 i64::MAX，
+    // 污染路由计数与额度判断；非有限值统一视为缺失（调用方按 0 兜底，正常有限值不变）。
+    let parsed = match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
-    }
+    };
+    parsed.filter(|f| f.is_finite())
 }
 
 fn value_text(v: &Value) -> String {
@@ -3050,5 +3053,30 @@ mod tests {
         assert_eq!(jar_str(&jar), "a=9; b=2; c=3");
         let merged = jar_merge_cookie_str("x=1; a=1", &[("a=9; Path=/".into(), String::new()), ("c=3".into(), String::new())]);
         assert_eq!(merged, "x=1; a=9; c=3");
+    }
+
+    #[test]
+    fn secs_f64_rejects_non_finite_strings_and_keeps_finite_values() {
+        // v0.2.522：非有限字符串不得经 `as i64` 变成 i64::MAX 污染路由计数/额度。
+        assert_eq!(secs_f64(&json!(3)), Some(3.0));
+        assert_eq!(secs_f64(&json!(2.5)), Some(2.5));
+        assert_eq!(secs_f64(&json!(" 3.25 ")), Some(3.25));
+        assert_eq!(secs_f64(&json!("42")), Some(42.0));
+        for bad in [
+            json!("inf"),
+            json!("-inf"),
+            json!("Infinity"),
+            json!("NaN"),
+            json!("nan"),
+            json!("1e999"),
+            json!("9".repeat(400)),
+            json!("bad"),
+            json!(""),
+            json!(null),
+            json!(true),
+            json!([1]),
+        ] {
+            assert_eq!(secs_f64(&bad), None, "{bad}");
+        }
     }
 }

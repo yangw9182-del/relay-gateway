@@ -882,8 +882,16 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
     };
     // 旧 React 面板（desktop/src/pages/CallHistory.tsx）传秒级 from（ts 落盘是毫秒）：
     // < 1e12 的值按秒解释并 ×1000，已是毫秒的原样保留，两种传法都兼容。
-    p.from = q.get("from").and_then(|s| s.parse().ok()).map(norm_ts_ms);
-    p.to = q.get("to").and_then(|s| s.parse().ok()).map(norm_ts_ms);
+    // v0.2.522：`from`/`to` 首尾空白先 trim 再解析（旧版 `" 1700000000 "` 解析失败被静默丢弃，
+    // 过滤条件凭空消失）；空串/非法值仍视为不过滤。
+    p.from = q
+        .get("from")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(norm_ts_ms);
+    p.to = q
+        .get("to")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(norm_ts_ms);
     // provider/account/model 保持原样映射（既有测试锁定 `Some(" api.openai.com ")`），
     // 首尾空白由 `callhist::build_where` 在绑定前统一 trim（v0.2.506）。
     p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
@@ -7435,6 +7443,27 @@ mod tests {
     }
 
     #[test]
+    fn callhist_query_from_trims_from_to_and_ignores_blank() {
+        use super::callhist_query_from;
+        use std::collections::HashMap;
+        // v0.2.522：带首尾空白的 from/to 必须 trim 后解析，不再被静默丢弃。
+        let mut q = HashMap::new();
+        q.insert("from".to_string(), " 1700000000 ".to_string());
+        q.insert("to".to_string(), "\t1700003600000\n".to_string());
+        let p = callhist_query_from(&q, 100);
+        assert_eq!(p.from, Some(1_700_000_000_000));
+        assert_eq!(p.to, Some(1_700_003_600_000));
+        // 空串/纯空白：视为不过滤。
+        for blank in ["", "   ", "\t\n"] {
+            q.insert("from".to_string(), blank.to_string());
+            q.insert("to".to_string(), blank.to_string());
+            let p = callhist_query_from(&q, 50_000);
+            assert_eq!(p.from, None, "blank={blank:?}");
+            assert_eq!(p.to, None, "blank={blank:?}");
+        }
+    }
+
+    #[test]
     fn call_summary_is_zeroed_without_records() {
         let s = CallSummaryAcc::default().into_json();
         assert_eq!(s["total"], 0);
@@ -8561,5 +8590,30 @@ mod tests {
         // 非 ASCII 关键字（大小写折叠不改变长度外的匹配）：中文 q 命中。
         let out = filter_log_lines(vec!["INFO 中文关键字 x".to_string()], "", "中文关键字");
         assert_eq!(out.len(), 1);
+    }
+
+    // ---------- v0.2.522：/api/logs 分页一致性 ----------
+
+    #[test]
+    fn paged_log_lines_offset_and_limit_oversize_never_duplicate_or_overflow() {
+        use super::paged_log_lines;
+        let lines: Vec<String> = (1..=5).map(|i| format!("line-{i}")).collect();
+        // limit 远超总数：返回从新到旧 offset 之后的全部，页内仍按文件顺序。
+        let (page, total, more) = paged_log_lines(lines.clone(), 0, usize::MAX);
+        assert_eq!(total, 5);
+        assert_eq!(page, lines, "limit 极大不溢出且返回全量");
+        assert!(!more);
+        let (page, total, more) = paged_log_lines(lines.clone(), 1, usize::MAX);
+        assert_eq!(total, 5);
+        assert_eq!(page, lines[..4].to_vec(), "offset=1 丢最新一行");
+        assert!(!more);
+        // offset=usize::MAX：不 panic、空页、无更多，total 仍为过滤后总数。
+        let (page, total, more) = paged_log_lines(lines.clone(), usize::MAX, 10);
+        assert!(page.is_empty() && total == 5 && !more);
+        // offset+limit 饱和：恰好取完最后一页时 has_more=false。
+        let (page, total, more) = paged_log_lines(lines.clone(), 3, 2);
+        assert_eq!(page, lines[..2].to_vec());
+        assert_eq!(total, 5);
+        assert!(!more, "offset+returned == total 不应再报 has_more");
     }
 }

@@ -263,6 +263,49 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
         let ys = y.trim_start_matches('0');
         xs.len().cmp(&ys.len()).then_with(|| xs.cmp(ys))
     }
+    // v0.2.522：把预发布标识按「数字段 / 非数字段」切分后逐段比较：
+    // 数字段按数值（去前导零后长度 + 字典序），非数字段按字节字典序；缺少的段视为更小
+    // （`rc1` > `rc`、`alpha.1` 中 `1` 由外层数字段规则处理）。
+    fn cmp_ident(x: &str, y: &str) -> std::cmp::Ordering {
+        fn runs(s: &str) -> Vec<&str> {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while i < b.len() {
+                let start = i;
+                let is_digit = b[i].is_ascii_digit();
+                while i < b.len() && b[i].is_ascii_digit() == is_digit {
+                    i += 1;
+                }
+                out.push(&s[start..i]);
+            }
+            out
+        }
+        let rx = runs(x);
+        let ry = runs(y);
+        for i in 0..rx.len().max(ry.len()) {
+            match (rx.get(i).copied(), ry.get(i).copied()) {
+                (Some(a), Some(b)) => {
+                    let da = a.as_bytes()[0].is_ascii_digit();
+                    let db = b.as_bytes()[0].is_ascii_digit();
+                    let ord = match (da, db) {
+                        (true, true) => cmp_num(a, b),
+                        // 同位置数字段低于非数字段（semver 预发布标识口径）。
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (false, false) => a.cmp(b),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (None, None) => break,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
     let strip = |s: &str| s.trim().trim_start_matches(['v', 'V']).to_string();
     let sa = strip(a);
     let sb = strip(b);
@@ -280,7 +323,12 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
                 (false, true) => return false,
                 (false, false) => {
                     if x != y {
-                        return x > y;
+                        // v0.2.522：预发布标识内嵌数字段（rc2 / rc10、alpha2 / alpha10）按数值比较，
+                        // 不再纯字典序（旧写法 `rc10 > rc2` 会误判为 false）。纯字母标识结果不变。
+                        let ord = cmp_ident(x, y);
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord == std::cmp::Ordering::Greater;
+                        }
                     }
                 }
             },
@@ -354,5 +402,30 @@ mod tests {
         let tiny = format!("1.0.0.{}1", "0".repeat(40));
         assert!(!version_gt("1.0.0", &zeros));
         assert!(version_gt(&tiny, "1.0.0"));
+    }
+
+    #[test]
+    fn version_gt_compares_numeric_runs_inside_prerelease_identifiers() {
+        // v0.2.522：预发布标识内嵌数字段按数值比较（旧纯字典序 rc2 > rc10 误判）。
+        assert!(version_gt("0.2.522-rc10", "0.2.522-rc2"));
+        assert!(!version_gt("0.2.522-rc2", "0.2.522-rc10"));
+        assert!(version_gt("1.0.0-alpha10", "1.0.0-alpha2"));
+        assert!(!version_gt("1.0.0-alpha2", "1.0.0-alpha10"));
+        assert!(version_gt("1.0.0-beta10", "1.0.0-alpha99"));
+        // 纯字母标识与无数字后缀结果不变。
+        assert!(version_gt("1.0.0-beta", "1.0.0-alpha"));
+        assert!(!version_gt("1.0.0-alpha", "1.0.0-beta"));
+        assert!(version_gt("1.0.0-rc1", "1.0.0-rc"));
+        assert!(!version_gt("1.0.0-rc", "1.0.0-rc1"));
+        // 同标识相等仍返回 false；内嵌超长数字段不溢出。
+        assert!(!version_gt("1.0.0-rc2", "1.0.0-rc2"));
+        assert!(version_gt(
+            "1.0.0-rc99999999999999999999999999999999",
+            "1.0.0-rc99999999999999999999999999999998"
+        ));
+        assert!(!version_gt(
+            "1.0.0-rc99999999999999999999999999999998",
+            "1.0.0-rc99999999999999999999999999999999"
+        ));
     }
 }

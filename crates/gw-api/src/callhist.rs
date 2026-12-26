@@ -1785,4 +1785,24 @@ mod tests {
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---------- v0.2.522：/api/logs 分页口径 + CSV 公式防护边界 ----------
+
+    #[test]
+    fn csv_formula_guard_keeps_leading_tab_or_cr_quoted_inside_csv_escape() {
+        // v0.2.522：以 \t / \r 开头的文本在公式防护前加单引号，再经 csv_escape：
+        // \t 无需引号（单引号开头后不再是危险字符）；\r 必须被 RFC 4180 引号包住，
+        // 且结果不得以裸 \r 开头（Excel 不再按行截断）。
+        let tab = csv_escape(&csv_formula_guard("\t=cmd"));
+        assert_eq!(tab, "'\t=cmd");
+        assert!(!tab.starts_with('\t') && tab.starts_with('\''));
+        let cr = csv_escape(&csv_formula_guard("\r=cmd"));
+        assert_eq!(cr, "\"'\r=cmd\"");
+        assert!(!cr.starts_with('\r') && cr.starts_with("\"'"));
+        // 普通值逐字节不变。
+        assert_eq!(csv_escape(&csv_formula_guard("gpt-4o")), "gpt-4o");
+        // 纯 \r 行尾/开头的原始字段仍会被 csv_escape 加引号。
+        assert_eq!(csv_escape("\r"), "\"\r\"");
+        assert_eq!(csv_escape("\t"), "\t");
+    }
 }

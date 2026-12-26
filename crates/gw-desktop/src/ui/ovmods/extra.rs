@@ -99,7 +99,9 @@ pub(super) fn head(
             let hov = hv > 0.004;
             // v0.2.516：按住加深改 80ms 短缓动（沿用响应 Id 子盐 mprs，与分页键 pprs / 搜索清空 sbprs 同节奏），松手平滑回弹；仅过渡期重绘。
             let mprs = ui.ctx().animate_bool_with_time(resp.id.with("mprs"), resp.is_pointer_button_down_on(), 0.08);
-            if !active && hov {
+            // v0.2.522：复核 —— 按住瞬间 mprs 已起而 hv 尚未到 0.004 时旧条件会漏画按压底（极快点按几乎看不到下沉），
+            // 放宽为 (hov || mprs > 0.004)，同一 mix 公式不变，松手后两项都归零再撤底。
+            if !active && (hov || mprs > 0.004) {
                 // v0.2.515：未选中模式项按住时底再向 ink 轻压一档，点按有下沉反馈（不新增 Id / 不常驻重绘）。
                 pt::boxed(
                     p,
@@ -964,7 +966,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.499：行悬停改为语义色玻璃态 —— 左侧实色右侧渐隐底 + 渐隐顶部高光 + 语义内描边 +
         // 发光左侧 2×10 刻度；状态点保持三层光晕信标。
         // v0.2.506：悬停改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色 / 描边 / 文字亮度平滑过渡。
-        let rhv = ui.ctx().animate_bool_with_time(rresp.id.with("chov"), rresp.hovered(), 0.12);
+        // v0.2.522：按住行时也计入悬停目标，点按/滚动条拖过行时有反馈、不闪回常态。
+        let rhv = ui.ctx().animate_bool_with_time(rresp.id.with("chov"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
         let rhov = rhv > 0.004;
         if rhov {
             let r0 = pt::a(tone.c500(), (if dark { 0.15 } else { 0.09 }) * rhv);
@@ -989,7 +992,10 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_filled(dot_c, 2.6, tcol);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
         // v0.2.513：时间字色先混后赋 alpha（旧版 mix 丢透明度，静止行时间比表头更黑半档）。
-        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(col.muted, col.ink, rhv), 0.86));
+        // v0.2.522：复核 —— 深色主题静止行（rhv=0）时间色为 muted@0.86，比表头 hcol（muted→ink 0.30）明显更暗，
+        // 同列上下基线不齐；静止态向表头口径对齐（深色混 ink 0.18，浅色保留 muted），悬停仍过渡到 ink。
+        let t_base = if dark { pt::mix(col.muted, col.ink, 0.18) } else { col.muted };
+        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
         let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
         let name_max = body.width() - 92.0 - 16.0 - rw - 10.0;

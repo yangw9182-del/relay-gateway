@@ -2374,20 +2374,59 @@ impl NativeApp {
         let low = msg.as_str();
         // v0.2.521：点按批量登录 / 导入等失败文案可能只带「未能 / 不能 / 无法 / 拒绝 / 超时 / 不可用 / 格式 / 缺失」，
         // 旧版漏判会落成绿色成功 Toast；补齐失败与警告关键词（仍以既有词为优先，避免误伤正常成功文案）。
-        let is_fail = low.contains("失败")
-            || low.contains("错误")
-            || low.contains("无效")
-            || low.contains("请填写")
-            || low.contains("异常")
-            || low.contains("未能")
-            || low.contains("不能")
-            || low.contains("无法")
-            || low.contains("拒绝")
-            || low.contains("超时")
-            || low.contains("不可用")
-            || low.contains("格式")
-            || low.contains("缺失");
+        // v0.2.522：复核 —— 仅在出现明确的「失败 / 错误 / 未能 / 无法 / 超时 / 不可用」等信号词时判危险，
+        // 并做两层豁免避免成功文案被误染：① 文案末尾带完成态尾巴（如「已刷新配置 · 0 项失败」「重载完成，无错误」）；
+        // ② 以「已… / 完成 / 当前已是」开头且不含「请先 / 暂不可用」等祈使否定（如「已按…筛选」「已取消置顶」）。
+        // 另将该判定的「未」补到优先于「失败」的检查顺序里：先看危险信号，再看警告；「签到完成：… 失败 0」仍按成功展示。
+        let tail_ok = low.ends_with("0 次失败")
+            || low.ends_with("0 项失败")
+            || low.ends_with("失败 0")
+            || low.ends_with("失败 0 次")
+            || low.ends_with("失败 0 项")
+            || low.ends_with("无错误")
+            || low.ends_with("无异常")
+            || low.ends_with("无失败");
+        let lead_ok = low.starts_with("已成功")
+            || low.starts_with("已完成")
+            || low.starts_with("已保存")
+            || low.starts_with("已切换")
+            || low.starts_with("已复制")
+            || low.starts_with("已删除")
+            || low.starts_with("已清空")
+            || low.starts_with("已启用")
+            || low.starts_with("已停用")
+            || low.starts_with("已开启")
+            || low.starts_with("已关闭")
+            || low.starts_with("已设置")
+            || low.starts_with("已更新")
+            || low.starts_with("已刷新")
+            || low.starts_with("已导入")
+            || low.starts_with("已导出")
+            || low.starts_with("已安装")
+            || low.starts_with("已卸载")
+            || low.starts_with("已按")
+            || low.starts_with("已生成")
+            || low.starts_with("已重置")
+            || low.starts_with("已恢复")
+            || low.starts_with("当前已是");
+        // 祈使否定优先（如「请先完成…」「暂不可用」）：即便以完成态开头也走 fail / warn。
+        let imperative = low.contains("请先") || low.contains("暂不可用");
+        // 危险信号只被「尾部清零」豁免（不因「已…」前缀放行带「失败 / 错误」的文案，如「签到完成：… 失败 2」仍判危险）；
+        // 警告信号另被「已…完成态前缀」豁免（避免「已按…筛选」这类成功文案因含「未」被染黄）。
+        let is_fail = !tail_ok
+            && (low.contains("失败")
+                || low.contains("错误")
+                || low.contains("无效")
+                || low.contains("请填写")
+                || low.contains("异常")
+                || low.contains("未能")
+                || low.contains("无法")
+                || low.contains("拒绝")
+                || low.contains("超时")
+                || low.contains("不可用"));
         let is_warn = !is_fail
+            && !tail_ok
+            && !(lead_ok && !imperative)
             && (low.contains("取消")
                 || low.contains("未")
                 || low.contains("请先")
@@ -4486,12 +4525,17 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     let hov = ui.rect_contains_pointer(rect) && !focused;
     // v0.2.512：悬停底面 / 描边 / 底缘受光线改 120ms 缓动（沿用输入框既有 Id 子盐，不新增 Id），与下拉控件节奏统一。
     let hh = ui.ctx().animate_bool_with_time(id.with("tihov"), hov, 0.12);
+    // v0.2.522：点按按下反馈补 80ms 短缓动（沿用既有 Id 子盐 tiprs，不新增 Id）：按下时底面朝 ink 轻压一档，
+    // 与下拉 ddprs / 搜索清空 sbprs 同节奏；聚焦后由聚焦底接管，松手平滑回弹、仅过渡期重绘。
+    let held = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.primary_down()) && !focused;
+    let ti_prs = ui.ctx().animate_bool_with_time(id.with("tiprs"), held, 0.08);
     // v0.2.505：深色主题下输入框常态底面轻抬 + 描边混亮，避免与卡片底融成一片（沿用搜索框口径）。
     let rest_bg = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     let bg = if focused {
         if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
-    } else if hh > 0.004 {
-        pt::mix(rest_bg, col.hover(), hh)
+    } else if hh > 0.004 || ti_prs > 0.004 {
+        let b = pt::mix(rest_bg, col.hover(), hh);
+        if ti_prs > 0.004 { pt::mix(b, col.ink, (if dark { 0.07 } else { 0.04 }) * ti_prs) } else { b }
     } else {
         rest_bg
     };
@@ -8414,9 +8458,10 @@ impl NativeApp {
                             jf(pt_entry, "cost_usd")
                         ));
                         let name = fit_text_right(&p, pfull, rr.width() * 0.42, &pt::bold_font(12.0));
-                        p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::bold_font(12.0), col.ink);
                         let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
                         // v0.2.509：来源统计行名称 / 元信息随 120ms 悬停缓动提亮（深色向 ink 混 0.34，浅色混 0.22），不再只动底纹不动字。
+                        // v0.2.522：复核 —— 旧版在悬停缓动前先画了一遍 col.ink 的 name，又在本行之后覆盖重画 name_c；
+                        // 两次绘制在浅色下叠字发糊，且空串时多一次无效绘制；删除首次冗余绘制，只保留带悬停色的那一遍。
                         let bhv_m = (bhv * if col.dark { 0.34 } else { 0.22 }).min(1.0);
                         let name_c = pt::mix(col.ink, col.accent, 0.22 * bhv);
                         p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::bold_font(12.0), name_c);
