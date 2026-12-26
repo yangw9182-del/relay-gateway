@@ -629,6 +629,11 @@ impl LedgerStore {
                 "by_model": [],
                 "by_provider": [],
                 "recent": [],
+                // v0.2.515：加性分页元信息（空库时与有库分支同一字段形状）。
+                "recent_total": 0,
+                "offset": recent_offset,
+                "limit": recent_limit,
+                "has_more": false,
                 "pricing": pricing,
                 "pricing_total": pricing_total,
             }));
@@ -717,6 +722,12 @@ impl LedgerStore {
             .flatten()
             .collect();
 
+        // v0.2.515：recent 明细总行数（分页元信息，独立于 overview.requests 的旧口径）。
+        let recent_total: u64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_ledger", [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0);
+
         // v0.2.512：LIMIT/OFFSET 来自已钳制的 usize，拼接进 SQL 安全（非用户原串）。
         let mut stmt_r = conn
             .prepare(&format!(
@@ -766,6 +777,11 @@ impl LedgerStore {
             "by_model": by_model,
             "by_provider": by_provider,
             "recent": recent,
+            // v0.2.515：加性分页元信息（旧字段不动）；has_more 与 admin 列表端点同口径。
+            "recent_total": recent_total,
+            "offset": recent_offset,
+            "limit": recent_limit,
+            "has_more": (recent_offset as u64).saturating_add(recent.len() as u64) < recent_total,
             "pricing": pricing,
             "pricing_total": pricing_total,
         }))
@@ -1015,7 +1031,13 @@ mod tests {
         // 无库时：分页版与旧版的字段形状一致（recent 为空）。
         let empty_old = store.query_analytics().expect("analytics no db");
         let empty_paged = store.query_analytics_paged(10, 5).expect("paged no db");
-        assert_eq!(empty_old, empty_paged);
+        // v0.2.515：加性分页元信息随参数回显（空库也带，字段形状与有库分支一致）。
+        assert_eq!(empty_paged["offset"], 5);
+        assert_eq!(empty_paged["limit"], 10);
+        assert_eq!(empty_paged["recent_total"], 0);
+        assert_eq!(empty_paged["has_more"], false);
+        // 默认参数下与旧入口逐字段一致。
+        assert_eq!(empty_old, store.query_analytics_paged(50, 0).expect("paged default no db"));
         assert_eq!(empty_paged["recent"].as_array().map(Vec::len), Some(0));
         {
             let conn = init_db(&dir.join("usage_ledger.db")).expect("init db");
@@ -1046,11 +1068,24 @@ mod tests {
                 .collect()
         };
         assert_eq!(models(&def), vec!["m_a", "m_c", "m_a", "m_b"]);
+        // 默认参数：offset=0/limit=50/recent_total=4/has_more=false。
+        assert_eq!(def["offset"], 0);
+        assert_eq!(def["limit"], 50);
+        assert_eq!(def["recent_total"], 4);
+        assert_eq!(def["has_more"], false);
         // 分页：offset=1, limit=2 → id 3,2；分页不影响 overview。
         let p1 = store.query_analytics_paged(2, 1).expect("page1");
         assert_eq!(models(&p1), vec!["m_c", "m_a"]);
+        assert_eq!(p1["offset"], 1);
+        assert_eq!(p1["limit"], 2);
+        assert_eq!(p1["recent_total"], 4);
+        assert_eq!(p1["has_more"], true, "offset1+返回2=3 < total4 还有下一页");
         assert_eq!(p1["overview"]["requests"], def["overview"]["requests"]);
         assert_eq!(p1["by_model"], def["by_model"]);
+        // 末页：offset=2, limit=2 → 返回 2 条，恰好到末尾，has_more=false。
+        let p_last = store.query_analytics_paged(2, 2).expect("page last");
+        assert_eq!(models(&p_last), vec!["m_a", "m_b"]);
+        assert_eq!(p_last["has_more"], false);
         // limit=0 钳到 1；limit=usize::MAX 钳到 RECENT_MAX_LIMIT。
         assert_eq!(models(&store.query_analytics_paged(0, 0).unwrap()), vec!["m_a"]);
         assert_eq!(
@@ -1066,6 +1101,19 @@ mod tests {
         let far = store.query_analytics_paged(50, usize::MAX).unwrap();
         assert_eq!(far["recent"].as_array().unwrap().len(), 0);
         assert_eq!(far["overview"]["requests"], 4);
+        assert_eq!(far["offset"], i64::MAX as usize);
+        assert_eq!(far["recent_total"], 4);
+        assert_eq!(far["has_more"], false);
+        assert_eq!(
+            store.query_analytics_paged(0, 0).unwrap()["limit"],
+            1,
+            "limit=0 钳到 1 并回显"
+        );
+        assert_eq!(
+            store.query_analytics_paged(usize::MAX, 0).unwrap()["limit"],
+            LedgerStore::RECENT_MAX_LIMIT,
+            "limit=usize::MAX 钳到 RECENT_MAX_LIMIT 并回显"
+        );
         // 排序确定性：by_model 同成本按 model 升序（m_a 与 m_c 均 0.20）；by_provider 同计数按 provider 升序（p_b / p_c 各 1）。
         let bm: Vec<String> = def["by_model"]
             .as_array()

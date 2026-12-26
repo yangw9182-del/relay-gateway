@@ -3335,7 +3335,9 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     );
     let r = resp.rect;
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
-    if hv > 0.01 {
+    // v0.2.515：按下时收起悬停柔光并压低顶缘高光，与 btn_primary / btn_primary_enabled 的按压反馈一致（btn_shell 已负责 active 底色加深）。
+    let pressed = resp.is_pointer_button_down_on();
+    if hv > 0.01 && !pressed {
         let g = egui::Shadow {
             offset: [0, 1],
             blur: 8,
@@ -3344,7 +3346,7 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(r, 9)));
     }
-    pt::top_hl(ui.painter(), r, 9, col.dark, 0.75);
+    pt::top_hl(ui.painter(), r, 9, col.dark, if pressed { 0.28 } else { 0.62 + 0.13 * hv });
     resp
 }
 
@@ -3370,7 +3372,9 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     );
     // v0.2.5xx：悬停时加一层强调色柔光 + 落影，小按钮也有抬起反馈。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
-    if hv > 0.01 {
+    // v0.2.515：按下时收起柔光并压低顶缘受光，按压下沉反馈与主按钮族统一。
+    let pressed = resp.is_pointer_button_down_on();
+    if hv > 0.01 && !pressed {
         let g = egui::Shadow {
             offset: [0, 1],
             blur: 7,
@@ -3379,7 +3383,7 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65 + 0.20 * hv);
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, if pressed { 0.25 } else { 0.65 + 0.20 * hv });
     resp
 }
 
@@ -3491,7 +3495,9 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     );
     // v0.2.5xx：悬停柔光 + 微落影，与 btn_soft / btn_small 同一套光影反馈。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
-    if hv > 0.01 {
+    // v0.2.515：按下时收起柔光并压低顶缘受光，与 btn_soft / btn_small 按压节奏统一。
+    let pressed = resp.is_pointer_button_down_on();
+    if hv > 0.01 && !pressed {
         let g = egui::Shadow {
             offset: [0, 1],
             blur: 7,
@@ -3500,7 +3506,7 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.65 + 0.20 * hv);
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, if pressed { 0.25 } else { 0.65 + 0.20 * hv });
     resp
 }
 
@@ -3526,7 +3532,9 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     );
     // v0.2.5xx：危险按钮悬停时叠一层红色柔光，警示层级更明确。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
-    if hv > 0.01 {
+    // v0.2.515：按下时收起红色柔光并压低顶缘受光，危险操作也有明确按压反馈。
+    let pressed = resp.is_pointer_button_down_on();
+    if hv > 0.01 && !pressed {
         let g = egui::Shadow {
             offset: [0, 1],
             blur: 7,
@@ -3535,7 +3543,7 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, 0.60 + 0.20 * hv);
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, if pressed { 0.24 } else { 0.60 + 0.20 * hv });
     resp
 }
 
@@ -3619,24 +3627,30 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     );
     // v0.2.5xx：选中态保留强调色落影；未选中悬停时也叠一层极淡落影与顶部高光，筛选胶囊不再显得扁平。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("chv"), resp.hovered(), 0.12);
+    // v0.2.515：按住筛选胶囊时收起落影并压低顶缘高光（btn_shell 的 active 底色加深已负责压沉），与按钮族按压语言一致。
+    let pressed = resp.is_pointer_button_down_on();
     if selected {
-        let g = egui::Shadow {
-            offset: [0, 1],
-            blur: 8,
-            spread: 0,
-            color: pt::a(col.accent, (if col.dark { 0.28 } else { 0.18 }) + 0.10 * hv),
-        };
-        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
-        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, 0.85 + 0.15 * hv);
+        if !pressed {
+            let g = egui::Shadow {
+                offset: [0, 1],
+                blur: 8,
+                spread: 0,
+                color: pt::a(col.accent, (if col.dark { 0.28 } else { 0.18 }) + 0.10 * hv),
+            };
+            ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
+        }
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, if pressed { 0.55 } else { 0.85 + 0.15 * hv });
     } else if hv > 0.01 {
-        let g = egui::Shadow {
-            offset: [0, 1],
-            blur: 6,
-            spread: 0,
-            color: pt::a(col.accent, (if col.dark { 0.16 } else { 0.10 }) * hv),
-        };
-        ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
-        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, 0.45 + 0.35 * hv);
+        if !pressed {
+            let g = egui::Shadow {
+                offset: [0, 1],
+                blur: 6,
+                spread: 0,
+                color: pt::a(col.accent, (if col.dark { 0.16 } else { 0.10 }) * hv),
+            };
+            ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
+        }
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, if pressed { 0.38 } else { 0.45 + 0.35 * hv });
     }
     resp.on_hover_text(if selected {
         format!("当前已选中：{}", text)
@@ -4383,12 +4397,14 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
         // v0.2.513：清空按钮悬停改 120ms 缓动（沿用既有响应 Id 子盐，不新增 Id），圆底与叉号同步淡入。
         // v0.2.514：按住（主键压住 ×）也计入悬停缓动目标，点按瞬间不闪回常态；推开时淡出仍靠既有缓动。
         let chv = ui.ctx().animate_bool_with_time(cresp.id.with("sbclr"), cresp.hovered() || cresp.is_pointer_button_down_on(), 0.12);
+        // v0.2.515：按住加深改 80ms 短缓动（沿用响应 Id 子盐 sbprs，与分页键 pprs 同节奏），松手平滑回弹、不留瞬跳；仅过渡期重绘。
+        let prs = cresp.is_pointer_button_down_on() && cresp.hovered();
+        let cprs = ui.ctx().animate_bool_with_time(cresp.id.with("sbprs"), prs, 0.08);
         if chv > 0.004 {
             // 按住时圆底略深一档（同样带缓动），点按反馈更明确；圆底与叉号在深浅主题下均以 ink 混色，不依赖背景亮度。
             // 深色主题 ink 偏亮，Hover 圆底 base alpha 略降一档，避免 × 周围出现一块亮斑。
             let base_a = if dark { 0.30 } else { 0.353 };
-            let prs = cresp.is_pointer_button_down_on() && cresp.hovered();
-            p.circle_filled(cr.center(), 8.0, pt::a(col.ink, (base_a + if prs { 0.08 } else { 0.0 }) * chv));
+            p.circle_filled(cr.center(), 8.0, pt::a(col.ink, (base_a + 0.08 * cprs) * chv));
         }
         let xc = pt::mix(col.muted, col.ink, chv);
         let s = 5.5;

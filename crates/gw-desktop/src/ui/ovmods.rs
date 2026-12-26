@@ -1,4 +1,5 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.515：traffic 柱状视图 60 分钟窗口按 ceil 步长抽稀（覆盖完整窗口）；明细浮层宽度下限 48 → 24，极窄内容区不越出右缘。
 
 mod extra;
 
@@ -859,7 +860,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
             let n = buckets.len().min(48);
-            let step = buckets.len() / n.max(1);
+            // v0.2.515：步长向上取整 —— 60 分钟窗口（60 桶）此前 n=48 时 60/48=1，只取最新 48 桶而丢掉最早 12 分钟；
+            // 改为 ceil(60/48)=2，均匀抽 30 柱覆盖完整 60 分钟窗口；≤48 桶时 step 仍为 1，行为不变。
+            let step = buckets.len().div_ceil(n.max(1));
             let rows: Vec<ch::Row> = buckets
                 .iter()
                 .rev()
@@ -1235,7 +1238,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let ok_p = if bt > 0.0 { (b.1 / bt * 100.0) as f32 } else { 0.0 };
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
                 // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
-                let w = 208.0f32.min((body.width() - 4.0).max(48.0));
+                // v0.2.515：49–51px 极窄内容区时 48px 下限仍会越出右缘 ~4px，下限放宽到 24px（最小 3 字 + 省略号仍可读）。
+                let w = 208.0f32.min((body.width() - 4.0).max(24.0));
 
                 let h = 44.0;
                 let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));

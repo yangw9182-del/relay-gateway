@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.515：图表第十九轮细节精修 ——
+//! - stat_strip：截断当前项后补齐 hidden += remain_items（恢复「…」省略指示与返回宽度）；被截断的当前项不再静默丢弃，
+//!   极窄列改为「信标 + 截断标签」退化留位；
+//! - hbar：极值行改按轨道占比比较（混合百分比 / 计数行时不再误把计数行判成峰值）；浮层宽度 / 高度下限放宽并夹在 rect 内，
+//!   极矮条区按高度逐行降级；有 share 的计数行浮层改用「占比」口径，二级读数放不下时让位保住主读数；
+//! - vbar / line_chart：浮层宽度下限 48/60 → 24，并同步夹紧高度、逐行降级，极矮 / 极窄矩形不再越界或被裁；
+//! - empty_state：极窄胶囊（< 52px）隐藏信标腾出文字预算，不再整段文字不可见；
+//! - 配合 ovmods.rs：60 分钟窗口柱状抽稀步长改 ceil（覆盖完整 60 桶）、明细浮层极窄宽度下限 24。
 //! v0.2.514：图表第十八轮细节精修 ——
 //! - stat_strip：截断当前项（已有项在左）同样预留省略号 ell_w，截断值不再与「…」相撞或被跳过；
 //! - empty_state：文字裁剪窗按「左侧信标 22px + 右侧 8px」重新对齐并居中，修复右缘约 11px 被裁；
@@ -517,9 +525,26 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     clip.text(Pos2::new(sx + dot_w + wl + 5.0, cy), Align2::LEFT_CENTER, &vtxt, fv.clone(), pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }));
                     x = sx + dot_w + wl + 5.0 + vw2;
                 }
+                // v0.2.515：截断当前项但仍放入后，后续 remain_items 项被视为隐藏；此前漏加该计数导致 ell 不画、
+                // 返回宽度也不含 ell_w（调用方紧贴读数条排布的次级内容会压到截断读数上）。
                 hidden += remain_items;
             } else {
                 hidden += items.len() - idx;
+                // v0.2.515：极窄卡里被截断的当前项此前被 elif 分支静默丢弃（连标签都不画），只剩「…」；
+                // 只要当前列还能容纳「色点 + 标签前缀」就做退化留位：画信标 + 截断标签，值省略。
+                let lab_avail = (right - (x + sep + dot_w) - 2.0 - if remain_items > 0 { ell_w } else { 0.0 }).max(0.0);
+                if lab_avail >= 14.0 {
+                    if drawn > 0 {
+                        clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
+                    }
+                    let sx = x + sep;
+                    clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
+                    clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
+                    let ltxt = super::ov::fit_text(p, label, lab_avail, &fl);
+                    let lw2 = pt::tw(p, &ltxt, &fl);
+                    clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
+                    x = sx + dot_w + lw2;
+                }
             }
             break;
         }
@@ -651,17 +676,28 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
     let share_right_x = rect.min.x + lc.share_right;
     // v0.2.505：极值行 —— 正值最大行为「峰值行」（语义色读数 + 端帽高光环），
     // 非零最小行为「低谷行」（读数弱化），二者仅在非悬停时区分层级，不改变悬停整行高亮。
+    // v0.2.515：极值行改按「轨道占比」比较（百分比行 v/100、计数行 v/maxv）—— 健康卡条形视图混排百分比行
+    // （成功率 / 承接占比 / 存活率 / 健康度）与计数行（签到异常）时，旧版直接比较原始 value 会把「3 站签到异常」判成峰值行；
+    // 改为占比口径后只强调真正占轨道最多 / 最少的行，纯计数行与纯百分比行的结果与旧版完全一致。
+    let frac_of = |r: &Row| -> f64 {
+        let v = clean(r.value);
+        if r.pct {
+            (v / 100.0).clamp(0.0, 1.0)
+        } else {
+            (v / maxv).clamp(0.0, 1.0)
+        }
+    };
     let max_idx = rows
         .iter()
         .enumerate()
         .filter(|(_, r)| clean(r.value) > 0.0)
-        .max_by(|a, b| a.1.value.partial_cmp(&b.1.value).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| frac_of(a.1).partial_cmp(&frac_of(b.1)).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i);
     let min_idx = rows
         .iter()
         .enumerate()
         .filter(|(i, r)| Some(*i) != max_idx && clean(r.value) > 0.0)
-        .min_by(|a, b| a.1.value.partial_cmp(&b.1.value).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| frac_of(a.1).partial_cmp(&frac_of(b.1)).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i);
     let bar_h = (row_h * 0.34).clamp(5.0, 9.0);
     // 悬停命中行（仅当指针在本图矩形内）
@@ -859,17 +895,29 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             hover_geo = Some((row_r, end_x, i));
         }
     }
-    // v0.2.513：极矮且极窄的条形区（高 < 22px 且宽 < 160px）浮层比内容区还大，直接不弹以免整块遮挡读数。
-    if let Some((row_r, end_x, i)) = hover_geo.filter(|_| rect.height() >= 22.0 || rect.width() >= 160.0) {
+    // v0.2.513：极矮的条形区（高 < 22px）浮层比内容区还高，直接不弹以免整块遮挡读数。
+    // v0.2.515：删去旧的 `|| rect.width() >= 160.0` 例外 —— 极矮（< 22px）时浮层上下都塞不进内容区，宽卡同样应让位。
+    if let Some((row_r, end_x, i)) = hover_geo.filter(|_| rect.height() >= 22.0) {
         let r = &rows[i];
         let label = super::ov::fit_text(p, &r.label, 140.0, &pt::ui_font(10.5));
         let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         // v0.2.506：百分比行（Row::with_pct）本身即 0–100% 读数，不附加占比；计数行第二行给出「占峰值 / 占比」。
         let pct = if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 };
-        let valtxt = if r.pct || shown.ends_with('%') {
+        let vf = pt::bold_font(11.0);
+        let is_pct_like = r.pct || shown.ends_with('%');
+        // v0.2.515：有 share 列的计数行（如健康卡出口地区行）浮层第二行优先给「占活跃出口 xx.x%」口径，
+        // 与宽布局占比列一致；无 share 的计数行保持原有「占峰值」文案不变。
+        let base_txt = if is_pct_like {
+            shown.clone()
+        } else if let Some(sh) = r.share {
+            format!("{shown}  ·  ���比 {}", fmt_pct_auto(sh))
+        } else {
+            format!("{shown}  ·  占峰值 {pct:.0}%")
+        };
+        let mut out = base_txt.clone();
+        if is_pct_like {
             // v0.2.508：百分比行第二行补充「较均值」对比（仅当存在有效同口径均值 > 0 时），
             // 计数行仍显示「占峰值 %」，不改变既有行悬停文案。
-            let mut out = shown.clone();
             if let Some(m) = mean_ref {
                 let v0 = clean(r.value);
                 let delta = (v0 - m) / m * 100.0;
@@ -886,9 +934,13 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
                     out.push_str(&add);
                 }
             }
-            out
+        }
+        // v0.2.515：二级读数（较均值 / 占峰值）在中等宽度卡片下会让整条读数超宽而被 fit_text 截成半个百分比；
+        // 若带二级读数放不下而主读数本身放得下，则省略二级读数，优先保住完整主读数。
+        let valtxt = if pt::tw(p, &out, &vf) > (rect.width() - 16.0).max(20.0) && pt::tw(p, &base_txt, &vf) <= (rect.width() - 16.0).max(20.0) {
+            base_txt
         } else {
-            format!("{shown}  ·  占峰值 {pct:.0}%")
+            out
         };
         // 行尾副读数（Row::with_note）+ hint 合并为弱化说明行：hint 优先，note 以「·」分隔。
         let note = clean_inline(&r.note);
@@ -910,8 +962,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             .max(if has_info { pt::tw(p, &info, &hf) + 12.0 } else { 0.0 })
             .max(96.0);
         // v0.2.514：宽度下限 92 → 48，极窄矩形（80–96px）浮层也严格落在内容区内；常规宽度结果不变。
-        let w = w_raw.min((rect.width() - 4.0).max(48.0));
-        let h = if has_info { 52.0 } else { 38.0 };
+        // v0.2.515：下限 48 → 24，rect 宽 80–52 时 (rect.width - 4) 小于 48，浮层仍会越出右缘；下限 24 后严格 ≤ rect.width - 4。
+        let w = w_raw.min((rect.width() - 4.0).max(24.0));
+        // v0.2.515：极矮矩形（高 < 38px）放不下完整浮层时，按可用高度只保留「标签行」或「读数行」，避免卡片底硬裁。
+        let full_h: f32 = if has_info { 52.0 } else { 38.0 };
+        let h = full_h.min((rect.height() - 2.0).max(18.0));
         let bx = (end_x - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
         let mut by = row_r.min.y - h - 3.0;
         if by < rect.min.y - 8.0 {
@@ -921,20 +976,29 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
                 by = (rect.min.y + 1.0).max((rect.max.y - h - 1.0).min(by));
             }
         }
+        // v0.2.515：浮层纵向夹在 rect 内（宽卡下方分支允许越出 rect 底部 16px，与裁剪区垂直边界交叉会被截断）。
+        by = by.clamp(rect.min.y + 1.0, (rect.max.y - h - 1.0).max(rect.min.y + 1.0));
         let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, h));
         let br = glass_tip(p, br, col, r.color, 7);
-        let ltxt = super::ov::fit_text(p, &label, w - 12.0, &tf);
-        // 小色点 + 标签（与 vbar 顶部浮层同一语言）
-        p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
-        p.text(Pos2::new(br.min.x + 15.0, br.min.y + 11.0), Align2::LEFT_CENTER, &ltxt, tf, sub_c);
         let vtxt = super::ov::fit_text(p, &valtxt, (w - 12.0).max(12.0), &vf);
         let vc = if r.pct {
             if let Some(pc) = r.pct_tone { pt::mix(pc, col.ink, if col.dark { 0.22 } else { 0.32 }) } else { pt::mix(r.color, col.ink, if col.dark { 0.25 } else { 0.30 }) }
         } else {
             pt::mix(r.color, col.ink, if col.dark { 0.25 } else { 0.30 })
         };
-        p.text(Pos2::new(br.min.x + 6.0, br.min.y + 25.5), Align2::LEFT_CENTER, &vtxt, vf, vc);
-        if has_info {
+        // v0.2.515：按浮层实际高度逐行降级 —— 高度足够才画标签 / 读数 / 第三行，极矮浮层只保留居中的读数行。
+        let show_label = br.height() >= 30.0;
+        let show_info = has_info && br.height() >= 48.0;
+        if show_label {
+            let ltxt = super::ov::fit_text(p, &label, w - 12.0, &tf);
+            // 小色点 + 标签（与 vbar 顶部浮层同一语言）
+            p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
+            p.text(Pos2::new(br.min.x + 15.0, br.min.y + 11.0), Align2::LEFT_CENTER, &ltxt, tf, sub_c);
+            p.text(Pos2::new(br.min.x + 6.0, br.min.y + 25.5), Align2::LEFT_CENTER, &vtxt, vf, vc);
+        } else {
+            p.text(Pos2::new(br.min.x + 6.0, br.center().y), Align2::LEFT_CENTER, &vtxt, vf, vc);
+        }
+        if show_info {
             let hh = super::ov::fit_text(p, &info, w - 12.0, &hf);
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
         }
@@ -1283,8 +1347,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let sub_c = tip_sub_c(col);
         let hw = if has_hint { pt::tw(p, &hint, &hf).min(rect.width() - 16.0) + 12.0 } else { 0.0 };
         // v0.2.514：极窄矩形（60–92px）宽度钳制下限放宽到 48px，浮层不再越出内容区右缘；常规宽度不变。
-        let w = (pt::tw(p, &label, &tf) + 22.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min((rect.width() - 4.0).max(48.0));
-        let h = if has_hint { 52.0 } else { 38.0 };
+        // v0.2.515：下限 48 → 24 —— rect 宽 60–52 时 (rect.width - 4) 小于 48，旧式仍会把浮层撑出右缘约 4px。
+        let w = (pt::tw(p, &label, &tf) + 22.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min((rect.width() - 4.0).max(24.0));
+        // v0.2.515：极矮 rect 下浮层高度同样夹在可用高度内（最少 18px），配合下方逐行降级，不再被卡片底硬裁。
+        let full_h: f32 = if has_hint { 52.0 } else { 38.0 };
+        let h = full_h.min((rect.height() - 2.0).max(18.0));
         let cx = plot.min.x + slot * (hi as f32 + 0.5);
         let bx = (cx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
         // 浮层停在绘图区顶部内侧（ECharts axisPointer 风格），避免被卡片裁剪；
@@ -1293,13 +1360,23 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let by = (rect.min.y + 1.0).min((rect.max.y - h - 1.0).max(rect.min.y + 1.0));
         let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, h));
         let br = glass_tip(p, br, col, r.color, 7);
-        // 小色点 + 标签（v0.2.506：标签按剩余宽截断，不压住右侧尖角）
-        let lshow = super::ov::fit_text(p, &label, (w - 22.0).max(12.0), &tf);
-        p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
-        p.text(Pos2::new(br.min.x + 15.0, br.min.y + 11.0), Align2::LEFT_CENTER, &lshow, tf, sub_c);
+        let vc = pt::mix(r.color, col.ink, if dark { 0.30 } else { 0.40 });
+        // v0.2.515：按浮层实际高度逐行降级 —— 高度够才画标签 / 提示行，极矮浮层只居中保留主读数。
+        let show_label = br.height() >= 30.0;
+        let show_hint = has_hint && br.height() >= 48.0;
+        if show_label {
+            // 小色点 + 标签（v0.2.506：标签按剩余宽截断，不压住右侧尖角）
+            let lshow = super::ov::fit_text(p, &label, (w - 22.0).max(12.0), &tf);
+            p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
+            p.text(Pos2::new(br.min.x + 15.0, br.min.y + 11.0), Align2::LEFT_CENTER, &lshow, tf, sub_c);
+        }
         let vshow = super::ov::fit_text(p, &val, (w - 12.0).max(12.0), &vf);
-        p.text(Pos2::new(br.min.x + 6.0, br.min.y + 26.0), Align2::LEFT_CENTER, &vshow, vf, pt::mix(r.color, col.ink, if dark { 0.30 } else { 0.40 }));
-        if has_hint {
+        if show_label {
+            p.text(Pos2::new(br.min.x + 6.0, br.min.y + 26.0), Align2::LEFT_CENTER, &vshow, vf, vc);
+        } else {
+            p.text(Pos2::new(br.min.x + 6.0, br.center().y), Align2::LEFT_CENTER, &vshow, vf, vc);
+        }
+        if show_hint {
             let hh = super::ov::fit_text(p, &hint, w - 12.0, &hf);
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
         }
@@ -1969,11 +2046,15 @@ fn line_chart_impl(
             p.circle_filled(raw[i], 1.1, Color32::WHITE);
             let txt = crate::paint::fmt_compact(clean(pts[i]));
             let f = pt::mono_font(9.5);
-            let tw = pt::tw(p, &txt, &f) + 14.0;
-            let bx = (hx - tw * 0.5).clamp(plot.min.x, (plot.max.x - tw).max(plot.min.x));
+            // v0.2.515：极窄图（rect 宽 24–40px）下浮层宽同样受 rect 约束，读数按可用宽省略，不越出卡片右缘。
+            let tw_avail = (rect.width() - 4.0).max(24.0);
+            let tw = (pt::tw(p, &txt, &f) + 14.0).min(tw_avail);
+            let txt = super::ov::fit_text(p, &txt, (tw - 8.0).max(8.0), &f);
+            let bx = (hx - tw * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - tw - 2.0).max(rect.min.x + 2.0)).clamp(plot.min.x, (plot.max.x - tw).max(plot.min.x));
             // v0.2.508：浮层高度 20 + 上移 30；钳制在图表矩形内（极矮卡也不越出顶 / 底边）。
-            let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - 22.0).max(rect.min.y + 1.0));
-            let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, 20.0));
+            let bh = 20.0f32.min((rect.height() - 2.0).max(14.0));
+            let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - bh - 2.0).max(rect.min.y + 1.0));
+            let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, bh));
             let br = glass_tip(p, br, col, color, 6);
             p.text(br.center(), Align2::CENTER_CENTER, &txt, f, col.ink);
         }
@@ -2157,7 +2238,8 @@ fn line_chart2_impl(
             let t2 = format!("失败 {}", crate::paint::fmt_int(flv.round() as i64));
             let f = pt::mono_font(9.5);
             // v0.2.505：窄卡片（rect 宽 260–300px）下浮层宽度受 rect 约束，读数按可用宽 fit_text 截断，不再越出卡片左右边界。
-            let avail = (rect.width() - 4.0).max(60.0);
+            // v0.2.515：下限 60 → 24 —— rect 宽 24–64px 时旧下限会把浮层撑出卡片；与 bx 夹紧口径一致。
+            let avail = (rect.width() - 4.0).max(24.0);
             let want = if empty_bucket { 96.0 } else { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 26.0 };
             // v0.2.508：非空桶且 summary 提供有效活跃均值时，浮层第三行补「较活跃均值」高低对比，
             // 高度 38→52；宽度按第三行文案一并纳入并受 rect 约束，窄卡片 fit_text 截断。
@@ -2184,7 +2266,8 @@ fn line_chart2_impl(
             let sub_c = tip_sub_c(col);
             let cw = cmp_txt.as_ref().map(|t| pt::tw(p, t, &cf) + 12.0).unwrap_or(0.0);
             let w = want.max(cw).min(avail);
-            let text_w = (w - 16.0).max(20.0);
+            // v0.2.515：文本预算随浮层实际宽收紧（下限 8px），24–36px 极窄浮层下读数不会溢出到胶囊右侧。
+            let text_w = (w - 16.0).max(8.0);
             let bx = (hx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0)).clamp(plot.min.x, (plot.max.x - w).max(plot.min.x));
             let tip_h = if empty_bucket { 26.0 } else if cmp_txt.is_some() { 52.0 } else { 38.0 };
             let by = (okr[i].y.min(flr[i].y) - (tip_h + 8.0)).max(plot.min.y - 4.0).min((rect.max.y - tip_h - 2.0).max(plot.min.y - 4.0));
@@ -2309,16 +2392,22 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
         Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.36 } else { 0.24 }), col.border, if dark { 0.35 } else { 0.45 })),
     );
     pt::top_hl(p, c, 8, dark, 0.9);
-    let dc = Pos2::new(c.min.x + 13.0, c.center().y);
-    // v0.2.513：极暗深色主题下信标外晕按亮度档位补亮半档（上限 0.30），与玻璃胶囊底对比更稳；浅色不变。
-    p.circle_filled(dc, 4.8, pt::a(col.accent, if dark { (0.22 * dark_boost(col).min(1.30)).min(0.30) } else { 0.16 }));
-    p.circle_filled(dc, 2.4, col.accent);
-    p.circle_filled(Pos2::new(dc.x - 0.5, dc.y - 0.5), 0.7, pt::a(Color32::WHITE, 0.7));
+    // v0.2.515：极窄胶囊（cw < 52px，如容器宽 < 60px）下左侧 22px 信标留白会吃掉全部文字预算（裁剪窗宽退化为 0、
+    // 文字整段不可见）；此时隐藏信标、左留白收到 8px，文字仍有 ≥ 8px 预算居中显示。常规胶囊（cw ≥ 52）布局不变。
+    let show_beacon = cw >= 52.0;
+    let clip_left = c.min.x + if show_beacon { 22.0 } else { 8.0 };
+    if show_beacon {
+        let dc = Pos2::new(c.min.x + 13.0, c.center().y);
+        // v0.2.513：极暗深色主题下信标外晕按亮度档位补亮半档（上限 0.30），与玻璃胶囊底对比更稳；浅色不变。
+        p.circle_filled(dc, 4.8, pt::a(col.accent, if dark { (0.22 * dark_boost(col).min(1.30)).min(0.30) } else { 0.16 }));
+        p.circle_filled(dc, 2.4, col.accent);
+        p.circle_filled(Pos2::new(dc.x - 0.5, dc.y - 0.5), 0.7, pt::a(Color32::WHITE, 0.7));
+    }
     // v0.2.514：旧裁剪窗 c.shrink2(22, 0) 右侧只留 22px 而文字中心右偏 5px，末尾约 11px 被裁；
     // 改为左侧 22px（让开信标）+ 右侧 8px 的裁剪窗，文字在窗内居中，极窄卡按窗宽 fit_text 省略。
     let clip = Rect::from_min_max(
-        Pos2::new(c.min.x + 22.0, c.min.y),
-        Pos2::new((c.max.x - 8.0).max(c.min.x + 22.0), c.max.y),
+        Pos2::new(clip_left, c.min.y),
+        Pos2::new((c.max.x - 8.0).max(clip_left + 1.0), c.max.y),
     );
     let lp = p.with_clip_rect(clip);
     let ltxt = super::ov::fit_text(p, label, clip.width().max(8.0), &f);

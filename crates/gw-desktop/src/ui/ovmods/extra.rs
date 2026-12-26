@@ -98,7 +98,9 @@ pub(super) fn head(
             let hv = ui.ctx().animate_bool_with_time(resp.id.with("mhov"), resp.hovered(), 0.12);
             let hov = hv > 0.004;
             if !active && hov {
-                pt::boxed(p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * hv), Stroke::NONE);
+                // v0.2.515：未选中模式项按住时底再向 ink 轻压一档，点按瞬间有下沉反馈（仅按下期间生效，不新增 Id / 不常驻重绘）。
+                let down = if resp.is_pointer_button_down_on() { if dark { 0.055 } else { 0.035 } } else { 0.0 };
+                pt::boxed(p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * hv + down), Stroke::NONE);
             }
             let fg = if active { col.accent } else { pt::mix(col.muted, col.ink, hv) };
             let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
@@ -1086,6 +1088,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_x1 - bar_x0, 5.0));
         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.11 } else { 0.075 }));
         p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })));
+        // v0.2.515：轨道补细描边，与运维表健康度迷你条 / 输入框内描边同一玻璃语言，浅色下轨道边界更清晰。
+        p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, if dark { 0.58 } else { 0.50 })), StrokeKind::Inside);
         let frac = (ok_today / sites).clamp(0.0, 1.0) as f32;
         if frac > 0.0 {
             let fw = (track.width() * frac).max(3.0);

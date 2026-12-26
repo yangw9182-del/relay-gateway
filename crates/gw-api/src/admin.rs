@@ -719,7 +719,7 @@ fn calls_page_json(
     }
     let total = hit;
     let returned = rows.len();
-    let has_more = offset.saturating_add(returned) < total;
+    let has_more = page_has_more(offset, returned, u64::try_from(total).unwrap_or(u64::MAX));
     json!({
         "ok": true,
         "calls": rows,
@@ -783,14 +783,26 @@ fn attach_history_page_meta(body: &mut Value, limit: usize, offset: usize) {
         return;
     };
     let total = body.get("total").and_then(Value::as_u64).unwrap_or(0);
-    let returned = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-    let offset_u64 = u64::try_from(offset).unwrap_or(u64::MAX);
-    let has_more = offset_u64.saturating_add(returned) < total;
+    let returned = rows.len();
     if let Some(obj) = body.as_object_mut() {
-        obj.insert("offset".into(), json!(offset));
-        obj.insert("limit".into(), json!(limit));
-        obj.insert("has_more".into(), json!(has_more));
+        attach_page_meta(obj, limit, offset, returned, total);
     }
+}
+
+/// v0.2.515：统一的分页元信息判定（纯函数，/api/calls、/api/calls/history 以及
+/// 后续列表端点共用同一口径）：`offset + returned < total` 表示还有下一页，
+/// 全部走饱和加，极端 offset/returned 不溢出。
+fn page_has_more(offset: usize, returned: usize, total: u64) -> bool {
+    let off = u64::try_from(offset).unwrap_or(u64::MAX);
+    let ret = u64::try_from(returned).unwrap_or(u64::MAX);
+    off.saturating_add(ret) < total
+}
+
+/// v0.2.515：把生效的 `offset/limit/has_more` 加性写入已存在的 JSON 对象（旧字段不动）。
+fn attach_page_meta(obj: &mut serde_json::Map<String, Value>, limit: usize, offset: usize, returned: usize, total: u64) {
+    obj.insert("offset".into(), json!(offset));
+    obj.insert("limit".into(), json!(limit));
+    obj.insert("has_more".into(), json!(page_has_more(offset, returned, total)));
 }
 
 /// 时间戳参数兼容秒与毫秒：小于 1e12 视作秒级并换算成毫秒，否则原样返回。
@@ -1563,7 +1575,11 @@ pub async fn groups(
             })
         })
         .collect();
-    Json(json!({"total": total, "offset": offset, "limit": limit, "data": page})).into_response()
+    // v0.2.515：加性补 `has_more`（旧 total/offset/limit/data 不变）。
+    let returned = page.len();
+    let has_more = page_has_more(offset, returned, u64::try_from(total).unwrap_or(u64::MAX));
+    Json(json!({"total": total, "offset": offset, "limit": limit, "has_more": has_more, "data": page}))
+        .into_response()
 }
 
 
@@ -2059,17 +2075,23 @@ pub async fn checkin_sites(
             break;
         }
     }
+    let matched_len = matched.len();
     let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
     let dist = if want_dist {
         json!({ "done": d_done, "todo": d_todo, "skip": d_skip, "fail": d_fail })
     } else {
         Value::Null
     };
+    // v0.2.515：加性补 `has_more`（旧 total/offset/limit/returned/filter/dist/data 不变）。
+    // 注意 total 仍是配置里的全量站点数（旧语义），has_more 则按“本页之后是否还有命中”判断。
+    // 非首屏提前 break 时 matched 长度封顶在 offset+limit+1，仍足以准确判定。
+    let has_more = page_has_more(offset, page.len(), u64::try_from(matched_len).unwrap_or(0));
     Json(json!({
         "total": cfg.sites.len(),
         "offset": offset,
         "limit": limit,
         "returned": page.len(),
+        "has_more": has_more,
         "filter": filter,
         "dist": dist,
         "data": page,
@@ -3244,17 +3266,36 @@ pub async fn stats_matrix(
     Json(json!({"ok": true, "win": win_s, "rows": rows})).into_response()
 }
 
-/// `GET /api/stats/tokentrend?win=86400&pts=48` — 小时级 Token 用量趋势。
-pub async fn stats_tokentrend(
-    State(ctx): State<Ctx>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
+/// v0.2.515：`/api/stats/tokentrend?pts=` 的降采样点数上限（与 `history::MAX_TOK_HOURS`
+/// 对应窗口的最大小时桶数一致）。超出时钳到该上限，避免无意义的超大参数原样透传；
+/// 由于上限不小于任何真实 `series` 长度，钳制不会改变真实响应的降采样结果。
+const TOKENTREND_MAX_PTS: usize = crate::history::MAX_TOK_HOURS as usize + 1;
+
+/// v0.2.515：`/api/stats/tokentrend` 参数边界钳制（纯函数，便于单测）。
+///
+/// - `win`：秒级，缺省/非法 86400，钳到 `[3600, 90 * 86_400]`（与旧逻辑一致）；
+/// - `pts`：缺省/非法/负数/0 视为不降采样（保留旧「pts=0 不降采样」语义），
+///   正数钳到 `TOKENTREND_MAX_PTS`。
+fn tokentrend_params(q: &HashMap<String, String>) -> (u64, Option<usize>) {
     let win_s: u64 = q
         .get("win")
         .and_then(|v| v.parse().ok())
         .unwrap_or(86_400)
         .clamp(3600, 90 * 86_400);
-    let pts: Option<usize> = q.get("pts").and_then(|v| v.parse().ok());
+    let pts: Option<usize> = q
+        .get("pts")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|p| *p > 0)
+        .map(|p| p.min(TOKENTREND_MAX_PTS));
+    (win_s, pts)
+}
+
+/// `GET /api/stats/tokentrend?win=86400&pts=48` — 小时级 Token 用量趋势。
+pub async fn stats_tokentrend(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (win_s, pts) = tokentrend_params(&q);
     let s = ctx.hist.tokentrend(win_s, pts);
     Json(json!({
         "ok": true,
@@ -3394,6 +3435,8 @@ pub async fn accounts_list(
             })
         })
         .collect();
+    // v0.2.515：加性补 `has_more`（旧字段不变）。
+    let has_more = page_has_more(offset, page.len(), u64::try_from(total).unwrap_or(u64::MAX));
     Json(json!({
         "total": total,
         "summary": {
@@ -3404,6 +3447,7 @@ pub async fn accounts_list(
         },
         "offset": offset,
         "limit": limit,
+        "has_more": has_more,
         "data": page,
     }))
     .into_response()
@@ -7840,5 +7884,69 @@ mod tests {
         let unknown = rows.iter().find(|m| m["model"] == "unknown").expect("空模型归 unknown");
         assert_eq!(unknown["cost"], 0.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---------- v0.2.515：分页口径统一 + tokentrend 参数钳制 ----------
+
+    #[test]
+    fn page_has_more_shared_semantics_and_saturation() {
+        use super::{attach_page_meta, page_has_more};
+        use serde_json::json;
+        // 基本语义：offset + returned < total 才算还有下一页。
+        assert!(page_has_more(0, 2, 5));
+        assert!(!page_has_more(0, 5, 5), "恰好取完最后一页无下一页");
+        assert!(!page_has_more(5, 0, 5), "越界空页无下一页");
+        assert!(!page_has_more(0, 0, 0), "空样本无下一页");
+        assert!(page_has_more(2, 2, 5));
+        // 极端值走饱和加：不溢出、不 panic，offset 巨大时 no more。
+        assert!(!page_has_more(usize::MAX, 10, u64::MAX));
+        assert!(!page_has_more(usize::MAX - 1, 1, u64::MAX));
+        assert!(page_has_more(0, 1, u64::MAX));
+        // 统一写入器：写入生效 offset/limit/has_more，且不碰旧字段。
+        let mut body = json!({"total": 5, "offset": 0, "limit": 1, "data": [1], "extra": "keep"});
+        if let Some(obj) = body.as_object_mut() {
+            attach_page_meta(obj, 2, 1, 2, 5);
+        }
+        assert_eq!(body["offset"], 1);
+        assert_eq!(body["limit"], 2);
+        assert_eq!(body["has_more"], true);
+        assert_eq!(body["total"], 5);
+        assert_eq!(body["extra"], "keep");
+    }
+
+    #[test]
+    fn tokentrend_params_clamps_win_and_pts() {
+        use super::{tokentrend_params, TOKENTREND_MAX_PTS};
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        // 缺省：win=86400，pts=None（不降采样，保持旧默认）。
+        assert_eq!(tokentrend_params(&q), (86_400, None));
+        // win 非法/负数回退默认；可解析但过小（含 0）钳到 3600。
+        for bad in ["abc", "-1"] {
+            q.insert("win".to_string(), bad.to_string());
+            assert_eq!(tokentrend_params(&q).0, 86_400, "win={bad}");
+        }
+        for small in ["0", "10"] {
+            q.insert("win".to_string(), small.to_string());
+            assert_eq!(tokentrend_params(&q).0, 3600, "win={small}");
+        }
+        q.insert("win".to_string(), format!("{}", u64::MAX));
+        assert_eq!(tokentrend_params(&q).0, 90 * 86_400);
+        // pts：缺省/非法/负数/0 均视为不降采样（保留旧「0 不降采样」语义）。
+        for bad in ["abc", "-1", "0", ""] {
+            q.insert("pts".to_string(), bad.to_string());
+            assert_eq!(tokentrend_params(&q).1, None, "pts={bad}");
+        }
+        q.insert("pts".to_string(), "48".to_string());
+        assert_eq!(tokentrend_params(&q).1, Some(48));
+        q.insert("pts".to_string(), "1".to_string());
+        assert_eq!(tokentrend_params(&q).1, Some(1));
+        // 超大 pts 钳到 TOKENTREND_MAX_PTS，不原样透传。
+        q.insert("pts".to_string(), format!("{}", usize::MAX));
+        assert_eq!(tokentrend_params(&q).1, Some(TOKENTREND_MAX_PTS));
+        q.insert("pts".to_string(), "999999999999999999999".to_string());
+        assert_eq!(tokentrend_params(&q).1, None, "超 usize 解析失败按缺省");
+        // 上限至少覆盖真实 120 天窗口的最大小时桶数，钳制不改变实际降采样结果。
+        assert!(TOKENTREND_MAX_PTS >= crate::history::MAX_TOK_HOURS as usize + 1);
     }
 }

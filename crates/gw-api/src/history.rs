@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 const MAX_HIST_HOURS: u64 = 30 * 24;
-const MAX_TOK_HOURS: u64 = 120 * 24;
+pub(crate) const MAX_TOK_HOURS: u64 = 120 * 24;
 
 fn now_hour() -> u64 {
     SystemTime::now()
