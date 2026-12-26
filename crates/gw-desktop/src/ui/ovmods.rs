@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.526：图表第三十轮细节精修（复核 v0.2.525；Id::new 保持 22、request_repaint 保持 5，无新增常驻重绘）——
+//! - 复核 v0.2.525 未回退：ops 标签 fit_text（L2316-2317）、traffic 条形读数条入口 190（L1015）、kpi 三处预算（L645/672/684）均在原位；
+//! - traffic 环形旁注中布局（两行键值）末项判定补上值行高度：`ry + 10` → `ry + 17`（值行基线 ry + 12 加 5px 半字高不越过底边），
+//!   紧贴底边时末项值行不再被脚注分隔线 / 卡片底裁掉半行；常规高度下各项照常绘制；
+//! - traffic 折线底部脚注极窄卡（body 宽 < 最新点宽 + 50px）：旧式 `lmax.max(40)` 下限会让左文与右对齐「最新点」叠字 →
+//!   空间不足时省略右侧最新点、左侧文案独占整行；常规宽度仍双列显示。
 //! v0.2.525：图表第二十九轮细节精修（复核 v0.2.524；本文件不新建 egui Id、Id::new 处数保持 22 不变，request_repaint 处数保持 5 不变，无新增常驻重绘）——
 //! - 复核 v0.2.524：kpi 窄瓦片标题预算 `ib.min.x − 4 − (draw.min.x + 15)`（L637-638）、超大读数 `cw − 24` fit_text（L664）、
 //!   hint 预算 `(cw − 42).max(8)`（L676）类型 / 借用无误；traffic 明细表头与单元格裁剪守卫（`.max(min + 1.0)`）、成功率列裁剪（L1265 / L1328）、
@@ -1126,7 +1132,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let total_h = n_show as f32 * 26.0;
                     let mut ry = (cyc - total_h * 0.5 + 6.0).max(body.min.y + 6.0);
                     for (k, v, vc) in full_side.iter().take(n_show) {
-                        if ry + 10.0 > body.max.y - foot_h - 2.0 {
+                        // v0.2.526：末行判定改按「值行基线 ry + 12 加 5px 半字高不越过底边」（旧式只看键行 ry + 10，
+                        // 紧贴底边时末项的值行会被脚注分隔线 / 卡片底裁掉半行）；常规高度下所有项照常绘制。
+                        if ry + 17.0 > body.max.y - foot_h - 2.0 {
                             break;
                         }
                         p.text(Pos2::new(rx, ry), Align2::LEFT_CENTER, *k, f_k.clone(), sub_c);
@@ -1526,12 +1534,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 } else {
                     format!("成功率 {foot_rate:.1}% · 失败率 {} · 共 {} 次 · 活跃均值 {}/桶", ch::fmt_pct_auto(fail_pct), fmt_int(total as i64), fmt_compact(sum.peak_avg))
                 };
-                let lmax = (body.width() - 8.0 - rw - 10.0).max(40.0);
+                // v0.2.526：极窄卡（宽 < 最新点宽 + 50px）下旧式 `max(40.0)` 下限会让左侧脚注与右对齐「最新点」叠字；
+                // 空间不足时放弃右侧最新点，左侧文案独占整行（常规宽度照常双列显示）。
+                let show_last = !last_txt.is_empty() && body.width() - rw - 50.0 >= 0.0;
+                let lmax = (body.width() - 8.0 - if show_last { rw + 10.0 } else { 0.0 }).max(40.0);
                 let left_txt = fit_text(p, &full_left, lmax, &ff);
                 // v0.2.517：折线视图底部脚注在深色主题改用 tip_sub_c（按亮度向 ink 靠拢），极暗底 10.6pt 小字更清晰；浅色仍为 muted。
                 let foot_c = ch::tip_sub_c(col);
                 pt::tmono_l(p, &left_txt, body.min.x + 2.0, fy, 10.6, foot_c);
-                if !last_txt.is_empty() {
+                if show_last {
                     pt::tmono_r(p, &last_txt, body.max.x - 2.0, fy, 10.6, foot_c);
                 }
             }

@@ -67096,3 +67096,42 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 本机按用户要求（2026-12-27 00:53）不再执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `51993561895`，build 任务 success）完成；警告基线预期持平（gw-desktop 109 条：`Id::new` 弃用 102 条含 ovmods 既有 tooltip 弃用 3 条 + `vertical_align` 3 条 + 其余 4 条；gw-api 1 条 `ScopedGate`），以 CI 日志为准；本地未复测。
 - 截图 `screen175.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.525）：顶栏 Logo、接口胶囊 127.0.0.1:8790、搜索框「快速定位站点 / 模型…」、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏徽章「接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 1,594 / 代理出口池 3,902」，当前「运行概览」项高亮；底部遥测卡「Rust 引擎在线 v0.2.525 / 监听地址 127.0.0.1:8790 / 连续运行 4 分 25 秒」，左下「雅白云母 / 配置目录」按钮正常；控制总览卡（服务运行中 / 号池：全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常，状态胶囊半透明细边；模块标题栏「模块管理 14 块」、右上「全部模块 / 极简视图 / 成本视图 / 运维视图 / 动效」切换正常；核心指标五瓦片（1.2 万 /2.0 万，副文「启用 2.0 万站，存活率 57%」+ 绿色进度条；1.4 万；3,230，副文「支持多站点模糊别名路由」；3,902，副文「库存 24 万，国内 54 节点」；1,594 /2.8 万，副文「普通约 1789 亿 tok · 今日 +8.1 亿」）标题与超大数值完整不截断；请求吞吐趋势卡（折线视图）读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (03:11) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 · 最…」核心读数全部可见、省略号收敛在卡片右缘；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 02:45–03:13，绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注完整可见 + 发光端点，脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 03:14」；健康度与出口分布卡（小半径环形图）：环形图中心「69.2%」+「成功率」完整，内沿细刻度小半径自动收敛不越界，三层图例（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 无异常」，右上 pct_pill「成功 69.2%」；活跃代理地区 Top 5 五行完整：GB 1,405 / US 482 / 未知 439 / ID 248 / NL 122，右上「管理出口 →」；整体无回归。（注：截图前 _unmin519.py 检查 IsIconic=0，直接 shot.py 抓取成功，尺寸 1891×1010，抓完自动收回托盘。）
 - 本版内容（§4.628.2）：A 图表（`ui/ovcharts.rs` 171735 B + `ui/ovmods.rs` 155934 B）：ovcharts 文件头补 v0.2.525 变更记录；`hbar` 悬停浮层标签宽度预算与浮层宽度同源——新增 `w_cap = (rect.width() - 4.0).max(24.0)`，标签预算 `(w_cap.min(159.0) - 19.0).clamp(12.0, 140.0)`（L1004-1009），窄宽下标签不再伸出浮层；hbar 百分比轨道 25 / 50 / 75% 副刻度压暗 0.05→0.02（L949-950）；`vbar` Y 轴刻度文字按 `(plot.min.x - 6.0 - rect.min.x).max(8.0)` 做 `fit_text`（L1156-1163）；`line_frame` Y 轴刻度按 `(plot.min.x - 8.0 - rect.min.x).max(8.0)` 做 `fit_text`（L2036-2042）；复核 v0.2.524 donut `seg_visible`（L1677-1683）、dim_amt（L1803-1804）、双折线浮层（L2518-2599）均正常。ovmods 文件头补 v0.2.525 记录；traffic 条形视图读数条起始切入宽 220→190（L1013-1015，与柱状 / 折线视图一致）；运维瓦片标签按 `(br.width() - 26.0 - 8.0).clamp(12.0, 400.0)` 做 `fit_text`（L2311-2317），两列 200px 窄瓦片中「再次点击确认换绑」不再溢出；复核 kpi（L637-683）与 traffic detail（L1255-1366）正常。`Id::new` ovcharts 0 / ovmods 22，`request_repaint` 1 / 5（均为过渡期重绘）。B 子页面（`ui.rs` 627826 B + `ui/ovmods/extra.rs` 90493 B）：ui.rs 再补 7 处「按下期间保持高亮」，均在既有悬停 Id 子盐目标上追加 `|| is_pointer_button_down_on()`——供应商模型 chip（L1250-1251）、订阅模型 chip（L6071-6072）、顶部接口胶囊（L1830-1831）、KPI 瓦片（L3107-3108）、微型瓦片（L3193-3194）、路由行（L3810-3811）、kv chip（L4076-4077）；`Id::new` ui.rs 34、`request_repaint` 18 文本匹配均不变。extra.rs 复核后无改动（`lg_hd` alpha 修复 L246-272 完整、既有悬停目标 L100/168/832/976 已含按压态），未进入推送 spec。C 后端（`gw-api/src/admin.rs` 338765 B、`gw-runtime/src/checkin.rs` 136551 B）：admin 新增纯函数 `series_minutes_from(q)`（L88-118，trim 后解析、默认 30、钳 [5,180]）并由 `series()` 调用；新增 `query_bool(q, key)`（L96-105，trim + ASCII 大小写不敏感识别 1/true/yes）用于 stats 的 lite 与 market_list 的 refresh；新增 `matrix_win_secs_from(q)`（L3510-3530，trim 后解析 win，未知回落 86400）；`checkin_sites` 的 q / filter 统一 trim（L2222-2230，空白 filter 回落 all）；新增 3 个测试 `series_minutes_from_trims_and_clamps_like_legacy`、`query_bool_trims_and_is_ascii_case_insensitive`、`matrix_win_secs_from_trims_and_maps_unknown_to_1d`。gw-runtime checkin `epoch_text` 对非有限值返回空串（L185-190）；新增 `SkipAux::clamp_now_i64(now)`（L670-680，i64::try_from 失败回落 i64::MAX，L707/L791 替换直接强转）；新增 2 个测试 `epoch_text_rejects_non_finite_and_keeps_finite_format`、`skip_aux_clamp_now_i64_saturates_instead_of_negative_wrap`。C 子智能体报告预期测试增量 gw-api +3、gw-runtime +2，本地未复测。验证：本机按用户要求（2026-12-27 00:53 起）不再执行任何本地 cargo 编译 / 检查 / 测试，只做纯代码编辑，编译、测试、打包全部由云端 GitHub Actions CI（run `51993561895`，build 任务 success）完成；verify_0331 无 FAIL（CPU 可见 10.8（启动首采）/ 最小化 0.2 / 恢复 4.8，HWND 854350）；chk_391 health 0.2.525 sites 28889 / state_sites 27822 / ok_today 1576 / failing 0 / ran_today 2553 / degraded 0，日志 400 行 0 异常；安装 exe 25825792 B 03:07:48 sha256 前缀 3DA6FE556D8FB99F；安装前 pid 7624（子进程 8360,13432）→ 新 pid 5744。
+
+## 4.629 v0.2.526：图表第二十三轮精修 ＋ 子页面交互反馈第二十三轮 ＋ 后端加性健壮性补充
+
+### 4.629.1 背景
+
+- 第 30 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`、`app.rs`、`lib.rs`、`upstream.rs`）；
+  - 主会话：审查合并、发版回填。
+- 延续用户 2026-12-27 00:53 新规：**本机不做任何 cargo 编译 / 检查 / 测试**，编译、测试、打包全部交给云端 GitHub Actions CI。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.629.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（（173857 B，2792 行，约 L2-13、L1007-1016、L1080-1081、L1500-1515、L2704-2736）：文件头补 v0.2.526 变更记录；`hbar` 悬停浮层的 `w` 复用 L1007 的 `w_cap`（L1080-1081，去掉重复的 `(rect.width()-4).max(24)`）；`vbar` 悬停浮层新增 `w_cap = (rect.width() - 4.0).max(24.0)`，标签预算与浮层宽度同源 `(w_cap - 19.0).clamp(12.0, 130.0)`（L1502-1503），L1515 的 `w` 复用 `w_cap`（窄卡浮层与文字同步收敛，不伸出卡片）；空态胶囊宽改为 `(tw + 32.0).min(rect.width() - 8.0).max(12.0)`（L2706，极窄容器不再被固定下限 24 撑出界），无信标时 `cw < 28` 左右留白 8 → 3（L2729-2730，避免裁剪窗退化致文字不可见）；复核 v0.2.525 的 hbar 标签预算 L1015-1016、vbar/line Y 轴 fit_text 与 donut 均正常。`Id::new` 0 处，`request_repaint` 1 处（门控）。）
+  - `ovmods.rs`（（157480 B，2378 行，约 L2-10、L1135-1137、L1537-1547）：文件头补 v0.2.526 变更记录；traffic 环形图中布局两行旁注的末项判定由 `ry + 10` 改为 `ry + 17`（L1135-1137，`ry + 12` 的值行不再被底边裁半行）；traffic 折线视图底部脚注新增 `show_last`（L1539-1547），极窄卡 `body.width() - rw - 50.0 < 0` 时省略右对齐的「最新点」，左文预算同步放宽为 `body.width() - 8.0`，不再与「最新点」叠字（常规宽度仍双列显示）；复核 kpi 与 traffic 明细正常。`Id::new` 计数不变（21 处调用 + 2 处 Id::unique，与改动前一致），`request_repaint` 5 处（4 调用 + 1 注释，均为门控）。）
+
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（（630138 B，10892 行，约 L4625-4709、L4691-4709、L9283-9436）：设置页主题卡悬停缓动：沿用既有响应的 `resp.id.with("thhv")` 120ms 渐入渐出（目标 `(hovered || pressed) && !selected`，选中态不叠 hover 光，L9283-9436）；`text_area` 聚焦 / 失焦缓动：沿用 `resp.id.with("tafoc")` 120ms 平滑聚焦光晕、描边、内环与底缘受光线（L4625-4709），并让悬停量 `tahov` 乘以 `(1 - foc)`（L4691-4709，聚焦时不再叠悬停阴影影响聚焦态读感）；无新 `Id::new`、无新增 `request_repaint` 调用，tooltip 与布局尺寸不变。`Id::new` 34 处，`request_repaint` 18 处不变。）
+  - `ui/ovmods/extra.rs`（（92592 B，1457 行，约 L553-567、L582-592、L1127-1166）：`mode_chart` 明细底部汇总行窄宽防碰撞（L553-567，空间不足时收敛间距不再左右叠字）；`foot_rule` 深色分隔线 alpha 由 0.60 提亮到 0.76（浅色 0.65 不变，L582-592，深色卡片脚注分隔更清晰）；签到脚注三个徽章新增悬停 / 按下缓动：沿用既有 `id` 子盐 `ckbhov` 120ms 悬停、`ckbprs` 80ms 按压（L1127-1166，不新增 `Id::new`）；`Id::new` 15 处，`request_repaint` 1 处不变。）
+
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/switcher.rs`（22976 B，521 行，约 L225-244、L468-490）：`parse_ccswitch_uri` 先剥离 `#fragment` 再提取 `payload=`，对 payload 做 `trim()` 并去掉尾部 `=` 填充（`trim_end_matches('=')`）；空白 payload / 仅 `=` 仍按原逻辑报错，正常 payload 字节级不变；新增测试 `ccswitch_parse_handles_payload_whitespace_padding_and_fragment`。
+  - `gw-runtime/src/cli_bridge.rs`（13720 B，395 行，约 L77-88、L131-143、L357-393）：`run_prompt_blocking` 改用归一化后的工作目录与网关地址；新增私有 `normalize_cli_workdir(Option<&str>) -> &str`（trim，空串回落 `.`）与 `normalize_cli_gateway_url(&str) -> &str`（trim 并去掉尾部 `/`）；新增 2 个测试 `cli_bridge_normalizes_workdir_whitespace_and_empty_fallback`、`cli_bridge_normalizes_gateway_url_whitespace_and_trailing_slash`。
+  - 正常输入路径结果不变；C 子智能体报告预期新增 3 个单测（gw-api +1、gw-runtime +2），以云端 CI 日志为准。
+  - 正常有限输入路径结果不变；新增测试以云端 CI 日志为准。
+
+- 未改动任何既有 `egui::Id`、tooltip 文案、19 套主题；未在本地执行 release 构建。
+
+### 4.629.3 编译与测试
+
+- 本地编译已按用户要求关闭（「编译只能云端编译」），主会话不再执行 `cargo check` / `cargo test` / `cargo build`；编译、测试与警告统计统一由云端 GitHub Actions 完成。基线：`gw-desktop` 109 条既有警告、`gw-api` 1 条既有 `ScopedGate` 警告，本轮改动未新增 `Id::new` 或常驻重绘。
+- 本地未执行 cargo（用户要求仅云端编译）；测试结果以云端 CI 日志为准。按 v0.2.525 记录预期基线 gw-api 208 / gw-runtime 302（v0.2.521 最后本地实测 192/293，其后各轮未本地复测），本轮 C 新增 3 个单测（gw-api +1：switcher parse_ccswitch_uri 片段与空白填充；gw-runtime +2：cli_bridge normalize_cli_workdir / normalize_cli_gateway_url），预期 gw-api 209 / gw-runtime 304，本地未复测。
+
+### 4.629.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）

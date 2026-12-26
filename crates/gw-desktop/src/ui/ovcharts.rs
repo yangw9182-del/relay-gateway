@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.526：图表第三十轮细节精修（复核 v0.2.525；Id::new 仍 0 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.525 未回退：hbar w_cap/标签预算（L1007-1009）、刻度压暗（L949-950）、vbar / line_frame Y 轴刻度 fit_text、
+//!   v0.2.524 donut seg_visible / dim_amt 注释 / 双折线浮层均在原位，无重复改动；
+//! - hbar 浮层末尾 `w` 直接复用 L1007 的 `w_cap`（旧式在 L1072 重写同一 `(rect.width − 4).max(24)` 表达式，两处易漂移），结果不变；
+//! - vbar 悬停浮层标签预算与浮层宽同源（对齐 hbar v0.2.525）：新增 `w_cap = (rect.width − 4).max(24)`，标签按 `w_cap − 19`（色点 15 + 右留 4）
+//!   预截断且 `w` 复用 w_cap；常规宽度（rect ≥ 153px）仍为 130px，窄卡不再先按 130 排完再被 lbudget 截；
+//! - empty_state 极窄容器（rect 宽 < 32px）：胶囊宽 `max(24)` 会撑出 rect → 夹在 `rect.width − 8`（下限 12）；且 cw < 28 时左右留白 8 → 3，
+//!   旧式 clip_left 越过裁剪右界、文字预算退化到 1px 整段不可见。
 //! v0.2.525：图表第二十九轮细节精修（复核 v0.2.524；本文件不新建 egui Id、Id::new 处数保持 0 不变，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.524：donut `seg_visible`（L1677-1683）f64 份额比较 + `to > from` 1e-3° 容差 + `total > 0.0 &&` 短路在前，类型一致（v: f64 / total: f64），正确；
 //!   `dim_amt` 注释（L1803-1804）与代码 `ca = 1.0 - dim_amt * any_hw * (1.0 - hw)` 一致；双折线 `line_chart2_impl` 悬停（L2518-2599）
@@ -1069,7 +1077,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             .max(96.0);
         // v0.2.514：宽度下限 92 → 48，极窄矩形（80–96px）浮层也严格落在内容区内；常规宽度结果不变。
         // v0.2.515：下限 48 → 24，rect 宽 80–52 时 (rect.width - 4) 小于 48，浮层仍会越出右缘；下限 24 后严格 ≤ rect.width - 4。
-        let w = w_raw.min((rect.width() - 4.0).max(24.0));
+        // v0.2.526：与 L1007 的 w_cap 同源，避免同一浮层宽度上限在两处各写一份表达式后漂移。
+        let w = w_raw.min(w_cap);
         // v0.2.515：极矮矩形（高 < 38px）放不下完整浮层时，按可用高度只保留「标签行」或「读数行」，避免卡片底硬裁。
         let full_h: f32 = if has_info { 52.0 } else { 38.0 };
         let h = full_h.min((rect.height() - 2.0).max(18.0));
@@ -1488,7 +1497,10 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     // 悬停浮层：顶部居中显示标签 + 值（v0.2.504：可选补充说明 hint 作为第三行）
     if let Some(hi) = hovered {
         let r = &rows[hi];
-        let label = super::ov::fit_text(p, &r.label, 130.0, &pt::ui_font(10.5));
+        // v0.2.526：标签预算与 hbar v0.2.525 同口径 —— 按浮层实际宽上限 w_cap（rect.width − 4，下限 24）的标签区
+        // w_cap − 19（色点 15 + 右留 4）预截断，常规宽度（rect ≥ 153px）仍为 130px 与原版一致，窄卡不再先按 130 排完再被 lbudget 截。
+        let w_cap = (rect.width() - 4.0).max(24.0);
+        let label = super::ov::fit_text(p, &r.label, (w_cap - 19.0).clamp(12.0, 130.0), &pt::ui_font(10.5));
         let val = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         let tf = pt::ui_font(10.5);
         let vf = pt::bold_font(11.0);
@@ -1500,7 +1512,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         // v0.2.514：极窄矩形（60–92px）宽度钳制下限放宽到 48px，浮层不再越出内容区右缘；常规宽度不变。
         // v0.2.515：下限 48 → 24 —— rect 宽 60–52 时 (rect.width - 4) 小于 48，旧式仍会把浮层撑出右缘约 4px。
         // v0.2.516：入口保证 rect.width ≥ 60，w_cap 恒 ≥ 56，浮层严格落在 rect 内左右各留 2px。
-        let w = (pt::tw(p, &label, &tf) + 22.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min((rect.width() - 4.0).max(24.0));
+        let w = (pt::tw(p, &label, &tf) + 22.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min(w_cap);
         // v0.2.515：极矮 rect 下浮层高度同样夹在可用高度内（最少 18px），配合下方逐行降级，不再被卡片底硬裁。
         // v0.2.516：极矮 rect 下 (rect.height - 2).max(18.0) 可能比 rect.height 大，浮层贴回顶边后仍越出底边 1–2px；
         // 高度上限改为 (rect.height - 2).min(rect.height) 且不低于 10px（rect.height ≥ 40 时与旧式完全一致）。
@@ -2689,7 +2701,9 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let cy = rect.center().y;
     empty_backdrop(p, rect, col, cy);
     let f = pt::ui_font(11.5);
-    let cw = (pt::tw(p, label, &f) + 32.0).min(rect.width() - 8.0).max(24.0);
+    // v0.2.526：极窄容器（rect.width < 32px）下旧 `.max(24.0)` 会把胶囊撑到比 rect 还宽（左右各越 1–4px）；
+    // 宽度改为夹在 rect.width − 8 内（下限 12px，rect 宽 ≥ 20px 时严格落在 rect 内）。
+    let cw = (pt::tw(p, label, &f) + 32.0).min(rect.width() - 8.0).max(12.0);
     let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 28.0));
     pt::glow(p, c, 8, col.accent, if dark { 0.20 } else { 0.12 }, 10);
     pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.10 }));
@@ -2712,7 +2726,9 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     // v0.2.515：极窄胶囊（cw < 52px，如容器宽 < 60px）下左侧 22px 信标留白会吃掉全部文字预算（裁剪窗宽退化为 0、
     // 文字整段不可见）；此时隐藏信标、左留白收到 8px，文字仍有 ≥ 8px 预算居中显示。常规胶囊（cw ≥ 52）布局不变。
     let show_beacon = cw >= 52.0;
-    let clip_left = c.min.x + if show_beacon { 22.0 } else { 8.0 };
+    // v0.2.526：极窄胶囊（cw < 28px）左右留白 8 → 3，旧式 clip_left > clip 右界使文字预算退化为 1px、整段不可见。
+    let side_pad = if show_beacon { 22.0 } else if cw >= 28.0 { 8.0 } else { 3.0 };
+    let clip_left = c.min.x + side_pad;
     if show_beacon {
         let dc = Pos2::new(c.min.x + 13.0, c.center().y);
         // v0.2.513：极暗深色主题下信标外晕按亮度档位补亮半档（上限 0.30），与玻璃胶囊底对比更稳；浅色不变。
@@ -2724,7 +2740,7 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     // 改为左侧 22px（让开信标）+ 右侧 8px 的裁剪窗，文字在窗内居中，极窄卡按窗宽 fit_text 省略。
     let clip = Rect::from_min_max(
         Pos2::new(clip_left, c.min.y),
-        Pos2::new((c.max.x - 8.0).max(clip_left + 1.0), c.max.y),
+        Pos2::new((c.max.x - if show_beacon { 8.0 } else { side_pad }).max(clip_left + 1.0), c.max.y),
     );
     let lp = p.with_clip_rect(clip);
     let ltxt = super::ov::fit_text(p, label, clip.width().max(8.0), &f);

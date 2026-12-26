@@ -553,9 +553,18 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let cnt_txt = format!("已显示 {} / {} 项", drawn_n, nrows);
                 // v0.2.509：明细底部汇总条深色主题向 ink 混一档、右侧提示略提不透明度，暗底小字更清楚。
                 let ft_c = if dark { pt::mix(col.muted, col.ink, 0.26) } else { pt::a(col.muted, 0.90) };
-                p.text(Pos2::new(body.min.x + 12.0, fy + 8.0), Align2::LEFT_CENTER, cnt_txt, pt::ui_font(10.0), ft_c);
-                let rest_txt = format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n);
-                p.text(Pos2::new(body.max.x - 10.0, fy + 8.0), Align2::RIGHT_CENTER, rest_txt, pt::ui_font(10.0), if dark { pt::mix(col.muted, col.ink, 0.16) } else { pt::a(col.muted, 0.84) });
+                let ft_f = pt::ui_font(10.0);
+                p.text(Pos2::new(body.min.x + 12.0, fy + 8.0), Align2::LEFT_CENTER, cnt_txt.as_str(), ft_f.clone(), ft_c);
+                // v0.2.526：窄卡防碰撞 —— 先量左侧计数宽度，仅当左右两段间仍留 ≥ 8px 间隙时完整绘制右侧提示，
+                // 否则用 fit_text 截断（再放不下就省略），常规宽度文案保持原样。
+                let cnt_r = body.min.x + 12.0 + pt::tw(p, &cnt_txt, &ft_f);
+                let rest_max = body.max.x - 10.0 - cnt_r - 8.0;
+                if rest_max > 24.0 {
+                    let rest_txt = fit_text(p, &format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n), rest_max, &ft_f);
+                    if !rest_txt.is_empty() {
+                        p.text(Pos2::new(body.max.x - 10.0, fy + 8.0), Align2::RIGHT_CENTER, &rest_txt, ft_f.clone(), if dark { pt::mix(col.muted, col.ink, 0.16) } else { pt::a(col.muted, 0.84) });
+                    }
+                }
             }
         }
         _ => {
@@ -576,8 +585,10 @@ fn foot_rule(p: &Painter, col: &Colors, r: Rect) {
         let x0 = r.min.x + 2.0;
         let x1 = r.max.x - 2.0;
         let xm = (x0 + x1) * 0.5;
-        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(col.border, 0.0), pt::a(col.border, if col.dark { 0.60 } else { 0.65 }));
-        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(col.border, if col.dark { 0.60 } else { 0.65 }), pt::a(col.border, 0.0));
+        // v0.2.526：深色中段由 0.60 提到 0.76（暗底与卡片面近乎融平），浅色维持 0.65 不变。
+        let mid_a = if col.dark { 0.76 } else { 0.65 };
+        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(col.border, 0.0), pt::a(col.border, mid_a));
+        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(col.border, mid_a), pt::a(col.border, 0.0));
     }
 }
 
@@ -1113,15 +1124,35 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // 状态脚注
     let mut nx = r.min.x + 2.0;
     let fy = r.max.y - 8.0;
+    // v0.2.526：脚注三枚徽章补 120ms 悬停 / 按压缓动反馈（沿用各徽章既有响应 Id 子盐 ckbhov / ckbprs，不新增 Id）——
+    // 柔光提亮、语义色描边加强、顶部高光微抬，tooltip 文案与原 Id 保持不变；仅过渡期重绘。
+    let ckb_fx = |ui: &mut Ui, p: &Painter, br: Rect, tone: Tone, id: egui::Id| {
+        let resp = ui.interact(br, id, Sense::hover());
+        let held = ui.rect_contains_pointer(br) && ui.input(|i| i.pointer.primary_down());
+        let hv = ui.ctx().animate_bool_with_time(resp.id.with("ckbhov"), held || ui.rect_contains_pointer(br), 0.12);
+        let prs = ui.ctx().animate_bool_with_time(resp.id.with("ckbprs"), held, 0.08);
+        if hv > 0.004 {
+            let k = hv * (1.0 - 0.35 * prs);
+            let fg = if dark { tone.c500() } else { tone.c600() };
+            // 柔光外扩 1px：只加外圈光晕、不盖住徽章内文字；描边 / 顶部高光叠在徽章边框上，按压微收 0.6px。
+            let rr = br.expand(1.0 - 1.6 * prs);
+            pt::glow(p, rr, 7, fg, 0.16 * k, 6);
+            p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, pt::a(fg, 0.32 + 0.42 * k)), StrokeKind::Inside);
+            pt::top_hl(p, br, 7, false, 0.40 + 0.35 * k);
+        }
+        resp
+    };
     if running {
         // v0.2.508：深色主题脚注徽章改用 500 档语义色（600 档在暗底偏暗），浅色仍用 600 档保持可读。
         let bw = ch::badge(p, nx, fy, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), if dark { 0.16 } else { 0.14 }));
-        ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(bw, 18.0)), egui::Id::new(("ovm", key, "ckb", 0)), Sense::hover()).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
+        let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
+        ckb_fx(ui, p, br, Tone::Blue, egui::Id::new(("ovm", key, "ckb", 0))).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
         nx += bw + 6.0;
     }
     if degraded > 0.0 {
         let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), if dark { 0.16 } else { 0.14 }));
-        ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 1)), Sense::hover()).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
+        let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
+        ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
         nx += w + 6.0;
     }
     // v0.2.520：普通 Token 徽章补右缘宽度预检（与 ch::badge 同字体同公式），窄卡下不再越过卡片右缘盖住右侧进度计数。
@@ -1129,7 +1160,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let tok_need = pt::tw(p, &tok_txt, &pt::bold_font(10.5)) + 16.0;
     if normal_tokens > 0.0 && nx + 120.0 < r.max.x && nx + tok_need + 4.0 <= r.max.x {
         let w = ch::badge(p, nx, fy, &tok_txt, if dark { Tone::Violet.c500() } else { Tone::Violet.c600() }, pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
-        ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 2)), Sense::hover()).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
+        let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
+        ckb_fx(ui, p, br, Tone::Violet, egui::Id::new(("ovm", key, "ckb", 2))).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
         nx += w + 6.0;
     }
     // v0.2.501：脚注右侧追加「今日进度」迷你进度条（不交互、不新增 Id）—— 轨道 / 渐变填充 / 发光端头 / 右对齐计数。

@@ -4622,9 +4622,11 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
     // v0.2.5xx：聚焦时在 Frame 背后叠一层强调色柔光，与单行输入框 / 搜索框统一。
     let glow_slot = ui.painter().add(egui::Shape::Noop);
     // v0.2.442：多行文本域加外投影，与单行输入框层次统一。
+    // v0.2.526：Frame 常态描边改由下方统一绘制（先画常态描边，再按缓动叠加聚焦 / 悬停描边），
+    // 保持与旧版聚焦「常态底边 + 强调色描边」一致的终态外观，同时让聚焦淡入 / 淡出全程连续。
     let out = egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) }))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(9))
         .shadow(egui::Shadow {
             offset: [0, 1],
@@ -4653,45 +4655,57 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         fr.min.y + 1.0,
         Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
     );
-    if resp.has_focus() {
+    // v0.2.526：聚焦 / 失焦光晕、描边、双层外环与底缘受光线改 120ms 缓动（沿用内部 TextEdit 响应 Id 子盐 tafoc，
+    // 不新增 Id、不常驻重绘）；失焦时平滑淡出，原先聚焦瞬切消失的硬跳不再出现。
+    let foc = ui.ctx().animate_bool_with_time(resp.id.with("tafoc"), resp.has_focus(), 0.12);
+    // 常态描边（保持原 Frame 口径：深色不透明混 ink 0.14，浅色 border@0.90）始终垫底，
+    // 聚焦 / 悬停强调描边在其上按缓动叠加，终态与旧版聚焦外观一致。
+    {
+        let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
+        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, rest_bd), StrokeKind::Inside);
+    }
+    if foc > 0.004 {
+        // 光晕强度随 foc 淡入，模糊半径同时从 3 → 11 展开，避免失焦瞬间外扩阴影硬缩。
         let gl = egui::Shadow {
             offset: [0, 1],
-            blur: 11,
+            blur: (3.0 + 8.0 * foc).round() as u8,
             spread: 0,
-            color: pt::a(col.accent, if dark { 0.28 } else { 0.16 }),
+            color: pt::a(col.accent, (if dark { 0.28 } else { 0.16 }) * foc),
         };
         ui.painter().set(glow_slot, egui::Shape::Rect(gl.as_shape(fr, 9)));
-        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.78)), StrokeKind::Inside);
-        ui.painter().rect_stroke(fr.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
-        ui.painter().rect_stroke(fr.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
+        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.78 * foc)), StrokeKind::Inside);
+        if foc > 0.02 {
+            ui.painter().rect_stroke(fr.expand(1.5 * foc), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, (if dark { 0.20 } else { 0.13 }) * foc)), StrokeKind::Inside);
+            ui.painter().rect_stroke(fr.expand(3.0 * foc), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.09 } else { 0.06 }) * foc)), StrokeKind::Inside);
+        }
         // v0.2.510：多行文本域聚焦时底缘补渐隐强调受光线，与单行输入框 / 搜索框聚焦语言一致。
         if fr.width() > 36.0 {
             let x0 = fr.min.x + 12.0;
             let x1 = fr.max.x - 12.0;
             let xm = (x0 + x1) * 0.5;
-            let ga = if dark { 0.46 } else { 0.34 };
+            let ga = (if dark { 0.46 } else { 0.34 }) * foc;
             pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
             pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
         }
-    } else {
-        // v0.2.512：多行文本域补 120ms 缓动悬停反馈（强调色细描边 + 底缘渐隐受光线），与单行输入框 / 搜索框一致；
-        // 沿用内部 TextEdit 既有 Id 子盐，不新增 Id；仅在悬停过渡期重绘。
-        // v0.2.513：按住（聚焦前的主键点按）也计入悬停缓动目标，按下即有描边反馈、不闪回常态。
-        let hov = ui.rect_contains_pointer(fr) || resp.is_pointer_button_down_on();
-        let hv = ui.ctx().animate_bool_with_time(resp.id.with("tahov"), hov, 0.12);
-        if hv > 0.004 {
-            // v0.2.517：同搜索框 / 单行输入框，悬停描边先混色再赋 alpha，修正 pt::mix 丢透明度（浅色悬停不再瞬跳实色）。
-            let bd_a = if dark { 0.86 } else { 0.90 };
-            let bd_c = pt::a(pt::mix(col.border, col.accent, 0.42 * hv), bd_a + 0.10 * hv);
-            ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, bd_c), StrokeKind::Inside);
-            if fr.width() > 36.0 {
-                let x0 = fr.min.x + 10.0;
-                let x1 = fr.max.x - 10.0;
-                let xm = (x0 + x1) * 0.5;
-                let ga = (if dark { 0.30 } else { 0.22 }) * hv;
-                pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
-                pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
-            }
+    }
+    // v0.2.512：多行文本域补 120ms 缓动悬停反馈（强调色细描边 + 底缘渐隐受光线），与单行输入框 / 搜索框一致；
+    // 沿用内部 TextEdit 既有 Id 子盐，不新增 Id；仅在悬停过渡期重绘。
+    // v0.2.513：按住（聚焦前的主键点按）也计入悬停缓动目标，按下即有描边反馈、不闪回常态。
+    // v0.2.526：聚焦期间把悬停反馈按 (1 - foc) 淡出，聚焦成功时不再与聚焦描边叠加成双重强调边。
+    let hov = ui.rect_contains_pointer(fr) || resp.is_pointer_button_down_on();
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("tahov"), hov, 0.12) * (1.0 - foc);
+    if hv > 0.004 {
+        // v0.2.517：同搜索框 / 单行输入框，悬停描边先混色再赋 alpha，修正 pt::mix 丢透明度（浅色悬停不再瞬跳实色）。
+        let bd_a = if dark { 0.86 } else { 0.90 };
+        let bd_c = pt::a(pt::mix(col.border, col.accent, 0.42 * hv), bd_a + 0.10 * hv);
+        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, bd_c), StrokeKind::Inside);
+        if fr.width() > 36.0 {
+            let x0 = fr.min.x + 10.0;
+            let x1 = fr.max.x - 10.0;
+            let xm = (x0 + x1) * 0.5;
+            let ga = (if dark { 0.30 } else { 0.22 }) * hv;
+            pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
+            pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
         }
     }
     resp
@@ -9269,21 +9283,27 @@ impl NativeApp {
                         let selected = self.theme_idx == i;
                         {
                             let p = ui.painter();
-                            let hot = resp.hovered() || selected;
+                            // v0.2.526：主题卡片悬停反馈改 120ms 缓动（沿用响应 Id 子盐 thhv，不新增 Id）——
+                            // 投影浮起 / 描边混色 / 表面淡染 / 外环 / 角标 / 状态文案同步过渡；选中态仍直接优先。
+                            let hv = ui.ctx().animate_bool_with_time(resp.id.with("thhv"), (resp.hovered() || resp.is_pointer_button_down_on()) && !selected, 0.12);
+                            let hot = selected || hv > 0.004;
                             let dark_t = cc.dark;
                             // v0.2.446：三态投影 —— 常态微投影、悬停浮起投影、选中强调色光晕投影。
                             if selected {
                                 pt::shadow(p, rect, 12, [0, 5], 16, pt::a(cc.accent, if dark_t { 0.30 } else { 0.24 }));
                                 pt::shadow(p, rect, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 60 } else { 20 }));
-                            } else if resp.hovered() {
-                                pt::shadow(p, rect, 12, [0, 3], 10, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 64 } else { 24 }));
+                            } else if hv > 0.004 {
+                                let sy = (1.0 + 2.0 * hv).round() as i8;
+                                let sb = (4.0 + 6.0 * hv).round() as u8;
+                                let sa = ((if dark_t { 40.0 } else { 12.0 }) + (if dark_t { 24.0 } else { 12.0 }) * hv).round() as u8;
+                                pt::shadow(p, rect, 12, [0, sy], sb, Color32::from_rgba_unmultiplied(15, 23, 42, sa));
                             } else {
                                 pt::shadow(p, rect, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 40 } else { 12 }));
                             }
                             let border = if selected {
                                 cc.accent
-                            } else if resp.hovered() {
-                                pt::mix(cc.border, cc.accent, 0.58)
+                            } else if hv > 0.004 {
+                                pt::a(pt::mix(cc.border, cc.accent, 0.58 * hv), 0.94 + 0.06 * hv)
                             } else {
                                 pt::a(cc.border, 0.94)
                             };
@@ -9291,8 +9311,8 @@ impl NativeApp {
                             // 选中态：表面向强调色轻染 + 内侧高光，形成「抬起」的实体感。
                             if selected {
                                 p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, if dark_t { 0.07 } else { 0.04 }));
-                            } else if resp.hovered() {
-                                p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, if dark_t { 0.04 } else { 0.025 }));
+                            } else if hv > 0.004 {
+                                p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, (if dark_t { 0.04 } else { 0.025 }) * hv));
                             }
                             // 顶部高光发丝线。
                             p.hline(
@@ -9320,11 +9340,11 @@ impl NativeApp {
                                     Stroke::new(1.5, pt::a(cc.accent, if dark_t { 0.30 } else { 0.22 })),
                                     egui::StrokeKind::Outside,
                                 );
-                            } else if resp.hovered() {
+                            } else if hv > 0.004 {
                                 p.rect_stroke(
                                     rect.expand(1.5),
                                     CornerRadius::same(13),
-                                    Stroke::new(1.0, pt::a(cc.accent, if dark_t { 0.24 } else { 0.18 })),
+                                    Stroke::new(1.0, pt::a(cc.accent, (if dark_t { 0.24 } else { 0.18 }) * hv)),
                                     egui::StrokeKind::Outside,
                                 );
                             }
@@ -9389,15 +9409,19 @@ impl NativeApp {
                                 CornerRadius::same(2),
                                 cc.accent,
                             );
-                            // 文本：主题名 + 状态行
+                            // 文本：主题名 + 状态行（v0.2.526：非选中态四色点与「点击切换」按 hv 交叉淡化）
                             pt::tl(p, t.label, rect.min.x + 56.0, rect.min.y + 22.0, 13.0, true, cc.ink);
                             if selected {
                                 pt::tl(p, "当前主题", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, cc.accent);
-                            } else if resp.hovered() {
-                                pt::tl(p, "点击切换", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, cc.muted);
                             } else {
-                                for (j, c) in [cc.accent, cc.ok(), cc.warn(), cc.bad()].iter().enumerate() {
-                                    p.circle_filled(Pos2::new(rect.min.x + 60.0 + j as f32 * 11.0, rect.min.y + 42.0), 3.0, *c);
+                                let dots_a = (1.0 - hv).clamp(0.0, 1.0);
+                                if dots_a > 0.004 {
+                                    for (j, c) in [cc.accent, cc.ok(), cc.warn(), cc.bad()].iter().enumerate() {
+                                        p.circle_filled(Pos2::new(rect.min.x + 60.0 + j as f32 * 11.0, rect.min.y + 42.0), 3.0, pt::a(*c, dots_a));
+                                    }
+                                }
+                                if hv > 0.004 {
+                                    pt::tl(p, "点击切换", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, pt::a(cc.muted, hv));
                                 }
                             }
                             // 选中角标：右上角三层光环（光晕 + 实心圆 + 白色勾点），悬停为空心圆环。
@@ -9410,8 +9434,8 @@ impl NativeApp {
                                 p.circle_filled(cpos, 2.4, pt::primary_fg(&cc));
                             } else if hot {
                                 let cpos = Pos2::new(rect.max.x - 15.0, rect.min.y + 15.0);
-                                p.circle_stroke(cpos, 6.0, Stroke::new(1.0, pt::a(cc.accent, 0.40)));
-                                p.circle_filled(cpos, 2.0, pt::a(cc.accent, 0.35));
+                                p.circle_stroke(cpos, 6.0, Stroke::new(1.0, pt::a(cc.accent, 0.40 * hv)));
+                                p.circle_filled(cpos, 2.0, pt::a(cc.accent, 0.35 * hv));
                             }
                         }
                         if resp.clicked() && !selected {

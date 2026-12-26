@@ -74,19 +74,18 @@ impl CliBridgeManager {
             "codex" => "codex",
             _ => return Err("仅支持 claude / codex CLI".into()),
         };
-        let cwd = workdir
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(".");
+        let cwd = normalize_cli_workdir(workdir);
+        let gateway = normalize_cli_gateway_url(gateway_url);
         let mut cmd = Command::new(bin);
         if bin == "claude" {
             cmd.args(["-p", prompt, "--output-format", "json"]);
-            cmd.env("ANTHROPIC_BASE_URL", gateway_url.trim_end_matches('/'));
+            cmd.env("ANTHROPIC_BASE_URL", gateway);
             if !gateway_key.is_empty() {
                 cmd.env("ANTHROPIC_AUTH_TOKEN", gateway_key);
             }
         } else {
             cmd.args(["exec", prompt]);
-            cmd.env("OPENAI_BASE_URL", format!("{}/v1", gateway_url.trim_end_matches('/')));
+            cmd.env("OPENAI_BASE_URL", format!("{gateway}/v1"));
             if !gateway_key.is_empty() {
                 cmd.env("OPENAI_API_KEY", gateway_key);
             }
@@ -127,6 +126,20 @@ impl CliBridgeManager {
             "stderr": stderr.chars().take(2000).collect::<String>(),
         }))
     }
+}
+
+/// 归一化 CLI 工作目录：去掉首尾空白，空白或缺失回落到当前目录 `.`。
+/// 正常路径（无首尾空白）逐字节不变，避免把带空白的路径原样传给 `current_dir`。
+fn normalize_cli_workdir(workdir: Option<&str>) -> &str {
+    workdir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".")
+}
+
+/// 归一化网关地址：去掉首尾空白与尾随 `/`，避免环境变量带上空白或双斜杠。
+fn normalize_cli_gateway_url(gateway_url: &str) -> &str {
+    gateway_url.trim().trim_end_matches('/')
 }
 
 #[cfg(test)]
@@ -339,5 +352,43 @@ mod tests {
         assert!(!mgr.is_enabled());
         assert!(mgr.sessions.lock().is_none());
         assert!(mgr.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn cli_bridge_normalizes_workdir_whitespace_and_empty_fallback() {
+        assert_eq!(normalize_cli_workdir(None), ".");
+        assert_eq!(normalize_cli_workdir(Some("")), ".");
+        assert_eq!(normalize_cli_workdir(Some("   ")), ".");
+        assert_eq!(normalize_cli_workdir(Some("\t\r\n")), ".");
+        // 正常路径保持逐字节不变。
+        assert_eq!(normalize_cli_workdir(Some(".")), ".");
+        assert_eq!(normalize_cli_workdir(Some("/w")), "/w");
+        assert_eq!(normalize_cli_workdir(Some("D:/work dir")), "D:/work dir");
+        // 带首尾空白的路径被剥净，而不是把空白带进 current_dir。
+        assert_eq!(normalize_cli_workdir(Some("  /w/path  ")), "/w/path");
+        assert_eq!(normalize_cli_workdir(Some("\tD:/w\n")), "D:/w");
+    }
+
+    #[test]
+    fn cli_bridge_normalizes_gateway_url_whitespace_and_trailing_slash() {
+        assert_eq!(
+            normalize_cli_gateway_url("http://127.0.0.1:8788"),
+            "http://127.0.0.1:8788"
+        );
+        // 尾随 '/' 与首尾空白一并剥净；正常地址不变。
+        assert_eq!(
+            normalize_cli_gateway_url("http://127.0.0.1:8788/"),
+            "http://127.0.0.1:8788"
+        );
+        assert_eq!(
+            normalize_cli_gateway_url("  http://127.0.0.1:8788///  "),
+            "http://127.0.0.1:8788"
+        );
+        assert_eq!(
+            normalize_cli_gateway_url("\thttps://gw.example.com/base/\n"),
+            "https://gw.example.com/base"
+        );
+        assert_eq!(normalize_cli_gateway_url(""), "");
+        assert_eq!(normalize_cli_gateway_url("   "), "");
     }
 }

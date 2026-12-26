@@ -224,13 +224,21 @@ pub fn export_ccswitch_uri(ctx: &Ctx, gid: Option<&str>) -> String {
 
 pub fn parse_ccswitch_uri(uri: &str) -> Result<Value, String> {
     let trimmed = uri.trim();
+    // 先剥掉 #fragment，再取 payload 参数；未编码的尾随 '=' 与首尾空白一并归一化，
+    // 空白/空 payload 统一落到同一条「缺少 payload 参数」错误。
     let payload_b64 = trimmed
+        .split('#')
+        .next()
+        .unwrap_or(trimmed)
         .split("payload=")
         .nth(1)
         .and_then(|r| r.split('&').next())
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('='))
+        .filter(|s| !s.is_empty())
         .ok_or("无效的 ccswitch:// URI，缺少 payload 参数")?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64.trim_end_matches('='))
+        .decode(payload_b64)
         .map_err(|e| format!("ccswitch payload 解码失败: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("ccswitch JSON 无效: {e}"))
 }
@@ -455,6 +463,30 @@ mod tests {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
         let parsed = parse_ccswitch_uri(&format!("ccswitch://v1/import?payload={b64}")).unwrap();
         assert_eq!(parsed["groups"][0]["gid"], "demo");
+    }
+
+    #[test]
+    fn ccswitch_parse_handles_payload_whitespace_padding_and_fragment() {
+        let payload = json!({"v":1,"groups":[{"gid":"trimmed"}]});
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(payload.to_string().as_bytes());
+        // 带尾随 '=' 填充、首尾空白与 #fragment 的 URI 仍可解析；正常路径结果不变。
+        let parsed = parse_ccswitch_uri(&format!(
+            "  ccswitch://v1/import?payload=  {b64}==  #frag  "
+        ))
+        .unwrap();
+        assert_eq!(parsed["groups"][0]["gid"], "trimmed");
+        // 缺失 / 空白 / 仅 '=' 的 payload 统一报「缺少 payload 参数」。
+        let want = "无效的 ccswitch:// URI，缺少 payload 参数";
+        for bad in [
+            "ccswitch://v1/import",
+            "ccswitch://v1/import?payload=",
+            "ccswitch://v1/import?payload=   ",
+            "ccswitch://v1/import?payload==&x=1",
+            "ccswitch://v1/import?payload=#frag",
+        ] {
+            assert_eq!(parse_ccswitch_uri(bad).unwrap_err(), want, "uri={bad:?}");
+        }
     }
 
     /// IDE 的 storage.json 不可解析时必须放弃写入：旧写法会拿空对象整文件覆写，
