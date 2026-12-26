@@ -7370,7 +7370,8 @@ impl NativeApp {
             if rows.is_empty() {
                 let filtered = !self.hist_q.trim().is_empty() || !self.hist_provider.is_empty() || !self.hist_protocol.is_empty() || self.hist_only_fail;
                 if filtered && !data.is_null() {
-                    empty_hint(ui, col, true, "没有符合当前筛选条件的调用历史（可点「清空筛选」恢复）");
+                    // v0.2.520：筛选无命中时数据已加载完成，旧版误传 loading=true 会画骨架屏并每帧 request_repaint；改为静态空态提示。
+                    empty_hint(ui, col, false, "没有符合当前筛选条件的调用历史（可点「清空筛选」恢复）");
                 } else {
                     empty_hint(ui, col, data.is_null(), "暂无调用历史");
                 }
@@ -9747,17 +9748,20 @@ impl NativeApp {
                             let mut x = rr.max.x - 2.0;
                             // v0.2.506：深色主题次数列（尝试 / 零值）向 ink 混一档，10.6pt 等宽数字暗底可读性更好。
                             let rdim = if dark_r { pt::mix(col.muted, col.ink, 0.34) } else { col.muted };
-                            let ratt = if dark_r { pt::mix(col.muted, col.ink, 0.24) } else { pt::a(col.muted, 0.94) };
-                            let cols: [(&str, Color32); 4] = [
-                                (&format!("{:.1}%", spct), if spct >= 95.0 { col.ok() } else if spct >= 80.0 { col.warn() } else { col.bad() }),
-                                (&fmt_int(att as i64), ratt),
-                                (&format!("{fail_pct:.1}%"), if fail_pct > 0.0 { col.bad() } else { rdim }),
-                                (&fmt_int(fail_n as i64), if fail_n > 0.0 { col.bad() } else { rdim }),
+                            // v0.2.520：修复 pt::mix 丢 alpha —— 旧版浅色主题 ratt 先 pt::a(muted, 0.94) 再送入 pt::mix，结果被抬成不透明实色；
+                            // 改为只在不透明底色上混 ink，列上单独携带透明度，悬停提亮后再赋 alpha（深色路径 alpha=1.0 完全不变）。
+                            let ratt = if dark_r { pt::mix(col.muted, col.ink, 0.24) } else { col.muted };
+                            let ratt_a = if dark_r { 1.0 } else { 0.94 };
+                            let cols: [(&str, Color32, f32); 4] = [
+                                (&format!("{:.1}%", spct), if spct >= 95.0 { col.ok() } else if spct >= 80.0 { col.warn() } else { col.bad() }, 1.0),
+                                (&fmt_int(att as i64), ratt, ratt_a),
+                                (&format!("{fail_pct:.1}%"), if fail_pct > 0.0 { col.bad() } else { rdim }, 1.0),
+                                (&fmt_int(fail_n as i64), if fail_n > 0.0 { col.bad() } else { rdim }, 1.0),
                             ];
-                            for (txt, c) in cols.iter() {
+                            for (txt, c, ca) in cols.iter() {
                                 x -= 64.0;
                                 // v0.2.509：悬停行四列数值同步向 ink 提亮一档，读数与行底一起柔和响应。
-                                let hc = pt::mix(*c, col.ink, 0.24 * hv);
+                                let hc = pt::a(pt::mix(*c, col.ink, 0.24 * hv), *ca);
                                 rp.text(Pos2::new(x + 64.0 - 4.0, cy), Align2::RIGHT_CENTER, *txt, pt::mono_font(10.6), hc);
                             }
                         }

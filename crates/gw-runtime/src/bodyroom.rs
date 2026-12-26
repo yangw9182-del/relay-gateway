@@ -233,7 +233,8 @@ impl BodyRoom {
             if let Some(h) = g.by.get(&id).copied() {
                 // 同一个请求第二次读体（比如压缩过的）：只补差额。
                 if n > h {
-                    g.held += n - h;
+                    // v0.2.520：极端体长下占用值饱和累加，避免回绕/panic。
+                    g.held = g.held.saturating_add(n - h);
                     g.by.insert(id, n);
                 }
                 return Ok(None);
@@ -322,11 +323,12 @@ impl Drop for BodyRoomGuard {
 /// 按顺序放行队伍里放得下的：比整个房间还大的，在没人占房时也放。
 fn let_in(g: &mut Inner) {
     while let Some(w) = g.queue.front() {
-        if g.held > 0 && g.held + w.n > g.room {
+        // v0.2.520：饱和加法避免 held + n 在极端尺寸下溢出。
+        if g.held > 0 && g.held.saturating_add(w.n) > g.room {
             return;
         }
         let w = g.queue.pop_front().expect("front 刚看过");
-        g.held += w.n;
+        g.held = g.held.saturating_add(w.n);
         g.by.insert(w.id, w.n);
         w.admitted.store(true, Ordering::SeqCst);
         let _ = w.tx.send(());
@@ -823,6 +825,75 @@ mod tests {
             assert!(n.sized());
             drop(again);
             assert_eq!(n.held(), 0);
+        });
+    }
+
+    #[test]
+    fn body_room_extreme_sizes_saturate_instead_of_overflow() {
+        // v0.2.520：同一个 id 二次读体补差额时，held 接近 u64::MAX 不得回绕或 panic。
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let b = Arc::new(BodyRoom::with_wait_ms(1));
+            {
+                let mut g = b.inner.lock();
+                g.sized = true;
+                g.room = 64 * MIB;
+                g.held = u64::MAX - 10 * MIB;
+                g.by.insert(7, MIB);
+            }
+            // take 走「同一 id 已占、更大只补差额」分支：饱和到 u64::MAX，不回绕、不 panic。
+            assert!(b.take(7, 20 * MIB).await.unwrap().is_none());
+            assert_eq!(b.held(), u64::MAX);
+            {
+                let g = b.inner.lock();
+                assert_eq!(g.by.get(&7), Some(&(20 * MIB)));
+            }
+            // held 为 u64::MAX 且有占用时，let_in 用饱和加法判断放不下，不溢出。
+            let admitted = Arc::new(AtomicBool::new(false));
+            let mut rx;
+            {
+                let mut g = b.inner.lock();
+                g.queue.clear();
+                let (tx, r) = oneshot::channel();
+                rx = r;
+                g.queue.push_back(Waiter {
+                    id: 8,
+                    n: MIB,
+                    tx,
+                    admitted: admitted.clone(),
+                });
+                let_in(&mut g);
+                assert_eq!(g.held, u64::MAX);
+                assert_eq!(g.queue.len(), 1);
+                assert!(!admitted.load(Ordering::SeqCst));
+                assert!(rx.try_recv().is_err());
+            }
+            // 没人占房时，超大 waiter 单独放行也会饱和到 u64::MAX。
+            {
+                let mut g = b.inner.lock();
+                g.held = 0;
+                g.queue.clear();
+                let (tx, _r) = oneshot::channel();
+                let admitted2 = Arc::new(AtomicBool::new(false));
+                g.queue.push_back(Waiter {
+                    id: 9,
+                    n: u64::MAX,
+                    tx,
+                    admitted: admitted2.clone(),
+                });
+                let_in(&mut g);
+                assert_eq!(g.held, u64::MAX);
+                assert_eq!(g.by.get(&9), Some(&u64::MAX));
+                assert!(admitted2.load(Ordering::SeqCst));
+            }
+            // 归还后不再卡死：扣掉 7 的 20 MiB 后仍为饱和值，再归还 9 归零。
+            b.give(7);
+            assert_eq!(b.held(), u64::MAX - 20 * MIB);
+            b.give(9);
+            assert_eq!(b.held(), 0);
         });
     }
 }

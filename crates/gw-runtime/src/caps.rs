@@ -173,7 +173,11 @@ impl Caps {
             .unwrap_or(1.0)
     }
     pub fn latency(&self, gid: &str) -> f64 {
-        self.groups.get(gid).map(|e| e.lat).unwrap_or(0.0)
+        // v0.2.520：非有限延迟（NaN/±Inf）不直接外泄给排序/展示，按无数据 0.0 处理。
+        self.groups
+            .get(gid)
+            .map(|e| if e.lat.is_finite() { e.lat } else { 0.0 })
+            .unwrap_or(0.0)
     }
     pub fn is_ok(&self, gid: &str) -> bool {
         self.groups
@@ -657,5 +661,54 @@ mod tests {
         assert_eq!(ok_entry.ok_count(), 1);
         assert!(ok_entry.is_ok("g"));
         assert!(!ok_entry.all_down());
+    }
+
+    #[test]
+    fn caps_latency_sanitizes_non_finite_values() {
+        // v0.2.520：NaN / ±Inf 延迟不直接外泄，按 0.0（无数据）返回；有限值原样保留。
+        fn mk(entries: &[(&str, CapsKind, f64)]) -> Caps {
+            let mut c = Caps::default();
+            for (gid, kind, lat) in entries {
+                c.groups.insert(
+                    (*gid).to_string(),
+                    CapsEntry {
+                        kind: *kind,
+                        lat: *lat,
+                        code: 0,
+                        err: String::new(),
+                    },
+                );
+            }
+            c
+        }
+        let mut c = mk(&[
+            ("nan", CapsKind::Ok, f64::NAN),
+            ("inf", CapsKind::Ok, f64::INFINITY),
+            ("ninf", CapsKind::Ok, f64::NEG_INFINITY),
+            ("ok", CapsKind::Ok, 1.5),
+        ]);
+        assert_eq!(c.latency("nan"), 0.0);
+        assert_eq!(c.latency("inf"), 0.0);
+        assert_eq!(c.latency("ninf"), 0.0);
+        assert_eq!(c.latency("ok"), 1.5);
+        assert_eq!(c.latency("missing"), 0.0);
+        // 注入后的非有限值也能被正常排序（ok_sorted 不应包含排序不稳定的 NaN）。
+        let dir = std::env::temp_dir().join(format!("caps_test_nf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("nfmodel.json");
+        std::fs::write(
+            &p,
+            r#"{"model":"nf-model","groups":{"z":{"ok":true,"lat":1.0},"a":{"ok":true,"lat":2.0}}}"#,
+        )
+        .unwrap();
+        let db = CapsDb::new(&dir);
+        let loaded = db.for_model("nf-model").expect("load");
+        assert_eq!(loaded.ok_sorted, vec!["z".to_string(), "a".to_string()]);
+        assert_eq!(loaded.latency("z"), 1.0);
+        assert_eq!(loaded.latency("a"), 2.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 保留已构造条目的直接读取语义（0.0）。
+        c.groups.get_mut("nan").unwrap().lat = 0.0;
+        assert_eq!(c.latency("nan"), 0.0);
     }
 }

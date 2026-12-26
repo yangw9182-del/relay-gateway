@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.520：图表第二十四轮细节精修（复核 v0.2.519，配合 ovcharts.rs）——
+//! - traffic：环形视图右侧旁注「失败率」由 sum.error_pct 改走统一口径变量 fail_pct（与柱状 / 条形 / 折线读数条、
+//!   条形「失败」行 hint、环形脚注、折线脚注完全同源，旧后端 error_pct 缺失 / 为 0 时也与脚注 100 - rate 兜底一致）；
+//! - traffic：折线 / 环形脚注的左文成功率改按 100 - fail_pct 推导（与读数条同源），避免旧后端 success_pct 与 error_pct
+//!   不同源时出现「成功率 99.9% + 失败率 0.3%」两者不相加为 100 的观感；三者本就同源时结果不变（±0.05 舍入以内）。
 //! v0.2.519：图表第二十三轮细节精修（复核 v0.2.518，配合 ovcharts.rs）——
 //! - traffic：失败率统一口径变量 `fail_pct` —— 优先 summary.error_pct（与后端同源）；旧后端 error_pct 缺失 / 为 0
 //!   但成功率在 (0, 100) 之间时以 100 - 本地成功率兜底并夹紧 0–100；柱状 / 条形 / 折线三视图读数条、条形「失败」行
@@ -984,7 +989,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("P95 耗时", ch::fmt_ms(lat_p95), Tone::Amber.c500()),
                 ("成功均值", ch::fmt_ms(lat_avg), Tone::Blue.c500()),
                 ("峰值桶", side_peak.clone(), Tone::Violet.c500()),
-                ("失败率", ch::fmt_pct_auto(sum.error_pct), if sum.error_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
+                // v0.2.520：与读数条 / 条形 hint / 环形脚注 / 折线脚注同口径，统一走 fail_pct（含旧后端 100 - rate 兜底）。
+                ("失败率", ch::fmt_pct_auto(fail_pct), if fail_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
                 ("活跃均值", if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Blue.c500()),
             ];
             let foot_h = if body.height() >= 96.0 { 20.0 } else { 0.0 };
@@ -1124,7 +1130,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.509：窄布局（< 230px）脚注精简为「成 ok% · 败 fail%」+ 右对齐总数，保证总请求读数不被挤掉；
                 // 常规 / 宽布局沿用「成功 x% / 失败 y%」完整文案与双信标。
                 let narrow_d = body.width() < 230.0;
-                let seg_ok = if narrow_d { format!("成 {:.0}%", rate) } else { format!("成功 {:.1}%", rate) };
+                // v0.2.520：脚注成功率按 100 - fail_pct 推导，与同行的失败率互补为 100%，不改动 rate 本身（环形中心 / 读数条阈值仍用 rate）。
+                let foot_rate = (100.0 - fail_pct).clamp(0.0, 100.0);
+                let seg_ok = if narrow_d { format!("成 {:.0}%", foot_rate) } else { format!("成功 {:.1}%", foot_rate) };
                 // v0.2.519：脚注失败率与读数条共用 fail_pct（已有 100 - rate 兜底，并对 0–100 夹紧）。
                 let seg_fail = if narrow_d {
                     format!("败 {:.0}%", fail_pct)
@@ -1426,10 +1434,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let ff = pt::mono_font(10.6);
                 let rw = if last_txt.is_empty() { 0.0 } else { pt::tw(p, &last_txt, &ff) };
                 let narrow_foot = body.width() < 300.0;
+                // v0.2.520：脚注成功率按 100 - fail_pct 推导，与失败率互补为 100%（旧后端 success_pct / error_pct 不同源时不再自相矛盾）。
+                let foot_rate = (100.0 - fail_pct).clamp(0.0, 100.0);
                 let full_left = if narrow_foot {
-                    format!("成功率 {rate:.1}% · 共 {} 次", fmt_int(total as i64))
+                    format!("成功率 {foot_rate:.1}% · 共 {} 次", fmt_int(total as i64))
                 } else {
-                    format!("成功率 {rate:.1}% · 失败率 {} · 共 {} 次 · 活跃均值 {}/桶", ch::fmt_pct_auto(fail_pct), fmt_int(total as i64), fmt_compact(sum.peak_avg))
+                    format!("成功率 {foot_rate:.1}% · 失败率 {} · 共 {} 次 · 活跃均值 {}/桶", ch::fmt_pct_auto(fail_pct), fmt_int(total as i64), fmt_compact(sum.peak_avg))
                 };
                 let lmax = (body.width() - 8.0 - rw - 10.0).max(40.0);
                 let left_txt = fit_text(p, &full_left, lmax, &ff);

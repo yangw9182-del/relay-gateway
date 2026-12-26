@@ -1,4 +1,14 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.520：图表第二十四轮细节精修（复核 v0.2.519）——
+//! - p95_tag_geom：可用宽判定由 plot 宽 - 4 收紧到 - 5（右侧锚点 3px + 左缘 2px 气口），标签左缘恒 ≥ plot.min.x + 2；
+//!   锚点简化为 plot.max.x - 3（旧式 `.max(plot.min.x + 2 + lw)` 在边界只保到 +1px）。
+//! - line_chart / line_chart2_ts_summary：峰值标签补宽度让位（完整标签宽 > plot 宽 - 4 时不绘制），极窄绘图区不再越出右缘；
+//! - line_chart / line_chart2_ts_summary：悬停浮层横向位置先夹在 rect 内，仅当 plot 放得下整个浮层时才再收进 plot；
+//!   旧式二次 clamp(plot.min.x, …) 在浮层比 plot 宽时把左缘推到 Y 轴刻度槽（rect.min.x + 34），右缘反被推出卡片；
+//! - donut：悬停命中跳过绘制阶段已隐藏的极细段（占比 ≤ 0.05% / 0.0005），避免指针落在细段上时整环被压暗而中心读数不切换；
+//! - 复核确认：donut 深色压暗下限 0.50 / 浅色 0.42、悬停上弧高光 0.24+0.06·hw 随 hw 渐入，19 套主题深浅自洽；
+//!   stat_strip < 64px 紧凑阈值与常规 ≥ 64px 门槛分档明确；hbar 混排极值只在 pct 行比较、计数行按自身最大值归一；
+//!   vbar 峰值胶囊预扫 `hovered.is_none()` 与正式分支 `!is_hov && !dimmed` 对齐。
 //! v0.2.519：图表第二十三轮细节精修（复核 v0.2.518）——
 //! - line_chart / line_chart2_ts_summary：P95 标签几何统一进纯逻辑 `p95_tag_geom` —— 标签真实宽度超过 plot 宽 - 4px 时
 //!   整个让位（旧式把宽预算夹到 plot.width-4 后 ref_tag 仍按完整文案宽绘制，左缘越出绘图区压进 Y 轴刻度区）；
@@ -1627,7 +1637,9 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             let mut best_gap = f32::INFINITY;
             let mut nearest: Option<usize> = None;
             for (i, (from, to)) in angles.iter().enumerate() {
-                if *to <= *from || clean(segs[i].0) <= 0.0 {
+                // v0.2.520：与绘制循环同口径跳过已隐藏的极细段（占比 ≤ 0.0005 / 0.05%），
+                // 旧式可命中但绘制跳过，导致整环被压暗而中心读数不切换。
+                if *to <= *from || clean(segs[i].0) <= 0.0 || (clean(segs[i].0) / total) as f32 <= 0.0005 {
                     continue;
                 }
                 if rel >= *from && rel <= *to {
@@ -2058,10 +2070,12 @@ fn p95_tag_geom(plot: Rect, py: f32, text_w: f32) -> Option<(f32, f32, f32)> {
         return None;
     }
     let lw = text_w + 9.0;
-    if lw > plot.width() - 4.0 {
+    // v0.2.520：可用宽由 plot.width - 4 收紧到 - 5（右侧锚点 3px + 左缘 2px 气口），标签左缘恒 ≥ plot.min.x + 2；
+    // 旧式在 lw 恰为 plot.width - 4 时左缘只到 plot.min.x + 1，与下方气口约定差 1px。
+    if lw > plot.width() - 5.0 {
         return None;
     }
-    let rx = (plot.max.x - 3.0).max(plot.min.x + 2.0 + lw);
+    let rx = plot.max.x - 3.0;
     // 默认贴线上方（标签顶 py-16 必须越过「绘图区顶 + 14px」的峰值标签带 [min.y+5±7 + 1px 气口]）；
     // 否则改放线下方，并同样夹在绘图区内（底 py+16 不越 plot 底边、不压 X 轴刻度）。
     let ty = if py - 16.0 >= plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
@@ -2141,10 +2155,13 @@ fn line_chart_impl(
                     let px = x_of(pi);
                     let peak_c = pt::mix(color, Color32::WHITE, if dark { 0.20 } else { 0.05 });
                     v_dash(p, px, plot.min.y + 14.0, plot.max.y, pt::a(peak_c, if dark { 0.46 * dark_boost(col).min(1.15) } else { 0.40 }), 3.0, 3.5);
-                    if plot.width() >= 110.0 && plot.height() >= 46.0 {
-                        let lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
-                        let f = pt::bold_font(9.0);
-                        let lw = pt::tw(p, &lab, &f) + 9.0;
+                    let p_lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
+                    let p_f = pt::bold_font(9.0);
+                    let p_lw = pt::tw(p, &p_lab, &p_f) + 9.0;
+                    // v0.2.520：与 P95 标签同口径 —— 完整标签宽超出 plot 宽 - 4px 时整个让位，极窄绘图区不再越出右缘压进 Y 轴刻度区。
+                    if plot.width() >= 110.0 && plot.height() >= 46.0 && p_lw <= plot.width() - 4.0 {
+                        let lab = p_lab;
+                        let lw = p_lw;
                         let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
                         // 峰值为 1 且 P95 = 1 时两条标签同高：若与 P95 标签矩形相交则下移半行错开。
                         let peak_r = Rect::from_min_size(Pos2::new(lx, plot.min.y + 5.0 - 7.0), Vec2::new(lw, 14.0));
@@ -2213,7 +2230,14 @@ fn line_chart_impl(
             let tw_avail = (rect.width() - 4.0).max(24.0);
             let tw = (pt::tw(p, &txt, &f) + 14.0).min(tw_avail);
             let txt = super::ov::fit_text(p, &txt, (tw - 8.0).max(8.0), &f);
-            let bx = (hx - tw * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - tw - 2.0).max(rect.min.x + 2.0)).clamp(plot.min.x, (plot.max.x - tw).max(plot.min.x));
+            // v0.2.520：浮层先夹在 rect 内；仅当 plot 容得下完整浮层时才再收进 plot。
+            // 旧式无条件二次 clamp(plot.min.x, …) 在浮层比 plot 宽时把左缘强行顶到 plot.min.x（Y 轴刻度槽），右缘越出卡片。
+            let rlo = rect.min.x + 2.0;
+            let bx = if plot.width() >= tw {
+                (hx - tw * 0.5).clamp(plot.min.x.max(rlo), (plot.max.x - tw).max(plot.min.x.max(rlo)))
+            } else {
+                (hx - tw * 0.5).clamp(rlo, (rect.max.x - tw - 2.0).max(rlo))
+            };
             // v0.2.508：浮层高度 20 + 上移 30；钳制在图表矩形内（极矮卡也不越出顶 / 底边）。
             let bh = 20.0f32.min((rect.height() - 2.0).max(14.0));
             let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - bh - 2.0).max(rect.min.y + 1.0));
@@ -2313,10 +2337,13 @@ fn line_chart2_impl(
                     Pos2::new(px + 3.6, plot.max.y + 3.6),
                 ];
                 p.add(egui::Shape::convex_polygon(tri, pt::a(pcol, 0.95), Stroke::NONE));
-                if show_tag {
-                    let lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
-                    let f = pt::bold_font(9.0);
-                    let lw = pt::tw(p, &lab, &f) + 9.0;
+                let pk_lab = format!("峰值 {}", crate::paint::fmt_compact(s.peak));
+                let pk_f = pt::bold_font(9.0);
+                let pk_lw = pt::tw(p, &pk_lab, &pk_f) + 9.0;
+                // v0.2.520：与 P95 标签同口径 —— 完整标签宽超出 plot 宽 - 4px 时整个让位，极窄绘图区不再越出 plot 右缘。
+                if show_tag && pk_lw <= plot.width() - 4.0 {
+                    let lab = pk_lab;
+                    let lw = pk_lw;
                     let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
                     let peak_r = Rect::from_min_size(Pos2::new(lx, plot.min.y + 5.5 - 7.0), Vec2::new(lw, 14.0));
                     // 峰值为 1 且 P95 = 1 时两条标签同高：P95 在右侧，峰值标签若相交则下移半行错开。
@@ -2437,7 +2464,13 @@ fn line_chart2_impl(
             let w = want.max(cw).min(avail);
             // v0.2.515：文本预算随浮层实际宽收紧（下限 8px），24–36px 极窄浮层下读数不会溢出到胶囊右侧。
             let text_w = (w - 16.0).max(8.0);
-            let bx = (hx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0)).clamp(plot.min.x, (plot.max.x - w).max(plot.min.x));
+            // v0.2.520：与单线折线图同口径 —— 先夹在 rect 内，仅当 plot 容得下整个浮层时才再收进 plot（窄 plot 不再压进 Y 轴刻度槽）。
+            let rlo = rect.min.x + 2.0;
+            let bx = if plot.width() >= w {
+                (hx - w * 0.5).clamp(plot.min.x.max(rlo), (plot.max.x - w).max(plot.min.x.max(rlo)))
+            } else {
+                (hx - w * 0.5).clamp(rlo, (rect.max.x - w - 2.0).max(rlo))
+            };
             // v0.2.516：与 vbar / hbar 同口径 —— 极矮 rect（高 16–54px）下浮层高度夹在 rect 内并按高度逐行降级，
             // 不再固定 38/52px 越出卡片底边；常规高度结果不变。
             let full_h: f32 = if empty_bucket { 26.0 } else if cmp_txt.is_some() { 52.0 } else { 38.0 };

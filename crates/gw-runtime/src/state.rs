@@ -708,6 +708,8 @@ fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample
     if minutes == 0 {
         return Vec::new();
     }
+    // v0.2.520：与 series_at 同口径，防御性钳到保留窗口上限，避免直接调用传入极大分钟数时 OOM。
+    let minutes = minutes.min(180);
     let from = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
     let mut acc: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
     for s in sealed.iter().chain(std::iter::once(cur)) {
@@ -930,6 +932,18 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].ok, u64::MAX, "sealed 合并饱和");
         assert_eq!(out[0].fail, u64::MAX, "fail 合并饱和");
+    }
+
+    #[test]
+    fn fill_series_window_clamps_huge_minutes_to_retained_window() {
+        // v0.2.520：直接调用传入极大分钟数时与 series_at 同口径钳到 180，不 OOM/卡死。
+        let base = 1_800_000_000u64;
+        let out = fill_series_window(u64::MAX, base, &[], &Sample::default());
+        assert_eq!(out.len(), 180);
+        assert_eq!(out.first().map(|s| s.ts), Some(base - 179 * 60));
+        assert_eq!(out.last().map(|s| s.ts), Some(base));
+        let zero = fill_series_window(0, base, &[], &Sample::default());
+        assert!(zero.is_empty());
     }
 
     // ---------- v0.2.505：路由计数/健康窗口/模型黑名单饱和与过期判定 ----------

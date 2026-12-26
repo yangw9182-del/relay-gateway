@@ -151,6 +151,10 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let f = pt::ui_font(11.0);
     let fh = pt::bold_font(11.0);
     let w = pt::tw(p, label, &f);
+    // v0.2.520：窄卡兜底 —— 卡片宽度放不下链接文字时不绘制（避免文字向左溢出卡片盖住内容），常规宽度行为不变。
+    if w + 10.0 > r.width() {
+        return false;
+    }
     let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 10.0, r.max.y - 20.0), Vec2::new(w + 10.0, 18.0));
     let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
     let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
@@ -1106,8 +1110,11 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 1)), Sense::hover()).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
         nx += w + 6.0;
     }
-    if normal_tokens > 0.0 && nx + 120.0 < r.max.x {
-        let w = ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), if dark { Tone::Violet.c500() } else { Tone::Violet.c600() }, pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
+    // v0.2.520：普通 Token 徽章补右缘宽度预检（与 ch::badge 同字体同公式），窄卡下不再越过卡片右缘盖住右侧进度计数。
+    let tok_txt = format!("普通约 {} tok", fmt_compact(normal_tokens));
+    let tok_need = pt::tw(p, &tok_txt, &pt::bold_font(10.5)) + 16.0;
+    if normal_tokens > 0.0 && nx + 120.0 < r.max.x && nx + tok_need + 4.0 <= r.max.x {
+        let w = ch::badge(p, nx, fy, &tok_txt, if dark { Tone::Violet.c500() } else { Tone::Violet.c600() }, pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 2)), Sense::hover()).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
         nx += w + 6.0;
     }
