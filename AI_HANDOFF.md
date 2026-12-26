@@ -67047,6 +67047,45 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen174.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.524）：顶栏 Logo、接口胶囊 127.0.0.1:8790、搜索框「快速定位站点 / 模型…」、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏徽章「接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 1,477 / 代理出口池 3,899」，当前「运行概览」项高亮；底部遥测卡「Rust 引擎在线 v0.2.524 / 监听地址 127.0.0.1:8790 / 连续运行 4 分 19 秒」，左下「雅白云母 / 配置目录」按钮正常；控制总览卡（服务运行中 / 号池：全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常，状态胶囊半透明细边；模块标题栏「模块管理 14 块」、右上「全部模块 / 极简视图 / 成本视图 / 运维视图 / 动效」切换正常；核心指标五瓦片（1.2 万 /2.0 万，副文「启用 2.0 万站，存活率 57%」+ 绿色进度条；1.4 万；3,230，副文「支持多站点模糊别名路由」；3,899，副文「库存 24 万，国内 54 节点」；1,477 /2.8 万，副文「普通约 1790 亿 tok · 今日 +7.8 亿」）窄宽标题与超大数值 fit_text 均完整不截断；请求吞吐趋势卡（折线视图）读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (02:33) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 · 最…」核心读数全部可见、省略号收敛在卡片右缘；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 02:07–02:35（X 轴末位标签 02:35 按实际像素宽度避让完整可见），绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注完整可见 + 发光端点，脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 02:36」；健康度与出口分布卡（小半径环形图）：环形图中心「69.2%」+「成功率」完整，内沿细刻度小半径自动收敛不越界，三层图例（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 无异常」，右上 pct_pill「成功 69.2%」；活跃代理地区 Top 5 五行完整：GB 1,405 / US 482 / 未知 436 / ID 248 / NL 122，右上「管理出口 →」；整体无回归。（注：截图前 _unmin519.py 检查 IsIconic=0，直接 shot.py 抓取成功，尺寸 1891×1010，抓完自动收回托盘。）
 - 本版内容（§4.627.2）：A 图表（`ui/ovcharts.rs` 168676 B + `ui/ovmods.rs` 153725 B）：ovcharts `donut` 的 `seg_visible` 修正——份额阈值由 `(clean(v)/total) as f32 > 0.0005` 改为 f64 直接比较，`to > from` 增加 1e-3° 容差，`total > 0` 优先短路，统一绘制 / 悬停 / 中心读数三处判定；`dim_amt` 注释更正为亮度压减量（深 0.50→保留 0.50，浅 0.58→保留 0.42，数值不变）；双折线 `line_chart2_impl` 悬停浮层把 `narrow_tip` 判定提前，极窄浮层期望文本宽由 +26 收为 +18，第三行内边距极窄 +12 / 常规 +14，`text_w` 改用 `br.width()` 并去掉重复的 `narrow_tip` 绑定，第三行宽度预算由 `br.max.x - 4.0` 收紧为 `br.max.x - 6.0`。ovmods KPI 窄瓦片标题按图标胶囊左缘减 4 再减 15px 预算做 `fit_text`，超大数值 `vtxt` 按 `(cw - 24).max(16)` 做 `fit_text`，感叹提示 `hint_show` 预算 `(cw - 42.0).max(8.0)`；traffic 明细表头成功 / 失败列裁剪框保证有效（`.max(min+1.0)`，仅在裁剪有效且锚点大于左边 +6 时绘制），新增成功率列表头裁剪 `[x_fail_col+1, x_pct_col]`；成功列单元格复用 `ok_l/ok_r` 并按 `(x_ok_col - ok_l - 2)` 做 `fit_text`，裁剪无效或锚点过近时跳过绘制，失败列同样守卫，成功率列裁剪 `[x_fail_col+1, x_pct_col]`，行尾脚注按 `(body.width - 16).max(8)` 做 `fit_text` 居中；窄宽（<180px）下明细单元格自动隐藏不重叠。`Id::new` ovcharts 0 / ovmods 22，`request_repaint` 1 / 5（均为过渡期重绘）。B 子页面（`ui.rs` 626478 B + `ui/ovmods/extra.rs` 90493 B）：把「按下期间也保持高亮」统一补齐到既有悬停目标——ui.rs 主题按钮、侧栏分组标题两处、`btn_shell` 六个按钮、筛选胶囊 `chip`、spec_rows、下拉 `ddoh`、设置页 `byp_hov`、失败排行 `rfr_hov`、系统信息 `sf_hov`、异常卡 `ex_hov` 均在同一既有悬停 Id 目标上追加 `|| is_pointer_button_down_on()`，不新增 Id；extra.rs `head()` 模式切换轨道 `mhov` 同样加入按下态；按下 → 80ms 缓动 → 松手回弹全程连续。`Id::new` ui.rs 34 / extra 15，`request_repaint` 13 / 1，未新增常驻重绘。C 后端（`gw-api/src/history.rs` 44303 B、`ledger.rs` 62588 B、`admin.rs` 334833 B；`gw-runtime/src/state.rs` 47336 B）：history `matrix` 的 `win_h` 钳到 `MAX_HIST_HOURS`（30 天）并新增测试 `matrix_clamps_huge_window_to_retained_history_hours`；ledger 新增 `cny_of` / `norm_fx`（经 `finite_or_zero`），`query_analytics_paged` 使用 `norm_fx`，overview / by_model / by_provider 的 `cost_cny` 走 `cny_of`，`estimate_cost_usd` 走 `finite_or_zero`，新增测试 `ledger_cny_and_fx_helpers_stay_finite_for_extreme_inputs` 与 `ledger_analytics_sanitizes_overflowing_cost_cny_and_custom_price`；admin 新增 `accounts_status_from`（先 trim 再匹配 alive / cooled / disabled / failing，其余回落 all）并新增测试 `accounts_status_from_trims_and_maps_unknown_to_all`；gw-runtime `mask_proxy_label` 对 URL 主机先 `rsplit('@')` 取最后一段、`take(64)` 并 ASCII 小写，协议名小写，新增测试 `mask_proxy_label_strips_credentials_and_keeps_normal_labels`。C 子智能体报告预期测试增量 gw-api +4（201 → 205）、gw-runtime +1（300 → 301），本地未复测。验证：本机按用户要求（2026-12-27 00:53 起）不再执行任何本地 cargo 编译 / 检查 / 测试，只做纯代码编辑，编译、测试、打包全部由云端 GitHub Actions CI（run `51988824606`，build 任务 success）完成；verify_0331 无 FAIL（CPU 可见 4.4（启动首采）/ 最小化 0.5 / 恢复 0.8，HWND 5964932）；chk_391 health 0.2.524 sites 28885 / state_sites 27808 / ok_today 1458 / failing 0 / ran_today 2236 / degraded 0，日志 400 行 0 异常；安装 exe 25824768 B 02:27:14 sha256 前缀 7866EC85FB6B9274；安装前 pid 12968（子进程 5208,11960）→ 新 pid 7624。
 
+## 4.628 v0.2.525：图表第二十二轮精修 ＋ 子页面交互反馈第二十二轮 ＋ 后端加性健壮性补充
+
+### 4.628.1 背景
+
+- 第 29 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`、`app.rs`、`lib.rs`、`upstream.rs`）；
+  - 主会话：审查合并、发版回填。
+- 延续用户 2026-12-27 00:53 新规：**本机不做任何 cargo 编译 / 检查 / 测试**，编译、测试、打包全部交给云端 GitHub Actions CI。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.628.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（171736 B，2776 行，约 L2-13、L949-950、L1004-1009、L1156-1163、L2036-2042）：文件头补 v0.2.525 变更记录；`hbar` 悬停浮层标签预算与浮层宽度同源：新增 `w_cap = (rect.width() - 4.0).max(24.0)`，标签预算 `(w_cap.min(159.0) - 19.0).clamp(12.0, 140.0)`（极窄卡片浮层与文字同时收敛，不再超出浮层）；`hbar` 百分比刻度行 25 / 50 / 75% 细刻度压暗 0.05 → 0.02（不抢主轨道）；`vbar` Y 轴刻度文字按 `(plot.min.x - 6.0 - rect.min.x).max(8.0)` 做 `fit_text`；`line_frame` Y 轴刻度文字按 `(plot.min.x - 8.0 - rect.min.x).max(8.0)` 做 `fit_text`（窄宽时 Y 轴标签不压绘图区）；复核 v0.2.524 的 `donut` `seg_visible` L1677-1683、`dim_amt` 注释 L1803-1804、双折线浮层 L2518-2599 均正常。`Id::new` 0 处，`request_repaint` 1 处（门控）。
+  - `ovmods.rs`（155934 B，2367 行，约 L2-9、L1013-1015、L2311-2317）：文件头补 v0.2.525 变更记录；traffic 柱状视图读数入口宽度由 220 收为 190（L1013-1015，与柱状 / 折线视图 ≥190 口径统一）；运维瓦片标签按 `(br.width() - 26.0 - 8.0).clamp(12.0, 400.0)` 做 `fit_text`（「再次点击确认换绑」等长文案在 200px 双列瓦片内不再溢出）；复核 `kpi` L637-683 与 traffic detail L1255-1366 正常。`Id::new` 22 处不变，`request_repaint` 5 处均门控。
+
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（627826 B，10868 行，约 L1250-1251、L1830-1831、L3107-3108、L3193-3194、L3810-3811、L4076-4077、L6071-6072）：再补 7 处既有悬停目标按下期间保持高亮（均追加 `|| is_pointer_button_down_on()`，沿用各自既有响应子盐）：Provider 模型胶囊 `pvm_hov` L1250-1251、订阅模式模型胶囊 `subm_hov` L6071-6072（两份模型胶囊同口径，均含 rect 命中分支）、端点胶囊 `pill_hov` L1830-1831（`rg_anim_endpt`，PointingHand 光标不变）、KPI 瓦片 L3107-3108（沿用既有 `rg_kpihov` Id，未新增）、微瓦片 `mt_hov` L3193-3194、路由行 `rhov` L3810-3811、键值胶囊 `kvhov` L4076-4077（含 rect 命中分支）；极快点按不再漏画悬停态。`Id::new` 仍 34 处，`request_repaint` 调用 / 文案不变，未新增常驻重绘。
+  - `ui/ovmods/extra.rs`（90493 B，1425 行（本轮无代码改动，复核确认 `lg_hd` alpha 修复 L246-272 完整、既有悬停目标 L100 / L168 / L832 / L976 已含按压态，相对远端无 DIFF，不进入推送 spec））：无需提交。
+
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/admin.rs`（338765 B，8834 行，约 L88-118、L96-105、L3510-3530、L2222-2230、L8775 起）：新增纯函数 `series_minutes_from(q)`（trim 后解析，缺省 30，钳到 [5, 180]）供 `series()` 使用；新增 `query_bool(q, key)`（trim + ASCII 大小写不敏感的 `1` / `true` / `yes`，否则 false）接入 stats 的 `lite`（约 L1190）与 market_list 的 `refresh`（约 L6702）；新增纯函数 `matrix_win_secs_from(q)`（trim win，` 3h ` 等带空白写法生效，未知值回落 86400）；`checkin_sites` 的 q / filter 先 trim（needle trim + 小写，filter 空白视为全部）；新增 3 个测试 `series_minutes_from_trims_and_clamps_like_legacy`、`query_bool_trims_and_is_ascii_case_insensitive`、`matrix_win_secs_from_trims_and_maps_unknown_to_1d`。
+  - `gw-runtime/src/checkin.rs`（136551 B，3482 行，约 L185-190、L670-680、L707、L791、L3449 起）：`epoch_text` 对非有限时间戳返回空串（不再输出 `inf` / `NaN` 文本）；新增私有 `SkipAux::clamp_now_i64(now)`（`i64::try_from` 失败回落 `i64::MAX`），`session_locked` / `should_skip` / `nontarget_active` 三处由 `now as i64` 改为 `clamp_now_i64(now)`，极大 now 不再负向回卷成「过去」而导致跳过逻辑误判；新增 2 个测试 `epoch_text_rejects_non_finite_and_keeps_finite_format`、`skip_aux_clamp_now_i64_saturates_instead_of_negative_wrap`。
+  - 正常有限输入路径结果不变；C 子智能体报告预期新增 5 个单测（gw-api +3、gw-runtime +2），以云端 CI 日志为准。
+  - 正常有限输入路径结果不变；新增测试以云端 CI 日志为准。
+
+- 未改动任何既有 `egui::Id`、tooltip 文案、19 套主题；未在本地执行 release 构建。
+
+### 4.628.3 编译与测试
+
+- 本地编译已按用户要求关闭（「编译只能云端编译」），主会话不再执行 `cargo check` / `cargo test` / `cargo build`；编译、测试与警告统计统一由云端 GitHub Actions 完成。基线：`gw-desktop` 109 条既有警告、`gw-api` 1 条既有 `ScopedGate` 警告，本轮改动未新增 `Id::new` 或常驻重绘。
+- 本地未执行 cargo（用户要求仅云端编译）；测试结果以云端 CI 日志为准。按 v0.2.524 记录预期基线 gw-api 205 / gw-runtime 301，本轮 C 新增 5 个单测（gw-api +3：series_minutes_from / query_bool / matrix_win_secs_from；gw-runtime +2：epoch_text / clamp_now_i64），预期 gw-api 208 / gw-runtime 302（C 自报 gw-runtime 291 → 293，与其上轮自报口径不一致，以 CI 日志为准），本地未复测。
+
+### 4.628.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

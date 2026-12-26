@@ -1,4 +1,12 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.525：图表第二十九轮细节精修（复核 v0.2.524；本文件不新建 egui Id、Id::new 处数保持 22 不变，request_repaint 处数保持 5 不变，无新增常驻重绘）——
+//! - 复核 v0.2.524：kpi 窄瓦片标题预算 `ib.min.x − 4 − (draw.min.x + 15)`（L637-638）、超大读数 `cw − 24` fit_text（L664）、
+//!   hint 预算 `(cw − 42).max(8)`（L676）类型 / 借用无误；traffic 明细表头与单元格裁剪守卫（`.max(min + 1.0)`）、成功率列裁剪（L1265 / L1328）、
+//!   行尾脚注 fit_text（L1354-1358）均在 `show_pct` / `rows_drawn` 守卫内，无回归。
+//! - ops 运维瓦片标签按瓦片宽 fit_text（L2301-2312）：确认态「再次点击确认换绑」8 字（约 92px）在 200px 级窄栏两列瓦片（约 96–110px）
+//!   会越出瓦片左右缘；预算 `(br.width() − 26).clamp(12, 400)`（徽章 26 或图标 26 + 两侧气口），常规宽度文案完整、徽章判定与居中不变。
+//! - traffic 条形视图读数条入口宽 220 → 190（L1005-1007）：与柱状（≥ 190px）/ 折线（≥ 190px）视图同口径，197–221px 窄卡也显示
+//!   读数条（stat_strip 自带紧排降级与「…」，下限 8px 不溢出），常规宽度结果不变。
 //! v0.2.524：图表第二十八轮细节精修（复核 v0.2.523；本文件不新建 egui Id、旧处数保持 22 不变，无新增常驻重绘）——
 //! - traffic 明细视图（detail）窄宽（260–420px）截断与重叠：
 //!   ① 表头「成功」「失败」裁剪框在极窄内容区（< ~132px）左界 > 右界的反向矩形会把列名整段裁掉 → 统一 `.max(min + 1.0)` 守非退化，
@@ -1002,7 +1010,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             }
             let strip_h = 18.0f32;
             let mut chart = body;
-            if body.height() >= 96.0 && body.width() >= 220.0 {
+            // v0.2.525：读数条入口宽度 220 → 190，与柱状 / 折线视图（≥ 190px）同口径 —— 197–221px 窄卡条形视图也显示
+            // 成功率 / 失败率 / 峰值桶… 读数条（stat_strip 自带紧排降级与「…」，不挤压下方两行条形）；常规宽度结果不变。
+            if body.height() >= 96.0 && body.width() >= 190.0 {
                 let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
                 ch::stat_strip(p, sr, col, &strip_items);
                 if bucket_compact {
@@ -2298,9 +2308,14 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                 pt::a(col.accent, if dark { 0.82 } else { 0.72 }),
             );
         }
-        let label_show = if *hot { "再次点击确认换绑" } else { *label };
+        let label_raw = if *hot { "再次点击确认换绑" } else { *label };
         let lf = pt::bold_font(11.5);
-        let lw = pt::tw(p, label_show, &lf);
+        // v0.2.525：运维瓦片标签按瓦片宽 fit_text 截断 —— 确认态「再次点击确认换绑」8 字（约 92px）在 200px 级窄栏
+        // 两列瓦片（瓦片宽约 96–110px）会越出瓦片左右缘；徽章模式预算 = br.width − 26(徽章) − 7(气口) − 10(两侧气口)，
+        // 紧凑模式预算 = br.width − 26(图标+两气口) − 8。常规宽度（瓦片 ≥ ~150px）文案完整，与旧版一致。
+        let label_budget = (br.width() - 26.0 - 8.0).clamp(12.0, 400.0);
+        let label_show = fit_text(p, label_raw, label_budget, &lf);
+        let lw = pt::tw(p, &label_show, &lf);
         let badge_ok = br.width() >= lw + 26.0 + 7.0 + 20.0;
         let inner_w = if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };
         let start = br.center().x - inner_w / 2.0 + if hov && !*hot { 1.0 } else { 0.0 };
@@ -2325,10 +2340,10 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                 StrokeKind::Inside,
             );
             pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(13.5)), *icon, ic, 1.65);
-            pt::tl(p, label_show, start + 33.0, br.center().y, 11.5, true, lbl_col);
+            pt::tl(p, &label_show, start + 33.0, br.center().y, 11.5, true, lbl_col);
         } else {
             pt::icon(p, Rect::from_center_size(Pos2::new(start + 7.0, br.center().y), Vec2::splat(13.0)), *icon, ic, 1.5);
-            pt::tl(p, label_show, start + 18.0, br.center().y, 11.5, true, lbl_col);
+            pt::tl(p, &label_show, start + 18.0, br.center().y, 11.5, true, lbl_col);
         }
         if resp.clicked() {
             match i {

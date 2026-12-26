@@ -1,4 +1,16 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.525：图表第二十九轮细节精修（复核 v0.2.524；本文件不新建 egui Id、Id::new 处数保持 0 不变，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.524：donut `seg_visible`（L1677-1683）f64 份额比较 + `to > from` 1e-3° 容差 + `total > 0.0 &&` 短路在前，类型一致（v: f64 / total: f64），正确；
+//!   `dim_amt` 注释（L1803-1804）与代码 `ca = 1.0 - dim_amt * any_hw * (1.0 - hw)` 一致；双折线 `line_chart2_impl` 悬停（L2518-2599）
+//!   `narrow_tip` 在 want 预算处提前定义（L2520），第三行 +12/+14（L2546）、`text_w` 取 `br.width()`（L2569）、第三行预算 `br.max.x − 6.0 − cx0`（L2594），
+//!   均无借用 / 类型 / 未使用变量问题。
+//! - hbar 悬停浮层标签预算与浮层宽同源（L1004-1009）：旧式写死 140px，窄卡（rect 宽 80–160px，浮层宽被 clamp 到 rect.width − 4）下
+//!   标签先按 140 排完再被 `w − 12` 截断；改按 `w_cap = (rect.width − 4).max(24)` 的标签区 `w_cap − 19`（色点 15 + 右留 4）fit_text，
+//!   常规宽度（rect ≥ 163px）仍为 140px，结果不变。
+//! - hbar 百分比行 25/50/75% 分段刻度压暗系数对齐（L949-950）：悬停其它行时条体 / 数值压到 0.32–0.6，刻度原仅 0.05 → 0.02，
+//!   避免刻度线比被压暗的数据更抢眼；静止与悬停行不变。
+//! - vbar / line_frame Y 轴刻度文本按槽宽 fit_text（L1145-1148 / L2020-2023）：超长数值（如 123.4M 档）在深色主题提亮后不再越出 rect 左缘，
+//!   常规数值（≤ 5 字符）宽度不变，深色刻度色 / 字号不变。
 //! v0.2.524：图表第二十八轮细节精修（复核 v0.2.523；本文件不新建 egui Id、处数保持 0 不变，无新增常驻重绘）——
 //! - 复核 v0.2.523 donut `seg_visible`：total == 0 时 `total > 0.0 &&` 短路在前，不做除法、无 NaN 比较；但占比原为
 //!   `(v/total) as f32 > 0.0005`，f32 舍入会把恰好 0.05% 的段误判（且与 total: f64 精度口径不一致），改为 f64 直接比较；
@@ -934,7 +946,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             let seg_a = if dark { (0.16 * dark_boost(col)).min(0.22) } else { 0.11 };
             for k in 1..4 {
                 let gx = track.min.x + track.width() * k as f32 / 4.0;
-                let gc = pt::a(col.ink, if dimmed { 0.05 } else { seg_a });
+                // v0.2.525：悬停其它行时本行压暗（fill 降半），25/50/75% 刻度随之从 0.05 收到 0.02，避免刻度线比压暗的条体 / 数值更抢眼。
+                let gc = pt::a(col.ink, if dimmed { 0.02 } else { seg_a });
                 p.vline(gx, egui::Rangef::new(track.min.y - 0.5, track.max.y + 0.5), Stroke::new(1.0, gc));
             }
         }
@@ -988,7 +1001,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
     // v0.2.515：删去旧的 `|| rect.width() >= 160.0` 例外 —— 极矮（< 22px）时浮层上下都塞不进内容区，宽卡同样应让位。
     if let Some((row_r, end_x, i)) = hover_geo.filter(|_| rect.height() >= 22.0) {
         let r = &rows[i];
-        let label = super::ov::fit_text(p, &r.label, 140.0, &pt::ui_font(10.5));
+        // v0.2.525：悬停浮层标签预算按浮层实际可用宽同源 —— 浮层宽 w ≤ w_cap（rect.width − 4，常规时被 96 下限 / 152 上限约束），
+        // 标签区为 w − 19（色点 15 + 右留 4），旧式写死 140px 在窄卡（rect 宽 80–160px）会先按 140 排完再被 w − 12 截成「…」；
+        // 常规宽度（rect ≥ 163px）预算仍为 140px，结果与原版一致。
+        let w_cap = (rect.width() - 4.0).max(24.0);
+        let label = super::ov::fit_text(p, &r.label, (w_cap.min(159.0) - 19.0).clamp(12.0, 140.0), &pt::ui_font(10.5));
         let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         // v0.2.506：百分比行（Row::with_pct）本身即 0–100% 读数，不附加占比；计数行第二行给出「占峰值 / 占比」。
         let pct = if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 };
@@ -1136,10 +1153,13 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             h_dash(p, plot.min.x, plot.max.x, gy, grid_c(col), 3.0, 3.5);
         }
         if gutter > 0.0 {
+            // v0.2.525：Y 轴刻度文本按槽宽（gutter − 6，右锚点距 plot.min.x 5px、左缘留 1px）fit_text 截断，
+            // 超长数值（如 123.4M 档）不再越出 rect 左缘，常规数值（≤ 5 字符等宽）宽度不变。
+            let tick_s = super::ov::fit_text(p, &crate::paint::fmt_compact(t), (plot.min.x - 6.0 - rect.min.x).max(8.0), &f_ax);
             p.text(
                 Pos2::new(plot.min.x - 5.0, gy),
                 Align2::RIGHT_CENTER,
-                crate::paint::fmt_compact(t),
+                &tick_s,
                 f_ax.clone(),
                 // v0.2.513：深色主题 Y 轴刻度与折线图 / 图例副文同口径向 ink 靠拢少许，极暗底 9pt 数字更清晰；浅色保持原值。
                 pt::a(tip_sub_c(col), if dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
@@ -2013,10 +2033,12 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
             h_dash(p, plot.min.x, plot.max.x, gy, grid_c(col), 3.0, 3.5);
         }
         if gutter > 0.0 && (grid || t <= 0.0) {
+            // v0.2.525：与 vbar 刻度同口径 —— 按 34px 槽（右锚点距 plot.min.x 6px、左缘 2px 气口）fit_text 截断，超长数值不越出 rect 左缘。
+            let tick_s = super::ov::fit_text(p, &crate::paint::fmt_compact(t), (plot.min.x - 8.0 - rect.min.x).max(8.0), &f_ax);
             p.text(
                 Pos2::new(plot.min.x - 6.0, gy),
                 Align2::RIGHT_CENTER,
-                crate::paint::fmt_compact(t),
+                &tick_s,
                 f_ax.clone(),
                 // v0.2.513：深色 Y 轴刻度与 vbar 同口径（tip_sub_c 向 ink 靠拢少许），浅色保持原值。
                 pt::a(tip_sub_c(col), if col.dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),

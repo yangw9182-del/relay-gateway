@@ -85,6 +85,27 @@ fn key_tail(key: &str) -> String {
 
 // ---------------- 读 ----------------
 
+/// v0.2.525：`/api/series?minutes=` 解析为先 trim 首尾空白，缺省/非法回落 30，
+/// 再统一 clamp 到 `[5, 180]`（与 `tokentrend_params`/`list_limit_from` 的 trim 口径一致）。
+fn series_minutes_from(q: &HashMap<String, String>) -> u64 {
+    q.get("minutes")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30)
+        .clamp(5, 180)
+}
+
+/// v0.2.525：布尔查询参数统一归一（`1`/`true`/`yes`，trim 后 ASCII 忽略大小写），
+/// 旧调用点各自手写的 `== "1" | "true"` / `matches!("1"|"true"|"yes")` 合并到这里，
+/// 缺省与未知值仍为 `false`（不启用开关）。
+fn query_bool(q: &HashMap<String, String>, key: &str) -> bool {
+    match q.get(key).map(|v| v.trim()) {
+        Some(v) => {
+            v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    }
+}
+
 /// `GET /api/series?minutes=30` — 分钟级请求时序（面板折线图）。
 ///
 /// v0.2.499：窗口固定为 `minutes` 个升序分钟桶（含当前分钟，空分钟补零）。
@@ -93,11 +114,7 @@ pub async fn series(
     State(ctx): State<Ctx>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let minutes: u64 = q
-        .get("minutes")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
-        .clamp(5, 180);
+    let minutes = series_minutes_from(&q);
     let samples = ctx.state.series(minutes);
     Json(series_json(minutes, &samples)).into_response()
 }
@@ -1169,7 +1186,8 @@ pub async fn stats(
     State(ctx): State<Ctx>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let lite = q.get("lite").is_some_and(|v| v == "1" || v == "true");
+    // v0.2.525：`lite` 走统一布尔解析（trim + 忽略大小写；`1`/`true`/`yes`）。
+    let lite = query_bool(&q, "lite");
     if lite {
         // 控制台心跳：2 秒桶内直接回上次序列化好的字节。
         // 这是 3~5 秒一次的常驻请求，命中时省掉「建 Value 树 + serde 序列化」两份开销。
@@ -2196,8 +2214,13 @@ pub async fn checkin_sites(
     let state = ctx.checkin_state.all();
     let today = gw_runtime::checkin::today_str();
     let now_s = now_millis() / 1000;
-    let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
-    let filter = q.get("filter").cloned().unwrap_or_else(|| "all".into());
+    // v0.2.525：q/filter 先 trim 首尾空白（与 `/api/accounts`、`/api/groups` 口径一致）。
+    let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let filter = q
+        .get("filter")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".into());
     let offset = list_offset_from(&q);
     let limit = list_limit_from(&q, 120, 500);
 
@@ -3486,19 +3509,25 @@ fn write_failed(e: anyhow::Error) -> Response {
 
 // ---------------- Python 版对等增强端点 ----------------
 
-/// `GET /api/stats/matrix?win=1h|3h|1d|3d|7d|30d` — 站点×模型 30 天成功率矩阵。
-pub async fn stats_matrix(
-    State(ctx): State<Ctx>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let win_s = match q.get("win").map(String::as_str).unwrap_or("1d") {
+/// v0.2.525：`/api/stats/matrix?win=` 时间窗解析（纯函数）：先 trim 首尾空白
+/// （`" 7d "` 与 `"7d"` 同义），缺省/未知值仍回落 86_400（1d）。
+fn matrix_win_secs_from(q: &HashMap<String, String>) -> u64 {
+    match q.get("win").map(|s| s.trim()).unwrap_or("1d") {
         "1h" => 3600,
         "3h" => 10_800,
         "3d" => 259_200,
         "7d" => 604_800,
         "30d" => 2_592_000,
         _ => 86_400,
-    };
+    }
+}
+
+/// `GET /api/stats/matrix?win=1h|3h|1d|3d|7d|30d` — 站点×模型 30 天成功率矩阵。
+pub async fn stats_matrix(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let win_s = matrix_win_secs_from(&q);
     let snap = ctx.registry.snapshot();
     let rows: Vec<Value> = ctx
         .hist
@@ -6670,10 +6699,7 @@ pub async fn market_list(
     State(ctx): State<Ctx>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let refresh = q
-        .get("refresh")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    let refresh = query_bool(&q, "refresh");
     let market = ctx.plugin_market.clone();
     let view = market.market_view(refresh).await;
     Json(view).into_response()
@@ -8741,5 +8767,68 @@ mod tests {
         // 与既有解析器口径一致：trim 后大小写敏感，不把非法值透传给匹配分支。
         q.insert("status".to_string(), " disabled ".to_string());
         assert_eq!(accounts_status_from(&q), "disabled");
+    }
+
+    // ---------- v0.2.525：查询参数 trim / 布尔开关归一 ----------
+
+    #[test]
+    fn series_minutes_from_trims_and_clamps_like_legacy() {
+        use super::series_minutes_from;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        assert_eq!(series_minutes_from(&q), 30, "缺省 30");
+        q.insert("minutes".into(), " 60 ".into());
+        assert_eq!(series_minutes_from(&q), 60, "带空白应成功解析");
+        q.insert("minutes".into(), " 180 ".into());
+        assert_eq!(series_minutes_from(&q), 180);
+        q.insert("minutes".into(), " 1 ".into());
+        assert_eq!(series_minutes_from(&q), 5, "下限 clamp 不变");
+        q.insert("minutes".into(), " 999 ".into());
+        assert_eq!(series_minutes_from(&q), 180, "上限 clamp 不变");
+        for bad in ["", "  ", "abc", "-10", "10.5", "999999999999999999999999999"] {
+            q.insert("minutes".into(), bad.into());
+            assert_eq!(series_minutes_from(&q), 30, "非法 minutes={bad:?} 回落 30");
+        }
+    }
+
+    #[test]
+    fn query_bool_trims_and_is_ascii_case_insensitive() {
+        use super::query_bool;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        assert!(!query_bool(&q, "lite"), "缺省 false");
+        for yes in ["1", "true", "TRUE", "Yes", " 1 ", " true\t", " YES "] {
+            q.insert("lite".into(), yes.into());
+            assert!(query_bool(&q, "lite"), "lite={yes:?} 应为 true");
+        }
+        for no in ["", "  ", "0", "false", "FALSE", "no", "2", "on"] {
+            q.insert("lite".into(), no.into());
+            assert!(!query_bool(&q, "lite"), "lite={no:?} 应为 false");
+        }
+        q.insert("refresh".into(), " true ".into());
+        assert!(query_bool(&q, "refresh"));
+        assert!(!query_bool(&q, "lite"), "开关互不干扰");
+    }
+
+    #[test]
+    fn matrix_win_secs_from_trims_and_maps_unknown_to_1d() {
+        use super::matrix_win_secs_from;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        assert_eq!(matrix_win_secs_from(&q), 86_400, "缺省 1d");
+        for (raw, expect) in [
+            ("1h", 3600u64),
+            (" 3h ", 10_800),
+            ("\t7d", 604_800),
+            ("30d ", 2_592_000),
+            ("1d", 86_400),
+        ] {
+            q.insert("win".into(), raw.into());
+            assert_eq!(matrix_win_secs_from(&q), expect, "win={raw:?}");
+        }
+        for bad in ["", "  ", "2h", "7D", "365d", "86400"] {
+            q.insert("win".into(), bad.into());
+            assert_eq!(matrix_win_secs_from(&q), 86_400, "未知 win={bad:?} 回落 1d");
+        }
     }
 }

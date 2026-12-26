@@ -1247,7 +1247,8 @@ impl NativeApp {
                                         );
                                     });
                                 let cr = chip.response.rect;
-                                let hov = ui.rect_contains_pointer(cr);
+                                // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
+                                let hov = ui.rect_contains_pointer(cr) || chip.response.is_pointer_button_down_on();
                                 // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与订阅页模型芯片一致。
                                 let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("pvm_hov"), hov, 0.12);
                                 let cp = ui.painter();
@@ -1826,7 +1827,8 @@ impl NativeApp {
         let r = ui
             .interact(pill, egui::Id::new("rg_top_endpoint"), Sense::click())
             .on_hover_text(format!("网关接口地址：{}（点击复制）", ep));
-        let pill_hov = r.hovered();
+        // v0.2.525：按住接口地址胶囊也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停柔光不闪回。
+        let pill_hov = r.hovered() || r.is_pointer_button_down_on();
         if pill_hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -3102,7 +3104,8 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
             });
         });
     let r = resp.response.rect;
-    let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false);
+    // v0.2.525：按住 KPI 瓦片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停柔光不闪回。
+    let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false) || resp.response.is_pointer_button_down_on();
     let hv = ui.ctx().animate_bool_with_time(egui::Id::new(("rg_kpihov", label, r.min.x.round() as i32)), hov, 0.12);
     // v0.2.497：KPI 瓦片恢复两层落影 + 顶部高光 + 悬停语义色光晕。
     let cr = CornerRadius::same(pt::R_CARD);
@@ -3187,7 +3190,8 @@ fn micro_tile(ui: &mut Ui, col: &Colors, tint: Color32, width: f32, add: impl Fn
             add(ui);
         });
     let r = resp.response.rect;
-    let hov = ui.rect_contains_pointer(r);
+    // v0.2.525：按住玻璃瓦片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
+    let hov = ui.rect_contains_pointer(r) || resp.response.is_pointer_button_down_on();
     let hv = ui.ctx().animate_bool_with_time(resp.response.id.with("mt_hov"), hov, 0.12);
     let sh = egui::Shadow {
         offset: [0, (1.0 + 1.0 * hv).round() as i8],
@@ -3803,7 +3807,8 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
             });
         });
     let r = rr.response.rect;
-    let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false);
+    // v0.2.525：按住设置行也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
+    let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false) || rr.response.is_pointer_button_down_on();
     // v0.2.5xx：悬停描边 / 顶部高光做 120ms 缓动淡入（与 KPI 瓦片一致，静止后不再请求重绘）。
     let hv = ui.ctx().animate_bool_with_time(rr.response.id.with("rhov"), hov, 0.12);
     // v0.2.502：设置行常态补一层微落影 + 悬停时行底淡染强调色玻璃态（缓动，静止不重绘）。
@@ -4068,7 +4073,8 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
         });
     // v0.2.5xx：信息芯片补上微落影 + 顶部高光，悬停时叠一层强调色柔光与描边（插在 Frame 背景之前，不遮挡文字）。
     let r = fr.response.rect;
-    let hov = ui.rect_contains_pointer(r);
+    // v0.2.525：按住信息芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停柔光不闪回。
+    let hov = ui.rect_contains_pointer(r) || fr.response.is_pointer_button_down_on();
     let hv = ui.ctx().animate_bool_with_time(fr.response.id.with("kvhov"), hov, 0.12);
     let mut back: Vec<egui::Shape> = Vec::new();
     let sh = egui::Shadow {
@@ -6062,7 +6068,8 @@ impl NativeApp {
                                         );
                                     });
                                 let cr = chip.response.rect;
-                                let hov = ui.rect_contains_pointer(cr);
+                                // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
+                                let hov = ui.rect_contains_pointer(cr) || chip.response.is_pointer_button_down_on();
                                 // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与 Provider 区块模型芯片一致。
                                 let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("subm_hov"), hov, 0.12);
                                 let cp = ui.painter();

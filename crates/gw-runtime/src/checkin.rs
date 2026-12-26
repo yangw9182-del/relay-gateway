@@ -184,6 +184,10 @@ impl Text {
 
 /// epoch 秒（可带小数）→ 本地时间字符串。
 fn epoch_text(v: f64) -> String {
+    // v0.2.525：NaN/±Inf 直接返回空串（`as i64` 对非有限值的饱和结果无时间语义）。
+    if !v.is_finite() {
+        return String::new();
+    }
     let secs = v.floor() as i64;
     chrono::DateTime::from_timestamp(secs, 0)
         .map(|t| {
@@ -663,9 +667,15 @@ impl SkipAux {
         }
     }
 
+    /// v0.2.525：`u64` 秒级时刻安全转 `i64`（`now > i64::MAX` 时饱和到 `i64::MAX`，
+    /// 不再回绕成负数导致所有 `age` 变负、被误判为仍在窗口内）。
+    fn clamp_now_i64(now: u64) -> i64 {
+        i64::try_from(now).unwrap_or(i64::MAX)
+    }
+
     /// 会话槽锁死：`_ck_session_locked.json` 的 hard 7 天 / soft 1 天窗口（force 轮也生效）。
     pub fn session_locked(&self, name: &str, now: u64) -> bool {
-        let now_i = now as i64;
+        let now_i = Self::clamp_now_i64(now);
         let Some(v) = &self.session_locked else {
             return false;
         };
@@ -694,7 +704,7 @@ impl SkipAux {
         if self.session_locked(name, now) {
             return true;
         }
-        let now_i = now as i64;
+        let now_i = Self::clamp_now_i64(now);
         const D7: i64 = 7 * 86400;
         let Some(v) = state.sites.get(name) else {
             return false;
@@ -778,7 +788,7 @@ impl SkipAux {
     pub fn nontarget_active(&self, name: &str, now: u64) -> bool {
         const D30: i64 = 30 * 86400;
         match self.nontarget.get(name) {
-            Some(nv) => aux_age_secs(nv, now as i64, 31 * 86400) < D30,
+            Some(nv) => aux_age_secs(nv, Self::clamp_now_i64(now), 31 * 86400) < D30,
             None => false,
         }
     }
@@ -3432,5 +3442,41 @@ mod tests {
         assert_eq!(round4(1.0e300), 1.0e300);
         assert_eq!(round4(1.0e306), 0.0);
         assert!(round4(1.0e306).is_finite());
+    }
+
+    // ---------- v0.2.525：epoch_text 非有限防御 + 极端 now 饱和转换 ----------
+
+    #[test]
+    fn epoch_text_rejects_non_finite_and_keeps_finite_format() {
+        assert_eq!(epoch_text(f64::NAN), "");
+        assert_eq!(epoch_text(f64::INFINITY), "");
+        assert_eq!(epoch_text(f64::NEG_INFINITY), "");
+        // 既有有限值口径不变。
+        assert_eq!(epoch_text(1795615137.9).len(), 19);
+        assert_eq!(epoch_text(-5.0).len(), 19);
+        assert_eq!(epoch_text(0.0), epoch_text(0.9));
+        assert_eq!(epoch_text(1795615137.0), epoch_text(1795615137.9));
+    }
+
+    #[test]
+    fn skip_aux_clamp_now_i64_saturates_instead_of_negative_wrap() {
+        use super::SkipAux;
+        assert_eq!(SkipAux::clamp_now_i64(0), 0);
+        assert_eq!(SkipAux::clamp_now_i64(1_795_615_137), 1_795_615_137);
+        assert_eq!(SkipAux::clamp_now_i64(i64::MAX as u64), i64::MAX);
+        assert_eq!(SkipAux::clamp_now_i64(u64::MAX), i64::MAX, "不再回绕为 -1");
+        assert_eq!(SkipAux::clamp_now_i64((i64::MAX as u64) + 1), i64::MAX);
+        // 极端 now 下旧的 `_ck_nontarget.json` 条目已远超 30 天窗口，不应因回绕被误判为窗口内。
+        let aux = SkipAux {
+            nontarget: [(
+                "old".to_string(),
+                serde_json::json!({"day": "2026-12-20"}),
+            )]
+            .into_iter()
+            .collect(),
+            ..SkipAux::default()
+        };
+        assert!(aux.nontarget_active("old", 1_795_615_137 + 3600));
+        assert!(!aux.nontarget_active("old", u64::MAX));
     }
 }
