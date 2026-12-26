@@ -1433,7 +1433,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 位置优先贴被悬停行上方，空间不足翻到下方，仍然不足则夹在内容区内。
                 // v0.2.529：极矮内容区（body.height < 58px）下浮层高度上限由固定 56 收到 body.height − 2（≥ 28），
                 // 不再被夹回顶边后越出内容区底边压到下一张卡；随后按实际高度逐行降级（见下）。
-                let hh = (h + 12.0).min((body.height() - 2.0).max(28.0));
+                let hh: f32 = (h + 12.0_f32).min((body.height() - 2.0).max(28.0));
                 let mut by = row.min.y - hh - 5.0;
                 if by < body.min.y + 1.0 {
                     by = (row.max.y + 5.0).min((body.max.y - hh - 1.0).max(body.min.y + 1.0));
