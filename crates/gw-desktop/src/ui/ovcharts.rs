@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.530：图表第三十四轮细节精修（复核 v0.2.529；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.529 未回退：stat_strip 紧排标签最小宽 18px（约 L660）、hbar 峰值端帽外环 1.34×dot_r（约 L978）、hbar 压暗读数 0.50（约 L1010）、
+//!   vbar bar_rects 先夹 2px 柱高再回算 frac（约 L1310-1318）均在原位；
+//! - stat_strip 隐藏项省略号「…」三点（约 L704-708）：深色主题按 dark_boost 提亮（0.75×muted，上限 0.92），极暗底上不再比编号更灰；浅色不变；
+//! - vbar 悬停命中纵向范围（约 L1266-1276）：下界由 base_y + 3.0 延伸到底边 rect.max.y（覆盖 X 轴时间标签行），指针停在标签上也能高亮对应柱并弹读数；
+//! - vbar X 轴标签（约 L1534-1537）：有悬停列时其余列时间标签略压暗（0.72），与柱体 / 柱顶读数压暗同口径，无悬停时不压暗。
 //! v0.2.529：图表第三十三轮细节精修（复核 v0.2.528；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.528 / v0.2.527 未回退：vbar 气泡尖角按 `bub_cx` 夹紧（约 L1630-1636）、line_frame X 轴时间标签预算（约 L2128-2137）均在原位；
 //! - stat_strip 逐项降级标签门槛（约 L655）：窄紧排（tight）下单个「…」约 10px，旧门槛 10px 只能截出「…」本身、与隐藏省略号并排成「… …」；
@@ -702,7 +708,9 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
         drawn += 1;
     }
     if hidden > 0 && x + ell_w <= right {
-        let ec = pt::a(col.muted, 0.75);
+        // v0.2.530：隐藏项省略号三点在极暗深色主题随 dark_boost 略提亮（旧式固定 0.75×muted，obsidian / midnight 底上偏灰），
+        // 上限 0.92；浅色与较亮深色像素不变。
+        let ec = pt::a(col.muted, if dark { (0.75 * dark_boost(col)).min(0.92) } else { 0.75 });
         let ex = x + 6.0;
         clip.circle_filled(Pos2::new(ex, cy), 1.1, ec);
         clip.circle_filled(Pos2::new(ex + 4.2, cy), 1.1, ec);
@@ -1263,10 +1271,12 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let every = (((lw + 14.0) / slot.max(1.0)).ceil() as usize).max(1);
     // 悬停列命中（仅当指针在绘图区内：x 在 plot 内，y 在 plot 内或基线下方 3px 内）
     // v0.2.512：改为半开区间 x / y 上界（与 hbar v0.2.511 同口径），指针恰在右缘 / 基线外 1px 时不误触发末列悬停。
+    // v0.2.530：命中纵向范围延伸到图表底边（覆盖 X 轴时间标签行，旧式止于 base_y + 3.0）：指针停在时间标签上也能高亮对应柱并弹出读数，
+    // 不再出现「标签可见却无响应」的死区；上界仍为半开区间，指针移出图表底边即解除悬停。
     let hovered: Option<usize> = p
         .ctx()
         .pointer_hover_pos()
-        .filter(|hp| hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= rect.min.y && hp.y < base_y + 3.0)
+        .filter(|hp| hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= rect.min.y && hp.y < rect.max.y)
         .map(|hp| (((hp.x - plot.min.x) / slot.max(1.0)).floor() as usize).min(n - 1));
     // v0.2.504：悬停高亮 120ms 缓动 —— 每个槽位独立记忆悬停权重（先为全部槽位建立 0 态，
     // 首次悬停即可从 0 平滑升到 1）；animate_bool_with_time 只在过渡期间自行请求重绘，
@@ -1528,7 +1538,9 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 _ => Rect::from_min_max(Pos2::new((tx - step_px * 0.5).max(cmin), base_y + 1.0), Pos2::new((tx + step_px * 0.5).min(cmax), rect.max.y)),
             };
             let lp = p.with_clip_rect(lr);
-            lp.text(Pos2::new(tx, base_y + 10.0), align, &lab, f_lab.clone(), if is_hov { col.ink } else { lab_c });
+            // v0.2.530：悬停某列时其余列的时间标签与柱体 / 柱顶读数同口径略压暗（0.72），高亮列与其余列层次一致；无悬停时不压暗。
+            let x_lab_c = if is_hov { col.ink } else if hovered.is_some() { pt::a(lab_c, 0.72) } else { lab_c };
+            lp.text(Pos2::new(tx, base_y + 10.0), align, &lab, f_lab.clone(), x_lab_c);
         }
     }
     // 悬停浮层：顶部居中显示标签 + 值（v0.2.504：可选补充说明 hint 作为第三行）

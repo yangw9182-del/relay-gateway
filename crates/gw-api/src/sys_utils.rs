@@ -89,6 +89,33 @@ pub fn set_autostart(on: bool) -> Result<bool, String> {
     }
 }
 
+/// 把字符串包成 POSIX shell 单引号字面量（内部单引号写成 `'\''`）。
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 构造 WSL2 双端接线脚本（URL 去首尾空白与尾斜杠，内容经 JSON 与 shell 双重转义）。
+fn wsl_sync_script(gateway_url: &str, api_key: &str) -> String {
+    let url = gateway_url.trim().trim_end_matches('/');
+    let key = api_key.trim();
+    let claude = json!({
+        "env": {
+            "ANTHROPIC_BASE_URL": url,
+            "ANTHROPIC_AUTH_TOKEN": key,
+        }
+    })
+    .to_string();
+    let codex = format!(
+        "model_provider = \"relay_gateway\"\n[model_providers.relay_gateway]\nname = \"RelayGateway\"\nbase_url = {}\nwire_api = \"responses\"",
+        json!(format!("{url}/v1"))
+    );
+    format!(
+        "mkdir -p ~/.claude ~/.codex && printf '%s\\n' {} > ~/.claude/settings.relay.json && printf '%s\\n' {} > ~/.codex/config.relay.toml",
+        shell_single_quote(&claude),
+        shell_single_quote(&codex),
+    )
+}
+
 /// 将主机侧 Codex/Claude 接线配置双端同步到 WSL2 发行版 `~`。
 pub fn sync_wiring_to_wsl2(gateway_url: &str, api_key: &str) -> Result<Value, String> {
     let list_out = Command::new("wsl.exe")
@@ -116,13 +143,7 @@ pub fn sync_wiring_to_wsl2(gateway_url: &str, api_key: &str) -> Result<Value, St
         return Err("WSL2 发行版列表为空".into());
     }
 
-    let script = format!(
-        "mkdir -p ~/.claude ~/.codex && \
-         printf '{{\"env\":{{\"ANTHROPIC_BASE_URL\":\"{url}\",\"ANTHROPIC_AUTH_TOKEN\":\"{key}\"}}}}\n' > ~/.claude/settings.relay.json && \
-         printf 'model_provider = \"relay_gateway\"\n[model_providers.relay_gateway]\nname = \"RelayGateway\"\nbase_url = \"{url}/v1\"\nwire_api = \"responses\"\n' > ~/.codex/config.relay.toml",
-        url = gateway_url.trim_end_matches('/'),
-        key = api_key,
-    );
+    let script = wsl_sync_script(gateway_url, api_key);
 
     let mut results = Vec::new();
     for d in &distros {
@@ -368,6 +389,20 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_sync_script_normalizes_url_and_escapes_shell_quotes() {
+        assert_eq!(shell_single_quote("plain"), "'plain'");
+        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+
+        let script = wsl_sync_script(" https://example.com:8443/ ", "tok'en");
+        assert!(script.contains("https://example.com:8443/v1"), "{script}");
+        assert!(!script.contains("https://example.com:8443//v1"), "{script}");
+        assert!(script.contains("'\\''"), "单引号必须经 shell 转义: {script}");
+        assert!(script.contains("tok"), "密钥应保留在脚本中");
+        assert!(script.contains("settings.relay.json"));
+        assert!(script.contains("config.relay.toml"));
+    }
 
     #[test]
     fn version_gt_compares_numeric_segments_not_lexicographic() {

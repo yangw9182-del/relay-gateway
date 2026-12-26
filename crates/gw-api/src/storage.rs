@@ -167,9 +167,15 @@ fn list_files_where(dir: &Path, want: impl Fn(&str) -> bool) -> Vec<Entry> {
     out
 }
 
+/// 数据库文件判定：扩展名大小写不敏感（Windows 上 `.DB` / `.SQLITE` 同样有效）。
+fn is_db_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".db") || l.ends_with(".sqlite")
+}
+
 /// 报告关心的配置目录条目：历史备份 + 数据库。其余 1.6 万个文件不 stat。
 fn want_in_config_dir(name: &str) -> bool {
-    is_backup_name(name) || name.ends_with(".db") || name.ends_with(".sqlite")
+    is_backup_name(name) || is_db_name(name)
 }
 
 /// 按前缀分组后，选出会被删除的那些（每组保留最新 `keep` 份）。
@@ -239,7 +245,7 @@ pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
 
     let mut dbs: Vec<Value> = files
         .iter()
-        .filter(|e| e.name.ends_with(".db") || e.name.ends_with(".sqlite"))
+        .filter(|e| is_db_name(&e.name))
         .map(|e| json!({"name": e.name, "bytes": e.bytes}))
         .collect();
     dbs.sort_by(|a, b| {
@@ -357,6 +363,16 @@ mod tests {
         assert!(!is_backup_name("proxy_rust.db"));
         assert!(!is_backup_name("rust_gateway.log"));
         assert!(!is_backup_name("responses_debug.log.resp"));
+    }
+
+    #[test]
+    fn db_name_detection_is_case_insensitive() {
+        assert!(is_db_name("proxy_rust.db"));
+        assert!(is_db_name("PROXY_RUST.DB"));
+        assert!(is_db_name("CALL_HISTORY.SQLITE"));
+        assert!(!is_db_name("gateway_config.json"));
+        assert!(!is_db_name("proxy.db.bak"));
+        assert!(want_in_config_dir("PROXY_RUST.DB"));
     }
 
     #[test]

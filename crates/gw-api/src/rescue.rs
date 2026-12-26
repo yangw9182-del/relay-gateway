@@ -268,11 +268,15 @@ pub fn auto_cfg(ctx: &Ctx) -> AutoCfg {
 // ───────────────────────── HTTP 小工具 ─────────────────────────
 
 fn base_host(url: &str) -> String {
-    let t = url.trim();
-    let t = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .unwrap_or(t);
+    let mut t = url.trim();
+    for scheme in ["https://", "http://"] {
+        if let Some(head) = t.get(..scheme.len()) {
+            if head.eq_ignore_ascii_case(scheme) {
+                t = &t[scheme.len()..];
+                break;
+            }
+        }
+    }
     let t = t.split('/').next().unwrap_or(t);
     t.split(':').next().unwrap_or(t).to_ascii_lowercase()
 }
@@ -1161,6 +1165,15 @@ mod tests {
             20
         );
         assert!(username_for("api.x.y").starts_with("r604g"));
+    }
+
+    #[test]
+    fn base_host_handles_uppercase_scheme_and_port() {
+        assert_eq!(base_host("https://Example.COM:8443/x"), "example.com");
+        assert_eq!(base_host("HTTPS://Example.COM/v1"), "example.com");
+        assert_eq!(base_host("HTTP://API.Example.com:9000"), "api.example.com");
+        assert_eq!(base_host("https://a.example.com/v1"), "a.example.com");
+        assert_eq!(base_host("plain.example.com:8080/path"), "plain.example.com");
     }
 
     #[test]

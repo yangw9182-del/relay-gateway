@@ -1,5 +1,6 @@
 //! 总览积木内容（续）：分级 / 热门 / 调用 / 签到 / 模型热度 / 失败诊断 / 免费模型 / 成本。
 //! v0.2.524：悬停/按压缓动沿用响应 Id 子盐，egui Id 构造保持 15 处（不新增），不新增常驻重绘。
+//! v0.2.530：窄卡链接悬停提示改挂整卡（避免提示漂到卡片外）、calls 成功行耗时芯片宽度与模型名避让统一、模型热度未启用账本文案不再称「当前排序」。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -157,12 +158,15 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let f = pt::ui_font(11.0);
     let fh = pt::bold_font(11.0);
     let w = pt::tw(p, label, &f);
+    let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
     // v0.2.520：窄卡兜底 —— 卡片宽度放不下链接文字时不绘制（避免文字向左溢出卡片盖住内容），常规宽度行为不变。
+    // v0.2.530：链接未绘制时不再把悬停提示挂在扣在卡片左侧的隐形小矩形上（提示会漂在卡片外），改挂整卡区域（沿用 id 子盐 lkclip，不新增 Id）。
     if w + 10.0 > r.width() {
+        ui.interact(r, id.with("lkclip"), Sense::hover())
+            .on_hover_text(format!("跳转到「{}」（卡片过窄，链接暂未显示）", clean));
         return false;
     }
     let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 10.0, r.max.y - 20.0), Vec2::new(w + 10.0, 18.0));
-    let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
     let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
     // v0.2.523：按住（主键压住链接）也计入悬停缓动目标，极快点按瞬间 hv 尚未升到阈值时也能画出悬停底部与按压反馈（与 calls 行 chov 同口径）。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("lkhov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
@@ -909,7 +913,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let fail_font = if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) };
     let fail_x = box_r.max.x + 6.0;
     let link_w = pt::tw(p, "全部流水 →", &pt::ui_font(11.0)) + 10.0;
-    let fail_room = r.max.x - link_w - 12.0 - fail_x;
+    // v0.2.530：右侧链接放不下时 link() 不绘制，此时左侧「只看失败」无需再为其预留宽度（与 link() 同一阈值）。
+    let link_reserve = if link_w <= r.width() { link_w + 12.0 } else { 0.0 };
+    let fail_room = r.max.x - link_reserve - fail_x;
     if fail_room > 12.0 {
         let fail_txt = fit_text(p, "只看失败", fail_room, &fail_font);
         p.text(
@@ -1080,9 +1086,12 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let rw = pt::tw(p, &right_txt, &mf);
         // v0.2.527：窄卡模型名防压徽章 —— 失败行右侧画的是「HTTP 状态」徽章 + 耗时芯片两枚独立胶囊（各自左右内边距 6、间距 6），
         // 其总宽约 sw+12+6+tw2+12+6，旧版只按单串 rw 预留，窄卡时模型名尾部会伸到徽章下面；此处按实际芯片总宽预留。
+        // v0.2.530：成功行右侧是「耗时芯片」= 文本宽 + 左右内边距 12，旧版只按纯文本宽 rw 预留（少 12px），大数字耗时下模型名可能贴到芯片左缘；
+        // 与失败行分支同一口径改为按芯片总宽 time_chip_w 预留（下方实际绘制的芯片宽也改用同一变量）。
         let status_w = pt::tw(p, &status_txt, &mf);
         let time_w = pt::tw(p, &format!("{ms} ms"), &mf);
-        let right_reserve = if ok { rw } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
+        let time_chip_w = time_w + 12.0;
+        let right_reserve = if ok { time_chip_w } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
         let name_max = body.width() - 92.0 - 16.0 - right_reserve - 10.0;
         let name = fit_text(p, mfull, name_max.max(20.0), &f);
         // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
@@ -1110,7 +1119,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             pt::top_hl(p, time_r, 6, dark, 0.65);
             p.text(time_r.center(), Align2::CENTER_CENTER, &time_txt, mf.clone(), pt::mix(tone_ink(col, Tone::Rose), col.ink, 0.10));
         } else {
-            let chip_w = rw + 12.0;
+            // v0.2.530：成功行耗时芯片宽度与上方 right_reserve 共用 time_chip_w（数值与原 rw + 12.0 完全一致）。
+            let chip_w = time_chip_w;
             let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
             pt::boxed(
                 p,
@@ -1289,10 +1299,20 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| jstr(a, "model").cmp(&jstr(b, "model")))
     });
+    // v0.2.530：账本未启用却存在缓存记录时，副标题不再称「按请求数排序」，与下方空态 / 启用提示口径一致（缺失模型名时同样标注为历史记录）。
+    let ledger_on = enabled || enabled_flag;
+    let named_models = by.iter().filter(|m| !jstr(m, "model").is_empty()).count();
     let sub = if by.is_empty() {
-        if enabled || enabled_flag { "暂无用量记录".to_string() } else { "启用用量账本后可看按模型统计".to_string() }
-    } else {
+        if ledger_on { "暂无用量记录".to_string() } else { "启用用量账本后可看按模型统计".to_string() }
+    } else if ledger_on {
         format!("{} 个模型 · 按请求数排序", fmt_int(by.len() as i64))
+    } else {
+        let mut t = format!("{} 个模型 · 账本未启用，为历史缓存", fmt_int(by.len() as i64));
+        let missing = by.len().saturating_sub(named_models);
+        if missing > 0 {
+            t.push_str(&format!(" · {} 个条目缺少模型名", fmt_int(missing as i64)));
+        }
+        t
     };
     let body_top = head(app, ui, col, p, r, key, "模型热度", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
@@ -1300,7 +1320,7 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         return;
     }
     if rows_v.is_empty() {
-        empty_rich(p, body, col, Icon::BarChart, "暂无账本数据", if enabled || enabled_flag { "账本中还没有模型调用记录" } else { "启用用量账本后可看按模型统计" });
+        empty_rich(p, body, col, Icon::BarChart, "暂无账本数据", if ledger_on { "账本中还没有模型调用记录" } else { "启用用量账本后可看按模型统计" });
         return;
     }
     let lim = if mode == "detail" { 8 } else { 6 };

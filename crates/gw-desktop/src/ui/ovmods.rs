@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.530：图表第三十四轮细节精修（复核 v0.2.529；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.529 未回退：hero 紧凑按钮标签 fit_text（约 L524-525）、health 图例键宽预算 8px（约 L2033-2038）、traffic 明细浮层
+//!   `hh: f32 = (h + 12.0_f32).min((body.height() - 2.0).max(28.0))` 与逐行降级（约 L1445 / L1500-1510）均在原位；
+//! - hero 号池胶囊（约 L273-278 / L331-349）：超长号池名按左块可用宽 fit_text，左块极窄放不下整枚胶囊时让位给自检胶囊，不再越出左块右缘；
+//! - kpi 副读数（约 L717-729）：「/ N」按主读数实测宽后的剩余预算截断 / 省略，主读数接近瓦片右留白上限时副读数不再越出瓦片右缘；
+//! - traffic / health 模式轨道标签（约 L926-929 / L1748-1751）：按滑块宽 mr.width − 4 fit_text，极窄轨道下不再越格压到相邻模式标签；
+//! - health 明细视图行（约 L1943-1946）：键名色改用 tip_sub_c（与同卡其它明细 / 图例键同口径），极暗底 11.5pt 键更清晰，浅色不变。
 //! v0.2.529：图表第三十三轮细节精修（复核 v0.2.528；Id::new 保持 22、Id::unique 保持 2、request_repaint 保持 5，无新增常驻重绘）——
 //! - 复核 v0.2.528 未回退：traffic 脚注总数 `tot_budget` fit_text（约 L1268-1272）、分段轨 `seg_base` / `seg_w` 与 `seg` 标签 fit_text（约 L840-841 / L183-185）均在原位；
 //! - hero 紧凑单行快捷按钮（约 L502-514）：窄卡（< 700px）宽下限 70px 时图标 + 4 字 12.5pt 标签贴右缘 → 紧凑布局标签按「按钮实测宽 − 34px」fit_text，
@@ -270,7 +277,12 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let pill_h = 22.0;
     let st_label = "服务运行中";
     let st_w = pt::tw(p, st_label, &pt::bold_font(11.0)) + 24.0;
-    let bp_w = pt::tw(p, &balance_pool, &pt::ui_font(11.0)) + 18.0;
+    // v0.2.530：号池胶囊随左块可用宽截断 —— 后端返回超长号池名时旧式整串直绘越出左块右缘（常规宽度下左块恒放得下，
+    // 「号池：轮询」等 ≤ ~70px 文案像素不变）。
+    let bp_avail = left_max - (lx + st_w + 6.0);
+    let bp_budget = (bp_avail - 30.0).max(0.0);
+    let bp_show = if pt::tw(p, &balance_pool, &pt::ui_font(11.0)) > bp_budget { fit_text(p, &balance_pool, bp_budget, &pt::ui_font(11.0)) } else { balance_pool.clone() };
+    let bp_w = pt::tw(p, &bp_show, &pt::ui_font(11.0)) + 18.0;
     let st_pill: Option<(String, bool)> = if !selftest.is_null() {
         let ok = jbool(&selftest, "ok");
         let ms = jint(&selftest, "ms");
@@ -323,21 +335,25 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         x = pr.max.x + 6.0;
     }
     {
-        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w + 9.0, pill_h));
-        pt::glow(p, pr, 11, col.accent, if dark { 0.20 } else { 0.14 }, 9);
-        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-        // v0.2.521：同状态胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
-        let bp_a = if dark { 0.38 } else { 0.28 };
-        let bp_k = if dark { 0.30 } else { 0.40 };
-        let bp_c = pt::a(pt::mix(col.accent, col.border, bp_k), bp_a * (1.0 - bp_k) + bp_k);
-        pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, bp_c));
-        pt::top_hl(p, pr, 11, dark, 0.85);
-        let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
-        p.circle_filled(adc, 5.2, pt::a(col.accent, if dark { 0.16 } else { 0.13 }));
-        p.circle_filled(adc, 2.4, col.accent);
-        p.circle_filled(Pos2::new(adc.x - 0.55, adc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
-        pt::tl(p, &balance_pool, pr.min.x + 18.0, pr.center().y, 11.0, false, pt::mix(col.ink, col.accent, 0.45));
-        x = pr.max.x + 6.0;
+        // v0.2.530：左块极窄放不下「色点 + 号池名」时（bp_avail < 30）整枚胶囊让位，后续自检胶囊顶到该位，不再越出左块右缘。
+        let bp_pill_w = bp_w + 9.0;
+        if bp_pill_w <= bp_avail {
+            let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_pill_w, pill_h));
+            pt::glow(p, pr, 11, col.accent, if dark { 0.20 } else { 0.14 }, 9);
+            pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+            // v0.2.521：同状态胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
+            let bp_a = if dark { 0.38 } else { 0.28 };
+            let bp_k = if dark { 0.30 } else { 0.40 };
+            let bp_c = pt::a(pt::mix(col.accent, col.border, bp_k), bp_a * (1.0 - bp_k) + bp_k);
+            pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, bp_c));
+            pt::top_hl(p, pr, 11, dark, 0.85);
+            let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
+            p.circle_filled(adc, 5.2, pt::a(col.accent, if dark { 0.16 } else { 0.13 }));
+            p.circle_filled(adc, 2.4, col.accent);
+            p.circle_filled(Pos2::new(adc.x - 0.55, adc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
+            pt::tl(p, &bp_show, pr.min.x + 18.0, pr.center().y, 11.0, false, pt::mix(col.ink, col.accent, 0.45));
+            x = pr.max.x + 6.0;
+        }
     }
     if let Some((label, ok)) = &st_pill {
         let tw = pt::tw(p, label, &pt::ui_font(11.0));
@@ -705,13 +721,19 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         // v0.2.524：超大读数（如 123.4M）在极窄瓦片（宽 < ~100px）下按「瓦片宽 − 24px」fit_text 截断，不再越出瓦片右缘。
         let vtxt = fit_text(p, &vtxt, (cw - 24.0).max(16.0), &vfont);
         let vw = pt::tw(p, &vtxt, &vfont);
+        // v0.2.530：副读数（如「/ 123」「/ 1.2K」）与主读数并排时按同一右留白预算夹紧宽度 —— 主读数接近 cw − 24 上限时，
+        // 旧式仅按纯宽比较会把副读数尾部越出瓦片右缘；常规宽度（主 + 副 + 留白 < cw − 8）不截断、像素不变。
+        let tf_tot = pt::ui_font(13.0);
+        let tot_txt = if total.is_empty() {
+            String::new()
+        } else {
+            let tw_raw = pt::tw(p, total, &tf_tot);
+            let tot_budget = (cw - 8.0 - 15.0 - vw - 6.0).max(0.0);
+            if tw_raw <= tot_budget { total.clone() } else if tot_budget >= 16.0 { fit_text(p, total, tot_budget, &tf_tot) } else { String::new() }
+        };
         p.text(Pos2::new(draw.min.x + 15.0, vy), Align2::LEFT_CENTER, &vtxt, vfont, col.ink);
-        if !total.is_empty() {
-            let tf = pt::ui_font(13.0);
-            let tw = pt::tw(p, total, &tf);
-            if 15.0 + vw + 6.0 + tw < cw - 8.0 {
-                p.text(Pos2::new(draw.min.x + 15.0 + vw + 6.0, vy + 6.0), Align2::LEFT_CENTER, total, tf, col.muted);
-            }
+        if !tot_txt.is_empty() {
+            p.text(Pos2::new(draw.min.x + 15.0 + vw + 6.0, vy + 6.0), Align2::LEFT_CENTER, &tot_txt, tf_tot, col.muted);
         }
         let hf = pt::ui_font(11.0);
         // v0.2.524：提示行可用宽下限 8px（旧式 cw < 42px 时为负预算），极窄瓦片不再把 fit_text 喂进负宽。
@@ -908,7 +930,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if !active && hov {
             pt::boxed(pa, mr, 6, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
+        // v0.2.530：极窄模式轨道（前序模式滑块滑出裁剪区 / 轨道被内容区夹窄）下标签按滑块宽 mr.width − 4 fit_text，不再越格压到相邻标签；
+        // 常规宽度（标签宽 + 16 ≥ 文案宽）整串直绘、像素不变。
+        let l_txt = fit_text(p, label, (mr.width() - 4.0).max(8.0), &mf);
+        p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -1728,7 +1753,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         if !active && hov {
             pt::boxed(pa, mr, 8, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
+        // v0.2.530：与流量模式轨道同口径 —— 极窄健康卡轨道下标签按滑块宽 mr.width − 4 fit_text，常规宽度整串直绘不变。
+        let l_txt = fit_text(p, label, (mr.width() - 4.0).max(8.0), &mf);
+        p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -1932,7 +1959,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let k_budget = (body.max.x - 6.0 - vw_row - (body.min.x + 15.0)).max(12.0);
                 let kf_row = pt::ui_font(11.5);
                 let ktxt = fit_text(p, &k, k_budget, &kf_row);
-                p.text(Pos2::new(body.min.x + 11.0, yy), Align2::LEFT_CENTER, &ktxt, kf_row, col.muted);
+                // v0.2.530：键列色与同卡其它明细行 / 图例键对齐（深色 tip_sub_c 向 ink 靠拢少许），极暗底 11.5pt 键名更清晰、与右侧值层级更分明；浅色不变。
+                p.text(Pos2::new(body.min.x + 11.0, yy), Align2::LEFT_CENTER, &ktxt, kf_row, ch::tip_sub_c(col));
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, &vtxt, vf_row, pt::mix(col.ink, col.accent, 0.18));
                 if yy + 14.0 < body.max.y {
                     p.hline(egui::Rangef::new(body.min.x + 11.0, body.max.x - 2.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, 0.35)));

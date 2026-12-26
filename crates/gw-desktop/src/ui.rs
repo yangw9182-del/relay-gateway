@@ -5,6 +5,7 @@
 //! - 只有窗口真正在绘制（最近 2 秒内 ui 被调用过）时才定时轮询，最小化/隐藏到托盘后零请求；
 //! - 重接口（模型列表 / 插件市场）长 TTL，避免反复拉大 JSON；列表全部服务端分页/搜索。
 //! - v0.2.524：悬停/按压打磨沿用各响应既有子盐，egui Id 构造保持 34 处（不新增），不新增常驻重绘。
+//! - v0.2.530：细节打磨 —— 筛选工具条窄容器可换行（仍复用既有控件 Id 子盐，不新增 Id）、KPI 主数字零值/占位弱化统一（台账/流水/签到/模型/出口池/调用历史）、模型表空值兜底、调用历史与密钥表操作行自适应换行、分页条页码胶囊窄宽防溢出。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -3097,7 +3098,10 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
                     );
                     ui.label(RichText::new(label).size(11.8).strong().color(col.muted));
                 });
-                ui.label(RichText::new(value).size(25.2).strong().color(col.ink));
+                // v0.2.530：主数字颜色随语义色调统一 —— 色调已为 muted（零值 / 未加载 / 占位）时主数字同步降为 muted，
+                // 与标签 / 说明一起弱化；其余色调（ok / warn / info / accent / ink）主数字仍保持墨色，读数对比不变。
+                let val_col = if tint == col.muted { col.muted } else { col.ink };
+                ui.label(RichText::new(value).size(25.2).strong().color(val_col));
                 if !sub.is_empty() {
                     ui.label(RichText::new(sub).size(11.2).color(col.muted));
                 }
@@ -4257,10 +4261,32 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })), StrokeKind::Inside);
     pt::top_hl(&p, cr, 8, dark, 0.95);
     p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
-    p.text(Pos2::new(cr.min.x + 14.0, cy), Align2::LEFT_CENTER, &format!("{}", page), pt::bold_font(12.5), col.accent);
+    // v0.2.530：窄容器 / 大页码防溢出 —— 页码胶囊固定 72 宽，页码位数多时「/ N 页」不再伸出胶囊右缘，
+    // 完整页码仍由胶囊悬停提示给出；常规宽度（1-3 位页码）文案与位置完全不变。
     let pg_s = format!("{}", page);
-    let pw1 = pt::tw(&p, &pg_s, &pt::bold_font(12.5));
-    p.text(Pos2::new(cr.min.x + 14.0 + pw1 + 4.0, cy), Align2::LEFT_CENTER, &format!("/ {} 页", pages), pt::ui_font(11.5), col.muted);
+    let pg_f = pt::bold_font(12.5);
+    let tail_s = format!("/ {} 页", pages);
+    let tail_f = pt::ui_font(11.5);
+    let pw1 = pt::tw(&p, &pg_s, &pg_f);
+    let tail_x = cr.min.x + 14.0 + pw1 + 4.0;
+    let tail_max = cr.max.x - 5.0 - tail_x;
+    p.text(Pos2::new(cr.min.x + 14.0, cy), Align2::LEFT_CENTER, &pg_s, pg_f, col.accent);
+    if tail_max > 0.0 {
+        let tail_show = if pt::tw(&p, &tail_s, &tail_f) <= tail_max {
+            tail_s
+        } else {
+            // 放不下时只保留末尾「页」字（连它也放不下则不画；顺带兼容「/ 12345 页」这类 5 位以上页码）。
+            let short = tail_s.find('页').map(|i| tail_s[i..].to_string()).unwrap_or_default();
+            if pt::tw(&p, &short, &tail_f) <= tail_max {
+                short
+            } else {
+                String::new()
+            }
+        };
+        if !tail_show.is_empty() {
+            p.text(Pos2::new(tail_x, cy), Align2::LEFT_CENTER, &tail_show, tail_f, col.muted);
+        }
+    }
     ui.interact(cr, egui::Id::new(("rg_pager_page", offset, total)), Sense::hover())
         .on_hover_text(format!("第 {} 页，共 {} 页（每页 {} 条）", page, pages, group_num(limit as i64)));
     if chip_x - 12.0 > x {
@@ -5224,7 +5250,9 @@ impl NativeApp {
         let mut alive = self.groups_alive;
         let mut enabled = self.groups_enabled;
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
-        ui.horizontal(|ui| {
+        // v0.2.530：筛选工具条窄容器下自动换行，避免「仅存活 / 仅启用」芯片与计数胶囊被裁出视口；常规宽度仍在同一行。
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索站点名 / 路径 / 备注…", &mut q, &mut q_changed);
             let mut a2 = alive;
             let mut e2 = enabled;
@@ -5450,7 +5478,9 @@ impl NativeApp {
         let mut status_changed = false;
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         const ST: [&str; 5] = ["全部状态", "可用", "冷却中", "已停用", "失败"];
-        ui.horizontal(|ui| {
+        // v0.2.530：筛选工具条窄容器下自动换行，避免状态下拉与汇总胶囊被裁出视口；常规宽度仍在同一行。
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索账号 / 站点…", &mut q, &mut q_changed);
             if let Some(i) = dropdown(ui, col, "acc_status", 110.0, &ST, status) {
                 if i != status {
@@ -6735,11 +6765,12 @@ impl NativeApp {
         let total_models = all_rows.len() as i64;
         let avg_spell = if total_models > 0 { spell_sum as f64 / total_models as f64 } else { 0.0 };
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", group_num(alive_models)), col.accent);
-            kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), col.info());
+            // v0.2.530：模型键 / 拼写别名 / 已暴露为零（未加载或空表）时色调降 muted，与其它页零值 KPI 弱化口径统一；非零口径不变。
+            kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", group_num(alive_models)), if total_models > 0 { col.accent } else { col.muted });
+            kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), if spell_sum > 0 { col.info() } else { col.muted });
             let alive_tint = if alive_sum > 0 { col.ok() } else { col.muted };
             kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", group_num(free_n)), alive_tint);
-            let exp_tint = if exposed_n > 0 { col.warn() } else { col.info() };
+            let exp_tint = if exposed_n > 0 { col.warn() } else if total_models > 0 { col.info() } else { col.muted };
             kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, exp_tint);
         });
         ui.add_space(6.0);
@@ -6869,7 +6900,9 @@ impl NativeApp {
                             ui.label(RichText::new(trunc(mkey, 52)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
                         });
                     chip_lit(ui.painter(), mk_chip.response.rect, 6, col.dark);
-                    ui.label(RichText::new(trunc(mname, 34)).size(11.6).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(mname);
+                    // v0.2.530：模型名缺失时不再留空单元格 —— 与总览 / 监控流水 / 调用历史同口径标明「（未知模型）」，悬停提示同样给出兜底文案。
+                    let mname_raw = if mname.trim().is_empty() { "（未知模型）" } else { mname };
+                    ui.label(RichText::new(trunc(mname_raw, 34)).size(11.6).color(if mname.trim().is_empty() { col.muted } else { pt::a(col.muted, 0.92) }).monospace()).on_hover_text(mname_raw);
                     let sp = jint(m, "spellings_count");
                     // v0.2.451：拼写数改为语义芯片（>0 信息色，0 弱化短横线）。
                     if sp > 0 {
@@ -6896,7 +6929,8 @@ impl NativeApp {
                     }
                     let al = jint(m, "accounts_alive");
                     // v0.2.451：存活账号改为语义芯片（有存活→成功色，否则→危险色）。
-                    let al_tone = if al > 0 { col.ok() } else { col.bad() };
+                    // v0.2.530：数据未加载（data 为空）时存活账号 0 不再亮危险红，改 muted；数据已加载但确无存活仍用 bad 提示不可调度。
+                    let al_tone = if al > 0 { col.ok() } else if data.is_null() { col.muted } else { col.bad() };
                     let al_txt = group_num(al);
                     let al_tip = if al > 0 { format!("当前存活账号数：{} 个", group_num(al)) } else { "暂无存活账号可调度".to_string() };
                     // v0.2.506：存活账号芯片补微落影 + 玻璃受光，与拼写数芯片一致。
@@ -6944,6 +6978,8 @@ impl NativeApp {
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
         let summary = calls_doc.get("summary").unwrap_or(&Value::Null);
         ui.columns(4, |cols| {
+            // v0.2.530：调用记录未加载（calls_doc 为空）时 Token 主数字显示「—」并降 muted；
+            // 签到快照尚未返回（ck 为空）时签到状态同样显示「—」且不再亮 ok 绿，避免空数据下被误读为「签到成功 0 站 / 当前无失败」。
             let lg_tot = jint(summary, "total");
             // v0.2.487：恢复口径 —— 至少失败一次后重试最终成功的次数与恢复率。
             let lg_rec = jint(summary, "recovered");
@@ -7010,10 +7046,15 @@ impl NativeApp {
                     lg_lat_sub.push_str(&format!(" · {}", ps.join(" · ")));
                 }
             }
-            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 { col.ink } else { col.muted });
-            kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), if lg_tot > 0 { col.info() } else { col.muted });
+            // v0.2.530：零调用 / 均耗时缺失时平均延迟「—」降 muted、有数据仍为 ink，与调用历史 KPI 同口径。
+            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 && lg_avg > 0 { col.ink } else { col.muted });
+            let lg_tok_val = jint(summary, "prompt_tokens") + jint(summary, "completion_tokens");
+            kpi(&mut cols[2], col, "Token", &if calls_doc.is_null() { "—".to_string() } else { group_num(lg_tok_val) }, &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), if lg_tot > 0 && lg_tok_val > 0 { col.info() } else { col.muted });
             let ck_fail_l = jint(&ck, "failing");
-            kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))), &format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" }), if ck_fail_l > 0 { col.warn() } else { col.ok() });
+            // v0.2.530：签到快照尚未返回（ck 为空）时主数字显示「—」且色调降 muted，不再显示成功绿（会被误读为「当前无失败」）或假「0 / 0」；有快照后口径不变。
+            let ck_st_tint = if ck.is_null() { col.muted } else if ck_fail_l > 0 { col.warn() } else { col.ok() };
+            let ck_st_val = if ck.is_null() { "—".to_string() } else { format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))) };
+            kpi(&mut cols[3], col, "签到状态", &ck_st_val, &format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" }), ck_st_tint);
         });
         ui.add_space(6.0);
         // v0.2.482：筛选栏 —— 关键字搜索 + 仅看失败 + 清空筛选 + 命中计数（/api/calls 的 q / only_fail）。
@@ -7024,7 +7065,9 @@ impl NativeApp {
         let mut lclear = false;
         let mut lproto = self.logs_protocol.clone();
         let mut lproto_changed = false;
-        ui.horizontal(|ui| {
+        // v0.2.530：筛选工具条窄容器下自动换行，避免协议下拉 /「仅看失败」/ 命中胶囊被裁出视口；常规宽度仍在同一行。
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索模型 / 账号 / 备注 / 网关分组…", &mut lq, &mut lq_changed);
             {
                 let (mut pvals, mut plabs) = proto_filter_opts(jarr(&calls_doc, "calls"), "protocol", &PROTO_FILTER_PRESET);
@@ -7351,7 +7394,8 @@ impl NativeApp {
                     hs_lat_sub.push_str(&format!(" · {}", ps.join(" · ")));
                 }
             }
-            kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 { col.ink } else { col.muted });
+            // v0.2.530：零调用 / 无样本时平均延迟主数字「—」降 muted（原 col.ink 仍亮），与其余零值 KPI 弱化口径一致；有样本仍为 ink。
+            kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 && hs_avg > 0 { col.ink } else { col.muted });
             let hs_gtps = jf(&sum, "gen_tps_avg");
             let mut hs_tok_sub = format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens")));
             if st > 0 && hs_gtps > 0.0 {
@@ -7359,7 +7403,8 @@ impl NativeApp {
             }
             kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &hs_tok_sub, if st > 0 { col.info() } else { col.muted });
             let cost_sum = jf(&sum, "cost_usd");
-            let cost_tint = if cost_sum > 0.0 { col.ok() } else if st > 0 { col.info() } else { col.muted };
+            // v0.2.530：累计费用零值（无计费调用或未加载）降 muted，与「零值 KPI 弱化」口径统一；有费用仍为 ok 绿。
+            let cost_tint = if cost_sum > 0.0 { col.ok() } else { col.muted };
             let cost_sub = if st > 0 { format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))) } else { "暂无费用记录".to_string() };
             kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", cost_sum), &cost_sub, cost_tint);
         });
@@ -7379,7 +7424,9 @@ impl NativeApp {
             .filter_map(|v| v.as_str().map(|x| x.to_string()))
             .filter(|x| !x.is_empty())
             .collect();
-        ui.horizontal(|ui| {
+        // v0.2.530：筛选工具条窄容器下自动换行，避免供应商 / 协议下拉与「仅看失败」/ 结果胶囊被裁出视口；常规宽度仍在同一行。
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索模型 / 账号 / 供应商 / 备注…", &mut hq, &mut hq_changed);
             let mut popts: Vec<&str> = Vec::with_capacity(prov_list.len() + 1);
             popts.push("全部供应商");
@@ -7666,7 +7713,9 @@ impl NativeApp {
             let ck_sites = jint(&ck, "sites");
             let ck_ok = jint(&ck, "ok_today");
             let ck0_tint = if ck_sites > 0 || ck_ok > 0 { col.accent } else { col.muted };
-            kpi(&mut cols[0], col, "站点 / 今日成功", &format!("{} / {}", group_num(ck_sites), group_num(ck_ok)), &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), ck0_tint);
+            // v0.2.530：签到快照未加载（ck 为空）时主数字显示「—」而非「0 / 0」，与调用历史 / 总览零值占位口径一致。
+            let ck0_val = if ck.is_null() { "—".to_string() } else { format!("{} / {}", group_num(ck_sites), group_num(ck_ok)) };
+            kpi(&mut cols[0], col, "站点 / 今日成功", &ck0_val, &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), ck0_tint);
             let ck_fail = jint(&ck, "failing");
             let ck_running = jbool(&ck, "running");
             let ck_deg = jbool(&ck, "degraded");
@@ -7691,7 +7740,9 @@ impl NativeApp {
         let mut filter = self.sites_filter;
         let mut filter_changed = false;
         const FL: [&str; 6] = ["全部", "待签到", "跳过", "失败", "走网关", "大额"];
-        ui.horizontal(|ui| {
+        // v0.2.530：筛选工具条窄容器下自动换行，避免「立即签到 / 试运行」按钮与分布胶囊被裁出视口；常规宽度仍在同一行。
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索站点名 / 域名…", &mut q, &mut q_changed);
             if let Some(i) = dropdown(ui, col, "site_filter", 100.0, &FL, filter) {
                 if i != filter {
@@ -7910,14 +7961,18 @@ impl NativeApp {
         }
         let stats = data.get("stats").cloned().unwrap_or(Value::Null);
         ui.columns(5, |cols| {
-            kpi(&mut cols[0], col, "代理总数", &group_num(jint(&stats, "total")), "全部来源", col.ink);
+            // v0.2.530：出口池为零时各项 KPI 色调随零值弱化（总数为 0 不再用 ink、存活 0 不再亮 ok 绿、国内 / 海外为 0 时降 muted），
+            // 与账号 / 模型 / 流水页零值 KPI 口径统一；非零口径不变（总数有值时仍为 ink）。
             let pool_total = jint(&stats, "total").max(0);
             let pool_alive = jint(&stats, "alive").max(0);
-            let alive_tint = if pool_total > 0 && pool_alive < pool_total { col.warn() } else { col.ok() };
+            kpi(&mut cols[0], col, "代理总数", &group_num(pool_total), "全部来源", if pool_total > 0 { col.ink } else { col.muted });
+            let alive_tint = if pool_total > 0 && pool_alive < pool_total { col.warn() } else if pool_total > 0 { col.ok() } else { col.muted };
             let alive_sub = if pool_total > 0 { format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64) } else { "最近验证通过".to_string() };
             kpi(&mut cols[1], col, "存活", &group_num(pool_alive), &alive_sub, alive_tint);
-            kpi(&mut cols[2], col, "国内出口", &group_num(jint(&stats, "cn")), "CN", col.accent);
-            kpi(&mut cols[3], col, "海外出口", &group_num(jint(&stats, "foreign")), &format!("未知地区 {}", group_num(jint(&stats, "unknown_region"))), col.info());
+            let pool_cn = jint(&stats, "cn");
+            let pool_fg = jint(&stats, "foreign");
+            kpi(&mut cols[2], col, "国内出口", &group_num(pool_cn), "CN", if pool_cn > 0 { col.accent } else { col.muted });
+            kpi(&mut cols[3], col, "海外出口", &group_num(pool_fg), &format!("未知地区 {}", group_num(jint(&stats, "unknown_region"))), if pool_fg > 0 { col.info() } else { col.muted });
             let schemes = data.get("schemes").cloned().unwrap_or(Value::Null);
             let sch_http = jint(&schemes, "http");
             let sch_socks = jint(&schemes, "socks");
@@ -10822,8 +10877,9 @@ impl NativeApp {
                         } else {
                             pill(ui, col, "停用", col.muted);
                         }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                        // v0.2.530：操作按钮组在窄列 / 窄表格下自动换行，避免「删除」被挤压出视口；常规宽度仍同一行。
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                             if btn_small(ui, col, if on { "停用" } else { "启用" })
                                 .on_hover_text(if on { "停用该子密钥：暂停其调用（可随时重新启用）" } else { "启用该子密钥：恢复其调用" })
                                 .clicked()
