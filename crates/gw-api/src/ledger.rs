@@ -658,7 +658,9 @@ impl LedgerStore {
                     let cost = finite_or_zero(cost);
                     Ok(json!({
                         "requests": total,
-                        "ok_rate": if total > 0 { oks as f64 / total as f64 } else { 1.0 },
+                        // v0.2.516：异常库 ok>total / 负数时旧 ok_rate 也按 clamp 后的口径算，
+                        // 不再出现 >1 的成功率；正常数据（0<=oks<=total）逐位不变。
+                        "ok_rate": if total_u > 0 { ok_u as f64 / total_u as f64 } else { 1.0 },
                         "ok_pct": ok_pct_of(ok_u, total_u),
                         "ok_count": ok_u,
                         "fail": fail_u,
@@ -781,7 +783,10 @@ impl LedgerStore {
             "recent_total": recent_total,
             "offset": recent_offset,
             "limit": recent_limit,
-            "has_more": (recent_offset as u64).saturating_add(recent.len() as u64) < recent_total,
+            "has_more": u64::try_from(recent_offset)
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(recent.len()).unwrap_or(u64::MAX))
+                < recent_total,
             "pricing": pricing,
             "pricing_total": pricing_total,
         }))
@@ -1168,5 +1173,67 @@ mod tests {
         assert_eq!(ok_row["cost_usd"], 0.5);
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_overview_ok_rate_is_clamped_for_anomalous_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_516_okrate_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        {
+            let conn = init_db(&dir.join("usage_ledger.db")).expect("init db");
+            // 异常行：ok=3 但只有 1 条请求；另插一条 ok=-1（负数）。
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,'p','a','m','chat',1,1,0,10,20,3,0.0,NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (2,'p','a','m','chat',1,1,0,10,20,-1,0.0,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, None).unwrap();
+        let v = store.query_analytics().expect("analytics");
+        let ov = &v["overview"];
+        // total=2，SUM(ok)=2 => ok_u=2，ok_rate=2/2=1.0 且不超过 1；ok_pct=100。
+        assert!((ov["ok_rate"].as_f64().unwrap() - 1.0).abs() < 1e-9, "ok_rate={}", ov["ok_rate"]);
+        assert_eq!(ov["ok_pct"], 100.0);
+        assert_eq!(ov["ok_count"], 2);
+        assert_eq!(ov["fail"], 0);
+
+        // 再插一条异常：ok=5、总请求=1（单独库），ok_rate 必须夹到 1.0 而不是 5.0。
+        let dir2 = std::env::temp_dir().join(format!(
+            "gw_ledger_516_okrate2_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir2);
+        {
+            let conn = init_db(&dir2.join("usage_ledger.db")).expect("init db");
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,'p','a','m','chat',1,1,0,10,20,5,0.0,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let store2 = LedgerStore::open_lazy(&dir2);
+        store2.set_enabled(true, None).unwrap();
+        let v2 = store2.query_analytics().expect("analytics2");
+        let ov2 = &v2["overview"];
+        assert_eq!(ov2["requests"], 1);
+        assert_eq!(ov2["ok_rate"], 1.0, "ok_rate 不得超过 1：{}", ov2["ok_rate"]);
+        assert_eq!(ov2["ok_pct"], 100.0);
+        assert_eq!(ov2["ok_count"], 1);
+        assert_eq!(ov2["fail"], 0);
+        store.set_enabled(false, None).unwrap();
+        store2.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

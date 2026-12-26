@@ -1,4 +1,5 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.516：traffic 柱状视图 60 分钟窗口抽稀改为「按 step 合并相邻分钟桶求和」（30 柱覆盖全部 60 桶、总量不漏算，hint 标「N 分钟合并」）。
 //! v0.2.515：traffic 柱状视图 60 分钟窗口按 ceil 步长抽稀（覆盖完整窗口）；明细浮层宽度下限 48 → 24，极窄内容区不越出右缘。
 
 mod extra;
@@ -862,26 +863,39 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let n = buckets.len().min(48);
             // v0.2.515：步长向上取整 —— 60 分钟窗口（60 桶）此前 n=48 时 60/48=1，只取最新 48 桶而丢掉最早 12 分钟；
             // 改为 ceil(60/48)=2，均匀抽 30 柱覆盖完整 60 分钟窗口；≤48 桶时 step 仍为 1，行为不变。
-            let step = buckets.len().div_ceil(n.max(1));
-            let rows: Vec<ch::Row> = buckets
-                .iter()
-                .rev()
-                .step_by(step.max(1))
-                .take(n)
-                .map(|b| {
-                    // v0.2.499：柱状视图带紧凑数值，宽槽时显示柱顶值，悬停浮层显示完整读数。
-                    let c = b.1 + b.2;
-                    let txt = fmt_compact(c);
-                    let colr = if b.2 > b.1 && b.2 > 0.0 { Tone::Rose.c500() } else { Tone::Green.c500() };
-                    // v0.2.504：悬停浮层第三行给出该桶成功 / 失败 / 成功率，信息密度更实用。
-                    let hint = if c > 0.0 {
-                        format!("成功 {} · 失败 {} · 成功 {:.1}%", fmt_compact(b.1), fmt_compact(b.2), (b.1 / c * 100.0).clamp(0.0, 100.0))
-                    } else {
-                        "该分钟桶无请求".to_string()
-                    };
-                    ch::Row::new(fmt_hm(b.0), c, txt, colr).with_hint(hint)
-                })
-                .collect();
+            // v0.2.516：抽稀改按窗口分档采样 —— 每柱聚合连续 step 个分钟桶（ok / fail 求和），而不是只取其中 1 桶；
+            // 60 分钟窗口 2 桶合并后 30 柱完整覆盖 60 桶（请求总量与窗口一致，不再漏算被跳过桶的流量），
+            // 同时把 ts 取该段最新桶；step == 1（≤ 48 桶）时与旧版逐桶一一对应，结果完全一致。
+            let step = buckets.len().div_ceil(n.max(1)).max(1);
+            let mut rows: Vec<ch::Row> = Vec::with_capacity(buckets.len().div_ceil(step));
+            let mut seg_end = buckets.len();
+            while seg_end > 0 && rows.len() < n {
+                let seg_start = seg_end.saturating_sub(step);
+                let seg = &buckets[seg_start..seg_end];
+                let mut sok = 0.0f64;
+                let mut sfail = 0.0f64;
+                let mut ts = 0i64;
+                for b in seg {
+                    sok += b.1.max(0.0);
+                    sfail += b.2.max(0.0);
+                    ts = ts.max(b.0);
+                }
+                // v0.2.499：柱状视图带紧凑数值，宽槽时显示柱顶值，悬停浮层显示完整读数。
+                let c = sok + sfail;
+                let txt = fmt_compact(c);
+                let colr = if sfail > sok && sfail > 0.0 { Tone::Rose.c500() } else { Tone::Green.c500() };
+                // v0.2.504：悬停浮层第三行给出该桶成功 / 失败 / 成功率，信息密度更实用。
+                // v0.2.516：合并桶（step > 1）时在 hint 末尾注明「N 分钟合并」，避免用户把聚合值误读为单分钟峰值。
+                let hint = if c > 0.0 {
+                    let base_h = format!("成功 {} · 失败 {} · 成功 {:.1}%", fmt_compact(sok), fmt_compact(sfail), (sok / c * 100.0).clamp(0.0, 100.0));
+                    if seg.len() > 1 { format!("{base_h} · {} 分钟合并", seg.len()) } else { base_h }
+                } else {
+                    "该分钟桶无请求".to_string()
+                };
+                rows.push(ch::Row::new(fmt_hm(ts), c, txt, colr).with_hint(hint));
+                seg_end = seg_start;
+            }
+            rows.reverse();
             ch::vbar(p, chart, &rows, col);
         }
         "bar" => {

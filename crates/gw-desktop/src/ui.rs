@@ -3803,6 +3803,9 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     // v0.2.513：按下态（主键压住开关行）判定，用于轨道压暗与滑块投影加深；不新增 Id。
     let pressed = resp.is_pointer_button_down_on();
+    // v0.2.516：按下压暗改 80ms 短缓动（沿用响应 Id 子盐 tgprs，与分页键 pprs / 搜索清空 sbprs 同节奏），
+    // 旧版按下 / 松手时轨道与滑块投影瞬跳；仅过渡期重绘，静止不常驻。
+    let tprs = ui.ctx().animate_bool_with_time(resp.id.with("tgprs"), pressed, 0.08);
     // v0.2.502：开关行悬停时行底淡染强调色 + 顶部柔光，作为「整行可点」的玻璃态反馈。
     let tv_hv = ui.ctx().animate_bool_with_time(resp.id.with("tghov"), resp.hovered() || pressed, 0.12);
     let wash_r = rect.expand2(Vec2::new(6.0, 2.0));
@@ -3819,8 +3822,9 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let base = pt::mix(off, col.accent, t);
     // v0.2.512：开关轨道悬停提亮与标签淡染都随既有 tv_hv 缓动，不再瞬切（不新增 Id / 不常驻重绘）。
     let fill = if tv_hv > 0.004 { pt::mix(base, col.accent, (if *on { 0.22 } else { 0.30 }) * tv_hv) } else { base };
-    // v0.2.513：按下时轨道向 ink 轻压一档，松手即回（仅重绘期生效，不新增 Id）。
-    let fill = if pressed { pt::mix(fill, col.ink, if col.dark { 0.12 } else { 0.07 }) } else { fill };
+    // v0.2.513：按下时轨道向 ink 轻压一档，松手即回（不新增 Id）。
+    // v0.2.516：压暗强度随 tprs 缓动，避免按住 / 松开瞬间轨道亮度跳变。
+    let fill = if tprs > 0.004 { pt::mix(fill, col.ink, (if col.dark { 0.12 } else { 0.07 }) * tprs) } else { fill };
     // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
     // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
     pt::shadow(p, track, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 46 } else { 16 }));
@@ -3835,7 +3839,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     if t > 0.04 {
         p.circle_filled(c, 9.6, pt::a(col.accent, 0.16 * t));
     }
-    p.circle_filled(c + Vec2::new(0.0, 1.0), if pressed { 8.1 } else { 7.8 }, Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 54 } else { 30 }));
+    p.circle_filled(c + Vec2::new(0.0, 1.0), 7.8 + 0.3 * tprs, Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 54 } else { 30 }));
     p.circle_filled(c, 7.0, Color32::WHITE);
     p.circle_stroke(c, 7.0, Stroke::new(1.0, pt::a(col.accent, 0.30 * t)));
     let ty = rect.center().y - galley.size().y / 2.0;
@@ -4591,9 +4595,12 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // v0.2.511：悬停 / 展开态反馈改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），与输入框 / 词条悬停节奏统一。
     let dhv = ui.ctx().animate_bool_with_time(resp.id.with("ddhov"), hov || held, 0.12);
     let dopen = ui.ctx().animate_bool_with_time(resp.id.with("ddopen"), open, 0.12);
+    // v0.2.516：按住时的强调色叠加改 80ms 短缓动（沿用响应 Id 子盐 ddprs，不新增 Id）。
+    // 旧版在已悬停（dhv≈1）时按下，base_t 直接从 hover 跳到混色口径，底会瞬跳一档；改为由 ddprs 驱动并按 dhv 一起淡入淡出。
+    let dprs = ui.ctx().animate_bool_with_time(resp.id.with("ddprs"), held && !open, 0.08);
     let dact = dhv.max(dopen);
     let base_fill = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
-    // v0.2.512：按住瞬间（held）在悬停底上再叠一档极淡强调色，点按反馈更明确；随 dhv 缓动，松手即回。
+    // v0.2.512：按住瞬间（held）在悬停底上再叠一档极淡强调色，点按反馈更明确；松手即回。
     let fill = if open {
         col.accent_soft(if dark { 40 } else { 26 })
     } else if dhv > 0.004 {
@@ -4601,11 +4608,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         // v0.2.514：复核发现外层 pt::mix 仍会丢弃 alpha（上轮修复实际未改变输出，按住时 = hover 向 accent 硬混 0.45，偏重）；
         // 改为全程在「不透明色」上按 accent_soft 的真实透明度（深 56/255、浅 40/255）把强调色混进 hover 底，再随 dhv 缓动，
         // 与展开态 accent_soft(40/26) 的视觉强度同档，深浅主题都不再出现整块纯色底。
-        let base_t = if held {
-            pt::mix(col.hover(), col.accent, if dark { 56.0 } else { 40.0 } / 255.0)
-        } else {
-            col.hover()
-        };
+        let base_t = pt::mix(col.hover(), col.accent, (if dark { 56.0 } else { 40.0 } / 255.0) * dprs);
         pt::mix(base_fill, base_t, dhv)
     } else {
         base_fill

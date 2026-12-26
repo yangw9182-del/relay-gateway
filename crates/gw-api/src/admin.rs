@@ -828,6 +828,19 @@ const LIST_MAX_OFFSET: usize = 1_000_000;
 const CALLHIST_HISTORY_MAX_LIMIT: usize = 500;
 const CALLHIST_EXPORT_MAX_LIMIT: usize = 50_000;
 
+/// v0.2.516：`/api/logs` 诊断读文件尾部的边界常量。
+/// - `LOG_TAIL_DEFAULT_LINES`：缺省返回的尾部行数；
+/// - `LOG_TAIL_MAX_LINES`：单次最多扫描的行数（限制内存与磁盘读取）；
+/// - `LOG_TAIL_MAX_READ_BYTES`：单次最多读取的字节数（从文件尾部倒读，不加载整文件）；
+/// - `LOG_LINE_MAX_CHARS`：单行最多保留的字符数（防止超长日志行撑爆响应）。
+const LOG_TAIL_DEFAULT_LINES: usize = 200;
+const LOG_TAIL_MAX_LINES: usize = 2000;
+const LOG_TAIL_MAX_READ_BYTES: u64 = 1024 * 1024;
+const LOG_LINE_MAX_CHARS: usize = 4096;
+
+/// v0.2.516：`/api/logs` 仅允许读取固定日志文件名，避免路径穿越。
+const LOG_FILE_NAME: &str = "rust_gateway.log";
+
 /// 统一解析列表端点的 `limit`：缺省/非法回落默认值，并钳到 `[1, max]`。
 fn list_limit_from(q: &HashMap<String, String>, default: usize, max: usize) -> usize {
     q.get("limit")
@@ -875,6 +888,143 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
     p
+}
+
+/// v0.2.516：从日志文件尾部只读读取最多 `max_bytes` 字节，再按行切分。
+///
+/// 不加载整文件：`seek(End(-max_bytes))` 后只读一块；若从中间截断，首个不完整行丢弃。
+/// 返回 `(完整行（按文件顺序）, 是否发生字节截断, 是否发生行截断)`。
+fn read_log_tail_lines(
+    path: &std::path::Path,
+    max_bytes: u64,
+    max_lines: usize,
+) -> std::io::Result<(Vec<String>, bool, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let read_from = size.saturating_sub(max_bytes);
+    let byte_truncated = read_from > 0;
+    f.seek(SeekFrom::Start(read_from))?;
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut parts: Vec<&str> = text.split('\n').collect();
+    // 文件以换行结尾时 split 末尾会多出一个空串，丢弃它（不是日志行）。
+    if parts.last().is_some_and(|s| s.is_empty()) {
+        parts.pop();
+    }
+    if byte_truncated {
+        // 从文件中间开始读：首个 `\n` 之前是不完整行，丢弃；只剩一段说明整块都在一行里。
+        if !parts.is_empty() {
+            parts.remove(0);
+        }
+    }
+    let mut lines: Vec<String> = parts
+        .iter()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    let line_truncated = lines.len() > max_lines;
+    if line_truncated {
+        lines.drain(0..lines.len() - max_lines);
+    }
+    Ok((lines, byte_truncated, line_truncated))
+}
+
+/// v0.2.516：按行过滤后的统一分页（纯函数，便于单测）。
+/// `offset`/`limit` 均已钳制；从最新（尾部）向前翻页后再还原为文件顺序。
+fn paged_log_lines(
+    lines: Vec<String>,
+    offset: usize,
+    limit: usize,
+) -> (Vec<String>, usize, bool) {
+    let total = lines.len();
+    let mut rev = lines.into_iter().rev();
+    if offset > 0 {
+        rev.by_ref().take(offset).for_each(drop);
+    }
+    let page: Vec<String> = rev.take(limit).collect();
+    let returned = page.len();
+    let page: Vec<String> = page.into_iter().rev().collect();
+    (page, total, page_has_more(offset, returned, u64::try_from(total).unwrap_or(u64::MAX)))
+}
+
+/// v0.2.516：诊断日志行过滤（level 子串 + q 不区分大小写），空条件不过滤。
+fn filter_log_lines(lines: Vec<String>, level: &str, needle: &str) -> Vec<String> {
+    let level = level.trim();
+    let needle = needle.trim().to_lowercase();
+    lines
+        .into_iter()
+        .filter(|l| level.is_empty() || l.contains(level))
+        .filter(|l| needle.is_empty() || l.to_lowercase().contains(&needle))
+        .map(|mut l| {
+            if l.chars().count() > LOG_LINE_MAX_CHARS {
+                l = l.chars().take(LOG_LINE_MAX_CHARS).collect::<String>() + "…";
+            }
+            l
+        })
+        .collect()
+}
+
+/// `GET /api/logs?limit=&offset=&level=&q=` — 只读诊断端点：读取 `rust_gateway.log` 尾部。
+///
+/// v0.2.516：不新增常驻 tracing layer/环形缓冲（保持空闲 CPU 与内存零开销），
+/// 每次请求按需读文件尾部；`limit` 钳到 `[1, LOG_TAIL_MAX_LINES]`，
+/// `offset` 沿用统一列表上限；`level` 做行内子串过滤（如 ERROR/WARN），
+/// `q` 不区分大小写全文过滤。返回加性分页字段 `total/offset/limit/has_more/lines`。
+pub async fn logs_tail(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let limit = list_limit_from(&q, LOG_TAIL_DEFAULT_LINES, LOG_TAIL_MAX_LINES);
+    let offset = list_offset_from(&q);
+    let level = q.get("level").map(|s| s.trim().to_string()).unwrap_or_default();
+    let needle = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
+    let path = ctx.config_dir().join(LOG_FILE_NAME);
+    if !path.is_file() {
+        return Json(json!({
+            "ok": true,
+            "enabled": false,
+            "path": path.display().to_string(),
+            "size_bytes": 0,
+            "truncated": false,
+            "total": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": false,
+            "lines": [],
+        }))
+        .into_response();
+    }
+    let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    // 过滤前需要多留一些行，避免 offset/limit 把过滤后的命中翻没。
+    let scan_lines = offset
+        .saturating_add(limit)
+        .saturating_add(64)
+        .min(LOG_TAIL_MAX_LINES * 4);
+    match read_log_tail_lines(&path, LOG_TAIL_MAX_READ_BYTES, scan_lines) {
+        Ok((raw, byte_truncated, line_truncated)) => {
+            let filtered = filter_log_lines(raw, &level, &needle);
+            let (page, total, has_more) = paged_log_lines(filtered, offset, limit);
+            Json(json!({
+                "ok": true,
+                "enabled": true,
+                "path": path.display().to_string(),
+                "size_bytes": size_bytes,
+                "truncated": byte_truncated || line_truncated,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "lines": page,
+            }))
+            .into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "logs", format!("读取日志失败: {e}")),
+    }
 }
 
 /// `POST /api/calls/history/config` — 开关持久化与保留行数。
@@ -4749,11 +4899,7 @@ pub async fn routing_explain(
     if model.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "routing_explain", "缺少 model 参数");
     }
-    let limit = q
-        .get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(10)
-        .clamp(1, 50);
+    let limit = routing_explain_limit(&q);
 
     let snap = ctx.registry.snapshot();
     let policy = ctx.routing_policy.get();
@@ -4792,6 +4938,7 @@ pub async fn routing_explain(
         return Json(json!({
             "model": model,
             "known": known,
+            "limit": limit,
             "rows": [],
             "note": if known { "反代通道可承接该模型（8787 分组无声明）" } else { "全池没有任何组声明支持该模型" },
             "schedule": sched_json,
@@ -4840,12 +4987,19 @@ pub async fn routing_explain(
     Json(json!({
         "model": model,
         "known": true,
+        "limit": limit,
         "free_first": policy.free_first || sched.free_first,
         "rows": out,
         "schedule": sched_json,
         "reverse": reverse_json,
     }))
     .into_response()
+}
+
+/// v0.2.516：`/api/routing/explain` 的 `limit` 统一走 `list_limit_from`（缺省 10、钳到
+/// `[1, 50]`），与其它列表端点同一套解析口径（纯函数便于单测）。
+fn routing_explain_limit(q: &HashMap<String, String>) -> usize {
+    list_limit_from(q, 10, 50)
 }
 
 #[derive(Deserialize, Default)]
@@ -7948,5 +8102,122 @@ mod tests {
         assert_eq!(tokentrend_params(&q).1, None, "超 usize 解析失败按缺省");
         // 上限至少覆盖真实 120 天窗口的最大小时桶数，钳制不改变实际降采样结果。
         assert!(TOKENTREND_MAX_PTS >= crate::history::MAX_TOK_HOURS as usize + 1);
+    }
+
+    // ---------- v0.2.516：/api/logs 只读诊断 + routing/explain 分页口径统一 ----------
+
+    #[test]
+    fn read_log_tail_lines_reads_tail_and_handles_truncation() {
+        use super::read_log_tail_lines;
+        let path = std::env::temp_dir().join(format!(
+            "gw_logs_516_read_{}_{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // 空文件：0 行、无截断。
+        std::fs::write(&path, "").unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 1024, 10).unwrap();
+        assert!(lines.is_empty() && !bt && !lt);
+        // 多行带 CRLF，文件末尾有换行：尾部 2 行按文件顺序返回，无截断。
+        std::fs::write(&path, "a\r\nb\r\nc\r\n").unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 1024, 2).unwrap();
+        assert_eq!(lines, vec!["b".to_string(), "c".to_string()]);
+        assert!(!bt);
+        assert!(lt, "行数超过 max_lines 应标记行截断");
+        // 字节截断：只读尾部 12 字节（窗口起点落在首行中间），首个不完整行丢弃。
+        let body = format!("{}\ntail-line\n", "x".repeat(100));
+        std::fs::write(&path, body).unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 12, 10).unwrap();
+        assert!(bt, "读取起点 >0 应标记字节截断");
+        assert_eq!(lines, vec!["tail-line".to_string()]);
+        assert!(!lt);
+        // 全部保留（max_lines 足够、max_bytes 足够）：与原文件行序一致，无截断。
+        let (lines, bt, lt) = read_log_tail_lines(&path, 1024, 10).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(!bt && !lt);
+        assert_eq!(lines[0], "x".repeat(100));
+        assert_eq!(lines[1], "tail-line");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn paged_log_lines_newest_first_and_clamps() {
+        use super::paged_log_lines;
+        use crate::admin::{list_limit_from, list_offset_from};
+        let lines: Vec<String> = (1..=5).map(|i| format!("line-{i}")).collect();
+        // offset=0, limit=2：取最新两条，页内按文件顺序输出；还有更多。
+        let (page, total, more) = paged_log_lines(lines.clone(), 0, 2);
+        assert_eq!(total, 5);
+        assert_eq!(page, vec!["line-4".to_string(), "line-5".to_string()]);
+        assert!(more);
+        // offset=2, limit=2 -> line-2, line-3；仍有余量。
+        let (page, _, more) = paged_log_lines(lines.clone(), 2, 2);
+        assert_eq!(page, vec!["line-2".to_string(), "line-3".to_string()]);
+        assert!(more);
+        // 末页：offset=4, limit=2 -> line-1，无更多。
+        let (page, _, more) = paged_log_lines(lines.clone(), 4, 2);
+        assert_eq!(page, vec!["line-1".to_string()]);
+        assert!(!more);
+        // 空列表 / 越界 offset：空页、无更多、不 panic。
+        let (page, total, more) = paged_log_lines(Vec::new(), 0, 10);
+        assert!(page.is_empty() && total == 0 && !more);
+        let (page, total, more) = paged_log_lines(lines.clone(), 99, 10);
+        assert!(page.is_empty() && total == 5 && !more);
+        // 分页参数走统一 helper：limit 缺省 200、钳到 2000；offset 钳到 LIST_MAX_OFFSET。
+        let mut q = std::collections::HashMap::new();
+        assert_eq!(list_limit_from(&q, 200, 2000), 200);
+        assert_eq!(list_offset_from(&q), 0);
+        q.insert("limit".into(), "0".into());
+        assert_eq!(list_limit_from(&q, 200, 2000), 1);
+        q.insert("limit".into(), "999999".into());
+        assert_eq!(list_limit_from(&q, 200, 2000), 2000);
+        q.insert("offset".into(), "999999999999".into());
+        assert_eq!(list_offset_from(&q), 1_000_000);
+    }
+
+    #[test]
+    fn filter_log_lines_level_needle_and_long_line_truncation() {
+        use super::{filter_log_lines, LOG_LINE_MAX_CHARS};
+        let lines = vec![
+            "2026-01-01 INFO ok".to_string(),
+            "2026-01-01 ERROR upstream timeout".to_string(),
+            "2026-01-01 WARN slow".to_string(),
+        ];
+        // 空条件不过滤。
+        assert_eq!(filter_log_lines(lines.clone(), "", "").len(), 3);
+        // level 子串过滤（区分大小写，沿用日志格式固定大写）。
+        let err = filter_log_lines(lines.clone(), "ERROR", "");
+        assert_eq!(err, vec!["2026-01-01 ERROR upstream timeout".to_string()]);
+        // q 不区分大小写。
+        let q = filter_log_lines(lines.clone(), "", "Slow");
+        assert_eq!(q, vec!["2026-01-01 WARN slow".to_string()]);
+        // 组合过滤：无命中返回空。
+        assert!(filter_log_lines(lines.clone(), "ERROR", "WARN").is_empty());
+        // 超长单行截到 LOG_LINE_MAX_CHARS 个字符并追加省略号。
+        let long = "a".repeat(LOG_LINE_MAX_CHARS + 10);
+        let out = filter_log_lines(vec![long], "", "");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].chars().count(), LOG_LINE_MAX_CHARS + 1);
+        assert!(out[0].ends_with('…'));
+    }
+
+    #[test]
+    fn routing_explain_limit_uses_shared_pagination_helper() {
+        use super::routing_explain_limit;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        // 缺省 10，与旧 `.unwrap_or(10).clamp(1, 50)` 一致。
+        assert_eq!(routing_explain_limit(&q), 10);
+        for (raw, expect) in [("0", 1), ("1", 1), ("25", 25), ("50", 50), ("51", 50), ("999", 50)] {
+            q.insert("limit".into(), raw.into());
+            assert_eq!(routing_explain_limit(&q), expect, "limit={raw}");
+        }
+        for bad in ["abc", "-5", "", "999999999999999999999999"] {
+            q.insert("limit".into(), bad.into());
+            assert_eq!(routing_explain_limit(&q), 10, "非法 limit={bad} 回落默认");
+        }
     }
 }

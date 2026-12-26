@@ -97,10 +97,17 @@ pub(super) fn head(
             // v0.2.506：模式项悬停改为 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色与字色同步过渡。
             let hv = ui.ctx().animate_bool_with_time(resp.id.with("mhov"), resp.hovered(), 0.12);
             let hov = hv > 0.004;
+            // v0.2.516：按住加深改 80ms 短缓动（沿用响应 Id 子盐 mprs，与分页键 pprs / 搜索清空 sbprs 同节奏），松手平滑回弹；仅过渡期重绘。
+            let mprs = ui.ctx().animate_bool_with_time(resp.id.with("mprs"), resp.is_pointer_button_down_on(), 0.08);
             if !active && hov {
-                // v0.2.515：未选中模式项按住时底再向 ink 轻压一档，点按瞬间有下沉反馈（仅按下期间生效，不新增 Id / 不常驻重绘）。
-                let down = if resp.is_pointer_button_down_on() { if dark { 0.055 } else { 0.035 } } else { 0.0 };
-                pt::boxed(p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * hv + down), Stroke::NONE);
+                // v0.2.515：未选中模式项按住时底再向 ink 轻压一档，点按有下沉反馈（不新增 Id / 不常驻重绘）。
+                pt::boxed(
+                    p,
+                    ir,
+                    pt::R_SMALL,
+                    pt::mix(track_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * hv + (if dark { 0.055 } else { 0.035 }) * mprs),
+                    Stroke::NONE,
+                );
             }
             let fg = if active { col.accent } else { pt::mix(col.muted, col.ink, hv) };
             let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
@@ -149,21 +156,24 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("lkhov"), resp.hovered(), 0.12);
     let hov = hv > 0.004;
+    // v0.2.516：按住链接时补 80ms 短缓动按压反馈（沿用响应 Id 子盐 lkprs，不新增 Id）—— 柔光 / 落影 / 顶部高光同步收敛，文字向 ink 轻压一档。
+    let lprs = ui.ctx().animate_bool_with_time(resp.id.with("lkprs"), resp.is_pointer_button_down_on(), 0.08);
+    let press_k = 1.0 - 0.65 * lprs;
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if hov {
-        pt::glow(p, lr, 5, col.accent, (if dark { 0.16 } else { 0.10 }) * hv, 7);
-        pt::shadow(p, lr, 5, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * hv));
+        pt::glow(p, lr, 5, col.accent, (if dark { 0.16 } else { 0.10 }) * hv * press_k, 7);
+        pt::shadow(p, lr, 5, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * hv * press_k));
         pt::boxed(p, lr, 5, col.accent_soft(((if dark { 38.0 } else { 24.0 }) * hv).round() as u8), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.36 } else { 0.26 }) * hv)));
-        pt::top_hl(p, lr, 5, dark, 0.85 * hv);
+        pt::top_hl(p, lr, 5, dark, 0.85 * hv * press_k);
         let tx0 = lr.center().x - pt::tw(p, label, &fh) * 0.5;
         let tx1 = lr.center().x + pt::tw(p, label, &fh) * 0.5;
         p.hline(egui::Rangef::new(tx0 + 1.0, tx1), lr.max.y - 3.0, Stroke::new(1.0, pt::a(col.accent, 0.62 * hv)));
     }
     // 悬停时标题提亮并向强调色靠拢（按 hv 混色），字重保持稳定避免抖动。
     // v0.2.509：修正旧版在 hv=0.5 处目标色硬切（accent→ink）造成的亮度跳变，改为全程 `accent → ink` 连续混色。
-    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, pt::mix(col.accent, col.ink, hv));
+    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, pt::mix(pt::mix(col.accent, col.ink, hv), col.ink, 0.22 * lprs));
     resp.clicked()
 }
 
@@ -801,16 +811,23 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let on = app.ov_fail_only;
     // v0.2.505：悬停反馈改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），避免瞬切。
     let fh = ui.ctx().animate_bool_with_time(resp.id.with("fh"), resp.hovered(), 0.12);
+    // v0.2.516：「只看失败」开关补按下反馈 —— 按住时收起柔光 / 落影并压低顶缘高光，与按钮族按压语言统一；
+    // 按住加深改 80ms 短缓动（沿用响应 Id 子盐 fprs，不新增 Id），松手平滑回弹、仅过渡期重绘。
+    let fprs = ui.ctx().animate_bool_with_time(resp.id.with("fprs"), resp.is_pointer_button_down_on(), 0.08);
     let hov_a = fh.max(if on { 1.0 } else { 0.0 });
     if hov_a > 0.004 {
         if on {
-            pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh, 8);
-            pt::shadow(p, tr, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * fh));
+            let gk = 1.0 - 0.70 * fprs;
+            pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh * gk, 8);
+            pt::shadow(p, tr, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * fh * gk));
         }
         let base_fill = if on {
-            pt::a(Tone::Rose.c500(), if dark { 0.16 } else { 0.10 })
+            let rose_a = (if dark { 0.16 } else { 0.10 }) + (if dark { 0.06 } else { 0.05 }) * fprs;
+            pt::a(Tone::Rose.c500(), rose_a)
         } else {
-            pt::mix(col.surface, col.accent, (if dark { 0.10 } else { 0.06 }) * fh)
+            // 未选中按住时底向 ink 再轻压一档，与模式项 / 按钮族按下加深同一力度档。
+            let hv_fill = pt::mix(col.surface, col.accent, (if dark { 0.10 } else { 0.06 }) * fh);
+            if fprs > 0.004 { pt::mix(hv_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * fprs) } else { hv_fill }
         };
         pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.32 }) } else { pt::a(col.accent, 0.42 * fh) }));
         // 玻璃渐隐：上沿贴色、下沿透明，配合渐隐顶部高光。
@@ -820,7 +837,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             if on { pt::a(Tone::Rose.c500(), if dark { 0.10 } else { 0.06 }) } else { pt::a(col.accent, (if dark { 0.08 } else { 0.05 }) * fh) },
             if on { pt::a(Tone::Rose.c500(), 0.0) } else { pt::a(col.accent, 0.0) },
         );
-        pt::top_hl(p, tr, 7, dark, 0.8 * hov_a);
+        pt::top_hl(p, tr, 7, dark, 0.8 * hov_a * (1.0 - 0.35 * fprs));
     }
     let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 10.0, tr.center().y), Vec2::splat(14.0));
     if on {

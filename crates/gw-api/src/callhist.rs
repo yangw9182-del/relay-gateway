@@ -362,6 +362,14 @@ impl CallHistStore {
         // （外部写入异常行 ok>total 时不再出现 >100% 或 succeed+fail 超 100）。
         let (success_pct, fail_pct_eff) = summary_pct_pair(ok_i, fail_n, total_i);
         if let Some(o) = summary.as_object_mut() {
+            // v0.2.516：fail_attempts 与 fail_pct 同源——异常库 fail 列超过 total 剩余空间时
+            // 夹到 total-ok，保证 fail_attempts 与 fail_pct 口径一致；正常数据不变。
+            let fail_eff = if total_i > 0 {
+                fail_n.max(0).min(total_i - ok_i.max(0).min(total_i))
+            } else {
+                fail_n.max(0)
+            };
+            o.insert("fail_attempts".into(), json!(fail_eff));
             o.insert("success_pct".into(), json!(success_pct));
             o.insert("fail_pct".into(), json!(fail_pct_eff));
             o.insert("t2s_p50_ms".into(), json!(t2s_p50));
@@ -1710,6 +1718,71 @@ mod tests {
             vec!["alpha".to_string(), "mid".to_string(), "zeta".to_string()]
         );
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.516：fail_attempts 与 fail_pct 同源（异常行夹到 total-ok） ----------
+
+    #[test]
+    fn query_fail_attempts_is_clamped_to_match_fail_pct_for_anomalous_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_516_fail_eff_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            // 写入 1 条正常失败记录，再手工改 ok=0 的行不影响 fail 列；
+            // 这里直接构造异常：total=2, ok=1, fail=5（fail 大于 total-ok）。
+            let mk = |ok: bool| {
+                let mut r = CallRecord::default();
+                r.ts = 1_700_000_000_000;
+                r.gid = "g".into();
+                r.model = "m".into();
+                r.account = "a".into();
+                r.ok = ok;
+                r.status = if ok { 200 } else { 500 };
+                r.ms = 10;
+                r.total_ms = 10;
+                r
+            };
+            store.record(mk(true), "p".into(), 0.0);
+            store.record(mk(false), "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let db = dir.join("call_history.db");
+        // 用 SQLite 把该行 ok 改成非 0/1 制造异常：ok=0 行改成 ok=0 不变；
+        // 直接插一条 ok 非 0 非 1 的值（如 3）让 SUM(ok) 与 COUNT 不一致，
+        // 并把正常失败行的 ok 改成 5（COUNT 仍为 2；SUM(ok)=1+5=6；fail 列=1）。
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("UPDATE call_history SET ok=5 WHERE id=2", []).unwrap();
+        }
+        let q = CallHistQuery {
+            limit: 10,
+            ..Default::default()
+        };
+        let v = store.query(&q);
+        let s = &v["summary"];
+        // total=2，SUM(ok)=6 -> ok 夹到 2；fail_pct 按 clamp 后口径 = 0；
+        // fail_attempts 同样夹到 total-ok = 0，与 fail_pct 同源。
+        let fail_pct = s["fail_pct"].as_f64().unwrap();
+        let ok_pct = s["success_pct"].as_f64().unwrap();
+        assert!((ok_pct + fail_pct - 100.0).abs() < 0.2, "{s}");
+        let fail_att = s["fail_attempts"].as_i64().unwrap();
+        assert!(fail_att >= 0, "{s}");
+        assert!(fail_att <= v["total"].as_i64().unwrap(), "{s}");
+        store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

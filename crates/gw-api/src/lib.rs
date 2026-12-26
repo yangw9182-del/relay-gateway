@@ -49,6 +49,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/health", get(admin::health))
         .route("/session", get(admin::session))
         .route("/stats", get(admin::stats))
+        .route("/logs", get(admin::logs_tail))
         .route("/stats/matrix", get(admin::stats_matrix))
         .route("/stats/tokentrend", get(admin::stats_tokentrend))
         .route("/series", get(admin::series))

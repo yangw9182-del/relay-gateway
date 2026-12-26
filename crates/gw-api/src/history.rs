@@ -550,9 +550,14 @@ impl HistStore {
                 if *h < min_h || *h > cur_h {
                     continue;
                 }
+                // v0.2.516：零计数对不参与聚合（避免产生空行）；正常记录不受影响。
+                let (ok, fail) = (*ok, *fail);
+                if ok == 0 && fail == 0 {
+                    continue;
+                }
                 let e = agg.entry((gid.clone(), model.clone())).or_insert((0, 0));
-                e.0 = e.0.saturating_add(*ok);
-                e.1 = e.1.saturating_add(*fail);
+                e.0 = e.0.saturating_add(ok);
+                e.1 = e.1.saturating_add(fail);
             }
         }
         let mut rows: Vec<MatrixRow> = agg
@@ -982,5 +987,34 @@ mod tests {
         assert!(bm_e.is_empty());
         assert_eq!(ov_e["success_pct"], 0.0);
         assert_eq!(ov_e["t2s_p99_ms"], 0);
+    }
+
+    // ---------- v0.2.516：matrix 跳过零计数对，不产生 NaN/空行 ----------
+
+    #[test]
+    fn matrix_skips_zero_count_pairs() {
+        use std::sync::Arc;
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_516__.json"));
+        let cur_h = super::now_hour();
+        {
+            let mut g = h.inner.lock();
+            // 零计数对（外部脏数据）不参与聚合，总数为 0 不得进入输出（rate 无意义）。
+            g.hist.insert(
+                (Arc::from("g_zero"), Arc::from("m_zero"), cur_h),
+                (0, 0),
+            );
+            g.hist.insert(
+                (Arc::from("g_ok"), Arc::from("m_ok"), cur_h),
+                (2, 1),
+            );
+        }
+        let rows = h.matrix(3600);
+        assert!(
+            rows.iter().all(|r| r.gid != "g_zero"),
+            "零计数对不得出现在 matrix: {rows:?}"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].gid, "g_ok");
+        assert!((rows[0].rate - 66.7).abs() < 1e-9, "rate={}", rows[0].rate);
     }
 }
