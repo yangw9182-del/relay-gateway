@@ -688,6 +688,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // （msyh 等系统 CJK 字体缺 ✓/✗ 码位，dejavu 回退更缺，会渲染成 tofu 方框）。
     // v0.2.513：阈值收敛为单一常量 bucket_compact —— column / bar / line 三视图共用同一判定，
     // 窄卡读数条悬停时补一行口径图例（√N = 有成功的分钟桶数，×N = 有失败的分钟桶数）。
+    // v0.2.514：边界复核 —— 严格 `< 430.0`（恰 430px 用完整文案），读数文案与悬停图例同帧共用本判定，
+    // 三视图无内部不一致；不引入滞回，避免跨阈值时文案与实际宽度脱节。
     let bucket_compact = r.width() < 430.0;
     let bucket_ok_txt = if bucket_compact { format!("√{}", sum.ok_buckets) } else { format!("{}", sum.ok_buckets) };
     let bucket_fail_txt = if bucket_compact { format!("×{}", sum.fail_buckets) } else { format!("{}", sum.fail_buckets) };
@@ -1173,7 +1175,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
                 rows_drawn += 1;
                 let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
-                let hov_row = hover_pos.map(|hp| hp.y >= row.min.y && hp.y <= row.max.y).unwrap_or(false);
+                // v0.2.514：命中带按整行距 rh 连续取半开区间 [row.min.y, row.min.y + rh)，
+                // 消除相邻行之间 1px 死区（指针扫过行缝时高亮 / 浮层不再闪烁），末行仍在 body 内受控。
+                let hov_row = hover_pos.map(|hp| hp.y >= row.min.y && hp.y < row.min.y + rh).unwrap_or(false);
                 if hov_row {
                     p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, if dark_d { 0.10 } else { 0.055 }));
                     // 左侧强调刻度 + 顶部细高光
@@ -1305,7 +1309,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 if show_cmp && !avg_txt.is_empty() {
                     let af = pt::ui_font(10.0);
                     let at = fit_text(p, &avg_txt, w - 16.0, &af);
-                    p.text(Pos2::new(br.min.x + 8.0, br.min.y + 49.0), Align2::LEFT_CENTER, &at, af, pt::a(col.muted, 0.92));
+                    // v0.2.514：浮层第三行深色改用 tip_sub_c（其余 glass_tip 副文同口径），极暗底更清晰；浅色 tip_sub_c == muted，像素不变。
+                    p.text(Pos2::new(br.min.x + 8.0, br.min.y + 49.0), Align2::LEFT_CENTER, &at, af, pt::a(ch::tip_sub_c(col), 0.92));
                 }
             }
         }

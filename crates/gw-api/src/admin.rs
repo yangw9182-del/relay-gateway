@@ -641,6 +641,9 @@ fn sort_route_rows(rows: &mut [Value]) {
 }
 
 /// `/api/stats.req` 的纯函数构造：保留旧字段 `ok/fail/last_client_ts`，新增总量与成功率。
+///
+/// v0.2.514：百分比按 `total` 对齐（`ok` 夹到 `total`，`fail` 只取 `total` 剩余部分），
+/// 与 `callhist::summary_pct_pair` / `ledger::ok_pct_of` 同口径；旧字段 `ok/fail/total` 原样保留。
 fn request_stats_json(ok: u64, fail: u64, last_client_ts: u64) -> Value {
     let total = ok.saturating_add(fail);
     let pct = |n: u64| -> f64 {
@@ -650,12 +653,14 @@ fn request_stats_json(ok: u64, fail: u64, last_client_ts: u64) -> Value {
             0.0
         }
     };
+    let ok_eff = ok.min(total);
+    let fail_eff = fail.min(total.saturating_sub(ok_eff));
     json!({
         "ok": ok,
         "fail": fail,
         "total": total,
-        "success_pct": pct(ok),
-        "fail_pct": pct(fail),
+        "success_pct": pct(ok_eff),
+        "fail_pct": pct(fail_eff),
         "last_client_ts": last_client_ts,
     })
 }
@@ -760,12 +765,32 @@ pub async fn calls_history(
     let p = callhist_query_from(&q, 100);
 
     let mut body = ctx.callhist.query(&p);
+    // v0.2.514：加性分页元信息（仅在正常分页响应上补，旧 ok/enabled/total/summary/rows/providers 不变）。
+    attach_history_page_meta(&mut body, p.limit, p.offset);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("config".into(), json!({"max_rows": cfg.max_rows}));
         obj.insert("rows_stored".into(), json!(ctx.callhist.row_count()));
         obj.insert("ledger_enabled".into(), json!(ctx.ledger.is_enabled()));
     }
     Json(body).into_response()
+}
+
+/// v0.2.514：为 `/api/calls/history` 响应补上生效的 `offset` / `limit` / `has_more`。
+/// `limit`/`offset` 传已由 `callhist_query_from` 钳制过的值；`total` 读响应里已有的命中总数。
+/// 错误响应（无 `rows` 数组）原样返回，不污染错误体。
+fn attach_history_page_meta(body: &mut Value, limit: usize, offset: usize) {
+    let Some(rows) = body.get("rows").and_then(Value::as_array) else {
+        return;
+    };
+    let total = body.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let returned = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    let offset_u64 = u64::try_from(offset).unwrap_or(u64::MAX);
+    let has_more = offset_u64.saturating_add(returned) < total;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("offset".into(), json!(offset));
+        obj.insert("limit".into(), json!(limit));
+        obj.insert("has_more".into(), json!(has_more));
+    }
 }
 
 /// 时间戳参数兼容秒与毫秒：小于 1e12 视作秒级并换算成毫秒，否则原样返回。
@@ -6651,12 +6676,13 @@ fn sqlite_usage_summary(path: &std::path::Path, ts_min: i64, ts_is_ms: bool) -> 
             ))
         }) {
             for row in rows.flatten() {
+                // v0.2.514：SQLite 外部写入的 ±Inf / NULL 聚合值不得序列化成 null，统一归零。
                 models.push(json!({
                     "model": row.0,
                     "calls": row.1,
                     "input": row.2,
                     "output": row.3,
-                    "cost": row.4,
+                    "cost": finite_usage_f64(row.4),
                 }));
             }
         }
@@ -6667,9 +6693,18 @@ fn sqlite_usage_summary(path: &std::path::Path, ts_min: i64, ts_is_ms: bool) -> 
         "input": totals.2,
         "output": totals.3,
         "cacheRead": totals.4,
-        "cost": totals.5,
+        "cost": finite_usage_f64(totals.5),
         "models": models,
     }))
+}
+
+/// v0.2.514：SQLite 聚合浮点值归一为有限数（NaN / ±Inf → 0.0）；有限值原样返回。
+fn finite_usage_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 /// 秒级起始时间 → 毫秒（v0.2.513：负数钳 0，极大值饱和乘，避免 i64 溢出）。
@@ -7696,6 +7731,114 @@ mod tests {
         let empty = sqlite_usage_summary(&path, 9_000_000, true).expect("应能汇总");
         assert_eq!(empty["calls"], 0);
         assert!(empty["models"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ---------- v0.2.514：请求统计百分比对齐 + calls/history 分页元信息 ----------
+
+    #[test]
+    fn request_stats_json_pcts_align_with_total_on_saturation() {
+        use super::request_stats_json;
+        // 极端饱和：ok/fail 同时为 MAX，total 饱和到 MAX；百分比仍不超过 100 且互补。
+        let v = request_stats_json(u64::MAX, u64::MAX, 7);
+        assert_eq!(v["ok"], u64::MAX, "旧字段原样保留");
+        assert_eq!(v["fail"], u64::MAX);
+        assert_eq!(v["total"], u64::MAX);
+        assert_eq!(v["success_pct"], 100.0);
+        assert_eq!(v["fail_pct"], 0.0);
+        assert_eq!(v["last_client_ts"], 7);
+        let sum = v["success_pct"].as_f64().unwrap() + v["fail_pct"].as_f64().unwrap();
+        assert!(sum <= 100.0 + 1e-9, "success_pct + fail_pct 不得超 100: {v}");
+        // 常规组合口径不变。
+        let n = request_stats_json(3, 1, 0);
+        assert_eq!(n["success_pct"], 75.0);
+        assert_eq!(n["fail_pct"], 25.0);
+    }
+
+    #[test]
+    fn calls_history_attaches_additive_page_meta_and_clamps() {
+        use super::{attach_history_page_meta, callhist_query_from, LIST_MAX_OFFSET};
+        use serde_json::json;
+        use std::collections::HashMap;
+        // 中间页：total=5、offset=1、返回 2 条 → 还有下一页。
+        let mut body = json!({"ok": true, "enabled": true, "total": 5, "rows": [1, 2], "summary": {"total": 5}});
+        attach_history_page_meta(&mut body, 2, 1);
+        assert_eq!(body["offset"], 1);
+        assert_eq!(body["limit"], 2);
+        assert_eq!(body["has_more"], true);
+        assert_eq!(body["total"], 5, "旧字段不变");
+        assert_eq!(body["summary"]["total"], 5);
+        // 末页：offset=3、返回 2 条 → 无下一页。
+        let mut last = json!({"ok": true, "total": 5, "rows": [1, 2]});
+        attach_history_page_meta(&mut last, 2, 3);
+        assert_eq!(last["has_more"], false);
+        // 与 callhist_query_from 的钳制口径一致：超限 limit → 500，巨大 offset → LIST_MAX_OFFSET。
+        let mut q = HashMap::new();
+        q.insert("limit".to_string(), "999999".to_string());
+        q.insert("offset".to_string(), format!("{}", usize::MAX));
+        let p = callhist_query_from(&q, 100);
+        assert_eq!(p.limit, 500);
+        assert_eq!(p.offset, LIST_MAX_OFFSET);
+        let mut far = json!({"ok": true, "total": 5, "rows": []});
+        attach_history_page_meta(&mut far, p.limit, p.offset);
+        assert_eq!(far["limit"], 500);
+        assert_eq!(far["offset"], LIST_MAX_OFFSET);
+        assert_eq!(far["has_more"], false);
+        // 错误体（无 rows 数组）不插入分页字段。
+        let mut err = json!({"ok": false, "error": "x"});
+        attach_history_page_meta(&mut err, 10, 0);
+        assert!(err.get("offset").is_none());
+        assert!(err.get("has_more").is_none());
+    }
+
+    #[test]
+    fn sqlite_usage_summary_sanitizes_non_finite_cost_and_handles_null_model() {
+        use super::{finite_usage_f64, sqlite_usage_summary};
+        assert_eq!(finite_usage_f64(f64::NAN), 0.0);
+        assert_eq!(finite_usage_f64(f64::INFINITY), 0.0);
+        assert_eq!(finite_usage_f64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(finite_usage_f64(1.25), 1.25);
+        let path = std::env::temp_dir().join(format!(
+            "gw_usage_summary_514_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).expect("建测试库");
+        conn.execute_batch(
+            "CREATE TABLE call_history (
+                ts INTEGER NOT NULL, ok INTEGER NOT NULL, model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL
+            );",
+        )
+        .unwrap();
+        // 9e999 在 SQLite 里是 REAL +Inf；空模型名验证归到 "unknown"。
+        conn.execute(
+            "INSERT INTO call_history VALUES (2_000_000, 1, '', 10, 2, 0, 9e999)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO call_history VALUES (2_000_000, 0, 'gpt-4o', 5, 1, 0, 0.25)",
+            [],
+        )
+        .unwrap();
+        let v = sqlite_usage_summary(&path, 0, true).expect("应能汇总");
+        assert_eq!(v["calls"], 2);
+        assert_eq!(v["errors"], 1);
+        // 非有限 cost 归零，序列化后必须是数字而不是 null。
+        assert!(v["cost"].is_number(), "overall cost 应为有限数字: {v}");
+        let rows = v["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        for m in rows {
+            assert!(m["cost"].is_number(), "models[].cost 应为有限数字: {m}");
+        }
+        let unknown = rows.iter().find(|m| m["model"] == "unknown").expect("空模型归 unknown");
+        assert_eq!(unknown["cost"], 0.0);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -737,7 +737,8 @@ impl LedgerStore {
                     "ttft_ms": r.get::<_, i64>(7)?,
                     "total_ms": r.get::<_, i64>(8)?,
                     "ok": r.get::<_, i64>(9)? != 0,
-                    "cost_usd": r.get::<_, f64>(10)?,
+                    // v0.2.514：外部写入 ±Inf / NaN 的 cost_usd 不得变成 null，统一归零（同 overview/by_model）。
+                    "cost_usd": finite_or_zero(r.get::<_, f64>(10)?),
                     "cached_tokens": r.get::<_, i64>(12).unwrap_or(0),
                     "extra": extra.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                 }))
@@ -1080,6 +1081,43 @@ mod tests {
             .map(|r| r["provider"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(bp, vec!["p_a", "p_b", "p_c"], "{def}");
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_recent_cost_is_sanitized_for_non_finite_db_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_514_recent_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        {
+            let conn = init_db(&dir.join("usage_ledger.db")).expect("init db");
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,'p','a','m','chat',1,1,0,10,20,1,9e999,NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (2,'p','a','m2','chat',1,1,0,10,20,1,0.5,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, None).unwrap();
+        let v = store.query_analytics().expect("analytics");
+        let recent = v["recent"].as_array().expect("recent");
+        assert_eq!(recent.len(), 2);
+        for row in recent {
+            assert!(row["cost_usd"].is_number(), "recent.cost_usd 应为有限数字: {row}");
+        }
+        let inf_row = recent.iter().find(|r| r["model"] == "m").expect("m");
+        assert_eq!(inf_row["cost_usd"], 0.0);
+        let ok_row = recent.iter().find(|r| r["model"] == "m2").expect("m2");
+        assert_eq!(ok_row["cost_usd"], 0.5);
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

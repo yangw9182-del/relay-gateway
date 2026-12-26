@@ -1849,7 +1849,8 @@ impl NativeApp {
             &p,
             Rect::from_center_size(Pos2::new(copy_x, cy), Vec2::splat(12.0)),
             Icon::Copy,
-            pt::mix(pt::a(col.muted, 0.55), col.accent, phv),
+            // v0.2.514：先按 phv 在不透明色上混色再赋透明度（旧版把 a(muted,0.55) 交给 pt::mix 会丢掉 0.55，静止态图标偏实）。
+            pt::a(pt::mix(col.muted, col.accent, phv), 0.55 + 0.45 * phv),
             1.2,
         );
         if r.clicked() {
@@ -3434,7 +3435,9 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
             },
         );
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
-        if hv > 0.01 {
+        // v0.2.514：按下时收起强调色柔光并压低顶缘高光，与 btn_primary 的按压反馈一致（btn_shell 已负责 active 底色加深）。
+        let pressed = resp.is_pointer_button_down_on();
+        if hv > 0.01 && !pressed {
             let g = egui::Shadow {
                 offset: [0, 1],
                 blur: (8.0 + 2.0 * hv).round() as u8,
@@ -3443,7 +3446,7 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
             };
             ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
         }
-        pt::top_hl(ui.painter(), resp.rect, 8, false, 0.45 + 0.20 * hv);
+        pt::top_hl(ui.painter(), resp.rect, 8, false, if pressed { 0.25 } else { 0.45 + 0.20 * hv });
         return resp.on_hover_text(tip).clicked();
     }
     // v0.2.511：禁用态保留玻璃底 —— 虚线感细描边 + 顶缘受光，不再是无描边平灰块。
@@ -4048,13 +4051,16 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         }
         // v0.2.507：悬停 / 按下反馈改为 120ms 缓动（沿用既有分页按键 Id 的子盐，不新增 Id），与总览积木悬停节奏统一。
         let hv = if enable { ui.ctx().animate_bool_with_time(id.with("phov"), hov || held, 0.12) } else { 0.0 };
+        // v0.2.514：按下再叠一档短缓动压暗（沿用同一按键 Id 的新子盐 pprs，不新增 Id），松手 80ms 弹回；静止后不重绘。
+        let prs = if enable { ui.ctx().animate_bool_with_time(id.with("pprs"), held, 0.08) } else { 0.0 };
         let base_bg = if dark { col.elevated } else { col.surface };
         let bg = if !enable {
             pt::a(col.muted, if dark { 0.06 } else { 0.04 })
-        } else if hv > 0.004 {
+        } else if hv > 0.004 || prs > 0.004 {
             // v0.2.513：按下态并入 hv 缓动（旧版 held 瞬切到 col.hover 且松手硬跳回），按住时底/描边/字色与悬停同一节奏；
             // 同时仍保持 enabled / 既有 Id / 子盐 phov 语义不变。
-            pt::mix(base_bg, col.hover(), hv)
+            let b = pt::mix(base_bg, col.hover(), hv);
+            if prs > 0.004 { pt::mix(b, col.ink, (if dark { 0.10 } else { 0.055 }) * prs) } else { b }
         } else {
             base_bg
         };
@@ -4068,14 +4074,15 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         // v0.2.460：分页按键加三态投影、顶部高光与悬停强调色柔光。
         if enable {
             if hv > 0.004 {
-                pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, (if dark { 0.26 } else { 0.16 }) * hv));
+                // 按住时压低强调色外晕，与底/顶缘高光一起呈现「按下沉一点」的反馈。
+                pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, (if dark { 0.26 } else { 0.16 }) * hv * (1.0 - 0.55 * prs)));
             }
             pt::shadow(&p, br, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
         }
         p.rect_filled(br, CornerRadius::same(8), bg);
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
         if enable {
-            pt::top_hl(&p, br, 8, dark, 0.75 + 0.25 * hv);
+            pt::top_hl(&p, br, 8, dark, 0.75 + 0.25 * hv - 0.22 * prs);
         } else {
             // v0.2.513：禁用态分页键补极淡顶缘受光（与禁用态小按钮 chip_lit 口径呼应，不再是一块平灰）。
             pt::top_hl(&p, br, 8, dark, 0.30);
@@ -4374,9 +4381,14 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         // v0.2.513：清空按钮悬停改 120ms 缓动（沿用既有响应 Id 子盐，不新增 Id），圆底与叉号同步淡入。
-        let chv = ui.ctx().animate_bool_with_time(cresp.id.with("sbclr"), cresp.hovered(), 0.12);
+        // v0.2.514：按住（主键压住 ×）也计入悬停缓动目标，点按瞬间不闪回常态；推开时淡出仍靠既有缓动。
+        let chv = ui.ctx().animate_bool_with_time(cresp.id.with("sbclr"), cresp.hovered() || cresp.is_pointer_button_down_on(), 0.12);
         if chv > 0.004 {
-            p.circle_filled(cr.center(), 8.0, pt::a(col.ink, 0.353 * chv));
+            // 按住时圆底略深一档（同样带缓动），点按反馈更明确；圆底与叉号在深浅主题下均以 ink 混色，不依赖背景亮度。
+            // 深色主题 ink 偏亮，Hover 圆底 base alpha 略降一档，避免 × 周围出现一块亮斑。
+            let base_a = if dark { 0.30 } else { 0.353 };
+            let prs = cresp.is_pointer_button_down_on() && cresp.hovered();
+            p.circle_filled(cr.center(), 8.0, pt::a(col.ink, (base_a + if prs { 0.08 } else { 0.0 }) * chv));
         }
         let xc = pt::mix(col.muted, col.ink, chv);
         let s = 5.5;
@@ -4569,12 +4581,12 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let fill = if open {
         col.accent_soft(if dark { 40 } else { 26 })
     } else if dhv > 0.004 {
-        // v0.2.513：旧版把带 alpha 的 accent_soft 丢进不透明混色器（pt::mix），按住时底变不透明纯色且丢掉 0.45 混比；
-        // 改为先对不透明色混色再赋 alpha，按住反馈与悬停底保持同一透明度口径。
+        // v0.2.513：旧版把带 alpha 的 accent_soft 丢进不透明混色器（pt::mix），按住时底变不透明纯色且丢掉 0.45 混比。
+        // v0.2.514：复核发现外层 pt::mix 仍会丢弃 alpha（上轮修复实际未改变输出，按住时 = hover 向 accent 硬混 0.45，偏重）；
+        // 改为全程在「不透明色」上按 accent_soft 的真实透明度（深 56/255、浅 40/255）把强调色混进 hover 底，再随 dhv 缓动，
+        // 与展开态 accent_soft(40/26) 的视觉强度同档，深浅主题都不再出现整块纯色底。
         let base_t = if held {
-            let soft_a = if dark { 56.0 } else { 40.0 } / 255.0;
-            let a = (1.0 - 0.45) + 0.45 * soft_a;
-            pt::a(pt::mix(col.hover(), col.accent, 0.45), a)
+            pt::mix(col.hover(), col.accent, if dark { 56.0 } else { 40.0 } / 255.0)
         } else {
             col.hover()
         };
@@ -5360,11 +5372,16 @@ impl NativeApp {
                         let hp = ui.painter();
                         let h_track = Rect::from_min_size(Pos2::new(hrect.min.x, hrect.center().y - 2.0), Vec2::new(32.0, 4.0));
                         hp.rect_filled(h_track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if col.dark { 0.12 } else { 0.07 }));
+                        // v0.2.514：健康度迷你条补齐内凹顶线与填充顶部受光，与总览进度条 / 明细占比条同一玻璃语言（深浅主题各一档）。
+                        hp.hline(egui::Rangef::new(h_track.min.x + 2.0, h_track.max.x - 2.0), h_track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if col.dark { 0.22 } else { 0.08 })));
                         hp.rect_stroke(h_track, CornerRadius::same(2), Stroke::new(1.0, pt::a(col.border, 0.55)), StrokeKind::Inside);
                         let h_fw = (32.0 * (h.clamp(0.0, 1.0) as f32)).max(if a_ok + a_fail == 0 { 0.0 } else { 3.0 });
                         if h_fw > 0.0 {
                             let h_fill = Rect::from_min_size(h_track.min, Vec2::new(h_fw, 4.0));
                             hp.rect_filled(h_fill, CornerRadius::same(2), pt::a(h_col, 0.92));
+                            if h_fw > 4.0 {
+                                hp.hline(egui::Rangef::new(h_fill.min.x + 1.5, h_fill.max.x - 1.5), h_fill.min.y + 0.8, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 46 } else { 84 })));
+                            }
                             hp.circle_filled(Pos2::new(h_fill.max.x - 1.5, h_fill.center().y), 1.6, h_col);
                             hp.circle_filled(Pos2::new(h_fill.max.x - 1.5, h_fill.center().y), 0.8, Color32::from_white_alpha(200));
                         }

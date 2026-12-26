@@ -287,7 +287,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         let lab_max = (lr.max.x - 8.0 - all_w - pw - (lx + 27.0)).max(10.0);
                         let label = fit_text(p, &r.label, lab_max, &f);
                         // v0.2.509：图例行悬停时名称同步向该行语义色轻靠（0.20 比例随 lhv 缓动），与数值提亮 / 行底染同节奏。
-                        let lab_c = pt::mix(col.ink, r.color, 0.20 * lhv);
+                        // v0.2.514：浅色主题下语义色直接混墨色会偏暗发脏，先向表面收一档（0.14）再按 lhv 混入，悬停提色更干净。
+                        let lab_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
+                        let lab_c = pt::mix(col.ink, lab_tint, 0.20 * lhv);
                         p.text(Pos2::new(lx + 27.0, y - 1.0), Align2::LEFT_CENTER, label, f.clone(), lab_c);
                         if !pct_txt.is_empty() {
                             p.text(Pos2::new(lr.max.x - 8.0 - all_w, y - 1.0), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::mix(pt::mix(col.ink, r.color, 0.35), r.color, 0.30 * lhv));
@@ -437,10 +439,13 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         CornerRadius::same(1),
                         pt::a(pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }), hv),
                     );
-                } else if i + 1 < nrows && hv < 0.996 {
+                }
+                if i + 1 < nrows && hv < 0.996 {
                     // v0.2.505：行间发丝线在深色主题下略提一档，长列表横向对行更清楚。
                     // v0.2.507：深色 0.42→0.44，与 calls 行间发丝线（0.44 / 0.34）统一。
                     // v0.2.513：旧版在 hv=0.004 处硬切消失/出现，改为随 (1-hv) 渐隐，悬停过渡不闪线。
+                    // v0.2.514：发丝线移出 `else if`（旧版 hv∈(0.004,0.996) 时整条不画，过渡中仍会「先消失再淡回」），
+                    // 现在任意 hv 都按 (1-hv) 连续淡出，深色 0.44 / 浅色 0.34 口径不变。
                     p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, (if dark { 0.44 } else { 0.34 }) * (1.0 - hv))));
                 }
                 // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行；悬停态按 hv 淡出避免叠加发脏。
@@ -470,7 +475,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let name_max = (body.width() - 46.0 - vw - 22.0).max(20.0);
                 let nm = fit_text(p, &r.label, name_max, &f);
                 // v0.2.510：明细行悬停时名称随 hv 向该行语义色轻靠（与环形图例 / 数值提亮同一节奏），静止行保持墨色。
-                p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), pt::mix(col.ink, r.color, (if dark { 0.22 } else { 0.16 }) * hv));
+                // v0.2.514：浅色主题语义色先向表面收一档（0.14），与环形图例名称同一口径，悬停提色不发脏。
+                let nm_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
+                p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), pt::mix(col.ink, nm_tint, (if dark { 0.22 } else { 0.16 }) * hv));
                 // 名称与数值之间的迷你占比条（悬停时更明显）。
                 let bar_x0 = body.min.x + 50.0 + pt::tw(p, &nm, &f) + 10.0;
                 let bar_x1 = body.max.x - 14.0 - vw - 10.0;

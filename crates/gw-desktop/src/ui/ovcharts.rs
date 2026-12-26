@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.514：图表第十八轮细节精修 ——
+//! - stat_strip：截断当前项（已有项在左）同样预留省略号 ell_w，截断值不再与「…」相撞或被跳过；
+//! - empty_state：文字裁剪窗按「左侧信标 22px + 右侧 8px」重新对齐并居中，修复右缘约 11px 被裁；
+//!   极窄卡文字改用 fit_text 省略，不再硬裁；
+//! - hbar / vbar：极窄矩形下悬停浮层宽度下限放宽到 48px 并严格受 rect 约束，不再越出内容区；
+//! - 配合 ovmods.rs：明细视图行悬停命中改为连续 20px 半开区间（消除行间 1px 死区闪烁）、
+//!   浮层第三行深色改 tip_sub_c（浅色仍 muted）。
 //! v0.2.499：图表原语重做（成熟数据可视化质感）——
 //! v0.2.506：图表第六轮精进（层级收束 + 暗色可读性 + 总览积木联动）——
 //! - vbar：悬停读数气泡宽度受卡片边界约束，与顶部浮层碰撞时优先下移到缝隙、仍不足才让位；
@@ -494,7 +501,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
         if x + need > right - reserve {
             // 若当前项是首个或剩余空间足够容纳「标签 + 截断后的值」，则截断数值后放入。
             let base = x + sep + dot_w + wl + 5.0;
-            let avail_v = right - base - if drawn == 0 && remain_items > 0 { ell_w } else { 0.0 };
+            // v0.2.514：只要后面还有被省略的项就为「…」预留 ell_w（不再仅限首项），截断值与省略号不再相撞。
+            let avail_v = right - base - if remain_items > 0 { ell_w } else { 0.0 };
             if avail_v >= 16.0 {
                 let vtxt = super::ov::fit_text(p, value, avail_v, &fv);
                 let vw2 = pt::tw(p, &vtxt, &fv);
@@ -901,7 +909,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             .max(pt::tw(p, &valtxt, &vf) + 12.0)
             .max(if has_info { pt::tw(p, &info, &hf) + 12.0 } else { 0.0 })
             .max(96.0);
-        let w = w_raw.min((rect.width() - 4.0).max(92.0));
+        // v0.2.514：宽度下限 92 → 48，极窄矩形（80–96px）浮层也严格落在内容区内；常规宽度结果不变。
+        let w = w_raw.min((rect.width() - 4.0).max(48.0));
         let h = if has_info { 52.0 } else { 38.0 };
         let bx = (end_x - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
         let mut by = row_r.min.y - h - 3.0;
@@ -1014,7 +1023,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let gtop = pt::a(col.ink, top_a);
                 let gbot = pt::a(col.ink, 0.0);
                 // 仅上段带色、向基线淡出
-                grad_box_v(p, Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.min.y + (hh * 0.72).min(base_y - inner.min.y))), gtop, gbot);
+                // v0.2.514：渐隐高度不得超过 inner 自身高度（极矮绘图区下渐变矩形会压到基线外的 X 轴标签区）。
+                let fade_h = (hh * 0.72).min(base_y - inner.min.y).min(inner.height()).max(0.0);
+                if fade_h > 0.5 {
+                    grad_box_v(p, Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.min.y + fade_h)), gtop, gbot);
+                }
             }
         }
     }
@@ -1243,11 +1256,15 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             };
             let lab = super::ov::fit_text(p, &r.label, budget.max(10.0) - 2.0, &f_lab);
             // 裁剪窗：对齐侧不外溢到图表矩形之外
+            // v0.2.514：中间标签裁剪窗与左缘夹紧后须保持非退化（极窄绘图区下 max < min 会得到反向矩形，导致标签整段不画），
+            // 右缘也统一夹在 rect.max.x 内，避免右对齐 / 中间标签越出图表矩形。
             let w_lab = pt::tw(p, &lab, &f_lab);
+            let cmin = plot.min.x.min(rect.min.x);
+            let cmax = rect.max.x.max(cmin + 1.0);
             let lr = match align {
-                Align2::LEFT_CENTER => Rect::from_min_max(Pos2::new(tx, base_y + 1.0), Pos2::new((tx + w_lab + 2.0).min(rect.max.x), rect.max.y)),
-                Align2::RIGHT_CENTER => Rect::from_min_max(Pos2::new((tx - w_lab - 2.0).max(rect.min.x), base_y + 1.0), Pos2::new(tx, rect.max.y)),
-                _ => Rect::from_min_max(Pos2::new((tx - step_px * 0.5).max(rect.min.x), base_y + 1.0), Pos2::new((tx + step_px * 0.5).min(rect.max.x), rect.max.y)),
+                Align2::LEFT_CENTER => Rect::from_min_max(Pos2::new(tx, base_y + 1.0), Pos2::new((tx + w_lab + 2.0).min(cmax), rect.max.y)),
+                Align2::RIGHT_CENTER => Rect::from_min_max(Pos2::new((tx - w_lab - 2.0).max(cmin), base_y + 1.0), Pos2::new(tx.max(cmin + 1.0), rect.max.y)),
+                _ => Rect::from_min_max(Pos2::new((tx - step_px * 0.5).max(cmin), base_y + 1.0), Pos2::new((tx + step_px * 0.5).min(cmax), rect.max.y)),
             };
             let lp = p.with_clip_rect(lr);
             lp.text(Pos2::new(tx, base_y + 10.0), align, &lab, f_lab.clone(), if is_hov { col.ink } else { lab_c });
@@ -1265,7 +1282,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let hf = pt::ui_font(10.0);
         let sub_c = tip_sub_c(col);
         let hw = if has_hint { pt::tw(p, &hint, &hf).min(rect.width() - 16.0) + 12.0 } else { 0.0 };
-        let w = (pt::tw(p, &label, &tf) + 22.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min((rect.width() - 4.0).max(88.0));
+        // v0.2.514：极窄矩形（60–92px）宽度钳制下限放宽到 48px，浮层不再越出内容区右缘；常规宽度不变。
+        let w = (pt::tw(p, &label, &tf) + 22.0).max(pt::tw(p, &val, &vf) + 12.0).max(hw).max(88.0).min((rect.width() - 4.0).max(48.0));
         let h = if has_hint { 52.0 } else { 38.0 };
         let cx = plot.min.x + slot * (hi as f32 + 0.5);
         let bx = (cx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
@@ -2296,8 +2314,15 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     p.circle_filled(dc, 4.8, pt::a(col.accent, if dark { (0.22 * dark_boost(col).min(1.30)).min(0.30) } else { 0.16 }));
     p.circle_filled(dc, 2.4, col.accent);
     p.circle_filled(Pos2::new(dc.x - 0.5, dc.y - 0.5), 0.7, pt::a(Color32::WHITE, 0.7));
-    let lp = p.with_clip_rect(c.shrink2(Vec2::new(22.0, 0.0)));
-    lp.text(Pos2::new(c.center().x + 5.0, c.center().y), Align2::CENTER_CENTER, label, f, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.12 }));
+    // v0.2.514：旧裁剪窗 c.shrink2(22, 0) 右侧只留 22px 而文字中心右偏 5px，末尾约 11px 被裁；
+    // 改为左侧 22px（让开信标）+ 右侧 8px 的裁剪窗，文字在窗内居中，极窄卡按窗宽 fit_text 省略。
+    let clip = Rect::from_min_max(
+        Pos2::new(c.min.x + 22.0, c.min.y),
+        Pos2::new((c.max.x - 8.0).max(c.min.x + 22.0), c.max.y),
+    );
+    let lp = p.with_clip_rect(clip);
+    let ltxt = super::ov::fit_text(p, label, clip.width().max(8.0), &f);
+    lp.text(Pos2::new(clip.center().x, c.center().y), Align2::CENTER_CENTER, &ltxt, f, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.12 }));
 }
 
 /// 富空态：淡网格 + 虚线椭圆光圈 + 圆角图标底板 + 标题 + 说明。

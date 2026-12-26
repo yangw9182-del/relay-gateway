@@ -338,7 +338,17 @@ impl GroupState {
         let now = now_ms();
         let mut w = self.rate_win.lock();
         w.push_back(now);
-        while w.front().is_some_and(|t| now.saturating_sub(*t) > 120_000) {
+        // v0.2.514：队首若残留未来时间戳（时钟回拨/注入），旧写法 saturating_sub 恒 0 会卡住
+        // 后续过期清理；这里把它一并弹出，保证队列按时间单调可清理，并加硬上限防无界增长。
+        while let Some(&t) = w.front() {
+            if t > now || now.saturating_sub(t) > 120_000 {
+                w.pop_front();
+            } else {
+                break;
+            }
+        }
+        const RATE_WIN_MAX: usize = 4096;
+        while w.len() > RATE_WIN_MAX {
             w.pop_front();
         }
     }
@@ -525,6 +535,8 @@ impl State {
             };
             out.push((gid, name, st.clone()));
         }
+        // v0.2.514：HashMap 迭代顺序不稳定；按 (gid, name) 升序固定输出，调用方/面板结果可复现。
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         out
     }
 
@@ -1081,5 +1093,56 @@ mod tests {
         assert!(!b.apply_penalty(gw_core::ErrKind::Auth));
         let remain = b.cool_until.load(Ordering::Relaxed).saturating_sub(now_ms());
         assert!(remain > 170_000 && remain <= 180_000, "remain={remain}");
+    }
+
+    // ---------- v0.2.514：rate_win 有界清理 + all_accounts 确定性排序 ----------
+
+    #[test]
+    fn note_rate_prunes_future_head_and_bounds_window() {
+        use super::{now_ms, State};
+        let st = State::new();
+        let g = st.group("g_win_bound");
+        let now = now_ms();
+        {
+            let mut w = g.rate_win.lock();
+            // 队首未来时间戳（旧逻辑会使过期清理卡死）+ 过期条目 + 窗口内条目。
+            w.push_back(now.saturating_add(60_000));
+            w.push_back(now.saturating_sub(121_000));
+            w.push_back(now.saturating_sub(1_000));
+        }
+        g.note_rate();
+        let w = g.rate_win.lock();
+        assert!(w.iter().all(|t| *t <= now + 5_000), "未来队首应被清掉: {w:?}");
+        assert!(w.iter().all(|t| now.saturating_sub(*t) <= 120_000), "过期条目应被清掉: {w:?}");
+        assert_eq!(w.len(), 2, "仅保留窗口内旧条目与本次 push: {w:?}");
+        drop(w);
+        // 极端注入大量窗口内条目：硬上限保证内存有界。
+        {
+            let mut w = g.rate_win.lock();
+            for _ in 0..5000 {
+                w.push_back(now);
+            }
+        }
+        g.note_rate();
+        assert!(g.rate_win.lock().len() <= 4096, "rate_win 必须有硬上限");
+    }
+
+    #[test]
+    fn all_accounts_is_sorted_by_gid_then_name() {
+        use super::State;
+        let st = State::new();
+        st.acct("g2", "b");
+        st.acct("g1", "z");
+        st.acct("g1", "a");
+        let list = st.all_accounts();
+        let keys: Vec<(String, String)> = list.into_iter().map(|(g, n, _)| (g, n)).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("g1".to_string(), "a".to_string()),
+                ("g1".to_string(), "z".to_string()),
+                ("g2".to_string(), "b".to_string()),
+            ]
+        );
     }
 }
