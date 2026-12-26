@@ -631,8 +631,9 @@ fn bind_refs(binds: &[rusqlite::types::Value]) -> Vec<&dyn ToSql> {
 
 fn distinct_providers(conn: &Connection) -> Vec<String> {
     let mut out = Vec::new();
+    // v0.2.512：计数并列时按 provider 升序做二级键，避免同计数商家的顺序随 SQLite 计划漂移。
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT provider FROM call_history GROUP BY provider ORDER BY COUNT(*) DESC LIMIT 200",
+        "SELECT provider FROM call_history GROUP BY provider ORDER BY COUNT(*) DESC, provider ASC LIMIT 200",
     ) {
         if let Ok(it) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             out = it.flatten().collect();
@@ -1675,5 +1676,40 @@ mod tests {
         assert_eq!(ok_p, 50.0);
         assert_eq!(fail_p, 50.0);
         assert!(ok_p + fail_p <= 100.0);
+    }
+
+    // ---------- v0.2.512：商家列表排序确定性（同计数二级键） ----------
+
+    #[test]
+    fn distinct_providers_tie_breaks_by_provider_name_ascending() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_512_prov_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("call_history.db");
+        let conn = init_db(&db).unwrap();
+        let ins = |provider: &str, model: &str| {
+            conn.execute(
+                "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (1,'g',?1,?2,'a',0,10,1,'','chat',?2,?2,200,0,0,0,0,'','',1,'',0.0,10,10,0.0,0)",
+                rusqlite::params![provider, model],
+            )
+            .unwrap();
+        };
+        // alpha 2 条居首；mid / zeta 各 1 条并列，必须按名称升序输出（确定性）。
+        ins("zeta", "m");
+        ins("mid", "m");
+        ins("alpha", "m1");
+        ins("alpha", "m2");
+        assert_eq!(
+            distinct_providers(&conn),
+            vec!["alpha".to_string(), "mid".to_string(), "zeta".to_string()]
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

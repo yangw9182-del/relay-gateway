@@ -3387,6 +3387,10 @@ fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: 
             },
         )
     };
+    // v0.2.512：禁用态小按钮补顶缘玻璃受光（与 btn_primary_enabled 禁用态 / btn_small 一致），不再平贴。
+    if !enabled {
+        chip_lit(ui.painter(), resp.rect, 7, col.dark);
+    }
     let resp = resp.on_hover_text(if enabled { tip.to_string() } else { format!("暂不可用：{}", tip) });
     enabled && resp.clicked()
 }
@@ -3778,7 +3782,8 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     // v0.2.357：开关滑块与轨道底色做 120ms 缓动，交互更跟手
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
     let base = pt::mix(off, col.accent, t);
-    let fill = if resp.hovered() { pt::mix(base, col.accent, if *on { 0.22 } else { 0.30 }) } else { base };
+    // v0.2.512：开关轨道悬停提亮与标签淡染都随既有 tv_hv 缓动，不再瞬切（不新增 Id / 不常驻重绘）。
+    let fill = if tv_hv > 0.004 { pt::mix(base, col.accent, (if *on { 0.22 } else { 0.30 }) * tv_hv) } else { base };
     // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
     // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
     pt::shadow(p, track, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 46 } else { 16 }));
@@ -3797,7 +3802,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     p.circle_filled(c, 7.0, Color32::WHITE);
     p.circle_stroke(c, 7.0, Stroke::new(1.0, pt::a(col.accent, 0.30 * t)));
     let ty = rect.center().y - galley.size().y / 2.0;
-    let lcol = if resp.hovered() { pt::mix(col.ink, col.accent, 0.35) } else { col.ink };
+    let lcol = if tv_hv > 0.004 { pt::mix(col.ink, col.accent, 0.35 * tv_hv) } else { col.ink };
     p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, lcol);
     (changed, resp)
 }
@@ -4050,11 +4055,12 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         if enable {
             pt::top_hl(&p, br, 8, dark, 0.75 + 0.25 * hv);
         }
+        // v0.2.512：分页按键字重固定（旧版在 hv=0.5 处 ui→bold 硬切，导致悬停过渡中字宽微跳）。
         p.text(
             br.center(),
             Align2::CENTER_CENTER,
             label,
-            if enable && hv > 0.5 { pt::bold_font(11.8) } else { pt::ui_font(11.8) },
+            pt::ui_font(11.8),
             if !enable {
                 pt::a(col.muted, 0.55)
             } else {
@@ -4251,28 +4257,28 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     let p = ui.painter().clone();
     // v0.2.442：搜索框悬停反馈 + 外投影 + 内凹顶部暗线 + 聚焦双层光环。
     let hov = ui.rect_contains_pointer(rect) && !focused;
+    // v0.2.512：悬停底面 / 描边 / 底缘受光线改 120ms 缓动（沿用搜索框既有 Id 子盐，不新增 Id）。
+    let hh = ui.ctx().animate_bool_with_time(id.with("sbhov"), hov, 0.12);
     // v0.2.505：深色主题下搜索框常态描边与底面向表面轻抬，避免与卡片底融成一片（就地调 alpha / 混色，不改 theme.rs）。
+    let rest_bg = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     let bg = if focused {
         if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
-    } else if hov {
-        col.hover()
-    } else if dark {
-        pt::mix(col.elevated, col.ink, 0.045)
+    } else if hh > 0.004 {
+        pt::mix(rest_bg, col.hover(), hh)
     } else {
-        col.surface
+        rest_bg
     };
     if focused {
         pt::glow(&p, rect, 10, col.accent, if dark { 0.30 } else { 0.18 }, 12);
     }
     pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+    let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     let bd = if focused {
         pt::a(col.accent, 0.78)
-    } else if hov {
-        pt::a(col.accent, 0.42)
-    } else if dark {
-        pt::mix(col.border, col.ink, 0.14)
+    } else if hh > 0.004 {
+        pt::mix(rest_bd, pt::a(col.accent, 0.42), hh)
     } else {
-        pt::a(col.border, 0.90)
+        rest_bd
     };
     p.rect_filled(rect, CornerRadius::same(10), bg);
     p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, bd), StrokeKind::Inside);
@@ -4289,7 +4295,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     }
     // v0.2.510：底缘渐隐强调受光线（聚焦 / 悬停淡入比例，中段亮两端隐），搜索框与下拉控件共享同一玻璃底面语言。
     {
-        let ga = if focused { if dark { 0.46 } else { 0.34 } } else if hov { if dark { 0.26 } else { 0.18 } } else { 0.0 };
+        let ga = if focused { if dark { 0.46 } else { 0.34 } } else if hh > 0.004 { (if dark { 0.26 } else { 0.18 }) * hh } else { 0.0 };
         if ga > 0.0 && rect.width() > 36.0 {
             let x0 = rect.min.x + 12.0;
             let x1 = rect.max.x - 12.0;
@@ -4360,35 +4366,35 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     let p = ui.painter().clone();
     // v0.2.442：单行输入框与搜索框统一三态外观（悬停强调边、外投影、内凹顶部暗线、聚焦双层光环）。
     let hov = ui.rect_contains_pointer(rect) && !focused;
+    // v0.2.512：悬停底面 / 描边 / 底缘受光线改 120ms 缓动（沿用输入框既有 Id 子盐，不新增 Id），与下拉控件节奏统一。
+    let hh = ui.ctx().animate_bool_with_time(id.with("tihov"), hov, 0.12);
     // v0.2.505：深色主题下输入框常态底面轻抬 + 描边混亮，避免与卡片底融成一片（沿用搜索框口径）。
+    let rest_bg = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     let bg = if focused {
         if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
-    } else if hov {
-        col.hover()
-    } else if dark {
-        pt::mix(col.elevated, col.ink, 0.045)
+    } else if hh > 0.004 {
+        pt::mix(rest_bg, col.hover(), hh)
     } else {
-        col.surface
+        rest_bg
     };
     if focused {
         pt::glow(&p, rect, 9, col.accent, if dark { 0.28 } else { 0.16 }, 11);
     }
     pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+    let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     let bd = if focused {
         pt::a(col.accent, 0.78)
-    } else if hov {
-        pt::a(col.accent, 0.42)
-    } else if dark {
-        pt::mix(col.border, col.ink, 0.14)
+    } else if hh > 0.004 {
+        pt::mix(rest_bd, pt::a(col.accent, 0.42), hh)
     } else {
-        pt::a(col.border, 0.90)
+        rest_bd
     };
     p.rect_filled(rect, CornerRadius::same(9), bg);
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
     chip_lit(&p, rect, 9, dark);
     // v0.2.510：聚焦 / 悬停时底缘补一条渐隐强调色受光线（中段亮、两端隐），与搜索框 / 下拉控件底缘语言统一。
     {
-        let ga = if focused { if dark { 0.50 } else { 0.38 } } else if hov { if dark { 0.30 } else { 0.22 } } else { 0.0 };
+        let ga = if focused { if dark { 0.50 } else { 0.38 } } else if hh > 0.004 { (if dark { 0.30 } else { 0.22 }) * hh } else { 0.0 };
         if ga > 0.0 && rect.width() > 24.0 {
             let x0 = rect.min.x + 8.0;
             let x1 = rect.max.x - 8.0;
@@ -4483,6 +4489,23 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
             pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
             pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
         }
+    } else {
+        // v0.2.512：多行文本域补 120ms 缓动悬停反馈（强调色细描边 + 底缘渐隐受光线），与单行输入框 / 搜索框一致；
+        // 沿用内部 TextEdit 既有 Id 子盐，不新增 Id；仅在悬停过渡期重绘。
+        let hov = ui.rect_contains_pointer(fr);
+        let hv = ui.ctx().animate_bool_with_time(resp.id.with("tahov"), hov, 0.12);
+        if hv > 0.004 {
+            let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
+            ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::mix(rest_bd, pt::a(col.accent, 0.42), hv)), StrokeKind::Inside);
+            if fr.width() > 36.0 {
+                let x0 = fr.min.x + 10.0;
+                let x1 = fr.max.x - 10.0;
+                let xm = (x0 + x1) * 0.5;
+                let ga = (if dark { 0.30 } else { 0.22 }) * hv;
+                pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
+                pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
+            }
+        }
     }
     resp
 }
@@ -4492,6 +4515,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
     let dark = col.dark;
     let h = 30.0;
+    // v0.2.512：沿用原有持久化 Id（不改既有 Id 语义），仅补按下的瞬时反馈（held），点按后立刻有响应。
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
     let id = ui.make_persistent_id(id_salt);
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4499,17 +4523,20 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let popup_id = resp.id.with("popup");
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let hov = resp.hovered();
+    let held = resp.is_pointer_button_down_on();
     let f = pt::ui_font(12.0);
     // v0.2.505：深色主题下拉常态底面与描边同步输入框口径轻抬，避免与卡片底对比不足。
     // v0.2.511：悬停 / 展开态反馈改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），与输入框 / 词条悬停节奏统一。
-    let dhv = ui.ctx().animate_bool_with_time(resp.id.with("ddhov"), hov, 0.12);
+    let dhv = ui.ctx().animate_bool_with_time(resp.id.with("ddhov"), hov || held, 0.12);
     let dopen = ui.ctx().animate_bool_with_time(resp.id.with("ddopen"), open, 0.12);
     let dact = dhv.max(dopen);
     let base_fill = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
+    // v0.2.512：按住瞬间（held）在悬停底上再叠一档极淡强调色，点按反馈更明确；随 dhv 缓动，松手即回。
     let fill = if open {
         col.accent_soft(if dark { 40 } else { 26 })
-    } else if hov {
-        pt::mix(base_fill, col.hover(), dhv)
+    } else if dhv > 0.004 {
+        let hov_t = if held { pt::mix(col.hover(), col.accent_soft(if dark { 56 } else { 40 }), 0.45) } else { col.hover() };
+        pt::mix(base_fill, hov_t, dhv)
     } else {
         base_fill
     };

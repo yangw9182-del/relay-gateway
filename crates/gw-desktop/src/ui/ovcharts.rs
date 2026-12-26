@@ -479,6 +479,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
     let mut drawn = 0usize;
     let mut hidden = 0usize;
     let right = rect.max.x - 2.0;
+    // v0.2.512：省略号三点从 x+6 画到 x+15.5，预留与判定统一按 15px 计，窄卡片下第三点不再被右缘裁掉。
+    let ell_w = 15.0f32;
     for (idx, (label, value, vc)) in items.iter().enumerate() {
         let wl = pt::tw(p, label, &fl);
         let wv = pt::tw(p, value, &fv);
@@ -487,11 +489,11 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
         let need = sep + dot_w + wl + 5.0 + wv;
         let remain_items = items.len().saturating_sub(idx + 1);
         // 给后续项预留「…」占位时不强行挤入当前项。
-        let reserve = if remain_items > 0 { 12.0 } else { 0.0 };
+        let reserve = if remain_items > 0 { ell_w } else { 0.0 };
         if x + need > right - reserve {
             // 若当前项是首个或剩余空间足够容纳「标签 + 截断后的值」，则截断数值后放入。
             let base = x + sep + dot_w + wl + 5.0;
-            let avail_v = right - base - if drawn == 0 && remain_items > 0 { 10.0 } else { 0.0 };
+            let avail_v = right - base - if drawn == 0 && remain_items > 0 { ell_w } else { 0.0 };
             if avail_v >= 16.0 {
                 let vtxt = super::ov::fit_text(p, value, avail_v, &fv);
                 let vw2 = pt::tw(p, &vtxt, &fv);
@@ -535,13 +537,13 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }),
         );
         x += wv;
-        if x + 12.0 > right && idx + 1 < items.len() {
+        if x + ell_w > right && idx + 1 < items.len() {
             hidden += items.len() - idx - 1;
             break;
         }
         drawn += 1;
     }
-    if hidden > 0 && x + 12.0 <= right {
+    if hidden > 0 && x + ell_w <= right {
         let ec = pt::a(col.muted, 0.75);
         let ex = x + 6.0;
         clip.circle_filled(Pos2::new(ex, cy), 1.1, ec);
@@ -663,7 +665,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             let rel = hp.y - rect.min.y;
             if rel < 0.0 { None } else { Some((rel / row_h).floor() as usize) }
         })
-        .filter(|&i| i < rows.len() && (rect.min.y + row_h * (i + 1) as f32) <= rect.max.y + 0.5);
+        // v0.2.512：命中判定与绘制循环同一条件（行中心未越过底边裁剪阈值），底边可见的半行也能响应悬停，不再出现「画了却点不到」的空档。
+        .filter(|&i| i < rows.len() && (rect.min.y + row_h * (i as f32 + 0.5)) <= rect.max.y - row_h * 0.28);
     if hover_row.is_some() {
         touch_repaint(p);
     }
@@ -1025,10 +1028,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let lw = pt::tw(p, "00:00", &f_lab).max(26.0);
     let every = (((lw + 14.0) / slot.max(1.0)).ceil() as usize).max(1);
     // 悬停列命中（仅当指针在绘图区内：x 在 plot 内，y 在 plot 内或基线下方 3px 内）
+    // v0.2.512：改为半开区间 x / y 上界（与 hbar v0.2.511 同口径），指针恰在右缘 / 基线外 1px 时不误触发末列悬停。
     let hovered: Option<usize> = p
         .ctx()
         .pointer_hover_pos()
-        .filter(|hp| hp.x >= plot.min.x && hp.x <= plot.max.x && hp.y >= rect.min.y && hp.y <= base_y + 3.0)
+        .filter(|hp| hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= rect.min.y && hp.y < base_y + 3.0)
         .map(|hp| (((hp.x - plot.min.x) / slot.max(1.0)).floor() as usize).min(n - 1));
     // v0.2.504：悬停高亮 120ms 缓动 —— 每个槽位独立记忆悬停权重（先为全部槽位建立 0 态，
     // 首次悬停即可从 0 平滑升到 1）；animate_bool_with_time 只在过渡期间自行请求重绘，
@@ -2310,7 +2314,8 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     if !sub.is_empty() {
         let sf = pt::ui_font(11.0);
         let st = super::ov::fit_text(p, sub, (rect.width() - 16.0).max(40.0), &sf);
-        pt::tm(p, &st, cx, top + 42.0 + 12.0 + 18.0, 11.0, false, muted);
+        // v0.2.512：深色主题说明文字与 empty_state 胶囊同口径向 ink 靠拢 0.18，极暗底小字更清楚；浅色保持 muted。
+        pt::tm(p, &st, cx, top + 42.0 + 12.0 + 18.0, 11.0, false, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.0 }));
     }
 }
 

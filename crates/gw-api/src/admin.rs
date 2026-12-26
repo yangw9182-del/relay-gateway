@@ -660,23 +660,26 @@ fn request_stats_json(ok: u64, fail: u64, last_client_ts: u64) -> Value {
     })
 }
 
-pub async fn calls_list(
-    State(ctx): State<Ctx>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    if let Some(r) = need_auth(&ctx, &headers) {
-        return r;
-    }
+/// `/api/calls` 的筛选 + 分页 + 汇总（纯函数，便于单测）。
+///
+/// v0.2.512：加性支持 `offset`（缺省/非法为 0，超过 `LIST_MAX_OFFSET` 钳到上限）。
+/// 不带 `offset` 时输出与旧版逐字段一致；`summary` 始终覆盖全部命中筛选条件的记录，
+/// 与 `limit`/`offset` 的分页无关（保持旧口径）。
+fn calls_page_json(
+    calls: &std::collections::VecDeque<gw_runtime::state::CallRecord>,
+    q: &HashMap<String, String>,
+) -> Value {
     let only_fail = q.get("only_fail").is_some_and(|v| v == "1" || v == "true");
     let proto = q.get("protocol").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let needle = q.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let limit = list_limit_from(&q, 200, 200);
+    let limit = list_limit_from(q, 200, 200);
+    let offset = list_offset_from(q);
 
-    let guard = ctx.state.calls.lock();
     let mut rows = Vec::new();
     let mut acc = CallSummaryAcc::default();
-    for c in guard.iter().rev() {
+    // 命中筛选条件的序号（与分页偏移同一口径，而不是源环下标）。
+    let mut hit = 0usize;
+    for c in calls.iter().rev() {
         if only_fail && c.ok {
             continue;
         }
@@ -700,16 +703,29 @@ pub async fn calls_list(
             continue;
         }
         acc.add(c);
-        if rows.len() < limit {
+        // offset 之前的命中行只进汇总、不序列化；越过 offset 后最多取 limit 条。
+        if hit >= offset && rows.len() < limit {
             rows.push(call_to_json(c));
         }
+        hit = hit.saturating_add(1);
     }
-    Json(json!({
+    json!({
         "ok": true,
         "calls": rows,
         "summary": acc.into_json(),
-    }))
-    .into_response()
+    })
+}
+
+pub async fn calls_list(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let guard = ctx.state.calls.lock();
+    Json(calls_page_json(&guard, &q)).into_response()
 }
 
 pub async fn calls_clear(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
@@ -5395,11 +5411,21 @@ pub async fn groups_import_bulk(
     .into_response()
 }
 
-pub async fn ledger_analytics(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+/// `GET /api/usage/ledger?limit=&offset=` — 用量账本分析。
+///
+/// v0.2.512：加性支持 `limit`/`offset` 分页 `recent` 明细（缺省 limit=50、offset=0 时
+/// 与旧版一致；limit 钳到 `[1, 500]`，offset 钳到 `LIST_MAX_OFFSET`）。
+pub async fn ledger_analytics(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    match ctx.ledger.query_analytics() {
+    let limit = list_limit_from(&q, 50, crate::ledger::LedgerStore::RECENT_MAX_LIMIT);
+    let offset = list_offset_from(&q);
+    match ctx.ledger.query_analytics_paged(limit, offset) {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "ledger", e),
     }
@@ -7428,5 +7454,117 @@ mod tests {
         assert!(h_rec.is_finite() && (0.0..=100.0).contains(&h_rec), "{h_rec}");
         assert_eq!(h_sla["avg_ms"], 1);
         assert_eq!(h_sla["recovery_rate_pct"], h_rec);
+    }
+
+    // ---------- v0.2.512：/api/calls 加性 offset 分页 ----------
+
+    fn calls_queue(
+        items: Vec<gw_runtime::state::CallRecord>,
+    ) -> std::collections::VecDeque<gw_runtime::state::CallRecord> {
+        items.into_iter().collect()
+    }
+
+    #[test]
+    fn calls_page_json_without_offset_matches_legacy_order_and_summary() {
+        use super::calls_page_json;
+        use std::collections::HashMap;
+        // 环内顺序最旧在前、最新在后；响应按最新在前输出（与旧遍历 `iter().rev()` 一致）。
+        let q0 = calls_queue(vec![
+            sample_call(true, 100, false, 0, 0.0, false),
+            sample_call(false, 200, false, 0, 0.0, false),
+            sample_call(true, 300, false, 0, 0.0, false),
+        ]);
+        let v = calls_page_json(&q0, &HashMap::new());
+        assert_eq!(v["ok"], true);
+        let calls = v["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["ms"], 300);
+        assert_eq!(calls[1]["ms"], 200);
+        assert_eq!(calls[2]["ms"], 100);
+        assert_eq!(v["summary"]["total"], 3);
+        assert_eq!(v["summary"]["ok"], 2);
+        assert_eq!(v["summary"]["fail"], 1);
+        // 显式 offset=0 与缺省输出完全一致。
+        let mut zero = HashMap::new();
+        zero.insert("offset".to_string(), "0".to_string());
+        assert_eq!(calls_page_json(&q0, &zero), v);
+    }
+
+    #[test]
+    fn calls_page_json_offset_and_limit_slice_newest_first_keeps_summary_full() {
+        use super::calls_page_json;
+        use std::collections::HashMap;
+        let q0 = calls_queue(vec![
+            sample_call(true, 100, false, 0, 0.0, false),
+            sample_call(false, 200, false, 0, 0.0, false),
+            sample_call(true, 300, false, 0, 0.0, false),
+            sample_call(false, 400, false, 0, 0.0, false),
+        ]);
+        let mut q = HashMap::new();
+        q.insert("limit".to_string(), "2".to_string());
+        q.insert("offset".to_string(), "1".to_string());
+        let v = calls_page_json(&q0, &q);
+        let calls = v["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["ms"], 300, "最新 400 被 offset=1 跳过");
+        assert_eq!(calls[1]["ms"], 200);
+        assert_eq!(v["summary"]["total"], 4, "summary 始终覆盖全部命中记录");
+        assert_eq!(v["summary"]["ok"], 2);
+        assert_eq!(v["summary"]["fail"], 2);
+        // 第二页：顺序 400,300,200,100 → skip 2 → 200,100。
+        q.insert("offset".to_string(), "2".to_string());
+        let v2 = calls_page_json(&q0, &q);
+        let c2 = v2["calls"].as_array().unwrap();
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0]["ms"], 200);
+        assert_eq!(c2[1]["ms"], 100);
+        // offset 超过命中数：空页、不 panic、summary 不变。
+        q.insert("offset".to_string(), "99".to_string());
+        let v3 = calls_page_json(&q0, &q);
+        assert_eq!(v3["calls"].as_array().unwrap().len(), 0);
+        assert_eq!(v3["summary"]["total"], 4);
+    }
+
+    #[test]
+    fn calls_page_json_offset_counts_filtered_hits_and_clamps_bounds() {
+        use super::calls_page_json;
+        use std::collections::HashMap;
+        let mut newest = sample_call(false, 500, false, 0, 0.0, false);
+        newest.model = "m-fail-new".into();
+        let mut middle = sample_call(true, 400, false, 0, 0.0, false);
+        middle.model = "m-ok".into();
+        let mut oldest = sample_call(false, 300, false, 0, 0.0, false);
+        oldest.model = "m-fail-old".into();
+        let q0 = calls_queue(vec![oldest, middle, newest]);
+        // only_fail 命中顺序 [500, 300]；offset=1 跳过第一条命中，得到 300。
+        let mut q = HashMap::new();
+        q.insert("only_fail".to_string(), "1".to_string());
+        q.insert("offset".to_string(), "1".to_string());
+        q.insert("limit".to_string(), "10".to_string());
+        let v = calls_page_json(&q0, &q);
+        let calls = v["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["ms"], 300);
+        assert_eq!(v["summary"]["total"], 2);
+        // 文本过滤同理：offset 是过滤后命中的序号，而不是源环下标。
+        let mut qq = HashMap::new();
+        qq.insert("q".to_string(), "fail".to_string());
+        qq.insert("offset".to_string(), "1".to_string());
+        let vq = calls_page_json(&q0, &qq);
+        let cq = vq["calls"].as_array().unwrap();
+        assert_eq!(cq.len(), 1);
+        assert_eq!(cq[0]["ms"], 300);
+        // limit=0 钳到 1；非法 offset 回退 0。
+        let mut edge = HashMap::new();
+        edge.insert("limit".to_string(), "0".to_string());
+        edge.insert("offset".to_string(), "abc".to_string());
+        let ve = calls_page_json(&q0, &edge);
+        assert_eq!(ve["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(ve["calls"][0]["ms"], 500);
+        // 超大 offset 钳到 LIST_MAX_OFFSET：返回空页、不溢出、summary 仍为全量。
+        edge.insert("offset".to_string(), format!("{}", usize::MAX));
+        let vh = calls_page_json(&q0, &edge);
+        assert_eq!(vh["calls"].as_array().unwrap().len(), 0);
+        assert_eq!(vh["summary"]["total"], 3);
     }
 }

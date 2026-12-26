@@ -199,8 +199,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             let lx = c.x + rad + 16.0;
             let lw = body.max.x - lx;
             // v0.2.511：环形图例最多只列 5 行；超出时右侧补一列「其余」轻读数，避免小透明项无处对照。
-            let all_w = if rows.len() > n && lw >= 126.0 { 42.0 } else { 0.0 };
+            // v0.2.512：仅当确有剩余占比时补列（剩余项全为 0 时不再出现空列）；窄宽阈值保持 126。
             let rest_v: f64 = if rows.len() > n { rows.iter().skip(n).map(|r| r.value.max(0.0)).sum() } else { 0.0 };
+            let all_w = if rows.len() > n && rest_v > 0.0 && lw >= 126.0 { 42.0 } else { 0.0 };
             if lw >= 74.0 {
                 // v0.2.504：图例卡升级 —— 顶部「占比」微型表头（强调刻度 + 右对齐「共 N」）、每行三层发光信标 +
                 // 名称 + 百分比 + 全行迷你占比条（含底轨），并在卡底补左侧语义色极淡点缀，层次与 calls 表头一致。
@@ -221,9 +222,26 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     // v0.2.509：深色主题图例表头「占比 / 合计」向 ink 混一档、底线略提亮，9pt 细字在极暗表面不发灰；浅色保持原口径。
                     let lg_hd = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.94) };
                     p.text(Pos2::new(lx + 14.0, hy), Align2::LEFT_CENTER, "占比", pt::bold_font(9.8), lg_hd);
-                    let tot_txt = if total > 0.0 { format!("合计 {}", crate::paint::fmt_compact(total)) } else { String::new() };
+                    // v0.2.512：表头「合计」按可用宽度自适应 —— 窄宽（尤其补出「其余」列后）先去掉「合计」前缀，
+                    // 仍放不下则隐藏，避免与左侧「占比」标签相撞溢出。
+                    let hdr_rx = lr.max.x - 8.0 - all_w;
+                    let hdr_avail = hdr_rx - (lx + 14.0 + pt::tw(p, "占比", &pt::bold_font(9.8)) + 6.0);
+                    let tot_txt = if total > 0.0 {
+                        let compact = crate::paint::fmt_compact(total);
+                        let full = format!("合计 {compact}");
+                        let f_tot = pt::mono_font(9.2);
+                        if pt::tw(p, &full, &f_tot) <= hdr_avail {
+                            full
+                        } else if pt::tw(p, &compact, &f_tot) <= hdr_avail {
+                            compact
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
                     if !tot_txt.is_empty() {
-                        p.text(Pos2::new(lr.max.x - 8.0 - all_w, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::mix(lg_hd, col.ink, 0.22));
+                        p.text(Pos2::new(hdr_rx, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::mix(lg_hd, col.ink, 0.22));
                     }
                     // v0.2.511：「其余」列以竖发丝线与占比列分隔，列名随表头墨色口径；无剩余时隐藏。
                     if all_w > 0.0 {
@@ -292,9 +310,10 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         y += row_h;
                     }
                     // v0.2.511：「其余」列读数（其余 N 项的合计占比），与占比列同用等宽数字，深色主题向 ink 轻混保可读。
-                    if all_w > 0.0 && total > 0.0 {
-                        // 行表从 y0 起逐行 +row_h，已绘 n 行（含截断），「其余」读数对齐到首个未列入的行位。
-                        let ry = (lr.min.y + hdr_h + 4.0 + row_h * 0.5 + drawn_n2 as f32 * row_h).min(lr.max.y - 8.0);
+                    // v0.2.512：旧版把读数对齐到「首个未列入的行位」再夹到卡底，5 行场景会落在末行下沿附近且离列名很远；
+                    // 改为紧跟「其余」列名、对齐首行行心（已绘至少一行才画），窄卡下不再贴底错位。
+                    if all_w > 0.0 && total > 0.0 && drawn_n2 > 0 {
+                        let ry = lr.min.y + hdr_h + 4.0 + row_h * 0.5;
                         let rest_txt = format!("{:.1}%", (rest_v / total * 100.0).clamp(0.0, 100.0));
                         p.text(
                             Pos2::new(lr.max.x - 8.0, ry - 1.0),

@@ -684,6 +684,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let total = sum_ok + sum_fail;
     let has_data = !buckets.is_empty() && total > 0.0;
     let rate = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
+    // v0.2.512：窄卡（< 430px）成功桶 / 失败桶读数改用字体必然覆盖的「√N」「×N」
+    // （msyh 等系统 CJK 字体缺 ✓/✗ 码位，dejavu 回退更缺，会渲染成 tofu 方框）。
+    let bucket_ok_txt = if r.width() < 430.0 { format!("√{}", sum.ok_buckets) } else { format!("{}", sum.ok_buckets) };
+    let bucket_fail_txt = if r.width() < 430.0 { format!("×{}", sum.fail_buckets) } else { format!("{}", sum.fail_buckets) };
     // 成功耗时样本（/api/stats.summary 新增 t2s_p95_ms / ok_avg_ms / ok_n；缺失时回退 stats.sla 同口径字段）。
     let stats_sum = d.stats.get("summary").cloned().unwrap_or(Value::Null);
     let sla_sum = d.stats.get("sla").cloned().unwrap_or(Value::Null);
@@ -819,8 +823,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 成功率 / 失败率 / 峰值 / P95 / 活跃均值 / 活跃桶 这组核心读数始终优先留在视口内。
                 ("活跃桶".to_string(), format!("{}", sum.active_buckets), col.muted),
                 // v0.2.510：summary 新增 ok_buckets / fail_buckets（有成功 / 有失败的分钟桶数），窄宽由 stat_strip 自动省略。
-                ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
-                ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
+                // v0.2.512：窗口很窄（< 430px）时成功桶 / 失败桶改用紧凑读数「√N」「×N」（桶数 ≤ 3 位，总宽约 22px，常规「成功桶」约 46px），
+                // 360–430px 卡宽下可在「…」前多留一项桶计数；常规宽度文案不变。
+                ("成功桶".to_string(), bucket_ok_txt.clone(), Tone::Green.c500()),
+                ("失败桶".to_string(), bucket_fail_txt.clone(), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -875,9 +881,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("峰值桶".to_string(), if sum.peak > 0.0 { format!("{} ({})", fmt_compact(sum.peak), if sum.peak_ts > 0 { fmt_hm(sum.peak_ts) } else { "—".to_string() }) } else { "—".to_string() }, Tone::Blue.c500()),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
-                // v0.2.510：成功桶 / 失败桶（窄宽自动省略）
-                ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
-                ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
+                // v0.2.510：成功桶 / 失败桶（窄宽自动省略）；v0.2.512：窄卡（< 430px）紧凑读数「√N」「×N」。
+                ("成功桶".to_string(), bucket_ok_txt.clone(), Tone::Green.c500()),
+                ("失败桶".to_string(), bucket_fail_txt.clone(), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -1206,6 +1212,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
                 // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
                 let w = 208.0f32.min((body.width() - 4.0).max(48.0));
+
                 let h = 44.0;
                 let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
                 // v0.2.504：浮层高度 +12 给第三行「较活跃均值 / 成功·失败占比」补充信息；
@@ -1216,6 +1223,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     by = (row.max.y + 5.0).min((body.max.y - hh - 1.0).max(body.min.y + 1.0));
                 }
                 by = by.clamp(body.min.y + 1.0, (body.max.y - hh - 1.0).max(body.min.y + 1.0));
+                // v0.2.512：第三行（较活跃均值，基线 by+49）仅在浮层整行都落在内容区内时绘制；极矮卡片下浮层被夹回
+                // 顶边、第三行会越出内容区被硬裁，此时省略第三行（前两行读数保留）。常规卡片恒为 true，与旧版一致。
+                let show_cmp = by + 53.0 <= body.max.y;
                 let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, hh));
                 let br = ch::glass_tip(p, br, col, col.accent, 7);
                 let tf = pt::ui_font(10.3);
@@ -1269,7 +1279,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 } else {
                     String::new()
                 };
-                if !avg_txt.is_empty() {
+                if show_cmp && !avg_txt.is_empty() {
                     let af = pt::ui_font(10.0);
                     let at = fit_text(p, &avg_txt, w - 16.0, &af);
                     p.text(Pos2::new(br.min.x + 8.0, br.min.y + 49.0), Align2::LEFT_CENTER, &at, af, pt::a(col.muted, 0.92));
@@ -1299,8 +1309,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.511：活跃桶先于成功桶 / 失败桶 —— 窄宽省略从尾部开始，优先舍弃本轮新增的桶计数，核心读数不被挤出视口。
                 ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
                 // v0.2.510：成功桶 / 失败桶（有成功 / 有失败的分钟桶数；缺 summary 时由桶序列推算）
-                ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
-                ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
+                // v0.2.512：窄卡（< 430px）紧凑读数「√N」「×N」，与柱状 / 条形视图同一阈值。
+                ("成功桶".to_string(), bucket_ok_txt.clone(), Tone::Green.c500()),
+                ("失败桶".to_string(), bucket_fail_txt.clone(), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));

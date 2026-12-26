@@ -598,7 +598,18 @@ impl LedgerStore {
         }
     }
 
+    /// v0.2.512：`/api/usage/ledger` 的 `recent` 明细分页上限（与 `query_analytics_paged` 内部 clamp 对齐）。
+    pub const RECENT_MAX_LIMIT: usize = 500;
+
     pub fn query_analytics(&self) -> Result<Value, String> {
+        self.query_analytics_paged(50, 0)
+    }
+
+    /// v0.2.512：加性支持 `recent` 明细分页（`limit` 钳到 `[1, 500]`，`offset` 饱和到 `i64::MAX`）。
+    /// `limit=50, offset=0` 时与旧 `query_analytics` 输出逐字段一致（旧调用方语义不变）。
+    pub fn query_analytics_paged(&self, limit: usize, offset: usize) -> Result<Value, String> {
+        let recent_limit = limit.clamp(1, Self::RECENT_MAX_LIMIT);
+        let recent_offset = offset.min(i64::MAX as usize);
         let db_path = self.cfg_dir.join("usage_ledger.db");
         let fx = self.cfg.read().usd_cny_rate;
         if !db_path.is_file() {
@@ -658,7 +669,8 @@ impl LedgerStore {
             .unwrap_or_else(|_| json!({}));
 
         let mut stmt_m = conn
-            .prepare("SELECT model, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens), SUM(cost_usd), AVG(total_ms) FROM usage_ledger GROUP BY model ORDER BY SUM(cost_usd) DESC LIMIT 40")
+            // v0.2.512：并列时按 model 升序做二级键，保证排序确定性（仅加二级键，非并列顺序不变）。
+            .prepare("SELECT model, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens), SUM(cost_usd), AVG(total_ms) FROM usage_ledger GROUP BY model ORDER BY SUM(cost_usd) DESC, model ASC LIMIT 40")
             .map_err(|e| e.to_string())?;
         let by_model: Vec<Value> = stmt_m
             .query_map([], |r| {
@@ -679,7 +691,8 @@ impl LedgerStore {
             .collect();
 
         let mut stmt_p = conn
-            .prepare("SELECT provider, COUNT(*), SUM(ok), SUM(cost_usd), AVG(total_ms) FROM usage_ledger GROUP BY provider ORDER BY COUNT(*) DESC LIMIT 40")
+            // v0.2.512：并列时按 provider 升序做二级键，保证排序确定性。
+            .prepare("SELECT provider, COUNT(*), SUM(ok), SUM(cost_usd), AVG(total_ms) FROM usage_ledger GROUP BY provider ORDER BY COUNT(*) DESC, provider ASC LIMIT 40")
             .map_err(|e| e.to_string())?;
         let by_provider: Vec<Value> = stmt_p
             .query_map([], |r| {
@@ -704,8 +717,11 @@ impl LedgerStore {
             .flatten()
             .collect();
 
+        // v0.2.512：LIMIT/OFFSET 来自已钳制的 usize，拼接进 SQL 安全（非用户原串）。
         let mut stmt_r = conn
-            .prepare("SELECT ts,provider,account,model,protocol,prompt_tokens,completion_tokens,ttft_ms,total_ms,ok,cost_usd,extra,cached_tokens FROM usage_ledger ORDER BY id DESC LIMIT 50")
+            .prepare(&format!(
+                "SELECT ts,provider,account,model,protocol,prompt_tokens,completion_tokens,ttft_ms,total_ms,ok,cost_usd,extra,cached_tokens FROM usage_ledger ORDER BY id DESC LIMIT {recent_limit} OFFSET {recent_offset}"
+            ))
             .map_err(|e| e.to_string())?;
         let recent: Vec<Value> = stmt_r
             .query_map([], |r| {
@@ -980,6 +996,90 @@ mod tests {
                 assert!(row[key].is_number(), "by_provider.{key} 应为有限数字: {row}");
             }
         }
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.512：recent 明细分页 + 同值二级键排序确定性 ----------
+
+    #[test]
+    fn ledger_analytics_paged_slices_recent_and_keeps_default_identical() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_512_pg_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = LedgerStore::open_lazy(&dir);
+        // 无库时：分页版与旧版的字段形状一致（recent 为空）。
+        let empty_old = store.query_analytics().expect("analytics no db");
+        let empty_paged = store.query_analytics_paged(10, 5).expect("paged no db");
+        assert_eq!(empty_old, empty_paged);
+        assert_eq!(empty_paged["recent"].as_array().map(Vec::len), Some(0));
+        {
+            let conn = init_db(&dir.join("usage_ledger.db")).expect("init db");
+            let insert = |provider: &str, model: &str, cost: f64| {
+                conn.execute(
+                    "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,?1,'a',?2,'chat',10,5,0,100,200,1,?3,NULL)",
+                    params![provider, model, cost],
+                )
+                .unwrap();
+            };
+            // (provider, model, cost)：制造同成本 / 同请求数的并列。
+            insert("p_b", "m_b", 0.10); // id=1
+            insert("p_a", "m_a", 0.10); // id=2
+            insert("p_c", "m_c", 0.20); // id=3
+            insert("p_a", "m_a", 0.10); // id=4（m_a 合计 0.20 与 m_c 并列；p_a 计数 2 领先）
+        }
+        store.set_enabled(true, Some(7.0)).unwrap();
+        // 默认参数（50, 0）与旧入口逐字段一致。
+        let def = store.query_analytics().expect("analytics");
+        assert_eq!(def, store.query_analytics_paged(50, 0).expect("paged default"));
+        // recent 按 id DESC：4,3,2,1。
+        let models = |v: &Value| -> Vec<String> {
+            v["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["model"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(models(&def), vec!["m_a", "m_c", "m_a", "m_b"]);
+        // 分页：offset=1, limit=2 → id 3,2；分页不影响 overview。
+        let p1 = store.query_analytics_paged(2, 1).expect("page1");
+        assert_eq!(models(&p1), vec!["m_c", "m_a"]);
+        assert_eq!(p1["overview"]["requests"], def["overview"]["requests"]);
+        assert_eq!(p1["by_model"], def["by_model"]);
+        // limit=0 钳到 1；limit=usize::MAX 钳到 RECENT_MAX_LIMIT。
+        assert_eq!(models(&store.query_analytics_paged(0, 0).unwrap()), vec!["m_a"]);
+        assert_eq!(
+            store
+                .query_analytics_paged(usize::MAX, 0)
+                .unwrap()["recent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        // offset=usize::MAX（饱和到 i64::MAX）→ recent 为空，不报错、不回绕。
+        let far = store.query_analytics_paged(50, usize::MAX).unwrap();
+        assert_eq!(far["recent"].as_array().unwrap().len(), 0);
+        assert_eq!(far["overview"]["requests"], 4);
+        // 排序确定性：by_model 同成本按 model 升序（m_a 与 m_c 均 0.20）；by_provider 同计数按 provider 升序（p_b / p_c 各 1）。
+        let bm: Vec<String> = def["by_model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["model"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(bm, vec!["m_a", "m_c", "m_b"], "{def}");
+        let bp: Vec<String> = def["by_provider"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["provider"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(bp, vec!["p_a", "p_b", "p_c"], "{def}");
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
