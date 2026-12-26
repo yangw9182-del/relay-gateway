@@ -832,7 +832,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         m_total += pt::tw(p, label, &mf) + 16.0;
     }
     // v0.2.527：极窄卡（内容宽 < 132px）下 126px 分段轨不再越出内容区右缘，按 r.width − 6 收紧（常规宽度不变）。
-    let seg_w = (if r.width() < 280.0 { 126.0 } else { 168.0 }).min((r.width() - 6.0).max(60.0));
+    let seg_base: f32 = if r.width() < 280.0 { 126.0 } else { 168.0 };
+    let seg_w = seg_base.min((r.width() - 6.0).max(60.0));
     let two_row = r.width() < seg_w + m_total + 22.0;
     let head_h = if two_row { 66.0 } else { 36.0 };
     let mtop = if two_row { r.min.y + 35.0 } else { r.min.y };
