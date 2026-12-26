@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.529：图表第三十三轮细节精修（复核 v0.2.528；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.528 / v0.2.527 未回退：vbar 气泡尖角按 `bub_cx` 夹紧（约 L1630-1636）、line_frame X 轴时间标签预算（约 L2128-2137）均在原位；
+//! - stat_strip 逐项降级标签门槛（约 L655）：窄紧排（tight）下单个「…」约 10px，旧门槛 10px 只能截出「…」本身、与隐藏省略号并排成「… …」；
+//!   标签最小可用宽 10 → 18px（≈ 两字 + 省略号），放不下则不占位只留「…」；常规宽度门槛（14px）不变；
+//! - hbar 峰值行端帽高光外环（约 L957-966）：旧外环半径 1.04×dot_r 小于端帽底圆 1.24×dot_r 被完全盖住；改画在端帽底圆之外 1.34×（非峰值行不画），
+//!   悬停压暗（da）同步作用于描环，峰值条末端多一圈克制的受光描环；hbar 压暗行主读数 alpha 0.60 → 0.50 与标签列同口径（约 L990）；
+//! - vbar 预扫柱体矩形（约 L1293-1301）：极矮绘图区下先夹 2px 柱高再回算 frac，避让判定与实际柱高一致（常规高度结果不变）。
 //! v0.2.528：图表第三十二轮细节精修（复核 v0.2.527；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.527 未回退：vbar 柱顶读数胶囊 fit_w 夹紧 + 峰值碰撞矩形（L1439-1455）、stat_strip `avail_v` / `lab_avail` 统一 `reserve`（L621 / L643）均在原位；
 //! - vbar 悬停读数气泡尖角（约 L1622-1629）：旧式尖角固定在 `cx`，气泡被 `bub_cx` 夹进 rect 内后（首 / 末槽），尖角 6.4px 底边会偏出圆弧底边 →
@@ -647,8 +654,10 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                 hidden += items.len() - idx;
                 // v0.2.515：极窄卡里被截断的当前项此前被 elif 分支静默丢弃（连标签都不画），只剩「…」；
                 // 只要当前列还能容纳「色点 + 标签前缀」就做退化留位：画信标 + 截断标签，值省略。
+                // v0.2.529：单个「…」约 10px 宽，旧式 lab_avail ≥ 10px 时 fit_text 只能返回「…」本身，
+                // 退化标签与省略号并排成「… …」且信标后空白；标签最小门槛提到 18px（≥ 两字 + 省略号），放不下则不占位只留「…」。
                 let lab_avail = (right - (x + sep + dot_w) - 2.0 - reserve).max(0.0);
-                if lab_avail >= if tight { 10.0 } else { 14.0 } {
+                if lab_avail >= if tight { 18.0 } else { 14.0 } {
                     if drawn > 0 {
                         clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
                     }
@@ -950,14 +959,18 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             // 末端光点：三层发光信标；峰值行端帽另加高光外环（不改动几何位置）。
             // v0.2.508：短条（w < bar_h*1.2）时光点半径按 w 缩放，不再溢出到条体左侧 / 与轨道起点错位。
             let dot_r = (bar_h * 0.5).min(w * 0.5).max(1.5);
+            // v0.2.529：峰值行端帽高光外环半径 1.04×dot_r 比端帽底圆 1.24×dot_r 小，原本埋在内圈看不见；
+            // 外环改画在端帽底圆（1.24×）之外 1.34×，峰值条末端多一圈克制的受光描环（非峰值行不变）。
             let dot_x = (fr.max.x - dot_r).max(fr.min.x + dot_r);
             let dp = Pos2::new(dot_x, cy);
             let da = if dimmed { 0.35 } else { 1.0 };
             if is_max && bar_h >= 5.0 {
                 p.circle_filled(dp, dot_r * 1.60, pt::a(r.color, 0.18 * da));
-                p.circle_stroke(dp, dot_r * 1.04, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.50 } else { 0.62 })));
             }
             p.circle_filled(dp, dot_r * 1.24, pt::a(r.color, 0.24 * da));
+            if is_max && bar_h >= 5.0 {
+                p.circle_stroke(dp, dot_r * 1.34, Stroke::new(1.0, pt::a(Color32::WHITE, (if dark { 0.50 } else { 0.62 }) * da)));
+            }
             p.circle_filled(dp, dot_r * 0.72, pt::a(c_end, 0.96 * da));
             p.circle_filled(Pos2::new(dp.x - dot_r * 0.28, dp.y - dot_r * 0.28), dot_r * 0.32, pt::a(Color32::WHITE, 0.80 * da));
             end_x = fr.max.x;
@@ -982,7 +995,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.506：百分比行（Row::with_pct）主读数直接使用语义色（与顶部 pill / 统计卡同口径），
         // 计数行保持原有层级：峰值语义混色、低谷弱化、其余 muted。
         let val_c = if dimmed {
-            pt::a(col.muted, 0.6)
+            // v0.2.529：压暗行读数与标签列同口径（标签 dimmed 0.50、主读数旧 0.60），悬停其它行时本行不再比名称更抢眼。
+            pt::a(col.muted, 0.50)
         } else if is_hov {
             col.ink
         } else if let Some(pc) = r.pct_tone.filter(|_| r.pct) {
@@ -1283,8 +1297,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         .iter()
         .enumerate()
         .filter_map(|(i, v)| {
+            // v0.2.529：极矮绘图区（plot_h · frac < 2px）先夹到 2px 再回算 frac，旧式 frac 未随下限增长，
+            // 避让判定按的柱高比实际柱体略矮。
             let frac = (*v / axis_max).clamp(0.0, 1.0) as f32;
             let h = (plot_h * frac).max(if *v > 0.0 { 2.0 } else { 0.0 });
+            let frac = if plot_h > 0.0 { (h / plot_h).clamp(0.0, 1.0) } else { frac };
             if h <= 0.0 {
                 return None;
             }

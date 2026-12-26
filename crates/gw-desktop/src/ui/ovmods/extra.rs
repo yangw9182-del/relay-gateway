@@ -670,7 +670,17 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     let mut entries: Vec<(String, f64, String)> = Vec::new();
     if !routes.is_empty() {
         let mut rs = routes.clone();
-        rs.sort_by(|a, b| jf(b, "attempts").partial_cmp(&jf(a, "attempts")).unwrap_or(std::cmp::Ordering::Equal));
+        // v0.2.529：并列时按模型名（空则 req_model）升序做二级键，与下方展示命名口径一致，避免并列行顺序随输入抖动。
+        let rname = |x: &Value| -> String {
+            let m = jstr(x, "model");
+            if !m.is_empty() { m.to_string() } else { jstr(x, "req_model").to_string() }
+        };
+        rs.sort_by(|a, b| {
+            jf(b, "attempts")
+                .partial_cmp(&jf(a, "attempts"))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| rname(a).cmp(&rname(b)))
+        });
         for x in rs.iter().take(6) {
             let name = {
                 let m = jstr(x, "model");
@@ -708,7 +718,11 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
                 "slow" => 1,
                 _ => 0,
             };
-            rank(b).cmp(&rank(a)).then(jf(b, "alive").partial_cmp(&jf(a, "alive")).unwrap_or(std::cmp::Ordering::Equal))
+            // v0.2.529：同分级同活号数时按站点名升序做三级键，并列站点顺序不再随输入漂移。
+            rank(b)
+                .cmp(&rank(a))
+                .then(jf(b, "alive").partial_cmp(&jf(a, "alive")).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| jstr(a, "name").cmp(jstr(b, "name")))
         });
         for g in gs.iter().take(6) {
             let name = jstr(g, "name").to_string();
@@ -985,7 +999,29 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         };
         let mfull = if mfull.is_empty() { "（未知模型）" } else { mfull };
         let status = jint(c, "status");
-        let status_txt = format!("HTTP {status}");
+        // v0.2.529：失败行若 HTTP 状态缺失（0 / 负数），回退展示失败类别或「失败」，避免徽章显示「HTTP 0」。
+        let err_kind = jstr(c, "err_kind");
+        let fail_badge_txt = if status > 0 {
+            format!("HTTP {status}")
+        } else if err_kind.is_empty() {
+            "失败".to_string()
+        } else {
+            match err_kind {
+                "auth" => "鉴权失败".to_string(),
+                "rate" => "限速".to_string(),
+                "net" => "网络异常".to_string(),
+                "upstream" => "上游错误".to_string(),
+                "nobal" => "额度不足".to_string(),
+                "model" => "模型不可用".to_string(),
+                "fake" => "假成功".to_string(),
+                "client" => "请求错误".to_string(),
+                "refusal" => "内容拒答".to_string(),
+                "unavailable" => "服务不可用".to_string(),
+                other => other.to_string(),
+            }
+        };
+        // v0.2.529：徽章宽度文案改按 fail_badge_txt 计算（状态 >0 时与原「HTTP N」完全一致）。
+        let status_txt = fail_badge_txt.clone();
         let row_hint = if ok {
             let mut h = format!("{} · {} · 成功 · {} ms", fmt_hm(ts), mfull, ms);
             let ttft = jf(c, "ttft_ms");
@@ -1000,8 +1036,11 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 h.push_str(&format!(" · 第 {} 次尝试恢复成功", jint(c, "attempt")));
             }
             h
-        } else {
+        } else if status > 0 {
             format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
+        } else {
+            // v0.2.529：状态缺失时不再展示「HTTP 0」，改用失败类别文案。
+            format!("{} · {} · 失败（{}） · {} ms", fmt_hm(ts), mfull, status_txt, ms)
         };
         let rresp = ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
         // v0.2.499：行悬停改为语义色玻璃态 —— 左侧实色右侧渐隐底 + 渐隐顶部高光 + 语义内描边 +

@@ -751,7 +751,9 @@ pub fn sign_aws_sigv4(
     body: &[u8],
     amz_date: &str,
 ) -> Vec<(String, String)> {
-    let date_stamp = &amz_date[..8.min(amz_date.len())];
+    // v0.2.529：`amz_date` 含非 ASCII 多字节字符时，按字节切片 `[..8]` 可能落在
+    // 字符中间而 panic；`get(..8)` 在越界或非字符边界时返回 None，回退到完整串。
+    let date_stamp = amz_date.get(..8).unwrap_or(amz_date);
     let payload_hash = hex_str(&Sha256::digest(body));
     let canonical_headers = format!("host:{host}\nx-amz-date:{amz_date}\n");
     let signed_headers = "host;x-amz-date";
@@ -863,5 +865,57 @@ mod tests {
         );
         let auth = &hdrs[0].1;
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261208/us-east-1/bedrock/aws4_request"));
+    }
+
+    #[test]
+    fn aws_sigv4_handles_non_ascii_amz_date_without_panic() {
+        // v0.2.529：第 8 字节落在多字节字符中间时，旧实现 `&amz_date[..8]` 会 panic。
+        let bad_date = "2026年12月08T120000Z";
+        let hdrs = sign_aws_sigv4(
+            "AKIAEXAMPLE",
+            "secretEXAMPLE",
+            "us-east-1",
+            "bedrock",
+            "POST",
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            "/model/anthropic.claude-sonnet-4-6/converse",
+            b"{}",
+            bad_date,
+        );
+        assert_eq!(hdrs.len(), 3);
+        // 非 ASCII 回退到完整串作为 date_stamp，签名仍生成三头且结构正确。
+        let auth = &hdrs[0].1;
+        assert!(auth.starts_with(&format!(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/{bad_date}/us-east-1/bedrock/aws4_request"
+        )));
+        assert!(auth.contains(", SignedHeaders=host;x-amz-date, Signature="));
+        assert_eq!(hdrs[1], ("x-amz-date".to_string(), bad_date.to_string()));
+        assert_eq!(hdrs[2].0, "x-amz-content-sha256");
+        assert_eq!(hdrs[2].1.len(), 64);
+
+        // 极短（<8 字节）的日期也不 panic，正常 ASCII 输入行为不变。
+        let short = sign_aws_sigv4(
+            "AK",
+            "SK",
+            "us-east-1",
+            "bedrock",
+            "POST",
+            "h",
+            "/",
+            b"",
+            "2026",
+        );
+        assert_eq!(short.len(), 3);
+        assert!(short[0]
+            .1
+            .contains("Credential=AK/2026/us-east-1/bedrock/aws4_request"));
+
+        // 非 ASCII 但前 8 字节恰好落在字符边界（"123456" + "é" 共 8 字节 + "9"）：
+        // 安全截到第 8 字节，不 panic。
+        let boundary = sign_aws_sigv4("AK", "SK", "r", "s", "POST", "h", "/", b"", "123456é9");
+        assert_eq!(boundary.len(), 3);
+        assert!(boundary[0]
+            .1
+            .contains("Credential=AK/123456é/r/s/aws4_request"));
     }
 }

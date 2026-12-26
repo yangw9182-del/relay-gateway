@@ -4182,12 +4182,10 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     }
     let draw_btn = |ui: &mut Ui, x: f32, w: f32, label: &str, enable: bool, id: egui::Id, tip: &str| -> bool {
         let br = Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(w, bh));
-        let (hov, held) = if enable {
-            let r = ui.interact(br, id, Sense::click());
-            (r.hovered(), r.is_pointer_button_down_on())
-        } else {
-            (false, false)
-        };
+        // v0.2.529：只 interact 一次（旧版在同一 br + id 上二次 interact 会让首次响应 hovered 恒为 false、phov 缓动失效）。
+        let r = ui.interact(br, id, if enable { Sense::click() } else { Sense::hover() });
+        let hov = enable && r.hovered();
+        let held = enable && r.is_pointer_button_down_on();
         if hov && enable {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -4244,10 +4242,11 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         if hov && !tip.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        // 悬停提示沿用同一响应（tooltip 文案不变，不新增 Id）。
         if enable {
-            ui.interact(br, id, Sense::click()).on_hover_text(tip).clicked()
+            r.on_hover_text(tip).clicked()
         } else {
-            ui.interact(br, id, Sense::hover()).on_hover_text(format!("{}（{}）", label, tip));
+            r.on_hover_text(format!("{}（{}）", label, tip));
             false
         }
     };
@@ -5254,7 +5253,13 @@ impl NativeApp {
         card(ui, col, |ui| {
             let rows = jarr(&data, "data");
             if rows.is_empty() {
-                empty_hint(ui, col, data.is_null(), "没有匹配的站点");
+                // v0.2.529：区分筛选无命中与真无站点（数据已加载完成时不再走骨架屏）。
+                let gfiltered = !self.q_groups.trim().is_empty() || self.groups_alive || self.groups_enabled;
+                if gfiltered && !data.is_null() {
+                    empty_hint(ui, col, false, "没有符合当前搜索或筛选条件的站点（可清空后重试）");
+                } else {
+                    empty_hint(ui, col, data.is_null(), if !gfiltered { "暂无接入站点" } else { "没有匹配的站点" });
+                }
             } else {
                 egui::Grid::new("tbl_groups").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "路径", "账号", "存活", "模型", "成功/失败", "状态", "操作"] {
@@ -5423,7 +5428,8 @@ impl NativeApp {
             let disabled = jint(&summary, "disabled").max(0);
             let pct = |n: i64| if all > 0 { n as f64 * 100.0 / all as f64 } else { 0.0 };
             ui.columns(4, |cols| {
-                kpi(&mut cols[0], col, "账号总数", &group_num(all), &format!("存活 {} · 可用率 {:.1}%", group_num(alive), pct(alive)), col.accent);
+                // v0.2.529：账号总数为 0（尚未加载 / 空账户）时主数字降 muted，与调用历史 / 签到 / 插件同口径。
+                kpi(&mut cols[0], col, "账号总数", &group_num(all), &if all > 0 { format!("存活 {} · 可用率 {:.1}%", group_num(alive), pct(alive)) } else { "暂无账号数据".to_string() }, if all > 0 { col.accent } else { col.muted });
                 let cool_tint = if cooled > 0 { col.warn() } else { col.muted };
                 let cool_sub = if cooled > 0 { format!("占比 {:.1}%", pct(cooled)) } else { "当前无账号冷却中".to_string() };
                 kpi(&mut cols[1], col, "冷却中", &group_num(cooled), &cool_sub, cool_tint);
@@ -5431,8 +5437,10 @@ impl NativeApp {
                 let dis_sub = if disabled > 0 { format!("占比 {:.1}%", pct(disabled)) } else { "当前无停用账号".to_string() };
                 kpi(&mut cols[2], col, "已停用", &group_num(disabled), &dis_sub, dis_tint);
                 let abnormal = (all - alive - cooled - disabled).max(0);
-                let abn_tint = if abnormal > 0 { col.bad() } else { col.ok() };
-                kpi(&mut cols[3], col, "异常账号", &group_num(abnormal), if abnormal > 0 { "待检查 / 失败，请查看筛选" } else { "待检查 / 失败" }, abn_tint);
+                // v0.2.529：账号总数为 0（尚未加载 / 空账户）时异常账号 KPI 降 muted，不再亮 ok 绿造成「异常为 0 即健康」的误读。
+                let abn_tint = if abnormal > 0 { col.bad() } else if all > 0 { col.ok() } else { col.muted };
+                let abn_sub = if abnormal > 0 { "待检查 / 失败，请查看筛选" } else if all > 0 { "待检查 / 失败" } else { "暂无账号数据" };
+                kpi(&mut cols[3], col, "异常账号", &group_num(abnormal), abn_sub, abn_tint);
             });
             ui.add_space(6.0);
         }
@@ -5476,7 +5484,13 @@ impl NativeApp {
         card(ui, col, |ui| {
             let rows = jarr(&data, "data");
             if rows.is_empty() {
-                empty_hint(ui, col, data.is_null(), "没有匹配的账号");
+                // v0.2.529：区分筛选无命中与真无账号（数据已加载完成时不再走骨架屏）。
+                let afiltered = !self.q_accounts.trim().is_empty() || self.accounts_status.min(4) != 0;
+                if afiltered && !data.is_null() {
+                    empty_hint(ui, col, false, "没有符合当前搜索或状态筛选的账号（可清空后重试）");
+                } else {
+                    empty_hint(ui, col, data.is_null(), if self.accounts_status.min(4) != 0 { "没有匹配的账号" } else { "暂无托管账号" });
+                }
             } else {
                 egui::Grid::new("tbl_accounts").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "账号", "层级", "模型", "健康", "成功/失败", "延迟", "代理", "操作"] {
@@ -7911,7 +7925,9 @@ impl NativeApp {
             kpi(&mut cols[4], col, "协议分布", &format!("{} / {}", group_num(sch_http), group_num(sch_socks)), "HTTP / SOCKS", sch_tint);
         });
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            // v0.2.529：代理范围 / 操作按钮行在窄容器下自动换行，避免「全部换新出口」等按钮被裁出视口。
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let scope = jstr(&data, "scope");
             ui.allocate_ui_with_layout(Vec2::new(64.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new("代理范围").size(12.0).strong().color(col.ink));

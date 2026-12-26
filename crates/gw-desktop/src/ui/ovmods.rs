@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.529：图表第三十三轮细节精修（复核 v0.2.528；Id::new 保持 22、Id::unique 保持 2、request_repaint 保持 5，无新增常驻重绘）——
+//! - 复核 v0.2.528 未回退：traffic 脚注总数 `tot_budget` fit_text（约 L1268-1272）、分段轨 `seg_base` / `seg_w` 与 `seg` 标签 fit_text（约 L840-841 / L183-185）均在原位；
+//! - hero 紧凑单行快捷按钮（约 L502-514）：窄卡（< 700px）宽下限 70px 时图标 + 4 字 12.5pt 标签贴右缘 → 紧凑布局标签按「按钮实测宽 − 34px」fit_text，
+//!   常规宽度（≥ 700px 卡片）文案与像素不变（badge_ok 同步用截断后字宽，图标与标签位置沿用同一 gx / label_x 计算）；
+//! - health 环形视图图例行键列预算（约 L2020-2024）：`(legend_budget − vwid − 8)` 下限 20 → 8px，极窄图例值占满后键不再被下限撑出与值首相碰；
+//! - traffic 明细悬停浮层（约 L1430-1495）：极矮内容区（< 58px）高度上限收到 `body.height − 2`（≥ 28），不再越出内容区底边压到下一张卡；
+//!   随后逐行降级：高度 ≥ 44px 才画第二行成功 / 失败读数（两列一并省略），≥ 55.5px 才画第三行对比文案（常规高度结果不变）。
 //! v0.2.528：图表第三十二轮细节精修（复核 v0.2.527；Id::new 保持 22、Id::unique 保持 2、request_repaint 保持 5，无新增常驻重绘）——
 //! - 复核 v0.2.527 未回退：traffic `seg_w` 按卡宽夹紧下限 60（`seg_base: f32`，约 L837-838）、`seg` 标签 `fit_text`（约 L178-182）、
 //!   traffic 明细空行提示 `fit_text` 居中（约 L1379-1385）均在原位；
@@ -493,13 +500,17 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         // v0.2.495：快捷操作补齐按压态（下沉 1px + 加深底色）；悬停仅在开启动效时上浮 1px；去掉主按钮投影残留。
-        let txt_w = pt::tw(p, label, &pt::bold_font(12.5));
         let mut draw_r = br;
         if pressed {
             draw_r = br.translate(Vec2::new(0.0, 1.0));
         } else if hov && app.motion.enabled && !app.motion.reduce_motion {
             draw_r = br.translate(Vec2::new(0.0, -1.0));
         }
+        // v0.2.529：紧凑单行按钮（宽下限 70px）下图标 + 4 字 12.5pt 标签约 70px 会贴到按钮右缘；
+        // 标签在紧凑布局按「按钮宽 − 图标 14 − 间距 6 − 两侧 14」fit_text，常规宽度（≥ 700px 卡片）文案与像素不变。
+        let act_f = pt::bold_font(12.5);
+        let lshow_act = if compact { fit_text(p, label, (draw_r.width() - 34.0).max(8.0), &act_f) } else { label.to_string() };
+        let txt_w = pt::tw(p, &lshow_act, &act_f);
         let badge_ok = draw_r.width() >= txt_w + 24.0 + 8.0 + 24.0;
         let content_w = if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };
         let gx = draw_r.center().x - content_w / 2.0;
@@ -526,7 +537,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             } else {
                 pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, fg, 1.5);
             }
-            pt::tl(p, label, label_x, draw_r.center().y, 12.5, true, fg);
+            pt::tl(p, &lshow_act, label_x, draw_r.center().y, 12.5, true, fg);
         } else {
             let base = if dark { col.elevated } else { col.surface };
             let fill = if pressed {
@@ -565,7 +576,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             } else {
                 pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, ic, 1.5);
             }
-            pt::tl(p, label, label_x, draw_r.center().y, 12.5, true, fg);
+            pt::tl(p, &lshow_act, label_x, draw_r.center().y, 12.5, true, fg);
         }
         if resp.clicked() {
             match i {
@@ -1420,7 +1431,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
                 // v0.2.504：浮层高度 +12 给第三行「较活跃均值 / 成功·失败占比」补充信息；
                 // 位置优先贴被悬停行上方，空间不足翻到下方，仍然不足则夹在内容区内。
-                let hh = h + 12.0;
+                // v0.2.529：极矮内容区（body.height < 58px）下浮层高度上限由固定 56 收到 body.height − 2（≥ 28），
+                // 不再被夹回顶边后越出内容区底边压到下一张卡；随后按实际高度逐行降级（见下）。
+                let hh = (h + 12.0).min((body.height() - 2.0).max(28.0));
                 let mut by = row.min.y - hh - 5.0;
                 if by < body.min.y + 1.0 {
                     by = (row.max.y + 5.0).min((body.max.y - hh - 1.0).max(body.min.y + 1.0));
@@ -1428,7 +1441,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 by = by.clamp(body.min.y + 1.0, (body.max.y - hh - 1.0).max(body.min.y + 1.0));
                 // v0.2.512：第三行（较活跃均值，基线 by+49）仅在浮层整行都落在内容区内时绘制；极矮卡片下浮层被夹回
                 // 顶边、第三行会越出内容区被硬裁，此时省略第三行（前两行读数保留）。常规卡片恒为 true，与旧版一致。
-                let show_cmp = by + 53.0 <= body.max.y;
+                let show_cmp = by + 53.0 <= body.max.y && hh >= 55.5;
                 let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, hh));
                 let br = ch::glass_tip(p, br, col, col.accent, 7);
                 let tf = pt::ui_font(10.3);
@@ -1468,11 +1481,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
                 // v0.2.513：明细浮层成功 / 失败行色与极暗主题口径统一（深色向 ink 靠拢 0.34，较 0.18 提高约 16% 亮度），小字更清晰；浅色保持 0.18。
                 let (ok_tone, fail_tone) = if dark_d { (0.34, 0.34) } else { (0.18, 0.18) };
-                let ok_line = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
-                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
-                let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
-                let fail_line = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
-                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
+                // v0.2.529：极矮浮层（hh < 44px，第二行基线 by+35 已贴 / 越过底边）只保留首行时间 + 总数 + 占比条，
+                // 成功 / 失败两列一并省略，不再画出半截读数行；常规高度（hh = 56px）像素不变。
+                if hh >= 44.0 {
+                    let ok_line = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
+                    p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
+                    let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
+                    let fail_line = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
+                    p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
+                }
                 // 第三行：与活跃均值对比（该桶是否高于窗口均值），窄宽自动省略右侧补充。
                 let avg_txt = if sum.peak_avg > 0.0 && bt > 0.0 {
                     let ratio = bt / sum.peak_avg;
@@ -2001,7 +2018,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.504：值过长时先裁值，键按剩余宽 fit_text，防止窄卡片图例键值重叠。
                 let vt = fit_text(p, &v, (legend_budget * 0.48).max(24.0), &vf_leg);
                 let vwid = pt::tw(p, &vt, &vf_leg);
-                let k_budget = (legend_budget - vwid - 8.0).max(20.0);
+                // v0.2.529：键列最小预算 20 → 8px —— 极窄图例（legend_budget 很小时值占满后）剩余宽可能不足 20px，
+                // 旧下限会把键推过自己的可用宽与值首相碰；8px 与 fit_text 调用方其它处同口径（常规宽度预算 ≥ 20px 不变）。
+                let k_budget = (legend_budget - vwid - 8.0).max(8.0);
                 let kt = fit_text(p, k, k_budget, &kf);
                 // v0.2.513：深色主题图例键名用 tip_sub_c（向 ink 靠拢少许），极暗底 10.8pt 更清晰；浅色保持 muted。
                 p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, &kt, kf, ch::tip_sub_c(col));

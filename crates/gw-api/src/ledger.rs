@@ -212,7 +212,13 @@ fn parse_models_dev_catalog(raw: &str) -> HashMap<String, ModelPriceEntry> {
             continue;
         };
         for (model_id, m) in models {
-            let num = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0);
+            // v0.2.529：负数 / 非有限价格归 0（当作缺失），避免「负定价」被计入成本
+            // 甚至产出负费用；正常正价格与原缺字段行为不变。
+            let num = |v: Option<&Value>| {
+                v.and_then(Value::as_f64)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .unwrap_or(0.0)
+            };
             let cost = m.get("cost");
             let input = num(cost.and_then(|c| c.get("input")));
             let output = num(cost.and_then(|c| c.get("output")));
@@ -870,6 +876,31 @@ mod tests {
         let a = map.get("a-1").expect("a-1");
         assert!((a.cache_read_per_1m).abs() < 1e-9);
         assert_eq!(a.context_window, 0);
+    }
+
+    #[test]
+    fn parse_models_dev_catalog_sanitizes_negative_prices() {
+        // v0.2.529：负定价归 0，不产出负成本；全负/零价模型仍被跳过。
+        let raw = r#"{
+            "acme": {"name": "Acme", "models": {
+                "mixed": {"cost": {"input": -3.0, "output": 2.5, "cache_read": -1.0}},
+                "all-neg": {"cost": {"input": -1.0, "output": -2.0}},
+                "neg-cache-pos": {"cost": {"input": 1.25, "output": 4.0, "cache_read": -0.5}},
+                "zero": {"cost": {"input": 0.0, "output": 0.0}}
+            }}
+        }"#;
+        let map = parse_models_dev_catalog(raw);
+        assert_eq!(map.len(), 2);
+        assert!(map.get("all-neg").is_none());
+        assert!(map.get("zero").is_none());
+        let m = map.get("mixed").expect("mixed");
+        assert_eq!(m.input_per_1m, 0.0);
+        assert!((m.output_per_1m - 2.5).abs() < 1e-9);
+        assert_eq!(m.cache_read_per_1m, 0.0);
+        let n = map.get("neg-cache-pos").expect("neg-cache-pos");
+        assert!((n.input_per_1m - 1.25).abs() < 1e-9);
+        assert!((n.output_per_1m - 4.0).abs() < 1e-9);
+        assert_eq!(n.cache_read_per_1m, 0.0);
     }
 
     #[test]

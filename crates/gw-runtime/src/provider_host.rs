@@ -791,7 +791,7 @@ impl ProviderHost {
             json!({"op": "request", "provider": key, "auth": auth, "model": model, "body": body, "stream": false}),
             Duration::from_secs(300),
         )?;
-        let status = v.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+        let status = status_u16(&v);
         let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         Ok((status, text))
     }
@@ -880,7 +880,7 @@ impl ProviderHost {
             };
             if let Some(ev) = v.get("event").and_then(Value::as_str) {
                 if ev == "head" {
-                    let st = v.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+                    let st = status_u16(&v);
                     return Ok((st, None));
                 }
                 if ev == "end" {
@@ -952,6 +952,17 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// v0.2.529：插件回报的 HTTP 状态码归一为合法 u16。
+///
+/// 旧实现 `as u16` 会把超出 0..=65535 的值截断（如 70000 → 4464、-1 → 65535），
+/// 让上层看到错误状态；缺失 / 非数字 / 越界一律回落 200（与旧缺省一致）。
+fn status_u16(v: &Value) -> u16 {
+    v.get("status")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(200)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,5 +984,18 @@ mod tests {
         host.refresh_flag(&store);
         assert!(!host.has_login());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_u16_clamps_out_of_range_values_and_defaults_to_200() {
+        // v0.2.529：越界值不再被 `as u16` 截断，合法值原样保留。
+        assert_eq!(status_u16(&json!({"status": 204})), 204);
+        assert_eq!(status_u16(&json!({"status": 65535})), 65535);
+        assert_eq!(status_u16(&json!({"status": 70000})), 200);
+        assert_eq!(status_u16(&json!({"status": -1})), 200);
+        assert_eq!(status_u16(&json!({"status": 429})), 429);
+        assert_eq!(status_u16(&json!({})), 200);
+        assert_eq!(status_u16(&json!({"status": "502"})), 200);
+        assert_eq!(status_u16(&json!({"status": null})), 200);
     }
 }
