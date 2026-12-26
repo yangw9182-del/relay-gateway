@@ -94,11 +94,13 @@ pub(super) fn head(
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let hov = resp.hovered();
+            // v0.2.506：模式项悬停改为 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色与字色同步过渡。
+            let hv = ui.ctx().animate_bool_with_time(resp.id.with("mhov"), resp.hovered(), 0.12);
+            let hov = hv > 0.004;
             if !active && hov {
-                pt::boxed(p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
+                pt::boxed(p, ir, pt::R_SMALL, pt::mix(track_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * hv), Stroke::NONE);
             }
-            let fg = if active { col.accent } else if hov { col.ink } else { col.muted };
+            let fg = if active { col.accent } else { pt::mix(col.muted, col.ink, hv) };
             let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
             p.text(ir.center(), Align2::CENTER_CENTER, label, ff, fg);
             if resp.clicked() {
@@ -770,14 +772,16 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // 列语义：时间（状态信标）/ 模型 / 耗时·状态。
     let fh = pt::bold_font(10.4);
     let head_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 21.0));
-    pt::paint_tex(p, &app.grads.band, head_r, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+    // v0.2.506：深色主题下表头带描边 / 底线 / 列名逐项提一档，极暗表面上的表头层次更清楚。
+    pt::paint_tex(p, &app.grads.band, head_r, 6, Stroke::new(1.0, pt::a(col.border, if dark { 0.68 } else { 0.55 })));
     pt::top_hl(p, head_r, 6, dark, 0.8);
-    p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+    p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.84 } else { 0.75 })));
     let hy = head_r.center().y;
     // v0.2.501：三列对齐 —— 时间列等宽起笔（固定 x 基准）：状态信标 / 时间 / 模型 / 右对齐「耗时 · 状态」。
-    p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), pt::a(col.muted, 0.92));
-    p.text(Pos2::new(body.min.x + 92.0, hy), Align2::LEFT_CENTER, "模型", fh.clone(), pt::a(col.muted, 0.92));
-    p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), pt::a(col.muted, 0.92));
+    let hcol = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.92) };
+    p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), hcol);
+    p.text(Pos2::new(body.min.x + 92.0, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
+    p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), hcol);
     // v0.2.433：行距 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
     let f = pt::bold_font(11.2);
     let mf = pt::mono_font(10.5);
@@ -831,18 +835,22 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let rresp = ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
         // v0.2.499：行悬停改为语义色玻璃态 —— 左侧实色右侧渐隐底 + 渐隐顶部高光 + 语义内描边 +
         // 发光左侧 2×10 刻度；状态点保持三层光晕信标。
-        if rresp.hovered() {
-            let r0 = pt::a(tone.c500(), if dark { 0.15 } else { 0.09 });
-            p.rect_filled(row_r, CornerRadius::same(7), pt::a(tone.c500(), if dark { 0.055 } else { 0.035 }));
+        // v0.2.506：悬停改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色 / 描边 / 文字亮度平滑过渡。
+        let rhv = ui.ctx().animate_bool_with_time(rresp.id.with("chov"), rresp.hovered(), 0.12);
+        let rhov = rhv > 0.004;
+        if rhov {
+            let r0 = pt::a(tone.c500(), (if dark { 0.15 } else { 0.09 }) * rhv);
+            p.rect_filled(row_r, CornerRadius::same(7), pt::a(tone.c500(), (if dark { 0.055 } else { 0.035 }) * rhv));
             pt::grad_rect_h(p, row_r.shrink2(Vec2::new(1.5, 1.5)), r0, pt::a(tone.c500(), 0.0));
-            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.42 } else { 0.30 })), StrokeKind::Inside);
-            pt::top_hl(p, row_r, 7, dark, 0.75);
+            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), (if dark { 0.48 } else { 0.30 }) * rhv)), StrokeKind::Inside);
+            pt::top_hl(p, row_r, 7, dark, 0.75 * rhv);
             let tick = Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 5.5), Vec2::new(2.0, 10.0));
-            pt::glow(p, tick, 1, tone.c500(), if dark { 0.55 } else { 0.34 }, 4);
-            p.rect_filled(tick, CornerRadius::same(1), pt::mix(tone.c500(), Color32::WHITE, if dark { 0.16 } else { 0.0 }));
+            pt::glow(p, tick, 1, tone.c500(), (if dark { 0.55 } else { 0.34 }) * rhv, 4);
+            p.rect_filled(tick, CornerRadius::same(1), pt::a(pt::mix(tone.c500(), Color32::WHITE, if dark { 0.16 } else { 0.0 }), rhv));
         }
-        if ri + 1 < nrows && !rresp.hovered() {
-            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, 0.34)));
+        if ri + 1 < nrows && !rhov {
+            // v0.2.506：深色主题行间发丝分隔线略提一档（0.34→0.44），长列表横向对行更清楚。
+            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, if dark { 0.44 } else { 0.34 })));
         }
         let dx = body.min.x + 9.0;
         let dot_c = Pos2::new(dx, yy);
@@ -851,7 +859,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dot_c, 2.6, tcol);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
-        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), if rresp.hovered() { pt::a(col.ink, 0.82) } else { pt::a(col.muted, 0.95) });
+        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::mix(pt::a(col.muted, 0.95), pt::a(col.ink, 0.82), rhv));
         let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
         let name_max = body.width() - 92.0 - 16.0 - rw - 10.0;
@@ -862,7 +870,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             Align2::LEFT_CENTER,
             name,
             f.clone(),
-            if rresp.hovered() { col.ink } else if ok { col.ink } else { pt::mix(col.ink, Tone::Rose.c500(), if dark { 0.16 } else { 0.20 }) },
+            if ok { col.ink } else { pt::mix(pt::mix(col.ink, Tone::Rose.c500(), if dark { 0.16 } else { 0.20 }), col.ink, rhv) },
         );
         if !ok {
             // 失败行：HTTP 状态徽章（圆角 6 + 玫瑰投影 + 顶部高光）+ 耗时语义芯片
@@ -891,7 +899,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 Stroke::new(1.0, pt::a(col.border, 0.86)),
             );
             pt::top_hl(p, time_r, 6, dark, 0.7);
-            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), if rresp.hovered() { pt::mix(col.ink, col.accent, 0.34) } else { pt::a(col.ink, 0.86) });
+            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), pt::mix(pt::a(col.ink, 0.86), pt::mix(col.ink, col.accent, 0.34), rhv));
         }
         yy += rh;
     }

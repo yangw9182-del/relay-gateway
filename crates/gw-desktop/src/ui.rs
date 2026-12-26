@@ -276,12 +276,16 @@ pub struct NativeApp {
     // —— v0.2.481 调用历史筛选：关键字 / 供应商 ——
     hist_q: String,
     hist_provider: String,
+    // —— v0.2.506 调用历史筛选：协议（/api/calls/history 的 protocol 参数）——
+    hist_protocol: String,
     // —— v0.2.483 登录反代筛选：关键字 / 状态 ——
     q_subs: String,
     subs_filter: usize,
     // —— v0.2.482 监控与流水筛选：关键字 / 仅看失败 ——
     logs_q: String,
     logs_only_fail: bool,
+    // —— v0.2.506 监控与流水筛选：协议（/api/calls 的 protocol 参数，子串匹配）——
+    logs_protocol: String,
     // —— v0.2.484 代理出口池筛选：关键字 / 地区 / 仅看异常 / 国家展开 ——
     pool_q: String,
     pool_region: usize,
@@ -481,10 +485,12 @@ impl NativeApp {
             hist_offset: 0,
             hist_q: String::new(),
             hist_provider: String::new(),
+            hist_protocol: String::new(),
             q_subs: String::new(),
             subs_filter: 0,
             logs_q: String::new(),
             logs_only_fail: false,
+            logs_protocol: String::new(),
             pool_q: String::new(),
             pool_region: 0,
             pool_ok_only: false,
@@ -634,6 +640,10 @@ impl NativeApp {
                 if !self.logs_q.trim().is_empty() {
                     lp.push_str(&format!("&q={}", enc(self.logs_q.trim())));
                 }
+                // v0.2.506：协议筛选（/api/calls 的 protocol 参数，后端按包含大小写不敏感匹配）。
+                if !self.logs_protocol.is_empty() {
+                    lp.push_str(&format!("&protocol={}", enc(&self.logs_protocol)));
+                }
                 lp
             }
             View::CallHistory => {
@@ -648,6 +658,11 @@ impl NativeApp {
                 }
                 if !self.hist_provider.is_empty() {
                     hp.push_str(&format!("&provider={}", enc(&self.hist_provider)));
+                }
+                // v0.2.506：协议筛选（/api/calls/history 的 protocol 参数，SQLite LOWER 等值匹配；
+                // /api/calls/export 复用同一 callhist_query_from 口径，参数名一致）。
+                if !self.hist_protocol.is_empty() {
+                    hp.push_str(&format!("&protocol={}", enc(&self.hist_protocol)));
                 }
                 hp
             }
@@ -4610,6 +4625,62 @@ fn enc(s: &str) -> String {
     o
 }
 
+/// v0.2.506：协议筛选固定常见项（与 gw_protocol::Wire::as_str 及 callhist 里的旧值口径对齐）。
+/// 元素为 (查询参数值, 下拉显示标签)；下拉首项固定为「全部协议」（不发 protocol 参数）。
+const PROTO_FILTER_PRESET: [(&str, &str); 5] = [
+    ("openai-chat", "OpenAI Chat"),
+    ("openai-responses", "Responses"),
+    ("anthropic-messages", "Claude"),
+    ("google-gemini", "Gemini"),
+    ("openai-completions", "Completions"),
+];
+const HIST_PROTO_FILTER_PRESET: [(&str, &str); 7] = [
+    ("openai-chat", "OpenAI Chat"),
+    ("chat", "Chat（旧）"),
+    ("openai-responses", "Responses"),
+    ("responses", "Responses（旧）"),
+    ("anthropic-messages", "Claude"),
+    ("google-gemini", "Gemini"),
+    ("openai-completions", "Completions"),
+];
+
+/// v0.2.506：拼接协议下拉选项 —— 常见固定项在前，当前页实际出现但不在清单里的 protocol 值追加在后
+/// （按小写去重；最多再收 6 个，避免下拉过长）。返回 (查询参数值, 显示标签)，两者等长。
+fn proto_filter_opts(rows: &[Value], key: &str, preset: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    let mut vals: Vec<String> = Vec::new();
+    let mut labs: Vec<String> = Vec::new();
+    for (v, l) in preset {
+        vals.push((*v).to_string());
+        labs.push((*l).to_string());
+    }
+    for r in rows {
+        let p = jstr(r, key).trim();
+        if p.is_empty() {
+            continue;
+        }
+        if vals.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            continue;
+        }
+        if vals.len() >= preset.len() + 6 {
+            break;
+        }
+        vals.push(p.to_ascii_lowercase());
+        labs.push(p.to_string());
+    }
+    (vals, labs)
+}
+
+/// v0.2.506：当前协议在选项里的下标（0 = 全部协议，未命中同样回落 0）。
+fn proto_sel_idx(vals: &[String], cur: &str) -> usize {
+    if cur.is_empty() {
+        return 0;
+    }
+    match vals.iter().position(|v| v.eq_ignore_ascii_case(cur)) {
+        Some(i) => i + 1,
+        None => 0,
+    }
+}
+
 fn fmt_uptime(ms: i64) -> String {
     let secs = ms / 1000;
     if secs < 60 {
@@ -4826,26 +4897,42 @@ impl NativeApp {
                                 .on_hover_text(jstr(g, "name"));
                         });
                         let g_path = jstr(g, "path");
-                        egui::Frame::new()
+                        // v0.2.506：路径芯片补微落影 + 玻璃受光（顶部内受光发丝线 / 顶缘高光），与其它页等宽芯片统一。
+                        let gp_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(g_path, 28)).size(10.8).monospace().color(pt::a(col.muted, 0.96)))
                                     .on_hover_text(g_path);
                             });
+                        chip_lit(ui.painter(), gp_chip.response.rect, 6, col.dark);
                         let g_accounts = jint(g, "accounts");
                         // v0.2.458：接入站点表格数值列收进语义 / 中性芯片，与账号运维 / 调用历史表格统一。
-                        egui::Frame::new()
+                        // v0.2.506：数值芯片补微落影 + 玻璃受光。
+                        let gacc_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(g_accounts)).size(10.8).color(if g_accounts > 0 { col.ink } else { col.muted }).monospace())
                                     .on_hover_text(format!("站点内托管账号数：{} 个", group_num(g_accounts)));
                             });
+                        chip_lit(ui.painter(), gacc_chip.response.rect, 6, col.dark);
                         let g_alive = jint(g, "alive");
                         let g_cooled = jint(g, "cooled");
                         let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
@@ -4869,15 +4956,23 @@ impl NativeApp {
                                 .on_hover_text(format!("存活 {} 个 · 冷却 {} 个", group_num(g_alive), group_num(g_cooled)));
                             });
                         let g_models = jint(g, "models");
-                        egui::Frame::new()
+                        // v0.2.506：模型数芯片补微落影 + 玻璃受光，与账号 / 存活芯片同一受光语言。
+                        let gmod_chip = egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(g_models)).size(10.8).color(if g_models > 0 { pt::a(col.ink, 0.92) } else { col.muted }).monospace())
                                     .on_hover_text(format!("站点可用模型数：{} 个", group_num(g_models)));
                             });
+                        chip_lit(ui.painter(), gmod_chip.response.rect, 6, col.dark);
                         let g_ok = jint(g, "ok");
                         let g_fail = jint(g, "fail");
                         let (g_sf_color, sf_muted) = if g_fail == 0 && g_ok > 0 {
@@ -6377,14 +6472,22 @@ impl NativeApp {
                     if sp > 0 {
                         let sp_tip = format!("拼写别名数：{} 个（同一模型的不同写法）", group_num(sp));
                         let sp_txt = group_num(sp);
-                        egui::Frame::new()
+                        // v0.2.506：语义芯片补微落影 + 玻璃受光，与对照表数值芯片统一。
+                        let sp_chip = egui::Frame::new()
                             .fill(pt::a(col.info(), if col.dark { 0.13 } else { 0.08 }))
-                            .stroke(Stroke::new(1.0, pt::a(col.info(), if col.dark { 0.32 } else { 0.22 })))
+                            .stroke(Stroke::new(1.0, pt::a(col.info(), if col.dark { 0.34 } else { 0.22 })))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(&sp_txt).size(10.8).strong().color(col.info()).monospace()).on_hover_text(&sp_tip);
                             });
+                        chip_lit(ui.painter(), sp_chip.response.rect, 6, col.dark);
                     } else {
                         ui.label(RichText::new("-").size(12.0).color(pt::a(col.muted, 0.80))).on_hover_text(format!("拼写别名数：{} 个（同一模型的不同写法）", group_num(sp)));
                     }
@@ -6393,14 +6496,22 @@ impl NativeApp {
                     let al_tone = if al > 0 { col.ok() } else { col.bad() };
                     let al_txt = group_num(al);
                     let al_tip = if al > 0 { format!("当前存活账号数：{} 个", group_num(al)) } else { "暂无存活账号可调度".to_string() };
-                    egui::Frame::new()
+                    // v0.2.506：存活账号芯片补微落影 + 玻璃受光，与拼写数芯片一致。
+                    let al_chip = egui::Frame::new()
                         .fill(pt::a(al_tone, if col.dark { 0.13 } else { 0.08 }))
-                        .stroke(Stroke::new(1.0, pt::a(al_tone, if col.dark { 0.32 } else { 0.22 })))
+                        .stroke(Stroke::new(1.0, pt::a(al_tone, if col.dark { 0.34 } else { 0.22 })))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(7, 1))
+                        .shadow(egui::Shadow {
+                            offset: [0, 1],
+                            blur: 2,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                        })
                         .show(ui, |ui| {
                             ui.label(RichText::new(&al_txt).size(10.8).strong().color(al_tone).monospace()).on_hover_text(&al_tip);
                         });
+                    chip_lit(ui.painter(), al_chip.response.rect, 6, col.dark);
                     if jbool(m, "free") {
                         pill(ui, col, "免费", col.ok());
                     } else if jbool(m, "exposed") {
@@ -6503,12 +6614,36 @@ impl NativeApp {
         });
         ui.add_space(6.0);
         // v0.2.482：筛选栏 —— 关键字搜索 + 仅看失败 + 清空筛选 + 命中计数（/api/calls 的 q / only_fail）。
+        // v0.2.506：追加协议筛选（/api/calls 的 protocol 参数，包含匹配；常见协议固定项 + 本页实际出现值）。
         let mut lq = self.logs_q.clone();
         let mut lq_changed = false;
         let mut lfail = self.logs_only_fail;
         let mut lclear = false;
+        let mut lproto = self.logs_protocol.clone();
+        let mut lproto_changed = false;
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索模型 / 账号 / 备注 / 网关分组…", &mut lq, &mut lq_changed);
+            {
+                let (mut pvals, mut plabs) = proto_filter_opts(jarr(&calls_doc, "calls"), "protocol", &PROTO_FILTER_PRESET);
+                if !lproto.is_empty() && !pvals.iter().any(|v| v.eq_ignore_ascii_case(&lproto)) {
+                    pvals.push(lproto.to_ascii_lowercase());
+                    plabs.push(lproto.clone());
+                }
+                let mut lopts: Vec<&str> = Vec::with_capacity(plabs.len() + 1);
+                lopts.push("全部协议");
+                for l in &plabs {
+                    lopts.push(l.as_str());
+                }
+                let isel = proto_sel_idx(&pvals, &lproto);
+                let lwid = (136.0 + 5.0 * (lopts[isel].chars().count().min(12) as f32)).min(260.0);
+                if let Some(i) = dropdown(ui, col, "logs_protocol_dd", lwid, &lopts, isel) {
+                    let nv = if i == 0 { String::new() } else { pvals[i - 1].clone() };
+                    if nv != lproto {
+                        lproto = nv;
+                        lproto_changed = true;
+                    }
+                }
+            }
             if toggle_tip(ui, col, &mut lfail, "仅看失败", "仅看失败：只保留最近调用中状态失败的请求记录") {
                 if lfail != self.logs_only_fail {
                     self.logs_only_fail = lfail;
@@ -6516,9 +6651,9 @@ impl NativeApp {
                     self.api.get_force(&vid, &self.view_path());
                 }
             }
-            let has_any = !lq.trim().is_empty() || lfail || self.logs_only_fail;
+            let has_any = !lq.trim().is_empty() || lfail || self.logs_only_fail || lproto_changed || !lproto.is_empty() || !self.logs_protocol.is_empty();
             if has_any {
-                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字与「仅看失败」，恢复最近全部调用").clicked() {
+                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字、协议与「仅看失败」，恢复最近全部调用").clicked() {
                     lclear = true;
                     lfail = false;
                 }
@@ -6541,12 +6676,14 @@ impl NativeApp {
                 );
             });
         });
-        if lq_changed || lclear {
+        if lq_changed || lclear || lproto_changed {
             if lclear {
                 self.logs_q.clear();
                 self.logs_only_fail = false;
+                self.logs_protocol.clear();
             } else {
                 self.logs_q = lq.trim().to_string();
+                self.logs_protocol = lproto;
             }
             let vid = self.view.id().to_string();
             self.api.get_force(&vid, &self.view_path());
@@ -6554,7 +6691,7 @@ impl NativeApp {
         ui.add_space(8.0);
         card(ui, col, |ui| {
             let lrows_n = jarr(&calls_doc, "calls").len();
-            let lfil = !self.logs_q.trim().is_empty() || self.logs_only_fail;
+            let lfil = !self.logs_q.trim().is_empty() || self.logs_only_fail || !self.logs_protocol.is_empty();
             let sub = if lfil {
                 format!("筛选命中 {} 条 · 显示 {} 条", group_num(jint(summary, "total")), lrows_n)
             } else {
@@ -6819,6 +6956,9 @@ impl NativeApp {
         let mut hq_changed = false;
         let mut hprov = self.hist_provider.clone();
         let mut hprov_changed = false;
+        // v0.2.506：协议筛选（/api/calls/history 的 protocol 参数；SQLite LOWER 等值匹配，故只给实际出现值与常见协议名）。
+        let mut hproto = self.hist_protocol.clone();
+        let mut hproto_changed = false;
         let mut hclear = false;
         let prov_list: Vec<String> = jarr(&data, "providers")
             .iter()
@@ -6844,13 +6984,36 @@ impl NativeApp {
                     hprov_changed = true;
                 }
             }
+            {
+                let (mut pvals, mut plabs) = proto_filter_opts(jarr(&data, "rows"), "protocol", &HIST_PROTO_FILTER_PRESET);
+                // 历史记录里 protocol 为实际落库值（如 chat / responses / openai-chat）；
+                // 若当前选中值不在选项里（例如旧筛选值），临时并入以免下拉显示回落「全部协议」。
+                if !hproto.is_empty() && !pvals.iter().any(|v| v.eq_ignore_ascii_case(&hproto)) {
+                    pvals.push(hproto.to_ascii_lowercase());
+                    plabs.push(hproto.clone());
+                }
+                let mut hopts: Vec<&str> = Vec::with_capacity(plabs.len() + 1);
+                hopts.push("全部协议");
+                for l in &plabs {
+                    hopts.push(l.as_str());
+                }
+                let hsel = proto_sel_idx(&pvals, &hproto);
+                let hwid = (136.0 + 5.0 * (hopts[hsel].chars().count().min(12) as f32)).min(260.0);
+                if let Some(i) = dropdown(ui, col, "hist_protocol_dd", hwid, &hopts, hsel) {
+                    let nv = if i == 0 { String::new() } else { pvals[i - 1].clone() };
+                    if nv != hproto {
+                        hproto = nv;
+                        hproto_changed = true;
+                    }
+                }
+            }
             if toggle_tip(ui, col, &mut fail_only, "仅看失败", "仅看失败：只保留本次调用历史中状态失败的请求记录") {
                 self.hist_only_fail = fail_only;
                 self.hist_offset = 0;
             }
-            let has_any = !hq.trim().is_empty() || !hprov.is_empty() || fail_only || self.hist_only_fail;
+            let has_any = !hq.trim().is_empty() || !hprov.is_empty() || !hproto.is_empty() || hproto_changed || !self.hist_protocol.is_empty() || fail_only || self.hist_only_fail;
             if has_any {
-                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字、供应商与「仅看失败」，恢复全部调用历史").clicked() {
+                if btn_ghost(ui, col, "清空筛选").on_hover_text("清空关键字、供应商、协议与「仅看失败」，恢复全部调用历史").clicked() {
                     hclear = true;
                     fail_only = false;
                 }
@@ -6880,13 +7043,15 @@ impl NativeApp {
                 );
             });
         });
-        if hq_changed || hprov_changed || hclear {
+        if hq_changed || hprov_changed || hproto_changed || hclear {
             if hclear {
                 self.hist_q.clear();
                 self.hist_provider.clear();
+                self.hist_protocol.clear();
             } else {
                 self.hist_q = hq.trim().to_string();
                 self.hist_provider = hprov;
+                self.hist_protocol = hproto;
             }
             self.hist_offset = 0;
             let vid = self.view.id().to_string();
@@ -6920,7 +7085,7 @@ impl NativeApp {
         card(ui, col, |ui| {
             let rows = jarr(&data, "rows");
             if rows.is_empty() {
-                let filtered = !self.hist_q.trim().is_empty() || !self.hist_provider.is_empty() || self.hist_only_fail;
+                let filtered = !self.hist_q.trim().is_empty() || !self.hist_provider.is_empty() || !self.hist_protocol.is_empty() || self.hist_only_fail;
                 if filtered && !data.is_null() {
                     empty_hint(ui, col, true, "没有符合当前筛选条件的调用历史（可点「清空筛选」恢复）");
                 } else {
@@ -8943,14 +9108,17 @@ impl NativeApp {
                         let (tr, _) = ui.allocate_exact_size(Vec2::new(2.5, 11.0), Sense::hover());
                         pt::glow(ui.painter(), tr, 1, tone, if dark_h { 0.38 } else { 0.24 }, 4);
                         ui.painter().rect_filled(tr, CornerRadius::same(1), pt::a(tone, if dark_h { 0.82 } else { 0.70 }));
-                        ui.label(RichText::new(title).size(11.6).strong().color(col.muted));
+                        // v0.2.506：深色主题（obsidian/midnight/luminous/aurora）瓦片小标题向 ink 混一档，
+                        // 避免 muted 在极暗表面发灰、对比不足；浅色主题保持原 muted。
+                        ui.label(RichText::new(title).size(11.6).strong().color(if dark_h { pt::mix(col.muted, col.ink, 0.30) } else { col.muted }));
                     });
                 };
                 let meter = |ui: &mut Ui, pct: f32, tone: Color32| {
                     let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
                     let mp = ui.painter().clone();
-                    mp.rect_filled(mr, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark_h { 0.11 } else { 0.075 }));
-                    mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.22 } else { 0.08 })));
+                    // v0.2.506：深色主题轨道底与内凹顶线各提一档，6px 细条在暗底更容易看清分段。
+                    mp.rect_filled(mr, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark_h { 0.15 } else { 0.075 }));
+                    mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.30 } else { 0.08 })));
                     let frac = (pct / 100.0).clamp(0.0, 1.0);
                     let ok_w = if frac > 0.0 { (mr.width() * frac).max(4.0) } else { 0.0 };
                     if ok_w > 0.0 {
@@ -8985,14 +9153,16 @@ impl NativeApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(RichText::new(format!("{rq_spct:.1}%")).size(21.0).strong().color(rq_tone));
-                                    ui.label(RichText::new(format!("成功 {} · 失败 {}", group_num(jint(&req_s, "ok")), group_num(jint(&req_s, "fail")))).size(10.8).color(col.muted));
+                                    // v0.2.506：深色主题副读数向 ink 混一档，10.8pt 小字在极暗表面更清晰。
+                                    ui.label(RichText::new(format!("成功 {} · 失败 {}", group_num(jint(&req_s, "ok")), group_num(jint(&req_s, "fail")))).size(10.8).color(if dark_h { pt::mix(col.muted, col.ink, 0.32) } else { col.muted }));
                                 });
                                 // 成功率进度条：绿条承载成功占比，右端玫瑰残段承载失败占比（完整 100%）。
                                 // v0.2.504：与右侧 SLA 瓦片统一改用 6px 柔光轨道 + 顶部高光 + 发光端头。
                                 let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
                                 let mp = ui.painter().clone();
-                                mp.rect_filled(mr, CornerRadius::same(3), pt::a(col.bad(), if dark_h { 0.16 } else { 0.11 }));
-                                mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.22 } else { 0.08 })));
+                                // v0.2.506：深色主题失败残段底染与顶线同步提一档（与右侧 SLA 瓦片轨道口径一致）。
+                                mp.rect_filled(mr, CornerRadius::same(3), pt::a(col.bad(), if dark_h { 0.22 } else { 0.11 }));
+                                mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.30 } else { 0.08 })));
                                 let frac = (rq_spct / 100.0).clamp(0.0, 1.0) as f32;
                                 let ok_w = if rq_total > 0 && frac > 0.0 { (mr.width() * frac).max(4.0) } else { 0.0 };
                                 if ok_w > 0.0 {
@@ -9048,7 +9218,7 @@ impl NativeApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(RichText::new(format!("{sl_spct:.1}%")).size(21.0).strong().color(sl_tone));
-                                    ui.label(RichText::new(format!("成功 {} · 尝试 {}", group_num(jint(&sla_s, "ok")), group_num(sl_att))).size(12.0).color(col.muted));
+                                    ui.label(RichText::new(format!("成功 {} · 尝试 {}", group_num(jint(&sla_s, "ok")), group_num(sl_att))).size(12.0).color(if dark_h { pt::mix(col.muted, col.ink, 0.24) } else { col.muted }));
                                 });
                                 meter(ui, sl_spct as f32, if sl_att > 0 { sl_tone } else { col.muted });
                                 // T2S 分位条：P50 / P90 / P95 / P99（>0 才展示，保持旧后端兼容）。
@@ -9067,15 +9237,17 @@ impl NativeApp {
                                             let qw = ((ui.available_width() - 15.0) / 4.0).max(44.0);
                                             let (qr, qresp) = ui.allocate_exact_size(Vec2::new(qw, 34.0), Sense::hover());
                                             let qp = ui.painter().clone();
-                                            qp.rect_filled(qr, CornerRadius::same(5), pt::a(qcol, if dark_h { 0.085 } else { 0.06 }));
-                                            qp.rect_stroke(qr, CornerRadius::same(5), Stroke::new(1.0, pt::a(qcol, if dark_h { 0.22 } else { 0.16 })), StrokeKind::Inside);
+                                            // v0.2.506：深色主题（obsidian/midnight/luminous/aurora）分位小卡底染 / 描边 / 轨道 /
+                                            // 标签与读数逐项提一档，9.4pt 细字在极暗表面不再发灰。
+                                            qp.rect_filled(qr, CornerRadius::same(5), pt::a(qcol, if dark_h { 0.13 } else { 0.06 }));
+                                            qp.rect_stroke(qr, CornerRadius::same(5), Stroke::new(1.0, pt::a(qcol, if dark_h { 0.34 } else { 0.16 })), StrokeKind::Inside);
                                             pt::top_hl(&qp, qr, 5, dark_h, 0.65);
                                             let bar = Rect::from_min_max(Pos2::new(qr.min.x + 4.0, qr.max.y - 7.0), Pos2::new(qr.max.x - 4.0, qr.max.y - 4.0));
-                                            qp.rect_filled(bar, CornerRadius::same(2), pt::a(col.ink, if dark_h { 0.10 } else { 0.06 }));
+                                            qp.rect_filled(bar, CornerRadius::same(2), pt::a(col.ink, if dark_h { 0.15 } else { 0.06 }));
                                             let br_f = Rect::from_min_size(bar.min, Vec2::new((bar.width() * frac).max(2.0), bar.height()));
                                             pt::grad_rect_h(&qp, br_f, pt::mix(qcol, col.surface, 0.35), qcol);
-                                            qp.text(Pos2::new(qr.min.x + 5.0, qr.min.y + 9.0), Align2::LEFT_CENTER, ql, pt::bold_font(9.4), pt::mix(col.muted, col.ink, 0.25));
-                                            qp.text(Pos2::new(qr.max.x - 4.0, qr.min.y + 9.0), Align2::RIGHT_CENTER, fmt_lat(qv), pt::mono_font(9.4), pt::mix(col.ink, qcol, 0.30));
+                                            qp.text(Pos2::new(qr.min.x + 5.0, qr.min.y + 9.0), Align2::LEFT_CENTER, ql, pt::bold_font(9.4), pt::mix(col.muted, col.ink, if dark_h { 0.46 } else { 0.25 }));
+                                            qp.text(Pos2::new(qr.max.x - 4.0, qr.min.y + 9.0), Align2::RIGHT_CENTER, fmt_lat(qv), pt::mono_font(9.4), pt::mix(col.ink, qcol, if dark_h { 0.42 } else { 0.30 }));
                                             let _ = qresp.on_hover_text(format!("SLA T2S {} {}", ql, fmt_lat(qv)));
                                         }
                                     });
@@ -9179,19 +9351,21 @@ impl NativeApp {
                             });
                         });
                         // 列头：模型 / 失败次 / 失败率 / 尝试次数 / 成功率。
+                        // v0.2.506：深色主题列头向 ink 混一档并提不透明度，表头底线同步提亮，与行数据形成清晰层次。
+                        let rth_c = if dark_r { pt::mix(col.muted, col.ink, 0.36) } else { pt::a(col.muted, 0.92) };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - 300.0).max(120.0), 16.0), Layout::left_to_right(Align::Center), |ui| {
-                                ui.label(RichText::new("模型").size(10.8).strong().color(pt::a(col.muted, 0.92)));
+                                ui.label(RichText::new("模型").size(10.8).strong().color(rth_c));
                             });
                             for (lab, w) in [("失败次", 64.0_f32), ("失败率", 64.0), ("尝试", 64.0), ("成功率", 64.0)] {
                                 ui.allocate_ui_with_layout(Vec2::new(w, 16.0), Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(lab).size(10.8).strong().color(pt::a(col.muted, 0.92)));
+                                    ui.label(RichText::new(lab).size(10.8).strong().color(rth_c));
                                 });
                             }
                         });
                         let hr = Rect::from_min_size(Pos2::new(ui.cursor().min.x, ui.cursor().min.y), Vec2::new(ui.available_width(), 1.0));
-                        ui.painter().hline(egui::Rangef::new(hr.min.x + 2.0, hr.max.x - 2.0), hr.center().y, Stroke::new(1.0, pt::a(col.border, 0.50)));
+                        ui.painter().hline(egui::Rangef::new(hr.min.x + 2.0, hr.max.x - 2.0), hr.center().y, Stroke::new(1.0, pt::a(col.border, if dark_r { 0.74 } else { 0.50 })));
                         ui.add_space(2.0);
                         for r in rv.iter().take(6) {
                             let name = {
@@ -9217,7 +9391,8 @@ impl NativeApp {
                             let rp = ui.painter().clone();
                             let hv = ui.ctx().animate_bool_with_time(rresp.id.with("rfr_hov"), rresp.hovered(), 0.12);
                             if hv > 0.004 {
-                                rp.rect_filled(rr, CornerRadius::same(6), pt::a(col.bad(), (if dark_r { 0.085 } else { 0.050 }) * hv));
+                                // v0.2.506：深色主题行悬停淡染略提（0.085→0.11），暗底上更能看清当前指向行。
+                                rp.rect_filled(rr, CornerRadius::same(6), pt::a(col.bad(), (if dark_r { 0.11 } else { 0.050 }) * hv));
                                 pt::top_hl(&rp, rr, 6, dark_r, 0.55 * hv);
                                 let tk = Rect::from_min_size(Pos2::new(rr.min.x + 1.5, rr.center().y - 5.5), Vec2::new(2.5, 11.0));
                                 pt::glow(&rp, tk, 1, col.bad(), (if dark_r { 0.50 } else { 0.32 }) * hv, 4);
@@ -9239,11 +9414,14 @@ impl NativeApp {
                             rp.text(Pos2::new(rr.min.x + 9.0, cy), Align2::LEFT_CENTER, nm, pt::ui_font(11.4), if hv > 0.5 { col.ink } else { pt::mix(col.ink, col.bad(), if dark_r { 0.10 } else { 0.14 }) });
                             // 右侧四列：固定列宽右对齐，等宽字体，失败率按语义色强调。
                             let mut x = rr.max.x - 2.0;
+                            // v0.2.506：深色主题次数列（尝试 / 零值）向 ink 混一档，10.6pt 等宽数字暗底可读性更好。
+                            let rdim = if dark_r { pt::mix(col.muted, col.ink, 0.34) } else { col.muted };
+                            let ratt = if dark_r { pt::mix(col.muted, col.ink, 0.24) } else { pt::a(col.muted, 0.94) };
                             let cols: [(&str, Color32); 4] = [
                                 (&format!("{:.1}%", spct), if spct >= 95.0 { col.ok() } else if spct >= 80.0 { col.warn() } else { col.bad() }),
-                                (&fmt_int(att as i64), pt::a(col.muted, 0.94)),
-                                (&format!("{fail_pct:.1}%"), if fail_pct > 0.0 { col.bad() } else { col.muted }),
-                                (&fmt_int(fail_n as i64), if fail_n > 0.0 { col.bad() } else { col.muted }),
+                                (&fmt_int(att as i64), ratt),
+                                (&format!("{fail_pct:.1}%"), if fail_pct > 0.0 { col.bad() } else { rdim }),
+                                (&fmt_int(fail_n as i64), if fail_n > 0.0 { col.bad() } else { rdim }),
                             ];
                             for (txt, c) in cols.iter() {
                                 x -= 64.0;

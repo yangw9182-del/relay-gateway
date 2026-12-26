@@ -102,6 +102,26 @@ pub async fn series(
     Json(series_json(minutes, &samples)).into_response()
 }
 
+/// 近邻秩百分位（`sorted` 已升序，`p` ∈ [0,100]）：空样本返回 0，
+/// `idx = ceil(p/100 * n) - 1` 夹到 `n-1`；NaN / 负 / 0 夹到首元素，+Inf / >=100 夹到末元素。
+/// 与 `history::RouteMetric::percentile_sorted`、`callhist::nearest_rank_pct` 同口径。
+fn nearest_rank_pct(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    if p.is_nan() || p <= 0.0 {
+        return sorted[0];
+    }
+    if p >= 100.0 {
+        return sorted[sorted.len() - 1];
+    }
+    let n = sorted.len();
+    let idx = ((p / 100.0 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    sorted[idx]
+}
+
 /// 把分钟桶铺成 `/api/series` 响应体（纯函数，便于单测）。
 fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     let mut sum_ok = 0u64;
@@ -170,14 +190,7 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     // 活跃桶请求量的 p95（近邻秩，口径同 history::RouteMetric::percentile_sorted）：
     // 看"忙碌时段的典型峰值"，空桶不参与，避免稀疏窗口被 0 拉低。
     active_totals.sort_unstable();
-    let p95 = if active_totals.is_empty() {
-        0
-    } else {
-        let idx = ((0.95 * active_totals.len() as f64).ceil() as usize)
-            .saturating_sub(1)
-            .min(active_totals.len() - 1);
-        active_totals[idx]
-    };
+    let p95 = nearest_rank_pct(&active_totals, 95.0);
     let peak_avg = if active > 0 {
         (total as f64 / active as f64 * 100.0).round() / 100.0
     } else {
@@ -495,8 +508,11 @@ impl CallSummaryAcc {
         } else {
             0.0
         };
-        let recovery_rate_pct = if self.recovered_n + fail_n > 0 {
-            (self.recovered_n as f64 * 1000.0 / (self.recovered_n + fail_n) as f64).round() / 10.0
+        // v0.2.506：分母用 saturating_add（与 callhist::recovery_rate_pct 同口径），
+        // 极端计数下不溢出。
+        let rec_den = self.recovered_n.saturating_add(fail_n);
+        let recovery_rate_pct = if rec_den > 0 {
+            (self.recovered_n as f64 * 1000.0 / rec_den as f64).round() / 10.0
         } else {
             0.0
         };
@@ -504,16 +520,8 @@ impl CallSummaryAcc {
         let ok_lat_n = self.ok_lats.len();
         let mut ok_lats = self.ok_lats;
         ok_lats.sort_unstable();
-        let ok_lat_pct = |p: f64| -> u64 {
-            if ok_lats.is_empty() {
-                return 0;
-            }
-            let n = ok_lats.len();
-            let idx = ((p / 100.0 * n as f64).ceil() as usize)
-                .saturating_sub(1)
-                .min(n - 1);
-            ok_lats[idx] as u64
-        };
+        let lat_u64: Vec<u64> = ok_lats.iter().map(|v| *v as u64).collect();
+        let ok_lat_pct = |p: f64| -> u64 { nearest_rank_pct(&lat_u64, p) };
         json!({
             "total": total,
             "ok": ok_n,
@@ -652,6 +660,10 @@ pub async fn calls_history(
 }
 
 /// 时间戳参数兼容秒与毫秒：小于 1e12 视作秒级并换算成毫秒，否则原样返回。
+///
+/// v0.2.506：`u64` 秒级极大值（如 `u64::MAX`）乘 1000 会溢出回绕成小值（debug 下 panic），
+/// 改用饱和乘：饱和结果 `u64::MAX >= 1e12`，下游 `build_where` 再夹到 `i64::MAX`，
+/// 即「to 覆盖全部、from 不匹配任何记录」的边界语义。
 fn norm_ts_ms(v: u64) -> u64 {
     if v < 1_000_000_000_000 {
         v.saturating_mul(1000)
@@ -704,6 +716,8 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
     // < 1e12 的值按秒解释并 ×1000，已是毫秒的原样保留，两种传法都兼容。
     p.from = q.get("from").and_then(|s| s.parse().ok()).map(norm_ts_ms);
     p.to = q.get("to").and_then(|s| s.parse().ok()).map(norm_ts_ms);
+    // provider/account/model 保持原样映射（既有测试锁定 `Some(" api.openai.com ")`），
+    // 首尾空白由 `callhist::build_where` 在绑定前统一 trim（v0.2.506）。
     p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
     p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
     p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
@@ -7043,5 +7057,126 @@ mod tests {
             a.into_json()
         };
         assert_eq!(only_bad["gen_tps_avg"], 0.0);
+    }
+
+    // ---------- v0.2.506 ----------
+
+    #[test]
+    fn norm_ts_ms_and_callhist_query_trim_saturate_and_keep_units() {
+        use super::{callhist_query_from, norm_ts_ms};
+        use std::collections::HashMap;
+        assert_eq!(norm_ts_ms(0), 0);
+        assert_eq!(norm_ts_ms(999_999_999_999), 999_999_999_999_000);
+        // 恰好 1e12 及以上视为毫秒，不重复乘 1000。
+        assert_eq!(norm_ts_ms(1_000_000_000_000), 1_000_000_000_000);
+        // v0.2.506：秒级极大值用饱和乘，不溢出回绕成小值、不 panic；
+        // 毫秒区（>= 1e12）原样返回。
+        assert_eq!(norm_ts_ms(u64::MAX), u64::MAX);
+        assert_eq!(norm_ts_ms(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(norm_ts_ms(999_999_999_999), 999_999_999_999_000);
+        assert_eq!(norm_ts_ms(1_000_000_000_001), 1_000_000_000_001);
+        let mut q = HashMap::new();
+        q.insert("from".to_string(), format!("{}", u64::MAX));
+        q.insert("to".to_string(), format!("{}", u64::MAX));
+        let p = callhist_query_from(&q, 100);
+        assert_eq!(p.from, Some(u64::MAX));
+        assert_eq!(p.to, Some(u64::MAX));
+        // provider/account/model 映射保持原样（trim 在 callhist::build_where 绑定前做）；
+        // 纯空白视为不过滤（None）。
+        q.insert("provider".to_string(), " api.openai.com ".to_string());
+        q.insert("account".to_string(), " acct1 ".to_string());
+        q.insert("model".to_string(), " gpt-4o ".to_string());
+        let p2 = callhist_query_from(&q, 50_000);
+        assert_eq!(p2.provider.as_deref(), Some(" api.openai.com "));
+        assert_eq!(p2.account.as_deref(), Some(" acct1 "));
+        assert_eq!(p2.model.as_deref(), Some(" gpt-4o "));
+        let mut blank = HashMap::new();
+        blank.insert("provider".to_string(), "   ".to_string());
+        blank.insert("account".to_string(), "\t".to_string());
+        blank.insert("model".to_string(), " ".to_string());
+        let p3 = callhist_query_from(&blank, 100);
+        assert_eq!(p3.provider, None);
+        assert_eq!(p3.account, None);
+        assert_eq!(p3.model, None);
+    }
+
+    #[test]
+    fn nearest_rank_pct_in_admin_matches_core_semantics() {
+        use super::nearest_rank_pct;
+        assert_eq!(nearest_rank_pct(&[], 95.0), 0);
+        assert_eq!(nearest_rank_pct(&[7], 50.0), 7);
+        let v = [10u64, 20, 30, 40, 50];
+        assert_eq!(nearest_rank_pct(&v, 50.0), 30);
+        assert_eq!(nearest_rank_pct(&v, 95.0), 50);
+        assert_eq!(nearest_rank_pct(&v, 100.0), 50);
+        assert_eq!(nearest_rank_pct(&v, 0.0), 10);
+        assert_eq!(nearest_rank_pct(&v, f64::NAN), 10);
+        assert_eq!(nearest_rank_pct(&v, -1.0), 10);
+        assert_eq!(nearest_rank_pct(&v, f64::INFINITY), 50);
+        assert_eq!(nearest_rank_pct(&v, 150.0), 50);
+        assert_eq!(nearest_rank_pct(&v, f64::NEG_INFINITY), 10);
+    }
+
+    #[test]
+    fn call_summary_handles_saturated_recovered_and_fail_counts() {
+        // recovered_n + fail_n 不得在极端值下溢出；饱和后 recovery_rate 仍是有限数。
+        let mut acc = CallSummaryAcc::default();
+        acc.total = 3;
+        acc.ok_n = 2;
+        acc.recovered_n = u64::MAX;
+        let s = acc.into_json();
+        assert_eq!(s["fail"], 1);
+        assert!(s["recovery_rate_pct"].as_f64().is_some_and(f64::is_finite), "{s}");
+        // 只有 ok 记录且全部 recovered：fail=0 时 recovery_rate = 100%。
+        let mut all_rec = CallSummaryAcc::default();
+        all_rec.add(&sample_call(true, 400, true, 100, 20.0, true));
+        all_rec.add(&sample_call(true, 300, false, 0, 10.0, false));
+        let s2 = all_rec.into_json();
+        assert_eq!(s2["fail"], 0);
+        assert_eq!(s2["recovered"], 1);
+        assert_eq!(s2["recovery_rate_pct"], 100.0);
+        // 样本值为 0 的 ok 记录不进 ok_n / 分位（与 /api/calls/history 的 >0 过滤一致）。
+        let mut zero = CallSummaryAcc::default();
+        zero.add(&sample_call(true, 0, false, 0, 0.0, false));
+        let s3 = zero.into_json();
+        assert_eq!(s3["ok"], 1);
+        assert_eq!(s3["ok_n"], 0);
+        assert_eq!(s3["t2s_p50_ms"], 0);
+        assert_eq!(s3["ok_avg_ms"], 0);
+    }
+
+    #[test]
+    fn series_json_p95_uses_nearest_rank_and_ties_take_earliest_peak() {
+        // 20 个活跃桶、请求量 1..=20、中间夹 3 个空桶：p95 近邻秩 = 第 19 个 = 19。
+        let mut samples = Vec::new();
+        for i in 1..=20u64 {
+            samples.push(Sample {
+                ts: 1_800_000_000 + i * 60,
+                ok: i,
+                fail: 0,
+            });
+        }
+        for k in 0..3u64 {
+            samples.push(Sample {
+                ts: 1_800_000_000 + (30 + k) * 60,
+                ok: 0,
+                fail: 0,
+            });
+        }
+        let v = series_json(23, &samples);
+        let s = &v["summary"];
+        assert_eq!(s["active_buckets"], 20);
+        assert_eq!(s["empty_buckets"], 3);
+        assert_eq!(s["p95"], 19, "活跃桶 [1..20] 近邻秩 p95 = 19: {s}");
+        assert_eq!(s["peak"], 20);
+        // 并列峰值（两个桶都 20）取更早的那个时间戳。
+        let tie = vec![
+            Sample { ts: 1_800_000_000, ok: 20, fail: 0 },
+            Sample { ts: 1_800_000_060, ok: 10, fail: 10 },
+        ];
+        let vt = series_json(2, &tie);
+        assert_eq!(vt["summary"]["peak"], 20);
+        assert_eq!(vt["summary"]["max_fail"], 10);
+        assert_eq!(vt["summary"]["peak_ts"], 1_800_000_000u64);
     }
 }

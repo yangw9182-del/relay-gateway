@@ -477,6 +477,11 @@ impl CallHistStore {
 }
 
 fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    // v0.2.506：f64 列来自 SQLite，可能被外部工具写入 ±Inf（serde_json 会把它变成 null，
+    // 让前端拿到 null 而不是数字）。非有限值统一归零，保持字段恒为有限数字。
+    let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let cost_usd = finite_or_zero(r.get::<_, f64>(22)?);
+    let gen_tps = finite_or_zero(r.get::<_, f64>(25)?);
     Ok(json!({
         // §4.71：`id` 是 SQLite 的 AUTOINCREMENT 主键，稳定且单调。前端表格用它
         // 当 `key`（展开行 / 已复制标记的身份），替换掉「数组下标」——
@@ -504,77 +509,91 @@ fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "proxy": r.get::<_, String>(19)?,
         "attempt": r.get::<_, i64>(20)?,
         "err_kind": r.get::<_, String>(21)?,
-        "cost_usd": r.get::<_, f64>(22)?,
+        "cost_usd": cost_usd,
         "total_ms": r.get::<_, i64>(23)?,
         "gen_ms": r.get::<_, i64>(24)?,
-        "gen_tps": r.get::<_, f64>(25)?,
+        "gen_tps": gen_tps,
         "recovered": r.get::<_, i64>(26)? != 0,
     }))
 }
 
+/// LIKE 模式字面量转义：`%` `_` `\` 按普通字符匹配，避免搜索词里的 `%`/`_`
+/// 被当成通配符（旧写法 `q=%` 会匹配所有记录）。配合 SQL 里的 `ESCAPE '\'`。
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
-    use rusqlite::types::Value as Sql;
     let mut wheres: Vec<String> = Vec::new();
-    let mut binds: Vec<Sql> = Vec::new();
-    let arg = |wheres: &mut Vec<String>, binds: &mut Vec<Sql>, sql: String, v: Sql| {
-        wheres.push(sql);
-        binds.push(v);
-    };
+    let mut binds: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(v) = p.from {
         let n = binds.len() + 1;
         // 超过 i64::MAX 的 u64 直接 as i64 会变负数（反向过滤所有记录）；饱和到 i64::MAX。
-        arg(
-            &mut wheres,
-            &mut binds,
-            format!("ts >= ?{n}"),
-            Sql::Integer(v.min(i64::MAX as u64) as i64),
-        );
+        wheres.push(format!("ts >= ?{n}"));
+        binds.push(rusqlite::types::Value::Integer(
+            v.min(i64::MAX as u64) as i64,
+        ));
     }
     if let Some(v) = p.to {
         let n = binds.len() + 1;
-        arg(
-            &mut wheres,
-            &mut binds,
-            format!("ts <= ?{n}"),
-            Sql::Integer(v.min(i64::MAX as u64) as i64),
-        );
+        wheres.push(format!("ts <= ?{n}"));
+        binds.push(rusqlite::types::Value::Integer(
+            v.min(i64::MAX as u64) as i64,
+        ));
     }
-    if let Some(v) = p.provider.clone().filter(|s| !s.is_empty()) {
+    // v0.2.506：provider/account/model 绑定前 trim 首尾空白（trim 后为空视为不过滤）；
+    // 旧写法 `" api.openai.com "` 精确匹配 provider 永远不中。
+    if let Some(v) = p
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let n = binds.len() + 1;
-        arg(&mut wheres, &mut binds, format!("provider = ?{n}"), Sql::Text(v));
+        wheres.push(format!("provider = ?{n}"));
+        binds.push(rusqlite::types::Value::Text(v.to_string()));
     }
-    if let Some(v) = p.account.clone().filter(|s| !s.is_empty()) {
+    if let Some(v) = p
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let n = binds.len() + 1;
-        arg(
-            &mut wheres,
-            &mut binds,
-            format!("account LIKE ?{n}"),
-            Sql::Text(format!("%{v}%")),
-        );
+        wheres.push(format!("account LIKE ?{n} ESCAPE '\\'"));
+        binds.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            like_escape(v)
+        )));
     }
-    if let Some(v) = p.model.clone().filter(|s| !s.is_empty()) {
+    if let Some(v) = p.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let n = binds.len() + 1;
-        arg(
-            &mut wheres,
-            &mut binds,
-            format!("(model LIKE ?{n} OR req_model LIKE ?{n} OR real_model LIKE ?{n})"),
-            Sql::Text(format!("%{v}%")),
-        );
+        wheres.push(format!(
+            "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\')"
+        ));
+        binds.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            like_escape(v)
+        )));
     }
     if let Some(v) = p.status {
         let n = binds.len() + 1;
-        arg(&mut wheres, &mut binds, format!("status = ?{n}"), Sql::Integer(v as i64));
+        wheres.push(format!("status = ?{n}"));
+        binds.push(rusqlite::types::Value::Integer(v as i64));
     }
     // v0.2.504：`/api/calls` 支持 protocol 过滤，持久化历史与导出此前漏了同一口径。
     // 大小写不敏感（SQLite LOWER 对 ASCII 协议名足够），空串视为不过滤。
     if let Some(v) = p.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let n = binds.len() + 1;
-        arg(
-            &mut wheres,
-            &mut binds,
-            format!("LOWER(protocol) = LOWER(?{n})"),
-            Sql::Text(v.to_string()),
-        );
+        wheres.push(format!("LOWER(protocol) = LOWER(?{n})"));
+        binds.push(rusqlite::types::Value::Text(v.to_string()));
     }
     if p.only_fail {
         wheres.push("ok = 0".to_string());
@@ -583,15 +602,12 @@ fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
         let n = binds.len() + 1;
         // 判空用的是 trim 后的串，绑定也必须用 trim 后的串：旧写法绑 `% 原文 %`
         // 会把首尾空格带进 LIKE，导致搜索框" foo "永远搜不到。
-        let v = v.trim();
-        arg(
-            &mut wheres,
-            &mut binds,
-            format!(
-                "(model LIKE ?{n} OR req_model LIKE ?{n} OR real_model LIKE ?{n} OR account LIKE ?{n} OR provider LIKE ?{n} OR note LIKE ?{n} OR gid LIKE ?{n})"
-            ),
-            Sql::Text(format!("%{v}%")),
-        );
+        // v0.2.506：转义 LIKE 通配符（与 /api/calls 的按字面量 contains 口径一致）。
+        let v = like_escape(v.trim());
+        wheres.push(format!(
+            "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\' OR account LIKE ?{n} ESCAPE '\\' OR provider LIKE ?{n} ESCAPE '\\' OR note LIKE ?{n} ESCAPE '\\' OR gid LIKE ?{n} ESCAPE '\\')"
+        ));
+        binds.push(rusqlite::types::Value::Text(format!("%{v}%")));
     }
     let sql = if wheres.is_empty() {
         String::new()
@@ -723,6 +739,22 @@ fn csv_line(r: &Value) -> String {
     let time = fmt_ts_local(ts);
     let b = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
     let n = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0).to_string();
+    // v0.2.506：非有限浮点（NaN/Inf/外部写入的 ±Inf 经 json 变成 null）导出为零，
+    // 避免 Excel/WPS 把 "inf"/"NaN" 当文本或报错；有限值输出与旧版逐字节一致。
+    let cost = r
+        .get("cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let tps = r
+        .get("gen_tps")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let tps_str = match tps {
+        // 走 serde_json 序列化保持与旧版 `Value::to_string()` 逐字节一致（4.0 → "4.0"）。
+        Some(v) => serde_json::to_string(&v).unwrap_or_else(|_| "0.0".to_string()),
+        None => "0.0".to_string(),
+    };
     // 自由文本列走公式注入防护；数值/布尔列与 time 不经过它（正常数据逐字节不变）。
     let t = |k: &str| csv_formula_guard(&g(k));
     [
@@ -747,10 +779,10 @@ fn csv_line(r: &Value) -> String {
         t("proxy"),
         n("attempt"),
         t("err_kind"),
-        format!("{:.6}", r.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)),
+        format!("{:.6}", cost),
         n("total_ms"),
         n("gen_ms"),
-        g("gen_tps"),
+        tps_str,
         b("recovered").to_string(),
         t("note"),
     ]
@@ -1365,6 +1397,198 @@ mod tests {
         assert!(csv.contains("gpt-4o"));
         store.clear().unwrap();
         store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.506 ----------
+
+    #[test]
+    fn like_escape_treats_wildcards_and_backslash_literally() {
+        assert_eq!(like_escape("plain"), "plain");
+        assert_eq!(like_escape("100%"), "100\\%");
+        assert_eq!(like_escape("a_b"), "a\\_b");
+        assert_eq!(like_escape("c:\\tmp"), "c:\\\\tmp");
+        assert_eq!(like_escape("%_\\"), "\\%\\_\\\\");
+        // 与 build_where 的绑定保持一致：q 里 trim 后转义，account/model 同样转义。
+        let (sql, binds) = build_where(&CallHistQuery {
+            q: Some("  a%b_c  ".into()),
+            account: Some("x%".into()),
+            model: Some("m_1".into()),
+            ..Default::default()
+        });
+        assert!(
+            sql.starts_with("WHERE account LIKE ?1 ESCAPE '\\' AND (model LIKE ?2 ESCAPE '\\' OR req_model LIKE ?2 ESCAPE '\\' OR real_model LIKE ?2 ESCAPE '\\') AND (model LIKE ?3 ESCAPE '\\'"),
+            "{sql}"
+        );
+        assert_eq!(binds.len(), 3);
+        match &binds[0] {
+            rusqlite::types::Value::Text(t) => assert_eq!(t, "%x\\%%"),
+            other => panic!("account 应为转义后的文本: {other:?}"),
+        }
+        match &binds[1] {
+            rusqlite::types::Value::Text(t) => assert_eq!(t, "%m\\_1%"),
+            other => panic!("model 应为转义后的文本: {other:?}"),
+        }
+        match &binds[2] {
+            rusqlite::types::Value::Text(t) => assert_eq!(t, "%a\\%b\\_c%"),
+            other => panic!("q 应为 trim 并转义后的文本: {other:?}"),
+        }
+        // v0.2.506：provider/account/model 绑定前同样 trim 首尾空白。
+        let (sql2, binds2) = build_where(&CallHistQuery {
+            provider: Some("  api.openai.com  ".into()),
+            account: Some(" acct1 ".into()),
+            model: Some(" gpt-4o ".into()),
+            ..Default::default()
+        });
+        assert!(sql2.contains("provider = ?1"), "{sql2}");
+        assert_eq!(binds2.len(), 3);
+        match (&binds2[0], &binds2[1], &binds2[2]) {
+            (
+                rusqlite::types::Value::Text(pv),
+                rusqlite::types::Value::Text(av),
+                rusqlite::types::Value::Text(mv),
+            ) => {
+                assert_eq!(pv, "api.openai.com");
+                assert_eq!(av, "%acct1%");
+                assert_eq!(mv, "%gpt-4o%");
+            }
+            other => panic!("应全部为文本绑定: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn query_q_literal_percent_and_underscore_do_not_match_everything() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_506_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mk = |ts: u64, account: &str, model: &str| {
+                let mut r = CallRecord::default();
+                r.ts = ts;
+                r.gid = "g1".into();
+                r.model = model.into();
+                r.account = account.into();
+                r.ok = true;
+                r.status = 200;
+                r
+            };
+            store.record(mk(1_700_000_000_000, "acct_alpha", "gpt-4o"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_100, "acctXalpha", "gpt-4o"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_200, "100% legit", "model%v2"), "p".into(), 0.0);
+            store.record(mk(1_700_000_000_300, "plain", "other"), "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        // `_` 必须按字面量匹配：只命中 acct_alpha，不命中 acctXalpha。
+        let v_us = store.query(&CallHistQuery {
+            account: Some("acct_alpha".into()),
+            ..Default::default()
+        });
+        assert_eq!(v_us["total"], 1, "{v_us}");
+        assert_eq!(v_us["rows"][0]["account"], "acct_alpha");
+        // `%` 必须按字面量匹配：只命中 100% legit，而不是全部 4 条。
+        let v_pct = store.query(&CallHistQuery {
+            q: Some(" 100% ".into()),
+            ..Default::default()
+        });
+        assert_eq!(v_pct["total"], 1, "{v_pct}");
+        assert_eq!(v_pct["rows"][0]["account"], "100% legit");
+        // model 过滤同理：`model%v2` 只命中字面量模型名。
+        let v_full = store.query(&CallHistQuery {
+            model: Some("model%v2".into()),
+            ..Default::default()
+        });
+        assert_eq!(v_full["total"], 1, "{v_full}");
+        // 导出走同一套 build_where：表头 + 1 行。
+        let csv = store.export_csv(&CallHistQuery {
+            account: Some("acct_alpha".into()),
+            ..Default::default()
+        });
+        assert_eq!(csv.lines().count(), 2, "{csv}");
+        assert!(csv.contains("acct_alpha") && !csv.contains("acctXalpha"));
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_line_sanitizes_non_finite_cost_and_gen_tps() {
+        let base = json!({
+            "ts": 1_700_000_000_000i64,
+            "gid": "g1", "provider": "p", "model": "m", "account": "a",
+            "stream": false, "ms": 500, "ok": true, "note": "", "protocol": "chat",
+            "req_model": "m", "real_model": "m", "status": 200, "ttft_ms": 0,
+            "prompt_tokens": 1, "completion_tokens": 2, "cached_tokens": 0,
+            "client_key": "", "proxy": "", "attempt": 1, "err_kind": "",
+            "cost_usd": 0.5, "total_ms": 500, "gen_ms": 500, "gen_tps": 4.0, "recovered": false,
+        });
+        // 有限值：gen_tps 与旧版 `Value::to_string()` 输出逐字节一致（4.0 → "4.0"）。
+        let ok_line = csv_line(&base);
+        assert!(ok_line.contains(",0.500000,500,500,4.0,false,"), "{ok_line}");
+        // 非有限值（NaN / ±Inf）不得写成 "inf"/"NaN"/"null"：cost_usd → 0.000000，gen_tps → 0.0。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut row = base.clone();
+            row["cost_usd"] = json!(bad);
+            row["gen_tps"] = json!(bad);
+            // serde_json 会把非有限 f64 序列化成 null；两种形态都要兜住。
+            let mut null_row = base.clone();
+            null_row["cost_usd"] = Value::Null;
+            null_row["gen_tps"] = Value::Null;
+            for r in [row, null_row] {
+                let line = csv_line(&r);
+                let cols: Vec<&str> = line.split(',').collect();
+                assert_eq!(cols.len(), 27, "{line}");
+                assert_eq!(cols[21], "0.000000", "cost_usd 列: {line}");
+                assert_eq!(cols[24], "0.0", "gen_tps 列: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn row_floats_are_finite_for_nan_and_inf_and_db_inf_survives_query() {
+        // row_to_json 的非有限防护：用真实 SQLite 行验证（含外部工具写入的 ±Inf）。
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_506_inf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("call_history.db");
+        let conn = init_db(&db).unwrap();
+        conn.execute(
+            "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (1,'g','p','m','a',0,10,1,'','chat','m','m',200,0,0,0,0,'','',1,'',9e999,10,10,9e999,0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let v = store.query(&CallHistQuery::default());
+        // 9e999 在 SQLite 是 REAL +Inf；查询结果必须是有限数字而不是 null。
+        let row = &v["rows"][0];
+        assert_eq!(row["gen_tps"], 0.0, "{row}");
+        assert_eq!(row["cost_usd"], 0.0, "{row}");
+        // summary 的 AVG(gen_tps) 遇 Inf 会变 Inf → JSON 序列化时变 null，这里确认字段存在；
+        // 主要是行导出不输出 "inf"。
+        let csv = store.export_csv(&CallHistQuery::default());
+        assert_eq!(csv.lines().count(), 2);
+        assert!(!csv.contains("inf") && !csv.contains("NaN") && !csv.contains("null"), "{csv}");
+        drop(v);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

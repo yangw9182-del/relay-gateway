@@ -809,7 +809,12 @@ pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core:
         }
     }
     let gs = state.group(&pick.gid);
-    gs.fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // v0.2.506：饱和自增，极端计数下 u64 不回绕。
+    let _ = gs.fail.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |v| Some(v.saturating_add(1)),
+    );
     // 组 × 模型熔断：账号被隔离（连续失败 5/8 次）或明确"没有该模型"时，
     // 把这个 (组, 模型) 组合整体摘掉一段时间，避免其余账号继续逐个撞墙。
     // 成功路径 report_ok 里的 clear_gm_dead 负责提前解除。
@@ -829,7 +834,12 @@ pub fn report_ok(state: &State, ctx: &PickCtx, pick: &Pick, ms: u64) {
     let st = state.acct(&pick.gid, &pick.acct_name);
     st.record_ok_ms(ms);
     let gs = state.group(&pick.gid);
-    gs.ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // v0.2.506：饱和自增，极端计数下 u64 不回绕。
+    let _ = gs.ok.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |v| Some(v.saturating_add(1)),
+    );
     gs.clear_gm_dead(&ctx.model);
     if pick.pace {
         pace::note_ok(&pick.gid, &pick.acct_name, crate::state::now_ms());
@@ -1549,5 +1559,31 @@ mod tests {
         let chosen = first.unwrap();
         assert_eq!(chosen.2, "a1", "同分同 last_pick 时按 (gid, idx, name) 升序取 a1");
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    // ---------- v0.2.506：report_ok / report_fail 组级计数饱和 ----------
+
+    #[test]
+    fn report_ok_and_fail_saturate_group_counters() {
+        let (dir, snap) = snapshot_for("grp-sat");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t506|grp-sat");
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        let gs = state.group(&picked.gid);
+        gs.ok.store(u64::MAX, Ordering::Relaxed);
+        gs.fail.store(u64::MAX, Ordering::Relaxed);
+        report_ok(&state, &ctx, &picked, 120);
+        assert_eq!(gs.ok.load(Ordering::Relaxed), u64::MAX, "组 ok 饱和不回绕");
+        report_fail(&state, &mut ctx, &picked, gw_core::ErrKind::Upstream);
+        assert_eq!(gs.fail.load(Ordering::Relaxed), u64::MAX, "组 fail 饱和不回绕");
+        assert_eq!(
+            state.acct(&picked.gid, &picked.acct_name).fail.load(Ordering::Relaxed),
+            1,
+            "账号级 fail 仍正常累加"
+        );
+        release(&state, &picked.gid, &picked.acct_name);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

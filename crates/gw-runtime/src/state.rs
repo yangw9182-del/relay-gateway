@@ -201,7 +201,8 @@ impl AcctState {
             return false;
         }
         let now = now_ms();
-        let cf = self.consec_fail.fetch_add(1, Ordering::Relaxed) + 1;
+        // v0.2.506：饱和自增，consec_fail 在 u32::MAX 时不回绕成 1/0（debug 下 fetch_add 也会 panic）。
+        let cf = saturating_inc(&self.consec_fail);
         match kind {
             gw_core::ErrKind::Auth => {
                 self.cool_until
@@ -653,6 +654,18 @@ impl State {
     }
 }
 
+/// 对 u32 原子计数做饱和自增，返回自增后的值（u32::MAX 时保持 MAX）。
+fn saturating_inc(c: &AtomicU32) -> u32 {
+    let mut prev = c.load(Ordering::Relaxed);
+    loop {
+        let next = prev.saturating_add(1);
+        match c.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 /// 对 u64 原子计数做饱和自增（`fetch_update` 失败时重试），u64::MAX 后不再回绕。
 fn saturating_fetch_add(c: &AtomicU64, on: bool) {
     if !on {
@@ -929,5 +942,31 @@ mod tests {
         assert_eq!(n2, 3);
         assert!(until2.saturating_sub(now_ms()) > (ttl::MODEL_BAD - 5) * 1000);
         assert!(until2.saturating_sub(now_ms()) <= ttl::MODEL_BAD_HARD * 1000);
+    }
+
+    // ---------- v0.2.506：consec_fail 饱和自增 ----------
+
+    #[test]
+    fn apply_penalty_consec_fail_saturates_at_u32_max() {
+        use super::{saturating_inc, AcctState};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let c = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(saturating_inc(&c), u32::MAX);
+        assert_eq!(saturating_inc(&c), u32::MAX, "MAX 之后保持 MAX，不回绕");
+        assert_eq!(c.load(Ordering::Relaxed), u32::MAX);
+
+        let a = AcctState::new("sat_cf");
+        a.consec_fail.store(u32::MAX, Ordering::Relaxed);
+        // 极端计数下 apply_penalty 不 panic、不回绕，仍判为连续失败达到 8 次（硬摘除）。
+        let quarantined = a.apply_penalty(gw_core::ErrKind::Upstream);
+        assert!(quarantined);
+        assert_eq!(a.consec_fail.load(Ordering::Relaxed), u32::MAX);
+        assert!(a.cool_until.load(Ordering::Relaxed) > super::now_ms());
+        // 成功后清零，回到正常阈值（第 1 次失败不摘除）。
+        a.record_ok(0);
+        assert_eq!(a.consec_fail.load(Ordering::Relaxed), 0);
+        assert!(!a.apply_penalty(gw_core::ErrKind::Upstream));
+        assert_eq!(a.consec_fail.load(Ordering::Relaxed), 1);
     }
 }
