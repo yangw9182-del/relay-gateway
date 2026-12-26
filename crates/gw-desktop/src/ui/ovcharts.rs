@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.527：图表第三十一轮细节精修（复核 v0.2.526；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.526 未回退：hbar w_cap（L1015）与标签预算 `(w_cap.min(159) − 19).clamp(12,140)`（L1016）、vbar 浮层 w_cap / 标签预算 / hw 宽（L1502-1515）、
+//!   empty_state cw 夹紧与 show_beacon / side_pad（L2706-2746）均在原位；v0.2.525 的 hbar 刻度压暗 0.02（L958）、vbar / line_frame Y 刻度 fit_text（L1167 / L2049）无回退；
+//! - vbar 普通柱顶读数防越界（L1431-1445）：旧式夹紧点固定 ±8px 未计字宽，长读数（如「123.4M」约 37px）在首 / 末柱越出 rect 约 10px 被裁半截 →
+//!   先按槽宽（slot − 2）与 rect 宽 − 4 取小后 fit_text，再按实测字宽的一半夹在 rect 内，碰撞检测矩形同步用实测宽；常规 3–4 字符读数位置不变；
+//! - stat_strip 占位口径统一（L613 / L635）：截断值可用宽 `avail_v` 与退化标签可用宽 `lab_avail` 复用上方已算的 `reserve`
+//!   （旧式两处各写一遍 `if remain_items > 0 { ell_w } else { 0.0 }`），与 L609 的占位判定同源、行为逐像素不变。
 //! v0.2.526：图表第三十轮细节精修（复核 v0.2.525；Id::new 仍 0 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.525 未回退：hbar w_cap/标签预算（L1007-1009）、刻度压暗（L949-950）、vbar / line_frame Y 轴刻度 fit_text、
 //!   v0.2.524 donut seg_visible / dim_amt 注释 / 双折线浮层均在原位，无重复改动；
@@ -610,7 +617,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             // 若当前项是首个或剩余空间足够容纳「标签 + 截断后的值」，则截断数值后放入。
             let base = x + sep + dot_w + wl + 5.0;
             // v0.2.514：只要后面还有被省略的项就为「…」预留 ell_w（不再仅限首项），截断值与省略号不再相撞。
-            let avail_v = right - base - if remain_items > 0 { ell_w } else { 0.0 };
+            // v0.2.527：复用同轮已算的 reserve（remain_items > 0 时即 ell_w），避免与上方占位判定的内联表达式漂移，行为不变。
+            let avail_v = right - base - reserve;
             if avail_v >= if tight { 12.0 } else { 16.0 } {
                 let vtxt = super::ov::fit_text(p, value, avail_v, &fv);
                 let vw2 = pt::tw(p, &vtxt, &fv);
@@ -632,7 +640,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                 hidden += items.len() - idx;
                 // v0.2.515：极窄卡里被截断的当前项此前被 elif 分支静默丢弃（连标签都不画），只剩「…」；
                 // 只要当前列还能容纳「色点 + 标签前缀」就做退化留位：画信标 + 截断标签，值省略。
-                let lab_avail = (right - (x + sep + dot_w) - 2.0 - if remain_items > 0 { ell_w } else { 0.0 }).max(0.0);
+                let lab_avail = (right - (x + sep + dot_w) - 2.0 - reserve).max(0.0);
                 if lab_avail >= if tight { 10.0 } else { 14.0 } {
                     if drawn > 0 {
                         clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
@@ -1430,14 +1438,19 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 p.circle_filled(top_p, 2.2, pt::a(Color32::WHITE, if dark { 0.85 } else { 0.55 }));
             } else if !r.text.is_empty() && slot >= 24.0 && !is_hov && v > 0.0 {
                 // 普通柱顶小数值：仅宽槽且非悬停时显示，弱化避免拥挤；若与峰值读数矩形相交则让位不画。
-                let lx = cx.clamp(rect.min.x + 8.0, rect.max.x - 8.0);
+                // v0.2.527：读数先按槽宽（slot − 2）与 rect 宽 − 4 取小后 fit_text，再按实测字宽的一半夹在 rect 内 ——
+                // 旧式固定 ±8px 夹紧点未计字宽，长读数（如「123.4M」约 37px）在首 / 末柱会越出 rect 约 10px 被裁半截。
+                let fit_w = (slot - 2.0).min((rect.width() - 4.0).max(12.0)).max(12.0);
+                let vtxt = if pt::tw(p, &r.text, &f_val) > fit_w { super::ov::fit_text(p, &r.text, fit_w, &f_val) } else { r.text.clone() };
+                let vw = pt::tw(p, &vtxt, &f_val);
+                let lx = cx.clamp(rect.min.x + vw * 0.5 + 1.0, (rect.max.x - vw * 0.5 - 1.0).max(rect.min.x + vw * 0.5 + 1.0));
                 let ly = (base_y - h - 8.0).max(rect.min.y + 6.0);
-                let r_est = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pt::tw(p, &r.text, &f_val), 10.0));
+                let r_est = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(vw, 10.0));
                 // v0.2.516：峰值胶囊位于本柱之后绘制时 peak_lab 尚未回填，改用预扫的预期矩形一并参与避让。
                 let peak_est = peak_lab.or(peak_pill_geom);
                 let collide = peak_est.map(|pr| r_est.expand2(Vec2::new(2.0, 0.0)).intersects(pr)).unwrap_or(false);
                 if !collide {
-                    p.text(Pos2::new(lx, ly), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(lab_c, (if dimmed { 0.45 } else { 0.78 }) * if dark { dark_boost(col).min(1.12) } else { 1.0 }));
+                    p.text(Pos2::new(lx, ly), Align2::CENTER_CENTER, &vtxt, f_val.clone(), pt::a(lab_c, (if dimmed { 0.45 } else { 0.78 }) * if dark { dark_boost(col).min(1.12) } else { 1.0 }));
                 }
             }
         } else {

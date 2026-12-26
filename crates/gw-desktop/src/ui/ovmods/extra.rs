@@ -890,14 +890,23 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         );
         p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
     }
-    p.text(
-        Pos2::new(box_r.max.x + 6.0, tr.center().y),
-        Align2::LEFT_CENTER,
-        "只看失败",
-        // v0.2.513：字重只随选中态固定（旧版在 hov_a=0.5 处 ui→bold 硬切，悬停淡入时字宽微跳），悬停只做字色混合。
-        if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
-        if on { if dark { Tone::Rose.c500() } else { Tone::Rose.c600() } } else { pt::mix(col.muted, col.ink, hov_a) },
-    );
+    // v0.2.527：窄卡防重叠 —— 「只看失败」文字与右侧「全部流水 →」链接位于同一 y 带（脚注带），
+    // 旧版固定绘制文字，卡片过窄时文字尾部会压到链接左端；此处按链接实际占位（文字宽 + 10px 命中框 + 12px 间隙）裁剪显示。
+    let fail_font = if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) };
+    let fail_x = box_r.max.x + 6.0;
+    let link_w = pt::tw(p, "全部流水 →", &pt::ui_font(11.0)) + 10.0;
+    let fail_room = r.max.x - link_w - 12.0 - fail_x;
+    if fail_room > 12.0 {
+        let fail_txt = fit_text(p, "只看失败", fail_room, &fail_font);
+        p.text(
+            Pos2::new(fail_x, tr.center().y),
+            Align2::LEFT_CENTER,
+            fail_txt,
+            fail_font,
+            // v0.2.513：字重只随选中态固定（旧版在 hov_a=0.5 处 ui→bold 硬切，悬停淡入时字宽微跳），悬停只做字色混合。
+            if on { if dark { Tone::Rose.c500() } else { Tone::Rose.c600() } } else { pt::mix(col.muted, col.ink, hov_a) },
+        );
+    }
     if resp.clicked() {
         app.ov_fail_only = !on;
     }
@@ -927,8 +936,23 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // v0.2.501：三列对齐 —— 时间列等宽起笔（固定 x 基准）：状态信标 / 时间 / 模型 / 右对齐「耗时 · 状态」。
     let hcol = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.92) };
     p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), hcol);
-    p.text(Pos2::new(body.min.x + 92.0, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
-    p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), hcol);
+    // v0.2.527：窄卡表头防重叠 —— 旧版固定画「模型」且右列整段画「耗时 / 状态」，窄卡时右列文字左端会压到「模型」上；
+    // 先量右列文字宽，仅当与「模型」留出 >= 12px 间隙时绘制完整表头，否则退化为右对齐短标签 / 不画右列（数据列不受影响）。
+    let model_x = body.min.x + 92.0;
+    let model_w = pt::tw(p, "模型", &fh);
+    let rcol_x = body.max.x - 10.0 - pt::tw(p, "耗时 / 状态", &fh);
+    if rcol_x < model_x + model_w + 12.0 {
+        if body.width() >= 150.0 {
+            p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
+        }
+        let short_w = pt::tw(p, "耗时", &fh);
+        if body.max.x - 10.0 - short_w >= model_x + model_w + 12.0 || body.width() < 150.0 {
+            p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时", fh.clone(), hcol);
+        }
+    } else {
+        p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
+        p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), hcol);
+    }
     // v0.2.433：行距 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
     let f = pt::bold_font(11.2);
     let mf = pt::mono_font(10.5);
@@ -1015,7 +1039,12 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
         let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
-        let name_max = body.width() - 92.0 - 16.0 - rw - 10.0;
+        // v0.2.527：窄卡模型名防压徽章 —— 失败行右侧画的是「HTTP 状态」徽章 + 耗时芯片两枚独立胶囊（各自左右内边距 6、间距 6），
+        // 其总宽约 sw+12+6+tw2+12+6，旧版只按单串 rw 预留，窄卡时模型名尾部会伸到徽章下面；此处按实际芯片总宽预留。
+        let status_w = pt::tw(p, &status_txt, &mf);
+        let time_w = pt::tw(p, &format!("{ms} ms"), &mf);
+        let right_reserve = if ok { rw } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
+        let name_max = body.width() - 92.0 - 16.0 - right_reserve - 10.0;
         let name = fit_text(p, mfull, name_max.max(20.0), &f);
         // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
         p.text(

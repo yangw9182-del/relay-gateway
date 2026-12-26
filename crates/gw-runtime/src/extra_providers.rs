@@ -729,7 +729,7 @@ fn qoder_exp_from(v: &Value) -> Option<u64> {
     if let Some(e) = v.get("expires_at") {
         if let Some(s) = e.as_str() {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-                return Some(dt.timestamp() as u64);
+                return u64::try_from(dt.timestamp()).ok();
             }
             if let Ok(n) = s.trim().parse::<u64>() {
                 return Some(if n > 10_000_000_000 { n / 1000 } else { n });
@@ -1305,7 +1305,7 @@ pub fn decode_jwt_claims(token: &str) -> Result<JwtInspectResult, String> {
     let now = Utc::now().timestamp();
     let exp = payload.get("exp").and_then(Value::as_u64);
     let iat = payload.get("iat").and_then(Value::as_u64);
-    let ttl_secs = exp.map(|e| e as i64 - now);
+    let ttl_secs = exp.map(|e| i64::try_from(e).unwrap_or(i64::MAX).saturating_sub(now));
     Ok(JwtInspectResult {
         valid_format: parts.len() == 3,
         header,
@@ -1366,6 +1366,38 @@ mod tests {
         assert_eq!(res.subject.as_deref(), Some("u123"));
         assert_eq!(res.email.as_deref(), Some("a@b.c"));
         assert!(!res.expired);
+    }
+
+    #[test]
+    fn jwt_decoder_treats_exp_above_i64_max_as_future() {
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"exp":18446744073709551615}"#);
+        let res = decode_jwt_claims(&format!("{hdr}.{pay}.sig")).unwrap();
+        assert_eq!(res.exp, Some(u64::MAX));
+        assert!(!res.expired, "ttl={:?}", res.ttl_secs);
+        assert!(res.ttl_secs.unwrap() > 0);
+    }
+
+    #[test]
+    fn qoder_exp_from_rejects_pre_epoch_rfc3339_time() {
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "1969-12-31T23:59:59Z"})),
+            None
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "1970-01-01T00:00:01Z"})),
+            Some(1)
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "1798675200000"})),
+            Some(1798675200)
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": 1798675200000u64})),
+            Some(1798675200)
+        );
+        assert_eq!(qoder_exp_from(&json!({})), None);
     }
     // ---- §4.418：extra_providers.rs 三个纯测试直测 Qoder 模型名归一/三段编码/签名路径/SSE 信封拆包、CodeArts RFC3986/query/凭据解析/签名向量与指纹、find_first_str/JWT 解码边角 ----
     #[test]

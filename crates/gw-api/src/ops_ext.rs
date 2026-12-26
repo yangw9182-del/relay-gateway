@@ -108,7 +108,8 @@ impl OpsExtStore {
             && cfg.telegram_bot.is_empty()
             && cfg.telegram_chat_id.is_empty()
             && cfg.otlp_endpoint.is_empty()
-            && cfg.monthly_budget_usd <= 0.0;
+            && cfg.oidc_trusted_issuer.trim().is_empty()
+            && !(cfg.monthly_budget_usd.is_finite() && cfg.monthly_budget_usd > 0.0);
         if is_empty {
             if self.path.exists() {
                 let _ = std::fs::remove_file(&self.path);
@@ -339,7 +340,7 @@ pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Val
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_alert_should_fire, budget_alert_window};
+    use super::{budget_alert_should_fire, budget_alert_window, OpsExtStore, OpsNotifyConfig};
 
     #[test]
     fn budget_alert_ignores_non_finite_budget_and_spend() {
@@ -359,5 +360,39 @@ mod tests {
         assert_eq!(budget_alert_window(0), 2_592_000);
         assert_eq!(budget_alert_window(60), 60);
         assert_eq!(budget_alert_window(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn ops_ext_save_keeps_oidc_issuer_only_config() {
+        let dir = std::env::temp_dir().join(format!("gw_ops_ext_oidc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = OpsExtStore::open_lazy(&dir);
+        let mut cfg = OpsNotifyConfig::default();
+        cfg.oidc_trusted_issuer = "https://token.actions.githubusercontent.com".into();
+        store.save(cfg).unwrap();
+        assert!(dir.join("ops_ext.json").is_file());
+        let reopened = OpsExtStore::open_lazy(&dir);
+        assert_eq!(
+            reopened.config().oidc_trusted_issuer,
+            "https://token.actions.githubusercontent.com"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ops_ext_save_treats_non_finite_budget_as_unset() {
+        let dir = std::env::temp_dir().join(format!("gw_ops_ext_nan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = OpsExtStore::open_lazy(&dir);
+        let mut nan_cfg = OpsNotifyConfig::default();
+        nan_cfg.monthly_budget_usd = f64::NAN;
+        store.save(nan_cfg).unwrap();
+        assert!(!dir.join("ops_ext.json").exists());
+        assert_eq!(store.config().monthly_budget_usd, 0.0);
+        let mut inf_cfg = OpsNotifyConfig::default();
+        inf_cfg.monthly_budget_usd = f64::INFINITY;
+        store.save(inf_cfg).unwrap();
+        assert!(!dir.join("ops_ext.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

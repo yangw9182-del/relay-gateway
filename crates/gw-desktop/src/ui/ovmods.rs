@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.527：图表第三十一轮细节精修（复核 v0.2.526；Id::new 保持 22、Id::unique 保持 2、request_repaint 保持 5，无新增常驻重绘）——
+//! - 复核 v0.2.526 未回退：traffic 环旁注末项 `ry + 17` 判定（L1137）、条形读数条入口 ≥ 190×96（L1021）、柱状 / 折线读数条入口 190（L940 / L1502）、
+//!   ops 标签 fit_text（L2327-2328）均在原位；v0.2.525 的 kpi 三处预算（L651 / L678 / L690）无回退；
+//! - traffic 时间窗口分段 `seg_w`（L822-823）：旧式固定 126px 在 contentType 宽 < 132px 时越出内容区右缘 → 夹在 `r.width − 6`（下限 60px），
+//!   常规宽度（≥ 186px 且 < 280px / ≥ 280px）结果不变；
+//! - traffic 分段控件 `seg` 标签（L169-172）：每格 cw < 标签宽时按 `cw − 2` fit_text 截断（旧式整串直绘会压到相邻格），
+//!   常规 126 / 168px 轨（cw ≈ 40 / 54px，「15 分钟」约 42px 内）像素不变；悬停 / 激活色逻辑与原式等价合并；
+//! - traffic 明细空行态提示（L1363-1369）：按 `body.width − 16` fit_text 后居中（旧式整串居中在极窄卡左右各被切掉半截），
+//!   与 v0.2.524 脚注 / v0.2.526 折线脚注同口径；常规宽度文案不变。
 //! v0.2.526：图表第三十轮细节精修（复核 v0.2.525；Id::new 保持 22、request_repaint 保持 5，无新增常驻重绘）——
 //! - 复核 v0.2.525 未回退：ops 标签 fit_text（L2316-2317）、traffic 条形读数条入口 190（L1015）、kpi 三处预算（L645/672/684）均在原位；
 //! - traffic 环形旁注中布局（两行键值）末项判定补上值行高度：`ry + 10` → `ry + 17`（值行基线 ry + 12 加 5px 半字高不越过底边），
@@ -166,7 +175,10 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         if !on && hov {
             pt::boxed(p, r, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
-        p_text(p, l, r.center(), 11.0, on, if on { col.ink } else if hov { col.ink } else { col.muted });
+        // v0.2.527：极窄分段轨（每格 cw < 标签宽）标签按格宽 `cw − 2` fit_text，旧式整串直绘会压到相邻格；常规 126 / 168px 轨像素不变。
+        let lf = if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) };
+        let ltxt = fit_text(p, l, (cw - 2.0).max(8.0), &lf);
+        p_text(p, &ltxt, r.center(), 11.0, on, if on || hov { col.ink } else { col.muted });
         if resp.clicked() {
             hit = Some(i);
         }
@@ -819,7 +831,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     for (_, label) in modes.iter() {
         m_total += pt::tw(p, label, &mf) + 16.0;
     }
-    let seg_w = if r.width() < 280.0 { 126.0 } else { 168.0 };
+    // v0.2.527：极窄卡（内容宽 < 132px）下 126px 分段轨不再越出内容区右缘，按 r.width − 6 收紧（常规宽度不变）。
+    let seg_w = (if r.width() < 280.0 { 126.0 } else { 168.0 }).min((r.width() - 6.0).max(60.0));
     let two_row = r.width() < seg_w + m_total + 22.0;
     let head_h = if two_row { 66.0 } else { 36.0 };
     let mtop = if two_row { r.min.y + 35.0 } else { r.min.y };
@@ -1362,7 +1375,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if rows_drawn == 0 {
                 let ey = yy + 12.0;
                 if ey + 8.0 <= body.max.y {
-                    p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, if buckets.is_empty() { "暂无时间桶数据" } else { "当前窗口内暂无可展示的请求明细" }, pt::ui_font(11.0), pt::a(col.muted, 0.85));
+                    // v0.2.527：空行态提示按 `body.width − 16` fit_text，极窄卡长文案不再被居中裁剪左右各切掉半截（与 v0.2.524 脚注同口径）。
+                    let emsg = if buckets.is_empty() { "暂无时间桶数据" } else { "当前窗口内暂无可展示的请求明细" };
+                    let ef = pt::ui_font(11.0);
+                    let etxt = fit_text(p, emsg, (body.width() - 16.0).max(8.0), &ef);
+                    p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, pt::a(col.muted, 0.85));
                 }
             } else if rows_drawn < rows_total && rows_drawn <= 2 {
                 // 有效行很少时补一行弱化的省略提示，避免看起来像数据丢了。

@@ -7098,7 +7098,12 @@ impl NativeApp {
                     }
                     row_end(ui);
                     for c in rows {
-                        let c_model = jstr(c, "model");
+                        // v0.2.527：回退 / 失败请求的 model 可能为空，旧版模型芯片显示空白；回退 req_model（与总览 calls 同口径），仍为空时标明「（未知模型）」。
+                        let c_model_raw = {
+                            let m = jstr(c, "model");
+                            if m.is_empty() { jstr(c, "req_model") } else { m }
+                        };
+                        let c_model = if c_model_raw.is_empty() { "（未知模型）" } else { c_model_raw };
                         let c_acc = jstr(c, "account");
                         // v0.2.452：模型名改等宽芯片（与账号/模型/生态页语言统一）。
                         let cm_chip = egui::Frame::new()
@@ -7291,7 +7296,8 @@ impl NativeApp {
             } else {
                 "暂无调用记录".to_string()
             };
-            kpi(&mut cols[0], col, "历史调用", &group_num(st), &call_sub, col.accent);
+            // v0.2.527：无历史记录时主数字不再用强调色（与监控页「近期调用」同口径，空态弱化为 muted）。
+            kpi(&mut cols[0], col, "历史调用", &group_num(st), &call_sub, if st > 0 { col.accent } else { col.muted });
             let hs_avg = jint(&sum, "avg_ms");
             let hs_ok_avg = jint(&sum, "ok_avg_ms");
             let hs_ttft = jint(&sum, "ttft_avg_ms");
@@ -7493,7 +7499,12 @@ impl NativeApp {
                         let ok = jbool(r, "ok");
                         ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
                             .on_hover_text(format!("相对时间：{}", ago(jint(r, "ts"))));
-                        let h_model = jstr(r, "model");
+                        // v0.2.527：与监控流水 / 总览 calls 同口径 —— model 为空时回退 req_model，避免模型芯片留白。
+                        let h_model_raw = {
+                            let m = jstr(r, "model");
+                            if m.is_empty() { jstr(r, "req_model") } else { m }
+                        };
+                        let h_model = if h_model_raw.is_empty() { "（未知模型）" } else { h_model_raw };
                         let h_acc = jstr(r, "account");
                         // v0.2.454：模型名改等宽芯片（与监控流水 / 可用模型一致）。
                         let hm_chip = egui::Frame::new()
