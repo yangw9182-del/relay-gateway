@@ -2382,7 +2382,9 @@ impl NativeApp {
             (Tone::Green.c500(), 0u8)
         };
         let bg = if dark { col.elevated } else { Color32::from_rgb(24, 24, 27) };
-        let bd = if dark { pt::a(col.border, 0.9) } else { pt::a(Color32::from_rgb(60, 60, 66), 0.9) };
+        // v0.2.519：修复 pt::mix 丢 alpha —— 旧版把带 0.9 透明度的 bd 作为 pt::mix 输入，输出变不透明实线；
+        // 改为先在不透明底边色上混语义色，再统一赋 0.9 透明度（深浅主题同口径）。
+        let bd = if dark { col.border } else { Color32::from_rgb(60, 60, 66) };
         let fg = if dark { col.ink } else { Color32::from_rgb(250, 250, 250) };
         let sub = if dark { col.muted } else { Color32::from_rgb(161, 161, 170) };
         #[allow(deprecated)]
@@ -2401,7 +2403,7 @@ impl NativeApp {
                 pt::shadow(&p, rect, 14, [0, 14], 32, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 120 } else { 70 }));
                 pt::shadow(&p, rect, 14, [0, 3], 10, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 80 } else { 44 }));
                 p.rect_filled(rect, CornerRadius::same(14), bg);
-                p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::mix(bd, tint, 0.18)), StrokeKind::Inside);
+                p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::mix(bd, tint, 0.18), 0.90)), StrokeKind::Inside);
                 p.hline(egui::Rangef::new(rect.min.x + 14.0, rect.max.x - 14.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 34 })));
                 // 左侧语义色条（光晕 + 核心，随高度内缩）
                 let bar_halo = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 7.0), Vec2::new(7.0, h - 14.0));
@@ -9841,9 +9843,18 @@ impl NativeApp {
                         }
                         let _ = dirty;
                         if btn_primary(ui, col, "保存").on_hover_text("把目标数写入配置并立即生效").clicked() {
-                            if let Ok(n) = self.target_in.trim().parse::<i64>() {
-                                self.target_dirty = false;
-                                ops.push(("/api/proxy/target".into(), Some(json!({"pool_cn_target": n})), format!("国内出口目标已设为 {n}")));
+                            // v0.2.519：表单校验 —— 旧版 parse 失败静默无提示（用户以为已保存）；现补失败提示，并前置校验 1–5000 与后端 clamp 口径一致。
+                            match self.target_in.trim().parse::<i64>() {
+                                Ok(n) if (1..=5000).contains(&n) => {
+                                    self.target_dirty = false;
+                                    ops.push(("/api/proxy/target".into(), Some(json!({"pool_cn_target": n})), format!("国内出口目标已设为 {n}")));
+                                }
+                                Ok(_) => {
+                                    self.toast = Some(("请填写 1–5000 的整数作为国内出口目标数".into(), Instant::now()));
+                                }
+                                Err(_) => {
+                                    self.toast = Some(("请填写 1–5000 的整数作为国内出口目标数".into(), Instant::now()));
+                                }
                             }
                         }
                     },
@@ -10146,11 +10157,17 @@ impl NativeApp {
                     let mut h = cur_hedge.to_string();
                     let resp = text_input(ui, col, &mut h, "毫秒", 92.0, 26.0, true, 12.0);
                     if resp.lost_focus() {
-                        if let Ok(n) = h.trim().parse::<u64>() {
-                            if n != cur_hedge as u64 {
-                                let mut p = policy.clone();
-                                p["hedge_threshold_ms"] = json!(n);
-                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("对冲阈值已设为 {n} ms")));
+                        // v0.2.519：表单校验 —— 旧版非法输入失焦后静默丢弃、无任何提示；现给明确错误 toast（值非法时不提交）。
+                        match h.trim().parse::<u64>() {
+                            Ok(n) => {
+                                if n != cur_hedge as u64 {
+                                    let mut p = policy.clone();
+                                    p["hedge_threshold_ms"] = json!(n);
+                                    ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("对冲阈值已设为 {n} ms")));
+                                }
+                            }
+                            Err(_) => {
+                                self.toast = Some(("对冲阈值格式无效：请填写非负整数（毫秒，0 = 关闭）".into(), Instant::now()));
                             }
                         }
                     }
@@ -10687,14 +10704,21 @@ impl NativeApp {
                     if self.new_key_name.trim().is_empty() {
                         self.toast = Some(("请填写子密钥名称".into(), Instant::now()));
                     } else {
-                        let lim = self.new_key_limit.trim().parse::<u64>().unwrap_or(0);
-                        ops.push((
-                            "/api/keys/new".into(),
-                            Some(json!({"name": self.new_key_name.trim(), "allowed_groups": [], "allowed_models": [], "daily_limit": lim, "ttl_hours": null})),
-                            "子密钥已创建".into(),
-                        ));
-                        self.new_key_name.clear();
-                        self.new_key_limit.clear();
+                        // v0.2.519：表单校验 —— 旧版非法限额静默回退 0（等于不限次数）并直接创建，风险偏高；
+                        // 现仅空串视为 0（不限），非空非法输入给错误 toast 且不创建。
+                        let raw_lim = self.new_key_limit.trim();
+                        let lim_opt = if raw_lim.is_empty() { Some(0u64) } else { raw_lim.parse::<u64>().ok() };
+                        if let Some(lim) = lim_opt {
+                            ops.push((
+                                "/api/keys/new".into(),
+                                Some(json!({"name": self.new_key_name.trim(), "allowed_groups": [], "allowed_models": [], "daily_limit": lim, "ttl_hours": null})),
+                                "子密钥已创建".into(),
+                            ));
+                            self.new_key_name.clear();
+                            self.new_key_limit.clear();
+                        } else {
+                            self.toast = Some(("每日限额格式无效：请填写非负整数，或留空表示不限次数".into(), Instant::now()));
+                        }
                     }
                 }
                 });

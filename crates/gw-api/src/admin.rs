@@ -837,6 +837,9 @@ const LOG_TAIL_DEFAULT_LINES: usize = 200;
 const LOG_TAIL_MAX_LINES: usize = 2000;
 const LOG_TAIL_MAX_READ_BYTES: u64 = 1024 * 1024;
 const LOG_LINE_MAX_CHARS: usize = 4096;
+/// v0.2.519：`/api/logs` 过滤前在 `offset + limit` 之外多读取的行数余量，
+/// 吸收 `level`/`q` 过滤掉的日志行；总扫描行数仍封顶在 `LOG_TAIL_MAX_LINES`。
+const LOG_FILTER_HEADROOM: usize = 64;
 
 /// v0.2.516：`/api/logs` 仅允许读取固定日志文件名，避免路径穿越。
 const LOG_FILE_NAME: &str = "rust_gateway.log";
@@ -910,16 +913,38 @@ fn read_log_tail_lines(
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let read_from = size.saturating_sub(max_bytes);
     let byte_truncated = read_from > 0;
+    // v0.2.519：窗口起点恰好落在上一行 `\n` 之后时，整窗都是完整行，不能误丢首行；
+    // 只有起点在行中间才需要丢弃首个残行。
+    let starts_at_line = if read_from == 0 {
+        true
+    } else {
+        let mut prev = [0u8; 1];
+        f.seek(SeekFrom::Start(read_from - 1))?;
+        f.read_exact(&mut prev)?;
+        prev[0] == b'\n'
+    };
     f.seek(SeekFrom::Start(read_from))?;
     let mut buf = Vec::new();
     f.take(max_bytes).read_to_end(&mut buf)?;
+    let drop_first = byte_truncated && !starts_at_line;
+    if drop_first {
+        // v0.2.519：起点落在多字节 UTF-8 字符中间（如中文日志）时，先跳过续字节
+        // （0b10xxxxxx），否则 `from_utf8_lossy` 会在首行行首凭空多出一个 U+FFFD。
+        let mut skip = 0usize;
+        while skip < buf.len() && (buf[skip] & 0xC0) == 0x80 {
+            skip += 1;
+        }
+        if skip > 0 {
+            buf.drain(..skip);
+        }
+    }
     let text = String::from_utf8_lossy(&buf);
     let mut parts: Vec<&str> = text.split('\n').collect();
     // 文件以换行结尾时 split 末尾会多出一个空串，丢弃它（不是日志行）。
     if parts.last().is_some_and(|s| s.is_empty()) {
         parts.pop();
     }
-    if byte_truncated {
+    if drop_first {
         // 从文件中间开始读：首个 `\n` 之前是不完整行，丢弃；只剩一段说明整块都在一行里。
         if !parts.is_empty() {
             parts.remove(0);
@@ -1018,10 +1043,12 @@ pub async fn logs_tail(
     }
     let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     // 过滤前需要多留一些行，避免 offset/limit 把过滤后的命中翻没。
+    // v0.2.519：单次扫描行数封顶在 LOG_TAIL_MAX_LINES（旧写法 `* 4` 会读到 8000 行，
+    // 与常量注释「单次最多扫描的行数」矛盾，`total` 也会随请求的 limit 变化）。
     let scan_lines = offset
         .saturating_add(limit)
-        .saturating_add(64)
-        .min(LOG_TAIL_MAX_LINES * 4);
+        .saturating_add(LOG_FILTER_HEADROOM)
+        .min(LOG_TAIL_MAX_LINES);
     match read_log_tail_lines(&path, LOG_TAIL_MAX_READ_BYTES, scan_lines) {
         Ok((raw, byte_truncated, line_truncated)) => {
             let filtered = filter_log_lines(raw, &level, &needle);
@@ -2266,28 +2293,60 @@ pub async fn checkin_sites(
     .into_response()
 }
 
+/// v0.2.519：公历闰年与当月天数上限（与 chrono 的日期合法性判定一致）。
+/// 旧快路径只查 `d in 1..=31`，`2026-02-30 00:00:00` 这类不存在的日期会被算成
+/// 3 月 2 日，且与回退分支 `chrono::parse_from_str` 返回 `None` 的口径不一致。
+fn month_days(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// 零分配解析 `"%Y-%m-%d %H:%M:%S"` 时间戳（比 `chrono::NaiveDateTime::parse_from_str` 快 ~30x）。
 fn parse_local_secs(s: &str) -> Option<u64> {
     let b = s.as_bytes();
-    if b.len() >= 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':' && b[16] == b':' {
-        let p2 = |i: usize| -> Option<i64> {
-            let (d0, d1) = (b[i], b[i + 1]);
-            if d0.is_ascii_digit() && d1.is_ascii_digit() {
-                Some(((d0 - b'0') as i64) * 10 + ((d1 - b'0') as i64))
-            } else {
-                None
+    let all_digits = |idx: &[usize]| -> Option<()> {
+        for &i in idx {
+            if !b.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
             }
+        }
+        Some(())
+    };
+    if b.len() >= 19
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b[16] == b':'
+        && all_digits(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]).is_some()
+    {
+        let p2 = |i: usize| -> i64 {
+            ((b[i] - b'0') as i64) * 10 + ((b[i + 1] - b'0') as i64)
         };
-        let p4 = |i: usize| -> Option<i64> {
-            Some(p2(i)? * 100 + p2(i + 2)?)
-        };
-        let mut y = p4(0)?;
-        let m = p2(5)?;
-        let d = p2(8)?;
-        let hh = p2(11)?;
-        let mm = p2(14)?;
-        let ss = p2(17)?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        let mut y = p2(0) * 100 + p2(2);
+        let m = p2(5);
+        let d = p2(8);
+        let hh = p2(11);
+        let mm = p2(14);
+        let ss = p2(17);
+        if !(1..=12).contains(&m)
+            || d < 1
+            || d > month_days(y, m)
+            || hh > 23
+            || mm > 59
+            || ss > 59
+        {
             return None;
         }
         // Howard Hinnant civil-from-days inverted formula
@@ -7110,6 +7169,60 @@ mod tests {
     }
 
     #[test]
+    fn fast_local_secs_rejects_impossible_dates_like_chrono() {
+        // v0.2.519：快路径与回退分支 chrono 对非法日期都返回 None，
+        // 旧写法 `2026-02-30 00:00:00` 会被静默进位成 3 月 2 日。
+        for s in [
+            "2026-02-30 00:00:00",
+            "2026-02-29 12:00:00",
+            "2025-02-29 00:00:00",
+            "2026-04-31 00:00:00",
+            "2026-06-31 23:59:59",
+            "2026-13-01 00:00:00",
+            "2026-00-10 00:00:00",
+            "2026-01-00 00:00:00",
+            "2026-01-32 00:00:00",
+            "2026-01-01 24:00:00",
+            "2026-01-01 00:60:00",
+        ] {
+            assert_eq!(parse_local_secs(s), None, "应拒绝非法日期 {s}");
+            assert!(
+                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_err(),
+                "chrono 同样拒绝 {s}"
+            );
+        }
+        // 秒 60：chrono 当闰秒接受，快路径按 `ss <= 59` 拒绝，保持旧有 None 口径。
+        assert_eq!(parse_local_secs("2026-01-01 00:00:60"), None);
+        // 合法闰日与各月 31 日仍按旧值通过。
+        for s in [
+            "2000-02-29 00:00:00",
+            "2024-02-29 23:59:59",
+            "2026-01-31 00:00:00",
+            "2026-03-31 00:00:00",
+            "2026-12-31 23:59:59",
+        ] {
+            let expected = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                .unwrap()
+                .and_utc()
+                .timestamp() as u64;
+            assert_eq!(parse_local_secs(s), Some(expected), "合法日期 {s}");
+        }
+        // 非数字位置同样拒绝，不 panic（19 位快路径在格式符位置逐位校验数字）。
+        assert_eq!(parse_local_secs("202a-01-01 00:00:00"), None);
+        assert_eq!(parse_local_secs("2026-0a-01 00:00:00"), None);
+        assert_eq!(parse_local_secs("2026-01-01 00:0a:00"), None);
+        // 单位数月份走 chrono 回退分支，保持旧版兼容（不破坏 chrono 的宽松解析）。
+        assert_eq!(
+            parse_local_secs("2026-1-01 00:00:00"),
+            Some(
+                chrono::NaiveDateTime::parse_from_str("2026-1-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                    .map(|d| d.and_utc().timestamp() as u64)
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
     fn contains_ascii_ci_works() {
         assert!(contains_ascii_ci("OpenAI-Relay_01", "relay_0"));
         assert!(!contains_ascii_ci("Short", "muchlonger"));
@@ -8331,5 +8444,122 @@ mod tests {
             q.insert("limit".into(), bad.into());
             assert_eq!(routing_explain_limit(&q), 10, "非法 limit={bad} 回落默认");
         }
+    }
+
+    #[test]
+    fn logs_tail_scan_cap_matches_documented_max_lines() {
+        // v0.2.519：logs_tail 的单次扫描行数 = min(offset+limit+余量, LOG_TAIL_MAX_LINES)，
+        // 旧写法上限是 LOG_TAIL_MAX_LINES * 4（8000 行），超出常量注释所写的单次上限。
+        use super::{list_limit_from, list_offset_from, LOG_FILTER_HEADROOM, LOG_TAIL_MAX_LINES};
+        let scan = |q: &std::collections::HashMap<String, String>| -> usize {
+            let limit = list_limit_from(q, 200, LOG_TAIL_MAX_LINES);
+            let offset = list_offset_from(q);
+            offset
+                .saturating_add(limit)
+                .saturating_add(LOG_FILTER_HEADROOM)
+                .min(LOG_TAIL_MAX_LINES)
+        };
+        let mut q = std::collections::HashMap::new();
+        q.insert("limit".into(), "2000".into());
+        assert_eq!(scan(&q), LOG_TAIL_MAX_LINES);
+        q.insert("limit".into(), "9000".into());
+        assert_eq!(scan(&q), LOG_TAIL_MAX_LINES, "limit 越界仍封顶");
+        q.insert("limit".into(), "200".into());
+        q.insert("offset".into(), "50".into());
+        assert_eq!(scan(&q), 200 + 50 + LOG_FILTER_HEADROOM);
+        q.insert("offset".into(), format!("{}", usize::MAX));
+        assert_eq!(scan(&q), LOG_TAIL_MAX_LINES, "offset 极大不溢出、仍封顶");
+    }
+
+    // ---------- v0.2.519：/api/logs 边界修复回归 ----------
+
+    #[test]
+    fn read_log_tail_window_starting_at_line_boundary_keeps_first_line() {
+        use super::read_log_tail_lines;
+        let path = std::env::temp_dir().join(format!(
+            "gw_logs_519_boundary_{}_{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // 文件 15 字节："aaaa\nbbbb\ncccc\n"，max_bytes=10 → 起点 5 恰好落在第 2 行行首
+        // （前一字节是 '\n'）。旧写法无条件丢弃首个残行，会把完整行 "bbbb" 也丢掉。
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\n").unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 10, 10).unwrap();
+        assert!(bt, "读取起点 >0 仍应标记字节截断");
+        assert!(!lt);
+        assert_eq!(
+            lines,
+            vec!["bbbb".to_string(), "cccc".to_string()],
+            "起点在行首时首行完整保留"
+        );
+        // 起点 4 恰好是第 1 行末尾的 '\n' 字节本身：首个残段为空串，行为与旧版一致。
+        let (lines, bt, _) = read_log_tail_lines(&path, 11, 10).unwrap();
+        assert!(bt);
+        assert_eq!(lines, vec!["bbbb".to_string(), "cccc".to_string()]);
+        // 起点 2（落在 "aaaa" 中间）：残行 "aa" 丢弃，保留其后所有完整行。
+        let (lines, bt, _) = read_log_tail_lines(&path, 13, 10).unwrap();
+        assert!(bt);
+        assert_eq!(lines, vec!["bbbb".to_string(), "cccc".to_string()]);
+        // 窗口只有残行 "cc"（起点 12）：无完整行，返回空。
+        let (lines, bt, _) = read_log_tail_lines(&path, 3, 10).unwrap();
+        assert!(bt);
+        assert!(lines.is_empty());
+        // 未发生字节截断时行为不变。
+        let (lines, bt, _) = read_log_tail_lines(&path, 1024, 10).unwrap();
+        assert!(!bt);
+        assert_eq!(lines.len(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_log_tail_mid_utf8_window_has_no_leading_replacement_char() {
+        use super::read_log_tail_lines;
+        let path = std::env::temp_dir().join(format!(
+            "gw_logs_519_utf8_{}_{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // 每行 3 个汉字（各 3 字节）+"\n"=10 字节。两行共 20 字节；
+        // max_bytes=15 → 起点 5 落在第一个「中」字的第 2 个字节（续字节）上。
+        // 旧写法 from_utf8_lossy 会在第二行「文」前多出 U+FFFD（残留的「中」尾字节）。
+        std::fs::write(&path, "中中中\n文文文\n").unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 15, 10).unwrap();
+        assert!(bt && !lt);
+        assert_eq!(lines, vec!["文文文".to_string()], "第二行行首不得出现 U+FFFD");
+        // 起点落在 UTF-8 起始字节前（仍为续字节）同样干净。
+        let (lines, _, _) = read_log_tail_lines(&path, 14, 10).unwrap();
+        assert_eq!(lines, vec!["文文文".to_string()]);
+        // 起点落在一个字符起始字节上（第 1 行第 2 个「中」= 偏移 3）：首残行丢弃后同为干净。
+        let (lines, _, _) = read_log_tail_lines(&path, 17, 10).unwrap();
+        assert_eq!(lines, vec!["文文文".to_string()]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn filter_log_lines_long_line_truncation_at_utf8_boundary() {
+        use super::{filter_log_lines, LOG_LINE_MAX_CHARS};
+        // 多字节字符（3 字节汉字 / 4 字节 emoji）截断按字符计，不按字节撕裂 UTF-8。
+        let mut s = "错".repeat(LOG_LINE_MAX_CHARS - 1);
+        s.push('😀');
+        s.push('尾');
+        let out = filter_log_lines(vec![s], "", "");
+        assert_eq!(out.len(), 1);
+        let got = &out[0];
+        assert!(got.is_char_boundary(got.len() - '…'.len_utf8()));
+        assert_eq!(got.chars().count(), LOG_LINE_MAX_CHARS + 1);
+        assert!(got.ends_with('…'));
+        // 恰好 LOG_LINE_MAX_CHARS 个字符：不追加省略号，原样返回。
+        let exact = "字".repeat(LOG_LINE_MAX_CHARS);
+        let out = filter_log_lines(vec![exact.clone()], "", "");
+        assert_eq!(out[0], exact);
+        // 非 ASCII 关键字（大小写折叠不改变长度外的匹配）：中文 q 命中。
+        let out = filter_log_lines(vec!["INFO 中文关键字 x".to_string()], "", "中文关键字");
+        assert_eq!(out.len(), 1);
     }
 }

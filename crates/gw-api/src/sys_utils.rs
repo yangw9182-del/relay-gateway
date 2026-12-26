@@ -249,6 +249,20 @@ pub async fn check_github_update(client: &Client) -> Result<Value, String> {
 /// 一方已经结束时，对方的非数字后缀视为预发布（`1.0.0-rc1 < 1.0.0`），多出的数字段仍按与 0 比较处理。
 /// 输入两端的空白与可选的 `v`/`V` 前缀会被忽略。
 pub(crate) fn version_gt(a: &str, b: &str) -> bool {
+    // v0.2.519：纯数字段按「去前导零后的长度 + 字典序」比较，不再 parse::<u64>。
+    // 旧写法把超过 u64::MAX 的数字段当成「非数字」：`version_gt("0.2.518",
+    // "99999999999999999999")` 会因 (Ok, Err) 误判为 true。任意长度数字段现在都按数值比较。
+    fn is_num(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn num_is_zero(s: &str) -> bool {
+        s.bytes().all(|b| b == b'0')
+    }
+    fn cmp_num(x: &str, y: &str) -> std::cmp::Ordering {
+        let xs = x.trim_start_matches('0');
+        let ys = y.trim_start_matches('0');
+        xs.len().cmp(&ys.len()).then_with(|| xs.cmp(ys))
+    }
     let strip = |s: &str| s.trim().trim_start_matches(['v', 'V']).to_string();
     let sa = strip(a);
     let sb = strip(b);
@@ -256,15 +270,15 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
     let pb: Vec<&str> = sb.split(['.', '-', '+']).collect();
     for i in 0..pa.len().max(pb.len()) {
         match (pa.get(i).copied(), pb.get(i).copied()) {
-            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
-                (Ok(nx), Ok(ny)) => {
-                    if nx != ny {
-                        return nx > ny;
+            (Some(x), Some(y)) => match (is_num(x), is_num(y)) {
+                (true, true) => {
+                    if cmp_num(x, y) != std::cmp::Ordering::Equal {
+                        return cmp_num(x, y) == std::cmp::Ordering::Greater;
                     }
                 }
-                (Ok(_), Err(_)) => return true,
-                (Err(_), Ok(_)) => return false,
-                (Err(_), Err(_)) => {
+                (true, false) => return true,
+                (false, true) => return false,
+                (false, false) => {
                     if x != y {
                         return x > y;
                     }
@@ -272,8 +286,8 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
             },
             // b 已结束：a 多出的数字段与隐含 0 比较；非数字段说明 a 是预发布版，低于 b。
             (Some(x), None) => {
-                if let Ok(nx) = x.parse::<u64>() {
-                    if nx != 0 {
+                if is_num(x) {
+                    if !num_is_zero(x) {
                         return true;
                     }
                 } else {
@@ -282,8 +296,8 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
             }
             // a 已结束：b 多出的数字段与隐含 0 比较；b 带预发布后缀则 a 更高。
             (None, Some(y)) => {
-                if let Ok(ny) = y.parse::<u64>() {
-                    if ny != 0 {
+                if is_num(y) {
+                    if !num_is_zero(y) {
                         return false;
                     }
                 } else {
@@ -320,5 +334,25 @@ mod tests {
         assert!(!version_gt("v0.2.518", "0.2.518"));
         assert!(version_gt(" 0.2.519 ", "v0.2.518"));
         assert!(version_gt("v0.2.518", "0.2.518-rc1"), "v 前缀的正式版同样高于预发布版");
+    }
+
+    #[test]
+    fn version_gt_compares_digit_segments_beyond_u64_range() {
+        // v0.2.519：超过 u64::MAX 的数字段仍按数值比较，不能被当成非数字后缀。
+        let huge = "99999999999999999999999999999999";
+        assert!(version_gt(huge, "1.0.0"));
+        assert!(!version_gt("1.0.0", huge));
+        assert!(!version_gt("0.2.518", "0.2.99999999999999999999999999"));
+        assert!(version_gt("0.2.99999999999999999999999999", "0.2.518"));
+        // u64::MAX 与 u64::MAX+1 的边界（旧写法后者 parse 失败）。
+        assert!(version_gt("18446744073709551616", "18446744073709551615"));
+        assert!(!version_gt("18446744073709551615", "18446744073709551616"));
+        // 取消前导零后相等，不误判大小；多出的超长零段与隐含 0 相等。
+        assert!(!version_gt("1.002.3", "1.2.3"));
+        assert!(!version_gt("1.2.3", "1.002.3"));
+        let zeros = format!("1.0.0.{}", "0".repeat(40));
+        let tiny = format!("1.0.0.{}1", "0".repeat(40));
+        assert!(!version_gt("1.0.0", &zeros));
+        assert!(version_gt(&tiny, "1.0.0"));
     }
 }

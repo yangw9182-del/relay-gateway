@@ -1084,7 +1084,14 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
     }
     // v0.2.504：脚注区上方补同款发丝分隔线（仅在有运行中/降级/Token 徽章或进度条时露出更清晰）。
-    foot_rule(p, col, r);
+    // v0.2.519：无启用站点且无任何脚注内容时不画分隔线，避免富空态下方悬一条空发丝线（旧版无条件绘制）。
+    let has_foot = running
+        || degraded > 0.0
+        || (normal_tokens > 0.0 && r.min.x + 2.0 + 120.0 < r.max.x)
+        || sites > 0.0;
+    if has_foot {
+        foot_rule(p, col, r);
+    }
     // 状态脚注
     let mut nx = r.min.x + 2.0;
     let fy = r.max.y - 8.0;

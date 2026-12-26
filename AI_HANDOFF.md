@@ -66729,6 +66729,44 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen168.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.518）：顶栏 Logo、接口胶囊 127.0.0.1:8790、搜索框「快速定位站点 / 模型…」、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏徽章「接入站点 1.1 万 / 账号运维 1.3 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 2,079 / 代理出口池 3,889」；底部遥测卡「Rust 引擎在线 v0.2.518 / 监听地址 127.0.0.1:8790 / 连续运行 5 分 26 秒」；控制总览卡（服务运行中 / 号池：全部 / 接入地址 / 入口密钥 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常，状态胶囊「服务运行中」「号池：全部」描边恢复半透明细边（pill_core 修复），不再是不透明实边；核心指标五瓦片（1.1 万 /2.0 万、1.3 万、3,230、3,889、2,079 /2.8 万）正常，悬停提示「可用模型：支持多站点模糊别名路由由 点击打开对应页面」正常；请求吞吐趋势卡（折线视图）读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (21:54) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 · 最…」核心读数全部可见；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 21:28–21:56，绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注 + 发光端点，脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 21:57」；健康度与出口分布卡：环形图中心「69.2%」+「成功率」完整，内沿 12 等分细刻度已收暗半档（安全边界 0.93），不再抢过环体也不贴读数；三层图例（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 1212 站」，右上 pct_pill「成功 69.2%」；活跃代理地区 Top 5 五行完整：GB 1,405 / US 482 / 未知 430 / ID 246 / NL 122；整体无回归。（注：本机重启后窗口恢复为 1900×1010，首次 shot.py 抓取时窗口仍为最小化状态未命中，先 ShowWindow(SW_RESTORE) 后再抓取成功。）
 - 本版内容（§4.621.2）：A 图表（`ui/ovcharts.rs` 149729 B + `ui/ovmods.rs` 143230 B）：复核并收紧 v0.2.517 donut 内沿 12 等分细刻度——安全边界 0.91→0.93（与中心读数预算 0.90×(r−sw/2) 留 3% 气口），最小可绘长度判定 inner_cap+2.0→inner_cap+1.2（自动隐藏阈值仍在半径约 44px，健康度小环 rad≤28 恒不绘制），深色刻度收暗半档（长刻度 0.26×boost≤0.34→0.20×boost≤0.27、短刻度 0.12×boost≤0.17→0.09×boost≤0.13），浅色 0.20/0.09→0.16/0.07；line_chart 单线图 P95 参考标签与 line_chart2_ts_summary 同口径按实际标签宽 p95_lw 把右对齐锚点夹在 plot.min.x+2+p95_lw 以内；ovmods health 明细视图末行判定收紧为 yy+8.0>body.max.y（末行不再贴底裁半行），值列预算加上限 .min((body.width()-30.0).max(16.0))、键名预算下限 24→12；connect 卡片 API 行值预算 (w-126).max(8)、非 API 行 (w-80).max(12) 且仅 w≥92 绘制、w<110 跳过地址芯片与复制徽章，按钮宽度下限 70→16 并按 (按钮宽-24).max(8) fit_text 截断重新居中（常规宽不变）。无新 Id::new / request_repaint。B 子页面（`ui.rs` 615875 B + `ui/ovmods/extra.rs` 87501 B）：系统排查 pt::mix 丢透明度残留 3 处——状态胶囊 pill_core 描边改 pt::a(pt::mix(fg, col.border, 0.26/0.38), 0.42/0.30)；dropdown 描边拆出不透明基底，深色与旧视觉等价，浅色按 pt::a(mix(base, accent, dact), 0.90 - 0.28 * dact) 从 0.90 连续过渡到 0.62（不再硬跳成不透明实边）；插件市场运行时/worker 徽章 rt_frame 描边改 pt::a(pt::mix(rt_tone, col.border, 0.18/0.30), 0.42/0.32)；extra.rs 总览「签到概览」卡在 sites≤0 的富空态分支不再提前 return，继续绘制 foot_rule 与运行中/降级/Token 脚注，进度条条件补 sites>0 避免 0/0 空轨，有站点路径不变。Id::new 维持 34/15，request_repaint 17/1。C 后端（`gw-api/src/sys_utils.rs` 12383 B、`backup_sync.rs` 15805 B、`switcher.rs` 21529 B、`vault.rs` 19559 B）：重写 version_gt（trim 空白、剥 v/V 前缀、逐段数值比较、数字段优先、多出的非数字后缀视为预发布低于正式版、多出的数字段与 0 比较，修复 1.0.0-rc1 被误判大于 1.0.0；新增 2 测试）；backup_sync Gzip 解压加 16 MiB 上限（take(MAX_BUNDLE_PLAIN+1)，超限在 create_dir_all 之前返回错误，防压缩炸弹；新增 1 测试）；switcher 批量粘贴 URL 剥除尾部 ) ] } . 。 ， ； 、（剥空沿用上一个 URL；新增 1 测试）；vault 的 get/delete 与 set 统一先 trim 条目名（新增 1 测试）。normal 有限值路径逐位不变，未触碰 sub_relay.rs / ecosystem.rs / app.rs / lib.rs / upstream.rs。验证：cargo check -p gw-desktop --offline exit 0，gw-desktop 109 warnings（持平）/ gw-api 1；cargo test -p gw-api -p gw-runtime --offline exit 0，gw-api 183 passed（基线 178，+5）/ gw-runtime 288 passed（持平）；verify_0331 无 FAIL（CPU 可见 6.2 启动首采 / 最小化 0.5 / 恢复 0.6，HWND 133452）；chk_391 health 0.2.518 ok_today 2077 / failing 1218 / ran_today 4583 / degraded 0，日志 400 行 0 异常；安装 exe 25821184 B 19:26:16 sha256 前缀 2EE79777DBFB66C6。
 
+## 4.622 v0.2.519：图表第十六轮精修 ＋ 子页面交互反馈第十六轮 ＋ 后端加性健壮性补充
+
+### 4.622.1 背景
+
+- 第 23 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`、`app.rs`、`lib.rs`、`upstream.rs`）；
+  - 主会话：审查合并、编译检查、后端测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.622.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（156056 B，约 L2-16 头注、L538-581、L733-771、L1213-1216、L1730-1772、L2052-2066、L2116-2124、L2277-2287）：新增 `p95_tag_geom` 统一单折线与双折线 `line_chart2_ts_summary` 的 P95 参考标签几何——绘图区小于 120×46 或文本宽于 `plot.width-4` 时返回 None 不画，右缘夹在绘图区内，触发条件收紧为 `py-16 >= min.y+14`；donut 深色未高亮段压暗量 0.50（浅色 0.58），基础光晕 `0.22+0.03*((boost-1)/0.30).clamp(0..1)`，压暗段光晕再乘 `(1-any_hw*(1-hw)*0.45)`，悬停高亮深色 `0.24+0.06*hw`（修复上轮内沿 12 刻度偏亮）；`stat_strip` 极窄 `<64px` 时间距 8、数值阈值 12、标签阈值 10；`hbar` 同时含百分比与绝对值时极值只在百分比行中取，刻度增强 `dark_boost(col)*tick_hov` 去掉 `.min(1.18)` 上限；`vbar` 峰值胶囊预扫描追加 `hovered.is_none()` 与正式绘制 `!dimmed` 分支对齐。
+  - `ovmods.rs`（144318 B，约 L2-6 头注、L704-715、L860、L939、L945、L1130-1132、L1377、L1432）：新增 `fail_pct` 辅助（优先取汇总 `error_pct` 并钳 0–100，缺失时回落 `100-rate`），统一 traffic column/bar/line 读数条、bar 提示、donut 脚注与 line 脚注的失败率口径。本轮未新增 `Id::new` 与 `request_repaint`。
+
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（617978 B，约 L2385-2406、L9845-9859、L10159-10173、L10707-10722）：Toast 描边修复 `pt::mix` 丢透明度（不透明底边色先与语义色混 0.18 再统一 `pt::a(..., 0.90)`，深浅主题恢复轻透玻璃描边）；设置页「国内出口目标数」由静默忽略改为校验 `1..=5000` 整数，越界或非数字弹 Toast「请填写 1–5000 的整数作为国内出口目标数」且不提交；调度「对冲阈值」非法输入弹 Toast「对冲阈值格式无效：请填写非负整数（毫秒，0 = 关闭）」，合法路径逐字不变；新建子密钥「每日限额」仅空串视为 0（不限），非空非法串弹 Toast「每日限额格式无效：请填写非负整数，或留空表示不限次数」且不提交、不清空输入（避免误输变成不限次数）。`Id::new` 仍 34 处，`request_repaint` 仍 17 处。
+  - `ui/ovmods/extra.rs`（87825 B，约 L1086-1094）：签到概览脚注分隔线 `foot_rule` 改为仅在确有脚注内容（运行中 / 降级 / Token 徽章 / 站点进度条）时绘制，修复 `sites <= 0` 富空态下出现孤立发丝线的问题；`Id::new` 仍 15 处，`request_repaint` 仍 1 处。
+
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/sys_utils.rs`（14235 B，约 L251-311、L340）：`version_gt` 数字段比较改为先去前导零再按长度 + 字典序比较，替代 `parse::<u64>()`（修复超过 u64::MAX 的段被当成非数字后缀的问题）；新增测试 `version_gt_compares_digit_segments_beyond_u64_range`。
+  - `gw-runtime/src/farreset.rs`（35620 B，约 L196-208、L760）：`resets_at` 改用 `i64::try_from(wait_secs).unwrap_or(i64::MAX)` + `now_unix.saturating_add`，`resets_in_seconds` 钳到 `i64::MAX`，极端等待秒数不再溢出；新增测试 `responses_saturates_extreme_wait_seconds_and_reset_time`。
+  - `gw-api/src/admin.rs`（325689 B，约 L840-842、L903-958、L1043-1051、L2296-2362、L7172）：新增 `LOG_FILTER_HEADROOM = 64`；`read_log_tail_lines` 窗口恰从换行后开始时保留首条完整行（`starts_at_line`，`drop_first = byte_truncated && !starts_at_line`），并跳过开头的 UTF-8 续字节（`0b10xxxxxx`）避免行首出现 U+FFFD；`logs_tail` 扫描行上限由 `LOG_TAIL_MAX_LINES*4` 收紧为 `saturating_add(LOG_FILTER_HEADROOM).min(LOG_TAIL_MAX_LINES)`（最大 2000）；`parse_local_secs` 先校验全部 14 个数字位再结合新 `month_days(year, month)` 校验日期合法（拒绝 2026-02-30 等非法日期，秒 60 仍为 None 同旧）；新增 5 个测试 `logs_tail_scan_cap_matches_documented_max_lines`、`read_log_tail_window_starting_at_line_boundary_keeps_first_line`、`read_log_tail_mid_utf8_window_has_no_leading_replacement_char`、`fast_local_secs_rejects_impossible_dates_like_chrono`、`filter_log_lines_long_line_truncation_at_utf8_boundary`。
+  - 说明：`read_log_tail_lines` 多一次 1 字节预读（`read_from-1`）；带过滤条件时扫描窗口收紧，`total` 可能略低于旧版；非法日期文本解析为 None（相应 `human_until` 为空）；正常有限值路径不变。
+
+- 未改动任何既有 `egui::Id`、tooltip 文案、19 套主题；未在本地执行 release 构建。
+
+### 4.622.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 109 条既有警告（持平、无新增未使用项），`gw-api` 1 条既有 `ScopedGate` 警告。
+- `cargo test -p gw-api -p gw-runtime --offline`：exit 0；`gw-api` **189 passed** / 0 failed（基线 183，新增 6 个），`gw-runtime` **289 passed** / 0 failed（基线 288，新增 1 个）；其余 0 test 目标通过。
+
+### 4.622.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

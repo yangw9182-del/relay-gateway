@@ -1,4 +1,8 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.519：图表第二十三轮细节精修（复核 v0.2.518，配合 ovcharts.rs）——
+//! - traffic：失败率统一口径变量 `fail_pct` —— 优先 summary.error_pct（与后端同源）；旧后端 error_pct 缺失 / 为 0
+//!   但成功率在 (0, 100) 之间时以 100 - 本地成功率兜底并夹紧 0–100；柱状 / 条形 / 折线三视图读数条、条形「失败」行
+//!   hint、环形脚注、折线脚注共用同一变量，不再两套来源并存（环形脚注原本的 max 兜底保留在 fail_pct 内）。
 //! v0.2.518：图表第二十二轮细节精修（复核 v0.2.517，配合 ovcharts.rs）——
 //! - health 明细视图：末行判定由「行中心 ≤ 底边」收紧为「行中心 + 8px 半字高 ≤ 底边」，最末一行不再贴底被裁半行；
 //!   值列宽预算增加可用宽上限（极窄卡片 < 132px 时不再固定 60px 越出右缘压住键名，常规宽度不变）；
@@ -697,6 +701,18 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let total = sum_ok + sum_fail;
     let has_data = !buckets.is_empty() && total > 0.0;
     let rate = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
+    // v0.2.519：失败率统一口径 —— 优先 summary.error_pct（与后端同源）；旧后端缺失 / 为 0 但成功率 < 100% 时
+    // 以 100 - 本地成功率兜底（截断 0–100）。读数条 / 条形提示 / 环形旁注 / 脚注共用同一变量，三视图口径一致。
+    let fail_pct = {
+        let e = sum.error_pct.clamp(0.0, 100.0);
+        if e > 0.0 {
+            e
+        } else if (sum.total > 0.0 || total > 0.0) && rate > 0.0 && rate < 100.0 {
+            (100.0 - rate).clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    };
     // v0.2.512：窄卡（< 430px）成功桶 / 失败桶读数改用字体必然覆盖的「√N」「×N」
     // （msyh 等系统 CJK 字体缺 ✓/✗ 码位，dejavu 回退更缺，会渲染成 tofu 方框）。
     // v0.2.513：阈值收敛为单一常量 bucket_compact —— column / bar / line 三视图共用同一判定，
@@ -841,7 +857,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // 窄宽由 stat_strip 自动省略并补「…」，不挤压柱区。
             let mut strip_items: Vec<(String, String, Color32)> = vec![
                 ("成功率".to_string(), ch::fmt_pct_auto(rate), if rate >= 85.0 { Tone::Green.c500() } else if rate >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() }),
-                ("失败率".to_string(), ch::fmt_pct_auto(sum.error_pct), if sum.error_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
+                ("失败率".to_string(), ch::fmt_pct_auto(fail_pct), if fail_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
                 ("峰值".to_string(), peak_txt, Tone::Blue.c500()),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
@@ -920,13 +936,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(rate)))
                     .with_share(sum_share_pct(sum_ok)),
                 ch::Row::new("失败", sum_fail, fmt_int(sum_fail as i64), Tone::Rose.c500())
-                    .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(sum.error_pct)))
+                    .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(fail_pct)))
                     .with_share(sum_share_pct(sum_fail)),
             ];
             // 顶部读数条：成功率 · 失败率 · 峰值桶 · P95 桶 · 活跃均值 · 最大失败（后两项为 v0.2.504 新增 summary 字段）
             let mut strip_items: Vec<(String, String, Color32)> = vec![
                 ("成功率".to_string(), ch::fmt_pct_auto(rate), if rate >= 85.0 { Tone::Green.c500() } else if rate >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() }),
-                ("失败率".to_string(), ch::fmt_pct_auto(sum.error_pct), if sum.error_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
+                ("失败率".to_string(), ch::fmt_pct_auto(fail_pct), if fail_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
                 ("峰值桶".to_string(), if sum.peak > 0.0 { format!("{} ({})", fmt_compact(sum.peak), if sum.peak_ts > 0 { fmt_hm(sum.peak_ts) } else { "—".to_string() }) } else { "—".to_string() }, Tone::Blue.c500()),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
@@ -1109,10 +1125,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 常规 / 宽布局沿用「成功 x% / 失败 y%」完整文案与双信标。
                 let narrow_d = body.width() < 230.0;
                 let seg_ok = if narrow_d { format!("成 {:.0}%", rate) } else { format!("成功 {:.1}%", rate) };
+                // v0.2.519：脚注失败率与读数条共用 fail_pct（已有 100 - rate 兜底，并对 0–100 夹紧）。
                 let seg_fail = if narrow_d {
-                    format!("败 {:.0}%", sum.error_pct.max(if total > 0.0 { 100.0 - rate } else { 0.0 }).min(100.0))
+                    format!("败 {:.0}%", fail_pct)
                 } else {
-                    format!("失败 {:.1}%", sum.error_pct.max(if total > 0.0 { 100.0 - rate } else { 0.0 }).min(100.0))
+                    format!("失败 {:.1}%", fail_pct)
                 };
                 // 双色小信标 + 读数 + 总请求右对齐
                 let mut x = body.min.x + 4.0;
@@ -1357,7 +1374,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // v0.2.504：读数条补 失败率 / 活跃均值 / 最大失败，窄宽自动省略。
             let mut strip_items: Vec<(String, String, Color32)> = vec![
                 ("成功率".to_string(), ch::fmt_pct_auto(rate), if rate >= 85.0 { Tone::Green.c500() } else if rate >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() }),
-                ("失败率".to_string(), ch::fmt_pct_auto(sum.error_pct), if sum.error_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
+                ("失败率".to_string(), ch::fmt_pct_auto(fail_pct), if fail_pct > 0.0 { Tone::Rose.c500() } else { col.muted }),
                 (
                     "峰值".to_string(),
                     if sum.peak > 0.0 {
@@ -1412,7 +1429,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let full_left = if narrow_foot {
                     format!("成功率 {rate:.1}% · 共 {} 次", fmt_int(total as i64))
                 } else {
-                    format!("成功率 {rate:.1}% · 失败率 {} · 共 {} 次 · 活跃均值 {}/桶", ch::fmt_pct_auto(sum.error_pct), fmt_int(total as i64), fmt_compact(sum.peak_avg))
+                    format!("成功率 {rate:.1}% · 失败率 {} · 共 {} 次 · 活跃均值 {}/桶", ch::fmt_pct_auto(fail_pct), fmt_int(total as i64), fmt_compact(sum.peak_avg))
                 };
                 let lmax = (body.width() - 8.0 - rw - 10.0).max(40.0);
                 let left_txt = fit_text(p, &full_left, lmax, &ff);

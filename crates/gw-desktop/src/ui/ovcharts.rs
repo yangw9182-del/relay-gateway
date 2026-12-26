@@ -1,4 +1,18 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.519：图表第二十三轮细节精修（复核 v0.2.518）——
+//! - line_chart / line_chart2_ts_summary：P95 标签几何统一进纯逻辑 `p95_tag_geom` —— 标签真实宽度超过 plot 宽 - 4px 时
+//!   整个让位（旧式把宽预算夹到 plot.width-4 后 ref_tag 仍按完整文案宽绘制，左缘越出绘图区压进 Y 轴刻度区）；
+//!   上置判定由 `py - 10 > min.y + 14` 改为 `py - 16 ≥ min.y + 14`（标签顶须完整越过顶部峰值标签带，不再半叠）。
+//! - donut：悬停其它段时深色压暗系数 0.58 → 0.50（极暗底压暗段仍可辨语义色，浅色不变）；深色基础晕按 dark_boost
+//!   线性四档（1.0→0.22 / 1.1→0.23 / 1.2→0.24 / 1.3→0.25），旧 0.22×boost.min(1.15) 让 1.20 与 1.30 同值；
+//!   压暗段光晕再乘 (1 - any_hw·(1-hw)·0.45) 去掉极暗主题残留脏亮；深色悬停段上弧受光高光 0.24 → 0.30（随 hw 渐入）。
+//! - stat_strip：极窄读数条（可用宽 < 64px）进入逐项降级 —— 项间分隔点 15→8、截断值/标签门槛 16/14 → 12/10，
+//!   不再整条只剩一枚「…」；常规宽度（≥ 64px）间距与门槛不变。
+//! - hbar：百分比行与计数行混排时（健康卡条形视图）极值只在百分比行之间比较，计数行按自身最大值归一的 1.0 轨道占比
+//!   不再抢走峰值高亮；纯计数行 / 纯百分比行视图结果不变。
+//! - hbar：轨道刻度乘数去掉旧 `min(1.18)` 截平（boost 1.20 与 1.30 此前同值），四档端点 0.10/0.11/0.12/0.13 真实区分；
+//!   悬停 ×1.4 最大 0.18 / 0.10 仍低于 0.26 / 0.17 上限。
+//! - vbar：峰值胶囊预扫条件补 `hovered.is_none()` 与正式分支 `!dimmed` 对齐，悬停其它柱时不再留下幽灵胶囊矩形误伤邻柱读数。
 //! v0.2.518：图表第二十二轮细节精修（复核 v0.2.517）——
 //! - donut：内沿 12 等分细刻度安全边界 0.91→0.93（中心读数最宽 0.90×(r-sw/2)，不再擦到副文），
 //!   最小可绘长度 2.0→1.2（自动隐藏阈值仍约在半径 44px，健康度小环恒不绘制、流量大环仍可见）；
@@ -521,11 +535,16 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
     // v0.2.512：省略号三点从 x+6 画到 x+15.5，预留与判定统一按 ell_w 计，窄卡片下第三点不再被右缘裁掉。
     // v0.2.513：ell_w 15 → 16（计入最后一点半径 + 亚像素抗锯齿余量），返回宽度与最后一点右缘对齐。
     let ell_w = 16.0f32;
+    // v0.2.519：极窄读数量（可用宽 < 64px，放不下「分隔点 15 + 色点 10 + 标签 + 5 + 值」的 ~62px 最小项）时
+    // 进入逐项降级：项间分隔点 15 → 8，截断值/标签的最小可用宽 16/14 → 12/10（均 ≥ 单个「…」字形宽，不越右缘），
+    // 读数条不再退化成只剩一枚「…」。常规宽度（≥ 64px）的间距与门槛完全不变。
+    let tight = rect.width() < 64.0;
+    let sep_w = if tight { 8.0 } else { 15.0 };
     for (idx, (label, value, vc)) in items.iter().enumerate() {
         let wl = pt::tw(p, label, &fl);
         let wv = pt::tw(p, value, &fv);
         let dot_w = 10.0;
-        let sep = if drawn > 0 { 15.0 } else { 0.0 };
+        let sep = if drawn > 0 { sep_w } else { 0.0 };
         let need = sep + dot_w + wl + 5.0 + wv;
         let remain_items = items.len().saturating_sub(idx + 1);
         // 给后续项预留「…」占位时不强行挤入当前项。
@@ -535,7 +554,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             let base = x + sep + dot_w + wl + 5.0;
             // v0.2.514：只要后面还有被省略的项就为「…」预留 ell_w（不再仅限首项），截断值与省略号不再相撞。
             let avail_v = right - base - if remain_items > 0 { ell_w } else { 0.0 };
-            if avail_v >= 16.0 {
+            if avail_v >= if tight { 12.0 } else { 16.0 } {
                 let vtxt = super::ov::fit_text(p, value, avail_v, &fv);
                 let vw2 = pt::tw(p, &vtxt, &fv);
                 if vw2 > 0.0 {
@@ -557,7 +576,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                 // v0.2.515：极窄卡里被截断的当前项此前被 elif 分支静默丢弃（连标签都不画），只剩「…」；
                 // 只要当前列还能容纳「色点 + 标签前缀」就做退化留位：画信标 + 截断标签，值省略。
                 let lab_avail = (right - (x + sep + dot_w) - 2.0 - if remain_items > 0 { ell_w } else { 0.0 }).max(0.0);
-                if lab_avail >= 14.0 {
+                if lab_avail >= if tight { 10.0 } else { 14.0 } {
                     if drawn > 0 {
                         clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
                     }
@@ -711,16 +730,20 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             (v / maxv).clamp(0.0, 1.0)
         }
     };
+    // v0.2.519：混排（存在百分比行）时极值只在百分比行之间比较 —— 健康卡条形视图里「签到异常」是唯一计数行，
+    // 计数行按自身最大值归一后轨道占比恒为 1.0，会与「请求成功率 100%」并列并因 max_by 取后者规则抢走峰值高亮；
+    // 纯计数行视图（流量条形 成功 / 失败）没有 pct 行，行为完全不变。
+    let has_pct = rows.iter().any(|r| r.pct);
     let max_idx = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| clean(r.value) > 0.0)
+        .filter(|(_, r)| clean(r.value) > 0.0 && (!has_pct || r.pct))
         .max_by(|a, b| frac_of(a.1).partial_cmp(&frac_of(b.1)).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i);
     let min_idx = rows
         .iter()
         .enumerate()
-        .filter(|(i, r)| Some(*i) != max_idx && clean(r.value) > 0.0)
+        .filter(|(i, r)| Some(*i) != max_idx && clean(r.value) > 0.0 && (!has_pct || r.pct))
         .min_by(|a, b| frac_of(a.1).partial_cmp(&frac_of(b.1)).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i);
     let bar_h = (row_h * 0.34).clamp(5.0, 9.0);
@@ -742,7 +765,10 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
     // 轨标尺：极窄宽度（轨道 < 56px）下隐藏，避免刻度线把轨道切成碎片。
     // v0.2.504：有悬停行时刻度整体略提亮（+40%），轨道层级更清晰；极暗深色主题按亮度补偿。
     let tick_hov = if hover_row.is_some() { 1.40 } else { 1.0 };
-    let tick_boost = dark_boost(col).min(1.18) * tick_hov;
+    // v0.2.519：去掉旧 min(1.18) 截平 —— 它让 boost 1.20（midnight 档）与 1.30（obsidian 档）的刻度乘数撞到同一 1.18，
+    // v0.2.517 放宽的 0.26 / 0.17 上限永远碰不到。改回真实 boost（上限本就是 1.30）后四档静止端点 0.10/0.11/0.12/0.13、
+    // 中间 0.055/0.0605/0.066/0.0715 互有区分；悬停 ×1.4 最大 0.18 / 0.10，仍低于 0.26 / 0.17 上限，不压过轨道与数据条。
+    let tick_boost = dark_boost(col) * tick_hov;
     let track_w = track_x1 - track_x0;
     if track_w >= 56.0 {
         let n_ticks = 4usize;
@@ -1184,8 +1210,10 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     // 故预扫一遍记下峰值胶囊的预期几何；正式绘制分支回填含纵向避让的实际矩形 peak_lab。
     // v0.2.517：预扫同样执行与正式绘制分支一致的纵向避让循环（上移最多 4 档、夹在 rect 顶边内），
     // 峰值柱排在普通高柱之后绘制时，预期矩形与实际胶囊位置一致，柱顶小读数不再按旧位置误判 / 漏判碰撞。
+    // v0.2.519：预扫条件补 `hovered.is_none()` 与正式分支的 `!dimmed` 对齐 —— 悬停任意其它柱时峰值柱被压暗、胶囊本就不画
+    // （会退走普通柱顶小读数），旧预扫仍记下幽灵胶囊矩形，导致邻柱读数被无谓让位 / 避让。
     let peak_pill_geom: Option<Rect> = peak_idx
-        .filter(|&pi| !rows[pi].text.is_empty() && vals[pi] > 0.0 && hovered != Some(pi) && slot >= 16.0)
+        .filter(|&pi| !rows[pi].text.is_empty() && vals[pi] > 0.0 && hovered.is_none() && slot >= 16.0)
         .map(|pi| {
             let pf = pt::bold_font(9.2);
             let pw = pt::tw(p, &rows[pi].text, &pf);
@@ -1701,8 +1729,10 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                 continue;
             }
             let hw = seg_hw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            // 本段压暗系数：被悬停段保持 1.0，其余段随 any_hw 平滑降到 0.42。
-            let ca = 1.0 - 0.58 * any_hw * (1.0 - hw);
+            // 本段压暗系数：被悬停段保持 1.0，其余段随 any_hw 平滑降到 0.42（v0.2.519：深色主题降到 0.50，
+            // 压暗段在 obsidian / midnight 等极暗底上仍保有可辨的语义色，不与底环轨混成一片；浅色保持 0.42）。
+            let dim_amt = if dark { 0.50 } else { 0.58 };
+            let ca = 1.0 - dim_amt * any_hw * (1.0 - hw);
             let step_n = (((to - from) / 2.2).ceil() as usize).max(2);
             let mut pts = Vec::with_capacity(step_n + 1);
             for k in 0..=step_n {
@@ -1711,9 +1741,14 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             }
             let c_eff = over(pt::a(*c, ca), col.surface);
             // 外层柔光环：基础晕 → 悬停双层渐层光环（外宽内淡 → 内窄稍亮），按 hw 平滑插值。
-            let halo_base = if dark { 0.22 * boost.min(1.15) } else { 0.14 };
+            // v0.2.519：其它段被压暗时（hw=0, any_hw=1）旧式仅 ×0.22，深色下光晕仍余 0.22×0.22≈0.05，极暗主题里压暗段外围残留一圈脏亮；
+            // 现再乘 (1 - any_hw·(1-hw)·0.45) 收到约 ×0.121；静止（any_hw=0）与悬停段（hw=1）完全不受影响。
+            // v0.2.519：深色基础晕按 dark_boost 四档线性展开（1.0→0.22 / 1.1→0.23 / 1.2→0.24 / 1.3→0.25），
+            // 旧式 0.22×boost.min(1.15) 让 1.30 与 1.20 两档取到完全相同的 0.253，极暗主题分档在此缺失。
+            let halo_base = if dark { 0.22 + 0.03 * ((boost - 1.0) / 0.30).clamp(0.0, 1.0) } else { 0.14 };
             let halo_hov = if dark { 0.42 } else { 0.26 };
-            let halo = (halo_base + (halo_hov - halo_base) * hw) * (1.0 - any_hw * (1.0 - hw) * 0.78);
+            let halo_dim_k = (1.0 - any_hw * (1.0 - hw) * 0.78) * (1.0 - any_hw * (1.0 - hw) * 0.45);
+            let halo = (halo_base + (halo_hov - halo_base) * hw) * halo_dim_k;
             if hw > 0.02 {
                 p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 4.5 + 6.5 * hw, pt::a(*c, halo * (0.55 + 0.45 * (1.0 - hw))))));
                 p.add(egui::Shape::line(pts.clone(), Stroke::new(sw + 4.5 + 1.5 * hw, pt::a(*c, halo * (0.80 + 0.20 * hw)))));
@@ -1731,7 +1766,9 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                 lo_pts.push(Pos2::new(center.x + (radius + sw * 0.22) * a.cos(), center.y + (radius + sw * 0.22) * a.sin()));
             }
             if sw >= 5.0 {
-                p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, (if dark { 0.24 } else { 0.40 }) * ca))));
+                // v0.2.519：深色悬停段上弧受光高光 0.24 → 0.30（随 hw 渐进），极暗主题下悬停段更「亮起来」；其余段随 ca 同步压暗，浅色不变。
+                let hi_dark = 0.24 + 0.06 * hw;
+                p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, (if dark { hi_dark } else { 0.40 }) * ca))));
                 p.add(egui::Shape::line(lo_pts, Stroke::new((sw * 0.18).clamp(1.0, 2.4), pt::a(pt::mix(*c, Color32::BLACK, 0.3), 0.16 * ca))));
             }
             // 圆角端点发光帽：在弧的两端各画一枚小圆；悬停段端帽按 hw 渐亮起晕并提亮端点高光。
@@ -2012,6 +2049,25 @@ fn ref_tag(p: &Painter, col: &Colors, x: f32, y: f32, text: &str, fg: Color32, a
     r
 }
 
+/// v0.2.519：单线折线图 P95 参考标签的纯几何预算（便于极窄绘图区回归）。
+/// 与 line_chart2_impl 同门槛：绘图区必须容得下「完整标签 + 两侧 2px 气口」（≥ 120×46）；
+/// 容不下时不绘制（避免标签被 plot 内短标签挤压成另一种文案，或被裁出绘图区）。
+/// 返回 (右侧锚点 x, 标签中心 y, 标签宽) —— 锚点使标签左缘 ≥ plot.min.x + 2、右缘 ≤ plot.max.x - 3。
+fn p95_tag_geom(plot: Rect, py: f32, text_w: f32) -> Option<(f32, f32, f32)> {
+    if plot.width() < 120.0 || plot.height() < 46.0 {
+        return None;
+    }
+    let lw = text_w + 9.0;
+    if lw > plot.width() - 4.0 {
+        return None;
+    }
+    let rx = (plot.max.x - 3.0).max(plot.min.x + 2.0 + lw);
+    // 默认贴线上方（标签顶 py-16 必须越过「绘图区顶 + 14px」的峰值标签带 [min.y+5±7 + 1px 气口]）；
+    // 否则改放线下方，并同样夹在绘图区内（底 py+16 不越 plot 底边、不压 X 轴刻度）。
+    let ty = if py - 16.0 >= plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
+    Some((rx, ty, lw))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn line_chart_impl(
     p: &Painter,
@@ -2056,14 +2112,16 @@ fn line_chart_impl(
             if py > plot.min.y + 2.0 && py < plot.max.y - 2.0 {
                 h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }), 4.0, 3.5);
                 // P95 贴近轴上限（线与顶部刻度重合）时不打标签，避免与 Y 轴 / 峰值标签挤压。
-                if plot.width() >= 120.0 && plot.height() >= 46.0 && py > plot.min.y + 12.0 && s.p95 < axis_max * 0.999 {
-                    // 参考标签默认贴在线的上方；贴近绘图区顶时改放线下方（v0.2.508：下置时同样夹在绘图区底边内，不压 X 轴刻度）。
+                if py > plot.min.y + 12.0 && s.p95 < axis_max * 0.999 {
+                    // 参考标签默认贴在线的上方；贴近绘图区顶 / 顶部峰值标签带时改放线下方（下置时同样夹在绘图区底边内，不压 X 轴刻度）。
                     // v0.2.518：横向与 line_chart2_ts_summary 同口径夹在绘图区内，极窄绘图区标签左缘不再越入 Y 轴刻度区。
+                    // v0.2.519：门槛统一进纯逻辑 p95_tag_geom —— 极窄绘图区（宽 < 标签 + 4px）不画 P95 标签（此前会先把宽预算夹到
+                    // (plot.width-4) 再画完整文案，越出绘图区左缘 / Y 轴刻度区）；上置条件同时避开顶部峰值标签带（rect 顶 ≥ min.y+14）。
                     let p95_raw = format!("P95 {}", crate::paint::fmt_compact(s.p95));
-                    let p95_lw = (pt::tw(p, &p95_raw, &pt::bold_font(9.0)) + 9.0).min((plot.width() - 4.0).max(24.0));
-                    let p95_rx = (plot.max.x - 3.0).max(plot.min.x + 2.0 + p95_lw);
-                    let ty = if py - 10.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
-                    p95_tag = Some(ref_tag(p, col, p95_rx, ty, &p95_raw, Tone::Amber.c500(), true));
+                    let p95_tw = pt::tw(p, &p95_raw, &pt::bold_font(9.0));
+                    if let Some((p95_rx, ty, _)) = p95_tag_geom(plot, py, p95_tw) {
+                        p95_tag = Some(ref_tag(p, col, p95_rx, ty, &p95_raw, Tone::Amber.c500(), true));
+                    }
                 }
             }
         }
@@ -2220,11 +2278,13 @@ fn line_chart2_impl(
                 if show_tag && s.p95 < axis_max * 0.999 {
                     // v0.2.508：下置时若贴近绘图区底边（矮折线图）则夹回线身上方内侧，避免标签越出绘图区压在 X 轴刻度上。
                     // v0.2.517：横向同样夹在绘图区内 —— 极窄绘图区（130–170px）标签宽可能超过 plot 宽，左缘会越过 Y 轴刻度区。
+                    // v0.2.519：改走共享纯逻辑 p95_tag_geom —— 标签宽 > plot 宽 - 4px 时整个让位（旧式先把 p95_lw 夹到 plot.width-4，
+                    // 但 ref_tag 仍按完整文案真实宽度绘制，标签左缘照样越出 plot 左缘 / 压进 Y 轴刻度区）；上置条件同步避开峰值标签带。
                     let p95_raw = format!("P95 {}", crate::paint::fmt_compact(s.p95));
-                    let p95_lw = (pt::tw(p, &p95_raw, &pt::bold_font(9.0)) + 9.0).min((plot.width() - 4.0).max(24.0));
-                    let p95_rx = (plot.max.x - 3.0).max(plot.min.x + 2.0 + p95_lw);
-                    let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
-                    p95_tag = Some(ref_tag(p, col, p95_rx, ty, &p95_raw, pcol, true));
+                    let p95_tw = pt::tw(p, &p95_raw, &pt::bold_font(9.0));
+                    if let Some((p95_rx, ty, _)) = p95_tag_geom(plot, py, p95_tw) {
+                        p95_tag = Some(ref_tag(p, col, p95_rx, ty, &p95_raw, pcol, true));
+                    }
                 }
             }
         }

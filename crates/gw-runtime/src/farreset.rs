@@ -194,13 +194,17 @@ pub fn end_turn_said(
                 }
             }
             e.insert("type".into(), Value::String("usage_limit_reached".into()));
+            // v0.2.519：`Retry-After` 极端值（秒数超 i64 / 接近 i64::MAX）时旧的
+            // `now_unix + wait_secs as i64` 会回绕成负数或 debug 下 panic，且反序列化
+            // 出来的巨型秒数会被塞进 `resets_in_seconds`。改为饱和加、秒数钳到 i64::MAX。
+            let wait_i64 = i64::try_from(wait_secs).unwrap_or(i64::MAX);
             e.insert(
                 "resets_at".into(),
-                Value::Number((now_unix + wait_secs as i64).into()),
+                Value::Number(now_unix.saturating_add(wait_i64).into()),
             );
             e.insert(
                 "resets_in_seconds".into(),
-                Value::Number((wait_secs as i64).into()),
+                Value::Number(wait_i64.into()),
             );
             // Codex 把 plan_type 与 code 都当字符串读；有一个不是，它就把整条
             // 错误当 RetryLimit 去重试，等于白做。
@@ -750,5 +754,32 @@ mod tests {
         let v: Value = serde_json::from_slice(&said.body).unwrap();
         assert_eq!(v["error"]["code"], "insufficient_quota");
         assert_eq!(said.headers, only_header);
+    }
+
+    #[test]
+    fn responses_saturates_extreme_wait_seconds_and_reset_time() {
+        // v0.2.519：Retry-After 为极大秒数 / 超大整数时 resets_at 不回绕。
+        let body = far_body(Shape::Responses, "weekly limit");
+        // 秒数 > i64::MAX：resets_at 饱和到 i64::MAX，resets_in_seconds 钳到 i64::MAX，不 panic。
+        let said = end_turn_said(Shape::Responses, &body, u64::MAX, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["resets_at"], i64::MAX);
+        assert_eq!(v["error"]["resets_in_seconds"], i64::MAX);
+        assert_eq!(v["error"]["type"], "usage_limit_reached");
+        // now_unix 接近 i64::MAX 时饱和不回绕成负数。
+        let said = end_turn_said(Shape::Responses, &body, 3600, i64::MAX - 10, true);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["resets_at"], i64::MAX);
+        assert_eq!(v["error"]["resets_in_seconds"], 3600);
+        // 反序列化进来超出 i64::MAX 的整数（serde_json 会当 f64，不能 as i64 回绕）：
+        let huge = br#"{"error":{"message":"m","resets_in_seconds":18446744073709551615}}"#;
+        let said = end_turn_said(Shape::Responses, huge, 301, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["resets_at"], 1_700_000_301i64);
+        assert_eq!(v["error"]["resets_in_seconds"], 301);
+        // 负的 now_unix 保持原算术语义（饱和加只影响极端正值）。
+        let said = end_turn_said(Shape::Responses, &body, 300, -1_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["resets_at"], -700);
     }
 }
