@@ -814,6 +814,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("峰值".to_string(), peak_txt, Tone::Blue.c500()),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
+                // v0.2.510：summary 新增 ok_buckets / fail_buckets（有成功 / 有失败的分钟桶数），窄宽由 stat_strip 自动省略。
+                ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
+                ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
                 ("活跃桶".to_string(), format!("{}", sum.active_buckets), col.muted),
             ];
             if sum.max_fail > 0.0 {
@@ -869,6 +872,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("峰值桶".to_string(), if sum.peak > 0.0 { format!("{} ({})", fmt_compact(sum.peak), if sum.peak_ts > 0 { fmt_hm(sum.peak_ts) } else { "—".to_string() }) } else { "—".to_string() }, Tone::Blue.c500()),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
+                // v0.2.510：成功桶 / 失败桶（窄宽自动省略）
+                ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
+                ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -1286,6 +1292,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
+                // v0.2.510：成功桶 / 失败桶（有成功 / 有失败的分钟桶数；缺 summary 时由桶序列推算）
+                ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
+                ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
                 ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
             ];
             if sum.max_fail > 0.0 {

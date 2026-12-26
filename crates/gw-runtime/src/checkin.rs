@@ -507,7 +507,7 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
         return true;
     }
     // 今天已失败 3 次：当天不再打扰上游
-    let last_day = &v.last_run.as_str()[..v.last_run.as_str().len().min(10)];
+    let last_day = day_prefix(v.last_run.as_str());
     if last_day == today && v.fail_n >= 3 {
         return true;
     }
@@ -515,13 +515,27 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
     is_hopeless(&v.msg)
 }
 
+/// 安全取前 10 字节（日期字段必为 ASCII `YYYY-MM-DD`）。
+///
+/// v0.2.510：脏状态里的 `last_run` 可能是中文/多字节文本，旧代码直接
+/// `&s[..s.len().min(10)]` 会在字节 10 非 UTF-8 字符边界时 panic；
+/// 这里非 ASCII 前缀直接返回空串，交由 `parse_day_secs` 判为无效日期。
+fn day_prefix(s: &str) -> &str {
+    let end = s.len().min(10);
+    if s.is_char_boundary(end) {
+        &s[..end]
+    } else {
+        ""
+    }
+}
+
 /// 把 `"YYYY-MM-DD"`（或 `"YYYY-MM-DD HH:MM:SS"`）解析成本地零点 epoch 秒。
 pub fn parse_day_secs(s: &str) -> Option<i64> {
-    let d = s.trim();
+    let d = day_prefix(s.trim());
     if d.len() < 10 {
         return None;
     }
-    let date = chrono::NaiveDate::parse_from_str(&d[..10], "%Y-%m-%d").ok()?;
+    let date = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
     let dt = date.and_hms_opt(0, 0, 0)?;
     let local = dt.and_local_timezone(chrono::Local).single()?;
     Some(local.timestamp())
@@ -531,7 +545,8 @@ pub fn parse_day_secs(s: &str) -> Option<i64> {
 fn aux_age_secs(entry: &Value, now: i64, default_age: i64) -> i64 {
     let day = entry.get("day").and_then(Value::as_str).unwrap_or("");
     match parse_day_secs(day) {
-        Some(t) => now - t,
+        // v0.2.510：未来日期/极端 now 下饱和为 0（仍视为窗口内），不溢出 panic。
+        Some(t) => now.saturating_sub(t),
         None => default_age,
     }
 }
@@ -691,8 +706,7 @@ impl SkipAux {
             return true;
         }
         let msg = v.msg.as_str();
-        let last_run = v.last_run.as_str();
-        let last_day = &last_run[..last_run.len().min(10)];
+        let last_day = day_prefix(v.last_run.as_str());
         let last_ts = parse_day_secs(last_day);
         // 7 天内确认站点本身不支持签到的
         if ["签到功能未启用", "Check-in feature is not enabled", "非NewAPI系"]
@@ -700,7 +714,8 @@ impl SkipAux {
             .any(|k| msg.contains(k))
         {
             if let Some(t) = last_ts {
-                let age = now_i - t;
+                // v0.2.510：极端 now（u64::MAX 转 i64 为负）下不溢出 panic。
+                let age = now_i.saturating_sub(t);
                 if (0..D7).contains(&age) {
                     return true;
                 }
@@ -711,7 +726,7 @@ impl SkipAux {
         }
         if v.cred_n >= 3 && msg.contains("登录失败") {
             let age = match parse_day_secs(v.cred_day.as_str()) {
-                Some(t) => now_i - t,
+                Some(t) => now_i.saturating_sub(t),
                 None => 8 * 86400,
             };
             if age < D7 {
@@ -2131,6 +2146,71 @@ pub fn round4(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_prefix_and_parse_day_secs_handle_multibyte_and_short_inputs() {
+        // v0.2.510：非 ASCII / 多字节前缀不得 panic，应判为无效日期。
+        assert_eq!(day_prefix("2026-12-20 09:00:00"), "2026-12-20");
+        assert_eq!(day_prefix("中文日期前缀超过十字节"), "");
+        assert_eq!(day_prefix("2026-12-2中"), "");
+        assert_eq!(day_prefix(""), "");
+        assert_eq!(parse_day_secs("中文日期前缀超过十字节"), None);
+        assert_eq!(parse_day_secs("2026-12-2中"), None);
+        assert_eq!(parse_day_secs("2026-12-20"), parse_day_secs("2026-12-20 12:34:56"));
+        assert!(parse_day_secs("2026-12-20").is_some());
+        assert_eq!(parse_day_secs("bad"), None);
+    }
+
+    #[test]
+    fn should_skip_site_handles_multibyte_and_extreme_now_without_panic() {
+        let mut state = CheckinState::default();
+        state.sites.insert(
+            "multi".into(),
+            SiteState {
+                last_run: Text(Some("中文日期前缀超过十字节".into())),
+                cred_day: Text(Some("中文凭据日".into())),
+                fail_n: 3,
+                ..SiteState::default()
+            },
+        );
+        // 旧实现对非 ASCII 的 last_run / cred_day 做字节切片会 panic。
+        assert!(!should_skip_site(&state, "multi", 0, "2026-12-20"));
+        // 含多字节但超过 10 字节且第 10 字节处落在字符中间（"2026-12-2中" = 10? 中为3字节，切片越界）。
+        state.sites.insert(
+            "multi2".into(),
+            SiteState {
+                last_run: Text(Some("2026-12-2中文".into())),
+                ..SiteState::default()
+            },
+        );
+        assert!(!should_skip_site(&state, "multi2", 0, "2026-12-20"));
+        // 极端未来时刻（u64::MAX 转 i64 = -1）不 panic。
+        state.sites.insert(
+            "hopeless".into(),
+            SiteState {
+                msg: "签到功能未启用".into(),
+                last_run: Text(Some("2026-12-20".into())),
+                ..SiteState::default()
+            },
+        );
+        state.sites.insert(
+            "cred".into(),
+            SiteState {
+                cred_n: 3,
+                msg: "登录失败".into(),
+                cred_day: Text(Some("2026-12-20".into())),
+                ..SiteState::default()
+            },
+        );
+        let _ = should_skip_site(&state, "hopeless", u64::MAX, "2026-12-20");
+        let _ = should_skip_site(&state, "cred", u64::MAX, "2026-12-20");
+        // 扩展判定里 7 天窗口仍按原口径：2026-12-20 后 1 小时 -> 跳过，8 天后 -> 不再跳过。
+        let aux = SkipAux::default();
+        let t0 = parse_day_secs("2026-12-20").expect("valid date");
+        // today 取次日，避开「last_day == today 且消息命中 BAD_SKIP」的当天规则。
+        assert!(aux.should_skip(&state, "hopeless", (t0 + 3600) as u64, "2026-12-21"));
+        assert!(!aux.should_skip(&state, "hopeless", (t0 + 8 * 86400) as u64, "2026-12-28"));
+    }
 
     #[test]
     fn 站点类型归一() {

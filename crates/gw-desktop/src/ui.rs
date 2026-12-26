@@ -3185,7 +3185,9 @@ fn pill_core(ui: &mut Ui, col: &Colors, text: &str, fg: Color32, tip: String) ->
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
                 let dp = ui.painter();
+                // v0.2.510：状态胶囊信标升级三层（外晕 / 细环 / 芯点 + 白高光），深色主题下小号状态点更清晰。
                 dp.circle_filled(dot.center(), 4.6, pt::a(fg, if dark { 0.20 } else { 0.16 }));
+                dp.circle_stroke(dot.center(), 3.3, Stroke::new(1.0, pt::a(fg, if dark { 0.40 } else { 0.30 })));
                 dp.circle_filled(dot.center(), 2.2, fg);
                 dp.circle_filled(Pos2::new(dot.center().x - 0.55, dot.center().y - 0.55), 0.7, pt::a(Color32::WHITE, 0.62));
                 ui.label(RichText::new(text).size(11.2).color(fg));
@@ -3193,6 +3195,16 @@ fn pill_core(ui: &mut Ui, col: &Colors, text: &str, fg: Color32, tip: String) ->
         });
     let r = resp.response.rect;
     pt::top_hl(ui.painter(), r, 9, dark, 0.85);
+    // v0.2.510：胶囊底部补一条渐隐语义受光线（中段略亮、两端隐去），与顶部高光形成玻璃上下受光。
+    if r.width() > 24.0 {
+        let x0 = r.min.x + 7.0;
+        let x1 = r.max.x - 7.0;
+        let xm = (x0 + x1) * 0.5;
+        let ba = if dark { 0.30 } else { 0.22 };
+        let y = r.max.y - 1.6;
+        pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, y), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(fg, 0.0), pt::a(fg, ba));
+        pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, y), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(fg, ba), pt::a(fg, 0.0));
+    }
     resp.response.on_hover_text(tip)
 }
 
@@ -3380,7 +3392,9 @@ fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: 
 /// 主操作按钮（带禁用态 + 悬停反馈）
 fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: &str) -> bool {
     // v0.2.488：扁平主按钮（带禁用态）—— 去掉投影槽位与顶部高光。
+    // v0.2.510：启用态补回 120ms 缓动强调色柔光 + 顶部高光（与 btn_primary / btn_soft 光影语言统一），不再像平贴色块。
     if enabled {
+        let slot = ui.painter().add(egui::Shape::Noop);
         let resp = btn_shell(
             ui,
             egui::vec2(11.0, 5.0),
@@ -3397,6 +3411,17 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
                 )
             },
         );
+        let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+        if hv > 0.01 {
+            let g = egui::Shadow {
+                offset: [0, 1],
+                blur: (8.0 + 2.0 * hv).round() as u8,
+                spread: 0,
+                color: pt::a(col.accent, (if col.dark { 0.34 } else { 0.24 }) * hv),
+            };
+            ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
+        }
+        pt::top_hl(ui.painter(), resp.rect, 8, false, 0.45 + 0.20 * hv);
         return resp.on_hover_text(tip).clicked();
     }
     let resp = btn_shell(
@@ -4236,11 +4261,24 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
         p.rect_stroke(rect.expand(1.5), CornerRadius::same(12), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
         p.rect_stroke(rect.expand(3.0), CornerRadius::same(13), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
     }
-    p.hline(
-        egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
-        rect.max.y - 1.0,
-        Stroke::new(1.0, if focused { pt::a(col.accent, 0.30) } else { pt::a(col.ink, if dark { 0.05 } else { 0.03 }) }),
-    );
+    // v0.2.510：底缘渐隐强调受光线（聚焦 / 悬停淡入比例，中段亮两端隐），搜索框与下拉控件共享同一玻璃底面语言。
+    {
+        let ga = if focused { if dark { 0.46 } else { 0.34 } } else if hov { if dark { 0.26 } else { 0.18 } } else { 0.0 };
+        if ga > 0.0 && rect.width() > 36.0 {
+            let x0 = rect.min.x + 12.0;
+            let x1 = rect.max.x - 12.0;
+            let xm = (x0 + x1) * 0.5;
+            p.rect_filled(Rect::from_min_size(Pos2::new(x0, rect.max.y - 1.0), Vec2::new((x1 - x0).max(1.0), 1.0)), CornerRadius::ZERO, pt::a(col.ink, if dark { 0.05 } else { 0.03 }));
+            pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(x0, rect.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
+            pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
+        } else {
+            p.hline(
+                egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
+                rect.max.y - 1.0,
+                Stroke::new(1.0, pt::a(col.ink, if dark { 0.05 } else { 0.03 })),
+            );
+        }
+    }
     pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, if focused || hov { col.accent } else { col.muted }, 1.35);
     ui.interact(
         Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(18.0)),
@@ -4322,6 +4360,17 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     p.rect_filled(rect, CornerRadius::same(9), bg);
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
     chip_lit(&p, rect, 9, dark);
+    // v0.2.510：聚焦 / 悬停时底缘补一条渐隐强调色受光线（中段亮、两端隐），与搜索框 / 下拉控件底缘语言统一。
+    {
+        let ga = if focused { if dark { 0.50 } else { 0.38 } } else if hov { if dark { 0.30 } else { 0.22 } } else { 0.0 };
+        if ga > 0.0 && rect.width() > 24.0 {
+            let x0 = rect.min.x + 8.0;
+            let x1 = rect.max.x - 8.0;
+            let xm = (x0 + x1) * 0.5;
+            pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(x0, rect.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
+            pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
+        }
+    }
     p.hline(
         egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
         rect.min.y + 1.0,
@@ -4399,6 +4448,15 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.78)), StrokeKind::Inside);
         ui.painter().rect_stroke(fr.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
         ui.painter().rect_stroke(fr.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
+        // v0.2.510：多行文本域聚焦时底缘补渐隐强调受光线，与单行输入框 / 搜索框聚焦语言一致。
+        if fr.width() > 36.0 {
+            let x0 = fr.min.x + 12.0;
+            let x1 = fr.max.x - 12.0;
+            let xm = (x0 + x1) * 0.5;
+            let ga = if dark { 0.46 } else { 0.34 };
+            pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
+            pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
+        }
     }
     resp
 }
@@ -4451,6 +4509,13 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
     pt::top_hl(&p, rect, 9, dark, if open || hov { 1.0 } else { 0.7 });
     chip_lit(&p, rect, 9, dark);
+    // v0.2.510：底部渐隐受光线（中段略亮、两端隐去），下拉控件底缘不再一刀切；选中非默认项略强。
+    {
+        let xm = rect.center().x;
+        let ga = if open || hov { if dark { 0.42 } else { 0.32 } } else if selected > 0 { if dark { 0.26 } else { 0.18 } } else { if dark { 0.12 } else { 0.08 } };
+        pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(rect.min.x + 6.0, rect.max.y - 1.5), Vec2::new((xm - rect.min.x - 6.0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
+        pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.5), Vec2::new((rect.max.x - 6.0 - xm).max(1.0), 1.0)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
+    }
     if open {
         p.hline(egui::Rangef::new(rect.min.x + 9.0, rect.max.x - 9.0), rect.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.32)));
     }
@@ -6688,6 +6753,11 @@ impl NativeApp {
                     lclear = true;
                     lfail = false;
                 }
+                // v0.2.510：筛选生效时在工具条补一枚强调色柔光刻度（不占交互、不新增 Id），深色主题下筛选态一眼可辨。
+                let (mk, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
+                pt::glow(ui.painter(), mk, 2, col.accent, if col.dark { 0.42 } else { 0.28 }, 5);
+                ui.painter().rect_filled(mk, CornerRadius::same(2), pt::a(col.accent, 0.88));
+                ui.painter().rect_filled(Rect::from_min_size(mk.min, Vec2::new(1.0, 7.0)), CornerRadius::same(1), pt::a(Color32::WHITE, if col.dark { 0.34 } else { 0.26 }));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ltot = jint(summary, "total");
@@ -7048,6 +7118,11 @@ impl NativeApp {
                     hclear = true;
                     fail_only = false;
                 }
+                // v0.2.510：与调用日志页同一套「筛选生效」柔光刻度，工具条状态语言统一。
+                let (mk, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
+                pt::glow(ui.painter(), mk, 2, col.accent, if col.dark { 0.42 } else { 0.28 }, 5);
+                ui.painter().rect_filled(mk, CornerRadius::same(2), pt::a(col.accent, 0.88));
+                ui.painter().rect_filled(Rect::from_min_size(mk.min, Vec2::new(1.0, 7.0)), CornerRadius::same(1), pt::a(Color32::WHITE, if col.dark { 0.34 } else { 0.26 }));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n_rows = jarr(&data, "rows").len();

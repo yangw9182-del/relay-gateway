@@ -46,6 +46,25 @@ fn default_fx() -> f64 {
     7.25
 }
 
+/// v0.2.510：把 SQLite 聚合结果里的 NaN / ±Inf 归零，避免 `json!` 序列化成 `null`
+/// 让前端面板整块失效（与 callhist 的 finite_or_zero 同口径）。
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.510：成功率百分比（0–100，保留 1 位小数），分母为 0 返回 0。
+fn ok_pct_of(ok: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        ((ok as f64) * 1000.0 / (total as f64)).round() / 10.0
+    }
+}
+
 impl Default for LedgerConfig {
     fn default() -> Self {
         Self {
@@ -595,7 +614,7 @@ impl LedgerStore {
             return Ok(json!({
                 "enabled": self.is_enabled(),
                 "usd_cny_rate": fx,
-                "overview": { "requests": 0, "ok_rate": 1.0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "cost_cny": 0.0, "avg_ttft_ms": 0 },
+                "overview": { "requests": 0, "ok_rate": 1.0, "ok_pct": 0.0, "ok_count": 0, "fail": 0, "fail_pct": 0.0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "cost_cny": 0.0, "avg_ttft_ms": 0 },
                 "by_model": [],
                 "by_provider": [],
                 "recent": [],
@@ -615,14 +634,24 @@ impl LedgerStore {
                     let ct: i64 = r.get(3)?;
                     let cost: f64 = r.get(4)?;
                     let ttft: f64 = r.get(5)?;
+                    // v0.2.510：旧库/外部注入可能出现 ok > total 或负数，先夹到 [0, total]；
+                    // 新字段 ok_pct / ok_count / fail / fail_pct 与旧 ok_rate 并存（旧字段原样保留）。
+                    let total_u = total.max(0) as u64;
+                    let ok_u = (oks.max(0) as u64).min(total_u);
+                    let fail_u = total_u.saturating_sub(ok_u);
+                    let cost = finite_or_zero(cost);
                     Ok(json!({
                         "requests": total,
                         "ok_rate": if total > 0 { oks as f64 / total as f64 } else { 1.0 },
+                        "ok_pct": ok_pct_of(ok_u, total_u),
+                        "ok_count": ok_u,
+                        "fail": fail_u,
+                        "fail_pct": ok_pct_of(fail_u, total_u),
                         "prompt_tokens": pt,
                         "completion_tokens": ct,
                         "cost_usd": cost,
                         "cost_cny": cost * fx,
-                        "avg_ttft_ms": ttft.round() as i64,
+                        "avg_ttft_ms": finite_or_zero(ttft).round() as i64,
                     }))
                 },
             )
@@ -633,7 +662,8 @@ impl LedgerStore {
             .map_err(|e| e.to_string())?;
         let by_model: Vec<Value> = stmt_m
             .query_map([], |r| {
-                let cost: f64 = r.get(4)?;
+                // v0.2.510：SQLite 聚合异常值（±Inf / NaN）归零，避免输出 null。
+                let cost = finite_or_zero(r.get::<_, f64>(4)?);
                 Ok(json!({
                     "model": r.get::<_, String>(0)?,
                     "requests": r.get::<_, i64>(1)?,
@@ -641,7 +671,7 @@ impl LedgerStore {
                     "completion_tokens": r.get::<_, i64>(3)?,
                     "cost_usd": cost,
                     "cost_cny": cost * fx,
-                    "avg_ms": r.get::<_, f64>(5)?.round() as i64,
+                    "avg_ms": finite_or_zero(r.get::<_, f64>(5)?).round() as i64,
                 }))
             })
             .map_err(|e| e.to_string())?
@@ -653,14 +683,21 @@ impl LedgerStore {
             .map_err(|e| e.to_string())?;
         let by_provider: Vec<Value> = stmt_p
             .query_map([], |r| {
-                let cost: f64 = r.get(3)?;
+                let req = r.get::<_, i64>(1)?;
+                let ok_raw = r.get::<_, i64>(2)?;
+                let req_u = req.max(0) as u64;
+                let ok_u = (ok_raw.max(0) as u64).min(req_u);
+                let cost = finite_or_zero(r.get::<_, f64>(3)?);
                 Ok(json!({
                     "provider": r.get::<_, String>(0)?,
-                    "requests": r.get::<_, i64>(1)?,
-                    "ok_count": r.get::<_, i64>(2)?,
+                    "requests": req,
+                    "ok_count": ok_raw,
+                    // v0.2.510 仅新增：按 provider 的成功率百分比（0–100，1 位小数）与失败数。
+                    "success_pct": ok_pct_of(ok_u, req_u),
+                    "fail": req_u.saturating_sub(ok_u),
                     "cost_usd": cost,
                     "cost_cny": cost * fx,
-                    "avg_ms": r.get::<_, f64>(4)?.round() as i64,
+                    "avg_ms": finite_or_zero(r.get::<_, f64>(4)?).round() as i64,
                 }))
             })
             .map_err(|e| e.to_string())?
@@ -826,6 +863,123 @@ mod tests {
         let small = store.estimate_cost_usd("gpt-4o-mini", 1_000_000, 0, 0);
         assert!(big > 0.0 && small > 0.0, "两者都应有价：{big} / {small}");
         assert!(small < big, "gpt-4o-mini 单价应严格低于 gpt-4o：{small} vs {big}");
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.510：账本 overview 百分比口径 / 非有限聚合归零 ----------
+
+    #[test]
+    fn ledger_overview_adds_ok_pct_and_ok_count_with_legacy_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_510_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        // 未启用时也返回同一套新字段（零值），保证前端不需要做字段存在性判断。
+        let empty = {
+            let store = LedgerStore::open_lazy(&dir);
+            store.query_analytics().expect("analytics without db")
+        };
+        let eov = &empty["overview"];
+        assert_eq!(eov["ok_rate"], 1.0, "旧字段 ok_rate 保持原值");
+        assert_eq!(eov["ok_pct"], 0.0);
+        assert_eq!(eov["ok_count"], 0);
+        assert_eq!(eov["fail"], 0);
+        assert_eq!(eov["fail_pct"], 0.0);
+
+        // 造一个已存在的账本库：3 成功 / 1 失败（25% 失败）。
+        let db_path = dir.join("usage_ledger.db");
+        {
+            let conn = init_db(&db_path).expect("init db");
+            let insert = |ok: i64, provider: &str, model: &str, cost: f64, ttft: i64| {
+                conn.execute(
+                    "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,?1,'a',?2,'chat',10,5,0,?3,100,?4,?5,NULL)",
+                    params![provider, model, ttft, ok, cost],
+                )
+                .unwrap();
+            };
+            insert(1, "p1", "m1", 0.10, 200);
+            insert(1, "p1", "m1", 0.20, 400);
+            insert(0, "p1", "m2", 0.0, 0);
+            insert(1, "p2", "m2", 0.30, 100);
+        }
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, Some(7.0)).unwrap();
+        let v = store.query_analytics().expect("analytics");
+        let ov = &v["overview"];
+        assert_eq!(ov["requests"], 4);
+        // 旧字段：0–1 小数原样保留。
+        assert!((ov["ok_rate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        // 新字段：0–100 百分比 + 计数，1 位小数。
+        assert_eq!(ov["ok_pct"], 75.0);
+        assert_eq!(ov["fail_pct"], 25.0);
+        assert_eq!(ov["ok_count"], 3);
+        assert_eq!(ov["fail"], 1);
+        let prov = v["by_provider"].as_array().unwrap();
+        let p1 = prov.iter().find(|p| p["provider"] == "p1").expect("p1");
+        assert_eq!(p1["requests"], 3);
+        assert_eq!(p1["ok_count"], 2, "旧字段保留");
+        assert_eq!(p1["success_pct"], 66.7, "按 provider 成功率百分比");
+        assert_eq!(p1["fail"], 1);
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_finite_or_zero_and_ok_pct_edge_cases() {
+        assert_eq!(finite_or_zero(f64::NAN), 0.0);
+        assert_eq!(finite_or_zero(f64::INFINITY), 0.0);
+        assert_eq!(finite_or_zero(f64::NEG_INFINITY), 0.0);
+        assert_eq!(finite_or_zero(-1.5), -1.5);
+        assert_eq!(ok_pct_of(0, 0), 0.0);
+        assert_eq!(ok_pct_of(1, 3), 33.3);
+        assert_eq!(ok_pct_of(2, 3), 66.7);
+        assert_eq!(ok_pct_of(3, 3), 100.0);
+        assert_eq!(ok_pct_of(u64::MAX, u64::MAX), 100.0);
+    }
+
+    #[test]
+    fn ledger_analytics_sanitizes_non_finite_sql_values_to_numbers() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_510_nf_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        {
+            let conn = init_db(&dir.join("usage_ledger.db")).expect("init db");
+            // SQLite 允许 REAL 存 Inf / -Inf / NULL；聚合 AVG(ttft_ms) 可能得到非有限值。
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,'p','a','m','chat',1,1,0,9e999,9e999,2,9e999,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, None).unwrap();
+        let v = store.query_analytics().expect("analytics");
+        // 任何数值字段都不得是 null（NaN/Inf 会被 serde_json 序列化成 null）。
+        let ov = &v["overview"];
+        for key in ["cost_usd", "cost_cny", "avg_ttft_ms", "ok_pct", "fail_pct"] {
+            assert!(ov[key].is_number(), "overview.{key} 应为有限数字: {ov}");
+        }
+        // 异常行 ok=2 > requests=1：新字段按 clamp 口径，旧 ok_rate 原样保留。
+        assert_eq!(ov["ok_pct"], 100.0);
+        assert_eq!(ov["ok_count"], 1);
+        assert_eq!(ov["fail"], 0);
+        assert_eq!(ov["fail_pct"], 0.0);
+        for row in v["by_model"].as_array().unwrap() {
+            for key in ["cost_usd", "cost_cny", "avg_ms"] {
+                assert!(row[key].is_number(), "by_model.{key} 应为有限数字: {row}");
+            }
+        }
+        for row in v["by_provider"].as_array().unwrap() {
+            for key in ["cost_usd", "cost_cny", "avg_ms", "success_pct"] {
+                assert!(row[key].is_number(), "by_provider.{key} 应为有限数字: {row}");
+            }
+        }
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

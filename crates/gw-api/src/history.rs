@@ -327,9 +327,7 @@ impl HistStore {
         e.final_fail = e.final_fail.saturating_add(1);
     }
 
-    /// 全模型聚合 SLA 口径（面板总览用）。
-    pub fn overall(&self) -> Value {
-        let g = self.inner.lock();
+    fn aggregate_locked(g: &Inner) -> (RouteMetric, Vec<u32>) {
         let mut m = RouteMetric::default();
         let mut all_lats: Vec<u32> = Vec::new();
         for rm in g.routes.values() {
@@ -354,6 +352,17 @@ impl HistStore {
             all_lats.extend(rm.ok_lats.iter().copied());
         }
         all_lats.sort_unstable();
+        (m, all_lats)
+    }
+
+    /// 全模型聚合 SLA 口径（面板总览用）。
+    pub fn overall(&self) -> Value {
+        let g = self.inner.lock();
+        let (m, all_lats) = Self::aggregate_locked(&g);
+        Self::overall_from_metric(&m, &all_lats)
+    }
+
+    fn overall_from_metric(m: &RouteMetric, all_lats: &[u32]) -> Value {
         let attempts = m.primary_attempts.saturating_add(m.other_attempts);
         let ok = m.primary_ok.saturating_add(m.other_ok);
         let ttft_avg = if m.ttft_n > 0 { m.ttft_sum_ms / m.ttft_n } else { 0 };
@@ -422,6 +431,112 @@ impl HistStore {
     pub fn route_detail(&self, model: &str) -> Option<RouteMetric> {
         let g = self.inner.lock();
         g.routes.get(model).cloned()
+    }
+
+    /// v0.2.510：返回全模型聚合 SLA + 逐模型 SLA（按 attempts 降序、模型名升序固定排序）。
+    /// 逐模型明细与 `/api/stats.sla` 同口径（尝试级成功率/失败率、TTFT 只算流式成功、
+    /// p50/p90/p95/p99 近邻秩），供前端按模型下钻；旧 `sla` 字段保持不变。
+    /// 调用方：`/api/stats` 的 `sla` + 新增 `sla_by_model`。
+    pub fn route_stats(&self) -> (Value, Vec<Value>) {
+        let g = self.inner.lock();
+        let (m, all_lats) = Self::aggregate_locked(&g);
+        let overall = Self::overall_from_metric(&m, &all_lats);
+        let mut by_model: Vec<Value> = g
+            .routes
+            .iter()
+            .map(|(model, rm)| {
+                let mut row = Self::route_metric_json(rm);
+                if let Some(o) = row.as_object_mut() {
+                    o.insert("model".into(), json!(model));
+                }
+                row
+            })
+            .collect();
+        by_model.sort_by(|a, b| {
+            b["attempts"]
+                .as_u64()
+                .cmp(&a["attempts"].as_u64())
+                .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+        });
+        (overall, by_model)
+    }
+
+    /// 单模型 SLA 指标（不含 `model` 键；`/api/stats.routes[]`、`/api/stats.sla.by_model[]` 共用）。
+    pub fn route_metric_json(rm: &RouteMetric) -> Value {
+        let attempts = rm.primary_attempts.saturating_add(rm.other_attempts);
+        let ok = rm.primary_ok.saturating_add(rm.other_ok);
+        let fail_attempts = attempts.saturating_sub(ok);
+        let avg_ms = if attempts > 0 {
+            rm.ok_lat_sum_ms / attempts
+        } else {
+            0
+        };
+        let ttft_avg = if rm.ttft_n > 0 { rm.ttft_sum_ms / rm.ttft_n } else { 0 };
+        let p_ttft = if rm.primary_ttft_n > 0 {
+            rm.primary_ttft_sum_ms / rm.primary_ttft_n
+        } else {
+            0
+        };
+        let o_ttft = if rm.other_ttft_n > 0 {
+            rm.other_ttft_sum_ms / rm.other_ttft_n
+        } else {
+            0
+        };
+        let ok_avg = if rm.ok_lat_n > 0 { rm.ok_lat_sum_ms / rm.ok_lat_n } else { 0 };
+        let gen_tps = if rm.gen_ms_sum > 0 && rm.comp_tokens > 0 {
+            ((rm.comp_tokens as f64) * 1000.0 / (rm.gen_ms_sum as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let e2e_tps = if rm.ok_lat_sum_ms > 0 && rm.comp_tokens > 0 {
+            ((rm.comp_tokens as f64) * 1000.0 / (rm.ok_lat_sum_ms as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let mut lats: Vec<u32> = rm.ok_lats.iter().copied().collect();
+        lats.sort_unstable();
+        let fail_req = rm.rec_ok.saturating_add(rm.final_fail);
+        json!({
+            "attempts": attempts,
+            "ok": ok,
+            "success_pct": RouteMetric::pct(ok, attempts),
+            "fail": fail_attempts,
+            "fail_pct": RouteMetric::pct(fail_attempts, attempts),
+            "avg_ms": avg_ms,
+            "primary_attempts": rm.primary_attempts,
+            "primary_ok": rm.primary_ok,
+            "other_attempts": rm.other_attempts,
+            "other_ok": rm.other_ok,
+            "primary_success_pct": RouteMetric::pct(rm.primary_ok, rm.primary_attempts),
+            "other_success_pct": RouteMetric::pct(rm.other_ok, rm.other_attempts),
+            "primary_share_pct": RouteMetric::pct(rm.primary_ok, ok),
+            "other_share_pct": RouteMetric::pct(rm.other_ok, ok),
+            "primary_token_share_pct": RouteMetric::pct(
+                rm.primary_tokens,
+                rm.primary_tokens.saturating_add(rm.other_tokens),
+            ),
+            "ttft_avg_ms": ttft_avg,
+            "ttft_n": rm.ttft_n,
+            "primary_ttft_avg_ms": p_ttft,
+            "other_ttft_avg_ms": o_ttft,
+            "ok_avg_ms": ok_avg,
+            "ok_n": rm.ok_lat_n,
+            "t2s_p50_ms": RouteMetric::percentile_sorted(&lats, 50.0),
+            "t2s_p90_ms": RouteMetric::percentile_sorted(&lats, 90.0),
+            "t2s_p95_ms": RouteMetric::percentile_sorted(&lats, 95.0),
+            "t2s_p99_ms": RouteMetric::percentile_sorted(&lats, 99.0),
+            "recovered": rm.rec_ok,
+            "final_fail": rm.final_fail,
+            "recovery_rate_pct": RouteMetric::pct(rm.rec_ok, fail_req),
+            "gen_tps": gen_tps,
+            "e2e_tps": e2e_tps,
+            "completion_tokens": rm.comp_tokens,
+        })
+    }
+
+    /// v0.2.510：返回全模型聚合 SLA（与旧 `overall()` 逐字段一致）。
+    pub fn overall_with_models(&self) -> (Value, Vec<Value>) {
+        self.route_stats()
     }
 
     pub fn matrix(&self, win_secs: u64) -> Vec<MatrixRow> {
@@ -806,5 +921,66 @@ mod tests {
         assert_eq!(down.bucket_count, down.series.len());
         assert!(down.bucket_count <= 2);
         assert_eq!(down.span_secs, 7200);
+    }
+
+    // ---------- v0.2.510：逐模型 SLA（sla_by_model） ----------
+
+    #[test]
+    fn route_stats_overall_matches_legacy_and_by_model_is_deterministic() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_510__.json"));
+        let sample = |primary: bool, ok: bool, total_ms: u64, ttft_ms: u64, ct: u64, attempt: u8| RouteSample {
+            primary,
+            ok,
+            ms: if ttft_ms > 0 { ttft_ms } else { total_ms },
+            stream: ttft_ms > 0,
+            ttft_ms,
+            total_ms,
+            gen_ms: total_ms.saturating_sub(ttft_ms),
+            attempt,
+            completion_tokens: ct,
+        };
+        // b_model 2 次尝试；a_model 2 次尝试同票，排序必须按模型名升序固定。
+        h.record_route("b_model", &sample(true, true, 1000, 100, 10, 1));
+        h.record_route("b_model", &sample(true, false, 0, 0, 0, 1));
+        h.record_route("a_model", &sample(false, true, 2000, 0, 20, 1));
+        h.record_route("a_model", &sample(false, true, 4000, 0, 30, 1));
+        // 空模型不写入。
+        h.record_route("", &sample(true, true, 1, 0, 0, 1));
+
+        let legacy = h.overall();
+        let (overall, by_model) = h.route_stats();
+        assert_eq!(overall, legacy, "新总览必须与旧 overall() 逐字段一致");
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0]["model"], "a_model", "同 attempts 时按模型名升序");
+        assert_eq!(by_model[1]["model"], "b_model");
+        let a = &by_model[0];
+        assert_eq!(a["attempts"], 2);
+        assert_eq!(a["ok"], 2);
+        assert_eq!(a["success_pct"], 100.0);
+        assert_eq!(a["fail"], 0);
+        assert_eq!(a["fail_pct"], 0.0);
+        assert_eq!(a["primary_attempts"], 0);
+        assert_eq!(a["other_attempts"], 2);
+        assert_eq!(a["ok_avg_ms"], 3000);
+        // 成功耗时样本 [2000, 4000]：近邻秩 p50 = 2000，p95 = 4000。
+        assert_eq!(a["t2s_p50_ms"], 2000);
+        assert_eq!(a["t2s_p95_ms"], 4000);
+        let b = &by_model[1];
+        assert_eq!(b["attempts"], 2);
+        assert_eq!(b["ok"], 1);
+        assert_eq!(b["success_pct"], 50.0);
+        assert_eq!(b["fail"], 1);
+        assert_eq!(b["fail_pct"], 50.0);
+        assert_eq!(b["primary_success_pct"], 50.0);
+        assert_eq!(b["ok_avg_ms"], 1000);
+
+        // 空样本：总览与旧口径一致，by_model 为空数组。
+        let empty = HistStore::open(std::path::Path::new("__gw_hist_test_absent_510e__.json"));
+        let legacy_e = empty.overall();
+        let (ov_e, bm_e) = empty.route_stats();
+        assert_eq!(ov_e, legacy_e);
+        assert!(bm_e.is_empty());
+        assert_eq!(ov_e["success_pct"], 0.0);
+        assert_eq!(ov_e["t2s_p99_ms"], 0);
     }
 }

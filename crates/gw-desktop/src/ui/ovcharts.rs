@@ -319,6 +319,9 @@ pub(super) struct SeriesSummary {
     pub avg: f64,
     pub active_buckets: usize,
     pub empty_buckets: usize,
+    /// v0.2.510：/api/series summary 新增加性字段 —— 有成功 / 有失败的分钟桶数（旧后端缺失时按桶序列本地推算）。
+    pub ok_buckets: usize,
+    pub fail_buckets: usize,
     /// 峰值桶在传入序列中的下标（按时间戳匹配；找不到时回退 total 最大且并列取最早；再不行回退 peak_ts 匹配失败返回 None）。
     pub peak_idx: Option<usize>,
 }
@@ -332,10 +335,18 @@ impl SeriesSummary {
         let mut peak_ts = 0i64;
         let mut max_fail = 0.0f64;
         let mut active: Vec<f64> = Vec::new();
+        let mut ok_bn = 0usize;
+        let mut fail_bn = 0usize;
         for i in 0..n {
             let o = ok[i].max(0.0);
             let f = fail[i].max(0.0);
             let t = o + f;
+            if o > 0.0 {
+                ok_bn += 1;
+            }
+            if f > 0.0 {
+                fail_bn += 1;
+            }
             sum_ok += o;
             sum_fail += f;
             max_fail = max_fail.max(f);
@@ -381,6 +392,8 @@ impl SeriesSummary {
             avg: if n > 0 { ((total / n as f64) * 100.0).round() / 100.0 } else { 0.0 },
             active_buckets: active_n,
             empty_buckets: empty_n,
+            ok_buckets: ok_bn,
+            fail_buckets: fail_bn,
             peak_idx: None,
         };
         let s = root.get("summary").cloned().unwrap_or(Value::Null);
@@ -415,6 +428,17 @@ impl SeriesSummary {
                 .and_then(|x| x.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(out.empty_buckets);
+            // v0.2.510：ok_buckets / fail_buckets 为后端加性字段，缺失时保留本地推算值。
+            out.ok_buckets = s
+                .get("ok_buckets")
+                .and_then(|x| x.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(out.ok_buckets);
+            out.fail_buckets = s
+                .get("fail_buckets")
+                .and_then(|x| x.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(out.fail_buckets);
         }
         // 峰值桶定位：优先按后端 peak_ts（秒）精确匹配桶时间戳；旧后端 / 时间戳缺失时按 total 最大且并列取最早。
         if out.peak > 0.0 {
@@ -1558,7 +1582,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         if !center_sub.is_empty() {
             let f_sub = pt::ui_font((radius * 0.25).clamp(8.2, 10.2));
             let st = super::ov::fit_text(p, center_sub, inner_w, &f_sub);
-            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(col.muted, main_a));
+            // v0.2.510：副文在深色主题下用 tip_sub_c（按亮度向 ink 靠拢），极暗底上 8–10pt 小字更清晰；浅色仍为 muted。
+            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(tip_sub_c(col), main_a));
         }
     }
     // 悬停段读数：alpha = hov_vis（权重最大段自身缓动），自下方微移淡入
@@ -1586,7 +1611,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             let sub = format!("占比 {pct:.1}%");
             let f_sub = pt::ui_font((radius * 0.24).clamp(8.2, 10.2));
             let st = super::ov::fit_text(p, &sub, inner_w, &f_sub);
-            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(col.muted, hov_a));
+            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(tip_sub_c(col), hov_a));
         }
     }
 }
@@ -2139,7 +2164,7 @@ fn line_chart2_impl(
             let br = glass_tip(p, br, col, col.accent, 7);
             if empty_bucket {
                 // 空桶：单行弱化提示，居中显示「无请求」。
-                p.text(br.center(), Align2::CENTER_CENTER, "无请求", pt::ui_font(10.0), col.muted);
+                p.text(br.center(), Align2::CENTER_CENTER, "无请求", pt::ui_font(10.0), tip_sub_c(col));
             } else {
                 // 色点 + 双读数（超窄时文本截断）
                 let s1 = super::ov::fit_text(p, &t1, text_w, &f);

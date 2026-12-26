@@ -426,7 +426,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let vw = pt::tw(p, &r.text, &fnum);
                 let name_max = (body.width() - 46.0 - vw - 22.0).max(20.0);
                 let nm = fit_text(p, &r.label, name_max, &f);
-                p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), col.ink);
+                // v0.2.510：明细行悬停时名称随 hv 向该行语义色轻靠（与环形图例 / 数值提亮同一节奏），静止行保持墨色。
+                p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), pt::mix(col.ink, r.color, (if dark { 0.22 } else { 0.16 }) * hv));
                 // 名称与数值之间的迷你占比条（悬停时更明显）。
                 let bar_x0 = body.min.x + 50.0 + pt::tw(p, &nm, &f) + 10.0;
                 let bar_x1 = body.max.x - 14.0 - vw - 10.0;
@@ -438,6 +439,11 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     if frac > 0.0 {
                         let fr = Rect::from_min_size(br.min, Vec2::new((bw * frac).max(2.0), 2.6));
                         pt::grad_rect_h(p, fr, pt::mix(r.color, col.surface, if dark { 0.35 } else { 0.22 }), pt::mix(r.color, Color32::WHITE, if dark { 0.20 } else { 0.04 }));
+                        // v0.2.510：占比条端头补一枚高光光点（悬停略亮），与环形图例迷你占比条收口语言一致。
+                        if fr.width() > 7.0 {
+                            let cap_a = if dark { 0.46 + 0.22 * hv } else { 0.66 + 0.14 * hv };
+                            p.circle_filled(Pos2::new(fr.max.x - 1.2, fr.center().y), 1.5, pt::a(Color32::WHITE, cap_a));
+                        }
                     }
                 }
                 // 数值：右对齐加粗数字，悬停提亮为强调色；最大值行数值左侧补一枚语义色「峰」标记。
@@ -450,6 +456,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     let pw_v = pt::tw(p, vt, &fnum);
                     let pr = Rect::from_min_size(Pos2::new(body.max.x - 10.0 - pw_v - 20.0, yy - 6.0), Vec2::new(16.0, 12.0));
                     if pr.min.x > body.min.x + 48.0 {
+                        // v0.2.510：峰值徽章补一层极淡语义柔光（悬停略强），小徽章从平贴色块变为玻璃微章。
+                        pt::glow(p, pr, 4, r.color, (if dark { 0.22 } else { 0.12 }) * (1.0 + 0.35 * hv), 5);
                         pt::boxed(p, pr, 4, pt::a(r.color, if dark { 0.20 } else { 0.12 }), Stroke::new(1.0, pt::a(r.color, if dark { 0.44 } else { 0.32 })));
                         p.hline(egui::Rangef::new(pr.min.x + 2.5, pr.max.x - 2.5), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })));
                         p.text(pr.center(), Align2::CENTER_CENTER, "峰", pt::bold_font(8.6), tone_ink(col, tone_of(r.color)));

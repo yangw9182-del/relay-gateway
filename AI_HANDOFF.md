@@ -66292,6 +66292,41 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen159.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.509）：顶栏与侧栏正常；侧栏徽章「监控与流水 13 / 签到中心 1,799 / 代理出口池 3,872」，底部遥测卡「Rust 引擎在线 v0.2.509 / 127.0.0.1:8790 / 连续运行 4 分 32 秒」；控制总览主视觉卡与 5 张 KPI 瓦片（1.1万 / 1.3万 / 3,230 / 3,872 / 1,799）及今日签到悬停提示「普通约 30010 亿 tok · 今日 +30010 亿」正常；请求吞吐趋势卡（折线视图）：顶部读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (12:24) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 最大失败 2」，Y 轴 0–3 刻度 + 虚线网格，时间轴 11:58–12:27，绿 / 玫瑰双折线三遍描边 + 渐变面积 + 峰值「峰值 3」标注与发光端点，底部脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 12:27」；健康度与出口分布卡：环形图中心完整显示「69.2%」+「成功率」，外圈刻度环与发光端帽正常，图例三层发光圆点（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 2 站」，右上琥珀色 pct_pill「成功 69.2%」，下方活跃代理地区 Top 5 五行全部完整可见：GB 1,405 / US 480 / 未知 421 / ID 245 / NL 120（无裁切）；整体观感与上一版一致，无回归。
 - 本版内容（§4.612.2）：前端 A（`ui/ovcharts.rs`、`ui/ovmods.rs`）：`vbar` 极暗主题下空槽斑马纹 / 纵向渐隐底纹按 `dark_boost` 档位提亮（alpha 上限 0.05 / 0.07，浅色不变）；新增 `lab_c` 让极暗主题顶部读数与 X 轴标签向 `col.ink` 靠拢最多 14%（浅色保持 `col.muted`）；预计算 `bar_rects`，峰值读数胶囊宽度按绘图区夹紧并 `fit_text`，与相邻高柱相交时上移最多 4 档且不越出顶部；`hbar` 百分比行 25/50/75 轨道副刻度深色提亮（0.16 → 上限 0.22，浅色 0.11），0 值虚线槽深色 0.30 → 上限 0.40；`ref_tag` 极暗主题 P95 / 峰值标签底衬 alpha 0.86 → 上限 0.95（浅色 0.90）；traffic 环形视图底部脚注宽度 <230px 时改紧凑「成 x% · 败 y%」+ 右侧「共 N 次」，总请求读数在 ≥170px 时保留。前端 B（`ui.rs`、`ui/ovmods/extra.rs`）：设置页「服务健康与 SLA」两块仪表瓦片在窄窗口下自动纵向堆叠（`stack_tiles = both_tiles && available_width < 498.0`，8px 间距，宽窗口并排；`tile_w` 扣除 22px 实际边距）；生态页「按来源统计」行悬停名称向强调色 0.22 缓动、meta 向 ink 缓动（深 0.34 / 浅 0.22）、条末端光晕 120ms；设置页「路由失败明细」行细分隔线随悬停淡出、名称连续混色（消除 hv>0.5 跳变）、悬停时 4 个数值列向 ink 提亮 0.24；extra.rs `link` 连续混色修正悬停跳变、mode_chart 环形图例深色「占比/合计」表头提亮与基线 0.70→0.80、图例行悬停名称向语义色 0.20 靠拢、明细底部汇总深色文字提亮、`calls`「只看失败」复选框描边 120ms 缓动、`checkin` 当日计数全部完成且无失败时转成功色强调、深色常规计数提亮 0.24。后端 C（`gw-runtime/src/state.rs`、`picker.rs`；`gw-api/src/admin.rs`、`keys.rs`，未触碰 `sub_relay.rs` / `ecosystem.rs`）：state `in_rate_quiet` 排除未来时间戳、`apply_penalty` 惩罚到期时间饱和乘加防溢出；picker `note_fail` 的 `acc_fails` 饱和加、`take()` 的 `picks` 改饱和自增（`saturating_inc_u64`）；keys 新增 `gen_subkey_id`（纳秒时间 + 进程内序号 + DefaultHasher → `k_` + 16 hex）修复同秒创建子密钥 ID 碰撞，`expires_at` / `used_today` / `total_reqs` 全改饱和；admin `/api/series` summary 加性新增 `ok_buckets` / `fail_buckets`（每桶 ok>0 / fail>0 的分钟桶计数），旧字段不变；新增 3+3 个单测（`in_rate_quiet_excludes_future_timestamp_and_respects_window`、`apply_penalty_near_u64_max_clock_saturates_without_panic`、`take_saturates_picks_and_note_fail_saturates`、`subkey_ids_are_unique_within_same_second`、`subkey_quota_counts_saturate_and_huge_ttl_does_not_overflow`、`series_json_ok_and_fail_bucket_counts_are_additive` 等）。验证：`cargo check -p gw-desktop --offline` exit 0，gw-desktop 106 warnings（持平）/ gw-api 1；`cargo test -p gw-api -p gw-runtime --offline` exit 0，gw-api **147 passed** / gw-runtime **281 passed**；verify_0331 全通过无 FAIL（CPU 可见 0.2 / 最小化 0.0 / 恢复 1.1，HWND 37225290）；chk_391 health 0.2.509 ok_today 1798 / failing 2 / ran_today 3372 / degraded 0，日志 400 行 0 异常；安装后 exe 25719808 B 12:20:52 sha256 前缀 CF06C7CA6F3F2A87。
 
+## 4.613 v0.2.510：图表第八轮（成功桶 / 失败桶读数 ＋ 深色副文对比）＋ 子页面玻璃第八轮 ＋ 后端加性健壮性修复
+
+### 4.613.1 背景
+
+- 第 14 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`）；
+  - 主会话：审查合并、编译检查、后端测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.613.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**
+  - `ovcharts.rs`：`SeriesSummary` 新增 `ok_buckets: usize` 与 `fail_buckets: usize`（serde default；解析时优先取后端 summary 字段，缺失时回退统计本地 `ok[i] > 0` / `fail[i] > 0` 桶数，既有字段与签名不变）；`donut` 中心副文（非悬停副标题与悬停「占比 x%」）改用 `tip_sub_c(col)`，深色主题向 `ink` 靠拢提升对比、浅色 porcelain 不变；`line_chart2_impl` 空桶「无请求」提示同步改用 `tip_sub_c(col)`。
+  - `ovmods.rs`：traffic 的 `column` / `bar` / `line` 顶部 `stat_strip` 增加「成功桶（`ok_buckets`，绿）」与「失败桶（`fail_buckets`，有失败为玫瑰色否则 muted）」两项，窄宽沿用自动省略 + 「…」；环形视图底部脚注（极窄 `成 x% · 败 y%`）保持原样；复核未改：`vbar` 位置夹紧 / 悬停气泡 / `fit_text`、`hbar` 均值为参考的第二行与 0–100 轨道刻度、`donut` 端帽与最小字号 8.5 / `inner_w`。
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**
+  - `ui.rs`：`dropdown()`（约 4511–4517 行）底部补中段亮、两端隐的强调受光线（打开 / 悬停最亮、筛选生效次亮、常态较暗），`logs_protocol_dd` / `hist_protocol_dd` 等筛选下拉深色窄宽边界更清晰；`pill_core`（约 3186–3205 行）状态圆点升级三层信标（外晕 / 细环 / 芯点 + 白高光）并加底缘语义受光线；`btn_primary_enabled`（约 3395–3438 行）启用态补 120ms 缓动柔光投影与顶部高光（复用响应 Id 子盐 `bhv`，无新 Id）；`search_box` / `text_input` / `text_area` 聚焦或悬停时底缘改为渐隐强调受光线；`view_logs` / `view_callhist` 筛选工具条（约 6756 / 7121 行）在「清空筛选」后追加 3×14 强调光刻度提示。
+  - `ui/ovmods/extra.rs`：`mode_chart` 明细分支（约 429–460 行）行名悬停随 `hv` 缓动向语义色偏移（深 22% / 浅 16%）、迷你占比条端头补高光圆点、「峰」徽章加随悬停增强的语义柔光；均复用既有 `hv`，未新增 Id 与常驻重绘。
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**
+  - `gw-api/src/ledger.rs`：新增 `finite_or_zero`（SQLite 聚合法产生的 NaN/±Inf 归零，避免 JSON 输出 `null`）与 `ok_pct_of`（0–100 保留 1 位小数，分母 0 返回 0）；`/api/usage/ledger` 的 `overview` 新增 `ok_pct`、`ok_count`、`fail`、`fail_pct`（无 DB 空数据分支同样返回），旧 `ok_rate`（0–1 小数）保留；`by_model` / `by_provider` 聚合值做有限数保护，`by_provider` 新增 `success_pct`、`fail`，`ok > requests` 时新字段按 clamp 规则处理；新增测试 `ledger_overview_adds_ok_pct_and_ok_count_with_legacy_fields`、`ledger_finite_or_zero_and_ok_pct_edge_cases`、`ledger_analytics_sanitizes_non_finite_sql_values_to_numbers`。
+  - `gw-api/src/history.rs`：抽出 `aggregate_locked` / `overall_from_metric`，旧 `overall()` 与新增 `route_stats() -> (总览 SLA, 逐模型 SLA[])` 共用同一套聚合规则；`by_model` 与 `/api/stats.routes[]` 共用 `route_metric_json` 字段规则，按 attempts 降序、模型名升序固定排序；`overall_with_models()` 复用该结果，旧 `overall()` 字段逐项不变；新增测试 `route_stats_overall_matches_legacy_and_by_model_is_deterministic`。
+  - `gw-api/src/admin.rs`：`stats_body` 改为一次调用 `ctx.hist.route_stats()`，旧 `sla` 字段不变，新增 `sla_by_model`（lite 与非 lite 均包含，无样本为空数组）。
+  - `gw-runtime/src/checkin.rs`：新增 `day_prefix`，修复 `should_skip_site` / `parse_day_secs` 对多字节 `last_run` / 日期前缀按字节切片导致 panic 的问题（非 ASCII 按无效日期处理）；`should_skip` 的 `now_i - t` 与 `aux_age_secs` 改 `saturating_sub` 防极端时间溢出；新增测试 `day_prefix_and_parse_day_secs_handle_multibyte_and_short_inputs`、`should_skip_site_handles_multibyte_and_extreme_now_without_panic`。
+- 未改动任何视图集合 / 关键 `Id` / tooltip 文案 / 布局逻辑 / 19 套主题；未在本地执行 release 构建。
+
+### 4.613.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 106 条既有警告，`gw-api` 1 条既有 `ScopedGate` 警告。
+- `cargo test -p gw-api -p gw-runtime --offline`：通过（exit 0）；`gw-api` **151 passed** / 0 failed（基线 147，新增 4 个），`gw-runtime` **283 passed** / 0 failed（基线 281，新增 2 个）；其余 0 test 目标通过。
+
+### 4.613.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

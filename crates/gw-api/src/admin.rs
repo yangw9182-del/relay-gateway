@@ -1072,6 +1072,9 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         (rows, acc.into_json())
     };
 
+    // v0.2.510：一次加锁算出总览 SLA 与逐模型 SLA（仅新增 `sla_by_model`，
+    // 旧 `sla` 字段逐字段不变）。总览口径与旧 `ctx.hist.overall()` 完全一致。
+    let (sla, sla_by_model) = ctx.hist.route_stats();
     let mut body = json!({
         "ts": now,
         "boot_ts": ctx.state.boot_ts,
@@ -1122,7 +1125,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             "ran_today": ck_sum.ran_today,
         },
         "routes": routes,
-        "sla": ctx.hist.overall(),
+        "sla": sla,
+        "sla_by_model": sla_by_model,
         "calls": calls,
         "summary": call_summary,
         "selftest": ctx.last_selftest.lock().clone(),
