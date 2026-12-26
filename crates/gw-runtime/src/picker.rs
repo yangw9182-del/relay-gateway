@@ -493,8 +493,8 @@ pub fn pick(
                 .unwrap_or(0);
             let rate_quiet = st_ref.map(|s| s.in_rate_quiet(now)).unwrap_or(false);
 
-            let weight = g.cfg.weight.unwrap_or(1.0).clamp(0.05, 5.0);
-            let speed = g.cfg.speed.unwrap_or(1.0).clamp(0.05, 5.0);
+            let weight = bounded_factor(g.cfg.weight.unwrap_or(1.0), 1.0);
+            let speed = bounded_factor(g.cfg.speed.unwrap_or(1.0), 1.0);
             let cap = weight * speed;
             // 账号级拥塞 × 组级拥塞。
             // 只按账号算会出现"账号看着空闲、站点其实已经被打满"的情况：
@@ -727,6 +727,13 @@ pub fn pick(
     });
     let chosen = &cands[idxs[0]];
     Ok(Some(take(chosen, state, ctx)))
+}
+
+/// v0.2.521: clamp a config weight/speed into `[0.05, 5.0]`, falling back to
+/// the default when NaN / Inf would otherwise poison the picker score.
+fn bounded_factor(v: f64, default: f64) -> f64 {
+    let v = if v.is_finite() { v } else { default };
+    v.clamp(0.05, 5.0)
 }
 
 fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
@@ -1081,8 +1088,8 @@ pub fn explain(
             let health = st_ref.map(|s| s.health_factor()).unwrap_or(0.75);
             let spd = st_ref.map(|s| s.speed_factor()).unwrap_or(1.0);
 
-            let weight = g.cfg.weight.unwrap_or(1.0).clamp(0.05, 5.0);
-            let speed = g.cfg.speed.unwrap_or(1.0).clamp(0.05, 5.0);
+            let weight = bounded_factor(g.cfg.weight.unwrap_or(1.0), 1.0);
+            let speed = bounded_factor(g.cfg.speed.unwrap_or(1.0), 1.0);
             let cap = weight * speed;
             // 账号级拥塞 × 组级拥塞。
             // 只按账号算会出现"账号看着空闲、站点其实已经被打满"的情况：
@@ -1680,5 +1687,17 @@ mod tests {
         let all = explain(&snap, &state, &mut ctx, usize::MAX);
         assert_eq!(all.len(), 3, "sen a1/a2 + zz_slow b1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_weight_and_speed_are_finite_and_bounded() {
+        // v0.2.521: NaN / Inf / out-of-range group weight and speed never poison
+        // the score; they fall back to 1.0 and clamp into [0.05, 5.0].
+        assert_eq!(bounded_factor(f64::NAN, 1.0), 1.0);
+        assert_eq!(bounded_factor(f64::INFINITY, 1.0), 1.0);
+        assert_eq!(bounded_factor(f64::NEG_INFINITY, 1.0), 1.0);
+        assert_eq!(bounded_factor(100.0, 1.0), 5.0);
+        assert_eq!(bounded_factor(-3.0, 1.0), 0.05);
+        assert_eq!(bounded_factor(0.6, 1.0), 0.6);
     }
 }

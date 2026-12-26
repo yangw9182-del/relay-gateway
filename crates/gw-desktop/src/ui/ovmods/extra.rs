@@ -110,6 +110,8 @@ pub(super) fn head(
                 );
             }
             let fg = if active { col.accent } else { pt::mix(col.muted, col.ink, hv) };
+            // v0.2.521：按住时字色同样向 ink 轻压一档（随 mprs 80ms 缓动），与底/描边按压语言一致。
+            let fg = if active { col.accent } else if mprs > 0.004 { pt::mix(fg, col.ink, 0.18 * mprs) } else { fg };
             let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
             p.text(ir.center(), Align2::CENTER_CENTER, label, ff, fg);
             if resp.clicked() {

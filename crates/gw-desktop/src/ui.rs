@@ -2372,8 +2372,28 @@ impl NativeApp {
         let dark = col.dark;
         // 语义判定：失败/错误类关键词 → 危险；取消/未开启/提示类 → 警告；其余 → 成功
         let low = msg.as_str();
-        let is_fail = low.contains("失败") || low.contains("错误") || low.contains("无效") || low.contains("请填写") || low.contains("异常");
-        let is_warn = !is_fail && (low.contains("取消") || low.contains("未") || low.contains("请先") || low.contains("不存在"));
+        // v0.2.521：点按批量登录 / 导入等失败文案可能只带「未能 / 不能 / 无法 / 拒绝 / 超时 / 不可用 / 格式 / 缺失」，
+        // 旧版漏判会落成绿色成功 Toast；补齐失败与警告关键词（仍以既有词为优先，避免误伤正常成功文案）。
+        let is_fail = low.contains("失败")
+            || low.contains("错误")
+            || low.contains("无效")
+            || low.contains("请填写")
+            || low.contains("异常")
+            || low.contains("未能")
+            || low.contains("不能")
+            || low.contains("无法")
+            || low.contains("拒绝")
+            || low.contains("超时")
+            || low.contains("不可用")
+            || low.contains("格式")
+            || low.contains("缺失");
+        let is_warn = !is_fail
+            && (low.contains("取消")
+                || low.contains("未")
+                || low.contains("请先")
+                || low.contains("不存在")
+                || low.contains("稍后")
+                || low.contains("等待"));
         let (tint, glyph) = if is_fail {
             (Tone::Rose.c500(), 2u8)
         } else if is_warn {
@@ -3894,6 +3914,10 @@ fn fit_right(p: &egui::Painter, s: &str, font: &FontId, maxw: f32) -> String {
     if pt::tw(p, s, font) <= maxw {
         return s.to_string();
     }
+    // v0.2.521：窄宽保护 —— 可用宽度连一个「…」都放不下时不再硬塞省略号，直接返回空串避免右对齐文本越出列界。
+    if maxw <= pt::tw(p, "…", font) {
+        return String::new();
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut n = chars.len();
     while n > 2 {
@@ -3910,6 +3934,10 @@ fn fit_right(p: &egui::Painter, s: &str, font: &FontId, maxw: f32) -> String {
 fn fit_text_right(p: &egui::Painter, s: &str, maxw: f32, font: &FontId) -> String {
     if pt::tw(p, s, font) <= maxw {
         return s.to_string();
+    }
+    // v0.2.521：与 fit_right 同口径的窄宽保护，避免极小宽度下返回比列宽更宽的省略号。
+    if maxw <= pt::tw(p, "…", font) {
+        return String::new();
     }
     let chars: Vec<char> = s.chars().collect();
     let mut n = chars.len();

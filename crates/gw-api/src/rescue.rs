@@ -747,6 +747,15 @@ async fn stage1(ctx: &Ctx, dir: &Path, names: &[String], log: &mut Vec<String>) 
 }
 
 /// 阶段 R：凭据死站自动重新注册。
+/// v0.2.521: deterministic balance ordering for rescue-register candidates.
+/// Orders by balance descending, then accounts descending, then site name ascending.
+fn rescue_balance_order(
+    a: &(String, f64, usize),
+    b: &(String, f64, usize),
+) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0))
+}
+
 async fn stage_register(
     ctx: &Ctx,
     dir: &Path,
@@ -767,12 +776,9 @@ async fn stage_register(
         return Vec::new();
     }
     // 预算有限：优先历史余额高、账号多的失败站，别把名额浪费在低价值站。
-    cand.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.2.cmp(&a.2))
-            .then(a.0.cmp(&b.0))
-    });
+    // v0.2.521: tolerate NaN / Inf balances via `total_cmp` and fall back to the
+    // fixed (accounts desc, name asc) tie-break so ordering stays deterministic.
+    cand.sort_by(|a, b| rescue_balance_order(a, b));
     let used = load_reg_day(dir, &today);
     let left = cfg.register_per_day.saturating_sub(used) as usize;
     if left == 0 {
@@ -1221,5 +1227,44 @@ mod tests {
         assert_eq!(v["sites"][0]["username"], "u1");
         assert!(v["sites"][1].get("username").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod v0521_tests {
+    use super::rescue_balance_order;
+
+    #[test]
+    fn rescue_balance_order_is_deterministic_with_non_finite_balances() {
+        let mut rows = vec![
+            ("b.example".to_string(), f64::NAN, 1usize),
+            ("a.example".to_string(), 5.0, 2),
+            ("c.example".to_string(), f64::INFINITY, 1),
+            ("d.example".to_string(), 5.0, 2),
+            ("e.example".to_string(), 5.0, 3),
+            ("f.example".to_string(), 0.0, 9),
+        ];
+        rows.sort_by(|a, b| rescue_balance_order(a, b));
+        let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        // +Inf is the largest balance; equals finish by accounts desc then name asc;
+        // NaN sorts at the finite end with total_cmp, never panics or scrambles.
+        // total_cmp puts positive NaN above +Inf above finite values.
+        let want: Vec<String> = [
+            "b.example",
+            "c.example",
+            "e.example",
+            "a.example",
+            "d.example",
+            "f.example",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(names, want);
+        // Determinism: shuffling the input produces the same order.
+        rows.reverse();
+        rows.sort_by(|a, b| rescue_balance_order(a, b));
+        let again: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        assert_eq!(again, names);
     }
 }

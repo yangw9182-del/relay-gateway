@@ -45,6 +45,24 @@ pub struct OpsNotifyConfig {
     pub budget_alert_cooldown_secs: u64,
 }
 
+/// v0.2.521: NaN / Inf budget or spend must never trigger an alert.
+/// A non-finite budget is treated as "unset", a non-finite spend as "unknown".
+fn budget_alert_should_fire(monthly_budget_usd: f64, spent_usd: f64) -> bool {
+    monthly_budget_usd.is_finite()
+        && monthly_budget_usd > 0.0
+        && spent_usd.is_finite()
+        && spent_usd >= monthly_budget_usd
+}
+
+/// v0.2.521: effective alert cooldown window; explicit 0 falls back to 30 days.
+fn budget_alert_window(cooldown_secs: u64) -> u64 {
+    if cooldown_secs == 0 {
+        2_592_000
+    } else {
+        cooldown_secs
+    }
+}
+
 pub struct OpsExtStore {
     path: PathBuf,
     cfg: RwLock<OpsNotifyConfig>,
@@ -192,18 +210,11 @@ impl OpsExtStore {
         now: u64,
     ) -> Option<Vec<Value>> {
         let cfg = self.config();
-        if !cfg.enabled || cfg.monthly_budget_usd <= 0.0 {
-            return None;
-        }
-        if spent_usd < cfg.monthly_budget_usd {
+        if !cfg.enabled || !budget_alert_should_fire(cfg.monthly_budget_usd, spent_usd) {
             return None;
         }
         // 冷却：默认 0 表示"当月只报一次"，用 now/2_592_000（≈30 天）分桶判断
-        let window = if cfg.budget_alert_cooldown_secs == 0 {
-            2_592_000
-        } else {
-            cfg.budget_alert_cooldown_secs
-        };
+        let window = budget_alert_window(cfg.budget_alert_cooldown_secs);
         {
             let last = self.last_budget_alert.read();
             if let Some(prev) = *last {
@@ -324,4 +335,29 @@ pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Val
         return Err("OIDC 令牌已过期".into());
     }
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{budget_alert_should_fire, budget_alert_window};
+
+    #[test]
+    fn budget_alert_ignores_non_finite_budget_and_spend() {
+        assert!(!budget_alert_should_fire(f64::NAN, 100.0));
+        assert!(!budget_alert_should_fire(f64::INFINITY, 100.0));
+        assert!(!budget_alert_should_fire(0.0, 0.0));
+        assert!(!budget_alert_should_fire(-5.0, 100.0));
+        assert!(!budget_alert_should_fire(10.0, f64::NAN));
+        assert!(!budget_alert_should_fire(10.0, f64::INFINITY));
+        assert!(!budget_alert_should_fire(10.0, 9.999));
+        assert!(budget_alert_should_fire(10.0, 10.0));
+        assert!(budget_alert_should_fire(10.0, 12.5));
+    }
+
+    #[test]
+    fn budget_alert_window_defaults_to_thirty_days() {
+        assert_eq!(budget_alert_window(0), 2_592_000);
+        assert_eq!(budget_alert_window(60), 60);
+        assert_eq!(budget_alert_window(u64::MAX), u64::MAX);
+    }
 }

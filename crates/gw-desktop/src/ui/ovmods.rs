@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.521：图表第二十五轮细节精修（复核 v0.2.520，配合 ovcharts.rs）——
+//! - 控制总览头部三枚状态胶囊（运行 / 负载 / 自检）描边：旧式 `pt::mix(pt::a(c, a), col.border, k)` 把带 alpha 的输入送进 pt::mix，
+//!   被 `from_rgb` 抹成不透明、边框偏实；改为先在 rgb 上混色再按插值权重还原 alpha（a·(1-k)+k），浅色 / 深色语义连续；
+//! - 复核确认：traffic 环形旁注失败率走统一 fail_pct、环形 / 折线脚注成功率 100 - fail_pct、折线读数条失败率同源；
+//!   19 套主题（明 / 暗 / 极暗）下 `fail_pct` 兜底只在 error_pct 缺失或为 0 且 0 < rate < 100 时生效。
 //! v0.2.520：图表第二十四轮细节精修（复核 v0.2.519，配合 ovcharts.rs）——
 //! - traffic：环形视图右侧旁注「失败率」由 sum.error_pct 改走统一口径变量 fail_pct（与柱状 / 条形 / 折线读数条、
 //!   条形「失败」行 hint、环形脚注、折线脚注完全同源，旧后端 error_pct 缺失 / 为 0 时也与脚注 100 - rate 兜底一致）；
@@ -246,7 +251,11 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let okc = col.ok();
         pt::glow(p, pr, 11, okc, if dark { 0.22 } else { 0.16 }, 9);
         pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-        pt::boxed(p, pr, 11, pt::a(okc, if dark { 0.16 } else { 0.11 }), Stroke::new(1.0, pt::mix(pt::a(okc, if dark { 0.46 } else { 0.34 }), col.border, if dark { 0.24 } else { 0.36 })));
+        // v0.2.521：边框混色先在 rgb 上完成，再按同一线性权重还原 alpha（旧式把带 alpha 的 okc 送进 pt::mix 被 from_rgb 抹成不透明）。
+        let st_a = if dark { 0.46 } else { 0.34 };
+        let st_k = if dark { 0.24 } else { 0.36 };
+        let st_c = pt::a(pt::mix(okc, col.border, st_k), st_a * (1.0 - st_k) + st_k);
+        pt::boxed(p, pr, 11, pt::a(okc, if dark { 0.16 } else { 0.11 }), Stroke::new(1.0, st_c));
         pt::top_hl(p, pr, 11, dark, 0.85);
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
         p.circle_filled(dc, 6.2, pt::a(okc, if dark { 0.14 } else { 0.12 }));
@@ -260,7 +269,11 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w + 9.0, pill_h));
         pt::glow(p, pr, 11, col.accent, if dark { 0.20 } else { 0.14 }, 9);
         pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-        pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.38 } else { 0.28 }), col.border, if dark { 0.30 } else { 0.40 })));
+        // v0.2.521：同状态胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
+        let bp_a = if dark { 0.38 } else { 0.28 };
+        let bp_k = if dark { 0.30 } else { 0.40 };
+        let bp_c = pt::a(pt::mix(col.accent, col.border, bp_k), bp_a * (1.0 - bp_k) + bp_k);
+        pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, bp_c));
         pt::top_hl(p, pr, 11, dark, 0.85);
         let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
         p.circle_filled(adc, 5.2, pt::a(col.accent, if dark { 0.16 } else { 0.13 }));
@@ -277,7 +290,11 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let tc = if dark { tone.c500() } else { tone.c600() };
             pt::glow(p, pr, 11, tone.c500(), if dark { 0.20 } else { 0.14 }, 9);
             pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, pt::mix(pt::a(tone.c500(), if dark { 0.38 } else { 0.30 }), col.border, if dark { 0.28 } else { 0.40 })));
+            // v0.2.521：自检胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
+            let sp_a = if dark { 0.38 } else { 0.30 };
+            let sp_k = if dark { 0.28 } else { 0.40 };
+            let sp_c = pt::a(pt::mix(tone.c500(), col.border, sp_k), sp_a * (1.0 - sp_k) + sp_k);
+            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, sp_c));
             pt::top_hl(p, pr, 11, dark, 0.85);
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
             p.circle_filled(sdc, 5.2, pt::a(tone.c500(), if dark { 0.16 } else { 0.13 }));

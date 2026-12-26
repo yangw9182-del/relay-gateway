@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.521：图表第二十五轮细节精修（复核 v0.2.520）——
+//! - empty_state：玻璃提示胶囊描边旧式 `pt::mix(pt::a(col.accent, a), col.border, k)` 把带 alpha 的 accent 送进 pt::mix，
+//!   被 `from_rgb` 抹成不透明（胶囊边框比设计意图偏实、深浅两套主题都少了主题透底）；改为先在 rgb 上混色再按 a·(1-k)+k 还原 alpha；
+//! - 复核确认：p95_tag_geom 宽 plot.width-5 / 锚点 plot.max.x-3.0、单 / 多折线峰值标签宽度让位（≤ plot 宽 - 4）、
+//!   悬停浮层先夹 rect 再在 plot 容得下时夹 plot、donut 命中跳过 ≤ 0.0005 隐藏段，均与绘制阶段同口径、极窄 / 极矮卡不越界。
 //! v0.2.520：图表第二十四轮细节精修（复核 v0.2.519）——
 //! - p95_tag_geom：可用宽判定由 plot 宽 - 4 收紧到 - 5（右侧锚点 3px + 左缘 2px 气口），标签左缘恒 ≥ plot.min.x + 2；
 //!   锚点简化为 plot.max.x - 3（旧式 `.max(plot.min.x + 2 + lw)` 在边界只保到 +1px）。
@@ -2602,7 +2607,15 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
         c,
         8,
         pt::mix(col.surface, col.accent, if dark { 0.08 } else { 0.04 }),
-        Stroke::new(1.0, pt::mix(pt::a(col.accent, if dark { 0.36 } else { 0.24 }), col.border, if dark { 0.35 } else { 0.45 })),
+        // v0.2.521：胶囊描边先在不透明 rgb 上混色，再按同一权重还原 alpha（旧式 pt::mix 抹掉 accent 透明度）。
+        Stroke::new(
+            1.0,
+            {
+                let ea = if dark { 0.36 } else { 0.24 };
+                let ek = if dark { 0.35 } else { 0.45 };
+                pt::a(pt::mix(col.accent, col.border, ek), ea * (1.0 - ek) + ek)
+            },
+        ),
     );
     pt::top_hl(p, c, 8, dark, 0.9);
     // v0.2.515：极窄胶囊（cw < 52px，如容器宽 < 60px）下左侧 22px 信标留白会吃掉全部文字预算（裁剪窗宽退化为 0、
