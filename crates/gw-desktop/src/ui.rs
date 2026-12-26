@@ -6,6 +6,7 @@
 //! - 重接口（模型列表 / 插件市场）长 TTL，避免反复拉大 JSON；列表全部服务端分页/搜索。
 //! - v0.2.524：悬停/按压打磨沿用各响应既有子盐，egui Id 构造保持 34 处（不新增），不新增常驻重绘。
 //! - v0.2.530：细节打磨 —— 筛选工具条窄容器可换行（仍复用既有控件 Id 子盐，不新增 Id）、KPI 主数字零值/占位弱化统一（台账/流水/签到/模型/出口池/调用历史）、模型表空值兜底、调用历史与密钥表操作行自适应换行、分页条页码胶囊窄宽防溢出。
+//! - v0.2.531：细节打磨 —— 监控流水空态区分加载中与筛选无结果、供应商空列表区分筛选无结果与真无数据、接入客户端与插件运行时 Worker 的零值/未加载 KPI 弱化统一（仍沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6033,7 +6034,12 @@ impl NativeApp {
         }
         if providers.is_empty() {
             ui.add_space(4.0);
-            empty_hint(ui, col, false, "没有符合当前筛选条件的供应商（可点「清空筛选」恢复全部）");
+            // v0.2.531：区分筛选无结果与后端确实没有供应商，真无数据时不再提示「清空筛选」。
+            if !sq.trim().is_empty() || sfilter != 0 {
+                empty_hint(ui, col, false, "没有符合当前筛选条件的供应商（可点「清空筛选」恢复全部）");
+            } else {
+                empty_hint(ui, col, false, "暂无可用供应商");
+            }
             ui.add_space(6.0);
         }
 
@@ -6549,13 +6555,20 @@ impl NativeApp {
         }
         let pct_c = |n: i64| if total_c > 0 { n as f64 * 100.0 / total_c as f64 } else { 0.0 };
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", group_num(inst_c)), col.accent);
+            // v0.2.531：客户端总数为 0 时接入总数 / 待接入改降 muted，并避免空列表误称「全部客户端已连接」（与其它页零值 KPI 弱化口径统一）。
+            kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", group_num(inst_c)), if total_c > 0 { col.accent } else { col.muted });
             let conn_tint = if conn_c > 0 { col.ok() } else { col.muted };
             let conn_sub = if conn_c > 0 { format!("连接率 {:.0}%", pct_c(conn_c)) } else { "当前无已连接客户端".to_string() };
             kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &conn_sub, conn_tint);
             let pend_c = (total_c - conn_c).max(0);
-            let pend_tint = if pend_c > 0 { col.warn() } else { col.ok() };
-            let pend_sub = if pend_c > 0 { format!("支持自动接线 {}", group_num(auto_c)) } else { "全部客户端已连接".to_string() };
+            let pend_tint = if total_c == 0 { col.muted } else if pend_c > 0 { col.warn() } else { col.ok() };
+            let pend_sub = if total_c == 0 {
+                "暂无接入客户端".to_string()
+            } else if pend_c > 0 {
+                format!("支持自动接线 {}", group_num(auto_c))
+            } else {
+                "全部客户端已连接".to_string()
+            };
             kpi(&mut cols[2], col, "待接入", &group_num(pend_c), &pend_sub, pend_tint);
             let proto_tint = if protos.is_empty() { col.muted } else { col.info() };
             let proto_sub = if protos.is_empty() { "暂无协议数据".to_string() } else { protos.join(" · ") };
@@ -7151,8 +7164,10 @@ impl NativeApp {
             card_title(ui, col, "最近调用", &sub);
             let rows = jarr(&calls_doc, "calls");
             if rows.is_empty() {
-                if lfil {
-                    empty_hint(ui, col, calls_doc.is_null(), "没有符合当前筛选条件的调用记录（可点「清空筛选」恢复）");
+                // v0.2.531：数据尚未加载完成时即使已有持久化筛选条件也走骨架屏与「暂无调用记录」，
+                // 避免加载中误显示「没有符合当前筛选条件的调用记录」；加载完成后再区分筛选无结果与真无数据。
+                if lfil && !calls_doc.is_null() {
+                    empty_hint(ui, col, false, "没有符合当前筛选条件的调用记录（可点「清空筛选」恢复）");
                 } else {
                     empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
                 }
@@ -8666,13 +8681,19 @@ impl NativeApp {
                 kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n)), inst_tint);
                 kpi(&mut cols[1], col, "插件市场", &group_num(market_n), mkt_sub, mkt_tint);
                 kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", group_num(tools_n), group_num(pages_n)), tp_sub, tp_tint);
+                // v0.2.531：插件数据尚未加载（data 为空）时运行时 Worker 显示「—」且降 muted，不再误报警示色「未启动」；加载后口径不变。
+                let rt_unloaded = data.is_null();
                 kpi(
                     &mut cols[3],
                     col,
                     "运行时 Worker",
-                    if worker_on { "存活" } else { "未启动" },
-                    &format!("{} · {}", if runtime.is_empty() { "-" } else { runtime }, runtime_sub),
-                    if worker_on { col.ok() } else { col.warn() },
+                    if rt_unloaded { "—" } else if worker_on { "存活" } else { "未启动" },
+                    &if rt_unloaded {
+                        "状态加载中…".to_string()
+                    } else {
+                        format!("{} · {}", if runtime.is_empty() { "-" } else { runtime }, runtime_sub)
+                    },
+                    if rt_unloaded { col.muted } else if worker_on { col.ok() } else { col.warn() },
                 );
             });
             ui.add_space(6.0);

@@ -1,4 +1,8 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.531：图表第三十五轮细节精修（复核 v0.2.530；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.530 未回退：vbar 悬停命中纵向范围到 rect.max.y（约 L1283）、vbar X 轴标签非悬停压暗 0.72（约 L1547-1549）均在原位；
+//! - vbar 悬停列命中（约 L1284-1286）：列宽分母下限 slot.max(1.0) → slot.max(0.001) —— 极窄图密集柱（slot < 1px）时旧式按 1px 折算会把右侧多数柱全映射到末列、命中错位；常规 slot ≥ 1 结果不变；
+//! - empty_backdrop 装饰椭圆（约 L2711-2714）：rx / ry 上限再夹到 rect 的 0.40 倍内（留出 1.22× 虚线外环余量），极窄 / 极矮容器的柔光椭圆与节点光点不再越出 rect；常规尺寸（宽 ≥ 134 / 高 ≥ 85）不变。
 //! v0.2.530：图表第三十四轮细节精修（复核 v0.2.529；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.529 未回退：stat_strip 紧排标签最小宽 18px（约 L660）、hbar 峰值端帽外环 1.34×dot_r（约 L978）、hbar 压暗读数 0.50（约 L1010）、
 //!   vbar bar_rects 先夹 2px 柱高再回算 frac（约 L1310-1318）均在原位；
@@ -1277,7 +1281,9 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         .ctx()
         .pointer_hover_pos()
         .filter(|hp| hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= rect.min.y && hp.y < rect.max.y)
-        .map(|hp| (((hp.x - plot.min.x) / slot.max(1.0)).floor() as usize).min(n - 1));
+        // v0.2.531：列宽分母下限 1.0 → 0.001 —— 极窄图密集柱（slot < 1px，如 n > plot.width）时旧式按 1px 折算会把右侧多数柱全部映射到末列，
+        // 悬停命中错位；slot > 0 恒成立（plot.width > 0），下限 0.001 仅防除零，常规 slot ≥ 1 结果不变。
+        .map(|hp| (((hp.x - plot.min.x) / slot.max(0.001)).floor() as usize).min(n - 1));
     // v0.2.504：悬停高亮 120ms 缓动 —— 每个槽位独立记忆悬停权重（先为全部槽位建立 0 态，
     // 首次悬停即可从 0 平滑升到 1）；animate_bool_with_time 只在过渡期间自行请求重绘，
     // 过渡结束后的静止悬停不再产生任何重绘帧（零常驻动画）。
@@ -2702,8 +2708,10 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
         }
     }
     // 2) 中心柔焦椭圆光圈（三层低透明椭圆，越外越淡）
-    let rx = (rect.width() * 0.30).clamp(40.0, 150.0);
-    let ry = (rect.height() * 0.24).clamp(20.0, 58.0);
+    // v0.2.531：极窄 / 极矮容器（宽 < ~133px 或高 < ~84px）下 rx / ry 下限 40 / 20 会让三层柔光椭圆（最外 1.20×）与虚线环（1.16× / 1.22×）越出 rect 与卡片内容区；
+    // 上限再夹到 rect 的 0.40 倍内（留出 1.22× 外环余量，下限 8 / 6 防零），常规尺寸不改（宽 ≥ 134 时 0.30w ≥ 40 且 < 0.40w，高 ≥ 85 时 0.24h ≥ 20 且 < 0.40h）。
+    let rx = (rect.width() * 0.30).clamp(40.0, 150.0).min((rect.width() * 0.40).max(8.0));
+    let ry = (rect.height() * 0.24).clamp(20.0, 58.0).min((rect.height() * 0.40).max(6.0));
     let c = Pos2::new(rect.center().x, cy);
     let layers = [
         (1.20f32, if dark { 0.040 } else { 0.035 }),

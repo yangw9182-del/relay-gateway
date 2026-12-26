@@ -216,7 +216,8 @@ fn is_example_email(email: &str) -> bool {
 
 impl MaskMap {
     pub fn mask_str(&mut self, input: &str) -> String {
-        if input.len() < 8 {
+        // 最短的可命中项是 6 字节的邮箱（如 `a@b.co`），不能用 8 字节门槛把短串整体跳过。
+        if input.is_empty() {
             return input.to_string();
         }
         let mut s = input.to_string();
@@ -227,7 +228,11 @@ impl MaskMap {
                 })
                 .into_owned();
         }
-        if s.contains("Bearer ") || s.contains("bearer ") {
+        // 正则本身是 (?i)，这里也按大小写无关的方式快速筛选（任何写法都含 "earer "）。
+        if s.as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"earer "))
+        {
             s = re_bearer()
                 .replace_all(&s, |caps: &regex::Captures| {
                     let tok = &caps[1];
@@ -274,7 +279,7 @@ impl MaskMap {
         self.max_tag_len = self.max_tag_len.max(tag.len());
         self.forward.insert(raw.to_string(), tag.clone());
         self.reverse.insert(tag.clone(), raw.to_string());
-        self.hits += 1;
+        self.hits = self.hits.saturating_add(1);
         tag
     }
 
@@ -499,5 +504,34 @@ mod tests {
             v2["choices"][0]["delta"]["content"].as_str().unwrap()
         );
         assert_eq!(merged, "ok sk-live1234567890abcdef123!");
+    }
+
+    #[test]
+    fn short_email_below_old_eight_byte_gate_is_still_masked() {
+        let mut m = MaskMap::default();
+        let masked = m.mask_str("a@b.co");
+        assert!(!masked.contains("a@b.co"), "{masked}");
+        assert!(masked.contains("{{EMAIL_"), "{masked}");
+        assert_eq!(m.unmask_str(&masked), "a@b.co");
+    }
+
+    #[test]
+    fn bearer_guard_matches_any_case_of_authorization_scheme() {
+        let mut m = MaskMap::default();
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let masked = m.mask_str(&format!("BEARER {tok}"));
+        assert!(!masked.contains(tok), "{masked}");
+        assert!(masked.contains("{{TOKEN_"), "{masked}");
+        // 替换回调统一写成规范大小写 `Bearer `，解敏后也保持该前缀。
+        assert_eq!(m.unmask_str(&masked), format!("Bearer {tok}"));
+    }
+
+    #[test]
+    fn hits_counter_saturates_instead_of_overflowing() {
+        let mut m = MaskMap::default();
+        m.hits = usize::MAX;
+        let masked = m.mask_str("sk-live1234567890abcdef123");
+        assert!(masked.contains("{{SECRET_"), "{masked}");
+        assert_eq!(m.hits, usize::MAX);
     }
 }

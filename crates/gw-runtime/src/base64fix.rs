@@ -166,7 +166,14 @@ fn scan_string(b: &[u8], i: usize) -> Option<usize> {
     let mut j = i + 1;
     while j < b.len() {
         match b[j] {
-            b'\\' => j += 2,
+            // 转义符必须把下一个字节也吃掉；尾部只有一个孤立 `\` 时显式拒绝，
+            // 不依赖 `j += 2` 越过 len 后由循环条件兜底。
+            b'\\' => {
+                if j + 1 >= b.len() {
+                    return None;
+                }
+                j += 2;
+            }
             b'"' => return Some(j + 1),
             _ => j += 1,
         }
@@ -221,6 +228,11 @@ fn walk(
                     return Some(j + 1);
                 }
                 let ke = scan_string(b, j)?;
+                // 结构性防御：`scan_string` 至少吃掉一对引号（ke >= j + 2），
+                // 直接切片前仍显式校验，防止未来改动把越界带进来。
+                if ke < j + 2 || ke > b.len() {
+                    return None;
+                }
                 let k = &b[j + 1..ke - 1];
                 j = skip_ws(b, ke);
                 if b.get(j) != Some(&b':') {
@@ -751,5 +763,42 @@ mod tests {
             None
         );
         assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn dangling_escape_in_string_is_rejected_without_panic() {
+        // 字符串以孤立反斜杠收尾：scan_string 显式拒绝，且不会把 j 推过 len。
+        for lead in [0usize, 1, 2] {
+            let mut buf = vec![b'x'; lead];
+            buf.push(b'"');
+            buf.extend_from_slice(br#"ab\"#);
+            assert_eq!(scan_string(&buf, lead), None, "lead={lead}");
+            assert_eq!(
+                scan_string(&buf[..buf.len() - 1], lead),
+                None,
+                "drop-tail lead={lead}"
+            );
+            // 经过 walk 也不 panic、返回 None。
+            let mut e = Vec::new();
+            assert_eq!(
+                walk(&buf[lead..], 0, None, None, 0, &mut e),
+                None,
+                "lead={lead}"
+            );
+        }
+        // 对照：完整转义 `ab\\` 后跟结束引号仍能正常扫到字符串末尾。
+        assert_eq!(scan_string(br#""ab\\""#, 0), Some(6));
+    }
+
+    #[test]
+    fn malformed_object_key_is_rejected_before_slicing() {
+        let mut e = Vec::new();
+        // 键名后跟另一处字符串：walk 正常解析并返回结束后下标。
+        assert_eq!(walk(br#"{"k":1}"#, 0, None, None, 0, &mut e), Some(7));
+        // 非法键（键起始处不是引号）在切片前就被 scan_string 拒绝。
+        assert_eq!(walk(br#"{1:2}"#, 0, None, None, 0, &mut e), None);
+        assert_eq!(walk(br#"{"k}"#, 0, None, None, 0, &mut e), None);
+        assert_eq!(walk(br#"{""}"#, 0, None, None, 0, &mut e), None);
+        assert!(e.is_empty());
     }
 }

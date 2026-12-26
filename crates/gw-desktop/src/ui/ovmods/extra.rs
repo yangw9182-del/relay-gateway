@@ -1,6 +1,7 @@
 //! 总览积木内容（续）：分级 / 热门 / 调用 / 签到 / 模型热度 / 失败诊断 / 免费模型 / 成本。
 //! v0.2.524：悬停/按压缓动沿用响应 Id 子盐，egui Id 构造保持 15 处（不新增），不新增常驻重绘。
 //! v0.2.530：窄卡链接悬停提示改挂整卡（避免提示漂到卡片外）、calls 成功行耗时芯片宽度与模型名避让统一、模型热度未启用账本文案不再称「当前排序」。
+//! v0.2.531：细节打磨 —— 失败诊断空态区分「暂无调用记录」与「最近调用全部成功」，不再把尚无调用记录误称为全部成功（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1396,14 +1397,26 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    let sub = if total_fail > 0.0 { format!("最近 {} 次失败 · 按原因归类", fmt_int(total_fail as i64)) } else { "最近调用中暂无失败".to_string() };
+    // v0.2.531：无调用记录时副标题同步标明「暂无调用记录」，不再称「最近调用中暂无失败」。
+    let sub = if total_fail > 0.0 {
+        format!("最近 {} 次失败 · 按原因归类", fmt_int(total_fail as i64))
+    } else if arr.is_empty() {
+        "暂无调用记录".to_string()
+    } else {
+        "最近调用中暂无失败".to_string()
+    };
     let body_top = head(app, ui, col, p, r, key, "失败诊断", &sub, &["bar", "column", "donut", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
         return;
     }
     if map.is_empty() {
-        empty_rich(p, body, col, Icon::Activity, "暂无失败记录", "最近调用全部成功，未发现可归类的失败原因");
+        // v0.2.531：区分「还没有任何调用记录」与「最近调用全部成功」，空态文案不再误称全部成功。
+        if arr.is_empty() {
+            empty_rich(p, body, col, Icon::Activity, "暂无调用记录", "发起模型调用后，失败请求会按失败原因归类展示");
+        } else {
+            empty_rich(p, body, col, Icon::Activity, "暂无失败记录", "最近调用全部成功，未发现可归类的失败原因");
+        }
         return;
     }
     // v0.2.501：明细模式补充「占失败总数比例」，柱状 / 环形沿用纯次数文案。

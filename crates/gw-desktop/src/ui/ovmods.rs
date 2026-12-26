@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.531：图表第三十五轮细节精修（复核 v0.2.530；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.530 未回退：hero 号池胶囊 fit_text / 让位（约 L289-296 / L347-365）、KPI 副读数预算截断（约 L733-746）、
+//!   traffic / health 模式轨标签 fit_text（约 L942-945 / L1767-1769）、health 明细键名色 tip_sub_c（约 L1973-1974）、traffic 明细浮层 hh f32 夹紧（约 L1470）均在原位；
+//! - seg 分段控件滑槽（约 L177-179）：缓存 tx 按当前格宽 cw 夹回轨道内 —— 窗口变窄使 cw 缩小时旧 tx 不会落到轨道右格之外；常规宽度下 t_target 恒 ≤ 轨道右缘，不触发；
+//! - traffic 折线脚注（约 L1618-1620）：左文预算下限由固定 40px 收到 min(40, body 宽 − 8)（≥ 8px），极窄卡（body 宽 < 48px）脚注不再越出右缘；常规宽度（body 宽 ≥ 48px）不变；
+//! - health 环形视图 Top 列表标题（约 L2089-2107）：窄卡下「活跃代理地区 Top 5」按链接左缘前 3px 的可用宽 fit_text（单字 + 省略号仍放不下则省略标题），不再压到右侧「管理出口 →」链接；lr 几何 / 交互区与常规宽度像素不变。
 //! v0.2.530：图表第三十四轮细节精修（复核 v0.2.529；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.529 未回退：hero 紧凑按钮标签 fit_text（约 L524-525）、health 图例键宽预算 8px（约 L2033-2038）、traffic 明细浮层
 //!   `hh: f32 = (h + 12.0_f32).min((body.height() - 2.0).max(28.0))` 与逐行降级（约 L1445 / L1500-1510）均在原位；
@@ -168,6 +174,9 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let t_target = inner.min.x + (active.min(labels.len().saturating_sub(1))) as f32 * cw;
     let sid = egui::Id::new(("ovseg_sl", rect.min.x as i32, rect.min.y as i32));
     let mut tx = ui.ctx().data(|d| d.get_temp::<f32>(sid)).unwrap_or(t_target);
+    // v0.2.531：缓存滑块位置按当前格宽夹在轨道内 —— 窗口宽度变化使 cw 缩小时，旧 tx 可能落到轨道右格之外（常规宽度下 t_target 恒 ≤ 轨道右缘，不触发）。
+    let tx_hi: f32 = (inner.min.x + inner.width() - cw).max(inner.min.x);
+    tx = tx.clamp(inner.min.x, tx_hi);
     if (t_target - tx).abs() > 0.3 {
         tx += (t_target - tx) * 0.28;
         ui.ctx().data_mut(|d| d.insert_temp(sid, tx));
@@ -1606,7 +1615,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.526：极窄卡（宽 < 最新点宽 + 50px）下旧式 `max(40.0)` 下限会让左侧脚注与右对齐「最新点」叠字；
                 // 空间不足时放弃右侧最新点，左侧文案独占整行（常规宽度照常双列显示）。
                 let show_last = !last_txt.is_empty() && body.width() - rw - 50.0 >= 0.0;
-                let lmax = (body.width() - 8.0 - if show_last { rw + 10.0 } else { 0.0 }).max(40.0);
+                // v0.2.531：极窄卡（body 宽 < 48px）脚注左文预算下限 40px 会越出右缘 → 下限收到 min(40, body 宽 − 8)（≥ 8px）；
+                // 常规宽度（body 宽 ≥ 48px）与旧式 max(40) 结果一致。
+                let lmax = (body.width() - 8.0 - if show_last { rw + 10.0 } else { 0.0 }).max(40.0f32.min((body.width() - 8.0).max(8.0)));
                 let left_txt = fit_text(p, &full_left, lmax, &ff);
                 // v0.2.517：折线视图底部脚注在深色主题改用 tip_sub_c（按亮度向 ink 靠拢），极暗底 10.6pt 小字更清晰；浅色仍为 muted。
                 let foot_c = ch::tip_sub_c(col);
@@ -2076,10 +2087,24 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.70)));
             }
             if show_top_list && cy0 + 12.0 < body.max.y {
-                p.text(Pos2::new(body.min.x + 2.0, cy0), Align2::LEFT_CENTER, "活跃代理地区 Top 5", pt::bold_font(11.0), col.muted);
                 let lrf = pt::ui_font(10.5);
                 let lrw = pt::tw(p, "管理出口 →", &lrf) + 4.0;
                 let lr = Rect::from_min_size(Pos2::new(body.max.x - lrw - 2.0, cy0 - 8.0), Vec2::new(lrw, 16.0));
+                // v0.2.531：窄卡下左侧标题「活跃代理地区 Top 5」与右侧「管理出口 →」链接矩形相碰；
+                // 标题按链接左缘前 3px 的可用宽 fit_text 截断（单字 + 省略号仍放不下时省略标题，不压链接），lr 几何 / 交互区不变；
+                // 常规宽度（可用宽 ≥ 标题字宽）标题像素不变。
+                let ttl = "活跃代理地区 Top 5";
+                let tf_h = pt::bold_font(11.0);
+                let ttl_avail: f32 = lr.min.x - 3.0 - (body.min.x + 2.0);
+                let ttl_s: String = if ttl_avail >= 8.0 {
+                    let s = fit_text(p, ttl, ttl_avail, &tf_h);
+                    if pt::tw(p, &s, &tf_h) <= ttl_avail { s } else { String::new() }
+                } else {
+                    String::new()
+                };
+                if !ttl_s.is_empty() {
+                    p.text(Pos2::new(body.min.x + 2.0, cy0), Align2::LEFT_CENTER, &ttl_s, tf_h, col.muted);
+                }
                 let resp = ui.interact(lr, egui::Id::new(("ovm", key, "pool")), Sense::click()).on_hover_text("前往「代理出口池」页面管理出口");
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

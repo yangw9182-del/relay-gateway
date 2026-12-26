@@ -278,6 +278,21 @@ impl EffectiveSchedule {
     }
 }
 
+/// 按模型名查表：精确 → 全小写 → 大小写无关（多个命中时按 key 字典序取最小，保证确定性）。
+fn ci_get<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+    if let Some(v) = map.get(key) {
+        return Some(v);
+    }
+    let lower = key.to_ascii_lowercase();
+    if let Some(v) = map.get(&lower) {
+        return Some(v);
+    }
+    map.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .min_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()))
+        .map(|(_, v)| v)
+}
+
 impl RoutingPolicyConfig {
     /// 是否与出厂默认不同（决定要不要落盘 `routing_policy.json`）。
     ///
@@ -346,8 +361,7 @@ impl RoutingPolicyConfig {
 
     /// 解析某模型最终生效的调度：按模型规则 > 预设/全局，并展开 `per_model` / `nodes` 回退。
     pub fn effective_schedule(&self, model: &str) -> EffectiveSchedule {
-        let lower = model.to_ascii_lowercase();
-        let rule = self.model_rules.get(model).or_else(|| self.model_rules.get(&lower));
+        let rule = ci_get(&self.model_rules, model);
         let pin_raw = rule.map(|r| r.pin.trim()).unwrap_or("");
         let (pin_group, pin_provider) = if let Some(g) = pin_raw.strip_prefix("group:") {
             let g = g.trim();
@@ -371,11 +385,7 @@ impl RoutingPolicyConfig {
             }
         }
         if nodes.is_empty() {
-            if let Some(chain) = self
-                .per_model
-                .get(model)
-                .or_else(|| self.per_model.get(&lower))
-            {
+            if let Some(chain) = ci_get(&self.per_model, model) {
                 if !chain.is_empty() {
                     nodes = chain.clone();
                 }
@@ -506,11 +516,7 @@ impl RoutingPolicyStore {
         let Some(cfg) = guard.as_ref() else {
             return Vec::new();
         };
-        if let Some(chain) = cfg
-            .per_model
-            .get(model)
-            .or_else(|| cfg.per_model.get(&model.to_ascii_lowercase()))
-        {
+        if let Some(chain) = ci_get(&cfg.per_model, model) {
             if !chain.is_empty() {
                 return chain.clone();
             }
@@ -540,11 +546,15 @@ pub fn expand_node_order(chain: &[String], available: &[String]) -> Vec<String> 
         }
     }
     if let Some(pos) = auto_idx {
-        let rest: Vec<String> = available
-            .iter()
-            .filter(|a| !seen.contains(*a))
-            .cloned()
-            .collect();
+        // `available` 来自外部清单，可能带重复项；补进 `auto` 位置时也按原顺序去重。
+        let mut rest_seen: HashSet<&str> = HashSet::new();
+        let mut rest: Vec<String> = Vec::new();
+        for a in available {
+            let s = a.as_str();
+            if !seen.contains(s) && rest_seen.insert(s) {
+                rest.push(a.clone());
+            }
+        }
         out.splice(pos..pos, rest);
     }
     out
@@ -588,6 +598,11 @@ pub fn rescue_antml_text_tool_calls(chat_resp: &mut Value) -> bool {
     let mut tool_calls = Vec::new();
     for (idx, caps) in re_antml_invoke().captures_iter(&text).enumerate() {
         let name = caps[1].trim();
+        // 正则 `[^"']+` 允许纯空白名字（如 `name=" "`）；空函数名会被上游 400 拒绝，
+        // 跳过而不是塞进 tool_calls。
+        if name.is_empty() {
+            continue;
+        }
         let inner = &caps[2];
         let mut params = serde_json::Map::new();
         for pc in re_antml_param().captures_iter(inner) {
@@ -693,5 +708,91 @@ mod tests {
             resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
             "read_file"
         );
+    }
+
+    #[test]
+    fn rescue_antml_text_skips_blank_function_names() {
+        // 只有空白名字：不产生 tool_calls，也不改正文 / finish_reason。
+        let mut blank = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "x <invoke name=\"  \"></invoke>"
+                }
+            }]
+        });
+        assert!(!rescue_antml_text_tool_calls(&mut blank));
+        assert_eq!(blank["choices"][0]["finish_reason"], "stop");
+        assert!(blank["choices"][0]["message"].get("tool_calls").is_none());
+
+        // 空白名字与合法名字混在一起：只保留合法的那一条。
+        let mut mixed = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "<invoke name=\" \"></invoke> <invoke name=\"read_file\"><parameter name=\"path\">/tmp/a</parameter></invoke>"
+                }
+            }]
+        });
+        assert!(rescue_antml_text_tool_calls(&mut mixed));
+        let calls = mixed["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+    }
+
+    #[test]
+    fn model_rules_and_chains_match_mixed_case_keys_deterministically() {
+        let mut cfg = RoutingPolicyConfig::default();
+        let mut rule = ModelSchedule::default();
+        rule.nodes = vec!["from-mixed".to_string()];
+        rule.pin = "group:G-Mixed".to_string();
+        cfg.model_rules.insert("GPT-5".to_string(), rule);
+        let eff = cfg.effective_schedule("gpt-5");
+        assert_eq!(eff.nodes, vec!["from-mixed".to_string()]);
+        assert_eq!(eff.pin_group.as_deref(), Some("G-Mixed"));
+
+        cfg.per_model
+            .insert("Claude-Sonnet".to_string(), vec!["n1".to_string()]);
+        let eff2 = cfg.effective_schedule("claude-sonnet");
+        assert_eq!(eff2.nodes, vec!["n1".to_string()]);
+
+        // 两个 key 仅大小写不同、查询串与两者都不精确相等且不是全小写：
+        // 回退到大小写无关匹配，并按 key 字典序稳定取最小（"FOO-BAR" < "Foo-Bar"）。
+        let mut cfg2 = RoutingPolicyConfig::default();
+        cfg2.model_rules.insert(
+            "Foo-Bar".to_string(),
+            ModelSchedule { affinity: "mixed-key".to_string(), ..Default::default() },
+        );
+        cfg2.model_rules.insert(
+            "FOO-BAR".to_string(),
+            ModelSchedule { affinity: "all-caps-key".to_string(), ..Default::default() },
+        );
+        let eff3 = cfg2.effective_schedule("foo-bar");
+        assert_eq!(eff3.affinity, "all-caps-key");
+
+        // 精确命中永远优先于大小写无关回退。
+        let eff4 = cfg2.effective_schedule("Foo-Bar");
+        assert_eq!(eff4.affinity, "mixed-key");
+    }
+
+    #[test]
+    fn expand_node_order_dedups_available_when_splicing_auto() {
+        let chain = vec!["auto".to_string(), "b".to_string()];
+        let avail = vec![
+            "a".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "c".to_string(),
+        ];
+        let out = expand_node_order(&chain, &avail);
+        assert_eq!(out, vec!["a", "c", "b"]);
+        // 没有 auto 时保持原语义：只留链里且 available 中存在的项，去重且保持链顺序。
+        let out2 = expand_node_order(&["b".into(), "b".into(), "x".into()], &avail);
+        assert_eq!(out2, vec!["b"]);
     }
 }
