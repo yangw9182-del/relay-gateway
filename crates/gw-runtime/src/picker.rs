@@ -697,7 +697,10 @@ pub fn pick(
             }
         }
     }
-    // 排序里把"实测 ok"提前一位：同为轮询候选时先选有硬证据的站
+    // 排序里把"实测 ok"提前一位：同为轮询候选时先选有硬证据的站。
+    // v0.2.505：补稳定的最终 tie-break（gid、账号下标、账号名）——`slice::sort_by`
+    // 本身稳定，但候选收集顺序受 HashMap/token 创建顺序影响；同分同 last_pick 时
+    // 固定按 gid/idx 升序，保证同一状态重复调用选号结果确定，便于排障与单测。
     idxs.sort_by(|a, b| {
         let (ca, cb) = (&cands[*a], &cands[*b]);
         cb.caps_ok
@@ -709,6 +712,9 @@ pub fn pick(
                     .partial_cmp(&ca.score)
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
+            .then_with(|| ca.gid.cmp(&cb.gid))
+            .then_with(|| ca.idx.cmp(&cb.idx))
+            .then_with(|| ca.name.cmp(&cb.name))
     });
     let chosen = &cands[idxs[0]];
     Ok(Some(take(chosen, state, ctx)))
@@ -716,14 +722,13 @@ pub fn pick(
 
 fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
     let st = state.acct(&c.gid, &c.name);
-    st.inflight
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // v0.2.505：饱和自增，长期运行/极端注入不回绕成 0（并发上限判断依赖 inflight）。
+    saturating_inc(&st.inflight);
     st.picks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     st.last_pick
         .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
     let gs = state.group(&c.gid);
-    gs.inflight
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    saturating_inc(&gs.inflight);
     // 节流登记必须在**发请求之前**：流式请求可能跑几十秒，
     // 等 report_ok 回来再登记，这个窗口里同一号已经被别的请求复用了。
     if c.pace {
@@ -763,6 +768,14 @@ pub fn release(state: &State, gid: &str, acct_name: &str) {
     let st = state.acct(gid, acct_name);
     saturating_dec(&st.inflight);
     saturating_dec(&state.group(gid).inflight);
+}
+
+fn saturating_inc(c: &std::sync::atomic::AtomicU32) {
+    let _ = c.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |v| Some(v.saturating_add(1)),
+    );
 }
 
 fn saturating_dec(c: &std::sync::atomic::AtomicU32) {
@@ -1483,5 +1496,58 @@ mod tests {
         assert_eq!(acct.inflight.load(Ordering::Relaxed), 0, "账号 inflight 不得下溢");
         assert_eq!(grp.inflight.load(Ordering::Relaxed), 0, "组 inflight 不得下溢");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.505：饱和自增与确定性 tie-break ----------
+
+    #[test]
+    fn take_saturates_inflight_and_tie_break_is_deterministic() {
+        let (dir, snap) = snapshot_for("sat-inc");
+        let state = State::new();
+        // 先把两个候选账号的 inflight 拉到 u32::MAX，选号后必须停在 MAX（不回绕成 0）。
+        let a1 = state.acct("sensenova", "a1");
+        let a2 = state.acct("sensenova", "a2");
+        a1.inflight.store(u32::MAX, Ordering::Relaxed);
+        a2.inflight.store(u32::MAX, Ordering::Relaxed);
+        state.group("sensenova").inflight.store(u32::MAX, Ordering::Relaxed);
+        let mut ctx = PickCtx::new("m1", "t505|sat-inc");
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "sensenova");
+        let st = state.acct(&picked.gid, &picked.acct_name);
+        assert_eq!(st.inflight.load(Ordering::Relaxed), u32::MAX, "inflight 饱和不回绕");
+        assert_eq!(
+            state.group("sensenova").inflight.load(Ordering::Relaxed),
+            u32::MAX,
+            "组 inflight 饱和不回绕"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 确定性：同分同 last_pick 的两个账号，多次 pick 的结果必须按 (gid, idx, name) 固定。
+        let (dir2, snap2) = snapshot_for("tie");
+        let state2 = State::new();
+        let mut first: Option<(String, usize, String)> = None;
+        for _ in 0..8 {
+            // 每次把两个账号恢复到完全同分同 last_pick 的状态，再选号。
+            for who in ["a1", "a2"] {
+                let s = state2.acct("sensenova", who);
+                s.inflight.store(1, Ordering::Relaxed);
+                s.last_pick.store(42, Ordering::Relaxed);
+            }
+            state2.group("sensenova").inflight.store(1, Ordering::Relaxed);
+            let mut c = PickCtx::new("m1", "t505|tie");
+            c.restrict_gid = Some("sensenova".to_string());
+            let p = pick(&snap2, &state2, &mut c).expect("选号").expect("有候选");
+            let key = (p.gid, p.acct_idx, p.acct_name);
+            if let Some(prev) = &first {
+                assert_eq!(prev, &key, "相同状态下重复 pick 结果必须一致");
+            } else {
+                first = Some(key);
+            }
+        }
+        let chosen = first.unwrap();
+        assert_eq!(chosen.2, "a1", "同分同 last_pick 时按 (gid, idx, name) 升序取 a1");
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

@@ -66010,6 +66010,57 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen154.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.504）：顶栏 Logo、接口胶囊、搜索框、主题芯片与左侧栏正常；侧栏徽章「监控与流水 13 / 签到中心 1,721 / 代理出口池 3,863」，底部遥测卡「Rust 引擎在线 v0.2.504 / 127.0.0.1:8790 / 连续运行 4 分 19 秒」；控制总览主视觉卡与 5 张 KPI 瓦片（1.1万 / 1.3万 / 3,230 / 3,863 / 1,721）悬停提示「今日签到：普通约 30010 亿 tok · 今日 +30010 亿」正常；请求吞吐趋势卡（折线视图）：顶部读数条扩展为「成功率 69.2% · 失败率 30.8% · 峰值 3 (07:28) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 最大失败 2」（消费后端 error_pct / max_fail / peak_avg / avg 新字段），Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 07:02–07:30，绿 / 玫瑰双折线三遍描边 + 渐变面积 + 峰值「峰值 3」标注线避让，底部新脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 07:31」；健康度与出口分布卡：环形图中心完整显示「69.2%」+「成功率」，外圈刻度环与发光端帽正常，图例三层发光圆点（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 2 站」，右上琥珀色 pct_pill「成功 69.2%」，下方活跃代理地区 Top 5 渐变条 GB 1,405 / US 480 / 未知 416 / ID 245 / NL 120。
 - 本版内容（§4.607.2）：前端主会话（`ui/ovcharts.rs`）：`Row::with_hint` 与 `hbar`/`vbar` 悬停浮层第三行；`vbar` 柱槽悬停权重 120ms 缓动（`Id::unique(('ovc_vbar_hov', x, y, i))`）+ 柱底微圆角端帽；`donut` 每段权重缓动、中心读数交叉淡化 + 2.5px 位移；新增 `dark_boost(col)` 为极暗主题补偿网格 / 轴线 / 轨道 / 刻度可读性；`hbar` 悬停时轨道刻度整体提亮。前端 A（`ui/ovmods.rs`）：`stat_strip` 在 column/bar/line 读数条补入「失败率（error_pct）」「活跃均值（peak_avg）」「最大失败（max_fail）」；column 每柱 hint「成功 x · 失败 y · 成功 z%」；bar 成功/失败行占窗口百分比 hint；donut 旁注扩为 5 项（P95 耗时 / 成功均值 / 峰值桶 / 失败率 / 活跃均值）；line 脚注 `fit_text` 截断防重叠；detail 浮层加高 12px 显示「该桶 vs 活跃均值」对比并夹紧位置；health detail 键值互相 `fit_text` 截断、ring 图例按 `legend_budget` 避让、深色余量轨 alpha 0.16→0.22。前端 B（`ui.rs`、`ui/ovmods/extra.rs`）：新增 `micro_tile` 玻璃微瓦片；设置页「服务健康与 SLA」卡重组为「请求入口」/「路由 SLA」两块玻璃仪表瓦片，新增成功率进度条与 SLA T2S P50/P90/P95/P99 分位条（P99 回退 `stats.summary.t2s_p99_ms`）；info_frame / ecosystem pnl / plugins more_frame / settings spec_frame / new_key_frame 补齐玻璃光影；subs 账号行 120ms 缓动悬停；extra.rs `link` 悬停缓动、mode_chart 环形图例表头 + 迷你占比条、折线范围读数、明细斑马纹与「峰」徽章、`foot_rule` 细分隔线接入 8 个积木。后端 C（`gw-api/src/{admin,callhist,history}.rs`、`gw-runtime/src/{state,picker}.rs`，未触碰 `sub_relay.rs`）：`export_csv` 支持 `OFFSET` 饱和分页；`build_where` 新增 `protocol` 过滤并修剪 `q`；`CallHistQuery` 新增 `protocol` 字段与手写 `Default(limit=100)`；`/api/calls/history`、`/api/calls/export` 透传 `protocol`（忽略空串与 all/ALL）；`/api/stats` 路由新增 `fail`/`fail_pct`（`route_fail_fields`）；`gen_tps` 过滤 NaN/Inf；`percentile_sorted` 边界钳制；history/state 计数全部饱和加；picker `release` inflight 饱和减防 0 回绕锁死并发闸。验证：`cargo check -p gw-desktop --offline` exit 0，gw-desktop 106 warnings（持平）/ gw-api 1；`cargo test -p gw-api -p gw-runtime --offline` exit 0，gw-api **124 passed** / gw-runtime **270 passed**（新增 7 个单测）；verify_0331 全通过无 FAIL（CPU 可见 3.1 / 最小化 0.2 / 恢复 0.2，HWND 85526192）；chk_391 health 0.2.504 ok_today 1720 / failing 2 / ran_today 3372 / degraded 0，日志 400 行 0 异常。
 
+## 4.608 v0.2.505：图表第五轮精修 ＋ 子页面玻璃第四轮与路由失败明细 ＋ 后端健壮性 / 导出安全修复
+
+### 4.608.1 背景
+
+- 第 9 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`）；
+  - 主会话：审查合并、编译检查、后端测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.608.2 改动
+
+- **A 图表（`ui/ovcharts.rs`）**
+  - `Row` 新增 `pub share: Option<f64>` 与 `Row::with_share(pct)`（`Row::new` 行为不变）。
+  - `dark_boost(col)` 按表面相对亮度重分档：`<0.095` → 1.30（obsidian / luminous / aurora），`<0.15` → 1.20（midnight / forest / nightowl），`<0.17` → 1.10（ayu 起），其余深色与浅色 → 1.0；仍受 grid 0.13 / axis 0.32 / donut 底环 0.18 钳制保护。
+  - `hbar`：新增纯逻辑列预算 `hbar_cols`（`w≥300` 且存在 share 且轨道剩余 ≥68px 时展开「占比 %」列，260–300px 自动隐藏）；宽布局新增右对齐占比列（`fmt_pct_auto`，裁剪窗保护）；极值行强化（峰值行轨道语义混色 + 描边 + 更强辉光 + 端帽白色高光环 + 加粗读数，低谷行向底色混色弱化读数）；0 值行补虚线淡槽；悬停整行高亮与浮层保留。
+  - `vbar`：峰值柱新增柱顶柔光帽（横向 glow + 白色受光条）+ 玻璃微胶囊读数 + 带外晕亮芯光点；空桶 / 0 值柱画三边虚线淡槽（槽宽足够时）或基线短杠；悬停新增跟随柱顶的读数小气泡（随 `hov_w` 缓动放大，与顶部浮层碰撞或空间不足自动隐藏，0 值不弹）；淡染缓动与顶部浮层 hint 保留。
+  - `donut`：删除遗留重复 `seg_hw` 循环；hover 命中改正段优先并吸附缝隙内最近可见段；中心读数交叉淡化改用各段缓动权重最大值 `hov_vis` / `hov_disp`；悬停端帽补深色外扩高光环 + 内缘白芯高光；底环 / 延迟 / Id 名不变。
+  - `line_chart2_impl`：悬停浮层宽度限制在 `rect.width()-4`，成功 / 失败读数 `fit_text` 截断，窄卡片不越界。
+- **A 图表（`ui/ovmods.rs`）**
+  - 新增纯逻辑列预算 `detail_cols` / `DetailCols` / `DC_EDGE`：`≥300` 四列全显（pct 68 / ok 68 / fail 66）；`250–300` pct 62 / ok 60 / fail 60；`230–250` pct 58 / ok 56 / fail 56；`<230` 隐藏成功率列。
+  - traffic `bar`：成功 / 失败行通过 `.with_share(...)` 补占窗口总请求百分比（窄卡片自动隐藏）；traffic `detail`：表头与单元格按 `detail_cols` 裁剪窗 + `fit_text`，表头加成功 / 失败列 hover 口径提示（`Id::unique`）；detail 浮层宽度 clamp 到 `body.width()-4`（96–208px），窄卡片不相互压盖。
+  - health `bar`：「请求成功率」行补尝试级成功 / 失败拆分 hint，地区出口数行 `with_share` 占比；health `ring` / `detail` / `stat_strip` 保持。
+- **B 子页面（`crates/gw-desktop/src/ui.rs`）**
+  - 深色主题控件对比度补偿：`search_box` / `text_input` / `text_area` / `dropdown` 底色改 `pt::mix(elevated, ink, 0.045)` 并叠 `chip_lit`、描边轻度提亮；`tbl_rows` / `tbl_rows_data` 仅深色下表头强调染色 0.125、斑马纹 0.040（浅色保持 0.066 / 0.018）。
+  - `empty_hint` 改用 `Shape::Vec` 叠 `glass_sheen` / `glass_corner_grad` / `glass_bottom_lit`（深色 0.045），空态不再平贴。
+  - `view_subs`：失败 / 成功 / 授权码三个登录流程提示框补 `chip_lit`；Token 表单标签前加强调色刻度条 + `pt::glow`。
+  - `view_plugins`：选项编辑器内框补玻璃棚光 / 角部渐变 / 底部受光 / `top_hl`（不改布局）；提示 / 错误 / 默认选项三个芯片补 `chip_lit`。
+  - `view_settings`：「路由失败明细」新块（读取后端 `/api/stats.routes[].fail / fail_pct`，按 `fail` 降序取前 6，`micro_tile` 底托 + `pill_tip("Top n / N 条")` + 列头，行悬停 120ms 缓动 `rfr_hov` 子盐，四列等宽右对齐语义色，tooltip 展示尝试 / 成功 / 失败 / 失败率 / 成功率，缺 `fail_pct` 时按 `fail/attempts*100` 补算，字段缺失整块隐藏）。
+- **B 子页面（`crates/gw-desktop/src/ui/ovmods/extra.rs`）**
+  - `mode_chart`：line 图例条描边深色 0.55 → 0.72、底线 0.75 → 0.82；detail 行间发丝线深色 0.30 → 0.42、斑马纹 0.028 → 0.036（浅色不变）。
+  - `tiers` 清理无用变量；`hot` 成功率文案按条件追加「· 失败 N（x.x%）」（有 `fail_pct` 或 `fail>0` 才显示，缺 `fail_pct` 按失败数 / 尝试数补算，为 0 保持旧文案）；`calls`「只看失败」开关 hover 改 120ms 缓动（复用 `resp.id.with("fh")`，不新增 Id）。
+- **C 后端（`crates/gw-api/src/callhist.rs`、`history.rs`；`crates/gw-runtime/src/state.rs`、`pace.rs`、`picker.rs`）**
+  - `callhist.rs`：`open_lazy` 在 tokio runtime 未就绪时改后台线程重试 `ensure_writer()`；`record()` 在 tx 未建立时先懒建一次再投递；`ensure_writer` 的 `BEGIN IMMEDIATE` / `COMMIT` 失败时整批丢弃 / 回滚防事务悬挂；T2S 分位与 `ok_avg_ms` 样本取 `total_ms > 0 ? total_ms : ms`（老库 `total_ms=0` 自动回退 `ms`）；恢复率分母改饱和加并抽出纯函数 `recovery_rate_pct()`；`nearest_rank_pct` 与 `history::percentile_sorted` 同口径钳制 NaN / 负值 / +Inf；新增 `csv_formula_guard` 对以 `= + - @ \t \r` 开头的自由文本列前置单引号防 Excel 公式注入（数值 / 布尔 / 时间列与普通数据逐字节不变，26 列顺序与表头不变）。
+  - `history.rs`：`open()` 丢弃 `h > cur_h` 的未来小时桶（旧逻辑 `saturating_sub` 会永不淘汰），hist / tok 合并改饱和加；`matrix()` 排除未来小时桶、`ok+fail` 饱和加、先过滤全零组、总量并列时按 `(gid, model)` 升序固定次序避免 `.take(500)` 截断漂移。
+  - `pace.rs`：`note_pick` / `note_rate` / `note_ok`、`reserve`、`gate_ok_ms`、`gate_rate` 改饱和加；`median_rtt` 偶数样本改 `v[m-1]/2.0 + v[m]/2.0` 防 u64 溢出。
+  - `state.rs`：`mark_model_bad` 过期条目先移除再重新从 1 计连续次数（真正「连续」语义），TTL 饱和乘加；`record_ok` / `record_fail` 改 `try_update` 饱和自增并消掉 deprecated 警告；HealthWindow 分钟桶与 `totals` 饱和加；`mark_gm_dead` TTL 饱和乘加；`record_route` 过期清理时间戳饱和加、attempts / ok 饱和加。
+  - `picker.rs`：新增 `saturating_inc`，`take()` 的账号 / 组 inflight 改饱和自增防回绕成 0；选号最终排序补稳定 tie-break `(gid, idx, name)` 升序。
+  - 新增 / 更新 9 个单测：`nearest_rank_pct_handles_empty_single_and_boundaries`（更新）、`csv_formula_guard_prefixes_dangerous_text_and_keeps_plain_byte_identical`、`recovery_rate_pct_saturates_and_matches_admin_shape`、`query_p99_and_ok_n_use_total_ms_with_fallback_to_ms`、`open_skips_future_hour_buckets_and_matrix_is_deterministic`、`matrix_ties_sorted_by_gid_then_model`、`pace_saturates_at_u64_max_and_median_handles_huge_rtt`、`route_health_and_model_bad_counts_saturate_and_reset_when_expired`、`take_saturates_inflight_and_tie_break_is_deterministic`。
+- 未改动任何视图集合 / 关键 `Id` / tooltip 文案 / 布局逻辑 / 19 套主题；未在本地执行 release 构建。
+
+### 4.608.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 106 条既有警告（与 v0.2.504 持平、无新增未使用项），`gw-api` 1 条既有 `ScopedGate` 警告。
+- `cargo test -p gw-api -p gw-runtime --offline`：`gw-api` **129 passed** / 0 failed（基线 124，新增 5 个），`gw-runtime` **273 passed** / 0 failed（基线 270，新增 3 个，另更新 1 个）；其余 0 test 目标通过。
+
+### 4.608.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

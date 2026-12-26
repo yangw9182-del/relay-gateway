@@ -154,16 +154,26 @@ impl AcctState {
         }
         let now = now_ms();
         let mut g = self.model_bad.lock();
+        // 条目自身过期：若此时还没进到清理分支（len<=64），单独把这一条清掉，
+        // 否则残留的旧计数会让恢复后的第一次失败直接跳到 3 次硬黑名单(4h)。
+        let stale = g.get(&mk).is_some_and(|(until, _)| *until <= now);
         if g.len() > 64 {
             g.retain(|_, (until, _)| *until > now);
         }
+        if stale {
+            g.remove(&mk);
+        }
         let e = g.entry(mk).or_insert((0, 0));
         e.1 = e.1.saturating_add(1);
-        e.0 = now + if e.1 >= 3 { ttl::MODEL_BAD_HARD } else { ttl::MODEL_BAD } * 1000;
+        e.0 = now.saturating_add(
+            if e.1 >= 3 { ttl::MODEL_BAD_HARD } else { ttl::MODEL_BAD }.saturating_mul(1000),
+        );
     }
 
     pub fn record_ok(&self, _delta_tokens: u64) {
-        self.ok.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .ok
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
         self.consec_fail.store(0, Ordering::Relaxed);
         self.cool_until.store(0, Ordering::Relaxed);
         self.rate_until.store(0, Ordering::Relaxed);
@@ -177,7 +187,9 @@ impl AcctState {
     }
 
     pub fn record_fail(&self) {
-        self.fail.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .fail
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
         self.window.lock().record(false);
     }
 
@@ -259,10 +271,11 @@ impl HealthWindow {
         let m = Self::minute(now);
         if let Some(last) = self.buckets.back_mut() {
             if last.0 == m {
+                // v0.2.505：分钟桶计数饱和加（u32 极端注入不回绕）。
                 if ok {
-                    last.1 += 1;
+                    last.1 = last.1.saturating_add(1);
                 } else {
-                    last.2 += 1;
+                    last.2 = last.2.saturating_add(1);
                 }
                 return;
             }
@@ -279,8 +292,8 @@ impl HealthWindow {
         let mut fail = 0u64;
         for (m, o, f) in &self.buckets {
             if now.saturating_sub(*m) < 10 {
-                ok += *o as u64;
-                fail += *f as u64;
+                ok = ok.saturating_add(*o as u64);
+                fail = fail.saturating_add(*f as u64);
             }
         }
         (ok, fail)
@@ -345,7 +358,7 @@ impl GroupState {
         if g.len() > 128 {
             g.retain(|_, u| *u > now);
         }
-        g.insert(mk, now + ttl_secs * 1000);
+        g.insert(mk, now.saturating_add(ttl_secs.saturating_mul(1000)));
     }
 
     pub fn clear_gm_dead(&self, model: &str) {
@@ -541,12 +554,14 @@ impl State {
     pub fn record_route(&self, model: &str, gid: &str, ok: bool) {
         let mut m = self.routes.lock();
         if m.len() > 4096 {
-            m.retain(|_, v| v.last_ts + 30 * 24 * 3600 * 1000 > now_ms());
+            let now = now_ms();
+            m.retain(|_, v| v.last_ts.saturating_add(30 * 24 * 3600 * 1000) > now);
         }
         let e = m.entry(model.to_string()).or_default();
-        e.attempts += 1;
+        // v0.2.505：饱和加，长期运行/极端注入不因 u64 回绕把计数归零。
+        e.attempts = e.attempts.saturating_add(1);
         if ok {
-            e.ok += 1;
+            e.ok = e.ok.saturating_add(1);
         }
         e.last_ts = now_ms();
         e.last_gid = gid.to_string();
@@ -858,5 +873,61 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].ok, u64::MAX, "sealed 合并饱和");
         assert_eq!(out[0].fail, u64::MAX, "fail 合并饱和");
+    }
+
+    // ---------- v0.2.505：路由计数/健康窗口/模型黑名单饱和与过期判定 ----------
+
+    #[test]
+    fn route_health_and_model_bad_counts_saturate_and_reset_when_expired() {
+        use super::{model_key, now_ms, ttl, AcctState, State};
+        use std::sync::atomic::Ordering;
+
+        let st = State::new();
+        st.record_route("m", "g1", true);
+        {
+            let mut m = st.routes.lock();
+            let e = m.get_mut("m").unwrap();
+            e.attempts = u64::MAX;
+            e.ok = u64::MAX;
+            e.last_ts = u64::MAX;
+        }
+        st.record_route("m", "g2", true);
+        {
+            let m = st.routes.lock();
+            let e = m.get("m").unwrap();
+            assert_eq!(e.attempts, u64::MAX, "attempts 饱和");
+            assert_eq!(e.ok, u64::MAX, "ok 饱和");
+            assert_eq!(e.last_gid, "g2");
+        }
+
+        let a = AcctState::new("a");
+        a.ok.store(u64::MAX, Ordering::Relaxed);
+        a.fail.store(u64::MAX, Ordering::Relaxed);
+        a.record_fail();
+        a.record_ok(0);
+        assert_eq!(a.ok.load(Ordering::Relaxed), u64::MAX, "ok 饱和不回绕");
+        assert_eq!(a.fail.load(Ordering::Relaxed), u64::MAX, "fail 饱和不回绕");
+
+        // 模型黑名单：过期条目的连续计数要重新从 1 开始（1 次只进 30 分钟档）。
+        let a2 = AcctState::new("a2");
+        let mk = model_key("gpt-test");
+        a2.model_bad.lock().insert(mk.clone(), (0, 2));
+        a2.mark_model_bad("gpt-test");
+        let (until, n) = *a2.model_bad.lock().get(&mk).unwrap();
+        assert_eq!(n, 1, "过期条目连续计数应从 1 起算");
+        let now = now_ms();
+        let remain = until.saturating_sub(now);
+        assert!(
+            remain > (ttl::MODEL_BAD - 5) * 1000 && remain <= ttl::MODEL_BAD * 1000,
+            "一次失败应只进 {0}s 档，实际剩余 {remain}ms",
+            ttl::MODEL_BAD
+        );
+        // 未过期时继续累加，达到 3 次进入硬黑名单档。
+        a2.mark_model_bad("gpt-test");
+        a2.mark_model_bad("gpt-test");
+        let (until2, n2) = *a2.model_bad.lock().get(&mk).unwrap();
+        assert_eq!(n2, 3);
+        assert!(until2.saturating_sub(now_ms()) > (ttl::MODEL_BAD - 5) * 1000);
+        assert!(until2.saturating_sub(now_ms()) <= ttl::MODEL_BAD_HARD * 1000);
     }
 }

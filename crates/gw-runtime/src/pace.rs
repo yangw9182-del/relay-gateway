@@ -127,7 +127,8 @@ pub fn note_pick(gid: &str, acct: &str, now: u64) {
     with_pace(|m| {
         prune_pace(m, now);
         let e = m.entry((gid.to_string(), acct.to_string())).or_default();
-        e.next_ok_ms = e.next_ok_ms.max(now + ACCT_PACE_GAP_MS);
+        // v0.2.505：now 接近 u64::MAX 时相加饱和，不在 debug 下 panic、也不回绕成过去时刻。
+        e.next_ok_ms = e.next_ok_ms.max(now.saturating_add(ACCT_PACE_GAP_MS));
     });
 }
 
@@ -145,7 +146,7 @@ pub fn note_rate(gid: &str, acct: &str, now: u64, pool_level: bool) {
             let exp = 1.6f64.powi(e.n.saturating_sub(1).min(3) as i32);
             ((ACCT_PACE_429_MS as f64) * exp).min(ACCT_PACE_MAX_MS as f64) as u64
         };
-        e.next_ok_ms = now + ms;
+        e.next_ok_ms = now.saturating_add(ms);
     });
     if pool_level {
         // 共享池池级 429：整组一个池子被打穿，同步推高组闸门（8787 z129_pool_feedback）。
@@ -158,7 +159,7 @@ pub fn note_ok(gid: &str, acct: &str, now: u64) {
     with_pace(|m| {
         let e = m.entry((gid.to_string(), acct.to_string())).or_default();
         e.n = 0;
-        e.next_ok_ms = now + ACCT_PACE_GAP_MS;
+        e.next_ok_ms = now.saturating_add(ACCT_PACE_GAP_MS);
     });
 }
 
@@ -189,7 +190,9 @@ fn median_rtt(ok: &[u64]) -> f64 {
     v.sort_unstable();
     let m = v.len() / 2;
     if v.len() % 2 == 0 {
-        (v[m - 1] + v[m]) as f64 / 2.0
+        // v0.2.505：两个超大 RTT 直接相加会 u64 溢出（debug panic / release 回绕成小值），
+        // 先各自转 f64 再取均值。
+        v[m - 1] as f64 / 2.0 + v[m] as f64 / 2.0
     } else {
         v[m] as f64
     }
@@ -228,7 +231,7 @@ pub fn reserve(gid: &str, now: u64) -> u64 {
         if wait >= POOL_TAIL_WAIT_MS {
             return wait;
         }
-        e.until_ms = slot + w.round() as u64;
+        e.until_ms = slot.saturating_add(w.round() as u64);
         e.nt_ms = now;
         wait
     })
@@ -251,7 +254,7 @@ pub fn gate_ok_ms(gid: &str, now: u64, rtt_ms: u64) {
                     e.ok_dts.remove(0);
                 }
             }
-            e.until_ms = e.until_ms.max(now + POOL_OK_GAP_MS);
+            e.until_ms = e.until_ms.max(now.saturating_add(POOL_OK_GAP_MS));
             e.last_ms = now;
         }
     });
@@ -265,7 +268,9 @@ pub fn gate_rate(gid: &str, now: u64) {
         e.n = (e.n + 1.0).min(8.0);
         let exp = POOL_429_GAP_ESC.powi(((e.n as i32) - 1).clamp(0, 6));
         let gap = (POOL_429_GAP_BASE_MS * exp).min(POOL_429_GAP_MAX_MS);
-        let until = now + gap.round() as u64 + jitter_ms();
+        let until = now
+            .saturating_add(gap.round() as u64)
+            .saturating_add(jitter_ms());
         e.until_ms = e.until_ms.max(until);
         e.nt_ms = now;
         e.last_ms = now;
@@ -722,5 +727,37 @@ mod tests {
         assert_eq!(reserve(g_rtt, t2), 10);
         assert_eq!(reserve(g_rtt, t2), 20);
         assert_eq!(gate_wait(g_rtt, t2), 30);
+    }
+
+    // ---------- v0.2.505：极端时间戳 / RTT 饱和 ----------
+
+    #[test]
+    fn pace_saturates_at_u64_max_and_median_handles_huge_rtt() {
+        let g = "t_505_sat";
+        let near_max = u64::MAX - 10;
+        note_pick(g, "a", near_max);
+        assert_eq!(acct_wait(g, "a", near_max), u64::MAX - near_max, "saturating to MAX");
+        assert_eq!(acct_wait(g, "a", u64::MAX), 0);
+        note_ok(g, "a", near_max);
+        assert_eq!(acct_wait(g, "a", near_max), u64::MAX - near_max);
+        note_rate(g, "a", near_max, false);
+        assert_eq!(acct_wait(g, "a", near_max), u64::MAX - near_max);
+
+        // median_rtt 偶数样本：两个超大 RTT 不得 u64 相加溢出。
+        let med = median_rtt(&[u64::MAX, u64::MAX]);
+        assert!(med.is_finite() && med > 0.0);
+        assert_eq!(median_rtt(&[]), POOL_SLOT_RTT_COLD_MS);
+        assert_eq!(median_rtt(&[10]), 10.0);
+        assert_eq!(median_rtt(&[10, 20]), 15.0);
+        assert_eq!(median_rtt(&[10, 20, 30]), 20.0);
+
+        // reserve / gate_ok_ms / gate_rate 在 now 接近 u64::MAX 时不 panic、不回绕。
+        let g2 = "t_505_gate_sat";
+        assert_eq!(reserve(g2, near_max), 0);
+        gate_ok_ms(g2, near_max, u64::MAX);
+        assert!(gate_wait(g2, near_max) <= POOL_OK_GAP_MS);
+        gate_rate(g2, near_max);
+        assert!(gate_wait(g2, near_max) <= POOL_429_GAP_MAX_MS as u64 + POOL_429_JITTER_MS);
+        let _ = reserve(g2, near_max);
     }
 }

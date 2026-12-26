@@ -638,6 +638,33 @@ fn clean_inline(s: &str) -> String {
 
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
+/// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
+/// 列序：时间（左对齐，占剩余预算）| 成功 | 失败 | 成功率（右对齐）。
+/// 优先保留时间 / 成功 / 失败 / 成功率四列，随宽度逐档收紧列宽，只有极窄（< 230px）才隐藏次要的成功率列：
+///   · ≥ 300px：成功率列 68px，成功 68 / 失败 66；
+///   · 250–300px：成功率列 62px，成功 / 失败 60；
+///   · 230–250px：成功率列 58px，成功 / 失败 56；
+///   · < 230px：隐藏成功率列，成功 / 失败 56。
+const DC_EDGE: f32 = 10.0;
+#[derive(Clone, Copy, Debug)]
+struct DetailCols {
+    ok_w: f32,
+    fail_w: f32,
+    pct_w: f32,
+}
+
+fn detail_cols(width: f32) -> DetailCols {
+    if width >= 300.0 {
+        DetailCols { ok_w: 68.0, fail_w: 66.0, pct_w: 68.0 }
+    } else if width >= 250.0 {
+        DetailCols { ok_w: 60.0, fail_w: 60.0, pct_w: 62.0 }
+    } else if width >= 230.0 {
+        DetailCols { ok_w: 56.0, fail_w: 56.0, pct_w: 58.0 }
+    } else {
+        DetailCols { ok_w: 56.0, fail_w: 56.0, pct_w: 0.0 }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
     let dark = col.dark;
@@ -820,9 +847,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             ch::vbar(p, chart, &rows, col);
         }
         "bar" => {
+            // v0.2.505：宽布局（≥300px）右侧展开「占比 %」列（成功 / 失败占窗口总请求）；窄卡片自动隐藏该列。
+            let sum_share_pct = |part: f64| -> f64 { if total > 0.0 { (part / total * 100.0).clamp(0.0, 100.0) } else { 0.0 } };
             let rows = vec![
-                ch::Row::new("成功", sum_ok, fmt_int(sum_ok as i64), Tone::Green.c500()).with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(rate))),
-                ch::Row::new("失败", sum_fail, fmt_int(sum_fail as i64), Tone::Rose.c500()).with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(sum.error_pct))),
+                ch::Row::new("成功", sum_ok, fmt_int(sum_ok as i64), Tone::Green.c500())
+                    .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(rate)))
+                    .with_share(sum_share_pct(sum_ok)),
+                ch::Row::new("失败", sum_fail, fmt_int(sum_fail as i64), Tone::Rose.c500())
+                    .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(sum.error_pct)))
+                    .with_share(sum_share_pct(sum_fail)),
             ];
             // 顶部读数条：成功率 · 失败率 · 峰值桶 · P95 桶 · 活跃均值 · 最大失败（后两项为 v0.2.504 新增 summary 字段）
             let mut strip_items: Vec<(String, String, Color32)> = vec![
@@ -902,17 +935,36 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             pt::paint_tex(p, &app.grads.band, head, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
             pt::top_hl(p, head, 6, dark_d, 0.8);
             p.hline(egui::Rangef::new(head.min.x, head.max.x), head.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
-            let show_pct = body.width() >= 250.0;
-            // 列顺序：时间 | 成功 | 失败 | 成功率（右对齐列位从右往左排，窄布局隐藏成功率）
-            let x_pct_col = head.max.x - 10.0;
-            let x_fail_col = if show_pct { x_pct_col - 62.0 } else { head.max.x - 10.0 };
-            let x_ok_col = x_fail_col - 64.0;
-            p.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
-            p.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
-            p.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
+            // v0.2.505：列宽自适应（detail_cols 纯逻辑预算）——窄宽（260–300px）隐藏次要的成功率列，
+            // 更窄（< 230px）再把成功 / 失败列距收紧；时间 / 成功 / 失败 / 成功率四列始终按列预算右对齐，不相互压盖。
+            let dc = detail_cols(body.width());
+            let show_pct = dc.pct_w > 0.0;
+            let x_pct_col = head.max.x - DC_EDGE;
+            let x_fail_col = if show_pct { x_pct_col - dc.pct_w } else { head.max.x - DC_EDGE };
+            let x_ok_col = x_fail_col - dc.fail_w;
+            // 时间列裁剪窗：只占「时间列起点 → 成功列左侧」之间的预算，长文本不会压到成功列。
+            let time_right = (x_ok_col - dc.ok_w + 4.0).max(head.min.x + 22.0);
+            let time_clip = Rect::from_min_max(Pos2::new(head.min.x + 6.0, head.min.y), Pos2::new(time_right, head.max.y));
+            let tp_head = p.with_clip_rect(time_clip);
+            tp_head.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
+            let hp_ok = p.with_clip_rect(Rect::from_min_max(Pos2::new((x_ok_col - dc.ok_w).max(head.min.x + 26.0), head.min.y), Pos2::new((x_fail_col - 2.0).max(x_ok_col), head.max.y)));
+            hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
+            let hp_fail = p.with_clip_rect(Rect::from_min_max(Pos2::new((x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0), head.min.y), Pos2::new(if show_pct { (x_pct_col - 2.0).max(x_fail_col) } else { head.max.x }, head.max.y)));
+            hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
             if show_pct {
                 p.text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), col.muted);
             }
+            // 表头列语义提示（不改常驻排版；悬停表头看口径）。
+            let _ = ui.interact(
+                Rect::from_min_max(Pos2::new(x_ok_col - dc.ok_w, head.min.y), Pos2::new((x_fail_col - 1.0).max(x_ok_col), head.max.y)),
+                egui::Id::unique(("ovm", key, "detail_col_ok")),
+                Sense::hover(),
+            ).on_hover_text("成功：该时间桶内成功完成的请求数");
+            let _ = ui.interact(
+                Rect::from_min_max(Pos2::new(x_fail_col - dc.fail_w, head.min.y), Pos2::new(if show_pct { (x_pct_col - dc.pct_w).max(x_fail_col) } else { head.max.x }, head.max.y)),
+                egui::Id::unique(("ovm", key, "detail_col_fail")),
+                Sense::hover(),
+            ).on_hover_text("失败：该时间桶内最终失败的请求数");
             let mut yy = head.max.y + 12.0;
             let rh = 20.0;
             let hover_pos = ui.ctx().pointer_hover_pos().filter(|hp| body.contains(*hp));
@@ -936,9 +988,18 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     hover_row = Some((row, ri));
                 }
                 let bt = b.1 + b.2;
-                p.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, fmt_hm(b.0), f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
-                p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, fmt_int(b.1 as i64), fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
-                p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, fmt_int(b.2 as i64), fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                // v0.2.505：单元格按列预算裁剪 + fit_text，读数不会溢出到相邻列。
+                let row_clip = |x0: f32, x1: f32| Rect::from_min_max(Pos2::new(x0, row.min.y), Pos2::new(x1.max(x0 + 1.0), row.max.y));
+                let tp = p.with_clip_rect(row_clip(body.min.x + 6.0, time_right));
+                let ttxt = fit_text(p, &fmt_hm(b.0), (time_right - (body.min.x + 13.0) - 2.0).max(12.0), &f);
+                tp.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, &ttxt, f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
+                let ok_s = fit_text(p, &fmt_int(b.1 as i64), (dc.ok_w - 4.0).max(12.0), &fm);
+                let ok_p = p.with_clip_rect(row_clip((x_ok_col - dc.ok_w).max(body.min.x + 24.0), (x_fail_col - 3.0).max(x_ok_col)));
+                ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
+                let fail_s = fit_text(p, &fmt_int(b.2 as i64), (dc.fail_w - 4.0).max(12.0), &fm);
+                let fail_r = if show_pct { (x_pct_col - dc.pct_w - 3.0).max(x_fail_col) } else { body.max.x - 1.0 };
+                let fail_p = p.with_clip_rect(row_clip((x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0), fail_r));
+                fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
                 if show_pct {
                     if bt > 0.0 {
                         let pct = (b.1 / bt * 100.0).clamp(0.0, 100.0);
@@ -974,7 +1035,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let b = rev[ri];
                 let bt = b.1 + b.2;
                 let ok_p = if bt > 0.0 { (b.1 / bt * 100.0) as f32 } else { 0.0 };
-                let w = 208.0f32.min(body.width() - 4.0).max(120.0);
+                // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
+                let w = 208.0f32.min((body.width() - 4.0).max(0.0)).clamp(96.0, 208.0).min((body.width() - 4.0).max(96.0));
                 let h = 44.0;
                 let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
                 // v0.2.504：浮层高度 +12 给第三行「较活跃均值 / 成功·失败占比」补充信息；
@@ -989,8 +1051,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let br = ch::glass_tip(p, br, col, col.accent, 7);
                 let tf = pt::ui_font(10.3);
                 let bf = pt::bold_font(10.8);
-                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, fmt_hm(b.0), tf.clone(), col.muted);
-                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 11.5), Align2::RIGHT_CENTER, format!("共 {} 次", fmt_int(bt.round() as i64)), bf.clone(), col.ink);
+                // v0.2.505：首行 / 第 3 行两侧读数按可用宽度 fit_text 截断，窄浮层（96–130px）下不再互相压盖。
+                let half_l = ((w - 16.0) * 0.42).max(30.0);
+                let half_r = ((w - 16.0) * 0.54).max(40.0);
+                let time_s = fit_text(p, &fmt_hm(b.0), half_l, &tf);
+                let tot_s = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
+                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, &time_s, tf.clone(), col.muted);
+                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 11.5), Align2::RIGHT_CENTER, &tot_s, bf.clone(), col.ink);
                 // 占比条：成功绿 + 失败玫瑰（两端圆角胶囊，分段间 1px 缝）
                 let bx0 = br.min.x + 8.0;
                 let bw = w - 16.0;
@@ -1015,9 +1082,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         }
                     }
                 }
-                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), tf.clone(), pt::mix(Tone::Green.c500(), col.ink, 0.18));
+                let ok_line = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
+                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, 0.18));
                 let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
-                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, 0.18));
+                let fail_line = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
+                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, 0.18));
                 // 第三行：与活跃均值对比（该桶是否高于窗口均值），窄宽自动省略右侧补充。
                 let avg_txt = if sum.peak_avg > 0.0 && bt > 0.0 {
                     let ratio = bt / sum.peak_avg;
@@ -1255,13 +1324,22 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let sla_rate_b = jf(&sla_b, "success_pct");
             let sla_share_b = jf(&sla_b, "primary_share_pct");
             let mut rows = Vec::new();
+            // v0.2.505：与 SLA 卡语言一致 —— 请求成功率行补「尝试级」补充浮层（成功 / 失败拆分），
+            // 地区出口数行补「占活跃出口」占比列（宽布局展开、窄卡片自动隐藏）。
+            // 百分比行（成功率 / 承接占比 / 存活率 / 健康度）沿用既有口径，不改 value 语义。
             if sla_att_b > 0.0 {
-                rows.push(ch::Row::new(
+                let sla_fail_b = jf(&sla_b, "fail");
+                let r = ch::Row::new(
                     "请求成功率",
                     sla_rate_b,
                     format!("{sla_rate_b:.1}%（{} / {}）", fmt_compact(sla_ok_b), fmt_compact(sla_att_b)),
                     if sla_rate_b >= 85.0 { Tone::Green.c500() } else if sla_rate_b >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() },
-                ));
+                );
+                rows.push(r.with_hint(format!(
+                    "尝试级口径：成功 {} · 最终失败 {}",
+                    fmt_compact(sla_ok_b),
+                    fmt_compact(if sla_fail_b > 0.0 { sla_fail_b } else { (sla_att_b - sla_ok_b).max(0.0) })
+                )));
             }
             if sla_ok_b > 0.0 {
                 rows.push(ch::Row::new("商汤主力承接", sla_share_b, format!("{sla_share_b:.1}%"), Tone::Violet.c500()));
@@ -1269,10 +1347,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             rows.push(ch::Row::new("站点存活率", site_ratio, format!("{site_ratio:.0}%"), Tone::Green.c500()));
             rows.push(ch::Row::new("出口健康度", proxy_health, format!("{proxy_health:.0}%"), Tone::Blue.c500()));
             rows.push(ch::Row::new("签到异常", failing as f64, format!("{failing} 站"), if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c500() }));
+            let ctry_total: f64 = countries.iter().map(|x| jf(x, "n")).sum::<f64>().max(1.0);
             for c in countries.iter().take(4) {
                 let c_code = jstr(c, "code");
                 let c_disp = if c_code.is_empty() || c_code == "??" { "未知".to_string() } else { c_code.to_string() };
-                rows.push(ch::Row::new(c_disp, jf(c, "n"), fmt_int(jf(c, "n") as i64), Tone::Violet.c500()));
+                rows.push(ch::Row::new(c_disp, jf(c, "n"), fmt_int(jf(c, "n") as i64), Tone::Violet.c500()).with_share(jf(c, "n") / ctry_total * 100.0));
             }
             // v0.2.500：条形视图顶部成功率 / 失败率小字摘要（请求级；无请求数据时显示站点存活率），
             // 全部行放不下时只在高度足够时占一行，避免挤压无效行。

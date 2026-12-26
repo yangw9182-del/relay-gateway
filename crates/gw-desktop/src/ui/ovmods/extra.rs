@@ -282,9 +282,10 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             );
             let plot = if body.height() >= 68.0 && !center_sub.is_empty() {
                 let lr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + 1.0), Pos2::new(body.max.x, body.min.y + 25.0));
-                pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+                // v0.2.505：图例条描边略提亮，深色主题下与卡片底拉开层次。
+                pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.border, if dark { 0.72 } else { 0.60 })));
                 pt::top_hl(p, lr, 6, dark, 0.8);
-                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.82 } else { 0.75 })));
                 let cy = lr.center().y;
                 let bg_c = Pos2::new(lr.min.x + 12.0, cy);
                 p.circle_filled(bg_c, 5.6, pt::a(lc, if dark { 0.20 } else { 0.14 }));
@@ -362,11 +363,12 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }),
                     );
                 } else if i + 1 < nrows {
-                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, 0.30)));
+                    // v0.2.505：行间发丝线在深色主题下略提一档，长列表横向对行更清楚。
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, if dark { 0.42 } else { 0.30 })));
                 }
                 // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行。
                 if !hov && i % 2 == 1 {
-                    p.rect_filled(row_r.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(6), pt::a(col.ink, if dark { 0.028 } else { 0.018 }));
+                    p.rect_filled(row_r.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(6), pt::a(col.ink, if dark { 0.036 } else { 0.018 }));
                 }
                 // 排名：前三名玻璃序号徽章（语义色），其余弱化数字。
                 let rx = body.min.x + 13.0;
@@ -485,8 +487,6 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         buckets[idx].1 += 1.0;
         buckets[idx].2 += jf(g, "alive");
     }
-    let show_alive = true;
-    let total_sites: f64 = buckets.iter().map(|b| b.1).sum();
     let total_alive: f64 = buckets.iter().map(|b| b.2).sum();
     let sub = if d.groups.is_empty() { "正在采样站点…".to_string() } else { format!("已采样 {} 个启用站点 · 活号合计 {}", fmt_int(d.groups.len() as i64), fmt_int(total_alive as i64)) };
     let body_top = head(app, ui, col, p, r, key, "站点分级与活号分布", &sub, &["column", "bar", "donut", "detail"], mode, out);
@@ -501,15 +501,12 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let rows: Vec<ch::Row> = buckets
         .iter()
         .filter(|b| b.1 > 0.0)
-        .enumerate()
-        .map(|(i, b)| {
-            let v = if show_alive { b.2 } else { b.1 };
+        .map(|b| {
+            let v = b.2;
             let txt = if mode == "detail" { format!("{} 站 · {} 活号", fmt_int(b.1 as i64), fmt_int(b.2 as i64)) } else { format!("{} 站 · {} 活", fmt_int(b.1 as i64), fmt_int(b.2 as i64)) };
-            let _ = i;
-            ch::Row::new(b.0, v, txt, ch::hue(idx_of(b.0)), )
+            ch::Row::new(b.0, v, txt, ch::hue(idx_of(b.0)))
         })
         .collect();
-    let _ = total_sites;
     let main = fmt_int(total_alive as i64);
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &main, "活号");
     // v0.2.504：链接脚注上方补发丝分隔线，与主体图表留出呼吸节奏。
@@ -549,6 +546,12 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             let mut txt = format!("{} 次 · 成功 {}", fmt_compact(att), fmt_compact(ok));
             if att > 0.0 {
                 txt.push_str(&format!(" · {:.1}%", jf(x, "success_pct")));
+            }
+            // v0.2.505：追加后端 v0.2.504 路由失败字段（fail / fail_pct）；缺失或为 0 时沿用旧文案。
+            let fail_n = jf(x, "fail");
+            if x.get("fail_pct").is_some() || fail_n > 0.0 {
+                let fp = if x.get("fail_pct").is_some() { jf(x, "fail_pct").clamp(0.0, 100.0) } else if att > 0.0 { fail_n / att * 100.0 } else { 0.0 };
+                txt.push_str(&format!(" · 失败 {}（{:.1}%）", fmt_compact(fail_n), fp));
             }
             let pshare = jf(x, "primary_share_pct");
             let p50 = jf(x, "t2s_p50_ms");
@@ -699,21 +702,28 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let on = app.ov_fail_only;
-    if resp.hovered() || on {
+    // v0.2.505：悬停反馈改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），避免瞬切。
+    let fh = ui.ctx().animate_bool_with_time(resp.id.with("fh"), resp.hovered(), 0.12);
+    let hov_a = fh.max(if on { 1.0 } else { 0.0 });
+    if hov_a > 0.004 {
         if on {
-            pt::glow(p, tr, 7, Tone::Rose.c500(), if dark { 0.20 } else { 0.12 }, 8);
-            pt::shadow(p, tr, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 }));
+            pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh, 8);
+            pt::shadow(p, tr, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * fh));
         }
-        let base_fill = if on { pt::a(Tone::Rose.c500(), if dark { 0.16 } else { 0.10 }) } else { pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 }) };
-        pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.32 }) } else { pt::a(col.accent, 0.42) }));
+        let base_fill = if on {
+            pt::a(Tone::Rose.c500(), if dark { 0.16 } else { 0.10 })
+        } else {
+            pt::mix(col.surface, col.accent, (if dark { 0.10 } else { 0.06 }) * fh)
+        };
+        pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.32 }) } else { pt::a(col.accent, 0.42 * fh) }));
         // 玻璃渐隐：上沿贴色、下沿透明，配合渐隐顶部高光。
         pt::grad_rect_v(
             p,
             tr.shrink2(Vec2::new(4.0, 2.0)),
-            if on { pt::a(Tone::Rose.c500(), if dark { 0.10 } else { 0.06 }) } else { pt::a(col.accent, if dark { 0.08 } else { 0.05 }) },
+            if on { pt::a(Tone::Rose.c500(), if dark { 0.10 } else { 0.06 }) } else { pt::a(col.accent, (if dark { 0.08 } else { 0.05 }) * fh) },
             if on { pt::a(Tone::Rose.c500(), 0.0) } else { pt::a(col.accent, 0.0) },
         );
-        pt::top_hl(p, tr, 7, dark, 0.8);
+        pt::top_hl(p, tr, 7, dark, 0.8 * hov_a);
     }
     let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 10.0, tr.center().y), Vec2::splat(14.0));
     if on {
@@ -736,8 +746,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         Pos2::new(box_r.max.x + 6.0, tr.center().y),
         Align2::LEFT_CENTER,
         "只看失败",
-        if on { pt::bold_font(11.0) } else if resp.hovered() { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
-        if on { Tone::Rose.c600() } else if resp.hovered() { col.ink } else { col.muted },
+        if on { pt::bold_font(11.0) } else if hov_a > 0.5 { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
+        if on { Tone::Rose.c600() } else { pt::mix(col.muted, col.ink, hov_a) },
     );
     if resp.clicked() {
         app.ov_fail_only = !on;

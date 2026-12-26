@@ -180,18 +180,20 @@ impl HistStore {
                             continue;
                         };
                         let Ok(h) = h_str.parse::<u64>() else { continue };
-                        if cur_h.saturating_sub(h) > MAX_TOK_HOURS {
+                        // 未来小时桶（时钟回拨/脏文件）不能永久驻留：旧条件只看
+                        // cur_h.saturating_sub(h)，未来值恒为 0 永不淘汰。
+                        if h > cur_h || cur_h.saturating_sub(h) > MAX_TOK_HOURS {
                             continue;
                         }
                         let e = inner.tok.entry(h).or_insert((0, 0));
-                        e.0 += a;
-                        e.1 += b;
+                        e.0 = e.0.saturating_add(a);
+                        e.1 = e.1.saturating_add(b);
                     } else {
                         let Some((gm, h_str)) = k.rsplit_once('|') else {
                             continue;
                         };
                         let Ok(h) = h_str.parse::<u64>() else { continue };
-                        if cur_h.saturating_sub(h) > MAX_HIST_HOURS {
+                        if h > cur_h || cur_h.saturating_sub(h) > MAX_HIST_HOURS {
                             continue;
                         }
                         if let Some((gid, model)) = gm.split_once('|') {
@@ -409,12 +411,14 @@ impl HistStore {
     }
 
     pub fn matrix(&self, win_secs: u64) -> Vec<MatrixRow> {
-        let min_h = now_hour().saturating_sub(win_secs.max(3600) / 3600);
+        let cur_h = now_hour();
+        let min_h = cur_h.saturating_sub(win_secs.max(3600) / 3600);
         let mut agg: HashMap<(Arc<str>, Arc<str>), (u64, u64)> = HashMap::new();
         {
             let g = self.inner.lock();
             for ((gid, model, h), (ok, fail)) in &g.hist {
-                if *h < min_h {
+                // 同时排除窗口之前与未来小时（未来桶不得出现在当前窗口里）。
+                if *h < min_h || *h > cur_h {
                     continue;
                 }
                 let e = agg.entry((gid.clone(), model.clone())).or_insert((0, 0));
@@ -424,20 +428,29 @@ impl HistStore {
         }
         let mut rows: Vec<MatrixRow> = agg
             .into_iter()
-            .filter(|(_, (ok, fail))| ok + fail > 0)
-            .map(|((gid, model), (ok, fail))| {
-                let tot = ok + fail;
+            .filter_map(|((gid, model), (ok, fail))| {
+                let tot = ok.saturating_add(fail);
+                if tot == 0 {
+                    return None;
+                }
                 let rate = ((ok as f64) * 100.0 / (tot as f64) * 10.0).round() / 10.0;
-                MatrixRow {
+                Some(MatrixRow {
                     gid: gid.to_string(),
                     model: model.to_string(),
                     ok,
                     fail,
                     rate,
-                }
+                })
             })
             .collect();
-        rows.sort_by(|a, b| (b.ok + b.fail).cmp(&(a.ok + a.fail)));
+        // 总量降序；并列时按 gid/model 升序固定次序，避免 HashMap 迭代顺序导致
+        // `/api/stats/matrix` 的 `.take(500)` 截断结果在两次轮询间漂移。
+        rows.sort_by(|a, b| {
+            b.ok.saturating_add(b.fail)
+                .cmp(&a.ok.saturating_add(a.fail))
+                .then_with(|| a.gid.cmp(&b.gid))
+                .then_with(|| a.model.cmp(&b.model))
+        });
         rows
     }
 
@@ -629,5 +642,77 @@ mod tests {
         assert!(o["success_pct"].is_number(), "极端值下 success_pct 仍是有限数: {o}");
         assert_eq!(o["success_pct"], 100.0);
         assert_eq!(o["fail"], 0);
+    }
+
+    // ---------- v0.2.505 ----------
+
+    #[test]
+    fn open_skips_future_hour_buckets_and_matrix_is_deterministic() {
+        let path = std::env::temp_dir().join(format!(
+            "gw_hist_505_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let cur_h = super::now_hour();
+        let future_h = cur_h + 500_000;
+        // 脏文件里的「未来小时」桶：旧逻辑按 saturating_sub 判定永远不为过期，
+        // 永久驻留内存，且会被 matrix() 的 `*h < min_h` 过滤放进来。
+        let json_body = format!(
+            r#"{{
+                "g1|future-model|{future_h}": [100, 0],
+                "g1|past-model|{cur_h}": [3, 1],
+                "T|g1|{future_h}": [99999, 5]
+            }}"#
+        );
+        std::fs::write(&path, json_body).unwrap();
+        let h = HistStore::open(&path);
+        let rows = h.matrix(30 * 24 * 3600);
+        assert!(
+            rows.iter().all(|r| r.model != "future-model"),
+            "未来小时桶不得进入 matrix: {rows:?}"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "past-model");
+        assert_eq!((rows[0].ok, rows[0].fail), (3, 1));
+        // tokentrend 的总量来自当前小时序列，未来小时桶不应被统计进来。
+        let tr = h.tokentrend(3600, None);
+        assert_eq!(tr.total_tokens, 0, "未来小时的 token 桶必须被丢弃");
+        assert_eq!(tr.total_reqs, 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn matrix_ties_sorted_by_gid_then_model() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_505__.json"));
+        let s = RouteSample {
+            primary: true,
+            ok: true,
+            ms: 100,
+            stream: false,
+            ttft_ms: 0,
+            total_ms: 100,
+            gen_ms: 100,
+            attempt: 1,
+            completion_tokens: 0,
+        };
+        // 三组同票（ok=1）记录，写入顺序故意打乱；输出必须按 (gid, model) 升序固定。
+        h.record("g_b", "m2", true);
+        h.record("g_b", "m1", true);
+        h.record("g_a", "m9", true);
+        h.record_route("m_route", &s);
+        let rows = h.matrix(3600 * 24);
+        // 至少包含 hist 的三条（按 gid,model 升序）；route 样本不进 hist。
+        let keys: Vec<(String, String)> = rows.iter().map(|r| (r.gid.clone(), r.model.clone())).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("g_a".to_string(), "m9".to_string()),
+                ("g_b".to_string(), "m1".to_string()),
+                ("g_b".to_string(), "m2".to_string()),
+            ]
+        );
     }
 }

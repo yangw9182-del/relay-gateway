@@ -85,7 +85,17 @@ impl CallHistStore {
             tx: Mutex::new(None),
         });
         if on {
-            store.ensure_writer();
+            let s = store.clone();
+            // v0.2.505：若 open_lazy 时 tokio runtime 就绪则直接建 writer（与旧行为一致）；
+            // 否则（启动早于 runtime）由后台兜底线程稍后重试，避免「已开启但永远不落库」。
+            if tokio::runtime::Handle::try_current().is_err() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    s.ensure_writer();
+                });
+            } else {
+                store.ensure_writer();
+            }
         }
         store
     }
@@ -129,6 +139,15 @@ impl CallHistStore {
     pub fn record(&self, rec: CallRecord, provider: String, cost_usd: f64) {
         if !self.is_enabled() {
             return;
+        }
+        // v0.2.505：若 tx 尚未建立（例如 open_lazy 时 runtime 未就绪，兜底线程还没跑到），
+        // 先尝试懒建一次再投递；仍在同步上下文里就放弃这一次（保持不阻塞调用方）。
+        {
+            let guard = self.tx.lock();
+            if guard.is_none() {
+                drop(guard);
+                self.ensure_writer();
+            }
         }
         if let Some(tx) = self.tx.lock().as_ref() {
             let _ = tx.try_send(HistRow {
@@ -175,7 +194,12 @@ impl CallHistStore {
                     buf.clear();
                     continue;
                 };
-                let _ = c.execute_batch("BEGIN IMMEDIATE");
+                if c.execute_batch("BEGIN IMMEDIATE").is_err() {
+                    // 开事务失败（旧快照/磁盘只读等）：丢弃本批而不是在自动提交态下
+                    // 裸跑 INSERT 再被 ROLLBACK 报错，保持与旧逻辑「写失败不落半截」一致。
+                    buf.clear();
+                    continue;
+                }
                 {
                     let mut stmt = match c.prepare_cached(
                         "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
@@ -227,7 +251,11 @@ impl CallHistStore {
                         params![max_rows as i64],
                     );
                 }
-                let _ = c.execute_batch("COMMIT");
+                if c.execute_batch("COMMIT").is_err() {
+                    // 提交失败（只读/磁盘满/锁冲突）：回滚整批，避免事务悬挂后
+                    // 下一轮 `BEGIN IMMEDIATE` 报 "cannot start a transaction within a transaction"。
+                    let _ = c.execute_batch("ROLLBACK");
+                }
             }
         });
     }
@@ -307,8 +335,10 @@ impl CallHistStore {
         let mut lats: Vec<u64> = Vec::new();
         // 取最近 5 万条成功样本（按自增 id 倒序），再排序取分位。
         // 旧写法 `ORDER BY ms DESC LIMIT 50000` 在超过 5 万条时只留下最慢的一批，分位会偏高。
+        // v0.2.505：按 `total_ms > 0 ? total_ms : ms` 取样本（total_ms 是请求级端到端
+        // 耗时，ms 只是本次尝试耗时；老库 total_ms 默认 0 自动回退到 ms，口径向后兼容）。
         if let Ok(mut stmt) = conn.prepare(&format!(
-            "SELECT ms FROM call_history {ok_where} ORDER BY id DESC LIMIT 50000"
+            "SELECT CASE WHEN total_ms > 0 THEN total_ms ELSE ms END AS lat FROM call_history {ok_where} ORDER BY id DESC LIMIT 50000"
         )) {
             if let Ok(it) = stmt.query_map(args.as_slice(), |r| r.get::<_, i64>(0)) {
                 lats = it.flatten().filter(|v| *v > 0).map(|v| v as u64).collect();
@@ -324,11 +354,8 @@ impl CallHistStore {
         let fail_n = summary.get("fail").and_then(Value::as_i64).unwrap_or(0);
         let ok_i = summary.get("ok").and_then(Value::as_i64).unwrap_or(0);
         let total_i = summary.get("total").and_then(Value::as_i64).unwrap_or(0);
-        let recovery_rate = if recovered + fail_n > 0 {
-            recovered as f64 * 100.0 / (recovered + fail_n) as f64
-        } else {
-            0.0
-        };
+        // v0.2.505：恢复率分母用饱和加，避免极端合计时 i64 相加溢出（debug 下 panic）。
+        let recovery_rate = recovery_rate_pct(recovered, fail_n);
         let pct = |n: i64| -> f64 {
             if total_i > 0 {
                 (n as f64 * 1000.0 / total_i as f64).round() / 10.0
@@ -598,6 +625,19 @@ fn open_ro(db_path: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("打开 call_history.db 失败: {e}"))
 }
 
+/// 抢救恢复率（0–100，1 位小数）：`recovered` 为被前序失败救回的成功数，
+/// `fail` 为最终失败数；分母 = recovered + fail（与 `admin::CallSummaryAcc`、
+/// `history::RouteMetric` 的 recovery_rate_pct 同口径，饱和加避免 i64 溢出）。
+fn recovery_rate_pct(recovered: i64, fail: i64) -> f64 {
+    let rec = recovered.max(0) as u64;
+    let den = rec.saturating_add(fail.max(0) as u64);
+    if den == 0 {
+        0.0
+    } else {
+        ((rec as f64 * 1000.0 / den as f64).round()) / 10.0
+    }
+}
+
 fn empty_summary() -> Value {
     json!({
         "total": 0, "ok": 0, "fail": 0, "fail_attempts": 0, "attempts": 0, "avg_ms": 0.0, "ttft_avg_ms": 0.0,
@@ -621,6 +661,15 @@ fn empty_page(enabled: bool) -> Value {
 fn nearest_rank_pct(sorted: &[u64], p: f64) -> u64 {
     if sorted.is_empty() {
         return 0;
+    }
+    // v0.2.505：NaN / 负值 / 0 百分位夹到首个元素，+Inf / >=100 夹到末元素
+    // （与 history::RouteMetric::percentile_sorted 同口径；旧写法 NaN as usize == 0
+    // 会返回最小值看似正常，+Inf 也靠 saturating_sub 碰巧兜住，这里显式处理更稳）。
+    if p.is_nan() || p <= 0.0 {
+        return sorted[0];
+    }
+    if p >= 100.0 {
+        return sorted[sorted.len() - 1];
     }
     let n = sorted.len();
     let idx = ((p / 100.0 * n as f64).ceil() as usize)
@@ -649,6 +698,17 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
+/// CSV 公式注入防护（OWASP）：以 `= + - @ \t \r` 开头的自由文本字段（错误信息、
+/// 备注、模型名等来自上游/配置的不可信内容）在 Excel/WPS 打开会被当公式执行。
+/// 仅在字段开头插入单引号；数字/布尔列不经过本函数，正常值逐字节不变。
+fn csv_formula_guard(s: &str) -> String {
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{}", s)
+    } else {
+        s.to_string()
+    }
+}
+
 fn csv_line(r: &Value) -> String {
     let g = |k: &str| -> String {
         r.get(k)
@@ -663,34 +723,36 @@ fn csv_line(r: &Value) -> String {
     let time = fmt_ts_local(ts);
     let b = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
     let n = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0).to_string();
+    // 自由文本列走公式注入防护；数值/布尔列与 time 不经过它（正常数据逐字节不变）。
+    let t = |k: &str| csv_formula_guard(&g(k));
     [
         ts.to_string(),
         time,
-        g("gid"),
-        g("provider"),
-        g("model"),
-        g("account"),
+        t("gid"),
+        t("provider"),
+        t("model"),
+        t("account"),
         b("stream").to_string(),
         n("ms"),
         b("ok").to_string(),
         n("status"),
-        g("protocol"),
-        g("req_model"),
-        g("real_model"),
+        t("protocol"),
+        t("req_model"),
+        t("real_model"),
         n("ttft_ms"),
         n("prompt_tokens"),
         n("completion_tokens"),
         n("cached_tokens"),
-        g("client_key"),
-        g("proxy"),
+        t("client_key"),
+        t("proxy"),
         n("attempt"),
-        g("err_kind"),
+        t("err_kind"),
         format!("{:.6}", r.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)),
         n("total_ms"),
         n("gen_ms"),
         g("gen_tps"),
         b("recovered").to_string(),
-        g("note"),
+        t("note"),
     ]
     .into_iter()
     .map(|s| csv_escape(&s))
@@ -1000,6 +1062,115 @@ mod tests {
         assert_eq!(csv_escape("crlf\r\nend"), "\"crlf\r\nend\"");
     }
 
+    // ---------- v0.2.505 ----------
+
+    #[test]
+    fn csv_formula_guard_prefixes_dangerous_text_and_keeps_plain_byte_identical() {
+        assert_eq!(csv_formula_guard("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(csv_formula_guard("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+        assert_eq!(csv_formula_guard("-2+3"), "'-2+3");
+        assert_eq!(csv_formula_guard("@SUM(1,2)"), "'@SUM(1,2)");
+        assert_eq!(csv_formula_guard("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_formula_guard("\r=1+1"), "'\r=1+1");
+        // 普通值逐字节不变（含中文、空串、正常模型名、负号不在首位的值）。
+        for s in ["", "gpt-4o", "claude-sonnet", "中文备注", "a-b", "  =1"] {
+            assert_eq!(csv_formula_guard(s), s, "{s:?}");
+        }
+        // 既有 26 列顺序/表头不变：普通行的 csv_line 逐字节与旧版一致。
+        let row = json!({
+            "ts": 1_700_000_000_000i64,
+            "gid": "g1", "provider": "api.openai.com", "model": "gpt-4o", "account": "acct1",
+            "stream": false, "ms": 500, "ok": true, "note": "", "protocol": "chat",
+            "req_model": "gpt-4o", "real_model": "gpt-4o", "status": 200, "ttft_ms": 0,
+            "prompt_tokens": 1, "completion_tokens": 2, "cached_tokens": 0,
+            "client_key": "", "proxy": "direct", "attempt": 1, "err_kind": "",
+            "cost_usd": 0.5, "total_ms": 500, "gen_ms": 500, "gen_tps": 4.0, "recovered": false,
+        });
+        let line = csv_line(&row);
+        assert_eq!(line.split(',').count(), 27, "26 列 + 1（time 无逗号）: {line}");
+        assert!(line.starts_with("1700000000000,"), "{line}");
+        assert!(line.contains(",gpt-4o,acct1,false,500,true,200,chat,gpt-4o,gpt-4o,0,1,2,0,,direct,1,,0.500000,500,500,4.0,false,"), "{line}");
+        // 公式开头的 note 加上单引号且若含逗号仍正确转义。
+        let mut evil = row.clone();
+        evil["note"] = json!("=HYPERLINK(\"http://x\",\"click\")");
+        let e = csv_line(&evil);
+        assert!(e.ends_with(",\"'=HYPERLINK(\"\"http://x\"\",\"\"click\"\")\""), "{e}");
+        // 数值列负数不受影响（如 time 不经过 guard，cost_usd 固定 6 位小数）。
+        let mut neg = row.clone();
+        neg["ts"] = json!(-1i64);
+        neg["cost_usd"] = json!(-0.25);
+        let nl = csv_line(&neg);
+        assert!(nl.starts_with("-1,"), "{nl}");
+        assert!(nl.contains(",-0.250000,"), "{nl}");
+    }
+
+    #[test]
+    fn recovery_rate_pct_saturates_and_matches_admin_shape() {
+        assert_eq!(recovery_rate_pct(0, 0), 0.0);
+        assert_eq!(recovery_rate_pct(0, 5), 0.0);
+        assert_eq!(recovery_rate_pct(3, 1), 75.0);
+        assert_eq!(recovery_rate_pct(1, 2), 33.3);
+        assert_eq!(recovery_rate_pct(2, 1), 66.7);
+        // 负数（防御）当 0；极大值饱和不 panic、不 NaN。
+        assert_eq!(recovery_rate_pct(-9, -9), 0.0);
+        assert_eq!(recovery_rate_pct(i64::MAX, i64::MAX), 50.0);
+        assert_eq!(recovery_rate_pct(i64::MAX, 0), 100.0);
+        // 空 summary 也带该字段且为 0。
+        assert_eq!(empty_summary()["recovery_rate_pct"], 0.0);
+    }
+
+    #[test]
+    fn query_p99_and_ok_n_use_total_ms_with_fallback_to_ms() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_505_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mk = |ts: u64, ms: u64, total_ms: u64| {
+                let mut r = CallRecord::default();
+                r.ts = ts;
+                r.gid = "g1".into();
+                r.model = "m".into();
+                r.account = "acct1".into();
+                r.ok = true;
+                r.status = 200;
+                r.ms = ms;
+                r.total_ms = total_ms;
+                r
+            };
+            // 1) 新记录：ms(尝试耗时)=100 但 total_ms(端到端)=400，应取 400。
+            store.record(mk(1_700_000_000_000, 100, 400), "p".into(), 0.0);
+            // 2) 老库兼容：total_ms=0（旧 schema 默认）回退到 ms=200。
+            store.record(mk(1_700_000_000_100, 200, 0), "p".into(), 0.0);
+            // 3) ms=0 而 total_ms>0 也应被计入（旧逻辑按 ms>0 过滤会把它整个丢掉）。
+            store.record(mk(1_700_000_000_200, 0, 800), "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let v = store.query(&CallHistQuery::default());
+        assert_eq!(v["total"], 3, "{v}");
+        let s = &v["summary"];
+        // 样本应为 [200, 400, 800]，ok_n=3，p50=400，p99=800。
+        assert_eq!(s["ok_n"], 3, "{s}");
+        assert_eq!(s["t2s_p50_ms"], 400, "{s}");
+        assert_eq!(s["t2s_p99_ms"], 800, "{s}");
+        assert_eq!(s["success_pct"], 100.0);
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn build_where_saturates_from_to_and_query_tolerates_max_offset() {
         use rusqlite::types::Value as Sql;
@@ -1063,6 +1234,12 @@ mod tests {
         assert_eq!(nearest_rank_pct(&v, 99.0), 50);
         assert_eq!(nearest_rank_pct(&v, 0.0), 10);
         assert_eq!(nearest_rank_pct(&v, 100.0), 50);
+        // v0.2.505：NaN / 负 / +Inf / >100 与 history::percentile_sorted 同口径夹到端点。
+        assert_eq!(nearest_rank_pct(&v, f64::NAN), 10);
+        assert_eq!(nearest_rank_pct(&v, -5.0), 10);
+        assert_eq!(nearest_rank_pct(&v, f64::INFINITY), 50);
+        assert_eq!(nearest_rank_pct(&v, 150.0), 50);
+        assert_eq!(nearest_rank_pct(&v, f64::NEG_INFINITY), 10);
     }
 
     #[test]
