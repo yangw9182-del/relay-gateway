@@ -67146,3 +67146,41 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 本机按用户要求（2026-12-27 00:53）不再执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `51998832168`，build 任务 success）完成；警告基线预期持平（gw-desktop 109 条：`Id::new` 弃用 102 条含 ovmods 既有 tooltip 弃用 3 条 + `vertical_align` 3 条 + 其余 4 条；gw-api 1 条 `ScopedGate`），以 CI 日志为准；本地未复测。
 - 截图 `screen176.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.526）：顶栏 Logo、接口胶囊 127.0.0.1:8790、搜索框「快速定位站点 / 模型…」、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏徽章「接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 1,645 / 代理出口池 3,904」，当前「运行概览」项高亮；底部遥测卡「Rust 引擎在线 v0.2.526 / 监听地址 127.0.0.1:8790 / 连续运行 4 分 36 秒」，左下「雅白云母 / 配置目录」按钮正常；控制总览卡（服务运行中 / 号池：全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常，状态胶囊半透明细边；模块标题栏「模块管理 14 块」、右上「全部模块 / 极简视图 / 成本视图 / 运维视图 / 动效」切换正常；核心指标五瓦片（1.2 万 /2.0 万，副文「启用 2.0 万站，存活率 57%」+ 绿色进度条；1.4 万；3,230，副文「支持多站点模糊别名路由」；3,904，副文「库存 24 万，国内 55 节点」；1,645 /2.8 万，副文「普通约 1790 亿 tok · 今日 +8.1 亿」）标题与超大数值完整不截断；请求吞吐趋势卡（折线视图）读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (03:51) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 · 最…」核心读数全部可见、省略号收敛在卡片右缘；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 03:25–03:53，绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注完整可见 + 发光端点，脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 03:54」；健康度与出口分布卡（环形视图）：环形图中心「69.2%」+「成功率」完整，内沿细刻度小半径自动收敛不越界，三层图例（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 无异常」，右上 pct_pill「成功 69.2%」；活跃代理地区 Top 5 五行完整：GB 1,405 / US 482 / 未知 439 / ID 249 / NL 122，右上「管理出口 →」；整体无回归。（注：截图前 _unmin519.py 检查 IsIconic=0，直接 shot.py 抓取成功，尺寸 1891×1010，抓完自动收回托盘。）
 - 本版内容（§4.629.2）：A 图表（`ui/ovcharts.rs` 173857 B 2792 行 + `ui/ovmods.rs` 157480 B 2378 行）：ovcharts 文件头补 v0.2.526 变更记录；`hbar` 悬停浮层的 `w` 复用 L1007 的 `w_cap`（L1080-1081，去掉重复的 `(rect.width() - 4.0).max(24.0)`）；`vbar` 悬停浮层新增 `w_cap = (rect.width() - 4.0).max(24.0)`，标签预算与浮层宽度同源 `(w_cap - 19.0).clamp(12.0, 130.0)`（L1502-1503），L1515 的 `w` 复用 `w_cap`（窄卡浮层与文字同步收敛，不再伸出卡片）；空态胶囊宽改为 `(tw + 32.0).min(rect.width() - 8.0).max(12.0)`（L2706，极窄容器不再被固定下限 24 撑出界），无信标时 `cw < 28` 左右留白 8 → 3（L2729-2730，避免裁剪窗退化致文字不可见）；`Id::new` 0，`request_repaint` 1（门控）。ovmods 文件头补 v0.2.526 记录；traffic 环形图中布局两行旁注的末项判定由 `ry + 10` 改为 `ry + 17`（L1135-1137，`ry + 12` 的值行不再被底边裁半行）；traffic 折线视图底部脚注新增 `show_last`（L1539-1547），极窄卡 `body.width() - rw - 50.0 < 0` 时省略右对齐的「最新点」并把左文预算放宽为 `body.width() - 8.0`，不再叠字（常规宽度仍双列）；`Id::new` 计数不变（21 调用 + 2 处 Id::unique），`request_repaint` 5（4 调用 + 1 注释，均门控）。B 子页面（`ui.rs` 630138 B 10892 行 + `ui/ovmods/extra.rs` 92592 B 1457 行）：ui.rs 设置页主题卡悬停缓动沿用 `resp.id.with('thhv')` 120ms 渐入渐出（目标 `(hovered || pressed) && !selected`，选中态不叠 hover 光，L9283-9436）；`text_area` 聚焦 / 失焦缓动沿用 `resp.id.with('tafoc')` 120ms 平滑聚焦光晕、描边、内环与底缘受光线（L4625-4709），并让悬停量 `tahov` 乘以 `(1 - foc)`（L4691-4709，聚焦时不再叠悬停阴影）；`Id::new` 34、`request_repaint` 18 不变。extra.rs `mode_chart` 明细底部汇总行窄宽防碰撞（L553-567，空间不足时收敛间距不再左右叠字）；`foot_rule` 深色分隔线 alpha 0.60 → 0.76（浅色 0.65 不变，L582-592，深色卡片脚注分隔更清晰）；签到脚注三个徽章新增悬停 / 按下缓动，沿用既有 id 子盐 `ckbhov` 120ms 悬停、`ckbprs` 80ms 按压（L1127-1166）；`Id::new` 15、`request_repaint` 1 不变。C 后端（`gw-api/src/switcher.rs` 22976 B 521 行、`gw-runtime/src/cli_bridge.rs` 13720 B 395 行）：switcher `parse_ccswitch_uri` 先剥离 `#fragment` 再提取 `payload=`，对 payload 做 `trim()` 并去掉尾部 `=` 填充（`trim_end_matches('=')`，L225-244），空白 payload / 仅 `=` 仍按原逻辑报错，正常 payload 字节级不变，新增测试 `ccswitch_parse_handles_payload_whitespace_padding_and_fragment`（L468-490）；cli_bridge `run_prompt_blocking` 改用归一化后的工作目录与网关地址（L77-88），新增私有 `normalize_cli_workdir(Option<&str>) -> &str`（trim，空串回落 `.`）与 `normalize_cli_gateway_url(&str) -> &str`（trim 并去掉尾部 `/`，L131-143），新增 2 个测试 `cli_bridge_normalizes_workdir_whitespace_and_empty_fallback`、`cli_bridge_normalizes_gateway_url_whitespace_and_trailing_slash`（L357-393）。C 子智能体报告预期测试增量 gw-api +1、gw-runtime +2，按记录预期基线 208 / 302 推算预期 gw-api 209 / gw-runtime 304，本地未复测，以 CI 日志为准。验证：本机按用户要求（2026-12-27 00:53 起）不再执行任何本地 cargo 编译 / 检查 / 测试，只做纯代码编辑，编译、测试、打包全部由云端 GitHub Actions CI（run `51998832168`，build 任务 success）完成；verify_0331 无 FAIL（CPU 可见 5.8（启动首采）/ 最小化 0.2 / 恢复 1.1，HWND 6425028）；chk_391 health 0.2.526 sites 28923 / state_sites 27854 / ok_today 1645 / failing 0 / ran_today 2940 / degraded 0，日志 400 行 0 异常；安装 exe 25830912 B 03:48:08 sha256 前缀 1331A45D52DAAC37；安装前 pid 5744（子进程 2404,8976）→ 新 pid 5984。
+
+## 4.630 v0.2.527：图表第二十四轮精修 ＋ 子页面交互反馈第二十四轮 ＋ 后端加性健壮性补充
+
+### 4.630.1 背景
+
+- 第 31 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`、`app.rs`、`lib.rs`、`upstream.rs`）；
+  - 主会话：审查合并、发版回填。
+- 延续用户 2026-12-27 00:53 新规：**本机不做任何 cargo 编译 / 检查 / 测试**，编译、测试、打包全部交给云端 GitHub Actions CI。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.630.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（（175827 B，2805 行，约 L2-8、L621、L643、L1439-1455）：文件头补 v0.2.527 变更记录；`vbar` 普通柱顶读数不再固定 ±8px 夹紧，先按 `fit_w = (slot - 2.0)` 与 `rect.width() - 4.0` 中较小者做 `fit_text`（实测字宽），再按实测字宽一半夹在 rect 内，碰撞检测矩形同步改用实测宽（极值柱 `123.4M` 等长读数不再被裁半截，常规 3–4 字符读数位置不变）；`stat_strip` 截断值可用宽 `avail_v` 与退化标签可用宽 `lab_avail` 统一复用上方 `reserve`（`remain_items > 0 ? ell_w : 0`，L621 / L643，与占位判定同源）；复核 v0.2.525 / v0.2.526 的 hbar / vbar 浮层、空态胶囊、Y 轴 fit_text、donut 均未回退。`Id::new` 0 处，`request_repaint` 1 处（门控），实际调用未增加。）。
+  - `ovmods.rs`（（159588 B，2395 行，约 L2-11、L178-182、L835、L1379-1385）：文件头补 v0.2.527 变更记录；traffic 时间窗口分段宽 `seg_w` 由固定 126px 改为夹在 `r.width() - 6.0`（下限 60px，常宽下结果不变，内容宽 < 132px 不再越出右缘）；`seg` 分段标签在每格 `cw` 小于标签宽时按 `cw - 2.0` 做 `fit_text`（不再压到相邻格，126 / 168px 轨像素不变）；traffic 明细空行态提示按 `body.width() - 16.0` 做 `fit_text` 后居中（与 v0.2.524 脚注、v0.2.526 折线脚注同口径，常规宽度文案不变）；复核 v0.2.526 的两行旁注末项判定与折线脚注 `show_last` 未回退。`Id::new` / `Id::unique` / `request_repaint` 实际调用计数与上轮一致（无新增）。）。
+
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（（631196 B，10903 行，约 L7101-7107、L7299-7300、L7502-7508）：`view_logs` 模型列空值回退：失败 / 回退请求 `model` 为空时先回退 `req_model`（与总览 `calls` 一致），仍为空显示「（未知模型）」，悬停全文同步改回退后的名字（L7101-7107）；`view_callhist` KPI 空态弱化：`st == 0` 时主数字用 `col.muted` 而非强调色（`if st > 0 { col.accent } else { col.muted }`，L7299-7300，与监控页近期调用口径一致）；`view_callhist` 模型列同样做 `req_model` → 「（未知模型）」回退（L7502-7508）；无新 `Id::new` / `request_repaint`，tooltip 与布局尺寸不变。`Id::new` 34 处，`request_repaint` 18 处不变。）。
+  - `ui/ovmods/extra.rs`（（94732 B，1486 行，约 L893-911、L939-954、L1042-1049）：`calls()` 表头窄卡防碰撞：先量右列宽，与「模型」间隙 ≥12px 才画完整「耗时 / 状态」，否则卡宽 ≥150 时只画「模型」与「耗时」短标签或省略右列（L939-954）；失败行模型名按右侧两枚独立胶囊（HTTP 状态徽章 + 耗时芯片，各 12px 内边距 + 6px 间距）实际总宽预留 `name_max`，成功行仍按 `rw`（L1042-1049）；「只看失败」文字与「全部流水 →」链接同 y 带，按链接占位（文字宽 + 10px 命中框 + 12px 间隙）用 `fit_text` 裁剪、空间不足省略不画，勾选框 / 交互 / tooltip 不变（L893-911）；复核 v0.2.526 的明细脚注、`foot_rule` 0.76、签到徽章 `ckbhov` / `ckbprs` 未回退。`Id::new` 15 处，`request_repaint` 1 处不变。）。
+
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/ops_ext.rs`（15747 B，398 行，约 L111-112、L343、L365-397）：`OpsExtStore::save` 的 `is_empty` 补入 `oidc_trusted_issuer.trim().is_empty()`，并把非有限 / 非正预算视为未设置（`!(monthly_budget_usd.is_finite() && monthly_budget_usd > 0.0)`，避免仅信任签发者或非法预算被当作空配置跳过保存）；测试导入补 `OpsExtStore, OpsNotifyConfig`；新增 2 个测试 `ops_ext_save_keeps_oidc_issuer_only_config`、`ops_ext_save_treats_non_finite_budget_as_unset`。
+  - `gw-runtime/src/extra_providers.rs`（84455 B，2103 行，约 L732、L1308、L1371-1401）：`qoder_exp_from` 的 RFC3339 分支由 `dt.timestamp() as u64` 改为 `u64::try_from(dt.timestamp()).ok()`（1970 年前时间返回 None 走回落，不再负向回卷成极大过期时间）；`decode_jwt_claims` 的 ttl 由 `e as i64 - now` 改为 `i64::try_from(e).unwrap_or(i64::MAX).saturating_sub(now)`（超大 exp 视为远期）；新增 2 个测试 `jwt_decoder_treats_exp_above_i64_max_as_future`、`qoder_exp_from_rejects_pre_epoch_rfc3339_time`。
+  - 正常输入路径结果不变；C 子智能体报告预期新增 4 个单测（gw-api +2、gw-runtime +2），以云端 CI 日志为准。
+
+- 未改动任何既有 `egui::Id`、tooltip 文案、19 套主题；未在本地执行 release 构建。
+
+### 4.630.3 编译与测试
+
+- 本地编译已按用户要求关闭（「编译只能云端编译」），主会话不再执行 `cargo check` / `cargo test` / `cargo build`；编译、测试与警告统计统一由云端 GitHub Actions 完成。基线：`gw-desktop` 109 条既有警告、`gw-api` 1 条既有 `ScopedGate` 警告，本轮改动未新增 `Id::new` 或常驻重绘。
+- 本地未执行 cargo（用户要求仅云端编译）；测试结果以云端 CI 日志为准。按 v0.2.526 记录预期基线 gw-api 209 / gw-runtime 304（v0.2.521 最后本地实测 192/293，其后各轮未本地复测），本轮 C 新增 4 个单测（gw-api +2：ops_ext is_empty 仅信任签发者 / 非法预算；gw-runtime +2：extra_providers qoder_exp_from 与 decode_jwt_claims ttl 饱和），预期 gw-api 211 / gw-runtime 306，本地未复测。
+
+### 4.630.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
