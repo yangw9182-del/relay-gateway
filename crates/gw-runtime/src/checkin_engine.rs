@@ -419,6 +419,11 @@ fn jwt_sub(token: &str) -> Option<String> {
 }
 
 fn show_num(v: f64) -> String {
+    // v0.2.523：非有限值（NaN/±Inf）旧写法会直接拼出 "NaN"/"inf" 进入用户可见文案；
+    // 统一按 0 展示。有限值（含极大有限值）保持原有取整/小数格式逐字节不变。
+    if !v.is_finite() {
+        return "0".to_string();
+    }
     if (v.fract()).abs() < 1e-9 {
         format!("{}", v as i64)
     } else {
@@ -3078,5 +3083,20 @@ mod tests {
         ] {
             assert_eq!(secs_f64(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn show_num_sanitizes_non_finite_and_keeps_finite_format() {
+        // v0.2.523：非有限值不再拼出 "NaN"/"inf"。
+        assert_eq!(show_num(f64::NAN), "0");
+        assert_eq!(show_num(f64::INFINITY), "0");
+        assert_eq!(show_num(f64::NEG_INFINITY), "0");
+        // 有限值保持既有格式：整数不带小数点、小数原样。
+        assert_eq!(show_num(500000.0), "500000");
+        assert_eq!(show_num(1.5), "1.5");
+        assert_eq!(show_num(0.0), "0");
+        assert_eq!(show_num(-0.0), "0");
+        assert_eq!(show_num(-2.5), "-2.5");
+        assert_eq!(show_num(123.456), "123.456");
     }
 }

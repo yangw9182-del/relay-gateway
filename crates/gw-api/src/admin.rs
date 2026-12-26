@@ -677,7 +677,7 @@ fn calls_page_json(
     calls: &std::collections::VecDeque<gw_runtime::state::CallRecord>,
     q: &HashMap<String, String>,
 ) -> Value {
-    let only_fail = q.get("only_fail").is_some_and(|v| v == "1" || v == "true");
+    let only_fail = callhist_fail_flag_from(q);
     let proto = q.get("protocol").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let needle = q.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let limit = list_limit_from(q, 200, 200);
@@ -866,6 +866,16 @@ fn list_offset_from(q: &HashMap<String, String>) -> usize {
         .min(LIST_MAX_OFFSET)
 }
 
+/// v0.2.523：`/api/calls` 与 `/api/calls/history`、`/api/calls/export` 共用的 `only_fail` 解析：
+/// 先 trim 首尾空白再做大小写不敏感比较（`" 1 "`、`TRUE` 均生效；旧版仅精确匹配 `1`/`true`）。
+/// 其余取值仍视为 false，空串/缺省行为不变。
+fn callhist_fail_flag_from(q: &HashMap<String, String>) -> bool {
+    q.get("only_fail").is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
+}
+
 /// 把 `/api/calls/history` 与 `/api/calls/export` 共用的查询参数映射为 `CallHistQuery`。
 /// 两个端点参数口径保持完全一致（含 `status`），仅默认 `limit` 与上限不同。
 fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> crate::callhist::CallHistQuery {
@@ -877,7 +887,7 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
     let mut p = crate::callhist::CallHistQuery {
         limit: list_limit_from(q, default_limit, max_limit),
         offset: list_offset_from(q),
-        only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
+        only_fail: callhist_fail_flag_from(q),
         ..Default::default()
     };
     // 旧 React 面板（desktop/src/pages/CallHistory.tsx）传秒级 from（ts 落盘是毫秒）：
@@ -894,10 +904,16 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
         .map(norm_ts_ms);
     // provider/account/model 保持原样映射（既有测试锁定 `Some(" api.openai.com ")`），
     // 首尾空白由 `callhist::build_where` 在绑定前统一 trim（v0.2.506）。
-    p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
+    // v0.2.523：与 q/account/model 一致，q 里纯空白视为不过滤（旧写法 `Some("   ")` 虽被
+    // build_where 二次判空兜住，但回显到调用方/日志时仍是「看似有过滤」的脏值）。
+    p.provider = q
+        .get("provider")
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
     p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
     p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
-    p.status = q.get("status").and_then(|s| s.parse().ok());
+    // v0.2.523：status 解析前先 trim 首尾空白（`" 200 "` 不再被静默丢弃），空串/非法值仍不过滤。
+    p.status = q.get("status").and_then(|s| s.trim().parse().ok());
     // v0.2.504：补上与 /api/calls 对齐的 protocol 过滤（空串/"all" 视为不过滤）。
     p.protocol = q
         .get("protocol")
@@ -905,6 +921,16 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
     p
+}
+
+/// v0.2.523：`/api/logs` 单次扫描行数上限（纯函数，便于单测）。
+/// 过滤前按 `offset + limit + LOG_FILTER_HEADROOM` 多留余量吸收被 `level`/`q` 过滤掉的行，
+/// 但总扫描行数封顶 `LOG_TAIL_MAX_LINES`；所有加法走饱和加，极大 offset/limit 不回绕。
+fn logs_scan_lines(offset: usize, limit: usize) -> usize {
+    offset
+        .saturating_add(limit)
+        .saturating_add(LOG_FILTER_HEADROOM)
+        .min(LOG_TAIL_MAX_LINES)
 }
 
 /// v0.2.516：从日志文件尾部只读读取最多 `max_bytes` 字节，再按行切分。
@@ -1053,10 +1079,7 @@ pub async fn logs_tail(
     // 过滤前需要多留一些行，避免 offset/limit 把过滤后的命中翻没。
     // v0.2.519：单次扫描行数封顶在 LOG_TAIL_MAX_LINES（旧写法 `* 4` 会读到 8000 行，
     // 与常量注释「单次最多扫描的行数」矛盾，`total` 也会随请求的 limit 变化）。
-    let scan_lines = offset
-        .saturating_add(limit)
-        .saturating_add(LOG_FILTER_HEADROOM)
-        .min(LOG_TAIL_MAX_LINES);
+    let scan_lines = logs_scan_lines(offset, limit);
     match read_log_tail_lines(&path, LOG_TAIL_MAX_READ_BYTES, scan_lines) {
         Ok((raw, byte_truncated, line_truncated)) => {
             let filtered = filter_log_lines(raw, &level, &needle);
@@ -3511,14 +3534,15 @@ const TOKENTREND_MAX_PTS: usize = crate::history::MAX_TOK_HOURS as usize + 1;
 /// - `pts`：缺省/非法/负数/0 视为不降采样（保留旧「pts=0 不降采样」语义），
 ///   正数钳到 `TOKENTREND_MAX_PTS`。
 fn tokentrend_params(q: &HashMap<String, String>) -> (u64, Option<usize>) {
+    // v0.2.523：win/pts 解析前先 trim 首尾空白（`" 48 "` 不再被当成非法值），非法/空值口径不变。
     let win_s: u64 = q
         .get("win")
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.trim().parse().ok())
         .unwrap_or(86_400)
         .clamp(3600, 90 * 86_400);
     let pts: Option<usize> = q
         .get("pts")
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|p| *p > 0)
         .map(|p| p.min(TOKENTREND_MAX_PTS));
     (win_s, pts)
@@ -8615,5 +8639,68 @@ mod tests {
         assert_eq!(page, lines[..2].to_vec());
         assert_eq!(total, 5);
         assert!(!more, "offset+returned == total 不应再报 has_more");
+    }
+
+    // ---------- v0.2.523：/api/logs 扫描上限抽取 + 列表参数 trim 稳健性 ----------
+
+    #[test]
+    fn logs_scan_lines_saturates_headroom_and_caps_at_max_lines() {
+        use super::{logs_scan_lines, LOG_FILTER_HEADROOM, LOG_TAIL_MAX_LINES};
+        // 常规：offset + limit + 余量，未触顶。
+        assert_eq!(logs_scan_lines(0, 200), 200 + LOG_FILTER_HEADROOM);
+        assert_eq!(logs_scan_lines(500, 300), 800 + LOG_FILTER_HEADROOM);
+        // 触顶：封顶在 LOG_TAIL_MAX_LINES，不随 offset/limit 继续增长。
+        assert_eq!(logs_scan_lines(0, LOG_TAIL_MAX_LINES), LOG_TAIL_MAX_LINES);
+        assert_eq!(logs_scan_lines(usize::MAX, usize::MAX), LOG_TAIL_MAX_LINES);
+        assert_eq!(logs_scan_lines(usize::MAX, 1), LOG_TAIL_MAX_LINES);
+        // 极端值不回绕成小值（饱和加）。
+        assert!(logs_scan_lines(usize::MAX, 0) >= LOG_TAIL_MAX_LINES);
+    }
+
+    #[test]
+    fn callhist_fail_flag_and_status_trim_and_case_insensitive() {
+        use super::{callhist_fail_flag_from, callhist_query_from};
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        // only_fail：1/true 生效（trim + 大小写不敏感），其它值仍为 false。
+        for yes in ["1", " 1 ", "\t1\n", "true", "TRUE", " True "] {
+            q.insert("only_fail".to_string(), yes.to_string());
+            assert!(callhist_fail_flag_from(&q), "only_fail={yes:?}");
+            assert!(callhist_query_from(&q, 100).only_fail, "only_fail={yes:?}");
+        }
+        for no in ["", "  ", "0", "false", "FALSE", "yes", "2"] {
+            q.insert("only_fail".to_string(), no.to_string());
+            assert!(!callhist_fail_flag_from(&q), "only_fail={no:?}");
+            assert!(!callhist_query_from(&q, 100).only_fail, "only_fail={no:?}");
+        }
+        // status：trim 后解析；空串/非法值/超 u16 仍为 None（不过滤）。
+        q.insert("status".to_string(), " 429 ".to_string());
+        assert_eq!(callhist_query_from(&q, 100).status, Some(429));
+        for bad in ["", "   ", "bad", "-1", "70000"] {
+            q.insert("status".to_string(), bad.to_string());
+            assert_eq!(callhist_query_from(&q, 100).status, None, "status={bad:?}");
+        }
+        // 缺省：false / None。
+        assert!(!callhist_fail_flag_from(&HashMap::new()));
+        assert_eq!(callhist_query_from(&HashMap::new(), 100).status, None);
+    }
+
+    #[test]
+    fn tokentrend_params_trims_whitespace_and_keeps_invalid_fallback() {
+        use super::{tokentrend_params, TOKENTREND_MAX_PTS};
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        q.insert("win".to_string(), " 7200 ".to_string());
+        q.insert("pts".to_string(), "\t48\n".to_string());
+        let (win, pts) = tokentrend_params(&q);
+        assert_eq!(win, 7200);
+        assert_eq!(pts, Some(48));
+        // trim 后仍受上限钳制。
+        q.insert("pts".to_string(), format!(" {} ", usize::MAX));
+        assert_eq!(tokentrend_params(&q).1, Some(TOKENTREND_MAX_PTS));
+        // 纯空白/非法仍回落默认。
+        q.insert("win".to_string(), "   ".to_string());
+        q.insert("pts".to_string(), "   ".to_string());
+        assert_eq!(tokentrend_params(&q), (86_400, None));
     }
 }

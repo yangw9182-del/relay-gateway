@@ -162,7 +162,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 10.0, r.max.y - 20.0), Vec2::new(w + 10.0, 18.0));
     let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
     let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("lkhov"), resp.hovered(), 0.12);
+    // v0.2.523：按住（主键压住链接）也计入悬停缓动目标，极快点按瞬间 hv 尚未升到阈值时也能画出悬停底部与按压反馈（与 calls 行 chov 同口径）。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("lkhov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     let hov = hv > 0.004;
     // v0.2.516：按住链接时补 80ms 短缓动按压反馈（沿用响应 Id 子盐 lkprs，不新增 Id）—— 柔光 / 落影 / 顶部高光同步收敛，文字向 ink 轻压一档。
     let lprs = ui.ctx().animate_bool_with_time(resp.id.with("lkprs"), resp.is_pointer_button_down_on(), 0.08);
@@ -825,12 +826,15 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     let on = app.ov_fail_only;
     // v0.2.505：悬停反馈改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），避免瞬切。
-    let fh = ui.ctx().animate_bool_with_time(resp.id.with("fh"), resp.hovered(), 0.12);
+    // v0.2.523：按住也计入悬停缓动目标（与 calls 行 chov 同口径），避免极快点按时 fh 尚为 0 而漏画悬停/按压层次。
+    let fh = ui.ctx().animate_bool_with_time(resp.id.with("fh"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     // v0.2.516：「只看失败」开关补按下反馈 —— 按住时收起柔光 / 落影并压低顶缘高光，与按钮族按压语言统一；
     // 按住加深改 80ms 短缓动（沿用响应 Id 子盐 fprs，不新增 Id），松手平滑回弹、仅过渡期重绘。
     let fprs = ui.ctx().animate_bool_with_time(resp.id.with("fprs"), resp.is_pointer_button_down_on(), 0.08);
     let hov_a = fh.max(if on { 1.0 } else { 0.0 });
-    if hov_a > 0.004 {
+    // v0.2.523：与 mode_chart 的 v0.2.522 修复同口径 —— 按住瞬间 fprs 已起而 hov_a 尚未到阈值时旧条件整块跳过（极快点按看不到按压底），
+    // 放宽为 (hov_a > 0.004 || fprs > 0.004)；未选中态按住时由既有的 fprs 混 ink 公式给出下沉底，松手两项归零再撤底。
+    if hov_a > 0.004 || fprs > 0.004 {
         if on {
             let gk = 1.0 - 0.70 * fprs;
             pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh * gk, 8);

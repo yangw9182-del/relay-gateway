@@ -1868,7 +1868,8 @@ impl NativeApp {
         if rx.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let xhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_close").with("hv"), rx.hovered(), 0.12);
+        // v0.2.523：按住窗口控制按钮 / 顶栏工具按钮时也保持悬停缓动目标，极快点按不闪回常态（沿用既有 Id 子盐，不新增 Id）。
+        let xhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_close").with("hv"), rx.hovered() || rx.is_pointer_button_down_on(), 0.12);
         if xhv > 0.001 {
             pt::glow(&p, xr, 7, Tone::Rose.c500(), 0.50 * xhv, 9);
             p.rect_filled(xr, CornerRadius::same(7), pt::a(Tone::Rose.c500(), xhv));
@@ -1887,7 +1888,7 @@ impl NativeApp {
         if rxm.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let mhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_max").with("hv"), rxm.hovered(), 0.12);
+        let mhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_max").with("hv"), rxm.hovered() || rxm.is_pointer_button_down_on(), 0.12);
         if mhv > 0.001 {
             p.rect_filled(xmr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * mhv));
         }
@@ -1910,7 +1911,7 @@ impl NativeApp {
         if rxn.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let nhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_min").with("hv"), rxn.hovered(), 0.12);
+        let nhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_min").with("hv"), rxn.hovered() || rxn.is_pointer_button_down_on(), 0.12);
         if nhv > 0.001 {
             p.rect_filled(xnr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * nhv));
         }
@@ -1936,7 +1937,7 @@ impl NativeApp {
                 if hov {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                let hv = ui.ctx().animate_bool_with_time(egui::Id::new($id).with("hv"), hov, 0.14);
+                let hv = ui.ctx().animate_bool_with_time(egui::Id::new($id).with("hv"), hov || resp.is_pointer_button_down_on(), 0.14);
                 if $on {
                     pt::glow(&p, r, 8, col.accent, if dark { 0.36 } else { 0.26 }, 10);
                     p.rect_filled(r, CornerRadius::same(8), col.accent_soft(if dark { 46 } else { 30 }));
@@ -2408,6 +2409,8 @@ impl NativeApp {
             || low.starts_with("已生成")
             || low.starts_with("已重置")
             || low.starts_with("已恢复")
+            // v0.2.523：补「已取消…」完成态（如「已取消置顶」「已取消登录」）—— 旧版漏列导致被「取消」关键词误判为琥珀警告，与上方 ② 注释口径不符。
+            || low.starts_with("已取消")
             || low.starts_with("当前已是");
         // 祈使否定优先（如「请先完成…」「暂不可用」）：即便以完成态开头也走 fail / warn。
         let imperative = low.contains("请先") || low.contains("暂不可用");

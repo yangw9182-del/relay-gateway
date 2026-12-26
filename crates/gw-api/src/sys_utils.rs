@@ -266,18 +266,25 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
     // v0.2.522：把预发布标识按「数字段 / 非数字段」切分后逐段比较：
     // 数字段按数值（去前导零后长度 + 字典序），非数字段按字节字典序；缺少的段视为更小
     // （`rc1` > `rc`、`alpha.1` 中 `1` 由外层数字段规则处理）。
+    // v0.2.523：按 `char` 边界切分数字/非数字段（多字节 UTF-8 字符整体归入非数字段），
+    // 语义与原按字节扫描一致，但不依赖「续字节恰好都不是 ASCII 数字」这一隐式前提。
     fn cmp_ident(x: &str, y: &str) -> std::cmp::Ordering {
         fn runs(s: &str) -> Vec<&str> {
-            let b = s.as_bytes();
             let mut out = Vec::new();
-            let mut i = 0usize;
-            while i < b.len() {
-                let start = i;
-                let is_digit = b[i].is_ascii_digit();
-                while i < b.len() && b[i].is_ascii_digit() == is_digit {
-                    i += 1;
+            let mut start = 0usize;
+            let mut prev_digit: Option<bool> = None;
+            for (i, c) in s.char_indices() {
+                let is_digit = c.is_ascii_digit();
+                if let Some(p) = prev_digit {
+                    if p != is_digit {
+                        out.push(&s[start..i]);
+                        start = i;
+                    }
                 }
-                out.push(&s[start..i]);
+                prev_digit = Some(is_digit);
+            }
+            if start < s.len() {
+                out.push(&s[start..]);
             }
             out
         }
@@ -427,5 +434,23 @@ mod tests {
             "1.0.0-rc99999999999999999999999999999998",
             "1.0.0-rc99999999999999999999999999999999"
         ));
+    }
+
+    #[test]
+    fn version_gt_handles_multibyte_tail_and_non_ascii_prerelease_without_panic() {
+        // v0.2.523：预发布标识含多字节 UTF-8（中文等）时，cmp_ident 按 char 边界切分，
+        // 必须安全返回 bool 且结果确定；ASCII 数字段仍按数值比较。
+        assert!(!version_gt("1.0.0-中文", "1.0.0"));
+        assert!(version_gt("1.0.0", "1.0.0-中文"));
+        assert!(!version_gt("1.0.0-中文", "1.0.0-中文"));
+        assert!(!version_gt("1.0.0-rc2中", "1.0.0-rc10中"));
+        assert!(version_gt("1.0.0-rc10中", "1.0.0-rc2中"));
+        // 预发布标识里纯字母前缀相同、数字段相邻多字节字符，仍按数值判大小。
+        assert!(version_gt("1.0.0-alpha10版本", "1.0.0-alpha2版本"));
+        assert!(!version_gt("1.0.0-alpha2版本", "1.0.0-alpha10版本"));
+        // 尾段为数字 + 多字节（如 `1.0.0.1中`）同样不 panic，按非数字段处理。
+        let _ = version_gt("1.0.0.1中", "1.0.0");
+        let _ = version_gt("v0.2.523-发布版", "v0.2.522-发布版");
+        assert!(version_gt("v0.2.523-发布版", "v0.2.522-发布版"));
     }
 }

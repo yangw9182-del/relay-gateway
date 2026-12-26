@@ -119,6 +119,21 @@ fn val_num(v: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// v0.2.523：有限浮点累加（奖励/额度合计）。单项已在 `val_num` 过滤为非有限，
+/// 但多个极大的有限值（如 1e308 + 1e308）相加仍可能溢出成 +Inf，进而在 JSON 里变 null。
+/// 溢出时忽略本次加数（与 `parse_reward` 忽略非有限项同口径），已有合计保持有限。
+fn finite_acc(acc: f64, add: f64) -> f64 {
+    if !acc.is_finite() {
+        return if add.is_finite() { add } else { 0.0 };
+    }
+    let r = acc + add;
+    if r.is_finite() {
+        r
+    } else {
+        acc
+    }
+}
+
 fn val_truthy(v: Option<&Value>) -> bool {
     match v {
         Some(Value::Bool(b)) => *b,
@@ -420,7 +435,7 @@ async fn wb_growth_lottery(
             .as_ref()
             .and_then(|v| val_num(dig(v, &["reward", "credits", "points", "amount"])))
         {
-            total_reward += rw;
+            total_reward = finite_acc(total_reward, rw);
             has_num_reward = true;
         }
         rem -= 1;
@@ -1069,7 +1084,7 @@ async fn run_qoder(
             } else {
                 any_success = true;
                 if let Some(r) = rw {
-                    total_reward += r;
+                    total_reward = finite_acc(total_reward, r);
                     has_reward = true;
                 }
                 activities.push(ActivityItemResult {
@@ -1285,7 +1300,7 @@ async fn run_codearts(
                     if (200..300).contains(&cst) && cc == 0 {
                         did_success = true;
                         if let Some(rw) = val_num(dig(&cb, &["benefitAmount", "benefit_amount", "reward"])) {
-                            total_rw += rw;
+                            total_rw = finite_acc(total_rw, rw);
                             has_rw = true;
                         }
                         activities.push(ActivityItemResult {
@@ -2066,5 +2081,33 @@ mod tests {
         assert!(serialized.get("reward").is_none());
         assert_eq!(serialized["activities"], json!([]));
         assert_eq!(serialized["risk_control"], false);
+    }
+
+    #[test]
+    fn finite_acc_ignores_overflowing_addends_and_keeps_finite_totals() {
+        // v0.2.523：有限但极大的单项累计溢出成 +Inf 时忽略本次加数，合计保持有限。
+        assert_eq!(finite_acc(0.0, 0.0), 0.0);
+        assert_eq!(finite_acc(0.0, 1.5), 1.5);
+        assert_eq!(finite_acc(1.5, 2.25), 3.75);
+        assert_eq!(finite_acc(-1.0, 0.5), -0.5);
+        // 1e308 + 1e308 溢出为 +Inf：保留先前有限合计。
+        assert_eq!(finite_acc(f64::MAX, f64::MAX), f64::MAX);
+        assert_eq!(finite_acc(1.0e308, 1.0e308), 1.0e308);
+        assert!(finite_acc(1.0e308, 1.0e308).is_finite());
+        // 后续正常值仍可继续累加。
+        assert_eq!(finite_acc(1.0e308, 1.0), 1.0e308);
+        // 非有限的 add（防御）忽略；非有限的 acc 被有限 add 替换、否则归零。
+        assert_eq!(finite_acc(1.0, f64::INFINITY), 1.0);
+        assert_eq!(finite_acc(1.0, f64::NAN), 1.0);
+        assert_eq!(finite_acc(f64::INFINITY, 2.0), 2.0);
+        assert_eq!(finite_acc(f64::NEG_INFINITY, f64::NAN), 0.0);
+        assert_eq!(finite_acc(f64::NAN, f64::INFINITY), 0.0);
+        assert!(finite_acc(f64::MAX, f64::MAX).is_finite());
+        // 单项来源 val_num 已拒绝非有限串；这里验证与聚合叠加后的最终结果可被 JSON 序列化为数字。
+        let total = finite_acc(finite_acc(0.0, 1.0e308), 1.0e308);
+        let v = json!({ "reward": total });
+        assert!(v["reward"].is_number(), "{v}");
+        // 极小负数正常累加不触发溢出分支。
+        assert_eq!(finite_acc(1.0e308, -1.0e308), 0.0);
     }
 }

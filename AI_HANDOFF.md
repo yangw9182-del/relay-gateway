@@ -66938,6 +66938,53 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen172.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.522）：顶栏 Logo、接口胶囊 127.0.0.1:8790、搜索框「快速定位站点 / 模型…」、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏徽章「接入站点 1.1 万 / 账号运维 1.3 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 191 / 代理出口池 3,894」；底部遥测卡「Rust 引擎在线 v0.2.522 / 监听地址 127.0.0.1:8790 / 连续运行 4 分 37 秒」；控制总览卡（服务运行中 / 号池：全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常，状态胶囊半透明细边；核心指标五瓦片（1.1 万 /2.0 万，副文「启用 2.0 万站，存活率 56%」+ 绿色进度条；1.3 万；3,230；3,894；191 /2.8 万，副文「普通约 1797 亿 tok · 今日 +1.5 亿」）正常；鼠标悬停「可用模型」卡弹出提示「可用模型：支持多站点模糊别名路由 / 点击打开对应页面」；请求吞吐趋势卡（折线视图）读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (01:12) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 · 最…」核心读数全部可见、省略号收敛在卡片右缘；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 00:46–01:12（X 轴末位标签按实际像素宽度避让、未被峰值标签压住），绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注完整可见 + 发光端点，脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 01:15」，脚注成功率与失败率互补同源；健康度与出口分布卡（宽度较窄，小半径环形图）：环形图中心「69.2%」+「成功率」完整，内沿细刻度小半径自动收敛不越界，三层图例（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 无异常」，右上 pct_pill「成功 69.2%」；活跃代理地区 Top 5 五行完整：GB 1,405 / US 482 / 未知 435 / ID 246 / NL 122，右上「管理出口 →」；整体无回归。（注：截图前 _unmin519.py 检查 IsIconic=0，直接 shot.py 抓取成功，尺寸 1891×1010，抓完自动收回托盘。）
 - 本版内容（§4.625.2）：A 图表（`ui/ovcharts.rs` 161845 B + `ui/ovmods.rs` 147610 B）：复核 v0.2.521 清理的 4 处 `pt::mix` 公式（先不透明混色再 `pt::a(..., a*(1-k)+k)`）逐项正确、未再改；五项打磨——(1) hbar 悬停浮层 `dot_lab = w >= 68.0`，窄槽隐藏色点并改以 `lx` 起点排文，避免窄行圆点压字；(2) `line_frame` X 轴末位标签避让由固定 `i - p_i >= every` 改为按实际标签像素宽判断（首标签需 `gap_px >= label_w + 12`，中间标签 `>= label_w*0.5 + 12`），极窄时末位时间不再压住峰值/参考标签；(3) `line_chart_impl` 窄卡片悬停浮层宽度下限由 24 降为 16 并保证 `tw <= rect.width - 4`；(4) ovmods traffic 环形视图宽布局右侧卡 96–104px 时键/值预算 `vt_budget = (...).min((card_r.width() - 46.0).max(16.0))`，键与数值不再重叠；(5) traffic 明细悬停浮层深色判定统一为局部 `dark_d`（与 `dark_boost` 等价，行为不变）。`Id::new` ovcharts 0 / ovmods 21，`request_repaint` 1 / 4（均为过渡期重绘）。B 子页面（`ui.rs` 623185 B + `ui/ovmods/extra.rs` 89400 B）：(1) `toast_overlay` 语义关键词收紧：danger 移出过宽的「格式 / 不能 / 拒绝 / 缺失」（保留「失败 / 错误 / 无效 / 请填写 / 异常 / 未能 / 无法 / 超时 / 不可用」），并新增尾零豁免（「0 次失败 / 失败 0 / 无错误 / 无异常 / 无失败」不落 danger）与「已成功 / 已完成 / 已保存 / 已恢复 / 当前已是…」前缀豁免 warn（祈使句「请先 / 暂不可用」仍落 fail/warn），消除「今日已成功 0 次失败」类误报红字；(2) extra.rs `mode_chart` 未选中图例项按下时文字回弹条件改为 `!active && (hov || mprs > 0.004)`，松手后颜色平滑回落；(3) 复核 v0.2.521 `fit_right` / `fit_text_right` 极窄返回空串与设置页行悬停均正常；(4) 生态「按来源统计」行移除悬停前重复预绘的 `name`（`col.ink`），仅保留 `name_c`（muted→悬停向 accent 混 0.22），消除悬停时文字叠影；(5) `text_input` 新增 80ms 按压反馈子盐 `tiprs`（沿用既有 `id.with`），按下时底色向 ink 微混（深 0.07 / 浅 0.04），聚焦底色接管，节奏与按钮族 `bprs` 一致；(6) extra.rs 近期调用行悬停判定 `chov = rresp.hovered() || rresp.is_pointer_button_down_on()`，按下期间保持高亮不闪；近期调用时间列深色常态由 muted 提至 muted→ink 0.18 @0.90（浅色仍 muted），表头 `hcol` muted→ink 0.30，深色主题可读性提高。`Id::new` ui.rs 34 / extra 15，`request_repaint` 17 / 1，未新增常驻重绘。C 后端（`gw-api/src/sys_utils.rs` 17822 B、`callhist.rs` 77733 B、`admin.rs` 328273 B；`gw-runtime/src/checkin.rs` 134475 B、`sub_checkin.rs` 77068 B、`checkin_engine.rs` 123166 B）：sys_utils 新增 `cmp_ident`，预发布标识符内的数字串按数值比较（`rc10 > rc2`、`alpha10 > alpha2`），纯字母 / 非数字 / 无后缀及超 u64 段行为不变，修复 `version_gt` 对 `1.0.0-rc10` 与 `1.0.0-rc2` 的字典序误判，新增测试 `version_gt_compares_numeric_runs_inside_prerelease_identifiers`；callhist 新增测试 `csv_formula_guard_keeps_leading_tab_or_cr_quoted_inside_csv_escape`（验证以 Tab / CR 开头的危险值在 CSV 转义中仍被引号包裹，无代码改动）；admin `callhist_query_from` 的 from/to 先 trim 首尾空白再解析 u64（空串 / 非法仍视为不过滤），新增测试覆盖 `/api/logs` 分页 `limit=usize::MAX` / `offset=usize::MAX` / 精确末页无溢出无重复（`paged_log_lines`）；checkin `parse_reward` / `parse_msg_in` 跳过非有限（溢出 +Inf）金额，`round4` 将 NaN/±Inf 与溢出有限值归 0（正常有限 4 位小数不变）；`sub_checkin::val_num` 拒绝非有限（inf/NaN/1e999/超长数字串）字符串与数值，调用方回退不变；`checkin_engine::secs_f64` 过滤非有限（旧版 “inf” 会饱和成 i64::MAX 秒）。新增测试 7 个（sys_utils 1、callhist 1、admin 2、checkin 2、sub_checkin 1、checkin_engine 1 中 checkin 2 含断言）。验证：本机按用户要求（2026-12-27 00:53 起）不再执行任何本地 cargo 编译 / 检查 / 测试，只做纯代码编辑，编译、测试、打包全部由云端 GitHub Actions CI（run `51978902724`，build 任务 success）完成；C 子智能体在叫停前的最后一轮本地测试为 gw-api 196 passed（基线 192，+4）/ gw-runtime 296 passed（基线 293，+3），最终以 CI 日志为准；verify_0331 无 FAIL（CPU 可见 0.8 / 最小化 0.2 / 恢复 0.9，HWND 461134）；chk_391 health 0.2.522 sites 28813 / state_sites 27746 / ok_today 104 / failing 0 / ran_today 617 / degraded 0，日志 400 行 0 异常；安装 exe 25821696 B 01:05:06 sha256 前缀 DC1A7EBB4C58F150；安装前 pid 624（子进程 10556,1012）→ 新 pid 6728（seed 后 WorkingSet 235.2 MB）。
 
+## 4.626 v0.2.523：图表第二十轮精修 ＋ 子页面交互反馈第二十轮 ＋ 后端加性健壮性补充
+
+### 4.626.1 背景
+
+- 第 27 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`、`app.rs`、`lib.rs`、`upstream.rs`）；
+  - 主会话：审查合并、发版回填。
+- 延续用户 2026-12-26 00:53 新规：**本机不做任何 cargo 编译 / 检查 / 测试**，编译、测试、打包全部交给云端 GitHub Actions CI。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.626.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（165058 B，约 L2-10、L1641-1648、L1666-1683、L1750-1764、L2476-2480、L2507-2529、L2541-2556）：双折线 `line_chart2_impl` 悬停浮层宽度预算下限 `.max(24.0)` 降为 `.max(8.0)`（与单折线口径一致）；极窄 `rect.width < 72` 时隐藏左侧双色圆点、两行读数与第三行统一从 +6 起排（`text_w = w - 12`），常规浮层起点 +16 且预算由 `w - 16` 收紧为 `w - 20`（右侧保留 4px 边距），第三行宽度由 `br.max.x - 4 - cx0` 钳制，相关变量声明移到 `br` 生成之后；`donut` 新增闭包 `seg_visible(i, v)`（要求 total>0、v>0、占比 >0.0005、to>from）统一约束绘制、悬停命中与中心读数，total==0 时不再做 NaN 比较，悬停循环改用 `angles[i]`，`dim_amt` 注释明确为保留占比（深 0.50 / 浅 0.58，最终亮度 1 - dim_amt）；复核 v0.2.522 的 X 轴标签避让、环形旁注 <112px 两行、`vt_budget`、脚注间距、明细浮层与读数条阈值均成立。`Id::new` ovcharts 0 / ovmods 22，`request_repaint` ovcharts 1 / ovmods 5 均门控，无新增。
+  - `ovmods.rs`（148799 B，约 L2-9）：仅文件头追加 v0.2.523 复核结论注释，无代码改动。
+  - `Id::new` 与 `request_repaint` 计数见上；本轮未在本地编译。
+
+
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（623759 B，约 L1871-1872、L2412-2413）：`toast_overlay` 的 `lead_ok` 增加 `low.starts_with("已取消")`，「已取消置顶」「已取消登录」等完成态提示改走绿色成功样式（「取消…」非「已取消」开头仍为警告色）；顶栏关闭 / 最大化 / 最小化三按钮与 `icon_tool!` 宏（置顶、密钥、刷新、命令面板）的 `hv` 缓动目标并入 `is_pointer_button_down_on()`，极快点按时按住期间保持悬停高亮、松手后平滑淡出。`Id::new` 33 处（较上轮少 1，未新增），`request_repaint` 仍 18 处。
+  - `ui/ovmods/extra.rs`（90175 B，约 L165-166、L829-837）：`link()` 的 `hv` 缓动目标由 `resp.hovered()` 改为 `resp.hovered() || resp.is_pointer_button_down_on()`（沿用既有 `lkhov` 子盐），极快点按总览脚注链接时不再漏画按压反馈；「只看失败」开关 `fh` 缓动目标并入 `is_pointer_button_down_on()`，外层条件由 `if hov_a > 0.004` 放宽为 `if hov_a > 0.004 || fprs > 0.004`，修复按住瞬间 `fprs` 已起步但 `hov_a` 未到阈值导致按压底整块跳过。`Id::new` 仍 15 处，`request_repaint` 仍 1 处。
+  - 未新增任何常驻重绘、未改 tooltip 文案与布局尺寸常量。本轮未在本地编译。
+
+
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/admin.rs`（332914 B，约 L869-877、L905-916、L926-934、L3537-3548、L8644-8706）：新增 `callhist_fail_flag_from` 统一 `/api/calls`、`/api/calls/history`、`/api/calls/export` 的 `only_fail` 解析——先 `trim()` 再大小写不敏感匹配 `1` / `true`（`" 1 "`、`TRUE` 均生效，其余仍为 false）；`callhist_query_from` 中 `provider`/`account`/`model` 纯空白统一视为不过滤，`status` 解析前先 `trim()`（`" 200 "` 不再被静默丢弃）；新增纯函数 `logs_scan_lines(offset, limit)` 以饱和加 `offset+limit+LOG_FILTER_HEADROOM` 封顶 `LOG_TAIL_MAX_LINES`，极大 offset/limit 不回绕；`tokentrend_params` 的 `win`/`pts` 解析前先 `trim()`；新增 3 个单测 `logs_scan_lines_saturates_headroom_and_caps_at_max_lines`、`callhist_fail_flag_and_status_trim_and_case_insensitive`、`tokentrend_params_trims_whitespace_and_keeps_invalid_fallback`。
+  - `gw-api/src/callhist.rs`（82518 B，约 L498-520、L1812-1815）：`row_to_json` 由逐列 `?` 改为 `text`/`int`/`real` 闭包兜底默认值（TEXT 写入数值列、NULL 写入文本列等类型不符的行不再读取失败被 `flatten()` 静默丢弃，正常行逐字段不变，实数仍经 `finite_or_zero` 归零）；新增测试 `row_to_json_defaults_mismatched_column_types_instead_of_dropping_row`。
+  - `gw-api/src/sys_utils.rs`（19399 B，约 L269-290、L441-455）：`version_gt` 内部 `cmp_ident` 改按 `char_indices()` 的字符边界切分数字 / 非数字段（多字节 UTF-8 字符整体归入非数字段），语义与旧字节扫描一致但不再依赖隐式前提；新增测试 `version_gt_handles_multibyte_tail_and_non_ascii_prerelease_without_panic`。
+  - `gw-runtime/src/sub_checkin.rs`（79317 B，约 L122-135、L2086-2110）：新增 `finite_acc` 有限浮点累加（`1e308 + 1e308` 溢出时忽略本次加数保留先前有限合计，非有限 acc/add 归零或替换），奖励 / 额度合计不再溢出为 +Inf 后在 JSON 里变 null；新增测试 `finite_acc_ignores_overflowing_addends_and_keeps_finite_totals`。
+  - `gw-runtime/src/checkin_engine.rs`（124092 B，约 L421-432、L3088-3101）：`show_num` 对 NaN/±Inf 统一返回 `"0"`（不再向用户文案拼出 `NaN`/`inf`），有限值格式逐字节不变；新增测试 `show_num_sanitizes_non_finite_and_keeps_finite_format`。
+  - `gw-runtime/src/random_checkin.rs`（39824 B，约 L122-157、L917-940）：错峰排期递推提取为纯函数 `spread_minute(h, prev, start, end, min_spread)`，`prev.saturating_add(min_spread)` 不再在极端 `prev` 下溢出 panic，越界回绕必落在 `[start, end)`，正常输入逐位等价；新增测试 `spread_minute_keeps_window_bounds_and_saturates_on_extreme_prev`。
+  - 正常有限输入路径结果不变；新增测试以云端 CI 日志为准。
+
+
+- 未改动任何既有 `egui::Id`、tooltip 文案、19 套主题；未在本地执行 release 构建。
+
+### 4.626.3 编译与测试
+
+- 本地编译已按用户要求关闭（「编译只能云端编译」），主会话不再执行 `cargo check` / `cargo test` / `cargo build`；编译、测试与警告统计统一由云端 GitHub Actions 完成。基线：`gw-desktop` 109 条既有警告、`gw-api` 1 条既有 `ScopedGate` 警告，本轮改动未新增 `Id::new` 或常驻重绘。
+- 本地未执行 `cargo`（用户要求仅云端编译）；测试结果以云端 CI 日志为准。按 v0.2.522 记录基线为 `gw-api` 196 / `gw-runtime` 296，本轮 C 新增 8 个单测（gw-api +5：admin 3、callhist 1、sys_utils 1；gw-runtime +3：sub_checkin、checkin_engine、random_checkin 各 1），预期 gw-api 201 / gw-runtime 299，本地未复测。
+
+### 4.626.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

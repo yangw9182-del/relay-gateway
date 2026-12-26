@@ -495,41 +495,44 @@ fn finite_or_zero(v: f64) -> f64 {
 fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     // v0.2.506：f64 列来自 SQLite，可能被外部工具写入 ±Inf（serde_json 会把它变成 null，
     // 让前端拿到 null 而不是数字）。非有限值统一归零，保持字段恒为有限数字。
-    let finite_or_zero = |v: f64| finite_or_zero(v);
-    let cost_usd = finite_or_zero(r.get::<_, f64>(22)?);
-    let gen_tps = finite_or_zero(r.get::<_, f64>(25)?);
+    // v0.2.523：外部工具/旧库可能把数值列写成 TEXT、把文本列写成 NULL（或类型不符），
+    // 旧写法 `?` 会让整行读取失败并被 `flatten()` 静默丢弃。这里逐列兜底默认值：
+    // 正常行逐字段不变，异常行尽量保留而不是从列表/导出里凭空消失。
+    let text = |i: usize| r.get::<_, String>(i).unwrap_or_default();
+    let int = |i: usize| r.get::<_, i64>(i).unwrap_or(0);
+    let real = |i: usize| finite_or_zero(r.get::<_, f64>(i).unwrap_or(0.0));
     Ok(json!({
         // §4.71：`id` 是 SQLite 的 AUTOINCREMENT 主键，稳定且单调。前端表格用它
         // 当 `key`（展开行 / 已复制标记的身份），替换掉「数组下标」——
         // 下标在「最新在前」的列表里每插一条就整体后移，展开状态会跳到别的行上。
         // CSV 导出不加这一列（导出格式保持向后兼容，下游脚本按表头取列）。
-        "id": r.get::<_, i64>(0)?,
-        "ts": r.get::<_, i64>(1)?,
-        "gid": r.get::<_, String>(2)?,
-        "provider": r.get::<_, String>(3)?,
-        "model": r.get::<_, String>(4)?,
-        "account": r.get::<_, String>(5)?,
-        "stream": r.get::<_, i64>(6)? != 0,
-        "ms": r.get::<_, i64>(7)?,
-        "ok": r.get::<_, i64>(8)? != 0,
-        "note": r.get::<_, String>(9)?,
-        "protocol": r.get::<_, String>(10)?,
-        "req_model": r.get::<_, String>(11)?,
-        "real_model": r.get::<_, String>(12)?,
-        "status": r.get::<_, i64>(13)?,
-        "ttft_ms": r.get::<_, i64>(14)?,
-        "prompt_tokens": r.get::<_, i64>(15)?,
-        "completion_tokens": r.get::<_, i64>(16)?,
-        "cached_tokens": r.get::<_, i64>(17)?,
-        "client_key": r.get::<_, String>(18)?,
-        "proxy": r.get::<_, String>(19)?,
-        "attempt": r.get::<_, i64>(20)?,
-        "err_kind": r.get::<_, String>(21)?,
-        "cost_usd": cost_usd,
-        "total_ms": r.get::<_, i64>(23)?,
-        "gen_ms": r.get::<_, i64>(24)?,
-        "gen_tps": gen_tps,
-        "recovered": r.get::<_, i64>(26)? != 0,
+        "id": int(0),
+        "ts": int(1),
+        "gid": text(2),
+        "provider": text(3),
+        "model": text(4),
+        "account": text(5),
+        "stream": int(6) != 0,
+        "ms": int(7),
+        "ok": int(8) != 0,
+        "note": text(9),
+        "protocol": text(10),
+        "req_model": text(11),
+        "real_model": text(12),
+        "status": int(13),
+        "ttft_ms": int(14),
+        "prompt_tokens": int(15),
+        "completion_tokens": int(16),
+        "cached_tokens": int(17),
+        "client_key": text(18),
+        "proxy": text(19),
+        "attempt": int(20),
+        "err_kind": text(21),
+        "cost_usd": real(22),
+        "total_ms": int(23),
+        "gen_ms": int(24),
+        "gen_tps": real(25),
+        "recovered": int(26) != 0,
     }))
 }
 
@@ -1804,5 +1807,90 @@ mod tests {
         // 纯 \r 行尾/开头的原始字段仍会被 csv_escape 加引号。
         assert_eq!(csv_escape("\r"), "\"\r\"");
         assert_eq!(csv_escape("\t"), "\t");
+    }
+
+    // ---------- v0.2.523：异常行类型容错（NULL / TEXT 写入数值列不丢行） ----------
+
+    #[test]
+    fn row_to_json_defaults_mismatched_column_types_instead_of_dropping_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_523_row_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let db = dir.join("call_history.db");
+        {
+            let conn = init_db(&db).unwrap();
+            // 正常行：所有字段与旧输出一致（JSON 行仍能被读出，id 等齐全）。
+            conn.execute(
+                "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (1700000000000,'g1','p','m','a',0,10,1,'n','chat','m','m',200,0,5,6,0,'k','',1,'',0.5,10,10,4.0,0)",
+                [],
+            )
+            .unwrap();
+            // 异常行：数值列写非数字 TEXT、文本列写 BLOB（表上都是 NOT NULL，故不用 NULL）；
+            // 浮点列写 9e999（SQLite 中为 REAL +Inf，与 v0.2.506 的非有限归零叠加）。
+            conn.execute(
+                "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (1700000000001,x'00ff',x'00ff',x'00ff',x'00ff','oops','oops','oops',x'00ff',x'00ff',x'00ff',x'00ff','oops','oops','oops','oops','oops',x'00ff',x'00ff','oops','oops',9e999,'oops','oops','oops','oops')",
+                [],
+            )
+            .unwrap();
+        }
+        let v = store.query(&CallHistQuery::default());
+        let rows = v["rows"].as_array().unwrap();
+        // 两条都必须出现在 rows 里；旧写法 `?` 会让异常行静默消失（只剩 1 条）。
+        assert_eq!(rows.len(), 2, "异常行不应被静默丢弃: {v}");
+        let abnormal = rows
+            .iter()
+            .find(|r| r["ts"] == 1700000000001i64)
+            .unwrap_or_else(|| panic!("缺异常行: {v}"));
+        assert!(abnormal["id"].as_i64().is_some(), "id 仍为整数: {v}");
+        assert_eq!(abnormal["gid"], "", "NULL 文本列回落空串: {v}");
+        assert_eq!(abnormal["provider"], "");
+        assert_eq!(abnormal["model"], "");
+        assert_eq!(abnormal["account"], "");
+        assert_eq!(abnormal["note"], "");
+        assert_eq!(abnormal["ms"], 0, "TEXT 数值列回落 0: {v}");
+        assert_eq!(abnormal["stream"], false, "TEXT 布尔列回落 false: {v}");
+        assert_eq!(abnormal["ok"], false, "TEXT 布尔列回落 false: {v}");
+        assert_eq!(abnormal["status"], 0);
+        assert_eq!(abnormal["prompt_tokens"], 0);
+        assert_eq!(abnormal["cost_usd"], 0.0);
+        assert!(abnormal["cost_usd"].is_number(), "非有限 cost 归零且为数字: {v}");
+        assert_eq!(abnormal["gen_tps"], 0.0);
+        assert!(abnormal["gen_tps"].is_number());
+        assert_eq!(abnormal["recovered"], false);
+        // 正常行逐字段保持旧输出。
+        let normal = rows
+            .iter()
+            .find(|r| r["ts"] == 1700000000000i64)
+            .unwrap_or_else(|| panic!("缺正常行: {v}"));
+        assert_eq!(normal["gid"], "g1");
+        assert_eq!(normal["provider"], "p");
+        assert_eq!(normal["model"], "m");
+        assert_eq!(normal["account"], "a");
+        assert_eq!(normal["note"], "n");
+        assert_eq!(normal["protocol"], "chat");
+        assert_eq!(normal["ms"], 10);
+        assert_eq!(normal["ok"], true);
+        assert_eq!(normal["stream"], false);
+        assert_eq!(normal["status"], 200);
+        assert_eq!(normal["prompt_tokens"], 5);
+        assert_eq!(normal["completion_tokens"], 6);
+        assert_eq!(normal["attempt"], 1);
+        assert_eq!(normal["client_key"], "k");
+        assert_eq!(normal["cost_usd"], 0.5);
+        assert_eq!(normal["gen_tps"], 4.0);
+        assert_eq!(normal["total_ms"], 10);
+        // 导出也必须同时包含两条数据行（表头 + 2）。
+        let csv = store.export_csv(&CallHistQuery::default());
+        assert_eq!(csv.lines().count(), 3, "异常行也不应从 CSV 消失: {csv}");
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

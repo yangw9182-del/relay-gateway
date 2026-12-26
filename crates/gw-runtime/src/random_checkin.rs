@@ -119,18 +119,13 @@ pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(S
     let day_len = DAY_END_MIN - DAY_START_MIN;
     let eve_len = EVE_END_MIN - EVE_START_MIN;
 
+    // v0.2.523：错峰递推统一走纯函数 `spread_minute`（正常输入与原内联写法逐位等价）：
+    // - `prev + MIN_SPREAD_MIN` 用饱和加，极端 prev 下不会在 debug 构建里溢出 panic；
+    // - 越过 `DAY_END_MIN` 回绕后仍保证落在 `[day_start, day_end)` 窗口内。
     let mut out = Vec::with_capacity(n);
     let mut last: Option<u32> = None;
     for (h, uid) in items.iter().take(day_n) {
-        let mut m = DAY_START_MIN + (*h as u32) % day_len;
-        if let Some(prev) = last {
-            if m < prev + MIN_SPREAD_MIN {
-                m = prev + MIN_SPREAD_MIN;
-            }
-        }
-        if m >= DAY_END_MIN {
-            m = DAY_START_MIN + (m - DAY_END_MIN) % day_len;
-        }
+        let m = spread_minute(*h, last, DAY_START_MIN, DAY_END_MIN, MIN_SPREAD_MIN);
         last = Some(m);
         out.push((uid.clone(), m));
     }
@@ -138,6 +133,27 @@ pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(S
         out.push((uid.clone(), EVE_START_MIN + (*h as u32) % eve_len));
     }
     out
+}
+
+/// v0.2.523：单个账号的错峰分钟（纯函数，便于单测）。
+///
+/// - 基础时刻：`start + (h % len)`，落在 `[start, end)`；
+/// - 若 `prev` 存在且基础时刻距其不足 `min_spread`，抬到 `prev + min_spread`（饱和加）；
+/// - 抬升后 `>= end` 时回绕到窗口起点重新等距排布；因为 `(m - end) % len < len`，
+///   结果必然仍在 `[start, end)`（`end > start` 时）。
+fn spread_minute(h: u64, prev: Option<u32>, start: u32, end: u32, min_spread: u32) -> u32 {
+    let len = end.saturating_sub(start).max(1);
+    let mut m = start + (h as u32) % len;
+    if let Some(p) = prev {
+        let target = p.saturating_add(min_spread);
+        if m < target {
+            m = target;
+        }
+    }
+    if m >= end {
+        m = start + (m - end) % len;
+    }
+    m
 }
 
 pub fn plan_today_map(platform: &str, uids: &[String], date: &str) -> HashMap<String, String> {
@@ -896,5 +912,64 @@ mod tests {
         let due = store.due_relay_sites(&ids, false);
         assert!(!due.contains("s4"), "relay ok excludes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.523：错峰排期窗口/溢出边界 ----------
+
+    #[test]
+    fn spread_minute_keeps_window_bounds_and_saturates_on_extreme_prev() {
+        // 基础时刻落在 [start, end) 内。
+        assert_eq!(spread_minute(0, None, 510, 1080, 5), 510);
+        assert_eq!(spread_minute(569, None, 510, 1080, 5), 1079);
+        assert_eq!(spread_minute(u64::MAX, None, 510, 1080, 5), 510 + (u32::MAX % 570));
+        // 相邻不足 5 分钟：抬到 prev + 5；仍在窗口内时不回绕。
+        assert_eq!(spread_minute(0, Some(600), 510, 1080, 5), 605);
+        assert_eq!(spread_minute(0, Some(1070), 510, 1080, 5), 1075);
+        // 抬升越过窗口尾（1078 + 5 = 1083 >= 1080）→ 回绕：510 + (1083 - 1080) % 570 = 513。
+        assert_eq!(spread_minute(0, Some(1078), 510, 1080, 5), 513);
+        // 旧写法 prev + 5 在 prev=u32::MAX-2 时 debug 下溢出 panic；饱和后回绕并仍在窗口内。
+        // (u32::MAX - 1080) % 570 = 255 → 510 + 255 = 765。
+        let m = spread_minute(0, Some(u32::MAX - 2), 510, 1080, 5);
+        assert_eq!(m, 765, "饱和加后回绕");
+        assert!((510..1080).contains(&m), "极端 prev 结果必须在窗口内: {m}");
+        assert_eq!(spread_minute(569, Some(u32::MAX), 510, 1080, 5), 765);
+        // 极端 prev 下对任意 h 都不 panic 且仍在窗口内。
+        for h in [0u64, 1, 12345, u64::MAX] {
+            let v = spread_minute(h, Some(u32::MAX - 1), 510, 1080, 5);
+            assert!((510..1080).contains(&v), "h={h} v={v}");
+        }
+        // 与 plan_today_minutes 的常量对齐：MIN_SPREAD_MIN 次调用后的结果满足现有排期测试。
+        assert!(!plan_today_minutes("qoder", &["u1".to_string()], "2026-12-08").is_empty());
+    }
+
+    #[test]
+    fn plan_today_minutes_all_slots_stay_inside_their_windows() {
+        // 大样本（> 5 个账号）下：白天槽位全部落在 [08:30, 18:00)，晚间槽位落在 [19:00, 22:30)。
+        let uids: Vec<String> = (0..200).map(|i| format!("u{i}")).collect();
+        let plan = plan_today_minutes("qoder", &uids, "2026-12-27");
+        assert_eq!(plan.len(), uids.len());
+        let eve_count = plan.iter().filter(|p| p.1 >= EVE_START_MIN).count();
+        assert_eq!(eve_count, 1, "账号数 >= 5 分配 1 个晚间槽位");
+        for (u, m) in &plan {
+            if *m >= EVE_START_MIN {
+                assert!(
+                    (EVE_START_MIN..EVE_END_MIN).contains(m),
+                    "晚间槽位越界 {u}={m}"
+                );
+            } else {
+                assert!(
+                    (DAY_START_MIN..DAY_END_MIN).contains(m),
+                    "白天槽位越界 {u}={m}"
+                );
+            }
+        }
+        // 输出与输入账号集合一一对应（无重复/丢失）。
+        let mut got: Vec<&str> = plan.iter().map(|(u, _)| u.as_str()).collect();
+        let mut want: Vec<&str> = uids.iter().map(String::as_str).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        // 空账号列表返回空排期，不 panic。
+        assert!(plan_today_minutes("qoder", &[], "2026-12-27").is_empty());
     }
 }

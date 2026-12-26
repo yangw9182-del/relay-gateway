@@ -1,4 +1,13 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.523：图表第二十七轮细节精修（复核 v0.2.522）——
+//! - line_chart2_impl（双折线）悬停浮层：与 v0.2.522 单线折线图同口径 —— 宽度预算下限 24 → 8（entry 门槛 rect.width ≥ 24，
+//!   旧下限在 rect 宽 24–27px 时浮层仍取 24px、比 rect.width − 4 宽，右缘越出卡片）；极窄绘图区（rect 宽 < 72px）隐藏双色点，
+//!   两行读数 / 第三行自 +6 起绘并按 w − 12 截断，常规浮层自 +16 起绘、预算右留 4px（旧 w − 16 右缘可抵圆角边）；
+//! - donut：极细段（占比 ≤ 0.05% / 0.0005）的「绘制跳过」与「悬停跳过」收拢为同一谓词（含 total > 0 与 to > from 守卫），
+//!   两处判定今后不会再出现漂移（v0.2.520 曾只改悬停侧）；
+//! - 复核确认 v0.2.522 改动在极窄 / 深色主题下边界成立：line_frame 末位标签只与最近一枚已显示标签比较实际像素间距
+//!   （首标签按整宽、中间标签按半宽 + 12px 气口）；line_chart_impl 窄卡浮层 tw ≤ rect.width − 4、左右各留 2px；
+//!   vbar / donut 悬停缓动走 animate_bool_with_time，touch_repaint 仅在指针移动 / 按下 / 抬起后 0.12s 内请求重绘，静止悬停零重绘。
 //! v0.2.521：图表第二十五轮细节精修（复核 v0.2.520）——
 //! - empty_state：玻璃提示胶囊描边旧式 `pt::mix(pt::a(col.accent, a), col.border, k)` 把带 alpha 的 accent 送进 pt::mix，
 //!   被 `from_rgb` 抹成不透明（胶囊边框比设计意图偏实、深浅两套主题都少了主题透底）；改为先在 rgb 上混色再按 a·(1-k)+k 还原 alpha；
@@ -1629,6 +1638,14 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             start += deg;
         }
     }
+    // v0.2.523：极细段可见性单一谓词 —— 绘制循环与悬停命中共用（total > 0、正值、占比 > 0.0005、角度非退化）。
+    let seg_visible = |i: usize, v: f64| -> bool {
+        let (from, to) = match angles.get(i) {
+            Some(&a) => a,
+            None => return false,
+        };
+        total > 0.0 && clean(v) > 0.0 && (clean(v) / total) as f32 > 0.0005 && to > from
+    };
     if let Some(hp) = p.ctx().pointer_hover_pos().filter(|hp| p.clip_rect().expand(6.0).contains(*hp)) {
         // v0.2.508：极暗主题外环光晕（sw + 4.5 + 6.5）更宽，命中带随 dark_boost 略放宽（6.5→最多 8.1），
         // 悬停环外缘光晕时也能触发段高亮；浅色 / 较亮深色保持原 4.0 命中余量。
@@ -1646,13 +1663,15 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             // 指针落在段间 2.2° 缝隙时吸附角度最近的可见段（避免缝隙处高亮闪烁 / 无响应）。
             let mut best_gap = f32::INFINITY;
             let mut nearest: Option<usize> = None;
-            for (i, (from, to)) in angles.iter().enumerate() {
+            for i in 0..angles.len() {
                 // v0.2.520：与绘制循环同口径跳过已隐藏的极细段（占比 ≤ 0.0005 / 0.05%），
                 // 旧式可命中但绘制跳过，导致整环被压暗而中心读数不切换。
-                if *to <= *from || clean(segs[i].0) <= 0.0 || (clean(segs[i].0) / total) as f32 <= 0.0005 {
+                // v0.2.523：改走共享谓词 seg_visible（与绘制循环同源），仅在可见段中取角度最近者。
+                if !seg_visible(i, segs[i].0) {
                     continue;
                 }
-                if rel >= *from && rel <= *to {
+                let (from, to) = angles[i];
+                if rel >= from && rel <= to {
                     hover_seg = Some(i);
                     break;
                 }
@@ -1728,31 +1747,26 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     // 从成功段滑到失败段时，旧段读数权重 1→0 淡出、新段 0→1 淡入，主读数在离开环带时平滑回归，不再整值硬切。
     let mut hov_vis = 0.0f32;
     let mut hov_disp: Option<usize> = None;
-    if total > 0.0 {
-        for (i, (v, _)) in segs.iter().enumerate() {
-            let hw = seg_hw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let frac = clean(*v) / total;
-            let valid = frac > 0.0005 && angles.get(i).map(|(f, t)| t > f).unwrap_or(false);
-            if valid && hw > hov_vis {
-                hov_vis = hw;
-                hov_disp = Some(i);
-            }
+    for (i, (v, _)) in segs.iter().enumerate() {
+        let hw = seg_hw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        // v0.2.523：中心读数切换与绘制 / 悬停命中同走 seg_visible，三处口径统一。
+        if seg_visible(i, *v) && hw > hov_vis {
+            hov_vis = hw;
+            hov_disp = Some(i);
         }
     }
     if total > 0.0 {
         for (i, (v, c)) in segs.iter().enumerate() {
-            let vv = clean(*v);
-            let frac = (vv / total) as f32;
-            if frac <= 0.0005 {
+            // v0.2.523：绘制跳过条件与悬停命中同源（seg_visible）。
+            if !seg_visible(i, *v) {
                 continue;
             }
             let (from, to) = angles[i];
-            if to <= from {
-                continue;
-            }
             let hw = seg_hw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             // 本段压暗系数：被悬停段保持 1.0，其余段随 any_hw 平滑降到 0.42（v0.2.519：深色主题降到 0.50，
             // 压暗段在 obsidian / midnight 等极暗底上仍保有可辨的语义色，不与底环轨混成一片；浅色保持 0.42）。
+            // v0.2.523：补充说明 —— dim_amt 为「被压暗段保留占比」（深色 0.50 / 浅色 0.58），v0.2.519 注释中的
+            // 「降到 0.50 / 0.42」指最终亮度系数 (1 − dim_amt) = 0.50 / 0.42，与代码一致，本轮不改数值。
             let dim_amt = if dark { 0.50 } else { 0.58 };
             let ca = 1.0 - dim_amt * any_hw * (1.0 - hw);
             let step_n = (((to - from) / 2.2).ceil() as usize).max(2);
@@ -2461,7 +2475,9 @@ fn line_chart2_impl(
             let f = pt::mono_font(9.5);
             // v0.2.505：窄卡片（rect 宽 260–300px）下浮层宽度受 rect 约束，读数按可用宽 fit_text 截断，不再越出卡片左右边界。
             // v0.2.515：下限 60 → 24 —— rect 宽 24–64px 时旧下限会把浮层撑出卡片；与 bx 夹紧口径一致。
-            let avail = (rect.width() - 4.0).max(24.0);
+            // v0.2.523：下限 24 → 8 —— 入口允许 rect.width ≥ 24，旧下限在 rect 宽 24–27px 时仍取 24（大于 rect.width − 4），
+            // 与单线折线图 v0.2.522 同口径收紧为 tw ≤ rect.width − 4，左右各留 2px。
+            let avail = (rect.width() - 4.0).max(8.0);
             let want = if empty_bucket { 96.0 } else { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 26.0 };
             // v0.2.508：非空桶且 summary 提供有效活跃均值时，浮层第三行补「较活跃均值」高低对比，
             // 高度 38→52；宽度按第三行文案一并纳入并受 rect 约束，窄卡片 fit_text 截断。
@@ -2489,7 +2505,9 @@ fn line_chart2_impl(
             let cw = cmp_txt.as_ref().map(|t| pt::tw(p, t, &cf) + 12.0).unwrap_or(0.0);
             let w = want.max(cw).min(avail);
             // v0.2.515：文本预算随浮层实际宽收紧（下限 8px），24–36px 极窄浮层下读数不会溢出到胶囊右侧。
-            let text_w = (w - 16.0).max(8.0);
+            // v0.2.523：极窄绘图区（rect 宽 < 72px，浮层被 rect 约束到 w < 68px）与 vbar / hbar 同口径隐藏左侧色点、
+            // 两行读数与第三行自 +6 起绘、预算右留 6px；常规浮层自 +16 起绘、预算由 w − 16 收紧到 w − 20（右留 4px，
+            // 旧预算右缘可抵圆角边 br.max）。
             // v0.2.520：与单线折线图同口径 —— 先夹在 rect 内，仅当 plot 容得下整个浮层时才再收进 plot（窄 plot 不再压进 Y 轴刻度槽）。
             let rlo = rect.min.x + 2.0;
             let bx = if plot.width() >= w {
@@ -2505,6 +2523,10 @@ fn line_chart2_impl(
             let by = by.clamp(rect.min.y + 1.0, (rect.max.y - tip_h - 1.0).max(rect.min.y + 1.0));
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, tip_h));
             let br = glass_tip(p, br, col, col.accent, 7);
+            // v0.2.523：色点可见性 / 文本起点 / 截断预算在 br 就位后按实际浮层宽与 rect 宽共同判定。
+            let narrow_tip = rect.width() < 72.0;
+            let text_w = if narrow_tip { (w - 12.0).max(8.0) } else { (w - 20.0).max(8.0) };
+            let tx_tip = if narrow_tip { br.min.x + 6.0 } else { br.min.x + 16.0 };
             if empty_bucket {
                 // 空桶：单行弱化提示，居中显示「无请求」。
                 p.text(br.center(), Align2::CENTER_CENTER, "无请求", pt::ui_font(10.0), tip_sub_c(col));
@@ -2516,14 +2538,19 @@ fn line_chart2_impl(
                 } else {
                     let s2 = super::ov::fit_text(p, &t2, text_w, &f);
                     let y2 = if tip_h >= 38.0 { br.min.y + 26.5 } else { br.min.y + tip_h - 8.0 };
-                    p.circle_filled(Pos2::new(br.min.x + 9.0, br.min.y + 11.5), 2.8, okc);
-                    p.text(Pos2::new(br.min.x + 16.0, br.min.y + 11.5), Align2::LEFT_CENTER, &s1, f.clone(), pt::mix(okc, col.ink, 0.15));
-                    p.circle_filled(Pos2::new(br.min.x + 9.0, y2), 2.8, flc);
-                    p.text(Pos2::new(br.min.x + 16.0, y2), Align2::LEFT_CENTER, &s2, f, pt::mix(flc, col.ink, 0.15));
+                    // v0.2.523：极窄浮层隐藏双色点，读数自 tx_tip 起绘（与 vbar / hbar 浮层同口径）。
+                    if !narrow_tip {
+                        p.circle_filled(Pos2::new(br.min.x + 9.0, br.min.y + 11.5), 2.8, okc);
+                        p.circle_filled(Pos2::new(br.min.x + 9.0, y2), 2.8, flc);
+                    }
+                    p.text(Pos2::new(tx_tip, br.min.y + 11.5), Align2::LEFT_CENTER, &s1, f.clone(), pt::mix(okc, col.ink, 0.15));
+                    p.text(Pos2::new(tx_tip, y2), Align2::LEFT_CENTER, &s2, f, pt::mix(flc, col.ink, 0.15));
                     if tip_h >= 46.0 {
                         if let Some(ct) = &cmp_txt {
-                            let cs = super::ov::fit_text(p, ct, text_w, &cf);
-                            p.text(Pos2::new(br.min.x + 8.0, br.min.y + 41.0), Align2::LEFT_CENTER, &cs, cf, sub_c);
+                            let cx0 = if narrow_tip { br.min.x + 6.0 } else { br.min.x + 8.0 };
+                            let ctw = (br.max.x - 4.0 - cx0).max(8.0).min(text_w);
+                            let cs = super::ov::fit_text(p, ct, ctw, &cf);
+                            p.text(Pos2::new(cx0, br.min.y + 41.0), Align2::LEFT_CENTER, &cs, cf, sub_c);
                         }
                     }
                 }
