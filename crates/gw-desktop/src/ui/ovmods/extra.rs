@@ -198,6 +198,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             let fv = pt::mono_font(9.8);
             let lx = c.x + rad + 16.0;
             let lw = body.max.x - lx;
+            // v0.2.511：环形图例最多只列 5 行；超出时右侧补一列「其余」轻读数，避免小透明项无处对照。
+            let all_w = if rows.len() > n && lw >= 126.0 { 42.0 } else { 0.0 };
+            let rest_v: f64 = if rows.len() > n { rows.iter().skip(n).map(|r| r.value.max(0.0)).sum() } else { 0.0 };
             if lw >= 74.0 {
                 // v0.2.504：图例卡升级 —— 顶部「占比」微型表头（强调刻度 + 右对齐「共 N」）、每行三层发光信标 +
                 // 名称 + 百分比 + 全行迷你占比条（含底轨），并在卡底补左侧语义色极淡点缀，层次与 calls 表头一致。
@@ -220,18 +223,25 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     p.text(Pos2::new(lx + 14.0, hy), Align2::LEFT_CENTER, "占比", pt::bold_font(9.8), lg_hd);
                     let tot_txt = if total > 0.0 { format!("合计 {}", crate::paint::fmt_compact(total)) } else { String::new() };
                     if !tot_txt.is_empty() {
-                        p.text(Pos2::new(lr.max.x - 8.0, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::mix(lg_hd, col.ink, 0.22));
+                        p.text(Pos2::new(lr.max.x - 8.0 - all_w, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::mix(lg_hd, col.ink, 0.22));
                     }
-                    p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + hdr_h, Stroke::new(1.0, pt::a(col.border, if dark { 0.80 } else { 0.70 })));
+                    // v0.2.511：「其余」列以竖发丝线与占比列分隔，列名随表头墨色口径；无剩余时隐藏。
+                    if all_w > 0.0 {
+                        p.vline(lr.max.x - all_w - 4.0, egui::Rangef::new(lr.min.y + 4.0, lr.max.y - 4.0), Stroke::new(1.0, pt::a(col.border, if dark { 0.55 } else { 0.50 })));
+                        p.text(Pos2::new(lr.max.x - 8.0, hy), Align2::RIGHT_CENTER, "其余", pt::bold_font(9.0), lg_hd);
+                    }
+                    p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0 - all_w), lr.min.y + hdr_h, Stroke::new(1.0, pt::a(col.border, if dark { 0.80 } else { 0.70 })));
                     let mut y = lr.min.y + hdr_h + 4.0 + row_h * 0.5;
+                    let mut drawn_n2 = 0usize;
                     for (i, r) in rows.iter().take(n).enumerate() {
                         if y + row_h * 0.5 > lr.max.y - 3.0 {
                             break;
                         }
+                        drawn_n2 += 1;
                         let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
                         // v0.2.508：图例行悬停 120ms 缓动 —— 由图表区域坐标 + 行号派生稳定 Id，语义淡染 + 左侧刻度 + 数值提亮，
                         // 与 vbar / donut / 明细行同一套悬停节奏（不新增常驻重绘，仅悬停过渡期重绘）。
-                        let row_r = Rect::from_min_max(Pos2::new(lx + 3.0, y - row_h * 0.5 + 0.5), Pos2::new(lr.max.x - 3.0, y + row_h * 0.5 - 0.5));
+                        let row_r = Rect::from_min_max(Pos2::new(lx + 3.0, y - row_h * 0.5 + 0.5), Pos2::new(lr.max.x - 3.0 - all_w, y + row_h * 0.5 - 0.5));
                         let hover_t = p.ctx().pointer_hover_pos().map(|hp| row_r.contains(hp)).unwrap_or(false);
                         let lhv = p.ctx().animate_bool_with_time(
                             egui::Id::unique(("ovm_donut_hov", body.min.x as i32, body.min.y as i32, i)),
@@ -246,7 +256,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         }
                         // 行内极淡语义底纹（仅首行/比例最高行略强调，避免整卡花哨；悬停时让位给悬停染底避免叠加过重）。
                         if i == 0 && frac > 0.0 && lhv < 0.996 {
-                            let rr = Rect::from_min_max(Pos2::new(lx + 4.0, y - row_h * 0.5 + 1.5), Pos2::new(lx + 4.0 + (lw - 8.0) * frac, y + row_h * 0.5 - 1.5));
+                            let rr = Rect::from_min_max(Pos2::new(lx + 4.0, y - row_h * 0.5 + 1.5), Pos2::new(lx + 4.0 + (lw - 8.0 - all_w) * frac, y + row_h * 0.5 - 1.5));
                             p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, (if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)));
                         }
                         let dc = Pos2::new(lx + 16.0, y);
@@ -256,17 +266,17 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
                         let pct_txt = if total > 0.0 { format!("{:.1}%", r.value.max(0.0) / total * 100.0) } else { String::new() };
                         let pw = if pct_txt.is_empty() { 0.0 } else { pt::tw(p, &pct_txt, &fv) + 8.0 };
-                        let lab_max = (lr.max.x - 8.0 - pw - (lx + 27.0)).max(10.0);
+                        let lab_max = (lr.max.x - 8.0 - all_w - pw - (lx + 27.0)).max(10.0);
                         let label = fit_text(p, &r.label, lab_max, &f);
                         // v0.2.509：图例行悬停时名称同步向该行语义色轻靠（0.20 比例随 lhv 缓动），与数值提亮 / 行底染同节奏。
                         let lab_c = pt::mix(col.ink, r.color, 0.20 * lhv);
                         p.text(Pos2::new(lx + 27.0, y - 1.0), Align2::LEFT_CENTER, label, f.clone(), lab_c);
                         if !pct_txt.is_empty() {
-                            p.text(Pos2::new(lr.max.x - 8.0, y - 1.0), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::mix(pt::mix(col.ink, r.color, 0.35), r.color, 0.30 * lhv));
+                            p.text(Pos2::new(lr.max.x - 8.0 - all_w, y - 1.0), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::mix(pt::mix(col.ink, r.color, 0.35), r.color, 0.30 * lhv));
                         }
                         // 底部迷你占比条：底轨 + 语义渐变填充 + 端头光点。
                         let bx = lx + 27.0;
-                        let bw = (lr.max.x - 8.0 - bx).max(0.0);
+                        let bw = (lr.max.x - 8.0 - all_w - bx).max(0.0);
                         let bar_y = y + row_h * 0.5 - 4.0;
                         if bw > 14.0 {
                             let track = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new(bw, 2.4));
@@ -280,6 +290,19 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             }
                         }
                         y += row_h;
+                    }
+                    // v0.2.511：「其余」列读数（其余 N 项的合计占比），与占比列同用等宽数字，深色主题向 ink 轻混保可读。
+                    if all_w > 0.0 && total > 0.0 {
+                        // 行表从 y0 起逐行 +row_h，已绘 n 行（含截断），「其余」读数对齐到首个未列入的行位。
+                        let ry = (lr.min.y + hdr_h + 4.0 + row_h * 0.5 + drawn_n2 as f32 * row_h).min(lr.max.y - 8.0);
+                        let rest_txt = format!("{:.1}%", (rest_v / total * 100.0).clamp(0.0, 100.0));
+                        p.text(
+                            Pos2::new(lr.max.x - 8.0, ry - 1.0),
+                            Align2::RIGHT_CENTER,
+                            &rest_txt,
+                            pt::mono_font(9.4),
+                            if dark { pt::mix(col.muted, col.ink, 0.34) } else { pt::a(col.muted, 0.95) },
+                        );
                     }
                 }
             }

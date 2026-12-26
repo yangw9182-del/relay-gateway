@@ -654,10 +654,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         .map(|(i, _)| i);
     let bar_h = (row_h * 0.34).clamp(5.0, 9.0);
     // 悬停命中行（仅当指针在本图矩形内）
+    // v0.2.511：悬停命中改用半开区间（x: [min, max)，y: [min, max)），指针恰在右 / 下边界外 1px 时不再误命中末行。
     let hover_row: Option<usize> = p
         .ctx()
         .pointer_hover_pos()
-        .filter(|hp| rect.contains(*hp))
+        .filter(|hp| hp.x >= rect.min.x && hp.x < rect.max.x && hp.y >= rect.min.y && hp.y < rect.max.y)
         .and_then(|hp| {
             let rel = hp.y - rect.min.y;
             if rel < 0.0 { None } else { Some((rel / row_h).floor() as usize) }
@@ -2193,7 +2194,8 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
         let gx1 = rect.max.x - 8.0;
         let gy0 = rect.min.y + 10.0;
         let gy1 = rect.max.y - 10.0;
-        let gc = pt::a(col.ink, if dark { 0.050 } else { 0.042 });
+        // v0.2.511：深色主题空态背景网格按表面亮度分档补偿（极暗主题不再几乎不可见），浅色 porcelain 保持原值。
+        let gc = pt::a(col.ink, if dark { (0.050 * dark_boost(col)).min(0.075) } else { 0.042 });
         for k in 0..=2 {
             let gy = gy0 + (gy1 - gy0) * k as f32 / 2.0;
             h_dash(p, gx0, gx1, gy, gc, 2.5, 4.5);

@@ -609,6 +609,21 @@ fn route_share_pcts(rm: &crate::history::RouteMetric) -> (f64, f64, f64, f64, f6
     )
 }
 
+/// v0.2.511：`/api/stats.routes[]` 与 `history::RouteMetric::route_metric_json`（即
+/// `/api/stats.sla` / `/api/stats.sla_by_model[]`）补齐剩余同口径字段：
+/// `(avg_ms, recovery_rate_pct)`。纯新增字段，旧字段不变。
+fn route_row_extras(rm: &crate::history::RouteMetric) -> (u64, f64) {
+    let attempts = rm.primary_attempts.saturating_add(rm.other_attempts);
+    let avg_ms = if attempts > 0 {
+        rm.ok_lat_sum_ms / attempts
+    } else {
+        0
+    };
+    let rec_den = rm.rec_ok.saturating_add(rm.final_fail);
+    let recovery_rate_pct = crate::history::RouteMetric::pct(rm.rec_ok, rec_den);
+    (avg_ms, recovery_rate_pct)
+}
+
 /// 路由候选排序：`attempts` 降序，并列时按模型名升序，保证截断 top N 的结果
 /// 不随 `HashMap` 迭代顺序在两次轮询间漂移（同 `history::matrix` 的确定性口径）。
 fn sort_route_top(top: &mut [(u64, u64, u64, String, String)]) {
@@ -1005,6 +1020,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     0.0
                 };
                 let (rm_fail, rm_fail_pct) = route_fail_fields(&rm);
+                // v0.2.511：与 sla / sla_by_model 对齐的 avg_ms / recovery_rate_pct（仅新增字段）。
+                let (rm_avg_ms, rm_recovery_rate_pct) = route_row_extras(&rm);
                 let e2e_tps = if rm.ok_lat_sum_ms > 0 {
                     r2(rm.comp_tokens as f64 * 1000.0 / rm.ok_lat_sum_ms as f64)
                 } else {
@@ -1043,6 +1060,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     // （只新增，旧字段 attempts/ok/success_pct 原样保留）。
                     "fail": rm_fail,
                     "fail_pct": rm_fail_pct,
+                    "avg_ms": rm_avg_ms,
+                    "recovery_rate_pct": rm_recovery_rate_pct,
                     "gen_tps": gen_tps,
                     "e2e_tps": e2e_tps,
                     "completion_tokens": rm.comp_tokens,
@@ -7362,5 +7381,52 @@ mod tests {
         };
         assert_eq!(ms(&r1), vec!["c", "a", "b", "d"]);
         assert_eq!(ms(&r1), ms(&r2));
+    }
+
+    // ---------- v0.2.511 ----------
+
+    #[test]
+    fn route_row_extras_match_sla_metric_fields_and_saturate() {
+        use super::route_row_extras;
+        use crate::history::RouteMetric;
+        // 常规口径：3 次成功尝试（累计耗时 3000）+ 1 次失败 → avg_ms=3000/4=750；
+        // recovered=1, final_fail=1 → recovery_rate_pct=50.0。
+        let rm = RouteMetric {
+            primary_attempts: 4,
+            primary_ok: 3,
+            ok_lat_sum_ms: 3000,
+            ok_lat_n: 3,
+            rec_ok: 1,
+            final_fail: 1,
+            ..Default::default()
+        };
+        let (avg_ms, rec_pct) = route_row_extras(&rm);
+        let sla = crate::history::HistStore::route_metric_json(&rm);
+        assert_eq!(avg_ms, 750);
+        assert_eq!(rec_pct, 50.0);
+        assert_eq!(sla["avg_ms"], avg_ms, "routes[] 的 avg_ms 必须与 sla 同口径");
+        assert_eq!(sla["recovery_rate_pct"], rec_pct);
+        // 空样本：不除零、全 0，且两套口径一致。
+        let zero = RouteMetric::default();
+        let (z_avg, z_rec) = route_row_extras(&zero);
+        let z_sla = crate::history::HistStore::route_metric_json(&zero);
+        assert_eq!((z_avg, z_rec), (0, 0.0));
+        assert_eq!(z_sla["avg_ms"], 0);
+        assert_eq!(z_sla["recovery_rate_pct"], 0.0);
+        // 极端计数：attempts 走饱和加成 u64::MAX，avg_ms = MAX / MAX = 1，recovery_rate 有限。
+        let huge = RouteMetric {
+            primary_attempts: u64::MAX,
+            other_attempts: u64::MAX,
+            ok_lat_sum_ms: u64::MAX,
+            rec_ok: u64::MAX,
+            final_fail: u64::MAX,
+            ..Default::default()
+        };
+        let (h_avg, h_rec) = route_row_extras(&huge);
+        let h_sla = crate::history::HistStore::route_metric_json(&huge);
+        assert_eq!(h_avg, 1, "MAX/MAX 整数除为 1");
+        assert!(h_rec.is_finite() && (0.0..=100.0).contains(&h_rec), "{h_rec}");
+        assert_eq!(h_sla["avg_ms"], 1);
+        assert_eq!(h_sla["recovery_rate_pct"], h_rec);
     }
 }

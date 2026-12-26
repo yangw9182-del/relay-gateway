@@ -640,6 +640,9 @@ impl State {
         if minutes == 0 {
             return Vec::new();
         }
+        // v0.2.511：直接调用方传入极大窗口时（如 minutes=u64::MAX）不得按此长度铺桶 OOM/卡死。
+        // 已封存桶最多 180 分钟 + 当前分钟，超过 180 分钟的窗口没有更多数据可给，钳到 180。
+        let minutes = minutes.min(180);
         let bucket = now_secs - now_secs % 60;
         // 与 fill_series_window 同一窗口下界（含当前分钟共 minutes 个桶），避免多锁/多克隆一个窗口外桶。
         let from = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
@@ -857,6 +860,23 @@ mod tests {
         assert_eq!(two.len(), 2);
         assert_eq!((two[0].ts, two[0].ok, two[0].fail), (base, 1, 0));
         assert_eq!((two[1].ts, two[1].ok, two[1].fail), (base + 60, 0, 1));
+    }
+
+    #[test]
+    fn series_at_clamps_huge_minutes_to_retained_window() {
+        let st = State::new();
+        let base = 1_800_000_000u64;
+        // 极大 / 超过保留上限的窗口：只返回最近 180 个分钟桶，不按 u64::MAX 铺桶。
+        for minutes in [181u64, 1_000, u64::MAX] {
+            let out = st.series_at(minutes, base + 125);
+            assert_eq!(out.len(), 180, "minutes={minutes} 应钳到 180");
+            assert_eq!(out.first().unwrap().ts, base + 120 - 179 * 60);
+            assert_eq!(out.last().unwrap().ts, base + 120);
+            assert!(out.windows(2).all(|w| w[1].ts - w[0].ts == 60));
+        }
+        // 0 仍然返回空，边界内的窗口长度不变。
+        assert!(st.series_at(0, base + 125).is_empty());
+        assert_eq!(st.series_at(180, base + 125).len(), 180);
     }
 
     #[test]

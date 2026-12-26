@@ -358,16 +358,12 @@ impl CallHistStore {
         let total_i = summary.get("total").and_then(Value::as_i64).unwrap_or(0);
         // v0.2.505：恢复率分母用饱和加，避免极端合计时 i64 相加溢出（debug 下 panic）。
         let recovery_rate = recovery_rate_pct(recovered, fail_n);
-        let pct = |n: i64| -> f64 {
-            if total_i > 0 {
-                (n as f64 * 1000.0 / total_i as f64).round() / 10.0
-            } else {
-                0.0
-            }
-        };
+        // v0.2.511：与 ledger/admin 同口径，对外成功率/失败率基于非负计数并按 total 对齐
+        // （外部写入异常行 ok>total 时不再出现 >100% 或 succeed+fail 超 100）。
+        let (success_pct, fail_pct_eff) = summary_pct_pair(ok_i, fail_n, total_i);
         if let Some(o) = summary.as_object_mut() {
-            o.insert("success_pct".into(), json!(pct(ok_i)));
-            o.insert("fail_pct".into(), json!(pct(fail_n)));
+            o.insert("success_pct".into(), json!(success_pct));
+            o.insert("fail_pct".into(), json!(fail_pct_eff));
             o.insert("t2s_p50_ms".into(), json!(t2s_p50));
             o.insert("t2s_p90_ms".into(), json!(t2s_p90));
             o.insert("t2s_p95_ms".into(), json!(t2s_p95));
@@ -651,6 +647,23 @@ fn open_ro(db_path: &Path) -> Result<Connection, String> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(|e| format!("打开 call_history.db 失败: {e}"))
+}
+
+/// v0.2.511：调用历史 summary 的成功率/失败率百分比（0–100，1 位小数）。
+/// 把异常行（ok>total / 负数）夹到 `[0, total]`，保证两者之和不超过 100，
+/// 与 `ledger::ok_pct_of`、`admin::CallSummaryAcc` 口径一致。
+fn summary_pct_pair(ok_i: i64, fail_n: i64, total_i: i64) -> (f64, f64) {
+    let total = total_i.max(0);
+    let ok = ok_i.max(0).min(total);
+    let fail = fail_n.max(0).min(total.saturating_sub(ok));
+    let pct = |n: i64| -> f64 {
+        if total > 0 {
+            (n as f64 * 1000.0 / total as f64).round() / 10.0
+        } else {
+            0.0
+        }
+    };
+    (pct(ok), pct(fail))
 }
 
 /// 抢救恢复率（0–100，1 位小数）：`recovered` 为被前序失败救回的成功数，
@@ -1640,5 +1653,27 @@ mod tests {
         assert_eq!(s["avg_ms"], 10.0, "{s}");
         assert_eq!(s["ttft_stream_avg_ms"], 5.0, "{s}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.511：summary 百分比对外口径对齐 ----------
+
+    #[test]
+    fn summary_pct_pair_clamps_anomalous_rows_and_matches_legacy_for_normal() {
+        // 正常行：与旧口径逐位一致。
+        assert_eq!(summary_pct_pair(3, 1, 4), (75.0, 25.0));
+        assert_eq!(summary_pct_pair(1, 2, 3), (33.3, 66.7));
+        assert_eq!(summary_pct_pair(2, 0, 2), (100.0, 0.0));
+        // 空样本：0/0 不除零。
+        assert_eq!(summary_pct_pair(0, 0, 0), (0.0, 0.0));
+        // 异常行 ok>total（例如手工注入 ok=2 且仅 1 行）：夹到 100%，fail 归 0。
+        assert_eq!(summary_pct_pair(2, 0, 1), (100.0, 0.0));
+        // 负计数：归零，不产生负百分比。
+        assert_eq!(summary_pct_pair(-3, -1, 5), (0.0, 0.0));
+        assert_eq!(summary_pct_pair(0, 2, -5), (0.0, 0.0));
+        // 正常但 fail 字段异常偏大：失败率不超过 100 - success。
+        let (ok_p, fail_p) = summary_pct_pair(1, 99, 2);
+        assert_eq!(ok_p, 50.0);
+        assert_eq!(fail_p, 50.0);
+        assert!(ok_p + fail_p <= 100.0);
     }
 }

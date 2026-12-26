@@ -716,7 +716,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let two_row = r.width() < seg_w + m_total + 22.0;
     let head_h = if two_row { 66.0 } else { 36.0 };
     let mtop = if two_row { r.min.y + 35.0 } else { r.min.y };
-    let mtrack = Rect::from_min_size(Pos2::new(r.max.x - m_total, mtop), Vec2::new(m_total, 30.0));
+    // v0.2.511：极窄卡（宽 < m_total）模式轨道不再向左越出内容区起边，贴左缘排布并交给裁剪兜底。
+    let mtrack = Rect::from_min_size(Pos2::new((r.max.x - m_total).max(r.min.x + 2.0), mtop), Vec2::new(m_total, 30.0));
     pt::shadow(p, mtrack, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
     p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
     p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
@@ -814,10 +815,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("峰值".to_string(), peak_txt, Tone::Blue.c500()),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
+                // v0.2.511：活跃桶先于本轮新增的成功桶 / 失败桶 —— 窄宽 stat_strip 从尾部省略时，先舍弃桶计数字段，
+                // 成功率 / 失败率 / 峰值 / P95 / 活跃均值 / 活跃桶 这组核心读数始终优先留在视口内。
+                ("活跃桶".to_string(), format!("{}", sum.active_buckets), col.muted),
                 // v0.2.510：summary 新增 ok_buckets / fail_buckets（有成功 / 有失败的分钟桶数），窄宽由 stat_strip 自动省略。
                 ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
                 ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
-                ("活跃桶".to_string(), format!("{}", sum.active_buckets), col.muted),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -1201,7 +1204,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let bt = b.1 + b.2;
                 let ok_p = if bt > 0.0 { (b.1 / bt * 100.0) as f32 } else { 0.0 };
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
-                let w = 208.0f32.min((body.width() - 4.0).max(0.0)).clamp(96.0, 208.0).min((body.width() - 4.0).max(96.0));
+                // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
+                let w = 208.0f32.min((body.width() - 4.0).max(48.0));
                 let h = 44.0;
                 let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
                 // v0.2.504：浮层高度 +12 给第三行「较活跃均值 / 成功·失败占比」补充信息；
@@ -1292,10 +1296,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ),
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
+                // v0.2.511：活跃桶先于成功桶 / 失败桶 —— 窄宽省略从尾部开始，优先舍弃本轮新增的桶计数，核心读数不被挤出视口。
+                ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
                 // v0.2.510：成功桶 / 失败桶（有成功 / 有失败的分钟桶数；缺 summary 时由桶序列推算）
                 ("成功桶".to_string(), format!("{}", sum.ok_buckets), Tone::Green.c500()),
                 ("失败桶".to_string(), format!("{}", sum.fail_buckets), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
-                ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -1805,12 +1810,14 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.507：Top 列表行距按剩余高度自适应（10–15.5pt），把 5 行完整放进卡片，不再出现第 5 行被裁掉。
                 let n_top = countries.len().min(5);
                 let rows_top = cy0 + if tight { 12.0 } else { 15.0 };
-                let rows_bot = body.max.y - 2.0;
-                let row_h = if n_top > 0 { ((rows_bot - rows_top) / n_top as f32).clamp(10.0, 15.5) } else { 15.5 };
-                let hit_hh = (row_h * 0.5).min(7.0);
+                // v0.2.511：行距下限 10 → 11（10.5pt 文字实际字高约 12px，行距 10 时极矮卡片的相邻行会贴叠）；
+                // 末行改为按「行中心 + 半字高 5px 不越过底边」判定，避免最后一行文字贴底被裁。
+                let rows_bot = body.max.y - 1.0;
+                let row_h = if n_top > 0 { ((rows_bot - rows_top) / n_top as f32).clamp(11.0, 15.5) } else { 15.5 };
+                let hit_hh = (row_h * 0.5 - 0.5).clamp(4.5, 7.0);
                 let mut by = rows_top + row_h * 0.5;
                 for c in countries.iter().take(5) {
-                    if by > rows_bot - row_h * 0.5 + 0.5 {
+                    if by + 5.0 > rows_bot {
                         break;
                     }
                     let n = jf(c, "n");

@@ -2962,7 +2962,9 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
         );
         ui.label(RichText::new(title).size(14.5).strong().color(col.ink));
         if !sub.is_empty() {
-            ui.label(RichText::new(sub).size(11.8).color(col.muted));
+            // v0.2.511：深色主题卡片副标题向 ink 轻混一档，暗底小字对比度更稳；浅色保持原口径。
+            let sub_c = if dark { pt::mix(col.muted, col.ink, 0.22) } else { col.muted };
+            ui.label(RichText::new(sub).size(11.8).color(sub_c));
         }
     });
     let r = row.response.rect;
@@ -3424,13 +3426,14 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
         pt::top_hl(ui.painter(), resp.rect, 8, false, 0.45 + 0.20 * hv);
         return resp.on_hover_text(tip).clicked();
     }
+    // v0.2.511：禁用态保留玻璃底 —— 虚线感细描边 + 顶缘受光，不再是无描边平灰块。
     let resp = btn_shell(
         ui,
         egui::vec2(11.0, 5.0),
         8,
         [(
             pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.05 }),
-            Stroke::NONE,
+            Stroke::new(1.0, pt::a(col.border, if col.dark { 0.72 } else { 0.62 })),
         ); 3],
         |ui| {
             ui.add(
@@ -3439,6 +3442,7 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
             )
         },
     );
+    chip_lit(ui.painter(), resp.rect, 8, col.dark);
     resp.on_hover_text(format!("暂不可用：{}", tip));
     false
 }
@@ -3944,6 +3948,10 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
             Stroke::new(1.0, pt::a(col.accent, 0.42 * hv)),
             StrokeKind::Inside,
         );
+        // v0.2.511：悬停时左侧补 2×12 强调刻度（带柔光），与设置行 / 来源统计行悬停语言统一。
+        let kt = Rect::from_min_size(Pos2::new(r.min.x + 1.5, r.center().y - 6.5), Vec2::new(2.0, 13.0));
+        pt::glow(ui.painter(), kt, 1, col.accent, (if dark { 0.40 } else { 0.24 }) * hv, 4);
+        ui.painter().rect_filled(kt, CornerRadius::same(1), pt::a(col.accent, 0.82 * hv));
     }
 }
 
@@ -3974,6 +3982,15 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     }
     p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.22), 0.85)), StrokeKind::Inside);
     pt::top_hl(&p, rect, 10, dark, 0.75);
+    // v0.2.511：玻璃底托底缘补渐隐强调受光线（中段略亮、两端隐去），与下拉控件 / 输入框底缘语言一致。
+    if rect.width() > 64.0 {
+        let bx0 = rect.min.x + 14.0;
+        let bx1 = rect.max.x - 14.0;
+        let bxm = (bx0 + bx1) * 0.5;
+        let ba = if dark { 0.26 } else { 0.18 };
+        pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bx0, rect.max.y - 1.6), Vec2::new((bxm - bx0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ba));
+        pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bxm, rect.max.y - 1.6), Vec2::new((bx1 - bxm).max(1.0), 1.0)), pt::a(col.accent, ba), pt::a(col.accent, 0.0));
+    }
     // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
     let f = pt::ui_font(12.0);
     let fb = pt::bold_font(12.0);
@@ -4179,6 +4196,15 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
         }
     }
     pt::top_hl(ui.painter(), r, 12, col.dark, 0.70);
+    // v0.2.511：空态面板底缘补一条渐隐强调受光线（中段略亮、两端隐去），与状态胶囊 / 下拉控件底缘受光呼应。
+    if r.width() > 80.0 {
+        let x0 = r.min.x + 18.0;
+        let x1 = r.max.x - 18.0;
+        let xm = (x0 + x1) * 0.5;
+        let ba = if col.dark { 0.24 } else { 0.16 };
+        pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, r.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ba));
+        pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, r.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(col.accent, ba), pt::a(col.accent, 0.0));
+    }
     ui.add_space(8.0);
 }
 
@@ -4475,14 +4501,17 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let hov = resp.hovered();
     let f = pt::ui_font(12.0);
     // v0.2.505：深色主题下拉常态底面与描边同步输入框口径轻抬，避免与卡片底对比不足。
+    // v0.2.511：悬停 / 展开态反馈改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），与输入框 / 词条悬停节奏统一。
+    let dhv = ui.ctx().animate_bool_with_time(resp.id.with("ddhov"), hov, 0.12);
+    let dopen = ui.ctx().animate_bool_with_time(resp.id.with("ddopen"), open, 0.12);
+    let dact = dhv.max(dopen);
+    let base_fill = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     let fill = if open {
         col.accent_soft(if dark { 40 } else { 26 })
     } else if hov {
-        col.hover()
-    } else if dark {
-        pt::mix(col.elevated, col.ink, 0.045)
+        pt::mix(base_fill, col.hover(), dhv)
     } else {
-        col.surface
+        base_fill
     };
     // v0.2.460：下拉控件三态投影 + 顶部高光 + 打开态强调色柔光。
     if open {
@@ -4490,14 +4519,24 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     }
     pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
     // v0.2.499：开 / 悬停时加一层强调色外发光，控件状态更立体。
-    if open {
-        pt::glow(&p, rect, 9, col.accent, if dark { 0.26 } else { 0.16 }, 10);
-    } else if hov {
-        pt::glow(&p, rect, 9, col.accent, if dark { 0.14 } else { 0.08 }, 8);
+    // v0.2.511：外发光强度随缓动变量 dact 过渡，收起时平滑淡出。
+    if dact > 0.004 {
+        let ga = if open { if dark { 0.26 } else { 0.16 } } else { if dark { 0.14 } else { 0.08 } };
+        pt::glow(&p, rect, 9, col.accent, ga * dact, 10);
     }
     p.rect_filled(rect, CornerRadius::same(9), fill);
-    let bd = if open || hov {
-        pt::a(col.accent, 0.62)
+    let bd = if dact > 0.004 {
+        pt::mix(
+            if dark {
+                if selected > 0 { pt::mix(pt::mix(col.border, col.ink, 0.14), col.accent, 0.42) } else { pt::mix(col.border, col.ink, 0.14) }
+            } else if selected > 0 {
+                pt::mix(pt::a(col.border, 0.90), col.accent, 0.34)
+            } else {
+                pt::a(col.border, 0.90)
+            },
+            pt::a(col.accent, 0.62),
+            dact,
+        )
     } else if dark {
         // v0.2.508：非默认项（如协议/排序筛选已生效）常态描边轻染强调色，窄宽筛选态也能一眼可辨。
         if selected > 0 { pt::mix(pt::mix(col.border, col.ink, 0.14), col.accent, 0.42) } else { pt::mix(col.border, col.ink, 0.14) }
@@ -4507,17 +4546,19 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         pt::a(col.border, 0.90)
     };
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
-    pt::top_hl(&p, rect, 9, dark, if open || hov { 1.0 } else { 0.7 });
+    pt::top_hl(&p, rect, 9, dark, 0.7 + 0.3 * dact);
     chip_lit(&p, rect, 9, dark);
     // v0.2.510：底部渐隐受光线（中段略亮、两端隐去），下拉控件底缘不再一刀切；选中非默认项略强。
     {
         let xm = rect.center().x;
-        let ga = if open || hov { if dark { 0.42 } else { 0.32 } } else if selected > 0 { if dark { 0.26 } else { 0.18 } } else { if dark { 0.12 } else { 0.08 } };
+        let ga_base = if selected > 0 { if dark { 0.26 } else { 0.18 } } else { if dark { 0.12 } else { 0.08 } };
+        let ga_act = if dark { 0.42 } else { 0.32 };
+        let ga = ga_base + (ga_act - ga_base) * dact;
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(rect.min.x + 6.0, rect.max.y - 1.5), Vec2::new((xm - rect.min.x - 6.0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.5), Vec2::new((rect.max.x - 6.0 - xm).max(1.0), 1.0)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
     }
-    if open {
-        p.hline(egui::Rangef::new(rect.min.x + 9.0, rect.max.x - 9.0), rect.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.32)));
+    if dopen > 0.004 {
+        p.hline(egui::Rangef::new(rect.min.x + 9.0, rect.max.x - 9.0), rect.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.32 * dopen)));
     }
     let cur = selected.min(options.len().saturating_sub(1));
     let label = options.get(cur).copied().unwrap_or("");
@@ -4531,7 +4572,14 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // 右侧箭头：展开时朝上，收起时朝下
     let cx = rect.max.x - 14.0;
     let cy = rect.center().y;
-    let ac = if open { col.accent } else if hov { pt::mix(col.muted, col.ink, 0.5) } else if selected > 0 { pt::mix(col.muted, col.accent, if dark { 0.55 } else { 0.40 }) } else { col.muted };
+    let ac_base = if selected > 0 { pt::mix(col.muted, col.accent, if dark { 0.55 } else { 0.40 }) } else { col.muted };
+    // v0.2.511：箭头字色随 dact 缓动（悬停向 ink 提亮、展开转强调色），不再瞬切。
+    let ac = if dact > 0.004 {
+        let act_c = if open { col.accent } else { pt::mix(col.muted, col.ink, 0.5) };
+        pt::mix(ac_base, act_c, dact)
+    } else {
+        ac_base
+    };
     if open {
         p.line_segment([Pos2::new(cx - 4.0, cy + 2.0), Pos2::new(cx, cy - 2.4)], Stroke::new(1.5, ac));
         p.line_segment([Pos2::new(cx, cy - 2.4), Pos2::new(cx + 4.0, cy + 2.0)], Stroke::new(1.5, ac));
