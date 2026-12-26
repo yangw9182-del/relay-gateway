@@ -437,10 +437,11 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         CornerRadius::same(1),
                         pt::a(pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }), hv),
                     );
-                } else if i + 1 < nrows {
+                } else if i + 1 < nrows && hv < 0.996 {
                     // v0.2.505：行间发丝线在深色主题下略提一档，长列表横向对行更清楚。
                     // v0.2.507：深色 0.42→0.44，与 calls 行间发丝线（0.44 / 0.34）统一。
-                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, if dark { 0.44 } else { 0.34 })));
+                    // v0.2.513：旧版在 hv=0.004 处硬切消失/出现，改为随 (1-hv) 渐隐，悬停过渡不闪线。
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, (if dark { 0.44 } else { 0.34 }) * (1.0 - hv))));
                 }
                 // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行；悬停态按 hv 淡出避免叠加发脏。
                 if i % 2 == 1 && hv < 0.996 {
@@ -826,7 +827,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             5,
             pt::mix(col.surface, col.ink, if dark { 0.05 } else { 0.03 }),
             // v0.2.509：未选中态方框描边随 fh 120ms 缓动（旧版用 resp.hovered() 瞬切），与淡染底 / 文字亮度同一节奏。
-            Stroke::new(1.0, pt::mix(pt::a(col.muted, 0.80), pt::a(col.accent, 0.60), fh)),
+            // v0.2.513：半透明描边改为「先混色再赋 alpha」（旧版 mix 两个带 alpha 的颜色会盖掉透明度）。
+            Stroke::new(1.0, pt::a(pt::mix(col.muted, col.accent, fh), 0.80)),
         );
         p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
     }
@@ -834,7 +836,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         Pos2::new(box_r.max.x + 6.0, tr.center().y),
         Align2::LEFT_CENTER,
         "只看失败",
-        if on { pt::bold_font(11.0) } else if hov_a > 0.5 { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
+        // v0.2.513：字重只随选中态固定（旧版在 hov_a=0.5 处 ui→bold 硬切，悬停淡入时字宽微跳），悬停只做字色混合。
+        if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
         if on { if dark { Tone::Rose.c500() } else { Tone::Rose.c600() } } else { pt::mix(col.muted, col.ink, hov_a) },
     );
     if resp.clicked() {
@@ -934,9 +937,10 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             pt::glow(p, tick, 1, tone.c500(), (if dark { 0.55 } else { 0.34 }) * rhv, 4);
             p.rect_filled(tick, CornerRadius::same(1), pt::a(pt::mix(tone.c500(), Color32::WHITE, if dark { 0.16 } else { 0.0 }), rhv));
         }
-        if ri + 1 < nrows && !rhov {
+        if ri + 1 < nrows && rhv < 0.996 {
             // v0.2.506：深色主题行间发丝分隔线略提一档（0.34→0.44），长列表横向对行更清楚。
-            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, if dark { 0.44 } else { 0.34 })));
+            // v0.2.513：分隔线随 (1-rhv) 渐隐（旧版 !rhov 硬切），悬停行过渡时不再闪线。
+            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, (if dark { 0.44 } else { 0.34 }) * (1.0 - rhv))));
         }
         let dx = body.min.x + 9.0;
         let dot_c = Pos2::new(dx, yy);
@@ -945,7 +949,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dot_c, 2.6, tcol);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
-        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::mix(pt::a(col.muted, 0.95), pt::a(col.ink, 0.82), rhv));
+        // v0.2.513：时间字色先混后赋 alpha（旧版 mix 丢透明度，静止行时间比表头更黑半档）。
+        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(col.muted, col.ink, rhv), 0.86));
         let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
         let name_max = body.width() - 92.0 - 16.0 - rw - 10.0;
@@ -985,7 +990,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 Stroke::new(1.0, pt::a(col.border, 0.86)),
             );
             pt::top_hl(p, time_r, 6, dark, 0.7);
-            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), pt::mix(pt::a(col.ink, 0.86), pt::mix(col.ink, col.accent, 0.34), rhv));
+            // v0.2.513：耗时芯片字色先混后赋 alpha（旧版混色吃掉 0.86 透明度）。
+            p.text(time_r.center(), Align2::CENTER_CENTER, right_txt, mf.clone(), pt::a(pt::mix(col.ink, col.accent, 0.34 * rhv), 0.86));
         }
         yy += rh;
     }

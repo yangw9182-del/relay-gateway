@@ -1174,14 +1174,28 @@ pub fn explain(
                 notes,
             });
         }
-        if rows.len() >= limit * 8 {
+        // v0.2.513：limit 极大（如 usize::MAX）时 `limit * 8` 会溢出 panic，改为饱和乘。
+        if rows.len() >= limit.saturating_mul(8) {
             break;
         }
     }
+    // v0.2.513：总分降序；非有限分数按最低处理（避免 `partial_cmp` 返回 None 导致
+    // 排序不确定），同分按 (gid, acct, real_model) 升序固定次序，保证解释结果可复现。
     rows.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let sa = if a.score.is_finite() {
+            a.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        let sb = if b.score.is_finite() {
+            b.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        sb.total_cmp(&sa)
+            .then_with(|| a.gid.cmp(&b.gid))
+            .then_with(|| a.acct.cmp(&b.acct))
+            .then_with(|| a.real_model.cmp(&b.real_model))
     });
     rows.truncate(limit);
     rows
@@ -1625,5 +1639,36 @@ mod tests {
         c.note_fail("sensenova", 1);
         assert_eq!(c.acc_fails.get(&("sensenova".to_string(), 1)).copied(), Some(1));
         assert!(c.tried.contains(&("sensenova".to_string(), 1)));
+    }
+
+    // ---------- v0.2.513：explain 确定性排序 + 极大 limit 不溢出 ----------
+
+    #[test]
+    fn explain_orders_ties_deterministically_and_saturates_limit() {
+        let (dir, snap) = snapshot_for("explain-det");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t513|explain-det");
+        let rows = explain(&snap, &state, &mut ctx, 10);
+        // sensenova 的 a1/a2 同分：按 (gid, acct, real_model) 升序，a1 在 a2 前。
+        let pair: Vec<(&str, &str)> = rows
+            .iter()
+            .filter(|r| r.gid == "sensenova")
+            .map(|r| (r.gid.as_str(), r.acct.as_str()))
+            .collect();
+        assert_eq!(pair, vec![("sensenova", "a1"), ("sensenova", "a2")]);
+        // 重复调用结果一致（不随 HashMap/非稳定排序漂移）。
+        let again = explain(&snap, &state, &mut ctx, 10);
+        let ids = |v: &[ExplainRow]| -> Vec<(String, String, String)> {
+            v.iter()
+                .map(|r| (r.gid.clone(), r.acct.clone(), r.real_model.clone()))
+                .collect()
+        };
+        assert_eq!(ids(&rows), ids(&again));
+        // 排序后分数单调不增。
+        assert!(rows.windows(2).all(|w| w[0].score >= w[1].score));
+        // limit=usize::MAX 不再因 `limit * 8` 溢出 panic，返回全部候选。
+        let all = explain(&snap, &state, &mut ctx, usize::MAX);
+        assert_eq!(all.len(), 3, "sen a1/a2 + zz_slow b1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

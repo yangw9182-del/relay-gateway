@@ -2317,11 +2317,19 @@ impl NativeApp {
         let h2 = ui.ctx().animate_bool_with_time(egui::Id::new("rg_sb_cfg").with("hv"), r2.hovered(), 0.12);
         for (br, hv) in [(br1, h1), (br2, h2)] {
             // v0.2.497：底部按钮恢复投影 / 悬停强调色光晕 / 顶部高光。
-            pt::glow(&p, br, 8, col.accent, if dark { 0.30 } else { 0.22 } * hv, 9);
+            // v0.2.513：按住反馈 —— 边栏底部按钮补按下态（指针压在该按钮上且主键按下判定），
+            // 按下瞬间叠一档强调色并略压暗顶缘高光，松手弹回；不新增 Id / 不常驻重绘。
+            let held = ui.input(|i| i.pointer.primary_down()) && ui.ctx().pointer_hover_pos().map(|pp| br.contains(pp)).unwrap_or(false);
+            let press = if held { 1.0 } else { 0.0 };
+            pt::glow(&p, br, 8, col.accent, if dark { 0.30 } else { 0.22 } * hv.max(press), 9);
             pt::shadow(&p, br, 8, [0, 1], 2, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-            let fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.10 } else { 0.06 } * hv);
-            pt::boxed(&p, br, 8, fill, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.45 * hv)));
-            pt::top_hl(&p, br, 8, dark, 0.85);
+            let fill = pt::mix(
+                pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.10 } else { 0.06 } * hv),
+                col.accent,
+                (if dark { 0.14 } else { 0.10 }) * press,
+            );
+            pt::boxed(&p, br, 8, fill, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.45 * hv + 0.20 * press)));
+            pt::top_hl(&p, br, 8, dark, 0.85 - 0.10 * press);
         }
         pt::icon(&p, Rect::from_center_size(Pos2::new(br1.min.x + 17.0, br1.center().y), Vec2::splat(13.0)), Icon::Palette, pt::mix(muted_fg, col.accent, h1), 1.4);
         pt::tl(&p, lbl, br1.min.x + 27.0, br1.center().y, 11.5, false, pt::mix(col.ink, col.accent, 0.25 * h1));
@@ -3197,6 +3205,14 @@ fn pill_core(ui: &mut Ui, col: &Colors, text: &str, fg: Color32, tip: String) ->
         });
     let r = resp.response.rect;
     pt::top_hl(ui.painter(), r, 9, dark, 0.85);
+    // v0.2.513：胶囊顶缘补内受光发丝线（只在宽度足够时画），与 chip_lit 同口径但不降 top_hl 强度。
+    if r.width() > 28.0 {
+        ui.painter().hline(
+            egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0),
+            r.min.y + 1.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 48 })),
+        );
+    }
     // v0.2.510：胶囊底部补一条渐隐语义受光线（中段略亮、两端隐去），与顶部高光形成玻璃上下受光。
     if r.width() > 24.0 {
         let x0 = r.min.x + 7.0;
@@ -3768,8 +3784,10 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
         *on = !*on;
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // v0.2.513：按下态（主键压住开关行）判定，用于轨道压暗与滑块投影加深；不新增 Id。
+    let pressed = resp.is_pointer_button_down_on();
     // v0.2.502：开关行悬停时行底淡染强调色 + 顶部柔光，作为「整行可点」的玻璃态反馈。
-    let tv_hv = ui.ctx().animate_bool_with_time(resp.id.with("tghov"), resp.hovered(), 0.12);
+    let tv_hv = ui.ctx().animate_bool_with_time(resp.id.with("tghov"), resp.hovered() || pressed, 0.12);
     let wash_r = rect.expand2(Vec2::new(6.0, 2.0));
     if tv_hv > 0.004 {
         let wp = ui.painter();
@@ -3784,6 +3802,8 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let base = pt::mix(off, col.accent, t);
     // v0.2.512：开关轨道悬停提亮与标签淡染都随既有 tv_hv 缓动，不再瞬切（不新增 Id / 不常驻重绘）。
     let fill = if tv_hv > 0.004 { pt::mix(base, col.accent, (if *on { 0.22 } else { 0.30 }) * tv_hv) } else { base };
+    // v0.2.513：按下时轨道向 ink 轻压一档，松手即回（仅重绘期生效，不新增 Id）。
+    let fill = if pressed { pt::mix(fill, col.ink, if col.dark { 0.12 } else { 0.07 }) } else { fill };
     // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
     // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
     pt::shadow(p, track, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 46 } else { 16 }));
@@ -3798,7 +3818,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     if t > 0.04 {
         p.circle_filled(c, 9.6, pt::a(col.accent, 0.16 * t));
     }
-    p.circle_filled(c + Vec2::new(0.0, 1.0), 7.8, Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 54 } else { 30 }));
+    p.circle_filled(c + Vec2::new(0.0, 1.0), if pressed { 8.1 } else { 7.8 }, Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 54 } else { 30 }));
     p.circle_filled(c, 7.0, Color32::WHITE);
     p.circle_stroke(c, 7.0, Stroke::new(1.0, pt::a(col.accent, 0.30 * t)));
     let ty = rect.center().y - galley.size().y / 2.0;
@@ -4031,10 +4051,12 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         let base_bg = if dark { col.elevated } else { col.surface };
         let bg = if !enable {
             pt::a(col.muted, if dark { 0.06 } else { 0.04 })
-        } else if held {
-            col.hover()
-        } else {
+        } else if hv > 0.004 {
+            // v0.2.513：按下态并入 hv 缓动（旧版 held 瞬切到 col.hover 且松手硬跳回），按住时底/描边/字色与悬停同一节奏；
+            // 同时仍保持 enabled / 既有 Id / 子盐 phov 语义不变。
             pt::mix(base_bg, col.hover(), hv)
+        } else {
+            base_bg
         };
         let bd = if !enable {
             pt::a(col.border, 0.55)
@@ -4054,6 +4076,9 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
         if enable {
             pt::top_hl(&p, br, 8, dark, 0.75 + 0.25 * hv);
+        } else {
+            // v0.2.513：禁用态分页键补极淡顶缘受光（与禁用态小按钮 chip_lit 口径呼应，不再是一块平灰）。
+            pt::top_hl(&p, br, 8, dark, 0.30);
         }
         // v0.2.512：分页按键字重固定（旧版在 hv=0.5 处 ui→bold 硬切，导致悬停过渡中字宽微跳）。
         p.text(
@@ -4157,8 +4182,10 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) as f32 * 3.0).sin();
                     let al = if col.dark { 0.05 } else { 0.035 } + (if col.dark { 0.045 } else { 0.035 }) * pulse;
                     ui.spacing_mut().item_spacing.y = 6.0;
+                    // v0.2.513：骨架条宽度按可用宽度收口（窄容器下 280 宽占位条不再横向溢出空态面板）。
+                    let sk_max = (ui.available_width() - 8.0).max(72.0);
                     for w in [180.0_f32, 280.0, 220.0] {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w.min(sk_max), 8.0), Sense::hover());
                         let sp = ui.painter();
                         sp.rect_filled(r, CornerRadius::same(4), pt::a(pt::mix(col.muted, col.surface, 0.35), al * 2.2));
                         sp.hline(egui::Rangef::new(r.min.x + 4.0, r.max.x - 4.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 70 })));
@@ -4311,7 +4338,9 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
             );
         }
     }
-    pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, if focused || hov { col.accent } else { col.muted }, 1.35);
+    // v0.2.513：放大镜字色随 hh 缓动（旧版焦点切走时瞬跳 muted），与底/边/受光线同节奏。
+    let sb_ic = if focused { col.accent } else { pt::mix(col.muted, col.accent, hh) };
+    pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, sb_ic, 1.35);
     ui.interact(
         Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(18.0)),
         egui::Id::new(("rg_search_icon", id)),
@@ -4343,9 +4372,13 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
             .on_hover_text("清空搜索内容");
         if cresp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            p.circle_filled(cr.center(), 8.0, col.soft(90));
         }
-        let xc = if cresp.hovered() { col.ink } else { col.muted };
+        // v0.2.513：清空按钮悬停改 120ms 缓动（沿用既有响应 Id 子盐，不新增 Id），圆底与叉号同步淡入。
+        let chv = ui.ctx().animate_bool_with_time(cresp.id.with("sbclr"), cresp.hovered(), 0.12);
+        if chv > 0.004 {
+            p.circle_filled(cr.center(), 8.0, pt::a(col.ink, 0.353 * chv));
+        }
+        let xc = pt::mix(col.muted, col.ink, chv);
         let s = 5.5;
         p.line_segment([Pos2::new(cr.center().x - s * 0.5, cr.center().y - s * 0.5), Pos2::new(cr.center().x + s * 0.5, cr.center().y + s * 0.5)], Stroke::new(1.4, xc));
         p.line_segment([Pos2::new(cr.center().x + s * 0.5, cr.center().y - s * 0.5), Pos2::new(cr.center().x - s * 0.5, cr.center().y + s * 0.5)], Stroke::new(1.4, xc));
@@ -4492,7 +4525,8 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
     } else {
         // v0.2.512：多行文本域补 120ms 缓动悬停反馈（强调色细描边 + 底缘渐隐受光线），与单行输入框 / 搜索框一致；
         // 沿用内部 TextEdit 既有 Id 子盐，不新增 Id；仅在悬停过渡期重绘。
-        let hov = ui.rect_contains_pointer(fr);
+        // v0.2.513：按住（聚焦前的主键点按）也计入悬停缓动目标，按下即有描边反馈、不闪回常态。
+        let hov = ui.rect_contains_pointer(fr) || resp.is_pointer_button_down_on();
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("tahov"), hov, 0.12);
         if hv > 0.004 {
             let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
@@ -4535,8 +4569,16 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let fill = if open {
         col.accent_soft(if dark { 40 } else { 26 })
     } else if dhv > 0.004 {
-        let hov_t = if held { pt::mix(col.hover(), col.accent_soft(if dark { 56 } else { 40 }), 0.45) } else { col.hover() };
-        pt::mix(base_fill, hov_t, dhv)
+        // v0.2.513：旧版把带 alpha 的 accent_soft 丢进不透明混色器（pt::mix），按住时底变不透明纯色且丢掉 0.45 混比；
+        // 改为先对不透明色混色再赋 alpha，按住反馈与悬停底保持同一透明度口径。
+        let base_t = if held {
+            let soft_a = if dark { 56.0 } else { 40.0 } / 255.0;
+            let a = (1.0 - 0.45) + 0.45 * soft_a;
+            pt::a(pt::mix(col.hover(), col.accent, 0.45), a)
+        } else {
+            col.hover()
+        };
+        pt::mix(base_fill, base_t, dhv)
     } else {
         base_fill
     };

@@ -66432,6 +66432,40 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen162.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.512）：顶栏 Logo、接口胶囊、搜索框、主题芯片与左侧栏正常；侧栏徽章「监控与流水 13 / 调用历史 / 签到中心 1,928 / 代理出口池 3,879」，底部遥测卡「Rust 引擎在线 v0.2.512 / 127.0.0.1:8790 / 连续运行 4 分 40 秒」；控制总览主视觉卡与 5 张 KPI 瓦片（1.1 万 /2.0 万、1.3 万、3,230、3,879、1,928 /2.8 万）悬停提示「今日签到：普通约 30010 亿 tok · 今日 +30010 亿 / 点击打开对应页面」正常；请求吞吐趋势卡（折线视图）顶部读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (14:55) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 …」核心读数与桶计数全部可见，仅尾部自动省略，省略号完整未被裁切；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 14:29–14:57，绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注 + 发光端点，底部脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 14:58」；健康度与出口分布卡：环形图中心完整显示「69.2%」+「成功率」，图例三层发光圆点（通配兜底 / 代理作用域 / 签到异常），右上琥珀色 pct_pill「成功 69.2%」，右侧「已启用 国内 2 站」，活跃代理地区 Top 5 五行完整可见：GB 1,405 / US 480 / 未知 424 / ID 246 / NL 120，行距舒展、末行未贴边；整体无回归。
 - 本版内容（§4.615.2）：A 图表（`ui/ovcharts.rs` + `ui/ovmods.rs`）：traffic 读数条极窄卡（<430px）「成功桶 / 失败桶」数值改紧凑「√N」「×N」（先试 ✓/✗ 经字体 cmap 校验 msyh 缺码位会渲染成方框，改用 U+221A / U+00D7），column / bar / line 共用阈值；traffic 明细悬停浮层第三行加越界保护 `show_cmp = by + 53.0 <= body.max.y`，极矮卡被夹回顶边时省略第三行而非硬裁；`stat_strip` 省略号预留宽度统一常量 `ell_w = 15.0`（原 12px 会裁掉第三点）；`hbar` 命中过滤改为与绘制循环同一条件（底边可见半行可悬停）；`vbar` 悬停命中改半开区间（`hp.x < plot.max.x`、`hp.y < base_y + 3.0`）；`empty_state_rich` 副文深色改 `mix(muted, ink, 0.18)`（浅色不变）。B 子页面（`ui.rs` + `ui/ovmods/extra.rs`）：extra.rs `mode_chart` donut 图例「其余」列加 `rest_v > 0.0`（剩余全 0 不出空列）、表头「合计 …」按 `hdr_avail` 依次降级「合计 X」→「X」→隐藏（126-160px 窄宽不再与「占比」相撞）、「其余」读数改为紧跟列名并对齐首行行心（修复 5 行图例时读数错位到卡片底部）；ui.rs `dropdown` 补点按瞬时反馈（`held = resp.is_pointer_button_down_on()`，`hov || held`，按下叠 `accent_soft` 混 0.45）；`search_box` / `text_input` / `text_area` 悬停态 120ms 缓动（子盐 `sbhov` / `tihov` / `tahov`，text_area 补非聚焦悬停描边与底缘受光线）；`toggle` 轨道提亮与标签淡染随 `tv_hv` 平滑；`pager` 按钮字重固定 `ui_font(11.8)` 消除缓动中点 bold 硬切；`btn_small_enabled` 禁用态补 `chip_lit` 顶缘受光；未新增 `Id::new` 与常驻重绘。C 后端（`gw-api/src/admin.rs`、`ledger.rs`、`callhist.rs`）：`/api/calls` 新增纯函数 `calls_page_json` 加性支持 `offset`（按筛选后记录序号计数，默认行为与旧版逐字段一致，上限 `LIST_MAX_OFFSET=1_000_000`，响应结构不变）；`/api/usage/ledger` 的 `recent` 加性支持 `limit` / `offset`（`RECENT_MAX_LIMIT = 500`、`query_analytics_paged`，旧 `query_analytics()` 等价 `(50, 0)`，SQL 只拼接已钳制 usize）；`ledger` 的 `by_model` / `by_provider` 与 `callhist::distinct_providers` 排序加二级键（`model ASC` / `provider ASC`）保证并列确定性；新增 5 个单测。验证：`cargo check -p gw-desktop --offline` exit 0，gw-desktop 106 warnings（持平）/ gw-api 1；`cargo test -p gw-api -p gw-runtime --offline` exit 0，gw-api **158 passed** / gw-runtime **284 passed**（新增 5 个单测）；verify_0331 全通过无 FAIL（CPU 可见 0.3 / 最小化 0.0 / 恢复 0.8，HWND 32310610）；chk_391 health 0.2.512 ok_today 1915 / failing 2 / ran_today 3732 / degraded 0，日志 400 行 0 异常；安装 exe 25762304 B 14:47:22 sha256 前缀 8F6ABBFCAD5D928E。
 
+## 4.616 v0.2.513：图表第十一轮精修 ＋ 子页面交互反馈第十一轮 ＋ 后端加性健壮性补充
+
+### 4.616.1 背景
+
+- 第 17 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`）；
+  - 主会话：审查合并、编译检查、后端测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.616.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（129001 B）：`stat_strip` 省略号收敛（约 L482-483、L552-553）`ell_w` 15→16 并在三点后把 x 推进到 `ex+9.5`，返回宽度与末点右缘严格对齐；`hbar` 极矮极窄降级（约 L854-855）悬停浮层仅在 `rect.height() >= 22 || rect.width() >= 160` 时弹出；`vbar` Y 轴刻度深色对比（约 L975-976）改 `tip_sub_c` + alpha 0.92（浅色不变）；`line_frame` Y/X 轴刻度深色对比（约 L1737-1738、L1770-1771）同口径；`empty_state` 胶囊信标深色外晕 `0.22*dark_boost` 上限 0.30（约 L2295-2296）；`dark_boost` / `track_c` 改 `pub(super)`（约 L144、L169）供 ovmods 复用。
+  - `ovmods.rs`（137002 B）：`bucket_compact = r.width() < 430.0` 统一常量（约 L687-700），新增 `bucket_ok_c` / `bucket_fail_c` 深色向 ink 混 0.16（约 L839-840、L901-902、L1336-1337）；`bucket_compact` 时给读数条矩形挂 hover tooltip 说明「成功桶 √N / 失败桶 ×N」口径（约 L851-855、L913-916、L1348-1351，Id 含 mode，无常驻重绘）；明细浮层极窄宽度 `half_l` 上限 `w-36`、`half_r` 不超过 `w-16-half_l-2` 防叠字（约 L1254-1256）；明细成功/失败行深色 `mix(tone, ink, 0.34)`（约 L1285-1291）；健康度环外 12 刻度长 `0.16*boost` 上限 0.22 / 短 `0.08*boost` 上限 0.11，图例键名改 `ch::tip_sub_c(col)`（约 L1768-1775、L1812-1813）。
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（607474 B；全部沿用既有 Id 或响应 Id 子盐，未新增 `Id::new`、无常驻重绘）：侧栏底部按钮补按住反馈（约 L2320-2333，按下强调色底 +0.14/0.10、描边加强、顶缘高光 0.85→0.75）；`pill_core` 状态胶囊宽度 >28 补内受光发丝线（约 L3208-3216，深 14 / 浅 48 alpha）；`toggle_r` 增 `pressed = resp.is_pointer_button_down_on()`，`tghov` 目标改 `hovered() || pressed`，按下轨道向 ink 轻压（深 0.12 / 浅 0.07）、滑块投影半径 7.8→8.1（约 L3787、L3805）；`pager` 的 `draw_btn` 按下态并入既有 `phov` 缓动（约 L4055-4064），禁用态补顶缘受光 `top_hl 0.30`（约 L4080-4083）；`empty_hint` 骨架条宽度加 `sk_max = 可用宽度-8` 上限防窄容器溢出（约 L4185-4189）；`search_box` 放大镜字色随 `hh` 混色 `muted→accent`（约 L4341-4344），清空 × 按钮悬停 120ms 缓动（子盐 `sbclr`，约 L4376-4384）；`text_area` 非聚焦悬停判定加 `resp.is_pointer_button_down_on()`（约 L4528）；`dropdown` `held` 底色修正为先对不透明色混色再赋 alpha（约 L4572-4583，修按住时变不透明纯色）。
+  - `ui/ovmods/extra.rs`（83587 B）：`mode_chart detail` 行间发丝线改随 `(1.0 - hv)` 渐隐（约 L443）；`calls`“只看失败”未选中方框描边改为先混色再赋 alpha（约 L830）；“只看失败”字重只在 `on` 固定、悬停只做字色 `muted→ink` 混色（约 L839-840）；`calls` 行间分隔线改 `(1.0 - rhv)` 渐隐（约 L942）；`calls` 时间列与耗时芯片字色改先混色再赋 alpha `pt::a(..., 0.86)`（约 L952、L993）；全文件静态复核通过（`mode_chart` 的 `pt::mix` 均为不透明色后再赋 alpha）。
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/admin.rs`（284131 B、7701 行）：`calls_page_json`（约 L669-670、L715-727）加性输出分页元信息 `total`（过滤后命中总数）、`offset`、`limit`、`has_more`（`offset + returned < total`），旧字段 `ok/calls/summary` 语义与内容不变；`sqlite_usage_summary` 模型汇总 SQL 加二级排序 `ORDER BY 3 DESC, 1 ASC`（约 L6638、L6641）防并列时 `LIMIT 60` 结果漂移；新增 `since_ms_from_secs(i64) -> i64`（约 L6675-6678、L6697，负数钳 0、`saturating_mul(1000)`，替换 `market_page_usage` 中的 `timestamp().max(0) * 1000`）；新增 3 个单测（约 L7588-7701）：`calls_page_json_exposes_additive_pagination_metadata`、`since_ms_from_secs_clamps_negative_and_saturates`、`sqlite_usage_summary_orders_tied_models_deterministically`。
+  - `gw-runtime/src/picker.rs`（71905 B、1674 行）：`explain` 收集上限改 `limit.saturating_mul(8)`（约 L1177-1180，`usize::MAX` 不再溢出 panic）；`explain` 排序非有限分数视 `NEG_INFINITY` 走 `total_cmp`，同分按 `(gid, acct, real_model)` 升序固定（约 L1182-1199）；新增单测 `explain_orders_ties_deterministically_and_saturates_limit`（约 L1644-1673）。
+  - 说明：`/api/calls` 新增 4 个响应键，对严格比较完整 JSON 键集的旧客户端属可见变化，读取旧字段的消费方向后兼容；`/api/routing/explain` 同分顺序与 `sqlite_usage_summary` 并列模型顺序确定化，仅影响并列项先后。未触碰 `sub_relay.rs`、`ecosystem.rs`。
+- 未改动任何既有 `egui::Id`、tooltip 文案、视图逻辑、19 套主题；未在本地执行 release 构建。
+
+### 4.616.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 106 条既有警告（持平、无新增未使用项），`gw-api` 1 条既有 `ScopedGate` 警告。
+- `cargo test -p gw-api -p gw-runtime --offline`：exit 0；`gw-api` **161 passed** / 0 failed（基线 158，新增 3 个），`gw-runtime` **285 passed** / 0 failed（基线 284，新增 1 个）；其余 0 test 目标通过。`cargo check -p gw-api --offline` exit 0 / 1 warning。
+
+### 4.616.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

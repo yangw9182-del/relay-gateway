@@ -141,7 +141,7 @@ fn nice_axis(raw_max: f64, target: usize) -> (f64, Vec<f64>) {
 ///   · 深色（midnight 0.100 / forest 0.121 / nightowl 0.143 / ayu 0.156 / kanagawa 0.168 前段）：1.20；
 ///   · 次深（其余亮度 < 0.17）：1.10；较亮深色（nord / dracula / monokai 等）与浅色保持 1.0，避免过曝。
 /// 上限 1.30：网格 0.085*1.30≈0.111（<0.13 钳制）、环形底环 0.115*1.30≈0.150（<0.18 钳制），不会压过数据本身。
-fn dark_boost(col: &Colors) -> f32 {
+pub(super) fn dark_boost(col: &Colors) -> f32 {
     if !col.dark {
         return 1.0;
     }
@@ -166,7 +166,7 @@ fn axis_c(col: &Colors) -> Color32 {
     pt::a(col.ink, if col.dark { (0.22 * dark_boost(col)).min(0.32) } else { 0.18 })
 }
 
-fn track_c(col: &Colors) -> Color32 {
+pub(super) fn track_c(col: &Colors) -> Color32 {
     pt::mix(col.surface, col.ink, if col.dark { (0.085 * dark_boost(col)).min(0.13) } else { 0.06 })
 }
 
@@ -479,8 +479,9 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
     let mut drawn = 0usize;
     let mut hidden = 0usize;
     let right = rect.max.x - 2.0;
-    // v0.2.512：省略号三点从 x+6 画到 x+15.5，预留与判定统一按 15px 计，窄卡片下第三点不再被右缘裁掉。
-    let ell_w = 15.0f32;
+    // v0.2.512：省略号三点从 x+6 画到 x+15.5，预留与判定统一按 ell_w 计，窄卡片下第三点不再被右缘裁掉。
+    // v0.2.513：ell_w 15 → 16（计入最后一点半径 + 亚像素抗锯齿余量），返回宽度与最后一点右缘对齐。
+    let ell_w = 16.0f32;
     for (idx, (label, value, vc)) in items.iter().enumerate() {
         let wl = pt::tw(p, label, &fl);
         let wv = pt::tw(p, value, &fv);
@@ -549,7 +550,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
         clip.circle_filled(Pos2::new(ex, cy), 1.1, ec);
         clip.circle_filled(Pos2::new(ex + 4.2, cy), 1.1, ec);
         clip.circle_filled(Pos2::new(ex + 8.4, cy), 1.1, ec);
-        x = ex + 9.0;
+        x = ex + 9.5;
     }
     (x - rect.min.x + 3.0).clamp(0.0, rect.width())
 }
@@ -850,7 +851,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             hover_geo = Some((row_r, end_x, i));
         }
     }
-    if let Some((row_r, end_x, i)) = hover_geo {
+    // v0.2.513：极矮且极窄的条形区（高 < 22px 且宽 < 160px）浮层比内容区还大，直接不弹以免整块遮挡读数。
+    if let Some((row_r, end_x, i)) = hover_geo.filter(|_| rect.height() >= 22.0 || rect.width() >= 160.0) {
         let r = &rows[i];
         let label = super::ov::fit_text(p, &r.label, 140.0, &pt::ui_font(10.5));
         let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
@@ -970,7 +972,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 Align2::RIGHT_CENTER,
                 crate::paint::fmt_compact(t),
                 f_ax.clone(),
-                pt::a(col.muted, (0.85 * dark_boost(col).min(1.1)).min(1.0)),
+                // v0.2.513：深色主题 Y 轴刻度与折线图 / 图例副文同口径向 ink 靠拢少许，极暗底 9pt 数字更清晰；浅色保持原值。
+                pt::a(tip_sub_c(col), if dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
             );
         }
     }
@@ -1731,7 +1734,8 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 Align2::RIGHT_CENTER,
                 crate::paint::fmt_compact(t),
                 f_ax.clone(),
-                pt::a(col.muted, (0.85 * dark_boost(col).min(1.1)).min(1.0)),
+                // v0.2.513：深色 Y 轴刻度与 vbar 同口径（tip_sub_c 向 ink 靠拢少许），浅色保持原值。
+                pt::a(tip_sub_c(col), if col.dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
             );
         }
     }
@@ -1763,7 +1767,8 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 } else {
                     Align2::CENTER_CENTER
                 };
-                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, lab, fl.clone(), pt::a(col.muted, (0.88 * dark_boost(col).min(1.1)).min(1.0)));
+                // v0.2.513：深色 X 轴时间标签同样按 tip_sub_c 向 ink 靠拢少许，极暗底 9.5pt 时间刻度更清晰。
+                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, lab, fl.clone(), pt::a(tip_sub_c(col), if col.dark { 0.94 } else { (0.88 * dark_boost(col).min(1.1)).min(1.0) }));
             }
         }
     }
@@ -2287,7 +2292,8 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     );
     pt::top_hl(p, c, 8, dark, 0.9);
     let dc = Pos2::new(c.min.x + 13.0, c.center().y);
-    p.circle_filled(dc, 4.8, pt::a(col.accent, if dark { 0.22 } else { 0.16 }));
+    // v0.2.513：极暗深色主题下信标外晕按亮度档位补亮半档（上限 0.30），与玻璃胶囊底对比更稳；浅色不变。
+    p.circle_filled(dc, 4.8, pt::a(col.accent, if dark { (0.22 * dark_boost(col).min(1.30)).min(0.30) } else { 0.16 }));
     p.circle_filled(dc, 2.4, col.accent);
     p.circle_filled(Pos2::new(dc.x - 0.5, dc.y - 0.5), 0.7, pt::a(Color32::WHITE, 0.7));
     let lp = p.with_clip_rect(c.shrink2(Vec2::new(22.0, 0.0)));

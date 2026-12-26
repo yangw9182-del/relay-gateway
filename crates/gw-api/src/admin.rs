@@ -665,6 +665,9 @@ fn request_stats_json(ok: u64, fail: u64, last_client_ts: u64) -> Value {
 /// v0.2.512：加性支持 `offset`（缺省/非法为 0，超过 `LIST_MAX_OFFSET` 钳到上限）。
 /// 不带 `offset` 时输出与旧版逐字段一致；`summary` 始终覆盖全部命中筛选条件的记录，
 /// 与 `limit`/`offset` 的分页无关（保持旧口径）。
+///
+/// v0.2.513：加性输出分页元信息 `total`（命中总数）/`offset`（生效偏移）/
+/// `limit`（生效页大小）/`has_more`（是否还有下一页），旧 `ok/calls/summary` 不变。
 fn calls_page_json(
     calls: &std::collections::VecDeque<gw_runtime::state::CallRecord>,
     q: &HashMap<String, String>,
@@ -709,10 +712,18 @@ fn calls_page_json(
         }
         hit = hit.saturating_add(1);
     }
+    let total = hit;
+    let returned = rows.len();
+    let has_more = offset.saturating_add(returned) < total;
     json!({
         "ok": true,
         "calls": rows,
         "summary": acc.into_json(),
+        // v0.2.513 加性分页元信息（旧字段保持不变）。
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
     })
 }
 
@@ -6624,9 +6635,10 @@ fn sqlite_usage_summary(path: &std::path::Path, ts_min: i64, ts_is_ms: bool) -> 
         .ok()?;
     let mut models: Vec<Value> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(&format!(
+        // v0.2.513：同票时按模型名升序二级排序，避免 LIMIT 60 截断结果随 SQLite 分组顺序漂移。
         "SELECT COALESCE(NULLIF(model,''),'unknown'), COUNT(*), \
          COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cost_usd),0) \
-         FROM {} WHERE {tcol} >= ?1 GROUP BY 1 ORDER BY 3 DESC LIMIT 60",
+         FROM {} WHERE {tcol} >= ?1 GROUP BY 1 ORDER BY 3 DESC, 1 ASC LIMIT 60",
         if ts_is_ms { "call_history" } else { "usage_ledger" }
     )) {
         if let Ok(rows) = stmt.query_map([ts_min], |r| {
@@ -6660,6 +6672,11 @@ fn sqlite_usage_summary(path: &std::path::Path, ts_min: i64, ts_is_ms: bool) -> 
     }))
 }
 
+/// 秒级起始时间 → 毫秒（v0.2.513：负数钳 0，极大值饱和乘，避免 i64 溢出）。
+fn since_ms_from_secs(ts_secs: i64) -> i64 {
+    ts_secs.max(0).saturating_mul(1000)
+}
+
 /// `GET /api/plugins/market/page/usage?period=today|7d|30d` —— 页面插件 `usage:summary`
 /// 读权限的数据源：从调用历史 / 用量账本 SQLite 只读汇总。
 pub async fn market_page_usage(
@@ -6677,7 +6694,7 @@ pub async fn market_page_usage(
             .and_then(|n| n.and_local_timezone(chrono::Local).single())
             .unwrap_or(now),
     };
-    let since_ms = since_dt.timestamp().max(0) * 1000;
+    let since_ms = since_ms_from_secs(since_dt.timestamp());
     let dir = ctx.config_dir();
     let ch_db = dir.join("call_history.db");
     let lg_db = dir.join("usage_ledger.db");
@@ -7566,5 +7583,119 @@ mod tests {
         let vh = calls_page_json(&q0, &edge);
         assert_eq!(vh["calls"].as_array().unwrap().len(), 0);
         assert_eq!(vh["summary"]["total"], 3);
+    }
+
+    // ---------- v0.2.513：/api/calls 加性分页元信息 + usage 汇总确定性 ----------
+
+    #[test]
+    fn calls_page_json_exposes_additive_pagination_metadata() {
+        use super::calls_page_json;
+        use std::collections::HashMap;
+        let mut newest = sample_call(false, 500, false, 0, 0.0, false);
+        newest.model = "m-fail-new".into();
+        let mut middle = sample_call(true, 400, false, 0, 0.0, false);
+        middle.model = "m-ok".into();
+        let mut oldest = sample_call(false, 300, false, 0, 0.0, false);
+        oldest.model = "m-fail-old".into();
+        let q0 = calls_queue(vec![oldest, middle, newest]);
+
+        // 无筛选：默认 limit=200、offset=0、total=3、还有下一页为 false。
+        let v0 = calls_page_json(&q0, &HashMap::new());
+        assert_eq!(v0["total"], 3);
+        assert_eq!(v0["offset"], 0);
+        assert_eq!(v0["limit"], 200);
+        assert_eq!(v0["has_more"], false);
+
+        // only_fail 命中 2 条；limit=1/offset=0 时还有下一页。
+        let mut q = HashMap::new();
+        q.insert("only_fail".to_string(), "1".to_string());
+        q.insert("limit".to_string(), "1".to_string());
+        let v1 = calls_page_json(&q0, &q);
+        assert_eq!(v1["total"], 2, "total 是过滤后命中总数");
+        assert_eq!(v1["offset"], 0);
+        assert_eq!(v1["limit"], 1);
+        assert_eq!(v1["has_more"], true);
+        assert_eq!(v1["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(v1["summary"]["total"], 2);
+
+        // 第二页：offset=1 取到末条，has_more=false。
+        q.insert("offset".to_string(), "1".to_string());
+        let v2 = calls_page_json(&q0, &q);
+        assert_eq!(v2["total"], 2);
+        assert_eq!(v2["offset"], 1);
+        assert_eq!(v2["has_more"], false);
+        assert_eq!(v2["calls"][0]["ms"], 300);
+
+        // 越界 offset：空页、has_more=false、total 仍为命中总数；非法/越界参数回显 clamp 后值。
+        q.insert("offset".to_string(), "99".to_string());
+        let v3 = calls_page_json(&q0, &q);
+        assert_eq!(v3["calls"].as_array().unwrap().len(), 0);
+        assert_eq!(v3["total"], 2);
+        assert_eq!(v3["has_more"], false);
+
+        let mut edge = HashMap::new();
+        edge.insert("limit".to_string(), "0".to_string());
+        edge.insert("offset".to_string(), format!("{}", usize::MAX));
+        let ve = calls_page_json(&q0, &edge);
+        assert_eq!(ve["limit"], 1);
+        assert_eq!(ve["offset"], super::LIST_MAX_OFFSET);
+        assert_eq!(ve["total"], 3);
+        assert_eq!(ve["has_more"], false);
+    }
+
+    #[test]
+    fn since_ms_from_secs_clamps_negative_and_saturates() {
+        use super::since_ms_from_secs;
+        assert_eq!(since_ms_from_secs(0), 0);
+        assert_eq!(since_ms_from_secs(-123), 0);
+        assert_eq!(since_ms_from_secs(1_700_000_000), 1_700_000_000_000);
+        assert_eq!(since_ms_from_secs(i64::MAX), i64::MAX, "极大值饱和不回绕");
+    }
+
+    #[test]
+    fn sqlite_usage_summary_orders_tied_models_deterministically() {
+        use super::sqlite_usage_summary;
+        let path = std::env::temp_dir().join(format!(
+            "gw_usage_summary_513_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).expect("建测试库");
+        conn.execute_batch(
+            "CREATE TABLE call_history (
+                ts INTEGER NOT NULL, ok INTEGER NOT NULL, model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL
+            );",
+        )
+        .unwrap();
+        // 三个模型输入 token 同为 300（旧 ORDER BY 3 DESC 并列时顺序不稳定）。
+        for (m, ok) in [("zeta", 0), ("alpha", 1), ("mid", 1)] {
+            conn.execute(
+                "INSERT INTO call_history VALUES (2_000_000, ?1, ?2, 300, 30, 5, 0.5)",
+                rusqlite::params![ok, m],
+            )
+            .unwrap();
+        }
+        let v = sqlite_usage_summary(&path, 0, true).expect("应能汇总");
+        assert_eq!(v["calls"], 3);
+        assert_eq!(v["errors"], 1);
+        assert_eq!(v["input"], 900);
+        let names: Vec<&str> = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["alpha", "mid", "zeta"], "同票按模型名升序固定");
+        // 起始时间过滤：大于所有记录时为空。
+        let empty = sqlite_usage_summary(&path, 9_000_000, true).expect("应能汇总");
+        assert_eq!(empty["calls"], 0);
+        assert!(empty["models"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }

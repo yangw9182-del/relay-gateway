@@ -686,8 +686,19 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let rate = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
     // v0.2.512：窄卡（< 430px）成功桶 / 失败桶读数改用字体必然覆盖的「√N」「×N」
     // （msyh 等系统 CJK 字体缺 ✓/✗ 码位，dejavu 回退更缺，会渲染成 tofu 方框）。
-    let bucket_ok_txt = if r.width() < 430.0 { format!("√{}", sum.ok_buckets) } else { format!("{}", sum.ok_buckets) };
-    let bucket_fail_txt = if r.width() < 430.0 { format!("×{}", sum.fail_buckets) } else { format!("{}", sum.fail_buckets) };
+    // v0.2.513：阈值收敛为单一常量 bucket_compact —— column / bar / line 三视图共用同一判定，
+    // 窄卡读数条悬停时补一行口径图例（√N = 有成功的分钟桶数，×N = 有失败的分钟桶数）。
+    let bucket_compact = r.width() < 430.0;
+    let bucket_ok_txt = if bucket_compact { format!("√{}", sum.ok_buckets) } else { format!("{}", sum.ok_buckets) };
+    let bucket_fail_txt = if bucket_compact { format!("×{}", sum.fail_buckets) } else { format!("{}", sum.fail_buckets) };
+    // v0.2.513：column / bar / line 读数条里的成功桶 / 失败桶语义色 —— 极暗深色主题下向 ink 略靠拢半档，
+    // 9–11pt 紧排数字在 obsidian / midnight 等暗底上可读性更稳；浅色与较亮深色保持原值。
+    let bucket_ok_c = if dark { pt::mix(Tone::Green.c500(), col.ink, 0.16) } else { Tone::Green.c500() };
+    let bucket_fail_c = if sum.fail_buckets > 0 {
+        if dark { pt::mix(Tone::Rose.c500(), col.ink, 0.16) } else { Tone::Rose.c500() }
+    } else {
+        col.muted
+    };
     // 成功耗时样本（/api/stats.summary 新增 t2s_p95_ms / ok_avg_ms / ok_n；缺失时回退 stats.sla 同口径字段）。
     let stats_sum = d.stats.get("summary").cloned().unwrap_or(Value::Null);
     let sla_sum = d.stats.get("sla").cloned().unwrap_or(Value::Null);
@@ -825,8 +836,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.510：summary 新增 ok_buckets / fail_buckets（有成功 / 有失败的分钟桶数），窄宽由 stat_strip 自动省略。
                 // v0.2.512：窗口很窄（< 430px）时成功桶 / 失败桶改用紧凑读数「√N」「×N」（桶数 ≤ 3 位，总宽约 22px，常规「成功桶」约 46px），
                 // 360–430px 卡宽下可在「…」前多留一项桶计数；常规宽度文案不变。
-                ("成功桶".to_string(), bucket_ok_txt.clone(), Tone::Green.c500()),
-                ("失败桶".to_string(), bucket_fail_txt.clone(), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
+                ("成功桶".to_string(), bucket_ok_txt.clone(), bucket_ok_c),
+                ("失败桶".to_string(), bucket_fail_txt.clone(), bucket_fail_c),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -837,6 +848,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if body.height() >= 110.0 && body.width() >= 190.0 {
                 let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
                 ch::stat_strip(p, sr, col, &strip_items);
+                // v0.2.513：窄卡紧凑读数「√N / ×N」悬停时给出图例口径说明（仅悬停浮层，不占常驻排版、不触发常驻重绘）。
+                if bucket_compact {
+                    let _ = ui.interact(sr, egui::Id::new(("ovm", key, "bucket_legend", mode)), Sense::hover())
+                        .on_hover_text("成功桶 √N：有成功请求的分钟桶数；失败桶 ×N：有失败请求的分钟桶数");
+                }
                 p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
                 chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
@@ -882,8 +898,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
                 // v0.2.510：成功桶 / 失败桶（窄宽自动省略）；v0.2.512：窄卡（< 430px）紧凑读数「√N」「×N」。
-                ("成功桶".to_string(), bucket_ok_txt.clone(), Tone::Green.c500()),
-                ("失败桶".to_string(), bucket_fail_txt.clone(), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
+                ("成功桶".to_string(), bucket_ok_txt.clone(), bucket_ok_c),
+                ("失败桶".to_string(), bucket_fail_txt.clone(), bucket_fail_c),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -893,6 +909,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if body.height() >= 96.0 && body.width() >= 220.0 {
                 let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
                 ch::stat_strip(p, sr, col, &strip_items);
+                if bucket_compact {
+                    let _ = ui.interact(sr, egui::Id::new(("ovm", key, "bucket_legend", mode)), Sense::hover())
+                        .on_hover_text("成功桶 √N：有成功请求的分钟桶数；失败桶 ×N：有失败请求的分钟桶数");
+                }
                 p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
                 chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
@@ -1231,8 +1251,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let tf = pt::ui_font(10.3);
                 let bf = pt::bold_font(10.8);
                 // v0.2.505：首行 / 第 3 行两侧读数按可用宽度 fit_text 截断，窄浮层（96–130px）下不再互相压盖。
-                let half_l = ((w - 16.0) * 0.42).max(30.0);
-                let half_r = ((w - 16.0) * 0.54).max(40.0);
+                let half_l = ((w - 16.0) * 0.42).max(30.0).min((w - 16.0 - 20.0).max(16.0));
+                // v0.2.513：极窄浮层（w < 96px）下失败列预算不得超过「总宽 − 左边距 − 成功列 − 2px 气口」，避免左右两份读数在中间叠字。
+                let half_r = ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0));
                 let time_s = fit_text(p, &fmt_hm(b.0), half_l, &tf);
                 let tot_s = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
                 p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, &time_s, tf.clone(), col.muted);
@@ -1261,11 +1282,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         }
                     }
                 }
+                // v0.2.513：明细浮层成功 / 失败行色与极暗主题口径统一（深色向 ink 靠拢 0.34，较 0.18 提高约 16% 亮度），小字更清晰；浅色保持 0.18。
+                let (ok_tone, fail_tone) = if dark { (0.34, 0.34) } else { (0.18, 0.18) };
                 let ok_line = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
-                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, 0.18));
+                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
                 let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
                 let fail_line = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
-                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, 0.18));
+                p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
                 // 第三行：与活跃均值对比（该桶是否高于窗口均值），窄宽自动省略右侧补充。
                 let avg_txt = if sum.peak_avg > 0.0 && bt > 0.0 {
                     let ratio = bt / sum.peak_avg;
@@ -1310,8 +1333,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
                 // v0.2.510：成功桶 / 失败桶（有成功 / 有失败的分钟桶数；缺 summary 时由桶序列推算）
                 // v0.2.512：窄卡（< 430px）紧凑读数「√N」「×N」，与柱状 / 条形视图同一阈值。
-                ("成功桶".to_string(), bucket_ok_txt.clone(), Tone::Green.c500()),
-                ("失败桶".to_string(), bucket_fail_txt.clone(), if sum.fail_buckets > 0 { Tone::Rose.c500() } else { col.muted }),
+                ("成功桶".to_string(), bucket_ok_txt.clone(), bucket_ok_c),
+                ("失败桶".to_string(), bucket_fail_txt.clone(), bucket_fail_c),
             ];
             if sum.max_fail > 0.0 {
                 strip_items.push(("最大失败".to_string(), fmt_compact(sum.max_fail), Tone::Rose.c500()));
@@ -1321,6 +1344,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if body.height() >= 86.0 && body.width() >= 190.0 {
                 let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
                 ch::stat_strip(p, sr, col, &strip_items);
+                if bucket_compact {
+                    let _ = ui.interact(sr, egui::Id::new(("ovm", key, "bucket_legend", mode)), Sense::hover())
+                        .on_hover_text("成功桶 √N：有成功请求的分钟桶数；失败桶 ×N：有失败请求的分钟桶数");
+                }
                 // 读数条下方细分隔线（与绘图区留缝）
                 p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
                 plot = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
@@ -1738,7 +1765,12 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let r1 = r_out + if long { 3.2 } else { 2.2 };
                     let p0 = Pos2::new(c.x + r0 * a.cos(), c.y + r0 * a.sin());
                     let p1 = Pos2::new(c.x + r1 * a.cos(), c.y + r1 * a.sin());
-                    p.line_segment([p0, p1], Stroke::new(1.0, pt::a(col.ink, if dark { if long { 0.16 } else { 0.08 } } else { if long { 0.14 } else { 0.07 } })));
+                    // v0.2.513：极暗深色主题下环外 12 刻度按亮度分档提亮（短刻度 0.08→最多 0.11），浅色不变。
+                    let db = if dark { ch::dark_boost(col) } else { 1.0 };
+                    let tick_a = if dark {
+                        if long { (0.16 * db).min(0.22) } else { (0.08 * db).min(0.11) }
+                    } else if long { 0.14 } else { 0.07 };
+                    p.line_segment([p0, p1], Stroke::new(1.0, pt::a(col.ink, tick_a)));
                 }
             }
             // 环下方小字：成功率 / 失败率（请求级有数据时）或站点存活率
@@ -1777,7 +1809,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let vwid = pt::tw(p, &vt, &vf_leg);
                 let k_budget = (legend_budget - vwid - 8.0).max(20.0);
                 let kt = fit_text(p, k, k_budget, &kf);
-                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, &kt, kf, col.muted);
+                // v0.2.513：深色主题图例键名用 tip_sub_c（向 ink 靠拢少许），极暗底 10.8pt 更清晰；浅色保持 muted。
+                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, &kt, kf, ch::tip_sub_c(col));
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, &vt, vf_leg, if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
             }
