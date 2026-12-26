@@ -585,6 +585,20 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         .iter()
         .map(|r| r.share.map(|v| fmt_pct_auto(v)))
         .collect();
+    // v0.2.508：百分比行（Row::with_pct）的均值基准 —— 取正百分比行的算术平均（0–100 口径），
+    // 仅作悬停第二行的「较均值」对照；无正行 / 均值无效时为 None，浮层保持原读数。
+    let mean_ref: Option<f64> = {
+        let mut s = 0.0f64;
+        let mut cnt = 0usize;
+        for r in rows.iter().filter(|r| r.pct) {
+            let v = clean(r.value);
+            if v > 0.0 && v <= 100.0 {
+                s += v;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 { Some(s / cnt as f64) } else { None }
+    };
     for (i, r) in rows.iter().enumerate() {
         tw_max = tw_max.max(pt::tw(p, &r.label, &f_lab));
         tw_val = tw_val.max(pt::tw(p, &r.text, &f_val));
@@ -735,16 +749,18 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
                 p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(hl, CornerRadius::same(1), pt::a(Color32::WHITE, ha))));
             }
             // 末端光点：三层发光信标；峰值行端帽另加高光外环（不改动几何位置）。
-            let dot_x = (fr.max.x - bar_h * 0.5).max(fr.min.x + bar_h * 0.5);
+            // v0.2.508：短条（w < bar_h*1.2）时光点半径按 w 缩放，不再溢出到条体左侧 / 与轨道起点错位。
+            let dot_r = (bar_h * 0.5).min(w * 0.5).max(1.5);
+            let dot_x = (fr.max.x - dot_r).max(fr.min.x + dot_r);
             let dp = Pos2::new(dot_x, cy);
             let da = if dimmed { 0.35 } else { 1.0 };
             if is_max && bar_h >= 5.0 {
-                p.circle_filled(dp, bar_h * 0.80, pt::a(r.color, 0.18 * da));
-                p.circle_stroke(dp, bar_h * 0.52, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.50 } else { 0.62 })));
+                p.circle_filled(dp, dot_r * 1.60, pt::a(r.color, 0.18 * da));
+                p.circle_stroke(dp, dot_r * 1.04, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.50 } else { 0.62 })));
             }
-            p.circle_filled(dp, bar_h * 0.62, pt::a(r.color, 0.24 * da));
-            p.circle_filled(dp, bar_h * 0.36, pt::a(c_end, 0.96 * da));
-            p.circle_filled(Pos2::new(dp.x - 0.7, dp.y - 0.7), bar_h * 0.16, pt::a(Color32::WHITE, 0.80 * da));
+            p.circle_filled(dp, dot_r * 1.24, pt::a(r.color, 0.24 * da));
+            p.circle_filled(dp, dot_r * 0.72, pt::a(c_end, 0.96 * da));
+            p.circle_filled(Pos2::new(dp.x - dot_r * 0.28, dp.y - dot_r * 0.28), dot_r * 0.32, pt::a(Color32::WHITE, 0.80 * da));
             end_x = fr.max.x;
         }
         // v0.2.506：百分比行的 25 / 50 / 75% 分段刻度（叠在轨道与柱体之上、读数之下），满格 100% 语义一目了然；
@@ -809,7 +825,26 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.506：百分比行（Row::with_pct）本身即 0–100% 读数，不附加占比；计数行第二行给出「占峰值 / 占比」。
         let pct = if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 };
         let valtxt = if r.pct || shown.ends_with('%') {
-            shown.clone()
+            // v0.2.508：百分比行第二行补充「较均值」对比（仅当存在有效同口径均值 > 0 时），
+            // 计数行仍显示「占峰值 %」，不改变既有行悬停文案。
+            let mut out = shown.clone();
+            if let Some(m) = mean_ref {
+                let v0 = clean(r.value);
+                let delta = (v0 - m) / m * 100.0;
+                let add = if delta.abs() < 1.0 {
+                    format!("  ·  接近均值 {}", fmt_pct_auto(m))
+                } else if delta > 0.0 {
+                    format!("  ·  较均值 +{delta:.0}%")
+                } else {
+                    format!("  ·  较均值 {delta:.0}%")
+                };
+                // 仅当主读数 + 对比文案能放进卡片宽度时追加，避免窄卡片下把原有数值读数挤掉。
+                let vf_probe = pt::bold_font(11.0);
+                if pt::tw(p, &shown, &vf_probe) + pt::tw(p, &add, &vf_probe) <= (rect.width() - 24.0).max(0.0) {
+                    out.push_str(&add);
+                }
+            }
+            out
         } else {
             format!("{shown}  ·  占峰值 {pct:.0}%")
         };
@@ -1055,6 +1090,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let tl = Rect::from_min_size(Pos2::new(br.min.x + 1.0, br.min.y), Vec2::new(bw - 2.0, 1.4));
                 p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(tl, CornerRadius::same(1), pt::a(pt::mix(base_c, Color32::WHITE, 0.45), if dimmed { 0.22 } else { 0.72 }))));
             }
+            // v0.2.508：极窄槽（bw 1.5–4px）下尾部无圆角，光点半径随 bw 缩放，避免细柱被光点完全盖住。
             if is_hov {
                 hover_bar_rect = Some(br);
             }
@@ -1096,7 +1132,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let r_est = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pt::tw(p, &r.text, &f_val), 10.0));
                 let collide = peak_lab.map(|pr| r_est.expand2(Vec2::new(2.0, 0.0)).intersects(pr)).unwrap_or(false);
                 if !collide {
-                    p.text(Pos2::new(lx, ly), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(col.muted, if dimmed { 0.45 } else { 0.78 }));
+                    p.text(Pos2::new(lx, ly), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(col.muted, (if dimmed { 0.45 } else { 0.78 }) * if dark { dark_boost(col).min(1.12) } else { 1.0 }));
                 }
             }
         } else {
@@ -1167,7 +1203,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let bx = (cx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
         // 浮层停在绘图区顶部内侧（ECharts axisPointer 风格），避免被卡片裁剪；
         // 被悬停柱本身较高的，浮层会盖在柱顶上方，并给出引导线指向柱顶光点。
-        let by = rect.min.y + 1.0;
+        // v0.2.508：极矮卡片（rect 高 < 浮层高 + 2）时把浮层贴回矩形顶边并夹在底边内，避免被卡片底裁掉读数。
+        let by = (rect.min.y + 1.0).min((rect.max.y - h - 1.0).max(rect.min.y + 1.0));
         let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, h));
         let br = glass_tip(p, br, col, r.color, 7);
         // 小色点 + 标签（v0.2.506：标签按剩余宽截断，不压住右侧尖角）
@@ -1311,8 +1348,11 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         }
     }
     if let Some(hp) = p.ctx().pointer_hover_pos().filter(|hp| p.clip_rect().expand(6.0).contains(*hp)) {
+        // v0.2.508：极暗主题外环光晕（sw + 4.5 + 6.5）更宽，命中带随 dark_boost 略放宽（6.5→最多 8.1），
+        // 悬停环外缘光晕时也能触发段高亮；浅色 / 较亮深色保持原 4.0 命中余量。
+        let hover_pad = 4.0 + 2.1 * (dark_boost(col) - 1.0).clamp(0.0, 1.0);
         let d = hp.distance(center);
-        if (d - radius).abs() <= sw * 0.5 + 4.0 {
+        if (d - radius).abs() <= sw * 0.5 + hover_pad {
             let mut ang = (hp.y - center.y).atan2(hp.x - center.x).to_degrees();
             if ang < -90.0 {
                 ang += 360.0;
@@ -1746,19 +1786,25 @@ fn line_chart_impl(
                 h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }), 4.0, 3.5);
                 // P95 贴近轴上限（线与顶部刻度重合）时不打标签，避免与 Y 轴 / 峰值标签挤压。
                 if plot.width() >= 120.0 && plot.height() >= 46.0 && py > plot.min.y + 12.0 && s.p95 < axis_max * 0.999 {
-                    // 参考标签默认贴在线的上方；贴近绘图区顶时改放线下方，避免与峰值标签重叠。
-                    let ty = if py - 10.0 > plot.min.y + 14.0 { py - 9.5 } else { py + 9.5 };
+                    // 参考标签默认贴在线的上方；贴近绘图区顶时改放线下方（v0.2.508：下置时同样夹在绘图区底边内，不压 X 轴刻度）。
+                    let ty = if py - 10.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
                     p95_tag = Some(ref_tag(p, col, plot.max.x - 2.0, ty, &format!("P95 {}", crate::paint::fmt_compact(s.p95)), Tone::Amber.c500(), true));
                 }
             }
         }
         if s.peak > 0.0 {
-            if let Some(pi) = (0..n).max_by(|&a, &b| {
-                let ta = clean(pts[a]);
-                let tb = clean(pts[b]);
-                ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
-            }) {
-                if clean(pts[pi]) > 0.0 && (clean(pts[pi]) - s.peak).abs() <= s.peak * 0.02 + 1.0 {
+            // v0.2.508：优先用 summary 的峰值桶下标（peak_idx，时间戳精确匹配；越界自动忽略），
+            // 缺失时回退按序列最大值且并列取最早，并与 summary.peak 容差校验（与 line_chart2_impl 同口径）。
+            let pi_opt = s.peak_idx.filter(|&i| i < n).or_else(|| {
+                (0..n).max_by(|&a, &b| {
+                    let ta = clean(pts[a]);
+                    let tb = clean(pts[b]);
+                    ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .filter(|&pi| clean(pts[pi]) > 0.0 && (clean(pts[pi]) - s.peak).abs() <= s.peak * 0.02 + 1.0)
+            });
+            if let Some(pi) = pi_opt {
+                {
                     let px = x_of(pi);
                     let peak_c = pt::mix(color, Color32::WHITE, if dark { 0.20 } else { 0.05 });
                     v_dash(p, px, plot.min.y + 14.0, plot.max.y, pt::a(peak_c, if dark { 0.46 * dark_boost(col).min(1.15) } else { 0.40 }), 3.0, 3.5);
@@ -1769,11 +1815,18 @@ fn line_chart_impl(
                         let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
                         // 峰值为 1 且 P95 = 1 时两条标签同高：若与 P95 标签矩形相交则下移半行错开。
                         let peak_r = Rect::from_min_size(Pos2::new(lx, plot.min.y + 5.0 - 7.0), Vec2::new(lw, 14.0));
-                        let py_peak = if let Some(pr) = p95_tag {
+                        let mut py_peak = if let Some(pr) = p95_tag {
                             if peak_r.expand2(Vec2::new(3.0, 1.0)).intersects(pr) { plot.min.y + 5.0 + 15.0 } else { plot.min.y + 5.0 }
                         } else {
                             plot.min.y + 5.0
                         };
+                        // v0.2.508：下移后仍与 P95 标签相交时再让一行并夹在绘图区内（与 line_chart2_impl 同策略）。
+                        if let Some(pr) = p95_tag {
+                            let moved = Rect::from_min_size(Pos2::new(lx, py_peak - 7.0), Vec2::new(lw, 14.0));
+                            if moved.expand2(Vec2::new(3.0, 0.5)).intersects(pr) {
+                                py_peak = (py_peak + 15.0).min(plot.max.y - 8.0);
+                            }
+                        }
                         ref_tag(p, col, lx, py_peak, &lab, peak_c, false);
                     }
                 }
@@ -1825,7 +1878,8 @@ fn line_chart_impl(
             let f = pt::mono_font(9.5);
             let tw = pt::tw(p, &txt, &f) + 14.0;
             let bx = (hx - tw * 0.5).clamp(plot.min.x, (plot.max.x - tw).max(plot.min.x));
-            let by = (raw[i].y - 30.0).max(plot.min.y - 6.0).min(rect.max.y - 21.0 - 4.0);
+            // v0.2.508：浮层高度 20 + 上移 30；钳制在图表矩形内（极矮卡也不越出顶 / 底边）。
+            let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - 22.0).max(rect.min.y + 1.0));
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, 20.0));
             let br = glass_tip(p, br, col, color, 6);
             p.text(br.center(), Align2::CENTER_CENTER, &txt, f, col.ink);
@@ -1885,7 +1939,8 @@ fn line_chart2_impl(
                 h_dash(p, plot.min.x, plot.max.x, py, pt::a(pcol, if dark { 0.58 * dark_boost(col).min(1.12) } else { 0.52 }), 4.5, 3.5);
                 // P95 紧贴 Y 轴上限（与顶部刻度重合）时不打标签，避免标签压住 Y 轴刻度。
                 if show_tag && s.p95 < axis_max * 0.999 {
-                    let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { py + 9.5 };
+                    // v0.2.508：下置时若贴近绘图区底边（矮折线图）则夹回线身上方内侧，避免标签越出绘图区压在 X 轴刻度上。
+                let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
                     p95_tag = Some(ref_tag(p, col, plot.max.x - 3.0, ty, &format!("P95 {}", crate::paint::fmt_compact(s.p95)), pcol, true));
                 }
             }
@@ -1922,11 +1977,18 @@ fn line_chart2_impl(
                     let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
                     let peak_r = Rect::from_min_size(Pos2::new(lx, plot.min.y + 5.5 - 7.0), Vec2::new(lw, 14.0));
                     // 峰值为 1 且 P95 = 1 时两条标签同高：P95 在右侧，峰值标签若相交则下移半行错开。
-                    let py_peak = if let Some(pr) = p95_tag {
+                    // v0.2.508：下移后仍紧贴 P95 标签（P95 在右下）则再让一行并夹在绘图区内；同时保证不压到右侧「P95」标签列。
+                    let mut py_peak = if let Some(pr) = p95_tag {
                         if peak_r.expand2(Vec2::new(3.0, 1.0)).intersects(pr) { plot.min.y + 5.5 + 15.0 } else { plot.min.y + 5.5 }
                     } else {
                         plot.min.y + 5.5
                     };
+                    if let Some(pr) = p95_tag {
+                        let moved = Rect::from_min_size(Pos2::new(lx, py_peak - 7.0), Vec2::new(lw, 14.0));
+                        if moved.expand2(Vec2::new(3.0, 0.5)).intersects(pr) {
+                            py_peak = (py_peak + 15.0).min(plot.max.y - 8.0);
+                        }
+                    }
                     ref_tag(p, col, lx, py_peak, &lab, pcol, false);
                 }
             }
@@ -2004,11 +2066,36 @@ fn line_chart2_impl(
             // v0.2.505：窄卡片（rect 宽 260–300px）下浮层宽度受 rect 约束，读数按可用宽 fit_text 截断，不再越出卡片左右边界。
             let avail = (rect.width() - 4.0).max(60.0);
             let want = if empty_bucket { 96.0 } else { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 26.0 };
-            let w = want.min(avail);
+            // v0.2.508：非空桶且 summary 提供有效活跃均值时，浮层第三行补「较活跃均值」高低对比，
+            // 高度 38→52；宽度按第三行文案一并纳入并受 rect 约束，窄卡片 fit_text 截断。
+            let cmp_txt: Option<String> = if empty_bucket {
+                None
+            } else if let Some(s) = sum {
+                let bt = okv + flv;
+                if bt > 0.0 && s.peak_avg > 0.0 {
+                    let ratio = bt / s.peak_avg;
+                    Some(if ratio >= 1.05 {
+                        format!("较活跃均值 {} 高 {:.0}%", crate::paint::fmt_compact(s.peak_avg), (ratio - 1.0) * 100.0)
+                    } else if ratio <= 0.95 {
+                        format!("较活跃均值 {} 低 {:.0}%", crate::paint::fmt_compact(s.peak_avg), (1.0 - ratio) * 100.0)
+                    } else {
+                        format!("接近活跃均值 {}", crate::paint::fmt_compact(s.peak_avg))
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let cf = pt::ui_font(10.0);
+            let sub_c = tip_sub_c(col);
+            let cw = cmp_txt.as_ref().map(|t| pt::tw(p, t, &cf) + 12.0).unwrap_or(0.0);
+            let w = want.max(cw).min(avail);
             let text_w = (w - 16.0).max(20.0);
             let bx = (hx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0)).clamp(plot.min.x, (plot.max.x - w).max(plot.min.x));
-            let by = (okr[i].y.min(flr[i].y) - 46.0).max(plot.min.y - 4.0).min(rect.max.y - 40.0);
-            let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, if empty_bucket { 26.0 } else { 38.0 }));
+            let tip_h = if empty_bucket { 26.0 } else if cmp_txt.is_some() { 52.0 } else { 38.0 };
+            let by = (okr[i].y.min(flr[i].y) - (tip_h + 8.0)).max(plot.min.y - 4.0).min((rect.max.y - tip_h - 2.0).max(plot.min.y - 4.0));
+            let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, tip_h));
             let br = glass_tip(p, br, col, col.accent, 7);
             if empty_bucket {
                 // 空桶：单行弱化提示，居中显示「无请求」。
@@ -2021,6 +2108,10 @@ fn line_chart2_impl(
                 p.text(Pos2::new(br.min.x + 16.0, br.min.y + 11.5), Align2::LEFT_CENTER, &s1, f.clone(), pt::mix(okc, col.ink, 0.15));
                 p.circle_filled(Pos2::new(br.min.x + 9.0, br.min.y + 26.5), 2.8, flc);
                 p.text(Pos2::new(br.min.x + 16.0, br.min.y + 26.5), Align2::LEFT_CENTER, &s2, f, pt::mix(flc, col.ink, 0.15));
+                if let Some(ct) = &cmp_txt {
+                    let cs = super::ov::fit_text(p, ct, text_w, &cf);
+                    p.text(Pos2::new(br.min.x + 8.0, br.min.y + 41.0), Align2::LEFT_CENTER, &cs, cf, sub_c);
+                }
             }
         }
     }

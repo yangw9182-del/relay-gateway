@@ -3177,6 +3177,8 @@ pub async fn stats_tokentrend(
         "total_reqs": s.total_reqs,
         "max_tokens": s.max_tokens,
         "avg_tps": s.avg_tps,
+        "bucket_count": s.bucket_count,
+        "span_secs": s.span_secs,
     }))
     .into_response()
 }

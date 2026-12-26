@@ -227,10 +227,25 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             break;
                         }
                         let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
-                        // 行内极淡语义底纹（仅首行/比例最高行略强调，避免整卡花哨）。
-                        if i == 0 && frac > 0.0 {
+                        // v0.2.508：图例行悬停 120ms 缓动 —— 由图表区域坐标 + 行号派生稳定 Id，语义淡染 + 左侧刻度 + 数值提亮，
+                        // 与 vbar / donut / 明细行同一套悬停节奏（不新增常驻重绘，仅悬停过渡期重绘）。
+                        let row_r = Rect::from_min_max(Pos2::new(lx + 3.0, y - row_h * 0.5 + 0.5), Pos2::new(lr.max.x - 3.0, y + row_h * 0.5 - 0.5));
+                        let hover_t = p.ctx().pointer_hover_pos().map(|hp| row_r.contains(hp)).unwrap_or(false);
+                        let lhv = p.ctx().animate_bool_with_time(
+                            egui::Id::unique(("ovm_donut_hov", body.min.x as i32, body.min.y as i32, i)),
+                            hover_t,
+                            0.12,
+                        );
+                        if lhv > 0.004 {
+                            p.rect_filled(row_r, CornerRadius::same(5), pt::a(r.color, (if dark { 0.13 } else { 0.085 }) * lhv));
+                            p.rect(row_r, CornerRadius::same(5), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, (if dark { 0.34 } else { 0.24 }) * lhv)), StrokeKind::Inside);
+                            p.hline(egui::Rangef::new(row_r.min.x + 5.0, row_r.max.x - 5.0), row_r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 60.0 }) * lhv).round() as u8)));
+                            p.rect_filled(Rect::from_min_size(Pos2::new(row_r.min.x + 0.5, y - 6.5), Vec2::new(2.0, 13.0)), CornerRadius::same(1), pt::a(r.color, 0.85 * lhv));
+                        }
+                        // 行内极淡语义底纹（仅首行/比例最高行略强调，避免整卡花哨；悬停时让位给悬停染底避免叠加过重）。
+                        if i == 0 && frac > 0.0 && lhv < 0.996 {
                             let rr = Rect::from_min_max(Pos2::new(lx + 4.0, y - row_h * 0.5 + 1.5), Pos2::new(lx + 4.0 + (lw - 8.0) * frac, y + row_h * 0.5 - 1.5));
-                            p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, if dark { 0.065 } else { 0.045 }));
+                            p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, (if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)));
                         }
                         let dc = Pos2::new(lx + 16.0, y);
                         p.circle_filled(dc, 6.0, pt::a(r.color, if dark { 0.20 } else { 0.14 }));
@@ -243,7 +258,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         let label = fit_text(p, &r.label, lab_max, &f);
                         p.text(Pos2::new(lx + 27.0, y - 1.0), Align2::LEFT_CENTER, label, f.clone(), col.ink);
                         if !pct_txt.is_empty() {
-                            p.text(Pos2::new(lr.max.x - 8.0, y - 1.0), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::mix(col.ink, r.color, 0.35));
+                            p.text(Pos2::new(lr.max.x - 8.0, y - 1.0), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::mix(pt::mix(col.ink, r.color, 0.35), r.color, 0.30 * lhv));
                         }
                         // 底部迷你占比条：底轨 + 语义渐变填充 + 端头光点。
                         let bx = lx + 27.0;
@@ -329,18 +344,21 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             let fnum = pt::bold_font(11.0);
             let hover = p.ctx().pointer_hover_pos();
             let head_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
-            pt::paint_tex(p, band, head_r, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+            pt::paint_tex(p, band, head_r, 6, Stroke::new(1.0, pt::a(col.border, if dark { 0.66 } else { 0.55 })));
             pt::top_hl(p, head_r, 6, dark, 0.8);
-            p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
             let hy = head_r.center().y;
             // v0.2.501：明细表头三列对齐精修 —— # 徽章列（中心 x=+13）/ 名称列（起笔 x=+44，与行内名称同基准）/
             // 数值右对齐；表头文字前加 2.5×8 强调刻度，与卡片头说明刻度语言一致。
+            // v0.2.508：表头文字适度提亮（深色下 muted→muted+ink 0.24），并沿用表头玻璃底：左上语义微染 + 强调刻度柔光，
+            // 窄卡片下小号 10.6pt 表头仍可读；表头下沿发丝线在深色略提（0.75→0.86）与 calls 表头一致。
+            p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.75 })));
             let htk = Rect::from_min_size(Pos2::new(body.min.x + 36.0, hy - 4.0), Vec2::new(2.5, 8.0));
             pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
             p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.72 } else { 0.60 }));
-            p.text(Pos2::new(body.min.x + 13.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), pt::a(col.muted, 0.92));
-            p.text(Pos2::new(body.min.x + 44.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), pt::a(col.muted, 0.92));
-            p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "数值", fh.clone(), pt::a(col.muted, 0.92));
+            let hc = if dark { pt::mix(col.muted, col.ink, 0.24) } else { pt::mix(col.muted, col.ink, 0.12) };
+            p.text(Pos2::new(body.min.x + 13.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), hc);
+            p.text(Pos2::new(body.min.x + 44.0, hy), Align2::LEFT_CENTER, "名称", fh.clone(), hc);
+            p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "数值", fh.clone(), hc);
             let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
             let mut yy = head_r.max.y + 12.0;
             let nrows = rows.len();
@@ -760,7 +778,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         Align2::LEFT_CENTER,
         "只看失败",
         if on { pt::bold_font(11.0) } else if hov_a > 0.5 { pt::bold_font(11.0) } else { pt::ui_font(11.0) },
-        if on { Tone::Rose.c600() } else { pt::mix(col.muted, col.ink, hov_a) },
+        if on { if dark { Tone::Rose.c500() } else { Tone::Rose.c600() } } else { pt::mix(col.muted, col.ink, hov_a) },
     );
     if resp.clicked() {
         app.ov_fail_only = !on;
@@ -973,17 +991,18 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let mut nx = r.min.x + 2.0;
     let fy = r.max.y - 8.0;
     if running {
-        let bw = ch::badge(p, nx, fy, "正在后台分批执行签到…", Tone::Blue.c600(), pt::a(Tone::Blue.c500(), 0.14));
+        // v0.2.508：深色主题脚注徽章改用 500 档语义色（600 档在暗底偏暗），浅色仍用 600 档保持可读。
+        let bw = ch::badge(p, nx, fy, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), if dark { 0.16 } else { 0.14 }));
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(bw, 18.0)), egui::Id::new(("ovm", key, "ckb", 0)), Sense::hover()).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
         nx += bw + 6.0;
     }
     if degraded > 0.0 {
-        let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), Tone::Amber.c600(), pt::a(Tone::Amber.c500(), 0.14));
+        let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), if dark { 0.16 } else { 0.14 }));
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 1)), Sense::hover()).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
         nx += w + 6.0;
     }
     if normal_tokens > 0.0 && nx + 120.0 < r.max.x {
-        let w = ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), Tone::Violet.c600(), pt::a(Tone::Violet.c500(), 0.12));
+        let w = ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), if dark { Tone::Violet.c500() } else { Tone::Violet.c600() }, pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
         ui.interact(Rect::from_min_size(Pos2::new(nx, fy - 9.0), Vec2::new(w, 18.0)), egui::Id::new(("ovm", key, "ckb", 2)), Sense::hover()).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
         nx += w + 6.0;
     }

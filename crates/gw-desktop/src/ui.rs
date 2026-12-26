@@ -4441,7 +4441,10 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let bd = if open || hov {
         pt::a(col.accent, 0.62)
     } else if dark {
-        pt::mix(col.border, col.ink, 0.14)
+        // v0.2.508：非默认项（如协议/排序筛选已生效）常态描边轻染强调色，窄宽筛选态也能一眼可辨。
+        if selected > 0 { pt::mix(pt::mix(col.border, col.ink, 0.14), col.accent, 0.42) } else { pt::mix(col.border, col.ink, 0.14) }
+    } else if selected > 0 {
+        pt::mix(pt::a(col.border, 0.90), col.accent, 0.34)
     } else {
         pt::a(col.border, 0.90)
     };
@@ -4463,7 +4466,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // 右侧箭头：展开时朝上，收起时朝下
     let cx = rect.max.x - 14.0;
     let cy = rect.center().y;
-    let ac = if open { col.accent } else if hov { pt::mix(col.muted, col.ink, 0.5) } else { col.muted };
+    let ac = if open { col.accent } else if hov { pt::mix(col.muted, col.ink, 0.5) } else if selected > 0 { pt::mix(col.muted, col.accent, if dark { 0.55 } else { 0.40 }) } else { col.muted };
     if open {
         p.line_segment([Pos2::new(cx - 4.0, cy + 2.0), Pos2::new(cx, cy - 2.4)], Stroke::new(1.5, ac));
         p.line_segment([Pos2::new(cx, cy - 2.4), Pos2::new(cx + 4.0, cy + 2.0)], Stroke::new(1.5, ac));
@@ -4514,7 +4517,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                 } else {
                     format!("点击选择「{}」", opt)
                 });
-                let rh = rresp.hovered();
+                // v0.2.508：弹层选项悬停底染/高光改 120ms 缓动（与 pager / 列表行 / routing_row 同节奏），悬停不闪跳。
+                let rh = ui.ctx().animate_bool_with_time(rresp.id.with("ddoh"), rresp.hovered(), 0.12);
                 let pp = ui.painter();
                 // v0.2.460：选项行圆角 8，选中行淡染底 + 内描边 + 顶部高光 + 左侧强调色刻度条。
                 if on {
@@ -4522,9 +4526,11 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                     pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
                     pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 86 })));
                     pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
-                } else if rh {
-                    pp.rect_filled(rr, CornerRadius::same(8), col.soft(60));
-                    pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 54 })));
+                } else if rh > 0.004 {
+                    pp.rect_filled(rr, CornerRadius::same(8), pt::a(col.accent, (if dark { 0.085 } else { 0.055 }) * rh));
+                    pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, (if dark { 0.24 } else { 0.16 }) * rh)), StrokeKind::Inside);
+                    pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 54.0 }) * rh).round() as u8)));
+                    pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 6.0), Vec2::new(2.0, 12.0)), CornerRadius::same(1), pt::a(col.accent, 0.55 * rh));
                 }
                 let otxt = ov::fit_text(pp, opt, rr.width() - 34.0, &f);
                 pp.text(Pos2::new(rr.min.x + 12.0, rr.center().y), Align2::LEFT_CENTER, otxt, if on { pt::bold_font(12.0) } else { f.clone() }, if on { col.accent } else { col.ink });
@@ -9396,17 +9402,16 @@ impl NativeApp {
                         // 列头：模型 / 失败次 / 失败率 / 尝试次数 / 成功率。
                         // v0.2.506：深色主题列头向 ink 混一档并提不透明度，表头底线同步提亮，与行数据形成清晰层次。
                         let rth_c = if dark_r { pt::mix(col.muted, col.ink, 0.36) } else { pt::a(col.muted, 0.92) };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - 300.0).max(120.0), 16.0), Layout::left_to_right(Align::Center), |ui| {
-                                ui.label(RichText::new("模型").size(10.8).strong().color(rth_c));
-                            });
-                            for (lab, w) in [("失败次", 64.0_f32), ("失败率", 64.0), ("尝试", 64.0), ("成功率", 64.0)] {
-                                ui.allocate_ui_with_layout(Vec2::new(w, 16.0), Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(lab).size(10.8).strong().color(rth_c));
-                                });
-                            }
-                        });
+                        // v0.2.508：列头改为与数据行同源的绝对定位（右侧 4×64 网格，右缘 rr.max.x-6-64*i），
+                        // 修掉旧版「左块 W-300 + 间距 8」与行内 W-2-64*i 之间约 26px 的错列；左列加 2×9 微弱刻度对齐行首。
+                        let (hhr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+                        let hp = ui.painter();
+                        hp.rect_filled(Rect::from_min_size(Pos2::new(hhr.min.x + 1.0, hhr.center().y - 4.5), Vec2::new(2.0, 9.0)), CornerRadius::same(1), pt::a(col.bad(), if dark_r { 0.72 } else { 0.60 }));
+                        hp.text(Pos2::new(hhr.min.x + 9.0, hhr.center().y), Align2::LEFT_CENTER, "模型", pt::bold_font(10.8), rth_c);
+                        for (i, lab) in ["成功率", "尝试", "失败率", "失败次"].iter().enumerate() {
+                            let xr = hhr.max.x - 6.0 - 64.0 * i as f32;
+                            hp.text(Pos2::new(xr, hhr.center().y), Align2::RIGHT_CENTER, *lab, pt::bold_font(10.8), rth_c);
+                        }
                         let hr = Rect::from_min_size(Pos2::new(ui.cursor().min.x, ui.cursor().min.y), Vec2::new(ui.available_width(), 1.0));
                         ui.painter().hline(egui::Rangef::new(hr.min.x + 2.0, hr.max.x - 2.0), hr.center().y, Stroke::new(1.0, pt::a(col.border, if dark_r { 0.74 } else { 0.50 })));
                         ui.add_space(2.0);

@@ -166,6 +166,10 @@ pub struct TrendSummary {
     pub total_reqs: u64,
     pub max_tokens: u64,
     pub avg_tps: f64,
+    /// v0.2.508 新增（仅新增字段）：实际覆盖的小时桶数（降采样后）与有效窗口秒数。
+    /// 旧 `avg_tps` 分母沿用请求的 `win_secs.max(1)` 保持向后兼容，新前端可按需改用这两个字段自算。
+    pub bucket_count: usize,
+    pub span_secs: u64,
 }
 
 impl HistStore {
@@ -404,6 +408,8 @@ impl HistStore {
             "t2s_p50_ms": RouteMetric::percentile_sorted(&all_lats, 50.0),
             "t2s_p90_ms": RouteMetric::percentile_sorted(&all_lats, 90.0),
             "t2s_p95_ms": RouteMetric::percentile_sorted(&all_lats, 95.0),
+            // v0.2.508 新增（仅新增字段）：全模型聚合补 p99，与 callhist / CallSummaryAcc 口径一致。
+            "t2s_p99_ms": RouteMetric::percentile_sorted(&all_lats, 99.0),
             "recovered": m.rec_ok,
             "final_fail": m.final_fail,
             "recovery_rate_pct": RouteMetric::pct(m.rec_ok, fail_req),
@@ -473,7 +479,7 @@ impl HistStore {
                     let (tokens, reqs) = g.tok.get(&h).copied().unwrap_or((0, 0));
                     TrendPoint {
                         hour: h,
-                        ts: h * 3600 * 1000,
+                        ts: h.saturating_mul(3600).saturating_mul(1000),
                         tokens,
                         reqs,
                     }
@@ -507,12 +513,16 @@ impl HistStore {
             .fold(0u64, |a, x| a.saturating_add(x.reqs));
         let max_tokens = series.iter().map(|x| x.tokens).max().unwrap_or(0);
         let avg_tps = ((total_tokens as f64 / win_secs.max(1) as f64) * 100.0).round() / 100.0;
+        let bucket_count = series.len();
+        let span_secs = span_h.saturating_mul(3600);
         TrendSummary {
             series,
             total_tokens,
             total_reqs,
             max_tokens,
             avg_tps,
+            bucket_count,
+            span_secs,
         }
     }
 }
@@ -595,6 +605,8 @@ mod tests {
         assert_eq!(o["completion_tokens"], 150);
         // 生成期耗时：700 + 1500 + 3000 = 5200ms，150 tok => 28.85 tps。
         assert_eq!(o["gen_tps"], 28.85);
+        // v0.2.508 新增：全模型聚合 p99（耗时样本 [1000, 2000, 3000]，最近邻秩 99% = 3000）。
+        assert_eq!(o["t2s_p99_ms"], 3000);
     }
 
     #[test]
@@ -759,5 +771,40 @@ mod tests {
         }
         assert_eq!(h.day_used("g_new"), 50);
         assert_eq!(h.day_used("g_old"), 0);
+    }
+
+    // ---------- v0.2.508 ----------
+
+    #[test]
+    fn overall_zero_samples_p99_is_zero() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_508__.json"));
+        let o = h.overall();
+        assert_eq!(o["t2s_p99_ms"], 0);
+    }
+
+    #[test]
+    fn tokentrend_additive_span_fields_and_saturating_ts() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_508b__.json"));
+        let cur_h = super::now_hour();
+        {
+            let mut g = h.inner.lock();
+            g.tok.insert(cur_h, (3600, 3));
+            // 极端小时值：旧 `h * 3600 * 1000` 会溢出 panic（debug）/ 回绕（release），新代码饱和。
+            g.tok.insert(u64::MAX, (7, 1));
+        }
+        let tr = h.tokentrend(7200, None);
+        // win=7200 => span_h=2 => min_h..=cur_h 共 3 个桶（含当前小时），旧字段 avg_tps 口径不变。
+        assert_eq!(tr.bucket_count, 3);
+        assert_eq!(tr.series.len(), 3);
+        assert_eq!(tr.span_secs, 7200);
+        assert_eq!(tr.total_tokens, 3600);
+        assert_eq!(tr.avg_tps, 0.5);
+        // 未来小时 u64::MAX 不进入窗口（min_h..=cur_h），因此不会触发 ts 计算。
+        assert!(tr.series.iter().all(|p| p.ts <= (cur_h).saturating_mul(3_600_000)));
+        // pts 降采样后 bucket_count 反映实际输出桶数。
+        let down = h.tokentrend(7200, Some(2));
+        assert_eq!(down.bucket_count, down.series.len());
+        assert!(down.bucket_count <= 2);
+        assert_eq!(down.span_secs, 7200);
     }
 }

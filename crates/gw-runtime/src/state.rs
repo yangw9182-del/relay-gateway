@@ -288,11 +288,18 @@ impl HealthWindow {
     }
 
     pub fn totals(&self) -> (u64, u64) {
-        let now = Self::minute(now_ms());
+        self.totals_at(now_ms())
+    }
+
+    /// 以指定时刻（毫秒）统计近 10 分钟总量。
+    /// 未来分钟桶（时钟回拨 / 极端注入）不得计入：否则 `saturating_sub` 恒为 0，
+    /// 会永远落在窗口内。要求 `*m <= now` 且距离 < 10 分钟。
+    pub fn totals_at(&self, now_ms: u64) -> (u64, u64) {
+        let now = Self::minute(now_ms);
         let mut ok = 0u64;
         let mut fail = 0u64;
         for (m, o, f) in &self.buckets {
-            if now.saturating_sub(*m) < 10 {
+            if *m <= now && now.saturating_sub(*m) < 10 {
                 ok = ok.saturating_add(*o as u64);
                 fail = fail.saturating_add(*f as u64);
             }
@@ -337,7 +344,10 @@ impl GroupState {
     pub fn rate_hits_120s(&self) -> usize {
         let now = now_ms();
         let w = self.rate_win.lock();
-        w.iter().filter(|t| now.saturating_sub(**t) <= 120_000).count()
+        // 未来时间戳（时钟回拨）不能让 saturating_sub 恒为 0 而永久计入。
+        w.iter()
+            .filter(|t| **t <= now && now.saturating_sub(**t) <= 120_000)
+            .count()
     }
 
     pub fn is_gm_dead(&self, mkey: &str) -> bool {
@@ -968,5 +978,45 @@ mod tests {
         assert_eq!(a.consec_fail.load(Ordering::Relaxed), 0);
         assert!(!a.apply_penalty(gw_core::ErrKind::Upstream));
         assert_eq!(a.consec_fail.load(Ordering::Relaxed), 1);
+    }
+
+    // ---------- v0.2.508：HealthWindow / rate_hits_120s 未来桶排除 ----------
+
+    #[test]
+    fn health_window_totals_exclude_future_minute_buckets() {
+        use super::HealthWindow;
+        let now_ms = 1_800_000_000_000u64;
+        let now_m = now_ms / 60_000;
+        let mut w = HealthWindow::default();
+        // 直接注入分钟桶：当前分钟、过去 9 分钟边界、过去 10 分钟（应剔除）、未来桶（应剔除）。
+        w.buckets.push_back((now_m, 2, 1));
+        w.buckets.push_back((now_m - 9, 3, 4));
+        w.buckets.push_back((now_m - 10, 100, 100));
+        w.buckets.push_back((now_m + 1, 5, 5));
+        w.buckets.push_back((u64::MAX, 7, 7));
+        let (ok, fail) = w.totals_at(now_ms);
+        assert_eq!((ok, fail), (5, 5), "未来桶与窗口外旧桶都不得计入");
+        // 时钟回拨：now 早于全部桶时，totals 必须是 0 而非全量。
+        let past = now_ms.saturating_sub((now_m + 5).saturating_mul(60_000));
+        let (ok2, fail2) = w.totals_at(past);
+        assert_eq!((ok2, fail2), (0, 0));
+    }
+
+    #[test]
+    fn rate_hits_120s_excludes_future_timestamps() {
+        use super::{now_ms, State};
+        let st = State::new();
+        let g = st.group("g_rate");
+        let now = now_ms();
+        {
+            let mut w = g.rate_win.lock();
+            // 未来时间戳（时钟回拨后残留）：旧逻辑 saturating_sub 恒为 0，永久命中。
+            w.push_back(now + 10_000_000);
+            w.push_back(now.saturating_sub(119_000));
+            w.push_back(now.saturating_sub(121_000));
+        }
+        assert_eq!(g.rate_hits_120s(), 1, "未来时间戳与过期时间戳都不得计入");
+        g.note_rate();
+        assert_eq!(g.rate_hits_120s(), 2);
     }
 }
