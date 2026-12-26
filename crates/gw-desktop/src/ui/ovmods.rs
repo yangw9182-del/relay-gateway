@@ -1,4 +1,8 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.517：图表第二十一轮细节精修（配合 ovcharts.rs）——
+//! - traffic 柱状视图：合并桶（step > 1）全 0 时 hint 改「这 N 分钟无请求」，不再写「该分钟桶无请求」与合并口径矛盾；
+//! - traffic 明细视图：表头列名与悬停浮层首行时间在深色主题改用 tip_sub_c（极暗底更清晰，浅色仍为 muted）；
+//! - traffic 折线视图：底部脚注（成功率 / 总请求 / 最新点）深色主题改用 tip_sub_c，浅色仍为 muted。
 //! v0.2.516：traffic 柱状视图 60 分钟窗口抽稀改为「按 step 合并相邻分钟桶求和」（30 柱覆盖全部 60 桶、总量不漏算，hint 标「N 分钟合并」）。
 //! v0.2.515：traffic 柱状视图 60 分钟窗口按 ceil 步长抽稀（覆盖完整窗口）；明细浮层宽度下限 48 → 24，极窄内容区不越出右缘。
 
@@ -889,6 +893,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let hint = if c > 0.0 {
                     let base_h = format!("成功 {} · 失败 {} · 成功 {:.1}%", fmt_compact(sok), fmt_compact(sfail), (sok / c * 100.0).clamp(0.0, 100.0));
                     if seg.len() > 1 { format!("{base_h} · {} 分钟合并", seg.len()) } else { base_h }
+                } else if seg.len() > 1 {
+                    // v0.2.517：合并桶（step > 1）全为 0 时不再写「该分钟桶无请求」，避免与「N 分钟合并」口径矛盾。
+                    format!("这 {} 分钟无请求", seg.len())
                 } else {
                     "该分钟桶无请求".to_string()
                 };
@@ -1158,14 +1165,16 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // 时间列裁剪窗：只占「时间列起点 → 成功列左侧」之间的预算，长文本不会压到成功列。
             let time_right = (x_ok_col - dc.ok_w + 4.0).max(head.min.x + 22.0);
             let time_clip = Rect::from_min_max(Pos2::new(head.min.x + 6.0, head.min.y), Pos2::new(time_right, head.max.y));
+            // v0.2.517：明细表头在深色主题改用 tip_sub_c（与图例 / 浮层副文同口径），极暗底 10.6pt 列名更清晰；浅色仍为 muted。
+            let head_c = ch::tip_sub_c(col);
             let tp_head = p.with_clip_rect(time_clip);
-            tp_head.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), col.muted);
+            tp_head.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), head_c);
             let hp_ok = p.with_clip_rect(Rect::from_min_max(Pos2::new((x_ok_col - dc.ok_w).max(head.min.x + 26.0), head.min.y), Pos2::new((x_fail_col - 2.0).max(x_ok_col), head.max.y)));
-            hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), col.muted);
+            hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), head_c);
             let hp_fail = p.with_clip_rect(Rect::from_min_max(Pos2::new((x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0), head.min.y), Pos2::new(if show_pct { (x_pct_col - 2.0).max(x_fail_col) } else { head.max.x }, head.max.y)));
-            hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), col.muted);
+            hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), head_c);
             if show_pct {
-                p.text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), col.muted);
+                p.text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), head_c);
             }
             // 表头列语义提示（不改常驻排版；悬停表头看口径）。
             let _ = ui.interact(
@@ -1278,7 +1287,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let half_r = ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0));
                 let time_s = fit_text(p, &fmt_hm(b.0), half_l, &tf);
                 let tot_s = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
-                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, &time_s, tf.clone(), col.muted);
+                // v0.2.517：浮层首行时间与明细表头同口径，深色用 tip_sub_c，极暗底更清晰；浅色仍为 muted。
+                p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, &time_s, tf.clone(), ch::tip_sub_c(col));
                 p.text(Pos2::new(br.max.x - 8.0, br.min.y + 11.5), Align2::RIGHT_CENTER, &tot_s, bf.clone(), col.ink);
                 // 占比条：成功绿 + 失败玫瑰（两端圆角胶囊，分段间 1px 缝）
                 let bx0 = br.min.x + 8.0;
@@ -1399,9 +1409,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 };
                 let lmax = (body.width() - 8.0 - rw - 10.0).max(40.0);
                 let left_txt = fit_text(p, &full_left, lmax, &ff);
-                pt::tmono_l(p, &left_txt, body.min.x + 2.0, fy, 10.6, col.muted);
+                // v0.2.517：折线视图底部脚注在深色主题改用 tip_sub_c（按亮度向 ink 靠拢），极暗底 10.6pt 小字更清晰；浅色仍为 muted。
+                let foot_c = ch::tip_sub_c(col);
+                pt::tmono_l(p, &left_txt, body.min.x + 2.0, fy, 10.6, foot_c);
                 if !last_txt.is_empty() {
-                    pt::tmono_r(p, &last_txt, body.max.x - 2.0, fy, 10.6, col.muted);
+                    pt::tmono_r(p, &last_txt, body.max.x - 2.0, fy, 10.6, foot_c);
                 }
             }
         }

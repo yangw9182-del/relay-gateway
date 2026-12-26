@@ -3294,22 +3294,25 @@ fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let r = resp.rect;
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
     let pressed = resp.is_pointer_button_down_on();
-    if !pressed {
+    // v0.2.517：按下收起落影 / 压低顶缘高光改 80ms 短缓动（沿用响应 Id 子盐 bprs，与开关 / 分页键同节奏），松手平滑回弹。
+    let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
+    if bprs < 0.996 {
+        let pk = (1.0 - 0.92 * bprs).max(0.0);
         let g = egui::Shadow {
             offset: [0, 2],
-            blur: (10.0 + 4.0 * hv).round() as u8,
+            blur: (10.0 + 4.0 * hv - 4.0 * bprs).max(0.0).round() as u8,
             spread: 0,
-            color: pt::a(col.accent, (if col.dark { 0.34 } else { 0.24 }) + 0.14 * hv),
+            color: pt::a(col.accent, ((if col.dark { 0.34 } else { 0.24 }) + 0.14 * hv) * pk),
         };
         let s = egui::Shadow {
             offset: [0, 2],
             blur: 5,
             spread: 0,
-            color: pt::a(Color32::from_rgb(15, 23, 42), if col.dark { 0.42 } else { 0.16 }),
+            color: pt::a(Color32::from_rgb(15, 23, 42), (if col.dark { 0.42 } else { 0.16 }) * pk),
         };
         ui.painter().set(slot, egui::Shape::Vec(vec![egui::Shape::Rect(g.as_shape(r, 9)), egui::Shape::Rect(s.as_shape(r, 9))]));
     }
-    pt::top_hl(ui.painter(), r, 9, false, if pressed { 0.25 } else { 0.55 + 0.25 * hv });
+    pt::top_hl(ui.painter(), r, 9, false, (0.55 + 0.25 * hv - 0.55 * bprs).max(0.0));
     resp
 }
 
@@ -3336,17 +3339,19 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let r = resp.rect;
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
     // v0.2.515：按下时收起悬停柔光并压低顶缘高光，与 btn_primary / btn_primary_enabled 的按压反馈一致（btn_shell 已负责 active 底色加深）。
+    // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
-    if hv > 0.01 && !pressed {
+    let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
+    if hv > 0.01 && bprs < 0.996 {
         let g = egui::Shadow {
             offset: [0, 1],
-            blur: 8,
+            blur: (8.0 - 2.0 * bprs).max(0.0).round() as u8,
             spread: 0,
-            color: pt::a(a, (if col.dark { 0.24 } else { 0.16 }) * hv),
+            color: pt::a(a, (if col.dark { 0.24 } else { 0.16 }) * hv * (1.0 - 0.9 * bprs)),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(r, 9)));
     }
-    pt::top_hl(ui.painter(), r, 9, col.dark, if pressed { 0.28 } else { 0.62 + 0.13 * hv });
+    pt::top_hl(ui.painter(), r, 9, col.dark, (0.62 + 0.13 * hv - 0.47 * bprs).max(0.0));
     resp
 }
 
@@ -3373,17 +3378,19 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     // v0.2.5xx：悬停时加一层强调色柔光 + 落影，小按钮也有抬起反馈。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
     // v0.2.515：按下时收起柔光并压低顶缘受光，按压下沉反馈与主按钮族统一。
+    // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
-    if hv > 0.01 && !pressed {
+    let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
+    if hv > 0.01 && bprs < 0.996 {
         let g = egui::Shadow {
             offset: [0, 1],
-            blur: 7,
+            blur: (7.0 - 2.0 * bprs).max(0.0).round() as u8,
             spread: 0,
-            color: pt::a(a, (if col.dark { 0.22 } else { 0.14 }) * hv),
+            color: pt::a(a, (if col.dark { 0.22 } else { 0.14 }) * hv * (1.0 - 0.9 * bprs)),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, if pressed { 0.25 } else { 0.65 + 0.20 * hv });
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, (0.65 + 0.20 * hv - 0.60 * bprs).max(0.0));
     resp
 }
 
@@ -3440,17 +3447,19 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
         );
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
         // v0.2.514：按下时收起强调色柔光并压低顶缘高光，与 btn_primary 的按压反馈一致（btn_shell 已负责 active 底色加深）。
+        // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光与顶缘高光连续收敛，不再瞬跳。
         let pressed = resp.is_pointer_button_down_on();
-        if hv > 0.01 && !pressed {
+        let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
+        if hv > 0.01 && bprs < 0.996 {
             let g = egui::Shadow {
                 offset: [0, 1],
-                blur: (8.0 + 2.0 * hv).round() as u8,
+                blur: (8.0 + 2.0 * hv - 3.0 * bprs).max(0.0).round() as u8,
                 spread: 0,
-                color: pt::a(col.accent, (if col.dark { 0.34 } else { 0.24 }) * hv),
+                color: pt::a(col.accent, (if col.dark { 0.34 } else { 0.24 }) * hv * (1.0 - 0.85 * bprs)),
             };
             ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
         }
-        pt::top_hl(ui.painter(), resp.rect, 8, false, if pressed { 0.25 } else { 0.45 + 0.20 * hv });
+        pt::top_hl(ui.painter(), resp.rect, 8, false, (0.45 + 0.20 * hv - 0.40 * bprs).max(0.0));
         return resp.on_hover_text(tip).clicked();
     }
     // v0.2.511：禁用态保留玻璃底 —— 虚线感细描边 + 顶缘受光，不再是无描边平灰块。
@@ -3496,17 +3505,19 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     // v0.2.5xx：悬停柔光 + 微落影，与 btn_soft / btn_small 同一套光影反馈。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
     // v0.2.515：按下时收起柔光并压低顶缘受光，与 btn_soft / btn_small 按压节奏统一。
+    // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
-    if hv > 0.01 && !pressed {
+    let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
+    if hv > 0.01 && bprs < 0.996 {
         let g = egui::Shadow {
             offset: [0, 1],
-            blur: 7,
+            blur: (7.0 - 2.0 * bprs).max(0.0).round() as u8,
             spread: 0,
-            color: pt::a(col.accent, (if col.dark { 0.18 } else { 0.11 }) * hv),
+            color: pt::a(col.accent, (if col.dark { 0.18 } else { 0.11 }) * hv * (1.0 - 0.9 * bprs)),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, if pressed { 0.25 } else { 0.65 + 0.20 * hv });
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, (0.65 + 0.20 * hv - 0.60 * bprs).max(0.0));
     resp
 }
 
@@ -3533,17 +3544,19 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     // v0.2.5xx：危险按钮悬停时叠一层红色柔光，警示层级更明确。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
     // v0.2.515：按下时收起红色柔光并压低顶缘受光，危险操作也有明确按压反馈。
+    // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），红色柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
-    if hv > 0.01 && !pressed {
+    let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
+    if hv > 0.01 && bprs < 0.996 {
         let g = egui::Shadow {
             offset: [0, 1],
-            blur: 7,
+            blur: (7.0 - 2.0 * bprs).max(0.0).round() as u8,
             spread: 0,
-            color: pt::a(bad, (if col.dark { 0.20 } else { 0.13 }) * hv),
+            color: pt::a(bad, (if col.dark { 0.20 } else { 0.13 }) * hv * (1.0 - 0.9 * bprs)),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
-    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, if pressed { 0.24 } else { 0.60 + 0.20 * hv });
+    pt::top_hl(ui.painter(), resp.rect, 8, col.dark, (0.60 + 0.20 * hv - 0.56 * bprs).max(0.0));
     resp
 }
 
@@ -3628,29 +3641,34 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     // v0.2.5xx：选中态保留强调色落影；未选中悬停时也叠一层极淡落影与顶部高光，筛选胶囊不再显得扁平。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("chv"), resp.hovered(), 0.12);
     // v0.2.515：按住筛选胶囊时收起落影并压低顶缘高光（btn_shell 的 active 底色加深已负责压沉），与按钮族按压语言一致。
+    // v0.2.517：按压反馈改 80ms 短缓动（沿用响应 Id 子盐 chprs，与分页键 pprs / 开关 tgprs 同节奏），
+    // 柔光落影随 chprs 连续收敛、顶缘高光连续压低，松手平滑回弹；仅过渡期重绘，不新增 Id。
     let pressed = resp.is_pointer_button_down_on();
+    let chprs = ui.ctx().animate_bool_with_time(resp.id.with("chprs"), pressed, 0.08);
+    let pk = (1.0 - 0.9 * chprs).max(0.0);
     if selected {
-        if !pressed {
+        if chprs < 0.996 {
             let g = egui::Shadow {
                 offset: [0, 1],
-                blur: 8,
+                blur: (8.0 - 2.0 * chprs).max(0.0).round() as u8,
                 spread: 0,
-                color: pt::a(col.accent, (if col.dark { 0.28 } else { 0.18 }) + 0.10 * hv),
+                color: pt::a(col.accent, ((if col.dark { 0.28 } else { 0.18 }) + 0.10 * hv) * pk),
             };
             ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
         }
-        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, if pressed { 0.55 } else { 0.85 + 0.15 * hv });
-    } else if hv > 0.01 {
-        if !pressed {
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, (0.85 + 0.15 * hv - 0.45 * chprs).max(0.0));
+    } else if hv > 0.01 || chprs > 0.01 {
+        if chprs < 0.996 {
             let g = egui::Shadow {
                 offset: [0, 1],
-                blur: 6,
+                blur: (6.0 - 2.0 * chprs).max(0.0).round() as u8,
                 spread: 0,
-                color: pt::a(col.accent, (if col.dark { 0.16 } else { 0.10 }) * hv),
+                color: pt::a(col.accent, (if col.dark { 0.16 } else { 0.10 }) * hv * pk),
             };
             ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 14)));
         }
-        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, if pressed { 0.38 } else { 0.45 + 0.35 * hv });
+        // 未选中态悬停 0.45→0.80，按住时再连续压低一档（旧版在 0.38 与 0.80 间瞬跳）。
+        pt::top_hl(ui.painter(), resp.rect, 14, col.dark, ((0.45 + 0.35 * hv) * (1.0 - 0.35 * chprs)).max(0.0));
     }
     resp.on_hover_text(if selected {
         format!("当前已选中：{}", text)
@@ -4325,10 +4343,13 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     }
     pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
+    // v0.2.517：修复 pt::mix 丢 alpha —— 旧版 `pt::mix(rest_bd, pt::a(accent, 0.42), hh)` 输出不透明色，
+    // 浅色主题悬停时描边由 0.90 半透明直接跳成实色、深色主题也丢掉 0.42 混比；改为先在不透明 border 上混 accent 再赋 alpha，随 hh 连续过渡。
+    let bd_a = if dark { 0.86 } else { 0.90 };
     let bd = if focused {
         pt::a(col.accent, 0.78)
     } else if hh > 0.004 {
-        pt::mix(rest_bd, pt::a(col.accent, 0.42), hh)
+        pt::a(pt::mix(col.border, col.accent, 0.42 * hh), bd_a + 0.10 * hh)
     } else {
         rest_bd
     };
@@ -4447,10 +4468,12 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     }
     pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
+    // v0.2.517：同搜索框修复 pt::mix 丢 alpha —— 悬停描边先在不透明 border 上混 accent 再按 hh 赋 alpha，浅色不再从半透明瞬跳实色。
+    let bd_a = if dark { 0.86 } else { 0.90 };
     let bd = if focused {
         pt::a(col.accent, 0.78)
     } else if hh > 0.004 {
-        pt::mix(rest_bd, pt::a(col.accent, 0.42), hh)
+        pt::a(pt::mix(col.border, col.accent, 0.42 * hh), bd_a + 0.10 * hh)
     } else {
         rest_bd
     };
@@ -4561,8 +4584,10 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         let hov = ui.rect_contains_pointer(fr) || resp.is_pointer_button_down_on();
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("tahov"), hov, 0.12);
         if hv > 0.004 {
-            let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
-            ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::mix(rest_bd, pt::a(col.accent, 0.42), hv)), StrokeKind::Inside);
+            // v0.2.517：同搜索框 / 单行输入框，悬停描边先混色再赋 alpha，修正 pt::mix 丢透明度（浅色悬停不再瞬跳实色）。
+            let bd_a = if dark { 0.86 } else { 0.90 };
+            let bd_c = pt::a(pt::mix(col.border, col.accent, 0.42 * hv), bd_a + 0.10 * hv);
+            ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, bd_c), StrokeKind::Inside);
             if fr.width() > 36.0 {
                 let x0 = fr.min.x + 10.0;
                 let x1 = fr.max.x - 10.0;

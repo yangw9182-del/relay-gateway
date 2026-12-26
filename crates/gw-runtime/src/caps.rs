@@ -290,13 +290,23 @@ fn load_caps(path: &Path) -> Option<Caps> {
             },
         );
     }
+    // v0.2.517：非有限延迟（NaN / ±Inf）按最差 99.0 处理，排序改用 `total_cmp`
+    // 并补 gid 升序次级键，避免 HashMap 迭代顺序让并列条目在两次读取间漂移。
     let mut ok_list: Vec<(String, f64)> = out
         .groups
         .iter()
         .filter(|(_, e)| e.kind.is_ok())
-        .map(|(k, e)| (k.clone(), if e.lat > 0.0 { e.lat } else { 99.0 }))
+        .map(|(k, e)| {
+            // 非有限值 / 非正值统一落到 99.0（旧口径）；有限正值保留原值。
+            let lat = if e.lat.is_finite() && e.lat > 0.0 {
+                e.lat
+            } else {
+                99.0
+            };
+            (k.clone(), lat)
+        })
         .collect();
-    ok_list.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    ok_list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     out.ok_sorted = ok_list.into_iter().map(|(k, _)| k).collect();
     Some(out)
 }
@@ -321,6 +331,26 @@ mod tests {
         assert_eq!(c.total(), 3);
         assert_eq!(c.ok_sorted, vec!["b".to_string(), "a".to_string()]);
         assert!(!c.all_down());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ties_break_by_gid_and_invalid_lat_sorts_last() {
+        // v0.2.517：同延迟按 gid 升序固定次序；缺失/非法延迟按 99.0 排最后。
+        let dir = std::env::temp_dir().join(format!("caps_test_tie_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tiemodel.json");
+        std::fs::write(
+            &p,
+            r#"{"model":"tie-model","model_key":"tiemodel","groups":{"z":{"ok":true,"lat":5.0},"a":{"ok":true,"lat":5.0},"m":{"ok":true,"lat":0},"b":{"ok":true,"lat":-1.0}}}"#,
+        )
+        .unwrap();
+        let db = CapsDb::new(&dir);
+        let c = db.for_model("tie-model").expect("should load");
+        assert_eq!(
+            c.ok_sorted,
+            vec!["a".to_string(), "z".to_string(), "b".to_string(), "m".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

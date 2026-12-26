@@ -253,7 +253,14 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         String::new()
                     };
                     if !tot_txt.is_empty() {
-                        p.text(Pos2::new(hdr_rx, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::mix(lg_hd, col.ink, 0.22));
+                        // v0.2.517：修复 pt::mix 丢 alpha —— 浅色主题 lg_hd 带 0.94 透明度，旧版直接 pt::mix(lg_hd, col.ink, 0.22) 会输出不透明纯色；
+                        // 改为先在不透明 muted 上混 ink 再按主题赋 alpha，深浅主题口径一致。
+                        let tot_c = if dark {
+                            pt::mix(pt::mix(col.muted, col.ink, 0.30), col.ink, 0.22)
+                        } else {
+                            pt::a(pt::mix(col.muted, col.ink, 0.22), 0.94)
+                        };
+                        p.text(Pos2::new(hdr_rx, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), tot_c);
                     }
                     // v0.2.511：「其余」列以竖发丝线与占比列分隔，列名随表头墨色口径；无剩余时隐藏。
                     if all_w > 0.0 {

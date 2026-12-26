@@ -66634,6 +66634,43 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图 `screen166.png`（1891×1010，已收回托盘）：运行概览页（雅白云母，v0.2.516）：顶栏 Logo、接口胶囊 127.0.0.1:8790、搜索框、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏徽章「接入站点 1.1 万 / 账号运维 1.3 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 2,061 / 代理出口池 3,888」；底部遥测卡「Rust 引擎在线 v0.2.516 / 监听地址 127.0.0.1:8790 / 连续运行 5 分 46 秒」；控制总览主视觉卡（服务运行中 / 号池：全部 / 接入地址 / 入口密钥 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常；核心指标五瓦片（1.1 万 /2.0 万、1.3 万、3,230、3,888、2,061 /2.8 万）正常；请求吞吐趋势卡（折线视图）顶部读数条「成功率 69.2% · 失败率 30.8% · 峰值 3 (18:01) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · 成功桶 5 · 失败桶 3 · 最…」——核心读数与成功桶 / 失败桶全部可见，省略号收敛在卡片右缘；Y 轴 0–3 nice 刻度 + 虚线网格，时间轴 17:35–18:03，绿 / 玫瑰双折线 + 渐变面积 + 「峰值 3」标注避让正常 + 发光端点，脚注「成功率 69.2% · 失败率 30.8% · 共 13 次 · 活跃均值 3/桶 / 最新点 18:04」；健康度与出口分布卡：环形图中心「69.2%」+「成功率」完整，外圈 12 刻度，图例三层发光圆点（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 国内 973 站」，右上 pct_pill「成功 69.2%」；活跃代理地区 Top 5 五行完整可见：GB 1,405 / US 482 / 未知 429 / ID 246 / NL 122；整体无回归。
 - 本版内容（§4.619.2）：A 图表（`ui/ovcharts.rs` 143929 B + `ui/ovmods.rs` 139614 B）：修复 `hbar` 悬停浮层一处 U+FFFD 乱码，改为「占比」（`format!('{shown}  ·  占比 {}', fmt_pct_auto(sh))`）；`hbar` 标签宽度预算从实际绘制起点 `br.min.x+15` 到右缘 -4 最小 8；`vbar` 新增 `peak_pill_geom`，所有柱子的「峰值」胶囊都参与避让（此前普通柱会先画再被峰值标注回填）；`vbar` 渐变网格顶从 `br.min.y + top_clip` 起绘，圆角柱顶不再出现色耳；`vbar` 极矮悬停高度上限改 `min(rect.height).max(10.0)`；极窄（<68px）悬停隐藏色点并收紧标签预算；`line_chart2_ts_summary` 悬停框夹在 rect 内并逐级降级（<30px 仅 ok 读数、<46px 去掉第三行对比、38–46 压缩第二行）；`empty_state_rich` 宽 <150px 时 44px 图标底板缩为 `min(rect.width-6)` 并等比缩圆角 / 图标 / 光晕，标题用 fit_text；移除 hover 命中处冗余 total>0 包裹；ovmods traffic 60 分钟柱状视图由抽稀改为分桶聚合——每根柱累加 `step` 个连续分钟桶的 ok/fail，60 桶 → 30 根覆盖全部 60 桶、总数不丢，时间戳取段内最新桶，step==1（≤48 桶）与旧实现逐位一致，合并时提示追加「N 分钟合并」。未新增 Id::new 与常驻重绘。B 子页面（`ui.rs` 612186 B + `ui/ovmods/extra.rs` 86479 B）：全部沿用既有响应 Id 子盐的 80ms 按压缓动——extra.rs 卡片模式分段控件未选中项按住改 `mprs` 缓动（替代瞬时 down）；卡片脚注 `link()` 按下补 `lkprs` 反馈（收起强调柔光 / 阴影 ×0.35、压低顶缘高光、文字向 ink 0.22，未悬停直接按下也有反馈）；调用历史「只看失败」开关按下补 `fprs`（选中玫瑰柔光 / 阴影 ×0.30、顶缘高光 ×(1−0.35·fprs)、选中底色 +0.06/+0.05 alpha、未选中向 ink 0.07/0.045，原 `fh` 120ms 悬停与 tooltip 不变）；ui.rs `toggle_r()` 按下变暗改 `tgprs` 80ms 缓动（轨道向 ink 平滑、旋钮阴影半径 7.8 连续到 `7.8+0.3·tprs`）；`dropdown()` 按住且未展开时的强调底色改由 80ms `ddprs` 驱动并按 `dhv` 淡出（`pt::mix(col.hover(), col.accent, (56/40)/255 * dprs)` 后再 `pt::mix(base_fill, base_t, dhv)`），保留 v0.2.514 不透明混色修复与展开态 `accent_soft(40/26)`。Id::new 保持 ui.rs 34 / extra.rs 15。C 后端（`gw-api/src/admin.rs` 309534 B、`lib.rs` 22731 B、`history.rs` 42153 B、`ledger.rs` 54479 B、`callhist.rs` 76648 B）：新增只读诊断端点 `/api/logs`（`lib.rs` L52 路由 → `admin::logs_tail`，约 L829-1028 + 常量 L831-842；不新增常驻 tracing 层 / 环形缓冲 / 后台线程，零空闲开销；按需倒序读 `config_dir/rust_gateway.log` 尾部，读取上限 1 MiB、扫描 ≤8000 行、单行截断 4096，固定 `LOG_FILE_NAME` 防路径穿越；复用 `list_limit_from`（默认 200、钳 [1,2000]）、`list_offset_from`、`page_has_more`；支持 `level` 子串与 `q` 忽略大小写过滤；加性字段 `ok/enabled/path/size_bytes/truncated/total/offset/limit/has_more/lines`；文件不存在返回 `enabled:false` 空页；需 root 鉴权；纯函数 `read_log_tail_lines` / `paged_log_lines` / `filter_log_lines` / `logs_tail`，3 个单测）；`/api/routing/explain` 的 limit 统一走 `routing_explain_limit`（`list_limit_from(q, 10, 50)`）并加性返回 `limit`（+1 单测）；`history::matrix` 跳过零计数 `(0,0)` 脏行（+1 单测）；ledger 概览 `ok_rate` 异常行钳制且 `has_more` 用 `u64::try_from`、callhist summary `fail_attempts` 钳到 `total − clamp(ok)` 与 `fail_pct` 一致（+2 单测）。C 备注：`/api/logs` 读取桌面端 `init_logging` 日志文件，CLI 仅 stderr 时按 `enabled:false` 降级；匿名访问 401；`/api/checkin/sites` 的 total 语义仍为完整配置站点数，翻页看 `has_more`；前端尚未消费 `has_more`。验证：`cargo check -p gw-desktop --offline` exit 0，gw-desktop 109 warnings（持平）/ gw-api 1；`cargo test -p gw-api -p gw-runtime --offline` exit 0，gw-api **174 passed**（基线 167，+7）/ gw-runtime **287 passed**（持平）；verify_0331 无 FAIL（CPU 可见 6.7 启动首采 / 最小化 0.3 / 恢复 1.6，HWND 86902448）；chk_391 health 0.2.516 ok_today 2060 / failing 778 / ran_today 4583 / degraded 0，日志 400 行 0 异常（failing 778 为签到上游波动，非本次改动引起）；安装 exe 25807872 B 17:47:16 sha256 前缀 DA0B0B0A7084986E。
 
+## 4.620 v0.2.517：图表第十四轮精修 ＋ 子页面交互反馈第十四轮 ＋ 后端加性健壮性补充
+
+### 4.620.1 背景
+
+- 第 21 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`）；
+  - 主会话：审查合并、编译检查、后端测试、发版回填。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.620.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` + `ui/ovmods.rs`）**：
+  - `ovcharts.rs`（约 L2-9 头注、L744-748、L1160-1202、L1631-1656、L2207-2214）：hbar 深色主题轨道刻度透明度上限按亮度档位放宽（端点 0.22→0.26、中间 0.14→0.17，浅色上限不变，修复 `dark_boost=1.30` 的极暗主题被 0.22 上限压回同一水平）；vbar 预扫描 `peak_pill_geom` 改为与正式绘制分支完全一致的纵向避让循环（上移最多 4 个位置并夹在 rect 顶边内），仅在 `slot >= 16.0` 时生效，`bar_rects` 预计算提前，避免峰值柱排在普通高柱之后时小读数碰撞误判；donut 在 `radius >= 22 && sw >= 5` 时于环内侧（0.91×(r−sw/2) 以外，避开中心读数 0.90 宽）新增 12 等分仪表细刻度（每 3 格稍长，深色随 `dark_boost` 提亮上限 0.34/0.17，浅色 0.20/0.09，小半径自动不画）；`line_chart2_ts_summary` 的 P95 参考标签横向限制在绘图区内（`p95_rx = max(plot.max.x-3, plot.min.x+2+p95_lw)`，宽不超过 `plot.width-4`）。
+  - `ovmods.rs`（约 L2-6 头注、L897-899、L1168-1178、L1290-1291、L1412-1416）：traffic·column 合并分桶（`seg.len() > 1 && c == 0`）无请求提示改为「这 N 分钟无请求」（`step == 1` 仍为「该分钟桶无请求」），与「N 分钟合并」提示一致；traffic·detail 表头列名、浮层首行时间与 traffic·line 底部脚注的深色主题颜色改用 `tip_sub_c`（浅色保持 `muted` 不变）。本轮未新增 `Id::new` 与 `request_repaint`。
+- **B 子页面（`crates/gw-desktop/src/ui.rs` + `ui/ovmods/extra.rs`）**：
+  - `ui.rs`（约 L3296-3315、L3339-3354、L3378-3394、L3445-3467、L3503-3525、L3542-3564、L3640-3685、L4346-4355、L4471-4479、L4586-4590）：按钮族（`btn_primary`、`btn_primary_enabled`、`btn_soft`、`btn_small`、`btn_small_enabled`、`btn_danger`）与筛选胶囊 `chip` 按下时收起落影、压低顶缘高光并改为 80ms 短缓动（沿用各自响应 Id 子盐 `bprs` / `chprs`，与既有 `tgprs`/`ddprs`/`mprs`/`lkprs`/`fprs` 同节奏，仅过渡期重绘）；`search_box`、`text_input`、`text_area` 修复 `pt::mix(rest_bd, pt::a(col.accent, 0.42), hh)` 丢失透明度的问题（先在不透明 `col.border` 混入 accent，再按 `hh`/`hv` 赋 alpha，浅色底 0.86→0.90、悬停 0→+0.10），三处输入框悬停描边深浅主题口径一致；`Id::new` 仍 34 处。
+  - `ui/ovmods/extra.rs`（约 L255-265）：`mode_chart` 图例表头「合计」修复 `pt::mix(lg_hd, col.ink, 0.22)` 丢透明度（浅色改为 `pt::a(pt::mix(col.muted, col.ink, 0.22), 0.94)`，深色不变）；`Id::new` 仍 15 处，未新增常驻重绘。
+- **C 后端（`crates/gw-api/src/*`、`crates/gw-runtime/src/*`）**：
+  - `gw-api/src/admin.rs`（约 L844-865、L928-936、L959-986、L3557-3572、L5724-5728）：`list_limit_from` / `list_offset_from` 先 `trim()` 首尾空白再解析（`" 25 "` → 25；非法/负数/超 `usize` 仍回落默认，limit 钳 `[1,max]`、offset 钳 `LIST_MAX_OFFSET`），`max.max(1)` 防 `clamp(1,0)` panic；`filter_log_lines` 的 `level` 改不区分大小写子串匹配（`level=error` 命中 `ERROR`）且超长行先截到 `LOG_LINE_MAX_CHARS` + `…` 再参与匹配，空条件短路不再分配；`read_log_tail_lines` 补注释确认 `trim_end_matches('
+')` 处理 CRLF；`accounts_list` 的 `health` 加 `is_finite()` 清洗（NaN/Inf→0.0）；`ledger_toggle` 的 `usd_cny_rate` 过滤加 `is_finite()` 拒绝 NaN/±Inf；新增测试 `pagination_params_trim_whitespace_and_saturate`、`filter_log_lines_level_is_case_insensitive_and_bounded`、`read_log_tail_handles_non_utf8_and_crlf_only_lines`（约 L8210-8292）。
+  - `gw-api/src/ledger.rs`（约 L337-345、L573-580、L596-601、L978-1014）：`set_enabled` 汇率写入改 `r.is_finite() && *r > 0.0`；`month_spend_usd` 的 `SUM(cost_usd)` 经 `finite_or_zero`；`record` 落库前把非有限或负的 `cost_usd` 归零（含 NaN）；新增测试 `ledger_rejects_non_finite_fx_and_sanitizes_month_spend`。
+  - `gw-runtime/src/caps.rs`（约 L293-312、L337-355）：`load_caps` 的 `ok_sorted` 延迟清洗，非有限或非正 `lat` 统一归 99.0，排序改 `total_cmp` + gid 升序次级键消除 HashMap 迭代漂移；新增测试 `ties_break_by_gid_and_invalid_lat_sorts_last`。
+  - `gw-runtime/src/picker.rs`（约 L709-725）：候选排序 `score` 比较改为与 `explain` 同口径的非有限转 `NEG_INFINITY` + `total_cmp`，不再用 `unwrap_or(Equal)` 跳过后续 `gid/idx/name` tie-break。
+  - 说明：`/api/logs?level=error` 现同时命中 `ERROR`（大写调用不变）；`q`/`level` 关键字落在 4096 字符之后的超长行不再命中（内存/CPU 保护）；正常有限值路径逐位不变。
+- 未改动任何既有 `egui::Id`、tooltip 文案、视图逻辑、19 套主题；未在本地执行 release 构建。
+
+### 4.620.3 编译与测试
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（exit 0）；`gw-desktop` 109 条既有警告（持平、无新增未使用项），`gw-api` 1 条既有 `ScopedGate` 警告。
+- `cargo test -p gw-api -p gw-runtime --offline`：exit 0；`gw-api` **178 passed** / 0 failed（基线 174，新增 4 个），`gw-runtime` **288 passed** / 0 failed（基线 287，新增 1 个）；其余 0 test 目标通过。
+
+### 4.620.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.517：图表第二十一轮细节精修 ——
+//! - vbar：峰值胶囊预扫 peak_pill_geom 与正式绘制分支同口径（仅在 slot ≥ 16 时生效并执行同样的纵向避让循环），
+//!   相邻高柱柱顶小读数避让不再按旧位置误判 / 漏判；
+//! - hbar：深色主题轨道刻度上限按亮度分档放宽（端点 0.22→0.26、中间 0.14→0.17），极暗主题补偿不再被上限截平，浅色不变；
+//! - donut：半径 ≥ 22 且 sw ≥ 5 时在环内沿（中心读数区之外）新增 12 等分仪表细刻度，深色随 dark_boost 提亮、浅色更淡；
+//! - line_chart2_ts_summary：P95 标签横向夹在绘图区内（极窄绘图区不再越过 Y 轴刻度区）；
+//! - 配合 ovmods.rs：折线脚注 / 明细表头 / 明细浮层时间行深色改 tip_sub_c；合并桶全 0 时 hint 文案改「这 N 分钟无请求」。
 //! v0.2.516：图表第二十轮细节精修 ——
 //! - hbar / vbar：标签预算按实际起始 x 与右留 4px 收紧（不再越出浮层右缘）；vbar 极窄浮层（宽 < 68px）隐藏小色点让位给标签；
 //!   vbar 极矮 rect 的浮层高度上限收紧到 (rect.height - 2).min(rect.height)（≥ 10px），贴顶后不再越出底边 1–2px；
@@ -735,7 +742,9 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         for k in 0..=n_ticks {
             let gx = track_x0 + track_w * k as f32 / n_ticks as f32;
             let a_base = if k == 0 || k == n_ticks { if dark { 0.10 } else { 0.08 } } else { if dark { 0.055 } else { 0.045 } };
-            let a = (a_base * tick_boost).min(if k == 0 || k == n_ticks { 0.22 } else { 0.14 });
+            // v0.2.517：极暗深色主题（boost ≥ 1.2）刻度上限略放宽（端点 0.22→0.26、中间 0.14→0.17），
+            // 此前 0.10*1.30=0.13 被 0.22 封顶后与 boost=1.0 的较亮深色完全相同，亮度分档在这里失效；浅色上限保持不变。
+            let a = (a_base * tick_boost).min(if k == 0 || k == n_ticks { if dark { 0.26 } else { 0.22 } } else { if dark { 0.17 } else { 0.14 } });
             let gc = pt::a(col.ink, a);
             if k == 0 || k == n_ticks {
                 p.vline(gx, egui::Rangef::new(rect.min.y + 2.0, rect.max.y - 2.0), Stroke::new(1.0, gc));
@@ -1150,20 +1159,6 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     }
     let mut hover_bar_rect: Option<Rect> = None;
     let mut peak_lab: Option<Rect> = None;
-    // v0.2.516：峰值柱顶常驻胶囊的预期矩形需在绘制前确定（略偏左 / 偏右的相邻高柱在峰值柱之后绘制时也要避让），
-    // 故预扫一遍记下峰值胶囊的预期几何；正式绘制分支回填含纵向避让的实际矩形 peak_lab。
-    let peak_pill_geom: Option<Rect> = peak_idx
-        .filter(|&pi| !rows[pi].text.is_empty() && vals[pi] > 0.0 && hovered != Some(pi))
-        .map(|pi| {
-            let pf = pt::bold_font(9.2);
-            let pw = pt::tw(p, &rows[pi].text, &pf);
-            let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
-            let cx = plot.min.x + slot * (pi as f32 + 0.5);
-            let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
-            let h = (plot_h * (vals[pi] / axis_max).clamp(0.0, 1.0) as f32).max(2.0);
-            let ly = (base_y - h - 10.0).max(rect.min.y + 13.0 * 0.5 + 1.0);
-            Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, 13.0))
-        });
     // v0.2.509：预先算出全部柱体矩形，供峰值读数胶囊做纵向避让（两侧邻柱都已入列，不压邻柱柱顶）。
     let bar_rects: Vec<(usize, Rect)> = vals
         .iter()
@@ -1178,6 +1173,33 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             Some((i, Rect::from_min_max(Pos2::new(cx - bw / 2.0, base_y - h), Pos2::new(cx + bw / 2.0, base_y))))
         })
         .collect();
+    // v0.2.516：峰值柱顶常驻胶囊的预期矩形需在绘制前确定（略偏左 / 偏右的相邻高柱在峰值柱之后绘制时也要避让），
+    // 故预扫一遍记下峰值胶囊的预期几何；正式绘制分支回填含纵向避让的实际矩形 peak_lab。
+    // v0.2.517：预扫同样执行与正式绘制分支一致的纵向避让循环（上移最多 4 档、夹在 rect 顶边内），
+    // 峰值柱排在普通高柱之后绘制时，预期矩形与实际胶囊位置一致，柱顶小读数不再按旧位置误判 / 漏判碰撞。
+    let peak_pill_geom: Option<Rect> = peak_idx
+        .filter(|&pi| !rows[pi].text.is_empty() && vals[pi] > 0.0 && hovered != Some(pi) && slot >= 16.0)
+        .map(|pi| {
+            let pf = pt::bold_font(9.2);
+            let pw = pt::tw(p, &rows[pi].text, &pf);
+            let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
+            let pill_h = 13.0;
+            let cx = plot.min.x + slot * (pi as f32 + 0.5);
+            let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
+            let h = (plot_h * (vals[pi] / axis_max).clamp(0.0, 1.0) as f32).max(2.0);
+            let mut ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
+            for _ in 0..4 {
+                let cand = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
+                let hit = bar_rects.iter().any(|(bi, br)| {
+                    *bi != pi && br.min.y < cand.max.y - 0.5 && br.max.y > cand.min.y + 0.5 && br.max.x > cand.min.x + 1.0 && br.min.x < cand.max.x - 1.0
+                });
+                if !hit || ly - (pill_h + 3.0) < rect.min.y + pill_h * 0.5 + 1.0 {
+                    break;
+                }
+                ly -= pill_h + 3.0;
+            }
+            Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h))
+        });
     for (i, r) in rows.iter().enumerate() {
         let cx = plot.min.x + slot * (i as f32 + 0.5);
         let v = vals[i];
@@ -1606,6 +1628,33 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     }
     // 中心微弱径向底光（用低透明圆近似，避免大额外径）
     p.circle_filled(center, (radius - sw * 0.5).max(0.0) * 0.86, pt::a(col.ink, if dark { 0.035 } else { 0.025 }));
+    // v0.2.517：内沿细刻度环（环内侧 1.5px 处 12 等分，每 3 格稍长，如仪表盘刻度）—— 仅在半径 ≥ 22px 且非极窄宿主时绘制，
+    // 深色按 dark_boost 提亮、浅色更淡；极暗底上环形图内沿层次更明确，同时不触碰中心读数区域
+    // （中心读数最宽到 0.90×(r-sw/2)，刻度起点收到 0.91×(r-sw/2) 以外；半径 < ~38px 时 r_in 不够长自动不画）。
+    if radius >= 22.0 && sw >= 5.0 {
+        let r_in = (radius - sw * 0.5 - 1.6).max(4.0);
+        let inner_cap = (radius - sw * 0.5) * 0.91;
+        if r_in > inner_cap + 2.0 {
+            let boost_t = dark_boost(col);
+            let (a_long, a_short) = if dark {
+                ((0.26 * boost_t).min(0.34), (0.12 * boost_t).min(0.17))
+            } else {
+                (0.20, 0.09)
+            };
+            for k in 0..12 {
+                let a = (k as f32 * 30.0 - 90.0).to_radians();
+                let long = k % 3 == 0;
+                let r1 = r_in;
+                let r0 = (r_in - if long { 2.6 } else { 1.4 }).max(inner_cap + 0.5);
+                if r1 - r0 < 0.4 {
+                    continue;
+                }
+                let p0 = Pos2::new(center.x + r0 * a.cos(), center.y + r0 * a.sin());
+                let p1 = Pos2::new(center.x + r1 * a.cos(), center.y + r1 * a.sin());
+                p.line_segment([p0, p1], Stroke::new(1.0, pt::a(col.ink, if long { a_long } else { a_short })));
+            }
+        }
+    }
     // v0.2.504：悬停段 120ms 缓动权重（每段独立；首次悬停即从 0 平滑升到 1，静止后不再重绘）。
     // v0.2.505：去掉上一轮遗留的重复循环（同一 Id 被 animate_bool_with_time 调用两次），仅保留单次。
     let mut seg_hw: Vec<f32> = Vec::with_capacity(segs.len());
@@ -2156,8 +2205,12 @@ fn line_chart2_impl(
                 // P95 紧贴 Y 轴上限（与顶部刻度重合）时不打标签，避免标签压住 Y 轴刻度。
                 if show_tag && s.p95 < axis_max * 0.999 {
                     // v0.2.508：下置时若贴近绘图区底边（矮折线图）则夹回线身上方内侧，避免标签越出绘图区压在 X 轴刻度上。
-                let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
-                    p95_tag = Some(ref_tag(p, col, plot.max.x - 3.0, ty, &format!("P95 {}", crate::paint::fmt_compact(s.p95)), pcol, true));
+                    // v0.2.517：横向同样夹在绘图区内 —— 极窄绘图区（130–170px）标签宽可能超过 plot 宽，左缘会越过 Y 轴刻度区。
+                    let p95_raw = format!("P95 {}", crate::paint::fmt_compact(s.p95));
+                    let p95_lw = (pt::tw(p, &p95_raw, &pt::bold_font(9.0)) + 9.0).min((plot.width() - 4.0).max(24.0));
+                    let p95_rx = (plot.max.x - 3.0).max(plot.min.x + 2.0 + p95_lw);
+                    let ty = if py - 11.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
+                    p95_tag = Some(ref_tag(p, col, p95_rx, ty, &p95_raw, pcol, true));
                 }
             }
         }

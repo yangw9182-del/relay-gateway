@@ -842,17 +842,23 @@ const LOG_LINE_MAX_CHARS: usize = 4096;
 const LOG_FILE_NAME: &str = "rust_gateway.log";
 
 /// 统一解析列表端点的 `limit`：缺省/非法回落默认值，并钳到 `[1, max]`。
+///
+/// v0.2.517：解析前 trim 首尾空白（`" 10 "` 按 10 处理，旧版会回落默认值），
+/// `max` 兜底至少为 1，避免调用方误传 0 导致 `clamp` panic。
 fn list_limit_from(q: &HashMap<String, String>, default: usize, max: usize) -> usize {
+    let max = max.max(1);
     q.get("limit")
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(default)
         .clamp(1, max)
 }
 
 /// 统一解析列表端点的 `offset`：缺省/非法为 0，超过 `LIST_MAX_OFFSET` 钳到上限。
+///
+/// v0.2.517：同样 trim 后再解析，负数/超 usize 仍回落 0，超上限钳到 `LIST_MAX_OFFSET`。
 fn list_offset_from(q: &HashMap<String, String>) -> usize {
     q.get("offset")
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0)
         .min(LIST_MAX_OFFSET)
 }
@@ -919,6 +925,7 @@ fn read_log_tail_lines(
             parts.remove(0);
         }
     }
+    // 去掉 CRLF 行尾的 `\r`（v0.2.517 注释：`trim_end_matches('\r')` 同时兼容重复 CR）。
     let mut lines: Vec<String> = parts
         .iter()
         .map(|l| l.trim_end_matches('\r').to_string())
@@ -949,18 +956,28 @@ fn paged_log_lines(
 }
 
 /// v0.2.516：诊断日志行过滤（level 子串 + q 不区分大小写），空条件不过滤。
+///
+/// v0.2.517：`level` 也改为不区分大小写匹配（`level=error` 同样命中 `ERROR`；
+/// 大写 `ERROR` 的旧调用结果不变）；超长行先限长再参与匹配，避免对兆级单行
+/// 反复分配 lowercase 撑爆内存。
 fn filter_log_lines(lines: Vec<String>, level: &str, needle: &str) -> Vec<String> {
-    let level = level.trim();
+    let level_lower = level.trim().to_lowercase();
     let needle = needle.trim().to_lowercase();
     lines
         .into_iter()
-        .filter(|l| level.is_empty() || l.contains(level))
-        .filter(|l| needle.is_empty() || l.to_lowercase().contains(&needle))
         .map(|mut l| {
             if l.chars().count() > LOG_LINE_MAX_CHARS {
                 l = l.chars().take(LOG_LINE_MAX_CHARS).collect::<String>() + "…";
             }
             l
+        })
+        .filter(|l| {
+            if level_lower.is_empty() && needle.is_empty() {
+                return true;
+            }
+            let lower = l.to_lowercase();
+            (level_lower.is_empty() || lower.contains(&level_lower))
+                && (needle.is_empty() || lower.contains(&needle))
         })
         .collect()
 }
@@ -3539,7 +3556,18 @@ pub async fn accounts_list(
                 continue;
             }
             let inflight = st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
-            let health = st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6);
+            // v0.2.517：health 异常非有限值（NaN/Inf）归零，避免 json! 序列化成 null 污染面板。
+            let health = st
+                .as_ref()
+                .map(|s| {
+                    let h = s.health();
+                    if h.is_finite() {
+                        (h * 100.0).round() / 100.0
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.6);
             let last_ms = st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
             matched.push(AcctMatch {
                 g_idx,
@@ -5696,7 +5724,7 @@ pub async fn ledger_toggle(
         if !on {
             crate::app::trim_working_set();
         }
-    } else if let Some(rate) = body.usd_cny_rate.filter(|r| *r > 0.0) {
+    } else if let Some(rate) = body.usd_cny_rate.filter(|r| r.is_finite() && *r > 0.0) {
         // 只改汇率：保持开关状态不变
         let enabled = ctx.ledger.is_enabled();
         if let Err(e) = ctx.ledger.set_enabled(enabled, Some(rate)) {
@@ -8177,6 +8205,90 @@ mod tests {
         q.insert("offset".into(), "999999999999".into());
         assert_eq!(list_offset_from(&q), 1_000_000);
     }
+
+    // ---------- v0.2.517：分页参数 trim / 非有限清洗 / 日志边界 ----------
+
+    #[test]
+    fn pagination_params_trim_whitespace_and_saturate() {
+        use crate::admin::{list_limit_from, list_offset_from, LIST_MAX_OFFSET};
+        let mut q = std::collections::HashMap::new();
+        // v0.2.517：limit/offset 首尾空白 trim 后再解析（旧版 `" 25 "` 会回落默认值）。
+        q.insert("limit".into(), " 25 ".into());
+        q.insert("offset".into(), "\t7\n".into());
+        assert_eq!(list_limit_from(&q, 200, 2000), 25);
+        assert_eq!(list_offset_from(&q), 7);
+        // 负数 / 超大 / 空串：limit 回落默认并仍钳到 [1, max]，offset 回落 0。
+        for bad in ["-1", "999999999999999999999999", "", "  "] {
+            q.insert("limit".into(), bad.into());
+            assert_eq!(list_limit_from(&q, 120, 500), 120, "limit={bad}");
+            q.insert("offset".into(), bad.into());
+            assert_eq!(list_offset_from(&q), 0, "offset={bad}");
+        }
+        // max 误传 0 时兜底为 1，不 panic。
+        q.insert("limit".into(), "10".into());
+        assert_eq!(list_limit_from(&q, 200, 0), 1);
+        // offset 恒不超过 LIST_MAX_OFFSET。
+        q.insert("offset".into(), format!("{}", usize::MAX));
+        assert_eq!(list_offset_from(&q), LIST_MAX_OFFSET);
+    }
+
+    #[test]
+    fn filter_log_lines_level_is_case_insensitive_and_bounded() {
+        use super::{filter_log_lines, LOG_LINE_MAX_CHARS};
+        let lines = vec![
+            "2026-01-01 info ok".to_string(),
+            "2026-01-01 ERROR upstream timeout".to_string(),
+            "2026-01-01 warn slow".to_string(),
+        ];
+        // v0.2.517：level 改为不区分大小写，小写/混合大小写同样命中；
+        // 旧版传大写 "ERROR" 的结果逐条不变。
+        let err = filter_log_lines(lines.clone(), "error", "");
+        assert_eq!(err, vec!["2026-01-01 ERROR upstream timeout".to_string()]);
+        assert_eq!(filter_log_lines(lines.clone(), " ERROR ", ""), err);
+        let warn = filter_log_lines(lines.clone(), "WaRn", "");
+        assert_eq!(warn, vec!["2026-01-01 warn slow".to_string()]);
+        // 超长行先限长再匹配：关键字位于截断点之后时不命中，截断结果仍带省略号。
+        let long = "a".repeat(LOG_LINE_MAX_CHARS + 50) + "NEEDLE";
+        let none = filter_log_lines(vec![long.clone()], "", "needle");
+        assert!(none.is_empty(), "截断点之后的关键字不参与匹配");
+        let mut err_long = "ERROR ".to_string();
+        err_long.push_str(&"a".repeat(LOG_LINE_MAX_CHARS + 50));
+        let out = filter_log_lines(vec![err_long], "error", "");
+        assert_eq!(out.len(), 1, "截断后仍保留 ERROR 前缀，应命中");
+        assert_eq!(out[0].chars().count(), LOG_LINE_MAX_CHARS + 1);
+        assert!(out[0].ends_with('…'));
+    }
+
+    #[test]
+    fn read_log_tail_handles_non_utf8_and_crlf_only_lines() {
+        use super::read_log_tail_lines;
+        let path = std::env::temp_dir().join(format!(
+            "gw_logs_517_{}_{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // 非 UTF-8 字节（0xFF 0xFE）不得报错，替换为 U+FFFD 后正常返回。
+        std::fs::write(&path, b"ok-line\nbad-\xff\xfe-line\n").unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 1024, 10).unwrap();
+        assert!(!bt && !lt);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "ok-line");
+        assert!(lines[1].starts_with("bad-") && lines[1].ends_with("-line"));
+        // 纯 `\r\n` 换行 + 大 max_bytes：去 CR 后为 2 行，末尾不残留空行。
+        std::fs::write(&path, "l1\r\nl2\r\n").unwrap();
+        let (lines, bt, lt) = read_log_tail_lines(&path, 1024, 10).unwrap();
+        assert_eq!(lines, vec!["l1".to_string(), "l2".to_string()]);
+        assert!(!bt && !lt);
+        // max_lines=0：全部截断，返回空。
+        let (lines, _, lt) = read_log_tail_lines(&path, 1024, 0).unwrap();
+        assert!(lines.is_empty() && lt);
+        let _ = std::fs::remove_file(&path);
+    }
+
+
 
     #[test]
     fn filter_log_lines_level_needle_and_long_line_truncation() {

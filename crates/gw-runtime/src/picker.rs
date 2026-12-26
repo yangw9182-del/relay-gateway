@@ -706,11 +706,21 @@ pub fn pick(
             .cmp(&ca.caps_ok)
             .then(ca.rate_quiet.cmp(&cb.rate_quiet))
             .then(ca.last_pick.cmp(&cb.last_pick))
-            .then(
-                cb.score
-                    .partial_cmp(&ca.score)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            // v0.2.517：非有限分数按最低处理（与 `explain` 排序口径一致），
+            // 避免 NaN 让 `partial_cmp` 返回 None 退化成 Equal 而无法按后续 tie-break 定序。
+            .then_with(|| {
+                let sa = if ca.score.is_finite() {
+                    ca.score
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let sb = if cb.score.is_finite() {
+                    cb.score
+                } else {
+                    f64::NEG_INFINITY
+                };
+                sb.total_cmp(&sa)
+            })
             .then_with(|| ca.gid.cmp(&cb.gid))
             .then_with(|| ca.idx.cmp(&cb.idx))
             .then_with(|| ca.name.cmp(&cb.name))

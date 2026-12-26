@@ -336,7 +336,9 @@ impl LedgerStore {
         {
             let mut c = self.cfg.write();
             c.enabled = on;
-            if let Some(rate) = usd_cny.filter(|r| *r > 0.0) {
+            // v0.2.517：仅接受有限正数汇率（NaN / +Inf 旧版会通过 `> 0.0` 判定，
+            // 导致 cost_cny / usd_cny_rate 序列化成 null，污染整个账本响应）。
+            if let Some(rate) = usd_cny.filter(|r| r.is_finite() && *r > 0.0) {
                 c.usd_cny_rate = rate;
             }
             let p = self.cfg_dir.join("ledger_config.json");
@@ -570,11 +572,14 @@ impl LedgerStore {
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|dt| dt.and_utc().timestamp())
             .unwrap_or(0);
+        // v0.2.517：SUM(cost_usd) 若因外部写入含 Inf/NaN 可能得到非有限值，
+        // 返回前统一归零，避免预算告警/JSON 出现 null。
         conn.query_row(
             "SELECT COALESCE(SUM(cost_usd),0.0) FROM usage_ledger WHERE ts >= ?1",
             params![start],
             |r| r.get::<_, f64>(0),
         )
+        .map(finite_or_zero)
         .unwrap_or(0.0)
     }
 
@@ -589,6 +594,11 @@ impl LedgerStore {
                 entry.completion_tokens,
                 entry.cached_tokens,
             );
+        }
+        // v0.2.517：自定义价格/估算异常可能产生 NaN/Inf（旧版 `== 0.0` 判定漏掉 NaN），
+        // 落库前统一归零，保证 overview/by_model/recent 的 finite_or_zero 口径一致。
+        if !entry.cost_usd.is_finite() || entry.cost_usd < 0.0 {
+            entry.cost_usd = 0.0;
         }
         if entry.ts == 0 {
             entry.ts = Utc::now().timestamp() as u64;
@@ -961,6 +971,44 @@ mod tests {
         assert_eq!(p1["ok_count"], 2, "旧字段保留");
         assert_eq!(p1["success_pct"], 66.7, "按 provider 成功率百分比");
         assert_eq!(p1["fail"], 1);
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_rejects_non_finite_fx_and_sanitizes_month_spend() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_517_fx_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, None).unwrap();
+        // v0.2.517：NaN / +Inf / -Inf 汇率必须被拒绝，保持缺省 7.25。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -3.0] {
+            store.set_enabled(true, Some(bad)).unwrap();
+            assert!(
+                (store.config().usd_cny_rate - default_fx()).abs() < 1e-9,
+                "非有限/非正汇率 {bad} 不应写入配置"
+            );
+        }
+        // 合法有限正汇率仍正常生效。
+        store.set_enabled(true, Some(7.0)).unwrap();
+        assert!((store.config().usd_cny_rate - 7.0).abs() < 1e-9);
+        // 外部写入 Inf 成本时 month_spend_usd 归零，不返回非有限值。
+        let db_path = dir.join("usage_ledger.db");
+        {
+            let conn = init_db(&db_path).expect("init db");
+            let now_s = Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (?1,'p','a','m','chat',1,1,0,1,1,1,9e999,NULL)",
+                params![now_s],
+            )
+            .unwrap();
+        }
+        let spent = store.month_spend_usd();
+        assert!(spent.is_finite(), "month_spend_usd 必须有限，实际 {spent}");
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
