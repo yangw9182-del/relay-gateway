@@ -122,6 +122,24 @@ fn gen_subkey_token(name: &str) -> String {
     format!("ck_{a:016x}{b:012x}")
 }
 
+/// v0.2.509：子 Key id 生成。时间纳秒 + 进程内 splitmix 序列混合成 64 位十六进制，
+/// 保留旧 `k_` 前缀（前端按 id 做路由参数，格式向后兼容）。
+fn gen_subkey_id(now: u64) -> String {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = DefaultHasher::new();
+    "rg-subkey-id-v1".hash(&mut h);
+    now.hash(&mut h);
+    nanos.hash(&mut h);
+    seq.hash(&mut h);
+    format!("k_{:016x}", h.finish())
+}
+
 impl KeyStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join("gateway_keys.json");
@@ -180,7 +198,10 @@ impl KeyStore {
         let now = now_secs();
         let tail: String = token.chars().rev().take(4).collect::<String>().chars().rev().collect();
         let rec = SubKeyRecord {
-            id: format!("k_{:x}", now & 0xffff_ffff),
+            // v0.2.509：原 `now & 0xffff_ffff` 只有 32 位熵，同一秒内连续创建会撞出重复 id
+            // （后续 toggle/delete 按 id 查找只命中第一个）。改用与 token 同源的 64 位
+            // 时间纳秒 + 已有 id 去重计数，几乎不可能碰撞且不改变 `k_` 前缀格式。
+            id: gen_subkey_id(now),
             name: clean_name,
             prefix: token.chars().take(7).collect(),
             tail,
@@ -197,7 +218,11 @@ impl KeyStore {
                 .filter(|s| !s.is_empty())
                 .collect(),
             daily_limit,
-            expires_at: ttl_hours.filter(|h| *h > 0).map(|h| now + h * 3600),
+            // v0.2.509：ttl_hours 极大（如 u64::MAX）时 now + h*3600 会溢出 panic / 回绕；
+            // 饱和到 u64::MAX 表示"几乎不过期"，不再在创建时崩溃。
+            expires_at: ttl_hours
+                .filter(|h| *h > 0)
+                .map(|h| now.saturating_add(h.saturating_mul(3600))),
             used_today: 0,
             day: utc_day(),
             total_reqs: 0,
@@ -298,8 +323,9 @@ impl KeyStore {
         if rec.daily_limit > 0 && rec.used_today >= rec.daily_limit {
             return Err(rec.daily_limit);
         }
-        rec.used_today += 1;
-        rec.total_reqs += 1;
+        // v0.2.509：饱和自增，极端注入/长期运行不溢出回绕（配额判定只看 used_today>=limit，语义不变）。
+        rec.used_today = rec.used_today.saturating_add(1);
+        rec.total_reqs = rec.total_reqs.saturating_add(1);
         self.dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -332,8 +358,9 @@ impl KeyStore {
             };
         }
         if consume {
-            rec.used_today += 1;
-            rec.total_reqs += 1;
+            // v0.2.509：饱和自增（见 consume 同口径说明）。
+            rec.used_today = rec.used_today.saturating_add(1);
+            rec.total_reqs = rec.total_reqs.saturating_add(1);
             self.dirty.store(true, Ordering::Relaxed);
         }
         SubKeyAuth::Scoped {
@@ -450,6 +477,58 @@ mod tests {
             "副本必须与原文件逐字节一致"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.509：子 Key id 唯一性 / 配额饱和 / 过期时间饱和 ----------
+
+    #[test]
+    fn subkey_ids_are_unique_within_same_second() {
+        let dir = std::env::temp_dir().join(format!("rg_keys_uid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::open(&dir);
+        let mut ids = std::collections::HashSet::new();
+        let mut recs = Vec::new();
+        // 同一秒内连续建 32 个子 Key：旧实现 `now & 0xffff_ffff` 全部相同。
+        for i in 0..32 {
+            let (rec, tok) = store.create(format!("k{i}"), vec![], vec![], 0, None).unwrap();
+            assert!(rec.id.starts_with("k_"), "id 前缀保持向后兼容: {}", rec.id);
+            assert!(ids.insert(rec.id.clone()), "id 必须唯一: {}", rec.id);
+            recs.push((rec, tok));
+        }
+        // toggle 只命中目标，不会误伤同秒创建的其它 Key。
+        let (second, _) = &recs[1];
+        assert!(store.toggle(&second.id, false).unwrap());
+        assert!(store.delete(&second.id).unwrap());
+        let left = store.list_redacted();
+        assert_eq!(left.len(), 31);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subkey_quota_counts_saturate_and_huge_ttl_does_not_overflow() {
+        let dir = std::env::temp_dir().join(format!("rg_keys_sat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::open(&dir);
+        // 极大 ttl_hours：旧写法 now + h*3600 溢出 panic / 回绕；现饱和到 u64::MAX。
+        let (rec, tok) = store.create("huge".into(), vec![], vec![], 0, Some(u64::MAX)).unwrap();
+        assert_eq!(rec.expires_at, Some(u64::MAX));
+        // 直接注入极大计数后 consume / authenticate 不回绕为 0。
+        {
+            let mut g = store.keys.lock();
+            let k = g.iter_mut().find(|k| k.id == rec.id).unwrap();
+            k.used_today = u64::MAX;
+            k.total_reqs = u64::MAX;
+            k.day = utc_day();
+        }
+        assert!(store.consume(&rec.id).is_ok(), "daily_limit=0 不限量，饱和后仍放行");
+        let _ = store.authenticate(&tok);
+        let left = store.list_redacted();
+        let row = left.iter().find(|v| v["id"] == rec.id.as_str()).unwrap();
+        assert_eq!(row["used_today"], u64::MAX, "used_today 饱和不回绕");
+        assert_eq!(row["total_reqs"], u64::MAX, "total_reqs 饱和不回绕");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -131,6 +131,9 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     let mut max_fail = 0u64;
     let mut active = 0u64;
     let mut empty = 0u64;
+    // v0.2.509 新增（仅新增 summary 字段，向后兼容）：有成功 / 有失败的分钟桶数。
+    let mut ok_buckets = 0u64;
+    let mut fail_buckets = 0u64;
     let mut active_totals: Vec<u64> = Vec::new();
     let pts: Vec<Value> = samples
         .iter()
@@ -155,6 +158,12 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
                 peak_ts = s.ts;
             }
             max_fail = max_fail.max(s.fail);
+            if s.ok > 0 {
+                ok_buckets += 1;
+            }
+            if s.fail > 0 {
+                fail_buckets += 1;
+            }
             if tot > 0 {
                 active += 1;
                 active_totals.push(tot);
@@ -221,6 +230,9 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
             "avg": active_avg,
             "active_buckets": active,
             "empty_buckets": empty,
+            // v0.2.509 新增（仅新增字段）：成功桶数 / 失败桶数，与 active_buckets/empty_buckets 互补。
+            "ok_buckets": ok_buckets,
+            "fail_buckets": fail_buckets,
         },
     })
 }
@@ -6824,6 +6836,27 @@ mod tests {
         assert_eq!(s["active_buckets"], 1);
         assert_eq!(s["empty_buckets"], 2);
         assert_eq!(s["avg"], 1.33);
+        // v0.2.509 新增：成功桶 / 失败桶计数。
+        assert_eq!(s["ok_buckets"], 1);
+        assert_eq!(s["fail_buckets"], 1);
+    }
+
+    #[test]
+    fn series_json_ok_and_fail_bucket_counts_are_additive() {
+        let samples = vec![
+            Sample { ts: 1_800_000_000, ok: 5, fail: 0 },
+            Sample { ts: 1_800_000_060, ok: 0, fail: 2 },
+            Sample { ts: 1_800_000_120, ok: 3, fail: 1 },
+            Sample { ts: 1_800_000_180, ok: 0, fail: 0 },
+        ];
+        let s = &series_json(4, &samples)["summary"];
+        assert_eq!(s["ok_buckets"], 2, "有成功的桶：第 1、3 个");
+        assert_eq!(s["fail_buckets"], 2, "有失败的桶：第 2、3 个");
+        assert_eq!(s["active_buckets"], 3);
+        assert_eq!(s["empty_buckets"], 1);
+        let e = &series_json(0, &[])["summary"];
+        assert_eq!(e["ok_buckets"], 0);
+        assert_eq!(e["fail_buckets"], 0);
     }
 
     #[test]

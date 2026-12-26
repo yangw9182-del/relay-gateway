@@ -160,8 +160,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
         p.hline(egui::Rangef::new(tx0 + 1.0, tx1), lr.max.y - 3.0, Stroke::new(1.0, pt::a(col.accent, 0.62 * hv)));
     }
     // 悬停时标题提亮并向强调色靠拢（按 hv 混色），字重保持稳定避免抖动。
-    let tx = if hv > 0.5 { col.ink } else { col.accent };
-    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, pt::mix(col.accent, tx, hv));
+    // v0.2.509：修正旧版在 hv=0.5 处目标色硬切（accent→ink）造成的亮度跳变，改为全程 `accent → ink` 连续混色。
+    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, pt::mix(col.accent, col.ink, hv));
     resp.clicked()
 }
 
@@ -215,12 +215,14 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     let htk = Rect::from_min_size(Pos2::new(lx + 8.0, hy - 3.5), Vec2::new(2.2, 7.5));
                     pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
                     p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.74 } else { 0.62 }));
-                    p.text(Pos2::new(lx + 14.0, hy), Align2::LEFT_CENTER, "占比", pt::bold_font(9.8), pt::a(col.muted, 0.94));
+                    // v0.2.509：深色主题图例表头「占比 / 合计」向 ink 混一档、底线略提亮，9pt 细字在极暗表面不发灰；浅色保持原口径。
+                    let lg_hd = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.94) };
+                    p.text(Pos2::new(lx + 14.0, hy), Align2::LEFT_CENTER, "占比", pt::bold_font(9.8), lg_hd);
                     let tot_txt = if total > 0.0 { format!("合计 {}", crate::paint::fmt_compact(total)) } else { String::new() };
                     if !tot_txt.is_empty() {
-                        p.text(Pos2::new(lr.max.x - 8.0, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::a(col.muted, 0.88));
+                        p.text(Pos2::new(lr.max.x - 8.0, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), pt::mix(lg_hd, col.ink, 0.22));
                     }
-                    p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + hdr_h, Stroke::new(1.0, pt::a(col.border, 0.70)));
+                    p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + hdr_h, Stroke::new(1.0, pt::a(col.border, if dark { 0.80 } else { 0.70 })));
                     let mut y = lr.min.y + hdr_h + 4.0 + row_h * 0.5;
                     for (i, r) in rows.iter().take(n).enumerate() {
                         if y + row_h * 0.5 > lr.max.y - 3.0 {
@@ -256,7 +258,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         let pw = if pct_txt.is_empty() { 0.0 } else { pt::tw(p, &pct_txt, &fv) + 8.0 };
                         let lab_max = (lr.max.x - 8.0 - pw - (lx + 27.0)).max(10.0);
                         let label = fit_text(p, &r.label, lab_max, &f);
-                        p.text(Pos2::new(lx + 27.0, y - 1.0), Align2::LEFT_CENTER, label, f.clone(), col.ink);
+                        // v0.2.509：图例行悬停时名称同步向该行语义色轻靠（0.20 比例随 lhv 缓动），与数值提亮 / 行底染同节奏。
+                        let lab_c = pt::mix(col.ink, r.color, 0.20 * lhv);
+                        p.text(Pos2::new(lx + 27.0, y - 1.0), Align2::LEFT_CENTER, label, f.clone(), lab_c);
                         if !pct_txt.is_empty() {
                             p.text(Pos2::new(lr.max.x - 8.0, y - 1.0), Align2::RIGHT_CENTER, &pct_txt, fv.clone(), pt::mix(pt::mix(col.ink, r.color, 0.35), r.color, 0.30 * lhv));
                         }
@@ -459,9 +463,11 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let fy = yy + 1.0;
                 p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), fy, Stroke::new(1.0, pt::a(col.border, if dark { 0.44 } else { 0.34 })));
                 let cnt_txt = format!("已显示 {} / {} 项", drawn_n, nrows);
-                p.text(Pos2::new(body.min.x + 12.0, fy + 8.0), Align2::LEFT_CENTER, cnt_txt, pt::ui_font(10.0), pt::a(col.muted, 0.90));
+                // v0.2.509：明细底部汇总条深色主题向 ink 混一档、右侧提示略提不透明度，暗底小字更清楚。
+                let ft_c = if dark { pt::mix(col.muted, col.ink, 0.26) } else { pt::a(col.muted, 0.90) };
+                p.text(Pos2::new(body.min.x + 12.0, fy + 8.0), Align2::LEFT_CENTER, cnt_txt, pt::ui_font(10.0), ft_c);
                 let rest_txt = format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n);
-                p.text(Pos2::new(body.max.x - 10.0, fy + 8.0), Align2::RIGHT_CENTER, rest_txt, pt::ui_font(10.0), pt::a(col.muted, 0.78));
+                p.text(Pos2::new(body.max.x - 10.0, fy + 8.0), Align2::RIGHT_CENTER, rest_txt, pt::ui_font(10.0), if dark { pt::mix(col.muted, col.ink, 0.16) } else { pt::a(col.muted, 0.84) });
             }
         }
         _ => {
@@ -769,7 +775,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             box_r,
             5,
             pt::mix(col.surface, col.ink, if dark { 0.05 } else { 0.03 }),
-            Stroke::new(1.0, if resp.hovered() { pt::a(col.accent, 0.60) } else { pt::a(col.muted, 0.80) }),
+            // v0.2.509：未选中态方框描边随 fh 120ms 缓动（旧版用 resp.hovered() 瞬切），与淡染底 / 文字亮度同一节奏。
+            Stroke::new(1.0, pt::mix(pt::a(col.muted, 0.80), pt::a(col.accent, 0.60), fh)),
         );
         p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
     }
@@ -1031,7 +1038,16 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 p.circle_filled(Pos2::new(hx, fr.center().y), 2.4, pt::a(Color32::WHITE, if dark { 0.43 } else { 0.59 }));
             }
         }
-        p.text(Pos2::new(r.max.x - 4.0, fy), Align2::RIGHT_CENTER, &rlab, rf, pt::a(col.muted, 0.96));
+        // v0.2.509：今日进度计数——全部签完转 ok 色强调，深色主题向 ink 混一档提升暗底可读性。
+        let full_done = frac >= 0.999 && failing <= 0.0;
+        let rcol = if full_done {
+            pt::mix(col.muted, col.ok(), if dark { 0.82 } else { 0.72 })
+        } else if dark {
+            pt::mix(col.muted, col.ink, 0.24)
+        } else {
+            pt::a(col.muted, 0.96)
+        };
+        p.text(Pos2::new(r.max.x - 4.0, fy), Align2::RIGHT_CENTER, &rlab, rf, rcol);
     }
 }
 

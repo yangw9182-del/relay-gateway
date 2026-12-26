@@ -143,10 +143,9 @@ impl PickCtx {
     }
 
     fn note_fail(&mut self, gid: &str, idx: usize) {
-        *self
-            .acc_fails
-            .entry((gid.to_string(), idx))
-            .or_insert(0) += 1;
+        // v0.2.509：饱和自增，极端重复调用不回绕。
+        let e = self.acc_fails.entry((gid.to_string(), idx)).or_insert(0);
+        *e = e.saturating_add(1);
         self.tried.insert((gid.to_string(), idx));
     }
 }
@@ -724,7 +723,8 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
     let st = state.acct(&c.gid, &c.name);
     // v0.2.505：饱和自增，长期运行/极端注入不回绕成 0（并发上限判断依赖 inflight）。
     saturating_inc(&st.inflight);
-    st.picks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // v0.2.509：picks 走饱和自增，u64::MAX 后不回绕成 0（与 state 其余计数口径一致）。
+    saturating_inc_u64(&st.picks);
     st.last_pick
         .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
     let gs = state.group(&c.gid);
@@ -771,6 +771,15 @@ pub fn release(state: &State, gid: &str, acct_name: &str) {
 }
 
 fn saturating_inc(c: &std::sync::atomic::AtomicU32) {
+    let _ = c.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |v| Some(v.saturating_add(1)),
+    );
+}
+
+/// v0.2.509：u64 原子计数饱和自增（`picks` 长期运行 / 极端注入不因回绕归零）。
+fn saturating_inc_u64(c: &std::sync::atomic::AtomicU64) {
     let _ = c.try_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
@@ -1585,5 +1594,36 @@ mod tests {
         );
         release(&state, &picked.gid, &picked.acct_name);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.509：picks / acc_fails 饱和 ----------
+
+    #[test]
+    fn take_saturates_picks_and_note_fail_saturates() {
+        let (dir, snap) = snapshot_for("picks-sat");
+        let state = State::new();
+        let a1 = state.acct("sensenova", "a1");
+        let a2 = state.acct("sensenova", "a2");
+        a1.picks.store(u64::MAX, Ordering::Relaxed);
+        a2.picks.store(u64::MAX - 1, Ordering::Relaxed);
+        let mut ctx = PickCtx::new("m1", "t509|picks-sat");
+        ctx.restrict_gid = Some("sensenova".to_string());
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        let st = state.acct(&picked.gid, &picked.acct_name);
+        assert_eq!(st.picks.load(Ordering::Relaxed), u64::MAX, "picks 饱和不回绕为 0");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // acc_fails 饱和：u32::MAX 后 note_fail 不回绕成 0。
+        let mut c = PickCtx::new("m1", "t509|note-fail-sat");
+        c.acc_fails.insert(("sensenova".to_string(), 0), u32::MAX);
+        c.note_fail("sensenova", 0);
+        assert_eq!(c.acc_fails.get(&("sensenova".to_string(), 0)).copied(), Some(u32::MAX));
+        assert!(c.tried.contains(&("sensenova".to_string(), 0)));
+        // 未满的新条目从 1 起算（普通路径不受影响）。
+        c.note_fail("sensenova", 1);
+        assert_eq!(c.acc_fails.get(&("sensenova".to_string(), 1)).copied(), Some(1));
+        assert!(c.tried.contains(&("sensenova".to_string(), 1)));
     }
 }

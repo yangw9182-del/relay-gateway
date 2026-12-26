@@ -108,7 +108,9 @@ impl AcctState {
     /// 是否在 429 静默期内（该期间只排到队尾，不排除）。
     pub fn in_rate_quiet(&self, now: u64) -> bool {
         let t = self.last_429.load(Ordering::Relaxed);
-        t > 0 && now.saturating_sub(t) < ttl::RATE_QUIET * 1000
+        // v0.2.509：未来时间戳（时钟回拨 / 极端注入）不得被 `saturating_sub` 恒为 0
+        // 而永久判成静默期（与 HealthWindow::totals_at / rate_hits_120s 同口径）。
+        t > 0 && t <= now && now.saturating_sub(t) < ttl::RATE_QUIET * 1000
     }
 
     pub fn is_hard_cooled(&self, now: u64) -> bool {
@@ -206,34 +208,34 @@ impl AcctState {
         match kind {
             gw_core::ErrKind::Auth => {
                 self.cool_until
-                    .fetch_max(now + ttl::AUTH_COOL * 1000, Ordering::Relaxed);
+                    .fetch_max(now.saturating_add(ttl::AUTH_COOL.saturating_mul(1000)), Ordering::Relaxed);
             }
             gw_core::ErrKind::Rate => {
                 self.last_429.store(now, Ordering::Relaxed);
                 self.rate_until
-                    .fetch_max(now + ttl::RATE_COOL * 1000, Ordering::Relaxed);
+                    .fetch_max(now.saturating_add(ttl::RATE_COOL.saturating_mul(1000)), Ordering::Relaxed);
             }
             gw_core::ErrKind::NoBalance => {
                 // 无余额是确定性失败：长冷却，避免每轮都去撞。
                 self.cool_until
-                    .fetch_max(now + ttl::QUARANTINE_HARD * 1000, Ordering::Relaxed);
+                    .fetch_max(now.saturating_add(ttl::QUARANTINE_HARD.saturating_mul(1000)), Ordering::Relaxed);
                 return true;
             }
             gw_core::ErrKind::Net => {
                 self.cool_until
-                    .fetch_max(now + ttl::RATE_COOL * 1000, Ordering::Relaxed);
+                    .fetch_max(now.saturating_add(ttl::RATE_COOL.saturating_mul(1000)), Ordering::Relaxed);
             }
             gw_core::ErrKind::Upstream => {
                 if cf >= 3 {
                     self.cool_until
-                        .fetch_max(now + ttl::RATE_COOL * 2000, Ordering::Relaxed);
+                        .fetch_max(now.saturating_add(ttl::RATE_COOL.saturating_mul(2000)), Ordering::Relaxed);
                 }
             }
             gw_core::ErrKind::FakeSuccess => {
                 // 假成功（200 + 登录页/错误壳）：站点坏了，别把它当可用站。
                 if cf >= 2 {
                     self.cool_until
-                        .fetch_max(now + ttl::AUTH_COOL * 1000, Ordering::Relaxed);
+                        .fetch_max(now.saturating_add(ttl::AUTH_COOL.saturating_mul(1000)), Ordering::Relaxed);
                 }
             }
             // 内容安全拒答是 prompt/输出被站方过滤，与账号健康无关：既不冷却，
@@ -243,12 +245,12 @@ impl AcctState {
         // 分级摘除：连续失败够多就真的摘出去，别在"冷却→回来→再失败"里打转。
         if cf >= 8 {
             self.cool_until
-                .fetch_max(now + ttl::QUARANTINE_HARD * 1000, Ordering::Relaxed);
+                .fetch_max(now.saturating_add(ttl::QUARANTINE_HARD.saturating_mul(1000)), Ordering::Relaxed);
             return true;
         }
         if cf >= 5 {
             self.cool_until
-                .fetch_max(now + ttl::QUARANTINE_MID * 1000, Ordering::Relaxed);
+                .fetch_max(now.saturating_add(ttl::QUARANTINE_MID.saturating_mul(1000)), Ordering::Relaxed);
             return true;
         }
         false
@@ -1018,5 +1020,46 @@ mod tests {
         assert_eq!(g.rate_hits_120s(), 1, "未来时间戳与过期时间戳都不得计入");
         g.note_rate();
         assert_eq!(g.rate_hits_120s(), 2);
+    }
+
+    // ---------- v0.2.509：in_rate_quiet 未来时间戳排除 + 429 极端时间饱和 ----------
+
+    #[test]
+    fn in_rate_quiet_excludes_future_timestamp_and_respects_window() {
+        use super::{now_ms, ttl, AcctState};
+        use std::sync::atomic::Ordering;
+        let a = AcctState::new("rq");
+        let now = now_ms();
+        // 从未 429：不静默。
+        assert!(!a.in_rate_quiet(now));
+        // 未来时间戳（时钟回拨残留 / 极端注入）：旧逻辑 saturating_sub 恒为 0 永远静默。
+        a.last_429.store(u64::MAX, Ordering::Relaxed);
+        assert!(!a.in_rate_quiet(now), "未来时间戳不得判成静默期");
+        a.last_429.store(now.saturating_add(60_000), Ordering::Relaxed);
+        assert!(!a.in_rate_quiet(now), "未来 60s 不得判成静默期");
+        // 正常 429：窗口内静默，窗口边界放行。
+        a.last_429.store(now.saturating_sub(1_000), Ordering::Relaxed);
+        assert!(a.in_rate_quiet(now));
+        assert!(a.in_rate_quiet(now.saturating_sub(1_000).saturating_add(ttl::RATE_QUIET * 1000 - 1)));
+        assert!(!a.in_rate_quiet(now.saturating_sub(1_000).saturating_add(ttl::RATE_QUIET * 1000)));
+    }
+
+    #[test]
+    fn apply_penalty_near_u64_max_clock_saturates_without_panic() {
+        use super::{now_ms, AcctState};
+        use std::sync::atomic::Ordering;
+        // 极端注入：cool_until 已在 u64::MAX，apply_penalty 的 fetch_max 仍不 panic、不回绕。
+        let a = AcctState::new("sat_cool");
+        a.cool_until.store(u64::MAX, Ordering::Relaxed);
+        a.rate_until.store(u64::MAX, Ordering::Relaxed);
+        let _ = a.apply_penalty(gw_core::ErrKind::Rate);
+        let _ = a.apply_penalty(gw_core::ErrKind::Auth);
+        assert_eq!(a.cool_until.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(a.rate_until.load(Ordering::Relaxed), u64::MAX);
+        // 正常路径：Auth 至少冷却 AUTH_COOL 秒。
+        let b = AcctState::new("cool_ok");
+        assert!(!b.apply_penalty(gw_core::ErrKind::Auth));
+        let remain = b.cool_until.load(Ordering::Relaxed).saturating_sub(now_ms());
+        assert!(remain > 170_000 && remain <= 180_000, "remain={remain}");
     }
 }

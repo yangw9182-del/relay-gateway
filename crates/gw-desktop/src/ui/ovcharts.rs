@@ -718,7 +718,9 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // 空值行（v = 0）：虚线淡槽提示「无数据」，避免轨道空着像丢数据。
         if v <= 0.0 && track.width() >= 8.0 {
             let hy = track.center().y;
-            let dc = pt::a(col.muted, if dimmed { 0.16 } else { 0.30 });
+            // v0.2.509：空值虚线淡槽在极暗深色主题随亮度分档略提亮，避免在 obsidian 等底色上几乎不可见。
+            let empty_k = if dark { dark_boost(col).min(1.25) } else { 1.0 };
+            let dc = pt::a(col.muted, if dimmed { 0.16 } else { (0.30 * empty_k).min(0.40) });
             let mut hx = track.min.x + 3.0;
             while hx < track.max.x - 2.0 {
                 let e = (hx + 3.0).min(track.max.x - 2.0);
@@ -766,9 +768,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.506：百分比行的 25 / 50 / 75% 分段刻度（叠在轨道与柱体之上、读数之下），满格 100% 语义一目了然；
         // 计数行不画，避免与柱体 / 光点相互干扰。
         if r.pct && track.width() >= 40.0 {
+            // v0.2.509：百分比行 25/50/75% 分段刻度在极暗深色主题按亮度分档提亮（上限 0.22），浅色不变。
+            let seg_a = if dark { (0.16 * dark_boost(col)).min(0.22) } else { 0.11 };
             for k in 1..4 {
                 let gx = track.min.x + track.width() * k as f32 / 4.0;
-                let gc = pt::a(col.ink, if dimmed { 0.05 } else if dark { 0.16 } else { 0.11 });
+                let gc = pt::a(col.ink, if dimmed { 0.05 } else { seg_a });
                 p.vline(gx, egui::Rangef::new(track.min.y - 0.5, track.max.y + 0.5), Stroke::new(1.0, gc));
             }
         }
@@ -968,10 +972,10 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             continue;
         }
         if slot >= 9.0 && i % 2 == 1 {
-            fill_box(p, slot_r, CornerRadius::same(3), pt::a(col.ink, if dark { 0.032 } else { 0.022 }));
+            fill_box(p, slot_r, CornerRadius::same(3), pt::a(col.ink, if dark { (0.032 * dark_boost(col)).min(0.05) } else { 0.022 }));
         }
-        // 极淡垂直渐隐背板：顶端最淡可见，向基线淡出
-        let top_a = if dark { 0.045 } else { 0.035 };
+        // 极淡垂直渐隐背板：顶端最淡可见，向基线淡出（v0.2.509：深色按亮度分档补亮）
+        let top_a = if dark { (0.045 * dark_boost(col)).min(0.07) } else { 0.035 };
         let hh = (slot_r.height() - 2.0).max(0.0);
         if hh > 6.0 {
             let inner = Rect::from_min_max(Pos2::new(x0 + (slot - bw) * 0.5, plot.min.y), Pos2::new(x0 + slot - (slot - bw) * 0.5, base_y - 1.0));
@@ -986,6 +990,12 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let peak_idx = if maxv_real > 0.0 { vals.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0) } else { None };
     let f_val = pt::mono_font(9.0);
     let f_lab = pt::ui_font(10.0);
+    // v0.2.509：柱顶读数 / X 轴标签在极暗深色主题下向 ink 靠拢少许，与折线视图刻度字观感统一；浅色保持原色。
+    let lab_c = if dark {
+        pt::mix(col.muted, col.ink, 0.14 * ((dark_boost(col) - 1.0) / 0.30).clamp(0.0, 1.0))
+    } else {
+        col.muted
+    };
     // 时间轴标签抽稀：按「至少 40px 一标」步进，并保证首尾不错位
     let lw = pt::tw(p, "00:00", &f_lab).max(26.0);
     let every = (((lw + 14.0) / slot.max(1.0)).ceil() as usize).max(1);
@@ -1019,6 +1029,20 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     }
     let mut hover_bar_rect: Option<Rect> = None;
     let mut peak_lab: Option<Rect> = None;
+    // v0.2.509：预先算出全部柱体矩形，供峰值读数胶囊做纵向避让（两侧邻柱都已入列，不压邻柱柱顶）。
+    let bar_rects: Vec<(usize, Rect)> = vals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let frac = (*v / axis_max).clamp(0.0, 1.0) as f32;
+            let h = (plot_h * frac).max(if *v > 0.0 { 2.0 } else { 0.0 });
+            if h <= 0.0 {
+                return None;
+            }
+            let cx = plot.min.x + slot * (i as f32 + 0.5);
+            Some((i, Rect::from_min_max(Pos2::new(cx - bw / 2.0, base_y - h), Pos2::new(cx + bw / 2.0, base_y))))
+        })
+        .collect();
     for (i, r) in rows.iter().enumerate() {
         let cx = plot.min.x + slot * (i as f32 + 0.5);
         let v = vals[i];
@@ -1108,17 +1132,29 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 if !is_hov && slot >= 16.0 {
                     let pf = pt::bold_font(9.2);
                     let pw = pt::tw(p, &r.text, &pf);
-                    let pill_w = pw + 10.0;
+                    // v0.2.509：胶囊宽度受图表矩形约束（极窄卡不越界），并与相邻高柱做纵向避让（上移最多 4 档）。
+                    let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
                     let pill_h = 13.0;
                     let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
-                    let ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
+                    let mut ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
+                    for _ in 0..4 {
+                        let cand = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
+                        let hit = bar_rects.iter().any(|(bi, br)| {
+                            *bi != i && br.min.y < cand.max.y - 0.5 && br.max.y > cand.min.y + 0.5 && br.max.x > cand.min.x + 1.0 && br.min.x < cand.max.x - 1.0
+                        });
+                        if !hit || ly - (pill_h + 3.0) < rect.min.y + pill_h * 0.5 + 1.0 {
+                            break;
+                        }
+                        ly -= pill_h + 3.0;
+                    }
                     let pill = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
                     let bg = pt::mix(col.elevated, base_c, if dark { 0.16 } else { 0.10 });
                     pt::glow(p, pill, 6, base_c, if dark { 0.26 } else { 0.14 }, 7);
                     fill_box(p, pill, CornerRadius::same(6), bg);
                     p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0, pt::a(base_c, if dark { 0.54 } else { 0.44 })), StrokeKind::Inside);
                     pt::top_hl(p, pill, 6, dark, 0.85);
-                    p.text(pill.center(), Align2::CENTER_CENTER, &r.text, pf, pt::mix(base_c, col.ink, if dark { 0.32 } else { 0.38 }));
+                    let pshow = if pt::tw(p, &r.text, &pf) > pill_w - 6.0 { super::ov::fit_text(p, &r.text, (pill_w - 6.0).max(8.0), &pf) } else { r.text.clone() };
+                    p.text(pill.center(), Align2::CENTER_CENTER, &pshow, pf, pt::mix(base_c, col.ink, if dark { 0.32 } else { 0.38 }));
                     peak_lab = Some(pill);
                 }
                 // 柱顶亮芯光点（峰值柱带外晕，悬停时外层光晕更大）
@@ -1132,7 +1168,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let r_est = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pt::tw(p, &r.text, &f_val), 10.0));
                 let collide = peak_lab.map(|pr| r_est.expand2(Vec2::new(2.0, 0.0)).intersects(pr)).unwrap_or(false);
                 if !collide {
-                    p.text(Pos2::new(lx, ly), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(col.muted, (if dimmed { 0.45 } else { 0.78 }) * if dark { dark_boost(col).min(1.12) } else { 1.0 }));
+                    p.text(Pos2::new(lx, ly), Align2::CENTER_CENTER, &r.text, f_val.clone(), pt::a(lab_c, (if dimmed { 0.45 } else { 0.78 }) * if dark { dark_boost(col).min(1.12) } else { 1.0 }));
                 }
             }
         } else {
@@ -1182,7 +1218,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 _ => Rect::from_min_max(Pos2::new((tx - step_px * 0.5).max(rect.min.x), base_y + 1.0), Pos2::new((tx + step_px * 0.5).min(rect.max.x), rect.max.y)),
             };
             let lp = p.with_clip_rect(lr);
-            lp.text(Pos2::new(tx, base_y + 10.0), align, &lab, f_lab.clone(), if is_hov { col.ink } else { col.muted });
+            lp.text(Pos2::new(tx, base_y + 10.0), align, &lab, f_lab.clone(), if is_hov { col.ink } else { lab_c });
         }
     }
     // 悬停浮层：顶部居中显示标签 + 值（v0.2.504：可选补充说明 hint 作为第三行）
@@ -1734,7 +1770,11 @@ fn ref_tag(p: &Painter, col: &Colors, x: f32, y: f32, text: &str, fg: Color32, a
     let w = pt::tw(p, text, &f) + 9.0;
     let bx = if align_right { x - w } else { x };
     let r = Rect::from_min_size(Pos2::new(bx, y - 7.0), Vec2::new(w, 14.0));
-    let bg = pt::a(pt::mix(col.elevated, col.surface, 0.25), if dark { 0.86 } else { 0.90 });
+    // v0.2.509：极暗深色主题下参考标签底片略加实（上限 0.95），避免柱线透出压低 9pt 读数。
+    let bg = pt::a(
+        pt::mix(col.elevated, col.surface, 0.25),
+        if dark { (0.86 + 0.09 * ((dark_boost(col) - 1.0) / 0.30).clamp(0.0, 1.0)).min(0.95) } else { 0.90 },
+    );
     p.rect_filled(r, CornerRadius::same(3), bg);
     p.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, pt::a(fg, 0.34)), StrokeKind::Inside);
     p.text(r.center(), Align2::CENTER_CENTER, text, f, pt::mix(fg, col.ink, if dark { 0.42 } else { 0.48 }));

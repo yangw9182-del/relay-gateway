@@ -1037,8 +1037,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), fy - 8.5, Stroke::new(1.0, pt::a(col.border, 0.36)));
                 let ff = pt::mono_font(10.2);
                 let sub_c = ch::tip_sub_c(col);
-                let seg_ok = format!("成功 {:.1}%", rate);
-                let seg_fail = format!("失败 {:.1}%", sum.error_pct.max(if total > 0.0 { 100.0 - rate } else { 0.0 }).min(100.0));
+                // v0.2.509：窄布局（< 230px）脚注精简为「成 ok% · 败 fail%」+ 右对齐总数，保证总请求读数不被挤掉；
+                // 常规 / 宽布局沿用「成功 x% / 失败 y%」完整文案与双信标。
+                let narrow_d = body.width() < 230.0;
+                let seg_ok = if narrow_d { format!("成 {:.0}%", rate) } else { format!("成功 {:.1}%", rate) };
+                let seg_fail = if narrow_d {
+                    format!("败 {:.0}%", sum.error_pct.max(if total > 0.0 { 100.0 - rate } else { 0.0 }).min(100.0))
+                } else {
+                    format!("失败 {:.1}%", sum.error_pct.max(if total > 0.0 { 100.0 - rate } else { 0.0 }).min(100.0))
+                };
                 // 双色小信标 + 读数 + 总请求右对齐
                 let mut x = body.min.x + 4.0;
                 let cyf = fy;
@@ -1050,7 +1057,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let w1 = pt::tw(p, &seg_ok, &ff);
                 p.text(Pos2::new(x, cyf), Align2::LEFT_CENTER, &seg_ok, ff.clone(), pt::mix(okc, col.ink, if dark_d { 0.18 } else { 0.30 }));
                 x += w1 + 8.0;
-                let tot_txt = if body.width() >= 250.0 { format!("共 {} 次", fmt_int(total as i64)) } else { String::new() };
+                // v0.2.509：总请求读数在窄布局下也保留（≥ 170px），文案收紧为「共 N 次」，窄卡脚注信息更完整。
+                let tot_txt = if narrow_d {
+                    if body.width() >= 170.0 { format!("共 {} 次", fmt_int(total as i64)) } else { String::new() }
+                } else {
+                    format!("共 {} 次", fmt_int(total as i64))
+                };
                 let tw_tot = if tot_txt.is_empty() { 0.0 } else { pt::tw(p, &tot_txt, &ff) };
                 if x + 7.0 + pt::tw(p, &seg_fail, &ff) + 6.0 <= body.max.x - 4.0 - if tot_txt.is_empty() { 0.0 } else { tw_tot + 8.0 } {
                     p.circle_filled(Pos2::new(x + 2.0, cyf), 2.6, pt::a(flc, 0.24));

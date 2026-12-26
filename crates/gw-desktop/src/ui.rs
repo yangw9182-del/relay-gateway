@@ -8135,8 +8135,11 @@ impl NativeApp {
                         let name = fit_text_right(&p, pfull, rr.width() * 0.42, &pt::bold_font(12.0));
                         p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::bold_font(12.0), col.ink);
                         let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
-                        p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::mono_font(11.4), col.muted);
-                        p.text(Pos2::new(rr.max.x - 1.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &format!("${:.4}", jf(pt_entry, "cost_usd")), pt::mono_font(11.2), col.ink);
+                        // v0.2.509：来源统计行名称 / 元信息随 120ms 悬停缓动提亮（深色向 ink 混 0.34，浅色混 0.22），不再只动底纹不动字。
+                        let bhv_m = (bhv * if col.dark { 0.34 } else { 0.22 }).min(1.0);
+                        let name_c = pt::mix(col.ink, col.accent, 0.22 * bhv);
+                        p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::bold_font(12.0), name_c);
+                        p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::mono_font(11.4), pt::mix(col.muted, col.ink, bhv_m));
                         let track = Rect::from_min_max(Pos2::new(rr.min.x + 1.0, rr.max.y - 7.0), Pos2::new(rr.max.x - 1.0, rr.max.y - 3.0));
                         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.06 }));
                         p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, 0.42)), StrokeKind::Inside);
@@ -8147,6 +8150,11 @@ impl NativeApp {
                             let dot = Pos2::new(bar.max.x - 2.4, bar.center().y);
                             p.circle_filled(dot, 3.0, pt::a(col.accent, if col.dark { 0.30 } else { 0.22 }));
                             p.circle_filled(dot, 1.5, Color32::from_white_alpha(if col.dark { 190 } else { 220 }));
+                        }
+                        // v0.2.509：悬停行变为最明显的一条时，条尾光点外晕略强化（按 bhv 缓动），与行底 / 刻度共同指示当前行。
+                        if w > 8.0 && bhv > 0.004 {
+                            let dot2 = Pos2::new(bar.max.x - 2.4, bar.center().y);
+                            p.circle_filled(dot2, 3.0 + 1.6 * bhv, pt::a(col.accent, 0.20 * bhv));
                         }
                     }
                 }
@@ -9144,11 +9152,14 @@ impl NativeApp {
                 let sl_p95 = jint(&sla_s, "t2s_p95_ms");
                 let sl_p99 = jint(&sla_s, "t2s_p99_ms").max(jint(stats.get("summary").unwrap_or(&Value::Null), "t2s_p99_ms"));
                 // v0.2.504：玻璃瓦片布局 —— 两张仪表瓦片各占一半宽度；仅当某侧数据缺失时单瓦片铺满。
+                // v0.2.509：窄窗口（可用宽 < 498，即半宽内宽不足 198 时）改为上下堆叠，避免两块瓦片横向挤压 / T2S 分位条溢出；
+                // 两瓦片各自宽度按 micro_tile 实际外边距 22（11×2）精确扣除，消除旧版 -24 的 2px 累计空隙误差。
                 let both_tiles = req_has && sla_has;
-                let tile_w = if both_tiles {
-                    ((ui.available_width() - tile_gap) * 0.5 - 24.0).max(200.0)
+                let stack_tiles = both_tiles && ui.available_width() < 498.0;
+                let tile_w = if both_tiles && !stack_tiles {
+                    ((ui.available_width() - tile_gap) * 0.5 - 22.0).max(200.0)
                 } else {
-                    (ui.available_width() - 24.0).max(200.0)
+                    (ui.available_width() - 22.0).max(200.0)
                 };
                 let head_f = |ui: &mut Ui, title: &str, tone: Color32| {
                     ui.horizontal(|ui| {
@@ -9181,8 +9192,7 @@ impl NativeApp {
                 let routes = jarr(&stats, "routes");
                 let has_route_fail = routes.iter().any(|r| r.get("fail_pct").is_some());
                 let tiles_row = |ui: &mut Ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = tile_gap;
+                    {
                         if req_has {
                             micro_tile(ui, col, rq_tone, tile_w, |ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0;
@@ -9361,9 +9371,19 @@ impl NativeApp {
                                 });
                             });
                         }
-                    });
+                    }
                 };
-                tiles_row(ui);
+                if stack_tiles {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        tiles_row(ui);
+                    });
+                } else {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = tile_gap;
+                        tiles_row(ui);
+                    });
+                }
                 // v0.2.505：路由失败明细（条件展示）：按失败次数降序取前 6 条，左右两侧复用现有玻璃瓦片/文本语言。
                 if sla_has && has_route_fail {
                     let mut rv: Vec<&Value> = routes
@@ -9446,6 +9466,14 @@ impl NativeApp {
                                 pt::glow(&rp, tk, 1, col.bad(), (if dark_r { 0.50 } else { 0.32 }) * hv, 4);
                                 rp.rect_filled(tk, CornerRadius::same(1), pt::a(col.bad(), 0.90 * hv));
                             }
+                            // v0.2.509：行间发丝线（与 calls / 明细行同口径 0.44 / 0.34），悬停时让位给悬停染底；未悬停时淡出。
+                            if hv < 0.996 {
+                                rp.hline(
+                                    egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0),
+                                    rr.max.y,
+                                    Stroke::new(1.0, pt::a(col.border, (if dark_r { 0.44 } else { 0.34 }) * (1.0 - hv))),
+                                );
+                            }
                             let _ = rresp.on_hover_text(format!(
                                 "{} · 尝试 {} 次 · 成功 {} 次 · 失败 {} 次（{:.1}%）· 成功率 {:.1}%（stats.routes）",
                                 if name.is_empty() { "（未知模型）" } else { name.as_str() },
@@ -9459,7 +9487,9 @@ impl NativeApp {
                             let right_w = 300.0_f32;
                             let name_max = (rr.width() - right_w - 20.0).max(40.0);
                             let nm = ov::fit_text(&rp, if name.is_empty() { "（未知模型）" } else { name.as_str() }, name_max, &pt::ui_font(11.4));
-                            rp.text(Pos2::new(rr.min.x + 9.0, cy), Align2::LEFT_CENTER, nm, pt::ui_font(11.4), if hv > 0.5 { col.ink } else { pt::mix(col.ink, col.bad(), if dark_r { 0.10 } else { 0.14 }) });
+                            // v0.2.509：名称字色随 hv 平滑过渡（旧版在 0.5 处硬切），与行底 / 刻度同一 120ms 节奏。
+                            let nm_c = pt::mix(pt::mix(col.ink, col.bad(), if dark_r { 0.10 } else { 0.14 }), col.ink, hv);
+                            rp.text(Pos2::new(rr.min.x + 9.0, cy), Align2::LEFT_CENTER, nm, pt::ui_font(11.4), nm_c);
                             // 右侧四列：固定列宽右对齐，等宽字体，失败率按语义色强调。
                             let mut x = rr.max.x - 2.0;
                             // v0.2.506：深色主题次数列（尝试 / 零值）向 ink 混一档，10.6pt 等宽数字暗底可读性更好。
@@ -9473,7 +9503,9 @@ impl NativeApp {
                             ];
                             for (txt, c) in cols.iter() {
                                 x -= 64.0;
-                                rp.text(Pos2::new(x + 64.0 - 4.0, cy), Align2::RIGHT_CENTER, *txt, pt::mono_font(10.6), *c);
+                                // v0.2.509：悬停行四列数值同步向 ink 提亮一档，读数与行底一起柔和响应。
+                                let hc = pt::mix(*c, col.ink, 0.24 * hv);
+                                rp.text(Pos2::new(x + 64.0 - 4.0, cy), Align2::RIGHT_CENTER, *txt, pt::mono_font(10.6), hc);
                             }
                         }
                     });
