@@ -870,7 +870,7 @@ mod tests {
     #[test]
     fn aws_sigv4_handles_non_ascii_amz_date_without_panic() {
         // v0.2.529：第 8 字节落在多字节字符中间时，旧实现 `&amz_date[..8]` 会 panic。
-        let bad_date = "2026年12月08T120000Z";
+        let bad_date = "2026年😀08T120000Z";
         let hdrs = sign_aws_sigv4(
             "AKIAEXAMPLE",
             "secretEXAMPLE",
