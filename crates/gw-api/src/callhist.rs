@@ -302,24 +302,26 @@ impl CallHistStore {
                  FROM call_history {where_sql}"
             );
             conn.query_row(&sql, args.as_slice(), |r| {
+                // v0.2.507：SQLite 的 AVG/SUM 浮点聚合可被外部写入的 ±Inf / NaN 污染，
+                // serde_json 会把非有限值变成 null；summary 浮点列统一归一到有限数（旧有限值不变）。
                 Ok(json!({
                     "total": r.get::<_, i64>(0)?,
                     "ok": r.get::<_, i64>(1)?,
                     "fail": r.get::<_, i64>(2)?,
                     "fail_attempts": r.get::<_, i64>(2)?,
                     "attempts": r.get::<_, i64>(0)?,
-                    "avg_ms": r.get::<_, f64>(3)?,
-                    "ttft_avg_ms": r.get::<_, f64>(4)?,
+                    "avg_ms": finite_or_zero(r.get::<_, f64>(3)?),
+                    "ttft_avg_ms": finite_or_zero(r.get::<_, f64>(4)?),
                     "prompt_tokens": r.get::<_, i64>(5)?,
                     "completion_tokens": r.get::<_, i64>(6)?,
                     "cached_tokens": r.get::<_, i64>(7)?,
-                    "cost_usd": r.get::<_, f64>(8)?,
-                    "ok_avg_ms": r.get::<_, f64>(9)?,
-                    "gen_tps_avg": r.get::<_, f64>(10)?,
+                    "cost_usd": finite_or_zero(r.get::<_, f64>(8)?),
+                    "ok_avg_ms": finite_or_zero(r.get::<_, f64>(9)?),
+                    "gen_tps_avg": finite_or_zero(r.get::<_, f64>(10)?),
                     "recovered": r.get::<_, i64>(11)?,
-                    "ttft_stream_avg_ms": r.get::<_, f64>(12)?,
+                    "ttft_stream_avg_ms": finite_or_zero(r.get::<_, f64>(12)?),
                     // v0.2.500：新增 legacy 首字均值与成功率，字段与 /api/calls、/api/stats.summary 对齐。
-                    "ttft_legacy_avg_ms": r.get::<_, f64>(13)?,
+                    "ttft_legacy_avg_ms": finite_or_zero(r.get::<_, f64>(13)?),
                 }))
             })
             .unwrap_or_else(|_| empty_summary())
@@ -476,10 +478,20 @@ impl CallHistStore {
     }
 }
 
+/// v0.2.507：把 SQLite 读出的浮点值归一为有限数（非有限 → 0.0），提升为模块级以便
+/// `row_to_json` 与 `query` 的 summary 共用（旧有限值原样返回）。
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     // v0.2.506：f64 列来自 SQLite，可能被外部工具写入 ±Inf（serde_json 会把它变成 null，
     // 让前端拿到 null 而不是数字）。非有限值统一归零，保持字段恒为有限数字。
-    let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let finite_or_zero = |v: f64| finite_or_zero(v);
     let cost_usd = finite_or_zero(r.get::<_, f64>(22)?);
     let gen_tps = finite_or_zero(r.get::<_, f64>(25)?);
     Ok(json!({
@@ -1589,6 +1601,44 @@ mod tests {
         assert_eq!(csv.lines().count(), 2);
         assert!(!csv.contains("inf") && !csv.contains("NaN") && !csv.contains("null"), "{csv}");
         drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn callhist_summary_floats_are_finite_for_db_inf() {
+        // v0.2.507：外部写入 ±Inf 后，summary 的浮点聚合列不得变成 null。
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_507_sum_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("call_history.db");
+        let conn = init_db(&db).unwrap();
+        conn.execute(
+            "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (1,'g','p','m','a',1,10,1,'','chat','m','m',200,5,0,0,0,'','',1,'',9e999,10,10,9e999,0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let v = store.query(&CallHistQuery::default());
+        let s = &v["summary"];
+        for key in ["avg_ms", "ttft_avg_ms", "cost_usd", "ok_avg_ms", "gen_tps_avg", "ttft_stream_avg_ms", "ttft_legacy_avg_ms"] {
+            assert!(
+                s[key].as_f64().is_some_and(f64::is_finite),
+                "summary.{key} 必须是有限数字: {s}"
+            );
+        }
+        // 受 Inf 污染的两列归零；其余正常值保持原样。
+        assert_eq!(s["cost_usd"], 0.0, "{s}");
+        assert_eq!(s["gen_tps_avg"], 0.0, "{s}");
+        assert_eq!(s["avg_ms"], 10.0, "{s}");
+        assert_eq!(s["ttft_stream_avg_ms"], 5.0, "{s}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

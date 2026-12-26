@@ -350,27 +350,37 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     break;
                 }
                 let row_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, yy - 9.0), Pos2::new(body.max.x - 1.0, yy + 9.0));
-                let hov = hover.map(|hp| row_r.contains(hp)).unwrap_or(false);
+                let hov_t = hover.map(|hp| row_r.contains(hp)).unwrap_or(false);
+                // v0.2.507：明细行悬停改 120ms 缓动（由图表区域坐标派生稳定 Id，与 calls 行悬停节奏统一），
+                // 底色 / 描边 / 顶部微高光 / 左侧刻度 / 数值强调色同步平滑过渡。
+                // 与 ovcharts vbar / donut 悬停同一做法：图表区域坐标 + 行下标派生稳定 Id（Id::unique 避免废弃 API 警告）。
+                let hv = p.ctx().animate_bool_with_time(
+                    egui::Id::unique(("ovm_detail_hov", body.min.x as i32, body.min.y as i32, i)),
+                    hov_t,
+                    0.12,
+                );
+                let hov = hv > 0.004;
                 if hov {
                     // 悬停：横向强调色渐隐底（左实右虚）+ 内描边 + 顶部微高光 + 左侧 2×11 刻度。
-                    let l = pt::a(r.color, if dark { 0.20 } else { 0.13 });
-                    let rt = pt::a(r.color, if dark { 0.035 } else { 0.015 });
+                    let l = pt::a(r.color, (if dark { 0.20 } else { 0.13 }) * hv);
+                    let rt = pt::a(r.color, (if dark { 0.035 } else { 0.015 }) * hv);
                     pt::grad_rect_h(p, row_r, l, rt);
-                    p.rect(row_r, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, if dark { 0.38 } else { 0.26 })), StrokeKind::Inside);
-                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), row_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 70 })));
-                    pt::shadow(p, Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)), 1, [0, 1], 3, pt::a(r.color, if dark { 0.50 } else { 0.34 }));
+                    p.rect(row_r, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, (if dark { 0.38 } else { 0.26 }) * hv)), StrokeKind::Inside);
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), row_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 70.0 }) * hv).round() as u8)));
+                    pt::shadow(p, Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)), 1, [0, 1], 3, pt::a(r.color, (if dark { 0.50 } else { 0.34 }) * hv));
                     p.rect_filled(
                         Rect::from_min_size(Pos2::new(row_r.min.x + 2.5, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)),
                         CornerRadius::same(1),
-                        pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }),
+                        pt::a(pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }), hv),
                     );
                 } else if i + 1 < nrows {
                     // v0.2.505：行间发丝线在深色主题下略提一档，长列表横向对行更清楚。
-                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, if dark { 0.42 } else { 0.30 })));
+                    // v0.2.507：深色 0.42→0.44，与 calls 行间发丝线（0.44 / 0.34）统一。
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, if dark { 0.44 } else { 0.34 })));
                 }
-                // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行。
-                if !hov && i % 2 == 1 {
-                    p.rect_filled(row_r.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(6), pt::a(col.ink, if dark { 0.036 } else { 0.018 }));
+                // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行；悬停态按 hv 淡出避免叠加发脏。
+                if i % 2 == 1 && hv < 0.996 {
+                    p.rect_filled(row_r.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(6), pt::a(col.ink, (if dark { 0.036 } else { 0.018 }) * (1.0 - hv)));
                 }
                 // 排名：前三名玻璃序号徽章（语义色），其余弱化数字。
                 let rx = body.min.x + 13.0;
@@ -411,7 +421,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // 数值：右对齐加粗数字，悬停提亮为强调色；最大值行数值左侧补一枚语义色「峰」标记。
                 let vt = &r.text;
                 let is_peak_row = clean_v(r.value) >= maxv - 1e-9 && maxv > 0.0 && nrows > 1;
-                let vc_row = if hov { col.accent } else if is_peak_row { pt::mix(col.ink, r.color, if dark { 0.30 } else { 0.22 }) } else { pt::mix(col.ink, col.info(), if dark { 0.22 } else { 0.30 }) };
+                let vc_base = if is_peak_row { pt::mix(col.ink, r.color, if dark { 0.30 } else { 0.22 }) } else { pt::mix(col.ink, col.info(), if dark { 0.22 } else { 0.30 }) };
+                let vc_row = pt::mix(vc_base, col.accent, hv);
                 p.text(Pos2::new(body.max.x - 10.0, yy), Align2::RIGHT_CENTER, vt, fnum.clone(), vc_row);
                 if is_peak_row {
                     let pw_v = pt::tw(p, vt, &fnum);
@@ -428,7 +439,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             // v0.2.501：明细底部汇总条 —— 仅在还有行未显示时绘制（被截断提示），内容为「已显示 n / 总 N 项」。
             if drawn_n > 0 && drawn_n < nrows && yy + 18.0 <= body.max.y {
                 let fy = yy + 1.0;
-                p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), fy, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), fy, Stroke::new(1.0, pt::a(col.border, if dark { 0.44 } else { 0.34 })));
                 let cnt_txt = format!("已显示 {} / {} 项", drawn_n, nrows);
                 p.text(Pos2::new(body.min.x + 12.0, fy + 8.0), Align2::LEFT_CENTER, cnt_txt, pt::ui_font(10.0), pt::a(col.muted, 0.90));
                 let rest_txt = format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n);

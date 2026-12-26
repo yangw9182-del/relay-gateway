@@ -135,7 +135,8 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     let pts: Vec<Value> = samples
         .iter()
         .map(|s| {
-            let tot = s.ok + s.fail;
+            // 饱和加：极端桶计数（如外部注入 / 长期运行）下不回绕、不在 debug 下 panic。
+            let tot = s.ok.saturating_add(s.fail);
             let pct = if tot > 0 {
                 ((s.ok as f64) * 1000.0 / tot as f64).round() / 10.0
             } else {
@@ -146,8 +147,8 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
             } else {
                 0.0
             };
-            sum_ok += s.ok;
-            sum_fail += s.fail;
+            sum_ok = sum_ok.saturating_add(s.ok);
+            sum_fail = sum_fail.saturating_add(s.fail);
             // 峰值桶：严格大于才更新，多个并列峰值时取最早那个（升序桶里更直观）。
             if tot > peak {
                 peak = tot;
@@ -171,7 +172,7 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
             })
         })
         .collect();
-    let total = sum_ok + sum_fail;
+    let total = sum_ok.saturating_add(sum_fail);
     let success_pct = if total > 0 {
         ((sum_ok as f64) * 1000.0 / total as f64).round() / 10.0
     } else {
@@ -443,9 +444,10 @@ struct CallSummaryAcc {
 
 impl CallSummaryAcc {
     fn add(&mut self, c: &gw_runtime::state::CallRecord) {
-        self.total += 1;
+        // v0.2.507：饱和自增，避免极端注入下 usize 溢出（debug panic / release 回绕）。
+        self.total = self.total.saturating_add(1);
         if c.ok {
-            self.ok_n += 1;
+            self.ok_n = self.ok_n.saturating_add(1);
             // 只统计有耗时的成功请求（与 history::record_route 的 ok_lats 入样本条件一致）。
             if c.ms > 0 {
                 self.ok_lats.push(c.ms.min(u32::MAX as u64) as u32);
@@ -459,19 +461,24 @@ impl CallSummaryAcc {
         self.sum_ct = self.sum_ct.saturating_add(c.completion_tokens);
         self.sum_cached = self.sum_cached.saturating_add(c.cached_tokens);
         if c.ok {
-            self.ok_n_for_ms += 1;
+            self.ok_n_for_ms = self.ok_n_for_ms.saturating_add(1);
             self.sum_ok_ms = self.sum_ok_ms.saturating_add(c.ms);
             if c.stream && c.ttft_ms > 0 {
-                self.stream_ttft_n += 1;
+                self.stream_ttft_n = self.stream_ttft_n.saturating_add(1);
                 self.sum_stream_ttft = self.sum_stream_ttft.saturating_add(c.ttft_ms);
             }
             // v0.2.504：仅统计有限正值，NaN/Inf 不得污染 gen_tps_avg（旧行为会整个变 NaN）。
             if c.gen_tps.is_finite() && c.gen_tps > 0.0 {
-                self.tps_n += 1;
+                self.tps_n = self.tps_n.saturating_add(1);
                 self.sum_tps += c.gen_tps as f64;
+                // v0.2.507：f32::MAX 级别的极端样本累加可能溢出到 +Inf，导致均值变 null；
+                // 溢出后冻结在仍为有限值的累计上，保证 gen_tps_avg 恒为有限数字。
+                if !self.sum_tps.is_finite() {
+                    self.sum_tps = f64::MAX / 2.0;
+                }
             }
             if c.recovered {
-                self.recovered_n += 1;
+                self.recovered_n = self.recovered_n.saturating_add(1);
             }
         }
     }
@@ -479,8 +486,19 @@ impl CallSummaryAcc {
     fn into_json(self) -> Value {
         let total = self.total;
         let ok_n = self.ok_n;
-        let avg_ms = if total > 0 { self.sum_ms / total as u64 } else { 0 };
-        let legacy_ttft = if total > 0 { self.sum_ttft / total as u64 } else { 0 };
+        // v0.2.507：usize -> u64 用 try_from，64 位下等价于 as u64，32 位下不截断。
+        let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+        let ok_u64 = u64::try_from(ok_n).unwrap_or(u64::MAX);
+        let avg_ms = if total > 0 {
+            self.sum_ms / total_u64.max(1)
+        } else {
+            0
+        };
+        let legacy_ttft = if total > 0 {
+            self.sum_ttft / total_u64.max(1)
+        } else {
+            0
+        };
         let ttft_stream_avg_ms = if self.stream_ttft_n > 0 {
             self.sum_stream_ttft / self.stream_ttft_n
         } else {
@@ -491,15 +509,16 @@ impl CallSummaryAcc {
         } else {
             0
         };
-        let gen_tps_avg = if self.tps_n > 0 {
-            (self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0
+        let gen_tps_avg = if self.tps_n > 0 && self.sum_tps.is_finite() {
+            ((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)
         } else {
             0.0
         };
-        let fail_n = total.saturating_sub(ok_n) as u64;
-        let total_u64 = total as u64;
+        // 失败数是 total - ok；极端注入（ok_n > total）时饱和为 0，且百分比按 clamp 后的口径。
+        let fail_n = total_u64.saturating_sub(ok_u64);
+        let ok_eff = ok_u64.min(total_u64);
         let success_pct = if total_u64 > 0 {
-            (ok_n as f64 * 1000.0 / total_u64 as f64).round() / 10.0
+            (ok_eff as f64 * 1000.0 / total_u64 as f64).round() / 10.0
         } else {
             0.0
         };
@@ -556,6 +575,42 @@ fn route_fail_fields(rm: &crate::history::RouteMetric) -> (u64, f64) {
     let fail = attempts.saturating_sub(rm.primary_ok.saturating_add(rm.other_ok));
     let pct = (crate::history::RouteMetric::pct(fail, attempts) * 10.0).round() / 10.0;
     (fail, pct)
+}
+
+/// `/api/stats.routes` 的成功率 / 占比派生字段（v0.2.507）。
+///
+/// 顺序：`(success_pct, primary_success_pct, other_success_pct,
+/// primary_share_pct, other_share_pct, primary_token_share_pct)`。
+/// 全部走饱和加，与 `/api/stats.sla` 同口径，极端计数下不回绕、不 panic。
+fn route_share_pcts(rm: &crate::history::RouteMetric) -> (f64, f64, f64, f64, f64, f64) {
+    let ok = rm.primary_ok.saturating_add(rm.other_ok);
+    let attempts = rm.primary_attempts.saturating_add(rm.other_attempts);
+    let tokens = rm.primary_tokens.saturating_add(rm.other_tokens);
+    let pct = crate::history::RouteMetric::pct;
+    (
+        pct(ok, attempts),
+        pct(rm.primary_ok, rm.primary_attempts),
+        pct(rm.other_ok, rm.other_attempts),
+        pct(rm.primary_ok, ok),
+        pct(rm.other_ok, ok),
+        pct(rm.primary_tokens, tokens),
+    )
+}
+
+/// 路由候选排序：`attempts` 降序，并列时按模型名升序，保证截断 top N 的结果
+/// 不随 `HashMap` 迭代顺序在两次轮询间漂移（同 `history::matrix` 的确定性口径）。
+fn sort_route_top(top: &mut [(u64, u64, u64, String, String)]) {
+    top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.4.cmp(&b.4)));
+}
+
+/// 已序列化的路由明细同样按 `attempts` 降序、模型名升序排列。
+fn sort_route_rows(rows: &mut [Value]) {
+    rows.sort_by(|a, b| {
+        b["attempts"]
+            .as_u64()
+            .cmp(&a["attempts"].as_u64())
+            .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+    });
 }
 
 /// `/api/stats.req` 的纯函数构造：保留旧字段 `ok/fail/last_client_ts`，新增总量与成功率。
@@ -913,7 +968,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             .collect();
         drop(r);
         let keep = if lite { 12 } else { 200 };
-        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        sort_route_top(&mut top);
         top.truncate(keep);
         top.into_iter()
             .map(|(attempts, ok, last_ts, last_gid, m)| {
@@ -943,6 +998,9 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                 } else {
                     0.0
                 };
+                // v0.2.507：与 /api/stats.sla 同文件、同口径——全部走饱和加，
+                // 极端计数（各分量接近 u64::MAX）下不回绕、不 panic。
+                let (sp, psp, osp, psh, osh, ptsh) = route_share_pcts(&rm);
                 json!({
                     "model": m,
                     "attempts": attempts,
@@ -957,30 +1015,12 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "ttft_n": rm.ttft_n,
                     "primary_ttft_avg_ms": primary_ttft_avg_ms,
                     "other_ttft_avg_ms": other_ttft_avg_ms,
-                    "success_pct": r1(crate::history::RouteMetric::pct(
-                        rm.primary_ok + rm.other_ok,
-                        rm.primary_attempts + rm.other_attempts,
-                    )),
-                    "primary_success_pct": r1(crate::history::RouteMetric::pct(
-                        rm.primary_ok,
-                        rm.primary_attempts,
-                    )),
-                    "other_success_pct": r1(crate::history::RouteMetric::pct(
-                        rm.other_ok,
-                        rm.other_attempts,
-                    )),
-                    "primary_share_pct": r1(crate::history::RouteMetric::pct(
-                        rm.primary_ok,
-                        rm.primary_ok + rm.other_ok,
-                    )),
-                    "other_share_pct": r1(crate::history::RouteMetric::pct(
-                        rm.other_ok,
-                        rm.primary_ok + rm.other_ok,
-                    )),
-                    "primary_token_share_pct": r1(crate::history::RouteMetric::pct(
-                        rm.primary_tokens,
-                        rm.primary_tokens + rm.other_tokens,
-                    )),
+                    "success_pct": r1(sp),
+                    "primary_success_pct": r1(psp),
+                    "other_success_pct": r1(osp),
+                    "primary_share_pct": r1(psh),
+                    "other_share_pct": r1(osh),
+                    "primary_token_share_pct": r1(ptsh),
                     "ok_avg_ms": ok_avg_ms,
                     "ok_n": rm.ok_lat_n,
                     "t2s_p50_ms": rm.lat_percentile(0.50),
@@ -1000,7 +1040,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             })
             .collect()
     };
-    routes.sort_by(|a, b| b["attempts"].as_u64().cmp(&a["attempts"].as_u64()));
+    sort_route_rows(&mut routes);
     routes.truncate(if lite { 12 } else { 200 });
 
     // v0.2.499：概览积木（calls）在热环为空时用 `stats.summary.avg_ms` 兜底，
@@ -7178,5 +7218,110 @@ mod tests {
         assert_eq!(vt["summary"]["peak"], 20);
         assert_eq!(vt["summary"]["max_fail"], 10);
         assert_eq!(vt["summary"]["peak_ts"], 1_800_000_000u64);
+    }
+
+    // ---------- v0.2.507 ----------
+
+    #[test]
+    fn series_json_saturates_extreme_bucket_counts() {
+        // 单桶 ok+fail 溢出：旧写法 debug 下 panic / release 回绕成小值。
+        let one = vec![Sample { ts: 1_800_000_001, ok: u64::MAX, fail: 5 }];
+        let v = series_json(1, &one);
+        assert_eq!(v["series"][0]["total"], u64::MAX);
+        assert_eq!(v["series"][0]["empty"], false);
+        // success_pct + fail_pct 仍有限、落在 [0,100] 且因 ceil 舍入可能略超，但必须有限。
+        assert!(v["series"][0]["success_pct"].as_f64().is_some_and(f64::is_finite));
+        assert!(v["series"][0]["fail_pct"].as_f64().is_some_and(f64::is_finite));
+        // 跨桶汇总 sum_ok / sum_fail 饱和：不回绕、不 panic。
+        let two = vec![
+            Sample { ts: 1_800_000_001, ok: u64::MAX, fail: 0 },
+            Sample { ts: 1_800_000_061, ok: 10, fail: u64::MAX },
+        ];
+        let v2 = series_json(2, &two);
+        let s = &v2["summary"];
+        assert_eq!(s["ok"], u64::MAX, "sum_ok 饱和到 MAX: {s}");
+        assert_eq!(s["fail"], u64::MAX, "sum_fail 饱和到 MAX: {s}");
+        assert_eq!(s["total"], u64::MAX, "total = sum_ok + sum_fail 饱和: {s}");
+        assert!(s["success_pct"].as_f64().is_some_and(f64::is_finite), "{s}");
+        assert!(s["error_pct"].as_f64().is_some_and(f64::is_finite), "{s}");
+        assert_eq!(s["active_buckets"], 2);
+        assert_eq!(s["p95"], u64::MAX);
+    }
+
+    #[test]
+    fn route_share_pcts_saturate_on_extreme_counts() {
+        use super::route_share_pcts;
+        use crate::history::RouteMetric;
+        // 常规口径回归：主力 3 次 2 成功、其他 1 次 1 成功 → 总成功 3/4。
+        let rm = RouteMetric {
+            primary_attempts: 3,
+            primary_ok: 2,
+            other_attempts: 1,
+            other_ok: 1,
+            primary_tokens: 50,
+            other_tokens: 20,
+            ..Default::default()
+        };
+        let (sp, psp, osp, psh, osh, ptsh) = route_share_pcts(&rm);
+        assert_eq!((sp, psp, osp), (75.0, 66.7, 100.0));
+        assert_eq!((psh, osh), (66.7, 33.3));
+        assert_eq!(ptsh, 71.4);
+        // 空样本：不除零、全 0。
+        assert_eq!(route_share_pcts(&RouteMetric::default()), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        // 极端计数：各分量都接近 u64::MAX，旧的非饱和相加会 panic/回绕。
+        let huge = RouteMetric {
+            primary_attempts: u64::MAX,
+            primary_ok: u64::MAX,
+            other_attempts: u64::MAX,
+            other_ok: u64::MAX,
+            primary_tokens: u64::MAX,
+            other_tokens: u64::MAX,
+            ..Default::default()
+        };
+        let vals = route_share_pcts(&huge);
+        for v in [vals.0, vals.1, vals.2, vals.3, vals.4, vals.5] {
+            assert!(v.is_finite() && (0.0..=100.0).contains(&v), "pct 必须有限且 ≤100: {v}");
+        }
+        assert_eq!(vals.0, 100.0);
+        // 分子分母都饱和到 MAX：pct(MAX, MAX) = 100.0（与 history::overall 同口径），不除零不 NaN。
+        assert_eq!(vals.5, 100.0, "token 份额按饱和后的共同分母算");
+    }
+
+    #[test]
+    fn route_sort_ties_break_by_model_name_and_truncation_is_stable() {
+        use super::{sort_route_rows, sort_route_top};
+        use serde_json::{json, Value};
+        // 同样的 attempts=10 并列：无论输入顺序如何，输出都按模型名升序。
+        let mk = |m: &str, a: u64| (a, 0u64, 0u64, String::new(), m.to_string());
+        let mut a = vec![mk("zeta", 10), mk("alpha", 10), mk("mid", 10), mk("top", 11)];
+        let mut b = vec![mk("mid", 10), mk("top", 11), mk("zeta", 10), mk("alpha", 10)];
+        sort_route_top(&mut a);
+        sort_route_top(&mut b);
+        let names = |v: &[(u64, u64, u64, String, String)]| -> Vec<String> {
+            v.iter().map(|x| x.4.clone()).collect()
+        };
+        assert_eq!(names(&a), vec!["top", "alpha", "mid", "zeta"]);
+        assert_eq!(names(&a), names(&b), "输入顺序不同，结果一致");
+        // 截断 keep=2 时固定拿到 top、alpha，不会随 HashMap 迭代顺序随机换人。
+        let mut truncated = a.clone();
+        truncated.truncate(2);
+        assert_eq!(names(&truncated), vec!["top", "alpha"]);
+
+        // 序列化后的明细行：attempts 降序、model 升序。
+        let rows = |order: &[(&str, u64)]| -> Vec<Value> {
+            order
+                .iter()
+                .map(|(m, at)| json!({"model": *m, "attempts": *at}))
+                .collect()
+        };
+        let mut r1 = rows(&[("b", 5), ("a", 5), ("c", 7), ("d", 5)]);
+        let mut r2 = rows(&[("d", 5), ("c", 7), ("a", 5), ("b", 5)]);
+        sort_route_rows(&mut r1);
+        sort_route_rows(&mut r2);
+        let ms = |v: &[Value]| -> Vec<String> {
+            v.iter().map(|x| x["model"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(ms(&r1), vec!["c", "a", "b", "d"]);
+        assert_eq!(ms(&r1), ms(&r2));
     }
 }

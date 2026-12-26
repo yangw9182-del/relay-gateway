@@ -119,6 +119,8 @@ struct Inner {
     tok: HashMap<u64, (u64, u64)>,
     /// `(utc_day, gid) -> tokens`
     day_gid_tokens: HashMap<(Box<str>, Arc<str>), u64>,
+    /// 最近一次 `record_tokens` 写入的 UTC 日；跨天时据此清理旧的 `day_gid_tokens` 键。
+    tok_day: Option<Box<str>>,
     /// `model -> RouteMetric` (本次启动主力/其它路由统计与首字均值)
     routes: HashMap<String, RouteMetric>,
 }
@@ -236,6 +238,12 @@ impl HistStore {
         let h = now_hour();
         let day: Box<str> = utc_day_str().into_boxed_str();
         let mut g = self.inner.lock();
+        // v0.2.507：day_used 只读当前 UTC 日；跨天后旧日的 `(utc_day, gid)` 永远不再命中，
+        // 不清会随天数×gid 数无界累积。每天首次写入时剔除旧日键（热路径仍是一次比较）。
+        if g.tok_day.as_deref() != Some(day.as_ref()) {
+            g.day_gid_tokens.retain(|(d, _), _| d.as_ref() == day.as_ref());
+            g.tok_day = Some(day.clone());
+        }
         let e = g.tok.entry(h).or_insert((0, 0));
         e.0 = e.0.saturating_add(tokens);
         e.1 = e.1.saturating_add(1);
@@ -714,5 +722,42 @@ mod tests {
                 ("g_b".to_string(), "m2".to_string()),
             ]
         );
+    }
+
+    // ---------- v0.2.507 ----------
+
+    #[test]
+    fn record_tokens_prunes_stale_day_gid_keys_on_day_rollover() {
+        use std::sync::Arc;
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_507__.json"));
+        // 模拟跨天前的历史残留：昨日与更早日期的 gid token 键。
+        {
+            let mut g = h.inner.lock();
+            g.day_gid_tokens
+                .insert(("1999-01-01".into(), Arc::from("g_old")), 111);
+            g.day_gid_tokens
+                .insert(("2000-02-02".into(), Arc::from("g_mid")), 222);
+            g.tok_day = Some("1999-01-01".into());
+        }
+        // 今天首次记账：旧日键被清理，仅保留今日与当前 gid。
+        h.record_tokens("g_new", "m", 42);
+        {
+            let g = h.inner.lock();
+            assert_eq!(g.day_gid_tokens.len(), 1, "旧日键必须清理");
+            let today = super::utc_day_str();
+            assert_eq!(
+                g.day_gid_tokens.get(&(today.into_boxed_str(), Arc::from("g_new"))),
+                Some(&42)
+            );
+        }
+        // 同日再次记账：不清理当日其它 gid 的累计。
+        h.record_tokens("g_new2", "m", 7);
+        h.record_tokens("g_new", "m", 8);
+        {
+            let g = h.inner.lock();
+            assert_eq!(g.day_gid_tokens.len(), 2);
+        }
+        assert_eq!(h.day_used("g_new"), 50);
+        assert_eq!(h.day_used("g_old"), 0);
     }
 }

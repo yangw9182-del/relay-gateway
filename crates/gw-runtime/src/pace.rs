@@ -154,13 +154,18 @@ pub fn note_rate(gid: &str, acct: &str, now: u64, pool_level: bool) {
     }
 }
 
+fn note_ok_in(m: &mut HashMap<(String, String), PaceEntry>, gid: &str, acct: &str, now: u64) {
+    // v0.2.507：与 note_pick / note_rate 一致，写前先按上限清理过期条目，
+    // 否则只走成功路径的 PACE 表可超过 MAX_ENTRIES 无界增长。
+    prune_pace(m, now);
+    let e = m.entry((gid.to_string(), acct.to_string())).or_default();
+    e.n = 0;
+    e.next_ok_ms = now.saturating_add(ACCT_PACE_GAP_MS);
+}
+
 /// 记一次成功：重置退避，并从此刻起重新计 3 秒间隔。
 pub fn note_ok(gid: &str, acct: &str, now: u64) {
-    with_pace(|m| {
-        let e = m.entry((gid.to_string(), acct.to_string())).or_default();
-        e.n = 0;
-        e.next_ok_ms = now.saturating_add(ACCT_PACE_GAP_MS);
-    });
+    with_pace(|m| note_ok_in(m, gid, acct, now));
 }
 
 /// 共享池当前还要等多久才能发车（毫秒，只读）。
@@ -759,5 +764,32 @@ mod tests {
         gate_rate(g2, near_max);
         assert!(gate_wait(g2, near_max) <= POOL_429_GAP_MAX_MS as u64 + POOL_429_JITTER_MS);
         let _ = reserve(g2, near_max);
+    }
+
+    // ---------- v0.2.507 ----------
+
+    #[test]
+    fn note_ok_prunes_expired_entries_at_capacity() {
+        let now = 8_000_000u64;
+        let mut m: HashMap<(String, String), PaceEntry> = HashMap::new();
+        for i in 0..MAX_ENTRIES {
+            m.insert(
+                ("g".into(), format!("old{i}")),
+                PaceEntry { next_ok_ms: now - 1, n: 1 },
+            );
+        }
+        assert_eq!(m.len(), MAX_ENTRIES);
+        // 与 prune_pace 语义一致：len == MAX_ENTRIES 时本次不清，插完变 MAX+1。
+        note_ok_in(&mut m, "g", "fresh", now);
+        assert_eq!(m.len(), MAX_ENTRIES + 1);
+        // 下一次成功路径写前 prune 清掉所有已到点条目，只剩仍有效的 fresh。
+        note_ok_in(&mut m, "g", "fresh2", now);
+        assert_eq!(m.len(), 2, "过期条目已清理: {}", m.len());
+        assert!(m.contains_key(&("g".into(), "fresh".to_string())));
+        assert!(m.contains_key(&("g".into(), "fresh2".to_string())));
+        assert_eq!(m[&("g".into(), "fresh".to_string())].next_ok_ms, now + ACCT_PACE_GAP_MS);
+        // 边界：now 接近 u64::MAX 时 next_ok_ms 饱和不回绕。
+        note_ok_in(&mut m, "g", "sat", u64::MAX - 1);
+        assert_eq!(m[&("g".into(), "sat".to_string())].next_ok_ms, u64::MAX);
     }
 }

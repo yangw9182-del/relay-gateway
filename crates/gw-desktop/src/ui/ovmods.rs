@@ -1674,12 +1674,16 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // v0.2.506：环 + 图例半区高度随内容自适应 —— 先算 3 行图例文字占用的高度（12 + 3×19 + 4），
             // 避免卡片高 56px 时第三行图例落到分隔线下方与「活跃代理地区 Top 5」标题重叠。
             let ring_txt_h: f32 = 12.0 + 19.0 * 3.0 + 3.0; // = 72
-            let top_h = (if show_small { 78.0f32 } else { ring_txt_h.max(63.0) })
-                .min((body.height() - 58.0).max(56.0));
+            // v0.2.507：健康度卡片默认高度（约 158pt）下 Top 列表原本只能容下 4 行，第 5 行（NL）被卡片底裁掉。
+            // 紧凑高度时顶部环区收紧到 66pt（图例三行末行中心 50pt + 8pt 半高 = 58pt），并把
+            // 「分隔线 → 标题 → 首行」的间距一并收紧，把高度让给 Top 列表；行距仍按剩余高度自适应（见下）。
+            let tight = body.height() < 180.0;
+            let base_top = if show_small { 78.0f32 } else if tight { 66.0 } else { ring_txt_h.max(63.0) };
+            let top_h = base_top.min((body.height() - 58.0).max(56.0));
             // 是否真正画分隔线（与下方绘制判定一致）：内容太矮（如卡高 56px）时不画线也不画 Top 列表，只展示环 + 图例。
-            let show_top_list = top_h + 34.0 < body.height() - 2.0;
+            let show_top_list = top_h + 30.0 < body.height() - 2.0;
             let div_y = body.min.y + top_h;
-            let cy0 = div_y + 14.0;
+            let cy0 = div_y + if tight { 10.0 } else { 14.0 };
             // 窄卡片（宽 < 240）降级：缩小环形与左留白、隐藏环外 12 刻度环，把宽度让给右侧图例文字。
             let narrow = body.width() < 240.0;
             let ring_sw = if narrow { 5.5 } else { 6.5 };
@@ -1777,9 +1781,15 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     p.text(Pos2::new(body.min.x + 2.0, cy0 + 18.0), Align2::LEFT_CENTER, "暂无出口地域数据", pt::ui_font(11.0), col.muted);
                 }
                 let mx_n = countries.iter().map(|c| jf(c, "n")).fold(0.0f64, f64::max).max(1.0);
-                let mut by = cy0 + 15.0;
+                // v0.2.507：Top 列表行距按剩余高度自适应（10–15.5pt），把 5 行完整放进卡片，不再出现第 5 行被裁掉。
+                let n_top = countries.len().min(5);
+                let rows_top = cy0 + if tight { 12.0 } else { 15.0 };
+                let rows_bot = body.max.y - 2.0;
+                let row_h = if n_top > 0 { ((rows_bot - rows_top) / n_top as f32).clamp(10.0, 15.5) } else { 15.5 };
+                let hit_hh = (row_h * 0.5).min(7.0);
+                let mut by = rows_top + row_h * 0.5;
                 for c in countries.iter().take(5) {
-                    if by + 6.0 > body.max.y {
+                    if by > rows_bot - row_h * 0.5 + 0.5 {
                         break;
                     }
                     let n = jf(c, "n");
@@ -1788,7 +1798,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let c_disp = if c_unknown { "未知" } else { c_code };
                     let c_total: f64 = countries.iter().map(|x| jf(x, "n")).sum::<f64>().max(1.0);
                     let _ = ui.interact(
-                        Rect::from_min_max(Pos2::new(body.min.x, by - 7.0), Pos2::new(body.max.x, by + 7.0)),
+                        Rect::from_min_max(Pos2::new(body.min.x, by - hit_hh), Pos2::new(body.max.x, by + hit_hh)),
                         egui::Id::new(("ovm", key, "ctry", c_code)),
                         Sense::hover(),
                     ).on_hover_text(format!(
@@ -1812,7 +1822,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                         p.rect_filled(bar, CornerRadius::same(2), pt::a(col.accent, 0.85));
                     }
                     pt::tmono_r(p, &fmt_int(n as i64), body.max.x - 2.0, by, 10.5, col.muted);
-                    by += 15.5;
+                    by += row_h;
                 }
             }
         }

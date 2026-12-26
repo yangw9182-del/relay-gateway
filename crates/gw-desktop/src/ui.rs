@@ -3979,21 +3979,46 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         if hov && enable {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let bg = if !enable { pt::a(col.muted, if dark { 0.06 } else { 0.04 }) } else if held { col.hover() } else if hov { col.hover() } else { if dark { col.elevated } else { col.surface } };
-        let bd = if hov && enable { pt::a(col.accent, 0.55) } else { pt::a(col.border, if enable { 0.95 } else { 0.55 }) };
+        // v0.2.507：悬停 / 按下反馈改为 120ms 缓动（沿用既有分页按键 Id 的子盐，不新增 Id），与总览积木悬停节奏统一。
+        let hv = if enable { ui.ctx().animate_bool_with_time(id.with("phov"), hov || held, 0.12) } else { 0.0 };
+        let base_bg = if dark { col.elevated } else { col.surface };
+        let bg = if !enable {
+            pt::a(col.muted, if dark { 0.06 } else { 0.04 })
+        } else if held {
+            col.hover()
+        } else {
+            pt::mix(base_bg, col.hover(), hv)
+        };
+        let bd = if !enable {
+            pt::a(col.border, 0.55)
+        } else if hv > 0.004 {
+            pt::a(pt::mix(col.border, col.accent, 0.55 * hv), 0.95)
+        } else {
+            pt::a(col.border, 0.95)
+        };
         // v0.2.460：分页按键加三态投影、顶部高光与悬停强调色柔光。
         if enable {
-            if hov {
-                pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            if hv > 0.004 {
+                pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, (if dark { 0.26 } else { 0.16 }) * hv));
             }
             pt::shadow(&p, br, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
         }
         p.rect_filled(br, CornerRadius::same(8), bg);
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
         if enable {
-            pt::top_hl(&p, br, 8, dark, if hov { 1.0 } else { 0.75 });
+            pt::top_hl(&p, br, 8, dark, 0.75 + 0.25 * hv);
         }
-        p.text(br.center(), Align2::CENTER_CENTER, label, if hov && enable { pt::bold_font(11.8) } else { pt::ui_font(11.8) }, if !enable { pt::a(col.muted, 0.55) } else if hov { col.accent } else { col.ink });
+        p.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            label,
+            if enable && hv > 0.5 { pt::bold_font(11.8) } else { pt::ui_font(11.8) },
+            if !enable {
+                pt::a(col.muted, 0.55)
+            } else {
+                pt::mix(col.ink, col.accent, hv)
+            },
+        );
         if hov && !tip.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -7200,14 +7225,22 @@ impl NativeApp {
                         }
                         if !ok && !note.is_empty() {
                             // v0.2.454：失败备注改危险色淡底芯片（截断 + 悬停全文）。
-                            egui::Frame::new()
+                            // v0.2.507：补微落影 + 玻璃受光，与同行耗时 / 费用芯片统一。
+                            let nfr = egui::Frame::new()
                                 .fill(pt::a(col.bad(), if col.dark { 0.11 } else { 0.065 }))
                                 .stroke(Stroke::new(1.0, pt::a(col.bad(), if col.dark { 0.28 } else { 0.18 })))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 1],
+                                    blur: 2,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(note, 24)).size(10.8).color(pt::a(col.bad(), 0.95))).on_hover_text(note);
                                 });
+                            chip_lit(ui.painter(), nfr.response.rect, 6, col.dark);
                         } else {
                             ui.label(RichText::new(trunc(note, 24)).size(11.5).color(pt::a(col.muted, 0.85))).on_hover_text(note);
                         }
@@ -7405,15 +7438,23 @@ impl NativeApp {
                         chip_lit(ui.painter(), tok_chip.response.rect, 6, col.dark);
                         let lr = jstr(s, "last_run");
                         if lr.is_empty() {
-                            egui::Frame::new()
-                                .fill(Color32::TRANSPARENT)
+                            // v0.2.507：空时间占位由透明框改为淡中性玻璃芯片（微落影 + 受光），与同行数值芯片同一光影语言。
+                            let nvr = egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 }))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.72)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 1],
+                                    blur: 2,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 16 } else { 5 }),
+                                })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("从未").size(10.8).color(pt::a(col.muted, 0.88)).monospace())
                                         .on_hover_text("该站点尚未记录签到运行时间");
                                 });
+                            chip_lit(ui.painter(), nvr.response.rect, 6, col.dark);
                         } else {
                             ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(pt::a(col.muted, 0.92)).monospace())
                                 .on_hover_text(format!("最近运行：{}", lr));
@@ -7858,7 +7899,8 @@ impl NativeApp {
                             ui.label(RichText::new(format!("${:.3}", p_in)).size(11.8).strong().color(col.ink).monospace())
                                 .on_hover_text(format!("输入价格：${:.3} / 1M tokens", p_in));
                             let p_out = jf(p, "output_per_1m");
-                            ui.label(RichText::new(format!("${:.3}", p_out)).size(11.8).strong().color(if col.dark { col.ink } else { col.ink }).monospace())
+                            // v0.2.507：清理冗余条件（原两分支同为 col.ink，输出与输入价格保持同一字色）。
+                            ui.label(RichText::new(format!("${:.3}", p_out)).size(11.8).strong().color(col.ink).monospace())
                                 .on_hover_text(format!("输出价格：${:.3} / 1M tokens", p_out));
                             let p_cache = jf(p, "cache_read_per_1m");
                             if p_cache > 0.0 {
@@ -9339,7 +9381,8 @@ impl NativeApp {
                             let (tr, _) = ui.allocate_exact_size(Vec2::new(2.5, 11.0), Sense::hover());
                             pt::glow(ui.painter(), tr, 1, col.bad(), if dark_r { 0.38 } else { 0.22 }, 4);
                             ui.painter().rect_filled(tr, CornerRadius::same(1), pt::a(col.bad(), if dark_r { 0.82 } else { 0.70 }));
-                            ui.label(RichText::new("路由失败明细").size(11.6).strong().color(col.muted));
+                            // v0.2.507：与仪表瓦片小标题同一口径 —— 深色主题向 ink 混一档，极暗表面不发灰。
+                            ui.label(RichText::new("路由失败明细").size(11.6).strong().color(if dark_r { pt::mix(col.muted, col.ink, 0.30) } else { col.muted }));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 pill_tip(
                                     ui,
