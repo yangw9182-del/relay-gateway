@@ -1,4 +1,17 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.524：图表第二十八轮细节精修（复核 v0.2.523；本文件不新建 egui Id、处数保持 0 不变，无新增常驻重绘）——
+//! - 复核 v0.2.523 donut `seg_visible`：total == 0 时 `total > 0.0 &&` 短路在前，不做除法、无 NaN 比较；但占比原为
+//!   `(v/total) as f32 > 0.0005`，f32 舍入会把恰好 0.05% 的段误判（且与 total: f64 精度口径不一致），改为 f64 直接比较；
+//!   `to > from` 加 1e-3° 容差（>6 段最小视角回收后 f32 累加误差可能让末段 from/to 近似相等仍画出退化弧）；
+//! - 复核 v0.2.523 donut `dim_amt` 注释有误：代码 `ca = 1 − dim_amt·any_hw·(1 − hw)` 中 dim_amt 是「亮度下调幅度」
+//!   （深色 0.50 → 完全压暗保留 0.50、浅色 0.58 → 保留 0.42），旧注释写成「保留占比（深色 0.50 / 浅色 0.58）」与浅色代码不符；仅改注释、数值不动；
+//! - 复核 v0.2.523 双折线极窄分支：变量借用 / 类型自洽（narrow_tip: bool、text_w/tx_tip: f32、br/w 均为 f32），
+//!   但宽度预算存在两处口径漏洞：① 极窄（rect < 72）仍按常规 +26 预留左右留白（实际只 +6/+6），白耗 8px 令「成功 999」类读数在
+//!   80–110px 卡片上被提前截断 → 改 +18；② 宽度预算变量 cw（由第三行「较活跃均值」文案宽决定）只按 +12 计，而常规浮层第三行
+//!   实际可用宽为 w − 14，当第三行最宽时会被 fit_text 截掉尾字 → cw 常规改 +14 / 窄 +12；第三行预算改按 br.max.x − 6 与 text_w 取小（与主读数对称）；
+//!   文本预算与第三行预算改按 br.width()（浮层右缘被 rect 夹紧后的实际宽）计算；
+//! - 复核确认：hbar 浮层纵向 clamp 在入口门槛（rect.height ≥ 22）下 h ≤ rect.height − 2，max ≥ min + 1 不会退化；hline_seg 等其余路径无越界；
+//!   hbar_cols 260–420px 窄宽隐藏占比列、line_frame 首末标签像素让位、stat_strip 极窄（< 64px）逐项降级均与注释一致。
 //! v0.2.523：图表第二十七轮细节精修（复核 v0.2.522）——
 //! - line_chart2_impl（双折线）悬停浮层：与 v0.2.522 单线折线图同口径 —— 宽度预算下限 24 → 8（entry 门槛 rect.width ≥ 24，
 //!   旧下限在 rect 宽 24–27px 时浮层仍取 24px、比 rect.width − 4 宽，右缘越出卡片）；极窄绘图区（rect 宽 < 72px）隐藏双色点，
@@ -1639,12 +1652,14 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         }
     }
     // v0.2.523：极细段可见性单一谓词 —— 绘制循环与悬停命中共用（total > 0、正值、占比 > 0.0005、角度非退化）。
+    // v0.2.524：占比改在 f64 上判定，避免 f32 舍入把恰好 0.05% 的段误判；`to > from` 改用容差 1e-3°（防多段最小视角回收后
+    // f32 累加误差让末段 from/to 近似相等仍被当成可见画出退化弧）；total == 0 时短路，不做除法。
     let seg_visible = |i: usize, v: f64| -> bool {
         let (from, to) = match angles.get(i) {
             Some(&a) => a,
             None => return false,
         };
-        total > 0.0 && clean(v) > 0.0 && (clean(v) / total) as f32 > 0.0005 && to > from
+        total > 0.0 && clean(v) > 0.0 && (clean(v) / total) > 0.0005 && (to - from) > 1e-3
     };
     if let Some(hp) = p.ctx().pointer_hover_pos().filter(|hp| p.clip_rect().expand(6.0).contains(*hp)) {
         // v0.2.508：极暗主题外环光晕（sw + 4.5 + 6.5）更宽，命中带随 dark_boost 略放宽（6.5→最多 8.1），
@@ -1765,8 +1780,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             let hw = seg_hw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             // 本段压暗系数：被悬停段保持 1.0，其余段随 any_hw 平滑降到 0.42（v0.2.519：深色主题降到 0.50，
             // 压暗段在 obsidian / midnight 等极暗底上仍保有可辨的语义色，不与底环轨混成一片；浅色保持 0.42）。
-            // v0.2.523：补充说明 —— dim_amt 为「被压暗段保留占比」（深色 0.50 / 浅色 0.58），v0.2.519 注释中的
-            // 「降到 0.50 / 0.42」指最终亮度系数 (1 − dim_amt) = 0.50 / 0.42，与代码一致，本轮不改数值。
+            // v0.2.523 / v0.2.524 注释勘误：expr `1 − dim_amt·any_hw·(1 − hw)` 是 ca 乘子，dim_amt 即「被压暗段亮度下调幅度」
+            // （深色下调 0.50 → 完全悬停其它段时保留 0.50 亮度；浅色下调 0.58 → 保留 0.42 亮度，与 v0.2.519 描述一致）。数值不变。
             let dim_amt = if dark { 0.50 } else { 0.58 };
             let ca = 1.0 - dim_amt * any_hw * (1.0 - hw);
             let step_n = (((to - from) / 2.2).ceil() as usize).max(2);
@@ -2478,7 +2493,10 @@ fn line_chart2_impl(
             // v0.2.523：下限 24 → 8 —— 入口允许 rect.width ≥ 24，旧下限在 rect 宽 24–27px 时仍取 24（大于 rect.width − 4），
             // 与单线折线图 v0.2.522 同口径收紧为 tw ≤ rect.width − 4，左右各留 2px。
             let avail = (rect.width() - 4.0).max(8.0);
-            let want = if empty_bucket { 96.0 } else { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 26.0 };
+            // v0.2.524：极窄浮层（rect.width < 72）与 vbar / hbar 同口径隐藏双色点、读数自 +6 起绘，文字预算 +18（旧 +26 白耗 8px）；
+            // 预算公式左右一致：narrow = 左 6 + 文本 + 右 6，常规 = 左 16 + 文本 + 右 10，均落在玻璃圆角内且小于 cap 宽 96。
+            let narrow_tip = rect.width() < 72.0;
+            let want = if empty_bucket { 96.0 } else if narrow_tip { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 18.0 } else { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 26.0 };
             // v0.2.508：非空桶且 summary 提供有效活跃均值时，浮层第三行补「较活跃均值」高低对比，
             // 高度 38→52；宽度按第三行文案一并纳入并受 rect 约束，窄卡片 fit_text 截断。
             let cmp_txt: Option<String> = if empty_bucket {
@@ -2502,7 +2520,8 @@ fn line_chart2_impl(
             };
             let cf = pt::ui_font(10.0);
             let sub_c = tip_sub_c(col);
-            let cw = cmp_txt.as_ref().map(|t| pt::tw(p, t, &cf) + 12.0).unwrap_or(0.0);
+            // v0.2.524：第三行宽也按实际起绘 x（窄 +6 / 常规 +8）与右留 6px 计，旧 +12 使常规浮层第三行预算比文字区宽 4px 被截。
+            let cw = cmp_txt.as_ref().map(|t| pt::tw(p, t, &cf) + if narrow_tip { 12.0 } else { 14.0 }).unwrap_or(0.0);
             let w = want.max(cw).min(avail);
             // v0.2.515：文本预算随浮层实际宽收紧（下限 8px），24–36px 极窄浮层下读数不会溢出到胶囊右侧。
             // v0.2.523：极窄绘图区（rect 宽 < 72px，浮层被 rect 约束到 w < 68px）与 vbar / hbar 同口径隐藏左侧色点、
@@ -2523,9 +2542,9 @@ fn line_chart2_impl(
             let by = by.clamp(rect.min.y + 1.0, (rect.max.y - tip_h - 1.0).max(rect.min.y + 1.0));
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, tip_h));
             let br = glass_tip(p, br, col, col.accent, 7);
-            // v0.2.523：色点可见性 / 文本起点 / 截断预算在 br 就位后按实际浮层宽与 rect 宽共同判定。
-            let narrow_tip = rect.width() < 72.0;
-            let text_w = if narrow_tip { (w - 12.0).max(8.0) } else { (w - 20.0).max(8.0) };
+            // v0.2.523：色点可见性 / 文本起点 / 截断预算在 br 就位后按实际浮层宽与 rect 宽共同判定（narrow_tip 已在宽度预算处求得）。
+            // v0.2.524：预算按 br 实际宽计算（浮层右缘已被 rect 夹紧，br.width() ≤ w），并在极窄浮层下与左缘对齐（w ≥ 16 恒成）。
+            let text_w = if narrow_tip { (br.width() - 12.0).max(8.0) } else { (br.width() - 20.0).max(8.0) };
             let tx_tip = if narrow_tip { br.min.x + 6.0 } else { br.min.x + 16.0 };
             if empty_bucket {
                 // 空桶：单行弱化提示，居中显示「无请求」。
@@ -2548,7 +2567,9 @@ fn line_chart2_impl(
                     if tip_h >= 46.0 {
                         if let Some(ct) = &cmp_txt {
                             let cx0 = if narrow_tip { br.min.x + 6.0 } else { br.min.x + 8.0 };
-                            let ctw = (br.max.x - 4.0 - cx0).max(8.0).min(text_w);
+                            // v0.2.524：第三行预算旧为 min(右留 4px, text_w)，常规浮层右留 4 与主读数预算一致但右缘比读数多伸 0px（读数右留 4），
+                            // 这里改按 br.max.x − 6.0 与窄/常规对称气口（主读数预算 w−6 / w−10），第三行不再成为浮层内最贴边的元素。
+                            let ctw = (br.max.x - 6.0 - cx0).max(8.0).min(text_w);
                             let cs = super::ov::fit_text(p, ct, ctw, &cf);
                             p.text(Pos2::new(cx0, br.min.y + 41.0), Align2::LEFT_CENTER, &cs, cf, sub_c);
                         }

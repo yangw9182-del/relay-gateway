@@ -541,7 +541,11 @@ impl HistStore {
 
     pub fn matrix(&self, win_secs: u64) -> Vec<MatrixRow> {
         let cur_h = now_hour();
-        let min_h = cur_h.saturating_sub(win_secs.max(3600) / 3600);
+        // v0.2.524：窗口小时数钳到保留上限 MAX_HIST_HOURS（30 天），
+        // 直接调用传入极大 win_secs（如 u64::MAX）不再把全量历史都算进窗口；
+        // 常规窗口（>=3600 秒）口径不变。
+        let win_h = (win_secs.max(3600) / 3600).clamp(1, MAX_HIST_HOURS);
+        let min_h = cur_h.saturating_sub(win_h);
         let mut agg: HashMap<(Arc<str>, Arc<str>), (u64, u64)> = HashMap::new();
         {
             let g = self.inner.lock();
@@ -1016,5 +1020,38 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].gid, "g_ok");
         assert!((rows[0].rate - 66.7).abs() < 1e-9, "rate={}", rows[0].rate);
+    }
+
+    // ---------- v0.2.524：matrix 窗口小时数钳到保留上限 ----------
+
+    #[test]
+    fn matrix_clamps_huge_window_to_retained_history_hours() {
+        use super::MAX_HIST_HOURS;
+        use std::sync::Arc;
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_524__.json"));
+        let cur_h = super::now_hour();
+        {
+            let mut g = h.inner.lock();
+            // 当前小时：正常在窗口内。
+            g.hist.insert((Arc::from("g_now"), Arc::from("m_now"), cur_h), (2, 1));
+            // 31 天前（超过 30 天保留上限）：用极大 win_secs 也不得被算进窗口。
+            let too_old = cur_h.saturating_sub(MAX_HIST_HOURS + 24);
+            g.hist.insert((Arc::from("g_old"), Arc::from("m_old"), too_old), (9, 0));
+            // 恰好 30 天边界之内：仍应保留。
+            let edge = cur_h.saturating_sub(MAX_HIST_HOURS);
+            g.hist.insert((Arc::from("g_edge"), Arc::from("m_edge"), edge), (4, 1));
+        }
+        // 常规 30 天窗口与极大窗口结果一致，且都不含超过 30 天的旧桶。
+        let normal = h.matrix(30 * 24 * 3600);
+        let huge = h.matrix(u64::MAX);
+        let ids = |rows: &[super::MatrixRow]| -> Vec<(String, String)> {
+            rows.iter().map(|r| (r.gid.clone(), r.model.clone())).collect()
+        };
+        assert_eq!(ids(&normal), ids(&huge), "极大 win 与 30 天窗口口径一致");
+        assert!(huge.iter().all(|r| r.gid != "g_old"), "超过保留上限的旧桶不得进入窗口: {huge:?}");
+        assert!(huge.iter().any(|r| r.gid == "g_now"));
+        assert!(huge.iter().any(|r| r.gid == "g_edge"), "边界内 30 天桶仍保留");
+        // 超过上限的窗口不再扩大结果（与 30 天一致）。
+        assert_eq!(ids(&h.matrix(90 * 24 * 3600)), ids(&normal));
     }
 }

@@ -4,6 +4,7 @@
 //! - egui 只在有输入/后台响应/定时轮询时重绘，空闲不刷帧；
 //! - 只有窗口真正在绘制（最近 2 秒内 ui 被调用过）时才定时轮询，最小化/隐藏到托盘后零请求；
 //! - 重接口（模型列表 / 插件市场）长 TTL，避免反复拉大 JSON；列表全部服务端分页/搜索。
+//! - v0.2.524：悬停/按压打磨沿用各响应既有子盐，egui Id 构造保持 34 处（不新增），不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1973,7 +1974,8 @@ impl NativeApp {
         if rt.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let thv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_theme").with("hv"), rt.hovered(), 0.14);
+        // v0.2.524：按住主题按钮也计入悬停缓动目标，与同排 icon_tool! 按钮同口径。
+        let thv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_theme").with("hv"), rt.hovered() || rt.is_pointer_button_down_on(), 0.14);
         pt::glow(&p, tr, 9, col.accent, 0.26 * thv, 10);
         pt::shadow(&p, tr, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
         let tr_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.13 } else { 0.08 } * thv);
@@ -2315,8 +2317,9 @@ impl NativeApp {
         if r1.hovered() || r2.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let h1 = ui.ctx().animate_bool_with_time(egui::Id::new("rg_sb_theme").with("hv"), r1.hovered(), 0.12);
-        let h2 = ui.ctx().animate_bool_with_time(egui::Id::new("rg_sb_cfg").with("hv"), r2.hovered(), 0.12);
+        // v0.2.524：按住底部按钮也计入悬停缓动目标，与下方 held 按压态同步，极快点按柔光不闪回。
+        let h1 = ui.ctx().animate_bool_with_time(egui::Id::new("rg_sb_theme").with("hv"), r1.hovered() || r1.is_pointer_button_down_on(), 0.12);
+        let h2 = ui.ctx().animate_bool_with_time(egui::Id::new("rg_sb_cfg").with("hv"), r2.hovered() || r2.is_pointer_button_down_on(), 0.12);
         for (br, hv) in [(br1, h1), (br2, h2)] {
             // v0.2.497：底部按钮恢复投影 / 悬停强调色光晕 / 顶部高光。
             // v0.2.513：按住反馈 —— 边栏底部按钮补按下态（指针压在该按钮上且主键按下判定），
@@ -3358,7 +3361,8 @@ fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         },
     );
     let r = resp.rect;
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    // v0.2.524：按住按钮也计入悬停缓动目标（与顶栏窗口按钮 / icon_tool! 同口径），极快点按瞬间悬停柔光不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     let pressed = resp.is_pointer_button_down_on();
     // v0.2.517：按下收起落影 / 压低顶缘高光改 80ms 短缓动（沿用响应 Id 子盐 bprs，与开关 / 分页键同节奏），松手平滑回弹。
     let bprs = ui.ctx().animate_bool_with_time(resp.id.with("bprs"), pressed, 0.08);
@@ -3403,7 +3407,8 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         },
     );
     let r = resp.rect;
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    // v0.2.524：按住按钮也计入悬停缓动目标（与顶栏窗口按钮 / icon_tool! 同口径），极快点按瞬间悬停柔光不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     // v0.2.515：按下时收起悬停柔光并压低顶缘高光，与 btn_primary / btn_primary_enabled 的按压反馈一致（btn_shell 已负责 active 底色加深）。
     // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
@@ -3442,7 +3447,8 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         },
     );
     // v0.2.5xx：悬停时加一层强调色柔光 + 落影，小按钮也有抬起反馈。
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    // v0.2.524：按住按钮也计入悬停缓动目标（与顶栏窗口按钮 / icon_tool! 同口径），极快点按瞬间悬停柔光不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     // v0.2.515：按下时收起柔光并压低顶缘受光，按压下沉反馈与主按钮族统一。
     // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
@@ -3511,7 +3517,8 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
                 )
             },
         );
-        let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+        // v0.2.524：按住按钮也计入悬停缓动目标（与顶栏窗口按钮 / icon_tool! 同口径），极快点按瞬间悬停柔光不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
         // v0.2.514：按下时收起强调色柔光并压低顶缘高光，与 btn_primary 的按压反馈一致（btn_shell 已负责 active 底色加深）。
         // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光与顶缘高光连续收敛，不再瞬跳。
         let pressed = resp.is_pointer_button_down_on();
@@ -3569,7 +3576,8 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         },
     );
     // v0.2.5xx：悬停柔光 + 微落影，与 btn_soft / btn_small 同一套光影反馈。
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    // v0.2.524：按住按钮也计入悬停缓动目标（与顶栏窗口按钮 / icon_tool! 同口径），极快点按瞬间悬停柔光不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     // v0.2.515：按下时收起柔光并压低顶缘受光，与 btn_soft / btn_small 按压节奏统一。
     // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
@@ -3608,7 +3616,8 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         },
     );
     // v0.2.5xx：危险按钮悬停时叠一层红色柔光，警示层级更明确。
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered(), 0.12);
+    // v0.2.524：按住按钮也计入悬停缓动目标（与顶栏窗口按钮 / icon_tool! 同口径），极快点按瞬间悬停柔光不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("bhv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     // v0.2.515：按下时收起红色柔光并压低顶缘受光，危险操作也有明确按压反馈。
     // v0.2.517：按压改 80ms 短缓动（沿用响应 Id 子盐 bprs），红色柔光 / 顶缘高光连续收敛，与主按钮族同节奏。
     let pressed = resp.is_pointer_button_down_on();
@@ -3705,7 +3714,8 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
         },
     );
     // v0.2.5xx：选中态保留强调色落影；未选中悬停时也叠一层极淡落影与顶部高光，筛选胶囊不再显得扁平。
-    let hv = ui.ctx().animate_bool_with_time(resp.id.with("chv"), resp.hovered(), 0.12);
+    // v0.2.524：按住筛选胶囊也计入悬停缓动目标，点按瞬间外晕不闪回常态。
+    let hv = ui.ctx().animate_bool_with_time(resp.id.with("chv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     // v0.2.515：按住筛选胶囊时收起落影并压低顶缘高光（btn_shell 的 active 底色加深已负责压沉），与按钮族按压语言一致。
     // v0.2.517：按压反馈改 80ms 短缓动（沿用响应 Id 子盐 chprs，与分页键 pprs / 开关 tgprs 同节奏），
     // 柔光落影随 chprs 连续收敛、顶缘高光连续压低，松手平滑回弹；仅过渡期重绘，不新增 Id。
@@ -4002,7 +4012,8 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
         let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
         let p = ui.painter().clone();
         let cy = rr.center().y;
-        let hv = ui.ctx().animate_bool_with_time(rresp.id.with("sphov"), rresp.hovered(), 0.12);
+        // v0.2.524：按住规格行也计入悬停缓动目标，点按不闪回常态。
+        let hv = ui.ctx().animate_bool_with_time(rresp.id.with("sphov"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
         let hov = hv > 0.004;
         if hov {
             let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
@@ -4830,7 +4841,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                     format!("点击选择「{}」", opt)
                 });
                 // v0.2.508：弹层选项悬停底染/高光改 120ms 缓动（与 pager / 列表行 / routing_row 同节奏），悬停不闪跳。
-                let rh = ui.ctx().animate_bool_with_time(rresp.id.with("ddoh"), rresp.hovered(), 0.12);
+                // v0.2.524：按住弹层选项也计入悬停缓动目标，点选瞬间悬停底不闪回。
+                let rh = ui.ctx().animate_bool_with_time(rresp.id.with("ddoh"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
                 let pp = ui.painter();
                 // v0.2.460：选项行圆角 8，选中行淡染底 + 内描边 + 顶部高光 + 左侧强调色刻度条。
                 if on {
@@ -8436,7 +8448,8 @@ impl NativeApp {
                         let pfull = jstr(pt_entry, "provider");
                         // v0.2.447：行悬停强调高亮 + 左侧刻度，弱化长列表的阅读负担。
                         // v0.2.502：悬停淡染 / 顶部受光 / 左侧刻度改为 120ms 缓动，刻度加柔光晕（静止不重绘）。
-                        let bhv = ui.ctx().animate_bool_with_time(resp.id.with("byp_hov"), resp.hovered(), 0.12);
+                        // v0.2.524：按住行也计入悬停缓动目标，按来源统计行点按不闪回常态。
+                        let bhv = ui.ctx().animate_bool_with_time(resp.id.with("byp_hov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
                         if bhv > 0.004 {
                             let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
                             p.rect_filled(
@@ -9787,7 +9800,8 @@ impl NativeApp {
                             };
                             let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
                             let rp = ui.painter().clone();
-                            let hv = ui.ctx().animate_bool_with_time(rresp.id.with("rfr_hov"), rresp.hovered(), 0.12);
+                            // v0.2.524：按住行也计入悬停缓动目标，失败排行点按不闪回常态。
+                            let hv = ui.ctx().animate_bool_with_time(rresp.id.with("rfr_hov"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
                             if hv > 0.004 {
                                 // v0.2.506：深色主题行悬停淡染略提（0.085→0.11），暗底上更能看清当前指向行。
                                 rp.rect_filled(rr, CornerRadius::same(6), pt::a(col.bad(), (if dark_r { 0.11 } else { 0.050 }) * hv));
@@ -10017,7 +10031,8 @@ impl NativeApp {
                             let p = ui.painter().clone();
                             let cy = rr.center().y;
                             // v0.2.502：行悬停淡染 / 刻度 / 顶部高光 / 发丝线改 120ms 缓动，与 spec_rows 同步。
-                            let hv = ui.ctx().animate_bool_with_time(resp.id.with("sf_hov"), resp.hovered(), 0.12);
+                            // v0.2.524：按住系统信息行也计入悬停缓动目标，与 spec_rows 同口径。
+                            let hv = ui.ctx().animate_bool_with_time(resp.id.with("sf_hov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
                             let hov = hv > 0.004;
                             if hov {
                                 let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
@@ -10599,7 +10614,8 @@ impl NativeApp {
                                             }
                                         });
                                     let er = ex_resp.response.rect;
-                                    let ehv = ui.ctx().animate_bool_with_time(ex_resp.response.id.with("ex_hov"), ex_resp.response.hovered(), 0.12);
+                                    // v0.2.524：按住例外卡片也计入悬停缓动目标，点按瞬间强调描边不闪回。
+                                    let ehv = ui.ctx().animate_bool_with_time(ex_resp.response.id.with("ex_hov"), ex_resp.response.hovered() || ex_resp.response.is_pointer_button_down_on(), 0.12);
                                     if ehv > 0.004 {
                                         let ep = ui.painter();
                                         ep.rect(er, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.42 * ehv)), StrokeKind::Inside);

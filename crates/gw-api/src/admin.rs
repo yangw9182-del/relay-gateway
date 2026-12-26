@@ -3569,6 +3569,18 @@ pub async fn stats_tokentrend(
     .into_response()
 }
 
+/// v0.2.524：`/api/accounts` 的 `status` 过滤值归一：先 trim 首尾空白（`" alive "` 与 `"alive"`
+/// 同义），空串/缺省/未知值回落 `"all"`（不过滤），与 `tier`/`q` 的 trim 口径保持一致。
+fn accounts_status_from(q: &HashMap<String, String>) -> &'static str {
+    match q.get("status").map(|s| s.trim()).unwrap_or("") {
+        "alive" => "alive",
+        "cooled" => "cooled",
+        "disabled" => "disabled",
+        "failing" => "failing",
+        _ => "all",
+    }
+}
+
 /// `GET /api/accounts?q=&tier=&status=&offset=&limit=` — 跨组账号运维明细。
 pub async fn accounts_list(
     State(ctx): State<Ctx>,
@@ -3578,7 +3590,8 @@ pub async fn accounts_list(
     let now = now_millis();
     let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let tier_eq = q.get("tier").map(|s| s.trim().to_string()).unwrap_or_default();
-    let status = q.get("status").map(String::as_str).unwrap_or("all");
+    // v0.2.524：status 先 trim 再匹配（旧写法 `" alive "` 落入 `_ => true` 变成不过滤）。
+    let status = accounts_status_from(&q);
     let offset = list_offset_from(&q);
     let limit = list_limit_from(&q, 120, 500);
     let bindings: HashMap<String, String> = ctx
@@ -8702,5 +8715,31 @@ mod tests {
         q.insert("win".to_string(), "   ".to_string());
         q.insert("pts".to_string(), "   ".to_string());
         assert_eq!(tokentrend_params(&q), (86_400, None));
+    }
+
+    // ---------- v0.2.524：/api/accounts status 过滤 trim 归一 ----------
+
+    #[test]
+    fn accounts_status_from_trims_and_maps_unknown_to_all() {
+        use super::accounts_status_from;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        for known in ["alive", "cooled", "disabled", "failing"] {
+            q.insert("status".to_string(), known.to_string());
+            assert_eq!(accounts_status_from(&q), known);
+            q.insert("status".to_string(), format!("  {known}\t"));
+            assert_eq!(accounts_status_from(&q), known, "带首尾空白的 {known} 应识别");
+            q.insert("status".to_string(), format!(" {known} "));
+            assert_eq!(accounts_status_from(&q), known);
+        }
+        for other in ["", "   ", "all", "unknown", "ALIVE", "cool"] {
+            q.insert("status".to_string(), other.to_string());
+            assert_eq!(accounts_status_from(&q), "all", "status={other:?} 回落 all");
+        }
+        q.remove("status");
+        assert_eq!(accounts_status_from(&q), "all", "缺省为 all");
+        // 与既有解析器口径一致：trim 后大小写敏感，不把非法值透传给匹配分支。
+        q.insert("status".to_string(), " disabled ".to_string());
+        assert_eq!(accounts_status_from(&q), "disabled");
     }
 }

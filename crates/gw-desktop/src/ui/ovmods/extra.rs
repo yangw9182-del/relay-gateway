@@ -1,4 +1,5 @@
 //! 总览积木内容（续）：分级 / 热门 / 调用 / 签到 / 模型热度 / 失败诊断 / 免费模型 / 成本。
+//! v0.2.524：悬停/按压缓动沿用响应 Id 子盐，egui Id 构造保持 15 处（不新增），不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -95,7 +96,8 @@ pub(super) fn head(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             // v0.2.506：模式项悬停改为 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色与字色同步过渡。
-            let hv = ui.ctx().animate_bool_with_time(resp.id.with("mhov"), resp.hovered(), 0.12);
+            // v0.2.524：按住也计入悬停缓动目标（与 link() 的 lkhov 同口径），按压层次不再依赖两项各自起量的时序。
+            let hv = ui.ctx().animate_bool_with_time(resp.id.with("mhov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
             let hov = hv > 0.004;
             // v0.2.516：按住加深改 80ms 短缓动（沿用响应 Id 子盐 mprs，与分页键 pprs / 搜索清空 sbprs 同节奏），松手平滑回弹；仅过渡期重绘。
             let mprs = ui.ctx().animate_bool_with_time(resp.id.with("mprs"), resp.is_pointer_button_down_on(), 0.08);

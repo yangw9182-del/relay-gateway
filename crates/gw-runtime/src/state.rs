@@ -403,15 +403,23 @@ pub struct RouteStat {
 }
 
 /// 脱敏代理标签（去除账号密码，空值归一为 `direct`）。
+///
+/// v0.2.524：URL 解析出的 host/scheme 同样再做一次脱敏清洗：
+/// - 宿主名含 `@`（畸形代理串）时只保留最后一个 `@` 之后部分，正常 host 不受影响；
+/// - 超长宿主名截断到 64 字符，避免单个标签撑爆调用记录与面板；
+/// - scheme 统一小写（url crate 已小写化，这里再兜底一次）。
 pub fn mask_proxy_label(proxy: Option<&str>) -> String {
     let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
         return "direct".into();
     };
     if let Ok(u) = url::Url::parse(raw) {
         if let Some(h) = u.host_str() {
+            let h = h.rsplit('@').next().unwrap_or(h);
+            let h: String = h.chars().take(64).collect();
+            let scheme = u.scheme().to_ascii_lowercase();
             return match u.port() {
-                Some(p) => format!("{}://{h}:{p}", u.scheme()),
-                None => format!("{}://{h}", u.scheme()),
+                Some(p) => format!("{scheme}://{h}:{p}"),
+                None => format!("{scheme}://{h}"),
             };
         }
     }
@@ -1158,5 +1166,36 @@ mod tests {
                 ("g2".to_string(), "b".to_string()),
             ]
         );
+    }
+
+    // ---------- v0.2.524：代理标签脱敏清洗 ----------
+
+    #[test]
+    fn mask_proxy_label_strips_credentials_and_keeps_normal_labels() {
+        use super::mask_proxy_label;
+        // 空值 / 纯空白 → direct（旧口径不变）。
+        assert_eq!(mask_proxy_label(None), "direct");
+        assert_eq!(mask_proxy_label(Some("")), "direct");
+        assert_eq!(mask_proxy_label(Some("   ")), "direct");
+        // 正常 URL：不含凭据，保留 scheme://host[:port]（逐字节不变）。
+        assert_eq!(mask_proxy_label(Some("http://127.0.0.1:7890")), "http://127.0.0.1:7890");
+        assert_eq!(
+            mask_proxy_label(Some("http://user:secret@proxy.example.com:8080/path")),
+            "http://proxy.example.com:8080"
+        );
+        assert_eq!(
+            mask_proxy_label(Some("https://user:pass@proxy.example.com")),
+            "https://proxy.example.com"
+        );
+        // 非 URL 回退：只取最后一个 @ 之后并截断到 48 字符，绝不泄露前半段凭据。
+        let fallback = mask_proxy_label(Some("user:secret@1.2.3.4:8080"));
+        assert_eq!(fallback, "1.2.3.4:8080");
+        assert!(!fallback.contains("secret"));
+        let long = format!("user:secret@{}", "a".repeat(200));
+        let clipped = mask_proxy_label(Some(&long));
+        assert_eq!(clipped.chars().count(), 48);
+        assert!(!clipped.contains("secret"));
+        // 只有一个 @ 且无凭据的裸字符串原样返回。
+        assert_eq!(mask_proxy_label(Some("1.2.3.4:8080")), "1.2.3.4:8080");
     }
 }

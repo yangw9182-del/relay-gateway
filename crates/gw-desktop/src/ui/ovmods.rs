@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.524：图表第二十八轮细节精修（复核 v0.2.523；本文件不新建 egui Id、旧处数保持 22 不变，无新增常驻重绘）——
+//! - traffic 明细视图（detail）窄宽（260–420px）截断与重叠：
+//!   ① 表头「成功」「失败」裁剪框在极窄内容区（< ~132px）左界 > 右界的反向矩形会把列名整段裁掉 → 统一 `.max(min + 1.0)` 守非退化，
+//!      并在锚点 x 落入窗内时按原 x_ok_col / x_fail_col 右对齐（常规宽度像素不变）；
+//!   ② 成功 / 失败 / 成功率三列单元格与表头共用同一组裁剪边界，fit_text 预算改按裁剪框实际宽（旧 ok_w − 4 在窄卡可大于裁剪窗被切半截），
+//!      裁剪框退化或锚点距左界 < 6px（锚点落在窗外）时跳过该单元格，读数不再整段消失；成功率列表头与单元格补裁剪框（旧式无裁剪）；
+//!   ③ 行尾「其余 N 个时间桶…」脚注按内容宽 fit_text 并在裁剪窗内居中，窄卡不再被左右各 8px 裁掉首尾字（文案不变）；
+//! - kpi 瓦片极窄宽：标题按「图标芯片左缘 − 4px 气口 − 左起 15px」fit_text 截断（旧式 11.5pt 标题伸进芯片下方被压住）；
+//!   主读数按「瓦片宽 − 24px」fit_text（如 123.4M 在 < 100px 瓦片上不越右缘）；提示行预算下限 8px（旧式 cw < 42 时喂进负宽）；
+//! - 复核确认：traffic 环形旁注两行切换（< 112px）、health 环形 / 图例 / Top5 窄宽降级（< 240px）、connect 卡片极窄（< 110 / 92 / 146px）路径、
+//!   health 明细末行判定与 vmax 上限、空闲重绘仅缓动未到位（差 > 0.3）时请求，均与注释一致，本轮不改布局尺寸常量与 tooltip 文案。
 //! v0.2.523：图表第二十七轮细节精修（复核 v0.2.522，配合 ovcharts.rs；本轮 ovmods.rs 仅复核、无代码改动）——
 //! - 复核 traffic 环形宽布局旁注卡：`two_line = 宽度 < 112px` 先接管了极窄列，侧卡实际只在宽 ≥ 112px 时绘制，
 //!   此时 v0.2.522 的 vt_budget ≤ w − 46 与键列 18px 下限均满足（106px 处两档恰好相接，键尾与值首不重叠）；
@@ -619,9 +630,12 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             pt::paint_tex_cr(p, &app.grads.kpi_band, draw, CornerRadius::same(pt::R_CARD), Stroke::NONE);
         }
         pt::top_hl(p, draw, pt::R_CARD, dark, 0.95);
-        pt::tl(p, label, draw.min.x + 15.0, draw.min.y + 19.0, 11.5, true, col.muted);
         // 图标容器：渐变高光底 + 语义色细边 + 彩色投影 + 顶部高光
         let ib = Rect::from_min_size(Pos2::new(draw.max.x - 44.0, draw.min.y + 11.0), Vec2::splat(30.0));
+        // v0.2.524：极窄瓦片（宽 < ~140px）标题按「芯片左缘 − 4px 气口 − 左起 15px」截断，不再伸到图标芯片下方被压住；
+        // 常规宽度预算 ≥ 标题实测宽，结果与原排版一致。
+        let lab_budget = (ib.min.x - 4.0 - (draw.min.x + 15.0)).max(8.0);
+        pt::tl(p, &fit_text(p, label, lab_budget, &pt::bold_font(11.5)), draw.min.x + 15.0, draw.min.y + 19.0, 11.5, true, col.muted);
         pt::glow(p, ib, 9, tone.c500(), if dark { 0.28 + 0.14 * lift_e } else { 0.16 + 0.10 * lift_e }, 8);
         pt::shadow(p, ib, 9, [0, 2], 5, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
         pt::paint_tex(
@@ -646,6 +660,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let vtxt = if *val >= 10000.0 || label == &"活跃站点" { fmt_compact(v) } else { group_num(v.round() as i64) };
         let vy = draw.min.y + 52.0;
         let vfont = pt::bold_font(if cw < 150.0 { 23.0 } else { 30.0 });
+        // v0.2.524：超大读数（如 123.4M）在极窄瓦片（宽 < ~100px）下按「瓦片宽 − 24px」fit_text 截断，不再越出瓦片右缘。
+        let vtxt = fit_text(p, &vtxt, (cw - 24.0).max(16.0), &vfont);
         let vw = pt::tw(p, &vtxt, &vfont);
         p.text(Pos2::new(draw.min.x + 15.0, vy), Align2::LEFT_CENTER, &vtxt, vfont, col.ink);
         if !total.is_empty() {
@@ -656,7 +672,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             }
         }
         let hf = pt::ui_font(11.0);
-        let hint_show = fit_text(p, hint, cw - 42.0, &hf);
+        // v0.2.524：提示行可用宽下限 8px（旧式 cw < 42px 时为负预算），极窄瓦片不再把 fit_text 喂进负宽。
+        let hint_show = fit_text(p, hint, (cw - 42.0).max(8.0), &hf);
         let hy = draw.max.y - 19.0;
         p.text(Pos2::new(draw.min.x + 15.0, hy), Align2::LEFT_CENTER, clean_inline(&hint_show), hf, col.muted);
         // 底部进度条：有比例数据的瓦片绘制语义色进度轨道
@@ -1228,14 +1245,25 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let time_clip = Rect::from_min_max(Pos2::new(head.min.x + 6.0, head.min.y), Pos2::new(time_right, head.max.y));
             // v0.2.517：明细表头在深色主题改用 tip_sub_c（与图例 / 浮层副文同口径），极暗底 10.6pt 列名更清晰；浅色仍为 muted。
             let head_c = ch::tip_sub_c(col);
+            // v0.2.524：表头裁剪框统一用 `.max(min + 1.0)` 守住非退化（极窄内容区 < ~132px 时旧式左界 > 右界的反向矩形会把列名整段裁掉）。
             let tp_head = p.with_clip_rect(time_clip);
             tp_head.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), head_c);
-            let hp_ok = p.with_clip_rect(Rect::from_min_max(Pos2::new((x_ok_col - dc.ok_w).max(head.min.x + 26.0), head.min.y), Pos2::new((x_fail_col - 2.0).max(x_ok_col), head.max.y)));
-            hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), head_c);
-            let hp_fail = p.with_clip_rect(Rect::from_min_max(Pos2::new((x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0), head.min.y), Pos2::new(if show_pct { (x_pct_col - 2.0).max(x_fail_col) } else { head.max.x }, head.max.y)));
-            hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), head_c);
+            let hok_l = (x_ok_col - dc.ok_w).max(head.min.x + 26.0);
+            let hok_r = (x_fail_col - 2.0).max(x_ok_col);
+            let hp_ok = p.with_clip_rect(Rect::from_min_max(Pos2::new(hok_l, head.min.y), Pos2::new(hok_r.max(hok_l + 1.0), head.max.y)));
+            if hok_r > hok_l + 1.0 && x_ok_col > hok_l + 6.0 {
+                hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), head_c);
+            }
+            let hfail_l = (x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0);
+            let hfail_r = if show_pct { (x_pct_col - 2.0).max(x_fail_col) } else { head.max.x };
+            let hp_fail = p.with_clip_rect(Rect::from_min_max(Pos2::new(hfail_l, head.min.y), Pos2::new(hfail_r.max(hfail_l + 1.0), head.max.y)));
+            if hfail_r > hfail_l + 1.0 && x_fail_col > hfail_l + 6.0 {
+                hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), head_c);
+            }
             if show_pct {
-                p.text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), head_c);
+                // v0.2.524：成功率列表头与单元格同窗裁剪（[x_fail_col + 1, x_pct_col]），窄卡不再与失败列读数相碰。
+                let pct_h_clip = Rect::from_min_max(Pos2::new((x_fail_col + 1.0).min(x_pct_col - 1.0), head.min.y), Pos2::new(x_pct_col.max(head.min.x + 1.0), head.max.y));
+                p.with_clip_rect(pct_h_clip).text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), head_c);
             }
             // 表头列语义提示（不改常驻排版；悬停表头看口径）。
             let _ = ui.interact(
@@ -1274,24 +1302,37 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
                 let bt = b.1 + b.2;
                 // v0.2.505：单元格按列预算裁剪 + fit_text，读数不会溢出到相邻列。
+                // v0.2.524：成功 / 失败 / 成功率三列读数与表头共用同一组裁剪边界，fit_text 预算改按裁剪框实际宽（旧式 ok_w - 4 在窄卡可大于裁剪窗，
+                // 读数被裁半截）；极窄内容区下裁剪框退化（右 ≤ 左 + 1）时跳过该单元格，不再让裁剪把数值锚点切在窗外整段消失。
                 let row_clip = |x0: f32, x1: f32| Rect::from_min_max(Pos2::new(x0, row.min.y), Pos2::new(x1.max(x0 + 1.0), row.max.y));
-                let tp = p.with_clip_rect(row_clip(body.min.x + 6.0, time_right));
-                let ttxt = fit_text(p, &fmt_hm(b.0), (time_right - (body.min.x + 13.0) - 2.0).max(12.0), &f);
+                let time_r = time_right.max(body.min.x + 7.0);
+                let tp = p.with_clip_rect(row_clip(body.min.x + 6.0, time_r));
+                let ttxt = fit_text(p, &fmt_hm(b.0), (time_r - (body.min.x + 13.0) - 2.0).max(12.0), &f);
                 tp.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, &ttxt, f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
-                let ok_s = fit_text(p, &fmt_int(b.1 as i64), (dc.ok_w - 4.0).max(12.0), &fm);
-                let ok_p = p.with_clip_rect(row_clip((x_ok_col - dc.ok_w).max(body.min.x + 24.0), (x_fail_col - 3.0).max(x_ok_col)));
-                ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
-                let fail_s = fit_text(p, &fmt_int(b.2 as i64), (dc.fail_w - 4.0).max(12.0), &fm);
+                let ok_l = (x_ok_col - dc.ok_w).max(body.min.x + 24.0);
+                let ok_r = (x_fail_col - 3.0).max(x_ok_col);
+                if ok_r > ok_l + 1.0 && x_ok_col > ok_l + 6.0 {
+                    let ok_s = fit_text(p, &fmt_int(b.1 as i64), (x_ok_col - ok_l - 2.0).max(12.0), &fm);
+                    let ok_p = p.with_clip_rect(row_clip(ok_l, ok_r));
+                    ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
+                }
+                let fail_l = (x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0);
                 let fail_r = if show_pct { (x_pct_col - dc.pct_w - 3.0).max(x_fail_col) } else { body.max.x - 1.0 };
-                let fail_p = p.with_clip_rect(row_clip((x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0), fail_r));
-                fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                if fail_r > fail_l + 1.0 && x_fail_col > fail_l + 6.0 {
+                    let fail_s = fit_text(p, &fmt_int(b.2 as i64), (x_fail_col - fail_l - 2.0).max(12.0), &fm);
+                    let fail_p = p.with_clip_rect(row_clip(fail_l, fail_r));
+                    fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                }
                 if show_pct {
+                    // v0.2.524：成功率列补裁剪框（与表头「成功率」同列右对齐，跨度 [x_fail_col+1, x_pct_col]，与失败列 1px 气口相同）。
+                    let pct_clip = Rect::from_min_max(Pos2::new((x_fail_col + 1.0).min(x_pct_col - 1.0), row.min.y), Pos2::new(x_pct_col.max(body.min.x + 1.0), row.max.y));
+                    let pp = p.with_clip_rect(pct_clip);
                     if bt > 0.0 {
                         let pct = (b.1 / bt * 100.0).clamp(0.0, 100.0);
                         let pc = if pct >= 85.0 { Tone::Green.c500() } else if pct >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
-                        p.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, ch::fmt_pct_auto(pct), fm.clone(), pt::mix(pc, col.ink, if dark_d { 0.22 } else { 0.30 }));
+                        pp.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, ch::fmt_pct_auto(pct), fm.clone(), pt::mix(pc, col.ink, if dark_d { 0.22 } else { 0.30 }));
                     } else {
-                        p.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, "—", fm.clone(), pt::a(col.muted, 0.55));
+                        pp.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, "—", fm.clone(), pt::a(col.muted, 0.55));
                     }
                 }
                 if (yy + rh * 0.5 + 1.0) <= body.max.y {
@@ -1307,9 +1348,14 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
             } else if rows_drawn < rows_total && rows_drawn <= 2 {
                 // 有效行很少时补一行弱化的省略提示，避免看起来像数据丢了。
+                // v0.2.524：脚注按内容宽 fit_text 并在裁剪窗内居中（窄内容区不再被裁剪窗左右各 8px 切掉首尾字），文字与旧文案一致。
                 let ny = (yy + 2.0).min(body.max.y - 4.0);
-                let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(body.min.x + 8.0, ny - 7.0), Pos2::new(body.max.x - 8.0, ny + 7.0)));
-                ot.text(Pos2::new(body.center().x, ny), Align2::CENTER_CENTER, format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), pt::ui_font(10.0), pt::a(col.muted, 0.70));
+                let of = pt::ui_font(10.0);
+                let otxt = fit_text(p, &format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), (body.width() - 16.0).max(8.0), &of);
+                let ol = (body.min.x + 8.0).min(body.max.x - 1.0);
+                let or = (body.max.x - 8.0).max(ol + 1.0);
+                let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
+                ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, pt::a(col.muted, 0.70));
             }
             if hover_row.is_some() && ui.ctx().input(|i| i.pointer.is_moving() || i.pointer.any_down() || i.pointer.time_since_last_movement() < 0.12) {
                 // 仅在指针移动 / 按键时请求重绘，保证指针移出后行高亮立刻清除且静止悬停零重绘。

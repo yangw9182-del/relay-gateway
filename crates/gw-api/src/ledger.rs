@@ -56,6 +56,22 @@ fn finite_or_zero(v: f64) -> f64 {
     }
 }
 
+/// v0.2.524：美元→人民币换算（成本 × 汇率），结果非有限（外部手改 ledger_config.json
+/// 写入超大汇率 / NaN，或极大成本相乘溢出）时归零，保证 JSON 字段恒为有限数字。
+fn cny_of(cost: f64, fx: f64) -> f64 {
+    finite_or_zero(finite_or_zero(cost) * finite_or_zero(fx))
+}
+
+/// v0.2.524：汇率归一（读取配置时防御性处理：非有限或非正汇率回落缺省 7.25；
+/// 正常有限正汇率原样返回）。
+fn norm_fx(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        default_fx()
+    }
+}
+
 /// v0.2.510：成功率百分比（0–100，保留 1 位小数），分母为 0 返回 0。
 fn ok_pct_of(ok: u64, total: u64) -> f64 {
     if total == 0 {
@@ -526,10 +542,13 @@ impl LedgerStore {
     pub fn estimate_cost_usd(&self, model: &str, prompt: u64, comp: u64, cached: u64) -> f64 {
         let lower = model.trim().to_ascii_lowercase();
         if let Some(p) = self.cfg.read().custom_prices.get(&lower) {
-            return (prompt as f64 * p.input_per_1m
-                + comp as f64 * p.output_per_1m
-                + cached as f64 * p.cache_read_per_1m)
-                / 1_000_000.0;
+            // v0.2.524：自定义单价可能被手改成 NaN/Inf 或极大值，估算结果统一归一为有限数。
+            return finite_or_zero(
+                (prompt as f64 * p.input_per_1m
+                    + comp as f64 * p.output_per_1m
+                    + cached as f64 * p.cache_read_per_1m)
+                    / 1_000_000.0,
+            );
         }
         let guard = self.pricing.read();
         if let Some(map) = guard.as_ref() {
@@ -542,10 +561,12 @@ impl LedgerStore {
                     .map(|(_, v)| v)
             });
             if let Some(p) = hit {
-                return (prompt as f64 * p.input_per_1m
-                    + comp as f64 * p.output_per_1m
-                    + cached as f64 * p.cache_read_per_1m)
-                    / 1_000_000.0;
+                return finite_or_zero(
+                    (prompt as f64 * p.input_per_1m
+                        + comp as f64 * p.output_per_1m
+                        + cached as f64 * p.cache_read_per_1m)
+                        / 1_000_000.0,
+                );
             }
         }
         0.0
@@ -621,7 +642,8 @@ impl LedgerStore {
         let recent_limit = limit.clamp(1, Self::RECENT_MAX_LIMIT);
         let recent_offset = offset.min(i64::MAX as usize);
         let db_path = self.cfg_dir.join("usage_ledger.db");
-        let fx = self.cfg.read().usd_cny_rate;
+        // v0.2.524：配置从手改 JSON 读入时可能带 NaN/Inf/非正汇率，先归一再参与换算/回显。
+        let fx = norm_fx(self.cfg.read().usd_cny_rate);
         if !db_path.is_file() {
             let mut pricing: Vec<ModelPriceEntry> = self
                 .pricing
@@ -678,7 +700,8 @@ impl LedgerStore {
                         "prompt_tokens": pt,
                         "completion_tokens": ct,
                         "cost_usd": cost,
-                        "cost_cny": cost * fx,
+                        // v0.2.524：极大成本 × 汇率溢出成 +Inf 时归零，不再序列化成 null。
+                        "cost_cny": cny_of(cost, fx),
                         "avg_ttft_ms": finite_or_zero(ttft).round() as i64,
                     }))
                 },
@@ -699,7 +722,7 @@ impl LedgerStore {
                     "prompt_tokens": r.get::<_, i64>(2)?,
                     "completion_tokens": r.get::<_, i64>(3)?,
                     "cost_usd": cost,
-                    "cost_cny": cost * fx,
+                    "cost_cny": cny_of(cost, fx),
                     "avg_ms": finite_or_zero(r.get::<_, f64>(5)?).round() as i64,
                 }))
             })
@@ -726,7 +749,7 @@ impl LedgerStore {
                     "success_pct": ok_pct_of(ok_u, req_u),
                     "fail": req_u.saturating_sub(ok_u),
                     "cost_usd": cost,
-                    "cost_cny": cost * fx,
+                    "cost_cny": cny_of(cost, fx),
                     "avg_ms": finite_or_zero(r.get::<_, f64>(4)?).round() as i64,
                 }))
             })
@@ -1283,5 +1306,97 @@ mod tests {
         store2.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    // ---------- v0.2.524：账本汇率/成本换算非有限防护 ----------
+
+    #[test]
+    fn ledger_cny_and_fx_helpers_stay_finite_for_extreme_inputs() {
+        // 正常有限值逐位不变。
+        assert_eq!(cny_of(0.5, 7.0), 3.5);
+        assert_eq!(cny_of(0.0, 7.0), 0.0);
+        assert_eq!(norm_fx(7.25), 7.25);
+        assert_eq!(norm_fx(7.0), 7.0);
+        // 非有限 / 非正汇率回落缺省 7.25。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert_eq!(norm_fx(bad), default_fx(), "norm_fx({bad})");
+        }
+        // 溢出乘以 / 非有限输入归零，不把 NaN/Inf 外泄到 JSON。
+        assert_eq!(cny_of(f64::MAX, 1.0e10), 0.0);
+        assert_eq!(cny_of(f64::INFINITY, 7.0), 0.0);
+        assert_eq!(cny_of(f64::NAN, 7.0), 0.0);
+        assert_eq!(cny_of(1.0, f64::INFINITY), 0.0);
+        assert!(cny_of(1.0e308, 7.25).is_finite());
+    }
+
+    #[test]
+    fn ledger_analytics_sanitizes_overflowing_cost_cny_and_custom_price() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_ledger_524_cny_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        {
+            let conn = init_db(&dir.join("usage_ledger.db")).expect("init db");
+            // 外部写入极大但有限的成本：cost_usd 有限，cost_usd × 汇率 溢出为 +Inf。
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (1,'p','a','m_extreme','chat',1,1,0,10,20,1,1e308,NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_ledger (ts,provider,account,model,protocol,prompt_tokens,completion_tokens,cached_tokens,ttft_ms,total_ms,ok,cost_usd,extra) VALUES (2,'p','a','m_normal','chat',1,1,0,10,20,1,0.25,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, Some(7.0)).unwrap();
+        let v = store.query_analytics().expect("analytics");
+        // 汇总：单行 1e308 * 7 溢出 → 0.0，不出现 null。
+        assert!(
+            v["overview"]["cost_usd"].as_f64().is_some_and(|c| c > 1.0e307),
+            "cost_usd 原值保留有限大数: {v}"
+        );
+        assert_eq!(v["overview"]["cost_cny"], 0.0, "cost_cny 溢出归零");
+        assert!(v["overview"]["cost_cny"].is_number(), "cost_cny 必须是有限数字: {v}");
+        let bm = v["by_model"].as_array().unwrap();
+        let ext = bm.iter().find(|r| r["model"] == "m_extreme").expect("m_extreme");
+        assert_eq!(ext["cost_cny"], 0.0, "溢出行 cost_cny 归零");
+        assert!(bm.iter().all(|r| r["cost_cny"].is_number()), "by_model.cost_cny 均为数字: {v}");
+        let bp = v["by_provider"].as_array().unwrap();
+        assert!(bp.iter().all(|r| r["cost_cny"].is_number()), "by_provider.cost_cny 均为数字: {v}");
+        // 自定义单价被写成 NaN / Inf / 负数溢出组合时估算归零，不污染 record。
+        {
+            let mut c = store.cfg.write();
+            c.custom_prices.insert(
+                "nan-price".into(),
+                ModelPriceEntry {
+                    id: "nan-price".into(),
+                    provider: "local".into(),
+                    context_window: 0,
+                    input_per_1m: f64::NAN,
+                    output_per_1m: 1.0,
+                    cache_read_per_1m: 0.0,
+                },
+            );
+            c.custom_prices.insert(
+                "huge-price".into(),
+                ModelPriceEntry {
+                    id: "huge-price".into(),
+                    provider: "local".into(),
+                    context_window: 0,
+                    input_per_1m: f64::MAX,
+                    output_per_1m: f64::MAX,
+                    cache_read_per_1m: f64::MAX,
+                },
+            );
+        }
+        assert_eq!(store.estimate_cost_usd("nan-price", 1_000_000, 0, 0), 0.0);
+        let huge = store.estimate_cost_usd("huge-price", u64::MAX, u64::MAX, u64::MAX);
+        assert!(huge.is_finite(), "极大单价估算必须有限，实际 {huge}");
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
