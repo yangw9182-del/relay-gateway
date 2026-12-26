@@ -4146,6 +4146,15 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bx0, rect.max.y - 1.6), Vec2::new((bxm - bx0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ba));
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bxm, rect.max.y - 1.6), Vec2::new((bx1 - bxm).max(1.0), 1.0)), pt::a(col.accent, ba), pt::a(col.accent, 0.0));
     }
+    // 右侧：下一页 / 页码 / 上一页，右对齐（几何常量提前计算，供左侧文案避让使用）
+    let bh = 26.0;
+    let pw = 64.0;
+    let gap = 6.0;
+    let next_x = rect.max.x - 8.0 - pw;
+    let prev_x = next_x - gap - pw;
+    // 页码胶囊（上一页/下一页 中间）
+    let chip_w = 72.0;
+    let chip_x = prev_x - gap - chip_w;
     // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
     let f = pt::ui_font(12.0);
     let fb = pt::bold_font(12.0);
@@ -4158,13 +4167,19 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         (&group_num(total as i64), true, col.ink),
         (" 条", false, col.muted),
     ];
-    for (txt, bold, fg) in segs.iter() {
-        let font = if *bold { fb.clone() } else { f.clone() };
-        p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, *txt, font, *fg);
-        x += pt::tw(&p, txt, &if *bold { fb.clone() } else { f.clone() });
+    // v0.2.528：窄容器下左侧区间文案不再伸入页码胶囊 —— 整段放不下时隐藏，完整信息仍由分页条悬停提示给出。
+    let left_need: f32 = segs
+        .iter()
+        .map(|(txt, bold, _)| pt::tw(&p, txt, &if *bold { fb.clone() } else { f.clone() }))
+        .sum();
+    let left_room = chip_x - 8.0 - x;
+    if left_need <= left_room {
+        for (txt, bold, fg) in segs.iter() {
+            let font = if *bold { fb.clone() } else { f.clone() };
+            p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, *txt, font.clone(), *fg);
+            x += pt::tw(&p, txt, &font);
+        }
     }
-    // 右侧：下一页 / 页码 / 上一页，右对齐
-    let bh = 26.0;
     let draw_btn = |ui: &mut Ui, x: f32, w: f32, label: &str, enable: bool, id: egui::Id, tip: &str| -> bool {
         let br = Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(w, bh));
         let (hov, held) = if enable {
@@ -4236,13 +4251,6 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
             false
         }
     };
-    let pw = 64.0;
-    let gap = 6.0;
-    let next_x = rect.max.x - 8.0 - pw;
-    let prev_x = next_x - gap - pw;
-    // 页码胶囊（上一页/下一页 中间）
-    let chip_w = 72.0;
-    let chip_x = prev_x - gap - chip_w;
     let cr = Rect::from_min_size(Pos2::new(chip_x, cy - bh * 0.5), Vec2::new(chip_w, bh));
     // v0.2.460：页码胶囊重做——强调色柔光 + 顶部高光 + 细描边 + 左侧刻度条。
     pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
@@ -7640,16 +7648,28 @@ impl NativeApp {
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "站点 / 今日成功", &format!("{} / {}", group_num(jint(&ck, "sites")), group_num(jint(&ck, "ok_today"))), &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), col.accent);
+            // v0.2.528：与调用历史 KPI 同口径 —— 数据未加载或计数为零时降为 muted，避免空态仍亮强调色。
+            let ck_sites = jint(&ck, "sites");
+            let ck_ok = jint(&ck, "ok_today");
+            let ck0_tint = if ck_sites > 0 || ck_ok > 0 { col.accent } else { col.muted };
+            kpi(&mut cols[0], col, "站点 / 今日成功", &format!("{} / {}", group_num(ck_sites), group_num(ck_ok)), &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), ck0_tint);
             let ck_fail = jint(&ck, "failing");
             let ck_running = jbool(&ck, "running");
             let ck_deg = jbool(&ck, "degraded");
-            let ck_tint = if ck_fail == 0 && !ck_running && !ck_deg { col.ok() } else { col.warn() };
+            let ck_tint = if ck.is_null() {
+                col.muted
+            } else if ck_fail == 0 && !ck_running && !ck_deg {
+                col.ok()
+            } else {
+                col.warn()
+            };
             kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", group_num(ck_fail), if ck_running { "是" } else { "否" }), &format!("降级 {}", if ck_deg { "是" } else { "否" }), ck_tint);
             let ck_today = jf(&ck, "today_in");
             let ck_today_tint = if ck_today > 0.0 { col.ok() } else { col.muted };
             kpi(&mut cols[2], col, "今日入账", &format!("+{}", fmt_money(ck_today)), &format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance"))), ck_today_tint);
-            kpi(&mut cols[3], col, "估算 Token", &group_num((jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64), &format!("大额站点 {}", group_num(jint(&ck, "big_count"))), col.info());
+            let ck_tok = (jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64;
+            let ck3_tint = if ck_tok > 0 { col.info() } else { col.muted };
+            kpi(&mut cols[3], col, "估算 Token", &group_num(ck_tok), &format!("大额站点 {}", group_num(jint(&ck, "big_count"))), ck3_tint);
         });
         ui.add_space(10.0);
         let mut q = self.q_sites.clone();
@@ -7698,7 +7718,13 @@ impl NativeApp {
         card(ui, col, |ui| {
             let rows = jarr(&data, "data");
             if rows.is_empty() {
-                empty_hint(ui, col, data.is_null(), "没有匹配的签到站点");
+                // v0.2.528：筛选无命中时数据已加载完成，不再走骨架屏 / 每帧重绘；区分「筛选无结果」与「暂无数据」。
+                let filtered = !self.q_sites.trim().is_empty() || self.sites_filter != 0;
+                if filtered && !data.is_null() {
+                    empty_hint(ui, col, false, "没有符合当前搜索或筛选条件的签到站点（可清空后重试）");
+                } else {
+                    empty_hint(ui, col, data.is_null(), "暂无签到站点");
+                }
             } else {
                 egui::Grid::new("tbl_sites").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "类型", "账号", "今日", "余额", "估算 Token", "最近运行", "状态"] {
@@ -8564,7 +8590,9 @@ impl NativeApp {
                 let tp_n = tools_n + pages_n;
                 let tp_tint = if tp_n > 0 { col.ok() } else { col.muted };
                 let tp_sub = if tp_n > 0 { "已启用的工具与页面" } else { "暂无已启用的工具与页面" };
-                kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n)), col.accent);
+                // v0.2.528：已安装为零时 KPI 降 muted，与调用历史 / 签到中心空态口径一致。
+                let inst_tint = if installed_n > 0 { col.accent } else { col.muted };
+                kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n)), inst_tint);
                 kpi(&mut cols[1], col, "插件市场", &group_num(market_n), mkt_sub, mkt_tint);
                 kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", group_num(tools_n), group_num(pages_n)), tp_sub, tp_tint);
                 kpi(
@@ -8664,7 +8692,9 @@ impl NativeApp {
                     .filter(|p| needle.is_empty() || jstr(p, "package").to_lowercase().contains(&needle) || jstr(p, "name").to_lowercase().contains(&needle))
                     .collect();
                 if list.is_empty() {
-                    empty_hint(ui, col, false, "暂无已安装插件");
+                    // v0.2.528：区分搜索无结果与本机暂无已安装插件。
+                    let msg = if !needle.is_empty() { "没有符合当前搜索条件的已安装插件" } else { "暂无已安装插件" };
+                    empty_hint(ui, col, false, msg);
                 }
                 for p in list {
                     let pkg = jstr(p, "package").to_string();
@@ -9004,7 +9034,9 @@ impl NativeApp {
                     .collect();
                 let shown = list.len().min(self.market_show);
                 if list.is_empty() {
-                    empty_hint(ui, col, false, "没有匹配的插件");
+                    // v0.2.528：区分搜索无结果与市场暂无可用插件。
+                    let msg = if needle.is_empty() { "社区市场暂无可安装插件" } else { "没有符合当前搜索条件的插件" };
+                    empty_hint(ui, col, false, msg);
                 }
                 for p in list.iter().take(shown) {
                     let pkg = jstr(p, "package").to_string();

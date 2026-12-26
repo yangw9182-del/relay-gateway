@@ -85,7 +85,9 @@ pub fn export_encrypted_bundle(cfg_dir: &Path, passphrase: &str) -> Result<Strin
     salt.copy_from_slice(&uuid1.as_bytes()[..16]);
     nonce_bytes.copy_from_slice(&uuid2.as_bytes()[..12]);
 
-    let key = derive_key32(passphrase, &salt);
+    // v0.2.528：长度校验已按 trim 后口径，派生密钥同样使用 trim 后的口令，
+    // 避免 `"  secret  "` 与 `"secret"` 校验一致却生成两把不同密钥。
+    let key = derive_key32(passphrase.trim(), &salt);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), gz.as_slice())
@@ -106,6 +108,11 @@ pub fn import_encrypted_bundle(
     bundle_json: &str,
     passphrase: &str,
 ) -> Result<Vec<String>, String> {
+    // v0.2.528：导入侧与导出侧同口径校验并 trim 口令（空白口令此前会直接参与派生）。
+    if passphrase.trim().len() < 4 {
+        return Err("备份口令长度至少 4 个字符".into());
+    }
+    let passphrase = passphrase.trim();
     let env: EncryptedEnvelope =
         serde_json::from_str(bundle_json).map_err(|e| format!("备份格式解析失败: {e}"))?;
     if env.magic != BACKUP_MAGIC {
@@ -371,5 +378,38 @@ mod tests {
         let restored = import_encrypted_bundle(&dir2, &ok_bundle, "secret-1234").unwrap();
         assert!(restored.contains(&"routing_policy.json".to_string()));
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// v0.2.528：口令首尾空白在导入导出两侧同口径 trim；过短口令双向拒绝。
+    #[test]
+    fn backup_passphrase_is_trimmed_consistently_and_short_rejected() {
+        let dir = std::env::temp_dir().join(format!("gw_bak_trim_in_{}", std::process::id()));
+        let out_dir = std::env::temp_dir().join(format!("gw_bak_trim_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("routing_policy.json"), "{\"strategy\":\"smart\"}").unwrap();
+
+        // 导出用带首尾空白口令，导入用 trim 后口令可解开；反之亦然。
+        let bundle = export_encrypted_bundle(&dir, "  secret-1234  ").unwrap();
+        let restored = import_encrypted_bundle(&out_dir, &bundle, "secret-1234").unwrap();
+        assert!(restored.contains(&"routing_policy.json".to_string()));
+        let bundle2 = export_encrypted_bundle(&dir, "secret-1234").unwrap();
+        let out2 = std::env::temp_dir().join(format!("gw_bak_trim_out2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out2);
+        let restored2 = import_encrypted_bundle(&out2, &bundle2, "  secret-1234  ").unwrap();
+        assert!(restored2.contains(&"routing_policy.json".to_string()));
+
+        // 空白或 trim 后不足 4 字符的口令导出 / 导入都拒绝，且拒绝时不得落盘。
+        for bad in ["", "   ", "  ab  ", "abc"] {
+            assert!(export_encrypted_bundle(&dir, bad).is_err(), "export {bad:?}");
+            assert!(
+                import_encrypted_bundle(&out_dir, &bundle, bad).is_err(),
+                "import {bad:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&out2);
     }
 }

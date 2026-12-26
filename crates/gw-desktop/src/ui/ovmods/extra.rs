@@ -1243,7 +1243,13 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     let enabled_flag = jbool(&d.stats, "ledger_enabled");
     let by = jarr(ledger, "by_model");
     let mut rows_v: Vec<&Value> = by.iter().collect();
-    rows_v.sort_by(|a, b| jf(b, "requests").partial_cmp(&jf(a, "requests")).unwrap_or(std::cmp::Ordering::Equal));
+    // v0.2.528：并列时按模型名升序做二级键，与后端 by_model 排序口径一致，避免并列行顺序随输入抖动。
+    rows_v.sort_by(|a, b| {
+        jf(b, "requests")
+            .partial_cmp(&jf(a, "requests"))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| jstr(a, "model").cmp(&jstr(b, "model")))
+    });
     let sub = if by.is_empty() {
         if enabled || enabled_flag { "暂无用量记录".to_string() } else { "启用用量账本后可看按模型统计".to_string() }
     } else {
@@ -1265,7 +1271,9 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let name = jstr(m, "model").to_string();
+            // v0.2.528：模型名为空时与热门调度 / 免费模型同口径回退，并给空缺行兜底标签避免图例空白。
+            let raw_model = jstr(m, "model");
+            let name = if raw_model.is_empty() { "（未知模型）".to_string() } else { raw_model.to_string() };
             let req = jf(m, "requests");
             let ms = jf(m, "avg_ms");
             // v0.2.501：明细模式追加「请求占比」，与 mode_chart 右上角百分比口径一致。
@@ -1323,7 +1331,12 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
             map.push((key_s, 1.0));
         }
     }
-    map.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // v0.2.528：并列时按原因名升序做二级键，失败次数相同的分类不再随输入顺序漂移。
+    map.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let sub = if total_fail > 0.0 { format!("最近 {} 次失败 · 按原因归类", fmt_int(total_fail as i64)) } else { "最近调用中暂无失败".to_string() };
     let body_top = head(app, ui, col, p, r, key, "失败诊断", &sub, &["bar", "column", "donut", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
@@ -1361,7 +1374,21 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
 #[allow(clippy::too_many_arguments)]
 fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
     let mut free: Vec<&Value> = d.models.iter().filter(|m| jbool(m, "free")).collect();
-    free.sort_by(|a, b| jf(b, "accounts_alive").partial_cmp(&jf(a, "accounts_alive")).unwrap_or(std::cmp::Ordering::Equal));
+    // v0.2.528：并列时按模型名（空则 key）升序，与明细行命名口径一致，保证免费模型榜顺序稳定。
+    free.sort_by(|a, b| {
+        let an = {
+            let m = jstr(a, "model");
+            if m.is_empty() { jstr(a, "key") } else { m }
+        };
+        let bn = {
+            let m = jstr(b, "model");
+            if m.is_empty() { jstr(b, "key") } else { m }
+        };
+        jf(b, "accounts_alive")
+            .partial_cmp(&jf(a, "accounts_alive"))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| an.cmp(bn))
+    });
     let total_alive: f64 = free.iter().map(|m| jf(m, "accounts_alive")).sum();
     let sub = format!("{} 个免费模型 · {} 个活号可用", fmt_int(free.len() as i64), fmt_int(total_alive as i64));
     let body_top = head(app, ui, col, p, r, key, "免费模型", &sub, &["bar", "column", "donut", "detail"], mode, out);
@@ -1413,7 +1440,13 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let requests = jf(&ov, "requests");
     let rate = jf(ledger, "usd_cny_rate");
     let mut models: Vec<&Value> = jarr(ledger, "by_model").iter().filter(|m| jf(m, "cost_cny") > 0.0).collect();
-    models.sort_by(|a, b| jf(b, "cost_cny").partial_cmp(&jf(a, "cost_cny")).unwrap_or(std::cmp::Ordering::Equal));
+    // v0.2.528：并列时按模型名升序做二级键，成本相同的模型顺序稳定。
+    models.sort_by(|a, b| {
+        jf(b, "cost_cny")
+            .partial_cmp(&jf(a, "cost_cny"))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| jstr(a, "model").cmp(&jstr(b, "model")))
+    });
     // v0.2.501：副标题追加「均次花费」，直观看出成本结构；请求数为 0 时省略。
     let sub = if requests > 0.0 {
         format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 均 ¥{:.3}/次 · 汇率 {rate:.2}", fmt_int(requests as i64), cost_cny / requests.max(1.0))
@@ -1439,7 +1472,9 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let name = jstr(m, "model").to_string();
+            // v0.2.528：模型名为空时与热门调度 / 免费模型同口径兜底，避免图例空白。
+            let raw_model = jstr(m, "model");
+            let name = if raw_model.is_empty() { "（未知模型）".to_string() } else { raw_model.to_string() };
             let cny = jf(m, "cost_cny");
             // v0.2.501：明细模式追加「花费占比」，与底部汇总一致。
             let txt = if mode == "detail" && cost_cny > 0.0 {

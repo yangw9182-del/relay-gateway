@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.528：图表第三十二轮细节精修（复核 v0.2.527；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.527 未回退：vbar 柱顶读数胶囊 fit_w 夹紧 + 峰值碰撞矩形（L1439-1455）、stat_strip `avail_v` / `lab_avail` 统一 `reserve`（L621 / L643）均在原位；
+//! - vbar 悬停读数气泡尖角（约 L1622-1629）：旧式尖角固定在 `cx`，气泡被 `bub_cx` 夹进 rect 内后（首 / 末槽），尖角 6.4px 底边会偏出圆弧底边 →
+//!   改按 `bub_cx` 再夹在 `bub.min.x + 4.4 .. bub.max.x − 4.4`（气泡宽度 ≥ 24px，夹紧区间恒有效），尖角始终落在气泡底边上；
+//!   常规槽位 `bub_cx ≈ cx`，像素不变；
+//! - line_frame X 轴时间标签（约 L2120-2130）：极窄绘图区首 / 末 / 中间标签整串直绘在 rect 左右缘会被裁半截 →
+//!   首 / 末标签按 `plot.width − 2`、中间标签按抽稀步距 `step_w × every − 4`（下限 8px）`fit_text` 截断，常规宽度标签完整、像素不变。
 //! v0.2.527：图表第三十一轮细节精修（复核 v0.2.526；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.526 未回退：hbar w_cap（L1015）与标签预算 `(w_cap.min(159) − 19).clamp(12,140)`（L1016）、vbar 浮层 w_cap / 标签预算 / hw 宽（L1502-1515）、
 //!   empty_state cw 夹紧与 show_beacon / side_pad（L2706-2746）均在原位；v0.2.525 的 hbar 刻度压暗 0.02（L958）、vbar / line_frame Y 刻度 fit_text（L1167 / L2049）无回退；
@@ -1614,11 +1621,12 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let clear_top = !bub.expand2(Vec2::new(3.0, 2.0)).intersects(br);
             if clear_top && bub.min.y >= rect.min.y + 1.0 && bub.max.y + 3.5 <= base_y - 1.0 && bub.max.y + 3.5 <= anchor_y - 0.5 {
                 let ba = (0.35 + 0.65 * hw_hi).clamp(0.0, 1.0);
-                // 底部小尖角指向柱顶
+                // 底部小尖角指向柱顶（v0.2.528：贴近卡片边缘时气泡被夹在 rect 内，尖角改按气泡实际中心夹紧，避免越出气泡底边）
+                let tip_cx = bub_cx.clamp(bub.min.x + 4.4, bub.max.x - 4.4);
                 let tri = vec![
-                    Pos2::new(cx - 3.2, bub.max.y - 0.5),
-                    Pos2::new(cx + 3.2, bub.max.y - 0.5),
-                    Pos2::new(cx, bub.max.y + 3.2),
+                    Pos2::new(tip_cx - 3.2, bub.max.y - 0.5),
+                    Pos2::new(tip_cx + 3.2, bub.max.y - 0.5),
+                    Pos2::new(tip_cx, bub.max.y + 3.2),
                 ];
                 p.add(egui::Shape::convex_polygon(tri, pt::a(pt::mix(col.elevated, r.color, if dark { 0.16 } else { 0.10 }), ba), Stroke::NONE));
                 let bbg = pt::mix(col.elevated, r.color, if dark { 0.16 } else { 0.10 });
@@ -2112,8 +2120,16 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 } else {
                     Align2::CENTER_CENTER
                 };
+                // v0.2.528：极窄绘图区下 X 轴时间标签按可用宽 fit_text 截断（首 / 末标签限 plot.width − 2，中间标签限抽稀步距 − 4），
+                // 避免长标签在 rect 左右缘被裁半截；常规宽度标签完整、像素不变。
+                let lab_budget = if i == 0 || is_last {
+                    (plot.width() - 2.0).max(8.0)
+                } else {
+                    ((step_w * every as f32) - 4.0).max(8.0)
+                };
+                let lab_s = super::ov::fit_text(p, lab, lab_budget, &fl);
                 // v0.2.513：深色 X 轴时间标签同样按 tip_sub_c 向 ink 靠拢少许，极暗底 9.5pt 时间刻度更清晰。
-                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, lab, fl.clone(), pt::a(tip_sub_c(col), if col.dark { 0.94 } else { (0.88 * dark_boost(col).min(1.1)).min(1.0) }));
+                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, &lab_s, fl.clone(), pt::a(tip_sub_c(col), if col.dark { 0.94 } else { (0.88 * dark_boost(col).min(1.1)).min(1.0) }));
             }
         }
     }

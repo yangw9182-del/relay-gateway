@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.528：图表第三十二轮细节精修（复核 v0.2.527；Id::new 保持 22、Id::unique 保持 2、request_repaint 保持 5，无新增常驻重绘）——
+//! - 复核 v0.2.527 未回退：traffic `seg_w` 按卡宽夹紧下限 60（`seg_base: f32`，约 L837-838）、`seg` 标签 `fit_text`（约 L178-182）、
+//!   traffic 明细空行提示 `fit_text` 居中（约 L1379-1385）均在原位；
+//! - traffic 环形 / 柱状脚注右对齐「共 N 次」（约 L1253-1259）：旧式 `tot_txt` 整串直绘，极窄卡（< 170px）左侧成功 / 失败读数与总数区相碰时叠字 →
+//!   总数按左侧已占宽后的剩余空间 `(body.width − (x − body.min.x) − 8).max(8)` fit_text 截断；常规宽度预算充足、文本与位置不变。
 //! v0.2.527：图表第三十一轮细节精修（复核 v0.2.526；Id::new 保持 22、Id::unique 保持 2、request_repaint 保持 5，无新增常驻重绘）——
 //! - 复核 v0.2.526 未回退：traffic 环旁注末项 `ry + 17` 判定（L1137）、条形读数条入口 ≥ 190×96（L1021）、柱状 / 折线读数条入口 190（L940 / L1502）、
 //!   ops 标签 fit_text（L2327-2328）均在原位；v0.2.525 的 kpi 三处预算（L651 / L678 / L690）无回退；
@@ -1251,7 +1256,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     }
                 }
                 if !tot_txt.is_empty() {
-                    p.text(Pos2::new(body.max.x - 3.0, cyf), Align2::RIGHT_CENTER, &tot_txt, ff, sub_c);
+                    // v0.2.528：极窄卡下左侧脚注（成功 / 失败）与右对齐总数可能相碰 → 总数按左侧已占宽后的剩余空间 fit_text；
+                    // 常规宽度（≥ 170px 且左侧读数未逼近总数区）文本完整、位置不变。
+                    let tot_budget = (body.width() - (x - body.min.x) - 8.0).max(8.0);
+                    let tot_show = fit_text(p, &tot_txt, tot_budget, &ff);
+                    p.text(Pos2::new(body.max.x - 3.0, cyf), Align2::RIGHT_CENTER, &tot_show, ff, sub_c);
                 }
             }
         }

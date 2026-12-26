@@ -330,17 +330,42 @@ pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Val
     if !required_issuer.trim().is_empty() && !iss.eq_ignore_ascii_case(required_issuer.trim()) {
         return Err(format!("OIDC issuer `{iss}` 不匹配受信配置 `{required_issuer}`"));
     }
-    let exp = claims.get("exp").and_then(Value::as_u64).unwrap_or(0);
-    let now = chrono::Utc::now().timestamp() as u64;
-    if exp > 0 && exp <= now {
-        return Err("OIDC 令牌已过期".into());
+    let exp = claims.get("exp").and_then(oidc_exp_unix);
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    if let Some(exp) = exp.filter(|e| *e > 0) {
+        if exp <= now {
+            return Err("OIDC 令牌已过期".into());
+        }
     }
     Ok(claims)
 }
 
+/// v0.2.528：`exp` 兼容整数 / 有限浮点 / 字符串数字三种编码（旧写法只认 `as_u64`，
+/// 上游把 `exp` 写成字符串或带小数时会退化成 0 从而跳过过期校验），非数字 / 负数返回 None。
+fn oidc_exp_unix(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        return if f.is_finite() && f >= 0.0 {
+            Some(f as u64)
+        } else {
+            None
+        };
+    }
+    v.as_str()
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{budget_alert_should_fire, budget_alert_window, OpsExtStore, OpsNotifyConfig};
+    use super::{
+        budget_alert_should_fire, budget_alert_window, oidc_exp_unix, validate_oidc_claims,
+        OpsExtStore, OpsNotifyConfig,
+    };
+    use base64::Engine as _;
+    use serde_json::json;
 
     #[test]
     fn budget_alert_ignores_non_finite_budget_and_spend() {
@@ -394,5 +419,30 @@ mod tests {
         store.save(inf_cfg).unwrap();
         assert!(!dir.join("ops_ext.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oidc_validate_accepts_string_and_float_exp_and_rejects_expired_forms() {
+        let jwt = |payload: &str| {
+            let seg = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(payload.as_bytes());
+            format!("eyJhbGciOiJub25lIn0.{seg}.sig")
+        };
+        assert_eq!(oidc_exp_unix(&json!(4102444800u64)), Some(4102444800));
+        assert_eq!(oidc_exp_unix(&json!(" 4102444800 ")), Some(4102444800));
+        assert_eq!(oidc_exp_unix(&json!(4102444800.9f64)), Some(4102444800));
+        assert_eq!(oidc_exp_unix(&json!(-1)), None);
+        assert_eq!(oidc_exp_unix(&json!("not-a-number")), None);
+        // 字符串形式的已过期 exp 必须被拒绝（旧写法会退化成 0 跳过校验）。
+        let expired_str = jwt(r#"{"iss":"https://issuer.example","exp":"1"}"#);
+        assert!(validate_oidc_claims(&expired_str, "").is_err());
+        // 字符串形式的远期 exp 与浮点 exp 正常通过。
+        let future_str = jwt(r#"{"iss":"https://issuer.example","exp":"4102444800"}"#);
+        assert!(validate_oidc_claims(&future_str, "https://issuer.example").is_ok());
+        let future_float = jwt(r#"{"iss":"https://issuer.example","exp":4102444800.5}"#);
+        assert!(validate_oidc_claims(&future_float, "").is_ok());
+        // 缺省 / 非数字 exp 保持旧口径不做过期拦截。
+        let no_exp = jwt(r#"{"iss":"https://issuer.example"}"#);
+        assert!(validate_oidc_claims(&no_exp, "").is_ok());
     }
 }

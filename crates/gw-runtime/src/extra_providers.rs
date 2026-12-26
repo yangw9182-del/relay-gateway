@@ -656,13 +656,7 @@ pub async fn qoder_poll_device_flow(
         .ok_or_else(|| format!("Qoder 响应缺少 token: {v}"))?
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-    let exp = v
-        .get("expires_in")
-        .and_then(Value::as_u64)
-        .map(|v| {
-            let secs = if v > 10_000_000 { v / 1000 } else { v };
-            Utc::now().timestamp() as u64 + secs
-        });
+    let exp = v.get("expires_in").and_then(|e| expires_in_unix(e, qoder_now_unix()));
     let uid = v.get("user_id").and_then(Value::as_str).map(str::to_string);
     let label = v
         .get("name")
@@ -697,7 +691,7 @@ pub async fn qoder_refresh_with_rt(
             .and_then(Value::as_str)
             .ok_or_else(|| format!("Qoder PAT 换票失败 ({st}): {v}"))?
             .to_string();
-        let exp = qoder_exp_from(&v).unwrap_or(Utc::now().timestamp() as u64 + 86_000);
+        let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(86_000));
         return Ok((tok, Some(refresh_or_pat.to_string()), Some(exp)));
     }
     let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/refresh");
@@ -739,10 +733,48 @@ fn qoder_exp_from(v: &Value) -> Option<u64> {
             return Some(if n > 10_000_000_000 { n / 1000 } else { n });
         }
     }
-    v.get("expires_in").and_then(Value::as_u64).map(|x| {
-        let s = if x > 10_000_000 { x / 1000 } else { x };
-        Utc::now().timestamp() as u64 + s
-    })
+    v.get("expires_in")
+        .and_then(|x| expires_in_unix(x, qoder_now_unix()))
+}
+
+/// v0.2.528：当前 Unix 秒（1970 前系统时钟不再 `as u64` 回卷成极大值）。
+fn qoder_now_unix() -> u64 {
+    u64::try_from(Utc::now().timestamp()).unwrap_or(0)
+}
+
+/// v0.2.528：把 `expires_in`（秒 / 毫秒整数、字符串数字或有限正浮点）转成绝对过期时间。
+/// 旧写法直接 `now as u64 + secs` 在超大 / 负数输入下会溢出（debug panic）或回卷；
+/// 非有限数 / 负数 / 非数字一律返回 None。`now` 由调用方注入便于单测。
+fn expires_in_unix(e: &Value, now: u64) -> Option<u64> {
+    let raw = match e {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u
+            } else {
+                let f = n.as_f64()?;
+                if !f.is_finite() || f < 0.0 {
+                    return None;
+                }
+                f as u64
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if let Ok(u) = t.parse::<u64>() {
+                u
+            } else {
+                let f = t.parse::<f64>().ok()?;
+                if !f.is_finite() || f < 0.0 {
+                    return None;
+                }
+                f as u64
+            }
+        }
+        _ => return None,
+    };
+    let secs = if raw > 10_000_000 { raw / 1000 } else { raw };
+    let secs = secs.min(100 * 365 * 24 * 3600);
+    Some(now.saturating_add(secs))
 }
 
 #[derive(Clone, Debug)]
@@ -1058,7 +1090,10 @@ pub async fn codearts_exchange_code(
         .ok_or_else(|| format!("CodeArts STS 未返回 SK ({st}): {v}"))?;
     let sec = find_first_str(&v, &["security_token", "securityToken"]);
     let rt = find_first_str(&v, &["refresh_token"]);
-    let exp = v.get("expires_in").and_then(Value::as_u64).map(|s| Utc::now().timestamp() as u64 + s);
+    // v0.2.528：与 Qoder 同口径解析 expires_in（兼容字符串 / 浮点 / 毫秒，饱和防溢出）。
+    let exp = v
+        .get("expires_in")
+        .and_then(|e| expires_in_unix(e, qoder_now_unix()));
     let packed_tok = json!({"ak": ak, "sk": sk, "security_token": sec.unwrap_or_default()}).to_string();
     let label = find_first_str(&v, &["user_name", "user_id"]).unwrap_or_else(|| "CodeArts OAuth".into());
     Ok((packed_tok, rt, exp, label))
@@ -1377,6 +1412,30 @@ mod tests {
         assert_eq!(res.exp, Some(u64::MAX));
         assert!(!res.expired, "ttl={:?}", res.ttl_secs);
         assert!(res.ttl_secs.unwrap() > 0);
+    }
+
+    #[test]
+    fn expires_in_unix_handles_strings_floats_millis_and_saturates() {
+        let now = 1_700_000_000u64;
+        assert_eq!(expires_in_unix(&json!(3600), now), Some(now + 3600));
+        assert_eq!(expires_in_unix(&json!("3600"), now), Some(now + 3600));
+        assert_eq!(expires_in_unix(&json!(" 3600 "), now), Some(now + 3600));
+        assert_eq!(expires_in_unix(&json!(3600.9), now), Some(now + 3600));
+        // 毫秒值（> 10_000_000 阈值）按毫秒折算：36_000_000ms = 10 小时 = 36000 秒。
+        assert_eq!(expires_in_unix(&json!(36_000_000u64), now), Some(now + 36_000));
+        assert_eq!(expires_in_unix(&json!("36000000"), now), Some(now + 36_000));
+        // 负数 / 非有限 / 非数字 / null 一律 None，不产生回卷的极大时间戳。
+        for bad in [json!(-1), json!(-1.5), json!("-5"), json!("abc"), json!(null), json!(true)] {
+            assert_eq!(expires_in_unix(&bad, now), None, "{bad}");
+        }
+        // 极大 expires_in 饱和在合理上限（100 年），不溢出 panic。
+        let huge = expires_in_unix(&json!(u64::MAX), now).expect("huge");
+        assert_eq!(huge, now + 100 * 365 * 24 * 3600);
+        let huge_float = expires_in_unix(&json!(1.0e300f64), now).expect("huge float");
+        assert_eq!(huge_float, now + 100 * 365 * 24 * 3600);
+        assert_eq!(expires_in_unix(&json!(1.0e300f64), u64::MAX), Some(u64::MAX));
+        // qoder_now_unix 在当前真实时钟下为正常正数（非 0 / 非回卷值）。
+        assert!(qoder_now_unix() > 1_600_000_000);
     }
 
     #[test]
