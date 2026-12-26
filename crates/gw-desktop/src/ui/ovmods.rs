@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.518：图表第二十二轮细节精修（复核 v0.2.517，配合 ovcharts.rs）——
+//! - health 明细视图：末行判定由「行中心 ≤ 底边」收紧为「行中心 + 8px 半字高 ≤ 底边」，最末一行不再贴底被裁半行；
+//!   值列宽预算增加可用宽上限（极窄卡片 < 132px 时不再固定 60px 越出右缘压住键名，常规宽度不变）；
+//! - connect 卡片：地址芯片 / 启动时间值预算在极窄卡片下按右缘实际可用宽收紧（API 行宽 < 110px 时跳过芯片与复制徽章，
+//!   宽 < 92px 时非 API 行值跳过），两枚操作按钮宽度下限 70 → 16 并按按钮宽 fit_text 标签，极窄卡不溢出；
+//! - 复核确认：traffic 柱状视图合并桶（step > 1）全 0 时 hint 为「这 N 分钟无请求」，与「N 分钟合并」口径一致；
+//!   明细表头 / 浮层时间行 / 折线脚注深色已统一 tip_sub_c。
 //! v0.2.517：图表第二十一轮细节精修（配合 ovcharts.rs）——
 //! - traffic 柱状视图：合并桶（step > 1）全 0 时 hint 改「这 N 分钟无请求」，不再写「该分钟桶无请求」与合并口径矛盾；
 //! - traffic 明细视图：表头列名与悬停浮层首行时间在深色主题改用 tip_sub_c（极暗底更清晰，浅色仍为 muted）；
@@ -1744,16 +1751,18 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 ("成功耗时", sla_detail_t2s.clone()),
                 ("失败恢复率", sla_detail_rec.clone()),
             ] {
-                if yy > body.max.y {
+                // v0.2.518：末行按「行中心 + 8px 半字高不越过底边」判定，避免最末一行贴底被裁半行。
+                if yy + 8.0 > body.max.y {
                     break;
                 }
                 p.rect_filled(Rect::from_min_size(Pos2::new(body.min.x + 2.0, yy - 6.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), pt::a(col.accent, 0.55));
                 // v0.2.504：窄卡片下键名 / 值过长会相互压盖 —— 值按剩余宽截断，键在值左侧让位截断。
+                // v0.2.518：值列宽上限与内容区可用宽取小（body 宽 < 132px 时 60px 下限会越出右缘压住键名；常规宽度不变）。
                 let vf_row = pt::bold_font(11.2);
-                let vmax = (body.width() * 0.62).max(60.0);
+                let vmax = (body.width() * 0.62).max(60.0).min((body.width() - 30.0).max(16.0));
                 let vtxt = fit_text(p, &v, vmax, &vf_row);
                 let vw_row = pt::tw(p, &vtxt, &vf_row);
-                let k_budget = (body.max.x - 6.0 - vw_row - (body.min.x + 15.0)).max(24.0);
+                let k_budget = (body.max.x - 6.0 - vw_row - (body.min.x + 15.0)).max(12.0);
                 let kf_row = pt::ui_font(11.5);
                 let ktxt = fit_text(p, &k, k_budget, &kf_row);
                 p.text(Pos2::new(body.min.x + 11.0, yy), Align2::LEFT_CENTER, &ktxt, kf_row, col.muted);
@@ -1977,12 +1986,16 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             pt::mix(muted, col.ink, if dark { 0.34 } else { 0.28 }),
         );
         let vf = if *tag == "api" { FontId::monospace(11.5) } else { pt::ui_font(11.5) };
-        let vw = (r.width() - (if *tag == "api" { 126.0 } else { 100.0 })).max(60.0);
+        // v0.2.518：极窄卡片（宽 < 170px）下固定 60px 下限会让地址芯片 / 启动时间越出右缘或压到复制徽章；
+        // API 行值预算受「左起 72px + 芯片内边 14px + 复制徽章 24px 右留白」约束（宽 ≥ 186px 时与原 w-126 一致）；
+        // 非 API 行从 x+76 起绘，按实际可用宽（w-80）取预算，常规宽度仅放宽到右缘 4px 内。
+        let vw = if *tag == "api" { (r.width() - 126.0).max(8.0) } else { (r.width() - 80.0).max(12.0) };
         let show = fit_text(p, val, vw, &vf);
-        if *tag != "api" {
+        if *tag != "api" && r.width() >= 92.0 {
             p.text(Pos2::new(r.min.x + 76.0, y), Align2::LEFT_CENTER, show.clone(), vf.clone(), col.ink);
         }
-        if *tag == "api" {
+        // v0.2.518：极窄卡片（宽 < 110px）下芯片起点 72px 已无剩余空间，跳过地址芯片与复制徽章（仅保留行标签），不再越出右缘。
+        if *tag == "api" && r.width() >= 110.0 {
             // API 地址：等宽芯片（淡染底 + 细描边 + 微投影 + 顶部高光）；复制图标改为 20×20 圆角徽章，悬停强调色高亮。
             let vw_fit = pt::tw(p, &show, &vf);
             let chip = Rect::from_min_size(Pos2::new(r.min.x + 72.0, y - 9.5), Vec2::new(vw_fit + 14.0, 19.0));
@@ -2027,8 +2040,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         }
         y += 22.0;
     }
-    // 按钮
-    let bw = ((r.width() - 6.0) * 0.5).max(70.0);
+    // 按钮（v0.2.518：宽度下限 70 → 16，极窄卡片（宽 < 146px）下两枚按钮不再越出右缘；常规宽度不变）
+    let bw = ((r.width() - 6.0) * 0.5).max(16.0);
     let bh = 26.0f32;
     let by = r.max.y - bh - 2.0;
     let b1 = Rect::from_min_size(Pos2::new(r.min.x + 2.0, by), Vec2::new(bw - 4.0, bh));
@@ -2060,8 +2073,10 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             Stroke::new(1.0, Color32::from_white_alpha(if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 })),
         );
         let bf = pt::bold_font(11.4);
-        let tw_b = pt::tw(p, label, &bf);
-        let bx0 = br.center().x - (tw_b + 15.0) * 0.5;
+        // v0.2.518：窄按钮下标签按「按钮宽 − 图标 16px − 左右各 4px」fit_text 截断，不再溢出按钮左右缘。
+        let lshow = fit_text(p, label, (br.width() - 24.0).max(8.0), &bf);
+        let tw_b = pt::tw(p, &lshow, &bf);
+        let bx0 = br.center().x - (tw_b + 16.0) * 0.5;
         pt::icon(
             p,
             Rect::from_min_size(Pos2::new(bx0, br.center().y - 6.0), Vec2::splat(12.0)),
@@ -2069,7 +2084,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if hov { col.accent } else { muted },
             1.3,
         );
-        p.text(Pos2::new(bx0 + 16.0, br.center().y), Align2::LEFT_CENTER, *label, bf, if hov { col.ink } else { muted });
+        p.text(Pos2::new(bx0 + 16.0, br.center().y), Align2::LEFT_CENTER, &lshow, bf, if hov { col.ink } else { muted });
         if resp.clicked() {
             if i == 0 {
                 out.posts.push(("/api/recheck", None, "已重置冷却".into()));

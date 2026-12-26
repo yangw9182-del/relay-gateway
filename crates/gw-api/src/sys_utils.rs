@@ -197,9 +197,8 @@ pub async fn check_github_update(client: &Client) -> Result<Value, String> {
         .and_then(Value::as_str)
         .unwrap_or(current)
         .to_string();
-    let clean_latest = latest_tag.trim_start_matches('v');
-    // 版本号比较：主版本不同必然有更新；同前缀时用「字典序更靠后」近似判断，
-    // 避免 `0.2.2` 与 `0.2.10` 这种直接把 0.2.10 判成旧版。
+    let clean_latest = latest_tag.trim().trim_start_matches(['v', 'V']);
+    // 版本号比较：逐段数值比较，避免 `0.2.2` 与 `0.2.10` 这种直接把 0.2.10 判成旧版；预发布后缀低于正式版。
     let has_update = !clean_latest.is_empty()
         && clean_latest != current
         && version_gt(clean_latest, current);
@@ -244,25 +243,82 @@ pub async fn check_github_update(client: &Client) -> Result<Value, String> {
     }))
 }
 
-/// 简易语义版本比较：`a > b` 返回 true。只认数字段，非数字段按字符逐位比较。
-fn version_gt(a: &str, b: &str) -> bool {
-    let pa: Vec<&str> = a.split(['.', '-', '+']).collect();
-    let pb: Vec<&str> = b.split(['.', '-', '+']).collect();
+/// 简易语义版本比较：`a > b` 返回 true。
+///
+/// 数字段按数值比较（`0.2.10 > 0.2.2`）；同位置数字段优先于非数字的预发布后缀；
+/// 一方已经结束时，对方的非数字后缀视为预发布（`1.0.0-rc1 < 1.0.0`），多出的数字段仍按与 0 比较处理。
+/// 输入两端的空白与可选的 `v`/`V` 前缀会被忽略。
+pub(crate) fn version_gt(a: &str, b: &str) -> bool {
+    let strip = |s: &str| s.trim().trim_start_matches(['v', 'V']).to_string();
+    let sa = strip(a);
+    let sb = strip(b);
+    let pa: Vec<&str> = sa.split(['.', '-', '+']).collect();
+    let pb: Vec<&str> = sb.split(['.', '-', '+']).collect();
     for i in 0..pa.len().max(pb.len()) {
-        let x = pa.get(i).copied().unwrap_or("0");
-        let y = pb.get(i).copied().unwrap_or("0");
-        match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(nx), Ok(ny)) => {
-                if nx != ny {
-                    return nx > ny;
+        match (pa.get(i).copied(), pb.get(i).copied()) {
+            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(nx), Ok(ny)) => {
+                    if nx != ny {
+                        return nx > ny;
+                    }
+                }
+                (Ok(_), Err(_)) => return true,
+                (Err(_), Ok(_)) => return false,
+                (Err(_), Err(_)) => {
+                    if x != y {
+                        return x > y;
+                    }
+                }
+            },
+            // b 已结束：a 多出的数字段与隐含 0 比较；非数字段说明 a 是预发布版，低于 b。
+            (Some(x), None) => {
+                if let Ok(nx) = x.parse::<u64>() {
+                    if nx != 0 {
+                        return true;
+                    }
+                } else {
+                    return false;
                 }
             }
-            _ => {
-                if x != y {
-                    return x > y;
+            // a 已结束：b 多出的数字段与隐含 0 比较；b 带预发布后缀则 a 更高。
+            (None, Some(y)) => {
+                if let Ok(ny) = y.parse::<u64>() {
+                    if ny != 0 {
+                        return false;
+                    }
+                } else {
+                    return true;
                 }
             }
+            (None, None) => break,
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_gt_compares_numeric_segments_not_lexicographic() {
+        assert!(version_gt("0.2.10", "0.2.2"));
+        assert!(!version_gt("0.2.2", "0.2.10"));
+        assert!(version_gt("0.2.518", "0.2.517"));
+        assert!(version_gt("1.0", "0.9.9"));
+        assert!(version_gt("1.0.0.1", "1.0.0"));
+        assert!(!version_gt("1.0.0", "1.0.0.0"));
+        assert!(!version_gt("0.2.518", "0.2.518"));
+    }
+
+    #[test]
+    fn version_gt_handles_prerelease_whitespace_and_v_prefix() {
+        assert!(version_gt("0.2.518", "0.2.518-rc1"), "正式版应高于同号预发布版");
+        assert!(!version_gt("0.2.518-rc1", "0.2.518"));
+        assert!(version_gt("1.2.3-rc2", "1.2.3-rc1"));
+        assert!(!version_gt("0.2.518", "v0.2.518"), "v 前缀不应影响相等判断");
+        assert!(!version_gt("v0.2.518", "0.2.518"));
+        assert!(version_gt(" 0.2.519 ", "v0.2.518"));
+        assert!(version_gt("v0.2.518", "0.2.518-rc1"), "v 前缀的正式版同样高于预发布版");
+    }
 }

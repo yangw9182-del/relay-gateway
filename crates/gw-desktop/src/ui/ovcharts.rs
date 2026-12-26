@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.518：图表第二十二轮细节精修（复核 v0.2.517）——
+//! - donut：内沿 12 等分细刻度安全边界 0.91→0.93（中心读数最宽 0.90×(r-sw/2)，不再擦到副文），
+//!   最小可绘长度 2.0→1.2（自动隐藏阈值仍约在半径 44px，健康度小环恒不绘制、流量大环仍可见）；
+//!   深色刻度整体收暗半档（长 0.20×boost≤0.27、短 0.09×boost≤0.13），obsidian/midnight 下不再抢过环体；浅色同步微降；
+//! - line_chart（单线）：P95 参考标签横向与 line_chart2_ts_summary 同口径夹在绘图区内，极窄绘图区不再越入 Y 轴刻度区；
+//! - 复核确认：vbar 峰值胶囊预扫与正式绘制分支几何 / 避让循环一致（slot 16–24 仅峰值胶囊、≥24 才画邻柱读数）；
+//!   hbar 极暗刻度上限放宽后 1.30/1.20/1.10 三档实际值仍互有区分且未压过轨道；line_chart2 P95 在 140–170px 窄绘图区已夹紧。
 //! v0.2.517：图表第二十一轮细节精修 ——
 //! - vbar：峰值胶囊预扫 peak_pill_geom 与正式绘制分支同口径（仅在 slot ≥ 16 时生效并执行同样的纵向避让循环），
 //!   相邻高柱柱顶小读数避让不再按旧位置误判 / 漏判；
@@ -1631,15 +1638,18 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     // v0.2.517：内沿细刻度环（环内侧 1.5px 处 12 等分，每 3 格稍长，如仪表盘刻度）—— 仅在半径 ≥ 22px 且非极窄宿主时绘制，
     // 深色按 dark_boost 提亮、浅色更淡；极暗底上环形图内沿层次更明确，同时不触碰中心读数区域
     // （中心读数最宽到 0.90×(r-sw/2)，刻度起点收到 0.91×(r-sw/2) 以外；半径 < ~38px 时 r_in 不够长自动不画）。
+    // v0.2.518：安全边界 0.91 → 0.93（与中心读数 0.90 留出 3% 气口，刻度内端不再擦到副文 / 数值边缘）；
+    // 最小可绘长度 2.0 → 1.2，0.07×(r-sw/2) > 1.6+1.2 的自动隐藏阈值仍在半径约 44px（sw=7），
+    // 健康度小环（rad ≤ 28）恒不绘制，流量大环（rad 50–56）细刻度仍可见；深色刻度收暗半档避免极暗主题过亮。
     if radius >= 22.0 && sw >= 5.0 {
         let r_in = (radius - sw * 0.5 - 1.6).max(4.0);
-        let inner_cap = (radius - sw * 0.5) * 0.91;
-        if r_in > inner_cap + 2.0 {
+        let inner_cap = (radius - sw * 0.5) * 0.93;
+        if r_in > inner_cap + 1.2 {
             let boost_t = dark_boost(col);
             let (a_long, a_short) = if dark {
-                ((0.26 * boost_t).min(0.34), (0.12 * boost_t).min(0.17))
+                ((0.20 * boost_t).min(0.27), (0.09 * boost_t).min(0.13))
             } else {
-                (0.20, 0.09)
+                (0.16, 0.07)
             };
             for k in 0..12 {
                 let a = (k as f32 * 30.0 - 90.0).to_radians();
@@ -2048,8 +2058,12 @@ fn line_chart_impl(
                 // P95 贴近轴上限（线与顶部刻度重合）时不打标签，避免与 Y 轴 / 峰值标签挤压。
                 if plot.width() >= 120.0 && plot.height() >= 46.0 && py > plot.min.y + 12.0 && s.p95 < axis_max * 0.999 {
                     // 参考标签默认贴在线的上方；贴近绘图区顶时改放线下方（v0.2.508：下置时同样夹在绘图区底边内，不压 X 轴刻度）。
+                    // v0.2.518：横向与 line_chart2_ts_summary 同口径夹在绘图区内，极窄绘图区标签左缘不再越入 Y 轴刻度区。
+                    let p95_raw = format!("P95 {}", crate::paint::fmt_compact(s.p95));
+                    let p95_lw = (pt::tw(p, &p95_raw, &pt::bold_font(9.0)) + 9.0).min((plot.width() - 4.0).max(24.0));
+                    let p95_rx = (plot.max.x - 3.0).max(plot.min.x + 2.0 + p95_lw);
                     let ty = if py - 10.0 > plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
-                    p95_tag = Some(ref_tag(p, col, plot.max.x - 2.0, ty, &format!("P95 {}", crate::paint::fmt_compact(s.p95)), Tone::Amber.c500(), true));
+                    p95_tag = Some(ref_tag(p, col, p95_rx, ty, &p95_raw, Tone::Amber.c500(), true));
                 }
             }
         }

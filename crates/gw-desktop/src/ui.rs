@@ -3181,7 +3181,9 @@ fn pill_core(ui: &mut Ui, col: &Colors, text: &str, fg: Color32, tip: String) ->
         .fill(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), fg_a))
         .stroke(Stroke::new(
             1.0,
-            pt::mix(pt::a(fg, if dark { 0.42 } else { 0.30 }), col.border, if dark { 0.26 } else { 0.38 }),
+            // v0.2.518：修复 pt::mix 丢 alpha —— 旧版把 pt::a(fg, 0.42/0.30) 作为混色输入，输出变不透明实边；
+            // 改为先在不透明 fg 上混 border，再按主题赋 0.42 / 0.30 透明度，保持 v0.2.497 的细边口径。
+            pt::a(pt::mix(fg, col.border, if dark { 0.26 } else { 0.38 }), if dark { 0.42 } else { 0.30 }),
         ))
         .corner_radius(CornerRadius::same(9))
         .shadow(egui::Shadow {
@@ -4650,25 +4652,20 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         pt::glow(&p, rect, 9, col.accent, ga * dact, 10);
     }
     p.rect_filled(rect, CornerRadius::same(9), fill);
-    let bd = if dact > 0.004 {
-        pt::mix(
-            if dark {
-                if selected > 0 { pt::mix(pt::mix(col.border, col.ink, 0.14), col.accent, 0.42) } else { pt::mix(col.border, col.ink, 0.14) }
-            } else if selected > 0 {
-                pt::mix(pt::a(col.border, 0.90), col.accent, 0.34)
-            } else {
-                pt::a(col.border, 0.90)
-            },
-            pt::a(col.accent, 0.62),
-            dact,
-        )
-    } else if dark {
+    // v0.2.518：修复 pt::mix 丢 alpha —— 旧版把带 0.90 透明度的 border / pt::a(accent, 0.62) 直接作为混色输入，
+    // 浅色主题悬停或展开时描边从 0.90 半透明瞬跳成不透明实色；改为先在不透明色上混色，再按 dact 连续过渡 alpha，
+    // 深色主题口径保持不变（仍为不透明混色）。
+    let bd_dark_base = if selected > 0 {
         // v0.2.508：非默认项（如协议/排序筛选已生效）常态描边轻染强调色，窄宽筛选态也能一眼可辨。
-        if selected > 0 { pt::mix(pt::mix(col.border, col.ink, 0.14), col.accent, 0.42) } else { pt::mix(col.border, col.ink, 0.14) }
-    } else if selected > 0 {
-        pt::mix(pt::a(col.border, 0.90), col.accent, 0.34)
+        pt::mix(pt::mix(col.border, col.ink, 0.14), col.accent, 0.42)
     } else {
-        pt::a(col.border, 0.90)
+        pt::mix(col.border, col.ink, 0.14)
+    };
+    let bd_light_base = if selected > 0 { pt::mix(col.border, col.accent, 0.34) } else { col.border };
+    let bd = if dark {
+        if dact > 0.004 { pt::mix(bd_dark_base, col.accent, dact) } else { bd_dark_base }
+    } else {
+        pt::a(pt::mix(bd_light_base, col.accent, dact), 0.90 - 0.28 * dact)
     };
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
     pt::top_hl(&p, rect, 9, dark, 0.7 + 0.3 * dact);
@@ -8474,7 +8471,8 @@ impl NativeApp {
                 .fill(pt::a(rt_tone, if col.dark { 0.14 } else { 0.09 }))
                 .stroke(Stroke::new(
                     1.0,
-                    pt::mix(pt::a(rt_tone, if col.dark { 0.42 } else { 0.32 }), col.border, if col.dark { 0.18 } else { 0.30 }),
+                    // v0.2.518：修复 pt::mix 丢 alpha —— 先在不透明 rt_tone 上混 border，再按主题赋 0.42 / 0.32 透明度。
+                    pt::a(pt::mix(rt_tone, col.border, if col.dark { 0.18 } else { 0.30 }), if col.dark { 0.42 } else { 0.32 }),
                 ))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(8, 3))

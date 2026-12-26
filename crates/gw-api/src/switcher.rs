@@ -404,7 +404,14 @@ pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
             continue;
         }
         if let Some(m) = url_re.find(trimmed) {
-            current_url = Some(m.as_str().trim_end_matches([',', ';']).to_string());
+            // 粘贴文本里 URL 常紧跟句末/括号标点（`见(https://api.example.com/v1)。`），
+            // 不剥掉会让生成的 base_url 带上 `)`/`。` 导致后续请求 404；剥完为空则沿用上一个 URL。
+            let cleaned = m
+                .as_str()
+                .trim_end_matches([',', ';', '.', ')', ']', '}', '。', '，', '；', '、']);
+            if !cleaned.is_empty() {
+                current_url = Some(cleaned.to_string());
+            }
         }
         for km in key_re.find_iter(trimmed) {
             out.push(BulkImportItem {
@@ -427,6 +434,19 @@ mod tests {
         let items = parse_bulk_clipboard_text(sample);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].url.as_deref(), Some("https://api.example.com/v1"));
+    }
+
+    #[test]
+    fn bulk_clipboard_trims_trailing_sentence_punctuation_from_urls() {
+        let sample = "见(https://api.example.com/v1) 。\nsk-proj-1234567890abcdef\n";
+        let items = parse_bulk_clipboard_text(sample);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url.as_deref(), Some("https://api.example.com/v1"));
+        // 末尾带中文逗号/句号的 URL 同样剥净；正常 URL 保持逐字节不变。
+        let items2 = parse_bulk_clipboard_text("https://b.example.com/v1，\nsk-proj-abcdef1234567890");
+        assert_eq!(items2[0].url.as_deref(), Some("https://b.example.com/v1"));
+        let items3 = parse_bulk_clipboard_text("https://c.example.com/v1\nsk-proj-abcdef1234567890");
+        assert_eq!(items3[0].url.as_deref(), Some("https://c.example.com/v1"));
     }
 
     #[test]

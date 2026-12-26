@@ -226,9 +226,9 @@ impl VaultStore {
         Ok(secrets)
     }
 
-    /// 取单条（不存在或未启用返回 None）。
+    /// 取单条（不存在或未启用返回 None）。条目名与 `set` 同口径 trim，避免 `" token "` 取不到刚写入的 `"token"`。
     pub fn get(&self, name: &str) -> Option<String> {
-        self.load()?.get(name).cloned()
+        self.load()?.get(name.trim()).cloned()
     }
 
     /// 写入/覆盖一条。返回是否成功。
@@ -249,7 +249,8 @@ impl VaultStore {
     /// 而把整个 `vault.bin` 删掉。
     pub fn delete(&self, name: &str) -> Result<(), String> {
         let mut secrets = self.load_checked()?;
-        secrets.remove(name);
+        // 与 `set`一致先 trim：旧写法 `set(" token ", v)` 存成 `token`，再 `delete(" token ")` 静默删不掉。
+        secrets.remove(name.trim());
         if secrets.is_empty() {
             if self.path.exists() {
                 std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
@@ -514,6 +515,20 @@ mod tests {
         assert!(v2.delete("token").is_err());
         assert!(path.exists(), "删除失败时文件必须保留");
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn get_and_delete_trim_entry_name_like_set() {
+        let d = tmp_dir("trim");
+        let v = VaultStore::open_lazy(&d);
+        v.set(" token ", "v1").unwrap();
+        assert_eq!(v.get("token").as_deref(), Some("v1"));
+        assert_eq!(v.get(" token ").as_deref(), Some("v1"), "读取同样应容忍首尾空白");
+        v.set("other", "v2").unwrap();
+        v.delete(" token ").unwrap();
+        assert!(v.get("token").is_none());
+        assert_eq!(v.get("other").as_deref(), Some("v2"), "无关条目不受影响");
         let _ = std::fs::remove_dir_all(&d);
     }
 

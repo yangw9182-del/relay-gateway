@@ -126,10 +126,18 @@ pub fn import_encrypted_bundle(
         .decrypt(Nonce::from_slice(&nonce_vec), ct.as_slice())
         .map_err(|_| "备份口令错误或数据已损坏".to_string())?;
 
+    // 解压上限：Gzip 解压比极高（几十 MB 空白压缩后只有几 KB），云端内容不可信，
+    // 不设上限时一个刻意构造的备份包就能把进程内存撑爆。配置备份正常远小于 16 MiB。
+    const MAX_BUNDLE_PLAIN: u64 = 16 * 1024 * 1024;
     let mut dec = GzDecoder::new(gz.as_slice());
     let mut plain = String::new();
-    dec.read_to_string(&mut plain)
+    let mut limited = (&mut dec).take(MAX_BUNDLE_PLAIN + 1);
+    limited
+        .read_to_string(&mut plain)
         .map_err(|e| format!("解压备份内容失败: {e}"))?;
+    if plain.len() as u64 > MAX_BUNDLE_PLAIN {
+        return Err("备份解压后内容超过 16 MiB 上限，已拒绝导入".into());
+    }
     let doc: Value = serde_json::from_str(&plain).map_err(|e| e.to_string())?;
     let files = doc
         .get("files")
@@ -315,5 +323,53 @@ mod tests {
         assert!(restored.contains(&"routing_policy.json".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// 压缩炸弹 / 异常超大备份必须在写出任何文件之前被拒绝。
+    #[test]
+    fn import_rejects_decompression_bomb_without_writing() {
+        use std::io::Write as _;
+        // 构造解压后 17 MiB 的 JSON（全空白压缩后仅十几 KB）。
+        let mut plain = Vec::new();
+        plain.extend_from_slice(b"{\"files\":{\"routing_policy.json\":\"");
+        plain.resize((17 * 1024 * 1024) as usize, b' ');
+        plain.extend_from_slice(b"\"}}");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&plain).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let salt = [b'a'; 16];
+        let nonce = [b'b'; 12];
+        let key = derive_key32("secret-1234", &salt);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), gz.as_slice())
+            .unwrap();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let env = serde_json::to_string(&EncryptedEnvelope {
+            magic: BACKUP_MAGIC.into(),
+            salt_b64: b64(&salt),
+            nonce_b64: b64(&nonce),
+            ciphertext_b64: b64(&ct),
+        })
+        .unwrap();
+
+        let out_dir = std::env::temp_dir().join(format!("gw_bak_bomb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let err = import_encrypted_bundle(&out_dir, &env, "secret-1234").unwrap_err();
+        assert!(err.contains("16 MiB"), "err={err}");
+        assert!(!out_dir.join("routing_policy.json").exists(), "超限备份不得落盘");
+        assert!(!out_dir.exists(), "被拒绝的导入不应创建目标目录");
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        // 上限以内的正常包仍可导入（控制文件只有几十字节）。
+        let dir2 = std::env::temp_dir().join(format!("gw_bak_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("routing_policy.json"), "{\"strategy\":\"smart\"}").unwrap();
+        let ok_bundle = export_encrypted_bundle(&dir2, "secret-1234").unwrap();
+        let restored = import_encrypted_bundle(&dir2, &ok_bundle, "secret-1234").unwrap();
+        assert!(restored.contains(&"routing_policy.json".to_string()));
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

@@ -1069,18 +1069,20 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         empty_rich(p, body, col, Icon::CalendarCheck, "正在读取签到状态…", "签到状态返回后展示今日成功 / 失败 / 尚未签到分布");
         return;
     }
+    // v0.2.518：修复「暂无启用站点」分支早退导致脚注（运行中 / 降级 / Token 徽章与发丝分隔线）被整体跳过，
+    // 与 v0.2.501 注释口径不符；现在只在有签到快照时画富空态并继续走到脚注，进度条在无站点时不绘制（避免 0/0 空轨）。
     if sites <= 0.0 {
         empty_rich(p, body, col, Icon::CalendarCheck, "暂无启用站点", "在接入站点中启用站点后，这里展示今日签到进度与分布");
-        return;
+    } else {
+        let pending = (sites - ok_today - failing).max(0.0);
+        let rows = vec![
+            ch::Row::new("今日成功", ok_today, fmt_int(ok_today as i64), Tone::Green.c500()),
+            ch::Row::new("今日失败", failing, fmt_int(failing as i64), Tone::Rose.c500()),
+            // v0.2.501：未签到行改用中性灰蓝而不是半透明灰，明细模式排名徽章与条色不再被误判成蓝色。
+            ch::Row::new("尚未签到", pending, fmt_int(pending as i64), pt::mix(col.muted, col.info(), if col.dark { 0.22 } else { 0.18 })),
+        ];
+        mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
     }
-    let pending = (sites - ok_today - failing).max(0.0);
-    let rows = vec![
-        ch::Row::new("今日成功", ok_today, fmt_int(ok_today as i64), Tone::Green.c500()),
-        ch::Row::new("今日失败", failing, fmt_int(failing as i64), Tone::Rose.c500()),
-        // v0.2.501：未签到行改用中性灰蓝而不是半透明灰，明细模式排名徽章与条色不再被误判成蓝色。
-        ch::Row::new("尚未签到", pending, fmt_int(pending as i64), pt::mix(col.muted, col.info(), if col.dark { 0.22 } else { 0.18 })),
-    ];
-    mode_chart(p, col, &app.grads.band, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
     // v0.2.504：脚注区上方补同款发丝分隔线（仅在有运行中/降级/Token 徽章或进度条时露出更清晰）。
     foot_rule(p, col, r);
     // 状态脚注
@@ -1108,7 +1110,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let rlw = pt::tw(p, &rlab, &rf);
     let bar_x1 = r.max.x - 4.0 - rlw - 8.0;
     let bar_x0 = (nx + 14.0).max(bar_x1 - 96.0);
-    if bar_x1 - bar_x0 >= 28.0 && nx + 10.0 < bar_x0 {
+    // v0.2.518：无启用站点（sites <= 0）时不画进度条，避免 0/0 空轨；脚注徽章仍照常显示。
+    if sites > 0.0 && bar_x1 - bar_x0 >= 28.0 && nx + 10.0 < bar_x0 {
         let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_x1 - bar_x0, 5.0));
         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.11 } else { 0.075 }));
         p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })));
