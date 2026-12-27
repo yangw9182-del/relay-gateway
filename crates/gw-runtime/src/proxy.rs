@@ -2159,7 +2159,11 @@ mod tests {
             Some(("1.2.3.4".to_string(), 443))
         );
         assert_eq!(parse_hostport("http://1.2.3.4:8080"), Some(("1.2.3.4".to_string(), 8080)));
-        assert_eq!(parse_hostport("socks5://1.2.3.4:1080"), None, "旧口径：非 http(s) 前缀不剥");
+        assert_eq!(
+            parse_hostport("socks5://1.2.3.4:1080"),
+            Some(("socks5://1.2.3.4".to_string(), 1080)),
+            "旧口径：非 http(s) 前缀不剥，保留在 host 文本中"
+        );
         assert_eq!(parse_hostport("  HtTp://1.2.3.4:80  "), Some(("1.2.3.4".to_string(), 80)));
         assert_eq!(parse_hostport("HTTP://127.0.0.1:80"), None);
         assert_eq!(parse_hostport(""), None);

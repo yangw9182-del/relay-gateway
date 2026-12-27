@@ -375,9 +375,12 @@ fn split_connect_target(target: &str) -> (String, u16) {
     if raw.matches(':').count() == 1 {
         if let Some((h, p)) = raw.rsplit_once(':') {
             if !h.is_empty() {
-                if let Some(pn) = p.parse::<u16>().ok().filter(|pn| *pn != 0) {
-                    return (h.to_string(), pn);
-                }
+                let port = p
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|pn| *pn != 0)
+                    .unwrap_or(443);
+                return (h.to_string(), port);
             }
         }
     }
