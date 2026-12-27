@@ -2,6 +2,9 @@
 //!
 //! 密钥采用 SHA/哈希摘要校验（不向 `/api/*` 输出完整明文），每日用量先改内存并打脏标记，
 //! 避免高并发转发时每次请求触发整文件写放大。
+//!
+//! v0.2.536：加载 `gateway_keys.json` 时剥离 UTF-8 BOM（避免合法文件被误判损坏而空库启动）；
+//! `model_allowed` 忽略纯空白 pattern，全部空白时按未限制处理（与 `create()` 去空口径一致）。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -144,29 +147,37 @@ impl KeyStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join("gateway_keys.json");
         let keys = match std::fs::read(&path) {
-            Ok(raw) if !raw.iter().all(|b| b.is_ascii_whitespace()) => {
-                match serde_json::from_slice::<KeyFile>(&raw) {
-                    Ok(f) => f.keys,
-                    Err(e) => {
-                        // 解析不了就**不能**当空库启动：下一次落盘会把整份子 Key
-                        // 覆写成只剩新加的那一个，用户所有 `ck_` 密钥瞬间失效。
-                        // 先把损坏文件另存一份再空启动 —— 与 `checkin.rs` 里
-                        // 「疑似状态丢失时另存 rejected 文件」同一口径，事后可人工恢复。
-                        let bak = path.with_extension(format!("corrupt.{}", now_secs()));
-                        match std::fs::copy(&path, &bak) {
-                            Ok(_) => eprintln!(
-                                "[keys] gateway_keys.json 解析失败，已另存 {}, 以空库启动: {e}",
-                                bak.display()
-                            ),
-                            Err(ce) => eprintln!(
-                                "[keys] gateway_keys.json 解析失败且无法另存（{ce}），以空库启动: {e}"
-                            ),
+            Ok(raw) => {
+                // v0.2.536：容忍 UTF-8 BOM（Windows 记事本编辑后常见）。先剥 BOM 再判空/解析，
+                // 避免把带 BOM 的合法 gateway_keys.json 误判成损坏文件而空库启动。
+                let raw = raw
+                    .strip_prefix(&[0xEFu8, 0xBB, 0xBF][..])
+                    .unwrap_or(raw.as_slice());
+                if raw.iter().all(|b| b.is_ascii_whitespace()) {
+                    Vec::new()
+                } else {
+                    match serde_json::from_slice::<KeyFile>(raw) {
+                        Ok(f) => f.keys,
+                        Err(e) => {
+                            // 解析不了就**不能**当空库启动：下一次落盘会把整份子 Key
+                            // 覆写成只剩新加的那一个，用户所有 `ck_` 密钥瞬间失效。
+                            // 先把损坏文件另存一份再空启动 —— 与 `checkin.rs` 里
+                            // 「疑似状态丢失时另存 rejected 文件」同一口径，事后可人工恢复。
+                            let bak = path.with_extension(format!("corrupt.{}", now_secs()));
+                            match std::fs::copy(&path, &bak) {
+                                Ok(_) => eprintln!(
+                                    "[keys] gateway_keys.json 解析失败，已另存 {}, 以空库启动: {e}",
+                                    bak.display()
+                                ),
+                                Err(ce) => eprintln!(
+                                    "[keys] gateway_keys.json 解析失败且无法另存（{ce}），以空库启动: {e}"
+                                ),
+                            }
+                            Vec::new()
                         }
-                        Vec::new()
                     }
                 }
             }
-            Ok(_) => Vec::new(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
                 eprintln!("[keys] 读取 gateway_keys.json 失败: {e}（以空库启动，暂不落盘）");
@@ -375,10 +386,18 @@ impl KeyStore {
             return true;
         }
         let ml = model.trim().to_ascii_lowercase();
-        allowed_models.iter().any(|pat| {
-            let pl = pat.trim().to_ascii_lowercase();
-            pl == "*" || pl == ml || glob_match(&pl, &ml)
-        })
+        // v0.2.536：纯空白 pattern（旧数据/手工编辑的 `"  "`）与 create() 的去空口径一致：
+        // 忽略空白项；若过滤后没有任何 pattern，等价于未限制，不再把所有模型全判为不允许。
+        let pats: Vec<String> = allowed_models
+            .iter()
+            .map(|pat| pat.trim().to_ascii_lowercase())
+            .filter(|pl| !pl.is_empty())
+            .collect();
+        if pats.is_empty() {
+            return true;
+        }
+        pats.iter()
+            .any(|pl| pl == "*" || pl == &ml || glob_match(pl, &ml))
     }
 
     /// 定时把内存里的用量计数落盘（由 `tasks.rs` 的 5 秒看门狗调用）。
@@ -530,5 +549,44 @@ mod tests {
         assert_eq!(row["used_today"], u64::MAX, "used_today 饱和不回绕");
         assert_eq!(row["total_reqs"], u64::MAX, "total_reqs 饱和不回绕");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.536：BOM 容错 / 空白模型 pattern ----------
+
+    #[test]
+    fn open_strips_utf8_bom_without_losing_subkeys() {
+        let dir = std::env::temp_dir().join(format!("rg_keys_bom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::open(&dir);
+        let (rec, tok) = store.create("bom".into(), vec![], vec![], 0, None).unwrap();
+        let p = dir.join("gateway_keys.json");
+        let body = std::fs::read(&p).unwrap();
+        let mut with_bom: Vec<u8> = vec![0xEFu8, 0xBB, 0xBF];
+        with_bom.extend_from_slice(&body);
+        std::fs::write(&p, &with_bom).unwrap();
+
+        let reopened = KeyStore::open(&dir);
+        let list = reopened.list_redacted();
+        assert_eq!(list.len(), 1, "带 BOM 的合法文件不得被当成损坏文件清空");
+        assert_eq!(list[0]["id"], rec.id.as_str());
+        assert!(matches!(reopened.verify_only(&tok), SubKeyAuth::Scoped { .. }));
+        let corrupt: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(corrupt.is_empty(), "BOM 不应触发 corrupt 备份");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_allowed_blank_patterns_fall_back_to_unrestricted() {
+        let blank: Vec<String> = vec!["   ".into(), "\t".into()];
+        assert!(KeyStore::model_allowed(&blank, "anything"));
+        let mixed: Vec<String> = vec!["  ".into(), " GPT-* ".into()];
+        assert!(KeyStore::model_allowed(&mixed, "gpt-4o"));
+        assert!(!KeyStore::model_allowed(&mixed, "claude-3"));
+        assert!(KeyStore::model_allowed(&[], "anything"));
     }
 }

@@ -9,6 +9,10 @@
 //! 4. 覆盖 `messages[].content`、`tools[].function.description`、`tool_calls[].function.arguments`；
 //! 5. 独家工具名别名双向映射（请求改通用名 + 响应透明还原原名），防工具集拓扑被 11128 识别；
 //! 6. 超长上下文安全裁剪（保留 system 与最新对话轮次），防 400 循环重试耗冷账号。
+//!
+//! v0.2.536：`trim_context_window` 改为单次统计、每轮减去被移除消息长度并用饱和加法
+//! （语义不变，去掉每轮重复 `Value::to_string()` 的 O(n²) 与理论溢出）；
+//! `pick_variant` 改用 `seed % parts.len()` 的 u64 取模，避免 32 位 `as usize` 截断。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -251,7 +255,8 @@ fn pick_variant(replacement: &str, seed: u64) -> &str {
     if parts.is_empty() {
         return replacement;
     }
-    parts[(seed as usize) % parts.len()]
+    // v0.2.536：先对 u64 取模再转 usize，32 位平台上大 seed 不再被截断；结果与 64 位一致。
+    parts[(seed % parts.len() as u64) as usize]
 }
 
 fn replace_case_insensitive_once_all(haystack: &str, needle: &str, rep: &str) -> String {
@@ -524,8 +529,14 @@ pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
     let Some(Value::Array(msgs)) = body.get_mut("messages") else {
         return 0;
     };
-    let total_chars = |list: &[Value]| -> usize { list.iter().map(|m| m.to_string().len()).sum() };
-    if total_chars(msgs) <= max_chars || msgs.len() <= 8 {
+    // v0.2.536：单次统计总长度，每移除一条就饱和减去它的长度（等价于原先每轮重算
+    // `total_chars(&sys) + total_chars(&conv)`，但不再 O(n²) 重复序列化，也不会加法溢出）。
+    let msg_chars = |m: &Value| -> usize { m.to_string().len() };
+    let mut total = msgs
+        .iter()
+        .map(msg_chars)
+        .fold(0usize, |acc, n| acc.saturating_add(n));
+    if total <= max_chars || msgs.len() <= 8 {
         return 0;
     }
     let mut sys = Vec::new();
@@ -539,8 +550,9 @@ pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
         }
     }
     let mut dropped = 0usize;
-    while conv.len() > 6 && (total_chars(&sys) + total_chars(&conv)) > max_chars {
-        conv.remove(0);
+    while conv.len() > 6 && total > max_chars {
+        let gone = conv.remove(0);
+        total = total.saturating_sub(msg_chars(&gone));
         dropped += 1;
         // 丢掉成对残留的 tool 响应，避免孤立 role=tool 报 400
         while conv
@@ -548,7 +560,8 @@ pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
             .and_then(|m| m.get("role").and_then(Value::as_str))
             == Some("tool")
         {
-            conv.remove(0);
+            let gone = conv.remove(0);
+            total = total.saturating_sub(msg_chars(&gone));
             dropped += 1;
         }
     }
@@ -1156,5 +1169,58 @@ mod tests {
         let mut bad_messages = json!({"messages": "nope"});
         assert_eq!(trim_context_window(&mut bad_messages, 1), 0);
         assert_eq!(bad_messages["messages"], "nope");
+    }
+
+    // ---------- v0.2.536：上下文裁剪单次计数 / pick_variant 取模不截断 ----------
+
+    #[test]
+    fn trim_context_window_tracks_removed_lengths_and_pick_variant_u64_modulo() {
+        // u64 取模：大 seed 不依赖 usize 位宽（u64::MAX % 2 == 1，% 3 == 0）。
+        assert_eq!(pick_variant("a|b", u64::MAX), "b");
+        assert_eq!(pick_variant("x|y|z", u64::MAX), "x");
+        assert_eq!(pick_variant("a|b", (u32::MAX as u64) + 1), "a");
+        // (u32::MAX as u64 + 2) = 2^32 + 1，mod 3 == 2 → 第三个候选；32 位截断后会错成其它候选。
+        assert_eq!(pick_variant("a|b|c", (u32::MAX as u64) + 2), "c");
+
+        // 1 条 system + 8 条对话：预算 1 字符，裁剪到只剩最近 6 条对话，system 保留。
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"},
+            {"role": "assistant", "content": "a4"}
+        ]});
+        let dropped = trim_context_window(&mut body, 1);
+        assert_eq!(dropped, 2);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 7);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "u2");
+        assert_eq!(msgs[6]["content"], "a4");
+
+        // 移除大消息后剩余已低于预算：只应丢掉最早那条 + 紧随的孤立 tool，不应继续多丢。
+        let big = "x".repeat(3000);
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": big},
+            {"role": "tool", "content": "t1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"}
+        ]});
+        let dropped = trim_context_window(&mut body, 500);
+        assert_eq!(dropped, 2);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 7);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "a1");
+        assert_eq!(msgs[6]["content"], "u4");
     }
 }

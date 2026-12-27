@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.536：图表第四十轮细节精修（复核 v0.2.535；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.535 未回退：head_pill left 参数与实测宽复检（约 L196-225）、health 图例 legend_raw < 60 时隐藏（约 L2176-2188）、connect 明细行值实测宽复检（约 L2370-2371）均在原位；
+//! - KPI 瓦片列宽（约 L759-762）：极窄卡（每列可用宽 < 80px，两列时卡宽 < 170px）下旧式 `.max(80.0)` 会把右列瓦片推出 r.max.x 被裁 →
+//!   每列可用宽 < 80px 时下限 80 → 16（与 ops 瓦片同口径），常规宽度（每列 ≥ 80px）与旧式逐像素一致；
+//! - KPI 主读数（约 L838-844）：fit_text 保底「单字 + …」仍可能宽于预算（cw − 24 下限 16px）→ 实测宽复检，仍超预算则省略主读数；
+//! - KPI 副读数（约 L848-860）：tot_budget 16–20px 时 fit_text 保底仍可能宽于预算并越出瓦片右缘 → 截断结果按实测宽复检，仍超预算则省略副读数；
+//!   主 / 副读数在常规宽度（cw ≥ 150px）下原文与正常截断均 ≤ 预算、像素不变。
 //! v0.2.535：图表第三十九轮细节精修（复核 v0.2.534；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.534 未回退：seg 标签预算 < 21px 省略（约 L275-279）、hero 地址 / 密钥芯片可用宽下限 16 与标签复检（约 L384-388 / L504-506 / L546-548）、
 //!   hero 紧凑快捷按钮极窄宽收缩（约 L571-572）、hero 号池胶囊 fit_text / 让位（约 L442-444）、KPI 副读数预算（约 L844-845）、
@@ -756,7 +763,10 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     ];
     let n_cols = if r.width() >= 760.0 { 5 } else if r.width() >= 470.0 { 3 } else { 2 };
     let gap = 10.0;
-    let cw = ((r.width() - gap * (n_cols as f32 - 1.0)) / n_cols as f32).floor().max(80.0);
+    // v0.2.536：极窄卡（宽 < 170px，两列时每列可用宽 < 80px）旧式 `.max(80.0)` 下限会把右列瓦片推出 r.max.x 被裁 →
+    // 每列可用宽 < 80 时下限 80 → 16（与 ops 瓦片同口径），常规宽度（每列 ≥ 80px）与旧式逐像素一致。
+    let cw_raw: f32 = ((r.width() - gap * (n_cols as f32 - 1.0)) / n_cols as f32).floor();
+    let cw: f32 = if cw_raw < 80.0 { cw_raw.max(16.0) } else { cw_raw };
     // 行高：足够时撑满，否则压缩到最小 84
     let rows_n = (5 + n_cols - 1) / n_cols;
     let avail_h = r.height();
@@ -832,7 +842,11 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let vy = draw.min.y + 52.0;
         let vfont = pt::bold_font(if cw < 150.0 { 23.0 } else { 30.0 });
         // v0.2.524：超大读数（如 123.4M）在极窄瓦片（宽 < ~100px）下按「瓦片宽 − 24px」fit_text 截断，不再越出瓦片右缘。
-        let vtxt = fit_text(p, &vtxt, (cw - 24.0).max(16.0), &vfont);
+        // v0.2.536：极窄瓦片（预算 < 21px 或保底输出仍超预算）下 fit_text「单字 + …」仍可能越出右缘 → 实测宽复检，仍超预算则省略主读数；
+        // 常规宽度（cw ≥ 150px，预算 ≥ 126px）原文与正常截断结果均 ≤ 预算、像素不变。
+        let v_budget: f32 = (cw - 24.0).max(16.0);
+        let vtxt_raw = fit_text(p, &vtxt, v_budget, &vfont);
+        let vtxt: String = if pt::tw(p, &vtxt_raw, &vfont) <= v_budget { vtxt_raw } else { String::new() };
         let vw = pt::tw(p, &vtxt, &vfont);
         // v0.2.530：副读数（如「/ 123」「/ 1.2K」）与主读数并排时按同一右留白预算夹紧宽度 —— 主读数接近 cw − 24 上限时，
         // 旧式仅按纯宽比较会把副读数尾部越出瓦片右缘；常规宽度（主 + 副 + 留白 < cw − 8）不截断、像素不变。
@@ -841,8 +855,16 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             String::new()
         } else {
             let tw_raw = pt::tw(p, total, &tf_tot);
+            // v0.2.536：tot_budget 16–20px 时 fit_text 保底「单字 + …」仍可能宽于预算并越出瓦片右缘 → 截断结果按实测宽复检，仍超预算则省略副读数。
             let tot_budget = (cw - 8.0 - 15.0 - vw - 6.0).max(0.0);
-            if tw_raw <= tot_budget { total.clone() } else if tot_budget >= 16.0 { fit_text(p, total, tot_budget, &tf_tot) } else { String::new() }
+            if tw_raw <= tot_budget {
+                total.clone()
+            } else if tot_budget >= 16.0 {
+                let s = fit_text(p, total, tot_budget, &tf_tot);
+                if pt::tw(p, &s, &tf_tot) <= tot_budget { s } else { String::new() }
+            } else {
+                String::new()
+            }
         };
         p.text(Pos2::new(draw.min.x + 15.0, vy), Align2::LEFT_CENTER, &vtxt, vfont, col.ink);
         if !tot_txt.is_empty() {

@@ -11,6 +11,7 @@
 //! - v0.2.533：细节打磨 —— 接入客户端空列表补富空态提示、调用历史未加载时「历史调用 / 累计费用」副标题改标加载中、监控「近期调用」未加载时主数字显示「—」、出口池零出口时存活副标题不再误称「最近验证通过」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.534：细节打磨 —— 签到中心 KPI 未加载时主数字改「—」且副标题统一标「签到快照加载中…」；监控「平均延迟 / Token」与调用历史「平均延迟 / Token 总量」未加载时副标题同步加载中口径（Token 未加载显示「—」）；插件市场工具条窄宽可换行，运行时 / worker 徽章未加载时降 muted 显示「加载中…」不再误报安珀「未启动」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.535：细节打磨 —— 可用模型 / 插件市场未加载时四格 KPI 主数字改「—」、副标题统一标加载中（不再显示「0 / 暂无敏感暴露 / 已启用 0 · 本机 0」假读数）；生态与账本未加载时账本请求与成本 / Token 主数字改「—」、副标题标「账本加载中…」，价格表标题同步标加载中（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.536：细节打磨 —— 监控「签到流水」未加载（ck 为空）时副标题改标「签到流水加载中…」；分页条左侧留白收束竖线由无效的 Stroke::NONE / 零高区间改为实际淡竖线（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4296,7 +4297,10 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         .on_hover_text(format!("第 {} 页，共 {} 页（每页 {} 条）", page, pages, group_num(limit as i64)));
     if chip_x - 12.0 > x {
         // 中间留白处画一条淡竖线（表尾与分页视觉收束）
-        let _ = p.vline(rect.min.x, egui::Rangef::new(cy, cy), Stroke::NONE);
+        // v0.2.536：旧版以 Stroke::NONE + 零高区间（cy..cy）绘制，实际无任何像素输出；现改为在页码胶囊左侧留白处画一条 16px 高淡竖线，
+        // 仅在左侧区间文案已收起、与胶囊间距 > 12px 时出现；不交互、不新增 Id、不改变既有布局尺寸。
+        let sep_x = chip_x - 7.0;
+        p.vline(sep_x, egui::Rangef::new(cy - 8.0, cy + 8.0), Stroke::new(1.0, pt::a(col.border, if dark { 0.55 } else { 0.50 })));
     }
     let prev_tip = if offset > 0 { "上一页：回退一页" } else { "已是第一页" };
     let next_tip = if end < total { "下一页：前进一页" } else { "已是最后一页" };
@@ -7310,7 +7314,10 @@ impl NativeApp {
         card(ui, col, |ui| {
             let recent = jarr(&ck, "recent");
             let ck_shown = recent.len().min(80);
-            let ck_sub = if recent.len() <= 80 {
+            // v0.2.536：签到快照尚未返回（ck 为空）时副标题改标「签到流水加载中…」，不再显示看似已加载完成的「最近 0 条」（与签到状态 KPI 同口径）。
+            let ck_sub = if ck.is_null() {
+                "签到流水加载中…".to_string()
+            } else if recent.len() <= 80 {
                 format!("最近 {} 条", group_num(ck_shown as i64))
             } else {
                 format!("显示最近 {} 条 · 共 {} 条（完整流水见签到中心）", group_num(ck_shown as i64), group_num(recent.len() as i64))

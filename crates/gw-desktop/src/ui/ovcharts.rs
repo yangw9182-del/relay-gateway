@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.536：图表第四十轮细节精修（复核 v0.2.535；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.535 未回退：line_frame X 轴末标签让位 tw_last（约 L2197-2212）、line_chart2_impl 两序列不等长 maxv 只取前 n 点（约 L2497-2498）均在原位；
+//! - stat_strip 截断值 / 退化标签实测宽复检（约 L686-730）：avail_v / lab_avail ≥ 12–16px 时 fit_text 保底「单字 + …」约 21px 仍可能宽于预算（半截文字挤进右缘）→
+//!   实测宽仍超预算则省略值 / 连同信标省略整个退化项（仅留右侧「…」）；放得下时保留 v0.2.533 实测宽推进并夹在 right 内，常规宽度像素不变；
+//! - 双折线浮层读数行与第三行（约 L2735-2765）：text_w / ctw 下限 8px 的极窄浮层下 fit_text 保底仍可能宽于预算 → 截断结果按实测宽复检，
+//!   仍超预算则省略该行（空桶提示与色点 / 常规宽度像素不变）。
 //! v0.2.535：图表第三十九轮细节精修（复核 v0.2.534；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.534 未回退：hbar 悬停浮层说明行预算 br.width − 10 且预算 < 21px 省略（约 L1191-1202）、双折线空桶浮层 fit_text 实测宽复检（约 L2712-2716）、
 //!   empty_backdrop 轨道节点光点按 min(rx × 0.10, ry × 0.20) 收缩（约 L2826-2830）均在原位；
@@ -678,9 +684,12 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             // v0.2.527：复用同轮已算的 reserve（remain_items > 0 时即 ell_w），避免与上方占位判定的内联表达式漂移，行为不变。
             let avail_v = right - base - reserve;
             if avail_v >= if tight { 12.0 } else { 16.0 } {
+                // v0.2.536：fit_text 保底「单字 + …」约 21px 仍可能宽于 avail_v → 按实测宽复检，仍超预算则省略值（仅保留信标与标签），
+                // 不再把半截文字画进右缘夹缝；常规宽度及正常截断（实测宽 ≤ avail_v）像素不变。
                 let vtxt = super::ov::fit_text(p, value, avail_v, &fv);
                 let vw2 = pt::tw(p, &vtxt, &fv);
-                if vw2 > 0.0 {
+                let vtxt: String = if vw2 > 0.0 && vw2 <= avail_v { vtxt } else { String::new() };
+                if !vtxt.is_empty() {
                     // v0.2.533：右侧首项即放不下时 x = rect.min.x + 3、sep = 0，旧式分隔点（x + 5.5）会与信标圆（x + 3.2，含晕右缘 x + 5.8）重叠成双点；
                     // 仅在上一个已绘项存在时画分隔点（常规首项不走本分支，像素不变）。
                     if drawn > 0 {
@@ -707,18 +716,22 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                 // 退化标签与省略号并排成「… …」且信标后空白；标签最小门槛提到 18px（≥ 两字 + 省略号），放不下则不占位只留「…」。
                 let lab_avail = (right - (x + sep + dot_w) - 2.0 - reserve).max(0.0);
                 if lab_avail >= if tight { 18.0 } else { 14.0 } {
-                    if drawn > 0 {
-                        clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
-                    }
-                    let sx = x + sep;
-                    clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
-                    clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
                     let ltxt = super::ov::fit_text(p, label, lab_avail, &fl);
                     let lw2 = pt::tw(p, &ltxt, &fl);
-                    clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
-                    // v0.2.533：同上，极窄紧排（lab_avail 12–18px）下保底输出「单字 + …」可能宽于 lab_avail，
-                    // 旧式按 lw2 推进 x 令占用宽越出 rect 右缘；改为按实测宽推进并夹在 right 内（常规宽度不触发）。
-                    x = (sx + dot_w + lw2).min(right);
+                    // v0.2.536：极窄紧排（lab_avail 12–18px）下 fit_text 保底输出仍可能宽于 lab_avail → 实测宽复检，
+                    // 超预算则连同信标一起不占位（只留右侧「…」）；放得下时保持 v0.2.533 的实测宽推进并夹在 right 内（常规宽度不触发）。
+                    if lw2 > 0.0 && lw2 <= lab_avail {
+                        if drawn > 0 {
+                            clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
+                        }
+                        let sx = x + sep;
+                        clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
+                        clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
+                        clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
+                        // v0.2.533：同上，极窄紧排（lab_avail 12–18px）下保底输出「单字 + …」可能宽于 lab_avail，
+                        // 旧式按 lw2 推进 x 令占用宽越出 rect 右缘；改为按实测宽推进并夹在 right 内（常规宽度不触发）。
+                        x = (sx + dot_w + lw2).min(right);
+                    }
                 }
             }
             break;
@@ -2719,11 +2732,16 @@ fn line_chart2_impl(
                 }
             } else {
                 // 色点 + 双读数（超窄时文本截断）；极矮浮层（高 < 30px）只居中保留成功读数。
-                let s1 = super::ov::fit_text(p, &t1, text_w, &f);
+                // v0.2.536：text_w 下限 8px 的极窄浮层下 fit_text 保底「单字 + …」仍可能宽于 text_w → 按实测宽复检，仍超预算则省略该行。
+                let s1_raw = super::ov::fit_text(p, &t1, text_w, &f);
+                let s1: String = if pt::tw(p, &s1_raw, &f) <= text_w { s1_raw } else { String::new() };
                 if tip_h < 30.0 {
-                    p.text(br.center(), Align2::CENTER_CENTER, &s1, f, pt::mix(okc, col.ink, 0.15));
+                    if !s1.is_empty() {
+                        p.text(br.center(), Align2::CENTER_CENTER, &s1, f, pt::mix(okc, col.ink, 0.15));
+                    }
                 } else {
-                    let s2 = super::ov::fit_text(p, &t2, text_w, &f);
+                    let s2_raw = super::ov::fit_text(p, &t2, text_w, &f);
+                    let s2: String = if pt::tw(p, &s2_raw, &f) <= text_w { s2_raw } else { String::new() };
                     let y2 = if tip_h >= 38.0 { br.min.y + 26.5 } else { br.min.y + tip_h - 8.0 };
                     // v0.2.523：极窄浮层隐藏双色点，读数自 tx_tip 起绘（与 vbar / hbar 浮层同口径）。
                     if !narrow_tip {
@@ -2738,8 +2756,12 @@ fn line_chart2_impl(
                             // v0.2.524：第三行预算旧为 min(右留 4px, text_w)，常规浮层右留 4 与主读数预算一致但右缘比读数多伸 0px（读数右留 4），
                             // 这里改按 br.max.x − 6.0 与窄/常规对称气口（主读数预算 w−6 / w−10），第三行不再成为浮层内最贴边的元素。
                             let ctw = (br.max.x - 6.0 - cx0).max(8.0).min(text_w);
-                            let cs = super::ov::fit_text(p, ct, ctw, &cf);
-                            p.text(Pos2::new(cx0, br.min.y + 41.0), Align2::LEFT_CENTER, &cs, cf, sub_c);
+                            // v0.2.536：同上，第三行截断结果按实测宽复检，仍超预算则省略。
+                            let cs_raw = super::ov::fit_text(p, ct, ctw, &cf);
+                            let cs: String = if pt::tw(p, &cs_raw, &cf) <= ctw { cs_raw } else { String::new() };
+                            if !cs.is_empty() {
+                                p.text(Pos2::new(cx0, br.min.y + 41.0), Align2::LEFT_CENTER, &cs, cf, sub_c);
+                            }
                         }
                     }
                 }

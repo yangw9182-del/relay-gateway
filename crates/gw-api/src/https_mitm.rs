@@ -1,6 +1,9 @@
 //! M4: 自签名本地 Root CA (`rcgen` ring 纯 Rust) + 按需本地 HTTPS TLS 入口与可拦截 MITM 凭证嗅探记录。
 //!
 //! 关闭状态：零监听器、零后台线程、零抓包缓冲，占用 0 字节运行内存。
+//!
+//! v0.2.536：`start_https_gateway` 在绑定前先校验去空白后的 bind 非空（空串直接报错，
+//! 不再先生成 CA/叶子证书再绑定失败）；补 CA 幂等性与状态默认值测试。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -120,6 +123,11 @@ impl HttpsMitmManager {
         forward_http_target: String,
     ) -> Result<HttpsMitmStatus, String> {
         self.stop();
+        // v0.2.536：先校验地址再去生成 CA/叶子证书，避免空/纯空白地址白做一次密钥生成。
+        let bind = bind_addr.trim();
+        if bind.is_empty() {
+            return Err("绑定本地 HTTPS 端口失败: 地址不能为空".into());
+        }
         let (_ca_crt, ca_key_path) = self.ensure_ca()?;
         // 为 localhost / 127.0.0.1 生成即时叶子证书并挂载 rustls ServerConfig。
         // §4.235：旧实现把 ensure_ca() 返回值丢弃、叶子用 self_signed 自签 ——
@@ -141,7 +149,7 @@ impl HttpsMitmManager {
             .map_err(|e| format!("TLS 配置失败: {e}"))?;
         let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
 
-        let listener = TcpListener::bind(bind_addr.trim())
+        let listener = TcpListener::bind(bind)
             .await
             .map_err(|e| format!("绑定本地 HTTPS 端口 {bind_addr} 失败: {e}"))?;
         let real_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| bind_addr.into());
@@ -272,6 +280,37 @@ mod tests {
         assert!(leaf_pem.starts_with("-----BEGIN CERTIFICATE-----"));
         // 坏掉的 CA 私钥必须报错，而不是悄悄回退成自签。
         assert!(sign_leaf_with_ca(&leaf_params, &leaf_kp, "not a pem").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.536：CA 幂等 / 默认状态 / 空 bind 拒绝 ----------
+
+    #[test]
+    fn ensure_ca_is_idempotent_and_status_defaults_are_stable() {
+        let dir = std::env::temp_dir().join("gw_ca_idem_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mgr = HttpsMitmManager::new_stopped(&dir);
+        let st0 = mgr.status();
+        assert!(!st0.running);
+        assert!(!st0.ca_installed);
+        assert!(!st0.capture_enabled);
+        assert_eq!(st0.captured_count, 0);
+        assert_eq!(st0.bind, "127.0.0.1:8443");
+        assert!(st0.ca_cert_path.ends_with("relay-gateway-ca.crt"));
+
+        let (crt1, key1) = mgr.ensure_ca().unwrap();
+        let key_pem1 = std::fs::read_to_string(&key1).unwrap();
+        let (crt2, key2) = mgr.ensure_ca().unwrap();
+        assert_eq!(crt1, crt2);
+        assert_eq!(key1, key2);
+        assert_eq!(
+            std::fs::read_to_string(&key2).unwrap(),
+            key_pem1,
+            "已有成对 CA 时必须复用，不得重新生成覆盖"
+        );
+        assert!(mgr.status().ca_installed);
+        let hint = mgr.trust_command_hint();
+        assert!(hint["windows_cmd"].as_str().unwrap().contains("certutil"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

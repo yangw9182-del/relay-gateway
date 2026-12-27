@@ -12,6 +12,10 @@
 //!   工具插件把导出的工具函数注册为 MCP 工具（`<plugin>_<tool>`），经 `/api/mcp` 的 `tools/list` /
 //!   `tools/call` 调用；
 //! - 未安装或未启用任何网关中间件时转发热路径只读一次 `AtomicBool`，零子进程、零分配。
+//!
+//! v0.2.536：`resolve_dep_candidates` 拒绝空 / `.` / 绝对路径 / 带 scheme 的 dep（避免把目录本身
+//! 当模块候选）；`mime_for` 仅在最后一段文件名确实含 `.` 时取后缀（无扩展名的 `json` 文件
+//! 不再被误判成 `application/json`）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -470,6 +474,11 @@ pub fn scan_relative_imports(text: &str) -> Vec<String> {
 
 /// 把相对引用解析为包内候选路径（无扩展名时补 `.js` / `.mjs` / `.json` / `index.*`）。
 pub fn resolve_dep_candidates(from_rel: &str, dep: &str) -> Vec<String> {
+    let dep = dep.trim();
+    // v0.2.536：空 dep / "." 只指向当前目录，绝对路径与带 scheme（`node:fs`、`http:`）不是包内模块。
+    if dep.is_empty() || dep == "." || dep == "./" || dep.starts_with('/') || dep.contains(':') {
+        return Vec::new();
+    }
     let base = parent_dir(from_rel);
     let raw = if base.is_empty() {
         dep.replace('\\', "/")
@@ -744,7 +753,13 @@ fn tree_keep(rel: &str) -> bool {
 
 fn mime_for(rel: &str) -> &'static str {
     let low = rel.to_ascii_lowercase();
-    let ext = low.rsplit('.').next().unwrap_or("");
+    // v0.2.536：只在文件名确实带 `.` 时取后缀；无扩展名的 `json` / `html` 等文件名
+    // 不能被当成扩展名命中表项（应回退 octet-stream）。前导点文件（`.html`）保持原行为。
+    let base = low.rsplit(['/', '\\']).next().unwrap_or("");
+    let ext = match base.rfind('.') {
+        Some(i) => &base[i + 1..],
+        None => "",
+    };
     match ext {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -2448,5 +2463,39 @@ export function onResponse(body, ctx) {
         let _ = srv.join();
         drop(market);
         cleanup(&dir);
+    }
+
+    // ---------- v0.2.536：依赖解析拒绝目录/scheme / MIME 仅按真实扩展名 ----------
+
+    #[test]
+    fn resolve_dep_candidates_rejects_empty_and_scheme_and_mime_requires_real_ext() {
+        assert!(resolve_dep_candidates("src/a.js", "").is_empty());
+        assert!(resolve_dep_candidates("src/a.js", "  ").is_empty());
+        assert!(resolve_dep_candidates("src/a.js", ".").is_empty());
+        assert!(resolve_dep_candidates("src/a.js", "./").is_empty());
+        assert!(resolve_dep_candidates("src/a.js", "/abs/path.js").is_empty());
+        assert!(resolve_dep_candidates("src/a.js", "node:fs").is_empty());
+        assert!(resolve_dep_candidates("src/a.js", "https://x.test/a.js").is_empty());
+        // 正常相对/裸模块名不受影响。
+        assert_eq!(
+            resolve_dep_candidates("src/a.js", "./lib/x.json"),
+            vec!["src/lib/x.json".to_string()]
+        );
+        assert_eq!(
+            resolve_dep_candidates("src/a.js", "pkg/helper.js"),
+            vec!["src/pkg/helper.js".to_string()]
+        );
+
+        // 扩展名判定：无点文件名即使叫 json/html 也不命中；真正带后缀的保持不变。
+        assert_eq!(mime_for("json"), "application/octet-stream");
+        assert_eq!(mime_for("html"), "application/octet-stream");
+        assert_eq!(mime_for("CSS"), "application/octet-stream");
+        assert_eq!(mime_for("data.JSON"), "application/json; charset=utf-8");
+        assert_eq!(mime_for("page/index.HTML"), "text/html; charset=utf-8");
+        assert_eq!(mime_for("a/b/style.css"), "text/css; charset=utf-8");
+        assert_eq!(mime_for("a/b/noext"), "application/octet-stream");
+        assert_eq!(mime_for("a.b/noext"), "application/octet-stream");
+        // 前导点文件沿用旧行为（`rsplit('.').next()` 即点后部分）。
+        assert_eq!(mime_for(".html"), "text/html; charset=utf-8");
     }
 }

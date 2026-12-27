@@ -6,6 +6,7 @@
 //! v0.2.533：细节打磨 —— 免费模型 / 签到概览 / 站点分级未加载时副标题与空态口径统一（不再显示假「0 个免费模型 · 0 个活号可用」「已采样 0 个启用站点」）；免费模型、站点分级空态区分加载中与真无数据（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.534：细节打磨 —— 最近调用（calls）数据尚未返回（calls 与 stats 均为空）时富空态改标「正在读取调用流水…」，不再与真实零记录混称「发起模型调用后…」或因「只看失败」误称「暂无失败调用」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.535：细节打磨 —— 热门调度模型 / 失败诊断在调度统计与调用流水尚未返回（stats 与 groups / calls 均为空）时副标题与富空态改标「正在读取调度统计… / 正在读取调用流水…」，不再把未加载误称「调度统计尚未启用 / 暂无调用记录」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.536：细节打磨 —— 免费模型副标题与空态复用站点分级「已采样」判据，区分「模型列表加载中」与「已加载但确实没有模型」，不再把后端返回空数组永久标成「正在采样模型列表…」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1524,8 +1525,16 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     });
     let total_alive: f64 = free.iter().map(|m| jf(m, "accounts_alive")).sum();
     // v0.2.533：模型列表尚未返回（d.models 为空）时副标题改标「正在采样模型列表…」，不再显示假读数「0 个免费模型 · 0 个活号可用」。
+    // v0.2.536：与站点分级 sampled 判据对齐 —— 已有任一总览数据返回即视为采样完成，此时 d.models 为空是「确实没有模型」而非加载中；
+    // 副标题给出明确的零读数 / 空态提示，不再把已加载后的空列表永久标成「正在采样模型列表…」。
+    let sampled = !d.stats.is_null() || !d.ck.is_null() || !d.ledger.is_null() || !d.calls.is_empty() || !d.models.is_empty();
+    let free_loading = d.models.is_empty() && !sampled;
     let sub = if d.models.is_empty() {
-        "正在采样模型列表…".to_string()
+        if free_loading {
+            "正在采样模型列表…".to_string()
+        } else {
+            "暂无模型列表".to_string()
+        }
     } else {
         format!("{} 个免费模型 · {} 个活号可用", fmt_int(free.len() as i64), fmt_int(total_alive as i64))
     };
@@ -1536,7 +1545,11 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     }
     if free.is_empty() {
         if d.models.is_empty() {
-            empty_rich(p, body, col, Icon::Cpu, "正在采样模型列表…", "模型列表返回后按活号数排序展示免费模型");
+            if free_loading {
+                empty_rich(p, body, col, Icon::Cpu, "正在采样模型列表…", "模型列表返回后按活号数排序展示免费模型");
+            } else {
+                empty_rich(p, body, col, Icon::Sparkles, "暂无模型列表", "可用模型尚未返回数据，或当前配置下没有任何模型");
+            }
         } else {
             empty_rich(p, body, col, Icon::Sparkles, "暂无免费模型", "当前站点未声明免费模型，或免费模型暂无可用账号");
         }
