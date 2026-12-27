@@ -2184,7 +2184,8 @@ mod tests {
         assert_eq!(latency_secs_to_ms(f64::INFINITY), 0);
         assert_eq!(latency_secs_to_ms(f64::NEG_INFINITY), 0);
         assert_eq!(latency_secs_to_ms(1e12), u32::MAX);
-        assert_eq!(latency_secs_to_ms(4_294_967.0), u32::MAX);
+        assert_eq!(latency_secs_to_ms(4_294_967.0), 4_294_967_000);
+        assert_eq!(latency_secs_to_ms(4_294_967.3), u32::MAX);
         assert_eq!(latency_secs_to_ms(4_294_966.0), 4_294_966_000);
 
         // Unix 秒（f64 → u64）：NaN / 负数记 0，超 u64::MAX 封顶。
