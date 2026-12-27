@@ -52,20 +52,23 @@ pub fn mix(x: Color32, y: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(x.r(), y.r()), f(x.g(), y.g()), f(x.b(), y.b()))
 }
 
+/// 顶栏底色：v0.2.550 取 surface 与 sidebar 之间的纸感中性色（与顶栏渐变贴图协调）。
 pub fn title_bg(col: &Colors) -> Color32 {
-    col.surface
+    mix(col.surface, col.sidebar, if col.dark { 0.55 } else { 0.60 })
 }
 
+/// 侧栏底色：比画布亮一档（浅色）/ 比画布抬高一档（深色），形成左右分区。
 pub fn side_bg(col: &Colors) -> Color32 {
     col.sidebar
 }
 
 /// v0.2.488：发丝线统一由主题边框色推导，不再写死冷灰。
+/// v0.2.550：加深一档，避免浅色主题里分隔线几乎看不见。
 pub fn hairline(col: &Colors) -> Color32 {
-    mix(col.border, col.surface, if col.dark { 0.25 } else { 0.30 })
+    mix(col.border, col.surface, if col.dark { 0.18 } else { 0.20 })
 }
 
-/// 卡片底色：与主题表面一致，保持画布 / 卡片 / 浮层三级中性层次。
+/// 卡片底色：保持画布 / 侧栏 / 卡片 / 浮层四级中性层次（卡片始终为最亮的纸白 surface）。
 pub fn card_bg(col: &Colors) -> Color32 {
     col.surface
 }
@@ -97,10 +100,21 @@ pub struct Grads {
     pub topbar: TextureHandle,
     /// v0.2.497：强调主按钮的竖向高光渐变
     pub cta: TextureHandle,
+    /// v0.2.550：普通卡片底纹（纸白→冷灰微竖向渐变 + 左上角极淡品牌光）
+    pub card: TextureHandle,
 }
 
 fn crgb(c: Color32) -> [f32; 3] {
     [c.r() as f32, c.g() as f32, c.b() as f32]
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 fn over(dst: &mut [f32; 3], src: [f32; 3], alpha: f32) {
@@ -169,100 +183,168 @@ fn tex(
 impl Grads {
     pub fn build(ctx: &egui::Context, col: &Colors) -> Self {
         let dark = col.dark;
-        // 2026 极简桌面风格：彻底移除背景大色斑与玻璃反光，收敛为纯净中性表面或极微弱单色过渡（浅色 alpha <= 0.04）。
+        // v0.2.550：恢复「有层次的现代极简」—— 每次切主题只烘焙一次小尺寸贴图，
+        // 用极低成本的纸面渐变 / 微余光 / 顶部受光替代纯色块；每帧仍是普通贴图绘制。
         let acc_rgb = crgb(col.accent);
-        let hero_base = crgb(col.surface);
-        let hero_al: f32 = if dark { 0.045 } else { 0.02 };
-        let hero = tex(ctx, "rg_hero", 16, 16, move |_, y| {
-            let mut c = hero_base;
-            over(&mut c, acc_rgb, hero_al * (1.0 - y));
+        let surf_rgb = crgb(col.surface);
+        let hi_rgb = crgb(col.surface_hi());
+        let lo_rgb = crgb(col.surface_lo());
+        let white_rgb = [255.0f32, 255.0, 255.0];
+
+        // Hero 卡：表面上下微渐变 + 左上角柔和品牌光 + 右上极淡紫调反光（克制，不刺眼）。
+        let hero_al: f32 = if dark { 0.13 } else { 0.085 };
+        let violet_rgb = crgb(Tone::Violet.c500());
+        let hero = tex(ctx, "rg_hero", 32, 32, move |x, y| {
+            let mut c = mix3(hi_rgb, lo_rgb, y);
+            // 左上品牌光：中心 (0.07, -0.04) 向外柔和衰减
+            let dx = (x - 0.07) / 0.74;
+            let dy = (y + 0.04) / 0.92;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.0 {
+                let k = 1.0 - d;
+                over(&mut c, acc_rgb, hero_al * k * k);
+            }
+            // 右上副色反光（紫调）：只占右上角一小片
+            let dx2 = (x - 0.96) / 0.52;
+            let dy2 = (y + 0.02) / 0.58;
+            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+            if d2 < 1.0 {
+                let k2 = 1.0 - d2;
+                over(&mut c, violet_rgb, (if dark { 0.075 } else { 0.045 }) * k2 * k2);
+            }
             c
         });
-        // KPI 五联卡：纯净表面 + 极克制的顶部微弱语义提示（浅色 alpha <= 0.03）。
+
+        // KPI 五联卡：纸面微渐变 + 顶部语义色柔光（浅色 0.06 / 深色 0.10），让五张卡各有克制的色彩指向。
         let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Green, Tone::Amber];
         let tone = std::array::from_fn(|i| {
             let rgb = crgb(tones[i].c500());
             let nm = format!("rg_tone_{}", i);
-            let base = crgb(col.surface);
-            let ta: f32 = if dark { 0.045 } else { 0.02 };
-            tex(ctx, &nm, 8, 16, move |_, y| {
-                let mut c = base;
-                over(&mut c, rgb, ta * (1.0 - y));
+            let ta: f32 = if dark { 0.10 } else { 0.06 };
+            tex(ctx, &nm, 16, 32, move |x, y| {
+                let mut c = mix3(hi_rgb, lo_rgb, y);
+                let k = (1.0 - y) * (1.0 - y) * (1.0 - 0.35 * x);
+                over(&mut c, rgb, ta * k);
                 c
             })
         });
-        // 地域条：主题强调色克制线性过渡
-        let (r0, r1) = (crgb(col.accent), crgb(mix(col.accent, col.muted, 0.25)));
+
+        // 地域条：强调色由亮到深线性过渡（带轻微高光感）
+        let r0 = crgb(mix(col.accent, Color32::WHITE, if dark { 0.14 } else { 0.20 }));
+        let r1 = crgb(mix(col.accent, Color32::from_rgb(0, 0, 0), if dark { 0.22 } else { 0.12 }));
         let region = tex(ctx, "rg_region", 64, 8, move |x, _| {
-            [
-                r0[0] + (r1[0] - r0[0]) * x,
-                r0[1] + (r1[1] - r0[1]) * x,
-                r0[2] + (r1[2] - r0[2]) * x,
-            ]
+            let mut c = mix3(r0, r1, x);
+            // 顶部 1/3 轻微提亮，横向渐变条更有体积
+            over(&mut c, white_rgb, 0.06);
+            c
         });
-        // Logo：强调色利落纯底微过渡
+
+        // Logo：强调色对角渐变 + 左上镜面高光点
         let (l0, l1) = if dark {
             (
-                crgb(mix(col.accent, Color32::WHITE, 0.14)),
-                crgb(mix(col.accent, Color32::from_rgb(0, 0, 0), 0.18)),
+                crgb(mix(col.accent, Color32::WHITE, 0.26)),
+                crgb(mix(col.accent, Color32::from_rgb(0, 0, 0), 0.28)),
             )
         } else {
             (
-                crgb(mix(col.accent, Color32::WHITE, 0.08)),
-                crgb(col.accent),
+                crgb(mix(col.accent, Color32::WHITE, 0.22)),
+                crgb(mix(col.accent, Color32::from_rgb(0, 0, 0), 0.14)),
             )
         };
         let logo = tex(ctx, "rg_logo", 32, 32, move |x, y| {
-            let t = ((x * 0.40 + y * 0.60) as f32).clamp(0.0, 1.0);
-            [
-                l0[0] + (l1[0] - l0[0]) * t,
-                l0[1] + (l1[1] - l0[1]) * t,
-                l0[2] + (l1[2] - l0[2]) * t,
-            ]
+            let t = ((x * 0.35 + y * 0.65) as f32).clamp(0.0, 1.0);
+            let mut c = mix3(l0, l1, t);
+            let dx = x - 0.28;
+            let dy = y - 0.20;
+            let d = (dx * dx + dy * dy).sqrt() / 0.56;
+            if d < 1.0 {
+                over(&mut c, white_rgb, 0.26 * (1.0 - d));
+            }
+            c
         });
-        // 侧栏选中胶囊：纯中性浅灰/深灰圆角块，不再铺彩色渐变
-        let act_base = if dark {
-            crgb(Color32::from_rgb(39, 39, 42))
-        } else {
-            crgb(Color32::from_rgb(228, 228, 231))
-        };
-        let active = tex(ctx, "rg_active", 8, 8, move |_, _| act_base);
-        // 侧栏遥测卡：纯净卡片表面，靠 1px 细边区分层级
-        let tele_base = crgb(card_bg(col));
-        let tele = tex(ctx, "rg_tele", 8, 8, move |_, _| tele_base);
-        // 底部卡片表头带：极克制中性底色
-        let band_base = crgb(mix(card_bg(col), col.elevated, if dark { 0.45 } else { 0.55 }));
-        let band = tex(ctx, "rg_band", 8, 8, move |_, _| band_base);
-        // KPI 表头渐隐带：极轻单色过渡
+
+        // 侧栏选中胶囊：侧栏色混入少量强调色 + 竖向微渐变（克制着色，不再纯灰块）
+        let act_top = crgb(mix(col.sidebar, col.accent, if dark { 0.20 } else { 0.11 }));
+        let act_bot = crgb(mix(col.sidebar, col.accent, if dark { 0.09 } else { 0.035 }));
+        let active = tex(ctx, "rg_active", 8, 16, move |_, y| mix3(act_top, act_bot, y));
+
+        // 侧栏遥测卡：纸面上下微渐变（顶部亮一点、底部收回 surface）
+        let tele = tex(ctx, "rg_tele", 8, 32, move |_, y| mix3(hi_rgb, lo_rgb, y * 0.85));
+
+        // 底部卡片表头带：顶部带一丝品牌色、向下过渡到 elevated 中性底
+        let band_top = crgb(mix(surf_rgb, col.accent, if dark { 0.08 } else { 0.045 }));
+        let band_bot = crgb(mix(surf_rgb, col.elevated, if dark { 0.75 } else { 0.95 }));
+        let band = tex(ctx, "rg_band", 8, 16, move |_, y| mix3(band_top, band_bot, y));
+
+        // KPI 悬停叠加带：纸面微渐变 + 顶部淡淡品牌色（与卡片底纹同一套语言）
         let kpi_band = {
-            let base = crgb(card_bg(col));
-            let acc = crgb(col.ink);
-            let ta: f32 = if dark { 0.04 } else { 0.025 };
-            tex(ctx, "rg_kpi_band", 8, 16, move |_, y| {
-                let mut c = base;
-                over(&mut c, acc, ta * (1.0 - y));
+            let ta: f32 = if dark { 0.075 } else { 0.045 };
+            tex(ctx, "rg_kpi_band", 16, 32, move |x, y| {
+                let mut c = mix3(hi_rgb, lo_rgb, y);
+                let k = (1.0 - y) * (1.0 - 0.30 * x);
+                over(&mut c, acc_rgb, ta * k);
                 c
             })
         };
-        // 图标胶囊底色：纯 elevated 中性底
-        let kpi_pill = {
-            let base = crgb(col.elevated);
-            tex(ctx, "rg_kpi_pill", 8, 8, move |_, _| base)
-        };
-        // 百分比胶囊底色：纯 elevated 中性底
-        let pct_pill = {
-            let base = crgb(col.elevated);
-            tex(ctx, "rg_pct_pill", 8, 8, move |_, _| base)
-        };
-        // 画布背景：纯色 col.canvas（彻底移除三团蓝紫径向光斑）
-        let base = crgb(col.canvas);
-        let canvas = tex(ctx, "rg_canvas", 8, 8, move |_, _| base);
-        // 顶栏底纹：纯色 title_bg(col)
-        let tb_base = crgb(title_bg(col));
-        let tb = tex(ctx, "rg_topbar", 8, 8, move |_, _| tb_base);
-        // 主按钮：利落纯色强调底（浅色深炭黑 / 深色按主题）
-        let c_top = crgb(col.accent);
-        let cta = tex(ctx, "rg_cta", 8, 8, move |_, _| c_top);
+
+        // 图标胶囊底色：elevated 自下而上提亮一档，带微弱高光
+        let pill_hi = crgb(mix(col.elevated, col.surface, 0.70));
+        let pill_lo = crgb(mix(col.elevated, col.surface, 0.10));
+        let kpi_pill = tex(ctx, "rg_kpi_pill", 8, 16, move |_, y| mix3(pill_hi, pill_lo, y));
+
+        // 百分比胶囊底色：纸白→elevated 微渐变并带一丝品牌色
+        let pct_top = crgb(mix(surf_rgb, col.accent, if dark { 0.10 } else { 0.05 }));
+        let pct_bot = crgb(mix(col.elevated, col.accent, if dark { 0.06 } else { 0.02 }));
+        let pct_pill = tex(ctx, "rg_pct_pill", 8, 16, move |_, y| mix3(pct_top, pct_bot, y));
+
+        // 画布背景：横向极淡、纵向略有明暗变化的冷调纸面（顶部微亮、底部收深一档，透明度极低）
+        let can_top = crgb(mix(col.canvas, col.surface, if dark { 0.06 } else { 0.30 }));
+        let can_bot = crgb(mix(col.canvas, col.ink, if dark { 0.0 } else { 0.025 }));
+        let canvas = tex(ctx, "rg_canvas", 8, 64, move |_, y| mix3(can_top, can_bot, y));
+
+        // 顶栏底纹：title_bg 底 + 顶部轻提亮 + 左侧品牌色横向衰减余晖
+        let tb_base = title_bg(col);
+        let tb_top = crgb(mix(tb_base, Color32::WHITE, if dark { 0.035 } else { 0.40 }));
+        let tb_bot = crgb(tb_base);
+        let tb_ta: f32 = if dark { 0.10 } else { 0.075 };
+        let tb = tex(ctx, "rg_topbar", 64, 16, move |x, y| {
+            let mut c = mix3(tb_top, tb_bot, y);
+            let k = (1.0 - x).clamp(0.0, 1.0);
+            over(&mut c, acc_rgb, tb_ta * k * k * k);
+            c
+        });
+
+        // 主按钮：强调色竖向渐变（顶部受光提亮、底部压深）+ 左上微高光
+        let c_top = crgb(mix(col.accent, Color32::WHITE, if dark { 0.20 } else { 0.13 }));
+        let c_bot = crgb(mix(col.accent, Color32::from_rgb(0, 0, 0), if dark { 0.16 } else { 0.10 }));
+        let cta = tex(ctx, "rg_cta", 16, 32, move |x, y| {
+            let mut c = mix3(c_top, c_bot, y);
+            let dx = (x - 0.18) / 0.62;
+            let dy = (y + 0.05) / 0.55;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.0 {
+                over(&mut c, white_rgb, 0.10 * (1.0 - d));
+            }
+            c
+        });
+
+        // 普通卡片底纹（v0.2.550 新增）：纸白→冷灰微竖渐 + 顶部内侧受光 + 左上品牌色极淡余光。
+        let card_top_light: f32 = if dark { 0.03 } else { 0.30 };
+        let card_acc: f32 = if dark { 0.10 } else { 0.055 };
+        let card = tex(ctx, "rg_card", 32, 32, move |x, y| {
+            let mut c = mix3(hi_rgb, lo_rgb, (y * 0.88 + x * 0.04).clamp(0.0, 1.0));
+            let tl = ((0.16 - y) / 0.16).clamp(0.0, 1.0);
+            over(&mut c, white_rgb, card_top_light * tl * tl);
+            let dx = (x - 0.04) / 0.64;
+            let dy = (y + 0.03) / 0.82;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.0 {
+                let k = 1.0 - d;
+                over(&mut c, acc_rgb, card_acc * k * k);
+            }
+            c
+        });
+
         Self {
             hero,
             tone,
@@ -277,6 +359,7 @@ impl Grads {
             canvas,
             topbar: tb,
             cta,
+            card,
         }
     }
 }
@@ -293,6 +376,45 @@ pub fn paint_tex_cr(p: &Painter, tex: &TextureHandle, rect: Rect, cr: CornerRadi
     p.add(Shape::Rect(rs));
 }
 
+/// v0.2.550：普通卡片外壳的「纸面 + 柔影 + 顶部受光 + 发丝描边」统一绘制。
+/// 顺序：双层柔和投影 → 烘焙卡片渐变贴图（含发丝描边）→ 顶部内侧受光线 → 底部内侧反光细线。
+/// 整个调用只产生 1 次贴图矩形 + 2 个阴影 + 1 条 6 顶点网格，空闲时不触发重绘。
+pub fn paint_card_shell(p: &Painter, card_tex: &TextureHandle, rect: Rect, col: &Colors, lift: f32, border: Color32) {
+    let lift = lift.clamp(0.0, 1.0);
+    let dark = col.dark;
+    card_elev(p, rect, dark, lift);
+    paint_tex(p, card_tex, rect, R_CARD, Stroke::new(1.0, border));
+    top_hl(p, rect, R_CARD, dark, 0.95 + 0.10 * lift);
+    // 底部内侧反光：浅色仅悬停 / 深色常驻，让卡片底边有轻微受光体积感。
+    let bot_a = if dark { 0.075 + 0.045 * lift } else { 0.05 * lift };
+    if bot_a > 0.004 {
+        let c = Color32::WHITE;
+        let al = bot_a;
+        let h = (R_CARD as f32).max(2.0).min(rect.width() * 0.30);
+        let x0 = rect.min.x + h;
+        let x1 = rect.max.x - h;
+        if x1 > x0 + 2.0 {
+            let xm = (x0 + x1) * 0.5;
+            let y = rect.max.y - 1.0;
+            let edge = a(c, al * 0.08);
+            let mid = a(c, al);
+            let mut m = egui::Mesh::default();
+            let i0 = m.vertices.len() as u32;
+            m.colored_vertex(egui::pos2(x0, y), edge);
+            m.colored_vertex(egui::pos2(x0, y - 1.0), edge);
+            m.colored_vertex(egui::pos2(xm, y), mid);
+            m.colored_vertex(egui::pos2(xm, y - 1.0), mid);
+            m.colored_vertex(egui::pos2(x1, y), edge);
+            m.colored_vertex(egui::pos2(x1, y - 1.0), edge);
+            m.add_triangle(i0, i0 + 1, i0 + 2);
+            m.add_triangle(i0 + 1, i0 + 3, i0 + 2);
+            m.add_triangle(i0 + 2, i0 + 3, i0 + 4);
+            m.add_triangle(i0 + 3, i0 + 5, i0 + 4);
+            p.add(Shape::mesh(m));
+        }
+    }
+}
+
 /// 柔和投影（egui 高斯近似）。
 pub fn shadow(p: &Painter, rect: Rect, cr: u8, offset: [i8; 2], blur: u8, color: Color32) {
     let s = egui::Shadow {
@@ -304,50 +426,90 @@ pub fn shadow(p: &Painter, rect: Rect, cr: u8, offset: [i8; 2], blur: u8, color:
     p.add(Shape::Rect(s.as_shape(rect, cr)));
 }
 
-/// 设计 token —— 更利落的几何倒角阶梯（卡片 / 控件 / 小元素）。
-pub const R_CARD: u8 = 10;
-pub const R_CTRL: u8 = 6;
-pub const R_SMALL: u8 = 4;
+/// 设计 token —— 更细腻的圆角阶梯（卡片 / 控件 / 小元素）。
+/// v0.2.550：从 10 / 6 / 4 恢复到 12 / 8 / 6，整体更柔和、贴近现代卡片式桌面观感。
+pub const R_CARD: u8 = 12;
+pub const R_CTRL: u8 = 8;
+pub const R_SMALL: u8 = 6;
 
-/// 卡片极轻单层弥散投影 —— 层级主要靠 1px 发丝线 `hairline(col)` 建立。
+/// 卡片双层柔和投影（v0.2.550 恢复）：
+/// 1) 环境弥散层：大半径、低透明，把卡片从画布上轻轻托起；
+/// 2) 贴地接触层：1px 偏移小半径，勾出卡片底边。
+/// 悬停抬升时两层同步加深一档，仍保持克制（浅色总透明 ≤ 0.13，深色 ≤ 0.22）。
 pub fn card_elev(p: &Painter, rect: Rect, dark: bool, lift: f32) {
     let lift: f32 = lift.clamp(0.0, 1.0);
-    let al: u8 = if dark {
-        (24.0 + 10.0 * lift).round() as u8
+    let (amb_a, amb_blur, amb_dy, con_a, con_blur) = if dark {
+        (
+            (26.0 + 16.0 * lift).round() as u8,
+            (14.0 + 6.0 * lift).round() as u8,
+            (3.0 + 2.0 * lift).round() as i8,
+            (22.0 + 10.0 * lift).round() as u8,
+            (3.0 + 1.0 * lift).round() as u8,
+        )
     } else {
-        (10.0 + 6.0 * lift).round() as u8
+        (
+            (10.0 + 8.0 * lift).round() as u8,
+            (12.0 + 6.0 * lift).round() as u8,
+            (3.0 + 2.0 * lift).round() as i8,
+            (9.0 + 5.0 * lift).round() as u8,
+            (2.0 + 1.0 * lift).round() as u8,
+        )
     };
-    let blur: u8 = if dark {
-        (4.0 + 2.0 * lift).round() as u8
+    let tone = if dark {
+        Color32::from_rgb(0, 0, 0)
     } else {
-        (3.0 + 2.0 * lift).round() as u8
+        Color32::from_rgb(15, 23, 42)
     };
-    shadow(p, rect, R_CARD, [0, 1], blur, Color32::from_rgba_unmultiplied(9, 9, 11, al));
+    shadow(
+        p,
+        rect,
+        R_CARD,
+        [0, amb_dy],
+        amb_blur,
+        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), amb_a),
+    );
+    shadow(
+        p,
+        rect,
+        R_CARD,
+        [0, 1],
+        con_blur,
+        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), con_a),
+    );
 }
 
-/// 外发光（最大 alpha 严格压低至 0.08 以内，避免霓虹灯发虚感）。
+/// 外发光（克制档：最大 alpha 0.28、blur 18；调用方多传较高的名义值，由这里统一压低，
+/// 保留柔和的品牌色辉光但不至于发虚成霓虹灯）。
 pub fn glow(p: &Painter, rect: Rect, cr: u8, color: Color32, alpha: f32, blur: u8) {
-    let alpha: f32 = alpha.min(0.08);
+    let alpha: f32 = alpha.clamp(0.0, 0.28);
     if alpha <= 0.004 {
         return;
     }
     let s = egui::Shadow {
         offset: [0, 1],
-        blur: blur.min(12),
+        blur: blur.min(18),
         spread: 0,
         color: a(color, alpha),
     };
     p.add(Shape::Rect(s.as_shape(rect, cr)));
 }
 
-/// 顶部内侧高光线 —— 浅色模式下 no-op（去除刺眼白线），深色模式下 alpha 压至 0.05 以内。
+/// 顶部内侧高光线（v0.2.550 恢复浅色态）：用白色细线在卡片 / 胶囊顶边做出玻璃受光感；
+/// 浅色最高 0.34、深色最高 0.12，随调用方 strength 线性缩放。
 pub fn top_hl(p: &Painter, rect: Rect, cr: u8, dark: bool, strength: f32) {
-    if !dark || rect.width() <= 6.0 || rect.height() <= 4.0 {
+    if rect.width() <= 6.0 || rect.height() <= 4.0 {
         return;
     }
     let r = CornerRadius::same(cr);
-    let k: f32 = strength.clamp(0.0, 1.0);
-    let al: f32 = (0.05 * k).min(0.05);
+    let k: f32 = strength.clamp(0.0, 1.2);
+    let al: f32 = if dark {
+        (0.115 * k).min(0.14)
+    } else {
+        (0.28 * k).min(0.34)
+    };
+    if al <= 0.004 {
+        return;
+    }
     let h: f32 = (r.nw as f32).max(2.0).min(rect.height() * 0.45);
     let x0: f32 = rect.min.x + h;
     let x1: f32 = rect.max.x - h;

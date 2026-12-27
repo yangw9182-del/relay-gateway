@@ -4609,6 +4609,151 @@ pub async fn proxy_test(
 
 // ---------------- 订阅账号反代（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude） ----------------
 
+// ---------- v0.2.550：登录反代参数清洗 / 过期时间 / 回调校验 ----------
+
+/// 订阅反代池合法 ID（与 `gw_runtime::subscriptions::ALL_PROVIDERS` 保持一致）。
+const SUBS_KNOWN_PROVIDERS: [&str; 10] = [
+    "workbuddy",
+    "workbuddy_intl",
+    "trae",
+    "codex",
+    "copilot",
+    "gemini",
+    "claude",
+    "qoder",
+    "codearts",
+    "doubao",
+];
+
+/// 回调 URL 长度上限（浏览器 OAuth 回调 URL 正常远小于此值）。
+const SUBS_CALLBACK_MAX_LEN: usize = 8192;
+
+/// 归一订阅反代池 ID：去首尾空白 + 转小写；空串或未知池返回明确 400 文案，
+/// 避免把 `" codex "` / 拼错的池名透传给运行时后得到含糊报错。
+fn clean_sub_provider(raw: &str) -> Result<String, &'static str> {
+    let p = raw.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return Err("provider 不能为空");
+    }
+    if SUBS_KNOWN_PROVIDERS.contains(&p.as_str()) {
+        Ok(p)
+    } else {
+        Err("未知订阅反代池，请刷新页面后重试")
+    }
+}
+
+/// 归一登录模式：去空白转小写；空串默认 `browser`；只接受 `browser` / `device`。
+fn clean_login_mode(raw: &str) -> Result<String, &'static str> {
+    let m = raw.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return Ok("browser".to_string());
+    }
+    match m.as_str() {
+        "browser" | "device" => Ok(m),
+        _ => Err("登录模式只支持 browser 或 device"),
+    }
+}
+
+/// 归一登录会话 ID：去首尾空白；空串或超长（>128 字符）直接 400，
+/// 避免轮询时拿空格 / 明显畸形的 ID 反复打运行时。
+fn clean_flow_id(raw: &str) -> Result<String, &'static str> {
+    let f = raw.trim();
+    if f.is_empty() {
+        return Err("flow_id 不能为空");
+    }
+    if f.len() > 128 {
+        return Err("flow_id 过长");
+    }
+    Ok(f.to_string())
+}
+
+/// 登录会话是否仍可提交回调（仅 pending 可提交）。已结束的流程给出明确提示，
+/// 避免前端重复点击把同一授权码再兑换一次。
+fn callback_flow_guard(status: Option<&str>) -> Result<(), &'static str> {
+    match status {
+        None => Err("登录会话不存在或已过期"),
+        Some("pending") => Ok(()),
+        Some("error") => Err("登录会话已失败，请重新发起登录"),
+        Some(_) => Err("登录会话已结束，请重新发起登录"),
+    }
+}
+
+/// 校验手动粘贴的回调 URL：非空、不过长，且必须是 http(s) 地址或带 OAuth 查询参数。
+fn clean_callback_url(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("callback_url 不能为空");
+    }
+    if s.len() > SUBS_CALLBACK_MAX_LEN {
+        return Err("callback_url 过长");
+    }
+    if s.chars().any(char::is_whitespace) {
+        return Err("callback_url 不能包含空白字符，请粘贴浏览器地址栏完整 URL");
+    }
+    if let Some((scheme, rest)) = s.split_once("://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !host.is_empty()
+        {
+            return Ok(s.to_string());
+        }
+        return Err("callback_url 必须是带主机名的 http:// 或 https:// 地址");
+    }
+    if s.contains("code=") || s.contains("state=") {
+        return Ok(s.to_string());
+    }
+    Err("callback_url 不是有效的回调地址，请粘贴浏览器地址栏完整 URL")
+}
+
+/// 校验自定义上游 Base URL：空串表示清除覆盖（Ok(None)）；非空必须是
+/// http:// 或 https:// 且带主机名，返回去首尾空白后的值。
+fn clean_base_url(raw: &str) -> Result<Option<String>, &'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 2048 {
+        return Err("base_url 过长");
+    }
+    if s.chars().any(char::is_whitespace) {
+        return Err("base_url 不能包含空白字符");
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return Err("base_url 必须以 http:// 或 https:// 开头");
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err("base_url 必须以 http:// 或 https:// 开头");
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err("base_url 缺少主机名");
+    }
+    Ok(Some(s.to_string()))
+}
+
+/// 历史遗留：单账号令牌导入时未按 provider 限制有效期。这里只做纯解析，
+/// 供导入接口与单测复用：从 JWT 取 `exp` 与 ChatGPT `chatgpt_account_id`。
+fn import_token_claims(token: &str) -> (Option<u64>, Option<String>) {
+    match gw_runtime::extra_providers::decode_jwt_claims(token) {
+        Ok(r) => {
+            let acct = r
+                .payload
+                .pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (r.exp, acct)
+        }
+        Err(_) => (None, None),
+    }
+}
+
+/// 可选字符串字段归一：trim 后为空当作 None（标签 label 单独处理）。
+fn clean_opt_string(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub async fn subs_list(State(ctx): State<Ctx>) -> Response {
     let providers = ctx.subs.list_views();
     let active_pools = providers.iter().filter(|p| p.enabled && p.active_count > 0).count();
@@ -4661,7 +4806,14 @@ pub async fn subs_set_base(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let url = (!body.base_url.trim().is_empty()).then_some(body.base_url);
+    let provider = match clean_sub_provider(&provider) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_base", e),
+    };
+    let url = match clean_base_url(&body.base_url) {
+        Ok(u) => u,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_base", e),
+    };
     match ctx.subs.set_base_url_override(&provider, url) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "subs", e),
@@ -4683,7 +4835,15 @@ pub async fn subs_start_login(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let provider = match clean_sub_provider(&provider) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    };
     let mode = body.map(|b| b.0.mode).unwrap_or_default();
+    let mode = match clean_login_mode(&mode) {
+        Ok(m) => m,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    };
     match ctx.subs.start_login_flow(&ctx.http, &provider, &mode).await {
         Ok(flow) => Json(json!({"ok": true, "flow": flow})).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_login", e),
@@ -4694,6 +4854,10 @@ pub async fn subs_flow_status(
     State(ctx): State<Ctx>,
     Path(flow_id): Path<String>,
 ) -> Response {
+    let flow_id = match clean_flow_id(&flow_id) {
+        Ok(f) => f,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    };
     match ctx.subs.flow_status(&flow_id) {
         Some(flow) => Json(json!({"ok": true, "flow": flow})).into_response(),
         None => api_error(StatusCode::NOT_FOUND, "subs_login", "登录会话不存在或已过期"),
@@ -4714,9 +4878,26 @@ pub async fn subs_submit_callback(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let flow_id = match clean_flow_id(&flow_id) {
+        Ok(f) => f,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    };
+    let callback_url = match clean_callback_url(&body.callback_url) {
+        Ok(u) => u,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    };
+    let existing = ctx.subs.flow_status(&flow_id);
+    let missing_code = if existing.is_none() {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    if let Err(e) = callback_flow_guard(existing.as_ref().map(|f| f.status.as_str())) {
+        return api_error(missing_code, "subs_login", e);
+    }
     match ctx
         .subs
-        .submit_callback_url(&ctx.http, &flow_id, &body.callback_url)
+        .submit_callback_url(&ctx.http, &flow_id, &callback_url)
         .await
     {
         Ok(flow) => Json(json!({"ok": true, "flow": flow})).into_response(),
@@ -4771,28 +4952,44 @@ pub async fn subs_import_token(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let provider = match clean_sub_provider(&provider) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_import", e),
+    };
     let tok = body.access_token.trim().to_string();
     if tok.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "subs_import", "access_token 不能为空");
     }
+    let (jwt_exp, jwt_account_id) = import_token_claims(&tok);
+    let base_url_override = match clean_opt_string(body.base_url_override) {
+        Some(raw) => match clean_base_url(&raw) {
+            Ok(v) => v,
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_import", e),
+        },
+        None => None,
+    };
+    let label = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{provider} manual"));
     let acct = gw_runtime::subscriptions::SubAccount {
         id: String::new(),
-        label: body
-            .label
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("{provider} manual")),
+        label,
         enabled: true,
         access_token: tok,
-        refresh_token: body.refresh_token.filter(|s| !s.trim().is_empty()),
-        expires_at: None,
-        user_id: body.user_id.filter(|s| !s.trim().is_empty()),
-        account_id: None,
-        enterprise_id: body.enterprise_id.filter(|s| !s.trim().is_empty()),
-        domain: body.domain.filter(|s| !s.trim().is_empty()),
-        project_id: body.project_id.filter(|s| !s.trim().is_empty()),
+        refresh_token: clean_opt_string(body.refresh_token),
+        expires_at: jwt_exp,
+        user_id: clean_opt_string(body.user_id),
+        account_id: jwt_account_id,
+        enterprise_id: clean_opt_string(body.enterprise_id),
+        domain: clean_opt_string(body.domain),
+        project_id: clean_opt_string(body.project_id),
         device: None,
         proxy: None,
-        base_url_override: body.base_url_override.filter(|s| !s.trim().is_empty()),
+        base_url_override,
         ok_count: 0,
         fail_count: 0,
         cooldown_until: 0,
@@ -8830,5 +9027,204 @@ mod tests {
             q.insert("win".into(), bad.into());
             assert_eq!(matrix_win_secs_from(&q), 86_400, "未知 win={bad:?} 回落 1d");
         }
+    }
+
+    // ---------- v0.2.550：登录反代参数清洗 / 过期时间 / 回调校验 ----------
+
+    #[test]
+    fn subs_clean_provider_and_login_mode() {
+        use super::{clean_login_mode, clean_sub_provider};
+        assert_eq!(clean_sub_provider("codex").ok().as_deref(), Some("codex"));
+        assert_eq!(clean_sub_provider("  Codex  ").ok().as_deref(), Some("codex"));
+        assert_eq!(
+            clean_sub_provider(" workbuddy_intl\n").ok().as_deref(),
+            Some("workbuddy_intl")
+        );
+        assert_eq!(clean_sub_provider("QODER").ok().as_deref(), Some("qoder"));
+        for bad in ["", "   ", "\t\n", "openai", "codex2", "trae oauth"] {
+            assert!(clean_sub_provider(bad).is_err(), "provider={bad:?}");
+        }
+        assert_eq!(clean_sub_provider("  ").unwrap_err(), "provider 不能为空");
+        assert_eq!(
+            clean_sub_provider("nope").unwrap_err(),
+            "未知订阅反代池，请刷新页面后重试"
+        );
+
+        assert_eq!(clean_login_mode("").ok().as_deref(), Some("browser"));
+        assert_eq!(clean_login_mode("   ").ok().as_deref(), Some("browser"));
+        assert_eq!(clean_login_mode(" Device ").ok().as_deref(), Some("device"));
+        assert_eq!(clean_login_mode("browser").ok().as_deref(), Some("browser"));
+        for bad in ["web", "device_code", "manual", "pkce", "browser device"] {
+            assert_eq!(
+                clean_login_mode(bad).unwrap_err(),
+                "登录模式只支持 browser 或 device",
+                "mode={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subs_clean_flow_id_and_callback_guard() {
+        use super::{callback_flow_guard, clean_flow_id};
+        assert_eq!(
+            clean_flow_id(" flow_abc123 ").ok().as_deref(),
+            Some("flow_abc123")
+        );
+        assert_eq!(clean_flow_id("flow_x").ok().as_deref(), Some("flow_x"));
+        assert!(clean_flow_id("").is_err());
+        assert!(clean_flow_id(" \t ").is_err());
+        assert_eq!(clean_flow_id("   ").unwrap_err(), "flow_id 不能为空");
+        let ok128 = "a".repeat(128);
+        let long129 = "a".repeat(129);
+        assert_eq!(
+            clean_flow_id(&ok128).ok().as_deref(),
+            Some(ok128.as_str())
+        );
+        assert_eq!(clean_flow_id(&long129).unwrap_err(), "flow_id 过长");
+
+        assert!(callback_flow_guard(Some("pending")).is_ok());
+        assert_eq!(
+            callback_flow_guard(None).unwrap_err(),
+            "登录会话不存在或已过期"
+        );
+        assert_eq!(
+            callback_flow_guard(Some("done")).unwrap_err(),
+            "登录会话已结束，请重新发起登录"
+        );
+        assert_eq!(
+            callback_flow_guard(Some("error")).unwrap_err(),
+            "登录会话已失败，请重新发起登录"
+        );
+        // 运行时若新增状态，非 pending 一律拒绝重复提交。
+        assert!(callback_flow_guard(Some("cancelled")).is_err());
+    }
+
+    #[test]
+    fn subs_clean_callback_url_and_base_url() {
+        use super::{clean_base_url, clean_callback_url};
+        // 合法回调：带 code/state 的 http(s) 地址原样（去空白）返回。
+        assert_eq!(
+            clean_callback_url("  http://localhost:53682/auth/callback?code=abc&state=xyz  ")
+                .ok()
+                .as_deref(),
+            Some("http://localhost:53682/auth/callback?code=abc&state=xyz")
+        );
+        assert_eq!(
+            clean_callback_url("https://example.com/cb?code=1")
+                .ok()
+                .as_deref(),
+            Some("https://example.com/cb?code=1")
+        );
+        assert_eq!(
+            clean_callback_url("http://127.0.0.1:1455/oauth2callback")
+                .ok()
+                .as_deref(),
+            Some("http://127.0.0.1:1455/oauth2callback")
+        );
+        // 兼容只粘贴 query 串（含 code/state）。
+        assert_eq!(
+            clean_callback_url("code=abc&state=xyz").ok().as_deref(),
+            Some("code=abc&state=xyz")
+        );
+        assert_eq!(
+            clean_callback_url("?state=xyz&code=abc").ok().as_deref(),
+            Some("?state=xyz&code=abc")
+        );
+        // 空 / 过长 / 含空白 / 无主机 / 非 http(s) / 无参垃圾。
+        assert_eq!(clean_callback_url("").unwrap_err(), "callback_url 不能为空");
+        assert_eq!(
+            clean_callback_url("   \t ").unwrap_err(),
+            "callback_url 不能为空"
+        );
+        let too_long = format!("https://example.com/cb?code={}", "a".repeat(8192));
+        assert!(too_long.len() > super::SUBS_CALLBACK_MAX_LEN);
+        assert_eq!(clean_callback_url(&too_long).unwrap_err(), "callback_url 过长");
+        assert_eq!(
+            clean_callback_url("http://localhost:53682/cb?code=a b").unwrap_err(),
+            "callback_url 不能包含空白字符，请粘贴浏览器地址栏完整 URL"
+        );
+        assert_eq!(
+            clean_callback_url("http:///cb?code=1").unwrap_err(),
+            "callback_url 必须是带主机名的 http:// 或 https:// 地址"
+        );
+        assert_eq!(
+            clean_callback_url("javascript://x?code=1").unwrap_err(),
+            "callback_url 必须是带主机名的 http:// 或 https:// 地址"
+        );
+        assert_eq!(
+            clean_callback_url("not-a-url").unwrap_err(),
+            "callback_url 不是有效的回调地址，请粘贴浏览器地址栏完整 URL"
+        );
+
+        // Base URL：空串清除覆盖；非空必须是 http(s)+主机；去首尾空白。
+        assert_eq!(clean_base_url("").ok(), Some(None));
+        assert_eq!(clean_base_url("   ").ok(), Some(None));
+        assert_eq!(
+            clean_base_url(" https://api.example.com/v1 ").ok(),
+            Some(Some("https://api.example.com/v1".to_string()))
+        );
+        assert_eq!(
+            clean_base_url("http://127.0.0.1:8080").ok(),
+            Some(Some("http://127.0.0.1:8080".to_string()))
+        );
+        assert_eq!(
+            clean_base_url("HTTP://Example.com/Path").ok(),
+            Some(Some("HTTP://Example.com/Path".to_string()))
+        );
+        assert_eq!(
+            clean_base_url("ftp://example.com").unwrap_err(),
+            "base_url 必须以 http:// 或 https:// 开头"
+        );
+        assert_eq!(
+            clean_base_url("api.example.com").unwrap_err(),
+            "base_url 必须以 http:// 或 https:// 开头"
+        );
+        assert_eq!(clean_base_url("https://").unwrap_err(), "base_url 缺少主机名");
+        assert_eq!(clean_base_url("http:///v1").unwrap_err(), "base_url 缺少主机名");
+        assert_eq!(
+            clean_base_url("https://a b.com").unwrap_err(),
+            "base_url 不能包含空白字符"
+        );
+        let long_base = format!("https://example.com/{}", "p".repeat(2048));
+        assert!(long_base.len() > 2048);
+        assert_eq!(clean_base_url(&long_base).unwrap_err(), "base_url 过长");
+    }
+
+    #[test]
+    fn subs_import_token_claims_reads_exp_and_chatgpt_account_id() {
+        use super::{clean_opt_string, import_token_claims};
+        // 手算向量：header = {"alg":"none","typ":"JWT"}；
+        // payload 依次为下方 JSON 的 base64url（无填充）。
+        // {"exp":1800000000,"email":"a@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"acct-123"}}
+        let with_acct = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjE4MDAwMDAwMDAsImVtYWlsIjoiYUBleGFtcGxlLmNvbSIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LTEyMyJ9fQ.sig";
+        assert_eq!(
+            import_token_claims(with_acct),
+            (Some(1_800_000_000), Some("acct-123".to_string()))
+        );
+        // {"exp":1800000001,"sub":"user-9"}
+        let exp_only = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjE4MDAwMDAwMDEsInN1YiI6InVzZXItOSJ9.sig";
+        assert_eq!(import_token_claims(exp_only), (Some(1_800_000_001), None));
+        // {"sub":"user-7"} —— 无 exp。
+        let no_exp = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyLTcifQ.sig";
+        assert_eq!(import_token_claims(no_exp), (None, None));
+        // exp=1800000002，chatgpt_account_id 为非字符串 7 -> 忽略。
+        let non_string_acct = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjE4MDAwMDAwMDIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOjd9fQ.sig";
+        assert_eq!(
+            import_token_claims(non_string_acct),
+            (Some(1_800_000_002), None)
+        );
+        // 非 JWT（普通 API key / 空白）不报错，返回 (None, None)。
+        assert_eq!(import_token_claims("sk-abc123"), (None, None));
+        assert_eq!(import_token_claims("   "), (None, None));
+        // 带 Bearer 前缀的 JWT 同样识别（decode_jwt_claims 内部去前缀）。
+        let bearer = format!("Bearer {exp_only}");
+        assert_eq!(import_token_claims(&bearer), (Some(1_800_000_001), None));
+        // 可选字符串字段 trim 后为空 -> None。
+        assert_eq!(
+            clean_opt_string(Some("  tok  ".into())).as_deref(),
+            Some("tok")
+        );
+        assert_eq!(clean_opt_string(Some("   ".into())), None);
+        assert_eq!(clean_opt_string(None), None);
     }
 }

@@ -1016,6 +1016,11 @@ fn clean_inline(s: &str) -> String {
     s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
 
+/// v0.2.550：非有限数值兜底 —— NaN / ±Inf 回落 0.0；常规有限值（含负数）原样返回。
+fn fin_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1055,15 +1060,16 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     }
     // v0.2.549：桶求和改走 ch::clean()（NaN / ±Inf / 负数一律归 0），与 SeriesSummary::parse / 合并桶聚合 / 详情浮层同口径；
     // 旧式直接 sum 会让 +Inf 原样通过并污染 total / has_data / 读数；常规有限桶值逐位不变。
-    let sum_ok: f64 = buckets.iter().map(|b| ch::clean(b.1)).sum();
-    let sum_fail: f64 = buckets.iter().map(|b| ch::clean(b.2)).sum();
+    // v0.2.550：多桶累加溢出为 +Inf 时回落 0.0（与 SeriesSummary::parse v0.2.550 同口径）；常规有限求和逐位不变。
+    let sum_ok: f64 = fin_or_zero(buckets.iter().map(|b| ch::clean(b.1)).sum());
+    let sum_fail: f64 = fin_or_zero(buckets.iter().map(|b| ch::clean(b.2)).sum());
     // v0.2.500：优先使用 /api/series 的 summary（成功率 / 峰值桶 / P95 / 活跃桶），
     // 旧后端缺失 summary 时由桶序列本地同口径推算。
     let ts_seq: Vec<i64> = buckets.iter().map(|b| b.0).collect();
     let ok_seq: Vec<f64> = buckets.iter().map(|b| b.1).collect();
     let fail_seq: Vec<f64> = buckets.iter().map(|b| b.2).collect();
     let sum = ch::SeriesSummary::parse(&d.series, &ts_seq, &ok_seq, &fail_seq);
-    let total = sum_ok + sum_fail;
+    let total = fin_or_zero(sum_ok + sum_fail);
     let has_data = !buckets.is_empty() && total > 0.0;
     // v0.2.547：rate 增加非有限（NaN / Inf）兜底并夹紧 0–100 —— summary.success_pct 或桶值异常时不再把 NaN 沿
     // rate → fail_pct / 脚注 foot_rate / 读数条传播成「NaN%」；常规 0–100 正常值与旧式逐位一致。
@@ -1104,17 +1110,19 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // 成功耗时样本（/api/stats.summary 新增 t2s_p95_ms / ok_avg_ms / ok_n；缺失时回退 stats.sla 同口径字段）。
     let stats_sum = d.stats.get("summary").cloned().unwrap_or(Value::Null);
     let sla_sum = d.stats.get("sla").cloned().unwrap_or(Value::Null);
+    // v0.2.550：t2s_p95_ms / ok_avg_ms / ok_n 非有限（+Inf 通过 > 0 门控、NaN 经 else 回落）时回落 0.0；
+    // 旧式 Inf 会写入旁注 has_note / 读数条（fmt_ms 虽兜底但 has_note 仍为真），lat_n 还会饱和成 i64::MAX；常规有限值逐位不变。
     let lat_p95 = {
         let v = jf(&stats_sum, "t2s_p95_ms");
-        if v > 0.0 { v } else { jf(&sla_sum, "t2s_p95_ms") }
+        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(&sla_sum, "t2s_p95_ms")) }
     };
     let lat_avg = {
         let v = jf(&stats_sum, "ok_avg_ms");
-        if v > 0.0 { v } else { jf(&sla_sum, "ok_avg_ms") }
+        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(&sla_sum, "ok_avg_ms")) }
     };
     let lat_n = {
         let v = jf(&stats_sum, "ok_n");
-        if v > 0.0 { v } else { jf(&sla_sum, "ok_n") }
+        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(&sla_sum, "ok_n")) }
     };
     // 标题已由通用卡片头绘制；内容区顶部只放模式切换与时间窗口
     // v0.2.428：头部重做 —— 左侧时间窗口为 30 高带轨道分段控件；右侧五种视图模式合并为同风格分段轨道。
@@ -1296,8 +1304,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     sfail += ch::clean(b.2);
                     ts = ts.max(b.0);
                 }
+                // v0.2.550：合并桶累加溢出（+Inf）时读数按 0 计，不再把 Inf 写进柱顶 / hint；常规有限值逐位不变。
+                let sok = fin_or_zero(sok);
+                let sfail = fin_or_zero(sfail);
                 // v0.2.499：柱状视图带紧凑数值，宽槽时显示柱顶值，悬停浮层显示完整读数。
-                let c = sok + sfail;
+                let c = fin_or_zero(sok + sfail);
                 let txt = fmt_compact(c);
                 let colr = if sfail > sok && sfail > 0.0 { Tone::Rose.c500() } else { Tone::Green.c500() };
                 // v0.2.504：悬停浮层第三行给出该桶成功 / 失败 / 成功率，信息密度更实用。
@@ -1319,7 +1330,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         }
         "bar" => {
             // v0.2.505：宽布局（≥300px）右侧展开「占比 %」列（成功 / 失败占窗口总请求）；窄卡片自动隐藏该列。
-            let sum_share_pct = |part: f64| -> f64 { if total > 0.0 { (part / total * 100.0).clamp(0.0, 100.0) } else { 0.0 } };
+            // v0.2.550：total / part 非有限时回落 0.0（旧式 Inf / Inf 会得到 NaN 并写入 share / hint 复核前的中间值）。
+            let sum_share_pct = |part: f64| -> f64 {
+                if total.is_finite() && total > 0.0 && part.is_finite() { (part / total * 100.0).clamp(0.0, 100.0) } else { 0.0 }
+            };
             let rows = vec![
                 ch::Row::new("成功", sum_ok, fmt_int(sum_ok as i64), Tone::Green.c500())
                     .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(rate)))
@@ -2009,10 +2023,12 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let ck = stats.get("checkin").cloned().unwrap_or(Value::Null);
     let groups = jf(&totals, "groups");
     let alive = jf(&totals, "groups_alive");
-    let site_ratio = if groups > 0.0 { (alive / groups * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    // v0.2.550：groups / alive（或 pool 总数 / 存活）同为 +Inf 时 Inf / Inf 得 NaN，旧式经 clamp 仍为 NaN 并写进全卡读数；
+    // 改为 fin_or_zero 兜底（常规有限值逐位不变）。
+    let site_ratio = if groups > 0.0 { fin_or_zero((alive / groups * 100.0).clamp(0.0, 100.0)) } else { 0.0 };
     let pool_alive = jf(&pool, "alive");
     let pool_total = jf(&pool, "total");
-    let proxy_health = if pool_total > 0.0 { (pool_alive / pool_total * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    let proxy_health = if pool_total > 0.0 { fin_or_zero((pool_alive / pool_total * 100.0).clamp(0.0, 100.0)) } else { 0.0 };
     let failing = jint(&ck, "failing");
     let wildcard = jbool(&settings, "wildcard_fallback");
     let scope = jstr(&settings, "proxy_scope").to_string();
@@ -2165,10 +2181,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         "bar" => {
             // v0.2.487：bar 视图前置 SLA 口径行 —— 整体成功率（请求级）与商汤主力承接占比（成功请求中的主力份额）。
             let sla_b = stats.get("sla").cloned().unwrap_or(Value::Null);
-            let sla_att_b = jf(&sla_b, "attempts");
-            let sla_ok_b = jf(&sla_b, "ok");
-            let sla_rate_b = jf(&sla_b, "success_pct");
-            let sla_share_b = jf(&sla_b, "primary_share_pct");
+            // v0.2.550：SLA 摘要字段非有限时回落 0.0（旧式 Inf 会写入「请求成功率 / 商汤主力承接」读数与浮层文案）；常规有限值逐位不变。
+            let sla_att_b = fin_or_zero(jf(&sla_b, "attempts"));
+            let sla_ok_b = fin_or_zero(jf(&sla_b, "ok"));
+            let sla_rate_b = fin_or_zero(jf(&sla_b, "success_pct"));
+            let sla_share_b = fin_or_zero(jf(&sla_b, "primary_share_pct"));
             let mut rows = Vec::new();
             // v0.2.505：与 SLA 卡语言一致 —— 请求成功率行补「尝试级」补充浮层（成功 / 失败拆分），
             // 地区出口数行补「占活跃出口」占比列（宽布局展开、窄卡片自动隐藏）。
@@ -2176,7 +2193,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // v0.2.506：行尾语义读数与浮层 hint 补齐 —— 成功率行追加失败率、占比行追加「占窗口」、存活率 / 健康度行
             // 给出缺失数 / 异常出口数提示（仅消费既有字段）；百分比行不参与占比列，出口地区行保留占比列。
             if sla_att_b > 0.0 {
-                let sla_fail_b = jf(&sla_b, "fail");
+                let sla_fail_b = fin_or_zero(jf(&sla_b, "fail"));
                 let sla_fail_eff = if sla_fail_b > 0.0 { sla_fail_b } else { (sla_att_b - sla_ok_b).max(0.0) };
                 let sla_fail_pct = if sla_att_b > 0.0 { (sla_fail_eff / sla_att_b * 100.0).clamp(0.0, 100.0) } else { 0.0 };
                 let rate_tone = if sla_rate_b >= 85.0 { Tone::Green.c500() } else if sla_rate_b >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
@@ -2223,15 +2240,18 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 ch::Row::new("签到异常", failing as f64, format!("{failing} 站"), if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c500() })
                     .with_hint(if failing > 0 { format!("近 24 小时签到失败 {failing} 站") } else { "全部站点签到正常".to_string() }),
             );
-            let ctry_total: f64 = countries.iter().map(|x| jf(x, "n")).sum::<f64>().max(1.0);
+            // v0.2.550：地区出口数非有限（Inf / NaN）时先归 0 再求和；旧式 +Inf 通过 .max(1.0)，cn / ctry_total 得 0 或 NaN 写入占比 / 浮层。
+            let ctry_total: f64 = fin_or_zero(countries.iter().map(|x| fin_or_zero(jf(x, "n"))).sum::<f64>()).max(1.0);
             for c in countries.iter().take(4) {
                 let c_code = jstr(c, "code");
                 let c_disp = if c_code.is_empty() || c_code == "??" { "未知".to_string() } else { c_code.to_string() };
-                let cn = jf(c, "n");
+                let cn = fin_or_zero(jf(c, "n"));
+                // v0.2.550：极大有限 cn 除以下限 1.0 仍可溢出为 +Inf → 占比先做非有限兜底再复用（分享列 / 浮层同口径）。
+                let ctry_pct = fin_or_zero(cn / ctry_total * 100.0);
                 rows.push(
                     ch::Row::new(c_disp, cn, fmt_int(cn as i64), Tone::Violet.c500())
-                        .with_share(cn / ctry_total * 100.0)
-                        .with_hint(format!("占活跃出口 {:.1}%", cn / ctry_total * 100.0)),
+                        .with_share(ctry_pct)
+                        .with_hint(format!("占活跃出口 {:.1}%", ctry_pct)),
                 );
             }
             // v0.2.500：条形视图顶部成功率 / 失败率小字摘要（请求级；无请求数据时显示站点存活率），
@@ -2264,26 +2284,28 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let mut yy = body.min.y + 8.0;
             // v0.2.487：读取后端 /api/stats 的 sla 摘要（history.rs overall()），缺失时回退为占位。
             let sla = stats.get("sla").cloned().unwrap_or(Value::Null);
-            let sla_att = jf(&sla, "attempts");
-            let sla_ok = jf(&sla, "ok");
-            let sla_rate = jf(&sla, "success_pct");
-            let sla_pok = jf(&sla, "primary_ok");
-            let sla_share = jf(&sla, "primary_share_pct");
-            let sla_ttft = jf(&sla, "ttft_avg_ms");
-            let sla_ttft_n = jf(&sla, "ttft_n");
-            let sla_gtps = jf(&sla, "gen_tps");
-            let sla_etps = jf(&sla, "e2e_tps");
-            let sla_ctok = jf(&sla, "completion_tokens");
-            let sla_p50 = jf(&sla, "t2s_p50_ms");
-            let sla_p90 = jf(&sla, "t2s_p90_ms");
-            let sla_p95 = jf(&sla, "t2s_p95_ms");
-            let sla_avg = jf(&sla, "ok_avg_ms");
-            let sla_rec = jf(&sla, "recovered");
-            let sla_ff = jf(&sla, "final_fail");
-            let sla_rrate = jf(&sla, "recovery_rate_pct");
-            let sla_fail_n = jf(&sla, "fail");
-            let sla_fail_pct = jf(&sla, "fail_pct");
-            let sla_avg_attempt = jf(&sla, "avg_ms");
+            // v0.2.550：明细 SLA 数值字段统一先做非有限兜底（NaN / ±Inf → 0.0），
+            // 旧式 Inf 会经 fmt_compact / {:.1} / as i64（饱和 i64::MAX）写进「整体成功率 / 成功耗时 / 失败恢复率」等行；常规有限值逐位不变。
+            let sla_att = fin_or_zero(jf(&sla, "attempts"));
+            let sla_ok = fin_or_zero(jf(&sla, "ok"));
+            let sla_rate = fin_or_zero(jf(&sla, "success_pct"));
+            let sla_pok = fin_or_zero(jf(&sla, "primary_ok"));
+            let sla_share = fin_or_zero(jf(&sla, "primary_share_pct"));
+            let sla_ttft = fin_or_zero(jf(&sla, "ttft_avg_ms"));
+            let sla_ttft_n = fin_or_zero(jf(&sla, "ttft_n"));
+            let sla_gtps = fin_or_zero(jf(&sla, "gen_tps"));
+            let sla_etps = fin_or_zero(jf(&sla, "e2e_tps"));
+            let sla_ctok = fin_or_zero(jf(&sla, "completion_tokens"));
+            let sla_p50 = fin_or_zero(jf(&sla, "t2s_p50_ms"));
+            let sla_p90 = fin_or_zero(jf(&sla, "t2s_p90_ms"));
+            let sla_p95 = fin_or_zero(jf(&sla, "t2s_p95_ms"));
+            let sla_avg = fin_or_zero(jf(&sla, "ok_avg_ms"));
+            let sla_rec = fin_or_zero(jf(&sla, "recovered"));
+            let sla_ff = fin_or_zero(jf(&sla, "final_fail"));
+            let sla_rrate = fin_or_zero(jf(&sla, "recovery_rate_pct"));
+            let sla_fail_n = fin_or_zero(jf(&sla, "fail"));
+            let sla_fail_pct = fin_or_zero(jf(&sla, "fail_pct"));
+            let sla_avg_attempt = fin_or_zero(jf(&sla, "avg_ms"));
             let sla_detail_rate = if sla_att > 0.0 {
                 format!(
                     "{sla_rate:.1}%（{} / {}）· 失败 {}（{:.1}%）",
@@ -2296,7 +2318,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 "暂无数据".to_string()
             };
             let sla_detail_share = if sla_ok > 0.0 {
-                format!("{sla_share:.1}%（主力 {} 次 · 他站 {:.1}%）", fmt_compact(sla_pok), jf(&sla, "other_share_pct"))
+                format!("{sla_share:.1}%（主力 {} 次 · 他站 {:.1}%）", fmt_compact(sla_pok), fin_or_zero(jf(&sla, "other_share_pct")))
             } else {
                 "暂无数据".to_string()
             };

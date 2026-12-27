@@ -272,7 +272,10 @@ pub fn scan_trae_paths(paths: &[PathBuf]) -> Result<Vec<LocalTraeSession>, Strin
         let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
         };
-        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        // v0.2.550：storage.json 若被 Windows 编辑器写入 UTF-8 BOM，旧写法会整份解析失败
+        // 并静默跳过该凭证；先剥一个前导 BOM（无 BOM 逐位不变）。
+        let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str());
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(cleaned) else {
             continue;
         };
         let machine_id = map
@@ -351,7 +354,7 @@ pub fn scan_trae_paths(paths: &[PathBuf]) -> Result<Vec<LocalTraeSession>, Strin
         let Some(mut tok) = find_string_ci(&val, &["token", "accessToken", "access_token", "jwt"]) else {
             continue;
         };
-        if !tok.starts_with("Cloud-IDE-JWT ") && tok.starts_with("eyJ") {
+        if strip_cloud_ide_jwt_prefix(&tok).is_none() && tok.starts_with("eyJ") {
             tok = format!("Cloud-IDE-JWT {tok}");
         }
         let refresh = find_string_ci(&val, &["refreshToken", "refresh_token"]);
@@ -429,19 +432,48 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// v0.2.550：识别 `Cloud-IDE-JWT ` 前缀（ASCII 大小写不敏感），返回裸 token 切片；
+/// 无前缀返回 None。前缀全为 ASCII，切片偏移一定落在 char 边界上，多字节内容安全。
+fn strip_cloud_ide_jwt_prefix(token: &str) -> Option<&str> {
+    const PFX: &[u8] = b"Cloud-IDE-JWT ";
+    let bytes = token.as_bytes();
+    if bytes.len() >= PFX.len() && bytes[..PFX.len()].eq_ignore_ascii_case(PFX) {
+        Some(&token[PFX.len()..])
+    } else {
+        None
+    }
+}
+
+/// v0.2.550：把 token 规范化为 `Cloud-IDE-JWT <裸 token>`（前缀统一大写，首尾空白先 trim；
+/// 前缀后的多余空白一并收敛）。无前缀时等价旧写法 `format!("Cloud-IDE-JWT {raw}")`，
+/// 常规输入逐位不变；小写/混合大小写前缀不再被重复拼接成 `Cloud-IDE-JWT cloud-ide-jwt ...`。
+fn canonical_cloud_ide_jwt(raw: &str) -> String {
+    let t = raw.trim();
+    match strip_cloud_ide_jwt_prefix(t) {
+        Some(rest) => format!("Cloud-IDE-JWT {}", rest.trim()),
+        None => format!("Cloud-IDE-JWT {t}"),
+    }
+}
+
 pub fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
-                16,
-            ) {
-                out.push(v);
-                i += 3;
-                continue;
+            // v0.2.550：`u8::from_str_radix` 会接受前导 `+`（如 `%+4` 被误当 0x04），
+            // 这里强制两位都是 ASCII 十六进制字符；非合法 %XX 原样保留（常规输入不变）。
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
+                if let Ok(v) = u8::from_str_radix(
+                    std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                    16,
+                ) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
             }
         } else if bytes[i] == b'+' {
             out.push(b' ');
@@ -497,6 +529,9 @@ pub fn build_trae_oauth_url(cred: &DeviceCredential, redirect_port: u16) -> (Str
 }
 
 fn validate_exchange_host(host: &str) -> Result<String, String> {
+    // v0.2.550：回调 URL 的 host 参数经 URL 解码后可能带首尾空白（如 `%20api.trae.cn%20`），
+    // 先 trim 再解析，避免合法官方 host 因空白被判不在白名单；常规输入逐位不变。
+    let host = host.trim();
     let bare = host
         .split("://")
         .nth(1)
@@ -548,8 +583,7 @@ pub async fn complete_trae_oauth_callback(
             .or_else(|| uid.clone())
             .unwrap_or_else(|| "Trae OAuth".into());
         let token = match at {
-            Some(t) if t.starts_with("Cloud-IDE-JWT ") => t,
-            Some(t) => format!("Cloud-IDE-JWT {t}"),
+            Some(t) => canonical_cloud_ide_jwt(&t),
             None => {
                 let (new_at, _, _) = refresh_trae_token(http, rt, cred).await?;
                 new_at
@@ -666,11 +700,7 @@ fn extract_exchange_result(v: &Value) -> Result<(String, Option<String>, Option<
     let res = v.get("Result").unwrap_or(v);
     let raw_tok = find_string_ci(res, &["Token", "AccessToken", "access_token"])
         .ok_or_else(|| format!("Trae 响应未包含 Token: {v}"))?;
-    let token = if raw_tok.starts_with("Cloud-IDE-JWT ") {
-        raw_tok
-    } else {
-        format!("Cloud-IDE-JWT {raw_tok}")
-    };
+    let token = canonical_cloud_ide_jwt(&raw_tok);
     let rt = find_string_ci(res, &["RefreshToken", "refresh_token"]);
     let uid = find_string_ci(res, &["UserID", "userId", "user_id"]);
     let label = find_string_ci(res, &["UserName", "userName", "Name"])
@@ -847,7 +877,10 @@ pub fn prepare_trae_chat_request_ext(
 
     // 实测（2026-12-22）：聊天端点只认裸 JWT，带 "Cloud-IDE-JWT " 前缀会直接 401；
     // 刷新/签到端点头部仍保留前缀，所以只在聊天请求里去前缀。
-    let ide_token = jwt_token.trim().strip_prefix("Cloud-IDE-JWT ").unwrap_or(jwt_token.trim()).to_string();
+    let ide_token = {
+        let t = jwt_token.trim();
+        strip_cloud_ide_jwt_prefix(t).unwrap_or(t).to_string()
+    };
     let headers = vec![
         ("content-type", "application/json".to_string()),
         ("user-agent", "TraeClient/TTNet".to_string()),
@@ -1408,7 +1441,10 @@ pub fn build_trae_v3_headers(
     machine_id: &str,
     sealed: &TraeSealedV3,
 ) -> Vec<(&'static str, String)> {
-    let token = token_with_prefix.trim().strip_prefix("Cloud-IDE-JWT ").unwrap_or(token_with_prefix.trim());
+    let token = {
+        let t = token_with_prefix.trim();
+        strip_cloud_ide_jwt_prefix(t).unwrap_or(t)
+    };
     let trace = random_hex(32);
     let span = random_hex(16);
     vec![
@@ -3218,5 +3254,148 @@ mod tests {
         // 非对象 / 非法字符串片段被忽略。
         let d = merge_v3_args(&[json!(42), json!("not-json"), json!({"ok":1})]);
         assert_eq!(d, json!({"ok":1}));
+    }
+
+    #[test]
+    fn v550_validate_exchange_host_trims_and_keeps_rejection() {
+        // 手算：首尾空白/换行先 trim，官方 host 归一为小写 https:// 形式。
+        assert_eq!(
+            validate_exchange_host("  api.trae.cn  ").unwrap(),
+            "https://api.trae.cn"
+        );
+        assert_eq!(
+            validate_exchange_host("\thttps://API.TRAE.COM.CN/x\n").unwrap(),
+            "https://api.trae.com.cn"
+        );
+        // 常规输入逐位不变。
+        assert_eq!(
+            validate_exchange_host("api.trae.com:8443").unwrap(),
+            "https://api.trae.com"
+        );
+        // 真恶意 host 即便带空白也必须继续拒绝。
+        assert_eq!(
+            validate_exchange_host("  evil.com  ").unwrap_err(),
+            "回调 host 不在 Trae 官方白名单内: evil.com"
+        );
+        assert!(validate_exchange_host("   ").is_err());
+    }
+
+    #[test]
+    fn v550_cloud_ide_jwt_prefix_is_ascii_case_insensitive_and_single() {
+        // 手算：小写/混合大小写前缀均识别为同一前缀，只保留一个大写 "Cloud-IDE-JWT "。
+        assert_eq!(
+            strip_cloud_ide_jwt_prefix("Cloud-IDE-JWT abc"),
+            Some("abc")
+        );
+        assert_eq!(
+            strip_cloud_ide_jwt_prefix("cloud-ide-jwt abc"),
+            Some("abc")
+        );
+        assert_eq!(
+            strip_cloud_ide_jwt_prefix("ClOuD-Ide-JwT abc"),
+            Some("abc")
+        );
+        assert_eq!(strip_cloud_ide_jwt_prefix("Cloud-IDE-JWT"), None);
+        assert_eq!(strip_cloud_ide_jwt_prefix("Cloud-IDE-JWTX abc"), None);
+        assert_eq!(strip_cloud_ide_jwt_prefix("abc"), None);
+        assert_eq!(strip_cloud_ide_jwt_prefix(""), None);
+
+        assert_eq!(canonical_cloud_ide_jwt("abc"), "Cloud-IDE-JWT abc");
+        assert_eq!(
+            canonical_cloud_ide_jwt("  abc  "),
+            "Cloud-IDE-JWT abc"
+        );
+        assert_eq!(
+            canonical_cloud_ide_jwt("cloud-ide-jwt abc"),
+            "Cloud-IDE-JWT abc"
+        );
+        assert_eq!(
+            canonical_cloud_ide_jwt("CLOUD-IDE-JWT   abc"),
+            "Cloud-IDE-JWT abc"
+        );
+
+        // extract_exchange_result：小写前缀不再被重复拼接，常规输出逐位不变。
+        let (tok, _, _, _) = extract_exchange_result(&json!({
+            "Result": {"Token": " cloud-ide-jwt  tok1 ", "UserName": "N"}
+        }))
+        .unwrap();
+        assert_eq!(tok, "Cloud-IDE-JWT tok1");
+        let (tok_plain, _, _, _) =
+            extract_exchange_result(&json!({"Result": {"Token": "tok1"}})).unwrap();
+        assert_eq!(tok_plain, "Cloud-IDE-JWT tok1");
+
+        // v3 头：大小写前缀同样剥成裸 token，Authorization 统一大写方案。
+        let sealed = TraeSealedV3 {
+            body: String::new(),
+            pin: String::new(),
+            at: String::new(),
+            at_ms: 0,
+        };
+        let hdrs = build_trae_v3_headers(" cloud-ide-jwt raw1 ", "u1", "d1", "m1", &sealed);
+        let get = |hs: &[(&'static str, String)], k: &str| -> Option<String> {
+            hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            get(&hdrs, "Authorization").as_deref(),
+            Some("Cloud-IDE-JWT raw1")
+        );
+        assert_eq!(get(&hdrs, "X-Ide-Token").as_deref(), Some("raw1"));
+        assert_eq!(get(&hdrs, "X-Cloudide-Token").as_deref(), Some("raw1"));
+    }
+
+    #[test]
+    fn v550_url_decode_requires_two_ascii_hex_digits() {
+        // 手算：`%+4` 旧写法被 from_str_radix 当成 0x04；现在 `%` 原样保留，
+        // 后面的 `+` 仍按表单规则变空格，所以 `%+4` → `"% 4"`。
+        assert_eq!(url_decode("%+4"), "% 4");
+        assert_eq!(url_decode("a%+41b"), "a% 41b");
+        assert_eq!(url_decode("%-1"), "%-1");
+        assert_eq!(url_decode("% 41"), "% 41");
+        assert_eq!(url_decode("%x41"), "%x41");
+        // 常规 %XX（含大小写与多字节）逐位不变。
+        assert_eq!(url_decode("%41%42"), "AB");
+        assert_eq!(url_decode("%2b"), "+");
+        assert_eq!(url_decode("a%20b+c"), "a b c");
+        assert_eq!(url_decode("%E4%B8%AD"), "中");
+        assert_eq!(url_decode("%ZZ"), "%ZZ");
+        assert_eq!(url_decode("100%"), "100%");
+        // 多字节字符紧邻 % 不 panic、不被破坏。
+        assert_eq!(url_decode("中%41"), "中A");
+        assert_eq!(url_decode("%中"), "%中");
+    }
+
+    #[test]
+    fn v550_scan_trae_paths_strips_utf8_bom() {
+        // 手算：带 BOM 的 storage.json 剥掉 U+FEFF 后能扫描出 token（长度 > 20）。
+        let tag = format!(
+            "gw_trae_v550_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("storage.json");
+        let inner = "{\"token\":\"tok_1234567890123456789012345\",\"refreshToken\":\"rt1\",\"userId\":\"u1\"}";
+        let body = serde_json::json!({
+            "iCubeAuthInfo://icube:acct1": inner
+        })
+        .to_string();
+        std::fs::write(&p, format!("\u{feff}{body}")).unwrap();
+        let got = scan_trae_paths(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].access_token, "tok_1234567890123456789012345");
+        assert_eq!(got[0].refresh_token.as_deref(), Some("rt1"));
+        assert_eq!(got[0].user_id.as_deref(), Some("u1"));
+        assert_eq!(got[0].label, "u1");
+
+        // 常规无 BOM 结果逐位一致。
+        std::fs::write(&p, &body).unwrap();
+        let plain = scan_trae_paths(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].access_token, got[0].access_token);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

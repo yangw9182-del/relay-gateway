@@ -155,18 +155,19 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let base_fill = if dark { col.elevated } else { col.surface };
-    let input_border = col.border;
+    // v0.2.550：胶囊底改为「纸白 surface + 品牌色微混」，比 elevated 更亮更干净，和页头底形成层次。
+    let base_fill = if dark { pt::mix(col.surface, col.elevated, 0.45) } else { col.surface };
+    let input_border = pt::hairline(col);
     let (bg, bd, fg) = if active {
         (
-            col.accent_soft(if dark { 52 } else { 34 }),
-            pt::a(col.accent, 0.55),
-            col.accent,
+            pt::mix(col.surface, col.accent, if dark { 0.22 } else { 0.13 }),
+            pt::a(col.accent, 0.58),
+            pt::mix(col.accent, col.ink, if dark { 0.10 } else { 0.22 }),
         )
     } else if hov {
         (
-            pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }),
-            pt::a(col.accent, 0.45),
+            pt::mix(base_fill, col.accent, if dark { 0.13 } else { 0.085 }),
+            pt::a(col.accent, 0.46),
             col.ink,
         )
     } else {
@@ -217,11 +218,43 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let hx: f32 = r.min.x;
     let pcy: f32 = r.center().y - 2.0;
     let base_fill = if dark { col.elevated } else { col.surface };
-    let input_border = col.border;
+    let input_border = pt::hairline(col);
+    // v0.2.550：单行紧凑页头恢复克制的层次（高度不变，仍 48px）——
+    // 1) 标题背后一团扁平品牌色光晕（软椭圆，贴顶，被页头矩形裁剪）；
+    // 2) 标题前 3px 品牌色竖向圆角指示条（上亮下深微渐变）；
+    // 3) 底部 1px 分隔线：左段品牌色余晖 → 中段发丝线 → 右端渐隐。
+    soft_bloom(
+        &p,
+        r,
+        Pos2::new(hx + 30.0, r.min.y + HEADER_H * 0.52),
+        200.0,
+        30.0,
+        col.accent,
+        if dark { 0.10 } else { 0.075 },
+        18,
+    );
+    let hy = r.max.y - 0.5;
+    let hl = pt::hairline(col);
+    let accent_hl = pt::a(col.accent, if dark { 0.50 } else { 0.42 });
+    let hmid = (r.min.x + r.max.x) * 0.5;
+    let h3 = r.min.x + (r.max.x - r.min.x) * 0.34;
+    // 分隔线裁到页头矩形内，避免 1px 渐变线溢出到下方卡片区域。
+    let hclip = p.with_clip_rect(r);
+    pt::grad_rect_h(&hclip, Rect::from_min_max(Pos2::new(r.min.x, hy), Pos2::new(h3, hy + 1.0)), accent_hl, hl);
+    pt::grad_rect_h(&hclip, Rect::from_min_max(Pos2::new(h3, hy), Pos2::new(hmid, hy + 1.0)), hl, pt::a(hl, 0.55));
+    pt::grad_rect_h(&hclip, Rect::from_min_max(Pos2::new(hmid, hy), Pos2::new(r.max.x, hy + 1.0)), pt::a(hl, 0.55), pt::a(hl, 0.0));
     // 单行紧凑页头：左侧标题 + 模块管理，右侧分段视图切换 + 动效 + 锁定 + 刷新
+    let title_dot_x = hx;
+    let title_x = hx + 10.5;
     let title_f = pt::bold_font(19.0);
-    pt::tl(&p, "运行概览", hx, pcy, 19.0, true, ink);
+    pt::tl(&p, "运行概览", title_x, pcy, 19.0, true, ink);
     let title_w: f32 = pt::tw(&p, "运行概览", &title_f);
+    // 标题前品牌色竖向圆角指示条（顶部提亮、底部收深，带一丝受光）。
+    let bar = Rect::from_min_size(Pos2::new(title_dot_x, pcy - 8.5), Vec2::new(3.5, 17.0));
+    let bar_top = pt::mix(col.accent, Color32::WHITE, if dark { 0.22 } else { 0.18 });
+    let bar_bot = pt::mix(col.accent, Color32::from_rgb(0, 0, 0), if dark { 0.20 } else { 0.14 });
+    pt::shadow(&p, bar, 2, [0, 1], 3, pt::a(col.accent, if dark { 0.34 } else { 0.26 }));
+    grad_v_round(&p, bar, 2, bar_top, bar_bot);
 
     // 模块管理芯片紧邻标题
     let n = app.dash.inst.len();
@@ -229,22 +262,30 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let chip_cnt = format!("{n}");
     let f = pt::ui_font(12.0);
     let cw: f32 = 10.0 + 13.0 + 6.0 + pt::tw(&p, chip_lbl, &f) + 6.0 + pt::tw(&p, &chip_cnt, &pt::mono_font(11.0)) + 10.0;
-    let chip = Rect::from_min_size(Pos2::new(hx + title_w + 14.0, pcy - 14.0), Vec2::new(cw, 28.0));
+    let chip = Rect::from_min_size(Pos2::new(title_x + title_w + 13.0, pcy - 14.0), Vec2::new(cw, 28.0));
     let cr = ui.interact(chip, egui::Id::new("ov_chip_modules"), Sense::click())
         .on_hover_text("模块管理：勾选积木添加模块、套用预设或重置布局");
     if cr.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let chip_active = app.mod_panel;
+    let active_fill = pt::mix(col.surface, col.accent, if dark { 0.24 } else { 0.14 });
+    let hover_fill = pt::mix(col.surface, col.accent, if dark { 0.12 } else { 0.07 });
     let chip_bg = if chip_active {
-        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(228, 228, 231) }
+        active_fill
     } else if cr.hovered() {
-        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) }
+        hover_fill
     } else {
         base_fill
     };
-    pt::boxed(&p, chip, pt::R_CTRL, chip_bg, Stroke::new(1.0, input_border));
-    pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 16.0, pcy), Vec2::splat(13.0)), Icon::Grid, if chip_active || cr.hovered() { ink } else { muted }, 1.45);
+    if chip_active || cr.hovered() {
+        pt::glow(&p, chip, pt::R_CTRL, col.accent, if chip_active { 0.20 } else { 0.12 }, 8);
+    }
+    pt::shadow(&p, chip, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+    pt::boxed(&p, chip, pt::R_CTRL, chip_bg, Stroke::new(1.0, if chip_active { pt::a(col.accent, 0.45) } else { input_border }));
+    grad_v_round(&p, chip, pt::R_CTRL, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.55 }), pt::a(Color32::WHITE, 0.0));
+    pt::top_hl(&p, chip, pt::R_CTRL, dark, 0.8);
+    pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 16.0, pcy), Vec2::splat(13.0)), Icon::Grid, if chip_active || cr.hovered() { col.accent } else { muted }, 1.45);
     pt::tl(&p, chip_lbl, chip.min.x + 28.0, pcy, 12.0, chip_active, ink);
     pt::tmono_l(&p, &chip_cnt, chip.min.x + 28.0 + pt::tw(&p, chip_lbl, &f) + 6.0, pcy, 10.5, muted);
     if cr.clicked() {
@@ -263,13 +304,15 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let rr_bg = if hov {
-        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) }
-    } else {
-        base_fill
-    };
-    pt::boxed(&p, rr, pt::R_CTRL, rr_bg, Stroke::new(1.0, input_border));
-    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(14.0)), Icon::Refresh, if hov { ink } else { muted }, 1.5);
+    let rr_bg = if hov { hover_fill } else { base_fill };
+    if hov {
+        pt::glow(&p, rr, pt::R_CTRL, col.accent, 0.14, 8);
+    }
+    pt::shadow(&p, rr, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+    pt::boxed(&p, rr, pt::R_CTRL, rr_bg, Stroke::new(1.0, if hov { pt::a(col.accent, 0.42) } else { input_border }));
+    grad_v_round(&p, rr, pt::R_CTRL, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.55 }), pt::a(Color32::WHITE, 0.0));
+    pt::top_hl(&p, rr, pt::R_CTRL, dark, 0.8);
+    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(14.0)), Icon::Refresh, if hov { col.accent } else { muted }, 1.5);
     if resp.clicked() {
         out.force = true;
         out.toast = Some("已刷新全部数据".into());
@@ -289,14 +332,20 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     }
     let locked = app.dash.locked;
     let lr_bg = if locked {
-        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(228, 228, 231) }
+        active_fill
     } else if lhov {
-        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) }
+        hover_fill
     } else {
         base_fill
     };
-    pt::boxed(&p, lr, pt::R_CTRL, lr_bg, Stroke::new(1.0, input_border));
-    let lic = if locked || lhov { ink } else { muted };
+    if locked || lhov {
+        pt::glow(&p, lr, pt::R_CTRL, col.accent, if locked { 0.20 } else { 0.12 }, 8);
+    }
+    pt::shadow(&p, lr, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+    pt::boxed(&p, lr, pt::R_CTRL, lr_bg, Stroke::new(1.0, if locked { pt::a(col.accent, 0.45) } else { input_border }));
+    grad_v_round(&p, lr, pt::R_CTRL, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.55 }), pt::a(Color32::WHITE, 0.0));
+    pt::top_hl(&p, lr, pt::R_CTRL, dark, 0.8);
+    let lic = if locked { col.accent } else if lhov { ink } else { muted };
     pt::icon(&p, Rect::from_center_size(lr.center(), Vec2::splat(14.0)), Icon::Lock, lic, 1.5);
     if lresp.clicked() {
         app.dash.locked = !locked;
@@ -319,7 +368,7 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         app.ov_menu = None;
         app.ov_anchor = Some(Rect::from_center_size(Pos2::new(rx + 36.0, pcy), Vec2::new(60.0, 28.0)));
     }
-    // 四个预设分段控制器 —— 纯净中性轨道 + 帧率无关阻尼滑块
+    // 四个预设分段控制器 —— 内凹中性轨道 + 抬升纸白滑块 + 帧率无关阻尼
     let presets = [
         ("full", "ov_mode_all", "全部模块"),
         ("minimal", "ov_mode_min", "极简视图"),
@@ -327,13 +376,24 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         ("ops", "ov_mode_ops", "运维视图"),
     ];
     let seg_f = pt::ui_font(12.0);
-    let seg_pad: f32 = 10.0;
+    let seg_pad: f32 = 9.0;
     let item_w: Vec<f32> = presets.iter().map(|(_, _, l)| pt::tw(&p, l, &seg_f) + seg_pad * 2.0).collect();
     let seg_w: f32 = item_w.iter().sum::<f32>() + 4.0;
     let seg_h: f32 = 28.0;
     let seg = Rect::from_min_size(Pos2::new(rx - seg_w, pcy - seg_h / 2.0), Vec2::new(seg_w, seg_h));
-    let track_fill = if dark { Color32::from_rgb(24, 24, 27) } else { Color32::from_rgb(244, 244, 245) };
-    pt::boxed(&p, seg, pt::R_CTRL, track_fill, Stroke::new(1.0, input_border));
+    // 轨道：比页头底再深一档（浅色取 canvas/sidebar 混合，深色取画布混 surface），内凹感来自顶部 1px 暗线与底部受光线。
+    let track_fill = if dark {
+        pt::mix(col.canvas, col.surface, 0.28)
+    } else {
+        pt::mix(col.canvas, col.sidebar, 0.45)
+    };
+    pt::boxed(&p, seg, pt::R_CTRL, track_fill, Stroke::new(1.0, pt::hairline(col)));
+    // 轨道顶部内阴影线：极淡墨色，制造轻微内凹。
+    p.hline(
+        egui::Rangef::new(seg.min.x + 6.0, seg.max.x - 6.0),
+        seg.min.y + 1.0,
+        Stroke::new(1.0, pt::a(col.ink, if dark { 0.16 } else { 0.055 })),
+    );
     let active_idx = presets.iter().position(|(pid, _, _)| app.dash.preset == *pid).unwrap_or(0);
     let mut target_sx: f32 = seg.min.x + 2.0;
     for k in 0..active_idx {
@@ -363,9 +423,18 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         });
     }
     let thumb_r = Rect::from_min_size(Pos2::new(cur_sx, seg.min.y + 2.0), Vec2::new(cur_sw, seg_h - 4.0));
-    let thumb_fill = if dark { Color32::from_rgb(39, 39, 42) } else { Color32::WHITE };
-    pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 1], 2, Color32::from_rgba_unmultiplied(9, 9, 11, if dark { 24 } else { 10 }));
-    pt::boxed(&p, thumb_r, pt::R_SMALL, thumb_fill, Stroke::new(1.0, pt::hairline(col)));
+    let thumb_fill = if dark {
+        pt::mix(col.elevated, col.surface, 0.35)
+    } else {
+        Color32::WHITE
+    };
+    // 滑块：接触阴影 + 微弱品牌色外晕 + 顶部受光渐变 + 可读发丝边。
+    pt::glow(&p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.16 } else { 0.10 }, 8);
+    pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.16 }));
+    pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 1], 2, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 }));
+    pt::boxed(&p, thumb_r, pt::R_SMALL, thumb_fill, Stroke::new(1.0, pt::mix(col.border, col.surface, if dark { 0.10 } else { 0.35 })));
+    grad_v_round(&p, thumb_r, pt::R_SMALL, pt::a(Color32::WHITE, if dark { 0.08 } else { 0.70 }), pt::a(Color32::WHITE, if dark { 0.0 } else { 0.10 }));
+    pt::top_hl(&p, thumb_r, pt::R_SMALL, dark, 0.9);
     let mut sx: f32 = seg.min.x + 2.0;
     for (i, (pid, id, label)) in presets.iter().enumerate() {
         let active = app.dash.preset == *pid;
@@ -475,18 +544,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     if insts.is_empty() {
         let er = Rect::from_min_size(Pos2::new(origin_x, origin_y), Vec2::new(w, 132.0));
         let p = ui.painter().clone();
-        // v0.2.495：空态卡片与普通面板同一语言 —— 中性卡面 + 发丝描边 + 发丝落影，不加装饰线。
-        pt::card_elev(&p, er, col.dark, 0.0);
-        pt::boxed(
-            &p,
-            er,
-            pt::R_CARD,
-            pt::card_bg(col),
-            Stroke::new(1.0, pt::mix(col.border, col.ink, if col.dark { 0.08 } else { 0.04 })),
-        );
-        // v0.2.5xx：空态卡沿用同一套玻璃语言（通用顶部柔光 + 底部内侧受光）。
-        card_sheen(&p, er, pt::R_CARD, pt::a(col.accent, if col.dark { 0.085 } else { 0.065 }), 48.0);
-        card_bottom_lit(&p, er, pt::R_CARD, Color32::WHITE, if col.dark { 0.055 } else { 0.0 });
+        // v0.2.550：空态卡片与普通面板同一套质感语言 —— 烘焙卡片底纹（纸面微渐变 + 顶部受光 + 左上品牌余光）
+        // + 双层柔和投影 + 发丝描边；不再叠加额外柔光/底部反光层，避免与通用卡片重复。
+        let er_bd = if col.dark { pt::a(pt::mix(col.border, col.ink, 0.08), 0.95) } else { pt::a(col.divider(), 0.95) };
+        pt::paint_card_shell(&p, &app.grads.card, er, col, 0.0, er_bd);
         p.text(Pos2::new(er.center().x, er.center().y - 14.0), Align2::CENTER_CENTER, "总览还是空的", pt::bold_font(15.0), col.ink);
         p.text(Pos2::new(er.center().x, er.center().y + 8.0), Align2::CENTER_CENTER, "从「模块管理」勾选积木，或直接套用一个预设", pt::ui_font(12.0), col.muted);
         let br = Rect::from_center_size(Pos2::new(er.center().x, er.center().y + 36.0), Vec2::new(124.0, 30.0));
@@ -562,7 +623,11 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             let is_hero_card = tpl.id == "hero";
             let cr = pt::R_CARD;
             let lift_a = if lift_fx { lift_e.clamp(0.0, 1.0) } else { 0.0 };
-            pt::card_elev(&p, r, dark, lift_a);
+            // 普通卡（非 hero、非玻璃）由 paint_card_shell 内部统一绘制双层柔影，避免重复叠加；
+            // hero / 玻璃卡仍在外部先铺投影再画渐变底。
+            if is_hero_card || glass {
+                pt::card_elev(&p, r, dark, lift_a);
+            }
             let halo_a = if hover_edge {
                 (if dark { 0.34 } else { 0.24 }) * lift_a
             } else if is_hero_card {
@@ -576,26 +641,30 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             let bd = if hover_edge {
                 pt::mix(col.border, col.accent, (if dark { 0.62 } else { 0.50 }) * lift_e)
             } else if is_hero_card {
-                pt::mix(col.border, col.accent, if dark { 0.28 } else { 0.18 })
+                pt::mix(col.border, col.accent, if dark { 0.34 } else { 0.26 })
+            } else if dark {
+                pt::a(pt::mix(col.border, col.ink, 0.08), 0.95)
             } else {
-                pt::a(col.border, if dark { 0.95 } else { 0.9 })
+                pt::a(col.divider(), 0.95)
             };
             if is_hero_card && !glass {
+                // Hero 卡：烘焙渐变贴图（纸面微渐变 + 左上品牌光 + 右上紫调反光），不再重复叠卡面渐变。
                 pt::paint_tex(&p, &app.grads.hero, r, cr, Stroke::new(1.0, bd));
-            } else {
-                let fill = if glass {
-                    let base = if dark { col.elevated } else { col.surface };
-                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 205 } else { 215 })
-                } else {
-                    pt::card_bg(col)
-                };
+            } else if glass {
+                let base = if dark { col.elevated } else { col.surface };
+                let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 205 } else { 215 });
                 p.rect_filled(r, CornerRadius::same(cr), fill);
                 p.rect(r, CornerRadius::same(cr), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+            } else {
+                // v0.2.550：普通卡片恢复质感底纹 —— 纸白→冷灰微竖渐 + 顶部受光 + 左上品牌余光 + 底部反光。
+                pt::paint_card_shell(&p, &app.grads.card, r, col, lift_a, bd);
             }
-            // Studio glass tapered top specular highlight
-            pt::top_hl(&p, r, cr, dark, if is_hero_card { 1.15 } else { 0.95 });
-            // 通用顶部柔光：普通卡 / 玻璃卡 / 悬停卡各一档极低透明度；hero 非玻璃已由烘焙贴图承担，不重复叠加。
-            if !(is_hero_card && !glass) {
+            // Studio glass tapered top specular highlight（v0.2.550：普通卡已由 paint_card_shell 绘制，不重复叠加）
+            if is_hero_card || glass {
+                pt::top_hl(&p, r, cr, dark, if is_hero_card { 1.15 } else { 0.95 });
+            }
+            // 通用顶部柔光：玻璃卡 / 悬停普通卡各一档极低透明度；hero 非玻璃与普通卡静态已由烘焙贴图承担，不重复叠加。
+            if !(is_hero_card && !glass) && (glass || hover_edge) {
                 let (sheen_top, sheen_depth) = if glass {
                     (
                         Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 24 } else { 96 }),
@@ -798,15 +867,21 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 let eff_a: f32 = if is_open || hov { 1.0 } else { ctl_a };
                 if eff_a > 0.01 {
                     if is_open {
-                        p.rect_filled(br, CornerRadius::same(pt::R_SMALL), if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(228, 228, 231) });
-                        p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, col.border), StrokeKind::Inside);
+                        // v0.2.550：选中/展开态改为主题推导的中性抬升底，不再写死灰阶。
+                        let open_bg = if dark {
+                            pt::mix(col.surface, col.ink, 0.11)
+                        } else {
+                            pt::mix(col.elevated, col.ink, 0.06)
+                        };
+                        p.rect_filled(br, CornerRadius::same(pt::R_SMALL), open_bg);
+                        p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, col.divider()), StrokeKind::Inside);
                     } else if hov {
                         let bg = if is_close {
                             pt::a(rose, if dark { 0.16 } else { 0.10 })
                         } else if dark {
-                            Color32::from_rgb(39, 39, 42)
+                            pt::mix(col.surface, col.ink, 0.07)
                         } else {
-                            Color32::from_rgb(244, 244, 245)
+                            pt::mix(col.elevated, col.ink, 0.035)
                         };
                         p.rect_filled(br, CornerRadius::same(pt::R_SMALL), bg);
                     }

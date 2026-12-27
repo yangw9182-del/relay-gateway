@@ -3,12 +3,17 @@
 //! Dracula / Kanagawa / Night Owl / Monokai / Ayu / Flexoki）以及 egui 样式/字体注入。
 //! 纯 Rust 绘制，不依赖任何 WebView。
 //! v0.2.495：移除 v0.2.494 的 macOS 主题与布局，恢复 16 套配色。
+//! v0.2.550：默认 porcelain 与深色 obsidian 恢复「有层次的中性 + 克制色彩」——
+//! 画布/侧栏/表面/浮层四级中性阶、发丝线加深可读、强调色改为克制的雾霭蓝与低饱和天蓝
+//! （porcelain #40689E / obsidian #60A5FA，均满足白字/画布 AA 对比度）；其余 17 套主题 ID 与配色保持不变。
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, ThemePreference, Visuals,
 };
 
 /// 一套主题的 9 个语义色（RGB 0-255）。
+/// v0.2.550：`canvas < sidebar / elevated < surface` 保持四级中性层次，
+/// `accent` 为克制的中性偏冷强调色（不再用近纯黑 #18181B 充当品牌色）。
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub id: &'static str,
@@ -27,19 +32,20 @@ pub struct Palette {
 pub const THEMES: &[Palette] = &[
     // v0.2.493：前 8 套恢复旧 Web 面板的原始配色（见 desktop/src/index.css 的 --c-* 变量），
     // 与历代 WebUI 观感一致；后 8 套（索引 8–15）保持不变（共 16 套）。
-    // 0) 雅白云母（浅色）：2026 现代纯净中性灰（Zinc 系）+ 高对比墨黑强调
+    // 0) 雅白云母（浅色）：v0.2.550 恢复层次 —— 冷雾画布 + 纸白侧栏 + 纯白卡片 + 浮层浅灰，
+    //    发丝线加深一档可读，强调色改为克制的雾霭蓝（与旧 Web 面板 #016CA9 同调但更柔和）。
     Palette {
         id: "porcelain",
         label: "雅白云母",
         dark: false,
-        canvas: [248, 249, 250],
-        sidebar: [244, 244, 245],
+        canvas: [236, 240, 246],
+        sidebar: [247, 249, 252],
         surface: [255, 255, 255],
-        elevated: [244, 244, 245],
-        ink: [9, 9, 11],
-        muted: [113, 113, 122],
-        border: [228, 228, 231],
-        accent: [24, 24, 27],
+        elevated: [243, 246, 250],
+        ink: [15, 23, 42],
+        muted: [96, 105, 122],
+        border: [214, 222, 234],
+        accent: [64, 104, 158],
     },
     // 1) 石墨轻雾（浅色）：冷灰画布 + 柔白卡片 + 天蓝强调
     Palette {
@@ -55,19 +61,20 @@ pub const THEMES: &[Palette] = &[
         border: [209, 213, 219],
         accent: [2, 132, 199],
     },
-    // 2) 深邃炭黑（深色）：经典暗黑 + 高对比 + 天蓝强调
+    // 2) 深邃炭黑（深色）：v0.2.550 同步层次 —— 墨蓝炭底 / 抬升侧栏 / 石墨卡片 / 冷高阶，
+    //    细边略提亮，强调色用低饱和天蓝，暗色下卡片边缘与高光更清晰。
     Palette {
         id: "obsidian",
         label: "深邃炭黑",
         dark: true,
-        canvas: [9, 9, 11],
-        sidebar: [16, 16, 20],
-        surface: [22, 22, 26],
-        elevated: [32, 32, 38],
-        ink: [244, 244, 245],
-        muted: [161, 161, 170],
-        border: [42, 42, 49],
-        accent: [56, 189, 248],
+        canvas: [10, 11, 15],
+        sidebar: [15, 17, 23],
+        surface: [21, 24, 31],
+        elevated: [30, 34, 44],
+        ink: [241, 244, 249],
+        muted: [154, 162, 178],
+        border: [45, 51, 65],
+        accent: [96, 165, 250],
     },
     // 3) 暗夜极光（深色）：深海湛蓝 + 星云微光
     Palette {
@@ -432,6 +439,39 @@ impl Colors {
     pub fn soft(&self, alpha: u8) -> Color32 {
         Color32::from_rgba_unmultiplied(self.ink.r(), self.ink.g(), self.ink.b(), alpha)
     }
+    /// v0.2.550：卡片顶面轻微提亮色（浅色主题向暖白靠一档，深色主题向冷高光靠一档）。
+    /// 用于卡片渐变 / 高光层，让 `surface` 不再是死板单色块。
+    pub fn surface_hi(&self) -> Color32 {
+        if self.dark {
+            mix_c(self.surface, Color32::from_rgb(148, 163, 184), 0.07)
+        } else {
+            mix_c(self.surface, Color32::from_rgb(248, 250, 252), 0.55)
+        }
+    }
+    /// v0.2.550：卡片底面轻微压暗色（与 `surface_hi` 组成极克制的竖向渐变）。
+    pub fn surface_lo(&self) -> Color32 {
+        if self.dark {
+            mix_c(self.surface, Color32::from_rgb(0, 0, 0), 0.10)
+        } else {
+            mix_c(self.surface, self.canvas, 0.42)
+        }
+    }
+    /// v0.2.550：可读的发丝分隔线（比 border 更轻、比 hairline 更实，用于表格行 / 页头细线）。
+    pub fn divider(&self) -> Color32 {
+        if self.dark {
+            mix_c(self.border, self.ink, 0.10)
+        } else {
+            mix_c(self.border, self.ink, 0.05)
+        }
+    }
+    /// v0.2.550：柔和的环境阴影色（浅色 slate 调、深色近黑）。
+    pub fn shadow_ink(&self, alpha: u8) -> Color32 {
+        if self.dark {
+            Color32::from_rgba_unmultiplied(0, 0, 0, alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, alpha)
+        }
+    }
     /// 悬停/按下时的浅色渐变（浅色主题压暗、深色主题提亮）。
     pub fn hover(&self) -> Color32 {
         if self.dark {
@@ -471,10 +511,23 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
     v.faint_bg_color = crate::paint::mix(col.surface, col.ink, if p.dark { 0.035 } else { 0.022 });
     v.override_text_color = Some(col.ink);
     v.window_stroke = Stroke::new(1.0, col.border);
-    v.window_corner_radius = CornerRadius::same(10);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
+    // v0.2.550：浮层/窗口柔和阴影 —— 浅色 slate 低透明、深色近黑，建立浮层与画布层次。
+    v.window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: col.shadow_ink(if p.dark { 88 } else { 24 }),
+    };
+    v.popup_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 16,
+        spread: 0,
+        color: col.shadow_ink(if p.dark { 96 } else { 28 }),
+    };
     v.hyperlink_color = col.accent;
-    v.selection.bg_fill = col.accent_soft(60);
+    v.selection.bg_fill = col.accent_soft(if p.dark { 72 } else { 56 });
     v.selection.stroke = Stroke::new(1.0, col.accent);
     v.error_fg_color = col.bad();
     v.warn_fg_color = col.warn();
@@ -487,36 +540,36 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
     v.widgets.noninteractive.weak_bg_fill = col.surface;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, col.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, col.ink);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(9);
     v.widgets.noninteractive.expansion = 0.0;
-    let btn_fill = crate::paint::mix(col.surface, col.ink, if p.dark { 0.04 } else { 0.028 });
+    let btn_fill = crate::paint::mix(col.surface, col.ink, if p.dark { 0.05 } else { 0.03 });
     v.widgets.inactive.bg_fill = btn_fill;
     v.widgets.inactive.weak_bg_fill = btn_fill;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, col.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, col.ink);
-    v.widgets.inactive.corner_radius = CornerRadius::same(7);
+    v.widgets.inactive.corner_radius = CornerRadius::same(8);
     v.widgets.inactive.expansion = 0.0;
-    // hover：中性抬升 + 强调色细边（不再整块铺强调色，减少“发光按钮”感）
-    let hov_fill = crate::paint::mix(col.surface, col.ink, if p.dark { 0.09 } else { 0.06 });
+    // hover：中性抬升 + 柔和强调色细边（不再整块铺强调色，减少“发光按钮”感）
+    let hov_fill = crate::paint::mix(col.surface, col.accent, if p.dark { 0.08 } else { 0.055 });
     v.widgets.hovered.bg_fill = hov_fill;
     v.widgets.hovered.weak_bg_fill = hov_fill;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, col.accent_soft(if p.dark { 170 } else { 150 }));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, col.accent_soft(if p.dark { 168 } else { 138 }));
     v.widgets.hovered.fg_stroke = Stroke::new(1.5, col.ink);
-    v.widgets.hovered.corner_radius = CornerRadius::same(7);
+    v.widgets.hovered.corner_radius = CornerRadius::same(8);
     v.widgets.hovered.expansion = 0.0;
-    v.widgets.active.bg_fill = col.accent_soft(if p.dark { 58 } else { 42 });
-    v.widgets.active.weak_bg_fill = col.accent_soft(if p.dark { 58 } else { 42 });
-    v.widgets.active.bg_stroke = Stroke::new(1.0, col.accent_soft(190));
+    v.widgets.active.bg_fill = crate::paint::mix(col.surface, col.accent, if p.dark { 0.16 } else { 0.11 });
+    v.widgets.active.weak_bg_fill = crate::paint::mix(col.surface, col.accent, if p.dark { 0.16 } else { 0.11 });
+    v.widgets.active.bg_stroke = Stroke::new(1.0, col.accent_soft(176));
     v.widgets.active.fg_stroke = Stroke::new(1.5, col.ink);
-    v.widgets.active.corner_radius = CornerRadius::same(7);
+    v.widgets.active.corner_radius = CornerRadius::same(8);
     v.widgets.active.expansion = 0.0;
     v.widgets.open.bg_fill = col.surface;
     v.widgets.open.weak_bg_fill = col.surface;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, col.accent_soft(180));
+    v.widgets.open.bg_stroke = Stroke::new(1.0, col.accent_soft(170));
     v.widgets.open.fg_stroke = Stroke::new(1.0, col.ink);
-    v.widgets.open.corner_radius = CornerRadius::same(7);
+    v.widgets.open.corner_radius = CornerRadius::same(8);
     v.widgets.open.expansion = 0.0;
-    v.text_edit_bg_color = Some(crate::paint::mix(col.surface, col.elevated, 0.35));
+    v.text_edit_bg_color = Some(crate::paint::mix(col.elevated, col.surface, 0.45));
     ctx.set_visuals_of(if p.dark { egui::Theme::Dark } else { egui::Theme::Light }, v);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);

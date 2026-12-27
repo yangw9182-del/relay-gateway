@@ -19,6 +19,7 @@
 //! v0.2.546：细节打磨 —— 折线视图玻璃图例条右侧读数在超出剩余宽度时按实测宽 fit_text 截断（否则整段隐藏），不再压住左侧首标签；常规宽度完整绘制、几何与文案不变（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.547：细节打磨 —— 折线视图玻璃图例条右侧读数截断后复核实测宽（fit_text 保底「单字 + …」在极窄预算下仍略宽时整段隐藏），避免极窄卡读数压到首标签；常规宽度与既有截断结果不变（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.548：细节打磨 —— 最近调用（calls）统计胶囊窄卡被截断时左端补「+N」读数，不再静默丢弃左侧 SLA 胶囊（自右向左画、常规宽度无截断时输出不变）；环形图例表头「合计」按实际绘制的等宽 9.2pt 字实测宽预算、折线视图右侧读数预算仅在中段读数确实显示时才扣除 10px 间隙，避免中段已避让隐藏时读数仍被提前截断（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.550：视觉质感美化 —— 概览积木层次统一：环形图例卡 / 折线图例条补双层柔影、烘焙底纹与底部受光线，模式轨道滑块补强调色渐变与受光，列表行悬停与页脚分隔线向通用卡片受光语言靠拢；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -100,10 +101,13 @@ pub(super) fn head(
         }
         let thumb_r = Rect::from_min_size(Pos2::new(cur_tx, track.min.y + inset), Vec2::new(cur_tw, track.height() - inset * 2.0));
         let thumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
-        pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.26 } else { 0.16 }, 8);
+        pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.18 }, 9);
         pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.14 }));
-        pt::boxed(p, thumb_r, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), if dark { 0.92 } else { 0.88 })));
-        pt::top_hl(p, thumb_r, pt::R_SMALL, dark, 0.9);
+        // v0.2.550：滑块补顶部受光面（纸白 / 强调色轻染）+ 底缘反光线 + 强调色描边，选中态更有分量。
+        let t_hi = if dark { pt::mix(thumb_bg, col.accent, 0.16_f32) } else { pt::mix(thumb_bg, col.surface_hi(), 0.85_f32) };
+        pt::boxed(p, thumb_r, pt::R_SMALL, t_hi, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.52_f32), if dark { 0.94 } else { 0.90 })));
+        p.hline(egui::Rangef::new(thumb_r.min.x + 5.0, thumb_r.max.x - 5.0), thumb_r.max.y - 1.2, Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 120 })));
+        pt::top_hl(p, thumb_r, pt::R_SMALL, dark, 0.95);
         let mut ix = track.min.x + inset;
         for (m, label, w) in items.iter() {
             let active = mode == *m;
@@ -124,13 +128,19 @@ pub(super) fn head(
             // 放宽为 (hov || mprs > 0.004)，同一 mix 公式不变，松手后两项都归零再撤底。
             if !active && (hov || mprs > 0.004) {
                 // v0.2.515：未选中模式项按住时底再向 ink 轻压一档，点按有下沉反馈（不新增 Id / 不常驻重绘）。
+                // v0.2.550：悬停底加极淡强调染底 + 微顶光，未选中项悬停也有玻璃态反馈。
                 pt::boxed(
                     p,
                     ir,
                     pt::R_SMALL,
-                    pt::mix(track_fill, col.ink, (if dark { 0.07 } else { 0.045 }) * hv + (if dark { 0.055 } else { 0.035 }) * mprs),
-                    Stroke::NONE,
+                    pt::mix(
+                        pt::mix(track_fill, col.accent, (if dark { 0.10_f32 } else { 0.06_f32 }) * hv),
+                        col.ink,
+                        (if dark { 0.07_f32 } else { 0.045_f32 }) * mprs,
+                    ),
+                    Stroke::new(1.0, pt::a(col.accent, (if dark { 0.22_f32 } else { 0.14_f32 }) * hv * (1.0 - mprs))),
                 );
+                pt::top_hl(p, ir, pt::R_SMALL, dark, 0.45 * hv);
             }
             let fg = if active { col.accent } else { pt::mix(col.muted, col.ink, hv) };
             // v0.2.521：按住时字色同样向 ink 轻压一档（随 mprs 80ms 缓动），与底/描边按压语言一致。
@@ -257,9 +267,12 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     Pos2::new(body.max.x, (body.min.y + 1.0 + hdr_h + n as f32 * row_h + 6.0).min(body.max.y)),
                 );
                 if lr.height() >= hdr_h + row_h * 0.75 {
-                    pt::shadow(p, lr, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 }));
-                    pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.border, if dark { 0.62 } else { 0.72 })));
-                    pt::top_hl(p, lr, 8, dark, 0.8);
+                    // v0.2.550：图例卡补双层柔影（环境弥散 + 贴地接触）+ 底部内侧受光线，与通用卡片同一套托举语言。
+                    pt::shadow(p, lr, 8, [0, 3], 10, col.shadow_ink(if dark { 34 } else { 12 }));
+                    pt::shadow(p, lr, 8, [0, 1], 3, col.shadow_ink(if dark { 30 } else { 10 }));
+                    pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.divider(), if dark { 0.80 } else { 0.85 })));
+                    pt::top_hl(p, lr, 8, dark, 0.9);
+                    p.hline(egui::Rangef::new(lr.min.x + 8.0, lr.max.x - 8.0), lr.max.y - 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.065 } else { 0.55 })));
                     let hy = lr.min.y + hdr_h * 0.5 + 1.0;
                     let htk = Rect::from_min_size(Pos2::new(lx + 8.0, hy - 3.5), Vec2::new(2.2, 7.5));
                     pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
@@ -402,9 +415,15 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             let plot = if body.height() >= 68.0 && !center_sub.is_empty() {
                 let lr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + 1.0), Pos2::new(body.max.x, body.min.y + 25.0));
                 // v0.2.505：图例条描边略提亮，深色主题下与卡片底拉开层次。
-                pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.border, if dark { 0.72 } else { 0.60 })));
-                pt::top_hl(p, lr, 6, dark, 0.8);
-                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.82 } else { 0.75 })));
+                // v0.2.550：图例条补轻投影 + 底缘受光线，与环形图例卡同一套玻璃层次。
+                pt::shadow(p, lr, 6, [0, 2], 6, col.shadow_ink(if dark { 30 } else { 11 }));
+                pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.divider(), if dark { 0.82 } else { 0.80 })));
+                pt::top_hl(p, lr, 6, dark, 0.9);
+                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.78 })));
+                p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.60 })));
+                if lr.width() > 36.0 {
+                    pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lr.min.x + 10.0, lr.max.y - 1.4), Vec2::new((lr.width() * 0.42).max(16.0), 1.2)), pt::a(col.accent, if dark { 0.52 } else { 0.40 }), pt::a(col.accent, 0.0));
+                }
                 let cy = lr.center().y;
                 let bg_c = Pos2::new(lr.min.x + 12.0, cy);
                 p.circle_filled(bg_c, 5.6, pt::a(lc, if dark { 0.20 } else { 0.14 }));
@@ -631,9 +650,11 @@ fn foot_rule(p: &Painter, col: &Colors, r: Rect) {
         let x1 = r.max.x - 2.0;
         let xm = (x0 + x1) * 0.5;
         // v0.2.526：深色中段由 0.60 提到 0.76（暗底与卡片面近乎融平），浅色维持 0.65 不变。
-        let mid_a = if col.dark { 0.76 } else { 0.65 };
-        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(col.border, 0.0), pt::a(col.border, mid_a));
-        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(col.border, mid_a), pt::a(col.border, 0.0));
+        // v0.2.550：分隔线中段往强调色轻靠（沿用既有淡发丝口径，仅中段提一档层次，不改几何）。
+        let mid_a = if col.dark { 0.84 } else { 0.74 };
+        let mid_c = pt::mix(col.divider(), col.accent, if col.dark { 0.16_f32 } else { 0.12_f32 });
+        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(mid_c, 0.0), pt::a(mid_c, mid_a));
+        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(mid_c, mid_a), pt::a(mid_c, 0.0));
     }
 }
 

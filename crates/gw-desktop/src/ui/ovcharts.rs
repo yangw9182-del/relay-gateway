@@ -388,6 +388,12 @@ fn nice_axis(raw_max: f64, target: usize) -> (f64, Vec<f64>) {
         step = 1.0;
     }
     let top = ((maxv / step).ceil() * step).max(step);
+    // v0.2.550：极端有限输入（如 f64::MAX）下 top 会溢出为 +Inf，旧式把 Inf 写进刻度序列与轴上限；
+    // 非有限时回落为 [0, maxv/2, maxv]（常规有限 maxv 结果逐位不变）。
+    if !top.is_finite() {
+        let mid: f64 = maxv * 0.5;
+        return (maxv, vec![0.0, mid, maxv]);
+    }
     let mut ticks = Vec::with_capacity(8);
     let mut k = 0usize;
     loop {
@@ -610,7 +616,11 @@ impl SeriesSummary {
             // 旧式 max(0.0) 对 NaN / 负数同样归 0，但 +Inf 会原样通过并污染 sum / total / peak / p95 等派生读数。
             let o = clean(ok[i]);
             let f = clean(fail[i]);
-            let t = o + f;
+            // v0.2.550：单个桶 o + f 可溢出为 +Inf，旧式会把 Inf 进 peak / active / p95；溢出按 0 计。
+            let t = {
+                let s = o + f;
+                if s.is_finite() { s } else { 0.0 }
+            };
             if o > 0.0 {
                 ok_bn += 1;
             }
@@ -629,7 +639,12 @@ impl SeriesSummary {
                 active.push(t);
             }
         }
-        let total = sum_ok + sum_fail;
+        // v0.2.550：多个极大有限桶累加可溢出为 +Inf；sum_ok / sum_fail / total 及派生均值非有限时回落 0.0
+        // （total 非有限时 pct_of / 均值同口径归 0，不再把 Inf / NaN 写进 out.*）；常规有限值逐位不变。
+        let fin_or_zero = |v: f64| -> f64 { if v.is_finite() { v } else { 0.0 } };
+        let sum_ok = fin_or_zero(sum_ok);
+        let sum_fail = fin_or_zero(sum_fail);
+        let total = fin_or_zero(sum_ok + sum_fail);
         let active_n = active.len();
         let empty_n = n.saturating_sub(active_n);
         // v0.2.548：pct 非有限兜底 —— total / part 非有限（NaN / Inf）或除法溢出时回落 0.0，旧式会把 NaN / Inf 原样写进
@@ -655,8 +670,8 @@ impl SeriesSummary {
             peak_ts,
             max_fail,
             p95,
-            peak_avg: if active_n > 0 { ((total / active_n as f64) * 100.0).round() / 100.0 } else { 0.0 },
-            avg: if n > 0 { ((total / n as f64) * 100.0).round() / 100.0 } else { 0.0 },
+            peak_avg: if active_n > 0 { fin_or_zero(((total / active_n as f64) * 100.0).round() / 100.0) } else { 0.0 },
+            avg: if n > 0 { fin_or_zero(((total / n as f64) * 100.0).round() / 100.0) } else { 0.0 },
             active_buckets: active_n,
             empty_buckets: empty_n,
             ok_buckets: ok_bn,

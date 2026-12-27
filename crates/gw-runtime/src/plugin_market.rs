@@ -830,11 +830,28 @@ fn scan_asset_refs(text: &str) -> Vec<String> {
     out
 }
 
-async fn fetch_repo_tree(client: &reqwest::Client) -> Option<Vec<(String, u64)>> {
-    let text = fetch_text(client, REPO_TREE_URL).await.ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    let arr = v.get("tree")?.as_array()?;
-    let mut out: Vec<(String, u64)> = Vec::new();
+#[derive(Debug, Clone)]
+struct RepoTree {
+    entries: Vec<(String, u64)>,
+}
+
+/// 解析 GitHub tree 接口响应：只保留 blob；API 错误或 `truncated=true` 视为失败，
+/// 由安装流程记录原因并回落逐层抓取（不再静默吞掉错误）。
+fn parse_repo_tree(text: &str) -> Result<RepoTree, String> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("tree 响应不是合法 JSON：{e}"))?;
+    if let Some(msg) = v.get("message").and_then(Value::as_str) {
+        return Err(format!("GitHub tree 接口返回错误：{msg}"));
+    }
+    let arr = v
+        .get("tree")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "tree 响应缺少 tree 数组".to_string())?;
+    let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    if truncated {
+        return Err("GitHub tree 响应被截断（truncated=true）".to_string());
+    }
+    let mut entries: Vec<(String, u64)> = Vec::new();
     for it in arr {
         if it.get("type").and_then(Value::as_str) != Some("blob") {
             continue;
@@ -843,9 +860,92 @@ async fn fetch_repo_tree(client: &reqwest::Client) -> Option<Vec<(String, u64)>>
             continue;
         };
         let size = it.get("size").and_then(Value::as_u64).unwrap_or(0);
-        out.push((path.to_string(), size));
+        entries.push((path.to_string(), size));
     }
-    Some(out)
+    Ok(RepoTree { entries })
+}
+
+async fn fetch_repo_tree(client: &reqwest::Client) -> Result<RepoTree, String> {
+    let resp = client
+        .get(REPO_TREE_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| format!("请求 GitHub tree 失败：{e}"))?;
+    let st = resp.status();
+    let code = st.as_u16();
+    if code == 403 || code == 429 {
+        let rem = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("?");
+        let reset = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("?");
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-");
+        return Err(format!(
+            "GitHub tree 接口限流或拒绝（HTTP {code}，remaining={rem}，reset={reset}，retry-after={retry}）"
+        ));
+    }
+    if !st.is_success() {
+        return Err(format!("GitHub tree 请求失败：HTTP {code}"));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取 GitHub tree 响应失败：{e}"))?;
+    parse_repo_tree(&text)
+}
+
+/// 按包目录规划 tree 整包下载清单：去掉已抓取的 `package.json`，去重并做数量/字节上限检查。
+fn plan_tree_files(
+    entries: &[(String, u64)],
+    dir: &str,
+    base_bytes: usize,
+) -> Result<Vec<String>, String> {
+    let prefix = format!("packages/{dir}/");
+    let mut wanted: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut planned_bytes = base_bytes;
+    for (path, size) in entries {
+        let Some(rel) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rel.is_empty() || rel == "package.json" || !tree_keep(rel) {
+            continue;
+        }
+        let Some(norm) = normalize_rel(rel) else {
+            continue;
+        };
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        wanted.push(norm);
+        planned_bytes = planned_bytes.saturating_add(*size as usize);
+    }
+    if wanted.is_empty() {
+        return Err("tree 中该包没有可下载文件".to_string());
+    }
+    if wanted.len() > MAX_TREE_FILES {
+        return Err(format!(
+            "该包需要下载 {} 个文件，超过 tree 上限 {MAX_TREE_FILES}",
+            wanted.len()
+        ));
+    }
+    if planned_bytes > MAX_TREE_BYTES {
+        return Err(format!(
+            "该包预计 {planned_bytes} 字节，超过 tree 上限 {MAX_TREE_BYTES}"
+        ));
+    }
+    Ok(wanted)
 }
 
 impl PluginMarket {
@@ -1648,59 +1748,53 @@ impl PluginMarket {
 
         // 首选：联网拉 GitHub 仓库 tree，把该包目录下运行需要的全部文件一次抓全（页面/接入类必需）。
         let mut done_by_tree = false;
+        let mut tree_note: Option<String> = None;
         let tree_allowed = raw_base == RAW_BASE;
         if tree_allowed {
-            if let Some(tree) = fetch_repo_tree(&client).await {
-                let prefix = format!("packages/{dir}/");
-                let mut wanted: Vec<String> = Vec::new();
-                let mut planned_bytes: usize = total_bytes;
-                for (path, size) in &tree {
-                    let Some(rel) = path.strip_prefix(&prefix) else {
-                        continue;
-                    };
-                    if rel.is_empty() || !tree_keep(rel) {
-                        continue;
-                    }
-                    let Some(norm) = normalize_rel(rel) else {
-                        continue;
-                    };
-                    wanted.push(norm);
-                    planned_bytes = planned_bytes.saturating_add(*size as usize);
-                }
-                if !wanted.is_empty()
-                    && wanted.len() <= MAX_TREE_FILES
-                    && planned_bytes <= MAX_TREE_BYTES
-                {
-                    let results: Vec<(String, Result<Option<Vec<u8>>, String>)> =
-                        stream::iter(wanted.into_iter().map(|rel| {
-                            let client = client.clone();
-                            let url = format!("{raw_base}/{dir}/{rel}");
-                            async move {
-                                let res = fetch_bytes(&client, &url).await;
-                                (rel, res)
-                            }
-                        }))
-                        .buffer_unordered(8)
-                        .collect()
-                        .await;
-                    for (rel, res) in results {
-                        match res {
-                            Ok(Some(bytes)) => {
-                                total_bytes += bytes.len();
-                                if total_bytes > MAX_TREE_BYTES {
-                                    return Err("插件文件过多或过大，已中止安装".into());
+            match fetch_repo_tree(&client).await {
+                Ok(tree) => match plan_tree_files(&tree.entries, &dir, total_bytes) {
+                    Ok(wanted) => {
+                        let results: Vec<(String, Result<Option<Vec<u8>>, String>)> =
+                            stream::iter(wanted.into_iter().map(|rel| {
+                                let client = client.clone();
+                                let url = format!("{raw_base}/{dir}/{rel}");
+                                async move {
+                                    let res = fetch_bytes(&client, &url).await;
+                                    (rel, res)
                                 }
-                                files.insert(rel, bytes);
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                if rel == entry {
-                                    return Err(format!("下载入口 {rel} 失败：{e}"));
+                            }))
+                            .buffer_unordered(8)
+                            .collect()
+                            .await;
+                        for (rel, res) in results {
+                            match res {
+                                Ok(Some(bytes)) => {
+                                    total_bytes += bytes.len();
+                                    if total_bytes > MAX_TREE_BYTES {
+                                        return Err("插件文件过多或过大，已中止安装".into());
+                                    }
+                                    files.insert(rel, bytes);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    tree_note = Some(format!("tree 下载 {rel}：{e}"));
                                 }
                             }
                         }
+                        done_by_tree = files.contains_key(&entry);
+                        if !done_by_tree {
+                            tree_note = Some(format!(
+                                "tree 未包含入口 {entry} 或入口下载失败（{}）",
+                                tree_note.unwrap_or_else(|| "HTTP 404".to_string())
+                            ));
+                        }
                     }
-                    done_by_tree = files.contains_key(&entry);
+                    Err(e) => {
+                        tree_note = Some(e);
+                    }
+                },
+                Err(e) => {
+                    tree_note = Some(e);
                 }
             }
         }
@@ -1739,13 +1833,19 @@ impl PluginMarket {
                     Ok(Some(b)) => b,
                     Ok(None) => {
                         if rel == entry {
-                            return Err(format!("下载入口 {rel} 失败：HTTP 404"));
+                            return Err(match &tree_note {
+                                Some(note) => format!("下载入口 {rel} 失败：HTTP 404（{note}）"),
+                                None => format!("下载入口 {rel} 失败：HTTP 404"),
+                            });
                         }
                         continue;
                     }
                     Err(e) => {
                         if rel == entry {
-                            return Err(format!("下载入口 {rel} 失败：{e}"));
+                            return Err(match &tree_note {
+                                Some(note) => format!("下载入口 {rel} 失败：{e}（{note}）"),
+                                None => format!("下载入口 {rel} 失败：{e}"),
+                            });
                         }
                         continue;
                     }
@@ -1779,7 +1879,10 @@ impl PluginMarket {
                 files.insert(rel, bytes);
             }
             if !files.contains_key(&entry) {
-                return Err(format!("下载入口 {entry} 失败"));
+                return Err(match tree_note {
+                    Some(note) => format!("下载入口 {entry} 失败（{note}）"),
+                    None => format!("下载入口 {entry} 失败"),
+                });
             }
         }
 
@@ -2513,5 +2616,80 @@ export function onResponse(body, ctx) {
         assert!(!tree_keep("src/app.test.js"));
         assert!(!tree_keep("README.md"));
         assert!(!tree_keep("tsconfig.json"));
+    }
+
+    // ---------- v0.2.550：tree 解析/限流/截断可诊断 + 清单规划边界 ----------
+
+    #[test]
+    fn v550_parse_repo_tree_handles_blobs_error_and_truncated() {
+        // 手算：只保留 blob，跳过 tree/commit；缺 size 记 0；BOM 可解析。
+        let ok = r#"{"sha":"x","truncated":false,"tree":[
+            {"path":"packages/demo/package.json","type":"blob","size":120},
+            {"path":"packages/demo/page","type":"tree"},
+            {"path":"packages/demo/page/index.html","type":"blob","size":50},
+            {"path":"packages/demo/page/no-size.js","type":"blob"},
+            {"path":"packages/demo/sub","type":"commit","size":9}
+        ]}"#;
+        let tree = parse_repo_tree(&format!("\u{feff}{ok}")).expect("valid tree");
+        assert_eq!(
+            tree.entries,
+            vec![
+                ("packages/demo/package.json".to_string(), 120),
+                ("packages/demo/page/index.html".to_string(), 50),
+                ("packages/demo/page/no-size.js".to_string(), 0),
+            ]
+        );
+        // 截断必须判失败（避免只抓到半包还误以为完整）。
+        let err = parse_repo_tree(r#"{"truncated":true,"tree":[]}"#).unwrap_err();
+        assert!(err.contains("truncated=true"), "{err}");
+        // GitHub API 错误对象（限流/不存在）给出 message。
+        let err = parse_repo_tree(
+            r#"{"message":"API rate limit exceeded for 1.2.3.4","documentation_url":"https://docs.github.com"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("API rate limit exceeded"), "{err}");
+        // 缺 tree 数组 / 非 JSON。
+        let err = parse_repo_tree(r#"{"sha":"x"}"#).unwrap_err();
+        assert!(err.contains("缺少 tree 数组"), "{err}");
+        let err = parse_repo_tree("<html>bad gateway</html>").unwrap_err();
+        assert!(err.contains("不是合法 JSON"), "{err}");
+        // truncated 缺省视为 false。
+        let tree = parse_repo_tree(r#"{"tree":[{"path":"a","type":"blob","size":1}]}"#).unwrap();
+        assert_eq!(tree.entries, vec![("a".to_string(), 1)]);
+    }
+
+    #[test]
+    fn v550_plan_tree_files_skips_package_json_dedups_and_enforces_limits() {
+        // 手算：仅匹配 packages/<dir>/；package.json 不重复下载；过滤测试/文档；
+        // 规范化后去重；计划字节含已抓取的 package.json 基线。
+        let entries = vec![
+            ("packages/demo/package.json".to_string(), 100),
+            ("packages/demo/index.js".to_string(), 10),
+            ("packages/demo/./index.js".to_string(), 10), // 规范化后与上一条重复
+            ("packages/demo/README.md".to_string(), 999),
+            ("packages/demo/src/app.test.js".to_string(), 5),
+            ("packages/demo/src/util.js".to_string(), 20),
+            ("packages/other/index.js".to_string(), 30),
+            ("packages/demo2/index.js".to_string(), 30), // 前缀 packages/demo/ 不匹配
+        ];
+        let wanted = plan_tree_files(&entries, "demo", 0).expect("plan should succeed");
+        assert_eq!(wanted, vec!["index.js".to_string(), "src/util.js".to_string()]);
+
+        // 基线字节已超限：即便文件总数很小也要判定超限。
+        let err = plan_tree_files(&entries, "demo", MAX_TREE_BYTES).unwrap_err();
+        assert!(err.contains("超过 tree 上限"), "{err}");
+        // 文件数量超限：wanted.len() == MAX_TREE_FILES + 1。
+        let mut many: Vec<(String, u64)> = (0..=MAX_TREE_FILES)
+            .map(|i| (format!("packages/many/f{i}.js"), 0))
+            .collect();
+        let err = plan_tree_files(&many, "many", 0).unwrap_err();
+        assert!(err.contains("超过 tree 上限"), "{err}");
+        many.truncate(MAX_TREE_FILES);
+        let ok = plan_tree_files(&many, "many", 0).expect("exactly MAX_TREE_FILES is allowed");
+        assert_eq!(ok.len(), MAX_TREE_FILES);
+        // 空清单（全是被过滤文件）明确报错，触发逐层抓取。
+        let only_docs = vec![("packages/demo/README.md".to_string(), 1)];
+        let err = plan_tree_files(&only_docs, "demo", 0).unwrap_err();
+        assert!(err.contains("没有可下载文件"), "{err}");
     }
 }

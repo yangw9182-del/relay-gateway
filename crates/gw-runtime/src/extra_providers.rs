@@ -55,6 +55,12 @@ pub const QODER_BUILTIN_MODELS: &[&str] = &[
     "HungerG",
 ];
 
+/// v0.2.550：剥掉本地 JSON 凭证文件可能带的前导 UTF-8 BOM（Windows 记事本常见）；
+/// 无 BOM 时原样返回（逐位不变）。
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 pub fn resolve_qoder_model_key(model: &str) -> (String, String, bool) {
     let norm: String = model
         .chars()
@@ -808,7 +814,7 @@ pub fn qoder_import_local() -> Result<LocalImportedToken, String> {
             let Ok(raw) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) else {
                 continue;
             };
             if let Some(tok) = find_first_str(&v, &["token", "access_token", "accessToken", "security_oauth_token"]) {
@@ -1145,7 +1151,7 @@ pub fn codearts_import_local() -> Result<LocalImportedToken, String> {
             let Ok(raw) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) else {
                 continue;
             };
             if let (Some(ak), Some(sk)) = (
@@ -1194,7 +1200,7 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     }
     let mut profile = "Default".to_string();
     if let Ok(raw) = std::fs::read_to_string(ud.join("Local State")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+        if let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
             if let Some(p) = v.pointer("/profile/last_used").and_then(Value::as_str) {
                 profile = p.to_string();
             }
@@ -2203,4 +2209,25 @@ mod qoder_err_tests {
         }
     }
 
+    #[test]
+    fn v550_strip_utf8_bom_lets_local_json_parse() {
+        // 手算：带 BOM 的 JSON 直接解析必失败；剥掉 U+FEFF 后字段值保持原样（含 trim 语义处由调用方处理）。
+        let raw = "\u{feff}{\"token\":\" tok_1 \",\"refresh_token\":\"rt_1\"}";
+        assert!(serde_json::from_str::<Value>(raw).is_err());
+        let v: Value = serde_json::from_str(strip_utf8_bom(raw)).unwrap();
+        assert_eq!(
+            find_first_str(&v, &["token", "access_token"]),
+            Some("tok_1".to_string())
+        );
+        assert_eq!(
+            find_first_str(&v, &["refresh_token"]),
+            Some("rt_1".to_string())
+        );
+        // 无 BOM 逐位不变。
+        let plain = "{\"token\":\"tok_1\"}";
+        assert_eq!(strip_utf8_bom(plain), plain);
+        assert_eq!(strip_utf8_bom(""), "");
+        // 只剥一个前导 BOM（双 BOM 仍保留第二个，不吞数据）。
+        assert_eq!(strip_utf8_bom("\u{feff}\u{feff}x"), "\u{feff}x");
+    }
 }

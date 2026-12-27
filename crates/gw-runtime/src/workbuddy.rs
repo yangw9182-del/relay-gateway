@@ -127,7 +127,9 @@ pub fn import_workbuddy_from_paths(paths: &[PathBuf]) -> Result<WorkBuddyDesktop
         let Ok(raw) = std::fs::read_to_string(p) else {
             continue;
         };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        // v0.2.550：Windows 记事本/编辑器可能给 .info / auth.json 写入 UTF-8 BOM，
+        // 先剥掉再解析；无 BOM 时逐位不变，避免带 BOM 的合法凭证被静默跳过。
+        let Ok(v) = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str())) else {
             continue;
         };
         let Some(at) = pick_str(&v, &["accessToken", "access_token", "token"]) else {
@@ -879,5 +881,41 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         assert_eq!(strip_wb_model_prefix("  "), "");
         // 多字节余部只切 ASCII 前缀字节。
         assert_eq!(strip_wb_model_prefix("WB/模型"), "模型");
+    }
+
+    #[test]
+    fn v550_workbuddy_import_strips_utf8_bom() {
+        // 手算：带 BOM 的 JSON 剥掉 U+FEFF 后应与无 BOM 结果逐字段相同。
+        let tag = format!(
+            "gw_wb_v550_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bom_path = dir.join("workbuddy-desktop.info");
+        let raw = r#"{"accessToken":" at_1 ","refreshToken":" rt_1 ","uid":"u1","enterpriseId":"e1","domain":"d1","userName":"Nick"}"#;
+        std::fs::write(&bom_path, format!("\u{feff}{raw}")).unwrap();
+        let got = import_workbuddy_from_paths(std::slice::from_ref(&bom_path)).unwrap();
+        assert_eq!(got.access_token, "at_1");
+        assert_eq!(got.refresh_token.as_deref(), Some("rt_1"));
+        assert_eq!(got.user_id.as_deref(), Some("u1"));
+        assert_eq!(got.enterprise_id.as_deref(), Some("e1"));
+        assert_eq!(got.domain.as_deref(), Some("d1"));
+        assert_eq!(got.label, "Nick");
+
+        // 常规（无 BOM）输入逐位不变。
+        std::fs::write(&bom_path, raw).unwrap();
+        let plain = import_workbuddy_from_paths(std::slice::from_ref(&bom_path)).unwrap();
+        assert_eq!(plain.access_token, "at_1");
+        assert_eq!(plain.refresh_token, Some("rt_1".to_string()));
+        assert_eq!(plain.label, "Nick");
+
+        // 缺失文件 + 空路径仍按原错误返回。
+        assert!(import_workbuddy_from_paths(&[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

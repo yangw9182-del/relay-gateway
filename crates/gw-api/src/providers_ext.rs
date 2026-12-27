@@ -68,6 +68,27 @@ fn clean_inputs(raw: Value) -> Result<Value, Response> {
     }
 }
 
+/// v0.2.550：登录流程 ID 统一去首尾空白；空串或超长（>128 字符）直接 400，
+/// 避免轮询/取消时把 `"  "` 或畸形 ID 透传到 worker 再报含糊错误。
+fn clean_flow(raw: &str) -> Result<String, Response> {
+    let f = raw.trim();
+    if f.is_empty() {
+        Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "providers",
+            "flow 不能为空",
+        ))
+    } else if f.len() > 128 {
+        Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "providers",
+            "flow 过长",
+        ))
+    } else {
+        Ok(f.to_string())
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ToggleBody {
     key: String,
@@ -218,6 +239,10 @@ pub async fn providers_flow(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let flow = match clean_flow(&flow) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     let ph = ctx.provider_host.clone();
     let ph2 = ctx.provider_host.clone();
     match blocking(move || ph.login_poll(&flow)).await {
@@ -247,7 +272,10 @@ pub async fn providers_login_cancel(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let flow = body.flow.clone();
+    let flow = match clean_flow(&body.flow) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     match blocking(move || ph.login_cancel(&flow)).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "providers", e),
@@ -366,5 +394,20 @@ mod tests {
         assert!(clean_inputs(json!("x")).is_err());
         assert!(clean_inputs(json!(42)).is_err());
         assert!(clean_inputs(json!(true)).is_err());
+    }
+
+    #[test]
+    fn clean_flow_trims_and_rejects_blank() {
+        assert_eq!(clean_flow(" pfabc123 ").ok().as_deref(), Some("pfabc123"));
+        assert_eq!(clean_flow("pf1").ok().as_deref(), Some("pf1"));
+        assert_eq!(clean_flow("a\tb").ok().as_deref(), Some("a\tb"));
+        assert!(clean_flow("").is_err());
+        assert!(clean_flow("   ").is_err());
+        assert!(clean_flow("\t\n\u{3000}").is_err());
+        assert!(clean_flow("\u{00a0}\t").is_err());
+        let ok128 = "f".repeat(128);
+        let long129 = "f".repeat(129);
+        assert_eq!(clean_flow(&ok128).ok().as_deref(), Some(ok128.as_str()));
+        assert!(clean_flow(&long129).is_err());
     }
 }

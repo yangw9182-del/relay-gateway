@@ -6,11 +6,15 @@
 use bytes::Bytes;
 use serde_json::Value;
 
+pub mod amount;
 pub mod anthropic;
 pub mod bodyfix;
 pub mod chat;
 pub mod completions;
+pub mod effort_range;
+pub mod endpoint_errors;
 pub mod gemini;
+pub mod model_kind;
 pub mod responses;
 pub mod sse;
 

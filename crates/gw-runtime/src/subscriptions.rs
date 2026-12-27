@@ -238,6 +238,12 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// v0.2.550：剥掉 Windows 记事本/编辑器可能写在 JSON 文件开头的 UTF-8 BOM。
+/// 无 BOM 时原样返回（逐位不变）；仅剥一个前导 BOM。
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubAccount {
     pub id: String,
@@ -470,7 +476,7 @@ impl SubStore {
         let mut any = false;
         if path.is_file() {
             if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(parsed) = serde_json::from_str::<SubStoreFile>(&raw) {
+                if let Ok(parsed) = serde_json::from_str::<SubStoreFile>(strip_utf8_bom(&raw)) {
                     any = compute_any_enabled(&parsed);
                     if any {
                         initial_state = Some(parsed);
@@ -505,7 +511,7 @@ impl SubStore {
         }
         if self.path.is_file() {
             if let Ok(raw) = std::fs::read_to_string(&self.path) {
-                if let Ok(parsed) = serde_json::from_str::<SubStoreFile>(&raw) {
+                if let Ok(parsed) = serde_json::from_str::<SubStoreFile>(strip_utf8_bom(&raw)) {
                     return parsed;
                 }
             }
@@ -969,7 +975,7 @@ impl SubStore {
                     .join("auth.json");
                 let raw = std::fs::read_to_string(&p)
                     .map_err(|_| format!("未找到本机 Codex 凭证 ({})", p.display()))?;
-                let v: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 auth.json 失败: {e}"))?;
+                let v: Value = serde_json::from_str(strip_utf8_bom(&raw)).map_err(|e| format!("解析 auth.json 失败: {e}"))?;
                 let at = v
                     .pointer("/tokens/access_token")
                     .or_else(|| v.get("OPENAI_API_KEY"))
@@ -1030,7 +1036,7 @@ impl SubStore {
                     let Ok(raw) = std::fs::read_to_string(&p) else {
                         continue;
                     };
-                    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+                    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) else {
                         continue;
                     };
                     for (host_key, item) in map {
@@ -1083,7 +1089,7 @@ impl SubStore {
                 let p = home.join(".gemini").join("oauth_creds.json");
                 let raw = std::fs::read_to_string(&p)
                     .map_err(|_| format!("未找到本机 Gemini CLI 凭证 ({})", p.display()))?;
-                let v: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 oauth_creds.json 失败: {e}"))?;
+                let v: Value = serde_json::from_str(strip_utf8_bom(&raw)).map_err(|e| format!("解析 oauth_creds.json 失败: {e}"))?;
                 let at = v
                     .get("access_token")
                     .and_then(Value::as_str)
@@ -1126,7 +1132,7 @@ impl SubStore {
                 let p = home.join(".claude").join(".credentials.json");
                 let raw = std::fs::read_to_string(&p)
                     .map_err(|_| format!("未找到本机 Claude Code 凭证 ({})", p.display()))?;
-                let v: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 .credentials.json 失败: {e}"))?;
+                let v: Value = serde_json::from_str(strip_utf8_bom(&raw)).map_err(|e| format!("解析 .credentials.json 失败: {e}"))?;
                 let oauth = v.get("claudeAiOauth").unwrap_or(&v);
                 let at = oauth
                     .get("accessToken")
@@ -1621,7 +1627,7 @@ impl SubStore {
                         enabled: true,
                         access_token: at,
                         refresh_token: rt,
-                        expires_at: v.get("expires_in").and_then(Value::as_u64).map(|s| now_epoch_secs() + s),
+                        expires_at: oauth_expires_at(&v, now_epoch_secs()),
                         user_id: None,
                         account_id: aid,
                         enterprise_id: None,
@@ -1668,7 +1674,7 @@ impl SubStore {
                     .ok_or_else(|| format!("Google 未返回 access_token: {v}"))?
                     .to_string();
                 let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-                let exp = v.get("expires_in").and_then(Value::as_u64).map(|s| now_epoch_secs() + s);
+                let exp = oauth_expires_at(&v, now_epoch_secs());
                 let email = fetch_google_email(&client, &at).await.unwrap_or_else(|| "Google OAuth".into());
                 let project = fetch_codeassist_project(&client, &at).await;
                 self.upsert_account(
@@ -2040,10 +2046,7 @@ impl SubStore {
                         enabled: true,
                         access_token: at.to_string(),
                         refresh_token: rt,
-                        expires_at: tok
-                            .get("expires_in")
-                            .and_then(Value::as_u64)
-                            .map(|s| now_epoch_secs() + s),
+                        expires_at: oauth_expires_at(&tok, now_epoch_secs()),
                         user_id: None,
                         account_id: aid,
                         enterprise_id: None,
@@ -2525,6 +2528,15 @@ pub(crate) fn apply_refresh_failure(acct: &mut SubAccount, err: &str) {
 /// 被判过期反复刷新。正常时间戳下返回值与 `now + expires_in` 逐位相同。
 pub(crate) fn expires_at_after(now: u64, expires_in: u64) -> u64 {
     now.saturating_add(expires_in)
+}
+
+/// v0.2.550：OAuth/Device 回调响应体的 `expires_in` 统一经 `expires_at_after` 饱和加法，
+/// 避免极端 `expires_in`（如 u64::MAX）在 `now + s` 处溢出 panic / 回绕到过去；
+/// 常规值下与旧写法逐位相同；字段缺失/非 u64 仍返回 None。
+fn oauth_expires_at(v: &Value, now: u64) -> Option<u64> {
+    v.get("expires_in")
+        .and_then(Value::as_u64)
+        .map(|s| expires_at_after(now, s))
 }
 
 /// Codex OAuth refresh_token 换新 access_token。
@@ -4325,5 +4337,57 @@ mod tests {
         // 边界：恰好加到 u64::MAX 不丢 1。
         assert_eq!(expires_at_after(u64::MAX - 3600, 3600), u64::MAX);
         assert_eq!(expires_at_after(u64::MAX - 3600 - 1, 3600), u64::MAX - 1);
+    }
+
+    #[test]
+    fn v550_strip_utf8_bom_keeps_plain_json_bytewise() {
+        // 手算：剥掉多个前导 BOM 之一（旧 SubStore::open_lazy / 本地导入直接 from_str 会报错）。
+        let raw = "\u{feff}{\"providers\":{\"codex\":{\"enabled\":true,\"accounts\":[{\"id\":\"c\",\"label\":\"l\",\"access_token\":\"tok1234567\"}]}}}";
+        assert!(serde_json::from_str::<SubStoreFile>(raw).is_err());
+        let parsed: SubStoreFile = serde_json::from_str(strip_utf8_bom(raw)).unwrap();
+        let cx = parsed.providers.get("codex").unwrap();
+        assert!(cx.enabled);
+        assert_eq!(cx.accounts.len(), 1);
+        assert_eq!(cx.accounts[0].access_token, "tok1234567");
+        // 常规输入逐位不变；空串不变；只剥一个 BOM。
+        let plain = "{\"providers\":{}}";
+        assert_eq!(strip_utf8_bom(plain), plain);
+        assert_eq!(strip_utf8_bom(""), "");
+        assert_eq!(strip_utf8_bom("\u{feff}\u{feff}x"), "\u{feff}x");
+    }
+
+    #[test]
+    fn v550_oauth_expires_at_saturates_and_keeps_normal_values() {
+        // 手算：正常 expires_in 与 now + s 逐位相同。
+        let now = 1_795_615_137u64;
+        assert_eq!(
+            oauth_expires_at(&json!({"expires_in": 3600}), now),
+            Some(1_795_615_137 + 3600)
+        );
+        assert_eq!(
+            oauth_expires_at(&json!({"expires_in": 0}), now),
+            Some(now)
+        );
+        // 极端值饱和到 u64::MAX（旧写法 u64::MAX + 3600 会回绕 / debug panic）。
+        assert_eq!(
+            oauth_expires_at(&json!({"expires_in": u64::MAX}), now),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            oauth_expires_at(&json!({"expires_in": 120}), u64::MAX),
+            Some(u64::MAX)
+        );
+        // 字段缺失 / 非 u64 / 负数仍返回 None（与原 as_u64 语义一致）。
+        assert_eq!(oauth_expires_at(&json!({}), now), None);
+        assert_eq!(oauth_expires_at(&json!({"expires_in": -1}), now), None);
+        assert_eq!(oauth_expires_at(&json!({"expires_in": "3600"}), now), None);
+        assert_eq!(oauth_expires_at(&json!({"expires_in": null}), now), None);
+        // 与 v542 统一口径：结果完全由 expires_at_after 决定。
+        for (n, s) in [(now, 3600), (0, 0), (u64::MAX, 3600), (u64::MAX - 10, 120)] {
+            assert_eq!(
+                oauth_expires_at(&json!({"expires_in": s}), n),
+                Some(expires_at_after(n, s))
+            );
+        }
     }
 }
