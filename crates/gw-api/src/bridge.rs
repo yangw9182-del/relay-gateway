@@ -101,19 +101,21 @@ pub fn cli_path() -> PathBuf {
 }
 
 pub fn messages_to_prompt(messages: &[Value]) -> String {
-    let turns: Vec<&Value> = messages
-        .iter()
-        .filter(|m| {
-            matches!(
-                m.get("role").and_then(Value::as_str),
-                Some("user") | Some("assistant") | Some("system")
-            )
-        })
-        .collect();
+    // v0.2.555：角色名先去首尾空白并统一 ASCII 小写（`User` / ` ASSISTANT ` 等写法
+    // 不再被丢弃）；正常小写角色逐字节输出不变。
+    fn norm_role(m: &Value) -> Option<String> {
+        let r = m
+            .get("role")
+            .and_then(Value::as_str)?
+            .trim()
+            .to_ascii_lowercase();
+        matches!(r.as_str(), "user" | "assistant" | "system").then_some(r)
+    }
+    let turns: Vec<&Value> = messages.iter().filter(|m| norm_role(m).is_some()).collect();
     let tail_start = turns.len().saturating_sub(4);
     let mut parts = Vec::new();
     for m in &turns[tail_start..] {
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let role = norm_role(m).unwrap_or_else(|| "user".to_string());
         let txt = match m.get("content") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(arr)) => arr
@@ -389,5 +391,38 @@ mod tests {
             resolve_codearts_model("glm-5.2"),
             Some("huaweicloud-maas/GLM-5.2")
         );
+    }
+
+    // ---- v0.2.555：messages_to_prompt 角色大小写/空白归一 ----
+    #[test]
+    fn v555_messages_to_prompt_normalizes_role_case_and_whitespace() {
+        // 手算：输入 4 条消息，角色分别归一为 user / assistant / system，tool 仍被过滤。
+        // 全部进入最近 4 条，按 [role] content 用换行连接后拼在固定前缀之后。
+        let msgs = vec![
+            json!({"role": " USER ", "content": "hi"}),
+            json!({"role": "Assistant", "content": [{"text": "ok"}]}),
+            json!({"role": "SYSTEM", "content": "sys"}),
+            json!({"role": "TOOL", "content": "ignored"}),
+        ];
+        let prompt = messages_to_prompt(&msgs);
+        let want = "请直接回答用户的问题, 不用自我介绍, 不用询问用户想做什么, 直接给出完整答案。\n[user] hi\n[assistant] ok\n[system] sys";
+        assert_eq!(prompt, want);
+        assert!(!prompt.contains("ignored"), "{prompt}");
+
+        // 仅大小写不同的 5 条合法轮次仍只保留最近 4 条：首条 `USER one` 被裁掉。
+        let many = vec![
+            json!({"role": "USER", "content": "one"}),
+            json!({"role": "User", "content": "two"}),
+            json!({"role": "user", "content": "three"}),
+            json!({"role": "ASSISTANT", "content": "four"}),
+            json!({"role": "System", "content": "five"}),
+        ];
+        let p2 = messages_to_prompt(&many);
+        assert!(!p2.contains("one"), "{p2}");
+        assert!(p2.ends_with("[user] two\n[user] three\n[assistant] four\n[system] five"), "{p2}");
+
+        // 只有空白/非法角色时仍回落到默认问候。
+        let none = vec![json!({"role": " TOOL ", "content": "x"})];
+        assert!(messages_to_prompt(&none).ends_with("\n你好"));
     }
 }

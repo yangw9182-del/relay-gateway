@@ -274,6 +274,8 @@ impl KeyStore {
     }
 
     pub fn toggle(&self, id: &str, enabled: bool) -> anyhow::Result<bool> {
+        // v0.2.555：id 去首尾空白（正常 id 逐字节不变），与 vault 的条目名口径一致。
+        let id = id.trim();
         let hit = {
             let mut g = self.keys.lock();
             if let Some(rec) = g.iter_mut().find(|k| k.id == id) {
@@ -290,6 +292,8 @@ impl KeyStore {
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
+        // v0.2.555：同上，容忍调用方带首尾空白。
+        let id = id.trim();
         let before;
         let after;
         {
@@ -588,5 +592,30 @@ mod tests {
         assert!(KeyStore::model_allowed(&mixed, "gpt-4o"));
         assert!(!KeyStore::model_allowed(&mixed, "claude-3"));
         assert!(KeyStore::model_allowed(&[], "anything"));
+    }
+
+    // ---- v0.2.555：toggle/delete 的 id 首尾空白归一 ----
+    #[test]
+    fn v555_toggle_and_delete_trim_id_whitespace() {
+        let dir = std::env::temp_dir().join(format!("rg_keys_v555_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::open(&dir);
+        let (rec, tok) = store.create("trim".into(), vec![], vec![], 0, None).unwrap();
+
+        // 带首尾空白禁用命中同一条记录；verify_only 只看启用态且不扣配额。
+        assert!(store.toggle(&format!("  {} \t", rec.id), false).unwrap());
+        assert!(matches!(store.verify_only(&tok), SubKeyAuth::Invalid));
+        // 带空白重新启用后恢复 Scoped；同样不扣配额。
+        assert!(store.toggle(&format!("\n{} ", rec.id), true).unwrap());
+        assert!(matches!(store.verify_only(&tok), SubKeyAuth::Scoped { .. }));
+        // 只有空白或未知 id 不命中任何记录。
+        assert!(!store.toggle("   ", false).unwrap());
+        // 带空白删除命中，删完只剩空库；再次带空白删除返回 false。
+        assert!(store.delete(&format!(" {}  ", rec.id)).unwrap());
+        assert!(store.list_redacted().is_empty());
+        assert!(!store.delete(&format!(" {}  ", rec.id)).unwrap());
+        assert!(matches!(store.verify_only(&tok), SubKeyAuth::Invalid));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

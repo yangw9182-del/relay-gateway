@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.555：图表第五十九轮低风险打磨（复核 v0.2.554 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.554 未回退：pct_clamp（-0.0 归 +0.0）、bar_bucket_step、fin_or_zero、traffic_fail_pct、fmt_pct1、detail_cols、detail_time_gap 均在原位；
+//! - fmt_pct1（约 L1079-1086）：舍入后恰为 0 的结果归 +0.0，修复 -0.0 / 极小负值（如 -1e-9）经 format 输出「-0.0」的问题；常规 0–100 读数逐字不变；
+//! - health 请求总计兜底抽成纯函数 req_total_or_sum（约 L1101-1110）：total 非有限 / 非正时回落 fin_or_zero(ok) + fin_or_zero(fail) 再经 fin_or_zero，
+//!   避免 total = +Inf 或 ok + fail 溢出污染 req_total（头部胶囊 / 条形摘要「请求」读出 9223372036854775807 等）；req_ok / req_fail 同步经 fin_or_zero 兜底；
+//! - 新增纯逻辑单测 2 项覆盖 fmt_pct1 负零输出与 req_total_or_sum 非有限 / 溢出回落，不引入 egui 运行期依赖。
 //! v0.2.554：图表第五十八轮低风险打磨（复核 v0.2.553 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.553 未回退：fin_or_zero（-0.0 归 +0.0）、traffic_fail_pct、fmt_pct1、detail_cols、detail_time_gap 均在原位；
 //! - health pct_clamp 闭包提升为模块内纯函数 pct_clamp（约 L1086-1094）并补 -0.0 / 负值夹紧结果归 +0.0；常规 0–100 有限值逐位不变；
@@ -1075,7 +1081,13 @@ fn traffic_fail_pct(error_pct: f64, sum_total: f64, total: f64, rate: f64) -> f6
 /// v0.2.552：百分比读数 1 位小数格式化（夹紧 0–100，非有限回落 0.0）—— 明细浮层成功 / 失败占比共用同一舍入口径，
 /// 保证两行读数相加为 100.0%（常规值逐字不变，bt == 0 得 "0.0"）。
 fn fmt_pct1(v: f64) -> String {
-    let c = if v.is_finite() { (v.clamp(0.0, 100.0) * 10.0).round() / 10.0 } else { 0.0 };
+    // v0.2.555：舍入后恰为 0 的结果归 +0.0 —— clamp 对 -0.0 返回自身，旧式 format 会输出「-0.0」。
+    let c = if v.is_finite() {
+        let r = (v.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+        if r == 0.0 { 0.0 } else { r }
+    } else {
+        0.0
+    };
     format!("{c:.1}")
 }
 
@@ -1100,6 +1112,18 @@ fn pct_clamp(v: f64) -> f64 {
 /// len = 0 时返回 1（div_ceil 对 0 得 0，被 max(1) 抬回 1）；≤ n 桶时恒为 1（逐桶一一对应），60 桶 / 48 柱 → 2。
 fn bar_bucket_step(len: usize, n: usize) -> usize {
     len.div_ceil(n.max(1)).max(1)
+}
+
+/// v0.2.555：health 请求总计兜底（纯逻辑，便于单测）—— total 经 fin_or_zero 后 > 0 取 total；
+/// 否则回落 fin_or_zero(fin_or_zero(ok) + fin_or_zero(fail))（单边非有限归 0，两边相加溢出为 +Inf 时归 0）。
+/// 常规有限值（含 total 缺失时 ok + fail 的有限求和）逐位不变。
+fn req_total_or_sum(total: f64, ok: f64, fail: f64) -> f64 {
+    let t = fin_or_zero(total);
+    if t > 0.0 {
+        t
+    } else {
+        fin_or_zero(fin_or_zero(ok) + fin_or_zero(fail))
+    }
 }
 
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
@@ -2129,12 +2153,10 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     };
     // 请求成功率优先；没有请求数据时回退到站点存活率
     let req = stats.get("req").cloned().unwrap_or(Value::Null);
-    let req_ok = jf(&req, "ok");
-    let req_fail = jf(&req, "fail");
-    let req_total = {
-        let t = jf(&req, "total");
-        if t > 0.0 { t } else { req_ok + req_fail }
-    };
+    // v0.2.555：ok / fail 经 fin_or_zero 兜底、总计改走 req_total_or_sum（total = +Inf / ok + fail 溢出不再流入 req_total）。
+    let req_ok = fin_or_zero(jf(&req, "ok"));
+    let req_fail = fin_or_zero(jf(&req, "fail"));
+    let req_total = req_total_or_sum(jf(&req, "total"), req_ok, req_fail);
     // v0.2.500：/api/stats.req 新增 success_pct / fail_pct / total；缺失时由 ok / fail 本地计算。
     // v0.2.548：与 traffic rate / fail_pct（v0.2.547）同口径补非有限兜底 —— f64::clamp 会原样传播 NaN，req_ok / req_fail /
     // req_total 异常（NaN / Inf）时旧式会把 NaN 写进 req_rate / req_fail_pct，进而使 score 比较全部走 Rose、头部胶囊读出「成功 NaN%」；
@@ -3143,5 +3165,40 @@ mod tests {
         // n = 0 按 1 计：len = 5 → ceil(5 / 1) = 5；len = 0 → max(1) 抬回 1。
         assert_eq!(bar_bucket_step(5, 0), 5);
         assert_eq!(bar_bucket_step(0, 0), 1);
+    }
+
+    #[test]
+    fn fmt_pct1_never_outputs_negative_zero() {
+        // v0.2.555：-0.0 经 clamp 仍为 -0.0，旧式 format 输出「-0.0」；舍入后归 +0.0。
+        assert_eq!(fmt_pct1(-0.0), "0.0");
+        // 极小负值舍入 / 夹紧到 0 同样不带负号。
+        assert_eq!(fmt_pct1(-1e-9), "0.0");
+        assert_eq!(fmt_pct1(-0.01), "0.0");
+        assert_eq!(fmt_pct1(f64::NEG_INFINITY), "0.0");
+        // 常规读数逐字不变。
+        assert_eq!(fmt_pct1(0.04), "0.0");
+        assert_eq!(fmt_pct1(0.06), "0.1");
+        assert_eq!(fmt_pct1(42.25), "42.3");
+    }
+
+    #[test]
+    fn req_total_or_sum_falls_back_on_non_finite_and_overflow() {
+        // 常规：total 有限且 > 0 直接采用（即便与 ok + fail 不一致）。
+        assert_eq!(req_total_or_sum(10.0, 3.0, 2.0), 10.0);
+        assert_eq!(req_total_or_sum(0.5, 0.0, 0.0), 0.5);
+        // total 缺失 / 0 / 负数 / 非有限：回落 ok + fail。
+        assert_eq!(req_total_or_sum(0.0, 3.0, 2.0), 5.0);
+        assert_eq!(req_total_or_sum(-1.0, 3.0, 2.0), 5.0);
+        assert_eq!(req_total_or_sum(f64::INFINITY, 3.0, 2.0), 5.0);
+        assert_eq!(req_total_or_sum(f64::NAN, 2.0, 3.0), 5.0);
+        assert_eq!(req_total_or_sum(f64::NEG_INFINITY, 4.0, 1.0), 5.0);
+        // ok / fail 单边非有限先归 0：[MAX, 3] → MAX；[NaN, 4] → 4。
+        assert_eq!(req_total_or_sum(0.0, f64::MAX, 3.0), f64::MAX);
+        assert_eq!(req_total_or_sum(0.0, f64::NAN, 4.0), 4.0);
+        assert_eq!(req_total_or_sum(0.0, 4.0, f64::INFINITY), 4.0);
+        // ok + fail 溢出为 +Inf：回落 0.0（旧式会流入 fmt_int(req_total.round() as i64) 读出 i64::MAX）。
+        assert_eq!(req_total_or_sum(0.0, f64::MAX, f64::MAX), 0.0);
+        // 两输入皆 -0.0：结果归 +0.0（to_bits 可区分符号位）。
+        assert_eq!(req_total_or_sum(0.0, -0.0, -0.0).to_bits(), 0.0f64.to_bits());
     }
 }

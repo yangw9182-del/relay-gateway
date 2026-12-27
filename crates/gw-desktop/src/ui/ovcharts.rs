@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.555：图表第五十九轮低风险打磨（复核 v0.2.554 无回归；不新增 Id::new / request_repaint 字面量，无新增常驻重绘）——
+//! - 复核 v0.2.554 未回退：Row::with_share / pct_of / peak_fallback_idx / pct_clamp / bar_bucket_step 均在原位；
+//! - line_chart_impl 峰值桶回退定位抽成纯函数 peak_idx_single（约 L2774-2792）：并列最大改回「取最早」（旧式 max_by 在并列时返回最后一个，
+//!   与注释及 peak_fallback_idx 口径不一致）；容差校验、全零 / 空序列返回 None 与 n 截断语义不变，常规非并列序列逐位一致；
+//! - 新增纯逻辑单测 2 项覆盖 peak_idx_single 并列 / 容差 / NaN·Inf / n 截断与 smooth_line 采样数 / 纵向钳制 / 端点保留，不引入 egui 运行期依赖。
 //! v0.2.554：图表第五十八轮低风险打磨（复核 v0.2.553 无回归；不新增 Id::new / request_repaint 字面量，无新增常驻重绘）——
 //! - 复核 v0.2.553 未回退：pct_of / fmt_pct_auto 负零归 +0.0、area_mid_y、SeriesSummary::parse 峰值桶溢出按 0、p95_tag_geom 均在原位；
 //! - pct_of（约 L388-404）：part × 1000 中间量溢出为 Inf（如 part = total = 1e306）时旧式回落 0.0；改为先尝试 part / total 再 × 1000 兜底，
@@ -2657,14 +2662,8 @@ fn line_chart_impl(
         if s.peak > 0.0 {
             // v0.2.508：优先用 summary 的峰值桶下标（peak_idx，时间戳精确匹配；越界自动忽略），
             // 缺失时回退按序列最大值且并列取最早，并与 summary.peak 容差校验（与 line_chart2_impl 同口径）。
-            let pi_opt = s.peak_idx.filter(|&i| i < n).or_else(|| {
-                (0..n).max_by(|&a, &b| {
-                    let ta = clean(pts[a]);
-                    let tb = clean(pts[b]);
-                    ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .filter(|&pi| clean(pts[pi]) > 0.0 && (clean(pts[pi]) - s.peak).abs() <= s.peak * 0.02 + 1.0)
-            });
+            // v0.2.555：回退扫描抽成纯函数 peak_idx_single（并列最大取最早，与注释 / peak_fallback_idx 同口径）。
+            let pi_opt = s.peak_idx.filter(|&i| i < n).or_else(|| peak_idx_single(pts, n, s.peak));
             if let Some(pi) = pi_opt {
                 {
                     let px = x_of(pi);
@@ -2786,6 +2785,22 @@ fn peak_fallback_idx(ok: &[f64], fail: &[f64], n: usize, peak: f64) -> Option<us
         }
     }
     best.filter(|(_, t)| (*t - peak).abs() <= peak * 0.02 + 1.0).map(|(i, _)| i)
+}
+
+/// v0.2.555：单线折线图峰值桶回退定位（纯逻辑，便于单测）—— 按 clean 后数值最大且并列取最早（差值 ≤ 1e-9 视为并列）；
+/// 与旧式 max_by 不同（并列时返回最后一个），与注释及 peak_fallback_idx 口径一致；最大桶须 > 0 且通过容差校验
+/// |v − peak| ≤ peak × 2% + 1，否则返回 None；n 会被夹到 pts.len() 内。
+fn peak_idx_single(pts: &[f64], n: usize, peak: f64) -> Option<usize> {
+    let n = n.min(pts.len());
+    let mut best: Option<(usize, f64)> = None;
+    for i in 0..n {
+        let v = clean(pts[i]);
+        match best {
+            Some((_, bv)) if v <= bv + 1e-9 => {}
+            _ => best = Some((i, v)),
+        }
+    }
+    best.filter(|(_, v)| *v > 0.0 && (*v - peak).abs() <= peak * 0.02 + 1.0).map(|(i, _)| i)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3551,5 +3566,51 @@ mod tests {
         assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(-5.0).share, Some(0.0));
         assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(42.5).share, Some(42.5));
         assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).share, None);
+    }
+
+    #[test]
+    fn peak_idx_single_prefers_earliest_tie_and_checks_tolerance() {
+        // v0.2.555：并列最大取最早（旧式 max_by 返回下标 1）。
+        assert_eq!(peak_idx_single(&[5.0, 5.0], 2, 5.0), Some(0));
+        // 差值 ≤ 1e-9 视为并列，保留较早者。
+        assert_eq!(peak_idx_single(&[5.0, 5.0 + 5e-10], 2, 5.0), Some(0));
+        // 更大者在后：正常选中后者。
+        assert_eq!(peak_idx_single(&[3.0, 5.0, 4.0], 3, 5.0), Some(1));
+        // NaN / +Inf 经 clean 归 0，不抢峰：[NaN, 2.0] → 下标 1；[Inf, 2.0] → 下标 1。
+        assert_eq!(peak_idx_single(&[f64::NAN, 2.0], 2, 2.0), Some(1));
+        assert_eq!(peak_idx_single(&[f64::INFINITY, 2.0], 2, 2.0), Some(1));
+        // 全零 / 全负：最大桶不 > 0 → None。
+        assert_eq!(peak_idx_single(&[0.0, 0.0], 2, 0.5), None);
+        assert_eq!(peak_idx_single(&[-0.5, -0.5], 2, 0.0), None);
+        // 容差校验：|5 − 10| = 5 > 10 × 0.02 + 1 = 1.2 → None；|4 − 5| = 1 ≤ 1.1 → Some。
+        assert_eq!(peak_idx_single(&[5.0], 1, 10.0), None);
+        assert_eq!(peak_idx_single(&[4.0], 1, 5.0), Some(0));
+        // n 被夹到 pts.len()：[1.0, 9.0] 传 n = 1 只扫前 1 桶 → 下标 0；传 n = 5 按全长扫 → 9.0 为峰下标 1；空序列 → None。
+        assert_eq!(peak_idx_single(&[1.0, 9.0], 1, 1.0), Some(0));
+        assert_eq!(peak_idx_single(&[1.0, 9.0], 5, 9.0), Some(1));
+        assert_eq!(peak_idx_single(&[], 0, 5.0), None);
+    }
+
+    #[test]
+    fn smooth_line_samples_clamps_and_preserves_endpoints() {
+        // 少于 3 点：原样返回（不采样、不改 y）。
+        let two = [Pos2::new(0.0, 10.0), Pos2::new(5.0, 20.0)];
+        assert_eq!(smooth_line(&two, 0.0, 30.0), two.to_vec());
+        let one = [Pos2::new(1.0, 2.0)];
+        assert_eq!(smooth_line(&one, 0.0, 30.0), one.to_vec());
+        // 3 点：2 段 × 8 细分 + 末尾端点 = 17 点。
+        let pts = [Pos2::new(0.0, -10.0), Pos2::new(10.0, 50.0), Pos2::new(20.0, 20.0)];
+        let out = smooth_line(&pts, 0.0, 40.0);
+        assert_eq!(out.len(), 17);
+        // 每段起点（t = 0）等于该段控制点 p1，并夹在 [ymin, ymax]：首点 y = clamp(-10) = 0，中点 y = clamp(50) = 40。
+        assert!((out[0].x - 0.0).abs() < 1e-4);
+        assert_eq!(out[0].y, 0.0);
+        assert!((out[8].x - 10.0).abs() < 1e-4);
+        assert_eq!(out[8].y, 40.0);
+        // 除最后追加的原始端点外，所有采样点纵向钳制在 [ymin, ymax] 内。
+        assert!(out[..16].iter().all(|q| q.y >= 0.0 && q.y <= 40.0));
+        // 末尾直接追加 pts[n - 1]（未钳制）：(20, 20) 原样保留。
+        let last = out[16];
+        assert_eq!((last.x, last.y), (pts[2].x, pts[2].y));
     }
 }

@@ -227,7 +227,10 @@ async fn connect_target_via(
                                 let mut buf = [0u8; 512];
                                 if let Ok(n) = s.read(&mut buf).await {
                                     let head = String::from_utf8_lossy(&buf[..n]);
-                                    if head.lines().next().is_some_and(|l| l.contains(" 200 ")) {
+                                    // v0.2.555：只认状态行 `HTTP/x.y 200 ...`，且状态行
+                                    // 恰好是 200（不接受 `2000` / 首行无状态码、只在头里出现 ` 200 `）。
+                                    // 正常 `HTTP/1.1 200 Connection Established` 结果不变。
+                                    if connect_reply_is_200(&head) {
                                         return Ok(s);
                                     }
                                 }
@@ -385,6 +388,18 @@ fn split_connect_target(target: &str) -> (String, u16) {
         }
     }
     (raw.to_string(), 443)
+}
+
+/// v0.2.555：上游 CONNECT 响应的首行是否为成功的 200。
+///
+/// 只认状态行（第一行）第二段恰好等于 `200`：`HTTP/1.1 2000 ...`、`X 200 ...`、
+/// 首行无 `200` 但头部某行含 ` 200 ` 均判失败；拆分逻辑与 `connect_target_via` 共用。
+fn connect_reply_is_200(head: &str) -> bool {
+    head.lines().next().is_some_and(|l| {
+        let mut parts = l.split_whitespace();
+        let proto = parts.next();
+        proto.is_some_and(|p| p.starts_with("HTTP/")) && parts.next() == Some("200")
+    })
 }
 
 async fn handle_http(mut client: TcpStream, upstream: Option<&str>, allow_direct: bool) -> Result<(), String> {
@@ -1056,5 +1071,31 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    // ---- v0.2.555：上游 CONNECT 回包状态行只认 HTTP/x.y 后紧跟 200 ----
+    #[test]
+    fn v555_connect_reply_is_200_requires_http_status_line_with_exact_200() {
+        // 手算：取首行按空白切两段，第一段须以 "HTTP/" 开头，第二段须恰为 "200"。
+        assert!(connect_reply_is_200("HTTP/1.1 200 Connection Established\r\n\r\n"));
+        assert!(connect_reply_is_200("HTTP/1.0 200 OK"));
+        assert!(connect_reply_is_200("  HTTP/1.1   200  "));
+        assert!(connect_reply_is_200("HTTP/2 200\r\nX: 404"));
+        // 旧写法只做 contains(" 200 ")：首行无状态码但头部某行恰有 ` 200 ` 会误判成功。
+        assert!(!connect_reply_is_200("garbage\r\nX-Note: got 200 here\r\n"));
+        assert!(!connect_reply_is_200("X 200 OK\r\n"));
+        // 状态码必须恰为 200：2000 / 0200 / 201 都不算。
+        assert!(!connect_reply_is_200("HTTP/1.1 2000 Weird"));
+        assert!(!connect_reply_is_200("HTTP/1.1 0200 Leading"));
+        assert!(!connect_reply_is_200("HTTP/1.1 201 Created"));
+        assert!(!connect_reply_is_200("HTTP/1.1 403 Forbidden"));
+        // 非 HTTP 协议前缀 / 缺状态码 / 空串 / 仅协议。
+        assert!(!connect_reply_is_200("ICY 200 OK"));
+        assert!(!connect_reply_is_200("HTTP/1.1"));
+        assert!(!connect_reply_is_200("HTTP/1.1 200"));
+        assert!(!connect_reply_is_200(""));
+        assert!(!connect_reply_is_200("\r\nHTTP/1.1 200 OK"));
+        // 末尾不带换行时同样看第一行。
+        assert!(connect_reply_is_200("HTTP/1.1 200"));
     }
 }

@@ -413,9 +413,14 @@ impl Snapshot {
     }
 
     pub fn group(&self, gid: &str) -> Option<&Arc<GroupView>> {
+        // v0.2.555：gid 容忍首尾空白与前导 `/`（正常 id 逐字节不变），与 path_index 口径一致。
+        let g = gid.trim();
+        let bare = g.trim_start_matches('/');
+        let slash = format!("/{bare}");
         self.path_index
-            .get(gid)
-            .or_else(|| self.path_index.get(&format!("/{gid}")))
+            .get(g)
+            .or_else(|| self.path_index.get(bare))
+            .or_else(|| self.path_index.get(&slash))
             .and_then(|i| self.groups.get(*i))
     }
 
@@ -426,7 +431,15 @@ impl Snapshot {
     /// 入口前缀 → 组。长前缀优先，避免 `/v1` 抢先匹配 `/v1beta`。
     /// 组 id → 组下标（探测/后台任务按 id 回查用）。
     pub fn index_of(&self, gid: &str) -> Option<usize> {
-        self.path_index.get(gid).copied()
+        // v0.2.555：与 `group` 同一归一：先去首尾空白，再试原样 / 补一个前导 `/`。
+        let g = gid.trim();
+        let bare = g.trim_start_matches('/');
+        let slash = format!("/{bare}");
+        self.path_index
+            .get(g)
+            .or_else(|| self.path_index.get(bare))
+            .or_else(|| self.path_index.get(&slash))
+            .copied()
     }
 
     pub fn resolve_path(&self, path: &str) -> Option<&Arc<GroupView>> {
@@ -1337,5 +1350,64 @@ mod tests {
         assert_eq!(hits, vec!["aby".to_string(), "axc".to_string()]);
         // 仅取前 1 条同样稳定命中字典序更小的 "aby"。
         assert_eq!(snap.suggest("abc", 1), vec!["aby".to_string()]);
+    }
+
+    // ---- v0.2.555：group / index_of 容忍首尾空白与 `/` 前缀 ----
+    #[test]
+    fn v555_group_and_index_of_trim_and_accept_slash_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_registry_v555_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("gateway_config.json");
+        std::fs::write(
+            &source,
+            br#"{
+                "groups": {
+                    "g1": {"name": "G1", "enabled": true},
+                    "/lead": {"name": "Lead", "enabled": true}
+                }
+            }"#,
+        )
+        .unwrap();
+        let snap = Snapshot::load(&source).expect("load temp config");
+
+        // g1：path_index 有 "g1"；带空白、前导斜杠（裸 id 回查）都命中同一组。
+        let i_g1 = snap.index_of("g1").expect("g1 indexed");
+        assert!(snap.group("g1").is_some());
+        assert!(snap.group("  g1  ").is_some());
+        assert!(snap.group("/g1").is_some());
+        assert!(snap.group(" //g1 ").is_some());
+        assert_eq!(snap.index_of("g1"), snap.index_of(" g1 "));
+        assert_eq!(snap.index_of("g1"), snap.index_of("/g1"));
+        assert_eq!(snap.index_of("/g1"), snap.index_of("  /g1\t"));
+        assert_eq!(snap.group("g1").unwrap().id, "g1");
+        assert_eq!(i_g1, snap.index_of("  g1 ").unwrap());
+
+        // 键本身就是 "/lead"：原样、带空白、去斜杠裸名都能命中。
+        let i_lead = snap.index_of("/lead").expect("/lead indexed");
+        assert!(snap.group("lead").is_some());
+        assert!(snap.group("  lead ").is_some());
+        assert!(snap.group("/lead").is_some());
+        assert!(snap.group("  /lead  ").is_some());
+        assert_eq!(snap.index_of("lead"), Some(i_lead));
+        assert_eq!(snap.index_of("  /lead  "), Some(i_lead));
+        assert_eq!(snap.group("lead").unwrap().id, "/lead");
+
+        // 空串 / 纯空白 / 纯斜杠 / 未知 id 不命中任何组。
+        assert!(snap.group("").is_none());
+        assert!(snap.group("   ").is_none());
+        assert!(snap.group("nope").is_none());
+        assert!(snap.group(" / ").is_none());
+        assert!(snap.index_of("  ").is_none());
+        assert!(snap.index_of(" / ").is_none());
+        assert!(snap.index_of("nope").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

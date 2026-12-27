@@ -29,6 +29,7 @@
 //! - v0.2.552：Provider 插件卡片 / 供应商卡片模型芯片模型名超长按 30 字符截断并补全文悬停，芯片保持单行不再竖排折行；模型芯片、设置行与分页条的写死投影色改由主题 `col.shadow_ink` 推导（沿用既有 Id，不新增 Id / 不新增常驻重绘，短名与既有 tooltip 文案不变）。
 //! - v0.2.553：登录反代页 Provider 插件卡片与订阅 / 供应商卡片的模型芯片行改为按当前行实测剩余宽度流式换行（含极窄卡单行截断兜底与 +N 溢出胶囊同行换行），芯片不再贴卡片 / 窗口右缘溢出、不出现单字竖排；Provider 账号信息芯片 / 登录方式徽章 / 下拉控件落影改用主题 `col.shadow_ink`（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.554：复核流式换行与芯片自适应（flow_rows / chip_text_fit）未发现真实缺陷，仅补「单字仍宽于整行时退为省略号芯片」的极窄卡兜底；其余输入框 / 开关轨道 / 表格芯片 / 下拉弹层 / 主题预览 / 插件卡片等写死 slate 投影统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.555：复核 flow_rows / chip_text_fit 及两处芯片循环（take(10) / take(8) + +N 溢出胶囊）边界未发现真实缺陷，不修改；剩余写死投影色（卡片 / KPI / 空态卡 / 插件卡片落影）统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2997,19 +2998,19 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     let r = resp.response.rect;
     let hov = ui.rect_contains_pointer(r) || resp.response.is_pointer_button_down_on();
     let hv: f32 = ui.ctx().animate_bool_with_time(resp.response.id.with("cdhov"), hov, 0.14);
-    let tone = if dark { Color32::from_rgb(0, 0, 0) } else { Color32::from_rgb(15, 23, 42) };
+    // v0.2.555：卡片双层落影统一改由主题 `col.shadow_ink` 推导（深色近黑 / 浅色 slate，同色同透明度量级）。
     let amb_a: u8 = ((if dark { 28.0_f32 } else { 10.0_f32 }) + (if dark { 10.0_f32 } else { 6.0_f32 }) * hv).round() as u8;
     let sh_amb = egui::Shadow {
         offset: [0, if dark { 3 } else { 2 }],
         blur: if dark { 16 } else { 12 },
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), amb_a),
+        color: col.shadow_ink(amb_a),
     };
     let sh_con = egui::Shadow {
         offset: [0, 1],
         blur: if dark { 4 } else { 3 },
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), if dark { 26 } else { 11 }),
+        color: col.shadow_ink(if dark { 26 } else { 11 }),
     };
     let mut bg: Vec<egui::Shape> = Vec::new();
     if hv > 0.01 {
@@ -3120,7 +3121,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
     let r = resp.response.rect;
     let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false) || resp.response.is_pointer_button_down_on();
     let hv: f32 = ui.ctx().animate_bool_with_time(egui::Id::new(("rg_kpihov", label, r.min.x.round() as i32)), hov, 0.12);
-    let tone = if dark { Color32::from_rgb(0, 0, 0) } else { Color32::from_rgb(15, 23, 42) };
+    // v0.2.555：KPI 双层落影改由主题 `col.shadow_ink` 推导（替代写死黑 / slate）。
     let (amb_a, amb_blur, con_a, con_blur): (u8, u8, u8, u8) = if dark {
         ((28.0_f32 + 10.0 * hv).round() as u8, (14.0_f32 + 4.0 * hv).round() as u8, 24, 3)
     } else {
@@ -3132,7 +3133,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
             offset: [0, if dark { 3 } else { 2 }],
             blur: amb_blur,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), amb_a),
+            color: col.shadow_ink(amb_a),
         }
         .as_shape(r, cr)),
     );
@@ -3141,7 +3142,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
             offset: [0, 1],
             blur: con_blur,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), con_a),
+            color: col.shadow_ink(con_a),
         }
         .as_shape(r, cr)),
     );
@@ -4381,14 +4382,14 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
         });
     let r = _eh.response.rect;
     let cr = pt::R_CARD;
-    let tone = if dark { Color32::from_rgb(0, 0, 0) } else { Color32::from_rgb(15, 23, 42) };
+    // v0.2.555：空态卡双层落影改由主题 `col.shadow_ink` 推导（替代写死黑 / slate）。
     let mut back: Vec<egui::Shape> = Vec::new();
     back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, if dark { 3 } else { 2 }],
             blur: if dark { 16 } else { 12 },
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), if dark { 28 } else { 10 }),
+            color: col.shadow_ink(if dark { 28 } else { 10 }),
         }
         .as_shape(r, cr)),
     );
@@ -4397,7 +4398,7 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
             offset: [0, 1],
             blur: if dark { 4 } else { 3 },
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), if dark { 24 } else { 11 }),
+            color: col.shadow_ink(if dark { 24 } else { 11 }),
         }
         .as_shape(r, cr)),
     );
@@ -9208,18 +9209,14 @@ impl NativeApp {
                             offset: [0, if editing_prev { 4 } else { 2 }],
                             blur: if editing_prev { 14 } else { 10 },
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(
-                                15,
-                                23,
-                                42,
-                                if col.dark {
-                                    if editing_prev { 78 } else { 54 }
-                                } else if editing_prev {
-                                    26
-                                } else {
-                                    16
-                                },
-                            ),
+                            // v0.2.555：插件卡片落影改由主题 `col.shadow_ink` 推导，深浅主题同口径。
+                            color: col.shadow_ink(if col.dark {
+                                if editing_prev { 78 } else { 54 }
+                            } else if editing_prev {
+                                26
+                            } else {
+                                16
+                            }),
                         })
                         .show(ui, |ui| {
                     card_fx_slot = Some(ui.painter().add(egui::Shape::Noop));

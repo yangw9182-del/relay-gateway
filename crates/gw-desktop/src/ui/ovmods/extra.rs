@@ -23,6 +23,7 @@
 //! v0.2.551：低风险视觉细节 —— 模式轨道与滑块、图例卡 / 链接 / 统计胶囊的阴影改为 `col.shadow_ink` 语义色（深色近黑、浅色 slate，替代原先深色偏蓝的固定 slate 投影），与 v0.2.550 统一卡片阴影口径；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变。
 //! v0.2.553：低风险细节打磨 —— 签到状态脚注徽章悬停顶高光改按主题深浅（dark）取值，深色主题下与其余徽章受光一致；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变。
 //! v0.2.554：复核本文件全部积木的加载态判据、窄卡截断、悬停提示与投影色（均已走 `col.shadow_ink`），未发现新的溢出或误报缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
+//! v0.2.555：细节打磨 —— 最近调用统计胶囊窄卡被截断时左端「+N」改按「总枚数 − 实际已绘制枚数」计算（旧版按后续各项各自宽度判定，被截断项较宽而其后较窄胶囊仍放得下时会少计）；热门调度在无 routes 回退站点活号排序、站点名为空时图例兜底「（未知站点）」，与其余明细「（未知模型）」同口径（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -812,7 +813,9 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
                 .then_with(|| jstr(a, "name").cmp(jstr(b, "name")))
         });
         for g in gs.iter().take(6) {
-            let name = jstr(g, "name").to_string();
+            // v0.2.555：站点名为空时兜底「（未知站点）」，与模型热度 / 热门调度 / 免费模型 / 成本明细的「（未知模型）」同口径，不再渲染空白图例。
+            let raw_name = jstr(g, "name");
+            let name = if raw_name.is_empty() { "（未知站点）".to_string() } else { raw_name.to_string() };
             let alive = jf(g, "alive");
             let accts = jf(g, "accounts");
             let tier = jstr(g, "tier");
@@ -926,15 +929,19 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     let _ = sla_att;
     let f = pt::bold_font(10.8);
+    // v0.2.555：+N 读数改按「实际已绘制枚数」反推（总枚数 − 已画枚数）。旧版按后续各项各自宽度逐一判定，
+    // 若被截断的那枚较宽、而其后的较窄胶囊单看宽度仍放得下时 +N 会少计；循环一旦 break 后续都不会绘制。
+    let mut drawn_chips = 0usize;
     for (label, tone) in items.iter() {
         let tw = pt::tw(p, label, &f);
         // v0.2.499：统计胶囊玻璃化 —— 中性表面保留（不整体染色），叠加语义柔光 / 渐隐顶部高光 / 轻投影 /
         // 语义混色细描边，圆点升级三层发光信标（外晕 / 细环 / 芯点 + 白高光）。
         let pr = Rect::from_min_size(Pos2::new(bx - tw - 29.0, r.min.y + 3.0), Vec2::new(tw + 29.0, 22.0));
         if pr.min.x < r.min.x + 8.0 {
-            dropped = items.iter().filter(|(l, _)| (bx - pt::tw(p, l, &f) - 29.0) < r.min.x + 8.0).count();
+            dropped = items.len().saturating_sub(drawn_chips);
             break;
         }
+        drawn_chips += 1;
         bx -= tw + 33.0;
         let tcol = if dark { tone.c500() } else { tone.c600() };
         pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
