@@ -28,6 +28,7 @@
 //! - v0.2.551：低风险视觉细节 —— 侧栏选中/悬停底、次级按钮与筛选芯片的悬停/按下底色改由主题 `Colors` 推导（`col.hover()` 及向 ink 轻压），替换写死 zinc 灰，19 套深浅主题下不再出现灰块违和（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变）。
 //! - v0.2.552：Provider 插件卡片 / 供应商卡片模型芯片模型名超长按 30 字符截断并补全文悬停，芯片保持单行不再竖排折行；模型芯片、设置行与分页条的写死投影色改由主题 `col.shadow_ink` 推导（沿用既有 Id，不新增 Id / 不新增常驻重绘，短名与既有 tooltip 文案不变）。
 //! - v0.2.553：登录反代页 Provider 插件卡片与订阅 / 供应商卡片的模型芯片行改为按当前行实测剩余宽度流式换行（含极窄卡单行截断兜底与 +N 溢出胶囊同行换行），芯片不再贴卡片 / 窗口右缘溢出、不出现单字竖排；Provider 账号信息芯片 / 登录方式徽章 / 下拉控件落影改用主题 `col.shadow_ink`（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.554：复核流式换行与芯片自适应（flow_rows / chip_text_fit）未发现真实缺陷，仅补「单字仍宽于整行时退为省略号芯片」的极窄卡兜底；其余输入框 / 开关轨道 / 表格芯片 / 下拉弹层 / 主题预览 / 插件卡片等写死 slate 投影统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2717,7 +2718,7 @@ impl eframe::App for NativeApp {
                         0,
                         [0, 3],
                         10,
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 30),
+                        col.shadow_ink(30),
                     );
                 }
                 egui::ScrollArea::vertical()
@@ -3856,7 +3857,7 @@ fn seg_track(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui)) {
         offset: [0, 1],
         blur: 3,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 10 }),
+        color: col.shadow_ink(if dark { 34 } else { 10 }),
     };
     p.set(slot, egui::Shape::Rect(sh.as_shape(r, 14)));
     // v0.2.550：分段轨顶部内暗线压深一档、底部受光略提亮，并补极淡品牌余光让凹槽更有层次。
@@ -3911,7 +3912,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let fill = if tprs > 0.004 { pt::mix(fill, col.ink, (if col.dark { 0.12 } else { 0.07 }) * tprs) } else { fill };
     // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
     // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
-    pt::shadow(p, track, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 46 } else { 16 }));
+    pt::shadow(p, track, 10, [0, 1], 3, col.shadow_ink(if col.dark { 46 } else { 16 }));
     if t > 0.04 {
         pt::shadow(p, track, 10, [0, 2], 8, pt::a(col.accent, 0.26 * t));
     }
@@ -4071,7 +4072,7 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
         offset: [0, 1],
         blur: 3,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 34 } else { 10 }),
+        color: col.shadow_ink(if dark { 34 } else { 10 }),
     };
     back.push(egui::Shape::Rect(sh.as_shape(r, 8)));
     if hv > 0.01 {
@@ -4436,7 +4437,7 @@ fn loading_pill(ui: &mut Ui, col: &Colors) {
     let p = ui.painter();
     // v0.2.442：加载胶囊重做 —— 淡染底 + 顶部高光 + 光晕呼吸点。
     pt::glow(p, rect, 14, col.accent, if dark { 0.20 } else { 0.12 }, 10);
-    pt::shadow(p, rect, 14, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+    pt::shadow(p, rect, 14, [0, 1], 4, col.shadow_ink(if dark { 40 } else { 12 }));
     p.rect_filled(rect, CornerRadius::same(14), pt::mix(col.surface, col.accent, if dark { 0.11 } else { 0.06 }));
     p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.32 } else { 0.22 })), StrokeKind::Inside);
     pt::top_hl(p, rect, 14, dark, 0.9);
@@ -4483,7 +4484,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     if focused {
         pt::glow(&p, rect, 10, col.accent, if dark { 0.30 } else { 0.18 }, 12);
     }
-    pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 46 } else { 14 }));
+    pt::shadow(&p, rect, 10, [0, 1], 4, col.shadow_ink(if dark { 46 } else { 14 }));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     // v0.2.517：修复 pt::mix 丢 alpha —— 旧版 `pt::mix(rest_bd, pt::a(accent, 0.42), hh)` 输出不透明色，
     // 浅色主题悬停时描边由 0.90 半透明直接跳成实色、深色主题也丢掉 0.42 混比；改为先在不透明 border 上混 accent 再赋 alpha，随 hh 连续过渡。
@@ -4613,7 +4614,7 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     if focused {
         pt::glow(&p, rect, 9, col.accent, if dark { 0.28 } else { 0.16 }, 11);
     }
-    pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+    pt::shadow(&p, rect, 9, [0, 1], 3, col.shadow_ink(if dark { 40 } else { 12 }));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     // v0.2.517：同搜索框修复 pt::mix 丢 alpha —— 悬停描边先在不透明 border 上混 accent 再按 hh 赋 alpha，浅色不再从半透明瞬跳实色。
     let bd_a = if dark { 0.86 } else { 0.90 };
@@ -4683,7 +4684,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
             offset: [0, 1],
             blur: 3,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }),
+            color: col.shadow_ink(if dark { 40 } else { 12 }),
         })
         .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
@@ -4884,13 +4885,13 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
             offset: [0, 10],
             blur: 30,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 88 } else { 30 }),
+            color: col.shadow_ink(if dark { 88 } else { 30 }),
         })
         .shadow(egui::Shadow {
             offset: [0, 3],
             blur: 10,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 90 } else { 34 }),
+            color: col.shadow_ink(if dark { 90 } else { 34 }),
         });
     let mut picked: Option<usize> = None;
     egui::Popup::menu(&resp)
@@ -5205,6 +5206,11 @@ fn chip_text_fit(ui: &Ui, ms: &str, avail: f32) -> (String, bool, f32) {
             n -= 1;
         }
     }
+    // v0.2.554：单字仍宽于整行（极窄卡下宽字形）时退为单枚省略号芯片，避免越出右缘。
+    if cw > avail {
+        mshow = "…".to_string();
+        cw = pt::tw(ui.painter(), &mshow, &font) + 16.0;
+    }
     let elided = mshow != ms;
     (mshow, elided, cw)
 }
@@ -5365,7 +5371,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(g_path, 28)).size(10.8).monospace().color(pt::a(col.muted, 0.96)))
@@ -5384,7 +5390,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(g_accounts)).size(10.8).color(if g_accounts > 0 { col.ink } else { col.muted }).monospace())
@@ -5424,7 +5430,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(g_models)).size(10.8).color(if g_models > 0 { pt::a(col.ink, 0.92) } else { col.muted }).monospace())
@@ -6703,7 +6709,7 @@ impl NativeApp {
                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.95)))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(9, 3))
-                .shadow(egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 34 } else { 12 }) })
+                .shadow(egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: col.shadow_ink(if col.dark { 34 } else { 12 }) })
                 .show(ui, |ui| {
                     ui.label(RichText::new(gw_txt).size(11.6).monospace().color(gw_col))
                         .on_hover_text(gw_tip);
@@ -6745,7 +6751,7 @@ impl NativeApp {
                             StrokeKind::Inside,
                         );
                     } else {
-                        pt::shadow(ui.painter(), tile, 10, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 40 } else { 12 }));
+                        pt::shadow(ui.painter(), tile, 10, [0, 2], 6, col.shadow_ink(if col.dark { 40 } else { 12 }));
                     }
                     ui.painter().rect_filled(
                         tile,
@@ -6787,7 +6793,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                    color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(cproto_disp).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(cp_tip);
@@ -7058,7 +7064,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 2,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                            color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                         })
                         .show(ui, |ui| {
                             ui.label(RichText::new(trunc(mkey, 52)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
@@ -7082,7 +7088,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(&sp_txt).size(10.8).strong().color(col.info()).monospace()).on_hover_text(&sp_tip);
@@ -7107,7 +7113,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 2,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                            color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                         })
                         .show(ui, |ui| {
                             ui.label(RichText::new(&al_txt).size(10.8).strong().color(al_tone).monospace()).on_hover_text(&al_tip);
@@ -7377,7 +7383,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(c_model, 36)).size(11.4).strong().color(col.ink).monospace()).on_hover_text(c_model);
@@ -7426,7 +7432,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} / {}", group_num(c_in), group_num(c_out))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
@@ -7494,7 +7500,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(inc_txt.clone()).size(10.8).strong().color(inc_col).monospace())
@@ -7841,7 +7847,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(h_model, 30)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(h_model);
@@ -7889,7 +7895,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
@@ -7907,7 +7913,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{:.4}", cost)).size(10.8).strong().color(if cost > 0.0 { col.info() } else { pt::a(col.muted, 0.85) }).monospace())
@@ -7938,7 +7944,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                    color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(note, 24)).size(10.8).color(pt::a(col.bad(), 0.95))).on_hover_text(note);
@@ -8129,7 +8135,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(s_acc)).size(10.8).strong().color(pt::a(col.ink, 0.92)).monospace())
@@ -8148,7 +8154,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(inc_txt).size(10.8).strong().color(inc_col).monospace())
@@ -8165,7 +8171,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{:.2}", bal)).size(10.8).color(pt::a(col.ink, 0.92)).monospace())
@@ -8182,7 +8188,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(tok)).size(10.8).color(if tok > 0 { pt::a(col.ink, 0.92) } else { pt::a(col.muted, 0.85) }).monospace())
@@ -8201,7 +8207,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 16 } else { 5 }),
+                                    color: col.shadow_ink(if col.dark { 16 } else { 5 }),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("从未").size(10.8).color(pt::a(col.muted, 0.88)).monospace())
@@ -8500,7 +8506,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                    color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(&url, 36)).size(10.8).strong().color(col.ink).monospace()).on_hover_text(url);
@@ -8530,7 +8536,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                    color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(format!("{} ms", group_num(lat))).size(10.8).strong().color(lat_col).monospace())
@@ -8699,7 +8705,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                    color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(pid, 34)).size(11.0).color(col.ink).monospace()).on_hover_text(pid);
@@ -8723,7 +8729,7 @@ impl NativeApp {
                                         offset: [0, 1],
                                         blur: 2,
                                         spread: 0,
-                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 20 } else { 6 }),
+                                        color: col.shadow_ink(if col.dark { 20 } else { 6 }),
                                     })
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(format!("${:.3}", p_cache)).size(10.8).color(col.ok()).monospace())
@@ -8783,7 +8789,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 2,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                            color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                         })
                         .show(ui, |ui| {
                             ui.label(RichText::new(format!("监听 {}", bind_disp)).size(11.0).color(if https_loaded { pt::a(col.ink, 0.90) } else { col.muted }).monospace())
@@ -9112,7 +9118,7 @@ impl NativeApp {
                     offset: [0, 1],
                     blur: 3,
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 40 } else { 12 }),
+                    color: col.shadow_ink(if col.dark { 40 } else { 12 }),
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -9316,7 +9322,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 4,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 8 }),
+                                color: col.shadow_ink(if col.dark { 30 } else { 8 }),
                             })
                             .show(ui, |ui| {
                                 ed_fx_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -9540,7 +9546,7 @@ impl NativeApp {
                             offset: [0, if has { 3 } else { 2 }],
                             blur: if has { 12 } else { 10 },
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { if has { 64 } else { 50 } } else { if has { 22 } else { 15 } }),
+                            color: col.shadow_ink(if col.dark { if has { 64 } else { 50 } } else { if has { 22 } else { 15 } }),
                         })
                         .show(ui, |ui| {
                             card_fx_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -9825,14 +9831,14 @@ impl NativeApp {
                             // v0.2.446：三态投影 —— 常态微投影、悬停浮起投影、选中强调色光晕投影。
                             if selected {
                                 pt::shadow(p, rect, 12, [0, 5], 16, pt::a(cc.accent, if dark_t { 0.30 } else { 0.24 }));
-                                pt::shadow(p, rect, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 60 } else { 20 }));
+                                pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(if dark_t { 60 } else { 20 }));
                             } else if hv > 0.004 {
                                 let sy = (1.0 + 2.0 * hv).round() as i8;
                                 let sb = (4.0 + 6.0 * hv).round() as u8;
                                 let sa = ((if dark_t { 40.0 } else { 12.0 }) + (if dark_t { 24.0 } else { 12.0 }) * hv).round() as u8;
-                                pt::shadow(p, rect, 12, [0, sy], sb, Color32::from_rgba_unmultiplied(15, 23, 42, sa));
+                                pt::shadow(p, rect, 12, [0, sy], sb, cc.shadow_ink(sa));
                             } else {
-                                pt::shadow(p, rect, 12, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark_t { 40 } else { 12 }));
+                                pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(if dark_t { 40 } else { 12 }));
                             }
                             let border = if selected {
                                 cc.accent
@@ -9885,7 +9891,7 @@ impl NativeApp {
                             // 左侧迷你界面缩略图：画布底 + 侧栏条 + 强调色主按钮 + 卡片块
                             let prev = Rect::from_min_size(rect.min + Vec2::new(10.0, 9.0), Vec2::new(36.0, 46.0));
                             // v0.2.446：缩略图加微投影、顶部高光与描边，模拟真实窗口的层次。
-                            pt::shadow(p, prev, 8, [0, 2], 6, Color32::from_rgba_unmultiplied(15, 23, 42, if cc.dark { 90 } else { 34 }));
+                            pt::shadow(p, prev, 8, [0, 2], 6, cc.shadow_ink(if cc.dark { 90 } else { 34 }));
                             p.rect_filled(prev, CornerRadius::same(8), cc.canvas);
                             p.rect_stroke(
                                 prev,
@@ -11185,7 +11191,7 @@ impl NativeApp {
                                             offset: [0, 1],
                                             blur: 3,
                                             spread: 0,
-                                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 9 }),
+                                            color: col.shadow_ink(if dark { 30 } else { 9 }),
                                         })
                                         .show(ui, |ui| {
                                             ex_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -11290,7 +11296,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(kmasked).size(11.0).color(pt::a(col.ink, 0.88)).monospace())

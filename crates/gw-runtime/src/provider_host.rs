@@ -726,6 +726,9 @@ impl ProviderHost {
             self.catalog().ok()
         })?;
         let arr = cat.as_array()?;
+        // v0.2.554：模型名两侧误带的空格/制表符/换行先 trim，再按小写比对；
+        // 不含首尾空白的常规名字逐位不变。
+        let model = model.trim();
         let lower = model.to_ascii_lowercase();
         for p in arr {
             let key = p.get("key").and_then(Value::as_str)?;
@@ -1018,5 +1021,57 @@ mod tests {
         assert!(b64_decode("aGVs!G8=").is_err());
         assert!(b64_decode("aGVsbG8").is_err());
         assert!(b64_decode("\u{4f60}\u{597d}").is_err());
+    }
+    #[test]
+    fn v554_resolve_model_trims_surrounding_whitespace() {
+        // 构造最短的目录 + 登录态：save_store/refresh_flag 注入登录态，直接注入 catalog。
+        let dir = std::env::temp_dir().join(format!("rg-pw-v554-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = ProviderHost::open_lazy(&dir);
+        // 无登录时任何输入都返回 None。
+        assert!(host.resolve_model("  gpt-4o  ").is_none());
+        let mut store = host.load_store();
+        store.providers.insert(
+            "pkg|prov".to_string(),
+            StoredProvider {
+                package: "pkg".to_string(),
+                provider_id: "prov".to_string(),
+                enabled: true,
+                label: "L".to_string(),
+                auth: Some(json!({"type": "api", "key": "sk-test"})),
+                options: json!({}),
+                updated_at: 1,
+            },
+        );
+        host.save_store(&store).unwrap();
+        host.refresh_flag(&store);
+        *host.catalog.lock() = Some(json!([{
+            "key": "pkg|prov",
+            "providerID": "acme",
+            "models": ["GLM-5.2"]
+        }]));
+        assert!(host.has_login());
+        // 常规名字：大小写无关、带 prefix、裸名都命中并原样返回模型名。
+        assert_eq!(
+            host.resolve_model("glm-5.2"),
+            Some(("pkg|prov".to_string(), "GLM-5.2".to_string()))
+        );
+        assert_eq!(
+            host.resolve_model("acme/glm-5.2"),
+            Some(("pkg|prov".to_string(), "GLM-5.2".to_string()))
+        );
+        // 首尾带空白同样命中（v0.2.554）。
+        assert_eq!(
+            host.resolve_model("  glm-5.2  "),
+            Some(("pkg|prov".to_string(), "GLM-5.2".to_string()))
+        );
+        assert_eq!(
+            host.resolve_model("\tacme/GLM-5.2\n"),
+            Some(("pkg|prov".to_string(), "GLM-5.2".to_string()))
+        );
+        // 模型名中间的空格不归一、纯空白与未知模型仍返回 None。
+        assert_eq!(host.resolve_model("glm - 5.2"), None);
+        assert_eq!(host.resolve_model("   "), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.554：图表第五十八轮低风险打磨（复核 v0.2.553 无回归；不新增 Id::new / request_repaint 字面量，无新增常驻重绘）——
+//! - 复核 v0.2.553 未回退：pct_of / fmt_pct_auto 负零归 +0.0、area_mid_y、SeriesSummary::parse 峰值桶溢出按 0、p95_tag_geom 均在原位；
+//! - pct_of（约 L388-404）：part × 1000 中间量溢出为 Inf（如 part = total = 1e306）时旧式回落 0.0；改为先尝试 part / total 再 × 1000 兜底，
+//!   常规有限路径（part × 1000 有限）逐位不变；真实比值也溢出时仍回落 0.0；
+//! - 折线图峰值桶回退定位抽成纯函数 peak_fallback_idx（约 L2845-2860），line_chart2_impl 改走该函数，与 SeriesSummary::parse v0.2.553 同口径：
+//!   单桶 o + f 溢出 +Inf 时按 0 参与比较（旧式回退扫描会把溢出桶选为最大再被容差过滤掉，漏掉后续有效峰值桶）；常规有限桶逐位一致；
+//! - Row::with_share 对 -0.0 同样归 +0.0，避免负零占比进入后续格式化；
+//! - 新增纯逻辑单测 3 项覆盖 pct_of 极值溢出兜底、peak_fallback_idx 溢出 / 并列 / 容差、Row::with_share 负零与夹紧，不引入 egui 运行期依赖。
 //! v0.2.553：图表第五十七轮低风险打磨（复核 v0.2.552 无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.552 未回退：donut_norm / donut_share 归一化与溢出兜底（约 L1938-1964）、area_gradient 中段夹紧均在原位、常规路径逐位不变；
 //! - 零值符号归一：pct_of（约 L386-393）与 fmt_pct_auto（约 L599-607）对 -0.0 输入此前会保留负零，格式化输出「-0%」「-0.0」；
@@ -358,8 +366,10 @@ impl Row {
         self
     }
     /// v0.2.505：可选占比列读数（0–100 的百分比；NaN 归零）。
+    /// v0.2.554：-0.0 归 +0.0（与 pct_of / fmt_pct_auto 同口径），常规值逐位不变。
     pub(super) fn with_share(mut self, pct: f64) -> Self {
-        self.share = Some(if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 });
+        let v = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 };
+        self.share = Some(if v == 0.0 { 0.0 } else { v });
         self
     }
     /// v0.2.506：标记该行数值是百分比（0–100），并给出语义色（条形图主读数着色 + 浮层口径）。
@@ -383,9 +393,12 @@ pub(super) fn clean(v: f64) -> f64 {
 
 /// v0.2.549：百分比四舍五入到 0.1%（SeriesSummary 既有口径）；total 非有限 / 非正或 part 非有限、除法溢出时回落 0.0。
 /// v0.2.553：结果恰为 0 时归 +0.0（-0.0 输入不再把负零带进后续格式化）。
+/// v0.2.554：part × 1000 中间量溢出为 ±Inf 时（如 part = 1e306）旧式直接回落 0.0，即便真实比值有限；
+/// 改为先走旧式 part × 1000 / total（结果有限时逐位不变），仅在其非有限时用 (part / total) × 1000 兜底，再非有限仍回落 0.0。
 fn pct_of(part: f64, total: f64) -> f64 {
     if total.is_finite() && total > 0.0 && part.is_finite() {
-        let v: f64 = ((part * 1000.0 / total).round()) / 10.0;
+        let raw: f64 = part * 1000.0 / total;
+        let v: f64 = if raw.is_finite() { raw.round() / 10.0 } else { ((part / total) * 1000.0).round() / 10.0 };
         if !v.is_finite() { 0.0 } else if v == 0.0 { 0.0 } else { v }
     } else {
         0.0
@@ -2758,6 +2771,23 @@ fn line_chart_impl(
     }
 }
 
+/// v0.2.554：折线图峰值桶回退定位（纯逻辑，便于单测）—— 按 clean 后 ok + fail 最大且并列取最早；
+/// 单桶合计溢出为 +Inf 时按 0 参与比较（与 SeriesSummary::parse v0.2.553 峰值回退同口径）；
+/// 没有桶通过容差校验（|t − peak| ≤ peak × 2% + 1）时返回 None。n 会被夹到两组序列的最小长度内。
+fn peak_fallback_idx(ok: &[f64], fail: &[f64], n: usize, peak: f64) -> Option<usize> {
+    let n = n.min(ok.len()).min(fail.len());
+    let mut best: Option<(usize, f64)> = None;
+    for i in 0..n {
+        let raw_t = clean(ok[i]) + clean(fail[i]);
+        let t = if raw_t.is_finite() { raw_t } else { 0.0 };
+        match best {
+            Some((_, bt)) if t <= bt + 1e-9 => {}
+            _ => best = Some((i, t)),
+        }
+    }
+    best.filter(|(_, t)| (*t - peak).abs() <= peak * 0.02 + 1.0).map(|(i, _)| i)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn line_chart2_impl(
     p: &Painter,
@@ -2827,17 +2857,8 @@ fn line_chart2_impl(
         if s.peak > 0.0 {
             // 峰值桶：优先用 summary 按 peak_ts 定位的桶下标（SeriesSummary::peak_idx）；
             // 缺失时按 total 最大且并列取最早（与后端 summary.peak 同口径），并与 summary.peak 容差校验。
-            let pi = s.peak_idx.filter(|&i| i < n).or_else(|| {
-                let mut best: Option<(usize, f64)> = None;
-                for i in 0..n {
-                    let t = clean(ok[i]) + clean(fail[i]);
-                    match best {
-                        Some((_, bt)) if t <= bt + 1e-9 => {}
-                        _ => best = Some((i, t)),
-                    }
-                }
-                best.filter(|(_, t)| (*t - s.peak).abs() <= s.peak * 0.02 + 1.0).map(|(i, _)| i)
-            });
+            // v0.2.554：回退扫描抽成纯函数 peak_fallback_idx（单桶合计溢出按 0，与 SeriesSummary::parse v0.2.553 同口径）。
+            let pi = s.peak_idx.filter(|&i| i < n).or_else(|| peak_fallback_idx(ok, fail, n, s.peak));
             if let Some(pi) = pi {
                 let px = x_of(pi);
                 let pcol = pt::mix(okc, Color32::WHITE, if dark { 0.18 } else { 0.04 });
@@ -3478,5 +3499,57 @@ mod tests {
         let cov = SeriesSummary::parse(&root, &[0, 60], &[4.0, 4.0], &[2.0, 0.0]);
         assert_eq!((cov.ok, cov.fail, cov.total), (8.0, 2.0, 10.0));
         assert_eq!((cov.success_pct, cov.error_pct), (80.0, 20.0));
+    }
+
+    #[test]
+    fn pct_of_survives_part_times_1000_overflow() {
+        // v0.2.554：part = 1e306 → part × 1000 = +Inf，旧式回落 0.0；新式改走 (part / total) × 1000：
+        // part / total = 0.25 → 0.25 × 1000 = 250.0 → round = 250 → / 10 = 25.0。
+        assert_eq!(pct_of(1e306, 4e306), 25.0);
+        // 1e306 / 1e306 = 1.0 → 1000 → 100.0。
+        assert_eq!(pct_of(1e306, 1e306), 100.0);
+        // 常规路径不变：part × 1000 有限时仍走旧式（1.0 / 3.0 → 1000 / 3 = 333.333 → round 333 → 33.3）。
+        assert_eq!(pct_of(1.0, 3.0), 33.3);
+        // 真实比值也溢出（part = 1e308, total = 1e-300 → part / total = +Inf）仍回落 0.0。
+        assert_eq!(pct_of(1e308, 1e-300), 0.0);
+        // total 非有限 / 非正仍回落 0.0，负零输入仍归 +0.0。
+        assert_eq!(pct_of(1e306, f64::INFINITY), 0.0);
+        assert_eq!(pct_of(-0.0, 1e306).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn peak_fallback_idx_overflow_tie_and_tolerance() {
+        // 单桶合计溢出按 0：ok[0] + fail[0] = f64::MAX + f64::MAX = +Inf → 0；第 2 桶合计 5.0 最大 → 下标 1。
+        let ok = [f64::MAX, 5.0, 1.0];
+        let fail = [f64::MAX, 0.0, 0.0];
+        assert_eq!(peak_fallback_idx(&ok, &fail, 3, 5.0), Some(1));
+        // 并列取最早：两桶合计都为 4.0 → 下标 0。
+        assert_eq!(peak_fallback_idx(&[3.0, 3.0], &[1.0, 1.0], 2, 4.0), Some(0));
+        // NaN / 负数桶经 clean 归 0：[NaN, 2.0] + [0.0, 0.0] → 第 2 桶 2.0 最大。
+        assert_eq!(peak_fallback_idx(&[f64::NAN, 2.0], &[0.0, 0.0], 2, 2.0), Some(1));
+        // 容差校验：|5.0 − 10.0| = 5.0 > 10.0 × 0.02 + 1.0 = 1.2 → None。
+        assert_eq!(peak_fallback_idx(&[5.0], &[0.0], 1, 10.0), None);
+        // 容差边界内：|5.0 − 4.0| = 1.0 ≤ 4.0 × 0.02 + 1.0 = 1.08 → Some(0)。
+        assert_eq!(peak_fallback_idx(&[4.0], &[1.0], 1, 4.0), Some(0));
+        // 空序列 / n = 0 → None；n 超过序列长度时按最短序列截断。
+        assert_eq!(peak_fallback_idx(&[], &[], 0, 5.0), None);
+        assert_eq!(peak_fallback_idx(&[1.0, 9.0], &[0.0], 2, 1.0), Some(0));
+        // 全部桶溢出为 0 且 peak ≤ 1：保留旧式行为（0 在容差内 → 下标 0）。
+        assert_eq!(peak_fallback_idx(&[f64::MAX], &[f64::MAX], 1, 0.5), Some(0));
+    }
+
+    #[test]
+    fn row_with_share_normalizes_negative_zero_and_clamps() {
+        // v0.2.554：-0.0 占比归 +0.0（to_bits 可区分符号位），NaN / Inf 归 0.0。
+        let r = Row::new("a", 1.0, "1", Color32::WHITE).with_share(-0.0);
+        assert_eq!(r.share, Some(0.0));
+        assert_eq!(r.share.unwrap().to_bits(), 0.0f64.to_bits());
+        assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(f64::NAN).share, Some(0.0));
+        assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(f64::INFINITY).share, Some(0.0));
+        // 夹紧 0–100，常规值逐位不变。
+        assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(150.0).share, Some(100.0));
+        assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(-5.0).share, Some(0.0));
+        assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).with_share(42.5).share, Some(42.5));
+        assert_eq!(Row::new("a", 1.0, "1", Color32::WHITE).share, None);
     }
 }

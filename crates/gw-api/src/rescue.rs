@@ -276,6 +276,9 @@ pub fn auto_cfg(ctx: &Ctx) -> AutoCfg {
 // ───────────────────────── HTTP 小工具 ─────────────────────────
 
 fn base_host(url: &str) -> String {
+    // v0.2.554：先 trim，再剥 scheme；带 userinfo（`user:pass@host`）时取最后一个 `@`
+    // 之后的部分，避免账号里的冒号被当作端口分隔截断出用户名。无 userinfo 的常规输入
+    // 逐位不变。
     let mut t = url.trim();
     for scheme in ["https://", "http://"] {
         if let Some(head) = t.get(..scheme.len()) {
@@ -286,7 +289,8 @@ fn base_host(url: &str) -> String {
         }
     }
     let t = t.split('/').next().unwrap_or(t);
-    t.split(':').next().unwrap_or(t).to_ascii_lowercase()
+    let t = t.rsplit_once('@').map(|(_, h)| h).unwrap_or(t);
+    t.split(':').next().unwrap_or(t).trim().to_ascii_lowercase()
 }
 
 struct Resp {
@@ -1310,5 +1314,19 @@ mod v0521_tests {
         rows.sort_by(|a, b| rescue_balance_order(a, b));
         let again: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
         assert_eq!(again, names);
+    }
+    // ---------- v0.2.554：base_host 剥 userinfo 并 trim ----------
+
+    #[test]
+    fn v554_base_host_strips_userinfo_and_trims() {
+        // 带 userinfo 的 URL 取 @ 之后的 host，账号里的冒号不再被当成端口。
+        assert_eq!(base_host("https://user:pass@api.example.com:8443/v1"), "api.example.com");
+        assert_eq!(base_host("http://token@Example.COM/v1"), "example.com");
+        assert_eq!(base_host("user:pw@plain.example.com:8080/x"), "plain.example.com");
+        // 首尾空白同样被 trim。
+        assert_eq!(base_host("  https://api.example.com/v1  "), "api.example.com");
+        // 既有输入逐位不变。
+        assert_eq!(base_host("https://Example.COM:8443/x"), "example.com");
+        assert_eq!(base_host("plain.example.com:8080/path"), "plain.example.com");
     }
 }

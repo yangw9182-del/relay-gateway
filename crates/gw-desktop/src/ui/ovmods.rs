@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.554：图表第五十八轮低风险打磨（复核 v0.2.553 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.553 未回退：fin_or_zero（-0.0 归 +0.0）、traffic_fail_pct、fmt_pct1、detail_cols、detail_time_gap 均在原位；
+//! - health pct_clamp 闭包提升为模块内纯函数 pct_clamp（约 L1086-1094）并补 -0.0 / 负值夹紧结果归 +0.0；常规 0–100 有限值逐位不变；
+//! - traffic 柱状视图分桶步长 `buckets.len().div_ceil(n.max(1)).max(1)` 抽成纯函数 bar_bucket_step（约 L1098-1100），行为逐位不变；
+//! - 新增纯逻辑单测 2 项覆盖 pct_clamp 边界与 bar_bucket_step 分档，不引入 egui 运行期依赖。
 //! v0.2.553：图表第五十七轮低风险打磨（复核 v0.2.552 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.552 未回退：fmt_pct1 夹紧 0–100 并做非有限兜底（约 L1072-1075）、detail_time_gap 成功率列气口 −4 / 隐藏档 +4（约 L1079-1081）均在原位；
 //! - fin_or_zero（约 L1052-1054）：-0.0 输入归 +0.0（原先会原样返回负零，经 fmt_compact / 格式化后可能出现「-0」）；
@@ -1080,6 +1085,23 @@ fn detail_time_gap(dc: &DetailCols) -> f32 {
     if dc.pct_w > 0.0 { -4.0 } else { 4.0 }
 }
 
+/// v0.2.554：health 请求成功率 / 失败率百分比夹紧（纯逻辑，便于单测）—— 非有限回落 0.0，否则夹紧 0–100；
+/// 结果恰为 0 时归 +0.0（-0.0 / 负值夹紧后不再带负零进入格式化）；常规 0–100 有限值逐位不变。
+fn pct_clamp(v: f64) -> f64 {
+    if v.is_finite() {
+        let c = v.clamp(0.0, 100.0);
+        if c == 0.0 { 0.0 } else { c }
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.554：traffic 柱状视图分桶采样步长（纯逻辑，便于单测）—— ceil(len / n)，n 至少按 1 计，步长下限 1；
+/// len = 0 时返回 1（div_ceil 对 0 得 0，被 max(1) 抬回 1）；≤ n 桶时恒为 1（逐桶一一对应），60 桶 / 48 柱 → 2。
+fn bar_bucket_step(len: usize, n: usize) -> usize {
+    len.div_ceil(n.max(1)).max(1)
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1341,7 +1363,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // v0.2.516：抽稀改按窗口分档采样 —— 每柱聚合连续 step 个分钟桶（ok / fail 求和），而不是只取其中 1 桶；
             // 60 分钟窗口 2 桶合并后 30 柱完整覆盖 60 桶（请求总量与窗口一致，不再漏算被跳过桶的流量），
             // 同时把 ts 取该段最新桶；step == 1（≤ 48 桶）时与旧版逐桶一一对应，结果完全一致。
-            let step = buckets.len().div_ceil(n.max(1)).max(1);
+            // v0.2.554：步长计算抽成纯函数 bar_bucket_step（行为逐位不变）。
+            let step = bar_bucket_step(buckets.len(), n);
             let mut rows: Vec<ch::Row> = Vec::with_capacity(buckets.len().div_ceil(step));
             let mut seg_end = buckets.len();
             while seg_end > 0 && rows.len() < n {
@@ -2116,7 +2139,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     // v0.2.548：与 traffic rate / fail_pct（v0.2.547）同口径补非有限兜底 —— f64::clamp 会原样传播 NaN，req_ok / req_fail /
     // req_total 异常（NaN / Inf）时旧式会把 NaN 写进 req_rate / req_fail_pct，进而使 score 比较全部走 Rose、头部胶囊读出「成功 NaN%」；
     // 改为有限且夹紧 0–100、非有限回落 0.0；常规 0–100 有限值逐位不变。
-    let pct_clamp = |v: f64| -> f64 { if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 } };
+    // v0.2.554：pct_clamp 提升为模块内纯函数（并补 -0.0 归 +0.0），调用点不变。
     let req_rate = if req.get("success_pct").is_some() {
         pct_clamp(jf(&req, "success_pct"))
     } else if req_total.is_finite() && req_total > 0.0 {
@@ -3081,5 +3104,44 @@ mod tests {
         let tiny = detail_cols(200.0);
         assert_eq!(tiny.pct_w, 0.0);
         assert_eq!(detail_time_gap(&tiny), 4.0);
+    }
+
+    #[test]
+    fn pct_clamp_handles_non_finite_and_negative_zero() {
+        // 常规 0–100 有限值逐位不变。
+        assert_eq!(pct_clamp(0.0), 0.0);
+        assert_eq!(pct_clamp(100.0), 100.0);
+        assert_eq!(pct_clamp(42.5), 42.5);
+        // 超界夹紧 0–100。
+        assert_eq!(pct_clamp(150.0), 100.0);
+        assert_eq!(pct_clamp(100.001), 100.0);
+        assert_eq!(pct_clamp(-5.0), 0.0);
+        // 非有限回落 0.0。
+        assert_eq!(pct_clamp(f64::NAN), 0.0);
+        assert_eq!(pct_clamp(f64::INFINITY), 0.0);
+        assert_eq!(pct_clamp(f64::NEG_INFINITY), 0.0);
+        // v0.2.554：-0.0 与极小负值夹紧后归 +0.0（to_bits 可区分符号位）。
+        assert_eq!(pct_clamp(-0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(pct_clamp(-1e-9).to_bits(), 0.0f64.to_bits());
+        assert_eq!(pct_clamp(-0.0), 0.0);
+    }
+
+    #[test]
+    fn bar_bucket_step_tiers() {
+        // ≤ 48 桶（各窗口 15 / 30 / 48 桶）：步长 1，逐桶一一对应。
+        assert_eq!(bar_bucket_step(0, 48), 1);
+        assert_eq!(bar_bucket_step(1, 48), 1);
+        assert_eq!(bar_bucket_step(15, 48), 1);
+        assert_eq!(bar_bucket_step(30, 48), 1);
+        assert_eq!(bar_bucket_step(48, 48), 1);
+        // 60 分钟窗口：n = 48 → ceil(60 / 48) = ceil(1.25) = 2，均匀抽 30 柱覆盖 60 桶。
+        assert_eq!(bar_bucket_step(60, 48), 2);
+        // 49 桶 → ceil(49 / 48) = 2；96 桶 → 2；97 桶 → ceil(97 / 48) = 3。
+        assert_eq!(bar_bucket_step(49, 48), 2);
+        assert_eq!(bar_bucket_step(96, 48), 2);
+        assert_eq!(bar_bucket_step(97, 48), 3);
+        // n = 0 按 1 计：len = 5 → ceil(5 / 1) = 5；len = 0 → max(1) 抬回 1。
+        assert_eq!(bar_bucket_step(5, 0), 5);
+        assert_eq!(bar_bucket_step(0, 0), 1);
     }
 }

@@ -152,7 +152,8 @@ fn user_content_is_compact(content: &Value) -> bool {
         Value::Array(parts) => {
             for p in parts {
                 let ty = p.get("type").and_then(Value::as_str).unwrap_or("text");
-                if ty != "text" {
+                // v0.2.554：类型名按 ASCII 大小写无关（`TEXT`/`Text` 与 `text` 同义）。
+                if !ty.eq_ignore_ascii_case("text") {
                     continue;
                 }
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
@@ -229,7 +230,8 @@ pub fn compacting(body: &Value) -> bool {
     };
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        if role != "system" {
+        // v0.2.554：角色名按 ASCII 大小写无关（`System`/`SYSTEM` 视作系统消息）。
+        if !role.eq_ignore_ascii_case("system") {
             continue;
         }
         if let Some(c) = m.get("content") {
@@ -243,7 +245,8 @@ pub fn compacting(body: &Value) -> bool {
     }
     for m in msgs.iter().rev() {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        if role != "user" {
+        // v0.2.554：角色名按 ASCII 大小写无关（`User`/`USER` 视作用户消息）。
+        if !role.eq_ignore_ascii_case("user") {
             continue;
         }
         // 找到第一条（从末尾数）user 消息就 break：压缩指令一定在最新一条里，
@@ -739,6 +742,53 @@ mod tests {
             "messages": [
                 {"role": "system", "content": p}
             ]
+        })));
+    }
+    // ---------- v0.2.554：role / part.type ASCII 大小写归一 ----------
+
+    #[test]
+    fn v554_role_and_part_type_match_ascii_case_insensitively() {
+        let p = COMPACT_SYSTEMS[0];
+        let ask = COMPACT_ASKS[1].ask;
+        // system 字段正常命中，原有路径不变。
+        assert!(compacting(&json!({"system": p, "messages": []})));
+        // 大写 System 角色消息参与 system 折叠（此前被跳过）。
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "System", "content": p}
+            ]
+        })));
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "SYSTEM", "content": "普通提示"},
+                {"role": "user", "content": "hi"}
+            ]
+        })));
+        // 大写 USER 是最后一条用户消息：命中 ask。
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "user", "content": "你好"},
+                {"role": "USER", "content": ask}
+            ]
+        })));
+        // 非 user（含大小写变体的 Assistant）仍不命中，回落检查前一条普通 user。
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "user", "content": "你好"},
+                {"role": "Assistant", "content": ask}
+            ]
+        })));
+        // part type 写 TEXT 仍按文本处理。
+        assert!(compacting(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "TEXT", "text": ask}]
+            }]
+        })));
+        // 原小写输入结果逐位不变。
+        assert!(compacting(&json!({
+            "messages": [{"role": "user", "content": ask}]
         })));
     }
 }

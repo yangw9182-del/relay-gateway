@@ -283,7 +283,16 @@ impl EffectiveSchedule {
 /// v0.2.541：解析 `pin` 前缀 `group:` / `gid:`（分组）与 `provider:` / `rev:`（反向通道），
 /// 前缀 ASCII 大小写无关，前缀与值首尾空白忽略；空值/未知前缀返回 `(None, None)`。
 fn parse_pin(raw: &str) -> (Option<String>, Option<String>) {
-    let Some((kind, value)) = raw.trim().split_once(':') else {
+    // v0.2.554：先把全角冒号 U+FF1A 归一为半角 ':'（中文输入法常把 `group：x` 打成全角），
+    // 再按首个 ':' 拆。值里的 Unicode 字母/符号原样保留，ASCII 路径逐位不变。
+    let normalized;
+    let src = if raw.contains('\u{ff1a}') {
+        normalized = raw.replace('\u{ff1a}', ":");
+        normalized.as_str()
+    } else {
+        raw
+    };
+    let Some((kind, value)) = src.trim().split_once(':') else {
         return (None, None);
     };
     let value = value.trim();
@@ -606,6 +615,13 @@ pub fn rescue_antml_text_tool_calls(chat_resp: &mut Value) -> bool {
     let mut tool_calls = Vec::new();
     for (idx, caps) in re_antml_invoke().captures_iter(&text).enumerate() {
         let name = caps[1].trim();
+        // v0.2.554：模型偶尔在函数名两侧套反引号/引号，如 name="`read_file`"；
+        // 去掉一层成对包裹（剥完为空仍走下方跳过），普通名字逐位不变。
+        let name = ["`", "\"", "'"]
+            .iter()
+            .copied()
+            .find_map(|q| name.strip_prefix(q).and_then(|r| r.strip_suffix(q)))
+            .unwrap_or(name);
         // 正则 `[^"']+` 允许纯空白名字（如 `name=" "`）；空函数名会被上游 400 拒绝，
         // 跳过而不是塞进 tool_calls。
         if name.is_empty() {
@@ -871,5 +887,71 @@ mod tests {
         assert_eq!(eff2.pin_group, None);
         assert_eq!(eff2.pin_provider.as_deref(), Some("Provider-X"));
         assert!(eff2.locked());
+    }
+    // ---------- v0.2.554：parse_pin 全角冒号归一 + antml 函数名引号/反引号剥壳 ----------
+
+    #[test]
+    fn v554_parse_pin_normalizes_fullwidth_colon_and_keeps_ascii() {
+        // 全角冒号 U+FF1A 视作 ':'，其余值原样。
+        assert_eq!(
+            parse_pin("group\u{ff1a}G-Quan"),
+            (Some("G-Quan".to_string()), None)
+        );
+        assert_eq!(
+            parse_pin("  REV \u{ff1a} Provider-X  "),
+            (None, Some("Provider-X".to_string()))
+        );
+        // 原本能解析的 ASCII 输入结果逐位不变。
+        assert_eq!(
+            parse_pin("group:G-Mixed"),
+            (Some("G-Mixed".to_string()), None)
+        );
+        // 不含冒号（含全角以外的字符）仍返回空。
+        assert_eq!(parse_pin("group\u{3002}G"), (None, None));
+        assert_eq!(parse_pin("\u{ff1a}"), (None, None));
+    }
+
+    #[test]
+    fn v554_rescue_antml_strips_wrapping_quotes_from_function_name() {
+        let mut resp = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "<invoke name=\"`read_file`\"><parameter name=\"path\">/tmp/a</parameter></invoke>"
+                }
+            }]
+        });
+        assert!(rescue_antml_text_tool_calls(&mut resp));
+        assert_eq!(
+            resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        // 普通名字不受影响。
+        let mut plain = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "<invoke name=\"read_file\"><parameter name=\"path\">/tmp/b</parameter></invoke>"
+                }
+            }]
+        });
+        assert!(rescue_antml_text_tool_calls(&mut plain));
+        assert_eq!(
+            plain["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        // 只剥一层；`""` 或成对反引号剥完为空被跳过。
+        let mut empty = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "<invoke name=\"``\"></invoke>"
+                }
+            }]
+        });
+        assert!(!rescue_antml_text_tool_calls(&mut empty));
     }
 }
