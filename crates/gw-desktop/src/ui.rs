@@ -16,6 +16,7 @@
 //! - v0.2.538：细节打磨 —— 调度解释空模型名点击不再静默（给出校验 toast）；生态账本 HTTPS 面板 / 系统状态面板未加载时不再误报「未启动 / 未开启 / 监听空地址」，改标加载中占位且启动按钮禁用并提示；调用历史工具条未加载时不再显示假「历史记录未开启 / 已存 0 / 上限 0」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.539：细节打磨 —— 设置页「同模型调度」配置尚未返回时不再整块空白，改出加载态卡片占位；「系统与启动」未加载时「重载配置」按钮禁用、开关点击给校验 toast 不误写配置、隐私伪装统计改「—」占位，不再显示假读数或误发设置（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.540：细节打磨 —— 监控流水未加载时「命中」胶囊改「—」占位；调用历史未加载时「结果 / 供应商」胶囊改「—」占位（加载判据前移共用）；签到中心数据未加载时点击「立即签到 / 试运行」给出校验 toast 不误发 POST；可用模型未加载时筛选芯片计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.541：细节打磨 —— 设置页「路由与出口」设置尚未返回（stats 为空）时号池 / 均衡模式 / 代理范围 / 通配回退 / 隐私伪装点击不再误写配置，改给校验 toast；出口池 stats / schemes 子块未就绪时 KPI、分布与样本卡副标题及空态改占位 / 加载中，不再显示假 0 读数与「刷新 0 秒前」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8141,26 +8142,37 @@ impl NativeApp {
             empty_hint(ui, col, true, "暂无数据");
             return;
         }
+        // v0.2.541：区分「出口池主体已返回但 stats / schemes 子块尚未就绪（为空）」与「已加载但为零」——
+        // 旧版 stats 为空时 KPI / 卡片副标题 / 分布空态仍显示假 0 读数与「刷新 0 秒前」；现改「—」/加载中占位，已加载后口径不变。
         let stats = data.get("stats").cloned().unwrap_or(Value::Null);
+        let pool_stats_loaded = !stats.is_null();
+        let schemes = data.get("schemes").cloned().unwrap_or(Value::Null);
+        let pool_sch_loaded = !schemes.is_null();
         ui.columns(5, |cols| {
             // v0.2.530：出口池为零时各项 KPI 色调随零值弱化（总数为 0 不再用 ink、存活 0 不再亮 ok 绿、国内 / 海外为 0 时降 muted），
             // 与账号 / 模型 / 流水页零值 KPI 口径统一；非零口径不变（总数有值时仍为 ink）。
             let pool_total = jint(&stats, "total").max(0);
             let pool_alive = jint(&stats, "alive").max(0);
-            kpi(&mut cols[0], col, "代理总数", &group_num(pool_total), "全部来源", if pool_total > 0 { col.ink } else { col.muted });
+            // v0.2.541：stats 尚未就绪时主数字改「—」、副标题改标加载中，不再显示假「0 / 全部来源 / 存活率 0.0%」。
+            kpi(&mut cols[0], col, "代理总数", &if pool_stats_loaded { group_num(pool_total) } else { "—".to_string() }, if pool_stats_loaded { "全部来源" } else { "加载中…" }, if pool_total > 0 { col.ink } else { col.muted });
             let alive_tint = if pool_total > 0 && pool_alive < pool_total { col.warn() } else if pool_total > 0 { col.ok() } else { col.muted };
             // v0.2.533：出口池总数为 0 时存活副标题不再误称「最近验证通过」，改为「暂无出口数据」（与零值 KPI 弱化口径一致）。
-            let alive_sub = if pool_total > 0 { format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64) } else { "暂无出口数据".to_string() };
-            kpi(&mut cols[1], col, "存活", &group_num(pool_alive), &alive_sub, alive_tint);
+            let alive_sub = if !pool_stats_loaded {
+                "加载中…".to_string()
+            } else if pool_total > 0 {
+                format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64)
+            } else {
+                "暂无出口数据".to_string()
+            };
+            kpi(&mut cols[1], col, "存活", &if pool_stats_loaded { group_num(pool_alive) } else { "—".to_string() }, &alive_sub, alive_tint);
             let pool_cn = jint(&stats, "cn");
             let pool_fg = jint(&stats, "foreign");
-            kpi(&mut cols[2], col, "国内出口", &group_num(pool_cn), "CN", if pool_cn > 0 { col.accent } else { col.muted });
-            kpi(&mut cols[3], col, "海外出口", &group_num(pool_fg), &format!("未知地区 {}", group_num(jint(&stats, "unknown_region"))), if pool_fg > 0 { col.info() } else { col.muted });
-            let schemes = data.get("schemes").cloned().unwrap_or(Value::Null);
+            kpi(&mut cols[2], col, "国内出口", &if pool_stats_loaded { group_num(pool_cn) } else { "—".to_string() }, if pool_stats_loaded { "CN" } else { "加载中…" }, if pool_cn > 0 { col.accent } else { col.muted });
+            kpi(&mut cols[3], col, "海外出口", &if pool_stats_loaded { group_num(pool_fg) } else { "—".to_string() }, &if pool_stats_loaded { format!("未知地区 {}", group_num(jint(&stats, "unknown_region"))) } else { "加载中…".to_string() }, if pool_fg > 0 { col.info() } else { col.muted });
             let sch_http = jint(&schemes, "http");
             let sch_socks = jint(&schemes, "socks");
             let sch_tint = if sch_http + sch_socks > 0 { col.info() } else { col.muted };
-            kpi(&mut cols[4], col, "协议分布", &format!("{} / {}", group_num(sch_http), group_num(sch_socks)), "HTTP / SOCKS", sch_tint);
+            kpi(&mut cols[4], col, "协议分布", &if pool_sch_loaded { format!("{} / {}", group_num(sch_http), group_num(sch_socks)) } else { "—".to_string() }, if pool_sch_loaded { "HTTP / SOCKS" } else { "加载中…" }, sch_tint);
         });
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -8173,7 +8185,12 @@ impl NativeApp {
             ui.spacing_mut().item_spacing.x = 5.0;
             for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
                 if chip(ui, col, scope == id, label) && scope != id {
-                    ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
+                    // v0.2.541：出口池快照尚未就绪（stats 为空，scope 恒为空串）时不误发代理范围切换，改给校验 toast（已就绪后行为不变）。
+                    if pool_stats_loaded {
+                        ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
+                    } else {
+                        self.toast = Some(("代理池数据加载中，暂不可切换代理范围".into(), Instant::now()));
+                    }
                 }
             }
             ui.add_space(12.0);
@@ -8292,9 +8309,10 @@ impl NativeApp {
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             card(&mut cols[0], col, |ui| {
-                card_title(ui, col, "国家 / 地区分布", &format!("刷新 {} · 验证 {}", ago(jint(&stats, "last_refresh")), ago(jint(&stats, "last_verify"))));
+                // v0.2.541：stats 尚未就绪时卡片副标题改标加载中，不再显示假「刷新 0 秒前 · 验证 0 秒前」；分布空态走骨架屏不再误称「暂无国家分布」。
+                card_title(ui, col, "国家 / 地区分布", &if pool_stats_loaded { format!("刷新 {} · 验证 {}", ago(jint(&stats, "last_refresh")), ago(jint(&stats, "last_verify"))) } else { "加载中…".to_string() });
                 if countries_all.is_empty() {
-                    empty_hint(ui, col, false, "暂无国家分布");
+                    empty_hint(ui, col, !pool_stats_loaded, "暂无国家分布");
                 } else if cvis.is_empty() {
                     empty_hint(ui, col, false, "没有匹配该关键字的地区（可点「清空筛选」恢复）");
                 } else {
@@ -8347,14 +8365,18 @@ impl NativeApp {
             card(&mut cols[1], col, |ui| {
                 let svis_len = svis.len();
                 let s_shown = svis_len.min(30);
-                let stitle = if needle.is_empty() && region_cur == 0 && !ok_cur {
+                // v0.2.541：stats 子块尚未就绪（samples 随 stats 一起返回）时样本卡副标题改标加载中，不再显示假「最近 0 条」。
+                let stitle = if !pool_stats_loaded {
+                    "加载中…".to_string()
+                } else if needle.is_empty() && region_cur == 0 && !ok_cur {
                     format!("最近 {} 条", group_num(samples_all.len().min(60) as i64))
                 } else {
                     format!("匹配 {} 条 · 显示前 {}", group_num(svis_len as i64), group_num(s_shown as i64))
                 };
                 card_title(ui, col, "出口样本", &stitle);
                 if samples_all.is_empty() {
-                    empty_hint(ui, col, false, "暂无样本");
+                    // v0.2.541：stats 子块尚未就绪时走骨架屏，不再把未加载误称「暂无样本」。
+                    empty_hint(ui, col, !pool_stats_loaded, "暂无样本");
                 } else if svis.is_empty() {
                     empty_hint(ui, col, false, "没有符合当前筛选条件的出口样本（可点「清空筛选」恢复）");
                 } else {
@@ -9652,6 +9674,9 @@ impl NativeApp {
         let keys = self.cached("keys").unwrap_or(Value::Null);
         let target = self.cached("target").unwrap_or(Value::Null);
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
+        // v0.2.541：设置页路由与出口控件加载判据 —— stats 尚未返回（settings 为空）时旧版各芯片恒 false / 开关恒关，
+        // 点击会误发切换或「开启通配回退 / 隐私伪装」设置；改为 toast 提示并跳过提交（与同页「系统与启动」v0.2.539 口径一致，加载后行为不变）。
+        let settings_loaded = !settings.is_null();
         if !self.target_dirty {
             let t = jint(&target, "pool_cn_target");
             if t > 0 {
@@ -10310,7 +10335,12 @@ impl NativeApp {
                         seg_track(ui, col, |ui| {
                             for (id, label) in [("all", "全部"), ("fast", "快速"), ("slow", "慢速")] {
                                 if chip(ui, col, pool == id, label) && pool != id {
-                                    ops.push(("/api/settings/pool".into(), Some(json!({"pool": id})), format!("号池已切换为 {label}")));
+                                    // v0.2.541：设置尚未加载时不误发号池切换。
+                                    if settings_loaded {
+                                        ops.push(("/api/settings/pool".into(), Some(json!({"pool": id})), format!("号池已切换为 {label}")));
+                                    } else {
+                                        self.toast = Some(("设置加载中，暂不可切换号池".into(), Instant::now()));
+                                    }
                                 }
                             }
                         });
@@ -10326,7 +10356,12 @@ impl NativeApp {
                         seg_track(ui, col, |ui| {
                             for (id, label) in [("model", "按模型"), ("global", "全局")] {
                                 if chip(ui, col, mode == id, label) && mode != id {
-                                    ops.push(("/api/settings/balance".into(), Some(json!({"mode": id})), format!("均衡模式已切换为 {label}")));
+                                    // v0.2.541：设置尚未加载时不误发均衡模式切换。
+                                    if settings_loaded {
+                                        ops.push(("/api/settings/balance".into(), Some(json!({"mode": id})), format!("均衡模式已切换为 {label}")));
+                                    } else {
+                                        self.toast = Some(("设置加载中，暂不可切换均衡模式".into(), Instant::now()));
+                                    }
                                 }
                             }
                         });
@@ -10342,7 +10377,12 @@ impl NativeApp {
                         seg_track(ui, col, |ui| {
                             for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
                                 if chip(ui, col, scope == id, label) && scope != id {
-                                    ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
+                                    // v0.2.541：设置尚未加载时不误发代理范围切换。
+                                    if settings_loaded {
+                                        ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
+                                    } else {
+                                        self.toast = Some(("设置加载中，暂不可切换代理范围".into(), Instant::now()));
+                                    }
                                 }
                             }
                         });
@@ -10350,11 +10390,21 @@ impl NativeApp {
                 );
                 let mut wildcard = jbool(&settings, "wildcard_fallback");
                 if toggle_tip(ui, col, &mut wildcard, "通配模型回退", "通配模型回退：找不到精确匹配的模型时，允许按通配规则回退到可用渠道") {
-                    ops.push(("/api/settings/wildcard".into(), Some(json!({"on": wildcard})), if wildcard { "已开启通配回退".into() } else { "已关闭通配回退".into() }));
+                    // v0.2.541：设置尚未加载时开关恒关，旧版点一下会误发「开启通配回退」；改为 toast 提示并跳过提交。
+                    if settings_loaded {
+                        ops.push(("/api/settings/wildcard".into(), Some(json!({"on": wildcard})), if wildcard { "已开启通配回退".into() } else { "已关闭通配回退".into() }));
+                    } else {
+                        self.toast = Some(("设置加载中，暂不可切换通配模型回退".into(), Instant::now()));
+                    }
                 }
                 let mut masking = jbool(&settings, "privacy_masking");
                 if toggle_tip(ui, col, &mut masking, "隐私伪装（请求头指纹）", "隐私伪装：改写转发请求的头指纹，降低上游识别为同一客户端的概率") {
-                    ops.push(("/api/settings/masking".into(), Some(json!({"on": masking})), if masking { "已开启隐私伪装".into() } else { "已关闭隐私伪装".into() }));
+                    // v0.2.541：设置尚未加载时不误发「开启隐私伪装」设置。
+                    if settings_loaded {
+                        ops.push(("/api/settings/masking".into(), Some(json!({"on": masking})), if masking { "已开启隐私伪装".into() } else { "已关闭隐私伪装".into() }));
+                    } else {
+                        self.toast = Some(("设置加载中，暂不可切换隐私伪装".into(), Instant::now()));
+                    }
                 }
                 routing_row(
                     ui,

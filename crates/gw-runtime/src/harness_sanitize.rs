@@ -13,6 +13,9 @@
 //! v0.2.536：`trim_context_window` 改为单次统计、每轮减去被移除消息长度并用饱和加法
 //! （语义不变，去掉每轮重复 `Value::to_string()` 的 O(n²) 与理论溢出）；
 //! `pick_variant` 改用 `seed % parts.len()` 的 u64 取模，避免 32 位 `as usize` 截断。
+//!
+//! v0.2.541：`strip_cc_fingerprints` 的快筛守卫改为 ASCII 大小写无关，混合大小写的
+//! `X-ANTHROPIC-*` / `__CC_*` 指纹不再被漏剥。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -52,7 +55,10 @@ pub fn strip_zero_width(s: &str) -> String {
 
 pub fn strip_cc_fingerprints(s: &str) -> String {
     let clean = strip_zero_width(s);
-    if clean.contains("cc_") || clean.contains("x-anthropic-") || clean.contains("X-Anthropic-") {
+    // v0.2.541：正则本身是 (?i)，快筛守卫也必须大小写无关，否则 `X-ANTHROPIC-*` 等
+    // 混合大小写写法会绕过剥离（旧守卫只认全小写与 `X-Anthropic-` 两种字面）。
+    let probe = clean.to_ascii_lowercase();
+    if probe.contains("cc_") || probe.contains("x-anthropic-") {
         re_cc_kv().replace_all(&clean, "").into_owned()
     } else {
         clean
@@ -1222,5 +1228,36 @@ mod tests {
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[1]["content"], "a1");
         assert_eq!(msgs[6]["content"], "u4");
+    }
+
+    // ---------- v0.2.541：strip_cc_fingerprints 快筛守卫大小写无关 ----------
+
+    #[test]
+    fn v541_strip_cc_fingerprints_detects_mixed_case_variants() {
+        // 旧守卫只认全小写 `x-anthropic-` / `cc_` 与 `X-Anthropic-`，这些混合写法会漏剥。
+        assert_eq!(
+            strip_cc_fingerprints("pre X-ANTHROPIC-Billing: abc123 post"),
+            "pre  post"
+        );
+        assert_eq!(
+            strip_cc_fingerprints("pre x-ANTHROPIC-foo=bar post"),
+            "pre  post"
+        );
+        assert_eq!(strip_cc_fingerprints("__CC_foo=bar next"), " next");
+        assert_eq!(
+            strip_cc_fingerprints("keep __Cc_Foo: v end"),
+            "keep  end"
+        );
+        // 原有小写 / 首字母大写写法与无关文本保持原结果。
+        assert_eq!(
+            strip_cc_fingerprints("X-Anthropic-Foo = bar, next"),
+            ", next"
+        );
+        assert_eq!(
+            strip_cc_fingerprints("pre x-anthropic-billing-header: abc123 post"),
+            "pre  post"
+        );
+        assert_eq!(strip_cc_fingerprints("plain ANTHROPIC text"), "plain ANTHROPIC text");
+        assert_eq!(strip_cc_fingerprints(""), "");
     }
 }

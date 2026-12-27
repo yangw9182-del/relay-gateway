@@ -11,6 +11,7 @@
 //! v0.2.538：细节打磨 —— 最近调用顶部统计胶囊未加载时显示「成功 — / 失败 — / 均 —」（不再显示假 0 读数）；模型热度明细占比改按全部模型请求总数计算（不再只除以截断后的前 N 项之和）；热门调度在分组已到、统计未到时副标题标「调度统计加载中」且富空态不再误称暂无数据；失败诊断超过 6 类时副标题标明显示前 6 / N 类（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.539：细节打磨 —— 最近调用失败行 HTTP 状态缺失（0 / 负数）时右侧耗时芯片不再绘制「HTTP 0」，与失败徽章和悬停提示统一为纯耗时（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.540：细节打磨 —— 模型热度平均耗时缺失或为 0 时明细行改显示「— ms」，不再显示假「0ms」（已加载有耗时口径不变，沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.541：细节打磨 —— 最近调用已加载但无记录且平均耗时缺失或为 0 时「均耗时」胶囊改显示「均 —」，不再显示假「均 0ms」（有耗时口径不变，沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -825,6 +826,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     } else {
         jf(&summary, "avg_ms")
     };
+    // v0.2.541：已加载但无调用记录且 summary.avg_ms 缺失或为 0 时，「均耗时」胶囊改显示「均 —」，与 v0.2.540 模型热度明细同口径；
+    // 有调用记录（total > 0）或 summary 带正耗时（avg_ms > 0.0）时文案与旧版逐字一致（含 total > 0 时的「均 0ms」）。
+    let avg_txt = if total > 0 || avg_ms > 0.0 { format!("均 {:.0}ms", avg_ms) } else { "均 —".to_string() };
     // 胶囊（标题已由通用卡片头绘制）
     // v0.2.433：统计胶囊改为 22 高、圆角 11、带微投影与顶部高光，字号加粗更醒目。
     let mut bx = r.max.x - 2.0;
@@ -837,7 +841,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         vec![
             (format!("成功 {ok_n}"), Tone::Green),
             (format!("失败 {fail_n}"), Tone::Rose),
-            (format!("均 {:.0}ms", avg_ms), Tone::Blue),
+            (avg_txt, Tone::Blue),
         ]
     } else {
         vec![

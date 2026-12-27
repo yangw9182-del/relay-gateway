@@ -1,5 +1,7 @@
 //! C9: 运维与可观测扩展 — Webhook 通知（Bark/飞书/钉钉/企微）、预算阈值告警、
 //! 跨 CLI 统一会话查看器（~/.claude + ~/.codex + ~/.opencode）、CI/CD OIDC 换取短效 ck_ Key、OTLP 上报。
+//!
+//! v0.2.541：OIDC JWT 严格要求恰好三段且各段非空；`exp` 浮点越过 u64 上限时显式饱和到 `u64::MAX`。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -321,7 +323,17 @@ fn collect_jsonl(dir: &Path, agent: &str, out: &mut Vec<Value>, depth: usize) {
 
 /// CI/CD OIDC Token 解析并签发短时子密钥材料。
 pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Value, String> {
-    let seg = oidc_jwt.trim().split('.').nth(1).ok_or("无效 OIDC JWT")?;
+    // v0.2.541：JWT 必须是恰好三段（header.payload.signature）且各段非空；
+    // 旧写法只看第二段，两段/四段/空签名都会被当成合法令牌继续解析。
+    let mut parts = oidc_jwt.trim().split('.');
+    let (Some(header), Some(seg), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("无效 OIDC JWT".into());
+    };
+    if header.trim().is_empty() || seg.trim().is_empty() || signature.trim().is_empty() {
+        return Err("无效 OIDC JWT".into());
+    }
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(seg.trim_end_matches('='))
         .map_err(|e| format!("OIDC payload 解码失败: {e}"))?;
@@ -347,11 +359,14 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
         return Some(n);
     }
     if let Some(f) = v.as_f64() {
-        return if f.is_finite() && f >= 0.0 {
-            Some(f as u64)
-        } else {
-            None
-        };
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        // v0.2.541：越过 u64 上限的有限浮点显式饱和到 u64::MAX（不依赖 float→int 转换语义）。
+        if f >= (u64::MAX as f64) {
+            return Some(u64::MAX);
+        }
+        return Some(f as u64);
     }
     v.as_str()
         .map(str::trim)
@@ -444,5 +459,44 @@ mod tests {
         // 缺省 / 非数字 exp 保持旧口径不做过期拦截。
         let no_exp = jwt(r#"{"iss":"https://issuer.example"}"#);
         assert!(validate_oidc_claims(&no_exp, "").is_ok());
+    }
+
+    // ---------- v0.2.541：OIDC 三段校验与超大浮点 exp 饱和 ----------
+
+    #[test]
+    fn v541_oidc_requires_three_non_empty_segments_and_saturates_huge_float_exp() {
+        let seg = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://issuer.example"}"#.as_bytes());
+        let good = format!("eyJhbGciOiJub25lIn0.{seg}.c2ln");
+        assert!(validate_oidc_claims(&good, "").is_ok());
+        // 恰好三段但前后带空白仍按 trim 后通过。
+        assert!(validate_oidc_claims(&format!("  {good}  "), "").is_ok());
+
+        // 旧实现 split('.').nth(1) 会接受两段/四段令牌；现在一律拒绝。
+        assert!(validate_oidc_claims(&format!("eyJhbGciOiJub25lIn0.{seg}"), "").is_err());
+        assert!(validate_oidc_claims(&format!("a.{seg}.c.d"), "").is_err());
+        // 空 header / payload / signature 同样拒绝（错误文案保持“无效 OIDC JWT”）。
+        assert_eq!(
+            validate_oidc_claims(&format!(".{seg}.c2ln"), "").unwrap_err(),
+            "无效 OIDC JWT"
+        );
+        assert_eq!(
+            validate_oidc_claims("a..c2ln", "").unwrap_err(),
+            "无效 OIDC JWT"
+        );
+        assert_eq!(
+            validate_oidc_claims(&format!("eyJhbGciOiJub25lIn0.{seg}."), "").unwrap_err(),
+            "无效 OIDC JWT"
+        );
+        // 仅空白段也不算非空。
+        assert!(validate_oidc_claims(&format!("  .{seg}.c2ln"), "").is_err());
+        assert!(validate_oidc_claims(&format!("a.{seg}.   "), "").is_err());
+
+        // 超过 u64 上限的有限浮点显式饱和到 u64::MAX（1e20 > 2^64≈1.84e19）。
+        assert_eq!(oidc_exp_unix(&json!(1e20f64)), Some(u64::MAX));
+        // 略低于 2^64 的整数浮点正常转出：2^63 = 9223372036854775808。
+        assert_eq!(oidc_exp_unix(&json!(9223372036854775808.0f64)), Some(9223372036854775808));
+        // 0 与 0.9 仍截断为 0（validate 把 0 当未设置，不做过期拦截）。
+        assert_eq!(oidc_exp_unix(&json!(0.9f64)), Some(0));
     }
 }

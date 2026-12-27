@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.541：图表第四十五轮细节精修（复核 v0.2.540；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.540 未回退：hbar 悬停浮层读数（约 L1215-1216）/ 标签行（约 L1233-1234）实测宽复检、empty_state_rich 标题 / 说明（约 L2990-3005）实测宽复检均在原位；
+//! - hbar 行标签（约 L982-984）：极窄 rect（宽 80–90px，标签预算下限 8px 可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出标签裁剪窗右缘 / 压到轨道起点 →
+//!   截断结果按实测宽复检，仍超预算则省略标签（行高亮 / 轨道 / 读数保持不变）；常规宽度（标签完整或正常截断 ≤ 预算）像素不变；
+//! - vbar 峰值柱微型胶囊（约 L1560-1562）：极窄 rect（宽 60–70px，胶囊宽下限 12px，标签预算 8–12px）下 fit_text 保底仍会越出胶囊左右缘 →
+//!   截断结果按实测宽复检，仍超预算则省略标签（胶囊底 / 光点保留）；常规宽度像素不变；
+//! - vbar 悬停浮层标签（约 L1688-1693）：极窄浮层（w 下限 24px，标签预算 8–12px）下 fit_text 保底仍会越出胶囊右缘 → 实测宽复检，仍超预算则省略标签（色点 / 读数保留）；常规宽度像素不变。
 //! v0.2.540：图表第四十四轮细节精修（复核 v0.2.539；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.539 未回退：hbar 行尾读数实测宽复检、vbar X 轴标签实测宽复检均在原位；
 //! - hbar 悬停浮层读数 / 标签行：极窄浮层（w 下限 24px，读数预算 12px、标签预算 8px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊右缘 → 截断结果按实测宽复检，仍超预算则省略该行文字；常规宽度像素不变；
@@ -980,7 +987,10 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // 标签列裁剪 + 自适应截断（末尾省略号），防止长名称溢出盖到轨道或数值列。
         let lp_rect = Rect::from_min_max(rect.min, Pos2::new((track_x0 - 4.0).max(rect.min.x), rect.max.y));
         let lab_budget = (track_x0 - 6.0 - (rect.min.x + 6.0)).max(8.0);
-        let lab = super::ov::fit_text(p, &r.label, lab_budget, &f_lab);
+        // v0.2.541：极窄 rect（宽 80–90px，lab_budget 下限 8px 可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出标签裁剪窗右缘 / 压到轨道起点 →
+        // 截断结果按实测宽复检，仍超预算则省略标签（行高亮 / 轨道 / 读数不变）；常规宽度（标签完整或正常截断 ≤ 预算）像素不变。
+        let lab_raw = super::ov::fit_text(p, &r.label, lab_budget, &f_lab);
+        let lab: String = if pt::tw(p, &lab_raw, &f_lab) <= lab_budget { lab_raw } else { String::new() };
         let lp = p.with_clip_rect(lp_rect);
         lp.text(Pos2::new(rect.min.x + 6.0, cy), Align2::LEFT_CENTER, &lab, f_lab.clone(), pt::a(if is_hov { col.ink } else { pt::mix(col.ink, col.muted, 0.25) }, la));
         let v = clean(r.value);
@@ -1557,8 +1567,18 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     fill_box(p, pill, CornerRadius::same(6), bg);
                     p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0, pt::a(base_c, if dark { 0.54 } else { 0.44 })), StrokeKind::Inside);
                     pt::top_hl(p, pill, 6, dark, 0.85);
-                    let pshow = if pt::tw(p, &r.text, &pf) > pill_w - 6.0 { super::ov::fit_text(p, &r.text, (pill_w - 6.0).max(8.0), &pf) } else { r.text.clone() };
-                    p.text(pill.center(), Align2::CENTER_CENTER, &pshow, pf, pt::mix(base_c, col.ink, if dark { 0.32 } else { 0.38 }));
+                    // v0.2.541：极窄 rect（宽 60–70px，pill_w 下限 12px，标签预算 pill_w − 6 = 8–12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊左右缘 →
+                    // 截断结果按实测宽复检，仍超预算则省略标签（胶囊底 / 光点保留）；常规宽度（截断结果放得下）像素不变。
+                    let pill_bud: f32 = (pill_w - 6.0).max(8.0);
+                    let pshow: String = if pt::tw(p, &r.text, &pf) > pill_bud {
+                        let raw = super::ov::fit_text(p, &r.text, pill_bud, &pf);
+                        if pt::tw(p, &raw, &pf) <= pill_bud { raw } else { String::new() }
+                    } else {
+                        r.text.clone()
+                    };
+                    if !pshow.is_empty() {
+                        p.text(pill.center(), Align2::CENTER_CENTER, &pshow, pf, pt::mix(base_c, col.ink, if dark { 0.32 } else { 0.38 }));
+                    }
                     peak_lab = Some(pill);
                 }
                 // 柱顶亮芯光点（峰值柱带外晕，悬停时外层光晕更大）
@@ -1685,11 +1705,16 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             // 小色点 + 标签（v0.2.506：标签按剩余宽截断，不压住右侧尖角）
             let lx = if dot_lab { br.min.x + 15.0 } else { br.min.x + 6.0 };
             let lbudget = (br.max.x - 4.0 - lx).max(8.0);
-            let lshow = super::ov::fit_text(p, &label, lbudget, &tf);
+            // v0.2.541：极窄浮层（w 下限 24px，lbudget = 8–12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊右缘 →
+            // 截断结果按实测宽复检，仍超预算则省略标签（色点 / 读数保留）；常规宽度像素不变。
+            let lshow_raw = super::ov::fit_text(p, &label, lbudget, &tf);
+            let lshow: String = if pt::tw(p, &lshow_raw, &tf) <= lbudget { lshow_raw } else { String::new() };
             if dot_lab {
                 p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
             }
-            p.text(Pos2::new(lx, br.min.y + 11.0), Align2::LEFT_CENTER, &lshow, tf, sub_c);
+            if !lshow.is_empty() {
+                p.text(Pos2::new(lx, br.min.y + 11.0), Align2::LEFT_CENTER, &lshow, tf, sub_c);
+            }
         }
         let vshow = super::ov::fit_text(p, &val, (w - 12.0).max(12.0), &vf);
         if show_label {

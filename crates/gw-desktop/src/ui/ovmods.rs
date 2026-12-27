@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.541：图表第四十五轮细节精修（复核 v0.2.540；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.540 未回退：traffic 柱状脚注总数（约 L1489-1491）、traffic 明细悬停浮层首行 / 成功·失败行（约 L1670-1673 / L1706-1712）、
+//!   traffic 折线脚注左文（约 L1808-1809）实测宽复检均在原位；
+//! - traffic 明细悬停浮层第三行「较活跃均值」（约 L1729-1732）：极窄浮层（w 下限 24px，预算 w − 16 为 8–20px）下 fit_text 保底「单字 + …」约 21px
+//!   仍会越出胶囊右缘 → 实测宽复检，仍超预算则省略第三行；常规宽度像素不变；
+//! - traffic 环形旁注卡键列（约 L1423-1426）：极窄旁注卡（宽 96–99px，值列吃满后 k_budget = 18–21px）下 fit_text 保底仍会压到右对齐值首 →
+//!   键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度像素不变；
+//! - health 明细行值列（约 L2166-2170）：极窄内容区（vmax 下限 16px 可 < 21px）下 fit_text 保底「单字 + …」仍宽于 vmax、向左越过键列预留区 →
+//!   值截断结果按实测宽复检，仍超预算则省略值（键保留）；常规宽度像素不变。
 //! v0.2.540：图表第四十四轮细节精修（复核 v0.2.539；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.539 未回退：health 环形图例键列实测宽复检、health 明细行键名实测宽复检均在原位；
 //! - traffic 柱状视图底部脚注总数（约 L1483-1486）：极窄卡下 tot_budget 下限 8px，fit_text 保底「单字 + …」约 21px 仍会越出卡片左缘 → 实测宽复检，仍超预算则省略总数；常规宽度像素不变；
@@ -1421,7 +1430,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         let vt = fit_text(p, v, vt_budget, vfont);
                         let vw = pt::tw(p, &vt, vfont);
                         let k_budget = (card_r.width() - 18.0 - 6.0 - vw - 4.0).max(18.0);
-                        let kt = fit_text(p, k, k_budget, &f_k);
+                        // v0.2.541：极窄旁注卡（宽 96–99px，k_budget = 18–21px）下 fit_text 保底「单字 + …」约 21px 仍会压到右对齐值首 →
+                        // 键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度像素不变。
+                        let k_raw = fit_text(p, k, k_budget, &f_k);
+                        let kt: String = if pt::tw(p, &k_raw, &f_k) <= k_budget { k_raw } else { String::new() };
                         p.text(Pos2::new(card_r.min.x + 18.0, cyr), Align2::LEFT_CENTER, &kt, f_k.clone(), sub_c);
                         p.text(Pos2::new(card_r.max.x - 8.0, cyr), Align2::RIGHT_CENTER, &vt, vfont.clone(), pt::mix(*vc, col.ink, if dark_d { 0.28 } else { 0.40 }));
                         if i + 1 < fit_rows {
@@ -1726,9 +1738,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 };
                 if show_cmp && !avg_txt.is_empty() {
                     let af = pt::ui_font(10.0);
-                    let at = fit_text(p, &avg_txt, w - 16.0, &af);
+                    // v0.2.541：极窄浮层（w 下限 24px，预算 w − 16 为 8–20px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊右缘 →
+                    // 实测宽复检，仍超预算则省略第三行；常规宽度像素不变。
+                    let at_budget: f32 = (w - 16.0).max(8.0);
+                    let at_raw = fit_text(p, &avg_txt, at_budget, &af);
+                    let at: String = if pt::tw(p, &at_raw, &af) <= at_budget { at_raw } else { String::new() };
                     // v0.2.514：浮层第三行深色改用 tip_sub_c（其余 glass_tip 副文同口径），极暗底更清晰；浅色 tip_sub_c == muted，像素不变。
-                    p.text(Pos2::new(br.min.x + 8.0, br.min.y + 49.0), Align2::LEFT_CENTER, &at, af, pt::a(ch::tip_sub_c(col), 0.92));
+                    if !at.is_empty() {
+                        p.text(Pos2::new(br.min.x + 8.0, br.min.y + 49.0), Align2::LEFT_CENTER, &at, af, pt::a(ch::tip_sub_c(col), 0.92));
+                    }
                 }
             }
         }
@@ -2164,7 +2182,10 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.518：值列宽上限与内容区可用宽取小（body 宽 < 132px 时 60px 下限会越出右缘压住键名；常规宽度不变）。
                 let vf_row = pt::bold_font(11.2);
                 let vmax = (body.width() * 0.62).max(60.0).min((body.width() - 30.0).max(16.0));
-                let vtxt = fit_text(p, &v, vmax, &vf_row);
+                // v0.2.541：极窄内容区（vmax 下限 16px 可 < 21px）下 fit_text 保底「单字 + …」仍宽于 vmax、向左越过键列预留区 →
+                // 值截断结果按实测宽复检，仍超预算则省略值（键保留）；常规宽度像素不变。
+                let vtxt_raw = fit_text(p, &v, vmax, &vf_row);
+                let vtxt: String = if pt::tw(p, &vtxt_raw, &vf_row) <= vmax { vtxt_raw } else { String::new() };
                 let vw_row = pt::tw(p, &vtxt, &vf_row);
                 let k_budget = (body.max.x - 6.0 - vw_row - (body.min.x + 15.0)).max(12.0);
                 let kf_row = pt::ui_font(11.5);

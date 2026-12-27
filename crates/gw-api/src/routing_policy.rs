@@ -2,6 +2,8 @@
 //!
 //! - 默认完全遵循原始 `picker`（`strategy = "smart"`、空节点链、不额外缓存额外内存）；
 //! - 仅在用户主动配置 `routing_policy.json` 且启用非默认策略/节点链时介入 `relay.rs` 上层编排。
+//!
+//! v0.2.541：`pin` 前缀（group/gid/provider/rev）解析改为 ASCII 大小写无关并容忍前缀/值首尾空白。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -278,6 +280,26 @@ impl EffectiveSchedule {
     }
 }
 
+/// v0.2.541：解析 `pin` 前缀 `group:` / `gid:`（分组）与 `provider:` / `rev:`（反向通道），
+/// 前缀 ASCII 大小写无关，前缀与值首尾空白忽略；空值/未知前缀返回 `(None, None)`。
+fn parse_pin(raw: &str) -> (Option<String>, Option<String>) {
+    let Some((kind, value)) = raw.trim().split_once(':') else {
+        return (None, None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return (None, None);
+    }
+    let kind = kind.trim();
+    if kind.eq_ignore_ascii_case("group") || kind.eq_ignore_ascii_case("gid") {
+        (Some(value.to_string()), None)
+    } else if kind.eq_ignore_ascii_case("provider") || kind.eq_ignore_ascii_case("rev") {
+        (None, Some(value.to_string()))
+    } else {
+        (None, None)
+    }
+}
+
 /// 按模型名查表：精确 → 全小写 → 大小写无关（多个命中时按 key 字典序取最小，保证确定性）。
 fn ci_get<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
     if let Some(v) = map.get(key) {
@@ -362,22 +384,8 @@ impl RoutingPolicyConfig {
     /// 解析某模型最终生效的调度：按模型规则 > 预设/全局，并展开 `per_model` / `nodes` 回退。
     pub fn effective_schedule(&self, model: &str) -> EffectiveSchedule {
         let rule = ci_get(&self.model_rules, model);
-        let pin_raw = rule.map(|r| r.pin.trim()).unwrap_or("");
-        let (pin_group, pin_provider) = if let Some(g) = pin_raw.strip_prefix("group:") {
-            let g = g.trim();
-            if g.is_empty() { (None, None) } else { (Some(g.to_string()), None) }
-        } else if let Some(p) = pin_raw.strip_prefix("provider:") {
-            let p = p.trim();
-            if p.is_empty() { (None, None) } else { (None, Some(p.to_string())) }
-        } else if let Some(g) = pin_raw.strip_prefix("gid:") {
-            let g = g.trim();
-            if g.is_empty() { (None, None) } else { (Some(g.to_string()), None) }
-        } else if let Some(p) = pin_raw.strip_prefix("rev:") {
-            let p = p.trim();
-            if p.is_empty() { (None, None) } else { (None, Some(p.to_string())) }
-        } else {
-            (None, None)
-        };
+        let pin_raw = rule.map(|r| r.pin.as_str()).unwrap_or("");
+        let (pin_group, pin_provider) = parse_pin(pin_raw);
         let mut nodes = Vec::new();
         if let Some(r) = rule {
             if !r.nodes.is_empty() {
@@ -794,5 +802,74 @@ mod tests {
         // 没有 auto 时保持原语义：只留链里且 available 中存在的项，去重且保持链顺序。
         let out2 = expand_node_order(&["b".into(), "b".into(), "x".into()], &avail);
         assert_eq!(out2, vec!["b"]);
+    }
+
+    // ---------- v0.2.541：pin 前缀大小写无关与空白容忍 ----------
+
+    #[test]
+    fn v541_pin_prefix_is_ascii_case_insensitive_and_trims_whitespace() {
+        // 原有小写写法结果逐字节不变。
+        assert_eq!(
+            parse_pin("group:G-Mixed"),
+            (Some("G-Mixed".to_string()), None)
+        );
+        assert_eq!(parse_pin("gid:g3"), (Some("g3".to_string()), None));
+        assert_eq!(parse_pin("provider:P1"), (None, Some("P1".to_string())));
+        assert_eq!(parse_pin("rev:p2"), (None, Some("p2".to_string())));
+
+        // 大写/混合大小写前缀与值两侧空白均归一化，值本身大小写保存。
+        assert_eq!(
+            parse_pin("  GROUP :  G-WS  "),
+            (Some("G-WS".to_string()), None)
+        );
+        assert_eq!(parse_pin("GiD:g4"), (Some("g4".to_string()), None));
+        assert_eq!(
+            parse_pin("\tProvider:\tP-9  "),
+            (None, Some("P-9".to_string()))
+        );
+        assert_eq!(parse_pin("REV: p2"), (None, Some("p2".to_string())));
+
+        // 空值 / 未知前缀 / 无冒号一律不锁定，且不会泄漏半截值。
+        assert_eq!(parse_pin(""), (None, None));
+        assert_eq!(parse_pin("   "), (None, None));
+        assert_eq!(parse_pin("group:"), (None, None));
+        assert_eq!(parse_pin("GID:   "), (None, None));
+        assert_eq!(parse_pin("provider: \t "), (None, None));
+        assert_eq!(parse_pin("groupx:G"), (None, None));
+        assert_eq!(parse_pin("Group"), (None, None));
+        assert_eq!(parse_pin("other:G"), (None, None));
+        // 值里出现的冒号保留（只按首个 ':' 切前缀）。
+        assert_eq!(
+            parse_pin("group:a:b"),
+            (Some("a:b".to_string()), None)
+        );
+
+        // 走 effective_schedule 全链路：大写前缀 + 空白 → 锁定目标正确，locked() 为 true。
+        let mut cfg = RoutingPolicyConfig::default();
+        cfg.model_rules.insert(
+            "M-Pin".to_string(),
+            ModelSchedule {
+                pin: "  GROUP : G-Pin  ".to_string(),
+                lock: true,
+                ..Default::default()
+            },
+        );
+        let eff = cfg.effective_schedule("m-pin");
+        assert_eq!(eff.pin_group.as_deref(), Some("G-Pin"));
+        assert_eq!(eff.pin_provider, None);
+        assert!(eff.locked());
+
+        cfg.model_rules.insert(
+            "M-Pin".to_string(),
+            ModelSchedule {
+                pin: "REV: Provider-X".to_string(),
+                lock: true,
+                ..Default::default()
+            },
+        );
+        let eff2 = cfg.effective_schedule("m-pin");
+        assert_eq!(eff2.pin_group, None);
+        assert_eq!(eff2.pin_provider.as_deref(), Some("Provider-X"));
+        assert!(eff2.locked());
     }
 }
