@@ -27,6 +27,7 @@
 //! v0.2.557：细节打磨 —— 签到概览脚注发丝分隔线判据与实际绘制对齐（仅剩普通 Token 徽章时改按实测字体宽 + 徽章内边距 + 右缘 4px 安全距预检，旧版固定 120px 与实测宽不一致，临界宽度会画出发丝线却无一枚徽章；有运行中 / 降级 / 站点进度时判据不变）；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 //! v0.2.558：边界缺陷修补（1 处）—— 柱状条模式（mode_chart bar 分支）的 hbar 改用底缘裁剪到内容区 body 的 painter（左右 / 上缘保留外层既有 expand(1.0)）：hbar 末行中心通过 `row_h * 0.28` 阈值后行高亮 / 轨道 / 数据条 / 柔光可越过 body 底缘至多约 0.22 * row_h（5.28px），外层仅裁到 body.expand(1.0) 拦不住，越界会侵入页脚分隔线与链接交互带；常规满行完全落在 body 内时绘制结果不变，不影响 column / donut / line / detail 模式；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 //! v0.2.559：边界缺陷修补（1 处）—— 最近调用（calls）卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `(r.width − 4).max(0)`（r.width < 86 时生效），极窄卡下命中框不再越过卡片右缘；常规宽度（r.width ≥ 86）仍为 82，开关位置 / 文案 / 悬停提示与交互不变；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! v0.2.560：边界缺陷修补（2 处）—— ① 最近调用（calls）「只看失败」开关命中框 / 标签可用宽抽为纯函数 `v560_failonly_geom`，极窄卡（r.width < 16）不再把反转矩形交给 `ui.interact`，右侧链接放不下且卡片左刻度（2.5px）后仍有空间时标签可用宽不再被负预算挡掉，常规宽度（r.width ≥ 86）几何与文案逐像素不变；② 同一卡片右侧迷你滚动条拇指高抽为纯函数 `v560_thumb_h`，轨高不足时拇指不再高出轨顶（极短卡退化），常规高度不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1023,10 +1024,12 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // 只看失败开关
     // v0.2.559：极窄卡防越界 —— 开关命中框宽 82 收紧到卡片可用宽（r.width − 4），不再越过卡片右缘；
     // 常规宽度（r.width ≥ 86）仍为 82，位置与交互不变。
-    let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0_f32.min((r.width() - 4.0).max(0.0)), 16.0));
+    // v0.2.560：命中框 / 标签左缘抽为纯函数（极窄卡退化为零宽矩形并跳过绘制，避免反转矩形交给 interact；
+    // 常规宽度（r.width ≥ 86）几何逐像素不变）。
+    let (tr, fail_x) = v560_failonly_geom(r);
     let resp = ui.interact(tr, egui::Id::new(("ovm", key, "failonly")), Sense::click())
         .on_hover_text("只看失败：仅显示失败的调用记录，再次点击恢复全部");
-    if resp.hovered() {
+    if resp.hovered() && tr.width() > 0.0 {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let on = app.ov_fail_only;
@@ -1064,7 +1067,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         pt::top_hl(p, tr, 7, dark, 0.8 * hov_a * (1.0 - 0.35 * fprs));
     }
     let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 10.0, tr.center().y), Vec2::splat(14.0));
-    if on {
+    if tr.width() <= 0.0 {
+        // v0.2.560：极窄卡（r.width < 16）无可用脚注带，开关方框 / 标签整块让位（不画反转或越界图形）。
+    } else if on {
         pt::shadow(p, box_r, 5, [0, 1], 4, pt::a(Tone::Rose.c500(), if dark { 0.42 } else { 0.28 }));
         pt::boxed(p, box_r, 5, Tone::Rose.c500(), Stroke::new(1.0, Tone::Rose.c500()));
         p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 40 } else { 80 })));
@@ -1085,11 +1090,12 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // v0.2.527：窄卡防重叠 —— 「只看失败」文字与右侧「全部流水 →」链接位于同一 y 带（脚注带），
     // 旧版固定绘制文字，卡片过窄时文字尾部会压到链接左端；此处按链接实际占位（文字宽 + 10px 命中框 + 12px 间隙）裁剪显示。
     let fail_font = if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) };
-    let fail_x = box_r.max.x + 6.0;
+    // v0.2.560：fail_x 由 v560_failonly_geom 给出（= 方框右缘 + 6px，常规宽度与原版一致），fail_room 走 v560_failonly_room
+    // （链接预留口径与原 v0.2.530 一致，仅对 NaN / 非有限输入退化为不绘制）。
     let link_w = pt::tw(p, "全部流水 →", &pt::ui_font(11.0)) + 10.0;
     // v0.2.530：右侧链接放不下时 link() 不绘制，此时左侧「只看失败」无需再为其预留宽度（与 link() 同一阈值）。
     let link_reserve = if link_w <= r.width() { link_w + 12.0 } else { 0.0 };
-    let fail_room = r.max.x - link_reserve - fail_x;
+    let fail_room = v560_failonly_room(r, link_reserve, fail_x);
     if fail_room > 12.0 {
         let fail_txt = fit_text(p, "只看失败", fail_room, &fail_font);
         p.text(
@@ -1331,7 +1337,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let track = Rect::from_min_max(Pos2::new(body.max.x - 2.5, head_r.max.y + 3.0), Pos2::new(body.max.x - 0.5, body.max.y - 2.0));
         p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
         let frac = (vis_rows as f32 / rows.len() as f32).clamp(0.12, 1.0);
-        let thumb_h = (track.height() * frac).max(10.0);
+        // v0.2.560：拇指高不再无条件保底 10px（极短卡轨高 < 10 时旧版拇指会高出轨顶），改走纯函数 v560_thumb_h。
+        let thumb_h = v560_thumb_h(track.height(), frac);
         let thumb = Rect::from_min_size(track.min, Vec2::new(track.width(), thumb_h));
         p.rect_filled(thumb, CornerRadius::same(1), pt::a(col.accent, if dark { 0.52 } else { 0.42 }));
         p.rect_filled(Rect::from_min_size(Pos2::new(thumb.min.x + 0.5, thumb.min.y + 1.0), Vec2::new(1.0, (thumb_h - 2.0).max(1.0))), CornerRadius::same(1), Color32::from_white_alpha(if dark { 60 } else { 120 }));
@@ -1850,5 +1857,114 @@ pub(super) fn draw(
         "freeQuota" => free_quota(app, ui, col, d, out, key, mode, body, p),
         "cost" => cost(app, ui, col, d, out, key, mode, body, p),
         _ => {}
+    }
+}
+
+/// v0.2.560：非有限数归 0（NaN / ±∞ 一律退化为 0，避免后续比较全 false 或坐标溢出）。
+fn v560_fin(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// v0.2.560：最近调用「只看失败」脚注带几何 —— 返回 (命中框, 标签左缘 x)。
+/// 命中框：宽 min(82, (r.width − 4).max(0))，r.width < 16 时宽 0（调用处整块跳过，不再把反转矩形交给 interact）；
+/// 常规宽度（r.width ≥ 86）宽 82，位于卡片左下 [min.x + 2, min.x + 84]。
+/// 标签左缘 = 方框右缘 + 6 = 命中框左缘 + 17 + 6 = 命中框左缘 + 23（与旧版 box_r.max.x + 6 逐像素一致）。
+fn v560_failonly_geom(r: Rect) -> (Rect, f32) {
+    let rw = v560_fin(r.width());
+    let w = (rw - 4.0).max(0.0).min(82.0);
+    let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(w, 16.0));
+    let fail_x = tr.min.x + 23.0;
+    (tr, fail_x)
+}
+
+/// v0.2.560：「只看失败」标签可用宽 —— 卡片右缘 − 链接预留（link_reserve，链接放不下时为 0）− 标签左缘；
+/// 任一输入非有限时归 0（≤ 12 阈值，调用处不绘制标签）。
+fn v560_failonly_room(r: Rect, link_reserve: f32, fail_x: f32) -> f32 {
+    v560_fin(r.max.x - v560_fin(link_reserve) - v560_fin(fail_x))
+}
+
+/// v0.2.560：迷你滚动条拇指高 —— 常规（轨高 ≥ 10 / 0.12 ≈ 83.34）沿用 (轨高 × frac).max(10)；
+/// 轨高不足时收缩为 轨高 × frac（下限 0），不再高出轨顶；非有限 / 负轨高归 0。
+fn v560_thumb_h(track_h: f32, frac: f32) -> f32 {
+    let th = v560_fin(track_h);
+    let fr = v560_fin(frac).clamp(0.0, 1.0);
+    if th <= 0.0 {
+        return 0.0;
+    }
+    if th >= 10.0 {
+        (th * fr).max(10.0).min(th)
+    } else {
+        (th * fr).max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v560_failonly_geom_regular_and_narrow() {
+        // 常规卡：r = [100, 50] .. [460, 250]（宽 360，命中框宽 82）。
+        let r = Rect::from_min_max(Pos2::new(100.0, 50.0), Pos2::new(460.0, 250.0));
+        let (tr, fx) = v560_failonly_geom(r);
+        assert!((tr.min.x - 102.0).abs() < 1e-4);
+        assert!((tr.min.y - 232.0).abs() < 1e-4);
+        assert!((tr.width() - 82.0).abs() < 1e-4);
+        assert!((tr.height() - 16.0).abs() < 1e-4);
+        assert!((fx - 125.0).abs() < 1e-4);
+        // 链接放得下：link_w = 110 → link_reserve = 122；room = 460 − 122 − 125 = 213。
+        assert!((v560_failonly_room(r, 122.0, fx) - 213.0).abs() < 1e-3);
+        // 链接放不下：link_reserve = 0；room = 460 − 0 − 125 = 335。
+        assert!((v560_failonly_room(r, 0.0, fx) - 335.0).abs() < 1e-3);
+        // 极窄卡：r 宽 4 → 命中框宽 0，标签左缘 23 不变。
+        let rn = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(4.0, 40.0));
+        let (trn, fxn) = v560_failonly_geom(rn);
+        assert_eq!(trn.width(), 0.0);
+        assert_eq!(trn.height(), 16.0);
+        assert!((fxn - 23.0).abs() < 1e-4);
+        // 临界：r 宽 20 → 命中框宽 16；r 宽 86 → 宽 82；r 宽 100 → 宽 82（上限）。
+        let r20 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(20.0, 40.0));
+        assert!((v560_failonly_geom(r20).0.width() - 16.0).abs() < 1e-4);
+        let r86 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(86.0, 40.0));
+        assert!((v560_failonly_geom(r86).0.width() - 82.0).abs() < 1e-4);
+        let r100 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 40.0));
+        assert!((v560_failonly_geom(r100).0.width() - 82.0).abs() < 1e-4);
+        // NaN 宽：命中框宽归 0，不 panic。
+        let rnan = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::NAN, 40.0));
+        assert_eq!(v560_failonly_geom(rnan).0.width(), 0.0);
+        // 极窄卡（宽 10，链接放不下）：左缘 25，room = 10 − 25 = −15（≤ 12 阈值，不绘制标签）。
+        let r10 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(10.0, 40.0));
+        let (_, fx10) = v560_failonly_geom(r10);
+        assert!((v560_failonly_room(r10, 0.0, fx10) - (-15.0)).abs() < 1e-4);
+        // NaN 右缘 / NaN 预留：room 归 0（不绘制标签），不 panic。
+        let rnan2 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::NAN, 40.0));
+        assert_eq!(v560_failonly_room(rnan2, 0.0, 25.0), 0.0);
+        assert_eq!(v560_failonly_room(r, f32::NAN, fx), 0.0);
+    }
+
+    #[test]
+    fn v560_thumb_h_regular_and_short_track() {
+        // 常规：轨高 100，frac 0.12 → 100 × 0.12 = 12 ≥ 10 → 12。
+        assert_eq!(v560_thumb_h(100.0, 0.12), 12.0);
+        // 常规：轨高 80，frac 0.12 → 9.6 → 保底 10。
+        assert_eq!(v560_thumb_h(80.0, 0.12), 10.0);
+        // 常规：轨高 120，frac 0.5 → 60。
+        assert_eq!(v560_thumb_h(120.0, 0.5), 60.0);
+        // 极短轨：轨高 6，frac 0.5 → 3（旧版为 10，会高出轨顶）。
+        assert_eq!(v560_thumb_h(6.0, 0.5), 3.0);
+        // 极短轨：轨高 4，frac 0.12 → 0.48。
+        assert!((v560_thumb_h(4.0, 0.12) - 0.48).abs() < 1e-5);
+        // 零 / 负 / NaN 轨高 → 0。
+        assert_eq!(v560_thumb_h(0.0, 0.5), 0.0);
+        assert_eq!(v560_thumb_h(-3.0, 0.5), 0.0);
+        assert_eq!(v560_thumb_h(f32::NAN, 0.5), 0.0);
+        // frac 越界夹到 [0, 1]；NaN frac 归 0。
+        assert_eq!(v560_thumb_h(100.0, 0.0), 10.0);
+        assert_eq!(v560_thumb_h(10.0, 0.0), 10.0);
+        assert_eq!(v560_thumb_h(100.0, 2.0), 100.0);
+        assert!((v560_thumb_h(100.0, f32::NAN) - 10.0).abs() < 1e-4);
+        // 常规高度上限：thumb 不超过 track。
+        assert!(v560_thumb_h(10.0, 0.12) <= 10.0);
+        assert!(v560_thumb_h(6.0, 0.5) <= 6.0);
     }
 }

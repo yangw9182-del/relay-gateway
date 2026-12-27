@@ -143,6 +143,25 @@ fn gen_subkey_id(now: u64) -> String {
     format!("k_{:016x}", h.finish())
 }
 
+/// v0.2.560：子 Key 作用域列表（分组 / 模型）归一：逐项 trim、去空、按首次出现顺序去重。
+///
+/// 干净且无重复的输入（无首尾空白、无空项、无重复）逐字节保持原顺序不变；
+/// 手滑粘出的 `" gpt-* "` / `"gpt-*"` 重复项不再在展示与落盘里各占一条。
+fn normalize_scope_list(items: Vec<String>) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
+    for raw in items {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
 impl KeyStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join("gateway_keys.json");
@@ -218,16 +237,9 @@ impl KeyStore {
             tail,
             hash: hash_secret(&token),
             enabled: true,
-            allowed_groups: allowed_groups
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            allowed_models: allowed_models
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            // v0.2.560：trim + 去空 + 去重收口到 normalize_scope_list（顺序保持首次出现）。
+            allowed_groups: normalize_scope_list(allowed_groups),
+            allowed_models: normalize_scope_list(allowed_models),
             daily_limit,
             // v0.2.509：ttl_hours 极大（如 u64::MAX）时 now + h*3600 会溢出 panic / 回绕；
             // 饱和到 u64::MAX 表示"几乎不过期"，不再在创建时崩溃。
@@ -669,5 +681,50 @@ mod tests {
         assert!(KeyStore::model_allowed(&any, " GPT-4o "));
         assert!(KeyStore::model_allowed(&["gpt-4o".into()], "GPT-4o"));
         assert!(!KeyStore::model_allowed(&["gpt-4o".into()], "claude-3"));
+    }
+
+    // ---- v0.2.560：作用域列表 trim + 去空 + 保序去重 ----
+    #[test]
+    fn v560_normalize_scope_list_trims_dedups_and_keeps_order() {
+        // 常规输入（无空白、无重复）逐字节保序不变。
+        let clean = vec!["sensenova".to_string(), "openai".to_string()];
+        assert_eq!(normalize_scope_list(clean.clone()), clean);
+        // 空列表仍为空。
+        assert_eq!(normalize_scope_list(Vec::new()), Vec::<String>::new());
+        // 空白 / 空项被去掉；trim 后相同的重复项只保留首次出现的那个。
+        let messy = vec![
+            "  ".to_string(),
+            " gpt-4o ".to_string(),
+            "".to_string(),
+            "gpt-4o".to_string(),
+            "\tgpt-4o\n".to_string(),
+            "claude-3".to_string(),
+            "  claude-3  ".to_string(),
+        ];
+        assert_eq!(
+            normalize_scope_list(messy),
+            vec!["gpt-4o".to_string(), "claude-3".to_string()]
+        );
+        // 全部空白时为空列表（与 model_allowed「空列表=不限制」口径衔接）。
+        assert!(normalize_scope_list(vec![" ".into(), "\t".into()]).is_empty());
+
+        // create() 落盘的 allowed_groups / allowed_models 同样去掉空白与重复项。
+        let dir = std::env::temp_dir().join(format!("rg_keys_v560_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::open(&dir);
+        let (rec, _) = store
+            .create(
+                " scope ".into(),
+                vec![" a ".into(), "a".into(), "  ".into(), "b".into()],
+                vec!["gpt-*".into(), " gpt-* ".into(), "".into()],
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rec.name, "scope");
+        assert_eq!(rec.allowed_groups, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(rec.allowed_models, vec!["gpt-*".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

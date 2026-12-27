@@ -327,6 +327,28 @@ pub fn run_python_rescue_script(
 // P3: 并发上游 /v1/models 同步 & TOML / 剪贴板批量 Key 解析
 // ════════════════════════════════════════════════════════════════════════════
 
+/// v0.2.560：把分组配置的 `base_url` 归一成「不含尾随 `/`、无首尾空白」的形态；
+/// 空 / 纯空白 / 缺失返回 `None`。常规地址（无空白、无多余尾斜杠）逐字节不变。
+fn normalize_base_url(raw: Option<&str>) -> Option<&str> {
+    let t = raw?.trim().trim_end_matches('/').trim_end();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// 同步上游 `/v1/models` 的完整地址：`base` 已含 `/v1` 后缀时只补 `/models`，
+/// 否则补 `/v1/models`。`base` 会先经 [`normalize_base_url`] 归一。
+fn models_endpoint(base: &str) -> String {
+    let base = normalize_base_url(Some(base)).unwrap_or("");
+    if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    }
+}
+
 pub async fn sync_group_models(ctx: &Ctx, gid: &str) -> Result<Value, String> {
     let snap = ctx.registry.snapshot();
     let grp = snap
@@ -338,19 +360,10 @@ pub async fn sync_group_models(ctx: &Ctx, gid: &str) -> Result<Value, String> {
     let Some(acct) = grp.cfg.accounts.iter().find(|a| !a.key.trim().is_empty()) else {
         return Err(format!("分组 `{gid}` 暂无可用 API Key"));
     };
-    let base = grp
-        .cfg
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("分组 `{gid}` 未配置 base_url"))?
-        .trim_end_matches('/');
-    let url = if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    };
+    // v0.2.560：base_url 归一（trim + 去尾斜杠）与地址拼接抽成纯函数。
+    let base = normalize_base_url(grp.cfg.base_url.as_deref())
+        .ok_or_else(|| format!("分组 `{gid}` 未配置 base_url"))?;
+    let url = models_endpoint(base);
     let client = ctx.http.client(None);
     let resp = client
         .get(&url)
@@ -659,5 +672,44 @@ sk-proj-abcdef1234567890";
         // 正常纯 URL 与带查询串的 URL 逐字节不变。
         let plain = parse_bulk_clipboard_text("https://h.example.com/v1?x=1\nsk-proj-abcdef1234567890");
         assert_eq!(plain[0].url.as_deref(), Some("https://h.example.com/v1?x=1"));
+    }
+
+    // ---- v0.2.560：base_url 归一与 /v1/models 地址拼接纯函数 ----
+    #[test]
+    fn v560_normalize_base_url_and_models_endpoint_edges() {
+        // 常规输入逐字节不变。
+        assert_eq!(
+            normalize_base_url(Some("https://api.example.com")),
+            Some("https://api.example.com")
+        );
+        assert_eq!(
+            normalize_base_url(Some("https://api.example.com/v1")),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(
+            models_endpoint("https://api.example.com"),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint("https://api.example.com/v1"),
+            "https://api.example.com/v1/models"
+        );
+        // 首尾空白与尾随斜杠被剥掉。
+        assert_eq!(
+            normalize_base_url(Some("  https://api.example.com/v1///  ")),
+            Some("https://api.example.com/v1")
+        );
+        // 缺失 / 空 / 纯空白 / 纯斜杠都视作未配置。
+        assert_eq!(normalize_base_url(None), None);
+        assert_eq!(normalize_base_url(Some("")), None);
+        assert_eq!(normalize_base_url(Some("   \t")), None);
+        assert_eq!(normalize_base_url(Some("///")), None);
+        // 带尾斜杠 / 空白的 base 拼接结果与规范化后一致。
+        assert_eq!(
+            models_endpoint(" https://api.example.com/v1/ "),
+            "https://api.example.com/v1/models"
+        );
+        // 空 base 不会 panic，也不会拼出重复斜杠。
+        assert_eq!(models_endpoint(""), "/v1/models");
     }
 }

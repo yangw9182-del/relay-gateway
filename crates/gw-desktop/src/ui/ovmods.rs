@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
+//! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
+//!   NaN / 非有限宽高比较恒 false 不显示），traffic 改走该函数；常规有限输入逐位不变；
+//! - health 环形旁注图例值列 / 键列预算抽成纯逻辑 legend_val_budget（legend_budget × 0.48 下限 24px）与
+//!   legend_key_budget（legend_budget − vwid − 8 下限 8px，值列占满不产生负预算）；health 改走两函数，常规逐位不变；
+//! - 新增纯逻辑单测 2 项 v560_traffic_strip_show_bounds / v560_legend_val_and_key_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：pct_clamp（约 L1182-1189）、traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits /
 //!   detail_tip_cmp_fits（约 L1240-1253）、sla_share_rest（约 L1257-1259）、sla_fail_show（约 L1264-1271）均在原位、行为不变；
@@ -1301,6 +1308,24 @@ fn ops_side_card_h(pad_top: f32, row_h: f32, rows: usize, want_h: f32, avail_h: 
     want.min(want_h).min(avail_h.max(30.0))
 }
 
+/// v0.2.560：traffic 条形视图顶部读数条准入（纯逻辑，便于单测）—— 内容区高 ≥ 96 且宽 ≥ 190 时显示，
+/// 与柱状 / 折线视图（≥ 190px）同口径；宽 / 高非有限或为 NaN 时比较恒 false → 不显示。
+fn traffic_strip_show(width: f32, height: f32) -> bool {
+    height >= 96.0 && width >= 190.0
+}
+
+/// v0.2.560：health 环形旁注图例值列预算（纯逻辑，便于单测）—— legend_budget × 0.48 下限 24px；
+/// 常规宽度与旧内联 `(legend_budget * 0.48).max(24.0)` 逐位一致，NaN 透传由调用方 fit_text 兜底。
+fn legend_val_budget(legend_budget: f32) -> f32 {
+    (legend_budget * 0.48).max(24.0)
+}
+
+/// v0.2.560：health 环形旁注图例键列预算（纯逻辑，便于单测）—— 值列实测宽 vwid 之后剩余宽减 8px 气口，下限 8px；
+/// 极端负值 / 值列超宽时仍保底 8px（不会出现负预算），常规宽度与旧内联逐位一致。
+fn legend_key_budget(legend_budget: f32, vwid: f32) -> f32 {
+    (legend_budget - vwid - 8.0).max(8.0)
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1634,7 +1659,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let mut chart = body;
             // v0.2.525：读数条入口宽度 220 → 190，与柱状 / 折线视图（≥ 190px）同口径 —— 197–221px 窄卡条形视图也显示
             // 成功率 / 失败率 / 峰值桶… 读数条（stat_strip 自带紧排降级与「…」，不挤压下方两行条形）；常规宽度结果不变。
-            if body.height() >= 96.0 && body.width() >= 190.0 {
+            // v0.2.560：准入判定走纯逻辑 traffic_strip_show（NaN / 非有限宽高不显示，常规逐位一致）。
+            if traffic_strip_show(body.width(), body.height()) {
                 let sr = Rect::from_min_max(Pos2::new(body.min.x, body.min.y), Pos2::new(body.max.x, body.min.y + strip_h));
                 ch::stat_strip(p, sr, col, &strip_items);
                 if bucket_compact {
@@ -2764,7 +2790,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.504：值过长时先裁值，键按剩余宽 fit_text，防止窄卡片图例键值重叠。
                 // v0.2.544：极窄图例（legend_budget × 0.48 下限 24px，可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于值预算 →
                 // 新增显式预算 vleg_bud: f32 并按实测宽复检，仍超预算则省略值（键仍保留）；常规宽度像素不变。
-                let vleg_bud: f32 = (legend_budget * 0.48).max(24.0);
+                // v0.2.560：值 / 键预算走纯逻辑 legend_val_budget / legend_key_budget（常规逐位一致）。
+                let vleg_bud: f32 = legend_val_budget(legend_budget);
                 let vt_raw = fit_text(p, &v, vleg_bud, &vf_leg);
                 let vt: String = if pt::tw(p, &vt_raw, &vf_leg) <= vleg_bud { vt_raw } else { String::new() };
                 let vwid = pt::tw(p, &vt, &vf_leg);
@@ -2772,7 +2799,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // 旧下限会把键推过自己的可用宽与值首相碰；8px 与 fit_text 调用方其它处同口径（常规宽度预算 ≥ 20px 不变）。
                 // v0.2.539：极窄图例（k_budget 下限 8px，可能 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越过键预算压到值首 →
                 // 键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度（键完整或正常截断 ≤ 预算）像素不变。
-                let k_budget = (legend_budget - vwid - 8.0).max(8.0);
+                let k_budget = legend_key_budget(legend_budget, vwid);
                 let k_raw = fit_text(p, k, k_budget, &kf);
                 let kt: String = if pt::tw(p, &k_raw, &kf) <= k_budget { k_raw } else { String::new() };
                 // v0.2.513：深色主题图例键名用 tip_sub_c（向 ink 靠拢少许），极暗底 10.8pt 更清晰；浅色保持 muted。
@@ -3565,5 +3592,36 @@ mod tests {
         // 极矮可用高（avail_h 10 < 30）：夹在 30 内；0 行退化为 pad_top×2 = 18（不再按 1 行 41 撑高）。
         assert_eq!(ops_side_card_h(9.0, 23.0, 6, 300.0, 10.0), 30.0);
         assert_eq!(ops_side_card_h(9.0, 23.0, 0, 156.0, 120.0), 18.0);
+    }
+
+    #[test]
+    fn v560_traffic_strip_show_bounds() {
+        // traffic_strip_show：高 ≥ 96 且宽 ≥ 190 才显示，恰在门槛上为真。
+        assert!(traffic_strip_show(190.0, 96.0));
+        assert!(traffic_strip_show(320.0, 140.0));
+        assert!(!traffic_strip_show(189.9, 96.0));
+        assert!(!traffic_strip_show(190.0, 95.9));
+        // NaN / 非有限 → 比较恒 false，不显示。
+        assert!(!traffic_strip_show(f32::NAN, 100.0));
+        assert!(!traffic_strip_show(200.0, f32::NAN));
+        assert!(!traffic_strip_show(f32::INFINITY, 100.0));
+        assert!(!traffic_strip_show(200.0, f32::INFINITY));
+    }
+
+    #[test]
+    fn v560_legend_val_and_key_budget_bounds() {
+        // legend_val_budget：budget × 0.48，下限 24px。100 × 0.48 = 48；40 × 0.48 = 19.2 → 24。
+        assert_eq!(legend_val_budget(100.0), 48.0);
+        assert_eq!(legend_val_budget(40.0), 24.0);
+        assert_eq!(legend_val_budget(0.0), 24.0);
+        assert_eq!(legend_val_budget(-50.0), 24.0);
+        // 浮点近似：60 × 0.48 = 28.8（f32 精度内）。
+        assert!((legend_val_budget(60.0) - 28.8).abs() < 1e-4);
+        // legend_key_budget：budget − vwid − 8，下限 8px。100 − 40 − 8 = 52；20 − 0 − 8 = 12。
+        assert_eq!(legend_key_budget(100.0, 40.0), 52.0);
+        assert_eq!(legend_key_budget(20.0, 0.0), 12.0);
+        // 值列占满或超宽 → 下限 8px（不产生负预算）。
+        assert_eq!(legend_key_budget(100.0, 100.0), 8.0);
+        assert_eq!(legend_key_budget(100.0, 200.0), 8.0);
     }
 }

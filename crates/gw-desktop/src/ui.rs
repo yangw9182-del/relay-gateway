@@ -34,6 +34,7 @@
 //! - v0.2.557：细节打磨 —— 信息芯片（kv）值宽预算下限由 120px 放宽到随容器可用宽收敛（`(available_width − 64).clamp(0, 520)` 替代 `clamp(120, 520)`），极窄容器下超长值不再被迫按 120px 预算截断而顶出芯片右缘；常规宽度预算不变（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.558：边界缺陷修补（3 处）—— ① 下拉弹层（dropdown）由最长选项撑宽时的预留常量 42→46（Frame 内边距 5 + 描边 1 左右共 12，文本起笔 12、右留 22），修正预算比选项实测宽少 4px 导致最长项被 fit_text 误截掉末字补「…」；按钮更宽或触发 360 上限时不变。② 分页条页码主数字按胶囊右缘预算用 fit_text 截断（旧版只约束「/ N 页」尾注，超长页码会越出 72px 胶囊压到「上一页」），常规 1-3 位页码原文与位置完全不变，完整页码仍由胶囊悬停提示给出。③ 空态骨架条宽下限 `(available_width − 8).max(72)` 的固定 72px 改为 `.max(0.0)`，极窄容器下不再反向顶出右缘，常规宽度三档宽不变（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸语义与 tooltip 文案不变）。
 //! - v0.2.559：边界缺陷修补（3 处）—— ① 规格行（spec_rows）与设置页系统信息规格行（同款自绘行）右对齐值列预算由固定 66% 行宽改为 `min(66% 行宽, 行宽 − 键名实测宽 − 10)`（下限 0，旧版 66% 未让键名，极窄卡下值会压到左侧键名上）；常规宽度（键名 + 8 + 66% ≤ 行宽）预算仍为 66%，截断结果与位置逐像素不变。② 生态页来源统计行（byp）供应商名称预算补按右侧「N 次 · x%」元信息实测宽收敛（行右锚点 − 30 左缘再留 8px 间隙），极窄卡下长名不再伸到元信息下方；常规宽度 42% 预算更紧时截断结果不变。③ 总览「最近调用」卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `r.width − 4`，极窄卡下不再越过卡片右缘（extra.rs，常规宽度仍为 82）；沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.560：边界缺陷修补（3 处）—— ① 右对齐截断 fit_right / fit_text_right 补 NaN 预算守卫（旧版 `maxw = NaN` 时比较全 false，一路落到兜底返回「…」越过列界）；现直接返回空串，其余有限 / 无穷输入行为不变。② 规格行（spec_rows）与设置页系统信息规格行的值列预算公式抽为纯函数 `v560_spec_val_bud`，行宽 / 键宽非有限时归 0（不绘制值），常规宽度公式逐像素不变。③ 信息芯片 kv 值宽预算 `(available_width − 64).clamp(0, 520)` 抽为纯函数 `v560_kv_max_v`，可用宽为 NaN 时归 0（旧版 clamp 对 NaN 原样返回 NaN，超长值不会被截断）；常规宽度不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -3957,8 +3958,28 @@ fn fmt_money(v: f64) -> String {
     format!("{}{}.{:02}", if neg { "-" } else { "" }, group_num(whole), frac)
 }
 
+/// v0.2.560：规格行值列预算（行宽 × 66% 与 行宽 − 键宽 − 10 取小，下限 0）；非有限输入归 0。
+fn v560_spec_val_bud(row_w: f32, key_w: f32) -> f32 {
+    if !row_w.is_finite() || !key_w.is_finite() {
+        return 0.0;
+    }
+    (row_w * 0.66).min(row_w - (key_w + 10.0)).max(0.0)
+}
+
+/// v0.2.560：信息芯片值宽预算（可用宽 − 64，夹在 [0, 520]）；NaN 可用宽归 0（避免旧版 clamp 把 NaN 原样传出）。
+fn v560_kv_max_v(avail_w: f32) -> f32 {
+    if avail_w.is_nan() {
+        return 0.0;
+    }
+    (avail_w - 64.0).clamp(0.0, 520.0)
+}
+
 /// v0.2.367：右对齐长文本截断（超出 maxw 用省略号）。
 fn fit_right(p: &egui::Painter, s: &str, font: &FontId, maxw: f32) -> String {
+    // v0.2.560：NaN 预算旧版所有比较全 false，会落到兜底返回「…」越界；直接返回空串（有限 / 无穷宽行为不变）。
+    if maxw.is_nan() {
+        return String::new();
+    }
     if pt::tw(p, s, font) <= maxw {
         return s.to_string();
     }
@@ -3980,6 +4001,10 @@ fn fit_right(p: &egui::Painter, s: &str, font: &FontId, maxw: f32) -> String {
 
 /// v0.2.368：字符串版右对齐截断（按 char 边界加省略号）。
 fn fit_text_right(p: &egui::Painter, s: &str, maxw: f32, font: &FontId) -> String {
+    // v0.2.560：与 fit_right 同步的 NaN 预算守卫（直接返回空串，有限 / 无穷宽行为不变）。
+    if maxw.is_nan() {
+        return String::new();
+    }
     if pt::tw(p, s, font) <= maxw {
         return s.to_string();
     }
@@ -4029,7 +4054,8 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
         // 极窄容器下右对齐值会压到左侧键名上）；常规宽度（键名 + 8 + 66% 预算仍 ≤ 行宽）预算仍为 66% 宽、逐像素不变。
         p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), pt::mix(col.muted, col.ink, 0.35 * hv));
         let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
-        let val_bud = (rr.width() * 0.66).min(rr.width() - (pt::tw(&p, k, &pt::bold_font(11.8)) + 10.0)).max(0.0);
+        // v0.2.560：预算公式抽为纯函数 v560_spec_val_bud（常规宽度逐像素不变，非有限输入归 0）。
+        let val_bud = v560_spec_val_bud(rr.width(), pt::tw(&p, k, &pt::bold_font(11.8)));
         let show = fit_right(&p, v, &vf, val_bud);
         p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
         let _ = rresp.on_hover_text(format!("{}：{}", k, v));
@@ -4047,7 +4073,8 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
 fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     let dark = col.dark;
     // v0.2.557：窄容器防溢出 —— 值宽预算下限不再写死 120px（极窄卡下会超出可用区），改为随真实可用宽收敛；常规宽度（可用宽 − 64 ≥ 120）预算与旧版一致。
-    let max_v = (ui.available_width() - 64.0).clamp(0.0, 520.0);
+    // v0.2.560：预算抽为纯函数 v560_kv_max_v（NaN 可用宽归 0，其余输入结果不变）。
+    let max_v = v560_kv_max_v(ui.available_width());
     // v0.2.543：值为空 / 纯空白时改显示「—」降 muted 并给出空值悬停说明，不再渲染空白芯片与空提示；有值时文案与提示逐字不变。
     let v_empty = v.trim().is_empty();
     let vshow = if v_empty { "—".to_string() } else { trunc(v, if dark { 96 } else { 96 }) };
@@ -10678,7 +10705,8 @@ impl NativeApp {
                             // 常规宽度（键名 + 8 + 66% 预算 ≤ 行宽）预算仍为 66% 宽、逐像素不变。
                             p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), pt::mix(col.muted, col.ink, 0.35 * hv));
                             let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
-                            let val_bud = (rr.width() * 0.66).min(rr.width() - (pt::tw(&p, k, &pt::bold_font(11.8)) + 10.0)).max(0.0);
+                            // v0.2.560：与 spec_rows 共用纯函数 v560_spec_val_bud。
+                            let val_bud = v560_spec_val_bud(rr.width(), pt::tw(&p, k, &pt::bold_font(11.8)));
                             let show = fit_right(&p, v, &vf, val_bud);
                             p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
                             let _ = resp.on_hover_text(v.as_str());
@@ -11503,4 +11531,50 @@ fn validate_config(p: &std::path::Path) -> Result<(), String> {
         return Err("文件里没有 groups 字段，看起来不是 gateway_config.json".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v560_spec_val_bud_branches() {
+        // 常规宽 360、键宽 60：min(360×0.66=237.6, 360−70=290) = 237.6。
+        assert!((v560_spec_val_bud(360.0, 60.0) - 237.6).abs() < 1e-3);
+        // 键名很宽：键宽 250 → min(237.6, 360−260=100) = 100（让键名）。
+        assert!((v560_spec_val_bud(360.0, 250.0) - 100.0).abs() < 1e-3);
+        // 极窄：行宽 80、键宽 60 → min(52.8, 10) = 10。
+        assert!((v560_spec_val_bud(80.0, 60.0) - 10.0).abs() < 1e-3);
+        // 键宽超出行宽：行宽 40、键宽 60 → min(26.4, −30) → 0。
+        assert_eq!(v560_spec_val_bud(40.0, 60.0), 0.0);
+        // 零 / 负行宽：键宽 0 → min(0, 0) = 0；负行宽 → 0。
+        assert_eq!(v560_spec_val_bud(0.0, 0.0), 0.0);
+        assert_eq!(v560_spec_val_bud(-50.0, 0.0), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v560_spec_val_bud(f32::NAN, 60.0), 0.0);
+        assert_eq!(v560_spec_val_bud(360.0, f32::NAN), 0.0);
+        assert_eq!(v560_spec_val_bud(f32::INFINITY, 60.0), 0.0);
+        assert_eq!(v560_spec_val_bud(360.0, f32::INFINITY), 0.0);
+        // 临界：键名恰好占满（行宽 100、键宽 90 → 行宽−键宽−10 = 0）。
+        assert_eq!(v560_spec_val_bud(100.0, 90.0), 0.0);
+    }
+
+    #[test]
+    fn v560_kv_max_v_branches() {
+        // 常规：可用宽 300 → 300 − 64 = 236。
+        assert_eq!(v560_kv_max_v(300.0), 236.0);
+        // 宽容器上限 520：可用宽 1000 → 936 → 夹到 520。
+        assert_eq!(v560_kv_max_v(1000.0), 520.0);
+        // 临界：可用宽 584 → 520。
+        assert_eq!(v560_kv_max_v(584.0), 520.0);
+        // 窄容器下限 0：可用宽 64 → 0；可用宽 20 → −44 → 0。
+        assert_eq!(v560_kv_max_v(64.0), 0.0);
+        assert_eq!(v560_kv_max_v(20.0), 0.0);
+        // 负可用宽 → 0。
+        assert_eq!(v560_kv_max_v(-100.0), 0.0);
+        // NaN 可用宽归 0（旧版 clamp 原样返回 NaN）；+∞ 仍夹到 520（与 clamp 一致）。
+        assert_eq!(v560_kv_max_v(f32::NAN), 0.0);
+        assert_eq!(v560_kv_max_v(f32::INFINITY), 520.0);
+        assert_eq!(v560_kv_max_v(f32::NEG_INFINITY), 0.0);
+    }
 }

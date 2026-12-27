@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
+//!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
+//! - 环形图分段缝隙角抽成纯函数 donut_gap_min（gap.min(deg × 0.45)，负 deg 归 0，恰为 0 归 +0.0）：极窄 / 退化负 deg 不再产生反向弧角；
+//! - 环形图悬停读数占比抽成纯函数 donut_hover_pct（total > 0 时取 share × 100、夹在 0–100，非有限 / 负值回落 0，负零归 +0.0）：
+//!   极窄卡片下中心「占比 x.x%」不再出现 NaN% / 负占比；常规占比（0–100 有限值）与旧式逐位一致；
+//! - 折线悬停浮层纵向定位抽成纯函数 line2_tip_place_y（与 line_tip_place_y 同口径的单锚点版，任一端非有限回落 rect.min.y + 1）；
+//! - 新增纯逻辑单测 1 项 v560_donut_gap_min_and_hover_pct_bounds 覆盖两函数常规 / 退化边界，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：donut_angle_rel（约 L2034-2040）、donut_seg_hit（约 L2044-2046）、plot_hover_hit 均在原位、行为不变；
 //! - 柱状图悬停列下标折算抽成纯函数 vbar_hover_col（约 L2736-2745），vbar 改走该函数：n == 0、slot 非正 / 非有限、
@@ -2053,6 +2061,31 @@ fn donut_seg_hit(rel: f32, from: f32, to: f32) -> bool {
     rel >= from && rel < to
 }
 
+/// v0.2.560：环形图分段缝隙角（纯逻辑，便于单测）—— 取 gap 与 deg × 0.45 的较小值，负 deg 不再产生负缝隙角，
+/// 结果恰为 0 归 +0.0（-0.0 不再作为弧角偏移进入 angles）；常规正 deg 与旧内联 `gap.min(deg * 0.45)` 逐位一致；
+/// gap 为 NaN 时按 f32::min 语义回落 deg × 0.45，deg 为 NaN 时回落 gap。
+fn donut_gap_min(gap: f32, deg: f32) -> f32 {
+    let g = deg * 0.45;
+    let r = if g < 0.0 { 0.0 } else { gap.min(g) };
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// v0.2.560：环形图悬停读数占比（纯逻辑，便于单测）—— total 有限且 > 0 时取 share × 100，夹在 0–100；
+/// 结果为 0 归 +0.0；total 非正 / 非有限或结果为 NaN 时回落 0.0（不再出现 NaN% 或负占比）；常规 0–100 占比与旧式逐位一致。
+fn donut_hover_pct(total: f64, share: f64) -> f32 {
+    if total.is_finite() && total > 0.0 {
+        let p = share * 100.0;
+        if p.is_finite() {
+            let c = p.clamp(0.0, 100.0) as f32;
+            if c == 0.0 { 0.0 } else { c }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
 /// 环形图：底部全集环 + 平涂分段 + 圆角端点发光帽 + 中心大读数 / 小副文；悬停某段时该段加亮并在中心切换显示段值。
 pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f64, Color32)], center_main: &str, center_sub: &str, col: &Colors) {
     let dark = col.dark;
@@ -2116,7 +2149,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             if full_ring {
                 angles.push((start, start + deg));
             } else {
-                let g = gap.min(deg * 0.45);
+                // v0.2.560：缝隙角走纯逻辑 donut_gap_min（负 deg 不再产生反向弧角，常规正 deg 逐位一致）。
+                let g = donut_gap_min(gap, deg);
                 angles.push((start + g * 0.5, start + deg - g * 0.5));
             }
             start += deg;
@@ -2357,7 +2391,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     if let Some(di) = hov_disp {
         let (dv, dc) = segs[di];
         let v = clean(dv);
-        let pct = if total > 0.0 { (share_of(dv) * 100.0) as f32 } else { 0.0 };
+        // v0.2.560：悬停占比走纯逻辑 donut_hover_pct（夹在 0–100、NaN / 负占比回落 0.0、负零归 +0.0）。
+        let pct = donut_hover_pct(total, share_of(dv));
         let c = dc;
         let hov_a = hov_vis.clamp(0.0, 1.0);
         if hov_a > 0.01 {
@@ -2760,6 +2795,25 @@ fn line_hover_idx(hp_x: f32, plot_min_x: f32, plot_w: f32, n: usize) -> Option<u
     }
     let i = (((hp_x - plot_min_x) / plot_w.max(1.0)) * (n - 1) as f32).round() as usize;
     Some(i.min(n - 1))
+}
+
+/// v0.2.560：双线折线图悬停浮层纵向定位（纯逻辑，便于单测）—— 与 line_tip_place_y 同口径的两行夹紧：
+/// 先 (anchor_y − (tip_h + 8)) 夹在 [plot_min_y − 4, max(rect.max.y − tip_h − 2, plot_min_y − 4)]，再夹在 [rect.min.y + 1, max(rect.max.y − tip_h − 1, rect.min.y + 1)]；
+/// 任一端非有限或 tip_h 为负时回落 rect.min.y + 1（旧式 NaN 经 max/min/clamp 会漏出 NaN 的 y 坐标）；常规有限输入逐位一致。
+fn line2_tip_place_y(rect: Rect, anchor_y: f32, plot_min_y: f32, tip_h: f32) -> f32 {
+    let lo0 = plot_min_y - 4.0;
+    let lo1 = rect.min.y + 1.0;
+    if !anchor_y.is_finite() || !lo0.is_finite() || !tip_h.is_finite() || tip_h < 0.0 || !rect.min.y.is_finite() || !rect.max.y.is_finite() || !lo1.is_finite() {
+        return lo1;
+    }
+    let hi0 = (rect.max.y - tip_h - 2.0).max(lo0);
+    let by = (anchor_y - (tip_h + 8.0)).max(lo0).min(hi0);
+    let hi1 = (rect.max.y - tip_h - 1.0).max(lo1);
+    if lo1 > hi1 {
+        lo1
+    } else {
+        by.clamp(lo1, hi1)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3192,8 +3246,8 @@ fn line_chart2_impl(
             // 不再固定 38/52px 越出卡片底边；常规高度结果不变。
             let full_h: f32 = if empty_bucket { 26.0 } else if cmp_txt.is_some() { 52.0 } else { 38.0 };
             let tip_h = full_h.min((rect.height() - 2.0).min(rect.height()).max(10.0));
-            let by = (okr[i].y.min(flr[i].y) - (tip_h + 8.0)).max(plot.min.y - 4.0).min((rect.max.y - tip_h - 2.0).max(plot.min.y - 4.0));
-            let by = by.clamp(rect.min.y + 1.0, (rect.max.y - tip_h - 1.0).max(rect.min.y + 1.0));
+            // v0.2.560：两行夹紧走纯逻辑 line2_tip_place_y（锚点非有限回落顶边 +1，常规逐位一致）。
+            let by = line2_tip_place_y(rect, okr[i].y.min(flr[i].y), plot.min.y, tip_h);
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, tip_h));
             let br = glass_tip(p, br, col, col.accent, 7);
             // v0.2.523：色点可见性 / 文本起点 / 截断预算在 br 就位后按实际浮层宽与 rect 宽共同判定（narrow_tip 已在宽度预算处求得）。
@@ -4030,5 +4084,54 @@ mod tests {
         assert_eq!(line_hover_idx(60.0, 10.0, -5.0, 5), None);
         assert_eq!(line_hover_idx(60.0, 10.0, f32::NAN, 5), None);
         assert_eq!(line_hover_idx(f32::NAN, 10.0, 100.0, 5), None);
+    }
+
+    #[test]
+    fn v560_donut_gap_min_and_hover_pct_bounds() {
+        // donut_gap_min(gap, deg)：取 gap 与 deg × 0.45 较小值；deg 足够大时封顶 gap。
+        assert_eq!(donut_gap_min(2.2, 10.0), 2.2);
+        assert_eq!(donut_gap_min(2.2, 4.0), 1.8);
+        // deg 0 → 0；负 deg 不再产生负缝隙角（旧式 gap.min(负值) 为负）；-0.0 参与乘法得 -0.0，结果 +0.0。
+        assert_eq!(donut_gap_min(2.2, 0.0), 0.0);
+        assert_eq!(donut_gap_min(2.2, -10.0), 0.0);
+        assert_eq!(donut_gap_min(2.2, -0.0).to_bits(), 0.0f32.to_bits());
+        // gap 为 NaN：f32::min 语义回落 deg × 0.45 = 4.5；deg 为 NaN：回落 gap 2.2。
+        assert_eq!(donut_gap_min(f32::NAN, 10.0), 4.5);
+        assert_eq!(donut_gap_min(2.2, f32::NAN), 2.2);
+        // gap 为负 / -0.0：min 取更小值，恰为 0 归 +0.0。
+        assert_eq!(donut_gap_min(-1.0, 10.0), -1.0);
+        assert_eq!(donut_gap_min(-0.0, 10.0).to_bits(), 0.0f32.to_bits());
+        // donut_hover_pct(total, share)：常规占比 × 100。
+        assert_eq!(donut_hover_pct(100.0, 0.25), 25.0);
+        assert_eq!(donut_hover_pct(1.0, 1.0), 100.0);
+        // 越界占比夹到 0–100；负占比夹到 0；share 为 NaN 或溢出为 +Inf 时回落 0.0。
+        assert_eq!(donut_hover_pct(100.0, 1.5), 100.0);
+        assert_eq!(donut_hover_pct(100.0, -0.5), 0.0);
+        assert_eq!(donut_hover_pct(100.0, f32::NAN as f64), 0.0);
+        assert_eq!(donut_hover_pct(100.0, f64::INFINITY), 0.0);
+        // total 非正 / 非有限无占比（与旧式 total > 0 门控同口径）。
+        assert_eq!(donut_hover_pct(0.0, 0.5), 0.0);
+        assert_eq!(donut_hover_pct(-5.0, 0.5), 0.0);
+        assert_eq!(donut_hover_pct(f64::NAN, 0.5), 0.0);
+        assert_eq!(donut_hover_pct(f64::INFINITY, 0.5), 0.0);
+        // 负零占比归 +0.0。
+        assert_eq!(donut_hover_pct(100.0, -0.0).to_bits(), 0.0f32.to_bits());
+        // line2_tip_place_y：常规 rect (0,0)-(200,100)、plot.min.y 20、tip_h 38、锚点 y 80 → 80 − 46 = 34，夹在 [−4, 60] → 34，再夹 [1, 61] → 34。
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0));
+        assert_eq!(line2_tip_place_y(rect, 80.0, 20.0, 38.0), 34.0);
+        // 锚点贴近顶边：plot.min.y − 4 = 16 托底 → 5 − 46 = −41 → max(16) = 16 → 再夹 [1, 61] → 16。
+        assert_eq!(line2_tip_place_y(rect, 5.0, 20.0, 38.0), 16.0);
+        // plot.min.y 贴近 rect 顶边（lo0 = −2 < lo1 = 1）：第一夹紧得 −2，第二夹紧抬回 rect.min.y + 1 = 1。
+        assert_eq!(line2_tip_place_y(rect, 5.0, 2.0, 38.0), 1.0);
+        // 锚点低于底边：锚点 95 → 95 − 46 = 49，夹 [−4, 60] → 49，再夹 [1, 61] → 49。
+        assert_eq!(line2_tip_place_y(rect, 95.0, 20.0, 38.0), 49.0);
+        // 锚点为 NaN / +Inf / −Inf 或 tip_h 为 NaN / 负 → 回落 rect.min.y + 1 = 1.0。
+        assert_eq!(line2_tip_place_y(rect, f32::NAN, 20.0, 38.0), 1.0);
+        assert_eq!(line2_tip_place_y(rect, f32::INFINITY, 20.0, 38.0), 1.0);
+        assert_eq!(line2_tip_place_y(rect, f32::NEG_INFINITY, 20.0, 38.0), 1.0);
+        assert_eq!(line2_tip_place_y(rect, 80.0, 20.0, f32::NAN), 1.0);
+        assert_eq!(line2_tip_place_y(rect, 80.0, 20.0, -3.0), 1.0);
+        // 浮点近似值校验：锚点 80.3 → 80.3 − 46 = 34.3（f32 精度内）。
+        assert!((line2_tip_place_y(rect, 80.3, 20.0, 38.0) - 34.3).abs() < 1e-4);
     }
 }

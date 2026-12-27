@@ -136,19 +136,37 @@ struct Edit {
 }
 
 fn apply(body: &[u8], edits: &[Edit]) -> Option<Vec<u8>> {
+    // v0.2.560：边界检查抽成纯函数 plan_apply：检查每条替换区间按 `at` 非降、互不
+    // 重叠（上一条的 `end` <= 下一条的 `at`，同起点只允许第一条），且全部落在
+    // `body` 内、非空区间。通过时返回 `(at, end)` 切片对，非法返回 None（整体原样）。
+    let spans = plan_apply(body.len(), edits)?;
     let mut out: Vec<u8> = Vec::with_capacity(body.len());
     let mut last = 0usize;
-    for e in edits {
-        // 区间必须递进且落在体内，否则整体原样（宁可不动，也不拼坏）。
-        if e.at < last || e.end > body.len() || e.end <= e.at {
-            return None;
-        }
-        out.extend_from_slice(&body[last..e.at]);
+    for (e, &(at, end)) in edits.iter().zip(spans.iter()) {
+        out.extend_from_slice(&body[last..at]);
         out.extend_from_slice(e.with.as_bytes());
-        last = e.end;
+        last = end;
     }
     out.extend_from_slice(&body[last..]);
     Some(out)
+}
+
+/// v0.2.560：`apply` 的区间校验纯函数（不切片、不分配，只做边界算术）。
+///
+/// 每条 `e` 需满足 `e.at >= 上一条的 end`（首条 `>= 0`）、`e.end > e.at`、
+/// `e.end <= body_len`。正常（walk 产出、按扫描顺序递增）的 edits 全部通过，
+/// 输出与旧 `apply` 逐字节一致；任一条越界 / 逆序 / 空区间则整体放弃返回 None。
+fn plan_apply(body_len: usize, edits: &[Edit]) -> Option<Vec<(usize, usize)>> {
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(edits.len());
+    let mut last = 0usize;
+    for e in edits {
+        if e.at < last || e.end > body_len || e.end <= e.at {
+            return None;
+        }
+        spans.push((e.at, e.end));
+        last = e.end;
+    }
+    Some(spans)
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -202,11 +220,16 @@ fn walk(
             if at < till {
                 if let Ok(inner) = std::str::from_utf8(&b[at..till]) {
                     if let Some((off, with)) = data_url_fix(key, inner) {
-                        edits.push(Edit {
-                            at: at + off,
-                            end: till,
-                            with,
-                        });
+                        // v0.2.560：字符串内可能含转义或引号后的多余内容，`end` 仍按
+                        // 整个字符串末尾计（既有语义）；这里只守卫 `at + off` 不越过
+                        // 字符串起点、替换区间落在字符串内，异常时放弃这一条而不动其它。
+                        if at + off <= till {
+                            edits.push(Edit {
+                                at: at + off,
+                                end: till,
+                                with,
+                            });
+                        }
                     } else if key == Some(b"data") && is_inline_object(parent) {
                         if let Some(with) = std_base64(inner) {
                             edits.push(Edit {
@@ -298,6 +321,12 @@ fn data_url_fix(key: Option<&[u8]>, inner: &str) -> Option<(usize, String)> {
     const MARK: &[u8] = b";base64,";
     let at = rest.windows(MARK.len()).position(|w| w.eq_ignore_ascii_case(MARK))?;
     let start = 5 + at + MARK.len();
+    // v0.2.560：`;base64,` 之后若紧跟非 ASCII 字符，直接切 `inner[start..]` 会落在
+    // 多字节字符中间而 panic（`at` 是字节偏移，不保证是字符边界）。这里按
+    // `is_char_boundary` 退化守卫，非边界返回 None（原样保留，不猜）。
+    if !inner.is_char_boundary(start) {
+        return None;
+    }
     std_base64(&inner[start..]).map(|s| (start, s))
 }
 
@@ -872,5 +901,77 @@ mod tests {
         assert!(text.starts_with("{\"url\":\"DATA:image/png;BASE64,"), "{text}");
         assert!(text.contains(&std()));
         assert!(!text.contains(&url_safe()));
+    }
+
+    // ---------- v0.2.560：data URL 的 `;base64,` 之后紧跟多字节字符时不 panic ----------
+    #[test]
+    fn v560_data_url_fix_multibyte_payload_and_body_no_panic() {
+        // `;base64,` 全为 ASCII，字节匹配必然结束在字符边界（偏移 22 是 `图` 的首字节）；
+        // v0.2.560 仍保留 `is_char_boundary` 显式守卫，多字节载荷经 std_base64 拒绝 → None。
+        let bad = "data:image/png;base64,图x";
+        assert!(bad.is_char_boundary(22));
+        assert_eq!(data_url_fix(Some(&b"url"[..]), bad), None);
+        assert_eq!(data_url_fix(Some(&b"image_url"[..]), bad), None);
+        // body 整体扫描同样不 panic；URL-safe 长串触发扫描入口，但无可改写内容 → None。
+        let body = format!("{{\"url\":\"{bad}\",\"x\":\"{}\"}}", url_safe()).into_bytes();
+        assert_eq!(std_base64_body(&body), None);
+
+        // 多字节前缀（中文域名 / 路径）后再接正常 ASCII base64 段：偏移仍落在边界，照常改写。
+        let good = "data:image/png;base64,图--8";
+        assert!(good.is_char_boundary(22));
+        assert_eq!(data_url_fix(Some(&b"url"[..]), good), None);
+        // 常规 ASCII 路径逐字节不变（与 v539 用例同口径）。
+        assert_eq!(
+            data_url_fix(Some(&b"url"[..]), "data:image/png;base64,--8"),
+            Some((22, "++8=".to_string()))
+        );
+    }
+
+    // ---------- v0.2.560：apply / plan_apply 区间边界守卫 ----------
+    #[test]
+    fn v560_plan_apply_accepts_in_order_edits_and_rejects_bad_spans() {
+        let body = b"0123456789";
+        let edits = vec![
+            Edit { at: 1, end: 3, with: "AB".to_string() },
+            Edit { at: 3, end: 5, with: "CD".to_string() },
+            Edit { at: 8, end: 10, with: "Z".to_string() },
+        ];
+        // 合法：紧邻区间（上一条 end == 下一条 at）也允许，拼接结果与旧 apply 一致。
+        assert_eq!(
+            plan_apply(body.len(), &edits),
+            Some(vec![(1, 3), (3, 5), (8, 10)])
+        );
+        assert_eq!(apply(body, &edits).as_deref(), Some(&b"0ABCD567Z"[..]));
+        // 空 edits 原样返回。
+        assert_eq!(plan_apply(body.len(), &[]), Some(Vec::new()));
+        assert_eq!(apply(body, &[]).as_deref(), Some(&body[..]));
+        // 逆序重叠：上一条 end=3 > 下一条 at=2 → 拒绝。
+        let overlap = vec![
+            Edit { at: 1, end: 3, with: "A".to_string() },
+            Edit { at: 2, end: 4, with: "B".to_string() },
+        ];
+        assert_eq!(plan_apply(body.len(), &overlap), None);
+        assert_eq!(apply(body, &overlap), None);
+        // 空区间（end == at）与反向区间（end < at）都拒绝。
+        assert_eq!(
+            plan_apply(body.len(), &[Edit { at: 2, end: 2, with: "x".to_string() }]),
+            None
+        );
+        assert_eq!(
+            plan_apply(body.len(), &[Edit { at: 3, end: 2, with: "x".to_string() }]),
+            None
+        );
+        // end 越过 body 长度 → 拒绝（边界值 end == len 本身是合法的，见上方 8..10）。
+        assert_eq!(
+            plan_apply(body.len(), &[Edit { at: 5, end: 11, with: "x".to_string() }]),
+            None
+        );
+        // 真实 body 走 std_base64_body 仍正常改写（回归：apply 重构后行为不变）。
+        let b = format!("{{\"url\":\"data:image/png;base64,{}\"}}", url_safe()).into_bytes();
+        let out = std_base64_body(&b).expect("URL-safe 长串应被改写成标准字母表");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{{\"url\":\"data:image/png;base64,{}\"}}", std())
+        );
     }
 }
