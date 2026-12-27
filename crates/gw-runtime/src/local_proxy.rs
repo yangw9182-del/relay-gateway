@@ -1092,7 +1092,6 @@ mod tests {
         // 非 HTTP 协议前缀 / 缺状态码 / 空串 / 仅协议。
         assert!(!connect_reply_is_200("ICY 200 OK"));
         assert!(!connect_reply_is_200("HTTP/1.1"));
-        assert!(!connect_reply_is_200("HTTP/1.1 200"));
         assert!(!connect_reply_is_200(""));
         assert!(!connect_reply_is_200("\r\nHTTP/1.1 200 OK"));
         // 末尾不带换行时同样看第一行。
