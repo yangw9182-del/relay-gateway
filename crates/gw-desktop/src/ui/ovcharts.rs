@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.558 未回退：donut_angle_rel（约 L2034-2040）、donut_seg_hit（约 L2044-2046）、plot_hover_hit 均在原位、行为不变；
+//! - 柱状图悬停列下标折算抽成纯函数 vbar_hover_col（约 L2736-2745），vbar 改走该函数：n == 0、slot 非正 / 非有限、
+//!   hp.x / plot.min.x 非有限时返回 None（旧式 NaN / 负 slot 转 usize 饱和为 0，静默误命中第 0 列）；常规有限输入逐位不变；
+//! - 折线图悬停点下标折算抽成纯函数 line_hover_idx（约 L2749-2756），line_chart_impl 与 line_chart2_impl 共用：
+//!   n == 0、plot 宽非正 / 非有限、hp.x 非有限时返回 None（旧式 NaN 转 usize 饱和为 0 误命中首点）；常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v559_vbar_hover_col_and_line_hover_idx_boundaries 覆盖两函数常规 / 边界 / 退化输入，不引入 egui 运行期依赖。
 //! v0.2.558：图表第六十二轮低风险打磨（复核 v0.2.557 无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.557 未回退：line_plot_degenerate（约 L2509-2511）、vbar_peak_idx / vbar_peak_pill_allowed / vbar_bar_h
 //!   （约 L2515-2543）、line_tip_place_y（约 L2548-2552）均在原位、行为不变；
@@ -1561,7 +1568,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         .filter(|hp| hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= rect.min.y && hp.y < rect.max.y)
         // v0.2.531：列宽分母下限 1.0 → 0.001 —— 极窄图密集柱（slot < 1px，如 n > plot.width）时旧式按 1px 折算会把右侧多数柱全部映射到末列，
         // 悬停命中错位；slot > 0 恒成立（plot.width > 0），下限 0.001 仅防除零，常规 slot ≥ 1 结果不变。
-        .map(|hp| (((hp.x - plot.min.x) / slot.max(0.001)).floor() as usize).min(n - 1));
+        // v0.2.559：列下标折算抽成纯逻辑 vbar_hover_col（常规逐位一致；非有限 / 非正 slot / n == 0 返回 None）。
+        .and_then(|hp| vbar_hover_col(hp.x, plot.min.x, slot, n));
     // v0.2.504：悬停高亮 120ms 缓动 —— 每个槽位独立记忆悬停权重（先为全部槽位建立 0 态，
     // 首次悬停即可从 0 平滑升到 1）；animate_bool_with_time 只在过渡期间自行请求重绘，
     // 过渡结束后的静止悬停不再产生任何重绘帧（零常驻动画）。
@@ -2733,6 +2741,27 @@ fn plot_hover_hit(plot: Rect, hp: Pos2) -> bool {
     hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= plot.min.y && hp.y < plot.max.y
 }
 
+/// v0.2.559：柱状图悬停列下标（纯逻辑，便于单测）—— 按 (hp_x − plot_min_x) / slot 向下取整并夹到 [0, n − 1]；
+/// slot 仍以 max(0.001) 作分母下限（v0.2.531 口径）；n == 0、slot 非正 / 非有限或坐标非有限时返回 None（不再静默映射到第 0 列）。
+/// 常规有限输入（指针在 plot 内、slot > 0）与 vbar 旧内联表达式逐位一致。
+fn vbar_hover_col(hp_x: f32, plot_min_x: f32, slot: f32, n: usize) -> Option<usize> {
+    if n == 0 || !(slot > 0.0) || !slot.is_finite() || !hp_x.is_finite() || !plot_min_x.is_finite() {
+        return None;
+    }
+    Some((((hp_x - plot_min_x) / slot.max(0.001)).floor().max(0.0) as usize).min(n - 1))
+}
+
+/// v0.2.559：折线图悬停点下标（纯逻辑，便于单测）—— line_chart_impl / line_chart2_impl 共用：
+/// 按 (hp_x − plot_min_x) / max(plot_w, 1.0) × (n − 1) 四舍五入并夹到 [0, n − 1]；n == 0、plot_w 非正 / 非有限或 hp_x 非有限时返回 None。
+/// 常规有限输入与两处旧内联表达式逐位一致。
+fn line_hover_idx(hp_x: f32, plot_min_x: f32, plot_w: f32, n: usize) -> Option<usize> {
+    if n == 0 || !(plot_w > 0.0) || !plot_w.is_finite() || !hp_x.is_finite() || !plot_min_x.is_finite() {
+        return None;
+    }
+    let i = (((hp_x - plot_min_x) / plot_w.max(1.0)) * (n - 1) as f32).round() as usize;
+    Some(i.min(n - 1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn line_chart_impl(
     p: &Painter,
@@ -2856,8 +2885,11 @@ fn line_chart_impl(
         // v0.2.558：绘图区命中走半开区间纯逻辑 plot_hover_hit（右 / 下边界不误命中末点）。
         if plot_hover_hit(plot, hp) {
             touch_repaint(p);
-            let i = (((hp.x - plot.min.x) / plot.width().max(1.0)) * (n - 1) as f32).round() as usize;
-            let i = i.min(n - 1);
+            // v0.2.559：悬停点下标折算抽成纯逻辑 line_hover_idx（常规逐位一致；退化输入跳过悬停绘制）。
+            let i = match line_hover_idx(hp.x, plot.min.x, plot.width(), n) {
+                Some(i) => i,
+                None => return,
+            };
             let hx = raw[i].x;
             let hboost = if dark { dark_boost(col).min(1.15) } else { 1.0 };
             // 水平读数辅助线（从左侧轴到悬停点，极淡）
@@ -3083,7 +3115,11 @@ fn line_chart2_impl(
         // v0.2.558：绘图区命中走半开区间纯逻辑 plot_hover_hit（与单线折线图同口径）。
         if plot_hover_hit(plot, hp) {
             touch_repaint(p);
-            let i = ((((hp.x - plot.min.x) / plot.width().max(1.0)) * (n - 1) as f32).round() as usize).min(n - 1);
+            // v0.2.559：悬停点下标折算走纯逻辑 line_hover_idx（与单线折线图共用）。
+            let i = match line_hover_idx(hp.x, plot.min.x, plot.width(), n) {
+                Some(i) => i,
+                None => return,
+            };
             let hx = okr[i].x;
             let hboost = if dark { dark_boost(col).min(1.15) } else { 1.0 };
             // 水平辅助线：两级读数到 Y 轴的淡虚线
@@ -3959,5 +3995,40 @@ mod tests {
         // NaN 坐标恒不命中。
         assert!(!plot_hover_hit(plot, Pos2::new(f32::NAN, 50.0)));
         assert!(!plot_hover_hit(plot, Pos2::new(60.0, f32::NAN)));
+    }
+
+    #[test]
+    fn v559_vbar_hover_col_and_line_hover_idx_boundaries() {
+        // 柱状图：plot.min.x = 10、slot = 20、n = 5。列 0 内 / 列 1 起点 / 末列右缘内侧。
+        assert_eq!(vbar_hover_col(10.0, 10.0, 20.0, 5), Some(0));
+        assert_eq!(vbar_hover_col(29.9, 10.0, 20.0, 5), Some(0));
+        assert_eq!(vbar_hover_col(30.0, 10.0, 20.0, 5), Some(1));
+        assert_eq!(vbar_hover_col(119.9, 10.0, 20.0, 5), Some(4));
+        // 超出末列（半开区间外）夹到末列；hover 区带外左侧（hp_x < min.x）夹到第 0 列（旧式负值转 usize 饱和为 0 后同样落 0）。
+        assert_eq!(vbar_hover_col(125.0, 10.0, 20.0, 5), Some(4));
+        assert_eq!(vbar_hover_col(9.5, 10.0, 20.0, 5), Some(0));
+        // 极窄图密集柱（slot 0.5 < 1）：旧式已按 slot.max(0.001) 折算，hp.x = 11.2 → (1.2 / 0.5) = 2.4 → 列 2。
+        assert_eq!(vbar_hover_col(11.2, 10.0, 0.5, 5), Some(2));
+        // 退化输入：n == 0 / slot 0 或负 / slot NaN / hp_x NaN / min_x NaN → None。
+        assert_eq!(vbar_hover_col(10.0, 10.0, 20.0, 0), None);
+        assert_eq!(vbar_hover_col(10.0, 10.0, 0.0, 5), None);
+        assert_eq!(vbar_hover_col(10.0, 10.0, -1.0, 5), None);
+        assert_eq!(vbar_hover_col(10.0, 10.0, f32::NAN, 5), None);
+        assert_eq!(vbar_hover_col(f32::NAN, 10.0, 20.0, 5), None);
+        assert_eq!(vbar_hover_col(10.0, f32::NAN, 20.0, 5), None);
+        // 折线图：plot.min.x = 10、plot_w = 100、n = 5 → 步长 25px。左端点 → 0；12.5 → round(0.125) = 0；22.6 → round(0.63) = 1。
+        assert_eq!(line_hover_idx(10.0, 10.0, 100.0, 5), Some(0));
+        assert_eq!(line_hover_idx(12.5, 10.0, 100.0, 5), Some(0));
+        assert_eq!(line_hover_idx(22.6, 10.0, 100.0, 5), Some(1));
+        assert_eq!(line_hover_idx(110.0, 10.0, 100.0, 5), Some(4));
+        assert_eq!(line_hover_idx(60.0, 10.0, 100.0, 5), Some(2));
+        // 单点 n = 1：任何位置归 0（不 panic）。
+        assert_eq!(line_hover_idx(60.0, 10.0, 100.0, 1), Some(0));
+        // 退化输入：n == 0 / plot_w 0 或负 / plot_w NaN / hp_x NaN → None。
+        assert_eq!(line_hover_idx(60.0, 10.0, 100.0, 0), None);
+        assert_eq!(line_hover_idx(60.0, 10.0, 0.0, 5), None);
+        assert_eq!(line_hover_idx(60.0, 10.0, -5.0, 5), None);
+        assert_eq!(line_hover_idx(60.0, 10.0, f32::NAN, 5), None);
+        assert_eq!(line_hover_idx(f32::NAN, 10.0, 100.0, 5), None);
     }
 }

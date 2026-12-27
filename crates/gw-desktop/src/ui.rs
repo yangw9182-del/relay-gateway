@@ -33,6 +33,7 @@
 //! - v0.2.556：复核 v0.2.555 的 `shadow_ink` 落影与 extra.rs `hot()` / `calls()` 溢出计数未发现真实缺陷，不修改；顶栏 / Logo / 接口胶囊 / 主题按钮 / 搜索框 / Toast / 主按钮悬停 / 开关滑块圆点的剩余写死投影色统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.557：细节打磨 —— 信息芯片（kv）值宽预算下限由 120px 放宽到随容器可用宽收敛（`(available_width − 64).clamp(0, 520)` 替代 `clamp(120, 520)`），极窄容器下超长值不再被迫按 120px 预算截断而顶出芯片右缘；常规宽度预算不变（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.558：边界缺陷修补（3 处）—— ① 下拉弹层（dropdown）由最长选项撑宽时的预留常量 42→46（Frame 内边距 5 + 描边 1 左右共 12，文本起笔 12、右留 22），修正预算比选项实测宽少 4px 导致最长项被 fit_text 误截掉末字补「…」；按钮更宽或触发 360 上限时不变。② 分页条页码主数字按胶囊右缘预算用 fit_text 截断（旧版只约束「/ N 页」尾注，超长页码会越出 72px 胶囊压到「上一页」），常规 1-3 位页码原文与位置完全不变，完整页码仍由胶囊悬停提示给出。③ 空态骨架条宽下限 `(available_width − 8).max(72)` 的固定 72px 改为 `.max(0.0)`，极窄容器下不再反向顶出右缘，常规宽度三档宽不变（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸语义与 tooltip 文案不变）。
+//! - v0.2.559：边界缺陷修补（3 处）—— ① 规格行（spec_rows）与设置页系统信息规格行（同款自绘行）右对齐值列预算由固定 66% 行宽改为 `min(66% 行宽, 行宽 − 键名实测宽 − 10)`（下限 0，旧版 66% 未让键名，极窄卡下值会压到左侧键名上）；常规宽度（键名 + 8 + 66% ≤ 行宽）预算仍为 66%，截断结果与位置逐像素不变。② 生态页来源统计行（byp）供应商名称预算补按右侧「N 次 · x%」元信息实测宽收敛（行右锚点 − 30 左缘再留 8px 间隙），极窄卡下长名不再伸到元信息下方；常规宽度 42% 预算更紧时截断结果不变。③ 总览「最近调用」卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `r.width − 4`，极窄卡下不再越过卡片右缘（extra.rs，常规宽度仍为 82）；沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4024,9 +4025,12 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
                 pt::a(col.accent, hv),
             );
         }
+        // v0.2.559：窄容器防碰撞 —— 值列预算补扣左侧键名实测宽 + 8px 间隙（旧版值列预算恒为 66% 宽、未让键名，
+        // 极窄容器下右对齐值会压到左侧键名上）；常规宽度（键名 + 8 + 66% 预算仍 ≤ 行宽）预算仍为 66% 宽、逐像素不变。
         p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), pt::mix(col.muted, col.ink, 0.35 * hv));
         let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
-        let show = fit_right(&p, v, &vf, rr.width() * 0.66);
+        let val_bud = (rr.width() * 0.66).min(rr.width() - (pt::tw(&p, k, &pt::bold_font(11.8)) + 10.0)).max(0.0);
+        let show = fit_right(&p, v, &vf, val_bud);
         p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
         let _ = rresp.on_hover_text(format!("{}：{}", k, v));
         if i + 1 < rows.len() {
@@ -8989,8 +8993,11 @@ impl NativeApp {
                             rq as f32 / total_req * 100.0,
                             jf(pt_entry, "cost_usd")
                         ));
-                        let name = fit_text_right(&p, pfull, rr.width() * 0.42, &pt::bold_font(12.0));
+                        // v0.2.559：窄容器防重叠 —— 名称预算（旧 42% 宽）补按右侧元信息实测宽收敛（行右锚点 rr.max.x − 30 左缘留 8px 间隙），
+                        // 极窄卡下长供应商名不再伸到「N 次 · x%」下方；常规宽度（42% 宽预算 ≤ 剩余空间）截断结果与旧版逐像素一致。
                         let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
+                        let meta_bud = (rr.width() - 30.0 - 8.0 - pt::tw(&p, &meta, &pt::mono_font(11.4))).max(0.0);
+                        let name = fit_text_right(&p, pfull, (rr.width() * 0.42).min(meta_bud), &pt::bold_font(12.0));
                         // v0.2.509：来源统计行名称 / 元信息随 120ms 悬停缓动提亮（深色向 ink 混 0.34，浅色混 0.22），不再只动底纹不动字。
                         // v0.2.522：复核 —— 旧版在悬停缓动前先画了一遍 col.ink 的 name，又在本行之后覆盖重画 name_c；
                         // 两次绘制在浅色下叠字发糊，且空串时多一次无效绘制；删除首次冗余绘制，只保留带悬停色的那一遍。
@@ -10667,9 +10674,12 @@ impl NativeApp {
                                     pt::a(col.accent, hv),
                                 );
                             }
+                            // v0.2.559：与 spec_rows 同口径 —— 值列预算补扣左侧键名实测宽 + 8px 间隙，极窄卡下右对齐值不再压到键名；
+                            // 常规宽度（键名 + 8 + 66% 预算 ≤ 行宽）预算仍为 66% 宽、逐像素不变。
                             p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::bold_font(11.8), pt::mix(col.muted, col.ink, 0.35 * hv));
                             let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
-                            let show = fit_right(&p, v, &vf, rr.width() * 0.66);
+                            let val_bud = (rr.width() * 0.66).min(rr.width() - (pt::tw(&p, k, &pt::bold_font(11.8)) + 10.0)).max(0.0);
+                            let show = fit_right(&p, v, &vf, val_bud);
                             p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
                             let _ = resp.on_hover_text(v.as_str());
                             if i + 1 < rows.len() {

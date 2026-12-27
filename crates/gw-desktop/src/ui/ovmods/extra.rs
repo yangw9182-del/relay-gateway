@@ -26,6 +26,7 @@
 //! v0.2.555：细节打磨 —— 最近调用统计胶囊窄卡被截断时左端「+N」改按「总枚数 − 实际已绘制枚数」计算（旧版按后续各项各自宽度判定，被截断项较宽而其后较窄胶囊仍放得下时会少计）；热门调度在无 routes 回退站点活号排序、站点名为空时图例兜底「（未知站点）」，与其余明细「（未知模型）」同口径（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.557：细节打磨 —— 签到概览脚注发丝分隔线判据与实际绘制对齐（仅剩普通 Token 徽章时改按实测字体宽 + 徽章内边距 + 右缘 4px 安全距预检，旧版固定 120px 与实测宽不一致，临界宽度会画出发丝线却无一枚徽章；有运行中 / 降级 / 站点进度时判据不变）；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 //! v0.2.558：边界缺陷修补（1 处）—— 柱状条模式（mode_chart bar 分支）的 hbar 改用底缘裁剪到内容区 body 的 painter（左右 / 上缘保留外层既有 expand(1.0)）：hbar 末行中心通过 `row_h * 0.28` 阈值后行高亮 / 轨道 / 数据条 / 柔光可越过 body 底缘至多约 0.22 * row_h（5.28px），外层仅裁到 body.expand(1.0) 拦不住，越界会侵入页脚分隔线与链接交互带；常规满行完全落在 body 内时绘制结果不变，不影响 column / donut / line / detail 模式；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
+//! v0.2.559：边界缺陷修补（1 处）—— 最近调用（calls）卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `(r.width − 4).max(0)`（r.width < 86 时生效），极窄卡下命中框不再越过卡片右缘；常规宽度（r.width ≥ 86）仍为 82，开关位置 / 文案 / 悬停提示与交互不变；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1020,7 +1021,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         }
     }
     // 只看失败开关
-    let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
+    // v0.2.559：极窄卡防越界 —— 开关命中框宽 82 收紧到卡片可用宽（r.width − 4），不再越过卡片右缘；
+    // 常规宽度（r.width ≥ 86）仍为 82，位置与交互不变。
+    let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0_f32.min((r.width() - 4.0).max(0.0)), 16.0));
     let resp = ui.interact(tr, egui::Id::new(("ovm", key, "failonly")), Sense::click())
         .on_hover_text("只看失败：仅显示失败的调用记录，再次点击恢复全部");
     if resp.hovered() {

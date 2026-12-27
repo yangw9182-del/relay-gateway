@@ -613,7 +613,12 @@ fn login_why_human(v: &Value) -> bool {
     ];
     let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
     let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
-    kind == "human" || kind == "turnstile" || HUMAN.iter().any(|k| msg.contains(k))
+    // v0.2.559：`kind` 先 trim 首尾空白并按 ASCII 大小写无关比较（`" Human "` /
+    // `TURNSTILE` 同样命中 7 天跳过窗口）；无空白的小写常规值逐位不变。
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    kind_norm == "human"
+        || kind_norm == "turnstile"
+        || HUMAN.iter().any(|k| msg.contains(k))
 }
 
 /// Python `run_one` 的类型归一：去掉首尾空白并转小写。
@@ -3595,5 +3600,46 @@ mod tests {
         assert_eq!(snap.sites["edge"].accounts[0].idx, Some(0));
         assert_eq!(snap.sites["edge"].accounts[1].idx, Some(511));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.559：login_why_human 的 kind 字段 trim + ASCII 大小写归一 ----------
+
+    #[test]
+    fn v559_login_why_human_normalizes_kind_whitespace_and_case() {
+        // 常规值（无空白小写）行为不变。
+        assert!(login_why_human(&serde_json::json!({"kind": "human"})));
+        assert!(login_why_human(&serde_json::json!({"kind": "turnstile"})));
+        assert!(login_why_human(&serde_json::json!({"kind": "x", "msg": "Just a moment"})));
+        assert!(!login_why_human(&serde_json::json!({"kind": "other", "msg": "ok"})));
+        assert!(!login_why_human(&serde_json::json!({"kind": ""})));
+        assert!(!login_why_human(&serde_json::json!({})));
+        // 新增：首尾空白 / 制表符 / 大小写混写同样命中。
+        for k in [
+            " human ",
+            "\tHUMAN\n",
+            "Turnstile",
+            " TURNSTILE ",
+            "\r\nHuman\t",
+        ] {
+            assert!(
+                login_why_human(&serde_json::json!({ "kind": k })),
+                "{k:?}"
+            );
+        }
+        // 空白整串 / 仅大小写不匹配的非白名单值不算命中；msg 侧关键词照旧命中。
+        for k in ["   ", "\t", "hu man", "not-human", "turnstiles"] {
+            assert!(
+                !login_why_human(&serde_json::json!({ "kind": k })),
+                "{k:?}"
+            );
+        }
+        assert!(login_why_human(
+            &serde_json::json!({"kind": "   ", "msg": "请完成验证"})
+        ));
+        // 非字符串 kind 仍按空串处理，不影响 msg 判定。
+        assert!(!login_why_human(&serde_json::json!({"kind": 42})));
+        assert!(login_why_human(
+            &serde_json::json!({"kind": null, "msg": "滑块验证"})
+        ));
     }
 }

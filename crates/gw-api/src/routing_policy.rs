@@ -310,18 +310,32 @@ fn parse_pin(raw: &str) -> (Option<String>, Option<String>) {
 }
 
 /// 按模型名查表：精确 → 全小写 → 大小写无关（多个命中时按 key 字典序取最小，保证确定性）。
+///
+/// v0.2.559：以上三步都查不到、且 `key` 首尾带空白时，按 trim 后的模型名再走一遍
+/// 同样的三步（`" gpt-5 "` 视作 `"gpt-5"`，大小写无关同样生效）。无首尾空白的
+/// 常规输入与原逻辑逐位一致；纯空白不会把查询归一成空串去命中空 key。
 fn ci_get<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
-    if let Some(v) = map.get(key) {
+    fn lookup<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+        if let Some(v) = map.get(key) {
+            return Some(v);
+        }
+        let lower = key.to_ascii_lowercase();
+        if let Some(v) = map.get(&lower) {
+            return Some(v);
+        }
+        map.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .min_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()))
+            .map(|(_, v)| v)
+    }
+    if let Some(v) = lookup(map, key) {
         return Some(v);
     }
-    let lower = key.to_ascii_lowercase();
-    if let Some(v) = map.get(&lower) {
-        return Some(v);
+    let t = key.trim();
+    if t.is_empty() || t == key {
+        return None;
     }
-    map.iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
-        .min_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()))
-        .map(|(_, v)| v)
+    lookup(map, t)
 }
 
 impl RoutingPolicyConfig {
@@ -953,5 +967,53 @@ mod tests {
             }]
         });
         assert!(!rescue_antml_text_tool_calls(&mut empty));
+    }
+
+    // ---------- v0.2.559：ci_get（模型规则 / per_model 查表）对模型名首尾空白做加性归一 ----------
+
+    #[test]
+    fn v559_ci_get_trims_model_whitespace_on_miss_and_keeps_exact_match() {
+        let mut map: HashMap<String, &'static str> = HashMap::new();
+        map.insert("gpt-5".to_string(), "exact-lower");
+        map.insert("Claude-Sonnet".to_string(), "mixed-case");
+        map.insert(" x ".to_string(), "padded-key");
+
+        // 常规输入（无首尾空白）：精确 → 全小写 → 大小写无关三步口径与改动前逐字节一致。
+        assert_eq!(ci_get(&map, "gpt-5"), Some(&"exact-lower"));
+        assert_eq!(ci_get(&map, "GPT-5"), Some(&"exact-lower"));
+        assert_eq!(ci_get(&map, "claude-sonnet"), Some(&"mixed-case"));
+        assert_eq!(ci_get(&map, "CLAUDE-SONNET"), Some(&"mixed-case"));
+        assert_eq!(ci_get(&map, "missing"), None);
+        assert_eq!(ci_get(&map, ""), None);
+        // 新增：首尾空白 / 制表符 / 换行在前三步查不到时按 trim 后模型名归一。
+        assert_eq!(ci_get(&map, " gpt-5 "), Some(&"exact-lower"));
+        assert_eq!(ci_get(&map, "\tgpt-5\n"), Some(&"exact-lower"));
+        assert_eq!(ci_get(&map, "  Claude-Sonnet  "), Some(&"mixed-case"));
+        assert_eq!(ci_get(&map, "  CLAUDE-SONNET "), Some(&"mixed-case"));
+        // 精确命中优先：带空白的 key 自身存在时原样命中，绝不被 trim 后的同名 key 抢走。
+        assert_eq!(ci_get(&map, " x "), Some(&"padded-key"));
+        // 纯空白视作缺失，不会 trim 成空串误命中；查不到的名字也不因空白变成别的 key。
+        for blank in [" ", "   ", "\t", "\r\n"] {
+            assert_eq!(ci_get(&map, blank), None, "{blank:?}");
+        }
+        assert_eq!(ci_get(&map, "  missing  "), None);
+
+        // 走 effective_schedule 全链路：带首尾空白的模型名同样命中规则里的 nodes / pin。
+        let mut cfg = RoutingPolicyConfig::default();
+        let mut rule = ModelSchedule::default();
+        rule.nodes = vec!["from-mixed".to_string()];
+        rule.pin = "group:G-Mixed".to_string();
+        rule.lock = true;
+        cfg.model_rules.insert("GPT-5".to_string(), rule);
+        cfg.per_model.insert("Claude-Sonnet".to_string(), vec!["n1".to_string()]);
+        let eff = cfg.effective_schedule("  gpt-5  ");
+        assert_eq!(eff.nodes, vec!["from-mixed".to_string()]);
+        assert_eq!(eff.pin_group.as_deref(), Some("G-Mixed"));
+        let eff2 = cfg.effective_schedule("  claude-sonnet \t");
+        assert_eq!(eff2.nodes, vec!["n1".to_string()]);
+        // 正常无空白写法仍然逐位一致。
+        let eff3 = cfg.effective_schedule("gpt-5");
+        assert_eq!(eff3.nodes, vec!["from-mixed".to_string()]);
+        assert_eq!(eff3.pin_group.as_deref(), Some("G-Mixed"));
     }
 }

@@ -1,4 +1,12 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.558 未回退：pct_clamp（约 L1182-1189）、traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits /
+//!   detail_tip_cmp_fits（约 L1240-1253）、sla_share_rest（约 L1257-1259）、sla_fail_show（约 L1264-1271）均在原位、行为不变；
+//! - health 条形视图旁注读数卡行数准入抽成纯函数 ops_side_fit_rows（约 L1273-1280）：avail_h 非有限、n_show == 0 时返回 0（旧式
+//!   NaN.floor() as usize 饱和为 0 再被 clamp(1, n_show) 抬成 1，n_show == 0 时 clamp(1, 0) 更会 panic）；极矮可用高 < pad_top*2 + row_h
+//!   时同样返回 0（旧式强制 1 行会让 card_h 越出可用高）；常规宽布局（avail_h 充足且 n_show ≥ 1）逐位不变；
+//! - 旁注卡底部内容高抽成纯函数 ops_side_card_h，ops 条形视图改走两函数；常规输入与旧内联逐位一致；
+//! - 新增纯逻辑单测 1 项 v559_ops_side_fit_rows_and_card_h_bounds 覆盖常规 / 极矮 / 空项 / NaN 边界，不引入 egui 运行期依赖。
 //! v0.2.558：图表第六十二轮低风险打磨（复核 v0.2.557 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.557 未回退：traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits / detail_tip_cmp_fits
 //!   （约 L1240-1252）均在原位、行为不变；pct_clamp（约 L1182-1189）、fmt_pct1、req_total_or_sum、bar_bucket_step 等无回退；
@@ -1270,6 +1278,29 @@ fn sla_fail_show(fail_pct: f64, success_pct: f64) -> f64 {
     }
 }
 
+/// v0.2.559：ops 条形视图旁注读数卡可显示行数（纯逻辑，便于单测）—— 返回 [0, n_show]：
+/// n_show == 0 或 avail_h 非有限 → 0；rows = floor((avail_h − pad_top×2) / row_h)，rows < 1 或非有限 → 0，否则 min(rows, n_show)。
+/// 常规宽布局（avail_h 充足且 n_show ≥ 1）与旧内联 clamp(1, n_show) 逐位一致；
+/// 旧式在 avail_h 为 NaN 时饱和成 0 后被抬成 1 行，n_show == 0 时 `clamp(1, 0)` 直接 panic。
+fn ops_side_fit_rows(avail_h: f32, pad_top: f32, row_h: f32, n_show: usize) -> usize {
+    if n_show == 0 || !avail_h.is_finite() || !(row_h > 0.0) {
+        return 0;
+    }
+    let rows = ((avail_h - pad_top * 2.0) / row_h).floor();
+    if !rows.is_finite() || rows < 1.0 {
+        0
+    } else {
+        (rows as usize).min(n_show)
+    }
+}
+
+/// v0.2.559：ops 条形视图旁注读数卡高度（纯逻辑，便于单测）—— want = pad_top×2 + rows×row_h，与 want_h 取小后再夹在 avail_h.max(30) 内；
+/// 常规输入与旧内联表达式逐位一致；rows == 0 时退化为 min(pad_top×2, want_h, avail_h.max(30))（极矮可用高不再被抬到 1 行高越出可用区）。
+fn ops_side_card_h(pad_top: f32, row_h: f32, rows: usize, want_h: f32, avail_h: f32) -> f32 {
+    let want = pad_top * 2.0 + rows as f32 * row_h;
+    want.min(want_h).min(avail_h.max(30.0))
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1743,8 +1774,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let row_h = 23.0f32;
                     let want_h = pad_top * 2.0 + n_show as f32 * row_h;
                     let avail_h = (body.max.y - foot_h - 4.0) - (body.min.y + 2.0);
-                    let fit_rows = (((avail_h - pad_top * 2.0) / row_h).floor() as usize).clamp(1, n_show);
-                    let card_h = (pad_top * 2.0 + fit_rows as f32 * row_h).min(want_h).min(avail_h.max(30.0));
+                    // v0.2.559：行数准入与卡高改走纯逻辑 ops_side_fit_rows / ops_side_card_h（常规逐位一致；NaN / n_show == 0 / 极矮可用高不再 panic 或越界）。
+                    let fit_rows = ops_side_fit_rows(avail_h, pad_top, row_h, n_show);
+                    let card_h = ops_side_card_h(pad_top, row_h, fit_rows, want_h, avail_h);
                     let card_r = Rect::from_min_size(Pos2::new(rx, body.min.y + 2.0 + ((avail_h - card_h) * 0.5).max(0.0)), Vec2::new(right - rx, card_h));
                     pt::shadow(p, card_r, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark_d { 0.30 } else { 0.09 }));
                     let base_fill = pt::mix(col.surface, col.elevated, if dark_d { 0.55 } else { 0.65 });
@@ -3508,5 +3540,30 @@ mod tests {
         // 负零归 +0.0：fail_pct = -0.0 与 success_pct = 100 → 0.0（to_bits 可区分符号位）。
         assert_eq!(sla_fail_show(-0.0, 100.0).to_bits(), 0.0f64.to_bits());
         assert_eq!(sla_fail_show(0.0, 100.0).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn v559_ops_side_fit_rows_and_card_h_bounds() {
+        // 常规：pad_top 9、row_h 23、avail_h 120 → (120 − 18) / 23 = 4.43 → 4 行；n_show 6 → 4。
+        assert_eq!(ops_side_fit_rows(120.0, 9.0, 23.0, 6), 4);
+        // 行数封顶 n_show：avail_h 300 → 12 行 → min(12, 6) = 6。
+        assert_eq!(ops_side_fit_rows(300.0, 9.0, 23.0, 6), 6);
+        // 恰可用 1 行：18 + 23 = 41 → (41 − 18) / 23 = 1.0 → 1 行；40.9 → 0.995 → 0 行（旧式被抬成 1 行）。
+        assert_eq!(ops_side_fit_rows(41.0, 9.0, 23.0, 6), 1);
+        assert_eq!(ops_side_fit_rows(40.9, 9.0, 23.0, 6), 0);
+        // 空项 / 非有限 / 非正行高 → 0（旧式 n_show == 0 时 clamp(1, 0) panic）。
+        assert_eq!(ops_side_fit_rows(120.0, 9.0, 23.0, 0), 0);
+        assert_eq!(ops_side_fit_rows(f32::NAN, 9.0, 23.0, 6), 0);
+        assert_eq!(ops_side_fit_rows(f32::INFINITY, 9.0, 23.0, 6), 0);
+        assert_eq!(ops_side_fit_rows(120.0, 9.0, 0.0, 6), 0);
+        assert_eq!(ops_side_fit_rows(120.0, 9.0, -5.0, 6), 0);
+        // 卡高：常规 4 行 → 18 + 92 = 110 ≤ want_h 156 且 ≤ avail_h.max(30) 120 → 110。
+        assert_eq!(ops_side_card_h(9.0, 23.0, 4, 156.0, 120.0), 110.0);
+        // 行数多到超出可用高：6 行 → 18 + 138 = 156 → min(156, 300, 200) = 156；avail_h 140 → min(156, 300, 140) = 140。
+        assert_eq!(ops_side_card_h(9.0, 23.0, 6, 300.0, 200.0), 156.0);
+        assert_eq!(ops_side_card_h(9.0, 23.0, 6, 300.0, 140.0), 140.0);
+        // 极矮可用高（avail_h 10 < 30）：夹在 30 内；0 行退化为 pad_top×2 = 18（不再按 1 行 41 撑高）。
+        assert_eq!(ops_side_card_h(9.0, 23.0, 6, 300.0, 10.0), 30.0);
+        assert_eq!(ops_side_card_h(9.0, 23.0, 0, 156.0, 120.0), 18.0);
     }
 }

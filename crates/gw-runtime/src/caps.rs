@@ -162,26 +162,36 @@ impl Caps {
         }
         true
     }
+    /// v0.2.559：`gid` 先按原样精确查；查不到且首尾带空白时再按 trim 后的 key 查
+    /// 一次（`" a "` 视作 `"a"`）。
+    /// 精确命中（常规输入无首尾空白）直接返回，行为逐字节不变；纯空白视作缺失。
+    fn lookup(&self, gid: &str) -> Option<&CapsEntry> {
+        if let Some(e) = self.groups.get(gid) {
+            return Some(e);
+        }
+        let t = gid.trim();
+        if t.is_empty() || t == gid {
+            return None;
+        }
+        self.groups.get(t)
+    }
     pub fn kind(&self, gid: &str) -> Option<CapsKind> {
-        self.groups.get(gid).map(|e| e.kind)
+        self.lookup(gid).map(|e| e.kind)
     }
     /// 该组在这个模型上的乘性权重（没探测数据的组不在表里 → 不降权）。
     pub fn penalty(&self, gid: &str) -> f64 {
-        self.groups
-            .get(gid)
+        self.lookup(gid)
             .map(|e| e.kind.penalty())
             .unwrap_or(1.0)
     }
     pub fn latency(&self, gid: &str) -> f64 {
         // v0.2.520：非有限延迟（NaN/±Inf）不直接外泄给排序/展示，按无数据 0.0 处理。
-        self.groups
-            .get(gid)
+        self.lookup(gid)
             .map(|e| if e.lat.is_finite() { e.lat } else { 0.0 })
             .unwrap_or(0.0)
     }
     pub fn is_ok(&self, gid: &str) -> bool {
-        self.groups
-            .get(gid)
+        self.lookup(gid)
             .map(|e| e.kind.is_ok())
             .unwrap_or(false)
     }
@@ -769,5 +779,83 @@ mod tests {
         // all_down：10 组、ok_sorted 非空 → 不成立。
         assert!(!c.all_down());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.559：Caps 分组查询对 gid 首尾空白做加性归一 ----------
+
+    #[test]
+    fn v559_caps_group_getters_trim_gid_whitespace_only_when_exact_miss() {
+        let mut c = Caps::default();
+        c.groups.insert(
+            "a".to_string(),
+            CapsEntry {
+                kind: CapsKind::NoModel,
+                lat: 1.0,
+                code: 404,
+                err: String::new(),
+            },
+        );
+        c.groups.insert(
+            "g".to_string(),
+            CapsEntry {
+                kind: CapsKind::Ok,
+                lat: 2.5,
+                code: 0,
+                err: String::new(),
+            },
+        );
+        // 常规输入（无首尾空白）走精确命中，读数与改动前逐字节一致。
+        assert_eq!(c.kind("a"), Some(CapsKind::NoModel));
+        assert_eq!(c.penalty("a"), 0.40);
+        assert_eq!(c.latency("a"), 1.0);
+        assert!(!c.is_ok("a"));
+        assert_eq!(c.kind("g"), Some(CapsKind::Ok));
+        assert_eq!(c.penalty("g"), 1.0);
+        assert_eq!(c.latency("g"), 2.5);
+        assert!(c.is_ok("g"));
+        assert_eq!(c.kind("missing"), None);
+        assert_eq!(c.penalty("missing"), 1.0);
+        assert_eq!(c.latency("missing"), 0.0);
+        assert!(!c.is_ok("missing"));
+        // 新增：首尾空白在精确查不到时按 trim 后归一。
+        assert_eq!(c.kind("  a \t"), Some(CapsKind::NoModel));
+        assert_eq!(c.penalty("\tg\n"), 0.40);
+        assert_eq!(c.latency("  a  "), 1.0);
+        assert_eq!(c.kind("  g  "), Some(CapsKind::Ok));
+        assert_eq!(c.latency("  g  "), 2.5);
+        assert!(c.is_ok(" g "));
+        assert!(!c.is_ok(" a "));
+        // 纯空白 / 空串 / 仅查不到的名字仍按缺失处理（不 panic、不误命中）。
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(c.kind(blank), None, "{blank:?}");
+            assert_eq!(c.penalty(blank), 1.0, "{blank:?}");
+            assert_eq!(c.latency(blank), 0.0, "{blank:?}");
+            assert!(!c.is_ok(blank), "{blank:?}");
+        }
+        assert_eq!(c.kind("  zzz "), None);
+        assert_eq!(c.latency("  zzz "), 0.0);
+        // 精确命中优先：表里同时有 `"x"` 与 `" x "` 时，查 `" x "` 取原样条目，查 `"x"` 只取 `"x"`。
+        c.groups.insert(
+            " x ".to_string(),
+            CapsEntry {
+                kind: CapsKind::Auth,
+                lat: 9.0,
+                code: 401,
+                err: String::new(),
+            },
+        );
+        c.groups.insert(
+            "x".to_string(),
+            CapsEntry {
+                kind: CapsKind::Ok,
+                lat: 1.5,
+                code: 0,
+                err: String::new(),
+            },
+        );
+        assert_eq!(c.kind(" x "), Some(CapsKind::Auth));
+        assert_eq!(c.latency(" x "), 9.0);
+        assert_eq!(c.kind("x"), Some(CapsKind::Ok));
+        assert_eq!(c.latency("x"), 1.5);
     }
 }
