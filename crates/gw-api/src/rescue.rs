@@ -1280,7 +1280,7 @@ mod v0542_tests {
 
 #[cfg(test)]
 mod v0521_tests {
-    use super::rescue_balance_order;
+    use super::{base_host, rescue_balance_order};
 
     #[test]
     fn rescue_balance_order_is_deterministic_with_non_finite_balances() {
