@@ -194,6 +194,10 @@ struct Cand {
 /// 忽略大小写完全相同，或剥掉版本尾巴 / 中转前缀后的归一 key 相同。
 /// 不同型号（如 deepseek-flash 与 qwen-72b）不算同模型，避免把请求带着死模型名甩到别站。
 fn same_model_name(real: &str, want: &str) -> bool {
+    // v0.2.558：先剥首尾空白再比，带空格的模型名（配置 / 粘贴带入）按同一模型处理；
+    // 纯空白等价空串。无空白的输入路径逐字节不变。
+    let real = real.trim();
+    let want = want.trim();
     if real.is_empty() || want.is_empty() {
         return false;
     }
@@ -1447,6 +1451,20 @@ mod tests {
         assert!(!same_model_name("m1", "m2"));
         assert!(!same_model_name("deepseek-flash", "qwen-72b"));
         assert!(!same_model_name("", ""));
+    }
+
+    // ---- v0.2.558：same_model_name 先剥首尾空白；纯空白等价空串 ----
+    #[test]
+    fn v558_same_model_name_trims_surrounding_whitespace() {
+        assert!(same_model_name("  m1  ", "\tm1\n"));
+        assert!(same_model_name(" DeepSeek-Flash ", "deepseek-flash"));
+        assert!(same_model_name("deepseek-flash-20260101 ", " deepseek-flash"));
+        assert!(!same_model_name("   ", "m1"));
+        assert!(!same_model_name("m1", "   "));
+        assert!(!same_model_name(" ", " "));
+        // 无空白常规输入逐字节不变。
+        assert!(same_model_name("DeepSeek-Flash", "deepseek-flash"));
+        assert!(!same_model_name("deepseek-flash", "qwen-72b"));
     }
 
     #[test]
