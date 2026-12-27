@@ -56,6 +56,12 @@ fn stash_path(cfg_dir: &Path) -> PathBuf {
     cfg_dir.join("client_stash.json")
 }
 
+/// v0.2.551：剥掉 Windows 记事本/编辑器写在文件开头的 UTF-8 BOM。
+/// 无 BOM 时原样返回（逐位不变）；仅剥一个前导 BOM。
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 /// 读取 `client_stash.json`：**只有「文件不存在」才算空**，解析失败必须上抛。
 ///
 /// 旧实现 `read_to_string(..).ok()...unwrap_or_default()` 会把「文件被独占」
@@ -70,10 +76,11 @@ fn load_stash_checked(cfg_dir: &Path) -> Result<ClientStashFile, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ClientStashFile::default()),
         Err(e) => return Err(format!("读取 {} 失败（已放弃本次改动，原文件保留）: {e}", p.display())),
     };
+    let raw = strip_utf8_bom(&raw);
     if raw.trim().is_empty() {
         return Ok(ClientStashFile::default());
     }
-    serde_json::from_str(&raw)
+    serde_json::from_str(raw)
         .map_err(|e| format!("解析 {} 失败（已放弃本次改动，原文件保留）: {e}", p.display()))
 }
 
@@ -186,11 +193,22 @@ pub fn gateway_http_base(listen: &str) -> String {
     // §4.637：scheme 判定不区分大小写。旧写法只认小写 `http://`/`https://`，
     // 用户若把监听串写成 `HTTP://127.0.0.1:8788` 会被拼成 `http://HTTP://...`。
     let lower = host_port.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
         host_port
     } else {
         format!("http://{host_port}")
+    };
+    // v0.2.551：去掉末尾多余斜杠，避免后续 `{base}/v1` 拼出 `//v1`；
+    // 同时保留 `scheme://` 自身的两个斜杠（与 sys_utils 同口径）。
+    let scheme_end = with_scheme.find("://").map(|i| i + 3);
+    let mut end = with_scheme.len();
+    while end > 0 && with_scheme.as_bytes()[end - 1] == b'/' {
+        if scheme_end.is_some_and(|p| end - 1 < p) {
+            break;
+        }
+        end -= 1;
     }
+    with_scheme[..end].to_string()
 }
 
 pub fn scan_clients(ctx: &Ctx) -> Vec<ClientInfo> {
@@ -382,10 +400,11 @@ fn read_json_obj(path: &Path) -> Result<serde_json::Map<String, Value>, String> 
         return Ok(serde_json::Map::new());
     }
     let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let raw = strip_utf8_bom(&raw);
     if raw.trim().is_empty() {
         return Ok(serde_json::Map::new());
     }
-    match serde_json::from_str::<Value>(&raw) {
+    match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(m)) => Ok(m),
         Ok(_) => Err(format!("{} 根元素必须是 JSON 对象", path.display())),
         Err(e) => Err(format!("解析 {} 失败: {e}", path.display())),
@@ -424,7 +443,7 @@ fn patch_claude_settings(path: &Path, base: &str, token: &str) -> Result<(), Str
 /// / `.env` 清空了 —— 属于不可恢复的配置丢失。
 fn read_text_or_empty(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
-        Ok(s) => Ok(s),
+        Ok(s) => Ok(strip_utf8_bom(&s).to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(format!("读取 {} 失败（已放弃写入，原文件保留）: {e}", path.display())),
     }
@@ -694,5 +713,99 @@ mod tests {
             gateway_http_base(" HtTpS://gw.example.com/base "),
             "HtTpS://gw.example.com/base"
         );
+    }
+
+    // ---------- v0.2.551：wiring.rs BOM 容错 + gateway_http_base 尾斜杠归一 ----------
+
+    #[test]
+    fn v551_strip_utf8_bom_keeps_plain_text_bytewise() {
+        // 手算：只剥一个前导 U+FEFF；无 BOM / 空串 / 双 BOM 语义逐位明确。
+        assert_eq!(strip_utf8_bom("\u{feff}{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_utf8_bom("{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_utf8_bom(""), "");
+        assert_eq!(strip_utf8_bom("\u{feff}"), "");
+        assert_eq!(strip_utf8_bom("\u{feff}\u{feff}x"), "\u{feff}x");
+        assert_eq!(strip_utf8_bom("a\u{feff}b"), "a\u{feff}b");
+    }
+
+    #[test]
+    fn v551_wiring_bom_stash_json_toml_and_env_are_parsed_after_strip() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "gw_wire_551_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1) client_stash.json 带 BOM（Windows 记事本改写场景）：旧版 from_str 失败会
+        // 以「文件损坏」阻止 connect/disconnect，剥 BOM 后按正常 JSON 解析。
+        std::fs::write(
+            tmp.join("client_stash.json"),
+            "\u{feff}{\"clients\":{\"claude\":{\"connected_at\":7,\"gateway_base\":\"http://x\",\"files\":{}}}}",
+        )
+        .unwrap();
+        let st = load_stash_checked(&tmp).unwrap();
+        assert_eq!(st.clients.len(), 1);
+        assert_eq!(st.clients["claude"].connected_at, 7);
+
+        // 2) 用户 IDE 的 settings.json 带 BOM：read_json_obj 剥 BOM 后保留旧字段。
+        let settings = tmp.join("settings.json");
+        std::fs::write(&settings, "\u{feff}{\"theme\":\"dark\"}").unwrap();
+        let obj = read_json_obj(&settings).unwrap();
+        assert_eq!(obj.get("theme").and_then(Value::as_str), Some("dark"));
+
+        // 3) codex config.toml 带 BOM：剥 BOM 后 toml 解析成功并写入 relay provider。
+        let codex_dir = tmp.join("codex");
+        let toml_path = codex_dir.join("config.toml");
+        let auth_path = codex_dir.join("auth.json");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(&toml_path, "\u{feff}model = \"gpt-5\"\n").unwrap();
+        patch_codex_files(&toml_path, &auth_path, "http://127.0.0.1:8788", "sk-x").unwrap();
+        let patched = std::fs::read_to_string(&toml_path).unwrap();
+        assert!(patched.contains("model_provider = \"relay\""), "{patched}");
+        assert!(patched.contains("http://127.0.0.1:8788/v1"), "{patched}");
+        let auth: Value = serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(auth["OPENAI_API_KEY"], "sk-x");
+
+        // 4) gemini .env 带 BOM：某些 shell 会把 BOM 当键名一部分导致首行变量失效；
+        // 剥 BOM 后旧键仍被正常过滤并重写为新值。
+        let env_path = tmp.join(".env");
+        let gem_st = tmp.join("gemini_settings.json");
+        std::fs::write(&env_path, "\u{feff}OLD=1\nGOOGLE_GEMINI_BASE_URL=http://old\n").unwrap();
+        patch_gemini_files(&env_path, &gem_st, "http://127.0.0.1:8788", "k1").unwrap();
+        let env_txt = std::fs::read_to_string(&env_path).unwrap();
+        assert!(!env_txt.contains('\u{feff}'), "BOM 不得写回 .env");
+        assert!(env_txt.starts_with("OLD=1\n"), "{env_txt}");
+        assert_eq!(env_txt.matches("GOOGLE_GEMINI_BASE_URL=").count(), 1);
+        assert!(env_txt.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8788"));
+        assert!(env_txt.contains("GEMINI_API_KEY=k1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v551_gateway_http_base_strips_trailing_slashes_but_keeps_scheme() {
+        // 手算：尾斜杠全剥；`scheme://` 自身两个斜杠保留；内部路径斜杠不受影响。
+        assert_eq!(gateway_http_base("127.0.0.1:8788/"), "http://127.0.0.1:8788");
+        assert_eq!(gateway_http_base("127.0.0.1:8788///"), "http://127.0.0.1:8788");
+        assert_eq!(
+            gateway_http_base("  https://gw.example.com/base/  "),
+            "https://gw.example.com/base"
+        );
+        assert_eq!(
+            gateway_http_base("HTTPS://gw.example.com///"),
+            "HTTPS://gw.example.com"
+        );
+        // 拼接行为：base 末尾不再出现 `//v1`。
+        assert_eq!(
+            format!("{}/v1", gateway_http_base("https://gw.example.com/")),
+            "https://gw.example.com/v1"
+        );
+        // 只有 scheme 的极端串保留 scheme://（与 sys_utils 的 v539 同口径）。
+        assert_eq!(gateway_http_base("http://"), "http://");
+        assert_eq!(gateway_http_base("http:///"), "http://");
+        // 通配地址剥斜杠后仍替换为回环。
+        assert_eq!(gateway_http_base(" 0.0.0.0:8788/ "), "http://127.0.0.1:8788");
     }
 }

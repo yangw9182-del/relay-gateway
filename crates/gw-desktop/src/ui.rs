@@ -25,6 +25,7 @@
 //! - v0.2.547：细节打磨 —— Provider 名称超长按 24 字符截断、接入客户端名称超长按 28 字符截断（两者既有悬停全文与 `({id})` 提示逐字不变，短名逐字不变）；热度折线图顶部读数截断后按实测宽复检（extra.rs）；沿用既有 Id，不新增 Id / 不新增常驻重绘。
 //! - v0.2.548：细节打磨 —— 登录反代供应商卡片标题超长按 44 字符截断、插件市场已安装 / 市场卡片插件名超长按 40 字符截断（短名逐字不变，悬停提示保持完整名称 / 包名）；设置页「路由与出口」在设置尚未返回时标题副注改标「设置加载中…」不再显示「实时生效」（加载完成后仍为「实时生效」）；最近调用统计胶囊截断补「+N」、环形图例表头「合计」预算与折线读数间隙口径修正（extra.rs）；沿用既有 Id，不新增 Id / 不新增常驻重绘。
 //! - v0.2.550：视觉质感美化 —— 卡片 / KPI / 微瓦片补极轻表面受光、语义色角落柔光与悬停边光，胶囊 / 按钮 / 芯片 / 开关 / 设置行 / 信息芯片 / 空态补玻璃受光与聚焦层次；卡片悬停缓动沿用 Frame 既有响应 Id 子盐，不新增 Id 构造 / 不新增常驻重绘，几何尺寸与既有 Id 语义不变。
+//! - v0.2.551：低风险视觉细节 —— 侧栏选中/悬停底、次级按钮与筛选芯片的悬停/按下底色改由主题 `Colors` 推导（`col.hover()` 及向 ink 轻压），替换写死 zinc 灰，19 套深浅主题下不再出现灰块违和（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2222,10 +2223,11 @@ impl NativeApp {
                     }
                     let hv = ui.ctx().animate_bool_with_time(egui::Id::new(("rg_navh", v.id())), hov && !sel, 0.12);
                     if sel {
+                        // v0.2.551：选中底改由主题推导（不再写死 zinc 灰），19 套主题下与侧栏/表面同调。
                         let sel_bg = if dark {
-                            Color32::from_rgb(39, 39, 42)
+                            pt::mix(col.sidebar, col.ink, 0.085)
                         } else {
-                            Color32::from_rgb(228, 228, 231)
+                            pt::mix(col.sidebar, col.ink, 0.09)
                         };
                         clip.rect_filled(row, CornerRadius::same(pt::R_CTRL), sel_bg);
                     } else if hv > 0.001 {
@@ -2307,7 +2309,7 @@ impl NativeApp {
             let held = ui.input(|i| i.pointer.primary_down()) && ui.ctx().pointer_hover_pos().map(|pp| br.contains(pp)).unwrap_or(false);
             let press: f32 = if held { 1.0 } else { 0.0 };
             let base = if dark { col.elevated } else { col.surface };
-            let hov_bg = if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) };
+            let hov_bg = col.hover();
             let fill = pt::mix(pt::mix(base, hov_bg, hv), col.border, 0.35 * press);
             pt::boxed(&p, br, pt::R_CTRL, fill, Stroke::new(1.0, col.border));
         }
@@ -3358,11 +3360,17 @@ fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     resp
 }
 
-/// 次级操作按钮（纯净白底/深底 + 1px 细边，Hover 浅灰底）
+/// 次级操作按钮（纯净白底/深底 + 1px 细边，Hover 随主题纸面轻抬）
 fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let base = if col.dark { col.elevated } else { Color32::WHITE };
-    let hov = if col.dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) };
-    let act = if col.dark { Color32::from_rgb(52, 52, 56) } else { Color32::from_rgb(228, 228, 231) };
+    // v0.2.551：悬停 / 按下底由主题推导（替换写死 zinc 灰），在 19 套主题下与纸面同调；
+    // 按下态统一取「悬停底向 ink 压一档」，深色为略深灰（旧 52,52,56），浅色为浅灰（旧 228,228,231）。
+    let hov = col.hover();
+    let act = if col.dark {
+        pt::mix(col.hover(), col.ink, 0.03)
+    } else {
+        pt::mix(col.surface, col.ink, 0.115)
+    };
     let resp = btn_shell(
         ui,
         egui::vec2(12.0, 5.5),
@@ -3388,11 +3396,16 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     resp
 }
 
-/// 小号次级按钮（纯白/透明底 + 1px col.border，Hover 浅灰底 #F4F4F5）
+/// 小号次级按钮（纯白/透明底 + 1px col.border，Hover 随主题纸面轻抬）
 fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let base = if col.dark { Color32::TRANSPARENT } else { Color32::WHITE };
-    let hov = if col.dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) };
-    let act = if col.dark { Color32::from_rgb(52, 52, 56) } else { Color32::from_rgb(228, 228, 231) };
+    // v0.2.551：悬停 / 按下底由主题推导（替换写死 zinc 灰），深浅主题下与纸面同调。
+    let hov = col.hover();
+    let act = if col.dark {
+        pt::mix(col.hover(), col.ink, 0.03)
+    } else {
+        pt::mix(col.surface, col.ink, 0.115)
+    };
     let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
@@ -3508,11 +3521,16 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
     false
 }
 
-/// 中性小按钮（纯白/透明底 + 1px col.border，Hover 浅灰底 #F4F4F5）
+/// 中性小按钮（纯白/透明底 + 1px col.border，Hover 随主题纸面轻抬）
 fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let base = if col.dark { Color32::TRANSPARENT } else { Color32::WHITE };
-    let hov = if col.dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) };
-    let act = if col.dark { Color32::from_rgb(52, 52, 56) } else { Color32::from_rgb(228, 228, 231) };
+    // v0.2.551：悬停 / 按下底由主题推导（替换写死 zinc 灰），深浅主题下与纸面同调。
+    let hov = col.hover();
+    let act = if col.dark {
+        pt::mix(col.hover(), col.ink, 0.03)
+    } else {
+        pt::mix(col.surface, col.ink, 0.115)
+    };
     let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
@@ -3623,11 +3641,16 @@ fn plugin_badge(ui: &mut Ui, col: &Colors, kind: &str) -> (Color32, &'static str
 
 fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     let dark = col.dark;
+    // v0.2.551：选中/未选中芯片的常态与悬停底改由主题推导（深色沿用深一档纸面，浅色用纸面浅抬/深炭对比），替换写死 zinc 灰；
+    // 19 套主题下芯片与纸面同调，几何、选中态层次与既有提示文案不变。
     let (fill, stroke, fg) = if selected {
         (
-            if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(24, 24, 27) },
-            Stroke::new(1.0, if dark { Color32::from_rgb(63, 63, 70) } else { Color32::from_rgb(24, 24, 27) }),
-            if dark { Color32::from_rgb(250, 250, 250) } else { Color32::WHITE },
+            if dark { pt::mix(col.surface, col.ink, 0.075) } else { pt::mix(col.surface, col.ink, 0.92) },
+            Stroke::new(
+                1.0,
+                if dark { pt::mix(col.surface, col.ink, 0.24) } else { pt::mix(col.surface, col.ink, 0.92) },
+            ),
+            if dark { pt::mix(col.ink, col.surface, 0.03) } else { Color32::WHITE },
         )
     } else {
         (
@@ -3637,11 +3660,15 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
         )
     };
     let hov_fill = if selected {
-        if dark { Color32::from_rgb(52, 52, 56) } else { Color32::from_rgb(39, 39, 42) }
+        if dark {
+            pt::mix(col.surface, col.ink, 0.125)
+        } else {
+            pt::mix(col.surface, col.ink, 0.80)
+        }
     } else if dark {
-        Color32::from_rgb(39, 39, 42)
+        pt::mix(col.surface, col.ink, 0.075)
     } else {
-        Color32::from_rgb(244, 244, 245)
+        col.hover()
     };
     // v0.2.550：未选中芯片悬停描边向强调色轻靠、选中深炭芯片补强调边光，层次更清晰。
     let hov_stroke = Stroke::new(

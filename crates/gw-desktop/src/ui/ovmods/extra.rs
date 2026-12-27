@@ -20,6 +20,7 @@
 //! v0.2.547：细节打磨 —— 折线视图玻璃图例条右侧读数截断后复核实测宽（fit_text 保底「单字 + …」在极窄预算下仍略宽时整段隐藏），避免极窄卡读数压到首标签；常规宽度与既有截断结果不变（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.548：细节打磨 —— 最近调用（calls）统计胶囊窄卡被截断时左端补「+N」读数，不再静默丢弃左侧 SLA 胶囊（自右向左画、常规宽度无截断时输出不变）；环形图例表头「合计」按实际绘制的等宽 9.2pt 字实测宽预算、折线视图右侧读数预算仅在中段读数确实显示时才扣除 10px 间隙，避免中段已避让隐藏时读数仍被提前截断（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.550：视觉质感美化 —— 概览积木层次统一：环形图例卡 / 折线图例条补双层柔影、烘焙底纹与底部受光线，模式轨道滑块补强调色渐变与受光，列表行悬停与页脚分隔线向通用卡片受光语言靠拢；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
+//! v0.2.551：低风险视觉细节 —— 模式轨道与滑块、图例卡 / 链接 / 统计胶囊的阴影改为 `col.shadow_ink` 语义色（深色近黑、浅色 slate，替代原先深色偏蓝的固定 slate 投影），与 v0.2.550 统一卡片阴影口径；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -67,9 +68,10 @@ pub(super) fn head(
         let track = Rect::from_min_size(Pos2::new(r.max.x - 2.0 - total, r.min.y), Vec2::new(total, 30.0));
         let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
         // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（光晕 / 投影 / 顶部高光），与流量卡 / 健康卡 / 页头预设分段统一。
-        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
+        // v0.2.551：轨道内凹顶线 / 投影色统一走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
+        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
-        pt::shadow(p, track, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+        pt::shadow(p, track, 9, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
         pt::boxed(p, track, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })));
         let act_idx = items.iter().position(|(m, _, _)| mode == *m).unwrap_or(0);
         let mut th_x = track.min.x + inset;
@@ -102,7 +104,8 @@ pub(super) fn head(
         let thumb_r = Rect::from_min_size(Pos2::new(cur_tx, track.min.y + inset), Vec2::new(cur_tw, track.height() - inset * 2.0));
         let thumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
         pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.18 }, 9);
-        pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.14 }));
+        // v0.2.551：投影色改语义阴影色（深色近黑 / 浅色 slate），与通用卡片口径一致。
+        pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, col.shadow_ink(if dark { 112 } else { 36 }));
         // v0.2.550：滑块补顶部受光面（纸白 / 强调色轻染）+ 底缘反光线 + 强调色描边，选中态更有分量。
         let t_hi = if dark { pt::mix(thumb_bg, col.accent, 0.16_f32) } else { pt::mix(thumb_bg, col.surface_hi(), 0.85_f32) };
         pt::boxed(p, thumb_r, pt::R_SMALL, t_hi, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.52_f32), if dark { 0.94 } else { 0.90 })));
@@ -207,7 +210,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     }
     if hov {
         pt::glow(p, lr, 5, col.accent, (if dark { 0.16 } else { 0.10 }) * hv * press_k, 7);
-        pt::shadow(p, lr, 5, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * hv * press_k));
+        // v0.2.551：链接悬停落影走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
+        pt::shadow(p, lr, 5, [0, 1], 3, col.shadow_ink((((if dark { 0.30_f32 } else { 0.09_f32 }) * hv * press_k) * 255.0).round() as u8));
         pt::boxed(p, lr, 5, col.accent_soft(((if dark { 38.0 } else { 24.0 }) * hv).round() as u8), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.36 } else { 0.26 }) * hv)));
         pt::top_hl(p, lr, 5, dark, 0.85 * hv * press_k);
         let tx0 = lr.center().x - pt::tw(p, label, &fh) * 0.5;
@@ -932,7 +936,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         bx -= tw + 33.0;
         let tcol = if dark { tone.c500() } else { tone.c600() };
         pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
-        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+        pt::shadow(p, pr, 11, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
         let glass_base = if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) };
         pt::grad_rect_v(p, pr.shrink2(Vec2::new(6.0, 2.5)), pt::a(tone.c500(), if dark { 0.10 } else { 0.05 }), pt::a(tone.c500(), 0.0));
         pt::boxed(
@@ -972,7 +976,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         };
         if need_ov <= room_ov {
             let orr = Rect::from_min_size(Pos2::new(bx - gap_ov - need_ov, r.min.y + 3.0), Vec2::new(need_ov, 22.0));
-            pt::shadow(p, orr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+            pt::shadow(p, orr, 11, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
             pt::boxed(
                 p,
                 orr,
@@ -1020,7 +1024,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         if on {
             let gk = 1.0 - 0.70 * fprs;
             pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh * gk, 8);
-            pt::shadow(p, tr, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), (if dark { 0.30 } else { 0.09 }) * fh * gk));
+            pt::shadow(p, tr, 7, [0, 1], 3, col.shadow_ink((((if dark { 0.30_f32 } else { 0.09_f32 }) * fh * gk) * 255.0).round() as u8));
         }
         let base_fill = if on {
             let rose_a = (if dark { 0.16 } else { 0.10 }) + (if dark { 0.06 } else { 0.05 }) * fprs;

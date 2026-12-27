@@ -287,6 +287,38 @@ fn read_catalog_file(path: &Path) -> HashMap<String, ModelPriceEntry> {
     parse_models_dev_catalog(&raw)
 }
 
+/// v0.2.551：离线目录路径归一。
+///
+/// `ledger_config.json` 手改后 `catalog_file` 可能带首尾空白、为空、带 `..` 的穿越段
+/// 或是绝对路径；旧版直接 `cfg_dir.join(&file)` 会被绝对路径/`..` 跳出配置目录。
+/// 合法情况（单个文件名或纯相对子路径）拼接行为与原实现逐位一致。
+fn catalog_path(cfg_dir: &Path, catalog_file: Option<&str>) -> PathBuf {
+    const DEFAULT_FILE: &str = "models_dev_api.json.gz";
+    let Some(raw) = catalog_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        return cfg_dir.join(DEFAULT_FILE);
+    };
+    let p = Path::new(raw);
+    // 跨平台判定：Linux 上 `C:\...` 只是普通相对路径，因此显式识别盘符与前导斜杠。
+    let bytes = raw.as_bytes();
+    let has_windows_prefix = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':';
+    let escapes = p.is_absolute()
+        || has_windows_prefix
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+    if escapes {
+        return cfg_dir.join(DEFAULT_FILE);
+    }
+    cfg_dir.join(p)
+}
+
 /// 定价目录装配：内置 → 离线 `models.dev` 快照 → 用户自定义（后者覆盖前者）。
 fn build_catalog(cfg_dir: &Path, cfg: &LedgerConfig) -> HashMap<String, ModelPriceEntry> {
     let mut map = builtin_pricing_catalog();
@@ -296,11 +328,7 @@ fn build_catalog(cfg_dir: &Path, cfg: &LedgerConfig) -> HashMap<String, ModelPri
             map.insert(k, v);
         }
     }
-    let file = cfg
-        .catalog_file
-        .clone()
-        .unwrap_or_else(|| "models_dev_api.json.gz".to_string());
-    let path = cfg_dir.join(&file);
+    let path = catalog_path(cfg_dir, cfg.catalog_file.as_deref());
     if path.is_file() {
         for (k, v) in read_catalog_file(&path) {
             map.insert(k, v);
@@ -935,6 +963,45 @@ mod tests {
         let c = map.get("custom-model").expect("自定义价格应覆盖");
         assert!((c.output_per_1m - 2.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.551：catalog_file 空白/空串/绝对路径/.. 穿越归一 ----------
+
+    #[test]
+    fn v551_catalog_path_trims_and_rejects_escapes() {
+        let base = Path::new("/tmp/gw_ledger_cfg");
+        let def = base.join("models_dev_api.json.gz");
+        // 手算：None / 空串 / 纯空白 → 默认文件名。
+        assert_eq!(catalog_path(base, None), def);
+        assert_eq!(catalog_path(base, Some("")), def);
+        assert_eq!(catalog_path(base, Some("   \t ")), def);
+        // 首尾空白被 trim 后按相对文件名拼接。
+        assert_eq!(
+            catalog_path(base, Some("  models_dev_api.json  ")),
+            base.join("models_dev_api.json")
+        );
+        // 合法相对子路径保持旧拼接行为。
+        assert_eq!(
+            catalog_path(base, Some("custom/prices.json")),
+            base.join("custom/prices.json")
+        );
+        // 绝对路径（Unix 风格 / 盘符前缀）不得跳出 cfg_dir。
+        assert_eq!(catalog_path(base, Some("/etc/passwd")), def);
+        assert_eq!(catalog_path(base, Some("C:\\Windows\\win.ini")), def);
+        assert_eq!(catalog_path(base, Some("C:/Windows/win.ini")), def);
+        // `..` 穿越段回退默认文件，不读取配置目录之外的内容。
+        assert_eq!(catalog_path(base, Some("../secret.json")), def);
+        assert_eq!(catalog_path(base, Some("a/../../b.json")), def);
+        assert_eq!(catalog_path(base, Some("a/..")), def);
+        // 伪造的含点普通文件名（非独立 `..` 段）不受影响。
+        assert_eq!(
+            catalog_path(base, Some("..hidden.json")),
+            base.join("..hidden.json")
+        );
+        assert_eq!(
+            catalog_path(base, Some("a..b.json")),
+            base.join("a..b.json")
+        );
     }
 
     #[test]

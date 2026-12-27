@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.551：图表第五十五轮低风险打磨（复核 v0.2.550 三处改动无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.550 未回退：traffic 桶求和 / 合并桶非有限回落 fin_or_zero（约 L1064-1065 / L1308-1311）、
+//!   lat_p95 / lat_avg / lat_n 兜底（约 L1115-1126）、health site_ratio / proxy_health（约 L2028-2031）及 bar / detail 明细 SLA 字段
+//!   与地区占比兜底（约 L2185-2250 / L2289-2308）均在原位、口径一致、无回归；
+//! - traffic 明细视图（约 L1719-1897）：逐行单元格与悬停浮层仍直接用未清洗的 b.1 / b.2 —— 与同卡桶求和 / 合并柱 / SeriesSummary::parse
+//!   的 ch::clean() 口径不一致；桶值为 NaN / ±Inf / 负数时会写出 NaN 占比、饱和 i64::MAX 或负数读数。改为先 ok_b = ch::clean(b.1)、
+//!   fail_b = ch::clean(b.2)、bt = fin_or_zero(ok_b + fail_b) 再用于单元格 / 占比 / 浮层读数与占比条；常规有限非负桶值逐位不变；
+//! - health Top 5 地区列表（约 L2541 / L2555 / L2559 / L2568）：n / mx_n / c_total 未做非有限兜底，+Inf 时 n / mx_n 得 NaN
+//!   （clamp 仍 NaN）使条形宽度 NaN、浮层占比 NaN；改为与 bar 视图同口径 fin_or_zero 清洗后再求最大值 / 总计 / 占比，常规有限值不变；
+//! - kpi 瓦片比例与普通令牌（约 L855-859）：与 health / traffic 同口径补 fin_or_zero（site_ratio / pool_ratio / ck_ratio / normal_tokens），
+//!   非有限值时不再于浮层提示写出 NaN%；-1 进度条哨兵与常规有限值逐位不变。
 //! v0.2.549：图表第五十三轮细节精修（复核 v0.2.548 三处改动无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.548 未回退：hero 状态胶囊标签 st_fit / st_raw / st_show 与门控（约 L513-524 / L542）、traffic 脚注总数 tot_show（约 L1590-1591）、
 //!   health pct_clamp 与非有限门控（约 L2039-2053）均在原位、口径一致、无回归；
@@ -852,11 +863,13 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     let running = jbool(&ck, "running");
     let failing = jint(&ck, "failing");
     let today_in = jf(&ck, "today_in");
-    let normal_tokens = jf(ckst, "normal_tokens").max(today_in);
-    let site_ratio = if groups > 0.0 { (groups_alive / groups * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    // v0.2.551：与 health / traffic v0.2.548 / v0.2.550 同口径补非有限兜底 —— 瓦片比例（Inf / Inf = NaN 时 clamp 仍 NaN）
+    // 与普通令牌数非有限时回落 0.0，不再把 NaN% / Inf 写进浮层提示或进度条；-1 哨兵与常规有限值逐位不变。
+    let normal_tokens = fin_or_zero(jf(ckst, "normal_tokens").max(today_in));
+    let site_ratio = if groups > 0.0 { fin_or_zero((groups_alive / groups * 100.0).clamp(0.0, 100.0)) } else { 0.0 };
     // v0.2.427：各瓦片底部进度条比例（-1 表示不画进度条）。
-    let pool_ratio = if pool_total > 0.0 { (pool_alive / pool_total).clamp(0.0, 1.0) } else { -1.0 };
-    let ck_ratio = if sites > 0.0 { (ok_today / sites).clamp(0.0, 1.0) } else { -1.0 };
+    let pool_ratio = if pool_total > 0.0 { fin_or_zero((pool_alive / pool_total).clamp(0.0, 1.0)) } else { -1.0 };
+    let ck_ratio = if sites > 0.0 { fin_or_zero((ok_today / sites).clamp(0.0, 1.0)) } else { -1.0 };
     let ratios: [f64; 5] = [site_ratio / 100.0, -1.0, -1.0, pool_ratio, ck_ratio];
     let items: [(&str, Icon, Tone, f64, String, String, View); 5] = [
         ("活跃站点", Icon::Server, Tone::Green, groups_alive, format!("/ {}", fmt_compact(groups)), format!("启用 {} 站，存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio), View::Groups),
@@ -1716,7 +1729,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     pt::top_hl(p, row, 6, dark_d, 0.65);
                     hover_row = Some((row, ri));
                 }
-                let bt = b.1 + b.2;
+                // v0.2.551：明细单元格 / 占比列与同卡桶求和、合并柱、SeriesSummary::parse 统一走 ch::clean()（NaN / ±Inf / 负数归 0），
+                // 有限累加溢出再回落 0；常规有限非负桶值逐位不变。
+                let ok_b = ch::clean(b.1);
+                let fail_b = ch::clean(b.2);
+                let bt = fin_or_zero(ok_b + fail_b);
                 // v0.2.505：单元格按列预算裁剪 + fit_text，读数不会溢出到相邻列。
                 // v0.2.524：成功 / 失败 / 成功率三列读数与表头共用同一组裁剪边界，fit_text 预算改按裁剪框实际宽（旧式 ok_w - 4 在窄卡可大于裁剪窗，
                 // 读数被裁半截）；极窄内容区下裁剪框退化（右 ≤ 左 + 1）时跳过该单元格，不再让裁剪把数值锚点切在窗外整段消失。
@@ -1737,13 +1754,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 if ok_r > ok_l + 1.0 && x_ok_col > ok_l + 6.0 {
                     // v0.2.542：极窄内容区（body.width 98–113px，成功列预算 12–20px < 21px）下 fit_text 保底「单字 + …」约 21px 仍宽于列裁剪窗、
                     // 向左越过键列预留区 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（失败列 / 行高亮不变）；常规宽度像素不变。
-                    let ok_txt = fmt_int(b.1 as i64);
+                    let ok_txt = fmt_int(ok_b as i64);
                     let ok_budget: f32 = (x_ok_col - ok_l - 2.0).max(12.0);
                     let ok_raw = fit_text(p, &ok_txt, ok_budget, &fm);
                     let ok_s: String = if pt::tw(p, &ok_raw, &fm) <= ok_budget { ok_raw } else { String::new() };
                     if !ok_s.is_empty() {
                         let ok_p = p.with_clip_rect(row_clip(ok_l, ok_r));
-                        ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
+                        ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if ok_b > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
                     }
                 }
                 let fail_l = (x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0);
@@ -1751,13 +1768,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 if fail_r > fail_l + 1.0 && x_fail_col > fail_l + 6.0 {
                     // v0.2.543：与时间列 / 成功列同口径 —— 极窄内容区下失败列预算下限 12px 可 < 21px，fit_text 保底「单字 + …」约 21px
                     // 仍宽于列裁剪窗、左缘被裁半截 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（行高亮 / 其它列不变）；常规宽度像素不变。
-                    let fail_txt = fmt_int(b.2 as i64);
+                    let fail_txt = fmt_int(fail_b as i64);
                     let fail_budget: f32 = (x_fail_col - fail_l - 2.0).max(12.0);
                     let fail_raw = fit_text(p, &fail_txt, fail_budget, &fm);
                     let fail_s: String = if pt::tw(p, &fail_raw, &fm) <= fail_budget { fail_raw } else { String::new() };
                     if !fail_s.is_empty() {
                         let fail_p = p.with_clip_rect(row_clip(fail_l, fail_r));
-                        fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                        fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if fail_b > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
                     }
                 }
                 if show_pct {
@@ -1765,7 +1782,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let pct_clip = Rect::from_min_max(Pos2::new((x_fail_col + 1.0).min(x_pct_col - 1.0), row.min.y), Pos2::new(x_pct_col.max(body.min.x + 1.0), row.max.y));
                     let pp = p.with_clip_rect(pct_clip);
                     if bt > 0.0 {
-                        let pct = (b.1 / bt * 100.0).clamp(0.0, 100.0);
+                        let pct = (ok_b / bt * 100.0).clamp(0.0, 100.0);
                         let pc = if pct >= 85.0 { Tone::Green.c500() } else if pct >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
                         pp.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, ch::fmt_pct_auto(pct), fm.clone(), pt::mix(pc, col.ink, if dark_d { 0.22 } else { 0.30 }));
                     } else {
@@ -1821,8 +1838,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if let Some((row, ri)) = hover_row {
                 // 悬停浮层：分桶占比小条 + 成功 / 失败读数
                 let b = rev[ri];
-                let bt = b.1 + b.2;
-                let ok_p = if bt > 0.0 { (b.1 / bt * 100.0) as f32 } else { 0.0 };
+                // v0.2.551：浮层读数 / 占比条与明细单元格同口径清洗（见上方 ok_b / fail_b）。
+                let ok_b = ch::clean(b.1);
+                let fail_b = ch::clean(b.2);
+                let bt = fin_or_zero(ok_b + fail_b);
+                let ok_p = if bt > 0.0 { (ok_b / bt * 100.0) as f32 } else { 0.0 };
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
                 // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
                 // v0.2.515：49–51px 极窄内容区时 48px 下限仍会越出右缘 ~4px，下限放宽到 24px（最小 3 字 + 省略号仍可读）。
@@ -1875,7 +1895,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         }
                     }
                     let rest = bw - ow;
-                    if rest > 0.5 && b.2 > 0.0 {
+                    if rest > 0.5 && fail_b > 0.0 {
                         let fr = Rect::from_min_max(Pos2::new(bx0 + ow + if ow > 0.5 { 1.0 } else { 0.0 }, bar.min.y), bar.max);
                         if fr.width() > 0.5 {
                             p.rect_filled(fr, CornerRadius::same(3), flc);
@@ -1890,11 +1910,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 可能叠字 → 与极矮浮层同口径整行省略（首行时间 + 总数 + 占比条保留）；w ≥ 50px 时 half_l + half_r + 2 ≤ w − 16，
                 // 常规宽度（w 恒 ≥ 96px）像素不变。
                 if hh >= 44.0 && (w - 16.0) >= 34.0 {
-                    let ok_raw = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
+                    let ok_raw = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(ok_b.round() as i64), ok_p), half_l, &tf);
                     let ok_line: String = if pt::tw(p, &ok_raw, &tf) <= half_l { ok_raw } else { String::new() };
                     p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
                     let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
-                    let fail_raw = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
+                    let fail_raw = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(fail_b.round() as i64)), half_r, &tf);
                     let fail_line: String = if pt::tw(p, &fail_raw, &tf) <= half_r { fail_raw } else { String::new() };
                     p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
                 }
@@ -2538,7 +2558,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 if countries.is_empty() {
                     p.text(Pos2::new(body.min.x + 2.0, cy0 + 18.0), Align2::LEFT_CENTER, "暂无出口地域数据", pt::ui_font(11.0), col.muted);
                 }
-                let mx_n = countries.iter().map(|c| jf(c, "n")).fold(0.0f64, f64::max).max(1.0);
+                // v0.2.551：与 bar 视图地区占比同口径 —— 地区出口数先 fin_or_zero（NaN / ±Inf 归 0）再求最大值 / 总计 / 占比，
+                // 避免 +Inf 时 n / mx_n 得 NaN（clamp 仍 NaN）把条形宽度与浮层文案写成 NaN；常规有限值逐位不变。
+                let mx_n = countries.iter().map(|c| fin_or_zero(jf(c, "n"))).fold(0.0f64, f64::max).max(1.0);
                 // v0.2.507：Top 列表行距按剩余高度自适应（10–15.5pt），把 5 行完整放进卡片，不再出现第 5 行被裁掉。
                 let n_top = countries.len().min(5);
                 let rows_top = cy0 + if tight { 12.0 } else { 15.0 };
@@ -2552,11 +2574,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     if by + 5.0 > rows_bot {
                         break;
                     }
-                    let n = jf(c, "n");
+                    let n = fin_or_zero(jf(c, "n"));
                     let c_code = jstr(c, "code");
                     let c_unknown = c_code.is_empty() || c_code == "??";
                     let c_disp = if c_unknown { "未知" } else { c_code };
-                    let c_total: f64 = countries.iter().map(|x| jf(x, "n")).sum::<f64>().max(1.0);
+                    let c_total: f64 = fin_or_zero(countries.iter().map(|x| fin_or_zero(jf(x, "n"))).sum::<f64>()).max(1.0);
                     let _ = ui.interact(
                         Rect::from_min_max(Pos2::new(body.min.x, by - hit_hh), Pos2::new(body.max.x, by + hit_hh)),
                         egui::Id::new(("ovm", key, "ctry", c_code)),
@@ -2565,7 +2587,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                         "活跃出口地区 {}：{} 个出口（占全部活跃出口 {:.1}%）",
                         if c_unknown { "未知（未识别国家 / 地区代码）" } else { c_code },
                         fmt_int(n as i64),
-                        n / c_total * 100.0
+                        fin_or_zero(n / c_total * 100.0)
                     ));
                     if c_unknown {
                         p.text(Pos2::new(body.min.x + 2.0, by), Align2::LEFT_CENTER, c_disp, pt::ui_font(10.5), col.muted);

@@ -91,6 +91,12 @@ async function main() {
 main();
 "#;
 
+/// v0.2.551：剥掉 Windows 记事本/编辑器写在文件开头的 UTF-8 BOM。
+/// 无 BOM 时原样返回（逐位不变）；仅剥一个前导 BOM。
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 impl BunPluginHost {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let p = cfg_dir.join("bun_plugins.json");
@@ -99,7 +105,7 @@ impl BunPluginHost {
         if p.is_file() {
             match std::fs::read_to_string(&p) {
                 Ok(raw) if raw.trim().is_empty() => {}
-                Ok(raw) => match serde_json::from_str::<BunHostConfig>(&raw) {
+                Ok(raw) => match serde_json::from_str::<BunHostConfig>(strip_utf8_bom(&raw)) {
                     Ok(cfg) => {
                         if cfg.enabled && cfg.plugins.iter().any(|pl| pl.enabled) {
                             on = true;
@@ -136,7 +142,7 @@ impl BunPluginHost {
         let p = self.cfg_dir.join("bun_plugins.json");
         std::fs::read_to_string(p)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|raw| serde_json::from_str(strip_utf8_bom(&raw)).ok())
             .unwrap_or_default()
     }
 
@@ -698,6 +704,65 @@ mod tests {
         assert!(RUNNER_JS.contains("JSON.stringify({ ok: true, payload: data })"));
         assert!(RUNNER_JS.contains("JSON.stringify({ ok: false, error: String(e) })"));
         assert!(RUNNER_JS.trim_end().ends_with("main();"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.551：bun_plugins.json 前导 UTF-8 BOM 容错 ----------
+
+    #[test]
+    fn v551_strip_utf8_bom_only_removes_one_leading_bom() {
+        // 手算：只剥一个前导 U+FEFF；无 BOM / 空串 / 中间 BOM 逐位不变。
+        assert_eq!(strip_utf8_bom("\u{feff}{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_utf8_bom("{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_utf8_bom(""), "");
+        assert_eq!(strip_utf8_bom("\u{feff}"), "");
+        assert_eq!(strip_utf8_bom("\u{feff}\u{feff}x"), "\u{feff}x");
+        assert_eq!(strip_utf8_bom("x\u{feff}"), "x\u{feff}");
+    }
+
+    #[test]
+    fn v551_open_lazy_and_config_parse_bom_prefixed_bun_plugins_json() {
+        let dir = tmp_bun_dir("v551_bom");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bun_plugins.json");
+        let cfg_bom = BunHostConfig {
+            enabled: true,
+            bun_bin: "bun".to_string(),
+            plugins: vec![spec("bom1", true)],
+        };
+        // 手算：带 BOM 的合法 JSON 旧版 from_str 报错并落 corrupt 备份；剥 BOM 后启用。
+        std::fs::write(&file, format!("\u{feff}{}", serde_json::to_string(&cfg_bom).unwrap()))
+            .unwrap();
+        let host = BunPluginHost::open_lazy(&dir);
+        assert!(host.is_enabled());
+        assert_eq!(cfgv(&host.config()), cfgv(&cfg_bom));
+        assert_eq!(host.status()["plugin_count"], 1);
+        assert_eq!(host.status()["active_plugins"], 1);
+        // 合法 BOM 文件不应被当成损坏文件留证。
+        let corrupt: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(corrupt.is_empty(), "带 BOM 的合法 JSON 不应触发 corrupt 备份");
+
+        // 缓存为空时 `config()` 回落到磁盘读取，同样必须剥 BOM。
+        let disk_bom = BunHostConfig {
+            enabled: false,
+            bun_bin: "node".to_string(),
+            plugins: vec![spec("bom2", false)],
+        };
+        std::fs::write(
+            &file,
+            format!("\u{feff}{}", serde_json::to_string(&disk_bom).unwrap()),
+        )
+        .unwrap();
+        let h_off = BunPluginHost::open_lazy(&dir);
+        assert!(!h_off.is_enabled());
+        assert!(h_off.cfg.lock().is_none());
+        assert_eq!(cfgv(&h_off.config()), cfgv(&disk_bom));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

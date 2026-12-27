@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.551：图表第五十五轮低风险打磨（复核 v0.2.550 三处改动无回归；不新增 Id / repaint 相关标识符，无新增常驻重绘）——
+//! - 复核 v0.2.550 未回退：nice_axis 极端有限输入 top 溢出回落（约 L393-396）、SeriesSummary::parse 单桶 o + f 溢出按 0（约 L620-623）、
+//!   sum_ok / sum_fail / total 及派生均值非有限回落 0.0（约 L644-647）均成立、常规有限值逐位不变；
+//! - donut 总占比溢出兜底（约 L1929-1940 / L1947 / L1988 / L2219）：segs 各值为有限正数但累加可溢出为 +Inf，旧式 total = Inf 时
+//!   clean(v)/total 恒 0 → 整环不绘制、悬停全灭且中心悬停占比显示 0%；改为非有限时按「max_seg + 归一化分段和」折算 share_of，
+//!   有限 total（全部常规路径）仍走原式 clean(v)/total 逐位不变；full_ring 在有限分支保留旧 total.max(1e-12) 判定；
+//! - 复核窄宽（260–420px）/ 悬停命中 / 浮层裁剪 / 深浅主题网格与刻度对比度：hbar_cols 占比列阈值、vbar / line_frame 刻度槽、
+//!   hbar / vbar / 折线 / 明细浮层逐向 clamp 与翻转均已在前轮收口，本轮无新增改动、无回归。
 //! v0.2.549：图表第五十三轮细节精修（复核 v0.2.548 两处改动无回归；不新增 Id / repaint 相关标识符，无新增常驻重绘）——
 //! - 复核 v0.2.548 未回退：SeriesSummary::parse 桶值 clean()（约 L596-597）、pct 闭包（约 L636-638）、summary 覆盖值 num 闭包（约 L670-675）均成立、无回归；
 //! - pct 计算收敛为模块内纯函数 pct_of(part, total)（约 L359-367，pub(super) clean 放宽可见性供 ovmods 复用）：
@@ -1926,16 +1934,42 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     let sw = sw.clamp(2.0, radius * 0.7);
     // 悬停命中：仅当指针落在环带内（中心到指针距离接近 radius）
     let mut hover_seg: Option<usize> = None;
-    let total: f64 = segs.iter().map(|s| clean(s.0)).sum();
+    // v0.2.551：segs 各值有限但累加可溢出为 +Inf（旧式 total = Inf → clean/total 恒 0 → 整环不绘制、悬停占比 0%）；
+    // 非有限时 total 取 max_seg，占比改由 share_of 按「(v / max_seg) / 归一化分段和」折算；有限 total（全部常规路径）保持旧式逐位不变。
+    let total_raw: f64 = segs.iter().map(|s| clean(s.0)).sum();
+    let total_finite: bool = total_raw.is_finite();
+    let max_seg: f64 = segs.iter().map(|s| clean(s.0)).fold(0.0f64, f64::max);
+    let norm_sum: f64 = if total_finite {
+        1.0
+    } else if max_seg > 0.0 {
+        segs.iter().map(|s| clean(s.0) / max_seg).sum::<f64>()
+    } else {
+        1.0
+    };
+    let total: f64 = if total_finite { total_raw } else if max_seg > 0.0 { max_seg } else { 0.0 };
+    let share_of = |v: f64| -> f64 {
+        let c = clean(v);
+        if total_finite {
+            if total > 0.0 { c / total } else { 0.0 }
+        } else if max_seg > 0.0 && norm_sum > 0.0 {
+            (c / max_seg) / norm_sum
+        } else {
+            0.0
+        }
+    };
     // 单段占满整环（如 100% 成功率，或附带 0 值余量段）时不切缺口，否则满环会被切出缺口。
     let full_ring = segs
         .iter()
         .filter(|s| clean(s.0) > 0.0)
         .count()
         == 1
-        && segs
-            .iter()
-            .any(|s| clean(s.0) / total.max(1e-12) >= 0.9995);
+        && segs.iter().any(|s| {
+            if total_finite {
+                clean(s.0) / total.max(1e-12) >= 0.9995
+            } else {
+                share_of(s.0) >= 0.9995
+            }
+        });
     let mut angles: Vec<(f32, f32)> = Vec::with_capacity(segs.len());
     {
         let pos_n = segs.iter().filter(|s| clean(s.0) > 0.0).count();
@@ -1944,7 +1978,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         // 额外角度从大段按比例回收，保持总弧长 360°。
         let mut degs: Vec<f32> = segs
             .iter()
-            .map(|(v, _)| if total > 0.0 { (clean(*v) / total) as f32 * 360.0 } else { 0.0 })
+            .map(|(v, _)| share_of(*v) as f32 * 360.0)
             .collect();
         if pos_n > 6 && !full_ring {
             let min_deg = 4.2f32;
@@ -1985,7 +2019,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             Some(&a) => a,
             None => return false,
         };
-        total > 0.0 && clean(v) > 0.0 && (clean(v) / total) > 0.0005 && (to - from) > 1e-3
+        total > 0.0 && clean(v) > 0.0 && share_of(v) > 0.0005 && (to - from) > 1e-3
     };
     if let Some(hp) = p.ctx().pointer_hover_pos().filter(|hp| p.clip_rect().expand(6.0).contains(*hp)) {
         // v0.2.508：极暗主题外环光晕（sw + 4.5 + 6.5）更宽，命中带随 dark_boost 略放宽（6.5→最多 8.1），
@@ -2216,7 +2250,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     if let Some(di) = hov_disp {
         let (dv, dc) = segs[di];
         let v = clean(dv);
-        let pct = if total > 0.0 { (v / total * 100.0) as f32 } else { 0.0 };
+        let pct = if total > 0.0 { (share_of(dv) * 100.0) as f32 } else { 0.0 };
         let c = dc;
         let hov_a = hov_vis.clamp(0.0, 1.0);
         if hov_a > 0.01 {

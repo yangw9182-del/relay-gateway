@@ -65,6 +65,30 @@ fn budget_alert_window(cooldown_secs: u64) -> u64 {
     }
 }
 
+/// v0.2.551：Telegram Bot 发送地址归一。
+///
+/// - `telegram_bot` 支持三种写法：`<token>`、`bot<token>`、完整 `http(s)://...` 地址；
+/// - scheme 判定忽略大小写（旧写法 `starts_with("http")` 会把 `HTTPS://...` 误当 token）；
+/// - 完整地址去掉末尾多余斜杠，`scheme://` 自身斜杠保留，避免拼出 `//sendMessage`；
+/// - `bot` 前缀只剥一层（旧 `trim_start_matches("bot")` 会把 `botbot...` 全剥掉）。
+fn telegram_url(raw: &str) -> String {
+    let base = raw.trim();
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let scheme_end = base.find("://").map(|i| i + 3);
+        let mut end = base.len();
+        while end > 0 && base.as_bytes()[end - 1] == b'/' {
+            if scheme_end.is_some_and(|p| end - 1 < p) {
+                break;
+            }
+            end -= 1;
+        }
+        return format!("{}/sendMessage", &base[..end]);
+    }
+    let token = base.strip_prefix("bot").unwrap_or(base);
+    format!("https://api.telegram.org/bot{token}/sendMessage")
+}
+
 pub struct OpsExtStore {
     path: PathBuf,
     cfg: RwLock<OpsNotifyConfig>,
@@ -181,12 +205,7 @@ impl OpsExtStore {
             results.push(json!({"channel": "webhook", "ok": ok}));
         }
         if !cfg.telegram_bot.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty() {
-            let base = cfg.telegram_bot.trim();
-            let url = if base.starts_with("http") {
-                format!("{}/sendMessage", base.trim_end_matches('/'))
-            } else {
-                format!("https://api.telegram.org/bot{}/sendMessage", base.trim_start_matches("bot"))
-            };
+            let url = telegram_url(&cfg.telegram_bot);
             let ok = client
                 .post(&url)
                 .json(&json!({
@@ -376,8 +395,8 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        budget_alert_should_fire, budget_alert_window, oidc_exp_unix, validate_oidc_claims,
-        OpsExtStore, OpsNotifyConfig,
+        budget_alert_should_fire, budget_alert_window, oidc_exp_unix, telegram_url,
+        validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
     };
     use base64::Engine as _;
     use serde_json::json;
@@ -498,5 +517,49 @@ mod tests {
         assert_eq!(oidc_exp_unix(&json!(9223372036854775808.0f64)), Some(9223372036854775808));
         // 0 与 0.9 仍截断为 0（validate 把 0 当未设置，不做过期拦截）。
         assert_eq!(oidc_exp_unix(&json!(0.9f64)), Some(0));
+    }
+
+    // ---------- v0.2.551：Telegram Bot 地址归一（大小写 scheme / 尾斜杠 / bot 前缀） ----------
+
+    #[test]
+    fn v551_telegram_url_normalizes_token_bot_prefix_and_full_url() {
+        // 手算：裸 token 与单层 bot 前缀产生同一个标准地址。
+        assert_eq!(
+            telegram_url("123:ABC"),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+        assert_eq!(
+            telegram_url("bot123:ABC"),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+        // 首尾空白先 trim；`bot` 只剥一层（旧 trim_start_matches 会把两层都剥掉）。
+        assert_eq!(
+            telegram_url("  bot123:ABC  "),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+        assert_eq!(
+            telegram_url("botbot123"),
+            "https://api.telegram.org/botbot123/sendMessage"
+        );
+        // 完整地址：大写 scheme 旧版会误判为 token；现在识别为地址并仅剥尾斜杠。
+        assert_eq!(
+            telegram_url("https://api.telegram.org/bot123:ABC"),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+        assert_eq!(
+            telegram_url("HTTPS://api.telegram.org/bot123:ABC//"),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+        // 自建反代地址保留路径与 scheme 大小写，只去掉末尾斜杠。
+        assert_eq!(
+            telegram_url("  Http://tg.internal:8080/bot123/  "),
+            "Http://tg.internal:8080/bot123/sendMessage"
+        );
+        // 只有 scheme 的极端输入保留 scheme://，不 panic 也不拼出空路径。
+        assert_eq!(telegram_url("https://"), "https:///sendMessage");
+        assert_eq!(
+            telegram_url("https://api.telegram.org/bot123/"),
+            "https://api.telegram.org/bot123/sendMessage"
+        );
     }
 }
