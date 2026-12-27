@@ -425,7 +425,7 @@ fn parse_bulk_clipboard_with(
     url_re: &regex::Regex,
     key_re: &regex::Regex,
 ) -> Vec<BulkImportItem> {
-    let mut out = Vec::new();
+    let mut out: Vec<BulkImportItem> = Vec::new();
     let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
     let mut current_url: Option<String> = None;
 
