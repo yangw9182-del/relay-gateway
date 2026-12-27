@@ -3280,9 +3280,10 @@ mod tests {
     #[test]
     fn nice_axis_handles_degenerate_and_extreme_inputs() {
         for raw in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+            // maxv 回落 1.0 且 maxv >= 1.0 时 step 下限 1.0，刻度为 [0.0, 1.0]。
             let (top, ticks) = nice_axis(raw, 3);
             assert_eq!(top, 1.0);
-            assert_eq!(ticks, vec![0.0, 0.5, 1.0]);
+            assert_eq!(ticks, vec![0.0, 1.0]);
         }
         let (top, ticks) = nice_axis(1e-12, 3);
         assert_eq!(top, 1.0);
