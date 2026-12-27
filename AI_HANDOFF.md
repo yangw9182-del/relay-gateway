@@ -67587,7 +67587,7 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
   - extra.rs 文件头补 v0.2.535 记录（L8）；`hot()` 新增 `hot_loading = d.stats.is_null() && d.groups.is_empty()`，未加载时副标题改「正在读取调度统计…」并渲染加载中富空态，已加载但无数据时仍沿用原「暂无调度统计」口径（L764-786）；`fail_rank` 新增 `fail_loading = arr.is_empty() && d.stats.is_null()`，流水未加载时副标题改「正在读取调用流水…」并显示加载中空态，已加载无记录仍「暂无调用记录」、有记录无失败保持原口径（L1453-1482）；复核 v0.2.529–534 各项保留。
   - `Id::new` ui.rs 34 / extra.rs 15、`Id::unique` 0 / 3、`request_repaint` 18 / 1 不变。
 
-- **C 后端（`gw-api/src/history.rs` 50544 B 1165 行、`gw-api/src/switcher.rs` 28583 B 616 行、`gw-runtime/src/caps.rs` 28862 B 773 行）**：
+- **C 后端（`gw-api/src/history.rs` 50544 B 1165 行、`gw-api/src/switcher.rs` 28505 B 614 行、`gw-runtime/src/caps.rs` 28862 B 773 行）**：
   - history.rs `RouteMetric::pct` 改为先除后乘并加 `is_finite()` 守卫，溢出 / 非有限时回落 0（L79-92）；`percentile_sorted` 在转 `usize` 前检查 ceil.is_finite() && ceil >= 1.0，避免 NaN / 溢出索引 panic（L106-116）；`HistStore::matrix` 排序补 (ok, fail) 降序决胜保证同耗时桶顺序确定（L596-608）；新增测试 `pct_and_percentile_guard_against_overflow_and_tiny_positive_edges`（L1077）、`tokentrend_clamps_window_downsampling_and_extreme_win_secs`（L1112），history 13→15。
   - switcher.rs 新增私有 `ccswitch_payload_b64` 精确匹配 payload= 参数名，避免 xpayload= 之类子串误命中（L225-248）；`parse_bulk_clipboard_with(raw, url_re, key_re)` 对 (url, key) 去重并收集每行内全部 URL（L405-463；本轮云端 CI 首跑报 switcher.rs:407 E0282 后补 out: Vec<BulkImportItem> 显式类型并移除包装函数中遗留的未用 out / current_url 局部变量修复）；新增测试 `ccswitch_payload_requires_exact_key_name_and_extracts_b64`（L553）、`bulk_clipboard_dedups_same_url_key_and_tracks_multiple_urls_per_line`（L589），switcher 5→7。
   - caps.rs 产品代码不变，新增回归测试 `load_caps_falls_back_on_wrong_field_types_and_bad_latency`（字段类型错误 / 非法延迟时回落默认，L715-772），caps 7→8。
