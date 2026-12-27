@@ -1601,7 +1601,8 @@ impl TraeV3Decoder {
                             name: name.clone(),
                             pieces: Vec::new(),
                         });
-                        self.calls.len() - 1
+                        // v0.2.543：刚 push 后 len >= 1；用 saturating_sub 做防御式下标，避免上限调整时下溢。
+                        self.calls.len().saturating_sub(1)
                     }
                 };
                 if !name.is_empty() {
@@ -1822,7 +1823,8 @@ fn trae_v3_tokens_of(u: &Value) -> Option<Value> {
     let mut out = json!({
         "prompt_tokens": p,
         "completion_tokens": c,
-        "total_tokens": if total > 0 { total } else { p + c },
+        // v0.2.543：缺省 total 时用饱和加，防止极端 u64 输入在 debug 下 panic / release 回绕。
+        "total_tokens": if total > 0 { total } else { p.saturating_add(c) },
     });
     let details = o.get("prompt_tokens_details").and_then(Value::as_object);
     let read = [
@@ -1862,8 +1864,12 @@ fn merge_v3_args(pieces: &[Value]) -> Value {
                 let cur = strs.get(k).cloned().unwrap_or_default();
                 let merged = if !cur.is_empty() && s.starts_with(cur.as_str()) { s.to_string() } else { format!("{cur}{s}") };
                 strs.insert(k.clone(), merged);
+                // v0.2.543：同一 key 最新值类型胜出，字符串覆盖旧的原始值，避免旧类型残留。
+                raws.remove(k);
             } else {
                 raws.insert(k.clone(), v.clone());
+                // v0.2.543：非字符串整值覆盖，清掉同 key 之前累积的字符串碎片。
+                strs.remove(k);
             }
         }
     };
@@ -3175,4 +3181,42 @@ mod tests {
         assert_eq!(e.0, 4011);
     }
 
+    // ---------- v0.2.543：token 饱和加与非字符串参数覆盖顺序 ----------
+
+    #[test]
+    fn trae_v3_tokens_of_saturates_and_handles_overrides() {
+        let u = trae_v3_tokens_of(&json!({"prompt_tokens": u64::MAX, "completion_tokens": 1})).unwrap();
+        assert_eq!(u["total_tokens"], json!(u64::MAX), "p + c 必须饱和到 u64::MAX");
+        assert_eq!(u["prompt_tokens"], json!(u64::MAX));
+        let u2 = trae_v3_tokens_of(&json!({"input_tokens": u64::MAX, "output_tokens": u64::MAX})).unwrap();
+        assert_eq!(u2["total_tokens"], json!(u64::MAX));
+        // total_tokens 为 0 回退到饱和和；显式正值优先。
+        let u3 = trae_v3_tokens_of(&json!({"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 0})).unwrap();
+        assert_eq!(u3["total_tokens"], 7);
+        let u4 = trae_v3_tokens_of(&json!({"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 99})).unwrap();
+        assert_eq!(u4["total_tokens"], 99);
+        assert!(trae_v3_tokens_of(&json!({"prompt_tokens": 0, "completion_tokens": 0})).is_none());
+        assert!(trae_v3_tokens_of(&json!("x")).is_none());
+    }
+
+    #[test]
+    fn merge_v3_args_latest_value_type_wins() {
+        // 先字符串后被对象/数字覆盖：最终应取最新非字符串值。
+        let a = merge_v3_args(&[json!({"a":"1","b":2,"c":"x"}), json!({"a":{"x":1},"b":"ok"})]);
+        assert_eq!(a["a"], json!({"x": 1}));
+        assert_eq!(a["b"], json!("ok"));
+        assert_eq!(a["c"], json!("x"));
+        assert!(a.as_object().unwrap().keys().count() == 3);
+        // 先数字后被字符串覆盖：最终取字符串（不残留旧 raw）。
+        let b = merge_v3_args(&[json!({"n":7}), json!({"n":"seven"})]);
+        assert_eq!(b["n"], json!("seven"));
+        // 字符串碎片续接规则保持不变（前缀幂等 / 续片拼接），且不影响其它 key。
+        let c = merge_v3_args(&[json!({"s":"ab","k":1}), json!({"s":"c","z":true})]);
+        assert_eq!(c["s"], json!("abc"));
+        assert_eq!(c["k"], 1);
+        assert_eq!(c["z"], true);
+        // 非对象 / 非法字符串片段被忽略。
+        let d = merge_v3_args(&[json!(42), json!("not-json"), json!({"ok":1})]);
+        assert_eq!(d, json!({"ok":1}));
+    }
 }

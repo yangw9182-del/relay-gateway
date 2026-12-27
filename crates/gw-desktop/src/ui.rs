@@ -18,6 +18,7 @@
 //! - v0.2.540：细节打磨 —— 监控流水未加载时「命中」胶囊改「—」占位；调用历史未加载时「结果 / 供应商」胶囊改「—」占位（加载判据前移共用）；签到中心数据未加载时点击「立即签到 / 试运行」给出校验 toast 不误发 POST；可用模型未加载时筛选芯片计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.541：细节打磨 —— 设置页「路由与出口」设置尚未返回（stats 为空）时号池 / 均衡模式 / 代理范围 / 通配回退 / 隐私伪装点击不再误写配置，改给校验 toast；出口池 stats / schemes 子块未就绪时 KPI、分布与样本卡副标题及空态改占位 / 加载中，不再显示假 0 读数与「刷新 0 秒前」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.542：细节打磨 —— 监控流水与调用历史「平均延迟」KPI 在有调用记录但 avg_ms 缺失 / 为 0 时主数字改「—」降 muted，不再显示假「0 ms」；接入客户端网关地址缺失 / 空白时芯片改「—」降 muted，网关行「已连接」计数缺失字段时回退为客户端列表实算值；监控「签到流水」余额字段缺失 / null 时改「—」降 muted，不再显示假「0.00」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.543：细节打磨 —— 监控流水「命中」/ 调用历史「结果」与出口池「样本 / 地区」筛选计数胶囊仅在数据已加载且筛选生效时才亮强调色，未加载时降 muted 不再误亮；接入客户端配置 / 地址信息芯片（kv）值为空时改显示「—」降 muted 并补空值悬停说明，不再渲染空白芯片（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4069,7 +4070,11 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
 fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     let dark = col.dark;
     let max_v = (ui.available_width() - 64.0).clamp(120.0, 520.0);
-    let vshow = trunc(v, if dark { 96 } else { 96 });
+    // v0.2.543：值为空 / 纯空白时改显示「—」降 muted 并给出空值悬停说明，不再渲染空白芯片与空提示；有值时文案与提示逐字不变。
+    let v_empty = v.trim().is_empty();
+    let vshow = if v_empty { "—".to_string() } else { trunc(v, if dark { 96 } else { 96 }) };
+    let vcol = if v_empty { col.muted } else { col.ink };
+    let vtip = if v_empty { format!("{}：尚未返回或为空（—）", k) } else { v.to_string() };
     let slot = ui.painter().add(egui::Shape::Noop);
     let fr = egui::Frame::new()
         .fill(if dark { pt::a(col.elevated, 0.85) } else { pt::a(col.surface, 1.0) })
@@ -4079,12 +4084,12 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
             ui.label(RichText::new(k).size(11.4).strong().color(col.muted));
-            let galley = ui.painter().layout_no_wrap(vshow.clone(), pt::mono_font(11.6), col.ink);
+            let galley = ui.painter().layout_no_wrap(vshow.clone(), pt::mono_font(11.6), vcol);
             if galley.size().x > max_v {
                 let fitted = fit_right(ui.painter(), &vshow, &pt::mono_font(11.6), max_v);
-                ui.label(RichText::new(fitted).size(11.6).color(col.ink).monospace()).on_hover_text(v);
+                ui.label(RichText::new(fitted).size(11.6).color(vcol).monospace()).on_hover_text(&vtip);
             } else {
-                ui.label(RichText::new(vshow).size(11.6).color(col.ink).monospace()).on_hover_text(v);
+                ui.label(RichText::new(vshow).size(11.6).color(vcol).monospace()).on_hover_text(&vtip);
             }
         });
     // v0.2.5xx：信息芯片补上微落影 + 顶部高光，悬停时叠一层强调色柔光与描边（插在 Frame 背景之前，不遮挡文字）。
@@ -7235,11 +7240,12 @@ impl NativeApp {
                         if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
                     )
                 };
+                // v0.2.543：调用流水尚未返回时命中胶囊降 muted，加载完成且筛选生效时才亮强调色。
                 pill_tip(
                     ui,
                     col,
                     &if calls_doc.is_null() { "命中 — 条".to_string() } else { format!("命中 {} 条", group_num(ltot)) },
-                    if has_any { col.accent } else { col.muted },
+                    if !calls_doc.is_null() && has_any { col.accent } else { col.muted },
                     &ltip,
                 );
             });
@@ -7657,11 +7663,12 @@ impl NativeApp {
                 } else {
                     "调用历史加载中，结果计数将在返回后显示".to_string()
                 };
+                // v0.2.543：调用历史尚未返回时「结果」胶囊降 muted，加载完成且筛选生效时才亮强调色。
                 pill_tip(
                     ui,
                     col,
                     &if hist_loaded { format!("结果 {} 条", group_num(total as i64)) } else { "结果 — 条".to_string() },
-                    if has_any { col.accent } else { col.muted },
+                    if hist_loaded && has_any { col.accent } else { col.muted },
                     &tip,
                 );
                 let np = prov_list.len();
@@ -8324,8 +8331,9 @@ impl NativeApp {
         if !needle.is_empty() || region_cur != 0 || ok_cur {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                pill_tip(ui, col, &format!("样本 {} / {}", group_num(svis.len() as i64), group_num(samples_all.len() as i64)), col.accent, "符合当前关键字 / 地区 / 仅看异常条件的出口样本数 / 全部样本数（样本卡最多显示前 30 条）");
-                pill_tip(ui, col, &format!("地区 {} / {}", group_num(cvis.len() as i64), group_num(countries_all.len() as i64)), col.info(), "符合关键字的地区数 / 全部地区数（地区卡默认显示前 24 个，可展开全部）");
+                // v0.2.543：出口池 stats 尚未就绪时筛选计数胶囊（样本 / 地区）降 muted，不再以假 0 / 0 误亮强调色。
+                pill_tip(ui, col, &format!("样本 {} / {}", group_num(svis.len() as i64), group_num(samples_all.len() as i64)), if pool_stats_loaded { col.accent } else { col.muted }, "符合当前关键字 / 地区 / 仅看异常条件的出口样本数 / 全部样本数（样本卡最多显示前 30 条）");
+                pill_tip(ui, col, &format!("地区 {} / {}", group_num(cvis.len() as i64), group_num(countries_all.len() as i64)), if pool_stats_loaded { col.info() } else { col.muted }, "符合关键字的地区数 / 全部地区数（地区卡默认显示前 24 个，可展开全部）");
             });
         }
 

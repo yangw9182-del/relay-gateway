@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.543：图表第四十七轮细节精修（复核 v0.2.542；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.542 未回退：badge_max 徽标可用宽上限与实测宽复检（约 L3071-3093）仍在原位，badge 包装签名不变；
+//! - vbar 柱顶悬停读数气泡（约 L1808-1817）：极窄卡下 fit_text 保底「单字 + …」仍可能宽于气泡内预算 →
+//!   截断结果按实测宽复检，仍超预算则省略气泡读数（气泡底 / 尖角 / 光点保留）；常规宽度像素不变；
+//! - vbar / line_frame Y 轴刻度（约 L1308-1326 / L2265-2281）：极窄刻度槽（gutter 下限 24px 时预算仅 18px < 21px）下
+//!   fit_text 保底输出仍可能越出 rect 左缘 → 截断结果按实测宽复检，仍超预算则省略该刻度文字（网格线保留）；常规宽度像素不变。
 //! v0.2.542：图表第四十六轮细节精修（复核 v0.2.541；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.541 未回退：hbar 行标签实测宽复检（约 L997-1000）、vbar 峰值柱微型胶囊（约 L1577-1585）、vbar 悬停浮层标签（约 L1715-1724）均在原位；
 //! - 新增 badge_max（约 L3046-3067）：带可用宽上限的数值徽标 —— 极窄卡下徽标宽不越过 max_w（胶囊 + 文案整体落在可用区内），
@@ -1302,15 +1308,21 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         if gutter > 0.0 {
             // v0.2.525：Y 轴刻度文本按槽宽（gutter − 6，右锚点距 plot.min.x 5px、左缘留 1px）fit_text 截断，
             // 超长数值（如 123.4M 档）不再越出 rect 左缘，常规数值（≤ 5 字符等宽）宽度不变。
-            let tick_s = super::ov::fit_text(p, &crate::paint::fmt_compact(t), (plot.min.x - 6.0 - rect.min.x).max(8.0), &f_ax);
-            p.text(
-                Pos2::new(plot.min.x - 5.0, gy),
-                Align2::RIGHT_CENTER,
-                &tick_s,
-                f_ax.clone(),
-                // v0.2.513：深色主题 Y 轴刻度与折线图 / 图例副文同口径向 ink 靠拢少许，极暗底 9pt 数字更清晰；浅色保持原值。
-                pt::a(tip_sub_c(col), if dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
-            );
+            // v0.2.543：极窄刻度槽（gutter 下限 24px，预算 18px < 21px）下 fit_text 保底「单字 + …」仍可能宽于预算、越出 rect 左缘 →
+            // 截断结果按实测宽复检，仍超预算则省略刻度文字（网格线保留）；常规宽度像素不变。
+            let tick_bud: f32 = (plot.min.x - 6.0 - rect.min.x).max(8.0);
+            let tick_raw = super::ov::fit_text(p, &crate::paint::fmt_compact(t), tick_bud, &f_ax);
+            let tick_s: String = if pt::tw(p, &tick_raw, &f_ax) <= tick_bud { tick_raw } else { String::new() };
+            if !tick_s.is_empty() {
+                p.text(
+                    Pos2::new(plot.min.x - 5.0, gy),
+                    Align2::RIGHT_CENTER,
+                    &tick_s,
+                    f_ax.clone(),
+                    // v0.2.513：深色主题 Y 轴刻度与折线图 / 图例副文同口径向 ink 靠拢少许，极暗底 9pt 数字更清晰；浅色保持原值。
+                    pt::a(tip_sub_c(col), if dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
+                );
+            }
         }
     }
     // 底部基线外侧的柔和渐隐带
@@ -1794,8 +1806,14 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 fill_box(p, bub, CornerRadius::same(5), pt::mix(bbg, col.surface, 1.0 - ba));
                 p.rect_stroke(bub, CornerRadius::same(5), Stroke::new(1.0, pt::a(r.color, (if dark { 0.52 } else { 0.42 }) * ba)), StrokeKind::Inside);
                 // 气泡读数在边界处按宽度截断，极窄槽下也不会溢出胶囊。
-                let bshow = super::ov::fit_text(p, &btxt, (bubble_w - 6.0).max(8.0), &bf);
-                p.text(bub.center(), Align2::CENTER_CENTER, &bshow, bf, pt::mix(r.color, col.ink, if dark { 0.50 } else { 0.42 }));
+                // v0.2.543：极窄卡下 fit_text 保底「单字 + …」可能仍宽于气泡内预算 → 截断结果按实测宽复检，
+                // 仍超预算则省略气泡读数（气泡底 / 尖角 / 光点保留）；常规宽度像素不变。
+                let bub_bud: f32 = (bubble_w - 6.0).max(8.0);
+                let bub_raw = super::ov::fit_text(p, &btxt, bub_bud, &bf);
+                let bshow: String = if pt::tw(p, &bub_raw, &bf) <= bub_bud { bub_raw } else { String::new() };
+                if !bshow.is_empty() {
+                    p.text(bub.center(), Align2::CENTER_CENTER, &bshow, bf, pt::mix(r.color, col.ink, if dark { 0.50 } else { 0.42 }));
+                }
             }
         }
     }
@@ -2246,15 +2264,20 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
         }
         if gutter > 0.0 && (grid || t <= 0.0) {
             // v0.2.525：与 vbar 刻度同口径 —— 按 34px 槽（右锚点距 plot.min.x 6px、左缘 2px 气口）fit_text 截断，超长数值不越出 rect 左缘。
-            let tick_s = super::ov::fit_text(p, &crate::paint::fmt_compact(t), (plot.min.x - 8.0 - rect.min.x).max(8.0), &f_ax);
-            p.text(
-                Pos2::new(plot.min.x - 6.0, gy),
-                Align2::RIGHT_CENTER,
-                &tick_s,
-                f_ax.clone(),
-                // v0.2.513：深色 Y 轴刻度与 vbar 同口径（tip_sub_c 向 ink 靠拢少许），浅色保持原值。
-                pt::a(tip_sub_c(col), if col.dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
-            );
+            // v0.2.543：与 vbar 刻度同口径补实测宽复检 —— 截断结果（fit_text 保底「单字 + …」）仍超预算则省略刻度文字（网格线保留）；常规宽度像素不变。
+            let tick_bud: f32 = (plot.min.x - 8.0 - rect.min.x).max(8.0);
+            let tick_raw = super::ov::fit_text(p, &crate::paint::fmt_compact(t), tick_bud, &f_ax);
+            let tick_s: String = if pt::tw(p, &tick_raw, &f_ax) <= tick_bud { tick_raw } else { String::new() };
+            if !tick_s.is_empty() {
+                p.text(
+                    Pos2::new(plot.min.x - 6.0, gy),
+                    Align2::RIGHT_CENTER,
+                    &tick_s,
+                    f_ax.clone(),
+                    // v0.2.513：深色 Y 轴刻度与 vbar 同口径（tip_sub_c 向 ink 靠拢少许），浅色保持原值。
+                    pt::a(tip_sub_c(col), if col.dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
+                );
+            }
         }
     }
     if let Some(xs) = x_ticks {

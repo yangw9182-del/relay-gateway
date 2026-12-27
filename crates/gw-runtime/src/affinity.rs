@@ -280,7 +280,8 @@ impl StickyTable {
             trim_forks(fk_map, st_map, now);
             let mut kept: Vec<(&String, &Stick)> =
                 g.sticks.iter().filter(|(_, s)| s.alive(now)).collect();
-            kept.sort_by_key(|a| std::cmp::Reverse(a.1.at));
+            // v0.2.543：与 trim_sticks 同口径，at 降序、同 at 按 key 升序。
+            kept.sort_by(|a, b| b.1.at.cmp(&a.1.at).then_with(|| a.0.as_str().cmp(b.0.as_str())));
             kept.truncate(STICKS_KEPT);
             let sticks: HashMap<String, Stick> = kept
                 .into_iter()
@@ -320,7 +321,8 @@ fn trim_sticks(sticks: &mut HashMap<String, Stick>, now: u64) {
         if sticks.len() > STICKS_KEPT {
             let mut keep: Vec<(u64, String)> =
                 sticks.iter().map(|(k, s)| (s.at, k.clone())).collect();
-            keep.sort_by_key(|a| std::cmp::Reverse(a.0));
+            // v0.2.543：at 降序、同 at 按 key 升序，避免依赖 HashMap 迭代顺序导致淘汰集合不确定。
+            keep.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let drop: Vec<String> = keep.into_iter().skip(STICKS_KEPT).map(|x| x.1).collect();
             for k in drop {
                 sticks.remove(&k);
@@ -332,6 +334,16 @@ fn trim_sticks(sticks: &mut HashMap<String, Stick>, now: u64) {
 fn trim_forks(forks: &mut HashMap<String, String>, sticks: &HashMap<String, Stick>, now: u64) {
     if forks.len() > FORKS_KEPT {
         forks.retain(|_, from| sticks.get(from).is_some_and(|s| s.alive(now)));
+        // v0.2.543：来源全部存活时 retain 不会缩小 map；补硬上限，
+        // 按 key 升序保留字典序最小的 FORKS_KEPT 条，结果与 HashMap 迭代顺序无关。
+        if forks.len() > FORKS_KEPT {
+            let mut keys: Vec<String> = forks.keys().cloned().collect();
+            keys.sort();
+            let drop: Vec<String> = keys.into_iter().skip(FORKS_KEPT).collect();
+            for k in drop {
+                forks.remove(&k);
+            }
+        }
     }
 }
 
@@ -1460,5 +1472,53 @@ mod tests {
         assert!(Arc::ptr_eq(&g1, &g3));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.543：trim_sticks 同 at tie-break 与 trim_forks 全 live 硬上限 ----------
+
+    #[test]
+    fn trim_sticks_same_at_tie_break_is_deterministic() {
+        let now = 2_000_000u64;
+        let mut sticks: HashMap<String, Stick> = HashMap::new();
+        // 逆序插入 4098 条同 at 记录；旧实现按 HashMap 随机序淘汰，保留集合不确定。
+        for i in (0..(STICKS_KEPT + 2)).rev() {
+            sticks.insert(format!("k{i:04}"), Stick::new("g", "w", "m", now));
+        }
+        trim_sticks(&mut sticks, now);
+        assert_eq!(sticks.len(), STICKS_KEPT);
+        assert!(sticks.contains_key("k0000"));
+        assert!(sticks.contains_key("k4095"));
+        assert!(!sticks.contains_key("k4096"));
+        assert!(!sticks.contains_key("k4097"));
+
+        // 更新的 at 优先保留，即使 key 字典序更大。
+        let mut mixed: HashMap<String, Stick> = HashMap::new();
+        for i in 0..(STICKS_KEPT + 1) {
+            mixed.insert(format!("a{i:04}"), Stick::new("g", "w", "m", now));
+        }
+        mixed.insert("zzzz".to_string(), Stick::new("g", "w", "m", now + 1));
+        trim_sticks(&mut mixed, now + 1);
+        assert_eq!(mixed.len(), STICKS_KEPT);
+        assert!(mixed.contains_key("zzzz"));
+        assert!(mixed.contains_key("a0000"));
+        assert!(mixed.contains_key("a4094"));
+        assert!(!mixed.contains_key("a4095"));
+    }
+
+    #[test]
+    fn trim_forks_caps_even_when_all_sources_alive() {
+        let now = 2_000_000u64;
+        let mut sticks: HashMap<String, Stick> = HashMap::new();
+        sticks.insert("alive".to_string(), Stick::new("g", "w", "m", now));
+        let mut forks: HashMap<String, String> = HashMap::new();
+        for i in 0..(FORKS_KEPT + 100) {
+            forks.insert(format!("f{i:05}"), "alive".to_string());
+        }
+        trim_forks(&mut forks, &sticks, now);
+        assert_eq!(forks.len(), FORKS_KEPT, "全部来源存活时也必须封顶");
+        assert!(forks.contains_key("f00000"));
+        assert!(forks.contains_key("f04095"));
+        assert!(!forks.contains_key("f04096"));
+        assert!(!forks.contains_key("f04195"));
     }
 }

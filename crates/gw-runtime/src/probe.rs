@@ -597,6 +597,10 @@ pub fn needs_probe(dir: &Path, model: &str, ttl: u64) -> bool {
     let Ok(md) = std::fs::metadata(&p) else {
         return true;
     };
+    // v0.2.543：同名目录也能被 metadata 读到并带 mtime，不能当新鲜快照。
+    if !md.is_file() {
+        return true;
+    }
     let Ok(t) = md.modified() else { return true };
     let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) else {
         return true;
@@ -610,6 +614,8 @@ pub fn count_snapshots(dir: &Path) -> usize {
         return 0;
     };
     rd.filter_map(|e| e.ok())
+        // v0.2.543：只统计真实文件，目录名为 *.json 不计入快照数。
+        .filter(|e| e.path().is_file())
         .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
         .count()
 }
@@ -1445,6 +1451,34 @@ mod tests {
 
         mock_ok.handle.abort();
         mock_bad.handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.543：目录伪装成 *.json 快照的过滤 ----------
+
+    #[test]
+    fn snapshot_helpers_ignore_directories_named_json() {
+        let dir = probe_tmp("dirjson");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), "{}").unwrap();
+        std::fs::write(dir.join("c.json"), "{}").unwrap();
+        std::fs::write(dir.join("b.JSON"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("d.json")).unwrap();
+
+        assert_eq!(count_snapshots(&dir), 2, "目录 d.json 不得计入快照数");
+
+        let mk = model_key("gpt-5.4");
+        assert!(!mk.is_empty());
+        let fake = dir.join(format!("{mk}.json"));
+        std::fs::create_dir_all(&fake).unwrap();
+        assert!(
+            needs_probe(&dir, "gpt-5.4", 3600),
+            "同名目录不得被当成新鲜快照"
+        );
+        std::fs::remove_dir_all(&fake).unwrap();
+        std::fs::write(&fake, "{}").unwrap();
+        assert!(!needs_probe(&dir, "gpt-5.4", 3600), "真实文件仍按 mtime 判定新鲜");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

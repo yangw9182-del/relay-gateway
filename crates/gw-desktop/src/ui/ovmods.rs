@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.543：图表第四十七轮细节精修（复核 v0.2.542；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.542 未回退：traffic 环形成功 / 失败胶囊 badge_max 可用宽上限（约 L1348-1356）、traffic 明细时间列实测宽复检（约 L1606-1613）、
+//!   traffic 明细成功列实测宽复检（约 L1620-1629）均在原位；
+//! - traffic 明细失败列（约 L1633-1644）：与 v0.2.542 的时间列 / 成功列同口径 —— 极窄内容区下失败列预算下限 12px 可 < 21px，
+//!   fit_text 保底「单字 + …」约 21px 仍宽于列裁剪窗、左缘被裁半截 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（行高亮不变）；常规宽度像素不变。
 //! v0.2.542：图表第四十六轮细节精修（复核 v0.2.541；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.541 未回退：traffic 环形旁注卡键列实测宽复检（约 L1445-1449）、traffic 明细悬停浮层第三行（约 L1767-1773）、
 //!   health 明细行值列 / 键名实测宽复检（约 L2211-2227）均在原位；
@@ -1626,9 +1631,16 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let fail_l = (x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0);
                 let fail_r = if show_pct { (x_pct_col - dc.pct_w - 3.0).max(x_fail_col) } else { body.max.x - 1.0 };
                 if fail_r > fail_l + 1.0 && x_fail_col > fail_l + 6.0 {
-                    let fail_s = fit_text(p, &fmt_int(b.2 as i64), (x_fail_col - fail_l - 2.0).max(12.0), &fm);
-                    let fail_p = p.with_clip_rect(row_clip(fail_l, fail_r));
-                    fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                    // v0.2.543：与时间列 / 成功列同口径 —— 极窄内容区下失败列预算下限 12px 可 < 21px，fit_text 保底「单字 + …」约 21px
+                    // 仍宽于列裁剪窗、左缘被裁半截 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（行高亮 / 其它列不变）；常规宽度像素不变。
+                    let fail_txt = fmt_int(b.2 as i64);
+                    let fail_budget: f32 = (x_fail_col - fail_l - 2.0).max(12.0);
+                    let fail_raw = fit_text(p, &fail_txt, fail_budget, &fm);
+                    let fail_s: String = if pt::tw(p, &fail_raw, &fm) <= fail_budget { fail_raw } else { String::new() };
+                    if !fail_s.is_empty() {
+                        let fail_p = p.with_clip_rect(row_clip(fail_l, fail_r));
+                        fail_p.text(Pos2::new(x_fail_col, yy), Align2::RIGHT_CENTER, &fail_s, fm.clone(), if b.2 > 0.0 { pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }) } else { pt::a(col.muted, 0.6) });
+                    }
                 }
                 if show_pct {
                     // v0.2.524：成功率列补裁剪框（与表头「成功率」同列右对齐，跨度 [x_fail_col+1, x_pct_col]，与失败列 1px 气口相同）。

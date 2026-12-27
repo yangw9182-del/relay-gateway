@@ -165,11 +165,28 @@ impl AcctState {
         if stale {
             g.remove(&mk);
         }
-        let e = g.entry(mk).or_insert((0, 0));
+        let e = g.entry(mk.clone()).or_insert((0, 0));
         e.1 = e.1.saturating_add(1);
         e.0 = now.saturating_add(
             if e.1 >= 3 { ttl::MODEL_BAD_HARD } else { ttl::MODEL_BAD }.saturating_mul(1000),
         );
+        // v0.2.543：上限兜底。若 64 条全部仍在有效期内，上面的 retain 不会删任何条目，
+        // map 会随新模型不断膨胀；这里按「最早到期、同到期按 key 升序」确定性淘汰其它项，
+        // 始终保留刚写入的条目。
+        const MODEL_BAD_MAX: usize = 64;
+        while g.len() > MODEL_BAD_MAX {
+            let victim = g
+                .iter()
+                .filter(|(k, _)| k.as_str() != mk.as_str())
+                .min_by(|a, b| (a.1 .0, a.0.as_str()).cmp(&(b.1 .0, b.0.as_str())))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    g.remove(&k);
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn record_ok(&self, _delta_tokens: u64) {
@@ -381,7 +398,23 @@ impl GroupState {
         if g.len() > 128 {
             g.retain(|_, u| *u > now);
         }
-        g.insert(mk, now.saturating_add(ttl_secs.saturating_mul(1000)));
+        g.insert(mk.clone(), now.saturating_add(ttl_secs.saturating_mul(1000)));
+        // v0.2.543：上限兜底。128 条全部未过期时 retain 不会缩小 map；
+        // 按「最早到期、同到期按 key 升序」确定性淘汰其它项（保留刚写入项）。
+        const GM_DEAD_MAX: usize = 128;
+        while g.len() > GM_DEAD_MAX {
+            let victim = g
+                .iter()
+                .filter(|(k, _)| k.as_str() != mk.as_str())
+                .min_by(|a, b| (*a.1, a.0.as_str()).cmp(&(*b.1, b.0.as_str())))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    g.remove(&k);
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn clear_gm_dead(&self, model: &str) {
@@ -1197,5 +1230,132 @@ mod tests {
         assert!(!clipped.contains("secret"));
         // 只有一个 @ 且无凭据的裸字符串原样返回。
         assert_eq!(mask_proxy_label(Some("1.2.3.4:8080")), "1.2.3.4:8080");
+    }
+
+    // ---------- v0.2.543：model_bad / gm_dead 全 live 条目的硬上限与确定性淘汰 ----------
+
+    #[test]
+    fn model_bad_caps_live_entries_deterministically() {
+        use super::{model_key, now_ms, AcctState};
+
+        let a = AcctState::new("a-cap");
+        let now = now_ms();
+        {
+            let mut g = a.model_bad.lock();
+            for i in 0..63u64 {
+                g.insert(format!("k{i:02}"), (now.saturating_add(1_000_000 + i), 1));
+            }
+        }
+        a.mark_model_bad("fresh-model");
+        let mk = model_key("fresh-model");
+        {
+            let g = a.model_bad.lock();
+            assert_eq!(g.len(), 64, "未超上限时现有条目保持不变");
+            let (_, n) = *g.get(&mk).expect("刚标记的模型必须存在");
+            assert_eq!(n, 1);
+            assert!(g.contains_key("k00"));
+            assert!(g.contains_key("k62"));
+        }
+        // 第 65 条：全部 live，retain 清不掉任何条目，必须确定性淘汰最早到期的 k00。
+        a.mark_model_bad("fresh-model-2");
+        let mk2 = model_key("fresh-model-2");
+        {
+            let g = a.model_bad.lock();
+            assert_eq!(g.len(), 64, "全部 live 时也必须封顶 64 条");
+            assert!(g.contains_key(&mk2), "刚写入的条目必须保留");
+            assert!(!g.contains_key("k00"), "最早到期条目应被淘汰");
+            assert!(g.contains_key("k01"));
+            assert!(g.contains_key("k62"));
+            assert!(g.contains_key(&mk));
+        }
+        // 同一 mk 再标一次不应把它自己淘汰，计数累加到 2。
+        a.mark_model_bad("fresh-model-2");
+        {
+            let g = a.model_bad.lock();
+            assert_eq!(g.len(), 64);
+            assert_eq!(g.get(&mk2).map(|e| e.1), Some(2));
+        }
+
+        // 到期时间相同的 tie-break：淘汰 key 字典序最小者。
+        let b = AcctState::new("b-cap");
+        {
+            let mut g = b.model_bad.lock();
+            for k in ["z", "b", "d", "a"] {
+                g.insert(k.to_string(), (now.saturating_add(50_000_000), 1));
+            }
+            for i in 0..60u64 {
+                g.insert(format!("m{i:02}"), (now.saturating_add(60_000_000 + i), 1));
+            }
+        }
+        b.mark_model_bad("tie-model");
+        {
+            let g = b.model_bad.lock();
+            assert_eq!(g.len(), 64);
+            assert!(!g.contains_key("a"), "同到期按 key 升序淘汰");
+            assert!(g.contains_key("b"));
+            assert!(g.contains_key("d"));
+            assert!(g.contains_key("z"));
+            assert!(g.contains_key(&model_key("tie-model")));
+        }
+
+        // 过期条目仍由 retain 清理，不误伤 live 条目（5 dead + 64 live 先变为 64 live，再插入为 65，淘汰 k00）。
+        let c = AcctState::new("c-cap");
+        {
+            let mut g = c.model_bad.lock();
+            for i in 0..64u64 {
+                g.insert(format!("live{i:02}"), (now.saturating_add(10_000_000 + i), 1));
+            }
+            for i in 0..10u64 {
+                g.insert(format!("dead{i:02}"), (now.saturating_sub(1 + i), 1));
+            }
+        }
+        c.mark_model_bad("fresh-model");
+        {
+            let g = c.model_bad.lock();
+            assert_eq!(g.len(), 64);
+            assert!(g.keys().all(|k| !k.starts_with("dead")));
+            assert!(!g.contains_key("live00"));
+            assert!(g.contains_key("live01"));
+            assert!(g.contains_key("live63"));
+        }
+    }
+
+    #[test]
+    fn gm_dead_map_caps_live_entries_and_clear_is_scoped() {
+        use super::{model_key, now_ms, GroupState};
+
+        let gs = GroupState::new("g-cap");
+        let now = now_ms();
+        {
+            let mut g = gs.gm_dead.lock();
+            for i in 0..127u64 {
+                g.insert(format!("m{i:03}"), now.saturating_add(20_000_000 + i));
+            }
+        }
+        let mk = model_key("gm-model");
+        {
+            let mut g = gs.gm_dead.lock();
+            g.insert(mk.clone(), now.saturating_add(9_000_000));
+        }
+        assert!(!gs.is_gm_dead(""));
+        assert!(gs.is_gm_dead(&mk), "未超上限时应直接命中");
+        gs.mark_gm_dead("gm-new", 3600);
+        let mk_new = model_key("gm-new");
+        {
+            let g = gs.gm_dead.lock();
+            assert_eq!(g.len(), 128, "全部 live 时也必须封顶 128 条");
+            assert!(g.contains_key(&mk_new), "刚写入的模型必须保留");
+            assert!(!g.contains_key(&mk), "最早到期条目应被淘汰");
+            assert!(g.contains_key("m000"));
+            assert!(g.contains_key("m126"));
+        }
+        assert!(gs.is_gm_dead(&mk_new));
+        gs.clear_gm_dead("gm-new");
+        assert!(!gs.is_gm_dead(&mk_new));
+        assert_eq!(gs.gm_dead.lock().len(), 127);
+        // 空/非法模型 key 不应写入或清掉任何条目。
+        gs.mark_gm_dead("", 3600);
+        gs.mark_gm_dead("gpt-*", 3600);
+        assert_eq!(gs.gm_dead.lock().len(), 127);
     }
 }
