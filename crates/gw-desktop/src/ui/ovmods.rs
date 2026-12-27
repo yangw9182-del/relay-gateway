@@ -1311,7 +1311,7 @@ fn ops_side_card_h(pad_top: f32, row_h: f32, rows: usize, want_h: f32, avail_h: 
 /// v0.2.560：traffic 条形视图顶部读数条准入（纯逻辑，便于单测）—— 内容区高 ≥ 96 且宽 ≥ 190 时显示，
 /// 与柱状 / 折线视图（≥ 190px）同口径；宽 / 高非有限或为 NaN 时比较恒 false → 不显示。
 fn traffic_strip_show(width: f32, height: f32) -> bool {
-    height >= 96.0 && width >= 190.0
+    width.is_finite() && height.is_finite() && height >= 96.0 && width >= 190.0
 }
 
 /// v0.2.560：health 环形旁注图例值列预算（纯逻辑，便于单测）—— legend_budget × 0.48 下限 24px；

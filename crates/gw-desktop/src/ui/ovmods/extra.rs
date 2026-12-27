@@ -1916,12 +1916,12 @@ mod tests {
         assert!((v560_failonly_room(r, 122.0, fx) - 213.0).abs() < 1e-3);
         // 链接放不下：link_reserve = 0；room = 460 − 0 − 125 = 335。
         assert!((v560_failonly_room(r, 0.0, fx) - 335.0).abs() < 1e-3);
-        // 极窄卡：r 宽 4 → 命中框宽 0，标签左缘 23 不变。
+        // 极窄卡：r 宽 4 → 命中框宽 0，标签左缘 = min.x + 2 + 23 = 25 不变。
         let rn = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(4.0, 40.0));
         let (trn, fxn) = v560_failonly_geom(rn);
         assert_eq!(trn.width(), 0.0);
         assert_eq!(trn.height(), 16.0);
-        assert!((fxn - 23.0).abs() < 1e-4);
+        assert!((fxn - 25.0).abs() < 1e-4);
         // 临界：r 宽 20 → 命中框宽 16；r 宽 86 → 宽 82；r 宽 100 → 宽 82（上限）。
         let r20 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(20.0, 40.0));
         assert!((v560_failonly_geom(r20).0.width() - 16.0).abs() < 1e-4);
