@@ -39,6 +39,35 @@ fn need_auth(ctx: &Ctx, headers: &HeaderMap) -> Option<Response> {
     }
 }
 
+/// v0.2.534：请求体里的 `key` 统一去首尾空白；空串直接 400，
+/// 避免把 `"  "` 当成合法 provider key 透传到 worker 里查表/报错文案。
+fn clean_key(raw: &str) -> Result<String, Response> {
+    let k = raw.trim();
+    if k.is_empty() {
+        Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "providers",
+            "provider key 不能为空",
+        ))
+    } else {
+        Ok(k.to_string())
+    }
+}
+
+/// v0.2.534：`login` / `token` 的 `inputs` 归一：null 或缺失当 `{}`；
+/// 只接受 JSON 对象，数组/标量/字符串一律 400（旧代码把标量原样传给 worker）。
+fn clean_inputs(raw: Value) -> Result<Value, Response> {
+    match raw {
+        Value::Null => Ok(json!({})),
+        v @ Value::Object(_) => Ok(v),
+        _ => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "providers",
+            "inputs 必须是 JSON 对象",
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ToggleBody {
     key: String,
@@ -116,7 +145,10 @@ pub async fn providers_toggle(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let enabled = body.enabled;
     match blocking(move || ph.set_enabled(&key, enabled)).await {
         Ok(v) => Json(v).into_response(),
@@ -141,7 +173,10 @@ pub async fn providers_options(
         );
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let options = body.options.clone();
     match blocking(move || ph.set_options(&key, options)).await {
         Ok(v) => Json(v).into_response(),
@@ -159,12 +194,14 @@ pub async fn providers_login(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let method = body.method;
-    let inputs = if body.inputs.is_null() {
-        json!({})
-    } else {
-        body.inputs.clone()
+    let inputs = match clean_inputs(body.inputs.clone()) {
+        Ok(v) => v,
+        Err(r) => return r,
     };
     match blocking(move || ph.login_start(&key, method, inputs)).await {
         Ok(v) => Json(json!({ "ok": true, "flow": v })).into_response(),
@@ -227,12 +264,14 @@ pub async fn providers_token(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let method = body.method;
-    let inputs = if body.inputs.is_null() {
-        json!({})
-    } else {
-        body.inputs.clone()
+    let inputs = match clean_inputs(body.inputs.clone()) {
+        Ok(v) => v,
+        Err(r) => return r,
     };
     match blocking(move || ph.token_import(&key, method, inputs)).await {
         Ok(v) => Json(v).into_response(),
@@ -250,7 +289,10 @@ pub async fn providers_logout(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     match blocking(move || ph.logout(&key)).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "providers", e),
@@ -267,7 +309,10 @@ pub async fn providers_usage(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     match blocking(move || ph.usage(&key)).await {
         Ok(v) => Json(json!({ "ok": true, "card": v })).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "providers", e),
@@ -284,9 +329,42 @@ pub async fn providers_checkin(
         return r;
     }
     let ph = ctx.provider_host.clone();
-    let key = body.key.clone();
+    let key = match clean_key(&body.key) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     match blocking(move || ph.checkin(&key)).await {
         Ok(v) => Json(json!({ "ok": true, "result": v })).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "providers", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_key_trims_and_rejects_blank() {
+        assert_eq!(clean_key(" zcode ").ok().as_deref(), Some("zcode"));
+        assert_eq!(clean_key("copilot").ok().as_deref(), Some("copilot"));
+        assert_eq!(clean_key("a\tb").ok().as_deref(), Some("a\tb"));
+        assert!(clean_key("").is_err());
+        assert!(clean_key("   ").is_err());
+        assert!(clean_key("\t\n\u{3000}").is_err());
+        assert!(clean_key("\u{00a0}\t").is_err());
+    }
+
+    #[test]
+    fn clean_inputs_only_accepts_object_or_null() {
+        assert_eq!(clean_inputs(Value::Null).ok(), Some(json!({})));
+        assert_eq!(
+            clean_inputs(json!({"token": "k"})).ok(),
+            Some(json!({"token": "k"}))
+        );
+        assert_eq!(clean_inputs(json!({})).ok(), Some(json!({})));
+        assert!(clean_inputs(json!([])).is_err());
+        assert!(clean_inputs(json!("x")).is_err());
+        assert!(clean_inputs(json!(42)).is_err());
+        assert!(clean_inputs(json!(true)).is_err());
     }
 }

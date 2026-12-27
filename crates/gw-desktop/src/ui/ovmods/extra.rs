@@ -4,6 +4,7 @@
 //! v0.2.531：细节打磨 —— 失败诊断空态区分「暂无调用记录」与「最近调用全部成功」，不再把尚无调用记录误称为全部成功（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.532：细节打磨 —— 模型热度与成本估算区分「用量账本加载中」与「账本未启用」，避免首屏把未加载误称账本未启用（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.533：细节打磨 —— 免费模型 / 签到概览 / 站点分级未加载时副标题与空态口径统一（不再显示假「0 个免费模型 · 0 个活号可用」「已采样 0 个启用站点」）；免费模型、站点分级空态区分加载中与真无数据（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.534：细节打磨 —— 最近调用（calls）数据尚未返回（calls 与 stats 均为空）时富空态改标「正在读取调用流水…」，不再与真实零记录混称「发起模型调用后…」或因「只看失败」误称「暂无失败调用」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -957,7 +958,22 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     }
     let rows: Vec<&Value> = arr.iter().filter(|c| !app.ov_fail_only || !jbool(c, "ok")).collect();
     if rows.is_empty() {
-        empty_rich(p, body, col, Icon::History, if app.ov_fail_only { "暂无失败调用" } else { "暂无调用记录" }, if app.ov_fail_only { "关闭「只看失败」可查看全部调用流水" } else { "发起模型调用后，这里按时间倒序展示最近调用" });
+        // v0.2.534：调用流水尚未返回（calls 与 stats 均为空）时先走加载态富空态，不再把未加载误称「暂无调用记录」或因「只看失败」误称「暂无失败调用」；
+        // 已加载完成后的零记录 / 筛选无命中口径保持不变（仅复用既有字段，不新增 Id）。
+        let calls_loaded = !d.stats.is_null() || !d.calls.is_empty();
+        if !calls_loaded {
+            empty_rich(p, body, col, Icon::History, "正在读取调用流水…", "调用流水返回后按时间倒序展示最近调用");
+            return;
+        }
+        let no_fail_hit = app.ov_fail_only && arr.iter().any(|c| jbool(c, "ok"));
+        let (title, sub) = if no_fail_hit {
+            ("暂无失败调用", "关闭「只看失败」可查看全部调用流水")
+        } else if app.ov_fail_only {
+            ("暂无调用记录", "尚未读取到任何调用记录，发起模型调用后再按「只看失败」筛选")
+        } else {
+            ("暂无调用记录", "发起模型调用后，这里按时间倒序展示最近调用")
+        };
+        empty_rich(p, body, col, Icon::History, title, sub);
         return;
     }
     // v0.2.499：表头采用 traffic 明细同款 grads.band 玻璃带（圆角 6 + 顶高光 + 发丝底线），

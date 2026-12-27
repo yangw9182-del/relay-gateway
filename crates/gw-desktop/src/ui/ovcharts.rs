@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.534：图表第三十八轮细节精修（复核 v0.2.533；Id::new 仍 0 处、unique Id 仍 2 处，repaint 请求仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.533 未回退：stat_strip 坏项分隔点仅 drawn > 0 画、截断值 / 退化标签推进夹在 right 内均在原位；
+//! - hbar 悬停浮层说明行（约 L1182-1202）：极窄浮层（宽 < 31px）下说明行预算 w − 12 < 21px，fit_text 保底「单字 + …」约 21px
+//!   会越出胶囊右缘 → 说明行预算改为 br.width − 10（右留 4px）且预算 < 21px 时整行省略（标签 / 读数行 / 常规宽度像素不变）；
+//! - 双折线空桶浮层（约 L2686-2705）：rect 宽 24–55px 时「无请求」整串居中会越出胶囊左右 → 按 br.width − 6 fit_text 且实测宽放不下则省略，
+//!   放得下（含全部常规宽度）仍居中整串、像素不变；
+//! - empty_backdrop 轨道节点光点（约 L2811-2819）：极窄 / 极矮容器 rx < 40 或 ry < 20 下固定半径 4.0 光晕会越出 rect →
+//!   光点半径随 min(rx × 0.10, ry × 0.20) 收缩（夹在 1.0–4.0），内点同步 0.45×；常规尺寸（rx ≥ 40 且 ry ≥ 20）仍为 4.0 / 1.8 像素不变。
 //! v0.2.533：图表第三十七轮细节精修（复核 v0.2.532；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.532 未回退：vbar 密集槽柱宽 (slot × 0.92).min(3.0)（约 L1262）、vbar 极窄槽悬停淡染 hl_w > 0.25 让位（约 L1334）、
 //!   line_frame 退化绘图区 plot.width/height < 4 提前返回（约 L2127）、stat_strip 极暗底省略号 dark_boost 提亮（约 L742）均在原位；
@@ -1172,7 +1180,9 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.522：与 vbar 顶部浮层同口径 —— 极窄浮层（w < 68px）隐藏小色点、标签自 +6 起绘，
         // 旧式固定 +15 起始在 w = 24–31px 时 8px 预算下限会把文字撑出右缘 4px 气口（贴到圆角边）。
         let show_label = br.height() >= 30.0;
-        let show_info = has_info && br.height() >= 48.0;
+        // v0.2.534：极窄浮层（w < 31px）说明行预算 w − 10 < 21px，fit_text 保底「单字 + …」约 21px 会越出胶囊右缘 → 预算 < 21px 整行省略。
+        let info_budget: f32 = (br.width() - 10.0).max(8.0);
+        let show_info = has_info && br.height() >= 48.0 && info_budget >= 21.0;
         let dot_lab = w >= 68.0;
         if show_label {
             let lx = if dot_lab { br.min.x + 15.0 } else { br.min.x + 6.0 };
@@ -1187,7 +1197,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             p.text(Pos2::new(br.min.x + 6.0, br.center().y), Align2::LEFT_CENTER, &vtxt, vf, vc);
         }
         if show_info {
-            let hh = super::ov::fit_text(p, &info, (w - 12.0).max(8.0), &hf);
+            let hh = super::ov::fit_text(p, &info, info_budget, &hf);
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
         }
     }
@@ -2685,7 +2695,14 @@ fn line_chart2_impl(
             let tx_tip = if narrow_tip { br.min.x + 6.0 } else { br.min.x + 16.0 };
             if empty_bucket {
                 // 空桶：单行弱化提示，居中显示「无请求」。
-                p.text(br.center(), Align2::CENTER_CENTER, "无请求", pt::ui_font(10.0), tip_sub_c(col));
+                // v0.2.534：极窄浮层（rect 宽 24–55px，br.width − 6 < 21px）整串居中会越出胶囊左右 → 按 br.width − 6 fit_text，放不下则省略。
+                let ef = pt::ui_font(10.0);
+                let eb: f32 = (br.width() - 6.0).max(8.0);
+                let etxt: String = if eb >= 21.0 { super::ov::fit_text(p, "无请求", eb, &ef) } else { String::new() };
+                let etxt: String = if pt::tw(p, &etxt, &ef) <= eb { etxt } else { String::new() };
+                if !etxt.is_empty() {
+                    p.text(br.center(), Align2::CENTER_CENTER, &etxt, ef, tip_sub_c(col));
+                }
             } else {
                 // 色点 + 双读数（超窄时文本截断）；极矮浮层（高 < 30px）只居中保留成功读数。
                 let s1 = super::ov::fit_text(p, &t1, text_w, &f);
@@ -2792,10 +2809,13 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
     ring(1.16, 1.22, if dark { 0.22 } else { 0.18 }, 6.5, 5.0);
     ring(0.72, 0.68, if dark { 0.14 } else { 0.12 }, 3.5, 4.5);
     // 椭圆轨道上的两枚微弱节点光点
+    // v0.2.534：极窄 / 极矮容器（rx < 40 或 ry < 20）固定半径 4.0 的外晕会越出 rect → 光点半径随 min(rx × 0.10, ry × 0.20) 收缩（夹在 1.0–4.0）；
+    // 常规尺寸（rx ≥ 40 且 ry ≥ 20）仍为 4.0 / 1.8，像素不变。
+    let node_r: f32 = (rx * 0.10).min(ry * 0.20).clamp(1.0, 4.0);
     for (ang, r) in [(-0.5f32, (1.16f32, 1.22f32)), (2.35, (1.16, 1.22))] {
         let q = Pos2::new(c.x + rx * r.0 * ang.cos(), c.y + ry * r.1 * ang.sin());
-        p.circle_filled(q, 4.0, pt::a(col.accent, if dark { 0.14 } else { 0.10 }));
-        p.circle_filled(q, 1.8, pt::a(col.accent, if dark { 0.55 } else { 0.45 }));
+        p.circle_filled(q, node_r, pt::a(col.accent, if dark { 0.14 } else { 0.10 }));
+        p.circle_filled(q, node_r * 0.45, pt::a(col.accent, if dark { 0.55 } else { 0.45 }));
     }
 }
 

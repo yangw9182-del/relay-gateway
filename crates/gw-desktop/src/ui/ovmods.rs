@@ -1,4 +1,18 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.534：图表第三十八轮细节精修（复核 v0.2.533；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.533 未回退：hero 状态胶囊 left_max 不低于 r.min.x + 40（约 L307）、首枚胶囊宽夹紧 / 标签 fit_text（约 L370-380）、
+//!   hero 紧凑按钮极窄宽收缩（约 L529-533）、connect API 地址行 120px 准入（约 L2308）、traffic 折线脚注预算（约 L1695）、
+//!   hero 号池胶囊 fit_text / 让位（约 L331-334 / 403-405）、KPI 副读数预算（约 L804-806）、traffic / health 模式轨滑块夹紧与标签 < 21px 省略、
+//!   health 明细键名色 tip_sub_c（约 L1992-1993）、health 环形 Top 标题 fit_text、seg 滑块夹回轨道（约 L215-217）、
+//!   ops 瓦片下限 60 → 16（约 L2444）与标签二次校验（约 L2519-2524）均在原位；
+//! - seg 分段控件标签（约 L244-251）：与 v0.2.533 traffic / health 模式轨同口径 —— 极窄轨（每格 cw < 23px，预算 cw − 2 < 21px）下
+//!   fit_text 保底「单字 + …」约 21px 仍会压到相邻格 → 预算 < 21px 直接省略标签（滑块位置与高亮仍指示当前项）；常规 126 / 168px 轨像素不变；
+//! - hero 地址 / 密钥芯片宽（约 L352-360）：极窄卡（可用宽 < 80px）下旧式 `.max(80.0)` 把芯片撑出 left_max 与卡片右缘 → 下限 80 → 16，
+//!   可用宽 ≥ 80 的常规宽度下与旧式 `min(实测宽 + 42, 可用宽)` 逐像素不变；
+//! - hero 地址 / 密钥芯片标签（约 L472-476 / L515-518）：极窄芯片（宽 < 48px）下预算 `宽 − 40` ≤ 0，fit_text 保底「单字 + …」仍越出芯片 →
+//!   预算下限 8px 并按实测宽复检，放不下则省略文字；常规 / 窄栏芯片文案与像素不变；
+//! - connect 快捷按钮标签（约 L2396-2414）：极窄按钮（宽 < 45px）下预算 `宽 − 24` 低于「单字 + …」约 21px，fit_text 保底输出仍越出按钮右缘 →
+//!   预算下限 8px 且实测宽 + 16 图标放不下则省略标签、仅居中图标；常规 / 窄栏按钮文案与像素不变。
 //! v0.2.533：图表第三十七轮细节精修（复核 v0.2.532；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.532 未回退：hero 紧凑按钮极窄宽收缩（约 L510-513）、connect API 地址行准入阈值 120px（约 L2289）、
 //!   traffic 折线脚注左文预算 min(40, body 宽 − 8)（约 L1676）、hero 号池胶囊 fit_text / 让位（约 L315-319 / 389-391）均在原位；
@@ -228,9 +242,14 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
             pt::boxed(p, r, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
         // v0.2.527：极窄分段轨（每格 cw < 标签宽）标签按格宽 `cw − 2` fit_text，旧式整串直绘会压到相邻格；常规 126 / 168px 轨像素不变。
+        // v0.2.534：与 v0.2.533 traffic / health 模式轨同口径 —— 极窄轨（每格 cw < 23px，预算 cw − 2 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会压到相邻格 →
+        // 预算 < 21px 直接省略标签（滑块位置与高亮仍指示当前项）；常规 126 / 168px 轨（cw ≈ 40 / 54px）像素不变。
         let lf = if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) };
-        let ltxt = fit_text(p, l, (cw - 2.0).max(8.0), &lf);
-        p_text(p, &ltxt, r.center(), 11.0, on, if on || hov { col.ink } else { col.muted });
+        let l_budget: f32 = (cw - 2.0).max(8.0);
+        let ltxt: String = if l_budget >= 21.0 { fit_text(p, l, l_budget, &lf) } else { String::new() };
+        if !ltxt.is_empty() {
+            p_text(p, &ltxt, r.center(), 11.0, on, if on || hov { col.ink } else { col.muted });
+        }
         if resp.clicked() {
             hit = Some(i);
         }
@@ -330,9 +349,13 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let lab2 = "入口密钥";
     let l1w = pt::tw(p, lab1, &lf);
     let l2w = pt::tw(p, lab2, &lf);
-    let ep_w = (pt::tw(p, &ep, &mf) + 42.0).min((left_max - lx - l1w - 16.0).max(80.0));
+    // v0.2.534：极窄卡（可用宽 < 80px，w < ~156px）下旧式 `.max(80.0)` 会把地址 / 密钥芯片撑出 left_max 与卡片右缘；
+    // 可用宽不足 80 时下限 80 → 16（可用宽 ≥ 80 时旧式 min(实测宽 + 42, 可用宽) 逐像素不变）。
+    let ep_avail: f32 = (left_max - lx - l1w - 16.0).max(16.0);
+    let ep_w = (pt::tw(p, &ep, &mf) + 42.0).min(ep_avail);
     let kf = if raw_key.is_empty() { pt::ui_font(11.5) } else { mf.clone() };
-    let key_w = (pt::tw(p, &key_txt, &kf) + 42.0).min((left_max - lx - l2w - 16.0).max(80.0));
+    let key_avail: f32 = (left_max - lx - l2w - 16.0).max(16.0);
+    let key_w = (pt::tw(p, &key_txt, &kf) + 42.0).min(key_avail);
     let chip1_x = lx + l1w + 8.0;
     let gap_chips = 14.0;
     let chips_total = l1w + 8.0 + ep_w + gap_chips + l2w + 8.0 + key_w;
@@ -447,7 +470,10 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     }
     pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     pt::top_hl(p, cp, pt::R_SMALL, dark, 0.85);
-    let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
+    // v0.2.534：极窄芯片（ep_w < 48px）下预算 `ep_w − 40` 会 ≤ 0，fit_text 保底「单字 + …」仍越出芯片 → 预算下限 8px 且 ≤ 实测宽放不下则省略。
+    let ep_budget: f32 = (ep_w - 40.0).max(8.0);
+    let ep_raw = fit_text(p, &ep, ep_budget, &mf);
+    let ep_show: String = if pt::tw(p, &ep_raw, &mf) <= ep_budget { ep_raw } else { String::new() };
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -486,7 +512,10 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         p.rect(kr, CornerRadius::same(pt::R_SMALL), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
-    let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
+    // v0.2.534：同地址芯片 —— 密钥预算下限 8px（旧式 key_w < 40 时为负预算）；fit_text 保底输出实测宽仍超出则省略。
+    let k_budget: f32 = (key_w - 40.0).max(8.0);
+    let k_raw = fit_text(p, &key_txt, k_budget, &kf);
+    let kshow: String = if pt::tw(p, &k_raw, &kf) <= k_budget { k_raw } else { String::new() };
     p.text(Pos2::new(kr.min.x + 29.0, k_cy), Align2::LEFT_CENTER, &kshow, kf, chip_fg);
     if kresp.clicked() {
         if raw_key.is_empty() {
@@ -2365,9 +2394,14 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         );
         let bf = pt::bold_font(11.4);
         // v0.2.518：窄按钮下标签按「按钮宽 − 图标 16px − 左右各 4px」fit_text 截断，不再溢出按钮左右缘。
-        let lshow = fit_text(p, label, (br.width() - 24.0).max(8.0), &bf);
+        // v0.2.534：极窄按钮（br.width < 45px）下预算 `br.width − 24` 低于「单字 + …」约 21px，fit_text 保底输出仍越出按钮右缘 →
+        // 截断结果按实测宽复检（实测 + 16 图标 > 按钮宽则省略标签、仅居中图标；常规 / 窄栏按钮文案与像素不变）。
+        let b_budget: f32 = (br.width() - 24.0).max(8.0);
+        let l_fit = fit_text(p, label, b_budget, &bf);
+        let lw_fit = pt::tw(p, &l_fit, &bf);
+        let lshow: String = if lw_fit <= b_budget && lw_fit + 16.0 <= br.width() { l_fit } else { String::new() };
         let tw_b = pt::tw(p, &lshow, &bf);
-        let bx0 = br.center().x - (tw_b + 16.0) * 0.5;
+        let bx0 = br.center().x - (tw_b + if lshow.is_empty() { 0.0 } else { 16.0 }) * 0.5;
         pt::icon(
             p,
             Rect::from_min_size(Pos2::new(bx0, br.center().y - 6.0), Vec2::splat(12.0)),
@@ -2375,7 +2409,9 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if hov { col.accent } else { muted },
             1.3,
         );
-        p.text(Pos2::new(bx0 + 16.0, br.center().y), Align2::LEFT_CENTER, &lshow, bf, if hov { col.ink } else { muted });
+        if !lshow.is_empty() {
+            p.text(Pos2::new(bx0 + 16.0, br.center().y), Align2::LEFT_CENTER, &lshow, bf, if hov { col.ink } else { muted });
+        }
         if resp.clicked() {
             if i == 0 {
                 out.posts.push(("/api/recheck", None, "已重置冷却".into()));

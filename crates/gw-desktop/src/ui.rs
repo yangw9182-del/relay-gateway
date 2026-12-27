@@ -9,6 +9,7 @@
 //! - v0.2.531：细节打磨 —— 监控流水空态区分加载中与筛选无结果、供应商空列表区分筛选无结果与真无数据、接入客户端与插件运行时 Worker 的零值/未加载 KPI 弱化统一（仍沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.532：细节打磨 —— 生态与账本 KPI 零值/未加载弱化统一（成本 / Token / 平均首字）、按来源统计空态区分加载中骨架、监控签到状态未加载时副标题改写「签到快照加载中…」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.533：细节打磨 —— 接入客户端空列表补富空态提示、调用历史未加载时「历史调用 / 累计费用」副标题改标加载中、监控「近期调用」未加载时主数字显示「—」、出口池零出口时存活副标题不再误称「最近验证通过」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.534：细节打磨 —— 签到中心 KPI 未加载时主数字改「—」且副标题统一标「签到快照加载中…」；监控「平均延迟 / Token」与调用历史「平均延迟 / Token 总量」未加载时副标题同步加载中口径（Token 未加载显示「—」）；插件市场工具条窄宽可换行，运行时 / worker 徽章未加载时降 muted 显示「加载中…」不再误报安珀「未启动」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7047,6 +7048,10 @@ impl NativeApp {
             } else {
                 "暂无延迟样本".to_string()
             };
+            // v0.2.534：调用流水尚未返回（calls_doc 为空）时平均延迟副标题改标加载中，不再与真实零样本混称「暂无延迟样本」。
+            if lg_unloaded {
+                lg_lat_sub = "延迟样本加载中…".to_string();
+            }
             if lg_tot > 0 && lg_gtps > 0.0 {
                 lg_lat_sub.push_str(&format!(" · {lg_gtps:.1} tok/s"));
             }
@@ -7072,7 +7077,13 @@ impl NativeApp {
             // v0.2.530：零调用 / 均耗时缺失时平均延迟「—」降 muted、有数据仍为 ink，与调用历史 KPI 同口径。
             kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 && lg_avg > 0 { col.ink } else { col.muted });
             let lg_tok_val = jint(summary, "prompt_tokens") + jint(summary, "completion_tokens");
-            kpi(&mut cols[2], col, "Token", &if calls_doc.is_null() { "—".to_string() } else { group_num(lg_tok_val) }, &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), if lg_tot > 0 && lg_tok_val > 0 { col.info() } else { col.muted });
+            // v0.2.534：Token 未加载时副标题同步标加载中，不再显示「输入 0 · 输出 0」假读数（已加载零值口径不变）。
+            let lg_tok_sub = if lg_unloaded {
+                "调用流水加载中…".to_string()
+            } else {
+                format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens")))
+            };
+            kpi(&mut cols[2], col, "Token", &if lg_unloaded { "—".to_string() } else { group_num(lg_tok_val) }, &lg_tok_sub, if lg_tot > 0 && lg_tok_val > 0 { col.info() } else { col.muted });
             let ck_fail_l = jint(&ck, "failing");
             // v0.2.530：签到快照尚未返回（ck 为空）时主数字显示「—」且色调降 muted，不再显示成功绿（会被误读为「当前无失败」）或假「0 / 0」；有快照后口径不变。
             let ck_st_tint = if ck.is_null() { col.muted } else if ck_fail_l > 0 { col.warn() } else { col.ok() };
@@ -7413,6 +7424,10 @@ impl NativeApp {
             } else {
                 "暂无延迟样本".to_string()
             };
+            // v0.2.534：历史接口尚未返回（data 为空）时平均延迟副标题改标加载中，不再与真实零样本混称「暂无延迟样本」。
+            if data.is_null() {
+                hs_lat_sub = "历史记录加载中…".to_string();
+            }
             if st > 0 && hs_okn > 0 {
                 let mut ps: Vec<String> = Vec::new();
                 if hs_p50 > 0 {
@@ -7431,11 +7446,17 @@ impl NativeApp {
             // v0.2.530：零调用 / 无样本时平均延迟主数字「—」降 muted（原 col.ink 仍亮），与其余零值 KPI 弱化口径一致；有样本仍为 ink。
             kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 && hs_avg > 0 { col.ink } else { col.muted });
             let hs_gtps = jf(&sum, "gen_tps_avg");
-            let mut hs_tok_sub = format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens")));
+            // v0.2.534：历史接口尚未返回时 Token 总量主数字显示「—」、副标题标加载中，不再显示「0 · 输入 0 · 输出 0」（已加载口径不变）。
+            let hs_tok_val = if data.is_null() { "—".to_string() } else { group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")) };
+            let mut hs_tok_sub = if data.is_null() {
+                "历史记录加载中…".to_string()
+            } else {
+                format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens")))
+            };
             if st > 0 && hs_gtps > 0.0 {
                 hs_tok_sub.push_str(&format!(" · {hs_gtps:.1} tok/s"));
             }
-            kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &hs_tok_sub, if st > 0 { col.info() } else { col.muted });
+            kpi(&mut cols[2], col, "Token 总量", &hs_tok_val, &hs_tok_sub, if st > 0 { col.info() } else { col.muted });
             let cost_sum = jf(&sum, "cost_usd");
             // v0.2.530：累计费用零值（无计费调用或未加载）降 muted，与「零值 KPI 弱化」口径统一；有费用仍为 ok 绿。
             let cost_tint = if cost_sum > 0.0 { col.ok() } else { col.muted };
@@ -7756,7 +7777,9 @@ impl NativeApp {
             let ck0_tint = if ck_sites > 0 || ck_ok > 0 { col.accent } else { col.muted };
             // v0.2.530：签到快照未加载（ck 为空）时主数字显示「—」而非「0 / 0」，与调用历史 / 总览零值占位口径一致。
             let ck0_val = if ck.is_null() { "—".to_string() } else { format!("{} / {}", group_num(ck_sites), group_num(ck_ok)) };
-            kpi(&mut cols[0], col, "站点 / 今日成功", &ck0_val, &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), ck0_tint);
+            // v0.2.534：签到快照尚未返回（ck 为空）时副标题统一标「签到快照加载中…」，不再显示假「状态站点 0 / 降级 否」读数。
+            let ck0_sub = if ck.is_null() { "签到快照加载中…".to_string() } else { format!("状态站点 {}", group_num(jint(&ck, "state_sites"))) };
+            kpi(&mut cols[0], col, "站点 / 今日成功", &ck0_val, &ck0_sub, ck0_tint);
             let ck_fail = jint(&ck, "failing");
             let ck_running = jbool(&ck, "running");
             let ck_deg = jbool(&ck, "degraded");
@@ -7767,13 +7790,26 @@ impl NativeApp {
             } else {
                 col.warn()
             };
-            kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", group_num(ck_fail), if ck_running { "是" } else { "否" }), &format!("降级 {}", if ck_deg { "是" } else { "否" }), ck_tint);
+            // v0.2.534：快照未加载时主数字同样显示「—」，副标题改标加载中，不再出现「0 / 否」假读数。
+            let ck1_val = if ck.is_null() { "—".to_string() } else { format!("{} / {}", group_num(ck_fail), if ck_running { "是" } else { "否" }) };
+            let ck1_sub = if ck.is_null() { "签到快照加载中…".to_string() } else { format!("降级 {}", if ck_deg { "是" } else { "否" }) };
+            kpi(&mut cols[1], col, "失败 / 运行中", &ck1_val, &ck1_sub, ck_tint);
             let ck_today = jf(&ck, "today_in");
             let ck_today_tint = if ck_today > 0.0 { col.ok() } else { col.muted };
-            kpi(&mut cols[2], col, "今日入账", &format!("+{}", fmt_money(ck_today)), &format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance"))), ck_today_tint);
+            // v0.2.534：未加载时今日入账主数字显示「—」、副标题标加载中，不再显示「+¥0.00 · 普通余额 ¥0.00」假读数（已加载零值口径不变）。
+            let ck2_val = if ck.is_null() { "—".to_string() } else { format!("+{}", fmt_money(ck_today)) };
+            let ck2_sub = if ck.is_null() {
+                "签到快照加载中…".to_string()
+            } else {
+                format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance")))
+            };
+            kpi(&mut cols[2], col, "今日入账", &ck2_val, &ck2_sub, ck_today_tint);
             let ck_tok = (jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64;
             let ck3_tint = if ck_tok > 0 { col.info() } else { col.muted };
-            kpi(&mut cols[3], col, "估算 Token", &group_num(ck_tok), &format!("大额站点 {}", group_num(jint(&ck, "big_count"))), ck3_tint);
+            // v0.2.534：快照未加载时估算 Token 主数字显示「—」、副标题标加载中，不再显示「0 · 大额站点 0」。
+            let ck3_val = if ck.is_null() { "—".to_string() } else { group_num(ck_tok) };
+            let ck3_sub = if ck.is_null() { "签到快照加载中…".to_string() } else { format!("大额站点 {}", group_num(jint(&ck, "big_count"))) };
+            kpi(&mut cols[3], col, "估算 Token", &ck3_val, &ck3_sub, ck3_tint);
         });
         ui.add_space(10.0);
         let mut q = self.q_sites.clone();
@@ -8732,7 +8768,10 @@ impl NativeApp {
             });
             ui.add_space(6.0);
         }
-        ui.horizontal(|ui| {
+        // v0.2.534：插件工具条窄容器下自动换行，避免搜索框 / 运行时徽章 / 运行时 worker 玻璃徽章在窄宽被裁出视口；常规宽度仍在同一行。
+        let rt_unloaded_tb = data.is_null();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             if chip(ui, col, tab == 0, &format!("已安装（{}）", group_num(jarr(&data, "installed").len() as i64))) {
                 tab = 0;
             }
@@ -8740,10 +8779,16 @@ impl NativeApp {
                 tab = 1;
             }
             search_box(ui, col, "搜索插件…", &mut q, &mut q_changed);
-            pill(ui, col, if jbool(&status, "enabled") { "运行时已启用" } else { "运行时未启用" }, if jbool(&status, "enabled") { col.ok() } else { col.warn() });
+            // v0.2.534：插件数据尚未加载时两枚运行时徽章统一降 muted 并标「加载中」，不再误报安珀「未启用 / 未启动」。
+            pill(
+                ui,
+                col,
+                if rt_unloaded_tb { "运行时加载中…" } else if jbool(&status, "enabled") { "运行时已启用" } else { "运行时未启用" },
+                if rt_unloaded_tb { col.muted } else if jbool(&status, "enabled") { col.ok() } else { col.warn() },
+            );
             // v0.2.421：运行时/worker 弱化文字改为信息色等宽徽章
             ui.add_space(2.0);
-            let rt_tone = if jbool(&status, "worker_alive") { col.ok() } else { col.warn() };
+            let rt_tone = if rt_unloaded_tb { col.muted } else if jbool(&status, "worker_alive") { col.ok() } else { col.warn() };
             // v0.2.456：运行时 / worker 徽章重做——光晕圆点 + 语义淡底 + 细描边 + 微投影 + 顶部高光。
             let rt_frame = egui::Frame::new()
                 .fill(pt::a(rt_tone, if col.dark { 0.14 } else { 0.09 }))
@@ -8769,12 +8814,18 @@ impl NativeApp {
                         dp.circle_filled(dc, 3.5, pt::a(rt_tone, if col.dark { 0.22 } else { 0.16 }));
                         dp.circle_filled(dc, 2.0, rt_tone);
                         dp.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.65, Color32::from_white_alpha(if col.dark { 100 } else { 170 }));
-                        ui.label(
-                            RichText::new(format!(
+                        // v0.2.534：插件数据尚未加载时徽章文案改「加载中…」，不再拼出「- · worker 未启动」的假状态。
+                        let rt_txt = if rt_unloaded_tb {
+                            "运行时 worker 加载中…".to_string()
+                        } else {
+                            format!(
                                 "{} · worker {}",
                                 if jstr(&status, "runtime").is_empty() { "-" } else { jstr(&status, "runtime") },
                                 if jbool(&status, "worker_alive") { "存活" } else { "未启动" }
-                            ))
+                            )
+                        };
+                        ui.label(
+                            RichText::new(rt_txt)
                             .size(10.6)
                             .strong()
                             .monospace()

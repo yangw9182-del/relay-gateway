@@ -25,12 +25,25 @@ use crate::app::Ctx;
 ///
 /// 缺省 0 —— 与 Python `_daily_checkin` 一致：跨天后第一轮就签（不再等整点）；
 /// 显式设了小时数才按该时刻之后才触发每日轮（启动补跑不受此限制）。
-fn checkin_min_hour() -> u32 {
-    std::env::var("GW_CHECKIN_HOUR")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
+/// v0.2.534：环境变量数值解析统一走这里：只认纯 ASCII 数字（可带首尾空白），
+/// 空串、负号、显式加号、小数、下划线、全角/Unicode 数字一律视为无效回落默认值。
+/// 旧写法 `parse::<u32>()` 会接受 `"+8"`，而对异常输入缺乏统一口径。
+fn parse_nonneg<T: std::str::FromStr>(raw: &str) -> Option<T> {
+    let t = raw.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<T>().ok()
+}
+
+fn checkin_min_hour_from(raw: Option<&str>) -> u32 {
+    raw.and_then(parse_nonneg::<u32>)
         .filter(|h| *h < 24)
         .unwrap_or(0)
+}
+
+fn checkin_min_hour() -> u32 {
+    checkin_min_hour_from(std::env::var("GW_CHECKIN_HOUR").ok().as_deref())
 }
 
 fn hour_ok() -> bool {
@@ -50,14 +63,14 @@ fn checkin_auto_on() -> bool {
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|v| parse_nonneg::<u64>(&v))
         .unwrap_or(default)
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+        .and_then(|v| parse_nonneg::<usize>(&v))
         .unwrap_or(default)
 }
 
@@ -748,5 +761,45 @@ impl HourOfDay for chrono::DateTime<chrono::Local> {
     fn hour(&self) -> u32 {
         use chrono::Timelike;
         Timelike::hour(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_nonneg_and_checkin_hour_env_edges() {
+        // 正常十进制（含首尾空白）照旧。
+        assert_eq!(parse_nonneg::<u64>("0"), Some(0));
+        assert_eq!(parse_nonneg::<u64>(" 42 "), Some(42));
+        assert_eq!(parse_nonneg::<usize>("\t260\n"), Some(260));
+        assert_eq!(parse_nonneg::<u64>(&u64::MAX.to_string()), Some(u64::MAX));
+        // 旧写法能过的 `+8` 现在视为无效，避免 + 号被静默接受。
+        assert_eq!(parse_nonneg::<u64>("+8"), None);
+        // 空串、负号、小数、下划线分隔、十六进制、单位、全角数字一律回落 None。
+        assert_eq!(parse_nonneg::<u64>(""), None);
+        assert_eq!(parse_nonneg::<u64>("   "), None);
+        assert_eq!(parse_nonneg::<u64>("-1"), None);
+        assert_eq!(parse_nonneg::<u64>("1.5"), None);
+        assert_eq!(parse_nonneg::<u64>("1_000"), None);
+        assert_eq!(parse_nonneg::<u64>("0x10"), None);
+        assert_eq!(parse_nonneg::<u64>("10s"), None);
+        assert_eq!(parse_nonneg::<u64>("８"), None);
+        // 溢出按目标类型回落 None，不 panic。
+        assert_eq!(parse_nonneg::<u64>("99999999999999999999999999"), None);
+        assert_eq!(parse_nonneg::<u32>("4294967296"), None);
+
+        // checkin_min_hour：缺省/无效/越界 → 0；1..=23 合法；24 起被 filter 掉。
+        assert_eq!(checkin_min_hour_from(None), 0);
+        assert_eq!(checkin_min_hour_from(Some("")), 0);
+        assert_eq!(checkin_min_hour_from(Some("-3")), 0);
+        assert_eq!(checkin_min_hour_from(Some("+8")), 0);
+        assert_eq!(checkin_min_hour_from(Some("24")), 0);
+        assert_eq!(checkin_min_hour_from(Some("99")), 0);
+        assert_eq!(checkin_min_hour_from(Some("abc")), 0);
+        assert_eq!(checkin_min_hour_from(Some("0")), 0);
+        assert_eq!(checkin_min_hour_from(Some(" 8 ")), 8);
+        assert_eq!(checkin_min_hour_from(Some("23")), 23);
     }
 }
