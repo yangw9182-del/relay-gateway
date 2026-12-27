@@ -13,7 +13,7 @@ use super::*;
 use crate::dash::{self, Inst, Motion};
 
 const GAP: f32 = 10.0;
-const HEADER_H: f32 = 92.0;
+const HEADER_H: f32 = 48.0;
 const TITLE_H: f32 = 38.0;
 const ROW_H: f32 = dash::ROW_PITCH;
 
@@ -214,42 +214,69 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let ink = col.ink;
     let muted = col.muted;
     let p = ui.painter().clone();
-    let hx = r.min.x;
-    let hy = r.min.y;
-    let pcy = hy + 22.0;
+    let hx: f32 = r.min.x;
+    let pcy: f32 = r.center().y - 2.0;
     let base_fill = if dark { col.elevated } else { col.surface };
     let input_border = col.border;
-    // v0.2.495：去掉全大写眉标与三层光晕竖条，用 22pt 标题 + 12.5pt 说明直接建立层级。
-    // v0.2.5xx：页头光影层次 —— 标题后方一团极淡的强调色柔光晕（静态，不驱动重绘；椭圆完整落在页头内，不产生硬裁切）。
-    soft_bloom(&p, r, Pos2::new(hx + 132.0, hy + 40.0), 132.0, 44.0, col.accent, if dark { 0.11 } else { 0.07 }, 18);
-    pt::tl(&p, "运行概览", hx, hy + 20.0, 22.0, true, ink);
-    pt::tl(&p, "站点、账号与流量的实时总览，可拖拽重排并逐块定制", hx, hy + 44.0, 12.5, false, muted);
-    let mut rx = r.max.x;
+    // 单行紧凑页头：左侧标题 + 模块管理，右侧分段视图切换 + 动效 + 锁定 + 刷新
+    let title_f = pt::bold_font(19.0);
+    pt::tl(&p, "运行概览", hx, pcy, 19.0, true, ink);
+    let title_w: f32 = pt::tw(&p, "运行概览", &title_f);
+
+    // 模块管理芯片紧邻标题
+    let n = app.dash.inst.len();
+    let chip_lbl = "模块管理";
+    let chip_cnt = format!("{n}");
+    let f = pt::ui_font(12.0);
+    let cw: f32 = 10.0 + 13.0 + 6.0 + pt::tw(&p, chip_lbl, &f) + 6.0 + pt::tw(&p, &chip_cnt, &pt::mono_font(11.0)) + 10.0;
+    let chip = Rect::from_min_size(Pos2::new(hx + title_w + 14.0, pcy - 14.0), Vec2::new(cw, 28.0));
+    let cr = ui.interact(chip, egui::Id::new("ov_chip_modules"), Sense::click())
+        .on_hover_text("模块管理：勾选积木添加模块、套用预设或重置布局");
+    if cr.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let chip_active = app.mod_panel;
+    let chip_bg = if chip_active {
+        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(228, 228, 231) }
+    } else if cr.hovered() {
+        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) }
+    } else {
+        base_fill
+    };
+    pt::boxed(&p, chip, pt::R_CTRL, chip_bg, Stroke::new(1.0, input_border));
+    pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 16.0, pcy), Vec2::splat(13.0)), Icon::Grid, if chip_active || cr.hovered() { ink } else { muted }, 1.45);
+    pt::tl(&p, chip_lbl, chip.min.x + 28.0, pcy, 12.0, chip_active, ink);
+    pt::tmono_l(&p, &chip_cnt, chip.min.x + 28.0 + pt::tw(&p, chip_lbl, &f) + 6.0, pcy, 10.5, muted);
+    if cr.clicked() {
+        app.mod_panel = !app.mod_panel;
+        app.fx_panel = false;
+        app.ov_menu = None;
+        app.ov_anchor = Some(chip);
+    }
+
+    let mut rx: f32 = r.max.x;
     // 刷新
-    let rr = Rect::from_min_size(Pos2::new(rx - 32.0, pcy - 16.0), Vec2::splat(32.0));
+    let rr = Rect::from_min_size(Pos2::new(rx - 28.0, pcy - 14.0), Vec2::splat(28.0));
     let resp = ui.interact(rr, egui::Id::new("ov_refresh"), Sense::click());
     let resp = resp.on_hover_text("刷新全部数据：立即重新拉取站点、账号、流量与账本统计");
     let hov = resp.hovered();
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    // v0.2.497：页头工具按钮恢复光影 —— 投影 + 顶部高光 + 悬停强调色光晕。
-    pt::glow(&p, rr, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 } * if hov { 1.0 } else { 0.0 }, 10);
-    pt::shadow(&p, rr, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
-    if hov {
-        pt::boxed(&p, rr, pt::R_CTRL, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
+    let rr_bg = if hov {
+        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) }
     } else {
-        pt::boxed(&p, rr, pt::R_CTRL, base_fill, Stroke::new(1.0, pt::a(input_border, 0.9)));
-    }
-    pt::top_hl(&p, rr, pt::R_CTRL, dark, 0.9);
-    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(15.0)), Icon::Refresh, if hov { col.accent } else { muted }, if hov { 1.65 } else { 1.5 });
+        base_fill
+    };
+    pt::boxed(&p, rr, pt::R_CTRL, rr_bg, Stroke::new(1.0, input_border));
+    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(14.0)), Icon::Refresh, if hov { ink } else { muted }, 1.5);
     if resp.clicked() {
         out.force = true;
         out.toast = Some("已刷新全部数据".into());
     }
-    rx -= 42.0;
+    rx -= 36.0;
     // 锁定
-    let lr = Rect::from_min_size(Pos2::new(rx - 32.0, pcy - 16.0), Vec2::splat(32.0));
+    let lr = Rect::from_min_size(Pos2::new(rx - 28.0, pcy - 14.0), Vec2::splat(28.0));
     let lresp = ui.interact(lr, egui::Id::new("ov_lock"), Sense::click());
     let lresp = lresp.on_hover_text(if app.dash.locked {
         "解锁布局：允许拖拽标题栏重排、四边四角缩放与双击标题改名"
@@ -261,22 +288,16 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let locked = app.dash.locked;
-    pt::glow(&p, lr, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 } * if locked { 1.0 } else if lhov { 0.7 } else { 0.0 }, 10);
-    pt::shadow(&p, lr, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
-    if locked {
-        pt::boxed(&p, lr, pt::R_CTRL, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
+    let lr_bg = if locked {
+        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(228, 228, 231) }
     } else if lhov {
-        pt::boxed(&p, lr, pt::R_CTRL, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
+        if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(244, 244, 245) }
     } else {
-        pt::boxed(&p, lr, pt::R_CTRL, base_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
-    }
-    pt::top_hl(&p, lr, pt::R_CTRL, dark, 0.9);
-    let lic = if locked || lhov {
-        col.accent
-    } else {
-        muted
+        base_fill
     };
-    pt::icon(&p, Rect::from_center_size(lr.center(), Vec2::splat(15.0)), Icon::Lock, lic, 1.5);
+    pt::boxed(&p, lr, pt::R_CTRL, lr_bg, Stroke::new(1.0, input_border));
+    let lic = if locked || lhov { ink } else { muted };
+    pt::icon(&p, Rect::from_center_size(lr.center(), Vec2::splat(14.0)), Icon::Lock, lic, 1.5);
     if lresp.clicked() {
         app.dash.locked = !locked;
         out.dirty = true;
@@ -284,7 +305,7 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         app.ov_drag = None;
         app.rename_key = None;
     }
-    rx -= 40.0;
+    rx -= 36.0;
     // 动效面板
     let fx_active = app.fx_panel || (app.motion.enabled && !app.motion.reduce_motion);
     let fx_tip = if app.fx_panel {
@@ -296,9 +317,9 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         app.fx_panel = !app.fx_panel;
         app.mod_panel = false;
         app.ov_menu = None;
-        app.ov_anchor = Some(Rect::from_center_size(Pos2::new(rx + 36.0, pcy), Vec2::new(60.0, 29.0)));
+        app.ov_anchor = Some(Rect::from_center_size(Pos2::new(rx + 36.0, pcy), Vec2::new(60.0, 28.0)));
     }
-    // v0.2.425：四个预设收拢为一枚分段控件 —— 圆角轨道 + 选中滑块（带投影与强调色描边）+ 悬停反馈。
+    // 四个预设分段控制器 —— 纯净中性轨道 + 帧率无关阻尼滑块
     let presets = [
         ("full", "ov_mode_all", "全部模块"),
         ("minimal", "ov_mode_min", "极简视图"),
@@ -306,45 +327,34 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         ("ops", "ov_mode_ops", "运维视图"),
     ];
     let seg_f = pt::ui_font(12.0);
-    let seg_pad = 11.0;
+    let seg_pad: f32 = 10.0;
     let item_w: Vec<f32> = presets.iter().map(|(_, _, l)| pt::tw(&p, l, &seg_f) + seg_pad * 2.0).collect();
-    let seg_w: f32 = item_w.iter().sum::<f32>() + 6.0;
-    let seg_h = 31.0;
+    let seg_w: f32 = item_w.iter().sum::<f32>() + 4.0;
+    let seg_h: f32 = 28.0;
     let seg = Rect::from_min_size(Pos2::new(rx - seg_w, pcy - seg_h / 2.0), Vec2::new(seg_w, seg_h));
-    // v0.2.497：分段控件轨道置于浅凹槽（顶部内阴影 + 底部高光），滑块恢复投影与柔光。
-    let track_fill = pt::mix(base_fill, col.ink, if dark { 0.085 } else { 0.05 });
-    pt::shadow(&p, seg, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
-    pt::boxed(&p, seg, pt::R_CTRL, track_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
-    p.hline(
-        egui::Rangef::new(seg.min.x + pt::R_CTRL as f32, seg.max.x - pt::R_CTRL as f32),
-        seg.min.y + 1.0,
-        Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.30 } else { 0.09 })),
-    );
-    p.hline(
-        egui::Rangef::new(seg.min.x + pt::R_CTRL as f32, seg.max.x - pt::R_CTRL as f32),
-        seg.max.y - 0.5,
-        Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.70 })),
-    );
-    // Sliding animated active thumb behind preset labels
+    let track_fill = if dark { Color32::from_rgb(24, 24, 27) } else { Color32::from_rgb(244, 244, 245) };
+    pt::boxed(&p, seg, pt::R_CTRL, track_fill, Stroke::new(1.0, input_border));
     let active_idx = presets.iter().position(|(pid, _, _)| app.dash.preset == *pid).unwrap_or(0);
-    let mut target_sx = seg.min.x + 3.0;
+    let mut target_sx: f32 = seg.min.x + 2.0;
     for k in 0..active_idx {
         target_sx += item_w[k];
     }
-    let target_sw = item_w[active_idx];
+    let target_sw: f32 = item_w[active_idx];
     let sx_id = egui::Id::new("rg_ov_seg_x");
     let sw_id = egui::Id::new("rg_ov_seg_w");
-    let mut cur_sx = ui.ctx().data(|d| d.get_temp::<f32>(sx_id)).unwrap_or(target_sx);
-    let mut cur_sw = ui.ctx().data(|d| d.get_temp::<f32>(sw_id)).unwrap_or(target_sw);
-    if (target_sx - cur_sx).abs() > 0.3 || (target_sw - cur_sw).abs() > 0.3 {
-        cur_sx += (target_sx - cur_sx) * 0.28;
-        cur_sw += (target_sw - cur_sw) * 0.28;
+    let mut cur_sx: f32 = ui.ctx().data(|d| d.get_temp::<f32>(sx_id)).unwrap_or(target_sx);
+    let mut cur_sw: f32 = ui.ctx().data(|d| d.get_temp::<f32>(sw_id)).unwrap_or(target_sw);
+    if (target_sx - cur_sx).abs() >= 0.2 || (target_sw - cur_sw).abs() >= 0.2 {
+        let dt: f32 = ui.input(|i| i.stable_dt).min(0.05);
+        let k: f32 = 1.0 - (-18.0_f32 * dt).exp();
+        cur_sx += (target_sx - cur_sx) * k;
+        cur_sw += (target_sw - cur_sw) * k;
         ui.ctx().data_mut(|d| {
             d.insert_temp(sx_id, cur_sx);
             d.insert_temp(sw_id, cur_sw);
         });
         ui.ctx().request_repaint();
-    } else if (cur_sx - target_sx).abs() > 0.001 || (cur_sw - target_sw).abs() > 0.001 {
+    } else if cur_sx != target_sx || cur_sw != target_sw {
         cur_sx = target_sx;
         cur_sw = target_sw;
         ui.ctx().data_mut(|d| {
@@ -352,19 +362,14 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
             d.insert_temp(sw_id, cur_sw);
         });
     }
-    let thumb_r = Rect::from_min_size(Pos2::new(cur_sx, seg.min.y + 3.0), Vec2::new(cur_sw, seg_h - 6.0));
-    let thumb_fill = if dark { pt::mix(col.elevated, col.accent, 0.16) } else { col.surface };
-    pt::glow(&p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.32 } else { 0.22 }, 9);
-    pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.15 }));
-    pt::boxed(&p, thumb_r, pt::R_SMALL, thumb_fill, Stroke::new(1.0, pt::a(pt::mix(input_border, col.accent, 0.58), if dark { 0.92 } else { 0.88 })));
-    // 滑块顶部内侧强调色柔光 + 底部内侧受光：让激活项像一片凸起的玻璃。
-    card_sheen(&p, thumb_r, pt::R_SMALL, pt::a(col.accent, if dark { 0.16 } else { 0.11 }), (thumb_r.height() * 0.55).min(18.0));
-    card_bottom_lit(&p, thumb_r, pt::R_SMALL, Color32::WHITE, if dark { 0.10 } else { 0.10 });
-    pt::top_hl(&p, thumb_r, pt::R_SMALL, dark, 0.95);
-    let mut sx = seg.min.x + 3.0;
+    let thumb_r = Rect::from_min_size(Pos2::new(cur_sx, seg.min.y + 2.0), Vec2::new(cur_sw, seg_h - 4.0));
+    let thumb_fill = if dark { Color32::from_rgb(39, 39, 42) } else { Color32::WHITE };
+    pt::shadow(&p, thumb_r, pt::R_SMALL, [0, 1], 2, Color32::from_rgba_unmultiplied(9, 9, 11, if dark { 24 } else { 10 }));
+    pt::boxed(&p, thumb_r, pt::R_SMALL, thumb_fill, Stroke::new(1.0, pt::hairline(col)));
+    let mut sx: f32 = seg.min.x + 2.0;
     for (i, (pid, id, label)) in presets.iter().enumerate() {
         let active = app.dash.preset == *pid;
-        let ir = Rect::from_min_size(Pos2::new(sx, seg.min.y + 3.0), Vec2::new(item_w[i], seg_h - 6.0));
+        let ir = Rect::from_min_size(Pos2::new(sx, seg.min.y + 2.0), Vec2::new(item_w[i], seg_h - 4.0));
         sx += item_w[i];
         let resp = ui.interact(ir, egui::Id::new(*id), Sense::click());
         let preset_tip = if active {
@@ -377,24 +382,8 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if !active && hov {
-            // 悬停未选中项：一层极淡的玻璃底 + 细描边 + 顶部微光。
-            let hr = ir.shrink(1.0);
-            pt::boxed(&p, hr, pt::R_SMALL.saturating_sub(1), pt::mix(track_fill, col.accent, if dark { 0.10 } else { 0.055 }), Stroke::new(1.0, pt::a(col.accent, if dark { 0.22 } else { 0.16 })));
-            pt::top_hl(&p, hr, pt::R_SMALL.saturating_sub(1), dark, 0.55);
-        }
-        let fg = if active { col.accent } else if hov { col.ink } else { muted };
+        let fg = if active { ink } else if hov { ink } else { muted };
         pt::tm(&p, label, ir.center().x, pcy, 12.0, active, fg);
-        if active {
-            // 选中项底部 1px 强调色指示短线（分段控件的锚点），两端渐隐。
-            let iw2 = (item_w[i] * 0.34).clamp(10.0, 34.0);
-            let cx = ir.center().x;
-            let y = thumb_r.max.y - 2.0;
-            let clear = pt::a(col.accent, 0.0);
-            let ac = pt::a(col.accent, if dark { 0.85 } else { 0.75 });
-            pt::grad_rect_h(&p, Rect::from_min_max(Pos2::new(cx - iw2 * 0.5, y - 0.5), Pos2::new(cx, y + 0.5)), clear, ac);
-            pt::grad_rect_h(&p, Rect::from_min_max(Pos2::new(cx, y - 0.5), Pos2::new(cx + iw2 * 0.5, y + 0.5)), ac, clear);
-        }
         if resp.clicked() {
             let name = dash::PRESETS.iter().find(|x| x.id == *pid).map(|x| x.name).unwrap_or(label);
             if app.dash.preset == *pid {
@@ -409,52 +398,12 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
             app.rename_key = None;
         }
     }
-    // 第二行：模块管理芯片 + 操作提示
-    let cy2 = hy + 70.0;
-    let n = app.dash.inst.len();
-    let chip_lbl = "模块管理";
-    let chip_cnt = format!("{n} 块");
-    let f = pt::ui_font(12.0);
-    let cw = 10.0 + 14.0 + 6.0 + pt::tw(&p, chip_lbl, &f) + 8.0 + pt::tw(&p, &chip_cnt, &pt::ui_font(11.0)) + 10.0;
-    let chip = Rect::from_min_size(Pos2::new(hx, cy2 - 13.0), Vec2::new(cw, 26.0));
-    let cr = ui.interact(chip, egui::Id::new("ov_chip_modules"), Sense::click())
-        .on_hover_text("模块管理：勾选积木添加模块、套用预设或重置布局");
-    if cr.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    // 仅在解锁且打开模块管理面板、空间充裕时显示简短操作提示（日常态隐藏）
+    if !app.dash.locked && app.mod_panel && seg.min.x - chip.max.x > 180.0 {
+        let hint_x: f32 = chip.max.x + 12.0;
+        let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(hint_x, r.min.y), Pos2::new(seg.min.x - 10.0, r.max.y)));
+        clip.text(Pos2::new(hint_x, pcy), Align2::LEFT_CENTER, "拖拽标题栏重排 · 边缘缩放", pt::ui_font(11.0), muted);
     }
-    let chip_active = app.mod_panel;
-    let chip_bg = if chip_active {
-        col.accent_soft(if dark { 52 } else { 34 })
-    } else if cr.hovered() {
-        col.hover()
-    } else {
-        base_fill
-    };
-    let chip_bd = if chip_active { pt::a(col.accent, 0.55) } else if cr.hovered() { pt::a(col.accent, 0.42) } else { pt::a(input_border, 0.95) };
-    // v0.2.497：芯片恢复投影 + 顶部高光 + 展开态强调色柔光。
-    if chip_active {
-        pt::glow(&p, chip, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.22 }, 10);
-    } else if cr.hovered() {
-        pt::glow(&p, chip, pt::R_CTRL, col.accent, if dark { 0.18 } else { 0.12 }, 10);
-    }
-    pt::shadow(&p, chip, pt::R_CTRL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.11 }));
-    pt::boxed(&p, chip, pt::R_CTRL, chip_bg, Stroke::new(1.0, chip_bd));
-    pt::top_hl(&p, chip, pt::R_CTRL, dark, 0.9);
-    let ib = Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(18.0));
-    p.rect_filled(ib, CornerRadius::same(pt::R_SMALL), if chip_active { pt::a(col.accent, if dark { 0.20 } else { 0.12 }) } else { pt::mix(base_fill, col.ink, if dark { 0.06 } else { 0.035 }) });
-    pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(12.5)), Icon::Grid, if chip_active || cr.hovered() { col.accent } else { ink }, if chip_active || cr.hovered() { 1.6 } else { 1.4 });
-    pt::tl(&p, chip_lbl, chip.min.x + 30.0, cy2, 12.0, false, ink);
-    pt::tl(&p, &chip_cnt, chip.min.x + 30.0 + pt::tw(&p, chip_lbl, &f) + 8.0, cy2, 11.0, false, muted);
-    if cr.clicked() {
-        app.mod_panel = !app.mod_panel;
-        app.fx_panel = false;
-        app.ov_menu = None;
-        app.ov_anchor = Some(chip);
-    }
-    let hint = if app.dash.locked { "布局已锁定，解锁后可拖拽标题栏重排、四边四角缩放、双击标题改名" } else { "拖拽标题栏重排，四边四角缩放，双击标题改名" };
-    let hint_x = chip.max.x + 12.0;
-    let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(hint_x, hy), Pos2::new(r.max.x, r.max.y)));
-    clip.text(Pos2::new(hint_x, cy2), Align2::LEFT_CENTER, hint, pt::ui_font(11.0), muted);
 }
 
 
@@ -817,7 +766,14 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     p.hline(egui::Rangef::new(rect.min.x + 12.0, rect.max.x - 12.0), rect.min.y + TITLE_H - 2.0, Stroke::new(1.0, pt::a(col.border, 0.6)));
                 }
             }
-            // 标题栏右侧控件
+            // 标题栏右侧管理控件：渐进式披露（默认 alpha = 0 隐藏，卡片 Hover 或菜单展开时 0.14s 平滑淡入）
+            let card_menu_open = matches!(&app.ov_menu, Some((k, _)) if k == &key);
+            let show_ctl = hovered || card_menu_open;
+            let ctl_a: f32 = ctx.animate_bool_with_time(
+                egui::Id::new(("ovhov", key.as_str())).with("ctl"),
+                show_ctl,
+                0.14,
+            );
             let ctl_y = if is_hero { rect.min.y + 3.0 } else { rect.min.y + (TITLE_H - 24.0) * 0.5 - 1.0 };
             let mut bx = rect.max.x - 6.0;
             for (tag, icon) in controls.iter().rev() {
@@ -832,7 +788,6 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 };
                 let resp = ui.interact(br, id, Sense::click()).on_hover_text(ctl_tip);
                 let is_open = matches!(&app.ov_menu, Some((k, kind)) if k == &key && ((*tag == "mode" && kind == "mode") || (*tag == "fx" && kind == "fx")));
-                // v0.2.5xx：控件玻璃态精修 —— 悬停 光晕 + 渐变底 + 细描边 + 顶部高光 + 按下内收；关闭键走玫瑰语义。
                 let hov = resp.hovered();
                 let pressed = hov && resp.is_pointer_button_down_on();
                 let is_close = *tag == "close";
@@ -840,68 +795,35 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 if hov {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if is_open {
-                    pt::glow(&p, br, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.22 }, 9);
-                    p.rect_filled(br, CornerRadius::same(pt::R_SMALL), col.accent_soft(if dark { 44 } else { 30 }));
-                    grad_v_round(
-                        &p,
-                        br,
-                        pt::R_SMALL,
-                        pt::a(col.accent, if dark { 0.28 } else { 0.19 }),
-                        pt::a(col.accent, if dark { 0.12 } else { 0.08 }),
-                    );
-                    p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, pt::a(col.accent, if dark { 0.50 } else { 0.40 })), StrokeKind::Inside);
-                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.9);
-                } else if hov {
-                    let (gc, grad_top, grad_bot, fill_k) = if is_close {
-                        (
-                            rose,
-                            pt::a(rose, if dark { 0.30 } else { 0.18 }),
-                            pt::a(rose, if dark { 0.10 } else { 0.07 }),
-                            pt::a(rose, if dark { 0.14 } else { 0.08 }),
-                        )
-                    } else {
-                        (
-                            col.accent,
-                            pt::a(col.accent, if dark { 0.20 } else { 0.12 }),
-                            pt::a(col.accent, if dark { 0.06 } else { 0.045 }),
-                            col.soft(if dark { 56 } else { 44 }),
-                        )
-                    };
-                    pt::glow(&p, br, pt::R_SMALL, gc, if pressed { if dark { 0.24 } else { 0.16 } } else if dark { 0.36 } else { 0.24 }, 9);
-                    p.rect_filled(br, CornerRadius::same(pt::R_SMALL), fill_k);
-                    if pressed {
-                        grad_v_round(
-                            &p,
-                            br,
-                            pt::R_SMALL,
-                            pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.24 } else { 0.10 }),
-                            pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.04 } else { 0.0 }),
-                        );
-                    } else {
-                        grad_v_round(&p, br, pt::R_SMALL, grad_top, grad_bot);
+                let eff_a: f32 = if is_open || hov { 1.0 } else { ctl_a };
+                if eff_a > 0.01 {
+                    if is_open {
+                        p.rect_filled(br, CornerRadius::same(pt::R_SMALL), if dark { Color32::from_rgb(39, 39, 42) } else { Color32::from_rgb(228, 228, 231) });
+                        p.rect_stroke(br, CornerRadius::same(pt::R_SMALL), Stroke::new(1.0, col.border), StrokeKind::Inside);
+                    } else if hov {
+                        let bg = if is_close {
+                            pt::a(rose, if dark { 0.16 } else { 0.10 })
+                        } else if dark {
+                            Color32::from_rgb(39, 39, 42)
+                        } else {
+                            Color32::from_rgb(244, 244, 245)
+                        };
+                        p.rect_filled(br, CornerRadius::same(pt::R_SMALL), bg);
                     }
-                    p.rect_stroke(
-                        br,
-                        CornerRadius::same(pt::R_SMALL),
-                        Stroke::new(1.0, pt::a(gc, if is_close { if dark { 0.42 } else { 0.34 } } else if dark { 0.38 } else { 0.30 })),
-                        StrokeKind::Inside,
-                    );
-                    pt::top_hl(&p, br, pt::R_SMALL, dark, 0.82);
-                }
-                let ic_col = if is_open {
-                    col.accent
-                } else if hov {
-                    if is_close {
-                        if dark { Tone::Rose.c500() } else { Tone::Rose.c600() }
-                    } else {
+                    let base_ic = if is_open {
                         col.ink
-                    }
-                } else {
-                    col.muted
-                };
-                let ic_rect = Rect::from_center_size(br.center() + Vec2::new(0.0, if pressed { 0.5 } else { 0.0 }), Vec2::splat(13.5));
-                pt::icon(&p, ic_rect, *icon, ic_col, if hov || is_open { 1.55 } else { 1.4 });
+                    } else if hov {
+                        if is_close {
+                            if dark { Tone::Rose.c500() } else { Tone::Rose.c600() }
+                        } else {
+                            col.ink
+                        }
+                    } else {
+                        col.muted
+                    };
+                    let ic_rect = Rect::from_center_size(br.center() + Vec2::new(0.0, if pressed { 0.5 } else { 0.0 }), Vec2::splat(13.5));
+                    pt::icon(&p, ic_rect, *icon, pt::a(base_ic, eff_a), if hov || is_open { 1.55 } else { 1.4 });
+                }
                 if resp.clicked() {
                     match *tag {
                         "mode" | "fx" => {

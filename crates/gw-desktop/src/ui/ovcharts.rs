@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.549：图表第五十三轮细节精修（复核 v0.2.548 两处改动无回归；不新增 Id / repaint 相关标识符，无新增常驻重绘）——
+//! - 复核 v0.2.548 未回退：SeriesSummary::parse 桶值 clean()（约 L596-597）、pct 闭包（约 L636-638）、summary 覆盖值 num 闭包（约 L670-675）均成立、无回归；
+//! - pct 计算收敛为模块内纯函数 pct_of(part, total)（约 L359-367，pub(super) clean 放宽可见性供 ovmods 复用）：
+//!   与旧 pct 闭包逐位一致（total 非有限 / 非正或 part 非有限、除法溢出回落 0.0，四舍五入到 0.1%）；
+//! - SeriesSummary::parse summary 覆盖分支（约 L681-690）：success_pct / error_pct 字段存在但非有限值（NaN / Inf）时，
+//!   回落值改按覆盖后的 out.ok / out.fail / out.total 现算 pct_of（旧式回落本地旧和 success_pct，summary 覆盖 ok / fail / total 时口径不一致）；
+//!   字段缺失分支与常规有限值逐位不变，常规宽度像素不变；
+//! - badge_max（约 L3151-3156）：text 为空串时直接让位返回 0（旧式 badge / 有限 max_w 路径会画出 16px 空胶囊；现有调用方文案恒非空，常规宽度像素不变）。
 //! v0.2.548：图表第五十二轮细节精修（复核 v0.2.547 两处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.547：vbar 顶部浮层标签预截断 l_pre: f32（约 L1747）仍在原位，w_cap < 68 走 w_cap − 10、≥ 68 沿用 w_cap − 19，口径一致、无回归；
 //! - SeriesSummary::parse 桶值非有限兜底（约 L590-593）：旧式 `ok[i].max(0.0)` / `fail[i].max(0.0)` 对 NaN / 负数归 0 但 +Inf 原样通过，
@@ -343,8 +351,19 @@ impl Row {
 }
 
 /// 数值清洗：NaN / 无穷 / 负数一律视作空值 0。
-fn clean(v: f64) -> f64 {
+/// v0.2.549：放宽为 pub(super) 供 ovmods traffic 桶求和复用同一口径。
+pub(super) fn clean(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// v0.2.549：百分比四舍五入到 0.1%（SeriesSummary 既有口径）；total 非有限 / 非正或 part 非有限、除法溢出时回落 0.0。
+fn pct_of(part: f64, total: f64) -> f64 {
+    if total.is_finite() && total > 0.0 && part.is_finite() {
+        let v: f64 = ((part * 1000.0 / total).round()) / 10.0;
+        if v.is_finite() { v } else { 0.0 }
+    } else {
+        0.0
+    }
 }
 
 /// 把可能带透明度的颜色叠到不透明底色上（避免对预乘颜色直接 mix 偏暗）。
@@ -615,14 +634,8 @@ impl SeriesSummary {
         let empty_n = n.saturating_sub(active_n);
         // v0.2.548：pct 非有限兜底 —— total / part 非有限（NaN / Inf）或除法溢出时回落 0.0，旧式会把 NaN / Inf 原样写进
         // success_pct / error_pct；常规有限值逐位不变。
-        let pct = |part: f64| -> f64 {
-            if total.is_finite() && total > 0.0 && part.is_finite() {
-                let v = ((part * 1000.0 / total).round()) / 10.0;
-                if v.is_finite() { v } else { 0.0 }
-            } else {
-                0.0
-            }
-        };
+        // v0.2.549：实现收敛到模块内纯函数 pct_of(part, total)，与 summary 覆盖分支的回落值共用同一口径。
+        let pct = |part: f64| -> f64 { pct_of(part, total) };
         active.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p95 = if active.is_empty() {
             0.0
@@ -663,13 +676,15 @@ impl SeriesSummary {
             out.ok = num("ok", out.ok);
             out.fail = num("fail", out.fail);
             out.total = num("total", out.total);
+            // v0.2.549：字段存在但非有限时，回落值按覆盖后的 out.ok / out.fail / out.total 现算（旧式回落本地旧和，
+            // summary 覆盖了 ok / fail / total 时口径不一致）；字段缺失分支与常规有限值逐位不变。
             out.success_pct = if s.get("success_pct").is_some() {
-                num("success_pct", out.success_pct)
+                num("success_pct", pct_of(out.ok, out.total))
             } else {
                 pct(out.ok)
             };
             out.error_pct = if s.get("error_pct").is_some() {
-                num("error_pct", out.error_pct)
+                num("error_pct", pct_of(out.fail, out.total))
             } else {
                 pct(out.fail)
             };
@@ -3134,6 +3149,11 @@ pub(super) fn badge(p: &Painter, x: f32, cy: f32, text: &str, fg: Color32, bg: C
 /// 文案按实测宽 fit_text 截断，截断结果仍超预算（max_w − 16 < 21px 时保底「单字 + …」放不下）则整枚让位返回 0；
 /// 常规宽度（max_w 充裕或 INFINITY）几何 / 文案与旧 badge 逐像素一致。
 pub(super) fn badge_max(p: &Painter, x: f32, cy: f32, max_w: f32, text: &str, fg: Color32, bg: Color32) -> f32 {
+    // v0.2.549：空文案直接让位（返回 0），旧式会画出 16px 空胶囊（badge 包装与有限 max_w 两条路径同口径）；
+    // 现有调用方文案恒非空，常规宽度徽标几何 / 文案逐像素不变。
+    if text.is_empty() {
+        return 0.0;
+    }
     let f = pt::bold_font(10.5);
     let tw = pt::tw(p, text, &f);
     let show: String = if !max_w.is_finite() || tw + 16.0 <= max_w {
@@ -3143,7 +3163,7 @@ pub(super) fn badge_max(p: &Painter, x: f32, cy: f32, max_w: f32, text: &str, fg
         let raw = super::ov::fit_text(p, text, bud, &f);
         if pt::tw(p, &raw, &f) <= bud { raw } else { String::new() }
     };
-    if show.is_empty() && !text.is_empty() && max_w.is_finite() {
+    if show.is_empty() && max_w.is_finite() {
         return 0.0;
     }
     let w = if max_w.is_finite() { (pt::tw(p, &show, &f) + 16.0).min(max_w) } else { tw + 16.0 };

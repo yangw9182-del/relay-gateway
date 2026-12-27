@@ -727,8 +727,10 @@ fn tree_keep(rel: &str) -> bool {
     if low.starts_with("test/")
         || low.starts_with("tests/")
         || low.starts_with("docs/")
+        || low.starts_with("__tests__/")
         || low.contains("/test/")
         || low.contains("/tests/")
+        || low.contains("/docs/")
         || low.contains("/__tests__/")
     {
         return false;
@@ -2497,5 +2499,19 @@ export function onResponse(body, ctx) {
         assert_eq!(mime_for("a.b/noext"), "application/octet-stream");
         // 前导点文件沿用旧行为（`rsplit('.').next()` 即点后部分）。
         assert_eq!(mime_for(".html"), "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn v549_tree_keep_filters_root_tests_and_nested_docs() {
+        // 手算：入口与普通源码保留；根/嵌套 tests、docs 目录与测试文件名过滤。
+        assert!(tree_keep("src/index.js"));
+        assert!(tree_keep("package.json"));
+        assert!(!tree_keep("__tests__/util.js"));
+        assert!(!tree_keep("src/__tests__/util.js"));
+        assert!(!tree_keep("src/docs/guide.js"));
+        assert!(!tree_keep("src/tests/case.js"));
+        assert!(!tree_keep("src/app.test.js"));
+        assert!(!tree_keep("README.md"));
+        assert!(!tree_keep("tsconfig.json"));
     }
 }

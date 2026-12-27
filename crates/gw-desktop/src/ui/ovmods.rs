@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.549：图表第五十三轮细节精修（复核 v0.2.548 三处改动无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.548 未回退：hero 状态胶囊标签 st_fit / st_raw / st_show 与门控（约 L513-524 / L542）、traffic 脚注总数 tot_show（约 L1590-1591）、
+//!   health pct_clamp 与非有限门控（约 L2039-2053）均在原位、口径一致、无回归；
+//! - traffic 桶求和与合并桶聚合三处口径统一（约 L1058-1059 / L1295-1296）：旧式 `sum_ok / sum_fail` 直接 sum、合并桶 `b.1.max(0.0)` / `b.2.max(0.0)`
+//!   对 NaN / 负数归 0 但 +Inf 原样通过，会把 Inf / NaN 写进 total（has_data / 读数 / fmt_int 读数）并再污染合并柱高与合计，
+//!   与 SeriesSummary::parse（v0.2.548 已改走 clean()）及同视图详情浮层 / 折线清洗口径不一致 → 改为复用 ch::clean()（NaN / ±Inf / 负数一律归 0）；
+//!   常规有限桶值与像素逐位不变（合并桶 hint 内 sok / c 此时有限且非负，结果不变）。
 //! v0.2.548：图表第五十二轮细节精修（复核 v0.2.547 三处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.547：traffic 明细浮层第二行门控 (w − 16) ≥ 34（约 L1867）仍在原位、与极矮浮层同口径，无回归；
 //! - hero 状态胶囊标签（约 L506-517）：与同卡号池胶囊 bp_show（v0.2.546）同口径补实测宽复检 —— st_fit 21–22px 边界下 fit_text 保底「单字 + …」
@@ -1046,8 +1053,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     for b in ser {
         buckets.push((jint(b, "ts"), jf(b, "ok"), jf(b, "fail")));
     }
-    let sum_ok: f64 = buckets.iter().map(|b| b.1).sum();
-    let sum_fail: f64 = buckets.iter().map(|b| b.2).sum();
+    // v0.2.549：桶求和改走 ch::clean()（NaN / ±Inf / 负数一律归 0），与 SeriesSummary::parse / 合并桶聚合 / 详情浮层同口径；
+    // 旧式直接 sum 会让 +Inf 原样通过并污染 total / has_data / 读数；常规有限桶值逐位不变。
+    let sum_ok: f64 = buckets.iter().map(|b| ch::clean(b.1)).sum();
+    let sum_fail: f64 = buckets.iter().map(|b| ch::clean(b.2)).sum();
     // v0.2.500：优先使用 /api/series 的 summary（成功率 / 峰值桶 / P95 / 活跃桶），
     // 旧后端缺失 summary 时由桶序列本地同口径推算。
     let ts_seq: Vec<i64> = buckets.iter().map(|b| b.0).collect();
@@ -1281,8 +1290,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let mut sfail = 0.0f64;
                 let mut ts = 0i64;
                 for b in seg {
-                    sok += b.1.max(0.0);
-                    sfail += b.2.max(0.0);
+                    // v0.2.549：与 traffic 桶求和 / SeriesSummary::parse 同口径走 ch::clean()，+Inf 不再混入合并柱高与合计；
+                    // 常规有限值（max(0.0) 已归零 NaN / 负数）结果不变。
+                    sok += ch::clean(b.1);
+                    sfail += ch::clean(b.2);
                     ts = ts.max(b.0);
                 }
                 // v0.2.499：柱状视图带紧凑数值，宽槽时显示柱顶值，悬停浮层显示完整读数。

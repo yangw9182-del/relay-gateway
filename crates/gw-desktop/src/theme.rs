@@ -27,19 +27,19 @@ pub struct Palette {
 pub const THEMES: &[Palette] = &[
     // v0.2.493：前 8 套恢复旧 Web 面板的原始配色（见 desktop/src/index.css 的 --c-* 变量），
     // 与历代 WebUI 观感一致；后 8 套（索引 8–15）保持不变（共 16 套）。
-    // 0) 雅白云母（浅色）：蓝灰画布 + 纯白卡片 + 曜石墨色 + 深天蓝强调
+    // 0) 雅白云母（浅色）：2026 现代纯净中性灰（Zinc 系）+ 高对比墨黑强调
     Palette {
         id: "porcelain",
         label: "雅白云母",
         dark: false,
-        canvas: [240, 242, 246],
-        sidebar: [255, 255, 255],
+        canvas: [248, 249, 250],
+        sidebar: [244, 244, 245],
         surface: [255, 255, 255],
-        elevated: [248, 250, 252],
-        ink: [24, 24, 27],
-        muted: [102, 102, 110],
-        border: [226, 232, 240],
-        accent: [1, 112, 172],
+        elevated: [244, 244, 245],
+        ink: [9, 9, 11],
+        muted: [113, 113, 122],
+        border: [228, 228, 231],
+        accent: [24, 24, 27],
     },
     // 1) 石墨轻雾（浅色）：冷灰画布 + 柔白卡片 + 天蓝强调
     Palette {
@@ -546,9 +546,13 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
     });
 }
 
-/// 加载系统 CJK 字体（不内嵌 17MB 字体，从 Windows 字体目录按需读取），
-/// 作为 Proportional/Monospace 的首选字体；缺失时退回 egui 内置字体。
+/// 加载系统字体（不内嵌大字体，从 Windows 字体目录按需读取）：
+/// - Proportional：Segoe UI Variable / Segoe UI 优先，msyh.ttc 作为中文 fallback；
+/// - Monospace：Cascadia Mono / Consolas 优先，msyh.ttc 仅作次级中文 fallback。
+/// - 粗体族与 Phosphor Light 图标字体保持独立注册。
 pub fn install_fonts(ctx: &egui::Context) {
+    // 1) 先以 Highest 注入 CJK 字体，随后再把拉丁/等宽字体插到它前面，
+    //    保证最终优先级顺序为：Proportional = [SegoeUI, CJK, ...], Monospace = [CascadiaMono/Consola, CJK, ...]。
     let candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\Deng.ttf",
@@ -583,6 +587,50 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     if regular.is_none() {
         tracing::warn!("未找到系统 CJK 字体，界面中文可能显示为方块");
+    }
+    // 2) Proportional 最高优先级：Segoe UI Variable / Segoe UI（英文/数字更利落）
+    let ui_candidates = [
+        r"C:\Windows\Fonts\SegUIVar.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ];
+    for path in ui_candidates {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        if bytes.len() < 1024 {
+            continue;
+        }
+        let families = vec![egui::epaint::text::InsertFontFamily {
+            family: FontFamily::Proportional,
+            priority: egui::epaint::text::FontPriority::Highest,
+        }];
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "ui-latin-system",
+            egui::FontData::from_owned(bytes),
+            families,
+        ));
+        tracing::info!(path, "已加载系统 UI 主字体");
+        break;
+    }
+    // 3) Monospace 最高优先级：Cascadia Mono / Consolas（真等宽数字与代码，严禁被 msyh.ttc 覆盖）
+    let mono_candidates = [
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ];
+    for path in mono_candidates {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        if bytes.len() < 1024 {
+            continue;
+        }
+        let families = vec![egui::epaint::text::InsertFontFamily {
+            family: FontFamily::Monospace,
+            priority: egui::epaint::text::FontPriority::Highest,
+        }];
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "mono-system",
+            egui::FontData::from_owned(bytes),
+            families,
+        ));
+        tracing::info!(path, "已加载系统等宽字体");
+        break;
     }
     // 粗体族：优先微软雅黑 Bold，缺失时退回常规字体（显式注册，避免 Name("bold") 不存在）。
     let bold_candidates = [r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyhbd.ttf"];

@@ -995,7 +995,8 @@ pub fn sign_codearts_request(
 }
 
 pub fn codearts_parse_creds(raw_token: &str) -> Result<(String, String, Option<String>), String> {
-    let trimmed = raw_token.trim();
+    // v0.2.549：Windows 记事本/编辑器常给 JSON 凭证带 UTF-8 BOM，先剥掉再判首字符。
+    let trimmed = raw_token.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.starts_with('{') {
         let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("CodeArts JSON 凭证无效: {e}"))?;
         let ak = find_first_str(&v, &["ak", "access_key", "accessKey", "access_key_id"])
@@ -1322,7 +1323,18 @@ pub struct JwtInspectResult {
 }
 
 pub fn decode_jwt_claims(token: &str) -> Result<JwtInspectResult, String> {
-    let raw = token.trim().strip_prefix("Bearer ").unwrap_or(token.trim()).trim();
+    let raw_trim = token.trim();
+    // v0.2.549：Authorization 方案名按 RFC 7235 大小写无关处理，`bearer `/`BEARER ` 同样剥离。
+    let raw = raw_trim
+        .strip_prefix("Bearer ")
+        .or_else(|| {
+            raw_trim
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                .map(|_| &raw_trim[7..])
+        })
+        .unwrap_or(raw_trim)
+        .trim();
     let parts: Vec<&str> = raw.split('.').collect();
     if parts.len() < 2 {
         return Err("不是标准 JWT 三段格式 (header.payload.sig)".into());
@@ -2103,6 +2115,38 @@ mod tests {
             DOUBAO_BUILTIN_MODELS,
             ["doubao-seed-1.6", "doubao-pro-256k", "doubao-1.5-pro"].as_slice()
         );
+    }
+
+    #[test]
+    fn v549_codearts_creds_strips_utf8_bom() {
+        // 手算：前导 BOM + 空白剥掉后按 JSON 解析，ak/sk 两端 trim。
+        let bom = "\u{feff}  {\"ak\":\" A \",\"sk\":\" S \"}";
+        assert_eq!(
+            codearts_parse_creds(bom),
+            Ok(("A".into(), "S".into(), None))
+        );
+        // 手算：BOM 后是 AK:SK 走冒号分支。
+        assert_eq!(
+            codearts_parse_creds("\u{feff}AK:SK"),
+            Ok(("AK".into(), "SK".into(), None))
+        );
+    }
+
+    #[test]
+    fn v549_jwt_bearer_scheme_is_case_insensitive() {
+        let b64u = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let hdr = b64u("{\"alg\":\"none\"}");
+        let pay = b64u("{\"sub\":\"u549\",\"exp\":4102444800}");
+        let jwt = format!("{hdr}.{pay}.sig");
+        // 手算：`bearer `/`BEARER ` 均按方案剥离，subject 仍为 u549。
+        let lower = decode_jwt_claims(&format!("bearer {jwt}")).unwrap();
+        assert_eq!(lower.subject.as_deref(), Some("u549"));
+        assert_eq!(lower.exp, Some(4102444800));
+        let upper = decode_jwt_claims(&format!("  BEARER   {jwt}  ")).unwrap();
+        assert_eq!(upper.subject.as_deref(), Some("u549"));
+        assert!(upper.valid_format);
+        // 仅前缀是 Bearer 但缺空格不算方案，仍按原串当 JWT 解码并报错。
+        assert!(decode_jwt_claims(&format!("Bearer{jwt}")).is_err());
     }
 }
 
