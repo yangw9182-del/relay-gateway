@@ -548,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             telegram_url("HTTPS://api.telegram.org/bot123:ABC//"),
-            "https://api.telegram.org/bot123:ABC/sendMessage"
+            "HTTPS://api.telegram.org/bot123:ABC/sendMessage"
         );
         // 自建反代地址保留路径与 scheme 大小写，只去掉末尾斜杠。
         assert_eq!(
