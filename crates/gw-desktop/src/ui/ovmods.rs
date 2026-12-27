@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.545：图表第四十九轮细节精修（复核 v0.2.544 预算变量；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.544 预算变量 hdr_bud / empty_bud / foot_bud / vleg_bud 与 ovcharts 的 hlab_bud / v_bud / h_bud：均为 `.max(8/12/24)` 或 `.clamp(12,140)` 兜底、
+//!   无除法 / NaN 来源，配合实测宽复检后不会越界；复核确认 hbar 入口宽 ≥ 80 → 色点恒显示、vbar 入口宽 ≥ 60 → 浮层 w ≥ 56（读数预算 ≥ 44），预算口径与注释一致；
+//! - traffic 明细表头「成功」「失败」（约 L1564-1588）：与 v0.2.544「成功率」表头同口径 —— 极窄内容区下锚点距裁剪左界可 < 21px，
+//!   整串直绘会被裁剪窗左缘切半截 → 新增显式预算 ok_hdr_bud / fail_hdr_bud: f32 并按实测宽 fit_text 截断，仍超预算则省略该表头文字；常规宽度像素不变；
+//! - traffic 明细空行态提示 / 行尾脚注（约 L1709-1732）：深色主题改用 tip_sub_c 着色并略提 alpha（极暗底 10–11pt 提示更清晰），浅色与旧式逐像素一致。
 //! v0.2.544：图表第四十八轮细节精修（复核 v0.2.543；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.543 未回退：traffic 明细失败列 fail_budget 实测宽复检（约 L1653-1655）仍在原位，时间列 / 成功列双复检（约 L1628-1629 / L1640-1641）无回退；
 //! - health 环形图例值列（约 L2339-2348）：值按 legend_budget × 0.48 下限 24px fit_text（极窄图例可能 < 21px），
@@ -1559,13 +1565,26 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let hok_r = (x_fail_col - 2.0).max(x_ok_col);
             let hp_ok = p.with_clip_rect(Rect::from_min_max(Pos2::new(hok_l, head.min.y), Pos2::new(hok_r.max(hok_l + 1.0), head.max.y)));
             if hok_r > hok_l + 1.0 && x_ok_col > hok_l + 6.0 {
-                hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, "成功", fh.clone(), head_c);
+                // v0.2.545：与 v0.2.544「成功率」表头同口径 —— 极窄内容区下锚点距裁剪左界可 < 21px，
+                // 整串直绘「成功」会被裁剪窗左缘切半截 → 显式预算 ok_hdr_bud: f32 按实测宽 fit_text 截断，仍超预算则省略（常规宽度像素不变）。
+                let ok_hdr_bud: f32 = (x_ok_col - hok_l - 2.0).max(8.0);
+                let ok_hdr_raw = if pt::tw(p, "成功", &fh) > ok_hdr_bud { fit_text(p, "成功", ok_hdr_bud, &fh) } else { "成功".to_string() };
+                let ok_hdr_s: String = if pt::tw(p, &ok_hdr_raw, &fh) <= ok_hdr_bud { ok_hdr_raw } else { String::new() };
+                if !ok_hdr_s.is_empty() {
+                    hp_ok.text(Pos2::new(x_ok_col, head.center().y), Align2::RIGHT_CENTER, &ok_hdr_s, fh.clone(), head_c);
+                }
             }
             let hfail_l = (x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0);
             let hfail_r = if show_pct { (x_pct_col - 2.0).max(x_fail_col) } else { head.max.x };
             let hp_fail = p.with_clip_rect(Rect::from_min_max(Pos2::new(hfail_l, head.min.y), Pos2::new(hfail_r.max(hfail_l + 1.0), head.max.y)));
             if hfail_r > hfail_l + 1.0 && x_fail_col > hfail_l + 6.0 {
-                hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, "失败", fh.clone(), head_c);
+                // v0.2.545：同上，「失败」表头同走显式预算 fail_hdr_bud: f32 + 实测宽复检，极窄时省略而非硬切。
+                let fail_hdr_bud: f32 = (x_fail_col - hfail_l - 2.0).max(8.0);
+                let fail_hdr_raw = if pt::tw(p, "失败", &fh) > fail_hdr_bud { fit_text(p, "失败", fail_hdr_bud, &fh) } else { "失败".to_string() };
+                let fail_hdr_s: String = if pt::tw(p, &fail_hdr_raw, &fh) <= fail_hdr_bud { fail_hdr_raw } else { String::new() };
+                if !fail_hdr_s.is_empty() {
+                    hp_fail.text(Pos2::new(x_fail_col, head.center().y), Align2::RIGHT_CENTER, &fail_hdr_s, fh.clone(), head_c);
+                }
             }
             if show_pct {
                 // v0.2.524：成功率列表头与单元格同窗裁剪（[x_fail_col + 1, x_pct_col]），窄卡不再与失败列读数相碰。
@@ -1688,7 +1707,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let etxt_raw = fit_text(p, emsg, empty_bud, &ef);
                     let etxt: String = if pt::tw(p, &etxt_raw, &ef) <= empty_bud { etxt_raw } else { String::new() };
                     if !etxt.is_empty() {
-                        p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, pt::a(col.muted, 0.85));
+                        // v0.2.545：深色主题空行态提示改用 tip_sub_c 并略提 alpha（极暗底 11pt 提示更清晰），浅色与旧式逐像素一致。
+                        let ec = pt::a(ch::tip_sub_c(col), if col.dark { 0.92 } else { 0.85 });
+                        p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, ec);
                     }
                 }
             } else if rows_drawn < rows_total && rows_drawn <= 2 {
@@ -1705,7 +1726,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let ol = (body.min.x + 8.0).min(body.max.x - 1.0);
                     let or = (body.max.x - 8.0).max(ol + 1.0);
                     let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
-                    ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, pt::a(col.muted, 0.70));
+                    // v0.2.545：深色主题行尾脚注改用 tip_sub_c 并略提 alpha（极暗底 10pt 脚注更清晰），浅色与旧式逐像素一致。
+                    let fc = pt::a(ch::tip_sub_c(col), if col.dark { 0.80 } else { 0.70 });
+                    ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, fc);
                 }
             }
             if hover_row.is_some() && ui.ctx().input(|i| i.pointer.is_moving() || i.pointer.any_down() || i.pointer.time_since_last_movement() < 0.12) {

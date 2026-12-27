@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.545：图表第四十九轮细节精修（复核 v0.2.544 预算变量；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 hlab_bud / v_bud / h_bud：无除法 / NaN 来源，兜底下限有 `.clamp(12,140)` / `.max(12/8)`；hbar 入口宽 ≥ 80 保证色点恒显示（hlab_bud −19 口径一致），
+//!   vbar 入口宽 ≥ 60 保证浮层 w ≥ 56、读数预算 ≥ 44；与实测宽复检口径一致、无越界；
+//! - hbar 悬停浮层说明行（约 L1284-1292）：与 v0.2.544 / v0.2.541 实测宽复检同口径 —— 说明行原仅靠 info_budget ≥ 21px 门槛，
+//!   边界（21–22px）下 fit_text 保底「单字 + …」仍可能略宽 → 补实测宽复检，仍超预算则省略该行（常规宽度像素不变）。
 //! v0.2.544：图表第四十八轮细节精修（复核 v0.2.543；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.543 未回退：vbar Y 轴刻度 tick_bud 实测宽复检（约 L1325-1327）、vbar 柱顶悬停读数气泡 bub_bud 实测宽复检（约 L1830-1832）、
 //!   line_frame Y 轴刻度 tick_bud 实测宽复检（约 L2287-2289）均在原位；
@@ -1277,8 +1282,13 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             p.text(Pos2::new(br.min.x + 6.0, br.center().y), Align2::LEFT_CENTER, &vtxt, vf, vc);
         }
         if show_info {
-            let hh = super::ov::fit_text(p, &info, info_budget, &hf);
-            p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
+            // v0.2.545：说明行补实测宽复检（与 v0.2.544 / v0.2.541 同口径）—— 原仅靠 info_budget ≥ 21px 门槛，
+            // 边界（21–22px）下 fit_text 保底「单字 + …」仍可能略宽于预算 → 截断结果按实测宽复检，仍超预算则省略该行；常规宽度像素不变。
+            let hh_raw = super::ov::fit_text(p, &info, info_budget, &hf);
+            let hh: String = if pt::tw(p, &hh_raw, &hf) <= info_budget { hh_raw } else { String::new() };
+            if !hh.is_empty() {
+                p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
+            }
         }
     }
     n

@@ -20,6 +20,7 @@
 //! - v0.2.542：细节打磨 —— 监控流水与调用历史「平均延迟」KPI 在有调用记录但 avg_ms 缺失 / 为 0 时主数字改「—」降 muted，不再显示假「0 ms」；接入客户端网关地址缺失 / 空白时芯片改「—」降 muted，网关行「已连接」计数缺失字段时回退为客户端列表实算值；监控「签到流水」余额字段缺失 / null 时改「—」降 muted，不再显示假「0.00」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.543：细节打磨 —— 监控流水「命中」/ 调用历史「结果」与出口池「样本 / 地区」筛选计数胶囊仅在数据已加载且筛选生效时才亮强调色，未加载时降 muted 不再误亮；接入客户端配置 / 地址信息芯片（kv）值为空时改显示「—」降 muted 并补空值悬停说明，不再渲染空白芯片（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.544：细节打磨 —— 接入客户端网关行「已连接」计数改以客户端列表实算 conn_c 优先（与上方「已连接」KPI 口径一致），实算为 0 时才取后端 connected 字段（缺失按 0），后端字段为 0 但列表确有已连接项时不再误显示「已连接 0」；签到中心「已签 / 待签 / 跳过 / 失败」分布胶囊仅在站点列表已加载且 dist 子块非空时渲染（未加载不再露空；翻页时后端 dist 为 null 不再显示假 0 胶囊）；热门调度模型与免费模型明细（extra.rs）模型名为空时兜底「（未知模型）」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.545：细节打磨 —— 接入客户端网关地址芯片按 72 字符截断显示（网关提示逐字不变）、客户端备注为空时不渲染空刻度行且超长备注按 88 字符截断并保留全文悬停、协议芯片空值改「—」占位且超长按 24 字符截断并保留完整协议悬停；签到概览脚注徽章（extra.rs）改按右缘可用宽度收敛（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6633,7 +6634,8 @@ impl NativeApp {
             let gw_raw = jstr(&data, "gateway_base");
             // v0.2.542：网关基础地址缺失 / 空白时芯片改显示「—」降 muted，不再渲染空白芯片与「网关基础地址：（…）」空提示；有地址时文案与提示逐字不变。
             let gw_has = !gw_raw.trim().is_empty();
-            let gw_txt = if gw_has { gw_raw } else { "—" };
+            // v0.2.545：窄宽防溢出 —— 网关地址芯片按 72 字符截断显示，完整地址与用途仍见悬停提示（gw_tip 逐字不变，有地址时颜色口径不变）。
+            let gw_txt = if gw_has { trunc(gw_raw, 72) } else { "—".to_string() };
             let gw_col = if gw_has { col.ink } else { col.muted };
             let gw_tip = if gw_has {
                 format!("网关基础地址：{}（客户端接入时填写的地址）", gw_raw)
@@ -6714,7 +6716,11 @@ impl NativeApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             ui.label(RichText::new(name).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
-                            let cproto = jstr(c, "protocol");
+                            let cproto_raw = jstr(c, "protocol");
+                            // v0.2.545：协议芯片空值兜底「—」降 muted 并给空值悬停说明，超长协议按 24 字符截断显示（完整协议仍在悬停提示中）；有短协议时文案与提示逐字不变。
+                            let cproto_has = !cproto_raw.trim().is_empty();
+                            let cproto_disp = if cproto_has { trunc(cproto_raw, 24) } else { "—".to_string() };
+                            let cp_tip = if cproto_has { format!("协议：{}", cproto_raw) } else { "协议尚未返回".to_string() };
                             // v0.2.450：协议改为等宽芯片（圆角 6、内边距 6/1），悬停说明保持。
                             // v0.2.502：协议芯片补微投影 + 玻璃受光，与其它页芯片统一。
                             let cp_chip = egui::Frame::new()
@@ -6729,7 +6735,7 @@ impl NativeApp {
                                     color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
                                 })
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(cproto).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(format!("协议：{}", cproto));
+                                    ui.label(RichText::new(cproto_disp).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(cp_tip);
                                 });
                             chip_lit(ui.painter(), cp_chip.response.rect, 6, col.dark);
                             let st_disp = if connected {
@@ -6749,12 +6755,15 @@ impl NativeApp {
                             }
                         });
                         let cnote = jstr(c, "note");
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (nt, _) = ui.allocate_exact_size(Vec2::new(2.0, 10.0), Sense::hover());
-                            ui.painter().rect_filled(nt, CornerRadius::same(1), pt::a(if connected { col.ok() } else { col.muted }, if connected { 0.70 } else { 0.45 }));
-                            ui.label(RichText::new(cnote).size(12.0).color(col.muted)).on_hover_text(cnote);
-                        });
+                        // v0.2.545：备注为空时不再渲染只有刻度没有文字的空白行；超长备注按 88 字符截断，悬停仍给全文（有备注时视觉逐字不变）。
+                        if !cnote.trim().is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (nt, _) = ui.allocate_exact_size(Vec2::new(2.0, 10.0), Sense::hover());
+                                ui.painter().rect_filled(nt, CornerRadius::same(1), pt::a(if connected { col.ok() } else { col.muted }, if connected { 0.70 } else { 0.45 }));
+                                ui.label(RichText::new(trunc(cnote, 88)).size(12.0).color(col.muted)).on_hover_text(cnote);
+                            });
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if connected {

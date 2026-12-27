@@ -647,7 +647,8 @@ impl Snapshot {
                 (d <= 2 || mk.contains(&k) || k.contains(&mk)).then_some((d, m))
             })
             .collect();
-        scored.sort_by_key(|(d, m)| (*d, m.len()));
+        // 同分同长度时按名称字典序决胜，避免结果依赖调用方/上游顺序（纯确定性加固）。
+        scored.sort_by_key(|(d, m)| (*d, m.len(), (*m).clone()));
         scored.into_iter().take(limit).map(|(_, m)| m.clone()).collect()
     }
 }
@@ -1303,5 +1304,38 @@ mod tests {
         assert!(g1.values().any(|v| v == "claude-sonnet-4"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_breaks_equal_distance_and_length_ties_by_name() {
+        // 手工构造最小快照：顺序故意逆字典序（"axc" 在前、"aby" 在后）。
+        // 查询 "abc"：
+        //   "axc" → 编辑距离 1（b→x），len 3
+        //   "aby" → 编辑距离 1（c→y），len 3
+        // 分数 (1, 3) 完全相同，旧实现依赖输入顺序会先返回 axc；
+        // 新实现按名称字典序决胜，名称更小的 "aby" 应排在 "axc" 之前。
+        let snap = Snapshot {
+            cfg: GatewayConfig::default(),
+            groups: Vec::new(),
+            raw_groups: 0,
+            unparsed: Vec::new(),
+            path_index: HashMap::new(),
+            model_index: HashMap::new(),
+            canonical_models: vec!["axc".to_string(), "aby".to_string()],
+            no_manifest: Vec::new(),
+            wildcard_groups: Vec::new(),
+            known_models: HashSet::new(),
+            alias_map: Vec::new(),
+            entry_gid: None,
+            primary_set: HashSet::new(),
+            primary_order: Vec::new(),
+            loaded_at: 0,
+            file_mtime: 0,
+            source: PathBuf::new(),
+        };
+        let hits = snap.suggest("abc", 2);
+        assert_eq!(hits, vec!["aby".to_string(), "axc".to_string()]);
+        // 仅取前 1 条同样稳定命中字典序更小的 "aby"。
+        assert_eq!(snap.suggest("abc", 1), vec!["aby".to_string()]);
     }
 }

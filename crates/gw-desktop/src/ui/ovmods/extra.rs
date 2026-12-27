@@ -15,6 +15,7 @@
 //! v0.2.542：细节打磨 —— 本文件复核最近调用 / 签到概览 / 模型热度 / 失败诊断 / 免费模型 / 成本等积木的加载态判据、窄卡截断与悬停提示，未发现新的假 0 读数或误触发缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
 //! v0.2.543：细节打磨 —— 复核本文件各积木的计数胶囊 / 空值占位与未加载态色调，未发现新的误亮强调色或空白芯片缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
 //! v0.2.544：细节打磨 —— 热门调度模型（model 与 req_model 均为空时）与免费模型明细（model 与 key 均为空时）的图例名兜底「（未知模型）」，与模型热度 / 成本估算明细同口径，不再渲染空白图例；其余积木复核加载态判据、计数胶囊、窄卡截断与悬停提示未见新缺口（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.545：细节打磨 —— 签到概览脚注「正在后台分批执行签到… / 降级 N 站」徽章改走既有 ch::badge_max，按卡片右缘可用宽度收敛（常规宽度几何与文案逐像素不变；极窄卡不再越过卡片右缘，截断时悬停仍给完整说明，极端放不下时整枚让位）；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1298,16 +1299,25 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     };
     if running {
         // v0.2.508：深色主题脚注徽章改用 500 档语义色（600 档在暗底偏暗），浅色仍用 600 档保持可读。
-        let bw = ch::badge(p, nx, fy, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), if dark { 0.16 } else { 0.14 }));
-        let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
-        ckb_fx(ui, p, br, Tone::Blue, egui::Id::new(("ovm", key, "ckb", 0))).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
-        nx += bw + 6.0;
+        // v0.2.545：窄卡防溢出 —— 按右缘可用宽度传入 ch::badge_max（常规宽度与旧 ch::badge 输出逐像素一致）；极端放不下返回 0 时整枚让位。
+        let r_avail: f32 = (r.max.x - 4.0 - nx).max(0.0);
+        let bw = ch::badge_max(p, nx, fy, r_avail, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), if dark { 0.16 } else { 0.14 }));
+        if bw > 0.0 {
+            let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
+            ckb_fx(ui, p, br, Tone::Blue, egui::Id::new(("ovm", key, "ckb", 0))).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
+            nx += bw + 6.0;
+        }
     }
     if degraded > 0.0 {
-        let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), if dark { 0.16 } else { 0.14 }));
-        let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
-        ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
-        nx += w + 6.0;
+        // v0.2.545：降级徽章同走 ch::badge_max 右缘收敛，悬停提示仍为完整站数与说明。
+        let r_avail: f32 = (r.max.x - 4.0 - nx).max(0.0);
+        let d_txt = format!("降级 {degraded:.0} 站");
+        let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), if dark { 0.16 } else { 0.14 }));
+        if w > 0.0 {
+            let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
+            ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
+            nx += w + 6.0;
+        }
     }
     // v0.2.520：普通 Token 徽章补右缘宽度预检（与 ch::badge 同字体同公式），窄卡下不再越过卡片右缘盖住右侧进度计数。
     let tok_txt = format!("普通约 {} tok", fmt_compact(normal_tokens));

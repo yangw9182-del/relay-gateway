@@ -38,6 +38,16 @@ fn max_attempts(n_acc: usize, total_acc: usize) -> usize {
     n_acc.saturating_add(2).max(total_acc.min(80)).min(80).max(4)
 }
 
+/// 尝试序号（0 基）转 1 基 `u8` 计数：在 `u8::MAX` 处饱和，极端重试次数下不回绕。
+fn attempt_u8(attempt: usize) -> u8 {
+    attempt.saturating_add(1).min(u8::MAX as usize) as u8
+}
+
+/// 汇总失败记录里的尝试次数转 `u8`：0 次按 1 记，超过 255 饱和到 255。
+fn attempt_count_u8(count: usize) -> u8 {
+    count.clamp(1, u8::MAX as usize) as u8
+}
+
 /// 首字竞速对冲资格（P3）：`max_bytes == 0` 视为关闭；请求体超过上限直接放弃对冲（大包不打双份）。
 fn hedge_eligible(max_bytes: usize, body_len: usize) -> bool {
     max_bytes > 0 && body_len <= max_bytes
@@ -342,7 +352,7 @@ impl StreamMem {
                 ttft_ms,
                 total_ms,
                 gen_ms,
-                attempt: (self.attempt + 1) as u8,
+                attempt: attempt_u8(self.attempt),
                 completion_tokens: ct,
             },
         );
@@ -395,7 +405,7 @@ impl StreamMem {
                 cached_tokens: cached,
                 client_key: self.client_key.clone(),
                 proxy: gw_runtime::state::mask_proxy_label(self.proxy.as_deref()),
-                attempt: (self.attempt + 1) as u8,
+                attempt: attempt_u8(self.attempt),
                 total_ms,
                 gen_ms,
                 gen_tps,
@@ -2189,7 +2199,7 @@ pub async fn relay_any(
                             ttft_ms: cli_ms,
                             client_key: client_key_label.clone(),
                             proxy: "cli".into(),
-                            attempt: (attempt + 1) as u8,
+                            attempt: attempt_u8(attempt),
                             ..Default::default()
                         });
                         ctx.ledger.record(crate::ledger::UsageEntry {
@@ -2300,7 +2310,7 @@ pub async fn relay_any(
                             ttft_ms: cli_ms,
                             client_key: client_key_label.clone(),
                             proxy: "cli".into(),
-                            attempt: (attempt + 1) as u8,
+                            attempt: attempt_u8(attempt),
                             err_kind: "upstream".into(),
                             ..Default::default()
                         });
@@ -3070,7 +3080,7 @@ pub async fn relay_any(
                 ttft_ms: total_ms,
                 client_key: client_key_label,
                 proxy: String::new(),
-                attempt: attempts.len().max(1) as u8,
+                attempt: attempt_count_u8(attempts.len()),
                 err_kind: last_kind.as_str().into(),
                 total_ms,
                 ..Default::default()
@@ -3619,10 +3629,10 @@ pub type SharedApp = Arc<App>;
 #[cfg(test)]
 mod tests {
     use super::{
-        anthropic_output_effort, anthropic_output_format, chat_to_responses_json,
-        encode_nonstream_response, hedge_eligible, max_attempts, names_thread,
-        note_placeholders, normalize_translated_payload, normalize_wire_payload, responses_to_chat,
-        thread_unsupported_body, unfence_reply_when_asked,
+        anthropic_output_effort, anthropic_output_format, attempt_count_u8, attempt_u8,
+        chat_to_responses_json, encode_nonstream_response, hedge_eligible, max_attempts,
+        names_thread, note_placeholders, normalize_translated_payload, normalize_wire_payload,
+        responses_to_chat, thread_unsupported_body, unfence_reply_when_asked,
     };
     use gw_protocol::Wire;
     use serde_json::json;
@@ -4523,5 +4533,24 @@ mod tests {
         let before = serde_json::to_string(&reply).unwrap();
         assert!(!gw_protocol::chat::whole_calls_repaired(&mut reply));
         assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn attempt_count_helpers_saturate_at_u8_max() {
+        // 手算：0 基 attempt 转 1 基并饱和在 u8::MAX（255）；
+        // attempt=0 → 1，attempt=254 → 255，attempt=255 → 255（不回绕成 0），
+        // usize::MAX → 255。
+        assert_eq!(attempt_u8(0), 1);
+        assert_eq!(attempt_u8(1), 2);
+        assert_eq!(attempt_u8(254), 255);
+        assert_eq!(attempt_u8(255), 255);
+        assert_eq!(attempt_u8(usize::MAX), 255);
+        // 汇总尝试数：0 次按 1 记（旧逻辑 max(1) 同口径），
+        // 1 → 1，255 → 255，256 → 255（饱和而非回绕到 0）。
+        assert_eq!(attempt_count_u8(0), 1);
+        assert_eq!(attempt_count_u8(1), 1);
+        assert_eq!(attempt_count_u8(255), 255);
+        assert_eq!(attempt_count_u8(256), 255);
+        assert_eq!(attempt_count_u8(usize::MAX), 255);
     }
 }
