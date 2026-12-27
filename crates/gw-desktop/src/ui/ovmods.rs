@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.553：图表第五十七轮低风险打磨（复核 v0.2.552 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.552 未回退：fmt_pct1 夹紧 0–100 并做非有限兜底（约 L1072-1075）、detail_time_gap 成功率列气口 −4 / 隐藏档 +4（约 L1079-1081）均在原位；
+//! - fin_or_zero（约 L1052-1054）：-0.0 输入归 +0.0（原先会原样返回负零，经 fmt_compact / 格式化后可能出现「-0」）；
+//!   常规有限值（含负数与非零）逐位不变；
+//! - traffic fail_pct（约 L1141-1145）抽成纯函数 traffic_fail_pct(error_pct, sum_total, total, rate)（约 L1059-1068）便于单测，
+//!   判定与计算式逐位不变（非有限 error_pct 归 0；error_pct > 0 优先；否则在 0 < rate < 100 时取 100 − rate）；
+//! - 新增纯逻辑单测 1 项覆盖 traffic_fail_pct 各分支（连同既有 fin_or_zero 断言补 -0.0、detail_cols_tiers 补 300 / 250 / 230 档界），不引入 egui 运行期依赖。
 //! v0.2.552：图表第五十六轮低风险打磨（复核 v0.2.551 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.551 未回退：traffic 明细单元格 / 浮层 ch::clean + fin_or_zero（约 L1734-1736 / L1842-1845）、
 //!   health Top 5 地区 fin_or_zero（约 L2563 / L2577 / L2581 / L2590）、kpi 瓦片 fin_or_zero（约 L868-872）均在原位、口径一致；
@@ -1041,8 +1048,23 @@ fn clean_inline(s: &str) -> String {
 }
 
 /// v0.2.550：非有限数值兜底 —— NaN / ±Inf 回落 0.0；常规有限值（含负数）原样返回。
+/// v0.2.553：-0.0 归 +0.0，避免负零经格式化后出现「-0」；其它有限值逐位不变。
 fn fin_or_zero(v: f64) -> f64 {
-    if v.is_finite() { v } else { 0.0 }
+    if !v.is_finite() { 0.0 } else if v == 0.0 { 0.0 } else { v }
+}
+
+/// v0.2.553：traffic 失败率口径（纯逻辑，便于单测）—— 优先 summary.error_pct（非有限归 0、夹紧 0–100）；
+/// 否则在 0 < rate < 100 且存在请求总量（sum_total / total 任一 > 0）时取 100 − rate 互补兜底；其余为 0.0。
+/// 与 v0.2.519 / v0.2.547 的原内联实现逐位一致。
+fn traffic_fail_pct(error_pct: f64, sum_total: f64, total: f64, rate: f64) -> f64 {
+    let e = if error_pct.is_finite() { error_pct.clamp(0.0, 100.0) } else { 0.0 };
+    if e > 0.0 {
+        e
+    } else if (sum_total > 0.0 || total > 0.0) && rate > 0.0 && rate < 100.0 {
+        (100.0 - rate).clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
 }
 
 /// v0.2.552：百分比读数 1 位小数格式化（夹紧 0–100，非有限回落 0.0）—— 明细浮层成功 / 失败占比共用同一舍入口径，
@@ -1118,14 +1140,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // 以 100 - 本地成功率兜底（截断 0–100）。读数条 / 条形提示 / 环形旁注 / 脚注共用同一变量，三视图口径一致。
     let fail_pct = {
         // v0.2.547：error_pct 同样做非有限兜底（NaN 经 f64::clamp 仍为 NaN），异常时回落 0.0 走下方本地互补兜底。
-        let e = if sum.error_pct.is_finite() { sum.error_pct.clamp(0.0, 100.0) } else { 0.0 };
-        if e > 0.0 {
-            e
-        } else if (sum.total > 0.0 || total > 0.0) && rate > 0.0 && rate < 100.0 {
-            (100.0 - rate).clamp(0.0, 100.0)
-        } else {
-            0.0
-        }
+        // v0.2.553：口径抽成纯函数 traffic_fail_pct（判定 / 计算式与旧内联实现逐位一致）。
+        traffic_fail_pct(sum.error_pct, sum.total, total, rate)
     };
     // v0.2.512：窄卡（< 430px）成功桶 / 失败桶读数改用字体必然覆盖的「√N」「×N」
     // （msyh 等系统 CJK 字体缺 ✓/✗ 码位，dejavu 回退更缺，会渲染成 tofu 方框）。
@@ -2983,6 +2999,26 @@ mod tests {
         assert_eq!(fin_or_zero(s), 0.0);
         let empty: f64 = std::iter::empty::<f64>().sum();
         assert_eq!(fin_or_zero(empty), 0.0);
+        // v0.2.553：-0.0 归 +0.0（to_bits 可区分符号位），负零不再经格式化输出「-0」。
+        assert_eq!(fin_or_zero(-0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(fin_or_zero(-0.0), 0.0);
+    }
+
+    #[test]
+    fn traffic_fail_pct_branches() {
+        // 优先 summary.error_pct（有限且 > 0），忽略互补兜底。
+        assert_eq!(traffic_fail_pct(3.5, 100.0, 100.0, 96.5), 3.5);
+        // error_pct 为 0 / 非有限时，在 0 < rate < 100 且有请求总量时取 100 − rate。
+        assert_eq!(traffic_fail_pct(0.0, 100.0, 100.0, 96.5), 3.5);
+        assert_eq!(traffic_fail_pct(f64::NAN, 100.0, 0.0, 90.0), 10.0);
+        // error_pct 超界夹紧 0–100，负值归 0 后走互补兜底。
+        assert_eq!(traffic_fail_pct(150.0, 0.0, 0.0, 100.0), 100.0);
+        assert_eq!(traffic_fail_pct(-5.0, 1.0, 0.0, 96.0), 4.0);
+        // 无请求总量或 rate 不在 (0, 100) 时回落 0.0。
+        assert_eq!(traffic_fail_pct(0.0, 0.0, 0.0, 50.0), 0.0);
+        assert_eq!(traffic_fail_pct(0.0, 100.0, 100.0, 100.0), 0.0);
+        assert_eq!(traffic_fail_pct(0.0, 100.0, 100.0, 0.0), 0.0);
+        assert_eq!(traffic_fail_pct(f64::INFINITY, 100.0, 100.0, 80.0), 20.0);
     }
 
     #[test]
@@ -3019,6 +3055,17 @@ mod tests {
         assert!(detail_cols(260.0).pct_w > 0.0);
         assert_eq!(detail_cols(230.0).pct_w, 58.0);
         assert_eq!(detail_cols(229.9).pct_w, 0.0);
+        // v0.2.553：精确档界 300 / 250 / 230（含边界值归较宽档，边界下 0.1 归较窄档）。
+        let at300 = detail_cols(300.0);
+        assert_eq!((at300.ok_w, at300.fail_w, at300.pct_w), (68.0, 66.0, 68.0));
+        let below300 = detail_cols(299.9);
+        assert_eq!((below300.ok_w, below300.fail_w, below300.pct_w), (60.0, 60.0, 62.0));
+        let at250 = detail_cols(250.0);
+        assert_eq!((at250.ok_w, at250.fail_w, at250.pct_w), (60.0, 60.0, 62.0));
+        let below250 = detail_cols(249.9);
+        assert_eq!((below250.ok_w, below250.fail_w, below250.pct_w), (56.0, 56.0, 58.0));
+        let at230 = detail_cols(230.0);
+        assert_eq!((at230.ok_w, at230.fail_w, at230.pct_w), (56.0, 56.0, 58.0));
     }
 
     #[test]

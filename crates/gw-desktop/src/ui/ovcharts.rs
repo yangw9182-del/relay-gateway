@@ -1,4 +1,13 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.553：图表第五十七轮低风险打磨（复核 v0.2.552 无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.552 未回退：donut_norm / donut_share 归一化与溢出兜底（约 L1938-1964）、area_gradient 中段夹紧均在原位、常规路径逐位不变；
+//! - 零值符号归一：pct_of（约 L386-393）与 fmt_pct_auto（约 L599-607）对 -0.0 输入此前会保留负零，格式化输出「-0%」「-0.0」；
+//!   改为结果恰为 0 时归 +0.0，常规非零值与正零逐位不变；
+//! - area_gradient 中段几何抽成纯函数 area_mid_y(y, base_y)（约 L2352-2356）便于单测，绘制路径公式与 v0.2.552 逐位一致；
+//! - SeriesSummary::parse 峰值桶回退扫描（约 L769-783）的桶合计与主循环 v0.2.550 同口径：o + f 溢出为 +Inf 时按 0 参与比较，
+//!   常规有限桶与旧式逐位不变；
+//! - 新增纯逻辑单测 4 项覆盖 pct_of / fmt_pct_auto 负零、area_mid_y、p95_tag_geom 边界与 SeriesSummary::parse 单桶 / 溢出 / summary 覆盖，
+//!   不引入 egui 运行期依赖。
 //! v0.2.552：图表第五十六轮低风险打磨（复核 v0.2.551 无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 donut share_of：v0.2.551 的 total_raw / max_seg / norm_sum 归一化在常规有限路径（c / total）逐位不变，
 //!   total == 0 全 0 分段返回 0.0 无除零；本轮把该归一化抽成纯逻辑 donut_norm()（约 L1926-1943，donut 复用同一结果），
@@ -373,10 +382,11 @@ pub(super) fn clean(v: f64) -> f64 {
 }
 
 /// v0.2.549：百分比四舍五入到 0.1%（SeriesSummary 既有口径）；total 非有限 / 非正或 part 非有限、除法溢出时回落 0.0。
+/// v0.2.553：结果恰为 0 时归 +0.0（-0.0 输入不再把负零带进后续格式化）。
 fn pct_of(part: f64, total: f64) -> f64 {
     if total.is_finite() && total > 0.0 && part.is_finite() {
         let v: f64 = ((part * 1000.0 / total).round()) / 10.0;
-        if v.is_finite() { v } else { 0.0 }
+        if !v.is_finite() { 0.0 } else if v == 0.0 { 0.0 } else { v }
     } else {
         0.0
     }
@@ -585,8 +595,10 @@ pub(super) fn fmt_ms(v: f64) -> String {
 }
 
 /// 百分比自动精度：整数百分比不带小数，否则保留 1 位（99.96 不会显示成 100%）。
+/// v0.2.553：夹紧后若为 -0.0 归 +0.0，避免格式化出「-0%」；常规值与正零输出不变。
 pub(super) fn fmt_pct_auto(v: f64) -> String {
     let v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+    let v = if v == 0.0 { 0.0 } else { v };
     if (v - v.round()).abs() < 0.005 {
         format!("{v:.0}%")
     } else {
@@ -757,7 +769,10 @@ impl SeriesSummary {
             out.peak_idx = ts_peak.or_else(|| {
                 let mut best: Option<(usize, f64)> = None;
                 for i in 0..n {
-                    let t = clean(ok[i]) + clean(fail[i]);
+                    // v0.2.553：与主循环 v0.2.550 同口径 —— 单桶 o + f 溢出为 +Inf 时按 0 参与峰值回退比较；
+                    // 常规有限桶值与旧式逐位一致。
+                    let raw_t = clean(ok[i]) + clean(fail[i]);
+                    let t = if raw_t.is_finite() { raw_t } else { 0.0 };
                     match best {
                         Some((_, bt)) if t <= bt + 1e-9 => {}
                         _ => best = Some((i, t)),
@@ -2332,6 +2347,13 @@ fn smooth_line(pts: &[Pos2], ymin: f32, ymax: f32) -> Vec<Pos2> {
     out
 }
 
+/// v0.2.553：面积渐变中段顶点 y（纯逻辑，便于单测）—— 中段取曲线到基线 55% 高处，
+/// 并夹在 [y, base_y] 之间（y 高于 base_y 的退化曲线不再把中段排到基线上方）；公式与 v0.2.552 逐位一致。
+fn area_mid_y(y: f32, base_y: f32) -> f32 {
+    let (lo, hi) = if y <= base_y { (y, base_y) } else { (base_y, y) };
+    (y + (base_y - y) * 0.55).clamp(lo, hi)
+}
+
 /// 面积渐变填充：曲线顶点为语义色，中段略淡（中段系数随主题分档），底部基线透明；按曲线到基线的厚度比例做三停渐变。
 fn area_gradient(p: &Painter, curve: &[Pos2], base_y: f32, top_color: Color32, mid_k: f32) {
     if curve.len() < 2 {
@@ -2343,10 +2365,8 @@ fn area_gradient(p: &Painter, curve: &[Pos2], base_y: f32, top_color: Color32, m
     let mid = pt::a(top_color, a0 * mid_k);
     let bottom = pt::a(top_color, 0.0);
     // v0.2.552：中段顶点夹在 [cur.y, base_y]（cur.y 高于 base_y 的退化曲线不再把中段排到基线上方）。
-    let mid_y_of = |y: f32| -> f32 {
-        let (lo, hi) = if y <= base_y { (y, base_y) } else { (base_y, y) };
-        (y + (base_y - y) * 0.55).clamp(lo, hi)
-    };
+    // v0.2.553：公式抽成纯函数 area_mid_y，绘制路径逐位不变。
+    let mid_y_of = |y: f32| -> f32 { area_mid_y(y, base_y) };
     let mut prev = curve[0];
     let mut prev_mid_y = mid_y_of(prev.y);
     for &cur in &curve[1..] {
@@ -3368,5 +3388,95 @@ mod tests {
         assert!(f0);
         assert_eq!((t0, m0, n0), (0.0, 0.0, 1.0));
         assert_eq!(donut_share(f64::INFINITY, t0, f0, m0, n0), 0.0);
+    }
+
+    #[test]
+    fn pct_helpers_normalize_negative_zero() {
+        // -0.0 输入：pct_of 结果归 +0.0（0.0 == -0.0 且 to_bits 可区分符号位）。
+        assert_eq!(pct_of(-0.0, 100.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(pct_of(-0.0, 0.0).to_bits(), 0.0f64.to_bits());
+        // 负值极小（四舍五入到 0.0）同样归 +0.0，而非 -0.0。
+        assert_eq!(pct_of(-0.01, 100.0).to_bits(), 0.0f64.to_bits());
+        // fmt_pct_auto 的 -0.0 / 负值夹紧输出不带负号。
+        assert_eq!(fmt_pct_auto(-0.0), "0%");
+        assert_eq!(fmt_pct_auto(-1e-9), "0%");
+        // 常规非零值不受影响（与既有断言一致）。
+        assert_eq!(fmt_pct_auto(99.94), "99.9%");
+        assert_eq!(fmt_pct_auto(0.04), "0.0%");
+        assert_eq!(pct_of(1.0, 3.0), 33.3);
+    }
+
+    #[test]
+    fn area_mid_y_stays_between_curve_and_base() {
+        // 常规曲线：y 在基线上方（更小），中段 = y + (base - y) * 0.55。
+        // y = 0, base = 100 → 0 + 100 * 0.55 = 55.0（按 f32 容差核对，避免 0.55 二进制舍入误判）。
+        assert!((area_mid_y(0.0, 100.0) - 55.0).abs() < 1e-4);
+        // y = 40, base = 100 → 40 + 60 * 0.55 = 40 + 33 = 73.0（落在 [40, 100]）。
+        let m = area_mid_y(40.0, 100.0);
+        assert!(m >= 40.0 && m <= 100.0);
+        assert!((m - 73.0).abs() < 1e-4);
+        // 退化曲线：y 在基线下方（更大），中段公式 y + (base - y) * 0.55 仍落在 [base, y] 内不翻转。
+        // y = 140, base = 100 → 140 + (-40) * 0.55 = 140 - 22 = 118.0 ∈ [100, 140]。
+        let d = area_mid_y(140.0, 100.0);
+        assert!(d >= 100.0 && d <= 140.0);
+        assert!((d - 118.0).abs() < 1e-4);
+        // 贴在基线上：不变。
+        assert_eq!(area_mid_y(100.0, 100.0), 100.0);
+    }
+
+    #[test]
+    fn p95_tag_geom_respects_min_plot_and_label_budget() {
+        let plot = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        // 绘图区过小（宽 < 120 或高 < 46）不绘制。
+        assert!(p95_tag_geom(plot(0.0, 0.0, 119.0, 60.0), 30.0, 30.0).is_none());
+        assert!(p95_tag_geom(plot(0.0, 0.0, 140.0, 45.0), 30.0, 30.0).is_none());
+        // 标签宽 lw = text_w + 9 必须 ≤ plot.width - 5。
+        // plot 宽 134 → 可用 129；text_w = 121 → lw = 130 > 129 → None；text_w = 120 → lw = 129 恰好可放。
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, 121.0).is_none());
+        let g = p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, 120.0).expect("lw 恰等于预算应可放");
+        assert_eq!(g.2, 129.0);
+        assert_eq!(g.0, 231.0); // rx = plot.max.x - 3
+        // 横向约束：标签左缘 = rx - lw = 231 - 129 = 102 ≥ plot.min.x + 2。
+        assert!(g.0 - g.2 >= 100.0 + 2.0);
+        // 上置条件：py - 16 ≥ plot.min.y + 14 → ty = py - 9.5；在 plot(20..100) 中 py = 60 → 44 ≥ 34 成立 → 50.5。
+        assert!((g.1 - 50.5).abs() < 1e-4);
+        // 贴近顶边时改放线下方并夹在 plot 内：py = 25 → 9 < 34 → ty = min(25 + 9.5, 100 - 8) = 34.5 → max(34.5, 28) = 34.5。
+        let low = p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 25.0, 30.0).unwrap();
+        assert!((low.1 - 34.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_summary_single_bucket_and_overflow_guard() {
+        use serde_json::json;
+        // 空序列：全部读数 0，不除零。
+        let root = json!({});
+        let empty = SeriesSummary::parse(&root, &[], &[], &[]);
+        assert_eq!((empty.ok, empty.fail, empty.total), (0.0, 0.0, 0.0));
+        assert_eq!((empty.success_pct, empty.error_pct), (0.0, 0.0));
+        assert_eq!((empty.peak, empty.peak_ts, empty.p95), (0.0, 0, 0.0));
+        assert_eq!((empty.active_buckets, empty.empty_buckets), (0, 0));
+        assert!(empty.peak_idx.is_none());
+        // 单桶：ok = 3, fail = 1 → total 4, success_pct 75.0, error_pct 25.0；peak = 4, peak_ts = 1000，
+        // p95 为唯一活跃桶 4；avg = round(4/1 * 100)/100 = 4.0；peak_avg 同 4.0；peak_idx 按时间戳匹配到 0。
+        let root = json!({});
+        let one = SeriesSummary::parse(&root, &[1000], &[3.0], &[1.0]);
+        assert_eq!((one.ok, one.fail, one.total), (3.0, 1.0, 4.0));
+        assert_eq!((one.success_pct, one.error_pct), (75.0, 25.0));
+        assert_eq!((one.peak, one.peak_ts), (4.0, 1000));
+        assert_eq!((one.p95, one.avg, one.peak_avg), (4.0, 4.0, 4.0));
+        assert_eq!((one.active_buckets, one.empty_buckets), (1, 0));
+        assert_eq!((one.ok_buckets, one.fail_buckets), (1, 1));
+        assert_eq!(one.peak_idx, Some(0));
+        // 单桶 o + f 溢出 +Inf → 主循环按 0 计入 peak / active（v0.2.550），不污染读数。
+        let root = json!({});
+        let ovf = SeriesSummary::parse(&root, &[7], &[f64::MAX], &[f64::MAX]);
+        assert_eq!((ovf.peak, ovf.peak_ts, ovf.p95), (0.0, 0, 0.0));
+        assert_eq!((ovf.active_buckets, ovf.empty_buckets), (0, 1));
+        assert!(ovf.peak_idx.is_none());
+        // summary 覆盖：字段存在且有限时以覆盖值为准，success_pct 缺失时按覆盖后的 ok / total 现算（v0.2.549）。
+        let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 10.0}});
+        let cov = SeriesSummary::parse(&root, &[0, 60], &[4.0, 4.0], &[2.0, 0.0]);
+        assert_eq!((cov.ok, cov.fail, cov.total), (8.0, 2.0, 10.0));
+        assert_eq!((cov.success_pct, cov.error_pct), (80.0, 20.0));
     }
 }

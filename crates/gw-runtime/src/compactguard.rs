@@ -29,11 +29,14 @@ const MAX_TRACKED: usize = 4096;
 ///
 /// `prompt_cache_key` 为空（或请求根本不是压缩）就返回空串——空串在本模块里就是
 /// 「不计数、不熔断」，调用方据此跳过全部逻辑。
+/// v0.2.553：`prompt_cache_key` 先 trim 首尾空白；纯空白（或 trim 后为空）与空串同口径
+/// 返回空串（不计数、不熔断）；无首尾空白的正常输入逐字节不变。
 pub fn compact_key(model: &str, prompt_cache_key: &str) -> String {
-    if prompt_cache_key.is_empty() {
+    let key = prompt_cache_key.trim();
+    if key.is_empty() {
         return String::new();
     }
-    format!("{model}\u{0}{prompt_cache_key}")
+    format!("{model}\u{0}{key}")
 }
 
 /// 失败原因截到 `WHY_MOST` 字节，超过就加省略号。
@@ -189,6 +192,19 @@ mod tests {
         assert_eq!(compact_key("m", "k"), "m\u{0}k");
         // 同一个对话换模型就是另一条身份。
         assert_ne!(compact_key("a", "k"), compact_key("b", "k"));
+    }
+
+    // ---- v0.2.553：compact_key 首尾空白归一，纯空白视为无会话身份 ----
+    #[test]
+    fn v553_compact_key_trims_whitespace_and_blank_key_is_empty() {
+        // 首尾空白被剥掉，与无空白写法得到同一把键（逐字节相等）。
+        assert_eq!(compact_key("m", "  conv-a  "), compact_key("m", "conv-a"));
+        assert_eq!(compact_key("m", "\tconv-a\n"), "m\u{0}conv-a");
+        // 纯空白与空串同口径：返回空串（调用方据此跳过计数与熔断）。
+        assert_eq!(compact_key("m", "   "), "");
+        assert_eq!(compact_key("m", "\t\r\n"), "");
+        // 键内部空白保留原样。
+        assert_eq!(compact_key("m", " a b "), "m\u{0}a b");
     }
 
     #[test]

@@ -27,6 +27,7 @@
 //! - v0.2.550：视觉质感美化 —— 卡片 / KPI / 微瓦片补极轻表面受光、语义色角落柔光与悬停边光，胶囊 / 按钮 / 芯片 / 开关 / 设置行 / 信息芯片 / 空态补玻璃受光与聚焦层次；卡片悬停缓动沿用 Frame 既有响应 Id 子盐，不新增 Id 构造 / 不新增常驻重绘，几何尺寸与既有 Id 语义不变。
 //! - v0.2.551：低风险视觉细节 —— 侧栏选中/悬停底、次级按钮与筛选芯片的悬停/按下底色改由主题 `Colors` 推导（`col.hover()` 及向 ink 轻压），替换写死 zinc 灰，19 套深浅主题下不再出现灰块违和（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变）。
 //! - v0.2.552：Provider 插件卡片 / 供应商卡片模型芯片模型名超长按 30 字符截断并补全文悬停，芯片保持单行不再竖排折行；模型芯片、设置行与分页条的写死投影色改由主题 `col.shadow_ink` 推导（沿用既有 Id，不新增 Id / 不新增常驻重绘，短名与既有 tooltip 文案不变）。
+//! - v0.2.553：登录反代页 Provider 插件卡片与订阅 / 供应商卡片的模型芯片行改为按当前行实测剩余宽度流式换行（含极窄卡单行截断兜底与 +N 溢出胶囊同行换行），芯片不再贴卡片 / 窗口右缘溢出、不出现单字竖排；Provider 账号信息芯片 / 登录方式徽章 / 下拉控件落影改用主题 `col.shadow_ink`（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1227,7 +1228,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 3,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
+                                color: col.shadow_ink(if col.dark { 26 } else { 8 }),
                             })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1245,75 +1246,94 @@ impl NativeApp {
                 }
                 if !models.is_empty() {
                     ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        let info = col.info();
-                        for m in models.iter().take(10) {
-                            if let Some(ms) = m.as_str() {
-                                let chip = egui::Frame::new()
-                                    .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
-                                    .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(7, 2))
-                                    .shadow(egui::Shadow {
-                                        offset: [0, 1],
-                                        blur: 3,
-                                        spread: 0,
-                                        color: col.shadow_ink(if col.dark { 30 } else { 9 }),
-                                    })
-                                    .show(ui, |ui| {
-                                        // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
-                                        let mshow = trunc(ms, 30);
-                                        let elided = mshow != ms;
-                                        let mresp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&mshow)
-                                                    .size(10.6)
-                                                    .monospace()
-                                                    .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) }),
-                                            )
-                                            .extend(),
-                                        );
-                                        if elided {
-                                            mresp.on_hover_text(ms);
-                                        }
-                                    });
-                                let cr = chip.response.rect;
-                                // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
-                                let hov = ui.rect_contains_pointer(cr) || chip.response.is_pointer_button_down_on();
-                                // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与订阅页模型芯片一致。
-                                let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("pvm_hov"), hov, 0.12);
-                                let cp = ui.painter();
-                                cp.hline(
-                                    egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
-                                    cr.min.y + 1.0,
-                                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
-                                );
-                                if chv > 0.004 {
-                                    pt::glow(cp, cr, 7, info, (if col.dark { 0.26 } else { 0.16 }) * chv, 7);
-                                    cp.rect(
-                                        cr,
-                                        CornerRadius::same(7),
-                                        Color32::TRANSPARENT,
-                                        Stroke::new(1.0, pt::a(info, 0.55 * chv)),
-                                        StrokeKind::Inside,
+                    let info = col.info();
+                    let avail_w = ui.available_width().max(24.0);
+                    let mut chips: Vec<(&str, String, bool, f32)> = Vec::new();
+                    for m in models.iter().take(10) {
+                        if let Some(ms) = m.as_str() {
+                            let (mshow, elided, cw) = chip_text_fit(ui, ms, (avail_w - 1.0).max(16.0));
+                            chips.push((ms, mshow, elided, cw));
+                        }
+                    }
+                    let more_n = models.len().saturating_sub(10);
+                    let ws: Vec<f32> = chips.iter().map(|c| c.3).collect();
+                    if more_n > 0 {
+                        let mtxt = format!("+{}", more_n);
+                        ws.push(pt::tw(ui.painter(), &mtxt, &FontId::proportional(10.4)) + 14.0);
+                    }
+                    let rows = flow_rows(&ws, avail_w, 5.0);
+                    for (ri, row) in rows.iter().enumerate() {
+                        if ri > 0 {
+                            ui.add_space(3.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            for &idx in row {
+                                if idx < chips.len() {
+                                    let (ms, mshow, elided) = (&chips[idx].0, &chips[idx].1, chips[idx].2);
+                                    let chip = egui::Frame::new()
+                                        .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
+                                        .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(7, 2))
+                                        .shadow(egui::Shadow {
+                                            offset: [0, 1],
+                                            blur: 3,
+                                            spread: 0,
+                                            color: col.shadow_ink(if col.dark { 30 } else { 9 }),
+                                        })
+                                        .show(ui, |ui| {
+                                            // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
+                                            // v0.2.553：按整行可用宽预测量并流式换行，芯片不再越出卡片 / 窗口右缘。
+                                            let mresp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(mshow.as_str())
+                                                        .size(10.6)
+                                                        .monospace()
+                                                        .color(if col.dark { *info } else { pt::mix(*info, col.ink, 0.30) }),
+                                                )
+                                                .extend(),
+                                            );
+                                            if *elided {
+                                                mresp.on_hover_text(*ms);
+                                            }
+                                        });
+                                    let cr = chip.response.rect;
+                                    // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
+                                    let hov = ui.rect_contains_pointer(cr) || chip.response.is_pointer_button_down_on();
+                                    // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与订阅页模型芯片一致。
+                                    let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("pvm_hov"), hov, 0.12);
+                                    let cp = ui.painter();
+                                    cp.hline(
+                                        egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
+                                        cr.min.y + 1.0,
+                                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
                                     );
+                                    if chv > 0.004 {
+                                        pt::glow(cp, cr, 7, info, (if col.dark { 0.26 } else { 0.16 }) * chv, 7);
+                                        cp.rect(
+                                            cr,
+                                            CornerRadius::same(7),
+                                            Color32::TRANSPARENT,
+                                            Stroke::new(1.0, pt::a(info, 0.55 * chv)),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                } else {
+                                    let rest: Vec<&str> = models.iter().skip(10).filter_map(|m| m.as_str()).collect();
+                                    egui::Frame::new()
+                                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.4).color(col.muted))
+                                                .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 10, rest.join(" · ")));
+                                        });
                                 }
                             }
-                        }
-                        if models.len() > 10 {
-                            let rest: Vec<&str> = models.iter().skip(10).filter_map(|m| m.as_str()).collect();
-                            egui::Frame::new()
-                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
-                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.4).color(col.muted))
-                                        .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 10, rest.join(" · ")));
-                                });
-                        }
-                    });
+                        });
+                    }
                 }
                 // §4.444：插件选项（bool 开关，如 zcode free_first）→ 勾选即保存
                 let oschema = jarr(p, "options");
@@ -1380,7 +1400,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 3,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                                color: col.shadow_ink(if col.dark { 28 } else { 8 }),
                             })
                             .show(ui, |ui| {
                                 ui.label(
@@ -4783,7 +4803,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     if open {
         pt::shadow(&p, rect, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
     }
-    pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+    pt::shadow(&p, rect, 9, [0, 1], 3, col.shadow_ink(if dark { 44 } else { 14 }));
     // v0.2.499：开 / 悬停时加一层强调色外发光，控件状态更立体。
     // v0.2.511：外发光强度随缓动变量 dact 过渡，收起时平滑淡出。
     if dact > 0.004 {
@@ -5139,6 +5159,54 @@ fn group_num(n: i64) -> String {
     } else {
         out
     }
+}
+
+/// v0.2.553：模型芯片流式换行 —— 按每枚实测宽度与可用行宽把下标分到各行（放不下即换行；单枚超宽独占一行）。
+fn flow_rows(ws: &[f32], avail: f32, gap: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut x = 0.0f32;
+    for (i, w) in ws.iter().enumerate() {
+        if !cur.is_empty() && x + gap + *w > avail {
+            rows.push(cur);
+            cur = Vec::new();
+            x = 0.0;
+        }
+        if !cur.is_empty() {
+            x += gap;
+        }
+        x += *w;
+        cur.push(i);
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
+/// v0.2.553：模型芯片文案按可用宽自适应 —— 常规取 trunc(ms, 30)，若芯片仍宽于整行则逐字收缩并补省略号。
+fn chip_text_fit(ui: &Ui, ms: &str, avail: f32) -> (String, bool, f32) {
+    let font = FontId::monospace(10.6);
+    let mut mshow = trunc(ms, 30);
+    let mut cw = pt::tw(ui.painter(), &mshow, &font) + 16.0;
+    if cw > avail {
+        let chars: Vec<char> = ms.chars().collect();
+        let mut n = chars.len().min(30);
+        loop {
+            let mut s2: String = chars.iter().take(n.max(1)).collect();
+            if n < chars.len() {
+                s2.push('…');
+            }
+            mshow = s2;
+            cw = pt::tw(ui.painter(), &mshow, &font) + 16.0;
+            if cw <= avail || n <= 1 {
+                break;
+            }
+            n -= 1;
+        }
+    }
+    let elided = mshow != ms;
+    (mshow, elided, cw)
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -6124,77 +6192,96 @@ impl NativeApp {
                 let models = jarr(p, "models");
                 if !models.is_empty() {
                     ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        let info = col.info();
-                        for m in models.iter().take(8) {
-                            if let Some(ms) = m.as_str() {
-                                // v0.2.444：模型芯片统一为圆角 7 + 微投影 + 顶部高光 + 悬停内描边。
-                                let chip = egui::Frame::new()
-                                    .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
-                                    .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(7, 2))
-                                    .shadow(egui::Shadow {
-                                        offset: [0, 1],
-                                        blur: 3,
-                                        spread: 0,
-                                        color: col.shadow_ink(if col.dark { 30 } else { 9 }),
-                                    })
-                                    .show(ui, |ui| {
-                                        // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
-                                        let mshow = trunc(ms, 30);
-                                        let elided = mshow != ms;
-                                        let mresp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&mshow)
-                                                    .size(10.6)
-                                                    .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) })
-                                                    .monospace(),
-                                            )
-                                            .extend(),
-                                        );
-                                        if elided {
-                                            mresp.on_hover_text(ms);
-                                        }
-                                    });
-                                let cr = chip.response.rect;
-                                // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
-                                let hov = ui.rect_contains_pointer(cr) || chip.response.is_pointer_button_down_on();
-                                // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与 Provider 区块模型芯片一致。
-                                let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("subm_hov"), hov, 0.12);
-                                let cp = ui.painter();
-                                cp.hline(
-                                    egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
-                                    cr.min.y + 1.0,
-                                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
-                                );
-                                if chv > 0.004 {
-                                    pt::glow(cp, cr, 7, info, (if col.dark { 0.26 } else { 0.16 }) * chv, 7);
-                                    cp.rect(
-                                        cr,
-                                        CornerRadius::same(7),
-                                        Color32::TRANSPARENT,
-                                        Stroke::new(1.0, pt::a(info, 0.55 * chv)),
-                                        StrokeKind::Inside,
+                    let info = col.info();
+                    let avail_w = ui.available_width().max(24.0);
+                    let mut chips: Vec<(&str, String, bool, f32)> = Vec::new();
+                    for m in models.iter().take(8) {
+                        if let Some(ms) = m.as_str() {
+                            let (mshow, elided, cw) = chip_text_fit(ui, ms, (avail_w - 1.0).max(16.0));
+                            chips.push((ms, mshow, elided, cw));
+                        }
+                    }
+                    let more_n = models.len().saturating_sub(8);
+                    let ws: Vec<f32> = chips.iter().map(|c| c.3).collect();
+                    if more_n > 0 {
+                        let mtxt = format!("+{}", more_n);
+                        ws.push(pt::tw(ui.painter(), &mtxt, &FontId::proportional(10.4)) + 14.0);
+                    }
+                    let rows = flow_rows(&ws, avail_w, 5.0);
+                    for (ri, row) in rows.iter().enumerate() {
+                        if ri > 0 {
+                            ui.add_space(3.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            for &idx in row {
+                                if idx < chips.len() {
+                                    let (ms, mshow, elided) = (&chips[idx].0, &chips[idx].1, chips[idx].2);
+                                    // v0.2.444：模型芯片统一为圆角 7 + 微投影 + 顶部高光 + 悬停内描边。
+                                    let chip = egui::Frame::new()
+                                        .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
+                                        .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(7, 2))
+                                        .shadow(egui::Shadow {
+                                            offset: [0, 1],
+                                            blur: 3,
+                                            spread: 0,
+                                            color: col.shadow_ink(if col.dark { 30 } else { 9 }),
+                                        })
+                                        .show(ui, |ui| {
+                                            // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
+                                            // v0.2.553：按整行可用宽预测量并流式换行，芯片不再越出卡片 / 窗口右缘。
+                                            let mresp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(mshow.as_str())
+                                                        .size(10.6)
+                                                        .color(if col.dark { *info } else { pt::mix(*info, col.ink, 0.30) })
+                                                        .monospace(),
+                                                )
+                                                .extend(),
+                                            );
+                                            if *elided {
+                                                mresp.on_hover_text(*ms);
+                                            }
+                                        });
+                                    let cr = chip.response.rect;
+                                    // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
+                                    let hov = ui.rect_contains_pointer(cr) || chip.response.is_pointer_button_down_on();
+                                    // v0.2.502：模型芯片悬停描边改 120ms 缓动并叠语义色柔光，与 Provider 区块模型芯片一致。
+                                    let chv = ui.ctx().animate_bool_with_time(chip.response.id.with("subm_hov"), hov, 0.12);
+                                    let cp = ui.painter();
+                                    cp.hline(
+                                        egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
+                                        cr.min.y + 1.0,
+                                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
                                     );
+                                    if chv > 0.004 {
+                                        pt::glow(cp, cr, 7, info, (if col.dark { 0.26 } else { 0.16 }) * chv, 7);
+                                        cp.rect(
+                                            cr,
+                                            CornerRadius::same(7),
+                                            Color32::TRANSPARENT,
+                                            Stroke::new(1.0, pt::a(info, 0.55 * chv)),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                } else {
+                                    let rest: Vec<&str> = models.iter().skip(8).filter_map(|m| m.as_str()).collect();
+                                    // v0.2.444：+N 改为带边芯片，悬停仍列出其余模型。
+                                    egui::Frame::new()
+                                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.4).color(col.muted))
+                                                .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 8, rest.join(" · ")));
+                                        });
                                 }
                             }
-                        }
-                        if models.len() > 8 {
-                            let rest: Vec<&str> = models.iter().skip(8).filter_map(|m| m.as_str()).collect();
-                            // v0.2.444：+N 改为带边芯片，悬停仍列出其余模型。
-                            egui::Frame::new()
-                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
-                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.4).color(col.muted))
-                                        .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 8, rest.join(" · ")));
-                                });
-                        }
-                    });
+                        });
+                    }
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -6755,7 +6842,7 @@ impl NativeApp {
                         offset: [0, 1],
                         blur: 3,
                         spread: 0,
-                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                        color: col.shadow_ink(if col.dark { 28 } else { 8 }),
                     })
                     .show(ui, |ui| {
                         info_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -8744,7 +8831,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 4,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                            color: col.shadow_ink(if col.dark { 28 } else { 8 }),
                         })
                         .show(ui, |ui| {
                             pnl_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -8801,7 +8888,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 4,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                            color: col.shadow_ink(if col.dark { 28 } else { 8 }),
                         })
                         .show(ui, |ui| {
                             pnl_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -9590,7 +9677,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 4,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
+                            color: col.shadow_ink(if col.dark { 26 } else { 8 }),
                         })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -10541,7 +10628,7 @@ impl NativeApp {
                         offset: [0, 1],
                         blur: 4,
                         spread: 0,
-                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                        color: col.shadow_ink(if col.dark { 28 } else { 8 }),
                     })
                     .show(ui, |ui| {
                         sf_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -11303,7 +11390,7 @@ impl NativeApp {
                     offset: [0, 1],
                     blur: 4,
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 26 } else { 8 }),
+                    color: col.shadow_ink(if col.dark { 26 } else { 8 }),
                 })
                 .show(ui, |ui| {
                 nk_slot = Some(ui.painter().add(egui::Shape::Noop));

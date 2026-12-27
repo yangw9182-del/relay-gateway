@@ -86,8 +86,11 @@ fn is_textual_mime(base: &str) -> bool {
 /// 资源缺失时是否走单页应用的 `index.html` 回落。
 ///
 /// v0.2.540：`assets/` 目录下的缺失资源必须 404，不能回落成首页 HTML。
+/// v0.2.553：前缀判定改为 ASCII 大小写不敏感并容忍多余前导 `/`（如 `Assets/chunk`
+/// 或 `/assets/chunk`），避免大小写/斜杠差异把缺失资源回落成首页 HTML。
 fn should_fallback_to_index(path: &str) -> bool {
-    !path.contains('.') && !path.starts_with("assets/")
+    let lower = path.trim_start_matches('/').to_ascii_lowercase();
+    !path.contains('.') && !lower.starts_with("assets/")
 }
 
 #[cfg(test)]
@@ -136,5 +139,21 @@ mod tests {
         assert!(!should_fallback_to_index("assets/chunk"));
         assert!(!should_fallback_to_index("assets/app.js"));
         assert!(!should_fallback_to_index(".."));
+    }
+
+    // ---- v0.2.553：assets 前缀大小写无关 + 多余前导斜杠归一 ----
+    #[test]
+    fn v553_assets_prefix_check_is_case_insensitive_and_ignores_leading_slash() {
+        assert!(!should_fallback_to_index("Assets/chunk"));
+        assert!(!should_fallback_to_index("ASSETS/chunk"));
+        assert!(!should_fallback_to_index("/assets/chunk"));
+        assert!(!should_fallback_to_index("/Assets/chunk"));
+        // 无斜杠的 "assets" 本身不是 `assets/` 目录下资源，仍按页面路由回落（旧行为不变）。
+        assert!(should_fallback_to_index("assets"));
+        // 正常页面路由与带扩展名路径结果不变。
+        assert!(should_fallback_to_index("settings"));
+        assert!(should_fallback_to_index("/settings"));
+        assert!(!should_fallback_to_index("settings.html"));
+        assert!(!should_fallback_to_index("assets/app.js"));
     }
 }

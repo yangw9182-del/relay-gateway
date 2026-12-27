@@ -932,7 +932,10 @@ async fn probe_geo(http: &crate::upstream::HttpPool, proxy: &str) -> Option<(Str
 }
 
 /// 从 `scheme://host:port` 取 host，用于"一账号一出口"的占用判定。
+/// v0.2.553：先 trim 首尾空白，避免带空白列表源把同一出口误判成两个不同 IP；
+/// 无首尾空白的正常 URL 返回切片与旧实现逐字节一致。
 fn host_of(url: &str) -> &str {
+    let url = url.trim();
     let rest = url
         .split_once("://")
         .map(|(_, r)| r)
@@ -2337,5 +2340,17 @@ mod tests {
             assert!(e.usable(base));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.553：host_of 首尾空白归一（一账号一出口按出口 IP 去重） ----
+    #[test]
+    fn v553_host_of_trims_surrounding_whitespace() {
+        assert_eq!(host_of("  http://1.2.3.4:8080  "), "1.2.3.4");
+        assert_eq!(host_of("\thttp://1.2.3.4:80/x\n"), "1.2.3.4");
+        assert_eq!(host_of(" 1.2.3.4:8080 "), "1.2.3.4");
+        assert_eq!(host_of("   "), "");
+        // 正常无空白输入与旧实现逐字节一致。
+        assert_eq!(host_of("http://1.2.3.4:8080"), "1.2.3.4");
+        assert_eq!(host_of("plain-host"), "plain-host");
     }
 }

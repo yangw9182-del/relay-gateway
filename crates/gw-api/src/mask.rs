@@ -214,6 +214,25 @@ fn is_example_email(email: &str) -> bool {
         || lower.ends_with("@localhost")
 }
 
+/// v0.2.553：`re_bearer` 的 `\s+` 包含制表/换行等空白，快筛守卫也必须认任意空白；
+/// 旧写法只匹配 `"earer "`（单个空格），会让 `Bearer\t<token>` 直接绕过脱敏。
+fn has_bearer_ws(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 6 {
+        return false;
+    }
+    for i in 0..=b.len() - 5 {
+        if b[i..i + 5].eq_ignore_ascii_case(b"earer") {
+            if let Some(ch) = s.get(i + 5..).and_then(|r| r.chars().next()) {
+                if ch.is_whitespace() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl MaskMap {
     pub fn mask_str(&mut self, input: &str) -> String {
         // 最短的可命中项是 6 字节的邮箱（如 `a@b.co`），不能用 8 字节门槛把短串整体跳过。
@@ -228,11 +247,8 @@ impl MaskMap {
                 })
                 .into_owned();
         }
-        // 正则本身是 (?i)，这里也按大小写无关的方式快速筛选（任何写法都含 "earer "）。
-        if s.as_bytes()
-            .windows(6)
-            .any(|w| w.eq_ignore_ascii_case(b"earer "))
-        {
+        // 正则本身是 (?i)，这里也按大小写无关的方式快速筛选（任意空白均放行给正则）。
+        if has_bearer_ws(&s) {
             s = re_bearer()
                 .replace_all(&s, |caps: &regex::Captures| {
                     let tok = &caps[1];
@@ -524,6 +540,25 @@ mod tests {
         assert!(masked.contains("{{TOKEN_"), "{masked}");
         // 替换回调统一写成规范大小写 `Bearer `，解敏后也保持该前缀。
         assert_eq!(m.unmask_str(&masked), format!("Bearer {tok}"));
+    }
+
+    #[test]
+    fn v553_bearer_guard_matches_any_whitespace_after_scheme() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let mut m = MaskMap::default();
+        let masked_tab = m.mask_str(&format!("Bearer\t{tok}"));
+        assert!(masked_tab.contains("Bearer {{TOKEN_"), "{masked_tab}");
+        assert!(!masked_tab.contains(tok), "{masked_tab}");
+        assert_eq!(m.unmask_str(&masked_tab), format!("Bearer {tok}"));
+
+        let mut m2 = MaskMap::default();
+        let masked_nl = m2.mask_str(&format!("authorization: bearer\n{tok}"));
+        assert!(masked_nl.contains("Bearer {{TOKEN_"), "{masked_nl}");
+        assert!(!masked_nl.contains(tok), "{masked_nl}");
+
+        // 正常单空格写法掩码结果与制表符写法逐字节一致（前缀统一规范为 "Bearer "）。
+        let mut m3 = MaskMap::default();
+        assert_eq!(m3.mask_str(&format!("Bearer {tok}")), masked_tab);
     }
 
     #[test]
