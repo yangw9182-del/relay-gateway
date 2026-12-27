@@ -53,6 +53,56 @@ fn hedge_eligible(max_bytes: usize, body_len: usize) -> bool {
     max_bytes > 0 && body_len <= max_bytes
 }
 
+/// v0.2.546：算出本次请求最终生效的调度范围（与 relay_any 内原表达式同口径）：
+/// 入口/规则锁定分组 → Groups；规则锁定反代通道 → Reverse；否则沿用规则/全局 scope。
+fn effective_schedule_scope(
+    scope: crate::routing_policy::ScheduleScope,
+    pinned_group: bool,
+    pinned_provider: bool,
+) -> crate::routing_policy::ScheduleScope {
+    use crate::routing_policy::ScheduleScope;
+    if pinned_group {
+        ScheduleScope::Groups
+    } else if pinned_provider {
+        ScheduleScope::Reverse
+    } else {
+        scope
+    }
+}
+
+/// v0.2.546：模型是否带显式订阅 provider 前缀（与
+/// `subscriptions::resolve_provider_for_model` 的前缀表保持同序同集合）。
+fn has_explicit_sub_provider_prefix(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    [
+        "wb-intl/",
+        "wb/",
+        "trae/",
+        "codex/",
+        "copilot/",
+        "antigravity/",
+        "gemini/",
+        "claude/",
+        "qoder/",
+        "codearts/",
+        "doubao/",
+    ]
+    .iter()
+    .any(|pfx| lower.starts_with(pfx))
+}
+
+/// v0.2.546：订阅反代池的「直通」（请求一进来就绕过分组调度直接打订阅池）是否放行。
+///
+/// `scope= Groups` 时无前缀模型必须走分组调度，只有显式前缀（`qoder/...`、
+/// `trae/...` 等）才允许直通订阅池；其余 scope（Auto / Reverse / Both）保持旧行为。
+fn subscription_direct_allowed(
+    scope: crate::routing_policy::ScheduleScope,
+    with_prefix: bool,
+) -> bool {
+    use crate::routing_policy::ScheduleScope;
+    !(matches!(scope, ScheduleScope::Groups) && !with_prefix)
+}
+
 /// 请求级账本扩展字段（P4）：落进 `usage_ledger.extra` 的 JSON。
 #[allow(clippy::too_many_arguments)]
 fn ledger_extra(
@@ -1642,6 +1692,19 @@ pub async fn relay_any(
         tracing::info!("已把占位符说明放进指令区（§4.292）");
     }
 
+    // v0.2.546：读一次策略：全局 scope 用于订阅池直通闸门，按模型生效调度供后续
+    // 分组/反代调度复用（原 L1692 的 get/effective_schedule 提前到这里）。
+    let policy = ctx.routing_policy.get();
+    let direct_scope = policy.scope;
+    let prefixed = has_explicit_sub_provider_prefix(&model);
+    let allow_sub_direct = subscription_direct_allowed(direct_scope, prefixed);
+    let sched = policy.effective_schedule(&model);
+    let eff_scope = effective_schedule_scope(
+        sched.scope,
+        gid.is_some() || sched.pin_group.is_some(),
+        sched.pin_provider.is_some(),
+    );
+
     // §4.442：第三方 provider 插件（zcode / copilot / minimax-design …）直通。
     // 未登录任何 provider 插件时 has_login() 为 false，仅一次原子读即跳过。
     if gid.is_none() && ctx.provider_host.has_login() {
@@ -1667,7 +1730,12 @@ pub async fn relay_any(
 
     // 订阅反向代理池直通（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude）：
     // 关闭时 any_enabled() 为 false，仅一次 AtomicBool 读即跳过，零锁零分配。
-    if gid.is_none() && ctx.subs.resolve_provider_for_model(&model).is_some() {
+    // v0.2.546：scope=groups（含 gid / pin_group）时无前缀模型不再被订阅池截走，
+    // 交给下方分组调度；显式 provider 前缀（qoder/... 等）仍直通订阅池。
+    if gid.is_none()
+        && allow_sub_direct
+        && ctx.subs.resolve_provider_for_model(&model).is_some()
+    {
         if let Some(sub_resp) =
             crate::sub_relay::try_dispatch_subscription(ctx, &gate, headers, obj, &model, stream, wire, mask_map)
                 .await
@@ -1689,15 +1757,6 @@ pub async fn relay_any(
     //   - manual pin：`group:<gid>` 走分组并锁定、`provider:<id>` 走反代并锁定，lock=true 时不回退；
     //   - 反代侧：按 reverse_order / reverse_disabled 过滤 provider_host 与 subs；
     //   - 分组侧：group_order / group_disabled / nodes 展开成 node_order，覆盖旧 chain_for_model。
-    let sched = ctx.routing_policy.get().effective_schedule(&model);
-    let eff_scope: crate::routing_policy::ScheduleScope =
-        if gid.is_some() || sched.pin_group.is_some() {
-            crate::routing_policy::ScheduleScope::Groups
-        } else if sched.pin_provider.is_some() {
-            crate::routing_policy::ScheduleScope::Reverse
-        } else {
-            sched.scope
-        };
     let obj_ref: &Map<String, Value> = &*obj;
     let mm_rev = mask_map.clone();
     let mm_grp = mask_map.clone();
@@ -3331,7 +3390,9 @@ pub async fn gemini_for_group(
 
 fn gemini_count_tokens(val: &Value) -> u64 {
     let chars = val.to_string().chars().count();
-    ((chars / 4).max(1)) as u64
+    // v0.2.546：`usize as u64` 在 32 位目标只零扩展，不会溢出；这里显式饱和转 u64，
+    // 与 bridge::chat_response_json 同口径。
+    u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1)
 }
 
 /// 透传型端点共用转发：`/v1/embeddings` 与 `/v1/rerank`。
@@ -3403,16 +3464,34 @@ pub async fn relay_multipart_passthrough(
 /// multipart 树：图片字段可能几 MB，解析成 `Vec<Part>` 会多一份拷贝。
 fn multipart_field(raw: &[u8], field: &str) -> Option<String> {
     let needle = format!("name=\"{field}\"");
+    let nb = needle.as_bytes();
     let hay = raw;
-    let pos = find_sub(hay, needle.as_bytes())?;
-    let after = &hay[pos + needle.len()..];
-    // 头部以 \r\n\r\n 结束（兼容裸 \n\n）
-    let sep = find_sub(after, b"\r\n\r\n").map(|p| (p, 4)).or_else(|| find_sub(after, b"\n\n").map(|p| (p, 2)))?;
-    let body = &after[sep.0 + sep.1..];
-    let end = find_sub(body, b"\r\n--")
-        .or_else(|| find_sub(body, b"\n--"))
-        .unwrap_or(body.len());
-    Some(String::from_utf8_lossy(&body[..end]).to_string())
+    let mut from = 0usize;
+    loop {
+        let pos = find_sub(&hay[from..], nb)? + from;
+        // v0.2.546：`name="model"` 会作为子串命中 `filename="model"`；只接受位于
+        // 字段边界（开头 / 空白 / 分号 / 换行之后）的 name=。
+        let boundary = pos == 0
+            || matches!(hay[pos - 1], b' ' | b'\t' | b';' | b'\r' | b'\n');
+        if !boundary {
+            from = pos + nb.len();
+            continue;
+        }
+        let after = &hay[pos + nb.len()..];
+        // 头部以 \r\n\r\n 结束（兼容裸 \n\n）
+        let sep = find_sub(after, b"\r\n\r\n")
+            .map(|p| (p, 4))
+            .or_else(|| find_sub(after, b"\n\n").map(|p| (p, 2)));
+        let Some((sp, sl)) = sep else {
+            from = pos + nb.len();
+            continue;
+        };
+        let body = &after[sp + sl..];
+        let end = find_sub(body, b"\r\n--")
+            .or_else(|| find_sub(body, b"\n--"))
+            .unwrap_or(body.len());
+        return Some(String::from_utf8_lossy(&body[..end]).to_string());
+    }
 }
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -3630,10 +3709,13 @@ pub type SharedApp = Arc<App>;
 mod tests {
     use super::{
         anthropic_output_effort, anthropic_output_format, attempt_count_u8, attempt_u8,
-        chat_to_responses_json, encode_nonstream_response, hedge_eligible, max_attempts,
-        names_thread, note_placeholders, normalize_translated_payload, normalize_wire_payload,
-        responses_to_chat, thread_unsupported_body, unfence_reply_when_asked,
+        chat_to_responses_json, effective_schedule_scope, encode_nonstream_response,
+        gemini_count_tokens, has_explicit_sub_provider_prefix, hedge_eligible, max_attempts,
+        multipart_field, names_thread, note_placeholders, normalize_translated_payload,
+        normalize_wire_payload, responses_to_chat, subscription_direct_allowed,
+        thread_unsupported_body, unfence_reply_when_asked,
     };
+    use crate::routing_policy::ScheduleScope;
     use gw_protocol::Wire;
     use serde_json::json;
 
@@ -4552,5 +4634,104 @@ mod tests {
         assert_eq!(attempt_count_u8(255), 255);
         assert_eq!(attempt_count_u8(256), 255);
         assert_eq!(attempt_count_u8(usize::MAX), 255);
+    }
+
+    #[test]
+    fn v546_subscription_direct_allowed_respects_groups_scope_and_prefix() {
+        // 手算：仅 scope=Groups 且无显式前缀时为 false（除该组合外均 true）。
+        assert!(!subscription_direct_allowed(ScheduleScope::Groups, false));
+        assert!(subscription_direct_allowed(ScheduleScope::Groups, true));
+        assert!(subscription_direct_allowed(ScheduleScope::Auto, false));
+        assert!(subscription_direct_allowed(ScheduleScope::Auto, true));
+        assert!(subscription_direct_allowed(ScheduleScope::Reverse, false));
+        assert!(subscription_direct_allowed(ScheduleScope::Reverse, true));
+        assert!(subscription_direct_allowed(ScheduleScope::Both, false));
+        assert!(subscription_direct_allowed(ScheduleScope::Both, true));
+    }
+
+    #[test]
+    fn v546_explicit_sub_provider_prefix_is_ascii_case_insensitive() {
+        // 手算：11 个订阅 provider 前缀（小写/大写/首尾空白）命中；无前缀裸模型不命中。
+        assert!(has_explicit_sub_provider_prefix("wb-intl/glm-5"));
+        assert!(has_explicit_sub_provider_prefix("wb/glm-5"));
+        assert!(has_explicit_sub_provider_prefix("trae/glm-5.3"));
+        assert!(has_explicit_sub_provider_prefix("codex/gpt-5"));
+        assert!(has_explicit_sub_provider_prefix("copilot/gpt-5"));
+        assert!(has_explicit_sub_provider_prefix("antigravity/gemini-2.5"));
+        assert!(has_explicit_sub_provider_prefix("gemini/gemini-2.5"));
+        assert!(has_explicit_sub_provider_prefix("claude/sonnet-4"));
+        assert!(has_explicit_sub_provider_prefix("qoder/deepseek-flash"));
+        assert!(has_explicit_sub_provider_prefix("codearts/m"));
+        assert!(has_explicit_sub_provider_prefix("doubao/m"));
+        assert!(has_explicit_sub_provider_prefix("  TRAE/ glm-5.3 "));
+        assert!(has_explicit_sub_provider_prefix("QODER/DeepSeek-Flash"));
+        // 无前缀 / 非订阅前缀 / 空串不命中；光写 "trae" 没有斜杠不命中
+        // （"trae/" 空余部与 subscriptions.rs 的 strip_prefix 同口径，仍算前缀）。
+        assert!(!has_explicit_sub_provider_prefix("deepseek-flash"));
+        assert!(!has_explicit_sub_provider_prefix("glm-5.3"));
+        assert!(!has_explicit_sub_provider_prefix("openai/gpt-5"));
+        assert!(!has_explicit_sub_provider_prefix("trae"));
+        assert!(!has_explicit_sub_provider_prefix(""));
+        assert!(!has_explicit_sub_provider_prefix("   "));
+        assert!(has_explicit_sub_provider_prefix("trae/"));
+    }
+
+    #[test]
+    fn v546_effective_schedule_scope_pins_override_global_scope() {
+        // 手算：pin_group 优先于 pin_provider 与全局 scope → Groups；
+        // pin_provider（无 pin_group）→ Reverse；无 pin 时原样返回全局 scope。
+        assert_eq!(
+            effective_schedule_scope(ScheduleScope::Auto, true, false),
+            ScheduleScope::Groups
+        );
+        assert_eq!(
+            effective_schedule_scope(ScheduleScope::Auto, true, true),
+            ScheduleScope::Groups
+        );
+        assert_eq!(
+            effective_schedule_scope(ScheduleScope::Groups, false, true),
+            ScheduleScope::Reverse
+        );
+        assert_eq!(
+            effective_schedule_scope(ScheduleScope::Both, false, false),
+            ScheduleScope::Both
+        );
+        assert_eq!(
+            effective_schedule_scope(ScheduleScope::Reverse, false, false),
+            ScheduleScope::Reverse
+        );
+        assert_eq!(
+            effective_schedule_scope(ScheduleScope::Groups, false, false),
+            ScheduleScope::Groups
+        );
+    }
+
+    #[test]
+    fn v546_multipart_field_ignores_filename_substring_and_returns_model() {
+        // 手算：图片字段的 filename="model" 含子串 name="model"，旧实现会误把它当
+        // model 字段（返回 "a.png"）；新实现只认字段边界处的 name=，返回真正的
+        // model 字段值 "glm-5.3"。
+        let raw = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"model\"\r\nContent-Type: image/png\r\n\r\na.png\r\n--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nglm-5.3\r\n--b--\r\n";
+        assert_eq!(multipart_field(raw, "model").as_deref(), Some("glm-5.3"));
+        // 无 model 字段时返回 None，不再拿 filename 冒名顶替。
+        let only_file = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"model\"\r\n\r\nx\r\n--b--\r\n";
+        assert_eq!(multipart_field(only_file, "model"), None);
+        // 裸 \n\n 头部分隔仍兼容。
+        let lf = b"--b\nContent-Disposition: form-data; name=\"model\"\n\nglm-5.3\n--b--\n";
+        assert_eq!(multipart_field(lf, "model").as_deref(), Some("glm-5.3"));
+        // 字段在开头（pos=0）也允许。
+        let start = b"name=\"model\"\r\n\r\nabc\r\n--b";
+        assert_eq!(multipart_field(start, "model").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn v546_gemini_count_tokens_empty_and_small_inputs_hand_computed() {
+        // 手算：val.to_string() 为 "{}"（2 字符）→ 2/4=0 → max(1)=1；
+        // "abc" 序列化 5 字符 → 5/4=1 → 1；空字符串序列化 "\"\"" 为 2 字符 → 1。
+        assert_eq!(gemini_count_tokens(&json!({})), 1);
+        assert_eq!(gemini_count_tokens(&json!("abc")), 1);
+        assert_eq!(gemini_count_tokens(&json!("")), 1);
+        // "abcdefgh" 序列化为带引号 10 字符 → 10/4=2。
+        assert_eq!(gemini_count_tokens(&json!("abcdefgh")), 2);
     }
 }

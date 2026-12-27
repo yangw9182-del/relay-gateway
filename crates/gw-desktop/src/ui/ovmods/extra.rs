@@ -16,6 +16,7 @@
 //! v0.2.543：细节打磨 —— 复核本文件各积木的计数胶囊 / 空值占位与未加载态色调，未发现新的误亮强调色或空白芯片缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
 //! v0.2.544：细节打磨 —— 热门调度模型（model 与 req_model 均为空时）与免费模型明细（model 与 key 均为空时）的图例名兜底「（未知模型）」，与模型热度 / 成本估算明细同口径，不再渲染空白图例；其余积木复核加载态判据、计数胶囊、窄卡截断与悬停提示未见新缺口（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.545：细节打磨 —— 签到概览脚注「正在后台分批执行签到… / 降级 N 站」徽章改走既有 ch::badge_max，按卡片右缘可用宽度收敛（常规宽度几何与文案逐像素不变；极窄卡不再越过卡片右缘，截断时悬停仍给完整说明，极端放不下时整枚让位）；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
+//! v0.2.546：细节打磨 —— 折线视图玻璃图例条右侧读数在超出剩余宽度时按实测宽 fit_text 截断（否则整段隐藏），不再压住左侧首标签；常规宽度完整绘制、几何与文案不变（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -419,8 +420,21 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 };
                 let mid_w = if mid_txt.is_empty() { 0.0 } else { pt::tw(p, &mid_txt, &pt::ui_font(9.6)) };
                 let first_w = pt::tw(p, &first, &f_l1);
+                // v0.2.546：窄卡防碰撞 —— 右侧读数超出图例条剩余宽度时按实测宽截断（余量不足则整段隐藏），
+                // 不再向左压住首标签；常规宽度完整绘制，文案 / 字体 / 右侧锚点不变，截断后中段读数避让按新宽度计算。
+                let val_f = pt::mono_font(9.8);
+                let val_room: f32 = (lr.width() - 30.0 - first_w - 10.0).max(0.0);
+                let (val_txt, vw) = if val_txt.is_empty() || vw <= val_room {
+                    (val_txt, vw)
+                } else if val_room > 12.0 {
+                    let t = fit_text(p, &val_txt, val_room, &val_f);
+                    let w: f32 = pt::tw(p, &t, &val_f);
+                    (t, w)
+                } else {
+                    (String::new(), 0.0)
+                };
                 if !val_txt.is_empty() {
-                    p.text(Pos2::new(lr.max.x - 10.0, cy), Align2::RIGHT_CENTER, &val_txt, pt::mono_font(9.8), pt::mix(col.ink, lc, 0.32));
+                    p.text(Pos2::new(lr.max.x - 10.0, cy), Align2::RIGHT_CENTER, &val_txt, val_f, pt::mix(col.ink, lc, 0.32));
                 }
                 let mid_right = lr.max.x - 10.0 - vw - 10.0;
                 let mid_left = lr.min.x + 20.0 + first_w + 10.0;

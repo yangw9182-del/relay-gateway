@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.546：图表第五十轮细节精修（复核 v0.2.545 三处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.545：traffic 明细表头 ok_hdr_bud / fail_hdr_bud（L1598-1615）锚点距裁剪左界 −2 口径正确、实测宽复检无越界；
+//!   空行态 ec / 脚注 fc 深色 tip_sub_c 提亮（L1741 / L1760）合法且浅色与旧值一致；均无回归；
+//! - hero 号池胶囊文案（L442-450）与让位条件（L523-526）：极窄卡 bp_budget 下限 0–20px < 21px 时 fit_text 保底「单字 + …」约 21px 仍宽于预算且贴边 →
+//!   新增显式 bp_budget: f32 / bp_tw: f32 并按实测宽复检，仍超预算则文案置空、胶囊整枚让位（不再残留空胶囊）；常规宽度像素不变；
+//! - traffic 环形脚注成功读数（L1519-1528）：极窄卡（body 宽 < ~52px）旧式直绘会越出卡片右缘被裁半截 →
+//!   新增显式 seg_ok_bud: f32（右留 4px）并按实测宽 fit_text 截断，仍超预算则省略该读数（信标点保留，x 推进随之减小）；常规宽度像素不变；
+//! - traffic 明细表头「时间」（L1585-1593）：与 v0.2.544 / v0.2.545 的「成功率 / 成功 / 失败」同口径 —— 极窄内容区下裁剪窗右界距起绘 x 可 < 21px，
+//!   整串直绘会被裁剪窗右缘切半截 → 新增显式 time_hdr_bud: f32（右留 2px）并按实测宽 fit_text 截断，仍超预算则省略该表头；常规宽度像素不变。
 //! v0.2.545：图表第四十九轮细节精修（复核 v0.2.544 预算变量；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.544 预算变量 hdr_bud / empty_bud / foot_bud / vleg_bud 与 ovcharts 的 hlab_bud / v_bud / h_bud：均为 `.max(8/12/24)` 或 `.clamp(12,140)` 兜底、
 //!   无除法 / NaN 来源，配合实测宽复检后不会越界；复核确认 hbar 入口宽 ≥ 80 → 色点恒显示、vbar 入口宽 ≥ 60 → 浮层 w ≥ 56（读数预算 ≥ 44），预算口径与注释一致；
@@ -430,10 +439,15 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let st_w = pt::tw(p, st_label, &pt::bold_font(11.0)) + 24.0;
     // v0.2.530：号池胶囊随左块可用宽截断 —— 后端返回超长号池名时旧式整串直绘越出左块右缘（常规宽度下左块恒放得下，
     // 「号池：轮询」等 ≤ ~70px 文案像素不变）。
-    let bp_avail = left_max - (lx + st_w + 6.0);
-    let bp_budget = (bp_avail - 30.0).max(0.0);
-    let bp_show = if pt::tw(p, &balance_pool, &pt::ui_font(11.0)) > bp_budget { fit_text(p, &balance_pool, bp_budget, &pt::ui_font(11.0)) } else { balance_pool.clone() };
-    let bp_w = pt::tw(p, &bp_show, &pt::ui_font(11.0)) + 18.0;
+    let bp_avail: f32 = left_max - (lx + st_w + 6.0);
+    // v0.2.546：号池胶囊文案补实测宽复检 —— 极窄卡（bp_budget 下限 0–20px < 21px）下 fit_text 保底「单字 + …」约 21px 仍宽于预算，
+    // 旧式会把 21px 文案塞进仅 18+文字宽的胶囊、文案右端贴边 / 越过可用宽 → 新增显式预算 bp_budget: f32 并按实测宽复检，仍超预算则省略文案（整枚胶囊让位）；
+    // 常规宽度（「号池：轮询」等 ≤ ~70px 文案完整放得下）像素不变。
+    let bp_budget: f32 = (bp_avail - 30.0).max(0.0);
+    let bp_tw: f32 = pt::tw(p, &balance_pool, &pt::ui_font(11.0));
+    let bp_raw = if bp_tw > bp_budget { fit_text(p, &balance_pool, bp_budget, &pt::ui_font(11.0)) } else { balance_pool.clone() };
+    let bp_show: String = if pt::tw(p, &bp_raw, &pt::ui_font(11.0)) <= bp_budget { bp_raw } else { String::new() };
+    let bp_w: f32 = pt::tw(p, &bp_show, &pt::ui_font(11.0)) + 18.0;
     let st_pill: Option<(String, bool)> = if !selftest.is_null() {
         let ok = jbool(&selftest, "ok");
         let ms = jint(&selftest, "ms");
@@ -507,8 +521,9 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     }
     {
         // v0.2.530：左块极窄放不下「色点 + 号池名」时（bp_avail < 30）整枚胶囊让位，后续自检胶囊顶到该位，不再越出左块右缘。
+        // v0.2.546：与上文 bp_show 实测宽复检联动 —— 文案放不下（bp_show 为空）时整枚胶囊让位，不再残留空胶囊占位；常规宽度 bp_show 非空、条件等价不变。
         let bp_pill_w = bp_w + 9.0;
-        if bp_pill_w <= bp_avail {
+        if bp_pill_w <= bp_avail && !bp_show.is_empty() {
             let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_pill_w, pill_h));
             pt::glow(p, pr, 11, col.accent, if dark { 0.20 } else { 0.14 }, 9);
             pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
@@ -1501,8 +1516,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 p.circle_filled(Pos2::new(x + 2.0, cyf), 2.6, pt::a(okc, 0.24));
                 p.circle_filled(Pos2::new(x + 2.0, cyf), 1.6, okc);
                 x += 7.0;
-                let w1 = pt::tw(p, &seg_ok, &ff);
-                p.text(Pos2::new(x, cyf), Align2::LEFT_CENTER, &seg_ok, ff.clone(), pt::mix(okc, col.ink, if dark_d { 0.18 } else { 0.30 }));
+                // v0.2.546：traffic 环形脚注「成功读数」补实测宽预算 —— 极窄卡（body 宽 < ~52px）下旧式直绘会越出卡片右缘被裁半截 →
+                // 新增显式预算 seg_ok_bud: f32（右留 4px 气口）并按实测宽 fit_text 截断，仍超预算则省略该读数（信标点保留，x 推进随之减小）；常规宽度像素不变。
+                let seg_ok_bud: f32 = (body.max.x - 4.0 - x).max(8.0);
+                let seg_ok_raw = if pt::tw(p, &seg_ok, &ff) > seg_ok_bud { fit_text(p, &seg_ok, seg_ok_bud, &ff) } else { seg_ok.clone() };
+                let seg_ok_show: String = if pt::tw(p, &seg_ok_raw, &ff) <= seg_ok_bud { seg_ok_raw } else { String::new() };
+                if !seg_ok_show.is_empty() {
+                    p.text(Pos2::new(x, cyf), Align2::LEFT_CENTER, &seg_ok_show, ff.clone(), pt::mix(okc, col.ink, if dark_d { 0.18 } else { 0.30 }));
+                }
+                let w1 = if seg_ok_show.is_empty() { 0.0 } else { pt::tw(p, &seg_ok_show, &ff) };
                 x += w1 + 8.0;
                 // v0.2.509：总请求读数在窄布局下也保留（≥ 170px），文案收紧为「共 N 次」，窄卡脚注信息更完整。
                 let tot_txt = if narrow_d {
@@ -1560,7 +1582,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let head_c = ch::tip_sub_c(col);
             // v0.2.524：表头裁剪框统一用 `.max(min + 1.0)` 守住非退化（极窄内容区 < ~132px 时旧式左界 > 右界的反向矩形会把列名整段裁掉）。
             let tp_head = p.with_clip_rect(time_clip);
-            tp_head.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, "时间", fh.clone(), head_c);
+            // v0.2.546：表头「时间」与 v0.2.544 / v0.2.545 的「成功率 / 成功 / 失败」同口径 —— 极窄内容区（body 宽 < ~154px）下
+            // time_clip 右界距起绘 x（head.min.x + 13）可 < 21px，整串直绘「时间」会被裁剪窗右缘切半截 →
+            // 新增显式预算 time_hdr_bud: f32（右留 2px 气口）并按实测宽 fit_text 截断，仍超预算则省略该表头；常规宽度像素不变。
+            let time_hdr_bud: f32 = (time_clip.max.x - 2.0 - (head.min.x + 13.0)).max(8.0);
+            let time_hdr_raw = if pt::tw(p, "时间", &fh) > time_hdr_bud { fit_text(p, "时间", time_hdr_bud, &fh) } else { "时间".to_string() };
+            let time_hdr_s: String = if pt::tw(p, &time_hdr_raw, &fh) <= time_hdr_bud { time_hdr_raw } else { String::new() };
+            if !time_hdr_s.is_empty() {
+                tp_head.text(Pos2::new(head.min.x + 13.0, head.center().y), Align2::LEFT_CENTER, &time_hdr_s, fh.clone(), head_c);
+            }
             let hok_l = (x_ok_col - dc.ok_w).max(head.min.x + 26.0);
             let hok_r = (x_fail_col - 2.0).max(x_ok_col);
             let hp_ok = p.with_clip_rect(Rect::from_min_max(Pos2::new(hok_l, head.min.y), Pos2::new(hok_r.max(hok_l + 1.0), head.max.y)));

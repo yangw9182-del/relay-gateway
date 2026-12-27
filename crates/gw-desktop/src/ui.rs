@@ -21,6 +21,7 @@
 //! - v0.2.543：细节打磨 —— 监控流水「命中」/ 调用历史「结果」与出口池「样本 / 地区」筛选计数胶囊仅在数据已加载且筛选生效时才亮强调色，未加载时降 muted 不再误亮；接入客户端配置 / 地址信息芯片（kv）值为空时改显示「—」降 muted 并补空值悬停说明，不再渲染空白芯片（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.544：细节打磨 —— 接入客户端网关行「已连接」计数改以客户端列表实算 conn_c 优先（与上方「已连接」KPI 口径一致），实算为 0 时才取后端 connected 字段（缺失按 0），后端字段为 0 但列表确有已连接项时不再误显示「已连接 0」；签到中心「已签 / 待签 / 跳过 / 失败」分布胶囊仅在站点列表已加载且 dist 子块非空时渲染（未加载不再露空；翻页时后端 dist 为 null 不再显示假 0 胶囊）；热门调度模型与免费模型明细（extra.rs）模型名为空时兜底「（未知模型）」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.545：细节打磨 —— 接入客户端网关地址芯片按 72 字符截断显示（网关提示逐字不变）、客户端备注为空时不渲染空刻度行且超长备注按 88 字符截断并保留全文悬停、协议芯片空值改「—」占位且超长按 24 字符截断并保留完整协议悬停；签到概览脚注徽章（extra.rs）改按右缘可用宽度收敛（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.546：细节打磨 —— Provider 登录 / 反代登录失败文案超长按 72 字符截断并给全文悬停（短文案视觉逐字不变）；登录反代授权地址补全文悬停；「当前预设」行超长按 96 字符截断并保留全文悬停；热度折线图顶部读数与首标签窄宽防碰撞（extra.rs，沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1587,7 +1588,9 @@ impl NativeApp {
                                 ui.spacing_mut().item_spacing.x = 7.0;
                                 let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 3.5, tone);
-                                ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(11.8).color(tone));
+                                // v0.2.546：失败原因可能很长，按 72 字符截断显示并保留全文悬停（短文案逐字不变）。
+                                let err_full = format!("登录失败：{}", fl.error);
+                                ui.label(RichText::new(trunc(&err_full, 72)).size(11.8).color(tone)).on_hover_text(&err_full);
                             });
                         });
                 } else if fl.status == "pending" {
@@ -5794,7 +5797,9 @@ impl NativeApp {
                                 ui.spacing_mut().item_spacing.x = 7.0;
                                 let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 3.5, tone);
-                                ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(11.8).color(tone));
+                                // v0.2.546：失败原因可能很长，按 72 字符截断显示并保留全文悬停（短文案逐字不变）。
+                                let err_full = format!("登录失败：{}", fl.error);
+                                ui.label(RichText::new(trunc(&err_full, 72)).size(11.8).color(tone)).on_hover_text(&err_full);
                             });
                         });
                     chip_lit(ui.painter(), efr.response.rect, 8, col.dark);
@@ -5842,7 +5847,8 @@ impl NativeApp {
                     if !fl.auth_url.is_empty() {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("授权地址：{}", trunc(&fl.auth_url, 96))).size(11.4).color(col.muted));
+                            // v0.2.546：截断后的授权地址补全文悬停（与 Provider 登录卡授权地址同口径）。
+                            ui.label(RichText::new(format!("授权地址：{}", trunc(&fl.auth_url, 96))).size(11.4).color(col.muted)).on_hover_text(&fl.auth_url);
                             if btn_small(ui, col, "重新打开浏览器").on_hover_text("重新在系统浏览器中打开 OAuth 授权地址").clicked() {
                                 reopen = true;
                             }
@@ -10765,7 +10771,9 @@ impl NativeApp {
                         }
                     });
                     if let Some(p) = preset_hit {
-                        ui.label(RichText::new(format!("当前预设：{} · 来源 {} · {}", jstr(p, "name"), jstr(p, "source"), jstr(p, "desc"))).size(11.2).color(col.muted));
+                        // v0.2.546：当前预设说明可能很长，按 96 字符截断并保留全文悬停（短文案逐字不变）。
+                        let preset_full = format!("当前预设：{} · 来源 {} · {}", jstr(p, "name"), jstr(p, "source"), jstr(p, "desc"));
+                        ui.label(RichText::new(trunc(&preset_full, 96)).size(11.2).color(col.muted)).on_hover_text(&preset_full);
                     }
                 });
                 // —— 调度范围 ——
