@@ -48,6 +48,19 @@ fn attempt_count_u8(count: usize) -> u8 {
     count.clamp(1, u8::MAX as usize) as u8
 }
 
+/// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
+///
+/// `picker::pick` 返回 `Err(PickError)` 时请求往往还没打到上游（或全池都在冷却/节流），
+/// 若沿用 `last_kind` 初始值 `Upstream`，循环退出后会落进 `_ => 502 BAD_GATEWAY`，
+/// 把“稍后重试”的限速语义误报成网关故障。`retry_later=true` 按 Rate 收口（429）。
+fn pick_error_kind(err: &gw_runtime::picker::PickError) -> ErrKind {
+    if err.retry_later {
+        ErrKind::Rate
+    } else {
+        ErrKind::Upstream
+    }
+}
+
 /// 首字竞速对冲资格（P3）：`max_bytes == 0` 视为关闭；请求体超过上限直接放弃对冲（大包不打双份）。
 fn hedge_eligible(max_bytes: usize, body_len: usize) -> bool {
     max_bytes > 0 && body_len <= max_bytes
@@ -2151,8 +2164,12 @@ pub async fn relay_any(
 
             let mut picked = match picker::pick(&snap, &ctx.state, &mut ctxp) {
                 Ok(Some(p)) => p,
-                Ok(None) => break,
+                Ok(None) => {
+                    last_kind = ErrKind::Rate;
+                    break;
+                }
                 Err(e) => {
+                    last_kind = pick_error_kind(&e);
                     attempts.push(e.message.clone());
                     // 账号级节流：号是好的，只是在"喘气"（商汤每账号独立分钟桶）。
                     // 这时正确做法是原地等到点再选，而不是换站——实测原地等 3~4 秒
@@ -3699,10 +3716,11 @@ mod tests {
         chat_to_responses_json, effective_schedule_scope, encode_nonstream_response,
         gemini_count_tokens, has_explicit_sub_provider_prefix, hedge_eligible, max_attempts,
         multipart_field, names_thread, note_placeholders, normalize_translated_payload,
-        normalize_wire_payload, responses_to_chat, subscription_direct_allowed,
+        normalize_wire_payload, pick_error_kind, responses_to_chat, subscription_direct_allowed,
         thread_unsupported_body, unfence_reply_when_asked,
     };
     use crate::routing_policy::ScheduleScope;
+    use gw_core::error::ErrKind;
     use gw_protocol::Wire;
     use serde_json::json;
 
@@ -3725,6 +3743,22 @@ mod tests {
         assert_eq!(max_attempts(1, 1), 4);
         assert_eq!(max_attempts(6, 20), 20);
         assert_eq!(max_attempts(10, 1000), 80);
+    }
+
+    #[test]
+    fn pick_error_retry_later_maps_to_rate_not_upstream() {
+        let cooling = gw_runtime::picker::PickError {
+            message: "全池账号均限速/冷却中，暂无可试账号".into(),
+            retry_later: true,
+            wait_ms: 12_000,
+        };
+        assert_eq!(pick_error_kind(&cooling), ErrKind::Rate);
+        let hard = gw_runtime::picker::PickError {
+            message: "无可用账号".into(),
+            retry_later: false,
+            wait_ms: 0,
+        };
+        assert_eq!(pick_error_kind(&hard), ErrKind::Upstream);
     }
 
     #[test]
