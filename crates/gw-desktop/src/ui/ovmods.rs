@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.532：图表第三十六轮细节精修（复核 v0.2.531；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.531 未回退：seg 滑块 tx 按当前格宽夹回轨道内（约 L184-186）、traffic 折线脚注左文预算下限 min(40, body 宽 − 8)（约 L1628-1630）、
+//!   health 环形视图 Top 标题按链接左缘前 3px 可用宽 fit_text（约 L2103-2114）均在原位；
+//! - hero 紧凑快捷按钮（约 L475-478）：仅当紧凑布局放不下 4 枚 70px 下限按钮（w < 324px）时改为按可用宽收缩（下限 16px），
+//!   极窄卡下第 3 / 4 枚按钮不再越出卡片右缘；w ≥ 324px（含全部常规宽度）沿用旧式 max(70)，像素不变；
+//! - connect API 地址行（约 L2230-2232）：芯片 / 复制徽章准入阈值 110 → 120 —— 110–119px 时 22px 最小芯片右缘仍会压到 20×20 复制徽章（间隙 = 宽 − 116），
+//!   宽 ≥ 120px（含全部常规宽度）间隙 ≥ 4px，芯片位置 / 宽度 / 徽章逐像素不变。
 //! v0.2.531：图表第三十五轮细节精修（复核 v0.2.530；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.530 未回退：hero 号池胶囊 fit_text / 让位（约 L289-296 / L347-365）、KPI 副读数预算截断（约 L733-746）、
 //!   traffic / health 模式轨标签 fit_text（约 L942-945 / L1767-1769）、health 明细键名色 tip_sub_c（约 L1973-1974）、traffic 明细浮层 hh f32 夹紧（约 L1470）均在原位；
@@ -465,7 +472,10 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let mut btn_rects = [Rect::NOTHING; 4];
     if compact {
         let gap4 = 8.0;
-        let bw4 = ((w - 40.0 - gap4 * 3.0) / 4.0).max(70.0);
+        // v0.2.532：紧凑快捷按钮在极窄卡（w < 324px）下 4 枚固定 70px 下限按钮总宽超出右缘 —— 仅在放不下下限 70px 时按可用宽收缩（下限 16px）；
+        // w ≥ 324px 时旧式 max(70) 本就放得下，结果与像素完全一致。
+        let bw4_raw = (w - 40.0 - gap4 * 3.0) / 4.0;
+        let bw4 = if w >= 324.0 { bw4_raw.max(70.0) } else { bw4_raw.max(16.0) };
         let by = bot - 30.0;
         for (i, _) in actions.iter().enumerate() {
             btn_rects[i] = Rect::from_min_size(Pos2::new(lx + i as f32 * (bw4 + gap4), by), Vec2::new(bw4, 30.0));
@@ -2217,7 +2227,9 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             p.text(Pos2::new(r.min.x + 76.0, y), Align2::LEFT_CENTER, show.clone(), vf.clone(), col.ink);
         }
         // v0.2.518：极窄卡片（宽 < 110px）下芯片起点 72px 已无剩余空间，跳过地址芯片与复制徽章（仅保留行标签），不再越出右缘。
-        if *tag == "api" && r.width() >= 110.0 {
+        // v0.2.532：阈值 110 → 120 —— 110–119px 时 22px 最小芯片右缘（72 + 22 = 94）仍会压到 20×20 复制徽章（min.x = 宽 − 22，间隙 = 宽 − 116）；
+        // 宽 ≥ 120px（含全部常规宽度）间隙 ≥ 4px，芯片位置 / 宽度与旧式逐像素一致。
+        if *tag == "api" && r.width() >= 120.0 {
             // API 地址：等宽芯片（淡染底 + 细描边 + 微投影 + 顶部高光）；复制图标改为 20×20 圆角徽章，悬停强调色高亮。
             let vw_fit = pt::tw(p, &show, &vf);
             let chip = Rect::from_min_size(Pos2::new(r.min.x + 72.0, y - 9.5), Vec2::new(vw_fit + 14.0, 19.0));

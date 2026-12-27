@@ -2,6 +2,7 @@
 //! v0.2.524：悬停/按压缓动沿用响应 Id 子盐，egui Id 构造保持 15 处（不新增），不新增常驻重绘。
 //! v0.2.530：窄卡链接悬停提示改挂整卡（避免提示漂到卡片外）、calls 成功行耗时芯片宽度与模型名避让统一、模型热度未启用账本文案不再称「当前排序」。
 //! v0.2.531：细节打磨 —— 失败诊断空态区分「暂无调用记录」与「最近调用全部成功」，不再把尚无调用记录误称为全部成功（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.532：细节打磨 —— 模型热度与成本估算区分「用量账本加载中」与「账本未启用」，避免首屏把未加载误称账本未启用（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1302,8 +1303,12 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     });
     // v0.2.530：账本未启用却存在缓存记录时，副标题不再称「按请求数排序」，与下方空态 / 启用提示口径一致（缺失模型名时同样标注为历史记录）。
     let ledger_on = enabled || enabled_flag;
+    // v0.2.532：区分「账本尚未加载（ledger 为 null）」与「账本已加载但未启用」，避免首屏把未加载误称账本未启用。
+    let ledger_loaded = !ledger.is_null();
     let named_models = by.iter().filter(|m| !jstr(m, "model").is_empty()).count();
-    let sub = if by.is_empty() {
+    let sub = if !ledger_loaded {
+        "正在读取用量账本…".to_string()
+    } else if by.is_empty() {
         if ledger_on { "暂无用量记录".to_string() } else { "启用用量账本后可看按模型统计".to_string() }
     } else if ledger_on {
         format!("{} 个模型 · 按请求数排序", fmt_int(by.len() as i64))
@@ -1321,7 +1326,12 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         return;
     }
     if rows_v.is_empty() {
-        empty_rich(p, body, col, Icon::BarChart, "暂无账本数据", if ledger_on { "账本中还没有模型调用记录" } else { "启用用量账本后可看按模型统计" });
+        // v0.2.532：账本尚未返回时给加载态文案，不再提示「启用用量账本」（ledger 为 null 时 enabled 恒为 false）。
+        if !ledger_loaded {
+            empty_rich(p, body, col, Icon::BarChart, "正在读取用量账本…", "账本数据返回后按模型调用量排序展示");
+        } else {
+            empty_rich(p, body, col, Icon::BarChart, "暂无账本数据", if ledger_on { "账本中还没有模型调用记录" } else { "启用用量账本后可看按模型统计" });
+        }
         return;
     }
     let lim = if mode == "detail" { 8 } else { 6 };
@@ -1505,6 +1515,8 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
 #[allow(clippy::too_many_arguments)]
 fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
     let ledger = &d.ledger;
+    // v0.2.532：区分「账本尚未加载」与「账本已加载但未启用」。
+    let ledger_loaded = !ledger.is_null();
     let enabled = jbool(ledger, "enabled");
     let ov = ledger.get("overview").cloned().unwrap_or(Value::Null);
     let cost_cny = jf(&ov, "cost_cny");
@@ -1520,7 +1532,10 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             .then_with(|| jstr(a, "model").cmp(&jstr(b, "model")))
     });
     // v0.2.501：副标题追加「均次花费」，直观看出成本结构；请求数为 0 时省略。
-    let sub = if requests > 0.0 {
+    // v0.2.532：账本尚未返回时副标题不再显示「¥0.00 ≈ $0.00 · 0 次 · 汇率 0.00」的假读数，改标读取中。
+    let sub = if !ledger_loaded {
+        "正在读取用量账本…".to_string()
+    } else if requests > 0.0 {
         format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 均 ¥{:.3}/次 · 汇率 {rate:.2}", fmt_int(requests as i64), cost_cny / requests.max(1.0))
     } else {
         format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 汇率 {rate:.2}", fmt_int(requests as i64))
@@ -1531,7 +1546,10 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         return;
     }
     if models.is_empty() {
-        if enabled {
+        // v0.2.532：账本尚未返回时给加载态文案，不再误称「账本未启用，仅为估算」。
+        if !ledger_loaded {
+            empty_rich(p, body, col, Icon::BarChart, "正在读取用量账本…", "账本数据返回后按模型统计花费");
+        } else if enabled {
             empty_rich(p, body, col, Icon::BarChart, "暂无花费记录", "账本中还没有产生费用的模型调用");
         } else {
             empty_rich(p, body, col, Icon::BarChart, "账本未启用，仅为估算", "在生态账本中启用用量账本后可按模型统计花费");

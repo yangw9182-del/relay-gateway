@@ -411,7 +411,13 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         }
         if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
             for (fallback_i, tc) in tcs.iter().enumerate() {
-                let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(fallback_i as u64) as usize;
+                // v0.2.533：`index` 缺失或类型不对时回落到本条数组下标；`index` 超过 usize
+                // 可表示范围时同样回落，避免 32 位目标截断成重复的 tool_call 槽位。
+                let idx = tc
+                    .get("index")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(fallback_i);
                 let entry = tool_calls.entry(idx).or_insert_with(|| {
                     json!({
                         "id": "",
@@ -799,5 +805,48 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["m", "n"]);
+    }
+
+    // v0.2.533：WorkBuddy 轴的两项纯逻辑边界 — SSE tool_call index 溢出/类型异常时回落数组下标，
+    // 以及异常模型名（非字符串/缺失）下 prepare_wb_chat_body_ext 保留原样并仍强制 stream=true。
+    #[test]
+    fn workbuddy_sse_tool_index_and_model_edges() {
+        let huge = u64::MAX;
+        let sse = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{huge},\"function\":{{\"name\":\"huge\"}}}},{{\"index\":\"bad\",\"function\":{{\"name\":\"bad\"}}}},{{\"function\":{{\"name\":\"missing\"}}}}]}}}}]}}\n"
+        );
+        let comp = aggregate_openai_sse(&sse, "hint");
+        let names: Vec<&str> = comp["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        // 合法 u64 的 index 保留（超大值在 64 位按原 key 排末位）；字符串/缺失 index 依次回落 1/2。
+        // BTreeMap 按 index 升序输出，键互不冲突时三个 tool_call 不会互相覆盖。
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert_eq!(names.iter().filter(|n| **n == "huge").count(), 1, "{names:?}");
+        assert_eq!(names.iter().filter(|n| **n == "bad").count(), 1, "{names:?}");
+        assert_eq!(names.iter().filter(|n| **n == "missing").count(), 1, "{names:?}");
+        let bad_types = aggregate_openai_sse(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"function\":{\"name\":\"neg\"}},{\"index\":1.5,\"function\":{\"name\":\"frac\"}}]}}]}\n",
+            "hint",
+        );
+        let names2: Vec<&str> = bad_types["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names2, vec!["neg", "frac"]);
+
+        let bad_model = json!({"model": 9, "stream": false, "messages": [{"role": "user", "content": "hi"}]});
+        let out = prepare_wb_chat_body(&bad_model);
+        assert_eq!(out["model"], 9);
+        assert_eq!(out["stream"], true);
+        let miss_model = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let out2 = prepare_wb_chat_body(&miss_model);
+        assert!(out2.get("model").is_none());
+        assert_eq!(out2["stream"], true);
     }
 }

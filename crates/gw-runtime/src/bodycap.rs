@@ -197,6 +197,14 @@ impl BodyCaps {
     pub fn learn(&self, id: &str, n: usize) -> usize {
         let mut g = self.inner.lock();
         let old = *g.get(id).unwrap_or(&0);
+        // v0.2.533：`n == 0` 是「还不知道」，绝不能覆盖已学到的正上限；
+        // `id` 为空同样不是可用的上游标识，直接按未学到处理（返回 0）。
+        if id.is_empty() {
+            return old;
+        }
+        if n == 0 {
+            return old;
+        }
         if old > 0 && old <= n {
             return old;
         }
@@ -1318,5 +1326,22 @@ mod tests {
         assert!(!ok);
         assert_eq!(n, 0);
         assert_eq!(out, small);
+    }
+
+    // v0.2.533：BodyCaps::learn 的空 id / 0 上限防御（纯内存，无网络无文件）。
+    #[test]
+    fn body_caps_learn_ignores_empty_id_and_zero_limit() {
+        let caps = BodyCaps::default();
+        assert_eq!(caps.learn("g1", 32 << 20), 32 << 20);
+        // 0 表示「还不知道」，不能把已学到的正上限抹掉
+        assert_eq!(caps.learn("g1", 0), 32 << 20);
+        assert_eq!(caps.of("g1"), 32 << 20);
+        // 更小的正上限仍然生效
+        assert_eq!(caps.learn("g1", 8 << 20), 8 << 20);
+        assert_eq!(caps.of("g1"), 8 << 20);
+        // 空 id 不接受任何写入
+        assert_eq!(caps.learn("", 0), 0);
+        assert_eq!(caps.learn("", 16 << 20), 0);
+        assert_eq!(caps.of(""), 0);
     }
 }

@@ -255,8 +255,12 @@ pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Resul
 }
 
 pub fn chat_response_json(model: &str, text: &str) -> Value {
-    let prompt_tok = 16;
-    let comp_tok = ((text.chars().count() / 3).max(1)) as u64;
+    let prompt_tok: u64 = 16;
+    // v0.2.533：`chars().count()` 是 usize，32 位目标上超大文本直接 `as u64` 只做零扩展，
+    // 这里显式饱和转 u64；`total_tokens` 用 `saturating_add` 防止极端长度下溢出。
+    let comp_tok: u64 = u64::try_from(text.chars().count().max(1) / 3)
+        .unwrap_or(u64::MAX)
+        .max(1);
     json!({
         "id": format!("chatcmpl_codearts_{}", std::process::id()),
         "object": "chat.completion",
@@ -269,7 +273,92 @@ pub fn chat_response_json(model: &str, text: &str) -> Value {
         "usage": {
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
-            "total_tokens": prompt_tok + comp_tok
+            "total_tokens": prompt_tok.saturating_add(comp_tok)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- §4.533：bridge.rs 纯逻辑直测 resolve_codearts_model / messages_to_prompt / chat_response_json 的边界（无文件/网络依赖） ----
+    #[test]
+    fn codearts_model_prompt_and_usage_edges() {
+        assert_eq!(resolve_codearts_model(""), None);
+        assert_eq!(resolve_codearts_model("   "), None);
+        assert_eq!(resolve_codearts_model("unknown/model"), None);
+        assert_eq!(
+            resolve_codearts_model("glm-5.2"),
+            Some("huaweicloud-maas/GLM-5.2")
+        );
+        assert_eq!(
+            resolve_codearts_model("huaweicloud-maas/GLM_5.2"),
+            Some("huaweicloud-maas/GLM-5.2")
+        );
+        assert_eq!(
+            resolve_codearts_model("huaweicloud-maas/GLM-5.2-SFT_HARMONY"),
+            Some("huaweicloud-maas/glm-5.2-sft-harmony")
+        );
+        assert_eq!(
+            resolve_codearts_model("openpangu_2.0_flash"),
+            Some("huaweicloud-maas/openpangu-2.0-flash")
+        );
+        assert_eq!(
+            resolve_codearts_model("prefix/OpenPangu-2.0-Pro"),
+            Some("huaweicloud-maas/openpangu-2.0-pro")
+        );
+        assert_eq!(resolve_codearts_model("/"), None);
+
+        assert_eq!(
+            messages_to_prompt(&[]),
+            "请直接回答用户的问题, 不用自我介绍, 不用询问用户想做什么, 直接给出完整答案。\n你好"
+        );
+        assert_eq!(
+            messages_to_prompt(&[json!({"role": "user", "content": "   "})]),
+            "请直接回答用户的问题, 不用自我介绍, 不用询问用户想做什么, 直接给出完整答案。\n你好"
+        );
+        let mixed = vec![
+            json!({"role": "tool", "content": "ignored"}),
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "u1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "u2"}),
+            json!({"role": "assistant", "content": "a2"}),
+            json!({"role": "user", "content": "u3"}),
+        ];
+        let prompt = messages_to_prompt(&mixed);
+        assert!(!prompt.contains("ignored"), "{prompt}");
+        // 只保留最近 4 条合法角色轮次（system/u1 被裁掉），tool 角色不进入轮次
+        assert!(!prompt.contains("sys"), "{prompt}");
+        assert!(!prompt.contains("u1"), "{prompt}");
+        assert!(prompt.contains("[assistant] a1"), "{prompt}");
+        assert!(prompt.contains("[user] u2"), "{prompt}");
+        assert!(prompt.contains("[assistant] a2"), "{prompt}");
+        assert!(prompt.contains("[user] u3"), "{prompt}");
+
+        let arr_prompt = messages_to_prompt(&[json!({
+            "role": "user",
+            "content": [{"text": "part1"}, {"text": 5}, {"text": "part2"}]
+        })]);
+        assert!(arr_prompt.ends_with("[user] part1\npart2"), "{arr_prompt}");
+        let numeric_only = messages_to_prompt(&[json!({"role": "assistant", "content": 7})]);
+        assert!(numeric_only.ends_with("\n你好"), "{numeric_only}");
+
+        let long = "汉".repeat(12_001);
+        let cut = messages_to_prompt(&[json!({"role": "user", "content": long})]);
+        assert_eq!(cut.chars().count(), 12_000);
+        assert!(cut.chars().all(|c| c == '汉'), "{}", &cut[..12]);
+
+        let empty = chat_response_json("m", "");
+        assert_eq!(empty["model"], "m");
+        assert_eq!(empty["usage"]["prompt_tokens"], 16);
+        assert_eq!(empty["usage"]["completion_tokens"], 1);
+        assert_eq!(empty["usage"]["total_tokens"], 17);
+        let multi = chat_response_json("m", "abcdef");
+        assert_eq!(multi["usage"]["completion_tokens"], 2);
+        assert_eq!(multi["usage"]["total_tokens"], 18);
+        assert_eq!(multi["choices"][0]["message"]["content"], "abcdef");
+        assert_eq!(multi["choices"][0]["finish_reason"], "stop");
+    }
 }

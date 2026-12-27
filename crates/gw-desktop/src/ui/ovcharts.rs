@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.532：图表第三十六轮细节精修（复核 v0.2.531；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.531 未回退：vbar 悬停列命中分母下限 slot.max(0.001)（约 L1294-1296）、vbar X 轴非悬停标签压暗 0.72（约 L1564-1565）、
+//!   empty_backdrop 装饰椭圆按 rect 0.40 夹紧（约 L2733-2736）均在原位；
+//! - vbar 密集槽柱宽（约 L1243-1245）：柱宽低限由固定 3.0 改为随槽宽收缩的 (slot × 0.92).min(3.0) —— 柱宽恒小于槽宽，slot < 3.26px 时相邻柱不再重叠、首末柱不再越出绘图区；
+//!   常规槽（slot ≥ 3.26px）两下限同为 3.0，逐像素不变；
+//! - vbar 悬停整列淡染（约 L1314-1325）：极窄槽（slot ≤ 2.0px）下 `cx0 + 1 .. cx0 + slot − 1` 反向矩形 / 顶标 `slot − 2` 负宽 / 基线强调线反向 Range 全部让位（柱内净宽 ≤ 0.25px 不画淡染，基线强调线仅在 slot > 4.05px 时绘制）；常规槽不变；
+//! - line_frame 退化绘图区（约 L2108-2112）：rect 宽 < 4px 或（带 X 轴标签时）高不足以留出 ≥ 4px 绘图区时，先于网格 / 刻度 / 标签绘制提前返回 (plot, nice_axis) ——
+//!   极矮容器（rect 高 16–37 且带 x_ticks）不再得到 plot.max.y < plot.min.y 的反向绘图矩形并画出压缩错位的网格与刻度；与调用方 `plot.height() < 4` 提前返回同口径，常规尺寸逐像素不变。
 //! v0.2.531：图表第三十五轮细节精修（复核 v0.2.530；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.530 未回退：vbar 悬停命中纵向范围到 rect.max.y（约 L1283）、vbar X 轴标签非悬停压暗 0.72（约 L1547-1549）均在原位；
 //! - vbar 悬停列命中（约 L1284-1286）：列宽分母下限 slot.max(1.0) → slot.max(0.001) —— 极窄图密集柱（slot < 1px）时旧式按 1px 折算会把右侧多数柱全映射到末列、命中错位；常规 slot ≥ 1 结果不变；
@@ -1232,7 +1240,9 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         p.add(egui::Shape::mesh(m));
     }
     let slot = plot.width() / n as f32;
-    let bw = (slot * 0.58).clamp(3.0, 22.0);
+    // v0.2.532：密集槽（slot < 3.26px）柱宽低限由固定 3.0 改为随槽宽收缩的 (slot × 0.92).min(3.0) —— 柱宽恒小于槽宽，
+    // 相邻柱不再重叠、首末柱不再越出绘图区；常规槽（slot ≥ 3.26）两下限同为 3.0，与旧式逐像素一致。
+    let bw = (slot * 0.58).clamp((slot * 0.92).min(3.0), 22.0);
     // 柱槽底纹：交替斑马淡底（zebra）+ 每槽极淡自上而下渐隐的轨道背板，让柱体有「落位感」。
     // 槽宽过窄（< 9px）时斑马纹会显噪，只保留轨道背板。
     for i in 0..n {
@@ -1301,10 +1311,17 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let w_hi = hov_w.get(hi).copied().unwrap_or(1.0).clamp(0.0, 1.0);
         let hboost = dark_boost(col);
         let cx0 = plot.min.x + slot * hi as f32;
-        let col_r = Rect::from_min_max(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Pos2::new(cx0 + slot - 1.0, base_y));
-        fill_box(p, col_r, CornerRadius::same(5), pt::a(col.accent, (if dark { 0.105 * hboost } else { 0.065 }) * w_hi));
-        fill_box(p, Rect::from_min_size(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Vec2::new(slot - 2.0, 2.0)), CornerRadius::same(1), pt::a(col.accent, 0.76 * w_hi));
-        p.hline(egui::Rangef::new(cx0 + 2.0, cx0 + slot - 2.0), base_y, Stroke::new(1.5, pt::a(col.accent, 0.92 * w_hi)));
+        // v0.2.532：极窄槽（slot ≤ 2.0px）下 `cx0 + 1 .. cx0 + slot − 1` 会成为反向矩形，顶标 `slot − 2` 为负宽、基线强调线 Range 反向；
+        // 槽内净宽不足 0.25px 时整组淡染让位（柱体 / 光点 / 浮层读数照常提供悬停反馈），基线强调线仅在 Range 正向（slot > 4.05px）时绘制。
+        let hl_w = (slot - 2.0).max(0.0);
+        if hl_w > 0.25 {
+            let col_r = Rect::from_min_max(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Pos2::new(cx0 + slot - 1.0, base_y));
+            fill_box(p, col_r, CornerRadius::same(5), pt::a(col.accent, (if dark { 0.105 * hboost } else { 0.065 }) * w_hi));
+            fill_box(p, Rect::from_min_size(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Vec2::new(hl_w, 2.0)), CornerRadius::same(1), pt::a(col.accent, 0.76 * w_hi));
+            if slot > 4.05 {
+                p.hline(egui::Rangef::new(cx0 + 2.0, cx0 + slot - 2.0), base_y, Stroke::new(1.5, pt::a(col.accent, 0.92 * w_hi)));
+            }
+        }
     }
     let mut hover_bar_rect: Option<Rect> = None;
     let mut peak_lab: Option<Rect> = None;
@@ -2088,6 +2105,11 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
         Pos2::new(rect.min.x + gutter, rect.min.y + top_pad),
         Pos2::new(rect.max.x, rect.max.y - lab_h),
     );
+    // v0.2.532：退化绘图区先于网格 / 刻度绘制让位 —— 极矮容器带 X 轴标签时（rect 高 16–37）plot.max.y < plot.min.y 会得到反向绘图矩形，
+    // 旧式仍把虚线网格 / Y 刻度 / X 标签画在一条压缩错位的带里；与调用方后续 `plot.height() < 4` 提前返回同口径，axis_max 仍走 nice_axis。
+    if plot.width() < 4.0 || plot.height() < 4.0 {
+        return (plot, nice_axis(maxv.max(1e-9), 1).0);
+    }
     // Y 轴刻度数量随绘图区高度自适应：矮图 2 格、中等 3 格、高图 4 格，避免刻度文字拥挤。
     let ph = plot.height();
     let target = if ph < 50.0 { 2 } else if ph < 92.0 { 3 } else { 4 };

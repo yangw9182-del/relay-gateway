@@ -7,6 +7,7 @@
 //! - v0.2.524：悬停/按压打磨沿用各响应既有子盐，egui Id 构造保持 34 处（不新增），不新增常驻重绘。
 //! - v0.2.530：细节打磨 —— 筛选工具条窄容器可换行（仍复用既有控件 Id 子盐，不新增 Id）、KPI 主数字零值/占位弱化统一（台账/流水/签到/模型/出口池/调用历史）、模型表空值兜底、调用历史与密钥表操作行自适应换行、分页条页码胶囊窄宽防溢出。
 //! - v0.2.531：细节打磨 —— 监控流水空态区分加载中与筛选无结果、供应商空列表区分筛选无结果与真无数据、接入客户端与插件运行时 Worker 的零值/未加载 KPI 弱化统一（仍沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.532：细节打磨 —— 生态与账本 KPI 零值/未加载弱化统一（成本 / Token / 平均首字）、按来源统计空态区分加载中骨架、监控签到状态未加载时副标题改写「签到快照加载中…」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7067,7 +7068,13 @@ impl NativeApp {
             // v0.2.530：签到快照尚未返回（ck 为空）时主数字显示「—」且色调降 muted，不再显示成功绿（会被误读为「当前无失败」）或假「0 / 0」；有快照后口径不变。
             let ck_st_tint = if ck.is_null() { col.muted } else if ck_fail_l > 0 { col.warn() } else { col.ok() };
             let ck_st_val = if ck.is_null() { "—".to_string() } else { format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))) };
-            kpi(&mut cols[3], col, "签到状态", &ck_st_val, &format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" }), ck_st_tint);
+            // v0.2.532：签到快照尚未返回时副标题不再显示「失败 0 · 运行中 否」这类看似真实的读数，改标「签到快照加载中…」。
+            let ck_st_sub = if ck.is_null() {
+                "签到快照加载中…".to_string()
+            } else {
+                format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" })
+            };
+            kpi(&mut cols[3], col, "签到状态", &ck_st_val, &ck_st_sub, ck_st_tint);
         });
         ui.add_space(6.0);
         // v0.2.482：筛选栏 —— 关键字搜索 + 仅看失败 + 清空筛选 + 命中计数（/api/calls 的 q / only_fail）。
@@ -8288,14 +8295,20 @@ impl NativeApp {
         ui.columns(4, |cols| {
             let ov_req = jint(&ov, "requests");
             let led_on = jbool(&ledger, "enabled");
+            let led_loaded = !ledger.is_null();
             let req_sub = if ov_req > 0 { format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0) } else { "暂无账本请求".to_string() };
             kpi(&mut cols[0], col, "账本请求", &group_num(ov_req), &req_sub, if ov_req > 0 { col.accent } else { col.muted });
-            kpi(&mut cols[1], col, "成本(USD)", &format!("${:.4}", jf(&ov, "cost_usd")), &format!("≈ ¥{:.4} · 汇率 {}", jf(&ov, "cost_cny"), jf(&ledger, "usd_cny_rate")), col.ink);
-            kpi(&mut cols[2], col, "Token 用量", &group_num(jint(&ov, "prompt_tokens") + jint(&ov, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&ov, "prompt_tokens")), group_num(jint(&ov, "completion_tokens"))), col.info());
+            // v0.2.532：成本 / Token / 平均首字补零值与未加载弱化 —— 数值为 0 或账本尚未返回时色调降 muted，
+            // 与账本请求 / 其它页零值 KPI 口径统一；非零数据口径不变（成本仍 ink、Token 仍 info、首字仍 ok）。
+            let cost_usd_v = jf(&ov, "cost_usd");
+            kpi(&mut cols[1], col, "成本(USD)", &format!("${cost_usd_v:.4}"), &format!("≈ ¥{:.4} · 汇率 {}", jf(&ov, "cost_cny"), jf(&ledger, "usd_cny_rate")), if led_loaded && cost_usd_v > 0.0 { col.ink } else { col.muted });
+            let tok_sum = jint(&ov, "prompt_tokens") + jint(&ov, "completion_tokens");
+            kpi(&mut cols[2], col, "Token 用量", &group_num(tok_sum), &format!("输入 {} · 输出 {}", group_num(jint(&ov, "prompt_tokens")), group_num(jint(&ov, "completion_tokens"))), if led_loaded && tok_sum > 0 { col.info() } else { col.muted });
             let ttft = jint(&ov, "avg_ttft_ms");
             let ttft_val = if led_on && ttft > 0 { format!("{} ms", group_num(ttft)) } else { "—".to_string() };
-            let ttft_sub = if led_on { if ttft > 0 { "账本已开启".to_string() } else { "暂无首字样本".to_string() } } else { "账本未开启".to_string() };
-            kpi(&mut cols[3], col, "平均首字", &ttft_val, &ttft_sub, if led_on { col.ok() } else { col.muted });
+            // v0.2.532：账本未返回时副标题不再误称「账本未开启」，改标「账本加载中…」。
+            let ttft_sub = if !led_loaded { "账本加载中…".to_string() } else if led_on { if ttft > 0 { "账本已开启".to_string() } else { "暂无首字样本".to_string() } } else { "账本未开启".to_string() };
+            kpi(&mut cols[3], col, "平均首字", &ttft_val, &ttft_sub, if led_on && ttft > 0 { col.ok() } else { col.muted });
         });
         ui.add_space(10.0);
         ui.columns(2, |cols| {
@@ -8581,7 +8594,8 @@ impl NativeApp {
                 card_title(ui, col, "按来源统计", "");
                 let byp = jarr(&ledger, "by_provider");
                 if byp.is_empty() {
-                    empty_hint(ui, col, false, "暂无用量");
+                    // v0.2.532：账本尚未返回时走骨架屏（与价格表同口径），不再把未加载误显示为静态「暂无用量」。
+                    empty_hint(ui, col, ledger.is_null(), "暂无用量");
                 } else {
                     let total_req: f32 = byp.iter().map(|x| jint(x, "requests") as f32).sum::<f32>().max(1.0);
                     let max_req: f32 = byp.iter().map(|x| jint(x, "requests") as f32).fold(0.0, f32::max).max(1.0);
