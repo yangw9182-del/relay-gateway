@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.544：图表第四十八轮细节精修（复核 v0.2.543；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.543 未回退：traffic 明细失败列 fail_budget 实测宽复检（约 L1653-1655）仍在原位，时间列 / 成功列双复检（约 L1628-1629 / L1640-1641）无回退；
+//! - health 环形图例值列（约 L2339-2348）：值按 legend_budget × 0.48 下限 24px fit_text（极窄图例可能 < 21px），
+//!   保底「单字 + …」可能宽于值预算、向左压到键列预留区 → 新增 vleg_bud: f32 并按实测宽复检，仍超预算则省略值（键保留）；常规宽度像素不变；
+//! - traffic 明细「其余 N 个时间桶…」脚注（约 L1697-1710，同 v0.2.540 柱状总数口径）：极窄内容区预算下限 8px，
+//!   fit_text 保底「单字 + …」约 21px 仍会越出内容区 / 被左右裁剪窗切半截 → 新增 foot_bud: f32 并按实测宽复检，仍超预算则省略脚注；
+//!   空行态提示（约 L1683-1692）同样新增 empty_bud: f32 实测宽复检，仍超预算则省略提示；常规宽度像素不变；
+//! - traffic 明细表头「成功率」列名（约 L1570-1580）：极窄内容区下 pct_w 可 < 21px，表头整串直绘会越出表格右缘 / 压到前列表头 →
+//!   新增 hdr_bud: f32 并按实测宽 fit_text 截断，仍超预算则省略该表头文字（单元格读数不变）；常规宽度像素不变。
 //! v0.2.543：图表第四十七轮细节精修（复核 v0.2.542；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.542 未回退：traffic 环形成功 / 失败胶囊 badge_max 可用宽上限（约 L1348-1356）、traffic 明细时间列实测宽复检（约 L1606-1613）、
 //!   traffic 明细成功列实测宽复检（约 L1620-1629）均在原位；
@@ -1560,8 +1569,15 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             }
             if show_pct {
                 // v0.2.524：成功率列表头与单元格同窗裁剪（[x_fail_col + 1, x_pct_col]），窄卡不再与失败列读数相碰。
+                // v0.2.544：极窄内容区下 pct_w 可 < 21px，表头「成功率」整串直绘会越出裁剪窗 / 压到前列表头 →
+                // 新增显式预算 hdr_bud: f32，超预算按实测宽 fit_text 截断，截断结果仍超预算则省略该表头文字（单元格读数不变）；常规宽度像素不变。
                 let pct_h_clip = Rect::from_min_max(Pos2::new((x_fail_col + 1.0).min(x_pct_col - 1.0), head.min.y), Pos2::new(x_pct_col.max(head.min.x + 1.0), head.max.y));
-                p.with_clip_rect(pct_h_clip).text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, "成功率", fh.clone(), head_c);
+                let hdr_bud: f32 = (x_pct_col - (x_fail_col + 1.0) - 2.0).max(8.0);
+                let hdr_raw = if pt::tw(p, "成功率", &fh) > hdr_bud { fit_text(p, "成功率", hdr_bud, &fh) } else { "成功率".to_string() };
+                let hdr_s: String = if pt::tw(p, &hdr_raw, &fh) <= hdr_bud { hdr_raw } else { String::new() };
+                if !hdr_s.is_empty() {
+                    p.with_clip_rect(pct_h_clip).text(Pos2::new(x_pct_col, head.center().y), Align2::RIGHT_CENTER, &hdr_s, fh.clone(), head_c);
+                }
             }
             // 表头列语义提示（不改常驻排版；悬停表头看口径）。
             let _ = ui.interact(
@@ -1664,21 +1680,33 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let ey = yy + 12.0;
                 if ey + 8.0 <= body.max.y {
                     // v0.2.527：空行态提示按 `body.width − 16` fit_text，极窄卡长文案不再被居中裁剪左右各切掉半截（与 v0.2.524 脚注同口径）。
+                    // v0.2.544：极窄内容区（预算下限 8px < 21px）下 fit_text 保底「单字 + …」仍可能宽于预算 → 显式预算 empty_bud: f32 实测宽复检，
+                    // 仍超预算则省略提示（不留半截文字）；常规宽度像素不变。
                     let emsg = if buckets.is_empty() { "暂无时间桶数据" } else { "当前窗口内暂无可展示的请求明细" };
                     let ef = pt::ui_font(11.0);
-                    let etxt = fit_text(p, emsg, (body.width() - 16.0).max(8.0), &ef);
-                    p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, pt::a(col.muted, 0.85));
+                    let empty_bud: f32 = (body.width() - 16.0).max(8.0);
+                    let etxt_raw = fit_text(p, emsg, empty_bud, &ef);
+                    let etxt: String = if pt::tw(p, &etxt_raw, &ef) <= empty_bud { etxt_raw } else { String::new() };
+                    if !etxt.is_empty() {
+                        p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, pt::a(col.muted, 0.85));
+                    }
                 }
             } else if rows_drawn < rows_total && rows_drawn <= 2 {
                 // 有效行很少时补一行弱化的省略提示，避免看起来像数据丢了。
                 // v0.2.524：脚注按内容宽 fit_text 并在裁剪窗内居中（窄内容区不再被裁剪窗左右各 8px 切掉首尾字），文字与旧文案一致。
+                // v0.2.544：极窄内容区（预算下限 8px）下 fit_text 保底仍可能宽于预算，与 v0.2.540 柱状总数同口径 →
+                // 显式预算 foot_bud: f32 按实测宽复检，仍超预算则省略脚注（不画半截文字）；常规宽度像素不变。
                 let ny = (yy + 2.0).min(body.max.y - 4.0);
                 let of = pt::ui_font(10.0);
-                let otxt = fit_text(p, &format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), (body.width() - 16.0).max(8.0), &of);
-                let ol = (body.min.x + 8.0).min(body.max.x - 1.0);
-                let or = (body.max.x - 8.0).max(ol + 1.0);
-                let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
-                ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, pt::a(col.muted, 0.70));
+                let foot_bud: f32 = (body.width() - 16.0).max(8.0);
+                let otxt_raw = fit_text(p, &format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), foot_bud, &of);
+                let otxt: String = if pt::tw(p, &otxt_raw, &of) <= foot_bud { otxt_raw } else { String::new() };
+                if !otxt.is_empty() {
+                    let ol = (body.min.x + 8.0).min(body.max.x - 1.0);
+                    let or = (body.max.x - 8.0).max(ol + 1.0);
+                    let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
+                    ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, pt::a(col.muted, 0.70));
+                }
             }
             if hover_row.is_some() && ui.ctx().input(|i| i.pointer.is_moving() || i.pointer.any_down() || i.pointer.time_since_last_movement() < 0.12) {
                 // 仅在指针移动 / 按键时请求重绘，保证指针移出后行高亮立刻清除且静止悬停零重绘。
@@ -2321,7 +2349,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let kf = pt::ui_font(if narrow { 10.8 } else { 11.5 });
                 let vf_leg = pt::ui_font(11.5);
                 // v0.2.504：值过长时先裁值，键按剩余宽 fit_text，防止窄卡片图例键值重叠。
-                let vt = fit_text(p, &v, (legend_budget * 0.48).max(24.0), &vf_leg);
+                // v0.2.544：极窄图例（legend_budget × 0.48 下限 24px，可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于值预算 →
+                // 新增显式预算 vleg_bud: f32 并按实测宽复检，仍超预算则省略值（键仍保留）；常规宽度像素不变。
+                let vleg_bud: f32 = (legend_budget * 0.48).max(24.0);
+                let vt_raw = fit_text(p, &v, vleg_bud, &vf_leg);
+                let vt: String = if pt::tw(p, &vt_raw, &vf_leg) <= vleg_bud { vt_raw } else { String::new() };
                 let vwid = pt::tw(p, &vt, &vf_leg);
                 // v0.2.529：键列最小预算 20 → 8px —— 极窄图例（legend_budget 很小时值占满后）剩余宽可能不足 20px，
                 // 旧下限会把键推过自己的可用宽与值首相碰；8px 与 fit_text 调用方其它处同口径（常规宽度预算 ≥ 20px 不变）。

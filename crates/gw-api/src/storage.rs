@@ -251,7 +251,12 @@ pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
     // 3. 历史备份 + 数据库体积（只 stat 这些，其余 1.6 万个条目一次都不碰）
     let files = list_files_where(config_dir, want_in_config_dir);
     let mut backups: Vec<&Entry> = files.iter().filter(|e| is_backup_name(&e.name)).collect();
-    backups.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    // v0.2.544：bytes 降序；并列时按文件名升序固定次序，`top` 列表不再随 read_dir 顺序漂移。
+    backups.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut groups: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     for e in &backups {
         let g = groups.entry(backup_prefix(&e.name)).or_insert((0, 0));
@@ -594,6 +599,36 @@ mod tests {
         assert!(!upper.exists(), "过期的 .JSON 快照应被清理");
         assert!(fresh.exists(), "新 .JSON 快照必须保留");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v544_report_backups_top_uses_name_tiebreak_on_equal_bytes() {
+        let dir = std::env::temp_dir().join(format!("rg-storage-v544-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 三份同字节数（100）的备份 + 一份更大的（200）：bytes 降序，同 bytes 按 name 升序。
+        touch(&dir, "gateway_config.json.bak_c", 100);
+        touch(&dir, "gateway_config.json.bak_a", 100);
+        touch(&dir, "gateway_config.json.bak_b", 100);
+        touch(&dir, "gateway_config.json.bak_big", 200);
+        let rep = report(&dir, &dir, 12);
+        let top: Vec<&str> = rep["backups"]["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                "gateway_config.json.bak_big",
+                "gateway_config.json.bak_a",
+                "gateway_config.json.bak_b",
+                "gateway_config.json.bak_c",
+            ],
+            "top 必须确定性排序：bytes 降序，同 bytes 按文件名升序"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

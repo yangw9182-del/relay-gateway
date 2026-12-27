@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.544：图表第四十八轮细节精修（复核 v0.2.543；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.543 未回退：vbar Y 轴刻度 tick_bud 实测宽复检（约 L1325-1327）、vbar 柱顶悬停读数气泡 bub_bud 实测宽复检（约 L1830-1832）、
+//!   line_frame Y 轴刻度 tick_bud 实测宽复检（约 L2287-2289）均在原位；
+//! - hbar 悬停浮层标签（约 L1162-1166）：w_cap 下限 24 时标签预算 (w_cap.min(159) − 19).clamp(12,140) 可低至 12px < 21px，
+//!   fit_text 保底「单字 + …」约 21px 仍可能宽于初始预算 → 新增 hlab_bud: f32 并按实测宽复检，仍超预算则省略标签（浮层底 / 色点 / 读数保留）；
+//!   常规宽度（预算 ≥ 21px 且截断结果放得下）像素不变；
+//! - vbar 悬停浮层读数与提示行（约 L1746-1758）：极窄浮层（w 下限 56px，预算 w − 12 可 < 21px / 极矮浮层）下 fit_text 保底仍可能越出胶囊右缘 →
+//!   新增 v_bud: f32 / h_bud: f32 并按实测宽复检，仍超预算则省略该行文字（标签 / 色点 / 胶囊底保留）；常规宽度像素不变。
 //! v0.2.543：图表第四十七轮细节精修（复核 v0.2.542；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.542 未回退：badge_max 徽标可用宽上限与实测宽复检（约 L3071-3093）仍在原位，badge 包装签名不变；
 //! - vbar 柱顶悬停读数气泡（约 L1808-1817）：极窄卡下 fit_text 保底「单字 + …」仍可能宽于气泡内预算 →
@@ -1153,7 +1161,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // 标签区为 w − 19（色点 15 + 右留 4），旧式写死 140px 在窄卡（rect 宽 80–160px）会先按 140 排完再被 w − 12 截成「…」；
         // 常规宽度（rect ≥ 163px）预算仍为 140px，结果与原版一致。
         let w_cap = (rect.width() - 4.0).max(24.0);
-        let label = super::ov::fit_text(p, &r.label, (w_cap.min(159.0) - 19.0).clamp(12.0, 140.0), &pt::ui_font(10.5));
+        // v0.2.544：极窄卡（w_cap 下限 24px，标签预算下限 12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于初始预算 →
+        // 新增显式预算 hlab_bud: f32 并按实测宽复检，仍超预算则省略标签（浮层底 / 色点 / 读数保留）；常规宽度像素不变。
+        let hlab_bud: f32 = (w_cap.min(159.0) - 19.0).clamp(12.0, 140.0);
+        let label_raw = super::ov::fit_text(p, &r.label, hlab_bud, &pt::ui_font(10.5));
+        let label: String = if pt::tw(p, &label_raw, &pt::ui_font(10.5)) <= hlab_bud { label_raw } else { String::new() };
         let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         // v0.2.506：百分比行（Row::with_pct）本身即 0–100% 读数，不附加占比；计数行第二行给出「占峰值 / 占比」。
         let pct = if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 };
@@ -1735,14 +1747,21 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 p.text(Pos2::new(lx, br.min.y + 11.0), Align2::LEFT_CENTER, &lshow, tf, sub_c);
             }
         }
-        let vshow = super::ov::fit_text(p, &val, (w - 12.0).max(12.0), &vf);
+        // v0.2.544：极窄浮层（w 下限 56px，读数预算 w − 12 可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能越出胶囊右缘 →
+        // 新增显式预算 v_bud: f32 并按实测宽复检，仍超预算则省略读数（标签 / 色点 / 胶囊底保留）；常规宽度像素不变。
+        let v_bud: f32 = (w - 12.0).max(12.0);
+        let vshow_raw = super::ov::fit_text(p, &val, v_bud, &vf);
+        let vshow: String = if pt::tw(p, &vshow_raw, &vf) <= v_bud { vshow_raw } else { String::new() };
         if show_label {
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 26.0), Align2::LEFT_CENTER, &vshow, vf, vc);
         } else {
             p.text(Pos2::new(br.min.x + 6.0, br.center().y), Align2::LEFT_CENTER, &vshow, vf, vc);
         }
         if show_hint {
-            let hh = super::ov::fit_text(p, &hint, w - 12.0, &hf);
+            // v0.2.544：提示行同口径 —— 新增显式预算 h_bud: f32 并按实测宽复检，仍超预算则省略提示行；常规宽度像素不变。
+            let h_bud: f32 = (w - 12.0).max(8.0);
+            let hh_raw = super::ov::fit_text(p, &hint, h_bud, &hf);
+            let hh: String = if pt::tw(p, &hh_raw, &hf) <= h_bud { hh_raw } else { String::new() };
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
         }
         // 从浮层指向柱顶的引导线（若柱顶在浮层下方）

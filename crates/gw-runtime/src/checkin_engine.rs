@@ -683,6 +683,33 @@ impl EngineCtx {
         Some(px)
     }
 
+    /// v0.2.544：路由表超限裁剪的纯函数（可单测）。保留最多 3500 条：
+    /// - 首次按 ts 升序淘汰最旧的；ts 相同按 key 升序固定次序（确定性，不依赖 HashMap 迭代顺序）；
+    /// - **显式排除本次刚写入的 `keep`** —— 时钟回拨时它的 ts 可能反而最旧，
+    ///   但刚记下的路由成败绝不能被裁掉。
+    /// 返回实际删除的条数。
+    fn trim_route_data(data: &mut Map<String, Value>, keep: &str) -> usize {
+        if data.len() <= 3500 {
+            return 0;
+        }
+        let mut pairs: Vec<(String, u64)> = data
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .map(|(k, v)| (k.clone(), v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64))
+            .collect();
+        pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        // 把总条数从 `data.len()` 压到 3500。keep 在 data 里，候选数 = data.len()-1，
+        // 最多删到只剩 keep 为止（take 自动截断），故不会删掉 keep。
+        let drop_n = data.len().saturating_sub(3500);
+        let mut removed = 0usize;
+        for (k, _) in pairs.into_iter().take(drop_n) {
+            if data.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// 记一条路由成败（dirty 达阈值就刷盘）。
     pub(crate) fn route_note(&self, name: &str, mode: &str, ok: bool, proxy: Option<&str>) {
         if mode != "direct" && mode != "proxy" {
@@ -734,20 +761,9 @@ impl EngineCtx {
             should_flush = g.dirty >= ROUTE_FLUSH_DIRTY;
             // 条数太多时也别无限增长
             if g.data.len() > 4000 && !should_flush {
-                let mut pairs: Vec<(String, u64)> = g
-                    .data
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64,
-                        )
-                    })
-                    .collect();
-                pairs.sort_by_key(|x| x.1);
-                let drop_n = pairs.len().saturating_sub(3500);
-                for (k, _) in pairs.into_iter().take(drop_n) {
-                    g.data.remove(&k);
+                let trimmed = Self::trim_route_data(&mut g.data, name);
+                if trimmed > 0 {
+                    g.dirty += 1;
                 }
             }
         }
@@ -3126,5 +3142,49 @@ mod tests {
         assert_eq!(route_counter_next(Some(&json!(5e30))), i64::MAX);
         // 9e15 在 i64 范围内，等价于 9_000_000_000_000_000 + 1。
         assert_eq!(route_counter_next(Some(&json!(9e15))), 9_000_000_000_000_001);
+    }
+
+    #[test]
+    fn v544_trim_route_data_keeps_newest_and_protects_keep() {
+        // 小表不裁剪。
+        let mut small: Map<String, Value> = Map::new();
+        small.insert("a".into(), json!({"ts": 1}));
+        assert_eq!(EngineCtx::trim_route_data(&mut small, "a"), 0);
+        assert_eq!(small.len(), 1);
+
+        // 4001 条：k0000..k4000。初始 ts = 下标 i；再把 k0001..k0005 的 ts 改成 0
+        // （制造与 keep 并列最旧 ts 的候选，用来验证 tie-break 按 key 升序）。
+        let mut data: Map<String, Value> = Map::new();
+        for i in 0..4001u64 {
+            data.insert(format!("k{i:04}"), json!({"ts": i, "mode": "direct"}));
+        }
+        for i in 1..=5u64 {
+            data.insert(format!("k{i:04}"), json!({"ts": 0}));
+        }
+        // keep = k0000（ts=0 最旧之一）。drop_n = 4001 - 3500 = 501。
+        // 候选按 (ts, key) 升序：ts=0 的 k0001..k0005（5 条），再 ts=6..=501 的 k0006..k0501（496 条）；
+        // 共删 501 条，剩 keep + ts=502..4000 共 1 + 3499 = 3500 条。
+        let removed = EngineCtx::trim_route_data(&mut data, "k0000");
+        assert_eq!(removed, 501);
+        assert_eq!(data.len(), 3500);
+        // keep 必须在（即使 ts=0 最小，旧实现会把它优先淘汰）。
+        assert!(data.contains_key("k0000"), "keep 必须保留");
+        for i in 1..=5u64 {
+            assert!(!data.contains_key(&format!("k{i:04}")), "k{i:04} 应被淘汰");
+        }
+        assert!(!data.contains_key("k0501"), "ts=501 应被淘汰");
+        assert!(data.contains_key("k0502"), "ts=502 应保留");
+        assert!(data.contains_key("k4000"), "最新一条必须保留");
+        // 刚好 3500 条的边界不再触发裁剪。
+        assert_eq!(EngineCtx::trim_route_data(&mut data, "k4000"), 0);
+        assert_eq!(data.len(), 3500);
+        // 3501 条时只删最旧的 1 条（keep 为最新条）。候选里 ts=0 有 k0000 与 zzz，
+        // 按 key 升序先淘汰 k0000，zzz 保留。
+        data.insert("zzz".into(), json!({"ts": 0}));
+        assert_eq!(data.len(), 3501);
+        assert_eq!(EngineCtx::trim_route_data(&mut data, "k4000"), 1);
+        assert_eq!(data.len(), 3500);
+        assert!(!data.contains_key("k0000"), "ts=0 且 key 最小的 k0000 应被淘汰");
+        assert!(data.contains_key("zzz"), "同 ts 下 key 更大的 zzz 保留");
     }
 }

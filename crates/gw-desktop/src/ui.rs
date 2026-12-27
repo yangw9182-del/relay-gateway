@@ -19,6 +19,7 @@
 //! - v0.2.541：细节打磨 —— 设置页「路由与出口」设置尚未返回（stats 为空）时号池 / 均衡模式 / 代理范围 / 通配回退 / 隐私伪装点击不再误写配置，改给校验 toast；出口池 stats / schemes 子块未就绪时 KPI、分布与样本卡副标题及空态改占位 / 加载中，不再显示假 0 读数与「刷新 0 秒前」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.542：细节打磨 —— 监控流水与调用历史「平均延迟」KPI 在有调用记录但 avg_ms 缺失 / 为 0 时主数字改「—」降 muted，不再显示假「0 ms」；接入客户端网关地址缺失 / 空白时芯片改「—」降 muted，网关行「已连接」计数缺失字段时回退为客户端列表实算值；监控「签到流水」余额字段缺失 / null 时改「—」降 muted，不再显示假「0.00」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.543：细节打磨 —— 监控流水「命中」/ 调用历史「结果」与出口池「样本 / 地区」筛选计数胶囊仅在数据已加载且筛选生效时才亮强调色，未加载时降 muted 不再误亮；接入客户端配置 / 地址信息芯片（kv）值为空时改显示「—」降 muted 并补空值悬停说明，不再渲染空白芯片（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.544：细节打磨 —— 接入客户端网关行「已连接」计数改以客户端列表实算 conn_c 优先（与上方「已连接」KPI 口径一致），实算为 0 时才取后端 connected 字段（缺失按 0），后端字段为 0 但列表确有已连接项时不再误显示「已连接 0」；签到中心「已签 / 待签 / 跳过 / 失败」分布胶囊仅在站点列表已加载且 dist 子块非空时渲染（未加载不再露空；翻页时后端 dist 为 null 不再显示假 0 胶囊）；热门调度模型与免费模型明细（extra.rs）模型名为空时兜底「（未知模型）」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6653,10 +6654,13 @@ impl NativeApp {
                 });
             chip_lit(ui.painter(), gw_chip.response.rect, 9, col.dark);
             // v0.2.542：网关行「已连接」计数在后端未返回 connected 字段（缺失 / null）时回退为客户端列表实算的 conn_c，不再显示假 0。
-            let conn_n = match data.get("connected") {
+            // v0.2.544：改为列表实算 conn_c 优先（与上方 KPI / 客户端明细一致），实算为 0 时才取后端 connected 字段（缺失按 0），
+            // 避免后端字段为 0 而列表确有已连接项时误显示「已连接 0」。
+            let conn_raw = match data.get("connected") {
                 Some(v) if !v.is_null() => jint(&data, "connected"),
-                _ => conn_c,
+                _ => 0,
             };
+            let conn_n = if conn_c > 0 { conn_c } else { conn_raw };
             pill(ui, col, &format!("已连接 {}", group_num(conn_n)), if conn_n > 0 { col.ok() } else { col.muted });
         });
         ui.add_space(8.0);
@@ -7970,17 +7974,20 @@ impl NativeApp {
                 }
             }
             if !data.is_null() {
+                // v0.2.544：分布胶囊仅在站点列表已加载且 dist 子块非空时渲染 —— 未加载不再露空；翻页请求后端 dist 为 null 时不再显示假 0 胶囊（首屏口径不变）。
                 let dist = data.get("dist").cloned().unwrap_or(Value::Null);
-                ui.add_space(4.0);
-                let done_n = jint(&dist, "done");
-                let todo_n = jint(&dist, "todo");
-                let skip_n = jint(&dist, "skip");
-                let fail_n = jint(&dist, "fail");
-                ui.spacing_mut().item_spacing.x = 5.0;
-                pill(ui, col, &format!("已签 {}", group_num(done_n)), if done_n > 0 { col.ok() } else { col.muted });
-                pill(ui, col, &format!("待签 {}", group_num(todo_n)), if todo_n > 0 { col.warn() } else { col.muted });
-                pill(ui, col, &format!("跳过 {}", group_num(skip_n)), col.muted);
-                pill(ui, col, &format!("失败 {}", group_num(fail_n)), if fail_n > 0 { col.bad() } else { col.muted });
+                if !dist.is_null() {
+                    ui.add_space(4.0);
+                    let done_n = jint(&dist, "done");
+                    let todo_n = jint(&dist, "todo");
+                    let skip_n = jint(&dist, "skip");
+                    let fail_n = jint(&dist, "fail");
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    pill(ui, col, &format!("已签 {}", group_num(done_n)), if done_n > 0 { col.ok() } else { col.muted });
+                    pill(ui, col, &format!("待签 {}", group_num(todo_n)), if todo_n > 0 { col.warn() } else { col.muted });
+                    pill(ui, col, &format!("跳过 {}", group_num(skip_n)), col.muted);
+                    pill(ui, col, &format!("失败 {}", group_num(fail_n)), if fail_n > 0 { col.bad() } else { col.muted });
+                }
             }
         });
         if q_changed {

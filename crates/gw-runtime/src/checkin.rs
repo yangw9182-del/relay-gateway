@@ -363,6 +363,10 @@ impl<'de> Deserialize<'de> for SiteState {
     }
 }
 
+/// v0.2.544：单站最多保留的逐账号行数。`#N` 下标来自上游回报文案，
+/// 巨大下标不得触发 `while merged.len() <= i` 的无谓大分配。
+const MAX_ACCOUNTS_PER_SITE: usize = 512;
+
 /// 单账号状态（多账号站才有）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccState {
@@ -1403,8 +1407,11 @@ impl StateStore {
                             Some(Value::Null) | None => String::new(),
                             Some(other) => other.to_string(),
                         };
+                        // v0.2.544：`n == i64::MIN` 时 `n - 1` 在 debug 下下溢 panic，改用 checked_sub。
                         let idx = match raw.rsplit_once('#') {
-                            Some((_, tail)) => tail.parse::<i64>().ok().map(|n| n - 1),
+                            Some((_, tail)) => {
+                                tail.parse::<i64>().ok().and_then(|n| n.checked_sub(1))
+                            }
                             None => None,
                         };
                         let row_name = raw.split('#').next().unwrap_or("").to_string();
@@ -1442,6 +1449,10 @@ impl StateStore {
                                 continue;
                             }
                             let i = i as usize;
+                            // v0.2.544：超出上限的 `#N` 直接忽略，保持已合并的其它行不变。
+                            if i >= MAX_ACCOUNTS_PER_SITE {
+                                continue;
+                            }
                             while merged.len() <= i {
                                 merged.push(AccState::default());
                             }
@@ -3532,6 +3543,57 @@ mod tests {
             .apply(&[ck_res("normal", false, "Too Many Requests", 5)])
             .unwrap();
         assert_eq!(store.snapshot().sites["normal"].fail_n, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v544_apply_ignores_out_of_range_account_idx_and_avoids_min_underflow() {
+        let dir = ck_tmp("v544idx");
+        let p = dir.join("state.json");
+        let store = StateStore::open(&p);
+        let mk = |name: &str, ok: bool| serde_json::json!({"name": name, "ok": ok});
+
+        // 1) `#N` 为 i64::MIN：`n - 1` 旧实现会下溢；checked_sub 得 None，按无序号行保留。
+        let mut r_min = ck_res("under", true, "ok", 5);
+        r_min.1.accounts = vec![mk("under#-9223372036854775808", true)];
+        store.apply(&[r_min]).unwrap();
+        let snap = store.snapshot();
+        let rows = &snap.sites["under"].accounts;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "under");
+        assert_eq!(rows[0].idx, None);
+
+        // 2) 巨大下标 `#9223372036854775807`（i64::MAX → idx = i64::MAX - 1 ≥ 512）：忽略，不分配大 Vec。
+        let mut r_big = ck_res("big", true, "ok", 5);
+        r_big.1.accounts = vec![mk("big#9223372036854775807", true)];
+        store.apply(&[r_big]).unwrap();
+        let snap = store.snapshot();
+        assert!(snap.sites["big"].accounts.is_empty(), "越界下标不得撑大 accounts");
+
+        // 3) 边界：`#512`（idx=511）允许，`#513`（idx=512）忽略；与正常 `#1` 合并时互不影响。
+        let mut r_edge = ck_res("edge", true, "ok", 5);
+        r_edge.1.accounts = vec![
+            mk("edge#1", true),
+            mk("edge#512", false),
+            mk("edge#513", true),
+            mk("edge#999999", true),
+        ];
+        store.apply(&[r_edge]).unwrap();
+        let snap = store.snapshot();
+        let rows = &snap.sites["edge"].accounts;
+        // idx=0 是默认占位（范畴全空）被清理；#1 / #512 两行按各自下标落位，#513 与 #999999 被忽略。
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].name.as_str(), rows[0].idx, rows[0].ok), ("edge", Some(0), true));
+        assert_eq!((rows[1].name.as_str(), rows[1].idx, rows[1].ok), ("edge", Some(511), false));
+
+        // 4) 已有账号行 + 越界行：越界行被跳过，原有 #1 与 #512 行完整保留。
+        let mut r_keep = ck_res("edge", true, "ok", 5);
+        r_keep.1.accounts = vec![mk("edge#1000", true)];
+        store.apply(&[r_keep]).unwrap();
+        let snap = store.snapshot();
+        assert_eq!(snap.sites["edge"].accounts.len(), 2);
+        assert_eq!(snap.sites["edge"].accounts[0].idx, Some(0));
+        assert_eq!(snap.sites["edge"].accounts[1].idx, Some(511));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

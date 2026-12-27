@@ -14,6 +14,7 @@
 //! v0.2.541：细节打磨 —— 最近调用已加载但无记录且平均耗时缺失或为 0 时「均耗时」胶囊改显示「均 —」，不再显示假「均 0ms」（有耗时口径不变，沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.542：细节打磨 —— 本文件复核最近调用 / 签到概览 / 模型热度 / 失败诊断 / 免费模型 / 成本等积木的加载态判据、窄卡截断与悬停提示，未发现新的假 0 读数或误触发缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
 //! v0.2.543：细节打磨 —— 复核本文件各积木的计数胶囊 / 空值占位与未加载态色调，未发现新的误亮强调色或空白芯片缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
+//! v0.2.544：细节打磨 —— 热门调度模型（model 与 req_model 均为空时）与免费模型明细（model 与 key 均为空时）的图例名兜底「（未知模型）」，与模型热度 / 成本估算明细同口径，不再渲染空白图例；其余积木复核加载态判据、计数胶囊、窄卡截断与悬停提示未见新缺口（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -712,9 +713,11 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
                 .then_with(|| rname(a).cmp(&rname(b)))
         });
         for x in rs.iter().take(6) {
+            // v0.2.544：模型名与 req_model 均为空时兜底「（未知模型）」，与模型热度 / 成本估算明细同口径，避免图例空白。
             let name = {
                 let m = jstr(x, "model");
-                if !m.is_empty() { m.to_string() } else { jstr(x, "req_model").to_string() }
+                let n = if !m.is_empty() { m.to_string() } else { jstr(x, "req_model").to_string() };
+                if n.is_empty() { "（未知模型）".to_string() } else { n }
             };
             let att = jf(x, "attempts");
             let ok = jf(x, "ok");
@@ -1598,14 +1601,16 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         .iter()
         .enumerate()
         .map(|(i, m)| {
+            // v0.2.544：模型名与 key 均为空时兜底「（未知模型）」，与模型热度 / 成本估算明细同口径，避免图例空白。
             let name = {
                 let md = jstr(m, "model");
-                if md.is_empty() { jstr(m, "key") } else { md }
+                let n = if md.is_empty() { jstr(m, "key") } else { md };
+                if n.is_empty() { "（未知模型）".to_string() } else { n.to_string() }
             };
             let alive = jf(m, "accounts_alive");
             // v0.2.501：免费额度明细补充「占总额比例」芯片，比裸活号数更有信息量。
             let pct = if total_alive > 0.0 { alive.max(0.0) / total_alive * 100.0 } else { 0.0 };
-            ch::Row::new(name.to_string(), alive, format!("{} 活号 · {pct:.0}%", fmt_int(alive as i64)), ch::hue(i))
+            ch::Row::new(name, alive, format!("{} 活号 · {pct:.0}%", fmt_int(alive as i64)), ch::hue(i))
         })
         .collect();
     mode_chart(p, col, &app.grads.band, mode, body, &rows, &fmt_int(total_alive as i64), "活号");

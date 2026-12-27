@@ -24,6 +24,9 @@ const EVENING_MIN_ACCOUNTS: usize = 5;
 /// `FAIL_RETRY_COOLDOWN_SECS = 30 * 60`：结果表无法分类失败原因的平台（如 trae
 /// 无 message），若不加节流，会在「仍有账号未到随机时刻」期间每个 tick 重试一次。
 const FAIL_RETRY_COOLDOWN_MIN: u32 = 30;
+/// v0.2.544：同一天记录映射的容量上限。超出时淘汰字典序最小且非本次写入的 key，
+/// 防止不同 uid 大量失败/风控结果让 `random_checkin.json` 无界膨胀。
+const MAX_OUTCOMES_PER_DAY: usize = 512;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RandomCheckinDayRecord {
@@ -114,8 +117,9 @@ pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(S
         .collect();
     items.sort_by_key(|(h, _)| *h);
     let n = items.len();
+    // v0.2.544：`n - eve_n` 用饱和减，结构上杜绝任何情况下下溢（正常 n>=5 时结果与旧写法一致）。
     let eve_n = if n >= EVENING_MIN_ACCOUNTS { 1 } else { 0 };
-    let day_n = n - eve_n;
+    let day_n = n.saturating_sub(eve_n);
     let day_len = DAY_END_MIN - DAY_START_MIN;
     let eve_len = EVE_END_MIN - EVE_START_MIN;
 
@@ -280,7 +284,9 @@ impl RandomCheckinStore {
         if cfg.records.len() > 7 {
             let mut keys: Vec<String> = cfg.records.keys().cloned().collect();
             keys.sort();
-            for old in keys.into_iter().take(cfg.records.len() - 7) {
+            // v0.2.544：饱和减，结构上保证不会下溢（条件已保证 len>7）。
+            let drop_n = cfg.records.len().saturating_sub(7);
+            for old in keys.into_iter().take(drop_n) {
                 cfg.records.remove(&old);
             }
         }
@@ -332,8 +338,9 @@ impl RandomCheckinStore {
         if prev.is_some_and(|r| r.status == "ok" && status != "ok") {
             return;
         }
-        cfg.records.entry(today).or_default().insert(
-            key,
+        let day_map = cfg.records.entry(today).or_default();
+        day_map.insert(
+            key.clone(),
             RandomCheckinDayRecord {
                 status: status.into(),
                 message: message.chars().take(240).collect(),
@@ -342,6 +349,15 @@ impl RandomCheckinStore {
                 fail_kind: fail_kind.into(),
             },
         );
+        // v0.2.544：单日记录容量上限；淘汰字典序最旧且非本次写入的 key，保证刚写入项保留。
+        if day_map.len() > MAX_OUTCOMES_PER_DAY {
+            let mut keys: Vec<String> = day_map.keys().cloned().collect();
+            keys.sort();
+            let drop_n = day_map.len() - MAX_OUTCOMES_PER_DAY;
+            for old in keys.into_iter().filter(|k| k.as_str() != key.as_str()).take(drop_n) {
+                day_map.remove(&old);
+            }
+        }
         let _ = self.save(cfg);
     }
 
@@ -971,5 +987,67 @@ mod tests {
         assert_eq!(got, want);
         // 空账号列表返回空排期，不 panic。
         assert!(plan_today_minutes("qoder", &[], "2026-12-27").is_empty());
+    }
+
+    #[test]
+    fn v544_save_keeps_newest_seven_days_and_record_outcome_caps_today() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_rc_v544_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = RandomCheckinStore::open_lazy(&dir);
+        assert!(!store.is_enabled());
+
+        // 1) 记录表容量上限：同一天对同一账号连续 700 次 record_outcome，
+        //    当日映射保留最近写入的 MAX_OUTCOMES_PER_DAY 条（不超上限），且新 key 都在。
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let mut cfg = RandomCheckinConfig { enabled: true, ..Default::default() };
+        cfg.records.insert(today.clone(), HashMap::new());
+        store.save(cfg).unwrap();
+        assert!(store.is_enabled());
+        for k in 0..700usize {
+            store.record_outcome(&format!("p{k:03}"), "u", true, "ok");
+        }
+        let g = store.get();
+        let day_map = g.records.get(&today).expect("today map exists");
+        // 700 条写入 + 上限 512：淘汰字典序最小的 188 条 p000..p187，p188..p699 保留。
+        assert_eq!(day_map.len(), MAX_OUTCOMES_PER_DAY, "当日记录条数应钳到上限");
+        assert!(day_map.contains_key("p188:u"), "第 189 条（下标 188）应保留");
+        assert!(day_map.contains_key("p699:u"), "最后写入的 key 必须保留");
+        assert!(!day_map.contains_key("p187:u"), "第 188 条（下标 187）应被淘汰");
+        assert!(!day_map.contains_key("p000:u"), "最早的 key 被淘汰");
+
+        // 2) 最近 7 天：days 超过 7 天时按日期升序丢弃最旧的，只保留最新的 7 个日期。
+        // 先清空当日映射以隔离上一步 700 条记录。
+        let mut many = RandomCheckinConfig { enabled: true, ..Default::default() };
+        for d in 1..=10 {
+            let mut m = HashMap::new();
+            m.insert(
+                format!("q:u{d}"),
+                RandomCheckinDayRecord {
+                    status: "ok".into(),
+                    message: String::new(),
+                    hhmm: "09:00".into(),
+                    at: String::new(),
+                    fail_kind: String::new(),
+                },
+            );
+            many.records.insert(format!("2026-12-{d:02}"), m);
+        }
+        store.save(many).unwrap();
+        let kept = store.get();
+        assert_eq!(kept.records.len(), 7);
+        for d in 1..=3 {
+            assert!(!kept.records.contains_key(&format!("2026-12-{d:02}")), "最旧的日期应被淘汰: {d}");
+        }
+        for d in 4..=10 {
+            assert!(kept.records.contains_key(&format!("2026-12-{d:02}")), "最新的日期必须保留: {d}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
