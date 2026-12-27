@@ -422,14 +422,17 @@ mod tests {
         only_last[1098] = b'Z';
         assert_eq!(find(&only_last, b"ZZa"), None);
         assert_eq!(find(&only_last, b"ZZa"), naive(&only_last, b"ZZa"));
-        // 末尾之前 2 字节出现 `ZZ`，needle 以 `ZZ` 结尾应命中，needle 以 `ZZa` 结尾则不命中。
+        // 末尾之前 2 字节出现 `ZZ`（1095 是 `a`、1098 也是 `a`），needle `aZZ` 与 `aZZa` 都应在 1095 命中；
+        // `aZZaZ` 因 1099 是 `a` 不命中（v0.2.540 首轮 CI 失败后修正：原断言把 `aZZa` 误写成 None）。
         let mut pair = vec![b'a'; 1100];
         pair[1096] = b'Z';
         pair[1097] = b'Z';
         assert_eq!(find(&pair, b"aZZ"), Some(1095));
         assert_eq!(find(&pair, b"aZZ"), naive(&pair, b"aZZ"));
-        assert_eq!(find(&pair, b"aZZa"), None);
+        assert_eq!(find(&pair, b"aZZa"), Some(1095));
         assert_eq!(find(&pair, b"aZZa"), naive(&pair, b"aZZa"));
+        assert_eq!(find(&pair, b"aZZaZ"), None);
+        assert_eq!(find(&pair, b"aZZaZ"), naive(&pair, b"aZZaZ"));
 
         // 高字节值（rank 0、彼此并列取最后）在长 hay 上仍与普通搜索一致。
         let mut raw = vec![0xFFu8; 1500];
