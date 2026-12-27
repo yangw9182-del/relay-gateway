@@ -1936,10 +1936,11 @@ mod tests {
         let r10 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(10.0, 40.0));
         let (_, fx10) = v560_failonly_geom(r10);
         assert!((v560_failonly_room(r10, 0.0, fx10) - (-15.0)).abs() < 1e-4);
-        // NaN 右缘 / NaN 预留：room 归 0（不绘制标签），不 panic。
+        // NaN 右缘：r.max.x − 0 − 25 为 NaN，room 归 0（不绘制标签），不 panic。
         let rnan2 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::NAN, 40.0));
         assert_eq!(v560_failonly_room(rnan2, 0.0, 25.0), 0.0);
-        assert_eq!(v560_failonly_room(r, f32::NAN, fx), 0.0);
+        // NaN 预留按 0（不预留）处理：460 − 0 − 125 = 335（与 link_reserve = 0 同）。
+        assert_eq!(v560_failonly_room(r, f32::NAN, fx), 335.0);
     }
 
     #[test]
