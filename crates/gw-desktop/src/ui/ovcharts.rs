@@ -1,4 +1,13 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.558：图表第六十二轮低风险打磨（复核 v0.2.557 无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.557 未回退：line_plot_degenerate（约 L2509-2511）、vbar_peak_idx / vbar_peak_pill_allowed / vbar_bar_h
+//!   （约 L2515-2543）、line_tip_place_y（约 L2548-2552）均在原位、行为不变；
+//! - 环形图悬停角度归一抽成纯函数 donut_angle_rel（约 L2034-2038），去掉原第二段恒不触发的冗余归一，值域仍为 [-90, 270)；
+//! - 环形图悬停段命中抽成纯函数 donut_seg_hit（约 L2044-2046）并改为半开区间 [from, to)，与 hbar / vbar / 明细行同口径：
+//!   指针恰落在相邻段共用端点时归后一段（旧闭区间归前一段），常规非端点角度逐位不变；
+//! - 折线悬停绘图区命中抽成纯函数 plot_hover_hit（约 L2732-2734），line_chart_impl / line_chart2_impl 共用并改为半开区间
+//!   [min, max)：指针恰在绘图区右缘 / 底缘不再误命中末点（旧 plot.contains 闭区间），常规绘图区内逐位不变；
+//! - 新增纯逻辑单测 2 项覆盖 donut_angle_rel / donut_seg_hit 归一与半开边界、plot_hover_hit 四边与 NaN 边界，不引入 egui 运行期依赖。
 //! v0.2.557：图表第六十一轮低风险打磨（复核 v0.2.556 无回归；不新增 egui::Id / request_repaint 字面量，无新增常驻重绘）——
 //! - 复核 v0.2.556 未回退：line_plot_geom（约 L2517-2526）、axis_x_every / axis_x_last_fits（约 L2530-2542）、tip_place_x（约 L2711-2718）
 //!   均在原位、行为不变；
@@ -2020,6 +2029,22 @@ fn donut_share(v: f64, total: f64, total_finite: bool, max_seg: f64, norm_sum: f
     }
 }
 
+/// v0.2.558：环形图悬停角度归一（纯逻辑，便于单测）—— atan2 角度（度）小于 −90° 时 +360°，值域 [-90, 270)；
+/// 去掉旧内联第二段恒不触发的 `if rel < -90.0 { rel += 360.0; }`；NaN / ±Inf 原样返回（比较恒 false，不误命中）。
+fn donut_angle_rel(raw: f32) -> f32 {
+    let mut a = raw;
+    if a < -90.0 {
+        a += 360.0;
+    }
+    a
+}
+
+/// v0.2.558：环形图悬停段命中（纯逻辑，便于单测）—— 半开区间 [from, to)，与 hbar v0.2.511 / vbar v0.2.512 / 明细行 v0.2.557 同口径：
+/// 指针恰落在相邻段共用端点时归后一段（旧闭区间归先遍历到的前一段）；NaN 恒不命中。
+fn donut_seg_hit(rel: f32, from: f32, to: f32) -> bool {
+    rel >= from && rel < to
+}
+
 /// 环形图：底部全集环 + 平涂分段 + 圆角端点发光帽 + 中心大读数 / 小副文；悬停某段时该段加亮并在中心切换显示段值。
 pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f64, Color32)], center_main: &str, center_sub: &str, col: &Colors) {
     let dark = col.dark;
@@ -2105,13 +2130,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         let hover_pad = 4.0 + 2.1 * (dark_boost(col) - 1.0).clamp(0.0, 1.0);
         let d = hp.distance(center);
         if (d - radius).abs() <= sw * 0.5 + hover_pad {
-            let mut ang = (hp.y - center.y).atan2(hp.x - center.x).to_degrees();
-            if ang < -90.0 {
-                ang += 360.0;
-            }
-            // 转换到 [-90, 270) 区间
-            let mut rel = ang;
-            if rel < -90.0 { rel += 360.0; }
+            // v0.2.558：角度归一走纯逻辑 donut_angle_rel（归一为 [-90, 270)，去掉原第二段冗余归一）。
+            let rel = donut_angle_rel((hp.y - center.y).atan2(hp.x - center.x).to_degrees());
             // v0.2.505：两段 hover 优先级 —— 单指针只命中唯一正段（命中段 led 中心读数），
             // 指针落在段间 2.2° 缝隙时吸附角度最近的可见段（避免缝隙处高亮闪烁 / 无响应）。
             let mut best_gap = f32::INFINITY;
@@ -2124,7 +2144,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                     continue;
                 }
                 let (from, to) = angles[i];
-                if rel >= from && rel <= to {
+                // v0.2.558：段命中走半开区间纯逻辑 donut_seg_hit（端点归属后一段，不再与相邻段重叠优先前段）。
+                if donut_seg_hit(rel, from, to) {
                     hover_seg = Some(i);
                     break;
                 }
@@ -2706,6 +2727,12 @@ fn tip_place_x(rect: Rect, plot: Rect, hx: f32, tip_w: f32) -> f32 {
     }
 }
 
+/// v0.2.558：折线图悬停绘图区命中（纯逻辑，便于单测）—— 半开区间 [plot.min, plot.max)，与 hbar v0.2.511 / vbar v0.2.512 同口径：
+/// 指针恰在绘图区右缘 / 底缘不命中（旧 plot.contains 闭区间会误命中末点）；NaN 恒不命中。
+fn plot_hover_hit(plot: Rect, hp: Pos2) -> bool {
+    hp.x >= plot.min.x && hp.x < plot.max.x && hp.y >= plot.min.y && hp.y < plot.max.y
+}
+
 #[allow(clippy::too_many_arguments)]
 fn line_chart_impl(
     p: &Painter,
@@ -2826,7 +2853,8 @@ fn line_chart_impl(
     }
     // 悬停：准线 + 数据点 + 玻璃读数浮层
     if let Some(hp) = p.ctx().pointer_hover_pos() {
-        if plot.contains(hp) {
+        // v0.2.558：绘图区命中走半开区间纯逻辑 plot_hover_hit（右 / 下边界不误命中末点）。
+        if plot_hover_hit(plot, hp) {
             touch_repaint(p);
             let i = (((hp.x - plot.min.x) / plot.width().max(1.0)) * (n - 1) as f32).round() as usize;
             let i = i.min(n - 1);
@@ -3052,7 +3080,8 @@ fn line_chart2_impl(
     }
     // 悬停：准线 + 双发光点 + 玻璃浮层双读数
     if let Some(hp) = p.ctx().pointer_hover_pos() {
-        if plot.contains(hp) {
+        // v0.2.558：绘图区命中走半开区间纯逻辑 plot_hover_hit（与单线折线图同口径）。
+        if plot_hover_hit(plot, hp) {
             touch_repaint(p);
             let i = ((((hp.x - plot.min.x) / plot.width().max(1.0)) * (n - 1) as f32).round() as usize).min(n - 1);
             let hx = okr[i].x;
@@ -3885,5 +3914,50 @@ mod tests {
         assert_eq!(vbar_bar_h(5.0, 0.0, 80.0), 0.0);
         assert_eq!(vbar_bar_h(5.0, -2.0, 80.0), 0.0);
         assert_eq!(vbar_bar_h(5.0, f64::NAN, 80.0), 0.0);
+    }
+
+    #[test]
+    fn donut_angle_rel_and_seg_hit_half_open_boundaries() {
+        // 角度归一：[-90, 270) 原样；小于 −90 的负角 +360 转入 [180, 270) 象限。
+        assert_eq!(donut_angle_rel(-90.0), -90.0);
+        assert_eq!(donut_angle_rel(0.0), 0.0);
+        assert_eq!(donut_angle_rel(269.5), 269.5);
+        assert_eq!(donut_angle_rel(-90.5), 269.5);
+        assert_eq!(donut_angle_rel(-180.0), 180.0);
+        assert_eq!(donut_angle_rel(-179.5), 180.5);
+        // 极值不 panic / 不误命中：NaN 比较恒 false 原样返回；±Inf 中 +Inf 原样、-Inf +360 仍为 -Inf。
+        assert!(donut_angle_rel(f32::NAN).is_nan());
+        assert_eq!(donut_angle_rel(f32::INFINITY), f32::INFINITY);
+        assert_eq!(donut_angle_rel(f32::NEG_INFINITY), f32::NEG_INFINITY);
+        // 段命中半开区间 [from, to)：相邻段 [−90, 0) 与 [0, 90) 在共用端点 0 只有后一段命中。
+        assert!(!donut_seg_hit(0.0, -90.0, 0.0));
+        assert!(donut_seg_hit(0.0, 0.0, 90.0));
+        assert!(donut_seg_hit(-90.0, -90.0, 0.0));
+        assert!(donut_seg_hit(-0.1, -90.0, 0.0));
+        assert!(!donut_seg_hit(90.0, 0.0, 90.0));
+        // 归一后的满环末段端点 270 不再出现（atan2 值域归一后在 [-90, 270)），rel = 269.9 靠近末段上界。
+        assert!(donut_seg_hit(donut_angle_rel(-90.1), 180.0, 270.0));
+        // 负零与 0.0 在 >= / < 比较下等价；NaN 恒不命中。
+        assert!(donut_seg_hit(-0.0, 0.0, 90.0));
+        assert!(!donut_seg_hit(f32::NAN, -90.0, 270.0));
+    }
+
+    #[test]
+    fn plot_hover_hit_is_half_open_and_rejects_nan() {
+        let plot = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 80.0));
+        // 内部命中。
+        assert!(plot_hover_hit(plot, Pos2::new(60.0, 50.0)));
+        // 左 / 上边界属半开区间起点，命中；右 / 下边界属下一区域，不命中（旧 plot.contains 闭区间会命中）。
+        assert!(plot_hover_hit(plot, Pos2::new(10.0, 20.0)));
+        assert!(plot_hover_hit(plot, Pos2::new(109.9, 79.9)));
+        assert!(!plot_hover_hit(plot, Pos2::new(110.0, 50.0)));
+        assert!(!plot_hover_hit(plot, Pos2::new(60.0, 80.0)));
+        assert!(!plot_hover_hit(plot, Pos2::new(110.0, 80.0)));
+        // 外侧 0.1px 不命中。
+        assert!(!plot_hover_hit(plot, Pos2::new(9.9, 50.0)));
+        assert!(!plot_hover_hit(plot, Pos2::new(60.0, 19.9)));
+        // NaN 坐标恒不命中。
+        assert!(!plot_hover_hit(plot, Pos2::new(f32::NAN, 50.0)));
+        assert!(!plot_hover_hit(plot, Pos2::new(60.0, f32::NAN)));
     }
 }

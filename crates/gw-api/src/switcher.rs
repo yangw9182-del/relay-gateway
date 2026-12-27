@@ -441,9 +441,11 @@ fn parse_bulk_clipboard_with(
         for m in url_re.find_iter(trimmed) {
             // 粘贴文本里 URL 常紧跟句末/括号标点（`见(https://api.example.com/v1)。`），
             // 不剥掉会让生成的 base_url 带上 `)`/`。` 导致后续请求 404；剥完为空则跳过。
-            let cleaned = m
-                .as_str()
-                .trim_end_matches([',', ';', '.', ')', ']', '}', '。', '，', '；', '、']);
+            // v0.2.558：补剥英文句末 `:` `!` `?`（如 `url: https://...` 行尾、英文问句），
+            // 避免生成的 base_url 带尾随标点；`//` / `:port` 在中间不受影响。
+            let cleaned = m.as_str().trim_end_matches([
+                ',', ';', '.', ')', ']', '}', ':', '!', '?', '。', '，', '；', '、',
+            ]);
             if !cleaned.is_empty() {
                 current_url = Some(cleaned.to_string());
             }
@@ -630,5 +632,32 @@ mod tests {
         // 未知 / 仅空白的 ide 仍报错，且错误消息保留原始输入。
         assert!(ide_data_dir("  ").is_err());
         assert!(ide_data_dir(" vscode ").unwrap_err().contains(" vscode "));
+    }
+
+    // ---- v0.2.558：批量粘贴 URL 尾随英文冒号 / 感叹号 / 问号一并剥离 ----
+    #[test]
+    fn v558_bulk_clipboard_strips_trailing_colon_bang_and_question_from_urls() {
+        let sample = "\
+key: https://a.example.com/v1:
+see https://b.example.com/v1!
+what https://c.example.com/v1? ok
+port https://d.example.com:8443/v1
+sk-proj-abcdef1234567890";
+        let items = parse_bulk_clipboard_text(sample);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].url.as_deref(),
+            // 行内按出现顺序扫描，最后一个 URL 生效（既有行为）；端口冒号保留。
+            Some("https://d.example.com:8443/v1")
+        );
+        let one = parse_bulk_clipboard_text("https://e.example.com/v1:\nsk-proj-abcdef1234567890");
+        assert_eq!(one[0].url.as_deref(), Some("https://e.example.com/v1"));
+        let bang = parse_bulk_clipboard_text("https://f.example.com/v1!\nsk-proj-abcdef1234567890");
+        assert_eq!(bang[0].url.as_deref(), Some("https://f.example.com/v1"));
+        let q = parse_bulk_clipboard_text("https://g.example.com/v1?\nsk-proj-abcdef1234567890");
+        assert_eq!(q[0].url.as_deref(), Some("https://g.example.com/v1"));
+        // 正常纯 URL 与带查询串的 URL 逐字节不变。
+        let plain = parse_bulk_clipboard_text("https://h.example.com/v1?x=1\nsk-proj-abcdef1234567890");
+        assert_eq!(plain[0].url.as_deref(), Some("https://h.example.com/v1?x=1"));
     }
 }

@@ -290,17 +290,26 @@ pub fn flag(extra: &serde_json::Map<String, Value>, key: &str) -> bool {
 /// 读组级并发上限：`extra["max_inflight"]`（账号级）与 `extra["max_group_inflight"]`。
 ///
 /// 返回 `(账号级上限, 组级上限)`，0 表示不限制。
+fn cap_u32(extra: &serde_json::Map<String, Value>, key: &str, max: u64) -> u32 {
+    // v0.2.558：除非负整数外也接受整值浮点（1.0 / 8e0，旧写法 as_u64 为 None 会静默落回
+    // 0=不限制）；负数、小数、NaN/Inf 与字符串仍按不限制处理，取值统一夹紧到 max。
+    match extra.get(key) {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                    .map(|f| f.min(max as f64) as u64)
+            })
+            .unwrap_or(0)
+            .min(max) as u32,
+        _ => 0,
+    }
+}
+
 pub fn inflight_caps(extra: &serde_json::Map<String, Value>) -> (u32, u32) {
-    let acct = extra
-        .get("max_inflight")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(64) as u32;
-    let group = extra
-        .get("max_group_inflight")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(4096) as u32;
+    let acct = cap_u32(extra, "max_inflight", 64);
+    let group = cap_u32(extra, "max_group_inflight", 4096);
     (acct, group)
 }
 
@@ -791,5 +800,35 @@ mod tests {
         // 边界：now 接近 u64::MAX 时 next_ok_ms 饱和不回绕。
         note_ok_in(&mut m, "g", "sat", u64::MAX - 1);
         assert_eq!(m[&("g".into(), "sat".to_string())].next_ok_ms, u64::MAX);
+    }
+
+    // ---- v0.2.558：inflight_caps 容忍整值浮点并保持原夹紧边界 ----
+    #[test]
+    fn v558_inflight_caps_accepts_integral_floats_and_rejects_non_integral() {
+        let mut m = serde_json::Map::new();
+        // 旧写法：3 -> 3；1.0 旧为 0（不限制），新为 1。
+        m.insert("max_inflight".into(), serde_json::json!(3));
+        m.insert("max_group_inflight".into(), serde_json::json!(8.0));
+        assert_eq!(inflight_caps(&m), (3, 8));
+        // 越界浮点仍夹紧到上界。
+        m.insert("max_inflight".into(), serde_json::json!(64.0));
+        m.insert("max_group_inflight".into(), serde_json::json!(5000.0));
+        assert_eq!(inflight_caps(&m), (64, 4096));
+        // 小数 / 负数 / 字符串 / 布尔 / 超 f64 范围整数都视为不限制。
+        for bad in [
+            serde_json::json!(2.5),
+            serde_json::json!(-1),
+            serde_json::json!(-1.0),
+            serde_json::json!("3"),
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!(u64::MAX),
+        ] {
+            m.insert("max_inflight".into(), bad.clone());
+            m.insert("max_group_inflight".into(), bad);
+            assert_eq!(inflight_caps(&m), (0, 0));
+        }
+        // 缺键 / 空 map 仍为 (0, 0)。
+        assert_eq!(inflight_caps(&serde_json::Map::new()), (0, 0));
     }
 }

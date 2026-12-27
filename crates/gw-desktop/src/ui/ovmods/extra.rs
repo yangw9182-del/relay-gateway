@@ -25,6 +25,7 @@
 //! v0.2.554：复核本文件全部积木的加载态判据、窄卡截断、悬停提示与投影色（均已走 `col.shadow_ink`），未发现新的溢出或误报缺口，本轮无代码改动（Id 构造保持 15 处、不新增常驻重绘）。
 //! v0.2.555：细节打磨 —— 最近调用统计胶囊窄卡被截断时左端「+N」改按「总枚数 − 实际已绘制枚数」计算（旧版按后续各项各自宽度判定，被截断项较宽而其后较窄胶囊仍放得下时会少计）；热门调度在无 routes 回退站点活号排序、站点名为空时图例兜底「（未知站点）」，与其余明细「（未知模型）」同口径（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.557：细节打磨 —— 签到概览脚注发丝分隔线判据与实际绘制对齐（仅剩普通 Token 徽章时改按实测字体宽 + 徽章内边距 + 右缘 4px 安全距预检，旧版固定 120px 与实测宽不一致，临界宽度会画出发丝线却无一枚徽章；有运行中 / 降级 / 站点进度时判据不变）；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
+//! v0.2.558：边界缺陷修补（1 处）—— 柱状条模式（mode_chart bar 分支）的 hbar 改用底缘裁剪到内容区 body 的 painter（左右 / 上缘保留外层既有 expand(1.0)）：hbar 末行中心通过 `row_h * 0.28` 阈值后行高亮 / 轨道 / 数据条 / 柔光可越过 body 底缘至多约 0.22 * row_h（5.28px），外层仅裁到 body.expand(1.0) 拦不住，越界会侵入页脚分隔线与链接交互带；常规满行完全落在 body 内时绘制结果不变，不影响 column / donut / line / detail 模式；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -640,7 +641,12 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             }
         }
         _ => {
-            ch::hbar(p, body, rows, col, 24.0);
+            // v0.2.558：柱状条模式底缘裁剪到内容区 body（左右 / 上缘保留外层既有 expand(1.0)）——
+            // hbar 末行中心通过「row_h * 0.28」阈值后，其行高亮 / 轨道 / 数据条可越过 body 底缘至多约 0.22 * row_h（5.28px），
+            // 外层裁剪只看 body.expand(1.0) 拦不住，越界部分会侵入页脚分隔线与链接交互带；常规满行完全在 body 内时绘制结果不变。
+            let bar_clip = Rect::from_min_max(Pos2::new(body.min.x - 1.0, body.min.y - 1.0), Pos2::new(body.max.x + 1.0, body.max.y));
+            let cp = p.with_clip_rect(bar_clip);
+            ch::hbar(&cp, body, rows, col, 24.0);
         }
     }
 }

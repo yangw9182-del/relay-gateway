@@ -1,4 +1,14 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.558：图表第六十二轮低风险打磨（复核 v0.2.557 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.557 未回退：traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits / detail_tip_cmp_fits
+//!   （约 L1240-1252）均在原位、行为不变；pct_clamp（约 L1182-1189）、fmt_pct1、req_total_or_sum、bar_bucket_step 等无回退；
+//! - health 条形视图 SLA「请求成功率 / 商汤主力承接」读数的非有限与越界复核：
+//!   · sla_rate_b 改走 pct_clamp（有限 0–100 逐位不变）：后端 success_pct 越界（如 120 / -5）时旧式直接写入读数与 bar 主值；
+//!   · sla_share_b 改走 pct_clamp：旧式后端 primary_share_pct > 100 时读数「120.0%」而「他站」夹为 0%，主读数与副读数自相矛盾；
+//!   · 「他站 / 其余站点合计」抽成纯逻辑 sla_share_rest（约 L1257-1259，(100 − 主力份额) 夹紧 0–100 并归 +0.0），两处共用；
+//! - health 明细视图 SLA 行：整体成功率 / 主力承接 / 失败恢复率读数改走 pct_clamp；失败率抽成纯逻辑 sla_fail_show（约 L1264-1271，
+//!   fail_pct 优先，否则 100 − success_pct 兜底，统一夹紧 0–100 并归 +0.0；旧式 fail_pct > 0 时未夹紧可读 > 100%，兜底仅 .max(0) 同样可读 > 100%）；
+//! - 新增纯逻辑单测 2 项覆盖 sla_share_rest / sla_fail_show 各分支与 pct_clamp 在 SLA 百分比读数的边界，不引入 egui 运行期依赖。
 //! v0.2.557：图表第六十一轮低风险打磨（复核 v0.2.556 无回归；不新增 egui Id / request_repaint 字面量，无新增常驻重绘）——
 //! - 复核 v0.2.556 未回退：head_pill_geom / head_pill_plan（约 L338-365）、seg_slide_geom / seg_label_budget（约 L401-414）、
 //!   traffic_head_geom / bucket_compact（约 L1206-1218）均在原位、行为不变；
@@ -1242,6 +1252,24 @@ fn detail_tip_cmp_fits(by: f32, hh: f32, body_max_y: f32) -> bool {
     by + 53.0 <= body_max_y && hh >= 55.5
 }
 
+/// v0.2.558：health SLA「他站 / 其余站点合计」占比（纯逻辑，便于单测）—— (100 − 主力份额) 夹紧 0–100，非有限回落 0.0，
+/// 结果恰为 0 归 +0.0（-0.0 不再进入格式化）；常规 0–100 主力份额（含 0 / 100 端点）与旧式逐位一致。
+fn sla_share_rest(share_pct: f64) -> f64 {
+    pct_clamp(100.0 - share_pct)
+}
+
+/// v0.2.558：health 明细 SLA 失败率读数（纯逻辑，便于单测）—— fail_pct 有限且 > 0 时优先取它，否则取 100 − success_pct 兜底；
+/// 两者统一走 pct_clamp（夹紧 0–100、非有限回落 0.0、负零归 +0.0）。常规 0–100 读数与旧式逐位一致；
+/// 旧式 fail_pct > 0 未夹紧（如 250 → 读出 250.0%）且兜底仅 .max(0)（success_pct = −50 → 读出 150.0%）的越界不再出现。
+fn sla_fail_show(fail_pct: f64, success_pct: f64) -> f64 {
+    let f = fin_or_zero(fail_pct);
+    if f > 0.0 {
+        pct_clamp(f)
+    } else {
+        pct_clamp(100.0 - fin_or_zero(success_pct))
+    }
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -2412,8 +2440,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // v0.2.550：SLA 摘要字段非有限时回落 0.0（旧式 Inf 会写入「请求成功率 / 商汤主力承接」读数与浮层文案）；常规有限值逐位不变。
             let sla_att_b = fin_or_zero(jf(&sla_b, "attempts"));
             let sla_ok_b = fin_or_zero(jf(&sla_b, "ok"));
-            let sla_rate_b = fin_or_zero(jf(&sla_b, "success_pct"));
-            let sla_share_b = fin_or_zero(jf(&sla_b, "primary_share_pct"));
+            // v0.2.558：成功率 / 主力份额与 health 头部同口径走 pct_clamp（越界 / 非有限统一夹回 0–100，常规值逐位不变）。
+            let sla_rate_b = pct_clamp(jf(&sla_b, "success_pct"));
+            let sla_share_b = pct_clamp(jf(&sla_b, "primary_share_pct"));
             let mut rows = Vec::new();
             // v0.2.505：与 SLA 卡语言一致 —— 请求成功率行补「尝试级」补充浮层（成功 / 失败拆分），
             // 地区出口数行补「占活跃出口」占比列（宽布局展开、窄卡片自动隐藏）。
@@ -2441,11 +2470,13 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 )));
             }
             if sla_ok_b > 0.0 {
+                // v0.2.558：「他站 / 其余站点合计」走纯逻辑 sla_share_rest（与读数同口径夹紧 0–100，负零归 +0.0）。
+                let sla_rest_b = sla_share_rest(sla_share_b);
                 rows.push(
                     ch::Row::new("商汤主力承接", sla_share_b, format!("{sla_share_b:.1}%"), Tone::Violet.c500())
                         .with_pct(Tone::Violet.c500())
-                        .with_note(format!("他站 {:.1}%", (100.0 - sla_share_b).clamp(0.0, 100.0)))
-                        .with_hint(format!("成功请求中主力站承接占比 {sla_share_b:.1}%（其余站点合计 {:.1}%）", (100.0 - sla_share_b).clamp(0.0, 100.0))),
+                        .with_note(format!("他站 {sla_rest_b:.1}%"))
+                        .with_hint(format!("成功请求中主力站承接占比 {sla_share_b:.1}%（其余站点合计 {sla_rest_b:.1}%）")),
                 );
             }
             let site_tone = if site_ratio >= 85.0 { Tone::Green.c500() } else if site_ratio >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
@@ -2516,9 +2547,10 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // 旧式 Inf 会经 fmt_compact / {:.1} / as i64（饱和 i64::MAX）写进「整体成功率 / 成功耗时 / 失败恢复率」等行；常规有限值逐位不变。
             let sla_att = fin_or_zero(jf(&sla, "attempts"));
             let sla_ok = fin_or_zero(jf(&sla, "ok"));
-            let sla_rate = fin_or_zero(jf(&sla, "success_pct"));
+            // v0.2.558：明细 SLA 的百分比读数与 health 头部 / 条形视图统一走 pct_clamp（越界 / 非有限夹回 0–100，常规值逐位不变）。
+            let sla_rate = pct_clamp(jf(&sla, "success_pct"));
             let sla_pok = fin_or_zero(jf(&sla, "primary_ok"));
-            let sla_share = fin_or_zero(jf(&sla, "primary_share_pct"));
+            let sla_share = pct_clamp(jf(&sla, "primary_share_pct"));
             let sla_ttft = fin_or_zero(jf(&sla, "ttft_avg_ms"));
             let sla_ttft_n = fin_or_zero(jf(&sla, "ttft_n"));
             let sla_gtps = fin_or_zero(jf(&sla, "gen_tps"));
@@ -2530,17 +2562,17 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let sla_avg = fin_or_zero(jf(&sla, "ok_avg_ms"));
             let sla_rec = fin_or_zero(jf(&sla, "recovered"));
             let sla_ff = fin_or_zero(jf(&sla, "final_fail"));
-            let sla_rrate = fin_or_zero(jf(&sla, "recovery_rate_pct"));
+            let sla_rrate = pct_clamp(jf(&sla, "recovery_rate_pct"));
             let sla_fail_n = fin_or_zero(jf(&sla, "fail"));
-            let sla_fail_pct = fin_or_zero(jf(&sla, "fail_pct"));
+            // v0.2.558：明细失败率走纯逻辑 sla_fail_show（fail_pct 优先，否则 100 − 成功率兜底，统一夹紧 0–100）。
+            let sla_fail_pct = sla_fail_show(jf(&sla, "fail_pct"), jf(&sla, "success_pct"));
             let sla_avg_attempt = fin_or_zero(jf(&sla, "avg_ms"));
             let sla_detail_rate = if sla_att > 0.0 {
                 format!(
-                    "{sla_rate:.1}%（{} / {}）· 失败 {}（{:.1}%）",
+                    "{sla_rate:.1}%（{} / {}）· 失败 {}（{sla_fail_pct:.1}%）",
                     fmt_compact(sla_ok),
                     fmt_compact(sla_att),
-                    fmt_compact(sla_fail_n),
-                    if sla_fail_pct > 0.0 { sla_fail_pct } else { (100.0 - sla_rate).max(0.0) }
+                    fmt_compact(sla_fail_n)
                 )
             } else {
                 "暂无数据".to_string()
@@ -3434,5 +3466,47 @@ mod tests {
         assert!(!detail_tip_cmp_fits(100.0, 56.0, 152.9));
         assert!(!detail_tip_cmp_fits(100.0, 55.4, 200.0));
         assert!(detail_tip_cmp_fits(100.0, 55.5, 200.0));
+    }
+
+    #[test]
+    fn sla_share_rest_clamps_and_normalizes_negative_zero() {
+        // 常规份额：100 − share，逐位一致。
+        assert_eq!(sla_share_rest(0.0), 100.0);
+        assert_eq!(sla_share_rest(100.0), 0.0);
+        assert_eq!(sla_share_rest(62.5), 37.5);
+        // 越界 / 负值：夹紧 0–100（旧式仅对 100 − share 夹紧，share 本身 > 100 时读数与副读数矛盾）。
+        assert_eq!(sla_share_rest(120.0), 0.0);
+        assert_eq!(sla_share_rest(-5.0), 100.0);
+        // 非有限回落 0.0；结果恰为 0 归 +0.0（share 100 / 120 均不得带负零）。
+        assert_eq!(sla_share_rest(f64::NAN), 0.0);
+        assert_eq!(sla_share_rest(f64::INFINITY), 0.0);
+        assert_eq!(sla_share_rest(100.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(sla_share_rest(120.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(sla_share_rest(f64::NEG_INFINITY).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn sla_fail_show_prefers_clamped_fail_pct_else_complements_success() {
+        // fail_pct 有限且 > 0：直接采用（常规值逐位不变）。
+        assert_eq!(sla_fail_show(3.2, 96.8), 3.2);
+        assert_eq!(sla_fail_show(100.0, 0.0), 100.0);
+        // fail_pct 越界 > 100：夹回 100（旧式会读出 250.0%）。
+        assert_eq!(sla_fail_show(250.0, 0.0), 100.0);
+        assert_eq!(sla_fail_show(100.5, 0.0), 100.0);
+        // fail_pct 缺失 / 0 / 负数 / 非有限：走 100 − success_pct 兜底（96.8 二进制表示下 100 − 96.8 与 3.2 差 < 1e-12，浮点容差比较）。
+        assert!((sla_fail_show(0.0, 96.8) - 3.2).abs() < 1e-9);
+        assert_eq!(sla_fail_show(-1.0, 80.0), 20.0);
+        assert_eq!(sla_fail_show(f64::NAN, 80.0), 20.0);
+        assert_eq!(sla_fail_show(f64::INFINITY, 80.0), 20.0);
+        // 兜底越界：success_pct 负值 → 100 − (−50) = 150 夹回 100（旧式仅 .max(0) 会读出 150.0%）；
+        // success_pct > 100 → 100 − 120 = −20 夹回 0；success_pct 非有限按 fin_or_zero 归 0 → 100。
+        assert_eq!(sla_fail_show(0.0, -50.0), 100.0);
+        assert_eq!(sla_fail_show(0.0, 120.0), 0.0);
+        assert_eq!(sla_fail_show(0.0, 100.0), 0.0);
+        assert_eq!(sla_fail_show(0.0, f64::NAN), 100.0);
+        assert_eq!(sla_fail_show(0.0, f64::INFINITY), 100.0);
+        // 负零归 +0.0：fail_pct = -0.0 与 success_pct = 100 → 0.0（to_bits 可区分符号位）。
+        assert_eq!(sla_fail_show(-0.0, 100.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(sla_fail_show(0.0, 100.0).to_bits(), 0.0f64.to_bits());
     }
 }

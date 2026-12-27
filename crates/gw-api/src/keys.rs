@@ -403,6 +403,11 @@ impl KeyStore {
         if pats.is_empty() {
             return true;
         }
+        // v0.2.558：模型名为空 / 纯空白时不再靠 pattern 硬匹配（旧写法若 pattern 含
+        // `*` 或 `?` 会返回 true，把缺少模型名的探测/元数据请求放行）。
+        if ml.is_empty() {
+            return false;
+        }
         pats.iter()
             .any(|pl| pl == "*" || pl == &ml || glob_match(pl, &ml))
     }
@@ -644,5 +649,25 @@ mod tests {
         // 无空白 id 形态与 token 校验仍不受影响。
         assert!(matches!(store.verify_only(&tok), SubKeyAuth::Scoped { .. }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.558：model_allowed 空 / 纯空白模型名不再被通配 pattern 放行 ----
+    #[test]
+    fn v558_model_allowed_blank_model_is_denied_when_restricted() {
+        let star: Vec<String> = vec!["*".into()];
+        let any: Vec<String> = vec!["gpt-*".into(), " . ".into()];
+        // 未限制（空列表或纯空白 pattern）仍放行任意模型名。
+        assert!(KeyStore::model_allowed(&[], ""));
+        assert!(KeyStore::model_allowed(&["  ".into()], ""));
+        // 有限制时空模型名一律拒绝，即使 pattern 为通配 `*` / `gpt-*`（旧写法会误放行）。
+        assert!(!KeyStore::model_allowed(&star, ""));
+        assert!(!KeyStore::model_allowed(&star, "   \t"));
+        assert!(!KeyStore::model_allowed(&any, "  "));
+        assert!(!KeyStore::model_allowed(&["gpt-4o".into()], ""));
+        // 非空模型名常规路径不变。
+        assert!(KeyStore::model_allowed(&star, "claude-3"));
+        assert!(KeyStore::model_allowed(&any, " GPT-4o "));
+        assert!(KeyStore::model_allowed(&["gpt-4o".into()], "GPT-4o"));
+        assert!(!KeyStore::model_allowed(&["gpt-4o".into()], "claude-3"));
     }
 }

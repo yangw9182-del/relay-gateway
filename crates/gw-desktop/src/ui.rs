@@ -32,6 +32,7 @@
 //! - v0.2.555：复核 flow_rows / chip_text_fit 及两处芯片循环（take(10) / take(8) + +N 溢出胶囊）边界未发现真实缺陷，不修改；剩余写死投影色（卡片 / KPI / 空态卡 / 插件卡片落影）统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.556：复核 v0.2.555 的 `shadow_ink` 落影与 extra.rs `hot()` / `calls()` 溢出计数未发现真实缺陷，不修改；顶栏 / Logo / 接口胶囊 / 主题按钮 / 搜索框 / Toast / 主按钮悬停 / 开关滑块圆点的剩余写死投影色统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.557：细节打磨 —— 信息芯片（kv）值宽预算下限由 120px 放宽到随容器可用宽收敛（`(available_width − 64).clamp(0, 520)` 替代 `clamp(120, 520)`），极窄容器下超长值不再被迫按 120px 预算截断而顶出芯片右缘；常规宽度预算不变（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.558：边界缺陷修补（3 处）—— ① 下拉弹层（dropdown）由最长选项撑宽时的预留常量 42→46（Frame 内边距 5 + 描边 1 左右共 12，文本起笔 12、右留 22），修正预算比选项实测宽少 4px 导致最长项被 fit_text 误截掉末字补「…」；按钮更宽或触发 360 上限时不变。② 分页条页码主数字按胶囊右缘预算用 fit_text 截断（旧版只约束「/ N 页」尾注，超长页码会越出 72px 胶囊压到「上一页」），常规 1-3 位页码原文与位置完全不变，完整页码仍由胶囊悬停提示给出。③ 空态骨架条宽下限 `(available_width − 8).max(72)` 的固定 72px 改为 `.max(0.0)`，极窄容器下不再反向顶出右缘，常规宽度三档宽不变（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸语义与 tooltip 文案不变）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4272,8 +4273,10 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
     // v0.2.530：窄容器 / 大页码防溢出 —— 页码胶囊固定 72 宽，页码位数多时「/ N 页」不再伸出胶囊右缘，
     // 完整页码仍由胶囊悬停提示给出；常规宽度（1-3 位页码）文案与位置完全不变。
-    let pg_s = format!("{}", page);
     let pg_f = pt::bold_font(12.5);
+    // v0.2.558：页码主数字同样受胶囊右缘预算约束（旧版只约束「/ N 页」尾注，页码位数极多时主数字会越出胶囊压到「上一页」）；
+    // 超宽时按实测宽截断补「…」，完整页码仍由胶囊悬停提示给出；常规位数（预算内）原文与位置完全不变。
+    let pg_s = ov::fit_text(&p, &format!("{}", page), cr.width() - 19.0, &pg_f);
     let tail_s = format!("/ {} 页", pages);
     let tail_f = pt::ui_font(11.5);
     let pw1 = pt::tw(&p, &pg_s, &pg_f);
@@ -4361,7 +4364,8 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     let pulse: f32 = 0.5 + 0.5 * (ui.input(|i| i.time) as f32 * 3.0).sin();
                     let al: f32 = if col.dark { 0.05 } else { 0.035 } + (if col.dark { 0.045 } else { 0.035 }) * pulse;
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    let sk_max: f32 = (ui.available_width() - 8.0).max(72.0);
+                    // v0.2.558：骨架条宽下限由固定 72px 放宽到随内容可用宽收敛（极窄容器下不再反向顶出右缘），常规宽度三档宽不变。
+                    let sk_max: f32 = (ui.available_width() - 8.0).max(0.0);
                     for w in [180.0_f32, 280.0, 220.0] {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(w.min(sk_max), 8.0), Sense::hover());
                         ui.painter().rect_filled(r, CornerRadius::same(pt::R_SMALL), pt::a(col.muted, al * 2.2));
@@ -4874,9 +4878,11 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         p.line_segment([Pos2::new(cx, cy + 2.4), Pos2::new(cx + 4.0, cy - 2.0)], Stroke::new(1.5, ac));
     }
     // 弹层最小宽度：按钮宽度与最长选项取大，上限 360
+    // v0.2.558：最长选项预留由 42 修正为 46 —— Frame 内边距 5 + 描边 1 左右共 12，文本起笔 12、右侧保留 22，共需 46；
+    // 旧值使由最长选项撑宽的弹层预算比选项实测宽少 4px，最长项被 fit_text 误截掉末字补「…」；按钮更宽或触发 360 上限时口径不变。
     let mut pop_w = width;
     for o in options {
-        pop_w = pop_w.max(pt::tw(&p, o, &f) + 42.0);
+        pop_w = pop_w.max(pt::tw(&p, o, &f) + 46.0);
     }
     let pop_w = pop_w.min(360.0);
     // v0.2.460：弹层改用强调色混合描边 + 双层投影（远距柔影 + 近距硬影）。
