@@ -284,12 +284,18 @@ fn trim_history(history: &mut Vec<Value>) {
         .iter()
         .map(|m| m.get("content").and_then(Value::as_str).map_or(0, str::len))
         .sum();
-    while chars > HISTORY_CHAR_BUDGET && history.len() > 1 {
-        if let Some(old) = history.first() {
+    // v0.2.548：先用下标计数再一次性 drain，避免逐条 `remove(0)` 在满历史下 O(n^2) 搬移；
+    // 语义保持不变：超预算时从最老开始丢，且至少保留 1 条。
+    let mut drop_n = 0usize;
+    while chars > HISTORY_CHAR_BUDGET && history.len() - drop_n > 1 {
+        if let Some(old) = history.get(drop_n) {
             chars = chars
                 .saturating_sub(old.get("content").and_then(Value::as_str).map_or(0, str::len));
         }
-        history.remove(0);
+        drop_n += 1;
+    }
+    if drop_n > 0 {
+        history.drain(..drop_n);
     }
 }
 
@@ -917,5 +923,40 @@ mod tests {
         assert!(boundary[0]
             .1
             .contains("Credential=AK/123456é/r/s/aws4_request"));
+    }
+
+    #[test]
+    fn v548_trim_history_keeps_newest_within_cap_and_char_budget() {
+        // 算法：HISTORY_CAP=64 条，HISTORY_CHAR_BUDGET=512*1024=524288 字节
+        // （内容按 UTF-8 字节长度计，非字符串内容计 0）。先按条数从头部丢弃，
+        // 再按预算从最老开始丢，且至少保留 1 条。
+        let msg = |c: &str| json!({"role": "user", "content": c});
+
+        // 70 条每条 1 字节：先丢 70-64=6 条最老的，剩 64 条，总字节 64 <= 524288。
+        let mut h: Vec<Value> = (0..70).map(|_| msg("x")).collect();
+        trim_history(&mut h);
+        assert_eq!(h.len(), 64);
+
+        // 3 条各 200_000 字节：总数 600_000 > 524288；丢第 1 条后剩 400_000 <= 预算即停。
+        let mut h = vec![
+            msg(&"a".repeat(200_000)),
+            msg(&"b".repeat(200_000)),
+            msg(&"c".repeat(200_000)),
+        ];
+        trim_history(&mut h);
+        assert_eq!(h.len(), 2);
+        assert!(h[0]["content"].as_str().unwrap().starts_with('b'));
+        assert!(h[1]["content"].as_str().unwrap().starts_with('c'));
+
+        // 单条 600_000 字节超预算，但 len==1 时必须保留。
+        let mut h = vec![msg(&"z".repeat(600_000))];
+        trim_history(&mut h);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0]["content"].as_str().unwrap().len(), 600_000);
+
+        // 非字符串 content 计 0 字节，不触发预算裁剪，但仍受条数上限约束。
+        let mut h = vec![msg("tiny"), json!({"role": "user", "content": 7})];
+        trim_history(&mut h);
+        assert_eq!(h.len(), 2);
     }
 }

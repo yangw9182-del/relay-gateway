@@ -33,8 +33,13 @@ use serde_json::{json, Value};
 use base64::Engine as _;
 
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    // v0.2.548：容忍插件输出里夹带的 ASCII 空白（换行/制表符/空格），避免整块被误判为坏 base64。
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     base64::engine::general_purpose::STANDARD
-        .decode(s.as_bytes())
+        .decode(clean.as_bytes())
         .map_err(|e| e.to_string())
 }
 
@@ -997,5 +1002,21 @@ mod tests {
         assert_eq!(status_u16(&json!({})), 200);
         assert_eq!(status_u16(&json!({"status": "502"})), 200);
         assert_eq!(status_u16(&json!({"status": null})), 200);
+    }
+
+    #[test]
+    fn v548_b64_decode_ignores_ascii_whitespace() {
+        // 算法：先剔除 ASCII 空白（空格/\t/\r/\n），再按 STANDARD base64 解码。
+        // "aGVsbG8=" 解码为 b"hello"；空白无论插在何处都不影响结果。
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(b64_decode(" aGVs\nbG8=\t").unwrap(), b"hello");
+        assert_eq!(b64_decode("aG\r\n Vs bG8 = ").unwrap(), b"hello");
+        // 纯空白/空串 → 空字节，不是错误。
+        assert!(b64_decode("").unwrap().is_empty());
+        assert!(b64_decode(" \n\t ").unwrap().is_empty());
+        // 非法字符与缺填充仍然报错（不放宽容错）。
+        assert!(b64_decode("aGVs!G8=").is_err());
+        assert!(b64_decode("aGVsbG8").is_err());
+        assert!(b64_decode("\u{4f60}\u{597d}").is_err());
     }
 }

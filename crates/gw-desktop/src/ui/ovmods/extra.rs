@@ -18,6 +18,7 @@
 //! v0.2.545：细节打磨 —— 签到概览脚注「正在后台分批执行签到… / 降级 N 站」徽章改走既有 ch::badge_max，按卡片右缘可用宽度收敛（常规宽度几何与文案逐像素不变；极窄卡不再越过卡片右缘，截断时悬停仍给完整说明，极端放不下时整枚让位）；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 //! v0.2.546：细节打磨 —— 折线视图玻璃图例条右侧读数在超出剩余宽度时按实测宽 fit_text 截断（否则整段隐藏），不再压住左侧首标签；常规宽度完整绘制、几何与文案不变（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.547：细节打磨 —— 折线视图玻璃图例条右侧读数截断后复核实测宽（fit_text 保底「单字 + …」在极窄预算下仍略宽时整段隐藏），避免极窄卡读数压到首标签；常规宽度与既有截断结果不变（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.548：细节打磨 —— 最近调用（calls）统计胶囊窄卡被截断时左端补「+N」读数，不再静默丢弃左侧 SLA 胶囊（自右向左画、常规宽度无截断时输出不变）；环形图例表头「合计」按实际绘制的等宽 9.2pt 字实测宽预算、折线视图右侧读数预算仅在中段读数确实显示时才扣除 10px 间隙，避免中段已避让隐藏时读数仍被提前截断（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -269,11 +270,13 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     // v0.2.512：表头「合计」按可用宽度自适应 —— 窄宽（尤其补出「其余」列后）先去掉「合计」前缀，
                     // 仍放不下则隐藏，避免与左侧「占比」标签相撞溢出。
                     let hdr_rx = lr.max.x - 8.0 - all_w;
-                    let hdr_avail = hdr_rx - (lx + 14.0 + pt::tw(p, "占比", &pt::bold_font(9.8)) + 6.0);
+                    let f_tot = pt::mono_font(9.2);
+                    // v0.2.548：表头右侧「合计」改用与绘制同款的等宽 9.2pt 字实测宽（旧版按 9.8pt 粗体「占比」多扣约 1px），
+                    // 稍宽的可用空间就足以完整显示，常规宽度仍完整显示、极窄时隐藏口径不变。
+                    let hdr_avail = hdr_rx - (lx + 14.0 + pt::tw(p, "占比", &f_tot) + 6.0);
                     let tot_txt = if total > 0.0 {
                         let compact = crate::paint::fmt_compact(total);
                         let full = format!("合计 {compact}");
-                        let f_tot = pt::mono_font(9.2);
                         if pt::tw(p, &full, &f_tot) <= hdr_avail {
                             full
                         } else if pt::tw(p, &compact, &f_tot) <= hdr_avail {
@@ -292,7 +295,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         } else {
                             pt::a(pt::mix(col.muted, col.ink, 0.22), 0.94)
                         };
-                        p.text(Pos2::new(hdr_rx, hy), Align2::RIGHT_CENTER, &tot_txt, pt::mono_font(9.2), tot_c);
+                        p.text(Pos2::new(hdr_rx, hy), Align2::RIGHT_CENTER, &tot_txt, f_tot, tot_c);
                     }
                     // v0.2.511：「其余」列以竖发丝线与占比列分隔，列名随表头墨色口径；无剩余时隐藏。
                     if all_w > 0.0 {
@@ -424,7 +427,13 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // v0.2.546：窄卡防碰撞 —— 右侧读数超出图例条剩余宽度时按实测宽截断（余量不足则整段隐藏），
                 // 不再向左压住首标签；常规宽度完整绘制，文案 / 字体 / 右侧锚点不变，截断后中段读数避让按新宽度计算。
                 let val_f = pt::mono_font(9.8);
-                let val_room: f32 = (lr.width() - 30.0 - first_w - 10.0).max(0.0);
+                // v0.2.548：右侧读数预算补计与中段读数之间的 10px 间隙（仅当整个中段会被避让隐藏时才省下该间隙），
+                // 避免中段隐藏后读数仍被提前截断 / 隐藏；常规宽度下读数完整、预算充足，输出不变。
+                let mid_w_res = if mid_txt.is_empty() { 0.0 } else { mid_w };
+                let mid_left_res = lr.min.x + 20.0 + first_w + 10.0;
+                let mid_hide = !mid_txt.is_empty() && lr.max.x - 10.0 - mid_left_res < mid_w_res;
+                let gap_res = if mid_hide { 0.0 } else if mid_txt.is_empty() { 0.0 } else { 10.0 };
+                let val_room: f32 = (lr.width() - 30.0 - first_w - gap_res).max(0.0);
                 let (val_txt, vw) = if val_txt.is_empty() || vw <= val_room {
                     (val_txt, vw)
                 } else if val_room > 12.0 {
@@ -855,6 +864,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // 胶囊（标题已由通用卡片头绘制）
     // v0.2.433：统计胶囊改为 22 高、圆角 11、带微投影与顶部高光，字号加粗更醒目。
     let mut bx = r.max.x - 2.0;
+    // v0.2.548：记录左侧被截断的胶囊数，窄卡时按「完整胶囊 / 紧凑信标 / 纯文字」三档在左端补画「+N」读数，
+    // 不再静默丢弃左侧 SLA 胶囊（常规宽度无截断，输出不变）。
+    let mut dropped = 0usize;
     // v0.2.487：除 成功/失败/均耗时 外，追加 SLA 口径胶囊（商汤承接 · 首字（流式成功）· 生成速率），
     // 从右往左画，卡片太窄时循环自动截断。
     let sla = d.stats.get("sla").cloned().unwrap_or(Value::Null);
@@ -893,6 +905,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // 语义混色细描边，圆点升级三层发光信标（外晕 / 细环 / 芯点 + 白高光）。
         let pr = Rect::from_min_size(Pos2::new(bx - tw - 29.0, r.min.y + 3.0), Vec2::new(tw + 29.0, 22.0));
         if pr.min.x < r.min.x + 8.0 {
+            dropped = items.iter().filter(|(l, _)| (bx - pt::tw(p, l, &f) - 29.0) < r.min.x + 8.0).count();
             break;
         }
         bx -= tw + 33.0;
@@ -921,6 +934,49 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             f.clone(),
             pt::mix(col.ink, tcol, 0.42),
         );
+    }
+    if dropped > 0 {
+        // v0.2.548：窄卡防静默截断 —— 统计胶囊被截断时在左端补「+N」读数（沿用中性玻璃胶囊与三层信标，空间不足逐级收紧）。
+        let ov_txt = format!("+{dropped}");
+        let otw = pt::tw(p, &ov_txt, &f);
+        let gap_ov: f32 = if bx < r.max.x - 4.0 { 4.0 } else { 0.0 };
+        let room_ov: f32 = bx - gap_ov - (r.min.x + 2.0);
+        // (胶囊总宽, 文字左内距, 是否带信标)：完整 22 高胶囊 → 紧凑信标 → 纯文字；沿用同一圆角 / 描边 / 投影样式。
+        let (need_ov, tx_ov, has_ov): (f32, f32, bool) = if otw + 29.0 <= room_ov {
+            (otw + 29.0, 19.0, true)
+        } else if otw + 24.0 <= room_ov {
+            (otw + 24.0, 15.0, true)
+        } else {
+            (otw + 16.0, 8.0, false)
+        };
+        if need_ov <= room_ov {
+            let orr = Rect::from_min_size(Pos2::new(bx - gap_ov - need_ov, r.min.y + 3.0), Vec2::new(need_ov, 22.0));
+            pt::shadow(p, orr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+            pt::boxed(
+                p,
+                orr,
+                11,
+                if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) },
+                Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.80 })),
+            );
+            pt::top_hl(p, orr, 11, dark, 0.9);
+            if has_ov {
+                // 完整档信标径 5.0（中心 x = min + 11），紧凑档按 0.72 收至 3.6（中心 x = min + 8）。
+                let compact_ov = tx_ov < 19.0;
+                let br_ov: f32 = if compact_ov { 3.6 } else { 5.0 };
+                let odc = Pos2::new(orr.min.x + if compact_ov { 8.0 } else { 11.0 }, orr.center().y);
+                p.circle_filled(odc, br_ov, pt::a(col.muted, if dark { 0.18 } else { 0.13 }));
+                p.circle_stroke(odc, br_ov * 0.66, Stroke::new(1.0, pt::a(col.muted, 0.40)));
+                p.circle_filled(odc, br_ov * 0.44, pt::a(col.muted, if dark { 0.85 } else { 0.90 }));
+            }
+            p.text(
+                Pos2::new(orr.min.x + tx_ov, orr.center().y),
+                Align2::LEFT_CENTER,
+                &ov_txt,
+                f.clone(),
+                pt::a(pt::mix(col.ink, col.muted, 0.30), 0.94),
+            );
+        }
     }
     // 只看失败开关
     let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));

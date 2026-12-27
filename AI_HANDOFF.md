@@ -68212,3 +68212,37 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 本机按用户要求（2026-12-27 00:53）不再执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52112561973`，build 任务 success）完成；测试按 #[test] 计数 gw-api 259（relay 55）/ gw-runtime 351（含 11 tokio；subscriptions 9 / workbuddy 7），以 CI 日志为准；本地未复测。
 - 截图 `screen197.png`（1600×1000，已收回托盘）：运行概览页（雅白云母，v0.2.547）：顶栏 Logo、接口胶囊 127.0.0.1:8790 正常，搜索框「快速定位站点 / 模型…」+ Ctrl+K、快捷键 / 刷新 / 主题芯片「雅白云母」正常；左侧栏分组「控制中心 / 资源与签到 / 系统」与徽章「接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 13 / 签到中心 2,148 / 代理出口池 3,877」，当前「运行概览」项高亮；底部遥测卡「Rust 引擎在线 v0.2.547 / 监听地址 127.0.0.1:8790 / 连续运行 6 分 37 秒」，左下「雅白云母 / 配置目录」按钮正常；控制总览卡（服务运行中 / 号池：全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快速自检 / 测速出口 / 热重载 / 签到中心）正常；模块标题栏「模块管理 14 块」、「全部模块 / 极简视图 / 成本视图 / 运维视图 / 动效」切换正常；核心指标五瓦片（1.2 万 / 2.0 万，副文「启用 2.0 万站，存活率 57%」+ 绿色进度条；1.4 万，副文「跨全部分组池自动轮换」；3,230，副文「支持多站点模糊别名路由」；3,877，副文「库存 24 万，国内 0 节点」；今日签到 2,148 / 2.8 万，副文「普通约 1799 亿 tok · 今日…」省略号收尾不压边）标题与超大数值完整不截断；请求吞吐趋势卡（折线视图，时间窗 30 分钟选中）读数条「成功率 100% · 失败率 0% · 峰值 3 (21:14) · P95 桶 3 · 活跃均值 3/桶 · 活跃桶 5/30 · …」核心读数全部可见；视图切换「折线 / 柱状 / 条形 / 环形 / 明细」正常；Y 轴 0–3 刻度 + 虚线网格，X 轴 20:49–21:16 标签无重叠，绿色单折线 + 渐变面积 + 「峰值 3」标注与端点完整可见，脚注「成功率 100.0% · 失败率 0% · 共 13 次 · 活跃均值 3/桶 / 最新点 21:18」；健康度与出口分布卡（环形图）：中心「100%」+「成功率」完整，三层图例（通配兜底 / 代理作用域 / 签到异常），右侧「已启用 / 国内 / 2217 站」，右上胶囊「成功 100.0%」；活跃代理地区 Top 5 五行完整且右对齐总数：GB 1,405 / US 482 / 未知 460 / ID 249 / NL 123，右上「管理出口 →」；整体无回归。（注：截图前将窗口由 1938×1048 调整为 1600×1000 以免 1920×1080 屏幕裁切，本图 1600×1000；health 与 exe 版本串均为 0.2.547；抓完自动收回托盘。）
 - 本版内容（§4.650.2）：A 图表：ovmods.rs traffic 读数 rate / fail_pct 增加非有限值（NaN / Inf）兜底并夹紧 0–100（L1048-1066），traffic 明细悬停浮层第二行极窄门控 hh >= 44.0 && (w - 16.0) >= 34.0（L1849-1860）；ovcharts.rs vbar 顶部浮层标签预截断预算 l_pre: f32（L1726-1729，w_cap >= 68 用 w_cap - 19，否则 w_cap - 10，fit_text 改用 l_pre）。B 子页面：ui.rs Provider 卡片名称 trunc(&label, 24)（L1137-1138）、接入客户端名称 trunc(name, 28)（L6726-6727），既有悬停全文不变；extra.rs 折线玻璃图例右侧读数 fit_text 后按实测宽复检，超预算整段隐藏（L427-435）。C 后端：subscriptions.rs 新增 EXPLICIT_SUB_PREFIXES 11 项单表（L194-209）+ split_explicit_sub_prefix（L211-226）+ has_explicit_sub_provider_prefix（L228-232），resolve_provider_for_model 改调单表（L820-840）；relay.rs has_explicit_sub_provider_prefix 委托 gw-runtime 单表（L73-79），6 处 attempt 计数改用 attempt_u8（L2248/2359/2690/2717/2772/2835）；workbuddy.rs 新增 strip_wb_model_prefix（L322-335）并接入 prepare_wb_chat_body_ext（L353-357）；新增 3 个手算单测（relay.rs L4725-4799、subscriptions.rs L4273-4312、workbuddy.rs L864-882），#[test] gw-api 259（relay 55）/ gw-runtime 340 + 11 tokio = 351（subscriptions 9 / workbuddy 7）。
+
+## 4.651 v0.2.548：图表细节打磨第五十二轮 ＋ 子页面第五十二轮 ＋ 后端边界兜底
+
+### 4.651.1 背景
+
+- 第 52 轮继续由主会话 + 3 个并行子智能体推进（文件所有权互不重叠）：
+  - A 图表：`ui/ovcharts.rs` + `ui/ovmods.rs`；
+  - B 子页面：`ui.rs` + `ui/ovmods/extra.rs`；
+  - C 后端：`gw-api` / `gw-runtime`（未触碰 `sub_relay.rs`、`ecosystem.rs`、`app.rs`、`runtime lib.rs`、`upstream.rs`）；
+  - 主会话：审查合并、发版回填。
+- 延续用户 2026-12-27 00:53 新规：**本机不做任何 cargo 编译 / 检查 / 测试**，编译、测试、打包全部交给云端 GitHub Actions CI。
+- 保持全部既有 `egui::Id`、tooltip 文案、布局尺寸语义、19 套主题 ID、低空闲 CPU（无常驻 `request_repaint`）。
+
+### 4.651.2 改动
+
+- **A 图表（`crates/gw-desktop/src/ui/ovcharts.rs` 219709 B 3159 行 + `ui/ovmods.rs` 219245 B 2885 行）**：
+  - ovcharts.rs 文件头 L2-8 补 v0.2.548 记录；复核 v0.2.547 `l_pre` 预截断预算；`SeriesSummary::parse` 桶值循环改用既有 `clean()` 兜底（L590-594：`let o = clean(ok[i]); let f = clean(fail[i]);`，`clean` 在 L339，NaN / ±Inf / 负数 → 0.0，避免非有限值进入读数条与浮层）；`pct` 闭包（L616-625）与 summary `num` 闭包（L655-662）增加非有限值兜底：`total.is_finite() && total > 0.0 && part.is_finite()` 才做 `(part * 1000.0 / total).round() / 10.0`，结果非有限回落 0.0，`num` 非有限值退回默认值 `d`。
+  - ovmods.rs 文件头 L2-8 补 v0.2.548 记录；复核 v0.2.547 极窄门控 `(w - 16.0) >= 34.0`（约 L1867）；hero 状态胶囊标签（L506-517）新增实测宽预算 `let st_fit: f32 = (st_pill_w - 22.0).max(0.0);`，先按预算 `fit_text` 得 `st_raw`（预算 ≥ 21 才给单字 + …），再按 `pt::tw(...) <= st_fit` 复检得 `st_show`，仍超预算时 `st_show` 为空串、省略文字标签（色点与胶囊底保留），绘制处 L535-536 加 `if !st_show.is_empty()` 门控；health 请求成功率 / 失败率（L2025-2043）新增 `pct_clamp` 闭包（`is_finite()` 才 `clamp(0.0, 100.0)` 否则 0.0），`req_rate` 在无 `success_pct` 时仅当 `req_total.is_finite() && req_total > 0.0` 才算 `req_ok / req_total * 100.0` 并夹紧，`req_fail_pct` 同口径，`score = if req_total > 0.0 { rate } else { site_ratio }`；traffic 脚注总请求读数（L1576-1586）补 `if !tot_show.is_empty()` 门控，避免空串仍占位绘制。
+  - Id / repaint 计数不变（ovcharts Id 0 / repaint 1 / animate_bool 5，ovmods Id 21 / repaint 4 / animate_bool 1 / animate_value 1）。
+- **B 子页面（`crates/gw-desktop/src/ui.rs` 682938 B 11443 行 + `ui/ovmods/extra.rs` 121534 B 1806 行）**：
+  - ui.rs 文件头 L26 补 v0.2.548 记录；登录反代供应商卡片名称超长按 44 字符截断 `let sname_txt = trunc(&name, 44);`，既有悬停 `on_hover_text(format!("{} ({})", name, id))` 全文逐字不变（L6133-6136）；插件市场已安装卡片（L9205-9206）与市场卡片（L9528-9529）插件名统一 `trunc(pname, 40)`，悬停全文不变；设置页「路由与出口」卡片副注按 `settings_loaded = !settings.is_null()`（L9741）动态显示「实时生效」/「设置加载中…」（L10389-10391，复用既有 `card_title(ui, col, title, sub)` L3046）。
+  - extra.rs 文件头 L21 补 v0.2.548 记录；环形图例表头「合计」改用等宽 9.2pt 实测宽 `pt::tw(p, "合计", &f_tot)` 计入预算 `hdr_avail`（L272-298，与数值列 `f_tot = pt::mono_font(9.2)` 同口径，L269 的「占比」保持粗体 9.8 不变）；折线视图玻璃图例右侧读数间隙口径修正（L420-455）：新增 `mid_w_res` / `mid_left_res` / `mid_hide` / `gap_res`，只有中段读数确实显示时才扣 10px 间隙，`val_room: f32 = (lr.width() - 30.0 - first_w - gap_res).max(0.0)`，`fit_text` 后仍按实测宽复检隐藏；最近调用统计胶囊窄卡截断（L869 / L902-911 / L938-980）：截断时统计被丢弃的左端项数 `dropped`，循环后在右端补画 `+N` 玻璃胶囊，按可用宽 `room_ov` 三档降级（完整 22h 胶囊 + 徽章 / 紧凑徽章 / 仅文字），`compact_ov = tx_ov < 19.0`、`br_ov: f32 = if compact_ov { 3.6 } else { 5.0 }`，常规宽度 `dropped == 0` 不绘制、像素不变。
+  - Id / repaint 计数不变（ui.rs 34 含 make_persistent_id 1 / extra 15；未新增常驻重绘）。
+- **C 后端**：
+{C_TEXT}
+
+### 4.651.3 风险与回滚
+
+- 所有改动均为低风险加性修复 / 窄宽与异常值兜底；常规宽度、常规数值路径逐位不变，仅在极端窄宽或非有限数据时隐藏 / 截断 / 回落默认值。
+- 回滚：回退到 v0.2.547（`5a3241dee0703474bdbb5f4eb45ca8f64a1e56a8`）即可；无数据格式变更。
+
+### 4.651.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）

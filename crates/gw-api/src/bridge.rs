@@ -63,7 +63,8 @@ const MODELS: &[&str] = &[
 ];
 
 pub fn resolve_codearts_model(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
+    // v0.2.548：容忍模型名末尾多写的 `/`（如 `prefix/GLM-5.2/`），避免 rsplit 取到空段后误判不支持。
+    let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
@@ -360,5 +361,33 @@ mod tests {
         assert_eq!(multi["usage"]["total_tokens"], 18);
         assert_eq!(multi["choices"][0]["message"]["content"], "abcdef");
         assert_eq!(multi["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn v548_resolve_codearts_model_tolerates_trailing_slash() {
+        // 算法：raw.trim() → 去掉末尾连续 '/' → 空则 None；
+        // 否则取最后一个 '/' 后的段，转小写并删去 '-'/'_' 后查表。
+        // "prefix/GLM-5.2/" 去尾斜杠后末段为 "glm-5.2" → 归一 "glm5.2" → GLM-5.2。
+        assert_eq!(
+            resolve_codearts_model("prefix/GLM-5.2/"),
+            Some("huaweicloud-maas/GLM-5.2")
+        );
+        // 多个尾斜杠同样被剥掉；前导空白先被 trim。
+        assert_eq!(
+            resolve_codearts_model("  huaweicloud-maas/openpangu-2.0-pro//  "),
+            Some("huaweicloud-maas/openpangu-2.0-pro")
+        );
+        assert_eq!(
+            resolve_codearts_model("glm-5.2///"),
+            Some("huaweicloud-maas/GLM-5.2")
+        );
+        // 只有空白/斜杠的输入剥完为空 → None。
+        assert_eq!(resolve_codearts_model(" / "), None);
+        assert_eq!(resolve_codearts_model("///"), None);
+        // 原有正常输入不受影响。
+        assert_eq!(
+            resolve_codearts_model("glm-5.2"),
+            Some("huaweicloud-maas/GLM-5.2")
+        );
     }
 }

@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.548：图表第五十二轮细节精修（复核 v0.2.547 三处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.547：traffic 明细浮层第二行门控 (w − 16) ≥ 34（约 L1867）仍在原位、与极矮浮层同口径，无回归；
+//! - hero 状态胶囊标签（约 L506-517）：与同卡号池胶囊 bp_show（v0.2.546）同口径补实测宽复检 —— st_fit 21–22px 边界下 fit_text 保底「单字 + …」
+//!   仍可能略宽于预算 → 新增显式 st_fit: f32 / st_raw，按实测宽复检，仍超预算则省略标签（色点 / 胶囊底保留）；常规宽度像素不变；
+//! - health 请求成功率 / 失败率非有限兜底（约 L2025-2043）：新增 pct_clamp 辅助（有限且夹紧 0–100，非有限回落 0.0），
+//!   并给本地除法分支补 req_total.is_finite() 门控（对齐 traffic v0.2.547 的 rate / fail_pct 口径）；异常 req 值不再使 score 全走 Rose、胶囊读出 NaN%；
+//! - traffic 脚注总请求读数（约 L1581-1586）：与 vbar 提示行 / 明细脚注 left_txt 同口径补空串门控，tot_show 省略时不再走空文本布局调用（无像素变化）。
 //! v0.2.547：图表第五十一轮细节精修（复核 v0.2.546 四处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.546：hero 号池胶囊（约 L453-457 / L533）、traffic 环形脚注成功读数 seg_ok_bud: f32（约 L1534-1541）、
 //!   明细表头「时间」time_hdr_bud: f32（约 L1601-1608）均成立且与实测宽复检同口径、无回归；
@@ -496,14 +503,18 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // 常规宽度（left_max − lx ≥ 79px）胶囊宽与「服务运行中」整串直绘、像素不变。
         let st_avail = (left_max - lx).max(0.0);
         let st_pill_w = st_w.min(st_avail.max(24.0));
-        let st_fit = (st_pill_w - 22.0).max(0.0);
-        let st_show: String = if pt::tw(p, st_label, &pt::bold_font(11.0)) <= st_fit {
+        let st_fit: f32 = (st_pill_w - 22.0).max(0.0);
+        // v0.2.548：与同卡号池胶囊 bp_show（v0.2.546）同口径补实测宽复检 —— 边界（st_fit 21–22px）下 fit_text 保底「单字 + …」
+        // 约 21px 仍可能略宽于 st_fit、贴到胶囊右缘 → 截断结果按实测宽复检，仍超预算则省略标签（色点 / 胶囊底保留）；
+        // 常规宽度（left_max − lx ≥ 79px，st_fit ≥ 57px）文案完整放得下，像素不变。
+        let st_raw: String = if pt::tw(p, st_label, &pt::bold_font(11.0)) <= st_fit {
             st_label.to_string()
         } else if st_fit >= 21.0 {
             fit_text(p, st_label, st_fit, &pt::bold_font(11.0))
         } else {
             String::new()
         };
+        let st_show: String = if pt::tw(p, &st_raw, &pt::bold_font(11.0)) <= st_fit { st_raw } else { String::new() };
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_pill_w, pill_h));
         // v0.2.497：状态胶囊恢复语义光晕 / 微投影 / 顶部高光 / 三层光晕圆点（晕 / 环 / 芯 / 白芯）。
         let okc = col.ok();
@@ -1567,7 +1578,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let tot_budget = (body.width() - (x - body.min.x) - 8.0).max(8.0);
                     let tot_raw = fit_text(p, &tot_txt, tot_budget, &ff);
                     let tot_show: String = if pt::tw(p, &tot_raw, &ff) <= tot_budget { tot_raw } else { String::new() };
-                    p.text(Pos2::new(body.max.x - 3.0, cyf), Align2::RIGHT_CENTER, &tot_show, ff, sub_c);
+                    // v0.2.548：与 vbar 提示行（ovcharts L1792）/ 明细脚注 left_txt 同口径补空串门控 —— 极窄卡下 tot_show 省略时
+                    // 不再走一次空文本布局调用（无像素变化，仅省一次无意义的 galley 布局）。
+                    if !tot_show.is_empty() {
+                        p.text(Pos2::new(body.max.x - 3.0, cyf), Align2::RIGHT_CENTER, &tot_show, ff, sub_c);
+                    }
                 }
             }
         }
@@ -2007,17 +2022,21 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         if t > 0.0 { t } else { req_ok + req_fail }
     };
     // v0.2.500：/api/stats.req 新增 success_pct / fail_pct / total；缺失时由 ok / fail 本地计算。
+    // v0.2.548：与 traffic rate / fail_pct（v0.2.547）同口径补非有限兜底 —— f64::clamp 会原样传播 NaN，req_ok / req_fail /
+    // req_total 异常（NaN / Inf）时旧式会把 NaN 写进 req_rate / req_fail_pct，进而使 score 比较全部走 Rose、头部胶囊读出「成功 NaN%」；
+    // 改为有限且夹紧 0–100、非有限回落 0.0；常规 0–100 有限值逐位不变。
+    let pct_clamp = |v: f64| -> f64 { if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 } };
     let req_rate = if req.get("success_pct").is_some() {
-        jf(&req, "success_pct").clamp(0.0, 100.0)
-    } else if req_total > 0.0 {
-        (req_ok / req_total * 100.0).clamp(0.0, 100.0)
+        pct_clamp(jf(&req, "success_pct"))
+    } else if req_total.is_finite() && req_total > 0.0 {
+        pct_clamp(req_ok / req_total * 100.0)
     } else {
         0.0
     };
     let req_fail_pct = if req.get("fail_pct").is_some() {
-        jf(&req, "fail_pct").clamp(0.0, 100.0)
-    } else if req_total > 0.0 {
-        (req_fail / req_total * 100.0).clamp(0.0, 100.0)
+        pct_clamp(jf(&req, "fail_pct"))
+    } else if req_total.is_finite() && req_total > 0.0 {
+        pct_clamp(req_fail / req_total * 100.0)
     } else {
         0.0
     };

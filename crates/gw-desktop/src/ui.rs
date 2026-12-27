@@ -23,6 +23,7 @@
 //! - v0.2.545：细节打磨 —— 接入客户端网关地址芯片按 72 字符截断显示（网关提示逐字不变）、客户端备注为空时不渲染空刻度行且超长备注按 88 字符截断并保留全文悬停、协议芯片空值改「—」占位且超长按 24 字符截断并保留完整协议悬停；签到概览脚注徽章（extra.rs）改按右缘可用宽度收敛（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.546：细节打磨 —— Provider 登录 / 反代登录失败文案超长按 72 字符截断并给全文悬停（短文案视觉逐字不变）；登录反代授权地址补全文悬停；「当前预设」行超长按 96 字符截断并保留全文悬停；热度折线图顶部读数与首标签窄宽防碰撞（extra.rs，沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.547：细节打磨 —— Provider 名称超长按 24 字符截断、接入客户端名称超长按 28 字符截断（两者既有悬停全文与 `({id})` 提示逐字不变，短名逐字不变）；热度折线图顶部读数截断后按实测宽复检（extra.rs）；沿用既有 Id，不新增 Id / 不新增常驻重绘。
+//! - v0.2.548：细节打磨 —— 登录反代供应商卡片标题超长按 44 字符截断、插件市场已安装 / 市场卡片插件名超长按 40 字符截断（短名逐字不变，悬停提示保持完整名称 / 包名）；设置页「路由与出口」在设置尚未返回时标题副注改标「设置加载中…」不再显示「实时生效」（加载完成后仍为「实时生效」）；最近调用统计胶囊截断补「+N」、环形图例表头「合计」预算与折线读数间隙口径修正（extra.rs）；沿用既有 Id，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6129,7 +6130,10 @@ impl NativeApp {
                         );
                     }
                     ui.painter().rect_filled(tk, CornerRadius::same(2), if on { col.accent } else { pt::a(col.muted, 0.55) });
-                    ui.label(RichText::new(&name).size(14.0).strong().color(col.ink));
+                    // v0.2.548：长供应商名兜底 —— 超过 44 字符时截断显示（完整名称在既有提示里），短名逐字不变。
+                    let sname_txt = trunc(&name, 44);
+                    ui.label(RichText::new(sname_txt).size(14.0).strong().color(col.ink))
+                        .on_hover_text(format!("{} ({})", name, id));
                     let pfx = jstr(p, "prefix");
                     // v0.2.444：模型前缀改为等宽芯片（淡底 + 细边 + 顶部高光），悬停保留说明。
                     egui::Frame::new()
@@ -9198,7 +9202,8 @@ impl NativeApp {
                         }
                         let (ktone, klabel) = plugin_badge(ui, col, &kind);
                         let pname = jstr(p, "name");
-                        ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
+                        // v0.2.548：已安装插件名超过 40 字符时截断显示（悬停提示保持完整「名称 (包名)」），短名逐字不变。
+                        ui.label(RichText::new(trunc(pname, 40)).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
                         if !pkg.is_empty() {
                             egui::Frame::new()
                                 .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
@@ -9520,7 +9525,8 @@ impl NativeApp {
                                 }
                                 let (ktone, klabel) = plugin_badge(ui, col, &pkind);
                                 let pname = jstr(p, "name");
-                                ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
+                                // v0.2.548：市场插件名超过 40 字符时截断显示（悬停提示保持完整「名称 (包名)」），短名逐字不变。
+                                ui.label(RichText::new(trunc(pname, 40)).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
                                 pill(ui, col, klabel, ktone);
                                 if jbool(p, "community") {
                                     pill(ui, col, "社区", col.info());
@@ -10380,7 +10386,9 @@ impl NativeApp {
         ui.columns(2, |cols| {
             // 路由与出口
             card(&mut cols[0], col, |ui| {
-                card_title(ui, col, "路由与出口", "实时生效");
+                // v0.2.548：设置尚未返回（stats 为空）时标题副注标「设置加载中…」，不再显示「实时生效」；
+                // 下方各控件已由 v0.2.541 拦截为校验 toast 不误写配置，加载完成后副注仍为「实时生效」。
+                card_title(ui, col, "路由与出口", if settings_loaded { "实时生效" } else { "设置加载中…" });
                 let pool = jstr(&settings, "balance_pool").to_string();
                 routing_row(
                     ui,

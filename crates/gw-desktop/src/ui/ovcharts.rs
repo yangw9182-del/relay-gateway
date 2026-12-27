@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.548：图表第五十二轮细节精修（复核 v0.2.547 两处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.547：vbar 顶部浮层标签预截断 l_pre: f32（约 L1747）仍在原位，w_cap < 68 走 w_cap − 10、≥ 68 沿用 w_cap − 19，口径一致、无回归；
+//! - SeriesSummary::parse 桶值非有限兜底（约 L590-593）：旧式 `ok[i].max(0.0)` / `fail[i].max(0.0)` 对 NaN / 负数归 0 但 +Inf 原样通过，
+//!   会污染 sum_ok / sum_fail / total / peak / p95 等派生读数 → 改为复用 clean()（与下方峰值桶回退分支的 clean(ok[i]) 同口径），
+//!   NaN / ±Inf / 负数一律归 0；常规有限桶值与像素不变；
+//! - SeriesSummary::parse pct 闭包与 summary 覆盖值 num 闭包非有限兜底（约 L616-625 / L655-662）：total / part 非有限或除法溢出回落 0.0，
+//!   summary 字段缺失或为非有限值回落本地推算默认值 d（旧式原样写入 NaN / Inf）；常规有限值逐位不变。
 //! v0.2.547：图表第五十一轮细节精修（复核 v0.2.546 四处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.546：hbar 浮层 w_lab: f32（约 L1244）、vbar 柱顶气泡 bub_bud: f32（约 L1857）、vbar 刻度 tick_bud: f32（约 L1349）均在原位且口径一致、无回归；
 //! - vbar 顶部浮层标签预截断（约 L1726-1729）：新增显式 l_pre: f32，极窄浮层（w_cap < 68px）按实际起始 +6 / 右留 4 的预算 w_cap − 10 预截，
@@ -580,8 +587,10 @@ impl SeriesSummary {
         let mut ok_bn = 0usize;
         let mut fail_bn = 0usize;
         for i in 0..n {
-            let o = ok[i].max(0.0);
-            let f = fail[i].max(0.0);
+            // v0.2.548：非有限桶值兜底 —— 复用 clean()（NaN / Inf / 负数一律归 0），与下方峰值桶回退分支的 clean(ok[i]) 同口径；
+            // 旧式 max(0.0) 对 NaN / 负数同样归 0，但 +Inf 会原样通过并污染 sum / total / peak / p95 等派生读数。
+            let o = clean(ok[i]);
+            let f = clean(fail[i]);
             let t = o + f;
             if o > 0.0 {
                 ok_bn += 1;
@@ -604,9 +613,12 @@ impl SeriesSummary {
         let total = sum_ok + sum_fail;
         let active_n = active.len();
         let empty_n = n.saturating_sub(active_n);
+        // v0.2.548：pct 非有限兜底 —— total / part 非有限（NaN / Inf）或除法溢出时回落 0.0，旧式会把 NaN / Inf 原样写进
+        // success_pct / error_pct；常规有限值逐位不变。
         let pct = |part: f64| -> f64 {
-            if total > 0.0 {
-                ((part * 1000.0 / total).round()) / 10.0
+            if total.is_finite() && total > 0.0 && part.is_finite() {
+                let v = ((part * 1000.0 / total).round()) / 10.0;
+                if v.is_finite() { v } else { 0.0 }
             } else {
                 0.0
             }
@@ -640,7 +652,14 @@ impl SeriesSummary {
         };
         let s = root.get("summary").cloned().unwrap_or(Value::Null);
         if s.is_object() {
-            let num = |k: &str, d: f64| -> f64 { s.get(k).and_then(|x| x.as_f64()).unwrap_or(d) };
+            // v0.2.548：summary 覆盖值非有限兜底 —— 字段缺失或为非有限值（NaN / Inf）时回落本地推算默认值 d，
+            // 不再把非有限值透传给 out.ok / total / peak / p95 等读数；有限值逐位不变。
+            let num = |k: &str, d: f64| -> f64 {
+                match s.get(k).and_then(|x| x.as_f64()) {
+                    Some(v) if v.is_finite() => v,
+                    _ => d,
+                }
+            };
             out.ok = num("ok", out.ok);
             out.fail = num("fail", out.fail);
             out.total = num("total", out.total);

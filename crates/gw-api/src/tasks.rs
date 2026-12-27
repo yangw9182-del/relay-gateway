@@ -53,11 +53,16 @@ fn hour_ok() -> bool {
 /// 是否启用自动签到轮。**默认关**：生产环境的签到由 Python 版负责，
 /// 两个进程同时跑会对同一批站重复登录、抢状态文件。要交给 Rust 管时显式
 /// 设 `GW_CHECKIN_AUTO=1`（并先停掉 Python 侧的签到线程）。
+/// v0.2.548：布尔开关环境变量统一解析：去首尾空白并忽略 ASCII 大小写，只认 `1` / `true` / `on`。
+fn env_flag_on(raw: Option<&str>) -> bool {
+    let Some(v) = raw else {
+        return false;
+    };
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
 fn checkin_auto_on() -> bool {
-    matches!(
-        std::env::var("GW_CHECKIN_AUTO").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
-    )
+    env_flag_on(std::env::var("GW_CHECKIN_AUTO").ok().as_deref())
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -94,10 +99,7 @@ pub fn spawn_all(ctx: Ctx) {
 }
 
 fn rescue_auto_on() -> bool {
-    matches!(
-        std::env::var("GW_RESCUE_AUTO").ok().as_deref(),
-        Some("1") | Some("true") | Some("on")
-    )
+    env_flag_on(std::env::var("GW_RESCUE_AUTO").ok().as_deref())
 }
 
 /// 会话粘滞表落盘（§4.238）：60s 一次，只在表真的改过时写。
@@ -801,5 +803,26 @@ mod tests {
         assert_eq!(checkin_min_hour_from(Some("0")), 0);
         assert_eq!(checkin_min_hour_from(Some(" 8 ")), 8);
         assert_eq!(checkin_min_hour_from(Some("23")), 23);
+    }
+
+    #[test]
+    fn v548_env_flag_on_trims_and_ignores_ascii_case() {
+        // 算法：None → false；Some(raw) 先 trim 再去首尾后转 ASCII 小写，
+        // 仅 "1" / "true" / "on" 为 true，其余一律 false。
+        assert!(!env_flag_on(None));
+        assert!(!env_flag_on(Some("")));
+        assert!(!env_flag_on(Some("   ")));
+        assert!(env_flag_on(Some("1")));
+        assert!(env_flag_on(Some(" 1 ")));
+        assert!(env_flag_on(Some("true")));
+        assert!(env_flag_on(Some("TRUE")));
+        assert!(env_flag_on(Some(" On ")));
+        assert!(!env_flag_on(Some("0")));
+        assert!(!env_flag_on(Some("false")));
+        assert!(!env_flag_on(Some("off")));
+        assert!(!env_flag_on(Some("yes")));
+        assert!(!env_flag_on(Some("2")));
+        // 全角数字不是 ASCII '1'，保持 false。
+        assert!(!env_flag_on(Some("\u{ff11}")));
     }
 }
