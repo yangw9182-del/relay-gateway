@@ -1290,11 +1290,11 @@ impl NativeApp {
                                                     RichText::new(mshow.as_str())
                                                         .size(10.6)
                                                         .monospace()
-                                                        .color(if col.dark { *info } else { pt::mix(*info, col.ink, 0.30) }),
+                                                        .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) }),
                                                 )
                                                 .extend(),
                                             );
-                                            if *elided {
+                                            if elided {
                                                 mresp.on_hover_text(*ms);
                                             }
                                         });
@@ -6236,12 +6236,12 @@ impl NativeApp {
                                                 egui::Label::new(
                                                     RichText::new(mshow.as_str())
                                                         .size(10.6)
-                                                        .color(if col.dark { *info } else { pt::mix(*info, col.ink, 0.30) })
+                                                        .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) })
                                                         .monospace(),
                                                 )
                                                 .extend(),
                                             );
-                                            if *elided {
+                                            if elided {
                                                 mresp.on_hover_text(*ms);
                                             }
                                         });
