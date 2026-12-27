@@ -404,8 +404,6 @@ pub const MAX_BULK_ITEMS: usize = 500;
 
 /// 从粘贴的混合文本 / JSON / TOML / 环境变量块中提取 `(url, key)` 批量项。
 pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
-    let mut out = Vec::new();
-    let mut current_url: Option<String> = None;
     // 正则字面量是编译期常量，只会编译成功；但旧写法每次调用都重建两个 Regex，
     // 粘贴上千行 Key 时纯属白烧 CPU。这里用 OnceLock 全进程只编译一次。
     static URL_RE: OnceLock<regex::Regex> = OnceLock::new();
