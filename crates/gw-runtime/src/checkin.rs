@@ -1331,7 +1331,9 @@ impl StateStore {
                 } else {
                     let msg = &r.message;
                     if st.fail_day.as_str() == day {
-                        st.fail_n += 1;
+                        // v0.2.542：历史状态里的 `fail_n` 可被外部写成 u32::MAX，饱和累加不溢出；
+                        // 正常计数下结果与 `+= 1` 完全一致。
+                        st.fail_n = st.fail_n.saturating_add(1);
                     } else {
                         st.fail_day.set(&day);
                         st.fail_n = 1;
@@ -1344,7 +1346,8 @@ impl StateStore {
                         // 凭据级失败按"不同日期"累计：连续 3 天仍登录失败 → 判定不可恢复
                         if st.cred_day.as_str() != day {
                             st.cred_day.set(&day);
-                            st.cred_n += 1;
+                            // v0.2.542：与 fail_n 同口径饱和累加，避免畸形历史值在 debug 下 panic。
+                            st.cred_n = st.cred_n.saturating_add(1);
                         }
                     } else if is_transient(msg) {
                         // 瞬时类：不累计也不清零，只记今天见过
@@ -3478,5 +3481,57 @@ mod tests {
         };
         assert!(aux.nontarget_active("old", 1_795_615_137 + 3600));
         assert!(!aux.nontarget_active("old", u64::MAX));
+    }
+
+    #[test]
+    fn v542_apply_saturates_fail_n_and_cred_n_instead_of_overflowing() {
+        // 历史状态里被写成 u32::MAX 的计数：同日再失败不得溢出 panic / 回绕成 0。
+        let dir = ck_tmp("v542sat");
+        let p = dir.join("state.json");
+        let today = today_str();
+        let store = StateStore::open(&p);
+        let mut s0 = CheckinState::default();
+        s0.sites.insert(
+            "maxed".into(),
+            SiteState {
+                fail_day: Text(Some(today.clone())),
+                fail_n: u32::MAX,
+                cred_n: u32::MAX,
+                cred_day: Text(Some("1999-01-01".into())),
+                ..SiteState::default()
+            },
+        );
+        *store.state.lock() = Arc::new(s0);
+        store
+            .apply(&[ck_res("maxed", false, "Too Many Requests", 5)])
+            .unwrap();
+        let snap = store.snapshot();
+        let st = snap.sites.get("maxed").unwrap();
+        assert_eq!(st.fail_n, u32::MAX, "fail_n 饱和在 u32::MAX，不回绕为 0");
+        // 瞬态失败走 trans_day 分支，不动 cred_n（旧行为不变）。
+        assert_eq!(st.cred_n, u32::MAX);
+        assert_eq!(st.trans_day.as_str(), today.as_str());
+        // cooldown_until 仍按 30 分钟冷却口径写入（有限正数）。
+        assert!(st.cooldown_until > 0.0 && st.cooldown_until.is_finite());
+        // 正常计数（fail_n=1 → 2）逐位不变：先造 fail_day=today、fail_n=1。
+        let mut s1 = CheckinState::default();
+        s1.sites.insert(
+            "normal".into(),
+            SiteState {
+                fail_day: Text(Some(today.clone())),
+                fail_n: 0,
+                ..SiteState::default()
+            },
+        );
+        *store.state.lock() = Arc::new(s1);
+        store
+            .apply(&[ck_res("normal", false, "Too Many Requests", 5)])
+            .unwrap();
+        assert_eq!(store.snapshot().sites["normal"].fail_n, 1);
+        store
+            .apply(&[ck_res("normal", false, "Too Many Requests", 5)])
+            .unwrap();
+        assert_eq!(store.snapshot().sites["normal"].fail_n, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

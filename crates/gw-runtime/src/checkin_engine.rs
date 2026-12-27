@@ -381,6 +381,15 @@ fn secs_f64(v: &Value) -> Option<f64> {
     parsed.filter(|f| f.is_finite())
 }
 
+/// 路由计数 `+1`：读取旧值（缺失/非有限按 0）后饱和加一。
+///
+/// v0.2.542：旧写法 `... as i64 + 1` 在旧值已是 `i64::MAX`（例如外部把 `d_n`
+/// 写成 `9223372036854775807` 或更大数值）时会溢出 panic / 回绕成负数；
+/// 正常数值下截断口径与结果逐位不变。
+fn route_counter_next(v: Option<&Value>) -> i64 {
+    (v.and_then(secs_f64).unwrap_or(0.0) as i64).saturating_add(1)
+}
+
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -691,17 +700,17 @@ impl EngineCtx {
                 return;
             };
             let (len_key, ok_key) = if mode == "direct" { ("d_n", "d_ok") } else { ("p_n", "p_ok") };
-            let n = e.get(len_key).and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
+            let n = route_counter_next(e.get(len_key));
             e.insert(len_key.into(), json!(n));
             if ok {
-                let n_ok = e.get(ok_key).and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
+                let n_ok = route_counter_next(e.get(ok_key));
                 e.insert(ok_key.into(), json!(n_ok));
             }
             let prev = e.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
             let prev_same = prev == mode;
             if ok {
                 let ok_n = if prev_same {
-                    e.get("ok_n").and_then(secs_f64).unwrap_or(0.0) as i64 + 1
+                    route_counter_next(e.get("ok_n"))
                 } else {
                     1
                 };
@@ -715,7 +724,7 @@ impl EngineCtx {
                 }
                 _ => {
                     if prev_same {
-                        let f = e.get("fail_n").and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
+                        let f = route_counter_next(e.get("fail_n"));
                         e.insert("fail_n".into(), json!(f));
                     }
                 }
@@ -3098,5 +3107,24 @@ mod tests {
         assert_eq!(show_num(-0.0), "0");
         assert_eq!(show_num(-2.5), "-2.5");
         assert_eq!(show_num(123.456), "123.456");
+    }
+
+    #[test]
+    fn v542_route_counter_next_saturates_at_i64_max_and_keeps_normal_values() {
+        // 缺失 / 非有限 → 旧值 0 → 1（与旧 `.unwrap_or(0.0) as i64 + 1` 同口径）。
+        assert_eq!(route_counter_next(None), 1);
+        assert_eq!(route_counter_next(Some(&json!("NaN"))), 1);
+        assert_eq!(route_counter_next(Some(&json!("inf"))), 1);
+        // 正常数值：整数、字符串小数都按 `as i64` 截断后 +1。
+        assert_eq!(route_counter_next(Some(&json!(0))), 1);
+        assert_eq!(route_counter_next(Some(&json!(32))), 33);
+        assert_eq!(route_counter_next(Some(&json!(" 5.9 "))), 6);
+        // 负数仍按截断后 +1（旧行为不变：-5 → -4）。
+        assert_eq!(route_counter_next(Some(&json!(-5))), -4);
+        // 极端旧值：+1 饱和在 i64::MAX，不再溢出 panic 或回绕成负数。
+        assert_eq!(route_counter_next(Some(&json!(i64::MAX))), i64::MAX);
+        assert_eq!(route_counter_next(Some(&json!(5e30))), i64::MAX);
+        // 9e15 在 i64 范围内，等价于 9_000_000_000_000_000 + 1。
+        assert_eq!(route_counter_next(Some(&json!(9e15))), 9_000_000_000_000_001);
     }
 }

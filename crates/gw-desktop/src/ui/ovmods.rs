@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.542：图表第四十六轮细节精修（复核 v0.2.541；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.541 未回退：traffic 环形旁注卡键列实测宽复检（约 L1445-1449）、traffic 明细悬停浮层第三行（约 L1767-1773）、
+//!   health 明细行值列 / 键名实测宽复检（约 L2211-2227）均在原位；
+//! - traffic 明细时间单元格（约 L1602-1612）：极窄内容区（body.width < ~142px）下时间列预算被下限 12px 夹住（< 21px），
+//!   fit_text 保底「单字 + …」约 21px 超出 16px 裁剪窗被右缘切半截 → 截断结果按实测宽复检，仍超预算则省略时间读数（行高亮不变）；常规宽度像素不变；
+//! - traffic 明细成功数列（约 L1615-1626）：极窄内容区（body.width 98–113px，成功列预算 12–20px < 21px）下 fit_text 保底仍宽于列裁剪窗、
+//!   向左越过键列预留区 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（失败列 / 行高亮不变）；常规宽度像素不变；
+//! - traffic 环形视图成功 / 失败胶囊（约 L1342-1350）：极窄卡下无宽度约束的徽标会越过卡片右缘被裁半截 → 胶囊宽夹在可用宽（右留 2px）内，
+//!   文案按实测宽截断、仍放不下则整枚让位（走 ovcharts 新增的 ch::badge_max）；常规宽度徽标几何 / 文案像素不变。
 //! v0.2.541：图表第四十五轮细节精修（复核 v0.2.540；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.540 未回退：traffic 柱状脚注总数（约 L1489-1491）、traffic 明细悬停浮层首行 / 成功·失败行（约 L1670-1673 / L1706-1712）、
 //!   traffic 折线脚注左文（约 L1808-1809）实测宽复检均在原位；
@@ -1332,9 +1341,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if let Some(pill_l) = pill_left_x {
                 if (pill_l + 92.0 <= c.x - rad - 4.0 || !wide || !has_note) && body.height() >= 96.0 {
                     let by0 = body.min.y + 8.0;
-                    ch::badge(p, pill_l, by0, &format!("成功 {}", fmt_int(sum_ok as i64)), if dark_d { Tone::Green.c500() } else { Tone::Green.c600() }, pt::a(Tone::Green.c500(), if dark { 0.18 } else { 0.12 }));
+                    // v0.2.542：极窄卡（body 宽 < 徽标文案宽 + 22px）下无宽度约束的徽标会越过卡片右缘被裁半截 →
+                    // 徽标宽夹在可用宽（右留 2px）内，文案按实测宽截断、仍放不下则整枚让位；常规宽度徽标几何 / 文案像素不变。
+                    let b_avail: f32 = (body.max.x - 2.0 - pill_l).max(16.0);
+                    ch::badge_max(p, pill_l, by0, b_avail, &format!("成功 {}", fmt_int(sum_ok as i64)), if dark_d { Tone::Green.c500() } else { Tone::Green.c600() }, pt::a(Tone::Green.c500(), if dark { 0.18 } else { 0.12 }));
                     if by0 + 22.0 <= body.max.y - foot_h - 4.0 {
-                        ch::badge(p, pill_l, by0 + 22.0, &format!("失败 {}", fmt_int(sum_fail as i64)), if dark_d { Tone::Rose.c500() } else { Tone::Rose.c600() }, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
+                        ch::badge_max(p, pill_l, by0 + 22.0, b_avail, &format!("失败 {}", fmt_int(sum_fail as i64)), if dark_d { Tone::Rose.c500() } else { Tone::Rose.c600() }, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
                     }
                 }
             }
@@ -1588,14 +1600,28 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let row_clip = |x0: f32, x1: f32| Rect::from_min_max(Pos2::new(x0, row.min.y), Pos2::new(x1.max(x0 + 1.0), row.max.y));
                 let time_r = time_right.max(body.min.x + 7.0);
                 let tp = p.with_clip_rect(row_clip(body.min.x + 6.0, time_r));
-                let ttxt = fit_text(p, &fmt_hm(b.0), (time_r - (body.min.x + 13.0) - 2.0).max(12.0), &f);
-                tp.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, &ttxt, f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
+                // v0.2.542：极窄内容区（body.width < ~142px）下时间列预算被下限 12px 夹住（< 21px），
+                // fit_text 保底「单字 + …」约 21px 仍宽于 16px 裁剪窗被右缘切半截 → 截断结果按实测宽复检，仍超预算则省略时间读数（行高亮不变）；常规宽度像素不变。
+                let time_val = fmt_hm(b.0);
+                let time_budget: f32 = (time_r - (body.min.x + 13.0) - 2.0).max(12.0);
+                let time_raw = fit_text(p, &time_val, time_budget, &f);
+                let ttxt: String = if pt::tw(p, &time_raw, &f) <= time_budget { time_raw } else { String::new() };
+                if !ttxt.is_empty() {
+                    tp.text(Pos2::new(body.min.x + 13.0, yy), Align2::LEFT_CENTER, &ttxt, f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
+                }
                 let ok_l = (x_ok_col - dc.ok_w).max(body.min.x + 24.0);
                 let ok_r = (x_fail_col - 3.0).max(x_ok_col);
                 if ok_r > ok_l + 1.0 && x_ok_col > ok_l + 6.0 {
-                    let ok_s = fit_text(p, &fmt_int(b.1 as i64), (x_ok_col - ok_l - 2.0).max(12.0), &fm);
-                    let ok_p = p.with_clip_rect(row_clip(ok_l, ok_r));
-                    ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
+                    // v0.2.542：极窄内容区（body.width 98–113px，成功列预算 12–20px < 21px）下 fit_text 保底「单字 + …」约 21px 仍宽于列裁剪窗、
+                    // 向左越过键列预留区 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（失败列 / 行高亮不变）；常规宽度像素不变。
+                    let ok_txt = fmt_int(b.1 as i64);
+                    let ok_budget: f32 = (x_ok_col - ok_l - 2.0).max(12.0);
+                    let ok_raw = fit_text(p, &ok_txt, ok_budget, &fm);
+                    let ok_s: String = if pt::tw(p, &ok_raw, &fm) <= ok_budget { ok_raw } else { String::new() };
+                    if !ok_s.is_empty() {
+                        let ok_p = p.with_clip_rect(row_clip(ok_l, ok_r));
+                        ok_p.text(Pos2::new(x_ok_col, yy), Align2::RIGHT_CENTER, &ok_s, fm.clone(), if b.1 > 0.0 { pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }) } else { pt::a(col.muted, 0.6) });
+                    }
                 }
                 let fail_l = (x_fail_col - dc.fail_w + 2.0).max(x_ok_col + 18.0);
                 let fail_r = if show_pct { (x_pct_col - dc.pct_w - 3.0).max(x_fail_col) } else { body.max.x - 1.0 };

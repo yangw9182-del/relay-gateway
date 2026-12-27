@@ -17,6 +17,7 @@
 //! - v0.2.539：细节打磨 —— 设置页「同模型调度」配置尚未返回时不再整块空白，改出加载态卡片占位；「系统与启动」未加载时「重载配置」按钮禁用、开关点击给校验 toast 不误写配置、隐私伪装统计改「—」占位，不再显示假读数或误发设置（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.540：细节打磨 —— 监控流水未加载时「命中」胶囊改「—」占位；调用历史未加载时「结果 / 供应商」胶囊改「—」占位（加载判据前移共用）；签到中心数据未加载时点击「立即签到 / 试运行」给出校验 toast 不误发 POST；可用模型未加载时筛选芯片计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.541：细节打磨 —— 设置页「路由与出口」设置尚未返回（stats 为空）时号池 / 均衡模式 / 代理范围 / 通配回退 / 隐私伪装点击不再误写配置，改给校验 toast；出口池 stats / schemes 子块未就绪时 KPI、分布与样本卡副标题及空态改占位 / 加载中，不再显示假 0 读数与「刷新 0 秒前」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.542：细节打磨 —— 监控流水与调用历史「平均延迟」KPI 在有调用记录但 avg_ms 缺失 / 为 0 时主数字改「—」降 muted，不再显示假「0 ms」；接入客户端网关地址缺失 / 空白时芯片改「—」降 muted，网关行「已连接」计数缺失字段时回退为客户端列表实算值；监控「签到流水」余额字段缺失 / null 时改「—」降 muted，不再显示假「0.00」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6623,7 +6624,16 @@ impl NativeApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("网关地址").size(11.6).strong().color(col.muted));
-            let gw = jstr(&data, "gateway_base");
+            let gw_raw = jstr(&data, "gateway_base");
+            // v0.2.542：网关基础地址缺失 / 空白时芯片改显示「—」降 muted，不再渲染空白芯片与「网关基础地址：（…）」空提示；有地址时文案与提示逐字不变。
+            let gw_has = !gw_raw.trim().is_empty();
+            let gw_txt = if gw_has { gw_raw } else { "—" };
+            let gw_col = if gw_has { col.ink } else { col.muted };
+            let gw_tip = if gw_has {
+                format!("网关基础地址：{}（客户端接入时填写的地址）", gw_raw)
+            } else {
+                "网关基础地址尚未返回（客户端接入时填写的地址）".to_string()
+            };
             // v0.2.429：地址芯片重做 —— 9 圆角中性表面 + 微投影 + 0.95 细边，等宽 11.6 号。
             // v0.2.502：网关地址芯片补顶部玻璃受光发丝线与顶缘高光。
             let gw_chip = egui::Frame::new()
@@ -6633,11 +6643,15 @@ impl NativeApp {
                 .inner_margin(Margin::symmetric(9, 3))
                 .shadow(egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 34 } else { 12 }) })
                 .show(ui, |ui| {
-                    ui.label(RichText::new(gw).size(11.6).monospace().color(col.ink))
-                        .on_hover_text(format!("网关基础地址：{}（客户端接入时填写的地址）", gw));
+                    ui.label(RichText::new(gw_txt).size(11.6).monospace().color(gw_col))
+                        .on_hover_text(gw_tip);
                 });
             chip_lit(ui.painter(), gw_chip.response.rect, 9, col.dark);
-            let conn_n = jint(&data, "connected");
+            // v0.2.542：网关行「已连接」计数在后端未返回 connected 字段（缺失 / null）时回退为客户端列表实算的 conn_c，不再显示假 0。
+            let conn_n = match data.get("connected") {
+                Some(v) if !v.is_null() => jint(&data, "connected"),
+                _ => conn_c,
+            };
             pill(ui, col, &format!("已连接 {}", group_num(conn_n)), if conn_n > 0 { col.ok() } else { col.muted });
         });
         ui.add_space(8.0);
@@ -7132,7 +7146,8 @@ impl NativeApp {
                 }
             }
             // v0.2.530：零调用 / 均耗时缺失时平均延迟「—」降 muted、有数据仍为 ink，与调用历史 KPI 同口径。
-            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 && lg_avg > 0 { col.ink } else { col.muted });
+            // v0.2.542：均耗时缺失或为 0（avg_ms 未返回 / 为 0）时主数字也改「—」降 muted，不再在有调用记录时显示假「0 ms」；有正耗时口径不变。
+            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 && lg_avg > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 && lg_avg > 0 { col.ink } else { col.muted });
             let lg_tok_val = jint(summary, "prompt_tokens") + jint(summary, "completion_tokens");
             // v0.2.534：Token 未加载时副标题同步标加载中，不再显示「输入 0 · 输出 0」假读数（已加载零值口径不变）。
             let lg_tok_sub = if lg_unloaded {
@@ -7420,9 +7435,16 @@ impl NativeApp {
                             );
                         }
                         pt::top_hl(ui.painter(), icr, 6, col.dark, 0.55);
+                        // v0.2.542：签到后余额字段缺失 / 为 null 时改显示「—」降 muted，不再显示假「0.00」；有余额时数值与提示文案不变。
                         let rbal = jf(r, "balance");
-                        ui.label(RichText::new(format!("{:.2}", rbal)).size(12.0).color(pt::a(col.ink, 0.90)).monospace())
-                            .on_hover_text(format!("签到后余额：{:.2}", rbal));
+                        let rbal_has = matches!(r.get("balance"), Some(v) if !v.is_null());
+                        let (rbal_txt, rbal_col, rbal_tip) = if rbal_has {
+                            (format!("{:.2}", rbal), pt::a(col.ink, 0.90), format!("签到后余额：{:.2}", rbal))
+                        } else {
+                            ("—".to_string(), col.muted, "签到后余额尚未返回".to_string())
+                        };
+                        ui.label(RichText::new(rbal_txt).size(12.0).color(rbal_col).monospace())
+                            .on_hover_text(rbal_tip);
                         let rts = jint(r, "ts");
                         ui.label(RichText::new(ago(rts)).size(11.8).color(col.muted).monospace())
                             .on_hover_text(format!("相对时间：{} · 点击「签到中心」可查看完整流水", ago(rts)));
@@ -7515,7 +7537,8 @@ impl NativeApp {
                 }
             }
             // v0.2.530：零调用 / 无样本时平均延迟主数字「—」降 muted（原 col.ink 仍亮），与其余零值 KPI 弱化口径一致；有样本仍为 ink。
-            kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 && hs_avg > 0 { col.ink } else { col.muted });
+            // v0.2.542：均耗时缺失或为 0（avg_ms 未返回 / 为 0）时主数字也改「—」降 muted，不再在有历史记录时显示假「0 ms」；有正耗时口径不变。
+            kpi(&mut cols[1], col, "平均延迟", &if st > 0 && hs_avg > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 && hs_avg > 0 { col.ink } else { col.muted });
             let hs_gtps = jf(&sum, "gen_tps_avg");
             // v0.2.534：历史接口尚未返回时 Token 总量主数字显示「—」、副标题标加载中，不再显示「0 · 输入 0 · 输出 0」（已加载口径不变）。
             let hs_tok_val = if data.is_null() { "—".to_string() } else { group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")) };

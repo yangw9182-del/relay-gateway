@@ -2136,7 +2136,11 @@ impl SubStore {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| format!("Copilot 未返回 session token ({status}): {v}"))?
                     .to_string();
-                let exp = v.get("expires_at").and_then(Value::as_u64).unwrap_or(now + 1200);
+                // v0.2.542：`expires_at` 缺失时回落口径不变；极端 now 下改为饱和加法，避免溢出。
+                let exp = v
+                    .get("expires_at")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| now.saturating_add(1200));
                 let api_base = v
                     .pointer("/endpoints/api")
                     .and_then(Value::as_str)
@@ -2198,7 +2202,8 @@ impl SubStore {
                         if let Some(r) = new_rt {
                             acct.refresh_token = Some(r);
                         }
-                        acct.expires_at = Some(now + 3600);
+                        // v0.2.542：极端 now 下饱和加法（正常时间戳结果不变）。
+                        acct.expires_at = Some(now.saturating_add(3600));
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -2222,7 +2227,8 @@ impl SubStore {
                                 acct.user_id = uid;
                             }
                             acct.device = Some(dev);
-                            acct.expires_at = Some(now + 6 * 3600);
+                            // v0.2.542：同 workbuddy 分支，饱和加法。
+                            acct.expires_at = Some(now.saturating_add(6 * 3600));
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -2487,6 +2493,15 @@ pub(crate) fn apply_refresh_failure(acct: &mut SubAccount, err: &str) {
     }
 }
 
+/// `now + expires_in` 的饱和版本（epoch 秒）。
+///
+/// v0.2.542：旧写法在多处 `now + expires_in`（`expires_in` 来自上游 JSON，理论上
+/// 可被写成 u64::MAX；或 now 异常极大）会溢出 panic / 回绕到过去导致 token 立刻
+/// 被判过期反复刷新。正常时间戳下返回值与 `now + expires_in` 逐位相同。
+pub(crate) fn expires_at_after(now: u64, expires_in: u64) -> u64 {
+    now.saturating_add(expires_in)
+}
+
 /// Codex OAuth refresh_token 换新 access_token。
 async fn refresh_codex_token(
     client: &reqwest::Client,
@@ -2520,7 +2535,10 @@ async fn refresh_codex_token(
     if let Some(nr) = v.get("refresh_token").and_then(Value::as_str) {
         acct.refresh_token = Some(nr.to_string());
     }
-    acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
+    // v0.2.542：`expires_in` 缺失仍按 3600 兜底；极端 now / expires_in 下改为饱和加法，
+    // 正常值（如 3600）结果与旧写法逐位一致。
+    let exp_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+    acct.expires_at = Some(expires_at_after(now, exp_in));
     Ok(())
 }
 
@@ -2553,7 +2571,9 @@ async fn refresh_google_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?
         .to_string();
-    acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
+    // v0.2.542：同 Codex 分支，经 `expires_at_after` 饱和加法避免极端 now / expires_in 溢出。
+    let exp_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+    acct.expires_at = Some(expires_at_after(now, exp_in));
     if acct.project_id.is_none() {
         acct.project_id = fetch_codeassist_project(client, &acct.access_token).await;
     }
@@ -4223,5 +4243,21 @@ mod tests {
         assert!(view.needs_relogin);
         assert_eq!(view.relogin_reason.as_deref(), Some("old"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v542_expires_at_after_saturates_and_keeps_normal_values() {
+        // 正常口径与 `now + expires_in` 逐位相同。
+        assert_eq!(expires_at_after(1_795_615_137, 3600), 1_795_618_737);
+        assert_eq!(expires_at_after(1_795_615_137, 1200), 1_795_616_337);
+        assert_eq!(expires_at_after(1_795_615_137, 6 * 3600), 1_795_636_737);
+        assert_eq!(expires_at_after(0, 0), 0);
+        // 极端值饱和到 u64::MAX，不回绕到过去（旧写法 u64::MAX + 3600 = 3599）。
+        assert_eq!(expires_at_after(u64::MAX, 3600), u64::MAX);
+        assert_eq!(expires_at_after(u64::MAX - 100, 3600), u64::MAX);
+        assert_eq!(expires_at_after(1, u64::MAX), u64::MAX);
+        // 边界：恰好加到 u64::MAX 不丢 1。
+        assert_eq!(expires_at_after(u64::MAX - 3600, 3600), u64::MAX);
+        assert_eq!(expires_at_after(u64::MAX - 3600 - 1, 3600), u64::MAX - 1);
     }
 }

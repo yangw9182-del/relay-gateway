@@ -119,6 +119,14 @@ fn is_cred_dead(msg: &str) -> bool {
     msg.contains("凭据错") || msg.contains("登录失败")
 }
 
+/// 阶段 0 失败后的下次重试时刻：`now + 1800 * att`，全程饱和不溢出。
+///
+/// v0.2.542：`att` 来自落盘 JSON（可被外部改成极大值），旧的 `now + 1800 * att as u64`
+/// 在极端值下会溢出 panic（debug）或回绕到过去（release），导致重试节奏错乱。
+fn stage0_next_retry(now: u64, att: u32) -> u64 {
+    now.saturating_add(1800u64.saturating_mul(att as u64))
+}
+
 // ───────────────────────── 落盘状态 ─────────────────────────
 
 /// 单站抢救进度。字段名与 Python `rescue_state.json` 完全一致。
@@ -1055,8 +1063,8 @@ async fn rescue_inner(
                 r.stage = 2;
                 r.revived = true;
             } else {
-                r.att += 1;
-                r.next = now + 1800 * r.att as u64;
+                r.att = r.att.saturating_add(1);
+                r.next = stage0_next_retry(now, r.att);
                 if r.att >= STAGE0_ATT {
                     r.stage = 1;
                 }
@@ -1240,6 +1248,29 @@ mod tests {
         assert_eq!(v["sites"][0]["username"], "u1");
         assert!(v["sites"][1].get("username").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod v0542_tests {
+    use super::stage0_next_retry;
+
+    #[test]
+    fn v542_stage0_next_retry_saturates_instead_of_overflowing() {
+        // 正常路径：1800 * att 累加，结果与旧写法逐位一致。
+        assert_eq!(stage0_next_retry(1_000, 0), 1_000);
+        assert_eq!(stage0_next_retry(1_000, 1), 2_800);
+        assert_eq!(stage0_next_retry(1_000, 2), 4_600);
+        assert_eq!(stage0_next_retry(1_795_615_137, 3), 1_795_620_537);
+        // 接近 u64::MAX：饱和到 u64::MAX，不回绕到过去。
+        assert_eq!(stage0_next_retry(u64::MAX - 100, 1), u64::MAX);
+        assert_eq!(stage0_next_retry(u64::MAX, 0), u64::MAX);
+        // att 取 u32::MAX：1800 * 4294967295 = 7_730_941_131_000，加 1 仍远小于 u64::MAX。
+        assert_eq!(stage0_next_retry(1, u32::MAX), 7_730_941_131_001);
+        assert_eq!(
+            stage0_next_retry(u64::MAX - 7_730_941_131_000, u32::MAX),
+            u64::MAX
+        );
     }
 }
 

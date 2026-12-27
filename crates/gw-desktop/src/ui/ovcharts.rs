@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.542：图表第四十六轮细节精修（复核 v0.2.541；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.541 未回退：hbar 行标签实测宽复检（约 L997-1000）、vbar 峰值柱微型胶囊（约 L1577-1585）、vbar 悬停浮层标签（约 L1715-1724）均在原位；
+//! - 新增 badge_max（约 L3046-3067）：带可用宽上限的数值徽标 —— 极窄卡下徽标宽不越过 max_w（胶囊 + 文案整体落在可用区内），
+//!   文案按实测宽 fit_text 截断，截断结果仍超预算（max_w − 16 < 21px 时保底「单字 + …」放不下）则整枚让位返回 0；
+//!   旧 badge 保留为 max_w = ∞ 的包装（签名不变），常规宽度徽标几何 / 文案逐像素不变；
+//! - 配合 ovmods.rs：traffic 环形视图成功 / 失败胶囊改走 badge_max，极窄卡不再越出卡片右缘；
+//!   traffic 明细时间 / 成功数两处单元格补 fit_text 实测宽复检（预算下限 12px 在极窄内容区 < 21px）。
 //! v0.2.541：图表第四十五轮细节精修（复核 v0.2.540；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.540 未回退：hbar 悬停浮层读数（约 L1215-1216）/ 标签行（约 L1233-1234）实测宽复检、empty_state_rich 标题 / 说明（约 L2990-3005）实测宽复检均在原位；
 //! - hbar 行标签（约 L982-984）：极窄 rect（宽 80–90px，标签预算下限 8px 可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出标签裁剪窗右缘 / 压到轨道起点 →
@@ -3032,14 +3039,32 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
 
 /// 数值徽标（玻璃胶囊，返回宽度）。
 pub(super) fn badge(p: &Painter, x: f32, cy: f32, text: &str, fg: Color32, bg: Color32) -> f32 {
+    badge_max(p, x, cy, f32::INFINITY, text, fg, bg)
+}
+
+/// v0.2.542：带可用宽上限的数值徽标 —— 极窄卡下徽标宽不超过 max_w（胶囊 + 文案整体落在可用区内），
+/// 文案按实测宽 fit_text 截断，截断结果仍超预算（max_w − 16 < 21px 时保底「单字 + …」放不下）则整枚让位返回 0；
+/// 常规宽度（max_w 充裕或 INFINITY）几何 / 文案与旧 badge 逐像素一致。
+pub(super) fn badge_max(p: &Painter, x: f32, cy: f32, max_w: f32, text: &str, fg: Color32, bg: Color32) -> f32 {
     let f = pt::bold_font(10.5);
-    let w = pt::tw(p, text, &f) + 16.0;
+    let tw = pt::tw(p, text, &f);
+    let show: String = if !max_w.is_finite() || tw + 16.0 <= max_w {
+        text.to_string()
+    } else {
+        let bud: f32 = (max_w - 16.0).max(8.0);
+        let raw = super::ov::fit_text(p, text, bud, &f);
+        if pt::tw(p, &raw, &f) <= bud { raw } else { String::new() }
+    };
+    if show.is_empty() && !text.is_empty() && max_w.is_finite() {
+        return 0.0;
+    }
+    let w = if max_w.is_finite() { (pt::tw(p, &show, &f) + 16.0).min(max_w) } else { tw + 16.0 };
     let r = Rect::from_min_size(Pos2::new(x, cy - 9.5), Vec2::new(w, 19.0));
     pt::glow(p, r, 7, fg, 0.16, 6);
     pt::shadow(p, r, 7, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), 0.14));
     p.rect_filled(r, CornerRadius::same(7), bg);
     p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, pt::a(fg, 0.32)), StrokeKind::Inside);
     pt::top_hl(p, r, 7, false, 0.40);
-    p.text(r.center(), Align2::CENTER_CENTER, text, f, fg);
+    p.text(r.center(), Align2::CENTER_CENTER, &show, f, fg);
     w
 }
