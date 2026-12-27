@@ -10,6 +10,7 @@
 //! - v0.2.532：细节打磨 —— 生态与账本 KPI 零值/未加载弱化统一（成本 / Token / 平均首字）、按来源统计空态区分加载中骨架、监控签到状态未加载时副标题改写「签到快照加载中…」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.533：细节打磨 —— 接入客户端空列表补富空态提示、调用历史未加载时「历史调用 / 累计费用」副标题改标加载中、监控「近期调用」未加载时主数字显示「—」、出口池零出口时存活副标题不再误称「最近验证通过」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.534：细节打磨 —— 签到中心 KPI 未加载时主数字改「—」且副标题统一标「签到快照加载中…」；监控「平均延迟 / Token」与调用历史「平均延迟 / Token 总量」未加载时副标题同步加载中口径（Token 未加载显示「—」）；插件市场工具条窄宽可换行，运行时 / worker 徽章未加载时降 muted 显示「加载中…」不再误报安珀「未启动」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.535：细节打磨 —— 可用模型 / 插件市场未加载时四格 KPI 主数字改「—」、副标题统一标加载中（不再显示「0 / 暂无敏感暴露 / 已启用 0 · 本机 0」假读数）；生态与账本未加载时账本请求与成本 / Token 主数字改「—」、副标题标「账本加载中…」，价格表标题同步标加载中（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6784,14 +6785,28 @@ impl NativeApp {
         }
         let total_models = all_rows.len() as i64;
         let avg_spell = if total_models > 0 { spell_sum as f64 / total_models as f64 } else { 0.0 };
+        // v0.2.535：模型列表尚未返回（data 为空）时四格 KPI 主数字改「—」、副标题统一标加载中，不再显示「0 / 暂无敏感暴露」这类看似真实的读数（与签到中心 / 监控 / 调用历史未加载占位同口径）。
+        let models_loaded = !data.is_null();
         ui.columns(4, |cols| {
             // v0.2.530：模型键 / 拼写别名 / 已暴露为零（未加载或空表）时色调降 muted，与其它页零值 KPI 弱化口径统一；非零口径不变。
-            kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", group_num(alive_models)), if total_models > 0 { col.accent } else { col.muted });
-            kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), if spell_sum > 0 { col.info() } else { col.muted });
+            let m0_val = if models_loaded { group_num(total_models) } else { "—".to_string() };
+            let m0_sub = if models_loaded { format!("存活覆盖 {} 个", group_num(alive_models)) } else { "模型列表加载中…".to_string() };
+            kpi(&mut cols[0], col, "模型键", &m0_val, &m0_sub, if total_models > 0 { col.accent } else { col.muted });
+            let m1_val = if models_loaded { group_num(spell_sum) } else { "—".to_string() };
+            let m1_sub = if models_loaded { format!("平均 {:.1} 个 / 模型", avg_spell) } else { "模型列表加载中…".to_string() };
+            kpi(&mut cols[1], col, "拼写别名", &m1_val, &m1_sub, if spell_sum > 0 { col.info() } else { col.muted });
             let alive_tint = if alive_sum > 0 { col.ok() } else { col.muted };
-            kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", group_num(free_n)), alive_tint);
+            let m2_val = if models_loaded { group_num(alive_sum) } else { "—".to_string() };
+            let m2_sub = if models_loaded { format!("免费模型 {}", group_num(free_n)) } else { "模型列表加载中…".to_string() };
+            kpi(&mut cols[2], col, "存活账号", &m2_val, &m2_sub, alive_tint);
             let exp_tint = if exposed_n > 0 { col.warn() } else if total_models > 0 { col.info() } else { col.muted };
-            kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, exp_tint);
+            let m3_val = if models_loaded { group_num(exposed_n) } else { "—".to_string() };
+            let m3_sub = if models_loaded {
+                if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }
+            } else {
+                "模型列表加载中…"
+            };
+            kpi(&mut cols[3], col, "已暴露", &m3_val, m3_sub, exp_tint);
         });
         ui.add_space(6.0);
         // v0.2.485：状态筛选计数（全部 / 免费 / 已暴露 / 有存活 / 无存活）。
@@ -8352,14 +8367,33 @@ impl NativeApp {
             let ov_req = jint(&ov, "requests");
             let led_on = jbool(&ledger, "enabled");
             let led_loaded = !ledger.is_null();
-            let req_sub = if ov_req > 0 { format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0) } else { "暂无账本请求".to_string() };
-            kpi(&mut cols[0], col, "账本请求", &group_num(ov_req), &req_sub, if ov_req > 0 { col.accent } else { col.muted });
+            // v0.2.535：账本尚未返回（ledger 为空）时账本请求 / 成本 / Token 主数字改「—」、副标题统一标「账本加载中…」，
+            // 不再显示「0 / 暂无账本请求 / ≈ ¥0.0000 · 汇率 0」假读数（与平均首字既有口径一致，已加载后零值口径不变）。
+            let req_sub = if !led_loaded {
+                "账本加载中…".to_string()
+            } else if ov_req > 0 {
+                format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0)
+            } else {
+                "暂无账本请求".to_string()
+            };
+            kpi(&mut cols[0], col, "账本请求", &if led_loaded { group_num(ov_req) } else { "—".to_string() }, &req_sub, if ov_req > 0 { col.accent } else { col.muted });
             // v0.2.532：成本 / Token / 平均首字补零值与未加载弱化 —— 数值为 0 或账本尚未返回时色调降 muted，
             // 与账本请求 / 其它页零值 KPI 口径统一；非零数据口径不变（成本仍 ink、Token 仍 info、首字仍 ok）。
             let cost_usd_v = jf(&ov, "cost_usd");
-            kpi(&mut cols[1], col, "成本(USD)", &format!("${cost_usd_v:.4}"), &format!("≈ ¥{:.4} · 汇率 {}", jf(&ov, "cost_cny"), jf(&ledger, "usd_cny_rate")), if led_loaded && cost_usd_v > 0.0 { col.ink } else { col.muted });
+            let cost_val = if led_loaded { format!("${cost_usd_v:.4}") } else { "—".to_string() };
+            let cost_sub = if led_loaded {
+                format!("≈ ¥{:.4} · 汇率 {}", jf(&ov, "cost_cny"), jf(&ledger, "usd_cny_rate"))
+            } else {
+                "账本加载中…".to_string()
+            };
+            kpi(&mut cols[1], col, "成本(USD)", &cost_val, &cost_sub, if led_loaded && cost_usd_v > 0.0 { col.ink } else { col.muted });
             let tok_sum = jint(&ov, "prompt_tokens") + jint(&ov, "completion_tokens");
-            kpi(&mut cols[2], col, "Token 用量", &group_num(tok_sum), &format!("输入 {} · 输出 {}", group_num(jint(&ov, "prompt_tokens")), group_num(jint(&ov, "completion_tokens"))), if led_loaded && tok_sum > 0 { col.info() } else { col.muted });
+            let tok_sub = if led_loaded {
+                format!("输入 {} · 输出 {}", group_num(jint(&ov, "prompt_tokens")), group_num(jint(&ov, "completion_tokens")))
+            } else {
+                "账本加载中…".to_string()
+            };
+            kpi(&mut cols[2], col, "Token 用量", &if led_loaded { group_num(tok_sum) } else { "—".to_string() }, &tok_sub, if led_loaded && tok_sum > 0 { col.info() } else { col.muted });
             let ttft = jint(&ov, "avg_ttft_ms");
             let ttft_val = if led_on && ttft > 0 { format!("{} ms", group_num(ttft)) } else { "—".to_string() };
             // v0.2.532：账本未返回时副标题不再误称「账本未开启」，改标「账本加载中…」。
@@ -8373,7 +8407,10 @@ impl NativeApp {
                 let ptotal = jint(&ledger, "pricing_total").max(pricing.len() as i64);
                 // v0.2.486：价格表此前固定只渲染前 40 条且无法查找 / 排序；新增搜索、价格排序、匹配计数与展开全部。
                 let is_efilter = !self.eco_q.trim().is_empty() || self.eco_sort.min(3) > 0;
-                let psub = if is_efilter && !pricing.is_empty() {
+                // v0.2.535：账本尚未返回时标题副注同步标「账本加载中…」，不再显示「共 0 条」假读数。
+                let psub = if ledger.is_null() {
+                    "账本加载中…".to_string()
+                } else if is_efilter && !pricing.is_empty() {
                     let needle0 = self.eco_q.trim().to_lowercase();
                     let hit0 = pricing.iter().filter(|p| needle0.is_empty() || jstr(p, "id").to_lowercase().contains(&needle0)).count();
                     format!("匹配 {} / {} 条", group_num(hit0 as i64), group_num(pricing.len() as i64))
@@ -8740,17 +8777,37 @@ impl NativeApp {
             let runtime_on = jbool(&status, "enabled");
             let runtime = jstr(&status, "runtime");
             let runtime_sub = if runtime_on { "运行时已启用" } else { "运行时未启用" };
+            // v0.2.535：插件数据尚未返回（data 为空）时已安装 / 插件市场 / 工具·页面 三格 KPI 主数字改「—」、副标题统一标加载中，
+            // 不再显示「0 / 已启用 0 · 本机 0 / 暂无已启用的工具与页面」假读数（与运行时 Worker 未加载口径一致，已加载后零值口径不变）。
+            let plug_loaded = !data.is_null();
             ui.columns(4, |cols| {
                 let mkt_tint = if market_n > 0 { col.info() } else { col.muted };
-                let mkt_sub = if market_n > 0 { "社区市场可安装插件" } else { "社区市场暂无可用插件" };
+                let mkt_sub = if !plug_loaded {
+                    "插件列表加载中…"
+                } else if market_n > 0 {
+                    "社区市场可安装插件"
+                } else {
+                    "社区市场暂无可用插件"
+                };
                 let tp_n = tools_n + pages_n;
                 let tp_tint = if tp_n > 0 { col.ok() } else { col.muted };
-                let tp_sub = if tp_n > 0 { "已启用的工具与页面" } else { "暂无已启用的工具与页面" };
+                let tp_sub = if !plug_loaded {
+                    "插件列表加载中…"
+                } else if tp_n > 0 {
+                    "已启用的工具与页面"
+                } else {
+                    "暂无已启用的工具与页面"
+                };
                 // v0.2.528：已安装为零时 KPI 降 muted，与调用历史 / 签到中心空态口径一致。
                 let inst_tint = if installed_n > 0 { col.accent } else { col.muted };
-                kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n)), inst_tint);
-                kpi(&mut cols[1], col, "插件市场", &group_num(market_n), mkt_sub, mkt_tint);
-                kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", group_num(tools_n), group_num(pages_n)), tp_sub, tp_tint);
+                let inst_sub = if plug_loaded {
+                    format!("已启用 {} · 本机 {}", group_num(enabled_n), group_num(local_n))
+                } else {
+                    "插件列表加载中…".to_string()
+                };
+                kpi(&mut cols[0], col, "已安装", &if plug_loaded { group_num(installed_n) } else { "—".to_string() }, &inst_sub, inst_tint);
+                kpi(&mut cols[1], col, "插件市场", &if plug_loaded { group_num(market_n) } else { "—".to_string() }, mkt_sub, mkt_tint);
+                kpi(&mut cols[2], col, "工具 / 页面", &if plug_loaded { format!("{} / {}", group_num(tools_n), group_num(pages_n)) } else { "—".to_string() }, tp_sub, tp_tint);
                 // v0.2.531：插件数据尚未加载（data 为空）时运行时 Worker 显示「—」且降 muted，不再误报警示色「未启动」；加载后口径不变。
                 let rt_unloaded = data.is_null();
                 kpi(

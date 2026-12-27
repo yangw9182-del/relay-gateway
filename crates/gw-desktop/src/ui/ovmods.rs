@@ -1,4 +1,16 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.535：图表第三十九轮细节精修（复核 v0.2.534；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.534 未回退：seg 标签预算 < 21px 省略（约 L275-279）、hero 地址 / 密钥芯片可用宽下限 16 与标签复检（约 L384-388 / L504-506 / L546-548）、
+//!   hero 紧凑快捷按钮极窄宽收缩（约 L571-572）、hero 号池胶囊 fit_text / 让位（约 L442-444）、KPI 副读数预算（约 L844-845）、
+//!   traffic 明细浮层逐行降级与 hh 夹紧（约 L1585 起）、connect 快捷按钮标签实测宽复检仅图标（约 L2434-2440）、connect API 地址行 120px 准入（约 L2356-2357）均在原位；
+//! - health 头部计数胶囊 head_pill（约 L189-218 / 调用点 L1811、L2316）：极窄卡（可用宽 right − left < 标签宽 + 20）下旧式右对齐胶囊宽 tw + 20
+//!   会被推到卡片左缘之外 → 新增 `left` 参数（两处调用传 r.min.x + 2.0），胶囊宽夹在可用宽内（下限 24px）、标签按胶囊内预算（宽 − 20）
+//!   fit_text 且按实测宽复检（预算 < 21px 或仍超预算则省略标签、仅保留胶囊底）；常规宽度（可用宽 ≥ 标签宽 + 20）胶囊几何、标签整串直绘逐像素不变；
+//! - health 环形图例极窄让位（约 L2154-2159 / L2166）：极窄卡（legend_raw < 60px，内容宽约 < 106px）下旧式 `.max(20.0)` 与值预算下限 24px /
+//!   键预算下限 8px 之和超过实际可用宽，图例键 / 值会重叠并越出卡片右缘 → legend_raw < 60px 时整组图例（含悬停交互区）让位，只保留环形与刻度；
+//!   legend_raw ≥ 60px（含全部常规宽度）预算与旧式逐像素一致；
+//! - connect 明细行值文字（约 L2346-2349）：fit_text 保底「单字 + …」可能宽于预算（API 行 vw 下限 8px 时约 12–16px，窄芯片会压到复制徽章）→
+//!   截断结果按实测宽复检，仍超预算则省略文字（行标签 / 芯片底保留）；常规宽度下原文与正常截断结果均 ≤ 预算、像素不变。
 //! v0.2.534：图表第三十八轮细节精修（复核 v0.2.533；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.533 未回退：hero 状态胶囊 left_max 不低于 r.min.x + 40（约 L307）、首枚胶囊宽夹紧 / 标签 fit_text（约 L370-380）、
 //!   hero 紧凑按钮极窄宽收缩（约 L529-533）、connect API 地址行 120px 准入（约 L2308）、traffic 折线脚注预算（约 L1695）、
@@ -174,17 +186,35 @@ pub(super) fn draw_body(
 
 /// 右上角小计数胶囊（如成功率）。
 #[allow(clippy::too_many_arguments)]
-fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y: f32, label: &str, fg: Color32) {
+fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y: f32, left: f32, label: &str, fg: Color32) {
     // v0.2.429：头部状态胶囊重做 —— 语义色晕染底 + 0.32 描边 + 顶部高光 + 轻投影。
     let f = pt::ui_font(11.0);
     let tw = pt::tw(p, label, &f);
-    let r = Rect::from_min_size(Pos2::new(right - tw - 20.0, y), Vec2::new(tw + 20.0, 22.0));
+    // v0.2.535：极窄卡（可用宽 right − left < 标签宽 + 20）下旧式右对齐胶囊宽 tw + 20 会被推到卡片左缘之外 →
+    // 胶囊宽夹在可用宽内（下限 24px），标签按胶囊内预算（宽 − 20）fit_text，预算 < 21px 时省略标签仅保留胶囊底；
+    // 常规宽度（可用宽 ≥ 标签宽 + 20）胶囊几何、标签整串直绘与旧式逐像素一致。
+    let avail: f32 = (right - left).max(24.0);
+    let pill_w: f32 = (tw + 20.0).min(avail);
+    let r = Rect::from_min_size(Pos2::new(right - pill_w, y), Vec2::new(pill_w, 22.0));
     // v0.2.498：右上角计数胶囊（成功率 / 站点率 / OpenAI 兼容）启用烘焙贴图 grads.pct_pill（浮层底 + 琥珀柔光）+ 语义光晕。
     pt::glow(p, r, 11, fg, if col.dark { 0.20 } else { 0.14 }, 8);
     pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if col.dark { 0.34 } else { 0.10 }));
     pt::paint_tex_cr(p, tex, r, CornerRadius::same(11), Stroke::new(1.0, pt::a(fg, 0.34)));
     pt::top_hl(p, r, 11, col.dark, 0.85);
-    p.text(r.center(), Align2::CENTER_CENTER, label, f, fg);
+    let show: String = if pill_w >= tw + 20.0 {
+        label.to_string()
+    } else {
+        let bud: f32 = (pill_w - 20.0).max(8.0);
+        if bud >= 21.0 {
+            let s = fit_text(p, label, bud, &f);
+            if pt::tw(p, &s, &f) <= bud { s } else { String::new() }
+        } else {
+            String::new()
+        }
+    };
+    if !show.is_empty() {
+        p.text(r.center(), Align2::CENTER_CENTER, &show, f, fg);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1778,7 +1808,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     // v0.2.429：头部重做 —— 语义胶囊居中于 30 高轨道；右侧三种视图模式合并为同风格分段轨道（与流量卡一致）。
     let pf = pt::ui_font(11.0);
     let pill_w = pt::tw(p, &pill_txt, &pf) + 20.0;
-    head_pill(p, col, &app.grads.pct_pill, r.max.x - 2.0, r.min.y + 4.0, &pill_txt, pill_fg);
+    head_pill(p, col, &app.grads.pct_pill, r.max.x - 2.0, r.min.y + 4.0, r.min.x + 2.0, &pill_txt, pill_fg);
     let modes: [(&str, &str); 3] = [("ring", "环形"), ("bar", "条形"), ("detail", "明细")];
     let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
     let m_inset = 3.0;
@@ -2121,14 +2151,19 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
             // 环下方小字：成功率 / 失败率（请求级有数据时）或站点存活率
             let lx = c.x + rad + 3.5 + if narrow { 10.0 } else { 16.0 };
-            let legend_budget = (body.max.x - 2.0 - (lx + 12.0)).max(20.0);
+            // v0.2.535：极窄卡（legend_raw < 60px，内容宽约 < 106px）下旧式 `.max(20.0)` 与值预算下限 24px / 键预算下限 8px 之和
+            // 超过实际可用宽，图例键 / 值会重叠并越出卡片右缘 → legend_raw < 60px 时整组图例（含悬停交互区）让位，只保留环形与刻度；
+            // legend_raw ≥ 60px（值预算 ≥ 24px、键预算 ≥ 23px，fit_text 保底「单字 + …」约 21px 不再越界）时预算与旧式逐像素一致。
+            let legend_raw: f32 = body.max.x - 2.0 - (lx + 12.0);
+            let show_legend = legend_raw >= 60.0;
+            let legend_budget = legend_raw.max(20.0);
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
                 ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { Tone::Green } else { Tone::Amber }, true),
                 ("代理作用域", scope_disp.clone(), Tone::Blue, true),
                 ("签到异常", if failing > 0 { format!("{failing} 站") } else { "无异常".to_string() }, if failing > 0 { Tone::Rose } else { Tone::Green }, false),
             ] {
-                if yy + 8.0 > body.max.y || (show_top_list && yy + 8.0 > div_y - 1.0) {
+                if !show_legend || yy + 8.0 > body.max.y || (show_top_list && yy + 8.0 > div_y - 1.0) {
                     break;
                 }
                 let dc = Pos2::new(lx + 3.0, yy);
@@ -2278,7 +2313,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let boot_ts = jint(stats, "boot_ts");
     let uptime = jint(stats, "uptime_ms");
     // v0.2.430：状态胶囊与健康度卡对齐（y+4），行起点下移 2pt 并加行间发丝分隔线。
-    head_pill(p, col, &app.grads.pct_pill, r.max.x - 2.0, r.min.y + 4.0, "OpenAI 兼容", Tone::Blue.c600());
+    head_pill(p, col, &app.grads.pct_pill, r.max.x - 2.0, r.min.y + 4.0, r.min.x + 2.0, "OpenAI 兼容", Tone::Blue.c600());
     let api = format!("http://{listen}/v1");
     let rows: [(&str, String, &str); 3] = [
         ("API 地址", api.clone(), "api"),
@@ -2308,7 +2343,10 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // API 行值预算受「左起 72px + 芯片内边 14px + 复制徽章 24px 右留白」约束（宽 ≥ 186px 时与原 w-126 一致）；
         // 非 API 行从 x+76 起绘，按实际可用宽（w-80）取预算，常规宽度仅放宽到右缘 4px 内。
         let vw = if *tag == "api" { (r.width() - 126.0).max(8.0) } else { (r.width() - 80.0).max(12.0) };
-        let show = fit_text(p, val, vw, &vf);
+        // v0.2.535：fit_text 保底「单字 + …」可能宽于预算（API 行 vw 下限 8px 时约 12–16px，窄芯片会压到复制徽章）→
+        // 截断结果按实测宽复检，仍超预算则省略文字（行标签 / 芯片底保留）；常规宽度下原文与正常截断结果均 ≤ 预算、像素不变。
+        let show_raw = fit_text(p, val, vw, &vf);
+        let show: String = if pt::tw(p, &show_raw, &vf) <= vw { show_raw } else { String::new() };
         if *tag != "api" && r.width() >= 92.0 {
             p.text(Pos2::new(r.min.x + 76.0, y), Align2::LEFT_CENTER, show.clone(), vf.clone(), col.ink);
         }

@@ -711,4 +711,63 @@ mod tests {
         c.groups.get_mut("nan").unwrap().lat = 0.0;
         assert_eq!(c.latency("nan"), 0.0);
     }
+
+    // ---------- v0.2.535：load_caps 脏字段回落 + 非有限延迟排序兜底 ----------
+
+    #[test]
+    fn load_caps_falls_back_on_wrong_field_types_and_bad_latency() {
+        let dir = std::env::temp_dir().join(format!("caps_test_535_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("dirtymodel.json");
+        // 字段类型混杂：lat 为字符串/负数/极小值、code 为字符串/浮点/溢出、ok 为字符串。
+        std::fs::write(
+            &p,
+            r#"{"model":"dirty-model","groups":{
+                "bad_lat":{"ok":true,"lat":"oops"},
+                "neg_lat":{"ok":true,"lat":-3.5},
+                "zero_lat":{"ok":true,"lat":0},
+                "tiny_lat":{"ok":true,"lat":1e-9},
+                "good":{"ok":true,"lat":2.0},
+                "str_code":{"ok":false,"code":"500","err":"boom"},
+                "float_code":{"ok":false,"code":500.5,"err":"boom"},
+                "huge_code":{"ok":false,"code":99999999999999999999,"err":"boom"},
+                "str_ok":{"ok":"yes","lat":1.0},
+                "null_group":null
+            }}"#,
+        )
+        .unwrap();
+        let db = CapsDb::new(&dir);
+        let c = db.for_model("dirty-model").expect("should load despite dirty fields");
+        assert_eq!(c.total(), 10);
+        // 非有限/缺失/负/零延迟按 99.0 排最后；极小正值 1e-9 保留为最小。
+        let good_idx = c.ok_sorted.iter().position(|g| g == "good").unwrap();
+        let tiny_idx = c.ok_sorted.iter().position(|g| g == "tiny_lat").unwrap();
+        assert!(tiny_idx < good_idx, "tiny_lat 应排 good 之前: {:?}", c.ok_sorted);
+        for g in ["bad_lat", "neg_lat", "zero_lat"] {
+            let idx = c.ok_sorted.iter().position(|x| x == g).unwrap();
+            assert!(idx > good_idx, "{g} 应落到 99.0 组之后: {:?}", c.ok_sorted);
+        }
+        // 排序键全序：最后三条 99.0 并列按 gid 升序（bad_lat < neg_lat < zero_lat）。
+        let tail: Vec<&str> = c.ok_sorted[c.ok_sorted.len() - 3..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tail, vec!["bad_lat", "neg_lat", "zero_lat"]);
+        // 类型不符的 code 回落 0，被当作 Unknown（非负向、非 Ok）。
+        for g in ["str_code", "float_code", "huge_code"] {
+            assert_eq!(c.kind(g), Some(CapsKind::Unknown), "{g}");
+            assert!(!c.is_ok(g));
+        }
+        // ok 非布尔按 false 处理、空 err 与 code=0 → Unknown；null 组项按全字段缺省处理，不 panic。
+        assert_eq!(c.kind("str_ok"), Some(CapsKind::Unknown));
+        assert!(!c.is_ok("str_ok"));
+        assert_eq!(c.kind("null_group"), Some(CapsKind::Unknown));
+        // 缺失组延迟 0.0、penalty 1.0；非有限值不会泄漏。
+        assert_eq!(c.latency("missing"), 0.0);
+        assert_eq!(c.penalty("missing"), 1.0);
+        assert!(c.latency("bad_lat").is_finite());
+        // all_down：10 组、ok_sorted 非空 → 不成立。
+        assert!(!c.all_down());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

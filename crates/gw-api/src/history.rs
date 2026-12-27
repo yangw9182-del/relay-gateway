@@ -76,12 +76,18 @@ pub struct RouteMetric {
 impl RouteMetric {
     pub const LAT_RING: usize = 256;
 
-    /// 百分比（0–100，保留 1 位小数）；分母为 0 时返回 0。
+    /// 百分比（0–100，保留 1 位小数）；分母为 0 或结果非有限时返回 0。
     pub fn pct(num: u64, den: u64) -> f64 {
         if den == 0 {
-            0.0
+            return 0.0;
+        }
+        // v0.2.535：先除后乘，中间值保持在 [0, 1000] 量级（常规输入结果与旧写法一致），
+        // 再用 is_finite 兜底，保证返回值永不出现 NaN / ±Inf（serde_json 对非有限值会序列化成 null）。
+        let v = ((num as f64) / (den as f64) * 1000.0).round() / 10.0;
+        if v.is_finite() {
+            v
         } else {
-            ((num as f64) * 1000.0 / (den as f64)).round() / 10.0
+            0.0
         }
     }
 
@@ -98,9 +104,15 @@ impl RouteMetric {
             return *v.last().unwrap_or(&0) as u64;
         }
         let n = v.len();
-        let idx = ((p / 100.0 * n as f64).ceil() as usize)
-            .saturating_sub(1)
-            .min(n - 1);
+        // v0.2.535：先算 ceil 并校验有限且 >= 1 再转 usize，避免 `as usize` 对非有限/越界值
+        // 静默饱和（NaN→0、+Inf→usize::MAX）后还要依赖 saturating_sub / min 兜底。
+        let raw = (p / 100.0 * n as f64).ceil();
+        let idx = if raw.is_finite() && raw >= 1.0 {
+            // raw <= n（p < 100 已在上方拦截），`raw as usize` 不会超过 n。
+            (raw as usize).saturating_sub(1).min(n - 1)
+        } else {
+            0
+        };
         v[idx] as u64
     }
 
@@ -583,11 +595,16 @@ impl HistStore {
             .collect();
         // 总量降序；并列时按 gid/model 升序固定次序，避免 HashMap 迭代顺序导致
         // `/api/stats/matrix` 的 `.take(500)` 截断结果在两次轮询间漂移。
+        // v0.2.535：并列第三键用 (ok, fail) 降序兜底 —— gid+model 相同但计数分裂在多条
+        // 记录时（总票与 (gid, model) 的 HashMap 键保证唯一，这里只是防御性兜底，
+        // 正常数据下永不触发），让排序键全序、重复调用结果逐字节稳定。
         rows.sort_by(|a, b| {
             b.ok.saturating_add(b.fail)
                 .cmp(&a.ok.saturating_add(a.fail))
                 .then_with(|| a.gid.cmp(&b.gid))
                 .then_with(|| a.model.cmp(&b.model))
+                .then_with(|| b.ok.cmp(&a.ok))
+                .then_with(|| b.fail.cmp(&a.fail))
         });
         rows
     }
@@ -1053,5 +1070,96 @@ mod tests {
         assert!(huge.iter().any(|r| r.gid == "g_edge"), "边界内 30 天桶仍保留");
         // 超过上限的窗口不再扩大结果（与 30 天一致）。
         assert_eq!(ids(&h.matrix(90 * 24 * 3600)), ids(&normal));
+    }
+
+    // ---------- v0.2.535：pct/percentile 非有限防溢出 + tokentrend 降采样/边界防御 ----------
+
+    #[test]
+    fn pct_and_percentile_guard_against_overflow_and_tiny_positive_edges() {
+        // 极大计数：先除后乘 + is_finite 护栏，结果必须有限且正确（不会变成 NaN/Inf）。
+        let p = RouteMetric::pct(u64::MAX, u64::MAX);
+        assert!(p.is_finite(), "pct 不得为非有限值: {p}");
+        assert_eq!(p, 100.0);
+        let p2 = RouteMetric::pct(u64::MAX, 1);
+        assert!(p2.is_finite(), "单边极大分子也不得为非有限值: {p2}");
+        assert_eq!(RouteMetric::pct(0, 10), 0.0);
+        assert_eq!(RouteMetric::pct(10, 0), 0.0);
+        assert_eq!(RouteMetric::pct(1, 8), 12.5);
+        assert_eq!(RouteMetric::pct(7, 8), 87.5);
+        // 极大样本量做 pct，结果有限且不出现 NaN。
+        let den = u64::MAX / 2;
+        assert!(RouteMetric::pct(den, den).is_finite());
+        assert_eq!(RouteMetric::pct(den, den), 100.0);
+
+        // percentile_sorted 在极小正百分位与极大百分位处不 panic 且索引合法。
+        let v = [7u32, 11, 13];
+        assert_eq!(RouteMetric::percentile_sorted(&v, 1e-300), 7);
+        assert_eq!(RouteMetric::percentile_sorted(&v, f64::MIN_POSITIVE), 7);
+        assert_eq!(RouteMetric::percentile_sorted(&v, 99.999_999), 13);
+        assert_eq!(RouteMetric::percentile_sorted(&v, f64::INFINITY), 13);
+        assert_eq!(RouteMetric::percentile_sorted(&v, f64::NEG_INFINITY), 7);
+        assert_eq!(RouteMetric::percentile_sorted(&v, f64::NAN), 7);
+        assert_eq!(RouteMetric::percentile_sorted(&[], 50.0), 0);
+        assert_eq!(RouteMetric::percentile_sorted(&[42u32], 0.0001), 42);
+        // 任意 p ∈ (0,100] 的结果都必须落在样本 [min, max] 内。
+        for p in [0.1_f64, 1.0, 33.3, 50.0, 66.6, 95.0, 99.9, 99.999] {
+            let got = RouteMetric::percentile_sorted(&v, p);
+            assert!(got >= 7 && got <= 13, "p={p} got={got}");
+        }
+    }
+
+    #[test]
+    fn tokentrend_clamps_window_downsampling_and_extreme_win_secs() {
+        let h = HistStore::open(std::path::Path::new("__gw_hist_test_absent_535__.json"));
+        let cur_h = super::now_hour();
+        {
+            let mut g = h.inner.lock();
+            g.tok.insert(cur_h, (1_000, 4));
+        }
+        // win_secs=0 / 小于 3600 一律按 1 小时窗口处理：span_h=1 → 连续小时桶（通常 2 个；
+        // 跨整点瞬间内部 now_hour 可能已 +1 而多出 1 桶，故用区间断言）。
+        let zero = h.tokentrend(0, None);
+        assert!(
+            zero.bucket_count >= 2 && zero.bucket_count <= 3,
+            "bucket_count={}",
+            zero.bucket_count
+        );
+        assert_eq!(zero.bucket_count, zero.series.len());
+        assert_eq!(zero.total_tokens, 1_000);
+        assert_eq!(zero.span_secs, 3600);
+        assert!(zero.series.windows(2).all(|w| w[1].hour == w[0].hour + 1));
+        assert!(zero.series.iter().all(|p| p.ts == p.hour.saturating_mul(3_600_000)));
+        assert!(zero.series.iter().any(|p| p.hour == cur_h && p.tokens == 1_000 && p.reqs == 4));
+        // win_secs = u64::MAX：span_h 钳到 MAX_TOK_HOURS（120 天），不会生成超长序列；
+        // 且 avg_tps = 1000 / u64::MAX ≈ 0.0（有限）。
+        let huge = h.tokentrend(u64::MAX, None);
+        assert_eq!(huge.span_secs, super::MAX_TOK_HOURS * 3600);
+        assert!(
+            huge.bucket_count as u64 <= super::MAX_TOK_HOURS + 2,
+            "bucket_count={}",
+            huge.bucket_count
+        );
+        assert!(huge.avg_tps.is_finite());
+        assert_eq!(huge.total_tokens, 1_000);
+        // pts = Some(0) 视为不降采样；pts > 序列长度不降采样（1 小时窗口仍是 2~3 个桶）。
+        let p0 = h.tokentrend(3600, Some(0));
+        assert!(p0.bucket_count >= 2 && p0.bucket_count <= 3, "p0={}", p0.bucket_count);
+        let pbig = h.tokentrend(3600, Some(999));
+        assert!(pbig.bucket_count >= 2 && pbig.bucket_count <= 3, "pbig={}", pbig.bucket_count);
+        // pts = Some(1) 把 24h 窗口（25 个桶）压成 1 个点；降采样保持 tokens 总量不变，
+        // 但注意 reqs 只在每个 chunk 的末桶取值（既有语义，此处仅锁住不 panic 与点数上限）。
+        let wide = h.tokentrend(24 * 3600, Some(1));
+        assert_eq!(wide.bucket_count, 1);
+        assert_eq!(wide.total_tokens, 1_000);
+        assert_eq!(wide.series.len(), 1);
+        assert!(wide.avg_tps.is_finite());
+        // 降采样后点数不超过请求的 pts，且至少 1 个点。
+        let pts3 = h.tokentrend(24 * 3600, Some(3));
+        assert!(pts3.bucket_count <= 3, "bucket_count={}", pts3.bucket_count);
+        assert!(pts3.bucket_count >= 1);
+        assert_eq!(pts3.total_tokens, 1_000);
+        // 降采样序列小时严格递增，末桶不早于写入时的当前小时。
+        assert!(pts3.series.windows(2).all(|w| w[0].hour < w[1].hour));
+        assert!(pts3.series.last().map(|p| p.hour >= cur_h).unwrap_or(false));
     }
 }

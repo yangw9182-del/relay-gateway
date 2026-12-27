@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.535：图表第三十九轮细节精修（复核 v0.2.534；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.534 未回退：hbar 悬停浮层说明行预算 br.width − 10 且预算 < 21px 省略（约 L1191-1202）、双折线空桶浮层 fit_text 实测宽复检（约 L2712-2716）、
+//!   empty_backdrop 轨道节点光点按 min(rx × 0.10, ry × 0.20) 收缩（约 L2826-2830）均在原位；
+//! - line_frame X 轴末标签让位判定（约 L2184-2199）：末标签右对齐绘制、左缘距锚点为整枚标签宽 tw_last，旧式判定只加固定 12px 未计 tw_last，
+//!   窄绘图区下末标签会与前一枚居中 / 左对齐标签叠字 → 改为按「前标签半宽（首标签整宽）+ 末标签整宽 tw_last + 6px 气口」比较；
+//!   常规宽图末标签照常显示、像素不变；
+//! - line_chart2_impl 两序列不等长时最大值口径（约 L2483-2485）：曲线只取前 n 点，旧式 maxv 把长序列尾部也计入上限致轴上限偏高、曲线被压扁 →
+//!   maxv 同步只取前 n 点；等长（traffic 常规路径）时与旧式逐位一致、像素不变。
 //! v0.2.534：图表第三十八轮细节精修（复核 v0.2.533；Id::new 仍 0 处、unique Id 仍 2 处，repaint 请求仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.533 未回退：stat_strip 坏项分隔点仅 drawn > 0 画、截断值 / 退化标签推进夹在 right 内均在原位；
 //! - hbar 悬停浮层说明行（约 L1182-1202）：极窄浮层（宽 < 31px）下说明行预算 w − 12 < 21px，fit_text 保底「单字 + …」约 21px
@@ -2173,6 +2181,10 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
             // 旧式仅按列表下标间距 ≥ every 判定（every=2 时只要间距 ≥ 2 步就显示），实际像素间距刚过 min_gap 时
             // 居中标签的右半仍与右对齐的末标签左缘相碰；改为按实际像素间距与标签宽比较。
             let last_i = xs.len() - 1;
+            // v0.2.535：末标签右对齐绘制，其左缘距自身锚点（末列中心）为整枚标签宽 tw_last，旧式让位判定只加固定 12px 未计 tw_last，
+            // 窄绘图区（260–420px 卡片 15 / 30 分钟窗口）下末标签会与前一枚居中 / 左对齐标签横向叠字；改为按「前标签半宽（首标签整宽）
+            // + 末标签整宽 + 6px 气口」比较，常规宽图末标签照常显示、像素不变。
+            let tw_last: f32 = pt::tw(p, &xs[last_i], &fl);
             let mut last_shown: Option<usize> = None;
             for (i, lab) in xs.iter().enumerate() {
                 let is_last = i + 1 == xs.len();
@@ -2180,11 +2192,11 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                     last_shown.map(|p_i| {
                         let gap_px = (last_i - p_i) as f32 * step_w;
                         if p_i == 0 {
-                            // 首标签左对齐：右缘距中心约整枚标签宽，末标签左缘再留 6px 气口。
-                            gap_px >= pt::tw(p, &xs[p_i], &fl) + 12.0
+                            // 首标签左对齐：右缘距中心为整枚标签宽，再让出末标签整宽与 6px 气口。
+                            gap_px >= pt::tw(p, &xs[p_i], &fl) + tw_last + 6.0
                         } else {
-                            // 中间标签居中：右半宽 = 标签宽 / 2，末标签左缘再留 6px 气口。
-                            gap_px >= pt::tw(p, &xs[p_i], &fl) * 0.5 + 12.0
+                            // 中间标签居中：右半宽 = 标签宽 / 2，再让出末标签整宽与 6px 气口。
+                            gap_px >= pt::tw(p, &xs[p_i], &fl) * 0.5 + tw_last + 6.0
                         }
                     })
                     .unwrap_or(true)
@@ -2468,7 +2480,9 @@ fn line_chart2_impl(
     if n < 2 {
         return;
     }
-    let mut maxv = ok.iter().chain(fail.iter()).map(|v| clean(*v)).fold(0.0f64, f64::max);
+    // v0.2.535：两序列长度不等时曲线只取前 n 点，最大值口径同步只取前 n 点（旧式把长序列尾部也计入上限，轴上限被抬高、曲线被压扁）；
+    // 等长（traffic 常规路径）时 maxv 与旧式逐位一致、像素不变。
+    let mut maxv = ok.iter().take(n).chain(fail.iter().take(n)).map(|v| clean(*v)).fold(0.0f64, f64::max);
     if let Some(s) = sum {
         maxv = maxv.max(clean(s.peak)).max(clean(s.p95));
     }

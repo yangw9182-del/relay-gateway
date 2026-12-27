@@ -5,6 +5,7 @@
 //! v0.2.532：细节打磨 —— 模型热度与成本估算区分「用量账本加载中」与「账本未启用」，避免首屏把未加载误称账本未启用（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.533：细节打磨 —— 免费模型 / 签到概览 / 站点分级未加载时副标题与空态口径统一（不再显示假「0 个免费模型 · 0 个活号可用」「已采样 0 个启用站点」）；免费模型、站点分级空态区分加载中与真无数据（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.534：细节打磨 —— 最近调用（calls）数据尚未返回（calls 与 stats 均为空）时富空态改标「正在读取调用流水…」，不再与真实零记录混称「发起模型调用后…」或因「只看失败」误称「暂无失败调用」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.535：细节打磨 —— 热门调度模型 / 失败诊断在调度统计与调用流水尚未返回（stats 与 groups / calls 均为空）时副标题与富空态改标「正在读取调度统计… / 正在读取调用流水…」，不再把未加载误称「调度统计尚未启用 / 暂无调用记录」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -760,8 +761,13 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             entries.push((name, alive, format!("{} / {} 活号 · {tl}", fmt_int(alive as i64), fmt_int(accts as i64))));
         }
     }
+    // v0.2.535：调度统计与站点分组均尚未返回（stats 与 groups 为空）时视为首屏加载中，
+    // 副标题与富空态改标加载中，不再把未加载误称「调度统计尚未启用 / 暂无调度数据」（数据返回后口径不变）。
+    let hot_loading = d.stats.is_null() && d.groups.is_empty();
     let sub = if !routes.is_empty() {
         "按调度尝试次数排序 · 成功率 / 商汤承接 / 成功耗时 P50".to_string()
+    } else if hot_loading {
+        "正在读取调度统计…".to_string()
     } else {
         "调度统计尚未启用，暂按站点活号排序".to_string()
     };
@@ -771,7 +777,11 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         return;
     }
     if entries.is_empty() {
-        empty_rich(p, body, col, Icon::Activity, "暂无调度数据", "发起模型调用后按调度尝试次数排序展示热门模型");
+        if hot_loading {
+            empty_rich(p, body, col, Icon::Activity, "正在读取调度统计…", "调度统计返回后按调度尝试次数排序展示热门模型");
+        } else {
+            empty_rich(p, body, col, Icon::Activity, "暂无调度数据", "发起模型调用后按调度尝试次数排序展示热门模型");
+        }
         return;
     }
     let rows: Vec<ch::Row> = entries
@@ -1440,9 +1450,14 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
+    // v0.2.535：调用流水与统计均尚未返回（calls 与 stats 为空）时视为加载中，
+    // 副标题与富空态改标「正在读取调用流水…」，不再把未加载误称「暂无调用记录」（与 calls 卡同口径，数据返回后口径不变）。
+    let fail_loading = arr.is_empty() && d.stats.is_null();
     // v0.2.531：无调用记录时副标题同步标明「暂无调用记录」，不再称「最近调用中暂无失败」。
     let sub = if total_fail > 0.0 {
         format!("最近 {} 次失败 · 按原因归类", fmt_int(total_fail as i64))
+    } else if fail_loading {
+        "正在读取调用流水…".to_string()
     } else if arr.is_empty() {
         "暂无调用记录".to_string()
     } else {
@@ -1455,7 +1470,10 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
     }
     if map.is_empty() {
         // v0.2.531：区分「还没有任何调用记录」与「最近调用全部成功」，空态文案不再误称全部成功。
-        if arr.is_empty() {
+        // v0.2.535：流水尚未返回时再区分加载中。
+        if fail_loading {
+            empty_rich(p, body, col, Icon::Activity, "正在读取调用流水…", "调用流水返回后，失败请求会按失败原因归类展示");
+        } else if arr.is_empty() {
             empty_rich(p, body, col, Icon::Activity, "暂无调用记录", "发起模型调用后，失败请求会按失败原因归类展示");
         } else {
             empty_rich(p, body, col, Icon::Activity, "暂无失败记录", "最近调用全部成功，未发现可归类的失败原因");

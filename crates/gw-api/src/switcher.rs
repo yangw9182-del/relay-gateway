@@ -222,20 +222,30 @@ pub fn export_ccswitch_uri(ctx: &Ctx, gid: Option<&str>) -> String {
     format!("ccswitch://v1/import?payload={enc}")
 }
 
-pub fn parse_ccswitch_uri(uri: &str) -> Result<Value, String> {
+/// 从 ccswitch:// URI 里提取 payload 的 base64 文本（已剥掉 fragment、首尾空白与 `=` 填充）。
+///
+/// v0.2.535：先取 `?` 之后的查询段、按 `&` 切段，再找整段以 `payload=` 开头的参数，
+/// 避免 `xpayload=` / `mypayload=` 之类键名被子串误命中（旧实现按 `"payload="` 子串切分）；
+/// 没有 `?` 时退化为对整串按 `&` 切段（兼容不带 `?` 的写法）。
+fn ccswitch_payload_b64(uri: &str) -> Option<&str> {
     let trimmed = uri.trim();
-    // 先剥掉 #fragment，再取 payload 参数；未编码的尾随 '=' 与首尾空白一并归一化，
-    // 空白/空 payload 统一落到同一条「缺少 payload 参数」错误。
-    let payload_b64 = trimmed
-        .split('#')
-        .next()
-        .unwrap_or(trimmed)
-        .split("payload=")
-        .nth(1)
-        .and_then(|r| r.split('&').next())
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let query = match no_frag.split_once('?') {
+        Some((_, q)) => q,
+        None => no_frag,
+    };
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("payload="))
         .map(str::trim)
         .map(|s| s.trim_end_matches('='))
         .filter(|s| !s.is_empty())
+}
+
+pub fn parse_ccswitch_uri(uri: &str) -> Result<Value, String> {
+    // 先剥掉 #fragment，再取 payload 参数；未编码的尾随 '=' 与首尾空白一并归一化，
+    // 空白/空 payload 统一落到同一条「缺少 payload 参数」错误。
+    let payload_b64 = ccswitch_payload_b64(uri)
         .ok_or("无效的 ccswitch:// URI，缺少 payload 参数")?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)
@@ -405,15 +415,31 @@ pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
         regex::Regex::new(r#"(?:sk-[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,}|sess-[A-Za-z0-9._-]{12,}|ck_[A-Za-z0-9._-]{12,})"#)
             .expect("KEY 正则字面量")
     });
+    parse_bulk_clipboard_with(raw, url_re, key_re)
+}
+
+/// v0.2.535：解析主体（正则注入，便于单测直接用确定性正则而不依赖凭证形态）。
+/// 同一 (url, key) 只保留第一次出现，输出顺序保持粘贴时的出现顺序。
+fn parse_bulk_clipboard_with(
+    raw: &str,
+    url_re: &regex::Regex,
+    key_re: &regex::Regex,
+) -> Vec<BulkImportItem> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut current_url: Option<String> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(m) = url_re.find(trimmed) {
+        // v0.2.535：逐次扫描本行所有 URL 匹配（旧写法只看第一个），形如
+        // `https://a https://b` 的两个地址都能识别；空/仅标点的匹配被跳过，
+        // 不覆盖之前已识别的有效地址。
+        for m in url_re.find_iter(trimmed) {
             // 粘贴文本里 URL 常紧跟句末/括号标点（`见(https://api.example.com/v1)。`），
-            // 不剥掉会让生成的 base_url 带上 `)`/`。` 导致后续请求 404；剥完为空则沿用上一个 URL。
+            // 不剥掉会让生成的 base_url 带上 `)`/`。` 导致后续请求 404；剥完为空则跳过。
             let cleaned = m
                 .as_str()
                 .trim_end_matches([',', ';', '.', ')', ']', '}', '。', '，', '；', '、']);
@@ -422,11 +448,15 @@ pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
             }
         }
         for km in key_re.find_iter(trimmed) {
-            out.push(BulkImportItem {
-                url: current_url.clone(),
-                key: km.as_str().to_string(),
-                label: None,
-            });
+            let key = km.as_str().to_string();
+            // 粘贴文本里同一行 / 重复段落常带同一个 Key：去重保留首次出现，避免重复导入。
+            if seen.insert((current_url.clone(), key.clone())) {
+                out.push(BulkImportItem {
+                    url: current_url.clone(),
+                    key,
+                    label: None,
+                });
+            }
         }
     }
     out
@@ -516,5 +546,71 @@ mod tests {
         assert_eq!(v["k"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.535：ccswitch 键名精确匹配 + 批量导入多 URL 识别与去重 ----------
+
+    #[test]
+    fn ccswitch_payload_requires_exact_key_name_and_extracts_b64() {
+        // 键名必须整段等于 `payload=`：`xpayload=` / `mypayload=` 之类不得误命中。
+        assert_eq!(ccswitch_payload_b64("ccswitch://v1/import?xpayload=abc"), None);
+        assert_eq!(ccswitch_payload_b64("ccswitch://v1/import?mypayload=abc&k=1"), None);
+        // 多个参数时取 `payload=` 那一段，值里的 `=`（base64 填充）只剥尾部、不切参数。
+        assert_eq!(
+            ccswitch_payload_b64("ccswitch://v1/import?foo=1&payload=ABCD==&bar=2"),
+            Some("ABCD")
+        );
+        assert_eq!(
+            ccswitch_payload_b64("ccswitch://v1/import?payload=  QUJD  #frag"),
+            Some("QUJD")
+        );
+        assert_eq!(ccswitch_payload_b64("ccswitch://v1/import?a==&b=2"), None);
+        // 没有 '?' 时仍按 '&' 切段找以 payload= 开头的段；空串/空白返回 None。
+        assert_eq!(ccswitch_payload_b64("payload=QUJD"), Some("QUJD"));
+        assert_eq!(ccswitch_payload_b64("a=1&payload=QUJD=="), Some("QUJD"));
+        assert_eq!(ccswitch_payload_b64(""), None);
+        assert_eq!(ccswitch_payload_b64("   "), None);
+        // 旧实现对 xpayload= 也会解出 payload（误命中），现在必须报缺少参数。
+        assert_eq!(
+            parse_ccswitch_uri("ccswitch://v1/import?xpayload=QUJD").unwrap_err(),
+            "无效的 ccswitch:// URI，缺少 payload 参数"
+        );
+        // 正常参数序仍可解析。
+        let payload = json!({"v": 1, "groups": [{"gid": "ok"}]});
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(payload.to_string().as_bytes());
+        let parsed = parse_ccswitch_uri(&format!(
+            "ccswitch://v1/import?lang=zh&payload={b64}&x=1"
+        ))
+        .unwrap();
+        assert_eq!(parsed["groups"][0]["gid"], "ok");
+    }
+
+    #[test]
+    fn bulk_clipboard_dedups_same_url_key_and_tracks_multiple_urls_per_line() {
+        let url_re = regex::Regex::new(r#"https?://[^\s"'`<>]+"#).unwrap();
+        let key_re = regex::Regex::new(r#"(?:sk-[A-Za-z0-9._-]{12,})"#).unwrap();
+        // 两处相同 (url, key) 只保留一次；同一 key 换 URL 视为不同条目。
+        let raw = "https://a.example.com/v1\nsk-aaaaaaaaaaaa1111\nhttps://a.example.com/v1\nsk-aaaaaaaaaaaa1111\nhttps://b.example.com/v1\nsk-aaaaaaaaaaaa1111\n";
+        let items = parse_bulk_clipboard_with(raw, &url_re, &key_re);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0].url.as_deref(), Some("https://a.example.com/v1"));
+        assert_eq!(items[0].key, "sk-aaaaaaaaaaaa1111");
+        assert_eq!(items[1].url.as_deref(), Some("https://b.example.com/v1"));
+        // 同一行两个 URL：取行内最后一个有效地址（而非旧实现的第一个）。
+        let raw2 = "https://first.example.com/v1 https://second.example.com/v1\nsk-bbbbbbbbbbbb2222\n";
+        let items2 = parse_bulk_clipboard_with(raw2, &url_re, &key_re);
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0].url.as_deref(), Some("https://second.example.com/v1"));
+        // 同一行重复出现同一 key 只记一次。
+        let raw3 = "https://c.example.com/v1\nsk-cccccccccccc3333 sk-cccccccccccc3333\n";
+        let items3 = parse_bulk_clipboard_with(raw3, &url_re, &key_re);
+        assert_eq!(items3.len(), 1);
+        // 注释行 / 空行被跳过；仅标点的 URL 段不会覆盖之前有效地址。
+        let raw4 = "# comment sk-dddddddddddd4444\n\n   \nhttps://d.example.com/v1\nsk-eeeeeeeeeeee5555\n";
+        let items4 = parse_bulk_clipboard_with(raw4, &url_re, &key_re);
+        assert_eq!(items4.len(), 1);
+        assert_eq!(items4[0].url.as_deref(), Some("https://d.example.com/v1"));
+        assert_eq!(items4[0].key, "sk-eeeeeeeeeeee5555");
     }
 }
