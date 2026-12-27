@@ -28,7 +28,9 @@ pub struct IdeStatus {
 
 fn ide_data_dir(ide: &str) -> Result<PathBuf, String> {
     let cfg = dirs::config_dir().ok_or("无法定位 %APPDATA% / config 目录")?;
-    Ok(match ide.to_ascii_lowercase().as_str() {
+    // v0.2.557：先 trim 首尾空白再转 ASCII 小写，`" Qoder "` 与 `"qoder"` 同义；
+    // 无空白 ide 逐字节不变（错误消息仍回显原始输入）。
+    Ok(match ide.trim().to_ascii_lowercase().as_str() {
         "trae" | "trae-cn" => cfg.join("Trae CN"),
         "trae-intl" => cfg.join("Trae"),
         "workbuddy" | "wb" => cfg.join("WorkBuddy"),
@@ -165,7 +167,8 @@ pub fn switch_ide_account(ctx: &Ctx, ide: &str, provider: &str, account_id: &str
         .ok_or_else(|| format!("订阅池 {provider} 中未找到账号 {account_id}"))?;
     let dir = ide_data_dir(ide)?;
     std::fs::create_dir_all(dir.join("User").join("globalStorage")).map_err(|e| e.to_string())?;
-    match ide.to_ascii_lowercase().as_str() {
+    // v0.2.557：与 ide_data_dir 同口径，先 trim 再小写。
+    match ide.trim().to_ascii_lowercase().as_str() {
         "qoder" => {
             let p = dir.join("SharedClientCache").join("auth.json");
             if let Some(par) = p.parent() {
@@ -610,5 +613,22 @@ mod tests {
         assert_eq!(items4.len(), 1);
         assert_eq!(items4[0].url.as_deref(), Some("https://d.example.com/v1"));
         assert_eq!(items4[0].key, "sk-eeeeeeeeeeee5555");
+    }
+
+    // ---- v0.2.557：ide_data_dir 对 ide 名 trim 首尾空白 ----
+    #[test]
+    fn v557_ide_data_dir_trims_ide_name_whitespace() {
+        let cfg = dirs::config_dir().expect("config dir");
+        // 带首尾空白 + 大小写混写的 ide 名与规范名解析到同一目录。
+        assert_eq!(ide_data_dir(" qoder ").unwrap(), cfg.join("Qoder"));
+        assert_eq!(ide_data_dir("  TRAE-CN\t").unwrap(), cfg.join("Trae CN"));
+        assert_eq!(ide_data_dir("\nWB ").unwrap(), cfg.join("WorkBuddy"));
+        assert_eq!(ide_data_dir(" trae-intl").unwrap(), cfg.join("Trae"));
+        // 规范小写输入结果不变。
+        assert_eq!(ide_data_dir("qoder").unwrap(), cfg.join("Qoder"));
+        assert_eq!(ide_data_dir("codearts").unwrap(), cfg.join("CodeArts"));
+        // 未知 / 仅空白的 ide 仍报错，且错误消息保留原始输入。
+        assert!(ide_data_dir("  ").is_err());
+        assert!(ide_data_dir(" vscode ").unwrap_err().contains(" vscode "));
     }
 }

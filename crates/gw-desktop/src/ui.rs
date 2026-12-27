@@ -31,6 +31,7 @@
 //! - v0.2.554：复核流式换行与芯片自适应（flow_rows / chip_text_fit）未发现真实缺陷，仅补「单字仍宽于整行时退为省略号芯片」的极窄卡兜底；其余输入框 / 开关轨道 / 表格芯片 / 下拉弹层 / 主题预览 / 插件卡片等写死 slate 投影统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.555：复核 flow_rows / chip_text_fit 及两处芯片循环（take(10) / take(8) + +N 溢出胶囊）边界未发现真实缺陷，不修改；剩余写死投影色（卡片 / KPI / 空态卡 / 插件卡片落影）统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.556：复核 v0.2.555 的 `shadow_ink` 落影与 extra.rs `hot()` / `calls()` 溢出计数未发现真实缺陷，不修改；顶栏 / Logo / 接口胶囊 / 主题按钮 / 搜索框 / Toast / 主按钮悬停 / 开关滑块圆点的剩余写死投影色统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.557：细节打磨 —— 信息芯片（kv）值宽预算下限由 120px 放宽到随容器可用宽收敛（`(available_width − 64).clamp(0, 520)` 替代 `clamp(120, 520)`），极窄容器下超长值不再被迫按 120px 预算截断而顶出芯片右缘；常规宽度预算不变（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4040,7 +4041,8 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
 /// v0.2.377：信息芯片 —— 键（弱化小号）+ 值（等宽/正文）同处一枚浅底圆角芯片，值超宽时截断。
 fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     let dark = col.dark;
-    let max_v = (ui.available_width() - 64.0).clamp(120.0, 520.0);
+    // v0.2.557：窄容器防溢出 —— 值宽预算下限不再写死 120px（极窄卡下会超出可用区），改为随真实可用宽收敛；常规宽度（可用宽 − 64 ≥ 120）预算与旧版一致。
+    let max_v = (ui.available_width() - 64.0).clamp(0.0, 520.0);
     // v0.2.543：值为空 / 纯空白时改显示「—」降 muted 并给出空值悬停说明，不再渲染空白芯片与空提示；有值时文案与提示逐字不变。
     let v_empty = v.trim().is_empty();
     let vshow = if v_empty { "—".to_string() } else { trunc(v, if dark { 96 } else { 96 }) };

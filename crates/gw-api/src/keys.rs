@@ -322,6 +322,9 @@ impl KeyStore {
 
     /// 在通过组与模型作用域校验后正式扣减 1 次当日配额。
     pub fn consume(&self, id: &str) -> Result<(), u64> {
+        // v0.2.557：与 toggle/delete（v0.2.555）统一，consume 也先去掉 id 首尾空白，
+        // `"  k_xxx "` 与 `k_xxx` 命中同一条记录；不带空白的 id 逐字节不变。
+        let id = id.trim();
         let today = utc_day();
         let now = now_secs();
         let mut g = self.keys.lock();
@@ -616,6 +619,30 @@ mod tests {
         assert!(store.list_redacted().is_empty());
         assert!(!store.delete(&format!(" {}  ", rec.id)).unwrap());
         assert!(matches!(store.verify_only(&tok), SubKeyAuth::Invalid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.557：consume 与 toggle/delete 一样先 trim id ----
+    #[test]
+    fn v557_consume_trims_id_whitespace() {
+        let dir = std::env::temp_dir().join(format!("rg_keys_v557_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::open(&dir);
+        let (rec, tok) = store.create("c".into(), vec![], vec![], 0, None).unwrap();
+        // 带首尾空白的 id 命中同一条记录并累计一次。
+        assert!(store.consume(&format!("  {}\t", rec.id)).is_ok());
+        // 原样 id 命中同一条记录（逐字节不变），累计到第 2 次。
+        assert!(store.consume(&rec.id).is_ok());
+        let list = store.list_redacted();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["total_reqs"], 2);
+        assert_eq!(list[0]["used_today"], 2);
+        // 只含空白 / 未知 id 仍然找不到记录。
+        assert_eq!(store.consume("   "), Err(0));
+        assert_eq!(store.consume(" k_unknown "), Err(0));
+        // 无空白 id 形态与 token 校验仍不受影响。
+        assert!(matches!(store.verify_only(&tok), SubKeyAuth::Scoped { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

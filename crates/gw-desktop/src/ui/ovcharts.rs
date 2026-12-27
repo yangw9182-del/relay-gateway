@@ -1,4 +1,16 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.557：图表第六十一轮低风险打磨（复核 v0.2.556 无回归；不新增 egui::Id / request_repaint 字面量，无新增常驻重绘）——
+//! - 复核 v0.2.556 未回退：line_plot_geom（约 L2517-2526）、axis_x_every / axis_x_last_fits（约 L2530-2542）、tip_place_x（约 L2711-2718）
+//!   均在原位、行为不变；
+//! - 折线绘图区退化守护抽成纯逻辑 line_plot_degenerate（约 L2494-2496），line_frame 与 line_chart_impl / line_chart2_impl 三处
+//!   `plot.width() < 4.0 || plot.height() < 4.0` 统一走该函数，口径不变；
+//! - 柱状图峰值柱下标抽成纯逻辑 vbar_peak_idx（约 L2500-2508，并列最大取最后一个与旧 max_by 逐位一致）、
+//!   峰值柱顶胶囊准入抽成 vbar_peak_pill_allowed（约 L2511-2513）、单柱高度抽成 vbar_bar_h（约 L2521-2531）：
+//!   NaN / ±Inf / -0.0 经 clean 归 0，非正 plot_h 或非正 / 非有限 axis_max 归 0，极矮绘图区不再出现柱高越出绘图区（夹回 plot_h），
+//!   常规有限值逐位不变；vbar 预扫 / 正式绘制 / 峰值胶囊预估三处共用 vbar_bar_h 避免漂移；
+//! - 折线悬停浮层纵向定位抽成纯逻辑 line_tip_place_y（约 L2540-2544），line_chart_impl 改走该函数，极矮卡回退顶边语义不变；
+//! - 新增纯逻辑单测 3 项覆盖 line_plot_degenerate / line_tip_place_y 边界与 vbar_peak_idx / vbar_peak_pill_allowed / vbar_bar_h 的
+//!   并列、非有限值、极矮绘图区与短柱下限，不引入 egui 运行期依赖。
 //! v0.2.556：图表第六十轮低风险打磨（复核 v0.2.555 无回归；不新增 Id::new / request_repaint 字面量，无新增常驻重绘）——
 //! - 复核 v0.2.555 未回退：peak_idx_single（约 L2830-2841，并列最大取最早 + 容差校验）、smooth_line（约 L2379-2403，采样钳制 + 端点保留）、
 //!   fmt_pct_auto（约 L654-662，负零归 +0.0）、pct_of（约 L403-411，part × 1000 溢出兜底）均在原位、行为不变；
@@ -1517,7 +1529,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             }
         }
     }
-    let peak_idx = if maxv_real > 0.0 { vals.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0) } else { None };
+    // v0.2.557：峰值柱定位走纯逻辑 vbar_peak_idx（并列最大取最后一个，与旧内联 max_by 逐位一致）。
+    let peak_idx = vbar_peak_idx(&vals);
     let f_val = pt::mono_font(9.0);
     let f_lab = pt::ui_font(10.0);
     // v0.2.509：柱顶读数 / X 轴标签在极暗深色主题下向 ink 靠拢少许，与折线视图刻度字观感统一；浅色保持原色。
@@ -1578,9 +1591,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         .filter_map(|(i, v)| {
             // v0.2.529：极矮绘图区（plot_h · frac < 2px）先夹到 2px 再回算 frac，旧式 frac 未随下限增长，
             // 避让判定按的柱高比实际柱体略矮。
-            let frac = (*v / axis_max).clamp(0.0, 1.0) as f32;
-            let h = (plot_h * frac).max(if *v > 0.0 { 2.0 } else { 0.0 });
-            let frac = if plot_h > 0.0 { (h / plot_h).clamp(0.0, 1.0) } else { frac };
+            // v0.2.557：柱高走纯逻辑 vbar_bar_h（NaN / +Inf 经 clean 归 0，非正 plot_h 归 0，常规值与旧式逐位一致）。
+            let h = vbar_bar_h(*v, axis_max, plot_h);
             if h <= 0.0 {
                 return None;
             }
@@ -1594,8 +1606,9 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     // 峰值柱排在普通高柱之后绘制时，预期矩形与实际胶囊位置一致，柱顶小读数不再按旧位置误判 / 漏判碰撞。
     // v0.2.519：预扫条件补 `hovered.is_none()` 与正式分支的 `!dimmed` 对齐 —— 悬停任意其它柱时峰值柱被压暗、胶囊本就不画
     // （会退走普通柱顶小读数），旧预扫仍记下幽灵胶囊矩形，导致邻柱读数被无谓让位 / 避让。
+    // v0.2.557：峰值胶囊准入走纯逻辑 vbar_peak_pill_allowed（条件与旧内联 filter 逐位一致）。
     let peak_pill_geom: Option<Rect> = peak_idx
-        .filter(|&pi| !rows[pi].text.is_empty() && vals[pi] > 0.0 && hovered.is_none() && slot >= 16.0)
+        .filter(|&pi| pi < vals.len() && vbar_peak_pill_allowed(Some(pi), &vals, rows[pi].text.is_empty(), hovered.is_some(), slot))
         .map(|pi| {
             let pf = pt::bold_font(9.2);
             let pw = pt::tw(p, &rows[pi].text, &pf);
@@ -1603,7 +1616,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let pill_h = 13.0;
             let cx = plot.min.x + slot * (pi as f32 + 0.5);
             let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
-            let h = (plot_h * (vals[pi] / axis_max).clamp(0.0, 1.0) as f32).max(2.0);
+            let h = vbar_bar_h(vals[pi], axis_max, plot_h);
             let mut ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
             for _ in 0..4 {
                 let cand = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
@@ -1620,8 +1633,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     for (i, r) in rows.iter().enumerate() {
         let cx = plot.min.x + slot * (i as f32 + 0.5);
         let v = vals[i];
-        let frac = (v / axis_max).clamp(0.0, 1.0) as f32;
-        let h = (plot_h * frac).max(if v > 0.0 { 2.0 } else { 0.0 });
+        // v0.2.557：柱高与预扫两处同源 vbar_bar_h（逐位一致）。
+        let h = vbar_bar_h(v, axis_max, plot_h);
         let is_hov = hovered == Some(i);
         // 悬停其它列时轻微压暗而非骤降，保持柱列轮廓可读（不让低值柱在悬停时消失）。
         let dimmed = hovered.is_some() && !is_hov;
@@ -2470,12 +2483,59 @@ fn axis_x_last_fits(gap_px: f32, prev_is_first: bool, prev_w: f32, tw_last: f32)
     }
 }
 
+/// v0.2.557：折线绘图区退化守护（纯逻辑，便于单测）—— 与 line_frame 的提前返回同口径（宽 < 4 或高 < 4）。
+/// 反向矩形（plot.max.y < plot.min.y，极矮容器带 X 轴标签）取差值也为负 → 返回 true。
+fn line_plot_degenerate(plot: Rect) -> bool {
+    plot.width() < 4.0 || plot.height() < 4.0
+}
+
+/// v0.2.557：柱状图峰值柱下标（纯逻辑，便于单测）—— 与 vbar 旧内联 max_by 逐位一致：
+/// 非有限 / 负数先经 clean 归 0；全 0（maxv_real ≤ 0）返回 None；并列最大取最后一个（max_by 语义，与折线峰值的「取最早」口径不同，保持原样）。
+fn vbar_peak_idx(vals: &[f64]) -> Option<usize> {
+    let maxv_real = vals.iter().map(|v| clean(*v)).fold(0.0f64, f64::max);
+    if maxv_real > 0.0 {
+        vals.iter().enumerate().max_by(|a, b| clean(*a.1).partial_cmp(&clean(*b.1)).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0)
+    } else {
+        None
+    }
+}
+
+/// v0.2.557：柱状图「峰值柱顶常驻胶囊」准入（纯逻辑，便于单测）—— 峰值柱存在、读数文案非空、clean 后值 > 0、无悬停、槽宽 ≥ 16px 才绘制。
+fn vbar_peak_pill_allowed(peak_idx: Option<usize>, vals: &[f64], text_empty: bool, hovered: bool, slot: f32) -> bool {
+    peak_idx.filter(|&pi| pi < vals.len() && !text_empty && clean(vals[pi]) > 0.0).is_some() && !hovered && slot >= 16.0
+}
+
+/// v0.2.557：柱状图单柱高度（纯逻辑，便于单测）—— frac = clamp(clean(v) / axis_max, 0, 1)；h = plot_h × frac；
+/// 正值柱（clean(v) > 0）至少 2px 保证可见，其它（含 NaN / +Inf / -0.0 / axis_max 非正）为 0；plot_h 非正时 h 夹回 0。
+/// 与 vbar 柱体预扫 / 正式绘制 / 峰值胶囊预估三处表达式逐位一致，避免继续各写一份后漂移。
+fn vbar_bar_h(v: f64, axis_max: f64, plot_h: f32) -> f32 {
+    let cv = clean(v);
+    if cv <= 0.0 || !(plot_h > 0.0) {
+        return 0.0;
+    }
+    if !(axis_max > 0.0) || !axis_max.is_finite() {
+        return 0.0;
+    }
+    let frac = (cv / axis_max).clamp(0.0, 1.0) as f32;
+    let h = (plot_h * frac).max(2.0);
+    if h.is_finite() { h.min(plot_h) } else { 0.0 }
+}
+
+/// v0.2.557：折线悬停浮层纵向定位（纯逻辑，便于单测）—— 返回 (by, bh)。
+/// bh = 20 与 (rect.height − 2).max(14) 取小；by 先贴数据点上方 30px，再夹在 [rect.min.y + 1, (rect.max.y − bh − 2).max(rect.min.y + 1)]。
+/// 与 line_chart_impl 旧内联两行逐位一致（极矮卡 bh 下限 14 时 by 回退到顶边不被底边裁掉）。
+fn line_tip_place_y(rect: Rect, anchor_y: f32) -> (f32, f32) {
+    let bh = 20.0f32.min((rect.height() - 2.0).max(14.0));
+    let by = (anchor_y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - bh - 2.0).max(rect.min.y + 1.0));
+    (by, bh)
+}
+
 /// 折线绘图区 + 虚线网格 + nice 刻度 Y 轴标签 + X 轴刻度短线；返回绘图矩形与轴上限。
 fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ticks: Option<&[String]>) -> (Rect, f64) {
     let (plot, gutter) = line_plot_geom(rect, x_ticks.is_some());
     // v0.2.532：退化绘图区先于网格 / 刻度绘制让位 —— 极矮容器带 X 轴标签时（rect 高 16–37）plot.max.y < plot.min.y 会得到反向绘图矩形，
     // 旧式仍把虚线网格 / Y 刻度 / X 标签画在一条压缩错位的带里；与调用方后续 `plot.height() < 4` 提前返回同口径，axis_max 仍走 nice_axis。
-    if plot.width() < 4.0 || plot.height() < 4.0 {
+    if line_plot_degenerate(plot) {
         return (plot, nice_axis(maxv.max(1e-9), 1).0);
     }
     // Y 轴刻度数量随绘图区高度自适应：矮图 2 格、中等 3 格、高图 4 格，避免刻度文字拥挤。
@@ -2668,7 +2728,7 @@ fn line_chart_impl(
     }
     let maxv = maxv.max(1e-9);
     let (plot, axis_max) = line_frame(p, rect, maxv, col, grid, x_ticks);
-    if plot.height() < 4.0 || plot.width() < 4.0 {
+    if line_plot_degenerate(plot) {
         return;
     }
     let n = pts.len();
@@ -2799,8 +2859,8 @@ fn line_chart_impl(
             // v0.2.556：浮层横向定位走纯逻辑 tip_place_x（行为逐位不变）。
             let bx = tip_place_x(rect, plot, hx, tw);
             // v0.2.508：浮层高度 20 + 上移 30；钳制在图表矩形内（极矮卡也不越出顶 / 底边）。
-            let bh = 20.0f32.min((rect.height() - 2.0).max(14.0));
-            let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - bh - 2.0).max(rect.min.y + 1.0));
+            // v0.2.557：纵向定位走纯逻辑 line_tip_place_y（行为逐位不变）。
+            let (by, bh) = line_tip_place_y(rect, raw[i].y);
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, bh));
             let br = glass_tip(p, br, col, color, 6);
             if !txt.is_empty() {
@@ -2868,7 +2928,7 @@ fn line_chart2_impl(
         maxv = maxv.max(clean(s.peak)).max(clean(s.p95));
     }
     let (plot, axis_max) = line_frame(p, rect, maxv.max(1e-9), col, true, x_ticks);
-    if plot.height() < 4.0 || plot.width() < 4.0 {
+    if line_plot_degenerate(plot) {
         return;
     }
     let x_of = |i: usize| -> f32 { plot.min.x + (i as f32 / (n - 1) as f32) * plot.width() };
@@ -3726,5 +3786,104 @@ mod tests {
         // plot 宽恰等于浮层宽（24 ≥ 24）：收进 plot，plot.max.x - 16 = 8，左夹 plot.min.x(0).max(2) = 2。
         assert_eq!(tip_place_x(tight, tplot, 2.0, 16.0), 2.0);
         assert_eq!(tip_place_x(tight, tplot, 30.0, 16.0), 8.0);
+    }
+
+    #[test]
+    fn line_plot_degenerate_matches_line_frame_guard() {
+        // 宽高均 ≥ 4：正常绘图区。
+        let ok = Rect::from_min_max(Pos2::new(34.0, 14.0), Pos2::new(294.0, 84.0));
+        assert!(!line_plot_degenerate(ok));
+        // 恰 4×4：宽 4.0 < 4.0 不成立、高 4.0 < 4.0 不成立 → 不退化（line_frame 照常绘制）。
+        let edge = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(4.0, 4.0));
+        assert!(!line_plot_degenerate(edge));
+        // 宽 3.9 → 退化；高 3.9 → 退化。
+        assert!(line_plot_degenerate(Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(3.9, 50.0))));
+        assert!(line_plot_degenerate(Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(50.0, 3.9))));
+        // 与 line_frame 同口径联动：rect 宽 148（< 150 → gutter 0）、高 100 带 X 轴标签 → plot = (10..158, 34..104)，宽 148 高 70 → 不退化。
+        let r = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(158.0, 120.0));
+        let (plot, gutter) = line_plot_geom(r, true);
+        assert_eq!(gutter, 0.0);
+        assert_eq!((plot.width(), plot.height()), (148.0, 70.0));
+        assert!(!line_plot_degenerate(plot));
+        // 极矮容器带 X 轴标签：rect 高 10（底 30）→ plot 顶 20 + 14 = 34、底 30 − 16 = 14，反向矩形高 −20 → 退化（宽 148 足够）。
+        let tiny = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(158.0, 30.0));
+        let (tplot, _) = line_plot_geom(tiny, true);
+        assert_eq!((tplot.min.y, tplot.max.y), (34.0, 14.0));
+        assert!(line_plot_degenerate(tplot));
+    }
+
+    #[test]
+    fn line_tip_place_y_stays_inside_rect() {
+        // 常规 rect：高 100，bh = min(20, max(98, 14)) = 20；底夹点 = max(100 − 20 − 2, 1) = 78。
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(300.0, 100.0));
+        // 数据点 y = 60：60 − 30 = 30，在 [1, 78] 内 → 原样。
+        assert_eq!(line_tip_place_y(rect, 60.0), (30.0, 20.0));
+        // 数据点贴顶 y = 5：5 − 30 = −25 → 夹到顶边 + 1 = 1。
+        assert_eq!(line_tip_place_y(rect, 5.0), (1.0, 20.0));
+        // 数据点贴底 y = 95：95 − 30 = 65 ≤ 78 → 不触发下夹；y = 120（越出 rect）→ 90 夹到 78。
+        assert_eq!(line_tip_place_y(rect, 95.0), (65.0, 20.0));
+        assert_eq!(line_tip_place_y(rect, 120.0), (78.0, 20.0));
+        // 极矮 rect 高 16：bh = min(20, max(14, 14)) = 14；底夹点 = max(16 − 14 − 2, 1) = 1 → by 恒 1，浮层高 14 落在 [1, 15] 内不越底边。
+        let flat = Rect::from_min_max(Pos2::new(0.0, 10.0), Pos2::new(300.0, 26.0));
+        assert_eq!(line_tip_place_y(flat, 20.0), (11.0, 14.0));
+        assert_eq!(line_tip_place_y(flat, 15.0), (11.0, 14.0));
+        // rect 高 10（低于入口门槛，纯退化守护）：bh = 14 > rect 高，底夹点 < 顶夹点 → 回退到 rect.min.y + 1 = 1，不产生反向区间。
+        let deg = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(300.0, 10.0));
+        assert_eq!(line_tip_place_y(deg, 5.0), (1.0, 14.0));
+    }
+
+    #[test]
+    fn vbar_peak_idx_takes_latest_tie_and_ignores_non_finite() {
+        // 常规：[3, 9, 5] → 峰值下标 1。
+        assert_eq!(vbar_peak_idx(&[3.0, 9.0, 5.0]), Some(1));
+        // 并列最大取最后一个（max_by 语义）：[7, 7, 2] → 下标 1；[7, 2, 7] → 下标 2。
+        assert_eq!(vbar_peak_idx(&[7.0, 7.0, 2.0]), Some(1));
+        assert_eq!(vbar_peak_idx(&[7.0, 2.0, 7.0]), Some(2));
+        // 空序列 / 全 0 / 全负 / 全 NaN / ±Inf：maxv_real 归 0 → None。
+        assert_eq!(vbar_peak_idx(&[]), None);
+        assert_eq!(vbar_peak_idx(&[0.0, 0.0]), None);
+        assert_eq!(vbar_peak_idx(&[-1.0, -5.0]), None);
+        assert_eq!(vbar_peak_idx(&[f64::NAN, f64::NEG_INFINITY]), None);
+        // NaN / -Inf 经 clean 归 0 不抢峰：[NaN, 4.0, -Inf] → 下标 1；[0.0, -0.0] 全归 0 → None。
+        assert_eq!(vbar_peak_idx(&[f64::NAN, 4.0, f64::NEG_INFINITY]), Some(1));
+        assert_eq!(vbar_peak_idx(&[0.0, -0.0]), None);
+        // 并列最大中含 NaN 仍取最后一个有效最大：[NaN, 6.0, 6.0] → 下标 2（NaN 归 0 不参与）。
+        assert_eq!(vbar_peak_idx(&[f64::NAN, 6.0, 6.0]), Some(2));
+        // 峰值胶囊准入门控：峰值下标 1、文案非空、未悬停、槽宽恰 16 → 允许；槽宽 15.9 → 不允许。
+        let pill_vals = [0.0, 5.0, 2.0];
+        assert!(vbar_peak_pill_allowed(Some(1), &pill_vals, false, false, 16.0));
+        assert!(!vbar_peak_pill_allowed(Some(1), &pill_vals, false, false, 15.9));
+        // 悬停任意柱（含峰值柱本身）→ 峰值胶囊让位；文案为空 → 不允许。
+        assert!(!vbar_peak_pill_allowed(Some(1), &pill_vals, false, true, 20.0));
+        assert!(!vbar_peak_pill_allowed(Some(1), &pill_vals, true, false, 20.0));
+        // 无峰值（None）→ 不允许；峰值下标越界 → 不允许；峰值桶 clean 后为 0（NaN）→ 不允许。
+        assert!(!vbar_peak_pill_allowed(None, &pill_vals, false, false, 20.0));
+        assert!(!vbar_peak_pill_allowed(Some(3), &pill_vals, false, false, 20.0));
+        let zero_vals = [0.0, f64::NAN];
+        assert!(!vbar_peak_pill_allowed(Some(1), &zero_vals, false, false, 20.0));
+    }
+
+    #[test]
+    fn vbar_bar_h_cleans_non_finite_and_short_bar_floor() {
+        // 常规：v 5、axis_max 10、plot_h 80 → frac 0.5 → h 40。
+        assert_eq!(vbar_bar_h(5.0, 10.0, 80.0), 40.0);
+        // 顶格：v = axis_max → 满高 80；超上限（v 20 > axis_max 10）夹到 1.0 → 仍 80。
+        assert_eq!(vbar_bar_h(10.0, 10.0, 80.0), 80.0);
+        assert_eq!(vbar_bar_h(20.0, 10.0, 80.0), 80.0);
+        // 极小正值抬到 2px 下限：v 0.01、axis_max 10 → frac 0.001 → 0.08 → 2.0。
+        assert_eq!(vbar_bar_h(0.01, 10.0, 80.0), 2.0);
+        // 0 / -0.0 / 负数 / NaN / ±Inf × NaN / +Inf：clean 归 0 → 0。
+        for v in [0.0f64, -0.0, -3.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(vbar_bar_h(v, 10.0, 80.0), 0.0);
+        }
+        // 极矮绘图区 plot_h 0.5：frac 1.0 → 0.5 抬到 2.0 再夹回 plot_h 0.5（不越出绘图区；旧式 .max(2.0) 会比 plot_h 还高）。
+        assert_eq!(vbar_bar_h(10.0, 10.0, 0.5), 0.5);
+        // 极小正值在 plot_h 0.5 下同样夹回 0.5；非正 plot_h / 非正或非有限 axis_max → 0。
+        assert_eq!(vbar_bar_h(0.01, 10.0, 0.5), 0.5);
+        assert_eq!(vbar_bar_h(5.0, 10.0, 0.0), 0.0);
+        assert_eq!(vbar_bar_h(5.0, 10.0, -1.0), 0.0);
+        assert_eq!(vbar_bar_h(5.0, 0.0, 80.0), 0.0);
+        assert_eq!(vbar_bar_h(5.0, -2.0, 80.0), 0.0);
+        assert_eq!(vbar_bar_h(5.0, f64::NAN, 80.0), 0.0);
     }
 }

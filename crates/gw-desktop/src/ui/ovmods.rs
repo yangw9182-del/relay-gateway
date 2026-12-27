@@ -1,4 +1,14 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.557：图表第六十一轮低风险打磨（复核 v0.2.556 无回归；不新增 egui Id / request_repaint 字面量，无新增常驻重绘）——
+//! - 复核 v0.2.556 未回退：head_pill_geom / head_pill_plan（约 L338-365）、seg_slide_geom / seg_label_budget（约 L401-414）、
+//!   traffic_head_geom / bucket_compact（约 L1206-1218）均在原位、行为不变；
+//! - traffic 明细悬停浮层宽度抽成纯逻辑 traffic_tip_w（约 L1229-1231）：下限 24 → 20 —— 极窄内容区 24–51px 下旧式
+//!   min(208, max(body_w − 4, 24)) 令浮层宽 > body_w − 4，贴边夹紧后越出内容区右缘最多 4px；常规宽度（body_w ≥ 52px，
+//!   含全部 260–420px 卡片）逐像素不变；
+//! - traffic 明细浮层高度 / 行命中 / 分隔线 / 第三行准入分别抽成 traffic_tip_h、detail_row_hit、detail_sep_fits、
+//!   detail_tip_cmp_fits（约 L1235-1260），traffic 明细改走四函数，行为逐位不变；
+//! - 新增纯逻辑单测 2 项覆盖 traffic_tip_w / traffic_tip_h 各宽度高度档与 detail_row_hit / detail_sep_fits / detail_tip_cmp_fits 边界，
+//!   不引入 egui 运行期依赖。
 //! v0.2.556：图表第六十轮低风险打磨（复核 v0.2.555 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.555 未回退：fmt_pct1（约 L1120-1129，舍入后归 +0.0）、req_total_or_sum（约 L1159-1166，total 非有限 / 非正回落
 //!   fin_or_zero(ok) + fin_or_zero(fail)）均在原位、行为不变；
@@ -1203,6 +1213,35 @@ fn req_total_or_sum(total: f64, ok: f64, fail: f64) -> f64 {
     }
 }
 
+/// v0.2.557：traffic 明细悬停浮层宽度（纯逻辑，便于窄宽回归）—— min(208, max(body_w − 4, 24))。
+/// body 宽 24–51px 时下限 24 会越出内容区右缘最多 4px，故下限收到 20；常规宽度（body_w ≥ 52px，含全部 260–420px 卡片）逐像素不变。
+fn traffic_tip_w(body_w: f32) -> f32 {
+    208.0f32.min((body_w - 4.0).max(20.0))
+}
+
+/// v0.2.557：traffic 明细悬停浮层高度（纯逻辑，便于极矮内容区回归）—— 完整 56（44 主区 + 12 补充行）夹在 max(body_h − 2, 28) 内；
+/// 常规内容区（高 ≥ 58px）恒为 56，逐像素不变。
+fn traffic_tip_h(body_h: f32) -> f32 {
+    56.0f32.min((body_h - 2.0).max(28.0))
+}
+
+/// v0.2.557：traffic 明细行命中判定（纯逻辑，便于单测）—— 半开区间 [row_min_y, row_min_y + rh)，消除相邻行间 1px 死区；
+/// 指针恰在行的下边界（下一行起点）归下一行，末行上边界归本行。
+fn detail_row_hit(row_min_y: f32, hp_y: f32, rh: f32) -> bool {
+    hp_y >= row_min_y && hp_y < row_min_y + rh
+}
+
+/// v0.2.557：traffic 明细行底部分隔线准入（纯逻辑，便于单测）—— 行中心下格 + 1px 气口不越过内容区底边才画分隔线。
+fn detail_sep_fits(yy: f32, rh: f32, body_max_y: f32) -> bool {
+    yy + rh * 0.5 + 1.0 <= body_max_y
+}
+
+/// v0.2.557：traffic 明细浮层第三行（较活跃均值）准入（纯逻辑，便于极矮内容区回归）—— 默认贴行上方时第三行基线 by + 53 不越过底边
+/// 且浮层高 ≥ 55.5（完整 56 高）；常规卡片恒为 true，极矮卡片被夹回顶边时第三行随之省略。
+fn detail_tip_cmp_fits(by: f32, hh: f32, body_max_y: f32) -> bool {
+    by + 53.0 <= body_max_y && hh >= 55.5
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1885,7 +1924,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
                 // v0.2.514：命中带按整行距 rh 连续取半开区间 [row.min.y, row.min.y + rh)，
                 // 消除相邻行之间 1px 死区（指针扫过行缝时高亮 / 浮层不再闪烁），末行仍在 body 内受控。
-                let hov_row = hover_pos.map(|hp| hp.y >= row.min.y && hp.y < row.min.y + rh).unwrap_or(false);
+                // v0.2.557：命中判定走纯逻辑 detail_row_hit（半开区间，行为逐位一致）。
+                let hov_row = hover_pos.map(|hp| detail_row_hit(row.min.y, hp.y, rh)).unwrap_or(false);
                 if hov_row {
                     p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, if dark_d { 0.10 } else { 0.055 }));
                     // 左侧强调刻度 + 顶部细高光
@@ -1953,7 +1993,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         pp.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, "—", fm.clone(), pt::a(col.muted, 0.55));
                     }
                 }
-                if (yy + rh * 0.5 + 1.0) <= body.max.y {
+                // v0.2.557：分隔线准入走纯逻辑 detail_sep_fits（行为逐位一致）。
+                if detail_sep_fits(yy, rh, body.max.y) {
                     p.hline(egui::Rangef::new(row.min.x + 8.0, row.max.x - 8.0), yy + rh * 0.5, Stroke::new(1.0, pt::a(col.border, 0.30)));
                 }
                 yy += rh;
@@ -2014,15 +2055,16 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
                 // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
                 // v0.2.515：49–51px 极窄内容区时 48px 下限仍会越出右缘 ~4px，下限放宽到 24px（最小 3 字 + 省略号仍可读）。
-                let w = 208.0f32.min((body.width() - 4.0).max(24.0));
+                // v0.2.557：浮层宽走纯逻辑 traffic_tip_w（下限 24 → 20，极窄内容区 24–51px 不再越出右缘；常规宽度逐位不变）。
+                let w = traffic_tip_w(body.width());
 
-                let h = 44.0;
                 let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
                 // v0.2.504：浮层高度 +12 给第三行「较活跃均值 / 成功·失败占比」补充信息；
                 // 位置优先贴被悬停行上方，空间不足翻到下方，仍然不足则夹在内容区内。
                 // v0.2.529：极矮内容区（body.height < 58px）下浮层高度上限由固定 56 收到 body.height − 2（≥ 28），
                 // 不再被夹回顶边后越出内容区底边压到下一张卡；随后按实际高度逐行降级（见下）。
-                let hh: f32 = (h + 12.0_f32).min((body.height() - 2.0).max(28.0));
+                // v0.2.557：浮层高走纯逻辑 traffic_tip_h（常规高度恒 56，逐位不变）。
+                let hh: f32 = traffic_tip_h(body.height());
                 let mut by = row.min.y - hh - 5.0;
                 if by < body.min.y + 1.0 {
                     by = (row.max.y + 5.0).min((body.max.y - hh - 1.0).max(body.min.y + 1.0));
@@ -2030,7 +2072,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 by = by.clamp(body.min.y + 1.0, (body.max.y - hh - 1.0).max(body.min.y + 1.0));
                 // v0.2.512：第三行（较活跃均值，基线 by+49）仅在浮层整行都落在内容区内时绘制；极矮卡片下浮层被夹回
                 // 顶边、第三行会越出内容区被硬裁，此时省略第三行（前两行读数保留）。常规卡片恒为 true，与旧版一致。
-                let show_cmp = by + 53.0 <= body.max.y && hh >= 55.5;
+                // v0.2.557：第三行准入走纯逻辑 detail_tip_cmp_fits（行为逐位一致）。
+                let show_cmp = detail_tip_cmp_fits(by, hh, body.max.y);
                 let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, hh));
                 let br = ch::glass_tip(p, br, col, col.accent, 7);
                 let tf = pt::ui_font(10.3);
@@ -3345,5 +3388,51 @@ mod tests {
         assert!(bucket_compact(200.0));
         assert!(!bucket_compact(430.0));
         assert!(!bucket_compact(430.1));
+    }
+
+    #[test]
+    fn traffic_tip_w_and_h_stay_inside_body() {
+        // 常规内容区（≥ 212px）：宽恒 208（min(208, body_w − 4)），与旧式逐位一致。
+        assert_eq!(traffic_tip_w(420.0), 208.0);
+        assert_eq!(traffic_tip_w(212.0), 208.0);
+        // 208–212px：body_w − 4 成为上限（209 → 205；208 → 204）。
+        assert_eq!(traffic_tip_w(209.0), 205.0);
+        assert_eq!(traffic_tip_w(208.0), 204.0);
+        // 窄内容区 40..120px：宽 = body_w − 4，浮层左右各留 1px 夹紧后不越出内容区。
+        assert_eq!(traffic_tip_w(40.0), 36.0);
+        assert_eq!(traffic_tip_w(120.0), 116.0);
+        // 极窄 24..51px：新下限 20（旧式下限 24 在 body_w 24–27 时令 w > body_w − 4，越出右缘最多 4px）。
+        assert_eq!(traffic_tip_w(24.0), 20.0);
+        assert_eq!(traffic_tip_w(51.0), 47.0);
+        assert_eq!(traffic_tip_w(0.0), 20.0);
+        assert_eq!(traffic_tip_w(-10.0), 20.0);
+        // 浮层高：常规内容区（高 ≥ 58px）恒 56；57 → min(56, max(55, 28)) = 55；40 → 38；30 → 28（下限）；高度 20 → 仍回落 28。
+        assert_eq!(traffic_tip_h(140.0), 56.0);
+        assert_eq!(traffic_tip_h(58.0), 56.0);
+        assert_eq!(traffic_tip_h(57.0), 55.0);
+        assert_eq!(traffic_tip_h(40.0), 38.0);
+        assert_eq!(traffic_tip_h(30.0), 28.0);
+        assert_eq!(traffic_tip_h(20.0), 28.0);
+    }
+
+    #[test]
+    fn detail_row_hit_is_half_open_and_sep_respects_body_bottom() {
+        // 行距 rh = 20，行起点 50：半开区间 [50, 70)。
+        assert!(!detail_row_hit(50.0, 49.9, 20.0));
+        assert!(detail_row_hit(50.0, 50.0, 20.0));
+        assert!(detail_row_hit(50.0, 69.9, 20.0));
+        // 恰在下边界 70 归下一行（本行不命中）。
+        assert!(!detail_row_hit(50.0, 70.0, 20.0));
+        // 相邻两行首尾相接无死区：上一行 [50, 70) 不命中处，下一行起点 70 恰命中。
+        assert!(detail_row_hit(70.0, 70.0, 20.0));
+        // 分隔线：行中心 + 6px 余量 + 1px 气口 ≤ 底边。yy = 40、rh = 20 → 40 + 10 + 1 = 51。
+        assert!(detail_sep_fits(40.0, 20.0, 51.0));
+        assert!(!detail_sep_fits(40.0, 20.0, 50.9));
+        // 浮层第三行准入：by = 100、hh = 56 → by + 53 = 153 ≤ 底边 153 且 hh ≥ 55.5 → true。
+        assert!(detail_tip_cmp_fits(100.0, 56.0, 153.0));
+        // 底边差 0.1px → false；高度 55.4（< 55.5）即便有空间也 false；恰 55.5 → true（浮层 55.5 高时第三行基线 by+53 距底边 2.5px 仍在框内）。
+        assert!(!detail_tip_cmp_fits(100.0, 56.0, 152.9));
+        assert!(!detail_tip_cmp_fits(100.0, 55.4, 200.0));
+        assert!(detail_tip_cmp_fits(100.0, 55.5, 200.0));
     }
 }

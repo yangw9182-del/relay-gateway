@@ -151,8 +151,13 @@ fn user_content_is_compact(content: &Value) -> bool {
         Value::String(s) => ask_in_user_text(s),
         Value::Array(parts) => {
             for p in parts {
-                let ty = p.get("type").and_then(Value::as_str).unwrap_or("text");
+                let ty = p
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("text");
                 // v0.2.554：类型名按 ASCII 大小写无关（`TEXT`/`Text` 与 `text` 同义）。
+                // v0.2.557：先 trim 首尾空白（`" text "` 与 `"text"` 同义），无空白逐字节不变。
                 if !ty.eq_ignore_ascii_case("text") {
                     continue;
                 }
@@ -229,8 +234,13 @@ pub fn compacting(body: &Value) -> bool {
         return false;
     };
     for m in msgs {
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
         // v0.2.554：角色名按 ASCII 大小写无关（`System`/`SYSTEM` 视作系统消息）。
+        // v0.2.557：先 trim 首尾空白（`" system "` 视作系统消息），无空白逐字节不变。
         if !role.eq_ignore_ascii_case("system") {
             continue;
         }
@@ -244,8 +254,13 @@ pub fn compacting(body: &Value) -> bool {
         }
     }
     for m in msgs.iter().rev() {
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
         // v0.2.554：角色名按 ASCII 大小写无关（`User`/`USER` 视作用户消息）。
+        // v0.2.557：先 trim 首尾空白（`" user "` 视作用户消息），无空白逐字节不变。
         if !role.eq_ignore_ascii_case("user") {
             continue;
         }
@@ -789,6 +804,59 @@ mod tests {
         // 原小写输入结果逐位不变。
         assert!(compacting(&json!({
             "messages": [{"role": "user", "content": ask}]
+        })));
+    }
+
+    // ---------- v0.2.557：role / part.type 先 trim 首尾空白 ----------
+    #[test]
+    fn v557_role_and_part_type_trim_whitespace() {
+        let p0 = COMPACT_SYSTEMS[0];
+        let ask = COMPACT_ASKS[1].ask;
+        // 带空白的 system 角色仍折进 system 文本并命中。
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": " system\t", "content": p0}
+            ]
+        })));
+        // 仅空白的 system 角色不折入（不命中普通提示）。
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "  ", "content": p0},
+                {"role": "user", "content": "hi"}
+            ]
+        })));
+        // 带空白的 USER 视为 user，命中最新一条的 ask。
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "\nUSER ", "content": ask}
+            ]
+        })));
+        // 带空白的 Assistant 不算 user，不提前命中。
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": " Assistant ", "content": ask}
+            ]
+        })));
+        // part type 带空白按文本块识别。
+        assert!(compacting(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": " TEXT ", "text": ask}]
+            }]
+        })));
+        // tool_result 带空白仍不是文本块。
+        assert!(!compacting(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": " tool_result ", "text": ask}]
+            }]
+        })));
+        // 规范小写输入仍命中。
+        assert!(compacting(&json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": ask}]}]
         })));
     }
 }

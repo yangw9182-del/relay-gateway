@@ -190,11 +190,16 @@ pub struct BodyCaps {
 impl BodyCaps {
     /// 已知上限；0 表示还不知道。
     pub fn of(&self, id: &str) -> usize {
+        // v0.2.557：id 先 trim 首尾空白（与 learn 同口径），无空白 id 逐字节不变。
+        let id = id.trim();
         *self.inner.lock().get(id).unwrap_or(&0)
     }
 
     /// 记下上限，返回当前生效值（保留更小的那个）。
     pub fn learn(&self, id: &str, n: usize) -> usize {
+        // v0.2.557：id 先 trim 首尾空白，`" g1 "` 与 `"g1"` 视为同一标识；
+        // 仅空白按空 id 处理（不写入）；无空白 id 逐字节不变。
+        let id = id.trim();
         let mut g = self.inner.lock();
         let old = *g.get(id).unwrap_or(&0);
         // v0.2.533：`n == 0` 是「还不知道」，绝不能覆盖已学到的正上限；
@@ -1343,5 +1348,26 @@ mod tests {
         assert_eq!(caps.learn("", 0), 0);
         assert_eq!(caps.learn("", 16 << 20), 0);
         assert_eq!(caps.of(""), 0);
+    }
+
+    // ---- v0.2.557：BodyCaps 的 learn/of 对 id 做 trim 归一 ----
+    #[test]
+    fn v557_body_caps_trim_id_whitespace() {
+        let caps = BodyCaps::default();
+        // 带首尾空白的 id 学到的值与规范 id 共享同一条目。
+        assert_eq!(caps.learn("  g1\t", 32 << 20), 32 << 20);
+        assert_eq!(caps.of("g1"), 32 << 20);
+        assert_eq!(caps.of("\n g1 "), 32 << 20);
+        // 规范 id 再学更小值照常收紧；带空白查询命中同一新值。
+        assert_eq!(caps.learn("g1", 8 << 20), 8 << 20);
+        assert_eq!(caps.of(" g1 "), 8 << 20);
+        // 带空白查未学过的 id 仍为 0。
+        assert_eq!(caps.of(" g2 "), 0);
+        // 仅空白的 id 等价于空 id，不写入、查询为 0。
+        assert_eq!(caps.learn("   ", 16 << 20), 0);
+        assert_eq!(caps.of("   "), 0);
+        // n == 0 仍表示未知，不覆盖已有值。
+        assert_eq!(caps.learn(" g1 ", 0), 8 << 20);
+        assert_eq!(caps.of("g1"), 8 << 20);
     }
 }
