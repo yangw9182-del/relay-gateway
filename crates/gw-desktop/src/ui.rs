@@ -2986,10 +2986,10 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
             spread: 0,
             color: pt::a(col.accent, (if dark { 0.16_f32 } else { 0.10_f32 }) * hv),
         };
-        bg.push(halo.as_shape(r, cr));
+        bg.push(egui::Shape::Rect(halo.as_shape(r, cr)));
     }
-    bg.push(sh_amb.as_shape(r, cr));
-    bg.push(sh_con.as_shape(r, cr));
+    bg.push(egui::Shape::Rect(sh_amb.as_shape(r, cr)));
+    bg.push(egui::Shape::Rect(sh_con.as_shape(r, cr)));
     bg.push(egui::Shape::Rect(egui::epaint::RectShape::new(
         r,
         CornerRadius::same(cr),
@@ -3094,23 +3094,23 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
         ((10.0_f32 + 5.0 * hv).round() as u8, (12.0_f32 + 4.0 * hv).round() as u8, 10, 2)
     };
     let mut back: Vec<egui::Shape> = Vec::new();
-    back.push(
+    back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, if dark { 3 } else { 2 }],
             blur: amb_blur,
             spread: 0,
             color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), amb_a),
         }
-        .as_shape(r, cr),
+        .as_shape(r, cr)),
     );
-    back.push(
+    back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, 1],
             blur: con_blur,
             spread: 0,
             color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), con_a),
         }
-        .as_shape(r, cr),
+        .as_shape(r, cr)),
     );
     back.push(egui::Shape::Rect(egui::epaint::RectShape::new(
         r,
@@ -3180,14 +3180,14 @@ fn micro_tile(ui: &mut Ui, col: &Colors, tint: Color32, width: f32, add: impl Fn
     let hov = ui.rect_contains_pointer(r) || resp.response.is_pointer_button_down_on();
     let hv: f32 = ui.ctx().animate_bool_with_time(resp.response.id.with("mt_hov"), hov, 0.12);
     let mut back: Vec<egui::Shape> = Vec::new();
-    back.push(
+    back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, 1],
             blur: if dark { 4 } else { 3 },
             spread: 0,
             color: col.shadow_ink(if dark { 28 + (12.0 * hv).round() as u8 } else { 12 }),
         }
-        .as_shape(r, cr),
+        .as_shape(r, cr)),
     );
     back.push(egui::Shape::Rect(egui::epaint::RectShape::new(
         r,
@@ -4325,23 +4325,23 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
     let cr = pt::R_CARD;
     let tone = if dark { Color32::from_rgb(0, 0, 0) } else { Color32::from_rgb(15, 23, 42) };
     let mut back: Vec<egui::Shape> = Vec::new();
-    back.push(
+    back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, if dark { 3 } else { 2 }],
             blur: if dark { 16 } else { 12 },
             spread: 0,
             color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), if dark { 28 } else { 10 }),
         }
-        .as_shape(r, cr),
+        .as_shape(r, cr)),
     );
-    back.push(
+    back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, 1],
             blur: if dark { 4 } else { 3 },
             spread: 0,
             color: Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), if dark { 24 } else { 11 }),
         }
-        .as_shape(r, cr),
+        .as_shape(r, cr)),
     );
     back.push(egui::Shape::Rect(egui::epaint::RectShape::new(
         r,

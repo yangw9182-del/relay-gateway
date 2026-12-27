@@ -272,8 +272,8 @@ impl Grads {
         let tele = tex(ctx, "rg_tele", 8, 32, move |_, y| mix3(hi_rgb, lo_rgb, y * 0.85));
 
         // 底部卡片表头带：顶部带一丝品牌色、向下过渡到 elevated 中性底
-        let band_top = crgb(mix(surf_rgb, col.accent, if dark { 0.08 } else { 0.045 }));
-        let band_bot = crgb(mix(surf_rgb, col.elevated, if dark { 0.75 } else { 0.95 }));
+        let band_top = crgb(mix(col.surface, col.accent, if dark { 0.08 } else { 0.045 }));
+        let band_bot = crgb(mix(col.surface, col.elevated, if dark { 0.75 } else { 0.95 }));
         let band = tex(ctx, "rg_band", 8, 16, move |_, y| mix3(band_top, band_bot, y));
 
         // KPI 悬停叠加带：纸面微渐变 + 顶部淡淡品牌色（与卡片底纹同一套语言）
@@ -293,7 +293,7 @@ impl Grads {
         let kpi_pill = tex(ctx, "rg_kpi_pill", 8, 16, move |_, y| mix3(pill_hi, pill_lo, y));
 
         // 百分比胶囊底色：纸白→elevated 微渐变并带一丝品牌色
-        let pct_top = crgb(mix(surf_rgb, col.accent, if dark { 0.10 } else { 0.05 }));
+        let pct_top = crgb(mix(col.surface, col.accent, if dark { 0.10 } else { 0.05 }));
         let pct_bot = crgb(mix(col.elevated, col.accent, if dark { 0.06 } else { 0.02 }));
         let pct_pill = tex(ctx, "rg_pct_pill", 8, 16, move |_, y| mix3(pct_top, pct_bot, y));
 
