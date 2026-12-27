@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.537：图表第四十一轮细节精修（复核 v0.2.536；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.536 未回退：KPI 列宽 cw_raw 下限 16（约 L774-775）、主读数 v_budget / 副读数 tot_budget 实测宽复检（约 L859-881）均在原位；
+//! - KPI 瓦片标题（约 L822-832）：极窄瓦片（cw < 82px，标题预算下限 8px）下 fit_text 保底「单字 + …」约 21px 仍会越出右缘 / 压到图标芯片 →
+//!   截断结果按实测宽复检，仍超预算则省略标题；常规宽度（预算 ≥ 21px 且截断结果放得下）像素不变；
+//! - traffic 两行旁注值（约 L1353-1362）：极窄卡（rx 贴右缘，值预算下限 20px）下 fit_text 保底仍可能越出卡片右缘 →
+//!   值截断结果按实测宽复检，仍超预算则省略值（键仍保留）；常规宽度像素不变。
 //! v0.2.536：图表第四十轮细节精修（复核 v0.2.535；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.535 未回退：head_pill left 参数与实测宽复检（约 L196-225）、health 图例 legend_raw < 60 时隐藏（约 L2176-2188）、connect 明细行值实测宽复检（约 L2370-2371）均在原位；
 //! - KPI 瓦片列宽（约 L759-762）：极窄卡（每列可用宽 < 80px，两列时卡宽 < 170px）下旧式 `.max(80.0)` 会把右列瓦片推出 r.max.x 被裁 →
@@ -815,8 +821,15 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let ib = Rect::from_min_size(Pos2::new(draw.max.x - 44.0, draw.min.y + 11.0), Vec2::splat(30.0));
         // v0.2.524：极窄瓦片（宽 < ~140px）标题按「芯片左缘 − 4px 气口 − 左起 15px」截断，不再伸到图标芯片下方被压住；
         // 常规宽度预算 ≥ 标题实测宽，结果与原排版一致。
+        // v0.2.537：极窄瓦片（cw < 82px，标题预算下限 8px）下 fit_text 保底「单字 + …」约 21px 仍会越出右缘 / 压到图标芯片 →
+        // 截断结果按实测宽复检，仍超预算则省略标题；常规宽度（预算 ≥ 21px 且截断结果放得下）像素不变。
         let lab_budget = (ib.min.x - 4.0 - (draw.min.x + 15.0)).max(8.0);
-        pt::tl(p, &fit_text(p, label, lab_budget, &pt::bold_font(11.5)), draw.min.x + 15.0, draw.min.y + 19.0, 11.5, true, col.muted);
+        let lab_f = pt::bold_font(11.5);
+        let lab_raw = fit_text(p, label, lab_budget, &lab_f);
+        let lab_show: String = if pt::tw(p, &lab_raw, &lab_f) <= lab_budget { lab_raw } else { String::new() };
+        if !lab_show.is_empty() {
+            pt::tl(p, &lab_show, draw.min.x + 15.0, draw.min.y + 19.0, 11.5, true, col.muted);
+        }
         pt::glow(p, ib, 9, tone.c500(), if dark { 0.28 + 0.14 * lift_e } else { 0.16 + 0.10 * lift_e }, 8);
         pt::shadow(p, ib, 9, [0, 2], 5, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
         pt::paint_tex(
@@ -1339,8 +1352,14 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                             break;
                         }
                         p.text(Pos2::new(rx, ry), Align2::LEFT_CENTER, *k, f_k.clone(), sub_c);
-                        let vs = fit_text(p, v, (right - rx).max(20.0), &f_v);
-                        p.text(Pos2::new(rx, ry + 12.0), Align2::LEFT_CENTER, &vs, f_v.clone(), pt::mix(*vc, col.ink, if dark_d { 0.30 } else { 0.42 }));
+                        // v0.2.537：极窄卡（rx 贴右缘，值预算下限 20px）下 fit_text 保底「单字 + …」约 21px 仍可能越出卡片右缘 →
+                        // 值截断结果按实测宽复检，仍超预算则省略值（键仍保留）；常规宽度像素不变。
+                        let v_budget = (right - rx).max(20.0);
+                        let vs_raw = fit_text(p, v, v_budget, &f_v);
+                        let vs: String = if pt::tw(p, &vs_raw, &f_v) <= v_budget { vs_raw } else { String::new() };
+                        if !vs.is_empty() {
+                            p.text(Pos2::new(rx, ry + 12.0), Align2::LEFT_CENTER, &vs, f_v.clone(), pt::mix(*vc, col.ink, if dark_d { 0.30 } else { 0.42 }));
+                        }
                         ry += 26.0;
                     }
                 } else {

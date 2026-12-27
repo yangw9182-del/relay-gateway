@@ -21,6 +21,9 @@ pub const COMPACT_FAILS_MOST: u32 = 3;
 pub const COMPACT_HELD_FOR_MS: u64 = 5 * 60 * 1000;
 /// 记下来的失败原因最多留这么多个**字节**。
 pub const WHY_MOST: usize = 300;
+/// v0.2.537：同时跟踪的对话条数上限，防止大量不同 `prompt_cache_key` 在窗口内失败时
+/// 这张表无界增长；超限时淘汰最久未失败的一条（不淘汰本次写入）。
+const MAX_TRACKED: usize = 4096;
 
 /// 一条对话的压缩身份：`model` + NUL + `prompt_cache_key`。
 ///
@@ -135,6 +138,18 @@ impl CompactGuard {
         m.insert(key.to_string(), c);
         // 顺手清掉已经过期的条目：不清理的话这张表只增不减。
         m.retain(|_, v| now_ms.saturating_sub(v.last) < COMPACT_HELD_FOR_MS);
+        // v0.2.537：极端情况下窗口内仍有过多条目时，淘汰最久未失败的一条；
+        // 排除本次写入的 key（时钟回拨时它的 last 可能反而最旧，不能把刚记的失败丢掉）。
+        if m.len() > MAX_TRACKED {
+            let victim = m
+                .iter()
+                .filter(|(k, _)| k.as_str() != key)
+                .min_by_key(|(_, v)| v.last)
+                .map(|(k, _)| k.to_string());
+            if let Some(victim) = victim {
+                m.remove(&victim);
+            }
+        }
     }
 
     /// 摘要成功，清掉这条对话的失败计数。
@@ -470,5 +485,38 @@ mod tests {
         let cut = why_cut(&long);
         assert!(msg.contains(&format!("(last: {cut})")), "{msg}");
         assert!(!msg.contains(&long), "raw long reason must be cut");
+    }
+
+    // ---- v0.2.537：窗口内条目数上限，超限淘汰最久未失败的一条且保留本次写入 ----
+    #[test]
+    fn tracked_conversations_are_capped_by_evicting_oldest() {
+        let g = CompactGuard::new();
+        for i in 0..MAX_TRACKED {
+            let k = compact_key("m", &format!("c{i}"));
+            g.failed(&k, 500, "boom", T0 + i as u64);
+        }
+        assert_eq!(g.tracked(), MAX_TRACKED);
+        let extra = compact_key("m", "extra");
+        g.failed(&extra, 500, "boom", T0 + MAX_TRACKED as u64);
+        assert_eq!(g.tracked(), MAX_TRACKED, "超限后淘汰一条，不再增长");
+        let oldest = compact_key("m", "c0");
+        assert!(
+            !g.m.lock().map(|m| m.contains_key(&oldest)).unwrap_or(true),
+            "最久未失败的一条被淘汰"
+        );
+        assert!(
+            g.m.lock().map(|m| m.contains_key(&extra)).unwrap_or(false),
+            "本次写入的条目保留"
+        );
+        assert!(
+            g.m.lock().map(|m| m.len()).unwrap_or(0) == MAX_TRACKED,
+            "表内条数不超过上限"
+        );
+        // 被淘汰的对话重新失败从 1 开始计数，两次失败不熔断。
+        let later = T0 + MAX_TRACKED as u64 + 1;
+        g.failed(&oldest, 500, "again", later);
+        g.failed(&oldest, 500, "again", later + 1);
+        assert!(g.held(&oldest, "m", later + 1).is_none());
+        assert_eq!(g.tracked(), MAX_TRACKED);
     }
 }

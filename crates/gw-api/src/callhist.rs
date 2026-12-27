@@ -755,7 +755,9 @@ fn csv_escape(s: &str) -> String {
 /// 备注、模型名等来自上游/配置的不可信内容）在 Excel/WPS 打开会被当公式执行。
 /// 仅在字段开头插入单引号；数字/布尔列不经过本函数，正常值逐字节不变。
 fn csv_formula_guard(s: &str) -> String {
-    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // v0.2.537：OWASP 公式注入的起始字符还包含换行 `\n`（单元格内换行后接公式），
+    // 一并加单引号；正常文本（不以这些字符开头）逐字节不变。
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
         format!("'{}", s)
     } else {
         s.to_string()
@@ -935,10 +937,15 @@ fn init_db(db_path: &Path) -> Result<Connection, String> {
 
 /// 由组 id 推导商家名：优先 `chat_url` 主机名，其次 gid。
 pub fn provider_of(chat_url: Option<&str>, gid: &str) -> String {
-    if let Some(u) = chat_url {
+    // v0.2.537：先 trim 掉空白；剥掉 `www.` 后若主机名为空（如 `https://www./v1`），
+    // 回落 gid，而不是返回空商家名。
+    if let Some(u) = chat_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(parsed) = url::Url::parse(u) {
             if let Some(h) = parsed.host_str() {
-                return h.trim_start_matches("www.").to_string();
+                let host = h.trim().trim_start_matches("www.");
+                if !host.is_empty() {
+                    return host.to_string();
+                }
             }
         }
     }
@@ -1892,5 +1899,27 @@ mod tests {
         assert_eq!(csv.lines().count(), 3, "异常行也不应从 CSV 消失: {csv}");
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.537：CSV 换行起始公式防护 + provider_of 空白/空主机回落 ----------
+
+    #[test]
+    fn csv_formula_guard_newline_prefix_and_provider_of_blank_fallback() {
+        // 以 \n 开头的自由文本同样属于 OWASP 公式注入起始字符，加单引号后仍被 csv_escape 包引号。
+        assert_eq!(csv_formula_guard("\n=SUM(A1)"), "'\n=SUM(A1)");
+        assert_eq!(csv_escape(&csv_formula_guard("\n=SUM(A1)")), "\"'\n=SUM(A1)\"");
+        // 正常文本（含内部换行而非开头）逐字节不变。
+        assert_eq!(csv_formula_guard("line1\n=1"), "line1\n=1");
+        assert_eq!(csv_formula_guard("plain"), "plain");
+
+        // provider_of：首尾空白先 trim；`www.` 剥掉后主机名为空时回落 gid，不返回空串。
+        assert_eq!(
+            provider_of(Some("  https://api.openai.com/v1  "), "g1"),
+            "api.openai.com"
+        );
+        assert_eq!(provider_of(Some("https://www.example.com/v1"), "g1"), "example.com");
+        assert_eq!(provider_of(Some("https://www./v1"), "g_fallback"), "g_fallback");
+        assert_eq!(provider_of(Some("   "), "g_blank"), "g_blank");
+        assert_eq!(provider_of(Some(""), "g_empty"), "g_empty");
     }
 }

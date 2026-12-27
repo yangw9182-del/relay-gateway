@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.537：图表第四十一轮细节精修（复核 v0.2.536；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.536 未回退：stat_strip 截断值 / 退化标签实测宽复检（约 L691-740）、line_chart2_impl 两序列读数与第三行实测宽复检（约 L2764-2791）均在原位；
+//! - line_chart_impl 悬停浮层读数（约 L2478-2504）：tw_avail 下限 16px 且 tw ≤ rect.width − 4，极窄浮层宽 ≤ 20px 时读数预算 tw − 8 ≤ 12px、fit_text 保底「单字 + …」约 21px 仍越出浮层 → 实测宽超预算时省略读数（浮层胶囊仍保留）；
+//! - line_frame X 轴标签（约 L2252-2266）：抽稀步距预算可 < 21px，fit_text 保底仍压到相邻标签 → 截断结果按实测宽复检，仍超预算则省略该标签（首 / 末标签预算 plot.width − 2 在常规宽度下充分）；
+//! - donut 中心读数（约 L2029-2089）：inner_w 下限 16px 可 < 21px，fit_text 保底可能越出内圆 → 实测宽超 inner_w 则省略（主 / 副读与悬停段读数同口径）；常规宽度像素不变。
 //! v0.2.536：图表第四十轮细节精修（复核 v0.2.535；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.535 未回退：line_frame X 轴末标签让位 tw_last（约 L2197-2212）、line_chart2_impl 两序列不等长 maxv 只取前 n 点（约 L2497-2498）均在原位；
 //! - stat_strip 截断值 / 退化标签实测宽复检（约 L686-730）：avail_v / lab_avail ≥ 12–16px 时 fit_text 保底「单字 + …」约 21px 仍可能宽于预算（半截文字挤进右缘）→
@@ -2021,14 +2026,22 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                 sz -= 0.5;
             }
             let f_main = pt::bold_font(sz);
-            let mt = super::ov::fit_text(p, center_main, inner_w, &f_main);
-            p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &mt, f_main, pt::a(col.ink, main_a));
+            // v0.2.537：极窄环（inner_w 下限 16px）下 fit_text 保底「单字 + …」约 21px 仍可能越出内圆 → 实测宽复检，超预算则省略；
+            // 常规半径（inner_w ≥ 21px 且截断结果放得下）像素不变。
+            let mt_raw = super::ov::fit_text(p, center_main, inner_w, &f_main);
+            let mt: String = if pt::tw(p, &mt_raw, &f_main) <= inner_w { mt_raw } else { String::new() };
+            if !mt.is_empty() {
+                p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &mt, f_main, pt::a(col.ink, main_a));
+            }
         }
         if !center_sub.is_empty() {
             let f_sub = pt::ui_font((radius * 0.25).clamp(8.2, 10.2));
-            let st = super::ov::fit_text(p, center_sub, inner_w, &f_sub);
+            let st_raw = super::ov::fit_text(p, center_sub, inner_w, &f_sub);
+            let st: String = if pt::tw(p, &st_raw, &f_sub) <= inner_w { st_raw } else { String::new() };
             // v0.2.510：副文在深色主题下用 tip_sub_c（按亮度向 ink 靠拢），极暗底上 8–10pt 小字更清晰；浅色仍为 muted。
-            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(tip_sub_c(col), main_a));
+            if !st.is_empty() {
+                p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(tip_sub_c(col), main_a));
+            }
         }
     }
     // 悬停段读数：alpha = hov_vis（权重最大段自身缓动），自下方微移淡入
@@ -2050,13 +2063,19 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                 sz -= 0.5;
             }
             let f_main = pt::bold_font(sz);
-            let vt = super::ov::fit_text(p, &vtxt, inner_w, &f_main);
-            p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &vt, f_main, pt::a(pt::mix(c, col.ink, if dark { 0.35 } else { 0.45 }), hov_a));
+            let vt_raw = super::ov::fit_text(p, &vtxt, inner_w, &f_main);
+            let vt: String = if pt::tw(p, &vt_raw, &f_main) <= inner_w { vt_raw } else { String::new() };
+            if !vt.is_empty() {
+                p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &vt, f_main, pt::a(pt::mix(c, col.ink, if dark { 0.35 } else { 0.45 }), hov_a));
+            }
             // 悬停副文：带「占比」前缀的百分比，与主读数层级清晰。
             let sub = format!("占比 {pct:.1}%");
             let f_sub = pt::ui_font((radius * 0.24).clamp(8.2, 10.2));
-            let st = super::ov::fit_text(p, &sub, inner_w, &f_sub);
-            p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(tip_sub_c(col), hov_a));
+            let st_raw = super::ov::fit_text(p, &sub, inner_w, &f_sub);
+            let st: String = if pt::tw(p, &st_raw, &f_sub) <= inner_w { st_raw } else { String::new() };
+            if !st.is_empty() {
+                p.text(Pos2::new(center.x, cy_sub + dy), Align2::CENTER_CENTER, &st, f_sub, pt::a(tip_sub_c(col), hov_a));
+            }
         }
     }
 }
@@ -2231,14 +2250,19 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 };
                 // v0.2.528：极窄绘图区下 X 轴时间标签按可用宽 fit_text 截断（首 / 末标签限 plot.width − 2，中间标签限抽稀步距 − 4），
                 // 避免长标签在 rect 左右缘被裁半截；常规宽度标签完整、像素不变。
+                // v0.2.537：极窄绘图区下中间标签预算可 < 21px，fit_text 保底「单字 + …」约 21px 仍会压到相邻标签 →
+                // 截断结果按实测宽复检，仍超预算则省略该标签（首 / 末标签预算 plot.width − 2 在常规宽度下充分）；常规宽度像素不变。
                 let lab_budget = if i == 0 || is_last {
                     (plot.width() - 2.0).max(8.0)
                 } else {
                     ((step_w * every as f32) - 4.0).max(8.0)
                 };
-                let lab_s = super::ov::fit_text(p, lab, lab_budget, &fl);
+                let lab_raw = super::ov::fit_text(p, lab, lab_budget, &fl);
+                let lab_s: String = if pt::tw(p, &lab_raw, &fl) <= lab_budget { lab_raw } else { String::new() };
                 // v0.2.513：深色 X 轴时间标签同样按 tip_sub_c 向 ink 靠拢少许，极暗底 9.5pt 时间刻度更清晰。
-                p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, &lab_s, fl.clone(), pt::a(tip_sub_c(col), if col.dark { 0.94 } else { (0.88 * dark_boost(col).min(1.1)).min(1.0) }));
+                if !lab_s.is_empty() {
+                    p.text(Pos2::new(gx.clamp(plot.min.x, plot.max.x), plot.max.y + 9.5), align, &lab_s, fl.clone(), pt::a(tip_sub_c(col), if col.dark { 0.94 } else { (0.88 * dark_boost(col).min(1.1)).min(1.0) }));
+                }
             }
         }
     }
@@ -2456,7 +2480,11 @@ fn line_chart_impl(
             // 仍把浮层撑到 24px（左缘 rect.min.x+2、右缘越出 card 2px）；下限 16 后 tw ≤ rect.width-4，左右各留 2px。
             let tw_avail = (rect.width() - 4.0).max(16.0);
             let tw = (pt::tw(p, &txt, &f) + 14.0).min(tw_avail);
-            let txt = super::ov::fit_text(p, &txt, (tw - 8.0).max(8.0), &f);
+            // v0.2.537：极窄浮层（tw ≤ 20px 时读数预算 tw − 8 ≤ 12px）下 fit_text 保底「单字 + …」约 21px 仍会越出浮层右缘 →
+            // 读数按实测宽复检，仍超预算则省略读数（浮层胶囊保留）；常规宽度（读数预算 ≥ 21px 且截断结果放得下）像素不变。
+            let tip_budget = (tw - 8.0).max(8.0);
+            let txt_raw = super::ov::fit_text(p, &txt, tip_budget, &f);
+            let txt: String = if pt::tw(p, &txt_raw, &f) <= tip_budget { txt_raw } else { String::new() };
             // v0.2.520：浮层先夹在 rect 内；仅当 plot 容得下完整浮层时才再收进 plot。
             // 旧式无条件二次 clamp(plot.min.x, …) 在浮层比 plot 宽时把左缘强行顶到 plot.min.x（Y 轴刻度槽），右缘越出卡片。
             let rlo = rect.min.x + 2.0;
@@ -2470,7 +2498,9 @@ fn line_chart_impl(
             let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - bh - 2.0).max(rect.min.y + 1.0));
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, bh));
             let br = glass_tip(p, br, col, color, 6);
-            p.text(br.center(), Align2::CENTER_CENTER, &txt, f, col.ink);
+            if !txt.is_empty() {
+                p.text(br.center(), Align2::CENTER_CENTER, &txt, f, col.ink);
+            }
         }
     }
 }

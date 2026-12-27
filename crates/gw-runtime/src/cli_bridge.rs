@@ -138,8 +138,16 @@ fn normalize_cli_workdir(workdir: Option<&str>) -> &str {
 }
 
 /// 归一化网关地址：去掉首尾空白与尾随 `/`，避免环境变量带上空白或双斜杠。
+///
+/// v0.2.537：保留 `scheme://` 自身的斜杠，`http://` 不再被剥成 `http:`。
 fn normalize_cli_gateway_url(gateway_url: &str) -> &str {
-    gateway_url.trim().trim_end_matches('/')
+    let t = gateway_url.trim();
+    let floor = t.find("://").map(|i| i + 3).unwrap_or(0);
+    let mut end = t.len();
+    while end > floor && t.as_bytes()[end - 1] == b'/' {
+        end -= 1;
+    }
+    &t[..end]
 }
 
 #[cfg(test)]
@@ -390,5 +398,25 @@ mod tests {
         );
         assert_eq!(normalize_cli_gateway_url(""), "");
         assert_eq!(normalize_cli_gateway_url("   "), "");
+    }
+
+    // v0.2.537：`scheme://` 自身的斜杠不再被当作尾随 `/` 剥掉。
+    #[test]
+    fn cli_bridge_gateway_url_preserves_scheme_slashes() {
+        assert_eq!(normalize_cli_gateway_url("http://"), "http://");
+        assert_eq!(normalize_cli_gateway_url("https://"), "https://");
+        assert_eq!(normalize_cli_gateway_url("http:///"), "http://");
+        assert_eq!(normalize_cli_gateway_url("  http://  "), "http://");
+        assert_eq!(
+            normalize_cli_gateway_url("http://127.0.0.1:8788///"),
+            "http://127.0.0.1:8788"
+        );
+        assert_eq!(
+            normalize_cli_gateway_url("http://127.0.0.1:8788/base//"),
+            "http://127.0.0.1:8788/base"
+        );
+        // 没有 scheme 的纯斜杠串仍全部剥成空串（旧行为不变）。
+        assert_eq!(normalize_cli_gateway_url("/"), "");
+        assert_eq!(normalize_cli_gateway_url("///"), "");
     }
 }

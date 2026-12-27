@@ -12,6 +12,7 @@
 //! - v0.2.534：细节打磨 —— 签到中心 KPI 未加载时主数字改「—」且副标题统一标「签到快照加载中…」；监控「平均延迟 / Token」与调用历史「平均延迟 / Token 总量」未加载时副标题同步加载中口径（Token 未加载显示「—」）；插件市场工具条窄宽可换行，运行时 / worker 徽章未加载时降 muted 显示「加载中…」不再误报安珀「未启动」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.535：细节打磨 —— 可用模型 / 插件市场未加载时四格 KPI 主数字改「—」、副标题统一标加载中（不再显示「0 / 暂无敏感暴露 / 已启用 0 · 本机 0」假读数）；生态与账本未加载时账本请求与成本 / Token 主数字改「—」、副标题标「账本加载中…」，价格表标题同步标加载中（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.536：细节打磨 —— 监控「签到流水」未加载（ck 为空）时副标题改标「签到流水加载中…」；分页条左侧留白收束竖线由无效的 Stroke::NONE / 零高区间改为实际淡竖线（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.537：细节打磨 —— 账号运维四格 KPI 未加载时主数字改「—」且副标题标「账号列表加载中…」；监控「最近调用」与调用历史「历史调用 / 累计费用」未加载时副标题统一标加载中、调用历史两格主数字改「—」；插件市场工具条页签未加载时计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -5466,18 +5467,49 @@ impl NativeApp {
             let pct = |n: i64| if all > 0 { n as f64 * 100.0 / all as f64 } else { 0.0 };
             ui.columns(4, |cols| {
                 // v0.2.529：账号总数为 0（尚未加载 / 空账户）时主数字降 muted，与调用历史 / 签到 / 插件同口径。
-                kpi(&mut cols[0], col, "账号总数", &group_num(all), &if all > 0 { format!("存活 {} · 可用率 {:.1}%", group_num(alive), pct(alive)) } else { "暂无账号数据".to_string() }, if all > 0 { col.accent } else { col.muted });
+                // v0.2.537：账号列表尚未返回（data 为空）时四格 KPI 主数字改「—」、副标题统一标「账号列表加载中…」，
+                // 不再显示「0 / 暂无账号数据 / 当前无账号冷却中」这类看似已加载完成的读数（已加载后零值口径不变）。
+                let acc_loaded = !data.is_null();
+                let all_val = if acc_loaded { group_num(all) } else { "—".to_string() };
+                let all_sub = if !acc_loaded {
+                    "账号列表加载中…".to_string()
+                } else if all > 0 {
+                    format!("存活 {} · 可用率 {:.1}%", group_num(alive), pct(alive))
+                } else {
+                    "暂无账号数据".to_string()
+                };
+                kpi(&mut cols[0], col, "账号总数", &all_val, &all_sub, if all > 0 { col.accent } else { col.muted });
                 let cool_tint = if cooled > 0 { col.warn() } else { col.muted };
-                let cool_sub = if cooled > 0 { format!("占比 {:.1}%", pct(cooled)) } else { "当前无账号冷却中".to_string() };
-                kpi(&mut cols[1], col, "冷却中", &group_num(cooled), &cool_sub, cool_tint);
+                let cool_sub = if !acc_loaded {
+                    "账号列表加载中…".to_string()
+                } else if cooled > 0 {
+                    format!("占比 {:.1}%", pct(cooled))
+                } else {
+                    "当前无账号冷却中".to_string()
+                };
+                kpi(&mut cols[1], col, "冷却中", &if acc_loaded { group_num(cooled) } else { "—".to_string() }, &cool_sub, cool_tint);
                 let dis_tint = if disabled > 0 { col.info() } else { col.muted };
-                let dis_sub = if disabled > 0 { format!("占比 {:.1}%", pct(disabled)) } else { "当前无停用账号".to_string() };
-                kpi(&mut cols[2], col, "已停用", &group_num(disabled), &dis_sub, dis_tint);
+                let dis_sub = if !acc_loaded {
+                    "账号列表加载中…".to_string()
+                } else if disabled > 0 {
+                    format!("占比 {:.1}%", pct(disabled))
+                } else {
+                    "当前无停用账号".to_string()
+                };
+                kpi(&mut cols[2], col, "已停用", &if acc_loaded { group_num(disabled) } else { "—".to_string() }, &dis_sub, dis_tint);
                 let abnormal = (all - alive - cooled - disabled).max(0);
                 // v0.2.529：账号总数为 0（尚未加载 / 空账户）时异常账号 KPI 降 muted，不再亮 ok 绿造成「异常为 0 即健康」的误读。
                 let abn_tint = if abnormal > 0 { col.bad() } else if all > 0 { col.ok() } else { col.muted };
-                let abn_sub = if abnormal > 0 { "待检查 / 失败，请查看筛选" } else if all > 0 { "待检查 / 失败" } else { "暂无账号数据" };
-                kpi(&mut cols[3], col, "异常账号", &group_num(abnormal), abn_sub, abn_tint);
+                let abn_sub = if !acc_loaded {
+                    "账号列表加载中…".to_string()
+                } else if abnormal > 0 {
+                    "待检查 / 失败，请查看筛选".to_string()
+                } else if all > 0 {
+                    "待检查 / 失败".to_string()
+                } else {
+                    "暂无账号数据".to_string()
+                };
+                kpi(&mut cols[3], col, "异常账号", &if acc_loaded { group_num(abnormal) } else { "—".to_string() }, &abn_sub, abn_tint);
             });
             ui.add_space(6.0);
         }
@@ -7202,7 +7234,11 @@ impl NativeApp {
         card(ui, col, |ui| {
             let lrows_n = jarr(&calls_doc, "calls").len();
             let lfil = !self.logs_q.trim().is_empty() || self.logs_only_fail || !self.logs_protocol.is_empty();
-            let sub = if lfil {
+            // v0.2.537：调用流水尚未返回（calls_doc 为空）时卡片副标题改标「调用流水加载中…」，
+            // 不再显示「实时 · 最近 0 条」或「筛选命中 0 条」这类看似已加载完成的读数（与签到流水副标题同口径）。
+            let sub = if calls_doc.is_null() {
+                "调用流水加载中…".to_string()
+            } else if lfil {
                 format!("筛选命中 {} 条 · 显示 {} 条", group_num(jint(summary, "total")), lrows_n)
             } else {
                 format!("实时 · 最近 {} 条", lrows_n)
@@ -7429,7 +7465,9 @@ impl NativeApp {
                 "暂无调用记录".to_string()
             };
             // v0.2.527：无历史记录时主数字不再用强调色（与监控页「近期调用」同口径，空态弱化为 muted）。
-            kpi(&mut cols[0], col, "历史调用", &group_num(st), &call_sub, if st > 0 { col.accent } else { col.muted });
+            // v0.2.537：历史接口尚未返回（data 为空）时主数字改「—」，不再把未加载显示成「0」（与同排 Token 总量未加载占位同口径）。
+            let hs_call_val = if data.is_null() { "—".to_string() } else { group_num(st) };
+            kpi(&mut cols[0], col, "历史调用", &hs_call_val, &call_sub, if st > 0 { col.accent } else { col.muted });
             let hs_avg = jint(&sum, "avg_ms");
             let hs_ok_avg = jint(&sum, "ok_avg_ms");
             let hs_ttft = jint(&sum, "ttft_avg_ms");
@@ -7490,7 +7528,9 @@ impl NativeApp {
             } else {
                 "暂无费用记录".to_string()
             };
-            kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", cost_sum), &cost_sub, cost_tint);
+            // v0.2.537：历史接口尚未返回（data 为空）时费用主数字改「—」，不再显示「$0.0000」假读数（与同排 Token 总量未加载占位同口径）。
+            let cost_val = if data.is_null() { "—".to_string() } else { format!("${:.4}", cost_sum) };
+            kpi(&mut cols[3], col, "累计费用 (USD)", &cost_val, &cost_sub, cost_tint);
         });
         let total = jint(&data, "total").max(0) as usize;
         ui.add_space(6.0);
@@ -8834,12 +8874,15 @@ impl NativeApp {
         }
         // v0.2.534：插件工具条窄容器下自动换行，避免搜索框 / 运行时徽章 / 运行时 worker 玻璃徽章在窄宽被裁出视口；常规宽度仍在同一行。
         let rt_unloaded_tb = data.is_null();
+        // v0.2.537：插件数据尚未返回（data 为空）时工具条页签计数改「—」，不再显示「已安装（0）/ 插件市场（0）」假读数（与 KPI 占位口径一致）。
+        let inst_tab_txt = if rt_unloaded_tb { "已安装（—）".to_string() } else { format!("已安装（{}）", group_num(jarr(&data, "installed").len() as i64)) };
+        let mkt_tab_txt = if rt_unloaded_tb { "插件市场（—）".to_string() } else { format!("插件市场（{}）", group_num(jarr(&data, "plugins").len() as i64)) };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            if chip(ui, col, tab == 0, &format!("已安装（{}）", group_num(jarr(&data, "installed").len() as i64))) {
+            if chip(ui, col, tab == 0, &inst_tab_txt) {
                 tab = 0;
             }
-            if chip(ui, col, tab == 1, &format!("插件市场（{}）", group_num(jarr(&data, "plugins").len() as i64))) {
+            if chip(ui, col, tab == 1, &mkt_tab_txt) {
                 tab = 1;
             }
             search_box(ui, col, "搜索插件…", &mut q, &mut q_changed);
