@@ -287,9 +287,17 @@ fn data_url_fix(key: Option<&[u8]>, inner: &str) -> Option<(usize, String)> {
     if key != Some(b"url") && key != Some(b"image_url") {
         return None;
     }
-    let rest = inner.strip_prefix("data:")?;
-    let at = rest.find(";base64,")?;
-    let start = "data:".len() + at + ";base64,".len();
+    // v0.2.539：`data:` 与 `;base64,` 前导按 ASCII 大小写无关识别
+    // （`DATA:image/png;BASE64,...` 也是合法的 rfc2397 data URL）。
+    // 两段标记长度固定且全为 ASCII，所以偏移仍直接对应原串的字符边界。
+    let bytes = inner.as_bytes();
+    if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"data:") {
+        return None;
+    }
+    let rest = &bytes[5..];
+    const MARK: &[u8] = b";base64,";
+    let at = rest.windows(MARK.len()).position(|w| w.eq_ignore_ascii_case(MARK))?;
+    let start = 5 + at + MARK.len();
     std_base64(&inner[start..]).map(|s| (start, s))
 }
 
@@ -522,9 +530,14 @@ mod tests {
             data_url_fix(Some(&b"url"[..]), "data:image/png;base64,--8+"),
             None
         );
+        // v0.2.539：`DATA:` / `;BASE64,` 大小写无关，仍返回同一偏移与标准形式。
         assert_eq!(
             data_url_fix(Some(&b"url"[..]), "DATA:image/png;base64,--8"),
-            None
+            Some((22, "++8=".to_string()))
+        );
+        assert_eq!(
+            data_url_fix(Some(&b"image_url"[..]), "Data:image/png;Base64,--8"),
+            Some((22, "++8=".to_string()))
         );
 
         for p in [
@@ -800,5 +813,64 @@ mod tests {
         assert_eq!(walk(br#"{"k}"#, 0, None, None, 0, &mut e), None);
         assert_eq!(walk(br#"{""}"#, 0, None, None, 0, &mut e), None);
         assert!(e.is_empty());
+    }
+
+    // ---------- v0.2.539：data URL 前导大小写无关、偏移不变量与截断安全 ----------
+
+    #[test]
+    fn v539_data_url_prefix_is_case_insensitive_and_keeps_offset() {
+        let base = "data:image/png;base64,--8";
+        let want = Some((22usize, "++8=".to_string()));
+        assert_eq!(data_url_fix(Some(&b"url"[..]), base), want);
+        let mixed = "DaTa:image/pNg;BaSe64,--8";
+        let got = data_url_fix(Some(&b"image_url"[..]), mixed).expect("mixed-case data URL");
+        assert_eq!(got.0, 22);
+        assert_eq!(got.1, "++8=");
+        // 偏移必须恰好落在原始串的 base64 段，大小写变换不得移动位置。
+        assert_eq!(&mixed[got.0..], "--8");
+        // 多字节 media type 前缀（UTF-8 字节不参与 ASCII 折叠）也保持偏移正确。
+        let uni = "DATA:image/图;BASE64,--8";
+        let got_uni = data_url_fix(Some(&b"url"[..]), uni).expect("unicode media type");
+        assert_eq!(got_uni.0, uni.len() - 3);
+        assert_eq!(&uni[got_uni.0..], "--8");
+        assert_eq!(got_uni.1, "++8=");
+    }
+
+    #[test]
+    fn v539_data_url_rejects_short_and_malformed_prefixes() {
+        for key in [Some(&b"url"[..]), Some(&b"image_url"[..])] {
+            assert_eq!(data_url_fix(key, ""), None);
+            assert_eq!(data_url_fix(key, "data"), None);
+            assert_eq!(data_url_fix(key, "dat"), None);
+            assert_eq!(data_url_fix(key, "data:"), None);
+            assert_eq!(data_url_fix(key, "data:image/png;base64"), None);
+            assert_eq!(data_url_fix(key, "xdata:image/png;base64,--8"), None);
+            assert_eq!(data_url_fix(key, "data:image/png;base64,--8+"), None);
+            // 没有 media type 直接 `data:;BASE64,` 仍可识别（标注长度固定 8）。
+            assert_eq!(
+                data_url_fix(key, "data:;BASE64,--8"),
+                Some((13, "++8=".to_string()))
+            );
+        }
+        // 尺寸/形态不匹配的键依然不受理。
+        assert_eq!(data_url_fix(Some(&b"URL"[..]), "DATA:image/png;base64,--8"), None);
+        assert_eq!(data_url_fix(None, "DATA:image/png;base64,--8"), None);
+        // 只认第一个 `;base64,` 标记：其后还跟杂字符时整体拒绝（不会跳到第二个标记再改）。
+        let twice = "DATA:image/png;base64,--8;BASE64,--8";
+        assert_eq!(data_url_fix(Some(&b"url"[..]), twice), None);
+    }
+
+    #[test]
+    fn v539_std_base64_body_rewrites_uppercase_data_url_prefix() {
+        let body = format!(
+            "{{\"url\":\"DATA:image/png;BASE64,{}\"}}",
+            url_safe()
+        )
+        .into_bytes();
+        let out = std_base64_body(&body).expect("大写前缀的 data URL 也应被改写");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("{\"url\":\"DATA:image/png;BASE64,"), "{text}");
+        assert!(text.contains(&std()));
+        assert!(!text.contains(&url_safe()));
     }
 }

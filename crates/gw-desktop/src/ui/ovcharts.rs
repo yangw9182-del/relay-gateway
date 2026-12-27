@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.539：图表第四十三轮细节精修（复核 v0.2.538；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.538 未回退：empty_state 极窄胶囊标签实测宽复检（约 L2947-2954）、ovmods hero 紧凑按钮标签实测宽复检（约 L660-673）与 KPI 提示行实测宽复检（约 L903-911）均在原位；
+//! - hbar 行尾读数（约 L1088-1092 起两行）：极窄行 gap_w < 21px（预算下限 12px）下 fit_text 保底「单字 + …」约 21px 仍会越过右侧裁剪窗 / 压到轨道末端 →
+//!   截断结果按实测宽复检，仍超预算则省略该行读数；常规宽度（原文或正常截断 ≤ 预算）像素不变；
+//! - vbar X 轴标签（约 L1612-1620）：抽稀步距预算下限 8px 时可 < 21px，fit_text 保底仍宽于裁剪窗被右缘切半截 → 实测宽复检，仍超预算则省略该标签；常规宽度像素不变。
 //! v0.2.538：图表第四十二轮细节精修（复核 v0.2.537；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.537 未回退：line_chart_impl 悬停浮层读数实测宽复检（约 L2485-2514）、line_frame X 轴标签实测宽复检（约 L2259-2276）、donut 中心读数实测宽复检（约 L2031-2084）均在原位；
 //! - empty_state 极窄胶囊标签（约 L2941-2947）：cw 32–36px 时裁剪窗宽 16–20px，fit_text 保底「单字 + …」约 21px 仍宽于裁剪窗、被右缘切半截 →
@@ -1084,7 +1089,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         } else {
             col.muted
         };
-        let vtxt = super::ov::fit_text(p, shown_txt, gap_w.max(12.0), &f_val);
+        // v0.2.539：极窄行（gap_w < 21px，预算下限 12px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于 gap_w 并压到右侧裁剪窗外 / 轨道末端 →
+        // 截断结果按实测宽复检，仍超预算则省略该行读数；常规宽度（原文或正常截断结果 ≤ 预算）像素不变。
+        let val_budget: f32 = gap_w.max(12.0);
+        let vtxt_raw = super::ov::fit_text(p, shown_txt, val_budget, &f_val);
+        let vtxt: String = if pt::tw(p, &vtxt_raw, &f_val) <= val_budget { vtxt_raw } else { String::new() };
         let vp = p.with_clip_rect(Rect::from_min_max(Pos2::new(track_x1 + 2.0, rect.min.y), Pos2::new(val_right_x.max(track_x1 + 12.0), rect.max.y)));
         let vf_draw = if is_max && !dimmed { pt::bold_font(10.5) } else { f_val.clone() };
         vp.text(Pos2::new(val_right_x, cy), Align2::RIGHT_CENTER, &vtxt, vf_draw, val_c);
@@ -1605,7 +1614,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             } else {
                 (cx, Align2::CENTER_CENTER, step_px)
             };
-            let lab = super::ov::fit_text(p, &r.label, budget.max(10.0) - 2.0, &f_lab);
+            // v0.2.539：极窄槽（抽稀步距 < 23px，预算下限 8px）下 fit_text 保底「单字 + …」约 21px 仍宽于裁剪窗被右缘切半截 →
+            // 截断结果按实测宽复检，仍超预算则省略该 X 轴标签；常规宽度（标签完整或正常截断 ≤ 预算）像素不变。
+            let lab_budget: f32 = budget.max(10.0) - 2.0;
+            let lab_raw = super::ov::fit_text(p, &r.label, lab_budget, &f_lab);
+            let lab: String = if pt::tw(p, &lab_raw, &f_lab) <= lab_budget { lab_raw } else { String::new() };
             // 裁剪窗：对齐侧不外溢到图表矩形之外
             // v0.2.514：中间标签裁剪窗与左缘夹紧后须保持非退化（极窄绘图区下 max < min 会得到反向矩形，导致标签整段不画），
             // 右缘也统一夹在 rect.max.x 内，避免右对齐 / 中间标签越出图表矩形。

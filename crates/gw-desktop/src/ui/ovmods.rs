@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.539：图表第四十三轮细节精修（复核 v0.2.538；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.538 未回退：hero 紧凑快捷按钮标签实测宽复检（约 L660-673）、KPI 提示行实测宽复检（约 L903-911）均在原位；
+//! - health 环形图例键列（约 L2251-2260）：极窄图例下 k_budget 下限 8px 可 < 21px，fit_text 保底「单字 + …」约 21px 仍会压到右对齐值首 →
+//!   键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度（键完整或正常截断 ≤ 预算）像素不变；
+//! - health 明细行键名（约 L2155-2165）：极窄内容区下 k_budget 下限 12px 可 < 21px，fit_text 保底仍会压到右对齐值列 →
+//!   键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度像素不变。
 //! v0.2.538：图表第四十二轮细节精修（复核 v0.2.537；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.537 未回退：KPI 瓦片标题实测宽复检（约 L831-841）、traffic 两行旁注值实测宽复检（约 L1370-1376）均在原位；
 //! - hero 紧凑快捷按钮标签（约 L658-666）：w < 324px 时 bw4 可 16–60px（标签预算 8–26px），fit_text 保底「单字 + …」约 21px 仍会越出按钮左右缘 →
@@ -2151,7 +2157,10 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let vw_row = pt::tw(p, &vtxt, &vf_row);
                 let k_budget = (body.max.x - 6.0 - vw_row - (body.min.x + 15.0)).max(12.0);
                 let kf_row = pt::ui_font(11.5);
-                let ktxt = fit_text(p, &k, k_budget, &kf_row);
+                // v0.2.539：极窄内容区（k_budget 下限 12px）下 fit_text 保底「单字 + …」约 21px 仍会压到右对齐值列 →
+                // 键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度（键完整或正常截断 ≤ 预算）像素不变。
+                let k_raw = fit_text(p, &k, k_budget, &kf_row);
+                let ktxt: String = if pt::tw(p, &k_raw, &kf_row) <= k_budget { k_raw } else { String::new() };
                 // v0.2.530：键列色与同卡其它明细行 / 图例键对齐（深色 tip_sub_c 向 ink 靠拢少许），极暗底 11.5pt 键名更清晰、与右侧值层级更分明；浅色不变。
                 p.text(Pos2::new(body.min.x + 11.0, yy), Align2::LEFT_CENTER, &ktxt, kf_row, ch::tip_sub_c(col));
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, &vtxt, vf_row, pt::mix(col.ink, col.accent, 0.18));
@@ -2246,8 +2255,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let vwid = pt::tw(p, &vt, &vf_leg);
                 // v0.2.529：键列最小预算 20 → 8px —— 极窄图例（legend_budget 很小时值占满后）剩余宽可能不足 20px，
                 // 旧下限会把键推过自己的可用宽与值首相碰；8px 与 fit_text 调用方其它处同口径（常规宽度预算 ≥ 20px 不变）。
+                // v0.2.539：极窄图例（k_budget 下限 8px，可能 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越过键预算压到值首 →
+                // 键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度（键完整或正常截断 ≤ 预算）像素不变。
                 let k_budget = (legend_budget - vwid - 8.0).max(8.0);
-                let kt = fit_text(p, k, k_budget, &kf);
+                let k_raw = fit_text(p, k, k_budget, &kf);
+                let kt: String = if pt::tw(p, &k_raw, &kf) <= k_budget { k_raw } else { String::new() };
                 // v0.2.513：深色主题图例键名用 tip_sub_c（向 ink 靠拢少许），极暗底 10.8pt 更清晰；浅色保持 muted。
                 p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, &kt, kf, ch::tip_sub_c(col));
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, &vt, vf_leg, if ink { col.ink } else { tone_ink(col, tone) });

@@ -14,6 +14,7 @@
 //! - v0.2.536：细节打磨 —— 监控「签到流水」未加载（ck 为空）时副标题改标「签到流水加载中…」；分页条左侧留白收束竖线由无效的 Stroke::NONE / 零高区间改为实际淡竖线（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.537：细节打磨 —— 账号运维四格 KPI 未加载时主数字改「—」且副标题标「账号列表加载中…」；监控「最近调用」与调用历史「历史调用 / 累计费用」未加载时副标题统一标加载中、调用历史两格主数字改「—」；插件市场工具条页签未加载时计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.538：细节打磨 —— 调度解释空模型名点击不再静默（给出校验 toast）；生态账本 HTTPS 面板 / 系统状态面板未加载时不再误报「未启动 / 未开启 / 监听空地址」，改标加载中占位且启动按钮禁用并提示；调用历史工具条未加载时不再显示假「历史记录未开启 / 已存 0 / 上限 0」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.539：细节打磨 —— 设置页「同模型调度」配置尚未返回时不再整块空白，改出加载态卡片占位；「系统与启动」未加载时「重载配置」按钮禁用、开关点击给校验 toast 不误写配置、隐私伪装统计改「—」占位，不再显示假读数或误发设置（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10364,19 +10365,28 @@ impl NativeApp {
             // 系统
             card(&mut cols[1], col, |ui| {
                 card_title(ui, col, "系统与启动", "当前进程");
+                // v0.2.539：系统状态尚未返回（sys 为空）时开关不可误切（旧版 autostart/awake 恒 false，点一下会误发关闭指令），
+                // 改为 toast 提示并跳过提交；已加载后开关口径不变。
+                let sys_loaded = !sys.is_null();
                 let mut autostart = jbool(&sys, "autostart");
                 if toggle_tip(ui, col, &mut autostart, "开机自启（静默进托盘）", "开机自启：登录系统后自动启动网关并静默驻留托盘（自启项写入当前用户）") {
-                    ops.push(("/api/sys/autostart".into(), Some(json!({"enabled": autostart})), if autostart { "已开启开机自启".into() } else { "已关闭开机自启".into() }));
+                    if sys_loaded {
+                        ops.push(("/api/sys/autostart".into(), Some(json!({"enabled": autostart})), if autostart { "已开启开机自启".into() } else { "已关闭开机自启".into() }));
+                    } else {
+                        self.toast = Some(("系统状态加载中，暂不可切换开机自启".into(), Instant::now()));
+                    }
                 }
                 let mut awake = jbool(&sys, "awake");
                 if toggle_tip(ui, col, &mut awake, "防止系统休眠", "防止系统休眠：网关运行期间阻止系统进入睡眠，保证转发与签到不中断") {
-                    ops.push(("/api/sys/awake".into(), Some(json!({"enabled": awake})), if awake { "已开启防休眠".into() } else { "已关闭防休眠".into() }));
+                    if sys_loaded {
+                        ops.push(("/api/sys/awake".into(), Some(json!({"enabled": awake})), if awake { "已开启防休眠".into() } else { "已关闭防休眠".into() }));
+                    } else {
+                        self.toast = Some(("系统状态加载中，暂不可切换防止系统休眠".into(), Instant::now()));
+                    }
                 }
                 ui.horizontal(|ui| {
-                    if btn_small(ui, col, "重载配置")
-                        .on_hover_text("重载配置：重新读取 gateway_config.json 并立即应用（POST /api/reload）")
-                        .clicked()
-                    {
+                    // v0.2.539：系统状态尚未返回时「重载配置」按钮禁用并提示（仍保留「打开配置目录 / 切换配置文件」可用）。
+                    if btn_small_enabled(ui, col, sys_loaded, "重载配置", "重载配置：重新读取 gateway_config.json 并立即应用（POST /api/reload）") {
                         ops.push(("/api/reload".into(), None, "配置已重载".into()));
                     }
                     if btn_small(ui, col, "打开配置目录")
@@ -10411,12 +10421,18 @@ impl NativeApp {
                 ui.painter().rect_filled(hr, CornerRadius::ZERO, pt::a(col.border, 0.60));
                 ui.add_space(6.0);
                 // v0.2.443：信息区收进内嵌面板卡片（内凹底 + 协描边 + 微投影 + 顶部高光），行悬停强调高亮。
+                // v0.2.539：统计尚未返回（stats 为空）时隐私伪装统计改「—」占位，不再显示假「已处理 0 次 · 0 项」。
+                let mask_txt = if stats.is_null() {
+                    "—".to_string()
+                } else {
+                    format!("已处理 {} 次 · {} 项", group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests")), group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items")))
+                };
                 let rows: [(&str, String, bool); 5] = [
                     ("当前配置", self.config_path.display().to_string(), true),
                     ("内核地址", self.base_url.clone(), true),
                     ("入口密钥", if self.entry_key.is_empty() { "未设置（不校验）".into() } else { "已设置（Bearer）".into() }, false),
                     ("版本", self.version.to_string(), true),
-                    ("隐私伪装统计", format!("已处理 {} 次 · {} 项", group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests")), group_num(jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items"))), false),
+                    ("隐私伪装统计", mask_txt, false),
                 ];
                 let mut sf_slot = None;
                 let spec_frame = egui::Frame::new()
@@ -10505,6 +10521,13 @@ impl NativeApp {
         ui.add_space(10.0);
         // ================= v0.2.478 同模型调度 =================
         // 预设目录来自后端 builtin_presets()（喜鹊 / AI Work / 8787），策略保存在 routing_policy.json。
+        // v0.2.539：调度策略尚未返回（schedule 未缓存）时补加载态卡片占位，不再整块空白（数据返回后布局与口径不变）。
+        if self.cached("schedule").is_none() {
+            card(ui, col, |ui| {
+                card_title(ui, col, "同模型调度", "反代 / 8787 分组 / 合并 · 多预设 · 手动锁定");
+                empty_hint(ui, col, true, "调度策略加载中…");
+            });
+        }
         if let Some(sch) = self.cached("schedule") {
             let policy = sch.get("policy").cloned().unwrap_or(Value::Null);
             let presets = jarr(&sch, "presets");
@@ -11051,6 +11074,8 @@ impl NativeApp {
         }
         ui.add_space(10.0);
         // API Keys
+        // v0.2.539：子密钥列表尚未返回（keys 为空）时禁用下方「创建子密钥」按钮，避免未加载态误建（已加载后行为不变）。
+        let keys_loaded = !keys.is_null();
         card(ui, col, |ui| {
             card_title(ui, col, "子密钥（API Keys）", "供外部客户端接入网关");
             let rows = jarr(&keys, "data");
@@ -11208,10 +11233,7 @@ impl NativeApp {
                 if r_limit.changed() {
                     self.new_key_limit = limit.clone();
                 }
-                if btn_primary(ui, col, "创建子密钥")
-                    .on_hover_text("创建子密钥：按名称与每日限额新建一枚 API Key（POST /api/keys/new）")
-                    .clicked()
-                {
+                if btn_primary_enabled(ui, col, keys_loaded, "创建子密钥", "创建子密钥：按名称与每日限额新建一枚 API Key（POST /api/keys/new）") {
                     if self.new_key_name.trim().is_empty() {
                         self.toast = Some(("请填写子密钥名称".into(), Instant::now()));
                     } else {

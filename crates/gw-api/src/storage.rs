@@ -48,17 +48,35 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// v0.2.539：Windows 文件名末尾的 `.` / 空格会被系统静默丢弃（`x.bak.` 与 `x.bak`
+/// 指向同一文件）。判定后缀/正式文件/数据库扩展名前先剥掉这些尾随字符。
+fn trim_win_tail(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
 /// 历史备份判定：`gateway_config.json.bak_pace_20261210_024603`、
 /// `stats_history.json.bak` 这种。日志与正式文件不算。
 fn is_backup_name(name: &str) -> bool {
     if PROTECTED.contains(&name) {
         return false;
     }
-    let l = name.to_ascii_lowercase();
+    let trimmed = trim_win_tail(name);
+    // 尾随点/空白剥掉后撞上正式文件名单：更不能当备份删（如 `gateway_config.json.`）。
+    if PROTECTED.contains(&trimmed) {
+        return false;
+    }
+    let l = trimmed.to_ascii_lowercase();
     if l.ends_with(".log") || l.ends_with(".log.resp") {
         return false;
     }
     l.contains(".bak.") || l.contains(".bak_") || l.ends_with(".bak") || l.contains(".backup.")
+        || l.ends_with(".backup")
+}
+
+/// 能力探测快照文件名判定：扩展名大小写无关（`.JSON` 在 Windows 上是同一份快照），
+/// 并忽略尾随点/空白。v0.2.539。
+fn is_caps_json_name(name: &str) -> bool {
+    trim_win_tail(name).to_ascii_lowercase().ends_with(".json")
 }
 
 /// 备份的前缀分组，用于「每组保留最新 N 份」。
@@ -70,6 +88,8 @@ fn is_backup_name(name: &str) -> bool {
 ///    （脚本轮转把原名放在时间戳后面，不能一律归到空前缀，否则会把
 ///    互不相干的 183 份备份当成同一组，一键清理就删掉一堆不同原文件）
 fn backup_prefix(name: &str) -> String {
+    // v0.2.539：先去掉 Windows 静默忽略的尾随点/空白，`x.bak_1.` 与 `x.bak_1` 同组。
+    let name = trim_win_tail(name);
     let l = name.to_ascii_lowercase();
     if let Some(i) = l.find(".bak") {
         if i > 0 {
@@ -169,7 +189,7 @@ fn list_files_where(dir: &Path, want: impl Fn(&str) -> bool) -> Vec<Entry> {
 
 /// 数据库文件判定：扩展名大小写不敏感（Windows 上 `.DB` / `.SQLITE` 同样有效）。
 fn is_db_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
+    let l = trim_win_tail(name).to_ascii_lowercase();
     l.ends_with(".db") || l.ends_with(".sqlite")
 }
 
@@ -204,7 +224,7 @@ pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
 
     // 1. 能力探测快照
     let caps = {
-        let files: Vec<Entry> = list_files_where(caps_dir, |n| n.ends_with(".json"));
+        let files: Vec<Entry> = list_files_where(caps_dir, is_caps_json_name);
         let bytes: u64 = files.iter().map(|e| e.bytes).sum();
         let stale: Vec<&Entry> = files
             .iter()
@@ -296,7 +316,7 @@ pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
         ttl_hours
     };
     let before = now.saturating_sub(hours.saturating_mul(3600));
-    let files: Vec<Entry> = list_files_where(caps_dir, |n| n.ends_with(".json"))
+    let files: Vec<Entry> = list_files_where(caps_dir, is_caps_json_name)
         .into_iter()
         .filter(|e| e.mtime > 0 && e.mtime <= before)
         .collect();
@@ -494,6 +514,85 @@ mod tests {
         assert_eq!(v["backups"]["purgeable_files"], 1);
         assert_eq!(v["dbs"].as_array().unwrap().len(), 1);
         assert_eq!(v["dbs"][0]["name"], "proxy_rust.db");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.539：Windows 尾随点/空白与大小写边界 ----------
+
+    #[test]
+    fn v539_trim_win_tail_strips_trailing_dots_and_whitespace() {
+        assert_eq!(trim_win_tail("x.bak"), "x.bak");
+        assert_eq!(trim_win_tail("x.bak."), "x.bak");
+        assert_eq!(trim_win_tail("x.bak. . "), "x.bak");
+        assert_eq!(trim_win_tail("x.bak "), "x.bak");
+        assert_eq!(trim_win_tail("..."), "");
+        assert_eq!(trim_win_tail(""), "");
+        // 中间的点/空白不受影响，只剥末尾。
+        assert_eq!(trim_win_tail("a . b."), "a . b");
+        // 非 ASCII 空白（全角空格）同样视作尾随空白。
+        assert_eq!(trim_win_tail("x.json\u{3000}"), "x.json");
+    }
+
+    #[test]
+    fn v539_backup_and_protected_name_edges_with_trailing_dots() {
+        // 尾随点不应让备份判定失效。
+        assert!(is_backup_name("stats_history.json.bak."));
+        assert!(is_backup_name("gateway_config.json.bak_1 "));
+        // 正式文件加尾随点仍是正式文件，绝不能当备份删。
+        assert!(!is_backup_name("gateway_config.json."));
+        assert!(is_backup_name("gateway_config.json.bak."));
+        assert!(!is_backup_name("vault.bin "));
+        // `.backup` 结尾同样算备份；日志类仍排除。
+        assert!(is_backup_name("old_state.json.backup"));
+        assert!(is_backup_name("old_state.json.backup."));
+        assert!(!is_backup_name("rust_gateway.log."));
+        // 备份前缀分组忽略尾随点。
+        assert_eq!(
+            backup_prefix("stats_history.json.bak."),
+            "stats_history.json"
+        );
+        assert_eq!(
+            backup_prefix("proxy_rust.db."),
+            "proxy_rust.db"
+        );
+    }
+
+    #[test]
+    fn v539_caps_json_detection_is_case_insensitive_and_rejects_slip() {
+        assert!(is_caps_json_name("gpt-5.json"));
+        assert!(is_caps_json_name("GPT-5.JSON"));
+        assert!(is_caps_json_name("gpt-5.Json"));
+        assert!(is_caps_json_name("gpt-5.json."));
+        assert!(!is_caps_json_name("gpt-5.json.bak"));
+        assert!(!is_caps_json_name("notes.txt"));
+        assert!(!is_caps_json_name("json"));
+        assert!(!is_caps_json_name(""));
+        // 大小写数据库扩展名与尾随点。
+        assert!(is_db_name("PROXY.DB."));
+        assert!(is_db_name("usage.SQLITE "));
+        assert!(!is_db_name("proxy.db.bak"));
+    }
+
+    #[test]
+    fn v539_purge_caps_handles_uppercase_json_snapshots() {
+        let dir = std::env::temp_dir().join(format!("rg-caps-v539-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let upper = touch(&dir, "OLD-MODEL.JSON", 120);
+        let fresh = touch(&dir, "fresh-model.JSON", 80);
+        set_mtime_days_ago(&upper, 6);
+
+        // 盘点也应把大写 .JSON 计入能力快照。
+        let rep = report(&dir, &dir, 12);
+        assert_eq!(rep["caps"]["files"], 2, "大写 .JSON 必须计入能力快照");
+        assert_eq!(rep["caps"]["stale_files"], 1);
+
+        let out = purge_caps(&dir, 0, 12);
+        assert_eq!(out["removed_files"], 1);
+        assert_eq!(out["freed_bytes"], 120);
+        assert!(!upper.exists(), "过期的 .JSON 快照应被清理");
+        assert!(fresh.exists(), "新 .JSON 快照必须保留");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

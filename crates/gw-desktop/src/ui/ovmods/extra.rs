@@ -9,6 +9,7 @@
 //! v0.2.536：细节打磨 —— 免费模型副标题与空态复用站点分级「已采样」判据，区分「模型列表加载中」与「已加载但确实没有模型」，不再把后端返回空数组永久标成「正在采样模型列表…」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.537：细节打磨 —— 免费模型「采样完成」判据补上站点分组（groups）已返回的情况（其余数据源判据与站点分级一致），避免仅分组先返回时仍误标「正在采样模型列表…」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.538：细节打磨 —— 最近调用顶部统计胶囊未加载时显示「成功 — / 失败 — / 均 —」（不再显示假 0 读数）；模型热度明细占比改按全部模型请求总数计算（不再只除以截断后的前 N 项之和）；热门调度在分组已到、统计未到时副标题标「调度统计加载中」且富空态不再误称暂无数据；失败诊断超过 6 类时副标题标明显示前 6 / N 类（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.539：细节打磨 —— 最近调用失败行 HTTP 状态缺失（0 / 负数）时右侧耗时芯片不再绘制「HTTP 0」，与失败徽章和悬停提示统一为纯耗时（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1142,7 +1143,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // 同列上下基线不齐；静止态向表头口径对齐（深色混 ink 0.18，浅色保留 muted），悬停仍过渡到 ink。
         let t_base = if dark { pt::mix(col.muted, col.ink, 0.18) } else { col.muted };
         p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
-        let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
+        // v0.2.539：失败行 HTTP 状态缺失（0 / 负数）时不再绘制「HTTP 0」，与失败徽章（纯耗时芯片）和悬停提示同口径；
+        // 成功行 right_txt 仍为「N ms」，用于下方耗时芯片绘制，宽度统一由 time_chip_w 推算。
+        let right_txt = if ok { format!("{ms} ms") } else if status > 0 { format!("HTTP {status} · {ms} ms") } else { format!("{ms} ms") };
         let rw = pt::tw(p, &right_txt, &mf);
         // v0.2.527：窄卡模型名防压徽章 —— 失败行右侧画的是「HTTP 状态」徽章 + 耗时芯片两枚独立胶囊（各自左右内边距 6、间距 6），
         // 其总宽约 sw+12+6+tw2+12+6，旧版只按单串 rw 预留，窄卡时模型名尾部会伸到徽章下面；此处按实际芯片总宽预留。

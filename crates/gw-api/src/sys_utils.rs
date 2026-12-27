@@ -94,9 +94,24 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// v0.2.539：去掉 URL 首尾空白与尾斜杠，但保留 `scheme://` 自身的斜杠。
+/// 旧写法 `trim_end_matches('/')` 会把 `http://` 剥成 `http:`，随后拼出 `http:/v1`。
+fn trim_url_trailing_slashes(raw: &str) -> &str {
+    let t = raw.trim();
+    let scheme_end = t.find("://").map(|i| i + 3);
+    let mut end = t.len();
+    while end > 0 && t.as_bytes()[end - 1] == b'/' {
+        if scheme_end.is_some_and(|p| end - 1 < p) {
+            break;
+        }
+        end -= 1;
+    }
+    &t[..end]
+}
+
 /// 构造 WSL2 双端接线脚本（URL 去首尾空白与尾斜杠，内容经 JSON 与 shell 双重转义）。
 fn wsl_sync_script(gateway_url: &str, api_key: &str) -> String {
-    let url = gateway_url.trim().trim_end_matches('/');
+    let url = trim_url_trailing_slashes(gateway_url);
     let key = api_key.trim();
     let claude = json!({
         "env": {
@@ -402,6 +417,32 @@ mod tests {
         assert!(script.contains("tok"), "密钥应保留在脚本中");
         assert!(script.contains("settings.relay.json"));
         assert!(script.contains("config.relay.toml"));
+    }
+
+    // ---------- v0.2.539：URL 尾斜杠剥离保留 scheme:// 自身斜杠 ----------
+
+    #[test]
+    fn v539_trim_url_trailing_slashes_keeps_scheme_separator() {
+        assert_eq!(trim_url_trailing_slashes("https://example.com/"), "https://example.com");
+        assert_eq!(trim_url_trailing_slashes("  https://example.com///  "), "https://example.com");
+        assert_eq!(trim_url_trailing_slashes("http://"), "http://");
+        assert_eq!(trim_url_trailing_slashes("http:///"), "http://");
+        assert_eq!(trim_url_trailing_slashes("https://example.com:8443/"), "https://example.com:8443");
+        // 没有 scheme 的路径串维持旧口径：尾斜杠剥到底。
+        assert_eq!(trim_url_trailing_slashes("/relay///"), "/relay");
+        assert_eq!(trim_url_trailing_slashes(""), "");
+        assert_eq!(trim_url_trailing_slashes("   "), "");
+    }
+
+    #[test]
+    fn v539_wsl_sync_script_does_not_break_scheme_only_url() {
+        // 仅有 scheme 的输入：旧版会剥成 `http:` 再拼出 `http:/v1`；新版保留 `http://`。
+        let script = wsl_sync_script("http://", "tok");
+        assert!(script.contains("http:///v1"), "{script}");
+        assert!(!script.contains("\"http://v1\""), "{script}");
+        let normal = wsl_sync_script("https://example.com/", "tok");
+        assert!(normal.contains("https://example.com/v1"), "{normal}");
+        assert!(!normal.contains("https://example.com//v1"), "{normal}");
     }
 
     #[test]
