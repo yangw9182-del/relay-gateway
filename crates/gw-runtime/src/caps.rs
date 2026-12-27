@@ -819,7 +819,8 @@ mod tests {
         assert!(!c.is_ok("missing"));
         // 新增：首尾空白在精确查不到时按 trim 后归一。
         assert_eq!(c.kind("  a \t"), Some(CapsKind::NoModel));
-        assert_eq!(c.penalty("\tg\n"), 0.40);
+        assert_eq!(c.penalty("  a \t"), 0.40);
+        assert_eq!(c.penalty("\tg\n"), 1.0);
         assert_eq!(c.latency("  a  "), 1.0);
         assert_eq!(c.kind("  g  "), Some(CapsKind::Ok));
         assert_eq!(c.latency("  g  "), 2.5);
