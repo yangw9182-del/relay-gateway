@@ -142,11 +142,17 @@ fn ledger_extra(
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
 pub fn bearer(headers: &HeaderMap) -> String {
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        let trimmed = auth
-            .trim()
-            .trim_start_matches("Bearer ")
-            .trim_start_matches("bearer ")
-            .trim();
+        // v0.2.552：scheme 按 ASCII 大小写不敏感剥离（兼容 `BEARER`/`bEaReR`），
+        // 仅剥离完整 `bearer `（后跟空格），其余文本逐字节保持原样。
+        let mut s = auth.trim();
+        while s
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+        {
+            s = &s[7..];
+        }
+        let trimmed = s.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
@@ -4823,5 +4829,43 @@ mod tests {
                 "gate mismatch on {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn v552_bearer_strips_scheme_case_insensitively_and_falls_back() {
+        use super::bearer;
+        use axum::http::{HeaderMap, HeaderValue};
+        let mk = |auth: Option<&'static str>, x_api: Option<&'static str>, x_goog: Option<&'static str>| {
+            let mut h = HeaderMap::new();
+            if let Some(v) = auth {
+                h.insert(axum::http::header::AUTHORIZATION, HeaderValue::from_static(v));
+            }
+            if let Some(v) = x_api {
+                h.insert("x-api-key", HeaderValue::from_static(v));
+            }
+            if let Some(v) = x_goog {
+                h.insert("x-goog-api-key", HeaderValue::from_static(v));
+            }
+            h
+        };
+        // 手算：仅当 7 字节前缀忽略大小写等于 `bearer ` 时剥掉，再 trim 余部。
+        assert_eq!(bearer(&mk(Some("Bearer tok"), None, None)), "tok");
+        assert_eq!(bearer(&mk(Some("bearer tok"), None, None)), "tok");
+        assert_eq!(bearer(&mk(Some("BEARER tok"), None, None)), "tok");
+        assert_eq!(bearer(&mk(Some("bEaReR  tok "), None, None)), "tok");
+        // 旧行为：连续多个 `bearer ` 逐层剥掉。
+        assert_eq!(bearer(&mk(Some("Bearer bearer tok"), None, None)), "tok");
+        assert_eq!(bearer(&mk(Some("Bearer  tok"), None, None)), "tok");
+        // 非 bearer scheme / 无空格不剥，只 trim 首尾空白。
+        assert_eq!(bearer(&mk(Some("Basic abc"), None, None)), "Basic abc");
+        assert_eq!(bearer(&mk(Some("  Bearer"), None, None)), "Bearer");
+        assert_eq!(bearer(&mk(Some("BearerX"), None, None)), "BearerX");
+        // 仅 scheme 无 token：trim 后剩 `Bearer` 非空，按旧行为原样返回。
+        assert_eq!(bearer(&mk(Some("  Bearer  "), Some("k1"), Some("k2"))), "Bearer");
+        // authorization 为空/纯空白时回退 x-api-key、再 x-goog-api-key，最后空串。
+        assert_eq!(bearer(&mk(Some("   "), Some("k1"), Some("k2"))), "k1");
+        assert_eq!(bearer(&mk(Some("   "), None, Some("g2"))), "g2");
+        assert_eq!(bearer(&mk(Some("   "), None, None)), "");
+        assert_eq!(bearer(&mk(None, Some("  k3  "), None)), "k3");
     }
 }

@@ -727,11 +727,13 @@ pub async fn qoder_refresh_with_rt(
 /// 从 Qoder 令牌响应里解析过期时间（expires_at RFC3339 / 毫秒时间戳 / expires_in 秒）。
 fn qoder_exp_from(v: &Value) -> Option<u64> {
     if let Some(e) = v.get("expires_at") {
-        if let Some(s) = e.as_str() {
+        if let Some(raw) = e.as_str() {
+            // v0.2.552：先 trim 再试 RFC3339 / 整数，避免带首尾空白的合法时间被丢弃。
+            let s = raw.trim();
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
                 return u64::try_from(dt.timestamp()).ok();
             }
-            if let Ok(n) = s.trim().parse::<u64>() {
+            if let Ok(n) = s.parse::<u64>() {
                 return Some(if n > 10_000_000_000 { n / 1000 } else { n });
             }
         }
@@ -2229,5 +2231,48 @@ mod qoder_err_tests {
         assert_eq!(strip_utf8_bom(""), "");
         // 只剥一个前导 BOM（双 BOM 仍保留第二个，不吞数据）。
         assert_eq!(strip_utf8_bom("\u{feff}\u{feff}x"), "\u{feff}x");
+    }
+
+    #[test]
+    fn v552_qoder_exp_from_trims_and_handles_boundaries() {
+        // 手算：2026-01-01T00:00:00Z = 2025-01-01(1735689600) + 365*86400(31536000) = 1767225600。
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": " 2026-01-01T00:00:00Z "})),
+            Some(1_767_225_600)
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "\n1970-01-01T00:00:01Z\t"})),
+            Some(1)
+        );
+        // 1969 年（负时间戳）仍拒绝。
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": " 1969-12-31T23:59:59Z "})),
+            None
+        );
+        // 带空白的秒级整数原样返回；毫秒级（> 10_000_000_000）折算为秒。
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": " 1798675200 "})),
+            Some(1_798_675_200)
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": " 1798675200000 "})),
+            Some(1_798_675_200)
+        );
+        // 恰好等于阈值 10_000_000_000 不除 1000；+1 才除。
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "10000000000"})),
+            Some(10_000_000_000)
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "10000000001"})),
+            Some(10_000_000)
+        );
+        // 负号 / 非数字 / 超 u64 整数均落空（回退 expires_in 也不存在 → None）。
+        assert_eq!(qoder_exp_from(&json!({"expires_at": "-1"})), None);
+        assert_eq!(qoder_exp_from(&json!({"expires_at": "abc"})), None);
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "99999999999999999999999"})),
+            None
+        );
     }
 }

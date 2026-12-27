@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.552：图表第五十六轮低风险打磨（复核 v0.2.551 无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 donut share_of：v0.2.551 的 total_raw / max_seg / norm_sum 归一化在常规有限路径（c / total）逐位不变，
+//!   total == 0 全 0 分段返回 0.0 无除零；本轮把该归一化抽成纯逻辑 donut_norm()（约 L1926-1943，donut 复用同一结果），
+//!   并为 norm_sum 补 is_finite() / > 0 兜底（极端非有限累加时回落 1.0，原实现理论上恒 ≥ 1，不改变常规结果）；
+//! - area_gradient 中段渐变顶点（约 L2325-2328）：cur.y 若高于 base_y（曲线末端未夹紧 / 负值退化）时中段 y 夹在
+//!   [cur.y, base_y] 区间内，不再把中段顶点排到基线上方形成翻转网格；常规曲线（cur.y ≤ base_y）像素不变；
+//! - 新增 #[cfg(test)] mod tests 覆盖 clean / pct_of / nice_axis 极值 / fmt_ms / fmt_pct_auto / donut_norm 与占比
+//!   合计口径（含全 0 分段、溢出归一化、负值 / NaN / Inf 输入），不引入 egui 运行期依赖。
 //! v0.2.551：图表第五十五轮低风险打磨（复核 v0.2.550 三处改动无回归；不新增 Id / repaint 相关标识符，无新增常驻重绘）——
 //! - 复核 v0.2.550 未回退：nice_axis 极端有限输入 top 溢出回落（约 L393-396）、SeriesSummary::parse 单桶 o + f 溢出按 0（约 L620-623）、
 //!   sum_ok / sum_fail / total 及派生均值非有限回落 0.0（约 L644-647）均成立、常规有限值逐位不变；
@@ -1925,6 +1933,36 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
 
 // ============================================================ 环形图
 
+/// v0.2.552：环形图占比归一化（纯逻辑，便于单测）—— 常规有限 total 走旧式 c / total（total == 0 返回 0，无除零）；
+/// 累加溢出为 +Inf 时按 max_seg 归一，norm_sum 非有限 / 非正时回落 1.0。返回 (total, total_finite, max_seg, norm_sum)。
+fn donut_norm(segs: &[f64]) -> (f64, bool, f64, f64) {
+    let total_raw: f64 = segs.iter().map(|v| clean(*v)).sum();
+    let total_finite: bool = total_raw.is_finite();
+    let max_seg: f64 = segs.iter().map(|v| clean(*v)).fold(0.0f64, f64::max);
+    let norm_sum: f64 = if total_finite {
+        1.0
+    } else if max_seg > 0.0 {
+        let s: f64 = segs.iter().map(|v| clean(*v) / max_seg).sum();
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    } else {
+        1.0
+    };
+    let total: f64 = if total_finite { total_raw } else if max_seg > 0.0 { max_seg } else { 0.0 };
+    (total, total_finite, max_seg, norm_sum)
+}
+
+/// v0.2.552：单段占比（与 donut_norm 配套）—— 有限 total 走 c / total；非有限 total 走 (c / max_seg) / norm_sum。
+fn donut_share(v: f64, total: f64, total_finite: bool, max_seg: f64, norm_sum: f64) -> f64 {
+    let c = clean(v);
+    if total_finite {
+        if total > 0.0 { c / total } else { 0.0 }
+    } else if max_seg > 0.0 && norm_sum > 0.0 {
+        (c / max_seg) / norm_sum
+    } else {
+        0.0
+    }
+}
+
 /// 环形图：底部全集环 + 平涂分段 + 圆角端点发光帽 + 中心大读数 / 小副文；悬停某段时该段加亮并在中心切换显示段值。
 pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f64, Color32)], center_main: &str, center_sub: &str, col: &Colors) {
     let dark = col.dark;
@@ -1936,27 +1974,10 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     let mut hover_seg: Option<usize> = None;
     // v0.2.551：segs 各值有限但累加可溢出为 +Inf（旧式 total = Inf → clean/total 恒 0 → 整环不绘制、悬停占比 0%）；
     // 非有限时 total 取 max_seg，占比改由 share_of 按「(v / max_seg) / 归一化分段和」折算；有限 total（全部常规路径）保持旧式逐位不变。
-    let total_raw: f64 = segs.iter().map(|s| clean(s.0)).sum();
-    let total_finite: bool = total_raw.is_finite();
-    let max_seg: f64 = segs.iter().map(|s| clean(s.0)).fold(0.0f64, f64::max);
-    let norm_sum: f64 = if total_finite {
-        1.0
-    } else if max_seg > 0.0 {
-        segs.iter().map(|s| clean(s.0) / max_seg).sum::<f64>()
-    } else {
-        1.0
-    };
-    let total: f64 = if total_finite { total_raw } else if max_seg > 0.0 { max_seg } else { 0.0 };
-    let share_of = |v: f64| -> f64 {
-        let c = clean(v);
-        if total_finite {
-            if total > 0.0 { c / total } else { 0.0 }
-        } else if max_seg > 0.0 && norm_sum > 0.0 {
-            (c / max_seg) / norm_sum
-        } else {
-            0.0
-        }
-    };
+    // v0.2.552：归一化抽到纯函数 donut_norm / donut_share（常规有限路径逐位不变；norm_sum 补 is_finite 兜底）。
+    let vals: Vec<f64> = segs.iter().map(|s| s.0).collect();
+    let (total, total_finite, max_seg, norm_sum) = donut_norm(&vals);
+    let share_of = |v: f64| -> f64 { donut_share(v, total, total_finite, max_seg, norm_sum) };
     // 单段占满整环（如 100% 成功率，或附带 0 值余量段）时不切缺口，否则满环会被切出缺口。
     let full_ring = segs
         .iter()
@@ -2321,10 +2342,15 @@ fn area_gradient(p: &Painter, curve: &[Pos2], base_y: f32, top_color: Color32, m
     let a0 = top_color.a() as f32 / 255.0;
     let mid = pt::a(top_color, a0 * mid_k);
     let bottom = pt::a(top_color, 0.0);
+    // v0.2.552：中段顶点夹在 [cur.y, base_y]（cur.y 高于 base_y 的退化曲线不再把中段排到基线上方）。
+    let mid_y_of = |y: f32| -> f32 {
+        let (lo, hi) = if y <= base_y { (y, base_y) } else { (base_y, y) };
+        (y + (base_y - y) * 0.55).clamp(lo, hi)
+    };
     let mut prev = curve[0];
-    let mut prev_mid_y = prev.y + (base_y - prev.y) * 0.55;
+    let mut prev_mid_y = mid_y_of(prev.y);
     for &cur in &curve[1..] {
-        let cur_mid_y = cur.y + (base_y - cur.y) * 0.55;
+        let cur_mid_y = mid_y_of(cur.y);
         let i0 = mesh.vertices.len() as u32;
         mesh.colored_vertex(prev, top);
         mesh.colored_vertex(Pos2::new(prev.x, prev_mid_y), mid);
@@ -3224,4 +3250,122 @@ pub(super) fn badge_max(p: &Painter, x: f32, cy: f32, max_w: f32, text: &str, fg
     pt::top_hl(p, r, 7, false, 0.40);
     p.text(r.center(), Align2::CENTER_CENTER, &show, f, fg);
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_rejects_non_finite_and_negative() {
+        assert_eq!(clean(0.0), 0.0);
+        assert_eq!(clean(5.0), 5.0);
+        assert_eq!(clean(-3.0), 0.0);
+        assert_eq!(clean(f64::NAN), 0.0);
+        assert_eq!(clean(f64::INFINITY), 0.0);
+        assert_eq!(clean(f64::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn pct_of_never_divides_by_zero() {
+        assert_eq!(pct_of(1.0, 0.0), 0.0);
+        assert_eq!(pct_of(1.0, -2.0), 0.0);
+        assert_eq!(pct_of(1.0, f64::NAN), 0.0);
+        assert_eq!(pct_of(f64::INFINITY, 2.0), 0.0);
+        assert_eq!(pct_of(1.0, 3.0), 33.3);
+        assert_eq!(pct_of(2.0, 3.0), 66.7);
+        assert!((pct_of(1.0, 3.0) + pct_of(2.0, 3.0) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nice_axis_handles_degenerate_and_extreme_inputs() {
+        for raw in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+            let (top, ticks) = nice_axis(raw, 3);
+            assert_eq!(top, 1.0);
+            assert_eq!(ticks, vec![0.0, 0.5, 1.0]);
+        }
+        let (top, ticks) = nice_axis(1e-12, 3);
+        assert_eq!(top, 1.0);
+        assert_eq!(ticks, vec![0.0, 0.5, 1.0]);
+        let (top, ticks) = nice_axis(f64::MAX, 4);
+        assert!(top.is_finite() && top > 0.0);
+        assert!(ticks.iter().all(|v| v.is_finite()));
+        let (top, ticks) = nice_axis(10.0, 0);
+        assert!(top >= 10.0 && top.is_finite());
+        assert!(ticks.windows(2).all(|w| w[1] > w[0]));
+        assert!(ticks.len() <= 8);
+    }
+
+    #[test]
+    fn fmt_helpers_cover_empty_and_single_point_readings() {
+        assert_eq!(fmt_ms(0.0), "—");
+        assert_eq!(fmt_ms(f64::NAN), "—");
+        assert_eq!(fmt_ms(-12.0), "—");
+        assert_eq!(fmt_ms(12.0), "12 ms");
+        assert_eq!(fmt_ms(1500.0), "1.50 s");
+        assert_eq!(fmt_pct_auto(0.0), "0%");
+        assert_eq!(fmt_pct_auto(100.0), "100%");
+        assert_eq!(fmt_pct_auto(f64::NAN), "0%");
+        assert_eq!(fmt_pct_auto(-5.0), "0%");
+        assert_eq!(fmt_pct_auto(150.0), "100%");
+        assert_eq!(fmt_pct_auto(99.96), "100.0%");
+        assert_eq!(fmt_pct_auto(99.94), "99.9%");
+        assert_eq!(fmt_pct_auto(50.0), "50%");
+    }
+
+    #[test]
+    fn donut_norm_all_zero_has_no_division_by_zero() {
+        let (total, finite, max_seg, norm_sum) = donut_norm(&[0.0, 0.0, 0.0]);
+        assert_eq!(total, 0.0);
+        assert!(finite);
+        assert_eq!(max_seg, 0.0);
+        assert_eq!(norm_sum, 1.0);
+        for v in [0.0, 1.0, -1.0, f64::NAN, f64::INFINITY] {
+            let s = donut_share(v, total, finite, max_seg, norm_sum);
+            assert_eq!(s, 0.0);
+            assert!(s.is_finite());
+        }
+        // 全空 / 全负 / 全 NaN 同样不产生 NaN / Inf。
+        let (t2, f2, m2, n2) = donut_norm(&[f64::NAN, -2.0, f64::NEG_INFINITY]);
+        assert_eq!((t2, f2, m2, n2), (0.0, true, 0.0, 1.0));
+        assert_eq!(donut_share(-2.0, t2, f2, m2, n2), 0.0);
+    }
+
+    #[test]
+    fn donut_norm_regular_and_single_segment() {
+        let vals = [30.0, 70.0];
+        let (total, finite, max_seg, norm_sum) = donut_norm(&vals);
+        assert_eq!((total, finite, max_seg, norm_sum), (100.0, true, 70.0, 1.0));
+        assert!((donut_share(30.0, total, finite, max_seg, norm_sum) - 0.3).abs() < 1e-12);
+        assert!((donut_share(70.0, total, finite, max_seg, norm_sum) - 0.7).abs() < 1e-12);
+        // 单点 / 单段满环。
+        let (t1, f1, m1, n1) = donut_norm(&[42.0]);
+        assert_eq!(donut_share(42.0, t1, f1, m1, n1), 1.0);
+        // 负数 / NaN 段被 clean 归 0。
+        let (t3, f3, m3, n3) = donut_norm(&[0.0, -5.0, f64::NAN, 10.0]);
+        assert_eq!((t3, f3, m3, n3), (10.0, true, 10.0, 1.0));
+        assert_eq!(donut_share(10.0, t3, f3, m3, n3), 1.0);
+    }
+
+    #[test]
+    fn donut_norm_overflow_falls_back_to_max_seg_normalization() {
+        // 两个极大有限段：累加溢出 +Inf → 走 (v / max_seg) / norm_sum。
+        let vals = [f64::MAX, f64::MAX];
+        let (total, finite, max_seg, norm_sum) = donut_norm(&vals);
+        assert!(!finite);
+        assert_eq!(total, max_seg);
+        assert!(total.is_finite() && total > 0.0);
+        assert!(norm_sum.is_finite() && norm_sum > 0.0);
+        let s0 = donut_share(vals[0], total, finite, max_seg, norm_sum);
+        let s1 = donut_share(vals[1], total, finite, max_seg, norm_sum);
+        assert!(s0.is_finite() && s1.is_finite());
+        assert!((s0 - 0.5).abs() < 1e-9);
+        assert!((s1 - 0.5).abs() < 1e-9);
+        assert!((s0 + s1 - 1.0).abs() < 1e-9);
+        // 全 0 分段经 clean 后 max_seg == 0 → total == 0，占比恒 0。
+        let (t0, f0, m0, n0) = donut_norm(&[f64::INFINITY, f64::NAN]);
+        assert!(f0);
+        assert_eq!((t0, m0, n0), (0.0, 0.0, 1.0));
+        assert_eq!(donut_share(f64::INFINITY, t0, f0, m0, n0), 0.0);
+    }
 }

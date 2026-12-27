@@ -668,20 +668,28 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u
 /// 工具型插件在 MCP 工具名里的短前缀：`@magpie-community/tools-calc` → `calc`。
 pub fn plugin_short_name(package: &str) -> String {
     let short = package.trim().rsplit('/').next().unwrap_or("").trim();
+    // v0.2.552：多层前缀连续剥离（如 `tools-gateway-x` → `x`），单层包名结果不变。
     let mut s = short.to_string();
-    for prefix in [
-        "middleware-",
-        "gateway-",
-        "hooks-",
-        "tools-",
-        "page-",
-        "agent-",
-        "provider-",
-        "opencode-",
-        "magpie-",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.to_string();
+    loop {
+        let mut changed = false;
+        for prefix in [
+            "middleware-",
+            "gateway-",
+            "hooks-",
+            "tools-",
+            "page-",
+            "agent-",
+            "provider-",
+            "opencode-",
+            "magpie-",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
             break;
         }
     }
@@ -2691,5 +2699,21 @@ export function onResponse(body, ctx) {
         let only_docs = vec![("packages/demo/README.md".to_string(), 1)];
         let err = plan_tree_files(&only_docs, "demo", 0).unwrap_err();
         assert!(err.contains("没有可下载文件"), "{err}");
+    }
+
+    #[test]
+    fn v552_plugin_short_name_strips_repeated_prefixes() {
+        // 手算：按固定顺序循环剥离前缀，再剥一次 `-auth` 后缀；全剥空回落原始短名。
+        assert_eq!(plugin_short_name("@scope/tools-tools-calc"), "calc");
+        assert_eq!(plugin_short_name("@scope/tools-gateway-x"), "x");
+        assert_eq!(plugin_short_name("@scope/gateway-middleware-foo"), "foo");
+        assert_eq!(plugin_short_name("@scope/magpie-opencode-copilot-auth"), "copilot");
+        assert_eq!(plugin_short_name("@scope/tools-agent-runner"), "runner");
+        assert_eq!(plugin_short_name("@scope/tools-gateway-x-auth"), "x");
+        // 单层 / 无前缀 / 剥空回落均保持原语义。
+        assert_eq!(plugin_short_name("@magpie-community/tools-calc"), "calc");
+        assert_eq!(plugin_short_name("@scope/plain"), "plain");
+        assert_eq!(plugin_short_name("@scope/tools-"), "tools-");
+        assert_eq!(plugin_short_name("  @scope/magpie-agent-  "), "magpie-agent-");
     }
 }

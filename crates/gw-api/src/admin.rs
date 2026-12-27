@@ -4693,7 +4693,7 @@ fn clean_callback_url(raw: &str) -> Result<String, &'static str> {
     if let Some((scheme, rest)) = s.split_once("://") {
         let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            && !host.is_empty()
+            && url_host_has_name(host)
         {
             return Ok(s.to_string());
         }
@@ -4725,10 +4725,16 @@ fn clean_base_url(raw: &str) -> Result<Option<String>, &'static str> {
         return Err("base_url 必须以 http:// 或 https:// 开头");
     }
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() {
+    if !url_host_has_name(host) {
         return Err("base_url 缺少主机名");
     }
     Ok(Some(s.to_string()))
+}
+
+/// v0.2.552：host 段是否真带主机名；空串或仅端口（如 `:8080`）视为缺少主机名，
+/// IPv6 字面量（`[::1]:8080`）与普通域名/主机原样放行。
+fn url_host_has_name(host: &str) -> bool {
+    !host.is_empty() && !host.starts_with(':')
 }
 
 /// 历史遗留：单账号令牌导入时未按 provider 限制有效期。这里只做纯解析，
@@ -9226,5 +9232,40 @@ mod tests {
         );
         assert_eq!(clean_opt_string(Some("   ".into())), None);
         assert_eq!(clean_opt_string(None), None);
+    }
+
+    #[test]
+    fn v552_clean_url_rejects_port_only_host() {
+        use super::{clean_base_url, clean_callback_url};
+        // 手算：host 段切到 `/` `?` `#` 前，`:8080` / `:` 均不以主机名开头 → 报缺少主机名。
+        assert_eq!(
+            clean_callback_url("http://:8080/cb?code=1").unwrap_err(),
+            "callback_url 必须是带主机名的 http:// 或 https:// 地址"
+        );
+        assert_eq!(
+            clean_callback_url("https://:443/cb?code=1").unwrap_err(),
+            "callback_url 必须是带主机名的 http:// 或 https:// 地址"
+        );
+        assert_eq!(
+            clean_callback_url("http://:/cb").unwrap_err(),
+            "callback_url 必须是带主机名的 http:// 或 https:// 地址"
+        );
+        assert_eq!(clean_base_url("http://:8080").unwrap_err(), "base_url 缺少主机名");
+        assert_eq!(clean_base_url("https://:/v1").unwrap_err(), "base_url 缺少主机名");
+        // 合法带端口主机 / IPv6 字面量仍放行且保留原大小写。
+        assert_eq!(
+            clean_callback_url("HTTPS://Example.COM:8443/cb?code=1")
+                .ok()
+                .as_deref(),
+            Some("HTTPS://Example.COM:8443/cb?code=1")
+        );
+        assert_eq!(
+            clean_base_url("http://[::1]:8080/v1").ok(),
+            Some(Some("http://[::1]:8080/v1".to_string()))
+        );
+        assert_eq!(
+            clean_base_url("http://127.0.0.1:8080").ok(),
+            Some(Some("http://127.0.0.1:8080".to_string()))
+        );
     }
 }

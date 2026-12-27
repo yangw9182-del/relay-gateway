@@ -26,6 +26,7 @@
 //! - v0.2.548：细节打磨 —— 登录反代供应商卡片标题超长按 44 字符截断、插件市场已安装 / 市场卡片插件名超长按 40 字符截断（短名逐字不变，悬停提示保持完整名称 / 包名）；设置页「路由与出口」在设置尚未返回时标题副注改标「设置加载中…」不再显示「实时生效」（加载完成后仍为「实时生效」）；最近调用统计胶囊截断补「+N」、环形图例表头「合计」预算与折线读数间隙口径修正（extra.rs）；沿用既有 Id，不新增 Id / 不新增常驻重绘。
 //! - v0.2.550：视觉质感美化 —— 卡片 / KPI / 微瓦片补极轻表面受光、语义色角落柔光与悬停边光，胶囊 / 按钮 / 芯片 / 开关 / 设置行 / 信息芯片 / 空态补玻璃受光与聚焦层次；卡片悬停缓动沿用 Frame 既有响应 Id 子盐，不新增 Id 构造 / 不新增常驻重绘，几何尺寸与既有 Id 语义不变。
 //! - v0.2.551：低风险视觉细节 —— 侧栏选中/悬停底、次级按钮与筛选芯片的悬停/按下底色改由主题 `Colors` 推导（`col.hover()` 及向 ink 轻压），替换写死 zinc 灰，19 套深浅主题下不再出现灰块违和（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸与文案不变）。
+//! - v0.2.552：Provider 插件卡片 / 供应商卡片模型芯片模型名超长按 30 字符截断并补全文悬停，芯片保持单行不再竖排折行；模型芯片、设置行与分页条的写死投影色改由主题 `col.shadow_ink` 推导（沿用既有 Id，不新增 Id / 不新增常驻重绘，短名与既有 tooltip 文案不变）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1258,15 +1259,24 @@ impl NativeApp {
                                         offset: [0, 1],
                                         blur: 3,
                                         spread: 0,
-                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 9 }),
+                                        color: col.shadow_ink(if col.dark { 30 } else { 9 }),
                                     })
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(ms)
-                                                .size(10.6)
-                                                .monospace()
-                                                .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) }),
+                                        // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
+                                        let mshow = trunc(ms, 30);
+                                        let elided = mshow != ms;
+                                        let mresp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&mshow)
+                                                    .size(10.6)
+                                                    .monospace()
+                                                    .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) }),
+                                            )
+                                            .extend(),
                                         );
+                                        if elided {
+                                            mresp.on_hover_text(ms);
+                                        }
                                     });
                                 let cr = chip.response.rect;
                                 // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。
@@ -3771,7 +3781,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
             offset: [0, 1],
             blur: 3,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 9 }),
+            color: col.shadow_ink(if dark { 30 } else { 9 }),
         };
         let mut back: Vec<egui::Shape> = vec![egui::Shape::Rect(sh.as_shape(r, 10))];
         if hv > 0.004 {
@@ -4108,7 +4118,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     ));
     let p = ui.painter().clone();
     // v0.2.502：分页条整体收进玻璃底托（淡强调色染 + 微投影 + 顶部受光 + 优柔描边），与卡片玻璃语言统一。
-    pt::shadow(&p, rect, 10, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 9 }));
+    pt::shadow(&p, rect, 10, [0, 1], 4, col.shadow_ink(if dark { 30 } else { 9 }));
     p.rect_filled(rect, CornerRadius::same(10), pt::mix(col.surface, col.accent, if dark { 0.045 } else { 0.028 }));
     if let Some(s) = glass_sheen(rect, 10, pt::a(col.accent, if dark { 0.055 } else { 0.042 }), rect.height() * 0.55) {
         p.add(s);
@@ -4195,7 +4205,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
                 // 按住时压低强调色外晕，与底/顶缘高光一起呈现「按下沉一点」的反馈。
                 pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, (if dark { 0.26 } else { 0.16 }) * hv * (1.0 - 0.55 * prs)));
             }
-            pt::shadow(&p, br, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+            pt::shadow(&p, br, 8, [0, 1], 3, col.shadow_ink(if dark { 40 } else { 12 }));
         }
         p.rect_filled(br, CornerRadius::same(8), bg);
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
@@ -6129,15 +6139,24 @@ impl NativeApp {
                                         offset: [0, 1],
                                         blur: 3,
                                         spread: 0,
-                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 9 }),
+                                        color: col.shadow_ink(if col.dark { 30 } else { 9 }),
                                     })
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(ms)
-                                                .size(10.6)
-                                                .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) })
-                                                .monospace(),
+                                        // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
+                                        let mshow = trunc(ms, 30);
+                                        let elided = mshow != ms;
+                                        let mresp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&mshow)
+                                                    .size(10.6)
+                                                    .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) })
+                                                    .monospace(),
+                                            )
+                                            .extend(),
                                         );
+                                        if elided {
+                                            mresp.on_hover_text(ms);
+                                        }
                                     });
                                 let cr = chip.response.rect;
                                 // v0.2.525：按住模型芯片也计入悬停缓动目标（与 v0.2.524 按钮/行同口径），极快点按悬停描边不闪回。

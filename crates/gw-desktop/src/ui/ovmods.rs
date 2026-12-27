@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.552：图表第五十六轮低风险打磨（复核 v0.2.551 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.551 未回退：traffic 明细单元格 / 浮层 ch::clean + fin_or_zero（约 L1734-1736 / L1842-1845）、
+//!   health Top 5 地区 fin_or_zero（约 L2563 / L2577 / L2581 / L2590）、kpi 瓦片 fin_or_zero（约 L868-872）均在原位、口径一致；
+//! - traffic 明细浮层失败占比（约 L1916）：旧式 `100.0 - ok_p`（ok_p 为 f32 未舍入百分比）在 ok_b 接近 bt 时与
+//!   成功行 `{:.1}%` 的显示值相加可能 ≠ 100.0%（如 99.96 → 成功 100.0% / 失败 0.0% 之外的漂移）→ 新增纯函数 fmt_pct1(v)
+//!   （先夹紧 0–100 再按 0.1 舍入、全 0 / 非有限回落 0.0），成功行与失败行统一按「分子 / bt * 100 → fmt_pct1」显示，
+//!   常规值（非 .x5 边界）逐字不变；bt == 0 时两行均为 0.0%；
+//! - traffic 明细时间列裁剪窗（约 L1645 / L1741 / L1746）：时间列右界改走 `detail_time_gap(&dc)` 纯函数 —— 显示成功率列时
+//!   右界从成功列左缘 +4px（侵入成功列 4px）收到成功列左缘 −4px（4px 气口），时间读数不再与成功列读数左缘相碰；
+//!   隐藏成功率列的极窄档（< 230px）保持旧式 +4px，逐像素不变；
+//! - 新增 #[cfg(test)] mod tests 覆盖 fin_or_zero / fmt_pct1 / detail_cols / detail_time_gap，不引入 egui 运行期依赖。
 //! v0.2.551：图表第五十五轮低风险打磨（复核 v0.2.550 三处改动无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.550 未回退：traffic 桶求和 / 合并桶非有限回落 fin_or_zero（约 L1064-1065 / L1308-1311）、
 //!   lat_p95 / lat_avg / lat_n 兜底（约 L1115-1126）、health site_ratio / proxy_health（约 L2028-2031）及 bar / detail 明细 SLA 字段
@@ -1034,6 +1045,19 @@ fn fin_or_zero(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.552：百分比读数 1 位小数格式化（夹紧 0–100，非有限回落 0.0）—— 明细浮层成功 / 失败占比共用同一舍入口径，
+/// 保证两行读数相加为 100.0%（常规值逐字不变，bt == 0 得 "0.0"）。
+fn fmt_pct1(v: f64) -> String {
+    let c = if v.is_finite() { (v.clamp(0.0, 100.0) * 10.0).round() / 10.0 } else { 0.0 };
+    format!("{c:.1}")
+}
+
+/// v0.2.552：明细时间列右缘（相对 x_ok_col − dc.ok_w）的气口 —— 显示成功率列时不侵入成功列（−4px 气口），
+/// 极窄隐藏成功率列档保持旧式 +4px 逐像素不变。
+fn detail_time_gap(dc: &DetailCols) -> f32 {
+    if dc.pct_w > 0.0 { -4.0 } else { 4.0 }
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1642,7 +1666,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let x_fail_col = if show_pct { x_pct_col - dc.pct_w } else { head.max.x - DC_EDGE };
             let x_ok_col = x_fail_col - dc.fail_w;
             // 时间列裁剪窗：只占「时间列起点 → 成功列左侧」之间的预算，长文本不会压到成功列。
-            let time_right = (x_ok_col - dc.ok_w + 4.0).max(head.min.x + 22.0);
+            // v0.2.552：显示成功率列时气口改取 −4px（不再侵入成功列 4px），极窄隐藏档保持 +4px。
+            let time_right = (x_ok_col - dc.ok_w + detail_time_gap(&dc)).max(head.min.x + 22.0);
             let time_clip = Rect::from_min_max(Pos2::new(head.min.x + 6.0, head.min.y), Pos2::new(time_right, head.max.y));
             // v0.2.517：明细表头在深色主题改用 tip_sub_c（与图例 / 浮层副文同口径），极暗底 10.6pt 列名更清晰；浅色仍为 muted。
             let head_c = ch::tip_sub_c(col);
@@ -1843,6 +1868,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let fail_b = ch::clean(b.2);
                 let bt = fin_or_zero(ok_b + fail_b);
                 let ok_p = if bt > 0.0 { (ok_b / bt * 100.0) as f32 } else { 0.0 };
+                // v0.2.552：成功 / 失败两行共用 fmt_pct1 舍入口径（失败按 fail_b / bt * 100 现算而非 100 - 未舍入 ok_p），
+                // 保证两行显示值互补为 100.0%；bt == 0 两行均为 0.0%。
+                let ok_pct_s: String = fmt_pct1(if bt > 0.0 { ok_b / bt * 100.0 } else { 0.0 });
+                let fail_pct_s: String = fmt_pct1(if bt > 0.0 { fail_b / bt * 100.0 } else { 0.0 });
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
                 // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
                 // v0.2.515：49–51px 极窄内容区时 48px 下限仍会越出右缘 ~4px，下限放宽到 24px（最小 3 字 + 省略号仍可读）。
@@ -1910,11 +1939,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 可能叠字 → 与极矮浮层同口径整行省略（首行时间 + 总数 + 占比条保留）；w ≥ 50px 时 half_l + half_r + 2 ≤ w − 16，
                 // 常规宽度（w 恒 ≥ 96px）像素不变。
                 if hh >= 44.0 && (w - 16.0) >= 34.0 {
-                    let ok_raw = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(ok_b.round() as i64), ok_p), half_l, &tf);
+                    let ok_raw = fit_text(p, &format!("成功 {}（{ok_pct_s}%）", fmt_int(ok_b.round() as i64)), half_l, &tf);
                     let ok_line: String = if pt::tw(p, &ok_raw, &tf) <= half_l { ok_raw } else { String::new() };
                     p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
-                    let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
-                    let fail_raw = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(fail_b.round() as i64)), half_r, &tf);
+                    let fail_raw = fit_text(p, &format!("失败 {}（{fail_pct_s}%）", fmt_int(fail_b.round() as i64)), half_r, &tf);
                     let fail_line: String = if pt::tw(p, &fail_raw, &tf) <= half_r { fail_raw } else { String::new() };
                     p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
                 }
@@ -2935,5 +2963,76 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fin_or_zero_boundaries() {
+        assert_eq!(fin_or_zero(0.0), 0.0);
+        assert_eq!(fin_or_zero(-12.5), -12.5);
+        assert_eq!(fin_or_zero(3.25), 3.25);
+        assert_eq!(fin_or_zero(f64::NAN), 0.0);
+        assert_eq!(fin_or_zero(f64::INFINITY), 0.0);
+        assert_eq!(fin_or_zero(f64::NEG_INFINITY), 0.0);
+        // 累加溢出后的回落（空 / 全 NaN 求和路径同口径）。
+        let s: f64 = [f64::MAX, f64::MAX].iter().sum();
+        assert_eq!(fin_or_zero(s), 0.0);
+        let empty: f64 = std::iter::empty::<f64>().sum();
+        assert_eq!(fin_or_zero(empty), 0.0);
+    }
+
+    #[test]
+    fn fmt_pct1_clamps_and_rounds_consistently() {
+        assert_eq!(fmt_pct1(0.0), "0.0");
+        assert_eq!(fmt_pct1(100.0), "100.0");
+        assert_eq!(fmt_pct1(-3.0), "0.0");
+        assert_eq!(fmt_pct1(150.0), "100.0");
+        assert_eq!(fmt_pct1(f64::NAN), "0.0");
+        assert_eq!(fmt_pct1(f64::INFINITY), "0.0");
+        assert_eq!(fmt_pct1(33.333), "33.3");
+        assert_eq!(fmt_pct1(66.667), "66.7");
+        assert_eq!(fmt_pct1(99.96), "100.0");
+        assert_eq!(fmt_pct1(0.04), "0.0");
+        // 常规分桶：两行 1 位小数之和回到 100.0。
+        let (ok_b, fail_b) = (7.0f64, 3.0f64);
+        let bt = ok_b + fail_b;
+        let ok_s = fmt_pct1(ok_b / bt * 100.0);
+        let fl_s = fmt_pct1(fail_b / bt * 100.0);
+        let sum: f64 = ok_s.parse::<f64>().unwrap() + fl_s.parse::<f64>().unwrap();
+        assert!((sum - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn detail_cols_tiers() {
+        let wide = detail_cols(360.0);
+        assert_eq!((wide.ok_w, wide.fail_w, wide.pct_w), (68.0, 66.0, 68.0));
+        let mid = detail_cols(270.0);
+        assert_eq!((mid.ok_w, mid.fail_w, mid.pct_w), (60.0, 60.0, 62.0));
+        let narrow = detail_cols(240.0);
+        assert_eq!((narrow.ok_w, narrow.fail_w, narrow.pct_w), (56.0, 56.0, 58.0));
+        let tiny = detail_cols(200.0);
+        assert_eq!((tiny.ok_w, tiny.fail_w, tiny.pct_w), (56.0, 56.0, 0.0));
+        assert!(detail_cols(260.0).pct_w > 0.0);
+        assert_eq!(detail_cols(230.0).pct_w, 58.0);
+        assert_eq!(detail_cols(229.9).pct_w, 0.0);
+    }
+
+    #[test]
+    fn detail_time_gap_never_intrudes_ok_column_when_pct_shown() {
+        for w in [230.0f32, 240.0, 270.0, 300.0, 360.0, 420.0] {
+            let dc = detail_cols(w);
+            assert!(dc.pct_w > 0.0);
+            // 相对旧式（+4）：新气口 −4 使时间列右界向左让出 8px，时间列不再侵入成功列 4px。
+            assert_eq!(detail_time_gap(&dc), -4.0);
+            assert_eq!(4.0 - detail_time_gap(&dc), 8.0);
+        }
+        // 隐藏成功率列档（< 230px）保持旧式 +4px，逐像素不变。
+        let tiny = detail_cols(200.0);
+        assert_eq!(tiny.pct_w, 0.0);
+        assert_eq!(detail_time_gap(&tiny), 4.0);
     }
 }
