@@ -1256,7 +1256,7 @@ impl NativeApp {
                         }
                     }
                     let more_n = models.len().saturating_sub(10);
-                    let ws: Vec<f32> = chips.iter().map(|c| c.3).collect();
+                    let mut ws: Vec<f32> = chips.iter().map(|c| c.3).collect();
                     if more_n > 0 {
                         let mtxt = format!("+{}", more_n);
                         ws.push(pt::tw(ui.painter(), &mtxt, &FontId::proportional(10.4)) + 14.0);
@@ -6202,7 +6202,7 @@ impl NativeApp {
                         }
                     }
                     let more_n = models.len().saturating_sub(8);
-                    let ws: Vec<f32> = chips.iter().map(|c| c.3).collect();
+                    let mut ws: Vec<f32> = chips.iter().map(|c| c.3).collect();
                     if more_n > 0 {
                         let mtxt = format!("+{}", more_n);
                         ws.push(pt::tw(ui.painter(), &mtxt, &FontId::proportional(10.4)) + 14.0);
