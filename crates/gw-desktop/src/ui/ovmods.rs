@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.556：图表第六十轮低风险打磨（复核 v0.2.555 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.555 未回退：fmt_pct1（约 L1120-1129，舍入后归 +0.0）、req_total_or_sum（约 L1159-1166，total 非有限 / 非正回落
+//!   fin_or_zero(ok) + fin_or_zero(fail)）均在原位、行为不变；
+//! - 头部状态胶囊几何抽成纯函数 head_pill_geom（约 L326-332）与标签方案 head_pill_plan（约 L345-354，Full / Fitted / Hidden），
+//!   head_pill 改走这两个纯函数；极窄卡胶囊夹在可用宽内、预算 < 21px 省略标签，常规宽度像素逐位不变；
+//! - 分段控件滑块几何抽成纯函数 seg_slide_geom（约 L384-394）与标签预算 seg_label_budget（约 L397-403），seg 改走两函数；
+//!   滑块目标位置 / 右夹点 / 格宽与标签省略门槛（预算 < 21px）逐位不变；
+//! - traffic 头部布局抽成纯函数 traffic_head_geom（约 L1168-1177：seg_w / two_row / head_h）与窄卡紧凑读数门控 bucket_compact
+//!   （约 L1181-1185，严格 < 430px），traffic 改走两函数；常规宽度与 430px 边界行为逐位不变；
+//! - 新增纯逻辑单测 3 项覆盖 head_pill_geom / head_pill_plan、seg_slide_geom / seg_label_budget、traffic_head_geom / bucket_compact，
+//!   不引入 egui 运行期依赖。
 //! v0.2.555：图表第五十九轮低风险打磨（复核 v0.2.554 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.554 未回退：pct_clamp（-0.0 归 +0.0）、bar_bucket_step、fin_or_zero、traffic_fail_pct、fmt_pct1、detail_cols、detail_time_gap 均在原位；
 //! - fmt_pct1（约 L1079-1086）：舍入后恰为 0 的结果归 +0.0，修复 -0.0 / 极小负值（如 -1e-9）经 format 输出「-0.0」的问题；常规 0–100 读数逐字不变；
@@ -321,6 +332,38 @@ pub(super) fn draw_body(
 
 // ---------------------------------------------------------------- 小工具
 
+/// v0.2.556：头部状态胶囊几何（纯逻辑，便于极窄卡回归）—— 返回 (胶囊宽 pill_w, 胶囊左缘 x)。
+/// 可用宽 = max(right − left, 24)；胶囊宽 = min(标签实测宽 tw + 20, 可用宽)；左缘 = right − pill_w。
+/// 常规宽度（可用宽 ≥ tw + 20）胶囊宽 tw + 20、左缘 right − tw − 20，与旧内联实现逐位一致。
+fn head_pill_geom(tw: f32, right: f32, left: f32) -> (f32, f32) {
+    let avail: f32 = (right - left).max(24.0);
+    let pill_w: f32 = (tw + 20.0).min(avail);
+    (pill_w, right - pill_w)
+}
+
+/// v0.2.556：头部胶囊标签显示方案（纯逻辑，便于极窄卡回归）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PillLabel {
+    /// 胶囊宽 ≥ 标签实测宽 tw + 20：整串直绘。
+    Full,
+    /// 胶囊被可用宽夹窄：按预算（胶囊宽 − 20，下限 8px）fit_text 截断。
+    Fitted(f32),
+    /// 预算 < 21px（fit_text 保底「单字 + …」约 21px 会越出胶囊）：省略标签仅保留胶囊底。
+    Hidden,
+}
+
+/// v0.2.556：头部胶囊标签预算（纯逻辑，便于极窄卡回归）—— 胶囊宽 ≥ 标签实测宽 tw + 20 时整串直绘（Full）；
+/// 否则按胶囊内预算 (pill_w − 20).max(8.0) 计，预算 ≥ 21px 走截断显示（Fitted），< 21px 省略标签（Hidden）。
+/// 与旧内联分支逐位一致。
+fn head_pill_plan(pill_w: f32, tw: f32) -> PillLabel {
+    if pill_w >= tw + 20.0 {
+        PillLabel::Full
+    } else {
+        let bud: f32 = (pill_w - 20.0).max(8.0);
+        if bud >= 21.0 { PillLabel::Fitted(bud) } else { PillLabel::Hidden }
+    }
+}
+
 /// 右上角小计数胶囊（如成功率）。
 #[allow(clippy::too_many_arguments)]
 fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y: f32, left: f32, label: &str, fg: Color32) {
@@ -330,35 +373,50 @@ fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y
     // v0.2.535：极窄卡（可用宽 right − left < 标签宽 + 20）下旧式右对齐胶囊宽 tw + 20 会被推到卡片左缘之外 →
     // 胶囊宽夹在可用宽内（下限 24px），标签按胶囊内预算（宽 − 20）fit_text，预算 < 21px 时省略标签仅保留胶囊底；
     // 常规宽度（可用宽 ≥ 标签宽 + 20）胶囊几何、标签整串直绘与旧式逐像素一致。
-    let avail: f32 = (right - left).max(24.0);
-    let pill_w: f32 = (tw + 20.0).min(avail);
-    let r = Rect::from_min_size(Pos2::new(right - pill_w, y), Vec2::new(pill_w, 22.0));
+    // v0.2.556：胶囊几何与标签方案分别抽成纯函数 head_pill_geom / head_pill_plan（行为逐位不变）。
+    let (pill_w, pill_x) = head_pill_geom(tw, right, left);
+    let r = Rect::from_min_size(Pos2::new(pill_x, y), Vec2::new(pill_w, 22.0));
     // v0.2.498：右上角计数胶囊（成功率 / 站点率 / OpenAI 兼容）启用烘焙贴图 grads.pct_pill（浮层底 + 琥珀柔光）+ 语义光晕。
     pt::glow(p, r, 11, fg, if col.dark { 0.20 } else { 0.14 }, 8);
     pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if col.dark { 0.34 } else { 0.10 }));
     pt::paint_tex_cr(p, tex, r, CornerRadius::same(11), Stroke::new(1.0, pt::a(fg, 0.34)));
     pt::top_hl(p, r, 11, col.dark, 0.85);
-    let show: String = if pill_w >= tw + 20.0 {
-        label.to_string()
-    } else {
-        let bud: f32 = (pill_w - 20.0).max(8.0);
-        if bud >= 21.0 {
+    let show: String = match head_pill_plan(pill_w, tw) {
+        PillLabel::Full => label.to_string(),
+        PillLabel::Fitted(bud) => {
             let s = fit_text(p, label, bud, &f);
             if pt::tw(p, &s, &f) <= bud { s } else { String::new() }
-        } else {
-            String::new()
         }
+        PillLabel::Hidden => String::new(),
     };
     if !show.is_empty() {
         p.text(r.center(), Align2::CENTER_CENTER, &show, f, fg);
     }
 }
 
+/// v0.2.556：分段控件滑块几何（纯逻辑，便于窄轨回归）—— 输入内区 min_x / 宽、格宽 cw、活动项 active、标签数 count；
+/// 返回 (目标 x, 右夹点, 当前格宽)。
+/// 目标 x = inner_min_x + clamp(active, 0, count − 1) × cw；cw = floor(内宽 / max(count, 1))；
+/// 右夹点 = max(inner_min_x + 内宽 − cw, inner_min_x)（缓存滑块按当前格宽夹回轨道内）。与 seg 旧内联实现逐位一致。
+fn seg_slide_geom(inner_min_x: f32, inner_w: f32, active: usize, count: usize) -> (f32, f32, f32) {
+    let n = count.max(1) as f32;
+    let cw = (inner_w / n).floor();
+    let t_target = inner_min_x + (active.min(count.saturating_sub(1))) as f32 * cw;
+    let tx_hi: f32 = (inner_min_x + inner_w - cw).max(inner_min_x);
+    (t_target, tx_hi, cw)
+}
+
+/// v0.2.556：分段控件标签预算（纯逻辑，便于窄轨回归）—— 预算 = max(cw − 2, 8)；
+/// 预算 < 21px（fit_text 保底「单字 + …」约 21px 会压到相邻格）时返回 None 省略标签，否则 Some(预算)。
+fn seg_label_budget(cw: f32) -> Option<f32> {
+    let l_budget: f32 = (cw - 2.0).max(8.0);
+    if l_budget >= 21.0 { Some(l_budget) } else { None }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: usize) -> Option<usize> {
     // v0.2.492：分段控件扁平化 —— 淡轨道 + 白色 / 提亮滑块 + 细边，无投影、无高光线。
     let dark = col.dark;
-    let n = labels.len().max(1) as f32;
     let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
     let tp = ui.painter();
     // v0.2.497：轨道内凹（顶部内阴影 + 底部高光），滑块恢复投影 / 强调色柔光。
@@ -373,14 +431,13 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     );
     let inset = 3.0;
     let inner = rect.shrink(inset);
-    let cw = (inner.width() / n).floor();
+    // v0.2.556：滑块目标位置 / 右夹点 / 格宽走纯逻辑 seg_slide_geom（行为逐位不变）。
+    let (t_target, tx_hi, cw) = seg_slide_geom(inner.min.x, inner.width(), active, labels.len());
     let mut hit = None;
     let thumb_bg = if dark { pt::mix(col.surface, col.ink, 0.14) } else { col.surface };
-    let t_target = inner.min.x + (active.min(labels.len().saturating_sub(1))) as f32 * cw;
     let sid = egui::Id::new(("ovseg_sl", rect.min.x as i32, rect.min.y as i32));
     let mut tx = ui.ctx().data(|d| d.get_temp::<f32>(sid)).unwrap_or(t_target);
     // v0.2.531：缓存滑块位置按当前格宽夹在轨道内 —— 窗口宽度变化使 cw 缩小时，旧 tx 可能落到轨道右格之外（常规宽度下 t_target 恒 ≤ 轨道右缘，不触发）。
-    let tx_hi: f32 = (inner.min.x + inner.width() - cw).max(inner.min.x);
     tx = tx.clamp(inner.min.x, tx_hi);
     if (t_target - tx).abs() > 0.3 {
         tx += (t_target - tx) * 0.28;
@@ -412,8 +469,11 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         // v0.2.534：与 v0.2.533 traffic / health 模式轨同口径 —— 极窄轨（每格 cw < 23px，预算 cw − 2 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会压到相邻格 →
         // 预算 < 21px 直接省略标签（滑块位置与高亮仍指示当前项）；常规 126 / 168px 轨（cw ≈ 40 / 54px）像素不变。
         let lf = if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) };
-        let l_budget: f32 = (cw - 2.0).max(8.0);
-        let ltxt: String = if l_budget >= 21.0 { fit_text(p, l, l_budget, &lf) } else { String::new() };
+        // v0.2.556：标签预算走纯逻辑 seg_label_budget（< 21px 省略标签，行为逐位不变）。
+        let ltxt: String = match seg_label_budget(cw) {
+            Some(l_budget) => fit_text(p, l, l_budget, &lf),
+            None => String::new(),
+        };
         if !ltxt.is_empty() {
             p_text(p, &ltxt, r.center(), 11.0, on, if on || hov { col.ink } else { col.muted });
         }
@@ -1114,6 +1174,23 @@ fn bar_bucket_step(len: usize, n: usize) -> usize {
     len.div_ceil(n.max(1)).max(1)
 }
 
+/// v0.2.556：traffic 头部布局（纯逻辑，便于窄宽回归）—— 返回 (时间窗口分段轨宽 seg_w, 是否折两行 two_row, 头部高 head_h)。
+/// seg_base：宽 < 280px 取 126、否则 168；seg_w = min(seg_base, max(width − 6, 60))；
+/// two_row = width < seg_w + m_total + 22；head_h：两行 66 / 单行 36。与旧内联实现逐位一致。
+fn traffic_head_geom(width: f32, m_total: f32) -> (f32, bool, f32) {
+    let seg_base: f32 = if width < 280.0 { 126.0 } else { 168.0 };
+    let seg_w = seg_base.min((width - 6.0).max(60.0));
+    let two_row = width < seg_w + m_total + 22.0;
+    let head_h = if two_row { 66.0 } else { 36.0 };
+    (seg_w, two_row, head_h)
+}
+
+/// v0.2.556：traffic 窄卡紧凑读数门控（纯逻辑，便于边界单测）—— 严格 < 430px 用「√N」「×N」，恰 430px 用完整文案。
+/// 与该函数注释口径一致，读数文案与悬停图例同帧共用同一判定。
+fn bucket_compact(width: f32) -> bool {
+    width < 430.0
+}
+
 /// v0.2.555：health 请求总计兜底（纯逻辑，便于单测）—— total 经 fin_or_zero 后 > 0 取 total；
 /// 否则回落 fin_or_zero(fin_or_zero(ok) + fin_or_zero(fail))（单边非有限归 0，两边相加溢出为 +Inf 时归 0）。
 /// 常规有限值（含 total 缺失时 ok + fail 的有限求和）逐位不变。
@@ -1195,7 +1272,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // 窄卡读数条悬停时补一行口径图例（√N = 有成功的分钟桶数，×N = 有失败的分钟桶数）。
     // v0.2.514：边界复核 —— 严格 `< 430.0`（恰 430px 用完整文案），读数文案与悬停图例同帧共用本判定，
     // 三视图无内部不一致；不引入滞回，避免跨阈值时文案与实际宽度脱节。
-    let bucket_compact = r.width() < 430.0;
+    // v0.2.556：阈值判定走纯逻辑 bucket_compact（行为逐位不变）。
+    let bucket_compact = bucket_compact(r.width());
     let bucket_ok_txt = if bucket_compact { format!("√{}", sum.ok_buckets) } else { format!("{}", sum.ok_buckets) };
     let bucket_fail_txt = if bucket_compact { format!("×{}", sum.fail_buckets) } else { format!("{}", sum.fail_buckets) };
     // v0.2.513：column / bar / line 读数条里的成功桶 / 失败桶语义色 —— 极暗深色主题下向 ink 略靠拢半档，
@@ -1237,10 +1315,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         m_total += pt::tw(p, label, &mf) + 16.0;
     }
     // v0.2.527：极窄卡（内容宽 < 132px）下 126px 分段轨不再越出内容区右缘，按 r.width − 6 收紧（常规宽度不变）。
-    let seg_base: f32 = if r.width() < 280.0 { 126.0 } else { 168.0 };
-    let seg_w = seg_base.min((r.width() - 6.0).max(60.0));
-    let two_row = r.width() < seg_w + m_total + 22.0;
-    let head_h = if two_row { 66.0 } else { 36.0 };
+    // v0.2.556：头部轨道几何走纯逻辑 traffic_head_geom（行为逐位不变）。
+    let (seg_w, two_row, head_h) = traffic_head_geom(r.width(), m_total);
     let mtop = if two_row { r.min.y + 35.0 } else { r.min.y };
     // v0.2.511：极窄卡（宽 < m_total）模式轨道不再向左越出内容区起边，贴左缘排布并交给裁剪兜底。
     let mtrack = Rect::from_min_size(Pos2::new((r.max.x - m_total).max(r.min.x + 2.0), mtop), Vec2::new(m_total, 30.0));
@@ -3200,5 +3276,74 @@ mod tests {
         assert_eq!(req_total_or_sum(0.0, f64::MAX, f64::MAX), 0.0);
         // 两输入皆 -0.0：结果归 +0.0（to_bits 可区分符号位）。
         assert_eq!(req_total_or_sum(0.0, -0.0, -0.0).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn head_pill_geom_and_plan_tiers() {
+        // 常规宽度：可用宽 180 ≥ tw 40 + 20 → 胶囊宽 60、左缘 right − 60 = 140，整串直绘。
+        assert_eq!(head_pill_geom(40.0, 200.0, 20.0), (60.0, 140.0));
+        assert_eq!(head_pill_plan(60.0, 40.0), PillLabel::Full);
+        // 恰在边界 pill_w == tw + 20：仍整串直绘。
+        assert_eq!(head_pill_plan(48.0, 28.0), PillLabel::Full);
+        // 窄卡：可用宽 100 < tw 100 + 20 → 胶囊宽 100、左缘 20；预算 100 − 20 = 80 → 截断显示。
+        assert_eq!(head_pill_geom(100.0, 120.0, 20.0), (100.0, 20.0));
+        assert_eq!(head_pill_plan(100.0, 100.0), PillLabel::Fitted(80.0));
+        assert_eq!(head_pill_plan(47.0, 28.0), PillLabel::Fitted(27.0));
+        // 预算边界 21px：pill_w 41（tw 30 → 预算 21）可截断；pill_w 40.9（预算 20.9）省略标签。
+        assert_eq!(head_pill_plan(41.0, 30.0), PillLabel::Fitted(21.0));
+        assert_eq!(head_pill_plan(40.9, 30.0), PillLabel::Hidden);
+        // 极窄：可用宽 40，预算 20 < 21 → Hidden；预算下限 8（pill_w 24 − 20 = 4 → 8）仍 < 21 → Hidden。
+        assert_eq!(head_pill_geom(100.0, 60.0, 20.0), (40.0, 20.0));
+        assert_eq!(head_pill_plan(40.0, 100.0), PillLabel::Hidden);
+        assert_eq!(head_pill_plan(24.0, 30.0), PillLabel::Hidden);
+        // 可用宽下限 24：right − left = 10 → 按 24 计，左缘 right − 24 = −4；短标签 tw 5（24 < 25）走预算 8 → Hidden。
+        assert_eq!(head_pill_geom(5.0, 20.0, 10.0), (24.0, -4.0));
+        assert_eq!(head_pill_plan(24.0, 5.0), PillLabel::Hidden);
+    }
+
+    #[test]
+    fn seg_slide_geom_and_label_budget() {
+        // 内宽 120 / 3 项：cw = floor(40) = 40；目标 x 随活动项 0 / 1 / 2 递增，右夹点 = 10 + 120 − 40 = 90。
+        assert_eq!(seg_slide_geom(10.0, 120.0, 0, 3), (10.0, 90.0, 40.0));
+        assert_eq!(seg_slide_geom(10.0, 120.0, 1, 3), (50.0, 90.0, 40.0));
+        assert_eq!(seg_slide_geom(10.0, 120.0, 2, 3), (90.0, 90.0, 40.0));
+        // active 越界夹到 count − 1；count = 0 按 1 计（cw = 内宽，右夹点回落 inner_min_x）。
+        assert_eq!(seg_slide_geom(10.0, 120.0, 5, 3), (90.0, 90.0, 40.0));
+        assert_eq!(seg_slide_geom(10.0, 120.0, 0, 0), (10.0, 10.0, 120.0));
+        // 窄轨内宽 30 / 4 项：cw = floor(7.5) = 7；右夹点 = 10 + 30 − 7 = 33；末项目标 10 + 21 = 31 ≤ 33。
+        assert_eq!(seg_slide_geom(10.0, 30.0, 3, 4), (31.0, 33.0, 7.0));
+        // 标签预算：cw 40 → 38 可截断；cw 23 → 恰 21 可截断；cw 22.9 → 20.9 < 21 省略。
+        assert_eq!(seg_label_budget(40.0), Some(38.0));
+        assert_eq!(seg_label_budget(23.0), Some(21.0));
+        assert_eq!(seg_label_budget(22.9), None);
+        // 下限 8（cw ≤ 10 → max(cw − 2, 8) = 8）仍 < 21 → 省略；cw 0 同样 None。
+        assert_eq!(seg_label_budget(10.0), None);
+        assert_eq!(seg_label_budget(0.0), None);
+    }
+
+    #[test]
+    fn traffic_head_geom_and_bucket_compact() {
+        // 常规宽 500：seg_base 168、seg_w = min(168, 494) = 168；500 ≥ 168 + 150 + 22 = 340 → 单行 36 高。
+        assert_eq!(traffic_head_geom(500.0, 150.0), (168.0, false, 36.0));
+        // 恰在单行边界 340：340 < 340 不成立 → 单行；339.9 折两行 66 高。
+        assert_eq!(traffic_head_geom(340.0, 150.0), (168.0, false, 36.0));
+        assert_eq!(traffic_head_geom(339.9, 150.0), (168.0, true, 66.0));
+        // 宽 < 280 用 seg_base 126：279.9 → seg_w min(126, 273.9) = 126；280 → 168、min(168, 274) = 168。
+        let (w1, two1, h1) = traffic_head_geom(279.9, 150.0);
+        assert_eq!((w1, h1), (126.0, 66.0));
+        assert!(two1);
+        assert_eq!(traffic_head_geom(280.0, 150.0), (168.0, true, 66.0));
+        // 极窄卡：宽 100 → seg_w = min(126, max(94, 60)) = 94；宽 40 / 50 → 下限 60（宽 − 6 不足 60 被抬回）。
+        assert_eq!(traffic_head_geom(100.0, 150.0), (94.0, true, 66.0));
+        assert_eq!(traffic_head_geom(40.0, 150.0), (60.0, true, 66.0));
+        assert_eq!(traffic_head_geom(50.0, 150.0), (60.0, true, 66.0));
+        // 无模式轨（m_total = 0）：宽 150 → seg_w 126，150 ≥ 148 → 单行；宽 140 < 148 → 两行。
+        assert_eq!(traffic_head_geom(150.0, 0.0), (126.0, false, 36.0));
+        assert_eq!(traffic_head_geom(140.0, 0.0), (126.0, true, 66.0));
+        // 紧凑读数门控：严格 < 430 才紧凑，恰 430 用完整文案。
+        assert!(bucket_compact(429.9));
+        assert!(bucket_compact(200.0));
+        assert!(!bucket_compact(430.0));
+        assert!(!bucket_compact(430.1));
     }
 }

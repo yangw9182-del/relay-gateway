@@ -462,7 +462,9 @@ fn origin_host(origin: &str) -> Option<&str> {
 fn origin_is_cross_origin(origin: Option<&str>, sec_fetch_site: Option<&str>) -> bool {
     match origin {
         Some(o) => {
-            let lower = o.to_ascii_lowercase();
+            // v0.2.556：先 trim 再判 scheme（与 origin_host 内部 trim 对齐），
+            // 避免 `" https://evil.example"` 这类带首尾空白的 Origin 漏判为不跨站。
+            let lower = o.trim().to_ascii_lowercase();
             if lower.starts_with("http://") || lower.starts_with("https://") {
                 !origin_host(o).is_some_and(is_loopback_host)
             } else {
@@ -584,5 +586,22 @@ mod tests {
             bad.insert(axum::http::header::CONTENT_TYPE, v);
             assert!(!is_multipart_content_type(&bad));
         }
+    }
+
+    #[test]
+    fn v556_origin_is_cross_origin_trims_origin_whitespace() {
+        // 手算：trim 后 lower 以 http(s):// 开头，origin_host 也 trim，
+        // 非回环主机 → true；回环主机 → false。
+        assert!(origin_is_cross_origin(Some(" https://evil.example "), None));
+        assert!(origin_is_cross_origin(Some("\thttps://evil.example\n"), None));
+        assert!(origin_is_cross_origin(Some(" HTTP://Evil.Example:8080 "), None));
+        assert!(!origin_is_cross_origin(Some("  http://127.0.0.1:8787  "), None));
+        assert!(!origin_is_cross_origin(Some("  HTTPS://LOCALHOST:8443 "), None));
+        // 非 http(s) scheme 仍返回 false（trim 不改变 scheme 判定）。
+        assert!(!origin_is_cross_origin(Some("  tauri://localhost  "), None));
+        assert!(!origin_is_cross_origin(Some(" "), Some("cross-site")));
+        // 正常输入逐位不变。
+        assert!(origin_is_cross_origin(Some("https://evil.example"), None));
+        assert!(!origin_is_cross_origin(Some("http://localhost:8787"), None));
     }
 }

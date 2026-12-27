@@ -1,4 +1,15 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.556：图表第六十轮低风险打磨（复核 v0.2.555 无回归；不新增 Id::new / request_repaint 字面量，无新增常驻重绘）——
+//! - 复核 v0.2.555 未回退：peak_idx_single（约 L2830-2841，并列最大取最早 + 容差校验）、smooth_line（约 L2379-2403，采样钳制 + 端点保留）、
+//!   fmt_pct_auto（约 L654-662，负零归 +0.0）、pct_of（约 L403-411，part × 1000 溢出兜底）均在原位、行为不变；
+//! - 折线绘图区几何抽成纯函数 line_plot_geom（约 L2441-2456）：Y 轴 gutter（宽 ≥ 150px 时 34 / 否则 0）、X 轴标签带（16 / 0）、
+//!   顶部 14px 留白合并返回 (plot, gutter)，line_frame 改走该函数；退化绘图区仍交由调用方 < 4px 门槛提前返回，像素不变；
+//! - X 轴时间标签抽稀步长抽成纯函数 axis_x_every（约 L2458-2462），末标签让位判定抽成纯函数 axis_x_last_fits（约 L2464-2472：
+//!   首标签整宽 / 中间标签半宽 + 末标签整宽 + 6px 气口），line_frame 改走两函数，常规宽图标签与让位结果逐位不变；
+//! - 折线悬停浮层横向定位抽成纯函数 tip_place_x（约 L2631-2638：先在 rect 内夹紧、plot 容得下完整浮层时再收进 plot），
+//!   line_chart_impl / line_chart2_impl 共用该函数，极窄绘图区不再压进 Y 轴刻度槽或越出卡片右缘；
+//! - 新增纯逻辑单测 3 项覆盖 line_plot_geom 各宽度 / 标签档、axis_x_every 与 axis_x_last_fits 抽稀 / 让位边界、
+//!   tip_place_x 收进 plot / 退回 rect / 反向区间回退，不引入 egui 运行期依赖。
 //! v0.2.555：图表第五十九轮低风险打磨（复核 v0.2.554 无回归；不新增 Id::new / request_repaint 字面量，无新增常驻重绘）——
 //! - 复核 v0.2.554 未回退：Row::with_share / pct_of / peak_fallback_idx / pct_clamp / bar_bucket_step 均在原位；
 //! - line_chart_impl 峰值桶回退定位抽成纯函数 peak_idx_single（约 L2774-2792）：并列最大改回「取最早」（旧式 max_by 在并列时返回最后一个，
@@ -2429,15 +2440,39 @@ fn area_base_line(p: &Painter, x0: f32, x1: f32, y: f32, color: Color32, al: f32
     p.add(egui::Shape::mesh(m));
 }
 
-/// 折线绘图区 + 虚线网格 + nice 刻度 Y 轴标签 + X 轴刻度短线；返回绘图矩形与轴上限。
-fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ticks: Option<&[String]>) -> (Rect, f64) {
+/// v0.2.556：折线绘图区几何（纯逻辑，便于窄宽 / 有无 X 轴标签回归）—— 返回 (plot, gutter)。
+/// 宽 ≥ 150px 留 34px Y 轴刻度槽，否则隐藏刻度（gutter = 0）；带 X 轴标签时底部让出 16px，顶部固定 14px 留白。
+/// 与旧内联实现逐位一致（含退化矩形，交由调用方宽度 / 高度门槛提前返回）。
+fn line_plot_geom(rect: Rect, has_x_ticks: bool) -> (Rect, f32) {
     let gutter = if rect.width() >= 150.0 { 34.0 } else { 0.0 };
-    let lab_h = if x_ticks.is_some() { 16.0 } else { 0.0 };
+    let lab_h = if has_x_ticks { 16.0 } else { 0.0 };
     let top_pad = 14.0f32;
     let plot = Rect::from_min_max(
         Pos2::new(rect.min.x + gutter, rect.min.y + top_pad),
         Pos2::new(rect.max.x, rect.max.y - lab_h),
     );
+    (plot, gutter)
+}
+
+/// v0.2.556：X 轴时间标签抽稀步长（纯逻辑，便于单测）—— ceil(min_gap / step_w)，step_w 下限 1px，结果至少为 1。
+/// 与 line_frame 旧内联表达式逐位一致。
+fn axis_x_every(step_w: f32, min_gap: f32) -> usize {
+    ((min_gap / step_w.max(1.0)).ceil() as usize).max(1)
+}
+
+/// v0.2.556：末标签让位判定（纯逻辑，便于单测）—— 首标签左对齐按其整宽 prev_w 计，中间标签居中按其半宽 prev_w / 2 计，
+/// 再加末标签整宽 tw_last 与 6px 气口；实际像素间距 gap_px 不小于该阈值才显示末标签。与 line_frame 旧内联合并逐位一致。
+fn axis_x_last_fits(gap_px: f32, prev_is_first: bool, prev_w: f32, tw_last: f32) -> bool {
+    if prev_is_first {
+        gap_px >= prev_w + tw_last + 6.0
+    } else {
+        gap_px >= prev_w * 0.5 + tw_last + 6.0
+    }
+}
+
+/// 折线绘图区 + 虚线网格 + nice 刻度 Y 轴标签 + X 轴刻度短线；返回绘图矩形与轴上限。
+fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ticks: Option<&[String]>) -> (Rect, f64) {
+    let (plot, gutter) = line_plot_geom(rect, x_ticks.is_some());
     // v0.2.532：退化绘图区先于网格 / 刻度绘制让位 —— 极矮容器带 X 轴标签时（rect 高 16–37）plot.max.y < plot.min.y 会得到反向绘图矩形，
     // 旧式仍把虚线网格 / Y 刻度 / X 标签画在一条压缩错位的带里；与调用方后续 `plot.height() < 4` 提前返回同口径，axis_max 仍走 nice_axis。
     if plot.width() < 4.0 || plot.height() < 4.0 {
@@ -2478,7 +2513,8 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
             let fl = pt::ui_font(9.5);
             let step_w = plot.width() / (xs.len() - 1) as f32;
             let min_gap = pt::tw(p, "00:00", &fl) + 16.0;
-            let every = ((min_gap / step_w.max(1.0)).ceil() as usize).max(1);
+            // v0.2.556：抽稀步长走纯逻辑 axis_x_every（行为逐位不变）。
+            let every = axis_x_every(step_w, min_gap);
             // 抽稀：从首标签开始每 every 个显示一个；末标签与前一个显示位置距离过近时让位，避免重叠。
             // v0.2.522：末标签让位判定补上「中间标签半宽」气口 —— 中间标签居中、其右半约 16–18px，
             // 旧式仅按列表下标间距 ≥ every 判定（every=2 时只要间距 ≥ 2 步就显示），实际像素间距刚过 min_gap 时
@@ -2492,17 +2528,13 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
             for (i, lab) in xs.iter().enumerate() {
                 let is_last = i + 1 == xs.len();
                 let visible = if is_last {
-                    last_shown.map(|p_i| {
-                        let gap_px = (last_i - p_i) as f32 * step_w;
-                        if p_i == 0 {
-                            // 首标签左对齐：右缘距中心为整枚标签宽，再让出末标签整宽与 6px 气口。
-                            gap_px >= pt::tw(p, &xs[p_i], &fl) + tw_last + 6.0
-                        } else {
-                            // 中间标签居中：右半宽 = 标签宽 / 2，再让出末标签整宽与 6px 气口。
-                            gap_px >= pt::tw(p, &xs[p_i], &fl) * 0.5 + tw_last + 6.0
-                        }
-                    })
-                    .unwrap_or(true)
+                    // v0.2.556：末标签让位判定走纯逻辑 axis_x_last_fits（首标签整宽 / 中间标签半宽 + 末标签整宽 + 6px 气口，行为逐位不变）。
+                    last_shown
+                        .map(|p_i| {
+                            let gap_px = (last_i - p_i) as f32 * step_w;
+                            axis_x_last_fits(gap_px, p_i == 0, pt::tw(p, &xs[p_i], &fl), tw_last)
+                        })
+                        .unwrap_or(true)
                 } else {
                     i % every == 0
                 };
@@ -2600,6 +2632,18 @@ fn p95_tag_geom(plot: Rect, py: f32, text_w: f32) -> Option<(f32, f32, f32)> {
     // 否则改放线下方，并同样夹在绘图区内（底 py+16 不越 plot 底边、不压 X 轴刻度）。
     let ty = if py - 16.0 >= plot.min.y + 14.0 { py - 9.5 } else { (py + 9.5).min(plot.max.y - 8.0).max(plot.min.y + 8.0) };
     Some((rx, ty, lw))
+}
+
+/// v0.2.556：悬停浮层横向定位（纯逻辑，便于极窄绘图区回归）—— 浮层尽量以锚点 hx 居中，先夹在 rect 内（左右各 2px 气口）；
+/// 仅当 plot 容得下完整浮层（plot.width ≥ tip_w）时才改按 plot 收拢（不压进 Y 轴刻度槽），否则仍按 rect 夹紧。
+/// 与 line_chart_impl / line_chart2_impl 旧内联两行完全等价（含退化宽度 rlo 回退）。
+fn tip_place_x(rect: Rect, plot: Rect, hx: f32, tip_w: f32) -> f32 {
+    let rlo = rect.min.x + 2.0;
+    if plot.width() >= tip_w {
+        (hx - tip_w * 0.5).clamp(plot.min.x.max(rlo), (plot.max.x - tip_w).max(plot.min.x.max(rlo)))
+    } else {
+        (hx - tip_w * 0.5).clamp(rlo, (rect.max.x - tip_w - 2.0).max(rlo))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2752,12 +2796,8 @@ fn line_chart_impl(
             let txt: String = if pt::tw(p, &txt_raw, &f) <= tip_budget { txt_raw } else { String::new() };
             // v0.2.520：浮层先夹在 rect 内；仅当 plot 容得下完整浮层时才再收进 plot。
             // 旧式无条件二次 clamp(plot.min.x, …) 在浮层比 plot 宽时把左缘强行顶到 plot.min.x（Y 轴刻度槽），右缘越出卡片。
-            let rlo = rect.min.x + 2.0;
-            let bx = if plot.width() >= tw {
-                (hx - tw * 0.5).clamp(plot.min.x.max(rlo), (plot.max.x - tw).max(plot.min.x.max(rlo)))
-            } else {
-                (hx - tw * 0.5).clamp(rlo, (rect.max.x - tw - 2.0).max(rlo))
-            };
+            // v0.2.556：浮层横向定位走纯逻辑 tip_place_x（行为逐位不变）。
+            let bx = tip_place_x(rect, plot, hx, tw);
             // v0.2.508：浮层高度 20 + 上移 30；钳制在图表矩形内（极矮卡也不越出顶 / 底边）。
             let bh = 20.0f32.min((rect.height() - 2.0).max(14.0));
             let by = (raw[i].y - 30.0).max(rect.min.y + 1.0).min((rect.max.y - bh - 2.0).max(rect.min.y + 1.0));
@@ -3021,12 +3061,8 @@ fn line_chart2_impl(
             // 两行读数与第三行自 +6 起绘、预算右留 6px；常规浮层自 +16 起绘、预算由 w − 16 收紧到 w − 20（右留 4px，
             // 旧预算右缘可抵圆角边 br.max）。
             // v0.2.520：与单线折线图同口径 —— 先夹在 rect 内，仅当 plot 容得下整个浮层时才再收进 plot（窄 plot 不再压进 Y 轴刻度槽）。
-            let rlo = rect.min.x + 2.0;
-            let bx = if plot.width() >= w {
-                (hx - w * 0.5).clamp(plot.min.x.max(rlo), (plot.max.x - w).max(plot.min.x.max(rlo)))
-            } else {
-                (hx - w * 0.5).clamp(rlo, (rect.max.x - w - 2.0).max(rlo))
-            };
+            // v0.2.556：浮层横向定位走纯逻辑 tip_place_x（行为逐位不变）。
+            let bx = tip_place_x(rect, plot, hx, w);
             // v0.2.516：与 vbar / hbar 同口径 —— 极矮 rect（高 16–54px）下浮层高度夹在 rect 内并按高度逐行降级，
             // 不再固定 38/52px 越出卡片底边；常规高度结果不变。
             let full_h: f32 = if empty_bucket { 26.0 } else if cmp_txt.is_some() { 52.0 } else { 38.0 };
@@ -3612,5 +3648,83 @@ mod tests {
         // 末尾直接追加 pts[n - 1]（未钳制）：(20, 20) 原样保留。
         let last = out[16];
         assert_eq!((last.x, last.y), (pts[2].x, pts[2].y));
+    }
+
+    #[test]
+    fn line_plot_geom_tiers_gutter_and_x_label_band() {
+        let r = |w: f32, h: f32| Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(10.0 + w, 20.0 + h));
+        // 宽 ≥ 150px：gutter = 34；带 X 轴标签底部让 16px；顶部固定 14px。
+        let (plot, gutter) = line_plot_geom(r(200.0, 100.0), true);
+        assert_eq!(gutter, 34.0);
+        assert_eq!(plot.min.x, 44.0);
+        assert_eq!(plot.min.y, 34.0);
+        assert_eq!(plot.max.x, 210.0);
+        assert_eq!(plot.max.y, 104.0); // 20 + 100 - 16
+        // 宽恰 150px 仍保留 gutter；149.9px 隐藏刻度（gutter = 0，plot 占满宽度）。
+        assert_eq!(line_plot_geom(r(150.0, 80.0), false).1, 34.0);
+        let (p149, g149) = line_plot_geom(r(149.9, 80.0), false);
+        assert_eq!(g149, 0.0);
+        assert_eq!(p149.min.x, 10.0);
+        assert_eq!(p149.max.x, 10.0 + 149.9);
+        // 无 X 轴标签：底部不让位（lab_h = 0）。
+        let (plot0, _) = line_plot_geom(r(200.0, 100.0), false);
+        assert_eq!(plot0.max.y, 120.0);
+        assert_eq!(plot0.height(), 120.0 - 34.0);
+        // 极矮容器带 X 轴标签：plot.max.y < plot.min.y（退化反向矩形，交由调用方 < 4px 门槛提前返回）。
+        let (tiny, _) = line_plot_geom(r(200.0, 10.0), true);
+        assert!(tiny.max.y < tiny.min.y);
+        assert!(tiny.height() < 4.0);
+    }
+
+    #[test]
+    fn axis_x_thinning_and_last_label_give_way() {
+        // step_w = 30px、min_gap = 40px → ceil(40/30) = 2：每 2 个标签显示一个。
+        assert_eq!(axis_x_every(30.0, 40.0), 2);
+        // 一步内放得下（step_w 60 ≥ min_gap 40）→ every = 1（不抽稀）。
+        assert_eq!(axis_x_every(60.0, 40.0), 1);
+        // 恰整除（step_w 40、min_gap 40）→ 1；略超（39.9）→ 2。
+        assert_eq!(axis_x_every(40.0, 40.0), 1);
+        assert_eq!(axis_x_every(39.9, 40.0), 2);
+        // step_w 极小（0 / 负数 / 0.5）按下限 1px 计：min_gap 16 → every = 16。
+        assert_eq!(axis_x_every(0.0, 16.0), 16);
+        assert_eq!(axis_x_every(-5.0, 16.0), 16);
+        assert_eq!(axis_x_every(0.5, 16.0), 16);
+        // 末标签让位：首标签（左对齐，按整宽 34）需间距 ≥ 34 + 末标签 28 + 6 = 68。
+        assert!(axis_x_last_fits(68.0, true, 34.0, 28.0));
+        assert!(!axis_x_last_fits(67.9, true, 34.0, 28.0));
+        // 中间标签（居中，按半宽 17）需间距 ≥ 17 + 28 + 6 = 51。
+        assert!(axis_x_last_fits(51.0, false, 34.0, 28.0));
+        assert!(!axis_x_last_fits(50.9, false, 34.0, 28.0));
+        // 同一 prev_w 下中间标签比首标签少让半宽（17px）：gap 60 时首标签放不下、中间标签放得下。
+        assert!(!axis_x_last_fits(60.0, true, 34.0, 28.0));
+        assert!(axis_x_last_fits(60.0, false, 34.0, 28.0));
+        // 末标签超宽（tw_last = 80）连中间标签也放不下：gap 100 < 17 + 80 + 6 = 103。
+        assert!(!axis_x_last_fits(100.0, false, 34.0, 80.0));
+        assert!(axis_x_last_fits(103.0, false, 34.0, 80.0));
+    }
+
+    #[test]
+    fn tip_place_x_clamps_to_plot_or_rect() {
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(300.0, 100.0));
+        let plot = Rect::from_min_max(Pos2::new(34.0, 14.0), Pos2::new(300.0, 84.0));
+        // plot 宽 266 ≥ 浮层 60：可收进 plot —— 左锚点夹在 plot.min.x.max(rect.min.x + 2) = 34。
+        assert_eq!(tip_place_x(rect, plot, 40.0, 60.0), 34.0);
+        // 右锚点夹在 plot.max.x - 60 = 240（以 hx 居中后越右界）。
+        assert_eq!(tip_place_x(rect, plot, 290.0, 60.0), 240.0);
+        // 中间：居中 hx - w * 0.5 = 150 - 30 = 120，无需夹紧。
+        assert_eq!(tip_place_x(rect, plot, 150.0, 60.0), 120.0);
+        // plot 容不下浮层（plot 宽 266 < 浮层 280）：退回按 rect 夹紧 —— 左界 rect.min.x + 2 = 2。
+        assert_eq!(tip_place_x(rect, plot, 40.0, 280.0), 2.0);
+        // 右界 rect.max.x - w - 2 = 18。
+        assert_eq!(tip_place_x(rect, plot, 290.0, 280.0), 18.0);
+        // 浮层比 rect 还宽（w 320）：右夹点低于左夹点，回退到 rlo（不产生反向区间）。
+        assert_eq!(tip_place_x(rect, plot, 10.0, 320.0), 2.0);
+        // 极窄 rect（宽 24）与极窄 plot：w = 16，rect.max.x - w - 2 = 6 ≥ rlo = 2，居中点 6 + 8 = 14 → clamp → 6。
+        let tight = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(24.0, 40.0));
+        let tplot = Rect::from_min_max(Pos2::new(0.0, 14.0), Pos2::new(24.0, 24.0));
+        assert_eq!(tip_place_x(tight, tplot, 14.0, 16.0), 6.0);
+        // plot 宽恰等于浮层宽（24 ≥ 24）：收进 plot，plot.max.x - 16 = 8，左夹 plot.min.x(0).max(2) = 2。
+        assert_eq!(tip_place_x(tight, tplot, 2.0, 16.0), 2.0);
+        assert_eq!(tip_place_x(tight, tplot, 30.0, 16.0), 8.0);
     }
 }

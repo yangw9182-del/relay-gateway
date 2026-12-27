@@ -549,7 +549,9 @@ pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
     let mut conv = Vec::new();
     for m in msgs.drain(..) {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "system" || role == "developer" {
+        // v0.2.556：角色名对比忽略大小写（System/DEVELOPER 也按系统提示保留），
+        // 标准小写 role 行为逐字节不变。
+        if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
             sys.push(m);
         } else {
             conv.push(m);
@@ -1259,5 +1261,49 @@ mod tests {
         );
         assert_eq!(strip_cc_fingerprints("plain ANTHROPIC text"), "plain ANTHROPIC text");
         assert_eq!(strip_cc_fingerprints(""), "");
+    }
+
+    // 手算：SYSTEM/Developer 归入 sys 后 conv 共 7 条 [u1,a1,u2,a2,u3,a3,u4]，
+    // 预算 1 只丢 1 条 u1 → dropped=1、8 条 [SYSTEM, Developer, a1..u4]；
+    // 若大小写仍敏感则两条系统提示会被当 conv 并可能被丢，长度/首条都会不同。
+    #[test]
+    fn v556_trim_context_window_system_developer_roles_case_insensitive() {
+        let mut body = json!({"messages": [
+            {"role": "SYSTEM", "content": "s1"},
+            {"role": "Developer", "content": "d1"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"}
+        ]});
+        let dropped = trim_context_window(&mut body, 1);
+        assert_eq!(dropped, 1);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 8);
+        assert_eq!(msgs[0]["role"], "SYSTEM");
+        assert_eq!(msgs[1]["role"], "Developer");
+        assert_eq!(msgs[2]["content"], "a1");
+        assert_eq!(msgs[7]["content"], "u4");
+        // 标准小写 role 行为不变：1 条 system + 8 条对话（共 9 条）→ 丢 2 留 7。
+        let mut norm = json!({"messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"},
+            {"role": "assistant", "content": "a4"}
+        ]});
+        assert_eq!(trim_context_window(&mut norm, 1), 2);
+        let n = norm["messages"].as_array().unwrap();
+        assert_eq!(n.len(), 7);
+        assert_eq!(n[0]["role"], "system");
+        assert_eq!(n[1]["content"], "u2");
+        assert_eq!(n[6]["content"], "a4");
     }
 }

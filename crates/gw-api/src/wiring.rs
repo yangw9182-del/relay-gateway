@@ -113,7 +113,8 @@ fn save_stash(cfg_dir: &Path, stash: &ClientStashFile) -> Result<(), String> {
 fn home_dir_resolved() -> PathBuf {
     std::env::var("GW_WIRING_HOME")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -122,7 +123,8 @@ fn home_dir_resolved() -> PathBuf {
 fn appdata_dir_resolved(home: &Path) -> PathBuf {
     std::env::var("GW_WIRING_APPDATA")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::config_dir)
         .unwrap_or_else(|| home.join(".config"))
@@ -807,5 +809,31 @@ mod tests {
         assert_eq!(gateway_http_base("http:///"), "http://");
         // 通配地址剥斜杠后仍替换为回环。
         assert_eq!(gateway_http_base(" 0.0.0.0:8788/ "), "http://127.0.0.1:8788");
+    }
+
+    #[test]
+    fn v556_wiring_env_dir_paths_are_trimmed() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::set_var("GW_WIRING_HOME", "  /tmp/gw home  ");
+        assert_eq!(home_dir_resolved(), PathBuf::from("/tmp/gw home"));
+        std::env::set_var("GW_WIRING_HOME", "\t\n/tmp/other\r ");
+        assert_eq!(home_dir_resolved(), PathBuf::from("/tmp/other"));
+        let home = PathBuf::from("/fallback/home");
+        std::env::set_var("GW_WIRING_APPDATA", "  /tmp/gw appdata  ");
+        assert_eq!(appdata_dir_resolved(&home), PathBuf::from("/tmp/gw appdata"));
+        // 正常无空白路径逐字节不变。
+        std::env::set_var("GW_WIRING_HOME", "/tmp/plain");
+        assert_eq!(home_dir_resolved(), PathBuf::from("/tmp/plain"));
+        std::env::set_var("GW_WIRING_APPDATA", "/tmp/plaincfg");
+        assert_eq!(appdata_dir_resolved(&home), PathBuf::from("/tmp/plaincfg"));
+        // 空白-only 视为未设置：回退默认目录（不返回一个名为空白的相对路径）。
+        std::env::set_var("GW_WIRING_HOME", "   ");
+        let h = home_dir_resolved();
+        assert_eq!(h, dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+        std::env::set_var("GW_WIRING_APPDATA", "   ");
+        let a = appdata_dir_resolved(&home);
+        assert_eq!(a, dirs::config_dir().unwrap_or_else(|| home.join(".config")));
+        std::env::remove_var("GW_WIRING_HOME");
+        std::env::remove_var("GW_WIRING_APPDATA");
     }
 }

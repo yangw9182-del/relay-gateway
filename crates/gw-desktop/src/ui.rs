@@ -30,6 +30,7 @@
 //! - v0.2.553：登录反代页 Provider 插件卡片与订阅 / 供应商卡片的模型芯片行改为按当前行实测剩余宽度流式换行（含极窄卡单行截断兜底与 +N 溢出胶囊同行换行），芯片不再贴卡片 / 窗口右缘溢出、不出现单字竖排；Provider 账号信息芯片 / 登录方式徽章 / 下拉控件落影改用主题 `col.shadow_ink`（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.554：复核流式换行与芯片自适应（flow_rows / chip_text_fit）未发现真实缺陷，仅补「单字仍宽于整行时退为省略号芯片」的极窄卡兜底；其余输入框 / 开关轨道 / 表格芯片 / 下拉弹层 / 主题预览 / 插件卡片等写死 slate 投影统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.555：复核 flow_rows / chip_text_fit 及两处芯片循环（take(10) / take(8) + +N 溢出胶囊）边界未发现真实缺陷，不修改；剩余写死投影色（卡片 / KPI / 空态卡 / 插件卡片落影）统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.556：复核 v0.2.555 的 `shadow_ink` 落影与 extra.rs `hot()` / `calls()` 溢出计数未发现真实缺陷，不修改；顶栏 / Logo / 接口胶囊 / 主题按钮 / 搜索框 / Toast / 主按钮悬停 / 开关滑块圆点的剩余写死投影色统一改由 `col.shadow_ink` 推导（沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1846,7 +1847,7 @@ impl NativeApp {
         pt::paint_tex(&p, &self.grads.topbar, rect, 0, Stroke::NONE);
         let hl = pt::hairline(col);
         p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, hl));
-        pt::shadow(&p, rect, 0, [0, 3], 10, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.22 } else { 0.07 }));
+        pt::shadow(&p, rect, 0, [0, 3], 10, col.shadow_ink(if dark { 56 } else { 18 }));
         p.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.05 } else { 0.70 })));
         // 空余区域可拖拽 / 双击最大化
         let drag_resp = ui.interact(rect, egui::Id::new("rg_topbar_drag"), Sense::click_and_drag());
@@ -1867,7 +1868,7 @@ impl NativeApp {
         // ---- 左：Logo + 标题 + 接口地址胶囊 ----
         let logo = Rect::from_min_size(Pos2::new(rect.min.x + 19.0, cy - 12.0), Vec2::splat(24.0));
         pt::glow(&p, logo, 7, col.accent, if dark { 0.42 } else { 0.30 }, 10);
-        pt::shadow(&p, logo, 7, [0, 1], 2, pt::a(Color32::from_rgb(0, 0, 0), if dark { 0.45 } else { 0.22 }));
+        pt::shadow(&p, logo, 7, [0, 1], 2, col.shadow_ink(if dark { 115 } else { 56 }));
         pt::paint_tex(&p, &self.grads.logo, logo, 7, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.16 } else { 0.22 })));
         pt::top_hl(&p, logo, 7, dark, 0.9);
         pt::icon(&p, Rect::from_center_size(logo.center(), Vec2::splat(14.0)), Icon::Activity, Color32::WHITE, 1.7);
@@ -1891,7 +1892,7 @@ impl NativeApp {
         // v0.2.497：接口胶囊恢复光影 —— 浮层底 + 投影 + 顶部高光 + 三层绿色在线光点，悬停染强调色并起光晕。
         let phv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_anim_endpt"), pill_hov, 0.14);
         pt::glow(&p, pill, 12, col.accent, 0.22 * phv, 10);
-        pt::shadow(&p, pill, 12, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.40 } else { 0.13 }));
+        pt::shadow(&p, pill, 12, [0, 1], 3, col.shadow_ink(if dark { 102 } else { 33 }));
         let pill_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.14 } else { 0.08 } * phv);
         let pill_bd = pt::mix(col.border, col.accent, 0.55 * phv);
         pt::boxed(&p, pill, 12, pill_fill, Stroke::new(1.0, pill_bd));
@@ -2035,7 +2036,7 @@ impl NativeApp {
         // v0.2.524：按住主题按钮也计入悬停缓动目标，与同排 icon_tool! 按钮同口径。
         let thv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_theme").with("hv"), rt.hovered() || rt.is_pointer_button_down_on(), 0.14);
         pt::glow(&p, tr, 9, col.accent, 0.26 * thv, 10);
-        pt::shadow(&p, tr, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
+        pt::shadow(&p, tr, 9, [0, 1], 3, col.shadow_ink(if dark { 97 } else { 31 }));
         let tr_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.13 } else { 0.08 } * thv);
         pt::boxed(&p, tr, 9, tr_fill, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.48 * thv)));
         pt::top_hl(&p, tr, 9, dark, 0.9);
@@ -2066,12 +2067,12 @@ impl NativeApp {
         // v0.2.497：搜索框恢复光影 —— 内凹底 + 落影 + 顶部内阴影；聚焦 / 悬停时起强调色光晕与描边。
         let focus_glow = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_search").with("fg"), focused, 0.14);
         pt::glow(&p, sr, 9, col.accent, (0.20 + 0.22 * shv) * (0.35 + 0.65 * focus_glow), 12);
-        pt::shadow(&p, sr, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.13 }));
+        pt::shadow(&p, sr, 9, [0, 1], 3, col.shadow_ink(if dark { 107 } else { 33 }));
         let search_fill = pt::mix(col.elevated, col.accent, if dark { 0.10 } else { 0.05 } * shv);
         let search_stroke = if focused { pt::a(col.accent, 0.78) } else { pt::mix(col.border, col.accent, 0.42 * shv) };
         pt::boxed(&p, sr, 9, search_fill, Stroke::new(1.0, search_stroke));
         pt::top_hl(&p, sr, 9, dark, 0.85);
-        p.hline(egui::Rangef::new(sr.min.x + 9.0, sr.max.x - 9.0), sr.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
+        p.hline(egui::Rangef::new(sr.min.x + 9.0, sr.max.x - 9.0), sr.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
         if focused {
             p.rect_stroke(sr.expand(2.0), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.22 } else { 0.14 })), StrokeKind::Inside);
         }
@@ -2474,8 +2475,8 @@ impl NativeApp {
                 let w = (pt::tw(&p, &msg, &font) + 72.0).clamp(280.0, 560.0);
                 let h = 44.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                pt::shadow(&p, rect, 14, [0, 14], 32, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 120 } else { 70 }));
-                pt::shadow(&p, rect, 14, [0, 3], 10, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 80 } else { 44 }));
+                pt::shadow(&p, rect, 14, [0, 14], 32, col.shadow_ink(if dark { 120 } else { 70 }));
+                pt::shadow(&p, rect, 14, [0, 3], 10, col.shadow_ink(if dark { 80 } else { 44 }));
                 p.rect_filled(rect, CornerRadius::same(14), bg);
                 p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::mix(bd, tint, 0.18), 0.90)), StrokeKind::Inside);
                 p.hline(egui::Rangef::new(rect.min.x + 14.0, rect.max.x - 14.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 34 })));
@@ -3382,7 +3383,7 @@ fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
             offset: [0, 2],
             blur: (8.0 + 2.0 * hv).round() as u8,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(9, 9, 11, ((if col.dark { 0.30_f32 } else { 0.20_f32 }) * hv * 255.0).round() as u8),
+            color: col.shadow_ink(((if col.dark { 0.30_f32 } else { 0.20_f32 }) * hv * 255.0).round() as u8),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, pt::R_CTRL)));
     }
@@ -3925,7 +3926,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     if t > 0.04 {
         p.circle_filled(c, 9.6, pt::a(col.accent, 0.16 * t));
     }
-    p.circle_filled(c + Vec2::new(0.0, 1.0), 7.8 + 0.3 * tprs, Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 54 } else { 30 }));
+    p.circle_filled(c + Vec2::new(0.0, 1.0), 7.8 + 0.3 * tprs, col.shadow_ink(if col.dark { 54 } else { 30 }));
     p.circle_filled(c, 7.0, Color32::WHITE);
     p.circle_stroke(c, 7.0, Stroke::new(1.0, pt::a(col.accent, 0.30 * t)));
     let ty = rect.center().y - galley.size().y / 2.0;

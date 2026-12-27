@@ -717,6 +717,7 @@ fn any_tools_enabled(list: &[InstalledPlugin]) -> bool {
 }
 
 fn name_matches_package(pkg: &str, name: &str) -> bool {
+    let pkg = pkg.trim();
     let name = name.trim();
     if name.is_empty() || name == pkg {
         return true;
@@ -2715,5 +2716,22 @@ export function onResponse(body, ctx) {
         assert_eq!(plugin_short_name("@scope/plain"), "plain");
         assert_eq!(plugin_short_name("@scope/tools-"), "tools-");
         assert_eq!(plugin_short_name("  @scope/magpie-agent-  "), "magpie-agent-");
+    }
+
+    // 手算：pkg=" @scope/tools-calc " 先 trim → "@scope/tools-calc"，short="tools-calc"。
+    #[test]
+    fn v556_name_matches_package_trims_pkg_whitespace() {
+        assert!(name_matches_package(" @scope/tools-calc ", "@scope/tools-calc"));
+        assert!(name_matches_package(" @scope/tools-calc ", "tools-calc"));
+        assert!(name_matches_package(" @scope/tools-calc ", ""));
+        assert!(name_matches_package(" @scope/tools-calc ", "  @scope/tools-calc  "));
+        assert!(name_matches_package(" @scope/tools-calc ", "  tools-calc  "));
+        assert!(!name_matches_package(" @scope/tools-calc ", "other"));
+        // 未命中时不因 pkg 带空白而误判命中。
+        assert!(!name_matches_package(" @scope/tools-calc ", "calc"));
+        // 正常输入逐位不变。
+        assert!(name_matches_package("@scope/tools-calc", "@scope/tools-calc"));
+        assert!(!name_matches_package("@scope/tools-calc", "@scope/other"));
+        assert!(!name_matches_package("@scope/tools-calc", "scope/tools-calc"));
     }
 }
