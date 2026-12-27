@@ -1,4 +1,7 @@
 //! 内嵌控制台前端静态资源（构建时把 `desktop/dist` 打进二进制，双击 exe 直接可用，不需要额外目录）。
+//!
+//! v0.2.540：`is_textual_mime` 判定改为 ASCII 大小写不敏感；`assets/` 下的未知路径不再被当成
+//! 无扩展名页面路由回落 `index.html`，而是按资源缺失返回 404（`should_fallback_to_index`）。
 
 use axum::extract::Path;
 use axum::http::{header, StatusCode};
@@ -42,7 +45,7 @@ fn serve(path: &str) -> Response {
                 .into_response()
         }
         // 单页应用：未知路径（无扩展名）回落到首页，支持前端路由刷新
-        None if !path.contains('.') => match Assets::get("index.html") {
+        None if should_fallback_to_index(path) => match Assets::get("index.html") {
             Some(f) => (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
@@ -61,14 +64,77 @@ fn content_type(path: &str) -> String {
         .first_or_octet_stream()
         .essence_str()
         .to_string();
-    let textual = base.starts_with("text/")
-        || base.ends_with("javascript")
-        || base.ends_with("json")
-        || base.ends_with("svg")
-        || base.ends_with("xml");
-    if textual {
+    if is_textual_mime(&base) {
         format!("{base}; charset=utf-8")
     } else {
         base
+    }
+}
+
+/// 该 MIME essence 是否属于需要显式声明 UTF-8 的文本类资源。
+///
+/// v0.2.540：比较前统一转 ASCII 小写，避免任何来源的大小写差异漏判。
+fn is_textual_mime(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    lower.starts_with("text/")
+        || lower.ends_with("javascript")
+        || lower.ends_with("json")
+        || lower.ends_with("svg")
+        || lower.ends_with("xml")
+}
+
+/// 资源缺失时是否走单页应用的 `index.html` 回落。
+///
+/// v0.2.540：`assets/` 目录下的缺失资源必须 404，不能回落成首页 HTML。
+fn should_fallback_to_index(path: &str) -> bool {
+    !path.contains('.') && !path.starts_with("assets/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- v0.2.540：MIME 文本类判定的大小写边界、content_type 常见产物、assets/ 路径回落规则 ----
+    #[test]
+    fn v540_is_textual_mime_ascii_case_insensitive() {
+        assert!(is_textual_mime("text/html"));
+        assert!(is_textual_mime("TEXT/HTML"));
+        assert!(is_textual_mime("Text/Plain"));
+        assert!(is_textual_mime("application/javascript"));
+        assert!(is_textual_mime("application/JSON"));
+        assert!(is_textual_mime("image/svg+xml"));
+        assert!(is_textual_mime("IMAGE/SVG+XML"));
+        assert!(is_textual_mime("application/xml"));
+        assert!(is_textual_mime("application/xhtml+xml"));
+        assert!(!is_textual_mime("application/octet-stream"));
+        assert!(!is_textual_mime("font/woff2"));
+        assert!(!is_textual_mime("image/png"));
+        assert!(!is_textual_mime(""));
+        assert!(!is_textual_mime("application/jsonx"));
+    }
+
+    #[test]
+    fn v540_content_type_known_and_unknown_paths() {
+        assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
+        let js = content_type("assets/app.js");
+        assert!(js.ends_with("javascript; charset=utf-8"), "{js}");
+        assert_eq!(content_type("assets/app.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("data.json"), "application/json; charset=utf-8");
+        assert_eq!(content_type("logo.svg"), "image/svg+xml; charset=utf-8");
+        assert_eq!(content_type("pixel.png"), "image/png");
+        assert_eq!(content_type("blob.zzz-unknown"), "application/octet-stream");
+        assert_eq!(content_type(""), "application/octet-stream");
+    }
+
+    #[test]
+    fn v540_assets_paths_do_not_fall_back_to_index() {
+        assert!(should_fallback_to_index("settings"));
+        assert!(should_fallback_to_index("nested/route"));
+        assert!(!should_fallback_to_index("settings.html"));
+        assert!(!should_fallback_to_index("a.b/c"));
+        assert!(!should_fallback_to_index("assets/"));
+        assert!(!should_fallback_to_index("assets/chunk"));
+        assert!(!should_fallback_to_index("assets/app.js"));
+        assert!(!should_fallback_to_index(".."));
     }
 }

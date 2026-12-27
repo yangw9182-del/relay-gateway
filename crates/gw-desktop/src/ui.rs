@@ -15,6 +15,7 @@
 //! - v0.2.537：细节打磨 —— 账号运维四格 KPI 未加载时主数字改「—」且副标题标「账号列表加载中…」；监控「最近调用」与调用历史「历史调用 / 累计费用」未加载时副标题统一标加载中、调用历史两格主数字改「—」；插件市场工具条页签未加载时计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.538：细节打磨 —— 调度解释空模型名点击不再静默（给出校验 toast）；生态账本 HTTPS 面板 / 系统状态面板未加载时不再误报「未启动 / 未开启 / 监听空地址」，改标加载中占位且启动按钮禁用并提示；调用历史工具条未加载时不再显示假「历史记录未开启 / 已存 0 / 上限 0」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.539：细节打磨 —— 设置页「同模型调度」配置尚未返回时不再整块空白，改出加载态卡片占位；「系统与启动」未加载时「重载配置」按钮禁用、开关点击给校验 toast 不误写配置、隐私伪装统计改「—」占位，不再显示假读数或误发设置（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.540：细节打磨 —— 监控流水未加载时「命中」胶囊改「—」占位；调用历史未加载时「结果 / 供应商」胶囊改「—」占位（加载判据前移共用）；签到中心数据未加载时点击「立即签到 / 试运行」给出校验 toast 不误发 POST；可用模型未加载时筛选芯片计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6864,7 +6865,9 @@ impl NativeApp {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             search_box(ui, col, "搜索模型 ID / 名称…", &mut q, &mut q_changed);
             for (i, label) in ["全部", "免费", "已暴露", "有存活", "无存活"].iter().enumerate() {
-                if chip(ui, col, mfilter == i, &format!("{} {}", label, group_num(f_n[i] as i64))) && mfilter != i {
+                // v0.2.540：模型列表尚未返回（data 为空）时筛选芯片计数改「—」占位，不再显示假「全部 0 / 免费 0 / …」。
+                let cnt_txt = if models_loaded { group_num(f_n[i] as i64) } else { "—".to_string() };
+                if chip(ui, col, mfilter == i, &format!("{} {}", label, cnt_txt)) && mfilter != i {
                     mfilter = i;
                     mfilter_changed = true;
                 }
@@ -7205,16 +7208,21 @@ impl NativeApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ltot = jint(summary, "total");
                 let n_rows = jarr(&calls_doc, "calls").len();
-                let ltip = format!(
-                    "当前筛选命中 {} 条（显示最近 {} 条，上限 60 条）{}",
-                    group_num(ltot),
-                    n_rows,
-                    if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
-                );
+                // v0.2.540：调用流水尚未返回（calls_doc 为空）时命中胶囊显示「—」占位，不再显示假「命中 0 条」（已加载后口径不变）。
+                let ltip = if calls_doc.is_null() {
+                    "调用流水加载中，命中计数将在返回后显示".to_string()
+                } else {
+                    format!(
+                        "当前筛选命中 {} 条（显示最近 {} 条，上限 60 条）{}",
+                        group_num(ltot),
+                        n_rows,
+                        if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
+                    )
+                };
                 pill_tip(
                     ui,
                     col,
-                    &format!("命中 {} 条", group_num(ltot)),
+                    &if calls_doc.is_null() { "命中 — 条".to_string() } else { format!("命中 {} 条", group_num(ltot)) },
                     if has_any { col.accent } else { col.muted },
                     &ltip,
                 );
@@ -7535,6 +7543,8 @@ impl NativeApp {
             kpi(&mut cols[3], col, "累计费用 (USD)", &cost_val, &cost_sub, cost_tint);
         });
         let total = jint(&data, "total").max(0) as usize;
+        // v0.2.540：将调用历史加载判据前移到筛选工具条之前，供「结果 / 供应商」胶囊未加载占位与下方状态行共用。
+        let hist_loaded = !data.is_null();
         ui.add_space(6.0);
         // v0.2.481：筛选栏 —— 关键字搜索 + 供应商下拉 + 仅看失败 + 清空筛选 + 结果计数。
         let mut hq = self.hist_q.clone();
@@ -7612,16 +7622,21 @@ impl NativeApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n_rows = jarr(&data, "rows").len();
-                let tip = format!(
-                    "当前筛选命中 {} 条（本页显示 {} 条，每页 60 条）{}",
-                    group_num(total as i64),
-                    n_rows,
-                    if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
-                );
+                // v0.2.540：调用历史尚未返回（data 为空）时「结果 / 供应商」胶囊显示「—」占位，不再显示假「结果 0 条 / 供应商 0 个」。
+                let tip = if hist_loaded {
+                    format!(
+                        "当前筛选命中 {} 条（本页显示 {} 条，每页 60 条）{}",
+                        group_num(total as i64),
+                        n_rows,
+                        if has_any { " · 已应用筛选条件" } else { " · 未应用筛选" }
+                    )
+                } else {
+                    "调用历史加载中，结果计数将在返回后显示".to_string()
+                };
                 pill_tip(
                     ui,
                     col,
-                    &format!("结果 {} 条", group_num(total as i64)),
+                    &if hist_loaded { format!("结果 {} 条", group_num(total as i64)) } else { "结果 — 条".to_string() },
                     if has_any { col.accent } else { col.muted },
                     &tip,
                 );
@@ -7629,9 +7644,13 @@ impl NativeApp {
                 pill_tip(
                     ui,
                     col,
-                    &format!("供应商 {} 个", group_num(np as i64)),
+                    &if hist_loaded { format!("供应商 {} 个", group_num(np as i64)) } else { "供应商 — 个".to_string() },
                     if np > 0 { col.info() } else { col.muted },
-                    "调用历史中出现过的供应商去重列表（最多 200 个，按调用次数降序），可在上方下拉筛选",
+                    if hist_loaded {
+                        "调用历史中出现过的供应商去重列表（最多 200 个，按调用次数降序），可在上方下拉筛选"
+                    } else {
+                        "调用历史加载中，供应商列表将在返回后显示"
+                    },
                 );
             });
         });
@@ -7652,7 +7671,6 @@ impl NativeApp {
         ui.add_space(6.0);
         // v0.2.538：调用历史接口尚未返回（data 为空）时，状态行不再误报「历史记录未开启 / 已存 0 条 / 上限 0」假读数，
         // 改标加载中占位并暂不显示「开启历史记录 / 清空历史」按钮（避免基于未加载状态误操作）；已加载后口径不变。
-        let hist_loaded = !data.is_null();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let enabled = jbool(&data, "enabled");
@@ -7904,11 +7922,21 @@ impl NativeApp {
                     filter_changed = true;
                 }
             }
+            // v0.2.540：签到数据尚未返回（站点列表 data 或快照 ck 为空）时点击「立即签到 / 试运行」不再静默发 POST，改给校验 toast（已加载后行为不变）。
+            let ck_ready = !data.is_null() && !ck.is_null();
             if btn_primary(ui, col, "立即签到").on_hover_text("立即签到：对全部启用站点执行真实签到（POST /api/checkin/run）").clicked() {
-                ops.push(("/api/checkin/run".into(), Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 4})), "已触发签到任务".into()));
+                if ck_ready {
+                    ops.push(("/api/checkin/run".into(), Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 4})), "已触发签到任务".into()));
+                } else {
+                    self.toast = Some(("签到数据加载中，暂不可触发签到".into(), Instant::now()));
+                }
             }
             if btn_soft(ui, col, "试运行").on_hover_text("试运行：只演练不真正提交签到，用于检查站点与路径").clicked() {
-                ops.push(("/api/checkin/run".into(), Some(json!({"dry": true, "force": false, "only_names": [], "concurrency": 4})), "已触发试运行".into()));
+                if ck_ready {
+                    ops.push(("/api/checkin/run".into(), Some(json!({"dry": true, "force": false, "only_names": [], "concurrency": 4})), "已触发试运行".into()));
+                } else {
+                    self.toast = Some(("签到数据加载中，暂不可触发试运行".into(), Instant::now()));
+                }
             }
             if !data.is_null() {
                 let dist = data.get("dist").cloned().unwrap_or(Value::Null);

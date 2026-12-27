@@ -6,11 +6,23 @@
 //! 只能由最终二进制安装——两边引用同一份静态变量，才能量到同一笔账。
 //!
 //! 分配路径上只多两次原子加减；发布构建里没有任何调用点，链接期被裁掉。
+//!
+//! v0.2.540：把字节→MB 的换算抽成 `to_mb`（`mark` 复用同一口径），并补纯函数单测。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub static CUR: AtomicUsize = AtomicUsize::new(0);
 pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// 一 MiB 的字节数。
+const BYTES_PER_MIB: usize = 1_048_576;
+
+/// 字节数换算为 MiB（与 `mem` 诊断输出的 `{:>7.1} MB` 同口径）。
+///
+/// v0.2.540：纯函数便于单测；极大 `usize` 转 `f64` 饱和但不 panic。
+pub fn to_mb(bytes: usize) -> f64 {
+    bytes as f64 / BYTES_PER_MIB as f64
+}
 
 pub fn cur() -> usize {
     CUR.load(Ordering::Relaxed)
@@ -23,8 +35,8 @@ pub fn peak() -> usize {
 pub fn mark(label: &str) {
     println!(
         "  {label:<28} 在用 {:>7.1} MB   峰值 {:>7.1} MB",
-        cur() as f64 / 1048576.0,
-        peak() as f64 / 1048576.0
+        to_mb(cur()),
+        to_mb(peak())
     );
 }
 
@@ -57,5 +69,39 @@ unsafe impl std::alloc::GlobalAlloc for Count {
             }
         }
         q
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- v0.2.540：`to_mb` 换算口径（0 / 1 MiB / 小数 / 极大值不 panic）与格式精度 ----
+    #[test]
+    fn v540_to_mb_converts_bytes_to_mib() {
+        assert_eq!(to_mb(0), 0.0_f64);
+        assert_eq!(to_mb(BYTES_PER_MIB), 1.0_f64);
+        assert_eq!(to_mb(BYTES_PER_MIB * 3), 3.0_f64);
+        assert_eq!(to_mb(BYTES_PER_MIB / 2), 0.5_f64);
+        assert!((to_mb(1_048_576 + 524_288) - 1.5_f64).abs() < 1e-12_f64);
+        assert!((to_mb(1) - 1.0_f64 / 1_048_576.0_f64).abs() < 1e-18_f64);
+        // 与旧内联写法 `bytes as f64 / 1048576.0` 逐位一致。
+        for b in [0usize, 1, 1023, 1024, 65_536, 10_000_000, usize::MAX] {
+            assert_eq!(to_mb(b).to_bits(), (b as f64 / 1048576.0_f64).to_bits());
+        }
+        assert!(to_mb(usize::MAX).is_finite());
+        assert_eq!(format!("{:>7.1}", to_mb(BYTES_PER_MIB * 12)), "   12.0");
+        assert_eq!(format!("{:>7.1}", to_mb(0)), "    0.0");
+    }
+
+    #[test]
+    fn v540_cur_and_peak_are_readable() {
+        // v0.2.540：只读访问器，不写全局原子量、不比较两次读数（并行测试可能同时分配）。
+        let cur_now: usize = cur();
+        let peak_now: usize = peak();
+        assert!(to_mb(cur_now).is_finite());
+        assert!(to_mb(peak_now).is_finite());
+        assert!(to_mb(cur_now) >= 0.0_f64);
+        assert!(to_mb(peak_now) >= 0.0_f64);
     }
 }

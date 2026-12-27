@@ -12,6 +12,9 @@
 //!
 //! 唯一的例外是「needle 全是常见字节」这种运气不好的情况：候选点太多，
 //! 累计 miss 超过 64 次且 `misses*64 > i` 时退回普通搜索，速度不会比原来差。
+//!
+//! v0.2.540：`find` 快路径改用 `hay.get(i..)?` 显式处理 `i == hay.len()`（needle 末尾重复
+//! 稀有字节时的空尾切片边界），并补充大字节值/空尾/重叠 needle 的对照测试。
 
 /// JSON、英文与代码里最常见的字节，最靠前的最常见；不在这张表里的字节比
 /// 它们全都稀有。
@@ -77,8 +80,11 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let rare = needle[k];
     let mut misses: usize = 0;
     let mut i = k;
-    while i < hay.len() {
-        let j = hay[i..].iter().position(|&b| b == rare)?;
+    // v0.2.540：needle 末尾重复稀有字节（如 `b"aZZ"`）时，未命中后 `i` 可以正好推到
+    // `hay.len()`；这里用 `get` 显式表达「已经到尾部 → 没有更多候选」，不再依赖
+    // `while i < hay.len()` 与切片隐含的同一条不变量。
+    while let Some(tail) = hay.get(i..) {
+        let j = tail.iter().position(|&b| b == rare)?;
         // 这个稀有字节落在 needle 的第 k 位上，所以候选起点是 i+j-k。
         // i 从 k 开始，因此这里不会下溢。
         let at = i + j - k;
@@ -395,6 +401,96 @@ mod tests {
             &b"ZaaZ"[..],
         ] {
             assert_eq!(find(&repeated, n), naive(&repeated, n), "needle {:?}", n);
+        }
+    }
+
+    // ---- v0.2.540：快路径空尾边界（末尾重复稀有字节）、高字节值、长 needle、同首字节重叠竞争 ----
+    #[test]
+    fn v540_fast_path_empty_tail_and_high_byte_edges() {
+        // 稀有字节候选已经落在 hay 的最后一个字节上，且 needle 要求它后面还有字节。
+        let mut hay = vec![b'a'; 1200];
+        hay[1199] = b'Z';
+        assert_eq!(find(&hay, b"aZZ"), None);
+        assert_eq!(find(&hay, b"aZZ"), naive(&hay, b"aZZ"));
+        assert_eq!(find(&hay, b"ZZ"), None);
+        assert_eq!(find(&hay, b"ZZ"), naive(&hay, b"ZZ"));
+        assert_eq!(find(&hay, b"ZZZ"), None);
+        assert_eq!(find(&hay, b"ZZZ"), naive(&hay, b"ZZZ"));
+        // 同一位置上「最后一个 Z」匹配、而「第一个 Z」不匹配的尾部场景。
+        let mut only_last = vec![b'a'; 1100];
+        only_last[1099] = b'Z';
+        only_last[1098] = b'Z';
+        assert_eq!(find(&only_last, b"ZZa"), None);
+        assert_eq!(find(&only_last, b"ZZa"), naive(&only_last, b"ZZa"));
+        // 末尾之前 2 字节出现 `ZZ`，needle 以 `ZZ` 结尾应命中，needle 以 `ZZa` 结尾则不命中。
+        let mut pair = vec![b'a'; 1100];
+        pair[1096] = b'Z';
+        pair[1097] = b'Z';
+        assert_eq!(find(&pair, b"aZZ"), Some(1095));
+        assert_eq!(find(&pair, b"aZZ"), naive(&pair, b"aZZ"));
+        assert_eq!(find(&pair, b"aZZa"), None);
+        assert_eq!(find(&pair, b"aZZa"), naive(&pair, b"aZZa"));
+
+        // 高字节值（rank 0、彼此并列取最后）在长 hay 上仍与普通搜索一致。
+        let mut raw = vec![0xFFu8; 1500];
+        raw[700] = 0x00;
+        raw[701] = 0xFE;
+        raw[702] = 0x00;
+        raw[703] = 0xFE;
+        for n in [&[0x00u8, 0xFE, 0x00][..], &[0xFE, 0x00][..], &[0x00, 0x00][..], &[0xFE, 0xFE][..]] {
+            assert_eq!(find(&raw, n), naive(&raw, n), "needle {:?}", n);
+        }
+        assert_eq!(find(&raw, &[0x00, 0xFE, 0x00]), Some(700));
+
+        // 嵌套的 `aZa`：同一稀有字节位置既可能是长 needle 的首候选也可能是尾候选。
+        let mut nest = vec![b'a'; 1050];
+        nest[523] = b'b';
+        nest[524] = b'Z';
+        nest[525] = b'a';
+        nest[526] = b'Z';
+        nest[527] = b'b';
+        nest[1036] = b'a';
+        nest[1037] = b'Z';
+        nest[1038] = b'a';
+        nest[1039] = b'Z';
+        assert_eq!(find(&nest, b"aZaZa"), Some(1036));
+        assert_eq!(find(&nest, b"aZaZa"), naive(&nest, b"aZaZa"));
+        assert_eq!(find(&nest, b"aZaZab"), None);
+        assert_eq!(find(&nest, b"aZaZab"), naive(&nest, b"aZaZab"));
+        assert_eq!(find(&nest, b"aZaZ"), Some(1036));
+        assert_eq!(find(&nest, b"aZaZ"), naive(&nest, b"aZaZ"));
+        assert_eq!(find(&nest, b"bZaZb"), Some(523));
+        assert_eq!(find(&nest, b"bZaZb"), naive(&nest, b"bZaZb"));
+    }
+
+    #[test]
+    fn v540_find_agrees_with_naive_on_byte_range_hays() {
+        // 每个位置同一个字节的 hay，对多种首尾重复的 needle 逐一核对偏移。
+        for &fill in &[b'"', b'a', b' '] {
+            let mut hay = vec![fill; 1040];
+            for p in [0usize, 1, 1024, 1036, 1039] {
+                hay[p] = if fill == b'Z' { b'q' } else { b'Z' };
+            }
+            let needles: [&[u8]; 8] = [
+                b"ZZ",
+                b"ZZa",
+                b"aZZ",
+                b"aZZa",
+                b"ZaZ",
+                b"ZZZZ",
+                b"\"Z\"",
+                b"aZaaZZ",
+            ];
+            for n in needles {
+                assert_eq!(
+                    find(&hay, n),
+                    naive(&hay, n),
+                    "fill {:?} needle {:?}",
+                    fill as char,
+                    String::from_utf8_lossy(n)
+                );
+                assert_eq!(has(&hay, n), naive(&hay, n).is_some());
+            }
         }
     }
 }

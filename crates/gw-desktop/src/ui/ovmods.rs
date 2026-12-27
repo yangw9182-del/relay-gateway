@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.540：图表第四十四轮细节精修（复核 v0.2.539；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.539 未回退：health 环形图例键列实测宽复检、health 明细行键名实测宽复检均在原位；
+//! - traffic 柱状视图底部脚注总数（约 L1483-1486）：极窄卡下 tot_budget 下限 8px，fit_text 保底「单字 + …」约 21px 仍会越出卡片左缘 → 实测宽复检，仍超预算则省略总数；常规宽度像素不变；
+//! - traffic 明细悬停浮层首行（时间 / 共 N 次，约 L1662-1668）与成功 / 失败行（约 L1698-1706）：极窄浮层（w 下限 24px，half_l / half_r 下限 16px）fit_text 保底仍会越出胶囊右缘 / 左右相碰 → 实测宽复检，仍超预算则省略该读数；常规宽度像素不变；
+//! - traffic 折线视图底部脚注左文（约 L1798-1801）：极窄卡 lmax 下限 8px 时 fit_text 保底仍会越出卡片右缘 → 实测宽复检，仍超预算则省略左文；常规宽度像素不变。
 //! v0.2.539：图表第四十三轮细节精修（复核 v0.2.538；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.538 未回退：hero 紧凑快捷按钮标签实测宽复检（约 L660-673）、KPI 提示行实测宽复检（约 L903-911）均在原位；
 //! - health 环形图例键列（约 L2251-2260）：极窄图例下 k_budget 下限 8px 可 < 21px，fit_text 保底「单字 + …」约 21px 仍会压到右对齐值首 →
@@ -1481,7 +1486,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     // v0.2.528：极窄卡下左侧脚注（成功 / 失败）与右对齐总数可能相碰 → 总数按左侧已占宽后的剩余空间 fit_text；
                     // 常规宽度（≥ 170px 且左侧读数未逼近总数区）文本完整、位置不变。
                     let tot_budget = (body.width() - (x - body.min.x) - 8.0).max(8.0);
-                    let tot_show = fit_text(p, &tot_txt, tot_budget, &ff);
+                    let tot_raw = fit_text(p, &tot_txt, tot_budget, &ff);
+                    let tot_show: String = if pt::tw(p, &tot_raw, &ff) <= tot_budget { tot_raw } else { String::new() };
                     p.text(Pos2::new(body.max.x - 3.0, cyf), Align2::RIGHT_CENTER, &tot_show, ff, sub_c);
                 }
             }
@@ -1661,8 +1667,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let half_l = ((w - 16.0) * 0.42).max(30.0).min((w - 16.0 - 20.0).max(16.0));
                 // v0.2.513：极窄浮层（w < 96px）下失败列预算不得超过「总宽 − 左边距 − 成功列 − 2px 气口」，避免左右两份读数在中间叠字。
                 let half_r = ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0));
-                let time_s = fit_text(p, &fmt_hm(b.0), half_l, &tf);
-                let tot_s = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
+                let time_raw = fit_text(p, &fmt_hm(b.0), half_l, &tf);
+                let time_s: String = if pt::tw(p, &time_raw, &tf) <= half_l { time_raw } else { String::new() };
+                let tot_raw = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
+                let tot_s: String = if pt::tw(p, &tot_raw, &bf) <= half_r { tot_raw } else { String::new() };
                 // v0.2.517：浮层首行时间与明细表头同口径，深色用 tip_sub_c，极暗底更清晰；浅色仍为 muted。
                 p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, &time_s, tf.clone(), ch::tip_sub_c(col));
                 p.text(Pos2::new(br.max.x - 8.0, br.min.y + 11.5), Align2::RIGHT_CENTER, &tot_s, bf.clone(), col.ink);
@@ -1695,10 +1703,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.529：极矮浮层（hh < 44px，第二行基线 by+35 已贴 / 越过底边）只保留首行时间 + 总数 + 占比条，
                 // 成功 / 失败两列一并省略，不再画出半截读数行；常规高度（hh = 56px）像素不变。
                 if hh >= 44.0 {
-                    let ok_line = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
+                    let ok_raw = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
+                    let ok_line: String = if pt::tw(p, &ok_raw, &tf) <= half_l { ok_raw } else { String::new() };
                     p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
                     let fpct = if bt > 0.0 { 100.0 - ok_p } else { 0.0 };
-                    let fail_line = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
+                    let fail_raw = fit_text(p, &format!("失败 {}（{fpct:.1}%）", fmt_int(b.2.round() as i64)), half_r, &tf);
+                    let fail_line: String = if pt::tw(p, &fail_raw, &tf) <= half_r { fail_raw } else { String::new() };
                     p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
                 }
                 // 第三行：与活跃均值对比（该桶是否高于窗口均值），窄宽自动省略右侧补充。
@@ -1795,7 +1805,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.531：极窄卡（body 宽 < 48px）脚注左文预算下限 40px 会越出右缘 → 下限收到 min(40, body 宽 − 8)（≥ 8px）；
                 // 常规宽度（body 宽 ≥ 48px）与旧式 max(40) 结果一致。
                 let lmax = (body.width() - 8.0 - if show_last { rw + 10.0 } else { 0.0 }).max(40.0f32.min((body.width() - 8.0).max(8.0)));
-                let left_txt = fit_text(p, &full_left, lmax, &ff);
+                let left_raw = fit_text(p, &full_left, lmax, &ff);
+                let left_txt: String = if pt::tw(p, &left_raw, &ff) <= lmax { left_raw } else { String::new() };
                 // v0.2.517：折线视图底部脚注在深色主题改用 tip_sub_c（按亮度向 ink 靠拢），极暗底 10.6pt 小字更清晰；浅色仍为 muted。
                 let foot_c = ch::tip_sub_c(col);
                 pt::tmono_l(p, &left_txt, body.min.x + 2.0, fy, 10.6, foot_c);

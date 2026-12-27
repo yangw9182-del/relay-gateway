@@ -1,4 +1,8 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.540：图表第四十四轮细节精修（复核 v0.2.539；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.539 未回退：hbar 行尾读数实测宽复检、vbar X 轴标签实测宽复检均在原位；
+//! - hbar 悬停浮层读数 / 标签行：极窄浮层（w 下限 24px，读数预算 12px、标签预算 8px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊右缘 → 截断结果按实测宽复检，仍超预算则省略该行文字；常规宽度像素不变；
+//! - empty_state_rich 标题 / 说明：极窄 rect（宽 < 29px）标题预算下限 8px、说明预算下限 8px 时 fit_text 保底仍会越出 rect 左右缘 → 截断结果按实测宽复检，仍超预算则省略该文字；常规宽度（含 rect 宽 ≥ 150px 的整串标题）像素不变。
 //! v0.2.539：图表第四十三轮细节精修（复核 v0.2.538；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.538 未回退：empty_state 极窄胶囊标签实测宽复检（约 L2947-2954）、ovmods hero 紧凑按钮标签实测宽复检（约 L660-673）与 KPI 提示行实测宽复检（约 L903-911）均在原位；
 //! - hbar 行尾读数（约 L1088-1092 起两行）：极窄行 gap_w < 21px（预算下限 12px）下 fit_text 保底「单字 + …」约 21px 仍会越过右侧裁剪窗 / 压到轨道末端 →
@@ -1208,7 +1212,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         by = by.clamp(rect.min.y + 1.0, (rect.max.y - h - 1.0).max(rect.min.y + 1.0));
         let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, h));
         let br = glass_tip(p, br, col, r.color, 7);
-        let vtxt = super::ov::fit_text(p, &valtxt, (w - 12.0).max(12.0), &vf);
+        let vtxt_raw = super::ov::fit_text(p, &valtxt, (w - 12.0).max(12.0), &vf);
+        let vtxt: String = if pt::tw(p, &vtxt_raw, &vf) <= (w - 12.0).max(12.0) { vtxt_raw } else { String::new() };
         let vc = if r.pct {
             if let Some(pc) = r.pct_tone { pt::mix(pc, col.ink, if col.dark { 0.22 } else { 0.32 }) } else { pt::mix(r.color, col.ink, if col.dark { 0.25 } else { 0.30 }) }
         } else {
@@ -1225,7 +1230,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let dot_lab = w >= 68.0;
         if show_label {
             let lx = if dot_lab { br.min.x + 15.0 } else { br.min.x + 6.0 };
-            let ltxt = super::ov::fit_text(p, &label, (br.max.x - 4.0 - lx).max(8.0), &tf);
+            let ltxt_raw = super::ov::fit_text(p, &label, (br.max.x - 4.0 - lx).max(8.0), &tf);
+            let ltxt: String = if pt::tw(p, &ltxt_raw, &tf) <= (br.max.x - 4.0 - lx).max(8.0) { ltxt_raw } else { String::new() };
             // 小色点 + 标签（与 vbar 顶部浮层同一语言）
             if dot_lab {
                 p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
@@ -2981,11 +2987,19 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     p.rect_stroke(tile, CornerRadius::same(tile_cr), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.30 })), StrokeKind::Inside);
     pt::top_hl(p, tile, tile_cr, dark, 0.9);
     pt::icon(p, Rect::from_center_size(tile.center(), Vec2::splat((tile_sz * 20.0 / 44.0).max(8.0))), icon, col.accent, 1.6);
-    let title_txt = if rect.width() >= 150.0 { title.to_string() } else { super::ov::fit_text(p, title, (rect.width() - 8.0).max(8.0), &pt::bold_font(13.0)) };
+    let title_txt: String = if rect.width() >= 150.0 {
+        title.to_string()
+    } else {
+        let tb: f32 = (rect.width() - 8.0).max(8.0);
+        let raw = super::ov::fit_text(p, title, tb, &pt::bold_font(13.0));
+        if pt::tw(p, &raw, &pt::bold_font(13.0)) <= tb { raw } else { String::new() }
+    };
     pt::tm(p, &title_txt, cx, top + 42.0 + 12.0, 13.0, true, col.ink);
     if !sub.is_empty() {
         let sf = pt::ui_font(11.0);
-        let st = super::ov::fit_text(p, sub, (rect.width() - 16.0).max(8.0), &sf);
+        let sb: f32 = (rect.width() - 16.0).max(8.0);
+        let st_raw = super::ov::fit_text(p, sub, sb, &sf);
+        let st: String = if pt::tw(p, &st_raw, &sf) <= sb { st_raw } else { String::new() };
         // v0.2.512：深色主题说明文字与 empty_state 胶囊同口径向 ink 靠拢 0.18，极暗底小字更清楚；浅色保持 muted。
         pt::tm(p, &st, cx, top + 42.0 + 12.0 + 18.0, 11.0, false, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.0 }));
     }

@@ -10,6 +10,7 @@
 //! v0.2.537：细节打磨 —— 免费模型「采样完成」判据补上站点分组（groups）已返回的情况（其余数据源判据与站点分级一致），避免仅分组先返回时仍误标「正在采样模型列表…」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.538：细节打磨 —— 最近调用顶部统计胶囊未加载时显示「成功 — / 失败 — / 均 —」（不再显示假 0 读数）；模型热度明细占比改按全部模型请求总数计算（不再只除以截断后的前 N 项之和）；热门调度在分组已到、统计未到时副标题标「调度统计加载中」且富空态不再误称暂无数据；失败诊断超过 6 类时副标题标明显示前 6 / N 类（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.539：细节打磨 —— 最近调用失败行 HTTP 状态缺失（0 / 负数）时右侧耗时芯片不再绘制「HTTP 0」，与失败徽章和悬停提示统一为纯耗时（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.540：细节打磨 —— 模型热度平均耗时缺失或为 0 时明细行改显示「— ms」，不再显示假「0ms」（已加载有耗时口径不变，沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1414,11 +1415,13 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             let name = if raw_model.is_empty() { "（未知模型）".to_string() } else { raw_model.to_string() };
             let req = jf(m, "requests");
             let ms = jf(m, "avg_ms");
+            // v0.2.540：平均耗时缺失或为 0 时明细行改显示「— ms」，不再显示假「0ms」（有耗时口径不变）。
+            let ms_txt = if ms > 0.0 { format!("{ms:.0}ms") } else { "— ms".to_string() };
             // v0.2.501：明细模式追加「请求占比」，与 mode_chart 右上角百分比口径一致。
             let txt = if mode == "detail" && pct_base > 0.0 {
-                format!("{} 次 · {:.0}ms · {:.0}%", fmt_compact(req), ms, req.max(0.0) / pct_base * 100.0)
+                format!("{} 次 · {} · {:.0}%", fmt_compact(req), ms_txt, req.max(0.0) / pct_base * 100.0)
             } else {
-                format!("{} 次 · {:.0}ms", fmt_compact(req), ms)
+                format!("{} 次 · {}", fmt_compact(req), ms_txt)
             };
             ch::Row::new(name, req, txt, ch::hue(i))
         })
