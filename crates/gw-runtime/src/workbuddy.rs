@@ -319,6 +319,21 @@ pub fn sanitize_harness_text(s: &str) -> String {
     crate::harness_sanitize::sanitize_text_seeded(s, 0, false)
 }
 
+/// v0.2.547：剥掉 WorkBuddy 显式前缀 `wb-intl/` / `wb/`（先去首尾空白；ASCII 大小写
+/// 不敏感，与 `subscriptions::EXPLICIT_SUB_PREFIXES` 同口径）。无前缀原样（仅 trim）返回。
+/// 切片偏移落在纯 ASCII 前缀字节上，不会切开多字节字符。
+pub(crate) fn strip_wb_model_prefix(m: &str) -> &str {
+    let t = m.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("wb-intl/") {
+        &t["wb-intl/".len()..]
+    } else if lower.starts_with("wb/") {
+        &t["wb/".len()..]
+    } else {
+        t
+    }
+}
+
 /// 构造 WorkBuddy 上游请求体（带防风控全量清洗、工具别名与上下文裁剪）。
 pub fn prepare_wb_chat_body_ext(
     openai_body: &Value,
@@ -337,11 +352,7 @@ pub fn prepare_wb_chat_body_ext(
     }
     if let Some(obj) = out.as_object_mut() {
         if let Some(m) = obj.get("model").and_then(|v| v.as_str()).map(str::to_string) {
-            let clean = m
-                .trim()
-                .strip_prefix("wb-intl/")
-                .or_else(|| m.trim().strip_prefix("wb/"))
-                .unwrap_or(m.trim());
+            let clean = strip_wb_model_prefix(&m);
             obj.insert("model".into(), json!(clean));
         }
         obj.insert("stream".into(), json!(true));
@@ -848,5 +859,25 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         let out2 = prepare_wb_chat_body(&miss_model);
         assert!(out2.get("model").is_none());
         assert_eq!(out2["stream"], true);
+    }
+
+    #[test]
+    fn v547_strip_wb_model_prefix_is_ascii_case_insensitive_and_longest_first() {
+        // 手算：wb-intl/ 先于 wb/ 剥；前缀大小写不敏感；首尾空白先 trim；无前缀仅 trim。
+        assert_eq!(strip_wb_model_prefix("wb/glm-4.7"), "glm-4.7");
+        assert_eq!(strip_wb_model_prefix("  wb/glm-4.7  "), "glm-4.7");
+        assert_eq!(strip_wb_model_prefix("WB/GLM-4.7"), "GLM-4.7");
+        assert_eq!(strip_wb_model_prefix("wb-intl/claude-sonnet-4"), "claude-sonnet-4");
+        assert_eq!(strip_wb_model_prefix("  WB-INTL/Claude-Max "), "Claude-Max");
+        // wb-intl/ 不得被 wb/ 误吃：若先剥 wb/ 会得到 "-intl/x"。
+        assert_eq!(strip_wb_model_prefix("wb-intl/x"), "x");
+        assert_eq!(strip_wb_model_prefix("wb/"), "");
+        assert_eq!(strip_wb_model_prefix("wb-intl/"), "");
+        assert_eq!(strip_wb_model_prefix("wb"), "wb");
+        assert_eq!(strip_wb_model_prefix("wb-intlx/foo"), "wb-intlx/foo");
+        assert_eq!(strip_wb_model_prefix("glm-4.7"), "glm-4.7");
+        assert_eq!(strip_wb_model_prefix("  "), "");
+        // 多字节余部只切 ASCII 前缀字节。
+        assert_eq!(strip_wb_model_prefix("WB/模型"), "模型");
     }
 }

@@ -22,6 +22,7 @@
 //! - v0.2.544：细节打磨 —— 接入客户端网关行「已连接」计数改以客户端列表实算 conn_c 优先（与上方「已连接」KPI 口径一致），实算为 0 时才取后端 connected 字段（缺失按 0），后端字段为 0 但列表确有已连接项时不再误显示「已连接 0」；签到中心「已签 / 待签 / 跳过 / 失败」分布胶囊仅在站点列表已加载且 dist 子块非空时渲染（未加载不再露空；翻页时后端 dist 为 null 不再显示假 0 胶囊）；热门调度模型与免费模型明细（extra.rs）模型名为空时兜底「（未知模型）」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.545：细节打磨 —— 接入客户端网关地址芯片按 72 字符截断显示（网关提示逐字不变）、客户端备注为空时不渲染空刻度行且超长备注按 88 字符截断并保留全文悬停、协议芯片空值改「—」占位且超长按 24 字符截断并保留完整协议悬停；签到概览脚注徽章（extra.rs）改按右缘可用宽度收敛（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.546：细节打磨 —— Provider 登录 / 反代登录失败文案超长按 72 字符截断并给全文悬停（短文案视觉逐字不变）；登录反代授权地址补全文悬停；「当前预设」行超长按 96 字符截断并保留全文悬停；热度折线图顶部读数与首标签窄宽防碰撞（extra.rs，沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.547：细节打磨 —— Provider 名称超长按 24 字符截断、接入客户端名称超长按 28 字符截断（两者既有悬停全文与 `({id})` 提示逐字不变，短名逐字不变）；热度折线图顶部读数截断后按实测宽复检（extra.rs）；沿用既有 Id，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1133,7 +1134,8 @@ impl NativeApp {
                         CornerRadius::same(2),
                         if signed_in { col.accent } else { pt::a(col.muted, 0.55) },
                     );
-                    ui.label(RichText::new(&label).size(13.5).strong().color(col.ink)).on_hover_text(format!("{} ({})", label, pid));
+                    // v0.2.547：Provider 名称超长按 24 字符截断（悬停全文与 `({pid})` 提示逐字不变），极窄卡避免撑破行宽；短名逐字不变。
+                    ui.label(RichText::new(trunc(&label, 24)).size(13.5).strong().color(col.ink)).on_hover_text(format!("{} ({})", label, pid));
                     egui::Frame::new()
                         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.04 }))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.90)))
@@ -6721,7 +6723,8 @@ impl NativeApp {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
-                            ui.label(RichText::new(name).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
+                            // v0.2.547：客户端名称超长按 28 字符截断（悬停全文与 `({id})` 提示逐字不变），极窄卡避免撑宽标题行；短名逐字不变。
+                            ui.label(RichText::new(trunc(name, 28)).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
                             let cproto_raw = jstr(c, "protocol");
                             // v0.2.545：协议芯片空值兜底「—」降 muted 并给空值悬停说明，超长协议按 24 字符截断显示（完整协议仍在悬停提示中）；有短协议时文案与提示逐字不变。
                             let cproto_has = !cproto_raw.trim().is_empty();

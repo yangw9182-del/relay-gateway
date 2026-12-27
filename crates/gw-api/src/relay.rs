@@ -70,25 +70,12 @@ fn effective_schedule_scope(
     }
 }
 
-/// v0.2.546：模型是否带显式订阅 provider 前缀（与
-/// `subscriptions::resolve_provider_for_model` 的前缀表保持同序同集合）。
+/// v0.2.546：模型是否带显式订阅 provider 前缀。
+/// v0.2.547：不再在 gw-api 侧维护第二份前缀列表，直接委托 gw-runtime
+/// `subscriptions::has_explicit_sub_provider_prefix`（单表 `EXPLICIT_SUB_PREFIXES`，
+/// 与 `resolve_provider_for_model` 同源同集合，语义仍为 trim + ASCII 大小写不敏感）。
 fn has_explicit_sub_provider_prefix(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    [
-        "wb-intl/",
-        "wb/",
-        "trae/",
-        "codex/",
-        "copilot/",
-        "antigravity/",
-        "gemini/",
-        "claude/",
-        "qoder/",
-        "codearts/",
-        "doubao/",
-    ]
-    .iter()
-    .any(|pfx| lower.starts_with(pfx))
+    gw_runtime::subscriptions::has_explicit_sub_provider_prefix(model)
 }
 
 /// v0.2.546：订阅反代池的「直通」（请求一进来就绕过分组调度直接打订阅池）是否放行。
@@ -2700,7 +2687,7 @@ pub async fn relay_any(
                             primary: is_primary,
                             ok: false,
                             ms,
-                            attempt: (attempt + 1) as u8,
+                            attempt: attempt_u8(attempt),
                             ..Default::default()
                         },
                     );
@@ -2727,7 +2714,7 @@ pub async fn relay_any(
                         ttft_ms: ms,
                         client_key: client_key_label.clone(),
                         proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
-                        attempt: (attempt + 1) as u8,
+                        attempt: attempt_u8(attempt),
                         err_kind: kind.as_str().into(),
                         ..Default::default()
                     });
@@ -2782,7 +2769,7 @@ pub async fn relay_any(
                             ttft_ms: 0,
                             total_ms,
                             gen_ms,
-                            attempt: (attempt + 1) as u8,
+                            attempt: attempt_u8(attempt),
                             completion_tokens: ct,
                         },
                     );
@@ -2845,7 +2832,7 @@ pub async fn relay_any(
                         cached_tokens: cached_t,
                         client_key: client_key_label.clone(),
                         proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
-                        attempt: (attempt + 1) as u8,
+                        attempt: attempt_u8(attempt),
                         total_ms,
                         gen_ms,
                         gen_tps,
@@ -4733,5 +4720,74 @@ mod tests {
         assert_eq!(gemini_count_tokens(&json!("")), 1);
         // "abcdefgh" 序列化为带引号 10 字符 → 10/4=2。
         assert_eq!(gemini_count_tokens(&json!("abcdefgh")), 2);
+    }
+
+    #[test]
+    fn v547_explicit_prefix_gate_matches_runtime_splitter() {
+        // 手算：gw-api 闸门与 gw-runtime 的 split_explicit_sub_prefix 同口径（单表同源）。
+        // 长前缀 wb-intl/ 先于 wb/：两者都映射各自 provider，余部原样大小写保留。
+        use gw_runtime::subscriptions::split_explicit_sub_prefix;
+        assert_eq!(
+            split_explicit_sub_prefix("wb-intl/GLM-5"),
+            Some(("workbuddy_intl", "GLM-5"))
+        );
+        assert_eq!(
+            split_explicit_sub_prefix("wb/glm-4.7"),
+            Some(("workbuddy", "glm-4.7"))
+        );
+        // 大小写不敏感 + 首尾空白：前缀小写匹配，余部保留原始写法。
+        assert_eq!(
+            split_explicit_sub_prefix("  TRAE/ glm-5.3 "),
+            Some(("trae", " glm-5.3"))
+        );
+        assert_eq!(
+            split_explicit_sub_prefix("QODER/DeepSeek-Flash"),
+            Some(("qoder", "DeepSeek-Flash"))
+        );
+        assert_eq!(
+            split_explicit_sub_prefix("ANTIGRAVITY/gemini-2.5"),
+            Some(("gemini", "gemini-2.5"))
+        );
+        // 空余部仍算前缀。
+        assert_eq!(
+            split_explicit_sub_prefix("trae/"),
+            Some(("trae", ""))
+        );
+        // 前缀后接多字节字符只切 ASCII 字节边界，不切开字符。
+        assert_eq!(
+            split_explicit_sub_prefix("CLAUDE/模型"),
+            Some(("claude", "模型"))
+        );
+        // 无斜杠 / 非订阅前缀 / 空串 → None，且与 gw-api 闸门一致。
+        assert_eq!(split_explicit_sub_prefix("trae"), None);
+        assert_eq!(split_explicit_sub_prefix("wb-intlx/foo"), None);
+        assert_eq!(split_explicit_sub_prefix("   "), None);
+        for m in [
+            "wb-intl/glm-5",
+            "wb/glm-5",
+            "trae/glm-5.3",
+            "codex/gpt-5",
+            "copilot/gpt-5",
+            "antigravity/gemini-2.5",
+            "gemini/gemini-2.5",
+            "claude/sonnet-4",
+            "qoder/deepseek-flash",
+            "codearts/m",
+            "doubao/m",
+            "  TRAE/ glm-5.3 ",
+            "QODER/DeepSeek-Flash",
+            "trae/",
+            "deepseek-flash",
+            "openai/gpt-5",
+            "wb-intlx/foo",
+            "trae",
+            "",
+        ] {
+            assert_eq!(
+                has_explicit_sub_provider_prefix(m),
+                split_explicit_sub_prefix(m).is_some(),
+                "gate mismatch on {m:?}"
+            );
+        }
     }
 }

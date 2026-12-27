@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.547：图表第五十一轮细节精修（复核 v0.2.546 四处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.546：hero 号池胶囊（约 L453-457 / L533）、traffic 环形脚注成功读数 seg_ok_bud: f32（约 L1534-1541）、
+//!   明细表头「时间」time_hdr_bud: f32（约 L1601-1608）均成立且与实测宽复检同口径、无回归；
+//! - traffic rate / fail_pct 非有限兜底（约 L1048-1066）：新增 rate 局部夹紧 0–100（非有限回落 0.0）与 error_pct 非有限回落 0.0，
+//!   异常 summary 值不再把 NaN 传播到脚注 / 读数条；常规 0–100 正常值逐位不变；
+//! - traffic 明细浮层第二行（约 L1849-1852）：新增门控 (w − 16) ≥ 34（即 w ≥ 50px）—— 极窄浮层下 half_l / half_r 的 16px 下限会叠字，
+//!   改为与极矮浮层同口径整行省略；常规宽度（w 恒 ≥ 96px）像素不变。
 //! v0.2.546：图表第五十轮细节精修（复核 v0.2.545 三处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.545：traffic 明细表头 ok_hdr_bud / fail_hdr_bud（L1598-1615）锚点距裁剪左界 −2 口径正确、实测宽复检无越界；
 //!   空行态 ec / 脚注 fc 深色 tip_sub_c 提亮（L1741 / L1760）合法且浅色与旧值一致；均无回归；
@@ -1038,11 +1045,17 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let sum = ch::SeriesSummary::parse(&d.series, &ts_seq, &ok_seq, &fail_seq);
     let total = sum_ok + sum_fail;
     let has_data = !buckets.is_empty() && total > 0.0;
-    let rate = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
+    // v0.2.547：rate 增加非有限（NaN / Inf）兜底并夹紧 0–100 —— summary.success_pct 或桶值异常时不再把 NaN 沿
+    // rate → fail_pct / 脚注 foot_rate / 读数条传播成「NaN%」；常规 0–100 正常值与旧式逐位一致。
+    let rate = {
+        let r = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
+        if r.is_finite() { r.clamp(0.0, 100.0) } else { 0.0 }
+    };
     // v0.2.519：失败率统一口径 —— 优先 summary.error_pct（与后端同源）；旧后端缺失 / 为 0 但成功率 < 100% 时
     // 以 100 - 本地成功率兜底（截断 0–100）。读数条 / 条形提示 / 环形旁注 / 脚注共用同一变量，三视图口径一致。
     let fail_pct = {
-        let e = sum.error_pct.clamp(0.0, 100.0);
+        // v0.2.547：error_pct 同样做非有限兜底（NaN 经 f64::clamp 仍为 NaN），异常时回落 0.0 走下方本地互补兜底。
+        let e = if sum.error_pct.is_finite() { sum.error_pct.clamp(0.0, 100.0) } else { 0.0 };
         if e > 0.0 {
             e
         } else if (sum.total > 0.0 || total > 0.0) && rate > 0.0 && rate < 100.0 {
@@ -1833,7 +1846,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let (ok_tone, fail_tone) = if dark_d { (0.34, 0.34) } else { (0.18, 0.18) };
                 // v0.2.529：极矮浮层（hh < 44px，第二行基线 by+35 已贴 / 越过底边）只保留首行时间 + 总数 + 占比条，
                 // 成功 / 失败两列一并省略，不再画出半截读数行；常规高度（hh = 56px）像素不变。
-                if hh >= 44.0 {
+                // v0.2.547：极窄浮层（内宽 w − 16 < 34px，即 w < 50px）下 half_l / half_r 的 16px 下限使左右两列预算相叠、
+                // 可能叠字 → 与极矮浮层同口径整行省略（首行时间 + 总数 + 占比条保留）；w ≥ 50px 时 half_l + half_r + 2 ≤ w − 16，
+                // 常规宽度（w 恒 ≥ 96px）像素不变。
+                if hh >= 44.0 && (w - 16.0) >= 34.0 {
                     let ok_raw = fit_text(p, &format!("成功 {}（{:.1}%）", fmt_int(b.1.round() as i64), ok_p), half_l, &tf);
                     let ok_line: String = if pt::tw(p, &ok_raw, &tf) <= half_l { ok_raw } else { String::new() };
                     p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));

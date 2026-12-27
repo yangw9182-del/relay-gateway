@@ -1,4 +1,8 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.547：图表第五十一轮细节精修（复核 v0.2.546 四处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.546：hbar 浮层 w_lab: f32（约 L1244）、vbar 柱顶气泡 bub_bud: f32（约 L1857）、vbar 刻度 tick_bud: f32（约 L1349）均在原位且口径一致、无回归；
+//! - vbar 顶部浮层标签预截断（约 L1726-1729）：新增显式 l_pre: f32，极窄浮层（w_cap < 68px）按实际起始 +6 / 右留 4 的预算 w_cap − 10 预截，
+//!   不再按 w_cap − 19 多截 9px；w_cap ≥ 68px 沿用旧式预算，常规宽度像素不变。
 //! v0.2.546：图表第五十轮细节精修（复核 v0.2.545 三处改动无回归；不新增 Id / repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.545：hbar 悬停浮层说明行 info_budget / show_info + hh_raw·hh 实测宽复检（L1278-1302）、
 //!   ovmods 明细表头 ok_hdr_bud / fail_hdr_bud（L1598-1615）、空行态 ec / 脚注 fc 深色 tip_sub_c 提亮（L1741 / L1760）均在原位且口径一致、无回归；
@@ -1719,7 +1723,10 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         // v0.2.526：标签预算与 hbar v0.2.525 同口径 —— 按浮层实际宽上限 w_cap（rect.width − 4，下限 24）的标签区
         // w_cap − 19（色点 15 + 右留 4）预截断，常规宽度（rect ≥ 153px）仍为 130px 与原版一致，窄卡不再先按 130 排完再被 lbudget 截。
         let w_cap = (rect.width() - 4.0).max(24.0);
-        let label = super::ov::fit_text(p, &r.label, (w_cap - 19.0).clamp(12.0, 130.0), &pt::ui_font(10.5));
+        // v0.2.547：预截断预算与下方实际绘制预算同口径 —— 极窄浮层（w_cap < 68px）隐藏色点、标签自 +6 起绘（右留 4px，预算 w_cap − 10），
+        // 旧式固定按 w_cap − 19 预截会在 56–67px 的窄浮层上把标签多截 9px；w_cap ≥ 68px（rect ≥ 72px）仍沿用旧式预算，常规宽度像素不变。
+        let l_pre: f32 = if w_cap >= 68.0 { (w_cap - 19.0).clamp(12.0, 130.0) } else { (w_cap - 10.0).clamp(8.0, 130.0) };
+        let label = super::ov::fit_text(p, &r.label, l_pre, &pt::ui_font(10.5));
         let val = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         let tf = pt::ui_font(10.5);
         let vf = pt::bold_font(11.0);

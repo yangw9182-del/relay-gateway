@@ -191,6 +191,46 @@ pub fn provider_meta(id: &str) -> Option<ProviderMeta> {
     })
 }
 
+/// v0.2.547：显式订阅 provider 前缀单表（长前缀在前：`wb-intl/` 必须先于 `wb/` 命中；
+/// 两份 provider 入口 `wb-intl/` 与 `antigravity/` 分别映射到 `workbuddy_intl` 与 `gemini`）。
+/// 所有条目均为纯 ASCII 小写且以 `/` 结尾；`gw-api/src/relay.rs` 的显式前缀闸门直接复用本表。
+pub const EXPLICIT_SUB_PREFIXES: [(&str, &str); 11] = [
+    ("wb-intl/", "workbuddy_intl"),
+    ("wb/", "workbuddy"),
+    ("trae/", "trae"),
+    ("codex/", "codex"),
+    ("copilot/", "copilot"),
+    ("antigravity/", "gemini"),
+    ("gemini/", "gemini"),
+    ("claude/", "claude"),
+    ("qoder/", "qoder"),
+    ("codearts/", "codearts"),
+    ("doubao/", "doubao"),
+];
+
+/// v0.2.547：按显式前缀拆分模型名：先去首尾空白，再按 ASCII 大小写不敏感匹配前缀，
+/// 返回 `(provider id, 原始大小写的余部)`；余部可为空（如 `trae/` → `("trae", "")`）。
+/// 只做 ASCII 小写折叠，切片偏移始终落在纯 ASCII 前缀字节上，不会切开多字节字符。
+pub fn split_explicit_sub_prefix(model: &str) -> Option<(&'static str, &str)> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for (pfx, pid) in EXPLICIT_SUB_PREFIXES {
+        if lower.starts_with(pfx) {
+            return Some((pid, &trimmed[pfx.len()..]));
+        }
+    }
+    None
+}
+
+/// v0.2.547：模型是否带显式订阅 provider 前缀（与 `split_explicit_sub_prefix` 同口径：
+/// trim + ASCII 大小写不敏感 + 必须含 `/`）。
+pub fn has_explicit_sub_provider_prefix(model: &str) -> bool {
+    split_explicit_sub_prefix(model).is_some()
+}
+
 fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -776,6 +816,10 @@ impl SubStore {
     }
 
     /// 匹配请求模型是否命中某个已启用且有可用账号的订阅反代池。
+    ///
+    /// v0.2.547：显式前缀表抽为模块级 `EXPLICIT_SUB_PREFIXES` + `split_explicit_sub_prefix`，
+    /// gw-api `relay::has_explicit_sub_provider_prefix` 直接复用 `has_explicit_sub_provider_prefix`，
+    /// 避免两处前缀集合各自漂移。
     pub fn resolve_provider_for_model(&self, model: &str) -> Option<(&'static str, String)> {
         if !self.any_enabled() {
             return None;
@@ -783,35 +827,16 @@ impl SubStore {
         let guard = self.state.read();
         let data = guard.as_ref()?;
         let trimmed = model.trim();
-        let lower = trimmed.to_ascii_lowercase();
 
-        // 1. 显式前缀优先（wb/, wb-intl/, trae/, codex/, copilot/, gemini/, antigravity/, claude/）
-        for (pfx, pid) in [
-            ("wb-intl/", "workbuddy_intl"),
-            ("wb/", "workbuddy"),
-            ("trae/", "trae"),
-            ("codex/", "codex"),
-            ("copilot/", "copilot"),
-            ("antigravity/", "gemini"),
-            ("gemini/", "gemini"),
-            ("claude/", "claude"),
-            ("qoder/", "qoder"),
-            ("codearts/", "codearts"),
-            ("doubao/", "doubao"),
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(pfx).or_else(|| {
-                if lower.starts_with(pfx) {
-                    Some(&trimmed[pfx.len()..])
-                } else {
-                    None
-                }
-            }) {
-                let p = data.providers.get(pid)?;
-                if p.enabled && p.accounts.iter().any(|a| a.enabled && !a.access_token.is_empty()) {
-                    return Some((pid, rest.to_string()));
-                }
-                return None;
+        // 1. 显式前缀优先（wb-intl/, wb/, trae/, codex/, copilot/, antigravity/, gemini/,
+        //    claude/, qoder/, codearts/, doubao/）——统一走 EXPLICIT_SUB_PREFIXES 单表，
+        //    与 gw-api relay::has_explicit_sub_provider_prefix 保持同源同集合。
+        if let Some((pid, rest)) = split_explicit_sub_prefix(trimmed) {
+            let p = data.providers.get(pid)?;
+            if p.enabled && p.accounts.iter().any(|a| a.enabled && !a.access_token.is_empty()) {
+                return Some((pid, rest.to_string()));
             }
+            return None;
         }
 
         // 2. 仅在对应订阅池已启用且有活跃账号时匹配无前缀模型名
@@ -4243,6 +4268,47 @@ mod tests {
         assert!(view.needs_relogin);
         assert_eq!(view.relogin_reason.as_deref(), Some("old"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v547_explicit_sub_prefix_table_is_unique_lowercase_and_longest_first() {
+        // 手算：11 条前缀，全部小写、以 / 结尾、互不重复；wb-intl/ 排在 wb/ 之前。
+        assert_eq!(EXPLICIT_SUB_PREFIXES.len(), 11);
+        for (i, (pfx, pid)) in EXPLICIT_SUB_PREFIXES.iter().enumerate() {
+            assert!(pfx.ends_with('/'), "{pfx} 必须以 / 结尾");
+            assert_eq!(*pfx, pfx.to_ascii_lowercase(), "{pfx} 必须小写");
+            assert!(provider_meta(pid).is_some(), "{pid} 必须是已知订阅池");
+            for (pfx2, _) in EXPLICIT_SUB_PREFIXES.iter().skip(i + 1) {
+                assert_ne!(pfx, pfx2);
+            }
+        }
+        let pos_intl = EXPLICIT_SUB_PREFIXES
+            .iter()
+            .position(|(p, _)| *p == "wb-intl/")
+            .unwrap();
+        let pos_wb = EXPLICIT_SUB_PREFIXES
+            .iter()
+            .position(|(p, _)| *p == "wb/")
+            .unwrap();
+        assert!(pos_intl < pos_wb, "wb-intl/ 必须先于 wb/ 命中");
+        // 手算拆分：wb-intl/x → (workbuddy_intl, x)；WB/x → (workbuddy, x)；
+        // wb-intl/x 不会被 wb/ 误吃成 ("workbuddy", "intl/x")。
+        assert_eq!(
+            split_explicit_sub_prefix("wb-intl/x"),
+            Some(("workbuddy_intl", "x"))
+        );
+        assert_eq!(
+            split_explicit_sub_prefix("WB/x"),
+            Some(("workbuddy", "x"))
+        );
+        assert_eq!(
+            split_explicit_sub_prefix("  Doubao/M  "),
+            Some(("doubao", "M"))
+        );
+        assert_eq!(split_explicit_sub_prefix("wb-intl"), None);
+        assert_eq!(split_explicit_sub_prefix(""), None);
+        assert!(has_explicit_sub_provider_prefix("WB-INTL/glm"));
+        assert!(!has_explicit_sub_provider_prefix("workbuddy/glm"));
     }
 
     #[test]
