@@ -1,6 +1,10 @@
 //! 本地统一混合转发代理口（HTTP CONNECT + SOCKS5 -> 活代理池，P1）+ 带代理环境变量启动外部应用。
 //!
 //! 关闭状态零监听、零后台任务、零堆缓冲；仅用户开启时才绑定 `127.0.0.1:8890`（可改）。
+//!
+//! v0.2.538：HTTP CONNECT 目标改为 `split_connect_target` 解析 —— `[::1]:443` 不再被
+//! `rsplit_once(':')` 切成 `[::1]` + `443`（旧结果会给主机名套上多余的方括号，IPv6
+//! 字面量端口直接拒连）；`host:0` 视为端口非法，回落默认 443。
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -347,6 +351,39 @@ async fn handle_socks5(mut client: TcpStream, upstream: Option<&str>, allow_dire
     Ok(())
 }
 
+/// v0.2.538：解析 HTTP CONNECT 的 `host:port` 目标。
+///
+/// - `[v6]:port`：方括号内即主机（去掉方括号与 IPv6 zone `%eth0`），端口取右括号后的 `:port`；
+///   缺端口或端口非法（0 / 越界 / 非数字）时回落默认 443；
+/// - 普通 `host:port`：只有一个 `:` 时按它切分，端口必须 1..=65535，否则端口回落 443；
+/// - 没有 `:`、裸 IPv6（多个 `:` 且无方括号）或空主机：整串当主机、端口 443（不再把
+///   `2001:db8::1` 错切成主机 `2001:db8:` + 端口 1）。
+fn split_connect_target(target: &str) -> (String, u16) {
+    let raw = target.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        if let Some((inside, after)) = rest.split_once(']') {
+            let host_no_zone = inside.split('%').next().unwrap_or(inside);
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p != 0)
+                .unwrap_or(443);
+            return (host_no_zone.to_string(), port);
+        }
+        // 缺右括号：按普通主机处理，不吞字符。
+    }
+    if raw.matches(':').count() == 1 {
+        if let Some((h, p)) = raw.rsplit_once(':') {
+            if !h.is_empty() {
+                if let Some(pn) = p.parse::<u16>().ok().filter(|pn| *pn != 0) {
+                    return (h.to_string(), pn);
+                }
+            }
+        }
+    }
+    (raw.to_string(), 443)
+}
+
 async fn handle_http(mut client: TcpStream, upstream: Option<&str>, allow_direct: bool) -> Result<(), String> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 1024];
@@ -372,10 +409,7 @@ async fn handle_http(mut client: TcpStream, upstream: Option<&str>, allow_direct
     let target = parts.next().unwrap_or("");
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = target
-            .rsplit_once(':')
-            .and_then(|(h, p)| p.parse::<u16>().ok().map(|pn| (h.to_string(), pn)))
-            .unwrap_or_else(|| (target.to_string(), 443));
+        let (host, port) = split_connect_target(target);
         let mut remote = connect_target_via(&host, port, upstream, allow_direct).await?;
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -971,6 +1005,51 @@ mod tests {
             assert_eq!(&resp, req.as_bytes());
             e2.await.unwrap();
             hg.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    // ---------- v0.2.538：CONNECT 目标解析（IPv6 方括号 / zone / 端口边界） ----------
+
+    #[test]
+    fn v538_split_connect_target_ipv6_zone_and_port_edges() {
+        assert_eq!(split_connect_target("example.com:8443"), ("example.com".into(), 8443));
+        assert_eq!(split_connect_target("example.com"), ("example.com".into(), 443));
+        assert_eq!(split_connect_target("  example.com:443  "), ("example.com".into(), 443));
+        assert_eq!(split_connect_target("[::1]:443"), ("::1".into(), 443));
+        assert_eq!(split_connect_target("[::1]"), ("::1".into(), 443));
+        assert_eq!(split_connect_target("[2001:db8::1]:8443"), ("2001:db8::1".into(), 8443));
+        assert_eq!(split_connect_target("[fe80::1%eth0]:443"), ("fe80::1".into(), 443));
+        assert_eq!(split_connect_target("[::1]:0"), ("::1".into(), 443), "端口 0 回落默认 443");
+        assert_eq!(split_connect_target("[::1]:abc"), ("::1".into(), 443));
+        assert_eq!(split_connect_target("example.com:0"), ("example.com".into(), 443));
+        assert_eq!(split_connect_target("example.com:65536"), ("example.com".into(), 443));
+        assert_eq!(split_connect_target("example.com:65535"), ("example.com".into(), 65535));
+        assert_eq!(split_connect_target("example.com:1"), ("example.com".into(), 1));
+        assert_eq!(split_connect_target("example.com:-1"), ("example.com".into(), 443));
+        assert_eq!(split_connect_target("2001:db8::1"), ("2001:db8::1".into(), 443));
+        assert_eq!(split_connect_target(""), ("".into(), 443));
+        assert_eq!(split_connect_target(":443"), (":443".into(), 443));
+        assert_eq!(split_connect_target("[::1"), ("[::1".into(), 443), "缺右括号不吞字符");
+        assert_eq!(split_connect_target("[fe80::1%25eth0]:8443"), ("fe80::1".into(), 8443));
+    }
+
+    #[tokio::test]
+    async fn v538_handle_http_connect_routes_ipv6_and_uppercase_method() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for (req, want) in [
+                ("CONNECT [::1]:443 HTTP/1.1\r\n\r\n", "上游代理无法抵达 ::1:443"),
+                ("CONNECT [::1]:0 HTTP/1.1\r\n\r\n", "上游代理无法抵达 ::1:443"),
+                ("connect example.com:8443 HTTP/1.1\r\n\r\n", "上游代理无法抵达 example.com:8443"),
+                ("CONNECT example.com:0 HTTP/1.1\r\n\r\n", "上游代理无法抵达 example.com:443"),
+            ] {
+                let (mut cli, srv) = tcp_pair().await;
+                let h = tokio::spawn(handle_http(srv, None, false));
+                cli.write_all(req.as_bytes()).await.unwrap();
+                let got = h.await.unwrap().unwrap_err();
+                assert_eq!(got, want, "req {req:?}");
+            }
         })
         .await
         .unwrap();

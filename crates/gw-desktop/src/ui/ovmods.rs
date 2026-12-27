@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.538：图表第四十二轮细节精修（复核 v0.2.537；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.537 未回退：KPI 瓦片标题实测宽复检（约 L831-841）、traffic 两行旁注值实测宽复检（约 L1370-1376）均在原位；
+//! - hero 紧凑快捷按钮标签（约 L658-666）：w < 324px 时 bw4 可 16–60px（标签预算 8–26px），fit_text 保底「单字 + …」约 21px 仍会越出按钮左右缘 →
+//!   截断结果按实测宽复检，仍超预算则省略标签（badge_ok 要求 txt_w > 0，content_w 退回图标宽 14 仅居中图标）；常规宽度（截断结果放得下）像素不变；
+//! - KPI 提示行（约 L896-905）：极窄瓦片（cw < 62px，提示预算 8–20px）fit_text 保底仍会越出瓦片右缘 → 实测宽复检，仍超预算则省略提示行；常规宽度像素不变。
 //! v0.2.537：图表第四十一轮细节精修（复核 v0.2.536；Id::new 保持 21、unique Id 保持 2、repaint 请求保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.536 未回退：KPI 列宽 cw_raw 下限 16（约 L774-775）、主读数 v_budget / 副读数 tot_budget 实测宽复检（约 L859-881）均在原位；
 //! - KPI 瓦片标题（约 L822-832）：极窄瓦片（cw < 82px，标题预算下限 8px）下 fit_text 保底「单字 + …」约 21px 仍会越出右缘 / 压到图标芯片 →
@@ -650,11 +655,15 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         }
         // v0.2.529：紧凑单行按钮（宽下限 70px）下图标 + 4 字 12.5pt 标签约 70px 会贴到按钮右缘；
         // 标签在紧凑布局按「按钮宽 − 图标 14 − 间距 6 − 两侧 14」fit_text，常规宽度（≥ 700px 卡片）文案与像素不变。
+        // v0.2.538：紧凑极窄按钮（w < 324px 时 bw4 可 16–60px，标签预算 8–26px）下 fit_text 保底「单字 + …」约 21px 仍会越出按钮左右缘 →
+        // 截断结果按实测宽复检，仍超预算则省略标签（仅居中图标，content_w 取图标宽 14）；常规宽度（截断结果放得下）像素不变。
         let act_f = pt::bold_font(12.5);
-        let lshow_act = if compact { fit_text(p, label, (draw_r.width() - 34.0).max(8.0), &act_f) } else { label.to_string() };
+        let act_budget: f32 = (draw_r.width() - 34.0).max(8.0);
+        let act_raw = if compact { fit_text(p, label, act_budget, &act_f) } else { label.to_string() };
+        let lshow_act: String = if !compact || pt::tw(p, &act_raw, &act_f) <= act_budget { act_raw } else { String::new() };
         let txt_w = pt::tw(p, &lshow_act, &act_f);
-        let badge_ok = draw_r.width() >= txt_w + 24.0 + 8.0 + 24.0;
-        let content_w = if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };
+        let badge_ok = txt_w > 0.0 && draw_r.width() >= txt_w + 24.0 + 8.0 + 24.0;
+        let content_w: f32 = if txt_w <= 0.0 { 14.0 } else if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };
         let gx = draw_r.center().x - content_w / 2.0;
         let label_x = if badge_ok { gx + 32.0 } else { gx + 20.0 };
         if *primary {
@@ -885,9 +894,15 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         }
         let hf = pt::ui_font(11.0);
         // v0.2.524：提示行可用宽下限 8px（旧式 cw < 42px 时为负预算），极窄瓦片不再把 fit_text 喂进负宽。
-        let hint_show = fit_text(p, hint, (cw - 42.0).max(8.0), &hf);
+        // v0.2.538：极窄瓦片（cw < 62px，提示预算 8–20px）下 fit_text 保底「单字 + …」约 21px 仍会越出瓦片右缘 →
+        // 截断结果按实测宽复检，仍超预算则省略提示行；常规宽度（预算 ≥ 21px 且截断结果放得下）像素不变。
+        let hint_budget: f32 = (cw - 42.0).max(8.0);
+        let hint_raw = fit_text(p, hint, hint_budget, &hf);
+        let hint_show: String = if pt::tw(p, &hint_raw, &hf) <= hint_budget { hint_raw } else { String::new() };
         let hy = draw.max.y - 19.0;
-        p.text(Pos2::new(draw.min.x + 15.0, hy), Align2::LEFT_CENTER, clean_inline(&hint_show), hf, col.muted);
+        if !hint_show.is_empty() {
+            p.text(Pos2::new(draw.min.x + 15.0, hy), Align2::LEFT_CENTER, clean_inline(&hint_show), hf, col.muted);
+        }
         // 底部进度条：有比例数据的瓦片绘制语义色进度轨道
         let ratio = ratios[i] as f32;
         if ratio >= 0.0 && cw >= 120.0 {

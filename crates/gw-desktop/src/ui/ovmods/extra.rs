@@ -8,6 +8,7 @@
 //! v0.2.535：细节打磨 —— 热门调度模型 / 失败诊断在调度统计与调用流水尚未返回（stats 与 groups / calls 均为空）时副标题与富空态改标「正在读取调度统计… / 正在读取调用流水…」，不再把未加载误称「调度统计尚未启用 / 暂无调用记录」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.536：细节打磨 —— 免费模型副标题与空态复用站点分级「已采样」判据，区分「模型列表加载中」与「已加载但确实没有模型」，不再把后端返回空数组永久标成「正在采样模型列表…」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.537：细节打磨 —— 免费模型「采样完成」判据补上站点分组（groups）已返回的情况（其余数据源判据与站点分级一致），避免仅分组先返回时仍误标「正在采样模型列表…」（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.538：细节打磨 —— 最近调用顶部统计胶囊未加载时显示「成功 — / 失败 — / 均 —」（不再显示假 0 读数）；模型热度明细占比改按全部模型请求总数计算（不再只除以截断后的前 N 项之和）；热门调度在分组已到、统计未到时副标题标「调度统计加载中」且富空态不再误称暂无数据；失败诊断超过 6 类时副标题标明显示前 6 / N 类（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -770,6 +771,9 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         "按调度尝试次数排序 · 成功率 / 商汤承接 / 成功耗时 P50".to_string()
     } else if hot_loading {
         "正在读取调度统计…".to_string()
+    } else if d.stats.is_null() {
+        // v0.2.538：站点分组已先返回、调度统计尚未返回时，暂按活号排序但副标题明确标加载中，不再误称「调度统计尚未启用」。
+        "调度统计加载中，暂按站点活号排序".to_string()
     } else {
         "调度统计尚未启用，暂按站点活号排序".to_string()
     };
@@ -779,7 +783,8 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         return;
     }
     if entries.is_empty() {
-        if hot_loading {
+        if hot_loading || d.stats.is_null() {
+            // v0.2.538：分组已到但无可用活号、且调度统计尚未返回时同样走加载态口径，不再误称「暂无调度数据」。
             empty_rich(p, body, col, Icon::Activity, "正在读取调度统计…", "调度统计返回后按调度尝试次数排序展示热门模型");
         } else {
             empty_rich(p, body, col, Icon::Activity, "暂无调度数据", "发起模型调用后按调度尝试次数排序展示热门模型");
@@ -807,6 +812,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let dark = col.dark;
     let summary = d.stats.get("summary").cloned().unwrap_or(Value::Null);
     let arr: &[Value] = if !d.calls.is_empty() { &d.calls } else { jarr(&d.stats, "calls") };
+    // v0.2.538：调用流水尚未返回（calls 与 stats 均为空）时顶部统计胶囊显示「—」占位，不再显示假「成功 0 / 失败 0 / 均 0ms」读数；
+    // 同时与下方空态共用同一加载判据（原局部 calls_loaded 提升至此，口径不变）。
+    let calls_loaded = !d.stats.is_null() || !d.calls.is_empty();
     let total = arr.len();
     let ok_n = arr.iter().filter(|c| jbool(c, "ok")).count();
     let fail_n = total - ok_n;
@@ -823,11 +831,19 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let sla = d.stats.get("sla").cloned().unwrap_or(Value::Null);
     let sla_ok = jf(&sla, "ok");
     let sla_att = jf(&sla, "attempts");
-    let mut items: Vec<(String, Tone)> = vec![
-        (format!("成功 {ok_n}"), Tone::Green),
-        (format!("失败 {fail_n}"), Tone::Rose),
-        (format!("均 {:.0}ms", avg_ms), Tone::Blue),
-    ];
+    let mut items: Vec<(String, Tone)> = if calls_loaded {
+        vec![
+            (format!("成功 {ok_n}"), Tone::Green),
+            (format!("失败 {fail_n}"), Tone::Rose),
+            (format!("均 {:.0}ms", avg_ms), Tone::Blue),
+        ]
+    } else {
+        vec![
+            ("成功 —".to_string(), Tone::Green),
+            ("失败 —".to_string(), Tone::Rose),
+            ("均 —".to_string(), Tone::Blue),
+        ]
+    };
     let share = jf(&sla, "primary_share_pct");
     if sla_ok > 0.0 {
         items.push((format!("商汤 {:.0}%", share), Tone::Violet));
@@ -972,7 +988,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     if rows.is_empty() {
         // v0.2.534：调用流水尚未返回（calls 与 stats 均为空）时先走加载态富空态，不再把未加载误称「暂无调用记录」或因「只看失败」误称「暂无失败调用」；
         // 已加载完成后的零记录 / 筛选无命中口径保持不变（仅复用既有字段，不新增 Id）。
-        let calls_loaded = !d.stats.is_null() || !d.calls.is_empty();
+        // v0.2.538：calls_loaded 提升到函数顶部，与顶部统计胶囊占位共用同一判据。
         if !calls_loaded {
             empty_rich(p, body, col, Icon::History, "正在读取调用流水…", "调用流水返回后按时间倒序展示最近调用");
             return;
@@ -1380,8 +1396,12 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         return;
     }
     let lim = if mode == "detail" { 8 } else { 6 };
+    // v0.2.538：明细模式请求占比改按「全部模型请求总数」为分母（旧版只除以截断后的前 N 项之和，占比之和被放大到 100%），
+    // 与失败诊断 / 成本估算明细口径一致；保留 total 作为兜底（总数为 0 时回退局部和，避免除零）。
+    let total_all: f64 = rows_v.iter().map(|m| jf(m, "requests")).sum();
     let taken: Vec<&Value> = rows_v.into_iter().take(lim).collect();
     let total: f64 = taken.iter().map(|m| jf(m, "requests")).sum();
+    let pct_base: f64 = if total_all > 0.0 { total_all } else { total };
     let rows: Vec<ch::Row> = taken
         .iter()
         .enumerate()
@@ -1392,8 +1412,8 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             let req = jf(m, "requests");
             let ms = jf(m, "avg_ms");
             // v0.2.501：明细模式追加「请求占比」，与 mode_chart 右上角百分比口径一致。
-            let txt = if mode == "detail" && total > 0.0 {
-                format!("{} 次 · {:.0}ms · {:.0}%", fmt_compact(req), ms, req.max(0.0) / total * 100.0)
+            let txt = if mode == "detail" && pct_base > 0.0 {
+                format!("{} 次 · {:.0}ms · {:.0}%", fmt_compact(req), ms, req.max(0.0) / pct_base * 100.0)
             } else {
                 format!("{} 次 · {:.0}ms", fmt_compact(req), ms)
             };
@@ -1456,7 +1476,10 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
     // 副标题与富空态改标「正在读取调用流水…」，不再把未加载误称「暂无调用记录」（与 calls 卡同口径，数据返回后口径不变）。
     let fail_loading = arr.is_empty() && d.stats.is_null();
     // v0.2.531：无调用记录时副标题同步标明「暂无调用记录」，不再称「最近调用中暂无失败」。
-    let sub = if total_fail > 0.0 {
+    // v0.2.538：失败原因超过 6 类（下方只画前 6 项）时副标题标明显示范围，避免读者误以为失败原因只有 6 种。
+    let sub = if total_fail > 0.0 && map.len() > 6 {
+        format!("最近 {} 次失败 · 按原因归类 · 显示前 6 / {} 类", fmt_int(total_fail as i64), fmt_int(map.len() as i64))
+    } else if total_fail > 0.0 {
         format!("最近 {} 次失败 · 按原因归类", fmt_int(total_fail as i64))
     } else if fail_loading {
         "正在读取调用流水…".to_string()

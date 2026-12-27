@@ -1,4 +1,8 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.538：图表第四十二轮细节精修（复核 v0.2.537；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.537 未回退：line_chart_impl 悬停浮层读数实测宽复检（约 L2485-2514）、line_frame X 轴标签实测宽复检（约 L2259-2276）、donut 中心读数实测宽复检（约 L2031-2084）均在原位；
+//! - empty_state 极窄胶囊标签（约 L2941-2947）：cw 32–36px 时裁剪窗宽 16–20px，fit_text 保底「单字 + …」约 21px 仍宽于裁剪窗、被右缘切半截 →
+//!   截断结果按实测宽复检，仍超预算则省略标签（胶囊 / 信标保留）；常规宽度（截断结果放得下）像素不变。
 //! v0.2.537：图表第四十一轮细节精修（复核 v0.2.536；Id::new 仍 0 处、unique Id 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.536 未回退：stat_strip 截断值 / 退化标签实测宽复检（约 L691-740）、line_chart2_impl 两序列读数与第三行实测宽复检（约 L2764-2791）均在原位；
 //! - line_chart_impl 悬停浮层读数（约 L2478-2504）：tw_avail 下限 16px 且 tw ≤ rect.width − 4，极窄浮层宽 ≤ 20px 时读数预算 tw − 8 ≤ 12px、fit_text 保底「单字 + …」约 21px 仍越出浮层 → 实测宽超预算时省略读数（浮层胶囊仍保留）；
@@ -2934,8 +2938,14 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
         Pos2::new((c.max.x - if show_beacon { 8.0 } else { side_pad }).max(clip_left + 1.0), c.max.y),
     );
     let lp = p.with_clip_rect(clip);
-    let ltxt = super::ov::fit_text(p, label, clip.width().max(8.0), &f);
-    lp.text(Pos2::new(clip.center().x, c.center().y), Align2::CENTER_CENTER, &ltxt, f, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.12 }));
+    // v0.2.538：极窄胶囊（cw 32–36px，裁剪窗宽 16–20px）下 fit_text 保底「单字 + …」约 21px 仍宽于裁剪窗、被右缘切半截 →
+    // 截断结果按实测宽复检，仍超预算则省略标签（胶囊 / 信标保留）；常规宽度（截断结果放得下）像素不变。
+    let lab_cap = clip.width().max(8.0);
+    let lraw = super::ov::fit_text(p, label, lab_cap, &f);
+    let ltxt: String = if pt::tw(p, &lraw, &f) <= lab_cap { lraw } else { String::new() };
+    if !ltxt.is_empty() {
+        lp.text(Pos2::new(clip.center().x, c.center().y), Align2::CENTER_CENTER, &ltxt, f, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.12 }));
+    }
 }
 
 /// 富空态：淡网格 + 虚线椭圆光圈 + 圆角图标底板 + 标题 + 说明。

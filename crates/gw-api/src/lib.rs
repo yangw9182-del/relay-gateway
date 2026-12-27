@@ -1,4 +1,8 @@
 //! 协议层：对外暴露 axum 路由（OpenAI 兼容转发 + 管理 API + 内嵌控制台）。
+//!
+//! v0.2.538：`Content-Type` 的 `multipart/` 判定改为大小写不敏感（`Multipart/Form-Data` 不再被误当 JSON）；
+//! `Origin` 的 `http://` / `https://` 协议前缀同样大小写不敏感（`HTTPS://evil.example` 不再绕过跨站校验），
+//! 并把该判定抽成纯函数便于单测。
 
 pub mod callhist;
 pub mod admin;
@@ -273,15 +277,23 @@ async fn global_images_edits(State(ctx): State<Ctx>, headers: HeaderMap, body: B
             format!("请求体 {} 字节，超过上限 {MAX_PAYLOAD}", body.len()),
         );
     }
-    let is_multipart = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("multipart/"));
-    if is_multipart {
+    if is_multipart_content_type(&headers) {
         relay::relay_multipart_passthrough(&ctx, None, &headers, body, "images/edits").await
     } else {
         relay::chat_completions(&ctx, None, &headers, body).await
     }
+}
+
+/// v0.2.538：`Content-Type` 媒体类型按 RFC 9110 大小写不敏感；`Multipart/Form-Data`
+/// 或带前导空白的值同样识别为 multipart。只按字节前缀比较，非 ASCII 不会越界/切坏。
+fn is_multipart_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let ct = ct.trim_start();
+            ct.len() >= 10 && ct.as_bytes()[..10].eq_ignore_ascii_case(b"multipart/")
+        })
 }
 
 /// `/v1/*` 未命中：给出明确 404，别让站点首页 HTML 混进 JSON 客户端。
@@ -394,10 +406,7 @@ async fn entry_fallback(State(ctx): State<Ctx>, req: Request) -> Response {
         return relay::passthrough_for_group(&ctx, Some(&gid), &headers, body, "rerank").await;
     }
     if rest == "images/edits" || rest.ends_with("/images/edits") {
-        let is_multipart = headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("multipart/"));
+        let is_multipart = is_multipart_content_type(&headers);
         if is_multipart {
             return relay::relay_multipart_passthrough(&ctx, Some(&gid), &headers, body, "images/edits")
                 .await;
@@ -445,6 +454,25 @@ fn origin_host(origin: &str) -> Option<&str> {
     Some(host_without_port(host_port))
 }
 
+/// v0.2.538：判断请求是否属于「跨站浏览器请求」（`security_guard` 的纯函数内核）。
+///
+/// - 带 `Origin`：仅 `http://` / `https://`（协议前缀大小写不敏感）且主机非回环时算跨站；
+///   其它 scheme（`tauri://localhost`、`file://`、`null` 等）维持旧口径不算跨站；
+/// - 无 `Origin`：回退看 `Sec-Fetch-Site: cross-site`（大小写不敏感）。
+fn origin_is_cross_origin(origin: Option<&str>, sec_fetch_site: Option<&str>) -> bool {
+    match origin {
+        Some(o) => {
+            let lower = o.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                !origin_host(o).is_some_and(is_loopback_host)
+            } else {
+                false
+            }
+        }
+        None => sec_fetch_site.is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site")),
+    }
+}
+
 /// DNS 重绑定与跨站浏览器请求防护（对齐 Magpie `internal/gateway/cors.go` 安全基线）：
 /// - 本地监听（`127.0.0.1` / `localhost` / `[::1]`）拒绝非回环 `Host` 头，阻断 DNS Rebinding。
 /// - 非回环网页 `Origin`（或无 `Origin` 但 `Sec-Fetch-Site: cross-site`）在未携带有效非空密钥时返回 403。
@@ -476,16 +504,8 @@ async fn security_guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Res
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
 
-    let cross_origin_browser = match origin {
-        Some(o) if o.starts_with("http://") || o.starts_with("https://") => {
-            !origin_host(o).is_some_and(is_loopback_host)
-        }
-        None => headers
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site")),
-        _ => false,
-    };
+    let sec_fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    let cross_origin_browser = origin_is_cross_origin(origin, sec_fetch_site);
 
     if cross_origin_browser {
         let key = bearer(headers);
@@ -499,4 +519,70 @@ async fn security_guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Res
     }
 
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- v0.2.538：Origin / Sec-Fetch-Site / multipart Content-Type 大小写无关判定 ----------
+
+    #[test]
+    fn v538_origin_loopback_multipart_and_host_edges() {
+        // 回环与端口剥离。
+        assert_eq!(host_without_port("127.0.0.1:8787"), "127.0.0.1");
+        assert_eq!(host_without_port("[::1]:8787"), "::1");
+        assert_eq!(host_without_port("  LocalHost:80  "), "LocalHost");
+        assert_eq!(host_without_port("a:b:80"), "a:b:80");
+        assert!(is_loopback_host("127.0.0.1:8787"));
+        assert!(is_loopback_host("[::1]:8787"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("tauri.localhost"));
+        assert!(!is_loopback_host("evil.example:80"));
+        assert!(!is_loopback_host("127.0.0.1.evil.example"));
+
+        // Origin：协议前缀大小写不敏感，HTTP(S) 跨站必须被识别出来（旧实现会漏掉大写协议）。
+        assert!(origin_is_cross_origin(Some("https://evil.example"), None));
+        assert!(origin_is_cross_origin(Some("HTTPS://evil.example"), None));
+        assert!(origin_is_cross_origin(Some("Http://Evil.Example:8080"), None));
+        assert!(origin_is_cross_origin(Some("HTTP://127.0.0.1.evil.example"), None));
+        assert!(!origin_is_cross_origin(Some("http://127.0.0.1:8787"), None));
+        assert!(!origin_is_cross_origin(Some("HTTPS://LOCALHOST:8443"), None));
+        assert!(!origin_is_cross_origin(Some("http://[::1]:8787"), None));
+        // 非 HTTP(S) scheme 维持旧口径不算跨站。
+        assert!(!origin_is_cross_origin(Some("tauri://localhost"), None));
+        assert!(!origin_is_cross_origin(Some("file://"), None));
+        assert!(!origin_is_cross_origin(Some("null"), None));
+        assert!(!origin_is_cross_origin(Some(""), None));
+        assert!(!origin_is_cross_origin(Some("not a url"), Some("cross-site")));
+        // 无 Origin 时只看 Sec-Fetch-Site。
+        assert!(origin_is_cross_origin(None, Some("cross-site")));
+        assert!(origin_is_cross_origin(None, Some(" Cross-Site ")));
+        assert!(!origin_is_cross_origin(None, Some("same-origin")));
+        assert!(!origin_is_cross_origin(None, None));
+
+        // multipart Content-Type：大小写、前导空白、非 ASCII、短串都不 panic。
+        let mk = |ct: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_str(ct).unwrap(),
+            );
+            h
+        };
+        assert!(is_multipart_content_type(&mk("multipart/form-data; boundary=x")));
+        assert!(is_multipart_content_type(&mk("Multipart/Form-Data; boundary=x")));
+        assert!(is_multipart_content_type(&mk("  MULTIPART/mixed")));
+        assert!(!is_multipart_content_type(&mk("multipart")));
+        assert!(!is_multipart_content_type(&mk("multipartx/form-data")));
+        assert!(!is_multipart_content_type(&mk("application/json")));
+        assert!(!is_multipart_content_type(&mk("")));
+        assert!(!is_multipart_content_type(&HeaderMap::new()));
+        // 非可见 ASCII 头值：from_bytes 若接受，则 to_str() 为 None，判定必须安全回退 false。
+        if let Ok(v) = axum::http::HeaderValue::from_bytes(b"multipart/\xff") {
+            let mut bad = HeaderMap::new();
+            bad.insert(axum::http::header::CONTENT_TYPE, v);
+            assert!(!is_multipart_content_type(&bad));
+        }
+    }
 }

@@ -5,6 +5,11 @@
 //! - **验证**：真连一次目标站（不是连 example.com），只有能出字的才算活
 //! - **打标**：按出口 IP 归属判断 cn / foreign（免费源里国内代理是少数，得单独捞）
 //! - **淘汰**：连续失败 5 次长拉黑 6 小时，避免每次选到死代理白等 10 秒
+//!
+//! v0.2.538：`blocked` 排序补 `(bad_until 降序, url 升序)` 确定性 tie-break；
+//! `snapshot` / `pick_for` 同样补 url tie-break；`mark_ok` 的 `ok` 计数饱和 +1；
+//! `mark_bad` / `blacklist` 的时间戳与小时乘法饱和，`now` 接近 `u64::MAX` 时不再溢出；
+//! `parse_hostport` 前缀剥离大小写不敏感，`import_python_db` 的延迟/时间戳转换夹取并拒绝 NaN。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -315,7 +320,12 @@ impl ProxyPool {
         let now = now_secs();
         let g = self.entries.read();
         let mut v: Vec<ProxyEntry> = g.values().filter(|e| e.usable(now)).cloned().collect();
-        v.sort_by_key(|e| (e.latency_ms == 0, e.latency_ms));
+        // v0.2.538：延迟相同的条目按 url 升序（HashMap 迭代序随机，否则截断结果不确定）。
+        v.sort_by(|a, b| {
+            (a.latency_ms == 0, a.latency_ms)
+                .cmp(&(b.latency_ms == 0, b.latency_ms))
+                .then_with(|| a.url.cmp(&b.url))
+        });
         v.truncate(limit);
         v
     }
@@ -535,13 +545,22 @@ impl ProxyPool {
         if pool.is_empty() {
             return None;
         }
-        pool.sort_by_key(|e| {
+        // v0.2.538：主键全相同时按 url 升序 tie-break（HashMap 迭代序随机，
+        // 否则同延迟同时间的代理谁被选到每次进程都不同）。
+        pool.sort_by(|a, b| {
             (
-                e.bad_until > now,
-                u64::MAX - e.last_ok_ts,
-                e.latency_ms,
-                e.fail_streak,
+                a.bad_until > now,
+                u64::MAX - a.last_ok_ts,
+                a.latency_ms,
+                a.fail_streak,
             )
+                .cmp(&(
+                    b.bad_until > now,
+                    u64::MAX - b.last_ok_ts,
+                    b.latency_ms,
+                    b.fail_streak,
+                ))
+                .then_with(|| a.url.cmp(&b.url))
         });
         // 优先给"出口没被别的账号占用"的那个；全被占了就退而求其次，
         // 宁可共用一个出口也不要让请求裸奔直连（直连等于暴露本机 IP）。
@@ -559,7 +578,8 @@ impl ProxyPool {
         let mut g = self.entries.write();
         if let Some(e) = g.get_mut(url) {
             e.latency_ms = latency_ms;
-            e.ok += 1;
+            // v0.2.538：长期运行 ok 计数饱和，不在 debug 下溢出 panic、也不回绕成 0。
+            e.ok = e.ok.saturating_add(1);
             e.fail_streak = 0;
             e.bad_until = 0;
             e.last_ok_ts = now;
@@ -575,8 +595,9 @@ impl ProxyPool {
         let now = now_secs();
         let mut g = self.entries.write();
         if let Some(e) = g.get_mut(url) {
-            e.fail_streak += 1;
-            e.bad_until = now + if e.fail_streak >= 5 { 6 * 3600 } else { 180 };
+            // v0.2.538：饱和递增 + 饱和加法，避免超大 fail_streak / 近 u64::MAX 的 now 溢出。
+            e.fail_streak = e.fail_streak.saturating_add(1);
+            e.bad_until = now.saturating_add(if e.fail_streak >= 5 { 6 * 3600 } else { 180 });
             drop(g);
             self.touch(url);
         }
@@ -591,7 +612,12 @@ impl ProxyPool {
             .filter(|e| e.bad_until > now)
             .cloned()
             .collect();
-        v.sort_by_key(|e| std::cmp::Reverse(e.bad_until));
+        // v0.2.538：拉黑截止相同的条目按 url 升序 tie-break，截断前的顺序完全确定。
+        v.sort_by(|a, b| {
+            b.bad_until
+                .cmp(&a.bad_until)
+                .then_with(|| a.url.cmp(&b.url))
+        });
         v.truncate(limit);
         v
     }
@@ -611,7 +637,8 @@ impl ProxyPool {
                         e.bad_until = 0;
                         e.fail_streak = 0;
                     } else {
-                        e.bad_until = now + hours * 3600;
+                        // v0.2.538：hours * 3600 与 now + … 双重饱和，极大 hours 不溢出回绕成过去时刻。
+                        e.bad_until = now.saturating_add(hours.saturating_mul(3600));
                         e.fail_streak = e.fail_streak.max(5);
                     }
                     true
@@ -788,15 +815,15 @@ impl ProxyPool {
                         port,
                         region: region.into(),
                         country: country.to_ascii_uppercase(),
-                        // Python 记的是秒（0.08 = 80ms）
-                        latency_ms: (latency_s * 1000.0).round() as u32,
+                        // Python 记的是秒（0.08 = 80ms）；v0.2.538：NaN / 负数 / 超界分别夹到 0 / u32::MAX。
+                        latency_ms: latency_secs_to_ms(latency_s),
                         ok: 1,
                         fail_streak: 0,
                         bad_until: 0,
                         // 保留原始"最后一次真出字"的时刻，而不是 now：导入的 IP 大多
                         // 已经过期，留真实时间戳才会立刻进入复验队列，而不是被当成
                         // 刚验过的新货直接拿去用（否则连续 10 秒撞死代理）。
-                        last_ok_ts: confirmed_at.max(0.0) as u64,
+                        last_ok_ts: epoch_secs_from_f64(confirmed_at),
                         source: "import:proxy.db".into(),
                     },
                 );
@@ -918,7 +945,9 @@ fn host_of(url: &str) -> &str {
 }
 
 fn parse_hostport(s: &str) -> Option<(String, u16)> {
-    let s = s.trim().trim_start_matches("http://").trim_start_matches("https://");
+    // v0.2.538：列表源里 `HTTP://1.2.3.4:80` 这类大写协议同样剥掉；`socks5://` 等其余 scheme 维持旧行为。
+    let s = s.trim();
+    let s = strip_http_scheme_ci(s);
     let (host, port) = s.rsplit_once(':')?;
     let port: u16 = port.trim().parse().ok()?;
     if port == 0 {
@@ -933,6 +962,45 @@ fn parse_hostport(s: &str) -> Option<(String, u16)> {
         return None;
     }
     Some((host, port))
+}
+
+/// v0.2.538：大小写不敏感地剥掉一个 `http://` 或 `https://` 前缀（只剥一个，与旧
+/// `trim_start_matches("http://").trim_start_matches("https://")` 的边界保持一致）。
+fn strip_http_scheme_ci(s: &str) -> &str {
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        &s[7..]
+    } else if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &s[8..]
+    } else {
+        s
+    }
+}
+
+/// v0.2.538：把 Python 池里的延迟（秒，f64）换成毫秒 u32。
+/// 非有限值（NaN / Inf）或负数一律记 0（= 未测）；超大值封顶 `u32::MAX`，`as u32` 不回绕。
+fn latency_secs_to_ms(latency_s: f64) -> u32 {
+    if !latency_s.is_finite() || latency_s <= 0.0 {
+        return 0;
+    }
+    let ms = (latency_s * 1000.0).round();
+    if ms >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        ms as u32
+    }
+}
+
+/// v0.2.538：把 Python 池里的 unix 秒（f64）换成 u64 时间戳。
+/// NaN / 负数记 0；超过 `u64::MAX` 封顶；`as u64` 饱和。
+fn epoch_secs_from_f64(ts: f64) -> u64 {
+    if !ts.is_finite() || ts <= 0.0 {
+        return 0;
+    }
+    if ts >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        ts as u64
+    }
 }
 
 fn now_secs() -> u64 {
@@ -2073,6 +2141,195 @@ mod tests {
             let pre = g.get("http://7.7.7.7:9999").unwrap();
             assert_eq!(pre.source, "t");
             assert_eq!(pre.last_ok_ts, 42);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.538：排序 tie-break 确定性 / 计数与时间饱和 / 大小写前缀 / 延迟与时间戳夹取 ----------
+
+    #[test]
+    fn v538_proxy_scheme_latency_epoch_and_saturation_conversions() {
+        // parse_hostport：HTTP(S) 协议前缀大小写不敏感；其它 scheme 维持旧口径。
+        assert_eq!(
+            parse_hostport("HTTP://1.2.3.4:8080"),
+            Some(("1.2.3.4".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_hostport("Https://1.2.3.4:443"),
+            Some(("1.2.3.4".to_string(), 443))
+        );
+        assert_eq!(parse_hostport("http://1.2.3.4:8080"), Some(("1.2.3.4".to_string(), 8080)));
+        assert_eq!(parse_hostport("socks5://1.2.3.4:1080"), None, "旧口径：非 http(s) 前缀不剥");
+        assert_eq!(parse_hostport("  HtTp://1.2.3.4:80  "), Some(("1.2.3.4".to_string(), 80)));
+        assert_eq!(parse_hostport("HTTP://127.0.0.1:80"), None);
+        assert_eq!(parse_hostport(""), None);
+        assert_eq!(strip_http_scheme_ci("http://a"), "a");
+        assert_eq!(strip_http_scheme_ci("HTTPS://a"), "a");
+        assert_eq!(strip_http_scheme_ci("http://https://a"), "https://a");
+        assert_eq!(strip_http_scheme_ci("ftp://a"), "ftp://a");
+        assert_eq!(strip_http_scheme_ci("中文://a"), "中文://a");
+        assert_eq!(strip_http_scheme_ci(""), "");
+
+        // 延迟（秒 → 毫秒 u32）：NaN / Inf / 负数 / -0.0 记 0，超大封顶不回绕。
+        assert_eq!(latency_secs_to_ms(0.25), 250);
+        assert_eq!(latency_secs_to_ms(0.0625), 63);
+        assert_eq!(latency_secs_to_ms(0.0), 0);
+        assert_eq!(latency_secs_to_ms(-0.0), 0);
+        assert_eq!(latency_secs_to_ms(-1.5), 0);
+        assert_eq!(latency_secs_to_ms(f64::NAN), 0);
+        assert_eq!(latency_secs_to_ms(f64::INFINITY), 0);
+        assert_eq!(latency_secs_to_ms(f64::NEG_INFINITY), 0);
+        assert_eq!(latency_secs_to_ms(1e12), u32::MAX);
+        assert_eq!(latency_secs_to_ms(4_294_967.0), u32::MAX);
+        assert_eq!(latency_secs_to_ms(4_294_966.0), 4_294_966_000);
+
+        // Unix 秒（f64 → u64）：NaN / 负数记 0，超 u64::MAX 封顶。
+        assert_eq!(epoch_secs_from_f64(123.0), 123);
+        assert_eq!(epoch_secs_from_f64(0.0), 0);
+        assert_eq!(epoch_secs_from_f64(-5.0), 0);
+        assert_eq!(epoch_secs_from_f64(f64::NAN), 0);
+        assert_eq!(epoch_secs_from_f64(f64::INFINITY), 0);
+        assert_eq!(epoch_secs_from_f64(f64::NEG_INFINITY), 0);
+        assert_eq!(epoch_secs_from_f64(1e30), u64::MAX);
+        assert_eq!(epoch_secs_from_f64(42.9), 42);
+    }
+
+    #[test]
+    fn v538_proxy_blocked_snapshot_pick_tie_break_is_deterministic() {
+        let base = now_secs();
+        let dir = std::env::temp_dir().join(format!(
+            "gw_proxy_538s_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ProxyPool::open(dir.join("pool.db")).unwrap();
+        {
+            let mut g = pool.entries.write();
+            // blocked：三条 bad_until 完全相同 → url 升序；一条更晚 → 排最前。
+            for host in ["7.7.7.3", "7.7.7.1", "7.7.7.2"] {
+                g.insert(
+                    format!("http://{host}:1"),
+                    proxy_entry(
+                        &format!("http://{host}:1"),
+                        host,
+                        "foreign",
+                        "US",
+                        1,
+                        base,
+                        5,
+                        base + 500,
+                    ),
+                );
+            }
+            g.insert(
+                "http://7.7.7.9:1".to_string(),
+                proxy_entry("http://7.7.7.9:1", "7.7.7.9", "foreign", "US", 1, base, 5, base + 900),
+            );
+            // snapshot / pick_for：四条延迟、时间、失败数全相同 → url 升序。
+            for host in ["8.8.8.4", "8.8.8.1", "8.8.8.3", "8.8.8.2"] {
+                g.insert(
+                    format!("http://{host}:1"),
+                    proxy_entry(
+                        &format!("http://{host}:1"),
+                        host,
+                        "foreign",
+                        "US",
+                        5,
+                        1000,
+                        0,
+                        0,
+                    ),
+                );
+            }
+        }
+        let bl: Vec<String> = pool.blocked(10).into_iter().map(|e| e.url).collect();
+        assert_eq!(
+            bl,
+            vec![
+                "http://7.7.7.9:1".to_string(),
+                "http://7.7.7.1:1".to_string(),
+                "http://7.7.7.2:1".to_string(),
+                "http://7.7.7.3:1".to_string(),
+            ]
+        );
+        let bl2: Vec<String> = pool.blocked(2).into_iter().map(|e| e.url).collect();
+        assert_eq!(bl2, vec!["http://7.7.7.9:1".to_string(), "http://7.7.7.1:1".to_string()]);
+
+        let snap: Vec<String> = pool.snapshot(10).into_iter().map(|e| e.url).collect();
+        assert_eq!(
+            snap,
+            vec![
+                "http://8.8.8.1:1".to_string(),
+                "http://8.8.8.2:1".to_string(),
+                "http://8.8.8.3:1".to_string(),
+                "http://8.8.8.4:1".to_string(),
+            ]
+        );
+        assert_eq!(pool.pick_for("acct", "foreign").as_deref(), Some("http://8.8.8.1:1"));
+        assert_eq!(pool.pick_for("acct", "foreign").as_deref(), Some("http://8.8.8.1:1"));
+        assert_eq!(pool.pick("all").as_deref(), Some("http://8.8.8.1:1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v538_proxy_counters_and_timestamps_saturate_instead_of_overflow() {
+        let base = now_secs();
+        let dir = std::env::temp_dir().join(format!(
+            "gw_proxy_538t_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ProxyPool::open(dir.join("pool.db")).unwrap();
+        {
+            let mut g = pool.entries.write();
+            let mut e = proxy_entry("http://1.1.1.1:1", "1.1.1.1", "foreign", "US", 5, 1, 0, 0);
+            e.ok = u32::MAX;
+            g.insert(e.url.clone(), e);
+            let mut f = proxy_entry("http://2.2.2.2:1", "2.2.2.2", "foreign", "US", 5, 1, 0, 0);
+            f.fail_streak = u32::MAX;
+            g.insert(f.url.clone(), f);
+        }
+        pool.mark_ok("http://1.1.1.1:1", 7, None);
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://1.1.1.1:1").unwrap();
+            assert_eq!(e.ok, u32::MAX, "ok 饱和不回绕");
+            assert_eq!(e.latency_ms, 7);
+        }
+        pool.mark_bad("http://2.2.2.2:1");
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://2.2.2.2:1").unwrap();
+            assert_eq!(e.fail_streak, u32::MAX, "fail_streak 饱和不回绕");
+            // fail_streak 饱和后仍 >= 5 → 长拉黑 6 小时档；只校验落在调用时刻区间内。
+            assert!(e.bad_until >= base + 6 * 3600, "bad_until={}", e.bad_until);
+            assert!(e.bad_until <= now_secs() + 6 * 3600);
+        }
+
+        // blacklist 极大 hours：不溢出回绕成过去时刻（此前 u64 乘法会 panic/回绕）。
+        assert!(pool.blacklist("http://1.1.1.1:1", u64::MAX));
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://1.1.1.1:1").unwrap();
+            assert_eq!(e.bad_until, u64::MAX);
+            assert_eq!(e.fail_streak, 5);
+            assert!(!e.usable(base));
+        }
+        assert!(pool.blacklist("http://1.1.1.1:1", 0));
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://1.1.1.1:1").unwrap();
+            assert_eq!(e.bad_until, 0);
+            assert_eq!(e.fail_streak, 0);
+            assert!(e.usable(base));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

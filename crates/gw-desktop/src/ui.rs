@@ -13,6 +13,7 @@
 //! - v0.2.535：细节打磨 —— 可用模型 / 插件市场未加载时四格 KPI 主数字改「—」、副标题统一标加载中（不再显示「0 / 暂无敏感暴露 / 已启用 0 · 本机 0」假读数）；生态与账本未加载时账本请求与成本 / Token 主数字改「—」、副标题标「账本加载中…」，价格表标题同步标加载中（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.536：细节打磨 —— 监控「签到流水」未加载（ck 为空）时副标题改标「签到流水加载中…」；分页条左侧留白收束竖线由无效的 Stroke::NONE / 零高区间改为实际淡竖线（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.537：细节打磨 —— 账号运维四格 KPI 未加载时主数字改「—」且副标题标「账号列表加载中…」；监控「最近调用」与调用历史「历史调用 / 累计费用」未加载时副标题统一标加载中、调用历史两格主数字改「—」；插件市场工具条页签未加载时计数改「—」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.538：细节打磨 —— 调度解释空模型名点击不再静默（给出校验 toast）；生态账本 HTTPS 面板 / 系统状态面板未加载时不再误报「未启动 / 未开启 / 监听空地址」，改标加载中占位且启动按钮禁用并提示；调用历史工具条未加载时不再显示假「历史记录未开启 / 已存 0 / 上限 0」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7648,23 +7649,36 @@ impl NativeApp {
             self.api.get_force(&vid, &self.view_path());
         }
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        // v0.2.538：调用历史接口尚未返回（data 为空）时，状态行不再误报「历史记录未开启 / 已存 0 条 / 上限 0」假读数，
+        // 改标加载中占位并暂不显示「开启历史记录 / 清空历史」按钮（避免基于未加载状态误操作）；已加载后口径不变。
+        let hist_loaded = !data.is_null();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let enabled = jbool(&data, "enabled");
-            pill(ui, col, if enabled { "历史记录已开启" } else { "历史记录未开启" }, if enabled { col.ok() } else { col.warn() });
+            if !hist_loaded {
+                pill(ui, col, "历史状态加载中…", col.muted);
+            } else {
+                pill(ui, col, if enabled { "历史记录已开启" } else { "历史记录未开启" }, if enabled { col.ok() } else { col.warn() });
+            }
             let stored_n = jint(&data, "rows_stored");
             let cap_n = jint(&data, "config").max(0);
             ui.add_space(2.0);
-            let stored_tint = if stored_n > 0 { col.info() } else { col.muted };
-            pill(ui, col, &format!("已存 {} 条", group_num(stored_n)), stored_tint);
-            ui.label(RichText::new(format!("上限 {}", group_num(cap_n))).size(11.6).color(col.muted))
-                .on_hover_text(format!("调用历史最多保存 {} 条，超出后按时间滚动清理", group_num(cap_n)));
-            if !enabled {
+            let stored_tint = if hist_loaded && stored_n > 0 { col.info() } else { col.muted };
+            pill(ui, col, &format!("已存 {} 条", if hist_loaded { group_num(stored_n) } else { "—".to_string() }), stored_tint);
+            if hist_loaded {
+                ui.label(RichText::new(format!("上限 {}", group_num(cap_n))).size(11.6).color(col.muted))
+                    .on_hover_text(format!("调用历史最多保存 {} 条，超出后按时间滚动清理", group_num(cap_n)));
+            } else {
+                ui.label(RichText::new("上限 —").size(11.6).color(col.muted))
+                    .on_hover_text("调用历史上限加载中（历史接口返回后显示当前保存上限）");
+            }
+            if hist_loaded && !enabled {
                 let b_open = btn_primary(ui, col, "开启历史记录").on_hover_text("开启调用历史记录：把后续调用写入历史（上限 50,000 条）");
                 if b_open.clicked() {
                     ops.push(("/api/calls/history/config".into(), Some(json!({"enabled": true, "max_rows": 50000})), "已开启调用历史".into()));
                 }
             }
-            if enabled {
+            if hist_loaded && enabled {
                 let b_clear = btn_danger(ui, col, "清空历史").on_hover_text("清空全部已保存的调用历史记录（不可恢复）");
                 if b_clear.clicked() {
                     self.api.delete("/api/calls/history", Some("已清空调用历史".into()), vec!["stats", "series", "view"]);
@@ -8595,9 +8609,17 @@ impl NativeApp {
                 card_title(ui, col, "HTTPS 抓包与信任", "本地 CA");
                 let st = https.get("status").cloned().unwrap_or(Value::Null);
                 let running = jbool(&st, "running");
+                // v0.2.538：HTTPS 状态尚未返回（status 为空）时不再误报「未启动 / 监听 空地址 / 抓包关」，改标加载中占位并禁用「启动」按钮。
+                let https_loaded = !st.is_null();
                 ui.horizontal(|ui| {
-                    pill(ui, col, if running { "运行中" } else { "未启动" }, if running { col.ok() } else { col.muted });
+                    pill(
+                        ui,
+                        col,
+                        if !https_loaded { "状态加载中…" } else if running { "运行中" } else { "未启动" },
+                        if !https_loaded { col.muted } else if running { col.ok() } else { col.muted },
+                    );
                     let bind = jstr(&st, "bind");
+                    let bind_disp = if !https_loaded || bind.trim().is_empty() { "—".to_string() } else { bind.to_string() };
                     // v0.2.462：监听地址收进等宽芯片，与全局芯片体系统一。
                     egui::Frame::new()
                         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
@@ -8611,10 +8633,17 @@ impl NativeApp {
                             color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
                         })
                         .show(ui, |ui| {
-                            ui.label(RichText::new(format!("监听 {}", bind)).size(11.0).color(pt::a(col.ink, 0.90)).monospace())
-                                .on_hover_text(format!("抓包代理监听地址：{}（仅本机回环，用于 HTTPS 解密抓包）", bind));
+                            ui.label(RichText::new(format!("监听 {}", bind_disp)).size(11.0).color(if https_loaded { pt::a(col.ink, 0.90) } else { col.muted }).monospace())
+                                .on_hover_text(if https_loaded {
+                                    format!("抓包代理监听地址：{}（仅本机回环，用于 HTTPS 解密抓包）", bind_disp)
+                                } else {
+                                    "抓包代理监听地址：HTTPS 状态加载中…".to_string()
+                                });
                         });
-                    let toggled = if running {
+                    let toggled = if !https_loaded {
+                        // 禁用态小按钮：状态未返回前不可启动 / 停止，避免基于假「未启动」状态误操作。
+                        btn_small_enabled(ui, col, false, "启动", "HTTPS 状态加载中，暂不可切换")
+                    } else if running {
                         btn_danger(ui, col, "停止")
                             .on_hover_text("停止 HTTPS 抓包代理：关闭本地监听并释放 CA 抓包（POST /api/https enabled=false）")
                             .clicked()
@@ -8653,11 +8682,20 @@ impl NativeApp {
                         })
                         .show(ui, |ui| {
                             pnl_slot = Some(ui.painter().add(egui::Shape::Noop));
-                            spec_rows(ui, col, &[
-                                ("CA 证书", jstr(&st, "ca_cert_path").to_string(), true),
-                                ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
-                                ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, group_num(jint(&st, "captured_count"))), false),
-                            ]);
+                            // v0.2.538：HTTPS 状态尚未返回时三项规格值统一显示「—」占位，不再显示假「CA 已安装 否 / 抓包 关 · 已捕获 0」。
+                            if https_loaded {
+                                spec_rows(ui, col, &[
+                                    ("CA 证书", if jstr(&st, "ca_cert_path").trim().is_empty() { "—".to_string() } else { jstr(&st, "ca_cert_path").to_string() }, true),
+                                    ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
+                                    ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, group_num(jint(&st, "captured_count"))), false),
+                                ]);
+                            } else {
+                                spec_rows(ui, col, &[
+                                    ("CA 证书", "—".to_string(), true),
+                                    ("CA 已安装", "—".to_string(), false),
+                                    ("抓包", "—".to_string(), false),
+                                ]);
+                            }
                         });
                     let pr = pnl.response.rect;
                     // v0.2.502：内嵌面板补顶部强调柔光棚与顶部受光发丝线（插在内容之下），与玻璃卡片受光语言统一。
@@ -8701,11 +8739,22 @@ impl NativeApp {
                         })
                         .show(ui, |ui| {
                             pnl_slot = Some(ui.painter().add(egui::Shape::Noop));
-                            spec_rows(ui, col, &[
-                                ("版本", jstr(&sys, "version").to_string(), true),
-                                ("开机自启", if jbool(&sys, "autostart") { "已开启".into() } else { "未开启".into() }, false),
-                                ("防休眠", if jbool(&sys, "awake") { "已开启".into() } else { "未开启".into() }, false),
-                            ]);
+                            // v0.2.538：系统状态尚未返回（sys 为空）时三项规格值统一显示「—」占位，不再误报「开机自启 / 防休眠 未开启」。
+                            let sys_loaded = !sys.is_null();
+                            if sys_loaded {
+                                let ver = jstr(&sys, "version");
+                                spec_rows(ui, col, &[
+                                    ("版本", if ver.trim().is_empty() { "—".to_string() } else { ver.to_string() }, true),
+                                    ("开机自启", if jbool(&sys, "autostart") { "已开启".into() } else { "未开启".into() }, false),
+                                    ("防休眠", if jbool(&sys, "awake") { "已开启".into() } else { "未开启".into() }, false),
+                                ]);
+                            } else {
+                                spec_rows(ui, col, &[
+                                    ("版本", "—".to_string(), true),
+                                    ("开机自启", "—".to_string(), false),
+                                    ("防休眠", "—".to_string(), false),
+                                ]);
+                            }
                         });
                     let pr = pnl.response.rect;
                     if let Some(slot) = pnl_slot {
@@ -10858,10 +10907,17 @@ impl NativeApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                             text_input(ui, col, &mut self.sched_explain_in, "输入模型名以解释调度", 220.0, 26.0, true, 12.0);
-                            if btn_soft(ui, col, "解释").on_hover_text("调用 /api/routing/explain 预览该模型的生效调度与候选分组评分").clicked() && !self.sched_explain_in.trim().is_empty() {
-                                self.sched_explain_asked = true;
-                                let path = format!("/api/routing/explain?model={}", enc(self.sched_explain_in.trim()));
-                                self.api.get("explain", &path);
+                            // v0.2.538：表单校验 —— 模型名为空时旧版点击「解释」静默无反应；现给出明确错误 toast（不发起请求），非空口径不变。
+                            let explain_tip = "调用 /api/routing/explain 预览该模型的生效调度与候选分组评分";
+                            let explain_clicked = btn_soft(ui, col, "解释").on_hover_text(explain_tip).clicked();
+                            if explain_clicked {
+                                if self.sched_explain_in.trim().is_empty() {
+                                    self.toast = Some(("请先填写要解释调度的模型名".into(), Instant::now()));
+                                } else {
+                                    self.sched_explain_asked = true;
+                                    let path = format!("/api/routing/explain?model={}", enc(self.sched_explain_in.trim()));
+                                    self.api.get("explain", &path);
+                                }
                             }
                             if btn_soft(ui, col, "恢复默认").on_hover_text("清空调度预设与所有调度字段（保留伪流式/对冲传输参数）").clicked() {
                                 ops.push((
