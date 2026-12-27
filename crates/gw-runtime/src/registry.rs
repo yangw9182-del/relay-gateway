@@ -698,11 +698,17 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
         models: Vec<InvItem>,
     }
     /// 清单元素两种写法：纯字符串或 `{"id": "..."}`。
+    ///
+    /// §4.637：第三分支 `Other` 兜住坏元素（`null` / 数字 / `{"id": 123}` 等）。
+    /// 旧写法没有兜底，只要某个站的清单里混进一条类型不对的元素，整个
+    /// `models_inventory.json` 反序列化失败 → `load_inventory` 返回 `None`，
+    /// 全池站方模型认知边界一起丢失。现在坏元素逐条跳过，好清单照常生效。
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum InvItem {
         Str(String),
         Obj(InvObj),
+        Other(Value),
     }
     #[derive(Deserialize)]
     struct InvObj {
@@ -722,6 +728,10 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
             let name = match item {
                 InvItem::Str(s) => s.as_str(),
                 InvItem::Obj(o) => o.id.as_str(),
+                InvItem::Other(v) => {
+                    let _ = v;
+                    continue;
+                }
             };
             let k = model_key(name);
             if k.is_empty() {
@@ -1126,5 +1136,172 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
             let _ = std::fs::remove_file(&tmp);
             Err(if e.kind() == std::io::ErrorKind::NotFound { last_err } else { e })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- §4.637：registry.rs 仅补纯逻辑单测（内容去重池 / 编辑距离 / 模型建议 / 清单容错），不改公共接口 ----
+    #[test]
+    fn models_dedup_intern_returns_identical_arc_for_equal_content() {
+        let mut dedup = ModelsDedup::default();
+        let mut known: HashSet<String> = HashSet::new();
+        known.insert("gpt-4o".to_string());
+        let mut rw = HashMap::new();
+        rw.insert("gpt-4o".to_string(), "gpt-4o-real".to_string());
+        let a = dedup.intern(GroupModels {
+            known_keys: known.clone(),
+            model_names: vec!["gpt-4o".into()],
+            rewrite_keys: rw.clone(),
+            inv_keys: HashMap::new(),
+        });
+        // 不同插入顺序/不同哈希种子仍应命中去重，返回同一个 Arc。
+        let mut known2: HashSet<String> = HashSet::new();
+        known2.insert("gpt-4o".to_string());
+        let b = dedup.intern(GroupModels {
+            known_keys: known2,
+            model_names: vec!["gpt-4o".into()],
+            rewrite_keys: rw,
+            inv_keys: HashMap::new(),
+        });
+        assert_eq!(dedup.distinct(), 1);
+        assert!(Arc::ptr_eq(&a, &b), "相同清单必须共享同一个 Arc");
+
+        // 任一字段不同都不能被误合并。
+        let c = dedup.intern(GroupModels {
+            known_keys: known,
+            model_names: vec!["gpt-4o-mini".into()],
+            rewrite_keys: HashMap::new(),
+            inv_keys: HashMap::new(),
+        });
+        assert_eq!(dedup.distinct(), 2);
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(c.model_names, vec!["gpt-4o-mini".to_string()]);
+    }
+
+    #[test]
+    fn edit_distance_handles_unicode_and_shared_prefixes() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        // 非 ASCII 按字符计数，不能按字节差算。
+        assert_eq!(edit_distance("模型", "模型a"), 1);
+        assert_eq!(edit_distance("模型", "模型型"), 1);
+        assert_eq!(edit_distance("gpt-4o", "gpt-4"), 1);
+        assert_eq!(edit_distance("gpt", "gpt-4o-mini"), 8);
+        assert_eq!(edit_distance("   ", "   "), 0);
+        assert_eq!(edit_distance("a-b", "a_b"), 1);
+    }
+
+    #[test]
+    fn suggest_filters_non_matching_models_and_respects_limit() {
+        // 最小配置走 `Snapshot::load` 全流程（临时目录，不触网、不依赖仓库文件）。
+        let cfg_json = r#"{
+            "groups": {
+                "g1": {
+                    "name": "G1",
+                    "enabled": true,
+                    "base_url": "https://api.example.invalid/v1",
+                    "accounts": [{"name": "a1", "key": "sk-test-key", "enabled": true}],
+                    "upstream_models": ["gpt-4o", "claude-sonnet-4", "gemini-2.5-pro"]
+                },
+                "g2": {
+                    "name": "G2",
+                    "enabled": true,
+                    "base_url": "https://api.example.invalid/v1",
+                    "accounts": [{"name": "a2", "key": "sk-test-key2", "enabled": true}],
+                    "upstream_models": ["gpt-4o-mini", "deepseek-chat"]
+                }
+            },
+            "model_aliases": {"gpt-4o": "gpt-4o-mini"},
+            "exposed_models": ["gpt-4o"]
+        }"#;
+        let dir = std::env::temp_dir().join(format!(
+            "gw_registry_suggest_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, cfg_json.as_bytes()).unwrap();
+
+        let snap = match Snapshot::load(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("加载测试配置失败: {e}");
+            }
+        };
+
+        let hits = snap.suggest("gpt-4o", 10);
+        assert!(hits.iter().any(|m| m == "gpt-4o"));
+        assert!(hits.iter().any(|m| m == "gpt-4o-mini"), "contains 匹配应命中前缀相近模型");
+        assert!(hits.len() <= 10);
+
+        // 完全不相关的模型名不应被建议（编辑距离 >2 且无包含关系）。
+        let none = snap.suggest("totally-unrelated-model-xyz", 10);
+        assert!(none.is_empty(), "无关模型不应命中，got={none:?}");
+
+        // limit 严格生效。
+        let one = snap.suggest("gpt-4o", 1);
+        assert_eq!(one.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_inventory_tolerates_missing_corrupt_and_bom_forms() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_registry_inv_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("gateway_config.json");
+        std::fs::write(&source, b"{}").unwrap();
+
+        // 不存在 models_inventory.json 返回 None，不是 panic 也不是空 map。
+        assert!(load_inventory(&source).is_none());
+
+        // 损坏 JSON 同样只返回 None。
+        let inv_path = dir.join("models_inventory.json");
+        std::fs::write(&inv_path, b"{ not valid json").unwrap();
+        assert!(load_inventory(&source).is_none());
+
+        // 带 UTF-8 BOM 的合法清单：字符串 / 对象两种元素写法都收；混入的坏元素
+        // （null / 数字 / {"id": 123}）逐条跳过而不是让整份清单反序列化失败。
+        let mut body: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
+        body.extend_from_slice(
+            br#"{
+                "at": "2026-01-01",
+                "groups": {
+                    "g1": {"models": ["GPT-4o", {"id": "claude-sonnet-4"}, {"id": 123}, null, 7, {"id": ""}, "   "]},
+                    "g2": {"models": []},
+                    "g3": {"err": "ignored"}
+                }
+            }"#,
+        );
+        std::fs::write(&inv_path, &body).unwrap();
+        let inv = load_inventory(&source).expect("含坏元素的合法 BOM 清单仍应可载入");
+        assert!(!inv.contains_key("g2"), "空 models 的组应被跳过");
+        assert!(!inv.contains_key("g3"));
+        let g1 = inv.get("g1").expect("g1 应存在");
+        assert_eq!(g1.len(), 2, "只应保留两条有效模型，坏元素与空条目跳过");
+        assert!(g1.keys().all(|k| !k.trim().is_empty() && k.chars().all(|c| !c.is_uppercase())));
+        // 归一 key → 站内真实写法（保留原始大小写，供上游原名转发）。
+        assert!(g1.values().any(|v| v == "GPT-4o"), "应保留原始写法的站内模型名");
+        assert!(g1.values().any(|v| v == "claude-sonnet-4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

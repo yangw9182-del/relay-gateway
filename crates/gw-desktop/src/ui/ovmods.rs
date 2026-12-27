@@ -1,4 +1,21 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.533：图表第三十七轮细节精修（复核 v0.2.532；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
+//! - 复核 v0.2.532 未回退：hero 紧凑按钮极窄宽收缩（约 L510-513）、connect API 地址行准入阈值 120px（约 L2289）、
+//!   traffic 折线脚注左文预算 min(40, body 宽 − 8)（约 L1676）、hero 号池胶囊 fit_text / 让位（约 L315-319 / 389-391）均在原位；
+//! - hero 状态胶囊行（约 L288-293 / L356-362 / L382-385）：极窄卡（w < 146px）`panel_w` 下限 200 大于 w − 120，`bx1 = r.max.x − 20 − panel_w` 落到 r.min.x 左侧、
+//!   `left_max = bx1 − 12` 落到 `lx − 12`；改为 `left_max` 不低于 r.min.x + 40，首枚「服务运行中」状态胶囊实际宽夹在 `left_max − lx` 内（下限 24）、
+//!   标签按胶囊内预算 fit_text 且放不下则省略；极窄卡下状态 / 号池 / 自检胶囊不再越出卡片左缘或压出胶囊右缘；常规宽度（w ≥ 266，`left_max ≥ lx`）像素不变；
+//! - traffic 模式轨滑块（约 L962-968）：与 v0.2.531 seg 滑块同口径 —— 缓存 `cur_mx / cur_mw` 按当前轨宽夹回 `mtrack.min.x + m_inset .. 右缘 − cur_mw`，
+//!   窗口变窄 / 极窄卡 mtrack 左端被 r.min.x + 2 夹窄时旧滑块不再越出轨道右缘（常规宽度下 m_tx 恒在轨道内，不触发）；
+//! - ops 瓦片宽度（约 L2424-2425）：旧式 `bw = (...).floor().max(60)` 在极窄卡（avail_w < 128px 两列）总宽 128 越出右缘最多 88px；
+//!   下限 60 → 16（cols 3 / 6 档按 avail_w 算得宽度本就 ≥ 140，不触发），瓦片恒落在卡片内容区内；
+//! - ops 瓦片标签（约 L2498-2505）：预算 `br.width − 34` 在极窄瓦片（宽 < 54px）低于「单字 + …」约 21px，fit_text 保底输出仍越出瓦片右缘 →
+//!   截断结果按实测宽复检（`lw_fit + 26 + 4 > 瓦片宽` 则省略标签、仅居中图标）；常规 / 窄栏瓦片（宽 ≥ 54px，单字 + … 高 21px）文案与像素不变；
+//! - traffic 模式轨标签（约 L996-1001）：极窄轨（滑块宽 < 25px）下 fit_text 保底输出「单字 + …」约 21px 仍会压到相邻模式格 →
+//!   预算 < 21px 直接省略标签（当前模式仍由滑块位置与轨道高亮指示）；常规宽度（滑块宽 ≥ 25px）像素不变；
+//! - health 模式轨滑块与标签（约 L1801-1806 / L1829-1836）：与 traffic 模式轨同口径 —— 缓存滑块 cur_mx / cur_mw 按当前轨道夹回轨道内，
+//!   极窄卡（mleft 被 r.min.x + 2 夹窄）或切到别的模式时旧滑块不再越出轨道右缘；标签预算 < 21px 直接省略（防「单字 + …」压邻格）；
+//!   常规宽度（滑块宽 ≥ 25px）像素不变。
 //! v0.2.532：图表第三十六轮细节精修（复核 v0.2.531；Id::new 保持 21、Id::unique 保持 2、request_repaint 保持 4，无新增常驻重绘）——
 //! - 复核 v0.2.531 未回退：seg 滑块 tx 按当前格宽夹回轨道内（约 L184-186）、traffic 折线脚注左文预算下限 min(40, body 宽 − 8)（约 L1628-1630）、
 //!   health 环形视图 Top 标题按链接左缘前 3px 可用宽 fit_text（约 L2103-2114）均在原位；
@@ -271,7 +288,9 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let bx2 = r.max.x - 20.0;
     let bx1 = bx2 - panel_w;
     let bw = ((panel_w - gap) * 0.5).floor();
-    let left_max = if compact { r.max.x - 20.0 } else { bx1 - 12.0 };
+    // v0.2.533：极窄卡（w < 146px）panel_w 下限 200 大于 w − 120，bx1 落到 r.min.x 左侧、left_max 落到 lx − 12 左侧，
+    // 状态胶囊 / 号池 / 自检胶囊整行排到卡片左缘之外；left_max 不低于 r.min.x + 40（w ≥ 266 时 bx1 − 12 本就 ≥ 该值，像素不变）。
+    let left_max = if compact { r.max.x - 20.0 } else { (bx1 - 12.0).max(r.min.x + 40.0) };
 
     // —— 左块：标题 + 状态胶囊 + 地址 / 密钥
     let ep = format!("{}/v1", app.base_url.trim_end_matches('/'));
@@ -331,7 +350,20 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let py = top + 42.0 + 6.0;
     let mut x = lx;
     {
-        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
+        // v0.2.533：极窄卡（left_max − lx < st_w ≈ 79px，w < 146px）下首枚状态胶囊宽夹在可用宽内（下限 24px）；
+        // 标签按框内预算「宽 − 22（色点 19 + 右留 3 气口）」fit_text 且放不下则省略（fit_text 保底「单字 + …」约 21px 不得越框）；
+        // 常规宽度（left_max − lx ≥ 79px）胶囊宽与「服务运行中」整串直绘、像素不变。
+        let st_avail = (left_max - lx).max(0.0);
+        let st_pill_w = st_w.min(st_avail.max(24.0));
+        let st_fit = (st_pill_w - 22.0).max(0.0);
+        let st_show: String = if pt::tw(p, st_label, &pt::bold_font(11.0)) <= st_fit {
+            st_label.to_string()
+        } else if st_fit >= 21.0 {
+            fit_text(p, st_label, st_fit, &pt::bold_font(11.0))
+        } else {
+            String::new()
+        };
+        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_pill_w, pill_h));
         // v0.2.497：状态胶囊恢复语义光晕 / 微投影 / 顶部高光 / 三层光晕圆点（晕 / 环 / 芯 / 白芯）。
         let okc = col.ok();
         pt::glow(p, pr, 11, okc, if dark { 0.22 } else { 0.16 }, 9);
@@ -347,7 +379,10 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         p.circle_filled(dc, 4.2, pt::a(okc, if dark { 0.30 } else { 0.26 }));
         p.circle_filled(dc, 2.8, okc);
         p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.85, pt::a(Color32::WHITE, 0.68));
-        pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, okc);
+        // v0.2.533：标签走 st_show（常规宽度整串、极窄卡省略），不再直绘 st_label 越出胶囊右缘。
+        if !st_show.is_empty() {
+            pt::tl(p, &st_show, pr.min.x + 19.0, pr.center().y, 11.0, true, okc);
+        }
         x = pr.max.x + 6.0;
     }
     {
@@ -927,6 +962,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             d.insert_temp(mw_id, cur_mw);
         });
     }
+    // v0.2.533：与 v0.2.531 seg 滑块同口径 —— 模式轨被极窄内容区贴左缘排布（mtrack 起点被 r.min.x + 2 夹窄）或窗口变窄时，
+    // 缓存滑块位置 / 宽度按当前轨道夹回轨道内（常规宽度下 m_tx 恒在轨道内，不触发）。
+    let mx_lo: f32 = mtrack.min.x + m_inset;
+    let mx_hi: f32 = (mtrack.max.x - m_inset - cur_mw).max(mx_lo);
+    cur_mx = cur_mx.clamp(mx_lo, mx_hi);
+    cur_mw = cur_mw.clamp(0.0f32, (mtrack.width() - m_inset * 2.0).max(0.0));
     let mthumb_r = Rect::from_min_size(Pos2::new(cur_mx, mtrack.min.y + m_inset), Vec2::new(cur_mw, mtrack.height() - m_inset * 2.0));
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
     pt::glow(ui.painter(), mthumb_r, 6, col.accent, if dark { 0.26 } else { 0.16 }, 8);
@@ -951,8 +992,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         }
         // v0.2.530：极窄模式轨道（前序模式滑块滑出裁剪区 / 轨道被内容区夹窄）下标签按滑块宽 mr.width − 4 fit_text，不再越格压到相邻标签；
         // 常规宽度（标签宽 + 16 ≥ 文案宽）整串直绘、像素不变。
-        let l_txt = fit_text(p, label, (mr.width() - 4.0).max(8.0), &mf);
-        p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
+        // v0.2.533：滑块宽 < 25px 时 fit_text 保底输出「单字 + …」约 21px 仍会压到相邻模式格 → 预算 < 21px 直接省略标签
+        // （当前模式仍由滑块位置与轨道高亮指示）；常规宽度（滑块宽 ≥ 25px）像素不变。
+        let lab_budget = (mr.width() - 4.0).max(8.0);
+        let l_txt: String = if lab_budget < 21.0 { String::new() } else { fit_text(p, label, lab_budget, &mf) };
+        if !l_txt.is_empty() {
+            p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
+        }
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -1752,6 +1798,12 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             d.insert_temp(mw_id, cur_mw);
         });
     }
+    // v0.2.533：与 traffic 模式轨同口径 —— 极窄卡下 mtrack 左端被 r.min.x + 2 夹窄 / 切到别的模式时，缓存滑块按当前轨道夹回轨道内
+    // （常规宽度下 m_tx 恒在轨道内，不触发）。
+    let mx_lo: f32 = mtrack.min.x + m_inset;
+    let mx_hi: f32 = (mtrack.max.x - m_inset - cur_mw).max(mx_lo);
+    cur_mx = cur_mx.clamp(mx_lo, mx_hi);
+    cur_mw = cur_mw.clamp(0.0f32, (mtrack.width() - m_inset * 2.0).max(0.0));
     let mthumb_r = Rect::from_min_size(Pos2::new(cur_mx, mtrack.min.y + m_inset), Vec2::new(cur_mw, mtrack.height() - m_inset * 2.0));
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.15) } else { col.surface };
     pt::glow(ui.painter(), mthumb_r, 8, col.accent, if dark { 0.26 } else { 0.16 }, 8);
@@ -1775,8 +1827,13 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             pt::boxed(pa, mr, 8, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
         }
         // v0.2.530：与流量模式轨道同口径 —— 极窄健康卡轨道下标签按滑块宽 mr.width − 4 fit_text，常规宽度整串直绘不变。
-        let l_txt = fit_text(p, label, (mr.width() - 4.0).max(8.0), &mf);
-        p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
+        // v0.2.533：滑块宽 < 25px 时 fit_text 保底输出「单字 + …」约 21px 仍会压到相邻模式格 → 预算 < 21px 直接省略标签
+        // （当前模式仍由滑块位置与轨道高亮指示）；常规宽度（滑块宽 ≥ 25px）像素不变。
+        let lab_budget = (mr.width() - 4.0).max(8.0);
+        let l_txt: String = if lab_budget < 21.0 { String::new() } else { fit_text(p, label, lab_budget, &mf) };
+        if !l_txt.is_empty() {
+            p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
+        }
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -2363,7 +2420,9 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
     let cols = if avail_w >= 880.0 { 6 } else if avail_w >= 560.0 { 3 } else { 2 };
     let gap = 8.0;
     let rows = (6 + cols - 1) / cols;
-    let bw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(60.0);
+    // v0.2.533：极窄卡（avail_w < 128px 两列）旧式 60px 下限使两列瓦片总宽 128 越出右缘；下限放宽到 16px
+    // （cols 3 / 6 档按 avail_w 算得宽度本就 ≥ 140，与旧式逐像素一致）。
+    let bw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(16.0);
     let bh = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).floor().clamp(26.0, 52.0);
     for (i, (label, icon, tone, hot)) in items.iter().enumerate() {
         let bx = gx0 + (i % cols) as f32 * (bw + gap);
@@ -2436,10 +2495,14 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         // 两列瓦片（瓦片宽约 96–110px）会越出瓦片左右缘；徽章模式预算 = br.width − 26(徽章) − 7(气口) − 10(两侧气口)，
         // 紧凑模式预算 = br.width − 26(图标+两气口) − 8。常规宽度（瓦片 ≥ ~150px）文案完整，与旧版一致。
         let label_budget = (br.width() - 26.0 - 8.0).clamp(12.0, 400.0);
-        let label_show = fit_text(p, label_raw, label_budget, &lf);
+        let label_fit = fit_text(p, label_raw, label_budget, &lf);
+        let lw_fit = pt::tw(p, &label_fit, &lf);
+        // v0.2.533：极窄瓦片（宽 < 54px）下 fit_text 保底输出「单字 + …」约 21px 仍会让「图标 + 标签」越出瓦片右缘；
+        // 实测宽 + 图标 26 + 右气口 4 放不下则省略标签、仅居中图标（宽 ≥ 54px 的瓦片不受影响，文案与像素不变）。
+        let label_show = if lw_fit + 26.0 + 4.0 <= br.width() { label_fit } else { String::new() };
         let lw = pt::tw(p, &label_show, &lf);
-        let badge_ok = br.width() >= lw + 26.0 + 7.0 + 20.0;
-        let inner_w = if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };
+        let badge_ok = !label_show.is_empty() && br.width() >= lw + 26.0 + 7.0 + 20.0;
+        let inner_w = if label_show.is_empty() { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };
         let start = br.center().x - inner_w / 2.0 + if hov && !*hot { 1.0 } else { 0.0 };
         let lbl_col = if hov || *hot { col.ink } else { pt::mix(col.muted, col.ink, if dark { 0.30 } else { 0.24 }) };
         if badge_ok {

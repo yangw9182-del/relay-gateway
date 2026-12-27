@@ -3,6 +3,7 @@
 //! v0.2.530：窄卡链接悬停提示改挂整卡（避免提示漂到卡片外）、calls 成功行耗时芯片宽度与模型名避让统一、模型热度未启用账本文案不再称「当前排序」。
 //! v0.2.531：细节打磨 —— 失败诊断空态区分「暂无调用记录」与「最近调用全部成功」，不再把尚无调用记录误称为全部成功（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 //! v0.2.532：细节打磨 —— 模型热度与成本估算区分「用量账本加载中」与「账本未启用」，避免首屏把未加载误称账本未启用（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
+//! v0.2.533：细节打磨 —— 免费模型 / 签到概览 / 站点分级未加载时副标题与空态口径统一（不再显示假「0 个免费模型 · 0 个活号可用」「已采样 0 个启用站点」）；免费模型、站点分级空态区分加载中与真无数据（沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘）。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -630,14 +631,27 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         buckets[idx].2 += jf(g, "alive");
     }
     let total_alive: f64 = buckets.iter().map(|b| b.2).sum();
-    let sub = if d.groups.is_empty() { "正在采样站点…".to_string() } else { format!("已采样 {} 个启用站点 · 活号合计 {}", fmt_int(d.groups.len() as i64), fmt_int(total_alive as i64)) };
+    // v0.2.533：已有任一总览数据返回视为采样完成，此时 groups 为空是「确实无启用站点」而非「正在采样」；
+    // 副标题与空态统一按此区分，不再把真无数据也说成「正在采样站点…」（仅复用已有字段，不新增 Id）。
+    let sampled = !d.stats.is_null() || !d.ck.is_null() || !d.ledger.is_null() || !d.calls.is_empty() || !d.models.is_empty();
+    let sub = if !d.groups.is_empty() {
+        format!("已采样 {} 个启用站点 · 活号合计 {}", fmt_int(d.groups.len() as i64), fmt_int(total_alive as i64))
+    } else if sampled {
+        "暂无启用站点".to_string()
+    } else {
+        "正在采样站点…".to_string()
+    };
     let body_top = head(app, ui, col, p, r, key, "站点分级与活号分布", &sub, &["column", "bar", "donut", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
         return;
     }
     if d.groups.is_empty() {
-        empty_rich(p, body, col, Icon::Server, "正在采样站点…", "首批站点返回后按分级统计活号分布");
+        if sampled {
+            empty_rich(p, body, col, Icon::Server, "暂无启用站点", "在接入站点中启用站点后，这里按分级统计活号分布");
+        } else {
+            empty_rich(p, body, col, Icon::Server, "正在采样站点…", "首批站点返回后按分级统计活号分布");
+        }
         return;
     }
     let rows: Vec<ch::Row> = buckets
@@ -1163,7 +1177,10 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let normal_tokens = jf(ck, "normal_tokens");
     let degraded = jf(ck, "degraded");
     let rate = if sites > 0.0 { (ok_today / sites * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-    let sub = if sites > 0.0 {
+    // v0.2.533：签到快照尚未返回（ck 为空）时副标题直接标加载中，不再拼「今日入账 0 · 等待站点签到状态」这类看似真实的读数（与监控页签到状态 KPI 同口径）。
+    let sub = if ck.is_null() {
+        "签到快照加载中…".to_string()
+    } else if sites > 0.0 {
         format!("成功 {} · 失败 {} · 今日入账 {} · 签到率 {:.0}%", fmt_int(ok_today as i64), fmt_int(failing as i64), fmt_compact(today_in), rate)
     } else {
         format!("今日入账 {} · 等待站点签到状态", fmt_compact(today_in))
@@ -1472,7 +1489,12 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             .then_with(|| an.cmp(bn))
     });
     let total_alive: f64 = free.iter().map(|m| jf(m, "accounts_alive")).sum();
-    let sub = format!("{} 个免费模型 · {} 个活号可用", fmt_int(free.len() as i64), fmt_int(total_alive as i64));
+    // v0.2.533：模型列表尚未返回（d.models 为空）时副标题改标「正在采样模型列表…」，不再显示假读数「0 个免费模型 · 0 个活号可用」。
+    let sub = if d.models.is_empty() {
+        "正在采样模型列表…".to_string()
+    } else {
+        format!("{} 个免费模型 · {} 个活号可用", fmt_int(free.len() as i64), fmt_int(total_alive as i64))
+    };
     let body_top = head(app, ui, col, p, r, key, "免费模型", &sub, &["bar", "column", "donut", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {

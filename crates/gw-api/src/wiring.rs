@@ -183,7 +183,10 @@ pub fn gateway_http_base(listen: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    if host_port.starts_with("http://") || host_port.starts_with("https://") {
+    // §4.637：scheme 判定不区分大小写。旧写法只认小写 `http://`/`https://`，
+    // 用户若把监听串写成 `HTTP://127.0.0.1:8788` 会被拼成 `http://HTTP://...`。
+    let lower = host_port.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         host_port
     } else {
         format!("http://{host_port}")
@@ -668,5 +671,28 @@ mod tests {
         assert!(text.contains("GEMINI_API_KEY=k1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ---- §4.637：gateway_http_base 监听串归一化边界（通配地址 / 空白 / 大小写 scheme）----
+    #[test]
+    fn gateway_http_base_normalizes_wildcard_and_scheme_edges() {
+        assert_eq!(gateway_http_base("127.0.0.1:8788"), "http://127.0.0.1:8788");
+        assert_eq!(gateway_http_base("  127.0.0.1:8788  "), "http://127.0.0.1:8788");
+        assert_eq!(gateway_http_base("0.0.0.0:8788"), "http://127.0.0.1:8788");
+        assert_eq!(gateway_http_base(" [::]:8788 "), "http://127.0.0.1:8788");
+        assert_eq!(gateway_http_base("[::1]:8788"), "http://[::1]:8788");
+        assert_eq!(
+            gateway_http_base("https://gw.example.com"),
+            "https://gw.example.com"
+        );
+        // 大写 scheme 不能被重复拼成 http://HTTP://...
+        assert_eq!(
+            gateway_http_base("HTTP://127.0.0.1:8788"),
+            "HTTP://127.0.0.1:8788"
+        );
+        assert_eq!(
+            gateway_http_base(" HtTpS://gw.example.com/base "),
+            "HtTpS://gw.example.com/base"
+        );
     }
 }

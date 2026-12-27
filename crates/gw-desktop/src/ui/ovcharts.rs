@@ -1,4 +1,14 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.533：图表第三十七轮细节精修（复核 v0.2.532；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
+//! - 复核 v0.2.532 未回退：vbar 密集槽柱宽 (slot × 0.92).min(3.0)（约 L1262）、vbar 极窄槽悬停淡染 hl_w > 0.25 让位（约 L1334）、
+//!   line_frame 退化绘图区 plot.width/height < 4 提前返回（约 L2127）、stat_strip 极暗底省略号 dark_boost 提亮（约 L742）均在原位；
+//! - stat_strip 坏项前置省略号（约 L668-672）：右侧首项即放不下时 x = rect.min.x + 3、sep = 0，旧式分隔点（x + 5.5）与信标圆
+//!   （x + 3.2，晕半径 2.6 → 右缘 x + 5.8）重叠成双点；改为仅在上一个已绘项存在（drawn > 0）时画分隔点，首项像素不变；
+//! - stat_strip 截断值推进上限（约 L678-681）：极窄紧排下 fit_text 保底输出「单字 + …」可能宽于 avail_v（值尾越过 right），
+//!   旧式按原文 wl + vw2 无上限推进 x，读数尾越出 right、返回宽偏大并偏移隐藏省略号判定；改为推进到 end_x 后夹在 right 内
+//!   （fit_text 输出恒从起点向右、宽 > 0，常规宽度下 end_x ≤ right，逐像素不变）；
+//! - stat_strip 退化标签推进上限（约 L703-705）：同上，旧式按 lw2 推进 x 可能越过 rect 右缘；改为夹在 right 内（常规宽度不触发）；
+//!   两处截断分支 x 恒 ≤ right，隐藏省略号判定 `x + ell_w <= right` 由剩余空间唯一决定，与全尺寸项口径一致。
 //! v0.2.532：图表第三十六轮细节精修（复核 v0.2.531；Id::new 仍 0 处、Id::unique 仍 2 处，request_repaint 仍仅 touch_repaint 1 处，无新增常驻重绘）——
 //! - 复核 v0.2.531 未回退：vbar 悬停列命中分母下限 slot.max(0.001)（约 L1294-1296）、vbar X 轴非悬停标签压暗 0.72（约 L1564-1565）、
 //!   empty_backdrop 装饰椭圆按 rect 0.40 夹紧（约 L2733-2736）均在原位；
@@ -655,6 +665,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                 let vtxt = super::ov::fit_text(p, value, avail_v, &fv);
                 let vw2 = pt::tw(p, &vtxt, &fv);
                 if vw2 > 0.0 {
+                    // v0.2.533：右侧首项即放不下时 x = rect.min.x + 3、sep = 0，旧式分隔点（x + 5.5）会与信标圆（x + 3.2，含晕右缘 x + 5.8）重叠成双点；
+                    // 仅在上一个已绘项存在时画分隔点（常规首项不走本分支，像素不变）。
                     if drawn > 0 {
                         clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
                     }
@@ -663,7 +675,10 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
                     clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, label, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
                     clip.text(Pos2::new(sx + dot_w + wl + 5.0, cy), Align2::LEFT_CENTER, &vtxt, fv.clone(), pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }));
-                    x = sx + dot_w + wl + 5.0 + vw2;
+                    // v0.2.533：fit_text 输出恒向右且宽 > 0，但极窄紧排下保底输出「单字 + …」可能宽于 avail_v（值尾越过 right）；
+                    // 旧式按原文 wl / vw2 无上限推进 x，返回宽偏大且下一次隐藏省略号判定偏移；改为推进到 end_x 并夹在 right 内（常规宽度不触发）。
+                    let end_x = (sx + dot_w + wl + 5.0 + vw2).min(right);
+                    x = end_x;
                 }
                 // v0.2.515：截断当前项但仍放入后，后续 remain_items 项被视为隐藏；此前漏加该计数导致 ell 不画、
                 // 返回宽度也不含 ell_w（调用方紧贴读数条排布的次级内容会压到截断读数上）。
@@ -685,7 +700,9 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     let ltxt = super::ov::fit_text(p, label, lab_avail, &fl);
                     let lw2 = pt::tw(p, &ltxt, &fl);
                     clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
-                    x = sx + dot_w + lw2;
+                    // v0.2.533：同上，极窄紧排（lab_avail 12–18px）下保底输出「单字 + …」可能宽于 lab_avail，
+                    // 旧式按 lw2 推进 x 令占用宽越出 rect 右缘；改为按实测宽推进并夹在 right 内（常规宽度不触发）。
+                    x = (sx + dot_w + lw2).min(right);
                 }
             }
             break;

@@ -172,8 +172,11 @@ impl VaultStore {
     }
 
     fn backend_label(&self) -> &'static str {
+        // §4.637：文件头至少要有「4 字节 MAGIC + 1 字节后端 + 1 字节负载」才能算
+        // 有效密文（与 `unseal` 的 `raw.len() < 6` 门槛一致）。5 字节残文件若仍报
+        // dpapi/aes-gcm 会让面板误以为保险库可用，实际永远解不开。
         match std::fs::read(&self.path) {
-            Ok(bytes) if bytes.len() > 4 && bytes[..4] == *MAGIC => match bytes[4] {
+            Ok(bytes) if bytes.len() >= 6 && bytes[..4] == *MAGIC => match bytes[4] {
                 BACKEND_DPAPI => "dpapi",
                 BACKEND_AES => "aes-gcm",
                 _ => "unknown",
@@ -539,5 +542,48 @@ mod tests {
         let long = mask_hint("abcdefghijklmnop");
         assert!(long.starts_with("ab") && long.ends_with("op"));
         assert!(!long.contains('m'));
+    }
+
+    // ---- §4.637：unseal / backend_label 边界（坏头、截断、AES 篡改、5 字节残文件）----
+    #[test]
+    fn unseal_and_backend_label_reject_truncated_or_tampered_blobs() {
+        let d = tmp_dir("unseal");
+        let v = VaultStore::open_lazy(&d);
+        let p = d.join("vault.bin");
+
+        // unseal：过短、错 MAGIC、未知后端一律 None。
+        assert!(unseal(b"").is_none());
+        assert!(unseal(b"GWV1").is_none());
+        assert!(unseal(b"GWV1\x02").is_none());
+        assert!(unseal(b"XXXX\x02\x00\x00\x00\x00\x00\x00").is_none());
+        assert!(unseal(b"GWV1\x99\x00\x00\x00\x00\x00\x00").is_none());
+
+        // 5 字节残文件（MAGIC + 后端标记，无负载）：面板不得报 dpapi/aes-gcm。
+        std::fs::write(&p, b"GWV1\x02").unwrap();
+        assert_eq!(v.status()["backend"].as_str(), Some("none"));
+        assert!(unseal(&std::fs::read(&p).unwrap()).is_none());
+
+        // 6 字节但后端未知 → backend_label 为 unknown（文件头格式正确）。
+        std::fs::write(&p, b"GWV1\x99\x00").unwrap();
+        assert_eq!(v.status()["backend"].as_str(), Some("unknown"));
+
+        // AES 后端：自加密可解，篡改密文必须失败而不是返回错误明文。
+        let plain = b"secret-payload-42";
+        let sealed = aes_seal(plain).expect("aes_seal 必须可用");
+        assert!(sealed.len() > 6);
+        assert_eq!(&sealed[..4], b"GWV1");
+        assert_eq!(sealed[4], BACKEND_AES);
+        assert_eq!(unseal(&sealed).as_deref(), Some(&plain[..]));
+        assert_eq!(aes_unseal(&sealed[5..]).as_deref(), Some(&plain[..]));
+
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(unseal(&tampered).is_none(), "篡改密文不得通过认证");
+
+        // 长度不足 nonce + tag 的 AES 负载直接拒绝。
+        assert!(aes_unseal(&sealed[5..17]).is_none());
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

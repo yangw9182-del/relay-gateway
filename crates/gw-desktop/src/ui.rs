@@ -8,6 +8,7 @@
 //! - v0.2.530：细节打磨 —— 筛选工具条窄容器可换行（仍复用既有控件 Id 子盐，不新增 Id）、KPI 主数字零值/占位弱化统一（台账/流水/签到/模型/出口池/调用历史）、模型表空值兜底、调用历史与密钥表操作行自适应换行、分页条页码胶囊窄宽防溢出。
 //! - v0.2.531：细节打磨 —— 监控流水空态区分加载中与筛选无结果、供应商空列表区分筛选无结果与真无数据、接入客户端与插件运行时 Worker 的零值/未加载 KPI 弱化统一（仍沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.532：细节打磨 —— 生态与账本 KPI 零值/未加载弱化统一（成本 / Token / 平均首字）、按来源统计空态区分加载中骨架、监控签到状态未加载时副标题改写「签到快照加载中…」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
+//! - v0.2.533：细节打磨 —— 接入客户端空列表补富空态提示、调用历史未加载时「历史调用 / 累计费用」副标题改标加载中、监控「近期调用」未加载时主数字显示「—」、出口池零出口时存活副标题不再误称「最近验证通过」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6598,6 +6599,10 @@ impl NativeApp {
             pill(ui, col, &format!("已连接 {}", group_num(conn_n)), if conn_n > 0 { col.ok() } else { col.muted });
         });
         ui.add_space(8.0);
+        // v0.2.533：接入客户端列表为空（数据已加载完成）时补空态提示，不再只剩 KPI 与网关地址行。
+        if clients.is_empty() {
+            empty_hint(ui, col, false, "暂无已接入客户端（安装或接入客户端后，可在这里管理连接与调用配额）");
+        }
         for c in clients.iter() {
             let id = jstr(c, "id").to_string();
             let status = jstr(c, "status");
@@ -7024,7 +7029,11 @@ impl NativeApp {
             } else {
                 "暂无调用记录".to_string()
             };
-            kpi(&mut cols[0], col, "近期调用", &group_num(lg_tot), &lg_sub, if lg_tot > 0 { col.accent } else { col.muted });
+            // v0.2.533：调用流水未加载（calls_doc 为空）时主数字显示「—」、副标题改标加载中，与同排 Token / 签到状态占位口径统一。
+            let lg_unloaded = calls_doc.is_null();
+            let lg_val = if lg_unloaded { "—".to_string() } else { group_num(lg_tot) };
+            let lg_sub0 = if lg_unloaded { "调用流水加载中…".to_string() } else { lg_sub };
+            kpi(&mut cols[0], col, "近期调用", &lg_val, &lg_sub0, if lg_tot > 0 { col.accent } else { col.muted });
             let lg_avg = jint(summary, "avg_ms");
             let lg_ttft = jint(summary, "ttft_avg_ms");
             let lg_ok_avg = jint(summary, "ok_avg_ms");
@@ -7374,12 +7383,15 @@ impl NativeApp {
             // v0.2.500：成功率 / 失败率优先取后端 success_pct / fail_pct；T2S 分位仅 >0 时展示。
             let hs_rec = jint(&sum, "recovered");
             let hs_rrate = jf(&sum, "recovery_rate_pct");
+            // v0.2.533：历史调用接口尚未返回（data 为空）时副标题改标「历史记录加载中…」，不再与真实零记录混称「暂无调用记录」。
             let call_sub = if st > 0 {
                 let mut t = format!("成功率 {:.1}% · 失败 {} 次（{:.1}%）", hs_spct, group_num(sfail), hs_fpct);
                 if hs_rec > 0 {
                     t.push_str(&format!(" · 恢复 {}（{:.1}%）", group_num(hs_rec), hs_rrate));
                 }
                 t
+            } else if data.is_null() {
+                "历史记录加载中…".to_string()
             } else {
                 "暂无调用记录".to_string()
             };
@@ -7427,7 +7439,14 @@ impl NativeApp {
             let cost_sum = jf(&sum, "cost_usd");
             // v0.2.530：累计费用零值（无计费调用或未加载）降 muted，与「零值 KPI 弱化」口径统一；有费用仍为 ok 绿。
             let cost_tint = if cost_sum > 0.0 { col.ok() } else { col.muted };
-            let cost_sub = if st > 0 { format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))) } else { "暂无费用记录".to_string() };
+            // v0.2.533：未加载时费用副标题同步改标加载中，与「历史调用」副标题口径一致。
+            let cost_sub = if st > 0 {
+                format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens")))
+            } else if data.is_null() {
+                "历史记录加载中…".to_string()
+            } else {
+                "暂无费用记录".to_string()
+            };
             kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", cost_sum), &cost_sub, cost_tint);
         });
         let total = jint(&data, "total").max(0) as usize;
@@ -7989,7 +8008,8 @@ impl NativeApp {
             let pool_alive = jint(&stats, "alive").max(0);
             kpi(&mut cols[0], col, "代理总数", &group_num(pool_total), "全部来源", if pool_total > 0 { col.ink } else { col.muted });
             let alive_tint = if pool_total > 0 && pool_alive < pool_total { col.warn() } else if pool_total > 0 { col.ok() } else { col.muted };
-            let alive_sub = if pool_total > 0 { format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64) } else { "最近验证通过".to_string() };
+            // v0.2.533：出口池总数为 0 时存活副标题不再误称「最近验证通过」，改为「暂无出口数据」（与零值 KPI 弱化口径一致）。
+            let alive_sub = if pool_total > 0 { format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64) } else { "暂无出口数据".to_string() };
             kpi(&mut cols[1], col, "存活", &group_num(pool_alive), &alive_sub, alive_tint);
             let pool_cn = jint(&stats, "cn");
             let pool_fg = jint(&stats, "foreign");
