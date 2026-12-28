@@ -1199,7 +1199,7 @@ fn hbar_fill_w(frac: f32, track_w: f32, bar_floor: f32) -> f32 {
 /// v0.2.569：悬停浮层内行文本截断预算（纯逻辑，便于极窄浮层回归）—— max(w − pad, floor)；
 /// w 非有限回落 floor（旧式 NaN 经 max 得 NaN 带进 fit_text 与实测宽复检比较）。
 /// 常规有限输入与 hbar 浮层读数 / 提示 / 第三行及 traffic 明细浮层第三行旧内联表达式逐位一致。
-fn tip_inner_budget(w: f32, pad: f32, floor: f32) -> f32 {
+pub(super) fn tip_inner_budget(w: f32, pad: f32, floor: f32) -> f32 {
     if !w.is_finite() || !pad.is_finite() || !floor.is_finite() {
         return if floor.is_finite() { floor } else { 0.0 };
     }
