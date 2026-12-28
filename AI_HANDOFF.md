@@ -69623,4 +69623,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.682.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`198b4102f6ca7b3a8feae537e3f485931bc9bd18`（tree `3fe28de2b9f92f7060e96e4edb3a9b0b653bf417`）；标签 `v0.2.579`（annotated tag 对象 `a4e0d1d22ab61062b85f626e7ba63934aeb7caf6`）。
+- GitHub Actions：CI run `52385325582` — build 成功（success），产物已发布。
+- Release `501480944`：
+  - `RelayGateway-v0.2.579-Setup.exe`：15450125 B（asset id 960910160）。
+  - `relay-gateway-v0.2.579-windows-x64.zip`：36134032 B（asset id 960910158）。
+- 本机安装：旧进程 pid 1272（子进程 15336,15436）→ 新进程 pid 18164，WorkingSet 144.5 MB，窗口句柄 18547826，端口 8790 监听；health 版本 `0.2.579`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0，log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 18547826、CPU 采样 可见 2.3 / 最小化 0.0 / 恢复 2.0）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）/ 4884 smart_gateway.py（监听 8787）/ 16536 gateway_watchdog.py / 6280 codearts_bridge.py（8789）均存活；本轮安装只结束旧 relay-gateway 进程（旧 pid 1272，子进程 15336,15436），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52385325582`，build 任务 success）完成；测试按 #[test] 计数 gw-api 326（relay 58）/ gw-runtime 407 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen229.png`（1600×1000，已收回托盘）：监控与流水页、雅白云母主题、左下 Rust 引擎在线 v0.2.579（监听 127.0.0.1:8790，连续运行 2 分 06 秒）；最近调用 22（成功率 0.0% / 失败率 100.0%，成功 0 / 失败 22）、平均延迟 330 ms（首字流式 0 ms）、Token 0（输入 0 输出 0）、签到状态 0 / 28,932（失败 0、运行中 否）；筛选命中 22 条，列表 sensenova-6.8-flash 各账号 53–79 ms 失败红标正常（个别 218 ms），侧栏 1.2 万 / 1.4 万 / 3,230 / 3,905，界面无回归。
+- 本版内容（§4.682.2）：A 图表：ovcharts.rs 411084 B 5893 行（56 -> 57 测试），新增 v579_hbar_loc_budget；ovmods.rs 396799 B 5425 行（51 -> 52 测试），新增 v579_side_val_budget。B 子页面：ui.rs 792873 B 13053 行（25 -> 26 测试），新增 v579_shown_frac；extra.rs 227501 B 3259 行（24 -> 25 测试），新增 v579_row_pct。C 后端：gw-api history.rs 60822 B 1346 行（17 -> 19 测试），新增 v579_ratio_pct_1dp 与 v579_avg_rate_2dp；gw-runtime state.rs 61696 B 1509 行（24 -> 25 测试），新增 v579_smoothed_rate_lap。
+- 安装后 exe：26040320 B 2026-12-29 05:10:58 sha256 653DF89BB3E8CE2B56E5E93F13648D33266B67451B84172593FAFC5073896020。
