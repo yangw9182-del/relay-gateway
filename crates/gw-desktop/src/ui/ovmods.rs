@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.578：图表第八十二轮低风险打磨（复核 v0.2.577 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.577 未回退：v577_hero_st_fit（约 L1950）仍在原位、行为不变；
+//! - hero 入口密钥芯片文案截断预算抽成纯函数 v578_key_chip_budget：max(key_w − 40, 8)；
+//!   key_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 得无限预算）；
+//!   hero 改走该函数，常规有限宽逐位不变；
+//! - 新增纯逻辑单测 1 项 v578_key_chip_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.576：图表第八十轮低风险打磨（复核 v0.2.575 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.575 未回退：hero_act_budget（约 L1972）、connect_btn_w（约 L1983）、connect_btn_label_budget（约 L1994）均在原位、行为不变；
 //! - hero 首枚状态胶囊宽抽成纯函数 hero_st_pill_w：min(st_w, max(left_max − lx, 24))；
@@ -929,7 +935,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
     // v0.2.534：同地址芯片 —— 密钥预算下限 8px（旧式 key_w < 40 时为负预算）；fit_text 保底输出实测宽仍超出则省略。
-    let k_budget: f32 = (key_w - 40.0).max(8.0);
+    // v0.2.578：密钥芯片文案预算走纯函数 v578_key_chip_budget（常规有限宽逐位不变；非有限回落 8px）。
+    let k_budget: f32 = v578_key_chip_budget(key_w);
     let k_raw = fit_text(p, &key_txt, k_budget, &kf);
     let kshow: String = if pt::tw(p, &k_raw, &kf) <= k_budget { k_raw } else { String::new() };
     p.text(Pos2::new(kr.min.x + 29.0, k_cy), Align2::LEFT_CENTER, &kshow, kf, chip_fg);
@@ -1953,6 +1960,17 @@ fn v577_hero_st_fit(st_pill_w: f32) -> f32 {
     }
     let b = (st_pill_w - 22.0).max(0.0);
     if b.is_finite() { b } else { 0.0 }
+}
+
+/// v0.2.578：hero 入口密钥芯片文案截断预算（纯逻辑，便于极窄密钥芯片 / 退化输入回归）—— max(key_w − 40, 8)；
+/// key_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 得无限预算）；
+/// 常规有限 key_w（含低于 48px 极窄密钥芯片同样夹到下限 8）与 hero 旧内联 `(key_w - 40.0).max(8.0)` 逐位一致。
+fn v578_key_chip_budget(key_w: f32) -> f32 {
+    if !key_w.is_finite() {
+        return 8.0;
+    }
+    let b = (key_w - 40.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
 }
 
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
@@ -5341,5 +5359,29 @@ mod tests {
         // 极值有限：f32::MAX − 22 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 0。
         assert_eq!(v577_hero_st_fit(f32::MAX), f32::MAX);
         assert_eq!(v577_hero_st_fit(-f32::MAX), 0.0);
+    }
+
+    #[test]
+    fn v578_key_chip_budget_bounds() {
+        // v578_key_chip_budget：常规有限 —— key_w 120 → 80；80 → 40；48 → 8 恰在下限；47 → 7 夹到 8。
+        assert_eq!(v578_key_chip_budget(120.0), 80.0);
+        assert_eq!(v578_key_chip_budget(80.0), 40.0);
+        assert_eq!(v578_key_chip_budget(48.0), 8.0);
+        assert_eq!(v578_key_chip_budget(47.0), 8.0);
+        // 小数：100.5 − 40 = 60.5 原样；40.25 − 40 = 0.25 夹到 8。
+        assert!((v578_key_chip_budget(100.5) - 60.5).abs() < 1e-6);
+        assert_eq!(v578_key_chip_budget(40.25), 8.0);
+        // 极窄 / 负宽：40 → 0 夹到 8；16 → −24 夹到 8；0 → −40 夹到 8；−30 → −70 夹到 8。
+        assert_eq!(v578_key_chip_budget(40.0), 8.0);
+        assert_eq!(v578_key_chip_budget(16.0), 8.0);
+        assert_eq!(v578_key_chip_budget(0.0), 8.0);
+        assert_eq!(v578_key_chip_budget(-30.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v578_key_chip_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 40 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(v578_key_chip_budget(f32::MAX), f32::MAX);
+        assert_eq!(v578_key_chip_budget(-f32::MAX), 8.0);
     }
 }

@@ -432,7 +432,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     // 改为紧跟「其余」列名、对齐首行行心（已绘至少一行才画），窄卡下不再贴底错位。
                     if all_w > 0.0 && total > 0.0 && drawn_n2 > 0 {
                         let ry = lr.min.y + hdr_h + 4.0 + row_h * 0.5;
-                        let rest_txt = format!("{:.1}%", (rest_v / total * 100.0).clamp(0.0, 100.0));
+                        // v0.2.578：其余列合计占比走纯函数 v578_donut_rest_pct（常规与旧式逐位一致，非有限 / total ≤ 0 归 0）。
+                        let rest_txt = format!("{:.1}%", v578_donut_rest_pct(rest_v, total));
                         p.text(
                             Pos2::new(lr.max.x - 8.0, ry - 1.0),
                             Align2::RIGHT_CENTER,
@@ -2359,6 +2360,21 @@ fn v577_route_fail_pct(has_pct: bool, fail_pct: f64, fail_n: f64, att: f64) -> f
     if q.is_finite() { q } else { 0.0 }
 }
 
+/// v0.2.578：环形图例「其余」列读数占比（百分比）—— 常规沿用 `(rest_v / total * 100).clamp(0, 100)` 逐位不变
+/// （rest 25 / total 100 → 25；rest 1 / total 3 → 1 / 3 × 100；rest 150 / total 100 → 夹到 100；rest 负值 → 0）；
+/// rest_v / total 非有限、total ≤ 0 或结果非有限时归 0（不再把 NaN 百分比传入「其余」列读数文案）。
+fn v578_donut_rest_pct(rest_v: f64, total: f64) -> f64 {
+    if !rest_v.is_finite() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let q = rest_v / total * 100.0;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q.clamp(0.0, 100.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3164,5 +3180,35 @@ mod tests {
         for &(fail_n, att) in &[(2.0, 10.0), (1.0, 3.0), (7.0, 9.0), (0.0, 4.0), (11.0, 4.0)] {
             assert_eq!(v577_route_fail_pct(false, 0.0, fail_n, att), fail_n / att * 100.0);
         }
+    }
+
+    #[test]
+    fn v578_donut_rest_pct_branches() {
+        // 常规：rest 25 / total 100 → 25；rest 1 / total 3 → 1 / 3 × 100；rest 0 → 0；rest 150 / total 100 → 夹到 100。
+        assert_eq!(v578_donut_rest_pct(25.0, 100.0), 25.0);
+        assert_eq!(v578_donut_rest_pct(1.0, 3.0), 1.0 / 3.0 * 100.0);
+        assert_eq!(v578_donut_rest_pct(0.0, 100.0), 0.0);
+        assert_eq!(v578_donut_rest_pct(150.0, 100.0), 100.0);
+        // 负剩余 → 托到 0（与旧式 clamp(0, 100) 一致）。
+        assert_eq!(v578_donut_rest_pct(-5.0, 100.0), 0.0);
+        // 与旧式逐位一致（常规有限）：`(rest / total * 100).clamp(0, 100)`。
+        for &(rest, total) in &[(3.0, 12.0), (7.0, 9.0), (1.0, 7.0), (19.0, 57.0), (100.0, 100.0)] {
+            assert_eq!(v578_donut_rest_pct(rest, total), (rest / total * 100.0).clamp(0.0, 100.0));
+        }
+        // total ≤ 0 → 0（不再 0 / 0 得 NaN 或负占比）。
+        assert_eq!(v578_donut_rest_pct(5.0, 0.0), 0.0);
+        assert_eq!(v578_donut_rest_pct(5.0, -100.0), 0.0);
+        // 非有限 rest / total → 0（旧版 NaN.clamp 仍为 NaN）。
+        assert_eq!(v578_donut_rest_pct(f64::NAN, 100.0), 0.0);
+        assert_eq!(v578_donut_rest_pct(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(v578_donut_rest_pct(f64::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v578_donut_rest_pct(25.0, f64::NAN), 0.0);
+        assert_eq!(v578_donut_rest_pct(25.0, f64::INFINITY), 0.0);
+        assert_eq!(v578_donut_rest_pct(25.0, f64::NEG_INFINITY), 0.0);
+        // 极小正 total 叠除溢出 +∞ → 0；极大 rest / 极小 total 溢出 → 0；极大有限常规不溢出。
+        assert_eq!(v578_donut_rest_pct(25.0, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v578_donut_rest_pct(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v578_donut_rest_pct(f64::MAX, f64::MAX), 100.0);
+        assert_eq!(v578_donut_rest_pct(1.0, 2.0), 50.0);
     }
 }

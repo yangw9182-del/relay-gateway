@@ -2398,7 +2398,8 @@ impl NativeApp {
         // v0.2.577：淡入三次缓动走纯函数 v577_toast_ease（常规逐位一致，非有限已过秒数归 0）。
         let ease = v577_toast_ease(t);
         let out_a = ((LIFE - t) / 0.14).clamp(0.0, 1.0);
-        let out_e = out_a * out_a;
+        // v0.2.578：淡出平方系数走纯函数 v578_toast_out_fade（常规逐位一致，非有限 / 寿命 ≤ 0 归 0）。
+        let out_e = v578_toast_out_fade(t, LIFE);
         if anim < 1.0 || out_a < 1.0 {
             ctx.request_repaint();
         } else {
@@ -4511,6 +4512,18 @@ fn v577_toast_ease(elapsed: f32) -> f32 {
     let anim = (elapsed / 0.16).clamp(0.0, 1.0);
     let e = 1.0 - (1.0 - anim) * (1.0 - anim) * (1.0 - anim);
     if e.is_finite() { e } else { 0.0 }
+}
+
+/// v0.2.578：顶部 Toast 淡出平方系数 —— 常规沿用 `out_a = ((寿命 − 已过秒数) / 0.14).clamp(0, 1)`、`out_e = out_a²`
+/// （寿命 4.5、t = 0 → 1；t = 4.36 → (0.14 / 0.14)² = 1；t = 4.43 → (0.07 / 0.14)² = 0.25；t ≥ 4.5 → 0）；
+/// 已过秒数 / 寿命非有限、寿命 ≤ 0 或结果非有限时归 0（不再把 NaN 传入整体不透明度与淡出重绘判定）。
+fn v578_toast_out_fade(elapsed: f32, life: f32) -> f32 {
+    if !elapsed.is_finite() || !life.is_finite() || life <= 0.0 {
+        return 0.0;
+    }
+    let out_a = ((life - elapsed) / 0.14).clamp(0.0, 1.0);
+    let out_e = out_a * out_a;
+    if out_e.is_finite() { out_e } else { 0.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -12953,5 +12966,40 @@ mod tests {
         assert_eq!(v577_toast_ease(f32::NAN), 0.0);
         assert_eq!(v577_toast_ease(f32::INFINITY), 0.0);
         assert_eq!(v577_toast_ease(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v578_toast_out_fade_branches() {
+        // 常规（寿命 4.5 / 淡出窗 0.14）：t = 0 → 1；t = 4.34 → 1；t = 4.5 → 0。
+        assert_eq!(v578_toast_out_fade(0.0, 4.5), 1.0);
+        assert_eq!(v578_toast_out_fade(4.34, 4.5), 1.0);
+        assert_eq!(v578_toast_out_fade(4.5, 4.5), 0.0);
+        // 淡出中段：t = 4.43 → (0.07 / 0.14)² = 0.25（f32 容差比较）；t = 4.4 → 平方单调介于 0 与 1。
+        assert!((v578_toast_out_fade(4.43, 4.5) - 0.25).abs() < 1.0e-4);
+        let mid = v578_toast_out_fade(4.4, 4.5);
+        assert!(mid > 0.0 && mid < 1.0);
+        // 超过寿命 → 0；负秒数 → 夹到 1。
+        assert_eq!(v578_toast_out_fade(5.0, 4.5), 0.0);
+        assert_eq!(v578_toast_out_fade(-1.0, 4.5), 1.0);
+        // 与旧式逐位一致：`((life − t) / 0.14).clamp(0, 1)` 的平方。
+        for &t in &[0.0_f32, 1.0, 4.0, 4.36, 4.4, 4.45, 4.5] {
+            let a = ((4.5 - t) / 0.14).clamp(0.0, 1.0);
+            assert_eq!(v578_toast_out_fade(t, 4.5), a * a);
+        }
+        // 非有限秒数 / 寿命，或寿命 ≤ 0 → 归 0（旧版 NaN 会传入整体不透明度）。
+        assert_eq!(v578_toast_out_fade(f32::NAN, 4.5), 0.0);
+        assert_eq!(v578_toast_out_fade(4.43, 0.14), 0.0);
+        assert_eq!(v578_toast_out_fade(0.0, 0.0), 0.0);
+        assert_eq!(v578_toast_out_fade(f32::INFINITY, 4.5), 0.0);
+        assert_eq!(v578_toast_out_fade(f32::NEG_INFINITY, 4.5), 0.0);
+        assert_eq!(v578_toast_out_fade(4.4, f32::NAN), 0.0);
+        assert_eq!(v578_toast_out_fade(4.4, f32::INFINITY), 0.0);
+        assert_eq!(v578_toast_out_fade(4.4, f32::NEG_INFINITY), 0.0);
+        assert_eq!(v578_toast_out_fade(4.4, 0.0), 0.0);
+        assert_eq!(v578_toast_out_fade(4.4, -1.0), 0.0);
+        // 极大有限寿命 t = 0 → 差 f32::MAX → 夹到 1；极小正寿命 1e-45、t = 0 → 平方下溢归 0（有限，不产生 NaN）。
+        assert_eq!(v578_toast_out_fade(0.0, f32::MAX), 1.0);
+        let tiny = v578_toast_out_fade(0.0, 1.0e-45);
+        assert!(tiny.is_finite() && (0.0..=1.0).contains(&tiny));
     }
 }

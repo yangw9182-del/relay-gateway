@@ -5,6 +5,7 @@
 //! 让 `/api/stats/matrix` 与 `/api/stats/tokentrend` 与 Python 版保持同构。
 //!
 //! v0.2.570：`stats_history.json` 解析抽成 `parse_history_map` 并先剥 UTF-8 BOM（带 BOM 的合法历史不再整份丢弃），空白/无 BOM 逐字节沿用旧行为。
+//! v0.2.578：生成 / 端到端 TPS 内联式抽成 `v578_tps_from_tokens_ms`（常规正数逐位不变，非有限或非正耗时按 0）。
 
 use std::collections::{HashMap, VecDeque};
 use serde_json::{json, Value};
@@ -194,6 +195,25 @@ fn parse_history_map(raw: &[u8]) -> Option<HashMap<String, [u64; 2]>> {
         return None;
     }
     serde_json::from_slice::<HashMap<String, [u64; 2]>>(raw).ok()
+}
+
+/// v0.2.578：Token 吞吐（TPS = tokens × 1000 / 毫秒，保留两位小数）。
+/// 任一输入非有限或任一耗时（毫秒分母）非正返回 0.0；计算或四舍五入后非有限返回 0.0。
+/// 正常正有限输入与旧内联式 `(tokens * 1000 / ms * 100).round() / 100` 逐位一致。
+fn v578_tps_from_tokens_ms(tokens: f64, ms: f64) -> f64 {
+    if !tokens.is_finite() || !ms.is_finite() || tokens <= 0.0 || ms <= 0.0 {
+        return 0.0;
+    }
+    let raw = tokens * 1000.0 / ms;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let v = (raw * 100.0).round() / 100.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 impl HistStore {
@@ -393,16 +413,9 @@ impl HistStore {
         let p_ttft = if m.primary_ttft_n > 0 { m.primary_ttft_sum_ms / m.primary_ttft_n } else { 0 };
         let o_ttft = if m.other_ttft_n > 0 { m.other_ttft_sum_ms / m.other_ttft_n } else { 0 };
         let ok_avg = if m.ok_lat_n > 0 { m.ok_lat_sum_ms / m.ok_lat_n } else { 0 };
-        let gen_tps = if m.gen_ms_sum > 0 && m.comp_tokens > 0 {
-            ((m.comp_tokens as f64) * 1000.0 / (m.gen_ms_sum as f64) * 100.0).round() / 100.0
-        } else {
-            0.0
-        };
-        let e2e_tps = if m.ok_lat_sum_ms > 0 && m.comp_tokens > 0 {
-            ((m.comp_tokens as f64) * 1000.0 / (m.ok_lat_sum_ms as f64) * 100.0).round() / 100.0
-        } else {
-            0.0
-        };
+        // v0.2.578：生成 / 端到端 TPS 改走 v578_tps_from_tokens_ms（常规正数结果逐位不变，非有限按 0）。
+        let gen_tps = v578_tps_from_tokens_ms(m.comp_tokens as f64, m.gen_ms_sum as f64);
+        let e2e_tps = v578_tps_from_tokens_ms(m.comp_tokens as f64, m.ok_lat_sum_ms as f64);
         let fail_req = m.rec_ok.saturating_add(m.final_fail);
         // v0.2.500（仅新增字段，向后兼容）：
         // - fail / fail_pct：尝试级失败数与失败率（= 100 - success_pct），方便画仪表盘；
@@ -507,16 +520,8 @@ impl HistStore {
             0
         };
         let ok_avg = if rm.ok_lat_n > 0 { rm.ok_lat_sum_ms / rm.ok_lat_n } else { 0 };
-        let gen_tps = if rm.gen_ms_sum > 0 && rm.comp_tokens > 0 {
-            ((rm.comp_tokens as f64) * 1000.0 / (rm.gen_ms_sum as f64) * 100.0).round() / 100.0
-        } else {
-            0.0
-        };
-        let e2e_tps = if rm.ok_lat_sum_ms > 0 && rm.comp_tokens > 0 {
-            ((rm.comp_tokens as f64) * 1000.0 / (rm.ok_lat_sum_ms as f64) * 100.0).round() / 100.0
-        } else {
-            0.0
-        };
+        let gen_tps = v578_tps_from_tokens_ms(rm.comp_tokens as f64, rm.gen_ms_sum as f64);
+        let e2e_tps = v578_tps_from_tokens_ms(rm.comp_tokens as f64, rm.ok_lat_sum_ms as f64);
         let mut lats: Vec<u32> = rm.ok_lats.iter().copied().collect();
         lats.sort_unstable();
         let fail_req = rm.rec_ok.saturating_add(rm.final_fail);
@@ -1195,5 +1200,44 @@ mod tests {
         assert!(parse_history_map("\u{feff}  ".as_bytes()).is_none());
         assert!(parse_history_map("\u{feff}{not json".as_bytes()).is_none());
         assert!(parse_history_map(b"{\"a\":1}").is_none());
+    }
+
+    // ---------- v0.2.578：生成 / 端到端 TPS 抽成纯函数 v578_tps_from_tokens_ms ----------
+
+    #[test]
+    fn v578_tps_from_tokens_ms_matches_inline_formula_and_guards_edges() {
+        use super::v578_tps_from_tokens_ms;
+        // 正常值：与旧内联式 (tokens * 1000 / ms * 100).round() / 100 逐位一致。
+        assert_eq!(v578_tps_from_tokens_ms(100.0, 1000.0), 100.0);
+        assert_eq!(v578_tps_from_tokens_ms(50.0, 2000.0), 25.0);
+        assert_eq!(v578_tps_from_tokens_ms(3.0, 2000.0), 1.5);
+        assert_eq!(v578_tps_from_tokens_ms(1.0, 3.0), 333.33);
+        assert_eq!(v578_tps_from_tokens_ms(1.0, 6.0), 166.67);
+        assert_eq!(v578_tps_from_tokens_ms(7.0, 3.0), 2333.33);
+        assert_eq!(v578_tps_from_tokens_ms(1.0, 7.0), 142.86);
+        assert_eq!(v578_tps_from_tokens_ms(2.0, 3.0), 666.67);
+        // 零令牌 / 零耗时 / 负耗时：一律返回 0.0（旧 else 分支口径）。
+        assert_eq!(v578_tps_from_tokens_ms(0.0, 1000.0), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(100.0, 0.0), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(100.0, -50.0), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(-1.0, 1000.0), 0.0);
+        // 非有限输入：一律 0.0，不让 NaN / Inf 进入 JSON（serde 会序列化成 null）。
+        assert_eq!(v578_tps_from_tokens_ms(f64::NAN, 1000.0), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(100.0, f64::NAN), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(f64::INFINITY, 1000.0), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(100.0, f64::INFINITY), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(f64::NEG_INFINITY, 1000.0), 0.0);
+        assert_eq!(v578_tps_from_tokens_ms(100.0, f64::NEG_INFINITY), 0.0);
+        // 极大计数：常规分母下结果仍有限；极端比值溢出时回落 0.0。
+        let big = v578_tps_from_tokens_ms(u64::MAX as f64, 1000.0);
+        assert_eq!(big, (((u64::MAX as f64) * 1000.0 / 1000.0 * 100.0).round()) / 100.0);
+        assert!(big.is_finite());
+        let overflow = v578_tps_from_tokens_ms(f64::MAX, 1.0e-300);
+        assert_eq!(overflow, 0.0);
+        // 端到端：空指标旧口径 gen_tps / e2e_tps 均为 0.0。
+        let m = RouteMetric::default();
+        let v = HistStore::overall_from_metric(&m, &[]);
+        assert_eq!(v["gen_tps"], 0.0);
+        assert_eq!(v["e2e_tps"], 0.0);
     }
 }

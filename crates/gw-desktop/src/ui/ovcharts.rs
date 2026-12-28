@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.578：图表第八十二轮低风险打磨（复核 v0.2.577 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.577 未回退：v577_empty_pill_w（约 L4030）仍在原位、行为不变；
+//! - 读数条（stat_strip）窄宽退化分支的标签可用宽抽成纯函数 v578_stat_lab_avail：
+//!   max(right − (x + sep + dot_w) − 2 − reserve, 0)；任一输入非有限或结果非有限回落 0px
+//!   （旧式 NaN 经 max 透传 NaN 标签预算进 fit_text，+Inf 把无限预算带进截断标签）；
+//!   stat_strip 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v578_stat_lab_avail_bounds，不引入 egui 运行期依赖。
 //! v0.2.576：图表第八十轮低风险打磨（复核 v0.2.575 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.575 未回退：hbar_tip_h（约 L1873）、hbar_tip_y（约 L1886）均在原位、行为不变；
 //! - 条形图（hbar）条体末端光点半径抽成纯函数 hbar_dot_r：min(bar_h × 0.5, w × 0.5) 下限 1.5px；
@@ -1075,7 +1082,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                 // 只要当前列还能容纳「色点 + 标签前缀」就做退化留位：画信标 + 截断标签，值省略。
                 // v0.2.529：单个「…」约 10px 宽，旧式 lab_avail ≥ 10px 时 fit_text 只能返回「…」本身，
                 // 退化标签与省略号并排成「… …」且信标后空白；标签最小门槛提到 18px（≥ 两字 + 省略号），放不下则不占位只留「…」。
-                let lab_avail = (right - (x + sep + dot_w) - 2.0 - reserve).max(0.0);
+                // v0.2.578：标签可用宽走纯函数 v578_stat_lab_avail（常规有限输入逐位不变；非有限回落 0px）。
+                let lab_avail = v578_stat_lab_avail(right, x, sep, dot_w, reserve);
                 if lab_avail >= if tight { 18.0 } else { 14.0 } {
                     let ltxt = super::ov::fit_text(p, label, lab_avail, &fl);
                     let lw2 = pt::tw(p, &ltxt, &fl);
@@ -4000,6 +4008,23 @@ fn v577_empty_pill_w(tw: f32, rect_w: f32) -> f32 {
     if cw.is_finite() { cw } else { 12.0 }
 }
 
+/// v0.2.578：读数条窄宽降级分支的标签可用宽（纯逻辑，便于极窄读数条 / 退化输入回归）——
+/// max(right − (x + sep + dot_w) − 2 − reserve, 0)；任一输入非有限或结果非有限回落 0px
+/// （旧式 not a number 经 max 透传进 fit_text，+Inf 把无限预算带进截断标签）。
+/// 常规有限输入与 stat_strip 旧内联 `(right - (x + sep + dot_w) - 2.0 - reserve).max(0.0)` 逐位一致。
+fn v578_stat_lab_avail(right: f32, x: f32, sep: f32, dot_w: f32, reserve: f32) -> f32 {
+    if !right.is_finite()
+        || !x.is_finite()
+        || !sep.is_finite()
+        || !dot_w.is_finite()
+        || !reserve.is_finite()
+    {
+        return 0.0;
+    }
+    let b = (right - (x + sep + dot_w) - 2.0 - reserve).max(0.0);
+    if b.is_finite() { b } else { 0.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -5795,5 +5820,35 @@ mod tests {
         assert_eq!(v577_empty_pill_w(60.0, f32::MAX), 92.0);
         assert_eq!(v577_empty_pill_w(-f32::MAX, 300.0), 12.0);
         assert_eq!(v577_empty_pill_w(f32::MAX, -f32::MAX), 12.0);
+    }
+
+    #[test]
+    fn v578_stat_lab_avail_bounds() {
+        // v578_stat_lab_avail：常规有限 —— right 200、x 100、sep 15、dot_w 10、reserve 0 → 200 − 125 − 2 − 0 = 73。
+        assert_eq!(v578_stat_lab_avail(200.0, 100.0, 15.0, 10.0, 0.0), 73.0);
+        // 显式预留 ell_w 16：200 − 125 − 2 − 16 = 57；紧排 sep 8：200 − 118 − 2 − 16 = 64。
+        assert_eq!(v578_stat_lab_avail(200.0, 100.0, 15.0, 10.0, 16.0), 57.0);
+        assert_eq!(v578_stat_lab_avail(200.0, 100.0, 8.0, 10.0, 16.0), 64.0);
+        // 小数：right 120.5、x 40.25、sep 8、dot_w 10、reserve 16 → 120.5 − 58.25 − 2 − 16 = 44.25 原样。
+        assert!((v578_stat_lab_avail(120.5, 40.25, 8.0, 10.0, 16.0) - 44.25).abs() < 1e-6);
+        // 极窄 / 负值：right 50、x 100 → 负差夹到 0；right 100、x 60、sep 15、dot_w 10、reserve 16 → −3 夹到 0；
+        // 全零 → −2 夹到 0；负 x 使可用宽充足时原样保留。
+        assert_eq!(v578_stat_lab_avail(50.0, 100.0, 15.0, 10.0, 0.0), 0.0);
+        assert_eq!(v578_stat_lab_avail(100.0, 60.0, 15.0, 10.0, 16.0), 0.0);
+        assert_eq!(v578_stat_lab_avail(0.0, 0.0, 0.0, 0.0, 0.0), 0.0);
+        assert_eq!(v578_stat_lab_avail(200.0, -30.0, 15.0, 10.0, 0.0), 203.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v578_stat_lab_avail(v, 100.0, 15.0, 10.0, 0.0), 0.0);
+            assert_eq!(v578_stat_lab_avail(200.0, v, 15.0, 10.0, 0.0), 0.0);
+            assert_eq!(v578_stat_lab_avail(200.0, 100.0, v, 10.0, 0.0), 0.0);
+            assert_eq!(v578_stat_lab_avail(200.0, 100.0, 15.0, v, 0.0), 0.0);
+            assert_eq!(v578_stat_lab_avail(200.0, 100.0, 15.0, 10.0, v), 0.0);
+        }
+        // 极值有限：right = f32::MAX、其余常规 → MAX − 25 − 2 = MAX 仍有限 → 原样；right = −f32::MAX → 夹到 0；
+        // x = f32::MAX、right 200 → 负差夹到 0。
+        assert_eq!(v578_stat_lab_avail(f32::MAX, 100.0, 15.0, 10.0, 0.0), f32::MAX);
+        assert_eq!(v578_stat_lab_avail(-f32::MAX, 100.0, 15.0, 10.0, 0.0), 0.0);
+        assert_eq!(v578_stat_lab_avail(200.0, f32::MAX, 15.0, 10.0, 0.0), 0.0);
     }
 }

@@ -4,6 +4,7 @@
 //! 这样即便 16000 组 × 16000 账号的全池扫描也能在亚毫秒级完成。
 //!
 //! v0.2.570：`mask_proxy_label` 入口抽成 `trim_proxy_label_input`，先 trim 再剥前导 UTF-8 BOM 并再 trim；常规代理串逐字节不变。
+//! v0.2.578：`AcctState::health_factor` 内联式抽成 `v578_health_factor_of`（正常计数逐位不变，非有限 / 负值走中性守卫）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -74,6 +75,29 @@ pub struct AcctState {
     pub last_ms: AtomicU64,
 }
 
+/// v0.2.578：近 10 分钟成功率映射到 [0.5, 1.0] 的加权因子（纯函数，便于极端输入回归）。
+///
+/// 正常有限输入与旧内联式 `0.5 + 0.5 * clamp((ok - fail) / max(1, ok), -1, 1)` 逐位一致；
+/// 任一输入非有限返回中性 0.5；负计数按 0 处理（再走同一公式）；结果非有限回落 0.5。
+fn v578_health_factor_of(ok: f64, fail: f64) -> f64 {
+    if !ok.is_finite() || !fail.is_finite() {
+        return 0.5;
+    }
+    let ok = if ok > 0.0 { ok } else { 0.0 };
+    let fail = if fail > 0.0 { fail } else { 0.0 };
+    let denom = ok.max(1.0);
+    let ratio = (ok - fail) / denom;
+    if !ratio.is_finite() {
+        return 0.5;
+    }
+    let f = 0.5 + 0.5 * ratio.clamp(-1.0, 1.0);
+    if f.is_finite() {
+        f
+    } else {
+        0.5
+    }
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -138,8 +162,8 @@ impl AcctState {
         let w = self.window.lock();
         let (ok, fail) = w.totals();
         drop(w);
-        let ratio = (ok as f64 - fail as f64) / (ok.max(1) as f64);
-        0.5 + 0.5 * ratio.clamp(-1.0, 1.0)
+        // v0.2.578：内联式抽成 v578_health_factor_of（非有限 / 负值走中性守卫）。
+        v578_health_factor_of(ok as f64, fail as f64)
     }
 
     /// 该账号是否被判定为"没有这个模型"。
@@ -1388,5 +1412,41 @@ mod tests {
             mask_proxy_label(Some("\u{feff}http://1.2.3.4:8080")),
             "http://1.2.3.4:8080"
         );
+    }
+
+    // ---------- v0.2.578：健康度加权因子抽成纯函数 v578_health_factor_of ----------
+
+    #[test]
+    fn v578_health_factor_of_matches_inline_formula_and_guards_non_finite() {
+        use super::{v578_health_factor_of, AcctState};
+        // 正常值：与旧内联式 0.5 + 0.5 * clamp((ok - fail) / max(1, ok), -1, 1) 逐位一致。
+        assert_eq!(v578_health_factor_of(0.0, 0.0), 0.5);
+        assert_eq!(v578_health_factor_of(1.0, 0.0), 1.0);
+        assert_eq!(v578_health_factor_of(4.0, 0.0), 1.0);
+        assert_eq!(v578_health_factor_of(0.0, 1.0), 0.0);
+        assert_eq!(v578_health_factor_of(1.0, 1.0), 0.5);
+        assert_eq!(v578_health_factor_of(3.0, 1.0), 0.5 + 0.5 * (2.0 / 3.0));
+        assert_eq!(v578_health_factor_of(10.0, 2.0), 0.9);
+        assert_eq!(v578_health_factor_of(2.0, 2.0), 0.5);
+        assert_eq!(v578_health_factor_of(5.0, 8.0), 0.5 + 0.5 * (-3.0 / 5.0));
+        // 极大计数：比值仍有限且落在 [0, 1] 区间，不溢出、不出 NaN。
+        let m = u64::MAX as f64;
+        let big_ok = v578_health_factor_of(m, m);
+        assert!(big_ok.is_finite() && (0.0..=1.0).contains(&big_ok));
+        let big_fail = v578_health_factor_of(0.0, m);
+        assert_eq!(big_fail, 0.0);
+        // 非有限与负值：非有限返回中性 0.5，负计数按 0 处理。
+        assert_eq!(v578_health_factor_of(f64::NAN, 0.0), 0.5);
+        assert_eq!(v578_health_factor_of(0.0, f64::NAN), 0.5);
+        assert_eq!(v578_health_factor_of(f64::INFINITY, 0.0), 0.5);
+        assert_eq!(v578_health_factor_of(0.0, f64::INFINITY), 0.5);
+        assert_eq!(v578_health_factor_of(f64::NEG_INFINITY, 0.0), 0.5);
+        assert_eq!(v578_health_factor_of(0.0, f64::NEG_INFINITY), 0.5);
+        assert_eq!(v578_health_factor_of(-2.0, 0.0), 0.5);
+        assert_eq!(v578_health_factor_of(0.0, -5.0), 0.5);
+        assert_eq!(v578_health_factor_of(-1.0, -1.0), 0.5);
+        // 端到端：新账号（无样本）健康因子保持旧口径 0.5。
+        let st = AcctState::new("hf-new");
+        assert_eq!(st.health_factor(), 0.5);
     }
 }
