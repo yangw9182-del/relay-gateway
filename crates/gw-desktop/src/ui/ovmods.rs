@@ -22,6 +22,13 @@
 //!   traffic 明细浮层改走两函数，常规有限输入逐位不变；
 //! - ops 网格列数抽成纯函数 ops_grid_cols（宽 ≥ 880 → 6、≥ 560 → 3、其余 2；NaN 比较恒 false 回落 2 列），ops 改走该函数，常规宽度逐位不变；
 //! - 新增纯逻辑单测 2 项 v562_traffic_tip_half_budgets / v562_ops_grid_cols_bounds，不引入 egui 运行期依赖。
+//! v0.2.563：图表第六十七轮低风险打磨（复核 v0.2.562 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.562 未回退：traffic_tip_half_l（约 L1387）、traffic_tip_half_r（约 L1397）、ops_grid_cols（约 L1424）均在原位、行为不变；
+//! - traffic 明细悬停浮层首行左右列预算业务外输入保护：traffic_tip_half_l / traffic_tip_half_r 的 `w.is_nan()` 判定扩为 `!w.is_finite()`
+//!   （NaN / ±Inf 统一回落 16px；旧式 w = +Inf 会算出 +Inf 预算带进 fit_text 与文字坐标），常规有限输入逐位不变；
+//! - ops 条形视图旁注读数卡值列 / 键列宽预算抽成纯函数 ops_side_vt_budget（min(max(card_w×0.56, 30), max(card_w−46, 16))，
+//!   非有限 card_w 回落 16px）与 ops_side_k_budget（card_w−28−vw 下限 18px，card_w / vw 非有限回落 18px）：旁注卡绘制改走两函数，常规宽度逐位不变；
+//! - 新增纯逻辑单测 2 项 v563_traffic_tip_half_nonfinite_guards / v563_ops_side_budgets_bounds，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：pct_clamp（约 L1182-1189）、traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits /
 //!   detail_tip_cmp_fits（约 L1240-1253）、sla_share_rest（约 L1257-1259）、sla_fail_show（约 L1264-1271）均在原位、行为不变；
@@ -1378,7 +1385,8 @@ fn ops_tile_geom(avail_w: f32, avail_h: f32, cols: usize, rows: usize, gap: f32)
 /// v0.2.562：traffic 明细悬停浮层首行左列（时间）预算（纯逻辑，便于单测）—— (w − 16) × 0.42 夹在 [30, max(w − 16 − 20, 16)]；
 /// w 为 NaN 时回落最小内宽 16px（旧内联 NaN 预算会带进 fit_text 与文字坐标）；常规有限输入与旧内联逐位一致。
 fn traffic_tip_half_l(w: f32) -> f32 {
-    if w.is_nan() {
+    // v0.2.563：NaN 判定扩为 !is_finite()，±Inf 同样回落 16px（旧式 +Inf 预算会带进 fit_text）。
+    if !w.is_finite() {
         return 16.0;
     }
     ((w - 16.0) * 0.42).max(30.0).min((w - 16.0 - 20.0).max(16.0))
@@ -1387,10 +1395,29 @@ fn traffic_tip_half_l(w: f32) -> f32 {
 /// v0.2.562：traffic 明细悬停浮层首行右列（总数）预算（纯逻辑，便于单测）—— 与 traffic_tip_half_l 配套：
 /// (w − 16) × 0.54 夹在 [40, max(w − 16 − half_l − 2, 16)]；w 为 NaN 时回落 16px；常规有限输入与旧内联逐位一致。
 fn traffic_tip_half_r(w: f32, half_l: f32) -> f32 {
-    if w.is_nan() {
+    // v0.2.563：同 traffic_tip_half_l，±Inf 一并回落 16px。
+    if !w.is_finite() {
         return 16.0;
     }
     ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0))
+}
+
+/// v0.2.563：ops 条形视图旁注读数卡值列宽预算（纯逻辑，便于单测）—— min(max(card_w×0.56, 30), max(card_w−46, 16))；
+/// card_w 非有限时回落 16px（旧内联 +Inf / NaN 会把 Inf / NaN 预算带进 fit_text）；常规有限宽度与旧内联逐位一致。
+fn ops_side_vt_budget(card_w: f32) -> f32 {
+    if !card_w.is_finite() {
+        return 16.0;
+    }
+    ((card_w * 0.56).max(30.0)).min((card_w - 46.0).max(16.0))
+}
+
+/// v0.2.563：ops 条形视图旁注读数卡键列宽预算（纯逻辑，便于单测）—— card_w − 18 − 6 − vw − 4 下限 18px；
+/// card_w / vw 非有限时回落 18px（旧内联 NaN 会带进 fit_text 与省略复检）；常规有限输入与旧内联逐位一致。
+fn ops_side_k_budget(card_w: f32, vw: f32) -> f32 {
+    if !card_w.is_finite() || !vw.is_finite() {
+        return 18.0;
+    }
+    (card_w - 18.0 - 6.0 - vw - 4.0).max(18.0)
 }
 
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
@@ -1901,10 +1928,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         // v0.2.522：极窄旁注卡（card_r.width 96–104px）下值宽预算上限须给键列留足 ≥ 18px ——
                         // 旧式 0.56·w 在 96px 卡取 53.8px（键列只剩 14.2px，被 max(18) 撑到 18px，键尾与值首重叠约 2px）；
                         // 值宽上限同时夹到 w − 18(左留) − 6(键值气口) − 18(键最小宽) − 4(右留) = w − 46，宽卡结果不变。
-                        let vt_budget = ((card_r.width() * 0.56).max(30.0)).min((card_r.width() - 46.0).max(16.0));
+                        // v0.2.563：值列 / 键列预算走纯函数 ops_side_vt_budget / ops_side_k_budget（常规逐位一致；非有限回落 16 / 18px）。
+                        let vt_budget = ops_side_vt_budget(card_r.width());
                         let vt = fit_text(p, v, vt_budget, vfont);
                         let vw = pt::tw(p, &vt, vfont);
-                        let k_budget = (card_r.width() - 18.0 - 6.0 - vw - 4.0).max(18.0);
+                        let k_budget = ops_side_k_budget(card_r.width(), vw);
                         // v0.2.541：极窄旁注卡（宽 96–99px，k_budget = 18–21px）下 fit_text 保底「单字 + …」约 21px 仍会压到右对齐值首 →
                         // 键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度像素不变。
                         let k_raw = fit_text(p, k, k_budget, &f_k);
@@ -3794,5 +3822,43 @@ mod tests {
         assert_eq!(ops_grid_cols(-100.0), 2);
         // NaN 比较恒 false → 回落 2 列。
         assert_eq!(ops_grid_cols(f32::NAN), 2);
+    }
+
+    #[test]
+    fn v563_traffic_tip_half_nonfinite_guards() {
+        // w 非有限（NaN / ±Inf）一律回落 16px：+Inf 不再算出 +Inf 预算，−Inf 不再走 (w−16)×0.42 的负值路径。
+        assert_eq!(traffic_tip_half_l(f32::INFINITY), 16.0);
+        assert_eq!(traffic_tip_half_l(f32::NEG_INFINITY), 16.0);
+        assert_eq!(traffic_tip_half_r(f32::INFINITY, 16.0), 16.0);
+        assert_eq!(traffic_tip_half_r(f32::NEG_INFINITY, 16.0), 16.0);
+        assert_eq!(traffic_tip_half_r(f32::INFINITY, f32::INFINITY), 16.0);
+        // 常规有限输入口径不变：w = 96 → 左 33.6、右 43.2。
+        let l = traffic_tip_half_l(96.0);
+        let r = traffic_tip_half_r(96.0, l);
+        assert!((l - 33.6).abs() < 1e-5);
+        assert!((r - 43.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn v563_ops_side_budgets_bounds() {
+        // ops_side_vt_budget：min(max(w×0.56, 30), max(w−46, 16))。w = 160 → max(89.6, 30) = 89.6，max(114, 16) = 114 → 89.6。
+        assert!((ops_side_vt_budget(160.0) - 89.6).abs() < 1e-4);
+        // w = 96：0.56w = 53.76，w − 46 = 50 → 50（给键列留足 18px 的值宽上限）。
+        assert!((ops_side_vt_budget(96.0) - 50.0).abs() < 1e-5);
+        // w = 40：0.56w = 22.4 → max 30；w − 46 = −6 → max 16；min(30, 16) = 16。
+        assert_eq!(ops_side_vt_budget(40.0), 16.0);
+        // 非有限 card_w 回落 16px（旧内联 +Inf → 30，NaN → NaN）。
+        assert_eq!(ops_side_vt_budget(f32::NAN), 16.0);
+        assert_eq!(ops_side_vt_budget(f32::INFINITY), 16.0);
+        assert_eq!(ops_side_vt_budget(f32::NEG_INFINITY), 16.0);
+        // ops_side_k_budget：max(w − 28 − vw, 18)。w = 160、vw = 60 → 72；vw = 120 → 12 → 18。
+        assert_eq!(ops_side_k_budget(160.0, 60.0), 72.0);
+        assert_eq!(ops_side_k_budget(160.0, 120.0), 18.0);
+        assert_eq!(ops_side_k_budget(96.0, 50.0), 18.0);
+        // 非有限 card_w / vw 回落 18px 下限。
+        assert_eq!(ops_side_k_budget(f32::NAN, 60.0), 18.0);
+        assert_eq!(ops_side_k_budget(f32::INFINITY, 60.0), 18.0);
+        assert_eq!(ops_side_k_budget(160.0, f32::NAN), 18.0);
+        assert_eq!(ops_side_k_budget(160.0, f32::INFINITY), 18.0);
     }
 }

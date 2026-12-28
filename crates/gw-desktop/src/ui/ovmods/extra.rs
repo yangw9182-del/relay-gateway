@@ -30,6 +30,7 @@
 //! v0.2.560：边界缺陷修补（2 处）—— ① 最近调用（calls）「只看失败」开关命中框 / 标签可用宽抽为纯函数 `v560_failonly_geom`，极窄卡（r.width < 16）不再把反转矩形交给 `ui.interact`，右侧链接放不下且卡片左刻度（2.5px）后仍有空间时标签可用宽不再被负预算挡掉，常规宽度（r.width ≥ 86）几何与文案逐像素不变；② 同一卡片右侧迷你滚动条拇指高抽为纯函数 `v560_thumb_h`，轨高不足时拇指不再高出轨顶（极短卡退化），常规高度不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.561：边界缺陷修补（2 处）—— ① 各卡片内容区 body 统一抽为纯函数 `v561_ov_body`（宽 / 高 / body_top 非有限时退化为零矩形，不再把 NaN 坐标传入图表绘制），有限输入与旧公式逐像素一致（高 > 120 底留 20，否则留 2）；② 脚注链接 `link()` 的容纳判据抽为纯函数 `v561_link_fits`，文字宽或卡片宽非有限时视为放不下、走既有整卡 tooltip 兜底（旧版 NaN 宽会继续绘制 NaN 命中框），常规宽度口径（w + 10 ≤ 卡宽）不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.562：边界缺陷修补（3 处）—— ① 签到概览脚注「今日进度」迷你条宽度预算抽为纯函数 `v562_ck_progress_w`：极窄卡下旧版 `max(nx + 14, bar_x1 − 96)` 会被徽章横坐标 nx 顶穿右缘（轨道越出卡片右缘），现宽度夹到 `(bar_x1 − (nx + 14)).max(0)`，常规宽度（剩余 ≥ 96）仍为 96 / 端点位置逐像素不变，不足 28px 沿用原门槛整条让位；进度填充宽夹到 ≤ 轨道宽（不再出现 `(bw·frac).max(3)` 超出轨道右缘的越界填充）；② 最近调用（calls）行模型名预算抽为纯函数 `v562_calls_name_max`：行宽 / 保留宽非有限时归 0（旧版 NaN 会一路传入 fit_text 产出 NaN 文本布局），常规宽度（≥ 20）与原 `(body.width − 92 − 16 − reserve − 10).max(20)` 逐项一致；失败徽章 / 耗时芯片左缘亦夹到 body 左缘 + 2（极窄卡不再画到 body 左侧外）；③ 环形图例首行语义底纹宽夹到 ≥ 0（极窄体下 `lw − 8 − all_w` 可为负而坐标反转）。三处附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! v0.2.563：边界缺陷修补（2 处）—— ① 环形图例（mode_chart donut）每行名称预算抽为纯函数 `v563_donut_lab_w`：常规宽度（预算 ≥ 10px）与原 `.max(10.0)` 逐像素一致，极窄图例卡（预算 0~10px）改为按真实预算 fit_text 并实测宽复检、放不下省略名称（预算 ≤ 0 直接省略），不再硬撑 10px 压到右侧占比读数上；② 明细视图（mode_chart detail）行名称预算抽为纯函数 `v563_detail_name_max`（行宽 − 46 − 数值宽 − 22，非有限输入归 0）：常规宽度（预算 ≥ 20px）与原 `.max(20.0)` 逐像素一致，极窄明细卡（预算 0~20px）同样实测复检 / 省略，不再硬撑 20px 压到右侧数值列上。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -369,8 +370,17 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
                         let pct_txt = if total > 0.0 { format!("{:.1}%", r.value.max(0.0) / total * 100.0) } else { String::new() };
                         let pw = if pct_txt.is_empty() { 0.0 } else { pt::tw(p, &pct_txt, &fv) + 8.0 };
-                        let lab_max = (lr.max.x - 8.0 - all_w - pw - (lx + 27.0)).max(10.0);
-                        let label = fit_text(p, &r.label, lab_max, &f);
+                        // v0.2.563：名称预算走纯函数 v563_donut_lab_w（常规宽度（≥ 10）与原 `.max(10.0)` 逐像素一致；
+                        // 极窄图例卡（剩余 0~10px）按真实预算实测复检，放不下则省略名称，不再硬撑 10px 压到右侧占比读数上）。
+                        let lab_max = v563_donut_lab_w(lr.max.x, all_w, pw, lx + 27.0);
+                        let label = if lab_max >= 10.0 {
+                            fit_text(p, &r.label, lab_max, &f)
+                        } else if lab_max > 0.0 {
+                            let t = fit_text(p, &r.label, lab_max, &f);
+                            if pt::tw(p, &t, &f) <= lab_max { t } else { String::new() }
+                        } else {
+                            String::new()
+                        };
                         // v0.2.509：图例行悬停时名称同步向该行语义色轻靠（0.20 比例随 lhv 缓动），与数值提亮 / 行底染同节奏。
                         // v0.2.514：浅色主题下语义色直接混墨色会偏暗发脏，先向表面收一档（0.14）再按 lhv 混入，悬停提色更干净。
                         let lab_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
@@ -584,8 +594,17 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.8, pt::a(Color32::WHITE, 0.60));
                 // 右侧数值宽度，为名称预留足够空间。
                 let vw = pt::tw(p, &r.text, &fnum);
-                let name_max = (body.width() - 46.0 - vw - 22.0).max(20.0);
-                let nm = fit_text(p, &r.label, name_max, &f);
+                // v0.2.563：名称预算走纯函数 v563_detail_name_max（常规宽度（≥ 20）与原 `.max(20.0)` 逐像素一致；
+                // 极窄明细卡（剩余 0~20px）按真实预算实测复检，放不下则省略名称，不再硬撑 20px 压到右侧数值列上）。
+                let name_max = v563_detail_name_max(body.width(), vw);
+                let nm = if name_max >= 20.0 {
+                    fit_text(p, &r.label, name_max, &f)
+                } else if name_max > 0.0 {
+                    let t = fit_text(p, &r.label, name_max, &f);
+                    if pt::tw(p, &t, &f) <= name_max { t } else { String::new() }
+                } else {
+                    String::new()
+                };
                 // v0.2.510：明细行悬停时名称随 hv 向该行语义色轻靠（与环形图例 / 数值提亮同一节奏），静止行保持墨色。
                 // v0.2.514：浅色主题语义色先向表面收一档（0.14），与环形图例名称同一口径，悬停提色不发脏。
                 let nm_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
@@ -1987,6 +2006,24 @@ fn v562_thumb_lit_h(thumb_h: f32) -> f32 {
     thumb_h - 2.0
 }
 
+/// v0.2.563：环形图例行名称预算 —— 图例卡右缘 − 8（右侧占比列内缩）− 「其余」列宽 all_w − 占比读数宽 pw − 名称起笔 x；
+/// 任一输入非有限时归 0（≤ 0 调用处省略名称；0~10 按真实预算实测复检，不再经 `.max(10.0)` 硬撑压到占比列上）。
+fn v563_donut_lab_w(lr_right: f32, all_w: f32, pw: f32, name_x: f32) -> f32 {
+    if !lr_right.is_finite() || !all_w.is_finite() || !pw.is_finite() || !name_x.is_finite() {
+        return 0.0;
+    }
+    lr_right - 8.0 - all_w - pw - name_x
+}
+
+/// v0.2.563：明细视图行名称预算 —— 行宽 − 46（# 列 / 信标 / 名称起笔预留）− 右侧数值实测宽 − 22（数值列与间隙预留），
+/// 与旧式 `body.width() − 46 − vw − 22` 同式；行宽或数值宽非有限时归 0（≤ 0 调用处省略名称；0~20 按真实预算实测复检，不再经 `.max(20.0)` 硬撑压到数值列上）。
+fn v563_detail_name_max(body_w: f32, val_w: f32) -> f32 {
+    if !body_w.is_finite() || !val_w.is_finite() {
+        return 0.0;
+    }
+    body_w - 46.0 - val_w - 22.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2162,5 +2199,38 @@ mod tests {
         assert_eq!(v562_thumb_lit_h(0.0), 0.0);
         assert_eq!(v562_thumb_lit_h(-1.0), 0.0);
         assert_eq!(v562_thumb_lit_h(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn v563_label_budgets() {
+        // 环形图例名称预算：lr_right = 300, all_w = 0, pw = 40, name_x = 80 → 300 − 8 − 0 − 40 − 80 = 172。
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, 40.0, 80.0), 172.0);
+        // 常规临界：剩余恰好 10 → 300 − 8 − 0 − 40 − 242 = 10。
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, 40.0, 242.0), 10.0);
+        // 极窄：剩余 4（旧版 .max(10.0) 硬撑到 10 压占比列）→ 返回真实值 4。
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, 40.0, 248.0), 4.0);
+        // 剩余恰 0 → 0；剩余为负 → 负值（调用处按 ≤ 0 直接省略名称）。
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, 40.0, 252.0), 0.0);
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, 40.0, 260.0), -8.0);
+        // 非有限输入任一归 0。
+        assert_eq!(v563_donut_lab_w(f32::NAN, 0.0, 40.0, 80.0), 0.0);
+        assert_eq!(v563_donut_lab_w(300.0, f32::NAN, 40.0, 80.0), 0.0);
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, f32::NAN, 80.0), 0.0);
+        assert_eq!(v563_donut_lab_w(300.0, 0.0, 40.0, f32::NAN), 0.0);
+        // 明细行名称预算：行宽 360、数值宽 60 → 360 − 46 − 60 − 22 = 232。
+        assert_eq!(v563_detail_name_max(360.0, 60.0), 232.0);
+        // 常规临界：预算恰好 20 → 行宽 148、数值宽 60 → 148 − 128 = 20。
+        assert_eq!(v563_detail_name_max(148.0, 60.0), 20.0);
+        // 极窄：行宽 140、数值宽 60 → 12（旧版 .max(20.0) 硬撑到 20）；行宽 130 → 2。
+        assert_eq!(v563_detail_name_max(140.0, 60.0), 12.0);
+        assert_eq!(v563_detail_name_max(130.0, 60.0), 2.0);
+        // 预算恰 0（行宽 128）→ 0；更窄 → 负值（调用处按 ≤ 0 省略名称）。
+        assert_eq!(v563_detail_name_max(128.0, 60.0), 0.0);
+        assert_eq!(v563_detail_name_max(120.0, 60.0), -8.0);
+        // 非有限输入归 0。
+        assert_eq!(v563_detail_name_max(f32::NAN, 60.0), 0.0);
+        assert_eq!(v563_detail_name_max(360.0, f32::NAN), 0.0);
+        assert_eq!(v563_detail_name_max(f32::INFINITY, 60.0), 0.0);
+        assert_eq!(v563_detail_name_max(360.0, f32::INFINITY), 0.0);
     }
 }

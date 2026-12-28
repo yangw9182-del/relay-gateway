@@ -348,9 +348,18 @@ fn msg_of(r: &Resp) -> String {
 
 /// 用户名规则：`("r604g" + host 去非字母数字、去 www)[:20]`。
 fn username_for(host: &str) -> String {
+    // v0.2.563：先 trim 首尾空白并把 ASCII 大写统一成小写，再抽取字母数字；
+    // 带空白或大写 `WWW.Example.COM` 的同一站点会归一到同一个用户名，
+    // 原本已是小写的正常输入逐字节不变。
+    let host = host.trim().to_ascii_lowercase();
     let mut u: String = host.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if let Some(rest) = u.strip_prefix("www") {
         u = rest.to_string();
+    }
+    // v0.2.563：退化守卫——抽完为空（空串/纯符号/纯非 ASCII）时补 `x`，
+    // 避免所有这类站点撞成同一个 `r604g`；正常输入 u 非空，不受影响。
+    if u.is_empty() {
+        u.push('x');
     }
     format!("r604g{}", u).chars().take(20).collect()
 }
@@ -1252,6 +1261,29 @@ mod tests {
         assert_eq!(v["sites"][0]["username"], "u1");
         assert!(v["sites"][1].get("username").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.563：username_for 空白/大小写归一与空串退化守卫 ----------
+
+    #[test]
+    fn v563_username_for_trims_lowercases_and_guards_empty() {
+        // 手算：防回归——已有正常输入结果不变。
+        assert_eq!(username_for("www.example.com"), "r604gexamplecom");
+        // 大写 + 首尾空白：trim 后 to_ascii_lowercase，再抽字母数字并去 www。
+        assert_eq!(username_for("  WWW.Example.COM  "), "r604gexamplecom");
+        // 非 www 前缀的大写主机：仅小写归一，不去前缀。
+        assert_eq!(username_for("API.Example.COM"), "r604gapiexamplecom");
+        // 退化守卫：空串 / 纯空白 / 纯符号 / 纯非 ASCII / 仅 www 都补 x，不会撞成空尾的 "r604g"。
+        assert_eq!(username_for(""), "r604gx");
+        assert_eq!(username_for("   "), "r604gx");
+        assert_eq!(username_for("---"), "r604gx");
+        assert_eq!(username_for("例子"), "r604gx");
+        assert_eq!(username_for("www"), "r604gx");
+        // 截断到 20 字符：r604g(5) + 15 位 = 20。
+        assert_eq!(
+            username_for("a-very-long-hostname-that-exceeds.example.com").len(),
+            20
+        );
     }
 }
 

@@ -212,6 +212,13 @@ fn parse_models_dev_catalog(raw: &str) -> HashMap<String, ModelPriceEntry> {
             continue;
         };
         for (model_id, m) in models {
+            // v0.2.563：模型 id 首尾空白与大小写归一；旧写法只看原始 key，`gpt-4o` 与
+            // ` GPT-4O ` 会落成两条目录项，查找 `gpt-4o` 时偶然命中哪条取决于上游顺序。
+            // 无空白的正常 id 结果与旧写法逐字节一致。
+            let model_key = model_id.trim().to_ascii_lowercase();
+            if model_key.is_empty() {
+                continue;
+            }
             // v0.2.529：负数 / 非有限价格归 0（当作缺失），避免「负定价」被计入成本
             // 甚至产出负费用；正常正价格与原缺字段行为不变。
             let num = |v: Option<&Value>| {
@@ -236,9 +243,9 @@ fn parse_models_dev_catalog(raw: &str) -> HashMap<String, ModelPriceEntry> {
                 .unwrap_or(provider_id)
                 .to_string();
             out.insert(
-                model_id.to_ascii_lowercase(),
+                model_key,
                 ModelPriceEntry {
-                    id: model_id.clone(),
+                    id: model_id.trim().to_string(),
                     provider: provider_name,
                     context_window: ctx,
                     input_per_1m: input,
@@ -1496,5 +1503,31 @@ mod tests {
         assert!(huge.is_finite(), "极大单价估算必须有限，实际 {huge}");
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // v0.2.563：parse_models_dev_catalog 模型 id 首尾空白/大小写归一与空 key 守卫
+
+    #[test]
+    fn v563_parse_models_dev_catalog_trims_model_ids_and_skips_blank_keys() {
+        let raw = r#"{
+            "acme": {"name": "Acme", "models": {
+                "  GPT-4O  ": {"cost": {"input": 2.0, "output": 8.0}, "limit": {"context": 4096}},
+                "  gpt-4o  ": {"cost": {"input": 1.0, "output": 4.0}, "limit": {"context": 8192}},
+                "   ": {"cost": {"input": 9.0, "output": 9.0}},
+                "": {"cost": {"input": 9.0, "output": 9.0}}
+            }}
+        }"#;
+        let map = parse_models_dev_catalog(raw);
+        // `  GPT-4O  ` 与 `  gpt-4o  ` 归一成同一个 key `gpt-4o`，后者覆盖前者。
+        assert_eq!(map.len(), 1);
+        let m = map.get("gpt-4o").expect("gpt-4o 应归一命中");
+        assert_eq!(m.id, "gpt-4o");
+        assert_eq!(m.provider, "Acme");
+        assert!(m.input_per_1m == 1.0);
+        assert!(m.output_per_1m == 4.0);
+        assert_eq!(m.context_window, 8192);
+        // 纯空白 / 空串 key 直接跳过，不产出空条目。
+        assert!(map.get("").is_none());
+        assert!(!map.values().any(|v| v.id.is_empty()));
     }
 }

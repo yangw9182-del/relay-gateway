@@ -21,6 +21,13 @@
 //! - 柱状图峰值胶囊初始落位抽成纯函数 vbar_pill_place（横向按胶囊半宽 + 1px 气口夹在 rect 内，纵向 base_y − h − 10 不低于
 //!   rect 顶边内半胶囊 + 1px）；vbar 预扫与正式绘制两处重复表达式统一走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v562_vbar_gutter_bounds / v562_vbar_pill_place_bounds，不引入 egui 运行期依赖。
+//! v0.2.563：图表第六十七轮低风险打磨（复核 v0.2.562 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.562 未回退：vbar_gutter（约 L2587）、vbar_pill_place（约 L2601）均在原位、行为不变；
+//! - 折线 P95 参考标签几何 p95_tag_geom 补非有限守护：锚点 py 非有限、标签宽 text_w 非有限或为负时返回 None
+//!   （旧式 NaN text_w 绕过预算判定仍返回 Some、NaN 锚点仍按底边画出标签）；常规有限非负输入与旧口径逐位一致；
+//! - 空态柔焦光圈椭圆半径抽成纯函数 empty_aura_rxy（rx / ry 各按所在轴独立夹紧，宽 / 高非有限时该轴回落最小半径 8 / 6px），
+//!   empty_backdrop 改走该函数：常规尺寸与旧内联逐位一致，+Inf 容器不再得到 150 / 58 的巨椭圆；
+//! - 新增纯逻辑单测 2 项 v563_p95_tag_geom_nonfinite_guard / v563_empty_aura_rxy_bounds，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：donut_angle_rel（约 L2034-2040）、donut_seg_hit（约 L2044-2046）、plot_hover_hit 均在原位、行为不变；
 //! - 柱状图悬停列下标折算抽成纯函数 vbar_hover_col（约 L2736-2745），vbar 改走该函数：n == 0、slot 非正 / 非有限、
@@ -2800,6 +2807,10 @@ fn ref_tag(p: &Painter, col: &Colors, x: f32, y: f32, text: &str, fg: Color32, a
 /// 容不下时不绘制（避免标签被 plot 内短标签挤压成另一种文案，或被裁出绘图区）。
 /// 返回 (右侧锚点 x, 标签中心 y, 标签宽) —— 锚点使标签左缘 ≥ plot.min.x + 2、右缘 ≤ plot.max.x - 3。
 fn p95_tag_geom(plot: Rect, py: f32, text_w: f32) -> Option<(f32, f32, f32)> {
+    // v0.2.563：锚点 / 标签宽非有限或标签宽为负时直接不画（旧式 NaN text_w 绕过预算判定仍返回 Some，NaN 锚点仍按底边落位）。
+    if !py.is_finite() || !text_w.is_finite() || text_w < 0.0 {
+        return None;
+    }
     if plot.width() < 120.0 || plot.height() < 46.0 {
         return None;
     }
@@ -3364,6 +3375,17 @@ fn line_chart2_impl(
 
 // ============================================================ 空态 / 徽标
 
+/// v0.2.563：空态柔焦光圈椭圆半径（纯逻辑，便于单测）—— rx = clamp(w×0.30, 40, 150) 再夹到 max(w×0.40, 8)；
+/// ry = clamp(h×0.24, 20, 58) 再夹到 max(h×0.40, 6)。宽 / 高非有限时该轴回落最小半径 8 / 6px（旧式 +Inf 得 150 / 58 巨椭圆、NaN 透传）；
+/// 常规尺寸（宽 ≥ 134 / 高 ≥ 85）与旧内联逐位一致。
+fn empty_aura_rxy(rect: Rect) -> (f32, f32) {
+    let w = rect.width();
+    let h = rect.height();
+    let rx = if w.is_finite() { (w * 0.30).clamp(40.0, 150.0).min((w * 0.40).max(8.0)) } else { 8.0 };
+    let ry = if h.is_finite() { (h * 0.24).clamp(20.0, 58.0).min((h * 0.40).max(6.0)) } else { 6.0 };
+    (rx, ry)
+}
+
 /// 空态共用背景：淡网格 + 柔焦椭圆光圈 + 虚线椭圆轮廓（成熟图表空态插画感，深浅主题自适应）。
 fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
     let dark = col.dark;
@@ -3394,8 +3416,8 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
     // 2) 中心柔焦椭圆光圈（三层低透明椭圆，越外越淡）
     // v0.2.531：极窄 / 极矮容器（宽 < ~133px 或高 < ~84px）下 rx / ry 下限 40 / 20 会让三层柔光椭圆（最外 1.20×）与虚线环（1.16× / 1.22×）越出 rect 与卡片内容区；
     // 上限再夹到 rect 的 0.40 倍内（留出 1.22× 外环余量，下限 8 / 6 防零），常规尺寸不改（宽 ≥ 134 时 0.30w ≥ 40 且 < 0.40w，高 ≥ 85 时 0.24h ≥ 20 且 < 0.40h）。
-    let rx = (rect.width() * 0.30).clamp(40.0, 150.0).min((rect.width() * 0.40).max(8.0));
-    let ry = (rect.height() * 0.24).clamp(20.0, 58.0).min((rect.height() * 0.40).max(6.0));
+    // v0.2.563：rx / ry 走纯函数 empty_aura_rxy（常规逐位一致；宽 / 高非有限时该轴回落最小半径 8 / 6px）。
+    let (rx, ry) = empty_aura_rxy(rect);
     let c = Pos2::new(rect.center().x, cy);
     let layers = [
         (1.20f32, if dark { 0.040 } else { 0.035 }),
@@ -4260,5 +4282,51 @@ mod tests {
         assert_eq!(vbar_pill_place(narrow, 10.0, 40.0, 13.0, 130.0, 50.0), Pos2::new(21.0, 70.0));
         // 柱高 0：ly = max(120, 17.5) = 120。
         assert_eq!(vbar_pill_place(rect, 100.0, 40.0, 13.0, 130.0, 0.0), Pos2::new(100.0, 120.0));
+    }
+
+    #[test]
+    fn v563_p95_tag_geom_nonfinite_guard() {
+        let plot = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        // 常规可放：plot(100,20)-(234,100)、py 60、text_w 30 → lw 39、rx 231、ty 50.5。
+        let g = p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, 30.0).expect("常规输入应可放");
+        assert_eq!(g.2, 39.0);
+        assert_eq!(g.0, 231.0);
+        assert!((g.1 - 50.5).abs() < 1e-4);
+        // 锚点非有限 → None（旧式 NaN 锚点仍按底边返回 Some）。
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), f32::NAN, 30.0).is_none());
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), f32::INFINITY, 30.0).is_none());
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), f32::NEG_INFINITY, 30.0).is_none());
+        // 标签宽非有限或为负 → None；恰为 0 仍按常规（lw = 9）放行。
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, f32::NAN).is_none());
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, f32::INFINITY).is_none());
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, f32::NEG_INFINITY).is_none());
+        assert!(p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, -1.0).is_none());
+        let z = p95_tag_geom(plot(100.0, 20.0, 234.0, 100.0), 60.0, 0.0).expect("text_w 0 仍可放");
+        assert_eq!(z.2, 9.0);
+    }
+
+    #[test]
+    fn v563_empty_aura_rxy_bounds() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        // 极窄 / 极矮：w 10 → 0.30w = 3 → clamp 40 → min(max(4, 8) = 8) → 8；h 10 → 0.24h = 2.4 → 20 → min(max(4, 6) = 6) → 6。
+        assert_eq!(empty_aura_rxy(rect(0.0, 0.0, 10.0, 10.0)), (8.0, 6.0));
+        // 下限边界：w 30 → 0.30w = 9 → 40；0.40w = 12 → min(40, 12) = 12；h 30 → 0.24h = 7.2 → 20；0.40h = 12 → 12。
+        assert_eq!(empty_aura_rxy(rect(0.0, 0.0, 30.0, 30.0)), (12.0, 12.0));
+        // 常规：w 200 → 0.30w = 60（在 40–150 内），0.40w = 80 → 60；h 100 → 0.24h = 24，0.40h = 40 → 24。
+        let (rx200, ry100) = empty_aura_rxy(rect(0.0, 0.0, 200.0, 100.0));
+        assert!((rx200 - 60.0).abs() < 1e-4);
+        assert!((ry100 - 24.0).abs() < 1e-4);
+        // 宽松：w 400 → 120 ≤ 150，0.40w = 160 → 120；h 300 → 72 → clamp 58，0.40h = 120 → 58。
+        let (rx400, ry300) = empty_aura_rxy(rect(0.0, 0.0, 400.0, 300.0));
+        assert!((rx400 - 120.0).abs() < 1e-4);
+        assert_eq!(ry300, 58.0);
+        // 宽 / 高非有限：该轴回落最小半径 8 / 6（旧式 +Inf → 150 / 58，NaN 透传）。
+        assert_eq!(empty_aura_rxy(rect(0.0, 0.0, f32::INFINITY, 100.0)).0, 8.0);
+        assert_eq!(empty_aura_rxy(rect(0.0, 0.0, f32::NAN, 100.0)).0, 8.0);
+        assert_eq!(empty_aura_rxy(rect(0.0, 0.0, 200.0, f32::INFINITY)).1, 6.0);
+        // 仅 y 轴非有限时 x 轴仍按常规计算（200 → 60）。
+        let (rx_ok, ry_nan) = empty_aura_rxy(rect(0.0, 0.0, 200.0, f32::NAN));
+        assert!((rx_ok - 60.0).abs() < 1e-4);
+        assert_eq!(ry_nan, 6.0);
     }
 }

@@ -37,6 +37,7 @@
 //! - v0.2.560：边界缺陷修补（3 处）—— ① 右对齐截断 fit_right / fit_text_right 补 NaN 预算守卫（旧版 `maxw = NaN` 时比较全 false，一路落到兜底返回「…」越过列界）；现直接返回空串，其余有限 / 无穷输入行为不变。② 规格行（spec_rows）与设置页系统信息规格行的值列预算公式抽为纯函数 `v560_spec_val_bud`，行宽 / 键宽非有限时归 0（不绘制值），常规宽度公式逐像素不变。③ 信息芯片 kv 值宽预算 `(available_width − 64).clamp(0, 520)` 抽为纯函数 `v560_kv_max_v`，可用宽为 NaN 时归 0（旧版 clamp 对 NaN 原样返回 NaN，超长值不会被截断）；常规宽度不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.561：边界缺陷修补（3 处）—— ① 分页条右侧三键几何抽为纯函数 `v561_pager_keys`：极窄容器（宽 < 232）下按钮宽 / 间距按比例收紧、页码胶囊宽不再为负（旧版 `72` 固定宽 + 固定偏移在极窄条上会把页码胶囊推到条左缘外），常规宽度（≥ 232）仍为 64 / 6 / 72 逐像素不变；② 下拉弹层宽抽为纯函数 `v561_pop_w`，按钮宽与最长选项宽非有限时归 0（旧版 NaN 会传入弹层宽度），常规宽度与 360 上限口径不变；③ 左上角余光 `glass_corner_grad` 增加退化守卫纯函数 `v561_corner_grad_ok`，宽 / 高 / 透明度任一非有限时返回 None（旧版 NaN 会生成 NaN 顶点网格），有限输入口径与旧版门槛逐项一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.562：边界缺陷修补（4 处）—— ① 卡片受光渐变 `glass_sheen` 与底部受光线 `glass_bottom_lit` 共用退化守卫纯函数 `v562_glass_degen`：宽 / 高（或深度）/ 透明度任一非有限时返回 None（旧版 NaN 门槛比较为 false 会放行并产出 NaN 顶点网格），有限输入门槛逐项不变；`soft_bloom` 光环同补非有限守卫（NaN rx / ry / alpha 放行后每个扇面顶点都是 NaN），常规调用不变。② 分页条三键落位抽为纯函数 `v562_pager_chip_slot`：极窄条下页码胶囊左缘不再小于条左缘（旧版 chip_x 可被推到 rect.min.x − 8 之外，胶囊与「上一页」键同时越出底托左侧），常规宽度（≥ 232）偏移与原式逐像素一致；页码主数字预算下限 1（不再向 fit_text 传入 ≤ 0 的负预算）。③ 下拉按钮当前值文字预算抽为纯函数 `v562_dd_label_w`：按钮宽过窄 / 非有限时预算夹到 0（旧版经 ov::fit_text 传 ≤ 0 预算，返回「…」越出按钮右缘），常规宽度（≥ 32）预算与原 `width − 12 − 20` 一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.563：边界缺陷修补（2 处）—— ① 页头标题下沿强调线宽抽为纯函数 `v563_header_aw`：常规宽度沿用 `(标题宽 × 0.62).clamp(48, 180)` 逐像素不变，极窄页头夹到 `rect.width − 2`（下限 0，不再越出页头右缘），非有限输入归 0 并跳过绘制；② 下拉弹层选项行文字预算抽为纯函数 `v563_dd_opt_w`：常规行宽（≥ 34）仍为 `行宽 − 34` 逐像素不变，极窄 / 非有限行宽夹到 0 并跳过 `ov::fit_text`（旧版负预算返回「…」越出选项行右缘）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2968,6 +2969,15 @@ fn soft_bloom(p: &Painter, clip_r: Rect, center: Pos2, rx: f32, ry: f32, color: 
     clip.add(egui::Shape::mesh(m));
 }
 
+/// v0.2.563：页头标题下沿强调线宽 —— 常规宽度沿用 (标题实测宽 × 0.62).clamp(48, 180)；
+/// 极窄容器夹到 容器宽 − 2（下限 0），非有限输入归 0，不再越出页头右缘。
+fn v563_header_aw(title_w: f32, rect_w: f32) -> f32 {
+    if !title_w.is_finite() || !rect_w.is_finite() {
+        return 0.0;
+    }
+    (title_w * 0.62).clamp(48.0, 180.0).min((rect_w - 2.0).max(0.0))
+}
+
 /// 非概览视图的页头（纯净字号/字重层级 + 1px 发丝分隔线，无光晕/光扫）。
 fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     let (rect, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
@@ -2983,13 +2993,16 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     pt::tl(&p, title, rect.min.x, rect.min.y + 17.0, 20.0, true, col.ink);
     pt::tl(&p, subtitle, rect.min.x, rect.min.y + 39.0, 12.2, false, col.muted);
     p.hline(rect.min.x..=rect.max.x, rect.max.y - 0.5, Stroke::new(1.0, pt::hairline(col)));
-    let aw: f32 = (pt::tw(&p, title, &pt::bold_font(20.0)) * 0.62).clamp(48.0, 180.0);
-    pt::grad_rect_h(
-        &p,
-        Rect::from_min_size(Pos2::new(rect.min.x, rect.max.y - 1.3), Vec2::new(aw, 1.3)),
-        pt::a(col.accent, if dark { 0.60 } else { 0.50 }),
-        pt::a(col.accent, 0.0),
-    );
+    // v0.2.563：强调线宽走纯函数 v563_header_aw（常规宽度不变，极窄页头不再越出右缘，非有限输入不绘制）。
+    let aw: f32 = v563_header_aw(pt::tw(&p, title, &pt::bold_font(20.0)), rect.width());
+    if aw > 0.0 {
+        pt::grad_rect_h(
+            &p,
+            Rect::from_min_size(Pos2::new(rect.min.x, rect.max.y - 1.3), Vec2::new(aw, 1.3)),
+            pt::a(col.accent, if dark { 0.60 } else { 0.50 }),
+            pt::a(col.accent, 0.0),
+        );
+    }
     ui.add_space(10.0);
 }
 
@@ -4880,6 +4893,15 @@ fn v562_dd_label_w(width: f32) -> f32 {
     (width - 32.0).max(0.0)
 }
 
+/// v0.2.563：下拉弹层选项行文字预算 —— 常规行宽为 行宽 − 34（文本左起笔 12 + 右侧勾选 / 余量 22，旧口径不变）；
+/// 极窄或非有限行宽夹到 0（不再向 ov::fit_text 传入 ≤ 0 的负预算，旧版会返回「…」越出选项行右缘）。
+fn v563_dd_opt_w(row_w: f32) -> f32 {
+    if !row_w.is_finite() {
+        return 0.0;
+    }
+    (row_w - 34.0).max(0.0)
+}
+
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
     let dark = col.dark;
     let h = 30.0;
@@ -5047,7 +5069,9 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                     pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 54.0 }) * rh).round() as u8)));
                     pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 6.0), Vec2::new(2.0, 12.0)), CornerRadius::same(1), pt::a(col.accent, 0.55 * rh));
                 }
-                let otxt = ov::fit_text(pp, opt, rr.width() - 34.0, &f);
+                // v0.2.563：选项文字预算走纯函数 v563_dd_opt_w（常规宽度不变，极窄 / 非有限行宽夹到 0 不绘越界「…」）。
+                let opt_w = v563_dd_opt_w(rr.width());
+                let otxt = if opt_w > 0.0 { ov::fit_text(pp, opt, opt_w, &f) } else { String::new() };
                 pp.text(Pos2::new(rr.min.x + 12.0, rr.center().y), Align2::LEFT_CENTER, otxt, if on { pt::bold_font(12.0) } else { f.clone() }, if on { col.accent } else { col.ink });
                 if on {
                     let c = Pos2::new(rr.max.x - 13.0, rr.center().y);
@@ -11774,5 +11798,40 @@ mod tests {
         assert_eq!(v562_dd_label_w(f32::NAN), 0.0);
         assert_eq!(v562_dd_label_w(f32::INFINITY), 0.0);
         assert_eq!(v562_dd_label_w(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v563_header_aw_and_dd_opt_w() {
+        // 页头强调线宽：常规（标题宽 300、页头宽 800）→ 300×0.62 = 186 → 夹到 180；标题宽 100 → 62。
+        assert_eq!(v563_header_aw(300.0, 800.0), 180.0);
+        assert!((v563_header_aw(100.0, 800.0) - 62.0).abs() < 1e-3);
+        // 短标题下限 48：标题宽 10 → 10×0.62 = 6.2 → 夹到 48（页头宽 800 不触发右缘夹取）。
+        assert_eq!(v563_header_aw(10.0, 800.0), 48.0);
+        // 极窄页头：标题宽 300 本应 180，页头宽 100 → 夹到 100 − 2 = 98；页头宽 40 → 38；页头宽 50 → 48。
+        assert_eq!(v563_header_aw(300.0, 100.0), 98.0);
+        assert_eq!(v563_header_aw(300.0, 40.0), 38.0);
+        assert_eq!(v563_header_aw(300.0, 50.0), 48.0);
+        // 页头宽 2 → 0；页头宽 1 → (1 − 2).max(0) = 0；零宽 → 0。
+        assert_eq!(v563_header_aw(300.0, 2.0), 0.0);
+        assert_eq!(v563_header_aw(300.0, 1.0), 0.0);
+        assert_eq!(v563_header_aw(300.0, 0.0), 0.0);
+        // 非有限输入一律归 0；无穷页头宽按常规上限 180。
+        assert_eq!(v563_header_aw(f32::NAN, 800.0), 0.0);
+        assert_eq!(v563_header_aw(300.0, f32::NAN), 0.0);
+        assert_eq!(v563_header_aw(f32::INFINITY, 800.0), 0.0);
+        assert_eq!(v563_header_aw(300.0, f32::INFINITY), 180.0);
+        // 下拉选项文字预算：常规行宽 200 → 166；行宽 50 → 16；临界 34 → 0。
+        assert_eq!(v563_dd_opt_w(200.0), 166.0);
+        assert_eq!(v563_dd_opt_w(50.0), 16.0);
+        assert_eq!(v563_dd_opt_w(34.0), 0.0);
+        // 极窄夹到 0（旧版传负预算给 fit_text）。
+        assert_eq!(v563_dd_opt_w(33.5), 0.0);
+        assert_eq!(v563_dd_opt_w(10.0), 0.0);
+        assert_eq!(v563_dd_opt_w(0.0), 0.0);
+        assert_eq!(v563_dd_opt_w(-20.0), 0.0);
+        // 非有限行宽一律归 0。
+        assert_eq!(v563_dd_opt_w(f32::NAN), 0.0);
+        assert_eq!(v563_dd_opt_w(f32::INFINITY), 0.0);
+        assert_eq!(v563_dd_opt_w(f32::NEG_INFINITY), 0.0);
     }
 }

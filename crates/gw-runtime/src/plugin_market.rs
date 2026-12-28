@@ -424,6 +424,9 @@ pub fn package_dir_candidates(package: &str) -> Vec<String> {
 
 /// 规整包内相对路径为 `/` 分隔、无 `./` 前缀、无 `..` 的形式。
 pub fn normalize_rel(path: &str) -> Option<String> {
+    // v0.2.563：剥掉本地 JSON 可能带的前导 UTF-8 BOM，避免 `\u{feff}./a.js` 这类
+    // 包内相对路径被当成普通文件名/带盘符前缀，且不改变任何正常路径。
+    let path = path.trim_start_matches('\u{feff}');
     let p = path.trim().replace('\\', "/");
     if p.is_empty() || p.starts_with('/') || p.contains(':') {
         return None;
@@ -2733,5 +2736,18 @@ export function onResponse(body, ctx) {
         assert!(name_matches_package("@scope/tools-calc", "@scope/tools-calc"));
         assert!(!name_matches_package("@scope/tools-calc", "@scope/other"));
         assert!(!name_matches_package("@scope/tools-calc", "scope/tools-calc"));
+    }
+
+    // v0.2.563：normalize_rel 剥前导 UTF-8 BOM，普通路径不变
+
+    #[test]
+    fn v563_normalize_rel_strips_leading_utf8_bom() {
+        assert_eq!(normalize_rel("\u{feff}./a/b.js").as_deref(), Some("a/b.js"));
+        assert_eq!(normalize_rel("\u{feff}a\\b.js").as_deref(), Some("a/b.js"));
+        // BOM 只在最前导时剥离（先剥 BOM 再 trim）：前导空白后面的 BOM 不剥离，保留为路径段首字符。
+        assert_eq!(normalize_rel("  \u{feff}a/b.js  ").as_deref(), Some("\u{feff}a/b.js"));
+        assert_eq!(normalize_rel("a/b.js").as_deref(), Some("a/b.js"));
+        assert!(normalize_rel("\u{feff}../x.js").is_none());
+        assert!(normalize_rel("\u{feff}").is_none());
     }
 }
