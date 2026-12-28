@@ -848,7 +848,8 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             // v0.2.505：追加后端 v0.2.504 路由失败字段（fail / fail_pct）；缺失或为 0 时沿用旧文案。
             let fail_n = jf(x, "fail");
             if x.get("fail_pct").is_some() || fail_n > 0.0 {
-                let fp = if x.get("fail_pct").is_some() { jf(x, "fail_pct").clamp(0.0, 100.0) } else if att > 0.0 { fail_n / att * 100.0 } else { 0.0 };
+                // v0.2.577：失败率走纯函数 v577_route_fail_pct（常规数值逐位一致，非有限 / 尝试 ≤ 0 归 0）。
+                let fp = v577_route_fail_pct(x.get("fail_pct").is_some(), jf(x, "fail_pct"), fail_n, att);
                 txt.push_str(&format!(" · 失败 {}（{:.1}%）", fmt_compact(fail_n), fp));
             }
             let pshare = jf(x, "primary_share_pct");
@@ -2338,6 +2339,26 @@ fn v576_ck_frac(ok_today: f64, sites: f64) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.577：调度明细路由行失败率（百分比）—— 常规沿用「带 fail_pct 字段时 clamp(0, 100)，
+/// 否则 attempts > 0 时 `fail / attempts × 100`，再否则 0」逐位不变
+/// （fail_pct 50 → 50；缺字段 fail 2 / att 10 → 20；缺字段 att 0 → 0）；
+/// fail_pct 非有限、比例路径 fail 或 attempts 非有限、attempts ≤ 0 或商非有限时归 0
+/// （不再把 NaN / ±∞ 百分比传入失败徽章文案）。
+fn v577_route_fail_pct(has_pct: bool, fail_pct: f64, fail_n: f64, att: f64) -> f64 {
+    if has_pct {
+        if !fail_pct.is_finite() {
+            return 0.0;
+        }
+        let v = fail_pct.clamp(0.0, 100.0);
+        return if v.is_finite() { v } else { 0.0 };
+    }
+    if !fail_n.is_finite() || !att.is_finite() || att <= 0.0 {
+        return 0.0;
+    }
+    let q = fail_n / att * 100.0;
+    if q.is_finite() { q } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3114,6 +3135,34 @@ mod tests {
         // 与旧式逐位一致（常规有限）：`(ok / sites).clamp(0.0, 1.0) as f32`。
         for &(ok, s) in &[(6.0, 10.0), (1.0, 3.0), (7.0, 9.0), (0.0, 4.0), (3.0, 7.0)] {
             assert_eq!(v576_ck_frac(ok, s), (ok / s).clamp(0.0, 1.0) as f32);
+        }
+    }
+
+    #[test]
+    fn v577_route_fail_pct_branches() {
+        // 后端带 fail_pct：50 → 50；超 100 夹到 100；负值托到 0。
+        assert_eq!(v577_route_fail_pct(true, 50.0, 999.0, 999.0), 50.0);
+        assert_eq!(v577_route_fail_pct(true, 150.0, 0.0, 0.0), 100.0);
+        assert_eq!(v577_route_fail_pct(true, -5.0, 0.0, 0.0), 0.0);
+        // 缺 fail_pct：fail 2 / att 10 → 20；fail 1 / att 3 → 1 / 3 × 100；att 0 → 0。
+        assert_eq!(v577_route_fail_pct(false, 0.0, 2.0, 10.0), 20.0);
+        assert_eq!(v577_route_fail_pct(false, 0.0, 1.0, 3.0), 1.0 / 3.0 * 100.0);
+        assert_eq!(v577_route_fail_pct(false, 0.0, 3.0, 0.0), 0.0);
+        // 缺 fail_pct 且 att ≤ 0 → 0（旧版 0 / 0 走 att > 0 分支亦为 0，保持不除零）。
+        assert_eq!(v577_route_fail_pct(false, 0.0, 3.0, -2.0), 0.0);
+        // 非有限 fail_pct → 0（旧版 NaN.clamp 仍为 NaN）。
+        assert_eq!(v577_route_fail_pct(true, f64::NAN, 0.0, 10.0), 0.0);
+        assert_eq!(v577_route_fail_pct(true, f64::INFINITY, 0.0, 10.0), 0.0);
+        assert_eq!(v577_route_fail_pct(true, f64::NEG_INFINITY, 0.0, 10.0), 0.0);
+        // 比例路径非有限 / 溢出 → 0。
+        assert_eq!(v577_route_fail_pct(false, 0.0, f64::NAN, 10.0), 0.0);
+        assert_eq!(v577_route_fail_pct(false, 0.0, 2.0, f64::NAN), 0.0);
+        assert_eq!(v577_route_fail_pct(false, 0.0, 2.0, f64::INFINITY), 0.0);
+        assert_eq!(v577_route_fail_pct(false, 0.0, f64::NEG_INFINITY, 10.0), 0.0);
+        assert_eq!(v577_route_fail_pct(false, 0.0, f64::MAX, f64::MIN_POSITIVE), 0.0);
+        // 与旧式逐位一致（常规有限）：比例路径 `fail / att * 100`。
+        for &(fail_n, att) in &[(2.0, 10.0), (1.0, 3.0), (7.0, 9.0), (0.0, 4.0), (11.0, 4.0)] {
+            assert_eq!(v577_route_fail_pct(false, 0.0, fail_n, att), fail_n / att * 100.0);
         }
     }
 }

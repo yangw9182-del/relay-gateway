@@ -787,7 +787,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // 常规宽度（left_max − lx ≥ 79px）胶囊宽与「服务运行中」整串直绘、像素不变。
         // v0.2.576：状态胶囊宽走纯函数 hero_st_pill_w（常规有限输入逐位不变；非有限回落 24px）。
         let st_pill_w = hero_st_pill_w(st_w, left_max, lx);
-        let st_fit: f32 = (st_pill_w - 22.0).max(0.0);
+        // v0.2.577：胶囊标签内预算走纯函数 v577_hero_st_fit（常规有限宽逐位不变；非有限回落 0px）。
+        let st_fit: f32 = v577_hero_st_fit(st_pill_w);
         // v0.2.548：与同卡号池胶囊 bp_show（v0.2.546）同口径补实测宽复检 —— 边界（st_fit 21–22px）下 fit_text 保底「单字 + …」
         // 约 21px 仍可能略宽于 st_fit、贴到胶囊右缘 → 截断结果按实测宽复检，仍超预算则省略标签（色点 / 胶囊底保留）；
         // 常规宽度（left_max − lx ≥ 79px，st_fit ≥ 57px）文案完整放得下，像素不变。
@@ -1941,6 +1942,17 @@ fn hero_st_pill_w(st_w: f32, left_max: f32, lx: f32) -> f32 {
     }
     let w = st_w.min((left_max - lx).max(24.0));
     if w.is_finite() { w } else { 24.0 }
+}
+
+/// v0.2.577：hero 状态胶囊标签内预算（纯逻辑，便于极窄胶囊 / 退化输入回归）—— max(st_pill_w − 22, 0)；
+/// st_pill_w 非有限或结果非有限回落 0px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 得无限预算）；
+/// 常规有限 st_pill_w（含低于 22px 极窄胶囊同样夹到下限 0）与 hero 旧内联 `(st_pill_w - 22.0).max(0.0)` 逐位一致。
+fn v577_hero_st_fit(st_pill_w: f32) -> f32 {
+    if !st_pill_w.is_finite() {
+        return 0.0;
+    }
+    let b = (st_pill_w - 22.0).max(0.0);
+    if b.is_finite() { b } else { 0.0 }
 }
 
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
@@ -5305,5 +5317,29 @@ mod tests {
         // 极值有限：f32::MAX − 40 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
         assert_eq!(hero_chip_text_budget(f32::MAX), f32::MAX);
         assert_eq!(hero_chip_text_budget(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v577_hero_st_fit_bounds() {
+        // v577_hero_st_fit：常规有限 —— st_pill_w 79 → 57；57 → 35；24 → 2 恰在下限；22 → 0。
+        assert_eq!(v577_hero_st_fit(79.0), 57.0);
+        assert_eq!(v577_hero_st_fit(57.0), 35.0);
+        assert_eq!(v577_hero_st_fit(24.0), 2.0);
+        assert_eq!(v577_hero_st_fit(22.0), 0.0);
+        // 小数：79.5 − 22 = 57.5 原样；22.25 − 22 = 0.25 原样。
+        assert!((v577_hero_st_fit(79.5) - 57.5).abs() < 1e-6);
+        assert!((v577_hero_st_fit(22.25) - 0.25).abs() < 1e-6);
+        // 极窄 / 零 / 负宽：21.5 → −0.5 夹到 0；10 → −12 夹到 0；0 → −22 夹到 0；−30 → −52 夹到 0。
+        assert_eq!(v577_hero_st_fit(21.5), 0.0);
+        assert_eq!(v577_hero_st_fit(10.0), 0.0);
+        assert_eq!(v577_hero_st_fit(0.0), 0.0);
+        assert_eq!(v577_hero_st_fit(-30.0), 0.0);
+        // 非有限：NaN / ±Inf 一律回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v577_hero_st_fit(v), 0.0);
+        }
+        // 极值有限：f32::MAX − 22 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 0。
+        assert_eq!(v577_hero_st_fit(f32::MAX), f32::MAX);
+        assert_eq!(v577_hero_st_fit(-f32::MAX), 0.0);
     }
 }

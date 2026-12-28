@@ -2395,7 +2395,8 @@ impl NativeApp {
         }
         // v0.2.495：0.16s 淡入 + 右侧 14pt 滑入；结束前 0.14s 快速淡出（退出比进入更快）；静止时按 50ms 刷新底部进度条
         let anim = (t / 0.16).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - anim) * (1.0 - anim) * (1.0 - anim);
+        // v0.2.577：淡入三次缓动走纯函数 v577_toast_ease（常规逐位一致，非有限已过秒数归 0）。
+        let ease = v577_toast_ease(t);
         let out_a = ((LIFE - t) / 0.14).clamp(0.0, 1.0);
         let out_e = out_a * out_a;
         if anim < 1.0 || out_a < 1.0 {
@@ -4498,6 +4499,18 @@ fn v576_sheen_depth(h: f32, ratio: f32, cap: f32) -> f32 {
     }
     let v = raw.min(cap);
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// v0.2.577：顶部 Toast 淡入进度（三次 ease-out）—— 常规沿用 `1 − (1 − anim)³`（anim = (已过秒数 / 0.16).clamp(0, 1)）逐位不变
+/// （t = 0 → 0；t = 0.08 → 0.875；t = 0.16 及以上 → 1）；
+/// 已过秒数非有限或结果非有限时归 0（不再把 NaN 传入 Toast 位移、整体不透明度与重绘判定）。
+fn v577_toast_ease(elapsed: f32) -> f32 {
+    if !elapsed.is_finite() {
+        return 0.0;
+    }
+    let anim = (elapsed / 0.16).clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - anim) * (1.0 - anim) * (1.0 - anim);
+    if e.is_finite() { e } else { 0.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -12917,5 +12930,28 @@ mod tests {
         // 极大有限不溢出：f32::MAX × 0.5 夹到上限；无限上限不生效时原值。
         assert_eq!(v576_sheen_depth(f32::MAX, 0.5, f32::MAX), f32::MAX * 0.5);
         assert_eq!(v576_sheen_depth(100.0, 0.5, 1000.0), 50.0);
+    }
+
+    #[test]
+    fn v577_toast_ease_branches() {
+        // 常规：t = 0 → 0；t = 0.08（anim 0.5）→ 1 − 0.125 = 0.875；t = 0.16 → 1；t = 4.5 → 1。
+        assert_eq!(v577_toast_ease(0.0), 0.0);
+        assert_eq!(v577_toast_ease(0.08), 0.875);
+        assert_eq!(v577_toast_ease(0.16), 1.0);
+        assert_eq!(v577_toast_ease(4.5), 1.0);
+        // 与旧式逐位一致：`1 − (1 − (t / 0.16).clamp(0, 1))³`。
+        for &t in &[0.0_f32, 0.01, 0.04, 0.08, 0.12, 0.16, 0.5, 3.0] {
+            let a = (t / 0.16).clamp(0.0, 1.0);
+            assert_eq!(v577_toast_ease(t), 1.0 - (1.0 - a) * (1.0 - a) * (1.0 - a));
+        }
+        // 负秒数 / 极小正秒数托到 0（anim 下夹 0）；极大有限秒数夹到 1。
+        assert_eq!(v577_toast_ease(-0.5), 0.0);
+        assert_eq!(v577_toast_ease(-0.0), 0.0);
+        assert_eq!(v577_toast_ease(1.0e-45), 0.0);
+        assert_eq!(v577_toast_ease(f32::MAX), 1.0);
+        // 非有限输入 → 归 0（旧版 NaN 会传入位移 / 不透明度）。
+        assert_eq!(v577_toast_ease(f32::NAN), 0.0);
+        assert_eq!(v577_toast_ease(f32::INFINITY), 0.0);
+        assert_eq!(v577_toast_ease(f32::NEG_INFINITY), 0.0);
     }
 }

@@ -509,13 +509,12 @@ pub fn pick(
             let g_inflight = gs
                 .inflight
                 .load(std::sync::atomic::Ordering::Relaxed) as f64;
-            let cong =
-                (1.0 / (1.0 + inflight as f64)) * (1.0 / (1.0 + g_inflight / 6.0));
+            let cong = v577_congestion_factor(inflight as f64, g_inflight);
             let tier_f = if g.cfg.is_primary_tier() { 1.0 } else { 0.4 };
             let entry_f = if Some(gi) == snap.entry_gid { 2.0 } else { 1.0 };
             let mut score = cap * cong * health * spd * tier_f * entry_f;
             let fails = ctx.acc_fails.get(&key).copied().unwrap_or(0) as f64;
-            score /= 1.0 + fails * 2.0;
+            score /= v577_fail_divisor(fails);
             // 站方能力快照：欠费只降权(0.55)，明确没这个模型/没权限重罚(0.40)，
             // 实测 ok 的组追加 1.6 倍优先（它是这一刻唯一有硬证据的站）。
             let mut caps_ok = false;
@@ -738,6 +737,36 @@ pub fn pick(
 fn bounded_factor(v: f64, default: f64) -> f64 {
     let v = if v.is_finite() { v } else { default };
     v.clamp(0.05, 5.0)
+}
+
+/// v0.2.577：账号级拥塞 × 组级拥塞（组 6 路为半衰点）。
+/// 非有限或负值按 0 处理；正常非负有限输入与旧内联式逐位一致。
+fn v577_congestion_factor(inflight: f64, g_inflight: f64) -> f64 {
+    let a = if inflight.is_finite() && inflight > 0.0 {
+        inflight
+    } else {
+        0.0
+    };
+    let g = if g_inflight.is_finite() && g_inflight > 0.0 {
+        g_inflight
+    } else {
+        0.0
+    };
+    (1.0 / (1.0 + a)) * (1.0 / (1.0 + g / 6.0))
+}
+
+/// v0.2.577：本次请求内失败次数的降权除子（1 + 2×失败数）。
+/// 非有限或负值按 0 次处理（除子 1.0）；极大有限值乘积溢出时封顶 f64::MAX。
+fn v577_fail_divisor(fails: f64) -> f64 {
+    if !fails.is_finite() || fails <= 0.0 {
+        return 1.0;
+    }
+    let d = 1.0 + fails * 2.0;
+    if d.is_finite() {
+        d
+    } else {
+        f64::MAX
+    }
 }
 
 fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
@@ -1104,8 +1133,7 @@ pub fn explain(
             let g_inflight = gs
                 .inflight
                 .load(std::sync::atomic::Ordering::Relaxed) as f64;
-            let cong =
-                (1.0 / (1.0 + inflight as f64)) * (1.0 / (1.0 + g_inflight / 6.0));
+            let cong = v577_congestion_factor(inflight as f64, g_inflight);
             let tier_f = if g.cfg.is_primary_tier() { 1.0 } else { 0.4 };
             let entry_f = if Some(gi) == snap.entry_gid { 2.0 } else { 1.0 };
             let mut factors: Vec<(&'static str, f64)> = vec![
@@ -1123,7 +1151,7 @@ pub fn explain(
                 .copied()
                 .unwrap_or(0) as f64;
             if fails > 0.0 {
-                let d = 1.0 + fails * 2.0;
+                let d = v577_fail_divisor(fails);
                 score /= d;
                 factors.push(("fails", 1.0 / d));
                 notes.push(format!("本次请求内已失败 {fails} 次"));
@@ -1717,5 +1745,59 @@ mod tests {
         assert_eq!(bounded_factor(100.0, 1.0), 5.0);
         assert_eq!(bounded_factor(-3.0, 1.0), 0.05);
         assert_eq!(bounded_factor(0.6, 1.0), 0.6);
+    }
+
+    #[test]
+    fn v577_congestion_factor_matches_inline_formula_and_guards_non_finite() {
+        // 正常值：与旧内联式 `(1/(1+a)) * (1/(1+g/6))` 逐位一致。
+        assert_eq!(v577_congestion_factor(0.0, 0.0), 1.0);
+        assert_eq!(v577_congestion_factor(1.0, 0.0), 0.5);
+        assert_eq!(v577_congestion_factor(0.0, 6.0), 0.5);
+        assert_eq!(v577_congestion_factor(1.0, 6.0), 0.25);
+        assert_eq!(
+            v577_congestion_factor(3.0, 12.0),
+            (1.0 / 4.0) * (1.0 / 3.0)
+        );
+        assert_eq!(
+            v577_congestion_factor(2.0, 3.0),
+            (1.0 / 3.0) * (1.0 / (1.0 + 0.5))
+        );
+        // 极大 u32 计数仍为有限小正数，不溢出、不出 NaN。
+        let m = u32::MAX as f64;
+        let big = v577_congestion_factor(m, m);
+        assert_eq!(big, (1.0 / (1.0 + m)) * (1.0 / (1.0 + m / 6.0)));
+        assert!(big.is_finite() && big > 0.0);
+        // 非有限与负值一律按 0 处理（返回 1.0 或半衰/单侧值），不产生 NaN/Inf。
+        assert_eq!(v577_congestion_factor(f64::NAN, 0.0), 1.0);
+        assert_eq!(v577_congestion_factor(0.0, f64::NAN), 1.0);
+        assert_eq!(v577_congestion_factor(f64::INFINITY, 0.0), 1.0);
+        assert_eq!(v577_congestion_factor(0.0, f64::INFINITY), 1.0);
+        assert_eq!(v577_congestion_factor(f64::NEG_INFINITY, 0.0), 1.0);
+        assert_eq!(v577_congestion_factor(0.0, f64::NEG_INFINITY), 1.0);
+        assert_eq!(v577_congestion_factor(-1.0, 0.0), 1.0);
+        assert_eq!(v577_congestion_factor(0.0, -6.0), 1.0);
+        assert_eq!(v577_congestion_factor(-2.0, -12.0), 1.0);
+    }
+
+    #[test]
+    fn v577_fail_divisor_handles_normal_non_finite_and_extreme_fails() {
+        // 正常值：1 + 2×失败数，与旧算式一致。
+        assert_eq!(v577_fail_divisor(0.0), 1.0);
+        assert_eq!(v577_fail_divisor(0.5), 2.0);
+        assert_eq!(v577_fail_divisor(1.0), 3.0);
+        assert_eq!(v577_fail_divisor(2.0), 5.0);
+        assert_eq!(v577_fail_divisor(3.0), 7.0);
+        assert_eq!(v577_fail_divisor(u32::MAX as f64), 1.0 + 2.0 * u32::MAX as f64);
+        // 非有限与负值按 0 次处理，除子归 1.0。
+        assert_eq!(v577_fail_divisor(f64::NAN), 1.0);
+        assert_eq!(v577_fail_divisor(f64::INFINITY), 1.0);
+        assert_eq!(v577_fail_divisor(f64::NEG_INFINITY), 1.0);
+        assert_eq!(v577_fail_divisor(-1.0), 1.0);
+        assert_eq!(v577_fail_divisor(-1.0e300), 1.0);
+        // 极大有限值乘 2 溢出 +Inf 时封顶 f64::MAX，仍保持有限。
+        // 9.0e307 在计算 1.0 + 2×fails 时已超过 f64::MAX；f64::MAX 同理。
+        assert_eq!(v577_fail_divisor(f64::MAX), f64::MAX);
+        assert_eq!(v577_fail_divisor(9.0e307), f64::MAX);
+        assert!(v577_fail_divisor(9.0e307).is_finite());
     }
 }

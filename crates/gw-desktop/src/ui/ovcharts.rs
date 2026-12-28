@@ -3989,6 +3989,17 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
     }
 }
 
+/// v0.2.577：极简空态提示胶囊宽（纯逻辑，便于极窄容器 / 退化输入回归）—— min(tw + 32, rect_w − 8).max(12)；
+/// tw / rect_w 任一非有限或结果非有限回落 12px（旧式 NaN 经 min / max 透传 NaN 胶囊宽进 Rect 与光晕 / 投影）；
+/// 常规有限输入与 empty_state 旧内联 `(pt::tw(p, label, &f) + 32.0).min(rect.width() - 8.0).max(12.0)` 逐位一致。
+fn v577_empty_pill_w(tw: f32, rect_w: f32) -> f32 {
+    if !tw.is_finite() || !rect_w.is_finite() {
+        return 12.0;
+    }
+    let cw = (tw + 32.0).min(rect_w - 8.0).max(12.0);
+    if cw.is_finite() { cw } else { 12.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -3998,7 +4009,8 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let f = pt::ui_font(11.5);
     // v0.2.526：极窄容器（rect.width < 32px）下旧 `.max(24.0)` 会把胶囊撑到比 rect 还宽（左右各越 1–4px）；
     // 宽度改为夹在 rect.width − 8 内（下限 12px，rect 宽 ≥ 20px 时严格落在 rect 内）。
-    let cw = (pt::tw(p, label, &f) + 32.0).min(rect.width() - 8.0).max(12.0);
+    // v0.2.577：空态胶囊宽走纯函数 v577_empty_pill_w（常规有限输入逐位不变；非有限回落 12px）。
+    let cw = v577_empty_pill_w(pt::tw(p, label, &f), rect.width());
     let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 28.0));
     pt::glow(p, c, 8, col.accent, if dark { 0.20 } else { 0.12 }, 10);
     pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.10 }));
@@ -5749,5 +5761,39 @@ mod tests {
         // 极值有限：rect_w = f32::MAX → min(44, MAX − 6 = MAX) = 44；rect_w = −f32::MAX → 夹到 16。
         assert_eq!(empty_tile_sz(f32::MAX), 44.0);
         assert_eq!(empty_tile_sz(-f32::MAX), 16.0);
+    }
+
+    #[test]
+    fn v577_empty_pill_w_bounds() {
+        // v577_empty_pill_w：常规有限 —— tw 60、rect_w 300 → min(92, 292) = 92 原样；
+        // tw 40、rect_w 100 → min(72, 92) = 72 原样；tw 20、rect_w 50 → min(52, 42) = 42 原样。
+        assert_eq!(v577_empty_pill_w(60.0, 300.0), 92.0);
+        assert_eq!(v577_empty_pill_w(40.0, 100.0), 72.0);
+        assert_eq!(v577_empty_pill_w(20.0, 50.0), 42.0);
+        // 极窄容器：tw 60、rect_w 20 → min(92, 12) = 12 恰在下限；tw 60、rect_w 21 → min(92, 13) = 13；
+        // tw 60、rect_w 19 → min(92, 11) = 11 夹到 12。
+        assert_eq!(v577_empty_pill_w(60.0, 20.0), 12.0);
+        assert_eq!(v577_empty_pill_w(60.0, 21.0), 13.0);
+        assert_eq!(v577_empty_pill_w(60.0, 19.0), 12.0);
+        // 小数：tw 10.5、rect_w 30.5 → min(42.5, 22.5) = 22.5 原样。
+        assert_eq!(v577_empty_pill_w(10.5, 30.5), 22.5);
+        // 零值 / 负值：tw 0、rect_w 300 → min(32, 292) = 32；tw −10、rect_w 300 → min(22, 292) = 22 夹到 12；
+        // tw 60、rect_w 0 → min(92, −8) = −8 夹到 12；tw 60、rect_w −30 → 夹到 12。
+        assert_eq!(v577_empty_pill_w(0.0, 300.0), 32.0);
+        assert_eq!(v577_empty_pill_w(-10.0, 300.0), 12.0);
+        assert_eq!(v577_empty_pill_w(60.0, 0.0), 12.0);
+        assert_eq!(v577_empty_pill_w(60.0, -30.0), 12.0);
+        // 非有限：tw / rect_w 任一 NaN / ±Inf 一律回落 12px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v577_empty_pill_w(v, 300.0), 12.0);
+            assert_eq!(v577_empty_pill_w(60.0, v), 12.0);
+            assert_eq!(v577_empty_pill_w(v, v), 12.0);
+        }
+        // 极值有限：tw = f32::MAX、rect_w 300 → min(MAX, 292) = 292；tw 60、rect_w = f32::MAX → min(92, MAX − 8 = MAX) = 92；
+        // tw = −f32::MAX、rect_w 300 → 夹到 12；tw = f32::MAX、rect_w = −f32::MAX → 夹到 12。
+        assert_eq!(v577_empty_pill_w(f32::MAX, 300.0), 292.0);
+        assert_eq!(v577_empty_pill_w(60.0, f32::MAX), 92.0);
+        assert_eq!(v577_empty_pill_w(-f32::MAX, 300.0), 12.0);
+        assert_eq!(v577_empty_pill_w(f32::MAX, -f32::MAX), 12.0);
     }
 }
