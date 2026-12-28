@@ -454,9 +454,9 @@ mod tests {
         // 前导 BOM（含被空白包住）被剥掉。
         assert_eq!(clean_flow("\u{feff}pf1").ok().as_deref(), Some("pf1"));
         assert_eq!(clean_flow(" \u{feff} pf1 \n").ok().as_deref(), Some("pf1"));
-        // 只剥一个 BOM：第二个 BOM 保留（不吞数据，也不判空）。
+        // 只剥一个 BOM：第二个 BOM 保留（不吞数据，也不判空 → 两 BOM 归一后剩一个 BOM，非空）。
         assert_eq!(clean_flow("\u{feff}\u{feff}pf1").ok().as_deref(), Some("\u{feff}pf1"));
-        assert!(clean_flow("\u{feff}\u{feff}").is_err());
+        assert_eq!(clean_flow("\u{feff}\u{feff}").ok().as_deref(), Some("\u{feff}"));
         // 空 / 空白 / 仅 BOM / BOM+空白仍是 400。
         assert!(clean_flow("").is_err());
         assert!(clean_flow("   ").is_err());
