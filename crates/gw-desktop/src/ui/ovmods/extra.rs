@@ -28,6 +28,7 @@
 //! v0.2.558：边界缺陷修补（1 处）—— 柱状条模式（mode_chart bar 分支）的 hbar 改用底缘裁剪到内容区 body 的 painter（左右 / 上缘保留外层既有 expand(1.0)）：hbar 末行中心通过 `row_h * 0.28` 阈值后行高亮 / 轨道 / 数据条 / 柔光可越过 body 底缘至多约 0.22 * row_h（5.28px），外层仅裁到 body.expand(1.0) 拦不住，越界会侵入页脚分隔线与链接交互带；常规满行完全落在 body 内时绘制结果不变，不影响 column / donut / line / detail 模式；沿用既有 Id 子盐，不新增 Id / 不新增常驻重绘。
 //! v0.2.559：边界缺陷修补（1 处）—— 最近调用（calls）卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `(r.width − 4).max(0)`（r.width < 86 时生效），极窄卡下命中框不再越过卡片右缘；常规宽度（r.width ≥ 86）仍为 82，开关位置 / 文案 / 悬停提示与交互不变；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.560：边界缺陷修补（2 处）—— ① 最近调用（calls）「只看失败」开关命中框 / 标签可用宽抽为纯函数 `v560_failonly_geom`，极窄卡（r.width < 16）不再把反转矩形交给 `ui.interact`，右侧链接放不下且卡片左刻度（2.5px）后仍有空间时标签可用宽不再被负预算挡掉，常规宽度（r.width ≥ 86）几何与文案逐像素不变；② 同一卡片右侧迷你滚动条拇指高抽为纯函数 `v560_thumb_h`，轨高不足时拇指不再高出轨顶（极短卡退化），常规高度不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! v0.2.561：边界缺陷修补（2 处）—— ① 各卡片内容区 body 统一抽为纯函数 `v561_ov_body`（宽 / 高 / body_top 非有限时退化为零矩形，不再把 NaN 坐标传入图表绘制），有限输入与旧公式逐像素一致（高 > 120 底留 20，否则留 2）；② 脚注链接 `link()` 的容纳判据抽为纯函数 `v561_link_fits`，文字宽或卡片宽非有限时视为放不下、走既有整卡 tooltip 兜底（旧版 NaN 宽会继续绘制 NaN 命中框），常规宽度口径（w + 10 ≤ 卡宽）不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -199,7 +200,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let clean = label.trim_end_matches(|c: char| c == '→' || c.is_whitespace());
     // v0.2.520：窄卡兜底 —— 卡片宽度放不下链接文字时不绘制（避免文字向左溢出卡片盖住内容），常规宽度行为不变。
     // v0.2.530：链接未绘制时不再把悬停提示挂在扣在卡片左侧的隐形小矩形上（提示会漂在卡片外），改挂整卡区域（沿用 id 子盐 lkclip，不新增 Id）。
-    if w + 10.0 > r.width() {
+    // v0.2.561：容纳判据走纯函数 v561_link_fits（有限输入与原 w + 10 > 卡宽 同口径，非有限输入退化为不绘制、走整卡 tooltip）。
+    if !v561_link_fits(w, r.width()) {
         ui.interact(r, id.with("lkclip"), Sense::hover())
             .on_hover_text(format!("跳转到「{}」（卡片过窄，链接暂未显示）", clean));
         return false;
@@ -717,7 +719,8 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         "正在采样站点…".to_string()
     };
     let body_top = head(app, ui, col, p, r, key, "站点分级与活号分布", &sub, &["column", "bar", "donut", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -852,7 +855,8 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         "调度统计尚未启用，暂按站点活号排序".to_string()
     };
     let body_top = head(app, ui, col, p, r, key, "热门调度模型", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -1368,7 +1372,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         format!("今日入账 {} · 等待站点签到状态", fmt_compact(today_in))
     };
     let body_top = head(app, ui, col, p, r, key, "签到概览", &sub, &["donut", "bar", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -1534,7 +1539,8 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         t
     };
     let body_top = head(app, ui, col, p, r, key, "模型热度", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -1643,7 +1649,8 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
         "最近调用中暂无失败".to_string()
     };
     let body_top = head(app, ui, col, p, r, key, "失败诊断", &sub, &["bar", "column", "donut", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -1718,7 +1725,8 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
         format!("{} 个免费模型 · {} 个活号可用", fmt_int(free.len() as i64), fmt_int(total_alive as i64))
     };
     let body_top = head(app, ui, col, p, r, key, "免费模型", &sub, &["bar", "column", "donut", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -1791,7 +1799,8 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 汇率 {rate:.2}", fmt_int(requests as i64))
     };
     let body_top = head(app, ui, col, p, r, key, "成本估算", &sub, &["column", "bar", "donut", "line", "detail"], mode, out);
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
+    let body = v561_ov_body(r, body_top);
     if body.height() < 24.0 {
         return;
     }
@@ -1898,6 +1907,26 @@ fn v560_thumb_h(track_h: f32, frac: f32) -> f32 {
     }
 }
 
+/// v0.2.561：卡片内容区 body —— 左右各内缩 2px，顶部 = body_top + 2，底部 = r.max.y −（卡高 > 120 时 20，否则 2）；
+/// 任一坐标非有限时退化为零矩形（不再把 NaN 顶点传给图表 / 空态绘制）；有限输入与原内联公式逐像素一致。
+fn v561_ov_body(r: Rect, body_top: f32) -> Rect {
+    let ry = if r.height().is_finite() && r.height() > 120.0 { 20.0 } else { 2.0 };
+    let x0 = r.min.x + 2.0;
+    let x1 = r.max.x - 2.0;
+    let top = body_top + 2.0;
+    let bot = r.max.y - ry;
+    if !x0.is_finite() || !x1.is_finite() || !top.is_finite() || !bot.is_finite() {
+        return Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.0, 0.0));
+    }
+    Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1, bot))
+}
+
+/// v0.2.561：脚注链接容纳判据 —— 文字宽 w 与卡片宽 r_width 均有限且 w + 10 ≤ r_width 才绘制；
+/// 非有限输入视为放不下（旧版 NaN 比较为 false 会继续绘制 NaN 命中框），有限输入与旧 `w + 10 > r_width` 反判一致。
+fn v561_link_fits(w: f32, r_width: f32) -> bool {
+    w.is_finite() && r_width.is_finite() && w + 10.0 <= r_width
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1967,5 +1996,63 @@ mod tests {
         // 常规高度上限：thumb 不超过 track。
         assert!(v560_thumb_h(10.0, 0.12) <= 10.0);
         assert!(v560_thumb_h(6.0, 0.5) <= 6.0);
+    }
+
+    #[test]
+    fn v561_ov_body_regular_and_nonfinite() {
+        // 常规高卡：r = [10, 20]–[310, 220]（宽 300、高 200 > 120），body_top = 54 → 左右内缩 2、底留 20。
+        let r = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(310.0, 220.0));
+        let b = v561_ov_body(r, 54.0);
+        assert_eq!(b.min.x, 12.0);
+        assert_eq!(b.max.x, 308.0);
+        assert_eq!(b.min.y, 56.0);
+        assert_eq!(b.max.y, 200.0);
+        // 矮卡（高 100 ≤ 120）：底留 2，body_top = 40 → min.y = 42、max.y = 118。
+        let rs = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0));
+        let bs = v561_ov_body(rs, 40.0);
+        assert_eq!(bs.min.x, 2.0);
+        assert_eq!(bs.max.x, 198.0);
+        assert_eq!(bs.min.y, 42.0);
+        assert_eq!(bs.max.y, 98.0);
+        // 临界高 120 不算高卡：底留 2 → max.y = 118。
+        let rc = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 120.0));
+        assert_eq!(v561_ov_body(rc, 40.0).max.y, 118.0);
+        // 高 121 算高卡：底留 20 → max.y = 101。
+        let rt = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 121.0));
+        assert_eq!(v561_ov_body(rt, 40.0).max.y, 101.0);
+        // 极窄 / 极矮：宽 2 → min.x == max.x == 0（零宽，不反转）；高 10、body_top 30 → min.y 32 > max.y 8。
+        let rz = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(2.0, 10.0));
+        let bz = v561_ov_body(rz, 30.0);
+        assert_eq!(bz.min.x, 2.0);
+        assert_eq!(bz.max.x, 0.0);
+        assert_eq!(bz.min.y, 32.0);
+        assert_eq!(bz.max.y, 8.0);
+        // 非有限输入退化为零矩形。
+        let rn = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(200.0, 100.0));
+        assert_eq!(v561_ov_body(rn, 40.0), Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.0, 0.0)));
+        assert_eq!(v561_ov_body(rs, f32::NAN), Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.0, 0.0)));
+        let ri = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::INFINITY, 100.0));
+        assert_eq!(v561_ov_body(ri, 40.0), Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.0, 0.0)));
+    }
+
+    #[test]
+    fn v561_link_fits_regular_and_nonfinite() {
+        // 常规：文字 60 + 10 = 70 ≤ 卡宽 200 → 放得下；临界 70 ≤ 70 放得下；70 > 69 放不下。
+        assert!(v561_link_fits(60.0, 200.0));
+        assert!(v561_link_fits(60.0, 70.0));
+        assert!(!v561_link_fits(60.0, 69.0));
+        // 极窄卡：文字 20 → 30 > 24 放不下；文字 14 → 24 ≤ 24 放得下。
+        assert!(!v561_link_fits(20.0, 24.0));
+        assert!(v561_link_fits(14.0, 24.0));
+        // 零宽卡：文字 0 → 10 > 0 放不下。
+        assert!(!v561_link_fits(0.0, 0.0));
+        assert!(!v561_link_fits(0.0, 9.0));
+        assert!(v561_link_fits(0.0, 10.0));
+        // 非有限输入一律视为放不下（旧版 NaN 比较为 false 会继续绘制）。
+        assert!(!v561_link_fits(f32::NAN, 200.0));
+        assert!(!v561_link_fits(60.0, f32::NAN));
+        assert!(!v561_link_fits(f32::NAN, f32::NAN));
+        assert!(!v561_link_fits(f32::INFINITY, 200.0));
+        assert!(!v561_link_fits(60.0, f32::NEG_INFINITY));
     }
 }

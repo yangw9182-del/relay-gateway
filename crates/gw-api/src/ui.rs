@@ -75,7 +75,8 @@ fn content_type(path: &str) -> String {
 ///
 /// v0.2.540：比较前统一转 ASCII 小写，避免任何来源的大小写差异漏判。
 fn is_textual_mime(base: &str) -> bool {
-    let lower = base.to_ascii_lowercase();
+    // v0.2.561：先去掉首尾空白再转 ASCII 小写，避免来源带换行/空格的 MIME 漏判文本类。
+    let lower = base.trim().to_ascii_lowercase();
     lower.starts_with("text/")
         || lower.ends_with("javascript")
         || lower.ends_with("json")
@@ -155,5 +156,19 @@ mod tests {
         assert!(should_fallback_to_index("/settings"));
         assert!(!should_fallback_to_index("settings.html"));
         assert!(!should_fallback_to_index("assets/app.js"));
+    }
+
+    #[test]
+    fn v561_is_textual_mime_trims_surrounding_whitespace() {
+        // 手算：trim 后转 ASCII 小写，text/ 前缀或 javascript/json/svg/xml 结尾为 true。
+        assert!(is_textual_mime(" text/html "));
+        assert!(is_textual_mime("\tApplication/JSON\n"));
+        assert!(is_textual_mime("  image/svg+xml  "));
+        assert!(!is_textual_mime("  application/octet-stream  "));
+        assert!(!is_textual_mime("   "));
+        assert!(!is_textual_mime(""));
+        // 仅裁首尾空白，中间大小写与后缀判定与常规输入一致。
+        assert!(is_textual_mime("TEXT/PLAIN"));
+        assert!(!is_textual_mime("application/jsonx"));
     }
 }

@@ -7,6 +7,13 @@
 //!   极窄卡片下中心「占比 x.x%」不再出现 NaN% / 负占比；常规占比（0–100 有限值）与旧式逐位一致；
 //! - 折线悬停浮层纵向定位抽成纯函数 line2_tip_place_y（与 line_tip_place_y 同口径的单锚点版，任一端非有限回落 rect.min.y + 1）；
 //! - 新增纯逻辑单测 1 项 v560_donut_gap_min_and_hover_pct_bounds 覆盖两函数常规 / 退化边界，不引入 egui 运行期依赖。
+//! v0.2.561：图表第六十五轮低风险打磨（复核 v0.2.560 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.560 未回退：donut_gap_min（约 L2067）、donut_hover_pct（约 L2075）、line2_tip_place_y（约 L2803）均在原位、行为不变；
+//! - 柱状图 X 轴时间标签抽稀步长抽成纯函数 vbar_x_every（ceil((lw + 14) / max(slot, 1))，下限 1；slot 非有限 / NaN 时回落 1）：
+//!   旧式 slot 为 NaN 时 `as usize` 饱和为 0 再被 max(1) 抬成 1、+Inf 时 sat 到 usize::MAX 导致只剩首标签，退化输入下不再错位；常规有限 slot 逐位不变；
+//! - 条形图（hbar）悬停浮层第二行文本拼装抽成纯函数 hbar_tip_base（百分比行 / 带 share 计数行 / 其余计数行三档），
+//!   hbar 改走该函数：常规有限输入与旧内联逐位一致；无入参算术，仅把分支逻辑集中以便单测覆盖；
+//! - 新增纯逻辑单测 2 项 v561_vbar_x_every_bounds / v561_hbar_tip_base_branches，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：donut_angle_rel（约 L2034-2040）、donut_seg_hit（约 L2044-2046）、plot_hover_hit 均在原位、行为不变；
 //! - 柱状图悬停列下标折算抽成纯函数 vbar_hover_col（约 L2736-2745），vbar 改走该函数：n == 0、slot 非正 / 非有限、
@@ -999,6 +1006,19 @@ struct HbarCols {
     share_right: f32,
 }
 
+/// v0.2.561：条形图（hbar）悬停浮层第二行主文案（纯函数，便于单测）—— 百分比行原样读取数；
+/// 计数行带 share 时给「占比 x.x%」，否则给「占峰值 N%」（pct 为已算好的占峰值百分比，旧内联用 {pct:.0} 格式化）。
+/// 常规有限输入与旧内联分支逐位一致，不引入 egui 运行期依赖。
+fn hbar_tip_base(is_pct_like: bool, shown: &str, share: Option<f64>, pct: f64) -> String {
+    if is_pct_like {
+        shown.to_string()
+    } else if let Some(sh) = share {
+        format!("{shown}  ·  占比 {}", fmt_pct_auto(sh))
+    } else {
+        format!("{shown}  ·  占峰值 {pct:.0}%")
+    }
+}
+
 fn hbar_cols(w: f32, tw_lab: f32, tw_val: f32, tw_share: f32, has_share: bool) -> HbarCols {
     let compact = w < 200.0;
     let lw = tw_lab.clamp(30.0, (w * if compact { 0.30 } else { 0.36 }).max(30.0));
@@ -1333,13 +1353,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let is_pct_like = r.pct || shown.ends_with('%');
         // v0.2.515：有 share 列的计数行（如健康卡出口地区行）浮层第二行优先给「占活跃出口 xx.x%」口径，
         // 与宽布局占比列一致；无 share 的计数行保持原有「占峰值」文案不变。
-        let base_txt = if is_pct_like {
-            shown.clone()
-        } else if let Some(sh) = r.share {
-            format!("{shown}  ·  占比 {}", fmt_pct_auto(sh))
-        } else {
-            format!("{shown}  ·  占峰值 {pct:.0}%")
-        };
+        // v0.2.561：第二行主文案拼装走纯函数 hbar_tip_base（三档分支与旧内联逐位一致）。
+        let base_txt = hbar_tip_base(is_pct_like, &shown, r.share, pct);
         let mut out = base_txt.clone();
         if is_pct_like {
             // v0.2.508：百分比行第二行补充「较均值」对比（仅当存在有效同口径均值 > 0 时），
@@ -1565,7 +1580,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     };
     // 时间轴标签抽稀：按「至少 40px 一标」步进，并保证首尾不错位
     let lw = pt::tw(p, "00:00", &f_lab).max(26.0);
-    let every = (((lw + 14.0) / slot.max(1.0)).ceil() as usize).max(1);
+    // v0.2.561：抽稀步长走纯逻辑 vbar_x_every（常规逐位一致；slot 非有限回落 1px 计）。
+    let every = vbar_x_every(lw, slot);
     // 悬停列命中（仅当指针在绘图区内：x 在 plot 内，y 在 plot 内或基线下方 3px 内）
     // v0.2.512：改为半开区间 x / y 上界（与 hbar v0.2.511 同口径），指针恰在右缘 / 基线外 1px 时不误触发末列悬停。
     // v0.2.530：命中纵向范围延伸到图表底边（覆盖 X 轴时间标签行，旧式止于 base_y + 3.0）：指针停在时间标签上也能高亮对应柱并弹出读数，
@@ -2545,6 +2561,14 @@ fn axis_x_last_fits(gap_px: f32, prev_is_first: bool, prev_w: f32, tw_last: f32)
     } else {
         gap_px >= prev_w * 0.5 + tw_last + 6.0
     }
+}
+
+/// v0.2.561：柱状图 X 轴时间标签抽稀步长（纯逻辑，便于单测）—— ceil((lw + 14) / max(slot, 1))，结果至少为 1。
+/// 细槽（slot < 1，含 0 / 负数）按 1px 计；NaN 经 f32::max 回落 1px、+Inf 得 0 后被下限抬回 1（不溢出、不除零）；
+/// 常规有限输入与 vbar 旧内联表达式逐位一致。
+fn vbar_x_every(lw: f32, slot: f32) -> usize {
+    let lw = if lw.is_finite() && lw > 0.0 { lw } else { 0.0 };
+    (((lw + 14.0) / slot.max(1.0)).ceil() as usize).max(1)
 }
 
 /// v0.2.557：折线绘图区退化守护（纯逻辑，便于单测）—— 与 line_frame 的提前返回同口径（宽 < 4 或高 < 4）。
@@ -4133,5 +4157,41 @@ mod tests {
         assert_eq!(line2_tip_place_y(rect, 80.0, 20.0, -3.0), 1.0);
         // 浮点近似值校验：锚点 80.3 → 80.3 − 46 = 34.3（f32 精度内）。
         assert!((line2_tip_place_y(rect, 80.3, 20.0, 38.0) - 34.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn v561_vbar_x_every_bounds() {
+        // vbar_x_every(lw, slot) = max(ceil((max(lw,0) + 14) / max(slot, 1)), 1)。
+        // lw 40、slot 30：ceil(54 / 30) = ceil(1.8) = 2。
+        assert_eq!(vbar_x_every(40.0, 30.0), 2);
+        // lw 40、slot 60：ceil(54 / 60) = ceil(0.9) = 1。
+        assert_eq!(vbar_x_every(40.0, 60.0), 1);
+        // lw 40、slot 54：ceil(54 / 54) = 1（恰在整数边界不抽稀）。
+        assert_eq!(vbar_x_every(40.0, 54.0), 1);
+        // lw 40、slot 53.9：ceil(54 / 53.9) = ceil(1.0018…) = 2。
+        assert_eq!(vbar_x_every(40.0, 53.9), 2);
+        // 细槽 slot 0.5 / 0 / 负数均按 1px 计：ceil(54 / 1) = 54。
+        assert_eq!(vbar_x_every(40.0, 0.5), 54);
+        assert_eq!(vbar_x_every(40.0, 0.0), 54);
+        assert_eq!(vbar_x_every(40.0, -5.0), 54);
+        // slot 为 NaN：NaN.max(1.0) = 1.0 → 54；+Inf：54 / Inf = 0 → 下限 1。
+        assert_eq!(vbar_x_every(40.0, f32::NAN), 54);
+        assert_eq!(vbar_x_every(40.0, f32::INFINITY), 1);
+        // lw 为 NaN / 负数归 0：ceil(14 / 30) = 1。
+        assert_eq!(vbar_x_every(f32::NAN, 30.0), 1);
+        assert_eq!(vbar_x_every(-100.0, 30.0), 1);
+    }
+
+    #[test]
+    fn v561_hbar_tip_base_branches() {
+        // 百分比行：原样返回读数，即使带 share 也不追加「占比」。
+        assert_eq!(hbar_tip_base(true, "98.5%", Some(10.0), 50.0), "98.5%");
+        assert_eq!(hbar_tip_base(true, "100%", None, 100.0), "100%");
+        // 计数行带 share：走 fmt_pct_auto（整数百分比无小数、否则 1 位）。
+        assert_eq!(hbar_tip_base(false, "12", Some(25.0), 50.0), "12  ·  占比 25%");
+        assert_eq!(hbar_tip_base(false, "12", Some(33.33), 50.0), "12  ·  占比 33.3%");
+        // 计数行无 share：占峰值按 {pct:.0} 四舍五入取整。
+        assert_eq!(hbar_tip_base(false, "12", None, 50.0), "12  ·  占峰值 50%");
+        assert_eq!(hbar_tip_base(false, "12", None, 33.6), "12  ·  占峰值 34%");
     }
 }

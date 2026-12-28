@@ -6,6 +6,14 @@
 //! - health 环形旁注图例值列 / 键列预算抽成纯逻辑 legend_val_budget（legend_budget × 0.48 下限 24px）与
 //!   legend_key_budget（legend_budget − vwid − 8 下限 8px，值列占满不产生负预算）；health 改走两函数，常规逐位不变；
 //! - 新增纯逻辑单测 2 项 v560_traffic_strip_show_bounds / v560_legend_val_and_key_budget_bounds，不引入 egui 运行期依赖。
+//! v0.2.561：图表第六十五轮低风险打磨（复核 v0.2.560 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.560 未回退：traffic_strip_show（约 L1313）、legend_val_budget（约 L1319）、legend_key_budget（约 L1325）均在原位、行为不变；
+//! - traffic 环形脚注「成功读数」预算抽成纯函数 traffic_foot_ok_budget（body_w − 15 下限 8px；body_w 非有限显式回落 8px）
+//!   与 traffic 折线脚注左文预算 / 底部「最新点」让位抽成纯函数 traffic_foot_left_max（右留 8px，右对齐最新点占用时再减 rw + 10，
+//!   下限 min(40, max(body_w − 8, 8))）：两处流量脚注改走这两函数，常规有限输入逐位不变（旧式 NaN 经 f32::max 回落下限，新函数显式化该路径）；
+//! - ops 瓦片宽 / 高抽成纯函数 ops_tile_geom（cols 至少按 1 计；宽 = floor((avail_w − gap×(cols−1)) / cols) 下限 16px；
+//!   高 = floor((avail_h − gap×(rows−1)) / rows) 夹在 26–52px；avail_w / avail_h 非有限时回落下限，不拖出 NaN 宽高）；
+//! - 新增纯逻辑单测 2 项 v561_traffic_foot_budgets_bounds / v561_ops_tile_geom_bounds，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：pct_clamp（约 L1182-1189）、traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits /
 //!   detail_tip_cmp_fits（约 L1240-1253）、sla_share_rest（约 L1257-1259）、sla_fail_show（约 L1264-1271）均在原位、行为不变；
@@ -1326,6 +1334,39 @@ fn legend_key_budget(legend_budget: f32, vwid: f32) -> f32 {
     (legend_budget - vwid - 8.0).max(8.0)
 }
 
+/// v0.2.561：traffic 环形脚注「成功读数」预算（纯逻辑，便于单测）—— body_max_x − 4 − x 下限 8px；
+/// 常规有限输入与旧内联 `(body.max.x - 4.0 - x).max(8.0)` 逐位一致（x 为信标推进后的起始 x）。
+fn traffic_foot_ok_budget(body_max_x: f32, x: f32) -> f32 {
+    (body_max_x - 4.0 - x).max(8.0)
+}
+
+/// v0.2.561：traffic 折线脚注「最新点」让位判定（纯逻辑，便于单测）—— last_txt 非空且 body_w − rw − 50 ≥ 0 才在右侧显示；
+/// 常规有限输入与旧内联 `!last_txt.is_empty() && body.width() - rw - 50.0 >= 0.0` 逐位一致。
+fn traffic_foot_show_last(body_w: f32, rw: f32, last_empty: bool) -> bool {
+    !last_empty && body_w - rw - 50.0 >= 0.0
+}
+
+/// v0.2.561：traffic 折线脚注左文最大宽（纯逻辑，便于单测）—— max(body_w − 8 − (show_last ? rw + 10 : 0), min(40, max(body_w − 8, 8)))；
+/// 常规宽度与旧内联逐位一致；body_w 非有限显式回落 8px。
+fn traffic_foot_left_max(body_w: f32, rw: f32, show_last: bool) -> f32 {
+    if !body_w.is_finite() {
+        return 8.0;
+    }
+    let base = if show_last { body_w - 8.0 - rw - 10.0 } else { body_w - 8.0 };
+    base.max(40.0f32.min((body_w - 8.0).max(8.0)))
+}
+
+/// v0.2.561：ops 网格瓦片宽 / 高（纯逻辑，便于单测）—— cols / rows 至少按 1 计；
+/// 宽 = floor((avail_w − gap×(cols−1)) / cols) 下限 16px；高 = floor((avail_h − gap×(rows−1)) / rows) 夹在 26–52px；
+/// 非有限 avail 显式回落到对应下限（16 / 26），不把 NaN 宽高带进交互矩形。
+fn ops_tile_geom(avail_w: f32, avail_h: f32, cols: usize, rows: usize, gap: f32) -> (f32, f32) {
+    let c = cols.max(1) as f32;
+    let r = rows.max(1) as f32;
+    let bw = if avail_w.is_finite() { ((avail_w - gap * (c - 1.0)) / c).floor().max(16.0) } else { 16.0 };
+    let bh = if avail_h.is_finite() { ((avail_h - gap * (r - 1.0)) / r).floor().clamp(26.0, 52.0) } else { 26.0 };
+    (bw, bh)
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -1868,7 +1909,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 x += 7.0;
                 // v0.2.546：traffic 环形脚注「成功读数」补实测宽预算 —— 极窄卡（body 宽 < ~52px）下旧式直绘会越出卡片右缘被裁半截 →
                 // 新增显式预算 seg_ok_bud: f32（右留 4px 气口）并按实测宽 fit_text 截断，仍超预算则省略该读数（信标点保留，x 推进随之减小）；常规宽度像素不变。
-                let seg_ok_bud: f32 = (body.max.x - 4.0 - x).max(8.0);
+                // v0.2.561：成功读数预算走纯函数 traffic_foot_ok_budget（常规逐位一致）。
+                let seg_ok_bud: f32 = traffic_foot_ok_budget(body.max.x, x);
                 let seg_ok_raw = if pt::tw(p, &seg_ok, &ff) > seg_ok_bud { fit_text(p, &seg_ok, seg_ok_bud, &ff) } else { seg_ok.clone() };
                 let seg_ok_show: String = if pt::tw(p, &seg_ok_raw, &ff) <= seg_ok_bud { seg_ok_raw } else { String::new() };
                 if !seg_ok_show.is_empty() {
@@ -2310,10 +2352,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 };
                 // v0.2.526：极窄卡（宽 < 最新点宽 + 50px）下旧式 `max(40.0)` 下限会让左侧脚注与右对齐「最新点」叠字；
                 // 空间不足时放弃右侧最新点，左侧文案独占整行（常规宽度照常双列显示）。
-                let show_last = !last_txt.is_empty() && body.width() - rw - 50.0 >= 0.0;
+                // v0.2.561：最新点让位走纯函数 traffic_foot_show_last（常规逐位一致）。
+                let show_last = traffic_foot_show_last(body.width(), rw, last_txt.is_empty());
                 // v0.2.531：极窄卡（body 宽 < 48px）脚注左文预算下限 40px 会越出右缘 → 下限收到 min(40, body 宽 − 8)（≥ 8px）；
                 // 常规宽度（body 宽 ≥ 48px）与旧式 max(40) 结果一致。
-                let lmax = (body.width() - 8.0 - if show_last { rw + 10.0 } else { 0.0 }).max(40.0f32.min((body.width() - 8.0).max(8.0)));
+                // v0.2.561：左文最大宽走纯函数 traffic_foot_left_max（常规逐位一致；非有限宽回落 8px）。
+                let lmax = traffic_foot_left_max(body.width(), rw, show_last);
                 let left_raw = fit_text(p, &full_left, lmax, &ff);
                 let left_txt: String = if pt::tw(p, &left_raw, &ff) <= lmax { left_raw } else { String::new() };
                 // v0.2.517：折线视图底部脚注在深色主题改用 tip_sub_c（按亮度向 ink 靠拢），极暗底 10.6pt 小字更清晰；浅色仍为 muted。
@@ -3108,8 +3152,8 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
     let rows = (6 + cols - 1) / cols;
     // v0.2.533：极窄卡（avail_w < 128px 两列）旧式 60px 下限使两列瓦片总宽 128 越出右缘；下限放宽到 16px
     // （cols 3 / 6 档按 avail_w 算得宽度本就 ≥ 140，与旧式逐像素一致）。
-    let bw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(16.0);
-    let bh = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).floor().clamp(26.0, 52.0);
+    // v0.2.561：瓦片宽 / 高走纯函数 ops_tile_geom（常规逐位一致；非有限 available 回落 16 / 26 下限）。
+    let (bw, bh) = ops_tile_geom(avail_w, avail_h, cols, rows, gap);
     for (i, (label, icon, tone, hot)) in items.iter().enumerate() {
         let bx = gx0 + (i % cols) as f32 * (bw + gap);
         let by = gy0 + (i / cols) as f32 * (bh + gap);
@@ -3623,5 +3667,55 @@ mod tests {
         // 值列占满或超宽 → 下限 8px（不产生负预算）。
         assert_eq!(legend_key_budget(100.0, 100.0), 8.0);
         assert_eq!(legend_key_budget(100.0, 200.0), 8.0);
+    }
+
+    #[test]
+    fn v561_traffic_foot_budgets_bounds() {
+        // traffic_foot_ok_budget(body_max_x, x) = max(body_max_x − 4 − x, 8)。
+        // 200 − 4 − 20 = 176；200 − 4 − 190 = 6 → 8。
+        assert_eq!(traffic_foot_ok_budget(200.0, 20.0), 176.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, 190.0), 8.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, 300.0), 8.0);
+        // traffic_foot_show_last(body_w, rw, last_empty)：!last_empty && body_w − rw − 50 ≥ 0。
+        assert!(traffic_foot_show_last(200.0, 60.0, false)); // 200 − 60 − 50 = 90 ≥ 0
+        assert!(traffic_foot_show_last(110.0, 60.0, false)); // 110 − 60 − 50 = 0，恰在门槛上为真
+        assert!(!traffic_foot_show_last(109.0, 60.0, false)); // 109 − 60 − 50 = −1 < 0
+        assert!(!traffic_foot_show_last(200.0, 60.0, true)); // 最新点为空不显示
+        // traffic_foot_left_max(body_w, rw, show_last)：base = body_w − 8 − (show_last ? rw + 10 : 0)，
+        // 下限 floor = min(40, max(body_w − 8, 8))，结果 max(base, floor)。
+        // body_w 200、rw 60、show_last：base = 122，floor = min(40, 192) = 40 → 122。
+        assert_eq!(traffic_foot_left_max(200.0, 60.0, true), 122.0);
+        // body_w 100、rw 60、show_last：base = 22，floor = min(40, 92) = 40 → 40。
+        assert_eq!(traffic_foot_left_max(100.0, 60.0, true), 40.0);
+        // body_w 40、show_last=false：base = 32，floor = min(40, 32) = 32 → 32。
+        assert_eq!(traffic_foot_left_max(40.0, 0.0, false), 32.0);
+        // body_w 30：base = 22，floor = min(40, 22) = 22 → 22。
+        assert_eq!(traffic_foot_left_max(30.0, 0.0, false), 22.0);
+        // body_w 0：base = −8，floor = min(40, max(−8, 8)) = 8 → 8。
+        assert_eq!(traffic_foot_left_max(0.0, 0.0, false), 8.0);
+        // body_w 非有限 → 显式回落 8px。
+        assert_eq!(traffic_foot_left_max(f32::NAN, 0.0, false), 8.0);
+    }
+
+    #[test]
+    fn v561_ops_tile_geom_bounds() {
+        // ops_tile_geom(avail_w, avail_h, cols, rows, gap)：宽 = floor((avail_w − gap×(cols−1)) / cols) 下限 16；
+        // 高 = floor((avail_h − gap×(rows−1)) / rows) 夹在 26–52。
+        // 880 wide、120 high、6 列 1 行、gap 8：宽 floor((880 − 40) / 6) = floor(140) = 140；高 floor(120 / 1) = 120 → 夹 52。
+        assert_eq!(ops_tile_geom(880.0, 120.0, 6, 1, 8.0), (140.0, 52.0));
+        // 560 wide、116 high、3 列 2 行：宽 floor((560 − 16) / 3) = floor(181.33…) = 181；高 floor((116 − 8) / 2) = 54 → 夹 52。
+        assert_eq!(ops_tile_geom(560.0, 116.0, 3, 2, 8.0), (181.0, 52.0));
+        // 300 wide、100 high、2 列 3 行：宽 floor((300 − 8) / 2) = 146；高 floor((100 − 16) / 3) = floor(28) = 28。
+        assert_eq!(ops_tile_geom(300.0, 100.0, 2, 3, 8.0), (146.0, 28.0));
+        // 极窄宽 40：floor((40 − 8) / 2) = 16（恰在下限）；宽 30：floor(22 / 2) = 11 → 夹 16。
+        assert_eq!(ops_tile_geom(40.0, 100.0, 2, 3, 8.0), (16.0, 28.0));
+        assert_eq!(ops_tile_geom(30.0, 100.0, 2, 3, 8.0), (16.0, 28.0));
+        // 极矮高 30、3 行：floor((30 − 16) / 3) = floor(4.66…) = 4 → 夹 26。
+        assert_eq!(ops_tile_geom(300.0, 30.0, 2, 3, 8.0), (146.0, 26.0));
+        // cols / rows 为 0 时按 1 计；宽 100 高 40 → (100, 40)。
+        assert_eq!(ops_tile_geom(100.0, 40.0, 0, 0, 8.0), (100.0, 40.0));
+        // 非有限可用宽 / 高显式回落到下限 16 / 26。
+        assert_eq!(ops_tile_geom(f32::NAN, 100.0, 2, 3, 8.0), (16.0, 28.0));
+        assert_eq!(ops_tile_geom(300.0, f32::NAN, 2, 3, 8.0), (146.0, 26.0));
     }
 }

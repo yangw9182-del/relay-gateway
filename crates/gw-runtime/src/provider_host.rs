@@ -927,6 +927,8 @@ fn auth_view(auth: Option<&Value>) -> Value {
     };
     let kind = a.get("type").and_then(Value::as_str).unwrap_or("oauth");
     let tail = |s: &str| -> String {
+        // v0.2.561：先裁掉首尾空白再取尾部，避免落盘密钥带换行时展示成空白。
+        let s = s.trim();
         if s.chars().count() <= 6 {
             s.to_string()
         } else {
@@ -1073,5 +1075,27 @@ mod tests {
         assert_eq!(host.resolve_model("glm - 5.2"), None);
         assert_eq!(host.resolve_model("   "), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v561_auth_view_tail_trims_and_counts_chars() {
+        assert_eq!(auth_view(None), Value::Null);
+        // 裁掉首尾空白后 <= 6 个字符原样返回。
+        let short = auth_view(Some(&json!({"type": "api", "key": "  abc123  "})));
+        assert_eq!(short["key_tail"].as_str(), Some("abc123"));
+        assert_eq!(short["type"].as_str(), Some("api"));
+        // > 6 个字符取最后 6 个字符并加前导省略号。
+        let long = auth_view(Some(&json!({"type": "api", "key": " sk-123456789\t"})));
+        assert_eq!(long["key_tail"].as_str(), Some("…456789"));
+        // 非 api 类型取 access 字段；按 Unicode 字符计数而非字节。
+        let oauth = auth_view(Some(&json!({"access": "密钥abcdefgh"})));
+        assert_eq!(oauth["key_tail"].as_str(), Some("…cdefgh"));
+        assert_eq!(oauth["type"].as_str(), Some("oauth"));
+        // 缺失字段回落空串；expires/label/account 缺省值不变。
+        let empty = auth_view(Some(&json!({})));
+        assert_eq!(empty["key_tail"].as_str(), Some(""));
+        assert_eq!(empty["expires"].as_i64(), Some(0));
+        assert_eq!(empty["label"].as_str(), Some(""));
+        assert_eq!(empty["account"].as_str(), Some(""));
     }
 }

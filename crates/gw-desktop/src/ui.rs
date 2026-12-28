@@ -35,6 +35,7 @@
 //! - v0.2.558：边界缺陷修补（3 处）—— ① 下拉弹层（dropdown）由最长选项撑宽时的预留常量 42→46（Frame 内边距 5 + 描边 1 左右共 12，文本起笔 12、右留 22），修正预算比选项实测宽少 4px 导致最长项被 fit_text 误截掉末字补「…」；按钮更宽或触发 360 上限时不变。② 分页条页码主数字按胶囊右缘预算用 fit_text 截断（旧版只约束「/ N 页」尾注，超长页码会越出 72px 胶囊压到「上一页」），常规 1-3 位页码原文与位置完全不变，完整页码仍由胶囊悬停提示给出。③ 空态骨架条宽下限 `(available_width − 8).max(72)` 的固定 72px 改为 `.max(0.0)`，极窄容器下不再反向顶出右缘，常规宽度三档宽不变（沿用既有 Id，不新增 Id / 不新增常驻重绘，几何尺寸语义与 tooltip 文案不变）。
 //! - v0.2.559：边界缺陷修补（3 处）—— ① 规格行（spec_rows）与设置页系统信息规格行（同款自绘行）右对齐值列预算由固定 66% 行宽改为 `min(66% 行宽, 行宽 − 键名实测宽 − 10)`（下限 0，旧版 66% 未让键名，极窄卡下值会压到左侧键名上）；常规宽度（键名 + 8 + 66% ≤ 行宽）预算仍为 66%，截断结果与位置逐像素不变。② 生态页来源统计行（byp）供应商名称预算补按右侧「N 次 · x%」元信息实测宽收敛（行右锚点 − 30 左缘再留 8px 间隙），极窄卡下长名不再伸到元信息下方；常规宽度 42% 预算更紧时截断结果不变。③ 总览「最近调用」卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `r.width − 4`，极窄卡下不再越过卡片右缘（extra.rs，常规宽度仍为 82）；沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.560：边界缺陷修补（3 处）—— ① 右对齐截断 fit_right / fit_text_right 补 NaN 预算守卫（旧版 `maxw = NaN` 时比较全 false，一路落到兜底返回「…」越过列界）；现直接返回空串，其余有限 / 无穷输入行为不变。② 规格行（spec_rows）与设置页系统信息规格行的值列预算公式抽为纯函数 `v560_spec_val_bud`，行宽 / 键宽非有限时归 0（不绘制值），常规宽度公式逐像素不变。③ 信息芯片 kv 值宽预算 `(available_width − 64).clamp(0, 520)` 抽为纯函数 `v560_kv_max_v`，可用宽为 NaN 时归 0（旧版 clamp 对 NaN 原样返回 NaN，超长值不会被截断）；常规宽度不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.561：边界缺陷修补（3 处）—— ① 分页条右侧三键几何抽为纯函数 `v561_pager_keys`：极窄容器（宽 < 232）下按钮宽 / 间距按比例收紧、页码胶囊宽不再为负（旧版 `72` 固定宽 + 固定偏移在极窄条上会把页码胶囊推到条左缘外），常规宽度（≥ 232）仍为 64 / 6 / 72 逐像素不变；② 下拉弹层宽抽为纯函数 `v561_pop_w`，按钮宽与最长选项宽非有限时归 0（旧版 NaN 会传入弹层宽度），常规宽度与 360 上限口径不变；③ 左上角余光 `glass_corner_grad` 增加退化守卫纯函数 `v561_corner_grad_ok`，宽 / 高 / 透明度任一非有限时返回 None（旧版 NaN 会生成 NaN 顶点网格），有限输入口径与旧版门槛逐项一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2853,9 +2854,16 @@ fn glass_bottom_lit(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui:
     Some(egui::Shape::mesh(m))
 }
 
+/// v0.2.561：左上角余光退化守卫 —— 宽 / 高 / 透明度任一非有限时不绘制（旧版 NaN 比较全 false 会生成 NaN 顶点网格）；
+/// 有限输入与旧版门槛逐项一致（α ≤ 0.004 / 宽 ≤ 24 / 高 ≤ 16 不绘制）。
+fn v561_corner_grad_ok(w: f32, h: f32, alpha: f32) -> bool {
+    w.is_finite() && h.is_finite() && alpha.is_finite() && alpha > 0.004 && w > 24.0 && h > 16.0
+}
+
 /// 左上角强调色余光（矩形内双向渐隐网格，完全落在卡片内部，无需裁剪）。
 fn glass_corner_grad(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui::Shape> {
-    if alpha <= 0.004 || r.width() <= 24.0 || r.height() <= 16.0 {
+    // v0.2.561：退化守卫抽为纯函数 v561_corner_grad_ok（有限输入行为不变，非有限输入不再产出 NaN 网格）。
+    if !v561_corner_grad_ok(r.width(), r.height(), alpha) {
         return None;
     }
     let w = (r.width() * 0.46).clamp(96.0, 360.0).min(r.width() - 2.0);
@@ -4155,6 +4163,21 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     }
 }
 
+/// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
+/// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
+/// 非有限条宽归 0（不产生 NaN 几何）。
+fn v561_pager_keys(rect_w: f32) -> (f32, f32, f32, f32) {
+    let rw = if rect_w.is_finite() { rect_w } else { 0.0 };
+    if rw < 232.0 {
+        let pw = (rw * 0.275).max(0.0);
+        let gap = (pw * 0.1).max(1.0);
+        let chip_w = (rw - 3.0 * pw - 2.0 * gap - 8.0).max(0.0);
+        (pw, 26.0, gap, chip_w)
+    } else {
+        (64.0, 26.0, 6.0, 72.0)
+    }
+}
+
 /// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
 fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -> Option<usize> {
     // v0.2.370：无数据时不渲染分页条（避免空列表下方出现“1 / 1 页”幽灵页码）
@@ -4192,13 +4215,11 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bxm, rect.max.y - 1.6), Vec2::new((bx1 - bxm).max(1.0), 1.0)), pt::a(col.accent, ba), pt::a(col.accent, 0.0));
     }
     // 右侧：下一页 / 页码 / 上一页，右对齐（几何常量提前计算，供左侧文案避让使用）
-    let bh = 26.0;
-    let pw = 64.0;
-    let gap = 6.0;
+    // v0.2.561：三键尺寸改走纯函数 v561_pager_keys（常规宽度 64 / 26 / 6 / 72 不变，极窄条页码胶囊宽不再为负）。
+    let (pw, bh, gap, chip_w) = v561_pager_keys(rect.width());
     let next_x = rect.max.x - 8.0 - pw;
     let prev_x = next_x - gap - pw;
     // 页码胶囊（上一页/下一页 中间）
-    let chip_w = 72.0;
     let chip_x = prev_x - gap - chip_w;
     // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
     let f = pt::ui_font(12.0);
@@ -4804,6 +4825,14 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
 
 /// v0.2.371：自绘下拉选择器 —— 圆角按钮（强调色描边/悬停态）+ 自定义弹出面板。
 /// 返回本次点选的行下标（未操作返回 None）。
+/// v0.2.561：下拉弹层宽 —— 按钮宽与最长选项宽 + 46（Frame 内边距 + 文字预留）取大，上限 360；
+/// 非有限 / 负输入归 0，不再把 NaN 传入弹层宽度。
+fn v561_pop_w(width: f32, max_opt_w: f32) -> f32 {
+    let w = if width.is_finite() && width > 0.0 { width } else { 0.0 };
+    let need = if max_opt_w.is_finite() && max_opt_w > 0.0 { max_opt_w + 46.0 } else { 0.0 };
+    w.max(need).min(360.0)
+}
+
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
     let dark = col.dark;
     let h = 30.0;
@@ -4911,11 +4940,9 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // 弹层最小宽度：按钮宽度与最长选项取大，上限 360
     // v0.2.558：最长选项预留由 42 修正为 46 —— Frame 内边距 5 + 描边 1 左右共 12，文本起笔 12、右侧保留 22，共需 46；
     // 旧值使由最长选项撑宽的弹层预算比选项实测宽少 4px，最长项被 fit_text 误截掉末字补「…」；按钮更宽或触发 360 上限时口径不变。
-    let mut pop_w = width;
-    for o in options {
-        pop_w = pop_w.max(pt::tw(&p, o, &f) + 46.0);
-    }
-    let pop_w = pop_w.min(360.0);
+    // v0.2.561：弹层宽走纯函数 v561_pop_w（有限常规输入结果与原逐项取大 + 360 上限逐像素一致，NaN / 负宽归 0）。
+    let max_opt_w = options.iter().map(|o| pt::tw(&p, o, &f)).fold(0.0_f32, f32::max);
+    let pop_w = v561_pop_w(width, max_opt_w);
     // v0.2.460：弹层改用强调色混合描边 + 双层投影（远距柔影 + 近距硬影）。
     let frame = egui::Frame::new()
         .fill(pt::mix(col.surface, col.accent, if dark { 0.040 } else { 0.020 }))
@@ -11576,5 +11603,66 @@ mod tests {
         assert_eq!(v560_kv_max_v(f32::NAN), 0.0);
         assert_eq!(v560_kv_max_v(f32::INFINITY), 520.0);
         assert_eq!(v560_kv_max_v(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v561_pager_keys_regular_and_narrow() {
+        // 常规宽度 300 / 临界 232：仍为 64 / 26 / 6 / 72，逐项不变。
+        assert_eq!(v561_pager_keys(300.0), (64.0, 26.0, 6.0, 72.0));
+        assert_eq!(v561_pager_keys(232.0), (64.0, 26.0, 6.0, 72.0));
+        // 极窄 200：pw = 55，gap = 5.5，chip_w = 200 − 165 − 11 − 8 = 16。
+        let (pw, bh, gap, chip_w) = v561_pager_keys(200.0);
+        assert!((pw - 55.0).abs() < 1e-3);
+        assert_eq!(bh, 26.0);
+        assert!((gap - 5.5).abs() < 1e-3);
+        assert!((chip_w - 16.0).abs() < 1e-3);
+        // 极窄 100：pw = 27.5，gap = 2.75，chip_w = 100 − 82.5 − 5.5 − 8 = 4。
+        let (pw2, _, gap2, chip2) = v561_pager_keys(100.0);
+        assert!((pw2 - 27.5).abs() < 1e-3);
+        assert!((gap2 - 2.75).abs() < 1e-3);
+        assert!((chip2 - 4.0).abs() < 1e-3);
+        // 极窄 20：pw = 5.5，gap = max(0.55, 1) = 1，chip_w 为负 → 夹到 0。
+        let (pw3, _, gap3, chip3) = v561_pager_keys(20.0);
+        assert!((pw3 - 5.5).abs() < 1e-4);
+        assert_eq!(gap3, 1.0);
+        assert_eq!(chip3, 0.0);
+        // 零 / 负条宽：按钮宽 0、间距 1、胶囊宽 0。
+        assert_eq!(v561_pager_keys(0.0), (0.0, 26.0, 1.0, 0.0));
+        assert_eq!(v561_pager_keys(-50.0), (0.0, 26.0, 1.0, 0.0));
+        // 非有限条宽（NaN / ±∞）归 0，不产生 NaN 几何。
+        assert_eq!(v561_pager_keys(f32::NAN), (0.0, 26.0, 1.0, 0.0));
+        assert_eq!(v561_pager_keys(f32::INFINITY), (0.0, 26.0, 1.0, 0.0));
+        assert_eq!(v561_pager_keys(f32::NEG_INFINITY), (0.0, 26.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn v561_pop_w_and_corner_guard() {
+        // 弹层宽：按钮宽 160、最长项 80 → max(160, 126) = 160。
+        assert_eq!(v561_pop_w(160.0, 80.0), 160.0);
+        // 最长项撑宽：160 与 300 + 46 = 346 取大 → 346。
+        assert_eq!(v561_pop_w(160.0, 300.0), 346.0);
+        // 上限 360：500 + 46 = 546 → 夹到 360；按钮本身 400 也夹到 360。
+        assert_eq!(v561_pop_w(160.0, 500.0), 360.0);
+        assert_eq!(v561_pop_w(400.0, 0.0), 360.0);
+        assert_eq!(v561_pop_w(100.0, 314.0), 360.0);
+        // 非有限 / 负输入归 0 后再取大。
+        assert_eq!(v561_pop_w(f32::NAN, 80.0), 126.0);
+        assert_eq!(v561_pop_w(160.0, f32::NAN), 160.0);
+        assert_eq!(v561_pop_w(f32::NAN, f32::NAN), 0.0);
+        assert_eq!(v561_pop_w(-30.0, -5.0), 0.0);
+        assert_eq!(v561_pop_w(f32::INFINITY, 80.0), 126.0);
+        // 左上角余光守卫：与原有限门槛一致（α > 0.004、宽 > 24、高 > 16）。
+        assert!(v561_corner_grad_ok(100.0, 60.0, 0.5));
+        assert!(!v561_corner_grad_ok(24.0, 60.0, 0.5));
+        assert!(v561_corner_grad_ok(25.0, 17.0, 0.5));
+        assert!(!v561_corner_grad_ok(25.0, 16.0, 0.5));
+        assert!(!v561_corner_grad_ok(100.0, 60.0, 0.004));
+        assert!(v561_corner_grad_ok(100.0, 60.0, 0.005));
+        // 非有限输入一律拒绝（旧版 NaN 比较全 false 会放行并产出 NaN 网格）。
+        assert!(!v561_corner_grad_ok(f32::NAN, 60.0, 0.5));
+        assert!(!v561_corner_grad_ok(100.0, f32::NAN, 0.5));
+        assert!(!v561_corner_grad_ok(100.0, 60.0, f32::NAN));
+        assert!(!v561_corner_grad_ok(f32::INFINITY, 60.0, 0.5));
+        assert!(!v561_corner_grad_ok(100.0, 60.0, -0.5));
     }
 }

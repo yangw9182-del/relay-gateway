@@ -112,6 +112,8 @@ fn backup_prefix(name: &str) -> String {
 /// 时间部分可能 4 位（`_20261012_0441_reg_progress.json`）也可能 6 位
 /// （`_20261210_024603`），两种都要认。
 fn strip_stamp_tail(name: &str) -> Option<String> {
+    // v0.2.561：先剥掉 Windows 静默忽略的尾随点/空白，正常文件名逐字节不变。
+    let name = trim_win_tail(name);
     let b = name.as_bytes();
     for i in 1..b.len() {
         if b[i - 1] != b'_' {
@@ -630,5 +632,35 @@ mod tests {
             "top 必须确定性排序：bytes 降序，同 bytes 按文件名升序"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v561_strip_stamp_tail_handles_4_and_6_digit_times_and_windows_tail() {
+        // 4 位时间：返回时间戳后的剩余（含紧随其后的 `_`）。
+        assert_eq!(
+            strip_stamp_tail(".bak_r496_20261012_0441_reg_progress.json").as_deref(),
+            Some("_reg_progress.json")
+        );
+        // 6 位时间同样识别。
+        assert_eq!(
+            strip_stamp_tail("x_20261210_024603_tail.txt").as_deref(),
+            Some("_tail.txt")
+        );
+        // v0.2.561：尾随 Windows 静默丢弃的点/空白先剥掉。
+        assert_eq!(
+            strip_stamp_tail("x_20261210_024603_tail. ").as_deref(),
+            Some("_tail")
+        );
+        // 常规 4 位时间直测、时间戳后无剩余或位数不足/超长/缺分隔符一律不认。
+        assert_eq!(
+            strip_stamp_tail("x_20261012_0441_reg.json").as_deref(),
+            Some("_reg.json")
+        );
+        assert_eq!(strip_stamp_tail(".bak_final_r501_20261012_090602"), None);
+        assert_eq!(strip_stamp_tail("x_20261012_044_reg.json"), None);
+        assert_eq!(strip_stamp_tail("x_20261012_1234567_tail"), None);
+        assert_eq!(strip_stamp_tail("x_2026121_0441_reg.json"), None);
+        assert_eq!(strip_stamp_tail(""), None);
+        assert_eq!(strip_stamp_tail("_"), None);
     }
 }
