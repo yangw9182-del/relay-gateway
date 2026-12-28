@@ -1973,6 +1973,17 @@ fn v578_key_chip_budget(key_w: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.579：traffic 环形旁注窄布局值列预算（纯逻辑，便于极窄卡 / 退化输入回归）—— max(right_x − rx, 20)；
+/// right_x / rx 任一非有限或结果非有限回落 20px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 把无限预算带进值列）；
+/// 常规有限输入与 traffic 窄布局旁注值列旧内联 `(right - rx).max(20.0)` 逐位一致。
+fn v579_side_val_budget(right_x: f32, rx: f32) -> f32 {
+    if !right_x.is_finite() || !rx.is_finite() {
+        return 20.0;
+    }
+    let b = (right_x - rx).max(20.0);
+    if b.is_finite() { b } else { 20.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2493,7 +2504,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         p.text(Pos2::new(rx, ry), Align2::LEFT_CENTER, *k, f_k.clone(), sub_c);
                         // v0.2.537：极窄卡（rx 贴右缘，值预算下限 20px）下 fit_text 保底「单字 + …」约 21px 仍可能越出卡片右缘 →
                         // 值截断结果按实测宽复检，仍超预算则省略值（键仍保留）；常规宽度像素不变。
-                        let v_budget = (right - rx).max(20.0);
+                        // v0.2.579：值列预算走纯函数 v579_side_val_budget（常规有限输入逐位不变；非有限回落 20px）。
+                        let v_budget = v579_side_val_budget(right, rx);
                         let vs_raw = fit_text(p, v, v_budget, &f_v);
                         let vs: String = if pt::tw(p, &vs_raw, &f_v) <= v_budget { vs_raw } else { String::new() };
                         if !vs.is_empty() {
@@ -5383,5 +5395,31 @@ mod tests {
         // 极值有限：f32::MAX − 40 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
         assert_eq!(v578_key_chip_budget(f32::MAX), f32::MAX);
         assert_eq!(v578_key_chip_budget(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v579_side_val_budget_bounds() {
+        // v579_side_val_budget：常规有限 —— right 400、rx 280 → 120；right 400、rx 300 → 100 原样。
+        assert_eq!(v579_side_val_budget(400.0, 280.0), 120.0);
+        assert_eq!(v579_side_val_budget(400.0, 300.0), 100.0);
+        // 极窄卡：right 400、rx 385 → 15 夹到下限 20；right 400、rx 380 → 20 恰在下限原样。
+        assert_eq!(v579_side_val_budget(400.0, 385.0), 20.0);
+        assert_eq!(v579_side_val_budget(400.0, 380.0), 20.0);
+        // 小数：right 300.5、rx 140.25 → 160.25 原样。
+        assert!((v579_side_val_budget(300.5, 140.25) - 160.25).abs() < 1e-6);
+        // 负值 / 零：right 0、rx 0 → 0 夹到 20；right 200、rx 260 → −60 夹到 20；rx 负值使预算增大原样保留（200、−30 → 230）。
+        assert_eq!(v579_side_val_budget(0.0, 0.0), 20.0);
+        assert_eq!(v579_side_val_budget(200.0, 260.0), 20.0);
+        assert_eq!(v579_side_val_budget(200.0, -30.0), 230.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 20px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v579_side_val_budget(v, 280.0), 20.0);
+            assert_eq!(v579_side_val_budget(400.0, v), 20.0);
+        }
+        // 极值有限：right = f32::MAX、rx 280 → MAX − 280 舍入回 MAX 仍有限 → 原样；
+        // right = −f32::MAX → 夹到 20；right = f32::MAX、rx = −f32::MAX → 差溢出 +Inf 回落 20。
+        assert_eq!(v579_side_val_budget(f32::MAX, 280.0), f32::MAX);
+        assert_eq!(v579_side_val_budget(-f32::MAX, 280.0), 20.0);
+        assert_eq!(v579_side_val_budget(f32::MAX, -f32::MAX), 20.0);
     }
 }

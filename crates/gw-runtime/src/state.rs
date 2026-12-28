@@ -5,6 +5,7 @@
 //!
 //! v0.2.570：`mask_proxy_label` 入口抽成 `trim_proxy_label_input`，先 trim 再剥前导 UTF-8 BOM 并再 trim；常规代理串逐字节不变。
 //! v0.2.578：`AcctState::health_factor` 内联式抽成 `v578_health_factor_of`（正常计数逐位不变，非有限 / 负值走中性守卫）。
+//! v0.2.579：`AcctState::health` 拉普拉斯平滑成功率内联式抽成 `v579_smoothed_rate_lap`（常规计数逐位不变，非有限 / 负值安全回落）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -98,6 +99,29 @@ fn v578_health_factor_of(ok: f64, fail: f64) -> f64 {
     }
 }
 
+/// v0.2.579：近 10 分钟拉普拉斯平滑成功率（新账号按 0.6 起）。
+///
+/// 常规输入与旧内联式 `(ok + 1.8) / ((ok + fail) + 3.0)` 逐位一致；
+/// 任一输入非有限返回中性 0.6；负计数按 0 处理；相加溢出非有限时回落 0.6。
+fn v579_smoothed_rate_lap(ok: f64, fail: f64) -> f64 {
+    if !ok.is_finite() || !fail.is_finite() {
+        return 0.6;
+    }
+    let ok = if ok > 0.0 { ok } else { 0.0 };
+    let fail = if fail > 0.0 { fail } else { 0.0 };
+    let num = ok + 1.8;
+    let den = ok + fail + 3.0;
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return 0.6;
+    }
+    let r = num / den;
+    if r.is_finite() {
+        r
+    } else {
+        0.6
+    }
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -151,7 +175,8 @@ impl AcctState {
     pub fn health(&self) -> f64 {
         let w = self.window.lock();
         let (ok, fail) = w.totals();
-        (ok as f64 + 1.8) / ((ok + fail) as f64 + 3.0)
+        // v0.2.579：内联式抽成 v579_smoothed_rate_lap（非有限 / 负值走中性守卫）。
+        v579_smoothed_rate_lap(ok as f64, fail as f64)
     }
 
     /// 近 10 分钟成功率映射到 [0.5, 1.0] 的加权因子（与生产网关同式）。
@@ -1448,5 +1473,37 @@ mod tests {
         // 端到端：新账号（无样本）健康因子保持旧口径 0.5。
         let st = AcctState::new("hf-new");
         assert_eq!(st.health_factor(), 0.5);
+    }
+
+    // ---------- v0.2.579：拉普拉斯平滑成功率抽成纯函数 v579_smoothed_rate_lap ----------
+    #[test]
+    fn v579_smoothed_rate_lap_matches_inline_formula_and_guards_edges() {
+        use super::{v579_smoothed_rate_lap, AcctState};
+        // 常规值：与旧内联式 (ok + 1.8) / ((ok + fail) + 3.0) 逐位一致。
+        for (ok, fail) in [(0.0_f64, 0.0_f64), (1.0, 0.0), (0.0, 1.0), (3.0, 1.0), (10.0, 2.0), (7.0, 5.0)] {
+            let old = (ok + 1.8) / (ok + fail + 3.0);
+            assert_eq!(v579_smoothed_rate_lap(ok, fail), old);
+        }
+        assert_eq!(v579_smoothed_rate_lap(0.0, 0.0), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(1.0, 0.0), 2.8 / 4.0);
+        assert_eq!(v579_smoothed_rate_lap(0.0, 1.0), 1.8 / 4.0);
+        // 极大计数：分母有限且结果落在 (0, 1]，不溢出。
+        let m = u64::MAX as f64;
+        let big = v579_smoothed_rate_lap(m, m);
+        assert!(big.is_finite() && (0.0..=1.0).contains(&big));
+        // 非有限与负值：非有限回落中性 0.6，负计数按 0 处理。
+        assert_eq!(v579_smoothed_rate_lap(f64::NAN, 0.0), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(0.0, f64::NAN), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(f64::INFINITY, 0.0), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(0.0, f64::INFINITY), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(f64::NEG_INFINITY, 0.0), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(0.0, f64::NEG_INFINITY), 0.6);
+        // 极大有限值相加溢出为 +Inf：回落 0.6。
+        assert_eq!(v579_smoothed_rate_lap(f64::MAX, f64::MAX), 0.6);
+        assert_eq!(v579_smoothed_rate_lap(-2.0, 0.0), v579_smoothed_rate_lap(0.0, 0.0));
+        assert_eq!(v579_smoothed_rate_lap(0.0, -5.0), v579_smoothed_rate_lap(0.0, 0.0));
+        // 端到端：新账号（无样本）健康度保持旧口径 1.8 / 3.0 = 0.6。
+        let st = AcctState::new("lap-new");
+        assert_eq!(st.health(), 0.6);
     }
 }

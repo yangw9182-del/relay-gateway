@@ -386,7 +386,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(r.color, if dark { 0.36 } else { 0.28 })));
                         p.circle_filled(dc, 2.6, r.color);
                         p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
-                        let pct_txt = if total > 0.0 { format!("{:.1}%", r.value.max(0.0) / total * 100.0) } else { String::new() };
+                        // v0.2.579：图例行占比走纯函数 v579_row_pct（常规与旧式逐位一致，非有限 / total ≤ 0 / 溢出归 0）。
+                        let pct_txt = if total > 0.0 { format!("{:.1}%", v579_row_pct(r.value, total)) } else { String::new() };
                         let pw = if pct_txt.is_empty() { 0.0 } else { pt::tw(p, &pct_txt, &fv) + 8.0 };
                         // v0.2.563：名称预算走纯函数 v563_donut_lab_w（常规宽度（≥ 10）与原 `.max(10.0)` 逐像素一致；
                         // 极窄图例卡（剩余 0~10px）按真实预算实测复检，放不下则省略名称，不再硬撑 10px 压到右侧占比读数上）。
@@ -2375,6 +2376,21 @@ fn v578_donut_rest_pct(rest_v: f64, total: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.579：环形图例行占比（百分比）—— 常规沿用 `value.max(0) / total * 100.0` 逐位不变、不夹上限
+/// （value 25 / total 100 → 25；value 1 / total 3 → 1 / 3 × 100；value 150 / total 100 → 150 不截断，与 v578 的「其余」列口径不同）；
+/// value / total 非有限、total ≤ 0、value ≤ 0 或商 / 积非有限（极小 total 叠乘溢出 ±∞）时归 0（不再把 NaN 传入占位文案）。
+fn v579_row_pct(value: f64, total: f64) -> f64 {
+    if !value.is_finite() || !total.is_finite() || total <= 0.0 || value <= 0.0 {
+        return 0.0;
+    }
+    let q = value / total;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q * 100.0;
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3210,5 +3226,34 @@ mod tests {
         assert_eq!(v578_donut_rest_pct(f64::MAX, f64::MIN_POSITIVE), 0.0);
         assert_eq!(v578_donut_rest_pct(f64::MAX, f64::MAX), 100.0);
         assert_eq!(v578_donut_rest_pct(1.0, 2.0), 50.0);
+    }
+
+    #[test]
+    fn v579_row_pct_branches() {
+        // 常规：25 / 100 → 25；1 / 3 → 1 / 3 × 100；0 → 0；150 / 100 → 150（不夹上限）。
+        assert_eq!(v579_row_pct(25.0, 100.0), 25.0);
+        assert_eq!(v579_row_pct(1.0, 3.0), 1.0 / 3.0 * 100.0);
+        assert_eq!(v579_row_pct(0.0, 100.0), 0.0);
+        assert_eq!(v579_row_pct(150.0, 100.0), 150.0);
+        // 负值 / total ≤ 0 → 0（调用处 total > 0 守卫亦不产出空/负读数）。
+        assert_eq!(v579_row_pct(-5.0, 100.0), 0.0);
+        assert_eq!(v579_row_pct(5.0, 0.0), 0.0);
+        assert_eq!(v579_row_pct(5.0, -100.0), 0.0);
+        // 与旧式逐位一致（常规有限正 total）：`value.max(0) / total * 100.0`。
+        for &(value, total) in &[(3.0, 12.0), (7.0, 9.0), (1.0, 7.0), (19.0, 57.0), (100.0, 100.0), (33.0, 11.0)] {
+            assert_eq!(v579_row_pct(value, total), value.max(0.0) / total * 100.0);
+        }
+        // 非有限 value / total → 0（旧版 NaN.max(0.0) 仍为 NaN 并传入文案）。
+        assert_eq!(v579_row_pct(f64::NAN, 100.0), 0.0);
+        assert_eq!(v579_row_pct(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(v579_row_pct(f64::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v579_row_pct(25.0, f64::NAN), 0.0);
+        assert_eq!(v579_row_pct(25.0, f64::INFINITY), 0.0);
+        assert_eq!(v579_row_pct(25.0, f64::NEG_INFINITY), 0.0);
+        // 极小 total 叠除 / 叠乘溢出 → 0；极大有限常规不溢出（f64::MAX / f64::MAX → 100）。
+        assert_eq!(v579_row_pct(25.0, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v579_row_pct(25.0, 1.0e-308), 0.0);
+        assert_eq!(v579_row_pct(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v579_row_pct(f64::MAX, f64::MAX), 100.0);
     }
 }

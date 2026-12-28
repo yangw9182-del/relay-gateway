@@ -1827,8 +1827,10 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let dot_lab = w >= 68.0;
         if show_label {
             let lx = if dot_lab { br.min.x + 15.0 } else { br.min.x + 6.0 };
-            let ltxt_raw = super::ov::fit_text(p, &label, (br.max.x - 4.0 - lx).max(8.0), &tf);
-            let ltxt: String = if pt::tw(p, &ltxt_raw, &tf) <= (br.max.x - 4.0 - lx).max(8.0) { ltxt_raw } else { String::new() };
+            // v0.2.579：标签预算走纯函数 v579_hbar_loc_budget（常规有限输入逐位不变；非有限回落 8px）。
+            let lbudget = v579_hbar_loc_budget(br.max.x, lx);
+            let ltxt_raw = super::ov::fit_text(p, &label, lbudget, &tf);
+            let ltxt: String = if pt::tw(p, &ltxt_raw, &tf) <= lbudget { ltxt_raw } else { String::new() };
             // 小色点 + 标签（与 vbar 顶部浮层同一语言）
             if dot_lab {
                 p.circle_filled(Pos2::new(br.min.x + 8.0, br.min.y + 11.0), 3.0, r.color);
@@ -2399,7 +2401,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         if show_label {
             // 小色点 + 标签（v0.2.506：标签按剩余宽截断，不压住右侧尖角）
             let lx = if dot_lab { br.min.x + 15.0 } else { br.min.x + 6.0 };
-            let lbudget = (br.max.x - 4.0 - lx).max(8.0);
+            let lbudget = v579_hbar_loc_budget(br.max.x, lx);
             // v0.2.541：极窄浮层（w 下限 24px，lbudget = 8–12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊右缘 →
             // 截断结果按实测宽复检，仍超预算则省略标签（色点 / 读数保留）；常规宽度像素不变。
             let lshow_raw = super::ov::fit_text(p, &label, lbudget, &tf);
@@ -4023,6 +4025,17 @@ fn v578_stat_lab_avail(right: f32, x: f32, sep: f32, dot_w: f32, reserve: f32) -
     }
     let b = (right - (x + sep + dot_w) - 2.0 - reserve).max(0.0);
     if b.is_finite() { b } else { 0.0 }
+}
+
+/// v0.2.579：hbar 悬停浮层标签宽预算（纯逻辑，便于极窄浮层 / 退化输入回归）—— max(right_x − 4 − lx, 8)；
+/// right_x / lx 任一非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 把无限预算带进截断标签）；
+/// 常规有限输入与 hbar 浮层两处旧内联 `(br.max.x - 4.0 - lx).max(8.0)` 逐位一致。
+fn v579_hbar_loc_budget(right_x: f32, lx: f32) -> f32 {
+    if !right_x.is_finite() || !lx.is_finite() {
+        return 8.0;
+    }
+    let b = (right_x - 4.0 - lx).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -5850,5 +5863,31 @@ mod tests {
         assert_eq!(v578_stat_lab_avail(f32::MAX, 100.0, 15.0, 10.0, 0.0), f32::MAX);
         assert_eq!(v578_stat_lab_avail(-f32::MAX, 100.0, 15.0, 10.0, 0.0), 0.0);
         assert_eq!(v578_stat_lab_avail(200.0, f32::MAX, 15.0, 10.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn v579_hbar_loc_budget_bounds() {
+        // v579_hbar_loc_budget：常规有限 —— right_x 200、lx 21 → 200 − 4 − 21 = 175；lx 15 → 181。
+        assert_eq!(v579_hbar_loc_budget(200.0, 21.0), 175.0);
+        assert_eq!(v579_hbar_loc_budget(200.0, 15.0), 181.0);
+        // 极窄浮层：right_x 40、lx 30 → 6 夹到下限 8；right_x 40、lx 21 → 15 恰高于下限原样。
+        assert_eq!(v579_hbar_loc_budget(40.0, 30.0), 8.0);
+        assert_eq!(v579_hbar_loc_budget(40.0, 21.0), 15.0);
+        // 小数：right_x 120.5、lx 40.25 → 120.5 − 4 − 40.25 = 76.25 原样。
+        assert!((v579_hbar_loc_budget(120.5, 40.25) - 76.25).abs() < 1e-6);
+        // 负值 / 零：right_x 60、lx 60 → −4 夹到 8；right_x 0、lx 0 → −4 夹到 8；lx 负值使预算增大原样保留（0、−20 → 16）。
+        assert_eq!(v579_hbar_loc_budget(60.0, 60.0), 8.0);
+        assert_eq!(v579_hbar_loc_budget(0.0, 0.0), 8.0);
+        assert_eq!(v579_hbar_loc_budget(0.0, -20.0), 16.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v579_hbar_loc_budget(v, 21.0), 8.0);
+            assert_eq!(v579_hbar_loc_budget(200.0, v), 8.0);
+        }
+        // 极值有限：right_x = f32::MAX、lx 21 → MAX − 25 舍入回 MAX 仍有限 → 原样；
+        // right_x = −f32::MAX → 夹到 8；right_x = f32::MAX、lx = −f32::MAX → 差溢出 +Inf 回落 8。
+        assert_eq!(v579_hbar_loc_budget(f32::MAX, 21.0), f32::MAX);
+        assert_eq!(v579_hbar_loc_budget(-f32::MAX, 21.0), 8.0);
+        assert_eq!(v579_hbar_loc_budget(f32::MAX, -f32::MAX), 8.0);
     }
 }

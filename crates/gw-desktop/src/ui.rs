@@ -4526,6 +4526,26 @@ fn v578_toast_out_fade(elapsed: f32, life: f32) -> f32 {
     if out_e.is_finite() { out_e } else { 0.0 }
 }
 
+/// v0.2.579：列表「显示更多」进度面板已显示占比 —— 常规沿用「total_n > 0 时 `(shown / total_n).clamp(0, 1)`，否则 0」逐位不变
+/// （shown 20 / total 80 → 0.25；shown 0 → 0；shown ≥ total → 1；total_n = 0 → 0）；
+/// total_n = 0、转 f32 后非有限或商非有限时归 0（旧版 NaN / +∞ 占比会绕过调用处门槛传入进度轨宽）。
+fn v579_shown_frac(shown: usize, total_n: usize) -> f32 {
+    if total_n == 0 {
+        return 0.0;
+    }
+    let s = shown as f32;
+    let t = total_n as f32;
+    if !s.is_finite() || !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    let q = s / t;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q.clamp(0.0, 1.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -10195,7 +10215,8 @@ impl NativeApp {
                     // v0.2.456：加载更多升级为进度面板——左侧按钮、右侧已显示计数与细进度轨（强调色渐变 + 末端光点）。
                     let more_label = format!("显示更多（还有 {} 个）", group_num((list.len() - shown) as i64));
                     let total_n = list.len();
-                    let frac = if total_n > 0 { (shown as f32 / total_n as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    // v0.2.579：已显示占比走纯函数 v579_shown_frac（常规与旧式逐位一致，total_n = 0 或转 f32 非有限 / 商非有限归 0）。
+                    let frac = v579_shown_frac(shown, total_n);
                     let more_frame = egui::Frame::new()
                         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.018 }))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
@@ -13001,5 +13022,32 @@ mod tests {
         assert_eq!(v578_toast_out_fade(0.0, f32::MAX), 1.0);
         let tiny = v578_toast_out_fade(0.0, 1.0e-45);
         assert!(tiny.is_finite() && (0.0..=1.0).contains(&tiny));
+    }
+
+    #[test]
+    fn v579_shown_frac_branches() {
+        // 常规（已显示 20 / 共 80）：20 / 80 = 0.25；0 → 0；全显示 / 超界 → 夹到 1。
+        assert_eq!(v579_shown_frac(20, 80), 0.25);
+        assert_eq!(v579_shown_frac(0, 80), 0.0);
+        assert_eq!(v579_shown_frac(80, 80), 1.0);
+        assert_eq!(v579_shown_frac(120, 80), 1.0);
+        // 与旧式逐位一致（常规有限）：`if total_n > 0 { (shown as f32 / total_n as f32).clamp(0, 1) } else { 0 }`。
+        for &(shown, total) in &[(20usize, 80usize), (1, 3), (7, 9), (200, 1000), (5, 6), (3, 7)] {
+            let old = if total > 0 { (shown as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            assert_eq!(v579_shown_frac(shown, total), old);
+        }
+        // total_n = 0 → 0（不再走 0 / 0 分支；旧版亦有 total_n > 0 守卫）。
+        assert_eq!(v579_shown_frac(0, 0), 0.0);
+        assert_eq!(v579_shown_frac(5, 0), 0.0);
+        // usize 极大值转 f32 仍为有限（64 位约 1.84e19）：极大 / 极大 → 1；极大 / 1 → 夹到 1；1 / 极大 → 极小正有限值（不产生 NaN / +∞）。
+        assert_eq!(v579_shown_frac(usize::MAX, usize::MAX), 1.0);
+        assert_eq!(v579_shown_frac(usize::MAX, 1), 1.0);
+        let tiny = v579_shown_frac(1, usize::MAX);
+        assert!(tiny.is_finite() && (0.0..=1.0).contains(&tiny));
+        // 接近 2^60 的极大有限输入：半数 → 0.5；超界 → 1；零 → 0。
+        let big = 1usize << 60;
+        assert_eq!(v579_shown_frac(big / 2, big), 0.5);
+        assert_eq!(v579_shown_frac(big, big / 2), 1.0);
+        assert_eq!(v579_shown_frac(0, usize::MAX), 0.0);
     }
 }

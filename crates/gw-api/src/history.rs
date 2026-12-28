@@ -6,6 +6,7 @@
 //!
 //! v0.2.570：`stats_history.json` 解析抽成 `parse_history_map` 并先剥 UTF-8 BOM（带 BOM 的合法历史不再整份丢弃），空白/无 BOM 逐字节沿用旧行为。
 //! v0.2.578：生成 / 端到端 TPS 内联式抽成 `v578_tps_from_tokens_ms`（常规正数逐位不变，非有限或非正耗时按 0）。
+//! v0.2.579：成功率百分比与窗口均值速率两条内联式分别抽成 `v579_ratio_pct_1dp` / `v579_avg_rate_2dp`（常规有限输入逐位不变，非有限/非正分母安全回落 0）。
 
 use std::collections::{HashMap, VecDeque};
 use serde_json::{json, Value};
@@ -205,6 +206,44 @@ fn v578_tps_from_tokens_ms(tokens: f64, ms: f64) -> f64 {
         return 0.0;
     }
     let raw = tokens * 1000.0 / ms;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let v = (raw * 100.0).round() / 100.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.579：成功率百分比（0–100，保留 1 位小数），即 `((num * 100 / den) * 10).round() / 10`。
+/// 常规有限正分母输入与旧内联式逐位一致；分母 <= 0 返回 0.0；任一输入非有限返回 0.0；
+/// 计算或四舍五入后非有限（溢出成 ±Inf / NaN）回落 0.0。
+fn v579_ratio_pct_1dp(num: f64, den: f64) -> f64 {
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return 0.0;
+    }
+    let raw = num * 100.0 / den;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let v = (raw * 10.0).round() / 10.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.579：窗口均值速率（保留 2 位小数），即 `(total / secs * 100).round() / 100`。
+/// 常规有限正窗口输入与旧内联式逐位一致；窗口秒数 <= 0 或任一输入非有限返回 0.0；
+/// 计算或四舍五入后非有限回落 0.0。
+fn v579_avg_rate_2dp(total: f64, secs: f64) -> f64 {
+    if !total.is_finite() || !secs.is_finite() || total <= 0.0 || secs <= 0.0 {
+        return 0.0;
+    }
+    let raw = total / secs;
     if !raw.is_finite() {
         return 0.0;
     }
@@ -600,7 +639,8 @@ impl HistStore {
                 if tot == 0 {
                     return None;
                 }
-                let rate = ((ok as f64) * 100.0 / (tot as f64) * 10.0).round() / 10.0;
+                // v0.2.579：改走 v579_ratio_pct_1dp（常规值逐位不变，非有限/非正分母回落 0）。
+                let rate = v579_ratio_pct_1dp(ok as f64, tot as f64);
                 Some(MatrixRow {
                     gid: gid.to_string(),
                     model: model.to_string(),
@@ -670,7 +710,8 @@ impl HistStore {
             .iter()
             .fold(0u64, |a, x| a.saturating_add(x.reqs));
         let max_tokens = series.iter().map(|x| x.tokens).max().unwrap_or(0);
-        let avg_tps = ((total_tokens as f64 / win_secs.max(1) as f64) * 100.0).round() / 100.0;
+        // v0.2.579：改走 v579_avg_rate_2dp（常规值逐位不变，非有限/非正窗口回落 0）。
+        let avg_tps = v579_avg_rate_2dp(total_tokens as f64, win_secs.max(1) as f64);
         let bucket_count = series.len();
         let span_secs = span_h.saturating_mul(3600);
         TrendSummary {
@@ -1239,5 +1280,67 @@ mod tests {
         let v = HistStore::overall_from_metric(&m, &[]);
         assert_eq!(v["gen_tps"], 0.0);
         assert_eq!(v["e2e_tps"], 0.0);
+    }
+
+    // ---------- v0.2.579：成功率百分比抽成纯函数 v579_ratio_pct_1dp ----------
+    #[test]
+    fn v579_ratio_pct_1dp_matches_inline_formula_and_guards_edges() {
+        use super::v579_ratio_pct_1dp;
+        // 常规值：与旧内联式 ((ok * 100 / tot) * 10).round() / 10 逐位一致。
+        for (ok, tot) in [(1.0_f64, 3.0_f64), (2.0, 3.0), (1.0, 6.0), (5.0, 8.0), (999.0, 1000.0)] {
+            let old = (ok * 100.0 / tot * 10.0).round() / 10.0;
+            assert_eq!(v579_ratio_pct_1dp(ok, tot), old);
+        }
+        assert_eq!(v579_ratio_pct_1dp(1.0, 3.0), 33.3);
+        assert_eq!(v579_ratio_pct_1dp(2.0, 3.0), 66.7);
+        assert_eq!(v579_ratio_pct_1dp(3.0, 3.0), 100.0);
+        assert_eq!(v579_ratio_pct_1dp(0.0, 5.0), 0.0);
+        // 边界：分母 0 / 负值返回 0.0。
+        assert_eq!(v579_ratio_pct_1dp(1.0, 0.0), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(1.0, -3.0), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(-1.0, 3.0), -33.3);
+        // 非有限输入：一律 0.0，不让 NaN / Inf 进入 JSON。
+        assert_eq!(v579_ratio_pct_1dp(f64::NAN, 3.0), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(1.0, f64::NAN), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(f64::INFINITY, 3.0), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(1.0, f64::INFINITY), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(f64::NEG_INFINITY, 3.0), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(1.0, f64::NEG_INFINITY), 0.0);
+        // 极大计数：f64::MAX 先乘 100 溢出为 +Inf，回落 0.0 且结果有限。
+        let big = v579_ratio_pct_1dp(u64::MAX as f64, u64::MAX as f64);
+        assert_eq!(big, (((u64::MAX as f64) * 100.0 / (u64::MAX as f64) * 10.0).round()) / 10.0);
+        assert_eq!(v579_ratio_pct_1dp(f64::MAX, 1.0), 0.0);
+        assert_eq!(v579_ratio_pct_1dp(f64::MAX, 1.0e-300), 0.0);
+    }
+
+    // ---------- v0.2.579：窗口均值速率抽成纯函数 v579_avg_rate_2dp ----------
+    #[test]
+    fn v579_avg_rate_2dp_matches_inline_formula_and_guards_edges() {
+        use super::v579_avg_rate_2dp;
+        // 常规值：与旧内联式 (total / secs * 100).round() / 100 逐位一致。
+        for (total, secs) in [(1000.0_f64, 60.0_f64), (12345.0, 3600.0), (1.0, 3.0), (7.0, 8.0)] {
+            let old = (total / secs * 100.0).round() / 100.0;
+            assert_eq!(v579_avg_rate_2dp(total, secs), old);
+        }
+        assert_eq!(v579_avg_rate_2dp(1000.0, 60.0), 16.67);
+        assert_eq!(v579_avg_rate_2dp(12345.0, 3600.0), 3.43);
+        assert_eq!(v579_avg_rate_2dp(0.0, 60.0), 0.0);
+        // 边界：窗口 <= 0 或总量负值返回 0.0。
+        assert_eq!(v579_avg_rate_2dp(100.0, 0.0), 0.0);
+        assert_eq!(v579_avg_rate_2dp(100.0, -60.0), 0.0);
+        assert_eq!(v579_avg_rate_2dp(-5.0, 60.0), 0.0);
+        assert_eq!(v579_avg_rate_2dp(-5.0, -60.0), 0.0);
+        // 非有限输入：一律 0.0。
+        assert_eq!(v579_avg_rate_2dp(f64::NAN, 60.0), 0.0);
+        assert_eq!(v579_avg_rate_2dp(100.0, f64::NAN), 0.0);
+        assert_eq!(v579_avg_rate_2dp(f64::INFINITY, 60.0), 0.0);
+        assert_eq!(v579_avg_rate_2dp(100.0, f64::INFINITY), 0.0);
+        assert_eq!(v579_avg_rate_2dp(f64::NEG_INFINITY, 60.0), 0.0);
+        assert_eq!(v579_avg_rate_2dp(100.0, f64::NEG_INFINITY), 0.0);
+        // 极大值：u64::MAX 在常规窗口下结果有限；极端小分母乘 100 溢出时回落 0.0。
+        let big = v579_avg_rate_2dp(u64::MAX as f64, 3600.0 as f64);
+        assert_eq!(big, ((u64::MAX as f64 / 3600.0) * 100.0).round() / 100.0);
+        assert!(big.is_finite());
+        assert_eq!(v579_avg_rate_2dp(f64::MAX, 1.0e-300), 0.0);
     }
 }
