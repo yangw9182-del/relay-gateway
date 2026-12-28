@@ -1,4 +1,13 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.575：图表第七十九轮低风险打磨（复核 v0.2.574 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.574 未回退：donut_tick_rin（约 L1877）、donut_tick_cap（约 L1888）、vbar_bot_h（约 L1899）均在原位、行为不变；
+//! - 条形图（hbar）悬停浮层高度抽成纯函数 hbar_tip_h：full_h 与 max(rect_h − 2, 18) 取小；
+//!   rect_h / full_h 非有限或 full_h ≤ 0 回落 18px（旧式 NaN 经 max/min 透传 NaN 浮层高，+Inf 得 18px、−Inf 得 18px）；
+//!   hbar 悬停浮层改走该函数，常规有限输入逐位不变；
+//! - 条形图（hbar）悬停浮层纵向落位夹紧抽成纯函数 hbar_tip_y：by 夹在 [rect_min_y + 1, max(rect_max_y − h − 1, rect_min_y + 1)]；
+//!   任一输入非有限、h < 0 或界非有限回落 rect_min_y + 1（非有限则 0）（旧式 NaN 经 clamp 透传 NaN 浮层顶缘）；
+//!   常规有限输入（含上方 / 下方 / 贴回分支后的最终夹紧）与 hbar 旧内联逐位一致，hbar 改走该函数；
+//! - 新增纯逻辑单测 1 项 v575_hbar_tip_geom_bounds，不引入 egui 运行期依赖。
 //! v0.2.574：图表第七十八轮低风险打磨（复核 v0.2.573 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.573 未回退：vbar_cap_h（约 L1829）、donut_center_off（约 L2519）均在原位、行为不变；
 //! - 环形图（donut）内沿刻度环内端半径抽成纯函数 donut_tick_rin：max(radius − sw × 0.5 − 1.6, 4.0)；
@@ -1753,8 +1762,9 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.526：与 L1007 的 w_cap 同源，避免同一浮层宽度上限在两处各写一份表达式后漂移。
         let w = w_raw.min(w_cap);
         // v0.2.515：极矮矩形（高 < 38px）放不下完整浮层时，按可用高度只保留「标签行」或「读数行」，避免卡片底硬裁。
+        // v0.2.575：浮层高与纵向夹紧走纯函数 hbar_tip_h / hbar_tip_y（常规有限输入逐位不变）。
         let full_h: f32 = if has_info { 52.0 } else { 38.0 };
-        let h = full_h.min((rect.height() - 2.0).max(18.0));
+        let h = hbar_tip_h(rect.height(), full_h);
         let bx = tip_center_x(end_x, w, rect.min.x, rect.max.x);
         let mut by = row_r.min.y - h - 3.0;
         if by < rect.min.y - 8.0 {
@@ -1765,7 +1775,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             }
         }
         // v0.2.515：浮层纵向夹在 rect 内（宽卡下方分支允许越出 rect 底部 16px，与裁剪区垂直边界交叉会被截断）。
-        by = by.clamp(rect.min.y + 1.0, (rect.max.y - h - 1.0).max(rect.min.y + 1.0));
+        // v0.2.575：纵向夹紧走纯函数 hbar_tip_y（常规有限输入逐位不变）。
+        by = hbar_tip_y(by, h, rect.min.y, rect.max.y);
         let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, h));
         let br = glass_tip(p, br, col, r.color, 7);
         let vtxt_raw = super::ov::fit_text(p, &valtxt, (w - 12.0).max(12.0), &vf);
@@ -1832,6 +1843,32 @@ fn vbar_cap_h(rr: f32, h: f32) -> f32 {
     }
     let c = (rr * 1.1).min(h * 0.5).max(1.0);
     if c.is_finite() { c } else { 1.0 }
+}
+
+/// v0.2.575：条形图（hbar）悬停浮层高度（纯逻辑，便于极矮矩形 / 退化输入回归）—— full_h 与 max(rect_h − 2, 18) 取小；
+/// rect_h / full_h 非有限或 full_h ≤ 0 时回落 18px（旧式 not a number 经 max / min 透传 not a number 浮层高、+Inf 得 18px、−Inf 得 18px）；
+/// 常规有限输入（rect_h ≥ 20 时上限即 rect_h − 2）与 hbar 旧内联 `full_h.min((rect.height() - 2.0).max(18.0))` 逐位一致。
+fn hbar_tip_h(rect_h: f32, full_h: f32) -> f32 {
+    if !rect_h.is_finite() || !full_h.is_finite() || full_h <= 0.0 {
+        return 18.0;
+    }
+    let h = full_h.min((rect_h - 2.0).max(18.0));
+    if h.is_finite() { h } else { 18.0 }
+}
+
+/// v0.2.575：条形图（hbar）悬停浮层纵向落位夹紧（纯逻辑，便于极矮矩形 / 退化输入回归）——
+/// by 夹在 [rect_min_y + 1, max(rect_max_y − h − 1, rect_min_y + 1)]，与 line2_tip_place_y / line_tip_place_y 同口径；
+/// by / h / rect 上下界任一非有限、h < 0 或界非有限或结果非有限时回落 rect_min_y + 1（非有限则 0）
+/// （旧式 not a number 经 clamp 直接透传 not a number 浮层顶缘；旧式 h < 0 时 hi > lo 仍夹在界内，本函数对有限 h ≥ 0 逐位一致）。
+/// 常规有限输入与 hbar 旧内联 `by.clamp(rect.min.y + 1.0, (rect.max.y - h - 1.0).max(rect.min.y + 1.0))` 逐位一致。
+fn hbar_tip_y(by: f32, h: f32, rect_min_y: f32, rect_max_y: f32) -> f32 {
+    let lo = rect_min_y + 1.0;
+    if !by.is_finite() || !h.is_finite() || h < 0.0 || !rect_min_y.is_finite() || !rect_max_y.is_finite() || !lo.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    let hi = (rect_max_y - h - 1.0).max(lo);
+    let y = by.clamp(lo, hi);
+    if y.is_finite() { y } else { lo }
 }
 
 /// v0.2.574：环形图刻度环内沿半径（纯逻辑，便于极小半径 / 粗环带退化回归）—— max(radius − sw × 0.5 − 1.6, 4.0)；
@@ -5553,5 +5590,66 @@ mod tests {
         // h = −f32::MAX → h × 0.22 ≈ −7.49e37 仍有限 → clamp 下限 1.2。
         assert_eq!(vbar_bot_h(f32::MAX), 3.0);
         assert_eq!(vbar_bot_h(-f32::MAX), 1.2);
+    }
+
+    #[test]
+    fn v575_hbar_tip_geom_bounds() {
+        // hbar_tip_h：常规高度全量放下 —— rect_h 200、full_h 52 → 52；full_h 38 → 38。
+        assert_eq!(hbar_tip_h(200.0, 52.0), 52.0);
+        assert_eq!(hbar_tip_h(200.0, 38.0), 38.0);
+        // 恰在界内：rect_h 54 → max(52, 18) = 52 → min(52, 52) = 52；rect_h 40 → max(38, 18) = 38 → min(52, 38) = 38。
+        assert_eq!(hbar_tip_h(54.0, 52.0), 52.0);
+        assert_eq!(hbar_tip_h(40.0, 52.0), 38.0);
+        // 偏矮：rect_h 30、full_h 52 → max(28, 18) = 28；rect_h 20 → max(18, 18) = 18。
+        assert_eq!(hbar_tip_h(30.0, 52.0), 28.0);
+        assert_eq!(hbar_tip_h(20.0, 52.0), 18.0);
+        // 极矮 / 负高：rect_h 10 → max(8, 18) = 18；rect_h −5 → max(−7, 18) = 18。
+        assert_eq!(hbar_tip_h(10.0, 52.0), 18.0);
+        assert_eq!(hbar_tip_h(-5.0, 52.0), 18.0);
+        // 非有限 rect_h：一律回落 18px（旧式 NaN 经 max / min 透传 NaN 高、+Inf 得 18、−Inf 得 18）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_tip_h(v, 52.0), 18.0);
+        }
+        // 非有限 / 非正 full_h：回落 18px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0] {
+            assert_eq!(hbar_tip_h(200.0, v), 18.0);
+        }
+        // 极值有限：rect_h = f32::MAX、full_h 52 → 52；rect_h 200、full_h = f32::MAX（> 198 上限）→ min(MAX, max(198, 18)) = 198。
+        assert_eq!(hbar_tip_h(f32::MAX, 52.0), 52.0);
+        assert_eq!(hbar_tip_h(200.0, f32::MAX), 198.0);
+        // 极小正 full_h：1e-30 仍 > 0 有限 → min(1e-30, max(198, 18)) = 1e-30 原样（仅 ≤ 0 或非有限才回落 18）。
+        assert_eq!(hbar_tip_h(200.0, 1e-30), 1e-30);
+
+        // hbar_tip_y：常规 rect [90, 130]、h 38、by 80（贴顶上方）→ by < 91 夹到 91；
+        // hi = max(130 − 38 − 1 = 91, 91) = 91 → 91。
+        assert_eq!(hbar_tip_y(80.0, 38.0, 90.0, 130.0), 91.0);
+        // 常规 rect [0, 400]、h 38、by 200 → lo 1，hi = max(400 − 38 − 1 = 361, 1) = 361 → 200 原样。
+        assert_eq!(hbar_tip_y(200.0, 38.0, 0.0, 400.0), 200.0);
+        // 越过底界：by 380 → 夹到 361；恰在底界 361 → 361；恰在顶界 1 → 1；by 0 → 夹到 1。
+        assert_eq!(hbar_tip_y(380.0, 38.0, 0.0, 400.0), 361.0);
+        assert_eq!(hbar_tip_y(361.0, 38.0, 0.0, 400.0), 361.0);
+        assert_eq!(hbar_tip_y(1.0, 38.0, 0.0, 400.0), 1.0);
+        assert_eq!(hbar_tip_y(0.0, 38.0, 0.0, 400.0), 1.0);
+        // 极矮 rect [0, 20]、h 18 → hi = max(20 − 18 − 1 = 1, 1) = 1 → 任意 by 落 1。
+        assert_eq!(hbar_tip_y(50.0, 18.0, 0.0, 20.0), 1.0);
+        // 非有限：by / h / rect_min_y / rect_max_y 任一 NaN / ±Inf 一律回落 rect_min_y + 1。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_tip_y(v, 38.0, 0.0, 400.0), 1.0);
+            assert_eq!(hbar_tip_y(200.0, v, 0.0, 400.0), 1.0);
+            // rect_min_y 非有限时 lo = rect_min_y + 1 同样非有限 → 回落 0.0（lo 非有限分支）。
+            assert_eq!(hbar_tip_y(200.0, 38.0, v, 400.0), 0.0);
+            assert_eq!(hbar_tip_y(200.0, 38.0, 0.0, v), 1.0);
+        }
+        // rect_min_y 有限但溢出：rect_min_y = f32::MAX → lo = +Inf → 回落 0.0（见下方溢出断言）。
+        // 负高：h = −10 → 回落 lo = rect_min_y + 1 = 11。
+        assert_eq!(hbar_tip_y(200.0, -10.0, 10.0, 400.0), 11.0);
+        // 溢出：rect_max_y = f32::MAX、h = −f32::MAX 已回落 lo；rect_min_y = −f32::MAX、rect_max_y = f32::MAX、h 38 → lo = −f32::MAX + 1；
+        // hi = max(f32::MAX − 39, lo) = f32::MAX − 39；by 0 原样 0。
+        assert_eq!(hbar_tip_y(0.0, 38.0, -f32::MAX, f32::MAX), 0.0);
+        // rect_min_y = f32::MAX：f32 舍入下 MAX + 1 = MAX 仍有限（lo = f32::MAX），hi = max(MAX − 39, lo) = lo → 夹到 MAX。
+        assert_eq!(hbar_tip_y(200.0, 38.0, f32::MAX, f32::MAX), f32::MAX);
+        // 反向界：rect_max_y = −f32::MAX、rect_min_y = f32::MAX − 1（舍入为 MAX）→ lo = MAX（有限），
+        // hi = max(−MAX − 0 − 1, lo) = lo → 夹到 lo = f32::MAX。
+        assert_eq!(hbar_tip_y(0.0, 0.0, f32::MAX - 1.0, -f32::MAX), f32::MAX);
     }
 }

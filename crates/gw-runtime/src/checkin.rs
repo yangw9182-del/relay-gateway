@@ -299,18 +299,32 @@ pub struct SiteState {
     empty: bool,
 }
 
+/// v0.2.575：非负浮点秒数转 u64 的饱和守卫（供 `SiteState::cool_left` 使用）。
+/// 算式：`!f.is_finite() || f <= 0.0` → 0（NaN / -Inf / 负数 / 零）；
+/// `f >= u64::MAX as f64`（含 +Inf 与超大有限值）→ u64::MAX；
+/// 其余常规有限正数仍按旧写法 `f as u64` 截断（如 100.9 → 100），逐位一致。
+fn v575_float_to_u64_sat(f: f64) -> u64 {
+    if !f.is_finite() || f <= 0.0 {
+        0
+    } else if f >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        f as u64
+    }
+}
+
 impl SiteState {
     /// 今天是否已签到成功。
     pub fn done_on(&self, today: &str) -> bool {
         self.ok && self.day.as_str() == today
     }
     /// 冷却还剩多少秒。
+    ///
+    /// v0.2.575：`cooldown_until` 先经 `v575_float_to_u64_sat` 归一（NaN/负数 → 0，
+    /// +Inf 与超出 u64 的有限值饱和到 u64::MAX）；常规有限正数与旧写法 `as u64`
+    /// 同值（如 100.9 → 100），再与 `now` 做饱和减，结果逐位不变。
     pub fn cool_left(&self, now: u64) -> u64 {
-        let until = if self.cooldown_until > 0.0 {
-            self.cooldown_until as u64
-        } else {
-            0
-        };
+        let until = v575_float_to_u64_sat(self.cooldown_until);
         until.saturating_sub(now)
     }
 }
@@ -3727,5 +3741,59 @@ mod tests {
         assert_eq!(parse_day_secs("\u{feff}\u{feff}2026-12-20"), None);
         assert_eq!(parse_day_secs("\u{feff}bad"), None);
         assert_eq!(parse_day_secs("2026-12-2\u{feff}"), None);
+    }
+
+    // ---------- v0.2.575：cool_left 的 f64→u64 非有限 / 溢出饱和守卫 ----------
+
+    #[test]
+    fn v575_float_to_u64_sat_handles_non_finite_and_overflow() {
+        // 规则：非有限或 <= 0 → 0；>= u64::MAX as f64（= 2^64 = 18446744073709551616.0）→ u64::MAX；
+        // 其余有限正数沿用 `as u64` 截断（向零），常规值与旧写法逐位一致。
+        assert_eq!(v575_float_to_u64_sat(100.9), 100);
+        assert_eq!(v575_float_to_u64_sat(12.999), 12);
+        assert_eq!(v575_float_to_u64_sat(0.0), 0);
+        assert_eq!(v575_float_to_u64_sat(-0.0), 0);
+        assert_eq!(v575_float_to_u64_sat(-5.0), 0);
+        assert_eq!(v575_float_to_u64_sat(-1e20), 0);
+        assert_eq!(v575_float_to_u64_sat(f64::MIN_POSITIVE), 0);
+        // 非有限：NaN / -Inf → 0；+Inf → u64::MAX。
+        assert_eq!(v575_float_to_u64_sat(f64::NAN), 0);
+        assert_eq!(v575_float_to_u64_sat(f64::NEG_INFINITY), 0);
+        assert_eq!(v575_float_to_u64_sat(f64::INFINITY), u64::MAX);
+        // 溢出：2^64 本身、1e20、f64::MAX 一律饱和到 u64::MAX（不 panic、不回绕）。
+        assert_eq!(v575_float_to_u64_sat(u64::MAX as f64), u64::MAX);
+        assert_eq!(v575_float_to_u64_sat(1e20), u64::MAX);
+        assert_eq!(v575_float_to_u64_sat(f64::MAX), u64::MAX);
+        // 2^63 恰为可表示整数且在 u64 范围内，按截断原样保留。
+        assert_eq!(v575_float_to_u64_sat(9_223_372_036_854_775_808.0), 9_223_372_036_854_775_808);
+    }
+
+    #[test]
+    fn v575_cool_left_saturates_huge_or_non_finite_cooldown() {
+        // 算式：until = v575_float_to_u64_sat(cooldown_until)，返回 until.saturating_sub(now)。
+        let mut st = SiteState {
+            cooldown_until: 100.9,
+            ..SiteState::default()
+        };
+        // 常规输入逐位不变：100.9 → 100；100-50=50，100-100=0，100-0=100。
+        assert_eq!(st.cool_left(50), 50);
+        assert_eq!(st.cool_left(100), 0);
+        assert_eq!(st.cool_left(0), 100);
+        // NaN / -Inf / 负数 → until=0 → 任何 now 都返回 0。
+        st.cooldown_until = f64::NAN;
+        assert_eq!(st.cool_left(0), 0);
+        st.cooldown_until = f64::NEG_INFINITY;
+        assert_eq!(st.cool_left(0), 0);
+        st.cooldown_until = -5.0;
+        assert_eq!(st.cool_left(0), 0);
+        // +Inf 与 1e20 饱和到 u64::MAX；now=10 时 u64::MAX - 10 = 18446744073709551605。
+        st.cooldown_until = f64::INFINITY;
+        assert_eq!(st.cool_left(10), u64::MAX - 10);
+        assert_eq!(st.cool_left(10), 18_446_744_073_709_551_605);
+        st.cooldown_until = 1e20;
+        assert_eq!(st.cool_left(0), u64::MAX);
+        // 轻度溢出：now=u64::MAX 时饱和减为 0。
+        st.cooldown_until = f64::INFINITY;
+        assert_eq!(st.cool_left(u64::MAX), 0);
     }
 }

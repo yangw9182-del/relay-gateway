@@ -46,6 +46,7 @@
 //! - v0.2.569：边界缺陷修补（2 处）—— ① 运维页玻璃瓦片宽抽为纯函数 `v569_tile_w`：双瓦片并排（pair = true）沿用 `((可用宽 − 间隙) × 0.5 − 22).max(200)`，单瓦片铺满沿用 `(可用宽 − 22).max(200)`，有限常规输入逐像素不变；可用宽非有限、并排时间隙非有限或结果为非有限（极大坐标相减溢出 ±∞）时归最小 200，不再把 NaN / +∞ 宽传入 micro_tile；② 外观主题预览网格单列宽抽为纯函数 `v569_gw_w`：常规沿用 `(((可用宽 − 间距 × (列数 − 1)) / 列数).floor()).max(150)` 逐像素不变；可用宽 / 间距非有限、列数为 0 或结果非有限时归最小 150，不再把 NaN / +∞ 宽传入主题卡矩形。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 侧栏底部双按钮单键宽抽为纯函数 `v570_sb_btn_w`：常规沿用 `((容器宽 − 24 − 间隙) / 2).max(0)` 逐像素不变（常规 400 宽 / 间隙 7 → 184.5），容器宽 / 间隙非有限、差溢出为 ±∞ 或结果非有限时归 0，极窄容器不再产出负宽反转矩形；② SLA T2S 分位小卡单卡宽抽为纯函数 `v570_qcard_w`：常规沿用 `((可用宽 − 15) / 4).max(44)` 逐像素不变（常规 200 → 46.25），可用宽非有限或结果为非有限时归最小 44，不再把 NaN / ±∞ 宽传入分位小卡命中框。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.571：细节打磨（2 处）—— ① 失败排行行模型名预算抽为纯函数 `v571_fail_row_name_max`（2026-12-28）：常规沿用 `(行宽 − 右列宽 300 − 20).max(40)` 逐像素不变（行宽 660 → 340），行宽 / 右列宽非有限或差溢出 ±∞ 时归最小 40，不再把 NaN / +∞ 预算传入 `ov::fit_text`；② 生态页来源统计行名称预算抽为纯函数 `v571_byp_name_bud`：常规沿用 `min(行宽 × 0.42, (行宽 − 30 − 8 − 元信息宽).max(0))` 逐像素不变（行宽 400 / 元信息 100 → 168；行宽 300 / 元信息 200 → 62），行宽 / 元信息宽非有限或中间差溢出 ±∞ 时归 0（调用处 `fit_text_right` 输出空串）。两函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 国家 / 地区分布条填充宽抽为纯函数 `v575_geo_bar_w`：常规沿用 `(轨宽 × (样本数 / 最大样本数)).max(3.0)` 逐像素不变（轨宽 160 / 样本 5 / 最大 10 → 80）；任一输入非有限、轨宽 ≤ 0 或最大样本数 ≤ 0 时归 0，比例夹到 [0, 1]，极窄轨（轨宽 < 3）夹到轨宽不再以最小 3px 越出轨道右缘；② 调用历史供应商下拉宽抽为纯函数 `v575_hist_prov_dd_w`：常规沿用 `(基准 + 每字宽 × 字数.min(10)).min(上限宽)` 逐像素不变（基准 150 / 每字 4 / 上限 280 → 150 / 170 / 190）；基准 / 每字宽 / 上限宽非有限、上限宽 ≤ 0、和溢出 ±∞ 或结果非正时归 0；③ 卡片页头分隔线右端抽为纯函数 `v575_card_head_x1`：常规沿用 `(左缘 + 可用宽).max(左缘)` 逐像素不变（左缘 100 / 可用宽 300 → 400）；左缘非有限归 0，可用宽非有限或和溢出 ±∞ 时回落左缘。三函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.572：细节打磨（3 处，2026-12-28）—— ① 顶部搜索框输入区宽抽为纯函数 `v572_search_te_w`：常规沿用 `(快捷键胶囊左缘 − 6 − 输入区左缘).max(10)` 逐像素不变（快捷键胶囊左缘 309 / 输入区左缘 28 → 275）；胶囊左缘 / 输入区左缘非有限或差溢出 ±∞ 时归最小 10，不再把 NaN / −∞ 宽传入 `put` 文本框。② 插件市场卡片底部强调线宽抽为纯函数 `v572_card_gw`：常规沿用 `(卡片宽 − 24).max(0)` 逐像素不变（卡宽 320 → 296；调用处 `> 8` 门槛不变），非有限卡宽或差溢出 ±∞ 时归 0。③ 运维瓦片细进度条填充宽抽为纯函数 `v572_meter_fill_w`：常规沿用 `(轨宽 × 占比).max(4)` 逐像素不变（轨宽 200 / 占比 0.75 → 150；调用处 `> 0` 门槛由占比判定不变）；轨宽 < 4（占比 > 0）时夹到轨宽，不再以最小 4px 越出轨道右缘；轨宽 / 占比非有限、轨宽 ≤ 0 或占比 ≤ 0 时归 0。三函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
@@ -3135,7 +3136,8 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
     let r = row.response.rect;
     row.response.on_hover_text(tip);
     let ly = r.max.y + 4.0;
-    let x1 = (r.min.x + full_w).max(r.min.x);
+    // v0.2.575：分隔线右端走纯函数 v575_card_head_x1（常规逐像素一致，非有限 / 溢出回落左缘）。
+    let x1 = v575_card_head_x1(r.min.x, full_w);
     ui.painter().hline(egui::Rangef::new(r.min.x, x1), ly, Stroke::new(1.0, pt::hairline(col)));
     ui.add_space(8.0);
 }
@@ -4422,6 +4424,49 @@ fn v574_row_bar_h(row_h: f32) -> f32 {
     }
     let v = (row_h - 10.0).max(6.0);
     if v.is_finite() { v } else { 6.0 }
+}
+
+/// v0.2.575：国家 / 地区分布条填充宽 —— 常规沿用 `(轨宽 × (样本数 / 最大样本数)).max(3.0)` 逐像素不变
+/// （轨宽 160、样本 5 / 最大 10 → 80；样本 1 / 最大 100 → 1.6 托到 3；样本 10 / 最大 10 → 160）；
+/// 任一输入非有限、轨宽 ≤ 0 或最大样本数 ≤ 0 时归 0（不再把 NaN / 溢出宽传入填充矩形与末端光点）；
+/// 极窄轨（轨宽 < 3）夹到轨宽，不再以最小 3px 越出轨道右缘；样本数比例夹到 [0, 1]（常规 n ≤ max_n 不变）。
+fn v575_geo_bar_w(track_w: f32, n: f32, max_n: f32) -> f32 {
+    if !track_w.is_finite() || !n.is_finite() || !max_n.is_finite() || track_w <= 0.0 || max_n <= 0.0 {
+        return 0.0;
+    }
+    let frac = (n / max_n).clamp(0.0, 1.0);
+    let v = (track_w * frac).max(3.0).min(track_w);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.575：调用历史供应商下拉宽 —— 常规沿用 `(基准 + 每字宽 × 字数.min(10)).min(上限宽)` 逐像素不变
+/// （基准 150 / 每字 4 / 上限 280：字数 0 → 150、字数 5 → 170、字数 10 及以上 → 190）；
+/// 基准 / 每字宽 / 上限宽任一非有限、上限宽 ≤ 0 或结果为非有限 / ≤ 0（极大基准叠乘溢出）时归 0，
+/// 不再把 NaN / 溢出宽传入 dropdown。
+fn v575_hist_prov_dd_w(chars: usize, base: f32, per_char: f32, max_w: f32) -> f32 {
+    if !base.is_finite() || !per_char.is_finite() || !max_w.is_finite() || max_w <= 0.0 {
+        return 0.0;
+    }
+    let raw = base + per_char * (chars.min(10) as f32);
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let v = raw.min(max_w);
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// v0.2.575：卡片页头分隔线右端 —— 常规沿用 `(左缘 + 可用宽).max(左缘)` 逐像素不变
+/// （左缘 100、可用宽 300 → 400；可用宽 −40 → 左缘 100）；
+/// 左缘非有限归 0；可用宽非有限或和溢出 ±∞ 时回落到左缘（与旧 `.max(左缘)` 下限一致，不再产出 NaN 端点）。
+fn v575_card_head_x1(r_min_x: f32, full_w: f32) -> f32 {
+    if !r_min_x.is_finite() {
+        return 0.0;
+    }
+    if !full_w.is_finite() {
+        return r_min_x;
+    }
+    let v = (r_min_x + full_w).max(r_min_x);
+    if v.is_finite() { v } else { r_min_x }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -8092,7 +8137,8 @@ impl NativeApp {
                 Some(i) => i + 1,
                 None => 0,
             };
-            let pwid = (150.0 + 4.0 * (popts[psel].chars().count().min(10) as f32)).min(280.0);
+            // v0.2.575：供应商下拉宽走纯函数 v575_hist_prov_dd_w（常规逐像素一致，非有限 / 溢出归 0）。
+            let pwid = v575_hist_prov_dd_w(popts[psel].chars().count().min(10), 150.0, 4.0, 280.0);
             if let Some(i) = dropdown(ui, col, "hist_provider_dd", pwid, &popts, psel) {
                 let nv = if i == 0 { String::new() } else { popts[i].to_string() };
                 if nv != hprov {
@@ -8857,7 +8903,8 @@ impl NativeApp {
                             let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 3.0), Vec2::new(bar_w, 4.0));
                             ui.painter().rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.06 }));
                             ui.painter().rect_stroke(track, CornerRadius::same(2), Stroke::new(1.0, pt::a(col.border, 0.45)), StrokeKind::Inside);
-                            let w = (n as f32 / maxn * bar_w).max(3.0);
+                            // v0.2.575：分布条填充宽走纯函数 v575_geo_bar_w（常规逐像素一致，非有限 / 非正归 0，极窄轨夹到轨宽）。
+                            let w = v575_geo_bar_w(bar_w, n as f32, maxn);
                             let fill_r = Rect::from_min_size(track.min, Vec2::new(w, 4.0));
                             pt::paint_tex_cr(ui.painter(), &self.grads.region, fill_r, CornerRadius::same(2), Stroke::NONE);
                             // v0.2.452：条形末端光点（与生态与账本来源统计条一致）。
@@ -12703,5 +12750,80 @@ mod tests {
         // 有限极大行高不溢出：3e38 − 10 ≈ 3e38（f32 舍入），f32::MAX − 10 = f32::MAX。
         assert!((v574_row_bar_h(3.0e38) - (3.0e38 - 10.0)).abs() < 1.0e31);
         assert_eq!(v574_row_bar_h(f32::MAX), f32::MAX);
+    }
+
+    #[test]
+    fn v575_geo_bar_w_branches() {
+        // 常规（轨宽 160）：样本 5 / 最大 10 → 160 × 0.5 = 80；样本 10 / 最大 10 → 160；样本 1 / 最大 4 → 40。
+        assert_eq!(v575_geo_bar_w(160.0, 5.0, 10.0), 80.0);
+        assert_eq!(v575_geo_bar_w(160.0, 10.0, 10.0), 160.0);
+        assert_eq!(v575_geo_bar_w(160.0, 1.0, 4.0), 40.0);
+        // 下限 3：160 × 0.01 = 1.6 托到 3；样本 0 → 托到 3；1 / 100 → 1.6 托到 3。
+        assert_eq!(v575_geo_bar_w(160.0, 1.0, 100.0), 3.0);
+        assert_eq!(v575_geo_bar_w(160.0, 0.0, 10.0), 3.0);
+        // 比例夹到 [0, 1]：样本 30 / 最大 10 → 超 1 夹到 1 → 160；负样本 → 0 托到 3。
+        assert_eq!(v575_geo_bar_w(160.0, 30.0, 10.0), 160.0);
+        assert_eq!(v575_geo_bar_w(160.0, -5.0, 10.0), 3.0);
+        // 极窄轨：轨宽 2、满比例 → 夹到轨宽 2（旧式最小 3 越界）；轨宽 3 → 3。
+        assert_eq!(v575_geo_bar_w(2.0, 10.0, 10.0), 2.0);
+        assert_eq!(v575_geo_bar_w(3.0, 10.0, 10.0), 3.0);
+        // 轨宽或最大样本数非正、非有限：一律归 0。
+        assert_eq!(v575_geo_bar_w(0.0, 5.0, 10.0), 0.0);
+        assert_eq!(v575_geo_bar_w(-10.0, 5.0, 10.0), 0.0);
+        assert_eq!(v575_geo_bar_w(160.0, 5.0, 0.0), 0.0);
+        assert_eq!(v575_geo_bar_w(160.0, 5.0, -1.0), 0.0);
+        assert_eq!(v575_geo_bar_w(f32::NAN, 5.0, 10.0), 0.0);
+        assert_eq!(v575_geo_bar_w(160.0, f32::NAN, 10.0), 0.0);
+        assert_eq!(v575_geo_bar_w(160.0, 5.0, f32::NAN), 0.0);
+        assert_eq!(v575_geo_bar_w(f32::INFINITY, 5.0, 10.0), 0.0);
+        assert_eq!(v575_geo_bar_w(160.0, f32::INFINITY, 10.0), 0.0);
+        assert_eq!(v575_geo_bar_w(160.0, 5.0, f32::INFINITY), 0.0);
+        assert_eq!(v575_geo_bar_w(f32::NEG_INFINITY, 5.0, 10.0), 0.0);
+        // 有限极大：轨宽 f32::MAX、满比例 → 原值不溢出。
+        assert_eq!(v575_geo_bar_w(f32::MAX, 10.0, 10.0), f32::MAX);
+    }
+
+    #[test]
+    fn v575_hist_prov_dd_w_and_card_head_x1_branches() {
+        // 供应商下拉宽常规（基准 150 / 每字 4 / 上限 280）：字数 0 → 150；字数 5 → 170；字数 10 → 190。
+        assert_eq!(v575_hist_prov_dd_w(0, 150.0, 4.0, 280.0), 150.0);
+        assert_eq!(v575_hist_prov_dd_w(5, 150.0, 4.0, 280.0), 170.0);
+        assert_eq!(v575_hist_prov_dd_w(10, 150.0, 4.0, 280.0), 190.0);
+        // 字数在函数内也夹到 10（调用处已夹一次）：字数 12 → 190；字数 99 → 190。
+        assert_eq!(v575_hist_prov_dd_w(12, 150.0, 4.0, 280.0), 190.0);
+        assert_eq!(v575_hist_prov_dd_w(99, 150.0, 4.0, 280.0), 190.0);
+        // 触发上限：基准 300 / 每字 5 / 字数 4 → 320 夹到上限 280。
+        assert_eq!(v575_hist_prov_dd_w(4, 300.0, 5.0, 280.0), 280.0);
+        // 上限 ≤ 0 或非有限、基准 / 每字非有限：归 0。
+        assert_eq!(v575_hist_prov_dd_w(4, 150.0, 4.0, 0.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, 150.0, 4.0, -10.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, f32::NAN, 4.0, 280.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, 150.0, f32::NAN, 280.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, 150.0, 4.0, f32::NAN), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, f32::INFINITY, 4.0, 280.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, 150.0, f32::INFINITY, 280.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(4, 150.0, 4.0, f32::INFINITY), 0.0);
+        // 叠乘溢出：基准 3e38 + 每字 3e38 × 10 → +∞ 归 0；基准负值成非正结果 → 0。
+        assert_eq!(v575_hist_prov_dd_w(10, 3.0e38, 3.0e38, 280.0), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(10, 3.0e38, 3.0e38, f32::MAX), 0.0);
+        assert_eq!(v575_hist_prov_dd_w(0, -10.0, 4.0, 280.0), 0.0);
+
+        // 卡头线右端常规：左缘 100 + 可用宽 300 → 400；可用宽 0 → 100。
+        assert_eq!(v575_card_head_x1(100.0, 300.0), 400.0);
+        assert_eq!(v575_card_head_x1(100.0, 0.0), 100.0);
+        // 负可用宽 → 托到左缘；左缘 0 / 可用宽 250 → 250。
+        assert_eq!(v575_card_head_x1(100.0, -40.0), 100.0);
+        assert_eq!(v575_card_head_x1(0.0, 250.0), 250.0);
+        assert_eq!(v575_card_head_x1(-50.0, 80.0), 30.0);
+        // 左缘非有限 → 0；可用宽非有限或和溢出 → 回落左缘。
+        assert_eq!(v575_card_head_x1(f32::NAN, 300.0), 0.0);
+        assert_eq!(v575_card_head_x1(f32::INFINITY, 300.0), 0.0);
+        assert_eq!(v575_card_head_x1(f32::NEG_INFINITY, 300.0), 0.0);
+        assert_eq!(v575_card_head_x1(100.0, f32::NAN), 100.0);
+        assert_eq!(v575_card_head_x1(100.0, f32::INFINITY), 100.0);
+        assert_eq!(v575_card_head_x1(100.0, f32::NEG_INFINITY), 100.0);
+        assert_eq!(v575_card_head_x1(3.0e38, 3.0e38), 3.0e38);
+        // 极大有限不溢出：f32::MAX + 100 = f32::MAX。
+        assert_eq!(v575_card_head_x1(f32::MAX, 100.0), f32::MAX);
     }
 }

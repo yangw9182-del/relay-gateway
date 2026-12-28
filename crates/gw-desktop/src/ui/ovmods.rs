@@ -1,4 +1,14 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.575：图表第七十九轮低风险打磨（复核 v0.2.574 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.574 未回退：kpi_title_budget（约 L1894）、kpi_hint_budget（约 L1905）、hero_chip_avail（约 L1916）均在原位、行为不变；
+//! - 复核 v0.2.574 新增 health_top_title_avail（约 L1928）在 health Top 标题调用点原位、行为不变；
+//! - hero 快捷按钮标签预算抽成纯函数 hero_act_budget：max(draw_w − 34, 8)；draw_w 非有限或结果非有限回落 8px
+//!   （旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；hero 改走该函数，常规有限宽逐位不变；
+//! - connect 页脚按钮宽抽成纯函数 connect_btn_w：max((r_w − 6) × 0.5, 16)；r_w 非有限或结果非有限回落 16px
+//!   （旧式 NaN 经 max 透传 NaN 按钮宽带进按钮 / 点击热区矩形、+Inf 得 +Inf 越出卡片右缘）；connect 改走该函数，常规有限宽逐位不变；
+//! - connect 页脚按钮标签预算抽成纯函数 connect_btn_label_budget：max(br_w − 24, 8)；br_w 非有限或结果非有限回落 8px
+//!   （旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；connect 改走该函数，常规有限宽逐位不变；
+//! - 新增纯逻辑单测 1 项 v575_hero_act_and_connect_btn_geom_bounds，不引入 egui 运行期依赖。
 //! v0.2.574：图表第七十八轮低风险打磨（复核 v0.2.573 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.573 未回退：kpi_title_budget（约 L1883）、kpi_hint_budget（约 L1894）、hero_chip_avail（约 L1905）均在原位、行为不变；
 //! - health 环形 Top 列表标题可用宽抽成纯函数 health_top_title_avail：max(lr_min_x − 3 − (body_min_x + 2), 8)；
@@ -1005,7 +1015,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // v0.2.538：紧凑极窄按钮（w < 324px 时 bw4 可 16–60px，标签预算 8–26px）下 fit_text 保底「单字 + …」约 21px 仍会越出按钮左右缘 →
         // 截断结果按实测宽复检，仍超预算则省略标签（仅居中图标，content_w 取图标宽 14）；常规宽度（截断结果放得下）像素不变。
         let act_f = pt::bold_font(12.5);
-        let act_budget: f32 = (draw_r.width() - 34.0).max(8.0);
+        // v0.2.575：标签预算走纯函数 hero_act_budget（常规有限宽逐位不变；非有限回落 8px）。
+        let act_budget: f32 = hero_act_budget(draw_r.width());
         let act_raw = if compact { fit_text(p, label, act_budget, &act_f) } else { label.to_string() };
         let lshow_act: String = if !compact || pt::tw(p, &act_raw, &act_f) <= act_budget { act_raw } else { String::new() };
         let txt_w = pt::tw(p, &lshow_act, &act_f);
@@ -1919,6 +1930,39 @@ fn health_top_title_avail(lr_min_x: f32, body_min_x: f32) -> f32 {
         return 8.0;
     }
     let b = (lr_min_x - 3.0 - (body_min_x + 2.0)).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.575：hero 快捷按钮标签截断预算（纯逻辑，便于极窄按钮回归）—— max(draw_w − 34, 8)；
+/// draw_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；
+/// 常规有限 draw_w（含低于 42px 极窄路径同样夹到下限 8）与 hero 旧内联 `(draw_r.width() - 34.0).max(8.0)` 逐位一致。
+fn hero_act_budget(draw_w: f32) -> f32 {
+    if !draw_w.is_finite() {
+        return 8.0;
+    }
+    let b = (draw_w - 34.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.575：connect 页脚按钮宽（纯逻辑，便于极窄卡回归）—— max((r_w − 6) × 0.5, 16)；
+/// r_w 非有限或结果非有限回落 16px（旧式 NaN 经 max 透传 NaN 按钮宽带进两枚按钮矩形、+Inf 得 +Inf 越出卡片右缘）；
+/// 常规有限 r_w（含低于 38px 极窄卡同样夹到下限 16）与 connect 旧内联 `((r.width() - 6.0) * 0.5).max(16.0)` 逐位一致。
+fn connect_btn_w(r_w: f32) -> f32 {
+    if !r_w.is_finite() {
+        return 16.0;
+    }
+    let w = ((r_w - 6.0) * 0.5).max(16.0);
+    if w.is_finite() { w } else { 16.0 }
+}
+
+/// v0.2.575：connect 页脚按钮标签截断预算（纯逻辑，便于极窄按钮回归）—— max(br_w − 24, 8)；
+/// br_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；
+/// 常规有限 br_w（含低于 32px 极窄按钮同样夹到下限 8）与 connect 旧内联 `(br.width() - 24.0).max(8.0)` 逐位一致。
+fn connect_btn_label_budget(br_w: f32) -> f32 {
+    if !br_w.is_finite() {
+        return 8.0;
+    }
+    let b = (br_w - 24.0).max(8.0);
     if b.is_finite() { b } else { 8.0 }
 }
 
@@ -3631,7 +3675,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         y += 22.0;
     }
     // 按钮（v0.2.518：宽度下限 70 → 16，极窄卡片（宽 < 146px）下两枚按钮不再越出右缘；常规宽度不变）
-    let bw = ((r.width() - 6.0) * 0.5).max(16.0);
+    // v0.2.575：按钮宽走纯函数 connect_btn_w（常规有限宽逐位不变；非有限回落 16px）。
+    let bw = connect_btn_w(r.width());
     let bh = 26.0f32;
     let by = r.max.y - bh - 2.0;
     let b1 = Rect::from_min_size(Pos2::new(r.min.x + 2.0, by), Vec2::new(bw - 4.0, bh));
@@ -3666,7 +3711,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // v0.2.518：窄按钮下标签按「按钮宽 − 图标 16px − 左右各 4px」fit_text 截断，不再溢出按钮左右缘。
         // v0.2.534：极窄按钮（br.width < 45px）下预算 `br.width − 24` 低于「单字 + …」约 21px，fit_text 保底输出仍越出按钮右缘 →
         // 截断结果按实测宽复检（实测 + 16 图标 > 按钮宽则省略标签、仅居中图标；常规 / 窄栏按钮文案与像素不变）。
-        let b_budget: f32 = (br.width() - 24.0).max(8.0);
+        // v0.2.575：标签预算走纯函数 connect_btn_label_budget（常规有限宽逐位不变；非有限回落 8px）。
+        let b_budget: f32 = connect_btn_label_budget(br.width());
         let l_fit = fit_text(p, label, b_budget, &bf);
         let lw_fit = pt::tw(p, &l_fit, &bf);
         let lshow: String = if lw_fit <= b_budget && lw_fit + 16.0 <= br.width() { l_fit } else { String::new() };
@@ -5117,5 +5163,61 @@ mod tests {
         assert_eq!(health_top_title_avail(f32::MAX, 100.0), f32::MAX);
         assert_eq!(health_top_title_avail(f32::MAX, -f32::MAX), 8.0);
         assert_eq!(health_top_title_avail(-f32::MAX, 100.0), 8.0);
+    }
+
+    #[test]
+    fn v575_hero_act_and_connect_btn_geom_bounds() {
+        // hero_act_budget：常规有限 —— 80 → 46；60 → 26；42 → 8 恰在下限；41.5 → 7.5 夹到 8。
+        assert_eq!(hero_act_budget(80.0), 46.0);
+        assert_eq!(hero_act_budget(60.0), 26.0);
+        assert_eq!(hero_act_budget(42.0), 8.0);
+        assert_eq!(hero_act_budget(41.5), 8.0);
+        // 极窄 / 负宽：20 → −14 夹到 8；0 → 8；−10 → 8。
+        assert_eq!(hero_act_budget(20.0), 8.0);
+        assert_eq!(hero_act_budget(0.0), 8.0);
+        assert_eq!(hero_act_budget(-10.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px（旧式 NaN 经 max 透传、+Inf 得 +Inf）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hero_act_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 34 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(hero_act_budget(f32::MAX), f32::MAX);
+        assert_eq!(hero_act_budget(-f32::MAX), 8.0);
+
+        // connect_btn_w：常规有限 —— r_w 200 → (194 × 0.5) = 97；r_w 100 → 47；r_w 70 → 32。
+        assert_eq!(connect_btn_w(200.0), 97.0);
+        assert_eq!(connect_btn_w(100.0), 47.0);
+        assert_eq!(connect_btn_w(70.0), 32.0);
+        // 恰在下限：r_w 38 → (32 × 0.5) = 16 恰为下限；r_w 37.5 → 15.75 夹到 16。
+        assert_eq!(connect_btn_w(38.0), 16.0);
+        assert_eq!(connect_btn_w(37.5), 16.0);
+        // 极窄 / 负宽：r_w 20 → 7 夹到 16；0 → −3 夹到 16；−50 夹到 16。
+        assert_eq!(connect_btn_w(20.0), 16.0);
+        assert_eq!(connect_btn_w(0.0), 16.0);
+        assert_eq!(connect_btn_w(-50.0), 16.0);
+        // 非有限：NaN / ±Inf 一律回落 16px（旧式 NaN 经 max 透传、+Inf 得 +Inf）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(connect_btn_w(v), 16.0);
+        }
+        // 极值有限：f32::MAX − 6 = f32::MAX，× 0.5 = f32::MAX 仍有限（f32::MAX × 0.5 = 1.70e38 原值）→ 原样；−f32::MAX 夹到 16。
+        assert_eq!(connect_btn_w(f32::MAX), f32::MAX * 0.5);
+        assert_eq!(connect_btn_w(-f32::MAX), 16.0);
+
+        // connect_btn_label_budget：常规有限 —— 45 → 21；100 → 76；32 → 8 恰在下限；31.5 → 7.5 夹到 8。
+        assert_eq!(connect_btn_label_budget(45.0), 21.0);
+        assert_eq!(connect_btn_label_budget(100.0), 76.0);
+        assert_eq!(connect_btn_label_budget(32.0), 8.0);
+        assert_eq!(connect_btn_label_budget(31.5), 8.0);
+        // 极窄 / 负宽：10 → 8；0 → −24 夹到 8；−30 → 8。
+        assert_eq!(connect_btn_label_budget(10.0), 8.0);
+        assert_eq!(connect_btn_label_budget(0.0), 8.0);
+        assert_eq!(connect_btn_label_budget(-30.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px（旧式 NaN 经 max 透传、+Inf 得 +Inf）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(connect_btn_label_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 24 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(connect_btn_label_budget(f32::MAX), f32::MAX);
+        assert_eq!(connect_btn_label_budget(-f32::MAX), 8.0);
     }
 }

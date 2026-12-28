@@ -447,8 +447,12 @@ fn strip_cloud_ide_jwt_prefix(token: &str) -> Option<&str> {
 /// v0.2.550：把 token 规范化为 `Cloud-IDE-JWT <裸 token>`（前缀统一大写，首尾空白先 trim；
 /// 前缀后的多余空白一并收敛）。无前缀时等价旧写法 `format!("Cloud-IDE-JWT {raw}")`，
 /// 常规输入逐位不变；小写/混合大小写前缀不再被重复拼接成 `Cloud-IDE-JWT cloud-ide-jwt ...`。
+/// v0.2.575：入口改走 `trim_trae_jwt`（先 trim，再仅剥一层前导 UTF-8 BOM，再 trim）。
+/// 算式：`t = trim_trae_jwt(raw)`；有前缀 → `"Cloud-IDE-JWT " + strip_prefix(t).trim()`，
+/// 无前缀 → `"Cloud-IDE-JWT " + t`。常规输入与旧写法 `raw.trim()` 逐位一致；
+/// 仅一层前导 BOM 被剥掉，双 BOM 保留第二个 U+FEFF。
 fn canonical_cloud_ide_jwt(raw: &str) -> String {
-    let t = raw.trim();
+    let t = trim_trae_jwt(raw);
     match strip_cloud_ide_jwt_prefix(t) {
         Some(rest) => format!("Cloud-IDE-JWT {}", rest.trim()),
         None => format!("Cloud-IDE-JWT {t}"),
@@ -1849,6 +1853,25 @@ fn str_field(o: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
     String::new()
 }
 
+/// v0.2.575：非负浮点计数转 u64 的饱和守卫（供 `num_field` 使用）。
+/// 算式：`!n.is_finite() || n <= 0.0` → 0（NaN / ±Inf / 负数 / 零，等价旧写法
+/// `n.is_finite() && n > 0.0` 未通过时继续尝试下一个键）；
+/// `n >= u64::MAX as f64`（含超大有限值，如 1e20、f64::MAX）→ u64::MAX（旧写法 `as u64`
+/// 的溢出饱和依赖平台，这里显式归一，参照 `ops_ext::oidc_exp_unix` v541 口径）；
+/// 其余正向有限值仍按旧写法 `n as u64` 截断，常规输入逐位一致。
+fn v575_token_count_sat(n: f64) -> u64 {
+    if !n.is_finite() || n <= 0.0 {
+        0
+    } else if n >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        n as u64
+    }
+}
+
+/// v0.2.575：先取 `as_u64` 整数字段（含 u64::MAX 逐位不变）；否则用 `v575_token_count_sat`
+/// 归一 f64 字段。回落：负数 / 0 / NaN / ±Inf 得 0，与旧写法「跳过继续找下一个键」一致
+/// （该键无效时仍遍历后续 keys）；全部未命中返回 0。
 fn num_field(o: &serde_json::Map<String, Value>, keys: &[&str]) -> u64 {
     for k in keys {
         if let Some(v) = o.get(*k) {
@@ -1856,8 +1879,10 @@ fn num_field(o: &serde_json::Map<String, Value>, keys: &[&str]) -> u64 {
                 return n;
             }
             if let Some(n) = v.as_f64() {
+                // 仅有限正数采纳（与旧写法 `n.is_finite() && n > 0.0` 同条件）；
+                // 0 < n < 1 截断为 0 仍立即返回 0（不跳下一个键），保持旧行为。
                 if n.is_finite() && n > 0.0 {
-                    return n as u64;
+                    return v575_token_count_sat(n);
                 }
             }
         }
@@ -3530,5 +3555,85 @@ mod tests {
         let v3_dbl = build_trae_v3_headers("\u{feff}\u{feff}raw1", "u1", "d1", "m1", &sealed);
         assert_eq!(get(&v3_dbl, "X-Ide-Token").as_deref(), Some("\u{feff}raw1"));
         assert_eq!(get(&v3_dbl, "Authorization").as_deref(), Some("Cloud-IDE-JWT \u{feff}raw1"));
+    }
+
+    // ---------- v0.2.575：token 计数 f64→u64 饱和 + canonical_cloud_ide_jwt 单层 BOM ----------
+
+    #[test]
+    fn v575_token_count_sat_handles_non_finite_and_overflow() {
+        // 规则：非有限（NaN / ±Inf）或 <= 0 → 0；>= u64::MAX as f64（= 2^64）→ u64::MAX；
+        // 其余有限正数保持 `as u64` 截断（向零），常规值与旧写法逐位一致。
+        assert_eq!(v575_token_count_sat(100.9), 100);
+        assert_eq!(v575_token_count_sat(1.0), 1);
+        assert_eq!(v575_token_count_sat(0.5), 0);
+        assert_eq!(v575_token_count_sat(0.0), 0);
+        assert_eq!(v575_token_count_sat(-0.0), 0);
+        assert_eq!(v575_token_count_sat(-5.0), 0);
+        assert_eq!(v575_token_count_sat(f64::NAN), 0);
+        assert_eq!(v575_token_count_sat(f64::INFINITY), 0);
+        assert_eq!(v575_token_count_sat(f64::NEG_INFINITY), 0);
+        // 溢出饱和：2^64、1e20、f64::MAX 全部 → u64::MAX（不 panic、不回绕）。
+        assert_eq!(v575_token_count_sat(u64::MAX as f64), u64::MAX);
+        assert_eq!(v575_token_count_sat(1e20), u64::MAX);
+        assert_eq!(v575_token_count_sat(f64::MAX), u64::MAX);
+        // 2^63 恰可表示且在 u64 范围内，逐位保留。
+        assert_eq!(v575_token_count_sat(9_223_372_036_854_775_808.0), 9_223_372_036_854_775_808);
+    }
+
+    #[test]
+    fn v575_num_field_saturates_huge_floats_and_keeps_integer_path() {
+        // 整数字段路径逐位不变（含 u64::MAX）。
+        let o = json!({"prompt_tokens": u64::MAX});
+        assert_eq!(num_field(o.as_object().unwrap(), &["prompt_tokens"]), u64::MAX);
+        // 超大有限浮点 1e20 旧写法依赖平台溢出，这里显式饱和到 u64::MAX。
+        let o = json!({"prompt_tokens": 1e20});
+        assert_eq!(num_field(o.as_object().unwrap(), &["prompt_tokens"]), u64::MAX);
+        // 回落：首个键缺失 / 非数字 / 负数 / 0 / NaN 字符串时继续找下一个键。
+        let o = json!({"bad": "NaN", "a": -1.0, "b": 0.0, "c": 2.9});
+        assert_eq!(num_field(o.as_object().unwrap(), &["missing", "bad", "a", "b", "c"]), 2);
+        // 0 < n < 1：旧写法 `n.is_finite() && n > 0.0` 成立并直接返回 `0.9 as u64 == 0`，
+        // 不再看后面的键；本函数保持同口径（饱和值为 0 仍立即返回）。
+        let o = json!({"a": 0.9, "b": 7});
+        assert_eq!(num_field(o.as_object().unwrap(), &["a", "b"]), 0);
+        // 全部未命中 / 非正 / 非有限 → 0。
+        assert_eq!(num_field(json!({}).as_object().unwrap(), &["x"]), 0);
+        let o = json!({"a": -0.5, "b": "1"});
+        assert_eq!(num_field(o.as_object().unwrap(), &["a", "b"]), 0);
+        // 接到真实调用点：trae_v3_tokens_of 对 1e20 饱和，total 用 saturating_add 不溢出。
+        let u = trae_v3_tokens_of(&json!({"prompt_tokens": 1e20, "completion_tokens": 2})).unwrap();
+        assert_eq!(u["prompt_tokens"], json!(u64::MAX));
+        assert_eq!(u["completion_tokens"], json!(2));
+        assert_eq!(u["total_tokens"], json!(u64::MAX));
+        // 常规值逐位不变。
+        let plain = trae_v3_tokens_of(&json!({"prompt_tokens": 3, "completion_tokens": 4})).unwrap();
+        assert_eq!(plain["total_tokens"], json!(7));
+    }
+
+    #[test]
+    fn v575_canonical_cloud_ide_jwt_strips_single_leading_bom() {
+        // 常规输入：与旧写法 `raw.trim()` 逐位一致。
+        assert_eq!(canonical_cloud_ide_jwt("abc"), "Cloud-IDE-JWT abc");
+        assert_eq!(canonical_cloud_ide_jwt("  abc  "), "Cloud-IDE-JWT abc");
+        assert_eq!(canonical_cloud_ide_jwt("cloud-ide-jwt abc"), "Cloud-IDE-JWT abc");
+        assert_eq!(canonical_cloud_ide_jwt("CLOUD-IDE-JWT   abc"), "Cloud-IDE-JWT abc");
+        // 单层前导 BOM（含 BOM 前后夹空白）先剥掉，再按前缀归一。
+        assert_eq!(canonical_cloud_ide_jwt("\u{feff}abc"), "Cloud-IDE-JWT abc");
+        assert_eq!(canonical_cloud_ide_jwt(" \u{feff} abc \n"), "Cloud-IDE-JWT abc");
+        assert_eq!(canonical_cloud_ide_jwt("\u{feff}cloud-ide-jwt tok1"), "Cloud-IDE-JWT tok1");
+        assert_eq!(canonical_cloud_ide_jwt("\u{feff}Cloud-IDE-JWT raw1"), "Cloud-IDE-JWT raw1");
+        // 仅 BOM / BOM+空白 → 空 token，保留 "Cloud-IDE-JWT " 前缀与单个空格。
+        assert_eq!(canonical_cloud_ide_jwt("\u{feff}"), "Cloud-IDE-JWT ");
+        assert_eq!(canonical_cloud_ide_jwt(" \u{feff} \t"), "Cloud-IDE-JWT ");
+        // 只剥一层：双 BOM 剩 "\u{feff}abc"（3 + 3 = 6 字节内容），不再继续剥。
+        assert_eq!(canonical_cloud_ide_jwt("\u{feff}\u{feff}abc"), "Cloud-IDE-JWT \u{feff}abc");
+        assert_eq!(canonical_cloud_ide_jwt("\u{feff}\u{feff}abc").len(), "Cloud-IDE-JWT ".len() + 6);
+        // 中间 BOM 不动。
+        assert_eq!(canonical_cloud_ide_jwt("a\u{feff}b"), "Cloud-IDE-JWT a\u{feff}b");
+        // 接线：extract_exchange_result 带前导 BOM 的 Token 与纯 token 同结果。
+        let (tok, _, _, _) = extract_exchange_result(&json!({
+            "Result": {"Token": "\u{feff} tok1 "}
+        }))
+        .unwrap();
+        assert_eq!(tok, "Cloud-IDE-JWT tok1");
     }
 }

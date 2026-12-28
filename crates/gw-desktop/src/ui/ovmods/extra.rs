@@ -40,6 +40,7 @@
 //! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 折线视图顶部玻璃图例条首标签预算抽为纯函数 `v570_line_lab_w`：常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（常规 300 → 84），图例条宽非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 签到概览脚注徽章右缘可用宽抽为纯函数 `v570_ck_badge_avail`：常规沿用 `(卡片右缘 − 4 − 当前笔位 nx).max(0)` 逐像素不变（常规 400 / 100 → 296），卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.571：细节打磨（2 处）—— ① 浮层卡片头副标题文字预算抽为纯函数 `v571_ffit_bud`（2026-12-28）：常规沿用 `(副标题预算 − 9).max(20)` 逐像素不变（预算 138 → 129），预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 环形图例每行迷你占比条填充宽抽为纯函数 `v571_donut_bar_fill_w`：常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3），条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 且不绘制零宽填充），极窄条不再以最小 3px 越出条右缘。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 环形图例「其余」列宽抽为纯函数 `v575_donut_all_w`：常规沿用「有剩余项且剩余占比 > 0 且图例卡宽 ≥ 126 取 42，否则 0」逐像素不变；图例卡宽或剩余占比非有限时归 0；② 签到概览「尚未签到」数抽为纯函数 `v575_ck_pending`：常规沿用 `(站点数 − 今日成功 − 今日失败).max(0)` 数值一致（10 / 6 / 1 → 3）；任一输入非有限或差溢出 ±∞ 时归 0；③ 卡片脚注分隔线左右半段宽抽为纯函数 `v575_foot_seg_w`：常规沿用 `(中点 − 端点).max(1.0)` 逐像素不变（210 / 102 → 108）；任一输入非有限或差溢出 ±∞ 时回落最小 1.0。三函数附 `#[test]`；沿用既有 Id 子盐 / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.572：细节打磨（2 处，2026-12-28）—— ① 明细视图行内迷你占比条填充宽抽为纯函数 `v572_detail_bar_fill_w`：常规沿用 `(条宽 × 占比).max(2)` 逐像素不变（条宽 60 / 占比 0.5 → 30；调用处 `frac > 0` 与 `fr.width() > 7` 门槛不变）；条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0；极窄条（条宽 < 2 且占比 > 0）夹到条宽，不再以最小 2px 越出条右缘；② 折线视图顶部玻璃图例条底部强调渐隐线宽抽为纯函数 `v572_line_gw`：常规沿用 `(图例条宽 × 0.42).max(16)` 逐像素不变（条宽 300 → 126；调用处 `lr.width() > 36` 门槛不变），图例条宽非有限时归最小 16，不再把 NaN 宽传入渐变矩形。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
@@ -286,7 +287,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             // v0.2.511：环形图例最多只列 5 行；超出时右侧补一列「其余」轻读数，避免小透明项无处对照。
             // v0.2.512：仅当确有剩余占比时补列（剩余项全为 0 时不再出现空列）；窄宽阈值保持 126。
             let rest_v: f64 = if rows.len() > n { rows.iter().skip(n).map(|r| r.value.max(0.0)).sum() } else { 0.0 };
-            let all_w = if rows.len() > n && rest_v > 0.0 && lw >= 126.0 { 42.0 } else { 0.0 };
+            // v0.2.575：「其余」列宽走纯函数 v575_donut_all_w（常规阈值口径逐像素一致，非有限归 0）。
+            let all_w = v575_donut_all_w(rows.len() > n, rest_v, lw);
             if lw >= 74.0 {
                 // v0.2.504：图例卡升级 —— 顶部「占比」微型表头（强调刻度 + 右对齐「共 N」）、每行三层发光信标 +
                 // 名称 + 百分比 + 全行迷你占比条（含底轨），并在卡底补左侧语义色极淡点缀，层次与 calls 表头一致。
@@ -682,7 +684,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // 否则用 fit_text 截断（再放不下就省略），常规宽度文案保持原样。
                 let cnt_r = body.min.x + 12.0 + pt::tw(p, &cnt_txt, &ft_f);
                 // v0.2.574：尾部提示预算走纯函数 v574_rest_txt_max（常规宽度逐像素一致，非有限 / 溢出归 0）。
-            let rest_max = v574_rest_txt_max(body.max.x, cnt_r);
+                let rest_max = v574_rest_txt_max(body.max.x, cnt_r);
                 if rest_max > 24.0 {
                     let rest_txt = fit_text(p, &format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n), rest_max, &ft_f);
                     if !rest_txt.is_empty() {
@@ -718,8 +720,9 @@ fn foot_rule(p: &Painter, col: &Colors, r: Rect) {
         // v0.2.550：分隔线中段往强调色轻靠（沿用既有淡发丝口径，仅中段提一档层次，不改几何）。
         let mid_a = if col.dark { 0.84 } else { 0.74 };
         let mid_c = pt::mix(col.divider(), col.accent, if col.dark { 0.16_f32 } else { 0.12_f32 });
-        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new((xm - x0).max(1.0), 1.0)), pt::a(mid_c, 0.0), pt::a(mid_c, mid_a));
-        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new((x1 - xm).max(1.0), 1.0)), pt::a(mid_c, mid_a), pt::a(mid_c, 0.0));
+        // v0.2.575：左右半段宽走纯函数 v575_foot_seg_w（常规逐像素一致，非有限 / 溢出回落 1.0）。
+        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(v575_foot_seg_w(xm, x0), 1.0)), pt::a(mid_c, 0.0), pt::a(mid_c, mid_a));
+        pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new(v575_foot_seg_w(x1, xm), 1.0)), pt::a(mid_c, mid_a), pt::a(mid_c, 0.0));
     }
 }
 
@@ -1440,7 +1443,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     if sites <= 0.0 {
         empty_rich(p, body, col, Icon::CalendarCheck, "暂无启用站点", "在接入站点中启用站点后，这里展示今日签到进度与分布");
     } else {
-        let pending = (sites - ok_today - failing).max(0.0);
+        // v0.2.575：未签到数走纯函数 v575_ck_pending（常规数值一致，非有限 / 溢出归 0）。
+        let pending = v575_ck_pending(sites, ok_today, failing);
         let rows = vec![
             ch::Row::new("今日成功", ok_today, fmt_int(ok_today as i64), Tone::Green.c500()),
             ch::Row::new("今日失败", failing, fmt_int(failing as i64), Tone::Rose.c500()),
@@ -2254,6 +2258,37 @@ fn v574_rest_txt_max(body_max_x: f32, cnt_r: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.575：环形图例「其余」列宽 —— 仅当存在超出前 5 项的剩余项（has_more）、剩余占比 > 0 且图例卡宽 ≥ 126 时取 42.0，否则 0.0；
+/// 图例卡宽或剩余占比非有限时归 0.0（与旧布尔比较失败口径一致，不再让 NaN 经比较进入布局）。
+fn v575_donut_all_w(has_more: bool, rest_v: f64, lw: f32) -> f32 {
+    if !lw.is_finite() || !rest_v.is_finite() {
+        return 0.0;
+    }
+    if has_more && rest_v > 0.0 && lw >= 126.0 { 42.0 } else { 0.0 }
+}
+
+/// v0.2.575：签到概览「尚未签到」数 —— 常规沿用 `(站点数 − 今日成功 − 今日失败).max(0.0)` 逐像素 / 数值一致
+/// （站点 10 / 成功 6 / 失败 1 → 3；成功 8 / 失败 5 → −3 托到 0）；
+/// 任一输入非有限、差溢出为 ±∞ 时归 0.0（不再把 NaN 传给 ch::Row 与 fmt_int）。
+fn v575_ck_pending(sites: f64, ok_today: f64, failing: f64) -> f64 {
+    if !sites.is_finite() || !ok_today.is_finite() || !failing.is_finite() {
+        return 0.0;
+    }
+    let v = (sites - ok_today - failing).max(0.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.575：脚注分隔线单侧半段宽 —— 常规沿用 `(中点 − 端点).max(1.0)` 逐像素不变
+/// （中点 210 / 端点 102 → 108；重合或反向 → 托到 1.0）；
+/// 任一输入非有限或差溢出为 ±∞ 时归最小 1.0（不再把 NaN / ∞ 宽传入渐变矩形）。
+fn v575_foot_seg_w(mid: f32, edge: f32) -> f32 {
+    if !mid.is_finite() || !edge.is_finite() {
+        return 1.0;
+    }
+    let v = (mid - edge).max(1.0);
+    if v.is_finite() { v } else { 1.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2895,5 +2930,67 @@ mod tests {
         assert_eq!(v574_rest_txt_max(-3.0e38, 3.0e38), 0.0);
         assert_eq!(v574_rest_txt_max(f32::MAX, -f32::MAX), 0.0);
         assert_eq!(v574_rest_txt_max(-f32::MAX, f32::MAX), 0.0);
+    }
+
+    #[test]
+    fn v575_donut_all_w_and_ck_pending_branches() {
+        // 「其余」列宽常规：有剩余 + 占比 > 0 + 图例宽 200 ≥ 126 → 42。
+        assert_eq!(v575_donut_all_w(true, 0.25, 200.0), 42.0);
+        assert_eq!(v575_donut_all_w(true, 0.25, 126.0), 42.0);
+        // 任一门槛不满足 → 0：宽 125.9 < 126；剩余占比 0；无剩余项。
+        assert_eq!(v575_donut_all_w(true, 0.25, 125.9), 0.0);
+        assert_eq!(v575_donut_all_w(true, 0.0, 200.0), 0.0);
+        assert_eq!(v575_donut_all_w(false, 0.25, 200.0), 0.0);
+        // 图例宽 / 剩余占比非有限 → 0。
+        assert_eq!(v575_donut_all_w(true, 0.25, f32::NAN), 0.0);
+        assert_eq!(v575_donut_all_w(true, 0.25, f32::INFINITY), 0.0);
+        assert_eq!(v575_donut_all_w(true, 0.25, f32::NEG_INFINITY), 0.0);
+        assert_eq!(v575_donut_all_w(true, f64::NAN, 200.0), 0.0);
+        assert_eq!(v575_donut_all_w(true, f64::INFINITY, 200.0), 0.0);
+        assert_eq!(v575_donut_all_w(true, f64::NEG_INFINITY, 200.0), 0.0);
+
+        // 未签到数常规：10 − 6 − 1 = 3；10 − 0 − 0 = 10；10 − 10 − 0 = 0。
+        assert_eq!(v575_ck_pending(10.0, 6.0, 1.0), 3.0);
+        assert_eq!(v575_ck_pending(10.0, 0.0, 0.0), 10.0);
+        assert_eq!(v575_ck_pending(10.0, 10.0, 0.0), 0.0);
+        // 成功 + 失败超过站点数 → 负值托到 0；小数保留：10 − 2.5 − 1.25 = 6.25。
+        assert_eq!(v575_ck_pending(10.0, 8.0, 5.0), 0.0);
+        assert_eq!(v575_ck_pending(10.0, 2.5, 1.25), 6.25);
+        // 非有限输入 → 0。
+        assert_eq!(v575_ck_pending(f64::NAN, 6.0, 1.0), 0.0);
+        assert_eq!(v575_ck_pending(10.0, f64::NAN, 1.0), 0.0);
+        assert_eq!(v575_ck_pending(10.0, 6.0, f64::NAN), 0.0);
+        assert_eq!(v575_ck_pending(f64::INFINITY, 6.0, 1.0), 0.0);
+        assert_eq!(v575_ck_pending(10.0, f64::INFINITY, 1.0), 0.0);
+        assert_eq!(v575_ck_pending(10.0, 6.0, f64::NEG_INFINITY), 0.0);
+        // 差溢出 ±∞ → 0：f64::MAX − (−f64::MAX) → +∞；−f64::MAX − f64::MAX → −∞。
+        assert_eq!(v575_ck_pending(f64::MAX, -f64::MAX, 0.0), 0.0);
+        assert_eq!(v575_ck_pending(-f64::MAX, f64::MAX, 0.0), 0.0);
+        // 极大有限不溢出：3e38 − 1e38 − 0.5e38 = 1.5e38。
+        assert!((v575_ck_pending(3.0e38, 1.0e38, 0.5e38) - 1.5e38).abs() < 1.0e30);
+    }
+
+    #[test]
+    fn v575_foot_seg_w_branches() {
+        // 常规：中点 210 / 端点 102 → 108；中点 210 / 端点 318 → 108（右半段调用处参数顺序 x1、xm）。
+        assert_eq!(v575_foot_seg_w(210.0, 102.0), 108.0);
+        assert_eq!(v575_foot_seg_w(318.0, 210.0), 108.0);
+        // 差恰为 1 → 1；重合 → 托到 1；反向（负差）→ 托到 1。
+        assert_eq!(v575_foot_seg_w(50.0, 49.0), 1.0);
+        assert_eq!(v575_foot_seg_w(50.0, 50.0), 1.0);
+        assert_eq!(v575_foot_seg_w(50.0, 80.0), 1.0);
+        // 非有限输入 → 回落最小 1。
+        assert_eq!(v575_foot_seg_w(f32::NAN, 102.0), 1.0);
+        assert_eq!(v575_foot_seg_w(210.0, f32::NAN), 1.0);
+        assert_eq!(v575_foot_seg_w(f32::INFINITY, 102.0), 1.0);
+        assert_eq!(v575_foot_seg_w(210.0, f32::NEG_INFINITY), 1.0);
+        assert_eq!(v575_foot_seg_w(f32::NEG_INFINITY, 102.0), 1.0);
+        assert_eq!(v575_foot_seg_w(210.0, f32::INFINITY), 1.0);
+        // 差溢出 ±∞ → 回落最小 1：3e38 − (−3e38) → +∞；−3e38 − 3e38 → −∞。
+        assert_eq!(v575_foot_seg_w(3.0e38, -3.0e38), 1.0);
+        assert_eq!(v575_foot_seg_w(-3.0e38, 3.0e38), 1.0);
+        assert_eq!(v575_foot_seg_w(f32::MAX, -f32::MAX), 1.0);
+        // 极大有限不溢出：3e38 − 100 ≈ 3e38。
+        assert!((v575_foot_seg_w(3.0e38, 100.0) - (3.0e38 - 100.0)).abs() < 1.0e31);
     }
 }

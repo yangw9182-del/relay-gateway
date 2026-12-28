@@ -207,11 +207,36 @@ pub struct CloudSyncTarget {
     pub passphrase: String,
 }
 
+/// v0.2.575：云同步字段归一 —— 去首尾空白并仅剥一层前导 UTF-8 BOM，再 trim。
+/// 算式：`t = raw.trim(); t.strip_prefix('\u{feff}').unwrap_or(t).trim()`。
+/// 常规输入与非 BOM 字段逐字节不变；双 BOM 只剥一层（第二个 U+FEFF 保留）；
+/// 空白 / 仅 BOM / BOM+空白 归一为空串。
+fn v575_clean_sync_field(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
+/// v0.2.575：S3 区域缺省回落 —— 先走 `v575_clean_sync_field` 归一，
+/// 结果为空（缺失 / 纯空白 / 纯 BOM）回落 `"us-east-1"`；非空区域原样返回。
+fn v575_s3_region_or_default(raw: &str) -> &str {
+    let r = v575_clean_sync_field(raw);
+    if r.is_empty() {
+        "us-east-1"
+    } else {
+        r
+    }
+}
+
 pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) -> Result<Value, String> {
-    match (req.kind.as_str(), req.direction.as_str()) {
+    // v0.2.575：kind/direction/url/s3_region 先归一（去空白 + 仅剥一层前导 BOM），
+    // 再走原有分发；常规字段逐位不变，带 BOM 的粘贴配置与纯文本同路径。
+    let kind = v575_clean_sync_field(&req.kind);
+    let direction = v575_clean_sync_field(&req.direction);
+    let url = v575_clean_sync_field(&req.url);
+    match (kind, direction) {
         ("webdav", "push") => {
             let bundle = export_encrypted_bundle(cfg_dir, &req.passphrase)?;
-            let mut r = client.put(&req.url).body(bundle);
+            let mut r = client.put(url).body(bundle);
             if !req.username.is_empty() || !req.password_or_token.is_empty() {
                 r = r.basic_auth(&req.username, Some(&req.password_or_token));
             }
@@ -222,7 +247,7 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
             Ok(json!({"ok": true, "target": "webdav", "direction": "push"}))
         }
         ("webdav", "pull") => {
-            let mut r = client.get(&req.url);
+            let mut r = client.get(url);
             if !req.username.is_empty() || !req.password_or_token.is_empty() {
                 r = r.basic_auth(&req.username, Some(&req.password_or_token));
             }
@@ -235,9 +260,9 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
             Ok(json!({"ok": true, "target": "webdav", "restored": restored}))
         }
         ("s3", dir @ ("push" | "pull")) => {
-            let parsed = url::Url::parse(&req.url).map_err(|e| e.to_string())?;
+            let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
             let host = parsed.host_str().ok_or("S3 URL 缺少 host")?;
-            let region = if req.s3_region.is_empty() { "us-east-1" } else { &req.s3_region };
+            let region = v575_s3_region_or_default(&req.s3_region);
             let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
             let method = if dir == "push" { "PUT" } else { "GET" };
             let body_bytes = if dir == "push" {
@@ -257,9 +282,9 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
                 &amz_date,
             );
             let mut builder = if dir == "push" {
-                client.put(&req.url).body(body_bytes)
+                client.put(url).body(body_bytes)
             } else {
-                client.get(&req.url)
+                client.get(url)
             };
             for (k, v) in sig_hdrs {
                 builder = builder.header(&k, v);
@@ -277,8 +302,8 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
         }
         ("github_gist", "push") => {
             let bundle = export_encrypted_bundle(cfg_dir, &req.passphrase)?;
-            let api_url = if req.url.contains("api.github.com/gists") {
-                req.url.clone()
+            let api_url = if url.contains("api.github.com/gists") {
+                url.to_string()
             } else {
                 "https://api.github.com/gists".into()
             };
@@ -304,7 +329,7 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
         }
         ("github_gist", "pull") => {
             let resp = client
-                .get(&req.url)
+                .get(url)
                 .header("authorization", format!("Bearer {}", req.password_or_token))
                 .header("user-agent", "RelayGateway/1.0")
                 .send()
@@ -613,5 +638,59 @@ mod tests {
         for d in [&dir, &out_ws, &out_double] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    // ---------- v0.2.575：云同步字段 kind/direction/url/s3_region 去空白 + 仅剥一层前导 BOM ----------
+
+    #[test]
+    fn v575_clean_sync_field_strips_single_bom_and_keeps_plain_inputs() {
+        // 算式：t = raw.trim(); t.strip_prefix('\u{feff}').unwrap_or(t).trim()。
+        // 常规无 BOM 字段与旧写法 raw.trim() 逐字节一致。
+        assert_eq!(v575_clean_sync_field("webdav"), "webdav");
+        assert_eq!(v575_clean_sync_field("  push \t\n"), "push");
+        assert_eq!(v575_clean_sync_field("https://s3.example/b"), "https://s3.example/b");
+        assert_eq!(v575_clean_sync_field(""), "");
+        assert_eq!(v575_clean_sync_field("   \r\n\t"), "");
+        // 一层前导 BOM（含 BOM 前后夹空白）被剥掉。
+        assert_eq!(v575_clean_sync_field("\u{feff}webdav"), "webdav");
+        assert_eq!(v575_clean_sync_field(" \u{feff} webdav \n"), "webdav");
+        // 仅 BOM / BOM+空白 → 空串（回落默认分支 / 默认区域）。
+        assert_eq!(v575_clean_sync_field("\u{feff}"), "");
+        assert_eq!(v575_clean_sync_field(" \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一层，长度 = 原长 - 3 字节。
+        assert_eq!(v575_clean_sync_field("\u{feff}\u{feff}webdav"), "\u{feff}webdav");
+        assert_eq!(v575_clean_sync_field("\u{feff}\u{feff}webdav").len(), 9);
+        // 中间 BOM 不动。
+        assert_eq!(v575_clean_sync_field("we\u{feff}b"), "we\u{feff}b");
+    }
+
+    #[test]
+    fn v575_s3_region_or_default_falls_back_only_when_blank() {
+        // 算式：r = v575_clean_sync_field(raw)；r.is_empty() ? "us-east-1" : r。
+        // 常规区域与旧写法 `if req.s3_region.is_empty() { "us-east-1" } else { &req.s3_region }` 一致。
+        assert_eq!(v575_s3_region_or_default("us-west-2"), "us-west-2");
+        assert_eq!(v575_s3_region_or_default("  ap-east-1 \n"), "ap-east-1");
+        assert_eq!(v575_s3_region_or_default("\u{feff}eu-central-1"), "eu-central-1");
+        assert_eq!(v575_s3_region_or_default(" \u{feff} sa-east-1 \t"), "sa-east-1");
+        // 空 / 纯空白 / 纯 BOM / BOM+空白 → 回落 "us-east-1"。
+        assert_eq!(v575_s3_region_or_default(""), "us-east-1");
+        assert_eq!(v575_s3_region_or_default("   \t\r\n"), "us-east-1");
+        assert_eq!(v575_s3_region_or_default("\u{feff}"), "us-east-1");
+        assert_eq!(v575_s3_region_or_default(" \u{feff} "), "us-east-1");
+        // 双 BOM 只剥一层：剩 "\u{feff}x" 非空，不回落到默认区域（原样保留第二层 BOM）。
+        assert_eq!(v575_s3_region_or_default("\u{feff}\u{feff}x"), "\u{feff}x");
+        // 反序列化入口仍接受带 BOM 的 JSON 字段，交由 sync_cloud 的归一处理。
+        let t: CloudSyncTarget = serde_json::from_value(json!({
+            "kind": "\u{feff}s3",
+            "direction": " push ",
+            "url": " https://s3.example/b/k ",
+            "s3_region": "\u{feff}",
+            "passphrase": "secret-1234"
+        }))
+        .unwrap();
+        assert_eq!(v575_clean_sync_field(&t.kind), "s3");
+        assert_eq!(v575_clean_sync_field(&t.direction), "push");
+        assert_eq!(v575_clean_sync_field(&t.url), "https://s3.example/b/k");
+        assert_eq!(v575_s3_region_or_default(&t.s3_region), "us-east-1");
     }
 }
