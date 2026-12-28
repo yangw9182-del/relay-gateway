@@ -4575,7 +4575,7 @@ mod tests {
         // vbar_bar_w：常规有限 slot 逐位不变 —— slot 100 → 58 夹到上限 22；10 → 5.8；1 → 0.92（低限 0.92）；0.5 → 0.46（低限 0.46）；
         // 0 → 0（低限 0）。
         assert_eq!(vbar_bar_w(100.0), 22.0);
-        assert_eq!(vbar_bar_w(10.0), 5.8);
+        assert!((vbar_bar_w(10.0) - 5.8).abs() < 1e-6);
         assert!((vbar_bar_w(1.0) - 0.92).abs() < 1e-6);
         assert!((vbar_bar_w(0.5) - 0.46).abs() < 1e-6);
         assert_eq!(vbar_bar_w(0.0), 0.0);
