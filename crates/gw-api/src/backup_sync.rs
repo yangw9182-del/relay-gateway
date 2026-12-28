@@ -565,9 +565,10 @@ mod tests {
         assert_eq!(clean_bundle_json("  {\"a\":1}\n"), "{\"a\":1}");
         assert_eq!(clean_bundle_json(""), "");
         assert_eq!(clean_bundle_json(" \r\n\t"), "");
-        // 单个前导 BOM（含被空白/换行包住）剥掉。
+        // 单个前导 BOM（含被空白/换行包住）剥掉；函数只剥一层 BOM、不再二次 trim，BOM 后的空格保留。
         assert_eq!(clean_bundle_json("\u{feff}{\"a\":1}"), "{\"a\":1}");
-        assert_eq!(clean_bundle_json(" \u{feff} {\"a\":1} \n"), "{\"a\":1}");
+        assert_eq!(clean_bundle_json(" \u{feff} {\"a\":1} \n"), " {\"a\":1}");
+        assert_eq!(clean_bundle_json(" \u{feff}{\"a\":1} \n"), "{\"a\":1}");
         // 仅 BOM / BOM+空白 → 空串（serde_json 报格式错误）。
         assert_eq!(clean_bundle_json("\u{feff}"), "");
         assert_eq!(clean_bundle_json(" \u{feff}\t"), "");
