@@ -4404,6 +4404,26 @@ fn v573_qbar_fill_w(card_w: f32, frac: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.574：折叠「显示更多」进度轨填充宽 —— 常规沿用 `(轨宽 × 占比).max(3.0)` 逐像素不变（轨宽 150 / 占比 0.5 → 75）；
+/// 轨宽或占比非有限、乘积溢出为 ±∞ 时回落最小 3（与旧式下限一致，不再把 NaN / ∞ 宽传入填充矩形与末端光点）。
+fn v574_more_fill_w(track_w: f32, frac: f32) -> f32 {
+    if !track_w.is_finite() || !frac.is_finite() {
+        return 3.0;
+    }
+    let v = (track_w * frac).max(3.0);
+    if v.is_finite() { v } else { 3.0 }
+}
+
+/// v0.2.574：列表行左侧色条高 —— 常规沿用 `(行高 − 10).max(6.0)` 逐像素不变（行高 30 → 20；行高 16 → 6）；
+/// 行高非有限时回落最小 6，不再把 NaN 高传入色条矩形。
+fn v574_row_bar_h(row_h: f32) -> f32 {
+    if !row_h.is_finite() {
+        return 6.0;
+    }
+    let v = (row_h - 10.0).max(6.0);
+    if v.is_finite() { v } else { 6.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -6979,7 +6999,7 @@ impl NativeApp {
                             rp.rect_filled(
                                 Rect::from_min_size(
                                     Pos2::new(row_r.min.x + 1.5, row_r.min.y + 5.0),
-                                    Vec2::new(2.2, (row_r.height() - 10.0).max(6.0)),
+                                    Vec2::new(2.2, v574_row_bar_h(row_r.height())),
                                 ),
                                 CornerRadius::same(1),
                                 pt::a(rc, 0.90 * rhv),
@@ -10104,7 +10124,8 @@ impl NativeApp {
                                         Stroke::new(1.0, pt::a(col.border, 0.55)),
                                         StrokeKind::Inside,
                                     );
-                                    let fw = (track.width() * frac).max(3.0);
+                                    // v0.2.574：进度轨填充宽走纯函数 v574_more_fill_w（常规宽度逐像素一致，非有限 / 溢出回落下限 3）。
+                                    let fw = v574_more_fill_w(track.width(), frac);
                                     let fill = Rect::from_min_size(track.min, Vec2::new(fw, 4.0));
                                     tp.rect_filled(fill, CornerRadius::same(2), pt::a(col.accent, 0.92));
                                     let ex = fill.max.x;
@@ -11652,7 +11673,7 @@ impl NativeApp {
                                     if ehv > 0.004 {
                                         let ep = ui.painter();
                                         ep.rect(er, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.42 * ehv)), StrokeKind::Inside);
-                                        ep.rect_filled(Rect::from_min_size(Pos2::new(er.min.x, er.min.y + 5.0), Vec2::new(2.5, (er.height() - 10.0).max(6.0))), CornerRadius::same(1), pt::a(col.accent, ehv));
+                                        ep.rect_filled(Rect::from_min_size(Pos2::new(er.min.x, er.min.y + 5.0), Vec2::new(2.5, v574_row_bar_h(er.height()))), CornerRadius::same(1), pt::a(col.accent, ehv));
                                         if let Some(slot) = ex_slot {
                                             if let Some(s) = glass_sheen(er, 9, pt::a(col.accent, (if dark { 0.075 } else { 0.055 }) * ehv), (er.height() * 0.45).min(30.0)) {
                                                 ep.set(slot, s);
@@ -12627,5 +12648,60 @@ mod tests {
         assert_eq!(v573_qbar_fill_w(3.0e38, f32::MAX), 3.0e38);
         // 有限大值不溢出：小卡宽 f32::MAX、占比 0.5 → 近似 (f32::MAX − 8) × 0.5。
         assert!((v573_qbar_fill_w(f32::MAX, 0.5) - (f32::MAX - 8.0) * 0.5).abs() < 1.0e31);
+    }
+
+    #[test]
+    fn v574_more_fill_w_branches() {
+        // 常规：轨宽 150（调用处 tr 固定 150）、占比 0.5 → 75；占比 0.25 → 37.5；占比 0.75 → 112.5；占比 1.0 → 150。
+        assert_eq!(v574_more_fill_w(150.0, 0.5), 75.0);
+        assert_eq!(v574_more_fill_w(150.0, 0.25), 37.5);
+        assert_eq!(v574_more_fill_w(150.0, 0.75), 112.5);
+        assert_eq!(v574_more_fill_w(150.0, 1.0), 150.0);
+        // 下限 3：150 × 0.01 = 1.5 托到 3；150 × 0.0 = 0 托到 3；10 × 0.2 = 2 托到 3。
+        assert_eq!(v574_more_fill_w(150.0, 0.01), 3.0);
+        assert_eq!(v574_more_fill_w(150.0, 0.0), 3.0);
+        assert_eq!(v574_more_fill_w(10.0, 0.2), 3.0);
+        // 保持旧式「下限 3 不夹到轨宽」口径：轨宽 2 / 占比 1.0 → 2 托到 3；轨宽 4 / 占比 0.5 → 2 托到 3。
+        assert_eq!(v574_more_fill_w(2.0, 1.0), 3.0);
+        assert_eq!(v574_more_fill_w(4.0, 0.5), 3.0);
+        // 负轨宽 / 负占比：乘积 ≤ 0 → 托到 3（与旧式 max(3) 一致）。
+        assert_eq!(v574_more_fill_w(-100.0, 0.5), 3.0);
+        assert_eq!(v574_more_fill_w(150.0, -1.0), 3.0);
+        // 非有限输入一律回落 3。
+        assert_eq!(v574_more_fill_w(f32::NAN, 0.5), 3.0);
+        assert_eq!(v574_more_fill_w(150.0, f32::NAN), 3.0);
+        assert_eq!(v574_more_fill_w(f32::INFINITY, 0.5), 3.0);
+        assert_eq!(v574_more_fill_w(f32::NEG_INFINITY, 0.5), 3.0);
+        assert_eq!(v574_more_fill_w(150.0, f32::INFINITY), 3.0);
+        assert_eq!(v574_more_fill_w(150.0, f32::NEG_INFINITY), 3.0);
+        // 乘溢出：轨宽 3e38、占比 1e2 → 乘积 +∞ 回落 3；占比 f32::MAX 同理。
+        assert_eq!(v574_more_fill_w(3.0e38, 1.0e2), 3.0);
+        assert_eq!(v574_more_fill_w(3.0e38, f32::MAX), 3.0);
+        // 有限大值不溢出：f32::MAX × 0.5 → 近似 f32::MAX × 0.5。
+        assert!((v574_more_fill_w(f32::MAX, 0.5) - f32::MAX * 0.5).abs() < 1.0e31);
+    }
+
+    #[test]
+    fn v574_row_bar_h_branches() {
+        // 常规：行高 30 → 20；行高 26.5 → 16.5；行高 18 → 8。
+        assert_eq!(v574_row_bar_h(30.0), 20.0);
+        assert_eq!(v574_row_bar_h(26.5), 16.5);
+        assert_eq!(v574_row_bar_h(18.0), 8.0);
+        // 下限 6：行高 16 → 6；行高 15 → 5 托到 6；行高 10 → 0 托到 6；行高 10.5 → 0.5 托到 6。
+        assert_eq!(v574_row_bar_h(16.0), 6.0);
+        assert_eq!(v574_row_bar_h(15.0), 6.0);
+        assert_eq!(v574_row_bar_h(10.0), 6.0);
+        assert_eq!(v574_row_bar_h(10.5), 6.0);
+        // 小行高 / 零 / 负行高均托到 6（与旧式 max(6.0) 一致）。
+        assert_eq!(v574_row_bar_h(0.0), 6.0);
+        assert_eq!(v574_row_bar_h(-5.0), 6.0);
+        assert_eq!(v574_row_bar_h(-3.0e38), 6.0);
+        // 非有限输入一律回落 6。
+        assert_eq!(v574_row_bar_h(f32::NAN), 6.0);
+        assert_eq!(v574_row_bar_h(f32::INFINITY), 6.0);
+        assert_eq!(v574_row_bar_h(f32::NEG_INFINITY), 6.0);
+        // 有限极大行高不溢出：3e38 − 10 ≈ 3e38（f32 舍入），f32::MAX − 10 = f32::MAX。
+        assert!((v574_row_bar_h(3.0e38) - (3.0e38 - 10.0)).abs() < 1.0e31);
+        assert_eq!(v574_row_bar_h(f32::MAX), f32::MAX);
     }
 }

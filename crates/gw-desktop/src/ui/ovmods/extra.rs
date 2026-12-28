@@ -681,7 +681,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // v0.2.526：窄卡防碰撞 —— 先量左侧计数宽度，仅当左右两段间仍留 ≥ 8px 间隙时完整绘制右侧提示，
                 // 否则用 fit_text 截断（再放不下就省略），常规宽度文案保持原样。
                 let cnt_r = body.min.x + 12.0 + pt::tw(p, &cnt_txt, &ft_f);
-                let rest_max = body.max.x - 10.0 - cnt_r - 8.0;
+                // v0.2.574：尾部提示预算走纯函数 v574_rest_txt_max（常规宽度逐像素一致，非有限 / 溢出归 0）。
+            let rest_max = v574_rest_txt_max(body.max.x, cnt_r);
                 if rest_max > 24.0 {
                     let rest_txt = fit_text(p, &format!("余 {} 项 · 切柱状/环形可看全", nrows - drawn_n), rest_max, &ft_f);
                     if !rest_txt.is_empty() {
@@ -2242,6 +2243,17 @@ fn v573_thumb_h(track_h: f32, inset: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
+/// v0.2.574：图表尾部「另 N 项」提示文字预算 —— 常规沿用 `页体右缘 − 10 − 计数右缘 − 8` 逐像素不变
+/// （体宽 360、计数右缘 320 → 22；体宽 400、计数右缘 320 → 62）；
+/// 任一输入非有限或差溢出为 ±∞ 时归 0（调用处 `> 24.0` 门槛即不绘制，不再向 fit_text 传入 NaN / −∞ 预算）。
+fn v574_rest_txt_max(body_max_x: f32, cnt_r: f32) -> f32 {
+    if !body_max_x.is_finite() || !cnt_r.is_finite() {
+        return 0.0;
+    }
+    let v = body_max_x - 10.0 - cnt_r - 8.0;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2852,5 +2864,36 @@ mod tests {
         assert!((v573_thumb_h(3.0e38, 3.0) - (3.0e38 - 6.0)).abs() < 1.0e31);
         // 轨高 f32::MAX、内缩 0 → 原值。
         assert_eq!(v573_thumb_h(f32::MAX, 0.0), f32::MAX);
+    }
+
+    #[test]
+    fn v574_rest_txt_max_branches() {
+        // 常规：体右缘 360、计数右缘 320 → 360 − 10 − 320 − 8 = 22（≤ 24 门槛，调用处不绘制）。
+        assert_eq!(v574_rest_txt_max(360.0, 320.0), 22.0);
+        // 体右缘 400、计数右缘 320 → 62；体右缘 360、计数右缘 200 → 142；体右缘 360.5、计数右缘 320.25 → 22.25。
+        assert_eq!(v574_rest_txt_max(400.0, 320.0), 62.0);
+        assert_eq!(v574_rest_txt_max(360.0, 200.0), 142.0);
+        assert!((v574_rest_txt_max(360.5, 320.25) - 22.25).abs() < 1e-3);
+        // 临界 24 门槛：体右缘 362 → 24；体右缘 363 → 25（> 24 才绘制）。
+        assert_eq!(v574_rest_txt_max(362.0, 320.0), 24.0);
+        assert_eq!(v574_rest_txt_max(363.0, 320.0), 25.0);
+        // 计数右缘超过体右缘 → 负预算原样返回（调用处 > 24 门槛拦住）。
+        assert_eq!(v574_rest_txt_max(300.0, 400.0), -118.0);
+        // 极大有限值不溢出：3e38 − 18 ≈ 3e38；f32::MAX − 18 = f32::MAX；极小负值 −f32::MAX − 18 = −f32::MAX。
+        assert!((v574_rest_txt_max(3.0e38, 0.0) - (3.0e38 - 18.0)).abs() < 1.0e31);
+        assert_eq!(v574_rest_txt_max(f32::MAX, 0.0), f32::MAX);
+        assert_eq!(v574_rest_txt_max(-f32::MAX, 0.0), -f32::MAX);
+        // 非有限输入一律归 0。
+        assert_eq!(v574_rest_txt_max(f32::NAN, 320.0), 0.0);
+        assert_eq!(v574_rest_txt_max(400.0, f32::NAN), 0.0);
+        assert_eq!(v574_rest_txt_max(f32::INFINITY, 320.0), 0.0);
+        assert_eq!(v574_rest_txt_max(f32::NEG_INFINITY, 320.0), 0.0);
+        assert_eq!(v574_rest_txt_max(400.0, f32::INFINITY), 0.0);
+        assert_eq!(v574_rest_txt_max(400.0, f32::NEG_INFINITY), 0.0);
+        // 差溢出 ±∞ → 0：体右缘 +3e38、计数右缘 −3e38 → +∞ 归 0；反向 → −∞ 归 0；f32::MAX − (−f32::MAX) → +∞ 归 0。
+        assert_eq!(v574_rest_txt_max(3.0e38, -3.0e38), 0.0);
+        assert_eq!(v574_rest_txt_max(-3.0e38, 3.0e38), 0.0);
+        assert_eq!(v574_rest_txt_max(f32::MAX, -f32::MAX), 0.0);
+        assert_eq!(v574_rest_txt_max(-f32::MAX, f32::MAX), 0.0);
     }
 }

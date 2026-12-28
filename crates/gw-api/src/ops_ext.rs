@@ -364,10 +364,19 @@ fn collect_jsonl(dir: &Path, agent: &str, out: &mut Vec<Value>, depth: usize) {
 }
 
 /// CI/CD OIDC Token 解析并签发短时子密钥材料。
+/// v0.2.574：OIDC 文本字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
+/// 常规输入与旧写法 `raw.trim()` 逐字节相同；双 BOM 只剥一层（第二个 U+FEFF 保留）。
+fn trim_oidc_token(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Value, String> {
     // v0.2.541：JWT 必须是恰好三段（header.payload.signature）且各段非空；
     // 旧写法只看第二段，两段/四段/空签名都会被当成合法令牌继续解析。
-    let mut parts = oidc_jwt.trim().split('.');
+    // v0.2.574：先走 trim_oidc_token（去空白 + 仅剥一层前导 BOM）；常规 JWT 逐字节不变。
+    let oidc = trim_oidc_token(oidc_jwt);
+    let mut parts = oidc.split('.');
     let (Some(header), Some(seg), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
@@ -381,7 +390,9 @@ pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Val
         .map_err(|e| format!("OIDC payload 解码失败: {e}"))?;
     let claims: Value = serde_json::from_slice(&bytes).map_err(|e| format!("OIDC JSON 无效: {e}"))?;
     let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
-    if !required_issuer.trim().is_empty() && !iss.eq_ignore_ascii_case(required_issuer.trim()) {
+    // v0.2.574：required_issuer 同口径归一（仅 BOM / BOM+空白视作未配置）。
+    let required = trim_oidc_token(required_issuer);
+    if !required.is_empty() && !iss.eq_ignore_ascii_case(required) {
         return Err(format!("OIDC issuer `{iss}` 不匹配受信配置 `{required_issuer}`"));
     }
     let exp = claims.get("exp").and_then(oidc_exp_unix);
@@ -410,8 +421,9 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
         }
         return Some(f as u64);
     }
+    // v0.2.574：字符串 exp 先走 trim_oidc_token；仅 BOM / BOM+空白 → 空串 → None（视作缺失）。
     v.as_str()
-        .map(str::trim)
+        .map(trim_oidc_token)
         .and_then(|s| s.parse::<u64>().ok())
 }
 
@@ -419,7 +431,7 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
 mod tests {
     use super::{
         budget_alert_should_fire, budget_alert_window, oidc_exp_unix, ops_ext_source, telegram_url,
-        trim_ops_target, validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
+        trim_oidc_token, trim_ops_target, validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
     };
     use base64::Engine as _;
     use serde_json::json;
@@ -722,5 +734,65 @@ mod tests {
             "\u{feff}https://token.actions.githubusercontent.com"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.574：OIDC JWT / issuer / 字符串 exp 单 BOM 归一 ----------
+
+    #[test]
+    fn v574_trim_oidc_token_strips_single_bom_and_keeps_plain_inputs() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层 → 再 trim；无 BOM 时等价 raw.trim()。
+        assert_eq!(trim_oidc_token("abc"), "abc");
+        assert_eq!(trim_oidc_token("  abc \t\n"), "abc");
+        assert_eq!(trim_oidc_token(""), "");
+        assert_eq!(trim_oidc_token("   \r\n\t"), "");
+        assert_eq!(trim_oidc_token("\u{feff}abc"), "abc");
+        assert_eq!(trim_oidc_token(" \u{feff} abc \n"), "abc");
+        // 仅 BOM / BOM+空白 → 空串。
+        assert_eq!(trim_oidc_token("\u{feff}"), "");
+        assert_eq!(trim_oidc_token(" \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一个 BOM（非空，长度 = 3 + 3 = 6 字节，不静默吞）。
+        assert_eq!(trim_oidc_token("\u{feff}\u{feff}abc"), "\u{feff}abc");
+        assert_eq!(trim_oidc_token("\u{feff}\u{feff}abc").len(), 6);
+        assert_eq!(trim_oidc_token("\u{feff}\u{feff}"), "\u{feff}");
+        // 中间 BOM 不剥。
+        assert_eq!(trim_oidc_token("a\u{feff}b"), "a\u{feff}b");
+    }
+
+    #[test]
+    fn v574_oidc_claims_and_exp_tolerate_single_leading_bom() {
+        let seg = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://issuer.example","exp":"4102444800"}"#.as_bytes());
+        let good = format!("eyJhbGciOiJub25lIn0.{seg}.c2ln");
+        // 常规输入：带/不带空白与旧行为一致。
+        assert!(validate_oidc_claims(&good, "https://issuer.example").is_ok());
+        assert!(validate_oidc_claims(&format!("  {good}  "), "  HTTPS://ISSUER.EXAMPLE ").is_ok());
+        // JWT 前一个 BOM：剥掉后可解析，结果与纯 JWT 相同。
+        let claims = validate_oidc_claims(&format!("\u{feff}{good}"), "https://issuer.example").unwrap();
+        assert_eq!(claims, validate_oidc_claims(&good, "https://issuer.example").unwrap());
+        assert_eq!(claims["iss"], json!("https://issuer.example"));
+        // 双 BOM：只剥一层，第二层 BOM 留在 header 段（header 不参与解码，仍三段非空）；
+        // 关键是不吞第二层：trim_oidc_token 后仍以 U+FEFF 开头。
+        assert!(trim_oidc_token(&format!("\u{feff}\u{feff}{good}")).starts_with('\u{feff}'));
+        assert!(validate_oidc_claims(&format!("\u{feff}\u{feff}{good}"), "https://issuer.example").is_ok());
+
+        // required_issuer：前一个 BOM（含被空白包住）剥掉后与 iss 匹配；仅 BOM 视作未配置。
+        assert!(validate_oidc_claims(&good, "\u{feff}https://issuer.example").is_ok());
+        assert!(validate_oidc_claims(&good, " \u{feff}https://issuer.example \n").is_ok());
+        assert!(validate_oidc_claims(&good, "\u{feff}").is_ok());
+        assert!(validate_oidc_claims(&good, " \u{feff} ").is_ok());
+        // 双 BOM issuer：只剥一层，剩下 "\u{feff}https://..." ≠ iss → 拒绝。
+        assert!(validate_oidc_claims(&good, "\u{feff}\u{feff}https://issuer.example").is_err());
+        // 真不匹配的 issuer 继续拒绝。
+        assert!(validate_oidc_claims(&good, "\u{feff}https://evil.example").is_err());
+
+        // 字符串 exp：带一个前导 BOM（含被空白包住）仍解析成同一 unix 秒；双 BOM 保留第二层 → 解析失败 None。
+        assert_eq!(oidc_exp_unix(&json!("4102444800")), Some(4102444800));
+        assert_eq!(oidc_exp_unix(&json!("\u{feff}4102444800")), Some(4102444800));
+        assert_eq!(oidc_exp_unix(&json!(" \u{feff} 4102444800 \n")), Some(4102444800));
+        assert_eq!(oidc_exp_unix(&json!("\u{feff}\u{feff}4102444800")), None);
+        assert_eq!(oidc_exp_unix(&json!("\u{feff}")), None);
+        assert_eq!(oidc_exp_unix(&json!("  \u{feff} ")), None);
+        // 数字形式 exp 不受影响。
+        assert_eq!(oidc_exp_unix(&json!(4102444800u64)), Some(4102444800));
     }
 }

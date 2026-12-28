@@ -114,6 +114,14 @@ fn trim_backup_passphrase(raw: &str) -> &str {
     t.strip_prefix('\u{feff}').unwrap_or(t).trim()
 }
 
+/// v0.2.574：备份信封源文本归一 —— 先 trim 掉外层空白/换行，再仅剥一层前导 UTF-8 BOM。
+/// 常规 bundle（直接以 '{' 开头）与旧写法 `strip_prefix('\u{feff}').unwrap_or(s)` 逐字节相同；
+/// 双 BOM 只剥一层（第二层 BOM 保留，serde_json 仍按格式错误拒绝）；空白/仅 BOM 归一为空串。
+fn clean_bundle_json(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t)
+}
+
 pub fn import_encrypted_bundle(
     cfg_dir: &Path,
     bundle_json: &str,
@@ -127,7 +135,8 @@ pub fn import_encrypted_bundle(
     }
     // v0.2.565：云端/Gist 转发的备份 JSON 可能带 UTF-8 BOM（U+FEFF），只剥一层再解析；
     // 无 BOM 的常规 bundle 逐字节不变。
-    let bundle_src = bundle_json.strip_prefix('\u{feff}').unwrap_or(bundle_json);
+    // v0.2.574：改走 clean_bundle_json（先 trim 再仅剥一层前导 BOM）；常规 JSON 以 '{' 开头逐字节不变。
+    let bundle_src = clean_bundle_json(bundle_json);
     let env: EncryptedEnvelope =
         serde_json::from_str(bundle_src).map_err(|e| format!("备份格式解析失败: {e}"))?;
     if env.magic != BACKUP_MAGIC {
@@ -544,6 +553,63 @@ mod tests {
         assert!(!out_double.exists());
 
         for d in [&dir, &out_bom_pass, &out_plain, &out_double] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// v0.2.574：备份信封源文本先 trim 再仅剥一层前导 BOM；常规 JSON 逐字节不变。
+    #[test]
+    fn v574_clean_bundle_json_trims_then_strips_single_bom() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层。常规 JSON 以 '{' 开头，trim 不动。
+        assert_eq!(clean_bundle_json("{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(clean_bundle_json("  {\"a\":1}\n"), "{\"a\":1}");
+        assert_eq!(clean_bundle_json(""), "");
+        assert_eq!(clean_bundle_json(" \r\n\t"), "");
+        // 单个前导 BOM（含被空白/换行包住）剥掉。
+        assert_eq!(clean_bundle_json("\u{feff}{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(clean_bundle_json(" \u{feff} {\"a\":1} \n"), "{\"a\":1}");
+        // 仅 BOM / BOM+空白 → 空串（serde_json 报格式错误）。
+        assert_eq!(clean_bundle_json("\u{feff}"), "");
+        assert_eq!(clean_bundle_json(" \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一个 BOM（长度 = 3 + 7 = 10 字节），不静默吞第二层。
+        assert_eq!(clean_bundle_json("\u{feff}\u{feff}{\"a\":1}"), "\u{feff}{\"a\":1}");
+        assert_eq!(clean_bundle_json("\u{feff}\u{feff}{\"a\":1}").len(), 10);
+        // BOM 在 JSON 之后（非前导）不剥。
+        assert_eq!(clean_bundle_json("{\"a\":1}\u{feff}"), "{\"a\":1}\u{feff}");
+    }
+
+    /// v0.2.574：信封外层带空白/换行 + 前导 BOM 的 bundle 仍能导入；双 BOM 仍拒绝且不落盘。
+    #[test]
+    fn v574_import_bundle_tolerates_outer_ws_and_single_bom_only() {
+        let dir = std::env::temp_dir().join(format!("gw_bak_v574_in_{}", std::process::id()));
+        let out_ws = std::env::temp_dir().join(format!("gw_bak_v574_out_ws_{}", std::process::id()));
+        let out_double = std::env::temp_dir().join(format!("gw_bak_v574_out_dbl_{}", std::process::id()));
+        for d in [&dir, &out_ws, &out_double] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "{\"strategy\":\"smart\"}";
+        std::fs::write(dir.join("routing_policy.json"), body).unwrap();
+        let bundle = export_encrypted_bundle(&dir, "secret-1234").unwrap();
+
+        // 换行 + BOM + 尾随换行：旧实现 serde_json 直接报格式错误；现在可导入并逐字节落盘。
+        let wrapped = format!("\n \u{feff}{bundle}\r\n");
+        let restored = import_encrypted_bundle(&out_ws, &wrapped, "secret-1234").unwrap();
+        assert_eq!(restored, vec!["routing_policy.json".to_string()]);
+        assert_eq!(std::fs::read_to_string(out_ws.join("routing_policy.json")).unwrap(), body);
+
+        // 双 BOM：只剥一层，第二层仍让 serde_json 报格式错误，且不落盘。
+        let double = format!("\u{feff}\u{feff}{bundle}");
+        let err = import_encrypted_bundle(&out_double, &double, "secret-1234").unwrap_err();
+        assert!(err.starts_with("备份格式解析失败:"), "err={err}");
+        assert!(!out_double.exists());
+        // 纯空白 / 仅 BOM 亦报格式错误且不落盘。
+        for bad in ["", "  \n", "\u{feff}", " \u{feff} "] {
+            let err = import_encrypted_bundle(&out_double, bad, "secret-1234").unwrap_err();
+            assert!(err.starts_with("备份格式解析失败:"), "bad={bad:?} err={err}");
+        }
+        assert!(!out_double.exists());
+        for d in [&dir, &out_ws, &out_double] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

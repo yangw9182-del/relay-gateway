@@ -455,6 +455,13 @@ fn canonical_cloud_ide_jwt(raw: &str) -> String {
     }
 }
 
+/// v0.2.574：JWT / token 文本归一 —— 去首尾空白并仅剥一层前导 UTF-8 BOM 再 trim。
+/// 常规输入与旧写法 `raw.trim()` 逐字节相同；双 BOM 只剥一层（第二个 U+FEFF 保留）。
+fn trim_trae_jwt(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 pub fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -887,7 +894,8 @@ pub fn prepare_trae_chat_request_ext(
     // 实测（2026-12-22）：聊天端点只认裸 JWT，带 "Cloud-IDE-JWT " 前缀会直接 401；
     // 刷新/签到端点头部仍保留前缀，所以只在聊天请求里去前缀。
     let ide_token = {
-        let t = jwt_token.trim();
+        // v0.2.574：先走 trim_trae_jwt（去空白 + 仅剥一层前导 BOM），再剥大小写无关前缀。
+        let t = trim_trae_jwt(jwt_token);
         strip_cloud_ide_jwt_prefix(t).unwrap_or(t).to_string()
     };
     let headers = vec![
@@ -1451,7 +1459,8 @@ pub fn build_trae_v3_headers(
     sealed: &TraeSealedV3,
 ) -> Vec<(&'static str, String)> {
     let token = {
-        let t = token_with_prefix.trim();
+        // v0.2.574：先走 trim_trae_jwt（去空白 + 仅剥一层前导 BOM），再剥大小写无关前缀。
+        let t = trim_trae_jwt(token_with_prefix);
         strip_cloud_ide_jwt_prefix(t).unwrap_or(t)
     };
     let trace = random_hex(32);
@@ -3446,5 +3455,80 @@ mod tests {
         // 普通无 BOM 输入与旧口径一致。
         assert_eq!(trae_v3_base_model("trae/deepseek-v4-pro"), "deepseek-v4-pro");
         assert_eq!(trae_v3_base_model("  glm-5.3-max  "), "glm-5.3");
+    }
+
+    // ---------- v0.2.574：Trae JWT 字段（聊天 x-ide-token / v3 头）容忍单个前导 BOM ----------
+
+    #[test]
+    fn v574_trim_trae_jwt_strips_single_bom_and_keeps_plain_inputs() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层 → 再 trim；无 BOM 时等价 raw.trim()。
+        assert_eq!(trim_trae_jwt("jwt-xyz"), "jwt-xyz");
+        assert_eq!(trim_trae_jwt("  jwt-xyz \t\n"), "jwt-xyz");
+        assert_eq!(trim_trae_jwt(""), "");
+        assert_eq!(trim_trae_jwt("   \r\n"), "");
+        // 单个前导 BOM（含被空白包住）剥掉。
+        assert_eq!(trim_trae_jwt("\u{feff}jwt-xyz"), "jwt-xyz");
+        assert_eq!(trim_trae_jwt(" \u{feff} jwt-xyz \n"), "jwt-xyz");
+        // 仅 BOM / BOM+空白 → 空串。
+        assert_eq!(trim_trae_jwt("\u{feff}"), "");
+        assert_eq!(trim_trae_jwt(" \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一个 BOM（非空，7 字节 + 3 字节 = 10 字节）。
+        assert_eq!(trim_trae_jwt("\u{feff}\u{feff}jwt-xyz"), "\u{feff}jwt-xyz");
+        assert_eq!(trim_trae_jwt("\u{feff}\u{feff}jwt-xyz").len(), 10);
+        // 中间 BOM 不剥。
+        assert_eq!(trim_trae_jwt("a\u{feff}b"), "a\u{feff}b");
+    }
+
+    #[test]
+    fn v574_trae_headers_and_v3_headers_tolerate_single_leading_bom() {
+        // 聊天头 x-ide-token：带一个前导 BOM 的裸 JWT 与纯 JWT 同结果；BOM 不进头值。
+        let cred = DeviceCredential {
+            device_id: "dev123".to_string(),
+            private_key_pem: String::new(),
+            machine_id: "mach456".to_string(),
+            app_version: "0.1.50".to_string(),
+            source_app: "test".to_string(),
+        };
+        let body = json!({
+            "model": "deepseek-v4-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let tok_of = |hs: &[(&'static str, String)]| -> Option<String> {
+            hs.iter().find(|(k, _)| *k == "x-ide-token").map(|(_, v)| v.clone())
+        };
+        let (h_plain, _, _) = prepare_trae_chat_request_ext(&body, "jwt-xyz", "u1", &cred, 0, false, false);
+        let (h_bom, _, _) = prepare_trae_chat_request_ext(&body, "\u{feff} jwt-xyz ", "u1", &cred, 0, false, false);
+        assert_eq!(tok_of(&h_plain).as_deref(), Some("jwt-xyz"));
+        assert_eq!(tok_of(&h_bom), tok_of(&h_plain));
+        // 带一个前导 BOM 的 Cloud-IDE-JWT 前缀：剥 BOM 后再剥前缀，拿裸 JWT。
+        let (h_pfx_bom, _, _) =
+            prepare_trae_chat_request_ext(&body, "\u{feff}Cloud-IDE-JWT raw1", "u1", &cred, 0, false, false);
+        assert_eq!(tok_of(&h_pfx_bom).as_deref(), Some("raw1"));
+        // 双 BOM：只剥一层，第二层 BOM 留在头值里（不吞数据）。
+        let (h_dbl, _, _) =
+            prepare_trae_chat_request_ext(&body, "\u{feff}\u{feff}jwt-xyz", "u1", &cred, 0, false, false);
+        assert_eq!(tok_of(&h_dbl), Some("\u{feff}jwt-xyz".to_string()));
+
+        // v3 头：Authorization / X-Ide-Token / X-Cloudide-Token 与纯输入一致。
+        let sealed = TraeSealedV3 {
+            body: String::new(),
+            pin: String::new(),
+            at: String::new(),
+            at_ms: 0,
+        };
+        let get = |hs: &[(&'static str, String)], k: &str| -> Option<String> {
+            hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+        };
+        let v3_plain = build_trae_v3_headers("Cloud-IDE-JWT raw1", "u1", "d1", "m1", &sealed);
+        let v3_bom = build_trae_v3_headers("\u{feff} raw1 ", "u1", "d1", "m1", &sealed);
+        for k in ["Authorization", "X-Ide-Token", "X-Cloudide-Token"] {
+            assert_eq!(get(&v3_bom, k), get(&v3_plain, k), "{k}");
+        }
+        assert_eq!(get(&v3_bom, "Authorization").as_deref(), Some("Cloud-IDE-JWT raw1"));
+        assert_eq!(get(&v3_bom, "X-Ide-Token").as_deref(), Some("raw1"));
+        // 双 BOM 的 v3 头：只剥一层，头值保留第二层 BOM。
+        let v3_dbl = build_trae_v3_headers("\u{feff}\u{feff}raw1", "u1", "d1", "m1", &sealed);
+        assert_eq!(get(&v3_dbl, "X-Ide-Token").as_deref(), Some("\u{feff}raw1"));
+        assert_eq!(get(&v3_dbl, "Authorization").as_deref(), Some("Cloud-IDE-JWT \u{feff}raw1"));
     }
 }

@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.574：图表第七十八轮低风险打磨（复核 v0.2.573 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.573 未回退：kpi_title_budget（约 L1883）、kpi_hint_budget（约 L1894）、hero_chip_avail（约 L1905）均在原位、行为不变；
+//! - health 环形 Top 列表标题可用宽抽成纯函数 health_top_title_avail：max(lr_min_x − 3 − (body_min_x + 2), 8)；
+//!   lr_min_x / body_min_x 非有限或结果非有限回落 8px（旧式 NaN 可用宽绕过 ≥ 8 门槛仍走 fit_text，NaN 预算不截断、满宽标题压到「管理出口 →」链接矩形）；
+//!   health Top 标题改走该函数，常规有限输入（含可用宽 < 8 时省略标题的判定）逐位不变；
+//! - 新增纯逻辑单测 1 项 v574_health_top_title_avail_bounds，不引入 egui 运行期依赖。
 //! v0.2.573：图表第七十七轮低风险打磨（复核 v0.2.572 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.572 未回退：detail_note_budget（约 L1826）、health_top_h（约 L1838）、foot_rate_pct（约 L1849）、geo_bar_fill_w（约 L1861）均在原位、行为不变；
 //! - kpi 瓦片标题 / 提示行宽度预算抽成纯函数 kpi_title_budget / kpi_hint_budget：max(cw − off, 8)，off 为标题 63（芯片左缘 cw − 44、气口 4、左起 15）/ 提示 42；
@@ -1904,6 +1910,18 @@ fn hero_chip_avail(avail: f32) -> f32 {
     if a.is_finite() { a } else { 16.0 }
 }
 
+/// v0.2.574：health 环形 Top 列表标题（「活跃代理地区 Top 5」）可用宽（纯逻辑，便于窄卡与链接相碰回归）——
+/// max(lr_min_x − 3 − (body_min_x + 2), 8)；任一输入非有限或结果非有限回落 8px
+/// （旧式 NaN 可用宽绕过 `>= 8.0` 门槛仍走 fit_text，NaN 预算不截断并把满宽标题画到链接矩形上）。
+/// 常规有限输入（含可用宽 ≥ 8 的一致判定，< 8 时与旧门槛同为省略标题 → 8 不参与 fit_text）与 health 旧内联逐位一致。
+fn health_top_title_avail(lr_min_x: f32, body_min_x: f32) -> f32 {
+    if !lr_min_x.is_finite() || !body_min_x.is_finite() {
+        return 8.0;
+    }
+    let b = (lr_min_x - 3.0 - (body_min_x + 2.0)).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
 fn ops_grid_cols(avail_w: f32) -> usize {
     if avail_w >= 880.0 {
@@ -3434,7 +3452,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // 常规宽度（可用宽 ≥ 标题字宽）标题像素不变。
                 let ttl = "活跃代理地区 Top 5";
                 let tf_h = pt::bold_font(11.0);
-                let ttl_avail: f32 = lr.min.x - 3.0 - (body.min.x + 2.0);
+                // v0.2.574：标题可用宽走纯函数 health_top_title_avail（常规有限输入逐位不变；非有限回落 8px）。
+                let ttl_avail: f32 = health_top_title_avail(lr.min.x, body.min.x);
                 let ttl_s: String = if ttl_avail >= 8.0 {
                     let s = fit_text(p, ttl, ttl_avail, &tf_h);
                     if pt::tw(p, &s, &tf_h) <= ttl_avail { s } else { String::new() }
@@ -5071,5 +5090,32 @@ mod tests {
         // 极值有限：f32::MAX 原样；−f32::MAX 夹到 16。
         assert_eq!(hero_chip_avail(f32::MAX), f32::MAX);
         assert_eq!(hero_chip_avail(-f32::MAX), 16.0);
+    }
+
+    #[test]
+    fn v574_health_top_title_avail_bounds() {
+        // health_top_title_avail：常规有限 —— lr 300、body 100 → 300 − 3 − 102 = 195；
+        // lr 200、body 150 → 200 − 3 − 152 = 45；lr 113、body 100 → 113 − 3 − 102 = 8 恰在下限；
+        // lr 120.5、body 100 → 120.5 − 3 − 102 = 15.5 原样。
+        assert_eq!(health_top_title_avail(300.0, 100.0), 195.0);
+        assert_eq!(health_top_title_avail(200.0, 150.0), 45.0);
+        assert_eq!(health_top_title_avail(113.0, 100.0), 8.0);
+        assert_eq!(health_top_title_avail(120.5, 100.0), 15.5);
+        // 极窄 / 反向（lr 在 body 左缘左侧或与其重叠）：lr 100、body 100 → 100 − 3 − 102 = −5 夹到 8；
+        // lr 100、body 112 → 100 − 3 − 114 = −17 夹到 8；小数 lr 112.5、body 100 → 7.5 夹到 8。
+        assert_eq!(health_top_title_avail(100.0, 100.0), 8.0);
+        assert_eq!(health_top_title_avail(100.0, 112.0), 8.0);
+        assert_eq!(health_top_title_avail(112.5, 100.0), 8.0);
+        // 非有限：lr / body 任一 NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_top_title_avail(v, 100.0), 8.0);
+            assert_eq!(health_top_title_avail(300.0, v), 8.0);
+        }
+        // 极值有限：lr = f32::MAX、body 100 → MAX − 105 ≈ MAX 仍有限 → 原样；
+        // lr = f32::MAX、body = −f32::MAX → MAX − 3 − (−MAX + 2)：−(−MAX + 2) = +MAX，MAX + MAX 溢出 +Inf → 回落 8；
+        // lr = −f32::MAX、body 100 → 极小负值夹到 8。
+        assert_eq!(health_top_title_avail(f32::MAX, 100.0), f32::MAX);
+        assert_eq!(health_top_title_avail(f32::MAX, -f32::MAX), 8.0);
+        assert_eq!(health_top_title_avail(-f32::MAX, 100.0), 8.0);
     }
 }
