@@ -69400,4 +69400,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.676.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`6b970b41d3dcfd185e114aabdc35cfec1b16b7eb`（tree `7d133b9f95321d421352e3ae51d83d5af3de8efe`）；标签 `v0.2.573`（annotated tag 对象 `ec29e054ca176ce433e85dfeefc525b0d5ba64a8`）。
+- GitHub Actions：CI run `52276365015` — build 成功（success），产物已发布。
+- Release `500705756`：
+  - `RelayGateway-v0.2.573-Setup.exe`：15450915 B（asset id 957829483）。
+  - `relay-gateway-v0.2.573-windows-x64.zip`：36133608 B（asset id 957829479）。
+- 本机安装：旧进程 pid 5340（子进程 11356, 4924）→ 新进程 pid 14316，WorkingSet 186122240 B (约 177 MB) MB，窗口句柄 37684364，端口 8790 监听；health 版本 `0.2.573`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0，log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 37684364、CPU 采样 可见 5.0 / 最小化 0.0 / 恢复 0.3）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）/ 4884 smart_gateway.py（监听 8787）/ 16536 gateway_watchdog.py / 6280 codearts_bridge.py（8789）均存活；本轮安装只结束旧 relay-gateway 进程（旧 pid 5340，子进程 11356, 4924），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52276365015`，build 任务 success）完成；测试按 #[test] 计数 gw-api 317（relay 58）/ gw-runtime 392 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen223.png`（1600×1000，已收回托盘）：运行概览页、雅白云母、Rust 引擎在线 v0.2.573、核心指标 1.2万/1.4万/3,230/3,897/0、折线 30 分钟 7 次成功率 100.0% 峰值 2、环形 100%、Top5 GB/US/未知/ID/NL，无回归
+- 本版内容（§4.676.2）：A 图表：ovcharts.rs 378421 B 5430 行（49 -> 50 测试），新增 vbar_cap_h / donut_center_off；ovmods.rs 372670 B 5075 行（43 -> 45 测试），新增 kpi_title_budget / kpi_hint_budget / hero_chip_avail。B 子页面：ui.rs 766699 B 12631 行（16 -> 17 测试），新增 v573_qbar_fill_w；extra.rs 202747 B 2856 行（16 -> 17 测试），新增 v573_thumb_h。C 后端：gw-api ops_ext.rs 32464 B 726 行（9 -> 11 测试），新增 trim_ops_target；gw-api ui.rs 12363 B 254 行（6 -> 8 测试），新增 strip_ui_bom；gw-api backup_sync.rs 25852 B 550 行（4 -> 6 测试），新增 trim_backup_passphrase。测试计数：gw-desktop 124 -> 129（ovcharts 49 -> 50、ovmods 43 -> 45、ui.rs 16 -> 17、extra.rs 16 -> 17）；gw-api 311 -> 317（ops_ext 9 -> 11、gw-api ui.rs 6 -> 8、backup_sync 4 -> 6，tokio 0）；gw-runtime 392 普通 + 11 tokio 未改；gw-core 34、gw-protocol 831 本轮无改动。
+- 安装后 exe：26035712 B 2026-12-28 18:40:30 sha256 9C8CC5C17E2C10B746C3580CD469E886BEC83541B7FBFD06B25AE1FA3AEFCE32。
