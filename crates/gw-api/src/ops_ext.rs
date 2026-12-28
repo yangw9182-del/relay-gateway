@@ -96,20 +96,35 @@ pub struct OpsExtStore {
     last_budget_alert: RwLock<Option<u64>>,
 }
 
+/// v0.2.572：`ops_ext.json` 解析前的源文本归一：去首尾空白并剥掉一个前导 UTF-8 BOM
+/// （Windows 记事本写入常见）。空白 / 仅 BOM 返回 `None`（按默认配置启动，不落损坏副本）；
+/// 无 BOM 的常规 JSON 文本与旧写法 `serde_json::from_str(&raw)` 逐字段同结果。
+fn ops_ext_source(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let s = s.strip_prefix('\u{feff}').unwrap_or(s).trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 impl OpsExtStore {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let path = cfg_dir.join("ops_ext.json");
         let cfg = match std::fs::read_to_string(&path) {
-            Ok(raw) if raw.trim().is_empty() => OpsNotifyConfig::default(),
-            Ok(raw) => match serde_json::from_str::<OpsNotifyConfig>(&raw) {
-                Ok(c) => c,
-                Err(e) => {
-                    // 解析失败按默认（全关）启动，但先留证：否则之后 save() 一落盘，
-                    // 用户配好的 webhook / 预算阈值就整份被默认值覆盖。
-                    let _ = gw_runtime::registry::stash_corrupt(&path, raw.as_bytes());
-                    eprintln!("[ops_ext] ops_ext.json 解析失败，按默认（关闭）启动: {e}");
-                    OpsNotifyConfig::default()
-                }
+            Ok(raw) => match ops_ext_source(&raw) {
+                None => OpsNotifyConfig::default(),
+                Some(src) => match serde_json::from_str::<OpsNotifyConfig>(src) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        // 解析失败按默认（全关）启动，但先留证：否则之后 save() 一落盘，
+                        // 用户配好的 webhook / 预算阈值就整份被默认值覆盖。
+                        let _ = gw_runtime::registry::stash_corrupt(&path, raw.as_bytes());
+                        eprintln!("[ops_ext] ops_ext.json 解析失败，按默认（关闭）启动: {e}");
+                        OpsNotifyConfig::default()
+                    }
+                },
             },
             Err(_) => OpsNotifyConfig::default(),
         };
@@ -395,7 +410,7 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        budget_alert_should_fire, budget_alert_window, oidc_exp_unix, telegram_url,
+        budget_alert_should_fire, budget_alert_window, oidc_exp_unix, ops_ext_source, telegram_url,
         validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
     };
     use base64::Engine as _;
@@ -561,5 +576,74 @@ mod tests {
             telegram_url("https://api.telegram.org/bot123/"),
             "https://api.telegram.org/bot123/sendMessage"
         );
+    }
+
+    // ---------- v0.2.572：ops_ext.json 源文本去 BOM 后解析 ----------
+
+    #[test]
+    fn v572_ops_ext_source_strips_single_bom_and_blank_is_none() {
+        // 算式：先 trim 首尾空白，再仅剥一个前导 U+FEFF，再 trim；空则 None。
+        assert_eq!(ops_ext_source(""), None);
+        assert_eq!(ops_ext_source("   \t\r\n"), None);
+        assert_eq!(ops_ext_source("\u{feff}"), None);
+        assert_eq!(ops_ext_source("  \u{feff}  \n"), None);
+        // 普通 JSON 文本（含首尾空白）去空白后原样返回。
+        assert_eq!(ops_ext_source("{}"), Some("{}"));
+        assert_eq!(ops_ext_source("  {\"enabled\":true}  "), Some("{\"enabled\":true}"));
+        // 前导 BOM 被剥掉；JSON 内容逐字节不变。
+        assert_eq!(ops_ext_source("\u{feff}{}"), Some("{}"));
+        assert_eq!(ops_ext_source(" \u{feff}{\"a\":1}\n"), Some("{\"a\":1}"));
+        // 只剥一个 BOM：第二个 BOM 留在源文本里，交给 serde_json 判为损坏（不静默吞）。
+        assert_eq!(ops_ext_source("\u{feff}\u{feff}{}"), Some("\u{feff}{}"));
+        // 值中间的 BOM 不受影响。
+        assert_eq!(ops_ext_source("{\"a\":\"\u{feff}\"}"), Some("{\"a\":\"\u{feff}\"}"));
+    }
+
+    #[test]
+    fn v572_open_lazy_loads_bom_prefixed_ops_ext_json() {
+        let dir = std::env::temp_dir().join(format!("gw_ops_ext_v572_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("ops_ext.json");
+        let body = r#"{"enabled":true,"telegram_bot":"123:ABC","telegram_chat_id":"42","monthly_budget_usd":12.5,"notify_checkin":true}"#;
+        // 手算：带一个前导 BOM 的合法 JSON 在旧写法下 serde_json 失败并留 corrupt 副本；
+        // 归一后应直接按正常配置载入，且不产生 corrupt 备份。
+        std::fs::write(&p, format!("\u{feff}{body}")).unwrap();
+        let store = OpsExtStore::open_lazy(&dir);
+        let cfg = store.config();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.telegram_bot, "123:ABC");
+        assert_eq!(cfg.telegram_chat_id, "42");
+        assert_eq!(cfg.monthly_budget_usd, 12.5);
+        assert!(cfg.notify_checkin);
+        let corrupt_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(corrupt_count, 0, "BOM 文件不应被判损坏");
+        // 无 BOM 同内容解析结果一致。
+        std::fs::write(&p, body).unwrap();
+        let plain = OpsExtStore::open_lazy(&dir).config();
+        assert_eq!(plain.telegram_bot, cfg.telegram_bot);
+        assert_eq!(plain.monthly_budget_usd, cfg.monthly_budget_usd);
+        assert_eq!(plain.enabled, cfg.enabled);
+        // 仅 BOM / 纯空白文件按默认（全关）启动，也不落 corrupt 备份。
+        std::fs::write(&p, "\u{feff}").unwrap();
+        let blank = OpsExtStore::open_lazy(&dir).config();
+        assert!(!blank.enabled);
+        assert_eq!(blank.monthly_budget_usd, 0.0);
+        assert_eq!(blank.telegram_bot, "");
+        // 真正损坏的 JSON 仍留证（corrupt 备份）并按默认启动。
+        std::fs::write(&p, "{not-json").unwrap();
+        let broken = OpsExtStore::open_lazy(&dir).config();
+        assert!(!broken.enabled);
+        let corrupt_after = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(corrupt_after, 1, "损坏 JSON 仍应另存留证");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

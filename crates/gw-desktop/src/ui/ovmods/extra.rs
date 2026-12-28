@@ -40,6 +40,7 @@
 //! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 折线视图顶部玻璃图例条首标签预算抽为纯函数 `v570_line_lab_w`：常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（常规 300 → 84），图例条宽非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 签到概览脚注徽章右缘可用宽抽为纯函数 `v570_ck_badge_avail`：常规沿用 `(卡片右缘 − 4 − 当前笔位 nx).max(0)` 逐像素不变（常规 400 / 100 → 296），卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.571：细节打磨（2 处）—— ① 浮层卡片头副标题文字预算抽为纯函数 `v571_ffit_bud`（2026-12-28）：常规沿用 `(副标题预算 − 9).max(20)` 逐像素不变（预算 138 → 129），预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 环形图例每行迷你占比条填充宽抽为纯函数 `v571_donut_bar_fill_w`：常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3），条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 且不绘制零宽填充），极窄条不再以最小 3px 越出条右缘。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.572：细节打磨（2 处，2026-12-28）—— ① 明细视图行内迷你占比条填充宽抽为纯函数 `v572_detail_bar_fill_w`：常规沿用 `(条宽 × 占比).max(2)` 逐像素不变（条宽 60 / 占比 0.5 → 30；调用处 `frac > 0` 与 `fr.width() > 7` 门槛不变）；条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0；极窄条（条宽 < 2 且占比 > 0）夹到条宽，不再以最小 2px 越出条右缘；② 折线视图顶部玻璃图例条底部强调渐隐线宽抽为纯函数 `v572_line_gw`：常规沿用 `(图例条宽 × 0.42).max(16)` 逐像素不变（条宽 300 → 126；调用处 `lr.width() > 36` 门槛不变），图例条宽非有限时归最小 16，不再把 NaN 宽传入渐变矩形。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -465,7 +466,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.78 })));
                 p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.60 })));
                 if lr.width() > 36.0 {
-                    pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lr.min.x + 10.0, lr.max.y - 1.4), Vec2::new((lr.width() * 0.42).max(16.0), 1.2)), pt::a(col.accent, if dark { 0.52 } else { 0.40 }), pt::a(col.accent, 0.0));
+                    // v0.2.572：渐变线宽走纯函数 v572_line_gw（常规宽度逐像素一致，非有限宽归最小 16）。
+                    pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lr.min.x + 10.0, lr.max.y - 1.4), Vec2::new(v572_line_gw(lr.width()), 1.2)), pt::a(col.accent, if dark { 0.52 } else { 0.40 }), pt::a(col.accent, 0.0));
                 }
                 let cy = lr.center().y;
                 let bg_c = Pos2::new(lr.min.x + 12.0, cy);
@@ -635,7 +637,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     p.rect_filled(br, CornerRadius::same(2), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
                     let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
                     if frac > 0.0 {
-                        let fr = Rect::from_min_size(br.min, Vec2::new((bw * frac).max(2.0), 2.6));
+                        // v0.2.572：填充宽走纯函数 v572_detail_bar_fill_w（常规宽度逐像素一致，非有限 / 非正归 0，极窄条夹到条宽）。
+                        let fr = Rect::from_min_size(br.min, Vec2::new(v572_detail_bar_fill_w(bw, frac), 2.6));
                         pt::grad_rect_h(p, fr, pt::mix(r.color, col.surface, if dark { 0.35 } else { 0.22 }), pt::mix(r.color, Color32::WHITE, if dark { 0.20 } else { 0.04 }));
                         // v0.2.510：占比条端头补一枚高光光点（悬停略亮），与环形图例迷你占比条收口语言一致。
                         if fr.width() > 7.0 {
@@ -2207,6 +2210,26 @@ fn v571_donut_bar_fill_w(bar_w: f32, frac: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.572：明细视图行内迷你占比条填充宽 —— 常规沿用 `(条宽 × 占比).max(2)` 逐像素不变（条宽 60 / 占比 0.5 → 30；条宽 50 / 占比 0.72 → 36）；
+/// 条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 不绘制）；极窄条（条宽 < 2 且占比 > 0）夹到条宽，不再以最小 2px 越出条右缘。
+fn v572_detail_bar_fill_w(bar_w: f32, frac: f32) -> f32 {
+    if !bar_w.is_finite() || !frac.is_finite() || bar_w <= 0.0 || frac <= 0.0 {
+        return 0.0;
+    }
+    let v = (bar_w * frac).max(2.0).min(bar_w);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.572：折线视图顶部玻璃图例条底部强调渐隐线宽 —— 常规沿用 `(图例条宽 × 0.42).max(16)` 逐像素不变（条宽 300 → 126；条宽 500 → 210）；
+/// 图例条宽非有限时归最小 16，不再把 NaN 宽传入渐变矩形（调用处 `lr.width() > 36` 门槛不变）。
+fn v572_line_gw(lr_w: f32) -> f32 {
+    if !lr_w.is_finite() {
+        return 16.0;
+    }
+    let v = (lr_w * 0.42).max(16.0);
+    if v.is_finite() { v } else { 16.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2720,5 +2743,65 @@ mod tests {
         assert_eq!(v571_donut_bar_fill_w(3.0e38, f32::MAX), 3.0e38);
         // 小条宽 2、占比 0.5 → 1 托到 3 再夹到 2。
         assert_eq!(v571_donut_bar_fill_w(2.0, 0.5), 2.0);
+    }
+
+    #[test]
+    fn v572_detail_bar_fill_and_line_gw_branches() {
+        // 明细占比条填充宽：条宽 60、占比 0.5 → 30；条宽 50、占比 0.72 → 36（f32 近似）；满条 100 / 1.0 → 100。
+        assert_eq!(v572_detail_bar_fill_w(60.0, 0.5), 30.0);
+        assert!((v572_detail_bar_fill_w(50.0, 0.72) - 36.0).abs() < 1e-4);
+        assert_eq!(v572_detail_bar_fill_w(100.0, 1.0), 100.0);
+        // 下限 2：条宽 60、占比 0.02 → 1.2 托到 2；条宽 60、占比 0.03 → 1.8 托到 2；条宽 60、占比 0.04 → 2.4（大于下限，保留）；条宽 60、占比 0.25 → 15。
+        assert_eq!(v572_detail_bar_fill_w(60.0, 0.02), 2.0);
+        assert_eq!(v572_detail_bar_fill_w(60.0, 0.03), 2.0);
+        assert!((v572_detail_bar_fill_w(60.0, 0.04) - 2.4).abs() < 1e-4);
+        assert_eq!(v572_detail_bar_fill_w(60.0, 0.25), 15.0);
+        // 门槛临界：条宽 8、占比 0.25 → 2（填充宽恰为 2，调用处 > 7 只看条宽）；条宽 4、占比 0.5 → 2；条宽 2、占比 0.5 → 1 托到 2 夹到轨宽 2。
+        assert_eq!(v572_detail_bar_fill_w(8.0, 0.25), 2.0);
+        assert_eq!(v572_detail_bar_fill_w(4.0, 0.5), 2.0);
+        assert_eq!(v572_detail_bar_fill_w(2.0, 0.5), 2.0);
+        // 极窄条（条宽 < 2）：条宽 1.5、占比 0.5 → 0.75 托到 2 再夹到轨宽 1.5；条宽 1、占比 1.0 → 1。
+        assert_eq!(v572_detail_bar_fill_w(1.5, 0.5), 1.5);
+        assert_eq!(v572_detail_bar_fill_w(1.0, 1.0), 1.0);
+        // 占比 > 1（调用处已 clamp 到 [0, 1]，此处仍验证夹到轨宽）：60 / 1.5 → 90 夹到 60。
+        assert_eq!(v572_detail_bar_fill_w(60.0, 1.5), 60.0);
+        // 条宽 ≤ 0 或占比 ≤ 0 → 0。
+        assert_eq!(v572_detail_bar_fill_w(0.0, 0.5), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(-10.0, 0.5), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(60.0, 0.0), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(60.0, -0.5), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v572_detail_bar_fill_w(f32::NAN, 0.5), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(60.0, f32::NAN), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(f32::INFINITY, 0.5), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(f32::NEG_INFINITY, 0.5), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(60.0, f32::INFINITY), 0.0);
+        assert_eq!(v572_detail_bar_fill_w(60.0, f32::NEG_INFINITY), 0.0);
+        // 乘溢出：条宽 3e38、占比 1e2 → 乘积 +∞，max 仍 +∞，min 夹到条宽（有限）→ 3e38；占比 f32::MAX → 夹到 3e38。
+        assert_eq!(v572_detail_bar_fill_w(3.0e38, 1.0e2), 3.0e38);
+        assert_eq!(v572_detail_bar_fill_w(3.0e38, f32::MAX), 3.0e38);
+
+        // 图例条底部渐变线宽：条宽 300 → 300 × 0.42 = 126（f32 近似 125.99999）；条宽 500 → 210；条宽 100 → 42。
+        assert!((v572_line_gw(300.0) - 126.0).abs() < 1e-3);
+        assert_eq!(v572_line_gw(500.0), 210.0);
+        assert_eq!(v572_line_gw(100.0), 42.0);
+        // 下限临界 16：条宽 40 → 16.8（大于下限，保留，f32 近似）；条宽 38 → 15.96 托到 16；条宽 38.5 → 16.17（f32 近似）；
+        // 条宽 36.5 → 15.33 托到 16；条宽 10 → 4.2 托到 16；条宽 0 → 16。
+        assert!((v572_line_gw(40.0) - 16.8).abs() < 1e-3);
+        assert_eq!(v572_line_gw(38.0), 16.0);
+        assert!((v572_line_gw(38.5) - 16.17).abs() < 1e-3);
+        assert_eq!(v572_line_gw(36.5), 16.0);
+        assert_eq!(v572_line_gw(10.0), 16.0);
+        assert_eq!(v572_line_gw(0.0), 16.0);
+        // 负宽（反转 / 异常）→ 最小 16。
+        assert_eq!(v572_line_gw(-50.0), 16.0);
+        assert_eq!(v572_line_gw(-3.0e38), 16.0);
+        // 非有限输入一律归最小 16。
+        assert_eq!(v572_line_gw(f32::NAN), 16.0);
+        assert_eq!(v572_line_gw(f32::INFINITY), 16.0);
+        assert_eq!(v572_line_gw(f32::NEG_INFINITY), 16.0);
+        // 有限大值不溢出：条宽 3e38 → 3e38 × 0.42 = 1.26e38（有限）；f32::MAX × 0.42 有限 ≈ 1.429e38。
+        assert!((v572_line_gw(3.0e38) - 3.0e38 * 0.42).abs() < 1.0e32);
+        assert!((v572_line_gw(f32::MAX) - (f32::MAX * 0.42)).abs() < 1.0e32);
     }
 }

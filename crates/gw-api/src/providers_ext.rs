@@ -73,10 +73,18 @@ fn clean_inputs(raw: Value) -> Result<Value, Response> {
     }
 }
 
+/// v0.2.572：providers 的 flow ID 归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，
+/// 再 trim（与 v0.2.567 `clean_key` 的单 BOM 容错口径一致；`clean_flow` 原本不剥 BOM）。
+/// 常规输入结果与旧写法 `raw.trim()` 逐字节相同。
+fn trim_provider_input(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 /// v0.2.550：登录流程 ID 统一去首尾空白；空串或超长（>128 字符）直接 400，
 /// 避免轮询/取消时把 `"  "` 或畸形 ID 透传到 worker 再报含糊错误。
 fn clean_flow(raw: &str) -> Result<String, Response> {
-    let f = raw.trim();
+    let f = trim_provider_input(raw);
     if f.is_empty() {
         Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -435,5 +443,40 @@ mod tests {
         assert!(clean_key("\u{feff}").is_err());
         assert!(clean_key(" \u{feff} ").is_err());
         assert!(clean_key("\u{feff}\u{feff}").is_err());
+    }
+
+    // v0.2.572：flow ID 同样容忍前导 BOM（含被空白包住的情况），常规输入与旧行为一致。
+    #[test]
+    fn v572_clean_flow_strips_bom_and_keeps_limits() {
+        // 常规输入：trim 后逐字节不变。
+        assert_eq!(clean_flow("pfabc123").ok().as_deref(), Some("pfabc123"));
+        assert_eq!(clean_flow("  pfabc123 \t\n").ok().as_deref(), Some("pfabc123"));
+        // 前导 BOM（含被空白包住）被剥掉。
+        assert_eq!(clean_flow("\u{feff}pf1").ok().as_deref(), Some("pf1"));
+        assert_eq!(clean_flow(" \u{feff} pf1 \n").ok().as_deref(), Some("pf1"));
+        // 只剥一个 BOM：第二个 BOM 保留（不吞数据，也不判空）。
+        assert_eq!(clean_flow("\u{feff}\u{feff}pf1").ok().as_deref(), Some("\u{feff}pf1"));
+        assert!(clean_flow("\u{feff}\u{feff}").is_err());
+        // 空 / 空白 / 仅 BOM / BOM+空白仍是 400。
+        assert!(clean_flow("").is_err());
+        assert!(clean_flow("   ").is_err());
+        assert!(clean_flow("\u{feff}").is_err());
+        assert!(clean_flow(" \u{feff}\t").is_err());
+        // 中间 BOM 不算前导：原样保留。
+        assert_eq!(clean_flow("p\u{feff}f").ok().as_deref(), Some("p\u{feff}f"));
+        // 长度边界按剥 BOM 后的字符计：128 字节通过，129 字节拒绝；BOM 不占配额。
+        let ok128 = "f".repeat(128);
+        let long129 = "f".repeat(129);
+        assert_eq!(clean_flow(&ok128).ok().as_deref(), Some(ok128.as_str()));
+        assert_eq!(
+            clean_flow(&format!("\u{feff}{ok128}")).ok().as_deref(),
+            Some(ok128.as_str())
+        );
+        assert!(clean_flow(&long129).is_err());
+        assert!(clean_flow(&format!("\u{feff}{long129}")).is_err());
+        assert_eq!(
+            trim_provider_input("  \u{feff}abc  "),
+            "abc"
+        );
     }
 }

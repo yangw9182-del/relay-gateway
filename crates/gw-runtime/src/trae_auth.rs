@@ -709,9 +709,18 @@ fn extract_exchange_result(v: &Value) -> Result<(String, Option<String>, Option<
     Ok((token, rt, uid, label))
 }
 
+/// v0.2.572：Trae 模型名归一 —— 去首尾空白并剥掉**一层**前导 UTF-8 BOM，
+/// 再把可选的 `trae/` 前缀剥一层（如 `"\u{feff} trae/glm-5.3-max "` → `"glm-5.3-max"`）。
+/// 无 BOM 的常规输入结果与旧写法 `model.trim().strip_prefix("trae/")` 逐字节一致。
+fn trae_model_raw(model: &str) -> &str {
+    let t = model.trim();
+    let t = t.strip_prefix('\u{feff}').unwrap_or(t).trim();
+    t.strip_prefix("trae/").unwrap_or(t)
+}
+
 /// Trae SOLO `model_config` 映射。
 pub fn trae_model_config(model: &str) -> (String, String, &'static str) {
-    let raw = model.trim().strip_prefix("trae/").unwrap_or(model.trim());
+    let raw = trae_model_raw(model);
     let base = raw.strip_suffix("-max").unwrap_or(raw);
     let lower = base.to_ascii_lowercase();
     let mapped = match lower.as_str() {
@@ -784,7 +793,7 @@ pub fn prepare_trae_chat_request_ext(
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("deepseek-v4-flash");
-    let stripped = model_raw.trim().strip_prefix("trae/").unwrap_or(model_raw.trim());
+    let stripped = trae_model_raw(model_raw);
     let is_max = stripped.ends_with("-max");
     let (config_name, model_name, function) = trae_model_config(model_raw);
 
@@ -1336,7 +1345,7 @@ fn trae_v3_variables(cred_uid: &str, model: &str, prompt: &str, system: &str) ->
 /// v3 任务模型名：llm_utils_chat 用的 `-max` 后缀要剥掉，但自身名字就以 `-max`
 /// 结尾的内置模型（如 `qwen3.8-max`）保持原样，否则 Trae 不认（4001）。
 pub fn trae_v3_base_model(model_raw: &str) -> String {
-    let raw = model_raw.trim().strip_prefix("trae/").unwrap_or(model_raw.trim());
+    let raw = trae_model_raw(model_raw);
     if let Some(base) = raw.strip_suffix("-max") {
         if !trae_builtin_models().contains(&raw) {
             return base.to_string();
@@ -3397,5 +3406,45 @@ mod tests {
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].access_token, got[0].access_token);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.572：Trae 模型名容忍前导 BOM 与多余空白 ----------
+
+    #[test]
+    fn v572_trae_model_raw_trims_bom_and_prefix_once() {
+        // 算式：trim → 仅剥一个前导 U+FEFF → trim → 仅剥一层 `trae/`。
+        assert_eq!(trae_model_raw("glm-5.3"), "glm-5.3");
+        assert_eq!(trae_model_raw("  trae/glm-5.3-max  "), "glm-5.3-max");
+        assert_eq!(trae_model_raw("\u{feff}trae/deepseek-v4-pro"), "deepseek-v4-pro");
+        assert_eq!(trae_model_raw(" \u{feff} trae/GLM-5.3-MAX \n"), "GLM-5.3-MAX");
+        // `trae/` 只剥一层：`trae/trae/x` 保留第二层。
+        assert_eq!(trae_model_raw("\u{feff}trae/trae/x"), "trae/x");
+        // 只剥一个 BOM：第二个 BOM 留在模型名里（不静默吞）。
+        assert_eq!(trae_model_raw("\u{feff}\u{feff}glm-5.3"), "\u{feff}glm-5.3");
+        // 仅空白 / 仅 BOM 归为空串。
+        assert_eq!(trae_model_raw("  \t\n"), "");
+        assert_eq!(trae_model_raw("\u{feff}"), "");
+        // 中间 BOM 不受影响。
+        assert_eq!(trae_model_raw("glm\u{feff}5.3"), "glm\u{feff}5.3");
+
+        // 调用点接线：带 BOM 的 `trae/` 前缀模型与去 BOM 后的普通输入走同一映射。
+        // （`qwen3.8-max` 剥 `-max` 后落在 `qwen3.8` 兜底分支：显示 `qwen3.8`、名 `qwen3.8__dev`。）
+        let got = trae_model_config("\u{feff} trae/qwen3.8-max ");
+        assert_eq!(got.0, "qwen3.8");
+        assert_eq!(got.1, "qwen3.8__dev");
+        assert_eq!(got.2, "solo_work_lite");
+        let plain = trae_model_config("qwen3.8-max");
+        assert_eq!(got, plain);
+        // `-max` 仍从未知模型末尾剥掉（旧行为不变）。
+        assert_eq!(
+            trae_model_config("\u{feff}trae/Unknown-Model-max").0,
+            "Unknown-Model"
+        );
+        // v3 基础模型：去掉 `trae/` 与未知模型的 `-max`；内置 `qwen3.8-max` 保持原样。
+        assert_eq!(trae_v3_base_model("\u{feff}trae/deepseek-v4.1-flash-max"), "deepseek-v4.1-flash");
+        assert_eq!(trae_v3_base_model("\u{feff} trae/qwen3.8-max "), "qwen3.8-max");
+        // 普通无 BOM 输入与旧口径一致。
+        assert_eq!(trae_v3_base_model("trae/deepseek-v4-pro"), "deepseek-v4-pro");
+        assert_eq!(trae_v3_base_model("  glm-5.3-max  "), "glm-5.3");
     }
 }

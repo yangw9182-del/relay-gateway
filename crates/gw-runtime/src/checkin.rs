@@ -537,9 +537,16 @@ fn day_prefix(s: &str) -> &str {
     }
 }
 
+/// v0.2.572：日期文本解析前归一 —— 去首尾空白并剥掉一个前导 UTF-8 BOM
+/// （Windows 记事本写回的 `_ck_*.json` / `humi.json` 常见），常规输入逐字节不变。
+fn trim_day_input(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 /// 把 `"YYYY-MM-DD"`（或 `"YYYY-MM-DD HH:MM:SS"`）解析成本地零点 epoch 秒。
 pub fn parse_day_secs(s: &str) -> Option<i64> {
-    let d = day_prefix(s.trim());
+    let d = day_prefix(trim_day_input(s));
     if d.len() < 10 {
         return None;
     }
@@ -3688,5 +3695,37 @@ mod tests {
         assert_eq!(site_type_lower("\u{feff}  NewAPI  "), "newapi");
         // 只剥一个 BOM：第二个 BOM 不是空白，保留为原字符（非 ASCII 字母），不吞数据。
         assert_eq!(site_type_lower("\u{feff}\u{feff}newapi"), "\u{feff}newapi");
+    }
+
+    // ---------- v0.2.572：日期文本容忍前导 BOM（与 site_type_lower 同口径） ----------
+
+    #[test]
+    fn v572_parse_day_secs_strips_bom_and_outer_ws() {
+        // 算式：trim → 仅剥一个前导 U+FEFF → trim；与无 BOM 输入得同一零点 epoch。
+        assert_eq!(trim_day_input("2026-12-20"), "2026-12-20");
+        assert_eq!(trim_day_input("  \t2026-12-20 09:00:00 \n"), "2026-12-20 09:00:00");
+        assert_eq!(trim_day_input("\u{feff}2026-12-20"), "2026-12-20");
+        assert_eq!(trim_day_input(" \u{feff} 2026-12-20 09:00:00 \n"), "2026-12-20 09:00:00");
+        // 只剥一个 BOM：第二个 BOM 留在串里，交给日期解析判无效（不静默吞数据）。
+        assert_eq!(trim_day_input("\u{feff}\u{feff}2026-12-20"), "\u{feff}2026-12-20");
+        assert_eq!(trim_day_input("  "), "");
+        assert_eq!(trim_day_input("\u{feff}"), "");
+        assert_eq!(trim_day_input("\u{feff}   "), "");
+
+        // 接线：带 BOM 的日期与普通日期解析出同一个 epoch。
+        let plain = parse_day_secs("2026-12-20");
+        assert!(plain.is_some());
+        assert_eq!(parse_day_secs("\u{feff}2026-12-20"), plain);
+        assert_eq!(parse_day_secs("  \u{feff} 2026-12-20 23:59:59 \r\n"), plain);
+        // 输出范围：本地零点，与同一天任意时刻文本等价，且比次日零点早 86400 秒。
+        assert_eq!(parse_day_secs("\u{feff}2026-12-20 12:00:00"), plain);
+        let next = parse_day_secs("\u{feff}2026-12-21").unwrap();
+        assert_eq!(next - plain.unwrap(), 86_400);
+        // 仅 BOM / 空白 / 双 BOM / 非日期仍是 None。
+        assert_eq!(parse_day_secs("\u{feff}"), None);
+        assert_eq!(parse_day_secs("  \u{feff}  "), None);
+        assert_eq!(parse_day_secs("\u{feff}\u{feff}2026-12-20"), None);
+        assert_eq!(parse_day_secs("\u{feff}bad"), None);
+        assert_eq!(parse_day_secs("2026-12-2\u{feff}"), None);
     }
 }

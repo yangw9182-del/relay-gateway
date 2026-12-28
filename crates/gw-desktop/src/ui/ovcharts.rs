@@ -1,4 +1,15 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.572：图表第七十六轮低风险打磨（复核 v0.2.571 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.571 未回退：chart_w_cap（约 L1290）、donut_inner_w（约 L1301）均在原位、行为不变；
+//! - 柱状图（vbar）X 轴标签截断预算抽成纯函数 vbar_x_lab_budget：max(budget − 2, 8)；budget 非有限或结果非有限回落 8px
+//!   （旧式 NaN 经 max(10) 透传 NaN 预算、−Inf 得 8 但 +Inf 把 +Inf 预算带进 fit_text 与实测宽复检）；vbar 改走该函数，常规有限 budget 逐位不变；
+//! - 环形图（donut）中心主读数 / 悬停读数字号上限抽成纯函数 donut_main_sz：((radius × k).clamp(11, 19))，k 为主读数 0.44 / 悬停读数 0.42；
+//!   radius / k 非有限或乘积溢出非有限回落 11px（旧式 NaN 经 clamp 透传 NaN 字号、+Inf 得 19px）；donut 两处改走该函数，常规有限半径逐位不变；
+//! - 柱状图（vbar）柱顶圆角半径抽成纯函数 vbar_top_rr：min((bw × 0.32).clamp(1.5, 5.0), h × 0.5)；
+//!   bw / h 非有限或结果非有限回落 1.5px（旧式 NaN 经 clamp 透传并转 u8 饱和为 0、+Inf 得 5.0）；vbar 改走该函数，常规有限柱宽 / 柱高逐位不变；
+//! - 数值徽标（badge_max）有限宽路径文案截断预算抽成纯函数 badge_budget：max(max_w − 16, 8)；max_w 非有限回落 8px
+//!   （旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；badge_max 改走该函数，常规有限 max_w 逐位不变；
+//! - 新增纯逻辑单测 2 项 v572_badge_budget_and_donut_main_sz_bounds / v572_vbar_top_rr_and_x_lab_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.564：图表第六十八轮低风险打磨（复核 v0.2.563 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.563 未回退：p95_tag_geom（约 L2812）、empty_aura_rxy（约 L3384）均在原位、行为不变；
 //! - 读数条 stat_strip 项间距 / 紧排判定抽成纯函数 stat_strip_spacing（首项 0；之后宽严格 < 64px 取 8、否则 15）与 stat_strip_tight
@@ -1306,6 +1317,53 @@ fn donut_inner_w(radius: f32, sw: f32) -> f32 {
     if w.is_finite() { w } else { 16.0 }
 }
 
+/// v0.2.572：柱状图（vbar）X 轴标签截断预算（纯逻辑，便于极窄槽位回归）—— max(budget − 2, 8)；
+/// budget 非有限或结果非有限回落 8px（旧式 NaN 经 max(10) 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检；
+/// −Inf 旧式得 8 与本函数一致）。常规有限 budget（含 −Inf 同档的极小值夹到下限 8）与 vbar 旧内联逐位一致。
+fn vbar_x_lab_budget(budget: f32) -> f32 {
+    if !budget.is_finite() {
+        return 8.0;
+    }
+    let b = (budget - 2.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.572：环形图（donut）中心主读数 / 悬停读数字号上限（纯逻辑，便于极小半径环回归）——
+/// (radius × k).clamp(11, 19)，k 为主读数 0.44 / 悬停读数 0.42；radius / k 非有限或乘积溢出非有限回落 11px
+/// （旧式 NaN 经 clamp 透传 NaN 字号、+Inf 得 19px）。常规有限半径（含低于 11px 字号下限同样夹到 11）与 donut 两处旧内联逐位一致。
+fn donut_main_sz(radius: f32, k: f32) -> f32 {
+    if !radius.is_finite() || !k.is_finite() {
+        return 11.0;
+    }
+    let p = radius * k;
+    if !p.is_finite() {
+        return 11.0;
+    }
+    p.clamp(11.0, 19.0)
+}
+
+/// v0.2.572：柱状图（vbar）柱顶圆角半径（纯逻辑，便于极窄柱 / 极矮柱退化回归）——
+/// min((bw × 0.32).clamp(1.5, 5.0), h × 0.5)；bw / h 非有限或结果非有限回落 1.5px
+/// （旧式 NaN 经 clamp 透传 NaN 圆角并转 u8 饱和为 0、+Inf 得 5.0）。常规有限柱宽 / 柱高（含极矮柱圆角随 h 折半）与 vbar 旧内联逐位一致。
+fn vbar_top_rr(bw: f32, h: f32) -> f32 {
+    if !bw.is_finite() || !h.is_finite() {
+        return 1.5;
+    }
+    let r = (bw * 0.32).clamp(1.5, 5.0).min(h * 0.5);
+    if r.is_finite() { r } else { 1.5 }
+}
+
+/// v0.2.572：数值徽标（badge_max）有限宽路径文案截断预算（纯逻辑，便于极窄卡回归）—— max(max_w − 16, 8)；
+/// max_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）。
+/// 常规有限 max_w（含低于 24px 极窄路径同样夹到下限 8）与 badge_max 旧内联逐位一致。
+fn badge_budget(max_w: f32) -> f32 {
+    if !max_w.is_finite() {
+        return 8.0;
+    }
+    let b = (max_w - 16.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
     if rows.is_empty() || rect.height() < 12.0 || rect.width() < 80.0 || row_h < 6.0 {
@@ -1961,7 +2019,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let dimmed = hovered.is_some() && !is_hov;
         if h > 0.0 {
             let br = Rect::from_min_max(Pos2::new(cx - bw / 2.0, base_y - h), Pos2::new(cx + bw / 2.0, base_y));
-            let rr = (bw * 0.32).clamp(1.5, 5.0).min(h * 0.5);
+            // v0.2.572：柱顶圆角半径走纯函数 vbar_top_rr（常规有限柱宽 / 柱高逐位不变；非有限回落 1.5px）。
+            let rr = vbar_top_rr(bw, h);
             let cr = CornerRadius { nw: rr.round() as u8, ne: rr.round() as u8, sw: 0, se: 0 };
             let is_peak = peak_idx == Some(i);
             let base_c = r.color;
@@ -2143,7 +2202,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             };
             // v0.2.539：极窄槽（抽稀步距 < 23px，预算下限 8px）下 fit_text 保底「单字 + …」约 21px 仍宽于裁剪窗被右缘切半截 →
             // 截断结果按实测宽复检，仍超预算则省略该 X 轴标签；常规宽度（标签完整或正常截断 ≤ 预算）像素不变。
-            let lab_budget: f32 = budget.max(10.0) - 2.0;
+            // v0.2.572：X 轴标签预算走纯函数 vbar_x_lab_budget（常规有限步距逐位不变；非有限回落 8px）。
+            let lab_budget: f32 = vbar_x_lab_budget(budget);
             let lab_raw = super::ov::fit_text(p, &r.label, lab_budget, &f_lab);
             let lab: String = if pt::tw(p, &lab_raw, &f_lab) <= lab_budget { lab_raw } else { String::new() };
             // 裁剪窗：对齐侧不外溢到图表矩形之外
@@ -2665,7 +2725,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         let dy = -2.5 * any_hw;
         if !center_main.is_empty() {
             // v0.2.503: 小半径环（如健康度卡片）先自动缩小字号放下完整读数，实在放不下才省略。
-            let mut sz = (radius * 0.44).clamp(11.0, 19.0);
+            // v0.2.572：主读数字号上限走纯函数 donut_main_sz（常规有限半径逐位不变；非有限回落 11px）。
+            let mut sz = donut_main_sz(radius, 0.44);
             loop {
                 let f = pt::bold_font(sz);
                 if sz <= 8.5 || pt::tw(p, center_main, &f) <= inner_w {
@@ -2703,7 +2764,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         if hov_a > 0.01 {
             let dy = 2.5 * (1.0 - hov_a);
             let vtxt = crate::paint::fmt_compact(v);
-            let mut sz = (radius * 0.42).clamp(11.0, 19.0);
+            // v0.2.572：悬停读数字号上限走纯函数 donut_main_sz（常规有限半径逐位不变；非有限回落 11px）。
+            let mut sz = donut_main_sz(radius, 0.42);
             loop {
                 let f = pt::bold_font(sz);
                 if sz <= 9.5 || pt::tw(p, &vtxt, &f) <= inner_w {
@@ -3907,7 +3969,8 @@ pub(super) fn badge_max(p: &Painter, x: f32, cy: f32, max_w: f32, text: &str, fg
     let show: String = if !max_w.is_finite() || tw + 16.0 <= max_w {
         text.to_string()
     } else {
-        let bud: f32 = (max_w - 16.0).max(8.0);
+        // v0.2.572：徽标文案截断预算走纯函数 badge_budget（常规有限 max_w 逐位不变；非有限回落 8px）。
+        let bud: f32 = badge_budget(max_w);
         let raw = super::ov::fit_text(p, text, bud, &f);
         if pt::tw(p, &raw, &f) <= bud { raw } else { String::new() }
     };
@@ -5170,5 +5233,104 @@ mod tests {
         // 溢出：radius = f32::MAX、sw = 6 → radius − 3 ≈ f32::MAX，× 2 溢出 +Inf → 回落 16；radius = f32::MAX、sw = −f32::MAX → 差溢出 +Inf → 16。
         assert_eq!(donut_inner_w(f32::MAX, 6.0), 16.0);
         assert_eq!(donut_inner_w(f32::MAX, -f32::MAX), 16.0);
+    }
+
+    #[test]
+    fn v572_badge_budget_and_donut_main_sz_bounds() {
+        // badge_budget：常规有限 max_w —— 92 − 16 = 76；40 − 16 = 24；恰在 24 下限 24 − 16 = 8；
+        // 放宽 25 − 16 = 9。
+        assert_eq!(badge_budget(92.0), 76.0);
+        assert_eq!(badge_budget(40.0), 24.0);
+        assert_eq!(badge_budget(24.0), 8.0);
+        assert_eq!(badge_budget(25.0), 9.0);
+        // 极窄 / 负宽：max_w 16 → 0 夹到 8；max_w 8 → −8 夹到 8；max_w 0 → −16 夹到 8；max_w −5 → −21 夹到 8。
+        assert_eq!(badge_budget(16.0), 8.0);
+        assert_eq!(badge_budget(8.0), 8.0);
+        assert_eq!(badge_budget(0.0), 8.0);
+        assert_eq!(badge_budget(-5.0), 8.0);
+        // 小数：33.5 − 16 = 17.5 原样；23.5 − 16 = 7.5 夹到 8。
+        assert!((badge_budget(33.5) - 17.5).abs() < 1e-5);
+        assert_eq!(badge_budget(23.5), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(badge_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 16 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(badge_budget(f32::MAX), f32::MAX);
+        assert_eq!(badge_budget(-f32::MAX), 8.0);
+
+        // donut_main_sz：常规有限 —— radius 30、k 0.44 → 13.2；radius 30、k 0.42 → 12.6；
+        // radius 20、k 0.44 → 8.8 夹到下限 11；radius 26、k 0.42 → 10.92 夹到下限 11。
+        assert!((donut_main_sz(30.0, 0.44) - 13.2).abs() < 1e-5);
+        assert!((donut_main_sz(30.0, 0.42) - 12.6).abs() < 1e-5);
+        assert_eq!(donut_main_sz(20.0, 0.44), 11.0);
+        assert_eq!(donut_main_sz(26.0, 0.42), 11.0);
+        // 上限：radius 40、k 0.44 → 17.6 原样；radius 50、k 0.44 → 22.0 夹到 19；radius 50、k 0.42 → 21.0 夹到 19。
+        assert!((donut_main_sz(40.0, 0.44) - 17.6).abs() < 1e-5);
+        assert_eq!(donut_main_sz(50.0, 0.44), 19.0);
+        assert_eq!(donut_main_sz(50.0, 0.42), 19.0);
+        // 负半径 / 负系数：乘积非正 → 夹到下限 11。
+        assert_eq!(donut_main_sz(-20.0, 0.44), 11.0);
+        assert_eq!(donut_main_sz(30.0, -1.0), 11.0);
+        assert_eq!(donut_main_sz(0.0, 0.44), 11.0);
+        // 非有限：radius 或 k 任一 NaN / ±Inf 一律回落 11px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(donut_main_sz(v, 0.44), 11.0);
+            assert_eq!(donut_main_sz(30.0, v), 11.0);
+        }
+        // 溢出：radius = f32::MAX、k 0.44 → 乘积 +Inf → 回落 11；radius = f32::MAX、k = f32::MAX → 乘积 +Inf → 11。
+        assert_eq!(donut_main_sz(f32::MAX, 0.44), 11.0);
+        assert_eq!(donut_main_sz(f32::MAX, f32::MAX), 11.0);
+        // 极值有限：radius = f32::MAX、k 0 → 0 → 夹到 11。
+        assert_eq!(donut_main_sz(f32::MAX, 0.0), 11.0);
+    }
+
+    #[test]
+    fn v572_vbar_top_rr_and_x_lab_budget_bounds() {
+        // vbar_top_rr：常规有限 —— bw 12、h 100 → 3.84 原样（< 5.0、< 50）；
+        // bw 20、h 100 → 6.4 夹到 5.0；bw 3、h 50 → 0.96 夹到下限 1.5。
+        assert!((vbar_top_rr(12.0, 100.0) - 3.84).abs() < 1e-5);
+        assert_eq!(vbar_top_rr(20.0, 100.0), 5.0);
+        assert_eq!(vbar_top_rr(3.0, 50.0), 1.5);
+        // 极矮柱：h × 0.5 主导 —— bw 12、h 4 → min(3.84, 2.0) = 2.0；bw 20、h 2 → min(5.0, 1.0) = 1.0；
+        // bw 20、h 0 → min(5.0, 0.0) = 0.0。
+        assert_eq!(vbar_top_rr(12.0, 4.0), 2.0);
+        assert_eq!(vbar_top_rr(20.0, 2.0), 1.0);
+        assert_eq!(vbar_top_rr(20.0, 0.0), 0.0);
+        // 负柱高 / 负宽：h −10 → min(3.84, −5.0) = −5.0 原样；bw −4 → −1.28 夹到 1.5，h 100 → 1.5。
+        assert_eq!(vbar_top_rr(12.0, -10.0), -5.0);
+        assert_eq!(vbar_top_rr(-4.0, 100.0), 1.5);
+        // 非有限：bw 或 h 任一 NaN / ±Inf 一律回落 1.5px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(vbar_top_rr(v, 100.0), 1.5);
+            assert_eq!(vbar_top_rr(12.0, v), 1.5);
+        }
+        // 极值有限：bw = f32::MAX → 乘积 +Inf → clamp 上限 5.0，min(5.0, h×0.5)，h 100 → 5.0；
+        // bw = 12、h = f32::MAX → min(3.84, 1.701e38) = 3.84；bw = −f32::MAX → 乘积 −Inf → clamp 1.5；
+        // h = −f32::MAX → h × 0.5 = −1.701e38 仍有限，min(3.84, −1.701e38) = −f32::MAX × 0.5 原样（调用方仅在 h > 0 时使用，且转 u8 饱和为 0）。
+        assert_eq!(vbar_top_rr(f32::MAX, 100.0), 5.0);
+        assert!((vbar_top_rr(12.0, f32::MAX) - 3.84).abs() < 1e-5);
+        assert_eq!(vbar_top_rr(-f32::MAX, 100.0), 1.5);
+        assert_eq!(vbar_top_rr(12.0, -f32::MAX), -f32::MAX * 0.5);
+
+        // vbar_x_lab_budget：常规有限 budget —— 96 − 2 = 94；40 − 2 = 38；10 − 2 = 8 恰在下限；
+        // 9.5 − 2 = 7.5 夹到 8；20 − 2 = 18。
+        assert_eq!(vbar_x_lab_budget(96.0), 94.0);
+        assert_eq!(vbar_x_lab_budget(40.0), 38.0);
+        assert_eq!(vbar_x_lab_budget(10.0), 8.0);
+        assert_eq!(vbar_x_lab_budget(9.5), 8.0);
+        assert_eq!(vbar_x_lab_budget(20.0), 18.0);
+        // 极小 / 负预算：0 − 2 = −2 夹到 8；−10 − 2 = −12 夹到 8。
+        assert_eq!(vbar_x_lab_budget(0.0), 8.0);
+        assert_eq!(vbar_x_lab_budget(-10.0), 8.0);
+        // 小数：30.5 − 2 = 28.5 原样。
+        assert!((vbar_x_lab_budget(30.5) - 28.5).abs() < 1e-5);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(vbar_x_lab_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 2 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(vbar_x_lab_budget(f32::MAX), f32::MAX);
+        assert_eq!(vbar_x_lab_budget(-f32::MAX), 8.0);
     }
 }

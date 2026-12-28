@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.572：图表第七十六轮低风险打磨（复核 v0.2.571 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.571 未回退：detail_cell_budget（约 L1782）、health_top_hit_hh（约 L1793）均在原位、行为不变；
+//! - traffic 明细空行态 / 行尾脚注宽度预算抽成纯函数 detail_note_budget：max(body_w − 16, 8)；body_w 非有限或结果非有限回落 8px
+//!   （旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；明细两处改走该函数，常规有限宽逐位不变；
+//! - health 顶部环区高度抽成纯函数 health_top_h：base_top.min(max(body_h − 58, 56))；base_top / body_h 非有限或结果非有限回落 56px
+//!   （旧式 NaN 经 max 透传 NaN 环区高、+Inf 由 base_top 主导仍可能带进 NaN 环心坐标）；health 改走该函数，常规有限输入逐位不变；
+//! - traffic 环形脚注 / 折线脚注成功率抽成纯函数 foot_rate_pct：clamp(100 − fail_pct, 0, 100)；fail_pct 非有限回落 0
+//!   （旧式 NaN 经 clamp 透传 NaN 读数、+Inf 得 0 / −Inf 得 100）；两处脚注统一改走该函数，常规有限输入逐位不变；
+//! - health 旁注地区占比条填充宽抽成纯函数 geo_bar_fill_w：max(track_w × clamp(n / mx, 0, 1), 2.5)；任一输入非有限回落 0
+//!   （旧式 NaN 经 max 透传 NaN 条宽）；health Top 5 地区改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v572_detail_note_budget_and_health_top_h_bounds / v572_foot_rate_pct_and_geo_bar_fill_w_bounds，不引入 egui 运行期依赖。
 //! v0.2.564：图表第六十八轮低风险打磨（复核 v0.2.563 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.563 未回退：traffic_tip_half_l（约 L1390）、traffic_tip_half_r（约 L1400）、ops_side_vt_budget（约 L1410）、
 //!   ops_side_k_budget（约 L1419）、ops_grid_cols（约 L1427）均在原位、行为不变；
@@ -1798,6 +1809,56 @@ fn health_top_hit_hh(row_h: f32) -> f32 {
     if h.is_finite() { h } else { 4.5 }
 }
 
+/// v0.2.572：traffic 明细空行态 / 行尾脚注宽度预算（纯逻辑，便于极窄内容区回归）—— max(body_w − 16, 8)；
+/// body_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）。
+/// 常规有限 body_w（含低于 24px 极窄内容区同样夹到下限 8）与明细两处旧内联逐位一致。
+fn detail_note_budget(body_w: f32) -> f32 {
+    if !body_w.is_finite() {
+        return 8.0;
+    }
+    let b = (body_w - 16.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.572：health 顶部环区高度（纯逻辑，便于极矮卡退化回归）——
+/// base_top.min(max(body_h − 58, 56))；base_top / body_h 非有限或结果非有限回落 56px
+/// （旧式 NaN 经 max 透传 NaN 环区高、+Inf 由 base_top 主导仍可能带进 NaN 环心坐标）。
+/// 常规有限输入（body_h ≥ 114 时与旧式完全一致）与 health 旧内联逐位一致。
+fn health_top_h(base_top: f32, body_h: f32) -> f32 {
+    if !base_top.is_finite() || !body_h.is_finite() {
+        return 56.0;
+    }
+    let h = base_top.min((body_h - 58.0).max(56.0));
+    if h.is_finite() { h } else { 56.0 }
+}
+
+/// v0.2.572：脚注成功率（纯逻辑，便于失败率越界 / 非有限回归）—— clamp(100 − fail_pct, 0, 100)；
+/// fail_pct 非有限回落 0（旧式 NaN 经 clamp 透传 NaN 读数、+Inf 得 0、−Inf 得 100）；
+/// 常规有限 fail_pct（含越界值同样夹到 0 / 100）与 traffic 环形 / 折线脚注旧内联逐位一致。
+fn foot_rate_pct(fail_pct: f32) -> f32 {
+    if !fail_pct.is_finite() {
+        return 0.0;
+    }
+    let r = (100.0 - fail_pct).clamp(0.0, 100.0);
+    if r.is_finite() { r } else { 0.0 }
+}
+
+/// v0.2.572：health 旁注地区占比条填充宽（纯逻辑，便于极窄轨道 / 退化占比回归）——
+/// max(track_w × clamp(n / mx, 0, 1), 2.5)；track_w / n / mx 任一非有限、mx ≤ 0 或结果非有限回落 0
+/// （旧式 NaN 经 max 透传 NaN 条宽、mx 为 0 时 0 / 0 = NaN、负 mx 得负占比夹 0 后仍画 2.5px 假条）。
+/// 常规有限输入（mx > 0）与 health Top 5 地区旧内联逐位一致。
+fn geo_bar_fill_w(track_w: f32, n: f64, mx: f64) -> f32 {
+    if !track_w.is_finite() || !n.is_finite() || !mx.is_finite() || mx <= 0.0 {
+        return 0.0;
+    }
+    let frac = (n / mx).clamp(0.0, 1.0) as f32;
+    if !frac.is_finite() {
+        return 0.0;
+    }
+    let w = (track_w * frac).max(2.5);
+    if w.is_finite() { w } else { 0.0 }
+}
+
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
 fn ops_grid_cols(avail_w: f32) -> usize {
     if avail_w >= 880.0 {
@@ -2328,7 +2389,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 常规 / 宽布局沿用「成功 x% / 失败 y%」完整文案与双信标。
                 let narrow_d = body.width() < 230.0;
                 // v0.2.520：脚注成功率按 100 - fail_pct 推导，与同行的失败率互补为 100%，不改动 rate 本身（环形中心 / 读数条阈值仍用 rate）。
-                let foot_rate = (100.0 - fail_pct).clamp(0.0, 100.0);
+                // v0.2.572：脚注成功率走纯函数 foot_rate_pct（常规有限输入逐位不变；非有限回落 0）。
+                let foot_rate = foot_rate_pct(fail_pct);
                 let seg_ok = if narrow_d { format!("成 {:.0}%", foot_rate) } else { format!("成功 {:.1}%", foot_rate) };
                 // v0.2.519：脚注失败率与读数条共用 fail_pct（已有 100 - rate 兜底，并对 0–100 夹紧）。
                 let seg_fail = if narrow_d {
@@ -2575,7 +2637,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     // 仍超预算则省略提示（不留半截文字）；常规宽度像素不变。
                     let emsg = if buckets.is_empty() { "暂无时间桶数据" } else { "当前窗口内暂无可展示的请求明细" };
                     let ef = pt::ui_font(11.0);
-                    let empty_bud: f32 = (body.width() - 16.0).max(8.0);
+                    // v0.2.572：空行态宽度预算走纯函数 detail_note_budget（常规有限宽逐位不变；非有限回落 8px）。
+                    let empty_bud: f32 = detail_note_budget(body.width());
                     let etxt_raw = fit_text(p, emsg, empty_bud, &ef);
                     let etxt: String = if pt::tw(p, &etxt_raw, &ef) <= empty_bud { etxt_raw } else { String::new() };
                     if !etxt.is_empty() {
@@ -2591,7 +2654,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 显式预算 foot_bud: f32 按实测宽复检，仍超预算则省略脚注（不画半截文字）；常规宽度像素不变。
                 let ny = (yy + 2.0).min(body.max.y - 4.0);
                 let of = pt::ui_font(10.0);
-                let foot_bud: f32 = (body.width() - 16.0).max(8.0);
+                // v0.2.572：行尾脚注宽度预算走纯函数 detail_note_budget（常规有限宽逐位不变；非有限回落 8px）。
+                let foot_bud: f32 = detail_note_budget(body.width());
                 let otxt_raw = fit_text(p, &format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), foot_bud, &of);
                 let otxt: String = if pt::tw(p, &otxt_raw, &of) <= foot_bud { otxt_raw } else { String::new() };
                 if !otxt.is_empty() {
@@ -2786,7 +2850,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let rw = if last_txt.is_empty() { 0.0 } else { pt::tw(p, &last_txt, &ff) };
                 let narrow_foot = body.width() < 300.0;
                 // v0.2.520：脚注成功率按 100 - fail_pct 推导，与失败率互补为 100%（旧后端 success_pct / error_pct 不同源时不再自相矛盾）。
-                let foot_rate = (100.0 - fail_pct).clamp(0.0, 100.0);
+                // v0.2.572：脚注成功率走纯函数 foot_rate_pct（常规有限输入逐位不变；非有限回落 0）。
+                let foot_rate = foot_rate_pct(fail_pct);
                 let full_left = if narrow_foot {
                     format!("成功率 {foot_rate:.1}% · 共 {} 次", fmt_int(total as i64))
                 } else {
@@ -3208,7 +3273,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // 「分隔线 → 标题 → 首行」的间距一并收紧，把高度让给 Top 列表；行距仍按剩余高度自适应（见下）。
             let tight = body.height() < 180.0;
             let base_top = if show_small { 78.0f32 } else if tight { 66.0 } else { ring_txt_h.max(63.0) };
-            let top_h = base_top.min((body.height() - 58.0).max(56.0));
+            // v0.2.572：顶部环区高度走纯函数 health_top_h（常规有限高度逐位不变；非有限回落 56px）。
+            let top_h = health_top_h(base_top, body.height());
             // 是否真正画分隔线（与下方绘制判定一致）：内容太矮（如卡高 56px）时不画线也不画 Top 列表，只展示环 + 图例。
             let show_top_list = top_h + 30.0 < body.height() - 2.0;
             let div_y = body.min.y + top_h;
@@ -3387,7 +3453,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     if tx1 > tx0 {
                         let trk = Rect::from_min_max(Pos2::new(tx0, by - 2.0), Pos2::new(tx1, by + 2.0));
                         p.rect_filled(trk, CornerRadius::same(2), pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.06 }));
-                        let wfill = ((tx1 - tx0) * (n / mx_n).clamp(0.0, 1.0) as f32).max(2.5);
+                        // v0.2.572：占比条填充宽走纯函数 geo_bar_fill_w（常规有限输入逐位不变；非有限 / 退化回落 0）。
+                        let wfill = geo_bar_fill_w(tx1 - tx0, n, mx_n);
                         let bar = Rect::from_min_max(Pos2::new(tx0, by - 2.0), Pos2::new(tx0 + wfill, by + 2.0));
                         p.rect_filled(bar, CornerRadius::same(2), pt::a(col.accent, 0.85));
                     }
@@ -4789,5 +4856,114 @@ mod tests {
         // 极值有限：f32::MAX × 0.5 = 1.701e38 仍有限 → 夹到上限 7.0；−f32::MAX → 夹到下限 4.5。
         assert_eq!(health_top_hit_hh(f32::MAX), 7.0);
         assert_eq!(health_top_hit_hh(-f32::MAX), 4.5);
+    }
+
+    #[test]
+    fn v572_detail_note_budget_and_health_top_h_bounds() {
+        // detail_note_budget：常规有限 body_w —— 400 − 16 = 384；120 − 16 = 104；恰在 24 下限 24 − 16 = 8；
+        // 放宽 25 − 16 = 9。
+        assert_eq!(detail_note_budget(400.0), 384.0);
+        assert_eq!(detail_note_budget(120.0), 104.0);
+        assert_eq!(detail_note_budget(24.0), 8.0);
+        assert_eq!(detail_note_budget(25.0), 9.0);
+        // 极窄 / 负宽：16 → 0 夹到 8；8 → −8 夹到 8；0 → −16 夹到 8；−5 → −21 夹到 8。
+        assert_eq!(detail_note_budget(16.0), 8.0);
+        assert_eq!(detail_note_budget(8.0), 8.0);
+        assert_eq!(detail_note_budget(0.0), 8.0);
+        assert_eq!(detail_note_budget(-5.0), 8.0);
+        // 小数：100.5 − 16 = 84.5 原样；23.5 − 16 = 7.5 夹到 8。
+        assert!((detail_note_budget(100.5) - 84.5).abs() < 1e-5);
+        assert_eq!(detail_note_budget(23.5), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(detail_note_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 16 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(detail_note_budget(f32::MAX), f32::MAX);
+        assert_eq!(detail_note_budget(-f32::MAX), 8.0);
+
+        // health_top_h：常规有限 —— base_top 78、body_h 250 → min(78, max(192, 56)) = min(78, 192) = 78；
+        // base_top 72、body_h 170 → min(72, max(112, 56)) = min(72, 112) = 72；
+        // 矮卡 base_top 78、body_h 130 → min(78, max(72, 56)) = min(78, 72) = 72。
+        assert_eq!(health_top_h(78.0, 250.0), 78.0);
+        assert_eq!(health_top_h(72.0, 170.0), 72.0);
+        assert_eq!(health_top_h(78.0, 130.0), 72.0);
+        // body_h 恰在 114：114 − 58 = 56 → min(78, 56) = 56；body_h 100 → max(42, 56) = 56 → 56；
+        // body_h 0 → max(−58, 56) = 56 → 56；body_h −20 → 56 → 56。
+        assert_eq!(health_top_h(78.0, 114.0), 56.0);
+        assert_eq!(health_top_h(78.0, 100.0), 56.0);
+        assert_eq!(health_top_h(78.0, 0.0), 56.0);
+        assert_eq!(health_top_h(78.0, -20.0), 56.0);
+        // base_top 低于 56：base_top 50、body_h 250 → min(50, 192) = 50 原样；base_top 0 → 0。
+        assert_eq!(health_top_h(50.0, 250.0), 50.0);
+        assert_eq!(health_top_h(0.0, 250.0), 0.0);
+        // 小数：base_top 72.5、body_h 200 → min(72.5, 142) = 72.5 原样。
+        assert_eq!(health_top_h(72.5, 200.0), 72.5);
+        // 非有限：base_top 或 body_h 任一 NaN / ±Inf 一律回落 56px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_top_h(v, 250.0), 56.0);
+            assert_eq!(health_top_h(78.0, v), 56.0);
+        }
+        // 溢出：body_h = f32::MAX、base_top 78 → min(78, +Inf) = 78；body_h = −f32::MAX → max(−Inf, 56) = 56 → 56。
+        assert_eq!(health_top_h(78.0, f32::MAX), 78.0);
+        assert_eq!(health_top_h(78.0, -f32::MAX), 56.0);
+        // base_top = f32::MAX、body_h 250 → min(+Inf, 192) = 192 原样。
+        assert_eq!(health_top_h(f32::MAX, 250.0), 192.0);
+    }
+
+    #[test]
+    fn v572_foot_rate_pct_and_geo_bar_fill_w_bounds() {
+        // foot_rate_pct：常规有限 —— 100 − 0 = 100；100 − 2.5 = 97.5；100 − 100 = 0；
+        // 越界：fail_pct −5 → 105 夹到 100；fail_pct 120 → −20 夹到 0。
+        assert_eq!(foot_rate_pct(0.0), 100.0);
+        assert!((foot_rate_pct(2.5) - 97.5).abs() < 1e-5);
+        assert_eq!(foot_rate_pct(100.0), 0.0);
+        assert_eq!(foot_rate_pct(-5.0), 100.0);
+        assert_eq!(foot_rate_pct(120.0), 0.0);
+        // 精确表示的小数：100 − 12.25 = 87.75 原样。
+        assert_eq!(foot_rate_pct(12.25), 87.75);
+        // 非有限：NaN / ±Inf 一律回落 0（旧式 NaN 透传 NaN、+Inf 得 0、−Inf 得 100）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(foot_rate_pct(v), 0.0);
+        }
+        // 极值有限：f32::MAX → 100 − MAX ≈ −MAX 夹到 0；−f32::MAX → 100 − (−MAX) = +MAX 夹到 100。
+        assert_eq!(foot_rate_pct(f32::MAX), 0.0);
+        assert_eq!(foot_rate_pct(-f32::MAX), 100.0);
+
+        // geo_bar_fill_w：常规有限 —— track 100、n 50、mx 100 → 100 × 0.5 = 50；
+        // track 80、n 100、mx 100 → 80 × 1.0 = 80；track 100、n 30、mx 100 → 100 × 0.3f32 ≈ 30.000002（f32 容差）。
+        assert_eq!(geo_bar_fill_w(100.0, 50.0, 100.0), 50.0);
+        assert_eq!(geo_bar_fill_w(80.0, 100.0, 100.0), 80.0);
+        assert!((geo_bar_fill_w(100.0, 30.0, 100.0) - 30.0).abs() < 1e-5);
+        // 小数：track 64、n 1、mx 4 → 64 × 0.25 = 16 原样；track 50、n 1、mx 3 → 50 × 0.3333… ≈ 16.667（f32 容差）。
+        assert_eq!(geo_bar_fill_w(64.0, 1.0, 4.0), 16.0);
+        assert!((geo_bar_fill_w(50.0, 1.0, 3.0) - 16.666_666).abs() < 1e-4);
+        // 下限：track 10、n 1、mx 100 → 10 × 0.01 = 0.1 夹到 2.5；track 0、n 50、mx 100 → 0 夹到 2.5。
+        assert_eq!(geo_bar_fill_w(10.0, 1.0, 100.0), 2.5);
+        assert_eq!(geo_bar_fill_w(0.0, 50.0, 100.0), 2.5);
+        // 逆向 / 负占比：n 120、mx 100 → 占比夹到 1.0 → 80；n −5、mx 100 → 负占比夹到 0 → 0 夹到 2.5。
+        assert_eq!(geo_bar_fill_w(80.0, 120.0, 100.0), 80.0);
+        assert_eq!(geo_bar_fill_w(80.0, -5.0, 100.0), 2.5);
+        assert_eq!(geo_bar_fill_w(-10.0, 50.0, 100.0), 2.5);
+        // 退化基准：mx 0 → 回落 0（旧式 0 / 0 = NaN 经 max 透传 NaN）；mx −100 → 回落 0（旧式仍画 2.5px 假条）。
+        assert_eq!(geo_bar_fill_w(100.0, 50.0, 0.0), 0.0);
+        assert_eq!(geo_bar_fill_w(100.0, 0.0, 0.0), 0.0);
+        assert_eq!(geo_bar_fill_w(100.0, 50.0, -100.0), 0.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(geo_bar_fill_w(v, 50.0, 100.0), 0.0);
+        }
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(geo_bar_fill_w(100.0, v, 100.0), 0.0);
+            assert_eq!(geo_bar_fill_w(100.0, 50.0, v), 0.0);
+        }
+        // 极大值：track = f32::MAX、n = mx = 1.0 → 占比 1.0 → f32::MAX × 1.0 = f32::MAX 仍有限原样；
+        // n = f64::MAX、mx = f64::MAX → 占比 1.0 → f32::MAX 原样；
+        // track 10、n = 1e-30、mx = 1.0 → 10 × 1e-30 = 1e-29 → 夹到 2.5；
+        // track = f32::MAX、n = 1.0、mx = 1e-45（极小正基准）→ n / mx = 1e45 有限超 1 → 占比夹到 1.0 → f32::MAX。
+        assert_eq!(geo_bar_fill_w(f32::MAX, 1.0, 1.0), f32::MAX);
+        assert_eq!(geo_bar_fill_w(f32::MAX, f64::MAX, f64::MAX), f32::MAX);
+        assert_eq!(geo_bar_fill_w(10.0, 1e-30, 1.0), 2.5);
+        assert_eq!(geo_bar_fill_w(f32::MAX, 1.0, 1e-45), f32::MAX);
     }
 }

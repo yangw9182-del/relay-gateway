@@ -46,6 +46,7 @@
 //! - v0.2.569：边界缺陷修补（2 处）—— ① 运维页玻璃瓦片宽抽为纯函数 `v569_tile_w`：双瓦片并排（pair = true）沿用 `((可用宽 − 间隙) × 0.5 − 22).max(200)`，单瓦片铺满沿用 `(可用宽 − 22).max(200)`，有限常规输入逐像素不变；可用宽非有限、并排时间隙非有限或结果为非有限（极大坐标相减溢出 ±∞）时归最小 200，不再把 NaN / +∞ 宽传入 micro_tile；② 外观主题预览网格单列宽抽为纯函数 `v569_gw_w`：常规沿用 `(((可用宽 − 间距 × (列数 − 1)) / 列数).floor()).max(150)` 逐像素不变；可用宽 / 间距非有限、列数为 0 或结果非有限时归最小 150，不再把 NaN / +∞ 宽传入主题卡矩形。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 侧栏底部双按钮单键宽抽为纯函数 `v570_sb_btn_w`：常规沿用 `((容器宽 − 24 − 间隙) / 2).max(0)` 逐像素不变（常规 400 宽 / 间隙 7 → 184.5），容器宽 / 间隙非有限、差溢出为 ±∞ 或结果非有限时归 0，极窄容器不再产出负宽反转矩形；② SLA T2S 分位小卡单卡宽抽为纯函数 `v570_qcard_w`：常规沿用 `((可用宽 − 15) / 4).max(44)` 逐像素不变（常规 200 → 46.25），可用宽非有限或结果为非有限时归最小 44，不再把 NaN / ±∞ 宽传入分位小卡命中框。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.571：细节打磨（2 处）—— ① 失败排行行模型名预算抽为纯函数 `v571_fail_row_name_max`（2026-12-28）：常规沿用 `(行宽 − 右列宽 300 − 20).max(40)` 逐像素不变（行宽 660 → 340），行宽 / 右列宽非有限或差溢出 ±∞ 时归最小 40，不再把 NaN / +∞ 预算传入 `ov::fit_text`；② 生态页来源统计行名称预算抽为纯函数 `v571_byp_name_bud`：常规沿用 `min(行宽 × 0.42, (行宽 − 30 − 8 − 元信息宽).max(0))` 逐像素不变（行宽 400 / 元信息 100 → 168；行宽 300 / 元信息 200 → 62），行宽 / 元信息宽非有限或中间差溢出 ±∞ 时归 0（调用处 `fit_text_right` 输出空串）。两函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.572：细节打磨（3 处，2026-12-28）—— ① 顶部搜索框输入区宽抽为纯函数 `v572_search_te_w`：常规沿用 `(快捷键胶囊左缘 − 6 − 输入区左缘).max(10)` 逐像素不变（快捷键胶囊左缘 309 / 输入区左缘 28 → 275）；胶囊左缘 / 输入区左缘非有限或差溢出 ±∞ 时归最小 10，不再把 NaN / −∞ 宽传入 `put` 文本框。② 插件市场卡片底部强调线宽抽为纯函数 `v572_card_gw`：常规沿用 `(卡片宽 − 24).max(0)` 逐像素不变（卡宽 320 → 296；调用处 `> 8` 门槛不变），非有限卡宽或差溢出 ±∞ 时归 0。③ 运维瓦片细进度条填充宽抽为纯函数 `v572_meter_fill_w`：常规沿用 `(轨宽 × 占比).max(4)` 逐像素不变（轨宽 200 / 占比 0.75 → 150；调用处 `> 0` 门槛由占比判定不变）；轨宽 < 4（占比 > 0）时夹到轨宽，不再以最小 4px 越出轨道右缘；轨宽 / 占比非有限、轨宽 ≤ 0 或占比 ≤ 0 时归 0。三函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2099,8 +2100,9 @@ impl NativeApp {
         pt::boxed(&p, kr, 5, if dark { col.surface } else { Color32::WHITE }, Stroke::new(1.0, pt::a(col.border, 0.9)));
         pt::tm(&p, kbd, kr.center().x, cy, 10.0, false, col.muted);
         let te_x = sr.min.x + 28.0;
-        let te_w = kr.min.x - 6.0 - te_x;
-        let te_rect = Rect::from_min_size(Pos2::new(te_x, cy - 11.0), Vec2::new(te_w.max(10.0), 22.0));
+        // v0.2.572：输入区宽走纯函数 v572_search_te_w（常规宽度逐像素一致，非有限 / 溢出归最小 10）。
+        let te_w = v572_search_te_w(kr.min.x, te_x);
+        let te_rect = Rect::from_min_size(Pos2::new(te_x, cy - 11.0), Vec2::new(te_w, 22.0));
         let te = ui.put(
             te_rect,
             egui::TextEdit::singleline(&mut self.top_search)
@@ -4352,6 +4354,38 @@ fn v571_byp_name_bud(row_w: f32, meta_w: f32) -> f32 {
         return 0.0;
     }
     let v = (row_w * 0.42).min(meta_bud.max(0.0));
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.572：顶部搜索框输入区宽 —— 常规沿用 `(快捷键胶囊左缘 kr_min_x − 6 − 输入区左缘 te_x).max(10)` 逐像素不变
+/// （常规 kr_min_x = 309 / te_x = 28 → 275）；
+/// 任一输入非有限或差溢出为 ±∞ 时归最小 10，不再把 NaN / −∞ 宽传入 `ui.put` 文本框。
+fn v572_search_te_w(kr_min_x: f32, te_x: f32) -> f32 {
+    if !kr_min_x.is_finite() || !te_x.is_finite() {
+        return 10.0;
+    }
+    let v = (kr_min_x - 6.0 - te_x).max(10.0);
+    if v.is_finite() { v } else { 10.0 }
+}
+
+/// v0.2.572：插件卡片底部强调渐隐线宽 —— 常规沿用 `(卡片宽 − 24（两端各 12 内缩）).max(0)` 逐像素不变（卡宽 320 → 296）；
+/// 卡片宽非有限或差溢出 ±∞ 时归 0（调用处 `gw > 8` 门槛不变，不再把 NaN / ±∞ 宽传入渐变矩形）。
+fn v572_card_gw(card_w: f32) -> f32 {
+    if !card_w.is_finite() {
+        return 0.0;
+    }
+    let v = (card_w - 24.0).max(0.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.572：运维瓦片细进度条填充宽 —— 常规沿用 `(轨宽 × 占比).max(4)` 逐像素不变（轨宽 200 / 占比 0.75 → 150）；
+/// 轨宽 / 占比非有限、轨宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `> 0` 门槛即不绘制）；
+/// 极窄轨（轨宽 < 4 且占比 > 0）夹到轨宽，不再以最小 4px 越出轨道右缘。
+fn v572_meter_fill_w(track_w: f32, frac: f32) -> f32 {
+    if !track_w.is_finite() || !frac.is_finite() || track_w <= 0.0 || frac <= 0.0 {
+        return 0.0;
+    }
+    let v = (track_w * frac).max(4.0).min(track_w);
     if v.is_finite() { v } else { 0.0 }
 }
 
@@ -9845,7 +9879,8 @@ impl NativeApp {
                             card_r.min.y + 1.0,
                             Stroke::new(1.0, Color32::from_white_alpha((((if col.dark { 18.0 } else { 60.0 }) * hv).round()) as u8)),
                         );
-                        let gw = (card_r.width() - 24.0).max(0.0);
+                        // v0.2.572：卡片底部强调线宽走纯函数 v572_card_gw（常规宽度逐像素一致，非有限 / 溢出归 0）。
+                        let gw = v572_card_gw(card_r.width());
                         if gw > 8.0 {
                             pt::grad_rect_h(
                                 hp,
@@ -10003,7 +10038,8 @@ impl NativeApp {
                             card_r.min.y + 1.0,
                             Stroke::new(1.0, Color32::from_white_alpha((((if col.dark { 18.0 } else { 60.0 }) * hv).round()) as u8)),
                         );
-                        let gw = (card_r.width() - 24.0).max(0.0);
+                        // v0.2.572：卡片底部强调线宽走纯函数 v572_card_gw（常规宽度逐像素一致，非有限 / 溢出归 0）。
+                        let gw = v572_card_gw(card_r.width());
                         if gw > 8.0 {
                             pt::grad_rect_h(
                                 hp,
@@ -10437,7 +10473,8 @@ impl NativeApp {
                     mp.rect_filled(mr, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark_h { 0.15 } else { 0.075 }));
                     mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.30 } else { 0.08 })));
                     let frac = (pct / 100.0).clamp(0.0, 1.0);
-                    let ok_w = if frac > 0.0 { (mr.width() * frac).max(4.0) } else { 0.0 };
+                    // v0.2.572：填充宽走纯函数 v572_meter_fill_w（常规宽度逐像素一致，非有限 / 非正归 0，极窄轨夹到轨宽）。
+                    let ok_w = v572_meter_fill_w(mr.width(), frac);
                     if ok_w > 0.0 {
                         let fr = Rect::from_min_size(mr.min, Vec2::new(ok_w, mr.height()));
                         pt::glow(&mp, fr, 3, tone, if dark_h { 0.24 } else { 0.16 }, 5);
@@ -10480,7 +10517,8 @@ impl NativeApp {
                                 mp.rect_filled(mr, CornerRadius::same(3), pt::a(col.bad(), if dark_h { 0.22 } else { 0.11 }));
                                 mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.30 } else { 0.08 })));
                                 let frac = (rq_spct / 100.0).clamp(0.0, 1.0) as f32;
-                                let ok_w = if rq_total > 0 && frac > 0.0 { (mr.width() * frac).max(4.0) } else { 0.0 };
+                                // v0.2.572：填充宽走纯函数 v572_meter_fill_w；无请求（rq_total ≤ 0）保持不绘制（0）。
+                                let ok_w = if rq_total > 0 { v572_meter_fill_w(mr.width(), frac) } else { 0.0 };
                                 if ok_w > 0.0 {
                                     let fr = Rect::from_min_size(mr.min, Vec2::new(ok_w, mr.height()));
                                     let gc = if rq_total > 0 { rq_tone } else { col.muted };
@@ -12445,5 +12483,90 @@ mod tests {
         // 行宽乘 0.42 溢出为 +∞（f32::MAX × 0.42 实际有限 ≈ 1.43e38，不溢出；改用行宽 3.5e38 同义 f32::MAX 需另查）：
         // 这里验证行宽 f32::MAX、元信息 0 → 余量 ≈ f32::MAX，min(f32::MAX × 0.42, 余量) = f32::MAX × 0.42（有限）。
         assert!((v571_byp_name_bud(f32::MAX, 0.0) - (f32::MAX * 0.42)).abs() < 1.0e32);
+    }
+
+    #[test]
+    fn v572_search_te_card_gw_meter_fill_branches() {
+        // 搜索框输入区宽：快捷键胶囊左缘 309、输入区左缘 28 → 309 − 6 − 28 = 275。
+        assert_eq!(v572_search_te_w(309.0, 28.0), 275.0);
+        // 另一组：150 / 100 → 150 − 6 − 100 = 44。
+        assert_eq!(v572_search_te_w(150.0, 100.0), 44.0);
+        // 下限临界 10：44 → 44 − 6 − 28 = 10；44.5 → 10.5（保留下限之上小数）；44.25 → 10.25。
+        assert_eq!(v572_search_te_w(44.0, 28.0), 10.0);
+        assert_eq!(v572_search_te_w(44.5, 28.0), 10.5);
+        assert_eq!(v572_search_te_w(44.25, 28.0), 10.25);
+        // 低于下限：43.9 → 9.9 托到 10；胶囊在左缘左侧（20 / 50 → −36）托到 10；零输入（0 / 0 → −6）托到 10。
+        assert_eq!(v572_search_te_w(43.9, 28.0), 10.0);
+        assert_eq!(v572_search_te_w(20.0, 50.0), 10.0);
+        assert_eq!(v572_search_te_w(0.0, 0.0), 10.0);
+        // 负输入有限：左缘 −10、输入区左缘 20 → −10 − 6 − 20 = −36 托到 10。
+        assert_eq!(v572_search_te_w(-10.0, 20.0), 10.0);
+        // 非有限输入一律归最小 10。
+        assert_eq!(v572_search_te_w(f32::NAN, 28.0), 10.0);
+        assert_eq!(v572_search_te_w(309.0, f32::NAN), 10.0);
+        assert_eq!(v572_search_te_w(f32::INFINITY, 28.0), 10.0);
+        assert_eq!(v572_search_te_w(f32::NEG_INFINITY, 28.0), 10.0);
+        assert_eq!(v572_search_te_w(309.0, f32::INFINITY), 10.0);
+        assert_eq!(v572_search_te_w(309.0, f32::NEG_INFINITY), 10.0);
+        // 差溢出为 +∞（3e38 − 6 − (−3e38)）→ 非有限归 10；差溢出为 −∞（−3e38 − 6 − 3e38）→ 托到 10。
+        assert_eq!(v572_search_te_w(3.0e38, -3.0e38), 10.0);
+        assert_eq!(v572_search_te_w(-3.0e38, 3.0e38), 10.0);
+        // 有限大值不溢出：f32::MAX − 6 − 0 → 近似 f32::MAX。
+        assert!((v572_search_te_w(f32::MAX, 0.0) - (f32::MAX - 6.0)).abs() < 1.0e31);
+
+        // 卡片底部强调线宽：卡宽 320 → 320 − 24 = 296；卡宽 400 → 376。
+        assert_eq!(v572_card_gw(320.0), 296.0);
+        assert_eq!(v572_card_gw(400.0), 376.0);
+        // 临界 0：卡宽 24 → 0；25 → 1（调用处 1 > 8 为假不绘）；32 → 8；33 → 9（调用处 9 > 8 为真）。
+        assert_eq!(v572_card_gw(24.0), 0.0);
+        assert_eq!(v572_card_gw(25.0), 1.0);
+        assert_eq!(v572_card_gw(32.0), 8.0);
+        assert_eq!(v572_card_gw(33.0), 9.0);
+        // 极窄 / 零 / 负卡宽一律夹到 0。
+        assert_eq!(v572_card_gw(23.0), 0.0);
+        assert_eq!(v572_card_gw(0.0), 0.0);
+        assert_eq!(v572_card_gw(-50.0), 0.0);
+        assert_eq!(v572_card_gw(-3.0e38), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v572_card_gw(f32::NAN), 0.0);
+        assert_eq!(v572_card_gw(f32::INFINITY), 0.0);
+        assert_eq!(v572_card_gw(f32::NEG_INFINITY), 0.0);
+        // 有限大值不溢出：f32::MAX − 24 → 近似 f32::MAX。
+        assert!((v572_card_gw(f32::MAX) - (f32::MAX - 24.0)).abs() < 1.0e31);
+
+        // 细进度条填充宽：轨宽 200、占比 0.75 → 150；占比 0.5 → 100；占比 1.0 → 200（满轨）。
+        assert_eq!(v572_meter_fill_w(200.0, 0.75), 150.0);
+        assert_eq!(v572_meter_fill_w(200.0, 0.5), 100.0);
+        assert_eq!(v572_meter_fill_w(200.0, 1.0), 200.0);
+        // 下限 4：轨宽 200、占比 0.01 → 2 托到 4；占比 0.02 → 恰为 4；轨宽 10、占比 0.1 → 1 托到 4。
+        assert_eq!(v572_meter_fill_w(200.0, 0.01), 4.0);
+        assert_eq!(v572_meter_fill_w(200.0, 0.02), 4.0);
+        assert_eq!(v572_meter_fill_w(10.0, 0.1), 4.0);
+        // 占比 0.25：轨宽 16 → 4（恰在门槛）；轨宽 8 → 2 托到 4 且夹到 8；轨宽 4 → 1 托到 4 夹到 4。
+        assert_eq!(v572_meter_fill_w(16.0, 0.25), 4.0);
+        assert_eq!(v572_meter_fill_w(8.0, 0.25), 4.0);
+        assert_eq!(v572_meter_fill_w(4.0, 0.25), 4.0);
+        // 极窄轨（轨宽 < 4）：轨宽 2.5、占比 0.5 → 1.25 托到 4 再夹到轨宽 2.5；轨宽 1、占比 1.0 → 1。
+        assert_eq!(v572_meter_fill_w(2.5, 0.5), 2.5);
+        assert_eq!(v572_meter_fill_w(1.0, 1.0), 1.0);
+        // 占比 > 1（调用处已 clamp 到 [0, 1]，此处仍验证夹到轨宽）：200 / 1.5 → 300 夹到 200。
+        assert_eq!(v572_meter_fill_w(200.0, 1.5), 200.0);
+        // 轨宽 ≤ 0 或占比 ≤ 0 → 0。
+        assert_eq!(v572_meter_fill_w(0.0, 0.5), 0.0);
+        assert_eq!(v572_meter_fill_w(-10.0, 0.5), 0.0);
+        assert_eq!(v572_meter_fill_w(200.0, 0.0), 0.0);
+        assert_eq!(v572_meter_fill_w(200.0, -0.5), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v572_meter_fill_w(f32::NAN, 0.5), 0.0);
+        assert_eq!(v572_meter_fill_w(200.0, f32::NAN), 0.0);
+        assert_eq!(v572_meter_fill_w(f32::INFINITY, 0.5), 0.0);
+        assert_eq!(v572_meter_fill_w(f32::NEG_INFINITY, 0.5), 0.0);
+        assert_eq!(v572_meter_fill_w(200.0, f32::INFINITY), 0.0);
+        assert_eq!(v572_meter_fill_w(200.0, f32::NEG_INFINITY), 0.0);
+        // 乘溢出：轨宽 3e38、占比 1e2 → 乘积 +∞，max 仍 +∞，min 夹到轨宽（有限）→ 3e38；占比 f32::MAX → 夹到 3e38。
+        assert_eq!(v572_meter_fill_w(3.0e38, 1.0e2), 3.0e38);
+        assert_eq!(v572_meter_fill_w(3.0e38, f32::MAX), 3.0e38);
+        // 有限大轨宽、占比 0.5 → 近似轨宽一半。
+        assert!((v572_meter_fill_w(f32::MAX, 0.5) - f32::MAX * 0.5).abs() < 1.0e31);
     }
 }
