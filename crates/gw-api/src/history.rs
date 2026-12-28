@@ -3,6 +3,8 @@
 //! 启动时如果配置目录旁存在 Python 版留下的 `stats_history.json`，
 //! 会把近 30 天桶载入内存，并在每次转发请求结束时实时累加，
 //! 让 `/api/stats/matrix` 与 `/api/stats/tokentrend` 与 Python 版保持同构。
+//!
+//! v0.2.570：`stats_history.json` 解析抽成 `parse_history_map` 并先剥 UTF-8 BOM（带 BOM 的合法历史不再整份丢弃），空白/无 BOM 逐字节沿用旧行为。
 
 use std::collections::{HashMap, VecDeque};
 use serde_json::{json, Value};
@@ -184,13 +186,23 @@ pub struct TrendSummary {
     pub span_secs: u64,
 }
 
+/// v0.2.570：解析历史统计文件字节流；容忍 Windows 记事本写入的 UTF-8 BOM。
+/// 无 BOM 时切片与旧 `from_slice(&raw)` 逐字节一致；空/纯空白/损坏仍返回 None。
+fn parse_history_map(raw: &[u8]) -> Option<HashMap<String, [u64; 2]>> {
+    let raw = raw.strip_prefix(&[0xEFu8, 0xBB, 0xBF][..]).unwrap_or(raw);
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    serde_json::from_slice::<HashMap<String, [u64; 2]>>(raw).ok()
+}
+
 impl HistStore {
     pub fn open(path: &Path) -> Self {
         let mut inner = Inner::default();
         if let Ok(raw) = std::fs::read(path) {
             let cur_h = now_hour();
             // 直接反序列化成定长数组，避免构建整棵 serde_json::Value 树造成的启动堆峰值
-            if let Ok(map) = serde_json::from_slice::<HashMap<String, [u64; 2]>>(&raw) {
+            if let Some(map) = parse_history_map(&raw) {
                 let mut pool: HashMap<String, Arc<str>> = HashMap::new();
                 for (k, [a, b]) in map {
                     if let Some(rest) = k.strip_prefix("T|") {
@@ -1161,5 +1173,27 @@ mod tests {
         // 降采样序列小时严格递增，末桶不早于写入时的当前小时。
         assert!(pts3.series.windows(2).all(|w| w[0].hour < w[1].hour));
         assert!(pts3.series.last().map(|p| p.hour >= cur_h).unwrap_or(false));
+    }
+    // ---------- v0.2.570：stats_history.json BOM 容错（抽成 parse_history_map） ----------
+
+    #[test]
+    fn v570_parse_history_map_strips_bom_and_rejects_blank_or_garbage() {
+        use super::parse_history_map;
+        // 手算：BOM 三字节 EF BB BF 剥掉后就是普通 JSON；无 BOM 与旧 from_slice 等价。
+        let body = br#"{"T|g1|100":[7,2],"g1|m|100":[3,1]}"#;
+        let plain = parse_history_map(body).expect("无 BOM 合法 JSON 可解析");
+        assert_eq!(plain.get("T|g1|100"), Some(&[7, 2]));
+        assert_eq!(plain.get("g1|m|100"), Some(&[3, 1]));
+        let bom_text = format!("\u{feff}{}", std::str::from_utf8(body).unwrap());
+        let bom = parse_history_map(bom_text.as_bytes()).expect("带 BOM 合法 JSON 同样可解析");
+        assert_eq!(bom, plain, "剥 BOM 后解析结果应与无 BOM 完全一致");
+        // 手算：UTF-8 编码的 U+FEFF 恰为 EF BB BF，与 filesystem 读到的一致。
+        assert!(bom_text.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
+        // 空 / 纯空白 / 仅 BOM / 损坏 JSON 一律 None（不 panic、不产生半截数据）。
+        assert!(parse_history_map(b"").is_none());
+        assert!(parse_history_map(b"  \n\t ").is_none());
+        assert!(parse_history_map("\u{feff}  ".as_bytes()).is_none());
+        assert!(parse_history_map("\u{feff}{not json".as_bytes()).is_none());
+        assert!(parse_history_map(b"{\"a\":1}").is_none());
     }
 }

@@ -44,6 +44,7 @@
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 侧栏导航行高公式抽为纯函数 `v567_side_row_h`：常规高度沿用 `((侧栏高 − 底部区高 − 16 − 20×3 − 10×3) / 13 − 4).clamp(30, 36)` 逐像素不变，侧栏高 / 底部区高非有限或结果为非有限时归 30（下限，不再把 NaN 行高传入导航行矩形与滚动内容高）；② 顶部 Toast 宽度与底部倒计时进度条填充宽抽为纯函数 `v567_toast_w` / `v567_toast_fill_w`：常规沿用 `(文字宽 + 72).clamp(280, 560)` 与 `(轨宽 × remain.clamp(0, 1)).max(4)` 逐像素不变；非有限文字宽归 280（最小宽，不再把 NaN 宽传入 Toast 矩形）；进度条轨宽非有限 / ≤ 0 或 remain 非有限时归 0（不再以 NaN 宽传填充矩形与端点高光），极窄轨（轨宽 < 4）夹到轨宽不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 左上角余光网格宽 / 高抽为纯函数 `v568_glass_dim`：常规沿用 `(边 × 比例).clamp(下限, 上限).min(边 − 2)` 逐像素不变，边 / 比例 / 下限 / 上限非有限、下限 > 上限或结果非有限时归 0（调用处 `w <= 4 || h <= 4` 跳过绘制，不再把 NaN 尺寸带入网格顶点）；② 分页条页码主数字文字预算抽为纯函数 `v568_page_fit_bud`：常规胶囊宽（72）沿用 `(胶囊宽 − 19).max(1)` 逐像素不变，胶囊宽非有限或结果非有限时归最小 1（不再把 NaN / 溢出预算传入 `fit_text`）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.569：边界缺陷修补（2 处）—— ① 运维页玻璃瓦片宽抽为纯函数 `v569_tile_w`：双瓦片并排（pair = true）沿用 `((可用宽 − 间隙) × 0.5 − 22).max(200)`，单瓦片铺满沿用 `(可用宽 − 22).max(200)`，有限常规输入逐像素不变；可用宽非有限、并排时间隙非有限或结果为非有限（极大坐标相减溢出 ±∞）时归最小 200，不再把 NaN / +∞ 宽传入 micro_tile；② 外观主题预览网格单列宽抽为纯函数 `v569_gw_w`：常规沿用 `(((可用宽 − 间距 × (列数 − 1)) / 列数).floor()).max(150)` 逐像素不变；可用宽 / 间距非有限、列数为 0 或结果非有限时归最小 150，不再把 NaN / +∞ 宽传入主题卡矩形。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.570：边界缺陷修补（2 处）—— ① 侧栏底部双按钮单键宽抽为纯函数 `v570_sb_btn_w`：常规沿用 `((容器宽 − 24 − 间隙) / 2).max(0)` 逐像素不变（常规 400 宽 / 间隙 7 → 184.5），容器宽 / 间隙非有限、差溢出为 ±∞ 或结果非有限时归 0，极窄容器不再产出负宽反转矩形；② SLA T2S 分位小卡单卡宽抽为纯函数 `v570_qcard_w`：常规沿用 `((可用宽 − 15) / 4).max(44)` 逐像素不变（常规 200 → 46.25），可用宽非有限或结果为非有限时归最小 44，不再把 NaN / ±∞ 宽传入分位小卡命中框。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2336,7 +2337,8 @@ impl NativeApp {
         pt::tr(&p, &fmt_dur(uptime), crr, c3, 11.5, false, col.ink);
         let btn_y = card.max.y + 9.0;
         let gap = 7.0;
-        let bw = (rect.width() - 24.0 - gap) / 2.0;
+        // v0.2.570：单键宽走纯函数 v570_sb_btn_w（常规宽度逐像素一致，非有限 / 溢出归 0）。
+        let bw = v570_sb_btn_w(rect.width(), gap);
         let br1 = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, btn_y), Vec2::new(bw, 22.5));
         let br2 = Rect::from_min_size(Pos2::new(br1.max.x + gap, btn_y), Vec2::new(bw, 22.5));
         let lbl = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
@@ -4305,6 +4307,26 @@ fn v569_gw_w(avail_w: f32, cols: usize, gap: f32) -> f32 {
     }
     let v = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(150.0);
     if v.is_finite() { v } else { 150.0 }
+}
+
+/// v0.2.570：侧栏底部双按钮单键宽 —— 常规沿用 `((容器宽 − 24（两侧各 12 内缩）− 间隙) / 2).max(0)` 逐像素不变（常规 400 宽 / 间隙 7 → 184.5）；
+/// 容器宽 / 间隙非有限、差溢出为 ±∞ 或结果非有限时归 0，极窄容器（≤ 24 + 间隙）不再产出负宽反转矩形。
+fn v570_sb_btn_w(rect_w: f32, gap: f32) -> f32 {
+    if !rect_w.is_finite() || !gap.is_finite() {
+        return 0.0;
+    }
+    let v = ((rect_w - 24.0 - gap) / 2.0).max(0.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.570：SLA T2S 分位小卡单卡宽 —— 常规沿用 `((可用宽 − 15（4 张卡共 3 处 5px 间距）) / 4).max(44)` 逐像素不变（常规 200 可用宽 → 46.25）；
+/// 可用宽非有限或结果非有限时归最小 44，不再把 NaN / ±∞ 宽传入分位小卡命中框。
+fn v570_qcard_w(avail_w: f32) -> f32 {
+    if !avail_w.is_finite() {
+        return 44.0;
+    }
+    let v = ((avail_w - 15.0) / 4.0).max(44.0);
+    if v.is_finite() { v } else { 44.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -10502,7 +10524,8 @@ impl NativeApp {
                                         ] {
                                             if qv <= 0 { continue; }
                                             let frac = (qv as f32 / qmax).clamp(0.12, 1.0);
-                                            let qw = ((ui.available_width() - 15.0) / 4.0).max(44.0);
+                                            // v0.2.570：分位小卡宽走纯函数 v570_qcard_w（常规宽度逐像素一致，非有限归最小 44）。
+                                            let qw = v570_qcard_w(ui.available_width());
                                             let (qr, qresp) = ui.allocate_exact_size(Vec2::new(qw, 34.0), Sense::hover());
                                             let qp = ui.painter().clone();
                                             // v0.2.506：深色主题（obsidian/midnight/luminous/aurora）分位小卡底染 / 描边 / 轨道 /
@@ -12295,5 +12318,42 @@ mod tests {
         assert_eq!(v569_gw_w(800.0, 4, f32::NEG_INFINITY), 150.0);
         // 叠乘溢出：可用宽 3e38、间距 −3e38、2 列 → 间距 × 1 = −3e38，差 3e38 − (−3e38) = +Inf → 结果非有限归 150。
         assert_eq!(v569_gw_w(3.0e38, 2, -3.0e38), 150.0);
+    }
+
+    #[test]
+    fn v570_sb_btn_and_qcard_w_branches() {
+        // 侧栏底部单键宽：容器宽 400、间隙 7 → (400 − 24 − 7) / 2 = 369 / 2 = 184.5。
+        assert_eq!(v570_sb_btn_w(400.0, 7.0), 184.5);
+        // 间隙 0：容器宽 300 → (300 − 24) / 2 = 138。
+        assert_eq!(v570_sb_btn_w(300.0, 0.0), 138.0);
+        // 临界 0：容器宽 31、间隙 7 → (31 − 24 − 7) / 2 = 0；宽 30 → −0.5 夹到 0（不再为负宽反转矩形）。
+        assert_eq!(v570_sb_btn_w(31.0, 7.0), 0.0);
+        assert_eq!(v570_sb_btn_w(30.0, 7.0), 0.0);
+        // 零 / 退化为负：宽 0 → 夹到 0。
+        assert_eq!(v570_sb_btn_w(0.0, 7.0), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v570_sb_btn_w(f32::NAN, 7.0), 0.0);
+        assert_eq!(v570_sb_btn_w(400.0, f32::NAN), 0.0);
+        assert_eq!(v570_sb_btn_w(f32::INFINITY, 7.0), 0.0);
+        assert_eq!(v570_sb_btn_w(400.0, f32::NEG_INFINITY), 0.0);
+        // 差溢出为 ±∞：宽 3e38、间隙 −3e38 → 3e38 − 24 + 3e38 = +Inf → 归 0；宽 −3e38、间隙 3e38 → −Inf 夹到 0。
+        assert_eq!(v570_sb_btn_w(3.0e38, -3.0e38), 0.0);
+        assert_eq!(v570_sb_btn_w(-3.0e38, 3.0e38), 0.0);
+
+        // SLA 分位小卡宽：可用宽 200 → (200 − 15) / 4 = 46.25。
+        assert_eq!(v570_qcard_w(200.0), 46.25);
+        // 可用宽 1023 → (1023 − 15) / 4 = 252。
+        assert_eq!(v570_qcard_w(1023.0), 252.0);
+        // 下限临界 44：可用宽 191 → (191 − 15) / 4 = 44；可用宽 190 → 43.75 托到 44。
+        assert_eq!(v570_qcard_w(191.0), 44.0);
+        assert_eq!(v570_qcard_w(190.0), 44.0);
+        // 极窄：可用宽 100 → 21.25 托到 44；零 / 负 → 44。
+        assert_eq!(v570_qcard_w(100.0), 44.0);
+        assert_eq!(v570_qcard_w(0.0), 44.0);
+        assert_eq!(v570_qcard_w(-80.0), 44.0);
+        // 非有限可用宽（含溢出 ±∞）一律归最小 44。
+        assert_eq!(v570_qcard_w(f32::NAN), 44.0);
+        assert_eq!(v570_qcard_w(f32::INFINITY), 44.0);
+        assert_eq!(v570_qcard_w(f32::NEG_INFINITY), 44.0);
     }
 }

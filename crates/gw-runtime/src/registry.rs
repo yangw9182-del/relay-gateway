@@ -4,6 +4,9 @@
 //! - `path_index`：入口前缀 → 组 id（哈希查找，不做线性扫描）
 //! - `model_index`：归一模型 key → 组的索引集合（用于"这个名字到底有没有货"）
 //! 二者都是只读快照，重建时整体替换，读路径无锁。
+//!
+//! v0.2.570：`model_rules` 单条规则归一抽成 `clean_model_rule`（trim + 剥前导 BOM + 再 trim），
+//! `wildcard_rule` 通配判定与 `wildcard_anywhere` 具体规则过滤共用同一口径，常规无 BOM 规则行为不变。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -224,7 +227,7 @@ impl GroupView {
         let rules = self.cfg.model_rules.as_ref()?;
         rules
             .iter()
-            .find(|r| !r.trim().is_empty() && gw_core::model::glob_match(r.trim(), model))
+            .find(|r| clean_model_rule(r).is_some_and(|rule| gw_core::model::glob_match(rule, model)))
             .cloned()
     }
 
@@ -549,8 +552,8 @@ impl Snapshot {
             // 纯 "*" 规则等于"什么都接"，不构成对某个模型名的声明
             let specific: Vec<&str> = rules
                 .iter()
-                .map(|r| r.trim())
-                .filter(|r| !r.is_empty() && r.trim_matches('*').trim().is_empty() == false)
+                .filter_map(|r| clean_model_rule(r))
+                .filter(|r| !r.trim_matches('*').trim().is_empty())
                 .collect();
             if specific.is_empty() {
                 continue;
@@ -663,6 +666,19 @@ impl Snapshot {
         // 同分同长度时按名称字典序决胜，避免结果依赖调用方/上游顺序（纯确定性加固）。
         scored.sort_by_key(|(d, m)| (*d, m.len(), (*m).clone()));
         scored.into_iter().take(limit).map(|(_, m)| m.clone()).collect()
+    }
+}
+
+/// v0.2.570（仅新增纯函数）：`model_rules` 单条规则归一。先 trim 首尾空白，再剥一个前导 UTF-8 BOM
+/// （配置被记事本改写后常见）并再 trim；空串或纯空白返回 None（与旧过滤器
+/// `!r.trim().is_empty()` 同口径）。无 BOM 的常规规则返回的切片与旧 `r.trim()` 逐字节一致。
+fn clean_model_rule(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    let t = t.strip_prefix('\u{feff}').unwrap_or(t).trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
     }
 }
 
@@ -1409,5 +1425,23 @@ mod tests {
         assert!(snap.index_of("nope").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---------- v0.2.570：model_rules 规则归一（BOM + 空白） ----------
+
+    #[test]
+    fn v570_clean_model_rule_strips_bom_trims_and_rejects_blank() {
+        use super::clean_model_rule;
+        // 手算：常规无 BOM 规则与旧 r.trim() 一致。
+        assert_eq!(clean_model_rule("gpt-*"), Some("gpt-*"));
+        assert_eq!(clean_model_rule("  gpt-4o  "), Some("gpt-4o"));
+        assert_eq!(clean_model_rule(""), None);
+        assert_eq!(clean_model_rule("   "), None);
+        // BOM 不属于 char::is_whitespace：旧写法 trim 后仍带 BOM，glob 永远不命中。
+        assert_eq!(clean_model_rule("\u{feff}gpt-*"), Some("gpt-*"));
+        assert_eq!(clean_model_rule(" \u{feff} gpt-* "), Some("gpt-*"));
+        assert_eq!(clean_model_rule("\u{feff}"), None);
+        assert_eq!(clean_model_rule("\u{feff}   "), None);
+        // 只剥一个前导 BOM，中间出现的 BOM 原样保留。
+        assert_eq!(clean_model_rule("a\u{feff}b"), Some("a\u{feff}b"));
     }
 }

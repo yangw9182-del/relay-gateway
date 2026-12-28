@@ -38,6 +38,7 @@
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 明细视图（`mode_chart` detail 分支）行内迷你占比条宽抽为纯函数 `v567_detail_bar_w`：常规宽度沿用 `body_w − 84 − label_w − val_w`（即旧式 `(body.max.x − 14 − vw − 10) − (body.min.x + 50 + label_w + 10)`，`bw > 24` 门槛仍由调用处判定）逐像素不变；任一输入非有限或差非有限时归 0（不再把 NaN 宽 / 坐标传入轨道与渐变填充），负值夹到 0。② 最近调用（calls）表头三列避让判定抽为纯函数 `v567_calls_head_cols`：返回 (是否绘制「模型」, 是否绘制完整右列「耗时 / 状态」, 是否绘制短标签「耗时」)，常规宽卡沿用旧版 `rcol_x < model_x + model_w + 12` 比较与 `body.width() >= 150` 降级口径逐像素不变；任一坐标 / 文字宽非有限时归 (false, false, false)（不再让 NaN 比较不稳而画出越界列）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 环形图半径抽为纯函数 `v568_donut_rad`：常规沿用 `(min(内容宽, 内容高) × 0.34).clamp(20, 56)` 逐像素不变，任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）；② 条形图图例右侧读数可用宽抽为纯函数 `v568_val_room`：常规沿用 `(图例条宽 − 30 − 首标签实测宽 − 中段间隙).max(0)` 逐像素不变（调用处 `val_room > 12` 门槛 / 截断逻辑不变），任一输入非有限或差非有限（极大坐标相减溢出 ±∞）时归 0（整段隐藏，不再把 NaN / ±∞ 预算传入 `fit_text` 与 `tw` 复检）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.570：边界缺陷修补（2 处）—— ① 折线视图顶部玻璃图例条首标签预算抽为纯函数 `v570_line_lab_w`：常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（常规 300 → 84），图例条宽非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 签到概览脚注徽章右缘可用宽抽为纯函数 `v570_ck_badge_avail`：常规沿用 `(卡片右缘 − 4 − 当前笔位 nx).max(0)` 逐像素不变（常规 400 / 100 → 296），卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -469,7 +470,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 p.circle_filled(bg_c, 2.4, lc);
                 p.circle_filled(Pos2::new(bg_c.x - 0.65, bg_c.y - 0.65), 0.8, pt::a(Color32::WHITE, 0.62));
                 let f_l1 = pt::ui_font(10.4);
-                let first = fit_text(p, &rows[0].label, (lr.width() * 0.34 - 18.0).max(20.0), &f_l1);
+                // v0.2.570：首标签预算走纯函数 v570_line_lab_w（常规宽度逐像素一致，非有限输入归最小 20）。
+                let first = fit_text(p, &rows[0].label, v570_line_lab_w(lr.width()), &f_l1);
                 p.text(Pos2::new(lr.min.x + 20.0, cy), Align2::LEFT_CENTER, first.clone(), f_l1.clone(), pt::mix(col.muted, col.ink, 0.32));
                 // 区间读数（最小 → 最大）居右，若宽度不足自动隐藏，避免与首标签相撞。
                 let val_txt = if !center_main.is_empty() { format!("{} {}", center_sub, center_main) } else { String::new() };
@@ -1476,7 +1478,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     if running {
         // v0.2.508：深色主题脚注徽章改用 500 档语义色（600 档在暗底偏暗），浅色仍用 600 档保持可读。
         // v0.2.545：窄卡防溢出 —— 按右缘可用宽度传入 ch::badge_max（常规宽度与旧 ch::badge 输出逐像素一致）；极端放不下返回 0 时整枚让位。
-        let r_avail: f32 = (r.max.x - 4.0 - nx).max(0.0);
+        // v0.2.570：右缘可用宽走纯函数 v570_ck_badge_avail（常规宽度逐像素一致，非有限 / 溢出归 0 整枚让位）。
+        let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
         let bw = ch::badge_max(p, nx, fy, r_avail, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), if dark { 0.16 } else { 0.14 }));
         if bw > 0.0 {
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
@@ -1486,7 +1489,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     }
     if degraded > 0.0 {
         // v0.2.545：降级徽章同走 ch::badge_max 右缘收敛，悬停提示仍为完整站数与说明。
-        let r_avail: f32 = (r.max.x - 4.0 - nx).max(0.0);
+        // v0.2.570：同走纯函数 v570_ck_badge_avail。
+        let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
         let d_txt = format!("降级 {degraded:.0} 站");
         let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), if dark { 0.16 } else { 0.14 }));
         if w > 0.0 {
@@ -2159,6 +2163,26 @@ fn v569_calls_name_fit(name_max: f32) -> f32 {
     if v.is_finite() { v } else { 20.0 }
 }
 
+/// v0.2.570：折线视图顶部玻璃图例条首标签预算 —— 常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（300 → 84）；
+/// 图例条宽非有限或结果非有限时归最小 20（不再把 NaN / ±∞ 预算传入 `fit_text`）。
+fn v570_line_lab_w(lr_w: f32) -> f32 {
+    if !lr_w.is_finite() {
+        return 20.0;
+    }
+    let v = (lr_w * 0.34 - 18.0).max(20.0);
+    if v.is_finite() { v } else { 20.0 }
+}
+
+/// v0.2.570：签到概览脚注徽章右缘可用宽 —— 常规沿用 `(卡片右缘 − 4 安全距 − 当前笔位 nx).max(0)` 逐像素不变（400 / 100 → 296）；
+/// 卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。
+fn v570_ck_badge_avail(r_max_x: f32, nx: f32) -> f32 {
+    if !r_max_x.is_finite() || !nx.is_finite() {
+        return 0.0;
+    }
+    let v = (r_max_x - 4.0 - nx).max(0.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2583,5 +2607,41 @@ mod tests {
         assert_eq!(v569_calls_name_fit(f32::NAN), 20.0);
         assert_eq!(v569_calls_name_fit(f32::INFINITY), 20.0);
         assert_eq!(v569_calls_name_fit(f32::NEG_INFINITY), 20.0);
+    }
+
+    #[test]
+    fn v570_line_lab_and_ck_badge_avail_branches() {
+        // 首标签预算：图例条宽 300 → 300 × 0.34 − 18 = 102 − 18 = 84。
+        assert_eq!(v570_line_lab_w(300.0), 84.0);
+        // 图例条宽 500 → 170 − 18 = 152；宽 250 → 85 − 18 = 67。
+        assert_eq!(v570_line_lab_w(500.0), 152.0);
+        assert_eq!(v570_line_lab_w(250.0), 67.0);
+        // 下限临界 20：宽 112 → 38.08 − 18 = 20.08（f32 精度比较）；宽 110 → 37.4 − 18 = 19.4 托到 20；宽 100 → 34 − 18 = 16 托到 20。
+        assert!((v570_line_lab_w(112.0) - 20.08).abs() < 1e-3);
+        assert_eq!(v570_line_lab_w(110.0), 20.0);
+        assert_eq!(v570_line_lab_w(100.0), 20.0);
+        // 零 / 负宽 → 最小 20；非有限输入一律归最小 20。
+        assert_eq!(v570_line_lab_w(0.0), 20.0);
+        assert_eq!(v570_line_lab_w(-50.0), 20.0);
+        assert_eq!(v570_line_lab_w(f32::NAN), 20.0);
+        assert_eq!(v570_line_lab_w(f32::INFINITY), 20.0);
+        assert_eq!(v570_line_lab_w(f32::NEG_INFINITY), 20.0);
+
+        // 脚注徽章右缘可用宽：卡片右缘 400、nx 100 → 400 − 4 − 100 = 296。
+        assert_eq!(v570_ck_badge_avail(400.0, 100.0), 296.0);
+        // nx 恰在右缘 − 4（396）→ 0；超出右缘（400）→ −4 夹到 0。
+        assert_eq!(v570_ck_badge_avail(400.0, 396.0), 0.0);
+        assert_eq!(v570_ck_badge_avail(400.0, 400.0), 0.0);
+        // 略有余量：nx 392 → 4；nx 390 → 6。
+        assert_eq!(v570_ck_badge_avail(400.0, 392.0), 4.0);
+        assert_eq!(v570_ck_badge_avail(400.0, 390.0), 6.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v570_ck_badge_avail(f32::NAN, 100.0), 0.0);
+        assert_eq!(v570_ck_badge_avail(400.0, f32::NAN), 0.0);
+        assert_eq!(v570_ck_badge_avail(f32::INFINITY, 100.0), 0.0);
+        assert_eq!(v570_ck_badge_avail(400.0, f32::NEG_INFINITY), 0.0);
+        // 差溢出为 ±∞（3e38 − 4 − (−3e38) = +∞）→ 归 0；−3e38 − 4 − 3e38 = −∞ 夹到 0。
+        assert_eq!(v570_ck_badge_avail(3.0e38, -3.0e38), 0.0);
+        assert_eq!(v570_ck_badge_avail(-3.0e38, 3.0e38), 0.0);
     }
 }

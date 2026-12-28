@@ -49,6 +49,17 @@
 //! - 环形图（donut）环带线宽夹紧抽成纯函数 donut_sw_clamp（sw 夹在 [2, max(radius × 0.7, 2)]；sw / radius 非有限回落 2px，
 //!   旧式 NaN 透传 NaN 线宽、+Inf 越出环半径）；donut 改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v569_hbar_fill_w_and_tip_inner_budget_bounds / v569_donut_sw_clamp_bounds，不引入 egui 运行期依赖。
+//! v0.2.570：图表第七十四轮低风险打磨（复核 v0.2.569 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.569 未回退：hbar_fill_w（约 L1190）、tip_inner_budget（约 L1202）、donut_sw_clamp（约 L1212）均在原位、行为不变；
+//! - 条形图（hbar）单行条体高抽成纯函数 hbar_bar_h：(row_h × 0.34).clamp(5, 9)；row_h 非有限回落 5px
+//!   （旧式 NaN 经 clamp 透传 NaN 条高、+Inf 得 9px）；hbar 改走该函数，常规有限 row_h 逐位不变；
+//! - 条形图（hbar）主读数列截断预算抽成纯函数 hbar_val_budget：max(gap_w, 12)；gap_w 非有限回落 12px
+//!   （旧式 +Inf 预算带进 fit_text 与实测宽复检）；hbar 改走该函数，常规有限 gap_w 逐位不变；
+//! - 环形图（donut）单段弧线采样步数抽成纯函数 donut_step_n：span = to − from 有限且 > 0 时 ceil(span / 2.2) 至少 2，
+//!   span 非有限 / 非正或超上限 2.2 × 65536 回落 2（旧式 +Inf 转 usize 饱和为 usize::MAX，Vec::with_capacity 溢出）；donut 改走该函数，常规弧角逐位不变；
+//! - 折线图 X 轴相邻时间刻度像素步距抽成纯函数 line_xtick_step_w：plot_w / (n − 1)，n < 2 或 plot_w 非有限或结果非有限回落 0
+//!   （旧式 NaN 步距带进轴刻度坐标与末标签让位判定）；line_frame 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v570_hbar_bar_h_and_val_budget_bounds / v570_donut_step_n_and_line_xtick_step_w_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1219,6 +1230,51 @@ fn donut_sw_clamp(sw: f32, radius: f32) -> f32 {
     }
     sw.clamp(2.0, hi)
 }
+
+/// v0.2.570：条形图（hbar）单行条体高（纯逻辑，便于退化输入回归）—— (row_h × 0.34).clamp(5, 9)；
+/// row_h 非有限时回落 5px（旧式 NaN 经 clamp 透传 NaN 条高、+Inf 得 9px 越出常规条带）。常规有限 row_h 与 hbar 旧内联逐位一致。
+fn hbar_bar_h(row_h: f32) -> f32 {
+    if !row_h.is_finite() {
+        return 5.0;
+    }
+    (row_h * 0.34).clamp(5.0, 9.0)
+}
+
+/// v0.2.570：条形图（hbar）主读数列截断预算（纯逻辑，便于极窄列回归）—— max(gap_w, 12)；
+/// gap_w 非有限时回落 12px（旧式 +Inf 预算带进 fit_text 与实测宽复检、NaN 经 max 透传 NaN）。常规有限 gap_w 与 hbar 旧内联逐位一致。
+fn hbar_val_budget(gap_w: f32) -> f32 {
+    if !gap_w.is_finite() {
+        return 12.0;
+    }
+    let b = gap_w.max(12.0);
+    if b.is_finite() { b } else { 12.0 }
+}
+
+/// v0.2.570：环形图（donut）单段弧线采样步数（纯逻辑，便于退化弧角回归）—— span = to − from 有限且 > 0 时
+/// ceil(span / 2.2) 至少 2；span 非有限 / 非正或超上限 2.2 × 65536 回落 2（旧式 +Inf 转 usize 饱和为 usize::MAX，
+/// Vec::with_capacity(step_n + 1) 溢出；NaN 转 0 后被 max(2) 抬回 2）。常规有限弧角与 donut 旧内联逐位一致。
+fn donut_step_n(from: f32, to: f32) -> usize {
+    if !from.is_finite() || !to.is_finite() {
+        return 2;
+    }
+    let span = to - from;
+    if !span.is_finite() || span <= 0.0 {
+        return 2;
+    }
+    let n = ((span / 2.2).ceil() as usize).max(2);
+    if n > 65536 { 2 } else { n }
+}
+
+/// v0.2.570：折线图 X 轴相邻时间刻度像素步距（纯逻辑，便于退化绘图区回归）—— plot_w / (n − 1)；
+/// n < 2、plot_w 非有限或结果非有限回落 0（旧式 NaN 步距带进刻度坐标与末标签让位判定）。常规有限输入与 line_frame 旧内联逐位一致。
+fn line_xtick_step_w(plot_w: f32, n: usize) -> f32 {
+    if n < 2 || !plot_w.is_finite() {
+        return 0.0;
+    }
+    let step = plot_w / (n - 1) as f32;
+    if step.is_finite() { step } else { 0.0 }
+}
+
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
     if rows.is_empty() || rect.height() < 12.0 || rect.width() < 80.0 || row_h < 6.0 {
@@ -1296,7 +1352,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         .filter(|(i, r)| Some(*i) != max_idx && clean(r.value) > 0.0 && (!has_pct || r.pct))
         .min_by(|a, b| frac_of(a.1).partial_cmp(&frac_of(b.1)).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i);
-    let bar_h = (row_h * 0.34).clamp(5.0, 9.0);
+    let bar_h = hbar_bar_h(row_h);
     // 悬停命中行（仅当指针在本图矩形内）
     // v0.2.511：悬停命中改用半开区间（x: [min, max)，y: [min, max)），指针恰在右 / 下边界外 1px 时不再误命中末行。
     let hover_row: Option<usize> = p
@@ -1484,7 +1540,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         };
         // v0.2.539：极窄行（gap_w < 21px，预算下限 12px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于 gap_w 并压到右侧裁剪窗外 / 轨道末端 →
         // 截断结果按实测宽复检，仍超预算则省略该行读数；常规宽度（原文或正常截断结果 ≤ 预算）像素不变。
-        let val_budget: f32 = gap_w.max(12.0);
+        let val_budget: f32 = hbar_val_budget(gap_w);
         let vtxt_raw = super::ov::fit_text(p, shown_txt, val_budget, &f_val);
         let vtxt: String = if pt::tw(p, &vtxt_raw, &f_val) <= val_budget { vtxt_raw } else { String::new() };
         let vp = p.with_clip_rect(Rect::from_min_max(Pos2::new(track_x1 + 2.0, rect.min.y), Pos2::new(val_right_x.max(track_x1 + 12.0), rect.max.y)));
@@ -2501,7 +2557,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             // （深色下调 0.50 → 完全悬停其它段时保留 0.50 亮度；浅色下调 0.58 → 保留 0.42 亮度，与 v0.2.519 描述一致）。数值不变。
             let dim_amt = if dark { 0.50 } else { 0.58 };
             let ca = 1.0 - dim_amt * any_hw * (1.0 - hw);
-            let step_n = (((to - from) / 2.2).ceil() as usize).max(2);
+            let step_n = donut_step_n(from, to);
             let mut pts = Vec::with_capacity(step_n + 1);
             for k in 0..=step_n {
                 let a = (from + (to - from) * k as f32 / step_n as f32).to_radians();
@@ -2904,7 +2960,7 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
     if let Some(xs) = x_ticks {
         if xs.len() >= 2 {
             let fl = pt::ui_font(9.5);
-            let step_w = plot.width() / (xs.len() - 1) as f32;
+            let step_w = line_xtick_step_w(plot.width(), xs.len());
             let min_gap = pt::tw(p, "00:00", &fl) + 16.0;
             // v0.2.556：抽稀步长走纯逻辑 axis_x_every（行为逐位不变）。
             let every = axis_x_every(step_w, min_gap);
@@ -4956,5 +5012,85 @@ mod tests {
         // 极值：radius = f32::MAX → radius × 0.7 ≈ 2.38e38 仍有限 → hi 巨大，sw 6.5 原样；radius = −f32::MAX → 乘积 −Inf，hi = max(−Inf, 2) = 2 → 回落 2。
         assert_eq!(donut_sw_clamp(6.5, f32::MAX), 6.5);
         assert_eq!(donut_sw_clamp(6.5, -f32::MAX), 2.0);
+    }
+
+    #[test]
+    fn v570_hbar_bar_h_and_val_budget_bounds() {
+        // hbar_bar_h：常规有限 row_h —— row_h 26 → 26 × 0.34 = 8.84；row_h 20 → 6.8；row_h 14 → 4.76 夹到下限 5。
+        assert!((hbar_bar_h(26.0) - 8.84).abs() < 1e-4);
+        assert!((hbar_bar_h(20.0) - 6.8).abs() < 1e-4);
+        assert_eq!(hbar_bar_h(14.0), 5.0);
+        // 恰在下限附近：row_h ≈ 14.7059 → 5.0；放宽到 15 → 5.1。
+        assert!((hbar_bar_h(5.0 / 0.34) - 5.0).abs() < 1e-4);
+        assert!((hbar_bar_h(15.0) - 5.1).abs() < 1e-4);
+        // 上限：row_h 26.4706 → 9.0 封顶；row_h 40 → 13.6 夹到 9。
+        assert!((hbar_bar_h(9.0 / 0.34) - 9.0).abs() < 1e-4);
+        assert_eq!(hbar_bar_h(40.0), 9.0);
+        assert_eq!(hbar_bar_h(200.0), 9.0);
+        // 非有限：NaN / ±Inf 一律回落 5px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_bar_h(v), 5.0);
+        }
+        // 负 row_h：乘积为负 → 夹到下限 5。
+        assert_eq!(hbar_bar_h(-30.0), 5.0);
+
+        // hbar_val_budget：max(gap_w, 12) 常规有限逐位不变 —— 24 → 24；18 → 18；12 → 12。
+        assert_eq!(hbar_val_budget(24.0), 24.0);
+        assert_eq!(hbar_val_budget(18.0), 18.0);
+        assert_eq!(hbar_val_budget(12.0), 12.0);
+        assert!((hbar_val_budget(17.5) - 17.5).abs() < 1e-5);
+        // 低于下限：gap_w 8 → 12；gap_w 0 → 12；gap_w −20（反向轨道）→ 12。
+        assert_eq!(hbar_val_budget(8.0), 12.0);
+        assert_eq!(hbar_val_budget(0.0), 12.0);
+        assert_eq!(hbar_val_budget(-20.0), 12.0);
+        // 极值有限：f32::MAX 原样（有限预算不封顶）。
+        assert_eq!(hbar_val_budget(f32::MAX), f32::MAX);
+        // 非有限：NaN / ±Inf 回落 12px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_val_budget(v), 12.0);
+        }
+    }
+
+    #[test]
+    fn v570_donut_step_n_and_line_xtick_step_w_bounds() {
+        // donut_step_n：span 4.0 → ceil(1.818) = 2；span 5.0 → ceil(2.273) = 3；span 90 → ceil(40.909) = 41。
+        assert_eq!(donut_step_n(0.0, 4.0), 2);
+        assert_eq!(donut_step_n(0.0, 5.0), 3);
+        assert_eq!(donut_step_n(-90.0, 0.0), 41);
+        assert_eq!(donut_step_n(10.0, 12.2), 2);
+        assert_eq!(donut_step_n(10.0, 14.5), 3);
+        // 极小正弧：span 0.1 → ceil 0.045 = 1 → 下限抬到 2；span 1e-6 → 2。
+        assert_eq!(donut_step_n(0.0, 0.1), 2);
+        assert_eq!(donut_step_n(0.0, 1e-6), 2);
+        // 退化弧角：span 0 / 负 / 反向（to < from）→ 2。
+        assert_eq!(donut_step_n(5.0, 5.0), 2);
+        assert_eq!(donut_step_n(0.0, -10.0), 2);
+        assert_eq!(donut_step_n(100.0, 0.0), 2);
+        // 非有限：from / to 任一 NaN / ±Inf，或差值溢出为 ±Inf → 2。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(donut_step_n(v, 90.0), 2);
+            assert_eq!(donut_step_n(0.0, v), 2);
+        }
+        assert_eq!(donut_step_n(-f32::MAX, f32::MAX), 2);
+        // 超上限：span = 154000 → 约 70000 步 > 65536 回落 2；上限内 span = 143000 → 约 65000 步（夹在 [2, 65536]）。
+        assert_eq!(donut_step_n(0.0, 154000.0), 2);
+        let capped = donut_step_n(0.0, 143000.0);
+        assert!((2..=65536).contains(&capped));
+        assert!(capped >= 60000);
+
+        // line_xtick_step_w：plot_w 340、n 5 → 340 / 4 = 85；plot_w 200、n 3 → 100。
+        assert_eq!(line_xtick_step_w(340.0, 5), 85.0);
+        assert_eq!(line_xtick_step_w(200.0, 3), 100.0);
+        // 临界小数：plot_w 100、n 7 → 16.666..；plot_w 0、n 4 → 0。
+        assert!((line_xtick_step_w(100.0, 7) - 16.666_666).abs() < 1e-4);
+        assert_eq!(line_xtick_step_w(0.0, 4), 0.0);
+        assert!((line_xtick_step_w(123.5, 2) - 123.5).abs() < 1e-5);
+        // 退化点数：n 1 / 0 → 0（不除零）。
+        assert_eq!(line_xtick_step_w(340.0, 1), 0.0);
+        assert_eq!(line_xtick_step_w(340.0, 0), 0.0);
+        // 非有限：plot_w NaN / ±Inf → 0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(line_xtick_step_w(v, 5), 0.0);
+        }
     }
 }

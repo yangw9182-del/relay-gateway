@@ -2,6 +2,8 @@
 //!
 //! 设计目标：单次选号只做几十次原子读 + 一次小锁，不做字符串比较以外的分配，
 //! 这样即便 16000 组 × 16000 账号的全池扫描也能在亚毫秒级完成。
+//!
+//! v0.2.570：`mask_proxy_label` 入口抽成 `trim_proxy_label_input`，先 trim 再剥前导 UTF-8 BOM 并再 trim；常规代理串逐字节不变。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -441,8 +443,15 @@ pub struct RouteStat {
 /// - 宿主名含 `@`（畸形代理串）时只保留最后一个 `@` 之后部分，正常 host 不受影响；
 /// - 超长宿主名截断到 64 字符，避免单个标签撑爆调用记录与面板；
 /// - scheme 统一小写（url crate 已小写化，这里再兜底一次）。
+/// v0.2.570：代理标签输入归一：先 trim 首尾空白，再剥一个前导 UTF-8 BOM 并再 trim。
+/// 无 BOM 的普通输入与旧 `str::trim` 结果逐字节一致；纯空白/仅 BOM 归为空串。
+fn trim_proxy_label_input(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 pub fn mask_proxy_label(proxy: Option<&str>) -> String {
-    let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = proxy.map(trim_proxy_label_input).filter(|s| !s.is_empty()) else {
         return "direct".into();
     };
     if let Ok(u) = url::Url::parse(raw) {
@@ -1357,5 +1366,27 @@ mod tests {
         gs.mark_gm_dead("", 3600);
         gs.mark_gm_dead("gpt-*", 3600);
         assert_eq!(gs.gm_dead.lock().len(), 127);
+    }
+    // ---------- v0.2.570：代理标签输入先去空白再剥 BOM ----------
+
+    #[test]
+    fn v570_trim_proxy_label_input_strips_bom_then_trims_whitespace() {
+        use super::{mask_proxy_label, trim_proxy_label_input};
+        // 手算：BOM 不属于 char::is_whitespace，旧写法会把 BOM 留在标签里。
+        assert_eq!(trim_proxy_label_input("\u{feff}http://1.2.3.4:8080"), "http://1.2.3.4:8080");
+        assert_eq!(trim_proxy_label_input("  \u{feff}  http://1.2.3.4:8080 \t"), "http://1.2.3.4:8080");
+        // 常规输入（无 BOM）保持旧 trim 口径。
+        assert_eq!(trim_proxy_label_input("  socks5://h:1080  "), "socks5://h:1080");
+        assert_eq!(trim_proxy_label_input("direct"), "direct");
+        assert_eq!(trim_proxy_label_input(""), "");
+        assert_eq!(trim_proxy_label_input("   "), "");
+        // 仅 BOM + 空白视为空，标签回落 direct；带 BOM 的正常 URL 与无 BOM 同结果。
+        assert_eq!(trim_proxy_label_input("\u{feff}   "), "");
+        assert_eq!(mask_proxy_label(Some("\u{feff}   ")), "direct");
+        assert_eq!(mask_proxy_label(None), "direct");
+        assert_eq!(
+            mask_proxy_label(Some("\u{feff}http://1.2.3.4:8080")),
+            "http://1.2.3.4:8080"
+        );
     }
 }

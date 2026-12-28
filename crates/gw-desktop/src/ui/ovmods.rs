@@ -53,6 +53,18 @@
 //! - health 环形视图旁注图例行距抽成纯函数 health_top_row_h：n_top > 0 时 ((rows_bot − rows_top) / n_top) 夹在 [11, 15.5]，否则 15.5；
 //!   任一输入非有限或 n_top == 0 回落 15.5px（旧式 NaN 经 clamp 透传 NaN 行距）；health 改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v569_kpi_bar_fill_w_and_hero_btn4_w_bounds / v569_health_top_row_h_bounds，不引入 egui 运行期依赖。
+//! v0.2.570：图表第七十四轮低风险打磨（复核 v0.2.569 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.569 未回退：kpi_bar_fill_w（约 L1656）、hero_btn4_w（约 L1671）、health_top_row_h（约 L1689）均在原位、行为不变；
+//! - traffic / health 视图模式轨道左缘抽成纯函数 mode_track_left：两行时 max(max_x − 2 − m_total, min_x + 2)（极窄卡不被推到左缘外），
+//!   单行时 max_x − 2 − pill_w − 10 − m_total；任一输入非有限回落 min_x + 2（非有限则 0），旧式 NaN 经 max 透传 NaN 轨道左缘；
+//!   两处内联式改走该函数，常规有限输入逐位不变；
+//! - health 健康度环半径抽成纯函数 health_ring_rad：窄卡 (top_h × 0.5 − 7).clamp(15, 22)，常规 (top_h × 0.5 − 11).clamp(16, 28)；
+//!   top_h 非有限回落下限 15 / 16px（旧式 NaN 经 clamp 透传 NaN 半径进 donut 绘制）；health 改走该函数，常规有限输入逐位不变；
+//! - health 健康度图例宽预算抽成纯函数 health_legend_budget：max(legend_raw, 20)；legend_raw 非有限回落 20px
+//!   （旧式 +Inf 得 +Inf 带进图例值 / 键预算、NaN 经 max 透传 NaN）；health 改走该函数，常规有限输入逐位不变；
+//! - connect 明细行值宽预算抽成纯函数 connect_val_budget：api 行 max(w − 126, 8)，其余 max(w − 80, 12)；
+//!   w 非有限时 api 行回落 8px、其余回落 12px（旧式 +Inf 预算带进 fit_text 与实测宽复检、NaN 透传 NaN）；connect 改走该函数，常规有限宽逐位不变；
+//! - 新增纯逻辑单测 2 项 v570_mode_track_left_and_health_ring_rad_bounds / v570_health_legend_budget_and_connect_val_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -1697,6 +1709,65 @@ fn health_top_row_h(rows_top: f32, rows_bot: f32, n_top: usize) -> f32 {
     raw.clamp(11.0, 15.5)
 }
 
+/// v0.2.570：traffic / health 视图模式轨道左缘（纯逻辑，便于极窄卡回归）——
+/// 两行时 max(max_x − 2 − m_total, min_x + 2)（窄卡轨道不越出左缘），单行时 max_x − 2 − pill_w − 10 − m_total；
+/// min_x / max_x / pill_w / m_total 任一非有限回落 min_x + 2（非有限则 0），旧式 NaN 经 max 透传 NaN 轨道左缘。
+/// 常规有限输入与 traffic / health 两处旧内联逐位一致。
+fn mode_track_left(min_x: f32, max_x: f32, pill_w: f32, m_total: f32, two_row: bool) -> f32 {
+    let lo = min_x + 2.0;
+    if !min_x.is_finite() || !max_x.is_finite() || !pill_w.is_finite() || !m_total.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    if two_row {
+        let b = (max_x - 2.0 - m_total).max(lo);
+        if b.is_finite() { b } else { if lo.is_finite() { lo } else { 0.0 } }
+    } else {
+        let b = max_x - 2.0 - pill_w - 10.0 - m_total;
+        if b.is_finite() { b } else { lo }
+    }
+}
+
+/// v0.2.570：health 健康度环半径（纯逻辑，便于极矮 / 退化回归）——
+/// 窄卡 (top_h × 0.5 − 7).clamp(15, 22)，常规 (top_h × 0.5 − 11).clamp(16, 28)；
+/// top_h 非有限时窄卡回落 15px、常规回落 16px（旧式 NaN 经 clamp 透传 NaN 半径进 donut 绘制）。
+/// 常规有限 top_h 与 health 旧内联表达式逐位一致。
+fn health_ring_rad(top_h: f32, narrow: bool) -> f32 {
+    if !top_h.is_finite() {
+        return if narrow { 15.0 } else { 16.0 };
+    }
+    if narrow {
+        (top_h * 0.5 - 7.0).clamp(15.0, 22.0)
+    } else {
+        (top_h * 0.5 - 11.0).clamp(16.0, 28.0)
+    }
+}
+
+/// v0.2.570：health 健康度图例宽预算（纯逻辑，便于极窄卡回归）—— max(legend_raw, 20)；
+/// legend_raw 非有限回落 20px（旧式 +Inf 得 +Inf 带进图例值 / 键预算、NaN 经 max 透传 NaN）。
+/// 常规有限 legend_raw 与 health 旧内联表达式逐位一致。
+fn health_legend_budget(legend_raw: f32) -> f32 {
+    if !legend_raw.is_finite() {
+        return 20.0;
+    }
+    let b = legend_raw.max(20.0);
+    if b.is_finite() { b } else { 20.0 }
+}
+
+/// v0.2.570：connect 明细行值宽预算（纯逻辑，便于极窄卡回归）—— api 行 max(w − 126, 8)，其余行 max(w − 80, 12)；
+/// w 非有限时 api 行回落 8px、其余回落 12px（旧式 +Inf 预算带进 fit_text 与实测宽复检、NaN 透传 NaN）。
+/// 常规有限 w 与 connect 旧内联表达式逐位一致。
+fn connect_val_budget(w: f32, api: bool) -> f32 {
+    if !w.is_finite() {
+        return if api { 8.0 } else { 12.0 };
+    }
+    let b = if api { (w - 126.0).max(8.0) } else { (w - 80.0).max(12.0) };
+    if b.is_finite() {
+        b
+    } else {
+        if api { 8.0 } else { 12.0 }
+    }
+}
+
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
 fn ops_grid_cols(avail_w: f32) -> usize {
     if avail_w >= 880.0 {
@@ -2793,7 +2864,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let two_row = r.width() < pill_w + 10.0 + m_total + 10.0;
     let mtop = if two_row { r.min.y + 34.0 } else { r.min.y };
     let head_h = if two_row { 66.0 } else { 36.0 };
-    let mleft = if two_row { (r.max.x - 2.0 - m_total).max(r.min.x + 2.0) } else { r.max.x - 2.0 - pill_w - 10.0 - m_total };
+    let mleft = mode_track_left(r.min.x, r.max.x, pill_w, m_total, two_row);
     let mtrack = Rect::from_min_size(Pos2::new(mleft, mtop), Vec2::new(m_total, 30.0));
     pt::shadow(p, mtrack, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
     // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（与流量卡 / 页头预设分段一致）。
@@ -3114,7 +3185,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // 窄卡片（宽 < 240）降级：缩小环形与左留白、隐藏环外 12 刻度环，把宽度让给右侧图例文字。
             let narrow = body.width() < 240.0;
             let ring_sw = if narrow { 5.5 } else { 6.5 };
-            let rad = if narrow { (top_h * 0.5 - 7.0).clamp(15.0, 22.0) } else { (top_h * 0.5 - 11.0).clamp(16.0, 28.0) };
+            let rad = health_ring_rad(top_h, narrow);
             let c = Pos2::new(body.min.x + if narrow { 6.0 } else { 14.0 } + rad + 3.5, body.min.y + top_h * 0.5);
             // v0.2.500：环形两层读数 —— 内环 = 评分（成功/活站），余量轨以极淡色示意；外沿加一圈细刻环增强仪表感。
             ch::donut(p, c, rad, ring_sw, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, if dark { 0.22 } else { 0.16 }))], &score_txt, score_sub, col);
@@ -3143,7 +3214,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // legend_raw ≥ 60px（值预算 ≥ 24px、键预算 ≥ 23px，fit_text 保底「单字 + …」约 21px 不再越界）时预算与旧式逐像素一致。
             let legend_raw: f32 = body.max.x - 2.0 - (lx + 12.0);
             let show_legend = legend_raw >= 60.0;
-            let legend_budget = legend_raw.max(20.0);
+            let legend_budget = health_legend_budget(legend_raw);
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
                 ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { Tone::Green } else { Tone::Amber }, true),
@@ -3340,7 +3411,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // v0.2.518：极窄卡片（宽 < 170px）下固定 60px 下限会让地址芯片 / 启动时间越出右缘或压到复制徽章；
         // API 行值预算受「左起 72px + 芯片内边 14px + 复制徽章 24px 右留白」约束（宽 ≥ 186px 时与原 w-126 一致）；
         // 非 API 行从 x+76 起绘，按实际可用宽（w-80）取预算，常规宽度仅放宽到右缘 4px 内。
-        let vw = if *tag == "api" { (r.width() - 126.0).max(8.0) } else { (r.width() - 80.0).max(12.0) };
+        let vw = connect_val_budget(r.width(), *tag == "api");
         // v0.2.535：fit_text 保底「单字 + …」可能宽于预算（API 行 vw 下限 8px 时约 12–16px，窄芯片会压到复制徽章）→
         // 截断结果按实测宽复检，仍超预算则省略文字（行标签 / 芯片底保留）；常规宽度下原文与正常截断结果均 ≤ 预算、像素不变。
         let show_raw = fit_text(p, val, vw, &vf);
@@ -4543,5 +4614,91 @@ mod tests {
         }
         // 溢出：rows_top = −f32::MAX、rows_bot = f32::MAX → 差 +Inf 非有限 → 15.5。
         assert_eq!(health_top_row_h(-f32::MAX, f32::MAX, 5), 15.5);
+    }
+
+    #[test]
+    fn v570_mode_track_left_and_health_ring_rad_bounds() {
+        // mode_track_left：拼装两行 —— min_x 10、max_x 310、m_total 120 → max(310 − 2 − 120, 10 + 2) = 188。
+        assert_eq!(mode_track_left(10.0, 310.0, 80.0, 120.0, true), 188.0);
+        // 极窄两行：max_x 150、m_total 200 → 150 − 2 − 200 = −52 → 回退左界 min_x + 2 = 12。
+        assert_eq!(mode_track_left(10.0, 150.0, 80.0, 200.0, true), 12.0);
+        // 恰在左界：max_x 134、m_total 120 → 134 − 2 − 120 = 12 == 左界。
+        assert_eq!(mode_track_left(10.0, 134.0, 80.0, 120.0, true), 12.0);
+        // 单行：max_x 310、pill_w 90、m_total 120 → 310 − 2 − 90 − 10 − 120 = 88；pill_w 不影响两行分支。
+        assert_eq!(mode_track_left(10.0, 310.0, 90.0, 120.0, false), 88.0);
+        assert_eq!(mode_track_left(10.0, 310.0, 0.0, 120.0, false), 178.0);
+        // 非有限：任一输入 NaN / ±Inf 回落 min_x + 2（非有限则 0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(mode_track_left(v, 310.0, 80.0, 120.0, true), 0.0);
+            assert_eq!(mode_track_left(10.0, v, 80.0, 120.0, true), 12.0);
+            assert_eq!(mode_track_left(10.0, 310.0, v, 120.0, false), 12.0);
+            assert_eq!(mode_track_left(10.0, 310.0, 80.0, v, true), 12.0);
+        }
+        // 溢出：max_x = f32::MAX、m_total = −f32::MAX → 差 +Inf → 回落左界 12（两行）；单行同口径回落 12。
+        assert_eq!(mode_track_left(10.0, f32::MAX, 80.0, -f32::MAX, true), 12.0);
+        assert_eq!(mode_track_left(10.0, f32::MAX, -f32::MAX, 80.0, false), 12.0);
+        // 负数单行：仍按原式 max_x − 2 − pill_w − 10 − m_total（下限由调用方仓位决定，不额外夹紧）。
+        assert_eq!(mode_track_left(10.0, 100.0, 80.0, 120.0, false), -112.0);
+
+        // health_ring_rad：常规 top_h 120 → 60 − 11 = 49 夹到 28；top_h 78 → 39 − 11 = 28；top_h 66 → 33 − 11 = 22。
+        assert_eq!(health_ring_rad(120.0, false), 28.0);
+        assert_eq!(health_ring_rad(78.0, false), 28.0);
+        assert_eq!(health_ring_rad(66.0, false), 22.0);
+        // 窄卡：top_h 66 → 33 − 7 = 26 夹到 22；top_h 50 → 25 − 7 = 18；top_h 40 → 20 − 7 = 13 夹到 15。
+        assert_eq!(health_ring_rad(66.0, true), 22.0);
+        assert_eq!(health_ring_rad(50.0, true), 18.0);
+        assert_eq!(health_ring_rad(40.0, true), 15.0);
+        // 恰在界：常规 top_h 54 → 27 − 11 = 16；top_h 53.9 → 15.95 夹到 16；窄卡 top_h 44 → 22 − 7 = 15 → 15。
+        assert_eq!(health_ring_rad(54.0, false), 16.0);
+        assert_eq!(health_ring_rad(53.9, false), 16.0);
+        assert_eq!(health_ring_rad(44.0, true), 15.0);
+        assert!((health_ring_rad(45.0, true) - 15.5).abs() < 1e-5);
+        // 非有限：top_h NaN / ±Inf → 窄卡 15、常规 16。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_ring_rad(v, true), 15.0);
+            assert_eq!(health_ring_rad(v, false), 16.0);
+        }
+    }
+
+    #[test]
+    fn v570_health_legend_budget_and_connect_val_budget_bounds() {
+        // health_legend_budget：max(legend_raw, 20) —— 120 → 120；60 → 60；20 → 20；19.5 → 20；0 → 20；−8 → 20。
+        assert_eq!(health_legend_budget(120.0), 120.0);
+        assert_eq!(health_legend_budget(60.0), 60.0);
+        assert_eq!(health_legend_budget(20.0), 20.0);
+        assert!((health_legend_budget(19.5) - 20.0).abs() < 1e-5);
+        assert_eq!(health_legend_budget(0.0), 20.0);
+        assert_eq!(health_legend_budget(-8.0), 20.0);
+        // 极值有限：f32::MAX 原样；临界小数 61.25 原样。
+        assert_eq!(health_legend_budget(f32::MAX), f32::MAX);
+        assert!((health_legend_budget(61.25) - 61.25).abs() < 1e-5);
+        // 非有限：NaN / ±Inf 回落 20px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_legend_budget(v), 20.0);
+        }
+
+        // connect_val_budget：api 行 max(w − 126, 8) —— w 300 → 174；w 186 → 60；w 134 → 8（恰界）；w 120 → 8；w 60 → 8。
+        assert_eq!(connect_val_budget(300.0, true), 174.0);
+        assert_eq!(connect_val_budget(186.0, true), 60.0);
+        assert_eq!(connect_val_budget(134.0, true), 8.0);
+        assert_eq!(connect_val_budget(120.0, true), 8.0);
+        assert_eq!(connect_val_budget(60.0, true), 8.0);
+        // 其余行 max(w − 80, 12) —— w 300 → 220；w 172 → 92；w 92 → 12（恰界）；w 91 → 12；w 40 → 12。
+        assert_eq!(connect_val_budget(300.0, false), 220.0);
+        assert_eq!(connect_val_budget(172.0, false), 92.0);
+        assert_eq!(connect_val_budget(92.0, false), 12.0);
+        assert_eq!(connect_val_budget(91.0, false), 12.0);
+        assert_eq!(connect_val_budget(40.0, false), 12.0);
+        // 临界小数：api w 200.5 → 74.5；其余 w 150.5 → 70.5。
+        assert!((connect_val_budget(200.5, true) - 74.5).abs() < 1e-5);
+        assert!((connect_val_budget(150.5, false) - 70.5).abs() < 1e-5);
+        // 非有限：api 行回落 8px、其余回落 12px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(connect_val_budget(v, true), 8.0);
+            assert_eq!(connect_val_budget(v, false), 12.0);
+        }
+        // 极值有限：f32::MAX 原样保留（不封顶）。
+        assert_eq!(connect_val_budget(f32::MAX, true), f32::MAX - 126.0);
+        assert_eq!(connect_val_budget(f32::MAX, false), f32::MAX - 80.0);
     }
 }
