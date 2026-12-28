@@ -5777,10 +5777,10 @@ mod tests {
         assert_eq!(v577_empty_pill_w(60.0, 19.0), 12.0);
         // 小数：tw 10.5、rect_w 30.5 → min(42.5, 22.5) = 22.5 原样。
         assert_eq!(v577_empty_pill_w(10.5, 30.5), 22.5);
-        // 零值 / 负值：tw 0、rect_w 300 → min(32, 292) = 32；tw −10、rect_w 300 → min(22, 292) = 22 夹到 12；
+        // 零值 / 负值：tw 0、rect_w 300 → min(32, 292) = 32；tw −10、rect_w 300 → min(22, 292) = 22（已高于下限 12，原样保留）；
         // tw 60、rect_w 0 → min(92, −8) = −8 夹到 12；tw 60、rect_w −30 → 夹到 12。
         assert_eq!(v577_empty_pill_w(0.0, 300.0), 32.0);
-        assert_eq!(v577_empty_pill_w(-10.0, 300.0), 12.0);
+        assert_eq!(v577_empty_pill_w(-10.0, 300.0), 22.0);
         assert_eq!(v577_empty_pill_w(60.0, 0.0), 12.0);
         assert_eq!(v577_empty_pill_w(60.0, -30.0), 12.0);
         // 非有限：tw / rect_w 任一 NaN / ±Inf 一律回落 12px。
