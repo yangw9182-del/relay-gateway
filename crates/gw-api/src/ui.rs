@@ -90,8 +90,11 @@ fn is_textual_mime(base: &str) -> bool {
 /// v0.2.553：前缀判定改为 ASCII 大小写不敏感并容忍多余前导 `/`（如 `Assets/chunk`
 /// 或 `/assets/chunk`），避免大小写/斜杠差异把缺失资源回落成首页 HTML。
 fn should_fallback_to_index(path: &str) -> bool {
-    let lower = path.trim_start_matches('/').to_ascii_lowercase();
-    !path.contains('.') && !lower.starts_with("assets/")
+    // v0.2.564：先去掉首尾空白（以及多余前导 `/`）再判扩展名与 `assets/` 前缀，
+    // 避免带空白包裹的 `" assets/chunk "` 或 `" settings.html "` 被误判；常规路径逐字节不变。
+    let p = path.trim().trim_start_matches('/');
+    let lower = p.to_ascii_lowercase();
+    !p.contains('.') && !lower.starts_with("assets/")
 }
 
 #[cfg(test)]
@@ -170,5 +173,22 @@ mod tests {
         // 仅裁首尾空白，中间大小写与后缀判定与常规输入一致。
         assert!(is_textual_mime("TEXT/PLAIN"));
         assert!(!is_textual_mime("application/jsonx"));
+    }
+
+    // ---- v0.2.564：should_fallback_to_index 先 trim 首尾空白再判扩展名与 assets/ 前缀 ----
+    #[test]
+    fn v564_should_fallback_to_index_trims_surrounding_whitespace() {
+        // 手算：p = trim 后再剥前导 '/'；含 '.' 或小写以 "assets/" 开头 → false，否则 true。
+        assert!(should_fallback_to_index("  settings  "));
+        assert!(should_fallback_to_index("\t/settings\n"));
+        assert!(should_fallback_to_index("   "));
+        assert!(!should_fallback_to_index("  settings.html  "));
+        assert!(!should_fallback_to_index("  assets/chunk  "));
+        assert!(!should_fallback_to_index("\t/Assets/chunk\n"));
+        assert!(!should_fallback_to_index("  a.b/c  "));
+        // 常规无空白输入结果不变。
+        assert!(should_fallback_to_index("settings"));
+        assert!(should_fallback_to_index("assets"));
+        assert!(!should_fallback_to_index("assets/app.js"));
     }
 }

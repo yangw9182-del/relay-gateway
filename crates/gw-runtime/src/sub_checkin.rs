@@ -929,6 +929,9 @@ pub fn qoder_minimal_headers(access_token: &str) -> Vec<(&'static str, String)> 
 }
 
 pub fn is_safe_campaign_id(id: &str) -> bool {
+    // v0.2.564：先去掉首尾空白再判字符集（调用方虽已 val_str trim，这里独立防误判）；
+    // 纯空白按空串拒绝，常规无空白 id 逐字节不变。
+    let id = id.trim();
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
@@ -2109,5 +2112,24 @@ mod tests {
         assert!(v["reward"].is_number(), "{v}");
         // 极小负数正常累加不触发溢出分支。
         assert_eq!(finite_acc(1.0e308, -1.0e308), 0.0);
+    }
+
+    // ---- v0.2.564：is_safe_campaign_id 对首尾空白做加性归一 ----
+    #[test]
+    fn v564_is_safe_campaign_id_trims_surrounding_whitespace() {
+        // 手算：trim 后非空且每个字符 ∈ [A-Za-z0-9_-] → true。
+        assert!(is_safe_campaign_id("  camp-1 "));
+        assert!(is_safe_campaign_id("\tabc_DEF09\n"));
+        assert!(is_safe_campaign_id("  a  "));
+        // trim 后为空 → false。
+        assert!(!is_safe_campaign_id("   "));
+        assert!(!is_safe_campaign_id("\t\n"));
+        // 内部空白 / 路径穿越 / 标点即使带外层空白仍拒绝。
+        assert!(!is_safe_campaign_id("  ../admin  "));
+        assert!(!is_safe_campaign_id(" a b "));
+        assert!(!is_safe_campaign_id(" id?x=1 "));
+        // 常规无空白输入结果不变。
+        assert!(is_safe_campaign_id("x-y_z09"));
+        assert!(!is_safe_campaign_id(""));
     }
 }

@@ -1,4 +1,14 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.564：图表第六十八轮低风险打磨（复核 v0.2.563 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.563 未回退：traffic_tip_half_l（约 L1390）、traffic_tip_half_r（约 L1400）、ops_side_vt_budget（约 L1410）、
+//!   ops_side_k_budget（约 L1419）、ops_grid_cols（约 L1427）均在原位、行为不变；
+//! - kpi 瓦片网格列数抽成纯函数 kpi_grid_cols（宽 ≥ 760 → 5 列、≥ 470 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列），
+//!   瓦片宽抽成纯函数 kpi_tile_w（floor((宽 − gap×(cols−1)) / cols)，每列 < 80px 时下限放到 16px，非有限宽回落 16px），
+//!   瓦片高抽成纯函数 kpi_tile_h（(可用高 − gap×(rows−1)) / rows 下限 78px，可用高非有限回落 78px）；kpi 改走三函数，
+//!   常规宽度（260–420px 卡片及更宽布局）逐位不变，退化输入不再把 NaN 宽高带进交互矩形；
+//! - traffic 明细表头列名预算抽成纯函数 detail_hdr_budget（(右锚点 − 裁剪左界 − 2px 右留) 下限 8px；任一输入非有限回落 8px），
+//!   明细表头 成功率 / 成功 / 失败 三处改走该函数，常规逐位不变；
+//! - 新增纯逻辑单测 2 项 v564_kpi_grid_geom_bounds / v564_detail_hdr_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -1025,16 +1035,15 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         ("代理出口", Icon::Globe, if pool_alive > 0.0 { Tone::Green } else { Tone::Rose }, pool_alive, String::new(), format!("库存 {}，国内 {} 节点", fmt_compact(pool_total), fmt_compact(pool_cn)), View::Pool),
         ("今日签到", Icon::CalendarCheck, if failing > 0 { Tone::Amber } else { Tone::Violet }, ok_today, format!("/ {}", fmt_compact(sites)), if running { "正在后台分批执行签到…".into() } else if normal_tokens > 0.0 { format!("普通约 {} tok · 今日 +{}", fmt_compact(normal_tokens), fmt_compact(today_in)) } else { format!("今日入账 {} · 异常 {}", fmt_compact(today_in), failing) }, View::Checkin),
     ];
-    let n_cols = if r.width() >= 760.0 { 5 } else if r.width() >= 470.0 { 3 } else { 2 };
+    // v0.2.564：网格列数 / 瓦片宽 / 瓦片高分别走纯函数 kpi_grid_cols / kpi_tile_w / kpi_tile_h（常规宽度逐位一致）。
+    let n_cols = kpi_grid_cols(r.width());
     let gap = 10.0;
     // v0.2.536：极窄卡（宽 < 170px，两列时每列可用宽 < 80px）旧式 `.max(80.0)` 下限会把右列瓦片推出 r.max.x 被裁 →
-    // 每列可用宽 < 80 时下限 80 → 16（与 ops 瓦片同口径），常规宽度（每列 ≥ 80px）与旧式逐像素一致。
-    let cw_raw: f32 = ((r.width() - gap * (n_cols as f32 - 1.0)) / n_cols as f32).floor();
-    let cw: f32 = if cw_raw < 80.0 { cw_raw.max(16.0) } else { cw_raw };
-    // 行高：足够时撑满，否则压缩到最小 84
+    // 每列可用宽 < 80 时下限 80 → 16（与 ops 瓦片同口径），常规宽度（每列 ≥ 80px）与旧式逐像素一致（见 kpi_tile_w）。
+    let cw: f32 = kpi_tile_w(r.width(), gap, n_cols);
+    // 行高：足够时撑满，否则压缩到最小 78
     let rows_n = (5 + n_cols - 1) / n_cols;
-    let avail_h = r.height();
-    let ch = ((avail_h - gap * (rows_n as f32 - 1.0)) / rows_n as f32).max(78.0);
+    let ch = kpi_tile_h(r.height(), gap, rows_n);
     let do_count = app.motion.enabled && !app.motion.reduce_motion && app.motion.defaults.iter().any(|x| x == "countUp");
     for (i, (label, icon, tone, val, total, hint, dest)) in items.iter().enumerate() {
         let cx = r.min.x + (i % n_cols) as f32 * (cw + gap);
@@ -1418,6 +1427,50 @@ fn ops_side_k_budget(card_w: f32, vw: f32) -> f32 {
         return 18.0;
     }
     (card_w - 18.0 - 6.0 - vw - 4.0).max(18.0)
+}
+
+/// v0.2.564：kpi 瓦片网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 760 → 5 列、≥ 470 → 3 列、其余 2 列（含全部 260–420px 窄卡）；
+/// NaN 比较恒 false 回落 2 列。
+fn kpi_grid_cols(width: f32) -> usize {
+    if width >= 760.0 {
+        5
+    } else if width >= 470.0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// v0.2.564：kpi 瓦片宽（纯逻辑，便于单测）—— raw = floor((w − gap×(cols−1)) / cols)，cols 至少按 1 计；
+/// raw < 80px 时下限放到 16px（极窄卡不把右列推出容器），否则原样；w 非有限时回落 16px（旧式 NaN.floor() 带进交互矩形）。
+/// 常规宽度（每列 ≥ 80px）与旧内联逐位一致。
+fn kpi_tile_w(width: f32, gap: f32, cols: usize) -> f32 {
+    if !width.is_finite() {
+        return 16.0;
+    }
+    let c = cols.max(1) as f32;
+    let raw = ((width - gap * (c - 1.0)) / c).floor();
+    if raw < 80.0 { raw.max(16.0) } else { raw }
+}
+
+/// v0.2.564：kpi 瓦片高（纯逻辑，便于单测）—— (avail_h − gap×(rows−1)) / rows，下限 78px；rows 至少按 1 计；
+/// avail_h 非有限时回落 78px（旧式 NaN.max(78.0) 返回 78 的语义显式化，+Inf 不再得 +Inf 高）。常规高度与旧内联逐位一致。
+fn kpi_tile_h(avail_h: f32, gap: f32, rows: usize) -> f32 {
+    if !avail_h.is_finite() {
+        return 78.0;
+    }
+    let r = rows.max(1) as f32;
+    ((avail_h - gap * (r - 1.0)) / r).max(78.0)
+}
+
+/// v0.2.564：traffic 明细表头列名预算（纯逻辑，便于单测）—— (右锚点 anchor_x − 裁剪左界 left_x − 气口 gap) 下限 8px；
+/// anchor_x / left_x / gap 任一非有限时回落 8px（旧式 +Inf 锚点会得到 +Inf 预算带进 fit_text 与实测宽复检）；
+/// 常规有限输入（空间不足 8px 时同样夹到下限）与旧内联 `.max(8.0)` 逐位一致。
+fn detail_hdr_budget(anchor_x: f32, left_x: f32, gap: f32) -> f32 {
+    if !anchor_x.is_finite() || !left_x.is_finite() || !gap.is_finite() {
+        return 8.0;
+    }
+    (anchor_x - left_x - gap).max(8.0)
 }
 
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
@@ -2059,7 +2112,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             if hok_r > hok_l + 1.0 && x_ok_col > hok_l + 6.0 {
                 // v0.2.545：与 v0.2.544「成功率」表头同口径 —— 极窄内容区下锚点距裁剪左界可 < 21px，
                 // 整串直绘「成功」会被裁剪窗左缘切半截 → 显式预算 ok_hdr_bud: f32 按实测宽 fit_text 截断，仍超预算则省略（常规宽度像素不变）。
-                let ok_hdr_bud: f32 = (x_ok_col - hok_l - 2.0).max(8.0);
+                // v0.2.564：表头列名预算统一走纯函数 detail_hdr_budget（常规逐位一致；非有限输入回落 8px）。
+                let ok_hdr_bud: f32 = detail_hdr_budget(x_ok_col, hok_l, 2.0);
                 let ok_hdr_raw = if pt::tw(p, "成功", &fh) > ok_hdr_bud { fit_text(p, "成功", ok_hdr_bud, &fh) } else { "成功".to_string() };
                 let ok_hdr_s: String = if pt::tw(p, &ok_hdr_raw, &fh) <= ok_hdr_bud { ok_hdr_raw } else { String::new() };
                 if !ok_hdr_s.is_empty() {
@@ -2071,7 +2125,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let hp_fail = p.with_clip_rect(Rect::from_min_max(Pos2::new(hfail_l, head.min.y), Pos2::new(hfail_r.max(hfail_l + 1.0), head.max.y)));
             if hfail_r > hfail_l + 1.0 && x_fail_col > hfail_l + 6.0 {
                 // v0.2.545：同上，「失败」表头同走显式预算 fail_hdr_bud: f32 + 实测宽复检，极窄时省略而非硬切。
-                let fail_hdr_bud: f32 = (x_fail_col - hfail_l - 2.0).max(8.0);
+                let fail_hdr_bud: f32 = detail_hdr_budget(x_fail_col, hfail_l, 2.0);
                 let fail_hdr_raw = if pt::tw(p, "失败", &fh) > fail_hdr_bud { fit_text(p, "失败", fail_hdr_bud, &fh) } else { "失败".to_string() };
                 let fail_hdr_s: String = if pt::tw(p, &fail_hdr_raw, &fh) <= fail_hdr_bud { fail_hdr_raw } else { String::new() };
                 if !fail_hdr_s.is_empty() {
@@ -2083,7 +2137,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.544：极窄内容区下 pct_w 可 < 21px，表头「成功率」整串直绘会越出裁剪窗 / 压到前列表头 →
                 // 新增显式预算 hdr_bud: f32，超预算按实测宽 fit_text 截断，截断结果仍超预算则省略该表头文字（单元格读数不变）；常规宽度像素不变。
                 let pct_h_clip = Rect::from_min_max(Pos2::new((x_fail_col + 1.0).min(x_pct_col - 1.0), head.min.y), Pos2::new(x_pct_col.max(head.min.x + 1.0), head.max.y));
-                let hdr_bud: f32 = (x_pct_col - (x_fail_col + 1.0) - 2.0).max(8.0);
+                let hdr_bud: f32 = detail_hdr_budget(x_pct_col, x_fail_col + 1.0, 2.0);
                 let hdr_raw = if pt::tw(p, "成功率", &fh) > hdr_bud { fit_text(p, "成功率", hdr_bud, &fh) } else { "成功率".to_string() };
                 let hdr_s: String = if pt::tw(p, &hdr_raw, &fh) <= hdr_bud { hdr_raw } else { String::new() };
                 if !hdr_s.is_empty() {
@@ -3860,5 +3914,83 @@ mod tests {
         assert_eq!(ops_side_k_budget(f32::INFINITY, 60.0), 18.0);
         assert_eq!(ops_side_k_budget(160.0, f32::NAN), 18.0);
         assert_eq!(ops_side_k_budget(160.0, f32::INFINITY), 18.0);
+    }
+
+    #[test]
+    fn v564_kpi_grid_geom_bounds() {
+        // kpi_grid_cols(width)：≥ 760 → 5 列、≥ 470 → 3 列、其余 2 列；NaN 比较恒 false → 2 列。
+        assert_eq!(kpi_grid_cols(760.0), 5);
+        assert_eq!(kpi_grid_cols(759.9), 3);
+        assert_eq!(kpi_grid_cols(470.0), 3);
+        assert_eq!(kpi_grid_cols(469.9), 2);
+        assert_eq!(kpi_grid_cols(420.0), 2);
+        assert_eq!(kpi_grid_cols(260.0), 2);
+        assert_eq!(kpi_grid_cols(0.0), 2);
+        assert_eq!(kpi_grid_cols(-10.0), 2);
+        assert_eq!(kpi_grid_cols(f32::NAN), 2);
+        // kpi_tile_w(width, gap, cols)：2 列 gap 10 时 cw_raw = floor((w − 10) / 2)；420 → floor(410 / 2) = 205；
+        // 260 → floor(250 / 2) = 125（≥ 80 原样）；170 → floor(160 / 2) = 80（恰 80 原样）；169 → floor(159 / 2) = 79 → max(79, 16) = 79。
+        assert_eq!(kpi_tile_w(420.0, 10.0, 2), 205.0);
+        assert_eq!(kpi_tile_w(260.0, 10.0, 2), 125.0);
+        assert_eq!(kpi_tile_w(170.0, 10.0, 2), 80.0);
+        assert_eq!(kpi_tile_w(169.0, 10.0, 2), 79.0);
+        // 极窄：w 42 → floor(32 / 2) = 16（恰下限）；w 41.9 → floor(31.9 / 2) = floor(15.95) = 15 → max(15, 16) = 16；w 0 → floor(−5) = −5 → 16。
+        assert_eq!(kpi_tile_w(42.0, 10.0, 2), 16.0);
+        assert_eq!(kpi_tile_w(41.9, 10.0, 2), 16.0);
+        assert_eq!(kpi_tile_w(0.0, 10.0, 2), 16.0);
+        // 其它列档：760 宽 5 列 → floor((760 − 40) / 5) = floor(144) = 144；470 宽 3 列 → floor((470 − 20) / 3) = floor(150) = 150。
+        assert_eq!(kpi_tile_w(760.0, 10.0, 5), 144.0);
+        assert_eq!(kpi_tile_w(470.0, 10.0, 3), 150.0);
+        // 小数 / 浮点近似：w 101.5 2 列 → (101.5 − 10) / 2 = 45.75 → floor 45（< 80 原样）。
+        assert_eq!(kpi_tile_w(101.5, 10.0, 2), 45.0);
+        // cols == 0 按 1 列计：w 120 → 120；width 非有限回落 16px。
+        assert_eq!(kpi_tile_w(120.0, 10.0, 0), 120.0);
+        assert_eq!(kpi_tile_w(f32::NAN, 10.0, 2), 16.0);
+        assert_eq!(kpi_tile_w(f32::INFINITY, 10.0, 2), 16.0);
+        assert_eq!(kpi_tile_w(f32::NEG_INFINITY, 10.0, 2), 16.0);
+        // kpi_tile_h(avail_h, gap, rows)：rows 至少按 1 计；下限 78px。
+        // 1 行：200 → 200；77 → 78；78 → 78。
+        assert_eq!(kpi_tile_h(200.0, 10.0, 1), 200.0);
+        assert_eq!(kpi_tile_h(77.0, 10.0, 1), 78.0);
+        assert_eq!(kpi_tile_h(78.0, 10.0, 1), 78.0);
+        // 3 行 gap 10：avail_h 300 → (300 − 20) / 3 = 93.333…（f32 近似校验）；avail_h 250 → (230) / 3 = 76.666… → 78。
+        assert!((kpi_tile_h(300.0, 10.0, 3) - 280.0 / 3.0).abs() < 1e-4);
+        assert_eq!(kpi_tile_h(250.0, 10.0, 3), 78.0);
+        // 恰在界上：3 行 gap 10 → 78 × 3 + 20 = 254 → (254 − 20) / 3 = 78 原样。
+        assert_eq!(kpi_tile_h(254.0, 10.0, 3), 78.0);
+        // 2 行 gap 10：avail_h 166 → (166 − 10) / 2 = 78；165.9 → 77.95 → 78。
+        assert_eq!(kpi_tile_h(166.0, 10.0, 2), 78.0);
+        assert_eq!(kpi_tile_h(165.9, 10.0, 2), 78.0);
+        // rows == 0 按 1 行计；avail_h 非有限回落 78px。
+        assert_eq!(kpi_tile_h(120.0, 10.0, 0), 120.0);
+        assert_eq!(kpi_tile_h(f32::NAN, 10.0, 3), 78.0);
+        assert_eq!(kpi_tile_h(f32::INFINITY, 10.0, 3), 78.0);
+        assert_eq!(kpi_tile_h(f32::NEG_INFINITY, 10.0, 3), 78.0);
+    }
+
+    #[test]
+    fn v564_detail_hdr_budget_bounds() {
+        // detail_hdr_budget(anchor_x, left_x, gap) = max(anchor_x − left_x − gap, 8)，任一输入非有限回落 8。
+        // 常规 260–420px 卡片档：成功 / 失败列预算约 50–64px。
+        assert_eq!(detail_hdr_budget(300.0, 240.0, 2.0), 58.0);
+        assert_eq!(detail_hdr_budget(360.0, 300.0, 2.0), 58.0);
+        // 恰在下限：anchor − left − gap = 8 → 8；7.9 → 夹到 8；空间为负（裁剪窗反向）→ 8。
+        assert_eq!(detail_hdr_budget(110.0, 100.0, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(109.9, 100.0, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(90.0, 100.0, 2.0), 8.0);
+        // 成功率列：anchor = x_pct_col、left = x_fail_col + 1、gap 2 → 列宽 68 时预算 65；列宽 62 时 59。
+        assert_eq!(detail_hdr_budget(340.0, 271.0, 2.0), 67.0);
+        assert_eq!(detail_hdr_budget(340.0, 277.0, 2.0), 61.0);
+        // 浮点近似：10.5 → 8.5。
+        assert_eq!(detail_hdr_budget(110.5, 100.0, 2.0), 8.5);
+        // 非有限：anchor / left / gap 任一为 NaN / ±Inf 回落 8px。
+        assert_eq!(detail_hdr_budget(f32::NAN, 240.0, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(f32::INFINITY, 240.0, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(f32::NEG_INFINITY, 240.0, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(300.0, f32::NAN, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(300.0, f32::INFINITY, 2.0), 8.0);
+        assert_eq!(detail_hdr_budget(300.0, 240.0, f32::NAN), 8.0);
+        assert_eq!(detail_hdr_budget(300.0, 240.0, f32::INFINITY), 8.0);
+        assert_eq!(detail_hdr_budget(300.0, 240.0, f32::NEG_INFINITY), 8.0);
     }
 }

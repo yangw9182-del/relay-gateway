@@ -31,6 +31,7 @@
 //! v0.2.561：边界缺陷修补（2 处）—— ① 各卡片内容区 body 统一抽为纯函数 `v561_ov_body`（宽 / 高 / body_top 非有限时退化为零矩形，不再把 NaN 坐标传入图表绘制），有限输入与旧公式逐像素一致（高 > 120 底留 20，否则留 2）；② 脚注链接 `link()` 的容纳判据抽为纯函数 `v561_link_fits`，文字宽或卡片宽非有限时视为放不下、走既有整卡 tooltip 兜底（旧版 NaN 宽会继续绘制 NaN 命中框），常规宽度口径（w + 10 ≤ 卡宽）不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.562：边界缺陷修补（3 处）—— ① 签到概览脚注「今日进度」迷你条宽度预算抽为纯函数 `v562_ck_progress_w`：极窄卡下旧版 `max(nx + 14, bar_x1 − 96)` 会被徽章横坐标 nx 顶穿右缘（轨道越出卡片右缘），现宽度夹到 `(bar_x1 − (nx + 14)).max(0)`，常规宽度（剩余 ≥ 96）仍为 96 / 端点位置逐像素不变，不足 28px 沿用原门槛整条让位；进度填充宽夹到 ≤ 轨道宽（不再出现 `(bw·frac).max(3)` 超出轨道右缘的越界填充）；② 最近调用（calls）行模型名预算抽为纯函数 `v562_calls_name_max`：行宽 / 保留宽非有限时归 0（旧版 NaN 会一路传入 fit_text 产出 NaN 文本布局），常规宽度（≥ 20）与原 `(body.width − 92 − 16 − reserve − 10).max(20)` 逐项一致；失败徽章 / 耗时芯片左缘亦夹到 body 左缘 + 2（极窄卡不再画到 body 左侧外）；③ 环形图例首行语义底纹宽夹到 ≥ 0（极窄体下 `lw − 8 − all_w` 可为负而坐标反转）。三处附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.563：边界缺陷修补（2 处）—— ① 环形图例（mode_chart donut）每行名称预算抽为纯函数 `v563_donut_lab_w`：常规宽度（预算 ≥ 10px）与原 `.max(10.0)` 逐像素一致，极窄图例卡（预算 0~10px）改为按真实预算 fit_text 并实测宽复检、放不下省略名称（预算 ≤ 0 直接省略），不再硬撑 10px 压到右侧占比读数上；② 明细视图（mode_chart detail）行名称预算抽为纯函数 `v563_detail_name_max`（行宽 − 46 − 数值宽 − 22，非有限输入归 0）：常规宽度（预算 ≥ 20px）与原 `.max(20.0)` 逐像素一致，极窄明细卡（预算 0~20px）同样实测复检 / 省略，不再硬撑 20px 压到右侧数值列上。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! v0.2.564：边界缺陷修补（2 处）—— ① 最近调用（calls）统计胶囊截断后的「+N」溢出胶囊几何抽为纯函数 `v564_ov_chip`（间隙 / 可用区 / 完整-紧凑-纯文字三档与旧内联式逐项一致；bx / 卡片坐标 / 文字宽非有限时归为不可绘制，不再产出 NaN 胶囊矩形）。② 签到概览脚注普通 Token 徽章容纳判据抽为纯函数 `v564_ck_tok_fits`，上方发丝分隔线预检与下方实际绘制共用同一判据（旧两式等价，防漂移；非有限输入视为放不下）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1010,16 +1011,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.548：窄卡防静默截断 —— 统计胶囊被截断时在左端补「+N」读数（沿用中性玻璃胶囊与三层信标，空间不足逐级收紧）。
         let ov_txt = format!("+{dropped}");
         let otw = pt::tw(p, &ov_txt, &f);
-        let gap_ov: f32 = if bx < r.max.x - 4.0 { 4.0 } else { 0.0 };
-        let room_ov: f32 = bx - gap_ov - (r.min.x + 2.0);
-        // (胶囊总宽, 文字左内距, 是否带信标)：完整 22 高胶囊 → 紧凑信标 → 纯文字；沿用同一圆角 / 描边 / 投影样式。
-        let (need_ov, tx_ov, has_ov): (f32, f32, bool) = if otw + 29.0 <= room_ov {
-            (otw + 29.0, 19.0, true)
-        } else if otw + 24.0 <= room_ov {
-            (otw + 24.0, 15.0, true)
-        } else {
-            (otw + 16.0, 8.0, false)
-        };
+        // v0.2.564：间隙 / 可用区 / 三档几何抽为纯函数 v564_ov_chip（常规输入与旧内联式逐项一致；
+        // bx / 卡片坐标 / 文字宽非有限时归为不可绘制，不再产出 NaN 胶囊矩形）。
+        let (gap_ov, room_ov, need_ov, tx_ov, has_ov) = v564_ov_chip(bx, r.min.x, r.max.x, otw);
         if need_ov <= room_ov {
             let orr = Rect::from_min_size(Pos2::new(bx - gap_ov - need_ov, r.min.y + 3.0), Vec2::new(need_ov, 22.0));
             pt::shadow(p, orr, 11, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
@@ -1435,12 +1429,13 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.519：无启用站点且无任何脚注内容时不画分隔线，避免富空态下方悬一条空发丝线（旧版无条件绘制）。
     // v0.2.557：分隔线判据对齐实际绘制 —— 有运行中 / 降级徽章、有启用站点进度条时照旧绘制；仅剩普通 Token 徽章时
     // 改按与下方绘制同口径的实测宽 + 16px 徽章内边距 + 4px 右缘安全距预检，临界宽度不再出现「有发丝线无徽章」。
+    // v0.2.564：普通 Token 徽章容纳判据抽为纯函数 v564_ck_tok_fits —— 发丝线预检与下方实际绘制共用同一判据（旧两式等价，防漂移），
+    // 非有限坐标 / 文字宽视为放不下。
     let has_foot = running
         || degraded > 0.0
         || sites > 0.0
         || (normal_tokens > 0.0
-            && r.min.x + 2.0 + 120.0 < r.max.x
-            && r.min.x + 2.0 + pt::tw(p, &format!("普通约 {} tok", fmt_compact(normal_tokens)), &pt::bold_font(10.5)) + 20.0 <= r.max.x);
+            && v564_ck_tok_fits(r.min.x + 2.0, r.max.x, pt::tw(p, &format!("普通约 {} tok", fmt_compact(normal_tokens)), &pt::bold_font(10.5))));
     if has_foot {
         foot_rule(p, col, r);
     }
@@ -1491,7 +1486,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.520：普通 Token 徽章补右缘宽度预检（与 ch::badge 同字体同公式），窄卡下不再越过卡片右缘盖住右侧进度计数。
     let tok_txt = format!("普通约 {} tok", fmt_compact(normal_tokens));
     let tok_need = pt::tw(p, &tok_txt, &pt::bold_font(10.5)) + 16.0;
-    if normal_tokens > 0.0 && nx + 120.0 < r.max.x && nx + tok_need + 4.0 <= r.max.x {
+    // v0.2.564：与上方 has_foot 预检共用 v564_ck_tok_fits（tok_need − 16 + 4 = tw + 4 与之等价）。
+    if normal_tokens > 0.0 && v564_ck_tok_fits(nx, r.max.x, tok_need - 16.0) {
         let w = ch::badge(p, nx, fy, &tok_txt, if dark { Tone::Violet.c500() } else { Tone::Violet.c600() }, pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
         let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
         ckb_fx(ui, p, br, Tone::Violet, egui::Id::new(("ovm", key, "ckb", 2))).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
@@ -2024,6 +2020,31 @@ fn v563_detail_name_max(body_w: f32, val_w: f32) -> f32 {
     body_w - 46.0 - val_w - 22.0
 }
 
+/// v0.2.564：最近调用（calls）统计胶囊截断后的「+N」溢出胶囊几何 —— 返回 (右间隙 gap, 可用区 room, 胶囊宽 need, 文字左内距 tx, 是否带信标)；
+/// 间隙：bx 距卡片右缘 > 4 时留 4，否则 0；可用区 = bx − gap − (r_min_x + 2)；
+/// 三档：完整 22 高胶囊（otw + 29 ≤ room）→ 紧凑信标（otw + 24 ≤ room）→ 纯文字（otw + 16）；
+/// 任一输入非有限时退化为 (0, 0, 1, 8, false)（need 1 > room 0，调用处 `need <= room` 不绘制），不再产出 NaN 胶囊矩形。
+fn v564_ov_chip(bx: f32, r_min_x: f32, r_max_x: f32, otw: f32) -> (f32, f32, f32, f32, bool) {
+    if !bx.is_finite() || !r_min_x.is_finite() || !r_max_x.is_finite() || !otw.is_finite() {
+        return (0.0, 0.0, 1.0, 8.0, false);
+    }
+    let gap = if bx < r_max_x - 4.0 { 4.0 } else { 0.0 };
+    let room = bx - gap - (r_min_x + 2.0);
+    if otw + 29.0 <= room {
+        (gap, room, otw + 29.0, 19.0, true)
+    } else if otw + 24.0 <= room {
+        (gap, room, otw + 24.0, 15.0, true)
+    } else {
+        (gap, room, otw + 16.0, 8.0, false)
+    }
+}
+
+/// v0.2.564：签到概览脚注普通 Token 徽章容纳判据 —— 左缘 nx 距卡片右缘保留 > 120px，且文字宽 tw 的徽章（tw + 16 内边距 + 4 右缘安全距）
+/// 仍放得下；任一输入非有限时视为放不下（旧式 NaN 比较为 false 但语义上不绘制，统一为显式 false）。
+fn v564_ck_tok_fits(nx: f32, r_max_x: f32, tw: f32) -> bool {
+    nx.is_finite() && r_max_x.is_finite() && tw.is_finite() && nx + 120.0 < r_max_x && nx + tw + 20.0 <= r_max_x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2232,5 +2253,53 @@ mod tests {
         assert_eq!(v563_detail_name_max(360.0, f32::NAN), 0.0);
         assert_eq!(v563_detail_name_max(f32::INFINITY, 60.0), 0.0);
         assert_eq!(v563_detail_name_max(360.0, f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v564_ov_chip_and_ck_tok_fits() {
+        // 溢出胶囊完整档：bx = 200 距卡片右缘 300 超过 4 → gap 4；room = 200 − 4 − (20 + 2) = 174；
+        // otw 40 → 40 + 29 = 69 ≤ 174 → (4, 174, 69, 19, true)。
+        assert_eq!(v564_ov_chip(200.0, 20.0, 300.0, 40.0), (4.0, 174.0, 69.0, 19.0, true));
+        // 贴右缘：bx = 298 距 300 不足 4 → gap 0；room = 298 − 0 − 22 = 276；otw 247 → 247 + 29 = 276 ≤ 276 → 完整档。
+        assert_eq!(v564_ov_chip(298.0, 20.0, 300.0, 247.0), (0.0, 276.0, 276.0, 19.0, true));
+        // 临界三档：room 固定 100 → otw 71（71 + 29 = 100）完整档；otw 71.5 落紧凑档（+24 = 95.5 ≤ 100）；otw 76（+24 = 100）紧凑档。
+        assert_eq!(v564_ov_chip(126.0, 20.0, 300.0, 71.0), (4.0, 100.0, 100.0, 19.0, true));
+        assert_eq!(v564_ov_chip(126.0, 20.0, 300.0, 71.5), (4.0, 100.0, 95.5, 15.0, true));
+        assert_eq!(v564_ov_chip(126.0, 20.0, 300.0, 76.0), (4.0, 100.0, 100.0, 15.0, true));
+        // 纯文字档：otw 77（+24 = 101 > 100）→ (gap, room, 77 + 16 = 93, 8, false)；otw 100 → need 116 > room（调用处不绘制）。
+        assert_eq!(v564_ov_chip(126.0, 20.0, 300.0, 77.0), (4.0, 100.0, 93.0, 8.0, false));
+        assert_eq!(v564_ov_chip(126.0, 20.0, 300.0, 100.0), (4.0, 100.0, 116.0, 8.0, false));
+        // 极窄：room 为负 → 纯文字档同样 need > room（不绘制）。
+        assert_eq!(v564_ov_chip(21.0, 20.0, 300.0, 5.0), (4.0, -5.0, 21.0, 8.0, false));
+        // 非有限输入任一 → (0, 0, 1, 8, false)，need 1 > room 0 不绘制；含 NaN / ±Inf。
+        let bad = (0.0, 0.0, 1.0, 8.0, false);
+        assert_eq!(v564_ov_chip(f32::NAN, 20.0, 300.0, 40.0), bad);
+        assert_eq!(v564_ov_chip(200.0, f32::NAN, 300.0, 40.0), bad);
+        assert_eq!(v564_ov_chip(200.0, 20.0, f32::NAN, 40.0), bad);
+        assert_eq!(v564_ov_chip(200.0, 20.0, 300.0, f32::NAN), bad);
+        assert_eq!(v564_ov_chip(f32::INFINITY, 20.0, 300.0, 40.0), bad);
+        assert_eq!(v564_ov_chip(200.0, 20.0, f32::NEG_INFINITY, 40.0), bad);
+        assert_eq!(v564_ov_chip(200.0, f32::NEG_INFINITY, 300.0, 40.0), bad);
+        assert_eq!(v564_ov_chip(200.0, 20.0, 300.0, f32::INFINITY), bad);
+
+        // 签到 Token 徽章容纳：nx 22、右缘 300 → 余量 278 > 120；tw 40 → 22 + 40 + 20 = 82 ≤ 300 → true。
+        assert!(v564_ck_tok_fits(22.0, 300.0, 40.0));
+        // 临界 tw：22 + 278 + 20 = 320 > 300 放不下；tw 258 → 22 + 258 + 20 = 300 ≤ 300 恰好放下。
+        assert!(v564_ck_tok_fits(22.0, 300.0, 258.0));
+        assert!(!v564_ck_tok_fits(22.0, 300.0, 258.5));
+        assert!(!v564_ck_tok_fits(22.0, 300.0, 278.0));
+        // 120px 保留距严格小于：nx 180、右缘 300 → 余量恰 120 不算（旧式 `<` 同口径 false）；nx 179.9 → 余量 120.1、tw 0 → true。
+        assert!(!v564_ck_tok_fits(180.0, 300.0, 0.0));
+        assert!(v564_ck_tok_fits(179.9, 300.0, 0.0));
+        // 极窄 / 反转：nx 超过右缘 → false。
+        assert!(!v564_ck_tok_fits(310.0, 300.0, 0.0));
+        // 非有限输入一律 false。
+        assert!(!v564_ck_tok_fits(f32::NAN, 300.0, 40.0));
+        assert!(!v564_ck_tok_fits(22.0, f32::NAN, 40.0));
+        assert!(!v564_ck_tok_fits(22.0, 300.0, f32::NAN));
+        assert!(!v564_ck_tok_fits(f32::INFINITY, 300.0, 40.0));
+        assert!(!v564_ck_tok_fits(22.0, f32::INFINITY, 40.0));
+        assert!(!v564_ck_tok_fits(22.0, 300.0, f32::INFINITY));
+        assert!(!v564_ck_tok_fits(22.0, 300.0, f32::NEG_INFINITY));
     }
 }

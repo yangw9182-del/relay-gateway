@@ -355,7 +355,10 @@ fn load_existing(path: &Path) -> HashMap<String, Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    // v0.2.564：容忍 Windows 工具写出的 UTF-8 BOM 前缀（serde_json 不认 BOM 会整份判损坏）；
+    // 无 BOM 的常规快照逐字节不变。
+    let text = text.trim_start_matches('\u{feff}');
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
         return HashMap::new();
     };
     v.get("groups")
@@ -1479,6 +1482,34 @@ mod tests {
         std::fs::write(&fake, "{}").unwrap();
         assert!(!needs_probe(&dir, "gpt-5.4", 3600), "真实文件仍按 mtime 判定新鲜");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.564：快照读取容忍前导 UTF-8 BOM ----------
+
+    #[test]
+    fn v564_load_existing_strips_leading_utf8_bom() {
+        let dir = probe_tmp("bom");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bom_file = dir.join("bom.json");
+        let body = r#"{"groups":{"g1":{"ok":true},"g2":{"ok":false,"code":401}}}"#;
+        std::fs::write(&bom_file, format!("\u{feff}{body}")).unwrap();
+        // 手算：剥前导 BOM 后 JSON 完整解析，groups 两项原样保留。
+        let loaded = load_existing(&bom_file);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["g1"], json!({"ok": true}));
+        assert_eq!(loaded["g2"], json!({"ok": false, "code": 401}));
+        // 无 BOM 的同内容快照结果逐项一致。
+        let plain_file = dir.join("plain.json");
+        std::fs::write(&plain_file, body).unwrap();
+        assert_eq!(load_existing(&plain_file), loaded);
+        // 仅 BOM / BOM 后非 JSON 仍按损坏处理为空表。
+        let only_bom = dir.join("only_bom.json");
+        std::fs::write(&only_bom, "\u{feff}").unwrap();
+        assert!(load_existing(&only_bom).is_empty());
+        let bad = dir.join("bad_bom.json");
+        std::fs::write(&bad, "\u{feff}not-json").unwrap();
+        assert!(load_existing(&bad).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

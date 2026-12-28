@@ -385,6 +385,8 @@ pub fn default_tool_aliases() -> &'static [(&'static str, &'static str)] {
 }
 
 fn map_tool_name(name: &str) -> Option<String> {
+    // v0.2.564：工具名先去掉首尾空白再查别名/前缀表；常规无空白工具名逐字节不变。
+    let name = name.trim();
     for &(from, to) in default_tool_aliases() {
         if name == from {
             return Some(to.to_string());
@@ -1305,5 +1307,24 @@ mod tests {
         assert_eq!(n[0]["role"], "system");
         assert_eq!(n[1]["content"], "u2");
         assert_eq!(n[6]["content"], "a4");
+    }
+
+    // ---- v0.2.564：map_tool_name 对工具名首尾空白做加性归一 ----
+    #[test]
+    fn v564_map_tool_name_trims_surrounding_whitespace() {
+        // 手算：trim 后精确查表或剥 `acp_` 前缀；大小写仍敏感，未知/已别名/纯空白均 None。
+        assert_eq!(map_tool_name("  ask_user_question ").as_deref(), Some("ask_user"));
+        assert_eq!(map_tool_name("\tTodoWrite\n").as_deref(), Some("task_notes"));
+        assert_eq!(map_tool_name(" apply_patch ").as_deref(), Some("patch_source"));
+        assert_eq!(map_tool_name("  acp_cache  ").as_deref(), Some("tool_cache"));
+        assert_eq!(map_tool_name(" acp_ ").as_deref(), Some("tool_"));
+        assert_eq!(map_tool_name("   "), None);
+        assert_eq!(map_tool_name(" ACP_x "), None);
+        assert_eq!(map_tool_name(" ASK_USER_QUESTION "), None);
+        assert_eq!(map_tool_name(" ask_user "), None);
+        assert_eq!(map_tool_name(" unknown_tool "), None);
+        // 常规无空白输入结果不变。
+        assert_eq!(map_tool_name("ask_user_question").as_deref(), Some("ask_user"));
+        assert_eq!(map_tool_name("acp_a_b").as_deref(), Some("tool_a_b"));
     }
 }

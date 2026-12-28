@@ -38,6 +38,7 @@
 //! - v0.2.561：边界缺陷修补（3 处）—— ① 分页条右侧三键几何抽为纯函数 `v561_pager_keys`：极窄容器（宽 < 232）下按钮宽 / 间距按比例收紧、页码胶囊宽不再为负（旧版 `72` 固定宽 + 固定偏移在极窄条上会把页码胶囊推到条左缘外），常规宽度（≥ 232）仍为 64 / 6 / 72 逐像素不变；② 下拉弹层宽抽为纯函数 `v561_pop_w`，按钮宽与最长选项宽非有限时归 0（旧版 NaN 会传入弹层宽度），常规宽度与 360 上限口径不变；③ 左上角余光 `glass_corner_grad` 增加退化守卫纯函数 `v561_corner_grad_ok`，宽 / 高 / 透明度任一非有限时返回 None（旧版 NaN 会生成 NaN 顶点网格），有限输入口径与旧版门槛逐项一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.562：边界缺陷修补（4 处）—— ① 卡片受光渐变 `glass_sheen` 与底部受光线 `glass_bottom_lit` 共用退化守卫纯函数 `v562_glass_degen`：宽 / 高（或深度）/ 透明度任一非有限时返回 None（旧版 NaN 门槛比较为 false 会放行并产出 NaN 顶点网格），有限输入门槛逐项不变；`soft_bloom` 光环同补非有限守卫（NaN rx / ry / alpha 放行后每个扇面顶点都是 NaN），常规调用不变。② 分页条三键落位抽为纯函数 `v562_pager_chip_slot`：极窄条下页码胶囊左缘不再小于条左缘（旧版 chip_x 可被推到 rect.min.x − 8 之外，胶囊与「上一页」键同时越出底托左侧），常规宽度（≥ 232）偏移与原式逐像素一致；页码主数字预算下限 1（不再向 fit_text 传入 ≤ 0 的负预算）。③ 下拉按钮当前值文字预算抽为纯函数 `v562_dd_label_w`：按钮宽过窄 / 非有限时预算夹到 0（旧版经 ov::fit_text 传 ≤ 0 预算，返回「…」越出按钮右缘），常规宽度（≥ 32）预算与原 `width − 12 − 20` 一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.563：边界缺陷修补（2 处）—— ① 页头标题下沿强调线宽抽为纯函数 `v563_header_aw`：常规宽度沿用 `(标题宽 × 0.62).clamp(48, 180)` 逐像素不变，极窄页头夹到 `rect.width − 2`（下限 0，不再越出页头右缘），非有限输入归 0 并跳过绘制；② 下拉弹层选项行文字预算抽为纯函数 `v563_dd_opt_w`：常规行宽（≥ 34）仍为 `行宽 − 34` 逐像素不变，极窄 / 非有限行宽夹到 0 并跳过 `ov::fit_text`（旧版负预算返回「…」越出选项行右缘）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.564：边界缺陷修补（2 处）—— ① 下拉弹层顶部强调线宽抽为纯函数 `v564_dd_top_gw`：常规宽度（≥ 67.64）沿用 `((宽 − 24) × 0.55).max(24)` 逐像素不变；极窄弹层（36 < 宽 < 48）夹到 `宽 − 24`，不再以最小 24px 越出圆角右缘；宽 ≤ 36 或非有限输入归 0 并跳过绘制。② 分页条页码胶囊补退化守卫 `v564_pager_chip_ok`：`chip_w ≤ 0` 或坐标非有限（极窄条 v561_pager_keys 把胶囊宽夹到 0）时整枚让位，不再绘制零宽胶囊 / 伸出右缘的左侧刻度 / 越界页码文字，也不再构造零面积命中框，常规宽度口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4226,6 +4227,12 @@ fn v562_pager_chip_slot(rect: Rect, pw: f32, gap: f32, chip_w: f32) -> (f32, f32
     (nx, px, cx)
 }
 
+/// v0.2.564：分页条页码胶囊退化守卫 —— 胶囊左缘与胶囊宽均有限且宽 > 0 才绘制 / 交互；
+/// 极窄条（v561_pager_keys 把 chip_w 夹到 0）或非有限坐标时整枚让位，不再绘制零宽胶囊与伸出右缘外的左侧刻度。
+fn v564_pager_chip_ok(chip_x: f32, chip_w: f32) -> bool {
+    chip_x.is_finite() && chip_w.is_finite() && chip_w > 0.0
+}
+
 /// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
 fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -> Option<usize> {
     // v0.2.370：无数据时不渲染分页条（避免空列表下方出现“1 / 1 页”幽灵页码）
@@ -4366,44 +4373,48 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
             false
         }
     };
-    let cr = Rect::from_min_size(Pos2::new(chip_x, cy - bh * 0.5), Vec2::new(chip_w, bh));
-    // v0.2.460：页码胶囊重做——强调色柔光 + 顶部高光 + 细描边 + 左侧刻度条。
-    pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
-    p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 }));
-    p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })), StrokeKind::Inside);
-    pt::top_hl(&p, cr, 8, dark, 0.95);
-    p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
-    // v0.2.530：窄容器 / 大页码防溢出 —— 页码胶囊固定 72 宽，页码位数多时「/ N 页」不再伸出胶囊右缘，
-    // 完整页码仍由胶囊悬停提示给出；常规宽度（1-3 位页码）文案与位置完全不变。
-    let pg_f = pt::bold_font(12.5);
-    // v0.2.558：页码主数字同样受胶囊右缘预算约束（旧版只约束「/ N 页」尾注，页码位数极多时主数字会越出胶囊压到「上一页」）；
-    // 超宽时按实测宽截断补「…」，完整页码仍由胶囊悬停提示给出；常规位数（预算内）原文与位置完全不变。
-    // v0.2.562：页码主数字预算下限 1（极窄条 chip_w 可被 v561_pager_keys 夹到 0，旧版 cr.width − 19 ≤ 0 会经 fit_text 返回「…」越出胶囊）。
-    let pg_s = ov::fit_text(&p, &format!("{}", page), (cr.width() - 19.0).max(1.0), &pg_f);
-    let tail_s = format!("/ {} 页", pages);
-    let tail_f = pt::ui_font(11.5);
-    let pw1 = pt::tw(&p, &pg_s, &pg_f);
-    let tail_x = cr.min.x + 14.0 + pw1 + 4.0;
-    let tail_max = cr.max.x - 5.0 - tail_x;
-    p.text(Pos2::new(cr.min.x + 14.0, cy), Align2::LEFT_CENTER, &pg_s, pg_f, col.accent);
-    if tail_max > 0.0 {
-        let tail_show = if pt::tw(&p, &tail_s, &tail_f) <= tail_max {
-            tail_s
-        } else {
-            // 放不下时只保留末尾「页」字（连它也放不下则不画；顺带兼容「/ 12345 页」这类 5 位以上页码）。
-            let short = tail_s.find('页').map(|i| tail_s[i..].to_string()).unwrap_or_default();
-            if pt::tw(&p, &short, &tail_f) <= tail_max {
-                short
+    // v0.2.564：极窄条页码胶囊宽被 v561_pager_keys 夹到 0（或 chip_x 非有限）时整枚让位 —— 不再绘制零宽胶囊、
+    // 伸出胶囊右缘的左侧刻度与越界页码文字，也不再构造零面积命中框 / 悬停提示；常规宽度口径与位置逐像素不变。
+    if v564_pager_chip_ok(chip_x, chip_w) {
+        let cr = Rect::from_min_size(Pos2::new(chip_x, cy - bh * 0.5), Vec2::new(chip_w, bh));
+        // v0.2.460：页码胶囊重做——强调色柔光 + 顶部高光 + 细描边 + 左侧刻度条。
+        pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
+        p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 }));
+        p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })), StrokeKind::Inside);
+        pt::top_hl(&p, cr, 8, dark, 0.95);
+        p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
+        // v0.2.530：窄容器 / 大页码防溢出 —— 页码胶囊固定 72 宽，页码位数多时「/ N 页」不再伸出胶囊右缘，
+        // 完整页码仍由胶囊悬停提示给出；常规宽度（1-3 位页码）文案与位置完全不变。
+        let pg_f = pt::bold_font(12.5);
+        // v0.2.558：页码主数字同样受胶囊右缘预算约束（旧版只约束「/ N 页」尾注，页码位数极多时主数字会越出胶囊压到「上一页」）；
+        // 超宽时按实测宽截断补「…」，完整页码仍由胶囊悬停提示给出；常规位数（预算内）原文与位置完全不变。
+        // v0.2.562：页码主数字预算下限 1（极窄条 chip_w 可被 v561_pager_keys 夹到 0，旧版 cr.width − 19 ≤ 0 会经 fit_text 返回「…」越出胶囊）。
+        let pg_s = ov::fit_text(&p, &format!("{}", page), (cr.width() - 19.0).max(1.0), &pg_f);
+        let tail_s = format!("/ {} 页", pages);
+        let tail_f = pt::ui_font(11.5);
+        let pw1 = pt::tw(&p, &pg_s, &pg_f);
+        let tail_x = cr.min.x + 14.0 + pw1 + 4.0;
+        let tail_max = cr.max.x - 5.0 - tail_x;
+        p.text(Pos2::new(cr.min.x + 14.0, cy), Align2::LEFT_CENTER, &pg_s, pg_f, col.accent);
+        if tail_max > 0.0 {
+            let tail_show = if pt::tw(&p, &tail_s, &tail_f) <= tail_max {
+                tail_s
             } else {
-                String::new()
+                // 放不下时只保留末尾「页」字（连它也放不下则不画；顺带兼容「/ 12345 页」这类 5 位以上页码）。
+                let short = tail_s.find('页').map(|i| tail_s[i..].to_string()).unwrap_or_default();
+                if pt::tw(&p, &short, &tail_f) <= tail_max {
+                    short
+                } else {
+                    String::new()
+                }
+            };
+            if !tail_show.is_empty() {
+                p.text(Pos2::new(tail_x, cy), Align2::LEFT_CENTER, &tail_show, tail_f, col.muted);
             }
-        };
-        if !tail_show.is_empty() {
-            p.text(Pos2::new(tail_x, cy), Align2::LEFT_CENTER, &tail_show, tail_f, col.muted);
         }
+        ui.interact(cr, egui::Id::new(("rg_pager_page", offset, total)), Sense::hover())
+            .on_hover_text(format!("第 {} 页，共 {} 页（每页 {} 条）", page, pages, group_num(limit as i64)));
     }
-    ui.interact(cr, egui::Id::new(("rg_pager_page", offset, total)), Sense::hover())
-        .on_hover_text(format!("第 {} 页，共 {} 页（每页 {} 条）", page, pages, group_num(limit as i64)));
     if chip_x - 12.0 > x {
         // 中间留白处画一条淡竖线（表尾与分页视觉收束）
         // v0.2.536：旧版以 Stroke::NONE + 零高区间（cy..cy）绘制，实际无任何像素输出；现改为在页码胶囊左侧留白处画一条 16px 高淡竖线，
@@ -4902,6 +4913,16 @@ fn v563_dd_opt_w(row_w: f32) -> f32 {
     (row_w - 34.0).max(0.0)
 }
 
+/// v0.2.564：下拉弹层顶部强调线宽 —— 常规宽度（宽 ≥ 24 / 0.55 + 24 ≈ 67.64）沿用 `((宽 − 24) × 0.55).max(24)`，
+/// 两端各留 12px 内边距恰好不越出圆角；极窄弹层（36 < 宽 < 48）夹到 `宽 − 24`（下限 0），不再以最小 24px 顶出右缘；
+/// 宽 ≤ 36 或非有限输入归 0（调用处跳过绘制，与旧 `pr.width() > 36.0` 门槛一致）。
+fn v564_dd_top_gw(pr_w: f32) -> f32 {
+    if !pr_w.is_finite() || pr_w <= 36.0 {
+        return 0.0;
+    }
+    ((pr_w - 24.0) * 0.55).max(24.0).min((pr_w - 24.0).max(0.0))
+}
+
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
     let dark = col.dark;
     let h = 30.0;
@@ -5098,8 +5119,10 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                 ui.painter().set(pop_slot, egui::Shape::Vec(fx));
             }
             pt::top_hl(ui.painter(), pr, 12, dark, 0.85);
-            if pr.width() > 36.0 {
-                let gw = ((pr.width() - 24.0) * 0.55).max(24.0);
+            // v0.2.564：弹层顶部强调线宽改走纯函数 v564_dd_top_gw —— 常规宽度（≥ 24 / 0.55 + 24 ≈ 67.64）仍为
+            // (宽 − 24) × 0.55 逐像素不变；极窄弹层（36 < 宽 < 48）夹到 宽 − 24（下限 0），不再越过圆角右缘；非有限 / 宽 ≤ 36 跳过绘制。
+            let gw = v564_dd_top_gw(pr.width());
+            if gw > 0.0 {
                 pt::grad_rect_h(
                     ui.painter(),
                     Rect::from_min_size(Pos2::new(pr.min.x + 12.0, pr.min.y + 0.5), Vec2::new(gw, 1.5)),
@@ -11833,5 +11856,48 @@ mod tests {
         assert_eq!(v563_dd_opt_w(f32::NAN), 0.0);
         assert_eq!(v563_dd_opt_w(f32::INFINITY), 0.0);
         assert_eq!(v563_dd_opt_w(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v564_dd_top_gw_and_pager_chip_ok() {
+        // 弹层顶部强调线宽：常规宽度（≥ 24 / 0.55 + 24 ≈ 67.64）沿用 (宽 − 24) × 0.55。
+        assert!((v564_dd_top_gw(300.0) - 151.8).abs() < 1e-3);
+        assert!((v564_dd_top_gw(200.0) - 96.8).abs() < 1e-3);
+        assert!((v564_dd_top_gw(100.0) - 41.8).abs() < 1e-3);
+        assert!((v564_dd_top_gw(68.0) - 24.2).abs() < 1e-3);
+        // 临界：宽 67.64 → 43.64 × 0.55 = 24.002（刚过 24 下限）；宽 67.6 → 23.98 被 max(24) 托到 24（且 ≤ 43.6）。
+        assert!((v564_dd_top_gw(67.64) - 24.002).abs() < 1e-3);
+        assert_eq!(v564_dd_top_gw(67.6), 24.0);
+        assert_eq!(v564_dd_top_gw(67.0), 24.0);
+        // 极窄弹层（36 < 宽 < 48）：旧版最小 24 会越过圆角右缘，现夹到 宽 − 24。
+        assert_eq!(v564_dd_top_gw(50.0), 24.0);
+        assert_eq!(v564_dd_top_gw(48.0), 24.0);
+        assert_eq!(v564_dd_top_gw(47.0), 23.0);
+        assert_eq!(v564_dd_top_gw(40.0), 16.0);
+        assert_eq!(v564_dd_top_gw(37.0), 13.0);
+        assert_eq!(v564_dd_top_gw(36.5), 12.5);
+        // 门槛宽 ≤ 36 与非有限输入归 0（调用处 gw > 0 才绘制，旧门槛 pr.width() > 36 口径不变）。
+        assert_eq!(v564_dd_top_gw(36.0), 0.0);
+        assert_eq!(v564_dd_top_gw(35.0), 0.0);
+        assert_eq!(v564_dd_top_gw(0.0), 0.0);
+        assert_eq!(v564_dd_top_gw(-40.0), 0.0);
+        assert_eq!(v564_dd_top_gw(f32::NAN), 0.0);
+        assert_eq!(v564_dd_top_gw(f32::INFINITY), 0.0);
+        assert_eq!(v564_dd_top_gw(f32::NEG_INFINITY), 0.0);
+
+        // 页码胶囊退化守卫：常规 chip_w 72 / chip_x 100 → true；极小正宽仍 true。
+        assert!(v564_pager_chip_ok(100.0, 72.0));
+        assert!(v564_pager_chip_ok(0.0, 0.5));
+        // 极窄条 chip_w 夹到 0（v561_pager_keys）或负宽 → false，整枚让位。
+        assert!(!v564_pager_chip_ok(100.0, 0.0));
+        assert!(!v564_pager_chip_ok(100.0, -1.0));
+        assert!(!v564_pager_chip_ok(-8.0, 0.0));
+        // 非有限坐标 / 宽一律 false。
+        assert!(!v564_pager_chip_ok(f32::NAN, 72.0));
+        assert!(!v564_pager_chip_ok(100.0, f32::NAN));
+        assert!(!v564_pager_chip_ok(f32::INFINITY, 72.0));
+        assert!(!v564_pager_chip_ok(f32::NEG_INFINITY, 72.0));
+        assert!(!v564_pager_chip_ok(100.0, f32::INFINITY));
+        assert!(!v564_pager_chip_ok(100.0, f32::NEG_INFINITY));
     }
 }

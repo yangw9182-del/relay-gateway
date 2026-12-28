@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.564：图表第六十八轮低风险打磨（复核 v0.2.563 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.563 未回退：p95_tag_geom（约 L2812）、empty_aura_rxy（约 L3384）均在原位、行为不变；
+//! - 读数条 stat_strip 项间距 / 紧排判定抽成纯函数 stat_strip_spacing（首项 0；之后宽严格 < 64px 取 8、否则 15）与 stat_strip_tight
+//!   （严格 < 64；NaN 比较恒 false 按非紧排处理），stat_strip 改走两函数，常规宽度逐位不变；
+//! - 双折线悬停浮层高度抽成纯函数 line2_tip_h（full_h 与 max(min(rect_h − 2, rect_h), 10) 取小；rect_h 或 full_h 非有限 / 非正时回落 10px，
+//!   旧式 NaN 高会直接带进浮层矩形），line_chart2_impl 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v564_stat_strip_spacing_and_line2_tip_h_bounds 覆盖两函数常规 / 紧排 / 退化边界，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -871,6 +878,23 @@ impl SeriesSummary {
     }
 }
 
+/// v0.2.564：读数条紧排判定（纯逻辑，便于单测）—— 可用宽严格 < 64px 时进入逐项降级；NaN 比较恒 false 按非紧排处理。
+fn stat_strip_tight(width: f32) -> bool {
+    width < 64.0
+}
+
+/// v0.2.564：读数条项间距（纯逻辑，便于单测）—— 首项（drawn == 0）无分隔间距取 0；其余项紧排（宽 < 64px）取 8，常规取 15。
+/// 与 stat_strip 旧内联 `if drawn > 0 { sep_w } else { 0.0 }` 逐位一致。
+fn stat_strip_spacing(width: f32, drawn: usize) -> f32 {
+    if drawn == 0 {
+        0.0
+    } else if stat_strip_tight(width) {
+        8.0
+    } else {
+        15.0
+    }
+}
+
 /// 紧凑读数条：彩色信标 + 柔和标签 + 加粗值，按可用宽度自动截断；返回占用宽度。
 /// 窄宽度放不下的项被省略：若右侧还留有空间（≥ 14px）则补一枚「…」提示还有隐藏读数，
 /// 最后一项若只差一点宽度则对数值做省略截断（避免整项消失或硬裁）。
@@ -893,13 +917,14 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
     // v0.2.519：极窄读数量（可用宽 < 64px，放不下「分隔点 15 + 色点 10 + 标签 + 5 + 值」的 ~62px 最小项）时
     // 进入逐项降级：项间分隔点 15 → 8，截断值/标签的最小可用宽 16/14 → 12/10（均 ≥ 单个「…」字形宽，不越右缘），
     // 读数条不再退化成只剩一枚「…」。常规宽度（≥ 64px）的间距与门槛完全不变。
-    let tight = rect.width() < 64.0;
-    let sep_w = if tight { 8.0 } else { 15.0 };
+    // v0.2.564：紧排判定与项间距走纯函数 stat_strip_tight / stat_strip_spacing（常规逐位一致）。
+    let tight = stat_strip_tight(rect.width());
+    let sep_w = stat_strip_spacing(rect.width(), 1);
     for (idx, (label, value, vc)) in items.iter().enumerate() {
         let wl = pt::tw(p, label, &fl);
         let wv = pt::tw(p, value, &fv);
         let dot_w = 10.0;
-        let sep = if drawn > 0 { sep_w } else { 0.0 };
+        let sep = stat_strip_spacing(rect.width(), drawn);
         let need = sep + dot_w + wl + 5.0 + wv;
         let remain_items = items.len().saturating_sub(idx + 1);
         // 给后续项预留「…」占位时不强行挤入当前项。
@@ -2885,6 +2910,16 @@ fn line2_tip_place_y(rect: Rect, anchor_y: f32, plot_min_y: f32, tip_h: f32) -> 
     }
 }
 
+/// v0.2.564：双线折线图悬停浮层高度（纯逻辑，便于单测）—— full_h 与 max(min(rect_h − 2, rect_h), 10) 取小：
+/// 常规高度（rect_h ≥ 12）上限即 rect_h − 2，极矮卡（rect_h < 12）回落 10px；rect_h 或 full_h 非有限 / 非正时回落 10px
+/// （旧式 NaN / 负高会直接带进浮层矩形）；常规有限输入逐位不变。
+fn line2_tip_h(rect_h: f32, full_h: f32) -> f32 {
+    if !rect_h.is_finite() || !full_h.is_finite() || full_h <= 0.0 {
+        return 10.0;
+    }
+    full_h.min((rect_h - 2.0).min(rect_h).max(10.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn line_chart_impl(
     p: &Painter,
@@ -3314,7 +3349,8 @@ fn line_chart2_impl(
             // v0.2.516：与 vbar / hbar 同口径 —— 极矮 rect（高 16–54px）下浮层高度夹在 rect 内并按高度逐行降级，
             // 不再固定 38/52px 越出卡片底边；常规高度结果不变。
             let full_h: f32 = if empty_bucket { 26.0 } else if cmp_txt.is_some() { 52.0 } else { 38.0 };
-            let tip_h = full_h.min((rect.height() - 2.0).min(rect.height()).max(10.0));
+            // v0.2.564：浮层高度夹紧走纯函数 line2_tip_h（常规逐位一致；非有限 / 非正值回落 10px）。
+            let tip_h = line2_tip_h(rect.height(), full_h);
             // v0.2.560：两行夹紧走纯逻辑 line2_tip_place_y（锚点非有限回落顶边 +1，常规逐位一致）。
             let by = line2_tip_place_y(rect, okr[i].y.min(flr[i].y), plot.min.y, tip_h);
             let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(w, tip_h));
@@ -4328,5 +4364,53 @@ mod tests {
         let (rx_ok, ry_nan) = empty_aura_rxy(rect(0.0, 0.0, 200.0, f32::NAN));
         assert!((rx_ok - 60.0).abs() < 1e-4);
         assert_eq!(ry_nan, 6.0);
+    }
+
+    #[test]
+    fn v564_stat_strip_spacing_and_line2_tip_h_bounds() {
+        // stat_strip_tight(width)：严格 < 64px 为紧排；64 / 64.1 非紧排；NaN 比较恒 false → false。
+        assert!(stat_strip_tight(63.9));
+        assert!(stat_strip_tight(0.0));
+        assert!(stat_strip_tight(-5.0));
+        assert!(!stat_strip_tight(64.0));
+        assert!(!stat_strip_tight(64.1));
+        assert!(!stat_strip_tight(f32::NAN));
+        // stat_strip_spacing(width, drawn)：首项恒 0（与宽度无关）；其余项紧排 8 / 常规 15。
+        assert_eq!(stat_strip_spacing(40.0, 0), 0.0);
+        assert_eq!(stat_strip_spacing(400.0, 0), 0.0);
+        assert_eq!(stat_strip_spacing(63.9, 1), 8.0);
+        assert_eq!(stat_strip_spacing(64.0, 1), 15.0);
+        assert_eq!(stat_strip_spacing(300.0, 3), 15.0);
+        assert_eq!(stat_strip_spacing(f32::NAN, 1), 15.0);
+        // 旧内联复核：sep_w 与 sep 在 drawn = 0 / 1 / 2 三档下与函数一致（宽 50 紧排）。
+        let sep_w = stat_strip_spacing(50.0, 1);
+        assert_eq!(sep_w, 8.0);
+        assert_eq!([0usize, 1, 2].map(|d| if d > 0 { sep_w } else { 0.0 }), [0.0, 8.0, 8.0]);
+        assert_eq!([0usize, 1, 2].map(|d| stat_strip_spacing(50.0, d)), [0.0, 8.0, 8.0]);
+        assert_eq!([0usize, 1, 2].map(|d| stat_strip_spacing(200.0, d)), [0.0, 15.0, 15.0]);
+        // line2_tip_h：常规高度全量放下 —— rect_h 200、full_h 52 → 52；full_h 38 → 38。
+        assert_eq!(line2_tip_h(200.0, 52.0), 52.0);
+        assert_eq!(line2_tip_h(200.0, 38.0), 38.0);
+        // 高度上限 rect_h − 2：rect_h 54 → 上限 52 → 52；rect_h 40 → 上限 38 → 52 夹到 38；rect_h 20 → 上限 18 → 52 夹到 18。
+        assert_eq!(line2_tip_h(54.0, 52.0), 52.0);
+        assert_eq!(line2_tip_h(53.9, 52.0), 51.9);
+        assert_eq!(line2_tip_h(40.0, 52.0), 38.0);
+        assert_eq!(line2_tip_h(20.0, 52.0), 18.0);
+        assert_eq!(line2_tip_h(20.0, 10.0), 10.0);
+        // 极矮卡：rect_h 11 → min(rect_h − 2, rect_h) = 9 → max(…, 10) = 10 → min(full_h, 10) = 10；rect_h 12 → 上限 10。
+        assert_eq!(line2_tip_h(11.0, 52.0), 10.0);
+        assert_eq!(line2_tip_h(12.0, 52.0), 10.0);
+        assert_eq!(line2_tip_h(12.5, 52.0), 10.5);
+        // 反向矩形（rect_h 负数）：旧内联 min(负, 负) = rect_h − 2 → max(…, 10) = 10 → 夹到 10。
+        assert_eq!(line2_tip_h(-5.0, 52.0), 10.0);
+        // full_h 非正 / 非有限，或 rect_h 非有限 → 回落 10px。
+        assert_eq!(line2_tip_h(200.0, 0.0), 10.0);
+        assert_eq!(line2_tip_h(200.0, -5.0), 10.0);
+        assert_eq!(line2_tip_h(200.0, f32::NAN), 10.0);
+        assert_eq!(line2_tip_h(200.0, f32::INFINITY), 10.0);
+        assert_eq!(line2_tip_h(f32::NAN, 52.0), 10.0);
+        assert_eq!(line2_tip_h(f32::INFINITY, 52.0), 10.0);
+        assert_eq!(line2_tip_h(f32::NEG_INFINITY, 52.0), 10.0);
+        assert_eq!(line2_tip_h(f32::INFINITY, f32::NEG_INFINITY), 10.0);
     }
 }
