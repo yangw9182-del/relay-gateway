@@ -13,6 +13,10 @@
 //!  "groups":{"api_gemai_cc":{"ok":false,"hdr":"sdk","code":0,"err":"...","lat":12.02},
 //!            "e_api_pro365_top":{"ok":true,"hdr":"sdk","code":200,"err":"","lat":3.31}}}
 //! ```
+//!
+//! v0.2.567：`Caps::lookup` 的加性归一补上首尾空白里的前导 UTF-8 BOM
+//! （`trim` → 剥前导 `\u{feff}` → 再 `trim`）。精确命中仍最优先，常规输入
+//! （无 BOM）逐字节不变；纯 BOM / BOM+空白仍按缺失处理。
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -165,11 +169,12 @@ impl Caps {
     /// v0.2.559：`gid` 先按原样精确查；查不到且首尾带空白时再按 trim 后的 key 查
     /// 一次（`" a "` 视作 `"a"`）。
     /// 精确命中（常规输入无首尾空白）直接返回，行为逐字节不变；纯空白视作缺失。
+    /// v0.2.567：trim 之后再剥一层前导 BOM 并重新 trim（`" \u{feff}a "` 也视作 `"a"`）。
     fn lookup(&self, gid: &str) -> Option<&CapsEntry> {
         if let Some(e) = self.groups.get(gid) {
             return Some(e);
         }
-        let t = gid.trim();
+        let t = gid.trim().trim_start_matches('\u{feff}').trim();
         if t.is_empty() || t == gid {
             return None;
         }
@@ -858,5 +863,54 @@ mod tests {
         assert_eq!(c.latency(" x "), 9.0);
         assert_eq!(c.kind("x"), Some(CapsKind::Ok));
         assert_eq!(c.latency("x"), 1.5);
+    }
+
+    // ---------- v0.2.567：Caps::lookup 容忍首尾空白与前导 BOM 混排 ----------
+
+    #[test]
+    fn v567_caps_lookup_trims_whitespace_and_bom_wrappers() {
+        let mut c = Caps::default();
+        c.groups.insert(
+            "a".to_string(),
+            CapsEntry {
+                kind: CapsKind::Ok,
+                lat: 3.5,
+                code: 0,
+                err: String::new(),
+            },
+        );
+        c.groups.insert(
+            "\u{feff}a".to_string(),
+            CapsEntry {
+                kind: CapsKind::Auth,
+                lat: 8.0,
+                code: 401,
+                err: String::new(),
+            },
+        );
+        // 常规输入仍走精确命中，读数逐字节不变。
+        assert_eq!(c.kind("a"), Some(CapsKind::Ok));
+        assert_eq!(c.penalty("a"), 1.0);
+        assert_eq!(c.latency("a"), 3.5);
+        assert!(c.is_ok("a"));
+        // 精确命中优先于剥 BOM 后的 key。
+        assert_eq!(c.kind("\u{feff}a"), Some(CapsKind::Auth));
+        assert_eq!(c.penalty("\u{feff}a"), 0.40);
+        assert_eq!(c.latency("\u{feff}a"), 8.0);
+        assert!(!c.is_ok("\u{feff}a"));
+        // 空白夹着前导 BOM：trim → 剥 BOM → 再 trim 后命中 `"a"`。
+        assert_eq!(c.kind(" \u{feff}a "), Some(CapsKind::Ok));
+        assert_eq!(c.penalty("  \u{feff}a\t"), 1.0);
+        assert_eq!(c.latency("\t\u{feff}a\n"), 3.5);
+        assert!(c.is_ok("  \u{feff}a\t"));
+        // 纯 BOM / BOM+空白 / 多个 BOM 仍视作缺失，不误命中也不 panic。
+        for blank in ["\u{feff}", " \u{feff} ", "\u{feff}\u{feff}"] {
+            assert_eq!(c.kind(blank), None, "{blank:?}");
+            assert_eq!(c.penalty(blank), 1.0, "{blank:?}");
+            assert_eq!(c.latency(blank), 0.0, "{blank:?}");
+            assert!(!c.is_ok(blank));
+        }
+        assert_eq!(c.kind(" \u{feff}zzz "), None);
+        assert_eq!(c.latency(" \u{feff}zzz "), 0.0);
     }
 }

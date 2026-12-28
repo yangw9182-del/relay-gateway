@@ -22,6 +22,15 @@
 //! - 折线图 X 轴标签宽预算抽成纯函数 axis_x_lab_budget（首 / 末标签 max(plot.width − 2, 8)，中间标签 max(step_w × every − 4, 8)；
 //!   plot_w / step_w 非有限回落 8px，旧式 NaN 预算会带进 fit_text）；line_frame 改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v566_hbar_tip_label_bud_and_vbar_bar_w_bounds / v566_axis_x_lab_budget_bounds，不引入 egui 运行期依赖。
+//! v0.2.567：图表第七十一轮低风险打磨（复核 v0.2.566 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.566 未回退：hbar_tip_label_bud（约 L1104）、vbar_bar_w（约 L1545）、axis_x_lab_budget（约 L2828）均在原位、行为不变；
+//! - 条形图 / 柱状图悬停浮层横向居中落位抽成纯函数 tip_center_x（anchor_x − w × 0.5 夹在 [rect_min_x + 2, max(rect_max_x − w − 2, rect_min_x + 2)]；
+//!   任一输入非有限回落 rect_min_x + 2（非有限则 0），旧式 NaN 经 clamp 直接透传浮层左缘）；两处内联 clamp 统一走该函数，常规有限输入逐位不变；
+//! - 条形图标签列裁剪预算抽成纯函数 hbar_lab_budget（max(track_x0 − 6 − (rect_min_x + 6), 8)；任一输入非有限或结果非有限回落 8px，
+//!   旧式 +Inf 会把无限预算带进 fit_text）；hbar 改走该函数，常规有限输入逐位不变；
+//! - 柱状图 / 折线图 Y 轴刻度文本预算抽成纯函数 ytick_lab_budget（max(plot_min_x − pad − rect_min_x, 8)，pad 为 6 / 8；
+//!   任一输入非有限或结果非有限回落 8px，旧式 +Inf 会把无限预算带进 fit_text）；vbar / line_frame 两处改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v567_tip_center_x_bounds / v567_hbar_and_ytick_lab_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1108,6 +1117,16 @@ fn hbar_tip_label_bud(w_cap: f32) -> f32 {
     (w_cap.min(159.0) - 19.0).clamp(12.0, 140.0)
 }
 
+/// v0.2.567：条形图标签列裁剪预算（纯逻辑，便于极窄 rect 回归）—— max(track_x0 − 6 − (rect_min_x + 6), 8)；
+/// 任一输入非有限或结果非有限时回落 8px（旧式 +Inf 会把无限预算带进 fit_text）；常规有限输入与旧内联逐位一致。
+fn hbar_lab_budget(track_x0: f32, rect_min_x: f32) -> f32 {
+    if !track_x0.is_finite() || !rect_min_x.is_finite() {
+        return 8.0;
+    }
+    let b = (track_x0 - 6.0 - (rect_min_x + 6.0)).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// 横向条形图：标签 | 进度条式轨道 + 渐变条 + 末端光点 | 右对齐数值（宽布局另加占比 % 列）。
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
@@ -1254,7 +1273,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let la = if dimmed { 0.50 } else { 1.0 };
         // 标签列裁剪 + 自适应截断（末尾省略号），防止长名称溢出盖到轨道或数值列。
         let lp_rect = Rect::from_min_max(rect.min, Pos2::new((track_x0 - 4.0).max(rect.min.x), rect.max.y));
-        let lab_budget = (track_x0 - 6.0 - (rect.min.x + 6.0)).max(8.0);
+        let lab_budget = hbar_lab_budget(track_x0, rect.min.x);
         // v0.2.541：极窄 rect（宽 80–90px，lab_budget 下限 8px 可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出标签裁剪窗右缘 / 压到轨道起点 →
         // 截断结果按实测宽复检，仍超预算则省略标签（行高亮 / 轨道 / 读数不变）；常规宽度（标签完整或正常截断 ≤ 预算）像素不变。
         let lab_raw = super::ov::fit_text(p, &r.label, lab_budget, &f_lab);
@@ -1481,7 +1500,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.515：极矮矩形（高 < 38px）放不下完整浮层时，按可用高度只保留「标签行」或「读数行」，避免卡片底硬裁。
         let full_h: f32 = if has_info { 52.0 } else { 38.0 };
         let h = full_h.min((rect.height() - 2.0).max(18.0));
-        let bx = (end_x - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
+        let bx = tip_center_x(end_x, w, rect.min.x, rect.max.x);
         let mut by = row_r.min.y - h - 3.0;
         if by < rect.min.y - 8.0 {
             by = row_r.max.y + 3.0;
@@ -1584,7 +1603,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             // 超长数值（如 123.4M 档）不再越出 rect 左缘，常规数值（≤ 5 字符等宽）宽度不变。
             // v0.2.543：极窄刻度槽（gutter 下限 24px，预算 18px < 21px）下 fit_text 保底「单字 + …」仍可能宽于预算、越出 rect 左缘 →
             // 截断结果按实测宽复检，仍超预算则省略刻度文字（网格线保留）；常规宽度像素不变。
-            let tick_bud: f32 = (plot.min.x - 6.0 - rect.min.x).max(8.0);
+            let tick_bud: f32 = ytick_lab_budget(plot.min.x, rect.min.x, 6.0);
             let tick_raw = super::ov::fit_text(p, &crate::paint::fmt_compact(t), tick_bud, &f_ax);
             let tick_s: String = if pt::tw(p, &tick_raw, &f_ax) <= tick_bud { tick_raw } else { String::new() };
             if !tick_s.is_empty() {
@@ -1991,7 +2010,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let full_h: f32 = if has_hint { 52.0 } else { 38.0 };
         let h = full_h.min((rect.height() - 2.0).min(rect.height()).max(10.0));
         let cx = plot.min.x + slot * (hi as f32 + 0.5);
-        let bx = (cx - w * 0.5).clamp(rect.min.x + 2.0, (rect.max.x - w - 2.0).max(rect.min.x + 2.0));
+        let bx = tip_center_x(cx, w, rect.min.x, rect.max.x);
         // 浮层停在绘图区顶部内侧（ECharts axisPointer 风格），避免被卡片裁剪；
         // 被悬停柱本身较高的，浮层会盖在柱顶上方，并给出引导线指向柱顶光点。
         // v0.2.508：极矮卡片（rect 高 < 浮层高 + 2）时把浮层贴回矩形顶边并夹在底边内，避免被卡片底裁掉读数。
@@ -2723,6 +2742,29 @@ fn line_tip_place_y(rect: Rect, anchor_y: f32) -> (f32, f32) {
     (by, bh)
 }
 
+/// v0.2.567：条形 / 柱状图悬停浮层横向居中落位（纯逻辑，便于极窄卡回归）——
+/// 以锚点 anchor_x 居中（anchor_x − w × 0.5），夹在 [rect_min_x + 2, max(rect_max_x − w − 2, rect_min_x + 2)]；
+/// 任一输入非有限时回落 rect_min_x + 2（非有限则 0），旧式 NaN 经 clamp 直接透传浮层左缘。
+/// 常规有限输入与 hbar / vbar 两处旧内联 clamp 逐位一致。
+fn tip_center_x(anchor_x: f32, w: f32, rect_min_x: f32, rect_max_x: f32) -> f32 {
+    let lo = rect_min_x + 2.0;
+    if !anchor_x.is_finite() || !w.is_finite() || !rect_min_x.is_finite() || !rect_max_x.is_finite() || !lo.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    (anchor_x - w * 0.5).clamp(lo, (rect_max_x - w - 2.0).max(lo))
+}
+
+/// v0.2.567：柱状图 / 折线图 Y 轴刻度文本预算（纯逻辑，便于单测）—— max(plot_min_x − pad − rect_min_x, 8)；
+/// pad 为轴左右留白（vbar 6px / line_frame 8px）。任一输入非有限或结果非有限时回落 8px（旧式 +Inf 预算会带进 fit_text）；
+/// 常规有限输入与两处旧内联表达式逐位一致。
+fn ytick_lab_budget(plot_min_x: f32, rect_min_x: f32, pad: f32) -> f32 {
+    if !plot_min_x.is_finite() || !rect_min_x.is_finite() || !pad.is_finite() {
+        return 8.0;
+    }
+    let b = (plot_min_x - pad - rect_min_x).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// 折线绘图区 + 虚线网格 + nice 刻度 Y 轴标签 + X 轴刻度短线；返回绘图矩形与轴上限。
 fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ticks: Option<&[String]>) -> (Rect, f64) {
     let (plot, gutter) = line_plot_geom(rect, x_ticks.is_some());
@@ -2746,7 +2788,7 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
         if gutter > 0.0 && (grid || t <= 0.0) {
             // v0.2.525：与 vbar 刻度同口径 —— 按 34px 槽（右锚点距 plot.min.x 6px、左缘 2px 气口）fit_text 截断，超长数值不越出 rect 左缘。
             // v0.2.543：与 vbar 刻度同口径补实测宽复检 —— 截断结果（fit_text 保底「单字 + …」）仍超预算则省略刻度文字（网格线保留）；常规宽度像素不变。
-            let tick_bud: f32 = (plot.min.x - 8.0 - rect.min.x).max(8.0);
+            let tick_bud: f32 = ytick_lab_budget(plot.min.x, rect.min.x, 8.0);
             let tick_raw = super::ov::fit_text(p, &crate::paint::fmt_compact(t), tick_bud, &f_ax);
             let tick_s: String = if pt::tw(p, &tick_raw, &f_ax) <= tick_bud { tick_raw } else { String::new() };
             if !tick_s.is_empty() {
@@ -4602,5 +4644,75 @@ mod tests {
             assert_eq!(axis_x_lab_budget(200.0, v, 2, false), 8.0);
             assert_eq!(axis_x_lab_budget(v, v, 2, false), 8.0);
         }
+    }
+
+    #[test]
+    fn v567_tip_center_x_bounds() {
+        // 常规有限输入逐位不变：rect [100, 360] 宽 260，w = 120（半宽 60），夹在 [102, 238]。
+        // 锚点 230 → 170 在界内 → 170；锚点 100 → 40 夹到 102；锚点 400 → 340 夹到 238（360 − 120 − 2）。
+        assert_eq!(tip_center_x(230.0, 120.0, 100.0, 360.0), 170.0);
+        assert_eq!(tip_center_x(100.0, 120.0, 100.0, 360.0), 102.0);
+        assert_eq!(tip_center_x(400.0, 120.0, 100.0, 360.0), 238.0);
+        // 恰在左界 / 右界：锚点 162 → 102（不夹）；锚点 298 → 238（不夹）。
+        assert_eq!(tip_center_x(162.0, 120.0, 100.0, 360.0), 102.0);
+        assert_eq!(tip_center_x(298.0, 120.0, 100.0, 360.0), 238.0);
+        // 浮层宽等于可用宽（w = 256，右夹点 360 − 256 − 2 = 102 等于左界）：锚点任意均落 102。
+        assert_eq!(tip_center_x(200.0, 256.0, 100.0, 360.0), 102.0);
+        // 极窄 rect（宽 < w + 4）：右夹点低于左界 → 回退左界 rect.min.x + 2。
+        assert_eq!(tip_center_x(140.0, 120.0, 100.0, 160.0), 102.0);
+        // 任一输入非有限：回落 rect_min_x + 2（旧式 NaN 经 clamp 透传 NaN）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(tip_center_x(v, 120.0, 100.0, 360.0), 102.0);
+            assert_eq!(tip_center_x(230.0, v, 100.0, 360.0), 102.0);
+            assert_eq!(tip_center_x(230.0, 120.0, v, 360.0), 102.0);
+            assert_eq!(tip_center_x(230.0, 120.0, 100.0, v), 102.0);
+        }
+        // rect.min.x 自身非有限（NaN）：lo 非有限回落 0（+Inf 时 lo = +Inf 也按非有限回落 0；−Inf 同样）。
+        // 注意 −Inf + 2 仍为 −Inf（非有限）→ 0，避免把无限左界带进浮层矩形。
+        assert_eq!(tip_center_x(230.0, 120.0, f32::NAN, 360.0), 0.0);
+        assert_eq!(tip_center_x(230.0, 120.0, f32::INFINITY, 360.0), 0.0);
+        assert_eq!(tip_center_x(230.0, 120.0, f32::NEG_INFINITY, 360.0), 0.0);
+    }
+
+    #[test]
+    fn v567_hbar_and_ytick_lab_budget_bounds() {
+        // hbar_lab_budget：常规有限输入逐位不变 —— track_x0 80、rect_min_x 10 → 80 − 6 − 16 = 58。
+        assert_eq!(hbar_lab_budget(80.0, 10.0), 58.0);
+        // track_x0 44、rect_min_x 0 → 44 − 6 − 6 = 32。
+        assert_eq!(hbar_lab_budget(44.0, 0.0), 32.0);
+        // 恰为下限：track_x0 26、rect_min_x 8 → 26 − 6 − 14 = 6 → 8。
+        assert_eq!(hbar_lab_budget(26.0, 8.0), 8.0);
+        // 恰为 8：track_x0 28、rect_min_x 8 → 28 − 6 − 14 = 8。
+        assert_eq!(hbar_lab_budget(28.0, 8.0), 8.0);
+        // 极窄 / 负预算：track_x0 0、rect_min_x 0 → −12 → 8；track_x0 20、rect_min_x 100 → −92 → 8。
+        assert_eq!(hbar_lab_budget(0.0, 0.0), 8.0);
+        assert_eq!(hbar_lab_budget(20.0, 100.0), 8.0);
+        // 任一输入非有限：回落 8px（旧式 +Inf 会把无限预算带进 fit_text；NaN 经 max 本就得 8，此处显式统一）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_lab_budget(v, 10.0), 8.0);
+            assert_eq!(hbar_lab_budget(80.0, v), 8.0);
+            assert_eq!(hbar_lab_budget(v, v), 8.0);
+        }
+        // 溢出成 +Inf：rect_min_x = −f32::MAX、track_x0 = f32::MAX → 差值溢出 +Inf → 回落 8px（不再把 Inf 交出去）。
+        assert_eq!(hbar_lab_budget(f32::MAX, -f32::MAX), 8.0);
+
+        // ytick_lab_budget：vbar 档 pad 6 —— plot_min_x 44、rect_min_x 0 → 44 − 6 − 0 = 38。
+        assert_eq!(ytick_lab_budget(44.0, 0.0, 6.0), 38.0);
+        // line_frame 档 pad 8 —— plot_min_x 54、rect_min_x 10 → 54 − 8 − 10 = 36。
+        assert_eq!(ytick_lab_budget(54.0, 10.0, 8.0), 36.0);
+        // 恰为下限 8：plot_min_x 30、rect_min_x 10、pad 6 → 30 − 6 − 10 = 14；plot_min_x 24 → 8。
+        assert_eq!(ytick_lab_budget(30.0, 10.0, 6.0), 14.0);
+        assert_eq!(ytick_lab_budget(24.0, 10.0, 6.0), 8.0);
+        // 低于下限 / 负预算：plot_min_x 22 → 6 → 8；plot_min_x 10、rect_min_x 30 → −26 → 8。
+        assert_eq!(ytick_lab_budget(22.0, 10.0, 6.0), 8.0);
+        assert_eq!(ytick_lab_budget(10.0, 30.0, 6.0), 8.0);
+        // 任一输入非有限：回落 8px；差值溢出 +Inf 同样回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(ytick_lab_budget(v, 0.0, 6.0), 8.0);
+            assert_eq!(ytick_lab_budget(44.0, v, 6.0), 8.0);
+            assert_eq!(ytick_lab_budget(44.0, 0.0, v), 8.0);
+            assert_eq!(ytick_lab_budget(v, v, v), 8.0);
+        }
+        assert_eq!(ytick_lab_budget(f32::MAX, -f32::MAX, 6.0), 8.0);
     }
 }

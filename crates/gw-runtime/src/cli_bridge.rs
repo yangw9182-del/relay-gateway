@@ -1,4 +1,7 @@
 //! C4: 按需 Claude Max CLI / TuiDrive 桥接器（关闭/闲置时零常驻进程与零内存）。
+//!
+//! v0.2.567：`normalize_cli_gateway_url` 剥完尾随 `/` 后再 `trim_end` 一次，
+//! 避免 `"http:// /"` 这类斜杠后夹空白的输入把空白带进 base URL；正常地址逐字节不变。
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -147,7 +150,8 @@ fn normalize_cli_gateway_url(gateway_url: &str) -> &str {
     while end > floor && t.as_bytes()[end - 1] == b'/' {
         end -= 1;
     }
-    &t[..end]
+    // v0.2.567：剥完尾随 `/` 后可能露出一段空白（如 `"http:// /"`），再收一次尾空白。
+    t[..end].trim_end()
 }
 
 #[cfg(test)]
@@ -418,5 +422,29 @@ mod tests {
         // 没有 scheme 的纯斜杠串仍全部剥成空串（旧行为不变）。
         assert_eq!(normalize_cli_gateway_url("/"), "");
         assert_eq!(normalize_cli_gateway_url("///"), "");
+    }
+
+    // v0.2.567：剥完尾随 `/` 后露出的尾巴空白也一并收掉，常规地址仍逐字节不变。
+    #[test]
+    fn v567_cli_bridge_gateway_url_trims_whitespace_exposed_after_slashes() {
+        // 常规输入（无空白 / 仅首尾空白 / 仅尾斜杠）对比旧行为不变。
+        assert_eq!(
+            normalize_cli_gateway_url("http://127.0.0.1:8788"),
+            "http://127.0.0.1:8788"
+        );
+        assert_eq!(
+            normalize_cli_gateway_url("  http://127.0.0.1:8788/  "),
+            "http://127.0.0.1:8788"
+        );
+        assert_eq!(normalize_cli_gateway_url("http://"), "http://");
+        assert_eq!(normalize_cli_gateway_url("http:///"), "http://");
+        // 新增：斜杠后夹着空白时，收尾不再留空白。
+        assert_eq!(normalize_cli_gateway_url("http:// /"), "http://");
+        assert_eq!(normalize_cli_gateway_url("http://127.0.0.1:8788/ "), "http://127.0.0.1:8788");
+        assert_eq!(normalize_cli_gateway_url("http:// / "), "http://");
+        assert_eq!(normalize_cli_gateway_url("https:// /"), "https://");
+        // 没有 scheme 的纯斜杠 / 空白仍退化为空串。
+        assert_eq!(normalize_cli_gateway_url(" / "), "");
+        assert_eq!(normalize_cli_gateway_url("   "), "");
     }
 }

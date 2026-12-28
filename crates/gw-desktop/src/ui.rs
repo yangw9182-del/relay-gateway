@@ -41,6 +41,7 @@
 //! - v0.2.564：边界缺陷修补（2 处）—— ① 下拉弹层顶部强调线宽抽为纯函数 `v564_dd_top_gw`：常规宽度（≥ 67.64）沿用 `((宽 − 24) × 0.55).max(24)` 逐像素不变；极窄弹层（36 < 宽 < 48）夹到 `宽 − 24`，不再以最小 24px 越出圆角右缘；宽 ≤ 36 或非有限输入归 0 并跳过绘制。② 分页条页码胶囊补退化守卫 `v564_pager_chip_ok`：`chip_w ≤ 0` 或坐标非有限（极窄条 v561_pager_keys 把胶囊宽夹到 0）时整枚让位，不再绘制零宽胶囊 / 伸出右缘的左侧刻度 / 越界页码文字，也不再构造零面积命中框，常规宽度口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.565：边界缺陷修补（1 处）—— 生态页「按来源统计」行迷你占比条宽抽为纯函数 `v565_byp_bar_w`：常规宽度（轨宽 ≥ 4、最大请求数 > 0）沿用 `(轨宽 × (请求数 / 最大请求数).clamp(0, 1)).max(4)` 逐像素不变（`w > 8` 光点门槛仍由调用处判定）；轨宽 / 请求数 / 最大请求数任一非有限或轨宽 ≤ 0 时归 0（旧版 NaN 经 `.max(4.0)` 仍为 NaN，会绕过 `w > 8` 门槛并把 NaN 宽 / 坐标传入纹理条与光点）；最大请求数 ≤ 0 时占比按 0 计（旧版 0/0 得 NaN 同路径）；极窄轨（轨宽 < 4）夹到轨宽，不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.566：边界缺陷修补（2 处）—— ① 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（轨道宽 32、成功率 h ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、h ≥ 1 满轨）逐像素不变；非有限 h（NaN / ±∞）归 0（不再把 NaN / 满轨传入填充矩形与光点），轨道宽 ≤ 0 或非有限归 0，轨道宽 < 3 夹到轨道宽（不再以最小 3px 越出轨道右缘）；② 调用流水 / 调用历史两处协议筛选下拉宽度抽为纯函数 `v566_proto_dd_w`：常规 `(基准 + 每字宽 × 选中标签字数).min(上限宽)`（字数先经 u8 上限）逐像素不变；基准 / 每字宽 / 上限宽任一非有限、上限宽 ≤ 0 或结果为非有限 / ≤ 0（超长标签叠乘溢出）时归 0，不再把 NaN / 溢出宽传入 `dropdown`。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.567：边界缺陷修补（2 处）—— ① 侧栏导航行高公式抽为纯函数 `v567_side_row_h`：常规高度沿用 `((侧栏高 − 底部区高 − 16 − 20×3 − 10×3) / 13 − 4).clamp(30, 36)` 逐像素不变，侧栏高 / 底部区高非有限或结果为非有限时归 30（下限，不再把 NaN 行高传入导航行矩形与滚动内容高）；② 顶部 Toast 宽度与底部倒计时进度条填充宽抽为纯函数 `v567_toast_w` / `v567_toast_fill_w`：常规沿用 `(文字宽 + 72).clamp(280, 560)` 与 `(轨宽 × remain.clamp(0, 1)).max(4)` 逐像素不变；非有限文字宽归 280（最小宽，不再把 NaN 宽传入 Toast 矩形）；进度条轨宽非有限 / ≤ 0 或 remain 非有限时归 0（不再以 NaN 宽传填充矩形与端点高光），极窄轨（轨宽 < 4）夹到轨宽不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2204,7 +2205,8 @@ impl NativeApp {
         let muted_fg = if dark { col.muted } else { Color32::from_rgb(102, 102, 110) };
         let row_x = rect.min.x + 12.0;
         let row_w = rect.width() - 34.0;
-        let row_h = ((rect.height() - bottom_h - 16.0 - 20.0 * 3.0 - 10.0 * 3.0) / 13.0 - 4.0).clamp(30.0, 36.0);
+        // v0.2.567：行高公式走纯函数 v567_side_row_h（常规高度逐像素一致，非有限输入归 30）。
+        let row_h = v567_side_row_h(rect.height(), bottom_h);
         let mut clicked: Option<View> = None;
         let y = rect.min.y + 16.0;
         let nav_bottom = rect.max.y - bottom_h;
@@ -2482,7 +2484,8 @@ impl NativeApp {
                 // 顶部高光线、左侧语义色条加光晕、图标光环与 13.2 号文案。
                 let font = pt::ui_font(13.2);
                 let p = ui.painter().clone();
-                let w = (pt::tw(&p, &msg, &font) + 72.0).clamp(280.0, 560.0);
+                // v0.2.567：Toast 宽走纯函数 v567_toast_w（常规宽度逐像素一致，非有限文字宽归最小 280）。
+                let w = v567_toast_w(pt::tw(&p, &msg, &font));
                 let h = 44.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                 pt::shadow(&p, rect, 14, [0, 14], 32, col.shadow_ink(if dark { 120 } else { 70 }));
@@ -2522,7 +2525,8 @@ impl NativeApp {
                 let track = Rect::from_min_size(Pos2::new(rect.min.x + 16.0, rect.max.y - 9.0), Vec2::new(w - 32.0, 3.0));
                 p.rect_filled(track, CornerRadius::same(2), pt::a(sub, 0.26));
                 if remain > 0.004 {
-                    let fw = (track.width() * remain).max(4.0);
+                    // v0.2.567：填充宽走纯函数 v567_toast_fill_w（常规轨宽逐像素一致，极窄轨夹到轨宽不越界）。
+                    let fw = v567_toast_fill_w(track.width(), remain);
                     let fill = Rect::from_min_size(track.min, Vec2::new(fw, 3.0));
                     p.rect_filled(track, CornerRadius::same(2), pt::a(tint, 0.16));
                     p.rect_filled(fill, CornerRadius::same(2), pt::a(tint, 0.92));
@@ -4215,6 +4219,43 @@ fn v566_proto_dd_w(base: f32, per_char: f32, chars: usize, max_w: f32) -> f32 {
     } else {
         w
     }
+}
+
+/// v0.2.567：侧栏导航行高 —— 常规高度沿用 `((侧栏高 − 底部区高 − 16 − 20×3 − 10×3) / 13 − 4).clamp(30, 36)` 逐像素不变；
+/// 侧栏高 / 底部区高非有限，或结果为非有限时归 30（下限，不再把 NaN / ±∞ 行高传入导航行矩形与滚动内容高）。
+fn v567_side_row_h(rect_h: f32, bottom_h: f32) -> f32 {
+    if !rect_h.is_finite() || !bottom_h.is_finite() {
+        return 30.0;
+    }
+    let v = ((rect_h - bottom_h - 16.0 - 20.0 * 3.0 - 10.0 * 3.0) / 13.0 - 4.0).clamp(30.0, 36.0);
+    if v.is_finite() {
+        v
+    } else {
+        30.0
+    }
+}
+
+/// v0.2.567：顶部 Toast 宽度 —— 常规沿用 `(文字宽 + 72).clamp(280, 560)` 逐像素不变；
+/// 文字宽非有限时归 280（最小宽），不再把 NaN 宽传入 Toast 矩形与投影 / 进度条。
+fn v567_toast_w(text_w: f32) -> f32 {
+    if !text_w.is_finite() {
+        return 280.0;
+    }
+    let v = (text_w + 72.0).clamp(280.0, 560.0);
+    if v.is_finite() {
+        v
+    } else {
+        280.0
+    }
+}
+
+/// v0.2.567：Toast 底部倒计时进度条填充宽 —— 有限且轨宽 > 0 时 `(轨宽 × remain.clamp(0, 1)).max(4)`，再夹到轨宽
+/// （极窄轨 < 4 不再以最小 4px 越出轨道右缘）；轨宽 / remain 非有限或轨宽 ≤ 0 时归 0。
+fn v567_toast_fill_w(track_w: f32, remain: f32) -> f32 {
+    if !track_w.is_finite() || track_w <= 0.0 || !remain.is_finite() {
+        return 0.0;
+    }
+    (track_w * remain.clamp(0.0, 1.0)).max(4.0).min(track_w)
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -12037,5 +12078,60 @@ mod tests {
         assert_eq!(v566_proto_dd_w(-500.0, 5.0, 0, 260.0), 0.0);
         assert_eq!(v566_proto_dd_w(10.0, -100.0, 4, 260.0), 0.0);
         assert_eq!(v566_proto_dd_w(10.0, -2.0, 4, 260.0), 2.0);
+    }
+
+    #[test]
+    fn v567_side_row_h_and_toast_geom_branches() {
+        // 侧栏行高：高 700、底 113 → (700 − 113 − 106)/13 − 4 = 481/13 − 4 = 37 − 4 = 33。
+        assert_eq!(v567_side_row_h(700.0, 113.0), 33.0);
+        // 上限临界：高 726、底 100 → 726 − 100 − 106 = 520 → 520/13 − 4 = 36（夹到上限 36）；高 727 → 36.077 → 36。
+        assert_eq!(v567_side_row_h(726.0, 100.0), 36.0);
+        assert_eq!(v567_side_row_h(727.0, 100.0), 36.0);
+        // 下限临界：高 548、底 0 → 548 − 0 − 106 = 442 → 442/13 − 4 = 30；高 547 → 29.923 → 夹到 30。
+        assert_eq!(v567_side_row_h(548.0, 0.0), 30.0);
+        assert_eq!(v567_side_row_h(547.0, 0.0), 30.0);
+        // 常规桌面高 900、底 138.4 → (655.6)/13 − 4 ≈ 46.43 → 夹到 36。
+        assert_eq!(v567_side_row_h(900.0, 138.4), 36.0);
+        // 非有限输入或差溢出为 ±∞ → 归下限 30。
+        assert_eq!(v567_side_row_h(f32::NAN, 0.0), 30.0);
+        assert_eq!(v567_side_row_h(700.0, f32::NAN), 30.0);
+        assert_eq!(v567_side_row_h(f32::INFINITY, 0.0), 30.0);
+        assert_eq!(v567_side_row_h(700.0, f32::NEG_INFINITY), 30.0);
+        assert_eq!(v567_side_row_h(3.0e38, -3.0e38), 30.0);
+
+        // Toast 宽：文字宽 300 → 372；文字宽 0 → 72 夹到 280；文字宽 600 → 672 夹到 560。
+        assert_eq!(v567_toast_w(300.0), 372.0);
+        assert_eq!(v567_toast_w(0.0), 280.0);
+        assert_eq!(v567_toast_w(600.0), 560.0);
+        // 临界：文字宽 208 → 280；207.5 → 279.5 夹到 280；488 → 560；487.5 → 559.5。
+        assert_eq!(v567_toast_w(208.0), 280.0);
+        assert_eq!(v567_toast_w(207.5), 280.0);
+        assert_eq!(v567_toast_w(488.0), 560.0);
+        assert_eq!(v567_toast_w(487.5), 559.5);
+        // 负文字宽 → 夹到 280；非有限输入归 280。
+        assert_eq!(v567_toast_w(-100.0), 280.0);
+        assert_eq!(v567_toast_w(f32::NAN), 280.0);
+        assert_eq!(v567_toast_w(f32::INFINITY), 280.0);
+        assert_eq!(v567_toast_w(f32::NEG_INFINITY), 280.0);
+
+        // 进度条填充：轨宽 300、remain 0.5 → 150；remain 1 → 300；remain 0.01 → 3 托到 4。
+        assert_eq!(v567_toast_fill_w(300.0, 0.5), 150.0);
+        assert_eq!(v567_toast_fill_w(300.0, 1.0), 300.0);
+        assert_eq!(v567_toast_fill_w(300.0, 0.01), 4.0);
+        // 临界 4：轨宽 300、remain 4/300 → 4；remain 0.02 → 6；remain < 0 夹到 0 → 4。
+        assert_eq!(v567_toast_fill_w(300.0, 4.0 / 300.0), 4.0);
+        assert_eq!(v567_toast_fill_w(300.0, 0.02), 6.0);
+        assert_eq!(v567_toast_fill_w(300.0, -0.5), 4.0);
+        // 极窄轨（轨宽 3）：remain 0.5 → 1.5 托到 4 再夹到轨宽 3；remain 1 → 3。
+        assert_eq!(v567_toast_fill_w(3.0, 0.5), 3.0);
+        assert_eq!(v567_toast_fill_w(3.0, 1.0), 3.0);
+        // 零 / 负轨宽 → 0；非有限输入一律归 0。
+        assert_eq!(v567_toast_fill_w(0.0, 0.5), 0.0);
+        assert_eq!(v567_toast_fill_w(-300.0, 0.5), 0.0);
+        assert_eq!(v567_toast_fill_w(f32::NAN, 0.5), 0.0);
+        assert_eq!(v567_toast_fill_w(300.0, f32::NAN), 0.0);
+        assert_eq!(v567_toast_fill_w(f32::INFINITY, 0.5), 0.0);
+        assert_eq!(v567_toast_fill_w(300.0, f32::INFINITY), 0.0);
+        assert_eq!(v567_toast_fill_w(300.0, f32::NEG_INFINITY), 0.0);
     }
 }

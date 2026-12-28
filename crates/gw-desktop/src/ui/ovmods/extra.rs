@@ -35,6 +35,7 @@
 //! v0.2.565：边界缺陷修补（1 处）—— 环形图例（mode_chart donut）每行底部迷你占比条宽抽为纯函数 `v565_donut_bar_w`：常规宽度沿用 `(图例卡右缘 − 8 − 「其余」列宽 all_w − 起笔 bx).max(0)` 逐像素不变（`bw > 14` 门槛仍由调用处判定）；任一输入非有限时归 0（旧版 NaN 会经 `.max(0)` 保留 NaN 并绕过门槛，把 NaN 宽 / 坐标传入轨道与渐变填充）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 //! - v0.2.566：边界缺陷修补（2 处）—— ① 浮层卡片头（`ovmods::extra::head`）副标题预算与引导线长抽为纯函数 `v566_ov_head_sub_max` / `v566_ov_head_lead_w`：常规宽度沿用 `sub_max = mx − (r.min.x + 2) − 10`（`sub_max > 40` 才绘制）与 `((lead_x1 − lead_x0).min(96)).max(16)`（`lead_x1 − lead_x0 > 22` 才绘制）逐像素不变；当 `r.min.x + 2` 与 `mx` 极大（如坐标漂移致 `mx − r.min.x` 溢出为 ±∞）时旧版 `sub_max > 40` 比较对 NaN / ±∞ 判定不稳并会把 NaN / 溢出预算传入 `fit_text` / 渐变矩形，现非有限输入归 0（`sub_max ≤ 40` 直接跳过副标题、引导线不绘制）；② 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（成功率 ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、轨道宽仍 32），非有限 h（NaN / ±∞）归 0 不再把 NaN 宽传入填充矩形与光点；轨道宽 ≤ 0 归 0，轨道宽 < 3 夹到轨道宽，不再以最小 3px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.567：边界缺陷修补（2 处）—— ① 明细视图（`mode_chart` detail 分支）行内迷你占比条宽抽为纯函数 `v567_detail_bar_w`：常规宽度沿用 `body_w − 84 − label_w − val_w`（即旧式 `(body.max.x − 14 − vw − 10) − (body.min.x + 50 + label_w + 10)`，`bw > 24` 门槛仍由调用处判定）逐像素不变；任一输入非有限或差非有限时归 0（不再把 NaN 宽 / 坐标传入轨道与渐变填充），负值夹到 0。② 最近调用（calls）表头三列避让判定抽为纯函数 `v567_calls_head_cols`：返回 (是否绘制「模型」, 是否绘制完整右列「耗时 / 状态」, 是否绘制短标签「耗时」)，常规宽卡沿用旧版 `rcol_x < model_x + model_w + 12` 比较与 `body.width() >= 150` 降级口径逐像素不变；任一坐标 / 文字宽非有限时归 (false, false, false)（不再让 NaN 比较不稳而画出越界列）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -616,10 +617,10 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let nm_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
                 p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), pt::mix(col.ink, nm_tint, (if dark { 0.22 } else { 0.16 }) * hv));
                 // 名称与数值之间的迷你占比条（悬停时更明显）。
+                // v0.2.567：占比条宽改走纯函数 v567_detail_bar_w（常规宽度与原两式之差逐像素一致，非有限输入归 0）。
                 let bar_x0 = body.min.x + 50.0 + pt::tw(p, &nm, &f) + 10.0;
-                let bar_x1 = body.max.x - 14.0 - vw - 10.0;
-                if bar_x1 - bar_x0 > 24.0 {
-                    let bw = bar_x1 - bar_x0;
+                let bw = v567_detail_bar_w(body.width(), pt::tw(p, &nm, &f), vw);
+                if bw > 24.0 {
                     let br = Rect::from_min_size(Pos2::new(bar_x0, yy - 1.3), Vec2::new(bw, 2.6));
                     p.rect_filled(br, CornerRadius::same(2), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
                     let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
@@ -1180,20 +1181,21 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), hcol);
     // v0.2.527：窄卡表头防重叠 —— 旧版固定画「模型」且右列整段画「耗时 / 状态」，窄卡时右列文字左端会压到「模型」上；
     // 先量右列文字宽，仅当与「模型」留出 >= 12px 间隙时绘制完整表头，否则退化为右对齐短标签 / 不画右列（数据列不受影响）。
+    // v0.2.567：三列避让判定抽为纯函数 v567_calls_head_cols（常规宽度逐像素不变，非有限输入全部不绘制）。
     let model_x = body.min.x + 92.0;
     let model_w = pt::tw(p, "模型", &fh);
-    let rcol_x = body.max.x - 10.0 - pt::tw(p, "耗时 / 状态", &fh);
-    if rcol_x < model_x + model_w + 12.0 {
-        if body.width() >= 150.0 {
-            p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
-        }
-        let short_w = pt::tw(p, "耗时", &fh);
-        if body.max.x - 10.0 - short_w >= model_x + model_w + 12.0 || body.width() < 150.0 {
-            p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时", fh.clone(), hcol);
-        }
-    } else {
+    let short_w = pt::tw(p, "耗时", &fh);
+    let (h_model, h_full, h_short) = v567_calls_head_cols(body.min.x, body.max.x, model_w, pt::tw(p, "耗时 / 状态", &fh), short_w);
+    if h_full {
         p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
         p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), hcol);
+    } else {
+        if h_model {
+            p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
+        }
+        if h_short {
+            p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时", fh.clone(), hcol);
+        }
     }
     // v0.2.433：行距 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
     let f = pt::bold_font(11.2);
@@ -2083,6 +2085,41 @@ fn v566_ov_head_lead_w(lead_x0: f32, lead_x1: f32) -> f32 {
     span.min(96.0).max(16.0)
 }
 
+/// v0.2.567：明细视图行内迷你占比条宽 —— 行宽 − 84（左起笔 50 + 名称后 10 + 右侧数值留白 14 + 间隙 10）− 名称实测宽 − 数值宽，
+/// 与旧式 `(body.max.x − 14 − vw − 10) − (body.min.x + 50 + label_w + 10)` 逐像素一致（调用处 `bw > 24.0` 门槛不变）；
+/// 任一输入非有限或差非有限时归 0（不再把 NaN 宽 / 坐标传入轨道与渐变填充），负值夹到 0。
+fn v567_detail_bar_w(body_w: f32, label_w: f32, val_w: f32) -> f32 {
+    if !body_w.is_finite() || !label_w.is_finite() || !val_w.is_finite() {
+        return 0.0;
+    }
+    let v = body_w - 84.0 - label_w - val_w;
+    if !v.is_finite() {
+        return 0.0;
+    }
+    v.max(0.0)
+}
+
+/// v0.2.567：最近调用（calls）表头三列避让判定 —— 返回 (绘制「模型」, 绘制完整右列「耗时 / 状态」, 绘制短标签「耗时」)。
+/// 完整右列：右缘 − 10 − full_w ≥ 模型起笔(min_x + 92) + model_w + 12；否则退化解：宽 ≥ 150 才画「模型」，
+/// 短标签在 右缘 − 10 − short_w ≥ 同门槛 或 宽 < 150 时绘制（与旧内联式逐项一致）。
+/// 任一输入非有限时归 (false, false, false)（不画任何表头列，避免 NaN 比较不稳）。
+fn v567_calls_head_cols(body_min_x: f32, body_max_x: f32, model_w: f32, full_w: f32, short_w: f32) -> (bool, bool, bool) {
+    if !body_min_x.is_finite() || !body_max_x.is_finite() || !model_w.is_finite() || !full_w.is_finite() || !short_w.is_finite() {
+        return (false, false, false);
+    }
+    let model_x = body_min_x + 92.0;
+    let need = model_x + model_w + 12.0;
+    let rcol_x = body_max_x - 10.0 - full_w;
+    if rcol_x < need {
+        let width = body_max_x - body_min_x;
+        let show_model = width >= 150.0;
+        let show_short = body_max_x - 10.0 - short_w >= need || width < 150.0;
+        (show_model, false, show_short)
+    } else {
+        (true, true, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2394,5 +2431,46 @@ mod tests {
         assert_eq!(v566_ov_head_lead_w(f32::NAN, 100.0), 0.0);
         assert_eq!(v566_ov_head_lead_w(0.0, f32::INFINITY), 0.0);
         assert_eq!(v566_ov_head_lead_w(-3.0e38, 3.0e38), 0.0);
+    }
+
+    #[test]
+    fn v567_detail_bar_and_calls_head_branches() {
+        // 占比条宽：行宽 360、名称宽 40、数值宽 60 → 360 − 84 − 40 − 60 = 176。
+        assert_eq!(v567_detail_bar_w(360.0, 40.0, 60.0), 176.0);
+        // 门槛临界 24：行宽 200、名 40、数 52 → 200 − 84 − 40 − 52 = 24（调用处 `bw > 24` 不绘制）；数 51.5 → 24.5（绘制）。
+        assert_eq!(v567_detail_bar_w(200.0, 40.0, 52.0), 24.0);
+        assert_eq!(v567_detail_bar_w(200.0, 40.0, 51.5), 24.5);
+        // 极窄卡 / 负余量夹到 0：行宽 80、名 40、数 60 → −104 → 0；行宽 0 → 0。
+        assert_eq!(v567_detail_bar_w(80.0, 40.0, 60.0), 0.0);
+        assert_eq!(v567_detail_bar_w(0.0, 0.0, 0.0), 0.0);
+        // 非有限输入 / 溢出 → 0。
+        assert_eq!(v567_detail_bar_w(f32::NAN, 40.0, 60.0), 0.0);
+        assert_eq!(v567_detail_bar_w(360.0, f32::NAN, 60.0), 0.0);
+        assert_eq!(v567_detail_bar_w(360.0, 40.0, f32::NAN), 0.0);
+        assert_eq!(v567_detail_bar_w(f32::INFINITY, 40.0, 60.0), 0.0);
+        assert_eq!(v567_detail_bar_w(360.0, f32::INFINITY, 60.0), 0.0);
+        assert_eq!(v567_detail_bar_w(360.0, 40.0, f32::NEG_INFINITY), 0.0);
+        assert_eq!(v567_detail_bar_w(-3.0e38, 3.0e38, 0.0), 0.0);
+
+        // 表头三列：常规宽卡（min 100 / max 560，宽 460），model_w 20、full_w 70、short_w 20。
+        // 门槛 = 100 + 92 + 20 + 12 = 224；rcol_x = 560 − 10 − 70 = 480 ≥ 224 → (true, true, false)。
+        assert_eq!(v567_calls_head_cols(100.0, 560.0, 20.0, 70.0, 20.0), (true, true, false));
+        // 完整右列临界：max = 224 + 10 + 70 = 304 → rcol_x = 224 不小于门槛 → 完整；max 303.5 → rcol_x 223.5 → 退化解。
+        assert_eq!(v567_calls_head_cols(100.0, 304.0, 20.0, 70.0, 20.0), (true, true, false));
+        // 退化解、宽 203.5 ≥ 150：short 右缘 303.5 − 10 − 20 = 273.5 ≥ 224 → (true, false, true)。
+        assert_eq!(v567_calls_head_cols(100.0, 303.5, 20.0, 70.0, 20.0), (true, false, true));
+        // 退化解窄卡：min 0 / max 150（宽 150），门槛 124；full 右缘 70 < 124，short 右缘 120 < 124 且宽 ≥ 150 → (true, false, false)。
+        assert_eq!(v567_calls_head_cols(0.0, 150.0, 20.0, 70.0, 20.0), (true, false, false));
+        // short 临界：max 154（宽 154 ≥ 150）→ short 右缘 124 ≥ 124 → 绘制；max 153.5 → 123.5 → 不绘制。
+        assert_eq!(v567_calls_head_cols(0.0, 154.0, 20.0, 70.0, 20.0), (true, false, true));
+        assert_eq!(v567_calls_head_cols(0.0, 153.5, 20.0, 70.0, 20.0), (true, false, false));
+        // 宽 < 150（max 149）：不画「模型」，但 short 因宽 < 150 兜底绘制 → (false, false, true)。
+        assert_eq!(v567_calls_head_cols(0.0, 149.0, 20.0, 70.0, 20.0), (false, false, true));
+        // 非有限输入一律全不绘制。
+        assert_eq!(v567_calls_head_cols(f32::NAN, 560.0, 20.0, 70.0, 20.0), (false, false, false));
+        assert_eq!(v567_calls_head_cols(100.0, f32::NAN, 20.0, 70.0, 20.0), (false, false, false));
+        assert_eq!(v567_calls_head_cols(100.0, 560.0, f32::NAN, 70.0, 20.0), (false, false, false));
+        assert_eq!(v567_calls_head_cols(100.0, 560.0, 20.0, f32::INFINITY, 20.0), (false, false, false));
+        assert_eq!(v567_calls_head_cols(100.0, 560.0, 20.0, 70.0, f32::NEG_INFINITY), (false, false, false));
     }
 }

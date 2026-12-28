@@ -13,6 +13,10 @@
 //! - `POST /providers/logout`       `{key}` 退出登录（清除凭据）
 //! - `POST /providers/usage`        `{key}` 查询额度 / 套餐卡片
 //! - `POST /providers/checkin`      `{key}` 每日签到 / 领取赠额
+//!
+//! v0.2.567：`clean_key` 在 `trim` 后再剥一层前导 UTF-8 BOM 并重新 `trim`
+//! （`"\u{feff}zcode"` / `" \u{feff}zcode "` 视作 `"zcode"`），纯空白/BOM 仍 400；
+//! 常规输入逐字节不变。补 `v567_providers_clean_key_strips_leading_bom` 测试。
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -42,7 +46,8 @@ fn need_auth(ctx: &Ctx, headers: &HeaderMap) -> Option<Response> {
 /// v0.2.534：请求体里的 `key` 统一去首尾空白；空串直接 400，
 /// 避免把 `"  "` 当成合法 provider key 透传到 worker 里查表/报错文案。
 fn clean_key(raw: &str) -> Result<String, Response> {
-    let k = raw.trim();
+    // v0.2.567：容忍首尾空白里夹着的前导 UTF-8 BOM（记事本写入常见），常规输入不变。
+    let k = raw.trim().trim_start_matches('\u{feff}').trim();
     if k.is_empty() {
         Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -409,5 +414,26 @@ mod tests {
         let long129 = "f".repeat(129);
         assert_eq!(clean_flow(&ok128).ok().as_deref(), Some(ok128.as_str()));
         assert!(clean_flow(&long129).is_err());
+    }
+
+    // v0.2.567：provider key 容忍前导 BOM（含被空白包住的情况），常规输入逐字节不变。
+    #[test]
+    fn v567_providers_clean_key_strips_leading_bom() {
+        // 常规输入与旧行为一致。
+        assert_eq!(clean_key("zcode").ok().as_deref(), Some("zcode"));
+        assert_eq!(clean_key(" zcode ").ok().as_deref(), Some("zcode"));
+        assert_eq!(clean_key("a\tb").ok().as_deref(), Some("a\tb"));
+        assert!(clean_key("").is_err());
+        assert!(clean_key("   ").is_err());
+        // 新增：前导 BOM（单独或夹在首尾空白里）剥掉后取到 key。
+        assert_eq!(clean_key("\u{feff}zcode").ok().as_deref(), Some("zcode"));
+        assert_eq!(clean_key(" \u{feff}zcode ").ok().as_deref(), Some("zcode"));
+        assert_eq!(clean_key("\t\u{feff}copilot\n").ok().as_deref(), Some("copilot"));
+        // 中间的 BOM 不属于前导，不剥（保持原样）。
+        assert_eq!(clean_key("a\u{feff}b").ok().as_deref(), Some("a\u{feff}b"));
+        // 只有 BOM / BOM+空白仍视作空 key 报 400。
+        assert!(clean_key("\u{feff}").is_err());
+        assert!(clean_key(" \u{feff} ").is_err());
+        assert!(clean_key("\u{feff}\u{feff}").is_err());
     }
 }

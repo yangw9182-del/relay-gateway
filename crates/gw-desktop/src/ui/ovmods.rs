@@ -26,6 +26,17 @@
 //!   (min(body_w, area_h) × 0.34).clamp(22, 56)；body_w / area_h 非有限回落 (104, 22)，不再把 NaN 环半径带进 donut 绘制）；
 //!   health 环形视图改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v566_detail_tip_x_nonfinite_guards / v566_health_donut_geom_bounds，不引入 egui 运行期依赖。
+//! v0.2.567：图表第七十一轮低风险打磨（复核 v0.2.566 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.566 未回退：detail_tip_x（约 L1451）、health_donut_geom（约 L1464）均在原位、行为不变；
+//! - traffic / health 视图模式轨道滑块标签预算抽成纯函数 mode_tab_budget（max(mr_w − 4, 8)；mr_w 非有限回落 8px），
+//!   两处重复内联式统一走该函数，预算 < 21px 省略标签的门槛由调用方保留；常规有限滑块宽逐位不变；
+//! - kpi 瓦片主读数 / 副读数预算抽成纯函数 kpi_val_budget（max(cw − 24, 16)）与 kpi_tot_budget（max(cw − 29 − vw, 0)）；
+//!   任一输入非有限时分别回落 16px / 0px（旧式 +Inf 会把 +Inf 预算带进 fit_text、NaN 会把 NaN 带进比较与 fit_text），
+//!   常规有限输入与旧内联逐位一致；kpi 改走两函数；
+//! - health 明细键列 / 值列预算抽成纯函数 health_row_vmax(w)（(w×0.62).max(60) 再与 max(w−30, 16) 取小）与
+//!   health_row_kbud(left_x, right_x, vw)（max(right_x − 6 − vw − (left_x + 15), 12)）；任一输入非有限回落 16px / 12px，
+//!   旧式 NaN 宽会经 max/min 透传 NaN 进 fit_text；health 明细行改走两函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v567_mode_tab_and_kpi_budgets_bounds / v567_health_row_budgets_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -1141,7 +1152,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         // v0.2.524：超大读数（如 123.4M）在极窄瓦片（宽 < ~100px）下按「瓦片宽 − 24px」fit_text 截断，不再越出瓦片右缘。
         // v0.2.536：极窄瓦片（预算 < 21px 或保底输出仍超预算）下 fit_text「单字 + …」仍可能越出右缘 → 实测宽复检，仍超预算则省略主读数；
         // 常规宽度（cw ≥ 150px，预算 ≥ 126px）原文与正常截断结果均 ≤ 预算、像素不变。
-        let v_budget: f32 = (cw - 24.0).max(16.0);
+        let v_budget: f32 = kpi_val_budget(cw);
         let vtxt_raw = fit_text(p, &vtxt, v_budget, &vfont);
         let vtxt: String = if pt::tw(p, &vtxt_raw, &vfont) <= v_budget { vtxt_raw } else { String::new() };
         let vw = pt::tw(p, &vtxt, &vfont);
@@ -1153,7 +1164,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         } else {
             let tw_raw = pt::tw(p, total, &tf_tot);
             // v0.2.536：tot_budget 16–20px 时 fit_text 保底「单字 + …」仍可能宽于预算并越出瓦片右缘 → 截断结果按实测宽复检，仍超预算则省略副读数。
-            let tot_budget = (cw - 8.0 - 15.0 - vw - 6.0).max(0.0);
+            let tot_budget = kpi_tot_budget(cw, vw);
             if tw_raw <= tot_budget {
                 total.clone()
             } else if tot_budget >= 16.0 {
@@ -1536,6 +1547,56 @@ fn detail_hdr_budget(anchor_x: f32, left_x: f32, gap: f32) -> f32 {
     (anchor_x - left_x - gap).max(8.0)
 }
 
+/// v0.2.567：kpi 瓦片主读数预算（纯逻辑，便于极窄瓦片回归）—— max(cw − 24, 16)；cw 非有限回落最小 16px
+/// （旧式 +Inf 会把 +Inf 预算带进 fit_text、NaN 透传 NaN）；常规有限 cw 与旧内联逐位一致。
+fn kpi_val_budget(cw: f32) -> f32 {
+    if !cw.is_finite() {
+        return 16.0;
+    }
+    (cw - 24.0).max(16.0)
+}
+
+/// v0.2.567：kpi 瓦片副读数预算（纯逻辑，便于极窄瓦片回归）—— max(cw − 29 − vw, 0)（右留 8 + 左起 15 + 间距 6 = 29，再减主读数实测宽 vw）；
+/// cw 或 vw 非有限时回落 0px（旧式 NaN 会把 NaN 带进比较与 fit_text，+Inf 会得 +Inf 预算）；常规有限输入与旧内联逐位一致。
+fn kpi_tot_budget(cw: f32, vw: f32) -> f32 {
+    if !cw.is_finite() || !vw.is_finite() {
+        return 0.0;
+    }
+    let b = (cw - 8.0 - 15.0 - vw - 6.0).max(0.0);
+    if b.is_finite() { b } else { 0.0 }
+}
+
+/// v0.2.567：traffic / health 视图模式轨道滑块标签预算（纯逻辑，便于极窄轨道回归）—— max(mr_w − 4, 8)；
+/// mr_w 非有限时回落 8px（旧式 NaN 经 max 得 8、+Inf 得 +Inf 带进 fit_text）；预算 < 21px 省略标签的判定由调用方保留；
+/// 常规有限滑块宽与两处旧内联逐位一致。
+fn mode_tab_budget(mr_w: f32) -> f32 {
+    if !mr_w.is_finite() {
+        return 8.0;
+    }
+    (mr_w - 4.0).max(8.0)
+}
+
+/// v0.2.567：health 明细行值列宽上限（纯逻辑，便于极窄内容区回归）—— (w×0.62).max(60) 再与 max(w − 30, 16) 取小：
+/// 常规宽（w ≥ 132）为 min(max(0.62w, 60), w − 30)；w 非有限时回落最小 16px（旧式 NaN 经 max/min 透传 NaN 进 fit_text）；
+/// 与 health 明细旧内联表达式逐位一致。
+fn health_row_vmax(w: f32) -> f32 {
+    if !w.is_finite() {
+        return 16.0;
+    }
+    (w * 0.62).max(60.0).min((w - 30.0).max(16.0))
+}
+
+/// v0.2.567：health 明细行键列预算（纯逻辑，便于单测）—— max(right_x − 6 − vw − (left_x + 15), 12)：
+/// 右对齐值列宽 vw 与右留 6px、左侧刻度 + 气口 15px 占去后剩余宽，下限 12px；任一输入非有限或结果非有限回落 12px
+/// （旧式 +Inf 右界会给 +Inf 键预算）；常规有限输入与旧内联逐位一致。
+fn health_row_kbud(left_x: f32, right_x: f32, vw: f32) -> f32 {
+    if !left_x.is_finite() || !right_x.is_finite() || !vw.is_finite() {
+        return 12.0;
+    }
+    let b = (right_x - 6.0 - vw - (left_x + 15.0)).max(12.0);
+    if b.is_finite() { b } else { 12.0 }
+}
+
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
 fn ops_grid_cols(avail_w: f32) -> usize {
     if avail_w >= 880.0 {
@@ -1727,7 +1788,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // 常规宽度（标签宽 + 16 ≥ 文案宽）整串直绘、像素不变。
         // v0.2.533：滑块宽 < 25px 时 fit_text 保底输出「单字 + …」约 21px 仍会压到相邻模式格 → 预算 < 21px 直接省略标签
         // （当前模式仍由滑块位置与轨道高亮指示）；常规宽度（滑块宽 ≥ 25px）像素不变。
-        let lab_budget = (mr.width() - 4.0).max(8.0);
+        // v0.2.567：滑块标签预算走纯函数 mode_tab_budget（常规有限宽逐位一致；非有限宽回落 8px）。
+        let lab_budget = mode_tab_budget(mr.width());
         let l_txt: String = if lab_budget < 21.0 { String::new() } else { fit_text(p, label, lab_budget, &mf) };
         if !l_txt.is_empty() {
             p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
@@ -2697,7 +2759,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         // v0.2.530：与流量模式轨道同口径 —— 极窄健康卡轨道下标签按滑块宽 mr.width − 4 fit_text，常规宽度整串直绘不变。
         // v0.2.533：滑块宽 < 25px 时 fit_text 保底输出「单字 + …」约 21px 仍会压到相邻模式格 → 预算 < 21px 直接省略标签
         // （当前模式仍由滑块位置与轨道高亮指示）；常规宽度（滑块宽 ≥ 25px）像素不变。
-        let lab_budget = (mr.width() - 4.0).max(8.0);
+        // v0.2.567：与 traffic 模式轨道同源 mode_tab_budget（常规有限宽逐位一致；非有限宽回落 8px）。
+        let lab_budget = mode_tab_budget(mr.width());
         let l_txt: String = if lab_budget < 21.0 { String::new() } else { fit_text(p, label, lab_budget, &mf) };
         if !l_txt.is_empty() {
             p.text(mr.center(), Align2::CENTER_CENTER, &l_txt, if active { pt::bold_font(11.0) } else { mf.clone() }, if active { col.accent } else if hov { col.ink } else { col.muted });
@@ -2909,13 +2972,15 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.504：窄卡片下键名 / 值过长会相互压盖 —— 值按剩余宽截断，键在值左侧让位截断。
                 // v0.2.518：值列宽上限与内容区可用宽取小（body 宽 < 132px 时 60px 下限会越出右缘压住键名；常规宽度不变）。
                 let vf_row = pt::bold_font(11.2);
-                let vmax = (body.width() * 0.62).max(60.0).min((body.width() - 30.0).max(16.0));
+                // v0.2.567：值列宽上限走纯函数 health_row_vmax（常规有限宽逐位一致；非有限宽回落 16px）。
+                let vmax = health_row_vmax(body.width());
                 // v0.2.541：极窄内容区（vmax 下限 16px 可 < 21px）下 fit_text 保底「单字 + …」仍宽于 vmax、向左越过键列预留区 →
                 // 值截断结果按实测宽复检，仍超预算则省略值（键保留）；常规宽度像素不变。
                 let vtxt_raw = fit_text(p, &v, vmax, &vf_row);
                 let vtxt: String = if pt::tw(p, &vtxt_raw, &vf_row) <= vmax { vtxt_raw } else { String::new() };
                 let vw_row = pt::tw(p, &vtxt, &vf_row);
-                let k_budget = (body.max.x - 6.0 - vw_row - (body.min.x + 15.0)).max(12.0);
+                // v0.2.567：键列预算走纯函数 health_row_kbud（常规有限输入逐位一致；非有限回落 12px）。
+                let k_budget = health_row_kbud(body.min.x, body.max.x, vw_row);
                 let kf_row = pt::ui_font(11.5);
                 // v0.2.539：极窄内容区（k_budget 下限 12px）下 fit_text 保底「单字 + …」约 21px 仍会压到右对齐值列 →
                 // 键截断结果按实测宽复检，仍超预算则省略键（值仍保留）；常规宽度（键完整或正常截断 ≤ 预算）像素不变。
@@ -4154,5 +4219,88 @@ mod tests {
             assert_eq!(health_donut_geom(360.0, v, true, true), (104.0, 22.0));
             assert_eq!(health_donut_geom(v, v, false, false), (104.0, 22.0));
         }
+    }
+
+    #[test]
+    fn v567_mode_tab_and_kpi_budgets_bounds() {
+        // mode_tab_budget：常规有限滑块宽逐位不变 —— 100 → 96；25 → 21（恰达 21 门槛）；24.9 → 20.9；12 → 8（下限）；4 → 0 夹到 8。
+        assert_eq!(mode_tab_budget(100.0), 96.0);
+        assert_eq!(mode_tab_budget(25.0), 21.0);
+        assert!((mode_tab_budget(24.9) - 20.9).abs() < 1e-4);
+        assert_eq!(mode_tab_budget(12.0), 8.0);
+        assert_eq!(mode_tab_budget(4.0), 8.0);
+        assert_eq!(mode_tab_budget(-50.0), 8.0);
+        // 门槛复核：预算 < 21 省略标签 —— mr_w 25 → 21 显示；mr_w 24 → 20 < 21 省略。
+        assert!(mode_tab_budget(25.0) >= 21.0);
+        assert!(mode_tab_budget(24.0) < 21.0);
+        // 非有限滑块宽：回落 8px（旧式 +Inf 得 +Inf 预算带进 fit_text）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(mode_tab_budget(v), 8.0);
+        }
+
+        // kpi_val_budget：常规有限瓦片宽逐位不变 —— 150 → 126；40 → 16（恰下限）；120 → 96；16 → 8 夹到 16。
+        assert_eq!(kpi_val_budget(150.0), 126.0);
+        assert_eq!(kpi_val_budget(40.0), 16.0);
+        assert_eq!(kpi_val_budget(120.0), 96.0);
+        assert_eq!(kpi_val_budget(16.0), 16.0);
+        assert_eq!(kpi_val_budget(-100.0), 16.0);
+        // 非有限 cw：回落 16px（旧式 +Inf 得 +Inf 预算）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(kpi_val_budget(v), 16.0);
+        }
+
+        // kpi_tot_budget：常规有限输入逐位不变 —— cw 120、vw 60 → 120 − 8 − 15 − 60 − 6 = 31。
+        assert_eq!(kpi_tot_budget(120.0, 60.0), 31.0);
+        // 恰为 0：cw 60、vw 31 → 60 − 29 − 31 = 0；cw 60、vw 40 → −9 → 0。
+        assert_eq!(kpi_tot_budget(60.0, 31.0), 0.0);
+        assert_eq!(kpi_tot_budget(60.0, 40.0), 0.0);
+        // 恰为 16（副读数可截断门槛）：cw 80、vw 35 → 80 − 29 − 35 = 16。
+        assert_eq!(kpi_tot_budget(80.0, 35.0), 16.0);
+        // 任一输入非有限：回落 0px（旧式 NaN 会把 NaN 带进比较与 fit_text）；差值溢出 +Inf 同样回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(kpi_tot_budget(v, 60.0), 0.0);
+            assert_eq!(kpi_tot_budget(120.0, v), 0.0);
+            assert_eq!(kpi_tot_budget(v, v), 0.0);
+        }
+        assert_eq!(kpi_tot_budget(f32::MAX, -f32::MAX), 0.0);
+    }
+
+    #[test]
+    fn v567_health_row_budgets_bounds() {
+        // health_row_vmax：常规宽（w ≥ 132）逐位不变。
+        // w 300：min(max(186, 60) = 186, max(270, 16) = 270) = 186。
+        assert_eq!(health_row_vmax(300.0), 186.0);
+        // w 200：min(max(124, 60) = 124, 170) = 124。
+        assert_eq!(health_row_vmax(200.0), 124.0);
+        // w 161：0.62×161 = 99.82（f32 近似，用近似断言）与 131 取小 → 99.82。
+        assert!((health_row_vmax(161.0) - 99.82).abs() < 1e-3);
+        // 中窄档（w 100）：min(max(62, 60) = 62, max(70, 16) = 70) = 62。
+        assert_eq!(health_row_vmax(100.0), 62.0);
+        // 极窄档（w 60）：min(max(37.2, 60) = 60, max(30, 16) = 30) = 30；w 40 → min(60, max(10, 16) = 16) = 16。
+        assert_eq!(health_row_vmax(60.0), 30.0);
+        assert_eq!(health_row_vmax(40.0), 16.0);
+        // w 0 / 负宽：min(60, max(负, 16) = 16) = 16。
+        assert_eq!(health_row_vmax(0.0), 16.0);
+        assert_eq!(health_row_vmax(-20.0), 16.0);
+        // 非有限宽：回落 16px（旧式 NaN 经 max/min 透传 NaN 进 fit_text）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_row_vmax(v), 16.0);
+        }
+
+        // health_row_kbud：body [100, 360] 宽 260、值列宽 vw = 80 → 360 − 6 − 80 − (100 + 15) = 159。
+        assert_eq!(health_row_kbud(100.0, 360.0, 80.0), 159.0);
+        // 恰为下限 12：vw = 227 → 360 − 6 − 227 − 115 = 12；vw = 230 → 9 → 12。
+        assert_eq!(health_row_kbud(100.0, 360.0, 227.0), 12.0);
+        assert_eq!(health_row_kbud(100.0, 360.0, 230.0), 12.0);
+        // 值列超宽（vw 400）：负剩余 → 12。
+        assert_eq!(health_row_kbud(100.0, 360.0, 400.0), 12.0);
+        // 任一输入非有限：回落 12px（旧式 +Inf 右界会给 +Inf 键预算）；差值溢出 +Inf 同样回落 12px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_row_kbud(v, 360.0, 80.0), 12.0);
+            assert_eq!(health_row_kbud(100.0, v, 80.0), 12.0);
+            assert_eq!(health_row_kbud(100.0, 360.0, v), 12.0);
+            assert_eq!(health_row_kbud(v, v, v), 12.0);
+        }
+        assert_eq!(health_row_kbud(-f32::MAX, f32::MAX, 80.0), 12.0);
     }
 }
