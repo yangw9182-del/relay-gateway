@@ -69473,4 +69473,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.678.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`fa1453d027f46739a8dc5322fe737fff8ec7cca6`（tree `4d81619414e79502f136e47fe3b05d36b4f305c4`）；标签 `v0.2.575`（annotated tag 对象 `a0c7e673dd4711360de869a9e45adff62702f52f`）。
+- GitHub Actions：CI run `52309478854` — build 成功（success），产物已发布。
+- Release `500959495`：
+  - `RelayGateway-v0.2.575-Setup.exe`：15449116 B（asset id 958825587）。
+  - `relay-gateway-v0.2.575-windows-x64.zip`：36131570 B（asset id 958825593）。
+- 本机安装：旧进程 pid 13716（子进程 14488,7600）→ 新进程 pid 14708，WorkingSet 173.8 MB，窗口句柄 18285682，端口 8790 监听；health 版本 `0.2.575`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0，log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 18285682、CPU 采样 可见 0.6 / 最小化 0.0 / 恢复 0.3）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）/ 4884 smart_gateway.py（监听 8787）/ 16536 gateway_watchdog.py / 6280 codearts_bridge.py（8789）均存活；本轮安装只结束旧 relay-gateway 进程（旧 pid 13716，子进程 14488,7600），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52309478854`，build 任务 success）完成；测试按 #[test] 计数 gw-api 323（relay 58）/ gw-runtime 399 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen225.png`（1600×1000，已收回托盘）：运行概览、雅白云母主题、Rust 引擎在线 v0.2.575、核心指标 1.2 万 / 1.4 万 / 3,230 / 3,900 / 0，30 分钟折线成功率 100.0% 失败率 0% 峰值 3 共 7 次，环形 100% 成功，Top5 地区 GB / US / 未知 / ID / NL，签到中心 0，界面无回归。
+- 本版内容（§4.678.2）：A 图表：ovcharts.rs 395192 B 5655 行（51 -> 52 测试），新增 hbar_tip_h / hbar_tip_y；ovmods.rs 383321 B 5223 行（46 -> 47 测试），新增 hero_act_budget / connect_btn_w / connect_btn_label_budget。B 子页面：ui.rs 779860 B 12829 行（19 -> 21 测试），新增 v575_geo_bar_w / v575_hist_prov_dd_w / v575_card_head_x1；extra.rs 212328 B 2996 行（18 -> 20 测试），新增 v575_donut_all_w / v575_ck_pending / v575_foot_seg_w。C 后端：gw-api backup_sync.rs 34454 B 696 行（8 -> 10 测试），新增 v575_clean_sync_field / v575_s3_region_or_default；gw-runtime checkin.rs 152814 B 3799 行（22 -> 24 测试，含 1 tokio），新增 v575_float_to_u64_sat；gw-runtime trae_auth.rs 154690 B 3639 行（19 -> 22 测试），新增 v575_token_count_sat 并让 canonical_cloud_ide_jwt 走 trim_trae_jwt。测试计数：gw-desktop 134 -> 140（ovcharts 51 -> 52、ovmods 46 -> 47、ui.rs 19 -> 21、extra.rs 18 -> 20）；gw-api 321 -> 323（backup_sync 8 -> 10，tokio 0）；gw-runtime 394 -> 399 普通 + 11 tokio（checkin 22 -> 24 / trae_auth 19 -> 22）；gw-core 34、gw-protocol 831 本轮无改动。
+- 安装后 exe：26037248 B 2026-12-28 22:02:46 sha256 C0F4894063A700EDEC6DD4D47D1DFDE3A073A578084A599F3E69E53DB5E6172B。
