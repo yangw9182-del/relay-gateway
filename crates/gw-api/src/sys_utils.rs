@@ -214,6 +214,11 @@ pub async fn probe_upstream_statuses(client: &Client) -> Vec<Value> {
     futures_util::future::join_all(futs).await
 }
 
+/// v0.2.568：剥掉单个首部 UTF-8 BOM（`\u{feff}`）；无 BOM 的常规输入逐字节原样返回。
+fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 /// B8: 检查 GitHub Release 最新版本（`yangw9182-del/relay-gateway`）。
 pub async fn check_github_update(client: &Client) -> Result<Value, String> {
     let current = env!("CARGO_PKG_VERSION");
@@ -228,12 +233,11 @@ pub async fn check_github_update(client: &Client) -> Result<Value, String> {
         .json()
         .await
         .map_err(|e| format!("解析 Release 响应失败 ({st}): {e}"))?;
-    let latest_tag = v
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .unwrap_or(current)
+    // v0.2.568：tag 先剥首部 BOM 再 trim（常规 tag 无 BOM 时逐字节不变）。
+    let latest_tag = strip_utf8_bom(v.get("tag_name").and_then(Value::as_str).unwrap_or(current))
+        .trim()
         .to_string();
-    let clean_latest = latest_tag.trim().trim_start_matches(['v', 'V']);
+    let clean_latest = latest_tag.trim_start_matches(['v', 'V']);
     // 版本号比较：逐段数值比较，避免 `0.2.2` 与 `0.2.10` 这种直接把 0.2.10 判成旧版；预发布后缀低于正式版。
     let has_update = !clean_latest.is_empty()
         && clean_latest != current
@@ -349,7 +353,8 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
         }
         std::cmp::Ordering::Equal
     }
-    let strip = |s: &str| s.trim().trim_start_matches(['v', 'V']).to_string();
+    // v0.2.568：先剥首部 BOM 再 trim（常规输入与旧写法逐字节一致）。
+    let strip = |s: &str| strip_utf8_bom(s.trim()).trim_start_matches(['v', 'V']).to_string();
     let sa = strip(a);
     let sb = strip(b);
     let pa: Vec<&str> = sa.split(['.', '-', '+']).collect();
@@ -528,5 +533,30 @@ mod tests {
         let _ = version_gt("1.0.0.1中", "1.0.0");
         let _ = version_gt("v0.2.523-发布版", "v0.2.522-发布版");
         assert!(version_gt("v0.2.523-发布版", "v0.2.522-发布版"));
+    }
+
+    // ---- v0.2.568：strip_utf8_bom 只剥单个首部 BOM，version_gt 容忍 tag 首部 BOM ----
+    #[test]
+    fn v568_strip_utf8_bom_only_leading_single_bom() {
+        // 手算：无 BOM 的常规输入逐位原样返回。
+        assert_eq!(strip_utf8_bom(""), "");
+        assert_eq!(strip_utf8_bom("v0.2.568"), "v0.2.568");
+        assert_eq!(strip_utf8_bom("0.2.568 "), "0.2.568 ");
+        // 只剥「一个」首部 BOM，第二个 BOM 保留。
+        assert_eq!(strip_utf8_bom("\u{feff}v0.2.568"), "v0.2.568");
+        assert_eq!(strip_utf8_bom("\u{feff}"), "");
+        assert_eq!(strip_utf8_bom("\u{feff}\u{feff}x"), "\u{feff}x");
+        // 非首位 BOM 不剥。
+        assert_eq!(strip_utf8_bom("x\u{feff}"), "x\u{feff}");
+        assert_eq!(strip_utf8_bom(" \u{feff}x"), " \u{feff}x");
+
+        // version_gt：旧写法不剥 BOM，"\u{feff}0.2.568" 首段被当非数字而误判；新写法先剥 BOM。
+        assert!(version_gt("\u{feff}0.2.568", "0.2.567"));
+        assert!(version_gt("\u{feff}v0.2.568", "v0.2.567"));
+        assert!(!version_gt("\u{feff}0.2.567", "0.2.568"));
+        assert!(!version_gt("\u{feff}0.2.568", "0.2.568"));
+        // 常规输入结果不变。
+        assert!(version_gt("0.2.568", "0.2.567"));
+        assert!(!version_gt("0.2.567", "0.2.568"));
     }
 }

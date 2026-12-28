@@ -42,6 +42,7 @@
 //! - v0.2.565：边界缺陷修补（1 处）—— 生态页「按来源统计」行迷你占比条宽抽为纯函数 `v565_byp_bar_w`：常规宽度（轨宽 ≥ 4、最大请求数 > 0）沿用 `(轨宽 × (请求数 / 最大请求数).clamp(0, 1)).max(4)` 逐像素不变（`w > 8` 光点门槛仍由调用处判定）；轨宽 / 请求数 / 最大请求数任一非有限或轨宽 ≤ 0 时归 0（旧版 NaN 经 `.max(4.0)` 仍为 NaN，会绕过 `w > 8` 门槛并把 NaN 宽 / 坐标传入纹理条与光点）；最大请求数 ≤ 0 时占比按 0 计（旧版 0/0 得 NaN 同路径）；极窄轨（轨宽 < 4）夹到轨宽，不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.566：边界缺陷修补（2 处）—— ① 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（轨道宽 32、成功率 h ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、h ≥ 1 满轨）逐像素不变；非有限 h（NaN / ±∞）归 0（不再把 NaN / 满轨传入填充矩形与光点），轨道宽 ≤ 0 或非有限归 0，轨道宽 < 3 夹到轨道宽（不再以最小 3px 越出轨道右缘）；② 调用流水 / 调用历史两处协议筛选下拉宽度抽为纯函数 `v566_proto_dd_w`：常规 `(基准 + 每字宽 × 选中标签字数).min(上限宽)`（字数先经 u8 上限）逐像素不变；基准 / 每字宽 / 上限宽任一非有限、上限宽 ≤ 0 或结果为非有限 / ≤ 0（超长标签叠乘溢出）时归 0，不再把 NaN / 溢出宽传入 `dropdown`。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 侧栏导航行高公式抽为纯函数 `v567_side_row_h`：常规高度沿用 `((侧栏高 − 底部区高 − 16 − 20×3 − 10×3) / 13 − 4).clamp(30, 36)` 逐像素不变，侧栏高 / 底部区高非有限或结果为非有限时归 30（下限，不再把 NaN 行高传入导航行矩形与滚动内容高）；② 顶部 Toast 宽度与底部倒计时进度条填充宽抽为纯函数 `v567_toast_w` / `v567_toast_fill_w`：常规沿用 `(文字宽 + 72).clamp(280, 560)` 与 `(轨宽 × remain.clamp(0, 1)).max(4)` 逐像素不变；非有限文字宽归 280（最小宽，不再把 NaN 宽传入 Toast 矩形）；进度条轨宽非有限 / ≤ 0 或 remain 非有限时归 0（不再以 NaN 宽传填充矩形与端点高光），极窄轨（轨宽 < 4）夹到轨宽不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.568：边界缺陷修补（2 处）—— ① 左上角余光网格宽 / 高抽为纯函数 `v568_glass_dim`：常规沿用 `(边 × 比例).clamp(下限, 上限).min(边 − 2)` 逐像素不变，边 / 比例 / 下限 / 上限非有限、下限 > 上限或结果非有限时归 0（调用处 `w <= 4 || h <= 4` 跳过绘制，不再把 NaN 尺寸带入网格顶点）；② 分页条页码主数字文字预算抽为纯函数 `v568_page_fit_bud`：常规胶囊宽（72）沿用 `(胶囊宽 − 19).max(1)` 逐像素不变，胶囊宽非有限或结果非有限时归最小 1（不再把 NaN / 溢出预算传入 `fit_text`）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2883,8 +2884,9 @@ fn glass_corner_grad(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui
     if !v561_corner_grad_ok(r.width(), r.height(), alpha) {
         return None;
     }
-    let w = (r.width() * 0.46).clamp(96.0, 360.0).min(r.width() - 2.0);
-    let h = (r.height() * 0.50).clamp(20.0, 76.0).min(r.height() - 2.0);
+    // v0.2.568：余光网格宽 / 高改走纯函数 v568_glass_dim（有限输入逐像素一致，非有限输入归 0 跳过绘制）。
+    let w = v568_glass_dim(r.width(), 0.46, 96.0, 360.0);
+    let h = v568_glass_dim(r.height(), 0.50, 20.0, 76.0);
     if w <= 4.0 || h <= 4.0 {
         return None;
     }
@@ -4258,6 +4260,27 @@ fn v567_toast_fill_w(track_w: f32, remain: f32) -> f32 {
     (track_w * remain.clamp(0.0, 1.0)).max(4.0).min(track_w)
 }
 
+/// v0.2.568：左上角余光网格单边尺寸 —— `(边长 × 比例).clamp(下限, 上限).min(边长 − 2)`，
+/// 常规有限输入（宽 400 / 0.46 → 184；高 100 / 0.50 → 50）与原内联式逐像素一致；
+/// 任一输入非有限、下限 > 上限或结果非有限时归 0（调用处 `w <= 4 || h <= 4` 跳过绘制，不再把 NaN 尺寸带入网格顶点）。
+fn v568_glass_dim(side: f32, ratio: f32, lo: f32, hi: f32) -> f32 {
+    if !side.is_finite() || !ratio.is_finite() || !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return 0.0;
+    }
+    let v = (side * ratio).clamp(lo, hi).min(side - 2.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.568：分页条页码主数字文字预算 —— `(胶囊宽 − 19).max(1)`（常规胶囊宽 72 → 53）；
+/// 胶囊宽非有限或结果为非有限时归最小 1（与调用处既有下限一致，不再把 NaN / +∞ 预算传入 fit_text）。
+fn v568_page_fit_bud(chip_w: f32) -> f32 {
+    if !chip_w.is_finite() {
+        return 1.0;
+    }
+    let v = (chip_w - 19.0).max(1.0);
+    if v.is_finite() { v } else { 1.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -4457,7 +4480,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         // v0.2.558：页码主数字同样受胶囊右缘预算约束（旧版只约束「/ N 页」尾注，页码位数极多时主数字会越出胶囊压到「上一页」）；
         // 超宽时按实测宽截断补「…」，完整页码仍由胶囊悬停提示给出；常规位数（预算内）原文与位置完全不变。
         // v0.2.562：页码主数字预算下限 1（极窄条 chip_w 可被 v561_pager_keys 夹到 0，旧版 cr.width − 19 ≤ 0 会经 fit_text 返回「…」越出胶囊）。
-        let pg_s = ov::fit_text(&p, &format!("{}", page), (cr.width() - 19.0).max(1.0), &pg_f);
+        // v0.2.568：页码主数字预算改走纯函数 v568_page_fit_bud（常规宽度逐像素一致，非有限胶囊宽归最小 1）。
+        let pg_s = ov::fit_text(&p, &format!("{}", page), v568_page_fit_bud(cr.width()), &pg_f);
         let tail_s = format!("/ {} 页", pages);
         let tail_f = pt::ui_font(11.5);
         let pw1 = pt::tw(&p, &pg_s, &pg_f);
@@ -12134,5 +12158,63 @@ mod tests {
         assert_eq!(v567_toast_fill_w(f32::INFINITY, 0.5), 0.0);
         assert_eq!(v567_toast_fill_w(300.0, f32::INFINITY), 0.0);
         assert_eq!(v567_toast_fill_w(300.0, f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v568_glass_dim_and_page_fit_bud_branches() {
+        // 余光网格宽：宽 400 × 0.46 = 184，夹 [96, 360] → 184，min(398) → 184。
+        assert_eq!(v568_glass_dim(400.0, 0.46, 96.0, 360.0), 184.0);
+        // 余光网格高：高 100 × 0.50 = 50，夹 [20, 76] → 50，min(98) → 50。
+        assert_eq!(v568_glass_dim(100.0, 0.50, 20.0, 76.0), 50.0);
+        // 下限夹取：宽 100 × 0.46 = 46 → 夹到 96，min(98) → 96。
+        assert_eq!(v568_glass_dim(100.0, 0.46, 96.0, 360.0), 96.0);
+        // 上限夹取：宽 1200 × 0.46 = 552 → 夹到 360，min(1198) → 360。
+        assert_eq!(v568_glass_dim(1200.0, 0.46, 96.0, 360.0), 360.0);
+        // 极窄容器（边 − 2 压过下限）：宽 50 × 0.46 = 23 → 夹到 96，再 min(48) → 48（调用处 > 4 仍绘制，旧式同）。
+        assert_eq!(v568_glass_dim(50.0, 0.46, 96.0, 360.0), 48.0);
+        // 边 98：98 − 2 = 96 与下限相等 → 96；边 97：45.54 夹到 96 再 min(95) → 95。
+        assert_eq!(v568_glass_dim(98.0, 0.46, 96.0, 360.0), 96.0);
+        assert_eq!(v568_glass_dim(97.0, 0.46, 96.0, 360.0), 95.0);
+        // 极窄边 6：边 − 2 = 4（调用处 4 <= 4 不绘制，旧式同）；边 5 → 3。
+        assert_eq!(v568_glass_dim(6.0, 0.46, 96.0, 360.0), 4.0);
+        assert_eq!(v568_glass_dim(5.0, 0.46, 96.0, 360.0), 3.0);
+        // 边 0 → min(−2) → −2；负边 → 更小负值（逐位同旧式，调用处不绘制）。
+        assert_eq!(v568_glass_dim(0.0, 0.46, 96.0, 360.0), -2.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v568_glass_dim(f32::NAN, 0.46, 96.0, 360.0), 0.0);
+        assert_eq!(v568_glass_dim(400.0, f32::NAN, 96.0, 360.0), 0.0);
+        assert_eq!(v568_glass_dim(f32::INFINITY, 0.46, 96.0, 360.0), 0.0);
+        assert_eq!(v568_glass_dim(400.0, 0.46, f32::NAN, 360.0), 0.0);
+        assert_eq!(v568_glass_dim(400.0, 0.46, 96.0, f32::INFINITY), 0.0);
+        assert_eq!(v568_glass_dim(400.0, 0.46, f32::NEG_INFINITY, 360.0), 0.0);
+        // 下限 > 上限（区间反转）→ 归 0；下限 == 上限 → 取该值再 min(边 − 2)。
+        assert_eq!(v568_glass_dim(400.0, 0.46, 360.0, 96.0), 0.0);
+        assert_eq!(v568_glass_dim(400.0, 0.46, 96.0, 96.0), 96.0);
+        // 积溢出为 +Inf：clamp 到上限 360（有限）；上限本身为 f32::MAX 且积溢出 → clamp 到 MAX 再 min(边 − 2) → 边 − 2。
+        assert_eq!(v568_glass_dim(1.0e38, 1.0e2, 96.0, 360.0), 360.0);
+        assert_eq!(v568_glass_dim(500.0, 1.0e38, 0.0, f32::MAX), 498.0);
+        // 积为 -Inf（负比例）：clamp 到下限 96，min(边 − 2) 取小者（边 400 → 96）。
+        assert_eq!(v568_glass_dim(400.0, -1.0e38, 96.0, 360.0), 96.0);
+
+        // 页码主数字预算：常规胶囊宽 72 → 72 − 19 = 53。
+        assert_eq!(v568_page_fit_bud(72.0), 53.0);
+        // 临界：胶囊宽 20 → 1；19 → 0 托到 1；18.5 → −0.5 托到 1；19.5 → 0.5 托到 1；20.5 → 1.5。
+        assert_eq!(v568_page_fit_bud(20.0), 1.0);
+        assert_eq!(v568_page_fit_bud(19.0), 1.0);
+        assert_eq!(v568_page_fit_bud(18.5), 1.0);
+        assert_eq!(v568_page_fit_bud(19.5), 1.0);
+        assert_eq!(v568_page_fit_bud(20.5), 1.5);
+        // 极窄 / 零 / 负胶囊宽 → 最小 1。
+        assert_eq!(v568_page_fit_bud(5.0), 1.0);
+        assert_eq!(v568_page_fit_bud(0.0), 1.0);
+        assert_eq!(v568_page_fit_bud(-40.0), 1.0);
+        // 大宽有限：2000 → 1981。
+        assert_eq!(v568_page_fit_bud(2000.0), 1981.0);
+        // 非有限胶囊宽归最小 1。
+        assert_eq!(v568_page_fit_bud(f32::NAN), 1.0);
+        assert_eq!(v568_page_fit_bud(f32::INFINITY), 1.0);
+        assert_eq!(v568_page_fit_bud(f32::NEG_INFINITY), 1.0);
+        // 宽 25.3 → 6.3（f32 精度比较）。
+        assert!((v568_page_fit_bud(25.3) - 6.3).abs() < 1e-5);
     }
 }

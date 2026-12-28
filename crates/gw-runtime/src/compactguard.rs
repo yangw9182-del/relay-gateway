@@ -66,6 +66,13 @@ fn go_dur(secs: u64) -> String {
     }
 }
 
+/// v0.2.568：毫秒四舍五入到整秒，等价于 `(ms + 500) / 1000`（Go `Duration.Round(time.Second)`
+/// 的半入口径）。`ms.saturating_add(500)` 在 `ms > u64::MAX - 500` 时饱和到 `u64::MAX`，
+/// 不再发生加法溢出；所有 `ms <= u64::MAX - 500` 的输入与原式逐位一致。
+fn round_ms_to_secs(ms: u64) -> u64 {
+    ms.saturating_add(500) / 1000
+}
+
 #[derive(Clone, Debug, Default)]
 struct Fail {
     /// 连续失败次数。
@@ -107,7 +114,8 @@ impl CompactGuard {
         }
         let left_ms = COMPACT_HELD_FOR_MS - since;
         // 四舍五入到秒，与 Go 的 `Duration.Round(time.Second)` 一致。
-        let left_secs = (left_ms + 500) / 1000;
+        // v0.2.568：改走 `round_ms_to_secs`（饱和加，防 `ms + 500` 溢出）。
+        let left_secs = round_ms_to_secs(left_ms);
         Some(format!(
             "Couldn't compact the conversation: {model} failed {n} times in a row (last: {why}). \
              magpie waits {left} before asking it again. To compact now, switch this conversation \
@@ -534,5 +542,34 @@ mod tests {
         g.failed(&oldest, 500, "again", later + 1);
         assert!(g.held(&oldest, "m", later + 1).is_none());
         assert_eq!(g.tracked(), MAX_TRACKED);
+    }
+
+    // ---- v0.2.568：round_ms_to_secs 饱和加防溢出，常规毫秒值与 (ms + 500) / 1000 逐位一致 ----
+    #[test]
+    fn v568_round_ms_to_secs_saturates_and_matches_half_up() {
+        // 手算：ms + 500 < 1000 → 0 秒。
+        assert_eq!(round_ms_to_secs(0), 0);
+        assert_eq!(round_ms_to_secs(499), 0);
+        // 边界：499 + 500 = 999 → 0；500 + 500 = 1000 → 1（半入）。
+        assert_eq!(round_ms_to_secs(500), 1);
+        assert_eq!(round_ms_to_secs(1499), 1); // 1999 / 1000 = 1
+        assert_eq!(round_ms_to_secs(1500), 2); // 2000 / 1000 = 2
+        // 熔断窗口内取值：left_ms 最大 300000 → 300500 / 1000 = 300 秒。
+        assert_eq!(round_ms_to_secs(1), 0); // 501 / 1000 = 0
+        assert_eq!(round_ms_to_secs(299_500), 300); // 300000 / 1000 = 300
+        assert_eq!(round_ms_to_secs(COMPACT_HELD_FOR_MS), 300);
+
+        // 不溢出的最大值：u64::MAX - 500 加 500 恰为 u64::MAX。
+        // u64::MAX = 18446744073709551615；/1000 = 18446744073709551 余 615。
+        assert_eq!(round_ms_to_secs(u64::MAX - 500), 18_446_744_073_709_551);
+        // 溢出区（旧写法 `ms + 500` 在 debug 下 panic / release 下回绕成 0）：
+        // 饱和到 u64::MAX 后再除，仍为 18446744073709551。
+        assert_eq!(round_ms_to_secs(u64::MAX - 499), 18_446_744_073_709_551);
+        assert_eq!(round_ms_to_secs(u64::MAX), 18_446_744_073_709_551);
+
+        // 熔断文案路径不受影响：held 在窗口内剩余 4m58s 仍与原实现一致。
+        let (g, key) = guard_with_failures(3, "boom");
+        let msg = g.held(&key, "gpt-5-codex", T0 + 4000).expect("held");
+        assert!(msg.contains("magpie waits 4m58s"), "{msg}");
     }
 }

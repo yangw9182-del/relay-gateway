@@ -37,6 +37,13 @@
 //!   health_row_kbud(left_x, right_x, vw)（max(right_x − 6 − vw − (left_x + 15), 12)）；任一输入非有限回落 16px / 12px，
 //!   旧式 NaN 宽会经 max/min 透传 NaN 进 fit_text；health 明细行改走两函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v567_mode_tab_and_kpi_budgets_bounds / v567_health_row_budgets_bounds，不引入 egui 运行期依赖。
+//! v0.2.568：图表第七十二轮低风险打磨（复核 v0.2.567 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.567 未回退：mode_tab_budget（约 L1572）、kpi_val_budget（约 L1552）、kpi_tot_budget（约 L1561）、health_row_vmax（约 L1582）、health_row_kbud（约 L1592）均在原位、行为不变；
+//! - hero 右侧动作面板宽抽成纯函数 hero_panel_w（(w × 0.38).clamp(220, 430) 再与 max(w − 120, 200) 取小；w 非有限回落 200px，旧式 NaN 经 clamp 透传 NaN 面板宽；常规有限宽逐位不变）；
+//! - traffic / health 模式轨缓存滑块夹紧抽成纯函数 mode_slider_clamp（返回 (滑块左缘, 滑块宽)：左缘夹在 [track_min_x + inset, max(track_max_x − inset − cur_w, 轨道左界)]，宽夹在 [0, max(track_w − inset×2, 0)]；
+//!   任一输入非有限回落 (track_min_x + inset 非有限则 0, 0)，旧式 NaN 经 clamp 透传；两处内联 clamp 改走该函数，常规有限输入逐位不变；
+//! - ops 瓦片标签预算抽成纯函数 ops_tile_label_budget（(w − 26 − 8).clamp(12, 400)；w 非有限回落 12px，旧式 +Inf 得 400、NaN 透传 NaN 进 fit_text）；ops 改走该函数，常规有限宽逐位不变；
+//! - 新增纯逻辑单测 2 项 v568_hero_panel_w_and_ops_tile_label_budget_bounds / v568_mode_slider_clamp_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -623,7 +630,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let ct = r.min.y + 24.0; // 顶部控件条之下
     let bot = r.max.y - 10.0;
     // 右侧动作面板：宽 clamp(220, 38cqi, 430)，两行按钮
-    let panel_w = ((w * 0.38).clamp(220.0, 430.0)).min((w - 120.0).max(200.0));
+    let panel_w = hero_panel_w(w);
     let gap = 8.0;
     let btn_h = 36.0f32;
     let panel_h = btn_h * 2.0 + gap;
@@ -1597,6 +1604,42 @@ fn health_row_kbud(left_x: f32, right_x: f32, vw: f32) -> f32 {
     if b.is_finite() { b } else { 12.0 }
 }
 
+/// v0.2.568：hero 右侧动作面板宽（纯逻辑，便于极窄卡回归）—— (w × 0.38).clamp(220, 430) 再与 max(w − 120, 200) 取小；
+/// w 非有限时回落 200px（旧式 NaN 经 clamp 透传 NaN 面板宽，+Inf 得 430 后与 +Inf 取小仍为 430）；
+/// 常规有限宽与 hero 旧内联表达式逐位一致。
+fn hero_panel_w(w: f32) -> f32 {
+    if !w.is_finite() {
+        return 200.0;
+    }
+    ((w * 0.38).clamp(220.0, 430.0)).min((w - 120.0).max(200.0))
+}
+
+/// v0.2.568：traffic / health 视图模式轨缓存滑块夹回（纯逻辑，便于极窄轨道回归）—— 返回 (左缘, 宽)：
+/// 左缘夹在 [track_min_x + inset, max(track_max_x − inset − cur_w, 轨道左界)]，宽夹在 [0, max(track_w − inset × 2, 0)]；
+/// 轨道左 / 右界、轨道宽或 inset 任一非有限时回落 (轨道左界非有限则 0, 0)，旧式 NaN 经 clamp 透传 NaN 滑块矩形；
+/// 常规有限输入与 traffic / health 两处旧内联 clamp 逐位一致。
+fn mode_slider_clamp(track_min_x: f32, track_max_x: f32, track_w: f32, inset: f32, cur_x: f32, cur_w: f32) -> (f32, f32) {
+    let lo = track_min_x + inset;
+    if !track_min_x.is_finite() || !track_max_x.is_finite() || !track_w.is_finite() || !inset.is_finite() || !cur_x.is_finite() || !cur_w.is_finite() || !lo.is_finite() {
+        return (if lo.is_finite() { lo } else { 0.0 }, 0.0);
+    }
+    let hi = (track_max_x - inset - cur_w).max(lo);
+    let w_hi = (track_w - inset * 2.0).max(0.0);
+    if !hi.is_finite() || !w_hi.is_finite() {
+        return (lo, 0.0);
+    }
+    (cur_x.clamp(lo, hi), cur_w.clamp(0.0, w_hi))
+}
+
+/// v0.2.568：ops 瓦片标签截断预算（纯逻辑，便于极窄瓦片回归）—— (w − 26 − 8).clamp(12, 400)（图标 / 徽章 26 + 两侧气口 8）；
+/// w 非有限时回落 12px（旧式 +Inf 得 400px、NaN 透传 NaN 进 fit_text）；常规有限宽与 ops 旧内联表达式逐位一致。
+fn ops_tile_label_budget(w: f32) -> f32 {
+    if !w.is_finite() {
+        return 12.0;
+    }
+    (w - 26.0 - 8.0).clamp(12.0, 400.0)
+}
+
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
 fn ops_grid_cols(avail_w: f32) -> usize {
     if avail_w >= 880.0 {
@@ -1758,10 +1801,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     }
     // v0.2.533：与 v0.2.531 seg 滑块同口径 —— 模式轨被极窄内容区贴左缘排布（mtrack 起点被 r.min.x + 2 夹窄）或窗口变窄时，
     // 缓存滑块位置 / 宽度按当前轨道夹回轨道内（常规宽度下 m_tx 恒在轨道内，不触发）。
-    let mx_lo: f32 = mtrack.min.x + m_inset;
-    let mx_hi: f32 = (mtrack.max.x - m_inset - cur_mw).max(mx_lo);
-    cur_mx = cur_mx.clamp(mx_lo, mx_hi);
-    cur_mw = cur_mw.clamp(0.0f32, (mtrack.width() - m_inset * 2.0).max(0.0));
+    // v0.2.568：缓存滑块夹回走纯逻辑 mode_slider_clamp（常规有限输入逐位不变）。
+    let (cur_mx, cur_mw) = mode_slider_clamp(mtrack.min.x, mtrack.max.x, mtrack.width(), m_inset, cur_mx, cur_mw);
     let mthumb_r = Rect::from_min_size(Pos2::new(cur_mx, mtrack.min.y + m_inset), Vec2::new(cur_mw, mtrack.height() - m_inset * 2.0));
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
     pt::glow(ui.painter(), mthumb_r, 6, col.accent, if dark { 0.26 } else { 0.16 }, 8);
@@ -2730,10 +2771,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     }
     // v0.2.533：与 traffic 模式轨同口径 —— 极窄卡下 mtrack 左端被 r.min.x + 2 夹窄 / 切到别的模式时，缓存滑块按当前轨道夹回轨道内
     // （常规宽度下 m_tx 恒在轨道内，不触发）。
-    let mx_lo: f32 = mtrack.min.x + m_inset;
-    let mx_hi: f32 = (mtrack.max.x - m_inset - cur_mw).max(mx_lo);
-    cur_mx = cur_mx.clamp(mx_lo, mx_hi);
-    cur_mw = cur_mw.clamp(0.0f32, (mtrack.width() - m_inset * 2.0).max(0.0));
+    // v0.2.568：缓存滑块夹回走纯逻辑 mode_slider_clamp（常规有限输入逐位不变）。
+    let (cur_mx, cur_mw) = mode_slider_clamp(mtrack.min.x, mtrack.max.x, mtrack.width(), m_inset, cur_mx, cur_mw);
     let mthumb_r = Rect::from_min_size(Pos2::new(cur_mx, mtrack.min.y + m_inset), Vec2::new(cur_mw, mtrack.height() - m_inset * 2.0));
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.15) } else { col.surface };
     pt::glow(ui.painter(), mthumb_r, 8, col.accent, if dark { 0.26 } else { 0.16 }, 8);
@@ -3469,7 +3508,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         // v0.2.525：运维瓦片标签按瓦片宽 fit_text 截断 —— 确认态「再次点击确认换绑」8 字（约 92px）在 200px 级窄栏
         // 两列瓦片（瓦片宽约 96–110px）会越出瓦片左右缘；徽章模式预算 = br.width − 26(徽章) − 7(气口) − 10(两侧气口)，
         // 紧凑模式预算 = br.width − 26(图标+两气口) − 8。常规宽度（瓦片 ≥ ~150px）文案完整，与旧版一致。
-        let label_budget = (br.width() - 26.0 - 8.0).clamp(12.0, 400.0);
+        let label_budget = ops_tile_label_budget(br.width());
         let label_fit = fit_text(p, label_raw, label_budget, &lf);
         let lw_fit = pt::tw(p, &label_fit, &lf);
         // v0.2.533：极窄瓦片（宽 < 54px）下 fit_text 保底输出「单字 + …」约 21px 仍会让「图标 + 标签」越出瓦片右缘；
@@ -4302,5 +4341,74 @@ mod tests {
             assert_eq!(health_row_kbud(v, v, v), 12.0);
         }
         assert_eq!(health_row_kbud(-f32::MAX, f32::MAX, 80.0), 12.0);
+    }
+
+    #[test]
+    fn v568_hero_panel_w_and_ops_tile_label_budget_bounds() {
+        // hero_panel_w：常规有限宽逐位不变 —— w 360 → 136.8 夹到 220；min(max(240,200)=240) → 220。
+        assert_eq!(hero_panel_w(360.0), 220.0);
+        assert_eq!(hero_panel_w(400.0), 220.0);
+        // w 600 → 228；w 800 → 304；w 1000 → 380。
+        assert_eq!(hero_panel_w(600.0), 228.0);
+        assert_eq!(hero_panel_w(800.0), 304.0);
+        assert_eq!(hero_panel_w(1000.0), 380.0);
+        // w 1200 → 456 夹到 430；w 1300 → 494 夹到 430。
+        assert_eq!(hero_panel_w(1200.0), 430.0);
+        assert_eq!(hero_panel_w(1300.0), 430.0);
+        // 极窄卡：w 300 → min(220, max(180,200)=200) = 200；w 200 → min(220, 200) = 200；w 100 → min(220, 200) = 200。
+        assert_eq!(hero_panel_w(300.0), 200.0);
+        assert_eq!(hero_panel_w(200.0), 200.0);
+        assert_eq!(hero_panel_w(100.0), 200.0);
+        // 非有限 w：回落 200px（旧式 NaN 经 clamp 透传 NaN，+Inf 得 430）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hero_panel_w(v), 200.0);
+        }
+
+        // ops_tile_label_budget：常规有限宽逐位不变 —— w 100 → 100 − 26 − 8 = 66；w 200 → 166。
+        assert_eq!(ops_tile_label_budget(100.0), 66.0);
+        assert_eq!(ops_tile_label_budget(200.0), 166.0);
+        // w 60 → 26；w 45 → 11 夹到 12（下限）；w 34 → 0 夹到 12。
+        assert_eq!(ops_tile_label_budget(60.0), 26.0);
+        assert_eq!(ops_tile_label_budget(45.0), 12.0);
+        assert_eq!(ops_tile_label_budget(34.0), 12.0);
+        // 恰为下限 12：w 46 → 46 − 34 = 12；恰为上限 400：w 434 → 434 − 34 = 400；w 500 → 466 夹到 400。
+        assert_eq!(ops_tile_label_budget(46.0), 12.0);
+        assert_eq!(ops_tile_label_budget(434.0), 400.0);
+        assert_eq!(ops_tile_label_budget(500.0), 400.0);
+        // 非有限 w：回落 12px（旧式 +Inf 得 400px、NaN 透传 NaN）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(ops_tile_label_budget(v), 12.0);
+        }
+    }
+
+    #[test]
+    fn v568_mode_slider_clamp_bounds() {
+        // mode_slider_clamp：轨道 [50, 350] 宽 300、inset 3、滑块 x 120 / 宽 60：
+        // lo = 53，hi = max(350 − 3 − 60 = 287, 53) = 287，宽上限 = max(300 − 6 = 294, 0) = 294 → (120, 60)。
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 120.0, 60.0), (120.0, 60.0));
+        // 越左 / 越右：x 10 → 53；x 320 → 287。恰在界内：x 53 → 53；x 287 → 287。
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 10.0, 60.0), (53.0, 60.0));
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 320.0, 60.0), (287.0, 60.0));
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 53.0, 60.0), (53.0, 60.0));
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 287.0, 60.0), (287.0, 60.0));
+        // 缓存宽大于轨道内宽（cur_w 400）：右夹点 350 − 3 − 400 = −53 → max(−53, 53) = 53；x 夹到 53；宽夹到 294 → (53, 294)。
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 120.0, 400.0), (53.0, 294.0));
+        // 负缓存宽：宽夹到 0；右夹点 350 − 3 − 0 = 347；x 120 在 [53, 347] → (120, 0)。
+        assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 120.0, -20.0), (120.0, 0.0));
+        // 极窄轨道 [10, 20] 宽 10、inset 3、滑块 x 15 / 宽 4：lo 13，hi = max(20 − 3 − 4 = 13, 13) = 13，宽上限 4 → (13, 4)。
+        assert_eq!(mode_slider_clamp(10.0, 20.0, 10.0, 3.0, 15.0, 4.0), (13.0, 4.0));
+        // 宽度比内宽还窄（轨道宽 4 < inset × 2 = 6）：宽上限 0；lo = 13，hi = max(20 − 3 − 4 = 13, 13) = 13 → (13, 0)。
+        assert_eq!(mode_slider_clamp(10.0, 20.0, 4.0, 3.0, 15.0, 4.0), (13.0, 0.0));
+        // 非有限输入：lo 非有限回落 (0, 0)；其余返回 (lo, 0)。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(mode_slider_clamp(v, 350.0, 300.0, 3.0, 120.0, 60.0), (0.0, 0.0));
+            assert_eq!(mode_slider_clamp(50.0, v, 300.0, 3.0, 120.0, 60.0), (53.0, 0.0));
+            assert_eq!(mode_slider_clamp(50.0, 350.0, v, 3.0, 120.0, 60.0), (53.0, 0.0));
+            assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, v, 120.0, 60.0), (0.0, 0.0));
+            assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, v, 60.0), (53.0, 0.0));
+            assert_eq!(mode_slider_clamp(50.0, 350.0, 300.0, 3.0, 120.0, v), (53.0, 0.0));
+        }
+        // 溢出：track_min_x = f32::MAX、inset = f32::MAX → lo = +Inf 非有限 → (0, 0)。
+        assert_eq!(mode_slider_clamp(f32::MAX, 350.0, 300.0, f32::MAX, 120.0, 60.0), (0.0, 0.0));
     }
 }

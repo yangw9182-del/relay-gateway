@@ -36,6 +36,7 @@
 
 //! - v0.2.566：边界缺陷修补（2 处）—— ① 浮层卡片头（`ovmods::extra::head`）副标题预算与引导线长抽为纯函数 `v566_ov_head_sub_max` / `v566_ov_head_lead_w`：常规宽度沿用 `sub_max = mx − (r.min.x + 2) − 10`（`sub_max > 40` 才绘制）与 `((lead_x1 − lead_x0).min(96)).max(16)`（`lead_x1 − lead_x0 > 22` 才绘制）逐像素不变；当 `r.min.x + 2` 与 `mx` 极大（如坐标漂移致 `mx − r.min.x` 溢出为 ±∞）时旧版 `sub_max > 40` 比较对 NaN / ±∞ 判定不稳并会把 NaN / 溢出预算传入 `fit_text` / 渐变矩形，现非有限输入归 0（`sub_max ≤ 40` 直接跳过副标题、引导线不绘制）；② 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（成功率 ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、轨道宽仍 32），非有限 h（NaN / ±∞）归 0 不再把 NaN 宽传入填充矩形与光点；轨道宽 ≤ 0 归 0，轨道宽 < 3 夹到轨道宽，不再以最小 3px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 明细视图（`mode_chart` detail 分支）行内迷你占比条宽抽为纯函数 `v567_detail_bar_w`：常规宽度沿用 `body_w − 84 − label_w − val_w`（即旧式 `(body.max.x − 14 − vw − 10) − (body.min.x + 50 + label_w + 10)`，`bw > 24` 门槛仍由调用处判定）逐像素不变；任一输入非有限或差非有限时归 0（不再把 NaN 宽 / 坐标传入轨道与渐变填充），负值夹到 0。② 最近调用（calls）表头三列避让判定抽为纯函数 `v567_calls_head_cols`：返回 (是否绘制「模型」, 是否绘制完整右列「耗时 / 状态」, 是否绘制短标签「耗时」)，常规宽卡沿用旧版 `rcol_x < model_x + model_w + 12` 比较与 `body.width() >= 150` 降级口径逐像素不变；任一坐标 / 文字宽非有限时归 (false, false, false)（不再让 NaN 比较不稳而画出越界列）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.568：边界缺陷修补（2 处）—— ① 环形图半径抽为纯函数 `v568_donut_rad`：常规沿用 `(min(内容宽, 内容高) × 0.34).clamp(20, 56)` 逐像素不变，任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）；② 条形图图例右侧读数可用宽抽为纯函数 `v568_val_room`：常规沿用 `(图例条宽 − 30 − 首标签实测宽 − 中段间隙).max(0)` 逐像素不变（调用处 `val_room > 12` 门槛 / 截断逻辑不变），任一输入非有限或差非有限（极大坐标相减溢出 ±∞）时归 0（整段隐藏，不再把 NaN / ±∞ 预算传入 `fit_text` 与 `tw` 复检）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -261,7 +262,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
         "donut" => {
             let segs: Vec<(f64, Color32)> = rows.iter().map(|r| (r.value, r.color)).collect();
             let c = Pos2::new(body.center().x, body.center().y);
-            let rad = (body.width().min(body.height()) * 0.34).clamp(20.0, 56.0);
+            // v0.2.568：环形半径改走纯函数 v568_donut_rad（有限输入逐像素一致，非有限输入归下限 20）。
+            let rad = v568_donut_rad(body.width(), body.height());
             ch::donut(p, c, rad, 7.0, &segs, center_main, center_sub, col);
             // v0.2.499：图例重做 —— 左侧玻璃图例卡（渐变底带 + 描边 + 顶高光）+ 三层发光信标 + 右对齐数值。
             let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
@@ -487,7 +489,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let mid_left_res = lr.min.x + 20.0 + first_w + 10.0;
                 let mid_hide = !mid_txt.is_empty() && lr.max.x - 10.0 - mid_left_res < mid_w_res;
                 let gap_res = if mid_hide { 0.0 } else if mid_txt.is_empty() { 0.0 } else { 10.0 };
-                let val_room: f32 = (lr.width() - 30.0 - first_w - gap_res).max(0.0);
+                // v0.2.568：右侧读数预算改走纯函数 v568_val_room（有限输入逐像素一致，非有限输入归 0 隐藏读数）。
+                let val_room: f32 = v568_val_room(lr.width(), first_w, gap_res);
                 let (val_txt, vw) = if val_txt.is_empty() || vw <= val_room {
                     (val_txt, vw)
                 } else if val_room > 12.0 {
@@ -2120,6 +2123,29 @@ fn v567_calls_head_cols(body_min_x: f32, body_max_x: f32, model_w: f32, full_w: 
     }
 }
 
+/// v0.2.568：环形图半径 —— `(min(内容宽, 内容高) × 0.34).clamp(20, 56)`，常规有限输入（如 240×180 → 61.2 → 夹到 56；
+/// 100×100 → 34）与原内联式逐像素一致；任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）。
+fn v568_donut_rad(body_w: f32, body_h: f32) -> f32 {
+    if !body_w.is_finite() || !body_h.is_finite() {
+        return 20.0;
+    }
+    let v = (body_w.min(body_h) * 0.34).clamp(20.0, 56.0);
+    if v.is_finite() { v } else { 20.0 }
+}
+
+/// v0.2.568：条形图图例右侧读数可用宽 —— `(图例条宽 − 30（右内缩 10 + 首标签后 20）− 首标签实测宽 − 中段间隙).max(0)`，
+/// 常规有限输入与原内联式逐像素一致；任一输入非有限或差非有限时归 0（调用处 `val_room > 12` 不成立，整段隐藏）。
+fn v568_val_room(lr_w: f32, first_w: f32, gap_res: f32) -> f32 {
+    if !lr_w.is_finite() || !first_w.is_finite() || !gap_res.is_finite() {
+        return 0.0;
+    }
+    let v = lr_w - 30.0 - first_w - gap_res;
+    if !v.is_finite() {
+        return 0.0;
+    }
+    v.max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2472,5 +2498,55 @@ mod tests {
         assert_eq!(v567_calls_head_cols(100.0, 560.0, f32::NAN, 70.0, 20.0), (false, false, false));
         assert_eq!(v567_calls_head_cols(100.0, 560.0, 20.0, f32::INFINITY, 20.0), (false, false, false));
         assert_eq!(v567_calls_head_cols(100.0, 560.0, 20.0, 70.0, f32::NEG_INFINITY), (false, false, false));
+    }
+
+    #[test]
+    fn v568_donut_rad_and_val_room_branches() {
+        // 环形半径：240×180 → min 180 × 0.34 = 61.2 → 夹到上限 56。
+        assert_eq!(v568_donut_rad(240.0, 180.0), 56.0);
+        // 常规：100×100 → 34（区间内原值）；200×120 → min 120 × 0.34 = 40.8。
+        assert_eq!(v568_donut_rad(100.0, 100.0), 34.0);
+        assert!((v568_donut_rad(200.0, 120.0) - 40.8).abs() < 1e-5);
+        // 下限夹取：40×40 → 13.6 夹到 20；上限临界：56 / 0.34 ≈ 164.706，164 → 55.76，165 → 56.1 夹到 56。
+        assert_eq!(v568_donut_rad(40.0, 40.0), 20.0);
+        assert!((v568_donut_rad(164.0, 164.0) - 55.76).abs() < 1e-4);
+        assert_eq!(v568_donut_rad(165.0, 165.0), 56.0);
+        // 仅高受限：宽 300 高 80 → min 80 × 0.34 = 27.2；宽 80 高 300 → 27.2。
+        assert!((v568_donut_rad(300.0, 80.0) - 27.2).abs() < 1e-5);
+        assert!((v568_donut_rad(80.0, 300.0) - 27.2).abs() < 1e-5);
+        // 负 / 零尺寸 → 负积夹到下限 20（旧式 clamp 同结果，有限输入逐位一致）。
+        assert_eq!(v568_donut_rad(0.0, 0.0), 20.0);
+        assert_eq!(v568_donut_rad(-50.0, -50.0), 20.0);
+        // 非有限输入一律归下限 20。
+        assert_eq!(v568_donut_rad(f32::NAN, 100.0), 20.0);
+        assert_eq!(v568_donut_rad(100.0, f32::NAN), 20.0);
+        assert_eq!(v568_donut_rad(f32::INFINITY, 100.0), 20.0);
+        assert_eq!(v568_donut_rad(100.0, f32::NEG_INFINITY), 20.0);
+        // 极小有限值（1e-30）→ 积下溢 0 → 夹到 20。
+        assert_eq!(v568_donut_rad(1.0e-30, 1.0e-30), 20.0);
+
+        // 读数可用宽：图例条宽 300、首标签宽 40、中段间隙 0 → 300 − 30 − 40 = 230。
+        assert_eq!(v568_val_room(300.0, 40.0, 0.0), 230.0);
+        // 中段存在（间隙 10）：300 − 30 − 40 − 10 = 220；中段隐藏（间隙 0）→ 230。
+        assert_eq!(v568_val_room(300.0, 40.0, 10.0), 220.0);
+        // 门槛临界 12：宽 82、首标签 40、间隙 0 → 82 − 30 − 40 = 12（调用处 12 > 12 不成立，整段隐藏）；
+        // 宽 82.5 → 12.5（进入截断分支并实测复检）。
+        assert_eq!(v568_val_room(82.0, 40.0, 0.0), 12.0);
+        assert!((v568_val_room(82.5, 40.0, 0.0) - 12.5).abs() < 1e-5);
+        // 零 / 负余量夹到 0：宽 60、首标签 40 → −10 → 0；宽 0 → −70 → 0。
+        assert_eq!(v568_val_room(60.0, 40.0, 0.0), 0.0);
+        assert_eq!(v568_val_room(0.0, 40.0, 0.0), 0.0);
+        // 首标签本身为 0（空标签）→ 300 − 30 = 270。
+        assert_eq!(v568_val_room(300.0, 0.0, 0.0), 270.0);
+        // 非有限输入归 0。
+        assert_eq!(v568_val_room(f32::NAN, 40.0, 0.0), 0.0);
+        assert_eq!(v568_val_room(300.0, f32::NAN, 0.0), 0.0);
+        assert_eq!(v568_val_room(300.0, 40.0, f32::NAN), 0.0);
+        assert_eq!(v568_val_room(f32::INFINITY, 40.0, 0.0), 0.0);
+        assert_eq!(v568_val_room(300.0, f32::INFINITY, 0.0), 0.0);
+        assert_eq!(v568_val_room(300.0, 40.0, f32::NEG_INFINITY), 0.0);
+        // 差溢出为 +Inf（3e38 − 30 − (−3e38) − 0 = +Inf）→ 归 0；差溢出为 -Inf（−3e38 − 30 − 3e38）→ 夹到 0。
+        assert_eq!(v568_val_room(3.0e38, -3.0e38, 0.0), 0.0);
+        assert_eq!(v568_val_room(-3.0e38, 3.0e38, 0.0), 0.0);
     }
 }

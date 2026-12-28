@@ -126,6 +126,14 @@ mod dpapi {
 /// 机密条目：名字 → 值。只在内存里以 `HashMap` 形式短时存在。
 pub type Secrets = std::collections::BTreeMap<String, String>;
 
+/// v0.2.568：条目名归一 —— 去掉首尾空白，再去掉首尾可能被编辑器/配置带入的 UTF-8 BOM
+/// （`\u{feff}`），之后再次 trim。无空白无 BOM 的常规输入逐字节原样返回。
+fn trim_entry_name(name: &str) -> &str {
+    name.trim()
+        .trim_matches('\u{feff}')
+        .trim()
+}
+
 pub struct VaultStore {
     path: PathBuf,
     /// 是否存在 `vault.bin`（存在才允许读写，关闭时零开销）
@@ -230,8 +238,9 @@ impl VaultStore {
     }
 
     /// 取单条（不存在或未启用返回 None）。条目名与 `set` 同口径 trim，避免 `" token "` 取不到刚写入的 `"token"`。
+    /// v0.2.568：改名走 `trim_entry_name`（首尾空白 + BOM 归一）。
     pub fn get(&self, name: &str) -> Option<String> {
-        self.load()?.get(name.trim()).cloned()
+        self.load()?.get(trim_entry_name(name)).cloned()
     }
 
     /// 写入/覆盖一条。返回是否成功。
@@ -239,7 +248,8 @@ impl VaultStore {
     /// 走 `load_checked`：**读不出旧内容就拒绝写入**，绝不拿空表把用户密钥
     /// 整表覆盖（详见 `load_checked` 的注释）。
     pub fn set(&self, name: &str, value: &str) -> Result<(), String> {
-        let name = name.trim();
+        // v0.2.568：条目名走 `trim_entry_name`（首尾空白 + BOM 归一）。
+        let name = trim_entry_name(name);
         if name.is_empty() {
             return Err("条目名不能为空".into());
         }
@@ -253,7 +263,8 @@ impl VaultStore {
     pub fn delete(&self, name: &str) -> Result<(), String> {
         let mut secrets = self.load_checked()?;
         // 与 `set`一致先 trim：旧写法 `set(" token ", v)` 存成 `token`，再 `delete(" token ")` 静默删不掉。
-        secrets.remove(name.trim());
+        // v0.2.568：条目名走 `trim_entry_name`（首尾空白 + BOM 归一）。
+        secrets.remove(trim_entry_name(name));
         if secrets.is_empty() {
             if self.path.exists() {
                 std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
@@ -584,6 +595,43 @@ mod tests {
         // 长度不足 nonce + tag 的 AES 负载直接拒绝。
         assert!(aes_unseal(&sealed[5..17]).is_none());
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- v0.2.568：条目名 BOM/空白归一（trim_entry_name），无 BOM 常规输入逐位不变 ----
+    #[test]
+    fn v568_trim_entry_name_strips_whitespace_and_bom() {
+        // 手算：常规名无首尾空白/无 BOM → 原样返回。
+        assert_eq!(trim_entry_name("token"), "token");
+        assert_eq!(trim_entry_name("entry_key"), "entry_key");
+        // 仅首尾空白：与旧 trim 完全一致。
+        assert_eq!(trim_entry_name(" token "), "token");
+        assert_eq!(trim_entry_name("\t\r\nkey\n"), "key");
+        // 纯空白仍是空串（set 会以「条目名不能为空」拒绝）。
+        assert_eq!(trim_entry_name("   "), "");
+        assert_eq!(trim_entry_name(""), "");
+        // 首部 BOM：剥掉后得到常规名。
+        assert_eq!(trim_entry_name("\u{feff}token"), "token");
+        // 尾部 BOM：旧 trim 不剥 BOM，新函数剥掉；内部 BOM 原样保留。
+        assert_eq!(trim_entry_name("token\u{feff}"), "token");
+        assert_eq!(trim_entry_name(" a\u{feff}b "), "a\u{feff}b");
+        // BOM 与空白混合在首尾（先 trim 空白 → 去 BOM → 再 trim 空白）。
+        assert_eq!(trim_entry_name(" \u{feff} token \u{feff} "), "token");
+        // 单独一个 BOM 归一后为空串。
+        assert_eq!(trim_entry_name("\u{feff}"), "");
+        assert_eq!(trim_entry_name(" \u{feff} "), "");
+
+        // 入库路径同口径：带 BOM/空白的名字写入后可用纯名读取、删除。
+        let d = tmp_dir("v568_bom");
+        let v = VaultStore::open_lazy(&d);
+        assert_eq!(v.set("\u{feff}", "x"), Err("条目名不能为空".to_string()));
+        assert_eq!(v.set("   ", "x"), Err("条目名不能为空".to_string()));
+        v.set(" \u{feff}token\u{feff} ", "v-bom").unwrap();
+        assert_eq!(v.get("token").as_deref(), Some("v-bom"));
+        assert_eq!(v.get("\u{feff}token ").as_deref(), Some("v-bom"));
+        v.delete("\u{feff} token ").unwrap();
+        assert!(v.get("token").is_none());
+        assert!(!v.enabled());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

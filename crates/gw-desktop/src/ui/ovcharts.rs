@@ -31,6 +31,15 @@
 //! - 柱状图 / 折线图 Y 轴刻度文本预算抽成纯函数 ytick_lab_budget（max(plot_min_x − pad − rect_min_x, 8)，pad 为 6 / 8；
 //!   任一输入非有限或结果非有限回落 8px，旧式 +Inf 会把无限预算带进 fit_text）；vbar / line_frame 两处改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v567_tip_center_x_bounds / v567_hbar_and_ytick_lab_budget_bounds，不引入 egui 运行期依赖。
+//! v0.2.568：图表第七十二轮低风险打磨（复核 v0.2.567 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.567 未回退：tip_center_x（约 L2750）、hbar_lab_budget（约 L1120）、ytick_lab_budget（约 L2760）均在原位、行为不变；
+//! - 柱状图（vbar）普通柱顶读数 / 悬停读数气泡横向居中落位抽成纯函数 chart_edge_x（cx 按半宽 edge_pad 夹在 [rect.min.x + edge_pad, max(rect.max.x − edge_pad, rect.min.x + edge_pad)]；
+//!   cx / edge_pad 或 rect 左右界非有限时回落左界（非有限则 0），旧式 NaN 经 clamp 透传 NaN 坐标）；两处内联 clamp 改走该函数，常规有限输入逐位不变；
+//! - 柱状图（vbar）悬停浮层标签预截断预算抽成纯函数 vbar_tip_label_bud（w_cap ≥ 68 时 (w_cap − 19).clamp(12, 130)，否则 (w_cap − 10).clamp(8, 130)；
+//!   w_cap 非有限时回落 8px，旧式 +Inf 得 130、NaN 透传 NaN 进 fit_text）；vbar 改走该函数，常规有限输入逐位不变；
+//! - 折线图（单线 / 双线）峰值标签横向落位抽成纯函数 clamp_x_pad（x 夹在 [min_x + pad, max(max_x − w − pad, min_x + pad)]；任一端非有限回落 min_x，非有限则 0）；
+//!   line_chart_impl / line_chart2_impl 两处内联 clamp 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v568_chart_edge_x_and_clamp_x_pad_bounds / v568_vbar_tip_label_bud_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1127,6 +1136,45 @@ fn hbar_lab_budget(track_x0: f32, rect_min_x: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.568：柱状图读数 / 气泡横向居中落位（纯逻辑，便于极窄卡回归）——
+/// cx 按半宽 half + 气口 pad 夹在 [rect_min_x + half + pad, max(rect_max_x − half − pad, 左界)]（加乘次序与原内联一致）；
+/// cx / half / pad 或 rect 左右界任一非有限时回落左界（非有限则 0），旧式 NaN 经 clamp 直接透传 NaN 坐标。
+/// 常规有限输入与 vbar 两处旧内联 clamp 逐位一致。
+fn chart_edge_x(cx: f32, half: f32, pad: f32, rect_min_x: f32, rect_max_x: f32) -> f32 {
+    let lo = rect_min_x + half + pad;
+    let hi = (rect_max_x - half - pad).max(lo);
+    if !cx.is_finite() || !half.is_finite() || !pad.is_finite() || !rect_min_x.is_finite() || !rect_max_x.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    cx.clamp(lo, hi)
+}
+
+/// v0.2.568：柱状图（vbar）悬停浮层标签预截断预算（纯逻辑，便于极窄卡回归）——
+/// w_cap ≥ 68 时 (w_cap − 19) 夹在 [12, 130]（色点 15 + 右留 4），否则 (w_cap − 10) 夹在 [8, 130]（隐藏色点、右留 4）；
+/// w_cap 非有限时回落 8px（旧式 +Inf 得 130、NaN 把 NaN 预算带进 fit_text）。常规有限宽与 vbar 旧内联表达式逐位一致。
+fn vbar_tip_label_bud(w_cap: f32) -> f32 {
+    if !w_cap.is_finite() {
+        return 8.0;
+    }
+    if w_cap >= 68.0 {
+        (w_cap - 19.0).clamp(12.0, 130.0)
+    } else {
+        (w_cap - 10.0).clamp(8.0, 130.0)
+    }
+}
+
+/// v0.2.568：折线图峰值 / 参考标签横向落位（纯逻辑，便于极窄绘图区回归）——
+/// x 夹在 [min_x + pad, max(max_x − w − pad, min_x + pad)]；任一输入非有限时回落 min_x + pad（非有限则 0）。
+/// 常规有限输入与 line_chart_impl / line_chart2_impl 旧内联 clamp 逐位一致。
+fn clamp_x_pad(x: f32, w: f32, min_x: f32, max_x: f32, pad: f32) -> f32 {
+    let lo = min_x + pad;
+    let hi = (max_x - w - pad).max(lo);
+    if !x.is_finite() || !w.is_finite() || !min_x.is_finite() || !max_x.is_finite() || !pad.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    x.clamp(lo, hi)
+}
+
 /// 横向条形图：标签 | 进度条式轨道 + 渐变条 + 末端光点 | 右对齐数值（宽布局另加占比 % 列）。
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
@@ -1912,7 +1960,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let fit_w = (slot - 2.0).min((rect.width() - 4.0).max(12.0)).max(12.0);
                 let vtxt = if pt::tw(p, &r.text, &f_val) > fit_w { super::ov::fit_text(p, &r.text, fit_w, &f_val) } else { r.text.clone() };
                 let vw = pt::tw(p, &vtxt, &f_val);
-                let lx = cx.clamp(rect.min.x + vw * 0.5 + 1.0, (rect.max.x - vw * 0.5 - 1.0).max(rect.min.x + vw * 0.5 + 1.0));
+                // v0.2.568：横向居中落位走纯逻辑 chart_edge_x（常规有限输入逐位不变）。
+                let lx = chart_edge_x(cx, vw * 0.5, 1.0, rect.min.x, rect.max.x);
                 let ly = (base_y - h - 8.0).max(rect.min.y + 6.0);
                 let r_est = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(vw, 10.0));
                 // v0.2.516：峰值胶囊位于本柱之后绘制时 peak_lab 尚未回填，改用预扫的预期矩形一并参与避让。
@@ -1990,7 +2039,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let w_cap = (rect.width() - 4.0).max(24.0);
         // v0.2.547：预截断预算与下方实际绘制预算同口径 —— 极窄浮层（w_cap < 68px）隐藏色点、标签自 +6 起绘（右留 4px，预算 w_cap − 10），
         // 旧式固定按 w_cap − 19 预截会在 56–67px 的窄浮层上把标签多截 9px；w_cap ≥ 68px（rect ≥ 72px）仍沿用旧式预算，常规宽度像素不变。
-        let l_pre: f32 = if w_cap >= 68.0 { (w_cap - 19.0).clamp(12.0, 130.0) } else { (w_cap - 10.0).clamp(8.0, 130.0) };
+        let l_pre: f32 = vbar_tip_label_bud(w_cap);
         let label = super::ov::fit_text(p, &r.label, l_pre, &pt::ui_font(10.5));
         let val = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         let tf = pt::ui_font(10.5);
@@ -2083,7 +2132,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let bw_txt = pt::tw(p, &btxt, &bf);
             let bubble_w = (bw_txt + 12.0).min((rect.width() - 4.0).max(24.0));
             let bubble_h = 15.0f32;
-            let bub_cx = cx.clamp(rect.min.x + bubble_w * 0.5 + 1.0, (rect.max.x - bubble_w * 0.5 - 1.0).max(rect.min.x + bubble_w * 0.5 + 1.0));
+            // v0.2.568：气泡横向居中落位走纯逻辑 chart_edge_x（常规有限输入逐位不变）。
+            let bub_cx = chart_edge_x(cx, bubble_w * 0.5, 1.0, rect.min.x, rect.max.x);
             let anchor_y = hover_bar_rect.map(|b| b.min.y).unwrap_or(base_y);
             let hh_cur = bubble_h * (0.86 + 0.14 * hw_hi);
             // 默认紧贴柱顶上方（尖角 3px + 间隙 2.5px）
@@ -3091,7 +3141,8 @@ fn line_chart_impl(
                     if plot.width() >= 110.0 && plot.height() >= 46.0 && p_lw <= plot.width() - 4.0 {
                         let lab = p_lab;
                         let lw = p_lw;
-                        let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
+                        // v0.2.568：峰值标签横向落位走纯逻辑 clamp_x_pad（常规有限输入逐位不变）。
+                        let lx = clamp_x_pad(px, lw, plot.min.x, plot.max.x, 2.0);
                         // 峰值为 1 且 P95 = 1 时两条标签同高：若与 P95 标签矩形相交则下移半行错开。
                         let peak_r = Rect::from_min_size(Pos2::new(lx, plot.min.y + 5.0 - 7.0), Vec2::new(lw, 14.0));
                         let mut py_peak = if let Some(pr) = p95_tag {
@@ -3307,7 +3358,8 @@ fn line_chart2_impl(
                 if show_tag && pk_lw <= plot.width() - 4.0 {
                     let lab = pk_lab;
                     let lw = pk_lw;
-                    let lx = px.clamp(plot.min.x + 2.0, (plot.max.x - lw - 2.0).max(plot.min.x + 2.0));
+                    // v0.2.568：峰值标签横向落位走纯逻辑 clamp_x_pad（常规有限输入逐位不变）。
+                    let lx = clamp_x_pad(px, lw, plot.min.x, plot.max.x, 2.0);
                     let peak_r = Rect::from_min_size(Pos2::new(lx, plot.min.y + 5.5 - 7.0), Vec2::new(lw, 14.0));
                     // 峰值为 1 且 P95 = 1 时两条标签同高：P95 在右侧，峰值标签若相交则下移半行错开。
                     // v0.2.508：下移后仍紧贴 P95 标签（P95 在右下）则再让一行并夹在绘图区内；同时保证不压到右侧「P95」标签列。
@@ -4715,5 +4767,71 @@ mod tests {
             assert_eq!(ytick_lab_budget(v, v, v), 8.0);
         }
         assert_eq!(ytick_lab_budget(f32::MAX, -f32::MAX, 6.0), 8.0);
+    }
+
+    #[test]
+    fn v568_chart_edge_x_and_clamp_x_pad_bounds() {
+        // chart_edge_x：rect [100, 360]、半宽 half 20 + 气口 pad 1 = 21 → 夹在 [121, 339]。
+        assert_eq!(chart_edge_x(200.0, 20.0, 1.0, 100.0, 360.0), 200.0);
+        assert_eq!(chart_edge_x(50.0, 20.0, 1.0, 100.0, 360.0), 121.0);
+        assert_eq!(chart_edge_x(400.0, 20.0, 1.0, 100.0, 360.0), 339.0);
+        // 恰在左界 / 右界：cx 121 → 121；cx 339 → 339。
+        assert_eq!(chart_edge_x(121.0, 20.0, 1.0, 100.0, 360.0), 121.0);
+        assert_eq!(chart_edge_x(339.0, 20.0, 1.0, 100.0, 360.0), 339.0);
+        // 极窄 rect（[100, 130]，宽 30 < 2 × 21）：右夹点 109 低于左界 121 → 回退左界 121。
+        assert_eq!(chart_edge_x(115.0, 20.0, 1.0, 100.0, 130.0), 121.0);
+        // 任一输入非有限：回落左界 rect_min_x + half + pad（非有限则 0）。
+        assert_eq!(chart_edge_x(f32::NAN, 20.0, 1.0, 100.0, 360.0), 121.0);
+        assert_eq!(chart_edge_x(f32::INFINITY, 20.0, 1.0, 100.0, 360.0), 121.0);
+        assert_eq!(chart_edge_x(200.0, f32::NAN, 1.0, 100.0, 360.0), 0.0);
+        assert_eq!(chart_edge_x(200.0, 20.0, f32::NAN, 100.0, 360.0), 0.0);
+        assert_eq!(chart_edge_x(200.0, 20.0, 1.0, f32::NAN, 360.0), 0.0);
+        assert_eq!(chart_edge_x(200.0, 20.0, 1.0, 100.0, f32::NAN), 121.0);
+        assert_eq!(chart_edge_x(200.0, f32::NEG_INFINITY, 1.0, 100.0, 360.0), 0.0);
+        // 溢出：half = f32::MAX、pad = f32::MAX → 左界 +Inf 非有限 → 0。
+        assert_eq!(chart_edge_x(200.0, f32::MAX, f32::MAX, 100.0, 360.0), 0.0);
+
+        // clamp_x_pad：plot [40, 340]、标签宽 lw = 60、pad 2 → 夹在 [42, 278]。
+        assert_eq!(clamp_x_pad(150.0, 60.0, 40.0, 340.0, 2.0), 150.0);
+        assert_eq!(clamp_x_pad(10.0, 60.0, 40.0, 340.0, 2.0), 42.0);
+        assert_eq!(clamp_x_pad(330.0, 60.0, 40.0, 340.0, 2.0), 278.0);
+        // 恰在界内：x 42 → 42；x 278 → 278。
+        assert_eq!(clamp_x_pad(42.0, 60.0, 40.0, 340.0, 2.0), 42.0);
+        assert_eq!(clamp_x_pad(278.0, 60.0, 40.0, 340.0, 2.0), 278.0);
+        // 标签比绘图区宽（lw 340，右夹点 −2 < 42）：回退左界 42。
+        assert_eq!(clamp_x_pad(100.0, 340.0, 40.0, 340.0, 2.0), 42.0);
+        // 任一输入非有限：回落 min_x + pad（非有限则 0）。
+        assert_eq!(clamp_x_pad(f32::NAN, 60.0, 40.0, 340.0, 2.0), 42.0);
+        assert_eq!(clamp_x_pad(f32::INFINITY, 60.0, 40.0, 340.0, 2.0), 42.0);
+        assert_eq!(clamp_x_pad(150.0, f32::NAN, 40.0, 340.0, 2.0), 42.0);
+        assert_eq!(clamp_x_pad(150.0, 60.0, f32::NAN, 340.0, 2.0), 0.0);
+        assert_eq!(clamp_x_pad(150.0, 60.0, 40.0, f32::NAN, 2.0), 42.0);
+        assert_eq!(clamp_x_pad(150.0, 60.0, 40.0, 340.0, f32::NAN), 0.0);
+        // 差值溢出 +Inf：max_x − w − pad 溢出（max_x = f32::MAX、w = f32::MAX 同号相减得 0，不溢出）；
+        // 取 w = −f32::MAX 时 max_x − w − pad = +Inf → hi 非有限回落 lo。
+        assert_eq!(clamp_x_pad(150.0, -f32::MAX, 40.0, f32::MAX, 2.0), 42.0);
+    }
+
+    #[test]
+    fn v568_vbar_tip_label_bud_bounds() {
+        // vbar_tip_label_bud：常规有限宽逐位不变 —— w_cap 137（≥ 68）→ 137 − 19 = 118；w_cap 149 → 130（封顶）；
+        // w_cap 300 → 130；w_cap 68（恰门槛）→ 68 − 19 = 49；w_cap 24 → 24 − 10 = 14；w_cap 19 → 9；w_cap 10 → 8（下限）。
+        assert_eq!(vbar_tip_label_bud(137.0), 118.0);
+        assert_eq!(vbar_tip_label_bud(149.0), 130.0);
+        assert_eq!(vbar_tip_label_bud(300.0), 130.0);
+        assert_eq!(vbar_tip_label_bud(68.0), 49.0);
+        assert!((vbar_tip_label_bud(67.9) - 57.9).abs() < 1e-4);
+        assert_eq!(vbar_tip_label_bud(24.0), 14.0);
+        assert_eq!(vbar_tip_label_bud(19.0), 9.0);
+        assert_eq!(vbar_tip_label_bud(10.0), 8.0);
+        // 门槛两侧分支差异：w_cap 67 走紧凑档 67 − 10 = 57（≥ 68 档则 12 下限不计）；w_cap 67 → 57；68 → 49。
+        assert_eq!(vbar_tip_label_bud(67.0), 57.0);
+        // 下限：w_cap − 10 < 8 → 8（w_cap 0 → 8）；高宽档 w_cap − 19 < 12 → 12（无，因 ≥ 68 恒 ≥ 49）。
+        assert_eq!(vbar_tip_label_bud(0.0), 8.0);
+        assert_eq!(vbar_tip_label_bud(-50.0), 8.0);
+        // 非有限：回落 8px（旧式 +Inf 得 130、NaN 透传 NaN）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(vbar_tip_label_bud(v), 8.0);
+        }
     }
 }
