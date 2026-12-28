@@ -1835,7 +1835,7 @@ fn health_top_h(base_top: f32, body_h: f32) -> f32 {
 /// v0.2.572：脚注成功率（纯逻辑，便于失败率越界 / 非有限回归）—— clamp(100 − fail_pct, 0, 100)；
 /// fail_pct 非有限回落 0（旧式 NaN 经 clamp 透传 NaN 读数、+Inf 得 0、−Inf 得 100）；
 /// 常规有限 fail_pct（含越界值同样夹到 0 / 100）与 traffic 环形 / 折线脚注旧内联逐位一致。
-fn foot_rate_pct(fail_pct: f32) -> f32 {
+fn foot_rate_pct(fail_pct: f64) -> f64 {
     if !fail_pct.is_finite() {
         return 0.0;
     }
@@ -4923,12 +4923,12 @@ mod tests {
         // 精确表示的小数：100 − 12.25 = 87.75 原样。
         assert_eq!(foot_rate_pct(12.25), 87.75);
         // 非有限：NaN / ±Inf 一律回落 0（旧式 NaN 透传 NaN、+Inf 得 0、−Inf 得 100）。
-        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(foot_rate_pct(v), 0.0);
         }
-        // 极值有限：f32::MAX → 100 − MAX ≈ −MAX 夹到 0；−f32::MAX → 100 − (−MAX) = +MAX 夹到 100。
-        assert_eq!(foot_rate_pct(f32::MAX), 0.0);
-        assert_eq!(foot_rate_pct(-f32::MAX), 100.0);
+        // 极值有限：f64::MAX → 100 − MAX ≈ −MAX 夹到 0；−f64::MAX → 100 − (−MAX) = +MAX 夹到 100。
+        assert_eq!(foot_rate_pct(f64::MAX), 0.0);
+        assert_eq!(foot_rate_pct(-f64::MAX), 100.0);
 
         // geo_bar_fill_w：常规有限 —— track 100、n 50、mx 100 → 100 × 0.5 = 50；
         // track 80、n 100、mx 100 → 80 × 1.0 = 80；track 100、n 30、mx 100 → 100 × 0.3f32 ≈ 30.000002（f32 容差）。
