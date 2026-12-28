@@ -300,11 +300,11 @@ pub struct SiteState {
 }
 
 /// v0.2.575：非负浮点秒数转 u64 的饱和守卫（供 `SiteState::cool_left` 使用）。
-/// 算式：`!f.is_finite() || f <= 0.0` → 0（NaN / -Inf / 负数 / 零）；
-/// `f >= u64::MAX as f64`（含 +Inf 与超大有限值）→ u64::MAX；
+/// 算式：`f.is_nan() || f <= 0.0` → 0（NaN / -Inf / 负数 / 零）；
+/// `f >= u64::MAX as f64`（含 +Inf 与超大有限值，旧写法 `f as u64` 对 +Inf 同饱和）→ u64::MAX；
 /// 其余常规有限正数仍按旧写法 `f as u64` 截断（如 100.9 → 100），逐位一致。
 fn v575_float_to_u64_sat(f: f64) -> u64 {
-    if !f.is_finite() || f <= 0.0 {
+    if f.is_nan() || f <= 0.0 {
         0
     } else if f >= (u64::MAX as f64) {
         u64::MAX
@@ -3747,7 +3747,7 @@ mod tests {
 
     #[test]
     fn v575_float_to_u64_sat_handles_non_finite_and_overflow() {
-        // 规则：非有限或 <= 0 → 0；>= u64::MAX as f64（= 2^64 = 18446744073709551616.0）→ u64::MAX；
+        // 规则：NaN 或 <= 0（含 -Inf / 负数 / 零）→ 0；>= u64::MAX as f64（= 2^64 = 18446744073709551616.0，含 +Inf）→ u64::MAX；
         // 其余有限正数沿用 `as u64` 截断（向零），常规值与旧写法逐位一致。
         assert_eq!(v575_float_to_u64_sat(100.9), 100);
         assert_eq!(v575_float_to_u64_sat(12.999), 12);
