@@ -4038,6 +4038,17 @@ fn v579_hbar_loc_budget(right_x: f32, lx: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.580：极简空态标题 / 说明行文本预算（纯逻辑，便于极窄卡 / 退化输入回归）—— max(rect_w − inset, 8)；
+/// rect_w / inset 任一非有限或结果非有限回落 8px（旧式 +Inf 宽把无限预算带进 fit_text 与实测宽复检）；
+/// 常规有限输入与空态旧内联 `(rect.width() - 8.0).max(8.0)`（标题）/ `(rect.width() - 16.0).max(8.0)`（说明）逐位一致。
+fn v580_empty_txt_budget(rect_w: f32, inset: f32) -> f32 {
+    if !rect_w.is_finite() || !inset.is_finite() {
+        return 8.0;
+    }
+    let b = (rect_w - inset).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -4133,14 +4144,15 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let title_txt: String = if rect.width() >= 150.0 {
         title.to_string()
     } else {
-        let tb: f32 = (rect.width() - 8.0).max(8.0);
+        // v0.2.580：标题 / 说明行预算走纯函数 v580_empty_txt_budget（常规有限输入逐位不变；非有限回落 8px）。
+        let tb: f32 = v580_empty_txt_budget(rect.width(), 8.0);
         let raw = super::ov::fit_text(p, title, tb, &pt::bold_font(13.0));
         if pt::tw(p, &raw, &pt::bold_font(13.0)) <= tb { raw } else { String::new() }
     };
     pt::tm(p, &title_txt, cx, top + 42.0 + 12.0, 13.0, true, col.ink);
     if !sub.is_empty() {
         let sf = pt::ui_font(11.0);
-        let sb: f32 = (rect.width() - 16.0).max(8.0);
+        let sb: f32 = v580_empty_txt_budget(rect.width(), 16.0);
         let st_raw = super::ov::fit_text(p, sub, sb, &sf);
         let st: String = if pt::tw(p, &st_raw, &sf) <= sb { st_raw } else { String::new() };
         // v0.2.512：深色主题说明文字与 empty_state 胶囊同口径向 ink 靠拢 0.18，极暗底小字更清楚；浅色保持 muted。
@@ -5889,5 +5901,36 @@ mod tests {
         assert_eq!(v579_hbar_loc_budget(f32::MAX, 21.0), f32::MAX);
         assert_eq!(v579_hbar_loc_budget(-f32::MAX, 21.0), 8.0);
         assert_eq!(v579_hbar_loc_budget(f32::MAX, -f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v580_empty_txt_budget_bounds() {
+        // v580_empty_txt_budget：常规有限 —— rect_w 260、inset 8 → 252；inset 16 → 244 原样。
+        assert_eq!(v580_empty_txt_budget(260.0, 8.0), 252.0);
+        assert_eq!(v580_empty_txt_budget(260.0, 16.0), 244.0);
+        // 极窄卡：rect_w 20、inset 8 → 12 原样；rect_w 24、inset 16 → 8 恰在下限；rect_w 20、inset 16 → 4 夹到 8。
+        assert_eq!(v580_empty_txt_budget(20.0, 8.0), 12.0);
+        assert_eq!(v580_empty_txt_budget(24.0, 16.0), 8.0);
+        assert_eq!(v580_empty_txt_budget(20.0, 16.0), 8.0);
+        // 小数：rect_w 150.5、inset 8 → 142.5 原样；rect_w 40.25、inset 16 → 24.25 原样。
+        assert!((v580_empty_txt_budget(150.5, 8.0) - 142.5).abs() < 1e-6);
+        assert!((v580_empty_txt_budget(40.25, 16.0) - 24.25).abs() < 1e-6);
+        // 零 / 负值：rect_w 0、inset 0 → 0 夹到 8；rect_w 0、inset -20 → 20 原样保留；
+        // rect_w -30、inset 8 → -38 夹到 8；inset 负值使预算增大原样保留（100、-20 → 120）。
+        assert_eq!(v580_empty_txt_budget(0.0, 0.0), 8.0);
+        assert_eq!(v580_empty_txt_budget(0.0, -20.0), 20.0);
+        assert_eq!(v580_empty_txt_budget(-30.0, 8.0), 8.0);
+        assert_eq!(v580_empty_txt_budget(100.0, -20.0), 120.0);
+        // 非有限：rect_w / inset 任一 NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v580_empty_txt_budget(v, 8.0), 8.0);
+            assert_eq!(v580_empty_txt_budget(260.0, v), 8.0);
+            assert_eq!(v580_empty_txt_budget(v, v), 8.0);
+        }
+        // 极值有限：rect_w = f32::MAX、inset 8 → MAX − 8 舍入回 MAX 仍有限 → 原样；
+        // rect_w = −f32::MAX → 夹到 8；rect_w = f32::MAX、inset = −f32::MAX → 差溢出 +Inf 回落 8。
+        assert_eq!(v580_empty_txt_budget(f32::MAX, 8.0), f32::MAX);
+        assert_eq!(v580_empty_txt_budget(-f32::MAX, 8.0), 8.0);
+        assert_eq!(v580_empty_txt_budget(f32::MAX, -f32::MAX), 8.0);
     }
 }

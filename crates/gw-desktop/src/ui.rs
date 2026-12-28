@@ -4546,6 +4546,17 @@ fn v579_shown_frac(shown: usize, total_n: usize) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.580：国家 / 地区分布行占全部样本比例（百分比，f32）—— 常规沿用 `n / sumn * 100.0` 逐位不变
+/// （样本 25 / 合计 100 → 25.0；样本 1 / 合计 3 → 33.333332；样本 0 → 0.0）；
+/// 任一输入非有限、合计 ≤ 0 或结果非有限时归 0（不再把 NaN / +∞ 百分比传入表格读数与悬停提示）。
+fn v580_geo_share_pct(n: f32, sumn: f32) -> f32 {
+    if !n.is_finite() || !sumn.is_finite() || sumn <= 0.0 {
+        return 0.0;
+    }
+    let q = n / sumn * 100.0;
+    if q.is_finite() { q } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -8989,8 +9000,10 @@ impl NativeApp {
                             let tip = Pos2::new(fill_r.max.x - 1.0, fill_r.center().y);
                             ui.painter().circle_filled(tip, 3.0, pt::a(col.accent, if col.dark { 0.30 } else { 0.22 }));
                             ui.painter().circle_filled(tip, 1.4, Color32::from_white_alpha(if col.dark { 190 } else { 220 }));
-                            ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted).monospace())
-                                .on_hover_text(format!("占全部样本的比例：{:.1}%（{} / {}）", n as f32 / sumn * 100.0, group_num(n), group_num(sumn as i64)));
+                            // v0.2.580：行占比走纯函数 v580_geo_share_pct（常规与旧式逐位一致，非有限 / 合计 ≤ 0 归 0）。
+                            let share_pct = v580_geo_share_pct(n as f32, sumn);
+                            ui.label(RichText::new(format!("{:.1}%", share_pct)).size(11.5).color(col.muted).monospace())
+                                .on_hover_text(format!("占全部样本的比例：{:.1}%（{} / {}）", share_pct, group_num(n), group_num(sumn as i64)));
                             row_end(ui);
                         }
                     });
@@ -13049,5 +13062,34 @@ mod tests {
         assert_eq!(v579_shown_frac(big / 2, big), 0.5);
         assert_eq!(v579_shown_frac(big, big / 2), 1.0);
         assert_eq!(v579_shown_frac(0, usize::MAX), 0.0);
+    }
+
+    #[test]
+    fn v580_geo_share_pct_branches() {
+        // 常规：25 / 100 → 25；1 / 3 → 1 / 3 × 100；0 → 0；满额 100 / 100 → 100。
+        assert_eq!(v580_geo_share_pct(25.0, 100.0), 25.0);
+        assert_eq!(v580_geo_share_pct(1.0, 3.0), 1.0_f32 / 3.0 * 100.0);
+        assert_eq!(v580_geo_share_pct(0.0, 100.0), 0.0);
+        assert_eq!(v580_geo_share_pct(100.0, 100.0), 100.0);
+        // 与旧式逐位一致（常规有限正合计）：`n / sumn * 100.0`。
+        for &(n, sum) in &[(7.0_f32, 9.0_f32), (19.0, 57.0), (3.0, 12.0), (150.0, 400.0), (1.0, 7.0)] {
+            assert_eq!(v580_geo_share_pct(n, sum), n / sum * 100.0);
+        }
+        // 合计 ≤ 0 → 0（不再 0 / 0 得 NaN 或负占比）。
+        assert_eq!(v580_geo_share_pct(5.0, 0.0), 0.0);
+        assert_eq!(v580_geo_share_pct(5.0, -100.0), 0.0);
+        assert_eq!(v580_geo_share_pct(0.0, 0.0), 0.0);
+        // 非有限样本 / 合计 → 0（旧版 NaN 会传入读数与悬停提示）。
+        assert_eq!(v580_geo_share_pct(f32::NAN, 100.0), 0.0);
+        assert_eq!(v580_geo_share_pct(f32::INFINITY, 100.0), 0.0);
+        assert_eq!(v580_geo_share_pct(f32::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v580_geo_share_pct(25.0, f32::NAN), 0.0);
+        assert_eq!(v580_geo_share_pct(25.0, f32::INFINITY), 0.0);
+        assert_eq!(v580_geo_share_pct(25.0, f32::NEG_INFINITY), 0.0);
+        // 极大样本叠除溢出 +∞ → 0；极大 / 极大 → 100；极小合计不 panic 且有限。
+        assert_eq!(v580_geo_share_pct(f32::MAX, f32::MIN_POSITIVE), 0.0);
+        assert_eq!(v580_geo_share_pct(f32::MAX, f32::MAX), 100.0);
+        let tiny = v580_geo_share_pct(1.0, f32::MAX);
+        assert!(tiny.is_finite() && tiny >= 0.0);
     }
 }

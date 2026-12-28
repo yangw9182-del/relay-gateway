@@ -390,6 +390,17 @@ fn secs_f64(v: &Value) -> Option<f64> {
     parsed.filter(|f| f.is_finite())
 }
 
+/// v0.2.580：路由计数 `d_n` / `d_ok` / `p_n` / `p_ok` 与磁盘 `ts` 的 u64 读取。
+/// 常规非负有限值（JSON 数字或数字字符串）与旧写法 `secs_f64(...).unwrap_or(0.0) as u64` 逐位一致
+/// （截断取整，如 100.9 → 100）；缺失 / 非有限 / 负数 / 超出 u64 上限一律返回 0
+/// （旧写法对负数与 NaN 虽也是 0，但显式守卫后不依赖 float→int 转换语义，也不 panic）。
+fn v580_secs_to_u64(v: Option<&Value>) -> u64 {
+    match v.and_then(secs_f64) {
+        Some(f) if f > 0.0 && f < (u64::MAX as f64) => f as u64,
+        _ => 0,
+    }
+}
+
 /// 路由计数 `+1`：读取旧值（缺失/非有限按 0）后饱和加一。
 ///
 /// v0.2.542：旧写法 `... as i64 + 1` 在旧值已是 `i64::MAX`（例如外部把 `d_n`
@@ -704,7 +715,8 @@ impl EngineCtx {
         let mut pairs: Vec<(String, u64)> = data
             .iter()
             .filter(|(k, _)| k.as_str() != keep)
-            .map(|(k, v)| (k.clone(), v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64))
+            // v0.2.580：磁盘 ts 读取改走 v580_secs_to_u64（常规非负有限值逐位不变，负数/非有限/越界归 0）。
+            .map(|(k, v)| (k.clone(), v580_secs_to_u64(v.get("ts"))))
             .collect();
         pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         // 把总条数从 `data.len()` 压到 3500。keep 在 data 里，候选数 = data.len()-1，
@@ -808,8 +820,9 @@ impl EngineCtx {
                         g.data.insert(k, v);
                     }
                     Some(mem) => {
-                        let old_ts = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
-                        let new_ts = mem.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
+                        // v0.2.580：ts 比较值改走 v580_secs_to_u64（常规值逐位不变）。
+                        let old_ts = v580_secs_to_u64(v.get("ts"));
+                        let new_ts = v580_secs_to_u64(mem.get("ts"));
                         if old_ts > new_ts {
                             g.data.insert(k, v);
                         }
@@ -3229,5 +3242,48 @@ mod tests {
         assert_eq!(host_of(""), "");
         // site_reg 同样跟随去尾点。
         assert_eq!(site_reg("https://api.example.com./v1"), "example.com");
+    }
+
+    // ---------- v0.2.580：路由计数 / 磁盘 ts 的 u64 读取抽成纯函数 v580_secs_to_u64 ----------
+    #[test]
+    fn v580_secs_to_u64_matches_inline_formula_and_guards_edges() {
+        use super::v580_secs_to_u64;
+        // 常规 JSON 数字：与旧写法 `as u64` 截断口径逐位一致（100.9 → 100）。
+        for n in [0u64, 1, 59, 100, 1_800_000_000, 9_007_199_254_740_992] {
+            let v = json!(n);
+            let old = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
+            assert_eq!(v580_secs_to_u64(v.get("ts")), old, "n={n}");
+            assert_eq!(v580_secs_to_u64(v.get("ts")), n);
+        }
+        for f in [0.9_f64, 1.0, 7.25, 100.9, 1_800_000_000.75] {
+            let v = json!(f);
+            let old = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
+            assert_eq!(v580_secs_to_u64(v.get("ts")), old, "f={f}");
+        }
+        // 手算：100.9 → 100；7.25 → 7；0.9 → 0。
+        assert_eq!(v580_secs_to_u64(Some(&json!(100.9))), 100);
+        assert_eq!(v580_secs_to_u64(Some(&json!(7.25))), 7);
+        assert_eq!(v580_secs_to_u64(Some(&json!(0.9))), 0);
+        // 数字字符串：先 trim 再解析（与 secs_f64 同口径）。
+        assert_eq!(v580_secs_to_u64(Some(&json!(" 42 "))), 42);
+        assert_eq!(v580_secs_to_u64(Some(&json!("100.9"))), 100);
+        assert_eq!(v580_secs_to_u64(Some(&json!("abc"))), 0);
+        // 缺失 / 空 / 非数字类型：0。
+        assert_eq!(v580_secs_to_u64(None), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!(null))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!(true))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!({}))), 0);
+        // 负数 / 非有限：0（非有限经 secs_f64 已被过滤，负数由守卫拦截）。
+        assert_eq!(v580_secs_to_u64(Some(&json!(-1.0))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!(-0.5))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!("-9"))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!("NaN"))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!("inf"))), 0);
+        // 越界：≥ u64::MAX 量级（含 JSON 大数）归 0，不 panic、不回绕。
+        assert_eq!(v580_secs_to_u64(Some(&json!(1.0e20))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!("1e30"))), 0);
+        assert_eq!(v580_secs_to_u64(Some(&json!(u64::MAX))), 0);
+        // 常规大值（远小于 2^53）保持精确。
+        assert_eq!(v580_secs_to_u64(Some(&json!(1_800_000_000_000u64))), 1_800_000_000_000);
     }
 }

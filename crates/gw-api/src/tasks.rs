@@ -65,6 +65,19 @@ fn checkin_auto_on() -> bool {
     env_flag_on(std::env::var("GW_CHECKIN_AUTO").ok().as_deref())
 }
 
+/// v0.2.580：每日签到异常重试的退避秒数 `min(1800 × 第几次, 5400)`。
+/// 常规尝试次数（0 → 0、1 → 1800、2 → 3600、3 → 5400、≥3 → 5400）与旧内联式逐位一致；
+/// 乘法与封顶全部饱和（极大次数饱和到 5400，不再在 debug 下溢出 panic）。
+fn v580_daily_retry_wait(tries: u32) -> u64 {
+    1800u64.saturating_mul(tries as u64).min(5400)
+}
+
+/// v0.2.580：自动补漏失败后的退避秒数 `1800 × 第几次`（仅 1..=2 次走这里，3 次起改 6 小时）。
+/// 常规 1 → 1800、2 → 3600 与旧内联式逐位一致；极大次数饱和到 u64::MAX，不再溢出 panic。
+fn v580_topup_retry_wait(tries: u32) -> u64 {
+    1800u64.saturating_mul(tries as u64)
+}
+
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -460,7 +473,8 @@ fn spawn_checkin(ctx: Ctx) {
                         }
                         Err(e) => {
                             daily_try_count += 1;
-                            let wait = (1800 * daily_try_count as u64).min(5400);
+                            // v0.2.580：退避秒数改走 v580_daily_retry_wait（常规值逐位不变，乘法饱和）。
+                            let wait = v580_daily_retry_wait(daily_try_count);
                             daily_next_try =
                                 tokio::time::Instant::now() + Duration::from_secs(wait);
                             if daily_try_count >= 3 {
@@ -492,7 +506,7 @@ fn spawn_checkin(ctx: Ctx) {
                             tracing::warn!("自动补漏连续失败 3 次，今日降低重试频率");
                         } else {
                             tp_next = tokio::time::Instant::now()
-                                + Duration::from_secs(1800 * tp_try as u64);
+                                + Duration::from_secs(v580_topup_retry_wait(tp_try));
                             tracing::warn!(attempt = tp_try, "自动补漏未完成，稍后重试");
                         }
                     }
@@ -824,5 +838,37 @@ mod tests {
         assert!(!env_flag_on(Some("2")));
         // 全角数字不是 ASCII '1'，保持 false。
         assert!(!env_flag_on(Some("\u{ff11}")));
+    }
+
+    // ---------- v0.2.580：签到 / 补漏退避秒数抽成纯函数 v580_daily_retry_wait / v580_topup_retry_wait ----------
+    #[test]
+    fn v580_daily_and_topup_retry_wait_match_inline_formula() {
+        // 每日轮：与旧内联式 (1800 * n as u64).min(5400) 逐位一致。
+        for n in [0u32, 1, 2, 3, 4, 10, 1000] {
+            let old = (1800u64 * n as u64).min(5400);
+            assert_eq!(v580_daily_retry_wait(n), old, "tries={n}");
+        }
+        // 手算：0 次 → 0；1 次 → 1800（30 分钟）；2 次 → 3600（60 分钟）；3 次 → 5400（封顶 90 分钟）；
+        // 4 次起仍封顶 5400（调用方 3 次即停止，这里只验证纯函数）。
+        assert_eq!(v580_daily_retry_wait(0), 0);
+        assert_eq!(v580_daily_retry_wait(1), 1800);
+        assert_eq!(v580_daily_retry_wait(2), 3600);
+        assert_eq!(v580_daily_retry_wait(3), 5400);
+        assert_eq!(v580_daily_retry_wait(4), 5400);
+        // 饱和：u32::MAX 次乘法饱和后封顶 5400，不溢出 panic。
+        assert_eq!(v580_daily_retry_wait(u32::MAX), 5400);
+
+        // 补漏轮：与旧内联式 1800 * n as u64 逐位一致（常规 1/2 次）。
+        for n in [0u32, 1, 2, 3, 10] {
+            let old = 1800u64 * n as u64;
+            assert_eq!(v580_topup_retry_wait(n), old, "tries={n}");
+        }
+        assert_eq!(v580_topup_retry_wait(0), 0);
+        assert_eq!(v580_topup_retry_wait(1), 1800);
+        assert_eq!(v580_topup_retry_wait(2), 3600);
+        assert_eq!(v580_topup_retry_wait(3), 5400);
+        // 饱和：u32::MAX × 1800 ≈ 7.7e12 仍在 u64 内；取 u64 上限量级验证饱和不 panic。
+        assert_eq!(v580_topup_retry_wait(u32::MAX), 1800u64 * u32::MAX as u64);
+        assert_eq!(v580_topup_retry_wait(u32::MAX), 7_730_941_131_000);
     }
 }

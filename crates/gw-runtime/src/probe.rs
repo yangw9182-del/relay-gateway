@@ -557,7 +557,8 @@ pub async fn probe_model(
                     "hdr": if kind.is_ok() { "sdk" } else { "" },
                     "code": code,
                     "err": err,
-                    "lat": (lat * 100.0).round() / 100.0,
+                    // v0.2.580：延迟展示舍入改走 v580_secs_2dp（常规值逐位不变，非有限/负值归 0）。
+                    "lat": v580_secs_2dp(lat),
                 }),
             );
             if done % 100 == 0 {
@@ -572,6 +573,25 @@ pub async fn probe_model(
     rep.ms = t0.elapsed().as_millis() as u64;
     let _ = total;
     rep
+}
+
+/// v0.2.580：秒级延迟保留两位小数的展示舍入，即 `(lat * 100.0).round() / 100.0`。
+/// 常规有限延迟与旧内联式逐位一致；非有限（NaN / ±Inf）或负值返回 0.0；
+/// 相乘溢出成 ±Inf 或四舍五入后非有限回落 0.0，不再把非有限数写进快照 JSON（会变成 null）。
+fn v580_secs_2dp(lat: f64) -> f64 {
+    if !lat.is_finite() || lat < 0.0 {
+        return 0.0;
+    }
+    let raw = lat * 100.0;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let v = raw.round() / 100.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 /// 写快照（先写临时文件再 rename，别让网关读到半截 JSON）。
@@ -1511,5 +1531,39 @@ mod tests {
         std::fs::write(&bad, "\u{feff}not-json").unwrap();
         assert!(load_existing(&bad).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.580：延迟展示舍入抽成纯函数 v580_secs_2dp ----------
+    #[test]
+    fn v580_secs_2dp_matches_inline_formula_and_guards_edges() {
+        use super::v580_secs_2dp;
+        // 常规有限非负延迟：与旧内联式 (lat * 100.0).round() / 100.0 逐位一致。
+        for lat in [0.0_f64, 0.001, 0.004, 0.005, 0.123, 0.125, 0.129, 1.0, 2.5, 12.345, 99.999, 1234.5678] {
+            let old = (lat * 100.0).round() / 100.0;
+            assert_eq!(v580_secs_2dp(lat), old, "lat={lat}");
+        }
+        // 手算样例：0.001 → 0.0（0.1 舍到 0）；0.004 → 0.0；0.005 → 0.01（0.5 远离零舍入）；
+        // 0.123 → 12.3.round()=12 → 0.12；0.125 → 12.5.round()=13 → 0.13；0.129 → 12.9.round()=13 → 0.13；
+        // 12.345 → 1234.5.round()=1235 → 12.35；1234.5678 → 123456.78.round()=123457 → 1234.57。
+        assert_eq!(v580_secs_2dp(0.0), 0.0);
+        assert_eq!(v580_secs_2dp(0.001), 0.0);
+        assert_eq!(v580_secs_2dp(0.004), 0.0);
+        assert_eq!(v580_secs_2dp(0.005), 0.01);
+        assert_eq!(v580_secs_2dp(0.123), 0.12);
+        assert_eq!(v580_secs_2dp(0.125), 0.13);
+        assert_eq!(v580_secs_2dp(0.129), 0.13);
+        assert_eq!(v580_secs_2dp(1.0), 1.0);
+        assert_eq!(v580_secs_2dp(12.345), 12.35);
+        assert_eq!(v580_secs_2dp(1234.5678), 1234.57);
+        // 负值 / 非有限：一律 0.0，不再把 NaN / Inf / null 写进快照。
+        assert_eq!(v580_secs_2dp(-0.001), 0.0);
+        assert_eq!(v580_secs_2dp(-12.345), 0.0);
+        assert_eq!(v580_secs_2dp(f64::NAN), 0.0);
+        assert_eq!(v580_secs_2dp(f64::INFINITY), 0.0);
+        assert_eq!(v580_secs_2dp(f64::NEG_INFINITY), 0.0);
+        // 极大有限值：lat * 100 溢出为 +Inf → 回落 0.0 且结果有限。
+        assert_eq!(v580_secs_2dp(f64::MAX), 0.0);
+        assert_eq!(v580_secs_2dp(1.0e307), 0.0);
+        assert!(v580_secs_2dp(f64::MAX / 100.0).is_finite());
     }
 }

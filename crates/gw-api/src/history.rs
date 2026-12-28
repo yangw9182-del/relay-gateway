@@ -7,6 +7,7 @@
 //! v0.2.570：`stats_history.json` 解析抽成 `parse_history_map` 并先剥 UTF-8 BOM（带 BOM 的合法历史不再整份丢弃），空白/无 BOM 逐字节沿用旧行为。
 //! v0.2.578：生成 / 端到端 TPS 内联式抽成 `v578_tps_from_tokens_ms`（常规正数逐位不变，非有限或非正耗时按 0）。
 //! v0.2.579：成功率百分比与窗口均值速率两条内联式分别抽成 `v579_ratio_pct_1dp` / `v579_avg_rate_2dp`（常规有限输入逐位不变，非有限/非正分母安全回落 0）。
+//! v0.2.580：matrix / tokentrend 两处窗口小时数内联式抽成 `v580_win_hours`（常规有限窗口逐位不变，上限 cap=0 安全返回 0）。
 
 use std::collections::{HashMap, VecDeque};
 use serde_json::{json, Value};
@@ -253,6 +254,16 @@ fn v579_avg_rate_2dp(total: f64, secs: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// v0.2.580：把窗口秒数换算成小时桶数并夹到 `[1, cap]`，即 `(win_secs.max(3600) / 3600).clamp(1, cap)`。
+/// 常规有限窗口与旧内联式逐位一致；`cap == 0` 时返回 0（不再让 `clamp(1, 0)` 在 debug 下 panic）；
+/// 结果始终落在 `[0, cap]`，极大 `win_secs`（含 u64::MAX）不会生成超长桶序列。
+fn v580_win_hours(win_secs: u64, cap: u64) -> u64 {
+    if cap == 0 {
+        return 0;
+    }
+    (win_secs.max(3600) / 3600).clamp(1, cap)
 }
 
 impl HistStore {
@@ -612,7 +623,8 @@ impl HistStore {
         // v0.2.524：窗口小时数钳到保留上限 MAX_HIST_HOURS（30 天），
         // 直接调用传入极大 win_secs（如 u64::MAX）不再把全量历史都算进窗口；
         // 常规窗口（>=3600 秒）口径不变。
-        let win_h = (win_secs.max(3600) / 3600).clamp(1, MAX_HIST_HOURS);
+        // v0.2.580：窗口小时数改走 v580_win_hours（常规值逐位不变，cap=0 安全返回 0）。
+        let win_h = v580_win_hours(win_secs, MAX_HIST_HOURS);
         let min_h = cur_h.saturating_sub(win_h);
         let mut agg: HashMap<(Arc<str>, Arc<str>), (u64, u64)> = HashMap::new();
         {
@@ -668,7 +680,8 @@ impl HistStore {
 
     pub fn tokentrend(&self, win_secs: u64, pts: Option<usize>) -> TrendSummary {
         let cur_h = now_hour();
-        let span_h = (win_secs.max(3600) / 3600).clamp(1, MAX_TOK_HOURS);
+        // v0.2.580：趋势窗口小时数改走 v580_win_hours（常规值逐位不变，cap=0 安全返回 0）。
+        let span_h = v580_win_hours(win_secs, MAX_TOK_HOURS);
         let min_h = cur_h.saturating_sub(span_h);
         let mut series: Vec<TrendPoint> = {
             let g = self.inner.lock();
@@ -1342,5 +1355,52 @@ mod tests {
         assert_eq!(big, ((u64::MAX as f64 / 3600.0) * 100.0).round() / 100.0);
         assert!(big.is_finite());
         assert_eq!(v579_avg_rate_2dp(f64::MAX, 1.0e-300), 0.0);
+    }
+
+    // ---------- v0.2.580：窗口小时数抽成纯函数 v580_win_hours ----------
+    #[test]
+    fn v580_win_hours_matches_inline_formula_and_guards_edges() {
+        use super::{v580_win_hours, MAX_HIST_HOURS, MAX_TOK_HOURS};
+        // 常规值：与旧内联式 (win_secs.max(3600) / 3600).clamp(1, cap) 逐位一致。
+        for (win, cap) in [
+            (0u64, 720u64),
+            (1, 720),
+            (3599, 720),
+            (3600, 720),
+            (7200, 720),
+            (86_400, 720),
+            (30 * 86_400, 720),
+            (31 * 86_400, 720),
+            (u64::MAX, 720),
+            (7200, 2880),
+            (121 * 86_400, 2880),
+            (u64::MAX, 2880),
+        ] {
+            let old = (win.max(3600) / 3600).clamp(1, cap);
+            assert_eq!(v580_win_hours(win, cap), old, "win={win} cap={cap}");
+        }
+        // 手算：0/1/3599/3600 秒都按 1 小时；7200 → 2；86400 → 24；30 天 → 720；
+        // matrix 上限 720（30 天），tokentrend 上限 2880（120 天）。
+        assert_eq!(MAX_HIST_HOURS, 720);
+        assert_eq!(MAX_TOK_HOURS, 2880);
+        assert_eq!(v580_win_hours(0, MAX_HIST_HOURS), 1);
+        assert_eq!(v580_win_hours(1, MAX_HIST_HOURS), 1);
+        assert_eq!(v580_win_hours(3599, MAX_HIST_HOURS), 1);
+        assert_eq!(v580_win_hours(3600, MAX_HIST_HOURS), 1);
+        assert_eq!(v580_win_hours(7200, MAX_HIST_HOURS), 2);
+        assert_eq!(v580_win_hours(86_400, MAX_HIST_HOURS), 24);
+        assert_eq!(v580_win_hours(30 * 86_400, MAX_HIST_HOURS), 720);
+        assert_eq!(v580_win_hours(30 * 86_400 + 1, MAX_HIST_HOURS), 720);
+        assert_eq!(v580_win_hours(u64::MAX, MAX_HIST_HOURS), 720);
+        assert_eq!(v580_win_hours(120 * 86_400, MAX_TOK_HOURS), 2880);
+        assert_eq!(v580_win_hours(121 * 86_400, MAX_TOK_HOURS), 2880);
+        assert_eq!(v580_win_hours(u64::MAX, MAX_TOK_HOURS), 2880);
+        // 边界：cap == 0 返回 0（旧写法 clamp(1, 0) 会在 debug 下 panic）；cap == 1 恒为 1。
+        assert_eq!(v580_win_hours(0, 0), 0);
+        assert_eq!(v580_win_hours(u64::MAX, 0), 0);
+        assert_eq!(v580_win_hours(0, 1), 1);
+        assert_eq!(v580_win_hours(u64::MAX, 1), 1);
+        // 极大 win_secs：先 max(3600) 再除，不发生加法/乘法溢出。
+        assert_eq!(v580_win_hours(u64::MAX, u64::MAX), u64::MAX / 3600);
     }
 }

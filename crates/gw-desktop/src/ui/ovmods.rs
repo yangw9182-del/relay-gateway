@@ -1984,6 +1984,28 @@ fn v579_side_val_budget(right_x: f32, rx: f32) -> f32 {
     if b.is_finite() { b } else { 20.0 }
 }
 
+/// v0.2.580：traffic 环形左侧徽标可用宽（纯逻辑，便于极窄卡 / 退化输入回归）—— max(body_right_x − 2 − pill_l, 16)；
+/// body_right_x / pill_l 任一非有限或结果非有限回落 16px（旧式 +Inf 会把无限徽标宽带进 badge_max，NaN 经 max 透传）；
+/// 常规有限输入与 traffic 环形 left 徽标旧内联 `(body.max.x - 2.0 - pill_l).max(16.0)` 逐位一致。
+fn v580_ring_pill_avail(body_right_x: f32, pill_l: f32) -> f32 {
+    if !body_right_x.is_finite() || !pill_l.is_finite() {
+        return 16.0;
+    }
+    let b = (body_right_x - 2.0 - pill_l).max(16.0);
+    if b.is_finite() { b } else { 16.0 }
+}
+
+/// v0.2.580：traffic 环形底部合计行（成功 / 失败 + 右对齐总数）总数截断预算（纯逻辑，便于极窄卡 / 退化输入回归）——
+/// max(body_w − (x − body_min_x) − 8, 8)；三个输入任一非有限或结果非有限回落 8px；
+/// 常规有限输入与 traffic 旧内联 `(body.width() - (x - body.min.x) - 8.0).max(8.0)` 逐位一致。
+fn v580_ring_tot_budget(body_w: f32, x_off: f32) -> f32 {
+    if !body_w.is_finite() || !x_off.is_finite() {
+        return 8.0;
+    }
+    let b = (body_w - x_off - 8.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2446,7 +2468,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let by0 = body.min.y + 8.0;
                     // v0.2.542：极窄卡（body 宽 < 徽标文案宽 + 22px）下无宽度约束的徽标会越过卡片右缘被裁半截 →
                     // 徽标宽夹在可用宽（右留 2px）内，文案按实测宽截断、仍放不下则整枚让位；常规宽度徽标几何 / 文案像素不变。
-                    let b_avail: f32 = (body.max.x - 2.0 - pill_l).max(16.0);
+                    // v0.2.580：左侧徽标可用宽走纯函数 v580_ring_pill_avail（常规有限输入逐位不变；非有限回落 16px）。
+                    let b_avail: f32 = v580_ring_pill_avail(body.max.x, pill_l);
                     ch::badge_max(p, pill_l, by0, b_avail, &format!("成功 {}", fmt_int(sum_ok as i64)), if dark_d { Tone::Green.c500() } else { Tone::Green.c600() }, pt::a(Tone::Green.c500(), if dark { 0.18 } else { 0.12 }));
                     if by0 + 22.0 <= body.max.y - foot_h - 4.0 {
                         ch::badge_max(p, pill_l, by0 + 22.0, b_avail, &format!("失败 {}", fmt_int(sum_fail as i64)), if dark_d { Tone::Rose.c500() } else { Tone::Rose.c600() }, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
@@ -2624,7 +2647,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 if !tot_txt.is_empty() {
                     // v0.2.528：极窄卡下左侧脚注（成功 / 失败）与右对齐总数可能相碰 → 总数按左侧已占宽后的剩余空间 fit_text；
                     // 常规宽度（≥ 170px 且左侧读数未逼近总数区）文本完整、位置不变。
-                    let tot_budget = (body.width() - (x - body.min.x) - 8.0).max(8.0);
+                    // v0.2.580：总数截断预算走纯函数 v580_ring_tot_budget（常规有限输入逐位不变；非有限回落 8px）。
+                    let tot_budget = v580_ring_tot_budget(body.width(), x - body.min.x);
                     let tot_raw = fit_text(p, &tot_txt, tot_budget, &ff);
                     let tot_show: String = if pt::tw(p, &tot_raw, &ff) <= tot_budget { tot_raw } else { String::new() };
                     // v0.2.548：与 vbar 提示行（ovcharts L1792）/ 明细脚注 left_txt 同口径补空串门控 —— 极窄卡下 tot_show 省略时
@@ -5421,5 +5445,58 @@ mod tests {
         assert_eq!(v579_side_val_budget(f32::MAX, 280.0), f32::MAX);
         assert_eq!(v579_side_val_budget(-f32::MAX, 280.0), 20.0);
         assert_eq!(v579_side_val_budget(f32::MAX, -f32::MAX), 20.0);
+    }
+
+    #[test]
+    fn v580_ring_pill_avail_bounds() {
+        // v580_ring_pill_avail：常规有限 —— body_right_x 400、pill_l 120 → 400 − 2 − 120 = 278 原样。
+        assert_eq!(v580_ring_pill_avail(400.0, 120.0), 278.0);
+        assert_eq!(v580_ring_pill_avail(260.0, 60.0), 198.0);
+        // 极窄卡：body_right_x 400、pill_l 380 → 18 原样；pill_l 382 → 16 恰在下限；pill_l 390 → 8 夹到 16。
+        assert_eq!(v580_ring_pill_avail(400.0, 380.0), 18.0);
+        assert_eq!(v580_ring_pill_avail(400.0, 382.0), 16.0);
+        assert_eq!(v580_ring_pill_avail(400.0, 390.0), 16.0);
+        // 小数：body_right_x 300.5、pill_l 140.25 → 158.25 原样。
+        assert!((v580_ring_pill_avail(300.5, 140.25) - 158.25).abs() < 1e-6);
+        // 零 / 负值：0、0 → −2 夹到 16；200、260 → −62 夹到 16；pill_l 负值使可用宽增大原样保留（200、−30 → 228）。
+        assert_eq!(v580_ring_pill_avail(0.0, 0.0), 16.0);
+        assert_eq!(v580_ring_pill_avail(200.0, 260.0), 16.0);
+        assert_eq!(v580_ring_pill_avail(200.0, -30.0), 228.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 16px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v580_ring_pill_avail(v, 120.0), 16.0);
+            assert_eq!(v580_ring_pill_avail(400.0, v), 16.0);
+        }
+        // 极值有限：body_right_x = f32::MAX、pill_l 120 → MAX − 122 舍入回 MAX 仍有限 → 原样；
+        // body_right_x = −f32::MAX → 夹到 16；body_right_x = f32::MAX、pill_l = −f32::MAX → 差溢出 +Inf 回落 16。
+        assert_eq!(v580_ring_pill_avail(f32::MAX, 120.0), f32::MAX);
+        assert_eq!(v580_ring_pill_avail(-f32::MAX, 120.0), 16.0);
+        assert_eq!(v580_ring_pill_avail(f32::MAX, -f32::MAX), 16.0);
+    }
+
+    #[test]
+    fn v580_ring_tot_budget_bounds() {
+        // v580_ring_tot_budget：常规有限 —— body_w 320、x_off 100 → 320 − 100 − 8 = 212 原样；x_off 0 → 312。
+        assert_eq!(v580_ring_tot_budget(320.0, 100.0), 212.0);
+        assert_eq!(v580_ring_tot_budget(320.0, 0.0), 312.0);
+        // 极窄卡：body_w 100、x_off 84 → 8 恰在下限；x_off 90 → 2 夹到 8；x_off 200 → 负差夹到 8。
+        assert_eq!(v580_ring_tot_budget(100.0, 84.0), 8.0);
+        assert_eq!(v580_ring_tot_budget(100.0, 90.0), 8.0);
+        assert_eq!(v580_ring_tot_budget(100.0, 200.0), 8.0);
+        // 小数：body_w 120.5、x_off 40.25 → 72.25 原样。
+        assert!((v580_ring_tot_budget(120.5, 40.25) - 72.25).abs() < 1e-6);
+        // 零 / 负值：0、0 → −8 夹到 8；x_off 负值使预算增大原样保留（100、−20 → 112）。
+        assert_eq!(v580_ring_tot_budget(0.0, 0.0), 8.0);
+        assert_eq!(v580_ring_tot_budget(100.0, -20.0), 112.0);
+        // 非有限：body_w / x_off 任一 NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v580_ring_tot_budget(v, 100.0), 8.0);
+            assert_eq!(v580_ring_tot_budget(320.0, v), 8.0);
+        }
+        // 极值有限：body_w = f32::MAX、x_off 100 → MAX − 108 舍入回 MAX 仍有限 → 原样；
+        // body_w = −f32::MAX → 夹到 8；body_w = f32::MAX、x_off = −f32::MAX → 差溢出 +Inf 回落 8。
+        assert_eq!(v580_ring_tot_budget(f32::MAX, 100.0), f32::MAX);
+        assert_eq!(v580_ring_tot_budget(-f32::MAX, 100.0), 8.0);
+        assert_eq!(v580_ring_tot_budget(f32::MAX, -f32::MAX), 8.0);
     }
 }

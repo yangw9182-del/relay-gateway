@@ -1898,7 +1898,8 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let cny = jf(m, "cost_cny");
             // v0.2.501：明细模式追加「花费占比」，与底部汇总一致。
             let txt = if mode == "detail" && cost_cny > 0.0 {
-                format!("¥{cny:.2} · {:.0}%", cny.max(0.0) / cost_cny * 100.0)
+                // v0.2.580：花费占比走纯函数 v580_share_of_total_pct（常规与旧式逐位一致，非有限 / total ≤ 0 / 溢出归 0）。
+                format!("¥{cny:.2} · {:.0}%", v580_share_of_total_pct(cny, cost_cny))
             } else {
                 format!("¥{cny:.2}")
             };
@@ -2389,6 +2390,22 @@ fn v579_row_pct(value: f64, total: f64) -> f64 {
     }
     let v = q * 100.0;
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// v0.2.580：明细行占合计比例（百分比，不夹上限）—— 常规沿用 `(value.max(0) / total * 100.0)` 逐位不变
+/// （value 25 / total 100 → 25；value 1 / total 3 → 1 / 3 × 100；value 150 / total 100 → 150 不截断；
+/// value 负值 → 0）；
+/// 任一输入非有限、total ≤ 0 或商 / 积非有限（极小 total 叠乘溢出 ±∞）时归 0（不再把 NaN 百分比传入明细文案）。
+fn v580_share_of_total_pct(value: f64, total: f64) -> f64 {
+    if !value.is_finite() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let q = value.max(0.0) / total;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q * 100.0;
+    if v.is_finite() { v } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -3255,5 +3272,36 @@ mod tests {
         assert_eq!(v579_row_pct(25.0, 1.0e-308), 0.0);
         assert_eq!(v579_row_pct(f64::MAX, f64::MIN_POSITIVE), 0.0);
         assert_eq!(v579_row_pct(f64::MAX, f64::MAX), 100.0);
+    }
+
+    #[test]
+    fn v580_share_of_total_pct_branches() {
+        // 常规：25 / 100 → 25；1 / 3 → 1 / 3 × 100；0 → 0；150 / 100 → 150（不夹上限）。
+        assert_eq!(v580_share_of_total_pct(25.0, 100.0), 25.0);
+        assert_eq!(v580_share_of_total_pct(1.0, 3.0), 1.0 / 3.0 * 100.0);
+        assert_eq!(v580_share_of_total_pct(0.0, 100.0), 0.0);
+        assert_eq!(v580_share_of_total_pct(150.0, 100.0), 150.0);
+        // 与旧式逐位一致（常规有限正 total）：`value.max(0.0) / total * 100.0`。
+        for &(value, total) in &[(3.0, 12.0), (7.0, 9.0), (1.0, 7.0), (19.0, 57.0), (100.0, 100.0), (33.0, 11.0), (-5.0, 20.0)] {
+            assert_eq!(v580_share_of_total_pct(value, total), value.max(0.0) / total * 100.0);
+        }
+        // 负值 / total ≤ 0 → 0（不再 0 / 0 得 NaN 或负占比）。
+        assert_eq!(v580_share_of_total_pct(-5.0, 100.0), 0.0);
+        assert_eq!(v580_share_of_total_pct(5.0, 0.0), 0.0);
+        assert_eq!(v580_share_of_total_pct(5.0, -100.0), 0.0);
+        // 非有限 value / total → 0（旧版 NaN 会传入明细文案）。
+        assert_eq!(v580_share_of_total_pct(f64::NAN, 100.0), 0.0);
+        assert_eq!(v580_share_of_total_pct(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(v580_share_of_total_pct(f64::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v580_share_of_total_pct(25.0, f64::NAN), 0.0);
+        assert_eq!(v580_share_of_total_pct(25.0, f64::INFINITY), 0.0);
+        assert_eq!(v580_share_of_total_pct(25.0, f64::NEG_INFINITY), 0.0);
+        // 极小 total 叠除 / 叠乘溢出 → 0；极大有限常规不溢出（f64::MAX / f64::MAX → 100）。
+        assert_eq!(v580_share_of_total_pct(25.0, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v580_share_of_total_pct(25.0, 1.0e-308), 0.0);
+        assert_eq!(v580_share_of_total_pct(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v580_share_of_total_pct(f64::MAX, f64::MAX), 100.0);
+        let tiny = v580_share_of_total_pct(1.0, f64::MAX);
+        assert!(tiny.is_finite() && tiny >= 0.0);
     }
 }
