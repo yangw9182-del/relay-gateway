@@ -29,6 +29,7 @@
 //! v0.2.559：边界缺陷修补（1 处）—— 最近调用（calls）卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `(r.width − 4).max(0)`（r.width < 86 时生效），极窄卡下命中框不再越过卡片右缘；常规宽度（r.width ≥ 86）仍为 82，开关位置 / 文案 / 悬停提示与交互不变；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.560：边界缺陷修补（2 处）—— ① 最近调用（calls）「只看失败」开关命中框 / 标签可用宽抽为纯函数 `v560_failonly_geom`，极窄卡（r.width < 16）不再把反转矩形交给 `ui.interact`，右侧链接放不下且卡片左刻度（2.5px）后仍有空间时标签可用宽不再被负预算挡掉，常规宽度（r.width ≥ 86）几何与文案逐像素不变；② 同一卡片右侧迷你滚动条拇指高抽为纯函数 `v560_thumb_h`，轨高不足时拇指不再高出轨顶（极短卡退化），常规高度不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.561：边界缺陷修补（2 处）—— ① 各卡片内容区 body 统一抽为纯函数 `v561_ov_body`（宽 / 高 / body_top 非有限时退化为零矩形，不再把 NaN 坐标传入图表绘制），有限输入与旧公式逐像素一致（高 > 120 底留 20，否则留 2）；② 脚注链接 `link()` 的容纳判据抽为纯函数 `v561_link_fits`，文字宽或卡片宽非有限时视为放不下、走既有整卡 tooltip 兜底（旧版 NaN 宽会继续绘制 NaN 命中框），常规宽度口径（w + 10 ≤ 卡宽）不变。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! v0.2.562：边界缺陷修补（3 处）—— ① 签到概览脚注「今日进度」迷你条宽度预算抽为纯函数 `v562_ck_progress_w`：极窄卡下旧版 `max(nx + 14, bar_x1 − 96)` 会被徽章横坐标 nx 顶穿右缘（轨道越出卡片右缘），现宽度夹到 `(bar_x1 − (nx + 14)).max(0)`，常规宽度（剩余 ≥ 96）仍为 96 / 端点位置逐像素不变，不足 28px 沿用原门槛整条让位；进度填充宽夹到 ≤ 轨道宽（不再出现 `(bw·frac).max(3)` 超出轨道右缘的越界填充）；② 最近调用（calls）行模型名预算抽为纯函数 `v562_calls_name_max`：行宽 / 保留宽非有限时归 0（旧版 NaN 会一路传入 fit_text 产出 NaN 文本布局），常规宽度（≥ 20）与原 `(body.width − 92 − 16 − reserve − 10).max(20)` 逐项一致；失败徽章 / 耗时芯片左缘亦夹到 body 左缘 + 2（极窄卡不再画到 body 左侧外）；③ 环形图例首行语义底纹宽夹到 ≥ 0（极窄体下 `lw − 8 − all_w` 可为负而坐标反转）。三处附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -354,8 +355,12 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         }
                         // 行内极淡语义底纹（仅首行/比例最高行略强调，避免整卡花哨；悬停时让位给悬停染底避免叠加过重）。
                         if i == 0 && frac > 0.0 && lhv < 0.996 {
-                            let rr = Rect::from_min_max(Pos2::new(lx + 4.0, y - row_h * 0.5 + 1.5), Pos2::new(lx + 4.0 + (lw - 8.0 - all_w) * frac, y + row_h * 0.5 - 1.5));
-                            p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, (if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)));
+                            // v0.2.562：底纹水平跨度经 v562_span 夹到 ≥ 0 且有限（极窄 body 下 lw − 8 − all_w 可为负，旧版会画出右缘 < 左缘的反转矩形）。
+                            let span = v562_span(lw - 8.0 - all_w);
+                            if span > 0.0 {
+                                let rr = Rect::from_min_max(Pos2::new(lx + 4.0, y - row_h * 0.5 + 1.5), Pos2::new(lx + 4.0 + span * frac, y + row_h * 0.5 - 1.5));
+                                p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, (if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)));
+                            }
                         }
                         let dc = Pos2::new(lx + 16.0, y);
                         p.circle_filled(dc, 6.0, pt::a(r.color, if dark { 0.20 } else { 0.14 }));
@@ -1293,7 +1298,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let time_w = pt::tw(p, &format!("{ms} ms"), &mf);
         let time_chip_w = time_w + 12.0;
         let right_reserve = if ok { time_chip_w } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
-        let name_max = body.width() - 92.0 - 16.0 - right_reserve - 10.0;
+        // v0.2.562：模型名预算走纯函数 v562_calls_name_max（常规宽度与原式逐像素一致，非有限输入归 0）。
+        let name_max = v562_calls_name_max(body.width(), right_reserve);
         let name = fit_text(p, mfull, name_max.max(20.0), &f);
         // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
         p.text(
@@ -1309,8 +1315,12 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             let time_txt = format!("{ms} ms");
             let tw2 = pt::tw(p, &time_txt, &mf);
             let chip_w = tw2 + 12.0;
-            let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
-            let badge_r = Rect::from_min_size(Pos2::new(time_r.min.x - 6.0 - sw - 12.0, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
+            // v0.2.562：时间芯片 / 失败徽章左缘走 v562_chip_left（贴右缘内缩 6px 不变，极窄行夹到 body 左缘 + 2，不再画到 body 外）。
+            let chip_lo = body.min.x + 2.0;
+            let chip_x = v562_chip_left(chip_lo, body.max.x - 6.0, chip_w);
+            let time_r = Rect::from_min_size(Pos2::new(chip_x, yy - 8.5), Vec2::new(chip_w, 17.0));
+            let badge_x = v562_chip_left(chip_lo, chip_x - 6.0, sw + 12.0);
+            let badge_r = Rect::from_min_size(Pos2::new(badge_x, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
             pt::glow(p, badge_r, 6, Tone::Rose.c500(), if dark { 0.20 } else { 0.12 }, 6);
             pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
             pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
@@ -1322,7 +1332,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         } else {
             // v0.2.530：成功行耗时芯片宽度与上方 right_reserve 共用 time_chip_w（数值与原 rw + 12.0 完全一致）。
             let chip_w = time_chip_w;
-            let time_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - chip_w, yy - 8.5), Vec2::new(chip_w, 17.0));
+            // v0.2.562：同失败行，耗时芯片左缘走 v562_chip_left（常规宽度不变，极窄行夹到 body 左缘 + 2）。
+            let chip_x = v562_chip_left(body.min.x + 2.0, body.max.x - 6.0, chip_w);
+            let time_r = Rect::from_min_size(Pos2::new(chip_x, yy - 8.5), Vec2::new(chip_w, 17.0));
             pt::boxed(
                 p,
                 time_r,
@@ -1345,7 +1357,11 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let thumb_h = v560_thumb_h(track.height(), frac);
         let thumb = Rect::from_min_size(track.min, Vec2::new(track.width(), thumb_h));
         p.rect_filled(thumb, CornerRadius::same(1), pt::a(col.accent, if dark { 0.52 } else { 0.42 }));
-        p.rect_filled(Rect::from_min_size(Pos2::new(thumb.min.x + 0.5, thumb.min.y + 1.0), Vec2::new(1.0, (thumb_h - 2.0).max(1.0))), CornerRadius::same(1), Color32::from_white_alpha(if dark { 60 } else { 120 }));
+        // v0.2.562：拇指内受光高光高度走纯函数 v562_thumb_lit_h（旧版拇指高 0 时仍画 1px 高光越出拇指，现退化为不画；常规高度不变）。
+        let lit_h = v562_thumb_lit_h(thumb_h);
+        if lit_h > 0.0 {
+            p.rect_filled(Rect::from_min_size(Pos2::new(thumb.min.x + 0.5, thumb.min.y + 1.0), Vec2::new(1.0, lit_h)), CornerRadius::same(1), Color32::from_white_alpha(if dark { 60 } else { 120 }));
+        }
     }
 }
 
@@ -1468,16 +1484,19 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let rlw = pt::tw(p, &rlab, &rf);
     let bar_x1 = r.max.x - 4.0 - rlw - 8.0;
     let bar_x0 = (nx + 14.0).max(bar_x1 - 96.0);
+    // v0.2.562：进度条宽走纯函数 v562_ck_progress_w（旧版 max(nx + 14, bar_x1 − 96) 在极窄卡会被 nx 顶穿右缘，轨道越出卡片；常规宽度仍为 96 / 端点不变）。
+    let bar_w = v562_ck_progress_w(nx, bar_x1);
     // v0.2.518：无启用站点（sites <= 0）时不画进度条，避免 0/0 空轨；脚注徽章仍照常显示。
-    if sites > 0.0 && bar_x1 - bar_x0 >= 28.0 && nx + 10.0 < bar_x0 {
-        let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_x1 - bar_x0, 5.0));
+    if sites > 0.0 && bar_w >= 28.0 && nx + 10.0 < bar_x0 {
+        let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_w, 5.0));
         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.11 } else { 0.075 }));
         p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })));
         // v0.2.515：轨道补细描边，与运维表健康度迷你条 / 输入框内描边同一玻璃语言，浅色下轨道边界更清晰。
         p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, if dark { 0.58 } else { 0.50 })), StrokeKind::Inside);
         let frac = (ok_today / sites).clamp(0.0, 1.0) as f32;
         if frac > 0.0 {
-            let fw = (track.width() * frac).max(3.0);
+            // v0.2.562：填充宽夹到 ≤ 轨道宽（极窄轨轨道宽 28~29px 时旧版 max(3) 不会越界，但仍统一走 v562_span 防 NaN / 负宽）。
+            let fw = v562_span((track.width() * frac).max(3.0)).min(track.width());
             let fr = Rect::from_min_size(track.min, Vec2::new(fw, track.height()));
             let gcol = if failing > 0.0 { Tone::Amber.c500() } else { Tone::Green.c500() };
             if frac >= 0.999 {
@@ -1927,6 +1946,45 @@ fn v561_link_fits(w: f32, r_width: f32) -> bool {
     w.is_finite() && r_width.is_finite() && w + 10.0 <= r_width
 }
 
+/// v0.2.562：非负有限跨度 —— 非有限或 ≤ 0 归 0（用于图表底纹 / 进度填充等自绘矩形宽，避免负宽或 NaN 坐标）。
+fn v562_span(w: f32) -> f32 {
+    if w.is_finite() && w > 0.0 { w } else { 0.0 }
+}
+
+/// v0.2.562：签到概览脚注「今日进度」迷你条宽度 —— 右端 bar_x1 固定（右对齐计数左侧 8px），左端 = max(nx + 14, bar_x1 − 96)；
+/// 宽度 = bar_x1 − 左端，常规宽度（bar_x1 − (nx + 14) ≥ 96）恒为 96；极窄卡夹到 ≥ 0（旧版可为负 / 轨道伸到卡片右缘外）；非有限输入归 0。
+fn v562_ck_progress_w(nx: f32, bar_x1: f32) -> f32 {
+    let nx = if nx.is_finite() { nx } else { 0.0 };
+    let b1 = if bar_x1.is_finite() { bar_x1 } else { 0.0 };
+    let room = v562_span(b1 - (nx + 14.0));
+    room.min(96.0)
+}
+
+/// v0.2.562：最近调用（calls）行模型名可用宽 —— 行宽 − 92（时间列 + 模型起笔）− 16 − 右侧芯片保留宽 − 10；非有限输入归 0。
+fn v562_calls_name_max(body_w: f32, right_reserve: f32) -> f32 {
+    if !body_w.is_finite() || !right_reserve.is_finite() {
+        return 0.0;
+    }
+    body_w - 92.0 - 16.0 - right_reserve - 10.0
+}
+
+/// v0.2.562：右侧芯片 / 徽章左缘 —— 旧式右锚（右界 − 芯片宽）贴右缘内缩 6px，极窄行夹到行左缘 + 2（lo），
+/// 不再画到 body 左侧外；非有限输入归 lo。
+fn v562_chip_left(lo: f32, right_edge: f32, w: f32) -> f32 {
+    if !lo.is_finite() || !right_edge.is_finite() || !w.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    (right_edge - w).max(lo)
+}
+
+/// v0.2.562：迷你滚动条拇指内受光高光高 —— 拇指高 > 4 时为 拇指高 − 2，否则 0（拇指高 0~4 时旧版 max(1) 越出拇指，现不画）；非有限归 0。
+fn v562_thumb_lit_h(thumb_h: f32) -> f32 {
+    if !thumb_h.is_finite() || thumb_h <= 4.0 {
+        return 0.0;
+    }
+    thumb_h - 2.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2054,5 +2112,53 @@ mod tests {
         assert!(!v561_link_fits(f32::NAN, f32::NAN));
         assert!(!v561_link_fits(f32::INFINITY, 200.0));
         assert!(!v561_link_fits(60.0, f32::NEG_INFINITY));
+    }
+
+    #[test]
+    fn v562_span_and_ck_progress() {
+        // 跨度：正有限原样，0 / 负 / 非有限归 0。
+        assert_eq!(v562_span(12.0), 12.0);
+        assert_eq!(v562_span(0.0), 0.0);
+        assert_eq!(v562_span(-3.0), 0.0);
+        assert_eq!(v562_span(f32::NAN), 0.0);
+        assert_eq!(v562_span(f32::INFINITY), 0.0);
+        // 签到进度条常规：nx = 10, bar_x1 = 300 → room = 300 − 24 = 276 → min(276, 96) = 96。
+        assert_eq!(v562_ck_progress_w(10.0, 300.0), 96.0);
+        // 临界：bar_x1 − (nx + 14) = 96 → nx = 90, bar_x1 = 200 → 96。
+        assert_eq!(v562_ck_progress_w(90.0, 200.0), 96.0);
+        // 略窄：nx = 100, bar_x1 = 200 → room = 200 − 114 = 86 → 86。
+        assert_eq!(v562_ck_progress_w(100.0, 200.0), 86.0);
+        // 极窄：nx = 290, bar_x1 = 300 → room = 300 − 304 < 0 → 0（旧版 bar_x1 − bar_x0 为负，轨道右缘被顶穿）。
+        assert_eq!(v562_ck_progress_w(290.0, 300.0), 0.0);
+        // 非有限输入归 0。
+        assert_eq!(v562_ck_progress_w(f32::NAN, 300.0), 0.0);
+        assert_eq!(v562_ck_progress_w(10.0, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn v562_calls_geom_helpers() {
+        // 模型名预算：行宽 360、保留宽 70 → 360 − 92 − 16 − 70 − 10 = 172。
+        assert_eq!(v562_calls_name_max(360.0, 70.0), 172.0);
+        // 极窄行宽 120、保留宽 70 → −68（调用处再 .max(20.0)，与旧版一致）。
+        assert_eq!(v562_calls_name_max(120.0, 70.0), -68.0);
+        // 非有限归 0（旧版 NaN 会传入 fit_text）。
+        assert_eq!(v562_calls_name_max(f32::NAN, 70.0), 0.0);
+        assert_eq!(v562_calls_name_max(360.0, f32::NAN), 0.0);
+        assert_eq!(v562_calls_name_max(f32::INFINITY, 70.0), 0.0);
+        // 芯片左缘：常规（lo = 12, right_edge = 300, w = 60）→ 240；恰好贴左缘（w = 288）→ 12。
+        assert_eq!(v562_chip_left(12.0, 300.0, 60.0), 240.0);
+        assert_eq!(v562_chip_left(12.0, 300.0, 288.0), 12.0);
+        // 极窄（w = 320 > 288）→ 夹到 lo = 12（旧版 −20，画到 body 左侧外）。
+        assert_eq!(v562_chip_left(12.0, 300.0, 320.0), 12.0);
+        // 非有限输入归 lo。
+        assert_eq!(v562_chip_left(12.0, f32::NAN, 60.0), 12.0);
+        assert_eq!(v562_chip_left(12.0, 300.0, f32::NAN), 12.0);
+        // 拇指内受光高光：100 → 98；5 → 3；4 / 0 / 负 / 非有限 → 0（不画）。
+        assert_eq!(v562_thumb_lit_h(100.0), 98.0);
+        assert_eq!(v562_thumb_lit_h(5.0), 3.0);
+        assert_eq!(v562_thumb_lit_h(4.0), 0.0);
+        assert_eq!(v562_thumb_lit_h(0.0), 0.0);
+        assert_eq!(v562_thumb_lit_h(-1.0), 0.0);
+        assert_eq!(v562_thumb_lit_h(f32::NAN), 0.0);
     }
 }

@@ -109,7 +109,9 @@ fn host_of(base: &str) -> String {
     } else {
         host.split(':').next().unwrap_or("").to_string()
     };
-    host.trim().to_ascii_lowercase()
+    // v0.2.562：FQDN 末尾的点（`example.com.`）与 `example.com` 是同一宿主，统一去掉；
+    // 无尾点的正常主机名逐字节不变。
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// 注册域：去掉协议与端口后取最后两段。
@@ -3186,5 +3188,20 @@ mod tests {
         assert_eq!(data.len(), 3500);
         assert!(!data.contains_key("k0000"), "ts=0 且 key 最小的 k0000 应被淘汰");
         assert!(data.contains_key("zzz"), "同 ts 下 key 更大的 zzz 保留");
+    }
+
+    // ---------- v0.2.562：host_of 去 FQDN 尾点 ----------
+
+    #[test]
+    fn v562_host_of_trims_trailing_dot_and_keeps_normal_hosts() {
+        assert_eq!(host_of("https://api.example.com:8443/v1"), "api.example.com");
+        assert_eq!(host_of("  HTTPS://Example.COM/path  "), "example.com");
+        assert_eq!(host_of("user:pw@host.example.com:443"), "host.example.com");
+        assert_eq!(host_of("https://[::1]:8080/x"), "[::1]");
+        assert_eq!(host_of("https://example.com./v1"), "example.com");
+        assert_eq!(host_of("example.com."), "example.com");
+        assert_eq!(host_of(""), "");
+        // site_reg 同样跟随去尾点。
+        assert_eq!(site_reg("https://api.example.com./v1"), "example.com");
     }
 }

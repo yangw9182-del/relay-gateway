@@ -14,6 +14,13 @@
 //! - 条形图（hbar）悬停浮层第二行文本拼装抽成纯函数 hbar_tip_base（百分比行 / 带 share 计数行 / 其余计数行三档），
 //!   hbar 改走该函数：常规有限输入与旧内联逐位一致；无入参算术，仅把分支逻辑集中以便单测覆盖；
 //! - 新增纯逻辑单测 2 项 v561_vbar_x_every_bounds / v561_hbar_tip_base_branches，不引入 egui 运行期依赖。
+//! v0.2.562：图表第六十六轮低风险打磨（复核 v0.2.561 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
+//! - 复核 v0.2.561 未回退：vbar_x_every（约 L2570）、hbar_tip_base（约 L1013）均在原位、行为不变；
+//! - 柱状图 Y 轴刻度槽宽抽成纯函数 vbar_gutter（宽 ≥ 150px 时 (tick_w + 9) 夹在 24–46px，否则 0；tick_w 为 NaN 时回落 24px，
+//!   不再把 NaN gutter 带进 plot 左缘 / 刻度坐标）；vbar 改走该函数，常规有限 tick_w 逐位不变；
+//! - 柱状图峰值胶囊初始落位抽成纯函数 vbar_pill_place（横向按胶囊半宽 + 1px 气口夹在 rect 内，纵向 base_y − h − 10 不低于
+//!   rect 顶边内半胶囊 + 1px）；vbar 预扫与正式绘制两处重复表达式统一走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v562_vbar_gutter_bounds / v562_vbar_pill_place_bounds，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：donut_angle_rel（约 L2034-2040）、donut_seg_hit（约 L2044-2046）、plot_hover_hit 均在原位、行为不变；
 //! - 柱状图悬停列下标折算抽成纯函数 vbar_hover_col（约 L2736-2745），vbar 改走该函数：n == 0、slot 非正 / 非有限、
@@ -1490,7 +1497,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let f_ax = pt::mono_font(9.0);
     // Y 轴槽宽随刻度文本自适应（窄布局直接隐藏刻度以让出柱区宽度）
     let tick_w = ticks.last().map(|t| pt::tw(p, &crate::paint::fmt_compact(*t), &f_ax)).unwrap_or(18.0);
-    let gutter = if rect.width() >= 150.0 { (tick_w + 9.0).clamp(24.0, 46.0) } else { 0.0 };
+    // v0.2.562：Y 轴刻度槽宽走纯函数 vbar_gutter（常规逐位一致；tick_w 为 NaN 回落 24px）。
+    let gutter = vbar_gutter(rect.width(), tick_w);
     let plot = Rect::from_min_max(Pos2::new(rect.min.x + gutter, top_y), Pos2::new(rect.max.x, base_y));
     let plot_h = plot.height();
     // 网格与 Y 轴刻度
@@ -1656,9 +1664,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
             let pill_h = 13.0;
             let cx = plot.min.x + slot * (pi as f32 + 0.5);
-            let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
             let h = vbar_bar_h(vals[pi], axis_max, plot_h);
-            let mut ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
+            // v0.2.562：胶囊初始落位走纯函数 vbar_pill_place（与正式绘制分支同源，常规逐位一致）。
+            let p0 = vbar_pill_place(rect, cx, pill_w, pill_h, base_y, h);
+            let lx = p0.x;
+            let mut ly = p0.y;
             for _ in 0..4 {
                 let cand = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
                 let hit = bar_rects.iter().any(|(bi, br)| {
@@ -1767,8 +1777,10 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     // v0.2.509：胶囊宽度受图表矩形约束（极窄卡不越界），并与相邻高柱做纵向避让（上移最多 4 档）。
                     let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
                     let pill_h = 13.0;
-                    let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
-                    let mut ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
+                    // v0.2.562：胶囊初始落位走纯函数 vbar_pill_place（常规逐位一致）。
+                    let p0 = vbar_pill_place(rect, cx, pill_w, pill_h, base_y, h);
+                    let lx = p0.x;
+                    let mut ly = p0.y;
                     for _ in 0..4 {
                         let cand = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
                         let hit = bar_rects.iter().any(|(bi, br)| {
@@ -2561,6 +2573,28 @@ fn axis_x_last_fits(gap_px: f32, prev_is_first: bool, prev_w: f32, tw_last: f32)
     } else {
         gap_px >= prev_w * 0.5 + tw_last + 6.0
     }
+}
+
+/// v0.2.562：柱状图 Y 轴刻度槽宽（纯逻辑，便于单测）—— 宽 ≥ 150px 时 (tick_w + 9) 夹在 24–46px，否则 0（隐藏刻度）；
+/// tick_w 为 NaN 时回落最小槽宽 24px（旧内联会把 NaN 带进 plot 左缘与刻度坐标）；±Inf 经 clamp 仍得 24 / 46，常规有限值逐位一致。
+fn vbar_gutter(rect_w: f32, tick_w: f32) -> f32 {
+    if rect_w >= 150.0 {
+        if tick_w.is_nan() {
+            24.0
+        } else {
+            (tick_w + 9.0).clamp(24.0, 46.0)
+        }
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.562：柱状图峰值胶囊初始落位（纯逻辑，便于单测）—— 横向按胶囊半宽 + 1px 气口夹在 rect 内（反向时回退左内缘），
+/// 纵向取 base_y − h − 10 与 rect 顶边内半胶囊 + 1px 的较大值。vbar 预扫 / 正式绘制两处共用，常规有限输入逐位不变。
+fn vbar_pill_place(rect: Rect, cx: f32, pill_w: f32, pill_h: f32, base_y: f32, h: f32) -> Pos2 {
+    let lx = cx.clamp(rect.min.x + pill_w * 0.5 + 1.0, (rect.max.x - pill_w * 0.5 - 1.0).max(rect.min.x + pill_w * 0.5 + 1.0));
+    let ly = (base_y - h - 10.0).max(rect.min.y + pill_h * 0.5 + 1.0);
+    Pos2::new(lx, ly)
 }
 
 /// v0.2.561：柱状图 X 轴时间标签抽稀步长（纯逻辑，便于单测）—— ceil((lw + 14) / max(slot, 1))，结果至少为 1。
@@ -4193,5 +4227,38 @@ mod tests {
         // 计数行无 share：占峰值按 {pct:.0} 四舍五入取整。
         assert_eq!(hbar_tip_base(false, "12", None, 50.0), "12  ·  占峰值 50%");
         assert_eq!(hbar_tip_base(false, "12", None, 33.6), "12  ·  占峰值 34%");
+    }
+
+    #[test]
+    fn v562_vbar_gutter_bounds() {
+        // vbar_gutter(rect_w, tick_w)：rect_w < 150 → 0；否则 (tick_w + 9).clamp(24, 46)，tick_w 为 NaN 回落 24。
+        assert_eq!(vbar_gutter(150.0, 18.0), 27.0);
+        assert_eq!(vbar_gutter(300.0, 10.0), 24.0);
+        assert_eq!(vbar_gutter(300.0, 30.0), 39.0);
+        assert_eq!(vbar_gutter(300.0, 60.0), 46.0);
+        assert_eq!(vbar_gutter(149.9, 30.0), 0.0);
+        assert_eq!(vbar_gutter(0.0, 30.0), 0.0);
+        // NaN 槽宽：宽达标回落 24（旧内联 NaN 透传），宽不达标仍隐藏；+Inf / −Inf 经 clamp 得 46 / 24。
+        assert_eq!(vbar_gutter(200.0, f32::NAN), 24.0);
+        assert_eq!(vbar_gutter(100.0, f32::NAN), 0.0);
+        assert_eq!(vbar_gutter(200.0, f32::INFINITY), 46.0);
+        assert_eq!(vbar_gutter(200.0, f32::NEG_INFINITY), 24.0);
+    }
+
+    #[test]
+    fn v562_vbar_pill_place_bounds() {
+        // rect = [0, 200] × [10, 130]；cx 100、胶囊 40×13、基线 130、柱高 50 → lx = clamp(100, 21, 179) = 100；ly = max(130 − 50 − 10, 17.5) = 70。
+        let rect = Rect::from_min_max(Pos2::new(0.0, 10.0), Pos2::new(200.0, 130.0));
+        assert_eq!(vbar_pill_place(rect, 100.0, 40.0, 13.0, 130.0, 50.0), Pos2::new(100.0, 70.0));
+        // 靠左 / 靠右越界：cx 5 → 21；cx 195 → 179（左右各留半胶囊 + 1px 气口）。
+        assert_eq!(vbar_pill_place(rect, 5.0, 40.0, 13.0, 130.0, 50.0), Pos2::new(21.0, 70.0));
+        assert_eq!(vbar_pill_place(rect, 195.0, 40.0, 13.0, 130.0, 50.0), Pos2::new(179.0, 70.0));
+        // 高柱：base_y − h − 10 = 130 − 120 − 10 = 0 < 顶边内半胶囊 + 1 = 17.5 → 17.5。
+        assert_eq!(vbar_pill_place(rect, 100.0, 40.0, 13.0, 130.0, 120.0), Pos2::new(100.0, 17.5));
+        // 极窄 rect（宽 20 < 胶囊宽 40）：横向回退到左内缘 min.x + 半胶囊 + 1 = 21。
+        let narrow = Rect::from_min_max(Pos2::new(0.0, 10.0), Pos2::new(20.0, 130.0));
+        assert_eq!(vbar_pill_place(narrow, 10.0, 40.0, 13.0, 130.0, 50.0), Pos2::new(21.0, 70.0));
+        // 柱高 0：ly = max(120, 17.5) = 120。
+        assert_eq!(vbar_pill_place(rect, 100.0, 40.0, 13.0, 130.0, 0.0), Pos2::new(100.0, 120.0));
     }
 }

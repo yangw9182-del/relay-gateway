@@ -573,8 +573,12 @@ fn aux_entries(v: &Value) -> Vec<(String, Value)> {
             .iter()
             .filter_map(|x| {
                 let obj = x.as_object()?;
-                let name = obj.get("name")?.as_str()?.to_string();
-                Some((name, x.clone()))
+                // v0.2.562：list 形态的 name 先去首尾空白，空白名丢弃；无空白非空 name 逐字节不变。
+                let name = obj.get("name")?.as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name.to_string(), x.clone()))
             })
             .collect(),
         _ => Vec::new(),
@@ -3641,5 +3645,34 @@ mod tests {
         assert!(login_why_human(
             &serde_json::json!({"kind": null, "msg": "滑块验证"})
         ));
+    }
+
+    // ---------- v0.2.562：aux_entries list 形态 name trim/丢空白 ----------
+
+    #[test]
+    fn v562_aux_entries_trims_list_names_and_drops_blank_names() {
+        let arr = serde_json::json!([
+            {"name": "site_a", "day": "2026-12-28", "v": 1},
+            {"name": "  site_b  ", "day": "2026-12-28"},
+            {"name": "   ", "day": "2026-12-28"},
+            {"name": "", "day": "2026-12-28"},
+            {"name": 42},
+            {"day": "2026-12-28"},
+            "not-an-object"
+        ]);
+        let entries = aux_entries(&arr);
+        let keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(keys, vec!["site_a".to_string(), "site_b".to_string()]);
+        // 原始条目内容不被改写（仍保留原始 name 文本）。
+        assert_eq!(
+            entries[1].1.get("name").and_then(Value::as_str),
+            Some("  site_b  ")
+        );
+        // dict 形态与标量输入口径不变。
+        let dict = serde_json::json!({"a": {"day": "x"}, "b": {"day": "y"}});
+        let mut dict_keys: Vec<String> = aux_entries(&dict).into_iter().map(|(k, _)| k).collect();
+        dict_keys.sort();
+        assert_eq!(dict_keys, vec!["a".to_string(), "b".to_string()]);
+        assert!(aux_entries(&serde_json::json!("x")).is_empty());
     }
 }

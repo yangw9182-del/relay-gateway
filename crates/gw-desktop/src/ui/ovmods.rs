@@ -14,6 +14,14 @@
 //! - ops 瓦片宽 / 高抽成纯函数 ops_tile_geom（cols 至少按 1 计；宽 = floor((avail_w − gap×(cols−1)) / cols) 下限 16px；
 //!   高 = floor((avail_h − gap×(rows−1)) / rows) 夹在 26–52px；avail_w / avail_h 非有限时回落下限，不拖出 NaN 宽高）；
 //! - 新增纯逻辑单测 2 项 v561_traffic_foot_budgets_bounds / v561_ops_tile_geom_bounds，不引入 egui 运行期依赖。
+//! v0.2.562：图表第六十六轮低风险打磨（复核 v0.2.561 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.561 未回退：traffic_foot_ok_budget（约 L1340）、traffic_foot_show_last（约 L1346）、traffic_foot_left_max（约 L1352）、
+//!   ops_tile_geom（约 L1363）均在原位、行为不变；
+//! - traffic 明细悬停浮层首行左右列预算抽成纯函数 traffic_tip_half_l / traffic_tip_half_r（左 = (w − 16) × 0.42 夹在 [30, 右列可得宽]，
+//!   右 = (w − 16) × 0.54 夹在 [40, 剩余宽 − 左列 − 2] 下限 16；w 为 NaN 时回落 16px，不再把 NaN 带进 fit_text 预算与文字位置），
+//!   traffic 明细浮层改走两函数，常规有限输入逐位不变；
+//! - ops 网格列数抽成纯函数 ops_grid_cols（宽 ≥ 880 → 6、≥ 560 → 3、其余 2；NaN 比较恒 false 回落 2 列），ops 改走该函数，常规宽度逐位不变；
+//! - 新增纯逻辑单测 2 项 v562_traffic_tip_half_budgets / v562_ops_grid_cols_bounds，不引入 egui 运行期依赖。
 //! v0.2.559：图表第六十三轮低风险打磨（复核 v0.2.558 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.558 未回退：pct_clamp（约 L1182-1189）、traffic_tip_w / traffic_tip_h（约 L1228-1236）、detail_row_hit / detail_sep_fits /
 //!   detail_tip_cmp_fits（约 L1240-1253）、sla_share_rest（约 L1257-1259）、sla_fail_show（约 L1264-1271）均在原位、行为不变；
@@ -1367,6 +1375,35 @@ fn ops_tile_geom(avail_w: f32, avail_h: f32, cols: usize, rows: usize, gap: f32)
     (bw, bh)
 }
 
+/// v0.2.562：traffic 明细悬停浮层首行左列（时间）预算（纯逻辑，便于单测）—— (w − 16) × 0.42 夹在 [30, max(w − 16 − 20, 16)]；
+/// w 为 NaN 时回落最小内宽 16px（旧内联 NaN 预算会带进 fit_text 与文字坐标）；常规有限输入与旧内联逐位一致。
+fn traffic_tip_half_l(w: f32) -> f32 {
+    if w.is_nan() {
+        return 16.0;
+    }
+    ((w - 16.0) * 0.42).max(30.0).min((w - 16.0 - 20.0).max(16.0))
+}
+
+/// v0.2.562：traffic 明细悬停浮层首行右列（总数）预算（纯逻辑，便于单测）—— 与 traffic_tip_half_l 配套：
+/// (w − 16) × 0.54 夹在 [40, max(w − 16 − half_l − 2, 16)]；w 为 NaN 时回落 16px；常规有限输入与旧内联逐位一致。
+fn traffic_tip_half_r(w: f32, half_l: f32) -> f32 {
+    if w.is_nan() {
+        return 16.0;
+    }
+    ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0))
+}
+
+/// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
+fn ops_grid_cols(avail_w: f32) -> usize {
+    if avail_w >= 880.0 {
+        6
+    } else if avail_w >= 560.0 {
+        3
+    } else {
+        2
+    }
+}
+
 // ---------------------------------------------------------------- 请求吞吐趋势（traffic）
 
 /// v0.2.505：明细视图列宽自适应预算（纯逻辑，便于 260–420px 窄卡片回归）。
@@ -2207,9 +2244,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let tf = pt::ui_font(10.3);
                 let bf = pt::bold_font(10.8);
                 // v0.2.505：首行 / 第 3 行两侧读数按可用宽度 fit_text 截断，窄浮层（96–130px）下不再互相压盖。
-                let half_l = ((w - 16.0) * 0.42).max(30.0).min((w - 16.0 - 20.0).max(16.0));
+                // v0.2.562：首行左右列预算走纯函数 traffic_tip_half_l / traffic_tip_half_r（常规逐位一致；w 为 NaN 回落 16px）。
+                let half_l = traffic_tip_half_l(w);
                 // v0.2.513：极窄浮层（w < 96px）下失败列预算不得超过「总宽 − 左边距 − 成功列 − 2px 气口」，避免左右两份读数在中间叠字。
-                let half_r = ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0));
+                let half_r = traffic_tip_half_r(w, half_l);
                 let time_raw = fit_text(p, &fmt_hm(b.0), half_l, &tf);
                 let time_s: String = if pt::tw(p, &time_raw, &tf) <= half_l { time_raw } else { String::new() };
                 let tot_raw = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
@@ -3147,7 +3185,8 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
     let gy0 = r.min.y + 4.0;
     let avail_w = r.width();
     let avail_h = r.max.y - gy0;
-    let cols = if avail_w >= 880.0 { 6 } else if avail_w >= 560.0 { 3 } else { 2 };
+    // v0.2.562：网格列数走纯函数 ops_grid_cols（常规宽度逐位一致；NaN 回落 2 列）。
+    let cols = ops_grid_cols(avail_w);
     let gap = 8.0;
     let rows = (6 + cols - 1) / cols;
     // v0.2.533：极窄卡（avail_w < 128px 两列）旧式 60px 下限使两列瓦片总宽 128 越出右缘；下限放宽到 16px
@@ -3717,5 +3756,43 @@ mod tests {
         // 非有限可用宽 / 高显式回落到下限 16 / 26。
         assert_eq!(ops_tile_geom(f32::NAN, 100.0, 2, 3, 8.0), (16.0, 28.0));
         assert_eq!(ops_tile_geom(300.0, f32::NAN, 2, 3, 8.0), (146.0, 26.0));
+    }
+
+    #[test]
+    fn v562_traffic_tip_half_budgets() {
+        // 常规 w = 96：内宽 80；half_l = clamp(80 × 0.42 = 33.6, 30, max(60, 16) = 60) = 33.6；half_r = clamp(80 × 0.54 = 43.2, 40, max(80 − 33.6 − 2 = 44.4, 16)) = 43.2。
+        let w = 96.0f32;
+        let l = traffic_tip_half_l(w);
+        let r = traffic_tip_half_r(w, l);
+        assert!((l - 33.6).abs() < 1e-5);
+        assert!((r - 43.2).abs() < 1e-5);
+        // w = 60：内宽 44；half_l = clamp(44 × 0.42 = 18.48, 30, max(24, 16) = 24) = 24；half_r = clamp(44 × 0.54 = 23.76, 40, max(44 − 24 − 2 = 18, 16)) = 18。
+        let l60 = traffic_tip_half_l(60.0);
+        assert_eq!(l60, 24.0);
+        assert_eq!(traffic_tip_half_r(60.0, l60), 18.0);
+        // w = 40：内宽 24；half_l = clamp(10.08, 30, max(4, 16) = 16) → 桶下限 30 大于上限 16：max(30) 后 min(16) = 16；half_r = clamp(12.96, 40, max(24 − 16 − 2 = 6, 16)) = 16。
+        assert_eq!(traffic_tip_half_l(40.0), 16.0);
+        assert_eq!(traffic_tip_half_r(40.0, 16.0), 16.0);
+        // w = 0：内宽 −16；half_l 上限 (…−20) 与 16 取大 = 16 → 16；half_r 同样 16。
+        assert_eq!(traffic_tip_half_l(0.0), 16.0);
+        assert_eq!(traffic_tip_half_r(0.0, 16.0), 16.0);
+        // w 为 NaN：显式回落 16px，不向 fit_text 传递 NaN 预算。
+        assert_eq!(traffic_tip_half_l(f32::NAN), 16.0);
+        assert_eq!(traffic_tip_half_r(f32::NAN, 16.0), 16.0);
+    }
+
+    #[test]
+    fn v562_ops_grid_cols_bounds() {
+        // ops_grid_cols(avail_w)：≥ 880 → 6；≥ 560 → 3；其余 2；恰在门槛上归宽档。
+        assert_eq!(ops_grid_cols(900.0), 6);
+        assert_eq!(ops_grid_cols(880.0), 6);
+        assert_eq!(ops_grid_cols(879.9), 3);
+        assert_eq!(ops_grid_cols(560.0), 3);
+        assert_eq!(ops_grid_cols(559.9), 2);
+        assert_eq!(ops_grid_cols(300.0), 2);
+        assert_eq!(ops_grid_cols(0.0), 2);
+        assert_eq!(ops_grid_cols(-100.0), 2);
+        // NaN 比较恒 false → 回落 2 列。
+        assert_eq!(ops_grid_cols(f32::NAN), 2);
     }
 }

@@ -36,6 +36,7 @@
 //! - v0.2.559：边界缺陷修补（3 处）—— ① 规格行（spec_rows）与设置页系统信息规格行（同款自绘行）右对齐值列预算由固定 66% 行宽改为 `min(66% 行宽, 行宽 − 键名实测宽 − 10)`（下限 0，旧版 66% 未让键名，极窄卡下值会压到左侧键名上）；常规宽度（键名 + 8 + 66% ≤ 行宽）预算仍为 66%，截断结果与位置逐像素不变。② 生态页来源统计行（byp）供应商名称预算补按右侧「N 次 · x%」元信息实测宽收敛（行右锚点 − 30 左缘再留 8px 间隙），极窄卡下长名不再伸到元信息下方；常规宽度 42% 预算更紧时截断结果不变。③ 总览「最近调用」卡片「只看失败」开关命中框宽 82 收紧到卡片可用宽 `r.width − 4`，极窄卡下不再越过卡片右缘（extra.rs，常规宽度仍为 82）；沿用既有 Id 与 tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.560：边界缺陷修补（3 处）—— ① 右对齐截断 fit_right / fit_text_right 补 NaN 预算守卫（旧版 `maxw = NaN` 时比较全 false，一路落到兜底返回「…」越过列界）；现直接返回空串，其余有限 / 无穷输入行为不变。② 规格行（spec_rows）与设置页系统信息规格行的值列预算公式抽为纯函数 `v560_spec_val_bud`，行宽 / 键宽非有限时归 0（不绘制值），常规宽度公式逐像素不变。③ 信息芯片 kv 值宽预算 `(available_width − 64).clamp(0, 520)` 抽为纯函数 `v560_kv_max_v`，可用宽为 NaN 时归 0（旧版 clamp 对 NaN 原样返回 NaN，超长值不会被截断）；常规宽度不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.561：边界缺陷修补（3 处）—— ① 分页条右侧三键几何抽为纯函数 `v561_pager_keys`：极窄容器（宽 < 232）下按钮宽 / 间距按比例收紧、页码胶囊宽不再为负（旧版 `72` 固定宽 + 固定偏移在极窄条上会把页码胶囊推到条左缘外），常规宽度（≥ 232）仍为 64 / 6 / 72 逐像素不变；② 下拉弹层宽抽为纯函数 `v561_pop_w`，按钮宽与最长选项宽非有限时归 0（旧版 NaN 会传入弹层宽度），常规宽度与 360 上限口径不变；③ 左上角余光 `glass_corner_grad` 增加退化守卫纯函数 `v561_corner_grad_ok`，宽 / 高 / 透明度任一非有限时返回 None（旧版 NaN 会生成 NaN 顶点网格），有限输入口径与旧版门槛逐项一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.562：边界缺陷修补（4 处）—— ① 卡片受光渐变 `glass_sheen` 与底部受光线 `glass_bottom_lit` 共用退化守卫纯函数 `v562_glass_degen`：宽 / 高（或深度）/ 透明度任一非有限时返回 None（旧版 NaN 门槛比较为 false 会放行并产出 NaN 顶点网格），有限输入门槛逐项不变；`soft_bloom` 光环同补非有限守卫（NaN rx / ry / alpha 放行后每个扇面顶点都是 NaN），常规调用不变。② 分页条三键落位抽为纯函数 `v562_pager_chip_slot`：极窄条下页码胶囊左缘不再小于条左缘（旧版 chip_x 可被推到 rect.min.x − 8 之外，胶囊与「上一页」键同时越出底托左侧），常规宽度（≥ 232）偏移与原式逐像素一致；页码主数字预算下限 1（不再向 fit_text 传入 ≤ 0 的负预算）。③ 下拉按钮当前值文字预算抽为纯函数 `v562_dd_label_w`：按钮宽过窄 / 非有限时预算夹到 0（旧版经 ov::fit_text 传 ≤ 0 预算，返回「…」越出按钮右缘），常规宽度（≥ 32）预算与原 `width − 12 − 20` 一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2797,10 +2798,17 @@ impl eframe::App for NativeApp {
 // 通用小部件
 // =====================================================================
 
+/// v0.2.562：自绘玻璃网格（受光渐变 / 底部受光线 / 径向光斑）退化守卫 —— 宽、高（或半径）或透明度任一非有限时返回 true（调用处跳过绘制）；
+/// 有限输入恒为 false，原门槛（宽 / 高 / α 阈值）仍由各调用处逐项判定，常规绘制行为不变。
+fn v562_glass_degen(w: f32, h: f32, depth_or_alpha2: f32, alpha: f32) -> bool {
+    !w.is_finite() || !h.is_finite() || !depth_or_alpha2.is_finite() || !alpha.is_finite()
+}
+
 /// 卡片内侧顶部柔光渐变（3 行网格：顶边按圆角内收、中段柔和过渡、底部完全透明）。
 /// 与概览卡片同一套玻璃光影语言；返回 Shape 以便插入 Frame 背景之后、内容之前的槽位。
 fn glass_sheen(r: Rect, cr: u8, top: Color32, depth: f32) -> Option<egui::Shape> {
-    if depth <= 2.0 || r.width() <= 24.0 || top.a() == 0 {
+    // v0.2.562：退化守卫抽为纯函数 v562_glass_degen（有限输入门槛逐项不变，非有限宽 / 高 / 深度不再产出 NaN 顶点）。
+    if v562_glass_degen(r.width(), r.height(), depth, top.a() as f32) || depth <= 2.0 || r.width() <= 24.0 || top.a() == 0 {
         return None;
     }
     let rows: [(f32, f32, f32); 3] = [(0.0, cr as f32 * 0.85, 1.0), (0.36, cr as f32 * 0.42, 0.40), (1.0, 0.0, 0.0)];
@@ -2826,7 +2834,8 @@ fn glass_sheen(r: Rect, cr: u8, top: Color32, depth: f32) -> Option<egui::Shape>
 
 /// 底部内侧受光发丝线（中间亮、两端渐隐，仅 1px 高）。
 fn glass_bottom_lit(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui::Shape> {
-    if r.width() <= 36.0 || r.height() <= 10.0 || alpha <= 0.004 {
+    // v0.2.562：同 glass_sheen 的退化守卫（非有限宽 / 高 / 透明度直接返回 None，旧版 NaN 比较为 false 会生成 NaN 网格）。
+    if v562_glass_degen(r.width(), r.height(), 3.0, alpha) || r.width() <= 36.0 || r.height() <= 10.0 || alpha <= 0.004 {
         return None;
     }
     let h = (cr as f32).max(2.0).min(r.width() * 0.3);
@@ -2915,6 +2924,10 @@ fn glass_corner_grad(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui
 /// 柔和径向光斑（两圈扇面：中心亮核 → 中圈淡化 → 外圈透明）。用于页头标题光晕。
 #[allow(clippy::too_many_arguments)]
 fn soft_bloom(p: &Painter, clip_r: Rect, center: Pos2, rx: f32, ry: f32, color: Color32, alpha: f32, segs: usize) {
+    // v0.2.562：非有限 rx / ry / alpha 或中心坐标直接返回（旧版 NaN 门槛比较全 false 会放行，每个扇面顶点都变 NaN）。
+    if v562_glass_degen(rx, ry, alpha, 1.0) || !center.x.is_finite() || !center.y.is_finite() {
+        return;
+    }
     if alpha <= 0.004 || rx <= 0.5 || ry <= 0.5 || segs < 3 {
         return;
     }
@@ -4178,6 +4191,28 @@ fn v561_pager_keys(rect_w: f32) -> (f32, f32, f32, f32) {
     }
 }
 
+/// v0.2.562：分页条三键左缘 —— 返回 (下一页键 x, 上一页键 x, 页码胶囊 x)。
+/// 先按旧式从右往左排（next = 条右缘 − 8 − pw，prev = next − gap − pw，chip = prev − gap − chip_w）；
+/// 若页码胶囊左缘越过条左缘 + 8（8 + 2·pw + 2·gap + chip_w > 条宽），三键整组右移 t = clamp(8 − rel_chip, 0, 8)
+/// （t ≤ 8 保证下一页键右缘仍 ≤ 条右缘），常规宽度（≥ 232）t = 0 与原式逐像素一致；条宽 / 尺寸非有限时归 0，
+/// 结果逐项夹到 ≥ 条左缘（不再产出 NaN 或越出条左缘的负向坐标）。
+fn v562_pager_chip_slot(rect: Rect, pw: f32, gap: f32, chip_w: f32) -> (f32, f32, f32) {
+    let pw = if pw.is_finite() { pw } else { 0.0 };
+    let gap = if gap.is_finite() { gap } else { 0.0 };
+    let chip_w = if chip_w.is_finite() { chip_w } else { 0.0 };
+    let x0 = if rect.min.x.is_finite() { rect.min.x } else { 0.0 };
+    let rw = if rect.width().is_finite() { rect.width() } else { 0.0 };
+    let next_x = x0 + rw - 8.0 - pw;
+    let prev_x = next_x - gap - pw;
+    // 相对条左缘的页码胶囊偏移：rw − 8 − (2·pw + 2·gap + chip_w)。
+    let rel_chip = rw - 8.0 - (2.0 * pw + 2.0 * gap + chip_w);
+    let t = (8.0 - rel_chip).clamp(0.0, 8.0);
+    let nx = (next_x + t).max(x0);
+    let px = (prev_x + t).max(x0);
+    let cx = (x0 + rel_chip + t).max(x0);
+    (nx, px, cx)
+}
+
 /// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
 fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -> Option<usize> {
     // v0.2.370：无数据时不渲染分页条（避免空列表下方出现“1 / 1 页”幽灵页码）
@@ -4217,10 +4252,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     // 右侧：下一页 / 页码 / 上一页，右对齐（几何常量提前计算，供左侧文案避让使用）
     // v0.2.561：三键尺寸改走纯函数 v561_pager_keys（常规宽度 64 / 26 / 6 / 72 不变，极窄条页码胶囊宽不再为负）。
     let (pw, bh, gap, chip_w) = v561_pager_keys(rect.width());
-    let next_x = rect.max.x - 8.0 - pw;
-    let prev_x = next_x - gap - pw;
-    // 页码胶囊（上一页/下一页 中间）
-    let chip_x = prev_x - gap - chip_w;
+    // v0.2.562：三键落位走纯函数 v562_pager_chip_slot（常规宽度逐像素不变，极窄条左移夹到条左缘、不再越出底托左侧）。
+    let (next_x, prev_x, chip_x) = v562_pager_chip_slot(rect, pw, gap, chip_w);
     // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
     let f = pt::ui_font(12.0);
     let fb = pt::bold_font(12.0);
@@ -4247,6 +4280,10 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         }
     }
     let draw_btn = |ui: &mut Ui, x: f32, w: f32, label: &str, enable: bool, id: egui::Id, tip: &str| -> bool {
+        // v0.2.562：极窄条按钮宽为 0（v561_pager_keys 夹到 0）时整枚让位，不再绘制零宽按钮 / 投影或构造零宽命中框。
+        if !(w > 0.0) || !x.is_finite() {
+            return false;
+        }
         let br = Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(w, bh));
         // v0.2.529：只 interact 一次（旧版在同一 br + id 上二次 interact 会让首次响应 hovered 恒为 false、phov 缓动失效）。
         let r = ui.interact(br, id, if enable { Sense::click() } else { Sense::hover() });
@@ -4328,7 +4365,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     let pg_f = pt::bold_font(12.5);
     // v0.2.558：页码主数字同样受胶囊右缘预算约束（旧版只约束「/ N 页」尾注，页码位数极多时主数字会越出胶囊压到「上一页」）；
     // 超宽时按实测宽截断补「…」，完整页码仍由胶囊悬停提示给出；常规位数（预算内）原文与位置完全不变。
-    let pg_s = ov::fit_text(&p, &format!("{}", page), cr.width() - 19.0, &pg_f);
+    // v0.2.562：页码主数字预算下限 1（极窄条 chip_w 可被 v561_pager_keys 夹到 0，旧版 cr.width − 19 ≤ 0 会经 fit_text 返回「…」越出胶囊）。
+    let pg_s = ov::fit_text(&p, &format!("{}", page), (cr.width() - 19.0).max(1.0), &pg_f);
     let tail_s = format!("/ {} 页", pages);
     let tail_f = pt::ui_font(11.5);
     let pw1 = pt::tw(&p, &pg_s, &pg_f);
@@ -4833,6 +4871,15 @@ fn v561_pop_w(width: f32, max_opt_w: f32) -> f32 {
     w.max(need).min(360.0)
 }
 
+/// v0.2.562：下拉按钮当前值文字预算 —— 常规宽度（width ≥ 32）为 width − 32（旧式 width − 12 − 20 逐像素不变）；
+/// 极窄或非有限宽度夹到 0（不再向 ov::fit_text 传入 ≤ 0 的预算，旧版会返回「…」越出按钮右缘）。
+fn v562_dd_label_w(width: f32) -> f32 {
+    if !width.is_finite() {
+        return 0.0;
+    }
+    (width - 32.0).max(0.0)
+}
+
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
     let dark = col.dark;
     let h = 30.0;
@@ -4917,8 +4964,12 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     } else {
         format!("展开下拉选项：当前「{}」，共 {} 项可选", label, options.len())
     });
-    let show = ov::fit_text(&p, label, width - 12.0 - 20.0, &f);
-    p.text(Pos2::new(rect.min.x + 10.0, rect.center().y), Align2::LEFT_CENTER, show, f.clone(), col.ink);
+    // v0.2.562：当前值文字预算走纯函数 v562_dd_label_w（常规宽度不变，极窄 / 非有限宽度夹到 0，不绘越界「…」）。
+    let label_w = v562_dd_label_w(width);
+    let show = if label_w > 0.0 { ov::fit_text(&p, label, label_w, &f) } else { String::new() };
+    if !show.is_empty() {
+        p.text(Pos2::new(rect.min.x + 10.0, rect.center().y), Align2::LEFT_CENTER, show, f.clone(), col.ink);
+    }
     // 右侧箭头：展开时朝上，收起时朝下
     let cx = rect.max.x - 14.0;
     let cy = rect.center().y;
@@ -11664,5 +11715,64 @@ mod tests {
         assert!(!v561_corner_grad_ok(100.0, 60.0, f32::NAN));
         assert!(!v561_corner_grad_ok(f32::INFINITY, 60.0, 0.5));
         assert!(!v561_corner_grad_ok(100.0, 60.0, -0.5));
+    }
+
+    #[test]
+    fn v562_glass_degen_and_pager_slot() {
+        // 玻璃网格退化守卫：有限输入恒放行（门槛仍由各调用处判定），任一非有限（NaN / ±∞）即拒。
+        assert!(!v562_glass_degen(100.0, 60.0, 30.0, 0.5));
+        assert!(!v562_glass_degen(-5.0, 2.0, 1.0, 0.0));
+        assert!(v562_glass_degen(f32::NAN, 60.0, 30.0, 0.5));
+        assert!(v562_glass_degen(100.0, f32::NAN, 30.0, 0.5));
+        assert!(v562_glass_degen(100.0, 60.0, f32::NAN, 0.5));
+        assert!(v562_glass_degen(100.0, 60.0, 30.0, f32::NAN));
+        assert!(v562_glass_degen(f32::INFINITY, 60.0, 30.0, 0.5));
+        assert!(v562_glass_degen(100.0, f32::NEG_INFINITY, 30.0, 0.5));
+        // 分页三键常规宽 300（x0 = 10, rw = 300, pw = 64, gap = 6, chip = 72）：
+        // next = 10 + 300 − 8 − 64 = 238；prev = 238 − 6 − 64 = 168；rel_chip = 300 − 8 − (128 + 12 + 72) = 80 ≥ 8 → t = 0；
+        // chip = 10 + 80 = 90（与旧式 prev − gap − 72 = 90 一致）。
+        let r300 = Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(310.0, 30.0));
+        assert_eq!(v562_pager_chip_slot(r300, 64.0, 6.0, 72.0), (238.0, 168.0, 90.0));
+        // 临界 232：next = 232 − 8 − 64 = 160；prev = 160 − 6 − 64 = 90；rel_chip = 232 − 8 − 212 = 12 ≥ 8 → t = 0；chip = 12。
+        let r232 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(232.0, 30.0));
+        assert_eq!(v562_pager_chip_slot(r232, 64.0,6.0, 72.0), (160.0, 90.0, 12.0));
+        // 窄 100（v561_pager_keys 给 pw = 27.5, gap = 2.75, chip = 4）：rel_chip = 100 − 8 − (55 + 5.5 + 4) = 27.5 ≥ 8 → t = 0；
+        // next = 64.5；prev = 34.25；chip = 27.5（旧式 prev − gap − 4 = 27.5 一致）。
+        let r100 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 30.0));
+        let (nx1, px1, cx1) = v562_pager_chip_slot(r100, 27.5, 2.75, 4.0);
+        assert!((nx1 - 64.5).abs() < 1e-4);
+        assert!((px1 - 34.25).abs() < 1e-4);
+        assert!((cx1 - 27.5).abs() < 1e-4);
+        // 极窄反转：rw = 36, pw = 10, gap = 1, chip = 0 → rel_chip = 36 − 8 − (20 + 2 + 0) = 6 < 8 → t = 8 − 6 = 2；
+        // next = (36 − 8 − 10) + 2 = 20；prev = (18 − 1 − 10) + 2 = 9；chip = 6 + 2 = 8（正好夹到条左缘 + 8，旧式 chip = 6 已越过 +8 安全距）。
+        let r36 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(36.0, 30.0));
+        assert_eq!(v562_pager_chip_slot(r36, 10.0, 1.0, 0.0), (20.0, 9.0, 8.0));
+        // 极窄 10：rel_chip = 10 − 8 − (20 + 2 + 0) = −20 → t = clamp(28, 0, 8) = 8；next = (10 − 8 − 10) + 8 = 0；prev = (−8 − 1 − 10) + 8 = −11 → 夹到 0；
+        // chip = (−20 + 8) = −12 → 夹到 0；全部不越出条左缘。
+        let r10 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(10.0, 30.0));
+        assert_eq!(v562_pager_chip_slot(r10, 10.0, 1.0, 0.0), (0.0, 0.0, 0.0));
+        // 非有限条宽 / 负宽：一律退化为条左缘 0，无 NaN 输出。
+        let rnan = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::NAN, 30.0));
+        assert_eq!(v562_pager_chip_slot(rnan, 64.0, 6.0, 72.0), (0.0, 0.0, 0.0));
+        let rneg = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(-50.0, 30.0));
+        assert_eq!(v562_pager_chip_slot(rneg, 64.0, 6.0, 72.0), (0.0, 0.0, 0.0));
+        let (nx2, px2, cx2) = v562_pager_chip_slot(r232, f32::NAN, f32::NAN, f32::NAN);
+        assert!(nx2.is_finite() && px2.is_finite() && cx2.is_finite());
+    }
+
+    #[test]
+    fn v562_dd_label_w_branches() {
+        // 常规宽度：200 − 32 = 168（与旧式 200 − 12 − 20 一致）；100 → 68。
+        assert_eq!(v562_dd_label_w(200.0), 168.0);
+        assert_eq!(v562_dd_label_w(100.0), 68.0);
+        // 临界 32 → 0；更窄夹到 0（旧版会向 fit_text 传 ≤ 0 预算）。
+        assert_eq!(v562_dd_label_w(32.0), 0.0);
+        assert_eq!(v562_dd_label_w(31.5), 0.0);
+        assert_eq!(v562_dd_label_w(0.0), 0.0);
+        assert_eq!(v562_dd_label_w(-10.0), 0.0);
+        // 非有限宽度一律归 0。
+        assert_eq!(v562_dd_label_w(f32::NAN), 0.0);
+        assert_eq!(v562_dd_label_w(f32::INFINITY), 0.0);
+        assert_eq!(v562_dd_label_w(f32::NEG_INFINITY), 0.0);
     }
 }

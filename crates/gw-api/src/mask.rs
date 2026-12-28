@@ -207,7 +207,8 @@ fn shape_secret(salt: &[u8; 32], raw: &str) -> Option<String> {
 }
 
 fn is_example_email(email: &str) -> bool {
-    let lower = email.to_ascii_lowercase();
+    // v0.2.562：先 trim 首尾空白再判保留域；正常邮箱逐字节不变。
+    let lower = email.trim().to_ascii_lowercase();
     lower.ends_with("@example.com")
         || lower.ends_with(".test")
         || lower.ends_with(".invalid")
@@ -568,5 +569,25 @@ mod tests {
         let masked = m.mask_str("sk-live1234567890abcdef123");
         assert!(masked.contains("{{SECRET_"), "{masked}");
         assert_eq!(m.hits, usize::MAX);
+    }
+
+    // ---------- v0.2.562：is_example_email 去首尾空白 ----------
+
+    #[test]
+    fn v562_is_example_email_trims_and_matches_reserved_domains() {
+        assert!(is_example_email("bob@example.com"));
+        assert!(is_example_email("BOB@EXAMPLE.COM"));
+        assert!(is_example_email("user@sub.test"));
+        assert!(is_example_email("a@host.invalid"));
+        assert!(is_example_email("root@localhost"));
+        assert!(!is_example_email("alice@corp.io"));
+        assert!(!is_example_email("bob@example.com.evil.io"));
+        // 首尾空白先 trim，仍按示例邮箱处理。
+        assert!(is_example_email("  bob@example.com  "));
+        assert!(is_example_email("\tROOT@LOCALHOST\n"));
+        // 空串、纯空白、带空白的非示例地址不命中。
+        assert!(!is_example_email(""));
+        assert!(!is_example_email("   "));
+        assert!(!is_example_email(" alice@corp.io "));
     }
 }
