@@ -1,4 +1,13 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.576：图表第八十轮低风险打磨（复核 v0.2.575 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.575 未回退：hbar_tip_h（约 L1873）、hbar_tip_y（约 L1886）均在原位、行为不变；
+//! - 条形图（hbar）条体末端光点半径抽成纯函数 hbar_dot_r：min(bar_h × 0.5, w × 0.5) 下限 1.5px；
+//!   bar_h / w 非有限或结果非有限回落 1.5px（旧式 NaN 经 min / max 透传 NaN 光点半径带进端帽圆心与三层信标）；
+//!   hbar 改走该函数，常规有限输入逐位不变；
+//! - 空态图标底板尺寸抽成纯函数 empty_tile_sz：min(44, max(rect_w − 6, 16))；
+//!   rect_w 非有限或结果非有限回落 16px（旧式 NaN 经 max / min 透传 NaN 底板尺寸带进底板 / 图标 / 圆角底板矩形）；
+//!   empty_state_rich 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v576_hbar_dot_r_bounds / v576_empty_tile_sz_bounds，不引入 egui 运行期依赖。
 //! v0.2.575：图表第七十九轮低风险打磨（复核 v0.2.574 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.574 未回退：donut_tick_rin（约 L1877）、donut_tick_cap（约 L1888）、vbar_bot_h（约 L1899）均在原位、行为不变；
 //! - 条形图（hbar）悬停浮层高度抽成纯函数 hbar_tip_h：full_h 与 max(rect_h − 2, 18) 取小；
@@ -1390,6 +1399,18 @@ fn badge_budget(max_w: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.576：条形图（hbar）条体末端光点半径（纯逻辑，便于极短条 / 退化输入回归）——
+/// min(bar_h × 0.5, w × 0.5) 下限 1.5px；bar_h / w 非有限或结果非有限回落 1.5px
+/// （旧式 NaN 经 min / max 透传 NaN 光点半径带进端帽圆心与三层信标；旧式 w = +Inf 得 min(bar_h×0.5, +Inf) 有限不变）；
+/// 常规有限输入与 hbar 旧内联 `(bar_h * 0.5).min(w * 0.5).max(1.5)` 逐位一致。
+fn hbar_dot_r(bar_h: f32, w: f32) -> f32 {
+    if !bar_h.is_finite() || !w.is_finite() {
+        return 1.5;
+    }
+    let r = (bar_h * 0.5).min(w * 0.5).max(1.5);
+    if r.is_finite() { r } else { 1.5 }
+}
+
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
     if rows.is_empty() || rect.height() < 12.0 || rect.width() < 80.0 || row_h < 6.0 {
@@ -1602,7 +1623,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             }
             // 末端光点：三层发光信标；峰值行端帽另加高光外环（不改动几何位置）。
             // v0.2.508：短条（w < bar_h*1.2）时光点半径按 w 缩放，不再溢出到条体左侧 / 与轨道起点错位。
-            let dot_r = (bar_h * 0.5).min(w * 0.5).max(1.5);
+            // v0.2.576：光点半径走纯函数 hbar_dot_r（常规有限输入逐位不变；非有限回落 1.5px）。
+            let dot_r = hbar_dot_r(bar_h, w);
             // v0.2.529：峰值行端帽高光外环半径 1.04×dot_r 比端帽底圆 1.24×dot_r 小，原本埋在内圈看不见；
             // 外环改画在端帽底圆（1.24×）之外 1.34×，峰值条末端多一圈克制的受光描环（非峰值行不变）。
             let dot_x = (fr.max.x - dot_r).max(fr.min.x + dot_r);
@@ -4026,6 +4048,17 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     }
 }
 
+/// v0.2.576：空态图标底板尺寸（纯逻辑，便于极窄容器 / 退化输入回归）—— min(44, max(rect_w − 6, 16))；
+/// rect_w 非有限或结果非有限回落 16px（旧式 NaN 经 max / min 透传 NaN 底板尺寸带进底板 / 图标 / 圆角矩形）；
+/// 常规有限输入（rect_w ≥ 150 时恒 44）与 empty_state_rich 旧内联 `44.0f32.min((rect.width() - 6.0).max(16.0))` 逐位一致。
+fn empty_tile_sz(rect_w: f32) -> f32 {
+    if !rect_w.is_finite() {
+        return 16.0;
+    }
+    let s = 44.0f32.min((rect_w - 6.0).max(16.0));
+    if s.is_finite() { s } else { 16.0 }
+}
+
 /// 富空态：淡网格 + 虚线椭圆光圈 + 圆角图标底板 + 标题 + 说明。
 pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crate::paint::Icon, title: &str, sub: &str) {
     let muted = col.muted;
@@ -4036,7 +4069,8 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let top = (rect.center().y - tot_h * 0.5).max(rect.min.y + 4.0);
     // v0.2.516：极窄卡（如 body 宽 40–60px）下 44px 图标底板 + 标题 13pt 会越出 rect 左右缘；
     // 底板缩到可用宽内并按比例收小图标，标题同样按 rect 宽 fit_text，常规宽度（≥ 150px）与原布局完全一致。
-    let tile_sz = 44.0f32.min((rect.width() - 6.0).max(16.0));
+    // v0.2.576：底板尺寸走纯函数 empty_tile_sz（常规有限宽逐位不变；非有限回落 16px）。
+    let tile_sz = empty_tile_sz(rect.width());
     empty_backdrop(p, rect, col, top + 21.0);
     let tile = Rect::from_center_size(Pos2::new(cx, top + 21.0), Vec2::splat(tile_sz));
     let tile_cr = (tile_sz * 12.0 / 44.0).round().clamp(4.0, 12.0) as u8;
@@ -5651,5 +5685,69 @@ mod tests {
         // 反向界：rect_max_y = −f32::MAX、rect_min_y = f32::MAX − 1（舍入为 MAX）→ lo = MAX（有限），
         // hi = max(−MAX − 0 − 1, lo) = lo → 夹到 lo = f32::MAX。
         assert_eq!(hbar_tip_y(0.0, 0.0, f32::MAX - 1.0, -f32::MAX), f32::MAX);
+    }
+
+    #[test]
+    fn v576_hbar_dot_r_bounds() {
+        // hbar_dot_r：常规有限 —— bar_h 8、w 40 → min(4, 20) = 4 原样；bar_h 9、w 60 → min(4.5, 30) = 4.5；
+        // bar_h 12、w 20 → min(6, 10) = 6；bar_h 10、w 10 → min(5, 5) = 5。
+        assert_eq!(hbar_dot_r(8.0, 40.0), 4.0);
+        assert!((hbar_dot_r(9.0, 60.0) - 4.5).abs() < 1e-6);
+        assert_eq!(hbar_dot_r(12.0, 20.0), 6.0);
+        assert_eq!(hbar_dot_r(10.0, 10.0), 5.0);
+        // 极短条：bar_h 8、w 2 → min(4, 1) = 1 夹到下限 1.5；bar_h 8、w 3 → min(4, 1.5) = 1.5 恰在下限；
+        // bar_h 8、w 4 → min(4, 2) = 2 原样；bar_h 6、w 3.5 → min(3, 1.75) = 1.75 原样。
+        assert_eq!(hbar_dot_r(8.0, 2.0), 1.5);
+        assert_eq!(hbar_dot_r(8.0, 3.0), 1.5);
+        assert_eq!(hbar_dot_r(8.0, 4.0), 2.0);
+        assert!((hbar_dot_r(6.0, 3.5) - 1.75).abs() < 1e-6);
+        // 零值 / 负值：bar_h 0、w 40 → min(0, 20) = 0 夹到 1.5；bar_h −8、w 40 → min(−4, 20) = −4 夹到 1.5；
+        // bar_h 8、w −4 → min(4, −2) = −2 夹到 1.5；双负 −8 / −4 → min(−4, −2) = −4 夹到 1.5。
+        assert_eq!(hbar_dot_r(0.0, 40.0), 1.5);
+        assert_eq!(hbar_dot_r(-8.0, 40.0), 1.5);
+        assert_eq!(hbar_dot_r(8.0, -4.0), 1.5);
+        assert_eq!(hbar_dot_r(-8.0, -4.0), 1.5);
+        // 极小正：bar_h 1e-30、w 40 → min(5e-31, 20) = 5e-31 夹到 1.5。
+        assert_eq!(hbar_dot_r(1e-30, 40.0), 1.5);
+        // 非有限：bar_h / w 任一 NaN / ±Inf 一律回落 1.5px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_dot_r(v, 40.0), 1.5);
+            assert_eq!(hbar_dot_r(8.0, v), 1.5);
+            assert_eq!(hbar_dot_r(v, v), 1.5);
+        }
+        // 极值有限：bar_h = f32::MAX、w = f32::MAX → min(MAX × 0.5, MAX × 0.5) = MAX × 0.5 仍有限原样；
+        // bar_h = f32::MAX、w 40 → min(MAX × 0.5, 20) = 20 原样；bar_h 8、w = f32::MAX → min(4, MAX × 0.5) = 4 原样；
+        // bar_h = −f32::MAX → min(−MAX × 0.5, 20) 夹到 1.5。
+        assert_eq!(hbar_dot_r(f32::MAX, f32::MAX), f32::MAX * 0.5);
+        assert_eq!(hbar_dot_r(f32::MAX, 40.0), 20.0);
+        assert_eq!(hbar_dot_r(8.0, f32::MAX), 4.0);
+        assert_eq!(hbar_dot_r(-f32::MAX, 40.0), 1.5);
+    }
+
+    #[test]
+    fn v576_empty_tile_sz_bounds() {
+        // empty_tile_sz：常规有限 —— rect_w 300 → min(44, 294) = 44；150 → min(44, 144) = 44；
+        // 50 → min(44, max(44, 16)) = 44；49 → min(44, 43) = 43。
+        assert_eq!(empty_tile_sz(300.0), 44.0);
+        assert_eq!(empty_tile_sz(150.0), 44.0);
+        assert_eq!(empty_tile_sz(50.0), 44.0);
+        assert_eq!(empty_tile_sz(49.0), 43.0);
+        // 小容器：rect_w 40 → min(44, 34) = 34；22 → max(16, 16) = 16 恰在下限；21 → max(15, 16) = 16 → 16；
+        // 小数 30.5 → 30.5 − 6 = 24.5 原样。
+        assert_eq!(empty_tile_sz(40.0), 34.0);
+        assert_eq!(empty_tile_sz(22.0), 16.0);
+        assert_eq!(empty_tile_sz(21.0), 16.0);
+        assert!((empty_tile_sz(30.5) - 24.5).abs() < 1e-6);
+        // 极小 / 负宽：rect_w 10 → max(4, 16) = 16；0 → max(−6, 16) = 16；−30 → max(−36, 16) = 16。
+        assert_eq!(empty_tile_sz(10.0), 16.0);
+        assert_eq!(empty_tile_sz(0.0), 16.0);
+        assert_eq!(empty_tile_sz(-30.0), 16.0);
+        // 非有限：NaN / ±Inf 一律回落 16px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(empty_tile_sz(v), 16.0);
+        }
+        // 极值有限：rect_w = f32::MAX → min(44, MAX − 6 = MAX) = 44；rect_w = −f32::MAX → 夹到 16。
+        assert_eq!(empty_tile_sz(f32::MAX), 44.0);
+        assert_eq!(empty_tile_sz(-f32::MAX), 16.0);
     }
 }

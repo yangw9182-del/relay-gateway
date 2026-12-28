@@ -355,7 +355,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             break;
                         }
                         drawn_n2 += 1;
-                        let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
+                        // v0.2.576：占比走纯函数 v576_share_frac（常规逐像素一致，非有限 / 最大 ≤ 0 归 0 不绘条）。
+                        let frac = v576_share_frac(r.value, maxv);
                         // v0.2.508：图例行悬停 120ms 缓动 —— 由图表区域坐标 + 行号派生稳定 Id，语义淡染 + 左侧刻度 + 数值提亮，
                         // 与 vbar / donut / 明细行同一套悬停节奏（不新增常驻重绘，仅悬停过渡期重绘）。
                         let row_r = Rect::from_min_max(Pos2::new(lx + 3.0, y - row_h * 0.5 + 0.5), Pos2::new(lr.max.x - 3.0 - all_w, y + row_h * 0.5 - 0.5));
@@ -639,7 +640,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 if bw > 24.0 {
                     let br = Rect::from_min_size(Pos2::new(bar_x0, yy - 1.3), Vec2::new(bw, 2.6));
                     p.rect_filled(br, CornerRadius::same(2), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
-                    let frac = (r.value.max(0.0) / maxv).clamp(0.0, 1.0) as f32;
+                    // v0.2.576：占比走纯函数 v576_share_frac（与环形图例同一口径，非有限 / 最大 ≤ 0 归 0）。
+                    let frac = v576_share_frac(r.value, maxv);
                     if frac > 0.0 {
                         // v0.2.572：填充宽走纯函数 v572_detail_bar_fill_w（常规宽度逐像素一致，非有限 / 非正归 0，极窄条夹到条宽）。
                         let fr = Rect::from_min_size(br.min, Vec2::new(v572_detail_bar_fill_w(bw, frac), 2.6));
@@ -1418,7 +1420,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let today_in = jf(ck, "today_in");
     let normal_tokens = jf(ck, "normal_tokens");
     let degraded = jf(ck, "degraded");
-    let rate = if sites > 0.0 { (ok_today / sites * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    // v0.2.576：签到率走纯函数 v576_ck_rate_pct（常规数值一致，非有限 / 站点 ≤ 0 归 0）。
+    let rate = v576_ck_rate_pct(ok_today, sites);
     // v0.2.533：签到快照尚未返回（ck 为空）时副标题直接标加载中，不再拼「今日入账 0 · 等待站点签到状态」这类看似真实的读数（与监控页签到状态 KPI 同口径）。
     let sub = if ck.is_null() {
         "签到快照加载中…".to_string()
@@ -1538,7 +1541,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })));
         // v0.2.515：轨道补细描边，与运维表健康度迷你条 / 输入框内描边同一玻璃语言，浅色下轨道边界更清晰。
         p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, if dark { 0.58 } else { 0.50 })), StrokeKind::Inside);
-        let frac = (ok_today / sites).clamp(0.0, 1.0) as f32;
+        // v0.2.576：进度条占比走纯函数 v576_ck_frac（常规与 `(ok_today / sites).clamp(0, 1)` 逐位一致，非有限 / 站点 ≤ 0 归 0）。
+        let frac = v576_ck_frac(ok_today, sites);
         if frac > 0.0 {
             // v0.2.562：填充宽夹到 ≤ 轨道宽（极窄轨轨道宽 28~29px 时旧版 max(3) 不会越界，但仍统一走 v562_span 防 NaN / 负宽）。
             let fw = v562_span((track.width() * frac).max(3.0)).min(track.width());
@@ -2289,6 +2293,51 @@ fn v575_foot_seg_w(mid: f32, edge: f32) -> f32 {
     if v.is_finite() { v } else { 1.0 }
 }
 
+/// v0.2.576：环形图例 / 明细行占比 —— 常规沿用 `(value.max(0) / maxv).clamp(0, 1) as f32` 逐位不变
+/// （value 5 / maxv 10 → 0.5；value 30 / maxv 10 → 1；value −5 → 0）；
+/// 任一输入非有限、maxv ≤ 0 或商非有限时归 0（不再把 NaN 占比传入填充宽与渐变填充）。
+fn v576_share_frac(value: f64, maxv: f64) -> f32 {
+    if !value.is_finite() || !maxv.is_finite() || maxv <= 0.0 {
+        return 0.0;
+    }
+    let q = value.max(0.0) / maxv;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q.clamp(0.0, 1.0) as f32;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.576：签到概览副标题签到率（百分比）—— 常规沿用「站点数 > 0 时 `(今日成功 / 站点数 × 100).clamp(0, 100)`，否则 0」数值不变
+/// （10 / 6 → 60；10 / 10 → 100；10 / 0 → 0；10 / 20 → 100）；
+/// 任一输入非有限或站点数 ≤ 0 时归 0（不再把 NaN 百分比传入副标题文案）。
+fn v576_ck_rate_pct(ok_today: f64, sites: f64) -> f64 {
+    if !ok_today.is_finite() || !sites.is_finite() || sites <= 0.0 {
+        return 0.0;
+    }
+    let pct = ok_today / sites * 100.0;
+    if !pct.is_finite() {
+        return 0.0;
+    }
+    let v = pct.clamp(0.0, 100.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.576：签到进度条占比（f32）—— 常规沿用 `(ok_today / sites).clamp(0, 1) as f32` 逐位不变
+/// （6 / 10 → 0.6；10 / 10 → 1；10 / 0 → 0；20 / 10 → 1）；
+/// 任一输入非有限、站点数 ≤ 0 或商非有限时归 0（不再把 NaN 占比传入进度条填充宽）。
+fn v576_ck_frac(ok_today: f64, sites: f64) -> f32 {
+    if !ok_today.is_finite() || !sites.is_finite() || sites <= 0.0 {
+        return 0.0;
+    }
+    let q = ok_today / sites;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q.clamp(0.0, 1.0) as f32;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2992,5 +3041,79 @@ mod tests {
         assert_eq!(v575_foot_seg_w(f32::MAX, -f32::MAX), 1.0);
         // 极大有限不溢出：3e38 − 100 ≈ 3e38。
         assert!((v575_foot_seg_w(3.0e38, 100.0) - (3.0e38 - 100.0)).abs() < 1.0e31);
+    }
+
+    #[test]
+    fn v576_share_frac_branches() {
+        // 常规：value 5 / maxv 10 → 0.5；value 10 / maxv 10 → 1；value 2.5 / maxv 10 → 0.25；value 0 → 0。
+        assert_eq!(v576_share_frac(5.0, 10.0), 0.5);
+        assert_eq!(v576_share_frac(10.0, 10.0), 1.0);
+        assert_eq!(v576_share_frac(2.5, 10.0), 0.25);
+        assert_eq!(v576_share_frac(0.0, 10.0), 0.0);
+        // 超上限夹到 1：value 30 / maxv 10 → 1；负值托到 0：value −5 → 0。
+        assert_eq!(v576_share_frac(30.0, 10.0), 1.0);
+        assert_eq!(v576_share_frac(-5.0, 10.0), 0.0);
+        // 最大 ≤ 0 → 0（旧版 0 / 0 得 NaN）；与 `(value.max(0.0) / maxv).clamp(0.0, 1.0) as f32` 逐位一致。
+        assert_eq!(v576_share_frac(5.0, 0.0), 0.0);
+        assert_eq!(v576_share_frac(5.0, -10.0), 0.0);
+        for &(v, m) in &[(1.0, 3.0), (2.0, 7.0), (0.125, 0.5), (9.0, 13.0), (-1.0, 4.0), (7.0, 7.0)] {
+            assert_eq!(v576_share_frac(v, m), (v.max(0.0) / m).clamp(0.0, 1.0) as f32);
+        }
+        // 任一输入非有限 → 0。
+        assert_eq!(v576_share_frac(f64::NAN, 10.0), 0.0);
+        assert_eq!(v576_share_frac(5.0, f64::NAN), 0.0);
+        assert_eq!(v576_share_frac(f64::INFINITY, 10.0), 0.0);
+        assert_eq!(v576_share_frac(5.0, f64::INFINITY), 0.0);
+        assert_eq!(v576_share_frac(5.0, f64::NEG_INFINITY), 0.0);
+        assert_eq!(v576_share_frac(f64::NEG_INFINITY, 10.0), 0.0);
+        // 极小正最大样本数叠除极大 value 溢出 +∞（clamp 前先判商有限）→ 0；极大有限常规不溢出。
+        assert_eq!(v576_share_frac(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v576_share_frac(1.5e38, 3.0e38), 0.5);
+    }
+
+    #[test]
+    fn v576_ck_rate_and_frac_branches() {
+        // 签到率常规：10 / 6 → 60；10 / 10 → 100；10 / 2.5 → 25；10 / 0 → 0。
+        assert_eq!(v576_ck_rate_pct(6.0, 10.0), 60.0);
+        assert_eq!(v576_ck_rate_pct(10.0, 10.0), 100.0);
+        assert_eq!(v576_ck_rate_pct(2.5, 10.0), 25.0);
+        assert_eq!(v576_ck_rate_pct(0.0, 10.0), 0.0);
+        // 超 100 夹到 100（10 / 20 → 200 夹 100）；负成功 → 0；站点 ≤ 0 → 0。
+        assert_eq!(v576_ck_rate_pct(20.0, 10.0), 100.0);
+        assert_eq!(v576_ck_rate_pct(-3.0, 10.0), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, 0.0), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, -10.0), 0.0);
+        // 非有限 → 0。
+        assert_eq!(v576_ck_rate_pct(f64::NAN, 10.0), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, f64::NAN), 0.0);
+        assert_eq!(v576_ck_rate_pct(f64::INFINITY, 10.0), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, f64::INFINITY), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, f64::NEG_INFINITY), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v576_ck_rate_pct(6.0, f64::MAX), 6.0 / f64::MAX * 100.0);
+        // 与旧式逐位一致（常规有限）：`if sites > 0.0 { (ok / sites * 100.0).clamp(0.0, 100.0) } else { 0.0 }`。
+        for &(ok, s) in &[(6.0, 10.0), (1.0, 3.0), (7.0, 9.0), (0.0, 4.0), (11.0, 4.0)] {
+            assert_eq!(v576_ck_rate_pct(ok, s), (ok / s * 100.0).clamp(0.0, 100.0));
+        }
+
+        // 进度条占比常规：6 / 10 → 0.6；10 / 10 → 1；20 / 10 → 1（夹）；0 / 10 → 0。
+        assert_eq!(v576_ck_frac(6.0, 10.0), 0.6);
+        assert_eq!(v576_ck_frac(10.0, 10.0), 1.0);
+        assert_eq!(v576_ck_frac(20.0, 10.0), 1.0);
+        assert_eq!(v576_ck_frac(0.0, 10.0), 0.0);
+        // 负成功 → 0；站点 ≤ 0 → 0；非有限 → 0。
+        assert_eq!(v576_ck_frac(-2.0, 10.0), 0.0);
+        assert_eq!(v576_ck_frac(5.0, 0.0), 0.0);
+        assert_eq!(v576_ck_frac(5.0, -10.0), 0.0);
+        assert_eq!(v576_ck_frac(f64::NAN, 10.0), 0.0);
+        assert_eq!(v576_ck_frac(5.0, f64::NAN), 0.0);
+        assert_eq!(v576_ck_frac(f64::INFINITY, 10.0), 0.0);
+        assert_eq!(v576_ck_frac(5.0, f64::INFINITY), 0.0);
+        assert_eq!(v576_ck_frac(5.0, f64::NEG_INFINITY), 0.0);
+        assert_eq!(v576_ck_frac(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        // 与旧式逐位一致（常规有限）：`(ok / sites).clamp(0.0, 1.0) as f32`。
+        for &(ok, s) in &[(6.0, 10.0), (1.0, 3.0), (7.0, 9.0), (0.0, 4.0), (3.0, 7.0)] {
+            assert_eq!(v576_ck_frac(ok, s), (ok / s).clamp(0.0, 1.0) as f32);
+        }
     }
 }

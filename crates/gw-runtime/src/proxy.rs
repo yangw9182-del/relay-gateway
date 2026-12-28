@@ -200,13 +200,13 @@ impl ProxyPool {
                     url: r.get(0)?,
                     scheme: r.get(1)?,
                     host: r.get(2)?,
-                    port: r.get::<_, i64>(3)? as u16,
+                    port: sqlite_i64_to_u16_sat(r.get::<_, i64>(3)?),
                     region: r.get(4)?,
-                    latency_ms: r.get::<_, i64>(5)? as u32,
-                    ok: r.get::<_, i64>(6)? as u32,
-                    fail_streak: r.get::<_, i64>(7)? as u32,
-                    bad_until: r.get::<_, i64>(8)? as u64,
-                    last_ok_ts: r.get::<_, i64>(9)? as u64,
+                    latency_ms: sqlite_i64_to_u32_sat(r.get::<_, i64>(5)?),
+                    ok: sqlite_i64_to_u32_sat(r.get::<_, i64>(6)?),
+                    fail_streak: sqlite_i64_to_u32_sat(r.get::<_, i64>(7)?),
+                    bad_until: sqlite_i64_to_u64_sat(r.get::<_, i64>(8)?),
+                    last_ok_ts: sqlite_i64_to_u64_sat(r.get::<_, i64>(9)?),
                     source: r.get(10)?,
                     country: r.get(11)?,
                 })
@@ -947,9 +947,51 @@ fn host_of(url: &str) -> &str {
     }
 }
 
+/// v0.2.576：代理文本字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
+/// 常规无 BOM 输入与旧写法 `raw.trim()` 逐字节一致；双 BOM 只剥一层。
+fn trim_pool_text(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
+/// v0.2.576：SQLite 里的 i64 读回 u16 端口时的饱和转换。
+/// 常规 0..=65535 与旧 `as u16` 逐位一致；负数回落 0，超上限封顶 `u16::MAX`（不再按位截断）。
+fn sqlite_i64_to_u16_sat(v: i64) -> u16 {
+    if v <= 0 {
+        0
+    } else if v > u16::MAX as i64 {
+        u16::MAX
+    } else {
+        v as u16
+    }
+}
+
+/// v0.2.576：SQLite 里的 i64 读回 u32 计数时的饱和转换。
+/// 常规非负且不越界输入与旧 `as u32` 逐位一致；负数回落 0，超上限封顶 `u32::MAX`。
+fn sqlite_i64_to_u32_sat(v: i64) -> u32 {
+    if v <= 0 {
+        0
+    } else if v > u32::MAX as i64 {
+        u32::MAX
+    } else {
+        v as u32
+    }
+}
+
+/// v0.2.576：SQLite 里的 i64 时间戳读回 u64 时的饱和转换。
+/// 常规非负 i64 与旧 `as u64` 逐位一致；负数回落 0（不再回卷成极大时间戳）。
+fn sqlite_i64_to_u64_sat(v: i64) -> u64 {
+    if v <= 0 {
+        0
+    } else {
+        v as u64
+    }
+}
+
 fn parse_hostport(s: &str) -> Option<(String, u16)> {
     // v0.2.538：列表源里 `HTTP://1.2.3.4:80` 这类大写协议同样剥掉；`socks5://` 等其余 scheme 维持旧行为。
-    let s = s.trim();
+    // v0.2.576：先走 trim_pool_text（去空白 + 仅剥一层前导 BOM）；常规行逐字节不变。
+    let s = trim_pool_text(s);
     let s = strip_http_scheme_ci(s);
     let (host, port) = s.rsplit_once(':')?;
     let port: u16 = port.trim().parse().ok()?;
@@ -984,7 +1026,8 @@ fn strip_http_scheme_ci(s: &str) -> &str {
 /// 先 trim 首尾空白，再 ASCII 大小写不敏感匹配；`socks`/`socks5` → `socks5`，
 /// `socks4` → `socks4`，其余（含空串/未知协议）一律回落 `http`（与旧 `_ => "http"` 一致）。
 fn normalize_import_scheme(proto: &str) -> &'static str {
-    match proto.trim().to_ascii_lowercase().as_str() {
+    // v0.2.576：先走 trim_pool_text（去空白 + 仅剥一层前导 BOM）；常规协议文本逐字节不变。
+    match trim_pool_text(proto).to_ascii_lowercase().as_str() {
         "socks5" | "socks" => "socks5",
         "socks4" => "socks4",
         _ => "http",
@@ -2386,5 +2429,69 @@ mod tests {
         assert_eq!(normalize_import_scheme("   "), "http");
         assert_eq!(normalize_import_scheme("https"), "http");
         assert_eq!(normalize_import_scheme("socks5h"), "http");
+    }
+
+    // ---- v0.2.576：代理文本字段单 BOM 归一 + SQLite i64 读回无符号列饱和转换 ----
+
+    #[test]
+    fn v576_trim_pool_text_strips_single_bom_and_keeps_plain_inputs() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层 → 再 trim；无 BOM 等价 raw.trim()。
+        assert_eq!(trim_pool_text("http://1.2.3.4:8080"), "http://1.2.3.4:8080");
+        assert_eq!(trim_pool_text("  socks5 \t\n"), "socks5");
+        assert_eq!(trim_pool_text(""), "");
+        assert_eq!(trim_pool_text("   \r\n\t"), "");
+        // 单个前导 BOM（含被空白包住）剥掉。
+        assert_eq!(trim_pool_text("\u{feff}socks5"), "socks5");
+        assert_eq!(trim_pool_text(" \u{feff} 1.2.3.4:80 \n"), "1.2.3.4:80");
+        // 仅 BOM / BOM+空白 → 空串。
+        assert_eq!(trim_pool_text("\u{feff}"), "");
+        assert_eq!(trim_pool_text(" \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一个 BOM（第二个 U+FEFF 保留，不吞数据）。
+        assert_eq!(trim_pool_text("\u{feff}\u{feff}socks5"), "\u{feff}socks5");
+        // 中间 BOM 不算前导，原样保留。
+        assert_eq!(trim_pool_text("sock\u{feff}s5"), "sock\u{feff}s5");
+        // 接线：parse_hostport / normalize_import_scheme 容忍单个前导 BOM，常规输入不变。
+        assert_eq!(
+            parse_hostport("\u{feff}1.2.3.4:8080"),
+            Some(("1.2.3.4".to_string(), 8080))
+        );
+        assert_eq!(parse_hostport("1.2.3.4:8080"), Some(("1.2.3.4".to_string(), 8080)));
+        assert_eq!(normalize_import_scheme("\u{feff}SOCKS5"), "socks5");
+        assert_eq!(normalize_import_scheme(" socks4 "), "socks4");
+        // 双 BOM 经 normalize_import_scheme 只剥一层，剩下 U+FEFF 开头 → 未知协议回落 http。
+        assert_eq!(normalize_import_scheme("\u{feff}\u{feff}socks5"), "http");
+    }
+
+    #[test]
+    fn v576_sqlite_i64_sat_conversions_handle_negative_and_overflow() {
+        // u16 端口：常规 0..=65535 逐位等于旧 `as u16`。
+        assert_eq!(sqlite_i64_to_u16_sat(0), 0);
+        assert_eq!(sqlite_i64_to_u16_sat(8080), 8080);
+        assert_eq!(sqlite_i64_to_u16_sat(65535), u16::MAX);
+        // 负数回落 0（旧 `as u16` 会回绕成 65535 / 极大值）；超上限封顶 65535（旧写法按位截断）。
+        assert_eq!(sqlite_i64_to_u16_sat(-1), 0);
+        assert_eq!(sqlite_i64_to_u16_sat(-65536), 0);
+        assert_eq!(sqlite_i64_to_u16_sat(i64::MIN), 0);
+        assert_eq!(sqlite_i64_to_u16_sat(65536), u16::MAX);
+        assert_eq!(sqlite_i64_to_u16_sat(0x1_0000_0000), u16::MAX);
+        assert_eq!(sqlite_i64_to_u16_sat(i64::MAX), u16::MAX);
+
+        // u32 计数：常规非负不越界逐位等于旧 `as u32`。
+        assert_eq!(sqlite_i64_to_u32_sat(0), 0);
+        assert_eq!(sqlite_i64_to_u32_sat(123), 123);
+        assert_eq!(sqlite_i64_to_u32_sat(u32::MAX as i64), u32::MAX);
+        // 负数回落 0；超上限封顶 u32::MAX。
+        assert_eq!(sqlite_i64_to_u32_sat(-1), 0);
+        assert_eq!(sqlite_i64_to_u32_sat(i64::MIN), 0);
+        assert_eq!(sqlite_i64_to_u32_sat(u32::MAX as i64 + 1), u32::MAX);
+        assert_eq!(sqlite_i64_to_u32_sat(i64::MAX), u32::MAX);
+
+        // u64 时间戳：非负 i64 原样上转（含 i64::MAX）；负数回落 0，不回卷成极大值。
+        assert_eq!(sqlite_i64_to_u64_sat(0), 0);
+        assert_eq!(sqlite_i64_to_u64_sat(1_700_000_000), 1_700_000_000);
+        assert_eq!(sqlite_i64_to_u64_sat(i64::MAX), i64::MAX as u64);
+        assert_eq!(sqlite_i64_to_u64_sat(-1), 0);
+        assert_eq!(sqlite_i64_to_u64_sat(-86_400), 0);
+        assert_eq!(sqlite_i64_to_u64_sat(i64::MIN), 0);
     }
 }

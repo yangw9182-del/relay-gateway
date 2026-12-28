@@ -2529,7 +2529,8 @@ impl NativeApp {
                 let clipped = ui.painter().with_clip_rect(Rect::from_min_max(Pos2::new(rect.min.x + 50.0, rect.min.y), Pos2::new(rect.max.x - 14.0, rect.max.y - 6.0)));
                 clipped.text(Pos2::new(rect.min.x + 50.0, rect.center().y - 1.5), Align2::LEFT_CENTER, &msg, font, fg);
                 // 底部倒计时进度条（3pt 高、2 圆角，填充带光晕与端点高光）
-                let remain = (1.0 - t / LIFE).clamp(0.0, 1.0);
+                // v0.2.576：剩余比例走纯函数 v576_toast_remain（常规逐像素一致，非有限 / 非正寿命归 0 不绘制）。
+                let remain = v576_toast_remain(t, LIFE);
                 let track = Rect::from_min_size(Pos2::new(rect.min.x + 16.0, rect.max.y - 9.0), Vec2::new(w - 32.0, 3.0));
                 p.rect_filled(track, CornerRadius::same(2), pt::a(sub, 0.26));
                 if remain > 0.004 {
@@ -4469,6 +4470,36 @@ fn v575_card_head_x1(r_min_x: f32, full_w: f32) -> f32 {
     if v.is_finite() { v } else { r_min_x }
 }
 
+/// v0.2.576：顶部 Toast 底部倒计时剩余比例 —— 常规沿用 `(1 − 已过秒数 / 总寿命).clamp(0, 1)` 逐像素不变
+/// （寿命 4.5s：t = 0 → 1；t = 4.5 → 0；t = 5 → 0；t = 1.0 → 约 0.7778）；
+/// 已过秒数 / 寿命非有限、寿命 ≤ 0 或商非有限（极小寿命除有限秒数溢出 +∞）时归 0（不再把 NaN 传给 remain 门槛与 v567_toast_fill_w）。
+fn v576_toast_remain(elapsed: f32, life: f32) -> f32 {
+    if !elapsed.is_finite() || !life.is_finite() || life <= 0.0 {
+        return 0.0;
+    }
+    let q = elapsed / life;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = (1.0 - q).clamp(0.0, 1.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.576：卡片 / 控件底部玻璃棚光深度 —— 常规沿用 `(高度 × 占比).min(上限)` 逐像素不变
+/// （高度 200 / 占比 0.75 / 上限 120 → 120；高度 100 → 75；高度 0 → 0）；
+/// 高度 / 占比 / 上限任一非有限、乘积溢出 ±∞ 或结果非有限时归 0（调用处 glass_sheen 深度 ≤ 2 即跳过，不再把 NaN / +∞ 深度传入网格顶点）。
+fn v576_sheen_depth(h: f32, ratio: f32, cap: f32) -> f32 {
+    if !h.is_finite() || !ratio.is_finite() || !cap.is_finite() {
+        return 0.0;
+    }
+    let raw = h * ratio;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let v = raw.min(cap);
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -4810,7 +4841,8 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
         Stroke::NONE,
         StrokeKind::Inside,
     )));
-    if let Some(s) = glass_sheen(r, cr, pt::a(Color32::WHITE, if dark { 0.070_f32 } else { 0.66_f32 }), (r.height() * 0.75).min(120.0)) {
+    // v0.2.576：玻璃棚光深度走纯函数 v576_sheen_depth（常规逐像素一致，非有限 / 溢出归 0 由 glass_sheen 门槛跳过）。
+    if let Some(s) = glass_sheen(r, cr, pt::a(Color32::WHITE, if dark { 0.070_f32 } else { 0.66_f32 }), v576_sheen_depth(r.height(), 0.75, 120.0)) {
         back.push(s);
     }
     if let Some(s) = glass_corner_grad(r, cr, col.accent, if dark { 0.085_f32 } else { 0.055_f32 }) {
@@ -12825,5 +12857,65 @@ mod tests {
         assert_eq!(v575_card_head_x1(3.0e38, 3.0e38), 3.0e38);
         // 极大有限不溢出：f32::MAX + 100 = f32::MAX。
         assert_eq!(v575_card_head_x1(f32::MAX, 100.0), f32::MAX);
+    }
+
+    #[test]
+    fn v576_toast_remain_branches() {
+        // 常规（寿命 4.5s）：t = 0 → 1；t = 4.5 → 0；t = 0.9 → 0.8；t = 2.25 → 0.5；t = 1.0 → 1 − 1.0 / 4.5。
+        assert_eq!(v576_toast_remain(0.0, 4.5), 1.0);
+        assert_eq!(v576_toast_remain(4.5, 4.5), 0.0);
+        assert!((v576_toast_remain(0.9, 4.5) - 0.8).abs() < 1.0e-6);
+        assert_eq!(v576_toast_remain(2.25, 4.5), 0.5);
+        assert_eq!(v576_toast_remain(1.0, 4.5), 1.0 - 1.0 / 4.5);
+        // 超过寿命 / 负秒数 → 夹到 0；负秒数 → 夹到 1。
+        assert_eq!(v576_toast_remain(5.0, 4.5), 0.0);
+        assert_eq!(v576_toast_remain(-1.0, 4.5), 1.0);
+        // 非有限已过秒数 / 寿命，或寿命 ≤ 0 → 归 0。
+        assert_eq!(v576_toast_remain(f32::NAN, 4.5), 0.0);
+        assert_eq!(v576_toast_remain(f32::INFINITY, 4.5), 0.0);
+        assert_eq!(v576_toast_remain(f32::NEG_INFINITY, 4.5), 0.0);
+        assert_eq!(v576_toast_remain(1.0, f32::NAN), 0.0);
+        assert_eq!(v576_toast_remain(1.0, f32::INFINITY), 0.0);
+        assert_eq!(v576_toast_remain(1.0, f32::NEG_INFINITY), 0.0);
+        assert_eq!(v576_toast_remain(1.0, 0.0), 0.0);
+        assert_eq!(v576_toast_remain(1.0, -4.5), 0.0);
+        // 极小正寿命叠除有限秒数溢出 +∞ → 归 0（不再产出 NaN）；极大秒数除极小寿命同理。
+        assert_eq!(v576_toast_remain(1.0, 1.0e-45), 0.0);
+        assert_eq!(v576_toast_remain(f32::MAX, 1.0e-45), 0.0);
+        // 极大有限寿命常规：t = 0 → 1；t = 寿命一半 → 0.5。
+        assert_eq!(v576_toast_remain(0.0, f32::MAX), 1.0);
+        assert_eq!(v576_toast_remain(1.5e38, 3.0e38), 0.5);
+    }
+
+    #[test]
+    fn v576_sheen_depth_branches() {
+        // 常规（占比 0.75 / 上限 120）：高度 200 → 150 夹到 120；高度 100 → 75；高度 0 → 0；高度 2 → 1.5。
+        assert_eq!(v576_sheen_depth(200.0, 0.75, 120.0), 120.0);
+        assert_eq!(v576_sheen_depth(100.0, 0.75, 120.0), 75.0);
+        assert_eq!(v576_sheen_depth(0.0, 0.75, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(2.0, 0.75, 120.0), 1.5);
+        // 恰在临界：高度 160 → 120；高度 160.5 → 120.375 夹到 120。
+        assert_eq!(v576_sheen_depth(160.0, 0.75, 120.0), 120.0);
+        assert_eq!(v576_sheen_depth(160.5, 0.75, 120.0), 120.0);
+        // 负高度 / 负占比 / 负上限 → 归 0（调用处 glass_sheen 深度 ≤ 2 跳过绘制）。
+        assert_eq!(v576_sheen_depth(-100.0, 0.75, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, -0.75, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, 0.75, -5.0), 0.0);
+        // 任一输入非有限 → 归 0。
+        assert_eq!(v576_sheen_depth(f32::NAN, 0.75, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(f32::INFINITY, 0.75, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(f32::NEG_INFINITY, 0.75, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, f32::NAN, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, f32::INFINITY, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, 0.75, f32::NAN), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, 0.75, f32::INFINITY), 0.0);
+        assert_eq!(v576_sheen_depth(100.0, 0.75, f32::NEG_INFINITY), 0.0);
+        // 乘溢出 +∞ → 归 0；乘溢出 −∞（正负反号）→ 0。
+        assert_eq!(v576_sheen_depth(3.0e38, 2.0, 120.0), 0.0);
+        assert_eq!(v576_sheen_depth(f32::MAX, f32::MAX, f32::MAX), 0.0);
+        assert_eq!(v576_sheen_depth(3.0e38, -2.0, 120.0), 0.0);
+        // 极大有限不溢出：f32::MAX × 0.5 夹到上限；无限上限不生效时原值。
+        assert_eq!(v576_sheen_depth(f32::MAX, 0.5, f32::MAX), f32::MAX * 0.5);
+        assert_eq!(v576_sheen_depth(100.0, 0.5, 1000.0), 50.0);
     }
 }

@@ -724,12 +724,33 @@ pub async fn qoder_refresh_with_rt(
     Ok((tok, rt, exp))
 }
 
+/// v0.2.576：Qoder 过期时间字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
+/// 常规输入与旧写法 `raw.trim()` 逐字节相同；双 BOM 只剥一层。
+fn trim_qoder_exp_text(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
+/// v0.2.576：有限非负浮点转 u64 的饱和转换。
+/// NaN / -Inf / 负数回落 0；+Inf 与 >= 2^64 的有限数饱和到 u64::MAX（不再依赖 `as` 转换语义）；
+/// 常规有限非负输入小数截断，逐位等于旧写法 `f as u64`。
+fn f64_to_u64_sat(f: f64) -> u64 {
+    if f.is_nan() || f <= 0.0 {
+        0
+    } else if f >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        f as u64
+    }
+}
+
 /// 从 Qoder 令牌响应里解析过期时间（expires_at RFC3339 / 毫秒时间戳 / expires_in 秒）。
 fn qoder_exp_from(v: &Value) -> Option<u64> {
     if let Some(e) = v.get("expires_at") {
         if let Some(raw) = e.as_str() {
             // v0.2.552：先 trim 再试 RFC3339 / 整数，避免带首尾空白的合法时间被丢弃。
-            let s = raw.trim();
+            // v0.2.576：改走 trim_qoder_exp_text（额外仅剥一层前导 BOM）；常规输入逐字节不变。
+            let s = trim_qoder_exp_text(raw);
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
                 return u64::try_from(dt.timestamp()).ok();
             }
@@ -763,11 +784,13 @@ fn expires_in_unix(e: &Value, now: u64) -> Option<u64> {
                 if !f.is_finite() || f < 0.0 {
                     return None;
                 }
-                f as u64
+                // v0.2.576：饱和转换；常规有限非负输入与旧 `f as u64` 逐位一致。
+                f64_to_u64_sat(f)
             }
         }
         Value::String(s) => {
-            let t = s.trim();
+            // v0.2.576：字符串分支改走 trim_qoder_exp_text（去空白 + 仅剥一层前导 BOM）。
+            let t = trim_qoder_exp_text(s);
             if let Ok(u) = t.parse::<u64>() {
                 u
             } else {
@@ -775,7 +798,8 @@ fn expires_in_unix(e: &Value, now: u64) -> Option<u64> {
                 if !f.is_finite() || f < 0.0 {
                     return None;
                 }
-                f as u64
+                // v0.2.576：饱和转换；常规有限非负输入与旧 `f as u64` 逐位一致。
+                f64_to_u64_sat(f)
             }
         }
         _ => return None,
@@ -2274,5 +2298,65 @@ mod qoder_err_tests {
             qoder_exp_from(&json!({"expires_at": "99999999999999999999999"})),
             None
         );
+    }
+
+    // ---- v0.2.576：Qoder 过期时间文本单 BOM 归一 + 浮点转 u64 饱和 ----
+
+    #[test]
+    fn v576_trim_qoder_exp_text_strips_single_bom_and_keeps_plain_inputs() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层 → 再 trim；无 BOM 等价 raw.trim()。
+        assert_eq!(trim_qoder_exp_text("1798675200"), "1798675200");
+        assert_eq!(trim_qoder_exp_text("  2026-01-01T00:00:00Z \n"), "2026-01-01T00:00:00Z");
+        assert_eq!(trim_qoder_exp_text(""), "");
+        assert_eq!(trim_qoder_exp_text(" \t\r\n"), "");
+        // 单个前导 BOM（含被空白包住）剥掉。
+        assert_eq!(trim_qoder_exp_text("\u{feff}1798675200"), "1798675200");
+        assert_eq!(trim_qoder_exp_text(" \u{feff} 1798675200 \n"), "1798675200");
+        // 仅 BOM / BOM+空白 → 空串。
+        assert_eq!(trim_qoder_exp_text("\u{feff}"), "");
+        assert_eq!(trim_qoder_exp_text("  \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一个 BOM（不吞第二层）。
+        assert_eq!(trim_qoder_exp_text("\u{feff}\u{feff}1798675200"), "\u{feff}1798675200");
+        assert_eq!(trim_qoder_exp_text("\u{feff}\u{feff}"), "\u{feff}");
+        // 中间 BOM 不算前导，原样保留。
+        assert_eq!(trim_qoder_exp_text("17\u{feff}9"), "17\u{feff}9");
+    }
+
+    #[test]
+    fn v576_f64_to_u64_sat_and_qoder_exp_tolerate_bom() {
+        // f64_to_u64_sat：NaN / -Inf / 负数回落 0。
+        assert_eq!(f64_to_u64_sat(f64::NAN), 0);
+        assert_eq!(f64_to_u64_sat(f64::NEG_INFINITY), 0);
+        assert_eq!(f64_to_u64_sat(-1.0), 0);
+        assert_eq!(f64_to_u64_sat(-0.0), 0);
+        // +Inf 与超上限有限数饱和到 u64::MAX（1e20 > 2^64≈1.8446744e19）。
+        assert_eq!(f64_to_u64_sat(f64::INFINITY), u64::MAX);
+        assert_eq!(f64_to_u64_sat(f64::MAX), u64::MAX);
+        assert_eq!(f64_to_u64_sat(1e20), u64::MAX);
+        assert_eq!(f64_to_u64_sat(18446744073709551616.0), u64::MAX);
+        // 常规有限非负输入：与旧写法 `f as u64` 逐位一致（小数截断）。
+        assert_eq!(f64_to_u64_sat(0.0), 0);
+        assert_eq!(f64_to_u64_sat(0.9), 0);
+        assert_eq!(f64_to_u64_sat(42.9), 42);
+        assert_eq!(f64_to_u64_sat(1_700_000_000.0), 1_700_000_000);
+        // 2^63 = 9223372036854775808 略低于 2^64，原样转出。
+        assert_eq!(f64_to_u64_sat(9223372036854775808.0), 9223372036854775808);
+        // 2^64 - 2048 = 18446744073709549568 是 < 2^64 的最大可表示 f64。
+        assert_eq!(f64_to_u64_sat(18446744073709549568.0), 18446744073709549568);
+
+        // 接线：带一个前导 BOM 的字符串 expires_at 剥掉后与纯文本同结果；RFC3339 同样可解析。
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": "\u{feff}1798675200"})),
+            Some(1_798_675_200)
+        );
+        assert_eq!(
+            qoder_exp_from(&json!({"expires_at": " \u{feff} 2026-01-01T00:00:00Z \n"})),
+            Some(1_767_225_600)
+        );
+        // 双 BOM 只剥一层 → 第二层留在串首 → 既非 RFC3339 也非整数 → None。
+        assert_eq!(qoder_exp_from(&json!({"expires_at": "\u{feff}\u{feff}1798675200"})), None);
+        // 仅 BOM 视作空 → None；常规输入不变。
+        assert_eq!(qoder_exp_from(&json!({"expires_at": "\u{feff}"})), None);
+        assert_eq!(qoder_exp_from(&json!({"expires_at": "1798675200"})), Some(1_798_675_200));
     }
 }

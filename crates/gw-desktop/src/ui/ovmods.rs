@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.576：图表第八十轮低风险打磨（复核 v0.2.575 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.575 未回退：hero_act_budget（约 L1972）、connect_btn_w（约 L1983）、connect_btn_label_budget（约 L1994）均在原位、行为不变；
+//! - hero 首枚状态胶囊宽抽成纯函数 hero_st_pill_w：min(st_w, max(left_max − lx, 24))；
+//!   任一输入非有限或结果非有限回落 24px（旧式 NaN 经 max / min 透传进胶囊矩形与标签预算）；
+//!   hero 改走该函数，常规有限输入逐位不变；
+//! - hero 地址 / 密钥芯片文案截断预算抽成纯函数 hero_chip_text_budget：max(chip_w − 40, 8)；
+//!   chip_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；
+//!   hero 接入地址芯片改走该函数，常规有限宽逐位不变；
+//! - 新增纯逻辑单测 2 项 v576_hero_st_pill_w_bounds / v576_hero_chip_text_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.575：图表第七十九轮低风险打磨（复核 v0.2.574 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.574 未回退：kpi_title_budget（约 L1894）、kpi_hint_budget（约 L1905）、hero_chip_avail（约 L1916）均在原位、行为不变；
 //! - 复核 v0.2.574 新增 health_top_title_avail（约 L1928）在 health Top 标题调用点原位、行为不变；
@@ -776,8 +785,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // v0.2.533：极窄卡（left_max − lx < st_w ≈ 79px，w < 146px）下首枚状态胶囊宽夹在可用宽内（下限 24px）；
         // 标签按框内预算「宽 − 22（色点 19 + 右留 3 气口）」fit_text 且放不下则省略（fit_text 保底「单字 + …」约 21px 不得越框）；
         // 常规宽度（left_max − lx ≥ 79px）胶囊宽与「服务运行中」整串直绘、像素不变。
-        let st_avail = (left_max - lx).max(0.0);
-        let st_pill_w = st_w.min(st_avail.max(24.0));
+        // v0.2.576：状态胶囊宽走纯函数 hero_st_pill_w（常规有限输入逐位不变；非有限回落 24px）。
+        let st_pill_w = hero_st_pill_w(st_w, left_max, lx);
         let st_fit: f32 = (st_pill_w - 22.0).max(0.0);
         // v0.2.548：与同卡号池胶囊 bp_show（v0.2.546）同口径补实测宽复检 —— 边界（st_fit 21–22px）下 fit_text 保底「单字 + …」
         // 约 21px 仍可能略宽于 st_fit、贴到胶囊右缘 → 截断结果按实测宽复检，仍超预算则省略标签（色点 / 胶囊底保留）；
@@ -876,7 +885,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     pt::top_hl(p, cp, pt::R_SMALL, dark, 0.85);
     // v0.2.534：极窄芯片（ep_w < 48px）下预算 `ep_w − 40` 会 ≤ 0，fit_text 保底「单字 + …」仍越出芯片 → 预算下限 8px 且 ≤ 实测宽放不下则省略。
-    let ep_budget: f32 = (ep_w - 40.0).max(8.0);
+    // v0.2.576：芯片文案预算走纯函数 hero_chip_text_budget（常规有限宽逐位不变；非有限回落 8px）。
+    let ep_budget: f32 = hero_chip_text_budget(ep_w);
     let ep_raw = fit_text(p, &ep, ep_budget, &mf);
     let ep_show: String = if pt::tw(p, &ep_raw, &mf) <= ep_budget { ep_raw } else { String::new() };
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
@@ -1919,6 +1929,29 @@ fn hero_chip_avail(avail: f32) -> f32 {
     }
     let a = avail.max(16.0);
     if a.is_finite() { a } else { 16.0 }
+}
+
+/// v0.2.576：hero 首枚状态胶囊宽（纯逻辑，便于极窄卡 / 退化输入回归）——
+/// st_w 与 max(left_max − lx, 24) 取小（旧式先 max(..., 0) 再 max(..., 24)，有限输入等价）；
+/// 任一输入非有限或结果非有限回落 24px（旧式 not a number 经 max / min 透传进胶囊矩形与标签预算）；
+/// 常规有限输入与 hero 旧内联 `st_w.min((left_max - lx).max(0.0).max(24.0))` 逐位一致。
+fn hero_st_pill_w(st_w: f32, left_max: f32, lx: f32) -> f32 {
+    if !st_w.is_finite() || !left_max.is_finite() || !lx.is_finite() {
+        return 24.0;
+    }
+    let w = st_w.min((left_max - lx).max(24.0));
+    if w.is_finite() { w } else { 24.0 }
+}
+
+/// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
+/// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
+/// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
+fn hero_chip_text_budget(chip_w: f32) -> f32 {
+    if !chip_w.is_finite() {
+        return 8.0;
+    }
+    let b = (chip_w - 40.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
 }
 
 /// v0.2.574：health 环形 Top 列表标题（「活跃代理地区 Top 5」）可用宽（纯逻辑，便于窄卡与链接相碰回归）——
@@ -5219,5 +5252,58 @@ mod tests {
         // 极值有限：f32::MAX − 24 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
         assert_eq!(connect_btn_label_budget(f32::MAX), f32::MAX);
         assert_eq!(connect_btn_label_budget(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v576_hero_st_pill_w_bounds() {
+        // hero_st_pill_w：常规有限 —— st_w 79、left_max 200、lx 20 → min(79, max(180, 24)) = 79；
+        // st_w 79、left_max 100、lx 20 → min(79, 80) = 79；st_w 79、left_max 95、lx 20 → min(79, 75) = 75。
+        assert_eq!(hero_st_pill_w(79.0, 200.0, 20.0), 79.0);
+        assert_eq!(hero_st_pill_w(79.0, 100.0, 20.0), 79.0);
+        assert_eq!(hero_st_pill_w(79.0, 95.0, 20.0), 75.0);
+        // 极窄左块：st_w 79、left_max 40、lx 20 → max(20, 24) = 24 → min(79, 24) = 24 恰在下限；
+        // st_w 20、left_max 40、lx 20 → min(20, 24) = 20 原样（胶囊自身更窄）；st_w 79、left_max 20、lx 20 → max(0, 24) = 24 → 24。
+        assert_eq!(hero_st_pill_w(79.0, 40.0, 20.0), 24.0);
+        assert_eq!(hero_st_pill_w(20.0, 40.0, 20.0), 20.0);
+        assert_eq!(hero_st_pill_w(79.0, 20.0, 20.0), 24.0);
+        // 小数：st_w 79、left_max 90.5、lx 20 → 70.5 原样；st_w 79、left_max 40.5、lx 20 → max(20.5, 24) = 24 → 24。
+        assert!((hero_st_pill_w(79.0, 90.5, 20.0) - 70.5).abs() < 1e-6);
+        assert_eq!(hero_st_pill_w(79.0, 40.5, 20.0), 24.0);
+        // 非有限：st_w / left_max / lx 任一 NaN / ±Inf 一律回落 24px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hero_st_pill_w(v, 200.0, 20.0), 24.0);
+            assert_eq!(hero_st_pill_w(79.0, v, 20.0), 24.0);
+            assert_eq!(hero_st_pill_w(79.0, 200.0, v), 24.0);
+        }
+        // 极值有限：st_w = f32::MAX、left_max 200、lx 20 → 可用 180 → min(MAX, 180) = 180；
+        // st_w 79、left_max = f32::MAX、lx 20 → max(MAX − 20, 24) = MAX → min(79, MAX) = 79；
+        // st_w 79、left_max = f32::MAX、lx = −f32::MAX → 差溢出 +Inf → max(+Inf, 24) = +Inf → min(79, +Inf) = 79 仍有限原样。
+        assert_eq!(hero_st_pill_w(f32::MAX, 200.0, 20.0), 180.0);
+        assert_eq!(hero_st_pill_w(79.0, f32::MAX, 20.0), 79.0);
+        assert_eq!(hero_st_pill_w(79.0, f32::MAX, -f32::MAX), 79.0);
+    }
+
+    #[test]
+    fn v576_hero_chip_text_budget_bounds() {
+        // hero_chip_text_budget：常规有限 —— chip_w 100 → 60；80 → 40；48 → 8 恰在下限；47.5 → 7.5 夹到 8。
+        assert_eq!(hero_chip_text_budget(100.0), 60.0);
+        assert_eq!(hero_chip_text_budget(80.0), 40.0);
+        assert_eq!(hero_chip_text_budget(48.0), 8.0);
+        assert_eq!(hero_chip_text_budget(47.5), 8.0);
+        // 小数：100.5 − 40 = 60.5 原样；40.25 − 40 = 0.25 夹到 8。
+        assert!((hero_chip_text_budget(100.5) - 60.5).abs() < 1e-6);
+        assert_eq!(hero_chip_text_budget(40.25), 8.0);
+        // 极窄 / 负宽：40 → 0 夹到 8；16 → −24 夹到 8；0 → −40 夹到 8；−30 → −70 夹到 8。
+        assert_eq!(hero_chip_text_budget(40.0), 8.0);
+        assert_eq!(hero_chip_text_budget(16.0), 8.0);
+        assert_eq!(hero_chip_text_budget(0.0), 8.0);
+        assert_eq!(hero_chip_text_budget(-30.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hero_chip_text_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 40 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(hero_chip_text_budget(f32::MAX), f32::MAX);
+        assert_eq!(hero_chip_text_budget(-f32::MAX), 8.0);
     }
 }
