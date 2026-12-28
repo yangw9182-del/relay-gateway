@@ -4953,8 +4953,8 @@ mod tests {
             assert_eq!(donut_sw_clamp(v, 40.0), 2.0);
             assert_eq!(donut_sw_clamp(6.5, v), 2.0);
         }
-        // 溢出：radius = f32::MAX → radius × 0.7 = +Inf 非有限 → 回落 2；radius = −f32::MAX → 乘积 −Inf 非有限 → 2。
-        assert_eq!(donut_sw_clamp(6.5, f32::MAX), 2.0);
+        // 极值：radius = f32::MAX → radius × 0.7 ≈ 2.38e38 仍有限 → hi 巨大，sw 6.5 原样；radius = −f32::MAX → 乘积 −Inf，hi = max(−Inf, 2) = 2 → 回落 2。
+        assert_eq!(donut_sw_clamp(6.5, f32::MAX), 6.5);
         assert_eq!(donut_sw_clamp(6.5, -f32::MAX), 2.0);
     }
 }
