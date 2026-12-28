@@ -69585,4 +69585,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.681.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`a67cdfac916a700291a1c07535ec94e10cec2be6`（tree `70666d1b3a298e267caed04141de4ea6a7933f34`）；标签 `v0.2.578`（annotated tag 对象 `b44aa5ea2fb2196096ed05178de26a7b0ee78775`）。
+- GitHub Actions：CI run `52378873285` — build 成功（success），产物已发布。
+- Release `501437788`：
+  - `RelayGateway-v0.2.578-Setup.exe`：15448844 B（asset id 960741719）。
+  - `relay-gateway-v0.2.578-windows-x64.zip`：36131753 B（asset id 960741721）。
+- 本机安装：旧进程 pid 18988（子进程 17244,3164）→ 新进程 pid 1272，WorkingSet 144.2 MB，窗口句柄 137036616，端口 8790 监听；health 版本 `0.2.578`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0，log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 137036616、CPU 采样 可见 2.2 / 最小化 0.3 / 恢复 1.4）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）/ 4884 smart_gateway.py（监听 8787）/ 16536 gateway_watchdog.py / 6280 codearts_bridge.py（8789）均存活；本轮安装只结束旧 relay-gateway 进程（旧 pid 18988，子进程 17244,3164），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52378873285`，build 任务 success）完成；测试按 #[test] 计数 gw-api 324（relay 58）/ gw-runtime 406 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen228.png`（1600×1000，已收回托盘）：监控与流水页、雅白云母主题、Rust 引擎在线 v0.2.578，最近调用 85（成功率 9.4% / 失败率 90.6%，成功 8 / 失败 77 / 恢复 5 即 6.1%）/ 平均延迟 1,261 ms（成功均值 3,612 ms、首字流式 0 ms、2.5 tok/s、P50 1.24 s、P90 19.51 s、P95 19.51 s）/ Token 214（输入 193 输出 21）/ 签到状态 0 / 28,932（失败 0、运行中 否），筛选命中 85 条，列表 deepseek-flash、glm-5.3、sensenova-6.8-flash 等 2,294 ms 恢复成功绿标与 54 ms 失败红标正常，一条 19,506 ms 恢复成功，侧栏 1.2 万 / 1.4 万 / 3,230 / 3,905，界面无回归。
+- 本版内容（§4.681.2）：A 图表：ovcharts.rs 408560 B 5854 行（55 -> 56 测试），新增 v578_stat_lab_avail；ovmods.rs 394281 B 5387 行（50 -> 51 测试），新增 v578_key_chip_budget。B 子页面：ui.rs 790293 B 13005 行（24 -> 25 测试），新增 v578_toast_out_fade；extra.rs 224817 B 3214 行（23 -> 24 测试），新增 v578_donut_rest_pct。C 后端：gw-api history.rs 55514 B 1243 行（16 -> 17 测试），新增 v578_tps_from_tokens_ms；gw-runtime state.rs 58720 B 1452 行（23 -> 24 测试），新增 v578_health_factor_of。
+- 安装后 exe：26039296 B 2026-12-29 04:32:28 sha256 CDE8D30788DB5CE8525C045A5A0AF9E984B6346575B7CF6D9015BE798C50BC84。
