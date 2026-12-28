@@ -60,6 +60,15 @@
 //! - 折线图 X 轴相邻时间刻度像素步距抽成纯函数 line_xtick_step_w：plot_w / (n − 1)，n < 2 或 plot_w 非有限或结果非有限回落 0
 //!   （旧式 NaN 步距带进轴刻度坐标与末标签让位判定）；line_frame 改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v570_hbar_bar_h_and_val_budget_bounds / v570_donut_step_n_and_line_xtick_step_w_bounds，不引入 egui 运行期依赖。
+//! v0.2.571：图表第七十五轮低风险打磨（复核 v0.2.570 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.570 未回退：hbar_bar_h（约 L1236）、hbar_val_budget（约 L1245）、donut_step_n（约 L1256）、line_xtick_step_w（约 L1270）均在原位、行为不变；
+//! - 柱状图 / 条形图悬停浮层宽度上限抽成纯函数 chart_w_cap：max(rect_w − 4, floor)（vbar 下限 24 / 12、hbar 下限 24）；
+//!   rect_w 或 floor 非有限回落 floor（非有限则 0），旧式 +Inf 得 +Inf、NaN 经 max 透传 NaN 带进浮层宽与居中落位；
+//!   vbar / hbar 五处内联式统一改走该函数，常规有限宽逐位不变；
+//! - 环形图（donut）内圆可用宽抽成纯函数 donut_inner_w：max((radius − sw × 0.5) × 2 × 0.90, 16)；
+//!   radius / sw 非有限或结果溢出非有限回落 16px（旧式 NaN 经 max 透传 NaN 内宽、+Inf 把无限预算带进 fit_text 与圆内复检）；
+//!   donut 改走该函数，常规有限半径逐位不变；
+//! - 新增纯逻辑单测 1 项 v571_chart_w_cap_and_donut_inner_w_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1275,6 +1284,28 @@ fn line_xtick_step_w(plot_w: f32, n: usize) -> f32 {
     if step.is_finite() { step } else { 0.0 }
 }
 
+/// v0.2.571：柱状图 / 条形图悬停浮层宽度上限（纯逻辑，便于极窄矩形回归）—— max(rect_w − 4, floor)；
+/// rect_w / floor 非有限回落 floor（非有限则 0），旧式 +Inf 得 +Inf / NaN 经 max 透传 NaN，带进浮层宽与居中落位；
+/// 常规有限 rect_w（含 rect_w − 4 低于下限时同样夹到 floor）与 vbar / hbar 旧内联逐位一致。
+fn chart_w_cap(rect_w: f32, floor: f32) -> f32 {
+    if !rect_w.is_finite() || !floor.is_finite() {
+        return if floor.is_finite() { floor } else { 0.0 };
+    }
+    let c = (rect_w - 4.0).max(floor);
+    if c.is_finite() { c } else { floor }
+}
+
+/// v0.2.571：环形图（donut）内圆可用宽（纯逻辑，便于极窄环回归）—— max((radius − sw × 0.5) × 2 × 0.90, 16)；
+/// radius / sw 非有限或结果溢出非有限回落 16px（旧式 NaN 经 max 透传 NaN 内宽、+Inf 把无限预算带进 fit_text 与圆内复检）；
+/// 常规有限半径（含极窄环内宽低于 16px 时同样夹到下限）与 donut 旧内联逐位一致。
+fn donut_inner_w(radius: f32, sw: f32) -> f32 {
+    if !radius.is_finite() || !sw.is_finite() {
+        return 16.0;
+    }
+    let w = ((radius - sw * 0.5) * 2.0 * 0.90).max(16.0);
+    if w.is_finite() { w } else { 16.0 }
+}
+
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
     if rows.is_empty() || rect.height() < 12.0 || rect.width() < 80.0 || row_h < 6.0 {
@@ -1574,7 +1605,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.525：悬停浮层标签预算按浮层实际可用宽同源 —— 浮层宽 w ≤ w_cap（rect.width − 4，常规时被 96 下限 / 152 上限约束），
         // 标签区为 w − 19（色点 15 + 右留 4），旧式写死 140px 在窄卡（rect 宽 80–160px）会先按 140 排完再被 w − 12 截成「…」；
         // 常规宽度（rect ≥ 163px）预算仍为 140px，结果与原版一致。
-        let w_cap = (rect.width() - 4.0).max(24.0);
+        // v0.2.571：浮层宽上限走纯函数 chart_w_cap（常规有限宽逐位不变；rect 宽非有限回落 24px）。
+        let w_cap = chart_w_cap(rect.width(), 24.0);
         // v0.2.544：极窄卡（w_cap 下限 24px，标签预算下限 12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于初始预算 →
         // 新增显式预算 hlab_bud: f32 并按实测宽复检，仍超预算则省略标签（浮层底 / 色点 / 读数保留）；常规宽度像素不变。
         // v0.2.566：标签预截断预算走纯函数 hbar_tip_label_bud（常规逐位一致；w_cap 非有限回落 12px）。
@@ -1899,7 +1931,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         .map(|pi| {
             let pf = pt::bold_font(9.2);
             let pw = pt::tw(p, &rows[pi].text, &pf);
-            let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
+            let pill_w = (pw + 10.0).min(chart_w_cap(rect.width(), 12.0));
             let pill_h = 13.0;
             let cx = plot.min.x + slot * (pi as f32 + 0.5);
             let h = vbar_bar_h(vals[pi], axis_max, plot_h);
@@ -2013,7 +2045,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     let pf = pt::bold_font(9.2);
                     let pw = pt::tw(p, &r.text, &pf);
                     // v0.2.509：胶囊宽度受图表矩形约束（极窄卡不越界），并与相邻高柱做纵向避让（上移最多 4 档）。
-                    let pill_w = (pw + 10.0).min((rect.width() - 4.0).max(12.0));
+                    let pill_w = (pw + 10.0).min(chart_w_cap(rect.width(), 12.0));
                     let pill_h = 13.0;
                     // v0.2.562：胶囊初始落位走纯函数 vbar_pill_place（常规逐位一致）。
                     let p0 = vbar_pill_place(rect, cx, pill_w, pill_h, base_y, h);
@@ -2057,7 +2089,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 // 普通柱顶小数值：仅宽槽且非悬停时显示，弱化避免拥挤；若与峰值读数矩形相交则让位不画。
                 // v0.2.527：读数先按槽宽（slot − 2）与 rect 宽 − 4 取小后 fit_text，再按实测字宽的一半夹在 rect 内 ——
                 // 旧式固定 ±8px 夹紧点未计字宽，长读数（如「123.4M」约 37px）在首 / 末柱会越出 rect 约 10px 被裁半截。
-                let fit_w = (slot - 2.0).min((rect.width() - 4.0).max(12.0)).max(12.0);
+                let fit_w = (slot - 2.0).min(chart_w_cap(rect.width(), 12.0)).max(12.0);
                 let vtxt = if pt::tw(p, &r.text, &f_val) > fit_w { super::ov::fit_text(p, &r.text, fit_w, &f_val) } else { r.text.clone() };
                 let vw = pt::tw(p, &vtxt, &f_val);
                 // v0.2.568：横向居中落位走纯逻辑 chart_edge_x（常规有限输入逐位不变）。
@@ -2136,7 +2168,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         let r = &rows[hi];
         // v0.2.526：标签预算与 hbar v0.2.525 同口径 —— 按浮层实际宽上限 w_cap（rect.width − 4，下限 24）的标签区
         // w_cap − 19（色点 15 + 右留 4）预截断，常规宽度（rect ≥ 153px）仍为 130px 与原版一致，窄卡不再先按 130 排完再被 lbudget 截。
-        let w_cap = (rect.width() - 4.0).max(24.0);
+        let w_cap = chart_w_cap(rect.width(), 24.0);
         // v0.2.547：预截断预算与下方实际绘制预算同口径 —— 极窄浮层（w_cap < 68px）隐藏色点、标签自 +6 起绘（右留 4px，预算 w_cap − 10），
         // 旧式固定按 w_cap − 19 预截会在 56–67px 的窄浮层上把标签多截 9px；w_cap ≥ 68px（rect ≥ 72px）仍沿用旧式预算，常规宽度像素不变。
         let l_pre: f32 = vbar_tip_label_bud(w_cap);
@@ -2232,7 +2264,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let btxt = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
             let bf = pt::bold_font(9.6);
             let bw_txt = pt::tw(p, &btxt, &bf);
-            let bubble_w = (bw_txt + 12.0).min((rect.width() - 4.0).max(24.0));
+            let bubble_w = (bw_txt + 12.0).min(chart_w_cap(rect.width(), 24.0));
             let bubble_h = 15.0f32;
             // v0.2.568：气泡横向居中落位走纯逻辑 chart_edge_x（常规有限输入逐位不变）。
             let bub_cx = chart_edge_x(cx, bubble_w * 0.5, 1.0, rect.min.x, rect.max.x);
@@ -2623,7 +2655,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     }
     // 中心读数：悬停段时切换为段读数，否则显示主读数；切换按 any_hw 交叉淡化 + 轻微位移，避免硬切跳变。
     // 按内圆可用宽（内径 × 0.90）自动缩放字号并裁剪，小半径环也不溢出；主/副文统一基线与行距。
-    let inner_w = ((radius - sw * 0.5) * 2.0 * 0.90).max(16.0);
+    // v0.2.571：内圆可用宽走纯函数 donut_inner_w（常规有限半径逐位不变；非有限 / 溢出回落 16px）。
+    let inner_w = donut_inner_w(radius, sw);
     let cy_main = center.y - (radius * 0.10).clamp(2.0, 5.0);
     let cy_sub = center.y + (radius * 0.34).clamp(9.0, 14.0);
     // 主读数（未悬停时）：alpha = 1 - hov_vis，向上微移淡出
@@ -5092,5 +5125,50 @@ mod tests {
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(line_xtick_step_w(v, 5), 0.0);
         }
+    }
+
+    #[test]
+    fn v571_chart_w_cap_and_donut_inner_w_bounds() {
+        // chart_w_cap：常规有限 rect_w —— 300 − 4 = 296；100 − 4 = 96；恰在 24 下限 28 − 4 = 24；下限 12 时 16 − 4 = 12。
+        assert_eq!(chart_w_cap(300.0, 24.0), 296.0);
+        assert_eq!(chart_w_cap(100.0, 24.0), 96.0);
+        assert_eq!(chart_w_cap(28.0, 24.0), 24.0);
+        assert_eq!(chart_w_cap(16.0, 12.0), 12.0);
+        // 窄于下限：rect_w 20 − 4 = 16 → 夹到 24；rect_w 10 − 4 = 6 → 夹到 12；rect_w 0 − 4 = −4 → 夹到 24。
+        assert_eq!(chart_w_cap(20.0, 24.0), 24.0);
+        assert_eq!(chart_w_cap(10.0, 12.0), 12.0);
+        assert_eq!(chart_w_cap(0.0, 24.0), 24.0);
+        // 小数：rect_w 130.5 − 4 = 126.5 原样；rect_w 27.0 − 4 = 23.0 夹到 24。
+        assert!((chart_w_cap(130.5, 24.0) - 126.5).abs() < 1e-5);
+        assert!((chart_w_cap(27.0, 24.0) - 24.0).abs() < 1e-5);
+        // 非有限 rect_w：NaN / +Inf / −Inf 一律回落 floor；floor 非有限回落 0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(chart_w_cap(v, 24.0), 24.0);
+            assert_eq!(chart_w_cap(v, 12.0), 12.0);
+            assert_eq!(chart_w_cap(100.0, v), 0.0);
+            assert_eq!(chart_w_cap(v, v), 0.0);
+        }
+        assert_eq!(chart_w_cap(100.0, -5.0), 96.0);
+
+        // donut_inner_w：常规有限 —— radius 40、sw 6 → (40 − 3) × 2 × 0.90 = 66.6；radius 20、sw 4 → 18 × 1.8 = 32.4。
+        assert!((donut_inner_w(40.0, 6.0) - 66.6).abs() < 1e-4);
+        assert!((donut_inner_w(20.0, 4.0) - 32.4).abs() < 1e-4);
+        // 极窄环：radius 9、sw 7 → 5.5 × 1.8 = 9.9 夹到下限 16；恰在 16：radius 10、sw 2 → 9 × 1.8 = 16.2（未夹，> 16）；
+        // radius 10、sw 2.5 → 8.75 × 1.8 = 15.75 夹到 16。
+        assert_eq!(donut_inner_w(9.0, 7.0), 16.0);
+        assert!((donut_inner_w(10.0, 2.0) - 16.2).abs() < 1e-4);
+        assert_eq!(donut_inner_w(10.0, 2.5), 16.0);
+        // 负线宽 / 负半径：乘积退化 → 夹到下限 16；sw 为负但内径仍有效：radius 40、sw −2 → 41 × 1.8 = 73.8。
+        assert_eq!(donut_inner_w(40.0, 500.0), 16.0);
+        assert_eq!(donut_inner_w(-5.0, 2.0), 16.0);
+        assert!((donut_inner_w(40.0, -2.0) - 73.8).abs() < 1e-4);
+        // 非有限：NaN / ±Inf 一律回落 16px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(donut_inner_w(v, 6.0), 16.0);
+            assert_eq!(donut_inner_w(40.0, v), 16.0);
+        }
+        // 溢出：radius = f32::MAX、sw = 6 → radius − 3 ≈ f32::MAX，× 2 溢出 +Inf → 回落 16；radius = f32::MAX、sw = −f32::MAX → 差溢出 +Inf → 16。
+        assert_eq!(donut_inner_w(f32::MAX, 6.0), 16.0);
+        assert_eq!(donut_inner_w(f32::MAX, -f32::MAX), 16.0);
     }
 }

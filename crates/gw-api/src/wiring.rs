@@ -2,6 +2,9 @@
 //!
 //! 零常驻线程、零常驻内存：仅在扫描、接入（Connect）或还原（Disconnect）时按需读写
 //! 本地 CLI / IDE 原生配置，并把修改前原始内容保存到 `{cfg_dir}/client_stash.json` 以便无损退回。
+//!
+//! v0.2.571：`patch_gemini_files` 的 `.env` 既有行过滤抽成 `gemini_env_line_is_managed`
+//! （容忍键名两侧空白与 `export ` 前缀，正常 `KEY=value` 行逐字节沿用旧口径）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -482,6 +485,21 @@ fn patch_codex_files(config_toml: &Path, auth_json: &Path, base: &str, token: &s
     write_json_obj(auth_json, &auth)
 }
 
+/// v0.2.571：判定 `.env` 既有行是否属于接入补丁要覆盖的 Gemini 键。
+///
+/// 旧写法只看 `starts_with("GOOGLE_GEMINI_BASE_URL=")` / `starts_with("GEMINI_API_KEY=")`；
+/// 这里同样 trim 行首尾，并额外容忍 `export ` 前缀与 `=` 两侧空白（dotenv 常见写法），
+/// 避免重复键写进 `.env`。正常 `KEY=value` 行判定与旧写法一致；其他行一律保留。
+fn gemini_env_line_is_managed(line: &str) -> bool {
+    let t = line.trim();
+    let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
+    let Some((key, _)) = t.split_once('=') else {
+        return false;
+    };
+    let key = key.trim();
+    key == "GOOGLE_GEMINI_BASE_URL" || key == "GEMINI_API_KEY"
+}
+
 fn patch_gemini_files(env_path: &Path, settings_path: &Path, base: &str, token: &str) -> Result<(), String> {
     if let Some(parent) = env_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -489,10 +507,7 @@ fn patch_gemini_files(env_path: &Path, settings_path: &Path, base: &str, token: 
     let existing = read_text_or_empty(env_path)?;
     let mut lines: Vec<String> = existing
         .lines()
-        .filter(|l| {
-            let t = l.trim();
-            !t.starts_with("GOOGLE_GEMINI_BASE_URL=") && !t.starts_with("GEMINI_API_KEY=")
-        })
+        .filter(|l| !gemini_env_line_is_managed(l))
         .map(str::to_string)
         .collect();
     lines.push(format!("GOOGLE_GEMINI_BASE_URL={base}"));
@@ -835,5 +850,28 @@ mod tests {
         assert_eq!(a, dirs::config_dir().unwrap_or_else(|| home.join(".config")));
         std::env::remove_var("GW_WIRING_HOME");
         std::env::remove_var("GW_WIRING_APPDATA");
+    }
+
+    // ---------- v0.2.571：gemini .env 受管键行判定 ----------
+
+    #[test]
+    fn v571_gemini_env_line_is_managed_tolerates_spacing_and_export() {
+        // 正常 KEY=value：受管，与旧 starts_with 判定一致。
+        assert!(gemini_env_line_is_managed("GOOGLE_GEMINI_BASE_URL=http://old"));
+        assert!(gemini_env_line_is_managed("GEMINI_API_KEY=k1"));
+        // 行首尾空白 / 键名与等号周围空白 / export 前缀：边界更宽容，同样视为受管。
+        assert!(gemini_env_line_is_managed("  GEMINI_API_KEY = k1  "));
+        assert!(gemini_env_line_is_managed("\tGOOGLE_GEMINI_BASE_URL\t=\thttp://x\r"));
+        assert!(gemini_env_line_is_managed("export GEMINI_API_KEY=k1"));
+        assert!(gemini_env_line_is_managed("export   GOOGLE_GEMINI_BASE_URL=http://x"));
+        // 非受管行必须保留：其它键、注释、无等号、键名仅前缀相同。
+        assert!(!gemini_env_line_is_managed("OLD=1"));
+        assert!(!gemini_env_line_is_managed("GEMINI_API_KEY"));
+        assert!(!gemini_env_line_is_managed(""));
+        assert!(!gemini_env_line_is_managed("   "));
+        assert!(!gemini_env_line_is_managed("# GEMINI_API_KEY=k1"));
+        assert!(!gemini_env_line_is_managed("GOOGLE_GEMINI_BASE_URL_EXTRA=1"));
+        assert!(!gemini_env_line_is_managed("EXPORT GEMINI_API_KEY=k1"));
+        assert!(!gemini_env_line_is_managed("export OLD=1"));
     }
 }

@@ -10,6 +10,9 @@
 //! `snapshot` / `pick_for` 同样补 url tie-break；`mark_ok` 的 `ok` 计数饱和 +1；
 //! `mark_bad` / `blacklist` 的时间戳与小时乘法饱和，`now` 接近 `u64::MAX` 时不再溢出；
 //! `parse_hostport` 前缀剥离大小写不敏感，`import_python_db` 的延迟/时间戳转换夹取并拒绝 NaN。
+//!
+//! v0.2.571：`import_python_db` 的 `protocol` 列归一抽成 `normalize_import_scheme`
+//! （先 trim 再大小写不敏感匹配，未知/空串仍回落 `http`），补 1 个单测。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -790,11 +793,8 @@ impl ProxyPool {
                 let Some((host, port)) = parse_hostport(&proxy) else {
                     continue;
                 };
-                let scheme = match proto.to_ascii_lowercase().as_str() {
-                    "socks5" | "socks" => "socks5",
-                    "socks4" => "socks4",
-                    _ => "http",
-                };
+                // v0.2.571：protocol 列统一走 normalize_import_scheme（trim + 大小写不敏感）。
+                let scheme = normalize_import_scheme(&proto);
                 let region = if country.eq_ignore_ascii_case("CN") {
                     "cn"
                 } else if country.is_empty() {
@@ -976,6 +976,18 @@ fn strip_http_scheme_ci(s: &str) -> &str {
         &s[8..]
     } else {
         s
+    }
+}
+
+/// v0.2.571：Python `proxy.db` 的 `protocol` 列归一到本池 scheme 名。
+///
+/// 先 trim 首尾空白，再 ASCII 大小写不敏感匹配；`socks`/`socks5` → `socks5`，
+/// `socks4` → `socks4`，其余（含空串/未知协议）一律回落 `http`（与旧 `_ => "http"` 一致）。
+fn normalize_import_scheme(proto: &str) -> &'static str {
+    match proto.trim().to_ascii_lowercase().as_str() {
+        "socks5" | "socks" => "socks5",
+        "socks4" => "socks4",
+        _ => "http",
     }
 }
 
@@ -2352,5 +2364,27 @@ mod tests {
         // 正常无空白输入与旧实现逐字节一致。
         assert_eq!(host_of("http://1.2.3.4:8080"), "1.2.3.4");
         assert_eq!(host_of("plain-host"), "plain-host");
+    }
+
+    // ---- v0.2.571：import_python_db protocol 列归一（trim + 大小写不敏感） ----
+    #[test]
+    fn v571_normalize_import_scheme_trims_and_folds_case() {
+        // 常规小写值与旧 match 逐字节一致。
+        assert_eq!(normalize_import_scheme("http"), "http");
+        assert_eq!(normalize_import_scheme("socks5"), "socks5");
+        assert_eq!(normalize_import_scheme("socks"), "socks5");
+        assert_eq!(normalize_import_scheme("socks4"), "socks4");
+        // 大写 / 混合大小写 / 首尾空白：旧实现 to_ascii_lowercase 后未匹配会回落 http，
+        // 现在先 trim 再折叠大小写，归到正确的 scheme。
+        assert_eq!(normalize_import_scheme("SOCKS5"), "socks5");
+        assert_eq!(normalize_import_scheme("  Http "), "http");
+        assert_eq!(normalize_import_scheme(" HTTPS "), "http");
+        assert_eq!(normalize_import_scheme(" socks "), "socks5");
+        assert_eq!(normalize_import_scheme("\tSOCKS4\r\n"), "socks4");
+        // 未知协议 / 空串 / 纯空白：一律回落 http。
+        assert_eq!(normalize_import_scheme(""), "http");
+        assert_eq!(normalize_import_scheme("   "), "http");
+        assert_eq!(normalize_import_scheme("https"), "http");
+        assert_eq!(normalize_import_scheme("socks5h"), "http");
     }
 }

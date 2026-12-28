@@ -39,6 +39,7 @@
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 环形图半径抽为纯函数 `v568_donut_rad`：常规沿用 `(min(内容宽, 内容高) × 0.34).clamp(20, 56)` 逐像素不变，任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）；② 条形图图例右侧读数可用宽抽为纯函数 `v568_val_room`：常规沿用 `(图例条宽 − 30 − 首标签实测宽 − 中段间隙).max(0)` 逐像素不变（调用处 `val_room > 12` 门槛 / 截断逻辑不变），任一输入非有限或差非有限（极大坐标相减溢出 ±∞）时归 0（整段隐藏，不再把 NaN / ±∞ 预算传入 `fit_text` 与 `tw` 复检）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 折线视图顶部玻璃图例条首标签预算抽为纯函数 `v570_line_lab_w`：常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（常规 300 → 84），图例条宽非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 签到概览脚注徽章右缘可用宽抽为纯函数 `v570_ck_badge_avail`：常规沿用 `(卡片右缘 − 4 − 当前笔位 nx).max(0)` 逐像素不变（常规 400 / 100 → 296），卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.571：细节打磨（2 处）—— ① 浮层卡片头副标题文字预算抽为纯函数 `v571_ffit_bud`（2026-12-28）：常规沿用 `(副标题预算 − 9).max(20)` 逐像素不变（预算 138 → 129），预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 环形图例每行迷你占比条填充宽抽为纯函数 `v571_donut_bar_fill_w`：常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3），条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 且不绘制零宽填充），极窄条不再以最小 3px 越出条右缘。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -181,7 +182,8 @@ pub(super) fn head(
         // v0.2.566：副标题预算与引导线长走纯函数（常规宽度逐像素不变，非有限输入归 0 跳过 / 不绘）。
         let sub_max = v566_ov_head_sub_max(r.min.x, mx);
         if sub_max > 40.0 {
-            let ts = fit_text(p, sub, (sub_max - 9.0).max(20.0), &sf);
+            // v0.2.571：副标题文字预算走纯函数 v571_ffit_bud（常规宽度逐像素一致，非有限 / 溢出归最小 20）。
+            let ts = fit_text(p, sub, v571_ffit_bud(sub_max), &sf);
             // v0.2.470：说明文字前加 2.5×9 强调色刻度，与配置项标签/表格状态刻度统一。
             // v0.2.499：刻度补柔光晕，与 calls 表头 / 浮层行刻度呼应。
             let stk = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 11.5), Vec2::new(2.5, 9.0));
@@ -408,7 +410,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             let track = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new(bw, 2.4));
                             p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, if dark { 0.085 } else { 0.060 }));
                             if frac > 0.0 {
-                                let fill = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new((bw * frac).max(3.0), 2.4));
+                                // v0.2.571：占比条填充宽走纯函数 v571_donut_bar_fill_w（常规宽度逐像素一致，非有限 / 逆序归 0）。
+                                let fill_w = v571_donut_bar_fill_w(bw, frac);
+                                let fill = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new(fill_w, 2.4));
                                 pt::grad_rect_h(p, fill, pt::mix(r.color, col.surface, if dark { 0.30 } else { 0.22 }), r.color);
                                 if fill.width() > 6.0 {
                                     p.circle_filled(Pos2::new(fill.max.x - 1.2, fill.center().y), 1.6, pt::a(Color32::WHITE, if dark { 0.55 } else { 0.70 }));
@@ -2183,6 +2187,26 @@ fn v570_ck_badge_avail(r_max_x: f32, nx: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.571：浮层卡片头副标题文字预算 —— 常规沿用 `(副标题预算 − 9 刻度与间隙).max(20)` 逐像素不变（预算 138 → 129）；
+/// 预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`。
+fn v571_ffit_bud(sub_max: f32) -> f32 {
+    if !sub_max.is_finite() {
+        return 20.0;
+    }
+    let v = (sub_max - 9.0).max(20.0);
+    if v.is_finite() { v } else { 20.0 }
+}
+
+/// v0.2.571：环形图例每行底部迷你占比条填充宽 —— 常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3）；
+/// 条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 不绘制）；条宽 < 3（占比 > 0）时夹到条宽，不再以最小 3px 越出条右缘。
+fn v571_donut_bar_fill_w(bar_w: f32, frac: f32) -> f32 {
+    if !bar_w.is_finite() || !frac.is_finite() || bar_w <= 0.0 || frac <= 0.0 {
+        return 0.0;
+    }
+    let v = (bar_w * frac).max(3.0).min(bar_w);
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2643,5 +2667,58 @@ mod tests {
         // 差溢出为 ±∞（3e38 − 4 − (−3e38) = +∞）→ 归 0；−3e38 − 4 − 3e38 = −∞ 夹到 0。
         assert_eq!(v570_ck_badge_avail(3.0e38, -3.0e38), 0.0);
         assert_eq!(v570_ck_badge_avail(-3.0e38, 3.0e38), 0.0);
+    }
+
+    #[test]
+    fn v571_ffit_bud_and_donut_bar_fill_branches() {
+        // 副标题文字预算：预算 138 → 138 − 9 = 129；预算 100 → 91；预算 40.5 → 31.5。
+        assert_eq!(v571_ffit_bud(138.0), 129.0);
+        assert_eq!(v571_ffit_bud(100.0), 91.0);
+        assert_eq!(v571_ffit_bud(40.5), 31.5);
+        // 下限临界 20：预算 29 → 20；预算 29.5 → 20.5；预算 28.5 → 19.5 托到 20；预算 20 → 11 托到 20；预算 0 → 20。
+        assert_eq!(v571_ffit_bud(29.0), 20.0);
+        assert_eq!(v571_ffit_bud(29.5), 20.5);
+        assert_eq!(v571_ffit_bud(28.5), 20.0);
+        assert_eq!(v571_ffit_bud(20.0), 20.0);
+        assert_eq!(v571_ffit_bud(0.0), 20.0);
+        // 负预算（反转）→ 最小 20。
+        assert_eq!(v571_ffit_bud(-50.0), 20.0);
+        // 非有限输入一律归最小 20。
+        assert_eq!(v571_ffit_bud(f32::NAN), 20.0);
+        assert_eq!(v571_ffit_bud(f32::INFINITY), 20.0);
+        assert_eq!(v571_ffit_bud(f32::NEG_INFINITY), 20.0);
+        // 有限大值不溢出：f32::MAX − 9 → 近似 f32::MAX。
+        assert!((v571_ffit_bud(f32::MAX) - (f32::MAX - 9.0)).abs() < 1.0e31);
+
+        // 占比条填充宽：条宽 100、占比 0.5 → 50；条宽 50、占比 0.72 → 36（f32 近似核对 0.72 非精确二进制）。
+        assert_eq!(v571_donut_bar_fill_w(100.0, 0.5), 50.0);
+        assert!((v571_donut_bar_fill_w(50.0, 0.72) - 36.0).abs() < 1e-4);
+        // 下限 3：条宽 100、占比 0.01 → 1 托到 3；条宽 4、占比 0.25 → 1 托到 3（≤ 条宽 4）；临界 3 / 100 = 0.03 → 3。
+        assert_eq!(v571_donut_bar_fill_w(100.0, 0.01), 3.0);
+        assert_eq!(v571_donut_bar_fill_w(4.0, 0.25), 3.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, 0.03), 3.0);
+        // 极窄条（条宽 < 3）：条宽 2.5、占比 0.5 → 1.25 托到 3 再夹到条宽 2.5；条宽 1、占比 1.0 → 夹到 1。
+        assert_eq!(v571_donut_bar_fill_w(2.5, 0.5), 2.5);
+        assert_eq!(v571_donut_bar_fill_w(1.0, 1.0), 1.0);
+        // 满条：条宽 100、占比 1.0 → 100；占比 > 1（未夹）→ 溢出时夹到条宽；占比 1.5 → 150 夹到 100。
+        assert_eq!(v571_donut_bar_fill_w(100.0, 1.0), 100.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, 1.5), 100.0);
+        // 条宽 ≤ 0 或占比 ≤ 0 → 0。
+        assert_eq!(v571_donut_bar_fill_w(0.0, 0.5), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(-10.0, 0.5), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, 0.0), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, -0.5), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v571_donut_bar_fill_w(f32::NAN, 0.5), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, f32::NAN), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(f32::INFINITY, 0.5), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, f32::INFINITY), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(100.0, f32::NEG_INFINITY), 0.0);
+        assert_eq!(v571_donut_bar_fill_w(f32::NEG_INFINITY, 0.5), 0.0);
+        // 乘溢出：条宽 3e38、占比 1e2 → 乘积 +∞，max/min 后夹到条宽（有限）→ 3e38；条宽 3e38、占比 f32::MAX → 夹到 3e38。
+        assert_eq!(v571_donut_bar_fill_w(3.0e38, 1.0e2), 3.0e38);
+        assert_eq!(v571_donut_bar_fill_w(3.0e38, f32::MAX), 3.0e38);
+        // 小条宽 2、占比 0.5 → 1 托到 3 再夹到 2。
+        assert_eq!(v571_donut_bar_fill_w(2.0, 0.5), 2.0);
     }
 }

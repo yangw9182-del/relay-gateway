@@ -65,6 +65,14 @@
 //! - connect 明细行值宽预算抽成纯函数 connect_val_budget：api 行 max(w − 126, 8)，其余 max(w − 80, 12)；
 //!   w 非有限时 api 行回落 8px、其余回落 12px（旧式 +Inf 预算带进 fit_text 与实测宽复检、NaN 透传 NaN）；connect 改走该函数，常规有限宽逐位不变；
 //! - 新增纯逻辑单测 2 项 v570_mode_track_left_and_health_ring_rad_bounds / v570_health_legend_budget_and_connect_val_budget_bounds，不引入 egui 运行期依赖。
+//! v0.2.571：图表第七十五轮低风险打磨（复核 v0.2.570 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.570 未回退：mode_track_left（约 L1716）、health_ring_rad（约 L1734）、health_legend_budget（约 L1748）、connect_val_budget（约 L1759）均在原位、行为不变；
+//! - traffic 明细单元格截断预算抽成纯函数 detail_cell_budget：max(anchor_x − left_x − gap, 12)；
+//!   anchor_x / left_x / gap 任一非有限或结果溢出非有限回落 12px（旧式 +Inf 锚点得 +Inf 预算带进 fit_text 与实测宽复检、NaN 透传 NaN）；
+//!   明细时间 / 成功 / 失败三列改走该函数，常规有限输入逐位不变；
+//! - health 旁注 Top 行悬停命中半高抽成纯函数 health_top_hit_hh：(row_h × 0.5 − 0.5).clamp(4.5, 7.0)；
+//!   row_h 非有限回落 4.5px（旧式 NaN 经 clamp 透传 NaN 命中半高、+Inf 得 7px）；health 改走该函数，常规有限行距逐位不变；
+//! - 新增纯逻辑单测 2 项 v571_detail_cell_budget_bounds / v571_health_top_hit_hh_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -1768,6 +1776,28 @@ fn connect_val_budget(w: f32, api: bool) -> f32 {
     }
 }
 
+/// v0.2.571：traffic 明细单元格截断预算（纯逻辑，便于极窄列回归）—— max(anchor_x − left_x − gap, 12)；
+/// anchor_x / left_x / gap 任一非有限或结果溢出非有限回落 12px（旧式 +Inf 锚点得 +Inf 预算带进 fit_text 与实测宽复检、
+/// NaN 经 max 透传 NaN）；常规有限输入（空间不足 12px 时同样夹到下限）与 traffic 明细时间 / 成功 / 失败三列旧内联逐位一致。
+fn detail_cell_budget(anchor_x: f32, left_x: f32, gap: f32) -> f32 {
+    if !anchor_x.is_finite() || !left_x.is_finite() || !gap.is_finite() {
+        return 12.0;
+    }
+    let b = (anchor_x - left_x - gap).max(12.0);
+    if b.is_finite() { b } else { 12.0 }
+}
+
+/// v0.2.571：health 旁注 Top 行悬停命中半高（纯逻辑，便于极矮 / 退化行距回归）—— (row_h × 0.5 − 0.5).clamp(4.5, 7.0)；
+/// row_h 非有限回落下限 4.5px（旧式 NaN 经 clamp 透传 NaN 命中半高、+Inf 得 7px）；常规有限行距（含 < 10 / > 15 的
+/// 极端行距同样夹到 4.5 / 7.0）与 health Top 5 地区列表旧内联逐位一致。
+fn health_top_hit_hh(row_h: f32) -> f32 {
+    if !row_h.is_finite() {
+        return 4.5;
+    }
+    let h = (row_h * 0.5 - 0.5).clamp(4.5, 7.0);
+    if h.is_finite() { h } else { 4.5 }
+}
+
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
 fn ops_grid_cols(avail_w: f32) -> usize {
     if avail_w >= 880.0 {
@@ -2483,7 +2513,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.542：极窄内容区（body.width < ~142px）下时间列预算被下限 12px 夹住（< 21px），
                 // fit_text 保底「单字 + …」约 21px 仍宽于 16px 裁剪窗被右缘切半截 → 截断结果按实测宽复检，仍超预算则省略时间读数（行高亮不变）；常规宽度像素不变。
                 let time_val = fmt_hm(b.0);
-                let time_budget: f32 = (time_r - (body.min.x + 13.0) - 2.0).max(12.0);
+                // v0.2.571：时间列预算走纯函数 detail_cell_budget（常规逐位一致；非有限回落 12px）。
+                let time_budget: f32 = detail_cell_budget(time_r, body.min.x + 13.0, 2.0);
                 let time_raw = fit_text(p, &time_val, time_budget, &f);
                 let ttxt: String = if pt::tw(p, &time_raw, &f) <= time_budget { time_raw } else { String::new() };
                 if !ttxt.is_empty() {
@@ -2495,7 +2526,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     // v0.2.542：极窄内容区（body.width 98–113px，成功列预算 12–20px < 21px）下 fit_text 保底「单字 + …」约 21px 仍宽于列裁剪窗、
                     // 向左越过键列预留区 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（失败列 / 行高亮不变）；常规宽度像素不变。
                     let ok_txt = fmt_int(ok_b as i64);
-                    let ok_budget: f32 = (x_ok_col - ok_l - 2.0).max(12.0);
+                    let ok_budget: f32 = detail_cell_budget(x_ok_col, ok_l, 2.0);
                     let ok_raw = fit_text(p, &ok_txt, ok_budget, &fm);
                     let ok_s: String = if pt::tw(p, &ok_raw, &fm) <= ok_budget { ok_raw } else { String::new() };
                     if !ok_s.is_empty() {
@@ -2509,7 +2540,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     // v0.2.543：与时间列 / 成功列同口径 —— 极窄内容区下失败列预算下限 12px 可 < 21px，fit_text 保底「单字 + …」约 21px
                     // 仍宽于列裁剪窗、左缘被裁半截 → 截断结果按实测宽复检，仍超预算则省略该单元格读数（行高亮 / 其它列不变）；常规宽度像素不变。
                     let fail_txt = fmt_int(fail_b as i64);
-                    let fail_budget: f32 = (x_fail_col - fail_l - 2.0).max(12.0);
+                    let fail_budget: f32 = detail_cell_budget(x_fail_col, fail_l, 2.0);
                     let fail_raw = fit_text(p, &fail_txt, fail_budget, &fm);
                     let fail_s: String = if pt::tw(p, &fail_raw, &fm) <= fail_budget { fail_raw } else { String::new() };
                     if !fail_s.is_empty() {
@@ -3324,7 +3355,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let rows_bot = body.max.y - 1.0;
                 // v0.2.569：旁注图例行距走纯函数 health_top_row_h（常规有限输入逐位不变；非有限回落 15.5px）。
                 let row_h = health_top_row_h(rows_top, rows_bot, n_top);
-                let hit_hh = (row_h * 0.5 - 0.5).clamp(4.5, 7.0);
+                // v0.2.571：悬停命中半高走纯函数 health_top_hit_hh（常规逐位不变；非有限回落 4.5px）。
+                let hit_hh = health_top_hit_hh(row_h);
                 let mut by = rows_top + row_h * 0.5;
                 for c in countries.iter().take(5) {
                     if by + 5.0 > rows_bot {
@@ -4700,5 +4732,62 @@ mod tests {
         // 极值有限：f32::MAX 原样保留（不封顶）。
         assert_eq!(connect_val_budget(f32::MAX, true), f32::MAX - 126.0);
         assert_eq!(connect_val_budget(f32::MAX, false), f32::MAX - 80.0);
+    }
+
+    #[test]
+    fn v571_detail_cell_budget_bounds() {
+        // detail_cell_budget：常规有限 —— 300 − 100 − 2 = 198；200 − 150 − 2 = 48；150 − 120 − 2 = 28。
+        assert_eq!(detail_cell_budget(300.0, 100.0, 2.0), 198.0);
+        assert_eq!(detail_cell_budget(200.0, 150.0, 2.0), 48.0);
+        assert_eq!(detail_cell_budget(150.0, 120.0, 2.0), 28.0);
+        // 恰在下限：122 − 108 − 2 = 12 原样；124 − 110 − 2 = 12 原样；放宽 126 − 110 − 2 = 14。
+        assert_eq!(detail_cell_budget(122.0, 108.0, 2.0), 12.0);
+        assert_eq!(detail_cell_budget(124.0, 110.0, 2.0), 12.0);
+        assert!((detail_cell_budget(126.0, 110.0, 2.0) - 14.0).abs() < 1e-5);
+        // 空间不足下限：110 − 108 − 2 = 0 → 12；100 − 120 − 2 = −22 → 12；极窄 60 − 40 − 30 = −10 → 12。
+        assert_eq!(detail_cell_budget(110.0, 108.0, 2.0), 12.0);
+        assert_eq!(detail_cell_budget(100.0, 120.0, 2.0), 12.0);
+        assert_eq!(detail_cell_budget(60.0, 40.0, 30.0), 12.0);
+        // 小数：200.5 − 100.25 − 2.0 = 98.25 原样。
+        assert!((detail_cell_budget(200.5, 100.25, 2.0) - 98.25).abs() < 1e-5);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 12px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(detail_cell_budget(v, 100.0, 2.0), 12.0);
+            assert_eq!(detail_cell_budget(300.0, v, 2.0), 12.0);
+            assert_eq!(detail_cell_budget(300.0, 100.0, v), 12.0);
+        }
+        // 溢出：anchor = f32::MAX、left = −f32::MAX → 差 +Inf → 回落 12；anchor = −f32::MAX、left = f32::MAX → 差 −Inf → 夹到 12。
+        assert_eq!(detail_cell_budget(f32::MAX, -f32::MAX, 2.0), 12.0);
+        assert_eq!(detail_cell_budget(-f32::MAX, f32::MAX, 2.0), 12.0);
+    }
+
+    #[test]
+    fn v571_health_top_hit_hh_bounds() {
+        // health_top_hit_hh：常规行距 —— 15.5 → 7.75 − 0.5 = 7.25 夹到上限 7.0；15 → 7.5 − 0.5 = 7.0 恰在界；
+        // 14 → 7.0 − 0.5 = 6.5；13 → 6.0；12 → 5.5；11 → 5.0。
+        assert_eq!(health_top_hit_hh(15.5), 7.0);
+        assert_eq!(health_top_hit_hh(15.0), 7.0);
+        assert_eq!(health_top_hit_hh(14.0), 6.5);
+        assert_eq!(health_top_hit_hh(13.0), 6.0);
+        assert_eq!(health_top_hit_hh(12.0), 5.5);
+        assert_eq!(health_top_hit_hh(11.0), 5.0);
+        // 下限：row_h 10 → 5.0 − 0.5 = 4.5 恰在界；row_h 9 → 4.0 夹到 4.5；row_h 4 → 1.5 夹到 4.5；row_h 0 → −0.5 夹到 4.5。
+        assert_eq!(health_top_hit_hh(10.0), 4.5);
+        assert_eq!(health_top_hit_hh(9.0), 4.5);
+        assert_eq!(health_top_hit_hh(4.0), 4.5);
+        assert_eq!(health_top_hit_hh(0.0), 4.5);
+        // 临界小数：row_h 12.5 → 6.25 − 0.5 = 5.75 原样；row_h 10.2 → 5.1 − 0.5 = 4.6 原样；row_h 9.8 → 4.9 − 0.5 = 4.4 夹到 4.5。
+        assert!((health_top_hit_hh(12.5) - 5.75).abs() < 1e-5);
+        assert!((health_top_hit_hh(10.2) - 4.6).abs() < 1e-5);
+        assert_eq!(health_top_hit_hh(9.8), 4.5);
+        // 负行距：row_h −20 → −10.5 夹到下限 4.5。
+        assert_eq!(health_top_hit_hh(-20.0), 4.5);
+        // 非有限：NaN / ±Inf 一律回落 4.5px（旧式 NaN 透传 NaN、+Inf 夹到 7.0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_top_hit_hh(v), 4.5);
+        }
+        // 极值有限：f32::MAX × 0.5 = 1.701e38 仍有限 → 夹到上限 7.0；−f32::MAX → 夹到下限 4.5。
+        assert_eq!(health_top_hit_hh(f32::MAX), 7.0);
+        assert_eq!(health_top_hit_hh(-f32::MAX), 4.5);
     }
 }

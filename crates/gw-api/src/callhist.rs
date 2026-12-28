@@ -7,6 +7,9 @@
 //! 与账本的分工：
 //! - 账本记「用量 / 成本」聚合指标；
 //! - 本模块记「每一次调用」的完整明细，并补上账本没有的「商家名」。
+//!
+//! v0.2.571：`callhist_config.json` 入口抽成 `parse_callhist_config`，先剥前导 UTF-8 BOM
+//! 并 trim 判空（带 BOM 的合法配置不再被误判为损坏/回落默认关闭）；无 BOM 逐字节沿用旧行为。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,14 +63,27 @@ pub struct CallHistStore {
     tx: Mutex<Option<mpsc::Sender<HistRow>>>,
 }
 
+/// v0.2.571：解析 `callhist_config.json` 文本。
+///
+/// - 先剥**一个**前导 UTF-8 BOM（Windows 记事本编辑后常见）；仅空白（含 BOM + 空白）→ `None`，
+///   与旧行为一致按默认配置处理且不写损坏留证（调用方不调用 `stash_corrupt`）。
+/// - 无 BOM 时逐字节沿用旧口径：仅在整体为空白时返回 `None`，否则 `serde_json::from_str`。
+fn parse_callhist_config(raw: &str) -> Option<Result<CallHistConfig, String>> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(serde_json::from_str::<CallHistConfig>(raw).map_err(|e| e.to_string()))
+}
+
 impl CallHistStore {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let cfg_path = cfg_dir.join("callhist_config.json");
         let cfg: CallHistConfig = match std::fs::read_to_string(&cfg_path) {
-            Ok(raw) if raw.trim().is_empty() => CallHistConfig::default(),
-            Ok(raw) => match serde_json::from_str(&raw) {
-                Ok(c) => c,
-                Err(e) => {
+            Ok(raw) => match parse_callhist_config(&raw) {
+                None => CallHistConfig::default(),
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
                     // 解析失败按默认值（关闭）启动是合理的，但必须先留证：否则用户
                     // 之后随手点一下开关，默认值就把原配置整份盖掉，无从恢复。
                     let _ = gw_runtime::registry::stash_corrupt(&cfg_path, raw.as_bytes());
@@ -1921,5 +1937,36 @@ mod tests {
         assert_eq!(provider_of(Some("https://www./v1"), "g_fallback"), "g_fallback");
         assert_eq!(provider_of(Some("   "), "g_blank"), "g_blank");
         assert_eq!(provider_of(Some(""), "g_empty"), "g_empty");
+    }
+
+    // ---------- v0.2.571：callhist_config.json 解析剥 BOM / 空白判空 ----------
+
+    #[test]
+    fn v571_parse_callhist_config_strips_bom_and_treats_blank_as_none() {
+        // 仅空白 / 空串 / 单独 BOM（含 BOM + 空白）→ None（按默认配置，不写损坏留证）。
+        assert!(parse_callhist_config("").is_none());
+        assert!(parse_callhist_config("   \n\t\r\n").is_none());
+        assert!(parse_callhist_config("\u{feff}").is_none());
+        assert!(parse_callhist_config("\u{feff}  \n").is_none());
+        // 带 BOM 的合法配置：旧实现直接 from_str 失败，现剥 BOM 后成功解析。
+        let ok = parse_callhist_config("\u{feff}{\"enabled\":true,\"max_rows\":123}")
+            .expect("非空带 BOM 文本应进入解析")
+            .expect("剥 BOM 后应为合法配置");
+        assert!(ok.enabled);
+        assert_eq!(ok.max_rows, 123);
+        // 无 BOM 的合法配置逐字段与旧口径一致。
+        let plain = parse_callhist_config("{\"enabled\":true,\"max_rows\":50}")
+            .expect("非空文本")
+            .expect("合法 JSON");
+        assert!(plain.enabled);
+        assert_eq!(plain.max_rows, 50);
+        // 缺省字段按默认值补齐（enabled=false, max_rows=50000）。
+        let def = parse_callhist_config("{}").expect("非空文本").expect("空对象合法");
+        assert!(!def.enabled);
+        assert_eq!(def.max_rows, 50_000);
+        // 坏 JSON 返回 Some(Err)（调用方据此留证并回落默认），不会误当空白。
+        let bad = parse_callhist_config("\u{feff}{not json");
+        assert!(matches!(bad, Some(Err(_))));
+        assert!(parse_callhist_config("{").is_some_and(|r| r.is_err()));
     }
 }

@@ -45,6 +45,7 @@
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 左上角余光网格宽 / 高抽为纯函数 `v568_glass_dim`：常规沿用 `(边 × 比例).clamp(下限, 上限).min(边 − 2)` 逐像素不变，边 / 比例 / 下限 / 上限非有限、下限 > 上限或结果非有限时归 0（调用处 `w <= 4 || h <= 4` 跳过绘制，不再把 NaN 尺寸带入网格顶点）；② 分页条页码主数字文字预算抽为纯函数 `v568_page_fit_bud`：常规胶囊宽（72）沿用 `(胶囊宽 − 19).max(1)` 逐像素不变，胶囊宽非有限或结果非有限时归最小 1（不再把 NaN / 溢出预算传入 `fit_text`）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.569：边界缺陷修补（2 处）—— ① 运维页玻璃瓦片宽抽为纯函数 `v569_tile_w`：双瓦片并排（pair = true）沿用 `((可用宽 − 间隙) × 0.5 − 22).max(200)`，单瓦片铺满沿用 `(可用宽 − 22).max(200)`，有限常规输入逐像素不变；可用宽非有限、并排时间隙非有限或结果为非有限（极大坐标相减溢出 ±∞）时归最小 200，不再把 NaN / +∞ 宽传入 micro_tile；② 外观主题预览网格单列宽抽为纯函数 `v569_gw_w`：常规沿用 `(((可用宽 − 间距 × (列数 − 1)) / 列数).floor()).max(150)` 逐像素不变；可用宽 / 间距非有限、列数为 0 或结果非有限时归最小 150，不再把 NaN / +∞ 宽传入主题卡矩形。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 侧栏底部双按钮单键宽抽为纯函数 `v570_sb_btn_w`：常规沿用 `((容器宽 − 24 − 间隙) / 2).max(0)` 逐像素不变（常规 400 宽 / 间隙 7 → 184.5），容器宽 / 间隙非有限、差溢出为 ±∞ 或结果非有限时归 0，极窄容器不再产出负宽反转矩形；② SLA T2S 分位小卡单卡宽抽为纯函数 `v570_qcard_w`：常规沿用 `((可用宽 − 15) / 4).max(44)` 逐像素不变（常规 200 → 46.25），可用宽非有限或结果为非有限时归最小 44，不再把 NaN / ±∞ 宽传入分位小卡命中框。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.571：细节打磨（2 处）—— ① 失败排行行模型名预算抽为纯函数 `v571_fail_row_name_max`（2026-12-28）：常规沿用 `(行宽 − 右列宽 300 − 20).max(40)` 逐像素不变（行宽 660 → 340），行宽 / 右列宽非有限或差溢出 ±∞ 时归最小 40，不再把 NaN / +∞ 预算传入 `ov::fit_text`；② 生态页来源统计行名称预算抽为纯函数 `v571_byp_name_bud`：常规沿用 `min(行宽 × 0.42, (行宽 − 30 − 8 − 元信息宽).max(0))` 逐像素不变（行宽 400 / 元信息 100 → 168；行宽 300 / 元信息 200 → 62），行宽 / 元信息宽非有限或中间差溢出 ±∞ 时归 0（调用处 `fit_text_right` 输出空串）。两函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4327,6 +4328,31 @@ fn v570_qcard_w(avail_w: f32) -> f32 {
     }
     let v = ((avail_w - 15.0) / 4.0).max(44.0);
     if v.is_finite() { v } else { 44.0 }
+}
+
+/// v0.2.571：失败排行行模型名预算 —— 常规沿用 `(行宽 − 右列宽 − 20).max(40)` 逐像素不变（右列固定 300，行宽 660 → 340）；
+/// 行宽 / 右列宽非有限或结果为非有限（极大行宽减负右列宽溢出 +∞）时归最小 40，不再把 NaN / +∞ 预算传入 `ov::fit_text`。
+fn v571_fail_row_name_max(row_w: f32, right_w: f32) -> f32 {
+    if !row_w.is_finite() || !right_w.is_finite() {
+        return 40.0;
+    }
+    let v = (row_w - right_w - 20.0).max(40.0);
+    if v.is_finite() { v } else { 40.0 }
+}
+
+/// v0.2.571：生态页来源统计行名称预算 —— 常规沿用 `min(行宽 × 0.42, (行宽 − 30 − 8 − 元信息实测宽).max(0))` 逐像素不变
+/// （行宽 400 / 元信息 100 → 168；行宽 300 / 元信息 200 → 62）；
+/// 行宽 / 元信息宽非有限或中间差溢出为 ±∞ 时归 0（调用处 `fit_text_right` 输出空串），不再把 NaN 预算传入。
+fn v571_byp_name_bud(row_w: f32, meta_w: f32) -> f32 {
+    if !row_w.is_finite() || !meta_w.is_finite() {
+        return 0.0;
+    }
+    let meta_bud = row_w - 30.0 - 8.0 - meta_w;
+    if !meta_bud.is_finite() {
+        return 0.0;
+    }
+    let v = (row_w * 0.42).min(meta_bud.max(0.0));
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -9303,8 +9329,8 @@ impl NativeApp {
                         // v0.2.559：窄容器防重叠 —— 名称预算（旧 42% 宽）补按右侧元信息实测宽收敛（行右锚点 rr.max.x − 30 左缘留 8px 间隙），
                         // 极窄卡下长供应商名不再伸到「N 次 · x%」下方；常规宽度（42% 宽预算 ≤ 剩余空间）截断结果与旧版逐像素一致。
                         let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
-                        let meta_bud = (rr.width() - 30.0 - 8.0 - pt::tw(&p, &meta, &pt::mono_font(11.4))).max(0.0);
-                        let name = fit_text_right(&p, pfull, (rr.width() * 0.42).min(meta_bud), &pt::bold_font(12.0));
+                        // v0.2.571：名称预算走纯函数 v571_byp_name_bud（常规宽度逐像素一致，非有限 / 溢出归 0）。
+                        let name = fit_text_right(&p, pfull, v571_byp_name_bud(rr.width(), pt::tw(&p, &meta, &pt::mono_font(11.4))), &pt::bold_font(12.0));
                         // v0.2.509：来源统计行名称 / 元信息随 120ms 悬停缓动提亮（深色向 ink 混 0.34，浅色混 0.22），不再只动底纹不动字。
                         // v0.2.522：复核 —— 旧版在悬停缓动前先画了一遍 col.ink 的 name，又在本行之后覆盖重画 name_c；
                         // 两次绘制在浅色下叠字发糊，且空串时多一次无效绘制；删除首次冗余绘制，只保留带悬停色的那一遍。
@@ -10719,7 +10745,8 @@ impl NativeApp {
                             ));
                             let cy = rr.center().y;
                             let right_w = 300.0_f32;
-                            let name_max = (rr.width() - right_w - 20.0).max(40.0);
+                            // v0.2.571：模型名预算走纯函数 v571_fail_row_name_max（常规宽度逐像素一致，非有限 / 溢出归最小 40）。
+                            let name_max = v571_fail_row_name_max(rr.width(), right_w);
                             let nm = ov::fit_text(&rp, if name.is_empty() { "（未知模型）" } else { name.as_str() }, name_max, &pt::ui_font(11.4));
                             // v0.2.509：名称字色随 hv 平滑过渡（旧版在 0.5 处硬切），与行底 / 刻度同一 120ms 节奏。
                             let nm_c = pt::mix(pt::mix(col.ink, col.bad(), if dark_r { 0.10 } else { 0.14 }), col.ink, hv);
@@ -12355,5 +12382,68 @@ mod tests {
         assert_eq!(v570_qcard_w(f32::NAN), 44.0);
         assert_eq!(v570_qcard_w(f32::INFINITY), 44.0);
         assert_eq!(v570_qcard_w(f32::NEG_INFINITY), 44.0);
+    }
+
+    #[test]
+    fn v571_fail_row_name_and_byp_name_bud_branches() {
+        // 失败排行模型名预算：行宽 660、右列宽 300 → 660 − 300 − 20 = 340。
+        assert_eq!(v571_fail_row_name_max(660.0, 300.0), 340.0);
+        // 行宽 500 → 500 − 300 − 20 = 180。
+        assert_eq!(v571_fail_row_name_max(500.0, 300.0), 180.0);
+        // 下限临界 40：行宽 360 → 360 − 300 − 20 = 40；360.5 → 40.5；359.5 → 39.5 托到 40；行宽 300 → −20 托到 40。
+        assert_eq!(v571_fail_row_name_max(360.0, 300.0), 40.0);
+        assert_eq!(v571_fail_row_name_max(360.5, 300.0), 40.5);
+        assert_eq!(v571_fail_row_name_max(359.5, 300.0), 40.0);
+        assert_eq!(v571_fail_row_name_max(300.0, 300.0), 40.0);
+        // 零 / 负行宽或负右列宽（行宽 0、右列宽 0 → −20 托到 40）。
+        assert_eq!(v571_fail_row_name_max(0.0, 0.0), 40.0);
+        assert_eq!(v571_fail_row_name_max(-50.0, 300.0), 40.0);
+        // 非有限输入一律归最小 40。
+        assert_eq!(v571_fail_row_name_max(f32::NAN, 300.0), 40.0);
+        assert_eq!(v571_fail_row_name_max(660.0, f32::NAN), 40.0);
+        assert_eq!(v571_fail_row_name_max(f32::INFINITY, 300.0), 40.0);
+        assert_eq!(v571_fail_row_name_max(f32::NEG_INFINITY, 300.0), 40.0);
+        assert_eq!(v571_fail_row_name_max(660.0, f32::INFINITY), 40.0);
+        assert_eq!(v571_fail_row_name_max(660.0, f32::NEG_INFINITY), 40.0);
+        // 差溢出为 +∞（3e38 − (−3e38) − 20）→ 结果非有限归 40；差溢出为 −∞（−3e38 − 3e38 − 20）→ 托到 40。
+        assert_eq!(v571_fail_row_name_max(3.0e38, -3.0e38), 40.0);
+        assert_eq!(v571_fail_row_name_max(-3.0e38, 3.0e38), 40.0);
+        // 有限大值不溢出：f32::MAX − 300 − 20 → 原值附近（近似核对 = f32::MAX − 320）。
+        assert!((v571_fail_row_name_max(f32::MAX, 300.0) - (f32::MAX - 320.0)).abs() < 1.0e34);
+
+        // 来源统计行名称预算：行宽 400、元信息宽 100 → 42% = 168，元信息余量 = 400 − 38 − 100 = 262 → min = 168（f32 近似核对）。
+        assert!((v571_byp_name_bud(400.0, 100.0) - 168.0).abs() < 1e-4);
+        // 元信息更宽：行宽 300、元信息 200 → 42% = 126，元信息余量 = 300 − 38 − 200 = 62 → min = 62。
+        assert_eq!(v571_byp_name_bud(300.0, 200.0), 62.0);
+        // 临界相等：行宽 400、元信息 400 × 0.42 = 168 → 余量 = 400 − 38 − 168 = 194（宽于 168）→ 168（f32 近似）；
+        // 行宽 400、元信息 195 → 余量 400 − 38 − 195 = 167 → min(168, 167) = 167（元信息预算收紧）。
+        assert!((v571_byp_name_bud(400.0, 168.0) - 168.0).abs() < 1e-4);
+        assert_eq!(v571_byp_name_bud(400.0, 195.0), 167.0);
+        // 元信息撑满：行宽 400、元信息 400 → 余量 −38 夹到 0 → 0；元信息 370 → 余量 −8 夹到 0 → 0；元信息 362 → 余量 0 → 0。
+        assert_eq!(v571_byp_name_bud(400.0, 400.0), 0.0);
+        assert_eq!(v571_byp_name_bud(400.0, 370.0), 0.0);
+        assert_eq!(v571_byp_name_bud(400.0, 362.0), 0.0);
+        // 元信息 361.5 → 余量 0.5 → min(168, 0.5) = 0.5（正余量保留）。
+        assert_eq!(v571_byp_name_bud(400.0, 361.5), 0.5);
+        // 极窄行：行宽 0、元信息 0 → 余量 −38 夹到 0 → min(0, 0) = 0；行宽 10、元信息 0 → 余量 −28 夹 0 → 0；
+        // 行宽 100、元信息 0 → 余量 62，min(42, 62) = 42（f32 近似）。
+        assert_eq!(v571_byp_name_bud(0.0, 0.0), 0.0);
+        assert_eq!(v571_byp_name_bud(10.0, 0.0), 0.0);
+        assert!((v571_byp_name_bud(100.0, 0.0) - 42.0).abs() < 1e-4);
+        // 非有限输入一律归 0。
+        assert_eq!(v571_byp_name_bud(f32::NAN, 100.0), 0.0);
+        assert_eq!(v571_byp_name_bud(400.0, f32::NAN), 0.0);
+        assert_eq!(v571_byp_name_bud(f32::INFINITY, 100.0), 0.0);
+        assert_eq!(v571_byp_name_bud(400.0, f32::INFINITY), 0.0);
+        assert_eq!(v571_byp_name_bud(f32::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v571_byp_name_bud(400.0, f32::NEG_INFINITY), 0.0);
+        // 差溢出：行宽 3e38、元信息 −3e38 → 余量 +∞ → 归 0；行宽 −3e38、元信息 3e38 → 余量 −∞ → 0；
+        // 行宽 3e38、元信息 3e38 → 余量 = 3e38 − 38 − 3e38 = −38（有限，夹到 0），42% 有限 → min = 0。
+        assert_eq!(v571_byp_name_bud(3.0e38, -3.0e38), 0.0);
+        assert_eq!(v571_byp_name_bud(-3.0e38, 3.0e38), 0.0);
+        assert_eq!(v571_byp_name_bud(3.0e38, 3.0e38), 0.0);
+        // 行宽乘 0.42 溢出为 +∞（f32::MAX × 0.42 实际有限 ≈ 1.43e38，不溢出；改用行宽 3.5e38 同义 f32::MAX 需另查）：
+        // 这里验证行宽 f32::MAX、元信息 0 → 余量 ≈ f32::MAX，min(f32::MAX × 0.42, 余量) = f32::MAX × 0.42（有限）。
+        assert!((v571_byp_name_bud(f32::MAX, 0.0) - (f32::MAX * 0.42)).abs() < 1.0e32);
     }
 }
