@@ -11815,11 +11815,11 @@ mod tests {
         assert_eq!(v563_header_aw(300.0, 2.0), 0.0);
         assert_eq!(v563_header_aw(300.0, 1.0), 0.0);
         assert_eq!(v563_header_aw(300.0, 0.0), 0.0);
-        // 非有限输入一律归 0；无穷页头宽按常规上限 180。
+        // 非有限输入一律归 0（标题宽或页头宽任一为 NaN / ±Inf 都不绘强调线）。
         assert_eq!(v563_header_aw(f32::NAN, 800.0), 0.0);
         assert_eq!(v563_header_aw(300.0, f32::NAN), 0.0);
         assert_eq!(v563_header_aw(f32::INFINITY, 800.0), 0.0);
-        assert_eq!(v563_header_aw(300.0, f32::INFINITY), 180.0);
+        assert_eq!(v563_header_aw(300.0, f32::INFINITY), 0.0);
         // 下拉选项文字预算：常规行宽 200 → 166；行宽 50 → 16；临界 34 → 0。
         assert_eq!(v563_dd_opt_w(200.0), 166.0);
         assert_eq!(v563_dd_opt_w(50.0), 16.0);
