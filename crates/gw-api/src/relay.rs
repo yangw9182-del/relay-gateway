@@ -3381,11 +3381,8 @@ pub async fn gemini_for_group(
     model_action: &str,
     body: Bytes,
 ) -> Response {
-    let cleaned = model_action.trim_start_matches("models/");
-    let (model, action) = match cleaned.rsplit_once(':') {
-        Some((m, a)) => (m.trim(), a.trim()),
-        None => (cleaned.trim(), "generateContent"),
-    };
+    // v0.2.569：模型/动作切分抽为纯函数，首尾 Trim 后处理并可选剥 `models/` 前缀。
+    let (model, action) = split_gemini_model_action(model_action);
     if action == "countTokens" {
         if !ctx.authorize(&bearer(headers)) {
             return wire_error(Wire::Gemini, StatusCode::UNAUTHORIZED, "auth", "invalid api key");
@@ -3396,6 +3393,22 @@ pub async fn gemini_for_group(
     }
     let is_stream = action.eq_ignore_ascii_case("streamGenerateContent");
     relay_any(ctx, gid, headers, body, Wire::Gemini, Some(model), Some(is_stream)).await
+}
+
+/// v0.2.569：Gemini `model_action` 路径段切分（纯函数，不访问上游）。
+///
+/// 常规输入与旧内联表达式逐字节一致：先剥一个前导 `models/`，再按最后一个 `:` 切出动作；
+/// 无 `:` 时动作为 `generateContent`。加性归一：先 trim 外侧空白再判断 `models/`
+/// 前缀（旧版 `" models/gemini-2.5:generateContent "` 会把 ` models` 当模型名），
+/// 冒号两侧及模型名仍 trim。
+fn split_gemini_model_action(model_action: &str) -> (&str, &str) {
+    let cleaned = model_action
+        .trim()
+        .trim_start_matches("models/");
+    match cleaned.rsplit_once(':') {
+        Some((m, a)) => (m.trim(), a.trim()),
+        None => (cleaned.trim(), "generateContent"),
+    }
 }
 
 fn gemini_count_tokens(val: &Value) -> u64 {
@@ -3722,6 +3735,7 @@ mod tests {
         chat_to_responses_json, effective_schedule_scope, encode_nonstream_response,
         gemini_count_tokens, has_explicit_sub_provider_prefix, hedge_eligible, max_attempts,
         multipart_field, names_thread, note_placeholders, normalize_translated_payload,
+        split_gemini_model_action,
         normalize_wire_payload, pick_error_kind, responses_to_chat, subscription_direct_allowed,
         thread_unsupported_body, unfence_reply_when_asked,
     };
@@ -4867,5 +4881,44 @@ mod tests {
         assert_eq!(bearer(&mk(Some("   "), None, Some("g2"))), "g2");
         assert_eq!(bearer(&mk(Some("   "), None, None)), "");
         assert_eq!(bearer(&mk(None, Some("  k3  "), None)), "k3");
+    }
+
+    #[test]
+    fn v569_split_gemini_model_action_trims_outer_whitespace_before_prefix() {
+        // 手算：先 trim 外侧空白，再剥一个前导 `models/`，最后按最后一个 `:` 切。
+        assert_eq!(
+            split_gemini_model_action("models/gemini-2.5-flash:generateContent"),
+            ("gemini-2.5-flash", "generateContent")
+        );
+        assert_eq!(
+            split_gemini_model_action("gemini-2.5-flash:streamGenerateContent"),
+            ("gemini-2.5-flash", "streamGenerateContent")
+        );
+        // 无冒号：动作为默认 generateContent。
+        assert_eq!(
+            split_gemini_model_action("models/gemini-2.5-flash"),
+            ("gemini-2.5-flash", "generateContent")
+        );
+        assert_eq!(split_gemini_model_action(""), ("", "generateContent"));
+        // 加性归一：旧版不先 trim 外侧空白，`" models/x:y "` 会得到 (" models/x", "y")。
+        assert_eq!(
+            split_gemini_model_action("  models/gemini-2.5:countTokens  "),
+            ("gemini-2.5", "countTokens")
+        );
+        // 冒号两侧 trim；模型名中间空白保留；只有前缀与冒号时回落空串。
+        assert_eq!(
+            split_gemini_model_action("  gemini 2.5 :  generateContent  "),
+            ("gemini 2.5", "generateContent")
+        );
+        assert_eq!(split_gemini_model_action("models/"), ("", "generateContent"));
+        // 多冒号取最后一个；仅剥开头一个 `models/`（大小写敏感，与旧版一致）。
+        assert_eq!(
+            split_gemini_model_action("  a:b:c  "),
+            ("a:b", "c")
+        );
+        assert_eq!(
+            split_gemini_model_action("MODELS/x:y"),
+            ("MODELS/x", "y")
+        );
     }
 }

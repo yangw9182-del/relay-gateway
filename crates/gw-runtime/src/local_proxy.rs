@@ -5,6 +5,10 @@
 //! v0.2.538：HTTP CONNECT 目标改为 `split_connect_target` 解析 —— `[::1]:443` 不再被
 //! `rsplit_once(':')` 切成 `[::1]` + `443`（旧结果会给主机名套上多余的方括号，IPv6
 //! 字面量端口直接拒连）；`host:0` 视为端口非法，回落默认 443。
+//!
+//! v0.2.569：本地转发监听的 `SocketAddr` 解析抽为纯函数 `parse_forward_bind_addr`（先 trim
+//! 首尾空白再解析，错误文案与旧内联一致）；空串 / 纯空白 / 越界端口 / 非法地址仍返回错误，
+//! 常规 `IP:port` 与 `[IPv6]:port` 输入行为逐字节不变。
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -95,10 +99,8 @@ impl LocalForwardProxy {
         pool: Arc<ProxyPool>,
     ) -> Result<LocalForwardStatus, String> {
         self.stop();
-        let addr: SocketAddr = bind_addr
-            .trim()
-            .parse()
-            .map_err(|e| format!("代理监听地址无效 `{bind_addr}`: {e}"))?;
+        // v0.2.569：监听地址解析走纯函数（trim + SocketAddr 解析，错误文案不变）。
+        let addr = parse_forward_bind_addr(bind_addr)?;
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| format!("绑定本地代理端口 {addr} 失败: {e}"))?;
@@ -148,6 +150,17 @@ impl LocalForwardProxy {
         }
         self.running.store(false, Ordering::Release);
     }
+}
+
+/// v0.2.569：解析本地转发监听的 `SocketAddr`（纯函数）。
+///
+/// 先 trim 首尾空白再解析；空串 / 纯空白 / 非法地址 / 越界端口返回与旧内联相同的错误文案。
+/// 常规输入（`127.0.0.1:8890`、`[::1]:8890`、`0.0.0.0:0`）结果逐字节不变。
+fn parse_forward_bind_addr(bind_addr: &str) -> Result<SocketAddr, String> {
+    bind_addr
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("代理监听地址无效 `{bind_addr}`: {e}"))
 }
 
 /// 按当前激活的代理地址注入 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并启动目标进程。
@@ -1096,5 +1109,31 @@ mod tests {
         assert!(!connect_reply_is_200("\r\nHTTP/1.1 200 OK"));
         // 末尾不带换行时同样看第一行。
         assert!(connect_reply_is_200("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn v569_parse_forward_bind_addr_trims_and_rejects_bad_ports() {
+        // 手算：trim 后交给 SocketAddr 解析；常规回环 / 通配 / IPv6 字面量逐字段一致。
+        assert_eq!(
+            parse_forward_bind_addr("127.0.0.1:8890").unwrap(),
+            "127.0.0.1:8890".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_forward_bind_addr("  127.0.0.1:8890\t").unwrap(),
+            "127.0.0.1:8890".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_forward_bind_addr("[::1]:8890").unwrap(),
+            "[::1]:8890".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(parse_forward_bind_addr("0.0.0.0:0").unwrap().port(), 0);
+        // 空 / 纯空白 / 缺端口 / 端口越界 / 非地址均报错，错误前缀与旧内联一致。
+        for bad in ["", "   ", "127.0.0.1", "127.0.0.1:65536", "not-an-addr", "localhost:8890"] {
+            let err = parse_forward_bind_addr(bad).unwrap_err();
+            assert!(
+                err.starts_with(&format!("代理监听地址无效 `{bad}`: ")),
+                "bad={bad:?} err={err:?}"
+            );
+        }
     }
 }

@@ -43,6 +43,7 @@
 //! - v0.2.566：边界缺陷修补（2 处）—— ① 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（轨道宽 32、成功率 h ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、h ≥ 1 满轨）逐像素不变；非有限 h（NaN / ±∞）归 0（不再把 NaN / 满轨传入填充矩形与光点），轨道宽 ≤ 0 或非有限归 0，轨道宽 < 3 夹到轨道宽（不再以最小 3px 越出轨道右缘）；② 调用流水 / 调用历史两处协议筛选下拉宽度抽为纯函数 `v566_proto_dd_w`：常规 `(基准 + 每字宽 × 选中标签字数).min(上限宽)`（字数先经 u8 上限）逐像素不变；基准 / 每字宽 / 上限宽任一非有限、上限宽 ≤ 0 或结果为非有限 / ≤ 0（超长标签叠乘溢出）时归 0，不再把 NaN / 溢出宽传入 `dropdown`。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 侧栏导航行高公式抽为纯函数 `v567_side_row_h`：常规高度沿用 `((侧栏高 − 底部区高 − 16 − 20×3 − 10×3) / 13 − 4).clamp(30, 36)` 逐像素不变，侧栏高 / 底部区高非有限或结果为非有限时归 30（下限，不再把 NaN 行高传入导航行矩形与滚动内容高）；② 顶部 Toast 宽度与底部倒计时进度条填充宽抽为纯函数 `v567_toast_w` / `v567_toast_fill_w`：常规沿用 `(文字宽 + 72).clamp(280, 560)` 与 `(轨宽 × remain.clamp(0, 1)).max(4)` 逐像素不变；非有限文字宽归 280（最小宽，不再把 NaN 宽传入 Toast 矩形）；进度条轨宽非有限 / ≤ 0 或 remain 非有限时归 0（不再以 NaN 宽传填充矩形与端点高光），极窄轨（轨宽 < 4）夹到轨宽不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 左上角余光网格宽 / 高抽为纯函数 `v568_glass_dim`：常规沿用 `(边 × 比例).clamp(下限, 上限).min(边 − 2)` 逐像素不变，边 / 比例 / 下限 / 上限非有限、下限 > 上限或结果非有限时归 0（调用处 `w <= 4 || h <= 4` 跳过绘制，不再把 NaN 尺寸带入网格顶点）；② 分页条页码主数字文字预算抽为纯函数 `v568_page_fit_bud`：常规胶囊宽（72）沿用 `(胶囊宽 − 19).max(1)` 逐像素不变，胶囊宽非有限或结果非有限时归最小 1（不再把 NaN / 溢出预算传入 `fit_text`）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.569：边界缺陷修补（2 处）—— ① 运维页玻璃瓦片宽抽为纯函数 `v569_tile_w`：双瓦片并排（pair = true）沿用 `((可用宽 − 间隙) × 0.5 − 22).max(200)`，单瓦片铺满沿用 `(可用宽 − 22).max(200)`，有限常规输入逐像素不变；可用宽非有限、并排时间隙非有限或结果为非有限（极大坐标相减溢出 ±∞）时归最小 200，不再把 NaN / +∞ 宽传入 micro_tile；② 外观主题预览网格单列宽抽为纯函数 `v569_gw_w`：常规沿用 `(((可用宽 − 间距 × (列数 − 1)) / 列数).floor()).max(150)` 逐像素不变；可用宽 / 间距非有限、列数为 0 或结果非有限时归最小 150，不再把 NaN / +∞ 宽传入主题卡矩形。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4279,6 +4280,31 @@ fn v568_page_fit_bud(chip_w: f32) -> f32 {
     }
     let v = (chip_w - 19.0).max(1.0);
     if v.is_finite() { v } else { 1.0 }
+}
+
+/// v0.2.569：运维页玻璃瓦片宽 —— pair = true（双瓦片并排）时有限可用宽沿用 `((可用宽 − 间隙) × 0.5 − 22).max(200)`（micro_tile 外边距 11×2 精确扣除），
+/// pair = false（单瓦片铺满）沿用 `(可用宽 − 22).max(200)`（间隙不参与）逐像素不变；
+/// 可用宽非有限、并排时间隙非有限或结果非有限（极大可用宽与负间隙相减溢出 ±∞）时归最小 200，不再把 NaN / +∞ 宽传入 micro_tile。
+fn v569_tile_w(avail_w: f32, gap: f32, pair: bool) -> f32 {
+    if !avail_w.is_finite() || (pair && !gap.is_finite()) {
+        return 200.0;
+    }
+    let v = if pair {
+        ((avail_w - gap) * 0.5 - 22.0).max(200.0)
+    } else {
+        (avail_w - 22.0).max(200.0)
+    };
+    if v.is_finite() { v } else { 200.0 }
+}
+
+/// v0.2.569：外观主题预览网格单列宽 —— 有限可用宽沿用 `(((可用宽 − 间距 × (列数 − 1)) / 列数).floor()).max(150)` 逐像素不变（常规 800 可用宽 / 4 列 / 间距 8 → 194）；
+/// 可用宽 / 间距非有限、列数为 0 或结果非有限（间距乘列数溢出 ±∞ / 差溢出 ±∞）时归最小 150，不再把 NaN / +∞ 宽传入主题卡矩形。
+fn v569_gw_w(avail_w: f32, cols: usize, gap: f32) -> f32 {
+    if !avail_w.is_finite() || !gap.is_finite() || cols == 0 {
+        return 150.0;
+    }
+    let v = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(150.0);
+    if v.is_finite() { v } else { 150.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -10074,7 +10100,8 @@ impl NativeApp {
             let cols_n = 4usize;
             let rows_n = (theme::THEMES.len() + cols_n - 1) / cols_n;
             let avail_w = ui.available_width();
-            let cw = (((avail_w - gap * (cols_n as f32 - 1.0)) / cols_n as f32).floor()).max(150.0);
+            // v0.2.569：主题预览单列宽改走纯函数 v569_gw_w（有限常规输入逐像素一致，非有限 / 溢出输入归最小 150）。
+            let cw = v569_gw_w(avail_w, cols_n, gap);
             let ch = 64.0_f32;
             for row in 0..rows_n {
                 ui.horizontal(|ui| {
@@ -10342,11 +10369,8 @@ impl NativeApp {
                 // 两瓦片各自宽度按 micro_tile 实际外边距 22（11×2）精确扣除，消除旧版 -24 的 2px 累计空隙误差。
                 let both_tiles = req_has && sla_has;
                 let stack_tiles = both_tiles && ui.available_width() < 498.0;
-                let tile_w = if both_tiles && !stack_tiles {
-                    ((ui.available_width() - tile_gap) * 0.5 - 22.0).max(200.0)
-                } else {
-                    (ui.available_width() - 22.0).max(200.0)
-                };
+                // v0.2.569：瓦片宽改走纯函数 v569_tile_w（有限常规输入逐像素一致，非有限 / 溢出输入归最小 200）。
+                let tile_w = v569_tile_w(ui.available_width(), tile_gap, both_tiles && !stack_tiles);
                 let head_f = |ui: &mut Ui, title: &str, tone: Color32| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -12216,5 +12240,60 @@ mod tests {
         assert_eq!(v568_page_fit_bud(f32::NEG_INFINITY), 1.0);
         // 宽 25.3 → 6.3（f32 精度比较）。
         assert!((v568_page_fit_bud(25.3) - 6.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn v569_tile_w_and_gw_w_branches() {
+        // 玻璃瓦片：双瓦片并排，可用宽 616、间隙 10 → (606 × 0.5 − 22) = 303 − 22 = 281。
+        assert_eq!(v569_tile_w(616.0, 10.0, true), 281.0);
+        // 单瓦片铺满，可用宽 616 → 616 − 22 = 594（单瓦片时间隙不参与，即使间隙为 NaN 也不影响）。
+        assert_eq!(v569_tile_w(616.0, 10.0, false), 594.0);
+        assert_eq!(v569_tile_w(616.0, f32::NAN, false), 594.0);
+        // 并排下限临界 200：可用宽 454、间隙 10 → (444 × 0.5 − 22) = 222 − 22 = 200；
+        // 454.5 → 444.5 × 0.5 − 22 = 222.25 − 22 = 200.25；453.5 → 443.5 × 0.5 − 22 = 199.75 托到 200。
+        assert_eq!(v569_tile_w(454.0, 10.0, true), 200.0);
+        assert_eq!(v569_tile_w(454.5, 10.0, true), 200.25);
+        assert_eq!(v569_tile_w(453.5, 10.0, true), 200.0);
+        // 单瓦片下限临界 200：可用宽 222 → 200；223 → 201；221 → 199 托到 200。
+        assert_eq!(v569_tile_w(222.0, 10.0, false), 200.0);
+        assert_eq!(v569_tile_w(223.0, 10.0, false), 201.0);
+        assert_eq!(v569_tile_w(221.0, 10.0, false), 200.0);
+        // 零 / 负可用宽 → 托到下限 200。
+        assert_eq!(v569_tile_w(0.0, 10.0, true), 200.0);
+        assert_eq!(v569_tile_w(-50.0, 10.0, false), 200.0);
+        // 非有限可用宽 → 归最小 200；并排时间隙非有限 → 归 200。
+        assert_eq!(v569_tile_w(f32::NAN, 10.0, true), 200.0);
+        assert_eq!(v569_tile_w(f32::INFINITY, 10.0, true), 200.0);
+        assert_eq!(v569_tile_w(f32::NEG_INFINITY, 10.0, false), 200.0);
+        assert_eq!(v569_tile_w(616.0, f32::NAN, true), 200.0);
+        assert_eq!(v569_tile_w(616.0, f32::INFINITY, true), 200.0);
+        assert_eq!(v569_tile_w(616.0, f32::NEG_INFINITY, true), 200.0);
+        // 差溢出为 +Inf（3e38 − (−3e38)）→ 结果非有限归 200；单瓦片同输入无溢出 → 3e38。
+        assert_eq!(v569_tile_w(3.0e38, -3.0e38, true), 200.0);
+        assert_eq!(v569_tile_w(3.0e38, -3.0e38, false), 3.0e38);
+
+        // 主题预览网格单列宽：可用宽 800、4 列、间距 8 → (800 − 24) / 4 = 776 / 4 = 194。
+        assert_eq!(v569_gw_w(800.0, 4, 8.0), 194.0);
+        // 下限临界 150：可用宽 624 → (624 − 24) / 4 = 600 / 4 = 150；
+        // 623 → 599 / 4 = 149.75 向下取整 149 → 托到 150；625 → 601 / 4 = 150.25 向下取整 150 → 托到 150。
+        assert_eq!(v569_gw_w(624.0, 4, 8.0), 150.0);
+        assert_eq!(v569_gw_w(623.0, 4, 8.0), 150.0);
+        assert_eq!(v569_gw_w(625.0, 4, 8.0), 150.0);
+        // 626 → (626 − 24) / 4 = 602 / 4 = 150.5 向下取整 150 → 托到 150；630 → 606 / 4 = 151.5 向下取整 151。
+        assert_eq!(v569_gw_w(626.0, 4, 8.0), 150.0);
+        assert_eq!(v569_gw_w(630.0, 4, 8.0), 151.0);
+        // 常规 1 列（无间距）：可用宽 300 → 300；极窄 100 → 托到 150。
+        assert_eq!(v569_gw_w(300.0, 1, 8.0), 300.0);
+        assert_eq!(v569_gw_w(100.0, 1, 8.0), 150.0);
+        // 列数为 0 → 归最小 150；非有限可用宽 / 间距 → 150。
+        assert_eq!(v569_gw_w(800.0, 0, 8.0), 150.0);
+        assert_eq!(v569_gw_w(f32::NAN, 4, 8.0), 150.0);
+        assert_eq!(v569_gw_w(f32::INFINITY, 4, 8.0), 150.0);
+        assert_eq!(v569_gw_w(f32::NEG_INFINITY, 4, 8.0), 150.0);
+        assert_eq!(v569_gw_w(800.0, 4, f32::NAN), 150.0);
+        assert_eq!(v569_gw_w(800.0, 4, f32::INFINITY), 150.0);
+        assert_eq!(v569_gw_w(800.0, 4, f32::NEG_INFINITY), 150.0);
+        // 叠乘溢出：可用宽 3e38、间距 −3e38、2 列 → 间距 × 1 = −3e38，差 3e38 − (−3e38) = +Inf → 结果非有限归 150。
+        assert_eq!(v569_gw_w(3.0e38, 2, -3.0e38), 150.0);
     }
 }

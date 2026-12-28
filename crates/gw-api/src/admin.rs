@@ -4,6 +4,10 @@
 //! - **读接口免鉴权**（只暴露统计与结构，不含密钥明文），面板刷新不会被鉴权卡住
 //! - **写接口要鉴权**（改配置/跑签到/换代理范围），密钥同入口密钥
 //! - 字段名保持稳定，老脚本不用改
+//!
+//! v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关解析抽为纯函数 `v569_groups_filter_flags`，
+//! 统一委托 `query_bool`（trim + ASCII 忽略大小写；`1`/`true`/`yes` 均为真）。旧写法只认精确
+//! `1`/`true`，`" TRUE "` / `" yes "` 会被漏判；缺省 / 空串 / 非法值仍为假，常规小写精确输入不变。
 
 use std::collections::HashMap;
 
@@ -92,6 +96,12 @@ fn series_minutes_from(q: &HashMap<String, String>) -> u64 {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(30)
         .clamp(5, 180)
+}
+
+/// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
+/// 忽略大小写；`1`/`true`/`yes`），旧写法只认精确 `1`/`true`，`" TRUE "` 会被漏判。
+fn v569_groups_filter_flags(q: &HashMap<String, String>) -> (bool, bool) {
+    (query_bool(q, "alive"), query_bool(q, "enabled"))
 }
 
 /// v0.2.525：布尔查询参数统一归一（`1`/`true`/`yes`，trim 后 ASCII 忽略大小写），
@@ -1745,8 +1755,8 @@ pub async fn groups(
 ) -> Response {
     let snap = ctx.registry.snapshot();
     let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    let only_alive = q.get("alive").is_some_and(|v| v == "1" || v == "true");
-    let only_on = q.get("enabled").is_some_and(|v| v == "1" || v == "true");
+    // v0.2.569：alive / enabled 开关走统一 query_bool 口径（trim + ASCII 忽略大小写）。
+    let (only_alive, only_on) = v569_groups_filter_flags(&q);
     let tier_eq = q.get("tier").map(|s| s.trim().to_string()).unwrap_or_default();
     let offset = list_offset_from(&q);
     let limit = list_limit_from(&q, 200, 2000);
@@ -9267,5 +9277,41 @@ mod tests {
             clean_base_url("http://127.0.0.1:8080").ok(),
             Some(Some("http://127.0.0.1:8080".to_string()))
         );
+    }
+
+    #[test]
+    fn v569_groups_filter_flags_use_trimmed_case_insensitive_bool() {
+        use super::v569_groups_filter_flags;
+        use std::collections::HashMap;
+        let mut q = HashMap::new();
+        // 缺省 / 非法 / 空串均视为不过滤（与旧写法一致）。
+        assert_eq!(v569_groups_filter_flags(&q), (false, false));
+        for no in ["", "  ", "0", "false", "no", "2", "on"] {
+            q.insert("alive".into(), no.into());
+            q.insert("enabled".into(), no.into());
+            assert_eq!(v569_groups_filter_flags(&q), (false, false), "no={no:?}");
+        }
+        // 旧写法只认精确 `1`/`true`；归一后 trim + ASCII 大小写不敏感，`yes` 同样为真。
+        for (a, e) in [
+            ("1", "true"),
+            (" TRUE ", " 1 "),
+            ("yes", "Yes"),
+            ("\t1\n", " true "),
+        ] {
+            q.insert("alive".into(), a.into());
+            q.insert("enabled".into(), e.into());
+            assert_eq!(
+                v569_groups_filter_flags(&q),
+                (true, true),
+                "a={a:?} e={e:?}"
+            );
+        }
+        // 两开关互不串扰：只设 alive 时 enabled 仍为假，反之亦然。
+        let mut only_alive = HashMap::new();
+        only_alive.insert("alive".into(), " yes ".into());
+        assert_eq!(v569_groups_filter_flags(&only_alive), (true, false));
+        let mut only_on = HashMap::new();
+        only_on.insert("enabled".into(), " TRUE ".into());
+        assert_eq!(v569_groups_filter_flags(&only_on), (false, true));
     }
 }

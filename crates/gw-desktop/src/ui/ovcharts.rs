@@ -40,6 +40,15 @@
 //! - 折线图（单线 / 双线）峰值标签横向落位抽成纯函数 clamp_x_pad（x 夹在 [min_x + pad, max(max_x − w − pad, min_x + pad)]；任一端非有限回落 min_x，非有限则 0）；
 //!   line_chart_impl / line_chart2_impl 两处内联 clamp 改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v568_chart_edge_x_and_clamp_x_pad_bounds / v568_vbar_tip_label_bud_bounds，不引入 egui 运行期依赖。
+//! v0.2.569：图表第七十三轮低风险打磨（复核 v0.2.568 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.568 未回退：chart_edge_x（约 L1143）、vbar_tip_label_bud（约 L1155）、clamp_x_pad（约 L1169）均在原位、行为不变；
+//! - 条形图（hbar）进度条宽抽成纯函数 hbar_fill_w：frac 夹在 [0, 1] 乘轨道宽 track_w，底线 max(bar_floor, 0)（非零值行 bar_h / 零值行 0）与轨道宽取小；
+//!   任一输入非有限回落 0px（旧式 +Inf 得轨道宽、NaN 透传 NaN 进度条宽）；hbar 改走该函数，常规有限输入逐位不变；
+//! - 条形图（hbar）悬停浮层读数行 / 提示行 / 第三行、traffic 明细悬停浮层第三行「较活跃均值」截断预算抽成纯函数 tip_inner_budget（max(w − pad, floor)）；
+//!   w 非有限回落 floor（NaN 经 max 得 NaN 会带进 fit_text 与实测宽复检比较），四处内联式统一走该函数，常规有限输入逐位不变；
+//! - 环形图（donut）环带线宽夹紧抽成纯函数 donut_sw_clamp（sw 夹在 [2, max(radius × 0.7, 2)]；sw / radius 非有限回落 2px，
+//!   旧式 NaN 透传 NaN 线宽、+Inf 越出环半径）；donut 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v569_hbar_fill_w_and_tip_inner_budget_bounds / v569_donut_sw_clamp_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1175,7 +1184,41 @@ fn clamp_x_pad(x: f32, w: f32, min_x: f32, max_x: f32, pad: f32) -> f32 {
     x.clamp(lo, hi)
 }
 
-/// 横向条形图：标签 | 进度条式轨道 + 渐变条 + 末端光点 | 右对齐数值（宽布局另加占比 % 列）。
+/// v0.2.569：条形图（hbar）进度条宽（纯逻辑，便于极窄 / 退化回归）—— frac 夹在 [0, 1] 乘轨道宽 track_w，
+/// 与底线 max(bar_floor, 0)（非零值行传 bar_h、零值行传 0）取大后再与 track_w 取小；任一输入非有限回落 0px
+/// （旧式 +Inf 得轨道宽、NaN 透传 NaN 进度条宽）。常规有限输入与 hbar 旧内联表达式逐位一致。
+fn hbar_fill_w(frac: f32, track_w: f32, bar_floor: f32) -> f32 {
+    if !frac.is_finite() || !track_w.is_finite() || !bar_floor.is_finite() || track_w < 0.0 {
+        return 0.0;
+    }
+    let base = bar_floor.max(0.0);
+    let w = (frac.clamp(0.0, 1.0) * track_w).max(base).min(track_w);
+    if w.is_finite() { w } else { 0.0 }
+}
+
+/// v0.2.569：悬停浮层内行文本截断预算（纯逻辑，便于极窄浮层回归）—— max(w − pad, floor)；
+/// w 非有限回落 floor（旧式 NaN 经 max 得 NaN 带进 fit_text 与实测宽复检比较）。
+/// 常规有限输入与 hbar 浮层读数 / 提示 / 第三行及 traffic 明细浮层第三行旧内联表达式逐位一致。
+fn tip_inner_budget(w: f32, pad: f32, floor: f32) -> f32 {
+    if !w.is_finite() || !pad.is_finite() || !floor.is_finite() {
+        return if floor.is_finite() { floor } else { 0.0 };
+    }
+    let b = (w - pad).max(floor);
+    if b.is_finite() { b } else { if floor.is_finite() { floor } else { 0.0 } }
+}
+
+/// v0.2.569：环形图（donut）环带线宽夹紧（纯逻辑，便于极窄 / 退化回归）—— sw 夹在 [2, max(radius × 0.7, 2)]；
+/// sw / radius 非有限回落 2px（旧式 NaN 透传 NaN 线宽、+Inf 越出环半径）。常规有限输入与 donut 旧内联 clamp 逐位一致。
+fn donut_sw_clamp(sw: f32, radius: f32) -> f32 {
+    if !sw.is_finite() || !radius.is_finite() || (radius * 0.7).is_nan() {
+        return 2.0;
+    }
+    let hi = (radius * 0.7).max(2.0);
+    if !hi.is_finite() {
+        return 2.0;
+    }
+    sw.clamp(2.0, hi)
+}
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
     if rows.is_empty() || rect.height() < 12.0 || rect.width() < 80.0 || row_h < 6.0 {
@@ -1363,7 +1406,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
                 hx += 6.0;
             }
         }
-        let w = (frac * track.width()).max(if v > 0.0 { bar_h } else { 0.0 }).min(track.width());
+        // v0.2.569：进度条宽走纯函数 hbar_fill_w（零值行底线 0、非零值行底线 bar_h；非有限回落 0px）。
+        let w = hbar_fill_w(frac, track.width(), if v > 0.0 { bar_h } else { 0.0 });
         let mut end_x = track.min.x;
         if w > 0.0 {
             let fr = Rect::from_min_size(track.min, Vec2::new(w, bar_h));
@@ -2090,7 +2134,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         }
         // v0.2.544：极窄浮层（w 下限 56px，读数预算 w − 12 可 < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能越出胶囊右缘 →
         // 新增显式预算 v_bud: f32 并按实测宽复检，仍超预算则省略读数（标签 / 色点 / 胶囊底保留）；常规宽度像素不变。
-        let v_bud: f32 = (w - 12.0).max(12.0);
+        // v0.2.569：浮层行预算走纯函数 tip_inner_budget（非有限回落下限；常规有限输入逐位不变）。
+        let v_bud: f32 = tip_inner_budget(w, 12.0, 12.0);
         let vshow_raw = super::ov::fit_text(p, &val, v_bud, &vf);
         let vshow: String = if pt::tw(p, &vshow_raw, &vf) <= v_bud { vshow_raw } else { String::new() };
         if show_label {
@@ -2100,7 +2145,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         }
         if show_hint {
             // v0.2.544：提示行同口径 —— 新增显式预算 h_bud: f32 并按实测宽复检，仍超预算则省略提示行；常规宽度像素不变。
-            let h_bud: f32 = (w - 12.0).max(8.0);
+            // v0.2.569：提示行预算走纯函数 tip_inner_budget（下界 8px）。
+            let h_bud: f32 = tip_inner_budget(w, 12.0, 8.0);
             let hh_raw = super::ov::fit_text(p, &hint, h_bud, &hf);
             let hh: String = if pt::tw(p, &hh_raw, &hf) <= h_bud { hh_raw } else { String::new() };
             p.text(Pos2::new(br.min.x + 6.0, br.min.y + 41.0), Align2::LEFT_CENTER, &hh, hf, sub_c);
@@ -2169,7 +2215,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 // 气泡读数在边界处按宽度截断，极窄槽下也不会溢出胶囊。
                 // v0.2.543：极窄卡下 fit_text 保底「单字 + …」可能仍宽于气泡内预算 → 截断结果按实测宽复检，
                 // 仍超预算则省略气泡读数（气泡底 / 尖角 / 光点保留）；常规宽度像素不变。
-                let bub_bud: f32 = (bubble_w - 6.0).max(8.0);
+                // v0.2.569：气泡读数预算走纯函数 tip_inner_budget（下界 8px）。
+                let bub_bud: f32 = tip_inner_budget(bubble_w, 6.0, 8.0);
                 let bub_raw = super::ov::fit_text(p, &btxt, bub_bud, &bf);
                 let bshow: String = if pt::tw(p, &bub_raw, &bf) <= bub_bud { bub_raw } else { String::new() };
                 if !bshow.is_empty() {
@@ -2260,7 +2307,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     if radius < 6.0 || sw < 1.0 {
         return;
     }
-    let sw = sw.clamp(2.0, radius * 0.7);
+    // v0.2.569：环带线宽夹紧走纯函数 donut_sw_clamp（常规有限输入逐位不变；非有限回落 2px）。
+    let sw = donut_sw_clamp(sw, radius);
     // 悬停命中：仅当指针落在环带内（中心到指针距离接近 radius）
     let mut hover_seg: Option<usize> = None;
     // v0.2.551：segs 各值有限但累加可溢出为 +Inf（旧式 total = Inf → clean/total 恒 0 → 整环不绘制、悬停占比 0%）；
@@ -4833,5 +4881,80 @@ mod tests {
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(vbar_tip_label_bud(v), 8.0);
         }
+    }
+
+    #[test]
+    fn v569_hbar_fill_w_and_tip_inner_budget_bounds() {
+        // hbar_fill_w：轨道宽 200、底线 bar_h 8，常规 frac 夹在 [0, 1] × 200 与 8 取大再与 200 取小。
+        assert_eq!(hbar_fill_w(0.5, 200.0, 8.0), 100.0);
+        assert_eq!(hbar_fill_w(0.0, 200.0, 8.0), 8.0);
+        assert_eq!(hbar_fill_w(1.0, 200.0, 8.0), 200.0);
+        // 负 frac 夹到 0 → 底线 8；超 1 夹到 1 → 200。
+        assert_eq!(hbar_fill_w(-0.5, 200.0, 8.0), 8.0);
+        assert_eq!(hbar_fill_w(1.5, 200.0, 8.0), 200.0);
+        // 极短条：frac 0.01 × 200 = 2 < 底线 8 → 8；底线大于轨道宽时被 min(track_w) 收住。
+        assert_eq!(hbar_fill_w(0.01, 200.0, 8.0), 8.0);
+        assert_eq!(hbar_fill_w(0.5, 5.0, 8.0), 5.0);
+        // 零值行底线传 0：frac 0 → 0（不画条）；负底线按 max(0) 计。
+        assert_eq!(hbar_fill_w(0.0, 200.0, 0.0), 0.0);
+        assert_eq!(hbar_fill_w(0.0, 200.0, -4.0), 0.0);
+        assert_eq!(hbar_fill_w(0.5, 200.0, -4.0), 100.0);
+        // 常规临界小数：frac 0.25 轨道宽 130.5 → 32.625。
+        assert!((hbar_fill_w(0.25, 130.5, 5.0) - 32.625).abs() < 1e-5);
+        // 非有限：任一输入 NaN / ±Inf 回落 0px；负轨道宽回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_fill_w(v, 200.0, 8.0), 0.0);
+            assert_eq!(hbar_fill_w(0.5, v, 8.0), 0.0);
+            assert_eq!(hbar_fill_w(0.5, 200.0, v), 0.0);
+        }
+        assert_eq!(hbar_fill_w(0.5, -10.0, 8.0), 0.0);
+
+        // tip_inner_budget：max(w − pad, floor) 常规有限逐位不变。
+        assert_eq!(tip_inner_budget(96.0, 12.0, 12.0), 84.0);
+        assert_eq!(tip_inner_budget(96.0, 12.0, 8.0), 84.0);
+        assert_eq!(tip_inner_budget(96.0, 6.0, 8.0), 90.0);
+        // 恰在下限：w 24 → 24 − 12 = 12；w 20 → 20 − 12 = 8；w 40 → 40 − 6 = 34。
+        assert_eq!(tip_inner_budget(24.0, 12.0, 12.0), 12.0);
+        assert_eq!(tip_inner_budget(20.0, 12.0, 8.0), 8.0);
+        assert_eq!(tip_inner_budget(40.0, 6.0, 8.0), 34.0);
+        // 低于下限：w 24、pad 12、floor 8 → 12 → max 仍 12；w 10、pad 12 → −2 → 下限 8。
+        assert_eq!(tip_inner_budget(10.0, 12.0, 8.0), 8.0);
+        assert_eq!(tip_inner_budget(0.0, 12.0, 12.0), 12.0);
+        // 非有限：w / pad / floor 任一非有限回落 floor（floor 非有限则 0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(tip_inner_budget(v, 12.0, 8.0), 8.0);
+            assert_eq!(tip_inner_budget(96.0, v, 8.0), 8.0);
+            assert_eq!(tip_inner_budget(96.0, 12.0, v), 0.0);
+        }
+        // 溢出：w = −f32::MAX、pad = f32::MAX → w − pad = −Inf（max 取下限 8，有限）；w = f32::MAX、pad = −f32::MAX → +Inf 非有限回落 8。
+        assert_eq!(tip_inner_budget(-f32::MAX, f32::MAX, 8.0), 8.0);
+        assert_eq!(tip_inner_budget(f32::MAX, -f32::MAX, 8.0), 8.0);
+    }
+
+    #[test]
+    fn v569_donut_sw_clamp_bounds() {
+        // donut_sw_clamp：常规有限 —— radius 40 → 上限 28；sw 6.5 → 6.5；sw 1 → 2；sw 50 → 28。
+        assert_eq!(donut_sw_clamp(6.5, 40.0), 6.5);
+        assert_eq!(donut_sw_clamp(1.0, 40.0), 2.0);
+        assert_eq!(donut_sw_clamp(50.0, 40.0), 28.0);
+        assert_eq!(donut_sw_clamp(2.0, 40.0), 2.0);
+        assert_eq!(donut_sw_clamp(28.0, 40.0), 28.0);
+        // 窄环半径 6 → radius × 0.7 = 4.2（> 2）：sw 10 → 4.2；恰在界 4.2 → 4.2。
+        assert!((donut_sw_clamp(10.0, 6.0) - 4.2).abs() < 1e-5);
+        assert_eq!(donut_sw_clamp(4.2, 6.0), 4.2);
+        // 常规有限：radius 6 的 sn 上限与字面量 4.2 逐位一致（4.2 为界内值原样返回）。
+        assert_eq!(donut_sw_clamp(4.0, 6.0), 4.0);
+        // radius × 0.7 低于 2（radius 2 → 1.4）时上界抬到 2：sw 5 → 2。
+        assert_eq!(donut_sw_clamp(5.0, 2.0), 2.0);
+        // 常规临界小数：radius 25 → 17.5，sw 17.5 → 17.5。
+        assert!((donut_sw_clamp(20.0, 25.0) - 17.5).abs() < 1e-5);
+        // 非有限：sw / radius 任一 NaN / ±Inf 回落 2px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(donut_sw_clamp(v, 40.0), 2.0);
+            assert_eq!(donut_sw_clamp(6.5, v), 2.0);
+        }
+        // 溢出：radius = f32::MAX → radius × 0.7 = +Inf 非有限 → 回落 2；radius = −f32::MAX → 乘积 −Inf 非有限 → 2。
+        assert_eq!(donut_sw_clamp(6.5, f32::MAX), 2.0);
+        assert_eq!(donut_sw_clamp(6.5, -f32::MAX), 2.0);
     }
 }

@@ -44,6 +44,15 @@
 //!   任一输入非有限回落 (track_min_x + inset 非有限则 0, 0)，旧式 NaN 经 clamp 透传；两处内联 clamp 改走该函数，常规有限输入逐位不变；
 //! - ops 瓦片标签预算抽成纯函数 ops_tile_label_budget（(w − 26 − 8).clamp(12, 400)；w 非有限回落 12px，旧式 +Inf 得 400、NaN 透传 NaN 进 fit_text）；ops 改走该函数，常规有限宽逐位不变；
 //! - 新增纯逻辑单测 2 项 v568_hero_panel_w_and_ops_tile_label_budget_bounds / v568_mode_slider_clamp_bounds，不引入 egui 运行期依赖。
+//! v0.2.569：图表第七十三轮低风险打磨（复核 v0.2.568 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.568 未回退：hero_panel_w（约 L1610）、mode_slider_clamp（约 L1621）、ops_tile_label_budget（约 L1636）均在原位、行为不变；
+//! - kpi 瓦片比例进度条宽抽成纯函数 kpi_bar_fill_w：max(trk_w × ratio, 4) 再与 trk_w 取小；trk_w / ratio 非有限回落 0px
+//!   （旧式 +Inf 得轨道宽、NaN 透传 NaN 进度条宽）；kpi 改走该函数，常规有限输入逐位不变；
+//! - hero 极窄卡快捷操作按钮宽抽成纯函数 hero_btn4_w：raw = (w − 40 − gap × 3) / 4，w ≥ 324 时 max(raw, 70)，否则 max(raw, 16)；
+//!   w / gap 非有限回落 16px（旧式 NaN 经 max 透传 NaN 按钮宽与左缘）；hero 改走该函数，常规有限宽逐位不变；
+//! - health 环形视图旁注图例行距抽成纯函数 health_top_row_h：n_top > 0 时 ((rows_bot − rows_top) / n_top) 夹在 [11, 15.5]，否则 15.5；
+//!   任一输入非有限或 n_top == 0 回落 15.5px（旧式 NaN 经 clamp 透传 NaN 行距）；health 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v569_kpi_bar_fill_w_and_hero_btn4_w_bounds / v569_health_top_row_h_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -878,8 +887,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let gap4 = 8.0;
         // v0.2.532：紧凑快捷按钮在极窄卡（w < 324px）下 4 枚固定 70px 下限按钮总宽超出右缘 —— 仅在放不下下限 70px 时按可用宽收缩（下限 16px）；
         // w ≥ 324px 时旧式 max(70) 本就放得下，结果与像素完全一致。
-        let bw4_raw = (w - 40.0 - gap4 * 3.0) / 4.0;
-        let bw4 = if w >= 324.0 { bw4_raw.max(70.0) } else { bw4_raw.max(16.0) };
+        // v0.2.569：按钮宽走纯函数 hero_btn4_w（常规有限宽逐位不变；非有限回落 16px）。
+        let bw4 = hero_btn4_w(w, gap4);
         let by = bot - 30.0;
         for (i, _) in actions.iter().enumerate() {
             btn_rects[i] = Rect::from_min_size(Pos2::new(lx + i as f32 * (bw4 + gap4), by), Vec2::new(bw4, 30.0));
@@ -1201,7 +1210,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         if ratio >= 0.0 && cw >= 120.0 {
             let trk = Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.max.y - 10.0), Vec2::new(draw.width() - 30.0, 4.0));
             p.rect_filled(trk, CornerRadius::same(2), pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
-            let fw = (trk.width() * ratio).max(4.0).min(trk.width());
+            // v0.2.569：进度条宽走纯函数 kpi_bar_fill_w（常规有限输入逐位不变；非有限回落 0px）。
+            let fw = kpi_bar_fill_w(trk.width(), ratio);
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
             // v0.2.497：进度条恢复柔光 + 微高光。
             pt::glow(p, fill, 2, tone.c500(), if dark { 0.50 } else { 0.34 }, 6);
@@ -1638,6 +1648,53 @@ fn ops_tile_label_budget(w: f32) -> f32 {
         return 12.0;
     }
     (w - 26.0 - 8.0).clamp(12.0, 400.0)
+}
+
+/// v0.2.569：kpi 瓦片比例进度条宽（纯逻辑，便于极窄 / 退化回归）—— max(trk_w × ratio, 4) 再与 trk_w 取小；
+/// trk_w / ratio 非有限或 trk_w 为负时回落 0px（旧式 +Inf 得轨道宽、NaN 透传 NaN 进度条宽）。
+/// 常规有限输入与 kpi 旧内联表达式逐位一致。
+fn kpi_bar_fill_w(trk_w: f32, ratio: f32) -> f32 {
+    if !trk_w.is_finite() || !ratio.is_finite() || trk_w < 0.0 {
+        return 0.0;
+    }
+    let prod = trk_w * ratio;
+    if !prod.is_finite() {
+        return 0.0;
+    }
+    let w = prod.max(4.0).min(trk_w);
+    if w.is_finite() { w } else { 0.0 }
+}
+
+/// v0.2.569：hero 极窄卡快捷操作按钮宽（纯逻辑，便于极窄卡回归）—— raw = (w − 40 − gap × 3) / 4；
+/// w ≥ 324px 时 max(raw, 70)，否则 max(raw, 16)；w / gap 非有限或 raw 非有限时回落 16px
+/// （旧式 NaN 经 max 透传 NaN 按钮宽与左缘）。常规有限宽与 hero 旧内联表达式逐位一致。
+fn hero_btn4_w(w: f32, gap: f32) -> f32 {
+    if !w.is_finite() || !gap.is_finite() {
+        return 16.0;
+    }
+    let raw = (w - 40.0 - gap * 3.0) / 4.0;
+    if !raw.is_finite() {
+        return 16.0;
+    }
+    if w >= 324.0 {
+        raw.max(70.0)
+    } else {
+        raw.max(16.0)
+    }
+}
+
+/// v0.2.569：health 环形视图旁注图例行距（纯逻辑，便于极矮 / 退化回归）—— n_top > 0 时
+/// ((rows_bot − rows_top) / n_top) 夹在 [11, 15.5]，否则 15.5；任一输入非有限或 n_top == 0 回落 15.5px
+/// （旧式 NaN 经 clamp 透传 NaN 行距）。常规有限输入与 health 旧内联表达式逐位一致。
+fn health_top_row_h(rows_top: f32, rows_bot: f32, n_top: usize) -> f32 {
+    if n_top == 0 || !rows_top.is_finite() || !rows_bot.is_finite() {
+        return 15.5;
+    }
+    let raw = (rows_bot - rows_top) / n_top as f32;
+    if !raw.is_finite() {
+        return 15.5;
+    }
+    raw.clamp(11.0, 15.5)
 }
 
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
@@ -2555,7 +2612,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let af = pt::ui_font(10.0);
                     // v0.2.541：极窄浮层（w 下限 24px，预算 w − 16 为 8–20px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊右缘 →
                     // 实测宽复检，仍超预算则省略第三行；常规宽度像素不变。
-                    let at_budget: f32 = (w - 16.0).max(8.0);
+                    // v0.2.569：第三行预算走纯函数 tip_inner_budget（下界 8px；非有限回落 8px）。
+                    let at_budget: f32 = ch::tip_inner_budget(w, 16.0, 8.0);
                     let at_raw = fit_text(p, &avg_txt, at_budget, &af);
                     let at: String = if pt::tw(p, &at_raw, &af) <= at_budget { at_raw } else { String::new() };
                     // v0.2.514：浮层第三行深色改用 tip_sub_c（其余 glass_tip 副文同口径），极暗底更清晰；浅色 tip_sub_c == muted，像素不变。
@@ -3193,7 +3251,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.511：行距下限 10 → 11（10.5pt 文字实际字高约 12px，行距 10 时极矮卡片的相邻行会贴叠）；
                 // 末行改为按「行中心 + 半字高 5px 不越过底边」判定，避免最后一行文字贴底被裁。
                 let rows_bot = body.max.y - 1.0;
-                let row_h = if n_top > 0 { ((rows_bot - rows_top) / n_top as f32).clamp(11.0, 15.5) } else { 15.5 };
+                // v0.2.569：旁注图例行距走纯函数 health_top_row_h（常规有限输入逐位不变；非有限回落 15.5px）。
+                let row_h = health_top_row_h(rows_top, rows_bot, n_top);
                 let hit_hh = (row_h * 0.5 - 0.5).clamp(4.5, 7.0);
                 let mut by = rows_top + row_h * 0.5;
                 for c in countries.iter().take(5) {
@@ -4410,5 +4469,79 @@ mod tests {
         }
         // 溢出：track_min_x = f32::MAX、inset = f32::MAX → lo = +Inf 非有限 → (0, 0)。
         assert_eq!(mode_slider_clamp(f32::MAX, 350.0, 300.0, f32::MAX, 120.0, 60.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v569_kpi_bar_fill_w_and_hero_btn4_w_bounds() {
+        // kpi_bar_fill_w：轨道宽 100、比例 0.5 → 50；比例 1.0 → 100；比例 0.0 → 底线 4。
+        assert_eq!(kpi_bar_fill_w(100.0, 0.5), 50.0);
+        assert_eq!(kpi_bar_fill_w(100.0, 1.0), 100.0);
+        assert_eq!(kpi_bar_fill_w(100.0, 0.0), 4.0);
+        // 极短条：比例 0.01 × 100 = 1 < 底线 4 → 4；轨道宽 2 < 底线 4 → min(track_w) 收住 2。
+        assert_eq!(kpi_bar_fill_w(100.0, 0.01), 4.0);
+        assert_eq!(kpi_bar_fill_w(2.0, 0.5), 2.0);
+        // 比例 > 1 按 min(trk_w) 封顶（不预先夹 1，旧式逐位一致）：1.5 × 100 = 150 → 100。
+        assert_eq!(kpi_bar_fill_w(100.0, 1.5), 100.0);
+        // 常规临界小数：轨道宽 94、比例 0.62 → 58.28。
+        assert!((kpi_bar_fill_w(94.0, 0.62) - 58.28).abs() < 1e-4);
+        // 非有限：trk_w / ratio 任一 NaN / ±Inf 回落 0px；负轨道宽回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(kpi_bar_fill_w(v, 0.5), 0.0);
+            assert_eq!(kpi_bar_fill_w(100.0, v), 0.0);
+        }
+        assert_eq!(kpi_bar_fill_w(-10.0, 0.5), 0.0);
+        // 溢出：trk_w = f32::MAX、ratio = 2 → 乘积 +Inf 非有限 → 回落 0px。
+        assert_eq!(kpi_bar_fill_w(f32::MAX, 2.0), 0.0);
+
+        // hero_btn4_w：gap 8 —— w 360（≥ 324）→ raw (360 − 40 − 24) / 4 = 74 → max 70 = 74。
+        assert_eq!(hero_btn4_w(360.0, 8.0), 74.0);
+        // w 324（恰门槛）→ raw (324 − 64) / 4 = 65 → max 70 = 70；w 323.9（< 324）→ raw ≈ 64.975 → max 16 保持 ≈ 64.975。
+        assert_eq!(hero_btn4_w(324.0, 8.0), 70.0);
+        assert!((hero_btn4_w(323.9, 8.0) - 64.975).abs() < 1e-3);
+        // 极窄 w 260（< 324）→ raw (260 − 64) / 4 = 49；w 200 → raw 34；w 130 → raw 16.5。
+        assert_eq!(hero_btn4_w(260.0, 8.0), 49.0);
+        assert_eq!(hero_btn4_w(200.0, 8.0), 34.0);
+        assert_eq!(hero_btn4_w(130.0, 8.0), 16.5);
+        // w 120 → raw 14 → max 16 = 16；w 100 → raw 9 → 16；下限 16。
+        assert_eq!(hero_btn4_w(120.0, 8.0), 16.0);
+        assert_eq!(hero_btn4_w(100.0, 8.0), 16.0);
+        // 非有限：w / gap 任一 NaN / ±Inf 回落 16px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hero_btn4_w(v, 8.0), 16.0);
+            assert_eq!(hero_btn4_w(360.0, v), 16.0);
+        }
+        // 溢出：w = f32::MAX、gap = 8 → raw = (MAX − 64) / 4 ≈ 8.5e37 仍为有限（w ≥ 324）→ max(raw, 70) = raw；
+        // 仅 w / gap 非有限或 w 与 gap 相减溢出（如 w = f32::MAX、gap = −f32::MAX）时 raw 非有限 → 回落 16px。
+        assert_eq!(hero_btn4_w(f32::MAX, 8.0), (f32::MAX - 64.0) / 4.0);
+        assert_eq!(hero_btn4_w(f32::MAX, -f32::MAX), 16.0);
+        assert_eq!(hero_btn4_w(-f32::MAX, 8.0), 16.0);
+    }
+
+    #[test]
+    fn v569_health_top_row_h_bounds() {
+        // health_top_row_h：rows_top 100、rows_bot 175、n_top 5 → 75 / 5 = 15 → 15。
+        assert_eq!(health_top_row_h(100.0, 175.0, 5), 15.0);
+        // 剩余 90、n_top 5 → 18 夹到 15.5；剩余 40、n_top 5 → 8 夹到 11。
+        assert_eq!(health_top_row_h(100.0, 190.0, 5), 15.5);
+        assert_eq!(health_top_row_h(100.0, 140.0, 5), 11.0);
+        // 恰在上下界：剩余 55 → 11；剩余 77.5 → 15.5。
+        assert_eq!(health_top_row_h(100.0, 155.0, 5), 11.0);
+        assert_eq!(health_top_row_h(100.0, 177.5, 5), 15.5);
+        // n_top > 实际地区数：n_top 8、剩余 75 → 9.375 夹到 11；n_top 3、剩余 75 → 25 夹到 15.5。
+        assert_eq!(health_top_row_h(100.0, 175.0, 8), 11.0);
+        assert_eq!(health_top_row_h(100.0, 175.0, 3), 15.5);
+        // 常规临界小数：剩余 70、n_top 4 → 17.5 夹到 15.5；剩余 68、n_top 4 → 17 夹到 15.5；剩余 50、n_top 4 → 12.5。
+        assert_eq!(health_top_row_h(100.0, 170.0, 4), 15.5);
+        assert_eq!(health_top_row_h(100.0, 150.0, 4), 12.5);
+        assert!((health_top_row_h(100.0, 163.0, 5) - 12.6).abs() < 1e-5);
+        // n_top == 0：回落 15.5。
+        assert_eq!(health_top_row_h(100.0, 175.0, 0), 15.5);
+        // 非有限：rows_top / rows_bot 任一 NaN / ±Inf 回落 15.5px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_top_row_h(v, 175.0, 5), 15.5);
+            assert_eq!(health_top_row_h(100.0, v, 5), 15.5);
+        }
+        // 溢出：rows_top = −f32::MAX、rows_bot = f32::MAX → 差 +Inf 非有限 → 15.5。
+        assert_eq!(health_top_row_h(-f32::MAX, f32::MAX, 5), 15.5);
     }
 }

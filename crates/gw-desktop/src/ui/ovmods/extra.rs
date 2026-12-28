@@ -37,6 +37,7 @@
 //! - v0.2.566：边界缺陷修补（2 处）—— ① 浮层卡片头（`ovmods::extra::head`）副标题预算与引导线长抽为纯函数 `v566_ov_head_sub_max` / `v566_ov_head_lead_w`：常规宽度沿用 `sub_max = mx − (r.min.x + 2) − 10`（`sub_max > 40` 才绘制）与 `((lead_x1 − lead_x0).min(96)).max(16)`（`lead_x1 − lead_x0 > 22` 才绘制）逐像素不变；当 `r.min.x + 2` 与 `mx` 极大（如坐标漂移致 `mx − r.min.x` 溢出为 ±∞）时旧版 `sub_max > 40` 比较对 NaN / ±∞ 判定不稳并会把 NaN / 溢出预算传入 `fit_text` / 渐变矩形，现非有限输入归 0（`sub_max ≤ 40` 直接跳过副标题、引导线不绘制）；② 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（成功率 ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、轨道宽仍 32），非有限 h（NaN / ±∞）归 0 不再把 NaN 宽传入填充矩形与光点；轨道宽 ≤ 0 归 0，轨道宽 < 3 夹到轨道宽，不再以最小 3px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 明细视图（`mode_chart` detail 分支）行内迷你占比条宽抽为纯函数 `v567_detail_bar_w`：常规宽度沿用 `body_w − 84 − label_w − val_w`（即旧式 `(body.max.x − 14 − vw − 10) − (body.min.x + 50 + label_w + 10)`，`bw > 24` 门槛仍由调用处判定）逐像素不变；任一输入非有限或差非有限时归 0（不再把 NaN 宽 / 坐标传入轨道与渐变填充），负值夹到 0。② 最近调用（calls）表头三列避让判定抽为纯函数 `v567_calls_head_cols`：返回 (是否绘制「模型」, 是否绘制完整右列「耗时 / 状态」, 是否绘制短标签「耗时」)，常规宽卡沿用旧版 `rcol_x < model_x + model_w + 12` 比较与 `body.width() >= 150` 降级口径逐像素不变；任一坐标 / 文字宽非有限时归 (false, false, false)（不再让 NaN 比较不稳而画出越界列）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 环形图半径抽为纯函数 `v568_donut_rad`：常规沿用 `(min(内容宽, 内容高) × 0.34).clamp(20, 56)` 逐像素不变，任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）；② 条形图图例右侧读数可用宽抽为纯函数 `v568_val_room`：常规沿用 `(图例条宽 − 30 − 首标签实测宽 − 中段间隙).max(0)` 逐像素不变（调用处 `val_room > 12` 门槛 / 截断逻辑不变），任一输入非有限或差非有限（极大坐标相减溢出 ±∞）时归 0（整段隐藏，不再把 NaN / ±∞ 预算传入 `fit_text` 与 `tw` 复检）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1323,7 +1324,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let right_reserve = if ok { time_chip_w } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
         // v0.2.562：模型名预算走纯函数 v562_calls_name_max（常规宽度与原式逐像素一致，非有限输入归 0）。
         let name_max = v562_calls_name_max(body.width(), right_reserve);
-        let name = fit_text(p, mfull, name_max.max(20.0), &f);
+        // v0.2.569：模型名文字预算改走纯函数 v569_calls_name_fit（有限常规输入逐像素一致，非有限输入归最小 20）。
+        let name = fit_text(p, mfull, v569_calls_name_fit(name_max), &f);
         // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
         p.text(
             Pos2::new(body.min.x + 92.0, yy),
@@ -2146,6 +2148,17 @@ fn v568_val_room(lr_w: f32, first_w: f32, gap_res: f32) -> f32 {
     v.max(0.0)
 }
 
+/// v0.2.569：最近调用（calls）行模型名文字预算 —— 常规有限输入沿用 `name_max.max(20)`（下限 20，与原内联 `.max(20.0)` 逐像素一致）；
+/// name_max 非有限（v562_calls_name_max 遇非有限行宽 / 预留宽归 0 仍走下限；极大坐标相减溢出 ±∞）或结果非有限时归最小 20，
+/// 不再把 NaN / +∞ 预算传入 `fit_text`。
+fn v569_calls_name_fit(name_max: f32) -> f32 {
+    if !name_max.is_finite() {
+        return 20.0;
+    }
+    let v = name_max.max(20.0);
+    if v.is_finite() { v } else { 20.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2548,5 +2561,27 @@ mod tests {
         // 差溢出为 +Inf（3e38 − 30 − (−3e38) − 0 = +Inf）→ 归 0；差溢出为 -Inf（−3e38 − 30 − 3e38）→ 夹到 0。
         assert_eq!(v568_val_room(3.0e38, -3.0e38, 0.0), 0.0);
         assert_eq!(v568_val_room(-3.0e38, 3.0e38, 0.0), 0.0);
+    }
+
+    #[test]
+    fn v569_calls_name_fit_branches() {
+        // 常规有限值：30 → 30；100 → 100；20 → 20（恰在下限）。
+        assert_eq!(v569_calls_name_fit(30.0), 30.0);
+        assert_eq!(v569_calls_name_fit(100.0), 100.0);
+        assert_eq!(v569_calls_name_fit(20.0), 20.0);
+        // 下限临界：20.5 → 20.5（原值）；20.25 → 20.25；19.5 → 20 → 托到 20；19 → 20。
+        assert_eq!(v569_calls_name_fit(20.5), 20.5);
+        assert_eq!(v569_calls_name_fit(20.25), 20.25);
+        assert_eq!(v569_calls_name_fit(19.5), 20.0);
+        // 零 / 负余量（v562_calls_name_max 对极窄行可给出负值）→ 托到下限 20。
+        assert_eq!(v569_calls_name_fit(0.0), 20.0);
+        assert_eq!(v569_calls_name_fit(-12.0), 20.0);
+        // 大有限值原样返回。
+        assert_eq!(v569_calls_name_fit(1.0e30), 1.0e30);
+        assert_eq!(v569_calls_name_fit(f32::MAX), f32::MAX);
+        // 非有限输入一律归最小 20（不再把 NaN / +∞ 预算传入 fit_text）。
+        assert_eq!(v569_calls_name_fit(f32::NAN), 20.0);
+        assert_eq!(v569_calls_name_fit(f32::INFINITY), 20.0);
+        assert_eq!(v569_calls_name_fit(f32::NEG_INFINITY), 20.0);
     }
 }
