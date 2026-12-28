@@ -69395,7 +69395,7 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.676.3 风险与回滚
 
-- 风险：本轮改动均为加性纯函数抽离与退化守卫，常规有限输入与原式逐位一致；主会话已对 7 个改动 rs 文件逐个手算复核全部新测试断言并跑副本 rustfmt（全部 exit 0）。教训 79：第 77 轮并行 3 个子智能体（A 图表 / B 子页面 / C 后端）全部落盘，B77 约 6 分钟写盘，A77 随后写盘；C77 最终只改 gw-api 三个文件（ops_ext.rs / gw-api ui.rs / backup_sync.rs），原计划的 providers_ext.rs / trae_auth.rs / checkin.rs 未改，主会话在推送 spec 与 4.676 章节中按实际改动剔除这 3 个未改文件，避免把未改文件放进 spec；`tc73.py` 的 `#[test]` 计数会因注释内引用偏大（ui.rs / extra.rs 的 hash 值 30，实际 regex `#[test]\s*\n\s*fn ` 统计 17），推送前以 regex 计数为准（desktop 129、gw-api 317）；7 个改动 rs 文件副本 rustfmt 全 exit 0、CR 0、无 BOM。
+- 风险：本轮改动均为加性纯函数抽离与退化守卫，常规有限输入与原式逐位一致；主会话已对 7 个改动 rs 文件逐个手算复核全部新测试断言并跑副本 rustfmt（全部 exit 0）。教训 79：第 77 轮并行 3 个子智能体（A 图表 / B 子页面 / C 后端）全部落盘，B77 约 6 分钟写盘，A77 随后写盘；C77 最终只改 gw-api 三个文件（ops_ext.rs / gw-api ui.rs / backup_sync.rs），原计划的 providers_ext.rs / trae_auth.rs / checkin.rs 未改，主会话在推送 spec 与 4.676 章节中按实际改动剔除这 3 个未改文件，避免把未改文件放进 spec；`tc73.py` 的 `#[test]` 计数会因注释内引用偏大（ui.rs / extra.rs 的 hash 值 30，实际 regex `#[test]\s*\n\s*fn ` 统计 17），推送前以 regex 计数为准（desktop 129、gw-api 317）；7 个改动 rs 文件副本 rustfmt 全 exit 0、CR 0、无 BOM。CI 重试：第 1 次功能推送 `20f335cb5838a6ec6c0c92c734f513e0f3039c40`（tree `4a7ff2dfd6df62fb370585afcd50cf6ee282658a`）触发 CI run `52275067786`，gw-api 317 passed、gw-core 34 passed、gw-desktop 128 passed / 1 failed：`v573_vbar_cap_h_and_donut_center_off_bounds` 在 ovcharts.rs 断言 `vbar_cap_h(5.0, -10.0) == -5.0` 失败（实际为 1.0）—— 函数体 `(rr * 1.1).min(h * 0.5).max(1.0)` 的 `.max(1.0)` 会把负帽高夹到下限 1.0，旧内联式同样如此，属测试断言写错（手算漏了下限）；修正断言为 1.0 并补注释说明，函数语义不变；重推后重打 tag 再跑 CI。
 - 回滚：若需回滚，把工作树恢复到上一轮功能提交 `9dc16c3a19a1482685ebbb0238e89a3e0168a5a1`（tree `c56ba3d06079460a6c76bc7a96a663a49ace9b94`）即可整体撤销本轮改动；发布产物（Setup / zip）可从 GitHub Release 重新下载上一版 v0.2.572 安装。
 
 ### 4.676.4 发布与验收

@@ -5384,8 +5384,8 @@ mod tests {
         assert_eq!(vbar_cap_h(5.0, 2.0), 1.0);
         assert_eq!(vbar_cap_h(5.0, 1.0), 1.0);
         assert_eq!(vbar_cap_h(5.0, 0.0), 1.0);
-        // 负柱高：rr 5.0、h −10 → min(5.5, −5.0) = −5.0 原样（调用方仅在 h > 1.5 时调用）。
-        assert_eq!(vbar_cap_h(5.0, -10.0), -5.0);
+        // 负柱高：rr 5.0、h −10 → min(5.5, −5.0) = −5.0 经 .max(1.0) 夹到下限 1.0（调用方仅在 h > 1.5 时调用）。
+        assert_eq!(vbar_cap_h(5.0, -10.0), 1.0);
         // 非有限：rr 或 h 任一 NaN / ±Inf 一律回落 1.0px。
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(vbar_cap_h(v, 100.0), 1.0);
