@@ -1954,9 +1954,11 @@ fn v562_span(w: f32) -> f32 {
 /// v0.2.562：签到概览脚注「今日进度」迷你条宽度 —— 右端 bar_x1 固定（右对齐计数左侧 8px），左端 = max(nx + 14, bar_x1 − 96)；
 /// 宽度 = bar_x1 − 左端，常规宽度（bar_x1 − (nx + 14) ≥ 96）恒为 96；极窄卡夹到 ≥ 0（旧版可为负 / 轨道伸到卡片右缘外）；非有限输入归 0。
 fn v562_ck_progress_w(nx: f32, bar_x1: f32) -> f32 {
-    let nx = if nx.is_finite() { nx } else { 0.0 };
-    let b1 = if bar_x1.is_finite() { bar_x1 } else { 0.0 };
-    let room = v562_span(b1 - (nx + 14.0));
+    // v0.2.562：任一输入非有限直接归 0（与注释「非有限输入归 0」一致；不再把 NaN nx 当 0 算出 96）。
+    if !nx.is_finite() || !bar_x1.is_finite() {
+        return 0.0;
+    }
+    let room = v562_span(bar_x1 - (nx + 14.0));
     room.min(96.0)
 }
 
