@@ -5278,8 +5278,10 @@ mod tests {
             assert_eq!(donut_main_sz(v, 0.44), 11.0);
             assert_eq!(donut_main_sz(30.0, v), 11.0);
         }
-        // 溢出：radius = f32::MAX、k 0.44 → 乘积 +Inf → 回落 11；radius = f32::MAX、k = f32::MAX → 乘积 +Inf → 11。
-        assert_eq!(donut_main_sz(f32::MAX, 0.44), 11.0);
+        // 极值有限：radius = f32::MAX、k 0.44 → 0.44 × MAX ≈ 1.5e38 仍有限 → 夹到上限 19。
+        assert_eq!(donut_main_sz(f32::MAX, 0.44), 19.0);
+        // 溢出：radius = f32::MAX、k 2.0 → 乘积 +Inf → 回落 11；radius = f32::MAX、k = f32::MAX → 乘积 +Inf → 11。
+        assert_eq!(donut_main_sz(f32::MAX, 2.0), 11.0);
         assert_eq!(donut_main_sz(f32::MAX, f32::MAX), 11.0);
         // 极值有限：radius = f32::MAX、k 0 → 0 → 夹到 11。
         assert_eq!(donut_main_sz(f32::MAX, 0.0), 11.0);
