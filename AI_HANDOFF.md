@@ -69328,4 +69328,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.674.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`96d89983747ba23ca7d1a9de792b1c3eb3ef9114`（tree `184d308ca51b3bcabce8a7b146f3e1ca1366214b`）；标签 `v0.2.571`（annotated tag 对象 `b0efcb50070af9800e615d2f1a00294368e40366`）。
+- GitHub Actions：CI run `52255952417` — build 成功（success），产物已发布。
+- Release `500560839`：
+  - `RelayGateway-v0.2.571-Setup.exe`：15446921 B（asset id 957198003）。
+  - `relay-gateway-v0.2.571-windows-x64.zip`：36129152 B（asset id 957198005）。
+- 本机安装：旧进程 pid 16896（子进程 7224,13924）→ 新进程 pid 12236，WorkingSet 174.8 MB，窗口句柄 17826930，端口 8790 监听；health 版本 `0.2.571`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0，log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 17826930、CPU 采样 可见 1.1 / 最小化 0.2 / 恢复 0.5）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）/ 4884 smart_gateway.py（监听 8787）/ 16536 gateway_watchdog.py / 6280 codearts_bridge.py（8789）均存活；本轮安装只结束旧 relay-gateway 进程（旧 pid 16896，子进程 7224,13924），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52255952417`，build 任务 success）完成；测试按 #[test] 计数 gw-api 308（relay 58）/ gw-runtime 390 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen221.png`（1600×1000，已收回托盘）：screen221.png 1600×1000 551990 B 16:37:50，运行概览页（雅白云母）：顶栏 127.0.0.1:8790 与搜索框、主题切换正常；左侧导航计数（接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 8 / 调用历史 8 / 代理出口池 3,897 / 签到中心 0 等）正常；控制总览 服务运行中 / 号池 全部、接入地址 http://127.0.0.1:8790/v1、入口密钥 sk-gw-••••a822，右侧四按钮（快速自检 / 测速出口 / 热重载 / 签到中心）排列整齐；Rust 引擎在线 v0.2.571，连续运行 6 分 16 秒；核心指标（活跃站点 1.2 万 / 2.0 万 存活率 57%、托管账号 1.4 万、可用模型 3,230、代理出口 3,897、今日签到 0 / 2.8 万）与请求吞吐趋势折线（成功率 100% 失败率 0% 峰值 3（16:36）、P95 桶 3、活跃均值 2/桶、活跃桶 4/30，共 8 次，图线在 16:32 后抬升并在峰值标注 3，最新点 16:37，成功率 100.0%、失败率 0%）正常；健康度与出口分布环形图（100% 成功率、通配兜底 已启用 / 代理作用域 国内 / 签到异常 无异常）；活跃代理地区 Top 5（GB 1,405 / US 483 / 未知 474 / ID 249 / NL 124）与底部站点分级、热门调度卡片顶部可见，无截断越界与回归；已 hidden to tray
+- 本版内容（§4.674.2）：A 图表：ovcharts.rs 360250 B 5174 行（46 -> 47 测试），新增 chart_w_cap / donut_inner_w；ovmods.rs 353861 B 4793 行（39 -> 41 测试），新增 detail_cell_budget / health_top_hit_hh。B 子页面：ui.rs 753665 B 12449 行（14 -> 15 测试），新增 v571_fail_row_name_max / v571_byp_name_bud；extra.rs 193026 B 2724 行（14 -> 15 测试），新增 v571_ffit_bud / v571_donut_bar_fill_w。C 后端：gw-api callhist.rs 86909 B 1972 行（23 -> 24 测试），新增 parse_callhist_config；gw-api wiring.rs 37774 B 877 行（8 -> 9 测试），新增 gemini_env_line_is_managed；gw-runtime proxy.rs 88874 B 2390 行（9 -> 10 测试），新增 normalize_import_scheme。测试计数：gw-desktop 111 -> 118（ovcharts 46 -> 47、ovmods 39 -> 41、ui.rs 14 -> 15、extra.rs 14 -> 15）；gw-api 306 -> 308（callhist 23 -> 24、wiring 8 -> 9，tokio 0）；gw-runtime 389 -> 390 普通 + 11 tokio（proxy 9 -> 10）；gw-core 34、gw-protocol 831 本轮无改动。
+- 安装后 exe：26032640 B 2026-12-28 16:29:00 sha256 CA7245AF24FCB57AE38ECCA9CD2FFEAD34DEFA85A2F76ADF247455B1F3EE3455。
