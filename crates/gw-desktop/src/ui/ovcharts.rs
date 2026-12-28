@@ -4661,10 +4661,11 @@ mod tests {
         // 极窄 rect（宽 < w + 4）：右夹点低于左界 → 回退左界 rect.min.x + 2。
         assert_eq!(tip_center_x(140.0, 120.0, 100.0, 160.0), 102.0);
         // 任一输入非有限：回落 rect_min_x + 2（旧式 NaN 经 clamp 透传 NaN）。
+        // rect_min_x 非有限时 lo = rect_min_x + 2 也非有限 → 回落 0，故 min_x 档单列为 0。
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(tip_center_x(v, 120.0, 100.0, 360.0), 102.0);
             assert_eq!(tip_center_x(230.0, v, 100.0, 360.0), 102.0);
-            assert_eq!(tip_center_x(230.0, 120.0, v, 360.0), 102.0);
+            assert_eq!(tip_center_x(230.0, 120.0, v, 360.0), 0.0);
             assert_eq!(tip_center_x(230.0, 120.0, 100.0, v), 102.0);
         }
         // rect.min.x 自身非有限（NaN）：lo 非有限回落 0（+Inf 时 lo = +Inf 也按非有限回落 0；−Inf 同样）。

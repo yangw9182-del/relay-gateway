@@ -12097,7 +12097,8 @@ mod tests {
         assert_eq!(v567_side_row_h(700.0, f32::NAN), 30.0);
         assert_eq!(v567_side_row_h(f32::INFINITY, 0.0), 30.0);
         assert_eq!(v567_side_row_h(700.0, f32::NEG_INFINITY), 30.0);
-        assert_eq!(v567_side_row_h(3.0e38, -3.0e38), 30.0);
+        // 差溢出为 +Inf（3e38 − (−3e38) = +Inf）：clamp(30, 36) 夹到上限 36（结果有限）。
+        assert_eq!(v567_side_row_h(3.0e38, -3.0e38), 36.0);
 
         // Toast 宽：文字宽 300 → 372；文字宽 0 → 72 夹到 280；文字宽 600 → 672 夹到 560。
         assert_eq!(v567_toast_w(300.0), 372.0);
