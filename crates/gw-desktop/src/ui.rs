@@ -39,6 +39,7 @@
 //! - v0.2.562：边界缺陷修补（4 处）—— ① 卡片受光渐变 `glass_sheen` 与底部受光线 `glass_bottom_lit` 共用退化守卫纯函数 `v562_glass_degen`：宽 / 高（或深度）/ 透明度任一非有限时返回 None（旧版 NaN 门槛比较为 false 会放行并产出 NaN 顶点网格），有限输入门槛逐项不变；`soft_bloom` 光环同补非有限守卫（NaN rx / ry / alpha 放行后每个扇面顶点都是 NaN），常规调用不变。② 分页条三键落位抽为纯函数 `v562_pager_chip_slot`：极窄条下页码胶囊左缘不再小于条左缘（旧版 chip_x 可被推到 rect.min.x − 8 之外，胶囊与「上一页」键同时越出底托左侧），常规宽度（≥ 232）偏移与原式逐像素一致；页码主数字预算下限 1（不再向 fit_text 传入 ≤ 0 的负预算）。③ 下拉按钮当前值文字预算抽为纯函数 `v562_dd_label_w`：按钮宽过窄 / 非有限时预算夹到 0（旧版经 ov::fit_text 传 ≤ 0 预算，返回「…」越出按钮右缘），常规宽度（≥ 32）预算与原 `width − 12 − 20` 一致。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.563：边界缺陷修补（2 处）—— ① 页头标题下沿强调线宽抽为纯函数 `v563_header_aw`：常规宽度沿用 `(标题宽 × 0.62).clamp(48, 180)` 逐像素不变，极窄页头夹到 `rect.width − 2`（下限 0，不再越出页头右缘），非有限输入归 0 并跳过绘制；② 下拉弹层选项行文字预算抽为纯函数 `v563_dd_opt_w`：常规行宽（≥ 34）仍为 `行宽 − 34` 逐像素不变，极窄 / 非有限行宽夹到 0 并跳过 `ov::fit_text`（旧版负预算返回「…」越出选项行右缘）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.564：边界缺陷修补（2 处）—— ① 下拉弹层顶部强调线宽抽为纯函数 `v564_dd_top_gw`：常规宽度（≥ 67.64）沿用 `((宽 − 24) × 0.55).max(24)` 逐像素不变；极窄弹层（36 < 宽 < 48）夹到 `宽 − 24`，不再以最小 24px 越出圆角右缘；宽 ≤ 36 或非有限输入归 0 并跳过绘制。② 分页条页码胶囊补退化守卫 `v564_pager_chip_ok`：`chip_w ≤ 0` 或坐标非有限（极窄条 v561_pager_keys 把胶囊宽夹到 0）时整枚让位，不再绘制零宽胶囊 / 伸出右缘的左侧刻度 / 越界页码文字，也不再构造零面积命中框，常规宽度口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.565：边界缺陷修补（1 处）—— 生态页「按来源统计」行迷你占比条宽抽为纯函数 `v565_byp_bar_w`：常规宽度（轨宽 ≥ 4、最大请求数 > 0）沿用 `(轨宽 × (请求数 / 最大请求数).clamp(0, 1)).max(4)` 逐像素不变（`w > 8` 光点门槛仍由调用处判定）；轨宽 / 请求数 / 最大请求数任一非有限或轨宽 ≤ 0 时归 0（旧版 NaN 经 `.max(4.0)` 仍为 NaN，会绕过 `w > 8` 门槛并把 NaN 宽 / 坐标传入纹理条与光点）；最大请求数 ≤ 0 时占比按 0 计（旧版 0/0 得 NaN 同路径）；极窄轨（轨宽 < 4）夹到轨宽，不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4923,6 +4924,18 @@ fn v564_dd_top_gw(pr_w: f32) -> f32 {
     ((pr_w - 24.0) * 0.55).max(24.0).min((pr_w - 24.0).max(0.0))
 }
 
+/// v0.2.565：「按来源统计」行迷你占比条宽 —— 轨宽 × (请求数 / 最大请求数).clamp(0, 1)，下限 4（调用处 `w > 8` 门槛不变）；
+/// 常规宽度（轨宽 ≥ 4、最大请求数 > 0）与旧式逐像素一致；极窄轨（轨宽 < 4）夹到轨宽，不再以最小 4px 越出轨道右缘；
+/// 任一输入非有限或轨宽 ≤ 0 时归 0（旧版 NaN 经 `.max(4.0)` 仍为 NaN，会绕过 `w > 8` 门槛并传入 NaN 矩形）；
+/// 最大请求数 ≤ 0 时占比按 0 计（旧版 0/0 得 NaN，同走 NaN 路径）。
+fn v565_byp_bar_w(track_w: f32, req: f32, max_req: f32) -> f32 {
+    if !track_w.is_finite() || !req.is_finite() || !max_req.is_finite() || track_w <= 0.0 {
+        return 0.0;
+    }
+    let frac = if max_req > 0.0 { (req / max_req).clamp(0.0, 1.0) } else { 0.0 };
+    (track_w * frac).max(4.0).min(track_w)
+}
+
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
     let dark = col.dark;
     let h = 30.0;
@@ -9160,7 +9173,7 @@ impl NativeApp {
                         let track = Rect::from_min_max(Pos2::new(rr.min.x + 1.0, rr.max.y - 7.0), Pos2::new(rr.max.x - 1.0, rr.max.y - 3.0));
                         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.06 }));
                         p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, 0.42)), StrokeKind::Inside);
-                        let w = ((track.width()) * (rq as f32 / max_req).clamp(0.0, 1.0)).max(4.0);
+                        let w = v565_byp_bar_w(track.width(), rq as f32, max_req);
                         let bar = Rect::from_min_size(track.min, Vec2::new(w, 4.0));
                         pt::paint_tex_cr(&p, &self.grads.region, bar, CornerRadius::same(3), Stroke::NONE);
                         if w > 8.0 {
@@ -11899,5 +11912,48 @@ mod tests {
         assert!(!v564_pager_chip_ok(f32::NEG_INFINITY, 72.0));
         assert!(!v564_pager_chip_ok(100.0, f32::INFINITY));
         assert!(!v564_pager_chip_ok(100.0, f32::NEG_INFINITY));
+    }
+
+    #[test]
+    fn v565_byp_bar_w_branches() {
+        // 常规：轨宽 200、请求 5 / 最大 10 → frac 0.5 → 100；请求 10 / 10 → 200（整轨）。
+        assert_eq!(v565_byp_bar_w(200.0, 5.0, 10.0), 100.0);
+        assert_eq!(v565_byp_bar_w(200.0, 10.0, 10.0), 200.0);
+        // 请求超过最大：占比夹到 1 → 轨宽 200。
+        assert_eq!(v565_byp_bar_w(200.0, 30.0, 10.0), 200.0);
+        // 极低占比仍托到最小 4：轨宽 200、请求 1 / 最大 1000 → 0.2 → max(4) = 4；请求 0 → 0 → 4。
+        assert_eq!(v565_byp_bar_w(200.0, 1.0, 1000.0), 4.0);
+        assert_eq!(v565_byp_bar_w(200.0, 0.0, 10.0), 4.0);
+        // 负请求：占比夹到 0 → 最小 4。
+        assert_eq!(v565_byp_bar_w(200.0, -5.0, 10.0), 4.0);
+        // 光点门槛临界 8：轨宽 200、请求 0.4 / 最大 10 → frac 0.04 → 8（调用处 `w > 8` 不绘光点）；
+        // 轨宽 160、请求 0.5 / 最大 10 → 8；轨宽 160、请求 0.51 / 最大 10 → 8.16（绘光点）。
+        assert!((v565_byp_bar_w(200.0, 0.4, 10.0) - 8.0).abs() < 1e-4);
+        assert!((v565_byp_bar_w(160.0, 0.5, 10.0) - 8.0).abs() < 1e-4);
+        assert!((v565_byp_bar_w(160.0, 0.51, 10.0) - 8.16).abs() < 1e-4);
+        // 极窄轨：轨宽 12、请求 5 / 最大 10 → 6；轨宽 3、请求 10 / 10 → 3（夹到轨宽，不再以最小 4 越出轨道）；
+        // 轨宽 2、请求 0 → 2；轨宽 4 临界 → 4。
+        assert_eq!(v565_byp_bar_w(12.0, 5.0, 10.0), 6.0);
+        assert_eq!(v565_byp_bar_w(3.0, 10.0, 10.0), 3.0);
+        assert_eq!(v565_byp_bar_w(2.0, 0.0, 10.0), 2.0);
+        assert_eq!(v565_byp_bar_w(4.0, 0.0, 10.0), 4.0);
+        // 零 / 负轨宽 → 0。
+        assert_eq!(v565_byp_bar_w(0.0, 5.0, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(-20.0, 5.0, 10.0), 0.0);
+        // 最大请求数 ≤ 0：占比按 0 计 → 常规轨 200 托到最小 4（旧版 0/0 得 NaN 绕过门槛）；极窄轨 3 → 3。
+        assert_eq!(v565_byp_bar_w(200.0, 5.0, 0.0), 4.0);
+        assert_eq!(v565_byp_bar_w(200.0, 0.0, 0.0), 4.0);
+        assert_eq!(v565_byp_bar_w(200.0, 5.0, -1.0), 4.0);
+        assert_eq!(v565_byp_bar_w(3.0, 5.0, 0.0), 3.0);
+        // 非有限输入一律归 0（旧版 NaN 经 max 仍为 NaN，会绕过 w > 8 门槛）。
+        assert_eq!(v565_byp_bar_w(f32::NAN, 5.0, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(200.0, f32::NAN, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(200.0, 5.0, f32::NAN), 0.0);
+        assert_eq!(v565_byp_bar_w(f32::INFINITY, 5.0, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(200.0, f32::INFINITY, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(200.0, 5.0, f32::INFINITY), 0.0);
+        assert_eq!(v565_byp_bar_w(f32::NEG_INFINITY, 5.0, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(200.0, f32::NEG_INFINITY, 10.0), 0.0);
+        assert_eq!(v565_byp_bar_w(200.0, 5.0, f32::NEG_INFINITY), 0.0);
     }
 }

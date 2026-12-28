@@ -6,6 +6,13 @@
 //! - 双折线悬停浮层高度抽成纯函数 line2_tip_h（full_h 与 max(min(rect_h − 2, rect_h), 10) 取小；rect_h 或 full_h 非有限 / 非正时回落 10px，
 //!   旧式 NaN 高会直接带进浮层矩形），line_chart2_impl 改走该函数，常规有限输入逐位不变；
 //! - 新增纯逻辑单测 1 项 v564_stat_strip_spacing_and_line2_tip_h_bounds 覆盖两函数常规 / 紧排 / 退化边界，不引入 egui 运行期依赖。
+//! v0.2.565：图表第六十九轮低风险打磨（复核 v0.2.564 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.564 未回退：stat_strip_tight / stat_strip_spacing（约 L898-916）、line2_tip_h（约 L2943）均在原位、行为不变；
+//! - 折线悬停浮层横向定位 tip_place_x 补非有限守卫：hx / tip_w 或 rect / plot 左右界任一非有限时回落 rlo（rect.min.x + 2，非有限则 0），
+//!   旧式 NaN hx 经 clamp 直接透传 NaN 浮层左缘、+Inf 被夹到最右；常规有限输入逐位不变；
+//! - 条形图列布局 hbar_cols 补非有限宽守卫：w 为 NaN / ±Inf 时按 hbar 入口最小可绘制宽 80px 兜底（轨道 x0 44 / x1 56、读数右缘 78），
+//!   旧式 NaN 宽会经 clamp / min / max 把 NaN 坐标带进轨道与读数列；常规有限宽逐位不变；
+//! - 新增纯逻辑单测 2 项 v565_tip_place_x_nonfinite_guard / v565_hbar_cols_nonfinite_width_fallback，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1059,6 +1066,8 @@ fn hbar_tip_base(is_pct_like: bool, shown: &str, share: Option<f64>, pct: f64) -
 }
 
 fn hbar_cols(w: f32, tw_lab: f32, tw_val: f32, tw_share: f32, has_share: bool) -> HbarCols {
+    // v0.2.565：宽非有限（NaN / ±Inf）时按 hbar 入口最小可绘制宽 80px 兜底，不再把 NaN 坐标带进轨道 / 读数列；常规有限宽逐位不变。
+    let w = if w.is_finite() { w } else { 80.0 };
     let compact = w < 200.0;
     let lw = tw_lab.clamp(30.0, (w * if compact { 0.30 } else { 0.36 }).max(30.0));
     let vw = {
@@ -2855,8 +2864,13 @@ fn p95_tag_geom(plot: Rect, py: f32, text_w: f32) -> Option<(f32, f32, f32)> {
 /// v0.2.556：悬停浮层横向定位（纯逻辑，便于极窄绘图区回归）—— 浮层尽量以锚点 hx 居中，先夹在 rect 内（左右各 2px 气口）；
 /// 仅当 plot 容得下完整浮层（plot.width ≥ tip_w）时才改按 plot 收拢（不压进 Y 轴刻度槽），否则仍按 rect 夹紧。
 /// 与 line_chart_impl / line_chart2_impl 旧内联两行完全等价（含退化宽度 rlo 回退）。
+/// v0.2.565：hx / tip_w 或 rect / plot 左右界任一非有限时回落 rlo（rect.min.x + 2，非有限则 0）；旧式 NaN hx 经 clamp 透传 NaN。
+/// 常规有限输入逐位不变。
 fn tip_place_x(rect: Rect, plot: Rect, hx: f32, tip_w: f32) -> f32 {
     let rlo = rect.min.x + 2.0;
+    if !hx.is_finite() || !tip_w.is_finite() || !rect.min.x.is_finite() || !rect.max.x.is_finite() || !plot.min.x.is_finite() || !plot.max.x.is_finite() {
+        return if rlo.is_finite() { rlo } else { 0.0 };
+    }
     if plot.width() >= tip_w {
         (hx - tip_w * 0.5).clamp(plot.min.x.max(rlo), (plot.max.x - tip_w).max(plot.min.x.max(rlo)))
     } else {
@@ -4412,5 +4426,94 @@ mod tests {
         assert_eq!(line2_tip_h(f32::INFINITY, 52.0), 10.0);
         assert_eq!(line2_tip_h(f32::NEG_INFINITY, 52.0), 10.0);
         assert_eq!(line2_tip_h(f32::INFINITY, f32::NEG_INFINITY), 10.0);
+    }
+
+    #[test]
+    fn v565_tip_place_x_nonfinite_guard() {
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(300.0, 100.0));
+        let plot = Rect::from_min_max(Pos2::new(34.0, 14.0), Pos2::new(300.0, 84.0));
+        // 常规有限输入逐位不变：plot 宽 266 ≥ 浮层 60 → 左夹 34 / 右夹 240 / 居中 120；plot 容不下 280 → 退回 rect 夹紧 2 / 18。
+        assert_eq!(tip_place_x(rect, plot, 40.0, 60.0), 34.0);
+        assert_eq!(tip_place_x(rect, plot, 290.0, 60.0), 240.0);
+        assert_eq!(tip_place_x(rect, plot, 150.0, 60.0), 120.0);
+        assert_eq!(tip_place_x(rect, plot, 40.0, 280.0), 2.0);
+        assert_eq!(tip_place_x(rect, plot, 290.0, 280.0), 18.0);
+        // 锚点 hx 非有限：回落 rlo = rect.min.x + 2 = 2（旧式 NaN 经 clamp 透传 NaN，±Inf 被夹到最左 / 最右）。
+        assert_eq!(tip_place_x(rect, plot, f32::NAN, 60.0), 2.0);
+        assert_eq!(tip_place_x(rect, plot, f32::INFINITY, 60.0), 2.0);
+        assert_eq!(tip_place_x(rect, plot, f32::NEG_INFINITY, 60.0), 2.0);
+        assert_eq!(tip_place_x(rect, plot, f32::NAN, 280.0), 2.0);
+        // 浮层宽 tip_w 非有限：回落 rlo = 2（旧式 +Inf 会被夹到 plot.max.x = 300）。
+        assert_eq!(tip_place_x(rect, plot, 150.0, f32::NAN), 2.0);
+        assert_eq!(tip_place_x(rect, plot, 150.0, f32::INFINITY), 2.0);
+        assert_eq!(tip_place_x(rect, plot, 150.0, f32::NEG_INFINITY), 2.0);
+        // rect 左右界非有限：回落 rlo（min.x 有限 → min.x + 2；min.x 非有限 → 0）。
+        let r_nan_max = Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(f32::NAN, 100.0));
+        assert_eq!(tip_place_x(r_nan_max, plot, 100.0, 60.0), 12.0);
+        let r_inf_max = Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(f32::INFINITY, 100.0));
+        assert_eq!(tip_place_x(r_inf_max, plot, 100.0, 60.0), 12.0);
+        let r_nan_min = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(300.0, 100.0));
+        assert_eq!(tip_place_x(r_nan_min, plot, 100.0, 60.0), 0.0);
+        let r_inf_min = Rect::from_min_max(Pos2::new(f32::INFINITY, 0.0), Pos2::new(300.0, 100.0));
+        assert_eq!(tip_place_x(r_inf_min, plot, 100.0, 60.0), 0.0);
+        // plot 左右界非有限：同样回落 rlo = 2。
+        let p_nan_max = Rect::from_min_max(Pos2::new(34.0, 14.0), Pos2::new(f32::NAN, 84.0));
+        assert_eq!(tip_place_x(rect, p_nan_max, 100.0, 60.0), 2.0);
+        let p_inf_min = Rect::from_min_max(Pos2::new(f32::INFINITY, 14.0), Pos2::new(300.0, 84.0));
+        assert_eq!(tip_place_x(rect, p_inf_min, 100.0, 60.0), 2.0);
+        // 纵向坐标（min.y / max.y）非有限不影响横向定位。
+        let p_nan_y = Rect::from_min_max(Pos2::new(34.0, f32::NAN), Pos2::new(300.0, 84.0));
+        assert_eq!(tip_place_x(rect, p_nan_y, 150.0, 60.0), 120.0);
+    }
+
+    #[test]
+    fn v565_hbar_cols_nonfinite_width_fallback() {
+        // 常规宽 360：compact = false；lw = 40.clamp(30, 129.6) = 40；vw = (50 + 6 = 56).clamp(34, 129.6) = 56 → max(72.min(86.4) = 72) = 72 → min(144) = 72；
+        // gof = 22.min(360 × 0.06 = 21.6) = 21.6；x0 = 40 + 10 + 21.6 = 71.6；base_x1 = (360 − 72 − 8 = 280).max(83.6) = 280；
+        // want = (30 + 6 = 36).clamp(36, 54) = 36；base_x1 − want − 12 − x0 = 280 − 36 − 12 − 71.6 = 160.4 ≥ 68 → sw = 36；
+        // val_right = 360 − 2 − 42 = 316；track_x1 = (316 − 72 − 6 = 238).max(83.6) = 238；share_right = 358。
+        let c = hbar_cols(360.0, 40.0, 50.0, 30.0, true);
+        assert!((c.track_x0 - 71.6).abs() < 1e-4);
+        assert_eq!(c.sw, 36.0);
+        assert_eq!(c.track_x1, 238.0);
+        assert_eq!(c.val_right, 316.0);
+        assert_eq!(c.share_right, 358.0);
+        // 宽 < 300 不展开占比列：w 260 → compact = false；lw = 40；vw = max(56, 72.min(62.4)) = 62.4（min(104) 不变）；gof = 22.min(15.6) = 15.6；x0 = 65.6；
+        // base_x1 = (260 - 62.4 - 8 = 189.6).max(77.6) = 189.6；has_share 但 w < 300 → sw 0；val_right = 258；track_x1 = 189.6；share_right = 258。
+        let c260 = hbar_cols(260.0, 40.0, 50.0, 30.0, true);
+        assert!((c260.track_x0 - 65.6).abs() < 1e-4);
+        assert_eq!(c260.sw, 0.0);
+        assert_eq!(c260.track_x1, 189.6);
+        assert_eq!(c260.val_right, 258.0);
+        assert_eq!(c260.share_right, 258.0);
+        // 窄 120（< 200 走紧凑档）：lw = clamp(40, 30, max(36, 30) = 36) = 36；vw = clamp(56, 34, max(43.2, 34) = 43.2) = 43.2 → max(72.min(28.8) = 28.8) = 43.2 → min(48) = 43.2；
+        // gof = 4；x0 = 36 + 10 + 4 = 50；base_x1 = (120 − 43.2 − 8 = 68.8).max(62) = 68.8；sw 0；val_right = 118；track_x1 = 68.8。
+        let c120 = hbar_cols(120.0, 40.0, 50.0, 30.0, false);
+        assert_eq!(c120.track_x0, 50.0);
+        assert_eq!(c120.sw, 0.0);
+        assert_eq!(c120.track_x1, 68.8);
+        assert_eq!(c120.val_right, 118.0);
+        assert_eq!(c120.share_right, 118.0);
+        // 宽 300 恰达占比列门槛：lw = 40；vw = 72；gof = 18；x0 = 68；base_x1 = (300 − 80 = 220).max(80) = 220；want = 36；
+        // 220 − 36 − 12 − 68 = 104 ≥ 68 → sw = 36；val_right = 300 − 2 − 42 = 256；track_x1 = (256 − 78 = 178).max(80) = 178；share_right = 298。
+        let c300 = hbar_cols(300.0, 40.0, 50.0, 30.0, true);
+        assert_eq!(c300.track_x0, 68.0);
+        assert_eq!(c300.sw, 36.0);
+        assert_eq!(c300.track_x1, 178.0);
+        assert_eq!(c300.val_right, 256.0);
+        assert_eq!(c300.share_right, 298.0);
+        // 宽非有限（NaN / ±Inf）统一按 80px 兜底：compact = true；lw = clamp(40, 30, max(24, 30) = 30) = 30；vw = clamp(56, 34, max(28.8, 34) = 34) = 34 → max(72.min(19.2) = 19.2) = 34 → min(32) = 32；
+        // gof = 4；x0 = 30 + 10 + 4 = 44；base_x1 = (80 − 32 − 8 = 40).max(56) = 56；sw 0；val_right = 78；track_x1 = 56；share_right = 78。
+        for w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cf = hbar_cols(w, 40.0, 50.0, 30.0, true);
+            assert_eq!(cf.track_x0, 44.0);
+            assert_eq!(cf.sw, 0.0);
+            assert_eq!(cf.track_x1, 56.0);
+            assert_eq!(cf.val_right, 78.0);
+            assert_eq!(cf.share_right, 78.0);
+        }
+        // 兜底结果与显式传 80px 完全一致。
+        let c80 = hbar_cols(80.0, 40.0, 50.0, 30.0, true);
+        assert_eq!((c80.track_x0, c80.sw, c80.track_x1, c80.val_right, c80.share_right), (44.0, 0.0, 56.0, 78.0, 78.0));
     }
 }

@@ -113,8 +113,11 @@ pub fn import_encrypted_bundle(
         return Err("备份口令长度至少 4 个字符".into());
     }
     let passphrase = passphrase.trim();
+    // v0.2.565：云端/Gist 转发的备份 JSON 可能带 UTF-8 BOM（U+FEFF），只剥一层再解析；
+    // 无 BOM 的常规 bundle 逐字节不变。
+    let bundle_src = bundle_json.strip_prefix('\u{feff}').unwrap_or(bundle_json);
     let env: EncryptedEnvelope =
-        serde_json::from_str(bundle_json).map_err(|e| format!("备份格式解析失败: {e}"))?;
+        serde_json::from_str(bundle_src).map_err(|e| format!("备份格式解析失败: {e}"))?;
     if env.magic != BACKUP_MAGIC {
         return Err("无效的 RelayGateway 加密备份头".into());
     }
@@ -411,5 +414,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&out_dir);
         let _ = std::fs::remove_dir_all(&out2);
+    }
+
+    /// v0.2.565：备份 JSON 信封带 UTF-8 BOM 时导入仍可解析；无 BOM 往返与口令校验口径不变。
+    #[test]
+    fn v565_import_encrypted_bundle_strips_utf8_bom_and_keeps_plain_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("gw_bak_v565_in_{}", std::process::id()));
+        let out_plain =
+            std::env::temp_dir().join(format!("gw_bak_v565_plain_{}", std::process::id()));
+        let out_bom = std::env::temp_dir().join(format!("gw_bak_v565_bom_{}", std::process::id()));
+        for d in [&dir, &out_plain, &out_bom] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "{\"strategy\":\"order\"}";
+        std::fs::write(dir.join("routing_policy.json"), body).unwrap();
+
+        let bundle = export_encrypted_bundle(&dir, "secret-1234").unwrap();
+        // 常规无 BOM 的 bundle 仍可导入，落盘内容逐字节一致。
+        let restored = import_encrypted_bundle(&out_plain, &bundle, "secret-1234").unwrap();
+        assert_eq!(restored, vec!["routing_policy.json".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(out_plain.join("routing_policy.json")).unwrap(),
+            body
+        );
+
+        // 前导 U+FEFF：旧实现 serde_json 直接报「备份格式解析失败」；现在正常解开并落盘。
+        let with_bom = format!("\u{feff}{bundle}");
+        let restored_bom = import_encrypted_bundle(&out_bom, &with_bom, "secret-1234").unwrap();
+        assert_eq!(restored_bom, vec!["routing_policy.json".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(out_bom.join("routing_policy.json")).unwrap(),
+            body
+        );
+
+        // 口令错误仍按原错误文案拒绝；只剥一层 BOM，两层仍按格式错误拒绝。
+        assert_eq!(
+            import_encrypted_bundle(&out_bom, &with_bom, "wrong-pass").unwrap_err(),
+            "备份口令错误或数据已损坏"
+        );
+        let double_bom = format!("\u{feff}\u{feff}{bundle}");
+        let err = import_encrypted_bundle(&out_bom, &double_bom, "secret-1234").unwrap_err();
+        assert!(err.starts_with("备份格式解析失败:"), "err={err}");
+
+        for d in [&dir, &out_plain, &out_bom] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

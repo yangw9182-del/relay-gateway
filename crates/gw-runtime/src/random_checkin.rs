@@ -222,7 +222,10 @@ impl RandomCheckinStore {
         if path.is_file() {
             match std::fs::read_to_string(&path) {
                 Ok(raw) if raw.trim().is_empty() => {}
-                Ok(raw) => match serde_json::from_str::<RandomCheckinConfig>(&raw) {
+                // v0.2.565：容忍 UTF-8 BOM（U+FEFF），只剥一层；无 BOM 的常规文件逐字节不变。
+                Ok(raw) => match serde_json::from_str::<RandomCheckinConfig>(
+                    raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str()),
+                ) {
                     Ok(cfg) => {
                         if cfg.enabled {
                             enabled = true;
@@ -274,7 +277,10 @@ impl RandomCheckinStore {
         }
         std::fs::read_to_string(&self.path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            // v0.2.565：与 `open_lazy` 同口径剥一层 UTF-8 BOM。
+            .and_then(|raw| {
+                serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str())).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -1048,6 +1054,68 @@ mod tests {
         for d in 4..=10 {
             assert!(kept.records.contains_key(&format!("2026-12-{d:02}")), "最新的日期必须保留: {d}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v565_random_checkin_store_strips_utf8_bom_for_open_lazy_and_get() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_rc_v565_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("random_checkin.json");
+
+        // 1) open_lazy：带 UTF-8 BOM 的启用配置不再被当成损坏文件，字段与记录完整。
+        let on_body = r#"{"enabled":true,"skip_on_risk_control":true,"wb_travel":false,"records":{"2026-12-28":{"qoder:u1":{"status":"ok","message":"done","hhmm":"08:30"}}}}"#;
+        std::fs::write(&p, format!("\u{feff}{on_body}")).unwrap();
+        let store = RandomCheckinStore::open_lazy(&dir);
+        assert!(store.is_enabled());
+        let g = store.get();
+        assert!(g.enabled && g.skip_on_risk_control && !g.wb_travel);
+        assert!(g.wb_lottery && g.wb_tasks && g.include_activities && !g.apply_to_relay_sites);
+        let rec = g
+            .records
+            .get("2026-12-28")
+            .and_then(|m| m.get("qoder:u1"))
+            .expect("record");
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.message, "done");
+        assert_eq!(rec.hhmm, "08:30");
+        assert!(rec.at.is_empty() && rec.fail_kind.is_empty());
+        let corrupt = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(corrupt, 0, "BOM 文件不应被当作损坏配置另存");
+
+        // 2) 无 BOM 的常规启用配置与改动前逐字节一致。
+        std::fs::write(&p, on_body).unwrap();
+        let plain = RandomCheckinStore::open_lazy(&dir);
+        assert!(plain.is_enabled());
+        assert_eq!(plain.get().records.get("2026-12-28").unwrap().len(), 1);
+
+        // 3) get 读路径（open_lazy 因 enabled=false 不缓存，直接回读文件）同样剥一层 BOM。
+        let off_body = r#"{"enabled":false,"records":{"2026-12-28":{"relay:s1":{"status":"ok","message":"","hhmm":"09:00"}}}}"#;
+        std::fs::write(&p, format!("\u{feff}{off_body}")).unwrap();
+        let off = RandomCheckinStore::open_lazy(&dir);
+        assert!(!off.is_enabled());
+        let got = off.get();
+        assert!(!got.enabled);
+        assert_eq!(
+            got.records
+                .get("2026-12-28")
+                .and_then(|m| m.get("relay:s1"))
+                .map(|r| r.status.as_str()),
+            Some("ok")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,6 +9,13 @@
 //! - traffic 明细表头列名预算抽成纯函数 detail_hdr_budget（(右锚点 − 裁剪左界 − 2px 右留) 下限 8px；任一输入非有限回落 8px），
 //!   明细表头 成功率 / 成功 / 失败 三处改走该函数，常规逐位不变；
 //! - 新增纯逻辑单测 2 项 v564_kpi_grid_geom_bounds / v564_detail_hdr_budget_bounds，不引入 egui 运行期依赖。
+//! v0.2.565：图表第六十九轮低风险打磨（复核 v0.2.564 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.564 未回退：kpi_grid_cols / kpi_tile_w / kpi_tile_h（约 L1445-1476）、detail_hdr_budget（约 L1480）均在原位、行为不变；
+//! - traffic 明细悬停浮层宽 / 高 traffic_tip_w / traffic_tip_h 补非有限守卫：body_w 非有限回落最小宽 20px、body_h 非有限回落最小高 28px，
+//!   旧式 +Inf 宽会得 208px、+Inf 高会得 56px（−Inf 经 max 下限分别为 20 / 28）；常规有限输入逐位不变；
+//! - traffic 脚注「成功读数」预算 traffic_foot_ok_budget 与「最新点」让位 traffic_foot_show_last 补非有限守卫：任一输入非有限时分别回落 8px / false，
+//!   旧式 +Inf 预算会得 +Inf 带进 fit_text、body_w −Inf 或 rw −Inf 会让最新点误占位；常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v565_traffic_tip_wh_nonfinite_guards / v565_traffic_foot_budgets_nonfinite_guards，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -1272,13 +1279,21 @@ fn req_total_or_sum(total: f64, ok: f64, fail: f64) -> f64 {
 
 /// v0.2.557：traffic 明细悬停浮层宽度（纯逻辑，便于窄宽回归）—— min(208, max(body_w − 4, 24))。
 /// body 宽 24–51px 时下限 24 会越出内容区右缘最多 4px，故下限收到 20；常规宽度（body_w ≥ 52px，含全部 260–420px 卡片）逐像素不变。
+/// v0.2.565：body_w 非有限（NaN / ±Inf）时回落最小宽 20px（旧式 +Inf 宽经 f32::min 得 208px）；常规有限输入逐位不变。
 fn traffic_tip_w(body_w: f32) -> f32 {
+    if !body_w.is_finite() {
+        return 20.0;
+    }
     208.0f32.min((body_w - 4.0).max(20.0))
 }
 
 /// v0.2.557：traffic 明细悬停浮层高度（纯逻辑，便于极矮内容区回归）—— 完整 56（44 主区 + 12 补充行）夹在 max(body_h − 2, 28) 内；
 /// 常规内容区（高 ≥ 58px）恒为 56，逐像素不变。
+/// v0.2.565：body_h 非有限（NaN / ±Inf）时回落最小高 28px（旧式 +Inf 高经 f32::min 得 56px）；常规有限输入逐位不变。
 fn traffic_tip_h(body_h: f32) -> f32 {
+    if !body_h.is_finite() {
+        return 28.0;
+    }
     56.0f32.min((body_h - 2.0).max(28.0))
 }
 
@@ -1360,13 +1375,21 @@ fn legend_key_budget(legend_budget: f32, vwid: f32) -> f32 {
 
 /// v0.2.561：traffic 环形脚注「成功读数」预算（纯逻辑，便于单测）—— body_max_x − 4 − x 下限 8px；
 /// 常规有限输入与旧内联 `(body.max.x - 4.0 - x).max(8.0)` 逐位一致（x 为信标推进后的起始 x）。
+/// v0.2.565：body_max_x 或 x 非有限时回落下限 8px（旧式 +Inf 预算会带进 fit_text）；常规有限输入逐位不变。
 fn traffic_foot_ok_budget(body_max_x: f32, x: f32) -> f32 {
+    if !body_max_x.is_finite() || !x.is_finite() {
+        return 8.0;
+    }
     (body_max_x - 4.0 - x).max(8.0)
 }
 
 /// v0.2.561：traffic 折线脚注「最新点」让位判定（纯逻辑，便于单测）—— last_txt 非空且 body_w − rw − 50 ≥ 0 才在右侧显示；
 /// 常规有限输入与旧内联 `!last_txt.is_empty() && body.width() - rw - 50.0 >= 0.0` 逐位一致。
+/// v0.2.565：body_w 或 rw 非有限时判定为 false（旧式 body_w +Inf 得 true、rw −Inf 得 true）；常规有限输入逐位不变。
 fn traffic_foot_show_last(body_w: f32, rw: f32, last_empty: bool) -> bool {
+    if !body_w.is_finite() || !rw.is_finite() {
+        return false;
+    }
     !last_empty && body_w - rw - 50.0 >= 0.0
 }
 
@@ -3992,5 +4015,60 @@ mod tests {
         assert_eq!(detail_hdr_budget(300.0, 240.0, f32::NAN), 8.0);
         assert_eq!(detail_hdr_budget(300.0, 240.0, f32::INFINITY), 8.0);
         assert_eq!(detail_hdr_budget(300.0, 240.0, f32::NEG_INFINITY), 8.0);
+    }
+
+    #[test]
+    fn v565_traffic_tip_wh_nonfinite_guards() {
+        // 常规有限输入逐位不变：宽 420 / 212 → 208；209 → 205；40 → 36；24 → 20；0 / −10 → 20。
+        assert_eq!(traffic_tip_w(420.0), 208.0);
+        assert_eq!(traffic_tip_w(212.0), 208.0);
+        assert_eq!(traffic_tip_w(209.0), 205.0);
+        assert_eq!(traffic_tip_w(40.0), 36.0);
+        assert_eq!(traffic_tip_w(24.0), 20.0);
+        assert_eq!(traffic_tip_w(0.0), 20.0);
+        assert_eq!(traffic_tip_w(-10.0), 20.0);
+        // body_w 非有限：回落最小宽 20px（旧式 (NaN − 4).max(20) = 20 → min 得 20；+Inf 得 208；−Inf 得 20）。
+        assert_eq!(traffic_tip_w(f32::NAN), 20.0);
+        assert_eq!(traffic_tip_w(f32::INFINITY), 20.0);
+        assert_eq!(traffic_tip_w(f32::NEG_INFINITY), 20.0);
+        // 常规有限输入逐位不变：高 140 / 58 → 56；57 → 55；40 → 38；30 / 20 → 28。
+        assert_eq!(traffic_tip_h(140.0), 56.0);
+        assert_eq!(traffic_tip_h(58.0), 56.0);
+        assert_eq!(traffic_tip_h(57.0), 55.0);
+        assert_eq!(traffic_tip_h(40.0), 38.0);
+        assert_eq!(traffic_tip_h(30.0), 28.0);
+        assert_eq!(traffic_tip_h(20.0), 28.0);
+        // body_h 非有限：回落最小高 28px（旧式 +Inf 高得 56px）。
+        assert_eq!(traffic_tip_h(f32::NAN), 28.0);
+        assert_eq!(traffic_tip_h(f32::INFINITY), 28.0);
+        assert_eq!(traffic_tip_h(f32::NEG_INFINITY), 28.0);
+    }
+
+    #[test]
+    fn v565_traffic_foot_budgets_nonfinite_guards() {
+        // traffic_foot_ok_budget：常规有限输入逐位不变 —— 200 − 4 − 20 = 176；200 − 4 − 190 = 6 → 8；200 − 4 − 300 = −104 → 8。
+        assert_eq!(traffic_foot_ok_budget(200.0, 20.0), 176.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, 190.0), 8.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, 300.0), 8.0);
+        // body_max_x 或 x 非有限：回落 8px（旧式 (Inf − 4 − 20).max(8) 得 +Inf 预算）。
+        assert_eq!(traffic_foot_ok_budget(f32::INFINITY, 20.0), 8.0);
+        assert_eq!(traffic_foot_ok_budget(f32::NAN, 20.0), 8.0);
+        assert_eq!(traffic_foot_ok_budget(f32::NEG_INFINITY, 20.0), 8.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, f32::INFINITY), 8.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, f32::NAN), 8.0);
+        assert_eq!(traffic_foot_ok_budget(200.0, f32::NEG_INFINITY), 8.0);
+        // 常规有限输入逐位不变：200 − 60 − 50 = 90 ≥ 0 显示；110 − 60 − 50 = 0 恰在门槛显示；109 → −1 不显示；last_empty 不显示。
+        assert!(traffic_foot_show_last(200.0, 60.0, false));
+        assert!(traffic_foot_show_last(110.0, 60.0, false));
+        assert!(!traffic_foot_show_last(109.0, 60.0, false));
+        assert!(!traffic_foot_show_last(200.0, 60.0, true));
+        // body_w 或 rw 非有限：一律 false（旧式 body_w +Inf 得 true、rw −Inf 得 true）。
+        assert!(!traffic_foot_show_last(f32::INFINITY, 60.0, false));
+        assert!(!traffic_foot_show_last(f32::NEG_INFINITY, 60.0, false));
+        assert!(!traffic_foot_show_last(f32::NAN, 60.0, false));
+        assert!(!traffic_foot_show_last(200.0, f32::NEG_INFINITY, false));
+        assert!(!traffic_foot_show_last(200.0, f32::INFINITY, false));
+        assert!(!traffic_foot_show_last(200.0, f32::NAN, false));
+        assert!(!traffic_foot_show_last(f32::INFINITY, f32::INFINITY, false));
     }
 }

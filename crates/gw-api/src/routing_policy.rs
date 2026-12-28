@@ -478,7 +478,11 @@ impl RoutingPolicyStore {
         if path.is_file() {
             match std::fs::read_to_string(&path) {
                 Ok(raw) if raw.trim().is_empty() => {}
-                Ok(raw) => match serde_json::from_str::<RoutingPolicyConfig>(&raw) {
+                // v0.2.565：容忍 Windows 记事本写入的 UTF-8 BOM（U+FEFF），只剥一层；
+                // 无 BOM 的常规文件逐字节不变。
+                Ok(raw) => match serde_json::from_str::<RoutingPolicyConfig>(
+                    raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str()),
+                ) {
                     Ok(cfg) => {
                         if cfg.is_non_default() {
                             custom = true;
@@ -513,7 +517,9 @@ impl RoutingPolicyStore {
         }
         if self.path.is_file() {
             if let Ok(raw) = std::fs::read_to_string(&self.path) {
-                if let Ok(cfg) = serde_json::from_str::<RoutingPolicyConfig>(&raw) {
+                // v0.2.565：与 `open_lazy` 同口径剥一层 UTF-8 BOM。
+                let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw.as_str());
+                if let Ok(cfg) = serde_json::from_str::<RoutingPolicyConfig>(raw) {
                     return cfg;
                 }
             }
@@ -1015,5 +1021,63 @@ mod tests {
         let eff3 = cfg.effective_schedule("gpt-5");
         assert_eq!(eff3.nodes, vec!["from-mixed".to_string()]);
         assert_eq!(eff3.pin_group.as_deref(), Some("G-Mixed"));
+    }
+
+    // ---------- v0.2.565：routing_policy.json 读取容忍 UTF-8 BOM（open_lazy / get） ----------
+
+    #[test]
+    fn v565_routing_policy_store_strips_utf8_bom_for_open_lazy_and_get() {
+        let dir = std::env::temp_dir().join(format!("gw_rp_v565_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing_policy.json");
+        let body = r#"{"nodes":["trae","auto"]}"#;
+
+        // 带 U+FEFF 的合法 JSON：旧实现解析失败并落 corrupt 副本；现在识别为自定义配置。
+        std::fs::write(&path, format!("\u{feff}{body}")).unwrap();
+        let store = RoutingPolicyStore::open_lazy(&dir);
+        assert!(store.has_custom());
+        assert_eq!(
+            store.chain_for_model("m"),
+            vec!["trae".to_string(), "auto".to_string()]
+        );
+        let expanded = expand_node_order(
+            &store.chain_for_model("m"),
+            &["wb2".into(), "trae".into(), "workbuddy".into()],
+        );
+        assert_eq!(expanded, vec!["trae", "wb2", "workbuddy"]);
+        let corrupt = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .count();
+        assert_eq!(corrupt, 0, "BOM 文件不应再被当作损坏文件另存");
+
+        // 无 BOM 的常规文件与改动前逐字节一致。
+        std::fs::write(&path, body).unwrap();
+        let plain = RoutingPolicyStore::open_lazy(&dir);
+        assert!(plain.has_custom());
+        assert_eq!(
+            plain.chain_for_model("m"),
+            vec!["trae".to_string(), "auto".to_string()]
+        );
+
+        // `get` 读路径（无缓存）同样剥一层 BOM：无 BOM / 带 BOM 结果一致。
+        let core = RoutingPolicyStore {
+            path: path.clone(),
+            has_custom: AtomicBool::new(false),
+            inner: RwLock::new(None),
+        };
+        assert_eq!(
+            core.get().nodes,
+            vec!["trae".to_string(), "auto".to_string()]
+        );
+        std::fs::write(&path, format!("\u{feff}{body}")).unwrap();
+        assert_eq!(
+            core.get().nodes,
+            vec!["trae".to_string(), "auto".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

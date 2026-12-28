@@ -32,6 +32,7 @@
 //! v0.2.562：边界缺陷修补（3 处）—— ① 签到概览脚注「今日进度」迷你条宽度预算抽为纯函数 `v562_ck_progress_w`：极窄卡下旧版 `max(nx + 14, bar_x1 − 96)` 会被徽章横坐标 nx 顶穿右缘（轨道越出卡片右缘），现宽度夹到 `(bar_x1 − (nx + 14)).max(0)`，常规宽度（剩余 ≥ 96）仍为 96 / 端点位置逐像素不变，不足 28px 沿用原门槛整条让位；进度填充宽夹到 ≤ 轨道宽（不再出现 `(bw·frac).max(3)` 超出轨道右缘的越界填充）；② 最近调用（calls）行模型名预算抽为纯函数 `v562_calls_name_max`：行宽 / 保留宽非有限时归 0（旧版 NaN 会一路传入 fit_text 产出 NaN 文本布局），常规宽度（≥ 20）与原 `(body.width − 92 − 16 − reserve − 10).max(20)` 逐项一致；失败徽章 / 耗时芯片左缘亦夹到 body 左缘 + 2（极窄卡不再画到 body 左侧外）；③ 环形图例首行语义底纹宽夹到 ≥ 0（极窄体下 `lw − 8 − all_w` 可为负而坐标反转）。三处附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.563：边界缺陷修补（2 处）—— ① 环形图例（mode_chart donut）每行名称预算抽为纯函数 `v563_donut_lab_w`：常规宽度（预算 ≥ 10px）与原 `.max(10.0)` 逐像素一致，极窄图例卡（预算 0~10px）改为按真实预算 fit_text 并实测宽复检、放不下省略名称（预算 ≤ 0 直接省略），不再硬撑 10px 压到右侧占比读数上；② 明细视图（mode_chart detail）行名称预算抽为纯函数 `v563_detail_name_max`（行宽 − 46 − 数值宽 − 22，非有限输入归 0）：常规宽度（预算 ≥ 20px）与原 `.max(20.0)` 逐像素一致，极窄明细卡（预算 0~20px）同样实测复检 / 省略，不再硬撑 20px 压到右侧数值列上。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.564：边界缺陷修补（2 处）—— ① 最近调用（calls）统计胶囊截断后的「+N」溢出胶囊几何抽为纯函数 `v564_ov_chip`（间隙 / 可用区 / 完整-紧凑-纯文字三档与旧内联式逐项一致；bx / 卡片坐标 / 文字宽非有限时归为不可绘制，不再产出 NaN 胶囊矩形）。② 签到概览脚注普通 Token 徽章容纳判据抽为纯函数 `v564_ck_tok_fits`，上方发丝分隔线预检与下方实际绘制共用同一判据（旧两式等价，防漂移；非有限输入视为放不下）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! v0.2.565：边界缺陷修补（1 处）—— 环形图例（mode_chart donut）每行底部迷你占比条宽抽为纯函数 `v565_donut_bar_w`：常规宽度沿用 `(图例卡右缘 − 8 − 「其余」列宽 all_w − 起笔 bx).max(0)` 逐像素不变（`bw > 14` 门槛仍由调用处判定）；任一输入非有限时归 0（旧版 NaN 会经 `.max(0)` 保留 NaN 并绕过门槛，把 NaN 宽 / 坐标传入轨道与渐变填充）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -392,7 +393,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         }
                         // 底部迷你占比条：底轨 + 语义渐变填充 + 端头光点。
                         let bx = lx + 27.0;
-                        let bw = (lr.max.x - 8.0 - all_w - bx).max(0.0);
+                        // v0.2.565：占比条宽走纯函数 v565_donut_bar_w（常规宽度逐像素不变，非有限输入归 0 不再传入 NaN 矩形）。
+                        let bw = v565_donut_bar_w(lr.max.x, all_w, bx);
                         let bar_y = y + row_h * 0.5 - 4.0;
                         if bw > 14.0 {
                             let track = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new(bw, 2.4));
@@ -2045,6 +2047,16 @@ fn v564_ck_tok_fits(nx: f32, r_max_x: f32, tw: f32) -> bool {
     nx.is_finite() && r_max_x.is_finite() && tw.is_finite() && nx + 120.0 < r_max_x && nx + tw + 20.0 <= r_max_x
 }
 
+/// v0.2.565：环形图例每行底部迷你占比条宽 —— 图例卡右缘 − 8（占比列内缩）− 「其余」列宽 all_w − 起笔 bx，
+/// 下限 0（旧式 `.max(0.0)` 逐像素一致；调用处 `bw > 14.0` 门槛不变）；任一输入非有限时归 0
+/// （旧版 NaN 经 `.max(0.0)` 仍为 NaN 并绕过 `> 14.0` 门槛，把 NaN 宽 / 坐标传入轨道与渐变填充）。
+fn v565_donut_bar_w(lr_right: f32, all_w: f32, bx: f32) -> f32 {
+    if !lr_right.is_finite() || !all_w.is_finite() || !bx.is_finite() {
+        return 0.0;
+    }
+    (lr_right - 8.0 - all_w - bx).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2301,5 +2313,32 @@ mod tests {
         assert!(!v564_ck_tok_fits(22.0, f32::INFINITY, 40.0));
         assert!(!v564_ck_tok_fits(22.0, 300.0, f32::INFINITY));
         assert!(!v564_ck_tok_fits(22.0, 300.0, f32::NEG_INFINITY));
+    }
+
+    #[test]
+    fn v565_donut_bar_w_branches() {
+        // 常规图例卡：右缘 500、无「其余」列（all_w 0）、起笔 bx 127 → 500 − 8 − 0 − 127 = 365。
+        assert_eq!(v565_donut_bar_w(500.0, 0.0, 127.0), 365.0);
+        // 有「其余」列：右缘 500、all_w 80、bx 127 → 500 − 8 − 80 − 127 = 285。
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, 127.0), 285.0);
+        // 临界下限：右缘 500、all_w 80、bx 412 → 0；bx 411 → 1。
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, 412.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, 411.0), 1.0);
+        // 门槛临界 14：bx 398 → 14（调用处 `bw > 14.0` 不绘制）；bx 397 → 15（绘制）。
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, 398.0), 14.0);
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, 397.0), 15.0);
+        // 极窄 / 反转：bx 超过可用右缘 → 负值夹到 0；负 all_w 时等价于放宽 8px。
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, 450.0), 0.0);
+        assert_eq!(v565_donut_bar_w(127.0, 0.0, 127.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, -8.0, 127.0), 373.0);
+        // 非有限输入一律归 0（NaN 旧版经 max 仍为 NaN，会绕过 bw > 14 门槛）。
+        assert_eq!(v565_donut_bar_w(f32::NAN, 80.0, 127.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, f32::NAN, 127.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, f32::NAN), 0.0);
+        assert_eq!(v565_donut_bar_w(f32::INFINITY, 80.0, 127.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, f32::INFINITY, 127.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, 80.0, f32::INFINITY), 0.0);
+        assert_eq!(v565_donut_bar_w(f32::NEG_INFINITY, 0.0, 0.0), 0.0);
+        assert_eq!(v565_donut_bar_w(500.0, 0.0, f32::NEG_INFINITY), 0.0);
     }
 }
