@@ -64,7 +64,12 @@ const MODELS: &[&str] = &[
 
 pub fn resolve_codearts_model(raw: &str) -> Option<&'static str> {
     // v0.2.548：容忍模型名末尾多写的 `/`（如 `prefix/GLM-5.2/`），避免 rsplit 取到空段后误判不支持。
-    let trimmed = raw.trim().trim_end_matches('/');
+    // v0.2.566：先剥一个前导 UTF-8 BOM（配置/粘贴带入），无 BOM 输入逐位不变。
+    let trimmed = raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .trim()
+        .trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
@@ -391,6 +396,25 @@ mod tests {
             resolve_codearts_model("glm-5.2"),
             Some("huaweicloud-maas/GLM-5.2")
         );
+    }
+
+    #[test]
+    fn v566_resolve_codearts_model_strips_leading_bom() {
+        // 手算：BOM 剥掉后与无 BOM 同串同结果；原逻辑 trim/去尾斜杠/归一查表不变。
+        assert_eq!(
+            resolve_codearts_model("\u{feff}GLM-5.2"),
+            Some("huaweicloud-maas/GLM-5.2")
+        );
+        assert_eq!(
+            resolve_codearts_model("\u{feff} prefix/openpangu-2.0-flash/ "),
+            Some("huaweicloud-maas/openpangu-2.0-flash")
+        );
+        // 仅一个 BOM：剥完为空 → None；双 BOM 不吞第二个（残留非表内名 → None）。
+        assert_eq!(resolve_codearts_model("\u{feff}"), None);
+        assert_eq!(resolve_codearts_model("\u{feff}\u{feff}glm-5.2"), None);
+        // 无 BOM 常规输入逐位保持。
+        assert_eq!(resolve_codearts_model("   "), None);
+        assert_eq!(resolve_codearts_model("unknown-model"), None);
     }
 
     // ---- v0.2.555：messages_to_prompt 角色大小写/空白归一 ----

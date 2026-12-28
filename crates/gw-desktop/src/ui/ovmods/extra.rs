@@ -34,6 +34,8 @@
 //! v0.2.564：边界缺陷修补（2 处）—— ① 最近调用（calls）统计胶囊截断后的「+N」溢出胶囊几何抽为纯函数 `v564_ov_chip`（间隙 / 可用区 / 完整-紧凑-纯文字三档与旧内联式逐项一致；bx / 卡片坐标 / 文字宽非有限时归为不可绘制，不再产出 NaN 胶囊矩形）。② 签到概览脚注普通 Token 徽章容纳判据抽为纯函数 `v564_ck_tok_fits`，上方发丝分隔线预检与下方实际绘制共用同一判据（旧两式等价，防漂移；非有限输入视为放不下）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! v0.2.565：边界缺陷修补（1 处）—— 环形图例（mode_chart donut）每行底部迷你占比条宽抽为纯函数 `v565_donut_bar_w`：常规宽度沿用 `(图例卡右缘 − 8 − 「其余」列宽 all_w − 起笔 bx).max(0)` 逐像素不变（`bw > 14` 门槛仍由调用处判定）；任一输入非有限时归 0（旧版 NaN 会经 `.max(0)` 保留 NaN 并绕过门槛，把 NaN 宽 / 坐标传入轨道与渐变填充）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
+//! - v0.2.566：边界缺陷修补（2 处）—— ① 浮层卡片头（`ovmods::extra::head`）副标题预算与引导线长抽为纯函数 `v566_ov_head_sub_max` / `v566_ov_head_lead_w`：常规宽度沿用 `sub_max = mx − (r.min.x + 2) − 10`（`sub_max > 40` 才绘制）与 `((lead_x1 − lead_x0).min(96)).max(16)`（`lead_x1 − lead_x0 > 22` 才绘制）逐像素不变；当 `r.min.x + 2` 与 `mx` 极大（如坐标漂移致 `mx − r.min.x` 溢出为 ±∞）时旧版 `sub_max > 40` 比较对 NaN / ±∞ 判定不稳并会把 NaN / 溢出预算传入 `fit_text` / 渐变矩形，现非有限输入归 0（`sub_max ≤ 40` 直接跳过副标题、引导线不绘制）；② 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（成功率 ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、轨道宽仍 32），非有限 h（NaN / ±∞）归 0 不再把 NaN 宽传入填充矩形与光点；轨道宽 ≤ 0 归 0，轨道宽 < 3 夹到轨道宽，不再以最小 3px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -172,7 +174,8 @@ pub(super) fn head(
         mx = track.min.x - 4.0;
     }
     if !sub.is_empty() {
-        let sub_max = mx - (r.min.x + 2.0) - 10.0;
+        // v0.2.566：副标题预算与引导线长走纯函数（常规宽度逐像素不变，非有限输入归 0 跳过 / 不绘）。
+        let sub_max = v566_ov_head_sub_max(r.min.x, mx);
         if sub_max > 40.0 {
             let ts = fit_text(p, sub, (sub_max - 9.0).max(20.0), &sf);
             // v0.2.470：说明文字前加 2.5×9 强调色刻度，与配置项标签/表格状态刻度统一。
@@ -185,8 +188,8 @@ pub(super) fn head(
             // v0.2.501：副标题后接超淡引导线（渐隐），与右侧模式轨之间的留白更完整，各积木头部节奏一致。
             let lead_x0 = r.min.x + 10.0 + ts_w + 9.0;
             let lead_x1 = mx - 2.0;
-            if lead_x1 - lead_x0 > 22.0 {
-                let ld = ((lead_x1 - lead_x0).min(96.0)).max(16.0);
+            let ld = v566_ov_head_lead_w(lead_x0, lead_x1);
+            if ld > 0.0 {
                 pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lead_x0, r.min.y + 16.5), Vec2::new(ld, 1.0)), pt::a(col.border, if dark { 0.60 } else { 0.62 }), pt::a(col.border, 0.0));
             }
         }
@@ -2057,6 +2060,29 @@ fn v565_donut_bar_w(lr_right: f32, all_w: f32, bx: f32) -> f32 {
     (lr_right - 8.0 - all_w - bx).max(0.0)
 }
 
+/// v0.2.566：浮层卡片头副标题预算 —— mx − (r.min.x + 2) − 10（与旧式逐像素一致，调用处 `> 40` 才绘制副标题）。
+/// 任一输入非有限或结果非有限（极大坐标相减溢出 ±∞）时归 0（≤ 40，调用处跳过副标题，不再把 NaN 预算传给 fit_text）。
+fn v566_ov_head_sub_max(r_min_x: f32, mx: f32) -> f32 {
+    if !r_min_x.is_finite() || !mx.is_finite() {
+        return 0.0;
+    }
+    let v = mx - (r_min_x + 2.0) - 10.0;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.566：浮层卡片头副标题后引导线长 —— 可用跨度 lead_x1 − lead_x0 > 22 时取 ((跨度).min(96)).max(16)，否则 0（不绘制，与旧 `> 22` 门槛一致）；
+/// 任一输入非有限或差非有限时归 0。
+fn v566_ov_head_lead_w(lead_x0: f32, lead_x1: f32) -> f32 {
+    if !lead_x0.is_finite() || !lead_x1.is_finite() {
+        return 0.0;
+    }
+    let span = lead_x1 - lead_x0;
+    if !span.is_finite() || span <= 22.0 {
+        return 0.0;
+    }
+    span.min(96.0).max(16.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2340,5 +2366,33 @@ mod tests {
         assert_eq!(v565_donut_bar_w(500.0, 80.0, f32::INFINITY), 0.0);
         assert_eq!(v565_donut_bar_w(f32::NEG_INFINITY, 0.0, 0.0), 0.0);
         assert_eq!(v565_donut_bar_w(500.0, 0.0, f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v566_ov_head_sub_lead_branches() {
+        // 副标题预算：r.min.x = 10、mx = 160 → 160 − 12 − 10 = 138。
+        assert_eq!(v566_ov_head_sub_max(10.0, 160.0), 138.0);
+        // 临界 40：10 + 2 + 10 + 40 = 62 → 40（调用处 `> 40` 不绘制）；mx = 62.5 → 40.5（绘制）。
+        assert_eq!(v566_ov_head_sub_max(10.0, 62.0), 40.0);
+        assert_eq!(v566_ov_head_sub_max(10.0, 62.5), 40.5);
+        // 极窄或反转：mx 小于 r.min.x + 22 → 负值（≤ 40 不绘制）。
+        assert_eq!(v566_ov_head_sub_max(10.0, 20.0), -2.0);
+        // 输入非有限 → 0；极大坐标相减溢出为 ±∞ → 0。
+        assert_eq!(v566_ov_head_sub_max(f32::NAN, 160.0), 0.0);
+        assert_eq!(v566_ov_head_sub_max(10.0, f32::NAN), 0.0);
+        assert_eq!(v566_ov_head_sub_max(f32::NEG_INFINITY, 160.0), 0.0);
+        assert_eq!(v566_ov_head_sub_max(-3.0e38, 3.0e38), 0.0);
+        // 引导线长：区间 (100, 150) 跨度 50 → 50；临界跨度 22 → 0（不绘）；22.5 → 22.5（> 22 直接按跨度，下限 16 只在跨度 < 16 时才会生效，但门槛 22 已先挡住）。
+        assert_eq!(v566_ov_head_lead_w(100.0, 150.0), 50.0);
+        assert_eq!(v566_ov_head_lead_w(100.0, 122.0), 0.0);
+        assert_eq!(v566_ov_head_lead_w(100.0, 122.5), 22.5);
+        // 跨度恰 96 上限：区间 (0, 96) → 96；更宽 (0, 200) → 96。
+        assert_eq!(v566_ov_head_lead_w(0.0, 96.0), 96.0);
+        assert_eq!(v566_ov_head_lead_w(0.0, 200.0), 96.0);
+        // 反转 / 非有限 / 溢出 → 0。
+        assert_eq!(v566_ov_head_lead_w(200.0, 100.0), 0.0);
+        assert_eq!(v566_ov_head_lead_w(f32::NAN, 100.0), 0.0);
+        assert_eq!(v566_ov_head_lead_w(0.0, f32::INFINITY), 0.0);
+        assert_eq!(v566_ov_head_lead_w(-3.0e38, 3.0e38), 0.0);
     }
 }

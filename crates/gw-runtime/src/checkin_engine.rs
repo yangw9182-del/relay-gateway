@@ -127,7 +127,10 @@ fn site_reg(base: &str) -> String {
 
 /// Python `_http_proxy`：socks/空 → None；否则返回可交给 reqwest 的 `http://ip:port`。
 fn http_proxy(p: Option<&str>) -> Option<String> {
-    let p = p?.trim();
+    // v0.2.566：先剥一个前导 UTF-8 BOM（配置粘贴常见），并丢弃 scheme 后空/纯空白 host 的退化值；
+    // 常规有限输入（无 BOM、含主机）逐字节保持旧结果。
+    let raw = p?;
+    let p = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
     if p.is_empty() {
         return None;
     }
@@ -136,7 +139,11 @@ fn http_proxy(p: Option<&str>) -> Option<String> {
             return None;
         }
         let bare = p.split_once("://").map(|x| x.1).unwrap_or("");
-        if bare.is_empty() { None } else { Some(format!("http://{bare}")) }
+        if bare.trim().is_empty() {
+            None
+        } else {
+            Some(format!("http://{bare}"))
+        }
     } else {
         Some(format!("http://{p}"))
     }
@@ -3037,6 +3044,25 @@ mod tests {
         assert_eq!(http_proxy(Some("socks5://1.2.3.4:1080")), None);
         assert_eq!(http_proxy(Some("http://1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
         assert_eq!(http_proxy(Some("1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
+    }
+
+    #[test]
+    fn v566_http_proxy_strips_bom_and_drops_empty_host() {
+        // 手算：无 BOM 常规值逐字保持旧口径。
+        assert_eq!(http_proxy(None), None);
+        assert_eq!(http_proxy(Some("  ")), None);
+        assert_eq!(http_proxy(Some("socks5://1.2.3.4:1080")), None);
+        assert_eq!(http_proxy(Some("http://1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
+        assert_eq!(http_proxy(Some("1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
+        // 新增：前导 BOM 剥离后与无 BOM 同结果。
+        assert_eq!(http_proxy(Some("\u{feff}http://1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
+        assert_eq!(http_proxy(Some("\u{feff} 1.2.3.4:80 ")).as_deref(), Some("http://1.2.3.4:80"));
+        assert_eq!(http_proxy(Some("\u{feff}")), None);
+        // 退化值：scheme 后空 host / 纯空白 host → None（不再拼出裸 "http://"）。
+        assert_eq!(http_proxy(Some("http://")), None);
+        assert_eq!(http_proxy(Some("https://   ")), None);
+        // socks 仍优先返回 None（大小写无关）。
+        assert_eq!(http_proxy(Some("SOCKS5://1.2.3.4:1080")), None);
     }
 
     #[test]

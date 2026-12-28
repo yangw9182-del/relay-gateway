@@ -40,6 +40,7 @@
 //! - v0.2.563：边界缺陷修补（2 处）—— ① 页头标题下沿强调线宽抽为纯函数 `v563_header_aw`：常规宽度沿用 `(标题宽 × 0.62).clamp(48, 180)` 逐像素不变，极窄页头夹到 `rect.width − 2`（下限 0，不再越出页头右缘），非有限输入归 0 并跳过绘制；② 下拉弹层选项行文字预算抽为纯函数 `v563_dd_opt_w`：常规行宽（≥ 34）仍为 `行宽 − 34` 逐像素不变，极窄 / 非有限行宽夹到 0 并跳过 `ov::fit_text`（旧版负预算返回「…」越出选项行右缘）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.564：边界缺陷修补（2 处）—— ① 下拉弹层顶部强调线宽抽为纯函数 `v564_dd_top_gw`：常规宽度（≥ 67.64）沿用 `((宽 − 24) × 0.55).max(24)` 逐像素不变；极窄弹层（36 < 宽 < 48）夹到 `宽 − 24`，不再以最小 24px 越出圆角右缘；宽 ≤ 36 或非有限输入归 0 并跳过绘制。② 分页条页码胶囊补退化守卫 `v564_pager_chip_ok`：`chip_w ≤ 0` 或坐标非有限（极窄条 v561_pager_keys 把胶囊宽夹到 0）时整枚让位，不再绘制零宽胶囊 / 伸出右缘的左侧刻度 / 越界页码文字，也不再构造零面积命中框，常规宽度口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.565：边界缺陷修补（1 处）—— 生态页「按来源统计」行迷你占比条宽抽为纯函数 `v565_byp_bar_w`：常规宽度（轨宽 ≥ 4、最大请求数 > 0）沿用 `(轨宽 × (请求数 / 最大请求数).clamp(0, 1)).max(4)` 逐像素不变（`w > 8` 光点门槛仍由调用处判定）；轨宽 / 请求数 / 最大请求数任一非有限或轨宽 ≤ 0 时归 0（旧版 NaN 经 `.max(4.0)` 仍为 NaN，会绕过 `w > 8` 门槛并把 NaN 宽 / 坐标传入纹理条与光点）；最大请求数 ≤ 0 时占比按 0 计（旧版 0/0 得 NaN 同路径）；极窄轨（轨宽 < 4）夹到轨宽，不再以最小 4px 越出轨道右缘。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.566：边界缺陷修补（2 处）—— ① 账号列表健康度迷你条填充宽抽为纯函数 `v566_health_fill_w`：常规（轨道宽 32、成功率 h ∈ [0, 1]）沿用 `(32 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`（无调用 0、有调用但 h ≤ 0 托到 3、h ≥ 1 满轨）逐像素不变；非有限 h（NaN / ±∞）归 0（不再把 NaN / 满轨传入填充矩形与光点），轨道宽 ≤ 0 或非有限归 0，轨道宽 < 3 夹到轨道宽（不再以最小 3px 越出轨道右缘）；② 调用流水 / 调用历史两处协议筛选下拉宽度抽为纯函数 `v566_proto_dd_w`：常规 `(基准 + 每字宽 × 选中标签字数).min(上限宽)`（字数先经 u8 上限）逐像素不变；基准 / 每字宽 / 上限宽任一非有限、上限宽 ≤ 0 或结果为非有限 / ≤ 0（超长标签叠乘溢出）时归 0，不再把 NaN / 溢出宽传入 `dropdown`。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4191,6 +4192,31 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     }
 }
 
+/// v0.2.566：账号列表健康度迷你条填充宽 —— 有限且轨道宽 > 0 时 `(轨宽 × h.clamp(0, 1)).max(有调用 ? 3 : 0)`，再夹到轨宽（轨宽 < 3 不再以最小 3px 越出轨道右缘）；
+/// 任一输入非有限（含 h 为 NaN / ±∞）、轨道宽 ≤ 0 时归 0（不再把 NaN / 满轨传入填充矩形与端头光点）；常规轨宽 32、h ∈ [0, 1] 逐像素不变。
+fn v566_health_fill_w(track_w: f32, h: f64, has_calls: bool) -> f32 {
+    if !track_w.is_finite() || track_w <= 0.0 || !h.is_finite() {
+        return 0.0;
+    }
+    let raw = track_w * (h.clamp(0.0, 1.0) as f32);
+    let min_w = if has_calls { 3.0 } else { 0.0 };
+    raw.max(min_w).min(track_w)
+}
+
+/// v0.2.566：协议筛选下拉宽度 —— 有限且上限宽 > 0 时 `(基准 + 每字宽 × 字数.min(255)).min(上限宽)`（调用处字数先夹到 12，基准 136 / 每字 5 / 上限 260 与旧式逐像素一致）；
+/// 任一浮点输入非有限、上限宽 ≤ 0 或结果非有限 / ≤ 0 时归 0（不再把 NaN / 溢出宽传入 dropdown）。
+fn v566_proto_dd_w(base: f32, per_char: f32, chars: usize, max_w: f32) -> f32 {
+    if !base.is_finite() || !per_char.is_finite() || !max_w.is_finite() || max_w <= 0.0 {
+        return 0.0;
+    }
+    let w = (base + per_char * (chars.min(255) as f32)).min(max_w);
+    if !w.is_finite() || w <= 0.0 {
+        0.0
+    } else {
+        w
+    }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -5835,7 +5861,8 @@ impl NativeApp {
                         // v0.2.514：健康度迷你条补齐内凹顶线与填充顶部受光，与总览进度条 / 明细占比条同一玻璃语言（深浅主题各一档）。
                         hp.hline(egui::Rangef::new(h_track.min.x + 2.0, h_track.max.x - 2.0), h_track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if col.dark { 0.22 } else { 0.08 })));
                         hp.rect_stroke(h_track, CornerRadius::same(2), Stroke::new(1.0, pt::a(col.border, 0.55)), StrokeKind::Inside);
-                        let h_fw = (32.0 * (h.clamp(0.0, 1.0) as f32)).max(if a_ok + a_fail == 0 { 0.0 } else { 3.0 });
+                        // v0.2.566：健康度条填充宽走纯函数（常规输入逐像素不变，非有限 h 归 0 不再画 NaN 填充 / 光点）。
+                        let h_fw = v566_health_fill_w(32.0, h, a_ok + a_fail > 0);
                         if h_fw > 0.0 {
                             let h_fill = Rect::from_min_size(h_track.min, Vec2::new(h_fw, 4.0));
                             hp.rect_filled(h_fill, CornerRadius::same(2), pt::a(h_col, 0.92));
@@ -7451,7 +7478,8 @@ impl NativeApp {
                     lopts.push(l.as_str());
                 }
                 let isel = proto_sel_idx(&pvals, &lproto);
-                let lwid = (136.0 + 5.0 * (lopts[isel].chars().count().min(12) as f32)).min(260.0);
+                // v0.2.566：协议下拉宽走纯函数（常规标签逐像素不变，非有限 / 溢出宽归 0）。
+                let lwid = v566_proto_dd_w(136.0, 5.0, lopts[isel].chars().count().min(12), 260.0);
                 if let Some(i) = dropdown(ui, col, "logs_protocol_dd", lwid, &lopts, isel) {
                     let nv = if i == 0 { String::new() } else { pvals[i - 1].clone() };
                     if nv != lproto {
@@ -7878,7 +7906,8 @@ impl NativeApp {
                     hopts.push(l.as_str());
                 }
                 let hsel = proto_sel_idx(&pvals, &hproto);
-                let hwid = (136.0 + 5.0 * (hopts[hsel].chars().count().min(12) as f32)).min(260.0);
+                // v0.2.566：协议下拉宽走纯函数（与调用流水同口径，常规标签逐像素不变）。
+                let hwid = v566_proto_dd_w(136.0, 5.0, hopts[hsel].chars().count().min(12), 260.0);
                 if let Some(i) = dropdown(ui, col, "hist_protocol_dd", hwid, &hopts, hsel) {
                     let nv = if i == 0 { String::new() } else { pvals[i - 1].clone() };
                     if nv != hproto {
@@ -11955,5 +11984,58 @@ mod tests {
         assert_eq!(v565_byp_bar_w(f32::NEG_INFINITY, 5.0, 10.0), 0.0);
         assert_eq!(v565_byp_bar_w(200.0, f32::NEG_INFINITY, 10.0), 0.0);
         assert_eq!(v565_byp_bar_w(200.0, 5.0, f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v566_health_fill_and_proto_dd_w() {
+        // 健康度条：轨宽 32，h = 0.5，有调用 → 32 × 0.5 = 16。
+        assert_eq!(v566_health_fill_w(32.0, 0.5, true), 16.0);
+        // h = 1.0 → 32（满轨）；h = 1.5 夹到 1 → 32；h = -0.2 夹到 0 → 托到 3。
+        assert_eq!(v566_health_fill_w(32.0, 1.0, true), 32.0);
+        assert_eq!(v566_health_fill_w(32.0, 1.5, true), 32.0);
+        assert_eq!(v566_health_fill_w(32.0, -0.2, true), 3.0);
+        assert_eq!(v566_health_fill_w(32.0, 0.0, true), 3.0);
+        // 无调用：h = 0 → 0；h = 0.5 → 16（有值时按真实占比，不托底）。
+        assert_eq!(v566_health_fill_w(32.0, 0.0, false), 0.0);
+        assert_eq!(v566_health_fill_w(32.0, 0.5, false), 16.0);
+        // 临界：32 × 0.09375 = 3 → 3；32 × 0.05 = 1.6 → 托到 3。
+        assert_eq!(v566_health_fill_w(32.0, 0.09375, true), 3.0);
+        assert_eq!(v566_health_fill_w(32.0, 0.05, true), 3.0);
+        // 极窄轨（轨宽 2）：有调用最小 3 夹到轨宽 2；无调用仍按占比 0.5 → 1。
+        assert_eq!(v566_health_fill_w(2.0, 0.1, true), 2.0);
+        assert_eq!(v566_health_fill_w(2.0, 0.5, false), 1.0);
+        // 零 / 负轨宽 → 0。
+        assert_eq!(v566_health_fill_w(0.0, 0.5, true), 0.0);
+        assert_eq!(v566_health_fill_w(-32.0, 0.5, true), 0.0);
+        // 非有限 h / 轨宽一律归 0（旧版 NaN 会得到 NaN，±∞ 经 clamp 误满轨）。
+        assert_eq!(v566_health_fill_w(32.0, f64::NAN, true), 0.0);
+        assert_eq!(v566_health_fill_w(32.0, f64::INFINITY, true), 0.0);
+        assert_eq!(v566_health_fill_w(32.0, f64::NEG_INFINITY, true), 0.0);
+        assert_eq!(v566_health_fill_w(f32::NAN, 0.5, true), 0.0);
+        assert_eq!(v566_health_fill_w(f32::INFINITY, 0.5, true), 0.0);
+
+        // 协议下拉宽：基准 136 / 每字 5 / 上限 260；6 字 → 136 + 30 = 166。
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 6, 260.0), 166.0);
+        // 0 字 → 136（仅基准）；「全部协议」4 字 → 136 + 20 = 156。
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 0, 260.0), 136.0);
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 4, 260.0), 156.0);
+        // 上限夹取：12 字 → 136 + 60 = 196 ≤ 260；20 字（未预夹）→ 236 ≤ 260；30 字 → 286 → 夹到 260。
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 12, 260.0), 196.0);
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 20, 260.0), 236.0);
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 30, 260.0), 260.0);
+        // 字数超 255 封顶按 255 计：136 + 1275 = 1411 → 夹 260。
+        assert_eq!(v566_proto_dd_w(1000.0, 5.0, 999, 2600.0), 2275.0);
+        // 上限宽 ≤ 0 或非有限输入归 0。
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 4, 0.0), 0.0);
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 4, -10.0), 0.0);
+        assert_eq!(v566_proto_dd_w(f32::NAN, 5.0, 4, 260.0), 0.0);
+        assert_eq!(v566_proto_dd_w(136.0, f32::NAN, 4, 260.0), 0.0);
+        assert_eq!(v566_proto_dd_w(136.0, f32::INFINITY, 4, 260.0), 0.0);
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 4, f32::NAN), 0.0);
+        assert_eq!(v566_proto_dd_w(136.0, 5.0, 4, f32::INFINITY), 0.0);
+        // 负基准叠乘为负 → 归 0；每字宽为负叠成负宽 → 归 0；每字宽为负但仍正 → 正值（不越界）。
+        assert_eq!(v566_proto_dd_w(-500.0, 5.0, 0, 260.0), 0.0);
+        assert_eq!(v566_proto_dd_w(10.0, -100.0, 4, 260.0), 0.0);
+        assert_eq!(v566_proto_dd_w(10.0, -2.0, 4, 260.0), 2.0);
     }
 }

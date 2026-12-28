@@ -626,8 +626,9 @@ fn login_why_human(v: &Value) -> bool {
 }
 
 /// Python `run_one` 的类型归一：去掉首尾空白并转小写。
+/// v0.2.566：先剥一个前导 UTF-8 BOM（Windows 编辑器/JSON 片段常见）；无 BOM 输入逐位不变。
 pub fn site_type_lower(t: &str) -> String {
-    t.trim().to_ascii_lowercase()
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim().to_ascii_lowercase()
 }
 
 const BAD_SKIP: &[&str] = &[
@@ -3674,5 +3675,18 @@ mod tests {
         dict_keys.sort();
         assert_eq!(dict_keys, vec!["a".to_string(), "b".to_string()]);
         assert!(aux_entries(&serde_json::json!("x")).is_empty());
+    }
+
+    #[test]
+    fn v566_site_type_lower_strips_utf8_bom_and_keeps_plain_inputs() {
+        // 手算：无 BOM 常规输入与旧实现逐位一致（trim + ASCII 小写）。
+        assert_eq!(site_type_lower("newapi-jwt"), "newapi-jwt");
+        assert_eq!(site_type_lower("  NewAPI-JWT\t"), "newapi-jwt");
+        assert_eq!(site_type_lower("   "), "");
+        // 带一个前导 BOM：剥掉后 trim + 小写。
+        assert_eq!(site_type_lower("\u{feff}XINGYA-CHECKIN"), "xingya-checkin");
+        assert_eq!(site_type_lower("\u{feff}  NewAPI  "), "newapi");
+        // 只剥一个 BOM：第二个 BOM 不是空白，保留为原字符（非 ASCII 字母），不吞数据。
+        assert_eq!(site_type_lower("\u{feff}\u{feff}newapi"), "\u{feff}newapi");
     }
 }

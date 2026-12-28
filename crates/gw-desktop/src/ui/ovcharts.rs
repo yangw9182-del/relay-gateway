@@ -13,6 +13,15 @@
 //! - 条形图列布局 hbar_cols 补非有限宽守卫：w 为 NaN / ±Inf 时按 hbar 入口最小可绘制宽 80px 兜底（轨道 x0 44 / x1 56、读数右缘 78），
 //!   旧式 NaN 宽会经 clamp / min / max 把 NaN 坐标带进轨道与读数列；常规有限宽逐位不变；
 //! - 新增纯逻辑单测 2 项 v565_tip_place_x_nonfinite_guard / v565_hbar_cols_nonfinite_width_fallback，不引入 egui 运行期依赖。
+//! v0.2.566：图表第七十轮低风险打磨（复核 v0.2.565 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.565 未回退：tip_place_x（约 L2901）、hbar_cols（约 L1076）均在原位、行为不变；
+//! - 条形图（hbar）悬停浮层标签预截断预算抽成纯函数 hbar_tip_label_bud（w_cap ≤ 159 时 (w_cap − 19) 夹在 12–140px；
+//!   w_cap 为 NaN / ±Inf 时回落 12px，旧式 +Inf 得 140、NaN 把 NaN 预算带进 fit_text）；hbar 改走该函数，常规有限宽逐位不变；
+//! - 柱状图单柱宽度抽成纯函数 vbar_bar_w（(slot × 0.58).clamp((slot × 0.92).min(3.0), 22.0)；slot 非有限回落 3.0px，
+//!   旧式 NaN 经 clamp 透传 NaN 柱宽、+Inf 得 22px 越出槽宽）；vbar 改走该函数，常规有限 slot 逐位不变；
+//! - 折线图 X 轴标签宽预算抽成纯函数 axis_x_lab_budget（首 / 末标签 max(plot.width − 2, 8)，中间标签 max(step_w × every − 4, 8)；
+//!   plot_w / step_w 非有限回落 8px，旧式 NaN 预算会带进 fit_text）；line_frame 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v566_hbar_tip_label_bud_and_vbar_bar_w_bounds / v566_axis_x_lab_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；不新增 Id::new / request_repaint 相关字面量，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：donut_angle_rel（约 L2042-2048）、donut_seg_hit（约 L2052-2054）、plot_hover_hit（约 L2740-2742）、
 //!   vbar_hover_col（约 L2747-2752）、line_hover_idx（约 L2757-2763）均在原位、行为不变；
@@ -1089,6 +1098,16 @@ fn hbar_cols(w: f32, tw_lab: f32, tw_val: f32, tw_share: f32, has_share: bool) -
     HbarCols { sw, track_x0: x0, track_x1, val_right, share_right: w - 2.0 }
 }
 
+/// v0.2.566：条形图（hbar）悬停浮层标签预截断预算（纯逻辑，便于极窄卡回归）——
+/// w_cap ≤ 159 时 (w_cap − 19) 夹在 [12, 140]；w_cap 非有限时回落 12px（旧式 +Inf 得 140、NaN 会把 NaN 预算带进 fit_text）。
+/// 常规有限宽与 hbar 旧内联表达式逐位一致。
+fn hbar_tip_label_bud(w_cap: f32) -> f32 {
+    if !w_cap.is_finite() {
+        return 12.0;
+    }
+    (w_cap.min(159.0) - 19.0).clamp(12.0, 140.0)
+}
+
 /// 横向条形图：标签 | 进度条式轨道 + 渐变条 + 末端光点 | 右对齐数值（宽布局另加占比 % 列）。
 /// 悬停行整行淡染、其它行淡化，并在数值上方弹出玻璃读数浮层。
 pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
@@ -1391,7 +1410,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let w_cap = (rect.width() - 4.0).max(24.0);
         // v0.2.544：极窄卡（w_cap 下限 24px，标签预算下限 12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍可能宽于初始预算 →
         // 新增显式预算 hlab_bud: f32 并按实测宽复检，仍超预算则省略标签（浮层底 / 色点 / 读数保留）；常规宽度像素不变。
-        let hlab_bud: f32 = (w_cap.min(159.0) - 19.0).clamp(12.0, 140.0);
+        // v0.2.566：标签预截断预算走纯函数 hbar_tip_label_bud（常规逐位一致；w_cap 非有限回落 12px）。
+        let hlab_bud: f32 = hbar_tip_label_bud(w_cap);
         let label_raw = super::ov::fit_text(p, &r.label, hlab_bud, &pt::ui_font(10.5));
         let label: String = if pt::tw(p, &label_raw, &pt::ui_font(10.5)) <= hlab_bud { label_raw } else { String::new() };
         let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
@@ -1520,6 +1540,15 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
 
 /// 纵向柱状图：虚线网格 + nice 刻度 + Y 轴标签，圆角渐变柱 + 顶部高光帽 + 柔光；
 /// 峰谷对比（最高柱略微增强、低谷柱略暗），X 轴标签抽稀对齐，悬停整列淡染 + 浮层读数。
+/// v0.2.566：柱状图单柱宽度（纯逻辑，便于单测）—— (slot × 0.58).clamp((slot × 0.92).min(3.0), 22.0)；
+/// slot 非有限时回落 3.0px（旧式 NaN 经 clamp 透传 NaN 柱宽、+Inf 得 22px 越出槽宽）；常规有限 slot 逐位一致。
+fn vbar_bar_w(slot: f32) -> f32 {
+    if !slot.is_finite() {
+        return 3.0;
+    }
+    (slot * 0.58).clamp((slot * 0.92).min(3.0), 22.0)
+}
+
 pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize {
     if rows.is_empty() || rect.height() < 40.0 || rect.width() < 60.0 {
         return 0;
@@ -1588,7 +1617,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let slot = plot.width() / n as f32;
     // v0.2.532：密集槽（slot < 3.26px）柱宽低限由固定 3.0 改为随槽宽收缩的 (slot × 0.92).min(3.0) —— 柱宽恒小于槽宽，
     // 相邻柱不再重叠、首末柱不再越出绘图区；常规槽（slot ≥ 3.26）两下限同为 3.0，与旧式逐像素一致。
-    let bw = (slot * 0.58).clamp((slot * 0.92).min(3.0), 22.0);
+    // v0.2.566：柱宽走纯函数 vbar_bar_w（常规逐位一致；slot 非有限回落 3.0px 不再把 NaN 柱宽带进柱体 / 间隙矩形）。
+    let bw = vbar_bar_w(slot);
     // 柱槽底纹：交替斑马淡底（zebra）+ 每槽极淡自上而下渐隐的轨道背板，让柱体有「落位感」。
     // 槽宽过窄（< 9px）时斑马纹会显噪，只保留轨道背板。
     for i in 0..n {
@@ -2778,11 +2808,8 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                 // 避免长标签在 rect 左右缘被裁半截；常规宽度标签完整、像素不变。
                 // v0.2.537：极窄绘图区下中间标签预算可 < 21px，fit_text 保底「单字 + …」约 21px 仍会压到相邻标签 →
                 // 截断结果按实测宽复检，仍超预算则省略该标签（首 / 末标签预算 plot.width − 2 在常规宽度下充分）；常规宽度像素不变。
-                let lab_budget = if i == 0 || is_last {
-                    (plot.width() - 2.0).max(8.0)
-                } else {
-                    ((step_w * every as f32) - 4.0).max(8.0)
-                };
+                // v0.2.566：标签预算走纯函数 axis_x_lab_budget（常规逐位一致；非有限回落 8px）。
+                let lab_budget = axis_x_lab_budget(plot.width(), step_w, every, i == 0 || is_last);
                 let lab_raw = super::ov::fit_text(p, lab, lab_budget, &fl);
                 let lab_s: String = if pt::tw(p, &lab_raw, &fl) <= lab_budget { lab_raw } else { String::new() };
                 // v0.2.513：深色 X 轴时间标签同样按 tip_sub_c 向 ink 靠拢少许，极暗底 9.5pt 时间刻度更清晰。
@@ -2793,6 +2820,20 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
         }
     }
     (plot, axis_max)
+}
+
+/// v0.2.566：折线图 X 轴标签宽预算（纯逻辑，便于极窄绘图区回归）—— 首 / 末标签取 max(plot.width − 2, 8)，
+/// 中间标签取 max(step_w × every − 4, 8)；任一输入非有限时回落 8px（旧式 NaN 预算会带进 fit_text）。
+/// 常规有限输入与 line_frame 旧内联表达式逐位一致。
+fn axis_x_lab_budget(plot_w: f32, step_w: f32, every: usize, edge: bool) -> f32 {
+    if !plot_w.is_finite() || !step_w.is_finite() {
+        return 8.0;
+    }
+    if edge {
+        (plot_w - 2.0).max(8.0)
+    } else {
+        ((step_w * every as f32) - 4.0).max(8.0)
+    }
 }
 
 /// 折线图：`pts` 为数值序列，可带面积渐变填充；虚线网格 + nice 刻度，悬停显示准线、发光数据点与玻璃浮层。
@@ -4515,5 +4556,51 @@ mod tests {
         // 兜底结果与显式传 80px 完全一致。
         let c80 = hbar_cols(80.0, 40.0, 50.0, 30.0, true);
         assert_eq!((c80.track_x0, c80.sw, c80.track_x1, c80.val_right, c80.share_right), (44.0, 0.0, 56.0, 78.0, 78.0));
+    }
+
+    #[test]
+    fn v566_hbar_tip_label_bud_and_vbar_bar_w_bounds() {
+        // hbar_tip_label_bud：常规有限宽逐位不变 —— 136 → min(136, 159) − 19 = 117；159 → 140；300 → 140（封顶）；
+        // 60 → 41；31 → 12（下限）；20 → 1 夹到 12。
+        assert_eq!(hbar_tip_label_bud(136.0), 117.0);
+        assert_eq!(hbar_tip_label_bud(159.0), 140.0);
+        assert_eq!(hbar_tip_label_bud(300.0), 140.0);
+        assert_eq!(hbar_tip_label_bud(60.0), 41.0);
+        assert_eq!(hbar_tip_label_bud(31.0), 12.0);
+        assert_eq!(hbar_tip_label_bud(20.0), 12.0);
+        // 非有限：回落 12px（旧式 +Inf 得 140、NaN 透传 NaN）。
+        for w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hbar_tip_label_bud(w), 12.0);
+        }
+        // vbar_bar_w：常规有限 slot 逐位不变 —— slot 100 → 58 夹到上限 22；10 → 5.8；1 → 0.92（低限 0.92）；0.5 → 0.46（低限 0.46）；
+        // 0 → 0（低限 0）。
+        assert_eq!(vbar_bar_w(100.0), 22.0);
+        assert_eq!(vbar_bar_w(10.0), 5.8);
+        assert!((vbar_bar_w(1.0) - 0.92).abs() < 1e-6);
+        assert!((vbar_bar_w(0.5) - 0.46).abs() < 1e-6);
+        assert_eq!(vbar_bar_w(0.0), 0.0);
+        // 非有限 slot：回落 3.0px（旧式 NaN 透传 NaN、+Inf 得 22px）。
+        for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(vbar_bar_w(s), 3.0);
+        }
+    }
+
+    #[test]
+    fn v566_axis_x_lab_budget_bounds() {
+        // axis_x_lab_budget：常规有限输入逐位不变。
+        // 边缘标签：plot_w 200 → 198；plot_w 9 → 7 夹到 8；plot_w 10 → 8。
+        assert_eq!(axis_x_lab_budget(200.0, 20.0, 2, true), 198.0);
+        assert_eq!(axis_x_lab_budget(9.0, 20.0, 2, true), 8.0);
+        assert_eq!(axis_x_lab_budget(10.0, 20.0, 2, true), 8.0);
+        // 中间标签：step_w 20 × every 2 − 4 = 36；step_w 6 × 2 − 4 = 8；step_w 2 × 1 − 4 = −2 → 8。
+        assert_eq!(axis_x_lab_budget(200.0, 20.0, 2, false), 36.0);
+        assert_eq!(axis_x_lab_budget(200.0, 6.0, 2, false), 8.0);
+        assert_eq!(axis_x_lab_budget(200.0, 2.0, 1, false), 8.0);
+        // 任一输入非有限：回落 8px（旧式 NaN 预算带进 fit_text）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(axis_x_lab_budget(v, 20.0, 2, true), 8.0);
+            assert_eq!(axis_x_lab_budget(200.0, v, 2, false), 8.0);
+            assert_eq!(axis_x_lab_budget(v, v, 2, false), 8.0);
+        }
     }
 }

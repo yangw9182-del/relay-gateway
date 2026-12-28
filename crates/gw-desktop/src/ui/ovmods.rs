@@ -16,6 +16,16 @@
 //! - traffic 脚注「成功读数」预算 traffic_foot_ok_budget 与「最新点」让位 traffic_foot_show_last 补非有限守卫：任一输入非有限时分别回落 8px / false，
 //!   旧式 +Inf 预算会得 +Inf 带进 fit_text、body_w −Inf 或 rw −Inf 会让最新点误占位；常规有限输入逐位不变；
 //! - 新增纯逻辑单测 2 项 v565_traffic_tip_wh_nonfinite_guards / v565_traffic_foot_budgets_nonfinite_guards，不引入 egui 运行期依赖。
+//! v0.2.566：图表第七十轮低风险打磨（复核 v0.2.565 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.565 未回退：traffic_tip_w（约 L1283）、traffic_tip_h（约 L1293）、traffic_foot_ok_budget（约 L1340）、
+//!   traffic_foot_show_last（约 L1346）均在原位、行为不变；
+//! - traffic 明细悬停浮层横向落位抽成纯函数 detail_tip_x（以行中心居中夹在 [body.min.x + 1, max(body.max.x − w − 1, body.min.x + 1)]；
+//!   任一输入非有限回落 body.min.x + 1，非有限则 0，旧式 NaN 会经 clamp 透传 NaN 浮层左缘）；明细浮层改走该函数，常规有限输入逐位不变；
+//! - health 环形视图旁注列宽 / 环半径抽成纯函数 health_donut_geom（wide_panel_w = 132.min(max(body_w × 0.40, 104))；
+//!   wide 且有旁注时 rad = (area_h × 0.5 − 12).clamp(20, 50).min(max((body_w − wide_panel_w − 30) × 0.5, 20))，否则
+//!   (min(body_w, area_h) × 0.34).clamp(22, 56)；body_w / area_h 非有限回落 (104, 22)，不再把 NaN 环半径带进 donut 绘制）；
+//!   health 环形视图改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v566_detail_tip_x_nonfinite_guards / v566_health_donut_geom_bounds，不引入 egui 运行期依赖。
 //! v0.2.560：图表第六十四轮低风险打磨（复核 v0.2.559 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.559 未回退：pct_clamp（约 L1182-1189）、ops_side_fit_rows（约 L1273-1280）、ops_side_card_h（约 L1299-1302）均在原位、行为不变；
 //! - traffic 条形视图顶部读数条准入抽成纯逻辑 traffic_strip_show（高 ≥ 96、宽 ≥ 190，与柱状 / 折线视图同口径；
@@ -1434,6 +1444,36 @@ fn traffic_tip_half_r(w: f32, half_l: f32) -> f32 {
     ((w - 16.0) * 0.54).max(40.0).min((w - 16.0 - half_l - 2.0).max(16.0))
 }
 
+/// v0.2.566：traffic 明细悬停浮层横向落位（纯逻辑，便于极窄卡回归）——
+/// 以行中心 row_cx 居中，夹在 [body_min_x + 1, max(body_max_x − w − 1, body_min_x + 1)]；
+/// 任一输入非有限时回落 body_min_x + 1（非有限则 0），旧式 NaN 会经 clamp 透传 NaN 浮层左缘。
+/// 常规有限输入与 traffic 明细浮层旧内联表达式逐位一致。
+fn detail_tip_x(row_cx: f32, w: f32, body_min_x: f32, body_max_x: f32) -> f32 {
+    let lo = body_min_x + 1.0;
+    if !row_cx.is_finite() || !w.is_finite() || !body_min_x.is_finite() || !body_max_x.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    (row_cx - w * 0.5).clamp(lo, (body_max_x - w - 1.0).max(lo))
+}
+
+/// v0.2.566：health 环形视图几何（纯逻辑，便于窄卡回归）—— 返回 (旁注列宽 wide_panel_w, 环半径 rad)。
+/// wide_panel_w = 132.min(max(body_w × 0.40, 104))；rad 在 wide 且 has_note 时取
+/// (area_h × 0.5 − 12).clamp(20, 50).min(max((body_w − wide_panel_w − 30) × 0.5, 20))，否则 (min(body_w, area_h) × 0.34).clamp(22, 56)。
+/// body_w / area_h 非有限时回落到与入口门槛同口径的常规分支（rad = 22，旁注宽 104），
+/// 不再把 NaN 环半径带进 donut 绘制。常规有限输入与 health 旧内联逐位一致。
+fn health_donut_geom(body_w: f32, area_h: f32, wide: bool, has_note: bool) -> (f32, f32) {
+    if !body_w.is_finite() || !area_h.is_finite() {
+        return (104.0, 22.0);
+    }
+    let wide_panel_w = 132.0f32.min((body_w * 0.40).max(104.0));
+    let rad = if wide && has_note {
+        (area_h * 0.5 - 12.0).clamp(20.0, 50.0).min(((body_w - wide_panel_w - 30.0) * 0.5).max(20.0))
+    } else {
+        (body_w.min(area_h) * 0.34).clamp(22.0, 56.0)
+    };
+    (wide_panel_w, rad)
+}
+
 /// v0.2.563：ops 条形视图旁注读数卡值列宽预算（纯逻辑，便于单测）—— min(max(card_w×0.56, 30), max(card_w−46, 16))；
 /// card_w 非有限时回落 16px（旧内联 +Inf / NaN 会把 Inf / NaN 预算带进 fit_text）；常规有限宽度与旧内联逐位一致。
 fn ops_side_vt_budget(card_w: f32) -> f32 {
@@ -1878,14 +1918,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let area_h = (body.height() - foot_h).max(40.0);
             let wide = body.width() >= 300.0 && body.height() >= 96.0;
             // 旁注列宽：宽布局固定 ~126px，中布局吃满环比右剩余宽度（≥ 82px 才显示）。
-            let wide_panel_w = 132.0f32.min((body.width() * 0.40).max(104.0));
-            let wide_rad = (area_h * 0.5 - 12.0).clamp(20.0, 50.0).min(((body.width() - wide_panel_w - 30.0) * 0.5).max(20.0));
+            // v0.2.566：旁注列宽 / 环半径走纯函数 health_donut_geom（常规逐位一致；非有限回落 104 / 22）。
             let has_note = wide && (lat_n > 0.0 && (lat_p95 > 0.0 || lat_avg > 0.0) || body.width() >= 330.0);
-            let rad = if wide {
-                if has_note { wide_rad } else { (body.width().min(area_h) * 0.34).clamp(22.0, 56.0) }
-            } else {
-                (body.width().min(area_h) * 0.34).clamp(22.0, 56.0)
-            };
+            let (wide_panel_w, rad) = health_donut_geom(body.width(), area_h, wide, has_note);
             let cyc = body.min.y + area_h * 0.5;
             // 宽布局有旁注时：若左侧能同时放下「成功 / 失败胶囊列(96px) + 环 + 旁注」，环右移让出胶囊列并恢复图例胶囊；
             // 否则环贴近左缘、胶囊让位（底部脚注已给出成功 / 失败占比）。
@@ -2328,7 +2363,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.557：浮层宽走纯逻辑 traffic_tip_w（下限 24 → 20，极窄内容区 24–51px 不再越出右缘；常规宽度逐位不变）。
                 let w = traffic_tip_w(body.width());
 
-                let bx = (row.center().x - w * 0.5).clamp(body.min.x + 1.0, (body.max.x - w - 1.0).max(body.min.x + 1.0));
+                // v0.2.566：浮层横向落位走纯函数 detail_tip_x（常规逐位一致；非有限回落 body.min.x + 1）。
+                let bx = detail_tip_x(row.center().x, w, body.min.x, body.max.x);
                 // v0.2.504：浮层高度 +12 给第三行「较活跃均值 / 成功·失败占比」补充信息；
                 // 位置优先贴被悬停行上方，空间不足翻到下方，仍然不足则夹在内容区内。
                 // v0.2.529：极矮内容区（body.height < 58px）下浮层高度上限由固定 56 收到 body.height − 2（≥ 28），
@@ -4070,5 +4106,53 @@ mod tests {
         assert!(!traffic_foot_show_last(200.0, f32::INFINITY, false));
         assert!(!traffic_foot_show_last(200.0, f32::NAN, false));
         assert!(!traffic_foot_show_last(f32::INFINITY, f32::INFINITY, false));
+    }
+
+    #[test]
+    fn v566_detail_tip_x_nonfinite_guards() {
+        // 常规有限输入逐位不变：body 100..360，w = 120（一半 60）。
+        // row 中心 230 → 230 − 60 = 170 在 [101, 239] 内 → 170；row 中心 100 → 40 夹到 101；
+        // row 中心 400 → 340 夹到 239（360 − 120 − 1）。
+        assert_eq!(detail_tip_x(230.0, 120.0, 100.0, 360.0), 170.0);
+        assert_eq!(detail_tip_x(100.0, 120.0, 100.0, 360.0), 101.0);
+        assert_eq!(detail_tip_x(400.0, 120.0, 100.0, 360.0), 239.0);
+        // 极窄 body（宽 < w + 2）：右夹点低于左界时回退 body.min.x + 1。
+        assert_eq!(detail_tip_x(140.0, 120.0, 100.0, 160.0), 101.0);
+        // 任一输入非有限：回落 body.min.x + 1（旧式 NaN 经 clamp 透传 NaN）；body.min.x 自身非有限时回落 0。
+        assert_eq!(detail_tip_x(f32::NAN, 120.0, 100.0, 360.0), 101.0);
+        assert_eq!(detail_tip_x(f32::INFINITY, 120.0, 100.0, 360.0), 101.0);
+        assert_eq!(detail_tip_x(230.0, f32::NAN, 100.0, 360.0), 101.0);
+        assert_eq!(detail_tip_x(230.0, f32::NEG_INFINITY, 100.0, 360.0), 101.0);
+        assert_eq!(detail_tip_x(230.0, 120.0, f32::NAN, 360.0), 0.0);
+        assert_eq!(detail_tip_x(230.0, 120.0, 100.0, f32::INFINITY), 101.0);
+        assert_eq!(detail_tip_x(230.0, 120.0, 100.0, f32::NAN), 101.0);
+    }
+
+    #[test]
+    fn v566_health_donut_geom_bounds() {
+        // 宽布局 + 旁注（body 360×200）：wide_panel_w = 132.min(max(144, 104)) = 132；
+        // rad = (100 − 12 = 88).clamp(20, 50) = 50 → min((360 − 132 − 30 = 198) × 0.5 = 99) → 50。
+        assert_eq!(health_donut_geom(360.0, 200.0, true, true), (132.0, 50.0));
+        // 宽布局无旁注（body 360×200，has_note false）：wide_panel_w 仍 132；rad = min(360, 200) × 0.34 = 68 → 夹到 56。
+        assert_eq!(health_donut_geom(360.0, 200.0, true, false), (132.0, 56.0));
+        // 中布局（body 280×160，wide false）：wide_panel_w = 132.min(max(112, 104)) = 112；
+        // rad = min(280, 160) × 0.34 = 54.4。
+        let (pw_m, rad_m) = health_donut_geom(280.0, 160.0, false, false);
+        assert_eq!(pw_m, 112.0);
+        assert!((rad_m - 54.4).abs() < 1e-4);
+        // 窄布局（body 200×100，wide false）：wide_panel_w = 104；rad = 100 × 0.34 = 34。
+        assert_eq!(health_donut_geom(200.0, 100.0, false, false), (104.0, 34.0));
+        // 宽布局有旁注但可用宽极紧（body 300×140，wide 门槛本不应满足，仍验证 min 支路）：wide_panel_w = 120；
+        // rad 上限 = (140 × 0.5 − 12 = 58).clamp(20, 50) = 50 → min((300 − 120 − 30 = 150) × 0.5 = 75) → 50。
+        assert_eq!(health_donut_geom(300.0, 140.0, true, true), (120.0, 50.0));
+        // 极矮 area_h（40）：上限 = (20 − 12 = 8).clamp(20, 50) = 20 → rad 20；常规分支 min(w, 40) × 0.34 = 13.6 → 夹到 22。
+        assert_eq!(health_donut_geom(360.0, 40.0, true, true), (132.0, 20.0));
+        assert_eq!(health_donut_geom(360.0, 40.0, false, false), (132.0, 22.0));
+        // body_w / area_h 非有限：回落 (104, 22)。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(health_donut_geom(v, 200.0, true, true), (104.0, 22.0));
+            assert_eq!(health_donut_geom(360.0, v, true, true), (104.0, 22.0));
+            assert_eq!(health_donut_geom(v, v, false, false), (104.0, 22.0));
+        }
     }
 }
