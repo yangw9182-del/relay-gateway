@@ -3250,13 +3250,13 @@ mod tests {
         use super::v580_secs_to_u64;
         // 常规 JSON 数字：与旧写法 `as u64` 截断口径逐位一致（100.9 → 100）。
         for n in [0u64, 1, 59, 100, 1_800_000_000] {
-            let v = json!(n);
+            let v = json!({ "ts": n });
             let old = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
             assert_eq!(v580_secs_to_u64(v.get("ts")), old, "n={n}");
             assert_eq!(v580_secs_to_u64(v.get("ts")), n);
         }
         for n in [9_007_199_254_740_992u64, 9_007_199_254_740_994] {
-            let v = json!(n);
+            let v = json!({ "ts": n });
             let old = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
             assert_eq!(v580_secs_to_u64(v.get("ts")), old, "n={n}");
         }
@@ -3266,7 +3266,7 @@ mod tests {
         assert_eq!(v580_secs_to_u64(Some(&json!(" 3000 "))), 3000);
         assert_eq!(v580_secs_to_u64(Some(&json!(3000.5))), 3000);
         for f in [0.9_f64, 1.0, 7.25, 100.9, 1_800_000_000.75] {
-            let v = json!(f);
+            let v = json!({ "ts": f });
             let old = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
             assert_eq!(v580_secs_to_u64(v.get("ts")), old, "f={f}");
         }
