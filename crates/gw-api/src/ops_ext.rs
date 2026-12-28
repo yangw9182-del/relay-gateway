@@ -65,6 +65,13 @@ fn budget_alert_window(cooldown_secs: u64) -> u64 {
     }
 }
 
+/// v0.2.573：通知目标字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
+/// 常规输入结果与旧写法 `raw.trim()` 逐字节相同；双 BOM 只剥一层，第二个 BOM 保留。
+fn trim_ops_target(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 /// v0.2.551：Telegram Bot 发送地址归一。
 ///
 /// - `telegram_bot` 支持三种写法：`<token>`、`bot<token>`、完整 `http(s)://...` 地址；
@@ -72,7 +79,8 @@ fn budget_alert_window(cooldown_secs: u64) -> u64 {
 /// - 完整地址去掉末尾多余斜杠，`scheme://` 自身斜杠保留，避免拼出 `//sendMessage`；
 /// - `bot` 前缀只剥一层（旧 `trim_start_matches("bot")` 会把 `botbot...` 全剥掉）。
 fn telegram_url(raw: &str) -> String {
-    let base = raw.trim();
+    // v0.2.573：先走 trim_ops_target（去空白 + 仅剥一层前导 BOM），常规 token/地址逐字节不变。
+    let base = trim_ops_target(raw);
     let lower = base.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let scheme_end = base.find("://").map(|i| i + 3);
@@ -149,7 +157,7 @@ impl OpsExtStore {
             && cfg.telegram_bot.is_empty()
             && cfg.telegram_chat_id.is_empty()
             && cfg.otlp_endpoint.is_empty()
-            && cfg.oidc_trusted_issuer.trim().is_empty()
+            && trim_ops_target(&cfg.oidc_trusted_issuer).is_empty()
             && !(cfg.monthly_budget_usd.is_finite() && cfg.monthly_budget_usd > 0.0);
         if is_empty {
             if self.path.exists() {
@@ -173,58 +181,58 @@ impl OpsExtStore {
     pub async fn send_alert(&self, client: &Client, title: &str, body: &str) -> Result<Vec<Value>, String> {
         let cfg = self.config();
         let mut results = Vec::new();
-        if !cfg.bark_url.trim().is_empty() {
+        if !trim_ops_target(&cfg.bark_url).is_empty() {
             let url = format!(
                 "{}/{}/{}",
-                cfg.bark_url.trim().trim_end_matches('/'),
+                trim_ops_target(&cfg.bark_url).trim_end_matches('/'),
                 gw_runtime::trae_auth::url_encode(title),
                 gw_runtime::trae_auth::url_encode(body)
             );
             let ok = client.get(&url).send().await.is_ok_and(|r| r.status().is_success());
             results.push(json!({"channel": "bark", "ok": ok}));
         }
-        if !cfg.feishu_webhook.trim().is_empty() {
+        if !trim_ops_target(&cfg.feishu_webhook).is_empty() {
             let ok = client
-                .post(cfg.feishu_webhook.trim())
+                .post(trim_ops_target(&cfg.feishu_webhook))
                 .json(&json!({"msg_type":"text","content":{"text": format!("[{title}]\n{body}")}}))
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
             results.push(json!({"channel": "feishu", "ok": ok}));
         }
-        if !cfg.dingtalk_webhook.trim().is_empty() {
+        if !trim_ops_target(&cfg.dingtalk_webhook).is_empty() {
             let ok = client
-                .post(cfg.dingtalk_webhook.trim())
+                .post(trim_ops_target(&cfg.dingtalk_webhook))
                 .json(&json!({"msgtype":"text","text":{"content": format!("[{title}]\n{body}")}}))
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
             results.push(json!({"channel": "dingtalk", "ok": ok}));
         }
-        if !cfg.wecom_webhook.trim().is_empty() {
+        if !trim_ops_target(&cfg.wecom_webhook).is_empty() {
             let ok = client
-                .post(cfg.wecom_webhook.trim())
+                .post(trim_ops_target(&cfg.wecom_webhook))
                 .json(&json!({"msgtype":"text","text":{"content": format!("[{title}]\n{body}")}}))
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
             results.push(json!({"channel": "wecom", "ok": ok}));
         }
-        if !cfg.generic_webhook.trim().is_empty() {
+        if !trim_ops_target(&cfg.generic_webhook).is_empty() {
             let ok = client
-                .post(cfg.generic_webhook.trim())
+                .post(trim_ops_target(&cfg.generic_webhook))
                 .json(&json!({"title": title, "text": body, "body": body, "content": body}))
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
             results.push(json!({"channel": "webhook", "ok": ok}));
         }
-        if !cfg.telegram_bot.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty() {
+        if !trim_ops_target(&cfg.telegram_bot).is_empty() && !trim_ops_target(&cfg.telegram_chat_id).is_empty() {
             let url = telegram_url(&cfg.telegram_bot);
             let ok = client
                 .post(&url)
                 .json(&json!({
-                    "chat_id": cfg.telegram_chat_id.trim(),
+                    "chat_id": trim_ops_target(&cfg.telegram_chat_id),
                     "text": format!("[{title}]\n{body}"),
                     "disable_web_page_preview": true,
                 }))
@@ -411,7 +419,7 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
 mod tests {
     use super::{
         budget_alert_should_fire, budget_alert_window, oidc_exp_unix, ops_ext_source, telegram_url,
-        validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
+        trim_ops_target, validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
     };
     use base64::Engine as _;
     use serde_json::json;
@@ -644,6 +652,75 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
             .count();
         assert_eq!(corrupt_after, 1, "损坏 JSON 仍应另存留证");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.573：通知目标字段（webhook / chat_id / telegram_bot）单 BOM 归一 ----------
+
+    #[test]
+    fn v573_trim_ops_target_strips_single_bom_and_keeps_plain_inputs() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层 → 再 trim。
+        // 常规输入：无 BOM 时与旧写法 raw.trim() 逐字节一致。
+        assert_eq!(trim_ops_target("https://open.feishu.cn/hook/x"), "https://open.feishu.cn/hook/x");
+        assert_eq!(trim_ops_target("  https://open.feishu.cn/hook/x \t\n"), "https://open.feishu.cn/hook/x");
+        assert_eq!(trim_ops_target("123:ABC"), "123:ABC");
+        assert_eq!(trim_ops_target("  -100123  "), "-100123");
+        assert_eq!(trim_ops_target(""), "");
+        assert_eq!(trim_ops_target("   \t\r\n"), "");
+        // 单个前导 BOM：剥掉后取到目标；被空白包住的 BOM 同样剥掉。
+        assert_eq!(trim_ops_target("\u{feff}https://hook.example/a"), "https://hook.example/a");
+        assert_eq!(trim_ops_target(" \u{feff} 123:ABC \n"), "123:ABC");
+        // 仅 BOM / BOM+空白 → 空串（调用方按未配置处理，不发请求）。
+        assert_eq!(trim_ops_target("\u{feff}"), "");
+        assert_eq!(trim_ops_target("  \u{feff}\t"), "");
+        // 只剥一层：双 BOM 剩一个 BOM（非空且在第二层，不静默吞掉）。
+        assert_eq!(trim_ops_target("\u{feff}\u{feff}123:ABC"), "\u{feff}123:ABC");
+        assert_eq!(trim_ops_target(" \u{feff} \u{feff}x "), "\u{feff}x");
+        // 中间的 BOM 不属于前导，原样保留。
+        assert_eq!(trim_ops_target("https://a\u{feff}b"), "https://a\u{feff}b");
+        // 接线：telegram_url 先走 trim_ops_target，带 BOM 的 token 与去 BOM 后同结果。
+        assert_eq!(
+            telegram_url("\u{feff}bot123:ABC "),
+            telegram_url("bot123:ABC")
+        );
+        assert_eq!(
+            telegram_url("\u{feff}123:ABC"),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+        // 双 BOM 经 telegram_url 只剩一层被剥：第二个 BOM 留在 token 里（不吞数据）。
+        assert_eq!(
+            telegram_url("\u{feff}\u{feff}123:ABC"),
+            "https://api.telegram.org/bot\u{feff}123:ABC/sendMessage"
+        );
+        // 常规完整地址仍逐字节不变。
+        assert_eq!(
+            telegram_url("https://api.telegram.org/bot123:ABC"),
+            "https://api.telegram.org/bot123:ABC/sendMessage"
+        );
+    }
+
+    #[test]
+    fn v573_save_treats_bom_only_oidc_issuer_as_unset() {
+        // 算式：is_empty 判定中 oidc_trusted_issuer 先走 trim_ops_target；
+        // 仅 BOM / BOM+空白归一为空 → 视作未配置，不落 ops_ext.json。
+        let dir = std::env::temp_dir().join(format!("gw_ops_ext_v573_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = OpsExtStore::open_lazy(&dir);
+        let mut cfg = OpsNotifyConfig::default();
+        cfg.oidc_trusted_issuer = "\u{feff}  ".into();
+        store.save(cfg).unwrap();
+        assert!(!dir.join("ops_ext.json").exists());
+        assert_eq!(store.config().oidc_trusted_issuer, "");
+        // 真实 issuer（即使带一个前导 BOM）仍被保留并落盘。
+        let mut keep = OpsNotifyConfig::default();
+        keep.oidc_trusted_issuer = "\u{feff}https://token.actions.githubusercontent.com".into();
+        store.save(keep).unwrap();
+        assert!(dir.join("ops_ext.json").is_file());
+        let reopened = OpsExtStore::open_lazy(&dir);
+        assert_eq!(
+            reopened.config().oidc_trusted_issuer,
+            "\u{feff}https://token.actions.githubusercontent.com"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

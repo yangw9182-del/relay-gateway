@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.573：图表第七十七轮低风险打磨（复核 v0.2.572 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.572 未回退：detail_note_budget（约 L1826）、health_top_h（约 L1838）、foot_rate_pct（约 L1849）、geo_bar_fill_w（约 L1861）均在原位、行为不变；
+//! - kpi 瓦片标题 / 提示行宽度预算抽成纯函数 kpi_title_budget / kpi_hint_budget：max(cw − off, 8)，off 为标题 63（芯片左缘 cw − 44、气口 4、左起 15）/ 提示 42；
+//!   cw 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）；kpi 两处改走该函数，常规有限 cw 逐位不变；
+//! - hero 地址 / 入口密钥芯片可用宽抽成纯函数 hero_chip_avail：max(avail, 16)；avail 非有限或结果非有限回落 16px
+//!   （旧式 NaN 经 max 透传 NaN 芯片可用宽带进 chip 宽与后续裁剪）；hero 两处内联式统一走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 2 项 v573_kpi_title_and_hint_budget_bounds / v573_hero_chip_avail_bounds，不引入 egui 运行期依赖。
 //! v0.2.572：图表第七十六轮低风险打磨（复核 v0.2.571 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.571 未回退：detail_cell_budget（约 L1782）、health_top_hit_hh（约 L1793）均在原位、行为不变；
 //! - traffic 明细空行态 / 行尾脚注宽度预算抽成纯函数 detail_note_budget：max(body_w − 16, 8)；body_w 非有限或结果非有限回落 8px
@@ -726,10 +733,12 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let l2w = pt::tw(p, lab2, &lf);
     // v0.2.534：极窄卡（可用宽 < 80px，w < ~156px）下旧式 `.max(80.0)` 会把地址 / 密钥芯片撑出 left_max 与卡片右缘；
     // 可用宽不足 80 时下限 80 → 16（可用宽 ≥ 80 时旧式 min(实测宽 + 42, 可用宽) 逐像素不变）。
-    let ep_avail: f32 = (left_max - lx - l1w - 16.0).max(16.0);
+    // v0.2.573：芯片可用宽走纯函数 hero_chip_avail（常规有限输入逐位不变；非有限回落 16px）。
+    let ep_avail: f32 = hero_chip_avail(left_max - lx - l1w - 16.0);
     let ep_w = (pt::tw(p, &ep, &mf) + 42.0).min(ep_avail);
     let kf = if raw_key.is_empty() { pt::ui_font(11.5) } else { mf.clone() };
-    let key_avail: f32 = (left_max - lx - l2w - 16.0).max(16.0);
+    // v0.2.573：芯片可用宽走纯函数 hero_chip_avail（常规有限输入逐位不变；非有限回落 16px）。
+    let key_avail: f32 = hero_chip_avail(left_max - lx - l2w - 16.0);
     let key_w = (pt::tw(p, &key_txt, &kf) + 42.0).min(key_avail);
     let chip1_x = lx + l1w + 8.0;
     let gap_chips = 14.0;
@@ -1165,7 +1174,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         // 常规宽度预算 ≥ 标题实测宽，结果与原排版一致。
         // v0.2.537：极窄瓦片（cw < 82px，标题预算下限 8px）下 fit_text 保底「单字 + …」约 21px 仍会越出右缘 / 压到图标芯片 →
         // 截断结果按实测宽复检，仍超预算则省略标题；常规宽度（预算 ≥ 21px 且截断结果放得下）像素不变。
-        let lab_budget = (ib.min.x - 4.0 - (draw.min.x + 15.0)).max(8.0);
+        // v0.2.573：标题预算走纯函数 kpi_title_budget（常规有限 cw 逐位不变；非有限回落 8px）。
+        let lab_budget: f32 = kpi_title_budget(cw);
         let lab_f = pt::bold_font(11.5);
         let lab_raw = fit_text(p, label, lab_budget, &lab_f);
         let lab_show: String = if pt::tw(p, &lab_raw, &lab_f) <= lab_budget { lab_raw } else { String::new() };
@@ -1229,7 +1239,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         // v0.2.524：提示行可用宽下限 8px（旧式 cw < 42px 时为负预算），极窄瓦片不再把 fit_text 喂进负宽。
         // v0.2.538：极窄瓦片（cw < 62px，提示预算 8–20px）下 fit_text 保底「单字 + …」约 21px 仍会越出瓦片右缘 →
         // 截断结果按实测宽复检，仍超预算则省略提示行；常规宽度（预算 ≥ 21px 且截断结果放得下）像素不变。
-        let hint_budget: f32 = (cw - 42.0).max(8.0);
+        // v0.2.573：提示预算走纯函数 kpi_hint_budget（常规有限 cw 逐位不变；非有限回落 8px）。
+        let hint_budget: f32 = kpi_hint_budget(cw);
         let hint_raw = fit_text(p, hint, hint_budget, &hf);
         let hint_show: String = if pt::tw(p, &hint_raw, &hf) <= hint_budget { hint_raw } else { String::new() };
         let hy = draw.max.y - 19.0;
@@ -1857,6 +1868,40 @@ fn geo_bar_fill_w(track_w: f32, n: f64, mx: f64) -> f32 {
     }
     let w = (track_w * frac).max(2.5);
     if w.is_finite() { w } else { 0.0 }
+}
+
+/// v0.2.573：kpi 瓦片标题宽度预算（纯逻辑，便于极窄瓦片回归）—— max(cw − 63, 8)；
+/// 推导：图标芯片左缘 ib.min.x = draw.min.x + cw − 44（芯片 30 + 右边距 14），标题预算 = ib.min.x − 4 − (draw.min.x + 15) = cw − 63；
+/// cw 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）。
+/// 常规有限 cw 与 kpi 旧内联 `(ib.min.x − 4 − (draw.min.x + 15)).max(8)`（= cw − 63 下限 8）逐位一致。
+fn kpi_title_budget(cw: f32) -> f32 {
+    if !cw.is_finite() {
+        return 8.0;
+    }
+    let b = (cw - 63.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.573：kpi 瓦片提示行宽度预算（纯逻辑，便于极窄瓦片回归）—— max(cw − 42, 8)；
+/// cw 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算、+Inf 把无限预算带进 fit_text 与实测宽复检）。
+/// 常规有限 cw 与 kpi 旧内联 `(cw − 42).max(8)` 逐位一致。
+fn kpi_hint_budget(cw: f32) -> f32 {
+    if !cw.is_finite() {
+        return 8.0;
+    }
+    let b = (cw - 42.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.573：hero 地址 / 入口密钥芯片可用宽（纯逻辑，便于极窄卡回归）——
+/// avail 为「left_max − lx − 标签宽 − 16」；非有限或结果非有限回落 16px（旧式 max(avail, 16) 对 NaN 透传 NaN，
+/// 把 NaN 芯片宽带进芯片矩形与 chips_total 折行判定）；常规有限 avail 与 hero 两处旧内联逐位一致。
+fn hero_chip_avail(avail: f32) -> f32 {
+    if !avail.is_finite() {
+        return 16.0;
+    }
+    let a = avail.max(16.0);
+    if a.is_finite() { a } else { 16.0 }
 }
 
 /// v0.2.562：ops 网格列数（纯逻辑，便于单测）—— 可用宽 ≥ 880 → 6 列、≥ 560 → 3 列、其余 2 列；NaN 比较恒 false 回落 2 列。
@@ -4965,5 +5010,66 @@ mod tests {
         assert_eq!(geo_bar_fill_w(f32::MAX, f64::MAX, f64::MAX), f32::MAX);
         assert_eq!(geo_bar_fill_w(10.0, 1e-30, 1.0), 2.5);
         assert_eq!(geo_bar_fill_w(f32::MAX, 1.0, 1e-45), f32::MAX);
+    }
+
+    #[test]
+    fn v573_kpi_title_and_hint_budget_bounds() {
+        // kpi_title_budget：常规有限 cw —— 200 − 63 = 137；120 − 63 = 57；71 − 63 = 8 恰在下限；
+        // 100.5 − 63 = 37.5 原样；70.5 − 63 = 7.5 夹到 8。
+        assert_eq!(kpi_title_budget(200.0), 137.0);
+        assert_eq!(kpi_title_budget(120.0), 57.0);
+        assert_eq!(kpi_title_budget(71.0), 8.0);
+        assert_eq!(kpi_title_budget(100.5), 37.5);
+        assert_eq!(kpi_title_budget(70.5), 8.0);
+        // 极窄 / 负宽：63 − 63 = 0 夹到 8；20 − 63 = −43 夹到 8；0 → −63 夹到 8；−5 → −68 夹到 8。
+        assert_eq!(kpi_title_budget(63.0), 8.0);
+        assert_eq!(kpi_title_budget(20.0), 8.0);
+        assert_eq!(kpi_title_budget(0.0), 8.0);
+        assert_eq!(kpi_title_budget(-5.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(kpi_title_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 63 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(kpi_title_budget(f32::MAX), f32::MAX);
+        assert_eq!(kpi_title_budget(-f32::MAX), 8.0);
+
+        // kpi_hint_budget：常规有限 cw —— 200 − 42 = 158；120 − 42 = 78；50 − 42 = 8 恰在下限；49.5 − 42 = 7.5 夹到 8。
+        assert_eq!(kpi_hint_budget(200.0), 158.0);
+        assert_eq!(kpi_hint_budget(120.0), 78.0);
+        assert_eq!(kpi_hint_budget(50.0), 8.0);
+        assert_eq!(kpi_hint_budget(49.5), 8.0);
+        // 极窄 / 负宽：42 − 42 = 0 夹到 8；20 − 42 = −22 夹到 8；0 → −42 夹到 8；−5 → −47 夹到 8。
+        assert_eq!(kpi_hint_budget(42.0), 8.0);
+        assert_eq!(kpi_hint_budget(20.0), 8.0);
+        assert_eq!(kpi_hint_budget(0.0), 8.0);
+        assert_eq!(kpi_hint_budget(-5.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(kpi_hint_budget(v), 8.0);
+        }
+        // 极值有限：f32::MAX − 42 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
+        assert_eq!(kpi_hint_budget(f32::MAX), f32::MAX);
+        assert_eq!(kpi_hint_budget(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v573_hero_chip_avail_bounds() {
+        // hero_chip_avail：常规有限 —— 300 原样；40 原样；16 恰在下限 16；15.5 夹到 16；0 夹到 16；−8 夹到 16。
+        assert_eq!(hero_chip_avail(300.0), 300.0);
+        assert_eq!(hero_chip_avail(40.0), 40.0);
+        assert_eq!(hero_chip_avail(16.0), 16.0);
+        assert_eq!(hero_chip_avail(15.5), 16.0);
+        assert_eq!(hero_chip_avail(0.0), 16.0);
+        assert_eq!(hero_chip_avail(-8.0), 16.0);
+        // 小数：80.25 原样（≥ 16）。
+        assert_eq!(hero_chip_avail(80.25), 80.25);
+        // 非有限：NaN / ±Inf 一律回落 16px（旧式 NaN 经 max 透传 NaN）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(hero_chip_avail(v), 16.0);
+        }
+        // 极值有限：f32::MAX 原样；−f32::MAX 夹到 16。
+        assert_eq!(hero_chip_avail(f32::MAX), f32::MAX);
+        assert_eq!(hero_chip_avail(-f32::MAX), 16.0);
     }
 }

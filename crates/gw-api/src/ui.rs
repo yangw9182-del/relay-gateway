@@ -71,12 +71,18 @@ fn content_type(path: &str) -> String {
     }
 }
 
+/// v0.2.573：剥掉单个前导 UTF-8 BOM（`\u{feff}`）；无 BOM 的常规输入逐字节原样返回。
+fn strip_ui_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 /// 该 MIME essence 是否属于需要显式声明 UTF-8 的文本类资源。
 ///
 /// v0.2.540：比较前统一转 ASCII 小写，避免任何来源的大小写差异漏判。
 fn is_textual_mime(base: &str) -> bool {
     // v0.2.561：先去掉首尾空白再转 ASCII 小写，避免来源带换行/空格的 MIME 漏判文本类。
-    let lower = base.trim().to_ascii_lowercase();
+    // v0.2.573：trim 后仅剥一层前导 BOM 再 trim 一次；常规输入逐字节不变。
+    let lower = strip_ui_bom(base.trim()).trim().to_ascii_lowercase();
     lower.starts_with("text/")
         || lower.ends_with("javascript")
         || lower.ends_with("json")
@@ -92,7 +98,8 @@ fn is_textual_mime(base: &str) -> bool {
 fn should_fallback_to_index(path: &str) -> bool {
     // v0.2.564：先去掉首尾空白（以及多余前导 `/`）再判扩展名与 `assets/` 前缀，
     // 避免带空白包裹的 `" assets/chunk "` 或 `" settings.html "` 被误判；常规路径逐字节不变。
-    let p = path.trim().trim_start_matches('/');
+    // v0.2.573：trim 后仅剥一层前导 BOM 再 trim，带 BOM 的 `assets/` 路径同样不回落首页。
+    let p = strip_ui_bom(path.trim()).trim().trim_start_matches('/');
     let lower = p.to_ascii_lowercase();
     !p.contains('.') && !lower.starts_with("assets/")
 }
@@ -189,6 +196,59 @@ mod tests {
         // 常规无空白输入结果不变。
         assert!(should_fallback_to_index("settings"));
         assert!(should_fallback_to_index("assets"));
+        assert!(!should_fallback_to_index("assets/app.js"));
+    }
+
+    // ---- v0.2.573：strip_ui_bom 只剥单个前导 BOM；MIME 与回落判定容忍前导 BOM ----
+
+    #[test]
+    fn v573_strip_ui_bom_only_removes_one_leading_bom() {
+        // 算式：strip_prefix('\u{feff}')，仅剥一层。
+        assert_eq!(strip_ui_bom("text/html"), "text/html");
+        assert_eq!(strip_ui_bom(""), "");
+        assert_eq!(strip_ui_bom("\u{feff}text/html"), "text/html");
+        // 只剥一层：双 BOM 剩一个 BOM。
+        assert_eq!(strip_ui_bom("\u{feff}\u{feff}text/html"), "\u{feff}text/html");
+        // 前导空白不在本函数处理范围（调用方先 trim）；中间 BOM 不动。
+        assert_eq!(strip_ui_bom(" \u{feff}x"), " \u{feff}x");
+        assert_eq!(strip_ui_bom("a\u{feff}b"), "a\u{feff}b");
+    }
+
+    #[test]
+    fn v573_mime_and_fallback_tolerate_single_leading_bom() {
+        // is_textual_mime：trim → 剥一层 BOM → trim → ASCII 小写，再按旧规则判定。
+        assert!(is_textual_mime("\u{feff}text/html"));
+        assert!(is_textual_mime(" \u{feff}Application/JSON \n"));
+        assert!(is_textual_mime("\u{feff}\timage/svg+xml"));
+        // 双 BOM：第二层 BOM 留在串首 → 不再以 text/ 开头 → false；
+        // 但后缀匹配不受串首 BOM 影响，`application/json` 仍以 json 结尾 → true。
+        assert!(!is_textual_mime("\u{feff}\u{feff}text/html"));
+        assert!(is_textual_mime("\u{feff}\u{feff}application/json"));
+        // 仅 BOM / BOM+空白 → 空串 → false。
+        assert!(!is_textual_mime("\u{feff}"));
+        assert!(!is_textual_mime(" \u{feff} "));
+        // 非文本 MIME 即使带 BOM 仍为 false；常规输入不变。
+        assert!(!is_textual_mime("\u{feff}image/png"));
+        assert!(is_textual_mime("text/css"));
+        assert!(!is_textual_mime("application/octet-stream"));
+
+        // should_fallback_to_index：BOM 不算扩展名里的 '.'，也不阻断 assets/ 前缀判定。
+        assert!(should_fallback_to_index("\u{feff}settings"));
+        assert!(should_fallback_to_index(" \u{feff} settings "));
+        assert!(!should_fallback_to_index("\u{feff}assets/chunk"));
+        assert!(!should_fallback_to_index("\u{feff} /Assets/chunk"));
+        assert!(!should_fallback_to_index("\u{feff}settings.html"));
+        // 双 BOM 时第二层 BOM 留在路径里：不含 '.'，也不以小写 "assets/" 开头
+        // （首字符是 U+FEFF 而不是 'a'）→ 按旧口径回落 true；带 '.' 的仍 false。
+        // 单 BOM 的 `assets/` 路径已在上面断言为 false（不回落），此处对照双 BOM 不吞第二层。
+        assert!(should_fallback_to_index("\u{feff}\u{feff}settings"));
+        assert!(should_fallback_to_index("\u{feff}\u{feff}assets/chunk"));
+        assert!(!should_fallback_to_index("\u{feff}\u{feff}assets/chunk.js"));
+        // 仅 BOM / BOM+空白：p 为空串 → 回落 true（与 "   " 旧口径一致）。
+        assert!(should_fallback_to_index("\u{feff}"));
+        assert!(should_fallback_to_index("  \u{feff}  "));
+        // 常规路径逐字节不变。
+        assert!(should_fallback_to_index("settings"));
         assert!(!should_fallback_to_index("assets/app.js"));
     }
 }

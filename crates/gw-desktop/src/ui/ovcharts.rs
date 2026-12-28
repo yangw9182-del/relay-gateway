@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.573：图表第七十七轮低风险打磨（复核 v0.2.572 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.572 未回退：vbar_x_lab_budget（约 L1323）、donut_main_sz（约 L1334）、vbar_top_rr（约 L1348）、badge_budget（约 L1359）均在原位、行为不变；
+//! - 柱状图（vbar）柱顶圆角帽高抽成纯函数 vbar_cap_h：min(rr × 1.1, h × 0.5) 下限 1.0px；rr / h 非有限或结果非有限回落 1.0px
+//!   （旧式 NaN 经 min / max 透传 NaN 帽高带进渐变网格顶边与圆角帽矩形）；vbar 渐变顶边与圆角帽两处重复内联统一走该函数，常规有限输入逐位不变；
+//! - 环形图（donut）中心主 / 副读数纵向偏移量抽成纯函数 donut_center_off：(radius × k).clamp(lo, hi)；
+//!   radius / k / lo / hi 非有限、lo > hi 或结果非有限回落 lo（非有限则 0）（旧式 NaN 经 clamp 透传 NaN 偏移带进中心读数 y 坐标）；
+//!   donut 主读数（0.10 夹 2–5）/ 副读数（0.34 夹 9–14）两处改走该函数，常规有限半径逐位不变；
+//! - 新增纯逻辑单测 1 项 v573_vbar_cap_h_and_donut_center_off_bounds，不引入 egui 运行期依赖。
 //! v0.2.572：图表第七十六轮低风险打磨（复核 v0.2.571 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.571 未回退：chart_w_cap（约 L1290）、donut_inner_w（约 L1301）均在原位、行为不变；
 //! - 柱状图（vbar）X 轴标签截断预算抽成纯函数 vbar_x_lab_budget：max(budget − 2, 8)；budget 非有限或结果非有限回落 8px
@@ -1806,6 +1814,17 @@ fn vbar_bar_w(slot: f32) -> f32 {
     (slot * 0.58).clamp((slot * 0.92).min(3.0), 22.0)
 }
 
+/// v0.2.573：柱顶圆角帽高（纯逻辑，便于退化柱宽 / 柱高回归）—— min(rr × 1.1, h × 0.5) 下限 1.0px；
+/// rr / h 非有限或结果非有限回落 1.0px（旧式 NaN 经 min / max 透传 NaN 帽高，带进渐变网格顶边与圆角帽矩形）；
+/// 常规有限输入（调用方仅在 h > 1.5 时调用）与 vbar 两处旧内联 `(rr * 1.1).min(h * 0.5).max(1.0)` 逐位一致。
+fn vbar_cap_h(rr: f32, h: f32) -> f32 {
+    if !rr.is_finite() || !h.is_finite() {
+        return 1.0;
+    }
+    let c = (rr * 1.1).min(h * 0.5).max(1.0);
+    if c.is_finite() { c } else { 1.0 }
+}
+
 pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize {
     if rows.is_empty() || rect.height() < 40.0 || rect.width() < 60.0 {
         return 0;
@@ -2040,7 +2059,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             // 柱体三段渐变：底部向底色淡出（玻璃柱底），顶部鲜亮
             // v0.2.516：渐变网格的顶边此前从 br.min.y 起绘，直角顶角会从圆角顶帽两侧露出 1–2px 彩色尖角；
             // 改为从顶帽下沿（top_clip）起绘渐变，顶帽纯色圆角完全盖住柱顶，底部圆角端帽照旧叠加（几何位置不变）。
-            let top_clip = if h > 1.5 { (rr * 1.1).min(h * 0.5).max(1.0) } else { 0.0 };
+            // v0.2.573：帽高走纯函数 vbar_cap_h（常规有限输入逐位不变；非有限回落 1.0px）。
+            let top_clip = if h > 1.5 { vbar_cap_h(rr, h) } else { 0.0 };
             {
                 let mut m = egui::epaint::Mesh::default();
                 let i0 = m.vertices.len() as u32;
@@ -2068,7 +2088,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             }
             // 顶部圆角帽（纯色渐亮，避免尖角）与顶部高光帽
             if h > 1.5 {
-                let cap_h = (rr * 1.1).min(h * 0.5).max(1.0);
+                // v0.2.573：帽高走纯函数 vbar_cap_h（与渐变顶边同源，常规有限输入逐位不变）。
+                let cap_h = vbar_cap_h(rr, h);
                 fill_box(p, Rect::from_min_size(br.min, Vec2::new(bw, cap_h)), cr, pt::a(c_top, dim_k));
                 let cap_a = if dimmed { 0.24 + (0.86 - 0.24) * hv } else { 0.62 + (0.86 - 0.62) * hv };
                 top_cap(p, br, cap_a);
@@ -2449,6 +2470,17 @@ fn donut_hover_pct(total: f64, share: f64) -> f32 {
     }
 }
 
+/// v0.2.573：环形图中心主 / 副读数纵向偏移量（纯逻辑，便于极半径退化回归）—— (radius × k) 夹在 [lo, hi]；
+/// radius / k / lo / hi 任一非有限、lo > hi 或结果非有限回落 lo（非有限则 0）（旧式 NaN 经 clamp 透传 NaN 偏移，带进中心读数 y 坐标）；
+/// 常规有限输入与 donut 主读数（radius × 0.10，夹 2–5）/ 副读数（radius × 0.34，夹 9–14）两处旧内联逐位一致。
+fn donut_center_off(radius: f32, k: f32, lo: f32, hi: f32) -> f32 {
+    if !radius.is_finite() || !k.is_finite() || !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    let off = (radius * k).clamp(lo, hi);
+    if off.is_finite() { off } else { lo }
+}
+
 /// 环形图：底部全集环 + 平涂分段 + 圆角端点发光帽 + 中心大读数 / 小副文；悬停某段时该段加亮并在中心切换显示段值。
 pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f64, Color32)], center_main: &str, center_sub: &str, col: &Colors) {
     let dark = col.dark;
@@ -2717,8 +2749,9 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     // 按内圆可用宽（内径 × 0.90）自动缩放字号并裁剪，小半径环也不溢出；主/副文统一基线与行距。
     // v0.2.571：内圆可用宽走纯函数 donut_inner_w（常规有限半径逐位不变；非有限 / 溢出回落 16px）。
     let inner_w = donut_inner_w(radius, sw);
-    let cy_main = center.y - (radius * 0.10).clamp(2.0, 5.0);
-    let cy_sub = center.y + (radius * 0.34).clamp(9.0, 14.0);
+    // v0.2.573：主 / 副读数纵向偏移走纯函数 donut_center_off（常规有限半径逐位不变；非有限回落下限）。
+    let cy_main = center.y - donut_center_off(radius, 0.10, 2.0, 5.0);
+    let cy_sub = center.y + donut_center_off(radius, 0.34, 9.0, 14.0);
     // 主读数（未悬停时）：alpha = 1 - hov_vis，向上微移淡出
     let main_a = (1.0 - hov_vis).clamp(0.0, 1.0);
     if main_a > 0.01 {
@@ -5334,5 +5367,64 @@ mod tests {
         // 极值有限：f32::MAX − 2 = f32::MAX 仍有限 → 原样；−f32::MAX 夹到 8。
         assert_eq!(vbar_x_lab_budget(f32::MAX), f32::MAX);
         assert_eq!(vbar_x_lab_budget(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v573_vbar_cap_h_and_donut_center_off_bounds() {
+        // vbar_cap_h：常规有限 —— rr 3.84、h 100 → min(4.224, 50.0) = 4.224；rr 5.0、h 100 → min(5.5, 50.0) = 5.5；
+        // rr 1.0、h 100 → min(1.1, 50.0) = 1.1；rr 0.5、h 100 → min(0.55, 50.0) = 0.55 夹到下限 1.0。
+        assert!((vbar_cap_h(3.84, 100.0) - 4.224).abs() < 1e-4);
+        assert_eq!(vbar_cap_h(5.0, 100.0), 5.5);
+        assert!((vbar_cap_h(1.0, 100.0) - 1.1).abs() < 1e-5);
+        assert_eq!(vbar_cap_h(0.5, 100.0), 1.0);
+        // 极矮柱：h × 0.5 主导 —— rr 5.0、h 4 → min(5.5, 2.0) = 2.0；rr 5.0、h 3 → min(5.5, 1.5) = 1.5；
+        // rr 5.0、h 2 → min(5.5, 1.0) = 1.0；rr 5.0、h 1 → min(5.5, 0.5) = 0.5 夹到 1.0；rr 5.0、h 0 → 0 夹到 1.0。
+        assert_eq!(vbar_cap_h(5.0, 4.0), 2.0);
+        assert_eq!(vbar_cap_h(5.0, 3.0), 1.5);
+        assert_eq!(vbar_cap_h(5.0, 2.0), 1.0);
+        assert_eq!(vbar_cap_h(5.0, 1.0), 1.0);
+        assert_eq!(vbar_cap_h(5.0, 0.0), 1.0);
+        // 负柱高：rr 5.0、h −10 → min(5.5, −5.0) = −5.0 原样（调用方仅在 h > 1.5 时调用）。
+        assert_eq!(vbar_cap_h(5.0, -10.0), -5.0);
+        // 非有限：rr 或 h 任一 NaN / ±Inf 一律回落 1.0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(vbar_cap_h(v, 100.0), 1.0);
+            assert_eq!(vbar_cap_h(5.0, v), 1.0);
+        }
+        // 极值有限：rr = f32::MAX → rr × 1.1 溢出 +Inf → min(+Inf, h × 0.5) = h × 0.5，h 100 → 50.0；
+        // rr = 5.0、h = f32::MAX → min(5.5, +Inf) = 5.5；rr = −f32::MAX → −Inf 经 min 得 −Inf → clamp 下限 1.0；
+        // h = −f32::MAX → h × 0.5 ≈ −1.7e38 仍有限，min(5.5, −1.7e38) 原样 → 夹到下限 1.0。
+        assert_eq!(vbar_cap_h(f32::MAX, 100.0), 50.0);
+        assert_eq!(vbar_cap_h(5.0, f32::MAX), 5.5);
+        assert_eq!(vbar_cap_h(-f32::MAX, 100.0), 1.0);
+        assert_eq!(vbar_cap_h(5.0, -f32::MAX), 1.0);
+
+        // donut_center_off：常规有限 —— radius 50、主读数 k 0.10 → 5.0 恰在 2–5 上限；radius 30、k 0.10 → 3.0；
+        // radius 20、k 0.10 → 2.0 恰在下限；radius 10、k 0.10 → 1.0 夹到下限 2.0。
+        assert_eq!(donut_center_off(50.0, 0.10, 2.0, 5.0), 5.0);
+        assert!((donut_center_off(30.0, 0.10, 2.0, 5.0) - 3.0).abs() < 1e-5);
+        assert_eq!(donut_center_off(20.0, 0.10, 2.0, 5.0), 2.0);
+        assert_eq!(donut_center_off(10.0, 0.10, 2.0, 5.0), 2.0);
+        // 副读数 k 0.34、夹 9–14 —— radius 50 → 17.0 夹到 14.0；radius 30 → 10.2 原样；radius 20 → 6.8 夹到 9.0；
+        // radius 40 → 13.6 原样（上限 14.0 内）；radius 50、k 0.34 → 14.0。
+        assert_eq!(donut_center_off(50.0, 0.34, 9.0, 14.0), 14.0);
+        assert!((donut_center_off(30.0, 0.34, 9.0, 14.0) - 10.2).abs() < 1e-5);
+        assert_eq!(donut_center_off(20.0, 0.34, 9.0, 14.0), 9.0);
+        assert!((donut_center_off(40.0, 0.34, 9.0, 14.0) - 13.6).abs() < 1e-5);
+        // 负半径：−30 × 0.10 = −3.0 夹到下限 2.0。
+        assert_eq!(donut_center_off(-30.0, 0.10, 2.0, 5.0), 2.0);
+        // 非有限：radius / k / lo / hi 任一 NaN / ±Inf 回落 lo（lo 非有限则 0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(donut_center_off(v, 0.10, 2.0, 5.0), 2.0);
+            assert_eq!(donut_center_off(30.0, v, 2.0, 5.0), 2.0);
+            assert_eq!(donut_center_off(30.0, 0.10, v, 5.0), 0.0);
+            assert_eq!(donut_center_off(30.0, 0.10, 2.0, v), 2.0);
+            assert_eq!(donut_center_off(v, 0.10, 9.0, 14.0), 9.0);
+        }
+        // 反向区间 lo > hi：5 > 2 → 回落 lo = 5.0。
+        assert_eq!(donut_center_off(30.0, 0.10, 5.0, 2.0), 5.0);
+        // 极值有限 / 溢出：radius = f32::MAX、k = f32::MAX → 乘积 +Inf → clamp(lo, hi) 上限 hi（Rust f32::clamp 对 +Inf 得 hi）。
+        assert_eq!(donut_center_off(f32::MAX, 0.10, 2.0, 5.0), 5.0);
+        assert_eq!(donut_center_off(f32::MAX, f32::MAX, 2.0, 5.0), 5.0);
     }
 }

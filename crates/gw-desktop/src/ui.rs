@@ -4389,6 +4389,21 @@ fn v572_meter_fill_w(track_w: f32, frac: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.573：SLA T2S 分位小卡细进度条填充宽 —— 常规沿用 `(条宽 × 占比).max(2)` 逐像素不变
+/// （条宽 = 小卡宽 − 8，常规小卡宽 46.25 → 条宽 38.25 / 占比 1.0 → 38.25；调用处 `qv <= 0` 跳过与 `frac ∈ [0.12, 1.0]` 门槛不变）；
+/// 小卡宽非有限、≤ 8（条宽 ≤ 0）、占比非有限或占比 ≤ 0 时归 0（不绘制零 / NaN 宽填充）；极窄条（条宽 < 2 且占比 > 0）夹到条宽。
+fn v573_qbar_fill_w(card_w: f32, frac: f32) -> f32 {
+    if !card_w.is_finite() || !frac.is_finite() || frac <= 0.0 {
+        return 0.0;
+    }
+    let bar_w = card_w - 8.0;
+    if !bar_w.is_finite() || bar_w <= 0.0 {
+        return 0.0;
+    }
+    let v = (bar_w * frac).max(2.0).min(bar_w);
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -10599,7 +10614,8 @@ impl NativeApp {
                                             pt::top_hl(&qp, qr, 5, dark_h, 0.65);
                                             let bar = Rect::from_min_max(Pos2::new(qr.min.x + 4.0, qr.max.y - 7.0), Pos2::new(qr.max.x - 4.0, qr.max.y - 4.0));
                                             qp.rect_filled(bar, CornerRadius::same(2), pt::a(col.ink, if dark_h { 0.15 } else { 0.06 }));
-                                            let br_f = Rect::from_min_size(bar.min, Vec2::new((bar.width() * frac).max(2.0), bar.height()));
+                                            // v0.2.573：填充宽走纯函数 v573_qbar_fill_w（常规宽度逐像素一致，非有限 / 非正归 0，极窄条夹到条宽）。
+                                            let br_f = Rect::from_min_size(bar.min, Vec2::new(v573_qbar_fill_w(qr.width(), frac), bar.height()));
                                             pt::grad_rect_h(&qp, br_f, pt::mix(qcol, col.surface, 0.35), qcol);
                                             qp.text(Pos2::new(qr.min.x + 5.0, qr.min.y + 9.0), Align2::LEFT_CENTER, ql, pt::bold_font(9.4), pt::mix(col.muted, col.ink, if dark_h { 0.46 } else { 0.25 }));
                                             qp.text(Pos2::new(qr.max.x - 4.0, qr.min.y + 9.0), Align2::RIGHT_CENTER, fmt_lat(qv), pt::mono_font(9.4), pt::mix(col.ink, qcol, if dark_h { 0.42 } else { 0.30 }));
@@ -12568,5 +12584,48 @@ mod tests {
         assert_eq!(v572_meter_fill_w(3.0e38, f32::MAX), 3.0e38);
         // 有限大轨宽、占比 0.5 → 近似轨宽一半。
         assert!((v572_meter_fill_w(f32::MAX, 0.5) - f32::MAX * 0.5).abs() < 1.0e31);
+    }
+
+    #[test]
+    fn v573_qbar_fill_w_branches() {
+        // 分位小卡细进度条填充宽：小卡宽 46.25 → 条宽 38.25；占比 1.0 → 38.25（f32 近似核对）。
+        assert!((v573_qbar_fill_w(46.25, 1.0) - 38.25).abs() < 1e-4);
+        // 小卡宽 46.25、占比 0.5 → 19.125（f32 近似）；小卡宽 44 → 条宽 36、占比 1.0 → 36。
+        assert!((v573_qbar_fill_w(46.25, 0.5) - 19.125).abs() < 1e-4);
+        assert_eq!(v573_qbar_fill_w(44.0, 1.0), 36.0);
+        // 常规比例：小卡宽 108 → 条宽 100，占比 0.75 → 75，占比 0.12 → 12。
+        assert_eq!(v573_qbar_fill_w(108.0, 0.75), 75.0);
+        assert!((v573_qbar_fill_w(108.0, 0.12) - 12.0).abs() < 1e-4);
+        // 下限 2：条宽 100、占比 0.01 → 1 托到 2；占比 0.02 → 恰为 2；条宽 10、占比 0.1 → 1 托到 2。
+        assert_eq!(v573_qbar_fill_w(108.0, 0.01), 2.0);
+        assert_eq!(v573_qbar_fill_w(108.0, 0.02), 2.0);
+        assert_eq!(v573_qbar_fill_w(18.0, 0.1), 2.0);
+        // 极窄条（条宽 < 2）：小卡宽 9.5 → 条宽 1.5、占比 0.5 → 0.75 托到 2 再夹到 1.5；小卡宽 9 → 条宽 1、占比 1.0 → 1。
+        assert_eq!(v573_qbar_fill_w(9.5, 0.5), 1.5);
+        assert_eq!(v573_qbar_fill_w(9.0, 1.0), 1.0);
+        // 条宽恰为 2：小卡宽 10、占比 0.5 → 1 托到 2 夹到 2。
+        assert_eq!(v573_qbar_fill_w(10.0, 0.5), 2.0);
+        // 小卡宽 ≤ 8（条宽 ≤ 0）→ 0：8 / 7.5 / 0 / 负宽。
+        assert_eq!(v573_qbar_fill_w(8.0, 0.5), 0.0);
+        assert_eq!(v573_qbar_fill_w(7.5, 1.0), 0.0);
+        assert_eq!(v573_qbar_fill_w(0.0, 0.5), 0.0);
+        assert_eq!(v573_qbar_fill_w(-50.0, 0.5), 0.0);
+        // 占比 ≤ 0 → 0（调用处 qv <= 0 跳过）。
+        assert_eq!(v573_qbar_fill_w(108.0, 0.0), 0.0);
+        assert_eq!(v573_qbar_fill_w(108.0, -0.5), 0.0);
+        // 占比 > 1（调用处已 clamp 到 [0.12, 1.0]，此处仍验证夹到条宽）：条宽 100、占比 1.5 → 150 夹到 100。
+        assert_eq!(v573_qbar_fill_w(108.0, 1.5), 100.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v573_qbar_fill_w(f32::NAN, 0.5), 0.0);
+        assert_eq!(v573_qbar_fill_w(108.0, f32::NAN), 0.0);
+        assert_eq!(v573_qbar_fill_w(f32::INFINITY, 0.5), 0.0);
+        assert_eq!(v573_qbar_fill_w(f32::NEG_INFINITY, 0.5), 0.0);
+        assert_eq!(v573_qbar_fill_w(108.0, f32::INFINITY), 0.0);
+        assert_eq!(v573_qbar_fill_w(108.0, f32::NEG_INFINITY), 0.0);
+        // 乘溢出：小卡宽 3e38（条宽 ≈ 3e38）、占比 1e2 → 乘积 +∞，max 仍 +∞，min 夹到条宽（有限）→ 3e38；占比 f32::MAX → 夹到条宽。
+        assert_eq!(v573_qbar_fill_w(3.0e38, 1.0e2), 3.0e38);
+        assert_eq!(v573_qbar_fill_w(3.0e38, f32::MAX), 3.0e38);
+        // 有限大值不溢出：小卡宽 f32::MAX、占比 0.5 → 近似 (f32::MAX − 8) × 0.5。
+        assert!((v573_qbar_fill_w(f32::MAX, 0.5) - (f32::MAX - 8.0) * 0.5).abs() < 1.0e31);
     }
 }

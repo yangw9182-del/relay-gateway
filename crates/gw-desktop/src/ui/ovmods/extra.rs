@@ -121,7 +121,8 @@ pub(super) fn head(
                 d.insert_temp(tw_id, cur_tw);
             });
         }
-        let thumb_r = Rect::from_min_size(Pos2::new(cur_tx, track.min.y + inset), Vec2::new(cur_tw, track.height() - inset * 2.0));
+        // v0.2.573：滑块高走纯函数 v573_thumb_h（常规 30 / 3 → 24 逐像素一致，非有限 / 负内缩 / 极扁轨不再产出 NaN 或反转高）。
+        let thumb_r = Rect::from_min_size(Pos2::new(cur_tx, track.min.y + inset), Vec2::new(cur_tw, v573_thumb_h(track.height(), inset)));
         let thumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
         pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.18 }, 9);
         // v0.2.551：投影色改语义阴影色（深色近黑 / 浅色 slate），与通用卡片口径一致。
@@ -134,7 +135,8 @@ pub(super) fn head(
         let mut ix = track.min.x + inset;
         for (m, label, w) in items.iter() {
             let active = mode == *m;
-            let ir = Rect::from_min_size(Pos2::new(ix, track.min.y + inset), Vec2::new(*w, 30.0 - inset * 2.0));
+            // v0.2.573：模式项命中框高（轨高固定 30）同走 v573_thumb_h（常规 30 / 3 → 24 逐像素一致，负 / 非有限内缩不再产出 NaN / 反转高）。
+            let ir = Rect::from_min_size(Pos2::new(ix, track.min.y + inset), Vec2::new(*w, v573_thumb_h(30.0, inset)));
             ix += *w + gap;
             let resp = ui.interact(ir, egui::Id::new(("ovm", key, "mode", *m)), Sense::click())
                 .on_hover_text(format!("切换到「{}」视图{}", label, if active { "（当前）" } else { "" }));
@@ -2230,6 +2232,16 @@ fn v572_line_gw(lr_w: f32) -> f32 {
     if v.is_finite() { v } else { 16.0 }
 }
 
+/// v0.2.573：浮层卡片模式轨滑块尺寸 —— 轨高与内缩有限且内缩 ≥ 0 时返回 `轨高 − 内缩 × 2`（常规 30 / 3 → 24）；
+/// 轨高 / 内缩非有限或结果非有限时归 0，负内缩不再把滑块顶出轨道上下缘（极扁轨 4 / 3 → −2 托到 0），调用处仍直接以结果作滑块高（零高退化为不可见）。
+fn v573_thumb_h(track_h: f32, inset: f32) -> f32 {
+    if !track_h.is_finite() || !inset.is_finite() || inset < 0.0 {
+        return 0.0;
+    }
+    let v = track_h - inset * 2.0;
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2803,5 +2815,42 @@ mod tests {
         // 有限大值不溢出：条宽 3e38 → 3e38 × 0.42 = 1.26e38（有限）；f32::MAX × 0.42 有限 ≈ 1.429e38。
         assert!((v572_line_gw(3.0e38) - 3.0e38 * 0.42).abs() < 1.0e32);
         assert!((v572_line_gw(f32::MAX) - (f32::MAX * 0.42)).abs() < 1.0e32);
+    }
+
+    #[test]
+    fn v573_thumb_h_branches() {
+        // 常规：轨道高 30、内缩 3 → 30 − 3 × 2 = 24；轨道高 30、内缩 0 → 30。
+        assert_eq!(v573_thumb_h(30.0, 3.0), 24.0);
+        assert_eq!(v573_thumb_h(30.0, 0.0), 30.0);
+        // 小数内缩：30 / 2.5 → 25；30 / 4.5 → 21；40 / 5 → 30（f32 近似核对）。
+        assert_eq!(v573_thumb_h(30.0, 2.5), 25.0);
+        assert!((v573_thumb_h(30.0, 4.5) - 21.0).abs() < 1e-4);
+        assert_eq!(v573_thumb_h(40.0, 5.0), 30.0);
+        // 临界 0：轨道高 6 / 内缩 3 → 0；轨道高 7 / 内缩 3 → 1。
+        assert_eq!(v573_thumb_h(6.0, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(7.0, 3.0), 1.0);
+        // 极扁轨：轨道高 4 / 内缩 3 → −2 托到 0；轨道高 0 / 内缩 3 → −6 托到 0；轨道高 5.5 / 内缩 3 → −0.5 托到 0。
+        assert_eq!(v573_thumb_h(4.0, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(0.0, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(5.5, 3.0), 0.0);
+        // 负内缩（异常 / 反转）归 0，不再把滑块顶出轨道上下缘。
+        assert_eq!(v573_thumb_h(30.0, -1.0), 0.0);
+        assert_eq!(v573_thumb_h(30.0, -3.0), 0.0);
+        // 负轨高且内缩 ≥ 0：结果负 → 托到 0。
+        assert_eq!(v573_thumb_h(-10.0, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(-10.0, 0.0), 0.0);
+        // 非有限输入一律归 0。
+        assert_eq!(v573_thumb_h(f32::NAN, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(30.0, f32::NAN), 0.0);
+        assert_eq!(v573_thumb_h(f32::INFINITY, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(f32::NEG_INFINITY, 3.0), 0.0);
+        assert_eq!(v573_thumb_h(30.0, f32::INFINITY), 0.0);
+        assert_eq!(v573_thumb_h(30.0, f32::NEG_INFINITY), 0.0);
+        // 内缩乘 2 溢出为 +∞（内缩 3e38 × 2 → +∞）：轨高有限 30 − (+∞) = −∞ 托到 0。
+        assert_eq!(v573_thumb_h(30.0, 3.0e38), 0.0);
+        // 轨高 3e38、内缩 3 → 3e38 − 6 有限，保留（近似核对）。
+        assert!((v573_thumb_h(3.0e38, 3.0) - (3.0e38 - 6.0)).abs() < 1.0e31);
+        // 轨高 f32::MAX、内缩 0 → 原值。
+        assert_eq!(v573_thumb_h(f32::MAX, 0.0), f32::MAX);
     }
 }

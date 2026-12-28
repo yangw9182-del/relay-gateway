@@ -55,7 +55,9 @@ struct EncryptedEnvelope {
 
 /// 将核心配置文件打包 + Gzip 压缩 + AES-256-GCM 加密成可携带的 Base64 JSON 信封。
 pub fn export_encrypted_bundle(cfg_dir: &Path, passphrase: &str) -> Result<String, String> {
-    if passphrase.trim().len() < 4 {
+    // v0.2.573：与导入侧同口径先归一（去空白 + 仅剥一层前导 BOM），常规口令逐字节不变。
+    let passphrase = trim_backup_passphrase(passphrase);
+    if passphrase.len() < 4 {
         return Err("备份口令长度至少 4 个字符".into());
     }
     let mut files = BTreeMap::new();
@@ -87,7 +89,8 @@ pub fn export_encrypted_bundle(cfg_dir: &Path, passphrase: &str) -> Result<Strin
 
     // v0.2.528：长度校验已按 trim 后口径，派生密钥同样使用 trim 后的口令，
     // 避免 `"  secret  "` 与 `"secret"` 校验一致却生成两把不同密钥。
-    let key = derive_key32(passphrase.trim(), &salt);
+    // v0.2.573：passphrase 已在函数入口走 trim_backup_passphrase 归一，直接参与派生。
+    let key = derive_key32(passphrase, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), gz.as_slice())
@@ -103,16 +106,25 @@ pub fn export_encrypted_bundle(cfg_dir: &Path, passphrase: &str) -> Result<Strin
     serde_json::to_string_pretty(&env).map_err(|e| e.to_string())
 }
 
+/// v0.2.573：备份口令归一 —— 去首尾空白并仅剥一层前导 UTF-8 BOM，再 trim。
+/// 导入/导出两侧共用同一口径（旧导出只 trim 不去 BOM，带 BOM 的口令两边派生不一致）；
+/// 常规输入与旧写法 `passphrase.trim()` 逐字节相同，双 BOM 只剥一层。
+fn trim_backup_passphrase(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
 pub fn import_encrypted_bundle(
     cfg_dir: &Path,
     bundle_json: &str,
     passphrase: &str,
 ) -> Result<Vec<String>, String> {
     // v0.2.528：导入侧与导出侧同口径校验并 trim 口令（空白口令此前会直接参与派生）。
-    if passphrase.trim().len() < 4 {
+    // v0.2.573：口令先走 trim_backup_passphrase（去空白 + 仅剥一层前导 BOM）。
+    let passphrase = trim_backup_passphrase(passphrase);
+    if passphrase.len() < 4 {
         return Err("备份口令长度至少 4 个字符".into());
     }
-    let passphrase = passphrase.trim();
     // v0.2.565：云端/Gist 转发的备份 JSON 可能带 UTF-8 BOM（U+FEFF），只剥一层再解析；
     // 无 BOM 的常规 bundle 逐字节不变。
     let bundle_src = bundle_json.strip_prefix('\u{feff}').unwrap_or(bundle_json);
@@ -458,6 +470,80 @@ mod tests {
         assert!(err.starts_with("备份格式解析失败:"), "err={err}");
 
         for d in [&dir, &out_plain, &out_bom] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// v0.2.573：备份口令先 trim 再仅剥一层前导 UTF-8 BOM 再 trim；导入/导出/派生三处同口径。
+    #[test]
+    fn v573_trim_backup_passphrase_strips_single_bom_and_keeps_plain() {
+        // 算式：trim → strip_prefix('\u{feff}') 仅剥一层 → 再 trim；无 BOM 时与旧 passphrase.trim() 逐字节一致。
+        assert_eq!(trim_backup_passphrase("secret-1234"), "secret-1234");
+        assert_eq!(trim_backup_passphrase("  secret-1234 \t\n"), "secret-1234");
+        assert_eq!(trim_backup_passphrase(""), "");
+        assert_eq!(trim_backup_passphrase("   \t"), "");
+        // 单个前导 BOM（含被空白包住）剥掉。
+        assert_eq!(trim_backup_passphrase("\u{feff}secret-1234"), "secret-1234");
+        assert_eq!(trim_backup_passphrase(" \u{feff} secret-1234 \n"), "secret-1234");
+        // 仅 BOM / BOM+空白 → 空串（len 0 < 4 → 两侧都报“口令长度至少 4 个字符”）。
+        assert_eq!(trim_backup_passphrase("\u{feff}"), "");
+        assert_eq!(trim_backup_passphrase(" \u{feff} "), "");
+        // 只剥一层：双 BOM 剩下的那个 BOM 仍计 3 字节，所以 "\u{feff}abc" 归一后长度 = 3 + 3 = 6 字节 ≥ 4。
+        assert_eq!(trim_backup_passphrase("\u{feff}\u{feff}abc"), "\u{feff}abc");
+        assert_eq!(trim_backup_passphrase("\u{feff}\u{feff}abc").len(), 6);
+        // 中间 BOM 不剥。
+        assert_eq!(trim_backup_passphrase("sec\u{feff}ret"), "sec\u{feff}ret");
+    }
+
+    #[test]
+    fn v573_backup_passphrase_bom_normalized_on_both_export_and_import() {
+        let dir = std::env::temp_dir().join(format!("gw_bak_v573_in_{}", std::process::id()));
+        let out_bom_pass = std::env::temp_dir().join(format!("gw_bak_v573_out_bp_{}", std::process::id()));
+        let out_plain = std::env::temp_dir().join(format!("gw_bak_v573_out_plain_{}", std::process::id()));
+        let out_double = std::env::temp_dir().join(format!("gw_bak_v573_out_double_{}", std::process::id()));
+        for d in [&dir, &out_bom_pass, &out_plain, &out_double] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "{\"strategy\":\"smart\"}";
+        std::fs::write(dir.join("routing_policy.json"), body).unwrap();
+
+        // 导出用带一个前导 BOM 的口令 → 归一成 "secret-1234"；用纯口令可解开。
+        let bundle_bom = export_encrypted_bundle(&dir, "\u{feff}secret-1234").unwrap();
+        let bundle_plain = export_encrypted_bundle(&dir, "secret-1234").unwrap();
+        let r1 = import_encrypted_bundle(&out_plain, &bundle_plain, "secret-1234").unwrap();
+        assert_eq!(r1, vec!["routing_policy.json".to_string()]);
+        assert_eq!(std::fs::read_to_string(out_plain.join("routing_policy.json")).unwrap(), body);
+        // 带 BOM 导出的包用纯口令（或 trim 后带 BOM 的口令）解开。
+        let r2 = import_encrypted_bundle(&out_bom_pass, &bundle_bom, " secret-1234 ").unwrap();
+        assert_eq!(r2, vec!["routing_policy.json".to_string()]);
+        assert_eq!(std::fs::read_to_string(out_bom_pass.join("routing_policy.json")).unwrap(), body);
+        assert!(import_encrypted_bundle(
+            &out_bom_pass,
+            &bundle_plain,
+            "\u{feff}secret-1234"
+        )
+        .is_ok());
+        // 仅 BOM / BOM+空白口令两侧都按过短拒绝，且不落盘。
+        for bad in ["\u{feff}", "\u{feff}   "] {
+            assert!(export_encrypted_bundle(&dir, bad).is_err(), "export {bad:?}");
+            assert!(
+                import_encrypted_bundle(&out_double, &bundle_plain, bad).is_err(),
+                "import {bad:?}"
+            );
+        }
+        assert!(!out_double.exists());
+        // 只剥一层：双 BOM 口令归一为 "\u{feff}secret-1234"，与单 BOM / 纯口令派生不同 → 解不开。
+        let err = import_encrypted_bundle(
+            &out_double,
+            &bundle_plain,
+            "\u{feff}\u{feff}secret-1234",
+        )
+        .unwrap_err();
+        assert_eq!(err, "备份口令错误或数据已损坏");
+        assert!(!out_double.exists());
+
+        for d in [&dir, &out_bom_pass, &out_plain, &out_double] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
