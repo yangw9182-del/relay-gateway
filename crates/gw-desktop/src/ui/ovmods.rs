@@ -5700,8 +5700,8 @@ mod tests {
         // 极矮内容区：yy 45、body_max_y 50 → min(47, 46) = 46 夹到 46；yy 0、body_max_y 0 → min(2, −4) = −4。
         assert_eq!(v583_detail_foot_y(45.0, 50.0), 46.0);
         assert_eq!(v583_detail_foot_y(0.0, 0.0), -4.0);
-        // 负坐标内容区：yy −30、body_max_y −10 → min(−28, −14) = −14 原样保留（取较小侧）。
-        assert_eq!(v583_detail_foot_y(-30.0, -10.0), -14.0);
+        // 负坐标内容区：yy −30、body_max_y −10 → yy + 2 = −28、body_max_y − 4 = −14 → min(−28, −14) = −28（取较小侧）。
+        assert_eq!(v583_detail_foot_y(-30.0, -10.0), -28.0);
         // 小数：yy 12.5、body_max_y 100.25 → min(14.5, 96.25) = 14.5 原样；
         // yy 94.5、body_max_y 100.25 → min(96.5, 96.25) = 96.25 夹到 body_max_y − 4。
         assert!((v583_detail_foot_y(12.5, 100.25) - 14.5).abs() < 1e-6);
