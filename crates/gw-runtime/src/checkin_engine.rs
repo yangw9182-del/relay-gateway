@@ -13,6 +13,9 @@
 //!
 //! 刻意不移植：curl_cffi TLS 指纹降级、CapMonster 打码、各种自定义站
 //! （oauth / custom-* / vyceai 等），这些类型统一返回「非NewAPI系」。
+//!
+//! v0.2.593：`route_of` 的代理/直连成功率比较内联式
+//! `p_ok as f64 / p_n.max(1).max(1) as f64` 抽成纯函数 `v593_route_ok_ratio` 并加退化守卫。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -410,6 +413,23 @@ fn route_counter_next(v: Option<&Value>) -> i64 {
     (v.and_then(secs_f64).unwrap_or(0.0) as i64).saturating_add(1)
 }
 
+/// v0.2.593：`route_of` 里代理/直连成功率比较的内联式
+/// `ok as f64 / n.max(1).max(1) as f64` 抽成纯函数并加退化守卫。
+/// 常规非负有限输入逐位一致；`n <= 0` 时按 `n = 1`（旧写法 `max(1)` 同口径），
+/// 负的 `ok`（异常外部数据）按 0 计，结果永不为 NaN / 负 / 超过有限值。
+/// 唯一与旧写法的差别在 `n == i64::MIN`：旧写法 `max(1)` 也是 1，所以这里
+/// 统一 `n.max(1) as f64`。极大 `ok`/`n` 转 f64 饱和但不 panic。
+fn v593_route_ok_ratio(ok: i64, n: i64) -> f64 {
+    let ok = ok.max(0) as f64;
+    let denom = n.max(1) as f64;
+    let r = ok / denom;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
+}
+
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -634,6 +654,7 @@ impl EngineCtx {
     }
 
     /// 该站优先走哪条路：`Some("proxy")` / `Some("direct")` / `None`（无记录）。
+    /// v0.2.593：成功率口径见 `v593_route_ok_ratio`。
     pub fn route_of(&self, name: &str, base: Option<&str>) -> Option<&'static str> {
         self.route_ensure_loaded();
         {
@@ -651,8 +672,9 @@ impl EngineCtx {
                         return Some("direct");
                     }
                     if d_ok != 0 || p_ok != 0 {
-                        let pr = p_ok as f64 / p_n.max(1).max(1) as f64;
-                        let dr = d_ok as f64 / d_n.max(1).max(1) as f64;
+                        // v0.2.593：成功率比较改走 v593_route_ok_ratio（常规非负输入与旧内联式逐位一致）。
+                        let pr = v593_route_ok_ratio(p_ok, p_n);
+                        let dr = v593_route_ok_ratio(d_ok, d_n);
                         return Some(if pr > dr { "proxy" } else { "direct" });
                     }
                     if d_n != p_n {
@@ -3295,5 +3317,40 @@ mod tests {
         assert_eq!(v580_secs_to_u64(Some(&json!(u64::MAX))), 0);
         // 常规大值（远小于 2^53）保持精确。
         assert_eq!(v580_secs_to_u64(Some(&json!(1_800_000_000_000u64))), 1_800_000_000_000);
+    }
+
+    // ---------- v0.2.593：route_of 成功率比较纯函数 v593_route_ok_ratio ----------
+
+    #[test]
+    fn v593_route_ok_ratio_branches() {
+        // 手算：常规非负输入与旧内联式 `ok as f64 / n.max(1).max(1) as f64` 逐位一致。
+        // 9/10 = 0.9（f64 二进制表示比较用 to_bits 与内联式对齐）。
+        assert_eq!(v593_route_ok_ratio(9, 10).to_bits(), (9.0_f64 / 10.0_f64).to_bits());
+        assert_eq!(v593_route_ok_ratio(1, 2), 0.5);
+        assert_eq!(v593_route_ok_ratio(3, 4), 0.75);
+        assert_eq!(v593_route_ok_ratio(5, 5), 1.0);
+        assert_eq!(v593_route_ok_ratio(0, 5), 0.0);
+        // 与旧内联式逐位一致（含较大、非整数精度不易直读的比值）。
+        for (ok, n) in [(0i64, 1i64), (1, 1), (7, 9), (100, 300), (999, 1000), (123456, 654321)] {
+            let old = ok as f64 / n.max(1).max(1) as f64;
+            assert_eq!(v593_route_ok_ratio(ok, n).to_bits(), old.to_bits(), "ok={ok} n={n}");
+        }
+        // 分母退化：n == 0 / 负数按 max(1) 视作 1（与旧写法同口径），不会除零变 Inf/NaN。
+        assert_eq!(v593_route_ok_ratio(5, 0), 5.0);
+        assert_eq!(v593_route_ok_ratio(5, -7), 5.0);
+        assert!(v593_route_ok_ratio(1, 0).is_finite());
+        assert_eq!(v593_route_ok_ratio(0, 0), 0.0);
+        // 负 ok（异常外部数据）按 0 计（守卫），结果不为负。
+        assert_eq!(v593_route_ok_ratio(-3, 10), 0.0);
+        assert_eq!(v593_route_ok_ratio(i64::MIN, 10), 0.0);
+        assert_eq!(v593_route_ok_ratio(i64::MIN, i64::MIN), 0.0);
+        // 极值：不 panic、结果有限且与旧式 i64::MAX 行为一致（i64::MAX as f64 / 1.0）。
+        assert!(v593_route_ok_ratio(i64::MAX, i64::MAX).is_finite());
+        assert_eq!(v593_route_ok_ratio(i64::MAX, i64::MAX), 1.0);
+        assert_eq!(v593_route_ok_ratio(i64::MAX, 1), i64::MAX as f64);
+        // 典型路由场景比较：proxy 3/4=0.75 > direct 2/4=0.5 → proxy 胜出。
+        assert!(v593_route_ok_ratio(3, 4) > v593_route_ok_ratio(2, 4));
+        // 相等（含 0/0 与 0/5）按旧式 `pr > dr` 为 false → 走 direct。
+        assert!(!(v593_route_ok_ratio(0, 0) > v593_route_ok_ratio(0, 5)));
     }
 }

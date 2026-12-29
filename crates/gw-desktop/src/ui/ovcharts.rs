@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.593：图表第九十七轮低风险打磨（复核 v0.2.592 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.592 未回退：v592_empty_tile_cr 仍在原位、行为不变；
+//! - 条形图（hbar）百分比行填充比例抽成纯函数 v593_hbar_pct_frac：clamp(v ÷ 100, 0, 1) 转 f32（先除后夹，与旧内联次序一致）；
+//!   v 非有限、商 / 夹紧结果非有限回落 0.0（旧式 NaN 经 clamp 透传 as f32 得 NaN 填充比例）；
+//!   常规有限输入（含 v 0 / 100 端点与越界夹 0 / 1）与 hbar 百分比行旧内联 `(v / 100.0).clamp(0.0, 1.0) as f32` 逐位一致；
+//! - 新增纯逻辑单测 1 项 v593_hbar_pct_frac_branches，不引入 egui 运行期依赖。
 //! v0.2.592：图表第九十六轮低风险打磨（复核 v0.2.591 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.591 未回退：v591_pill_bud（约 L4297）仍在原位、行为不变；
 //! - 富空态圆角图标底板圆角抽成纯函数 v592_empty_tile_cr（约 L4315）：round((tile_sz × 12 ÷ 44).clamp(4, 12)) 转 u8；
@@ -1649,7 +1655,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let lp = p.with_clip_rect(lp_rect);
         lp.text(Pos2::new(rect.min.x + 6.0, cy), Align2::LEFT_CENTER, &lab, f_lab.clone(), pt::a(if is_hov { col.ink } else { pt::mix(col.ink, col.muted, 0.25) }, la));
         let v = clean(r.value);
-        let frac = if r.pct { (v / 100.0).clamp(0.0, 1.0) as f32 } else { (v / maxv).clamp(0.0, 1.0) as f32 };
+        // v0.2.593：百分比行填充比例走纯函数 v593_hbar_pct_frac（常规有限输入逐位不变；非有限回落 0.0）。
+        let frac = if r.pct { v593_hbar_pct_frac(v) } else { (v / maxv).clamp(0.0, 1.0) as f32 };
         let track = Rect::from_min_max(Pos2::new(track_x0, cy - bar_h * 0.5), Pos2::new(track_x1, cy + bar_h * 0.5));
         let is_max = max_idx == Some(i);
         let is_min = min_idx == Some(i);
@@ -4324,6 +4331,22 @@ fn v592_empty_tile_cr(tile_sz: f32) -> u8 {
     if r.is_finite() { r as u8 } else { 4 }
 }
 
+/// v0.2.593：条形图（hbar）百分比行填充比例（纯逻辑，便于越界 / 退化输入回归）——
+/// clamp(v ÷ 100, 0, 1) 转 f32（先除后夹，与旧内联次序一致）；
+/// v 非有限、商 / 夹紧结果非有限回落 0.0（旧式 NaN 经 clamp 透传 as f32 得 NaN 填充比例）；
+/// 常规有限输入（含 v 0 / 100 端点与越界夹 0 / 1）与 hbar 百分比行旧内联 `(v / 100.0).clamp(0.0, 1.0) as f32` 逐位一致。
+fn v593_hbar_pct_frac(v: f64) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let q = v / 100.0;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let c = q.clamp(0.0, 1.0);
+    if c.is_finite() { c as f32 } else { 0.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6655,5 +6678,30 @@ mod tests {
         // 极值有限：tile_sz = f32::MAX → ×12 溢出 +Inf，回落 4；tile_sz = f32::MIN_POSITIVE → 极小 ×12/44 → 5e-39 round 0 夹 4。
         assert_eq!(v592_empty_tile_cr(f32::MAX), 4);
         assert_eq!(v592_empty_tile_cr(f32::MIN_POSITIVE), 4);
+    }
+
+    #[test]
+    fn v593_hbar_pct_frac_branches() {
+        // v593_hbar_pct_frac：常规有限 —— 50 / 100 = 0.5；100 → 1.0；0 → 0.0；25 → 0.25；12.5 → 0.125（均 f32 精确可表示）。
+        assert_eq!(v593_hbar_pct_frac(50.0), 0.5);
+        assert_eq!(v593_hbar_pct_frac(100.0), 1.0);
+        assert_eq!(v593_hbar_pct_frac(0.0), 0.0);
+        assert_eq!(v593_hbar_pct_frac(25.0), 0.25);
+        assert_eq!(v593_hbar_pct_frac(12.5), 0.125);
+        // 先除后夹逐位一致：33 / 100 = 0.33 → f32 位型 0x3ea8_f5c3。
+        assert_eq!(v593_hbar_pct_frac(33.0).to_bits(), 0x3ea8_f5c3);
+        // 越界夹紧：150 / 100 = 1.5 夹到 1.0；−10 / 100 = −0.1 夹到 0.0；−0.0 经 clamp 仍 −0.0（与 0.0 数值相等）。
+        assert_eq!(v593_hbar_pct_frac(150.0), 1.0);
+        assert_eq!(v593_hbar_pct_frac(-10.0), 0.0);
+        assert_eq!(v593_hbar_pct_frac(-0.0), 0.0);
+        // 非有限：NaN / +Inf / −Inf 一律回落 0.0（旧式 NaN 经 clamp 透传 as f32 得 NaN）。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v593_hbar_pct_frac(v), 0.0);
+        }
+        // 极值有限：f64::MAX / 100 仍有限 → 夹到 1.0；f64::MIN_POSITIVE / 100 约 4.94e-310 有限 → as f32 舍入 0.0；
+        // −f64::MAX / 100 → 夹到 0.0。
+        assert_eq!(v593_hbar_pct_frac(f64::MAX), 1.0);
+        assert_eq!(v593_hbar_pct_frac(f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v593_hbar_pct_frac(-f64::MAX), 0.0);
     }
 }

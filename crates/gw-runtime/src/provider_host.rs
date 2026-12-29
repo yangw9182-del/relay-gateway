@@ -13,6 +13,9 @@
 //!   团队席位 / 试用模型全部交给插件处理，宿主不复刻这些逻辑。
 //!
 //! stdout 协议与 `mw_runner` 一致：一行一个 JSON，带 `id` 与 `ok`。
+//!
+//! v0.2.593：`auth_view` 的 `key_tail` 内联闭包（trim → 不超过 6 字符原样 → 否则 `…`+末 6 字符）
+//! 抽成纯函数 `v593_auth_key_tail` 并加退化守卫（空串 / 纯空白 / Unicode 字符边界）。
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -921,21 +924,29 @@ impl ProviderHost {
 
 use std::pin::Pin;
 
+/// v0.2.593：`auth_view` 的 `key_tail` 展示规整 —— 先 trim 首尾空白；Unicode 字符数
+/// ≤ 6 时原样返回，否则返回 `…` + 末 6 个字符（按 char 计，不切坏多字节字符）。
+/// 常规输入与旧内联闭包逐字一致；空串 / 纯空白返回空串，极大字符串只取尾部 6 字符。
+fn v593_auth_key_tail(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let n = s.chars().count();
+    if n <= 6 {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(n - 6).collect();
+    format!("…{tail}")
+}
+
 fn auth_view(auth: Option<&Value>) -> Value {
     let Some(a) = auth else {
         return Value::Null;
     };
     let kind = a.get("type").and_then(Value::as_str).unwrap_or("oauth");
-    let tail = |s: &str| -> String {
-        // v0.2.561：先裁掉首尾空白再取尾部，避免落盘密钥带换行时展示成空白。
-        let s = s.trim();
-        if s.chars().count() <= 6 {
-            s.to_string()
-        } else {
-            let t: String = s.chars().rev().take(6).collect();
-            format!("…{}", t.chars().rev().collect::<String>())
-        }
-    };
+    // v0.2.593：tail 内联闭包改走纯函数 v593_auth_key_tail（常规输入逐字一致）。
+    let tail = |s: &str| -> String { v593_auth_key_tail(s) };
     let label = a.get("label").and_then(Value::as_str).unwrap_or("");
     let account = a.get("accountId").and_then(Value::as_str).unwrap_or("");
     let expires = a.get("expires").and_then(Value::as_i64).unwrap_or(0);
@@ -1097,5 +1108,34 @@ mod tests {
         assert_eq!(empty["expires"].as_i64(), Some(0));
         assert_eq!(empty["label"].as_str(), Some(""));
         assert_eq!(empty["account"].as_str(), Some(""));
+    }
+
+    // ---------- v0.2.593：auth_view 的 key_tail 抽成纯函数 v593_auth_key_tail ----------
+
+    #[test]
+    fn v593_auth_key_tail_branches() {
+        // 手算：trim 后 ≤ 6 字符原样返回（与旧内联闭包逐字一致）。
+        assert_eq!(v593_auth_key_tail("abc"), "abc");
+        assert_eq!(v593_auth_key_tail("abc123"), "abc123");
+        assert_eq!(v593_auth_key_tail("  abc123  "), "abc123");
+        // 7 字符 "sk-1234" 末 6 字符是 "k-1234" → "…k-1234"。
+        assert_eq!(v593_auth_key_tail("sk-1234"), "…k-1234");
+        assert_eq!(v593_auth_key_tail("sk-123456789"), "…456789");
+        assert_eq!(v593_auth_key_tail(" sk-123456789\t\n"), "…456789");
+        // 空串 / 纯空白 / BOM 外空白：空串（退化守卫，不 panic）。
+        assert_eq!(v593_auth_key_tail(""), "");
+        assert_eq!(v593_auth_key_tail("   \t\r\n"), "");
+        // Unicode 按字符计：6 个汉字原样；7 个取末 6 个并加省略号。
+        assert_eq!(v593_auth_key_tail("密钥abcd"), "密钥abcd");
+        assert_eq!(v593_auth_key_tail("密钥abcdefgh"), "…cdefgh");
+        assert_eq!(v593_auth_key_tail("一二三四五六七"), "…二三四五六七");
+        // 中间空白不 trim 掉（只裁首尾）。
+        assert_eq!(v593_auth_key_tail("ab cd ef"), "… cd ef");
+        // 极长输入只取末 6 个字符，不分配整串再反转。
+        let huge = format!("{}TAIL99", "x".repeat(10_000));
+        assert_eq!(v593_auth_key_tail(&huge), "…TAIL99");
+        // 与 auth_view 集成口径一致。
+        let v = auth_view(Some(&json!({"type": "api", "key": "  sk-123456789  "})));
+        assert_eq!(v["key_tail"].as_str(), Some("…456789"));
     }
 }

@@ -59,6 +59,7 @@
 //! - v0.2.590：低风险纯重构（1 处，2026-12-30）—— 生态页「按来源统计」行占比百分比抽为纯函数 `v590_byp_meta_pct`：常规（请求数有限、分母 > 0 且有限）沿用 `rq as f32 / total_req * 100.0` 逐位不变（5 / 20 → 25.0；1 / 3 → 1 / 3 × 100；3 / 8 → 37.5；0 / 10 → 0.0；−5 / 100 → −5.0 不夹取）；分母 ≤ 0 或非有限（NaN / ±∞）、请求数非有限或商 / 积溢出 ±∞ 时归 0（不再把 NaN / +∞ 百分比传入「N 次 · x%」元信息与悬停提示）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.591：低风险纯重构（1 处，2026-12-30）—— 账号运维「冷却中」KPI 副标题占比文案抽为纯函数 `v591_acct_share_txt`：常规（百分比有限）沿用 `format!("占比 {:.1}%", p)` 逐字不变（0.0 → 「占比 0.0%」；12.34 → 「占比 12.3%」；99.95 → 「占比 100.0%」；100.0 → 「占比 100.0%」；负有限值保持旧式符号如 −5.0 → 「占比 -5.0%」）；百分比非有限（NaN / ±∞，旧版 +∞ 会拼出「占比 inf%」）时归「占比 —」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 国家 / 地区分布行占比读数文案抽为纯函数 `v592_geo_share_pct_txt`：常规（百分比有限）沿用 `format!("{:.1}%", pct)` 逐字不变（0.0 → 「0.0%」；25.0 → 「25.0%」；37.5 → 「37.5%」；100.0 → 「100.0%」；负有限值保持旧式符号如 −5.0 → 「-5.0%」）；百分比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 模型概览「拼写别名」KPI 副标题文案抽为纯函数 `v593_avg_spell_txt`：常规（平均值有限）沿用 `format!("平均 {:.1} 个 / 模型", avg)` 逐字不变（3.5 → 「平均 3.5 个 / 模型」；1.25 → 「平均 1.2 个 / 模型」；0.25 → 「平均 0.2 个 / 模型」；负有限值保持旧式符号如 −2.25 → 「平均 -2.2 个 / 模型」）；平均值非有限（NaN / ±∞，旧版会拼出「平均 NaN / inf 个 / 模型」）时归「平均 — 个 / 模型」；调用处 `models_loaded` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4707,6 +4708,16 @@ fn v592_geo_share_pct_txt(pct: f32) -> String {
     format!("{pct:.1}%")
 }
 
+/// v0.2.593：模型概览「拼写别名」KPI 副标题文案 —— 常规（avg 有限）沿用 `format!("平均 {:.1} 个 / 模型", avg)` 逐字不变
+/// （3.5 → 「平均 3.5 个 / 模型」；1.25 → 「平均 1.2 个 / 模型」；0.25 → 「平均 0.2 个 / 模型」；负有限值保持旧式符号如 −2.25 → 「平均 -2.2 个 / 模型」）；
+/// 退化守卫：avg 非有限（NaN / ±∞，旧版会拼出「平均 NaN / inf 个 / 模型」）时归「平均 — 个 / 模型」。
+fn v593_avg_spell_txt(avg: f64) -> String {
+    if !avg.is_finite() {
+        return "平均 — 个 / 模型".to_string();
+    }
+    format!("平均 {avg:.1} 个 / 模型")
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -7622,7 +7633,8 @@ impl NativeApp {
             let m0_sub = if models_loaded { format!("存活覆盖 {} 个", group_num(alive_models)) } else { "模型列表加载中…".to_string() };
             kpi(&mut cols[0], col, "模型键", &m0_val, &m0_sub, if total_models > 0 { col.accent } else { col.muted });
             let m1_val = if models_loaded { group_num(spell_sum) } else { "—".to_string() };
-            let m1_sub = if models_loaded { format!("平均 {:.1} 个 / 模型", avg_spell) } else { "模型列表加载中…".to_string() };
+            // v0.2.593：平均别名数副标题改走纯函数 v593_avg_spell_txt（常规逐字一致，非有限 avg 归「平均 — 个 / 模型」）。
+            let m1_sub = if models_loaded { v593_avg_spell_txt(avg_spell) } else { "模型列表加载中…".to_string() };
             kpi(&mut cols[1], col, "拼写别名", &m1_val, &m1_sub, if spell_sum > 0 { col.info() } else { col.muted });
             let alive_tint = if alive_sum > 0 { col.ok() } else { col.muted };
             let m2_val = if models_loaded { group_num(alive_sum) } else { "—".to_string() };
@@ -13588,5 +13600,26 @@ mod tests {
         assert_eq!(v592_geo_share_pct_txt(f32::NAN), "—%");
         assert_eq!(v592_geo_share_pct_txt(f32::INFINITY), "—%");
         assert_eq!(v592_geo_share_pct_txt(f32::NEG_INFINITY), "—%");
+    }
+
+    #[test]
+    fn v593_avg_spell_txt_branches() {
+        // 常规：有限平均值沿用 `format!("平均 {:.1} 个 / 模型", avg)`。
+        assert_eq!(v593_avg_spell_txt(3.5), "平均 3.5 个 / 模型");
+        assert_eq!(v593_avg_spell_txt(1.25), "平均 1.2 个 / 模型");
+        assert_eq!(v593_avg_spell_txt(0.0), "平均 0.0 个 / 模型");
+        assert_eq!(v593_avg_spell_txt(0.25), "平均 0.2 个 / 模型");
+        assert_eq!(v593_avg_spell_txt(12.0), "平均 12.0 个 / 模型");
+        // 与旧内联式逐字一致（有限输入）：`format!("平均 {:.1} 个 / 模型", avg)`。
+        for &a in &[0.0_f64, 0.04, 0.5, 1.0, 1.25, 2.34, 3.5, 7.75, 12.6, 125.0, -2.25, -0.04] {
+            let old = format!("平均 {a:.1} 个 / 模型");
+            assert_eq!(v593_avg_spell_txt(a), old);
+        }
+        // 负有限值保持旧式符号（不夹取）。
+        assert_eq!(v593_avg_spell_txt(-2.25), "平均 -2.2 个 / 模型");
+        // 非有限守卫：NaN / ±∞ 归「平均 — 个 / 模型」（旧版会拼出「平均 NaN / inf 个 / 模型」）。
+        assert_eq!(v593_avg_spell_txt(f64::NAN), "平均 — 个 / 模型");
+        assert_eq!(v593_avg_spell_txt(f64::INFINITY), "平均 — 个 / 模型");
+        assert_eq!(v593_avg_spell_txt(f64::NEG_INFINITY), "平均 — 个 / 模型");
     }
 }

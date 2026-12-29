@@ -17,6 +17,9 @@
 //! v0.2.567：`clean_key` 在 `trim` 后再剥一层前导 UTF-8 BOM 并重新 `trim`
 //! （`"\u{feff}zcode"` / `" \u{feff}zcode "` 视作 `"zcode"`），纯空白/BOM 仍 400；
 //! 常规输入逐字节不变。补 `v567_providers_clean_key_strips_leading_bom` 测试。
+//!
+//! v0.2.593：`clean_flow` 的长度上限判定 `f.len() > 128` 抽成纯函数 `v593_flow_too_long`
+//! 并加退化守卫（空串 / 超长 / 精确字节边界），常规输入与原内联式逐位一致。
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -81,6 +84,13 @@ fn trim_provider_input(raw: &str) -> &str {
     t.strip_prefix('\u{feff}').unwrap_or(t).trim()
 }
 
+/// v0.2.593：`clean_flow` 的长度上限判定 —— 按 UTF-8 字节数 `> 128` 视为过长。
+/// 常规非空 ASCII 输入与旧内联式 `f.len() > 128` 逐位一致；空串返回 false
+/// （由调用方先报「flow 不能为空」），长度用 `len()` 不涉及溢出/除零，无 panic 路径。
+fn v593_flow_too_long(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() > 128
+}
+
 /// v0.2.550：登录流程 ID 统一去首尾空白；空串或超长（>128 字符）直接 400，
 /// 避免轮询/取消时把 `"  "` 或畸形 ID 透传到 worker 再报含糊错误。
 fn clean_flow(raw: &str) -> Result<String, Response> {
@@ -91,7 +101,7 @@ fn clean_flow(raw: &str) -> Result<String, Response> {
             "providers",
             "flow 不能为空",
         ))
-    } else if f.len() > 128 {
+    } else if v593_flow_too_long(f) {
         Err(api_error(
             StatusCode::BAD_REQUEST,
             "providers",
@@ -478,5 +488,31 @@ mod tests {
             trim_provider_input("  \u{feff}abc  "),
             "abc"
         );
+    }
+
+    // ---------- v0.2.593：clean_flow 长度上限判定抽成纯函数 v593_flow_too_long ----------
+
+    #[test]
+    fn v593_flow_too_long_branches() {
+        // 手算：非空且字节数 ≤ 128 不算过长；常规输入与旧内联式 `f.len() > 128` 一致。
+        assert!(!v593_flow_too_long("pf1"));
+        assert!(!v593_flow_too_long("f"));
+        // 精确边界：128 字节不超，129 字节算过长（与 clean_flow 现有断言一致）。
+        let ok128 = "f".repeat(128);
+        let long129 = "f".repeat(129);
+        assert!(!v593_flow_too_long(&ok128));
+        assert!(v593_flow_too_long(&long129));
+        // 空串退化：旧内联式对空串也返回 false（由 clean_flow 的空串分支先行报错），保持 false。
+        assert!(!v593_flow_too_long(""));
+        // 多字节 UTF-8：按字节 len() 判定，43 个汉字 = 129 字节 > 128。
+        let han43 = "汉".repeat(43);
+        assert_eq!(han43.len(), 129);
+        assert!(v593_flow_too_long(&han43));
+        let han42 = "汉".repeat(42);
+        assert_eq!(han42.len(), 126);
+        assert!(!v593_flow_too_long(&han42));
+        // 与 clean_flow 集成口径一致：129 字节拒绝，128 字节通过。
+        assert!(clean_flow(&long129).is_err());
+        assert_eq!(clean_flow(&ok128).ok().as_deref(), Some(ok128.as_str()));
     }
 }

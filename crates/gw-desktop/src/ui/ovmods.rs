@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.593：图表第九十七轮低风险打磨（复核 v0.2.592 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.592 未回退：v592_bucket_ok_pct 仍在原位、行为不变；
+//! - 百分比读数 1 位小数舍入抽成纯函数 v593_pct1_round：round(clamp(v, 0, 100) × 10) ÷ 10，舍入后为 ±0 统一归 +0.0（避免「-0.0」）；
+//!   v 非有限回落 0.0；常规有限输入（含越界夹 0 / 100、0.05 等进位边界）与 fmt_pct1 旧内联舍入逐位一致；
+//! - 新增纯逻辑单测 1 项 v593_pct1_round_branches；测试总数 +1。
 //! v0.2.592：图表第九十六轮低风险打磨（复核 v0.2.591 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.591 未回退：v591_detail_ok_pct（约 L2274）仍在原位、行为不变；
 //! - traffic 柱状视图合并桶悬停浮层「成功 %」占比值抽成纯函数 v592_bucket_ok_pct（约 L2300）：
@@ -1407,14 +1412,32 @@ fn traffic_fail_pct(error_pct: f64, sum_total: f64, total: f64, rate: f64) -> f6
 
 /// v0.2.552：百分比读数 1 位小数格式化（夹紧 0–100，非有限回落 0.0）—— 明细浮层成功 / 失败占比共用同一舍入口径，
 /// 保证两行读数相加为 100.0%（常规值逐字不变，bt == 0 得 "0.0"）。
+/// v0.2.593：百分比读数 1 位小数舍入值（纯逻辑，便于负零 / 越界 / 退化输入回归）——
+/// round(clamp(v, 0, 100) × 10) ÷ 10，舍入结果为 ±0 时统一归 +0.0；v 非有限回落 0.0；
+/// 常规有限输入（含越界夹 0 / 100 与 0.05 / 12.36 进位边界）与 fmt_pct1 旧内联舍入逐位一致。
+fn v593_pct1_round(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let c0 = v.clamp(0.0, 100.0);
+    if !c0.is_finite() {
+        return 0.0;
+    }
+    let p = c0 * 10.0;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    let r = p.round() / 10.0;
+    if !r.is_finite() {
+        return 0.0;
+    }
+    if r == 0.0 { 0.0 } else { r }
+}
+
 fn fmt_pct1(v: f64) -> String {
     // v0.2.555：舍入后恰为 0 的结果归 +0.0 —— clamp 对 -0.0 返回自身，旧式 format 会输出「-0.0」。
-    let c = if v.is_finite() {
-        let r = (v.clamp(0.0, 100.0) * 10.0).round() / 10.0;
-        if r == 0.0 { 0.0 } else { r }
-    } else {
-        0.0
-    };
+    // v0.2.593：舍入口径走纯函数 v593_pct1_round（常规有限输入逐位不变；非有限回落 0.0）。
+    let c = v593_pct1_round(v);
     format!("{c:.1}")
 }
 
@@ -6269,5 +6292,30 @@ mod tests {
         assert_eq!(v592_bucket_ok_pct(50.0, f64::MAX).to_bits(), 0x00b3_8800_0000_0001);
         assert_eq!(v592_bucket_ok_pct(1e308, 1e-300), 0.0);
         assert_eq!(v592_bucket_ok_pct(1e300, 1e-8), 0.0);
+    }
+
+    #[test]
+    fn v593_pct1_round_branches() {
+        // v593_pct1_round：常规有限 —— 12.34 → round(123.4) = 123 / 10 = 12.3；12.36 → 12.4；0.05 → round(0.5) = 1 / 10 = 0.1；
+        // 0.04 → round(0.4) = 0 / 10 = 0.0；50.0 原样；99.96 → round(999.6) = 1000 / 10 = 100.0。
+        assert_eq!(v593_pct1_round(12.34), 12.3);
+        assert_eq!(v593_pct1_round(12.36), 12.4);
+        assert_eq!(v593_pct1_round(0.05), 0.1);
+        assert_eq!(v593_pct1_round(0.04), 0.0);
+        assert_eq!(v593_pct1_round(50.0), 50.0);
+        assert_eq!(v593_pct1_round(99.96), 100.0);
+        // 越界夹紧：150 → 夹 100.0；−5 → 夹 0.0；−0.0 归 +0.0（位型为 0）。
+        assert_eq!(v593_pct1_round(150.0), 100.0);
+        assert_eq!(v593_pct1_round(-5.0), 0.0);
+        assert_eq!(v593_pct1_round(-0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(v593_pct1_round(0.0).to_bits(), 0.0f64.to_bits());
+        // 非有限：NaN / +Inf / −Inf 一律回落 0.0。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v593_pct1_round(v), 0.0);
+        }
+        // 极值有限：f64::MAX 夹 100.0；−f64::MAX 夹 0.0；f64::MIN_POSITIVE 舍入 0.0。
+        assert_eq!(v593_pct1_round(f64::MAX), 100.0);
+        assert_eq!(v593_pct1_round(-f64::MAX), 0.0);
+        assert_eq!(v593_pct1_round(f64::MIN_POSITIVE), 0.0);
     }
 }
