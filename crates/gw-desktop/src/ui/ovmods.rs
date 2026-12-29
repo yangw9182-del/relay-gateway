@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.591：图表第九十五轮低风险打磨（复核 v0.2.590 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.590 未回退：v590_kpi_site_ratio（约 L2248）仍在原位、行为不变；
+//! - traffic 明细「成功率 %」列占比值抽成纯函数 v591_detail_ok_pct（约 L2274）：
+//!   clamp(ok_b / bt × 100, 0, 100)（先除后乘，与旧内联次序一致）；ok_b / bt 任一非有限、bt ≤ 0、
+//!   商或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假成功率，NaN 透传）；常规有限输入（含 bt > 0 的 0 / 100 端点与越界夹紧）
+//!   与 traffic 明细占比列旧内联逐位一致；
+//! - 另新增纯逻辑 1 条 v591_detail_ok_pct_branches；测试总数 +1。
 //! v0.2.590：图表第九十四轮低风险打磨（复核 v0.2.589 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.589 未回退：v589_ring_rest（约 L2227）仍在原位、行为不变；
 //! - kpi 瓦片「活跃站点」存活率占比抽成纯函数 v590_kpi_site_ratio（约 L2248）：
@@ -2260,6 +2267,25 @@ fn v590_kpi_site_ratio(alive: f64, groups: f64) -> f64 {
     p.clamp(0.0, 100.0)
 }
 
+/// v0.2.591：traffic 明细「成功率 %」列占比值（纯逻辑，便于退化输入回归）——
+/// clamp(ok_b / bt × 100, 0, 100)（先除后乘，与旧内联次序一致）；ok_b / bt 任一非有限、bt ≤ 0、
+/// 商或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假成功率，NaN 透传）；
+/// 常规有限输入（bt > 0 且商与乘积有限，含 ok_b 0 / bt 端点与越界夹紧）与 traffic 明细占比列旧内联 `(ok_b / bt * 100.0).clamp(0.0, 100.0)` 逐位一致。
+fn v591_detail_ok_pct(ok_b: f64, bt: f64) -> f64 {
+    if !ok_b.is_finite() || !bt.is_finite() || bt <= 0.0 {
+        return 0.0;
+    }
+    let q = ok_b / bt;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let p = q * 100.0;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    p.clamp(0.0, 100.0)
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -3075,7 +3101,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let pct_clip = Rect::from_min_max(Pos2::new((x_fail_col + 1.0).min(x_pct_col - 1.0), row.min.y), Pos2::new(x_pct_col.max(body.min.x + 1.0), row.max.y));
                     let pp = p.with_clip_rect(pct_clip);
                     if bt > 0.0 {
-                        let pct = (ok_b / bt * 100.0).clamp(0.0, 100.0);
+                        // v0.2.591：成功率占比走纯函数 v591_detail_ok_pct（常规有限输入逐位一致；非有限回落 0.0）。
+                        let pct = v591_detail_ok_pct(ok_b, bt);
                         let pc = if pct >= 85.0 { Tone::Green.c500() } else if pct >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
                         pp.text(Pos2::new(x_pct_col, yy), Align2::RIGHT_CENTER, ch::fmt_pct_auto(pct), fm.clone(), pt::mix(pc, col.ink, if dark_d { 0.22 } else { 0.30 }));
                     } else {
@@ -6141,5 +6168,42 @@ mod tests {
         assert_eq!(v590_kpi_site_ratio(50.0, f64::MAX).to_bits(), 0x00b3_8800_0000_0001);
         assert_eq!(v590_kpi_site_ratio(1e308, 1e-300), 0.0);
         assert_eq!(v590_kpi_site_ratio(1e300, 1e-8), 0.0);
+    }
+
+    #[test]
+    fn v591_detail_ok_pct_branches() {
+        // v591_detail_ok_pct：常规有限 —— ok 3、bt 4 → 0.75 × 100 = 75.0；ok 1、bt 2 → 50.0；
+        // ok 0、bt 10 → 0.0；ok 10、bt 10 → 100.0；ok 1、bt 8 → 12.5。
+        assert_eq!(v591_detail_ok_pct(3.0, 4.0), 75.0);
+        assert_eq!(v591_detail_ok_pct(1.0, 2.0), 50.0);
+        assert_eq!(v591_detail_ok_pct(0.0, 10.0), 0.0);
+        assert_eq!(v591_detail_ok_pct(10.0, 10.0), 100.0);
+        assert_eq!(v591_detail_ok_pct(1.0, 8.0), 12.5);
+        // 先除后乘逐位一致：ok 2、bt 3 → 0.6666666666666666 × 100 = 66.66666666666666
+        // （位型 0x4050_aaaa_aaaa_aaaa，非 200/3 的 66.66666666666667）。
+        assert_eq!(v591_detail_ok_pct(2.0, 3.0).to_bits(), 0x4050_aaaa_aaaa_aaaa);
+        // 越界夹紧：ok 20、bt 10 → 200.0 夹到 100.0；ok −5、bt 10 → −50.0 夹到 0.0。
+        assert_eq!(v591_detail_ok_pct(20.0, 10.0), 100.0);
+        assert_eq!(v591_detail_ok_pct(-5.0, 10.0), 0.0);
+        // 零 / 负总量：bt 0 → 0.0（不再除零）；bt −10 → 0.0；ok 0、bt 0 → 0.0。
+        assert_eq!(v591_detail_ok_pct(5.0, 0.0), 0.0);
+        assert_eq!(v591_detail_ok_pct(5.0, -10.0), 0.0);
+        assert_eq!(v591_detail_ok_pct(0.0, 0.0), 0.0);
+        // 非有限：ok_b / bt 任一 NaN 或 ±Inf 一律回落 0.0。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v591_detail_ok_pct(v, 10.0), 0.0);
+            assert_eq!(v591_detail_ok_pct(5.0, v), 0.0);
+            assert_eq!(v591_detail_ok_pct(v, v), 0.0);
+        }
+        // 极值有限：ok = f64::MAX、bt = f64::MAX → 商 1，× 100 = 100.0 原样；
+        // ok = 1e300、bt = 1.0 → 商 1e300，× 100 = 1e302 有限，夹到 100.0；
+        // ok = 50、bt = f64::MAX → 商 50 / MAX，× 100 = 2.781342323134002e-305（位型 0x00b3_8800_0000_0001）原样；
+        // ok = 1e308、bt = 1e-300 → 商溢出 +Inf，回落 0.0（旧式 +Inf 经 clamp 得 100.0）；
+        // ok = 1e300、bt = 1e-8 → 商 1e308 有限，× 100 溢出 +Inf，回落 0.0。
+        assert_eq!(v591_detail_ok_pct(f64::MAX, f64::MAX), 100.0);
+        assert_eq!(v591_detail_ok_pct(1e300, 1.0), 100.0);
+        assert_eq!(v591_detail_ok_pct(50.0, f64::MAX).to_bits(), 0x00b3_8800_0000_0001);
+        assert_eq!(v591_detail_ok_pct(1e308, 1e-300), 0.0);
+        assert_eq!(v591_detail_ok_pct(1e300, 1e-8), 0.0);
     }
 }

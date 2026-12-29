@@ -15,6 +15,9 @@
 //!   避免两边同时跑把上游打爆、把状态文件写乱。
 //! - **落盘串行**：`run_checkin` 内已保证（并发只用于发请求）。
 //! - 所有任务出错只记日志，绝不让 tokio task panic 拖垮网关。
+//!
+//! v0.2.591：自动补漏的预算下限 `env.max(floor)` 抽成纯函数 `v591_at_least`
+//! （常规输入逐位一致，`floor == 0` 也不下沉，`u64::MAX` 不溢出）。
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -90,6 +93,17 @@ fn env_usize(name: &str, default: usize) -> usize {
         .ok()
         .and_then(|v| parse_nonneg::<usize>(&v))
         .unwrap_or(default)
+}
+
+/// v0.2.591：给环境变量解出的秒数套一个下限（旧内联 `.max(floor)` 的纯函数版）。
+/// 常规输入与 `value.max(floor)` 逐位一致；`floor` 取 0 时也不会把值降成负数（u64 无负数），
+/// 极大值不参与任何算术，不会溢出/回绕。
+fn v591_at_least(value: u64, floor: u64) -> u64 {
+    if value < floor {
+        floor
+    } else {
+        value
+    }
 }
 
 /// 起全部后台任务。返回的句柄不用管，随 runtime 一起结束。
@@ -705,7 +719,8 @@ async fn run_topup(ctx: &Ctx) -> bool {
     }
     // 忙碌锁等待：Python 最长可持锁 5400s；等待上限可用 CK_TOPUP_LOCK_WAIT 覆盖。
     if gw_runtime::checkin::busy_lock_live(&root) {
-        let wait = env_u64("GW_CHECKIN_TOPUP_LOCK_WAIT", 1800).max(60);
+        // v0.2.591：下限改用 v591_at_least（常规值逐位不变，边界显式判定）。
+        let wait = v591_at_least(env_u64("GW_CHECKIN_TOPUP_LOCK_WAIT", 1800), 60);
         let t0 = tokio::time::Instant::now();
         tracing::info!(wait_secs = wait, "自动补漏等待忙碌锁释放");
         while gw_runtime::checkin::busy_lock_live(&root)
@@ -719,7 +734,8 @@ async fn run_topup(ctx: &Ctx) -> bool {
         }
     }
     let t0 = tokio::time::Instant::now();
-    let budget = env_u64("GW_CHECKIN_TOPUP_BUDGET", 900).max(120);
+    // v0.2.591：预算下限同样走 v591_at_least（常规 900/120 逐位不变）。
+    let budget = v591_at_least(env_u64("GW_CHECKIN_TOPUP_BUDGET", 900), 120);
     let deadline = t0 + Duration::from_secs(budget);
     if !names.is_empty() {
         // 第一遍: 5 站/块，4 并发，单块 300s 硬超时（慢站按块隔离）。
@@ -870,5 +886,30 @@ mod tests {
         // 饱和：u32::MAX × 1800 ≈ 7.7e12 仍在 u64 内；取 u64 上限量级验证饱和不 panic。
         assert_eq!(v580_topup_retry_wait(u32::MAX), 1800u64 * u32::MAX as u64);
         assert_eq!(v580_topup_retry_wait(u32::MAX), 7_730_941_131_000);
+    }
+
+    // ---------- v0.2.591：自动补漏秒数下限纯函数 v591_at_least ----------
+    #[test]
+    fn v591_at_least_branches() {
+        // 常规：与旧内联 value.max(floor) 逐位一致。
+        assert_eq!(v591_at_least(1800, 60), 1800);
+        assert_eq!(v591_at_least(900, 120), 900);
+        assert_eq!(v591_at_least(60, 60), 60);
+        // 低于下限被抬到下限（env 被写成 0 / 1 / 59）。
+        assert_eq!(v591_at_least(0, 60), 60);
+        assert_eq!(v591_at_least(59, 60), 60);
+        assert_eq!(v591_at_least(0, 120), 120);
+        // 下限为 0：任何值原样返回（含 0）。
+        assert_eq!(v591_at_least(0, 0), 0);
+        assert_eq!(v591_at_least(7, 0), 7);
+        // 边界：floor == value±1、floor == u64::MAX、value == u64::MAX。
+        assert_eq!(v591_at_least(1, 2), 2);
+        assert_eq!(v591_at_least(2, 2), 2);
+        assert_eq!(v591_at_least(3, 2), 3);
+        assert_eq!(v591_at_least(0, u64::MAX), u64::MAX);
+        assert_eq!(v591_at_least(u64::MAX - 1, u64::MAX), u64::MAX);
+        assert_eq!(v591_at_least(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(v591_at_least(u64::MAX, 60), u64::MAX);
+        assert_eq!(v591_at_least(u64::MAX, 0), u64::MAX);
     }
 }

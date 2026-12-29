@@ -1,6 +1,9 @@
 //! B5（IDE 一键切号 / 6 层设备指纹与注册表重置 / `ccswitch://` 协议导入导出）
 //! + P2（按需 Python CDP 浏览器救号脚本执行器）
 //! + P3（并发上游 `/v1/models` 同步 & TOML/剪贴板批量 Key 导入）
+//!
+//! v0.2.591：`reset_ide_device` 的 `devDeviceId` 字节折叠抽成纯函数 `v591_dev_id_hash`
+//! （常规 UUID 与旧内联 `fold` 逐位一致；wrapping 乘加溢出回绕不 panic，空串回落种子值）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -71,6 +74,15 @@ pub fn list_ide_statuses() -> Vec<IdeStatus> {
         .collect()
 }
 
+/// v0.2.591：把 `sqm_id` 的 UTF-8 字节按 `acc * 131 + b` 折叠成十进制 `devDeviceId`。
+/// 旧内联式 `.fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64))`
+/// 的纯函数版：常规输入逐位一致；wrapping 乘加保证极端字节序列下溢出回绕不 panic，
+/// 空串回落初始种子 `100_000_000_000_000`。
+fn v591_dev_id_hash(s: &str) -> u64 {
+    s.bytes()
+        .fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64))
+}
+
 /// 6 层设备硬件标识与注册表 `MachineGuid` 重置（对标 TraeWorkAssistant machine.rs）。
 pub fn reset_ide_device(ide: &str, include_registry: bool) -> Result<Value, String> {
     let dir = ide_data_dir(ide)?;
@@ -79,12 +91,8 @@ pub fn reset_ide_device(ide: &str, include_registry: bool) -> Result<Value, Stri
     }
     let sqm_id = gw_runtime::extra_providers::uuid_v4_hyphenated();
     let hex32 = sqm_id.replace('-', "");
-    let dev_id = format!(
-        "{}",
-        sqm_id
-            .bytes()
-            .fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64))
-    );
+    // v0.2.591：devDeviceId 折叠改走 v591_dev_id_hash（常规 UUID 与旧内联式逐位一致，wrapping 防溢出）。
+    let dev_id = format!("{}", v591_dev_id_hash(&sqm_id));
 
     let mut steps = Vec::new();
     // 1. machineid（无 BOM 纯文本）
@@ -711,5 +719,40 @@ sk-proj-abcdef1234567890";
         );
         // 空 base 不会 panic，也不会拼出重复斜杠。
         assert_eq!(models_endpoint(""), "/v1/models");
+    }
+
+    // ---- v0.2.591：devDeviceId 字节折叠纯函数（常规 UUID 逐位一致 + 溢出回绕 + 空串种子） ----
+    #[test]
+    fn v591_dev_id_hash_branches() {
+        // 手算：空串保持种子 100_000_000_000_000。
+        assert_eq!(v591_dev_id_hash(""), 100_000_000_000_000);
+        // "a" = 0x61 = 97：100_000_000_000_000 * 131 + 97 = 13_100_000_000_000_097。
+        assert_eq!(v591_dev_id_hash("a"), 13_100_000_000_000_097);
+        // "ab" = (前值 * 131 + 98) = 1_716_100_000_000_012_805。
+        assert_eq!(v591_dev_id_hash("ab"), 1_716_100_000_000_012_805);
+        // "abc" = 3_448_171_115_487_058_162。
+        assert_eq!(v591_dev_id_hash("abc"), 3_448_171_115_487_058_162);
+        // 常规 UUID 与旧内联 fold 逐位一致。
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let old = uuid
+            .bytes()
+            .fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64));
+        assert_eq!(v591_dev_id_hash(uuid), old);
+        assert_eq!(v591_dev_id_hash(uuid), 13_972_882_720_356_741_777);
+        // 全零 UUID 同样一致。
+        assert_eq!(
+            v591_dev_id_hash("00000000-0000-4000-8000-000000000000"),
+            3_374_168_805_486_511_804
+        );
+        // 溢出回绕（wrapping）而非 panic：100 个 'z'（0x7a）固定结果。
+        let z100 = "z".repeat(100);
+        assert_eq!(v591_dev_id_hash(&z100), 12_718_599_494_366_167_696);
+        // 多字节字符按 UTF-8 字节折叠，不按字符：等价于逐字节旧式子。
+        let cn = "密钥";
+        let old_cn = cn
+            .as_bytes()
+            .iter()
+            .fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(*b as u64));
+        assert_eq!(v591_dev_id_hash(cn), old_cn);
     }
 }

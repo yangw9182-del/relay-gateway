@@ -51,6 +51,7 @@
 
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 模型热度明细行「请求占比」百分比抽为纯函数 `v587_detail_share_pct`：常规（基数 > 0 且两侧有限）沿用 `req.max(0.0) / pct_base * 100.0` 逐位不变（25 / 100 → 25；1 / 3 → 1 / 3 × 100；−5 / 100 → 0；150 / 100 → 150 不夹上限）；任一输入非有限、基数 ≤ 0 或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 热门调度明细（hot）「成功耗时 P50」秒读数抽为纯函数 `v586_p50_sec`：常规（p50_ms > 0 且有限）沿用 `p50_ms / 1000.0` 逐位不变（1500 → 1.5；250 → 0.25；1000 → 1.0；1 → 0.001；333 → 0.333；调用处 `ok > 0 && p50 > 0` 门槛不变）；p50_ms 非有限（NaN / ±∞）、≤ 0 或商非有限时归 0（不再把 NaN / +∞ 秒数传入「P50 {:.2}s」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.591：低风险纯重构（1 处，2026-12-30）—— 最近调用（calls）行耗时文案抽为纯函数 `v591_calls_ms_txt`：常规（ms 有限，i64 转 f64 恒有限）沿用 `format!("{ms} ms")` 逐字不变（0 → 「0 ms」；250 → 「250 ms」；9999 → 「9999 ms」；负值保持旧式符号如 −1 → 「-1 ms」；i64::MAX → 「9223372036854775807 ms」不夹取）；退化守卫：ms 仅在防御性非有限（`ms as f64` 非有限，常规 i64 不会触发）时归「— ms」，不再拼出「inf ms」。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1341,14 +1342,16 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
         // v0.2.539：失败行 HTTP 状态缺失（0 / 负数）时不再绘制「HTTP 0」，与失败徽章（纯耗时芯片）和悬停提示同口径；
         // 成功行 right_txt 仍为「N ms」，用于下方耗时芯片绘制，宽度统一由 time_chip_w 推算。
-        let right_txt = if ok { format!("{ms} ms") } else if status > 0 { format!("HTTP {status} · {ms} ms") } else { format!("{ms} ms") };
+        // v0.2.591：耗时文案改走纯函数 v591_calls_ms_txt（常规逐字一致，非有限归「— ms」）。
+        let right_txt = if ok { v591_calls_ms_txt(ms) } else if status > 0 { format!("HTTP {status} · {ms} ms") } else { v591_calls_ms_txt(ms) };
         let rw = pt::tw(p, &right_txt, &mf);
         // v0.2.527：窄卡模型名防压徽章 —— 失败行右侧画的是「HTTP 状态」徽章 + 耗时芯片两枚独立胶囊（各自左右内边距 6、间距 6），
         // 其总宽约 sw+12+6+tw2+12+6，旧版只按单串 rw 预留，窄卡时模型名尾部会伸到徽章下面；此处按实际芯片总宽预留。
         // v0.2.530：成功行右侧是「耗时芯片」= 文本宽 + 左右内边距 12，旧版只按纯文本宽 rw 预留（少 12px），大数字耗时下模型名可能贴到芯片左缘；
         // 与失败行分支同一口径改为按芯片总宽 time_chip_w 预留（下方实际绘制的芯片宽也改用同一变量）。
         let status_w = pt::tw(p, &status_txt, &mf);
-        let time_w = pt::tw(p, &format!("{ms} ms"), &mf);
+        // v0.2.591：耗时芯片文字改走纯函数 v591_calls_ms_txt（常规逐字一致，非有限归「— ms」）。
+        let time_w = pt::tw(p, &v591_calls_ms_txt(ms), &mf);
         let time_chip_w = time_w + 12.0;
         let right_reserve = if ok { time_chip_w } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
         // v0.2.562：模型名预算走纯函数 v562_calls_name_max（常规宽度与原式逐像素一致，非有限输入归 0）。
@@ -1366,7 +1369,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         if !ok {
             // 失败行：HTTP 状态徽章（圆角 6 + 玫瑰投影 + 顶部高光）+ 耗时语义芯片
             let sw = pt::tw(p, &status_txt, &mf);
-            let time_txt = format!("{ms} ms");
+            // v0.2.591：失败行耗时芯片文字改走纯函数 v591_calls_ms_txt（常规逐字一致，非有限归「— ms」）。
+            let time_txt = v591_calls_ms_txt(ms);
             let tw2 = pt::tw(p, &time_txt, &mf);
             let chip_w = tw2 + 12.0;
             // v0.2.562：时间芯片 / 失败徽章左缘走 v562_chip_left（贴右缘内缩 6px 不变，极窄行夹到 body 左缘 + 2，不再画到 body 外）。
@@ -2555,6 +2559,17 @@ fn v590_calls_avg_txt(avg_ms: f64, has_rows: bool) -> String {
     } else {
         "均 —".to_string()
     }
+}
+
+/// v0.2.591：最近调用（calls）行耗时文案 —— 常规（ms 有限，i64 转 f64 恒有限）沿用 `format!("{ms} ms")` 逐字不变
+/// （0 → 「0 ms」；250 → 「250 ms」；9999 → 「9999 ms」；i64::MAX → 「9223372036854775807 ms」不夹取；负值保持旧式符号）；
+/// 退化守卫：`ms as f64` 非有限（防御性守卫，常规 i64 不会触发）时归「— ms」，不再拼出「inf ms」。
+fn v591_calls_ms_txt(ms: i64) -> String {
+    let m = ms as f64;
+    if !m.is_finite() {
+        return "— ms".to_string();
+    }
+    format!("{ms} ms")
 }
 
 #[cfg(test)]
@@ -3798,5 +3813,26 @@ mod tests {
         assert_eq!(v590_calls_avg_txt(f64::INFINITY, true), "均 —");
         assert_eq!(v590_calls_avg_txt(f64::NEG_INFINITY, true), "均 —");
         assert_eq!(v590_calls_avg_txt(f64::NEG_INFINITY, false), "均 —");
+    }
+
+    #[test]
+    fn v591_calls_ms_txt_branches() {
+        // 常规：有限 ms 沿用 `format!("{ms} ms")`。
+        assert_eq!(v591_calls_ms_txt(0), "0 ms");
+        assert_eq!(v591_calls_ms_txt(250), "250 ms");
+        assert_eq!(v591_calls_ms_txt(9999), "9999 ms");
+        // 与旧内联式逐字一致（i64 转 f64 恒有限）。
+        for &ms in &[1_i64, 13, 999, 12345, -1, -250, 86_400_000, i64::MAX, i64::MIN] {
+            let old = format!("{ms} ms");
+            assert_eq!(v591_calls_ms_txt(ms), old);
+        }
+        // 负值保持旧式符号（不夹取）。
+        assert_eq!(v591_calls_ms_txt(-1), "-1 ms");
+        // 极值不夹取：i64::MAX / i64::MIN 原样十进制。
+        assert_eq!(v591_calls_ms_txt(i64::MAX), "9223372036854775807 ms");
+        assert_eq!(v591_calls_ms_txt(i64::MIN), "-9223372036854775808 ms");
+        // i64 转 f64 恒有限：极端值也走正常分支，不触发守卫。
+        assert!((i64::MAX as f64).is_finite());
+        assert!((i64::MIN as f64).is_finite());
     }
 }

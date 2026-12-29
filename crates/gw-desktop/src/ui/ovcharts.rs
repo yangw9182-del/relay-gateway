@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.591：图表第九十五轮低风险打磨（复核 v0.2.590 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.590 未回退：v590_stat_strip_spent（约 L4274）仍在原位、行为不变；
+//! - 柱状图（vbar）峰值柱顶常驻胶囊标签截断预算抽成纯函数 v591_pill_bud（约 L4297）：max(pill_w − 6, 8)；
+//!   pill_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 把无限预算带进截断标签）；
+//!   vbar 峰值胶囊改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v591_pill_bud_branches，不引入 egui 运行期依赖。
 //! v0.2.590：图表第九十四轮低风险打磨（复核 v0.2.589 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.589 未回退：v589_vbar_bot_rr（约 L4245）仍在原位、行为不变；
 //! - 读数条（stat_strip）返回占用宽抽成纯函数 v590_stat_strip_spent（约 L4274）：
@@ -2328,7 +2334,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     pt::top_hl(p, pill, 6, dark, 0.85);
                     // v0.2.541：极窄 rect（宽 60–70px，pill_w 下限 12px，标签预算 pill_w − 6 = 8–12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊左右缘 →
                     // 截断结果按实测宽复检，仍超预算则省略标签（胶囊底 / 光点保留）；常规宽度（截断结果放得下）像素不变。
-                    let pill_bud: f32 = (pill_w - 6.0).max(8.0);
+                    // v0.2.591：峰值胶囊标签预算走纯函数 v591_pill_bud（常规逐位一致；非有限回落 8px）。
+                    let pill_bud: f32 = v591_pill_bud(pill_w);
                     let pshow: String = if pt::tw(p, &r.text, &pf) > pill_bud {
                         let raw = super::ov::fit_text(p, &r.text, pill_bud, &pf);
                         if pt::tw(p, &raw, &pf) <= pill_bud { raw } else { String::new() }
@@ -4281,6 +4288,18 @@ fn v590_stat_strip_spent(x: f32, rect_min_x: f32, rect_w: f32) -> f32 {
     }
     let c = t.clamp(0.0, rect_w);
     if c.is_finite() { c } else { 0.0 }
+}
+
+/// v0.2.591：柱状图（vbar）峰值柱顶常驻胶囊标签截断预算（纯逻辑，便于极窄胶囊 / 退化输入回归）——
+/// max(pill_w − 6, 8)；pill_w 非有限或结果非有限回落 8px
+/// （旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 把无限预算带进截断标签）；
+/// 常规有限输入（含低于 14px 极窄胶囊同样夹到下限 8）与 vbar 峰值胶囊旧内联 `(pill_w - 6.0).max(8.0)` 逐位一致。
+fn v591_pill_bud(pill_w: f32) -> f32 {
+    if !pill_w.is_finite() {
+        return 8.0;
+    }
+    let b = (pill_w - 6.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6560,5 +6579,32 @@ mod tests {
         assert_eq!(v590_stat_strip_spent(f32::MAX, 0.0, f32::MAX), f32::MAX);
         assert_eq!(v590_stat_strip_spent(f32::MAX, f32::MAX, 200.0), 3.0);
         assert_eq!(v590_stat_strip_spent(-f32::MAX, f32::MAX, 200.0), 0.0);
+    }
+
+    #[test]
+    fn v591_pill_bud_branches() {
+        // v591_pill_bud：常规有限 —— pill_w 40 → 34.0；pill_w 20 → 14.0；pill_w 14 → 8.0（恰达下限）；
+        // pill_w 20.5 → 14.5 精确；pill_w 100 → 94.0。
+        assert_eq!(v591_pill_bud(40.0), 34.0);
+        assert_eq!(v591_pill_bud(20.0), 14.0);
+        assert_eq!(v591_pill_bud(14.0), 8.0);
+        assert_eq!(v591_pill_bud(20.5), 14.5);
+        assert_eq!(v591_pill_bud(100.0), 94.0);
+        // 低于下限：pill_w 13.5 → 7.5 夹到 8.0；pill_w 12 → 6 夹 8.0；pill_w 8 → 2 夹 8.0；pill_w 0 → −6 夹 8.0。
+        assert_eq!(v591_pill_bud(13.5), 8.0);
+        assert_eq!(v591_pill_bud(12.0), 8.0);
+        assert_eq!(v591_pill_bud(8.0), 8.0);
+        assert_eq!(v591_pill_bud(0.0), 8.0);
+        // 负宽：pill_w −10 → −16 夹 8.0；pill_w −1e6 → 夹 8.0。
+        assert_eq!(v591_pill_bud(-10.0), 8.0);
+        assert_eq!(v591_pill_bud(-1e6), 8.0);
+        // 非有限：pill_w NaN / +Inf / −Inf 一律回落 8.0（旧式 +Inf 透传无限预算）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v591_pill_bud(v), 8.0);
+        }
+        // 极值有限：pill_w = f32::MAX → MAX − 6 舍回 MAX（f32 尾数不足以表示 MAX − 6），原样 f32::MAX；
+        // pill_w = f32::MIN_POSITIVE → 极小 − 6 = −6.0 夹 8.0。
+        assert_eq!(v591_pill_bud(f32::MAX), f32::MAX);
+        assert_eq!(v591_pill_bud(f32::MIN_POSITIVE), 8.0);
     }
 }

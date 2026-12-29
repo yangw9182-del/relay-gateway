@@ -5,6 +5,9 @@
 //! - 工作日/白天窗口 `[08:30, 18:00)` + 相邻账号强制 `MIN_SPREAD_MIN = 5` 分钟错峰；
 //! - 当账号数 `>= 5` 时分配 1 个晚间窗口 `[19:00, 22:30)`，模拟真人作息分布；
 //! - 同日已成功或已命中风控提示的账号自动跳过，绝不重复轰炸。
+//!
+//! v0.2.591：失败重试冷却窗口的秒数换算抽成纯函数 `v591_cooldown_secs`
+//! （常规 30 分钟 → 1800s 与原内联式逐位一致；负值归 0，极大分钟数饱和到 i64::MAX）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -109,6 +112,16 @@ pub fn hhmm_from_minutes(min: u32) -> String {
     format!("{:02}:{:02}", min / 60, min % 60)
 }
 
+/// v0.2.591：分钟数换算成秒（失败重试冷却窗口 `FAIL_RETRY_COOLDOWN_MIN * 60` 的纯函数版）。
+/// 常规正数与旧内联式 `(FAIL_RETRY_COOLDOWN_MIN as i64) * 60` 逐位一致（30 → 1800）；
+/// 0/负值归 0（无冷却，宁多勿锁死），极大分钟数用饱和乘封顶到 i64::MAX，不再溢出 panic。
+fn v591_cooldown_secs(minutes: i64) -> i64 {
+    if minutes <= 0 {
+        return 0;
+    }
+    minutes.saturating_mul(60)
+}
+
 /// 生成今日确定性随机错峰签到时刻表 `(uid, minutes_since_midnight)`。
 pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(String, u32)> {
     let mut items: Vec<(u64, String)> = uids
@@ -211,7 +224,8 @@ pub fn failed_recently(rec: &RandomCheckinDayRecord) -> bool {
         return false;
     };
     let elapsed = (Local::now().naive_local() - t).num_seconds();
-    elapsed >= 0 && elapsed < (FAIL_RETRY_COOLDOWN_MIN as i64) * 60
+    // v0.2.591：冷却秒数改走 v591_cooldown_secs（常规 1800 逐位一致，边界饱和）。
+    elapsed >= 0 && elapsed < v591_cooldown_secs(FAIL_RETRY_COOLDOWN_MIN as i64)
 }
 
 impl RandomCheckinStore {
@@ -1117,5 +1131,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.591：分钟→秒冷却换算纯函数 v591_cooldown_secs ----------
+    #[test]
+    fn v591_cooldown_secs_branches() {
+        // 常规：与旧内联式 (FAIL_RETRY_COOLDOWN_MIN as i64) * 60 逐位一致。
+        assert_eq!(v591_cooldown_secs(FAIL_RETRY_COOLDOWN_MIN as i64), 1800);
+        assert_eq!(
+            v591_cooldown_secs(FAIL_RETRY_COOLDOWN_MIN as i64),
+            (FAIL_RETRY_COOLDOWN_MIN as i64) * 60
+        );
+        // 手算：1 分钟 → 60；5 → 300；30 → 1800；60 → 3600。
+        assert_eq!(v591_cooldown_secs(1), 60);
+        assert_eq!(v591_cooldown_secs(5), 300);
+        assert_eq!(v591_cooldown_secs(30), 1800);
+        assert_eq!(v591_cooldown_secs(60), 3600);
+        // 0 与负值归 0（不产生负窗口，避免 elapsed < 负数 恒假的隐含语义）。
+        assert_eq!(v591_cooldown_secs(0), 0);
+        assert_eq!(v591_cooldown_secs(-1), 0);
+        assert_eq!(v591_cooldown_secs(-1800), 0);
+        assert_eq!(v591_cooldown_secs(i64::MIN), 0);
+        // 溢出边界：i64::MAX / 60 精确乘 60；超出 1 即饱和到 i64::MAX。
+        assert_eq!(v591_cooldown_secs(i64::MAX / 60), (i64::MAX / 60) * 60);
+        assert_eq!(v591_cooldown_secs(i64::MAX / 60 + 1), i64::MAX);
+        assert_eq!(v591_cooldown_secs(i64::MAX), i64::MAX);
+        // u32::MAX 分钟（≈ 2.57e11 秒）仍在 i64 范围内，不饱和。
+        assert_eq!(v591_cooldown_secs(u32::MAX as i64), 257_698_037_700);
     }
 }
