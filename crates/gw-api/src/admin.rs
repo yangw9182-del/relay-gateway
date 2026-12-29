@@ -149,6 +149,17 @@ fn nearest_rank_pct(sorted: &[u64], p: f64) -> u64 {
     sorted[idx]
 }
 
+/// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
+/// 分母为 0 返回 0；非 0 分母与旧内联式 `((n as f64) * 1000.0 / den as f64).round() / 10.0`
+/// 逐位一致（`/api/series` 的桶/汇总与 `/api/stats.req` 同口径）。
+fn v581_pct_1dp(num: u64, den: u64) -> f64 {
+    if den == 0 {
+        0.0
+    } else {
+        ((num as f64) * 1000.0 / den as f64).round() / 10.0
+    }
+}
+
 /// 把分钟桶铺成 `/api/series` 响应体（纯函数，便于单测）。
 fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     let mut sum_ok = 0u64;
@@ -167,16 +178,9 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
         .map(|s| {
             // 饱和加：极端桶计数（如外部注入 / 长期运行）下不回绕、不在 debug 下 panic。
             let tot = s.ok.saturating_add(s.fail);
-            let pct = if tot > 0 {
-                ((s.ok as f64) * 1000.0 / tot as f64).round() / 10.0
-            } else {
-                0.0
-            };
-            let fail_pct = if tot > 0 {
-                ((s.fail as f64) * 1000.0 / tot as f64).round() / 10.0
-            } else {
-                0.0
-            };
+            // v0.2.581：桶百分比改走 v581_pct_1dp（常规值逐位不变，den=0 归 0）。
+            let pct = v581_pct_1dp(s.ok, tot);
+            let fail_pct = v581_pct_1dp(s.fail, tot);
             sum_ok = sum_ok.saturating_add(s.ok);
             sum_fail = sum_fail.saturating_add(s.fail);
             // 峰值桶：严格大于才更新，多个并列峰值时取最早那个（升序桶里更直观）。
@@ -209,16 +213,9 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
         })
         .collect();
     let total = sum_ok.saturating_add(sum_fail);
-    let success_pct = if total > 0 {
-        ((sum_ok as f64) * 1000.0 / total as f64).round() / 10.0
-    } else {
-        0.0
-    };
-    let error_pct = if total > 0 {
-        ((sum_fail as f64) * 1000.0 / total as f64).round() / 10.0
-    } else {
-        0.0
-    };
+    // v0.2.581：汇总百分比改走 v581_pct_1dp（常规值逐位不变，total=0 归 0）。
+    let success_pct = v581_pct_1dp(sum_ok, total);
+    let error_pct = v581_pct_1dp(sum_fail, total);
     let active_avg = if samples.is_empty() {
         0.0
     } else {
@@ -673,21 +670,15 @@ fn sort_route_rows(rows: &mut [Value]) {
 /// 与 `callhist::summary_pct_pair` / `ledger::ok_pct_of` 同口径；旧字段 `ok/fail/total` 原样保留。
 fn request_stats_json(ok: u64, fail: u64, last_client_ts: u64) -> Value {
     let total = ok.saturating_add(fail);
-    let pct = |n: u64| -> f64 {
-        if total > 0 {
-            (n as f64 * 1000.0 / total as f64).round() / 10.0
-        } else {
-            0.0
-        }
-    };
     let ok_eff = ok.min(total);
     let fail_eff = fail.min(total.saturating_sub(ok_eff));
     json!({
         "ok": ok,
         "fail": fail,
         "total": total,
-        "success_pct": pct(ok_eff),
-        "fail_pct": pct(fail_eff),
+        // v0.2.581：百分比改走 v581_pct_1dp（常规值逐位不变，total=0 归 0）。
+        "success_pct": v581_pct_1dp(ok_eff, total),
+        "fail_pct": v581_pct_1dp(fail_eff, total),
         "last_client_ts": last_client_ts,
     })
 }
@@ -9313,5 +9304,45 @@ mod tests {
         let mut only_on = HashMap::new();
         only_on.insert("enabled".into(), " TRUE ".into());
         assert_eq!(v569_groups_filter_flags(&only_on), (false, true));
+    }
+
+    // ---------- v0.2.581：/api/series 与 /api/stats.req 百分比抽成纯函数 v581_pct_1dp ----------
+
+    #[test]
+    fn v581_pct_1dp_matches_inline_formula_and_guards_edges() {
+        use super::v581_pct_1dp;
+        // 常规输入：与旧内联式 ((n as f64) * 1000.0 / den as f64).round() / 10.0 逐位一致。
+        for (n, d) in [
+            (0u64, 1u64),
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (1, 8),
+            (7, 8),
+            (123, 456),
+            (999, 1000),
+            (1, 10000),
+            (999_999, 1_000_000),
+        ] {
+            let old = ((n as f64) * 1000.0 / d as f64).round() / 10.0;
+            assert_eq!(v581_pct_1dp(n, d), old, "n={n} d={d}");
+        }
+        // 手算锚点：1/3→33.3，2/3→66.7，1/8→12.5，7/8→87.5，1/2→50.0，123/456→27.0。
+        assert_eq!(v581_pct_1dp(1, 3), 33.3);
+        assert_eq!(v581_pct_1dp(2, 3), 66.7);
+        assert_eq!(v581_pct_1dp(1, 8), 12.5);
+        assert_eq!(v581_pct_1dp(7, 8), 87.5);
+        assert_eq!(v581_pct_1dp(1, 2), 50.0);
+        assert_eq!(v581_pct_1dp(123, 456), 27.0);
+        // 分母为 0 一律 0（含 0/0）。
+        assert_eq!(v581_pct_1dp(0, 0), 0.0);
+        assert_eq!(v581_pct_1dp(5, 0), 0.0);
+        // 极端计数：不溢出为 NaN/Inf，仍为有限数。
+        let big = v581_pct_1dp(u64::MAX, u64::MAX);
+        assert!(big.is_finite(), "big={big}");
+        assert_eq!(big, 100.0);
+        assert_eq!(v581_pct_1dp(0, u64::MAX), 0.0);
     }
 }

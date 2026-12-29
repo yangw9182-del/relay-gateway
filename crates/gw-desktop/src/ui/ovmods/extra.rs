@@ -42,6 +42,7 @@
 //! - v0.2.571：细节打磨（2 处）—— ① 浮层卡片头副标题文字预算抽为纯函数 `v571_ffit_bud`（2026-12-28）：常规沿用 `(副标题预算 − 9).max(20)` 逐像素不变（预算 138 → 129），预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 环形图例每行迷你占比条填充宽抽为纯函数 `v571_donut_bar_fill_w`：常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3），条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 且不绘制零宽填充），极窄条不再以最小 3px 越出条右缘。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 环形图例「其余」列宽抽为纯函数 `v575_donut_all_w`：常规沿用「有剩余项且剩余占比 > 0 且图例卡宽 ≥ 126 取 42，否则 0」逐像素不变；图例卡宽或剩余占比非有限时归 0；② 签到概览「尚未签到」数抽为纯函数 `v575_ck_pending`：常规沿用 `(站点数 − 今日成功 − 今日失败).max(0)` 数值一致（10 / 6 / 1 → 3）；任一输入非有限或差溢出 ±∞ 时归 0；③ 卡片脚注分隔线左右半段宽抽为纯函数 `v575_foot_seg_w`：常规沿用 `(中点 − 端点).max(1.0)` 逐像素不变（210 / 102 → 108）；任一输入非有限或差溢出 ±∞ 时回落最小 1.0。三函数附 `#[test]`；沿用既有 Id 子盐 / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.572：细节打磨（2 处，2026-12-28）—— ① 明细视图行内迷你占比条填充宽抽为纯函数 `v572_detail_bar_fill_w`：常规沿用 `(条宽 × 占比).max(2)` 逐像素不变（条宽 60 / 占比 0.5 → 30；调用处 `frac > 0` 与 `fr.width() > 7` 门槛不变）；条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0；极窄条（条宽 < 2 且占比 > 0）夹到条宽，不再以最小 2px 越出条右缘；② 折线视图顶部玻璃图例条底部强调渐隐线宽抽为纯函数 `v572_line_gw`：常规沿用 `(图例条宽 × 0.42).max(16)` 逐像素不变（条宽 300 → 126；调用处 `lr.width() > 36` 门槛不变），图例条宽非有限时归最小 16，不再把 NaN 宽传入渐变矩形。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.581：细节打磨（1 处，2026-12-29）—— 最近调用（calls）右侧迷你滚动条拇指占比抽为纯函数 `v581_calls_thumb_frac`：常规（可视行 > 0、总行 > 0）沿用 `(vis_rows / rows.len()).clamp(0.12, 1.0)` 逐位不变（3 / 10 → 0.3；1 / 100 → 0.12；10 / 10 → 1）；任一行数为 0 或商非有限时归最小 0.12（不再 0 / 0 得 NaN 传入 `v560_thumb_h` 的拇指高）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1397,7 +1398,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     if rows.len() > vis_rows && drawn_rows > vis_rows {
         let track = Rect::from_min_max(Pos2::new(body.max.x - 2.5, head_r.max.y + 3.0), Pos2::new(body.max.x - 0.5, body.max.y - 2.0));
         p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
-        let frac = (vis_rows as f32 / rows.len() as f32).clamp(0.12, 1.0);
+        // v0.2.581：拇指占比走纯函数 v581_calls_thumb_frac（常规与旧式逐位一致，行数为 0 / 商非有限归最小 0.12）。
+        let frac = v581_calls_thumb_frac(vis_rows, rows.len());
         // v0.2.560：拇指高不再无条件保底 10px（极短卡轨高 < 10 时旧版拇指会高出轨顶），改走纯函数 v560_thumb_h。
         let thumb_h = v560_thumb_h(track.height(), frac);
         let thumb = Rect::from_min_size(track.min, Vec2::new(track.width(), thumb_h));
@@ -2408,6 +2410,21 @@ fn v580_share_of_total_pct(value: f64, total: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.581：最近调用右侧迷你滚动条拇指占比 —— 常规（可视行 > 0、总行 > 0）沿用 `(vis_rows / total_rows).clamp(0.12, 1.0)` 逐位不变
+/// （3 / 10 → 0.3；1 / 100 → 0.12；10 / 10 → 1；20 / 10 → 1）；
+/// 任一行数为 0 或商非有限时归最小 0.12（不再 0 / 0 得 NaN 传入 v560_thumb_h 的拇指高）。
+fn v581_calls_thumb_frac(vis_rows: usize, total_rows: usize) -> f32 {
+    if vis_rows == 0 || total_rows == 0 {
+        return 0.12;
+    }
+    let q = vis_rows as f32 / total_rows as f32;
+    if !q.is_finite() {
+        return 0.12;
+    }
+    let v = q.clamp(0.12, 1.0);
+    if v.is_finite() { v } else { 0.12 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3303,5 +3320,33 @@ mod tests {
         assert_eq!(v580_share_of_total_pct(f64::MAX, f64::MAX), 100.0);
         let tiny = v580_share_of_total_pct(1.0, f64::MAX);
         assert!(tiny.is_finite() && tiny >= 0.0);
+    }
+
+    #[test]
+    fn v581_calls_thumb_frac_branches() {
+        // 常规：3 / 10 → 0.3；5 / 10 → 0.5；10 / 10 → 1；20 / 10 → 1（夹上限）。
+        assert_eq!(v581_calls_thumb_frac(3, 10), 0.3);
+        assert_eq!(v581_calls_thumb_frac(5, 10), 0.5);
+        assert_eq!(v581_calls_thumb_frac(10, 10), 1.0);
+        assert_eq!(v581_calls_thumb_frac(20, 10), 1.0);
+        // 占比低于下限 → 夹到 0.12；恰为下限 → 0.12。
+        assert_eq!(v581_calls_thumb_frac(1, 100), 0.12);
+        assert_eq!(v581_calls_thumb_frac(12, 100), 0.12);
+        // 与旧式逐位一致（常规有限正行数）：`(vis as f32 / total as f32).clamp(0.12, 1.0)`。
+        for &(vis, total) in &[(3usize, 10usize), (1, 3), (7, 9), (12, 100), (99, 200), (4, 5), (1, 1)] {
+            let old = (vis as f32 / total as f32).clamp(0.12, 1.0);
+            assert_eq!(v581_calls_thumb_frac(vis, total), old);
+        }
+        // 行数为 0 → 最小 0.12（旧版 total = 0 时 0 / 0 得 NaN 传入拇指高）。
+        assert_eq!(v581_calls_thumb_frac(0, 0), 0.12);
+        assert_eq!(v581_calls_thumb_frac(5, 0), 0.12);
+        assert_eq!(v581_calls_thumb_frac(0, 10), 0.12);
+        // 极大有限行数：极大 / 极大 → 1；极大 / 1 → 夹到 1；1 / usize::MAX → 夹到 0.12（有限，不产生 NaN）。
+        assert_eq!(v581_calls_thumb_frac(usize::MAX, usize::MAX), 1.0);
+        assert_eq!(v581_calls_thumb_frac(usize::MAX, 1), 1.0);
+        assert_eq!(v581_calls_thumb_frac(1, usize::MAX), 0.12);
+        let big = 1usize << 60;
+        assert_eq!(v581_calls_thumb_frac(big / 2, big), 0.5);
+        assert_eq!(v581_calls_thumb_frac(big / 10, big), 0.1_f32.clamp(0.12, 1.0));
     }
 }

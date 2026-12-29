@@ -2434,7 +2434,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         }
         // 从浮层指向柱顶的引导线（若柱顶在浮层下方）
         if let Some(bar_r) = hover_bar_rect {
-            let ax = cx.clamp(br.min.x + 8.0, br.max.x - 8.0);
+            // v0.2.581：引导线横向锚点走纯函数 v581_vbar_anchor_x（常规有限输入逐位不变；极窄浮层 / 非有限不再 panic 或透传 NaN）。
+            let ax = v581_vbar_anchor_x(cx, br.min.x, br.max.x);
             if bar_r.min.y > br.max.y + 1.0 {
                 let lc = pt::a(r.color, if dark { 0.62 * dark_boost(col).min(1.15) } else { 0.55 });
                 let mut ly = br.max.y;
@@ -3802,7 +3803,8 @@ fn line_chart2_impl(
             // v0.2.515：下限 60 → 24 —— rect 宽 24–64px 时旧下限会把浮层撑出卡片；与 bx 夹紧口径一致。
             // v0.2.523：下限 24 → 8 —— 入口允许 rect.width ≥ 24，旧下限在 rect 宽 24–27px 时仍取 24（大于 rect.width − 4），
             // 与单线折线图 v0.2.522 同口径收紧为 tw ≤ rect.width − 4，左右各留 2px。
-            let avail = (rect.width() - 4.0).max(8.0);
+            // v0.2.581：浮层宽度上限走纯函数 v581_line2_tip_avail（常规有限输入逐位不变；非有限回落 8px）。
+            let avail = v581_line2_tip_avail(rect.width());
             // v0.2.524：极窄浮层（rect.width < 72）与 vbar / hbar 同口径隐藏双色点、读数自 +6 起绘，文字预算 +18（旧 +26 白耗 8px）；
             // 预算公式左右一致：narrow = 左 6 + 文本 + 右 6，常规 = 左 16 + 文本 + 右 10，均落在玻璃圆角内且小于 cap 宽 96。
             let narrow_tip = rect.width() < 72.0;
@@ -4047,6 +4049,36 @@ fn v580_empty_txt_budget(rect_w: f32, inset: f32) -> f32 {
     }
     let b = (rect_w - inset).max(8.0);
     if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.581：双折线悬停浮层宽度上限（纯逻辑，便于极窄卡 / 退化输入回归）—— max(rect_w − 4, 8)；
+/// rect_w 非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 进浮层宽与 tip_place_x，+Inf 得无限可用宽）；
+/// 常规有限输入与 line_chart2 旧内联 `(rect.width() - 4.0).max(8.0)` 逐位一致。
+fn v581_line2_tip_avail(rect_w: f32) -> f32 {
+    if !rect_w.is_finite() {
+        return 8.0;
+    }
+    let b = (rect_w - 4.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.581：vbar 顶部浮层指向柱顶引导线的横向锚点（纯逻辑，便于极窄浮层 / 退化输入回归）——
+/// cx 夹在 [tip_min_x + 8, max(tip_max_x − 8, tip_min_x + 8)]（浮层左右各留 8px 气口；浮层宽 < 16px 时右界退化为左界，
+/// 不再以反向区间调用 clamp 触发 panic）；任一输入非有限或结果非有限回落左界（tip_min_x 非有限时左界取 8px）；
+/// 常规有限输入（浮层宽 ≥ 16px）与 vbar 旧内联 `cx.clamp(br.min.x + 8.0, br.max.x - 8.0)` 逐位一致。
+fn v581_vbar_anchor_x(cx: f32, tip_min_x: f32, tip_max_x: f32) -> f32 {
+    let lo_ok = tip_min_x.is_finite() && (tip_min_x + 8.0).is_finite();
+    let lo = if lo_ok { tip_min_x + 8.0 } else { 8.0 };
+    if !cx.is_finite() || !tip_max_x.is_finite() {
+        return lo;
+    }
+    let hi = (tip_max_x - 8.0).max(lo);
+    if hi.is_finite() {
+        let x = cx.clamp(lo, hi);
+        if x.is_finite() { x } else { lo }
+    } else {
+        lo
+    }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -5932,5 +5964,69 @@ mod tests {
         assert_eq!(v580_empty_txt_budget(f32::MAX, 8.0), f32::MAX);
         assert_eq!(v580_empty_txt_budget(-f32::MAX, 8.0), 8.0);
         assert_eq!(v580_empty_txt_budget(f32::MAX, -f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v581_line2_tip_avail_bounds() {
+        // v581_line2_tip_avail：常规有限 —— rect_w 260 → 256；300 → 296；400 → 396 原样。
+        assert_eq!(v581_line2_tip_avail(260.0), 256.0);
+        assert_eq!(v581_line2_tip_avail(300.0), 296.0);
+        assert_eq!(v581_line2_tip_avail(400.0), 396.0);
+        // 极窄卡：rect_w 24 → 20 原样；12 → 8 恰在下限；10 → 6 夹到 8；0 → −4 夹到 8。
+        assert_eq!(v581_line2_tip_avail(24.0), 20.0);
+        assert_eq!(v581_line2_tip_avail(12.0), 8.0);
+        assert_eq!(v581_line2_tip_avail(10.0), 8.0);
+        assert_eq!(v581_line2_tip_avail(0.0), 8.0);
+        // 小数：rect_w 150.5 → 146.5 原样；rect_w 40.25 → 36.25 原样。
+        assert!((v581_line2_tip_avail(150.5) - 146.5).abs() < 1e-6);
+        assert!((v581_line2_tip_avail(40.25) - 36.25).abs() < 1e-6);
+        // 负值：rect_w −30 → −34 夹到 8 原样保留。
+        assert_eq!(v581_line2_tip_avail(-30.0), 8.0);
+        assert_eq!(v581_line2_tip_avail(-100.0), 8.0);
+        // 非有限：NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v581_line2_tip_avail(v), 8.0);
+        }
+        // 极值有限：rect_w = f32::MAX → MAX − 4 舍入回 MAX 仍有限 → 原样；−f32::MAX → 夹到 8。
+        assert_eq!(v581_line2_tip_avail(f32::MAX), f32::MAX);
+        assert_eq!(v581_line2_tip_avail(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v581_vbar_anchor_x_bounds() {
+        // v581_vbar_anchor_x：常规有限 —— 浮层 [100, 200]、cx 150 → 150 原样；cx 110 → 110；cx 105 → 108（左气口 8）。
+        assert_eq!(v581_vbar_anchor_x(150.0, 100.0, 200.0), 150.0);
+        assert_eq!(v581_vbar_anchor_x(110.0, 100.0, 200.0), 110.0);
+        assert_eq!(v581_vbar_anchor_x(105.0, 100.0, 200.0), 108.0);
+        // 右气口：cx 195 → 192（max.x − 8）；cx 300 → 192。
+        assert_eq!(v581_vbar_anchor_x(195.0, 100.0, 200.0), 192.0);
+        assert_eq!(v581_vbar_anchor_x(300.0, 100.0, 200.0), 192.0);
+        // 极窄浮层（宽 16px 恰成）：[100, 116]、cx 108 → 108；宽 14px（< 16，旧式 clamp panic）：[100, 114] → 右界退化 108。
+        assert_eq!(v581_vbar_anchor_x(108.0, 100.0, 116.0), 108.0);
+        assert_eq!(v581_vbar_anchor_x(107.0, 100.0, 114.0), 108.0);
+        assert_eq!(v581_vbar_anchor_x(400.0, 100.0, 114.0), 108.0);
+        // 宽 8px / 反向区间（max < min）：一律回落左界 tip_min_x + 8。
+        assert_eq!(v581_vbar_anchor_x(104.0, 100.0, 108.0), 108.0);
+        assert_eq!(v581_vbar_anchor_x(150.0, 100.0, 90.0), 108.0);
+        // 小数：浮层 [100.5, 200.25]、cx 150.75 → 150.75 原样；cx 100.5 → 108.5。
+        assert!((v581_vbar_anchor_x(150.75, 100.5, 200.25) - 150.75).abs() < 1e-6);
+        assert!((v581_vbar_anchor_x(100.5, 100.5, 200.25) - 108.5).abs() < 1e-6);
+        // 负坐标浮层：[-40, 40]、cx 0 → 0 原样；cx −30 → −32（min + 8）。
+        assert_eq!(v581_vbar_anchor_x(0.0, -40.0, 40.0), 0.0);
+        assert_eq!(v581_vbar_anchor_x(-30.0, -40.0, 40.0), -32.0);
+        // 非有限：cx NaN / ±Inf → 回落左界 108；tip_max_x NaN / ±Inf → 回落左界 108；
+        // tip_min_x NaN / ±Inf → 左界回落 8px，cx 150 仍夹在 [8, 192] 内原样 150；三者全非有限 → 左界 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v581_vbar_anchor_x(v, 100.0, 200.0), 108.0);
+            assert_eq!(v581_vbar_anchor_x(150.0, 100.0, v), 108.0);
+            assert_eq!(v581_vbar_anchor_x(150.0, v, 200.0), 150.0);
+            assert_eq!(v581_vbar_anchor_x(0.0, v, 200.0), 8.0);
+            assert_eq!(v581_vbar_anchor_x(v, v, v), 8.0);
+        }
+        // 极值有限：tip_min_x = −f32::MAX 时 lo = −MAX + 8 = −MAX（舍入），tip_max_x = 200 时 hi = 192；
+        // cx = 0 → 0 严格落在 (−MAX, 192) 内原样；cx = f32::MAX → 夹到 192；cx = −f32::MAX → lo（−MAX）比较相等原样。
+        assert_eq!(v581_vbar_anchor_x(0.0, -f32::MAX, 200.0), 0.0);
+        assert_eq!(v581_vbar_anchor_x(f32::MAX, -f32::MAX, 200.0), 192.0);
+        assert_eq!(v581_vbar_anchor_x(-f32::MAX, -f32::MAX, 200.0), -f32::MAX);
     }
 }

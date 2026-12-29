@@ -142,6 +142,25 @@ fn looks_like_web_page(body: &[u8]) -> bool {
     head.starts_with("<!doctype") || head.starts_with("<html") || head.contains("<html")
 }
 
+/// v0.2.581：把匹配到的「数字 + 单位」换算成字节数（纯函数，便于单测）。
+/// 数字不有限 / 非正、单位不识别 → `None`；`unit` 先 trim 再 ASCII 忽略大小写匹配：
+/// `bytes`/`b` → 1，`kb`/`kib` → 2^10，`mb`/`mib` → 2^20，`gb`/`gib` → 2^30。
+/// 常规输入与旧内联 `(f * unit as f64) as usize` 逐位一致。
+fn v581_parse_cap_bytes(num: &str, unit: &str) -> Option<usize> {
+    let f = num.parse::<f64>().ok()?;
+    if !f.is_finite() || f <= 0.0 {
+        return None;
+    }
+    let mul: usize = match unit.trim().to_ascii_lowercase().as_str() {
+        "bytes" | "b" => 1,
+        "kb" | "kib" => 1 << 10,
+        "mb" | "mib" => 1 << 20,
+        "gb" | "gib" => 1 << 30,
+        _ => return None,
+    };
+    Some((f * mul as f64) as usize)
+}
+
 /// 从拒绝报文里读出「上限是多少字节」。
 ///
 /// 只认比 `sent` 小、且不小于 1 KiB 的数字（报文里常把 body 自身大小也写出来）。
@@ -151,25 +170,13 @@ pub fn stated_cap(err_body: &[u8], sent: usize) -> usize {
     let mut best = 0usize;
     for caps in cap_sizes().captures_iter(&text) {
         let Some(num) = caps.get(1) else { continue };
-        let Ok(f) = num.as_str().parse::<f64>() else {
-            continue;
-        };
-        if !f.is_finite() || f <= 0.0 {
-            continue;
-        }
-        let unit = match caps
+        // v0.2.581：数字 + 单位换算改走 v581_parse_cap_bytes（常规值逐位不变，非法跳过）。
+        let Some(n) = caps
             .get(2)
-            .map(|m| m.as_str().to_ascii_lowercase())
-            .unwrap_or_default()
-            .as_str()
-        {
-            "bytes" | "b" => 1usize,
-            "kb" | "kib" => 1 << 10,
-            "mb" | "mib" => 1 << 20,
-            "gb" | "gib" => 1 << 30,
-            _ => continue,
+            .and_then(|u| v581_parse_cap_bytes(num.as_str(), u.as_str()))
+        else {
+            continue;
         };
-        let n = (f * unit as f64) as usize;
         if n < (1 << 10) || n >= sent {
             continue;
         }
@@ -1369,5 +1376,72 @@ mod tests {
         // n == 0 仍表示未知，不覆盖已有值。
         assert_eq!(caps.learn(" g1 ", 0), 8 << 20);
         assert_eq!(caps.of("g1"), 8 << 20);
+    }
+
+    // ---- v0.2.581：stated_cap 的数字+单位换算抽成纯函数 v581_parse_cap_bytes ----
+    #[test]
+    fn v581_parse_cap_bytes_matches_inline_units_and_guards_edges() {
+        use super::v581_parse_cap_bytes;
+        // 旧内联式：(f * mul as f64) as usize；单位为 trim 后 ASCII 忽略大小写。
+        let old = |num: &str, unit: &str| -> Option<usize> {
+            let f = num.parse::<f64>().ok()?;
+            if !f.is_finite() || f <= 0.0 {
+                return None;
+            }
+            let mul: usize = match unit.trim().to_ascii_lowercase().as_str() {
+                "bytes" | "b" => 1,
+                "kb" | "kib" => 1 << 10,
+                "mb" | "mib" => 1 << 20,
+                "gb" | "gib" => 1 << 30,
+                _ => return None,
+            };
+            Some((f * mul as f64) as usize)
+        };
+        for (n, u) in [
+            ("1", "bytes"),
+            ("1", "b"),
+            ("1", "kb"),
+            ("1", "kib"),
+            ("1", "mb"),
+            ("1", "mib"),
+            ("1", "gb"),
+            ("1", "gib"),
+            ("32", "MB"),
+            ("12.5", "MiB"),
+            ("0.5", "mb"),
+            ("100000", "bytes"),
+            ("2", "gib"),
+            ("0", "mb"),
+            ("-3", "mb"),
+            ("abc", "mb"),
+            ("inf", "mb"),
+            ("NaN", "mb"),
+            ("1e999", "mb"),
+            ("2", "tb"),
+            ("2", ""),
+            ("2", " mib "),
+            ("2", "KiB"),
+        ] {
+            assert_eq!(v581_parse_cap_bytes(n, u), old(n, u), "n={n:?} u={u:?}");
+        }
+        // 手算锚点：1 MB = 1048576，0.5 MB = 524288，1 KiB = 1024，2 GiB = 2147483648。
+        assert_eq!(v581_parse_cap_bytes("1", "mb"), Some(1 << 20));
+        assert_eq!(v581_parse_cap_bytes("0.5", "mb"), Some(512 << 10));
+        assert_eq!(v581_parse_cap_bytes("1", "KiB"), Some(1024));
+        assert_eq!(v581_parse_cap_bytes("2", "gib"), Some(2 << 30));
+        assert_eq!(v581_parse_cap_bytes("100000", "bytes"), Some(100000));
+        // 非有限 / 非正 / 非法数字 / 未知单位一律 None。
+        assert_eq!(v581_parse_cap_bytes("NaN", "mb"), None);
+        assert_eq!(v581_parse_cap_bytes("inf", "mb"), None);
+        assert_eq!(v581_parse_cap_bytes("0", "mb"), None);
+        assert_eq!(v581_parse_cap_bytes("-1", "kb"), None);
+        assert_eq!(v581_parse_cap_bytes("abc", "kb"), None);
+        assert_eq!(v581_parse_cap_bytes("2", "tb"), None);
+        assert_eq!(v581_parse_cap_bytes("2", ""), None);
+        // 与 stated_cap 的既有口径保持：换算结果落在 [1 KiB, sent) 才采纳。
+        assert_eq!(stated_cap(b"limit is 512 kb", 8 << 20), 512 << 10);
+        assert_eq!(stated_cap(b"at most 2 gib", 8 << 30), 2 << 30);
+        assert_eq!(stated_cap(b"1023 bytes", 4 << 20), 0);
+        assert_eq!(stated_cap(b"1024 bytes", 2048), 1024);
     }
 }

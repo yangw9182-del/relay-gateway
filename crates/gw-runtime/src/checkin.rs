@@ -983,6 +983,13 @@ pub fn busy_lock_path(root_dir: &Path) -> PathBuf {
     root_dir.join("checkin_busy.lock")
 }
 
+/// v0.2.581：从 `checkin_busy.lock` 文本解析持锁进程 pid（纯函数，便于单测）。
+/// 先 trim 首尾空白再按 u32 解析；空串 / 非数字 / 负数 / 超出 u32 一律回落 0（= 无有效 pid），
+/// 与旧内联写法 `s.trim().parse::<u32>().ok().unwrap_or(0)` 逐位一致。
+fn v581_busy_lock_pid(raw: &str) -> u32 {
+    raw.trim().parse::<u32>().ok().unwrap_or(0)
+}
+
 /// 忙碌标记是否被**其它存活进程**持有（与 Python `busy_lock_live` 同口径）。
 /// 持锁进程已死 / 超过 40 分钟视为残留并清理。
 pub fn busy_lock_live(root_dir: &Path) -> bool {
@@ -1002,9 +1009,10 @@ pub fn busy_lock_live(root_dir: &Path) -> bool {
         let _ = std::fs::remove_file(&path);
         return false;
     }
+    // v0.2.581：pid 文本解析改走 v581_busy_lock_pid（常规值逐位不变，非法归 0）。
     let pid = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|s| v581_busy_lock_pid(&s))
         .unwrap_or(0);
     if pid > 0 && pid != std::process::id() && pid_alive(pid) {
         return true;
@@ -3795,5 +3803,44 @@ mod tests {
         // 轻度溢出：now=u64::MAX 时饱和减为 0。
         st.cooldown_until = f64::INFINITY;
         assert_eq!(st.cool_left(u64::MAX), 0);
+    }
+
+    // ---------- v0.2.581：忙碌锁 pid 文本解析抽成纯函数 v581_busy_lock_pid ----------
+
+    #[test]
+    fn v581_busy_lock_pid_matches_inline_parse_and_guards_edges() {
+        use super::v581_busy_lock_pid;
+        // 常规输入：与旧内联式 s.trim().parse::<u32>().ok().unwrap_or(0) 逐位一致。
+        for s in [
+            "0",
+            "1",
+            "1234",
+            "4294967295",
+            " 1234 ",
+            "\t42\n",
+            "  \r\n 99 \t",
+            "",
+            "   ",
+            "-1",
+            "+5",
+            "12.5",
+            "abc",
+            "123abc",
+            "4294967296",
+            "99999999999999999999",
+        ] {
+            let old = s.trim().parse::<u32>().ok().unwrap_or(0);
+            assert_eq!(v581_busy_lock_pid(s), old, "s={s:?}");
+        }
+        // 手算锚点：外层空白被剥掉；u32 上限保留，上限 +1 归 0。
+        assert_eq!(v581_busy_lock_pid("4242"), 4242);
+        assert_eq!(v581_busy_lock_pid(" 4242\r\n"), 4242);
+        assert_eq!(v581_busy_lock_pid("4294967295"), u32::MAX);
+        assert_eq!(v581_busy_lock_pid("4294967296"), 0);
+        // 空 / 纯空白 / 非数字 / 负数 → 0（= 无有效 pid，锁按残留清理）。
+        assert_eq!(v581_busy_lock_pid(""), 0);
+        assert_eq!(v581_busy_lock_pid(" \t\n"), 0);
+        assert_eq!(v581_busy_lock_pid("not-a-pid"), 0);
+        assert_eq!(v581_busy_lock_pid("-7"), 0);
     }
 }

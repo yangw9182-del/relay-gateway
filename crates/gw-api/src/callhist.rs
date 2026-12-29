@@ -951,21 +951,29 @@ fn init_db(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// v0.2.581：从 `chat_url` 提取商家主机名（纯函数，便于单测）。
+///
+/// 先 trim 首尾空白、空串不解析；解析失败或无主机返回 `None`；主机名先 trim 再剥 `www.`
+/// 前缀，剥后为空（如 `https://www./v1`）同样返回 `None`。旧 `provider_of` 内联写法
+/// 的等价抽取，常规输入返回逐字节相同的 `Some(host)`。
+fn v581_provider_host(chat_url: Option<&str>) -> Option<String> {
+    let u = chat_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed = url::Url::parse(u).ok()?;
+    let h = parsed.host_str()?;
+    let host = h.trim().trim_start_matches("www.");
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
 /// 由组 id 推导商家名：优先 `chat_url` 主机名，其次 gid。
 pub fn provider_of(chat_url: Option<&str>, gid: &str) -> String {
     // v0.2.537：先 trim 掉空白；剥掉 `www.` 后若主机名为空（如 `https://www./v1`），
     // 回落 gid，而不是返回空商家名。
-    if let Some(u) = chat_url.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(parsed) = url::Url::parse(u) {
-            if let Some(h) = parsed.host_str() {
-                let host = h.trim().trim_start_matches("www.");
-                if !host.is_empty() {
-                    return host.to_string();
-                }
-            }
-        }
-    }
-    gid.to_string()
+    // v0.2.581：主机名提取抽成 v581_provider_host（常规输入返回逐字节相同的主机名）。
+    v581_provider_host(chat_url).unwrap_or_else(|| gid.to_string())
 }
 
 /// 统一入口：写入内存热环（200 条）+ 可选持久化历史。
@@ -1968,5 +1976,52 @@ mod tests {
         let bad = parse_callhist_config("\u{feff}{not json");
         assert!(matches!(bad, Some(Err(_))));
         assert!(parse_callhist_config("{").is_some_and(|r| r.is_err()));
+    }
+
+    // ---------- v0.2.581：provider_of 的主机名提取抽成纯函数 v581_provider_host ----------
+
+    #[test]
+    fn v581_provider_host_matches_provider_of_and_guards_edges() {
+        use super::{provider_of, v581_provider_host};
+        // 常规输入：与旧内联逻辑逐字节一致。
+        assert_eq!(
+            v581_provider_host(Some("https://api.openai.com/v1/chat/completions")).as_deref(),
+            Some("api.openai.com")
+        );
+        assert_eq!(
+            v581_provider_host(Some("  https://api.openai.com/v1  ")).as_deref(),
+            Some("api.openai.com")
+        );
+        // www. 前缀剥一层（trim_start_matches 会剥完重复前缀，与旧写法一致），剥后为空返回 None。
+        assert_eq!(
+            v581_provider_host(Some("https://www.example.com/v1")).as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            v581_provider_host(Some("https://www.www.example.com/v1")).as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(v581_provider_host(Some("https://www./v1")), None);
+        // 缺失 / 空串 / 纯空白 / 非 URL / 无主机 一律 None。
+        assert_eq!(v581_provider_host(None), None);
+        assert_eq!(v581_provider_host(Some("")), None);
+        assert_eq!(v581_provider_host(Some("   \t\n")), None);
+        assert_eq!(v581_provider_host(Some("not a url")), None);
+        // 无主机的合法 URL（无 host 的 scheme）返回 None，不 panic。
+        assert_eq!(v581_provider_host(Some("about:blank")), None);
+        // 与 provider_of 的回退关系：主机名可提取时用主机名，否则回落 gid。
+        for (u, g) in [
+            (Some("https://api.openai.com/v1/chat/completions"), "g1"),
+            (Some("https://www.example.com/v1"), "g1"),
+            (Some("https://www./v1"), "g_fallback"),
+            (Some("   "), "g_blank"),
+            (Some(""), "g_empty"),
+            (None, "g_none"),
+        ] {
+            let expect = v581_provider_host(u).unwrap_or_else(|| g.to_string());
+            assert_eq!(provider_of(u, g), expect, "u={u:?} g={g}");
+        }
+        assert_eq!(provider_of(Some("https://api.openai.com/v1"), "g1"), "api.openai.com");
+        assert_eq!(provider_of(Some("https://www./v1"), "g_fallback"), "g_fallback");
     }
 }

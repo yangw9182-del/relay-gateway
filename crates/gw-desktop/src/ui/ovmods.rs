@@ -2006,6 +2006,61 @@ fn v580_ring_tot_budget(body_w: f32, x_off: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.581：traffic 明细悬停浮层纵向落位（纯逻辑，便于极矮内容区 / 退化输入回归）——
+/// 先贴被悬停行上方（row_min_y − hh − 5），小于 body_min_y + 1 时翻到行下 max(row_max_y + 5, 夹在内容区内)，
+/// 最后夹在 [body_min_y + 1, max(body_max_y − hh − 1, body_min_y + 1)]；任一输入非有限或结果非有限回落顶边 +1
+/// （body_min_y 非有限时取 1px）；常规有限输入与 traffic 明细旧内联四行逐位一致。
+fn v581_detail_tip_y(
+    row_min_y: f32,
+    row_max_y: f32,
+    body_min_y: f32,
+    body_max_y: f32,
+    hh: f32,
+) -> f32 {
+    if !row_min_y.is_finite() || !row_max_y.is_finite() || !body_max_y.is_finite() || !hh.is_finite() {
+        return v581_detail_top(body_min_y);
+    }
+    let lo = if body_min_y.is_finite() && (body_min_y + 1.0).is_finite() {
+        body_min_y + 1.0
+    } else {
+        return 1.0;
+    };
+    let hi = (body_max_y - hh - 1.0).max(lo);
+    if !hi.is_finite() {
+        return lo;
+    }
+    let mut by = row_min_y - hh - 5.0;
+    if by < lo {
+        by = (row_max_y + 5.0).min(hi);
+    }
+    if !by.is_finite() {
+        return lo;
+    }
+    let y = by.clamp(lo, hi);
+    if y.is_finite() { y } else { lo }
+}
+
+/// v0.2.581：traffic 明细浮层纵向回退顶边（body_min_y + 1，非有限 / 溢出取 1px），供 v581_detail_tip_y 退化分支使用。
+fn v581_detail_top(body_min_y: f32) -> f32 {
+    if body_min_y.is_finite() && (body_min_y + 1.0).is_finite() {
+        body_min_y + 1.0
+    } else {
+        1.0
+    }
+}
+
+/// v0.2.581：traffic 明细行尾省略脚注裁剪窗左右界（纯逻辑，便于极窄内容区 / 退化输入回归）——
+/// ol = min(body_min_x + 8, body_max_x − 1)，or = max(body_max_x − 8, ol + 1)（保证窗口宽 ≥ 1px，不出现反向裁剪窗）；
+/// 任一输入非有限或结果非有限回落 (8, 9)；常规有限输入与 traffic 明细旧内联两行逐位一致。
+fn v581_detail_foot_clip(body_min_x: f32, body_max_x: f32) -> (f32, f32) {
+    if !body_min_x.is_finite() || !body_max_x.is_finite() {
+        return (8.0, 9.0);
+    }
+    let ol = (body_min_x + 8.0).min(body_max_x - 1.0);
+    let or = (body_max_x - 8.0).max(ol + 1.0);
+    if ol.is_finite() && or.is_finite() { (ol, or) } else { (8.0, 9.0) }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2865,8 +2920,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let otxt_raw = fit_text(p, &format!("其余 {} 个时间桶在下方滚动可见", rows_total - rows_drawn), foot_bud, &of);
                 let otxt: String = if pt::tw(p, &otxt_raw, &of) <= foot_bud { otxt_raw } else { String::new() };
                 if !otxt.is_empty() {
-                    let ol = (body.min.x + 8.0).min(body.max.x - 1.0);
-                    let or = (body.max.x - 8.0).max(ol + 1.0);
+                    // v0.2.581：裁剪窗左右界走纯函数 v581_detail_foot_clip（常规有限输入逐位不变；非有限回落 (8, 9)）。
+                    let (ol, or) = v581_detail_foot_clip(body.min.x, body.max.x);
                     let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
                     // v0.2.545：深色主题行尾脚注改用 tip_sub_c 并略提 alpha（极暗底 10pt 脚注更清晰），浅色与旧式逐像素一致。
                     let fc = pt::a(ch::tip_sub_c(col), if col.dark { 0.80 } else { 0.70 });
@@ -2903,11 +2958,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 不再被夹回顶边后越出内容区底边压到下一张卡；随后按实际高度逐行降级（见下）。
                 // v0.2.557：浮层高走纯逻辑 traffic_tip_h（常规高度恒 56，逐位不变）。
                 let hh: f32 = traffic_tip_h(body.height());
-                let mut by = row.min.y - hh - 5.0;
-                if by < body.min.y + 1.0 {
-                    by = (row.max.y + 5.0).min((body.max.y - hh - 1.0).max(body.min.y + 1.0));
-                }
-                by = by.clamp(body.min.y + 1.0, (body.max.y - hh - 1.0).max(body.min.y + 1.0));
+                // v0.2.581：浮层纵向落位（贴上 / 翻下 / 夹回顶边）走纯函数 v581_detail_tip_y（常规有限输入逐位不变；非有限回落顶边 +1）。
+                let by = v581_detail_tip_y(row.min.y, row.max.y, body.min.y, body.max.y, hh);
                 // v0.2.512：第三行（较活跃均值，基线 by+49）仅在浮层整行都落在内容区内时绘制；极矮卡片下浮层被夹回
                 // 顶边、第三行会越出内容区被硬裁，此时省略第三行（前两行读数保留）。常规卡片恒为 true，与旧版一致。
                 // v0.2.557：第三行准入走纯逻辑 detail_tip_cmp_fits（行为逐位一致）。
@@ -5498,5 +5550,72 @@ mod tests {
         assert_eq!(v580_ring_tot_budget(f32::MAX, 100.0), f32::MAX);
         assert_eq!(v580_ring_tot_budget(-f32::MAX, 100.0), 8.0);
         assert_eq!(v580_ring_tot_budget(f32::MAX, -f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v581_detail_tip_y_bounds() {
+        // v581_detail_tip_y：常规内容区 [0, 200]、行 [80, 100]、浮层高 56 —— 贴上 80 − 56 − 5 = 19 原样。
+        assert_eq!(v581_detail_tip_y(80.0, 100.0, 0.0, 200.0, 56.0), 19.0);
+        // 上方空间不足：行 [30, 50]、hh 56 —— 30 − 61 = −31 < 1 → 翻到行下 50 + 5 = 55（夹在 [1, 143]）原样。
+        assert_eq!(v581_detail_tip_y(30.0, 50.0, 0.0, 200.0, 56.0), 55.0);
+        // 行下也不足（极矮内容区 [0, 40]，hh 38）：贴上行 10 − 43 = −33 → 翻下 20 + 5 = 25，夹在 [1, max(1, 1)] = 1。
+        assert_eq!(v581_detail_tip_y(10.0, 20.0, 0.0, 40.0, 38.0), 1.0);
+        // 翻下超出底边：内容区 [0, 100]、hh 56、行 [10, 20] → 上 −51 → 下 25 夹在 [1, 43] → 25；行 [30, 40] → 上 −31 → 下 45 夹到 43。
+        assert_eq!(v581_detail_tip_y(10.0, 20.0, 0.0, 100.0, 56.0), 25.0);
+        assert_eq!(v581_detail_tip_y(30.0, 40.0, 0.0, 100.0, 56.0), 43.0);
+        // 非零原点内容区 [10, 110]、行 [20, 30]、hh 56 → 上 −41 < 11 → 下 35 夹在 [11, 53] → 35。
+        assert_eq!(v581_detail_tip_y(20.0, 30.0, 10.0, 110.0, 56.0), 35.0);
+        // 小数：row_min_y 80.5、row_max_y 100.25、body [0, 200]、hh 56 → 19.5 原样。
+        assert!((v581_detail_tip_y(80.5, 100.25, 0.0, 200.0, 56.0) - 19.5).abs() < 1e-6);
+        // 非有限：任一输入 NaN / ±Inf 一律回落顶边 +1（body_min_y 非有限取 1px）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v581_detail_tip_y(v, 100.0, 0.0, 200.0, 56.0), 1.0);
+            assert_eq!(v581_detail_tip_y(80.0, v, 0.0, 200.0, 56.0), 1.0);
+            assert_eq!(v581_detail_tip_y(80.0, 100.0, 0.0, v, 56.0), 1.0);
+            assert_eq!(v581_detail_tip_y(80.0, 100.0, v, 200.0, 56.0), 1.0);
+            assert_eq!(v581_detail_tip_y(v, v, v, v, v), 1.0);
+        }
+        // 极值有限：hh = f32::MAX、内容区 [0, 200] → hi = max(200 − MAX − 1, 1) = 1 → 回落 1；
+        // body_min_y = f32::MAX → lo = MAX + 1 舍入回 MAX（仍有限）→ hi = max(143, MAX) = MAX → 夹到 MAX。
+        assert_eq!(v581_detail_tip_y(80.0, 100.0, 0.0, 200.0, f32::MAX), 1.0);
+        assert_eq!(v581_detail_tip_y(80.0, 100.0, f32::MAX, 200.0, 56.0), f32::MAX);
+        // v581_detail_top 同口径：有限 → +1；非有限 → 1；MAX + 1 舍入回 MAX 仍有限 → 原样返回 MAX。
+        assert_eq!(v581_detail_top(12.5), 13.5);
+        assert_eq!(v581_detail_top(f32::NAN), 1.0);
+        assert_eq!(v581_detail_top(f32::MAX), f32::MAX);
+        // 极矮反向内容区（body_max_y < body_min_y）：行 [5, 10]、body [100, 50]、hh 38 —— lo 101、hi max(11, 101) = 101 → 夹到 101。
+        assert_eq!(v581_detail_tip_y(5.0, 10.0, 100.0, 50.0, 38.0), 101.0);
+    }
+
+    #[test]
+    fn v581_detail_foot_clip_bounds() {
+        // v581_detail_foot_clip：常规内容区 [10, 200] —— ol = min(18, 199) = 18；or = max(192, 19) = 192 原样。
+        assert_eq!(v581_detail_foot_clip(10.0, 200.0), (18.0, 192.0));
+        // 极窄内容区 [10, 20]：ol = min(18, 19) = 18；or = max(12, 19) = 19（窗口宽 ≥ 1px，不反向）。
+        assert_eq!(v581_detail_foot_clip(10.0, 20.0), (18.0, 19.0));
+        // 更窄 [10, 15]：ol = min(18, 14) = 14；or = max(7, 15) = 15。
+        assert_eq!(v581_detail_foot_clip(10.0, 15.0), (14.0, 15.0));
+        // 退化 / 反向内容区 [20, 10]：ol = min(28, 9) = 9；or = max(2, 10) = 10。
+        assert_eq!(v581_detail_foot_clip(20.0, 10.0), (9.0, 10.0));
+        // 小数：内容区 [10.5, 200.25] → ol = 18.5；or = max(192.25, 19.5) = 192.25。
+        assert!((v581_detail_foot_clip(10.5, 200.25).0 - 18.5).abs() < 1e-6);
+        assert!((v581_detail_foot_clip(10.5, 200.25).1 - 192.25).abs() < 1e-6);
+        // 零宽 / 负坐标：内容区 [−30, −10] → ol = min(−22, −11) = −22；or = max(−18, −21) = −18。
+        assert_eq!(v581_detail_foot_clip(-30.0, -10.0), (-22.0, -18.0));
+        // 非有限：任一输入 NaN / ±Inf 一律回落 (8, 9)（引导窗宽 1px）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v581_detail_foot_clip(v, 200.0), (8.0, 9.0));
+            assert_eq!(v581_detail_foot_clip(10.0, v), (8.0, 9.0));
+            assert_eq!(v581_detail_foot_clip(v, v), (8.0, 9.0));
+        }
+        // 极值有限：max = f32::MAX → ol = min(18, MAX − 1) = 18；or = MAX − 8 舍入回 MAX 仍有限 → (18, MAX)；
+        // min = −f32::MAX、max 200 → ol = max − 1 = 199；or = max(192, 199 + 1 = 200) = 200；
+        // min = 10、max = −f32::MAX → ol = 18.min(−MAX − 1 = −MAX) = −MAX；
+        // or = max(−MAX − 8 = −MAX, −MAX + 1) = −MAX + 1（1px 窗右界）→ (−MAX, −MAX + 1)。
+        assert_eq!(v581_detail_foot_clip(10.0, f32::MAX), (18.0, f32::MAX));
+        assert_eq!(v581_detail_foot_clip(-f32::MAX, 200.0), (199.0, 200.0));
+        assert_eq!(v581_detail_foot_clip(10.0, -f32::MAX), (-f32::MAX, -f32::MAX + 1.0));
+        // 极窄边界恰在 1px 窗：内容区 [100, 109] → ol = min(108, 108) = 108；or = max(101, 109) = 109。
+        assert_eq!(v581_detail_foot_clip(100.0, 109.0), (108.0, 109.0));
     }
 }
