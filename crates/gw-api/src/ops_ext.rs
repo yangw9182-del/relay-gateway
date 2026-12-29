@@ -443,7 +443,8 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
 mod tests {
     use super::{
         budget_alert_should_fire, budget_alert_window, oidc_exp_unix, ops_ext_source, telegram_url,
-        trim_oidc_token, trim_ops_target, validate_oidc_claims, OpsExtStore, OpsNotifyConfig,
+        trim_oidc_token, trim_ops_target, v592_session_scan_limit, validate_oidc_claims,
+        OpsExtStore, OpsNotifyConfig,
     };
     use base64::Engine as _;
     use serde_json::json;
