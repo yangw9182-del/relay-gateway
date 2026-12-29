@@ -4,6 +4,9 @@
 //!
 //! v0.2.591：`reset_ide_device` 的 `devDeviceId` 字节折叠抽成纯函数 `v591_dev_id_hash`
 //! （常规 UUID 与旧内联 `fold` 逐位一致；wrapping 乘加溢出回绕不 panic，空串回落种子值）。
+//!
+//! v0.2.596：批量粘贴文本里 URL 尾随标点的剥离抽成纯函数 `v596_trim_url_tail`
+//! （同一标点集合、逐字节等价；整段皆标点时返回空串，调用方照旧跳过）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -440,6 +443,18 @@ pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
     parse_bulk_clipboard_with(raw, url_re, key_re)
 }
 
+/// v0.2.596：剥离粘贴文本中 URL 末尾的句末 / 括号标点（纯函数）。
+///
+/// 与旧内联 `trim_end_matches([...])` 同一标点集合、同一字节语义：
+/// 只从末尾剥掉列出的 ASCII 与中文标点，中间的 `:` / `/` / `?x=1` 不受影响；
+/// 整段都是标点时返回空串（调用方据此跳过，不覆盖之前的有效地址）。
+fn v596_trim_url_tail(s: &str) -> &str {
+    const TAIL: [char; 13] = [
+        ',', ';', '.', ')', ']', '}', ':', '!', '?', '。', '，', '；', '、',
+    ];
+    s.trim_end_matches(&TAIL[..])
+}
+
 /// v0.2.535：解析主体（正则注入，便于单测直接用确定性正则而不依赖凭证形态）。
 /// 同一 (url, key) 只保留第一次出现，输出顺序保持粘贴时的出现顺序。
 fn parse_bulk_clipboard_with(
@@ -464,9 +479,8 @@ fn parse_bulk_clipboard_with(
             // 不剥掉会让生成的 base_url 带上 `)`/`。` 导致后续请求 404；剥完为空则跳过。
             // v0.2.558：补剥英文句末 `:` `!` `?`（如 `url: https://...` 行尾、英文问句），
             // 避免生成的 base_url 带尾随标点；`//` / `:port` 在中间不受影响。
-            let cleaned = m.as_str().trim_end_matches([
-                ',', ';', '.', ')', ']', '}', ':', '!', '?', '。', '，', '；', '、',
-            ]);
+            // v0.2.596：尾随标点剥离改走纯函数 v596_trim_url_tail（逐字节等价）。
+            let cleaned = v596_trim_url_tail(m.as_str());
             if !cleaned.is_empty() {
                 current_url = Some(cleaned.to_string());
             }
@@ -754,5 +768,44 @@ sk-proj-abcdef1234567890";
             .iter()
             .fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(*b as u64));
         assert_eq!(v591_dev_id_hash(cn), old_cn);
+    }
+
+    // ---- v0.2.596：URL 尾随标点剥离纯函数 v596_trim_url_tail ----
+    #[test]
+    fn v596_trim_url_tail_branches() {
+        // 常规纯 URL / 带端口 / 带查询串：逐字节不变。
+        assert_eq!(v596_trim_url_tail("https://a.example.com/v1"), "https://a.example.com/v1");
+        assert_eq!(
+            v596_trim_url_tail("https://d.example.com:8443/v1"),
+            "https://d.example.com:8443/v1"
+        );
+        assert_eq!(
+            v596_trim_url_tail("https://h.example.com/v1?x=1"),
+            "https://h.example.com/v1?x=1"
+        );
+        // 句末标点 / 括号 / 中文标点从末尾剥净。
+        assert_eq!(v596_trim_url_tail("https://a.example.com/v1)。"), "https://a.example.com/v1");
+        assert_eq!(v596_trim_url_tail("https://b.example.com/v1，"), "https://b.example.com/v1");
+        assert_eq!(v596_trim_url_tail("https://c.example.com/v1?、"), "https://c.example.com/v1");
+        assert_eq!(v596_trim_url_tail("https://e.example.com/v1:"), "https://e.example.com/v1");
+        // 多种标点连续叠加：从末尾一路剥到非标点为止。
+        assert_eq!(
+            v596_trim_url_tail("https://a.example.com/v1:,!?;]})、，；。"),
+            "https://a.example.com/v1"
+        );
+        // 整段都是标点 → 空串（调用方跳过，不覆盖已识别地址）。
+        assert_eq!(v596_trim_url_tail(".,;:!?)"), "");
+        assert_eq!(v596_trim_url_tail("、。，；"), "");
+        assert_eq!(v596_trim_url_tail(""), "");
+        // 非标点字符（含普通 ASCII 字母与空白）不会被剥：与旧内联 trim_end_matches 逐位一致。
+        let legacy = |s: &str| {
+            s.trim_end_matches([
+                ',', ';', '.', ')', ']', '}', ':', '!', '?', '。', '，', '；', '、',
+            ])
+            .to_string()
+        };
+        for sample in ["https://x.example.com/v1", "https://x.example.com/v1 ", "abc", "a.b?c=1&d=2", "https://x/中文、"] {
+            assert_eq!(v596_trim_url_tail(sample), legacy(sample), "sample={sample:?}");
+        }
     }
 }

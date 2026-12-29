@@ -17,6 +17,9 @@
 //! v0.2.567：`Caps::lookup` 的加性归一补上首尾空白里的前导 UTF-8 BOM
 //! （`trim` → 剥前导 `\u{feff}` → 再 `trim`）。精确命中仍最优先，常规输入
 //! （无 BOM）逐字节不变；纯 BOM / BOM+空白仍按缺失处理。
+//!
+//! v0.2.596：`load_caps` 里 ok 组的延迟归一（非有限 / 非正 → 99.0）抽成纯函数
+//! `v596_ok_lat`（数值、NaN/±Inf、±0 与旧内联 `if` 逐位等价，含子正规数原样保留）。
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -284,6 +287,16 @@ impl CapsDb {
     }
 }
 
+/// v0.2.596：ok 组延迟的归一（纯函数）：有限正值保留原值，其余（NaN / ±Inf /
+/// ±0 / 负数）统一落到 99.0，供 `ok_sorted` 排序使用。与旧内联 `if` 逐位等价。
+fn v596_ok_lat(lat: f64) -> f64 {
+    if lat.is_finite() && lat > 0.0 {
+        lat
+    } else {
+        99.0
+    }
+}
+
 fn load_caps(path: &Path) -> Option<Caps> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -329,11 +342,8 @@ fn load_caps(path: &Path) -> Option<Caps> {
         .filter(|(_, e)| e.kind.is_ok())
         .map(|(k, e)| {
             // 非有限值 / 非正值统一落到 99.0（旧口径）；有限正值保留原值。
-            let lat = if e.lat.is_finite() && e.lat > 0.0 {
-                e.lat
-            } else {
-                99.0
-            };
+            // v0.2.596：归一改走纯函数 v596_ok_lat（逐位等价）。
+            let lat = v596_ok_lat(e.lat);
             (k.clone(), lat)
         })
         .collect();
@@ -954,5 +964,40 @@ mod tests {
         // 与 all_down 的既有语义一致：<5 组或存在 ok 组一律 false。
         let c = Caps::default();
         assert!(!c.all_down());
+    }
+
+    // ---- v0.2.596：ok 组延迟归一纯函数 v596_ok_lat ----
+    #[test]
+    fn v596_ok_lat_branches() {
+        // 有限正值原样保留（含极小正数 5e-324 与 0.001）。
+        assert_eq!(v596_ok_lat(1.2), 1.2);
+        assert_eq!(v596_ok_lat(0.001), 0.001);
+        assert_eq!(v596_ok_lat(99.0), 99.0);
+        assert_eq!(v596_ok_lat(120.5), 120.5);
+        assert_eq!(v596_ok_lat(5e-324), 5e-324);
+        // 0 / -0 / 负数 → 99.0。
+        assert_eq!(v596_ok_lat(0.0), 99.0);
+        assert_eq!(v596_ok_lat(-0.0), 99.0);
+        assert_eq!(v596_ok_lat(-1.0), 99.0);
+        assert_eq!(v596_ok_lat(f64::MIN), 99.0);
+        // 非有限：NaN / +Inf / -Inf → 99.0。
+        assert_eq!(v596_ok_lat(f64::NAN), 99.0);
+        assert_eq!(v596_ok_lat(f64::INFINITY), 99.0);
+        assert_eq!(v596_ok_lat(f64::NEG_INFINITY), 99.0);
+        // 逐位对照旧内联式（含 -0.0 的符号位不影响结果）与排序口径：
+        // 0.5 < 1.2 < 99.0（非法延迟并列 99.0 时按 gid 升序）。
+        let legacy = |lat: f64| if lat.is_finite() && lat > 0.0 { lat } else { 99.0 };
+        for v in [0.0f64, -0.0, 0.5, 1.2, 99.0, 120.5, -3.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v596_ok_lat(v).to_bits(), legacy(v).to_bits(), "v={v}");
+        }
+        let mut list = vec![
+            ("z".to_string(), v596_ok_lat(f64::NAN)),
+            ("a".to_string(), v596_ok_lat(0.5)),
+            ("m".to_string(), v596_ok_lat(-1.0)),
+            ("b".to_string(), v596_ok_lat(1.2)),
+        ];
+        list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let order: Vec<&str> = list.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "m", "z"]);
     }
 }

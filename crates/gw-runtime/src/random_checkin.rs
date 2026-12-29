@@ -8,6 +8,9 @@
 //!
 //! v0.2.591：失败重试冷却窗口的秒数换算抽成纯函数 `v591_cooldown_secs`
 //! （常规 30 分钟 → 1800s 与原内联式逐位一致；负值归 0，极大分钟数饱和到 i64::MAX）。
+//!
+//! v0.2.596：`should_skip_now` 的「在今日排期里取该 uid 目标分钟」抽成纯函数
+//! `v596_first_slot_min`（取首个匹配、缺失返回 None，与旧内联 `find` 逐位等价）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -171,6 +174,17 @@ fn spread_minute(h: u64, prev: Option<u32>, start: u32, end: u32, min_spread: u3
         m = start + (m - end) % len;
     }
     m
+}
+
+/// v0.2.596：从今日排期 `plan_today_minutes` 的结果里取 `uid` 对应的目标分钟（纯函数）。
+///
+/// 与旧内联 `sched.into_iter().find(|(u, _)| u == uid)` 等价：按顺序取第一个
+/// 名字相同的条目；排期里没有该 uid 时返回 `None`（调用方不等待）。
+fn v596_first_slot_min(sched: &[(String, u32)], uid: &str) -> Option<u32> {
+    sched
+        .iter()
+        .find(|(u, _)| u == uid)
+        .map(|(_, min)| *min)
 }
 
 pub fn plan_today_map(platform: &str, uids: &[String], date: &str) -> HashMap<String, String> {
@@ -415,7 +429,8 @@ impl RandomCheckinStore {
         if enforce_window {
             let now_min = Local::now().hour() * 60 + Local::now().minute();
             let sched = plan_today_minutes(platform, all_uids, &today);
-            if let Some((_, target_min)) = sched.into_iter().find(|(u, _)| u == uid) {
+            // v0.2.596：目标分钟查找改走纯函数 v596_first_slot_min（逐位等价）。
+            if let Some(target_min) = v596_first_slot_min(&sched, uid) {
                 if now_min < target_min {
                     return Some(format!("等待随机排期 {}", hhmm_from_minutes(target_min)));
                 }
@@ -1158,5 +1173,66 @@ mod tests {
         assert_eq!(v591_cooldown_secs(i64::MAX), i64::MAX);
         // u32::MAX 分钟（≈ 2.57e11 秒）仍在 i64 范围内，不饱和。
         assert_eq!(v591_cooldown_secs(u32::MAX as i64), 257_698_037_700);
+    }
+
+    // ---------- v0.2.596：排期目标分钟查找纯函数 v596_first_slot_min ----------
+    #[test]
+    fn v596_first_slot_min_branches() {
+        // 空排期 / 无匹配 uid → None（调用方不等待）。
+        assert_eq!(v596_first_slot_min(&[], "u1"), None);
+        let sched = vec![
+            ("u5".to_string(), 814u32),
+            ("u4".to_string(), 819),
+            ("u3".to_string(), 824),
+            ("u6".to_string(), 829),
+            ("u2".to_string(), 834),
+            ("u1".to_string(), 1252),
+        ];
+        // 逐项命中：与 Python 精确模拟 FNV-1a + spread_minute 的排期值一致。
+        assert_eq!(v596_first_slot_min(&sched, "u5"), Some(814));
+        assert_eq!(v596_first_slot_min(&sched, "u4"), Some(819));
+        assert_eq!(v596_first_slot_min(&sched, "u3"), Some(824));
+        assert_eq!(v596_first_slot_min(&sched, "u6"), Some(829));
+        assert_eq!(v596_first_slot_min(&sched, "u2"), Some(834));
+        assert_eq!(v596_first_slot_min(&sched, "u1"), Some(1252));
+        // 排期里没有的 uid（含大小写不同 / 空串）→ None。
+        assert_eq!(v596_first_slot_min(&sched, "u9"), None);
+        assert_eq!(v596_first_slot_min(&sched, "U1"), None);
+        assert_eq!(v596_first_slot_min(&sched, ""), None);
+        // 重复 uid：取第一个出现的分钟（与旧内联 find 一致），不取后面的 30。
+        let dup = vec![
+            ("dup".to_string(), 10u32),
+            ("a".to_string(), 20),
+            ("dup".to_string(), 30),
+        ];
+        assert_eq!(v596_first_slot_min(&dup, "dup"), Some(10));
+        assert_eq!(v596_first_slot_min(&dup, "a"), Some(20));
+
+        // 与真实 plan_today_minutes 联动，逐项对照旧内联 find 表达式。
+        let uids: Vec<String> = (1..=6).map(|i| format!("u{i}")).collect();
+        let plan = plan_today_minutes("qoder", &uids, "2026-12-30");
+        assert_eq!(
+            plan.iter().map(|(u, m)| (u.as_str(), *m)).collect::<Vec<_>>(),
+            vec![
+                ("u5", 814), ("u4", 819), ("u3", 824),
+                ("u6", 829), ("u2", 834), ("u1", 1252),
+            ]
+        );
+        for u in uids.iter().map(String::as_str).chain(["missing", "", "u1 "].into_iter()) {
+            let old = plan.iter().find(|(x, _)| x == u).map(|(_, m)| *m);
+            assert_eq!(v596_first_slot_min(&plan, u), old, "uid={u:?}");
+        }
+        // 其它平台/日期组合的确定性结果（同样由 Python 精确模拟核对）。
+        let wb = plan_today_minutes("workbuddy", &uids, "2026-12-30");
+        assert_eq!(v596_first_slot_min(&wb, "u6"), Some(831));
+        assert_eq!(v596_first_slot_min(&wb, "u4"), Some(903));
+        assert_eq!(v596_first_slot_min(&wb, "u3"), Some(1214));
+        let relay = plan_today_minutes("relay", &uids, "2026-12-30");
+        assert_eq!(v596_first_slot_min(&relay, "u2"), Some(717));
+        assert_eq!(v596_first_slot_min(&relay, "u5"), Some(1210));
+        // 单账号最小样本：仅 1 个白天槽位，无晚间槽。
+        let single = plan_today_minutes("qoder", &["only".to_string()], "2026-01-01");
+        assert_eq!(v596_first_slot_min(&single, "only"), Some(574));
+        assert_eq!(hhmm_from_minutes(574), "09:34");
     }
 }

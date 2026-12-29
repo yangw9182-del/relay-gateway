@@ -18,6 +18,9 @@
 //!
 //! v0.2.591：自动补漏的预算下限 `env.max(floor)` 抽成纯函数 `v591_at_least`
 //! （常规输入逐位一致，`floor == 0` 也不下沉，`u64::MAX` 不溢出）。
+//!
+//! v0.2.596：能力快照补测「有客户端流量且已有快照可让路」的判定抽成纯函数
+//! `v596_caps_yield`（与旧内联 `recent && fresh_any && last != 0` 逐位等价）。
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -104,6 +107,18 @@ fn v591_at_least(value: u64, floor: u64) -> u64 {
     } else {
         value
     }
+}
+
+/// v0.2.596：能力快照补测是否让路给客户端流量（纯函数）。
+///
+/// 旧内联式：`now.saturating_sub(last) < 180 && fresh_any && last != 0`。
+/// 等价改写：`last == 0` 或 `!fresh_any` 直接 false；否则 `now.saturating_sub(last) < 180`。
+/// `last` 在未来（时钟回拨）时 saturating_sub 为 0 → 仍让路（与旧式一致）。
+fn v596_caps_yield(now: u64, last: u64, fresh_any: bool) -> bool {
+    if last == 0 || !fresh_any {
+        return false;
+    }
+    now.saturating_sub(last) < 180
 }
 
 /// 起全部后台任务。返回的句柄不用管，随 runtime 一起结束。
@@ -214,8 +229,8 @@ fn spawn_caps(ctx: Ctx) {
                 // 有客户端流量且已有快照可用时让路（别抢主力额度）
                 let last = ctx.state.last_client_ts.load(Ordering::Relaxed);
                 let fresh_any = gw_runtime::probe::count_snapshots(&dir) > 0;
-                let recent = now.saturating_sub(last) < 180;
-                if recent && fresh_any && last != 0 {
+                // v0.2.596：让路判定改走纯函数 v596_caps_yield（逐位等价）。
+                if v596_caps_yield(now, last, fresh_any) {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     continue;
                 }
@@ -911,5 +926,39 @@ mod tests {
         assert_eq!(v591_at_least(u64::MAX, u64::MAX), u64::MAX);
         assert_eq!(v591_at_least(u64::MAX, 60), u64::MAX);
         assert_eq!(v591_at_least(u64::MAX, 0), u64::MAX);
+    }
+
+    // ---------- v0.2.596：能力快照补测让路判定纯函数 v596_caps_yield ----------
+    #[test]
+    fn v596_caps_yield_branches() {
+        // 无客户端流量（last == 0）：即便 now - last 很小也绝不认作「有流量」。
+        assert!(!v596_caps_yield(1000, 0, true));
+        assert!(!v596_caps_yield(0, 0, false));
+        // 无快照（fresh_any == false）：绝不认作「有可用快照」。
+        assert!(!v596_caps_yield(1000, 900, false));
+        // 让路边界：now - last = 179 (<180) → true；180 恰好等于阈值 → false。
+        assert!(v596_caps_yield(1000, 900, true));
+        assert!(v596_caps_yield(1000, 821, true));
+        assert!(!v596_caps_yield(1000, 820, true));
+        // 时钟回拨（last 在 now 之后）：saturating_sub 归 0，仍让路（与旧式一致）。
+        assert!(v596_caps_yield(500, 900, true));
+        // 极值不溢出：u64::MAX - 179 = 18446744073709551436 → 差 179 仍让路；
+        // u64::MAX - 180 → 差 180 不再让路。
+        assert!(v596_caps_yield(u64::MAX, u64::MAX - 179, true));
+        assert!(!v596_caps_yield(u64::MAX, u64::MAX - 180, true));
+        assert_eq!(u64::MAX - 179, 18_446_744_073_709_551_436);
+        // 逐项对照旧内联式（now、last 均非 0 且区间有限）。
+        for now in [0u64, 10, 179, 180, 1000, u64::MAX] {
+            for last in [0u64, 1, 7, 100, 900, u64::MAX - 179, u64::MAX] {
+                for fresh in [false, true] {
+                    let old = now.saturating_sub(last) < 180 && fresh && last != 0;
+                    assert_eq!(
+                        v596_caps_yield(now, last, fresh),
+                        old,
+                        "now={now} last={last} fresh={fresh}"
+                    );
+                }
+            }
+        }
     }
 }

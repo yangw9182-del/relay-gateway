@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.596：图表第一百轮低风险打磨（复核 v0.2.595 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.595 未回退：v595_hbar_exp_cr（约 L4408）仍在原位、行为不变；
+//! - 半透明前景色叠到底色上的逐通道混色抽成纯函数 v596_over_mix_ch_u8（约 L708，调用点 over 约 L712）：clamp(x + y × (1 − a), 0, 255).round() 饱和转 u8，
+//!   a = c.a() as f32 / 255.0（先除后减，与旧内联次序一致）；结果与 `over` 旧内联闭包 `|x, y| (x as f32 + y as f32 * (1.0 - a)).clamp(0.0, 255.0).round() as u8` 逐位一致
+//!   （含 a 为 NaN 时 clamp 透传 NaN、`NaN as u8` 得 0；a > 1 时 (1.0 - a) 为负、clamp 下限 0 / 上限 255；a = -Inf 时乘得 +Inf，clamp 上限 255；a = +Inf 时乘得 NaN 归 0）；
+//! - 新增纯逻辑单测 1 项 v596_over_mix_ch_u8_branches，不引入 egui 运行期依赖。
 //! v0.2.595：图表第九十九轮低风险打磨（复核 v0.2.594 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.594 未回退：v594_hbar_cr（约 L4370）仍在原位、行为不变；
 //! - 条形图（hbar）峰值悬停外扩轨（track.expand(1.0)）圆角半径抽成纯函数 v595_hbar_exp_cr：v594_hbar_cr(bar_h + 2.0)，
@@ -696,10 +702,17 @@ fn pct_of(part: f64, total: f64) -> f64 {
 }
 
 /// 把可能带透明度的颜色叠到不透明底色上（避免对预乘颜色直接 mix 偏暗）。
+/// v0.2.596：`over` 逐通道混色（纯逻辑，便于退化输入回归）——
+/// clamp(x + y × (1 − a), 0, 255).round() 饱和转 u8；与旧内联闭包
+/// `|x, y| (x as f32 + y as f32 * (1.0 - a)).clamp(0.0, 255.0).round() as u8` 逐位一致（含 a 非有限 / 越界时的饱和与 NaN as u8 → 0）。
+fn v596_over_mix_ch_u8(x: u8, y: u8, a: f32) -> u8 {
+    (x as f32 + y as f32 * (1.0 - a)).clamp(0.0, 255.0).round() as u8
+}
+
 fn over(c: Color32, bg: Color32) -> Color32 {
     let a = c.a() as f32 / 255.0;
-    let f = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - a)).clamp(0.0, 255.0).round() as u8;
-    Color32::from_rgb(f(c.r(), bg.r()), f(c.g(), bg.g()), f(c.b(), bg.b()))
+    // v0.2.596：逐通道混色走纯函数 v596_over_mix_ch_u8（与旧闭包逐位等价）。
+    Color32::from_rgb(v596_over_mix_ch_u8(c.r(), bg.r(), a), v596_over_mix_ch_u8(c.g(), bg.g(), a), v596_over_mix_ch_u8(c.b(), bg.b(), a))
 }
 
 /// 取「好看」的坐标轴上限与刻度序列（1 / 2 / 2.5 / 5 / 10 阶梯），整数数据至少按 1 递增。
@@ -6816,5 +6829,46 @@ mod tests {
         // 极值有限：bar_h + 2.0 在 f32::MAX 不变，× 0.5 有限超 255 夹 255；f32::MIN_POSITIVE → 舍入 1。
         assert_eq!(v595_hbar_exp_cr(f32::MAX), 255);
         assert_eq!(v595_hbar_exp_cr(f32::MIN_POSITIVE), 1);
+    }
+
+    #[test]
+    fn v596_over_mix_ch_u8_branches() {
+        // v596_over_mix_ch_u8：与旧内联闭包逐位比对（含常规 alpha 与越界 / 非有限）。
+        let old = |x: u8, y: u8, a: f32| -> u8 { (x as f32 + y as f32 * (1.0 - a)).clamp(0.0, 255.0).round() as u8 };
+        for a in [0.0f32, 0.25, 0.5, 0.501_960_8, 1.0, 0.125, 0.75, -1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (x, y) in [(0u8, 1u8), (10, 41), (100, 200), (200, 100), (255, 255), (0, 0), (1, 254), (254, 255)] {
+                assert_eq!(v596_over_mix_ch_u8(x, y, a), old(x, y, a));
+            }
+        }
+        // 常规有限：a = 0.5（半透明）—— 0 + 1×0.5 = 0.5 → 1（half-away-from-zero）；10 + 41×0.5 = 30.5 → 31；
+        // 100 + 200×0.5 = 200；254 + 255×0.5 = 381.5 夹 255。
+        assert_eq!(v596_over_mix_ch_u8(0, 1, 0.5), 1);
+        assert_eq!(v596_over_mix_ch_u8(10, 41, 0.5), 31);
+        assert_eq!(v596_over_mix_ch_u8(100, 200, 0.5), 200);
+        assert_eq!(v596_over_mix_ch_u8(254, 255, 0.5), 255);
+        // 两端：a = 1.0 仅保留 x（100 + 200×0 = 100）；a = 0.0 全叠 y（100 + 50 = 150；200 + 100 = 300 夹 255）；
+        // 255 + 255×(1 − 0) = 510 夹 255。
+        assert_eq!(v596_over_mix_ch_u8(100, 200, 1.0), 100);
+        assert_eq!(v596_over_mix_ch_u8(100, 50, 0.0), 150);
+        assert_eq!(v596_over_mix_ch_u8(200, 100, 0.0), 255);
+        assert_eq!(v596_over_mix_ch_u8(255, 255, 0.0), 255);
+        // 8 位 alpha 典型值：128 / 255 ≈ 0.50196 —— 0 + 255×(1 − a) ≈ 127.0 → 127；100 + 200×(1 − a) ≈ 199.6 → 200。
+        let a128: f32 = 128.0f32 / 255.0;
+        assert_eq!(v596_over_mix_ch_u8(0, 255, a128), 127);
+        assert_eq!(v596_over_mix_ch_u8(100, 200, a128), 200);
+        // 全零底色：0 + 0×(1 − a) = 0 恒为 0（a 有限）。
+        assert_eq!(v596_over_mix_ch_u8(0, 0, 0.5), 0);
+        assert_eq!(v596_over_mix_ch_u8(0, 0, 1.0), 0);
+        // NaN / +Inf：1.0 − a 为 NaN，加法透传 NaN，NaN as u8 得 0。
+        assert_eq!(v596_over_mix_ch_u8(10, 50, f32::NAN), 0);
+        assert_eq!(v596_over_mix_ch_u8(10, 50, f32::INFINITY), 0);
+        // −Inf：(1.0 − (−Inf)) = +Inf；y > 0 时乘得 +Inf，夹 255；y = 0 时 0×Inf = NaN → 0。
+        assert_eq!(v596_over_mix_ch_u8(10, 50, f32::NEG_INFINITY), 255);
+        assert_eq!(v596_over_mix_ch_u8(10, 0, f32::NEG_INFINITY), 0);
+        // a 越界：a = −1.0 → x + 2y（10 + 100 = 110；10 + 82 = 92）；a = 1.5 → (1 − a) 负，x + y×(−0.5) 在 clamp 前可为负，
+        // 10 + 50×(−0.5) = −15 夹 0。
+        assert_eq!(v596_over_mix_ch_u8(10, 50, -1.0), 110);
+        assert_eq!(v596_over_mix_ch_u8(10, 41, -1.0), 92);
+        assert_eq!(v596_over_mix_ch_u8(10, 50, 1.5), 0);
     }
 }

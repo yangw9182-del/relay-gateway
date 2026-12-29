@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.596：图表第一百轮低风险打磨（复核 v0.2.595 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.595 未回退：v595_mask_key（约 L1839）仍在原位、行为不变；
+//! - traffic 明细悬停浮层「成功率」读数抽成纯函数 v596_tip_ok_pct_f32（约 L2302，调用点约 L3287）：
+//!   bt > 0.0 时 (ok_b ÷ bt × 100.0) as f32，否则 0.0（先除后乘再转 f32，与旧内联次序一致）；
+//!   ok_b / bt 非有限或 bt ≤ 0、商或乘积溢出 f64 ±Inf 时回落 0.0（旧内联 +Inf as f32 得 +Inf）；乘积有限超 f32 上限时 `as f32` 饱和 +Inf；常规有限输入与旧内联逐位一致；
+//! - 另新增纯逻辑 1 条 v596_tip_ok_pct_f32_branches；测试总数 +1。
 //! v0.2.595：图表第九十九轮低风险打磨（复核 v0.2.594 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.594 未回退：v594_hero_top_y（约 L1827）仍在原位、行为不变；
 //! - hero 入口密钥芯片展示文案抽成纯函数 v595_mask_key（约 L1833，调用点约 L819）：空串回落「无密码直连（免 Bearer）」；
@@ -2290,6 +2296,25 @@ fn v587_sum_share_pct(part: f64, total: f64) -> f64 {
     p.clamp(0.0, 100.0)
 }
 
+/// v0.2.596：traffic 明细悬停浮层「成功率」读数（纯逻辑，便于退化输入回归）——
+/// bt > 0.0 时 (ok_b ÷ bt × 100.0) as f32，否则 0.0（先除后乘再转 f32，与旧内联次序一致）；
+/// ok_b / bt 非有限或 bt ≤ 0、商或乘积溢出 f64 ±Inf 时回落 0.0（旧内联 +Inf as f32 得 +Inf）；商与乘积有限但乘积超 f32 上限时
+/// `as f32` 饱和 +Inf；常规有限输入与旧内联 `if bt > 0.0 { (ok_b / bt * 100.0) as f32 } else { 0.0 }` 逐位一致。
+fn v596_tip_ok_pct_f32(ok_b: f64, bt: f64) -> f32 {
+    if !ok_b.is_finite() || !bt.is_finite() || bt <= 0.0 {
+        return 0.0;
+    }
+    let q = ok_b / bt;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let p = q * 100.0;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    p as f32
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3259,7 +3284,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let ok_b = ch::clean(b.1);
                 let fail_b = ch::clean(b.2);
                 let bt = fin_or_zero(ok_b + fail_b);
-                let ok_p = if bt > 0.0 { (ok_b / bt * 100.0) as f32 } else { 0.0 };
+                // v0.2.596：成功率读数走纯函数 v596_tip_ok_pct_f32（常规有限 / 退化输入与旧内联完全等价）。
+                let ok_p = v596_tip_ok_pct_f32(ok_b, bt);
                 // v0.2.552：成功 / 失败两行共用 fmt_pct1 舍入口径（失败按 fail_b / bt * 100 现算而非 100 - 未舍入 ok_p），
                 // 保证两行显示值互补为 100.0%；bt == 0 两行均为 0.0%。
                 let ok_pct_s: String = fmt_pct1(if bt > 0.0 { ok_b / bt * 100.0 } else { 0.0 });
@@ -6416,5 +6442,43 @@ mod tests {
         assert_eq!(v595_mask_key("一二三"), "一二一二三");
         assert_eq!(v595_mask_key("密钥一二三四五六七"), "密钥四五六七");
         assert_eq!(v595_mask_key("密钥一二三四五六七八九"), "密钥一二三四••••六七八九");
+    }
+
+    #[test]
+    fn v596_tip_ok_pct_f32_branches() {
+        // v596_tip_ok_pct_f32：常规有限 —— 3 / 4 → 75.0；1 / 8 → 12.5；0 / 10 → 0.0；10 / 10 → 100.0。
+        assert_eq!(v596_tip_ok_pct_f32(3.0, 4.0), 75.0);
+        assert_eq!(v596_tip_ok_pct_f32(1.0, 8.0), 12.5);
+        assert_eq!(v596_tip_ok_pct_f32(0.0, 10.0), 0.0);
+        assert_eq!(v596_tip_ok_pct_f32(10.0, 10.0), 100.0);
+        // f32 近似逐位：2 / 3 × 100 在 f64 得 66.666…，转 f32 为 0x42855555（66.666664）；1 / 3 → 0x42055555；
+        // 7 / 9 → 0x429b8e39；与旧内联 `(ok_b / bt * 100.0) as f32` 同一 f64 舍入后转窄。
+        assert_eq!(v596_tip_ok_pct_f32(2.0, 3.0).to_bits(), 0x4285_5555);
+        assert_eq!(v596_tip_ok_pct_f32(1.0, 3.0).to_bits(), 0x4205_5555);
+        assert_eq!(v596_tip_ok_pct_f32(7.0, 9.0).to_bits(), 0x429b_8e39);
+        // 逐位透传（不做 clamp）：ok_b > bt 时超 100（20 / 10 → 100 以外，30 / 10 → 300.0）；
+        // 负 ok_b 原样透传（−5 / 10 → −50.0）。
+        assert_eq!(v596_tip_ok_pct_f32(30.0, 10.0), 300.0);
+        assert_eq!(v596_tip_ok_pct_f32(-5.0, 10.0), -50.0);
+        assert_eq!(v596_tip_ok_pct_f32(-5.0, 10.0).to_bits(), 0xc248_0000);
+        // bt ≤ 0：旧内联 else 0.0（含 bt = 0 / 负值 / −0.0）；bt 非有限一律回落 0.0。
+        assert_eq!(v596_tip_ok_pct_f32(5.0, 0.0), 0.0);
+        assert_eq!(v596_tip_ok_pct_f32(5.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v596_tip_ok_pct_f32(5.0, -10.0), 0.0);
+        assert_eq!(v596_tip_ok_pct_f32(0.0, 0.0), 0.0);
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v596_tip_ok_pct_f32(v, 10.0), 0.0);
+            assert_eq!(v596_tip_ok_pct_f32(5.0, v), 0.0);
+            assert_eq!(v596_tip_ok_pct_f32(v, v), 0.0);
+        }
+        // 极值有限：f64::MAX / f64::MAX = 1 → 100.0；1e300 / 1e300 = 1 → 100.0；
+        // 1e300 / 1.0 商超 f64→f32 上限，转 f32 饱和 +Inf（旧内联 as f32 同为 +Inf）；
+        // 1e308 / 1e-300 商溢出 +Inf 回落 0.0（旧内联 +Inf as f32 为 +Inf，本函数显式回落 0.0）。
+        assert_eq!(v596_tip_ok_pct_f32(f64::MAX, f64::MAX), 100.0);
+        assert_eq!(v596_tip_ok_pct_f32(1e300, 1e300), 100.0);
+        assert_eq!(v596_tip_ok_pct_f32(1e300, 1.0), f32::INFINITY);
+        assert_eq!(v596_tip_ok_pct_f32(1e300, 1.0).to_bits(), 0x7f80_0000);
+        assert_eq!(v596_tip_ok_pct_f32(1e308, 1e-300), 0.0);
+        assert_eq!(v596_tip_ok_pct_f32(1e308, 1e-300).to_bits(), 0x0000_0000);
     }
 }

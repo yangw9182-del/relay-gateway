@@ -56,6 +56,7 @@
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 热门调度明细（hot）行「成功率」读数片段抽为纯函数 `v593_succ_pct_txt`：常规（占比有限）沿用 `format!(" · {:.1}%", pct)` 逐字不变（0.0 → 「 · 0.0%」；50.0 → 「 · 50.0%」；99.95 → 「 · 100.0%」；100.0 → 「 · 100.0%」；负有限值保持旧式符号如 −5.0 → 「 · -5.0%」）；占比非有限（NaN / ±∞，旧版会拼出「 · NaN% / · inf%」）时归「 · —%」；调用处 `att > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 成本估算（cost）明细行金额文本抽为纯函数 `v594_cny_txt`：常规（cny 有限）沿用 `format!("¥{cny:.2}")` 逐字不变（0.0 → 「¥0.00」；12.5 → 「¥12.50」；1.005 → 「¥1.00」；2.675 → 「¥2.67」；99.995 → 「¥100.00」；负有限值保持旧式符号如 −3.5 → 「¥-3.50」）；退化守卫：cny 非有限（NaN / ±∞，旧版 +∞ 会拼出「¥inf」）时归「¥—」（不再把 NaN / inf 传入明细行文案与环形图例）；调用处明细追加占比与 `mode == "detail" && cost_cny > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 各积木卡片内容区高度门槛 `body.height() < 24.0` 抽为纯函数 `v595_body_too_short`：常规沿用 `height < 24.0` 判定逐位不变（24.0 → false；23.99 → true；0.0 / 负值 → true），`height` 非有限（NaN / ±∞）时归 true（旧版 NaN 比较为 false 会放行并继续绘制；±∞ 高视为足够不早退，与原比较结果一致，这里统一按「非有限即早退」防御性归 true）；站点分级 / 热门调度 / 签到概览 / 模型热度 / 失败诊断 / 免费模型 / 成本估算七处调用处共用，早退分支与文案口径不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 环形图图例行 / 明细行悬停顶部高光 alpha 抽为纯函数 `v596_hov_hl_a`：常规（t 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 14.0 } else { light }) * t).round() as u8` 逐位不变（环形图例 light=60.0：深色 1.0 → 14、0.5 → 7；浅色 1.0 → 60、0.5 → 30；明细行 light=70.0：浅色 1.0 → 70、0.5 → 35）；`t` 非有限或乘积极限时保持旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；浅色明细行 t=4.0 → 280 封顶 255）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -383,7 +384,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         if lhv > 0.004 {
                             p.rect_filled(row_r, CornerRadius::same(5), pt::a(r.color, (if dark { 0.13 } else { 0.085 }) * lhv));
                             p.rect(row_r, CornerRadius::same(5), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, (if dark { 0.34 } else { 0.24 }) * lhv)), StrokeKind::Inside);
-                            p.hline(egui::Rangef::new(row_r.min.x + 5.0, row_r.max.x - 5.0), row_r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 60.0 }) * lhv).round() as u8)));
+                            // v0.2.596：悬停顶光 alpha 走纯函数 v596_hov_hl_a（常规逐位一致，饱和转换口径不变）。
+                            p.hline(egui::Rangef::new(row_r.min.x + 5.0, row_r.max.x - 5.0), row_r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(v596_hov_hl_a(dark, lhv, 60.0))));
                             p.rect_filled(Rect::from_min_size(Pos2::new(row_r.min.x + 0.5, y - 6.5), Vec2::new(2.0, 13.0)), CornerRadius::same(1), pt::a(r.color, 0.85 * lhv));
                         }
                         // 行内极淡语义底纹（仅首行/比例最高行略强调，避免整卡花哨；悬停时让位给悬停染底避免叠加过重）。
@@ -594,7 +596,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     let rt = pt::a(r.color, (if dark { 0.035 } else { 0.015 }) * hv);
                     pt::grad_rect_h(p, row_r, l, rt);
                     p.rect(row_r, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, (if dark { 0.38 } else { 0.26 }) * hv)), StrokeKind::Inside);
-                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), row_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 70.0 }) * hv).round() as u8)));
+                    // v0.2.596：悬停顶光 alpha 走纯函数 v596_hov_hl_a（常规逐位一致，饱和转换口径不变）。
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), row_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v596_hov_hl_a(dark, hv, 70.0))));
                     pt::shadow(p, Rect::from_min_size(Pos2::new(row_r.min.x + 2.0, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)), 1, [0, 1], 3, pt::a(r.color, (if dark { 0.50 } else { 0.34 }) * hv));
                     p.rect_filled(
                         Rect::from_min_size(Pos2::new(row_r.min.x + 2.5, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)),
@@ -2626,6 +2629,14 @@ fn v595_body_too_short(height: f32) -> bool {
     height < 24.0
 }
 
+/// v0.2.596：悬停顶部高光 alpha —— 深色固定 14.0，浅色按调用处给 light（环形图例 60.0 / 明细行 70.0），
+/// 乘缓动值 t 后 `round() as u8`（f32::round 为 half-away-from-zero，转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。
+/// 与旧内联 `((if dark { 14.0 } else { light }) * t).round() as u8` 逐位一致。
+fn v596_hov_hl_a(dark: bool, t: f32, light: f32) -> u8 {
+    let base = if dark { 14.0_f32 } else { light };
+    (base * t).round() as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3974,5 +3985,46 @@ mod tests {
         assert_eq!(v595_body_too_short(f32::NAN), true);
         assert_eq!(v595_body_too_short(f32::INFINITY), true);
         assert_eq!(v595_body_too_short(f32::NEG_INFINITY), true);
+    }
+
+    #[test]
+    fn v596_hov_hl_a_branches() {
+        // 常规：环形图例 light=60.0，深色 14.0 / 浅色 60.0 乘缓动值。
+        assert_eq!(v596_hov_hl_a(true, 0.0, 60.0), 0);
+        assert_eq!(v596_hov_hl_a(true, 0.5, 60.0), 7);
+        assert_eq!(v596_hov_hl_a(true, 1.0, 60.0), 14);
+        assert_eq!(v596_hov_hl_a(false, 0.0, 60.0), 0);
+        assert_eq!(v596_hov_hl_a(false, 0.5, 60.0), 30);
+        assert_eq!(v596_hov_hl_a(false, 1.0, 60.0), 60);
+        // 明细行 light=70.0：深色与 60.0 同基底 14.0，浅色按 70.0。
+        assert_eq!(v596_hov_hl_a(true, 0.5, 70.0), 7);
+        assert_eq!(v596_hov_hl_a(true, 1.0, 70.0), 14);
+        assert_eq!(v596_hov_hl_a(false, 0.5, 70.0), 35);
+        assert_eq!(v596_hov_hl_a(false, 1.0, 70.0), 70);
+        // 舍入边界（half-away-from-zero）：14×0.25=3.5 → 4；70×0.25=17.5 → 18；60×0.004=0.24 → 0。
+        assert_eq!(v596_hov_hl_a(true, 0.25, 60.0), 4);
+        assert_eq!(v596_hov_hl_a(false, 0.25, 70.0), 18);
+        assert_eq!(v596_hov_hl_a(false, 0.004, 60.0), 0);
+        assert_eq!(v596_hov_hl_a(false, 0.7, 70.0), 49);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值）。
+        for &dark in &[true, false] {
+            for &light in &[60.0_f32, 70.0] {
+                for &t in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 18.0] {
+                    let old = ((if dark { 14.0_f32 } else { light }) * t).round() as u8;
+                    assert_eq!(v596_hov_hl_a(dark, t, light), old);
+                }
+            }
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0；乘积超 255 封顶）。
+        assert_eq!(v596_hov_hl_a(true, f32::NAN, 60.0), 0);
+        assert_eq!(v596_hov_hl_a(false, f32::NAN, 70.0), 0);
+        assert_eq!(v596_hov_hl_a(true, f32::INFINITY, 60.0), 255);
+        assert_eq!(v596_hov_hl_a(false, f32::INFINITY, 60.0), 255);
+        assert_eq!(v596_hov_hl_a(true, f32::NEG_INFINITY, 60.0), 0);
+        assert_eq!(v596_hov_hl_a(false, f32::NEG_INFINITY, 70.0), 0);
+        assert_eq!(v596_hov_hl_a(false, 18.0, 60.0), 255);
+        assert_eq!(v596_hov_hl_a(false, 4.0, 70.0), 255);
+        assert_eq!(v596_hov_hl_a(true, 18.0, 60.0), 252);
+        assert_eq!(v596_hov_hl_a(true, -1.0, 60.0), 0);
     }
 }

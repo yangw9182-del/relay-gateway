@@ -62,6 +62,7 @@
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 模型概览「拼写别名」KPI 副标题文案抽为纯函数 `v593_avg_spell_txt`：常规（平均值有限）沿用 `format!("平均 {:.1} 个 / 模型", avg)` 逐字不变（3.5 → 「平均 3.5 个 / 模型」；1.25 → 「平均 1.2 个 / 模型」；0.25 → 「平均 0.2 个 / 模型」；负有限值保持旧式符号如 −2.25 → 「平均 -2.2 个 / 模型」）；平均值非有限（NaN / ±∞，旧版会拼出「平均 NaN / inf 个 / 模型」）时归「平均 — 个 / 模型」；调用处 `models_loaded` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 监控流水 / 调用历史行「生成速率」文本抽为纯函数 `v594_tps_txt`：常规（速率有限且 > 0）沿用 `format!("{:.1} t/s", tps)` 逐字不变（12.34 → 「12.3 t/s」；1.25 → 「1.2 t/s」；0.25 → 「0.2 t/s」；100.0 → 「100.0 t/s」；0.04 → 「0.0 t/s」；负有限值保持旧式符号如 −5.0 → 「-5.0 t/s」不夹取）；退化守卫：tps ≤ 0（缺失 / 零 / 负，调用处 `> 0.0` 门槛不变）或非有限（NaN / ±∞，旧版 +∞ 会拼出「inf t/s」）时归「-」（与旧内联 `else` 分支逐字一致，不再拼出「NaN t/s / inf t/s」）；监控流水与调用历史两处生成速率列共用。附 `#[test]`；沿用既有 Id / tooltip 文案（生成速率悬停提示保持原 `{:.1} tok/s` 口径不变），不新增 Id / 不新增常驻重绘。
 //! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 接入客户端网关地址 / 协议芯片「空白兜底「—」+ 超长按字符数截断」抽为纯函数 `v595_opt_trunc`：原始串 `trim()` 为空时归「—」，否则沿用 `trunc(raw, n)` 逐字不变（短串原文不变，超长按 n 字符截断并补「…」）；网关地址（72）与协议（24）两处芯片共用，悬停提示与 `has` 判据口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 卡片环境落影 alpha（悬浮缓动）抽为纯函数 `v596_card_amb_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 28.0 } else { 10.0 }) + (if dark { 10.0 } else { 6.0 }) * hv).round() as u8` 逐位不变（深色 dark=true：0.0 → 28；0.5 → 33；1.0 → 38；浅色 dark=false：0.0 → 10；0.5 → 13；1.0 → 16）；`hv` 非有限时保持旧内联 `f32::round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -3071,7 +3072,8 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     let hov = ui.rect_contains_pointer(r) || resp.response.is_pointer_button_down_on();
     let hv: f32 = ui.ctx().animate_bool_with_time(resp.response.id.with("cdhov"), hov, 0.14);
     // v0.2.555：卡片双层落影统一改由主题 `col.shadow_ink` 推导（深色近黑 / 浅色 slate，同色同透明度量级）。
-    let amb_a: u8 = ((if dark { 28.0_f32 } else { 10.0_f32 }) + (if dark { 10.0_f32 } else { 6.0_f32 }) * hv).round() as u8;
+    // v0.2.596：环境落影 alpha 走纯函数 v596_card_amb_a（常规逐位一致，饱和转换口径不变）。
+    let amb_a: u8 = v596_card_amb_a(dark, hv);
     let sh_amb = egui::Shadow {
         offset: [0, if dark { 3 } else { 2 }],
         blur: if dark { 16 } else { 12 },
@@ -5954,6 +5956,15 @@ fn v595_opt_trunc(raw: &str, n: usize) -> String {
     } else {
         trunc(raw, n)
     }
+}
+
+/// v0.2.596：卡片环境落影 alpha —— 深色基底 28.0 / 增量 10.0，浅色基底 10.0 / 增量 6.0，
+/// 加上 hv 倍增量后 `round() as u8`（f32::round 为 half-away-from-zero，转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。
+/// 与旧内联 `((if dark { 28.0_f32 } else { 10.0_f32 }) + (if dark { 10.0_f32 } else { 6.0_f32 }) * hv).round() as u8` 逐位一致。
+fn v596_card_amb_a(dark: bool, hv: f32) -> u8 {
+    let base = if dark { 28.0_f32 } else { 10.0_f32 };
+    let gain = if dark { 10.0_f32 } else { 6.0_f32 };
+    (base + gain * hv).round() as u8
 }
 
 /// v0.2.358：表格整行底色 —— 第 0 行为表头带，偶数行为极淡斑马纹（配合 `row_end` 铺满卡片宽度）。
@@ -13704,5 +13715,43 @@ mod tests {
             let old = if has { trunc(raw, 72) } else { "—".to_string() };
             assert_eq!(v595_opt_trunc(raw, 72), old);
         }
+    }
+
+    #[test]
+    fn v596_card_amb_a_branches() {
+        // 常规：hv 为缓动输出 [0, 1]，旧内联式逐位一致。
+        assert_eq!(v596_card_amb_a(true, 0.0), 28);
+        assert_eq!(v596_card_amb_a(true, 0.5), 33);
+        assert_eq!(v596_card_amb_a(true, 1.0), 38);
+        assert_eq!(v596_card_amb_a(false, 0.0), 10);
+        assert_eq!(v596_card_amb_a(false, 0.5), 13);
+        assert_eq!(v596_card_amb_a(false, 1.0), 16);
+        // 舍入边界（half-away-from-zero）：28.5 → 29、10.3 → 10、10.9 → 11、11.5 → 12。
+        assert_eq!(v596_card_amb_a(true, 0.05), 29);
+        assert_eq!(v596_card_amb_a(true, 0.15), 30);
+        assert_eq!(v596_card_amb_a(true, 0.25), 31);
+        assert_eq!(v596_card_amb_a(false, 0.05), 10);
+        assert_eq!(v596_card_amb_a(false, 0.15), 11);
+        assert_eq!(v596_card_amb_a(false, 0.25), 12);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值）。
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -0.5, 2.0, 100.0] {
+                let old = ((if dark { 28.0_f32 } else { 10.0_f32 }) + (if dark { 10.0_f32 } else { 6.0_f32 }) * hv).round() as u8;
+                assert_eq!(v596_card_amb_a(dark, hv), old);
+            }
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0；超大有限值封顶 255）。
+        assert_eq!(v596_card_amb_a(true, f32::NAN), 0);
+        assert_eq!(v596_card_amb_a(false, f32::NAN), 0);
+        assert_eq!(v596_card_amb_a(true, f32::INFINITY), 255);
+        assert_eq!(v596_card_amb_a(false, f32::INFINITY), 255);
+        assert_eq!(v596_card_amb_a(true, f32::NEG_INFINITY), 0);
+        assert_eq!(v596_card_amb_a(false, f32::NEG_INFINITY), 0);
+        assert_eq!(v596_card_amb_a(true, 100.0), 255);
+        assert_eq!(v596_card_amb_a(false, 100.0), 255);
+        assert_eq!(v596_card_amb_a(true, -0.5), 23);
+        assert_eq!(v596_card_amb_a(false, -0.5), 7);
+        assert_eq!(v596_card_amb_a(true, 2.0), 48);
+        assert_eq!(v596_card_amb_a(false, 2.0), 22);
     }
 }
