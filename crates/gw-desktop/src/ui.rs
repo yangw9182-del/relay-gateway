@@ -51,6 +51,8 @@
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 账号运维四格 KPI 占比闭包抽为纯函数 `v581_acct_pct`：常规（账号总数 > 0）沿用 `n × 100 / 总数` 逐位不变（4 / 10 → 40；1 / 3 → 33.333…）；总数 ≤ 0 时归 0（与旧版 `if all > 0 { … } else { 0.0 }` 一致），非有限结果归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 路由 SLA 瓦片 T2S 分位迷你条占比抽为纯函数 `v582_qcard_frac`：常规（分位值 > 0、qmax > 0、商有限）沿用 `(qv as f32 / qmax as f32).clamp(0.12, 1.0)` 逐位不变（5 / 10 → 0.5；10 / 10 → 1；1 / 100 → 0.12；12 / 100 → 0.12）；任一侧 ≤ 0 时归最小 0.12（不再 0 / 0 得 NaN 传入填充宽），商非有限归 0.12。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.583：细节打磨（1 处，2026-12-29）—— 服务健康与 SLA 瓦片进度条占比抽为纯函数 `v583_meter_frac`：常规有限输入沿用 `(pct / 100.0).clamp(0.0, 1.0)` 逐位不变（50 → 0.5；100 → 1；0 → 0；120 → 1；−10 → 0）；pct 非有限或夹取结果非有限时归 0（不再把 NaN 传入 v572_meter_fill_w）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.588：细节打磨（1 处，2026-12-29）—— 出口池「存活」KPI 副标题存活率百分比抽为纯函数 `v588_pool_alive_pct`：常规（总数 > 0）沿用 `alive as f64 * 100.0 / total as f64` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；5 / 5 → 100.0；3 / 8 → 37.5；超过总数不夹上限如 5 / 4 → 125.0）；总数 ≤ 0（防御性归 0，不除零）或商非有限时归 0；调用处 `pool_total > 0` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 监控与流水「近期调用」KPI 副标题失败率回退百分比抽为纯函数 `v587_fail_rate_pct`：常规（总数 > 0）沿用 `part as f64 / total as f64 * 100.0` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；2 / 2 → 100.0）；总数 ≤ 0（防御性归 0，不除零）或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 生态页「账本请求」KPI 副标题成功率百分比抽为纯函数 `v586_ok_rate_pct`：常规有限输入沿用 `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；ok_rate 非有限（NaN / ±∞）或乘积溢出 ±∞（极大比例如 f64::MAX）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
@@ -4643,6 +4645,18 @@ fn v587_fail_rate_pct(part: i64, total: i64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.588：出口池「存活」KPI 副标题存活率百分比（存活数 / 代理总数 × 100，f64）—— 常规（总数 > 0）沿用
+/// `alive as f64 * 100.0 / total as f64` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；5 / 5 → 100.0；3 / 8 → 37.5）；
+/// 总数 ≤ 0（调用处仅在 pool_total > 0 时走该分支，防御性归 0，不除零）或结果非有限（防御性守卫：i64 转 f64
+/// 最大约 9.22e18，乘 100 得约 9.22e20 仍有限，常规 i64 输入不会触发）时归 0。
+fn v588_pool_alive_pct(alive: i64, total: i64) -> f64 {
+    if total <= 0 {
+        return 0.0;
+    }
+    let v = alive as f64 * 100.0 / total as f64;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -8907,7 +8921,8 @@ impl NativeApp {
             let alive_sub = if !pool_stats_loaded {
                 "加载中…".to_string()
             } else if pool_total > 0 {
-                format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64)
+                // v0.2.588：存活率百分比改走纯函数 v588_pool_alive_pct（常规逐位一致，总数 ≤ 0 / 商非有限归 0）。
+                format!("存活率 {:.1}%", v588_pool_alive_pct(pool_alive, pool_total))
             } else {
                 "暂无出口数据".to_string()
             };
@@ -13388,5 +13403,35 @@ mod tests {
         // 极大输入：i64::MAX / 1 × 100 仍有限正（约 9.22e20，不触发溢出守卫）；i64::MIN / i64::MAX → 约 −100。
         assert_eq!(v587_fail_rate_pct(i64::MAX, 1), i64::MAX as f64 * 100.0);
         assert_eq!(v587_fail_rate_pct(i64::MIN, i64::MAX), i64::MIN as f64 / i64::MAX as f64 * 100.0);
+    }
+
+    #[test]
+    fn v588_pool_alive_pct_branches() {
+        // 常规：1 / 4 → 25；1 / 3 → 1 / 3 × 100；0 / 5 → 0；5 / 5 → 100；3 / 8 → 37.5；7 / 16 → 43.75。
+        assert_eq!(v588_pool_alive_pct(1, 4), 25.0);
+        assert_eq!(v588_pool_alive_pct(1, 3), 1.0_f64 * 100.0 / 3.0);
+        assert_eq!(v588_pool_alive_pct(0, 5), 0.0);
+        assert_eq!(v588_pool_alive_pct(5, 5), 100.0);
+        assert_eq!(v588_pool_alive_pct(3, 8), 37.5);
+        assert_eq!(v588_pool_alive_pct(7, 16), 43.75);
+        // 与旧式逐位一致（total > 0）：`alive as f64 * 100.0 / total as f64`。
+        for &(a, t) in &[(1_i64, 3_i64), (7, 9), (999, 1000), (12345, 54321), (i64::MAX, i64::MAX)] {
+            let old = a as f64 * 100.0 / t as f64;
+            assert_eq!(v588_pool_alive_pct(a, t), old);
+        }
+        // 超过总数不夹上限（5 / 4 → 125）；负存活数保持旧式符号（不夹取，−1 / 4 → −25）。
+        assert_eq!(v588_pool_alive_pct(5, 4), 125.0);
+        assert_eq!(v588_pool_alive_pct(-1, 4), -25.0);
+        // 总数 ≤ 0 防御性归 0（不除零）。
+        assert_eq!(v588_pool_alive_pct(5, 0), 0.0);
+        assert_eq!(v588_pool_alive_pct(5, -4), 0.0);
+        assert_eq!(v588_pool_alive_pct(0, 0), 0.0);
+        // 极大输入：i64::MAX 转 f64 约 9.22e18，先乘 100 得约 9.22e20 仍有限，/ 1 有限正、/ i64::MAX → 100；
+        // i64::MIN 转 f64 先乘 100 再 / i64::MAX → 约 −100（与旧式逐位一致，不触发溢出守卫）。
+        assert_eq!(v588_pool_alive_pct(i64::MAX, 1), i64::MAX as f64 * 100.0);
+        assert_eq!(v588_pool_alive_pct(i64::MAX, i64::MAX), 100.0);
+        assert_eq!(v588_pool_alive_pct(i64::MIN, i64::MAX), i64::MIN as f64 * 100.0 / i64::MAX as f64);
+        // 0 / 1 → +0.0（按数值相等核对）。
+        assert_eq!(v588_pool_alive_pct(0, 1), 0.0);
     }
 }

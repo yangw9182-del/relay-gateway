@@ -11,6 +11,9 @@
 //!
 //! 没有 `prompt_cache_key` 的请求一律不计数（`compact_key` 返回空串），于是拿不到对话身份的
 //! 请求与本模块之前的行为完全一致。
+//!
+//! v0.2.588：把失败计数推进（窗口内累加、超窗归零后从 1 起算、`u32` 饱和）抽成纯函数
+//! `v588_next_fail_count`，`failed` 沿用同一口径，并补手算单测。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -71,6 +74,20 @@ fn go_dur(secs: u64) -> String {
 /// 不再发生加法溢出；所有 `ms <= u64::MAX - 500` 的输入与原式逐位一致。
 fn round_ms_to_secs(ms: u64) -> u64 {
     ms.saturating_add(500) / 1000
+}
+
+/// v0.2.588：一次新失败后的连续失败次数（纯函数）。
+///
+/// 距上一次失败（`last_ms`）已达到/超过 `COMPACT_HELD_FOR_MS` 时不算「连续」，
+/// 从 0 起加 1；时钟回拨（`now_ms < last_ms`）时 `saturating_sub` 得 0，视为窗口内；
+/// `n` 已到 `u32::MAX` 时饱和不再增长。
+fn v588_next_fail_count(n: u32, now_ms: u64, last_ms: u64) -> u32 {
+    let base = if now_ms.saturating_sub(last_ms) >= COMPACT_HELD_FOR_MS {
+        0
+    } else {
+        n
+    };
+    base.saturating_add(1)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -140,10 +157,8 @@ impl CompactGuard {
         };
         let mut c = m.remove(key).unwrap_or_default();
         // 距上一次失败已经超过窗口，那就不算「连续」，从 1 重新数。
-        if now_ms.saturating_sub(c.last) >= COMPACT_HELD_FOR_MS {
-            c.n = 0;
-        }
-        c.n = c.n.saturating_add(1);
+        // v0.2.588：改走 v588_next_fail_count（口径与旧内联写法逐位一致）。
+        c.n = v588_next_fail_count(c.n, now_ms, c.last);
         c.last = now_ms;
         c.why = why;
         m.insert(key.to_string(), c);
@@ -571,5 +586,31 @@ mod tests {
         let (g, key) = guard_with_failures(3, "boom");
         let msg = g.held(&key, "gpt-5-codex", T0 + 4000).expect("held");
         assert!(msg.contains("magpie waits 4m58s"), "{msg}");
+    }
+
+    // ---- v0.2.588：v588_next_fail_count 窗口内累加 / 超窗归零 / 时钟回拨 / u32 饱和 ----
+    #[test]
+    fn v588_next_fail_count_window_saturating_and_clock_rollback() {
+        let w = COMPACT_HELD_FOR_MS; // 300_000
+        let last = 1_000_000u64;
+        // 手算：窗口内（差 299_999 < 300_000）连续计数 +1。
+        assert_eq!(v588_next_fail_count(0, last + w - 1, last), 1);
+        assert_eq!(v588_next_fail_count(1, last + w - 1, last), 2);
+        assert_eq!(v588_next_fail_count(2, last, last), 3); // 差 0 -> 3
+        // 恰好到期（差 == 300_000）不算连续：从 1 重新数。
+        assert_eq!(v588_next_fail_count(2, last + w, last), 1);
+        assert_eq!(v588_next_fail_count(99, last + w + 12_345, last), 1);
+        // 首次失败：c.last 默认为 0，now_ms = T0 远大于窗口 -> 1。
+        assert_eq!(v588_next_fail_count(0, T0, 0), 1);
+        // 时钟回拨（now < last）：saturating_sub 为 0，按窗口内累加。
+        assert_eq!(v588_next_fail_count(2, last - 50_000, last), 3);
+        // u32::MAX 饱和不再增长。
+        assert_eq!(v588_next_fail_count(u32::MAX, last + 1, last), u32::MAX);
+        assert_eq!(v588_next_fail_count(u32::MAX - 1, last + 1, last), u32::MAX);
+        // 超窗时即使 n 是 u32::MAX 也重新从 1 开始。
+        assert_eq!(v588_next_fail_count(u32::MAX, last + w, last), 1);
+        // now_ms = u64::MAX、last_ms = 0：差极大 >= w -> 1；now_ms=0,last_ms=u64::MAX -> 回拨 -> 累加。
+        assert_eq!(v588_next_fail_count(5, u64::MAX, 0), 1);
+        assert_eq!(v588_next_fail_count(5, 0, u64::MAX), 6);
     }
 }

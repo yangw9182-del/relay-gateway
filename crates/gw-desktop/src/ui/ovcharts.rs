@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.588：图表第九十二轮低风险打磨（复核 v0.2.587 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.587 未回退：v587_hbar_dot_x（约 L4207）仍在原位、行为不变；
+//! - 环形图（donut）中心副读数字号抽成纯函数 v588_donut_sub_sz（约 L4220）：
+//!   (radius × k).clamp(8.2, 10.2)，k 为普通副文 0.25 / 悬停「占比」副文 0.24；
+//!   radius / k 非有限、乘积非有限或 NaN、或乘积非正（半径 ≤ 0 时旧式 clamp 返回负字号）回落 8.2px
+//!   （旧式 NaN 经 clamp 透传 NaN 字号进 fit_text 与文字绘制）；
+//!   donut 两处副读数字号改走该函数，常规有限半径逐位不变；
+//! - 新增纯逻辑单测 1 项 v588_donut_sub_sz_bounds，不引入 egui 运行期依赖。
 //! v0.2.587：图表第九十一轮低风险打磨（复核 v0.2.586 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.586 未回退：v586_vbar_tip_h（约 L4176）仍在原位、行为不变；
 //! - 条形图（hbar）末端光点圆心横坐标抽成纯函数 v587_hbar_dot_x：
@@ -2936,7 +2944,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             }
         }
         if !center_sub.is_empty() {
-            let f_sub = pt::ui_font((radius * 0.25).clamp(8.2, 10.2));
+            // v0.2.588：副读数字号走纯函数 v588_donut_sub_sz（常规有限半径逐位不变；非有限 / 非正半径回落 8.2px）。
+            let f_sub = pt::ui_font(v588_donut_sub_sz(radius, 0.25));
             let st_raw = super::ov::fit_text(p, center_sub, inner_w, &f_sub);
             let st: String = if pt::tw(p, &st_raw, &f_sub) <= inner_w { st_raw } else { String::new() };
             // v0.2.510：副文在深色主题下用 tip_sub_c（按亮度向 ink 靠拢），极暗底上 8–10pt 小字更清晰；浅色仍为 muted。
@@ -2973,7 +2982,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             }
             // 悬停副文：带「占比」前缀的百分比，与主读数层级清晰。
             let sub = format!("占比 {pct:.1}%");
-            let f_sub = pt::ui_font((radius * 0.24).clamp(8.2, 10.2));
+            // v0.2.588：悬停副读数字号走纯函数 v588_donut_sub_sz（常规有限半径逐位不变；非有限 / 非正半径回落 8.2px）。
+            let f_sub = pt::ui_font(v588_donut_sub_sz(radius, 0.24));
             let st_raw = super::ov::fit_text(p, &sub, inner_w, &f_sub);
             let st: String = if pt::tw(p, &st_raw, &f_sub) <= inner_w { st_raw } else { String::new() };
             if !st.is_empty() {
@@ -4201,6 +4211,22 @@ fn v587_hbar_dot_x(fr_max_x: f32, fr_min_x: f32, dot_r: f32) -> f32 {
     }
     let x = (fr_max_x - dot_r).max(lo);
     if x.is_finite() { x } else if lo.is_finite() { lo } else { 0.0 }
+}
+
+/// v0.2.588：环形图（donut）中心副读数字号（纯逻辑，便于极小半径环 / 退化输入回归）——
+/// (radius × k).clamp(8.2, 10.2)，k 为普通副文 0.25 / 悬停「占比」副文 0.24；
+/// radius / k 非有限、乘积非有限或 NaN（0 × Inf）、或非正乘积（半径 ≤ 0 时 clamp 返回负字号）回落 8.2px；
+/// 常规有限半径（含低于下限 8.2 / 高于上限 10.2 同样夹紧）与 donut 两处旧内联逐位一致。
+fn v588_donut_sub_sz(radius: f32, k: f32) -> f32 {
+    if !radius.is_finite() || !k.is_finite() {
+        return 8.2;
+    }
+    let p = radius * k;
+    if !p.is_finite() {
+        return 8.2;
+    }
+    let s = p.clamp(8.2, 10.2);
+    if s.is_finite() && s >= 8.2 { s } else { 8.2 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6379,5 +6405,42 @@ mod tests {
         assert_eq!(v587_hbar_dot_x(f32::MAX, f32::MAX, f32::MAX), 0.0);
         assert_eq!(v587_hbar_dot_x(20.0, f32::MAX, f32::MAX), 0.0);
         assert_eq!(v587_hbar_dot_x(f32::MAX, 20.0, -f32::MAX), -f32::MAX);
+    }
+
+    #[test]
+    fn v588_donut_sub_sz_bounds() {
+        // v588_donut_sub_sz：常规有限 —— radius 40、k 0.25 → 40 × 0.25 = 10.0 原样（位型 0x4120_0000）；
+        // radius 40、k 0.24 → 9.599999…（f32 位型 0x4119_9999）原样；radius 30、k 0.25 → 7.9 夹到下限 8.2；
+        // radius 50、k 0.25 → 12.5 夹到上限 10.2；radius 36、k 0.25 → 9.0 原样；radius 50、k 0.24 → 12.0 夹到 10.2。
+        assert_eq!(v588_donut_sub_sz(40.0, 0.25).to_bits(), 0x4120_0000);
+        assert_eq!(v588_donut_sub_sz(40.0, 0.24).to_bits(), 0x4119_9999);
+        assert_eq!(v588_donut_sub_sz(30.0, 0.25), 8.2);
+        assert_eq!(v588_donut_sub_sz(50.0, 0.25), 10.2);
+        assert_eq!(v588_donut_sub_sz(36.0, 0.25), 9.0);
+        assert_eq!(v588_donut_sub_sz(50.0, 0.24), 10.2);
+        // 下限 / 上限临界：radius 32.8、k 0.25 → 8.2 恰在下限；radius 40.8、k 0.25 → 10.2 恰在上限（f32 字面量位型同夹紧端点，均原样）。
+        assert_eq!(v588_donut_sub_sz(32.8, 0.25), 8.2);
+        assert_eq!(v588_donut_sub_sz(40.8, 0.25), 10.2);
+        // 零 / 负半径：radius 0 → 乘积 0（≥ 0 但低于下限）夹到 8.2；radius −10、k 0.25 → −2.5 非正，回落 8.2；
+        // radius −40、k 0.24 → −9.6 非正，回落 8.2；k 0 → 乘积 0 夹到 8.2；k 负 → 乘积非正，回落 8.2。
+        assert_eq!(v588_donut_sub_sz(0.0, 0.25), 8.2);
+        assert_eq!(v588_donut_sub_sz(-10.0, 0.25), 8.2);
+        assert_eq!(v588_donut_sub_sz(-40.0, 0.24), 8.2);
+        assert_eq!(v588_donut_sub_sz(40.0, 0.0), 8.2);
+        assert_eq!(v588_donut_sub_sz(40.0, -1.0), 8.2);
+        // 非有限：radius / k 任一 NaN 或 ±Inf 一律回落 8.2px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v588_donut_sub_sz(v, 0.25), 8.2);
+            assert_eq!(v588_donut_sub_sz(40.0, v), 8.2);
+            assert_eq!(v588_donut_sub_sz(v, v), 8.2);
+        }
+        // 极值有限：「0 × Inf」为 NaN → 回落 8.2；radius = f32::MAX、k 1 → 乘积有限（MAX）夹到 10.2；
+        // radius = f32::MAX、k 2 → 乘积 +Inf 回落 8.2；radius = −f32::MAX、k 0.25 → 乘积 −4.2e38 非正回落 8.2；
+        // radius = f32::MAX、k −0.25 → 乘积 −4.2e38 非正回落 8.2。
+        assert_eq!(v588_donut_sub_sz(0.0, f32::INFINITY), 8.2);
+        assert_eq!(v588_donut_sub_sz(f32::MAX, 1.0), 10.2);
+        assert_eq!(v588_donut_sub_sz(f32::MAX, 2.0), 8.2);
+        assert_eq!(v588_donut_sub_sz(-f32::MAX, 0.25), 8.2);
+        assert_eq!(v588_donut_sub_sz(f32::MAX, -0.25), 8.2);
     }
 }

@@ -19,6 +19,9 @@
 //! 与上游的差异见 §4.249.8：上游按线协议分 `walkImages` 与 `geminiStdBase64`
 //! 两套路径，这里用一次字节级扫描按「键名 + 形态」判定，不改任何别的字节，也
 //! 不需要调用方告知是哪种线协议。
+//!
+//! v0.2.588：`may_hold_odd_base64` 的「连续段长度 / 是否含 URL-safe 字符 / 非 4 倍数」
+//! 判据抽成纯函数 `v588_odd_base64_run`，行为逐位不变，并补边界手算单测。
 
 use base64::Engine as _;
 
@@ -71,6 +74,14 @@ pub fn std_base64(s: &str) -> Option<String> {
     }
 }
 
+/// v0.2.588：一段结束于引号前的连续 base64 字符是否值得重写。
+///
+/// 判据（与上游一致，纯函数）：长度至少 [`BASE64_LEAST`]，且出现 `-`/`_`（`odd`）
+/// 或长度不是 4 的倍数。
+fn v588_odd_base64_run(run: usize, odd: bool) -> bool {
+    run >= BASE64_LEAST && (odd || !run.is_multiple_of(4))
+}
+
 /// `body` 里可能有 [`std_base64`] 会重写的 base64 吗？原地读，不复制。
 ///
 /// 判据与上游一致：从一个 JSON 字符串的结束引号往回看，连续 base64 字符
@@ -100,7 +111,8 @@ pub fn may_hold_odd_base64(body: &[u8]) -> bool {
             start -= 1;
         }
         let run = i - start;
-        if run >= BASE64_LEAST && (odd || !run.is_multiple_of(4)) {
+        // v0.2.588：判据走纯函数 v588_odd_base64_run（与旧内联条件逐位一致）。
+        if v588_odd_base64_run(run, odd) {
             return true;
         }
         i += 1;
@@ -973,5 +985,44 @@ mod tests {
             String::from_utf8(out).unwrap(),
             format!("{{\"url\":\"data:image/png;base64,{}\"}}", std())
         );
+    }
+
+    // ---- v0.2.588：v588_odd_base64_run 长度阈值（64）/ URL-safe 标记 / 4 倍数边界 ----
+    #[test]
+    fn v588_odd_base64_run_threshold_and_modulo() {
+        // BASE64_LEAST = 64。
+        assert_eq!(BASE64_LEAST, 64);
+        // 短串（< 64）：无论是否 odd、是否 4 倍数都不看。
+        assert!(!v588_odd_base64_run(0, false));
+        assert!(!v588_odd_base64_run(0, true));
+        assert!(!v588_odd_base64_run(63, true));
+        assert!(!v588_odd_base64_run(63, false));
+        // 恰好 64：标准且 4 倍数（64 % 4 == 0）不看；含 URL-safe 字符则看。
+        assert!(!v588_odd_base64_run(64, false));
+        assert!(v588_odd_base64_run(64, true));
+        // 65：非 4 倍数（65 % 4 == 1）→ 看；含 odd 也看。
+        assert!(v588_odd_base64_run(65, false));
+        assert!(v588_odd_base64_run(65, true));
+        // 66 / 67 同；68 是 4 倍数 -> 仅 odd 时为真。
+        assert!(v588_odd_base64_run(66, false));
+        assert!(v588_odd_base64_run(67, false));
+        assert!(!v588_odd_base64_run(68, false));
+        assert!(v588_odd_base64_run(68, true));
+        // 带补齐 '=' 的标准串：96 字节载荷 -> 128 字符，4 倍数且无 odd -> 不看。
+        let padded = std();
+        assert_eq!(padded.len(), 128);
+        assert!(!v588_odd_base64_run(padded.len(), false));
+        // URL-safe 同长度 -> 64 起只要 odd 就为真。
+        assert!(v588_odd_base64_run(url_safe().len(), true));
+        // 与旧内联判据对所有边界组合逐项一致（回归对照）。
+        for run in [0usize, 1, 62, 63, 64, 65, 66, 67, 68, 127, 128, 129, 1000] {
+            for odd in [false, true] {
+                assert_eq!(
+                    v588_odd_base64_run(run, odd),
+                    run >= BASE64_LEAST && (odd || !(run % 4 == 0)),
+                    "run={run} odd={odd}"
+                );
+            }
+        }
     }
 }

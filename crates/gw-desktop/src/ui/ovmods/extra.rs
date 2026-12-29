@@ -45,6 +45,8 @@
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 最近调用（calls）右侧迷你滚动条拇指占比抽为纯函数 `v581_calls_thumb_frac`：常规（可视行 > 0、总行 > 0）沿用 `(vis_rows / rows.len()).clamp(0.12, 1.0)` 逐位不变（3 / 10 → 0.3；1 / 100 → 0.12；10 / 10 → 1）；任一行数为 0 或商非有限时归最小 0.12（不再 0 / 0 得 NaN 传入 `v560_thumb_h` 的拇指高）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 免费额度（freeQuota）明细每模型「占总额活号」百分比抽为纯函数 `v582_fq_alive_pct`：常规（总额 > 0 且两侧有限）沿用 `alive.max(0.0) / total_alive * 100.0` 逐位不变（alive 3 / 总额 12 → 25；alive 0 → 0；负 alive 托到 0；超总额不夹上限，如 15 / 10 → 150）；总额 ≤ 0 或任一输入非有限 / 商积溢出 ±∞ 时归 0（不再 0 / 0 得 NaN 传入「活号 · N%」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.583：细节打磨（1 处，2026-12-29）—— 成本估算（cost）副标题「均次花费」抽为纯函数 `v583_cost_avg_cny`：常规（requests > 0 且两侧有限）沿用 `cost_cny / requests.max(1.0)` 逐位不变（10 / 4 → 2.5；10 / 0.4 → 10 / 1 = 10；负成本保持旧式符号）；成本 / 请求数非有限、请求数 ≤ 0 或商非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.588：细节打磨（1 处，2026-12-29）—— 最近调用（calls）顶部「商汤」承接占比胶囊百分比抽为纯函数 `v588_primary_share_pct`：常规（ok > 0 且有限）沿用 `jf(sla, "primary_share_pct")` 原值逐位不变（缺字段 / null 仍为 0.0；50.0 → 50.0；12.5 → 12.5；100.0 → 100.0；负值保持旧式符号如 −5.0）；输入非有限（NaN / ±∞）时归 0.0（不再把 NaN / ±∞ 传入「商汤 {:.0}%」文案）；调用处 `sla_ok > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 模型热度明细行「请求占比」百分比抽为纯函数 `v587_detail_share_pct`：常规（基数 > 0 且两侧有限）沿用 `req.max(0.0) / pct_base * 100.0` 逐位不变（25 / 100 → 25；1 / 3 → 1 / 3 × 100；−5 / 100 → 0；150 / 100 → 150 不夹上限）；任一输入非有限、基数 ≤ 0 或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 热门调度明细（hot）「成功耗时 P50」秒读数抽为纯函数 `v586_p50_sec`：常规（p50_ms > 0 且有限）沿用 `p50_ms / 1000.0` 逐位不变（1500 → 1.5；250 → 0.25；1000 → 1.0；1 → 0.001；333 → 0.333；调用处 `ok > 0 && p50 > 0` 门槛不变）；p50_ms 非有限（NaN / ±∞）、≤ 0 或商非有限时归 0（不再把 NaN / +∞ 秒数传入「P50 {:.2}s」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
@@ -988,7 +990,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     };
     let share = jf(&sla, "primary_share_pct");
     if sla_ok > 0.0 {
-        items.push((format!("商汤 {:.0}%", share), Tone::Violet));
+        // v0.2.588：承接占比改走纯函数 v588_primary_share_pct（常规逐位一致，非有限归 0.0）。
+        items.push((format!("商汤 {:.0}%", v588_primary_share_pct(share)), Tone::Violet));
     }
     let ttft = jf(&sla, "ttft_avg_ms");
     if jf(&sla, "ttft_n") > 0.0 && ttft > 0.0 {
@@ -2517,6 +2520,14 @@ fn v587_detail_share_pct(req: f64, base: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.588：最近调用（calls）顶部「商汤」承接占比胶囊百分比 —— 常规有限输入沿用 `primary_share_pct` 原值逐位不变
+/// （50.0 → 50.0；12.5 → 12.5；100.0 → 100.0；0.0 → 0.0；负值保持旧式符号如 −5.0，不夹取；
+/// 缺字段 / null 经 jf 已得 0.0，调用处 `sla_ok > 0.0` 门槛不变）；
+/// 非有限输入（NaN / ±∞）时归 0.0（不再把 NaN / ±∞ 传入「商汤 {:.0}%」文案）。
+fn v588_primary_share_pct(share: f64) -> f64 {
+    if share.is_finite() { share } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3679,5 +3690,37 @@ mod tests {
         // 极小正输入 1e-320 / 1 → 1e-320 × 100 仍有限正。
         let tiny2 = v587_detail_share_pct(1.0e-320, 1.0);
         assert!(tiny2.is_finite() && tiny2 > 0.0 && tiny2 <= 1.0e-318);
+    }
+
+    #[test]
+    fn v588_primary_share_pct_branches() {
+        // 常规：50 → 50；12.5 → 12.5；100 → 100；0 → 0；缺字段 / null 经 jf 得 0.0。
+        assert_eq!(v588_primary_share_pct(50.0), 50.0);
+        assert_eq!(v588_primary_share_pct(12.5), 12.5);
+        assert_eq!(v588_primary_share_pct(100.0), 100.0);
+        assert_eq!(v588_primary_share_pct(0.0), 0.0);
+        // 与旧式逐位一致（有限输入）：原值直传 `primary_share_pct`（不夹取、不改符号）。
+        for &s in &[0.25_f64, 33.3333, 66.6667, 100.0, 150.0, 0.125, f64::MAX, -12.5] {
+            let old = s;
+            assert_eq!(v588_primary_share_pct(s), old);
+            // 按位核对透传（含负号 / 尾数逐位一致）。
+            assert_eq!(v588_primary_share_pct(s).to_bits(), old.to_bits());
+        }
+        // 负值保持旧式符号（不夹 0）。
+        assert_eq!(v588_primary_share_pct(-5.0), -5.0);
+        assert_eq!(v588_primary_share_pct(-0.0), 0.0);
+        // 非有限输入 → 0.0。
+        assert_eq!(v588_primary_share_pct(f64::NAN), 0.0);
+        assert_eq!(v588_primary_share_pct(f64::INFINITY), 0.0);
+        assert_eq!(v588_primary_share_pct(f64::NEG_INFINITY), 0.0);
+        // 极小正输入 1e-320 原样透传（位模式不变），有限正。
+        let tiny = v588_primary_share_pct(1.0e-320);
+        assert_eq!(tiny, 1.0e-320);
+        assert_eq!(tiny.to_bits(), 1.0e-320_f64.to_bits());
+        assert!(tiny.is_finite() && tiny > 0.0);
+        // 非有限归 0.0 的位模式为 +0.0（非 −0.0）。
+        assert_eq!(v588_primary_share_pct(f64::NAN).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(v588_primary_share_pct(f64::INFINITY).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(v588_primary_share_pct(f64::NEG_INFINITY).to_bits(), 0.0_f64.to_bits());
     }
 }

@@ -1,6 +1,9 @@
 //! C10 (WSL2 双端接管同步 / Windows 开机自启 / 系统防休眠 / 上游状态页探测) + B8 (GitHub Release 版本更新检查)。
 //!
 //! 全部按需执行，不启用防休眠时不改动任何系统电源状态或后台轮询。
+//!
+//! v0.2.588：上游状态探测的耗时从 `as_millis() as u64` 截断改为纯函数
+//! `v588_millis_saturating`（超过 `u64::MAX` 毫秒时饱和而非回绕），常规耗时任逐位不变。
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,6 +176,12 @@ pub fn sync_wiring_to_wsl2(gateway_url: &str, api_key: &str) -> Result<Value, St
     Ok(json!({ "ok": true, "distros": results }))
 }
 
+/// v0.2.588：`Duration` 换算为整毫秒 `u64`，超过 `u64::MAX` 时饱和到 `u64::MAX`
+/// （旧写法 `as_millis() as u64` 会把 u128 截断回绕）；常规时长逐位一致。
+fn v588_millis_saturating(d: std::time::Duration) -> u64 {
+    d.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
 /// 并发探测各上游公共服务可达性与响应延时。
 pub async fn probe_upstream_statuses(client: &Client) -> Vec<Value> {
     let targets = [
@@ -192,14 +201,14 @@ pub async fn probe_upstream_statuses(client: &Client) -> Vec<Value> {
                     "url": url,
                     "ok": r.status().as_u16() < 500,
                     "status": r.status().as_u16(),
-                    "ms": t0.elapsed().as_millis() as u64,
+                    "ms": v588_millis_saturating(t0.elapsed()),
                 }),
                 Ok(Err(e)) => json!({
                     "name": name,
                     "url": url,
                     "ok": false,
                     "error": e.to_string(),
-                    "ms": t0.elapsed().as_millis() as u64,
+                    "ms": v588_millis_saturating(t0.elapsed()),
                 }),
                 Err(_) => json!({
                     "name": name,
@@ -558,5 +567,53 @@ mod tests {
         // 常规输入结果不变。
         assert!(version_gt("0.2.568", "0.2.567"));
         assert!(!version_gt("0.2.567", "0.2.568"));
+    }
+
+    // ---- v0.2.588：v588_millis_saturating 常规时长逐位一致、超长饱和不回绕 ----
+    #[test]
+    fn v588_millis_saturating_matches_truncation_and_saturates() {
+        use std::time::Duration;
+        // 手算：`.as_millis()` 向下取整到整毫秒。
+        assert_eq!(v588_millis_saturating(Duration::from_millis(0)), 0);
+        assert_eq!(v588_millis_saturating(Duration::from_millis(6000)), 6000);
+        // 999_999 ns = 0.999999 ms -> 0；1_000_000 ns = 1 ms -> 1。
+        assert_eq!(v588_millis_saturating(Duration::from_nanos(999_999)), 0);
+        assert_eq!(v588_millis_saturating(Duration::from_nanos(1_000_000)), 1);
+        assert_eq!(
+            v588_millis_saturating(Duration::from_nanos(1_000_000_001)),
+            1000
+        );
+        // u64::MAX 毫秒（18446744073709551615）恰好不饱和。
+        assert_eq!(
+            v588_millis_saturating(Duration::from_millis(u64::MAX)),
+            u64::MAX
+        );
+        // 常规范围与旧写法 `as_millis() as u64` 逐位一致。
+        for ms in [0u64, 1, 999, 1023, 1024, 65_536, 6_000, 86_400_000, u64::MAX] {
+            let d = Duration::from_millis(ms);
+            assert_eq!(
+                v588_millis_saturating(d),
+                d.as_millis() as u64,
+                "ms={ms} 必须与截断写法一致"
+            );
+        }
+        // 超出 u64::MAX 毫秒的部分：Duration::MAX 与 2^64 毫秒都饱和到 u64::MAX，
+        // 旧写法 `as_millis() as u64` 会把 2^64 回绕成 0。
+        assert_eq!(v588_millis_saturating(Duration::MAX), u64::MAX);
+        // u64::MAX 毫秒 + 1ns 仍只有 u64::MAX 整毫秒（小数部分被截掉），等于 u64::MAX。
+        assert_eq!(
+            v588_millis_saturating(Duration::from_millis(u64::MAX) + Duration::from_nanos(1)),
+            u64::MAX
+        );
+        // 回绕反例：u64::MAX 毫秒 = secs 18_446_744_073_709_551 + nanos 615_000_000，
+        // 再加 1ms 恰好是 secs 18_446_744_073_709_551 + nanos 616_000_000 = 18446744073709551616 = 2^64 毫秒；
+        // 旧写法 `as_millis() as u64` 把它截断成 0，新函数饱和为 u64::MAX。
+        let wrap = Duration::from_millis(u64::MAX) + Duration::from_millis(1);
+        assert_eq!(wrap.as_secs(), 18_446_744_073_709_551);
+        assert_eq!(wrap.subsec_nanos(), 616_000_000);
+        assert_eq!(wrap.as_millis(), 18_446_744_073_709_551_616u128);
+        assert_eq!(wrap.as_millis() as u64, 0);
+        assert_eq!(v588_millis_saturating(wrap), u64::MAX);
+        assert_eq!(v588_millis_saturating(wrap), 18_446_744_073_709_551_615u64);
     }
 }
