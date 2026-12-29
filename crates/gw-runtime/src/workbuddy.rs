@@ -1,6 +1,9 @@
 //! WorkBuddy（CN 与海外版 Intl）OAuth 登录、桌面凭证导入与 3-铁律反代引擎（纯 Rust）。
 //!
 //! 仅在启用 `workbuddy` / `workbuddy_intl` 池或用户主动登录/导入时加载。
+//!
+//! v0.2.590：SSE 聚合的 `tool_calls[].index` 归一抽成纯函数 `v590_workbuddy_tool_index`：
+//! 缺失 / 非无符号整数 / 超出 usize 范围时回落数组下标，常规 `index` 与旧内联写法逐值一致。
 
 use std::path::PathBuf;
 
@@ -379,6 +382,16 @@ pub fn prepare_wb_chat_body(openai_body: &Value) -> Value {
     prepare_wb_chat_body_ext(openai_body, 0, false, false).0
 }
 
+/// v0.2.590：工具调用槽位下标归一 —— `index` 为可用无符号整数时取之，否则回落数组下标。
+/// 常规 `Some(0)` / `Some(2)` 与旧写法 `.and_then(as_u64).and_then(usize::try_from).unwrap_or(fallback_i)` 逐值一致；
+/// 负数 / 小数 / 字符串 / 极大值（u64::MAX）走回落分支，不截断、不重复占槽。
+fn v590_workbuddy_tool_index(raw: Option<u64>, fallback_i: usize) -> usize {
+    match raw {
+        Some(v) => usize::try_from(v).unwrap_or(fallback_i),
+        None => fallback_i,
+    }
+}
+
 /// 将标准 OpenAI SSE 响应聚合为单个非流式 `chat.completion` JSON（供 WorkBuddy/Copilot 等强制 SSE 上游服务非流式客户端）。
 pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
     let mut id = String::from("chatcmpl-wb");
@@ -426,11 +439,11 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
             for (fallback_i, tc) in tcs.iter().enumerate() {
                 // v0.2.533：`index` 缺失或类型不对时回落到本条数组下标；`index` 超过 usize
                 // 可表示范围时同样回落，避免 32 位目标截断成重复的 tool_call 槽位。
-                let idx = tc
-                    .get("index")
-                    .and_then(|x| x.as_u64())
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(fallback_i);
+                // v0.2.590：下标归一改走纯函数 v590_workbuddy_tool_index。
+                let idx = v590_workbuddy_tool_index(
+                    tc.get("index").and_then(|x| x.as_u64()),
+                    fallback_i,
+                );
                 let entry = tool_calls.entry(idx).or_insert_with(|| {
                     json!({
                         "id": "",
@@ -485,6 +498,30 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------- v0.2.590：SSE 工具下标归一抽成纯函数 v590_workbuddy_tool_index ----------
+    #[test]
+    fn v590_workbuddy_tool_index_branches() {
+        // 常规无符号整数 index：直接用，与 fallback 无关。
+        assert_eq!(v590_workbuddy_tool_index(Some(0), 5), 0);
+        assert_eq!(v590_workbuddy_tool_index(Some(3), 0), 3);
+        assert_eq!(v590_workbuddy_tool_index(Some(64), 1), 64);
+        // 缺失（None）：回落数组下标。
+        assert_eq!(v590_workbuddy_tool_index(None, 0), 0);
+        assert_eq!(v590_workbuddy_tool_index(None, 7), 7);
+        // 超出 usize 范围（32 位目标上必然失败；64 位下 usize::MAX 仍可表示，u64::MAX 在 64 位也可表示）：
+        // 这里验证与旧内联式逐值一致，不 panic。
+        let old = |raw: Option<u64>, fb: usize| raw.and_then(|v| usize::try_from(v).ok()).unwrap_or(fb);
+        for (raw, fb) in [(Some(0u64), 0usize), (Some(2), 9), (None, 4), (Some(u64::MAX), 1), (Some(1_000_000), 0)] {
+            assert_eq!(v590_workbuddy_tool_index(raw, fb), old(raw, fb), "raw={raw:?} fb={fb}");
+        }
+        // 手算：u64::MAX 在 64 位 usize 上为 usize::MAX（不回落），32 位下回落 fallback。
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(v590_workbuddy_tool_index(Some(u64::MAX), 1), usize::MAX);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(v590_workbuddy_tool_index(Some(u64::MAX), 1), 1);
+        assert_eq!(v590_workbuddy_tool_index(Some(u64::MAX), 1), old(Some(u64::MAX), 1));
+    }
 
     #[test]
     fn three_iron_headers_omit_refresh_token_and_fill_absent_markers() {

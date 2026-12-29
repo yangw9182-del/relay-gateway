@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.590：图表第九十四轮低风险打磨（复核 v0.2.589 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.589 未回退：v589_vbar_bot_rr（约 L4245）仍在原位、行为不变；
+//! - 读数条（stat_strip）返回占用宽抽成纯函数 v590_stat_strip_spent（约 L4274）：
+//!   (x − rect.min.x + 3.0).clamp(0.0, rect.width())（先减后加，与旧内联次序一致）；
+//!   x / rect_min_x / rect_w 任一非有限、rect_w < 0、或中间量 / 夹紧结果非有限回落 0.0
+//!   （旧式 NaN 透传、+Inf 中间量夹成满宽 rect_w）；常规有限输入（含极窄夹 0 / 满宽端点）与读数条旧内联逐位一致；
+//! - 另新增纯逻辑 1 条 v590_stat_strip_spent_branches；本文件不新建 egui 运行期依赖。
 //! v0.2.589：图表第九十三轮低风险打磨（复核 v0.2.588 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.588 未回退：v588_donut_sub_sz（约 L4220）仍在原位、行为不变；
 //! - 柱状图（vbar）柱底微圆角半径抽成纯函数 v589_vbar_bot_rr（约 L4245）：
@@ -1201,7 +1208,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
         clip.circle_filled(Pos2::new(ex + 8.4, cy), 1.1, ec);
         x = ex + 9.5;
     }
-    (x - rect.min.x + 3.0).clamp(0.0, rect.width())
+    // v0.2.590：读数条返回占用宽走纯函数 v590_stat_strip_spent（常规有限输入逐位不变；非有限 / 负宽回落 0.0）。
+    v590_stat_strip_spent(x, rect.min.x, rect.width())
 }
 
 // ============================================================ 横向条形图
@@ -4258,6 +4266,23 @@ fn v589_vbar_bot_rr(bw: f32) -> u8 {
     if r.is_finite() && r >= 0.0 && r <= 255.0 { r as u8 } else { 0 }
 }
 
+/// v0.2.590：读数条（stat_strip）已占用宽度（纯逻辑，便于极窄读数条 / 退化输入回归）——
+/// (x − rect_min_x + 3.0).clamp(0.0, rect_w)（先减后加，与旧内联次序一致）；
+/// 任一输入非有限、rect_w < 0（旧式 clamp(0, 负) 直接 panic）、或中间量 / 夹紧结果非有限回落 0.0
+/// （旧式 NaN 经 clamp 透传 NaN 返回宽，+Inf 中间量夹成满宽 rect_w）；
+/// 常规有限输入（含 x − rect_min_x + 3.0 低于 0 夹 0、高于 rect_w 夹满宽）与 stat_strip 旧内联逐位一致。
+fn v590_stat_strip_spent(x: f32, rect_min_x: f32, rect_w: f32) -> f32 {
+    if !x.is_finite() || !rect_min_x.is_finite() || !rect_w.is_finite() || rect_w < 0.0 {
+        return 0.0;
+    }
+    let t = x - rect_min_x + 3.0;
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let c = t.clamp(0.0, rect_w);
+    if c.is_finite() { c } else { 0.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6501,5 +6526,39 @@ mod tests {
         assert_eq!(v589_vbar_bot_rr(f32::MAX), 3);
         assert_eq!(v589_vbar_bot_rr(f32::MIN_POSITIVE), 1);
         assert_eq!(v589_vbar_bot_rr(1e-30), 1);
+    }
+
+    #[test]
+    fn v590_stat_strip_spent_branches() {
+        // v590_stat_strip_spent：常规有限 —— (100 − 10 + 3) = 93.0 原样；起点省 3 留白 (10 − 10 + 3) = 3.0；
+        // 极短 (0 − 10 + 3) = −7 夹到 0.0；超满宽 (300 − 10 + 3) = 293 夹到 rect_w 200.0；
+        // 小数 (12.5 − 10 + 3) = 5.5 精确；rect_w = 0 时夹成 0.0。
+        assert_eq!(v590_stat_strip_spent(100.0, 10.0, 200.0), 93.0);
+        assert_eq!(v590_stat_strip_spent(10.0, 10.0, 200.0), 3.0);
+        assert_eq!(v590_stat_strip_spent(0.0, 10.0, 200.0), 0.0);
+        assert_eq!(v590_stat_strip_spent(300.0, 10.0, 200.0), 200.0);
+        assert_eq!(v590_stat_strip_spent(12.5, 10.0, 100.0), 5.5);
+        assert_eq!(v590_stat_strip_spent(10.0, 10.0, 0.0), 0.0);
+        // 恰好满宽：(207 − 10 + 3) = 200 端点原样；零起点 (7 − 10 + 3) = 0 归 +0.0。
+        assert_eq!(v590_stat_strip_spent(207.0, 10.0, 200.0), 200.0);
+        assert_eq!(v590_stat_strip_spent(7.0, 10.0, 200.0).to_bits(), 0.0f32.to_bits());
+        // 零 / 负宽：rect_w 0 / −5 回落 0.0（旧式 clamp(0, −5) 直接 panic）。
+        assert_eq!(v590_stat_strip_spent(10.0, 0.0, 0.0), 0.0);
+        assert_eq!(v590_stat_strip_spent(10.0, 0.0, -5.0), 0.0);
+        // 非有限：x / rect_min_x / rect_w 任一 NaN 或 ±Inf 一律回落 0.0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v590_stat_strip_spent(v, 10.0, 200.0), 0.0);
+            assert_eq!(v590_stat_strip_spent(100.0, v, 200.0), 0.0);
+            assert_eq!(v590_stat_strip_spent(100.0, 10.0, v), 0.0);
+            assert_eq!(v590_stat_strip_spent(v, v, v), 0.0);
+        }
+        // 极值有限：x = f32::MAX、rect_min_x = −f32::MAX → 差溢出 +Inf，回落 0.0（旧式 +Inf 夹成满宽 200.0）；
+        // x = f32::MAX、rect_min_x = 0、rect_w = f32::MAX → 差 + 3 舍回 f32::MAX，夹紧后原样 f32::MAX；
+        // x = f32::MAX、rect_min_x = f32::MAX → 差 0 + 3 = 3.0 原样；
+        // x = −f32::MAX、rect_min_x = f32::MAX → 差溢出 −Inf，回落 0.0（旧式同样夹到 0.0）。
+        assert_eq!(v590_stat_strip_spent(f32::MAX, -f32::MAX, 200.0), 0.0);
+        assert_eq!(v590_stat_strip_spent(f32::MAX, 0.0, f32::MAX), f32::MAX);
+        assert_eq!(v590_stat_strip_spent(f32::MAX, f32::MAX, 200.0), 3.0);
+        assert_eq!(v590_stat_strip_spent(-f32::MAX, f32::MAX, 200.0), 0.0);
     }
 }

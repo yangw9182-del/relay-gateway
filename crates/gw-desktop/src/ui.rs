@@ -56,6 +56,7 @@
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 监控与流水「近期调用」KPI 副标题失败率回退百分比抽为纯函数 `v587_fail_rate_pct`：常规（总数 > 0）沿用 `part as f64 / total as f64 * 100.0` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；2 / 2 → 100.0）；总数 ≤ 0（防御性归 0，不除零）或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 生态页「账本请求」KPI 副标题成功率百分比抽为纯函数 `v586_ok_rate_pct`：常规有限输入沿用 `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；ok_rate 非有限（NaN / ±∞）或乘积溢出 ±∞（极大比例如 f64::MAX）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.589：低风险纯重构（1 处，2026-12-30）—— 访问令牌剩余有效期紧凑文案抽为纯函数 `v589_token_rem_txt`：常规（rem > 0）沿用旧内联分支逐字不变（rem == 0 → 「已过期」；rem ≥ 3600 → 「剩余 {h}h{m}m」如 3661 → 「剩余 1h1m」、7200 → 「剩余 2h0m」；1 ≤ rem < 3600 → 「剩余 {m}m」如 59 → 「剩余 0m」、1800 → 「剩余 30m」）；守卫仅在 rem == 0（≤ 0 语义，u64 无负值）或极端大值（rem / 3600 超出 9999 小时即 ≥ 36_000_000 秒，防超长小时数撑破徽章）时归「已过期」，常规输入（< 36_000_000 秒）逐字不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.590：低风险纯重构（1 处，2026-12-30）—— 生态页「按来源统计」行占比百分比抽为纯函数 `v590_byp_meta_pct`：常规（请求数有限、分母 > 0 且有限）沿用 `rq as f32 / total_req * 100.0` 逐位不变（5 / 20 → 25.0；1 / 3 → 1 / 3 × 100；3 / 8 → 37.5；0 / 10 → 0.0；−5 / 100 → −5.0 不夹取）；分母 ≤ 0 或非有限（NaN / ±∞）、请求数非有限或商 / 积溢出 ±∞ 时归 0（不再把 NaN / +∞ 百分比传入「N 次 · x%」元信息与悬停提示）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4670,6 +4671,18 @@ fn v589_token_rem_txt(rem: u64) -> String {
     } else {
         format!("剩余 {}m", rem / 60)
     }
+}
+
+/// v0.2.590：生态页「按来源统计」行占比百分比（请求数 / 合计请求数 × 100，f32）—— 常规（两侧有限且分母 > 0）沿用
+/// `rq as f32 / total_req * 100.0` 逐位不变（5 / 20 → 25.0；1 / 3 → 1 / 3 × 100；3 / 8 → 37.5；2 / 3 → 66.666664；0 / 10 → 0.0）；
+/// 负请求数保持旧式符号（不夹取，如 −5 / 100 → −5.0）；分母 ≤ 0（调用处 total_req 已 .max(1.0)，防御性归 0，不除零）、
+/// 任一输入非有限（NaN / ±∞）或商 / 积溢出 ±∞ 时归 0（不再把 NaN / +∞ 百分比传入「N 次 · x%」元信息与悬停提示）。
+fn v590_byp_meta_pct(rq: f32, total_req: f32) -> f32 {
+    if !rq.is_finite() || !total_req.is_finite() || total_req <= 0.0 {
+        return 0.0;
+    }
+    let q = rq / total_req * 100.0;
+    if q.is_finite() { q } else { 0.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -9641,16 +9654,18 @@ impl NativeApp {
                                 pt::a(col.accent, bhv),
                             );
                         }
+                        // v0.2.590：行占比百分比改走纯函数 v590_byp_meta_pct（常规逐位一致，分母 ≤ 0 / 非有限 / 溢出归 0）。
+                        let rq_pct = v590_byp_meta_pct(rq as f32, total_req);
                         let _ = resp.on_hover_text(format!(
                             "{} · {} 次 · {:.1}% · ${:.4}",
                             pfull,
                             group_num(rq),
-                            rq as f32 / total_req * 100.0,
+                            rq_pct,
                             jf(pt_entry, "cost_usd")
                         ));
                         // v0.2.559：窄容器防重叠 —— 名称预算（旧 42% 宽）补按右侧元信息实测宽收敛（行右锚点 rr.max.x − 30 左缘留 8px 间隙），
                         // 极窄卡下长供应商名不再伸到「N 次 · x%」下方；常规宽度（42% 宽预算 ≤ 剩余空间）截断结果与旧版逐像素一致。
-                        let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
+                        let meta = format!("{} 次 · {:.1}%", group_num(rq), rq_pct);
                         // v0.2.571：名称预算走纯函数 v571_byp_name_bud（常规宽度逐像素一致，非有限 / 溢出归 0）。
                         let name = fit_text_right(&p, pfull, v571_byp_name_bud(rr.width(), pt::tw(&p, &meta, &pt::mono_font(11.4))), &pt::bold_font(12.0));
                         // v0.2.509：来源统计行名称 / 元信息随 120ms 悬停缓动提亮（深色向 ink 混 0.34，浅色混 0.22），不再只动底纹不动字。
@@ -13468,5 +13483,44 @@ mod tests {
         // 退化守卫：小时数 ≥ 10000（≥ 36_000_000 秒）归「已过期」，不再拼出超长小时数。
         assert_eq!(v589_token_rem_txt(36_000_000), "已过期");
         assert_eq!(v589_token_rem_txt(u64::MAX), "已过期");
+    }
+
+    #[test]
+    fn v590_byp_meta_pct_branches() {
+        // 常规：5 / 20 → 25；1 / 3 → 1 / 3 × 100；3 / 8 → 37.5；0 / 10 → 0；7 / 10 → 70。
+        assert_eq!(v590_byp_meta_pct(5.0, 20.0), 25.0);
+        assert_eq!(v590_byp_meta_pct(1.0, 3.0), 1.0_f32 / 3.0 * 100.0);
+        assert_eq!(v590_byp_meta_pct(3.0, 8.0), 37.5);
+        assert_eq!(v590_byp_meta_pct(0.0, 10.0), 0.0);
+        assert_eq!(v590_byp_meta_pct(7.0, 10.0), 70.0);
+        // 与旧内联式逐位一致（分母 > 0 且两侧有限）：`rq / total_req * 100.0`。
+        for &(r, t) in &[(1.0_f32, 3.0_f32), (2.0, 3.0), (7.0, 9.0), (999.0, 1000.0), (12345.0, 54321.0), (0.5, 2.0), (1.0, 1.0)] {
+            let old = r / t * 100.0;
+            assert_eq!(v590_byp_meta_pct(r, t), old);
+        }
+        // 超过合计不夹上限（15 / 10 → 150）；负请求数保持旧式符号（不夹取，−5 / 100 → −5）。
+        assert_eq!(v590_byp_meta_pct(15.0, 10.0), 150.0);
+        assert_eq!(v590_byp_meta_pct(-5.0, 100.0), -5.0);
+        // 分母 ≤ 0 防御性归 0（不除零）。
+        assert_eq!(v590_byp_meta_pct(5.0, 0.0), 0.0);
+        assert_eq!(v590_byp_meta_pct(5.0, -4.0), 0.0);
+        assert_eq!(v590_byp_meta_pct(0.0, 0.0), 0.0);
+        // 非有限输入 → 0。
+        assert_eq!(v590_byp_meta_pct(f32::NAN, 100.0), 0.0);
+        assert_eq!(v590_byp_meta_pct(5.0, f32::NAN), 0.0);
+        assert_eq!(v590_byp_meta_pct(f32::INFINITY, 100.0), 0.0);
+        assert_eq!(v590_byp_meta_pct(f32::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v590_byp_meta_pct(5.0, f32::INFINITY), 0.0);
+        assert_eq!(v590_byp_meta_pct(5.0, f32::NEG_INFINITY), 0.0);
+        // 商溢出：f32::MAX / 1e-30 → +∞ → 0。
+        assert_eq!(v590_byp_meta_pct(f32::MAX, 1.0e-30), 0.0);
+        // 积溢出：f32::MAX / 1 × 100 → +∞ → 0（与旧式 +∞ 不同，守卫归 0）。
+        assert_eq!(v590_byp_meta_pct(f32::MAX, 1.0), 0.0);
+        // 极值：f32::MAX / f32::MAX → 1 × 100 = 100 有限，与旧式逐位一致。
+        assert_eq!(v590_byp_meta_pct(f32::MAX, f32::MAX), 100.0);
+        // 极小正输入 1e-30 / 1 → 1e-30 × 100 = 1e-28，有限正且与旧式逐位一致。
+        let tiny = v590_byp_meta_pct(1.0e-30, 1.0);
+        assert_eq!(tiny, 1.0e-30_f32 / 1.0 * 100.0);
+        assert!(tiny.is_finite() && tiny > 0.0);
     }
 }

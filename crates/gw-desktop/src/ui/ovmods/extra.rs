@@ -39,6 +39,7 @@
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 环形图半径抽为纯函数 `v568_donut_rad`：常规沿用 `(min(内容宽, 内容高) × 0.34).clamp(20, 56)` 逐像素不变，任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）；② 条形图图例右侧读数可用宽抽为纯函数 `v568_val_room`：常规沿用 `(图例条宽 − 30 − 首标签实测宽 − 中段间隙).max(0)` 逐像素不变（调用处 `val_room > 12` 门槛 / 截断逻辑不变），任一输入非有限或差非有限（极大坐标相减溢出 ±∞）时归 0（整段隐藏，不再把 NaN / ±∞ 预算传入 `fit_text` 与 `tw` 复检）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.589：低风险纯重构（1 处，2026-12-30）—— 模型热度明细行平均耗时文案抽为纯函数 `v589_avg_ms_txt`：常规（ms 有限且 > 0）沿用 `format!("{ms:.0}ms")` 逐字不变（0.4 → 「0ms」；12.6 → 「13ms」；250.0 → 「250ms」），ms ≤ 0 或非有限（NaN / ±∞，旧版 +∞ 会拼出「infms」）或缺省 0 时归「— ms」，与 v0.2.540 口径一致。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.590：低风险纯重构（1 处，2026-12-30）—— 最近调用（calls）顶部「均耗时」胶囊文案抽为纯函数 `v590_calls_avg_txt`：常规（avg_ms 有限，且有调用记录 has_rows 或 avg_ms > 0）沿用 `format!("均 {:.0}ms", avg_ms)` 逐字不变（12.6 → 「均 13ms」；0.4 → 「均 0ms」；250.0 → 「均 250ms」；has_rows = true 且 0.0 → 「均 0ms」）；has_rows = false 且 avg_ms ≤ 0 沿用「均 —」（与 v0.2.541 口径一致）；退化守卫：avg_ms 非有限（NaN / ±∞，旧版 +∞ 会拼出「均 infms」）时归「均 —」。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 折线视图顶部玻璃图例条首标签预算抽为纯函数 `v570_line_lab_w`：常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（常规 300 → 84），图例条宽非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 签到概览脚注徽章右缘可用宽抽为纯函数 `v570_ck_badge_avail`：常规沿用 `(卡片右缘 − 4 − 当前笔位 nx).max(0)` 逐像素不变（常规 400 / 100 → 296），卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.571：细节打磨（2 处）—— ① 浮层卡片头副标题文字预算抽为纯函数 `v571_ffit_bud`（2026-12-28）：常规沿用 `(副标题预算 − 9).max(20)` 逐像素不变（预算 138 → 129），预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 环形图例每行迷你占比条填充宽抽为纯函数 `v571_donut_bar_fill_w`：常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3），条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 且不绘制零宽填充），极窄条不再以最小 3px 越出条右缘。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 环形图例「其余」列宽抽为纯函数 `v575_donut_all_w`：常规沿用「有剩余项且剩余占比 > 0 且图例卡宽 ≥ 126 取 42，否则 0」逐像素不变；图例卡宽或剩余占比非有限时归 0；② 签到概览「尚未签到」数抽为纯函数 `v575_ck_pending`：常规沿用 `(站点数 − 今日成功 − 今日失败).max(0)` 数值一致（10 / 6 / 1 → 3）；任一输入非有限或差溢出 ±∞ 时归 0；③ 卡片脚注分隔线左右半段宽抽为纯函数 `v575_foot_seg_w`：常规沿用 `(中点 − 端点).max(1.0)` 逐像素不变（210 / 102 → 108）；任一输入非有限或差溢出 ±∞ 时回落最小 1.0。三函数附 `#[test]`；沿用既有 Id 子盐 / tooltip 文案，不新增 Id / 不新增常驻重绘。
@@ -964,7 +965,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let avg_ms = v584_calls_avg_ms(arr.iter().map(|c| jf(c, "ms")).sum::<f64>(), total, jf(&summary, "avg_ms"));
     // v0.2.541：已加载但无调用记录且 summary.avg_ms 缺失或为 0 时，「均耗时」胶囊改显示「均 —」，与 v0.2.540 模型热度明细同口径；
     // 有调用记录（total > 0）或 summary 带正耗时（avg_ms > 0.0）时文案与旧版逐字一致（含 total > 0 时的「均 0ms」）。
-    let avg_txt = if total > 0 || avg_ms > 0.0 { format!("均 {:.0}ms", avg_ms) } else { "均 —".to_string() };
+    // v0.2.590：均耗时胶囊文案改走纯函数 v590_calls_avg_txt（常规逐字一致，非有限 avg_ms 归「均 —」）。
+    let avg_txt = v590_calls_avg_txt(avg_ms, total > 0);
     // 胶囊（标题已由通用卡片头绘制）
     // v0.2.433：统计胶囊改为 22 高、圆角 11、带微投影与顶部高光，字号加粗更醒目。
     let mut bx = r.max.x - 2.0;
@@ -2540,6 +2542,21 @@ fn v589_avg_ms_txt(ms: f64) -> String {
     format!("{ms:.0}ms")
 }
 
+/// v0.2.590：最近调用（calls）顶部「均耗时」胶囊文案 —— 常规（avg_ms 有限且有调用记录或 avg_ms > 0）沿用
+/// `format!("均 {:.0}ms", avg_ms)` 逐字不变（12.6 → 「均 13ms」；0.4 → 「均 0ms」；250.0 → 「均 250ms」；0.0 且 has_rows → 「均 0ms」）；
+/// has_rows = false 且 avg_ms ≤ 0 沿用「均 —」（与 v0.2.541 口径一致）；负数有限值保留旧式符号；非有限（NaN / ±∞）时归「均 —」
+/// （旧版 +∞ 会拼出「均 infms」，不再传入胶囊文案）。
+fn v590_calls_avg_txt(avg_ms: f64, has_rows: bool) -> String {
+    if !avg_ms.is_finite() {
+        return "均 —".to_string();
+    }
+    if has_rows || avg_ms > 0.0 {
+        format!("均 {avg_ms:.0}ms")
+    } else {
+        "均 —".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3754,5 +3771,32 @@ mod tests {
         assert_eq!(v589_avg_ms_txt(f64::NAN), "— ms");
         assert_eq!(v589_avg_ms_txt(f64::INFINITY), "— ms");
         assert_eq!(v589_avg_ms_txt(f64::NEG_INFINITY), "— ms");
+    }
+
+    #[test]
+    fn v590_calls_avg_txt_branches() {
+        // 常规：有限 avg_ms 且有调用记录 / 正值 → 「均 {:.0}ms」。
+        assert_eq!(v590_calls_avg_txt(12.6, true), "均 13ms");
+        assert_eq!(v590_calls_avg_txt(0.4, true), "均 0ms");
+        assert_eq!(v590_calls_avg_txt(250.0, true), "均 250ms");
+        assert_eq!(v590_calls_avg_txt(0.0, true), "均 0ms");
+        // 无调用记录但平均耗时 > 0（summary.avg_ms 带正耗时）也展示，与旧内联式一致。
+        assert_eq!(v590_calls_avg_txt(250.0, false), "均 250ms");
+        // 与旧内联式逐字一致（avg_ms 有限）：`if total > 0 || avg_ms > 0.0 { format!("均 {:.0}ms", avg_ms) } else { "均 —" }`。
+        for &(avg, has) in &[(0.5_f64, true), (1.0, false), (999.4, true), (12345.6, true), (1e9, true), (0.0, false), (-3.0, false), (-3.0, true)] {
+            let old = if has || avg > 0.0 { format!("均 {avg:.0}ms") } else { "均 —".to_string() };
+            assert_eq!(v590_calls_avg_txt(avg, has), old);
+        }
+        // 无调用记录且 avg_ms ≤ 0 → 「均 —」。
+        assert_eq!(v590_calls_avg_txt(0.0, false), "均 —");
+        assert_eq!(v590_calls_avg_txt(-3.0, false), "均 —");
+        // 有限负值在有调用记录时保持旧式符号（不夹取）。
+        assert_eq!(v590_calls_avg_txt(-3.0, true), "均 -3ms");
+        // 非有限守卫：NaN / ±∞ 归「均 —」（旧版 +∞ 会拼出「均 infms」）。
+        assert_eq!(v590_calls_avg_txt(f64::NAN, true), "均 —");
+        assert_eq!(v590_calls_avg_txt(f64::NAN, false), "均 —");
+        assert_eq!(v590_calls_avg_txt(f64::INFINITY, true), "均 —");
+        assert_eq!(v590_calls_avg_txt(f64::NEG_INFINITY, true), "均 —");
+        assert_eq!(v590_calls_avg_txt(f64::NEG_INFINITY, false), "均 —");
     }
 }

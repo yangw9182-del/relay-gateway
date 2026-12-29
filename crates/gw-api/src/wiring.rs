@@ -5,6 +5,9 @@
 //!
 //! v0.2.571：`patch_gemini_files` 的 `.env` 既有行过滤抽成 `gemini_env_line_is_managed`
 //! （容忍键名两侧空白与 `export ` 前缀，正常 `KEY=value` 行逐字节沿用旧口径）。
+//!
+//! v0.2.590：子密钥尾部展示（`...` + 末 4 个字符）抽成纯函数 `v590_wiring_subkey_tail`，
+//! 空串/短串/多字节字符经 `saturating_sub` 安全截取，常规 token 与旧内联写法逐字符一致。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -216,6 +219,15 @@ pub fn gateway_http_base(listen: &str) -> String {
     with_scheme[..end].to_string()
 }
 
+/// v0.2.590：子密钥尾部展示 `...` + 末 4 个 Unicode 字符。
+/// 常规 token（长度 >= 4）与旧内联写法逐字符一致；空串/短串经 `saturating_sub` 不越界，
+/// 多字节字符（汉字/emoji）按字符截取不会被切半。
+fn v590_wiring_subkey_tail(t: &str) -> String {
+    let n = t.chars().count();
+    let tail: String = t.chars().skip(n.saturating_sub(4)).collect();
+    format!("...{tail}")
+}
+
 pub fn scan_clients(ctx: &Ctx) -> Vec<ClientInfo> {
     let home = home_dir_resolved();
     let appdata = appdata_dir_resolved(&home);
@@ -256,13 +268,10 @@ pub fn scan_clients(ctx: &Ctx) -> Vec<ClientInfo> {
             } else {
                 "not_installed".to_string()
             };
+            // v0.2.590：尾部截取改走纯函数 v590_wiring_subkey_tail（空/短串与多字节安全）。
             let subkey_tail = entry
                 .and_then(|e| e.subkey_token.as_deref())
-                .map(|t| {
-                    let n = t.chars().count();
-                    let tail: String = t.chars().skip(n.saturating_sub(4)).collect();
-                    format!("...{tail}")
-                });
+                .map(v590_wiring_subkey_tail);
             let url = if proto == "anthropic" || proto == "gemini" {
                 base.clone()
             } else {
@@ -873,5 +882,28 @@ mod tests {
         assert!(!gemini_env_line_is_managed("GOOGLE_GEMINI_BASE_URL_EXTRA=1"));
         assert!(!gemini_env_line_is_managed("EXPORT GEMINI_API_KEY=k1"));
         assert!(!gemini_env_line_is_managed("export OLD=1"));
+    }
+
+    // ---------- v0.2.590：子密钥尾部展示抽成纯函数 v590_wiring_subkey_tail ----------
+
+    #[test]
+    fn v590_wiring_subkey_tail_branches() {
+        // 常规 token：取末 4 个字符并加 `...` 前缀。
+        assert_eq!(v590_wiring_subkey_tail("ck_abcdef1234"), "...1234");
+        assert_eq!(v590_wiring_subkey_tail("abcd"), "...abcd");
+        // 短串 / 空串：saturating_sub(4) 归零后整串保留，不越界 panic。
+        assert_eq!(v590_wiring_subkey_tail("abc"), "...abc");
+        assert_eq!(v590_wiring_subkey_tail(""), "...");
+        // Unicode：按字符而非字节截取，汉字不被切开。
+        assert_eq!(v590_wiring_subkey_tail("密钥甲"), "...密钥甲");
+        assert_eq!(v590_wiring_subkey_tail("a密钥甲乙丙丁"), "...甲乙丙丁");
+        // emoji（4 字节 UTF-8，5 个字符）：保留末 4 个完整 emoji。
+        assert_eq!(v590_wiring_subkey_tail("🔑🔒🔐🔓🔔"), "...🔒🔐🔓🔔");
+        // 与旧内联写法逐字符一致。
+        for t in ["", "a", "abc", "abcd", "abcde", "ck_1234567890", "密钥甲乙丙丁戊"] {
+            let n = t.chars().count();
+            let old: String = t.chars().skip(n.saturating_sub(4)).collect();
+            assert_eq!(v590_wiring_subkey_tail(t), format!("...{old}"), "t={t}");
+        }
     }
 }

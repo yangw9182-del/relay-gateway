@@ -9,6 +9,9 @@
 //! v0.2.569：本地转发监听的 `SocketAddr` 解析抽为纯函数 `parse_forward_bind_addr`（先 trim
 //! 首尾空白再解析，错误文案与旧内联一致）；空串 / 纯空白 / 越界端口 / 非法地址仍返回错误，
 //! 常规 `IP:port` 与 `[IPv6]:port` 输入行为逐字节不变。
+//!
+//! v0.2.590：上游 SOCKS5 CONNECT 的 `host:port` 目标串拼装抽成纯函数 `v590_lp_socks_target_host_port`；
+//! 含 `:` 的 IPv6 主机补方括号，空/纯空白主机退化为 `127.0.0.1:{port}`，常规输入逐字节一致。
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -204,6 +207,22 @@ async fn handle_client(
     }
 }
 
+/// v0.2.590：上游 SOCKS5 目标 `host:port` 拼装（含 `:` 的 IPv6 主机套方括号）。
+/// 常规主机（无空白、无括号）与旧内联写法逐字节一致；空/纯空白主机退化守卫为
+/// `127.0.0.1:{port}`（不再拼出非法目标 `:{port}`）；已带方括号的主机不再重复套括号。
+fn v590_lp_socks_target_host_port(host: &str, port: u16) -> String {
+    let h = host.trim();
+    if h.is_empty() {
+        return format!("127.0.0.1:{port}");
+    }
+    let bracketed = h.starts_with('[') && h.ends_with(']');
+    if h.contains(':') && !bracketed {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
 async fn connect_target_via(
     host: &str,
     port: u16,
@@ -217,11 +236,8 @@ async fn connect_target_via(
                 match parsed.scheme() {
                     "http" | "https" => {
                         if let Ok(mut s) = TcpStream::connect((raw_host, uport)).await {
-                            let target_hp = if host.contains(':') {
-                                format!("[{host}]:{port}")
-                            } else {
-                                format!("{host}:{port}")
-                            };
+                            // v0.2.590：目标串拼装改走纯函数 v590_lp_socks_target_host_port。
+                            let target_hp = v590_lp_socks_target_host_port(host, port);
                             let mut req = format!(
                                 "CONNECT {target_hp} HTTP/1.1\r\nHost: {target_hp}\r\nProxy-Connection: keep-alive\r\n"
                             );
@@ -1109,6 +1125,31 @@ mod tests {
         assert!(!connect_reply_is_200("\r\nHTTP/1.1 200 OK"));
         // 末尾不带换行时同样看第一行。
         assert!(connect_reply_is_200("HTTP/1.1 200"));
+    }
+
+    // ---------- v0.2.590：上游目标 host:port 拼装抽成纯函数 v590_lp_socks_target_host_port ----------
+    #[test]
+    fn v590_lp_socks_target_host_port_branches() {
+        // 常规 IPv4 / 域名：直接 host:port，与旧内联式逐字节一致。
+        assert_eq!(v590_lp_socks_target_host_port("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(v590_lp_socks_target_host_port("example.com", 443), "example.com:443");
+        assert_eq!(v590_lp_socks_target_host_port("example.com", 0), "example.com:0");
+        assert_eq!(v590_lp_socks_target_host_port("example.com", 65535), "example.com:65535");
+        // IPv6 字面量（含 `:`）：套方括号。
+        assert_eq!(v590_lp_socks_target_host_port("::1", 443), "[::1]:443");
+        assert_eq!(v590_lp_socks_target_host_port("2001:db8::1", 8443), "[2001:db8::1]:8443");
+        // 已带方括号的主机不重复套括号。
+        assert_eq!(v590_lp_socks_target_host_port("[::1]", 443), "[::1]:443");
+        // 首尾空白 trim 后一致。
+        assert_eq!(v590_lp_socks_target_host_port("  example.com  ", 80), "example.com:80");
+        // 退化守卫：空串 / 纯空白主机回落回环地址，不拼出非法目标。
+        assert_eq!(v590_lp_socks_target_host_port("", 443), "127.0.0.1:443");
+        assert_eq!(v590_lp_socks_target_host_port("   ", 1080), "127.0.0.1:1080");
+        // 与旧内联写法逐字节一致（正常主机，未带方括号）。
+        for (h, p) in [("127.0.0.1", 80u16), ("example.com", 443), ("::1", 8080), ("2001:db8::2", 443)] {
+            let old = if h.contains(':') { format!("[{h}]:{p}") } else { format!("{h}:{p}") };
+            assert_eq!(v590_lp_socks_target_host_port(h, p), old, "h={h} p={p}");
+        }
     }
 
     #[test]

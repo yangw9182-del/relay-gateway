@@ -1,4 +1,12 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.590：图表第九十四轮低风险打磨（复核 v0.2.589 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.589 未回退：v589_ring_rest（约 L2227）仍在原位、行为不变；
+//! - kpi 瓦片「活跃站点」存活率占比抽成纯函数 v590_kpi_site_ratio（约 L2248）：
+//!   等效于 `if groups > 0 { fin_or_zero((alive / groups × 100).clamp(0, 100)) } else { 0 }`（先除后乘）；
+//!   alive / groups 任一非有限、groups ≤ 0、商或乘积非有限回落 0.0
+//!   （旧式 +Inf 经 clamp 得 100.0 假存活率，NaN 由外层 fin_or_zero 归 0）；
+//!   常规有限输入（含 groups 0 端点与越界夹 0 / 100）与 kpi 瓦片旧内联逐位一致；
+//! - 另新增纯逻辑 1 条 v590_kpi_site_ratio_branches；测试总数 +1。
 //! v0.2.589：图表第九十三轮低风险打磨（复核 v0.2.588 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.588 未回退：v587_sum_share_pct（约 L2182）与 v588_ratio_pct（约 L2201）仍在原位、行为不变；
 //! - health 仪表环余量轨占比抽成纯函数 v589_ring_rest（约 L2227）：(100 − score).max(0.0)；
@@ -1197,7 +1205,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     // v0.2.551：与 health / traffic v0.2.548 / v0.2.550 同口径补非有限兜底 —— 瓦片比例（Inf / Inf = NaN 时 clamp 仍 NaN）
     // 与普通令牌数非有限时回落 0.0，不再把 NaN% / Inf 写进浮层提示或进度条；-1 哨兵与常规有限值逐位不变。
     let normal_tokens = fin_or_zero(jf(ckst, "normal_tokens").max(today_in));
-    let site_ratio = if groups > 0.0 { fin_or_zero((groups_alive / groups * 100.0).clamp(0.0, 100.0)) } else { 0.0 };
+    // v0.2.590：活跃站点存活率占比走纯函数 v590_kpi_site_ratio（常规有限输入逐位不变；非有限 / groups ≤ 0 回落 0.0）。
+    let site_ratio = v590_kpi_site_ratio(groups_alive, groups);
     // v0.2.427：各瓦片底部进度条比例（-1 表示不画进度条）。
     let pool_ratio = if pool_total > 0.0 { fin_or_zero((pool_alive / pool_total).clamp(0.0, 1.0)) } else { -1.0 };
     let ck_ratio = if sites > 0.0 { fin_or_zero((ok_today / sites).clamp(0.0, 1.0)) } else { -1.0 };
@@ -2230,6 +2239,25 @@ fn v589_ring_rest(score: f64) -> f64 {
     }
     let r = (100.0 - score).max(0.0);
     if r.is_finite() { r } else { 0.0 }
+}
+
+/// v0.2.590：kpi 瓦片「活跃站点」存活率占比（纯逻辑，便于退化输入回归）——
+/// 等效于 `if groups > 0 { fin_or_zero((alive / groups × 100).clamp(0, 100)) } else { 0 }`（先除后乘，与旧内联次序一致）；
+/// alive / groups 任一非有限、groups ≤ 0、商或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假存活率，NaN 由外层 fin_or_zero 归 0）；
+/// 常规有限输入（含 groups = 0 端点、alive 0 / 负值夹 0、alive > groups 夹 100）与 kpi 瓦片旧内联逐位一致。
+fn v590_kpi_site_ratio(alive: f64, groups: f64) -> f64 {
+    if !alive.is_finite() || !groups.is_finite() || groups <= 0.0 {
+        return 0.0;
+    }
+    let q = alive / groups;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let p = q * 100.0;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    p.clamp(0.0, 100.0)
 }
 
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
@@ -6077,5 +6105,41 @@ mod tests {
         // score = f64::MIN_POSITIVE → 100 − 极小 = 100.0（舍入回 100）。
         assert_eq!(v589_ring_rest(-f64::MAX), f64::MAX);
         assert_eq!(v589_ring_rest(f64::MIN_POSITIVE), 100.0);
+    }
+
+    #[test]
+    fn v590_kpi_site_ratio_branches() {
+        // v590_kpi_site_ratio：常规有限 —— alive 5、groups 10 → 0.5 × 100 = 50.0；alive 3、groups 4 → 75.0；
+        // alive 0、groups 10 → 0.0；alive 10、groups 10 → 100.0；alive 1、groups 8 → 12.5。
+        assert_eq!(v590_kpi_site_ratio(5.0, 10.0), 50.0);
+        assert_eq!(v590_kpi_site_ratio(3.0, 4.0), 75.0);
+        assert_eq!(v590_kpi_site_ratio(0.0, 10.0), 0.0);
+        assert_eq!(v590_kpi_site_ratio(10.0, 10.0), 100.0);
+        assert_eq!(v590_kpi_site_ratio(1.0, 8.0), 12.5);
+        // 先除后乘逐位一致：alive 1、groups 3 → 33.33333333333333（位型 0x4040_aaaa_aaaa_aaaa，非 100/3 的 33.333333333333336）。
+        assert_eq!(v590_kpi_site_ratio(1.0, 3.0).to_bits(), 0x4040_aaaa_aaaa_aaaa);
+        // 越界夹紧：alive 20、groups 10 → 200 夹到 100.0；alive −5、groups 10 → −50 夹到 0.0。
+        assert_eq!(v590_kpi_site_ratio(20.0, 10.0), 100.0);
+        assert_eq!(v590_kpi_site_ratio(-5.0, 10.0), 0.0);
+        // 零 / 负分组：groups 0 → 0.0；groups −10 → 0.0；alive 0、groups 0 → 0.0。
+        assert_eq!(v590_kpi_site_ratio(5.0, 0.0), 0.0);
+        assert_eq!(v590_kpi_site_ratio(5.0, -10.0), 0.0);
+        assert_eq!(v590_kpi_site_ratio(0.0, 0.0), 0.0);
+        // 非有限：alive / groups 任一 NaN 或 ±Inf 一律回落 0.0。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v590_kpi_site_ratio(v, 10.0), 0.0);
+            assert_eq!(v590_kpi_site_ratio(5.0, v), 0.0);
+            assert_eq!(v590_kpi_site_ratio(v, v), 0.0);
+        }
+        // 极值有限：alive = f64::MAX、groups = f64::MAX → 商 1，× 100 = 100.0 原样；
+        // alive = 1e300、groups = 1.0 → 商 1e300，× 100 = 1e302 有限，夹到 100.0；
+        // alive = 50、groups = f64::MAX → 商 50 / MAX，× 100 = 2.781342323134002e-305（位型 0x00b3_8800_0000_0001）原样；
+        // alive = 1e308、groups = 1e-300 → 商溢出 +Inf，回落 0.0（旧式 +Inf 经 clamp 得 100.0）；
+        // alive = 1e300、groups = 1e-8 → 商 1e308 有限，× 100 溢出 +Inf，回落 0.0。
+        assert_eq!(v590_kpi_site_ratio(f64::MAX, f64::MAX), 100.0);
+        assert_eq!(v590_kpi_site_ratio(1e300, 1.0), 100.0);
+        assert_eq!(v590_kpi_site_ratio(50.0, f64::MAX).to_bits(), 0x00b3_8800_0000_0001);
+        assert_eq!(v590_kpi_site_ratio(1e308, 1e-300), 0.0);
+        assert_eq!(v590_kpi_site_ratio(1e300, 1e-8), 0.0);
     }
 }
