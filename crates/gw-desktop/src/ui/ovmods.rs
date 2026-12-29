@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.583：图表第八十七轮低风险打磨（复核 v0.2.582 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.582 未回退：v582_time_hdr_budget（约 L2081）仍在原位、行为不变；
+//! - traffic 明细滚动区行尾「其余 N 个时间桶…」脚注纵向落位抽成纯函数 v583_detail_foot_y：
+//!   min(yy + 2, body_max_y − 4)；yy / body_max_y 任一非有限或结果非有限回落 0px
+//!   （旧式 NaN 落位把 NaN 的 ny 带进裁剪窗与居中文字坐标，+Inf 脚注落到内容区外）；
+//!   traffic 明细脚注改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v583_detail_foot_y_bounds，不引入 egui 运行期依赖。
 //! v0.2.582：图表第八十六轮低风险打磨（复核 v0.2.581 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.581 未回退：v581_detail_tip_y（约 L2013）、v581_detail_foot_clip（约 L2055）仍在原位、行为不变；
 //! - traffic 明细表头「时间」列名裁剪预算抽成纯函数 v582_time_hdr_budget：max(clip_max_x − 2 − text_x, 8)；
@@ -2079,6 +2086,18 @@ fn v582_time_hdr_budget(clip_max_x: f32, text_x: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.583：traffic 明细滚动区行尾「其余 N 个时间桶…」脚注纵向落位（纯逻辑，便于极矮内容区 / 退化输入回归）——
+/// min(yy + 2, body_max_y − 4)；yy / body_max_y 任一非有限或结果非有限回落 0px
+/// （旧式 NaN 落位把 NaN 的 ny 带进裁剪窗与居中文字坐标，+Inf 脚注落到内容区外）；
+/// 常规有限输入与 traffic 明细脚注旧内联 `(yy + 2.0).min(body.max.y - 4.0)` 逐位一致。
+fn v583_detail_foot_y(yy: f32, body_max_y: f32) -> f32 {
+    if !yy.is_finite() || !body_max_y.is_finite() {
+        return 0.0;
+    }
+    let y = (yy + 2.0).min(body_max_y - 4.0);
+    if y.is_finite() { y } else { 0.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2932,7 +2951,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.524：脚注按内容宽 fit_text 并在裁剪窗内居中（窄内容区不再被裁剪窗左右各 8px 切掉首尾字），文字与旧文案一致。
                 // v0.2.544：极窄内容区（预算下限 8px）下 fit_text 保底仍可能宽于预算，与 v0.2.540 柱状总数同口径 →
                 // 显式预算 foot_bud: f32 按实测宽复检，仍超预算则省略脚注（不画半截文字）；常规宽度像素不变。
-                let ny = (yy + 2.0).min(body.max.y - 4.0);
+                // v0.2.583：行尾脚注纵向落位走纯函数 v583_detail_foot_y（常规有限输入逐位不变；非有限回落 0px）。
+                let ny = v583_detail_foot_y(yy, body.max.y);
                 let of = pt::ui_font(10.0);
                 // v0.2.572：行尾脚注宽度预算走纯函数 detail_note_budget（常规有限宽逐位不变；非有限回落 8px）。
                 let foot_bud: f32 = detail_note_budget(body.width());
@@ -5664,5 +5684,43 @@ mod tests {
         assert_eq!(v582_time_hdr_budget(-f32::MAX, 13.0), 8.0);
         assert_eq!(v582_time_hdr_budget(f32::MAX, -f32::MAX), 8.0);
         assert_eq!(v582_time_hdr_budget(-f32::MAX, -f32::MAX - 100.0), 8.0);
+    }
+
+    #[test]
+    fn v583_detail_foot_y_bounds() {
+        // v583_detail_foot_y：常规有限 —— yy 100、body_max_y 200 → min(102, 196) = 102 原样。
+        assert_eq!(v583_detail_foot_y(100.0, 200.0), 102.0);
+        assert_eq!(v583_detail_foot_y(10.0, 50.0), 12.0);
+        assert_eq!(v583_detail_foot_y(0.0, 100.0), 2.0);
+        // 贴底边界：yy 194、body_max_y 200 → min(196, 196) = 196 恰在夹点上；
+        // yy 195 → min(197, 196) = 196 夹到 body_max_y − 4；yy 250 → min(252, 196) = 196 仍夹在底边上方 4px。
+        assert_eq!(v583_detail_foot_y(194.0, 200.0), 196.0);
+        assert_eq!(v583_detail_foot_y(195.0, 200.0), 196.0);
+        assert_eq!(v583_detail_foot_y(250.0, 200.0), 196.0);
+        // 极矮内容区：yy 45、body_max_y 50 → min(47, 46) = 46 夹到 46；yy 0、body_max_y 0 → min(2, −4) = −4。
+        assert_eq!(v583_detail_foot_y(45.0, 50.0), 46.0);
+        assert_eq!(v583_detail_foot_y(0.0, 0.0), -4.0);
+        // 负坐标内容区：yy −30、body_max_y −10 → min(−28, −14) = −14 原样保留（取较小侧）。
+        assert_eq!(v583_detail_foot_y(-30.0, -10.0), -14.0);
+        // 小数：yy 12.5、body_max_y 100.25 → min(14.5, 96.25) = 14.5 原样；
+        // yy 94.5、body_max_y 100.25 → min(96.5, 96.25) = 96.25 夹到 body_max_y − 4。
+        assert!((v583_detail_foot_y(12.5, 100.25) - 14.5).abs() < 1e-6);
+        assert!((v583_detail_foot_y(94.5, 100.25) - 96.25).abs() < 1e-6);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v583_detail_foot_y(v, 200.0), 0.0);
+            assert_eq!(v583_detail_foot_y(100.0, v), 0.0);
+            assert_eq!(v583_detail_foot_y(v, v), 0.0);
+        }
+        // 极值有限：yy = f32::MAX、body_max_y 200 → MAX + 2 舍入回 MAX，min(MAX, 196) = 196；
+        // yy 20、body_max_y = f32::MAX → min(22, MAX − 4 舍入回 MAX) = 22；
+        // yy = f32::MAX、body_max_y = f32::MAX → MAX.min(MAX) = MAX；
+        // yy = −f32::MAX、body_max_y = −f32::MAX → −MAX.min(−MAX) = −MAX；
+        // yy = −f32::MAX、body_max_y 200 → −MAX + 2 舍入回 −MAX，min(−MAX, 196) = −MAX。
+        assert_eq!(v583_detail_foot_y(f32::MAX, 200.0), 196.0);
+        assert_eq!(v583_detail_foot_y(20.0, f32::MAX), 22.0);
+        assert_eq!(v583_detail_foot_y(f32::MAX, f32::MAX), f32::MAX);
+        assert_eq!(v583_detail_foot_y(-f32::MAX, -f32::MAX), -f32::MAX);
+        assert_eq!(v583_detail_foot_y(-f32::MAX, 200.0), -f32::MAX);
     }
 }

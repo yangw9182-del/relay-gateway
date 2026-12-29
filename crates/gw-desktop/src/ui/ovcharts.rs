@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.583：图表第八十七轮低风险打磨（复核 v0.2.582 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.582 未回退：v582_line2_cmp_budget（约 L4104）仍在原位、行为不变；
+//! - 折线图悬停读数浮层宽度预算抽成纯函数 v583_line_tip_w：
+//!   min(text_w + 14, max(rect_w − 4, 16))；任一输入非有限或结果非有限回落 16px
+//!   （旧式 NaN 经 min / max 透传非有限预算，+Inf 文本宽 / 矩形宽把无限浮层宽带进胶囊与居中落位）；
+//!   line_chart_impl 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v583_line_tip_w_bounds，不引入 egui 运行期依赖。
 //! v0.2.582：图表第八十六轮低风险打磨（复核 v0.2.581 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.581 未回退：v581_line2_tip_avail（约 L4057）、v581_vbar_anchor_x（约 L4069）仍在原位、行为不变；
 //! - 双折线悬停浮层第三行（较活跃均值）裁剪预算抽成纯函数 v582_line2_cmp_budget：
@@ -3566,8 +3573,8 @@ fn line_chart_impl(
             // v0.2.515：极窄图（rect 宽 24–40px）下浮层宽同样受 rect 约束，读数按可用宽省略，不越出卡片右缘。
             // v0.2.522：可用宽下限 24 → 16 —— entry 门槛 rect.width ≥ 24，旧下限在 rect 宽 24–27px 时
             // 仍把浮层撑到 24px（左缘 rect.min.x+2、右缘越出 card 2px）；下限 16 后 tw ≤ rect.width-4，左右各留 2px。
-            let tw_avail = (rect.width() - 4.0).max(16.0);
-            let tw = (pt::tw(p, &txt, &f) + 14.0).min(tw_avail);
+            // v0.2.583：读数浮层宽度走纯函数 v583_line_tip_w（常规有限输入逐位不变；非有限回落 16px）。
+            let tw = v583_line_tip_w(rect.width(), pt::tw(p, &txt, &f));
             // v0.2.537：极窄浮层（tw ≤ 20px 时读数预算 tw − 8 ≤ 12px）下 fit_text 保底「单字 + …」约 21px 仍会越出浮层右缘 →
             // 读数按实测宽复检，仍超预算则省略读数（浮层胶囊保留）；常规宽度（读数预算 ≥ 21px 且截断结果放得下）像素不变。
             let tip_budget = (tw - 8.0).max(8.0);
@@ -4100,6 +4107,18 @@ fn v582_line2_cmp_budget(right_x: f32, cx0: f32, text_w: f32) -> f32 {
     }
     let b = (right_x - 6.0 - cx0).max(8.0).min(text_w);
     if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.583：折线图悬停读数浮层宽度预算（纯逻辑，便于极窄图 / 退化输入回归）——
+/// min(text_w + 14, max(rect_w − 4, 16))；rect_w / text_w 任一非有限或结果非有限回落 16px
+/// （旧式 NaN 经 min / max 透传 / 吸入非有限预算，+Inf 文本宽 / 矩形宽把无限浮层宽带进胶囊与居中落位）；
+/// 常规有限输入与 line_chart_impl 旧内联 `(pt::tw(...) + 14.0).min((rect.width() - 4.0).max(16.0))` 逐位一致。
+fn v583_line_tip_w(rect_w: f32, text_w: f32) -> f32 {
+    if !rect_w.is_finite() || !text_w.is_finite() {
+        return 16.0;
+    }
+    let w = (text_w + 14.0).min((rect_w - 4.0).max(16.0));
+    if w.is_finite() { w } else { 16.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6084,5 +6103,50 @@ mod tests {
         assert_eq!(v582_line2_cmp_budget(-f32::MAX, 6.0, 200.0), 8.0);
         assert_eq!(v582_line2_cmp_budget(f32::MAX, -f32::MAX, 200.0), 200.0);
         assert_eq!(v582_line2_cmp_budget(f32::MAX, -f32::MAX, f32::MAX), f32::MAX);
+    }
+
+    #[test]
+    fn v583_line_tip_w_bounds() {
+        // v583_line_tip_w：常规有限 —— rect_w 260、text_w 30 → min(44, max(256, 16)) = 44 原样。
+        assert_eq!(v583_line_tip_w(260.0, 30.0), 44.0);
+        assert_eq!(v583_line_tip_w(260.0, 100.0), 114.0);
+        assert_eq!(v583_line_tip_w(300.0, 200.0), 214.0);
+        assert_eq!(v583_line_tip_w(400.0, 290.0), 304.0);
+        // 极窄图：rect_w 24、text_w 5 → 可用 max(20, 16) = 20，文本 19 → 19 原样。
+        assert_eq!(v583_line_tip_w(24.0, 5.0), 19.0);
+        // rect_w 20、text_w 5 → 可用 max(16, 16) = 16，文本 19 被夹到 16。
+        assert_eq!(v583_line_tip_w(20.0, 5.0), 16.0);
+        // rect_w 16、text_w 5 → 可用 max(12, 16) = 16，文本 19 被夹到 16。
+        assert_eq!(v583_line_tip_w(16.0, 5.0), 16.0);
+        // rect_w 10、text_w 2 → 可用 max(6, 16) = 16，文本 16 → 16 恰在下限。
+        assert_eq!(v583_line_tip_w(10.0, 2.0), 16.0);
+        // 极窄图下文本较宽：rect_w 24、text_w 30 → 可用 20，文本 44 被夹到 20（不越出 rect）。
+        assert_eq!(v583_line_tip_w(24.0, 30.0), 20.0);
+        // 零值：rect_w 0、text_w 0 → 可用 max(−4, 16) = 16，文本 14 → min(14, 16) = 14（按旧式 min 顺序原样保留）。
+        assert_eq!(v583_line_tip_w(0.0, 0.0), 14.0);
+        // 小数：rect_w 100.5、text_w 20.25 → 可用 96.5，文本 34.25 → 34.25 原样。
+        assert!((v583_line_tip_w(100.5, 20.25) - 34.25).abs() < 1e-6);
+        // rect_w 40.25、text_w 40.0 → 可用 36.25，文本 54 → 36.25 原样。
+        assert!((v583_line_tip_w(40.25, 40.0) - 36.25).abs() < 1e-6);
+        // 负坐标 / 负文本宽：rect_w −30、text_w 30 → 可用 max(−34, 16) = 16，min(44, 16) = 16；
+        // rect_w 200、text_w −20 → 文本 −6，可用 196 → min(−6, 196) = −6 原样保留。
+        assert_eq!(v583_line_tip_w(-30.0, 30.0), 16.0);
+        assert_eq!(v583_line_tip_w(200.0, -20.0), -6.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 16px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v583_line_tip_w(v, 30.0), 16.0);
+            assert_eq!(v583_line_tip_w(260.0, v), 16.0);
+            assert_eq!(v583_line_tip_w(v, v), 16.0);
+        }
+        // 极值有限：rect_w = f32::MAX、text_w 30 → 可用 MAX − 4 舍入回 MAX，min(44, MAX) = 44；
+        // rect_w = −f32::MAX、text_w 30 → 可用 max(−MAX, 16) = 16，min(44, 16) = 16；
+        // rect_w 100、text_w = f32::MAX → 文本 MAX + 14 舍入回 MAX，可用 96 → min(MAX, 96) = 96；
+        // rect_w = f32::MAX、text_w = f32::MAX → 文本 MAX、可用 MAX → min(MAX, MAX) = MAX；
+        // rect_w 200、text_w = −f32::MAX → 文本 −MAX + 14 舍入回 −MAX，可用 196 → min(−MAX, 196) = −MAX。
+        assert_eq!(v583_line_tip_w(f32::MAX, 30.0), 44.0);
+        assert_eq!(v583_line_tip_w(-f32::MAX, 30.0), 16.0);
+        assert_eq!(v583_line_tip_w(100.0, f32::MAX), 96.0);
+        assert_eq!(v583_line_tip_w(f32::MAX, f32::MAX), f32::MAX);
+        assert_eq!(v583_line_tip_w(200.0, -f32::MAX), -f32::MAX);
     }
 }

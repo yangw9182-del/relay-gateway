@@ -314,14 +314,20 @@ fn remove_files(list: &[&Entry]) -> (u64, u64) {
     (n, bytes)
 }
 
-/// 删除超过 TTL 的能力探测快照；`older_days = 0` 表示「按 TTL 判定」（12h）。
-pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
-    let now = now_secs();
-    let hours = if older_days > 0 {
+/// v0.2.583：把 purge_caps 的内联小时换算抽成纯函数并加极值守卫。
+/// `older_days > 0` 时按天×24 饱和换算，否则直接回退 TTL 小时；溢出饱和到 u64::MAX。
+fn v583_cutoff_hours(older_days: u64, ttl_hours: u64) -> u64 {
+    if older_days > 0 {
         older_days.saturating_mul(24)
     } else {
         ttl_hours
-    };
+    }
+}
+
+/// 删除超过 TTL 的能力探测快照；`older_days = 0` 表示「按 TTL 判定」（12h）。
+pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
+    let now = now_secs();
+    let hours = v583_cutoff_hours(older_days, ttl_hours);
     let before = now.saturating_sub(hours.saturating_mul(3600));
     let files: Vec<Entry> = list_files_where(caps_dir, is_caps_json_name)
         .into_iter()
@@ -662,5 +668,25 @@ mod tests {
         assert_eq!(strip_stamp_tail("x_2026121_0441_reg.json"), None);
         assert_eq!(strip_stamp_tail(""), None);
         assert_eq!(strip_stamp_tail("_"), None);
+    }
+
+    #[test]
+    fn v583_cutoff_hours_matches_inline_and_guards_edges() {
+        // 手算：older_days=1 → 24；older_days=7 → 168。
+        assert_eq!(v583_cutoff_hours(1, 12), 24);
+        assert_eq!(v583_cutoff_hours(7, 12), 168);
+        // older_days == 0 时原样使用 TTL 小时（含 0）。
+        assert_eq!(v583_cutoff_hours(0, 12), 12);
+        assert_eq!(v583_cutoff_hours(0, 0), 0);
+        assert_eq!(v583_cutoff_hours(0, u64::MAX), u64::MAX);
+        // 极值：超大天数饱和到 u64::MAX 而非溢出回绕。
+        assert_eq!(v583_cutoff_hours(u64::MAX, 12), u64::MAX);
+        assert_eq!(v583_cutoff_hours(u64::MAX / 24, 12), (u64::MAX / 24).saturating_mul(24));
+        assert_eq!(v583_cutoff_hours(u64::MAX / 24 + 1, 12), u64::MAX);
+        // 往返一致：older_days=2 → 48（即 48h = 2 天）。
+        assert_eq!(v583_cutoff_hours(2, 99), 48);
+        // json! 侧验证同函数结果可序列化为预期数值。
+        let v = json!({"hours": v583_cutoff_hours(3, 12)});
+        assert_eq!(v["hours"].as_u64(), Some(72));
     }
 }

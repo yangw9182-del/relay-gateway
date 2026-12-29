@@ -741,10 +741,22 @@ fn nearest_rank_pct(sorted: &[u64], p: f64) -> u64 {
         return sorted[sorted.len() - 1];
     }
     let n = sorted.len();
-    let idx = ((p / 100.0 * n as f64).ceil() as usize)
+    sorted[v583_nearest_rank_index(n, p)]
+}
+
+/// v0.2.583：把 nearest_rank_pct 的内联下标公式抽成纯函数并加边界守卫。
+/// 有限且 0 < p < 100 时与 `((p / 100.0 * n as f64).ceil() as usize).saturating_sub(1).min(n - 1)`
+/// 逐位一致；n == 0 / 非有限 / <=0 返回安全下标 0，>=100 返回末位 n - 1。
+fn v583_nearest_rank_index(n: usize, p: f64) -> usize {
+    if n == 0 || !p.is_finite() || p <= 0.0 {
+        return 0;
+    }
+    if p >= 100.0 {
+        return n - 1;
+    }
+    ((p / 100.0 * n as f64).ceil() as usize)
         .saturating_sub(1)
-        .min(n - 1);
-    sorted[idx]
+        .min(n - 1)
 }
 
 /// 把调用记录的毫秒时间戳格式化为本地 `YYYY-MM-DD HH:MM:SS`（CSV `time` 列用）。
@@ -2023,5 +2035,40 @@ mod tests {
         }
         assert_eq!(provider_of(Some("https://api.openai.com/v1"), "g1"), "api.openai.com");
         assert_eq!(provider_of(Some("https://www./v1"), "g_fallback"), "g_fallback");
+    }
+
+    #[test]
+    fn v583_nearest_rank_index_matches_inline_and_guards_edges() {
+        // 手算：n=10, p=50 → 50/100*10=5 → ceil=5 → -1=4。
+        assert_eq!(v583_nearest_rank_index(10, 50.0), 4);
+        // n=4, p=25 → 0.25*4=1 → ceil=1 → -1=0。
+        assert_eq!(v583_nearest_rank_index(4, 25.0), 0);
+        // n=7, p=95 → 0.95*7=6.65 → ceil=7 → -1=6。
+        assert_eq!(v583_nearest_rank_index(7, 95.0), 6);
+        // 极小正数：ceil(正值)=1 → 0。
+        assert_eq!(v583_nearest_rank_index(5, 0.1), 0);
+        // 边界守卫：非有限 / <=0 / n==0 回退到 0，>=100 回退到末位。
+        assert_eq!(v583_nearest_rank_index(5, f64::NAN), 0);
+        assert_eq!(v583_nearest_rank_index(5, f64::NEG_INFINITY), 0);
+        assert_eq!(v583_nearest_rank_index(5, 0.0), 0);
+        assert_eq!(v583_nearest_rank_index(5, -3.0), 0);
+        assert_eq!(v583_nearest_rank_index(5, 100.0), 4);
+        assert_eq!(v583_nearest_rank_index(5, f64::INFINITY), 4);
+        assert_eq!(v583_nearest_rank_index(0, 50.0), 0);
+        assert_eq!(v583_nearest_rank_index(1, 50.0), 0);
+        // 逐位对照原式：有限 (0,100) 区间内与旧公式一致。
+        for n in 1usize..=64 {
+            for step in 1..=999 {
+                let p = step as f64 / 10.0;
+                let expect = ((p / 100.0 * n as f64).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(n - 1);
+                assert_eq!(v583_nearest_rank_index(n, p), expect, "n={n} p={p}");
+            }
+        }
+        // 与 nearest_rank_pct 的端到端关系：常规数据取到的仍是同一元素。
+        let sorted = [10u64, 20, 30, 40, 50];
+        assert_eq!(nearest_rank_pct(&sorted, 50.0), sorted[v583_nearest_rank_index(5, 50.0)]);
+        assert_eq!(nearest_rank_pct(&sorted, 50.0), 30);
     }
 }

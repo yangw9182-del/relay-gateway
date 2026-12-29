@@ -50,6 +50,7 @@
 //! - v0.2.572：细节打磨（3 处，2026-12-28）—— ① 顶部搜索框输入区宽抽为纯函数 `v572_search_te_w`：常规沿用 `(快捷键胶囊左缘 − 6 − 输入区左缘).max(10)` 逐像素不变（快捷键胶囊左缘 309 / 输入区左缘 28 → 275）；胶囊左缘 / 输入区左缘非有限或差溢出 ±∞ 时归最小 10，不再把 NaN / −∞ 宽传入 `put` 文本框。② 插件市场卡片底部强调线宽抽为纯函数 `v572_card_gw`：常规沿用 `(卡片宽 − 24).max(0)` 逐像素不变（卡宽 320 → 296；调用处 `> 8` 门槛不变），非有限卡宽或差溢出 ±∞ 时归 0。③ 运维瓦片细进度条填充宽抽为纯函数 `v572_meter_fill_w`：常规沿用 `(轨宽 × 占比).max(4)` 逐像素不变（轨宽 200 / 占比 0.75 → 150；调用处 `> 0` 门槛由占比判定不变）；轨宽 < 4（占比 > 0）时夹到轨宽，不再以最小 4px 越出轨道右缘；轨宽 / 占比非有限、轨宽 ≤ 0 或占比 ≤ 0 时归 0。三函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 账号运维四格 KPI 占比闭包抽为纯函数 `v581_acct_pct`：常规（账号总数 > 0）沿用 `n × 100 / 总数` 逐位不变（4 / 10 → 40；1 / 3 → 33.333…）；总数 ≤ 0 时归 0（与旧版 `if all > 0 { … } else { 0.0 }` 一致），非有限结果归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 路由 SLA 瓦片 T2S 分位迷你条占比抽为纯函数 `v582_qcard_frac`：常规（分位值 > 0、qmax > 0、商有限）沿用 `(qv as f32 / qmax as f32).clamp(0.12, 1.0)` 逐位不变（5 / 10 → 0.5；10 / 10 → 1；1 / 100 → 0.12；12 / 100 → 0.12）；任一侧 ≤ 0 时归最小 0.12（不再 0 / 0 得 NaN 传入填充宽），商非有限归 0.12。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.583：细节打磨（1 处，2026-12-29）—— 服务健康与 SLA 瓦片进度条占比抽为纯函数 `v583_meter_frac`：常规有限输入沿用 `(pct / 100.0).clamp(0.0, 1.0)` 逐位不变（50 → 0.5；100 → 1；0 → 0；120 → 1；−10 → 0）；pct 非有限或夹取结果非有限时归 0（不再把 NaN 传入 v572_meter_fill_w）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4583,6 +4584,17 @@ fn v582_qcard_frac(qv: i64, qmax: i64) -> f32 {
     }
     let v = q.clamp(0.12, 1.0);
     if v.is_finite() { v } else { 0.12 }
+}
+
+/// v0.2.583：服务健康与 SLA 瓦片进度条占比（0..1）—— 常规有限输入沿用 `(pct / 100.0).clamp(0.0, 1.0)` 逐位不变
+/// （50 → 0.5；100 → 1；0 → 0；120 → 1；−10 → 0）；
+/// pct 非有限或夹取结果非有限时归 0（不再把 NaN 传入 v572_meter_fill_w）。
+fn v583_meter_frac(pct: f32) -> f32 {
+    if !pct.is_finite() {
+        return 0.0;
+    }
+    let v = (pct / 100.0).clamp(0.0, 1.0);
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -10676,7 +10688,8 @@ impl NativeApp {
                     // v0.2.506：深色主题轨道底与内凹顶线各提一档，6px 细条在暗底更容易看清分段。
                     mp.rect_filled(mr, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark_h { 0.15 } else { 0.075 }));
                     mp.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark_h { 0.30 } else { 0.08 })));
-                    let frac = (pct / 100.0).clamp(0.0, 1.0);
+                    // v0.2.583：进度条占比走纯函数 v583_meter_frac（常规有限输入逐位一致；非有限归 0）。
+                    let frac = v583_meter_frac(pct);
                     // v0.2.572：填充宽走纯函数 v572_meter_fill_w（常规宽度逐像素一致，非有限 / 非正归 0，极窄轨夹到轨宽）。
                     let ok_w = v572_meter_fill_w(mr.width(), frac);
                     if ok_w > 0.0 {
@@ -13187,5 +13200,37 @@ mod tests {
         let half = v582_qcard_frac(i64::MAX / 2, i64::MAX);
         assert_eq!(half, ((i64::MAX / 2) as f32 / i64::MAX as f32).clamp(0.12, 1.0));
         assert_eq!(half, 0.5);
+    }
+
+    #[test]
+    fn v583_meter_frac_branches() {
+        // 常规：50 → 0.5；25 → 0.25；75 → 0.75；100 → 1；0 → 0；120（超上限）→ 1；−10（负值）→ 0。
+        assert_eq!(v583_meter_frac(50.0), 0.5);
+        assert_eq!(v583_meter_frac(25.0), 0.25);
+        assert_eq!(v583_meter_frac(75.0), 0.75);
+        assert_eq!(v583_meter_frac(100.0), 1.0);
+        assert_eq!(v583_meter_frac(0.0), 0.0);
+        assert_eq!(v583_meter_frac(120.0), 1.0);
+        assert_eq!(v583_meter_frac(-10.0), 0.0);
+        // 与旧式逐位一致（有限输入）：`(pct / 100.0).clamp(0.0, 1.0)`。
+        for &pct in &[50.0_f32, 25.0, 99.5, 0.5, 33.3, 0.1, 100.0, 100.001, 120.0, -0.5, -10.0, 0.0] {
+            let old = (pct / 100.0).clamp(0.0, 1.0);
+            assert_eq!(v583_meter_frac(pct), old);
+        }
+        // 非有限 → 0（不再把 NaN 传入 v572_meter_fill_w）：NaN / +∞ / −∞。
+        assert_eq!(v583_meter_frac(f32::NAN), 0.0);
+        assert_eq!(v583_meter_frac(f32::INFINITY), 0.0);
+        assert_eq!(v583_meter_frac(f32::NEG_INFINITY), 0.0);
+        // 极值：f32::MAX / 100 仍有限 → 夹到 1；−f32::MAX → 夹到 0。
+        assert_eq!(v583_meter_frac(f32::MAX), 1.0);
+        assert_eq!(v583_meter_frac(-f32::MAX), 0.0);
+        // 极小正输入：MIN_POSITIVE / 100 为次正规有限正数，与旧式一致；最小次正规 / 100 下溢为 0。
+        let tiny = f32::MIN_POSITIVE;
+        assert_eq!(v583_meter_frac(tiny), (tiny / 100.0).clamp(0.0, 1.0));
+        assert!(v583_meter_frac(tiny) > 0.0);
+        assert_eq!(v583_meter_frac(f32::from_bits(1)), 0.0);
+        // −0.0 / 100 得 −0.0，clamp 后为 −0.0（按数值相等核对为 0.0）。
+        assert_eq!(v583_meter_frac(-0.0), 0.0);
+        assert_eq!(v583_meter_frac(-0.0), (-0.0_f32 / 100.0).clamp(0.0, 1.0));
     }
 }

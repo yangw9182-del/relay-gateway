@@ -529,6 +529,13 @@ pub fn unalias_tools_in_openai_json(val: &mut Value, rev: &ToolAliasReverse) {
     }
 }
 
+/// v0.2.583：把 trim_context_window 的内联字符数饱和求和抽成纯函数并加边界守卫。
+/// 与 `iter().fold(0usize, |acc, n| acc.saturating_add(n))` 逐位一致；空迭代器返回 0，
+/// 累加溢出时钳在 usize::MAX 不回绕。
+fn v583_sum_chars_saturating<I: IntoIterator<Item = usize>>(lens: I) -> usize {
+    lens.into_iter().fold(0usize, |acc, n| acc.saturating_add(n))
+}
+
 /// 当非 `-max` 上下文消息总字符数超过预算时，安全裁剪中间较旧对话轮次，保留系统提示与最近 6 条交互。
 pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
     if max_chars == 0 {
@@ -540,10 +547,7 @@ pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
     // v0.2.536：单次统计总长度，每移除一条就饱和减去它的长度（等价于原先每轮重算
     // `total_chars(&sys) + total_chars(&conv)`，但不再 O(n²) 重复序列化，也不会加法溢出）。
     let msg_chars = |m: &Value| -> usize { m.to_string().len() };
-    let mut total = msgs
-        .iter()
-        .map(msg_chars)
-        .fold(0usize, |acc, n| acc.saturating_add(n));
+    let mut total = v583_sum_chars_saturating(msgs.iter().map(msg_chars));
     if total <= max_chars || msgs.len() <= 8 {
         return 0;
     }
@@ -1326,5 +1330,55 @@ mod tests {
         // 常规无空白输入结果不变。
         assert_eq!(map_tool_name("ask_user_question").as_deref(), Some("ask_user"));
         assert_eq!(map_tool_name("acp_a_b").as_deref(), Some("tool_a_b"));
+    }
+
+    #[test]
+    fn v583_sum_chars_saturating_matches_inline_and_guards_edges() {
+        // 手算：空迭代器 → 0；[1,2,3,4] → 10。
+        assert_eq!(v583_sum_chars_saturating(Vec::<usize>::new()), 0);
+        assert_eq!(v583_sum_chars_saturating(vec![1usize, 2, 3, 4]), 10);
+        assert_eq!(v583_sum_chars_saturating([0usize; 8]), 0);
+        // 单元素恒等。
+        assert_eq!(v583_sum_chars_saturating(vec![42usize]), 42);
+        // 极值守卫：usize::MAX 累加后再加任何正数仍钳在 MAX（不回绕）。
+        assert_eq!(v583_sum_chars_saturating(vec![usize::MAX]), usize::MAX);
+        assert_eq!(v583_sum_chars_saturating(vec![usize::MAX, 1]), usize::MAX);
+        assert_eq!(v583_sum_chars_saturating(vec![usize::MAX, usize::MAX]), usize::MAX);
+        assert_eq!(v583_sum_chars_saturating(vec![usize::MAX - 1, 1]), usize::MAX);
+        assert_eq!(v583_sum_chars_saturating(vec![usize::MAX - 1, 2]), usize::MAX);
+        // 逐位对照原 fold 表达式。
+        for lens in [
+            vec![],
+            vec![0usize],
+            vec![7usize, 11, 13],
+            vec![usize::MAX / 2, usize::MAX / 2, 1],
+            vec![usize::MAX, 0],
+        ] {
+            let expect = lens
+                .iter()
+                .copied()
+                .fold(0usize, |acc, n| acc.saturating_add(n));
+            assert_eq!(v583_sum_chars_saturating(lens.iter().copied()), expect);
+        }
+        // 与 trim_context_window 的行为一致：小预算仍能裁剪旧消息。
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"},
+            {"role": "assistant", "content": "a4"}
+        ]});
+        assert_eq!(trim_context_window(&mut body, 1), 2);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 7);
+        // 预算 0 直接早退不裁剪。
+        let mut body0 = json!({"messages": [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"}
+        ]});
+        assert_eq!(trim_context_window(&mut body0, 0), 0);
     }
 }

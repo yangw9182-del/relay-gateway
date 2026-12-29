@@ -161,12 +161,13 @@ impl Caps {
             .values()
             .filter(|e| matches!(e.kind, CapsKind::Unknown))
             .count();
-        if (unk as f64) / (n as f64) > 0.5 {
+        if v583_unknown_ratio_exceeds_half(unk, n) {
             return false;
         }
         true
     }
-    /// v0.2.559：`gid` 先按原样精确查；查不到且首尾带空白时再按 trim 后的 key 查
+
+/// v0.2.559：`gid` 先按原样精确查；查不到且首尾带空白时再按 trim 后的 key 查
     /// 一次（`" a "` 视作 `"a"`）。
     /// 精确命中（常规输入无首尾空白）直接返回，行为逐字节不变；纯空白视作缺失。
     /// v0.2.567：trim 之后再剥一层前导 BOM 并重新 trim（`" \u{feff}a "` 也视作 `"a"`）。
@@ -200,6 +201,17 @@ impl Caps {
             .map(|e| e.kind.is_ok())
             .unwrap_or(false)
     }
+}
+
+/// v0.2.583：把 all_down 的内联 `(unk as f64) / (n as f64) > 0.5` 抽成纯函数并加退化守卫。
+/// n > 0 且 unk <= n 时与原式逐位一致；n == 0 安全返回 false（原式 0/0 得 NaN，比较亦为 false），
+/// unk > n 的异常输入按原式比值（>1 必 >0.5）返回 true。
+fn v583_unknown_ratio_exceeds_half(unk: usize, n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let ratio = (unk as f64) / (n as f64);
+    ratio.is_finite() && ratio > 0.5
 }
 
 struct Cached {
@@ -912,5 +924,33 @@ mod tests {
         }
         assert_eq!(c.kind(" \u{feff}zzz "), None);
         assert_eq!(c.latency(" \u{feff}zzz "), 0.0);
+    }
+
+    #[test]
+    fn v583_unknown_ratio_exceeds_half_matches_inline_and_guards_edges() {
+        // 手算：4/10=0.4 不超半；6/10=0.6 超半；5/10=0.5 严格大于才为真 → false。
+        assert!(!v583_unknown_ratio_exceeds_half(4, 10));
+        assert!(v583_unknown_ratio_exceeds_half(6, 10));
+        assert!(!v583_unknown_ratio_exceeds_half(5, 10));
+        assert!(v583_unknown_ratio_exceeds_half(1, 1));
+        assert!(!v583_unknown_ratio_exceeds_half(0, 5));
+        // 退化输入：n == 0 安全返回 false（不产生 0/0 NaN 恐慌）。
+        assert!(!v583_unknown_ratio_exceeds_half(0, 0));
+        assert!(!v583_unknown_ratio_exceeds_half(3, 0));
+        // 异常 unk > n：比值 >1 仍判超半（与原式一致）。
+        assert!(v583_unknown_ratio_exceeds_half(11, 10));
+        // 极值：极大 usize 转 f64 仍有限，比值关系保持。
+        assert!(v583_unknown_ratio_exceeds_half(usize::MAX / 2 + 1, usize::MAX));
+        assert!(!v583_unknown_ratio_exceeds_half(usize::MAX / 2 - 1, usize::MAX));
+        // 逐位对照原式（常规 n>0 输入）。
+        for n in 1usize..=40 {
+            for u in 0..=n {
+                let expect = (u as f64) / (n as f64) > 0.5;
+                assert_eq!(v583_unknown_ratio_exceeds_half(u, n), expect, "u={u} n={n}");
+            }
+        }
+        // 与 all_down 的既有语义一致：<5 组或存在 ok 组一律 false。
+        let c = Caps::default();
+        assert!(!c.all_down());
     }
 }

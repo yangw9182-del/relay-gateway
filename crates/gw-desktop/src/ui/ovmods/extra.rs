@@ -44,6 +44,7 @@
 //! - v0.2.572：细节打磨（2 处，2026-12-28）—— ① 明细视图行内迷你占比条填充宽抽为纯函数 `v572_detail_bar_fill_w`：常规沿用 `(条宽 × 占比).max(2)` 逐像素不变（条宽 60 / 占比 0.5 → 30；调用处 `frac > 0` 与 `fr.width() > 7` 门槛不变）；条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0；极窄条（条宽 < 2 且占比 > 0）夹到条宽，不再以最小 2px 越出条右缘；② 折线视图顶部玻璃图例条底部强调渐隐线宽抽为纯函数 `v572_line_gw`：常规沿用 `(图例条宽 × 0.42).max(16)` 逐像素不变（条宽 300 → 126；调用处 `lr.width() > 36` 门槛不变），图例条宽非有限时归最小 16，不再把 NaN 宽传入渐变矩形。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 最近调用（calls）右侧迷你滚动条拇指占比抽为纯函数 `v581_calls_thumb_frac`：常规（可视行 > 0、总行 > 0）沿用 `(vis_rows / rows.len()).clamp(0.12, 1.0)` 逐位不变（3 / 10 → 0.3；1 / 100 → 0.12；10 / 10 → 1）；任一行数为 0 或商非有限时归最小 0.12（不再 0 / 0 得 NaN 传入 `v560_thumb_h` 的拇指高）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 免费额度（freeQuota）明细每模型「占总额活号」百分比抽为纯函数 `v582_fq_alive_pct`：常规（总额 > 0 且两侧有限）沿用 `alive.max(0.0) / total_alive * 100.0` 逐位不变（alive 3 / 总额 12 → 25；alive 0 → 0；负 alive 托到 0；超总额不夹上限，如 15 / 10 → 150）；总额 ≤ 0 或任一输入非有限 / 商积溢出 ±∞ 时归 0（不再 0 / 0 得 NaN 传入「活号 · N%」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.583：细节打磨（1 处，2026-12-29）—— 成本估算（cost）副标题「均次花费」抽为纯函数 `v583_cost_avg_cny`：常规（requests > 0 且两侧有限）沿用 `cost_cny / requests.max(1.0)` 逐位不变（10 / 4 → 2.5；10 / 0.4 → 10 / 1 = 10；负成本保持旧式符号）；成本 / 请求数非有限、请求数 ≤ 0 或商非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1869,7 +1870,8 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let sub = if !ledger_loaded {
         "正在读取用量账本…".to_string()
     } else if requests > 0.0 {
-        format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 均 ¥{:.3}/次 · 汇率 {rate:.2}", fmt_int(requests as i64), cost_cny / requests.max(1.0))
+        // v0.2.583：均次花费走纯函数 v583_cost_avg_cny（常规 requests > 0 且两侧有限逐位一致；非有限 / 请求数 ≤ 0 / 商非有限归 0）。
+        format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 均 ¥{:.3}/次 · 汇率 {rate:.2}", fmt_int(requests as i64), v583_cost_avg_cny(cost_cny, requests))
     } else {
         format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 汇率 {rate:.2}", fmt_int(requests as i64))
     };
@@ -2439,6 +2441,17 @@ fn v582_fq_alive_pct(alive: f64, total_alive: f64) -> f64 {
         return 0.0;
     }
     let v = q * 100.0;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.583：成本估算副标题「均次花费」（元 / 次）—— 常规（请求数 > 0 且两侧有限）沿用 `cost_cny / requests.max(1.0)` 逐位不变
+/// （10 / 4 → 2.5；10 / 0.4 → 10 / 1 = 10；负成本保持旧式符号如 −10 / 4 → −2.5）；
+/// 成本或请求数非有限、请求数 ≤ 0（旧式负请求数会落入 `requests.max(1.0)` 仍有意义但调用处只在 requests > 0 才展示，统一归 0）或商非有限时归 0。
+fn v583_cost_avg_cny(cost_cny: f64, requests: f64) -> f64 {
+    if !cost_cny.is_finite() || !requests.is_finite() || requests <= 0.0 {
+        return 0.0;
+    }
+    let v = cost_cny / requests.max(1.0);
     if v.is_finite() { v } else { 0.0 }
 }
 
@@ -3413,5 +3426,49 @@ mod tests {
         // 极小 alive 1e-320 / 总额 1 → 1e-318 → 0（有限，不 panic、不产生 NaN）。
         let tiny = v582_fq_alive_pct(1.0e-320, 1.0);
         assert!(tiny.is_finite() && tiny >= 0.0);
+    }
+
+    #[test]
+    fn v583_cost_avg_cny_branches() {
+        // 常规：10 / 4 → 2.5；10 / 1 → 10；10 / 0.4 → 分母托到 1 → 10；10 / 2.5 → 4；0 / 5 → 0。
+        assert_eq!(v583_cost_avg_cny(10.0, 4.0), 2.5);
+        assert_eq!(v583_cost_avg_cny(10.0, 1.0), 10.0);
+        assert_eq!(v583_cost_avg_cny(10.0, 0.4), 10.0);
+        assert_eq!(v583_cost_avg_cny(10.0, 2.5), 4.0);
+        assert_eq!(v583_cost_avg_cny(0.0, 5.0), 0.0);
+        // 负成本保持旧式符号：−10 / 4 → −2.5；−10 / 0.5 → −10（分母托到 1）。
+        assert_eq!(v583_cost_avg_cny(-10.0, 4.0), -2.5);
+        assert_eq!(v583_cost_avg_cny(-10.0, 0.5), -10.0);
+        // 与旧式逐位一致（requests > 0、两侧有限）：`cost_cny / requests.max(1.0)`。
+        for &(c, r) in &[(10.0_f64, 4.0_f64), (1.0, 3.0), (7.0, 9.0), (0.0, 5.0), (-2.0, 8.0), (2.5, 10.0), (12.345, 0.25), (1.0, 1.0)] {
+            let old = c / r.max(1.0);
+            assert_eq!(v583_cost_avg_cny(c, r), old);
+        }
+        // 1 / 3 → 0.333333…：与旧式逐位一致（分母 3.max(1.0) = 3）。
+        assert_eq!(v583_cost_avg_cny(1.0, 3.0), 1.0_f64 / 3.0);
+        // 请求数 ≤ 0 → 0（旧式负请求数会被托到 1 得假读数，调用处只在 requests > 0 展示）：0 / 0、5 / 0、5 / −10。
+        assert_eq!(v583_cost_avg_cny(0.0, 0.0), 0.0);
+        assert_eq!(v583_cost_avg_cny(5.0, 0.0), 0.0);
+        assert_eq!(v583_cost_avg_cny(5.0, -10.0), 0.0);
+        // 任一输入非有限 → 0。
+        assert_eq!(v583_cost_avg_cny(f64::NAN, 4.0), 0.0);
+        assert_eq!(v583_cost_avg_cny(10.0, f64::NAN), 0.0);
+        assert_eq!(v583_cost_avg_cny(f64::INFINITY, 4.0), 0.0);
+        assert_eq!(v583_cost_avg_cny(f64::NEG_INFINITY, 4.0), 0.0);
+        assert_eq!(v583_cost_avg_cny(10.0, f64::INFINITY), 0.0);
+        assert_eq!(v583_cost_avg_cny(10.0, f64::NEG_INFINITY), 0.0);
+        // 极值：f64::MAX / 1 → MAX 原样保留；f64::MAX / 0.5 → 分母托到 1 → MAX；极小数 0.5 / 4 → 0.125；MAX / MAX → 1。
+        assert_eq!(v583_cost_avg_cny(f64::MAX, 1.0), f64::MAX);
+        assert_eq!(v583_cost_avg_cny(f64::MAX, 0.5), f64::MAX);
+        assert_eq!(v583_cost_avg_cny(f64::MAX, f64::MAX), 1.0);
+        assert_eq!(v583_cost_avg_cny(0.5, 4.0), 0.125);
+        // 极小请求数 1e-308（> 0）→ 分母托到 1；极大成本 / 极小请求数不溢出（分母托 1）。
+        assert_eq!(v583_cost_avg_cny(1.0, 1.0e-308), 1.0);
+        // 极小正成本 1e-320 / 4 → 有限非负值（不 panic、不产生 NaN）。
+        let sub = v583_cost_avg_cny(1.0e-320, 4.0);
+        assert!(sub.is_finite() && sub >= 0.0 && sub <= 1.0e-320);
+        // 极小负成本 −1e-320 / 4 → 有限负值（不产生 NaN）。
+        let tiny = v583_cost_avg_cny(-1.0e-320, 4.0);
+        assert!(tiny.is_finite() && tiny <= 0.0);
     }
 }
