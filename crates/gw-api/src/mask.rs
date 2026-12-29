@@ -6,6 +6,8 @@
 //! 2. **HMAC-SHA256 跨重启稳定盐值**：同一密文跨多轮/跨进程映射始终一致，保护前缀 Prompt Cache；
 //! 3. **签名与协议元数据严格豁免**：跳过 `signature`、`thinking`、`redacted_thinking`、`cache_control`、`encrypted_content` 等字段，
 //!    防止 Anthropic / Gemini 思考签名检验失败导致 400 降权。
+//!
+//! v0.2.587：`shape_secret` 的占位字符映射抽成纯函数 `v587_shape_char`，常规输入逐字节不变。
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -163,6 +165,20 @@ fn key_head(raw: &str) -> &str {
     ""
 }
 
+/// v0.2.587：同态替换时单个字母/数字占位字符的映射（纯函数）。
+///
+/// 小写归 `a..z`、大写归 `A..Z`、其余（ASCII 数字）归 `0..9`，按字节 `b` 取模；
+/// 与原 `shape_secret` 内联写法逐字符一致。
+fn v587_shape_char(ch: char, b: u8) -> char {
+    if ch.is_ascii_lowercase() {
+        (b'a' + (b % 26)) as char
+    } else if ch.is_ascii_uppercase() {
+        (b'A' + (b % 26)) as char
+    } else {
+        (b'0' + (b % 10)) as char
+    }
+}
+
 fn shape_secret(salt: &[u8; 32], raw: &str) -> Option<String> {
     let head = key_head(raw);
     let tail = &raw[head.len()..];
@@ -191,14 +207,7 @@ fn shape_secret(salt: &[u8; 32], raw: &str) -> Option<String> {
         }
         let b = stream[pos];
         pos += 1;
-        let rep = if ch.is_ascii_lowercase() {
-            (b'a' + (b % 26)) as char
-        } else if ch.is_ascii_uppercase() {
-            (b'A' + (b % 26)) as char
-        } else {
-            (b'0' + (b % 10)) as char
-        };
-        out.push(rep);
+        out.push(v587_shape_char(ch, b));
     }
     if out == raw {
         return None;
@@ -589,5 +598,21 @@ mod tests {
         assert!(!is_example_email(""));
         assert!(!is_example_email("   "));
         assert!(!is_example_email(" alice@corp.io "));
+    }
+
+    // v0.2.587：`v587_shape_char` 字符映射与旧内联式逐字符一致（ASCII 下/大写/数字按字节取模）。
+    #[test]
+    fn v587_shape_char_matches_inline_modulo_mapping() {
+        assert_eq!(v587_shape_char('a', 0), 'a');
+        assert_eq!(v587_shape_char('a', 25), 'z');
+        assert_eq!(v587_shape_char('a', 26), 'a');
+        assert_eq!(v587_shape_char('a', 255), 'v'); // 255 % 26 = 21 → 'v'
+        assert_eq!(v587_shape_char('z', 200), 's'); // 200 % 26 = 18 → 's'
+        assert_eq!(v587_shape_char('A', 10), 'K');
+        assert_eq!(v587_shape_char('Z', 255), 'V'); // 255 % 26 = 21 → 'V'
+        assert_eq!(v587_shape_char('0', 0), '0');
+        assert_eq!(v587_shape_char('0', 9), '9');
+        assert_eq!(v587_shape_char('5', 12), '2'); // 12 % 10 = 2 → '2'
+        assert_eq!(v587_shape_char('9', 255), '5'); // 255 % 10 = 5 → '5'
     }
 }

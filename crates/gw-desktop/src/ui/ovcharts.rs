@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.587：图表第九十一轮低风险打磨（复核 v0.2.586 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.586 未回退：v586_vbar_tip_h（约 L4176）仍在原位、行为不变；
+//! - 条形图（hbar）末端光点圆心横坐标抽成纯函数 v587_hbar_dot_x：
+//!   max(fr_max_x − dot_r, fr_min_x + dot_r)；任一输入非有限或 dot_r < 0 回落 fr_min_x + dot_r（非有限则 0）；
+//!   fr_max_x − dot_r 溢出或结果非有限同样回落左界（旧式 NaN 经 max 规则透传 NaN 圆心进三层信标）；
+//!   hbar 末端光点改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v587_hbar_dot_x_bounds，不引入 egui 运行期依赖。
 //! v0.2.586：图表第九十轮低风险打磨（复核 v0.2.585 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.585 未回退：v585_line_tip_budget（约 L4156）仍在原位、行为不变；
 //! - 柱状图（vbar）悬停读数浮层高度抽成纯函数 v586_vbar_tip_h：
@@ -1670,7 +1677,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             let dot_r = hbar_dot_r(bar_h, w);
             // v0.2.529：峰值行端帽高光外环半径 1.04×dot_r 比端帽底圆 1.24×dot_r 小，原本埋在内圈看不见；
             // 外环改画在端帽底圆（1.24×）之外 1.34×，峰值条末端多一圈克制的受光描环（非峰值行不变）。
-            let dot_x = (fr.max.x - dot_r).max(fr.min.x + dot_r);
+            // v0.2.587：光点圆心横坐标走纯函数 v587_hbar_dot_x（常规有限输入逐位不变；非有限回落 fr.min.x + dot_r）。
+            let dot_x = v587_hbar_dot_x(fr.max.x, fr.min.x, dot_r);
             let dp = Pos2::new(dot_x, cy);
             let da = if dimmed { 0.35 } else { 1.0 };
             if is_max && bar_h >= 5.0 {
@@ -4181,6 +4189,20 @@ fn v586_vbar_tip_h(rect_h: f32, full_h: f32) -> f32 {
     if h.is_finite() { h } else { 10.0 }
 }
 
+/// v0.2.587：条形图（hbar）条体末端光点圆心横坐标（纯逻辑，便于极短条 / 退化输入回归）——
+/// max(fr_max_x − dot_r, fr_min_x + dot_r)（光点不越出条体左右端帽）；
+/// 任一输入非有限或 dot_r < 0 时回落 lo = fr_min_x + dot_r（lo 非有限则 0；旧式 NaN 经 max 规则透传 NaN 圆心进
+/// 三层信标，+Inf 圆心把光点甩出条体）；max_x − dot_r 溢出或结果非有限同样回落 lo；
+/// 常规有限输入（dot_r ≥ 0、fr_max_x ≥ fr_min_x）与 hbar 旧内联 `(fr.max.x - dot_r).max(fr.min.x + dot_r)` 逐位一致。
+fn v587_hbar_dot_x(fr_max_x: f32, fr_min_x: f32, dot_r: f32) -> f32 {
+    let lo = fr_min_x + dot_r;
+    if !fr_max_x.is_finite() || !fr_min_x.is_finite() || !dot_r.is_finite() || dot_r < 0.0 {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    let x = (fr_max_x - dot_r).max(lo);
+    if x.is_finite() { x } else if lo.is_finite() { lo } else { 0.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6319,5 +6341,43 @@ mod tests {
         assert_eq!(v586_vbar_tip_h(-f32::MAX, 38.0), 10.0);
         assert_eq!(v586_vbar_tip_h(f32::MAX, -f32::MAX), -f32::MAX);
         assert_eq!(v586_vbar_tip_h(f32::MAX, f32::MAX), f32::MAX);
+    }
+
+    #[test]
+    fn v587_hbar_dot_x_bounds() {
+        // v587_hbar_dot_x：常规有限 —— max_x 180、min_x 20、dot_r 4.5 → max(175.5, 24.5) = 175.5 原样；
+        // max_x 123.25、min_x 12.5、dot_r 3.5 → max(119.75, 16.0) = 119.75 原样；dot_r 0 → max(100, 10) = 100。
+        assert_eq!(v587_hbar_dot_x(180.0, 20.0, 4.5), 175.5);
+        assert_eq!(v587_hbar_dot_x(123.25, 12.5, 3.5), 119.75);
+        assert_eq!(v587_hbar_dot_x(100.0, 10.0, 0.0), 100.0);
+        // 极短条：max_x 24、min_x 20、dot_r 5 → max(19, 25) = 25（左界占优）；
+        // 临界：max_x 30、min_x 20、dot_r 5 → max(25, 25) = 25；max_x 10、min_x 10、dot_r 0 → 10。
+        assert_eq!(v587_hbar_dot_x(24.0, 20.0, 5.0), 25.0);
+        assert_eq!(v587_hbar_dot_x(30.0, 20.0, 5.0), 25.0);
+        assert_eq!(v587_hbar_dot_x(10.0, 10.0, 0.0), 10.0);
+        // 负坐标：max_x −50、min_x −60、dot_r 4 → max(−54, −56) = −54 原样（有限透传）。
+        assert_eq!(v587_hbar_dot_x(-50.0, -60.0, 4.0), -54.0);
+        // 负半径（旧式不夹负，新函数走回落左界 lo）：max_x 100、min_x 20、dot_r −1 → lo = 19 原样；
+        // dot_r −0.5 → lo = 19.5 原样（旧式为 101 / 100.5，新函数与旧式有意不同，见文档）。
+        assert_eq!(v587_hbar_dot_x(100.0, 20.0, -1.0), 19.0);
+        assert_eq!(v587_hbar_dot_x(100.0, 20.0, -0.5), 19.5);
+        // 非有限：任一输入 NaN 或 ±Inf 一律回落 lo = min_x + dot_r（非有限则 0）；
+        // max_x 非有限（min_x 20、dot_r 4.5）→ 24.5；min_x 或 dot_r 非有限 → lo 非有限 → 0；全非有限 → 0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v587_hbar_dot_x(v, 20.0, 4.5), 24.5);
+            assert_eq!(v587_hbar_dot_x(180.0, v, 4.5), 0.0);
+            assert_eq!(v587_hbar_dot_x(180.0, 20.0, v), 0.0);
+            assert_eq!(v587_hbar_dot_x(v, v, v), 0.0);
+        }
+        // 极值有限：max_x = f32::MAX、min_x 20、dot_r 4.5 → MAX − 4.5 舍入回 MAX，max(MAX, 24.5) = MAX；
+        // max_x 20、min_x 20、dot_r = f32::MAX → max(−MAX, MAX) = MAX；
+        // 三输入均为 f32::MAX → lo = MAX + MAX = +Inf，MAX − MAX = 0，结果非有限回落 lo 非有限 → 0；
+        // max_x 20、min_x = f32::MAX、dot_r = f32::MAX → lo = +Inf，max(−MAX, +Inf) = +Inf 非有限回落 0；
+        // max_x = f32::MAX、min_x 20、dot_r = −f32::MAX → dot_r < 0 回落 lo = 20 + (−MAX) = −MAX。
+        assert_eq!(v587_hbar_dot_x(f32::MAX, 20.0, 4.5), f32::MAX);
+        assert_eq!(v587_hbar_dot_x(20.0, 20.0, f32::MAX), f32::MAX);
+        assert_eq!(v587_hbar_dot_x(f32::MAX, f32::MAX, f32::MAX), 0.0);
+        assert_eq!(v587_hbar_dot_x(20.0, f32::MAX, f32::MAX), 0.0);
+        assert_eq!(v587_hbar_dot_x(f32::MAX, 20.0, -f32::MAX), -f32::MAX);
     }
 }

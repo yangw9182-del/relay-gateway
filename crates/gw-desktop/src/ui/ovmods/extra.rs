@@ -45,6 +45,7 @@
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 最近调用（calls）右侧迷你滚动条拇指占比抽为纯函数 `v581_calls_thumb_frac`：常规（可视行 > 0、总行 > 0）沿用 `(vis_rows / rows.len()).clamp(0.12, 1.0)` 逐位不变（3 / 10 → 0.3；1 / 100 → 0.12；10 / 10 → 1）；任一行数为 0 或商非有限时归最小 0.12（不再 0 / 0 得 NaN 传入 `v560_thumb_h` 的拇指高）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 免费额度（freeQuota）明细每模型「占总额活号」百分比抽为纯函数 `v582_fq_alive_pct`：常规（总额 > 0 且两侧有限）沿用 `alive.max(0.0) / total_alive * 100.0` 逐位不变（alive 3 / 总额 12 → 25；alive 0 → 0；负 alive 托到 0；超总额不夹上限，如 15 / 10 → 150）；总额 ≤ 0 或任一输入非有限 / 商积溢出 ±∞ 时归 0（不再 0 / 0 得 NaN 传入「活号 · N%」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.583：细节打磨（1 处，2026-12-29）—— 成本估算（cost）副标题「均次花费」抽为纯函数 `v583_cost_avg_cny`：常规（requests > 0 且两侧有限）沿用 `cost_cny / requests.max(1.0)` 逐位不变（10 / 4 → 2.5；10 / 0.4 → 10 / 1 = 10；负成本保持旧式符号）；成本 / 请求数非有限、请求数 ≤ 0 或商非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.587：细节打磨（1 处，2026-12-29）—— 模型热度明细行「请求占比」百分比抽为纯函数 `v587_detail_share_pct`：常规（基数 > 0 且两侧有限）沿用 `req.max(0.0) / pct_base * 100.0` 逐位不变（25 / 100 → 25；1 / 3 → 1 / 3 × 100；−5 / 100 → 0；150 / 100 → 150 不夹上限）；任一输入非有限、基数 ≤ 0 或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 热门调度明细（hot）「成功耗时 P50」秒读数抽为纯函数 `v586_p50_sec`：常规（p50_ms > 0 且有限）沿用 `p50_ms / 1000.0` 逐位不变（1500 → 1.5；250 → 0.25；1000 → 1.0；1 → 0.001；333 → 0.333；调用处 `ok > 0 && p50 > 0` 门槛不变）；p50_ms 非有限（NaN / ±∞）、≤ 0 或商非有限时归 0（不再把 NaN / +∞ 秒数传入「P50 {:.2}s」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
@@ -1647,7 +1648,8 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             let ms_txt = if ms > 0.0 { format!("{ms:.0}ms") } else { "— ms".to_string() };
             // v0.2.501：明细模式追加「请求占比」，与 mode_chart 右上角百分比口径一致。
             let txt = if mode == "detail" && pct_base > 0.0 {
-                format!("{} 次 · {} · {:.0}%", fmt_compact(req), ms_txt, req.max(0.0) / pct_base * 100.0)
+                // v0.2.587：明细行请求占比改走纯函数 v587_detail_share_pct（常规逐位一致，基数 ≤ 0 / 非有限归 0）。
+                format!("{} 次 · {} · {:.0}%", fmt_compact(req), ms_txt, v587_detail_share_pct(req, pct_base))
             } else {
                 format!("{} 次 · {}", fmt_compact(req), ms_txt)
             };
@@ -2497,6 +2499,21 @@ fn v586_p50_sec(p50_ms: f64) -> f64 {
         return 0.0;
     }
     let v = p50_ms / 1000.0;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.587：模型热度明细行「请求占比」百分比（req.max(0) / 基数 × 100，f64）—— 常规（基数 > 0 且两侧有限）沿用
+/// `req.max(0.0) / pct_base * 100.0` 逐位不变（25 / 100 → 25；1 / 3 → 1 / 3 × 100；−5 / 100 → 0；0 / 5 → 0）；
+/// 任一输入非有限、基数 ≤ 0 或商 / 积非有限（极小基数叠乘溢出 ±∞）时归 0（不再把 NaN 百分比传入明细文案）。
+fn v587_detail_share_pct(req: f64, base: f64) -> f64 {
+    if !req.is_finite() || !base.is_finite() || base <= 0.0 {
+        return 0.0;
+    }
+    let q = req.max(0.0) / base;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q * 100.0;
     if v.is_finite() { v } else { 0.0 }
 }
 
@@ -3622,5 +3639,45 @@ mod tests {
         // 极小正 1e-320 / 1000 → 约 1e-323，有限正。
         let tiny = v586_p50_sec(1.0e-320);
         assert!(tiny.is_finite() && tiny > 0.0 && tiny <= 1.0e-322);
+    }
+
+    #[test]
+    fn v587_detail_share_pct_branches() {
+        // 常规：25 / 100 → 25；1 / 3 → 1 / 3 × 100；−5 / 100 → 0；0 / 5 → 0；3 / 8 → 37.5；7 / 16 → 43.75。
+        assert_eq!(v587_detail_share_pct(25.0, 100.0), 25.0);
+        assert_eq!(v587_detail_share_pct(1.0, 3.0), 1.0_f64 / 3.0 * 100.0);
+        assert_eq!(v587_detail_share_pct(-5.0, 100.0), 0.0);
+        assert_eq!(v587_detail_share_pct(0.0, 5.0), 0.0);
+        assert_eq!(v587_detail_share_pct(3.0, 8.0), 37.5);
+        assert_eq!(v587_detail_share_pct(7.0, 16.0), 43.75);
+        // 与旧式逐位一致（基数 > 0 且两侧有限）：`req.max(0.0) / pct_base * 100.0`。
+        for &(r, b) in &[(7.0_f64, 9.0_f64), (999.0, 1000.0), (12345.0, 54321.0), (1.0, f64::MAX), (0.5, 2.0)] {
+            let old = r.max(0.0) / b * 100.0;
+            assert_eq!(v587_detail_share_pct(r, b), old);
+        }
+        // 超过基数不夹上限（150 / 100 → 150），总额口径由调用处保证。
+        assert_eq!(v587_detail_share_pct(150.0, 100.0), 150.0);
+        // 基数 ≤ 0 防御性归 0（不除零）。
+        assert_eq!(v587_detail_share_pct(5.0, 0.0), 0.0);
+        assert_eq!(v587_detail_share_pct(5.0, -10.0), 0.0);
+        assert_eq!(v587_detail_share_pct(0.0, 0.0), 0.0);
+        // 非有限输入 → 0。
+        assert_eq!(v587_detail_share_pct(f64::NAN, 100.0), 0.0);
+        assert_eq!(v587_detail_share_pct(5.0, f64::NAN), 0.0);
+        assert_eq!(v587_detail_share_pct(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(v587_detail_share_pct(f64::NEG_INFINITY, 100.0), 0.0);
+        assert_eq!(v587_detail_share_pct(5.0, f64::INFINITY), 0.0);
+        assert_eq!(v587_detail_share_pct(5.0, f64::NEG_INFINITY), 0.0);
+        // 商溢出：f64::MAX / 1e-300 → +∞ → 0。
+        assert_eq!(v587_detail_share_pct(f64::MAX, 1.0e-300), 0.0);
+        // 积溢出：f64::MAX / 1 × 100 → +∞ → 0。
+        assert_eq!(v587_detail_share_pct(f64::MAX, 1.0), 0.0);
+        // 极小正商：50 / f64::MAX × 100 → 约 2.78e-307，有限正且与旧式逐位一致。
+        let tiny = v587_detail_share_pct(50.0, f64::MAX);
+        assert_eq!(tiny, 50.0 / f64::MAX * 100.0);
+        assert!(tiny.is_finite() && tiny > 0.0);
+        // 极小正输入 1e-320 / 1 → 1e-320 × 100 仍有限正。
+        let tiny2 = v587_detail_share_pct(1.0e-320, 1.0);
+        assert!(tiny2.is_finite() && tiny2 > 0.0 && tiny2 <= 1.0e-318);
     }
 }

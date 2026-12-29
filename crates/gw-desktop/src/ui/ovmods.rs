@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.587：图表第九十一轮低风险打磨（复核 v0.2.586 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.586 未回退：v586_tip_ok_bar_w（约 L2152）仍在原位、行为不变；
+//! - traffic 柱状视图「占比 %」列占比值抽成纯函数 v587_sum_share_pct：
+//!   clamp(part / total × 100, 0, 100)；part / total 任一非有限、total ≤ 0、比值或乘积 / 结果非有限回落 0.0
+//!   （旧式商溢出 +Inf 经 clamp 透传 +Inf 占比进 with_share）；
+//!   traffic 柱状视图占比改走该函数（原闭包 sum_share_pct 移除），常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v587_sum_share_pct_bounds，不引入 egui 运行期依赖。
 //! v0.2.586：图表第九十轮低风险打磨（复核 v0.2.585 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.585 未回退：v585_ring_area_h（约 L2133）仍在原位、行为不变；
 //! - traffic 明细悬停浮层占用条内宽（w − 16）抽成纯函数 v586_tip_ok_bar_w：
@@ -2161,6 +2168,25 @@ fn v586_tip_ok_bar_w(bw: f32, ok_p: f32) -> f32 {
     if w.is_finite() { w } else { 0.0 }
 }
 
+/// v0.2.587：traffic 柱状视图「占比 %」列占比值（纯逻辑，便于零总量 / 退化输入回归）——
+/// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
+/// 比值或乘积 / 结果非有限回落 0.0（旧式 part = f64::MAX、total = 1e-300 时商溢出 +Inf 经 clamp 透传 +Inf 占比；
+/// 常规有限输入（含 total = f64::MAX）与 traffic 柱状视图旧闭包 sum_share_pct 逐位一致）。
+fn v587_sum_share_pct(part: f64, total: f64) -> f64 {
+    if !part.is_finite() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let q = part / total;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let p = q * 100.0;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    p.clamp(0.0, 100.0)
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2531,16 +2557,14 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         "bar" => {
             // v0.2.505：宽布局（≥300px）右侧展开「占比 %」列（成功 / 失败占窗口总请求）；窄卡片自动隐藏该列。
             // v0.2.550：total / part 非有限时回落 0.0（旧式 Inf / Inf 会得到 NaN 并写入 share / hint 复核前的中间值）。
-            let sum_share_pct = |part: f64| -> f64 {
-                if total.is_finite() && total > 0.0 && part.is_finite() { (part / total * 100.0).clamp(0.0, 100.0) } else { 0.0 }
-            };
+            // v0.2.587：占比值改走纯函数 v587_sum_share_pct（常规有限输入逐位不变；商溢出 +Inf 回落 0.0）。
             let rows = vec![
                 ch::Row::new("成功", sum_ok, fmt_int(sum_ok as i64), Tone::Green.c500())
                     .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(rate)))
-                    .with_share(sum_share_pct(sum_ok)),
+                    .with_share(v587_sum_share_pct(sum_ok, total)),
                 ch::Row::new("失败", sum_fail, fmt_int(sum_fail as i64), Tone::Rose.c500())
                     .with_hint(format!("占窗口总请求 {}", ch::fmt_pct_auto(fail_pct)))
-                    .with_share(sum_share_pct(sum_fail)),
+                    .with_share(v587_sum_share_pct(sum_fail, total)),
             ];
             // 顶部读数条：成功率 · 失败率 · 峰值桶 · P95 桶 · 活跃均值 · 最大失败（后两项为 v0.2.504 新增 summary 字段）
             let mut strip_items: Vec<(String, String, Color32)> = vec![
@@ -5900,5 +5924,46 @@ mod tests {
         assert_eq!(v586_tip_ok_bar_w(f32::MAX, -100.0), 0.0);
         assert_eq!(v586_tip_ok_bar_w(200.0, f32::MAX), 0.0);
         assert_eq!(v586_tip_ok_bar_w(f32::MAX, 0.0), 0.0);
+    }
+
+    #[test]
+    fn v587_sum_share_pct_bounds() {
+        // v587_sum_share_pct：常规有限 —— part 25、total 100 → 25.0 原样；part 0 → 0.0；part 100 → 100.0；
+        // part 7、total 16 → 7 / 16 = 0.4375，× 100 = 43.75 原样（f64 精确）；part 0.5、total 2 → 25.0。
+        assert_eq!(v587_sum_share_pct(25.0, 100.0), 25.0);
+        assert_eq!(v587_sum_share_pct(0.0, 100.0), 0.0);
+        assert_eq!(v587_sum_share_pct(100.0, 100.0), 100.0);
+        assert_eq!(v587_sum_share_pct(7.0, 16.0), 43.75);
+        assert_eq!(v587_sum_share_pct(0.5, 2.0), 25.0);
+        // 分桶：part 1、total 8 → 12.5 原样；part 3、total 8 → 37.5 原样；part 1、total 4 → 25.0；
+        // part 1、total 3 → 1 / 3 × 100 = 33.33333333333333 原样（与旧内联先除后乘逐位一致，非 100 / 3 的 33.333333333333336）。
+        assert_eq!(v587_sum_share_pct(1.0, 8.0), 12.5);
+        assert_eq!(v587_sum_share_pct(3.0, 8.0), 37.5);
+        assert_eq!(v587_sum_share_pct(1.0, 4.0), 25.0);
+        assert_eq!(v587_sum_share_pct(1.0, 3.0).to_bits(), 0x4040_aaaa_aaaa_aaaa);
+        assert_eq!(v587_sum_share_pct(2.0, 3.0).to_bits(), 0x4050_aaaa_aaaa_aaaa);
+        // 越界夹紧：part 200、total 100 → 200 夹到 100.0；part −5、total 100 → −5 夹到 0.0。
+        assert_eq!(v587_sum_share_pct(200.0, 100.0), 100.0);
+        assert_eq!(v587_sum_share_pct(-5.0, 100.0), 0.0);
+        // 零总量 / 负总量：total 0 → 0.0；total −10 → 0.0；part 0、total 0 → 0.0。
+        assert_eq!(v587_sum_share_pct(0.0, 0.0), 0.0);
+        assert_eq!(v587_sum_share_pct(50.0, -10.0), 0.0);
+        assert_eq!(v587_sum_share_pct(50.0, 0.0), 0.0);
+        // 非有限：part / total 任一 NaN 或 ±Inf 一律回落 0.0。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v587_sum_share_pct(v, 100.0), 0.0);
+            assert_eq!(v587_sum_share_pct(50.0, v), 0.0);
+            assert_eq!(v587_sum_share_pct(v, v), 0.0);
+        }
+        // 极值有限：part = f64::MAX、total = f64::MAX → 商 1，× 100 = 100.0 原样；
+        // part = 1e300、total = 1.0 → 商 1e300，× 100 = 1e302 有限，夹到 100.0；
+        // part = 50、total = f64::MAX → 商 50 / MAX，× 100 = 2.781342323134002e-305（f64 位型 0x00b3_8800_0000_0001）原样；
+        // part = 1e308、total = 1e-300 → 商溢出 +Inf，回落 0.0（旧式 +Inf 经 clamp 透传 +Inf 占比）；
+        // part = 1e300、total = 1e-8 → 商 1e308 有限，× 100 溢出 +Inf，回落 0.0。
+        assert_eq!(v587_sum_share_pct(f64::MAX, f64::MAX), 100.0);
+        assert_eq!(v587_sum_share_pct(1e300, 1.0), 100.0);
+        assert_eq!(v587_sum_share_pct(50.0, f64::MAX).to_bits(), 0x00b3_8800_0000_0001);
+        assert_eq!(v587_sum_share_pct(1e308, 1e-300), 0.0);
+        assert_eq!(v587_sum_share_pct(1e300, 1e-8), 0.0);
     }
 }

@@ -15,6 +15,9 @@
 //!
 //! v0.2.540：`find` 快路径改用 `hay.get(i..)?` 显式处理 `i == hay.len()`（needle 末尾重复
 //! 稀有字节时的空尾切片边界），并补充大字节值/空尾/重叠 needle 的对照测试。
+//!
+//! v0.2.587：回退普通搜索的判据抽成 `v587_should_fallback_search`（`misses * 64` 改饱和乘），
+//! 常规输入与原内联条件逐位一致。
 
 /// JSON、英文与代码里最常见的字节，最靠前的最常见；不在这张表里的字节比
 /// 它们全都稀有。
@@ -65,6 +68,14 @@ fn plain(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// v0.2.587：快路径累计 miss 过多时是否退回普通搜索。
+///
+/// 原内联条件 `misses > 64 && misses * 64 > i`；`misses * 64` 改为 `saturating_mul`，
+/// 在 `misses > usize::MAX / 64` 的极端输入上不再溢出；所有常规输入结果与原式一致。
+fn v587_should_fallback_search(misses: usize, i: usize) -> bool {
+    misses > 64 && misses.saturating_mul(64) > i
+}
+
 /// 第一次出现的位置，语义与 `bytes.Index` / `windows().position()` 相同。
 ///
 /// needle 短于 2 字节、或 hay 短于 1024 字节时直接走普通搜索：构造稀有字节
@@ -99,7 +110,7 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
         misses += 1;
         // needle 全是常见字节时候选点太密：剩下的交给普通搜索，
         // 它不会比改动之前更慢。
-        if misses > 64 && misses * 64 > i {
+        if v587_should_fallback_search(misses, i) {
             return plain(&hay[at + 1..], needle).map(|n| at + 1 + n);
         }
     }
@@ -495,5 +506,25 @@ mod tests {
                 assert_eq!(has(&hay, n), naive(&hay, n).is_some());
             }
         }
+    }
+
+    // v0.2.587：回退判据 `misses > 64 && misses * 64 > i` 与原式一致，极端值饱和不溢出。
+    #[test]
+    fn v587_should_fallback_search_matches_inline_and_saturates() {
+        assert!(!v587_should_fallback_search(0, 0));
+        assert!(!v587_should_fallback_search(64, 0));
+        assert!(!v587_should_fallback_search(65, 4160)); // 65*64=4160，不严格大于 i
+        assert!(v587_should_fallback_search(65, 4159)); // 4160 > 4159
+        assert!(v587_should_fallback_search(65, 0));
+        assert!(!v587_should_fallback_search(66, 4224)); // 66*64=4224，不严格大于 i
+        assert!(v587_should_fallback_search(66, 4223)); // 4224 > 4223
+        // 极端值：usize::MAX 饱和乘不再溢出，等于 i 时不严格大于。
+        assert!(!v587_should_fallback_search(usize::MAX, usize::MAX));
+        assert!(v587_should_fallback_search(usize::MAX, usize::MAX - 1));
+        assert!(v587_should_fallback_search(usize::MAX, 0));
+        // 常规 hay 上 find 结果不受影响：密集候选仍与朴素搜索一致。
+        let dense = vec![b' '; 5000];
+        assert_eq!(find(&dense, b"eta "), naive(&dense, b"eta "));
+        assert_eq!(find(&dense, b"  "), Some(0));
     }
 }

@@ -16,6 +16,9 @@
 //! v0.2.536：`resolve_dep_candidates` 拒绝空 / `.` / 绝对路径 / 带 scheme 的 dep（避免把目录本身
 //! 当模块候选）；`mime_for` 仅在最后一段文件名确实含 `.` 时取后缀（无扩展名的 `json` 文件
 //! 不再被误判成 `application/json`）。
+//!
+//! v0.2.587：tree 计划字节累加抽成 `v587_plan_add_bytes`（`u64` 先夹取到 `usize` 再饱和加），
+//! 常规输入与旧内联 `saturating_add(*size as usize)` 逐位一致。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -917,6 +920,15 @@ async fn fetch_repo_tree(client: &reqwest::Client) -> Result<RepoTree, String> {
     parse_repo_tree(&text)
 }
 
+/// v0.2.587：tree 计划字节累加（纯函数）。
+///
+/// 先把 `u64` 文件大小夹取到 `usize` 上限（32 位平台不截断回绕），再与已计划字节饱和相加；
+/// 在 64 位平台（`usize::MAX == u64::MAX`）且不溢出的常规输入下与旧内联
+/// `planned_bytes.saturating_add(*size as usize)` 逐位一致。
+fn v587_plan_add_bytes(planned: usize, size: u64) -> usize {
+    planned.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+}
+
 /// 按包目录规划 tree 整包下载清单：去掉已抓取的 `package.json`，去重并做数量/字节上限检查。
 fn plan_tree_files(
     entries: &[(String, u64)],
@@ -941,7 +953,7 @@ fn plan_tree_files(
             continue;
         }
         wanted.push(norm);
-        planned_bytes = planned_bytes.saturating_add(*size as usize);
+        planned_bytes = v587_plan_add_bytes(planned_bytes, *size);
     }
     if wanted.is_empty() {
         return Err("tree 中该包没有可下载文件".to_string());
@@ -2749,5 +2761,25 @@ export function onResponse(body, ctx) {
         assert_eq!(normalize_rel("a/b.js").as_deref(), Some("a/b.js"));
         assert!(normalize_rel("\u{feff}../x.js").is_none());
         assert!(normalize_rel("\u{feff}").is_none());
+    }
+
+    // v0.2.587：tree 字节累加夹取 u64→usize 后饱和，常规值与旧内联写法逐位一致。
+    #[test]
+    fn v587_plan_add_bytes_clamps_and_saturates() {
+        assert_eq!(v587_plan_add_bytes(0, 0), 0);
+        assert_eq!(v587_plan_add_bytes(0, 1), 1);
+        assert_eq!(v587_plan_add_bytes(100, 10), 110);
+        assert_eq!(v587_plan_add_bytes(MAX_TREE_BYTES, 0), MAX_TREE_BYTES);
+        // 恰好到达 usize::MAX 不饱和截短。
+        assert_eq!(
+            v587_plan_add_bytes(usize::MAX - 5, 5),
+            usize::MAX
+        );
+        // 超出 usize::MAX：饱和到上限，回绕不会发生。
+        assert_eq!(v587_plan_add_bytes(usize::MAX, 1), usize::MAX);
+        assert_eq!(v587_plan_add_bytes(usize::MAX - 1, 2), usize::MAX);
+        // u64 超过 usize 可表示范围（64 位平台 usize::MAX == u64::MAX，此处仅取 u64::MAX）。
+        assert_eq!(v587_plan_add_bytes(0, u64::MAX), usize::MAX);
+        assert_eq!(v587_plan_add_bytes(1, u64::MAX), usize::MAX);
     }
 }

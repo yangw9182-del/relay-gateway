@@ -51,6 +51,7 @@
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 账号运维四格 KPI 占比闭包抽为纯函数 `v581_acct_pct`：常规（账号总数 > 0）沿用 `n × 100 / 总数` 逐位不变（4 / 10 → 40；1 / 3 → 33.333…）；总数 ≤ 0 时归 0（与旧版 `if all > 0 { … } else { 0.0 }` 一致），非有限结果归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 路由 SLA 瓦片 T2S 分位迷你条占比抽为纯函数 `v582_qcard_frac`：常规（分位值 > 0、qmax > 0、商有限）沿用 `(qv as f32 / qmax as f32).clamp(0.12, 1.0)` 逐位不变（5 / 10 → 0.5；10 / 10 → 1；1 / 100 → 0.12；12 / 100 → 0.12）；任一侧 ≤ 0 时归最小 0.12（不再 0 / 0 得 NaN 传入填充宽），商非有限归 0.12。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.583：细节打磨（1 处，2026-12-29）—— 服务健康与 SLA 瓦片进度条占比抽为纯函数 `v583_meter_frac`：常规有限输入沿用 `(pct / 100.0).clamp(0.0, 1.0)` 逐位不变（50 → 0.5；100 → 1；0 → 0；120 → 1；−10 → 0）；pct 非有限或夹取结果非有限时归 0（不再把 NaN 传入 v572_meter_fill_w）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.587：细节打磨（1 处，2026-12-29）—— 监控与流水「近期调用」KPI 副标题失败率回退百分比抽为纯函数 `v587_fail_rate_pct`：常规（总数 > 0）沿用 `part as f64 / total as f64 * 100.0` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；2 / 2 → 100.0）；总数 ≤ 0（防御性归 0，不除零）或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 生态页「账本请求」KPI 副标题成功率百分比抽为纯函数 `v586_ok_rate_pct`：常规有限输入沿用 `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；ok_rate 非有限（NaN / ±∞）或乘积溢出 ±∞（极大比例如 f64::MAX）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
@@ -4631,6 +4632,17 @@ fn v586_ok_rate_pct(ok_rate: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.587：监控流水失败率回退百分比（失败数 / 总数 × 100，f64）—— 常规（总数 > 0）沿用
+/// `part as f64 / total as f64 * 100.0` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；2 / 2 → 100.0）；
+/// 总数 ≤ 0（旧调用处仅在总数 > 0 时走回退分支，防御性归 0，不除零）或商 / 积非有限时归 0。
+fn v587_fail_rate_pct(part: i64, total: i64) -> f64 {
+    if total <= 0 {
+        return 0.0;
+    }
+    let v = part as f64 / total as f64 * 100.0;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -7791,7 +7803,8 @@ impl NativeApp {
             let lg_fpct = if summary.get("fail_pct").is_some() {
                 jf(summary, "fail_pct")
             } else if lg_tot > 0 {
-                lg_fail_n as f64 / lg_tot as f64 * 100.0
+                // v0.2.587：失败率回退百分比改走纯函数 v587_fail_rate_pct（常规逐位一致，总数 ≤ 0 或非有限归 0）。
+                v587_fail_rate_pct(lg_fail_n, lg_tot)
             } else {
                 0.0
             };
@@ -13351,5 +13364,29 @@ mod tests {
         assert!(tiny.is_finite() && tiny > 0.0 && tiny <= 1.0e-318);
         // −0.0 × 100 得 −0.0（按数值相等核对为 0.0）。
         assert_eq!(v586_ok_rate_pct(-0.0), 0.0);
+    }
+
+    #[test]
+    fn v587_fail_rate_pct_branches() {
+        // 常规：1 / 4 → 25；1 / 3 → 1 / 3 × 100；0 / 5 → 0；2 / 2 → 100；3 / 8 → 37.5；7 / 16 → 43.75。
+        assert_eq!(v587_fail_rate_pct(1, 4), 25.0);
+        assert_eq!(v587_fail_rate_pct(1, 3), 1.0_f64 / 3.0 * 100.0);
+        assert_eq!(v587_fail_rate_pct(0, 5), 0.0);
+        assert_eq!(v587_fail_rate_pct(2, 2), 100.0);
+        assert_eq!(v587_fail_rate_pct(3, 8), 37.5);
+        assert_eq!(v587_fail_rate_pct(7, 16), 43.75);
+        // 与旧式逐位一致（total > 0）：`part as f64 / total as f64 * 100.0`。
+        for &(p, t) in &[(1_i64, 3_i64), (7, 9), (999, 1000), (12345, 54321), (i64::MAX, i64::MAX)] {
+            let old = p as f64 / t as f64 * 100.0;
+            assert_eq!(v587_fail_rate_pct(p, t), old);
+        }
+        // 总数 ≤ 0 防御性归 0（不除零）。
+        assert_eq!(v587_fail_rate_pct(5, 0), 0.0);
+        assert_eq!(v587_fail_rate_pct(5, -4), 0.0);
+        assert_eq!(v587_fail_rate_pct(0, 0), 0.0);
+        assert_eq!(v587_fail_rate_pct(-3, 4), -75.0);
+        // 极大输入：i64::MAX / 1 × 100 仍有限正（约 9.22e20，不触发溢出守卫）；i64::MIN / i64::MAX → 约 −100。
+        assert_eq!(v587_fail_rate_pct(i64::MAX, 1), i64::MAX as f64 * 100.0);
+        assert_eq!(v587_fail_rate_pct(i64::MIN, i64::MAX), i64::MIN as f64 / i64::MAX as f64 * 100.0);
     }
 }
