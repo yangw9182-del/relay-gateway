@@ -17,6 +17,9 @@
 //!
 //! 本地是纯 Rust，不依赖 Go 运行时；所有函数都是纯逻辑或显式传入闭包，便于
 //! `cargo test` 直接做 Golden 对拍。
+//!
+//! v0.2.594：粘滞表条数上限判定（`trim_sticks` 的 `sticks.len() > STICKS_KEPT`）抽成纯函数
+//! `v594_sticks_over_cap`（常规长度逐值一致，`usize` 极值无溢出）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -315,10 +318,18 @@ impl StickyTable {
     }
 }
 
+/// v0.2.594：粘滞表是否超出条数硬上限（旧内联 `sticks.len() > STICKS_KEPT`）。
+/// 常规长度逐值一致：`len <= 4096` → false，`len > 4096` → true；纯比较无算术，`usize::MAX` 亦不溢出。
+fn v594_sticks_over_cap(len: usize) -> bool {
+    len > STICKS_KEPT
+}
+
 fn trim_sticks(sticks: &mut HashMap<String, Stick>, now: u64) {
-    if sticks.len() > STICKS_KEPT {
+    // v0.2.594：超限判定改走纯函数 v594_sticks_over_cap（常规长度逐值一致）。
+    if v594_sticks_over_cap(sticks.len()) {
         sticks.retain(|_, s| s.alive(now));
-        if sticks.len() > STICKS_KEPT {
+        // v0.2.594：retain 后再次判超限同样走 v594_sticks_over_cap。
+        if v594_sticks_over_cap(sticks.len()) {
             let mut keep: Vec<(u64, String)> =
                 sticks.iter().map(|(k, s)| (s.at, k.clone())).collect();
             // v0.2.543：at 降序、同 at 按 key 升序，避免依赖 HashMap 迭代顺序导致淘汰集合不确定。
@@ -1520,5 +1531,26 @@ mod tests {
         assert!(forks.contains_key("f04095"));
         assert!(!forks.contains_key("f04096"));
         assert!(!forks.contains_key("f04195"));
+    }
+
+    // ---------- v0.2.594：粘滞表条数上限判定抽成纯函数 v594_sticks_over_cap ----------
+
+    #[test]
+    fn v594_sticks_over_cap_branches() {
+        // 算式：len > STICKS_KEPT；手算 STICKS_KEPT = 4096。
+        // len = 0 / 1 / 4095 / 4096 → false；4097 / 4146 → true。
+        assert_eq!(STICKS_KEPT, 4096);
+        assert!(!v594_sticks_over_cap(0));
+        assert!(!v594_sticks_over_cap(1));
+        assert!(!v594_sticks_over_cap(STICKS_KEPT - 1));
+        assert!(!v594_sticks_over_cap(STICKS_KEPT));
+        assert!(v594_sticks_over_cap(STICKS_KEPT + 1));
+        assert!(v594_sticks_over_cap(STICKS_KEPT + 50));
+        // 与旧内联式 `len > STICKS_KEPT` 常规样本逐值一致。
+        for len in [0usize, 1, 100, 4095, 4096, 4097, 8192] {
+            assert_eq!(v594_sticks_over_cap(len), len > STICKS_KEPT);
+        }
+        // 退化边界：极大长度 usize::MAX 仍判超限，纯比较不溢出。
+        assert!(v594_sticks_over_cap(usize::MAX));
     }
 }

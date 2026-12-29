@@ -60,6 +60,7 @@
 //! - v0.2.591：低风险纯重构（1 处，2026-12-30）—— 账号运维「冷却中」KPI 副标题占比文案抽为纯函数 `v591_acct_share_txt`：常规（百分比有限）沿用 `format!("占比 {:.1}%", p)` 逐字不变（0.0 → 「占比 0.0%」；12.34 → 「占比 12.3%」；99.95 → 「占比 100.0%」；100.0 → 「占比 100.0%」；负有限值保持旧式符号如 −5.0 → 「占比 -5.0%」）；百分比非有限（NaN / ±∞，旧版 +∞ 会拼出「占比 inf%」）时归「占比 —」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 国家 / 地区分布行占比读数文案抽为纯函数 `v592_geo_share_pct_txt`：常规（百分比有限）沿用 `format!("{:.1}%", pct)` 逐字不变（0.0 → 「0.0%」；25.0 → 「25.0%」；37.5 → 「37.5%」；100.0 → 「100.0%」；负有限值保持旧式符号如 −5.0 → 「-5.0%」）；百分比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 模型概览「拼写别名」KPI 副标题文案抽为纯函数 `v593_avg_spell_txt`：常规（平均值有限）沿用 `format!("平均 {:.1} 个 / 模型", avg)` 逐字不变（3.5 → 「平均 3.5 个 / 模型」；1.25 → 「平均 1.2 个 / 模型」；0.25 → 「平均 0.2 个 / 模型」；负有限值保持旧式符号如 −2.25 → 「平均 -2.2 个 / 模型」）；平均值非有限（NaN / ±∞，旧版会拼出「平均 NaN / inf 个 / 模型」）时归「平均 — 个 / 模型」；调用处 `models_loaded` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 监控流水 / 调用历史行「生成速率」文本抽为纯函数 `v594_tps_txt`：常规（速率有限且 > 0）沿用 `format!("{:.1} t/s", tps)` 逐字不变（12.34 → 「12.3 t/s」；1.25 → 「1.2 t/s」；0.25 → 「0.2 t/s」；100.0 → 「100.0 t/s」；0.04 → 「0.0 t/s」；负有限值保持旧式符号如 −5.0 → 「-5.0 t/s」不夹取）；退化守卫：tps ≤ 0（缺失 / 零 / 负，调用处 `> 0.0` 门槛不变）或非有限（NaN / ±∞，旧版 +∞ 会拼出「inf t/s」）时归「-」（与旧内联 `else` 分支逐字一致，不再拼出「NaN t/s / inf t/s」）；监控流水与调用历史两处生成速率列共用。附 `#[test]`；沿用既有 Id / tooltip 文案（生成速率悬停提示保持原 `{:.1} tok/s` 口径不变），不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4718,6 +4719,16 @@ fn v593_avg_spell_txt(avg: f64) -> String {
     format!("平均 {avg:.1} 个 / 模型")
 }
 
+/// v0.2.594：监控流水 / 调用历史行「生成速率」文本 —— 常规（tps 有限且 > 0）沿用 `format!("{:.1} t/s", tps)` 逐字不变
+/// （12.34 → 「12.3 t/s」；1.25 → 「1.2 t/s」；0.25 → 「0.2 t/s」；100.0 → 「100.0 t/s」；0.04 → 「0.0 t/s」；负有限值保持旧式符号如 −5.0 → 「-5.0 t/s」）；
+/// 退化守卫：tps ≤ 0（缺失 / 零 / 负，调用处 `> 0.0` 门槛不变）或非有限（NaN / ±∞，旧版 +∞ 会拼出「inf t/s」）时归「-」（与旧内联 else 分支逐字一致）。
+fn v594_tps_txt(tps: f64) -> String {
+    if !tps.is_finite() || tps <= 0.0 {
+        return "-".to_string();
+    }
+    format!("{tps:.1} t/s")
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -8119,7 +8130,8 @@ impl NativeApp {
                         let c_gtps = jf(c, "gen_tps");
                         ttft_lbl.on_hover_text(if ttft > 0 { format!("首字延迟（TTFT）：{} ms（仅流式成功请求从发出到首个 token 的时间）", group_num(ttft)) } else { "无首字样本（非流式请求或调用失败不计入首字）".to_string() });
                         // v0.2.487：单请求生成速率 = completion_tokens / (总耗时 − 首字)。
-                        let gtps_txt = if c_gtps > 0.0 { format!("{:.1} t/s", c_gtps) } else { "-".to_string() };
+                        // v0.2.594：生成速率文本改走纯函数 v594_tps_txt（常规逐字一致，≤ 0 / 非有限归「-」）。
+                        let gtps_txt = v594_tps_txt(c_gtps);
                         let gtps_col = if c_gtps > 0.0 { pt::a(col.info(), 0.95) } else { col.muted };
                         let gtps_lbl = ui.label(RichText::new(gtps_txt).size(11.2).color(gtps_col).monospace());
                         if c_gtps > 0.0 {
@@ -8591,7 +8603,8 @@ impl NativeApp {
                         chip_lit(ui.painter(), hms_chip.response.rect, 6, col.dark);
                         // v0.2.487：生成速率列（completion_tokens / 生成阶段 ms）。
                         let r_gtps = jf(r, "gen_tps");
-                        let r_gtps_txt = if r_gtps > 0.0 { format!("{:.1} t/s", r_gtps) } else { "-".to_string() };
+                        // v0.2.594：生成速率文本改走纯函数 v594_tps_txt（常规逐字一致，≤ 0 / 非有限归「-」）。
+                        let r_gtps_txt = v594_tps_txt(r_gtps);
                         ui.label(RichText::new(r_gtps_txt).size(11.2).color(if r_gtps > 0.0 { pt::a(col.info(), 0.95) } else { col.muted }).monospace())
                             .on_hover_text(if r_gtps > 0.0 {
                                 format!("生成速率：{:.1} tok/s（输出 {} tokens / 生成阶段 {} ms）", r_gtps, group_num(jint(r, "completion_tokens")), group_num(jint(r, "gen_ms")))
@@ -13621,5 +13634,33 @@ mod tests {
         assert_eq!(v593_avg_spell_txt(f64::NAN), "平均 — 个 / 模型");
         assert_eq!(v593_avg_spell_txt(f64::INFINITY), "平均 — 个 / 模型");
         assert_eq!(v593_avg_spell_txt(f64::NEG_INFINITY), "平均 — 个 / 模型");
+    }
+
+    #[test]
+    fn v594_tps_txt_branches() {
+        // 常规：有限且 > 0 沿用 `format!("{:.1} t/s", tps)`。
+        assert_eq!(v594_tps_txt(12.34), "12.3 t/s");
+        assert_eq!(v594_tps_txt(1.25), "1.2 t/s");
+        assert_eq!(v594_tps_txt(0.25), "0.2 t/s");
+        assert_eq!(v594_tps_txt(100.0), "100.0 t/s");
+        assert_eq!(v594_tps_txt(0.04), "0.0 t/s");
+        assert_eq!(v594_tps_txt(33.35), "33.4 t/s");
+        assert_eq!(v594_tps_txt(99.95), "100.0 t/s");
+        assert_eq!(v594_tps_txt(1e9), "1000000000.0 t/s");
+        // 与旧内联式逐字一致（有限且 > 0）：`format!("{:.1} t/s", tps)`。
+        for &t in &[0.01_f64, 0.05, 0.5, 1.0, 2.25, 12.34, 88.88, 100.0, 125.0, 0.04, 7.75] {
+            let old = format!("{t:.1} t/s");
+            assert_eq!(v594_tps_txt(t), old);
+        }
+        // 零 / 负：旧内联 else 分支归「-」；有限负值若强行格式化会得「-5.0 t/s」，这里按 ≤ 0 守卫归「-」。
+        assert_eq!(v594_tps_txt(0.0), "-");
+        assert_eq!(v594_tps_txt(-0.0), "-");
+        assert_eq!(v594_tps_txt(-0.04), "-");
+        assert_eq!(v594_tps_txt(-5.0), "-");
+        assert_eq!(v594_tps_txt(-1e9), "-");
+        // 非有限守卫：NaN / ±∞ 归「-」（旧版直接格式化会拼出「NaN t/s / inf t/s」）。
+        assert_eq!(v594_tps_txt(f64::NAN), "-");
+        assert_eq!(v594_tps_txt(f64::INFINITY), "-");
+        assert_eq!(v594_tps_txt(f64::NEG_INFINITY), "-");
     }
 }

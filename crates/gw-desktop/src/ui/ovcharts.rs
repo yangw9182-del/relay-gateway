@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.594：图表第九十八轮低风险打磨（复核 v0.2.593 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.593 未回退：v593_hbar_pct_frac（约 L4345）仍在原位、行为不变；
+//! - 条形图（hbar）条体圆角半径抽成纯函数 v594_hbar_cr（约 L4362）：(bar_h × 0.5).round() 饱和转 u8（先乘后舍入）；
+//!   bar_h 非有限、负值、中间量 / 舍入结果非有限回落 0（旧式 NaN as u8 得 0、+Inf as u8 饱和 255、负值饱和 0）；
+//!   常规有限输入（含 bar_h 5–9 调用区间 → 3–5）与 hbar 轨道圆角旧内联 `(bar_h * 0.5).round() as u8` 逐位一致；
+//! - 新增纯逻辑单测 1 项 v594_hbar_cr_branches，不引入 egui 运行期依赖。
 //! v0.2.593：图表第九十七轮低风险打磨（复核 v0.2.592 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.592 未回退：v592_empty_tile_cr 仍在原位、行为不变；
 //! - 条形图（hbar）百分比行填充比例抽成纯函数 v593_hbar_pct_frac：clamp(v ÷ 100, 0, 1) 转 f32（先除后夹，与旧内联次序一致）；
@@ -1661,7 +1667,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let is_max = max_idx == Some(i);
         let is_min = min_idx == Some(i);
         // 轨道：圆角胶囊 + 内阴影上沿；极值行（峰值 / 低谷）轨道与外沿带语义混色，悬停时另加柔光底。
-        let track_cr = CornerRadius::same((bar_h * 0.5).round() as u8);
+        // v0.2.594：轨道圆角半径走纯函数 v594_hbar_cr（常规有限输入逐位不变；非有限回落 0）。
+        let track_cr = CornerRadius::same(v594_hbar_cr(bar_h));
         let tr_c = if is_max && !dimmed {
             pt::mix(track_c(col), r.color, if dark { 0.22 } else { 0.14 })
         } else if is_min && !dimmed {
@@ -4347,6 +4354,32 @@ fn v593_hbar_pct_frac(v: f64) -> f32 {
     if c.is_finite() { c as f32 } else { 0.0 }
 }
 
+/// v0.2.594：条形图（hbar）条体圆角半径（纯逻辑，便于极窄条体 / 退化输入回归）——
+/// (bar_h × 0.5).round() 饱和转 u8（先乘后舍入）；bar_h 非有限、负值、中间量 / 舍入结果非有限回落 0，
+/// 有限正值结果夹在 [0, 255]（旧式 NaN as u8 得 0、+Inf as u8 饱和 255、负值饱和 0）；
+/// 常规有限输入（含 bar_h 5–9 调用区间 → 3–5）与 hbar 轨道圆角旧内联 `(bar_h * 0.5).round() as u8` 逐位一致。
+// v0.2.594：hbar 条体圆角半径走纯函数 v594_hbar_cr（常规有限输入逐位不变；非有限回落 0）。
+fn v594_hbar_cr(bar_h: f32) -> u8 {
+    if !bar_h.is_finite() || bar_h < 0.0 {
+        return 0;
+    }
+    let p = bar_h * 0.5;
+    if !p.is_finite() {
+        return 0;
+    }
+    let r = p.round();
+    if !r.is_finite() {
+        return 0;
+    }
+    if r <= 0.0 {
+        0
+    } else if r >= 255.0 {
+        255
+    } else {
+        r as u8
+    }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6703,5 +6736,42 @@ mod tests {
         assert_eq!(v593_hbar_pct_frac(f64::MAX), 1.0);
         assert_eq!(v593_hbar_pct_frac(f64::MIN_POSITIVE), 0.0);
         assert_eq!(v593_hbar_pct_frac(-f64::MAX), 0.0);
+    }
+
+    #[test]
+    fn v594_hbar_cr_branches() {
+        // v594_hbar_cr：常规有限（hbar 调用区间 bar_h 5–9）—— 5 → 2.5 舍入 3；6 → 3；7 → 3.5 舍入 4；
+        // 8 → 4；9 → 4.5 舍入 5（f32 round 半数远离零）。
+        assert_eq!(v594_hbar_cr(5.0), 3);
+        assert_eq!(v594_hbar_cr(6.0), 3);
+        assert_eq!(v594_hbar_cr(7.0), 4);
+        assert_eq!(v594_hbar_cr(8.0), 4);
+        assert_eq!(v594_hbar_cr(9.0), 5);
+        // 小数：1.0 → 0.5 舍入 1；0.9 → 0.45 舍入 0；6.25 → 3.125 舍入 3；6.5 → 3.25 舍入 3。
+        assert_eq!(v594_hbar_cr(1.0), 1);
+        assert_eq!(v594_hbar_cr(0.9), 0);
+        assert_eq!(v594_hbar_cr(6.25), 3);
+        assert_eq!(v594_hbar_cr(6.5), 3);
+        // 零 / 负零：0.0 与 −0.0 均得 0。
+        assert_eq!(v594_hbar_cr(0.0), 0);
+        assert_eq!(v594_hbar_cr(-0.0), 0);
+        // 负值：−1 / −4 / −1e6 回落 0（旧式舍入负数饱和转 u8 同样 0）。
+        assert_eq!(v594_hbar_cr(-1.0), 0);
+        assert_eq!(v594_hbar_cr(-4.0), 0);
+        assert_eq!(v594_hbar_cr(-1e6), 0);
+        // 非有限：NaN / +Inf / −Inf 一律回落 0（旧式 +Inf as u8 饱和 255，新函数显式归 0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v594_hbar_cr(v), 0);
+        }
+        // 饱和边界：508 → 254；509 → 254.5 舍入 255；510 → 255；511 → 255.5 舍入 256 夹 255；300 → 150。
+        assert_eq!(v594_hbar_cr(508.0), 254);
+        assert_eq!(v594_hbar_cr(509.0), 255);
+        assert_eq!(v594_hbar_cr(510.0), 255);
+        assert_eq!(v594_hbar_cr(511.0), 255);
+        assert_eq!(v594_hbar_cr(300.0), 150);
+        // 极值有限：f32::MAX → × 0.5 有限约 1.7e38，舍入超 255 夹 255（旧式 as u8 饱和 255）；
+        // f32::MIN_POSITIVE → × 0.5 约 5.9e-39 舍入 0。
+        assert_eq!(v594_hbar_cr(f32::MAX), 255);
+        assert_eq!(v594_hbar_cr(f32::MIN_POSITIVE), 0);
     }
 }

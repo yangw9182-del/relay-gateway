@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.594：图表第九十八轮低风险打磨（复核 v0.2.593 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.593 未回退：v593_pct1_round（约 L1425）仍在原位、行为不变；
+//! - hero 左侧主块顶缘落位抽成纯函数 v594_hero_top_y（约 L1817，调用点约 L870）：ct + max((bot − btn_area − ct − block_h) × 0.5, 0)；
+//!   ct / bot / btn_area / block_h 任一非有限、中间量 / 结果非有限回落 ct（非有限则 0.0）
+//!   （旧式 NaN 经 max 透传 NaN 顶缘，+Inf 顶缘把整块推出卡片）；常规有限输入与 hero 旧内联逐位一致；
+//! - 另新增纯逻辑 1 条 v594_hero_top_y_branches；测试总数 +1。
 //! v0.2.593：图表第九十七轮低风险打磨（复核 v0.2.592 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.592 未回退：v592_bucket_ok_pct 仍在原位、行为不变；
 //! - 百分比读数 1 位小数舍入抽成纯函数 v593_pct1_round：round(clamp(v, 0, 100) × 10) ÷ 10，舍入后为 ±0 统一归 +0.0（避免「-0.0」）；
@@ -860,7 +866,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let chips_h = if chip_rows == 1 { 22.0 } else { 22.0 + 8.0 + 22.0 };
     let block_h = 42.0 + 6.0 + pill_h + 6.0 + chips_h;
     let btn_area = if compact { 30.0 + 14.0 } else { 0.0 };
-    let top = ct + ((bot - btn_area - ct - block_h) * 0.5).max(0.0);
+    // v0.2.594：主块顶缘落位走纯函数 v594_hero_top_y（常规有限输入逐位不变；非有限回落 ct）。
+    let top = v594_hero_top_y(ct, bot, btn_area, block_h);
 
     // v0.2.495：去掉等宽全大写眉标与强调竖条，20pt 标题直接起排。
     let ty = top + 29.0;
@@ -1800,6 +1807,28 @@ fn hero_panel_w(w: f32) -> f32 {
         return 200.0;
     }
     ((w * 0.38).clamp(220.0, 430.0)).min((w - 120.0).max(200.0))
+}
+
+/// v0.2.594：hero 左侧主块顶缘落位（纯逻辑，便于极矮 hero / 退化输入回归）——
+/// ct + max((bot − btn_area − ct − block_h) × 0.5, 0)（先减后乘再取 max，与旧内联次序一致）；
+/// ct / bot / btn_area / block_h 任一非有限、中间量或结果非有限回落 ct（ct 非有限则 0.0）
+/// （旧式 NaN 经 max 透传 NaN 顶缘、+Inf 顶缘把整块推出卡片）；
+/// 常规有限输入（含内容高于可用区时夹到 ct）与 hero 旧内联 `ct + ((bot - btn_area - ct - block_h) * 0.5).max(0.0)` 逐位一致。
+fn v594_hero_top_y(ct: f32, bot: f32, btn_area: f32, block_h: f32) -> f32 {
+    let fb = if ct.is_finite() { ct } else { 0.0 };
+    if !ct.is_finite() || !bot.is_finite() || !btn_area.is_finite() || !block_h.is_finite() {
+        return fb;
+    }
+    let raw = bot - btn_area - ct - block_h;
+    if !raw.is_finite() {
+        return fb;
+    }
+    let half = (raw * 0.5).max(0.0);
+    if !half.is_finite() {
+        return fb;
+    }
+    let top = ct + half;
+    if top.is_finite() { top } else { fb }
 }
 
 /// v0.2.568：traffic / health 视图模式轨缓存滑块夹回（纯逻辑，便于极窄轨道回归）—— 返回 (左缘, 宽)：
@@ -6317,5 +6346,40 @@ mod tests {
         assert_eq!(v593_pct1_round(f64::MAX), 100.0);
         assert_eq!(v593_pct1_round(-f64::MAX), 0.0);
         assert_eq!(v593_pct1_round(f64::MIN_POSITIVE), 0.0);
+    }
+
+    #[test]
+    fn v594_hero_top_y_branches() {
+        // v594_hero_top_y：常规有限 —— (10, 210, 0, 100)：余 100 半 50 → 60.0；
+        // (10, 210, 44, 100)：余 56 半 28 → 38.0；(12.5, 100, 0, 60)：余 27.5 半 13.75 → 26.25；
+        // (3.5, 103.5, 0, 50)：余 50 半 25 → 28.5（均 f32 精确可表示）。
+        assert_eq!(v594_hero_top_y(10.0, 210.0, 0.0, 100.0), 60.0);
+        assert_eq!(v594_hero_top_y(10.0, 210.0, 44.0, 100.0), 38.0);
+        assert_eq!(v594_hero_top_y(12.5, 100.0, 0.0, 60.0), 26.25);
+        assert_eq!(v594_hero_top_y(3.5, 103.5, 0.0, 50.0), 28.5);
+        // 夹到 ct：内容高于可用区 —— (10, 50, 44, 100)：余 −104 半 −52 夹 0 → ct 10.0；
+        // (12, 100, 28, 60)：余 0 半 0 → 12.0；(10, 100, 200, 0)：余 −110 夹 0 → 10.0。
+        assert_eq!(v594_hero_top_y(10.0, 50.0, 44.0, 100.0), 10.0);
+        assert_eq!(v594_hero_top_y(12.0, 100.0, 28.0, 60.0), 12.0);
+        assert_eq!(v594_hero_top_y(10.0, 100.0, 200.0, 0.0), 10.0);
+        // 负 ct 但余量为正：(−10, 100, 0, 40)：余 70 半 35 → 25.0；零 ct：(0, 100, 20, 30)：余 50 半 25 → 25.0。
+        assert_eq!(v594_hero_top_y(-10.0, 100.0, 0.0, 40.0), 25.0);
+        assert_eq!(v594_hero_top_y(0.0, 100.0, 20.0, 30.0), 25.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 ct（ct 非有限则 0.0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v594_hero_top_y(v, 210.0, 0.0, 100.0), 0.0);
+            assert_eq!(v594_hero_top_y(10.0, v, 0.0, 100.0), 10.0);
+            assert_eq!(v594_hero_top_y(10.0, 210.0, v, 100.0), 10.0);
+            assert_eq!(v594_hero_top_y(10.0, 210.0, 0.0, v), 10.0);
+            assert_eq!(v594_hero_top_y(v, v, v, v), 0.0);
+        }
+        // 极值有限：ct 10、bot f32::MAX、btn_area −f32::MAX → 余量溢出 +Inf，回落 ct 10.0；
+        // ct 与 bot 同为 f32::MAX、btn_area −f32::MAX → 余量 +Inf，回落 ct f32::MAX；
+        // ct 与 bot 同为 f32::MAX、btn_area 与 block_h 为 0 → 余 0 半 0，ct + 0 = f32::MAX；
+        // ct 0、bot f32::MIN_POSITIVE、btn_area 与 block_h 为 0 → 余极小 × 0.5 约 5.9e-39，原样 f32::MIN_POSITIVE * 0.5。
+        assert_eq!(v594_hero_top_y(10.0, f32::MAX, -f32::MAX, 100.0), 10.0);
+        assert_eq!(v594_hero_top_y(f32::MAX, f32::MAX, -f32::MAX, 100.0), f32::MAX);
+        assert_eq!(v594_hero_top_y(f32::MAX, f32::MAX, 0.0, 0.0), f32::MAX);
+        assert_eq!(v594_hero_top_y(0.0, f32::MIN_POSITIVE, 0.0, 0.0), f32::MIN_POSITIVE * 0.5);
     }
 }

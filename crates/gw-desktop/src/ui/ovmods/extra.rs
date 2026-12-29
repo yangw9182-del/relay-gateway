@@ -54,6 +54,7 @@
 //! - v0.2.591：低风险纯重构（1 处，2026-12-30）—— 最近调用（calls）行耗时文案抽为纯函数 `v591_calls_ms_txt`：常规（ms 有限，i64 转 f64 恒有限）沿用 `format!("{ms} ms")` 逐字不变（0 → 「0 ms」；250 → 「250 ms」；9999 → 「9999 ms」；负值保持旧式符号如 −1 → 「-1 ms」；i64::MAX → 「9223372036854775807 ms」不夹取）；退化守卫：ms 仅在防御性非有限（`ms as f64` 非有限，常规 i64 不会触发）时归「— ms」，不再拼出「inf ms」。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 热门调度明细（hot）行「承接」占比读数抽为纯函数 `v592_calls_share_txt`：常规（占比有限）沿用 `format!("{:.0}%", pct)` 逐字不变（0.0 → 「0%」；50.0 → 「50%」；100.0 → 「100%」；负有限值保持旧式符号如 −5.0 → 「-5%」）；占比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」；调用处 `ok > 0.0 && pshare > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 热门调度明细（hot）行「成功率」读数片段抽为纯函数 `v593_succ_pct_txt`：常规（占比有限）沿用 `format!(" · {:.1}%", pct)` 逐字不变（0.0 → 「 · 0.0%」；50.0 → 「 · 50.0%」；99.95 → 「 · 100.0%」；100.0 → 「 · 100.0%」；负有限值保持旧式符号如 −5.0 → 「 · -5.0%」）；占比非有限（NaN / ±∞，旧版会拼出「 · NaN% / · inf%」）时归「 · —%」；调用处 `att > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 成本估算（cost）明细行金额文本抽为纯函数 `v594_cny_txt`：常规（cny 有限）沿用 `format!("¥{cny:.2}")` 逐字不变（0.0 → 「¥0.00」；12.5 → 「¥12.50」；1.005 → 「¥1.00」；2.675 → 「¥2.67」；99.995 → 「¥100.00」；负有限值保持旧式符号如 −3.5 → 「¥-3.50」）；退化守卫：cny 非有限（NaN / ±∞，旧版 +∞ 会拼出「¥inf」）时归「¥—」（不再把 NaN / inf 传入明细行文案与环形图例）；调用处明细追加占比与 `mode == "detail" && cost_cny > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1920,11 +1921,13 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let name = if raw_model.is_empty() { "（未知模型）".to_string() } else { raw_model.to_string() };
             let cny = jf(m, "cost_cny");
             // v0.2.501：明细模式追加「花费占比」，与底部汇总一致。
+            // v0.2.594：金额文本改走纯函数 v594_cny_txt（常规逐字一致，非有限归「¥—」）。
+            let cny_txt = v594_cny_txt(cny);
             let txt = if mode == "detail" && cost_cny > 0.0 {
                 // v0.2.580：花费占比走纯函数 v580_share_of_total_pct（常规与旧式逐位一致，非有限 / total ≤ 0 / 溢出归 0）。
-                format!("¥{cny:.2} · {:.0}%", v580_share_of_total_pct(cny, cost_cny))
+                format!("{cny_txt} · {:.0}%", v580_share_of_total_pct(cny, cost_cny))
             } else {
-                format!("¥{cny:.2}")
+                cny_txt
             };
             ch::Row::new(name, cny, txt, ch::hue(i))
         })
@@ -2594,6 +2597,16 @@ fn v593_succ_pct_txt(pct: f64) -> String {
         return " · —%".to_string();
     }
     format!(" · {pct:.1}%")
+}
+
+/// v0.2.594：成本估算（cost）明细行金额文本 —— 常规（cny 有限）沿用 `format!("¥{cny:.2}")` 逐字不变
+/// （0.0 → 「¥0.00」；12.5 → 「¥12.50」；1.005 → 「¥1.00」；2.675 → 「¥2.67」；99.995 → 「¥100.00」；负有限值保持旧式符号如 −3.5 → 「¥-3.50」，不夹取）；
+/// 退化守卫：cny 非有限（NaN / ±∞，旧版 +∞ 会拼出「¥inf」）时归「¥—」（覆盖明细模式与柱状 / 环形图例行两处调用）。
+fn v594_cny_txt(cny: f64) -> String {
+    if !cny.is_finite() {
+        return "¥—".to_string();
+    }
+    format!("¥{cny:.2}")
 }
 
 #[cfg(test)]
@@ -3900,5 +3913,29 @@ mod tests {
         assert_eq!(v593_succ_pct_txt(f64::NAN), " · —%");
         assert_eq!(v593_succ_pct_txt(f64::INFINITY), " · —%");
         assert_eq!(v593_succ_pct_txt(f64::NEG_INFINITY), " · —%");
+    }
+
+    #[test]
+    fn v594_cny_txt_branches() {
+        // 常规：有限金额沿用 `format!("¥{cny:.2}")`。
+        assert_eq!(v594_cny_txt(0.0), "¥0.00");
+        assert_eq!(v594_cny_txt(12.5), "¥12.50");
+        assert_eq!(v594_cny_txt(1.005), "¥1.00");
+        assert_eq!(v594_cny_txt(2.675), "¥2.67");
+        assert_eq!(v594_cny_txt(99.995), "¥100.00");
+        assert_eq!(v594_cny_txt(12.345), "¥12.35");
+        assert_eq!(v594_cny_txt(1e16), "¥10000000000000000.00");
+        // 与旧内联式逐字一致（有限输入）：`format!("¥{cny:.2}")`。
+        for &c in &[0.0_f64, 0.01, 0.005, 0.015, 1.0, 1.005, 1.015, 2.675, 12.345, 88.88, 99.995, 125.0, -0.005, -3.5, 1e15] {
+            let old = format!("¥{c:.2}");
+            assert_eq!(v594_cny_txt(c), old);
+        }
+        // 负有限值保持旧式符号（不夹取）。
+        assert_eq!(v594_cny_txt(-3.5), "¥-3.50");
+        assert_eq!(v594_cny_txt(-0.005), "¥-0.01");
+        // 非有限守卫：NaN / ±∞ 归「¥—」（旧版会拼出「¥NaN / ¥inf」）。
+        assert_eq!(v594_cny_txt(f64::NAN), "¥—");
+        assert_eq!(v594_cny_txt(f64::INFINITY), "¥—");
+        assert_eq!(v594_cny_txt(f64::NEG_INFINITY), "¥—");
     }
 }

@@ -3,6 +3,9 @@
 //! - 默认 `enabled = false`、`child = None`：热路径仅读 1 次 `AtomicBool`，零子进程、零管道、零堆分配。
 //! - 启用并挂载插件脚本时：惰性启动 `bun run <runner.js>`，通过 stdio 换行 JSON-RPC 回调插件 `onRequest`/`onResponse` 钩子。
 //! - 关闭开关时：立即 kill 子进程并清空插件状态。
+//!
+//! v0.2.594：状态快照的「已启用插件计数」`cfg.plugins.iter().filter(|p| p.enabled).count()` 抽成纯函数
+//! `v594_active_plugin_count`（仅数 `enabled == true` 的插件，空列表得 0，常规输入与旧内联逐值一致）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -97,6 +100,18 @@ fn strip_utf8_bom(raw: &str) -> &str {
     raw.strip_prefix('\u{feff}').unwrap_or(raw)
 }
 
+/// v0.2.594：状态快照里「已启用插件数」—— 等价于
+/// `cfg.plugins.iter().filter(|p| p.enabled).count()`（空列表 0；未启用的不计；饱和防溢出）。
+fn v594_active_plugin_count(flags: &[bool]) -> u64 {
+    let mut n: u64 = 0;
+    for &on in flags {
+        if on {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
 impl BunPluginHost {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let p = cfg_dir.join("bun_plugins.json");
@@ -171,7 +186,9 @@ impl BunPluginHost {
 
     pub fn status(&self) -> Value {
         let cfg = self.config();
-        let active_plugins = cfg.plugins.iter().filter(|p| p.enabled).count();
+        // v0.2.594：已启用插件计数改走纯函数 v594_active_plugin_count（常规逐值一致）。
+        let flags: Vec<bool> = cfg.plugins.iter().map(|p| p.enabled).collect();
+        let active_plugins = v594_active_plugin_count(&flags);
         let worker_alive = self.worker.lock().is_some();
         json!({
             "enabled": self.is_enabled(),
@@ -765,5 +782,28 @@ mod tests {
         assert_eq!(cfgv(&h_off.config()), cfgv(&disk_bom));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.594：状态快照已启用插件计数抽成纯函数 v594_active_plugin_count ----------
+
+    #[test]
+    fn v594_active_plugin_count_branches() {
+        // 条件：只数 enabled == true 的插件。
+        // 手算：空列表 → 0；[true] → 1；[false] → 0；[true, true, false] → 2；全开 5 个 → 5。
+        assert_eq!(v594_active_plugin_count(&[]), 0);
+        assert_eq!(v594_active_plugin_count(&[true]), 1);
+        assert_eq!(v594_active_plugin_count(&[false]), 0);
+        assert_eq!(v594_active_plugin_count(&[false, false, false]), 0);
+        assert_eq!(v594_active_plugin_count(&[true, true, false]), 2);
+        assert_eq!(v594_active_plugin_count(&[true, false, true, false, true]), 3);
+        // 常规全开 / 全关与旧内联 `.filter(|p| p.enabled).count()` 逐值一致。
+        let flags = [true, false, true, true, false, false, true];
+        assert_eq!(v594_active_plugin_count(&flags), 4);
+        let all_on = [true; 8];
+        assert_eq!(v594_active_plugin_count(&all_on), 8);
+        let none_on = [false; 8];
+        assert_eq!(v594_active_plugin_count(&none_on), 0);
+        // 退化边界：计数类型 u64 饱和加法，不会溢出回绕成 0。
+        assert_eq!(v594_active_plugin_count(&[true; 1024]), 1024);
     }
 }

@@ -4,6 +4,9 @@
 //! - 仅在用户主动配置 `routing_policy.json` 且启用非默认策略/节点链时介入 `relay.rs` 上层编排。
 //!
 //! v0.2.541：`pin` 前缀（group/gid/provider/rev）解析改为 ASCII 大小写无关并容忍前缀/值首尾空白。
+//!
+//! v0.2.594：`apply_preset` 的合并模式选择 `if p.hedge_ms > 0 { "race" } else { "fallback" }`
+//! 抽成纯函数 `v594_combined_mode_for_hedge`（常规与边界 0 / 1 / u64::MAX 均逐字一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -280,6 +283,17 @@ impl EffectiveSchedule {
     }
 }
 
+/// v0.2.594：内置预设套用时的合并模式 —— 对冲毫秒数 `hedge_ms > 0` 取 `"race"`（竞速对冲），
+/// 否则（含 `0`）取 `"fallback"`（串行回落）。与旧内联
+/// `if p.hedge_ms > 0 { "race" } else { "fallback" }` 逐字一致；纯比较无算术，`u64::MAX` 不溢出。
+fn v594_combined_mode_for_hedge(hedge_ms: u64) -> &'static str {
+    if hedge_ms > 0 {
+        "race"
+    } else {
+        "fallback"
+    }
+}
+
 /// v0.2.541：解析 `pin` 前缀 `group:` / `gid:`（分组）与 `provider:` / `rev:`（反向通道），
 /// 前缀 ASCII 大小写无关，前缀与值首尾空白忽略；空值/未知前缀返回 `(None, None)`。
 fn parse_pin(raw: &str) -> (Option<String>, Option<String>) {
@@ -400,7 +414,8 @@ impl RoutingPolicyConfig {
         self.affinity = p.affinity.clone();
         self.combined_order = p.combined_order.clone();
         self.hedge_threshold_ms = p.hedge_ms;
-        self.combined_mode = if p.hedge_ms > 0 { "race".to_string() } else { "fallback".to_string() };
+        // v0.2.594：合并模式改走纯函数 v594_combined_mode_for_hedge（常规逐字一致）。
+        self.combined_mode = v594_combined_mode_for_hedge(p.hedge_ms).to_string();
         true
     }
 
@@ -1079,5 +1094,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.594：apply_preset 合并模式抽成纯函数 v594_combined_mode_for_hedge ----------
+
+    #[test]
+    fn v594_combined_mode_for_hedge_branches() {
+        // 手算：hedge_ms > 0 → "race"；hedge_ms == 0 → "fallback"。
+        assert_eq!(v594_combined_mode_for_hedge(0), "fallback");
+        assert_eq!(v594_combined_mode_for_hedge(1), "race");
+        assert_eq!(v594_combined_mode_for_hedge(800), "race");
+        assert_eq!(v594_combined_mode_for_hedge(3000), "race");
+        // 与旧内联式 `if h > 0 { "race" } else { "fallback" }` 逐值一致。
+        for h in [0u64, 1, 2, 799, 800, 2999, 3000, 60_000] {
+            let old = if h > 0 { "race" } else { "fallback" };
+            assert_eq!(v594_combined_mode_for_hedge(h), old);
+        }
+        // 退化边界：u64::MAX 仍判为对冲开启（"race"），纯比较不溢出。
+        assert_eq!(v594_combined_mode_for_hedge(u64::MAX), "race");
     }
 }
