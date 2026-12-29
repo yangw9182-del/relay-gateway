@@ -939,9 +939,11 @@ mod tests {
         assert!(!v583_unknown_ratio_exceeds_half(3, 0));
         // 异常 unk > n：比值 >1 仍判超半（与原式一致）。
         assert!(v583_unknown_ratio_exceeds_half(11, 10));
-        // 极值：极大 usize 转 f64 仍有限，比值关系保持。
-        assert!(v583_unknown_ratio_exceeds_half(usize::MAX / 2 + 1, usize::MAX));
+        // 极值：usize::MAX 转 f64 舍入为 2^64，usize::MAX / 2 + 1 转 f64 为 2^63，比值恰为 0.5，不严格大于 0.5 → false；
+        // usize::MAX 自身比值 1.0 → true。
+        assert!(!v583_unknown_ratio_exceeds_half(usize::MAX / 2 + 1, usize::MAX));
         assert!(!v583_unknown_ratio_exceeds_half(usize::MAX / 2 - 1, usize::MAX));
+        assert!(v583_unknown_ratio_exceeds_half(usize::MAX, usize::MAX));
         // 逐位对照原式（常规 n>0 输入）。
         for n in 1usize..=40 {
             for u in 0..=n {
