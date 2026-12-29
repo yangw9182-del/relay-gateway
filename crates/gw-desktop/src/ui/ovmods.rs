@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.586：图表第九十轮低风险打磨（复核 v0.2.585 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.585 未回退：v585_ring_area_h（约 L2133）仍在原位、行为不变；
+//! - traffic 明细悬停浮层占用条内宽（w − 16）抽成纯函数 v586_tip_ok_bar_w：
+//!   bw × ok_p / 100（bw = w − 16 由调用方先算）；bw / ok_p 任一非有限或乘积 / 结果非有限回落 0px
+//!   （旧式 NaN 经乘法透传 NaN 占用条成功段宽进 Rect 与 hline，+Inf 占用宽度把成功段甩出浮层）；
+//!   traffic 明细占用条成功段改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v586_tip_ok_bar_w_bounds，不引入 egui 运行期依赖。
 //! v0.2.585：图表第八十九轮低风险打磨（复核 v0.2.584 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.584 未回退：v584_legend_fail_x（约 L2112）仍在原位、行为不变；
 //! - traffic 环形图区可用高抽成纯函数 v585_ring_area_h：
@@ -2138,6 +2145,22 @@ fn v585_ring_area_h(body_h: f32, foot_h: f32) -> f32 {
     if h.is_finite() { h } else { 40.0 }
 }
 
+/// v0.2.586：traffic 明细悬停浮层占用条成功段宽（纯逻辑，便于极窄浮层 / 退化输入回归）——
+/// bw × ok_p / 100；bw / ok_p 任一非有限或乘积 / 结果非有限回落 0px
+/// （旧式 NaN 经乘法透传 NaN 宽进 Rect 与高光线端点，+Inf 占用宽度把成功段甩出浮层）；
+/// 常规有限输入与 traffic 明细旧内联 `let ow = bw * ok_p / 100.0;` 逐位一致（乘法与除以 100 均按 f32）。
+fn v586_tip_ok_bar_w(bw: f32, ok_p: f32) -> f32 {
+    if !bw.is_finite() || !ok_p.is_finite() {
+        return 0.0;
+    }
+    let prod = bw * ok_p;
+    if !prod.is_finite() {
+        return 0.0;
+    }
+    let w = prod / 100.0;
+    if w.is_finite() { w } else { 0.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -3068,7 +3091,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 if bt > 0.0 && bw > 8.0 {
                     let okc = Tone::Green.c500();
                     let flc = Tone::Rose.c500();
-                    let ow = bw * ok_p / 100.0;
+                    // v0.2.586：成功段宽走纯函数 v586_tip_ok_bar_w（常规有限输入逐位不变；非有限 / 溢出回落 0px）。
+                    let ow = v586_tip_ok_bar_w(bw, ok_p);
                     if ow > 0.5 {
                         p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(ow.max(3.0), 7.0)), CornerRadius::same(3), okc);
                         // 条顶细高光
@@ -5834,5 +5858,47 @@ mod tests {
         assert_eq!(v585_ring_area_h(f32::MAX, 20.0), f32::MAX);
         assert_eq!(v585_ring_area_h(f32::MAX, -f32::MAX), 40.0);
         assert_eq!(v585_ring_area_h(-f32::MAX, 20.0), 40.0);
+    }
+
+    #[test]
+    fn v586_tip_ok_bar_w_bounds() {
+        // v586_tip_ok_bar_w：常规有限 —— bw 200、ok_p 50 → 200 × 50 = 10000，/ 100 = 100 原样；
+        // bw 200、ok_p 100 → 200 原样（满宽）；bw 120、ok_p 80 → 96 原样。
+        assert_eq!(v586_tip_ok_bar_w(200.0, 50.0), 100.0);
+        assert_eq!(v586_tip_ok_bar_w(200.0, 100.0), 200.0);
+        assert_eq!(v586_tip_ok_bar_w(120.0, 80.0), 96.0);
+        // 零占比与极窄浮层：bw 100、ok_p 0 → 0；bw 0、ok_p 50 → 0；bw 12、ok_p 50 → 6 原样。
+        assert_eq!(v586_tip_ok_bar_w(100.0, 0.0), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(0.0, 50.0), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(12.0, 50.0), 6.0);
+        // 小数：bw 40、ok_p 0.5 → 0.2 原样；bw 12.5、ok_p 25 → 3.125 原样；
+        // bw 201.5、ok_p 40 → 80.6 原样（f32 近似，误差 < 1e-4）；bw 33.3、ok_p 50 → 16.65 原样。
+        assert!((v586_tip_ok_bar_w(40.0, 0.5) - 0.2).abs() < 1e-6);
+        assert!((v586_tip_ok_bar_w(12.5, 25.0) - 3.125).abs() < 1e-6);
+        assert!((v586_tip_ok_bar_w(201.5, 40.0) - 80.6).abs() < 1e-4);
+        assert!((v586_tip_ok_bar_w(33.3, 50.0) - 16.65).abs() < 1e-4);
+        // 负值原样透传（旧式内联不夹负，保持逐位一致）：bw −40、ok_p 50 → −20；bw 200、ok_p −50 → −100；
+        // bw 0、ok_p 0 → 0。
+        assert_eq!(v586_tip_ok_bar_w(-40.0, 50.0), -20.0);
+        assert_eq!(v586_tip_ok_bar_w(200.0, -50.0), -100.0);
+        assert_eq!(v586_tip_ok_bar_w(0.0, 0.0), 0.0);
+        // 非有限：bw / ok_p 任一 NaN 或 ±Inf 一律回落 0px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v586_tip_ok_bar_w(v, 50.0), 0.0);
+            assert_eq!(v586_tip_ok_bar_w(200.0, v), 0.0);
+            assert_eq!(v586_tip_ok_bar_w(v, v), 0.0);
+        }
+        // 乘积溢出 / 下溢为 Inf：有限输入但乘积超 f32 上限（bw = f32::MAX、ok_p 2 → MAX × 2 = +Inf）回落 0；
+        // bw = 1e30、ok_p = 1e30 → 乘积 +Inf 回落 0；
+        // bw = f32::MAX、ok_p 100 → 乘积 MAX × 100 = +Inf 回落 0；
+        // bw = f32::MAX、ok_p −100 → 乘积 −Inf 回落 0；
+        // bw = 200、ok_p = f32::MAX → 乘积 +Inf 回落 0；
+        // bw = f32::MAX、ok_p 0 → 乘积 0，/ 100 = 0 原样（有限不触发回落）。
+        assert_eq!(v586_tip_ok_bar_w(f32::MAX, 2.0), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(1e30, 1e30), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(f32::MAX, 100.0), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(f32::MAX, -100.0), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(200.0, f32::MAX), 0.0);
+        assert_eq!(v586_tip_ok_bar_w(f32::MAX, 0.0), 0.0);
     }
 }

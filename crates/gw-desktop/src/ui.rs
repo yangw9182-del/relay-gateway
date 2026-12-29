@@ -51,6 +51,7 @@
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 账号运维四格 KPI 占比闭包抽为纯函数 `v581_acct_pct`：常规（账号总数 > 0）沿用 `n × 100 / 总数` 逐位不变（4 / 10 → 40；1 / 3 → 33.333…）；总数 ≤ 0 时归 0（与旧版 `if all > 0 { … } else { 0.0 }` 一致），非有限结果归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.582：细节打磨（1 处，2026-12-29）—— 路由 SLA 瓦片 T2S 分位迷你条占比抽为纯函数 `v582_qcard_frac`：常规（分位值 > 0、qmax > 0、商有限）沿用 `(qv as f32 / qmax as f32).clamp(0.12, 1.0)` 逐位不变（5 / 10 → 0.5；10 / 10 → 1；1 / 100 → 0.12；12 / 100 → 0.12）；任一侧 ≤ 0 时归最小 0.12（不再 0 / 0 得 NaN 传入填充宽），商非有限归 0.12。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.583：细节打磨（1 处，2026-12-29）—— 服务健康与 SLA 瓦片进度条占比抽为纯函数 `v583_meter_frac`：常规有限输入沿用 `(pct / 100.0).clamp(0.0, 1.0)` 逐位不变（50 → 0.5；100 → 1；0 → 0；120 → 1；−10 → 0）；pct 非有限或夹取结果非有限时归 0（不再把 NaN 传入 v572_meter_fill_w）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.586：细节打磨（1 处，2026-12-29）—— 生态页「账本请求」KPI 副标题成功率百分比抽为纯函数 `v586_ok_rate_pct`：常规有限输入沿用 `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；ok_rate 非有限（NaN / ±∞）或乘积溢出 ±∞（极大比例如 f64::MAX）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4616,6 +4617,17 @@ fn v585_avg_spell_per_model(sum: i64, total: i64) -> f64 {
         return 0.0;
     }
     let v = sum as f64 / total as f64;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.586：生态页「账本请求」KPI 副标题成功率百分比（0..1 比例 × 100，f64）—— 常规有限输入沿用
+/// `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；
+/// 非有限输入（NaN / ±∞）或乘积溢出 ±∞（如 f64::MAX × 100）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。
+fn v586_ok_rate_pct(ok_rate: f64) -> f64 {
+    if !ok_rate.is_finite() {
+        return 0.0;
+    }
+    let v = ok_rate * 100.0;
     if v.is_finite() { v } else { 0.0 }
 }
 
@@ -9210,7 +9222,8 @@ impl NativeApp {
             let req_sub = if !led_loaded {
                 "账本加载中…".to_string()
             } else if ov_req > 0 {
-                format!("成功率 {:.1}%", jf(&ov, "ok_rate") * 100.0)
+                // v0.2.586：成功率百分比改走纯函数 v586_ok_rate_pct（常规逐位一致，非有限 / 溢出归 0）。
+                format!("成功率 {:.1}%", v586_ok_rate_pct(jf(&ov, "ok_rate")))
             } else {
                 "暂无账本请求".to_string()
             };
@@ -13309,5 +13322,34 @@ mod tests {
         assert_eq!(v585_avg_spell_per_model(i64::MAX, i64::MAX), 1.0);
         // 1 / i64::MAX → 2^-63（次正规以上，有限非零）。
         assert_eq!(v585_avg_spell_per_model(1, i64::MAX), 1.0 / 9223372036854775808.0);
+    }
+
+    #[test]
+    fn v586_ok_rate_pct_branches() {
+        // 常规：0.95 → 95；0.5 → 50；1.0 → 100；0.0 → 0；0.3333 → 33.33。
+        assert_eq!(v586_ok_rate_pct(0.95), 95.0);
+        assert_eq!(v586_ok_rate_pct(0.5), 50.0);
+        assert_eq!(v586_ok_rate_pct(1.0), 100.0);
+        assert_eq!(v586_ok_rate_pct(0.0), 0.0);
+        assert_eq!(v586_ok_rate_pct(0.3333), 33.33);
+        // 与旧式逐位一致（有限输入且乘积有限）：`ok_rate * 100.0`。
+        for &r in &[0.25_f64, 0.75, 0.875, 0.123456, 1.5, 2.0, 0.01, 0.999] {
+            let old = r * 100.0;
+            assert_eq!(v586_ok_rate_pct(r), old);
+        }
+        // 负比例保持旧式符号（不夹取）。
+        assert_eq!(v586_ok_rate_pct(-0.5), -50.0);
+        // 非有限输入 → 0。
+        assert_eq!(v586_ok_rate_pct(f64::NAN), 0.0);
+        assert_eq!(v586_ok_rate_pct(f64::INFINITY), 0.0);
+        assert_eq!(v586_ok_rate_pct(f64::NEG_INFINITY), 0.0);
+        // 极值：f64::MAX × 100 溢出 +∞ → 0；−f64::MAX × 100 溢出 −∞ → 0。
+        assert_eq!(v586_ok_rate_pct(f64::MAX), 0.0);
+        assert_eq!(v586_ok_rate_pct(-f64::MAX), 0.0);
+        // 极小正比例 1e-320 × 100 → 约 1e-318，有限正。
+        let tiny = v586_ok_rate_pct(1.0e-320);
+        assert!(tiny.is_finite() && tiny > 0.0 && tiny <= 1.0e-318);
+        // −0.0 × 100 得 −0.0（按数值相等核对为 0.0）。
+        assert_eq!(v586_ok_rate_pct(-0.0), 0.0);
     }
 }

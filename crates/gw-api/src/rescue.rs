@@ -127,6 +127,12 @@ fn stage0_next_retry(now: u64, att: u32) -> u64 {
     now.saturating_add(1800u64.saturating_mul(att as u64))
 }
 
+/// v0.2.586: `used + hosts.len() as u64` saturating add for the daily register
+/// budget counter, so a corrupt `n` near `u64::MAX` cannot overflow in debug.
+fn v586_reg_day_after(used: u64, added: usize) -> u64 {
+    used.saturating_add(added as u64)
+}
+
 // ───────────────────────── 落盘状态 ─────────────────────────
 
 /// 单站抢救进度。字段名与 Python `rescue_state.json` 完全一致。
@@ -840,11 +846,13 @@ async fn stage_register(
         return Vec::new();
     }
     // 先预扣预算，跑挂了也不重来（防一天刷爆站方）。
-    save_reg_day(dir, &today, used + hosts.len() as u64);
+    // v0.2.586: 单次计算，饱和加法防止畸形计数溢出。
+    let used_after = v586_reg_day_after(used, hosts.len());
+    save_reg_day(dir, &today, used_after);
     log.push(format!(
         "[阶段R] 注册 {} 站（今日 {}/{}）",
         hosts.len(),
-        used + hosts.len() as u64,
+        used_after,
         cfg.register_per_day
     ));
 
@@ -1360,5 +1368,28 @@ mod v0521_tests {
         // 既有输入逐位不变。
         assert_eq!(base_host("https://Example.COM:8443/x"), "example.com");
         assert_eq!(base_host("plain.example.com:8080/path"), "plain.example.com");
+    }
+}
+
+#[cfg(test)]
+mod v0586_tests {
+    use super::v586_reg_day_after;
+
+    #[test]
+    fn v586_reg_day_after_matches_inline_and_saturates_edges() {
+        // 手算：used=0, added=3 → 3；used=7, added=5 → 12。
+        assert_eq!(v586_reg_day_after(0, 3), 3);
+        assert_eq!(v586_reg_day_after(7, 5), 12);
+        // 空输入：added=0 原样返回 used。
+        assert_eq!(v586_reg_day_after(42, 0), 42);
+        assert_eq!(v586_reg_day_after(u64::MAX, 0), u64::MAX);
+        assert_eq!(v586_reg_day_after(0, 0), 0);
+        // 边界：u64::MAX - 3 + 3 = u64::MAX 不溢出。
+        assert_eq!(v586_reg_day_after(u64::MAX - 3, 3), u64::MAX);
+        // 差 1 字节：u64::MAX - 2 + 3 饱和到 u64::MAX。
+        assert_eq!(v586_reg_day_after(u64::MAX - 2, 3), u64::MAX);
+        // 畸形计数叠加 usize::MAX 饱和到 u64::MAX。
+        assert_eq!(v586_reg_day_after(1, usize::MAX), u64::MAX);
+        assert_eq!(v586_reg_day_after(u64::MAX, usize::MAX), u64::MAX);
     }
 }

@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.586：图表第九十轮低风险打磨（复核 v0.2.585 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.585 未回退：v585_line_tip_budget（约 L4156）仍在原位、行为不变；
+//! - 柱状图（vbar）悬停读数浮层高度抽成纯函数 v586_vbar_tip_h：
+//!   min(full_h, max(min(rect_h − 2, rect_h), 10))；rect_h / full_h 任一非有限或结果非有限回落 10px
+//!   （旧式 NaN 经 min / max 透传 NaN 浮层高进矩形与玻璃底，+Inf 浮层高越出卡片）；
+//!   vbar 悬停读数浮层高改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v586_vbar_tip_h_bounds，不引入 egui 运行期依赖。
 //! v0.2.585：图表第八十九轮低风险打磨（复核 v0.2.584 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.584 未回退：v584_vbar_val_fit_w（约 L4136）仍在原位、行为不变；
 //! - 折线图悬停读数行截断预算抽成纯函数 v585_line_tip_budget：
@@ -2411,7 +2418,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
         // v0.2.516：极矮 rect 下 (rect.height - 2).max(18.0) 可能比 rect.height 大，浮层贴回顶边后仍越出底边 1–2px；
         // 高度上限改为 (rect.height - 2).min(rect.height) 且不低于 10px（rect.height ≥ 40 时与旧式完全一致）。
         let full_h: f32 = if has_hint { 52.0 } else { 38.0 };
-        let h = full_h.min((rect.height() - 2.0).min(rect.height()).max(10.0));
+        // v0.2.586：浮层高度走纯函数 v586_vbar_tip_h（常规有限输入逐位不变；非有限回落 10px）。
+        let h = v586_vbar_tip_h(rect.height(), full_h);
         let cx = plot.min.x + slot * (hi as f32 + 0.5);
         let bx = tip_center_x(cx, w, rect.min.x, rect.max.x);
         // 浮层停在绘图区顶部内侧（ECharts axisPointer 风格），避免被卡片裁剪；
@@ -4159,6 +4167,18 @@ fn v585_line_tip_budget(tw: f32) -> f32 {
     }
     let b = (tw - 8.0).max(8.0);
     if b.is_finite() { b } else { 8.0 }
+}
+
+/// v0.2.586：柱状图（vbar）悬停读数浮层高度（纯逻辑，便于极矮卡 / 退化输入回归）——
+/// min(full_h, max(min(rect_h − 2, rect_h), 10))；rect_h / full_h 任一非有限或结果非有限回落 10px
+/// （旧式 NaN 经 min / max 透传 NaN 浮层高进浮层矩形与玻璃底，+Inf 浮层高越出卡片）；
+/// 常规有限输入与 vbar 悬停读数旧内联 `full_h.min((rect.height() - 2.0).min(rect.height()).max(10.0))` 逐位一致。
+fn v586_vbar_tip_h(rect_h: f32, full_h: f32) -> f32 {
+    if !rect_h.is_finite() || !full_h.is_finite() {
+        return 10.0;
+    }
+    let h = full_h.min((rect_h - 2.0).min(rect_h).max(10.0));
+    if h.is_finite() { h } else { 10.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6254,5 +6274,50 @@ mod tests {
         // tw = −f32::MAX → −MAX − 8 舍入回 −MAX，max(−MAX, 8) = 8。
         assert_eq!(v585_line_tip_budget(f32::MAX), f32::MAX);
         assert_eq!(v585_line_tip_budget(-f32::MAX), 8.0);
+    }
+
+    #[test]
+    fn v586_vbar_tip_h_bounds() {
+        // v586_vbar_tip_h：常规有限 —— rect_h 200、full_h 38 → 内层 min(198, 200) = 198，max(198, 10) = 198，
+        // min(38, 198) = 38 原样；full_h 52 → min(52, 198) = 52 原样。
+        assert_eq!(v586_vbar_tip_h(200.0, 38.0), 38.0);
+        assert_eq!(v586_vbar_tip_h(200.0, 52.0), 52.0);
+        // 恰在高度夹点：rect_h 40、full_h 38 → 内层 min(38, 40) = 38，max(38, 10) = 38，min(38, 38) = 38。
+        assert_eq!(v586_vbar_tip_h(40.0, 38.0), 38.0);
+        // rect_h 39、full_h 38 → 内层 min(37, 39) = 37，min(38, 37) = 37（受 rect_h − 2 夹住）。
+        assert_eq!(v586_vbar_tip_h(39.0, 38.0), 37.0);
+        // 下限 10px：rect_h 12 → 内层 min(10, 12) = 10，full_h 38 / 52 均被夹到 10；rect_h 11 同样 10；
+        // rect_h 10 → min(8, 10) = 8，max(8, 10) = 10。
+        assert_eq!(v586_vbar_tip_h(12.0, 38.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(12.0, 52.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(11.0, 52.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(10.0, 38.0), 10.0);
+        // full_h 低于下限 10（如整行高 8）：min(8, 10) = 8 原样（与旧式外层 min 顺序一致，不再上夹）。
+        assert_eq!(v586_vbar_tip_h(12.0, 8.0), 8.0);
+        // 小数：rect_h 30.5、full_h 38 → 内层 min(28.5, 30.5) = 28.5，min(38, 28.5) = 28.5；
+        // rect_h 40.25、full_h 52 → 内层 min(38.25, 40.25) = 38.25，min(52, 38.25) = 38.25。
+        assert!((v586_vbar_tip_h(30.5, 38.0) - 28.5).abs() < 1e-6);
+        assert!((v586_vbar_tip_h(40.25, 52.0) - 38.25).abs() < 1e-6);
+        // 零 / 负高：rect_h 0 / −20 → 内层 max(..., 10) = 10，min(38, 10) = 10；full_h 52 亦夹到 10。
+        assert_eq!(v586_vbar_tip_h(0.0, 38.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(0.0, 52.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(-20.0, 38.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(-20.0, 52.0), 10.0);
+        // 非有限：rect_h / full_h 任一 NaN 或 ±Inf 一律回落 10px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v586_vbar_tip_h(v, 38.0), 10.0);
+            assert_eq!(v586_vbar_tip_h(200.0, v), 10.0);
+            assert_eq!(v586_vbar_tip_h(v, v), 10.0);
+        }
+        // 极值有限：rect_h = f32::MAX、full_h 38 → MAX − 2 舍入回 MAX，min(MAX, MAX) = MAX，max(MAX, 10) = MAX，
+        // min(38, MAX) = 38；rect_h 200、full_h = f32::MAX → 内层 198，min(MAX, 198) = 198；
+        // rect_h = −f32::MAX、full_h 38 → 内层 max(−MAX, 10) = 10，min(38, 10) = 10；
+        // rect_h = f32::MAX、full_h = −f32::MAX → 内层 MAX，min(−MAX, MAX) = −MAX（有限原样）；
+        // rect_h = f32::MAX、full_h = f32::MAX → 内层 MAX，min(MAX, MAX) = MAX。
+        assert_eq!(v586_vbar_tip_h(f32::MAX, 38.0), 38.0);
+        assert_eq!(v586_vbar_tip_h(200.0, f32::MAX), 198.0);
+        assert_eq!(v586_vbar_tip_h(-f32::MAX, 38.0), 10.0);
+        assert_eq!(v586_vbar_tip_h(f32::MAX, -f32::MAX), -f32::MAX);
+        assert_eq!(v586_vbar_tip_h(f32::MAX, f32::MAX), f32::MAX);
     }
 }

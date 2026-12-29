@@ -756,7 +756,7 @@ impl State {
         let minutes = minutes.min(180);
         let bucket = now_secs - now_secs % 60;
         // 与 fill_series_window 同一窗口下界（含当前分钟共 minutes 个桶），避免多锁/多克隆一个窗口外桶。
-        let from = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
+        let from = v586_series_from(bucket, minutes);
         let sealed: Vec<Sample> = self
             .series
             .lock()
@@ -802,6 +802,14 @@ fn saturating_fetch_add(c: &AtomicU64, on: bool) {
     });
 }
 
+/// v0.2.586：窗口下界 `bucket - (minutes - 1) * 60` 的饱和版本。
+///
+/// `minutes == 0` 退化为 `bucket`（与原式 `0.saturating_mul(60)` 扣除 0 一致）；
+/// 乘法与减法均饱和，`bucket = 0` / `minutes = u64::MAX` 极值不溢出、不 panic。
+fn v586_series_from(bucket: u64, minutes: u64) -> u64 {
+    bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60))
+}
+
 /// 把已封存桶与当前桶铺成固定的 `minutes` 个分钟桶（升序，含 `bucket` 当前分钟，空分钟补零）。
 fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample) -> Vec<Sample> {
     if minutes == 0 {
@@ -809,7 +817,7 @@ fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample
     }
     // v0.2.520：与 series_at 同口径，防御性钳到保留窗口上限，避免直接调用传入极大分钟数时 OOM。
     let minutes = minutes.min(180);
-    let from = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
+    let from = v586_series_from(bucket, minutes);
     let mut acc: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
     for s in sealed.iter().chain(std::iter::once(cur)) {
         if s.ts == 0 || s.ts < from || s.ts > bucket {
@@ -1505,5 +1513,32 @@ mod tests {
         // 端到端：新账号（无样本）健康度保持旧口径 1.8 / 3.0 = 0.6。
         let st = AcctState::new("lap-new");
         assert_eq!(st.health(), 0.6);
+    }
+
+    #[test]
+    fn v586_series_from_matches_inline_and_saturates_edges() {
+        use super::v586_series_from;
+        // 手算：bucket=1800000060, minutes=5 → (5-1)*60=240 → 1800000060-240=1799999820。
+        assert_eq!(v586_series_from(1_800_000_060, 5), 1_799_999_820);
+        // 手算：minutes=1 → 扣除 0 → 原样 bucket。
+        assert_eq!(v586_series_from(1_800_000_060, 1), 1_800_000_060);
+        // 手算：bucket=0, minutes=5 → 0.saturating_sub(240) = 0。
+        assert_eq!(v586_series_from(0, 5), 0);
+        // 退化：minutes=0 → (0-1)=0, 0*60=0 → bucket。
+        assert_eq!(v586_series_from(123, 0), 123);
+        assert_eq!(v586_series_from(u64::MAX, 0), u64::MAX);
+        // 边界：bucket=239, minutes=5 → 239-240 饱和 0；bucket=240 → 恰好 0。
+        assert_eq!(v586_series_from(239, 5), 0);
+        assert_eq!(v586_series_from(240, 5), 0);
+        // 差 1：bucket=241, minutes=5 → 241-240 = 1。
+        assert_eq!(v586_series_from(241, 5), 1);
+        // 极值：minutes=u64::MAX → (MAX-1)*60 饱和 MAX → bucket.saturating_sub(MAX)。
+        assert_eq!(v586_series_from(u64::MAX, u64::MAX), 0);
+        assert_eq!(v586_series_from(5, u64::MAX), 0);
+        // 手算：minutes=180（上限钳制后常见值）→ 179*60=10740。
+        assert_eq!(v586_series_from(20_000, 180), 9_260);
+        // 边界：bucket == 10740 → 0；bucket=10741 → 1。
+        assert_eq!(v586_series_from(10_740, 180), 0);
+        assert_eq!(v586_series_from(10_741, 180), 1);
     }
 }

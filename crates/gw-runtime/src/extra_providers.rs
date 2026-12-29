@@ -804,9 +804,17 @@ fn expires_in_unix(e: &Value, now: u64) -> Option<u64> {
         }
         _ => return None,
     };
-    let secs = if raw > 10_000_000 { raw / 1000 } else { raw };
-    let secs = secs.min(100 * 365 * 24 * 3600);
+    let secs = v586_duration_secs(raw);
     Some(now.saturating_add(secs))
+}
+
+/// v0.2.586：把 `expires_in` 原始值归一为秒并封顶 100 年。
+///
+/// 大于 10_000_000 视作毫秒（整除以 1000），再钳到 `100 * 365 * 24 * 3600 = 3_153_600_000` 秒。
+/// 全整数运算，`raw = 0` 返回 0，`raw = u64::MAX` 经除法后仍被上限钳住，无溢出。
+fn v586_duration_secs(raw: u64) -> u64 {
+    let secs = if raw > 10_000_000 { raw / 1000 } else { raw };
+    secs.min(100 * 365 * 24 * 3600)
 }
 
 #[derive(Clone, Debug)]
@@ -2358,5 +2366,30 @@ mod qoder_err_tests {
         // 仅 BOM 视作空 → None；常规输入不变。
         assert_eq!(qoder_exp_from(&json!({"expires_at": "\u{feff}"})), None);
         assert_eq!(qoder_exp_from(&json!({"expires_at": "1798675200"})), Some(1_798_675_200));
+    }
+
+    #[test]
+    fn v586_duration_secs_matches_inline_and_clamps_edges() {
+        use super::v586_duration_secs;
+        // 手算：raw=0 → 秒分支，0。
+        assert_eq!(v586_duration_secs(0), 0);
+        // 手算：raw=10_000_000 不触发毫秒分支（严格大于才除 1000），原样 10_000_000。
+        assert_eq!(v586_duration_secs(10_000_000), 10_000_000);
+        // 手算：raw=10_000_001 触发毫秒分支 → 10_000_001 / 1000 = 10_000。
+        assert_eq!(v586_duration_secs(10_000_001), 10_000);
+        // 手算：raw=10_999 → 秒分支不除，原样 10_999；raw=10_999_999 / 1000 = 10_999。
+        assert_eq!(v586_duration_secs(10_999), 10_999);
+        assert_eq!(v586_duration_secs(10_999_999), 10_999);
+        // 手算：3_153_600_000 > 10_000_000 走毫秒分支 → 3_153_600 秒。
+        assert_eq!(v586_duration_secs(3_153_600_000), 3_153_600);
+        // 毫秒分支：3_153_600_001_000 ms → 3_153_600_001 s，被上限 100 年钳回。
+        // 上限 100 * 365 * 24 * 3600 = 3_153_600_000 秒。
+        // 毫秒分支：3_153_600_000_000 ms → 3_153_600_000 s 恰好上限。
+        assert_eq!(v586_duration_secs(3_153_600_000_000), 3_153_600_000);
+        // 毫秒分支越界 1 ms → 3_153_600_000 s（整除截断），1000 ms 越界 → 钳回上限。
+        assert_eq!(v586_duration_secs(3_153_600_000_999), 3_153_600_000);
+        assert_eq!(v586_duration_secs(3_153_600_001_000), 3_153_600_000);
+        // 极值：u64::MAX 先除 1000（18446744073709551）再被上限钳住。
+        assert_eq!(v586_duration_secs(u64::MAX), 3_153_600_000);
     }
 }
