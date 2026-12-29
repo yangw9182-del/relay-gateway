@@ -2,6 +2,8 @@
 //! Audio TTS/STT (/v1/audio/*)、Google Vertex AI 与 AWS Bedrock SigV4 签名转发。
 //!
 //! 无常驻内存/后台任务，仅在命中对应协议端点时按需执行。
+//!
+//! v0.2.592：`trim_history` 的条数封顶丢弃数抽成纯函数 `v592_history_drop_count`（len<=64 丢 0，超 64 丢 `len-64`，与旧式同值）。
 
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
@@ -271,13 +273,21 @@ const MAX_ANSWER_CHARS: usize = 1024 * 1024;
 /// 就能把这次请求直接 OOM 掉。64 个并行工具调用已经远超任何真实场景。
 const MAX_TOOL_CALL_SLOTS: usize = 64;
 
+/// v0.2.592：Realtime 历史按条数封顶时需要从头部丢弃的条数。
+/// 等价于旧内联式 `if history.len() > HISTORY_CAP { history.len() - HISTORY_CAP } else { 0 }`；
+/// `len <= HISTORY_CAP` 返回 0（含 0 条空历史），超出部分不会下溢，返回 `len - HISTORY_CAP`。
+fn v592_history_drop_count(len: usize) -> usize {
+    len.saturating_sub(HISTORY_CAP)
+}
+
 /// 把 Realtime 会话历史收进上限：先按条数，再按总字符量。
 /// 两处调用（`conversation.item.create` 与 `response.create` 收尾），
 /// 因为客户端可以不发 `response.create` 而只拼命发 `conversation.item.create`，
 /// 那条路径同样能把内存撑爆。
 fn trim_history(history: &mut Vec<Value>) {
-    if history.len() > HISTORY_CAP {
-        let drop_n = history.len() - HISTORY_CAP;
+    // v0.2.592：丢弃条数抽到 v592_history_drop_count，常规长度逐值不变。
+    let drop_n = v592_history_drop_count(history.len());
+    if drop_n > 0 {
         history.drain(..drop_n);
     }
     let mut chars: usize = history
@@ -958,5 +968,31 @@ mod tests {
         let mut h = vec![msg("tiny"), json!({"role": "user", "content": 7})];
         trim_history(&mut h);
         assert_eq!(h.len(), 2);
+    }
+
+    // ---------- v0.2.592：Realtime 历史条数封顶丢弃数 ----------
+    #[test]
+    fn v592_history_drop_count_branches() {
+        // HISTORY_CAP = 64：0..=64 均不丢（含空历史，不下溢）。
+        assert_eq!(HISTORY_CAP, 64);
+        assert_eq!(v592_history_drop_count(0), 0);
+        assert_eq!(v592_history_drop_count(1), 0);
+        assert_eq!(v592_history_drop_count(63), 0);
+        assert_eq!(v592_history_drop_count(64), 0);
+        // 超上限：丢 len - 64。手算 65→1、70→6、128→64、200→136。
+        assert_eq!(v592_history_drop_count(65), 1);
+        assert_eq!(v592_history_drop_count(70), 6);
+        assert_eq!(v592_history_drop_count(128), 64);
+        assert_eq!(v592_history_drop_count(200), 136);
+        // 极值：usize::MAX 不减穿、不 panic，结果 = usize::MAX - 64。
+        assert_eq!(v592_history_drop_count(usize::MAX), usize::MAX - 64);
+        // 与旧内联式逐值一致，且与 trim_history 的条数裁剪结果一致。
+        for len in [0usize, 1, 63, 64, 65, 70, 128, 200, usize::MAX] {
+            let old = if len > HISTORY_CAP { len - HISTORY_CAP } else { 0 };
+            assert_eq!(v592_history_drop_count(len), old, "len={len}");
+        }
+        let mut h: Vec<Value> = (0..65).map(|_| json!({"role": "user", "content": 7})).collect();
+        trim_history(&mut h);
+        assert_eq!(h.len(), 64);
     }
 }

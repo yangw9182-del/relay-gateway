@@ -52,6 +52,7 @@
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 模型热度明细行「请求占比」百分比抽为纯函数 `v587_detail_share_pct`：常规（基数 > 0 且两侧有限）沿用 `req.max(0.0) / pct_base * 100.0` 逐位不变（25 / 100 → 25；1 / 3 → 1 / 3 × 100；−5 / 100 → 0；150 / 100 → 150 不夹上限）；任一输入非有限、基数 ≤ 0 或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 热门调度明细（hot）「成功耗时 P50」秒读数抽为纯函数 `v586_p50_sec`：常规（p50_ms > 0 且有限）沿用 `p50_ms / 1000.0` 逐位不变（1500 → 1.5；250 → 0.25；1000 → 1.0；1 → 0.001；333 → 0.333；调用处 `ok > 0 && p50 > 0` 门槛不变）；p50_ms 非有限（NaN / ±∞）、≤ 0 或商非有限时归 0（不再把 NaN / +∞ 秒数传入「P50 {:.2}s」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.591：低风险纯重构（1 处，2026-12-30）—— 最近调用（calls）行耗时文案抽为纯函数 `v591_calls_ms_txt`：常规（ms 有限，i64 转 f64 恒有限）沿用 `format!("{ms} ms")` 逐字不变（0 → 「0 ms」；250 → 「250 ms」；9999 → 「9999 ms」；负值保持旧式符号如 −1 → 「-1 ms」；i64::MAX → 「9223372036854775807 ms」不夹取）；退化守卫：ms 仅在防御性非有限（`ms as f64` 非有限，常规 i64 不会触发）时归「— ms」，不再拼出「inf ms」。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 热门调度明细（hot）行「承接」占比读数抽为纯函数 `v592_calls_share_txt`：常规（占比有限）沿用 `format!("{:.0}%", pct)` 逐字不变（0.0 → 「0%」；50.0 → 「50%」；100.0 → 「100%」；负有限值保持旧式符号如 −5.0 → 「-5%」）；占比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」；调用处 `ok > 0.0 && pshare > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -867,7 +868,8 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             let pshare = jf(x, "primary_share_pct");
             let p50 = jf(x, "t2s_p50_ms");
             if ok > 0.0 && pshare > 0.0 {
-                txt.push_str(&format!(" · 承接 {pshare:.0}%"));
+                // v0.2.592：承接占比读数改走纯函数 v592_calls_share_txt（常规逐字一致，非有限归「—%」）。
+                txt.push_str(&format!(" · 承接 {}", v592_calls_share_txt(pshare)));
             }
             if ok > 0.0 && p50 > 0.0 {
                 // v0.2.586：P50 秒读数改走纯函数 v586_p50_sec（常规逐位一致，非有限 / ≤ 0 / 商溢出归 0）。
@@ -2572,6 +2574,16 @@ fn v591_calls_ms_txt(ms: i64) -> String {
     format!("{ms} ms")
 }
 
+/// v0.2.592：热门调度明细（hot）行「承接」占比读数文案 —— 常规（pct 有限）沿用 `format!("{:.0}%", pct)` 逐字不变
+/// （0.0 → 「0%」；50.0 → 「50%」；100.0 → 「100%」；负有限值保持旧式符号如 −5.0 → 「-5%」）；
+/// 退化守卫：pct 非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」。
+fn v592_calls_share_txt(pct: f64) -> String {
+    if !pct.is_finite() {
+        return "—%".to_string();
+    }
+    format!("{pct:.0}%")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3834,5 +3846,26 @@ mod tests {
         // i64 转 f64 恒有限：极端值也走正常分支，不触发守卫。
         assert!((i64::MAX as f64).is_finite());
         assert!((i64::MIN as f64).is_finite());
+    }
+
+    #[test]
+    fn v592_calls_share_txt_branches() {
+        // 常规：有限占比沿用 `format!("{:.0}%", pct)`。
+        assert_eq!(v592_calls_share_txt(0.0), "0%");
+        assert_eq!(v592_calls_share_txt(50.0), "50%");
+        assert_eq!(v592_calls_share_txt(100.0), "100%");
+        assert_eq!(v592_calls_share_txt(12.6), "13%");
+        assert_eq!(v592_calls_share_txt(25.0), "25%");
+        // 与旧内联式逐字一致（有限输入）：`format!("{:.0}%", p)`。
+        for &p in &[0.0_f64, 1.0, 12.5, 25.0, 50.0, 75.0, 100.0, 125.0, -5.0, -0.4] {
+            let old = format!("{p:.0}%");
+            assert_eq!(v592_calls_share_txt(p), old);
+        }
+        // 负有限值保持旧式符号（不夹取）。
+        assert_eq!(v592_calls_share_txt(-5.0), "-5%");
+        // 非有限守卫：NaN / ±∞ 归「—%」（旧版会拼出「NaN% / inf%」）。
+        assert_eq!(v592_calls_share_txt(f64::NAN), "—%");
+        assert_eq!(v592_calls_share_txt(f64::INFINITY), "—%");
+        assert_eq!(v592_calls_share_txt(f64::NEG_INFINITY), "—%");
     }
 }

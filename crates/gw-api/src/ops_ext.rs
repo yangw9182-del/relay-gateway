@@ -2,6 +2,7 @@
 //! 跨 CLI 统一会话查看器（~/.claude + ~/.codex + ~/.opencode）、CI/CD OIDC 换取短效 ck_ Key、OTLP 上报。
 //!
 //! v0.2.541：OIDC JWT 严格要求恰好三段且各段非空；`exp` 浮点越过 u64 上限时显式饱和到 `u64::MAX`。
+//! v0.2.592：本机会话扫描的条数上限夹紧抽成纯函数 `v592_session_scan_limit`（0→1，超 100→100，无 panic）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -328,8 +329,19 @@ pub fn scan_local_sessions(limit: usize) -> Vec<Value> {
             .and_then(Value::as_u64)
             .cmp(&a.get("modified").and_then(Value::as_u64))
     });
-    items.truncate(limit.clamp(1, 100));
+    // v0.2.592：夹紧口径抽到 v592_session_scan_limit，常规输入与旧内联 clamp(1, 100) 一致。
+    items.truncate(v592_session_scan_limit(limit));
     items
+}
+
+/// v0.2.592：`scan_local_sessions` 的条数上限夹紧 —— 等价于 `limit.clamp(1, 100)`。
+/// 任何 `usize`（0 / 超界 / 极值）都落在 `[1, 100]`，不会 panic 也不会回绕。
+fn v592_session_scan_limit(limit: usize) -> usize {
+    match limit {
+        0 => 1,
+        n if n > 100 => 100,
+        n => n,
+    }
 }
 
 fn collect_jsonl(dir: &Path, agent: &str, out: &mut Vec<Value>, depth: usize) {
@@ -794,5 +806,27 @@ mod tests {
         assert_eq!(oidc_exp_unix(&json!("  \u{feff} ")), None);
         // 数字形式 exp 不受影响。
         assert_eq!(oidc_exp_unix(&json!(4102444800u64)), Some(4102444800));
+    }
+
+    // ---------- v0.2.592：本机会话扫描条数上限夹紧 ----------
+    #[test]
+    fn v592_session_scan_limit_branches() {
+        // 常规区间 [1, 100] 原样返回，与旧内联 `limit.clamp(1, 100)` 一致。
+        assert_eq!(v592_session_scan_limit(1), 1);
+        assert_eq!(v592_session_scan_limit(2), 2);
+        assert_eq!(v592_session_scan_limit(50), 50);
+        assert_eq!(v592_session_scan_limit(99), 99);
+        assert_eq!(v592_session_scan_limit(100), 100);
+        // 下界 0 → 1；上界 101 及以上 → 100。
+        assert_eq!(v592_session_scan_limit(0), 1);
+        assert_eq!(v592_session_scan_limit(101), 100);
+        assert_eq!(v592_session_scan_limit(120), 100);
+        assert_eq!(v592_session_scan_limit(1000), 100);
+        // 极值：usize::MAX 不回绕、不 panic，封顶 100。
+        assert_eq!(v592_session_scan_limit(usize::MAX), 100);
+        // 与旧内联写法逐值一致。
+        for l in [0usize, 1, 2, 99, 100, 101, 120, 9999, usize::MAX] {
+            assert_eq!(v592_session_scan_limit(l), l.clamp(1, 100));
+        }
     }
 }

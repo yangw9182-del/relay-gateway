@@ -10,6 +10,7 @@
 //!
 //! v0.2.571：`callhist_config.json` 入口抽成 `parse_callhist_config`，先剥前导 UTF-8 BOM
 //! 并 trim 判空（带 BOM 的合法配置不再被误判为损坏/回落默认关闭）；无 BOM 逐字节沿用旧行为。
+//! v0.2.592：明细查询的 `offset` 转 SQLite `i64` 抽成纯函数 `v592_offset_as_i64`（超上限饱和到 `i64::MAX`，不再回绕）。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -398,7 +399,8 @@ impl CallHistStore {
 
         let limit = p.limit.clamp(1, 500) as i64;
         // usize::MAX 直接 as i64 会回绕成 -1；先饱和到 i64::MAX。
-        let offset = p.offset.min(i64::MAX as usize) as i64;
+        // v0.2.592：饱和口径抽到 v592_offset_as_i64，常规值逐值不变。
+        let offset = v592_offset_as_i64(p.offset);
         let rows: Vec<Value> = {
             let sql = format!(
                 "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
@@ -450,7 +452,8 @@ impl CallHistStore {
         let args = bind_refs(&binds);
         let limit = p.limit.clamp(1, 50_000) as i64;
         // usize::MAX 直接 as i64 会回绕成 -1；先饱和到 i64::MAX（与 query 一致）。
-        let offset = p.offset.min(i64::MAX as usize) as i64;
+        // v0.2.592：复用 v592_offset_as_i64，query 与 export 同一口径。
+        let offset = v592_offset_as_i64(p.offset);
         let sql = format!(
             "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
              FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
@@ -675,6 +678,13 @@ fn open_ro(db_path: &Path) -> Result<Connection, String> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(|e| format!("打开 call_history.db 失败: {e}"))
+}
+
+/// v0.2.592：把明细查询 / CSV 导出的 `offset` 饱和转换为 SQLite `i64`。
+/// 与旧内联式 `p.offset.min(i64::MAX as usize) as i64` 逐值一致；超大值封顶 `i64::MAX`
+/// 而非回绕成负数（SQLite 把负 OFFSET 当 0，会悄悄返回第一页）。
+fn v592_offset_as_i64(offset: usize) -> i64 {
+    offset.min(i64::MAX as usize) as i64
 }
 
 /// v0.2.511：调用历史 summary 的成功率/失败率百分比（0–100，1 位小数）。
@@ -2071,5 +2081,27 @@ mod tests {
         let sorted = [10u64, 20, 30, 40, 50];
         assert_eq!(nearest_rank_pct(&sorted, 50.0), sorted[v583_nearest_rank_index(5, 50.0)]);
         assert_eq!(nearest_rank_pct(&sorted, 50.0), 30);
+    }
+
+    // ---------- v0.2.592：分页 / 导出 offset 饱和转 i64 ----------
+    #[test]
+    fn v592_offset_as_i64_branches() {
+        // 常规值：0 仍是 0，正整数原样（offset=0 时 SQL 与旧行为一致）。
+        assert_eq!(v592_offset_as_i64(0), 0i64);
+        assert_eq!(v592_offset_as_i64(1), 1i64);
+        assert_eq!(v592_offset_as_i64(100), 100i64);
+        assert_eq!(v592_offset_as_i64(50_000), 50_000i64);
+        // 边界：64 位下 i64::MAX 原样，MAX+1 及以上封顶 i64::MAX（绝不回绕成负）。
+        if usize::BITS >= 64 {
+            assert_eq!(v592_offset_as_i64(i64::MAX as usize), i64::MAX);
+            assert_eq!(v592_offset_as_i64(i64::MAX as usize + 1), i64::MAX);
+        }
+        // 极值：usize::MAX 在 64 位直转会得 -1，这里必须饱和到 i64::MAX，恒为正。
+        assert_eq!(v592_offset_as_i64(usize::MAX), i64::MAX);
+        assert!(v592_offset_as_i64(usize::MAX) > 0);
+        // 与旧内联式 `offset.min(i64::MAX as usize) as i64` 逐值一致。
+        for o in [0usize, 1, 2, 63, 64, 1000, 1_000_000, usize::MAX] {
+            assert_eq!(v592_offset_as_i64(o), o.min(i64::MAX as usize) as i64);
+        }
     }
 }

@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.592：图表第九十六轮低风险打磨（复核 v0.2.591 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.591 未回退：v591_pill_bud（约 L4297）仍在原位、行为不变；
+//! - 富空态圆角图标底板圆角抽成纯函数 v592_empty_tile_cr（约 L4315）：round((tile_sz × 12 ÷ 44).clamp(4, 12)) 转 u8；
+//!   tile_sz 非有限、中间量 / 舍入结果非有限或负值（旧式负 tile_sz 夹到下限 4）回落 4（旧式 NaN 经 round / clamp 透传后饱和转 u8 得 0）；
+//!   常规有限输入（含 16 / 44 两端）与 empty_state_rich 旧内联 `(tile_sz * 12.0 / 44.0).round().clamp(4.0, 12.0) as u8` 逐位一致；
+//! - 新增纯逻辑单测 1 项 v592_empty_tile_cr_branches，不引入 egui 运行期依赖。
 //! v0.2.591：图表第九十五轮低风险打磨（复核 v0.2.590 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.590 未回退：v590_stat_strip_spent（约 L4274）仍在原位、行为不变；
 //! - 柱状图（vbar）峰值柱顶常驻胶囊标签截断预算抽成纯函数 v591_pill_bud（约 L4297）：max(pill_w − 6, 8)；
@@ -4302,6 +4308,22 @@ fn v591_pill_bud(pill_w: f32) -> f32 {
     if b.is_finite() { b } else { 8.0 }
 }
 
+/// v0.2.592：富空态圆角图标底板圆角（纯逻辑，便于极窄底板 / 退化输入回归）——
+/// round((tile_sz × 12 ÷ 44).clamp(4, 12)) 转 u8（先除后舍入再夹紧，与旧内联次序一致）；
+/// tile_sz 非有限、负值、中间量 / 舍入结果非有限回落 4（旧式 NaN 经 round / clamp 透传后 as u8 饱和为 0，负值夹到下限 4）；
+/// 常规有限输入（含 tile_sz 16 / 44 两端）与 empty_state_rich 旧内联 `(tile_sz * 12.0 / 44.0).round().clamp(4.0, 12.0) as u8` 逐位一致。
+fn v592_empty_tile_cr(tile_sz: f32) -> u8 {
+    if !tile_sz.is_finite() || tile_sz < 0.0 {
+        return 4;
+    }
+    let p = tile_sz * 12.0 / 44.0;
+    if !p.is_finite() {
+        return 4;
+    }
+    let r = p.round().clamp(4.0, 12.0);
+    if r.is_finite() { r as u8 } else { 4 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -4387,7 +4409,8 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let tile_sz = empty_tile_sz(rect.width());
     empty_backdrop(p, rect, col, top + 21.0);
     let tile = Rect::from_center_size(Pos2::new(cx, top + 21.0), Vec2::splat(tile_sz));
-    let tile_cr = (tile_sz * 12.0 / 44.0).round().clamp(4.0, 12.0) as u8;
+    // v0.2.592：底板圆角走纯函数 v592_empty_tile_cr（常规有限输入逐位一致；非有限 / 负值回落 4）。
+    let tile_cr = v592_empty_tile_cr(tile_sz);
     pt::glow(p, tile, tile_cr, col.accent, if dark { 0.30 } else { 0.18 }, 14);
     pt::shadow(p, tile, tile_cr, [0, 3], 8, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.12 }));
     pt::grad_rect_v(p, tile.shrink(0.5), pt::a(col.accent, if dark { 0.22 } else { 0.13 }), pt::a(col.accent, if dark { 0.10 } else { 0.06 }));
@@ -6606,5 +6629,31 @@ mod tests {
         // pill_w = f32::MIN_POSITIVE → 极小 − 6 = −6.0 夹 8.0。
         assert_eq!(v591_pill_bud(f32::MAX), f32::MAX);
         assert_eq!(v591_pill_bud(f32::MIN_POSITIVE), 8.0);
+    }
+
+    #[test]
+    fn v592_empty_tile_cr_branches() {
+        // v592_empty_tile_cr：常规有限 —— tile_sz 44 → 44×12/44 = 12.0 → 12；tile_sz 16 → 192/44 = 4.3636… → 4；
+        // tile_sz 22 → 264/44 = 6.0 → 6；tile_sz 20 → 240/44 = 5.4545… → 5；tile_sz 33 → 396/44 = 9.0 → 9。
+        assert_eq!(v592_empty_tile_cr(44.0), 12);
+        assert_eq!(v592_empty_tile_cr(16.0), 4);
+        assert_eq!(v592_empty_tile_cr(22.0), 6);
+        assert_eq!(v592_empty_tile_cr(20.0), 5);
+        assert_eq!(v592_empty_tile_cr(33.0), 9);
+        // 下限 / 越界：tile_sz 0 → 0 夹到 4；tile_sz 10 → 2.727… 夹到 4；tile_sz 80 → 21.818… 夹到 12；tile_sz 100 → 12。
+        assert_eq!(v592_empty_tile_cr(0.0), 4);
+        assert_eq!(v592_empty_tile_cr(10.0), 4);
+        assert_eq!(v592_empty_tile_cr(80.0), 12);
+        assert_eq!(v592_empty_tile_cr(100.0), 12);
+        // 负值：tile_sz −44 → −12 夹到 4（旧式同样夹 4，不再出现饱和 u8 0）。
+        assert_eq!(v592_empty_tile_cr(-44.0), 4);
+        assert_eq!(v592_empty_tile_cr(-1.0), 4);
+        // 非有限：NaN / +Inf / −Inf 一律回落 4（旧式 NaN 经 round / clamp 透传后 as u8 得 0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v592_empty_tile_cr(v), 4);
+        }
+        // 极值有限：tile_sz = f32::MAX → ×12 溢出 +Inf，回落 4；tile_sz = f32::MIN_POSITIVE → 极小 ×12/44 → 5e-39 round 0 夹 4。
+        assert_eq!(v592_empty_tile_cr(f32::MAX), 4);
+        assert_eq!(v592_empty_tile_cr(f32::MIN_POSITIVE), 4);
     }
 }

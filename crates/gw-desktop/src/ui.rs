@@ -58,6 +58,7 @@
 //! - v0.2.589：低风险纯重构（1 处，2026-12-30）—— 访问令牌剩余有效期紧凑文案抽为纯函数 `v589_token_rem_txt`：常规（rem > 0）沿用旧内联分支逐字不变（rem == 0 → 「已过期」；rem ≥ 3600 → 「剩余 {h}h{m}m」如 3661 → 「剩余 1h1m」、7200 → 「剩余 2h0m」；1 ≤ rem < 3600 → 「剩余 {m}m」如 59 → 「剩余 0m」、1800 → 「剩余 30m」）；守卫仅在 rem == 0（≤ 0 语义，u64 无负值）或极端大值（rem / 3600 超出 9999 小时即 ≥ 36_000_000 秒，防超长小时数撑破徽章）时归「已过期」，常规输入（< 36_000_000 秒）逐字不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.590：低风险纯重构（1 处，2026-12-30）—— 生态页「按来源统计」行占比百分比抽为纯函数 `v590_byp_meta_pct`：常规（请求数有限、分母 > 0 且有限）沿用 `rq as f32 / total_req * 100.0` 逐位不变（5 / 20 → 25.0；1 / 3 → 1 / 3 × 100；3 / 8 → 37.5；0 / 10 → 0.0；−5 / 100 → −5.0 不夹取）；分母 ≤ 0 或非有限（NaN / ±∞）、请求数非有限或商 / 积溢出 ±∞ 时归 0（不再把 NaN / +∞ 百分比传入「N 次 · x%」元信息与悬停提示）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.591：低风险纯重构（1 处，2026-12-30）—— 账号运维「冷却中」KPI 副标题占比文案抽为纯函数 `v591_acct_share_txt`：常规（百分比有限）沿用 `format!("占比 {:.1}%", p)` 逐字不变（0.0 → 「占比 0.0%」；12.34 → 「占比 12.3%」；99.95 → 「占比 100.0%」；100.0 → 「占比 100.0%」；负有限值保持旧式符号如 −5.0 → 「占比 -5.0%」）；百分比非有限（NaN / ±∞，旧版 +∞ 会拼出「占比 inf%」）时归「占比 —」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 国家 / 地区分布行占比读数文案抽为纯函数 `v592_geo_share_pct_txt`：常规（百分比有限）沿用 `format!("{:.1}%", pct)` 逐字不变（0.0 → 「0.0%」；25.0 → 「25.0%」；37.5 → 「37.5%」；100.0 → 「100.0%」；负有限值保持旧式符号如 −5.0 → 「-5.0%」）；百分比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4696,6 +4697,16 @@ fn v591_acct_share_txt(pct: f64) -> String {
     format!("占比 {pct:.1}%")
 }
 
+/// v0.2.592：国家 / 地区分布行占比读数文案 —— 常规（pct 有限）沿用 `format!("{:.1}%", pct)` 逐字不变
+/// （0.0 → 「0.0%」；25.0 → 「25.0%」；37.5 → 「37.5%」；100.0 → 「100.0%」；负有限值保持旧式符号如 −5.0 → 「-5.0%」）；
+/// 退化守卫：pct 非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」。
+fn v592_geo_share_pct_txt(pct: f32) -> String {
+    if !pct.is_finite() {
+        return "—%".to_string();
+    }
+    format!("{pct:.1}%")
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -9141,7 +9152,8 @@ impl NativeApp {
                             ui.painter().circle_filled(tip, 1.4, Color32::from_white_alpha(if col.dark { 190 } else { 220 }));
                             // v0.2.580：行占比走纯函数 v580_geo_share_pct（常规与旧式逐位一致，非有限 / 合计 ≤ 0 归 0）。
                             let share_pct = v580_geo_share_pct(n as f32, sumn);
-                            ui.label(RichText::new(format!("{:.1}%", share_pct)).size(11.5).color(col.muted).monospace())
+                            // v0.2.592：占比读数改走纯函数 v592_geo_share_pct_txt（常规逐字一致，非有限归「—%」）。
+                            ui.label(RichText::new(v592_geo_share_pct_txt(share_pct)).size(11.5).color(col.muted).monospace())
                                 .on_hover_text(format!("占全部样本的比例：{:.1}%（{} / {}）", share_pct, group_num(n), group_num(sumn as i64)));
                             row_end(ui);
                         }
@@ -13555,5 +13567,26 @@ mod tests {
         assert_eq!(v591_acct_share_txt(f64::NAN), "占比 —");
         assert_eq!(v591_acct_share_txt(f64::INFINITY), "占比 —");
         assert_eq!(v591_acct_share_txt(f64::NEG_INFINITY), "占比 —");
+    }
+
+    #[test]
+    fn v592_geo_share_pct_txt_branches() {
+        // 常规：有限 f32 百分比沿用 `format!("{:.1}%", pct)`。
+        assert_eq!(v592_geo_share_pct_txt(0.0), "0.0%");
+        assert_eq!(v592_geo_share_pct_txt(25.0), "25.0%");
+        assert_eq!(v592_geo_share_pct_txt(37.5), "37.5%");
+        assert_eq!(v592_geo_share_pct_txt(100.0), "100.0%");
+        assert_eq!(v592_geo_share_pct_txt(33.333_332_f32), "33.3%");
+        // 与旧内联式逐字一致（有限输入）：`format!("{:.1}%", pct)`。
+        for &p in &[0.0_f32, 0.04, 1.0, 12.26, 12.34, 66.66, 99.94, 99.96, 125.0, -5.0, -0.04] {
+            let old = format!("{p:.1}%");
+            assert_eq!(v592_geo_share_pct_txt(p), old);
+        }
+        // 负有限值保持旧式符号（不夹取）。
+        assert_eq!(v592_geo_share_pct_txt(-5.0), "-5.0%");
+        // 非有限守卫：NaN / ±∞ 归「—%」（旧版会拼出「NaN% / inf%」）。
+        assert_eq!(v592_geo_share_pct_txt(f32::NAN), "—%");
+        assert_eq!(v592_geo_share_pct_txt(f32::INFINITY), "—%");
+        assert_eq!(v592_geo_share_pct_txt(f32::NEG_INFINITY), "—%");
     }
 }
