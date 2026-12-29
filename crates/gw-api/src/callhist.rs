@@ -2053,7 +2053,8 @@ mod tests {
         assert_eq!(v583_nearest_rank_index(5, 0.0), 0);
         assert_eq!(v583_nearest_rank_index(5, -3.0), 0);
         assert_eq!(v583_nearest_rank_index(5, 100.0), 4);
-        assert_eq!(v583_nearest_rank_index(5, f64::INFINITY), 4);
+        // +Inf 先被非有限守卫拦下回退 0（不是 >=100 的末位分支）。
+        assert_eq!(v583_nearest_rank_index(5, f64::INFINITY), 0);
         assert_eq!(v583_nearest_rank_index(0, 50.0), 0);
         assert_eq!(v583_nearest_rank_index(1, 50.0), 0);
         // 逐位对照原式：有限 (0,100) 区间内与旧公式一致。
