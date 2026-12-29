@@ -4608,6 +4608,17 @@ fn v584_conn_pct(n: i64, total: i64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.585：模型概览「拼写别名」KPI 平均每模型别名数（别名合计 / 模型总数，f64）—— 常规（模型数 > 0）
+/// 沿用 `sum as f64 / total as f64` 逐位不变（7 / 2 → 3.5；5 / 4 → 1.25；0 / 3 → 0.0；1 / 3 → 1 / 3）；
+/// 模型数 ≤ 0（旧闭包直接回退 0.0，不除零）或商非有限（极大合计 / 极小除数溢出）时归 0。
+fn v585_avg_spell_per_model(sum: i64, total: i64) -> f64 {
+    if total <= 0 {
+        return 0.0;
+    }
+    let v = sum as f64 / total as f64;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -7517,7 +7528,8 @@ impl NativeApp {
             }
         }
         let total_models = all_rows.len() as i64;
-        let avg_spell = if total_models > 0 { spell_sum as f64 / total_models as f64 } else { 0.0 };
+        // v0.2.585：平均别名数改走纯函数 v585_avg_spell_per_model（常规逐位一致，总数 ≤ 0 / 商非有限归 0）。
+        let avg_spell = v585_avg_spell_per_model(spell_sum, total_models);
         // v0.2.535：模型列表尚未返回（data 为空）时四格 KPI 主数字改「—」、副标题统一标加载中，不再显示「0 / 暂无敏感暴露」这类看似真实的读数（与签到中心 / 监控 / 调用历史未加载占位同口径）。
         let models_loaded = !data.is_null();
         ui.columns(4, |cols| {
@@ -13268,5 +13280,34 @@ mod tests {
         // i64::MAX / 1 * 100 仍有限（约 9.223e20），不触发非有限守卫；1 / 1e18 → 1e-16 有限。
         assert_eq!(v584_conn_pct(i64::MAX, 1), i64::MAX as f64 * 100.0);
         assert_eq!(v584_conn_pct(1, 1_000_000_000_000_000_000), 1.0e-16);
+    }
+
+    #[test]
+    fn v585_avg_spell_per_model_branches() {
+        // 常规：7 / 2 → 3.5；5 / 4 → 1.25；0 / 3 → 0；1 / 3 → 1 / 3 精确商；6 / 4 → 1.5。
+        assert_eq!(v585_avg_spell_per_model(7, 2), 3.5);
+        assert_eq!(v585_avg_spell_per_model(5, 4), 1.25);
+        assert_eq!(v585_avg_spell_per_model(0, 3), 0.0);
+        assert_eq!(v585_avg_spell_per_model(1, 3), 1.0_f64 / 3.0);
+        assert_eq!(v585_avg_spell_per_model(6, 4), 1.5);
+        // 与旧闭包逐位一致（total > 0）：`sum as f64 / total as f64`。
+        for &(s, t) in &[(1_i64, 1_i64), (2, 3), (99, 100), (17, 23), (1000, 7), (i64::MAX, 2), (i64::MIN, 2), (i64::MAX, i64::MAX)] {
+            let old = s as f64 / t as f64;
+            assert_eq!(v585_avg_spell_per_model(s, t), old);
+        }
+        // 负合计保持旧式符号（不夹取）。
+        assert_eq!(v585_avg_spell_per_model(-2, 4), -0.5);
+        // 总数 ≤ 0 → 0（与旧闭包 `if total_models > 0 { … } else { 0.0 }` 一致，不除零）。
+        assert_eq!(v585_avg_spell_per_model(0, 0), 0.0);
+        assert_eq!(v585_avg_spell_per_model(5, 0), 0.0);
+        assert_eq!(v585_avg_spell_per_model(5, -4), 0.0);
+        assert_eq!(v585_avg_spell_per_model(i64::MIN, -1), 0.0);
+        // 极值：i64::MAX / 1 → i64::MAX as f64（约 9.22e18，有限），与旧式逐位一致。
+        assert_eq!(v585_avg_spell_per_model(i64::MAX, 1), i64::MAX as f64);
+        assert_eq!(v585_avg_spell_per_model(i64::MIN, 1), i64::MIN as f64);
+        // i64::MAX as f64 = 2^63，i64::MAX / i64::MAX → 1.0（商有限）。
+        assert_eq!(v585_avg_spell_per_model(i64::MAX, i64::MAX), 1.0);
+        // 1 / i64::MAX → 2^-63（次正规以上，有限非零）。
+        assert_eq!(v585_avg_spell_per_model(1, i64::MAX), 1.0 / 9223372036854775808.0);
     }
 }

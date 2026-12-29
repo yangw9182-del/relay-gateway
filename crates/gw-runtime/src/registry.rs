@@ -682,6 +682,14 @@ fn clean_model_rule(raw: &str) -> Option<&str> {
     }
 }
 
+/// v0.2.585：替换配置时的组数骤降守卫（旧 `old_n >= 200 && new_n * 100 < old_n * 98`）。
+///
+/// 常规有限组数与原式逐位一致；两侧乘法改为饱和乘，避免极端组数在 debug 下溢出 panic
+/// （饱和后 `new_n` 侧先到 `usize::MAX`，不会误判为骤降）。
+fn v585_groups_dropped(old_n: usize, new_n: usize) -> bool {
+    old_n >= 200 && new_n.saturating_mul(100) < old_n.saturating_mul(98)
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -1050,7 +1058,8 @@ impl Registry {
         let new_n = cfg.groups.len();
         // 旧快照的组 Value 树已丢弃，只能数一下视图 + 解析失败残条
         let old_n = cur.raw_groups;
-        if old_n >= 200 && new_n * 100 < old_n * 98 {
+        // v0.2.585：走纯函数 v585_groups_dropped（饱和乘防溢出，常规组数口径不变）。
+        if v585_groups_dropped(old_n, new_n) {
             anyhow::bail!(
                 "拒绝写入配置：组数从 {old_n} 掉到 {new_n}，疑似配置被读残"
             );
@@ -1443,5 +1452,27 @@ mod tests {
         assert_eq!(clean_model_rule("\u{feff}   "), None);
         // 只剥一个前导 BOM，中间出现的 BOM 原样保留。
         assert_eq!(clean_model_rule("a\u{feff}b"), Some("a\u{feff}b"));
+    }
+
+    // ---- v0.2.585：v585_groups_dropped 组数骤降守卫（饱和乘，边界手算） ----
+    #[test]
+    fn v585_groups_dropped_matches_inline_and_guards_edges() {
+        // old_n < 200 永不拦截。
+        assert!(!v585_groups_dropped(199, 1));
+        assert!(!v585_groups_dropped(0, 0));
+        // 200 组门槛：200 → 196（19600 == 19600，未小于 98%）放行；200 → 195 拦截。
+        assert!(!v585_groups_dropped(200, 196));
+        assert!(v585_groups_dropped(200, 195));
+        // 1000 → 980 恰好 98% 放行；→ 979 拦截。
+        assert!(!v585_groups_dropped(1000, 980));
+        assert!(v585_groups_dropped(1000, 979));
+        // 清空全部组（new_n=0）在 old_n>=200 时必拦截。
+        assert!(v585_groups_dropped(200, 0));
+        // 组数增长/持平不拦截。
+        assert!(!v585_groups_dropped(200, 200));
+        assert!(!v585_groups_dropped(200, 1000));
+        // 极值：usize::MAX 侧饱和后不误判（usize::MAX >= 200 但 new 侧也饱和到 MAX）。
+        assert!(!v585_groups_dropped(usize::MAX, usize::MAX));
+        assert!(!v585_groups_dropped(usize::MAX, usize::MAX / 2));
     }
 }

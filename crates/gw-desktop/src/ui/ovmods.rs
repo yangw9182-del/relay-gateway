@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.585：图表第八十九轮低风险打磨（复核 v0.2.584 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.584 未回退：v584_legend_fail_x（约 L2112）仍在原位、行为不变；
+//! - traffic 环形图区可用高抽成纯函数 v585_ring_area_h：
+//!   max(body_h − foot_h, 40)；body_h / foot_h 任一非有限或结果非有限回落 40px
+//!   （旧式 NaN 经 max 透传 NaN 区高进 cyc / rad / sep_y 落位，+Inf 卡高把无限区高带进环形几何）；
+//!   traffic 环形图区高改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v585_ring_area_h_bounds，不引入 egui 运行期依赖。
 //! v0.2.584：图表第八十八轮低风险打磨（复核 v0.2.583 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.583 未回退：v583_detail_foot_y（约 L2099）仍在原位、行为不变；
 //! - health 图例行第四行「失败率」小字横向落位抽成纯函数 v584_legend_fail_x：
@@ -2119,6 +2126,18 @@ fn v584_legend_fail_x(x1: f32, w1: f32, body_max_x: f32, w2: f32) -> f32 {
     if x.is_finite() { x } else { fb }
 }
 
+/// v0.2.585：traffic 环形图区可用高（纯逻辑，便于极矮卡 / 退化输入回归）——
+/// max(body_h − foot_h, 40)；body_h / foot_h 任一非有限或结果非有限回落 40px
+/// （旧式 NaN 经 max 透传 NaN 区高进 cyc / rad / sep_y 落位，+Inf 卡高把无限区高带进环形几何）；
+/// 常规有限输入与 traffic 环形图区旧内联 `(body.height() - foot_h).max(40.0)` 逐位一致。
+fn v585_ring_area_h(body_h: f32, foot_h: f32) -> f32 {
+    if !body_h.is_finite() || !foot_h.is_finite() {
+        return 40.0;
+    }
+    let h = (body_h - foot_h).max(40.0);
+    if h.is_finite() { h } else { 40.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2553,7 +2572,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("活跃均值", if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Blue.c500()),
             ];
             let foot_h = if body.height() >= 96.0 { 20.0 } else { 0.0 };
-            let area_h = (body.height() - foot_h).max(40.0);
+            // v0.2.585：环形图区可用高走纯函数 v585_ring_area_h（常规有限输入逐位不变；非有限回落 40px）。
+            let area_h = v585_ring_area_h(body.height(), foot_h);
             let wide = body.width() >= 300.0 && body.height() >= 96.0;
             // 旁注列宽：宽布局固定 ~126px，中布局吃满环比右剩余宽度（≥ 82px 才显示）。
             // v0.2.566：旁注列宽 / 环半径走纯函数 health_donut_geom（常规逐位一致；非有限回落 104 / 22）。
@@ -5784,5 +5804,35 @@ mod tests {
         assert_eq!(v583_detail_foot_y(f32::MAX, f32::MAX), f32::MAX);
         assert_eq!(v583_detail_foot_y(-f32::MAX, -f32::MAX), -f32::MAX);
         assert_eq!(v583_detail_foot_y(-f32::MAX, 200.0), -f32::MAX);
+    }
+
+    #[test]
+    fn v585_ring_area_h_bounds() {
+        // v585_ring_area_h：常规有限 —— body_h 120、foot_h 20 → 100 原样；body_h 96、foot_h 0 → 96 原样。
+        assert_eq!(v585_ring_area_h(120.0, 20.0), 100.0);
+        assert_eq!(v585_ring_area_h(96.0, 0.0), 96.0);
+        assert_eq!(v585_ring_area_h(100.0, 20.0), 80.0);
+        // 下限：body_h 60、foot_h 20 → 40 恰在下限；body_h 54、foot_h 20 → 34 夹到 40；body_h 40、foot_h 20 → 20 夹到 40。
+        assert_eq!(v585_ring_area_h(60.0, 20.0), 40.0);
+        assert_eq!(v585_ring_area_h(54.0, 20.0), 40.0);
+        assert_eq!(v585_ring_area_h(40.0, 20.0), 40.0);
+        // 小数：body_h 96.5、foot_h 20.25 → 76.25 原样；body_h 60.25、foot_h 20.5 → 39.75 夹到 40。
+        assert!((v585_ring_area_h(96.5, 20.25) - 76.25).abs() < 1e-6);
+        assert!((v585_ring_area_h(60.25, 20.5) - 40.0).abs() < 1e-6);
+        // 零 / 负值：0 / 0 → −0 夹到 40；body_h 40、foot_h −20 → 40 − (−20) = 60 原样。
+        assert_eq!(v585_ring_area_h(0.0, 0.0), 40.0);
+        assert_eq!(v585_ring_area_h(40.0, -20.0), 60.0);
+        // 非有限：body_h / foot_h 任一 NaN 或 ±Inf 一律回落 40px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v585_ring_area_h(v, 20.0), 40.0);
+            assert_eq!(v585_ring_area_h(120.0, v), 40.0);
+            assert_eq!(v585_ring_area_h(v, v), 40.0);
+        }
+        // 极值有限：body_h = f32::MAX、foot_h 20 → MAX − 20 舍入回 MAX 原样；
+        // body_h = f32::MAX、foot_h = −f32::MAX → MAX − (−MAX) = +Inf 溢出，结果非有限回落 40；
+        // body_h = −f32::MAX、foot_h 20 → −MAX − 20 舍入回 −MAX，max(−MAX, 40) = 40。
+        assert_eq!(v585_ring_area_h(f32::MAX, 20.0), f32::MAX);
+        assert_eq!(v585_ring_area_h(f32::MAX, -f32::MAX), 40.0);
+        assert_eq!(v585_ring_area_h(-f32::MAX, 20.0), 40.0);
     }
 }

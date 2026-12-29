@@ -1744,8 +1744,9 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
         .take(6)
         .enumerate()
         .map(|(i, (k, v))| {
+            // v0.2.585：失败占比改走纯函数 v585_fail_share_pct（常规逐位一致，非有限 / 非正 / 商溢出归 0）。
             let txt = if mode == "detail" && total_fail > 0.0 {
-                format!("{} 次 · {:.0}%", fmt_int(*v as i64), v.max(0.0) / total_fail * 100.0)
+                format!("{} 次 · {:.0}%", fmt_int(*v as i64), v585_fail_share_pct(*v, total_fail))
             } else {
                 format!("{} 次", fmt_int(*v as i64))
             };
@@ -2467,6 +2468,21 @@ fn v584_calls_avg_ms(sum_ms: f64, total: usize, fallback: f64) -> f64 {
         return 0.0;
     }
     let v = sum_ms / d;
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.585：失败诊断明细「占失败总数比例」（百分比，不夹上限）—— 常规（总数 > 0 且两侧有限）沿用
+/// `count / total * 100.0` 逐位不变（3 / 12 → 25；1 / 3 → 1 / 3 × 100；1 / 1 → 100；1 / 4 → 25）；
+/// 任一侧非有限、总数 ≤ 0、计数 ≤ 0（调用处每个分类计数恒 > 0，防御性归 0）或商 / 积非有限（极小总数叠乘溢出 ±∞）时归 0。
+fn v585_fail_share_pct(count: f64, total: f64) -> f64 {
+    if !count.is_finite() || !total.is_finite() || total <= 0.0 || count <= 0.0 {
+        return 0.0;
+    }
+    let q = count / total;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q * 100.0;
     if v.is_finite() { v } else { 0.0 }
 }
 
@@ -3521,5 +3537,45 @@ mod tests {
         // 极小正合计 1e-320 / 4 → 有限非负（不 panic、不产生 NaN）。
         let sub = v584_calls_avg_ms(1.0e-320, 4, 0.0);
         assert!(sub.is_finite() && sub >= 0.0 && sub <= 1.0e-320);
+    }
+
+    #[test]
+    fn v585_fail_share_pct_branches() {
+        // 常规：3 / 12 → 25；1 / 3 → 1 / 3 × 100 精确商；1 / 1 → 100；1 / 4 → 25；1 / 8 → 12.5。
+        assert_eq!(v585_fail_share_pct(3.0, 12.0), 25.0);
+        assert_eq!(v585_fail_share_pct(1.0, 3.0), 1.0_f64 / 3.0 * 100.0);
+        assert_eq!(v585_fail_share_pct(1.0, 1.0), 100.0);
+        assert_eq!(v585_fail_share_pct(1.0, 4.0), 25.0);
+        assert_eq!(v585_fail_share_pct(1.0, 8.0), 12.5);
+        // 与旧式逐位一致（两侧 > 0 且有限）：`count / total * 100.0`。
+        for &(c, t) in &[(1.0_f64, 4.0_f64), (3.0, 8.0), (2.0, 5.0), (5.0, 5.0), (7.0, 4.0), (99.0, 100.0), (i64::MAX as f64, i64::MAX as f64)] {
+            let old = c / t * 100.0;
+            assert_eq!(v585_fail_share_pct(c, t), old);
+        }
+        // 超总数不夹上限（与旧式一致，如 2 / 1 → 200）。
+        assert_eq!(v585_fail_share_pct(2.0, 1.0), 200.0);
+        // 总数 ≤ 0 → 0（不除零）。
+        assert_eq!(v585_fail_share_pct(0.0, 0.0), 0.0);
+        assert_eq!(v585_fail_share_pct(1.0, 0.0), 0.0);
+        assert_eq!(v585_fail_share_pct(1.0, -4.0), 0.0);
+        // 计数 ≤ 0 → 0（旧式负计数会得负百分比，调用处计数恒 > 0，防御性归 0）。
+        assert_eq!(v585_fail_share_pct(0.0, 5.0), 0.0);
+        assert_eq!(v585_fail_share_pct(-1.0, 5.0), 0.0);
+        // 非有限输入 → 0。
+        assert_eq!(v585_fail_share_pct(f64::NAN, 5.0), 0.0);
+        assert_eq!(v585_fail_share_pct(f64::INFINITY, 5.0), 0.0);
+        assert_eq!(v585_fail_share_pct(f64::NEG_INFINITY, 5.0), 0.0);
+        assert_eq!(v585_fail_share_pct(1.0, f64::NAN), 0.0);
+        assert_eq!(v585_fail_share_pct(1.0, f64::INFINITY), 0.0);
+        assert_eq!(v585_fail_share_pct(1.0, f64::NEG_INFINITY), 0.0);
+        // 极值：f64::MAX / 1 → f64::MAX × 100 溢出 +∞ → 0。
+        assert_eq!(v585_fail_share_pct(f64::MAX, 1.0), 0.0);
+        // f64::MAX / f64::MAX → 1 / 1 × 100 = 100 有限。
+        assert_eq!(v585_fail_share_pct(f64::MAX, f64::MAX), 100.0);
+        // 1 / 1e-308 → 1e308 有限，再 × 100 溢出 +∞ → 0（商 / 积溢出守卫）。
+        assert_eq!(v585_fail_share_pct(1.0, 1.0e-308), 0.0);
+        // 极小正计数 1e-320 / 1 → 1e-320 × 100 仍有限正。
+        let tiny = v585_fail_share_pct(1.0e-320, 1.0);
+        assert!(tiny.is_finite() && tiny > 0.0 && tiny <= 1.0e-318);
     }
 }

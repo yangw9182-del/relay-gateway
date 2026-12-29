@@ -173,12 +173,22 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// v0.2.585：礼貌抖动延迟（毫秒）——旧内联式 `min_ms + (entropy % span_ms.max(1))`。
+///
+/// 常规有限输入与原式逐位一致；`span_ms == 0` 时取 1 防除零（余数恒 0）；
+/// 加法改饱和加，`min_ms` 接近 `u64::MAX` 时不再溢出 panic。
+fn v585_jitter_delay(min_ms: u64, span_ms: u64, entropy: u64) -> u64 {
+    let span = span_ms.max(1);
+    min_ms.saturating_add(entropy % span)
+}
+
 async fn polite_jitter_ms(min_ms: u64, span_ms: u64) {
     let entropy = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(17);
-    let delay = min_ms + (entropy % span_ms.max(1));
+    // v0.2.585：走纯函数 v585_jitter_delay（span 0 守卫 + 饱和加）。
+    let delay = v585_jitter_delay(min_ms, span_ms, entropy);
     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
 }
 
@@ -2131,5 +2141,27 @@ mod tests {
         // 常规无空白输入结果不变。
         assert!(is_safe_campaign_id("x-y_z09"));
         assert!(!is_safe_campaign_id(""));
+    }
+
+    // ---- v0.2.585：v585_jitter_delay 抖动延迟（span 0 守卫 + 饱和加） ----
+    #[test]
+    fn v585_jitter_delay_matches_inline_and_guards_edges() {
+        // 手算：220 + (450 % 200) = 220 + 50 = 270。
+        assert_eq!(v585_jitter_delay(220, 200, 450), 270);
+        // entropy < span 时余数即 entropy：220 + 0 = 220，220 + 199 = 419。
+        assert_eq!(v585_jitter_delay(220, 200, 0), 220);
+        assert_eq!(v585_jitter_delay(220, 200, 199), 419);
+        // entropy == span 时余数 0，回到 min_ms。
+        assert_eq!(v585_jitter_delay(220, 200, 200), 220);
+        // span_ms == 0 按 1 取余：余数恒 0，结果就是 min_ms。
+        assert_eq!(v585_jitter_delay(100, 0, 12_345), 100);
+        // span_ms == 1 同样余数恒 0。
+        assert_eq!(v585_jitter_delay(0, 1, 7), 0);
+        // 极值：u64::MAX % 900 = (2^64-1) % 900 = 15，950 + 15 = 965 不溢出（与旧式逐位一致）。
+        assert_eq!(v585_jitter_delay(950, 900, u64::MAX), 965);
+        // min_ms 接近上限时饱和到 u64::MAX 而非溢出回绕：MAX + (900 % 900=0) = MAX。
+        assert_eq!(v585_jitter_delay(u64::MAX, 900, 900), u64::MAX);
+        // MAX + (5 % 3=2) 饱和到 u64::MAX。
+        assert_eq!(v585_jitter_delay(u64::MAX, 3, 5), u64::MAX);
     }
 }

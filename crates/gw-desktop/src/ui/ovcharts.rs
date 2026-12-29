@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.585：图表第八十九轮低风险打磨（复核 v0.2.584 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.584 未回退：v584_vbar_val_fit_w（约 L4136）仍在原位、行为不变；
+//! - 折线图悬停读数行截断预算抽成纯函数 v585_line_tip_budget：
+//!   max(tw − 8, 8)；tw 非有限或结果非有限回落 8px
+//!   （旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 浮层宽把无限预算带进读数截断）；
+//!   折线图悬停读数行改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v585_line_tip_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.584：图表第八十八轮低风险打磨（复核 v0.2.583 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.583 未回退：v583_line_tip_w（约 L4116）仍在原位、行为不变；
 //! - 柱状图（vbar）普通柱顶小读数截断预算抽成纯函数 v584_vbar_val_fit_w：
@@ -3585,7 +3592,8 @@ fn line_chart_impl(
             let tw = v583_line_tip_w(rect.width(), pt::tw(p, &txt, &f));
             // v0.2.537：极窄浮层（tw ≤ 20px 时读数预算 tw − 8 ≤ 12px）下 fit_text 保底「单字 + …」约 21px 仍会越出浮层右缘 →
             // 读数按实测宽复检，仍超预算则省略读数（浮层胶囊保留）；常规宽度（读数预算 ≥ 21px 且截断结果放得下）像素不变。
-            let tip_budget = (tw - 8.0).max(8.0);
+            // v0.2.585：读数行截断预算走纯函数 v585_line_tip_budget（常规有限输入逐位不变；非有限回落 8px）。
+            let tip_budget = v585_line_tip_budget(tw);
             let txt_raw = super::ov::fit_text(p, &txt, tip_budget, &f);
             let txt: String = if pt::tw(p, &txt_raw, &f) <= tip_budget { txt_raw } else { String::new() };
             // v0.2.520：浮层先夹在 rect 内；仅当 plot 容得下完整浮层时才再收进 plot。
@@ -4139,6 +4147,18 @@ fn v584_vbar_val_fit_w(slot: f32, rect_w: f32) -> f32 {
     }
     let w = (slot - 2.0).min(chart_w_cap(rect_w, 12.0)).max(12.0);
     if w.is_finite() { w } else { 12.0 }
+}
+
+/// v0.2.585：折线图悬停读数浮层内读数行的截断预算（纯逻辑，便于极窄浮层 / 退化输入回归）——
+/// max(tw − 8, 8)；tw 非有限或结果非有限回落 8px
+/// （旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 浮层宽把无限预算带进读数截断）；
+/// 常规有限输入与折线图悬停浮层旧内联 `(tw - 8.0).max(8.0)` 逐位一致。
+fn v585_line_tip_budget(tw: f32) -> f32 {
+    if !tw.is_finite() {
+        return 8.0;
+    }
+    let b = (tw - 8.0).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6209,5 +6229,30 @@ mod tests {
         assert_eq!(v583_line_tip_w(100.0, f32::MAX), 96.0);
         assert_eq!(v583_line_tip_w(f32::MAX, f32::MAX), f32::MAX);
         assert_eq!(v583_line_tip_w(200.0, -f32::MAX), -f32::MAX);
+    }
+
+    #[test]
+    fn v585_line_tip_budget_bounds() {
+        // v585_line_tip_budget：常规有限 —— tw 48 → 48 − 8 = 40 原样；tw 100 → 92。
+        assert_eq!(v585_line_tip_budget(48.0), 40.0);
+        assert_eq!(v585_line_tip_budget(100.0), 92.0);
+        // 下限：tw 24 → 16；tw 16 → 8 恰在下限；tw 10 → 2 夹到 8。
+        assert_eq!(v585_line_tip_budget(24.0), 16.0);
+        assert_eq!(v585_line_tip_budget(16.0), 8.0);
+        assert_eq!(v585_line_tip_budget(10.0), 8.0);
+        // 小数：tw 30.5 → 22.5；tw 16.25 → 8.25 恰过下限。
+        assert!((v585_line_tip_budget(30.5) - 22.5).abs() < 1e-6);
+        assert!((v585_line_tip_budget(16.25) - 8.25).abs() < 1e-6);
+        // 零 / 负宽：tw 0 → −8 夹到 8；tw −10 → −18 夹到 8。
+        assert_eq!(v585_line_tip_budget(0.0), 8.0);
+        assert_eq!(v585_line_tip_budget(-10.0), 8.0);
+        // 非有限：tw NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v585_line_tip_budget(v), 8.0);
+        }
+        // 极值有限：tw = f32::MAX → MAX − 8 舍入回 MAX 原样；
+        // tw = −f32::MAX → −MAX − 8 舍入回 −MAX，max(−MAX, 8) = 8。
+        assert_eq!(v585_line_tip_budget(f32::MAX), f32::MAX);
+        assert_eq!(v585_line_tip_budget(-f32::MAX), 8.0);
     }
 }

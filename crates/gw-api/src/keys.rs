@@ -210,6 +210,17 @@ impl KeyStore {
         }
     }
 
+    /// v0.2.585：子 Key 过期时间戳（`now + ttl_hours * 3600`，全饱和）。
+    ///
+    /// 原内联式：`ttl_hours.filter(|h| *h > 0).map(|h| now.saturating_add(h.saturating_mul(3600)))`。
+    /// 常规输入与原式逐位一致；`None` / `0` 返回 `None`（永不过期），
+    /// 乘法与加法均饱和，`u64::MAX` 级输入不再溢出。
+    fn v585_expires_at(now: u64, ttl_hours: Option<u64>) -> Option<u64> {
+        ttl_hours
+            .filter(|h| *h > 0)
+            .map(|h| now.saturating_add(h.saturating_mul(3600)))
+    }
+
     /// 新建一个分级子 Key，仅在创建返回时吐出一次完整 `token`。
     pub fn create(
         &self,
@@ -243,9 +254,8 @@ impl KeyStore {
             daily_limit,
             // v0.2.509：ttl_hours 极大（如 u64::MAX）时 now + h*3600 会溢出 panic / 回绕；
             // 饱和到 u64::MAX 表示"几乎不过期"，不再在创建时崩溃。
-            expires_at: ttl_hours
-                .filter(|h| *h > 0)
-                .map(|h| now.saturating_add(h.saturating_mul(3600))),
+            // v0.2.585：走纯函数 v585_expires_at（饱和乘加，退化输入 None/0 仍不过期）。
+            expires_at: Self::v585_expires_at(now, ttl_hours),
             used_today: 0,
             day: utc_day(),
             total_reqs: 0,
@@ -726,5 +736,32 @@ mod tests {
         assert_eq!(rec.allowed_groups, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(rec.allowed_models, vec!["gpt-*".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.585：v585_expires_at 饱和乘加与 None/0 守卫 ----
+    #[test]
+    fn v585_expires_at_matches_inline_and_saturates_edges() {
+        // 手算：now=1000, ttl=24 → 1000 + 24*3600 = 87400。
+        assert_eq!(KeyStore::v585_expires_at(1000, Some(24)), Some(87_400));
+        assert_eq!(KeyStore::v585_expires_at(1000, Some(1)), Some(4600));
+        // None / 0 不过期，返回 None。
+        assert_eq!(KeyStore::v585_expires_at(1000, None), None);
+        assert_eq!(KeyStore::v585_expires_at(1000, Some(0)), None);
+        // 乘法溢出饱和到 u64::MAX。
+        assert_eq!(KeyStore::v585_expires_at(1000, Some(u64::MAX)), Some(u64::MAX));
+        // 加法溢出饱和到 u64::MAX（u64::MAX + 3600 → u64::MAX）。
+        assert_eq!(KeyStore::v585_expires_at(u64::MAX, Some(1)), Some(u64::MAX));
+        // 恰好到边界：u64::MAX - 3600 + 3600 = u64::MAX。
+        assert_eq!(
+            KeyStore::v585_expires_at(u64::MAX - 3600, Some(1)),
+            Some(u64::MAX)
+        );
+        // 差 1 字节不再溢出：u64::MAX - 3601 + 3600 = u64::MAX - 1。
+        assert_eq!(
+            KeyStore::v585_expires_at(u64::MAX - 3601, Some(1)),
+            Some(u64::MAX - 1)
+        );
+        // now=0 时就是 h*3600。
+        assert_eq!(KeyStore::v585_expires_at(0, Some(2)), Some(7200));
     }
 }
