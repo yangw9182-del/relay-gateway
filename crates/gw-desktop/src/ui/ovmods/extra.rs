@@ -3406,9 +3406,9 @@ mod tests {
         let huge = v582_fq_alive_pct(1.0e306, 1.0);
         assert!(huge.is_finite());
         assert!((huge / 1.0e308 - 1.0).abs() < 1.0e-12);
-        // 极小正总额 1e-308、alive 1e-307 → 10；alive 1.0 / 1e-308 → 商 1e308、积 +∞ → 0。
+        // 极小正总额 1e-308、alive 1e-307 → 商 10、× 100 = 1000；alive 1.0 / 1e-308 → 商 1e308、积 +∞ → 0。
         let small = v582_fq_alive_pct(1.0e-307, 1.0e-308);
-        assert!((small - 10.0).abs() < 1.0e-9);
+        assert!((small - 1000.0).abs() < 1.0e-9);
         assert_eq!(v582_fq_alive_pct(1.0, 1.0e-308), 0.0);
         // 极小 alive 1e-320 / 总额 1 → 1e-318 → 0（有限，不 panic、不产生 NaN）。
         let tiny = v582_fq_alive_pct(1.0e-320, 1.0);
