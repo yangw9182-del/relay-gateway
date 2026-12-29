@@ -24,6 +24,19 @@ pub fn to_mb(bytes: usize) -> f64 {
     bytes as f64 / BYTES_PER_MIB as f64
 }
 
+/// v0.2.595：`realloc` 字节账增减量（纯函数）。
+///
+/// 增长（`new_size >= old_size`）返回 `(new_size - old_size, 0)`，收缩返回
+/// `(0, old_size - new_size)`；两者互斥，任一为 0 表示该方向不记账。
+/// 与旧内联 `new - l.size()` / `l.size() - new` 在同一分支上逐值一致。
+fn v595_realloc_delta(old_size: usize, new_size: usize) -> (usize, usize) {
+    if new_size >= old_size {
+        (new_size - old_size, 0)
+    } else {
+        (0, old_size - new_size)
+    }
+}
+
 pub fn cur() -> usize {
     CUR.load(Ordering::Relaxed)
 }
@@ -62,10 +75,12 @@ unsafe impl std::alloc::GlobalAlloc for Count {
         let q = unsafe { std::alloc::System.realloc(p, l, new) };
         if !q.is_null() {
             if new >= l.size() {
-                let n = CUR.fetch_add(new - l.size(), Ordering::Relaxed) + (new - l.size());
+                let (add, _) = v595_realloc_delta(l.size(), new);
+                let n = CUR.fetch_add(add, Ordering::Relaxed) + add;
                 PEAK.fetch_max(n, Ordering::Relaxed);
             } else {
-                CUR.fetch_sub(l.size() - new, Ordering::Relaxed);
+                let (_, sub) = v595_realloc_delta(l.size(), new);
+                CUR.fetch_sub(sub, Ordering::Relaxed);
             }
         }
         q
@@ -103,5 +118,44 @@ mod tests {
         assert!(to_mb(peak_now).is_finite());
         assert!(to_mb(cur_now) >= 0.0_f64);
         assert!(to_mb(peak_now) >= 0.0_f64);
+    }
+
+    // ---------- v0.2.595：realloc 字节账增量方向与互斥 ----------
+    #[test]
+    fn v595_realloc_delta_branches() {
+        // 增长：只给 add，sub 恒 0。
+        assert_eq!(v595_realloc_delta(16, 64), (48, 0));
+        assert_eq!(v595_realloc_delta(0, 1), (1, 0));
+        // 等长：两方向均 0（走增长分支，add=0）。
+        assert_eq!(v595_realloc_delta(32, 32), (0, 0));
+        assert_eq!(v595_realloc_delta(0, 0), (0, 0));
+        // 收缩：只给 sub，add 恒 0。
+        assert_eq!(v595_realloc_delta(64, 16), (0, 48));
+        assert_eq!(v595_realloc_delta(1, 0), (0, 1));
+        // 与旧式 `new >= old ? new - old : old - new` 逐值一致，且两分量互斥。
+        let pairs = [
+            (0usize, 0usize),
+            (1, 2),
+            (2, 1),
+            (7, 7),
+            (1024, 4096),
+            (usize::MAX, 0),
+            (0, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ];
+        for (old, new) in pairs {
+            let (add, sub) = v595_realloc_delta(old, new);
+            let legacy = if new >= old {
+                (new - old, 0)
+            } else {
+                (0, old - new)
+            };
+            assert_eq!((add, sub), legacy);
+            assert!(add == 0 || sub == 0, "add={add} sub={sub}");
+        }
+        let delta = v595_realloc_delta(16, 64);
+        let obj = serde_json::json!({ "add": delta.0, "sub": delta.1 });
+        assert_eq!(obj["add"].as_u64(), Some(48));
+        assert_eq!(obj["sub"].as_u64(), Some(0));
     }
 }

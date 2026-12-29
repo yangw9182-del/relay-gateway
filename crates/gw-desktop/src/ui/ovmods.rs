@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.595：图表第九十九轮低风险打磨（复核 v0.2.594 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.594 未回退：v594_hero_top_y（约 L1827）仍在原位、行为不变；
+//! - hero 入口密钥芯片展示文案抽成纯函数 v595_mask_key（约 L1833，调用点约 L819）：空串回落「无密码直连（免 Bearer）」；
+//!   否则按字符数 n 截取首 6 / 尾 4（尾取 skip(n.saturating_sub(4))），n > 10 走「首 6••••尾 4」、否则「首 2 + 尾段」；
+//!   逐字符（非字节）切分保留 Unicode 边界，与 hero 旧内联逐字等价；
+//! - 另新增纯逻辑 1 条 v595_mask_key_branches；测试总数 +1。
 //! v0.2.594：图表第九十八轮低风险打磨（复核 v0.2.593 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.593 未回退：v593_pct1_round（约 L1425）仍在原位、行为不变；
 //! - hero 左侧主块顶缘落位抽成纯函数 v594_hero_top_y（约 L1817，调用点约 L870）：ct + max((bot − btn_area − ct − block_h) × 0.5, 0)；
@@ -810,18 +816,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     // —— 左块：标题 + 状态胶囊 + 地址 / 密钥
     let ep = format!("{}/v1", app.base_url.trim_end_matches('/'));
     let raw_key = app.entry_key.clone();
-    let key_txt = if raw_key.is_empty() {
-        "无密码直连（免 Bearer）".to_string()
-    } else {
-        let n = raw_key.chars().count();
-        let head: String = raw_key.chars().take(6).collect();
-        let tail: String = raw_key.chars().skip(n.saturating_sub(4)).collect();
-        if n > 10 {
-            format!("{head}••••{tail}")
-        } else {
-            format!("{}{tail}", raw_key.chars().take(2).collect::<String>())
-        }
-    };
+    // v0.2.595：入口密钥芯片文案走纯函数 v595_mask_key（与旧内联逐字等价）。
+    let key_txt = v595_mask_key(&raw_key);
     let mf = FontId::monospace(11.5);
     let lf = pt::ui_font(12.0);
     let pill_h = 22.0;
@@ -1829,6 +1825,24 @@ fn v594_hero_top_y(ct: f32, bot: f32, btn_area: f32, block_h: f32) -> f32 {
     }
     let top = ct + half;
     if top.is_finite() { top } else { fb }
+}
+
+/// v0.2.595：hero 入口密钥芯片展示文案（纯逻辑，便于空串 / 短密钥 / Unicode 边界回归）——
+/// 空串回落「无密码直连（免 Bearer）」；否则按字符数 n 取首 6 与尾段 skip(n.saturating_sub(4))，
+/// n > 10 输出「首 6••••尾 4」，n ≤ 10 输出「首 2 + 尾段」；逐字符切分保留 Unicode 边界，与 hero 旧内联逐字等价。
+fn v595_mask_key(raw_key: &str) -> String {
+    if raw_key.is_empty() {
+        "无密码直连（免 Bearer）".to_string()
+    } else {
+        let n = raw_key.chars().count();
+        let head: String = raw_key.chars().take(6).collect();
+        let tail: String = raw_key.chars().skip(n.saturating_sub(4)).collect();
+        if n > 10 {
+            format!("{head}••••{tail}")
+        } else {
+            format!("{}{tail}", raw_key.chars().take(2).collect::<String>())
+        }
+    }
 }
 
 /// v0.2.568：traffic / health 视图模式轨缓存滑块夹回（纯逻辑，便于极窄轨道回归）—— 返回 (左缘, 宽)：
@@ -6381,5 +6395,26 @@ mod tests {
         assert_eq!(v594_hero_top_y(f32::MAX, f32::MAX, -f32::MAX, 100.0), f32::MAX);
         assert_eq!(v594_hero_top_y(f32::MAX, f32::MAX, 0.0, 0.0), f32::MAX);
         assert_eq!(v594_hero_top_y(0.0, f32::MIN_POSITIVE, 0.0, 0.0), f32::MIN_POSITIVE * 0.5);
+    }
+
+    #[test]
+    fn v595_mask_key_branches() {
+        // 空串：回落「无密码直连（免 Bearer）」。
+        assert_eq!(v595_mask_key(""), "无密码直连（免 Bearer）");
+        // 短密钥（n ≤ 10）：首 2 + 尾段（n=1 尾段为整串，n≥4 尾段为末 4 字）。
+        assert_eq!(v595_mask_key("a"), "aa");
+        assert_eq!(v595_mask_key("abcd"), "ababcd");
+        assert_eq!(v595_mask_key("12345678"), "125678");
+        assert_eq!(v595_mask_key("123456789"), "126789");
+        assert_eq!(v595_mask_key("1234567890"), "127890");
+        assert_eq!(v595_mask_key("key1234567"), "ke4567");
+        // 长密钥（n > 10）：首 6 + •••• + 末 4，中间裁剪（n = 11 与 n = 19）。
+        assert_eq!(v595_mask_key("1234567890a"), "123456••••890a");
+        assert_eq!(v595_mask_key("12345678901"), "123456••••8901");
+        assert_eq!(v595_mask_key("sk-abcdef1234567890"), "sk-abc••••7890");
+        // Unicode 字符边界：含中文时按字符而非字节切分（n = 3 短路径；n = 9 短路径；n = 11 长路径）。
+        assert_eq!(v595_mask_key("一二三"), "一二一二三");
+        assert_eq!(v595_mask_key("密钥一二三四五六七"), "密钥四五六七");
+        assert_eq!(v595_mask_key("密钥一二三四五六七八九"), "密钥一二三四••••六七八九");
     }
 }

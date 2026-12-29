@@ -122,6 +122,12 @@ fn clean_bundle_json(raw: &str) -> &str {
     t.strip_prefix('\u{feff}').unwrap_or(t)
 }
 
+/// v0.2.595：解压读取上限的 take 字节数 —— 比上限多读 1 字节以探测超限，
+/// 用饱和加避免上限取 `u64::MAX` 时溢出；常规上限逐值不变。
+fn v595_bundle_take_limit(cap: u64) -> u64 {
+    cap.saturating_add(1)
+}
+
 pub fn import_encrypted_bundle(
     cfg_dir: &Path,
     bundle_json: &str,
@@ -162,7 +168,7 @@ pub fn import_encrypted_bundle(
     const MAX_BUNDLE_PLAIN: u64 = 16 * 1024 * 1024;
     let mut dec = GzDecoder::new(gz.as_slice());
     let mut plain = String::new();
-    let mut limited = (&mut dec).take(MAX_BUNDLE_PLAIN + 1);
+    let mut limited = (&mut dec).take(v595_bundle_take_limit(MAX_BUNDLE_PLAIN));
     limited
         .read_to_string(&mut plain)
         .map_err(|e| format!("解压备份内容失败: {e}"))?;
@@ -692,5 +698,24 @@ mod tests {
         assert_eq!(v575_clean_sync_field(&t.direction), "push");
         assert_eq!(v575_clean_sync_field(&t.url), "https://s3.example/b/k");
         assert_eq!(v575_s3_region_or_default(&t.s3_region), "us-east-1");
+    }
+
+    // ---------- v0.2.595：解压读取上限 take 字节数（上限 + 1，饱和） ----------
+    #[test]
+    fn v595_bundle_take_limit_branches() {
+        // 常规上限：16 MiB 上限 → 多读 1 字节探测超限。
+        const CAP16: u64 = 16 * 1024 * 1024;
+        assert_eq!(v595_bundle_take_limit(CAP16), CAP16 + 1);
+        assert_eq!(v595_bundle_take_limit(0), 1);
+        assert_eq!(v595_bundle_take_limit(1), 2);
+        // 边界：u64::MAX 饱和停在 u64::MAX，不溢出、不 panic。
+        assert_eq!(v595_bundle_take_limit(u64::MAX), u64::MAX);
+        assert_eq!(v595_bundle_take_limit(u64::MAX - 1), u64::MAX);
+        // 与旧式 `MAX + 1` 在常规区间逐值一致。
+        for cap in [0u64, 1, 1024, CAP16, u32::MAX as u64] {
+            assert_eq!(v595_bundle_take_limit(cap), cap + 1);
+        }
+        let obj = json!({ "take": v595_bundle_take_limit(CAP16) });
+        assert_eq!(obj["take"].as_u64(), Some(CAP16 + 1));
     }
 }

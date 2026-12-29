@@ -1,4 +1,10 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.595：图表第九十九轮低风险打磨（复核 v0.2.594 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.594 未回退：v594_hbar_cr（约 L4370）仍在原位、行为不变；
+//! - 条形图（hbar）峰值悬停外扩轨（track.expand(1.0)）圆角半径抽成纯函数 v595_hbar_exp_cr：v594_hbar_cr(bar_h + 2.0)，
+//!   即 ((bar_h + 2.0) × 0.5).round() 饱和转 u8；bar_h 非有限、负值或中间量 / 舍入非有限回落 0（旧式 NaN as u8 得 0、+Inf 饱和 255）；
+//!   hbar 峰值描边与悬停外扩轨两处统一走该函数，常规有限 bar_h（5–9 → 3–5）与旧内联 `(bar_h * 0.5 + 1.0).round() as u8` 逐位一致；
+//! - 新增纯逻辑单测 1 项 v595_hbar_exp_cr_branches，不引入 egui 运行期依赖。
 //! v0.2.594：图表第九十八轮低风险打磨（复核 v0.2.593 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.593 未回退：v593_hbar_pct_frac（约 L4345）仍在原位、行为不变；
 //! - 条形图（hbar）条体圆角半径抽成纯函数 v594_hbar_cr（约 L4362）：(bar_h × 0.5).round() 饱和转 u8（先乘后舍入）；
@@ -1677,11 +1683,13 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             track_c(col)
         };
         fill_box(p, track, track_cr, tr_c);
+        // v0.2.595：悬停 / 峰值外扩轨圆角走纯函数 v595_hbar_exp_cr（常规有限输入逐位不变；非有限回落 0）。
+        let exp_cr = CornerRadius::same(v595_hbar_exp_cr(bar_h));
         if is_max && !dimmed {
-            p.rect_stroke(track.expand(1.0), CornerRadius::same((bar_h * 0.5 + 1.0).round() as u8), Stroke::new(1.0, pt::a(r.color, if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
+            p.rect_stroke(track.expand(1.0), exp_cr, Stroke::new(1.0, pt::a(r.color, if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
         }
         if is_hov {
-            fill_box(p, track.expand(1.0), CornerRadius::same((bar_h * 0.5 + 1.0).round() as u8), pt::a(r.color, if dark { 0.14 } else { 0.08 }));
+            fill_box(p, track.expand(1.0), exp_cr, pt::a(r.color, if dark { 0.14 } else { 0.08 }));
             fill_box(p, track, track_cr, tr_c);
         }
         // 空值行（v = 0）：虚线淡槽提示「无数据」，避免轨道空着像丢数据。
@@ -4380,6 +4388,17 @@ fn v594_hbar_cr(bar_h: f32) -> u8 {
     }
 }
 
+/// v0.2.595：条形图（hbar）峰值描边 / 悬停外扩轨圆角半径（纯逻辑，便于退化输入回归）——
+/// v594_hbar_cr(bar_h + 2.0) 等价于 ((bar_h + 2.0) × 0.5).round() 饱和转 u8（旧内联序为 bar_h × 0.5 + 1.0，IEEE-754 下逐位一致）；
+/// bar_h 非有限、负值、中间量 / 舍入结果非有限回落 0（旧式 NaN as u8 得 0、+Inf 饱和 255）；
+/// 常规有限输入（含 bar_h 5–9 调用区间 → 4–6）与 hbar 旧内联 `(bar_h * 0.5 + 1.0).round() as u8` 逐位一致。
+fn v595_hbar_exp_cr(bar_h: f32) -> u8 {
+    if !bar_h.is_finite() || bar_h < 0.0 {
+        return 0;
+    }
+    v594_hbar_cr(bar_h + 2.0)
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6773,5 +6792,29 @@ mod tests {
         // f32::MIN_POSITIVE → × 0.5 约 5.9e-39 舍入 0。
         assert_eq!(v594_hbar_cr(f32::MAX), 255);
         assert_eq!(v594_hbar_cr(f32::MIN_POSITIVE), 0);
+    }
+
+    #[test]
+    fn v595_hbar_exp_cr_branches() {
+        // v595_hbar_exp_cr：常规有限（hbar 调用区间 bar_h 5–9）—— 5 → 4、6 → 4、7 → 5、8 → 5、9 → 6，与旧内联 (bar_h * 0.5 + 1.0).round() 逐位一致。
+        for bh in [5.0f32, 6.0, 7.0, 8.0, 9.0, 0.0, 0.9, 3.5, 4.25, 100.0, 508.0, 509.0, 510.0] {
+            let old = (bh * 0.5 + 1.0).round() as u8;
+            assert_eq!(v595_hbar_exp_cr(bh), old);
+        }
+        assert_eq!(v595_hbar_exp_cr(5.0), 4);
+        assert_eq!(v595_hbar_exp_cr(9.0), 6);
+        // 零：bar_h 0 → v594_hbar_cr(2.0) = 1（旧式 1.0 舍入 1）；−0.0 经 < 0.0 为假同走 1。
+        assert_eq!(v595_hbar_exp_cr(0.0), 1);
+        assert_eq!(v595_hbar_exp_cr(-0.0), 1);
+        // 负值：显式回落 0（旧式 clamp 前负数舍入后饱和转 u8 同为 0）。
+        assert_eq!(v595_hbar_exp_cr(-1.0), 0);
+        assert_eq!(v595_hbar_exp_cr(-4.0), 0);
+        // 非有限：NaN / +Inf / −Inf 一律回落 0（旧式 +Inf as u8 饱和 255，新函数显式归 0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v595_hbar_exp_cr(v), 0);
+        }
+        // 极值有限：bar_h + 2.0 在 f32::MAX 不变，× 0.5 有限超 255 夹 255；f32::MIN_POSITIVE → 舍入 1。
+        assert_eq!(v595_hbar_exp_cr(f32::MAX), 255);
+        assert_eq!(v595_hbar_exp_cr(f32::MIN_POSITIVE), 1);
     }
 }

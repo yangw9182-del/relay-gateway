@@ -122,9 +122,16 @@ pub const COMPACT_ASKS: [CompactAsk; 7] = [
 /// 计量的口径一致。
 pub fn leads(text: &str, p: &str) -> bool {
     match text.find(p) {
-        Some(i) => i <= COMPACT_LEAD,
+        Some(i) => v595_lead_fits(i),
         None => false,
     }
+}
+
+/// v0.2.595：命中字节下标是否落在 [`COMPACT_LEAD`] 窗口内（纯函数）。
+///
+/// 闭区间 `idx <= COMPACT_LEAD`（0 与 2048 均算命中，2049 不算）；纯比较不溢出。
+fn v595_lead_fits(idx: usize) -> bool {
+    idx <= COMPACT_LEAD
 }
 
 /// 最后一条 user 消息的「文本部分」里有没有命中任何一条 [`COMPACT_ASKS`]。
@@ -858,5 +865,37 @@ mod tests {
         assert!(compacting(&json!({
             "messages": [{"role": "user", "content": [{"type": "text", "text": ask}]}]
         })));
+    }
+
+    // ---------- v0.2.595：命中下标窗口判定（闭区间 0..=2048） ----------
+    #[test]
+    fn v595_lead_fits_branches() {
+        assert_eq!(COMPACT_LEAD, 2048);
+        // 起点与闭区间右端点均算命中。
+        assert!(v595_lead_fits(0));
+        assert!(v595_lead_fits(1));
+        assert!(v595_lead_fits(2047));
+        assert!(v595_lead_fits(COMPACT_LEAD));
+        // 越界一个字节即不算。
+        assert!(!v595_lead_fits(COMPACT_LEAD + 1));
+        assert!(!v595_lead_fits(COMPACT_LEAD + 10));
+        // 极大下标（含 usize::MAX）纯比较，不溢出、不 panic。
+        assert!(!v595_lead_fits(usize::MAX));
+        // 与旧式 `i <= COMPACT_LEAD` 逐值一致。
+        for i in [0usize, 1, 100, 2047, 2048, 2049, 4096, usize::MAX] {
+            assert_eq!(v595_lead_fits(i), i <= COMPACT_LEAD);
+        }
+        // 与 leads 行为对齐：2048 字节前导命中，2049 字节前导不命中。
+        let p = COMPACT_SYSTEMS[0];
+        let at_edge = format!("{}{}", "x".repeat(COMPACT_LEAD), p);
+        assert!(leads(&at_edge, p));
+        let over_edge = "x".repeat(COMPACT_LEAD + 1);
+        assert!(!leads(&over_edge, p));
+        let obj = json!({
+            "fits": v595_lead_fits(COMPACT_LEAD),
+            "over": v595_lead_fits(COMPACT_LEAD + 1)
+        });
+        assert_eq!(obj["fits"].as_bool(), Some(true));
+        assert_eq!(obj["over"].as_bool(), Some(false));
     }
 }

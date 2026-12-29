@@ -55,6 +55,7 @@
 //! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 热门调度明细（hot）行「承接」占比读数抽为纯函数 `v592_calls_share_txt`：常规（占比有限）沿用 `format!("{:.0}%", pct)` 逐字不变（0.0 → 「0%」；50.0 → 「50%」；100.0 → 「100%」；负有限值保持旧式符号如 −5.0 → 「-5%」）；占比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」；调用处 `ok > 0.0 && pshare > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 热门调度明细（hot）行「成功率」读数片段抽为纯函数 `v593_succ_pct_txt`：常规（占比有限）沿用 `format!(" · {:.1}%", pct)` 逐字不变（0.0 → 「 · 0.0%」；50.0 → 「 · 50.0%」；99.95 → 「 · 100.0%」；100.0 → 「 · 100.0%」；负有限值保持旧式符号如 −5.0 → 「 · -5.0%」）；占比非有限（NaN / ±∞，旧版会拼出「 · NaN% / · inf%」）时归「 · —%」；调用处 `att > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 成本估算（cost）明细行金额文本抽为纯函数 `v594_cny_txt`：常规（cny 有限）沿用 `format!("¥{cny:.2}")` 逐字不变（0.0 → 「¥0.00」；12.5 → 「¥12.50」；1.005 → 「¥1.00」；2.675 → 「¥2.67」；99.995 → 「¥100.00」；负有限值保持旧式符号如 −3.5 → 「¥-3.50」）；退化守卫：cny 非有限（NaN / ±∞，旧版 +∞ 会拼出「¥inf」）时归「¥—」（不再把 NaN / inf 传入明细行文案与环形图例）；调用处明细追加占比与 `mode == "detail" && cost_cny > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 各积木卡片内容区高度门槛 `body.height() < 24.0` 抽为纯函数 `v595_body_too_short`：常规沿用 `height < 24.0` 判定逐位不变（24.0 → false；23.99 → true；0.0 / 负值 → true），`height` 非有限（NaN / ±∞）时归 true（旧版 NaN 比较为 false 会放行并继续绘制；±∞ 高视为足够不早退，与原比较结果一致，这里统一按「非有限即早退」防御性归 true）；站点分级 / 热门调度 / 签到概览 / 模型热度 / 失败诊断 / 免费模型 / 成本估算七处调用处共用，早退分支与文案口径不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -788,7 +789,8 @@ fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let body_top = head(app, ui, col, p, r, key, "站点分级与活号分布", &sub, &["column", "bar", "donut", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     if d.groups.is_empty() {
@@ -928,7 +930,8 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     let body_top = head(app, ui, col, p, r, key, "热门调度模型", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     if entries.is_empty() {
@@ -1455,7 +1458,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let body_top = head(app, ui, col, p, r, key, "签到概览", &sub, &["donut", "bar", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     // v0.2.501：没有站点数据时不再画空环，改为富空态；同时脚注仍显示运行中状态。
@@ -1631,7 +1635,8 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     let body_top = head(app, ui, col, p, r, key, "模型热度", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     if rows_v.is_empty() {
@@ -1743,7 +1748,8 @@ fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &m
     let body_top = head(app, ui, col, p, r, key, "失败诊断", &sub, &["bar", "column", "donut", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     if map.is_empty() {
@@ -1820,7 +1826,8 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
     let body_top = head(app, ui, col, p, r, key, "免费模型", &sub, &["bar", "column", "donut", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     if free.is_empty() {
@@ -1896,7 +1903,8 @@ fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let body_top = head(app, ui, col, p, r, key, "成本估算", &sub, &["column", "bar", "donut", "line", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
     let body = v561_ov_body(r, body_top);
-    if body.height() < 24.0 {
+    // v0.2.595：内容区过矮早退判据走纯函数 v595_body_too_short（常规逐位一致，非有限高度早退）。
+    if v595_body_too_short(body.height()) {
         return;
     }
     if models.is_empty() {
@@ -2607,6 +2615,15 @@ fn v594_cny_txt(cny: f64) -> String {
         return "¥—".to_string();
     }
     format!("¥{cny:.2}")
+}
+
+/// v0.2.595：卡片内容区早退判据 —— 高度 < 24.0 时早退（常规逐位沿用旧 `body.height() < 24.0` 比较：
+/// 24.0 → false、23.99 → true、0.0 / 负值 → true）；高度非有限（NaN / ±∞）时防御性归 true（早退，不继续绘制）。
+fn v595_body_too_short(height: f32) -> bool {
+    if !height.is_finite() {
+        return true;
+    }
+    height < 24.0
 }
 
 #[cfg(test)]
@@ -3937,5 +3954,25 @@ mod tests {
         assert_eq!(v594_cny_txt(f64::NAN), "¥—");
         assert_eq!(v594_cny_txt(f64::INFINITY), "¥—");
         assert_eq!(v594_cny_txt(f64::NEG_INFINITY), "¥—");
+    }
+
+    #[test]
+    fn v595_body_too_short_branches() {
+        // 常规：沿用旧 `height < 24.0` 比较。
+        assert_eq!(v595_body_too_short(0.0), true);
+        assert_eq!(v595_body_too_short(-1.0), true);
+        assert_eq!(v595_body_too_short(23.99), true);
+        assert_eq!(v595_body_too_short(24.0), false);
+        assert_eq!(v595_body_too_short(24.01), false);
+        assert_eq!(v595_body_too_short(200.0), false);
+        // 与旧内联式逐位一致（有限输入）。
+        for &h in &[0.0_f32, 8.0, 23.999, 24.0, 24.5, 100.0, 400.0, -60.0] {
+            let old = h < 24.0;
+            assert_eq!(v595_body_too_short(h), old);
+        }
+        // 非有限守卫：NaN / ±∞ 归 true（早退）。
+        assert_eq!(v595_body_too_short(f32::NAN), true);
+        assert_eq!(v595_body_too_short(f32::INFINITY), true);
+        assert_eq!(v595_body_too_short(f32::NEG_INFINITY), true);
     }
 }

@@ -61,6 +61,7 @@
 //! - v0.2.592：低风险纯重构（1 处，2026-12-30）—— 国家 / 地区分布行占比读数文案抽为纯函数 `v592_geo_share_pct_txt`：常规（百分比有限）沿用 `format!("{:.1}%", pct)` 逐字不变（0.0 → 「0.0%」；25.0 → 「25.0%」；37.5 → 「37.5%」；100.0 → 「100.0%」；负有限值保持旧式符号如 −5.0 → 「-5.0%」）；百分比非有限（NaN / ±∞，旧版会拼出「NaN% / inf%」）时归「—%」。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 模型概览「拼写别名」KPI 副标题文案抽为纯函数 `v593_avg_spell_txt`：常规（平均值有限）沿用 `format!("平均 {:.1} 个 / 模型", avg)` 逐字不变（3.5 → 「平均 3.5 个 / 模型」；1.25 → 「平均 1.2 个 / 模型」；0.25 → 「平均 0.2 个 / 模型」；负有限值保持旧式符号如 −2.25 → 「平均 -2.2 个 / 模型」）；平均值非有限（NaN / ±∞，旧版会拼出「平均 NaN / inf 个 / 模型」）时归「平均 — 个 / 模型」；调用处 `models_loaded` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 监控流水 / 调用历史行「生成速率」文本抽为纯函数 `v594_tps_txt`：常规（速率有限且 > 0）沿用 `format!("{:.1} t/s", tps)` 逐字不变（12.34 → 「12.3 t/s」；1.25 → 「1.2 t/s」；0.25 → 「0.2 t/s」；100.0 → 「100.0 t/s」；0.04 → 「0.0 t/s」；负有限值保持旧式符号如 −5.0 → 「-5.0 t/s」不夹取）；退化守卫：tps ≤ 0（缺失 / 零 / 负，调用处 `> 0.0` 门槛不变）或非有限（NaN / ±∞，旧版 +∞ 会拼出「inf t/s」）时归「-」（与旧内联 `else` 分支逐字一致，不再拼出「NaN t/s / inf t/s」）；监控流水与调用历史两处生成速率列共用。附 `#[test]`；沿用既有 Id / tooltip 文案（生成速率悬停提示保持原 `{:.1} tok/s` 口径不变），不新增 Id / 不新增常驻重绘。
+//! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 接入客户端网关地址 / 协议芯片「空白兜底「—」+ 超长按字符数截断」抽为纯函数 `v595_opt_trunc`：原始串 `trim()` 为空时归「—」，否则沿用 `trunc(raw, n)` 逐字不变（短串原文不变，超长按 n 字符截断并补「…」）；网关地址（72）与协议（24）两处芯片共用，悬停提示与 `has` 判据口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -5945,6 +5946,16 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+/// v0.2.595：接入客户端网关地址 / 协议芯片显示文本 —— 原始串 trim 后为空时兜底「—」，否则沿用 trunc(raw, n)
+/// （短串原文不变，超长按 n 字符截断并补「…」）。与旧内联 `if has { trunc(raw, n) } else { "—".to_string() }` 逐字一致。
+fn v595_opt_trunc(raw: &str, n: usize) -> String {
+    if raw.trim().is_empty() {
+        "—".to_string()
+    } else {
+        trunc(raw, n)
+    }
+}
+
 /// v0.2.358：表格整行底色 —— 第 0 行为表头带，偶数行为极淡斑马纹（配合 `row_end` 铺满卡片宽度）。
 fn tbl_rows(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + Send + Sync + 'static {
     let dark = col.dark;
@@ -7412,7 +7423,8 @@ impl NativeApp {
             // v0.2.542：网关基础地址缺失 / 空白时芯片改显示「—」降 muted，不再渲染空白芯片与「网关基础地址：（…）」空提示；有地址时文案与提示逐字不变。
             let gw_has = !gw_raw.trim().is_empty();
             // v0.2.545：窄宽防溢出 —— 网关地址芯片按 72 字符截断显示，完整地址与用途仍见悬停提示（gw_tip 逐字不变，有地址时颜色口径不变）。
-            let gw_txt = if gw_has { trunc(gw_raw, 72) } else { "—".to_string() };
+            // v0.2.595：显示文本走纯函数 v595_opt_trunc（空白兜底「—」、超长 72 字符截断，与旧内联逐字一致）。
+            let gw_txt = v595_opt_trunc(gw_raw, 72);
             let gw_col = if gw_has { col.ink } else { col.muted };
             let gw_tip = if gw_has {
                 format!("网关基础地址：{}（客户端接入时填写的地址）", gw_raw)
@@ -7497,7 +7509,8 @@ impl NativeApp {
                             let cproto_raw = jstr(c, "protocol");
                             // v0.2.545：协议芯片空值兜底「—」降 muted 并给空值悬停说明，超长协议按 24 字符截断显示（完整协议仍在悬停提示中）；有短协议时文案与提示逐字不变。
                             let cproto_has = !cproto_raw.trim().is_empty();
-                            let cproto_disp = if cproto_has { trunc(cproto_raw, 24) } else { "—".to_string() };
+                            // v0.2.595：显示文本同走纯函数 v595_opt_trunc（空白兜底「—」、超长 24 字符截断）。
+                            let cproto_disp = v595_opt_trunc(cproto_raw, 24);
                             let cp_tip = if cproto_has { format!("协议：{}", cproto_raw) } else { "协议尚未返回".to_string() };
                             // v0.2.450：协议改为等宽芯片（圆角 6、内边距 6/1），悬停说明保持。
                             // v0.2.502：协议芯片补微投影 + 玻璃受光，与其它页芯片统一。
@@ -13662,5 +13675,34 @@ mod tests {
         assert_eq!(v594_tps_txt(f64::NAN), "-");
         assert_eq!(v594_tps_txt(f64::INFINITY), "-");
         assert_eq!(v594_tps_txt(f64::NEG_INFINITY), "-");
+    }
+
+    #[test]
+    fn v595_opt_trunc_branches() {
+        // 空白 / 仅空白：兜底「—」。
+        assert_eq!(v595_opt_trunc("", 72), "—");
+        assert_eq!(v595_opt_trunc("   ", 24), "—");
+        assert_eq!(v595_opt_trunc("\t\n", 24), "—");
+        // 短串：原文逐字不变（含首尾空白，只要 trim 后非空）。
+        assert_eq!(v595_opt_trunc("127.0.0.1:8080", 72), "127.0.0.1:8080");
+        assert_eq!(v595_opt_trunc("http", 24), "http");
+        assert_eq!(v595_opt_trunc(" x ", 24), " x ");
+        // 非空白且超长：与 trunc(raw, n) 逐字一致（n 字符 + 「…」）。
+        let s72: String = "a".repeat(100);
+        assert_eq!(v595_opt_trunc(&s72, 72), trunc(&s72, 72));
+        assert_eq!(v595_opt_trunc(&s72, 72), format!("{}…", "a".repeat(72)));
+        let s24: String = "协".repeat(30);
+        assert_eq!(v595_opt_trunc(&s24, 24), format!("{}…", "协".repeat(24)));
+        // 临界长度：恰好 n 字符不补省略号，n + 1 字符截断补「…」。
+        let exact: String = "b".repeat(72);
+        assert_eq!(v595_opt_trunc(&exact, 72), exact);
+        let over: String = "b".repeat(73);
+        assert_eq!(v595_opt_trunc(&over, 72), format!("{}…", "b".repeat(72)));
+        // 与旧内联式逐字一致（非空白串）。
+        for &raw in &["http://127.0.0.1:8080/v1", "http", s72.as_str()] {
+            let has = !raw.trim().is_empty();
+            let old = if has { trunc(raw, 72) } else { "—".to_string() };
+            assert_eq!(v595_opt_trunc(raw, 72), old);
+        }
     }
 }
