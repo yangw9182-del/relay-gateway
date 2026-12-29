@@ -266,6 +266,22 @@ fn v580_win_hours(win_secs: u64, cap: u64) -> u64 {
     (win_secs.max(3600) / 3600).clamp(1, cap)
 }
 
+/// v0.2.582：趋势降采样步长 `ceil(len / points)`，至少 1。
+/// 常规 `len > points > 0` 与旧内联式逐位一致；`points == 0` / `len == 0` /
+/// `len <= points` 一律返回 1（`chunks(0)` 会 panic，这里结构上杜绝）；
+/// 极端 `len`（如 usize::MAX）经 f64 饱和转换不会回绕成 0。
+fn v582_downsample_step(len: usize, points: usize) -> usize {
+    if len == 0 || points == 0 || len <= points {
+        return 1;
+    }
+    let ratio = len as f64 / points as f64;
+    if !ratio.is_finite() || ratio <= 1.0 {
+        return 1;
+    }
+    let step = ratio.ceil() as usize;
+    step.max(1)
+}
+
 impl HistStore {
     pub fn open(path: &Path) -> Self {
         let mut inner = Inner::default();
@@ -699,7 +715,8 @@ impl HistStore {
         };
         if let Some(p) = pts {
             if p > 0 && series.len() > p {
-                let step = (series.len() as f64 / p as f64).ceil() as usize;
+                // v0.2.582：步长改走 v582_downsample_step（常规值逐位一致，守卫零/边界）。
+                let step = v582_downsample_step(series.len(), p);
                 let mut down = Vec::with_capacity(p);
                 for chunk in series.chunks(step.max(1)) {
                     let tokens = chunk.iter().fold(0u64, |a, x| a.saturating_add(x.tokens));
@@ -1402,5 +1419,48 @@ mod tests {
         assert_eq!(v580_win_hours(u64::MAX, 1), 1);
         // 极大 win_secs：先 max(3600) 再除，不发生加法/乘法溢出。
         assert_eq!(v580_win_hours(u64::MAX, u64::MAX), u64::MAX / 3600);
+    }
+
+    // ---------- v0.2.582：tokentrend 降采样步长抽成纯函数 ----------
+
+    #[test]
+    fn v582_downsample_step_matches_inline_and_guards_edges() {
+        use super::v582_downsample_step;
+        // 常规 len > points > 0：与旧内联式 `ceil(len as f64 / points as f64) as usize` 逐位一致。
+        for (len, p) in [
+            (10usize, 3usize),
+            (9, 3),
+            (7, 5),
+            (100, 7),
+            (1000, 10),
+            (10, 1),
+            (2, 1),
+            (1_000_000, 999),
+        ] {
+            let old = (len as f64 / p as f64).ceil() as usize;
+            assert_eq!(v582_downsample_step(len, p), old, "len={len} p={p}");
+        }
+        // 手算锚点：10/3=3.33…→ceil 4；9/3=3→3；7/5=1.4→2；100/7=14.285…→15；
+        // 1000/10=100；10/1=10；2/1=2。
+        assert_eq!(v582_downsample_step(10, 3), 4);
+        assert_eq!(v582_downsample_step(9, 3), 3);
+        assert_eq!(v582_downsample_step(7, 5), 2);
+        assert_eq!(v582_downsample_step(100, 7), 15);
+        assert_eq!(v582_downsample_step(1000, 10), 100);
+        assert_eq!(v582_downsample_step(10, 1), 10);
+        assert_eq!(v582_downsample_step(2, 1), 2);
+        // 守卫：len==0 / p==0 / len<=p 一律 1（step.max(1) 与原调用口径一致，绝不 0）。
+        assert_eq!(v582_downsample_step(0, 0), 1);
+        assert_eq!(v582_downsample_step(0, 5), 1);
+        assert_eq!(v582_downsample_step(5, 0), 1);
+        assert_eq!(v582_downsample_step(1, 1), 1);
+        assert_eq!(v582_downsample_step(5, 5), 1);
+        assert_eq!(v582_downsample_step(5, 10), 1);
+        // usize::MAX 边界：len/p 经 f64 饱和转换不小于 1，不会回绕成 0。
+        let max_step = v582_downsample_step(usize::MAX, 1);
+        assert!(max_step >= 1);
+        assert_eq!(v582_downsample_step(usize::MAX, usize::MAX), 1);
+        // len 与 points 相邻但都大于 2^53：f64 舍入后比值 1.0 → ceil 1，与旧内联式一致。
+        assert_eq!(v582_downsample_step(usize::MAX, usize::MAX - 1), 1);
     }
 }

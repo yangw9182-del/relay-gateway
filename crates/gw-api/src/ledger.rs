@@ -62,6 +62,18 @@ fn cny_of(cost: f64, fx: f64) -> f64 {
     finite_or_zero(finite_or_zero(cost) * finite_or_zero(fx))
 }
 
+/// v0.2.582：单次请求美元成本 `(prompt*in + comp*out + cached*cache_read) / 1e6`。
+/// 常规有限单价与旧内联式逐位一致；任一输入 NaN/±Inf 或相乘/相加/相除溢出非有限，
+/// 经 `finite_or_zero` 归 0.0（不产出 NaN/Inf，JSON 恒为有限数字）。
+fn v582_price_usd(prompt: u64, comp: u64, cached: u64, p: &ModelPriceEntry) -> f64 {
+    finite_or_zero(
+        (prompt as f64 * p.input_per_1m
+            + comp as f64 * p.output_per_1m
+            + cached as f64 * p.cache_read_per_1m)
+            / 1_000_000.0,
+    )
+}
+
 /// v0.2.524：汇率归一（读取配置时防御性处理：非有限或非正汇率回落缺省 7.25；
 /// 正常有限正汇率原样返回）。
 fn norm_fx(rate: f64) -> f64 {
@@ -584,12 +596,8 @@ impl LedgerStore {
         let lower = model.trim().to_ascii_lowercase();
         if let Some(p) = self.cfg.read().custom_prices.get(&lower) {
             // v0.2.524：自定义单价可能被手改成 NaN/Inf 或极大值，估算结果统一归一为有限数。
-            return finite_or_zero(
-                (prompt as f64 * p.input_per_1m
-                    + comp as f64 * p.output_per_1m
-                    + cached as f64 * p.cache_read_per_1m)
-                    / 1_000_000.0,
-            );
+            // v0.2.582：价格算式抽成 v582_price_usd（常规值逐位一致，非有限归 0）。
+            return v582_price_usd(prompt, comp, cached, p);
         }
         let guard = self.pricing.read();
         if let Some(map) = guard.as_ref() {
@@ -602,12 +610,7 @@ impl LedgerStore {
                     .map(|(_, v)| v)
             });
             if let Some(p) = hit {
-                return finite_or_zero(
-                    (prompt as f64 * p.input_per_1m
-                        + comp as f64 * p.output_per_1m
-                        + cached as f64 * p.cache_read_per_1m)
-                        / 1_000_000.0,
-                );
+                return v582_price_usd(prompt, comp, cached, p);
             }
         }
         0.0
@@ -1529,5 +1532,54 @@ mod tests {
         // 纯空白 / 空串 key 直接跳过，不产出空条目。
         assert!(map.get("").is_none());
         assert!(!map.values().any(|v| v.id.is_empty()));
+    }
+
+    // ---------- v0.2.582：成本算式抽成纯函数 v582_price_usd ----------
+
+    #[test]
+    fn v582_price_usd_matches_inline_and_guards_edges() {
+        use super::{v582_price_usd, ModelPriceEntry};
+        let price = |i: f64, o: f64, c: f64| ModelPriceEntry {
+            id: "m".into(),
+            provider: "p".into(),
+            context_window: 0,
+            input_per_1m: i,
+            output_per_1m: o,
+            cache_read_per_1m: c,
+        };
+        // 常规有限输入：与旧内联式逐位一致。
+        let p = price(2.5, 10.0, 1.25);
+        for (pr, co, ca) in [
+            (0u64, 0u64, 0u64),
+            (1_000_000, 0, 0),
+            (1_000, 2_000, 500),
+            (123_456, 78_901, 4_321),
+        ] {
+            let old = (pr as f64 * p.input_per_1m
+                + co as f64 * p.output_per_1m
+                + ca as f64 * p.cache_read_per_1m)
+                / 1_000_000.0;
+            let got = v582_price_usd(pr, co, ca, &p);
+            assert!(old.is_finite() && got.is_finite(), "pr={pr} co={co} ca={ca}");
+            assert_eq!(got, old, "pr={pr} co={co} ca={ca}");
+        }
+        // 手算锚点：1M prompt * 2.5 = 2.5；1M output * 10 = 10；
+        // 1M cached * 1.25 = 1.25；三项各 1M → (2.5+10+1.25)=13.75；
+        // 0 → 0.0；1000*2.5 + 2000*10 + 500*1.25 = 2500+20000+625 = 23125 / 1e6 = 0.023125。
+        assert_eq!(v582_price_usd(1_000_000, 0, 0, &p), 2.5);
+        assert_eq!(v582_price_usd(0, 1_000_000, 0, &p), 10.0);
+        assert_eq!(v582_price_usd(0, 0, 1_000_000, &p), 1.25);
+        assert_eq!(v582_price_usd(1_000_000, 1_000_000, 1_000_000, &p), 13.75);
+        assert_eq!(v582_price_usd(0, 0, 0, &p), 0.0);
+        assert_eq!(v582_price_usd(1_000, 2_000, 500, &p), 0.023125);
+        // 非有限单价：NaN / ±Inf 任一字段污染，结果一律 0.0。
+        assert_eq!(v582_price_usd(1_000_000, 0, 0, &price(f64::NAN, 10.0, 1.25)), 0.0);
+        assert_eq!(v582_price_usd(1_000_000, 0, 0, &price(f64::INFINITY, 10.0, 1.25)), 0.0);
+        assert_eq!(v582_price_usd(0, 1_000_000, 0, &price(2.5, f64::NEG_INFINITY, 1.25)), 0.0);
+        // 极端 u64::MAX * 极大单价 → 相乘溢出 Inf，finite_or_zero 归 0.0（有限，不回绕）。
+        let huge = v582_price_usd(u64::MAX, u64::MAX, u64::MAX, &price(1e300, 1e300, 1e300));
+        assert_eq!(huge, 0.0);
+        let big = v582_price_usd(u64::MAX, u64::MAX, u64::MAX, &p);
+        assert!(big.is_finite(), "big={big}");
     }
 }

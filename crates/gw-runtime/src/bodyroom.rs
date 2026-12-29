@@ -127,17 +127,30 @@ impl std::fmt::Display for BodyFull {
 
 impl std::error::Error for BodyFull {}
 
-/// Go 的 `time.Duration.String()` 常见形态：`1m40s` / `12s` / `50ms`。
-fn dur(ms: u64) -> String {
+/// v0.2.582：毫秒时长拆成 `(单位档, 数额)` 供 `dur` 渲染。
+/// 枚举值：0 = 毫秒（<1000）、1 = 整秒（1000..60000）、2 = 分+秒（>=60000）。
+/// 拆段与旧 `dur` 各分支逐一对应：`ms/1000` 秒 → `secs/60` 分 + `secs%60` 秒（不拆小时）。
+fn v582_dur_parts(ms: u64) -> (u8, u64, u64) {
     if ms >= 1000 {
         let secs = ms / 1000;
         if secs >= 60 {
-            format!("{}m{}s", secs / 60, secs % 60)
+            (2, secs / 60, secs % 60)
         } else {
-            format!("{secs}s")
+            (1, secs, 0)
         }
     } else {
-        format!("{ms}ms")
+        (0, ms, 0)
+    }
+}
+
+/// Go 的 `time.Duration.String()` 常见形态：`1m40s` / `12s` / `50ms`。
+/// v0.2.582：拆段改走 `v582_dur_parts`（输出逐字节不变）。
+fn dur(ms: u64) -> String {
+    let (kind, a, b) = v582_dur_parts(ms);
+    match kind {
+        2 => format!("{a}m{b}s"),
+        1 => format!("{a}s"),
+        _ => format!("{a}ms"),
     }
 }
 
@@ -895,5 +908,40 @@ mod tests {
             b.give(9);
             assert_eq!(b.held(), 0);
         });
+    }
+
+    // ---- v0.2.582：dur 拆段纯函数 v582_dur_parts ----
+
+    #[test]
+    fn v582_dur_parts_matches_dur_and_guards_edges() {
+        // 各档位拆段手算：
+        // 0→(0,0,0)；999→(0,999,0)；1000→secs=1→(1,1,0)；
+        // 1999→secs=1→(1,1,0)；59999→secs=59→(1,59,0)；
+        // 60000→secs=60→(2,1,0)；61500→secs=61→(2,1,1)；
+        // 100000→secs=100→(2,1,40)；3600000→secs=3600→(2,60,0)（不拆小时）。
+        assert_eq!(v582_dur_parts(0), (0, 0, 0));
+        assert_eq!(v582_dur_parts(999), (0, 999, 0));
+        assert_eq!(v582_dur_parts(1000), (1, 1, 0));
+        assert_eq!(v582_dur_parts(1999), (1, 1, 0));
+        assert_eq!(v582_dur_parts(59_999), (1, 59, 0));
+        assert_eq!(v582_dur_parts(60_000), (2, 1, 0));
+        assert_eq!(v582_dur_parts(61_500), (2, 1, 1));
+        assert_eq!(v582_dur_parts(100_000), (2, 1, 40));
+        assert_eq!(v582_dur_parts(3_600_000), (2, 60, 0));
+        // 与 dur 渲染串联结果逐字节一致。
+        for ms in [0u64, 50, 950, 999, 1000, 1999, 12_000, 59_999, 60_000, 61_500, 100_000, 3_600_000] {
+            let (k, a, b) = v582_dur_parts(ms);
+            let rendered = match k {
+                2 => format!("{a}m{b}s"),
+                1 => format!("{a}s"),
+                _ => format!("{a}ms"),
+            };
+            assert_eq!(rendered, dur(ms), "ms={ms}");
+        }
+        // u64::MAX：18446744073709551615 ms / 1000 = 18446744073709551 s；
+        // 再 /60 = 307445734561825 分，%60 = 51 秒。
+        assert_eq!(v582_dur_parts(u64::MAX), (2, 307_445_734_561_825, 51));
+        // 分秒边界：59_999ms 仍属秒档；60_000ms 进分档；60_999ms → secs=60 → (2,1,0)。
+        assert_eq!(v582_dur_parts(60_999), (2, 1, 0));
     }
 }

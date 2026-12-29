@@ -49,6 +49,7 @@
 //! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 国家 / 地区分布条填充宽抽为纯函数 `v575_geo_bar_w`：常规沿用 `(轨宽 × (样本数 / 最大样本数)).max(3.0)` 逐像素不变（轨宽 160 / 样本 5 / 最大 10 → 80）；任一输入非有限、轨宽 ≤ 0 或最大样本数 ≤ 0 时归 0，比例夹到 [0, 1]，极窄轨（轨宽 < 3）夹到轨宽不再以最小 3px 越出轨道右缘；② 调用历史供应商下拉宽抽为纯函数 `v575_hist_prov_dd_w`：常规沿用 `(基准 + 每字宽 × 字数.min(10)).min(上限宽)` 逐像素不变（基准 150 / 每字 4 / 上限 280 → 150 / 170 / 190）；基准 / 每字宽 / 上限宽非有限、上限宽 ≤ 0、和溢出 ±∞ 或结果非正时归 0；③ 卡片页头分隔线右端抽为纯函数 `v575_card_head_x1`：常规沿用 `(左缘 + 可用宽).max(左缘)` 逐像素不变（左缘 100 / 可用宽 300 → 400）；左缘非有限归 0，可用宽非有限或和溢出 ±∞ 时回落左缘。三函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.572：细节打磨（3 处，2026-12-28）—— ① 顶部搜索框输入区宽抽为纯函数 `v572_search_te_w`：常规沿用 `(快捷键胶囊左缘 − 6 − 输入区左缘).max(10)` 逐像素不变（快捷键胶囊左缘 309 / 输入区左缘 28 → 275）；胶囊左缘 / 输入区左缘非有限或差溢出 ±∞ 时归最小 10，不再把 NaN / −∞ 宽传入 `put` 文本框。② 插件市场卡片底部强调线宽抽为纯函数 `v572_card_gw`：常规沿用 `(卡片宽 − 24).max(0)` 逐像素不变（卡宽 320 → 296；调用处 `> 8` 门槛不变），非有限卡宽或差溢出 ±∞ 时归 0。③ 运维瓦片细进度条填充宽抽为纯函数 `v572_meter_fill_w`：常规沿用 `(轨宽 × 占比).max(4)` 逐像素不变（轨宽 200 / 占比 0.75 → 150；调用处 `> 0` 门槛由占比判定不变）；轨宽 < 4（占比 > 0）时夹到轨宽，不再以最小 4px 越出轨道右缘；轨宽 / 占比非有限、轨宽 ≤ 0 或占比 ≤ 0 时归 0。三函数附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 账号运维四格 KPI 占比闭包抽为纯函数 `v581_acct_pct`：常规（账号总数 > 0）沿用 `n × 100 / 总数` 逐位不变（4 / 10 → 40；1 / 3 → 33.333…）；总数 ≤ 0 时归 0（与旧版 `if all > 0 { … } else { 0.0 }` 一致），非有限结果归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.582：细节打磨（1 处，2026-12-29）—— 路由 SLA 瓦片 T2S 分位迷你条占比抽为纯函数 `v582_qcard_frac`：常规（分位值 > 0、qmax > 0、商有限）沿用 `(qv as f32 / qmax as f32).clamp(0.12, 1.0)` 逐位不变（5 / 10 → 0.5；10 / 10 → 1；1 / 100 → 0.12；12 / 100 → 0.12）；任一侧 ≤ 0 时归最小 0.12（不再 0 / 0 得 NaN 传入填充宽），商非有限归 0.12。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4567,6 +4568,21 @@ fn v581_acct_pct(n: i64, all: i64) -> f64 {
     }
     let v = n as f64 * 100.0 / all as f64;
     if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.582：路由 SLA 瓦片 T2S 分位迷你条占比 —— 常规（分位值 > 0、qmax > 0、商有限）沿用
+/// `(qv as f32 / qmax as f32).clamp(0.12, 1.0)` 逐位不变（5 / 10 → 0.5；10 / 10 → 1；20 / 10 → 1；1 / 100 → 0.12；12 / 100 → 0.12）；
+/// 任一侧 ≤ 0（0 / 0 旧版得 NaN 传入 v573_qbar_fill_w）时归最小 0.12；商非有限（防御性守卫）亦归 0.12。
+fn v582_qcard_frac(qv: i64, qmax: i64) -> f32 {
+    if qv <= 0 || qmax <= 0 {
+        return 0.12;
+    }
+    let q = qv as f32 / qmax as f32;
+    if !q.is_finite() {
+        return 0.12;
+    }
+    let v = q.clamp(0.12, 1.0);
+    if v.is_finite() { v } else { 0.12 }
 }
 
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
@@ -10765,7 +10781,8 @@ impl NativeApp {
                                 meter(ui, sl_spct as f32, if sl_att > 0 { sl_tone } else { col.muted });
                                 // T2S 分位条：P50 / P90 / P95 / P99（>0 才展示，保持旧后端兼容）。
                                 if sl_p50 > 0 || sl_p90 > 0 || sl_p95 > 0 || sl_p99 > 0 {
-                                    let qmax = [sl_p50, sl_p90, sl_p95, sl_p99].into_iter().max().unwrap_or(0).max(1) as f32;
+                                    let qmax_i = [sl_p50, sl_p90, sl_p95, sl_p99].into_iter().max().unwrap_or(0).max(1);
+                                    let qmax = qmax_i as f32;
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         for (ql, qv, qcol) in [
@@ -10775,7 +10792,8 @@ impl NativeApp {
                                             ("P99", sl_p99, col.bad()),
                                         ] {
                                             if qv <= 0 { continue; }
-                                            let frac = (qv as f32 / qmax).clamp(0.12, 1.0);
+                                            // v0.2.582：分位条占比走纯函数 v582_qcard_frac（常规有限正输入逐位一致；非正 / 商非有限归最小 0.12）。
+                                            let frac = v582_qcard_frac(qv, qmax_i);
                                             // v0.2.570：分位小卡宽走纯函数 v570_qcard_w（常规宽度逐像素一致，非有限归最小 44）。
                                             let qw = v570_qcard_w(ui.available_width());
                                             let (qr, qresp) = ui.allocate_exact_size(Vec2::new(qw, 34.0), Sense::hover());
@@ -13129,5 +13147,45 @@ mod tests {
         assert_eq!(v581_acct_pct(i64::MAX, 1), i64::MAX as f64 * 100.0);
         let lo = v581_acct_pct(i64::MIN, i64::MAX);
         assert!(lo.is_finite());
+    }
+
+    #[test]
+    fn v582_qcard_frac_branches() {
+        // 常规：5 / 10 → 0.5；3 / 10 → 0.3；10 / 10 → 1；20 / 10（超上限）→ 1。
+        assert_eq!(v582_qcard_frac(5, 10), 0.5);
+        assert_eq!(v582_qcard_frac(3, 10), 0.3);
+        assert_eq!(v582_qcard_frac(10, 10), 1.0);
+        assert_eq!(v582_qcard_frac(20, 10), 1.0);
+        // 下限 0.12：1 / 100 → 0.01 托到 0.12；11 / 100 → 0.12；12 / 100 → 0.12（恰为下限，区间内原样）；13 / 100 → 0.13 原样。
+        assert_eq!(v582_qcard_frac(1, 100), 0.12);
+        assert_eq!(v582_qcard_frac(11, 100), 0.12);
+        assert_eq!(v582_qcard_frac(12, 100), 0.12);
+        assert_eq!(v582_qcard_frac(13, 100), 0.13);
+        // 与旧式逐位一致（分位值 > 0、qmax > 0）：`(qv as f32 / qmax as f32).clamp(0.12, 1.0)`。
+        for &(qv, qmax) in &[(5i64, 10i64), (1, 3), (7, 9), (12, 100), (119, 1000), (1000, 1000), (1500, 1000), (49, 1000), (2, 3)] {
+            let old = (qv as f32 / qmax as f32).clamp(0.12, 1.0);
+            assert_eq!(v582_qcard_frac(qv, qmax), old);
+        }
+        // 区间内原样（含 f32 舍入）：1 / 3 → 0.33333334 不变；2 / 3 → 0.6666667 不变。
+        assert_eq!(v582_qcard_frac(1, 3), 1.0_f32 / 3.0);
+        assert_eq!(v582_qcard_frac(2, 3), 2.0_f32 / 3.0);
+        // 非正侧 → 0.12（不再 0 / 0 得 NaN 传入填充宽）：0 / 0、0 / 10、5 / 0、负分位 / 负 qmax、负 / 正、正 / 负。
+        assert_eq!(v582_qcard_frac(0, 0), 0.12);
+        assert_eq!(v582_qcard_frac(0, 10), 0.12);
+        assert_eq!(v582_qcard_frac(5, 0), 0.12);
+        assert_eq!(v582_qcard_frac(-5, -10), 0.12);
+        assert_eq!(v582_qcard_frac(-5, 10), 0.12);
+        assert_eq!(v582_qcard_frac(5, -10), 0.12);
+        assert_eq!(v582_qcard_frac(i64::MIN, i64::MIN), 0.12);
+        // 极大 i64：转 f32 仍有限（约 9.22e18）—— 极大 / 极大 → 1；极大 / 1 → 夹到 1；1 / 极大 → 约 1.08e-19 托到 0.12。
+        assert_eq!(v582_qcard_frac(i64::MAX, i64::MAX), 1.0);
+        assert_eq!(v582_qcard_frac(i64::MAX, 1), 1.0);
+        assert_eq!(v582_qcard_frac(1, i64::MAX), 0.12);
+        // i64 转 f32 最大约 9.22e18，qmax ≥ 1 时商恒有限（非有限守卫为防御性）—— 1 << 40 / 1 → 夹到 1。
+        assert_eq!(v582_qcard_frac(1 << 40, 1), 1.0);
+        // 极大 qmax 的半数：i64::MAX / 2 转 f32 舍入到 2^62、i64::MAX 转 f32 为 2^63 → 商恰为 0.5，与旧式一致。
+        let half = v582_qcard_frac(i64::MAX / 2, i64::MAX);
+        assert_eq!(half, ((i64::MAX / 2) as f32 / i64::MAX as f32).clamp(0.12, 1.0));
+        assert_eq!(half, 0.5);
     }
 }

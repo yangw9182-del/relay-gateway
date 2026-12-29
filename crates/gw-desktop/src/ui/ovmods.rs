@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.582：图表第八十六轮低风险打磨（复核 v0.2.581 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.581 未回退：v581_detail_tip_y（约 L2013）、v581_detail_foot_clip（约 L2055）仍在原位、行为不变；
+//! - traffic 明细表头「时间」列名裁剪预算抽成纯函数 v582_time_hdr_budget：max(clip_max_x − 2 − text_x, 8)；
+//!   clip_max_x / text_x 任一非有限或结果非有限回落 8px（旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 裁剪界带进无限预算）；
+//!   traffic 明细表头改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v582_time_hdr_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.578：图表第八十二轮低风险打磨（复核 v0.2.577 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.577 未回退：v577_hero_st_fit（约 L1950）仍在原位、行为不变；
 //! - hero 入口密钥芯片文案截断预算抽成纯函数 v578_key_chip_budget：max(key_w − 40, 8)；
@@ -2061,6 +2067,18 @@ fn v581_detail_foot_clip(body_min_x: f32, body_max_x: f32) -> (f32, f32) {
     if ol.is_finite() && or.is_finite() { (ol, or) } else { (8.0, 9.0) }
 }
 
+/// v0.2.582：traffic 明细表头「时间」列名裁剪预算（纯逻辑，便于极窄内容区 / 退化输入回归）——
+/// max(clip_max_x − 2 − text_x, 8)；clip_max_x / text_x 任一非有限或结果非有限回落 8px
+/// （旧式 NaN 经 max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 裁剪界把无限预算带进截断列名）；
+/// 常规有限输入与 traffic 明细旧内联 `(time_clip.max.x - 2.0 - (head.min.x + 13.0)).max(8.0)` 逐位一致。
+fn v582_time_hdr_budget(clip_max_x: f32, text_x: f32) -> f32 {
+    if !clip_max_x.is_finite() || !text_x.is_finite() {
+        return 8.0;
+    }
+    let b = (clip_max_x - 2.0 - text_x).max(8.0);
+    if b.is_finite() { b } else { 8.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -2742,7 +2760,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // v0.2.546：表头「时间」与 v0.2.544 / v0.2.545 的「成功率 / 成功 / 失败」同口径 —— 极窄内容区（body 宽 < ~154px）下
             // time_clip 右界距起绘 x（head.min.x + 13）可 < 21px，整串直绘「时间」会被裁剪窗右缘切半截 →
             // 新增显式预算 time_hdr_bud: f32（右留 2px 气口）并按实测宽 fit_text 截断，仍超预算则省略该表头；常规宽度像素不变。
-            let time_hdr_bud: f32 = (time_clip.max.x - 2.0 - (head.min.x + 13.0)).max(8.0);
+            // v0.2.582：表头「时间」列名预算走纯函数 v582_time_hdr_budget（常规有限输入逐位不变；非有限回落 8px）。
+            let time_hdr_bud: f32 = v582_time_hdr_budget(time_clip.max.x, head.min.x + 13.0);
             let time_hdr_raw = if pt::tw(p, "时间", &fh) > time_hdr_bud { fit_text(p, "时间", time_hdr_bud, &fh) } else { "时间".to_string() };
             let time_hdr_s: String = if pt::tw(p, &time_hdr_raw, &fh) <= time_hdr_bud { time_hdr_raw } else { String::new() };
             if !time_hdr_s.is_empty() {
@@ -5617,5 +5636,33 @@ mod tests {
         assert_eq!(v581_detail_foot_clip(10.0, -f32::MAX), (-f32::MAX, -f32::MAX + 1.0));
         // 极窄边界恰在 1px 窗：内容区 [100, 109] → ol = min(108, 108) = 108；or = max(101, 109) = 109。
         assert_eq!(v581_detail_foot_clip(100.0, 109.0), (108.0, 109.0));
+    }
+
+    #[test]
+    fn v582_time_hdr_budget_bounds() {
+        // v582_time_hdr_budget：常规有限 —— clip_max_x 200、text_x 113 → 200 − 2 − 113 = 85 原样。
+        assert_eq!(v582_time_hdr_budget(200.0, 113.0), 85.0);
+        // 窄卡（260–420px 内容区）表头时间列裁剪右界 167、起绘 x 13 → 167 − 2 − 13 = 152 原样。
+        assert_eq!(v582_time_hdr_budget(167.0, 13.0), 152.0);
+        // 下限：clip_max_x 23、text_x 13 → 8 恰在下限；clip_max_x 22、text_x 13 → 7 夹到 8；反向 5、13 → −10 夹到 8。
+        assert_eq!(v582_time_hdr_budget(23.0, 13.0), 8.0);
+        assert_eq!(v582_time_hdr_budget(22.0, 13.0), 8.0);
+        assert_eq!(v582_time_hdr_budget(5.0, 13.0), 8.0);
+        // 小数：clip_max_x 100.5、text_x 13.25 → 85.25 原样。
+        assert!((v582_time_hdr_budget(100.5, 13.25) - 85.25).abs() < 1e-6);
+        // 负坐标：clip_max_x −40、text_x −100 → −42 − (−100) = 58 原样。
+        assert_eq!(v582_time_hdr_budget(-40.0, -100.0), 58.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v582_time_hdr_budget(v, 13.0), 8.0);
+            assert_eq!(v582_time_hdr_budget(200.0, v), 8.0);
+            assert_eq!(v582_time_hdr_budget(v, v), 8.0);
+        }
+        // 极值有限：clip_max_x = f32::MAX、text_x 13 → MAX − 15 舍入回 MAX 仍有限 → 原样；
+        // clip_max_x = −f32::MAX → 夹到 8；clip_max_x = f32::MAX、text_x = −f32::MAX → 差溢出 +Inf 回落 8。
+        assert_eq!(v582_time_hdr_budget(f32::MAX, 13.0), f32::MAX);
+        assert_eq!(v582_time_hdr_budget(-f32::MAX, 13.0), 8.0);
+        assert_eq!(v582_time_hdr_budget(f32::MAX, -f32::MAX), 8.0);
+        assert_eq!(v582_time_hdr_budget(-f32::MAX, -f32::MAX - 100.0), 8.0);
     }
 }

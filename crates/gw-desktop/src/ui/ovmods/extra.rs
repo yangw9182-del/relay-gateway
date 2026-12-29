@@ -43,6 +43,7 @@
 //! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 环形图例「其余」列宽抽为纯函数 `v575_donut_all_w`：常规沿用「有剩余项且剩余占比 > 0 且图例卡宽 ≥ 126 取 42，否则 0」逐像素不变；图例卡宽或剩余占比非有限时归 0；② 签到概览「尚未签到」数抽为纯函数 `v575_ck_pending`：常规沿用 `(站点数 − 今日成功 − 今日失败).max(0)` 数值一致（10 / 6 / 1 → 3）；任一输入非有限或差溢出 ±∞ 时归 0；③ 卡片脚注分隔线左右半段宽抽为纯函数 `v575_foot_seg_w`：常规沿用 `(中点 − 端点).max(1.0)` 逐像素不变（210 / 102 → 108）；任一输入非有限或差溢出 ±∞ 时回落最小 1.0。三函数附 `#[test]`；沿用既有 Id 子盐 / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.572：细节打磨（2 处，2026-12-28）—— ① 明细视图行内迷你占比条填充宽抽为纯函数 `v572_detail_bar_fill_w`：常规沿用 `(条宽 × 占比).max(2)` 逐像素不变（条宽 60 / 占比 0.5 → 30；调用处 `frac > 0` 与 `fr.width() > 7` 门槛不变）；条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0；极窄条（条宽 < 2 且占比 > 0）夹到条宽，不再以最小 2px 越出条右缘；② 折线视图顶部玻璃图例条底部强调渐隐线宽抽为纯函数 `v572_line_gw`：常规沿用 `(图例条宽 × 0.42).max(16)` 逐像素不变（条宽 300 → 126；调用处 `lr.width() > 36` 门槛不变），图例条宽非有限时归最小 16，不再把 NaN 宽传入渐变矩形。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.581：细节打磨（1 处，2026-12-29）—— 最近调用（calls）右侧迷你滚动条拇指占比抽为纯函数 `v581_calls_thumb_frac`：常规（可视行 > 0、总行 > 0）沿用 `(vis_rows / rows.len()).clamp(0.12, 1.0)` 逐位不变（3 / 10 → 0.3；1 / 100 → 0.12；10 / 10 → 1）；任一行数为 0 或商非有限时归最小 0.12（不再 0 / 0 得 NaN 传入 `v560_thumb_h` 的拇指高）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.582：细节打磨（1 处，2026-12-29）—— 免费额度（freeQuota）明细每模型「占总额活号」百分比抽为纯函数 `v582_fq_alive_pct`：常规（总额 > 0 且两侧有限）沿用 `alive.max(0.0) / total_alive * 100.0` 逐位不变（alive 3 / 总额 12 → 25；alive 0 → 0；负 alive 托到 0；超总额不夹上限，如 15 / 10 → 150）；总额 ≤ 0 或任一输入非有限 / 商积溢出 ±∞ 时归 0（不再 0 / 0 得 NaN 传入「活号 · N%」文案）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1829,7 +1830,8 @@ fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             };
             let alive = jf(m, "accounts_alive");
             // v0.2.501：免费额度明细补充「占总额比例」芯片，比裸活号数更有信息量。
-            let pct = if total_alive > 0.0 { alive.max(0.0) / total_alive * 100.0 } else { 0.0 };
+            // v0.2.582：占比走纯函数 v582_fq_alive_pct（常规与旧式逐位一致；总额 ≤ 0 / 非有限 / 溢出归 0）。
+            let pct = v582_fq_alive_pct(alive, total_alive);
             ch::Row::new(name, alive, format!("{} 活号 · {pct:.0}%", fmt_int(alive as i64)), ch::hue(i))
         })
         .collect();
@@ -2423,6 +2425,21 @@ fn v581_calls_thumb_frac(vis_rows: usize, total_rows: usize) -> f32 {
     }
     let v = q.clamp(0.12, 1.0);
     if v.is_finite() { v } else { 0.12 }
+}
+
+/// v0.2.582：免费额度明细每模型「占总额活号」百分比 —— 常规沿用 `alive.max(0.0) / total_alive * 100.0` 逐位不变
+/// （alive 3 / 总额 12 → 25；alive 0 → 0；负 alive 托到 0；超总额不夹上限，如 15 / 10 → 150）；与旧式 `if total_alive > 0 { … } else { 0.0 }` 一致；
+/// 总额 ≤ 0 或任一输入非有限时归 0，商 / 积溢出 ±∞ 时亦归 0（不再把 NaN 传入「活号 · N%」文案）。
+fn v582_fq_alive_pct(alive: f64, total_alive: f64) -> f64 {
+    if !alive.is_finite() || !total_alive.is_finite() || total_alive <= 0.0 {
+        return 0.0;
+    }
+    let q = alive.max(0.0) / total_alive;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let v = q * 100.0;
+    if v.is_finite() { v } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -3348,5 +3365,53 @@ mod tests {
         let big = 1usize << 60;
         assert_eq!(v581_calls_thumb_frac(big / 2, big), 0.5);
         assert_eq!(v581_calls_thumb_frac(big / 10, big), 0.1_f32.clamp(0.12, 1.0));
+    }
+
+    #[test]
+    fn v582_fq_alive_pct_branches() {
+        // 常规：alive 3 / 总额 12 → 25；alive 1 / 总额 3 → 1 / 3 × 100；alive 0 → 0；全额 10 / 10 → 100。
+        assert_eq!(v582_fq_alive_pct(3.0, 12.0), 25.0);
+        assert_eq!(v582_fq_alive_pct(1.0, 3.0), 1.0_f64 / 3.0 * 100.0);
+        assert_eq!(v582_fq_alive_pct(0.0, 12.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(10.0, 10.0), 100.0);
+        // 超总额不夹上限：15 / 10 → 150；2 / 1 → 200（与旧式 `if total > 0 { alive.max(0) / total * 100 }` 一致）。
+        assert_eq!(v582_fq_alive_pct(15.0, 10.0), 150.0);
+        assert_eq!(v582_fq_alive_pct(2.0, 1.0), 200.0);
+        // 负 alive 托到 0：−3 / 12 → 0；−0.0 / 12 → 0（IEEE 比较下 −0.0 == 0.0）。
+        assert_eq!(v582_fq_alive_pct(-3.0, 12.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(-0.0, 12.0), 0.0);
+        // 与旧式逐位一致（总额 > 0、两侧有限）：`alive.max(0.0) / total_alive * 100.0`。
+        for &(alive, total) in &[(3.0_f64, 12.0_f64), (1.0, 3.0), (7.0, 9.0), (0.0, 5.0), (15.0, 10.0), (-2.0, 8.0), (2.5, 10.0)] {
+            let old = if total > 0.0 { alive.max(0.0) / total * 100.0 } else { 0.0 };
+            assert_eq!(v582_fq_alive_pct(alive, total), old);
+        }
+        // 总额 ≤ 0 → 0（旧式同判据，不再 0 / 0 得 NaN 或负占比）。
+        assert_eq!(v582_fq_alive_pct(5.0, 0.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(0.0, 0.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(5.0, -10.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(-5.0, -10.0), 0.0);
+        // 任一输入非有限 → 0（旧版 NaN / ∞ 会直接传入「活号 · N%」文案）。
+        assert_eq!(v582_fq_alive_pct(f64::NAN, 12.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(3.0, f64::NAN), 0.0);
+        assert_eq!(v582_fq_alive_pct(f64::INFINITY, 12.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(f64::NEG_INFINITY, 12.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(3.0, f64::INFINITY), 0.0);
+        assert_eq!(v582_fq_alive_pct(3.0, f64::NEG_INFINITY), 0.0);
+        // 溢出守卫：极大 alive / 极小正总额 → 商 +∞ 归 0（先判商有限）；极大 / 极大 → 100；极大 × 100 溢出 +∞ → 归 0。
+        assert_eq!(v582_fq_alive_pct(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v582_fq_alive_pct(f64::MAX, f64::MAX), 100.0);
+        assert_eq!(v582_fq_alive_pct(f64::MAX, 1.0), 0.0);
+        assert_eq!(v582_fq_alive_pct(1.0e307, 1.0), 0.0);
+        // 1e306 × 100 = 1e308 仍有限：原样保留（不误伤极大有限结果；容差核对避免十进制字面量双重舍入）。
+        let huge = v582_fq_alive_pct(1.0e306, 1.0);
+        assert!(huge.is_finite());
+        assert!((huge / 1.0e308 - 1.0).abs() < 1.0e-12);
+        // 极小正总额 1e-308、alive 1e-307 → 10；alive 1.0 / 1e-308 → 商 1e308、积 +∞ → 0。
+        let small = v582_fq_alive_pct(1.0e-307, 1.0e-308);
+        assert!((small - 10.0).abs() < 1.0e-9);
+        assert_eq!(v582_fq_alive_pct(1.0, 1.0e-308), 0.0);
+        // 极小 alive 1e-320 / 总额 1 → 1e-318 → 0（有限，不 panic、不产生 NaN）。
+        let tiny = v582_fq_alive_pct(1.0e-320, 1.0);
+        assert!(tiny.is_finite() && tiny >= 0.0);
     }
 }

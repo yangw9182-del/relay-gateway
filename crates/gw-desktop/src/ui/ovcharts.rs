@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.582：图表第八十六轮低风险打磨（复核 v0.2.581 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.581 未回退：v581_line2_tip_avail（约 L4057）、v581_vbar_anchor_x（约 L4069）仍在原位、行为不变；
+//! - 双折线悬停浮层第三行（较活跃均值）裁剪预算抽成纯函数 v582_line2_cmp_budget：
+//!   min(max(right_x − 6 − cx0, 8), text_w)；任一输入非有限或结果非有限回落 8px
+//!   （旧式 NaN 经 max / min 规则透传 NaN 预算进 fit_text，+Inf 右界把无限预算带进截断标签）；
+//!   line_chart2 改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v582_line2_cmp_budget_bounds，不引入 egui 运行期依赖。
 //! v0.2.578：图表第八十二轮低风险打磨（复核 v0.2.577 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.577 未回退：v577_empty_pill_w（约 L4030）仍在原位、行为不变；
 //! - 读数条（stat_strip）窄宽退化分支的标签可用宽抽成纯函数 v578_stat_lab_avail：
@@ -3890,7 +3897,8 @@ fn line_chart2_impl(
                             let cx0 = if narrow_tip { br.min.x + 6.0 } else { br.min.x + 8.0 };
                             // v0.2.524：第三行预算旧为 min(右留 4px, text_w)，常规浮层右留 4 与主读数预算一致但右缘比读数多伸 0px（读数右留 4），
                             // 这里改按 br.max.x − 6.0 与窄/常规对称气口（主读数预算 w−6 / w−10），第三行不再成为浮层内最贴边的元素。
-                            let ctw = (br.max.x - 6.0 - cx0).max(8.0).min(text_w);
+                            // v0.2.582：第三行裁剪预算走纯函数 v582_line2_cmp_budget（常规有限输入逐位不变；非有限回落 8px）。
+                            let ctw = v582_line2_cmp_budget(br.max.x, cx0, text_w);
                             // v0.2.536：同上，第三行截断结果按实测宽复检，仍超预算则省略。
                             let cs_raw = super::ov::fit_text(p, ct, ctw, &cf);
                             let cs: String = if pt::tw(p, &cs_raw, &cf) <= ctw { cs_raw } else { String::new() };
@@ -4079,6 +4087,19 @@ fn v581_vbar_anchor_x(cx: f32, tip_min_x: f32, tip_max_x: f32) -> f32 {
     } else {
         lo
     }
+}
+
+/// v0.2.582：双折线悬停浮层第三行（较活跃均值）裁剪预算（纯逻辑，便于极窄浮层 / 退化输入回归）——
+/// min(max(right_x − 6 − cx0, 8), text_w)；任一输入非有限或结果非有限回落 8px
+/// （旧式 NaN 经 max / min 规则透传 NaN 预算进 fit_text，+Inf 右界把无限预算带进截断标签）；
+/// text_w 本身低于 8 时保持原样不再上夹（与旧内联 `.min(text_w)` 顺序逐位一致）；
+/// 常规有限输入与 line_chart2 旧内联 `(br.max.x - 6.0 - cx0).max(8.0).min(text_w)` 逐位一致。
+fn v582_line2_cmp_budget(right_x: f32, cx0: f32, text_w: f32) -> f32 {
+    if !right_x.is_finite() || !cx0.is_finite() || !text_w.is_finite() {
+        return 8.0;
+    }
+    let b = (right_x - 6.0 - cx0).max(8.0).min(text_w);
+    if b.is_finite() { b } else { 8.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6029,5 +6050,39 @@ mod tests {
         assert_eq!(v581_vbar_anchor_x(0.0, -f32::MAX, 200.0), 0.0);
         assert_eq!(v581_vbar_anchor_x(f32::MAX, -f32::MAX, 200.0), 192.0);
         assert_eq!(v581_vbar_anchor_x(-f32::MAX, -f32::MAX, 200.0), -f32::MAX);
+    }
+
+    #[test]
+    fn v582_line2_cmp_budget_bounds() {
+        // v582_line2_cmp_budget：常规有限 —— right_x 300、cx0 120 → 300 − 6 − 120 = 174，小于 text_w 200 原样。
+        assert_eq!(v582_line2_cmp_budget(300.0, 120.0, 200.0), 174.0);
+        // 窄卡浮层（rect 宽 260–420px 下浮层受 rect 约束）：right_x 260、cx0 106 → 260 − 6 − 106 = 148 原样。
+        assert_eq!(v582_line2_cmp_budget(260.0, 106.0, 150.0), 148.0);
+        // text_w 更窄时取 text_w：right_x 400、cx0 108、text_w 100 → 286.min(100) = 100 原样。
+        assert_eq!(v582_line2_cmp_budget(400.0, 108.0, 100.0), 100.0);
+        // 下限：right_x 110、cx0 108 → −4 夹到 8，再取 min(200) = 8。
+        assert_eq!(v582_line2_cmp_budget(110.0, 108.0, 200.0), 8.0);
+        // text_w 低于 8 时按旧式 .min(text_w) 顺序原样保留（不在 8 上二次上夹）：8.min(5) = 5。
+        assert_eq!(v582_line2_cmp_budget(110.0, 108.0, 5.0), 5.0);
+        assert_eq!(v582_line2_cmp_budget(300.0, 120.0, 6.0), 6.0);
+        // 小数：right_x 300.5、cx0 120.25、text_w 200 → 300.5 − 6 − 120.25 = 174.25。
+        assert!((v582_line2_cmp_budget(300.5, 120.25, 200.0) - 174.25).abs() < 1e-6);
+        // 负坐标：right_x −40、cx0 −100、text_w 200 → −46 − (−100) = 54 原样。
+        assert_eq!(v582_line2_cmp_budget(-40.0, -100.0, 200.0), 54.0);
+        // 非有限：任一输入 NaN / ±Inf 一律回落 8px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v582_line2_cmp_budget(v, 120.0, 200.0), 8.0);
+            assert_eq!(v582_line2_cmp_budget(300.0, v, 200.0), 8.0);
+            assert_eq!(v582_line2_cmp_budget(300.0, 120.0, v), 8.0);
+            assert_eq!(v582_line2_cmp_budget(v, v, v), 8.0);
+        }
+        // 极值有限：right_x = f32::MAX、cx0 6、text_w MAX → MAX − 12 舍入回 MAX，max(8)=MAX，min(MAX)=MAX 原样；
+        // right_x = −f32::MAX、cx0 6、text_w 200 → −MAX − 12 舍入回 −MAX → 夹到 8；
+        // right_x = f32::MAX、cx0 = −f32::MAX → 差溢出 +Inf，max(8)=+Inf，再 min(text_w 200) = 200；
+        // 同溢出但 text_w = f32::MAX 时 +Inf.min(MAX) = MAX（f32::min 取有限侧）。
+        assert_eq!(v582_line2_cmp_budget(f32::MAX, 6.0, f32::MAX), f32::MAX);
+        assert_eq!(v582_line2_cmp_budget(-f32::MAX, 6.0, 200.0), 8.0);
+        assert_eq!(v582_line2_cmp_budget(f32::MAX, -f32::MAX, 200.0), 200.0);
+        assert_eq!(v582_line2_cmp_budget(f32::MAX, -f32::MAX, f32::MAX), f32::MAX);
     }
 }

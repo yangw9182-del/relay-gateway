@@ -160,6 +160,36 @@ fn v581_pct_1dp(num: u64, den: u64) -> f64 {
     }
 }
 
+/// v0.2.582：展示用两位小数舍入 `(v * 100).round() / 100`（健康度等字段）。
+/// 有限常规输入与旧内联式逐位一致；NaN / ±Inf 返回 0.0；舍入后溢出非有限也回落 0.0，
+/// 避免 JSON 序列化成 null。
+fn v582_round2(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 100.0).round() / 100.0;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.582：余额估算 token 数 `(bal * 500_000).round()`。
+/// 有限输入（含 0 / 负数）与旧内联式逐位一致；NaN / ±Inf / 乘积溢出为 Inf 回落 0.0，
+/// 避免 JSON 序列化成 null。
+fn v582_est_tokens(bal: f64) -> f64 {
+    if !bal.is_finite() {
+        return 0.0;
+    }
+    let r = (bal * 500_000.0).round();
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
+}
+
 /// 把分钟桶铺成 `/api/series` 响应体（纯函数，便于单测）。
 fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     let mut sum_ok = 0u64;
@@ -1309,7 +1339,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             .map(|(attempts, ok, last_ts, last_gid, m)| {
                 let rm = ctx.hist.route_detail(&m).unwrap_or_default();
                 let r1 = |v: f64| (v * 10.0).round() / 10.0;
-                let r2 = |v: f64| (v * 100.0).round() / 100.0;
+                // v0.2.582：r2 改走 v582_round2（常规有限值逐位一致，非有限归 0）。
+                let r2 = |v: f64| v582_round2(v);
                 let ttft_avg_ms = if rm.ttft_n > 0 { rm.ttft_sum_ms / rm.ttft_n } else { 0 };
                 let primary_ttft_avg_ms = if rm.primary_ttft_n > 0 {
                     rm.primary_ttft_sum_ms / rm.primary_ttft_n
@@ -1519,7 +1550,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "inflight": st.map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                     "ok": st.map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                     "fail": st.map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                    "health": st.map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
+                    // v0.2.582：健康度两位小数舍入改走 v582_round2（常规值逐位一致）。
+                    "health": st.map(|s| v582_round2(s.health())).unwrap_or(0.6),
                     "cool_left_s": st.map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
                     "models_blocked": st.map(|s| s.model_bad.lock().len()).unwrap_or(0),
                 }));
@@ -1868,7 +1900,8 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
                 "inflight": st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                 "ok": st.as_ref().map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                 "fail": st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
+                // v0.2.582：健康度两位小数舍入改走 v582_round2（常规值逐位一致）。
+                "health": st.as_ref().map(|s| v582_round2(s.health())).unwrap_or(0.6),
                 "cool_left_s": st.as_ref().map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
                 "last_ms": st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                 "bound_proxy": bindings.get(&bind_key).cloned().unwrap_or_default(),
@@ -2018,7 +2051,8 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
             // 面板要按「今天」标记，得把 day 一起给出去，否则跨零点后
             // 昨天成功的记录会被当成本轮结果。
             let day = v.day.as_str();
-            let est_tokens = (bal * 500_000.0).round();
+            // v0.2.582：余额估算 token 改走 v582_est_tokens（正余额逐位一致，异常归 0）。
+            let est_tokens = v582_est_tokens(bal);
             recent.push(json!({
                 "name": name,
                 "ok": v.ok,
@@ -2043,10 +2077,11 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         "failing": sum.failing,
         "today_in": sum.today_in,
         "ran_today": sum.ran_today,
-        "normal_balance": (normal_balance * 100.0).round() / 100.0,
-        "big_balance": (big_balance * 100.0).round() / 100.0,
-        "normal_tokens": (normal_balance * 500_000.0).round(),
-        "big_tokens": (big_balance * 500_000.0).round(),
+        // v0.2.582：余额两位小数与估算 token 改走 v582_round2 / v582_est_tokens。
+        "normal_balance": v582_round2(normal_balance),
+        "big_balance": v582_round2(big_balance),
+        "normal_tokens": v582_est_tokens(normal_balance),
+        "big_tokens": v582_est_tokens(big_balance),
         "big_count": big_count,
         "running": is_running,
         "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
@@ -2298,7 +2333,8 @@ pub async fn checkin_sites(
             "msg": msg,
             "today_in": st.map(|v| v.today_in).unwrap_or(0.0),
             "balance": st.and_then(|v| v.balance),
-            "est_tokens": (bal * 500_000.0).round(),
+            // v0.2.582：余额估算 token 改走 v582_est_tokens（正余额逐位一致，异常归 0）。
+            "est_tokens": v582_est_tokens(bal),
             "last_run": st.map(|v| v.last_run.as_str()).unwrap_or(""),
             "need_manual": gw_runtime::checkin::is_captcha(msg),
             // 人机验证窗截止日（hum_day + 7 天），空串表示没有该标记
@@ -9344,5 +9380,56 @@ mod tests {
         assert!(big.is_finite(), "big={big}");
         assert_eq!(big, 100.0);
         assert_eq!(v581_pct_1dp(0, u64::MAX), 0.0);
+    }
+
+    // ---------- v0.2.582：health 两位小数舍入与余额估算 token 抽成纯函数 ----------
+
+    #[test]
+    fn v582_round2_and_est_tokens_match_inline_and_guard_edges() {
+        use super::{v582_est_tokens, v582_round2};
+        // 常规有限值：与旧内联式逐位一致。
+        for v in [0.0_f64, 0.6, 0.12, 0.99, 0.125, 0.875, 1.0, 12.345, -0.125, 1e-9] {
+            let old = (v * 100.0).round() / 100.0;
+            assert_eq!(v582_round2(v), old, "v={v}");
+        }
+        // 手算锚点：0.6→60/100=0.6；0.125→12.5 远离零舍入 13→0.13；
+        // 0.875→87.5→88→0.88；-0.125→-13→-0.13；0.333…→33.33…→33→0.33；
+        // 0.004→0.4→0→0.0；0.99→99→0.99。
+        assert_eq!(v582_round2(0.0), 0.0);
+        assert_eq!(v582_round2(0.6), 0.6);
+        assert_eq!(v582_round2(0.125), 0.13);
+        assert_eq!(v582_round2(0.875), 0.88);
+        assert_eq!(v582_round2(-0.125), -0.13);
+        assert_eq!(v582_round2(0.3333333333333333), 0.33);
+        assert_eq!(v582_round2(0.004), 0.0);
+        assert_eq!(v582_round2(0.99), 0.99);
+        assert_eq!(v582_round2(1.0), 1.0);
+        // 非有限与乘积溢出：一律 0.0（不产出 NaN/Inf，JSON 不为 null）。
+        assert_eq!(v582_round2(f64::NAN), 0.0);
+        assert_eq!(v582_round2(f64::INFINITY), 0.0);
+        assert_eq!(v582_round2(f64::NEG_INFINITY), 0.0);
+        // f64::MAX * 100 溢出为 +Inf → 回落 0.0。
+        assert_eq!(v582_round2(f64::MAX), 0.0);
+
+        // 余额估算 token：有限值（含 0 / 负数）与旧式一致。
+        for bal in [0.0_f64, 0.5, 1.0, 1.25, 3.0, 12.34, -1.0, -0.001, 1e-12] {
+            let old = (bal * 500_000.0).round();
+            assert_eq!(v582_est_tokens(bal), old, "bal={bal}");
+        }
+        // 手算锚点：1.0→500000；0.5→250000；1.25→625000；3.0→1500000；
+        // 0.001→500；-1.0→-500000；-0.001→-500；1e-12→5e-7 舍入 0。
+        assert_eq!(v582_est_tokens(1.0), 500_000.0);
+        assert_eq!(v582_est_tokens(0.5), 250_000.0);
+        assert_eq!(v582_est_tokens(1.25), 625_000.0);
+        assert_eq!(v582_est_tokens(3.0), 1_500_000.0);
+        assert_eq!(v582_est_tokens(0.001), 500.0);
+        assert_eq!(v582_est_tokens(-1.0), -500_000.0);
+        assert_eq!(v582_est_tokens(-0.001), -500.0);
+        assert_eq!(v582_est_tokens(1e-12), 0.0);
+        // 非有限与溢出：NaN / ±Inf / f64::MAX（*500000→+Inf）均回落 0.0。
+        assert_eq!(v582_est_tokens(f64::NAN), 0.0);
+        assert_eq!(v582_est_tokens(f64::INFINITY), 0.0);
+        assert_eq!(v582_est_tokens(f64::NEG_INFINITY), 0.0);
+        assert_eq!(v582_est_tokens(f64::MAX), 0.0);
     }
 }
