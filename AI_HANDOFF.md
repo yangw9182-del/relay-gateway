@@ -70145,4 +70145,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.696.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`2368d26707ba1b33b1c9a0fc7714f7fb5bafd7a4`（tree `2bd0dc5eab714011af96ba0cb7e7b12fbaebc5cf`）；标签 `v0.2.593`（annotated tag 对象 `cf3efb0718a37778f16e2e4edd51aa792da474fd`）。
+- GitHub Actions：CI run `52601836810` — build 成功（success），产物已发布。
+- Release `502955695`：
+  - `RelayGateway-v0.2.593-Setup.exe`：15450693 B（asset id 967202513）。
+  - `relay-gateway-v0.2.593-windows-x64.zip`：36136804 B（asset id 967202517）。
+- 本机安装：旧进程 pid 2904（子进程 12480,13324）→ 新进程 pid 384，WorkingSet 186.2 MB，窗口句柄 1770452，端口 8790 监听；health 版本 `0.2.593`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0；log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 1770452、CPU 采样 可见 4.1 / 最小化 0.3 / 恢复 0.3）。
+- 日志最近 400 行：0 条异常。Python 进程 3080 proxy_app.py（pythonw）存活；2536 smart_gateway.py / 2592 gateway_watchdog.py / 5576 codearts_bridge.py / 12828 q_watch_ok_1228.py / 9316 _refresh_lists.py / 11636 _sync_inventory.py / 7300 _checkin_round.py 存活（本轮未对这些 pid 做任何停止动作）；本轮安装只结束旧 relay-gateway 进程（旧 pid 2904，子进程 12480,13324），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52601836810`，build 任务 success）完成；测试按 #[test] 计数 gw-api 353（relay 58）/ gw-runtime 430 普通 + 11 tokio（subscriptions 11 / workbuddy 9），以 CI 日志为准；本地未复测。
+- 截图 `screen243.png`（1600×1000，已收回托盘）：运行概览页、雅白云母浅色主题、原版 Rust 引擎在线 v0.2.593（监听 127.0.0.1:8790、连续运行 6 分 12 秒）；顶部模块管理 14；控制总览 服务运行中、号池 全部、接入地址 http://127.0.0.1:8790/v1、入口密钥 sk-gw-•••••a822；核心指标：活跃站点 1.2 万 / 2.0 万（启用 2.0 万站、存活率 57%）、托管账号 1.4 万（跨全部分组池自动轮换）、可用模型 3,230（支持多站点模糊别名路由）、代理出口 3,925（库存 24 万、国内 0 节点）、今日签到 0 / 2.8 万（普通约 1799 亿 tok · 今日 +0）；请求吞吐趋势：按分钟统计成功 / 失败请求数，30 分钟折线，成功率 100%、失败率 0%、峰值 2（04:12）、P95 桶 2、活跃均值 2/桶、活跃桶 4/30，成功 100.0% / 失败率 0% / 共 7 次 / 活跃均值 2/桶 / 最新点 04:15；环形图 100% 成功率，通配兜底 已启用、代理作用域 国内、签到异常 无异常；活跃代理地区 Top 5：GB 1,405、未知 498、US 484、ID 249、NL 124；左侧 接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 7 / 签到中心 0 / 代理出口池 3,925；无回归。
+- 本版内容（§4.696.2）：A 图表：ovcharts.rs 468907 B 6707 行（71 -> 72 测试），新增 v593_hbar_pct_frac；ovmods.rs 458564 B 6321 行（67 -> 68 测试），新增 v593_pct1_round。B 子页面：ui.rs 832807 B 13625 行（39 -> 40 测试），新增 v593_avg_spell_txt；extra.rs 272420 B 3904 行（38 -> 39 测试），新增 v593_succ_pct_txt。C 后端：gw-runtime src/checkin_engine.rs 138613 B 3356 行（19 -> 20 测试），新增 v593_route_ok_ratio；gw-runtime src/provider_host.rs 45075 B 1141 行（5 -> 6 测试），新增 v593_auth_key_tail；gw-api src/providers_ext.rs 19034 B 518 行（5 -> 6 测试），新增 v593_flow_too_long。
+- 安装后 exe：26044416 B 2026-12-30 04:03:56 sha256 A2BE987CE6AA1C7893D4CD53ED6C6D51FB06665B05637A5137DEF731C43B8501。
