@@ -6011,9 +6011,10 @@ mod tests {
         // 小数：浮层 [100.5, 200.25]、cx 150.75 → 150.75 原样；cx 100.5 → 108.5。
         assert!((v581_vbar_anchor_x(150.75, 100.5, 200.25) - 150.75).abs() < 1e-6);
         assert!((v581_vbar_anchor_x(100.5, 100.5, 200.25) - 108.5).abs() < 1e-6);
-        // 负坐标浮层：[-40, 40]、cx 0 → 0 原样；cx −30 → −32（min + 8）。
+        // 负坐标浮层：[-40, 40]、cx 0 → 0 原样；cx −30 在 [−32, 32] 内原样 −30；cx −35 → −32（min + 8）。
         assert_eq!(v581_vbar_anchor_x(0.0, -40.0, 40.0), 0.0);
-        assert_eq!(v581_vbar_anchor_x(-30.0, -40.0, 40.0), -32.0);
+        assert_eq!(v581_vbar_anchor_x(-30.0, -40.0, 40.0), -30.0);
+        assert_eq!(v581_vbar_anchor_x(-35.0, -40.0, 40.0), -32.0);
         // 非有限：cx NaN / ±Inf → 回落左界 108；tip_max_x NaN / ±Inf → 回落左界 108；
         // tip_min_x NaN / ±Inf → 左界回落 8px，cx 150 仍夹在 [8, 192] 内原样 150；三者全非有限 → 左界 8px。
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

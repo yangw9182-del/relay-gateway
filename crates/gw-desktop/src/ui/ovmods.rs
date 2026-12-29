@@ -5609,11 +5609,11 @@ mod tests {
             assert_eq!(v581_detail_foot_clip(v, v), (8.0, 9.0));
         }
         // 极值有限：max = f32::MAX → ol = min(18, MAX − 1) = 18；or = MAX − 8 舍入回 MAX 仍有限 → (18, MAX)；
-        // min = −f32::MAX、max 200 → ol = max − 1 = 199；or = max(192, 199 + 1 = 200) = 200；
+        // min = −f32::MAX、max 200 → min + 8 舍入回 −MAX，ol = min(−MAX, 199) = −MAX；or = max(192, −MAX + 1 = −MAX) = 192；
         // min = 10、max = −f32::MAX → ol = 18.min(−MAX − 1 = −MAX) = −MAX；
         // or = max(−MAX − 8 = −MAX, −MAX + 1) = −MAX + 1（1px 窗右界）→ (−MAX, −MAX + 1)。
         assert_eq!(v581_detail_foot_clip(10.0, f32::MAX), (18.0, f32::MAX));
-        assert_eq!(v581_detail_foot_clip(-f32::MAX, 200.0), (199.0, 200.0));
+        assert_eq!(v581_detail_foot_clip(-f32::MAX, 200.0), (-f32::MAX, 192.0));
         assert_eq!(v581_detail_foot_clip(10.0, -f32::MAX), (-f32::MAX, -f32::MAX + 1.0));
         // 极窄边界恰在 1px 窗：内容区 [100, 109] → ol = min(108, 108) = 108；or = max(101, 109) = 109。
         assert_eq!(v581_detail_foot_clip(100.0, 109.0), (108.0, 109.0));
