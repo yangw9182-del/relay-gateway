@@ -427,15 +427,27 @@ pub fn redacted(secrets: &Secrets) -> Value {
     json!(items)
 }
 
+/// v0.2.584：掩码星号个数抽成纯函数。
+///
+/// - `n <= 4`：整串掩码，至少 1 个星号（`n.max(1)`，空串退化守卫也返回 1）；
+/// - `n > 4`：中间 `(n - 4).min(8)` 个星号（`saturating_sub` 防止极端下溢）。
+fn v584_mask_stars(n: usize) -> usize {
+    if n <= 4 {
+        n.max(1)
+    } else {
+        n.saturating_sub(4).min(8)
+    }
+}
+
 /// 只回显首尾各 2 字符，中间一律掩码。
 fn mask_hint(v: &str) -> String {
     let n = v.chars().count();
     if n <= 4 {
-        return "*".repeat(n.max(1));
+        return "*".repeat(v584_mask_stars(n));
     }
     let head: String = v.chars().take(2).collect();
     let tail: String = v.chars().skip(n - 2).collect();
-    format!("{head}{}{tail}", "*".repeat((n - 4).min(8)))
+    format!("{head}{}{tail}", "*".repeat(v584_mask_stars(n)))
 }
 
 /// 常用条目标签名（约定俗成，仅作文档提示）。
@@ -633,5 +645,28 @@ mod tests {
         assert!(v.get("token").is_none());
         assert!(!v.enabled());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- v0.2.584：mask_hint 星号个数纯函数（逐条手算） ----
+    #[test]
+    fn v584_mask_stars_matches_inline_and_guards_edges() {
+        // n <= 4：整串掩码，且空串退化守卫为 1。
+        assert_eq!(v584_mask_stars(0), 1);
+        assert_eq!(v584_mask_stars(1), 1);
+        assert_eq!(v584_mask_stars(3), 3);
+        assert_eq!(v584_mask_stars(4), 4);
+        // n > 4：中间 (n-4).min(8) 个星号。
+        assert_eq!(v584_mask_stars(5), 1);
+        assert_eq!(v584_mask_stars(11), 7);
+        assert_eq!(v584_mask_stars(12), 8);
+        assert_eq!(v584_mask_stars(13), 8);
+        assert_eq!(v584_mask_stars(16), 8);
+        assert_eq!(v584_mask_stars(100), 8);
+        // usize::MAX：饱和减后 min(8) 封顶 8。
+        assert_eq!(v584_mask_stars(usize::MAX), 8);
+        // mask_hint 端到端口径不变。
+        assert_eq!(mask_hint("abc"), "***");
+        assert_eq!(mask_hint("abcdef"), "ab**ef");
+        assert_eq!(mask_hint("abcdefghijklmnop"), "ab********op");
     }
 }

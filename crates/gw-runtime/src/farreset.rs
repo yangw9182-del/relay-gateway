@@ -51,6 +51,12 @@ const CODEX_OUT_TYPES: [&str; 2] = ["usage_limit_reached", "usage_not_included"]
 /// Gemini 的「多久以后再来」详情类型。
 const GEMINI_RETRY_INFO: &str = "type.googleapis.com/google.rpc.RetryInfo";
 
+/// v0.2.584：把 `wait_secs: u64` 饱和转成 `i64`（超过 `i64::MAX` 封顶，不依赖 `as` 回绕）。
+/// 正常输入（<= i64::MAX）与原 `i64::try_from(..).unwrap_or(i64::MAX)` 逐位一致。
+fn v584_wait_secs_i64(wait_secs: u64) -> i64 {
+    i64::try_from(wait_secs).unwrap_or(i64::MAX)
+}
+
 /// 这次 429 要等多久，且它是不是「远」到该按额度耗尽来说。
 ///
 /// `wait` 是上游 `Retry-After` 解析出的秒数（本地 `upstream::parse_retry_after`
@@ -197,7 +203,7 @@ pub fn end_turn_said(
             // v0.2.519：`Retry-After` 极端值（秒数超 i64 / 接近 i64::MAX）时旧的
             // `now_unix + wait_secs as i64` 会回绕成负数或 debug 下 panic，且反序列化
             // 出来的巨型秒数会被塞进 `resets_in_seconds`。改为饱和加、秒数钳到 i64::MAX。
-            let wait_i64 = i64::try_from(wait_secs).unwrap_or(i64::MAX);
+            let wait_i64 = v584_wait_secs_i64(wait_secs);
             e.insert(
                 "resets_at".into(),
                 Value::Number(now_unix.saturating_add(wait_i64).into()),
@@ -781,5 +787,20 @@ mod tests {
         let said = end_turn_said(Shape::Responses, &body, 300, -1_000, false);
         let v: Value = serde_json::from_slice(&said.body).unwrap();
         assert_eq!(v["error"]["resets_at"], -700);
+    }
+
+    // ---- v0.2.584：wait_secs → i64 饱和转纯函数（逐条手算） ----
+    #[test]
+    fn v584_wait_secs_i64_matches_inline_and_saturates() {
+        // 常规小值与边界：原样转 i64。
+        assert_eq!(v584_wait_secs_i64(0), 0);
+        assert_eq!(v584_wait_secs_i64(1), 1);
+        assert_eq!(v584_wait_secs_i64(300), 300);
+        assert_eq!(v584_wait_secs_i64(3600), 3600);
+        // i64::MAX = 9223372036854775807：恰好可表示，原样返回。
+        assert_eq!(v584_wait_secs_i64(i64::MAX as u64), i64::MAX);
+        // i64::MAX + 1 与 u64::MAX：超出即封顶 i64::MAX。
+        assert_eq!(v584_wait_secs_i64(i64::MAX as u64 + 1), i64::MAX);
+        assert_eq!(v584_wait_secs_i64(u64::MAX), i64::MAX);
     }
 }

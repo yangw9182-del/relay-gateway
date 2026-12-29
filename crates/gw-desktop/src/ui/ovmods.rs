@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.584：图表第八十八轮低风险打磨（复核 v0.2.583 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.583 未回退：v583_detail_foot_y（约 L2099）仍在原位、行为不变；
+//! - health 图例行第四行「失败率」小字横向落位抽成纯函数 v584_legend_fail_x：
+//!   min(x1 + w1 + 12, body_max_x − 2 − w2)；四个输入任一非有限或结果非有限回落 x1 + 2（非有限则 0）
+//!   （旧式 NaN 经 min 透传 NaN 横坐标进 p.text，+Inf 落位把失败率小字甩出内容区右缘）；
+//!   health 图例行改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v584_legend_fail_x_bounds，不引入 egui 运行期依赖。
 //! v0.2.583：图表第八十七轮低风险打磨（复核 v0.2.582 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.582 未回退：v582_time_hdr_budget（约 L2081）仍在原位、行为不变；
 //! - traffic 明细滚动区行尾「其余 N 个时间桶…」脚注纵向落位抽成纯函数 v583_detail_foot_y：
@@ -2098,6 +2105,20 @@ fn v583_detail_foot_y(yy: f32, body_max_y: f32) -> f32 {
     if y.is_finite() { y } else { 0.0 }
 }
 
+/// v0.2.584：health 图例行第四行「失败率」小字横向落位（纯逻辑，便于窄卡 / 退化输入回归）——
+/// min(x1 + w1 + 12, body_max_x − 2 − w2)；四个输入任一非有限或结果非有限回落 x1 + 2（非有限则 0）
+/// （旧式 NaN 经 min 透传 NaN 横坐标进 p.text，+Inf 落位把失败率小字甩出内容区右缘）；
+/// 常规有限输入与 health 图例行旧内联 (x1 + w1 + 12.0).min(body.max.x - 2.0 - w2) 逐位一致。
+fn v584_legend_fail_x(x1: f32, w1: f32, body_max_x: f32, w2: f32) -> f32 {
+    let fb = x1 + 2.0;
+    let fb = if fb.is_finite() { fb } else { 0.0 };
+    if !x1.is_finite() || !w1.is_finite() || !body_max_x.is_finite() || !w2.is_finite() {
+        return fb;
+    }
+    let x = (x1 + w1 + 12.0).min(body_max_x - 2.0 - w2);
+    if x.is_finite() { x } else { fb }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -3667,7 +3688,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 let w1 = pt::tw(p, &t1, &f_s);
                 let w2 = pt::tw(p, &t2, &f_s);
                 let x1 = lx + 12.0;
-                let x2 = (x1 + w1 + 12.0).min(body.max.x - 2.0 - w2);
+                // v0.2.584：失败率小字横向落位走纯函数 v584_legend_fail_x（常规有限输入逐位不变；非有限回落 x1 + 2）。
+                let x2 = v584_legend_fail_x(x1, w1, body.max.x, w2);
                 if x2 > x1 + w1 + 4.0 {
                     p.text(Pos2::new(x1, yy), Align2::LEFT_CENTER, &t1, f_s.clone(), ok_c);
                     p.text(Pos2::new(x2, yy), Align2::LEFT_CENTER, &t2, f_s, fl_c);
@@ -5684,6 +5706,46 @@ mod tests {
         assert_eq!(v582_time_hdr_budget(-f32::MAX, 13.0), 8.0);
         assert_eq!(v582_time_hdr_budget(f32::MAX, -f32::MAX), 8.0);
         assert_eq!(v582_time_hdr_budget(-f32::MAX, -f32::MAX - 100.0), 8.0);
+    }
+
+    #[test]
+    fn v584_legend_fail_x_bounds() {
+        // v584_legend_fail_x：常规有限 —— x1 20、w1 50、body_max_x 300、w2 48 → 候选 82，右界 250 → min = 82 原样。
+        assert_eq!(v584_legend_fail_x(20.0, 50.0, 300.0, 48.0), 82.0);
+        // x1 12、w1 40、body_max_x 120、w2 40 → 候选 64，右界 78 → min = 64 原样。
+        assert_eq!(v584_legend_fail_x(12.0, 40.0, 120.0, 40.0), 64.0);
+        // 窄卡右界更紧：x1 20、w1 50、body_max_x 100、w2 40 → 候选 82，右界 58 → min = 58 夹到右界。
+        assert_eq!(v584_legend_fail_x(20.0, 50.0, 100.0, 40.0), 58.0);
+        // 恰相等：x1 20、w1 50、body_max_x 124、w2 40 → 候选 82，右界 82 → min = 82（落位与右界重合）。
+        assert_eq!(v584_legend_fail_x(20.0, 50.0, 124.0, 40.0), 82.0);
+        // 零值 / 负坐标：x1 0、w1 0、body_max_x 0、w2 0 → 候选 12，右界 −2 → min = −2（取较小侧，按旧内联原样）；
+        // x1 −50、w1 10、body_max_x −20、w2 5 → 候选 −28，右界 −27 → min = −28。
+        assert_eq!(v584_legend_fail_x(0.0, 0.0, 0.0, 0.0), -2.0);
+        assert_eq!(v584_legend_fail_x(-50.0, 10.0, -20.0, 5.0), -28.0);
+        // 小数：x1 20.5、w1 30.25、body_max_x 200.25、w2 40.5 → 候选 62.75，右界 157.25 → min = 62.75；
+        // x1 20.5、w1 30.25、body_max_x 100.25、w2 40.5 → 候选 62.75，右界 100.25 − 2 − 40.5 = 57.75 → min = 57.75。
+        assert!((v584_legend_fail_x(20.5, 30.25, 200.25, 40.5) - 62.75).abs() < 1e-6);
+        assert!((v584_legend_fail_x(20.5, 30.25, 100.25, 40.5) - 57.75).abs() < 1e-6);
+        // 非有限：任一输入 NaN / ±Inf 回落 x1 + 2（常规 x1 20 → 22）；x1 自身非有限时 x1 + 2 也非有限 → 回落 0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v584_legend_fail_x(v, 50.0, 300.0, 48.0), 0.0);
+            assert_eq!(v584_legend_fail_x(20.0, v, 300.0, 48.0), 22.0);
+            assert_eq!(v584_legend_fail_x(20.0, 50.0, v, 48.0), 22.0);
+            assert_eq!(v584_legend_fail_x(20.0, 50.0, 300.0, v), 22.0);
+            assert_eq!(v584_legend_fail_x(v, v, v, v), 0.0);
+        }
+        // 极值有限：x1 = f32::MAX、w1 50、body_max_x 300、w2 48 → 候选 MAX + 62 舍入回 MAX，右界 250 → min = 250；
+        // x1 20、w1 50、body_max_x = f32::MAX、w2 48 → 候选 82，右界 MAX − 50 舍入回 MAX → min = 82；
+        // x1 = f32::MAX、w1 50、body_max_x = f32::MAX、w2 48 → 候选 MAX，右界 MAX → min = MAX；
+        // x1 20、w1 = f32::MAX、body_max_x 300、w2 48 → 候选 MAX，右界 250 → min = 250；
+        // x1 20、w1 50、body_max_x 300、w2 = f32::MAX → 候选 82，右界 −MAX → min = −MAX；
+        // x1 20、w1 50、body_max_x = −f32::MAX、w2 48 → 候选 82，右界 −MAX → min = −MAX。
+        assert_eq!(v584_legend_fail_x(f32::MAX, 50.0, 300.0, 48.0), 250.0);
+        assert_eq!(v584_legend_fail_x(20.0, 50.0, f32::MAX, 48.0), 82.0);
+        assert_eq!(v584_legend_fail_x(f32::MAX, 50.0, f32::MAX, 48.0), f32::MAX);
+        assert_eq!(v584_legend_fail_x(20.0, f32::MAX, 300.0, 48.0), 250.0);
+        assert_eq!(v584_legend_fail_x(20.0, 50.0, 300.0, f32::MAX), -f32::MAX);
+        assert_eq!(v584_legend_fail_x(20.0, 50.0, -f32::MAX, 48.0), -f32::MAX);
     }
 
     #[test]

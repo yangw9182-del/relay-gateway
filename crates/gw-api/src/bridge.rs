@@ -262,13 +262,22 @@ pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Resul
     Err(format!("codearts 退出码 {:?}，无输出", status.code()))
 }
 
+/// v0.2.584：把 completion_tokens 估算公式抽成纯函数（正常输入与原内联式逐位一致）。
+///
+/// - `chars` 为 0 时退化守卫按 1 字符算（≥1 / 3 → 0，再 `.max(1)` → 1）；
+/// - `chars / 3` 饱和转 u64（32 位目标上 usize::MAX 不截断）；
+/// - 最终至少 1 token。
+fn v584_completion_tokens(chars: usize) -> u64 {
+    let n = chars.max(1);
+    u64::try_from(n / 3).unwrap_or(u64::MAX).max(1)
+}
+
 pub fn chat_response_json(model: &str, text: &str) -> Value {
     let prompt_tok: u64 = 16;
     // v0.2.533：`chars().count()` 是 usize，32 位目标上超大文本直接 `as u64` 只做零扩展，
     // 这里显式饱和转 u64；`total_tokens` 用 `saturating_add` 防止极端长度下溢出。
-    let comp_tok: u64 = u64::try_from(text.chars().count().max(1) / 3)
-        .unwrap_or(u64::MAX)
-        .max(1);
+    // v0.2.584：估算公式收口到 v584_completion_tokens（加退化守卫，常规输入逐位一致）。
+    let comp_tok: u64 = v584_completion_tokens(text.chars().count());
     json!({
         "id": format!("chatcmpl_codearts_{}", std::process::id()),
         "object": "chat.completion",
@@ -448,5 +457,28 @@ mod tests {
         // 只有空白/非法角色时仍回落到默认问候。
         let none = vec![json!({"role": " TOOL ", "content": "x"})];
         assert!(messages_to_prompt(&none).ends_with("\n你好"));
+    }
+
+    // ---- v0.2.584：completion_tokens 估算公式纯函数（逐条手算） ----
+    #[test]
+    fn v584_completion_tokens_matches_inline_and_guards_edges() {
+        // 0 字符：退化守卫先按 1 字符 → 0/3=0 → max(1)=1。
+        assert_eq!(v584_completion_tokens(0), 1);
+        // 1..=5：整除截断为 0 或 1，低位保底 1。
+        assert_eq!(v584_completion_tokens(1), 1);
+        assert_eq!(v584_completion_tokens(2), 1);
+        assert_eq!(v584_completion_tokens(3), 1);
+        assert_eq!(v584_completion_tokens(5), 1);
+        // 6/3=2，8/3=2（截断），9/3=3，100/3=33。
+        assert_eq!(v584_completion_tokens(6), 2);
+        assert_eq!(v584_completion_tokens(8), 2);
+        assert_eq!(v584_completion_tokens(9), 3);
+        assert_eq!(v584_completion_tokens(100), 33);
+        // usize::MAX / 3 = 6148914691236517205（floor），在 u64 范围内不饱和。
+        assert_eq!(v584_completion_tokens(usize::MAX), 6_148_914_691_236_517_205);
+        // 与 chat_response_json 端到端一致：空文本 16+1=17。
+        let v = chat_response_json("m", "");
+        assert_eq!(v["usage"]["completion_tokens"], 1);
+        assert_eq!(v["usage"]["total_tokens"], 17);
     }
 }

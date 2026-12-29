@@ -954,11 +954,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let total = arr.len();
     let ok_n = arr.iter().filter(|c| jbool(c, "ok")).count();
     let fail_n = total - ok_n;
-    let avg_ms = if total > 0 {
-        arr.iter().map(|c| jf(c, "ms")).sum::<f64>() / total as f64
-    } else {
-        jf(&summary, "avg_ms")
-    };
+    // v0.2.584：均耗时改走纯函数 v584_calls_avg_ms（常规逐位一致；合计 / 回退非有限或商溢出归 0）。
+    let avg_ms = v584_calls_avg_ms(arr.iter().map(|c| jf(c, "ms")).sum::<f64>(), total, jf(&summary, "avg_ms"));
     // v0.2.541：已加载但无调用记录且 summary.avg_ms 缺失或为 0 时，「均耗时」胶囊改显示「均 —」，与 v0.2.540 模型热度明细同口径；
     // 有调用记录（total > 0）或 summary 带正耗时（avg_ms > 0.0）时文案与旧版逐字一致（含 total > 0 时的「均 0ms」）。
     let avg_txt = if total > 0 || avg_ms > 0.0 { format!("均 {:.0}ms", avg_ms) } else { "均 —".to_string() };
@@ -2455,6 +2452,24 @@ fn v583_cost_avg_cny(cost_cny: f64, requests: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.584：最近调用顶部「均耗时」胶囊读数（ms）—— 有调用记录（total > 0）沿用 `sum_ms / total as f64` 逐位不变
+/// （100 / 2 → 50；10 / 4 → 2.5；1 / 3 → 1 / 3）；total = 0 沿用旧式回退 `fallback`（summary.avg_ms）；
+/// 合计非有限、total 转 f64 后非有限（调用处不可能，防御性守卫）或商非有限时归 0（不再把 NaN / +∞ ms 传入胶囊文案）。
+fn v584_calls_avg_ms(sum_ms: f64, total: usize, fallback: f64) -> f64 {
+    if total == 0 {
+        return if fallback.is_finite() { fallback } else { 0.0 };
+    }
+    if !sum_ms.is_finite() {
+        return 0.0;
+    }
+    let d = total as f64;
+    if !d.is_finite() || d <= 0.0 {
+        return 0.0;
+    }
+    let v = sum_ms / d;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3470,5 +3485,41 @@ mod tests {
         // 极小负成本 −1e-320 / 4 → 有限负值（不产生 NaN）。
         let tiny = v583_cost_avg_cny(-1.0e-320, 4.0);
         assert!(tiny.is_finite() && tiny <= 0.0);
+    }
+
+    #[test]
+    fn v584_calls_avg_ms_branches() {
+        // 常规：100 / 2 → 50；10 / 4 → 2.5；0 / 3 → 0；1 / 3 → 1/3；250 / 4 → 62.5；total = 0 回退 fallback。
+        assert_eq!(v584_calls_avg_ms(100.0, 2, 0.0), 50.0);
+        assert_eq!(v584_calls_avg_ms(10.0, 4, 0.0), 2.5);
+        assert_eq!(v584_calls_avg_ms(0.0, 3, 99.0), 0.0);
+        assert_eq!(v584_calls_avg_ms(1.0, 3, 0.0), 1.0_f64 / 3.0);
+        assert_eq!(v584_calls_avg_ms(250.0, 4, 0.0), 62.5);
+        assert_eq!(v584_calls_avg_ms(0.0, 0, 12.5), 12.5);
+        // 与旧式逐位一致（total > 0、合计有限）：`sum / total as f64`。
+        for &(s, t) in &[(100.0_f64, 2_usize), (10.0, 4), (7.0, 9), (0.0, 1), (123.5, 16), (1.0, 3)] {
+            let old = s / t as f64;
+            assert_eq!(v584_calls_avg_ms(s, t, 0.0), old);
+        }
+        // total = 0 回退：有限 fallback 原样返回（含负值）；非有限 fallback 归 0。
+        assert_eq!(v584_calls_avg_ms(0.0, 0, 0.0), 0.0);
+        assert_eq!(v584_calls_avg_ms(123.0, 0, -4.5), -4.5);
+        assert_eq!(v584_calls_avg_ms(0.0, 0, f64::NAN), 0.0);
+        assert_eq!(v584_calls_avg_ms(0.0, 0, f64::INFINITY), 0.0);
+        assert_eq!(v584_calls_avg_ms(0.0, 0, f64::NEG_INFINITY), 0.0);
+        // 合计非有限 → 0（含 total > 0 与 total = 0 两分支）。
+        assert_eq!(v584_calls_avg_ms(f64::NAN, 3, 0.0), 0.0);
+        assert_eq!(v584_calls_avg_ms(f64::INFINITY, 3, 0.0), 0.0);
+        assert_eq!(v584_calls_avg_ms(f64::NEG_INFINITY, 3, 0.0), 0.0);
+        assert_eq!(v584_calls_avg_ms(f64::NAN, 0, 12.5), 12.5);
+        // 极值：sum = f64::MAX、total = 1 → MAX 原样（有限）；MAX / MAX（usize::MAX 转 f64 为 2^64）→ 2^-64。
+        assert_eq!(v584_calls_avg_ms(f64::MAX, 1, 0.0), f64::MAX);
+        assert_eq!(v584_calls_avg_ms(f64::MAX, usize::MAX, 0.0), f64::MAX / 18446744073709551616.0);
+        // 100 / usize::MAX → 100 / 2^64；1 / usize::MAX 非零有限。
+        assert_eq!(v584_calls_avg_ms(100.0, usize::MAX, 0.0), 100.0 / 18446744073709551616.0);
+        assert!(v584_calls_avg_ms(1.0, usize::MAX, 0.0) > 0.0);
+        // 极小正合计 1e-320 / 4 → 有限非负（不 panic、不产生 NaN）。
+        let sub = v584_calls_avg_ms(1.0e-320, 4, 0.0);
+        assert!(sub.is_finite() && sub >= 0.0 && sub <= 1.0e-320);
     }
 }

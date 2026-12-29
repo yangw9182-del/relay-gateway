@@ -4597,6 +4597,17 @@ fn v583_meter_frac(pct: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.584：客户端概览「连接率」百分比（连接数 / 客户端总数 × 100，f64）—— 常规（总数 > 0）沿用
+/// `n as f64 * 100.0 / total as f64` 逐位不变（3 / 4 → 75.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；5 / 5 → 100.0）；
+/// 总数 ≤ 0（旧闭包直接回退 0.0，不除零）或商非有限（极大 n 乘 100 溢出 / 极小除数溢出）时归 0。
+fn v584_conn_pct(n: i64, total: i64) -> f64 {
+    if total <= 0 {
+        return 0.0;
+    }
+    let v = n as f64 * 100.0 / total as f64;
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -7254,12 +7265,12 @@ impl NativeApp {
                 protos.push(pr);
             }
         }
-        let pct_c = |n: i64| if total_c > 0 { n as f64 * 100.0 / total_c as f64 } else { 0.0 };
         ui.columns(4, |cols| {
             // v0.2.531：客户端总数为 0 时接入总数 / 待接入改降 muted，并避免空列表误称「全部客户端已连接」（与其它页零值 KPI 弱化口径统一）。
             kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", group_num(inst_c)), if total_c > 0 { col.accent } else { col.muted });
             let conn_tint = if conn_c > 0 { col.ok() } else { col.muted };
-            let conn_sub = if conn_c > 0 { format!("连接率 {:.0}%", pct_c(conn_c)) } else { "当前无已连接客户端".to_string() };
+            // v0.2.584：连接率改走纯函数 v584_conn_pct（常规逐位一致，总数 ≤ 0 / 商非有限归 0）。
+            let conn_sub = if conn_c > 0 { format!("连接率 {:.0}%", v584_conn_pct(conn_c, total_c)) } else { "当前无已连接客户端".to_string() };
             kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &conn_sub, conn_tint);
             let pend_c = (total_c - conn_c).max(0);
             let pend_tint = if total_c == 0 { col.muted } else if pend_c > 0 { col.warn() } else { col.ok() };
@@ -13232,5 +13243,30 @@ mod tests {
         // −0.0 / 100 得 −0.0，clamp 后为 −0.0（按数值相等核对为 0.0）。
         assert_eq!(v583_meter_frac(-0.0), 0.0);
         assert_eq!(v583_meter_frac(-0.0), (-0.0_f32 / 100.0).clamp(0.0, 1.0));
+    }
+
+    #[test]
+    fn v584_conn_pct_branches() {
+        // 常规：3 / 4 → 75；1 / 3 → 100 / 3 精确商；0 / 5 → 0；5 / 5 → 100；7 / 8 → 87.5。
+        assert_eq!(v584_conn_pct(3, 4), 75.0);
+        assert_eq!(v584_conn_pct(1, 3), 100.0_f64 / 3.0);
+        assert_eq!(v584_conn_pct(0, 5), 0.0);
+        assert_eq!(v584_conn_pct(5, 5), 100.0);
+        assert_eq!(v584_conn_pct(7, 8), 87.5);
+        // 与旧闭包逐位一致（total > 0、有限 i64）：`n as f64 * 100.0 / total as f64`。
+        for &(n, t) in &[(1_i64, 1_i64), (2, 3), (99, 100), (17, 23), (1000, 7), (i64::MAX, 1), (i64::MIN, 1), (i64::MAX, i64::MAX)] {
+            let old = n as f64 * 100.0 / t as f64;
+            assert_eq!(v584_conn_pct(n, t), old);
+        }
+        // 负连接数保持旧式符号（不夹取）。
+        assert_eq!(v584_conn_pct(-2, 4), -50.0);
+        // 总数 ≤ 0 → 0（与旧闭包 `if total > 0 { … } else { 0.0 }` 一致，不除零）。
+        assert_eq!(v584_conn_pct(0, 0), 0.0);
+        assert_eq!(v584_conn_pct(5, 0), 0.0);
+        assert_eq!(v584_conn_pct(5, -4), 0.0);
+        assert_eq!(v584_conn_pct(i64::MIN, -1), 0.0);
+        // i64::MAX / 1 * 100 仍有限（约 9.223e20），不触发非有限守卫；1 / 1e18 → 1e-16 有限。
+        assert_eq!(v584_conn_pct(i64::MAX, 1), i64::MAX as f64 * 100.0);
+        assert_eq!(v584_conn_pct(1, 1_000_000_000_000_000_000), 1.0e-16);
     }
 }

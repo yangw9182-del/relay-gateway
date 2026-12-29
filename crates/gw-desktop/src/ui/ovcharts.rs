@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.584：图表第八十八轮低风险打磨（复核 v0.2.583 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.583 未回退：v583_line_tip_w（约 L4116）仍在原位、行为不变；
+//! - 柱状图（vbar）普通柱顶小读数截断预算抽成纯函数 v584_vbar_val_fit_w：
+//!   max(min(slot − 2, chart_w_cap(rect_w, 12)), 12)；slot / rect_w 任一非有限或结果非有限回落 12px
+//!   （旧式 NaN 经 min / max 透传 NaN 预算进 fit_text 与实测宽复检，+Inf 槽宽把无限预算带进截断读数）；
+//!   vbar 普通柱顶小读数改走该函数，常规有限输入逐位不变；
+//! - 新增纯逻辑单测 1 项 v584_vbar_val_fit_w_bounds，不引入 egui 运行期依赖。
 //! v0.2.583：图表第八十七轮低风险打磨（复核 v0.2.582 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.582 未回退：v582_line2_cmp_budget（约 L4104）仍在原位、行为不变；
 //! - 折线图悬停读数浮层宽度预算抽成纯函数 v583_line_tip_w：
@@ -2295,7 +2302,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 // 普通柱顶小数值：仅宽槽且非悬停时显示，弱化避免拥挤；若与峰值读数矩形相交则让位不画。
                 // v0.2.527：读数先按槽宽（slot − 2）与 rect 宽 − 4 取小后 fit_text，再按实测字宽的一半夹在 rect 内 ——
                 // 旧式固定 ±8px 夹紧点未计字宽，长读数（如「123.4M」约 37px）在首 / 末柱会越出 rect 约 10px 被裁半截。
-                let fit_w = (slot - 2.0).min(chart_w_cap(rect.width(), 12.0)).max(12.0);
+                // v0.2.584：普通柱顶小读数截断预算走纯函数 v584_vbar_val_fit_w（常规有限输入逐位不变；非有限回落 12px）。
+                let fit_w = v584_vbar_val_fit_w(slot, rect.width());
                 let vtxt = if pt::tw(p, &r.text, &f_val) > fit_w { super::ov::fit_text(p, &r.text, fit_w, &f_val) } else { r.text.clone() };
                 let vw = pt::tw(p, &vtxt, &f_val);
                 // v0.2.568：横向居中落位走纯逻辑 chart_edge_x（常规有限输入逐位不变）。
@@ -4119,6 +4127,18 @@ fn v583_line_tip_w(rect_w: f32, text_w: f32) -> f32 {
     }
     let w = (text_w + 14.0).min((rect_w - 4.0).max(16.0));
     if w.is_finite() { w } else { 16.0 }
+}
+
+/// v0.2.584：柱子（vbar）普通柱顶小读数截断预算（纯逻辑，便于极窄槽 / 退化输入回归）——
+/// max(min(slot − 2, chart_w_cap(rect_w, 12)), 12)；slot / rect_w 任一非有限或结果非有限回落 12px
+/// （旧式 NaN 经 min / max 透传 NaN 预算、+Inf 槽宽把无限预算带进 fit_text 与实测宽复检）；
+/// 常规有限输入与 vbar 旧内联 (slot - 2.0).min(chart_w_cap(rect.width(), 12.0)).max(12.0) 逐位一致。
+fn v584_vbar_val_fit_w(slot: f32, rect_w: f32) -> f32 {
+    if !slot.is_finite() || !rect_w.is_finite() {
+        return 12.0;
+    }
+    let w = (slot - 2.0).min(chart_w_cap(rect_w, 12.0)).max(12.0);
+    if w.is_finite() { w } else { 12.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6103,6 +6123,47 @@ mod tests {
         assert_eq!(v582_line2_cmp_budget(-f32::MAX, 6.0, 200.0), 8.0);
         assert_eq!(v582_line2_cmp_budget(f32::MAX, -f32::MAX, 200.0), 200.0);
         assert_eq!(v582_line2_cmp_budget(f32::MAX, -f32::MAX, f32::MAX), f32::MAX);
+    }
+
+    #[test]
+    fn v584_vbar_val_fit_w_bounds() {
+        // v584_vbar_val_fit_w：常规有限 —— slot 40、rect_w 300 → slot − 2 = 38，rect 上限 296，max(38, 12) = 38 原样。
+        assert_eq!(v584_vbar_val_fit_w(40.0, 300.0), 38.0);
+        // slot 60、rect_w 100 → slot − 2 = 58，rect 上限 96 → min(58, 96) = 58 原样。
+        assert_eq!(v584_vbar_val_fit_w(60.0, 100.0), 58.0);
+        // rect 上限更紧：slot 120、rect_w 50 → slot − 2 = 118，rect 上限 46 → min(118, 46) = 46。
+        assert_eq!(v584_vbar_val_fit_w(120.0, 50.0), 46.0);
+        // 下限 12：slot 20、rect_w 300 → slot − 2 = 18 → 18；slot 10 → slot − 2 = 8 → max(12) = 12；slot 24 → 22 原样。
+        assert_eq!(v584_vbar_val_fit_w(20.0, 300.0), 18.0);
+        assert_eq!(v584_vbar_val_fit_w(10.0, 300.0), 12.0);
+        assert_eq!(v584_vbar_val_fit_w(24.0, 300.0), 22.0);
+        // 极窄 rect：slot 100、rect_w 20 → chart_w_cap = max(20 − 4, 12) = 16；min(98, 16) = 16。
+        assert_eq!(v584_vbar_val_fit_w(100.0, 20.0), 16.0);
+        // rect_w 16 → chart_w_cap = max(12, 12) = 12；min(98, 12) = 12 恰在下限。
+        assert_eq!(v584_vbar_val_fit_w(100.0, 16.0), 12.0);
+        // 零 / 负坐标：slot 0、rect_w 300 → slot − 2 = −2，min(−2, 296) = −2，max(−2, 12) = 12；
+        // slot −50、rect_w −30 → slot − 2 = −52，chart_w_cap(−30, 12) = max(−34, 12) = 12，
+        // min(−52, 12) = −52，max(−52, 12) = 12。
+        assert_eq!(v584_vbar_val_fit_w(0.0, 300.0), 12.0);
+        assert_eq!(v584_vbar_val_fit_w(-50.0, -30.0), 12.0);
+        // 小数：slot 40.5、rect_w 50.25 → slot − 2 = 38.5，rect 上限 46.25 → min(38.5, 46.25) = 38.5 原样；
+        // slot 50.5、rect_w 50.25 → slot − 2 = 48.5，min(48.5, 46.25) = 46.25 夹到 rect 上限。
+        assert!((v584_vbar_val_fit_w(40.5, 50.25) - 38.5).abs() < 1e-6);
+        assert!((v584_vbar_val_fit_w(50.5, 50.25) - 46.25).abs() < 1e-6);
+        // 非有限：slot / rect_w 任一 NaN 或 ±Inf 一律回落 12px。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v584_vbar_val_fit_w(v, 300.0), 12.0);
+            assert_eq!(v584_vbar_val_fit_w(40.0, v), 12.0);
+            assert_eq!(v584_vbar_val_fit_w(v, v), 12.0);
+        }
+        // 极值有限：slot = f32::MAX、rect_w 300 → MAX − 2 舍入回 MAX，chart_w_cap(300, 12) = 296 → min(MAX, 296) = 296；
+        // slot 40、rect_w = f32::MAX → chart_w_cap(MAX, 12) = MAX，slot − 2 = 38 → min(38, MAX) = 38；
+        // slot = f32::MAX、rect_w = f32::MAX → min(MAX, MAX) = MAX；
+        // slot = −f32::MAX、rect_w 300 → slot − 2 舍入回 −MAX，min(−MAX, 296) = −MAX，max(−MAX, 12) = 12。
+        assert_eq!(v584_vbar_val_fit_w(f32::MAX, 300.0), 296.0);
+        assert_eq!(v584_vbar_val_fit_w(40.0, f32::MAX), 38.0);
+        assert_eq!(v584_vbar_val_fit_w(f32::MAX, f32::MAX), f32::MAX);
+        assert_eq!(v584_vbar_val_fit_w(-f32::MAX, 300.0), 12.0);
     }
 
     #[test]
