@@ -69775,4 +69775,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.686.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`e7ac857a51d435e0ed768400c931a36a8d125875`（tree `f413284e2b0af8a7d716ac481a7968ffa9c0f82e`）；标签 `v0.2.583`（annotated tag 对象 `bcc2eff15d6993729977925c71e4236f21e6d184`）。
+- GitHub Actions：CI run `52480455741` — build 成功（success），产物已发布。
+- Release `502083067`：
+  - `RelayGateway-v0.2.583-Setup.exe`：15451045 B（asset id 963834813）。
+  - `relay-gateway-v0.2.583-windows-x64.zip`：36136690 B（asset id 963834815）。
+- 本机安装：旧进程 pid 8324（子进程 7736,4292）→ 新进程 pid 17724，WorkingSet 177.8 MB，窗口句柄 69207186，端口 8790 监听；health 版本 `0.2.583`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0；log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 69207186、CPU 采样 可见 2.7 / 最小化 0.5 / 恢复 1.6）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）存活；4884 smart_gateway.py / 16536 gateway_watchdog.py / 6280 codearts_bridge.py 自第 85 轮安装后即未在运行（非本轮所停，本轮未对这些 pid 做任何停止动作）；本轮安装只结束旧 relay-gateway 进程（旧 pid 8324，子进程 7736,4292），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52480455741`，build 任务 success）完成；测试按 #[test] 计数 gw-api 335（relay 58）/ gw-runtime 414 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen233.png`（1600×1000，已收回托盘）：监控与流水页面排版清晰、浅色主题、原生 Rust 桌面端 v0.2.583：顶栏 127.0.0.1:8790 在线、主题 雅白云母、左下角 Rust 引擎在线 v0.2.583、监听地址 127.0.0.1:8790、连续运行 7 分 03 秒；近期调用 87（成功率 8.0% / 失败率 92.0%：成功 7 / 失败 80 / 恢复 5（5.9%））；平均延迟 1,074 ms（成功均值 3,337 ms、首字(流式) 0 ms、1.9 tok/s、P50 1.32 s、P90 13.32 s、P95 13.32 s）；Token 165（输入 147 / 输出 18）；签到状态 0 / 28,932（失败 0 · 运行中 否）；筛选命中 87 条；列表前 8 行 deepseek-flash 失败 51 ms / 56 ms / 218 ms / 52 ms / 46 ms / 50 ms（0 / 0），glm-5.3 恢复成功 1,197 ms 29 / 2（1.7 t/s），glm-5.3 失败 44 ms / 140 ms（0 / 0），底部 sensenova-6.8-flash 失败 709 ms；侧栏数字 1.2 万 / 1.4 万 / 3,230 / 7 / 3,915；无回归。
+- 本版内容（§4.686.2）：A 图表：ovcharts.rs 429468 B 6152 行（61 -> 62 测试），新增 v583_line_tip_w；ovmods.rs 417566 B 5726 行（57 -> 58 测试），新增 v583_detail_foot_y。B 子页面：ui.rs 804857 B 13236 行（29 -> 30 测试），新增 v583_meter_frac；extra.rs 242627 B 3474 行（28 -> 29 测试），新增 v583_cost_avg_cny。C 后端：gw-api callhist.rs 92191 B 2075 行（25 -> 26 测试），新增 v583_nearest_rank_index；gw-api storage.rs 27455 B 692 行（13 -> 14 测试），新增 v583_cutoff_hours；gw-runtime harness_sanitize.rs 60399 B 1384 行（10 -> 11 测试），新增 v583_sum_chars_saturating；gw-runtime caps.rs 36922 B 958 行（10 -> 11 测试），新增 v583_unknown_ratio_exceeds_half。
+- 安装后 exe：26042880 B 2026-12-29 16:28:54 sha256 116F52FF0A74EF3A51E2EB3332BC6BC235BD4939154D7AC06D049E309736769E。
