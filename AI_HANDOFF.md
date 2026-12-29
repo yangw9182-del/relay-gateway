@@ -69989,4 +69989,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.692.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`67d3768140b3d52eea9f58fdf9d3b7e3fe2f9253`（tree `0b400fb84572f296a71616451ffd3cd613a49f38`）；标签 `v0.2.589`（annotated tag 对象 `a8cf56cec2e8cb207889223f22cb1444e82b53fd`）。
+- GitHub Actions：CI run `52572556623` — build 成功（success），产物已发布。
+- Release `502756245`：
+  - `RelayGateway-v0.2.589-Setup.exe`：15450169 B（asset id 966454298）。
+  - `relay-gateway-v0.2.589-windows-x64.zip`：36136250 B（asset id 966454300）。
+- 本机安装：旧进程 pid 10036（子进程 13056,13676）→ 新进程 pid 7596，WorkingSet 171.8 MB，窗口句柄 1573136，端口 8790 监听；health 版本 `0.2.589`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / degraded 0；log lines 400 bad 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 1573136、CPU 采样 可见 0.8 / 最小化 0.2 / 恢复 1.1）。
+- 日志最近 400 行：0 条异常。Python 进程 244 proxy_app.py（pythonw）存活；4884 smart_gateway.py / 16536 gateway_watchdog.py / 6280 codearts_bridge.py 自第 85 轮安装后即未在运行（非本轮所停，本轮未对这些 pid 做任何停止动作）；本轮安装只结束旧 relay-gateway 进程（旧 pid 10036，子进程 13056,13676），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52572556623`，build 任务 success）完成；测试按 #[test] 计数 gw-api 344（relay 58）/ gw-runtime 424 普通 + 11 tokio（subscriptions 11 / workbuddy 8），以 CI 日志为准；本地未复测。
+- 截图 `screen239.png`（1600×1000，已收回托盘）：运行概览页面排版清晰、浅色主题、原生 Rust 桌面端 v0.2.589：顶栏 127.0.0.1:8790 在线、主题 雅白云母、模块管理 14、左下角 Rust 引擎在线 v0.2.589、监听地址 127.0.0.1:8790、连续运行 6 分 08 秒；控制总览 服务运行中、接入地址 http://127.0.0.1:8790/v1、入口密钥 sk-gw-•••••a822；核心指标：活跃站点 1.2 万 / 2.0 万（启用 2.0 万 站，存活率 57%）、托管账号 1.4 万（跨全部分组池自动轮换）、可用模型 3,230（支持多站点模糊别名路由）、代理出口 3,922（库存 24 万，国内 0 节点）；今日签到 0 / 2.8 万（普通约 1799 亿 tok · 今日 +0）；请求吞吐趋势（按分钟统计成功 / 失败请求数，30 分钟 折线）：成功率 100%、失败率 0%、峰值 3（01:32）、P95 桶 3、活跃均值 2/桶、活跃桶 4/30，成功 100.0% / 失败率 0% / 共 9 次 / 活跃均值 2/桶，最新点 01:32；环形图 100% 成功率，通配兜底 已启用、代理作用域 国内、签到异常 无异常；活跃代理地区 Top 5：GB 1,405、未知 495、US 484、ID 249、NL 124；侧栏 接入站点 1.2 万 / 账号运维 1.4 万 / 可用模型 3,230 / 监控与流水 9 / 签到中心 0 / 代理出口池 3,922；无回归。
+- 本版内容（§4.692.2）：A 图表：ovcharts.rs 454924 B 6505 行（67 -> 68 测试），新增 v589_vbar_bot_rr；ovmods.rs 442871 B 6081 行（63 -> 64 测试），新增 v589_ring_rest。B 子页面：ui.rs 820868 B 13472 行（35 -> 36 测试），新增 v589_token_rem_txt；extra.rs 261339 B 3758 行（34 -> 35 测试），新增 v589_avg_ms_txt。C 后端：gw-api src/ui.rs 14201 B 290 行（8 -> 9 测试），新增 v589_resolve_ui_route；gw-api https_mitm.rs 16040 B 358 行（3 -> 4 测试），新增 v589_mitm_capture_hint；gw-runtime cli_bridge.rs 18741 B 489 行（8 -> 9 测试），新增 v589_cli_truncate_chars。
+- 安装后 exe：26043904 B 2026-12-30 01:24:48 sha256 BA7C54ECF2E35590BB5AA1399F1B2F0126B4000EC96DAB23E71242F160302EA8。
