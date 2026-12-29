@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.589：图表第九十三轮低风险打磨（复核 v0.2.588 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.588 未回退：v587_sum_share_pct（约 L2182）与 v588_ratio_pct（约 L2201）仍在原位、行为不变；
+//! - health 仪表环余量轨占比抽成纯函数 v589_ring_rest（约 L2227）：(100 − score).max(0.0)；
+//!   score 非有限或结果非有限回落 0.0（旧式 NaN 经 max 得 0、+Inf 得 0、−Inf 得 +Inf 假满环；
+//!   新函数 −Inf 显式回落 0.0，其余非有限与旧式一致）；常规有限 score（0–100 及 > 100 越界夹到 0）
+//!   与 health 环形旧内联 `(100.0 - score).max(0.0)` 逐位一致；
+//! - 另新增纯逻辑 1 条 v589_ring_rest_branches；测试总数 +1。
 //! v0.2.588：图表第九十二轮低风险打磨（复核 v0.2.587 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.587 未回退：v587_sum_share_pct（约 L2182）仍在原位、行为不变；
 //! - health SLA 行失败率备注值（失败占比）抽成纯函数 v588_ratio_pct（约 L2201）：
@@ -2213,6 +2220,18 @@ fn v588_ratio_pct(part: f64, total: f64) -> f64 {
     p.clamp(0.0, 100.0)
 }
 
+/// v0.2.589：health 仪表环余量轨占比（纯逻辑，便于退化输入回归）—— (100 − score).max(0.0)；
+/// score 非有限或结果非有限回落 0.0（旧式 NaN 经 f64::max 得 0、+Inf 得 0、−Inf 得 +Inf 假满环；
+/// 新函数 −Inf 显式回落 0.0，其余非有限与旧式一致）；常规有限 score（含 0 / 100 端点与 > 100 越界夹到 0）
+/// 与 health 环形 old 内联 `(100.0 - score).max(0.0)` 逐位一致。
+fn v589_ring_rest(score: f64) -> f64 {
+    if !score.is_finite() {
+        return 0.0;
+    }
+    let r = (100.0 - score).max(0.0);
+    if r.is_finite() { r } else { 0.0 }
+}
+
 /// v0.2.576：hero 地址 / 密钥芯片文案截断预算（纯逻辑，便于极窄芯片 / 退化输入回归）—— max(chip_w − 40, 8)；
 /// chip_w 非有限或结果非有限回落 8px（旧式 not a number 经 max 透传进 fit_text 与实测宽复检，+Inf 得无限预算）；
 /// 常规有限输入（含低于 48px 极窄芯片同样夹到下限 8）与 hero 旧内联 `(ep_w - 40.0).max(8.0)` 逐位一致。
@@ -3698,7 +3717,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let rad = health_ring_rad(top_h, narrow);
             let c = Pos2::new(body.min.x + if narrow { 6.0 } else { 14.0 } + rad + 3.5, body.min.y + top_h * 0.5);
             // v0.2.500：环形两层读数 —— 内环 = 评分（成功/活站），余量轨以极淡色示意；外沿加一圈细刻环增强仪表感。
-            ch::donut(p, c, rad, ring_sw, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, if dark { 0.22 } else { 0.16 }))], &score_txt, score_sub, col);
+            // v0.2.589：余量轨占比走纯函数 v589_ring_rest（常规有限输入逐位不变；非有限回落 0）。
+            ch::donut(p, c, rad, ring_sw, &[(score, ring_col), (v589_ring_rest(score), pt::a(col.muted, if dark { 0.22 } else { 0.16 }))], &score_txt, score_sub, col);
             // 环外细刻度环（12 等分，每 3 格稍长），只做静态装饰；窄卡片或小半径时隐藏。
             if rad >= 20.0 && !narrow {
                 let r_out = rad + 6.5;
@@ -6029,5 +6049,33 @@ mod tests {
         assert_eq!(v588_ratio_pct(50.0, f64::MAX).to_bits(), 0x00b3_8800_0000_0001);
         assert_eq!(v588_ratio_pct(1e308, 1e-300), 0.0);
         assert_eq!(v588_ratio_pct(1e300, 1e-8), 0.0);
+    }
+
+    #[test]
+    fn v589_ring_rest_branches() {
+        // v589_ring_rest：常规有限 —— score 70 → 30.0；score 0 → 100.0；score 100 → 0.0 原样；
+        // score 33.3 → 100 − 33.3 = 66.7（f64 位型 0x4050_accc_cccc_cccd）原样；score 0.5 → 99.5；
+        // score 99.9 → 100 − 99.9 = 0.09999999999999432（有限正值原样，不夹 0）。
+        assert_eq!(v589_ring_rest(70.0), 30.0);
+        assert_eq!(v589_ring_rest(0.0), 100.0);
+        assert_eq!(v589_ring_rest(100.0), 0.0);
+        assert_eq!(v589_ring_rest(33.3).to_bits(), 0x4050_accc_cccc_cccd);
+        assert_eq!(v589_ring_rest(0.5), 99.5);
+        assert_eq!(v589_ring_rest(99.9), 100.0 - 99.9);
+        // 越界正分：score 130 → −30 夹到 0.0；score 150 → 0.0；score = f64::MAX → 100 − MAX = −MAX（有限负）夹到 0.0。
+        assert_eq!(v589_ring_rest(130.0), 0.0);
+        assert_eq!(v589_ring_rest(150.0), 0.0);
+        assert_eq!(v589_ring_rest(f64::MAX), 0.0);
+        // 负分：score −5 → 105.0（与旧内联一致，负分不再上夹 100）；score −100 → 200.0。
+        assert_eq!(v589_ring_rest(-5.0), 105.0);
+        assert_eq!(v589_ring_rest(-100.0), 200.0);
+        // 非有限：NaN / +Inf / −Inf 一律回落 0.0（旧式 −Inf 得 +Inf 假满环，新函数显式让位）。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v589_ring_rest(v), 0.0);
+        }
+        // 极值有限：score = −f64::MAX → 100 − (−MAX) = +MAX 有限，原样返回（正值不夹 100）；
+        // score = f64::MIN_POSITIVE → 100 − 极小 = 100.0（舍入回 100）。
+        assert_eq!(v589_ring_rest(-f64::MAX), f64::MAX);
+        assert_eq!(v589_ring_rest(f64::MIN_POSITIVE), 100.0);
     }
 }

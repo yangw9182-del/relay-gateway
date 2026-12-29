@@ -2,6 +2,9 @@
 //!
 //! v0.2.567：`normalize_cli_gateway_url` 剥完尾随 `/` 后再 `trim_end` 一次，
 //! 避免 `"http:// /"` 这类斜杠后夹空白的输入把空白带进 base URL；正常地址逐字节不变。
+//!
+//! v0.2.589：会话摘要与返回体的按字符截断（`stdout.chars().take(N).collect()`）抽成纯函数
+//! `v589_cli_truncate_chars`，按 Unicode 标量截断，不切开多字节字符。
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -109,7 +112,7 @@ impl CliBridgeManager {
             tool: bin.into(),
             workdir: cwd.into(),
             created_at: Utc::now().timestamp() as u64,
-            last_output_preview: stdout.chars().take(240).collect(),
+            last_output_preview: v589_cli_truncate_chars(&stdout, 240),
             running: false,
         };
         {
@@ -125,8 +128,8 @@ impl CliBridgeManager {
             "ok": out.status.success(),
             "session_id": sid,
             "code": out.status.code(),
-            "stdout": stdout.chars().take(8000).collect::<String>(),
-            "stderr": stderr.chars().take(2000).collect::<String>(),
+            "stdout": v589_cli_truncate_chars(&stdout, 8000),
+            "stderr": v589_cli_truncate_chars(&stderr, 2000),
         }))
     }
 }
@@ -138,6 +141,16 @@ fn normalize_cli_workdir(workdir: Option<&str>) -> &str {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(".")
+}
+
+/// v0.2.589：按 Unicode 标量（char）截取前 `max` 个字符并返回新的 `String`。
+/// 与旧内联 `s.chars().take(max).collect()` 逐字符等价：`max == 0` 得空串（guard 提前返回），
+/// `max >= s.chars().count()` 原样返回全文；`max = usize::MAX` 也不溢出（`take` 仅递减迭代）。
+fn v589_cli_truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 || s.is_empty() {
+        return String::new();
+    }
+    s.chars().take(max).collect()
 }
 
 /// 归一化网关地址：去掉首尾空白与尾随 `/`，避免环境变量带上空白或双斜杠。
@@ -426,7 +439,7 @@ mod tests {
 
     // v0.2.567：剥完尾随 `/` 后露出的尾巴空白也一并收掉，常规地址仍逐字节不变。
     #[test]
-    fn v567_cli_bridge_gateway_url_trims_whitespace_exposed_after_slashes() {
+    fn cli_bridge_v567_gateway_url_trims_whitespace_exposed_after_slashes() {
         // 常规输入（无空白 / 仅首尾空白 / 仅尾斜杠）对比旧行为不变。
         assert_eq!(
             normalize_cli_gateway_url("http://127.0.0.1:8788"),
@@ -446,5 +459,31 @@ mod tests {
         // 没有 scheme 的纯斜杠 / 空白仍退化为空串。
         assert_eq!(normalize_cli_gateway_url(" / "), "");
         assert_eq!(normalize_cli_gateway_url("   "), "");
+    }
+
+    // v0.2.589：按字符（Unicode 标量）截断纯函数，与原内联 `chars().take(N).collect()` 同口径。
+    #[test]
+    fn v589_cli_truncate_chars_keeps_exact_scalar_prefix() {
+        // 手算：取前 max 个 char；max == 0 → 空串；max >= 字符数 → 全文（含空串）。
+        assert_eq!(v589_cli_truncate_chars("", 0), "");
+        assert_eq!(v589_cli_truncate_chars("", 240), "");
+        assert_eq!(v589_cli_truncate_chars("abcdef", 0), "");
+        assert_eq!(v589_cli_truncate_chars("abcdef", 3), "abc");
+        assert_eq!(v589_cli_truncate_chars("abcdef", 6), "abcdef");
+        assert_eq!(v589_cli_truncate_chars("abcdef", 100), "abcdef");
+        // 多字节字符按标量计 1 个，不按字节截断、不 panic。
+        assert_eq!(v589_cli_truncate_chars("中文abc", 2), "中文");
+        assert_eq!(v589_cli_truncate_chars("中文abc", 3), "中文a");
+        assert_eq!(v589_cli_truncate_chars("中文abc", 5), "中文abc");
+        // 4 字节标量（emoji）同样按 1 个字符计。
+        assert_eq!(v589_cli_truncate_chars("a😀b", 2), "a😀");
+        assert_eq!(v589_cli_truncate_chars("a😀b", 1), "a");
+        // 大上限不溢出、原样返回。
+        assert_eq!(v589_cli_truncate_chars("tail\n", usize::MAX), "tail\n");
+        // 与旧内联写法逐字符等价抽查。
+        let s = "网关gateway_x";
+        for n in [0usize, 1, 4, 7, 12, 50] {
+            assert_eq!(v589_cli_truncate_chars(s, n), s.chars().take(n).collect::<String>());
+        }
     }
 }

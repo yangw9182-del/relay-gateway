@@ -4,6 +4,9 @@
 //!
 //! v0.2.536：`start_https_gateway` 在绑定前先校验去空白后的 bind 非空（空串直接报错，
 //! 不再先生成 CA/叶子证书再绑定失败）；补 CA 幂等性与状态默认值测试。
+//!
+//! v0.2.589：抓包条目的凭证命中判定（`sessionid` / `Bearer ` 子串）抽成纯函数
+//! `v589_mitm_capture_hint`，常规输入判定结果不变。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -190,11 +193,7 @@ impl HttpsMitmManager {
                                             ts: chrono::Utc::now().timestamp() as u64,
                                             host: "localhost".into(),
                                             path: line.clone(),
-                                            hint: if head.contains("sessionid") || head.contains("Bearer ") {
-                                                "credential_header_detected".into()
-                                            } else {
-                                                "https_tls_request".into()
-                                            },
+                                            hint: v589_mitm_capture_hint(&head).into(),
                                         });
                                     }
                                     if let Ok(mut backend) = tokio::net::TcpStream::connect(&target).await {
@@ -230,6 +229,16 @@ impl HttpsMitmManager {
             "windows_cmd": format!("certutil -user -addstore Root \"{}\"", cert.display()),
             "linux_cmd": format!("sudo cp \"{}\" /usr/local/share/ca-certificates/relay-gateway-ca.crt && sudo update-ca-certificates", cert.display()),
         })
+    }
+}
+
+/// v0.2.589：抓包文本是否命中凭证特征 —— 含小写 `sessionid` 或大小写敏感的 `Bearer `（带尾空格）。
+/// 命中返回 `"credential_header_detected"`，否则返回 `"https_tls_request"`；与旧内联判定逐字节一致。
+fn v589_mitm_capture_hint(head: &str) -> &'static str {
+    if head.contains("sessionid") || head.contains("Bearer ") {
+        "credential_header_detected"
+    } else {
+        "https_tls_request"
     }
 }
 
@@ -312,5 +321,38 @@ mod tests {
         let hint = mgr.trust_command_hint();
         assert!(hint["windows_cmd"].as_str().unwrap().contains("certutil"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.589：抓包凭证特征判定纯函数 ----------
+
+    #[test]
+    fn v589_mitm_capture_hint_matches_sessionid_and_bearer_only() {
+        // 手算：head.contains("sessionid") || head.contains("Bearer ") → credential_header_detected。
+        assert_eq!(v589_mitm_capture_hint(""), "https_tls_request");
+        assert_eq!(v589_mitm_capture_hint("GET /v1/models HTTP/1.1"), "https_tls_request");
+        assert_eq!(
+            v589_mitm_capture_hint("Cookie: sessionid=abc123"),
+            "credential_header_detected"
+        );
+        assert_eq!(
+            v589_mitm_capture_hint("SESSIONID=abc"),
+            "https_tls_request"
+        );
+        assert_eq!(
+            v589_mitm_capture_hint("Authorization: Bearer sk-xyz"),
+            "credential_header_detected"
+        );
+        // "Bearer " 必须带尾空格且大小写敏感；"bearer " 或行尾 "Bearer" 均不命中。
+        assert_eq!(v589_mitm_capture_hint("Authorization: Bearer"), "https_tls_request");
+        assert_eq!(
+            v589_mitm_capture_hint("Authorization: bearer sk-xyz"),
+            "https_tls_request"
+        );
+        assert_eq!(v589_mitm_capture_hint("Bearer "), "credential_header_detected");
+        // 任意位置命中即可（子串，不要求行首）。
+        assert_eq!(
+            v589_mitm_capture_hint("X: foo sessionid bar"),
+            "credential_header_detected"
+        );
     }
 }

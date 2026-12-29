@@ -38,6 +38,7 @@
 //! - v0.2.567：边界缺陷修补（2 处）—— ① 明细视图（`mode_chart` detail 分支）行内迷你占比条宽抽为纯函数 `v567_detail_bar_w`：常规宽度沿用 `body_w − 84 − label_w − val_w`（即旧式 `(body.max.x − 14 − vw − 10) − (body.min.x + 50 + label_w + 10)`，`bw > 24` 门槛仍由调用处判定）逐像素不变；任一输入非有限或差非有限时归 0（不再把 NaN 宽 / 坐标传入轨道与渐变填充），负值夹到 0。② 最近调用（calls）表头三列避让判定抽为纯函数 `v567_calls_head_cols`：返回 (是否绘制「模型」, 是否绘制完整右列「耗时 / 状态」, 是否绘制短标签「耗时」)，常规宽卡沿用旧版 `rcol_x < model_x + model_w + 12` 比较与 `body.width() >= 150` 降级口径逐像素不变；任一坐标 / 文字宽非有限时归 (false, false, false)（不再让 NaN 比较不稳而画出越界列）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.568：边界缺陷修补（2 处）—— ① 环形图半径抽为纯函数 `v568_donut_rad`：常规沿用 `(min(内容宽, 内容高) × 0.34).clamp(20, 56)` 逐像素不变，任一输入非有限或结果非有限时归下限 20（不再把 NaN 半径传入 `ch::donut`）；② 条形图图例右侧读数可用宽抽为纯函数 `v568_val_room`：常规沿用 `(图例条宽 − 30 − 首标签实测宽 − 中段间隙).max(0)` 逐像素不变（调用处 `val_room > 12` 门槛 / 截断逻辑不变），任一输入非有限或差非有限（极大坐标相减溢出 ±∞）时归 0（整段隐藏，不再把 NaN / ±∞ 预算传入 `fit_text` 与 `tw` 复检）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.569：边界缺陷修补（1 处）—— 最近调用（calls）行模型名文字预算抽为纯函数 `v569_calls_name_fit`：常规有限 name_max 沿用 `name_max.max(20)` 逐像素不变（如 30 → 30、20 → 20、18 → 20），name_max 非有限（`v562_calls_name_max` 在极大坐标相减溢出 ±∞ 时为 ±∞）或结果非有限时归最小 20，不再把 NaN / +∞ 预算传入 `fit_text`。函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.589：低风险纯重构（1 处，2026-12-30）—— 模型热度明细行平均耗时文案抽为纯函数 `v589_avg_ms_txt`：常规（ms 有限且 > 0）沿用 `format!("{ms:.0}ms")` 逐字不变（0.4 → 「0ms」；12.6 → 「13ms」；250.0 → 「250ms」），ms ≤ 0 或非有限（NaN / ±∞，旧版 +∞ 会拼出「infms」）或缺省 0 时归「— ms」，与 v0.2.540 口径一致。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.570：边界缺陷修补（2 处）—— ① 折线视图顶部玻璃图例条首标签预算抽为纯函数 `v570_line_lab_w`：常规沿用 `(图例条宽 × 0.34 − 18).max(20)` 逐像素不变（常规 300 → 84），图例条宽非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 签到概览脚注徽章右缘可用宽抽为纯函数 `v570_ck_badge_avail`：常规沿用 `(卡片右缘 − 4 − 当前笔位 nx).max(0)` 逐像素不变（常规 400 / 100 → 296），卡片右缘 / nx 非有限或差溢出为 ±∞ 时归 0（调用处 `ch::badge_max` 返回 0 整枚让位，不再把 NaN / ±∞ 宽传入徽章）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.571：细节打磨（2 处）—— ① 浮层卡片头副标题文字预算抽为纯函数 `v571_ffit_bud`（2026-12-28）：常规沿用 `(副标题预算 − 9).max(20)` 逐像素不变（预算 138 → 129），预算非有限或结果非有限时归最小 20，不再把 NaN / ±∞ 预算传入 `fit_text`；② 环形图例每行迷你占比条填充宽抽为纯函数 `v571_donut_bar_fill_w`：常规沿用 `(条宽 × 占比).max(3)` 逐像素不变（条宽 100 / 占比 0.5 → 50；条宽 4 / 占比 0.25 → 3），条宽 / 占比非有限、条宽 ≤ 0 或占比 ≤ 0 时归 0（调用处 `frac > 0` 且不绘制零宽填充），极窄条不再以最小 3px 越出条右缘。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.575：边界缺陷修补（3 处，2026-12-28）—— ① 环形图例「其余」列宽抽为纯函数 `v575_donut_all_w`：常规沿用「有剩余项且剩余占比 > 0 且图例卡宽 ≥ 126 取 42，否则 0」逐像素不变；图例卡宽或剩余占比非有限时归 0；② 签到概览「尚未签到」数抽为纯函数 `v575_ck_pending`：常规沿用 `(站点数 − 今日成功 − 今日失败).max(0)` 数值一致（10 / 6 / 1 → 3）；任一输入非有限或差溢出 ±∞ 时归 0；③ 卡片脚注分隔线左右半段宽抽为纯函数 `v575_foot_seg_w`：常规沿用 `(中点 − 端点).max(1.0)` 逐像素不变（210 / 102 → 108）；任一输入非有限或差溢出 ±∞ 时回落最小 1.0。三函数附 `#[test]`；沿用既有 Id 子盐 / tooltip 文案，不新增 Id / 不新增常驻重绘。
@@ -1648,7 +1649,8 @@ fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &
             let req = jf(m, "requests");
             let ms = jf(m, "avg_ms");
             // v0.2.540：平均耗时缺失或为 0 时明细行改显示「— ms」，不再显示假「0ms」（有耗时口径不变）。
-            let ms_txt = if ms > 0.0 { format!("{ms:.0}ms") } else { "— ms".to_string() };
+            // v0.2.589：耗时文案改走纯函数 v589_avg_ms_txt（常规逐字一致，≤ 0 / 非有限归「— ms」）。
+            let ms_txt = v589_avg_ms_txt(ms);
             // v0.2.501：明细模式追加「请求占比」，与 mode_chart 右上角百分比口径一致。
             let txt = if mode == "detail" && pct_base > 0.0 {
                 // v0.2.587：明细行请求占比改走纯函数 v587_detail_share_pct（常规逐位一致，基数 ≤ 0 / 非有限归 0）。
@@ -2526,6 +2528,16 @@ fn v587_detail_share_pct(req: f64, base: f64) -> f64 {
 /// 非有限输入（NaN / ±∞）时归 0.0（不再把 NaN / ±∞ 传入「商汤 {:.0}%」文案）。
 fn v588_primary_share_pct(share: f64) -> f64 {
     if share.is_finite() { share } else { 0.0 }
+}
+
+/// v0.2.589：模型热度明细行平均耗时文案 —— 常规（ms 有限且 > 0）沿用 `format!("{ms:.0}ms")` 逐字不变
+/// （0.4 → 「0ms」；12.6 → 「13ms」；250.0 → 「250ms」；1e9 → 「1000000000ms」，旧式即如此不夹取）；
+/// 退化守卫：ms ≤ 0（缺失 / 零值，与 v0.2.540 口径一致）或非有限（NaN / ±∞，旧版 +∞ 会拼出「infms」）时归「— ms」。
+fn v589_avg_ms_txt(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        return "— ms".to_string();
+    }
+    format!("{ms:.0}ms")
 }
 
 #[cfg(test)]
@@ -3722,5 +3734,25 @@ mod tests {
         assert_eq!(v588_primary_share_pct(f64::NAN).to_bits(), 0.0_f64.to_bits());
         assert_eq!(v588_primary_share_pct(f64::INFINITY).to_bits(), 0.0_f64.to_bits());
         assert_eq!(v588_primary_share_pct(f64::NEG_INFINITY).to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn v589_avg_ms_txt_branches() {
+        // 常规：有限正耗时沿用 `format!("{ms:.0}ms")`。
+        assert_eq!(v589_avg_ms_txt(0.4), "0ms");
+        assert_eq!(v589_avg_ms_txt(12.6), "13ms");
+        assert_eq!(v589_avg_ms_txt(250.0), "250ms");
+        // 与旧内联式逐字一致（有限且 > 0）。
+        for &ms in &[0.5_f64, 1.0, 999.4, 12345.6, 1e9] {
+            let old = format!("{ms:.0}ms");
+            assert_eq!(v589_avg_ms_txt(ms), old);
+        }
+        // 缺失 / 零 / 负 → 「— ms」。
+        assert_eq!(v589_avg_ms_txt(0.0), "— ms");
+        assert_eq!(v589_avg_ms_txt(-3.5), "— ms");
+        // 非有限守卫：NaN / ±∞ 归「— ms」（旧版 +∞ 会拼出「infms」）。
+        assert_eq!(v589_avg_ms_txt(f64::NAN), "— ms");
+        assert_eq!(v589_avg_ms_txt(f64::INFINITY), "— ms");
+        assert_eq!(v589_avg_ms_txt(f64::NEG_INFINITY), "— ms");
     }
 }

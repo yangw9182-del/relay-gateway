@@ -2,6 +2,9 @@
 //!
 //! v0.2.540：`is_textual_mime` 判定改为 ASCII 大小写不敏感；`assets/` 下的未知路径不再被当成
 //! 无扩展名页面路由回落 `index.html`，而是按资源缺失返回 404（`should_fallback_to_index`）。
+//!
+//! v0.2.589：`serve` 的路由归一化（剥前导 `/`，空串回落 `index.html`）抽成纯函数
+//! `v589_resolve_ui_route`，常规输入逐字节不变。
 
 use axum::extract::Path;
 use axum::http::{header, StatusCode};
@@ -28,8 +31,7 @@ pub async fn asset_root(Path(path): Path<String>) -> Response {
 }
 
 fn serve(path: &str) -> Response {
-    let path = path.trim_start_matches('/');
-    let path = if path.is_empty() { "index.html" } else { path };
+    let path = v589_resolve_ui_route(path);
     match Assets::get(path) {
         Some(f) => {
             // 显式声明 charset：Windows 上 Chrome 对 text/* 缺省按系统默认页（GBK）解码，会把中文资源弄乱。
@@ -74,6 +76,18 @@ fn content_type(path: &str) -> String {
 /// v0.2.573：剥掉单个前导 UTF-8 BOM（`\u{feff}`）；无 BOM 的常规输入逐字节原样返回。
 fn strip_ui_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+/// v0.2.589：`serve` 的路由归一化 —— 剥掉所有前导 `/`，结果为空时回落 `"index.html"`。
+/// 与旧内联 `trim_start_matches('/')` + `is_empty()` 判断逐字节一致；只剥前导斜杠，
+/// 中间/尾随斜杠、空白与其余字节均原样保留。
+fn v589_resolve_ui_route(path: &str) -> &str {
+    let p = path.trim_start_matches('/');
+    if p.is_empty() {
+        "index.html"
+    } else {
+        p
+    }
 }
 
 /// 该 MIME essence 是否属于需要显式声明 UTF-8 的文本类资源。
@@ -250,5 +264,27 @@ mod tests {
         // 常规路径逐字节不变。
         assert!(should_fallback_to_index("settings"));
         assert!(!should_fallback_to_index("assets/app.js"));
+    }
+
+    // ---- v0.2.589：serve 路由归一化纯函数 v589_resolve_ui_route ----
+
+    #[test]
+    fn v589_resolve_ui_route_strips_leading_slashes_and_falls_back_to_index() {
+        // 手算：p = trim_start_matches('/')；p 为空 → "index.html"，否则 p。
+        assert_eq!(v589_resolve_ui_route("index.html"), "index.html");
+        assert_eq!(v589_resolve_ui_route("assets/app.js"), "assets/app.js");
+        assert_eq!(v589_resolve_ui_route("/assets/app.js"), "assets/app.js");
+        assert_eq!(v589_resolve_ui_route("///assets/app.js"), "assets/app.js");
+        assert_eq!(v589_resolve_ui_route("/"), "index.html");
+        assert_eq!(v589_resolve_ui_route("////"), "index.html");
+        assert_eq!(v589_resolve_ui_route(""), "index.html");
+        // 只剥前导 '/'：中间/尾随斜杠与空白原样保留。
+        assert_eq!(v589_resolve_ui_route("assets//app.js"), "assets//app.js");
+        assert_eq!(v589_resolve_ui_route("/assets/app.js/"), "assets/app.js/");
+        assert_eq!(v589_resolve_ui_route(" /x"), " /x");
+        assert_eq!(v589_resolve_ui_route(" "), " ");
+        // 含 '.' 的隐藏文件名与点路径不被改写。
+        assert_eq!(v589_resolve_ui_route("/.env"), ".env");
+        assert_eq!(v589_resolve_ui_route(".."), "..");
     }
 }

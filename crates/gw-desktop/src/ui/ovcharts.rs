@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.589：图表第九十三轮低风险打磨（复核 v0.2.588 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.588 未回退：v588_donut_sub_sz（约 L4220）仍在原位、行为不变；
+//! - 柱状图（vbar）柱底微圆角半径抽成纯函数 v589_vbar_bot_rr（约 L4245）：
+//!   round((bw × 0.22).clamp(1.0, 2.5))（先夹后舍入，与旧内联次序一致）；
+//!   bw 非有限、中间量 / 夹紧结果 / 舍入结果非有限、或 bw ≤ 0（负宽旧式夹到 1.0 仍给 1px 假圆角）回落 0；
+//!   常规有限柱宽（bw ≥ 4 的调用分支内恒为 1–3）与 vbar 柱底帽旧内联 `(bw * 0.22).clamp(1.0, 2.5).round() as u8` 逐位一致；
+//! - 另新增纯逻辑 1 条 v589_vbar_bot_rr_branches；本文件不新建 egui 运行期依赖。
 //! v0.2.588：图表第九十二轮低风险打磨（复核 v0.2.587 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.587 未回退：v587_hbar_dot_x（约 L4207）仍在原位、行为不变；
 //! - 环形图（donut）中心副读数字号抽成纯函数 v588_donut_sub_sz（约 L4220）：
@@ -2258,7 +2265,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             }
             // v0.2.504：柱底微圆角过渡（底部淡出段小圆角端帽，避免直角硬切在基线上）
             if h > 3.0 && bw >= 4.0 {
-                let brr = (bw * 0.22).clamp(1.0, 2.5).round() as u8;
+                // v0.2.589：柱底微圆角半径走纯函数 v589_vbar_bot_rr（常规有限柱宽逐位不变；非有限 / 非正回落 0）。
+                let brr = v589_vbar_bot_rr(bw);
                 let bcr = CornerRadius { nw: 0, ne: 0, sw: brr, se: brr };
                 // v0.2.574：柱底帽高走纯函数 vbar_bot_h（常规有限柱高逐位不变；非有限回落 1.2px）。
                 let bot_h = vbar_bot_h(h);
@@ -4227,6 +4235,27 @@ fn v588_donut_sub_sz(radius: f32, k: f32) -> f32 {
     }
     let s = p.clamp(8.2, 10.2);
     if s.is_finite() && s >= 8.2 { s } else { 8.2 }
+}
+
+/// v0.2.589：柱状图（vbar）柱底微圆角半径（纯逻辑，便于极窄柱 / 退化输入回归）——
+/// round((bw × 0.22).clamp(1.0, 2.5))（先夹后舍入，与旧内联次序一致，返回 u8）；
+/// bw 非有限、乘积 / 夹紧 / 舍入结果非有限或 bw ≤ 0 时回落 0（旧式 NaN 经 clamp 透传 NaN，`as u8` 饱和成 0 但语义隐式；
+/// 负宽旧式被夹到 1.0 仍给 1px 假圆角，新函数显式让位）；常规有限柱宽（含 bw ≥ 4 的调用分支，结果恒为 1–3）
+/// 与 vbar 旧内联 `(bw * 0.22).clamp(1.0, 2.5).round() as u8` 逐位一致。
+fn v589_vbar_bot_rr(bw: f32) -> u8 {
+    if !bw.is_finite() || bw <= 0.0 {
+        return 0;
+    }
+    let prod = bw * 0.22;
+    if !prod.is_finite() {
+        return 0;
+    }
+    let c = prod.clamp(1.0, 2.5);
+    if !c.is_finite() {
+        return 0;
+    }
+    let r = c.round();
+    if r.is_finite() && r >= 0.0 && r <= 255.0 { r as u8 } else { 0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -6442,5 +6471,35 @@ mod tests {
         assert_eq!(v588_donut_sub_sz(f32::MAX, 2.0), 8.2);
         assert_eq!(v588_donut_sub_sz(-f32::MAX, 0.25), 8.2);
         assert_eq!(v588_donut_sub_sz(f32::MAX, -0.25), 8.2);
+    }
+
+    #[test]
+    fn v589_vbar_bot_rr_branches() {
+        // v589_vbar_bot_rr：常规有限 —— bw 4 → 0.88 夹到 1.0，round 1，as u8 = 1；
+        // bw 4.5 → 0.99 夹到 1.0 → 1；bw 10 → 2.2 round 2；bw 12 → 2.64 round 3（2.64 远离 .5 不走银行家舍入）；
+        // bw 20 → 4.4 夹到 2.5 round 3；bw 22 → 4.84 夹到 2.5 → 3。
+        assert_eq!(v589_vbar_bot_rr(4.0), 1);
+        assert_eq!(v589_vbar_bot_rr(4.5), 1);
+        assert_eq!(v589_vbar_bot_rr(10.0), 2);
+        assert_eq!(v589_vbar_bot_rr(12.0), 3);
+        assert_eq!(v589_vbar_bot_rr(20.0), 3);
+        assert_eq!(v589_vbar_bot_rr(22.0), 3);
+        // 舍入边界：bw 25 → 5.5 夹到 2.5 → round 3（f32::round 半值远离零）；
+        // bw 4.0 附近 → 0.88 夹 1.0 → 1；bw 50 → 11.0 夹 2.5 → 3。
+        assert_eq!(v589_vbar_bot_rr(25.0), 3);
+        assert_eq!(v589_vbar_bot_rr(50.0), 3);
+        // 零 / 负宽：bw 0 → 0（旧式 0 × 0.22 = 0 夹到 1.0 假圆角，新式显式让位）；bw −10 → 0；bw −4 → 0。
+        assert_eq!(v589_vbar_bot_rr(0.0), 0);
+        assert_eq!(v589_vbar_bot_rr(-10.0), 0);
+        assert_eq!(v589_vbar_bot_rr(-4.0), 0);
+        // 非有限：bw NaN / ±Inf 一律回落 0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v589_vbar_bot_rr(v), 0);
+        }
+        // 极值有限：bw = f32::MAX × 0.22 ≈ 7.48e37 仍在 f32 有限范围 → 夹 2.5 → round 3（与原式一致）；
+        // bw = f32::MIN_POSITIVE → 极小乘积夹 1.0 → 1；bw 1e-30 → 乘积 2.2e-31 夹 1.0 → 1。
+        assert_eq!(v589_vbar_bot_rr(f32::MAX), 3);
+        assert_eq!(v589_vbar_bot_rr(f32::MIN_POSITIVE), 1);
+        assert_eq!(v589_vbar_bot_rr(1e-30), 1);
     }
 }

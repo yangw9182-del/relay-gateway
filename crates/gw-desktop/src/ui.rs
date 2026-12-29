@@ -55,6 +55,7 @@
 
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 监控与流水「近期调用」KPI 副标题失败率回退百分比抽为纯函数 `v587_fail_rate_pct`：常规（总数 > 0）沿用 `part as f64 / total as f64 * 100.0` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；2 / 2 → 100.0）；总数 ≤ 0（防御性归 0，不除零）或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 生态页「账本请求」KPI 副标题成功率百分比抽为纯函数 `v586_ok_rate_pct`：常规有限输入沿用 `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；ok_rate 非有限（NaN / ±∞）或乘积溢出 ±∞（极大比例如 f64::MAX）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.589：低风险纯重构（1 处，2026-12-30）—— 访问令牌剩余有效期紧凑文案抽为纯函数 `v589_token_rem_txt`：常规（rem > 0）沿用旧内联分支逐字不变（rem == 0 → 「已过期」；rem ≥ 3600 → 「剩余 {h}h{m}m」如 3661 → 「剩余 1h1m」、7200 → 「剩余 2h0m」；1 ≤ rem < 3600 → 「剩余 {m}m」如 59 → 「剩余 0m」、1800 → 「剩余 30m」）；守卫仅在 rem == 0（≤ 0 语义，u64 无负值）或极端大值（rem / 3600 超出 9999 小时即 ≥ 36_000_000 秒，防超长小时数撑破徽章）时归「已过期」，常规输入（< 36_000_000 秒）逐字不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4657,6 +4658,20 @@ fn v588_pool_alive_pct(alive: i64, total: i64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// v0.2.589：访问令牌剩余有效期紧凑文案（剩余秒数 → 「已过期 / 剩余 XhYm / 剩余 Ym」）—— 常规（rem > 0 且 < 36_000_000）
+/// 沿用旧内联分支逐字不变（0 → 「已过期」；3661 → 「剩余 1h1m」；7200 → 「剩余 2h0m」；59 → 「剩余 0m」；1800 → 「剩余 30m」）；
+/// 退化守卫：rem == 0 或 ≥ 36_000_000（小时数 ≥ 10000，远超令牌常规有效期，防超长文案撑破徽章）时归「已过期」。
+fn v589_token_rem_txt(rem: u64) -> String {
+    if rem == 0 || rem >= 36_000_000 {
+        return "已过期".to_string();
+    }
+    if rem >= 3600 {
+        format!("剩余 {}h{}m", rem / 3600, (rem % 3600) / 60)
+    } else {
+        format!("剩余 {}m", rem / 60)
+    }
+}
+
 /// v0.2.561：分页条右侧三键尺寸 —— 返回 (按钮宽, 按钮高, 间距, 页码胶囊宽)。
 /// 常规宽度（条宽 ≥ 232）沿用 64 / 26 / 6 / 72；极窄条按比例收紧按钮与间距，页码胶囊宽夹在 ≥ 0（不再为负），
 /// 非有限条宽归 0（不产生 NaN 几何）。
@@ -7114,13 +7129,8 @@ impl NativeApp {
                             if exp > 1000 {
                                 let nowu = now_secs() as u64;
                                 let rem = exp.saturating_sub(nowu);
-                                let txt = if rem == 0 {
-                                    "已过期".to_string()
-                                } else if rem >= 3600 {
-                                    format!("剩余 {}h{}m", rem / 3600, (rem % 3600) / 60)
-                                } else {
-                                    format!("剩余 {}m", rem / 60)
-                                };
+                                // v0.2.589：剩余有效期文案改走纯函数 v589_token_rem_txt（常规逐字一致，0 / 超长退化归「已过期」）。
+                                let txt = v589_token_rem_txt(rem);
                                 let exp_c = if rem == 0 {
                                     col.bad()
                                 } else if rem < 1800 {
@@ -13433,5 +13443,30 @@ mod tests {
         assert_eq!(v588_pool_alive_pct(i64::MIN, i64::MAX), i64::MIN as f64 * 100.0 / i64::MAX as f64);
         // 0 / 1 → +0.0（按数值相等核对）。
         assert_eq!(v588_pool_alive_pct(0, 1), 0.0);
+    }
+
+    #[test]
+    fn v589_token_rem_txt_branches() {
+        // 常规：≥ 3600 → 「剩余 XhYm」；< 3600 → 「剩余 Ym」；0 → 「已过期」。
+        assert_eq!(v589_token_rem_txt(0), "已过期");
+        assert_eq!(v589_token_rem_txt(3661), "剩余 1h1m");
+        assert_eq!(v589_token_rem_txt(7200), "剩余 2h0m");
+        assert_eq!(v589_token_rem_txt(3600), "剩余 1h0m");
+        assert_eq!(v589_token_rem_txt(59), "剩余 0m");
+        assert_eq!(v589_token_rem_txt(1800), "剩余 30m");
+        // 与旧内联分支逐字一致（1 ≤ rem < 36_000_000）。
+        for &rem in &[1_u64, 60, 61, 3599, 3601, 86399, 86400, 1_000_000, 35_999_999] {
+            let old = if rem == 0 {
+                "已过期".to_string()
+            } else if rem >= 3600 {
+                format!("剩余 {}h{}m", rem / 3600, (rem % 3600) / 60)
+            } else {
+                format!("剩余 {}m", rem / 60)
+            };
+            assert_eq!(v589_token_rem_txt(rem), old);
+        }
+        // 退化守卫：小时数 ≥ 10000（≥ 36_000_000 秒）归「已过期」，不再拼出超长小时数。
+        assert_eq!(v589_token_rem_txt(36_000_000), "已过期");
+        assert_eq!(v589_token_rem_txt(u64::MAX), "已过期");
     }
 }
