@@ -1825,7 +1825,8 @@ mod tests {
         // 未来时间戳（时钟回拨 / 极端注入）不判静默。
         assert!(!v603_rate_quiet_hit(now + 1, now));
         assert!(!v603_rate_quiet_hit(u64::MAX, now));
-        assert!(!v603_rate_quiet_hit(now + 1, now + 1));
+        // v0.2.603 修正：now + 1 作为当前时刻（last_429 == now）仍在窗口内命中；未来性只由 last_429 <= now 判定。
+        assert!(v603_rate_quiet_hit(now + 1, now + 1));
         // 窗口内严格小于 win；恰等于 win 不命中。
         assert!(v603_rate_quiet_hit(now, now));
         assert!(v603_rate_quiet_hit(now - win + 1, now));
