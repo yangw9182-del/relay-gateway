@@ -49,6 +49,7 @@
 //! v0.2.610：单站点失败重试的每批并发宽度钳位 `concurrency.min(4).max(1)` 抽成纯函数 `v610_checkin_retry_width`（定义于 L227，调用点 L3621，0 → 1，1..=4 原值，>= 5 含 `usize::MAX` 封顶 4，逐位一致），新增单测 `v610_checkin_retry_width_branches_match_inline_and_edges`（`#[test]` L10125，函数 L10126）。
 //! - v0.2.611：`POST /api/proxy/target` 的国内出口采集目标数钳位 `b.pool_cn_target.clamp(1, 5000)` 抽成纯函数 `v611_proxy_target_clamp(target: i64) -> i64`（定义于 L237，调用点 L4069，`<= 1` 含负数与 `i64::MIN` → 1，`2..=5000` 原值，`>= 5000` 含 `i64::MAX` 封顶 5000，纯 i64 比较无 f32 位型，逐位一致），新增单测 `v611_proxy_target_clamp_branches_match_inline_and_edges`（`#[test]` L10160，函数 L10161），测试数 77 → 78。
 //! - v0.2.612：回调 / 自定义上游 URL 的 host 段主机名判定 `!host.is_empty() && !host.starts_with(':')` 抽成纯函数 `v612_url_host_has_name(host: &str) -> bool`（定义于 L247，调用点 L4900、L4932，`clean_callback_url` / `clean_base_url` 共用；空串与 `:` 开头返回 false，其余含 IPv6 字面量 / 空格 / 多字节返回 true，纯切片判空与前缀比较无 f32 位型，逐位一致；旧 `url_host_has_name` 包装保留并委托新函数），新增单测 `v612_url_host_has_name_branches_match_inline_and_edges`（`#[test]` L10214，函数 L10215），测试数 78 → 79。
+//! - v0.2.613：调用历史 `protocol` 查询参数归一（旧内联链 `map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))`）抽成纯函数 `v613_protocol_filter(raw: &str) -> Option<String>`（定义于 L257，调用点 L1146；trim 后空串或 ASCII 忽略大小写 `all` → None，其余 Some(trim 后串)，不做 Unicode 折叠，纯字符串 trim/比较无 f32 位型，逐位一致），新增单测 `v613_protocol_filter_branches_match_inline_and_edges`（`#[test]` L10291，函数 L10292），测试数 79 → 80。
 
 use std::collections::HashMap;
 
@@ -247,6 +248,20 @@ fn v611_proxy_target_clamp(target: i64) -> i64 {
 fn v612_url_host_has_name(host: &str) -> bool {
     // v0.2.612：空串或仅端口段不算主机名。
     !host.is_empty() && !host.starts_with(':')
+}
+
+/// v0.2.613：调用历史 `protocol` 查询参数归一（纯函数）：先 trim 首尾空白，
+/// trim 后为空串或 ASCII 忽略大小写等于 `all` 返回 `None`（不过滤），其余返回 `Some(trim 后字符串)`。
+/// 与旧内联链 `map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))`
+/// 逐位一致：不做 Unicode 大小写折叠（全角 `ａｌｌ` 保留），只剥首尾空白；纯字符串 trim/比较，无算术。
+fn v613_protocol_filter(raw: &str) -> Option<String> {
+    // v0.2.613：trim 后空串或 all（忽略 ASCII 大小写）视为不过滤。
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -1127,10 +1142,8 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
     // v0.2.523：status 解析前先 trim 首尾空白（`" 200 "` 不再被静默丢弃），空串/非法值仍不过滤。
     p.status = q.get("status").and_then(|s| s.trim().parse().ok());
     // v0.2.504：补上与 /api/calls 对齐的 protocol 过滤（空串/"all" 视为不过滤）。
-    p.protocol = q
-        .get("protocol")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    // v0.2.613：trim/空串/all 归一走纯函数 v613_protocol_filter（逐位一致）。
+    p.protocol = q.get("protocol").and_then(|s| v613_protocol_filter(s));
     p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
     p
 }
@@ -10271,6 +10284,65 @@ mod tests {
         // 接线：旧包装 url_host_has_name 与抽出的纯函数一致。
         for host in ["", ":8080", "example.com", "[::1]:8080"] {
             assert_eq!(url_host_has_name(host), v612_url_host_has_name(host), "host={host:?}");
+        }
+    }
+
+    // ---- v0.2.613：调用历史 protocol 参数归一抽成 v613_protocol_filter ----
+    #[test]
+    fn v613_protocol_filter_branches_match_inline_and_edges() {
+        use super::v613_protocol_filter;
+        // 空串 / 纯空白 / all（任意 ASCII 大小写、带首尾空白）均视为不过滤。
+        assert_eq!(v613_protocol_filter(""), None);
+        assert_eq!(v613_protocol_filter("   "), None);
+        assert_eq!(v613_protocol_filter("\t\n"), None);
+        assert_eq!(v613_protocol_filter("all"), None);
+        assert_eq!(v613_protocol_filter("ALL"), None);
+        assert_eq!(v613_protocol_filter("All"), None);
+        assert_eq!(v613_protocol_filter("aLL"), None);
+        assert_eq!(v613_protocol_filter(" all "), None);
+        assert_eq!(v613_protocol_filter("\tALL\n"), None);
+        assert_eq!(v613_protocol_filter("all\n"), None);
+        // 其余值 trim 后保留（仅 ASCII 比较 all，不做 Unicode 折叠）。
+        assert_eq!(v613_protocol_filter("openai"), Some("openai".to_string()));
+        assert_eq!(v613_protocol_filter(" openai "), Some("openai".to_string()));
+        assert_eq!(v613_protocol_filter("chat"), Some("chat".to_string()));
+        assert_eq!(v613_protocol_filter("Chat "), Some("Chat".to_string()));
+        assert_eq!(v613_protocol_filter("allx"), Some("allx".to_string()));
+        assert_eq!(v613_protocol_filter("all_"), Some("all_".to_string()));
+        assert_eq!(v613_protocol_filter("all all"), Some("all all".to_string()));
+        assert_eq!(v613_protocol_filter("aller"), Some("aller".to_string()));
+        assert_eq!(v613_protocol_filter("ａｌｌ"), Some("ａｌｌ".to_string()));
+        assert_eq!(v613_protocol_filter("中文"), Some("中文".to_string()));
+        assert_eq!(v613_protocol_filter("  中文  "), Some("中文".to_string()));
+        // 与旧内联链 `map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))`
+        // 逐位比对（含空串 / 空白 / 大小写 / 非 ASCII）。
+        for raw in [
+            "",
+            " ",
+            "\t\n",
+            "all",
+            "ALL",
+            "All",
+            "aLL",
+            " all ",
+            "\tALL\n",
+            "all\n",
+            "allx",
+            "all_",
+            "all all",
+            "aller",
+            "ａｌｌ",
+            "中文",
+            "  中文  ",
+            "openai",
+            " openai ",
+            "chat",
+            "Chat ",
+        ] {
+            let old = Some(raw)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+            assert_eq!(v613_protocol_filter(raw), old, "raw={raw:?}");
         }
     }
 }

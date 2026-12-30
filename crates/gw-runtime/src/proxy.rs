@@ -60,6 +60,7 @@
 //! v0.2.610：`parse_hostport` 的端口段解析与 0 端口拒绝（`port.trim().parse::<u16>()` 失败或 `port == 0` 返回 `None`）抽成纯函数 `v610_hostport_port`（定义于 L1070，调用点 L1191，常规 1..=65535 含首尾空白与 `+80` → `Some`，0/负数/非数字/超 `u16::MAX`/空串 → `None`，逐位一致），新增单测 `v610_hostport_port_branches_match_inline_and_edges`（`#[test]` L3160，函数 L3161）。
 //! - v0.2.611：`host_of` 的 `host:port` 尾部纯 ASCII 数字端口剥离 `match rest.rsplit_once(':') { Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h, _ => rest }` 抽成纯函数 `v611_host_strip_port(rest: &str) -> &str`（定义于 L1085，调用点 L1019，尾端口全 ASCII 数字含空端口串 `"host:"` 剥掉，其余无冒号/非数字/非 ASCII 数字原样返回，纯切片比较无 f32 位型，逐位一致），新增单测 `v611_host_strip_port_branches_match_inline_and_edges`（`#[test]` L3235，函数 L3236），测试数 27 → 28。
 //! - v0.2.612：`parse_hostport` 的私有地址前缀判定 `host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")` 抽成纯函数 `v612_host_is_private(host: &str) -> bool`（定义于 L1099，调用点 L1222，三个内网前缀任一命中 → true，其余含缺尾点/近似前缀/前导空白/全角数字 → false，纯切片前缀比较无 f32 位型，逐位一致），新增单测 `v612_host_is_private_branches_match_inline_and_edges`（`#[test]` L3308，函数 L3309），测试数 28 → 29。
+//! - v0.2.613：`ProxyPool::stats` 国家分布分桶键 `if e.country.is_empty() { "??" } else { e.country.as_str() }` 抽成纯函数 `v613_country_key_label(country: &str) -> &str`（定义于 L1106，调用点 L352；空串返回占位键 `??`，其余含字面 `??`/空白/小写/多字节原样借用，不 trim 不归一，纯切片判空与前缀比较无 f32 位型，逐位一致），新增单测 `v613_country_key_label_branches_match_inline_and_edges`（`#[test]` L3390，函数 L3391），测试数 29 → 30。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -347,11 +348,8 @@ impl ProxyPool {
                 "foreign" => foreign += 1,
                 _ => {}
             }
-            let key = if e.country.is_empty() {
-                "??"
-            } else {
-                e.country.as_str()
-            };
+            // v0.2.613：国家分布分桶键走纯函数 v613_country_key_label（逐位一致）。
+            let key = v613_country_key_label(e.country.as_str());
             *by_country.entry(key).or_insert(0) += 1;
         }
         let mut top: Vec<(&str, usize)> = by_country.into_iter().collect();
@@ -1099,6 +1097,19 @@ fn v611_host_strip_port(rest: &str) -> &str {
 fn v612_host_is_private(host: &str) -> bool {
     // v0.2.612：三个内网前缀命中任一即视为私有地址。
     host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")
+}
+
+/// v0.2.613：`ProxyPool::stats` 国家分布分桶键（纯函数）：空串返回占位键 `"??"`，
+/// 其余（含 `"??"` 本身、单空格、小写、多字节）原样借用返回。与旧内联式
+/// `if e.country.is_empty() { "??" } else { e.country.as_str() }` 逐位一致；
+/// 纯切片判空/借用，不 trim、不做大小写归一，不参与算术、无溢出、无非有限值路径。
+fn v613_country_key_label(country: &str) -> &str {
+    // v0.2.613：未知国家（空串）归到占位桶 `??`，其余原样。
+    if country.is_empty() {
+        "??"
+    } else {
+        country
+    }
 }
 
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
@@ -3373,5 +3384,43 @@ mod tests {
             let old = host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.");
             assert_eq!(v612_host_is_private(host), old, "host={host:?}");
         }
+    }
+
+    // ---- v0.2.613：stats 国家分布分桶键抽成 v613_country_key_label ----
+    #[test]
+    fn v613_country_key_label_branches_match_inline_and_edges() {
+        use super::v613_country_key_label;
+        // 空串返回占位键 `??`。
+        assert_eq!(v613_country_key_label(""), "??");
+        // 非空原样返回（不 trim、不做大小写归一、保留多字节与字面 `??` 自身）。
+        assert_eq!(v613_country_key_label(" "), " ");
+        assert_eq!(v613_country_key_label("\t"), "\t");
+        assert_eq!(v613_country_key_label("CN"), "CN");
+        assert_eq!(v613_country_key_label("cn"), "cn");
+        assert_eq!(v613_country_key_label("US"), "US");
+        assert_eq!(v613_country_key_label("HK"), "HK");
+        assert_eq!(v613_country_key_label("??"), "??");
+        assert_eq!(v613_country_key_label("中文"), "中文");
+        assert_eq!(v613_country_key_label(" CN "), " CN ");
+        assert_eq!(v613_country_key_label("\u{feff}"), "\u{feff}");
+        // 与旧内联式 `if c.is_empty() { "??" } else { c.as_str() }` 逐位比对。
+        for c in [
+            "",
+            " ",
+            "\t",
+            "CN",
+            "cn",
+            "US",
+            "HK",
+            "??",
+            "中文",
+            " CN ",
+            "\u{feff}",
+        ] {
+            let old = if c.is_empty() { "??" } else { c };
+            assert_eq!(v613_country_key_label(c), old, "c={c:?}");
+        }
+        // 接线：stats 空 country 归 unknown_region 之外的 ?? 桶，采用纯函数同一口径。
+        assert_eq!(v613_country_key_label(String::new().as_str()), "??");
     }
 }

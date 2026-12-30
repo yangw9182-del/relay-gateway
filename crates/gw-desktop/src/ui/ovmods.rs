@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.613：图表第一百一十七轮低风险打磨（复核 v0.2.612 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.612 未回退：v612_ops_side_sep_y（现 L2963）仍在原位、行为不变，调用表达式未变（现 L3667）；
+//! - health 环外 12 刻度透明度补偿系数 db 抽成纯函数 v613_ring_tick_db（L2991，调用点 L4594），替换旧内联
+//!   `if dark { ch::dark_boost(col) } else { 1.0 }`：
+//!   浅色恒 1.0（不读取 boost）；深色取 boost（原样透传）；boost 非有限回落 1.0；常规有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v613_ring_tick_db_branches（#[test] L8281 / fn L8282），不引入 egui 运行期依赖；测试总数 +1（97 → 98）。
 //! v0.2.612：图表第一百一十六轮低风险打磨（复核 v0.2.611 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.611 未回退：v611_ring_sep_y（现 L2912）仍在原位、行为不变，调用表达式未变（现 L3522）；
 //! - ops 条形视图旁注读数卡行间细分隔线 y 坐标抽成纯函数 v612_ops_side_sep_y（L2957，调用点 L3643），替换旧内联
@@ -2976,6 +2982,24 @@ fn v612_ops_side_sep_y(ry: f32, row_h: f32) -> f32 {
     if y.is_finite() { y } else { fb }
 }
 
+/// v0.2.613：health 环外 12 刻度透明度补偿系数 db（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色恒 1.0（不读取 boost）；深色直接取 boost（暗色亮度补偿，原样透传，与旧内联
+/// `if dark { ch::dark_boost(col) } else { 1.0 }` 次序与参数逐项对应）；
+/// boost 非有限回落 1.0（中性基准，等效于不补偿；调用点 dark_boost 本身只返回 1.0 / 1.1 / 1.2 / 1.3，永不触发该分支）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与
+/// 0.5 / 2.0 / 1e38 / 0.0 / −0.0 / 负值 / −1e38 / f32::MAX / f32::MIN）与旧内联逐位一致。
+fn v613_ring_tick_db(dark: bool, boost: f32) -> f32 {
+    // v0.2.613：浅色恒 1.0，不读取 boost。
+    if !dark {
+        return 1.0f32;
+    }
+    // v0.2.613：boost 非有限回落 1.0。
+    if !boost.is_finite() {
+        return 1.0f32;
+    }
+    boost
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4566,7 +4590,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let p0 = Pos2::new(c.x + r0 * a.cos(), c.y + r0 * a.sin());
                     let p1 = Pos2::new(c.x + r1 * a.cos(), c.y + r1 * a.sin());
                     // v0.2.513：极暗深色主题下环外 12 刻度按亮度分档提亮（短刻度 0.08→最多 0.11），浅色不变。
-                    let db = if dark { ch::dark_boost(col) } else { 1.0 };
+                    // v0.2.613：db 走纯函数 v613_ring_tick_db（浅色恒 1.0；深色取 dark_boost，非有限回落 1.0）。
+                    let db = v613_ring_tick_db(dark, ch::dark_boost(col));
                     // v0.2.600：环外刻度透明度走纯函数 v600_ring_tick_a（常规有限 db 逐位一致；非有限回落对应上限 0.22 / 0.11）。
                     let tick_a = v600_ring_tick_a(dark, long, db);
                     p.line_segment([p0, p1], Stroke::new(1.0, pt::a(col.ink, tick_a)));
@@ -8250,6 +8275,47 @@ mod tests {
             let rh = 10.0f32 + (i % 5) as f32 * 2.5f32;
             let old = ry + rh * 0.5f32 - 4.0f32;
             assert_eq!(v612_ops_side_sep_y(ry, rh).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v613_ring_tick_db_branches() {
+        // v613_ring_tick_db：旧内联 if dark { ch::dark_boost(col) } else { 1.0 }（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限回落 1.0）：
+        // 深色：1.0 → 1.0（0x3f80_0000）；1.1 → 1.1（0x3f8c_cccd）；1.2 → 1.2（0x3f99_999a）；1.3 → 1.3（0x3fa6_6666）；
+        // 0.5 → 0.5（0x3f00_0000）；2.0 → 2.0（0x4000_0000）；0.0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000）；
+        // −1.0 → −1.0（0xbf80_0000）；1e38 → 1e38（0x7e96_7699）；−1e38 → −1e38（0xfe96_7699）；
+        // f32::MAX → f32::MAX（0x7f7f_ffff）；f32::MIN（−MAX）→ f32::MIN（0xff7f_ffff）。
+        assert_eq!(v613_ring_tick_db(true, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v613_ring_tick_db(true, 1.1).to_bits(), 0x3f8c_cccd);
+        assert_eq!(v613_ring_tick_db(true, 1.2).to_bits(), 0x3f99_999a);
+        assert_eq!(v613_ring_tick_db(true, 1.3).to_bits(), 0x3fa6_6666);
+        assert_eq!(v613_ring_tick_db(true, 0.5).to_bits(), 0x3f00_0000);
+        assert_eq!(v613_ring_tick_db(true, 2.0).to_bits(), 0x4000_0000);
+        assert_eq!(v613_ring_tick_db(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v613_ring_tick_db(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v613_ring_tick_db(true, -1.0).to_bits(), 0xbf80_0000);
+        assert_eq!(v613_ring_tick_db(true, 1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v613_ring_tick_db(true, -1e38).to_bits(), 0xfe96_7699);
+        assert_eq!(v613_ring_tick_db(true, f32::MAX).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v613_ring_tick_db(true, f32::MIN).to_bits(), 0xff7f_ffff);
+        // 浅色（dark=false）不读取 boost：恒 1.0（0x3f80_0000）。
+        assert_eq!(v613_ring_tick_db(false, 1.0).to_bits(), 0x3f80_0000);
+        for v in [0.5f32, 1.1f32, 1.2f32, 1.3f32, 2.0f32, 0.0f32, -0.0f32, -1.0f32, 1e38f32, -1e38f32, f32::MAX, f32::MIN] {
+            assert_eq!(v613_ring_tick_db(false, v).to_bits(), 0x3f80_0000);
+        }
+        // 非有限 boost（NaN / ±Inf）深 / 浅均回落 1.0（0x3f80_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v613_ring_tick_db(true, v).to_bits(), 0x3f80_0000);
+            assert_eq!(v613_ring_tick_db(false, v).to_bits(), 0x3f80_0000);
+        }
+        // 循环对照旧内联：常规有限 boost = 0.5 + i × 0.1（i = 0..16），深 / 浅逐位一致。
+        for i in 0..16 {
+            let boost = 0.5f32 + i as f32 * 0.1f32;
+            for dark in [false, true] {
+                let old = if dark { boost } else { 1.0f32 };
+                assert_eq!(v613_ring_tick_db(dark, boost).to_bits(), old.to_bits());
+            }
         }
     }
 }

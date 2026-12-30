@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.613：图表第一百一十七轮低风险打磨（复核 v0.2.612 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.612 未回退：v612_stat_strip_ellipsis_a（现 L5149）仍在原位、行为不变，调用表达式未变（现 L1403）；
+//! - 折线图（line）P95 参考水平虚线透明度抽成纯函数 v613_line_p95_dash_a（L5173，调用点 L3754），替换旧内联
+//!   `if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }`：
+//!   浅色恒 0.58（不读取 boost）；深色 0.62 × min(boost, 1.12)（先取小后乘，与旧内联次序一致）；
+//!   boost 非有限、min 结果非有限或乘积非有限回落 0.58；常规有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v613_line_p95_dash_a_branches（#[test] L8719 / fn L8720），不引入 egui 运行期依赖；测试总数 +1（101 → 102）。
 //! v0.2.612：图表第一百一十六轮低风险打磨（复核 v0.2.611 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.611 未回退：v611_vbar_lead_line_a（现 L5109）仍在原位、行为不变，调用表达式未变（现 L2715）；
 //! - 读数条（stat_strip）隐藏项省略号三点透明度抽成纯函数 v612_stat_strip_ellipsis_a（L5141，调用点 L1396），替换旧内联
@@ -3743,7 +3750,8 @@ fn line_chart_impl(
         if s.p95 > 0.0 {
             let py = y_of(s.p95);
             if py > plot.min.y + 2.0 && py < plot.max.y - 2.0 {
-                h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }), 4.0, 3.5);
+                // v0.2.613：P95 水平虚线透明度走纯函数 v613_line_p95_dash_a（常规有限输入逐位一致；非有限回落 0.58）。
+                h_dash(p, plot.min.x, plot.max.x, py, pt::a(Tone::Amber.c500(), v613_line_p95_dash_a(dark, dark_boost(col))), 4.0, 3.5);
                 // P95 贴近轴上限（线与顶部刻度重合）时不打标签，避免与 Y 轴 / 峰值标签挤压。
                 if py > plot.min.y + 12.0 && s.p95 < axis_max * 0.999 {
                     // 参考标签默认贴在线的上方；贴近绘图区顶 / 顶部峰值标签带时改放线下方（下置时同样夹在绘图区底边内，不压 X 轴刻度）。
@@ -5154,6 +5162,31 @@ fn v612_stat_strip_ellipsis_a(dark: bool, boost: f32) -> f32 {
     }
     let a = p.min(0.92f32);
     if a.is_finite() { a } else { 0.75f32 }
+}
+
+/// v0.2.613：折线图（line）P95 参考水平虚线透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色恒 0.58（不读取 boost）；深色 0.62 × min(boost, 1.12)（先取小后乘，与旧内联
+/// `if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }` 次序与参数逐项对应）；
+/// boost 非有限、min 结果非有限或乘积非有限回落 0.58（旧式 NaN / +Inf 经 f32::min 得封顶值 0.6944，−Inf 使乘积溢出为 −Inf 透明度）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3、
+/// 饱和段 1.12 / 1.2 / 2.0 / 1e38 / f32::MAX、0.5 / 0.0 / −0.0 / 负值 / −1e38 / f32::MIN 有限乘积）与旧内联逐位一致。
+fn v613_line_p95_dash_a(dark: bool, boost: f32) -> f32 {
+    // v0.2.613：浅色恒 0.58，不读取 boost。
+    if !dark {
+        return 0.58f32;
+    }
+    // v0.2.613：boost 非有限回落 0.58。
+    if !boost.is_finite() {
+        return 0.58f32;
+    }
+    // v0.2.613：先与 1.12 取小，非有限回落 0.58。
+    let m = boost.min(1.12f32);
+    if !m.is_finite() {
+        return 0.58f32;
+    }
+    // v0.2.613：再乘 0.62，乘积非有限回落 0.58。
+    let a = 0.62f32 * m;
+    if a.is_finite() { a } else { 0.58f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -8678,6 +8711,49 @@ mod tests {
             for dark in [false, true] {
                 let old = if dark { (0.75f32 * boost).min(0.92f32) } else { 0.75f32 };
                 assert_eq!(v612_stat_strip_ellipsis_a(dark, boost).to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v613_line_p95_dash_a_branches() {
+        // v613_line_p95_dash_a：旧内联 if dark { 0.62 * dark_boost(col).min(1.12) } else { 0.58 }
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固：
+        // 深色：1.0 → 0.62（0x3f1e_b852）；1.1 → 0.68200004（0x3f2e_978e）；1.2 / 1.3 → 0.6944（0x3f31_c433，min 封顶段）；
+        // 0.5 → 0.31（0x3e9e_b852）；2.0 → 0.6944（0x3f31_c433）；0.0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000）；
+        // −1.0 → −0.62（0xbf1e_b852）；1e38 / f32::MAX（正）→ 0.6944（0x3f31_c433，min 封顶）；
+        // −1e38 → −6.2e37（0xfe3a_9310，min 取乘积且有限）；f32::MIN（−MAX）→ −0.6944（0xff1e_b851，乘积有限，与旧内联逐位一致）。
+        assert_eq!(v613_line_p95_dash_a(true, 1.0).to_bits(), 0x3f1e_b852);
+        assert_eq!(v613_line_p95_dash_a(true, 1.1).to_bits(), 0x3f2e_978e);
+        assert_eq!(v613_line_p95_dash_a(true, 1.2).to_bits(), 0x3f31_c433);
+        assert_eq!(v613_line_p95_dash_a(true, 1.3).to_bits(), 0x3f31_c433);
+        assert_eq!(v613_line_p95_dash_a(true, 0.5).to_bits(), 0x3e9e_b852);
+        assert_eq!(v613_line_p95_dash_a(true, 2.0).to_bits(), 0x3f31_c433);
+        assert_eq!(v613_line_p95_dash_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v613_line_p95_dash_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v613_line_p95_dash_a(true, -1.0).to_bits(), 0xbf1e_b852);
+        assert_eq!(v613_line_p95_dash_a(true, 1e38).to_bits(), 0x3f31_c433);
+        assert_eq!(v613_line_p95_dash_a(true, -1e38).to_bits(), 0xfe3a_9310);
+        assert_eq!(v613_line_p95_dash_a(true, f32::MAX).to_bits(), 0x3f31_c433);
+        assert_eq!(v613_line_p95_dash_a(true, f32::MIN).to_bits(), 0xff1e_b851);
+        // 浅色（dark=false）不读取 boost：恒 0.58（0x3f14_7ae1）。
+        assert_eq!(v613_line_p95_dash_a(false, 1.0).to_bits(), 0x3f14_7ae1);
+        for v in [0.5f32, 1.1f32, 1.2f32, 2.0f32, 0.0f32, -0.0f32, -1.0f32, 1e38f32, -1e38f32, f32::MAX, f32::MIN] {
+            assert_eq!(v613_line_p95_dash_a(false, v).to_bits(), 0x3f14_7ae1);
+        }
+        // 非有限 boost（NaN / ±Inf）深 / 浅均回落 0.58（0x3f14_7ae1）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v613_line_p95_dash_a(true, v).to_bits(), 0x3f14_7ae1);
+            assert_eq!(v613_line_p95_dash_a(false, v).to_bits(), 0x3f14_7ae1);
+        }
+        // 循环对照旧内联：常规有限 boost ∈ [0.0, 1.6] 步进 0.05，深 / 浅逐位一致（含 min(·, 1.12) 封顶段）。
+        let mut i = 0u32;
+        while i <= 32 {
+            let boost = i as f32 * 0.05;
+            for dark in [false, true] {
+                let old = if dark { 0.62f32 * boost.min(1.12f32) } else { 0.58f32 };
+                assert_eq!(v613_line_p95_dash_a(dark, boost).to_bits(), old.to_bits());
             }
             i += 1;
         }

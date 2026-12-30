@@ -25,6 +25,7 @@
 //! v0.2.610：`GroupState::mark_gm_dead` 的过期清理触发阈值判定（`g.len() > 128`）抽成纯函数 `v610_gm_dead_prune_over_cap`（定义于 L247，调用点 L573，0..=128 → false，>= 129 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v610_gm_dead_prune_over_cap_branches_match_inline_and_edges`（`#[test]` L2172，函数 L2173）。
 //! - v0.2.611：`GroupState::note_rate` 队首未来/过期弹出判定 `t > now || now.saturating_sub(t) > 120_000` 抽成纯函数 `v611_rate_win_front_expired(t: u64, now: u64) -> bool`（定义于 L258，调用点 L546，未来时间戳或饱和差值严格 > 120_000 → true，恰等 120_000 与窗口内 → false，含 0 与 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v611_rate_win_front_expired_branches_match_inline_and_edges`（`#[test]` L2208，函数 L2209），测试数 40 → 41。
 //! - v0.2.612：冷却截止时间戳是否仍生效判定 `*until > now`（`is_hard_cooled` / `is_rate_cooled` / `model_blocked` / `is_gm_dead` 四处同式内联）抽成纯函数 `v612_cooldown_active(until: u64, now: u64) -> bool`（定义于 L269，调用点 L311、L316、L346、L589，`until` 严格大于 `now` → true，恰等 / 已过期 / 0 → false，含 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v612_cooldown_active_branches_match_inline_and_edges`（`#[test]` L2271，函数 L2272），测试数 41 → 42。
+//! - v0.2.613：`mask_proxy_label` 取最后一个 `@` 之后的宿主/标签尾部 `s.rsplit('@').next().unwrap_or(s)`（两处同式内联）抽成纯函数 `v613_last_at_tail(s: &str) -> &str`（定义于 L279，调用点 L670、L680；无 `@`/空串原样返回，多 `@` 取最后之后，尾随 `@` 为空串，多字节按 char 切片，纯切片借用无 f32 位型，逐位一致），新增单测 `v613_last_at_tail_branches_match_inline_and_edges`（`#[test]` L2327，函数 L2328），测试数 42 → 43。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -269,6 +270,15 @@ fn v611_rate_win_front_expired(t: u64, now: u64) -> bool {
 fn v612_cooldown_active(until: u64, now: u64) -> bool {
     // v0.2.612：截止时间严格晚于当前时刻才算仍在冷却/拉黑。
     until > now
+}
+
+/// v0.2.613：取字符串最后一个 `@` 之后的尾部切片（纯函数）：无 `@` 或空串原样返回，
+/// 多个 `@` 取最后一个之后（`"a@b@c"` → `"c"`），尾随 `@` 返回空串，不按字节切坏多字节字符。
+/// 与旧内联式 `s.rsplit('@').next().unwrap_or(s)`（`mask_proxy_label` 两处同式）逐位一致；
+/// 纯切片借用（返回入参子串），不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v613_last_at_tail(s: &str) -> &str {
+    // v0.2.613：最后一段即最后一个 @ 之后（无 @ 时为整个 s）。
+    s.rsplit('@').next().unwrap_or(s)
 }
 
 impl AcctState {
@@ -656,7 +666,8 @@ pub fn mask_proxy_label(proxy: Option<&str>) -> String {
     };
     if let Ok(u) = url::Url::parse(raw) {
         if let Some(h) = u.host_str() {
-            let h = h.rsplit('@').next().unwrap_or(h);
+            // v0.2.613：最后一个 @ 之后的宿主尾部走纯函数 v613_last_at_tail（逐位一致）。
+            let h = v613_last_at_tail(h);
             let h: String = h.chars().take(64).collect();
             let scheme = u.scheme().to_ascii_lowercase();
             return match u.port() {
@@ -665,7 +676,8 @@ pub fn mask_proxy_label(proxy: Option<&str>) -> String {
             };
         }
     }
-    raw.rsplit('@').next().unwrap_or(raw).chars().take(48).collect()
+    // v0.2.613：最后一个 @ 之后的标签尾部走纯函数 v613_last_at_tail（逐位一致）。
+    v613_last_at_tail(raw).chars().take(48).collect()
 }
 
 /// 最近调用记录，供面板展示实时流量与全链路诊断。
@@ -2309,5 +2321,50 @@ mod tests {
             let old = until > now;
             assert_eq!(v612_cooldown_active(until, now), old, "until={until} now={now}");
         }
+    }
+
+    // ---- v0.2.613：最后一个 @ 之后的宿主/标签尾部抽成 v613_last_at_tail ----
+    #[test]
+    fn v613_last_at_tail_branches_match_inline_and_edges() {
+        use super::v613_last_at_tail;
+        // 无 @ 原样返回（含空串）。
+        assert_eq!(v613_last_at_tail(""), "");
+        assert_eq!(v613_last_at_tail("abc"), "abc");
+        assert_eq!(v613_last_at_tail("no-at-sign"), "no-at-sign");
+        // 单 @ 取其后；多 @ 取最后一个之后；前导 @ 取后半。
+        assert_eq!(v613_last_at_tail("@"), "");
+        assert_eq!(v613_last_at_tail("a@b"), "b");
+        assert_eq!(v613_last_at_tail("@host"), "host");
+        assert_eq!(v613_last_at_tail("a@b@c"), "c");
+        assert_eq!(v613_last_at_tail("user:pass@host:8080"), "host:8080");
+        assert_eq!(v613_last_at_tail("user:p@ss@host"), "host");
+        // 尾随 @ 返回空串；连续 @；多字节汉字按 char 切不 panic。
+        assert_eq!(v613_last_at_tail("host@"), "");
+        assert_eq!(v613_last_at_tail("a@"), "");
+        assert_eq!(v613_last_at_tail("@@"), "");
+        assert_eq!(v613_last_at_tail("x@@y"), "y");
+        assert_eq!(v613_last_at_tail("中@文"), "文");
+        // 与旧内联式 `s.rsplit('@').next().unwrap_or(s)` 逐位比对。
+        for s in [
+            "",
+            "@",
+            "abc",
+            "a@b",
+            "user:pass@host:8080",
+            "a@b@c",
+            "user:p@ss@host",
+            "@host",
+            "host@",
+            "中@文",
+            "a@",
+            "@@",
+            "x@@y",
+            "no-at-sign",
+        ] {
+            let old = s.rsplit('@').next().unwrap_or(s);
+            assert_eq!(v613_last_at_tail(s), old, "s={s:?}");
+        }
+        // 接线：mask_proxy_label 的非 URL 回退只保留最后一个 @ 之后（绝不泄露凭据）。
+        assert_eq!(super::mask_proxy_label(Some("user:secret@1.2.3.4:8080")), "1.2.3.4:8080");
     }
 }

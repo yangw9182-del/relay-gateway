@@ -40,6 +40,7 @@
 //! v0.2.610：失败回执里展示的尝试次数下限 `attempts.len().max(1)` 抽成纯函数 `v610_attempts_shown`（定义于 L195，调用点 L3328，0 → 1，其余含 `usize::MAX` 原值，逐位一致），新增单测 `v610_attempts_shown_branches_match_inline_and_edges`（`#[test]` L5517，函数 L5518）。
 //! - v0.2.611：竞速对冲启用判定 `sched.combined_mode.eq_ignore_ascii_case("race") && sched.hedge_threshold_ms > 0` 抽成纯函数 `v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool`（定义于 L205，调用点 L3399，mode 为 `race` 且 ASCII 忽略大小写且阈值严格 > 0 才为 true，阈值 0 含 `u64::MAX` 边界按原式，纯字符串/整数比较无 f32 位型，逐位一致），新增单测 `v611_race_hedge_enabled_branches_match_inline_and_edges`（`#[test]` L5555，函数 L5556），测试数 71 → 72。
 //! - v0.2.612：合并调度顺序 `groups_first` 判定 `sched.combined_order.eq_ignore_ascii_case("groups_first")`（两处同式内联）抽成纯函数 `v612_groups_first_order(mode: &str) -> bool`（定义于 L216，调用点 L3397、L3472，仅 ASCII 忽略大小写匹配，不 trim，空串/其他顺序名/前后空白/全角字符均返回 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v612_groups_first_order_branches_match_inline_and_edges`（`#[test]` L5599，函数 L5600），测试数 72 → 73。
+//! - v0.2.613：Gemini 路径动作是否流式 `action.eq_ignore_ascii_case("streamGenerateContent")` 抽成纯函数 `v613_gemini_is_stream_action(action: &str) -> bool`（定义于 L226，调用点 L3569，仅 ASCII 忽略大小写精确匹配、不 trim，空串/前后空白/其他动作/全角字符均 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v613_gemini_is_stream_action_branches_match_inline_and_edges`（`#[test]` L5663，函数 L5664），测试数 73 → 74。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -216,6 +217,15 @@ fn v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool {
 fn v612_groups_first_order(mode: &str) -> bool {
     // v0.2.612：仅忽略 ASCII 大小写比较 groups_first。
     mode.eq_ignore_ascii_case("groups_first")
+}
+
+/// v0.2.613：Gemini 路径动作是否流式（纯函数）：`action.eq_ignore_ascii_case("streamGenerateContent")`。
+/// 仅 ASCII 忽略大小写精确匹配、不 trim，`"streamGenerateContent"` / `"STREAMGENERATECONTENT"` /
+/// `"StreamGenerateContent"` 返回 `true`；空串、前后带空白、`generateContent` / `countTokens`、
+/// 缺/多字符及全角字符一律返回 `false`。与旧内联式逐位一致；纯字符串比较，无算术、无溢出。
+fn v613_gemini_is_stream_action(action: &str) -> bool {
+    // v0.2.613：仅忽略 ASCII 大小写比较 streamGenerateContent。
+    action.eq_ignore_ascii_case("streamGenerateContent")
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3555,7 +3565,8 @@ pub async fn gemini_for_group(
         let n = gemini_count_tokens(&val);
         return axum::Json(json!({"totalTokens": n})).into_response();
     }
-    let is_stream = action.eq_ignore_ascii_case("streamGenerateContent");
+    // v0.2.613：流式动作判定走纯函数 v613_gemini_is_stream_action（逐位一致）。
+    let is_stream = v613_gemini_is_stream_action(action);
     relay_any(ctx, gid, headers, body, Wire::Gemini, Some(model), Some(is_stream)).await
 }
 
@@ -5645,6 +5656,54 @@ mod tests {
         ] {
             let old = m.eq_ignore_ascii_case("groups_first");
             assert_eq!(v612_groups_first_order(m), old, "m={m:?}");
+        }
+    }
+
+    // ---- v0.2.613：Gemini 路径动作流式判定抽成 v613_gemini_is_stream_action ----
+    #[test]
+    fn v613_gemini_is_stream_action_branches_match_inline_and_edges() {
+        use super::v613_gemini_is_stream_action;
+        // 精确名与各种 ASCII 大小写写法均为 true。
+        assert!(v613_gemini_is_stream_action("streamGenerateContent"));
+        assert!(v613_gemini_is_stream_action("STREAMGENERATECONTENT"));
+        assert!(v613_gemini_is_stream_action("StreamGenerateContent"));
+        assert!(v613_gemini_is_stream_action("streamgeneratecontent"));
+        assert!(v613_gemini_is_stream_action("StReAmGeNeRaTeCoNtEnT"));
+        // 其他动作 / 空串 / 缺多字符 / 前后空白均为 false（不 trim）。
+        assert!(!v613_gemini_is_stream_action("generateContent"));
+        assert!(!v613_gemini_is_stream_action("countTokens"));
+        assert!(!v613_gemini_is_stream_action(""));
+        assert!(!v613_gemini_is_stream_action(" "));
+        assert!(!v613_gemini_is_stream_action(" streamGenerateContent"));
+        assert!(!v613_gemini_is_stream_action("streamGenerateContent "));
+        assert!(!v613_gemini_is_stream_action("streamGenerateContent\n"));
+        assert!(!v613_gemini_is_stream_action("streamGenerate"));
+        assert!(!v613_gemini_is_stream_action("streamGenerateContentX"));
+        assert!(!v613_gemini_is_stream_action("xstreamGenerateContent"));
+        assert!(!v613_gemini_is_stream_action("中文"));
+        assert!(!v613_gemini_is_stream_action("ｓｔｒｅａｍＧｅｎｅｒａｔｅＣｏｎｔｅｎｔ"));
+        // 与旧内联式 `action.eq_ignore_ascii_case("streamGenerateContent")` 逐位比对。
+        for a in [
+            "streamGenerateContent",
+            "STREAMGENERATECONTENT",
+            "StreamGenerateContent",
+            "streamgeneratecontent",
+            "StReAmGeNeRaTeCoNtEnT",
+            "generateContent",
+            "countTokens",
+            "",
+            " ",
+            " streamGenerateContent",
+            "streamGenerateContent ",
+            "streamGenerateContent\n",
+            "streamGenerate",
+            "streamGenerateContentX",
+            "xstreamGenerateContent",
+            "中文",
+            "ｓｔｒｅａｍＧｅｎｅｒａｔｅＣｏｎｔｅｎｔ",
+        ] {
+            let old = a.eq_ignore_ascii_case("streamGenerateContent");
+            assert_eq!(v613_gemini_is_stream_action(a), old, "a={a:?}");
         }
     }
 }
