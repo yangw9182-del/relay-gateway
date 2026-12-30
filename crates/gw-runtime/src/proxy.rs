@@ -50,6 +50,12 @@
 //! `v608_blacklist_clears`（定义于 L1041，调用点 L686，0 → true，其余含 `u64::MAX` → false，
 //! 纯整数比较无溢出，逐位一致），新增单测 `v608_blacklist_clears_branches_match_inline_and_edges`
 //! （`#[test]` L3035，函数 L3036）。
+//!
+//! v0.2.609：`ProxyPool::refresh` 列表源空行/`#`/`//` 注释行跳过判定
+//! `line.is_empty() || line.starts_with('#') || line.starts_with("//")` 抽成纯函数
+//! `v609_pool_line_skip`（定义于 L1058，调用点 L409，空串与两种注释前缀 → true，其余含单 `/`
+//! 与前导空白 → false，逐位一致），新增单测 `v609_pool_line_skip_branches_match_inline_and_edges`
+//! （`#[test]` L3105，函数 L3106）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -399,7 +405,8 @@ impl ProxyPool {
                         let mut n = 0;
                         for line in text.lines() {
                             let line = line.trim();
-                            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                            // v0.2.609：空行/注释行跳过走纯函数 v609_pool_line_skip（逐位一致）。
+                            if v609_pool_line_skip(line) {
                                 continue;
                             }
                             if let Some((host, port)) = parse_hostport(line) {
@@ -1041,6 +1048,16 @@ fn v600_blacklist_until(now: u64, hours: u64) -> u64 {
 fn v608_blacklist_clears(hours: u64) -> bool {
     // v0.2.608：0 小时语义是解除拉黑，其余小时数走拉黑分支。
     hours == 0
+}
+
+/// v0.2.609：列表源文本行（调用方已 `trim`）是否跳过（纯函数）：空行、`#` 开头注释、
+/// `//` 开头注释返回 `true`，其余返回 `false`。
+/// 与旧内联式 `line.is_empty() || line.starts_with('#') || line.starts_with("//")` 逐位一致；
+/// 纯空串/前缀判断，不做二次 trim（前导空白注释仍需调用方先 trim，调用点保持先 `line.trim()`）；
+/// 无算术、无溢出、无非有限值路径。
+fn v609_pool_line_skip(line: &str) -> bool {
+    // v0.2.609：空行与两种注释前缀跳过。
+    line.is_empty() || line.starts_with('#') || line.starts_with("//")
 }
 
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
@@ -3082,5 +3099,45 @@ mod tests {
             assert_eq!(e.fail_streak, 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.609：refresh 列表源空行/注释行跳过判定抽成 v609_pool_line_skip ----
+    #[test]
+    fn v609_pool_line_skip_branches_match_inline_and_edges() {
+        use super::v609_pool_line_skip;
+        // 空行跳过。
+        assert!(v609_pool_line_skip(""));
+        // `#` 与 `//` 开头注释跳过（含仅前缀本身与多一个斜杠）。
+        assert!(v609_pool_line_skip("#"));
+        assert!(v609_pool_line_skip("# comment 1.2.3.4:80"));
+        assert!(v609_pool_line_skip("//"));
+        assert!(v609_pool_line_skip("// comment"));
+        assert!(v609_pool_line_skip("///not-a-comment"));
+        // 常规代理行与单个 `/` 不跳过。
+        assert!(!v609_pool_line_skip("1.2.3.4:8080"));
+        assert!(!v609_pool_line_skip("/"));
+        assert!(!v609_pool_line_skip("http://5.6.7.8:3128"));
+        // 未 trim 的空白/前导空白注释不跳过（调用方先 trim，保持旧内联语义）。
+        assert!(!v609_pool_line_skip("   "));
+        assert!(!v609_pool_line_skip(" # comment"));
+        assert!(!v609_pool_line_skip(" // comment"));
+        // 与旧内联式逐位比对。
+        for line in [
+            "",
+            "#",
+            "# x",
+            "//",
+            "// x",
+            "///x",
+            "/",
+            "1.2.3.4:80",
+            "http://1.2.3.4:80",
+            " # x",
+            " // x",
+            "   ",
+        ] {
+            let old = line.is_empty() || line.starts_with('#') || line.starts_with("//");
+            assert_eq!(v609_pool_line_skip(line), old, "line={line:?}");
+        }
     }
 }

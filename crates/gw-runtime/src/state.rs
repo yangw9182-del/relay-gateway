@@ -17,6 +17,11 @@
 //! v0.2.606：`State::record_route` 的路由记录保留判定（`v.last_ts.saturating_add(30 * 24 * 3600 * 1000) > now`）抽成纯函数 `v606_route_retain`（定义于 L203，调用点 L770，30 天饱和加法无溢出，逐位一致），新增单测 `v606_route_retain_branches_match_inline_and_edges`（`#[test]` L1940，函数 L1941）。
 //! v0.2.607：`State::routes` 清理时的 4096 条路由表容量阈值判定（`m.len() > 4096`）抽成纯函数 `v607_route_table_over_cap`（定义于 L213，调用点 L778，0..=4096 → false，>= 4097 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v607_route_table_over_cap_branches_match_inline_and_edges`（`#[test]` L2001，函数 L2002）。
 //! v0.2.608：`State::note_hot_model` 的热门模型表容量阈值判定（`m.len() > 512`）抽成纯函数 `v608_hot_model_table_over_cap`（定义于 L223，调用点 L888，0..=512 → false，>= 513 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v608_hot_model_table_over_cap_branches_match_inline_and_edges`（`#[test]` L2061，函数 L2062）。
+//!
+//! v0.2.609：`fill_series_window` 的样本桶跳过条件 `s.ts == 0 || s.ts < from || s.ts > bucket` 取反
+//! 抽成纯函数 `v609_series_ts_keep`（定义于 L237，调用点 L959，仅 `[from, bucket]` 闭区间内非零桶
+//! 计入，纯 `u64` 比较逐位一致），新增单测 `v609_series_ts_keep_branches_match_inline_and_edges`
+//! （`#[test]` L2118，函数 L2119）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -223,6 +228,15 @@ fn v607_route_table_over_cap(len: usize) -> bool {
 fn v608_hot_model_table_over_cap(len: usize) -> bool {
     // v0.2.608：严格大于 512 才清空，恰等 512 不清空。
     len > 512
+}
+
+/// v0.2.609：`fill_series_window` 的样本时间戳过滤判定（纯函数）：`ts` 为 0（无效桶）、
+/// 早于窗口下界 `from` 或晚于当前桶 `bucket` 时返回 `false`（跳过），否则返回 `true`（计入）。
+/// 与旧内联跳过条件 `s.ts == 0 || s.ts < from || s.ts > bucket` 取反逐位一致；
+/// 纯 `u64` 比较，不参与算术，无溢出、无非有限值路径（`from > bucket` 时闭区间为空恒 `false`）。
+fn v609_series_ts_keep(ts: u64, from: u64, bucket: u64) -> bool {
+    // v0.2.609：0 桶丢弃，仅保留 [from, bucket] 闭区间内的非零桶。
+    !(ts == 0 || ts < from || ts > bucket)
 }
 
 impl AcctState {
@@ -941,7 +955,8 @@ fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample
     let from = v586_series_from(bucket, minutes);
     let mut acc: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
     for s in sealed.iter().chain(std::iter::once(cur)) {
-        if s.ts == 0 || s.ts < from || s.ts > bucket {
+        // v0.2.609：样本桶过滤走纯函数 v609_series_ts_keep（逐位一致）。
+        if !v609_series_ts_keep(s.ts, from, bucket) {
             continue;
         }
         let e = acc.entry(s.ts).or_insert((0, 0));
@@ -2097,5 +2112,48 @@ mod tests {
         assert!(m.contains_key("fresh"));
         assert!(!m.contains_key("m0"));
         assert!(!m.contains_key("m512"));
+    }
+
+    // ---- v0.2.609：fill_series_window 样本时间戳保留判定抽成 v609_series_ts_keep ----
+    #[test]
+    fn v609_series_ts_keep_branches_match_inline_and_edges() {
+        use super::v609_series_ts_keep;
+        // ts == 0 一律丢弃（即使落入区间下界为 0）。
+        assert!(!v609_series_ts_keep(0, 0, 0));
+        assert!(!v609_series_ts_keep(0, 0, 600));
+        // 闭区间 [from, bucket] 内计入（含两端）。
+        assert!(v609_series_ts_keep(600, 600, 1_200));
+        assert!(v609_series_ts_keep(900, 600, 1_200));
+        assert!(v609_series_ts_keep(1_200, 600, 1_200));
+        // 早于 from 或晚于 bucket 丢弃。
+        assert!(!v609_series_ts_keep(599, 600, 1_200));
+        assert!(!v609_series_ts_keep(1_201, 600, 1_200));
+        // 退化：from > bucket 时闭区间为空，恒丢弃。
+        assert!(!v609_series_ts_keep(600, 1_200, 600));
+        // 极值：u64::MAX 仅参与比较，无溢出。
+        assert!(v609_series_ts_keep(u64::MAX, 0, u64::MAX));
+        assert!(v609_series_ts_keep(1, 1, u64::MAX));
+        assert!(!v609_series_ts_keep(u64::MAX, 0, u64::MAX - 1));
+        // 与旧内联式逐位比对（旧式跳过条件取反）。
+        for &(ts, from, bucket) in &[
+            (0u64, 0u64, 0u64),
+            (0, 0, 600),
+            (1, 0, 600),
+            (600, 600, 1_200),
+            (1_200, 600, 1_200),
+            (599, 600, 1_200),
+            (1_201, 600, 1_200),
+            (600, 1_200, 600),
+            (u64::MAX, 0, u64::MAX),
+            (u64::MAX, 0, u64::MAX - 1),
+            (0, u64::MAX, u64::MAX),
+        ] {
+            let old = !(ts == 0 || ts < from || ts > bucket);
+            assert_eq!(
+                v609_series_ts_keep(ts, from, bucket),
+                old,
+                "ts={ts} from={from} bucket={bucket}"
+            );
+        }
     }
 }

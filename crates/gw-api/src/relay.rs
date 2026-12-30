@@ -33,6 +33,10 @@
 //! 抽成纯函数 `v608_find_sub_guard_short`（定义于 L167，调用点 L3651，空 needle 或 hay 更短
 //! 返回 true，其余含 hay 恰等 / 更长返回 false，纯整数比较无溢出，逐位一致），新增单测
 //! `v608_find_sub_guard_short_branches_match_inline_and_edges`（`#[test]` L5421，函数 L5422）。
+//! v0.2.609：SSE 事件名空串转 `None` 的内联判断（`ChatUnmaskEncoder::on_event` 与 `wrap_mw_sse_stream`
+//! 两处同式）抽成纯函数 `v609_nonempty_event_name`（定义于 L181，调用点 L469、L958，
+//! 空串 → None，非空原样返回 `Some(&str)`，逐位一致），新增单测
+//! `v609_nonempty_event_name_branches_match_inline_and_edges`（`#[test]` L5482，函数 L5483）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -167,6 +171,20 @@ fn v607_pace_wait_clamped(wait_ms: u64) -> u64 {
 fn v608_find_sub_guard_short(hay_len: usize, needle_len: usize) -> bool {
     // v0.2.608：空 needle 或 hay 更短时无需搜索。
     needle_len == 0 || hay_len < needle_len
+}
+
+/// v0.2.609：SSE 事件名（`SseEvent.event`）转 `frame` 的 `Option<&str>` 参数（纯函数）：
+/// 空串返回 `None`（不写 `event:` 行），非空原样返回 `Some(raw)`。
+/// 与旧内联式 `if ev.event.is_empty() { None } else { Some(ev.event.as_str()) }` 逐位一致；
+/// 纯切片借用，无拷贝、无算术、无非有限值路径（`ChatUnmaskEncoder::on_event` 与
+/// `wrap_mw_sse_stream` 两处同式调用点共用）。
+fn v609_nonempty_event_name(raw: &str) -> Option<&str> {
+    // v0.2.609：空事件名返回 None，非空原样借用。
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -447,11 +465,8 @@ impl StreamEncoder for ChatUnmaskEncoder {
             return out;
         }
         let unmasked = self.delta_unmask.process_chunk(&self.mask, &ev.data);
-        let ev_name = if ev.event.is_empty() {
-            None
-        } else {
-            Some(ev.event.as_str())
-        };
+        // v0.2.609：事件名空串转 None 走纯函数 v609_nonempty_event_name（逐位一致）。
+        let ev_name = v609_nonempty_event_name(&ev.event);
         vec![frame(ev_name, &unmasked)]
     }
 
@@ -939,11 +954,8 @@ fn wrap_mw_sse_stream(
                             if drop_ev {
                                 continue;
                             }
-                            let ev_ref = if out_ev.event.is_empty() {
-                                None
-                            } else {
-                                Some(out_ev.event.as_str())
-                            };
+                            // v0.2.609：事件名空串转 None 走纯函数 v609_nonempty_event_name（逐位一致）。
+                            let ev_ref = v609_nonempty_event_name(&out_ev.event);
                             s.pending
                                 .push_back(frame(ev_ref, out_ev.data.trim_end_matches('\n')));
                         }
@@ -5464,5 +5476,29 @@ mod tests {
         assert_eq!(find_sub(b"abc", b"abc"), Some(0));
         assert_eq!(find_sub(b"xxabcxx", b"abc"), Some(2));
         assert_eq!(find_sub(b"xxabcxx", b"abd"), None);
+    }
+
+    // ---- v0.2.609：SSE 事件名空串转 None 抽成 v609_nonempty_event_name ----
+    #[test]
+    fn v609_nonempty_event_name_branches_match_inline_and_edges() {
+        use super::v609_nonempty_event_name;
+        // 空串 → None（旧内联不写 event: 行）。
+        assert_eq!(v609_nonempty_event_name(""), None);
+        // 非空原样返回（含空白、单字符与多字节）。
+        assert_eq!(v609_nonempty_event_name(" "), Some(" "));
+        assert_eq!(v609_nonempty_event_name("a"), Some("a"));
+        assert_eq!(v609_nonempty_event_name("message"), Some("message"));
+        assert_eq!(v609_nonempty_event_name("delta"), Some("delta"));
+        assert_eq!(v609_nonempty_event_name("中文事件"), Some("中文事件"));
+        // String 借用（&String -> &str 解引用）与 &str 同语义。
+        let owned = String::from("response.completed");
+        assert_eq!(v609_nonempty_event_name(&owned), Some("response.completed"));
+        let empty = String::new();
+        assert_eq!(v609_nonempty_event_name(&empty), None);
+        // 与旧内联式逐位比对（None / Some 分支及原样内容）。
+        for raw in ["", " ", "a", "message", "response.output_text.delta", "中文事件"] {
+            let old = if raw.is_empty() { None } else { Some(raw) };
+            assert_eq!(v609_nonempty_event_name(raw), old, "raw={raw:?}");
+        }
     }
 }

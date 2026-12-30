@@ -41,6 +41,11 @@
 //! v0.2.608：`list_limit_from` 的上限兜底判定 `max.max(1)` 抽成纯函数 `v608_list_limit_max`
 //! （定义于 L203，调用点 L1020，0 → 1，其余含 `usize::MAX` 原值，逐位一致），新增单测
 //! `v608_list_limit_max_branches_match_inline_and_edges`（`#[test]` L10019，函数 L10020）。
+//!
+//! v0.2.609：`checkin_status_body` 的最近记录 7 天窗口判定 `ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400`
+//! 抽成纯函数 `v609_recent_checkin_ts`（定义于 L217，调用点 L2185，ts 为 0 → false，其余饱和差值
+//! 严格小于 604_800 秒 → true，未来时间戳饱和差 0 与旧式同样计入，逐位一致），新增单测
+//! `v609_recent_checkin_ts_branches_match_inline_and_edges`（`#[test]` L10072，函数 L10073）。
 
 use std::collections::HashMap;
 
@@ -203,6 +208,15 @@ fn v607_ms_u32_cap(ms: u64) -> u32 {
 fn v608_list_limit_max(max: usize) -> usize {
     // v0.2.608：上限至少为 1。
     max.max(1)
+}
+
+/// v0.2.609：`checkin_status_body` 最近记录窗口判定（纯函数）：`ts` 为 0（缺失/解析失败回落）
+/// 返回 `false`；否则 `now_s.saturating_sub(ts) < 7 * 86_400`（严格小于 7 天 = 604_800 秒）。
+/// 与旧内联式 `ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400` 逐位一致；未来时间戳
+/// （时钟回拨）饱和差为 0，与旧式同样计入；纯 `u64` 饱和减法与比较，无溢出、无非有限值路径。
+fn v609_recent_checkin_ts(ts: u64, now_s: u64) -> bool {
+    // v0.2.609：ts 为 0 视为无效时间戳；否则饱和差值严格小于 7 天窗口。
+    ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -2167,7 +2181,8 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         }
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
         let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
-        if ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400 {
+        // v0.2.609：7 天窗口判定走纯函数 v609_recent_checkin_ts（逐位一致）。
+        if v609_recent_checkin_ts(ts, now_s) {
             // 面板要按「今天」标记，得把 day 一起给出去，否则跨零点后
             // 昨天成功的记录会被当成本轮结果。
             let day = v.day.as_str();
@@ -10051,5 +10066,47 @@ mod tests {
         assert_eq!(list_limit_from(&q, 200, 0), 1);
         q.insert("limit".to_string(), format!("{}", usize::MAX));
         assert_eq!(list_limit_from(&q, 200, 2000), 2000);
+    }
+
+    // ---- v0.2.609：checkin_status_body 的最近记录 7 天窗口判定抽成 v609_recent_checkin_ts ----
+    #[test]
+    fn v609_recent_checkin_ts_branches_match_inline_and_edges() {
+        use super::v609_recent_checkin_ts;
+        const WIN: u64 = 7 * 86_400;
+        // 常量锚定：7 天 = 604_800 秒。
+        assert_eq!(WIN, 604_800);
+        // ts == 0（解析缺失/失败回落）一律不计入。
+        assert!(!v609_recent_checkin_ts(0, 0));
+        assert!(!v609_recent_checkin_ts(0, 1_700_000_000));
+        // 常规：窗口内（严格小于 604_800）计入。
+        let now = 1_700_000_000u64;
+        assert!(v609_recent_checkin_ts(now, now));
+        assert!(v609_recent_checkin_ts(now - 1, now));
+        assert!(v609_recent_checkin_ts(now - 604_799, now));
+        // 边界：恰差 604_800 秒不计入（严格小于）。
+        assert!(!v609_recent_checkin_ts(now - 604_800, now));
+        assert!(!v609_recent_checkin_ts(now - 1_000_000, now));
+        // 未来时间戳（时钟回拨）饱和差为 0，旧内联式同样计入（保持逐位一致，不额外改动）。
+        assert!(v609_recent_checkin_ts(now + 1, now));
+        assert!(v609_recent_checkin_ts(1, 0));
+        // 极值：u64::MAX 仅参与饱和减法/比较，不溢出。
+        assert!(v609_recent_checkin_ts(u64::MAX, u64::MAX));
+        assert!(!v609_recent_checkin_ts(1, u64::MAX));
+        // 与旧内联式逐位比对（含 0、边界与极值）。
+        for &(ts, n) in &[
+            (0u64, 0u64),
+            (0, now),
+            (1, 0),
+            (now - 604_800, now),
+            (now - 604_799, now),
+            (now, now),
+            (now + 1, now),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (1, u64::MAX),
+        ] {
+            let old = ts > 0 && n.saturating_sub(ts) < 7 * 86_400;
+            assert_eq!(v609_recent_checkin_ts(ts, n), old, "ts={ts} n={n}");
+        }
     }
 }

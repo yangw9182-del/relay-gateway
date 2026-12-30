@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.609：图表第一百一十三轮低风险打磨（复核 v0.2.608 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.608 未回退：v608_kpi_elev_k（现 L2811）与 v608_slide_next（现 L2826）仍在原位、行为不变，两处调用点未变；
+//! - 分段轨 / 模式轨轨道底色混色权重抽成纯函数 v609_track_fill_k（L2862，调用点 L829 / L3145），替换旧内联 `if dark { 0.085 } else { 0.05 }`：
+//!   深色恒 0.085、浅色恒 0.05（与旧内联 `if dark { 0.085 } else { 0.05 }` 逐位一致）；无浮点输入、无退化分支；
+//! - 右上角小计数胶囊可用宽抽成纯函数 v609_pill_avail（L2871，调用点 L747），替换旧内联 `(right - left).max(24.0)`：
+//!   max(right − left, 24.0)（先减后取大，与旧内联 `(right - left).max(24.0)` 次序一致）；
+//!   right / left 非有限、差溢出 ±Inf 或取大结果非有限回落 24px（旧式 NaN 经 f32::max 透传进胶囊宽与标签预算、±Inf 令胶囊无限宽）；
+//!   常规有限逐位一致、退化输入有意加固：常规有限输入（含 narrow 卡 right − left < 24、0 / −0.0、±f32::MAX 差溢出回落 24）与旧内联逐位一致；
+//! - 新增纯逻辑单测 2 项 v609_track_fill_k_branches（#[test] L7949 / fn L7950） / v609_pill_avail_branches（#[test] L7962 / fn L7963），不引入 egui 运行期依赖；测试总数 +2（92 → 94）。
 //! v0.2.608：图表第一百一十二轮低风险打磨（复核 v0.2.607 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.607 未回退：v607_kpi_icon_sz（现 L2762）与 v607_hero_panel_top（现 L2783）仍在原位、行为不变，两处调用点未变；
 //! - kpi 瓦片悬停抬升系数底限抽成纯函数 v608_kpi_elev_k（L2811，调用点 L1413，替换旧内联 `lift_e.max(0.35)`）：
@@ -734,7 +743,8 @@ pub(super) fn draw_body(
 /// 可用宽 = max(right − left, 24)；胶囊宽 = min(标签实测宽 tw + 20, 可用宽)；左缘 = right − pill_w。
 /// 常规宽度（可用宽 ≥ tw + 20）胶囊宽 tw + 20、左缘 right − tw − 20，与旧内联实现逐位一致。
 fn head_pill_geom(tw: f32, right: f32, left: f32) -> (f32, f32) {
-    let avail: f32 = (right - left).max(24.0);
+    // v0.2.609：胶囊可用宽走纯函数 v609_pill_avail（常规有限逐位一致；非有限 / 差溢出回落 24）。
+    let avail: f32 = v609_pill_avail(right, left);
     let pill_w: f32 = (tw + 20.0).min(avail);
     (pill_w, right - pill_w)
 }
@@ -815,7 +825,8 @@ fn seg_label_budget(cw: f32) -> Option<f32> {
 fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: usize) -> Option<usize> {
     // v0.2.492：分段控件扁平化 —— 淡轨道 + 白色 / 提亮滑块 + 细边，无投影、无高光线。
     let dark = col.dark;
-    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+    // v0.2.609：轨道底色混色权重走纯函数 v609_track_fill_k（无浮点输入、无退化分支，恒逐位一致）。
+    let track_fill = pt::mix(col.surface, col.ink, v609_track_fill_k(dark));
     let tp = ui.painter();
     // v0.2.497：轨道内凹（顶部内阴影 + 底部高光），滑块恢复投影 / 强调色柔光。
     tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.08 })));
@@ -2845,6 +2856,33 @@ fn v608_slide_next(cur: f32, target: f32) -> f32 {
     if n.is_finite() { n } else { fb }
 }
 
+/// v0.2.609：分段轨 / 模式轨轨道底色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.085、浅色恒 0.05（与旧内联 `if dark { 0.085 } else { 0.05 }` 逐位一致，用于 pt::mix(col.surface, col.ink, k)）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v609_track_fill_k(dark: bool) -> f32 {
+    if dark { 0.085f32 } else { 0.05f32 }
+}
+
+/// v0.2.609：右上角小计数胶囊可用宽（纯逻辑，便于极窄卡 / 退化输入回归）——
+/// max(right − left, 24.0)（先减后取大，与旧内联 `(right - left).max(24.0)` 次序一致）；
+/// right / left 非有限、差溢出 ±Inf 或取大结果非有限回落 24px
+/// （旧式 NaN 经 f32::max 透传进胶囊宽与标签预算、±Inf 令胶囊无限宽）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限输入（含窄卡 right − left < 24、0 / −0.0、±f32::MAX 差溢出回落 24）与旧内联逐位一致。
+fn v609_pill_avail(right: f32, left: f32) -> f32 {
+    // v0.2.609：任一输入非有限回落 24px。
+    if !right.is_finite() || !left.is_finite() {
+        return 24.0;
+    }
+    // v0.2.609：先算 right − left，差溢出非有限回落 24px。
+    let d = right - left;
+    if !d.is_finite() {
+        return 24.0;
+    }
+    // v0.2.609：与 24.0 取大，结果非有限回落 24px。
+    let a = d.max(24.0);
+    if a.is_finite() { a } else { 24.0 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3103,7 +3141,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.506：窄卡片（< 330px）时间窗口与模式轨道单行放不下时改为两行（时间窗口一行、模式轨道右对齐下一行），
     // 避免两个分段控件在窄宽下横向重叠；常规宽度保持单行。
     let modes: [(&str, &str); 5] = [("line", "折线"), ("column", "柱状"), ("bar", "条形"), ("donut", "环形"), ("detail", "明细")];
-    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+    // v0.2.609：轨道底色混色权重走纯函数 v609_track_fill_k（无浮点输入、无退化分支，恒逐位一致）。
+    let track_fill = pt::mix(col.surface, col.ink, v609_track_fill_k(dark));
     let m_inset = 3.0;
     let m_gap = 2.0;
     let mf = pt::ui_font(11.0);
@@ -7904,6 +7943,72 @@ mod tests {
         for (cur, target) in [(12.0f32, 120.0f32), (120.0, 12.0), (40.5, 41.0), (0.0, 0.5)] {
             let old = cur + (target - cur) * 0.28f32;
             assert_eq!(v608_slide_next(cur, target).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v609_track_fill_k_branches() {
+        // v609_track_fill_k：旧内联 if dark { 0.085 } else { 0.05 }（numpy.float32 实算位型）；无浮点输入、无退化分支：
+        // 深色 → 0.085（0x3dae_147b）；浅色 → 0.05（0x3d4c_cccd）。
+        assert_eq!(v609_track_fill_k(true).to_bits(), 0x3dae_147b);
+        assert_eq!(v609_track_fill_k(false).to_bits(), 0x3d4c_cccd);
+        // 与旧内联逐位一致（深 / 浅双分支）。
+        for dark in [false, true] {
+            let old = if dark { 0.085f32 } else { 0.05f32 };
+            assert_eq!(v609_track_fill_k(dark).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v609_pill_avail_branches() {
+        // v609_pill_avail：旧内联 (right - left).max(24.0)（numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固：
+        // 常规有限：(100.0, 0.0) → 100.0（0x42c8_0000）；(100.0, 50.0) → 50.0（0x4248_0000）；(100.0, 76.0) → 24.0（0x41c0_0000）；
+        // (100.0, 80.0) / (100.0, 200.0) → 24.0（夹下限，0x41c0_0000）；(0.0, 0.0) / (−0.0, 0.0) / (−0.0, −0.0) → 24.0（0x41c0_0000）；
+        // (50.0, −50.0) → 100.0（0x42c8_0000）；(24.0, 0.0) → 24.0（0x41c0_0000）；(47.0, 0.0) → 47.0（0x423c_0000）；
+        // (47.1, 0.0) → 47.099999（0x423c_6666）；(100.0, 75.5) → 24.5（0x41c4_0000）；(100.0, 76.5) → 24.0（0x41c0_0000）。
+        assert_eq!(v609_pill_avail(100.0, 0.0).to_bits(), 0x42c8_0000);
+        assert_eq!(v609_pill_avail(100.0, 50.0).to_bits(), 0x4248_0000);
+        assert_eq!(v609_pill_avail(100.0, 76.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(100.0, 80.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(100.0, 200.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(0.0, 0.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(-0.0, 0.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(-0.0, -0.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(50.0, -50.0).to_bits(), 0x42c8_0000);
+        assert_eq!(v609_pill_avail(24.0, 0.0).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(47.0, 0.0).to_bits(), 0x423c_0000);
+        assert_eq!(v609_pill_avail(47.1, 0.0).to_bits(), 0x423c_6666);
+        assert_eq!(v609_pill_avail(100.0, 75.5).to_bits(), 0x41c4_0000);
+        assert_eq!(v609_pill_avail(100.0, 76.5).to_bits(), 0x41c0_0000);
+        // 极值有限：right f32::MAX / left 0.0 → f32::MAX（0x7f7f_ffff）；right f32::MIN / left 0.0 → 24.0（0x41c0_0000，max 取 24）。
+        assert_eq!(v609_pill_avail(f32::MAX, 0.0).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v609_pill_avail(f32::MIN, 0.0).to_bits(), 0x41c0_0000);
+        // 差溢出 / 非有限输入回落 24.0（0x41c0_0000）：
+        // (f32::MAX, f32::MIN) 差 +Inf、(−MAX, MAX) 差 −Inf；NaN / ±Inf 任一输入均回落。
+        assert_eq!(v609_pill_avail(f32::MAX, f32::MIN).to_bits(), 0x41c0_0000);
+        assert_eq!(v609_pill_avail(f32::MIN, f32::MAX).to_bits(), 0x41c0_0000);
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v609_pill_avail(v, 0.0).to_bits(), 0x41c0_0000);
+            assert_eq!(v609_pill_avail(0.0, v).to_bits(), 0x41c0_0000);
+            assert_eq!(v609_pill_avail(v, v).to_bits(), 0x41c0_0000);
+        }
+        // 循环对照旧内联：常规有限 right ∈ [16.0, 220.0] 步进 16.0、left ∈ [0.0, 80.0] 步进 8.0，逐位一致。
+        let mut ri = 1u32;
+        while ri <= 13 {
+            let right = ri as f32 * 16.0;
+            let mut li = 0u32;
+            while li <= 10 {
+                let left = li as f32 * 8.0;
+                let old = (right - left).max(24.0f32);
+                assert_eq!(v609_pill_avail(right, left).to_bits(), old.to_bits());
+                li += 1;
+            }
+            ri += 1;
+        }
+        // 调用点展开校验：header_pill 典型 (right, left) 与旧内联逐位一致。
+        for (right, left) in [(260.0f32, 20.0f32), (300.0, 40.0), (180.0, 170.0), (420.0, 380.5)] {
+            let old = (right - left).max(24.0f32);
+            assert_eq!(v609_pill_avail(right, left).to_bits(), old.to_bits());
         }
     }
 }
