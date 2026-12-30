@@ -2000,7 +2000,7 @@ mod tests {
     // ---- v0.2.607：路由表容量阈值判定抽成 v607_route_table_over_cap ----
     #[test]
     fn v607_route_table_over_cap_branches_match_inline_and_edges() {
-        use super::v607_route_table_over_cap;
+        use super::{v607_route_table_over_cap, RouteStat};
         // 空表与普通小表不触发清理。
         assert!(!v607_route_table_over_cap(0));
         assert!(!v607_route_table_over_cap(1));
