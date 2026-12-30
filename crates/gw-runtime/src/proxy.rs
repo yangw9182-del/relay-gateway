@@ -887,6 +887,23 @@ async fn quick_get(
     }
 }
 
+/// v0.2.599：出口地理探测返回的国家代码归一：trim + ASCII 大写；
+/// 仅当恰为 2 个 ASCII 字母时返回 `Some(cc)`，否则 `None`（跳过该接口换下一个）。
+/// 旧内联式 `cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic())` 对多字节
+/// UTF-8（如 "中" 3 字节）直接按字节长度误判边界，改用 chars 计数后语义更严；
+/// 常规两字母代码（含大小写与首尾空白）逐位一致。
+fn v599_geo_country_code(raw: &str) -> Option<String> {
+    let cc = raw.trim().to_ascii_uppercase();
+    let mut it = cc.chars();
+    let first = it.next()?;
+    let second = it.next()?;
+    if it.next().is_none() && first.is_ascii_alphabetic() && second.is_ascii_alphabetic() {
+        Some(cc)
+    } else {
+        None
+    }
+}
+
 /// 出口地理探测：只走 HTTPS 接口。
 ///
 /// 免费 socks 代理普遍只放行 443 隧道，`http://ip-api.com`（80 端口）会全军覆没；
@@ -919,15 +936,14 @@ async fn probe_geo(http: &crate::upstream::HttpPool, proxy: &str) -> Option<(Str
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
             continue;
         };
-        let cc = v
+        // v0.2.599：国家代码归一走纯函数 v599_geo_country_code（两字母 ASCII 才采纳）。
+        let raw_cc = v
             .get("country_code")
             .or_else(|| v.get("countryCode"))
             .or_else(|| v.get("country"))
             .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+            .unwrap_or("");
+        if let Some(cc) = v599_geo_country_code(raw_cc) {
             let region = if cc == "CN" { "cn" } else { "foreign" };
             return Some((cc, region.to_string()));
         }
@@ -2549,5 +2565,41 @@ mod tests {
             }
         }
         assert_eq!(f.region, "foreign", "None 与 Some(\"\") 均不覆盖");
+    }
+
+    // ---- v0.2.599：probe_geo 国家代码归一抽成纯函数 v599_geo_country_code ----
+    #[test]
+    fn v599_geo_country_code_normalizes_case_trim_and_rejects_invalid() {
+        use super::v599_geo_country_code;
+        // 常规两字母：trim + 大写，非 CN 由调用方归 foreign。
+        assert_eq!(v599_geo_country_code("CN"), Some("CN".to_string()));
+        assert_eq!(v599_geo_country_code("us"), Some("US".to_string()));
+        assert_eq!(v599_geo_country_code("  jp "), Some("JP".to_string()));
+        assert_eq!(v599_geo_country_code("\tde\n"), Some("DE".to_string()));
+        assert_eq!(v599_geo_country_code("gb"), Some("GB".to_string()));
+        // 空 / 单字母 / 三字母 / 数字混入 / 符号 / 空白一律 None。
+        assert_eq!(v599_geo_country_code(""), None);
+        assert_eq!(v599_geo_country_code("   "), None);
+        assert_eq!(v599_geo_country_code("C"), None);
+        assert_eq!(v599_geo_country_code("CHN"), None);
+        assert_eq!(v599_geo_country_code("C1"), None);
+        assert_eq!(v599_geo_country_code("1C"), None);
+        assert_eq!(v599_geo_country_code("--"), None);
+        assert_eq!(v599_geo_country_code("C N"), None);
+        // 多字节字符：旧内联按字节长度（"中"=3 字节）与 all(is_ascii) 判 false → None，新实现同。
+        assert_eq!(v599_geo_country_code("中"), None);
+        assert_eq!(v599_geo_country_code("中文"), None);
+        assert_eq!(v599_geo_country_code("é"), None);
+        assert_eq!(v599_geo_country_code("éé"), None);
+        // 接线：CN → cn，其余两字母 → foreign。
+        let region = |raw: &str| {
+            v599_geo_country_code(raw).map(|cc| {
+                let region = if cc == "CN" { "cn" } else { "foreign" };
+                (cc, region.to_string())
+            })
+        };
+        assert_eq!(region("cn"), Some(("CN".to_string(), "cn".to_string())));
+        assert_eq!(region("US"), Some(("US".to_string(), "foreign".to_string())));
+        assert_eq!(region(""), None);
     }
 }

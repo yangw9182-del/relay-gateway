@@ -191,6 +191,22 @@ fn v598_sum_ok_pct(sum: u64, count: u64) -> f64 {
     }
 }
 
+/// v0.2.599：时序窗口 `total / den * 100` 两位小数百分比（活跃桶均值 / 窗口桶均值共享）。
+///
+/// 分母为 0 返回 0.0；否则与旧内联式 `(total as f64 / den as f64 * 100.0).round() / 100.0`
+/// 逐位一致；非有限输入（NaN / ±Inf）回落 0.0，避免 JSON 出现 null。
+fn v599_avg_total_pct(total: u64, den: usize) -> f64 {
+    if den == 0 {
+        return 0.0;
+    }
+    let r = (total as f64 / den as f64 * 100.0).round() / 100.0;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
+}
+
 /// v0.2.582：余额估算 token 数 `(bal * 500_000).round()`。
 /// 有限输入（含 0 / 负数）与旧内联式逐位一致；NaN / ±Inf / 乘积溢出为 Inf 回落 0.0，
 /// 避免 JSON 序列化成 null。
@@ -262,20 +278,13 @@ fn series_json(minutes: u64, samples: &[gw_runtime::state::Sample]) -> Value {
     // v0.2.581：汇总百分比改走 v581_pct_1dp（常规值逐位不变，total=0 归 0）。
     let success_pct = v581_pct_1dp(sum_ok, total);
     let error_pct = v581_pct_1dp(sum_fail, total);
-    let active_avg = if samples.is_empty() {
-        0.0
-    } else {
-        (total as f64 / samples.len() as f64 * 100.0).round() / 100.0
-    };
+    // v0.2.599：窗口桶均值和活跃桶均值改走 v599_avg_total_pct（逐位一致，空窗口归 0）。
+    let active_avg = v599_avg_total_pct(total, samples.len());
     // 活跃桶请求量的 p95（近邻秩，口径同 history::RouteMetric::percentile_sorted）：
     // 看"忙碌时段的典型峰值"，空桶不参与，避免稀疏窗口被 0 拉低。
     active_totals.sort_unstable();
     let p95 = nearest_rank_pct(&active_totals, 95.0);
-    let peak_avg = if active > 0 {
-        (total as f64 / active as f64 * 100.0).round() / 100.0
-    } else {
-        0.0
-    };
+    let peak_avg = v599_avg_total_pct(total, active as usize);
     let from_ts = samples.first().map(|s| s.ts).unwrap_or(0);
     let to_ts = samples.last().map(|s| s.ts).unwrap_or(0);
     json!({
@@ -9489,5 +9498,61 @@ mod tests {
         assert_eq!(j["success_pct"], 66.7);
         assert_eq!(j["fail_pct"], 33.3);
         assert_eq!(j["recovery_rate_pct"], 50.0);
+    }
+
+    // ---- v0.2.599：v599_avg_total_pct 与旧内联式逐位一致（分母 0 归 0） ----
+    #[test]
+    fn v599_avg_total_pct_matches_inline_formula_and_handles_zero_denominator() {
+        use super::v599_avg_total_pct;
+        // 手算锚点（Python 精确模拟 round-half-away）：1/3→0.33、2/3→0.67、5/8→0.63、1/8→0.13。
+        assert_eq!(v599_avg_total_pct(0, 0), 0.0);
+        assert_eq!(v599_avg_total_pct(99, 0), 0.0);
+        assert_eq!(v599_avg_total_pct(0, 5), 0.0);
+        assert_eq!(v599_avg_total_pct(1, 1), 1.0);
+        assert_eq!(v599_avg_total_pct(1, 3), 0.33);
+        assert_eq!(v599_avg_total_pct(2, 3), 0.67);
+        assert_eq!(v599_avg_total_pct(7, 8), 0.88);
+        assert_eq!(v599_avg_total_pct(5, 8), 0.63);
+        assert_eq!(v599_avg_total_pct(1, 8), 0.13);
+        assert_eq!(v599_avg_total_pct(1, 16), 0.06);
+        assert_eq!(v599_avg_total_pct(123, 456), 0.27);
+        assert_eq!(v599_avg_total_pct(999, 1000), 1.0);
+        assert_eq!(v599_avg_total_pct(100, 100), 1.0);
+        assert_eq!(v599_avg_total_pct(123, 123), 1.0);
+        // 请求量可超过 100%（均值是「每桶请求数百分比」，非比例上限）。
+        assert_eq!(v599_avg_total_pct(5, 3), 1.67);
+        assert_eq!(v599_avg_total_pct(10, 4), 2.5);
+        assert_eq!(v599_avg_total_pct(1, 6), 0.17);
+        assert_eq!(v599_avg_total_pct(33, 100), 0.33);
+        assert_eq!(v599_avg_total_pct(12_345, 6789), 1.82);
+        // 极值：u64::MAX 级分子商仍有限。
+        assert_eq!(v599_avg_total_pct(u64::MAX, 1), 1.844_674_407_370_955_2e19);
+        assert_eq!(v599_avg_total_pct(u64::MAX, 2), 9.223_372_036_854_776e18);
+        assert_eq!(v599_avg_total_pct(u64::MAX, 3), 6.148_914_691_236_516e18);
+        assert_eq!(v599_avg_total_pct(u64::MAX, 180), 1.024_819_115_206_086_2e17);
+        assert_eq!(v599_avg_total_pct(1, usize::MAX), 0.0);
+        // 与旧内联式逐位比对。
+        for total in [0u64, 1, 2, 5, 7, 33, 123, 999, 1000, 12345, 70_000, u64::MAX] {
+            for den in [0usize, 1, 2, 3, 4, 7, 8, 16, 32, 100, 180, 456, 6789] {
+                let old = if den == 0 {
+                    0.0
+                } else {
+                    (total as f64 / den as f64 * 100.0).round() / 100.0
+                };
+                assert_eq!(v599_avg_total_pct(total, den), old, "total={total} den={den}");
+            }
+        }
+        // 接线：series_json 的窗口均值 / 活跃桶均值仍与旧口径一致。
+        let samples = vec![
+            gw_runtime::state::Sample { ts: 60, ok: 3, fail: 1 },
+            gw_runtime::state::Sample { ts: 120, ok: 0, fail: 0 },
+        ];
+        let j = series_json(5, &samples);
+        // total=4：窗口均值 4/2=2 → 200.0；活跃桶均值 4/1 → 400.0（字段名 avg / peak_avg）。
+        assert_eq!(j["summary"]["avg"], 200.0);
+        assert_eq!(j["summary"]["peak_avg"], 400.0);
+        let empty = series_json(5, &[]);
+        assert_eq!(empty["summary"]["avg"], 0.0);
+        assert_eq!(empty["summary"]["peak_avg"], 0.0);
     }
 }

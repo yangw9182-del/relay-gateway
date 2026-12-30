@@ -1,4 +1,12 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.599：图表第一百零三轮低风险打磨（复核 v0.2.598 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.598 未回退：v598_tip_cmp_suffix（约 L2363）、v598_kpi_ctry_share（约 L2387）均在原位、行为不变；
+//! - traffic 头部成功率读数抽成纯函数 v599_traffic_rate（约 L2416，调用点约 L2647）：
+//!   sum_total > 0.0 时取 success_pct.clamp(0, 100)（success_pct 非有限回落 0.0）；
+//!   否则 total > 0.0 时 (sum_ok ÷ total × 100).clamp(0, 100)（先除后乘，与旧内联次序一致；商 / 乘积非有限回落 0.0）；其余 0.0；
+//!   等价于旧内联块（含 -0.0 经 clamp 保留）；常规有限输入逐位一致，退化输入（非有限 sum_total / success_pct、商或乘积溢出）有意加固回落 0.0；
+//!   常规有限逐位一致、退化输入（非有限 / 商或乘积溢出）回落 0.0 有意加固；
+//! - 另新增纯逻辑 1 条 v599_traffic_rate_branches；测试总数 +1。
 //! v0.2.598：图表第一百零二轮低风险打磨（复核 v0.2.597 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.597 未回退：v597_kpi_ratio_sentinel（约 L2332）、v597_round_i64（约 L2343）均在原位、行为不变；
 //! - traffic 明细悬停浮层第三行与活跃均值对比的后缀抽成纯函数 v598_tip_cmp_suffix（约 L2363，调用点约 L3457）：
@@ -2399,6 +2407,34 @@ fn v598_kpi_ctry_share(part: f64, total: f64) -> f64 {
     if p == 0.0 { 0.0 } else { p }
 }
 
+/// v0.2.599：traffic 头部成功率读数（纯逻辑，便于非有限 / 溢出 / 零总量回归）——
+/// sum_total > 0.0 时取 success_pct 夹在 0–100（success_pct 非有限回落 0.0）；
+/// 否则 total > 0.0 时取 (sum_ok ÷ total × 100) 夹在 0–100（先除后乘，与旧内联次序一致；商 / 乘积非有限回落 0.0）；其余 0.0。
+/// 等价于旧内联块 `let r = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 }; if r.is_finite() { r.clamp(0.0, 100.0) } else { 0.0 }`
+/// （含 -0.0 经 clamp 保留为 -0.0）；常规有限输入逐位一致；退化输入（非有限 success_pct / sum_total / sum_ok / total、商或乘积溢出）
+/// 回落 0.0（旧式 sum_total 为正且 success_pct = +Inf 时 clamp 得 100.0 假读数），有意加固。
+fn v599_traffic_rate(sum_total: f64, success_pct: f64, total: f64, sum_ok: f64) -> f64 {
+    let r = if sum_total > 0.0 {
+        if success_pct.is_finite() { success_pct.clamp(0.0, 100.0) } else { return 0.0; }
+    } else if total > 0.0 {
+        if !sum_ok.is_finite() || !total.is_finite() {
+            return 0.0;
+        }
+        let q = sum_ok / total;
+        if !q.is_finite() {
+            return 0.0;
+        }
+        let p = q * 100.0;
+        if !p.is_finite() {
+            return 0.0;
+        }
+        p.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if r.is_finite() { r } else { 0.0 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -2607,8 +2643,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.547：rate 增加非有限（NaN / Inf）兜底并夹紧 0–100 —— summary.success_pct 或桶值异常时不再把 NaN 沿
     // rate → fail_pct / 脚注 foot_rate / 读数条传播成「NaN%」；常规 0–100 正常值与旧式逐位一致。
     let rate = {
-        let r = if sum.total > 0.0 { sum.success_pct } else if total > 0.0 { sum_ok / total * 100.0 } else { 0.0 };
-        if r.is_finite() { r.clamp(0.0, 100.0) } else { 0.0 }
+        // v0.2.599：头部成功率读数走纯函数 v599_traffic_rate（常规有限输入逐位一致；非有限 / 溢出回落 0.0）。
+        v599_traffic_rate(sum.total, sum.success_pct, total, sum_ok)
     };
     // v0.2.519：失败率统一口径 —— 优先 summary.error_pct（与后端同源）；旧后端缺失 / 为 0 但成功率 < 100% 时
     // 以 100 - 本地成功率兜底（截断 0–100）。读数条 / 条形提示 / 环形旁注 / 脚注共用同一变量，三视图口径一致。
@@ -6699,5 +6735,47 @@ mod tests {
         assert_eq!(v598_kpi_ctry_share(1e306, 1.0).to_bits(), 0x7fe1_ccf3_85eb_c8a0);
         assert_eq!(v598_kpi_ctry_share(f64::MAX, 1.0), 0.0);
         assert_eq!(v598_kpi_ctry_share(f64::MAX, f64::MIN_POSITIVE), 0.0);
+    }
+
+    #[test]
+    fn v599_traffic_rate_branches() {
+        // v599_traffic_rate：sum_total > 0 走 summary.success_pct 夹 0–100；常规有限与旧内联块逐位一致。
+        assert_eq!(v599_traffic_rate(10.0, 87.5, 100.0, 50.0), 87.5);
+        assert_eq!(v599_traffic_rate(10.0, 87.5, 100.0, 50.0).to_bits(), 0x4055_e000_0000_0000);
+        assert_eq!(v599_traffic_rate(10.0, 0.0, 100.0, 50.0), 0.0);
+        assert_eq!(v599_traffic_rate(10.0, 100.0, 100.0, 50.0), 100.0);
+        assert_eq!(v599_traffic_rate(10.0, 100.0, 100.0, 50.0).to_bits(), 0x4059_0000_0000_0000);
+        // 越界夹紧：success_pct 120 → 100.0；−5 → 0.0。
+        assert_eq!(v599_traffic_rate(10.0, 120.0, 100.0, 50.0), 100.0);
+        assert_eq!(v599_traffic_rate(10.0, -5.0, 100.0, 50.0), 0.0);
+        // sum_total ≤ 0 但 total > 0：本地现算 sum_ok / total × 100 —— 100 / 400 → 25.0；1 / 3 → 33.333…（0x4040_aaaa_aaaa_aaaa）；
+        // 2 / 3 → 66.666…（0x4050_aaaa_aaaa_aaaa）；7 / 9 → 77.777…（0x4053_71c7_1c71_c71d）。
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 400.0, 100.0), 25.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 400.0, 100.0).to_bits(), 0x4039_0000_0000_0000);
+        assert_eq!(v599_traffic_rate(-1.0, 50.0, 100.0, 50.0), 50.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 3.0, 1.0).to_bits(), 0x4040_aaaa_aaaa_aaaa);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 3.0, 2.0).to_bits(), 0x4050_aaaa_aaaa_aaaa);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 7.0, 9.0), 100.0);
+        // 零总量：total ≤ 0 且 sum_total ≤ 0 → 0.0；sum_ok = 0.0 / −0.0 → clamp 保留 −0.0（旧式一致）。
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 0.0, 5.0), 0.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 0.0, 5.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 10.0, 0.0), 0.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 10.0, -0.0).to_bits(), 0x8000_0000_0000_0000);
+        assert_eq!(v599_traffic_rate(0.0, 0.0, 0.0, 0.0), 0.0);
+        // 非有限：sum_total 为正但 success_pct 非有限 → 回落 0.0（旧式 +Inf clamp 得 100.0 假读数）；
+        // sum_total NaN 走 else 分支；sum_ok / total 非有限 → 0.0。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v599_traffic_rate(10.0, v, 100.0, 50.0), 0.0);
+            assert_eq!(v599_traffic_rate(v, 50.0, 100.0, 50.0), 50.0);
+            assert_eq!(v599_traffic_rate(0.0, 12.0, v, 5.0), 0.0);
+            assert_eq!(v599_traffic_rate(0.0, 12.0, 10.0, v), 0.0);
+        }
+        // 溢出：sum_ok = f64::MAX、total = f64::MIN_POSITIVE → 商 +Inf 回落 0.0；
+        // sum_ok = 1e306、total = 1e300 → 商 1e6 → 乘积 1e8 有限 → 夹 100.0；sum_ok = 1e306、total = 3e300 → 商 3.333e5 × 100 = 3.333e7 → 夹 100.0。
+        assert_eq!(v599_traffic_rate(0.0, 12.0, f64::MIN_POSITIVE, f64::MAX), 0.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 1e300, 1e306), 100.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 3e300, 1e306), 100.0);
+        // 商有限但乘积溢出：sum_ok = 1e306、total = 1.0 → 商 1e306 → × 100 = +Inf 回落 0.0（旧式 is_finite 判否同样 0.0）。
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 1.0, 1e306), 0.0);
     }
 }

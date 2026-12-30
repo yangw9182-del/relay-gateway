@@ -65,6 +65,7 @@
 //! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 预乘颜色通道 / alpha 字节转换抽为纯函数 `v597_premul_u8`：常规（k 有限，常规为 `animate_bool_with_time` 输出的 [0, 1] 值）沿用 `((ch as f32 * k).round().clamp(0.0, 255.0)) as u8` 逐位不变（255 × 1.0 → 255；255 × 0.5 → 128；128 × 0.5 → 64；200 × 0.25 → 50；255 × 0.004 → 1；128 × 1.5 → 192；10 × -0.5 → 0）；见证面（`glass_corner_grad` 四角与 `soft_bloom` 亮核 / 中圈）以 `v597_premul_u8(255, a)` 代替 alpha 字节，有限 k 下 `255.0 * a` 与旧式 `a * 255.0` 在 IEEE-754 下逐位相同；k 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式饱和为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.598：低风险纯重构（1 处，2026-12-30）—— 悬停顶部受光发丝线 alpha（`from_white_alpha` 字节）抽为纯函数 `v598_hov_top_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 18.0 } else { 60.0 }) * hv).round() as u8` 逐位不变（深色：0.0 → 0；0.25 → 5（4.5 half-away-from-zero）；0.5 → 9；0.7 → 13；0.999 → 18；1.0 → 18；浅色：0.25 → 15；0.5 → 30；0.7 → 42；0.999 → 60；1.0 → 60）；hv 非有限或乘积非有限时沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255；如深色 1.5 → 27、4.0 → 72、18.0 → 255、−1.0 → 0；浅色 1.5 → 90、4.0 → 240）。设置行悬停顶光与插件市场 / 市场卡片悬停顶光三处调用点（常规有限与旧内联逐位一致）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 卡片环境落影 alpha（悬浮缓动）抽为纯函数 `v596_card_amb_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 28.0 } else { 10.0 }) + (if dark { 10.0 } else { 6.0 }) * hv).round() as u8` 逐位不变（深色 dark=true：0.0 → 28；0.5 → 33；1.0 → 38；浅色 dark=false：0.0 → 10；0.5 → 13；1.0 → 16）；`hv` 非有限时保持旧内联 `f32::round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.599：低风险纯重构（3 处，2026-12-30）—— ① 主题预览卡悬停浮起投影 alpha 抽为纯函数 `v599_theme_amb_a`：深色基底 40.0 / 增量 24.0，浅色基底 12.0 / 增量 12.0，`(base + gain * hv).round() as u8` 逐位不变（深色 0.0 → 40；0.5 → 52；1.0 → 64；浅色 0.0 → 12；0.5 → 18；1.0 → 24）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 76、4.0 → 136；浅色 1.5 → 30、4.0 → 60）。② 下拉弹层选项悬停顶部高光 alpha（`from_white_alpha` 字节）抽为纯函数 `v599_dd_hl_a`：深色基底 14.0 / 浅色基底 54.0，`(base * rh).round() as u8` 逐位不变（深色 0.1 → 1；0.25 → 4；0.5 → 7；1.0 → 14；浅色 0.1 → 5；0.25 → 14；0.5 → 27；1.0 → 54）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 21、4.0 → 56；浅色 1.5 → 81、4.0 → 216）。③ 主题预览卡悬停投影模糊半径抽为纯函数 `v599_theme_amb_blur`：`(4.0 + 6.0 * hv).round() as u8` 逐位不变（0.0 → 4；0.5 → 7；1.0 → 10），非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；1.5 → 13；4.0 → 28；−1.0 → 0）。三处均为常规有限输入逐位一致；附 `#[test]`；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -5646,7 +5647,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                 } else if rh > 0.004 {
                     pp.rect_filled(rr, CornerRadius::same(8), pt::a(col.accent, (if dark { 0.085 } else { 0.055 }) * rh));
                     pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, (if dark { 0.24 } else { 0.16 }) * rh)), StrokeKind::Inside);
-                    pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(((if dark { 14.0 } else { 54.0 }) * rh).round() as u8)));
+                    // v0.2.599：选项行悬停顶部高光 alpha 走纯函数 v599_dd_hl_a（常规逐位一致，饱和转换口径不变）。
+                    pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v599_dd_hl_a(dark, rh))));
                     pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 6.0), Vec2::new(2.0, 12.0)), CornerRadius::same(1), pt::a(col.accent, 0.55 * rh));
                 }
                 // v0.2.563：选项文字预算走纯函数 v563_dd_opt_w（常规宽度不变，极窄 / 非有限行宽夹到 0 不绘越界「…」）。
@@ -5968,6 +5970,29 @@ fn v596_card_amb_a(dark: bool, hv: f32) -> u8 {
     let base = if dark { 28.0_f32 } else { 10.0_f32 };
     let gain = if dark { 10.0_f32 } else { 6.0_f32 };
     (base + gain * hv).round() as u8
+}
+
+/// v0.2.599：主题预览卡悬停浮起投影 alpha —— 深色基底 40.0 / 增量 24.0，浅色基底 12.0 / 增量 12.0，
+/// 加上 hv 倍增量后 `round() as u8`（f32::round 为 half-away-from-zero，转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。
+/// 与旧内联 `((if dark_t { 40.0_f32 } else { 12.0_f32 }) + (if dark_t { 24.0_f32 } else { 12.0_f32 }) * hv).round() as u8` 逐位一致。
+fn v599_theme_amb_a(dark: bool, hv: f32) -> u8 {
+    let base = if dark { 40.0_f32 } else { 12.0_f32 };
+    let gain = if dark { 24.0_f32 } else { 12.0_f32 };
+    (base + gain * hv).round() as u8
+}
+
+/// v0.2.599：下拉弹层选项悬停顶部高光 alpha（`Color32::from_white_alpha` 字节）—— 深色基底 14.0、浅色基底 54.0，
+/// 乘缓动值 rh 后 `round() as u8`（f32::round 为 half-away-from-zero，转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。
+/// 与旧内联 `((if dark { 14.0_f32 } else { 54.0_f32 }) * rh).round() as u8` 逐位一致；常规 rh 为 animate_bool_with_time 输出的 [0, 1] 有限值。
+fn v599_dd_hl_a(dark: bool, rh: f32) -> u8 {
+    let base = if dark { 14.0_f32 } else { 54.0_f32 };
+    (base * rh).round() as u8
+}
+
+/// v0.2.599：主题预览卡悬停浮起投影模糊半径 —— `(4.0 + 6.0 * hv).round() as u8`（f32::round 为 half-away-from-zero，
+/// 转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。与旧内联 `(4.0_f32 + 6.0_f32 * hv).round() as u8` 逐位一致；常规 hv 为 [0, 1] 有限值。
+fn v599_theme_amb_blur(hv: f32) -> u8 {
+    (4.0_f32 + 6.0_f32 * hv).round() as u8
 }
 
 /// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
@@ -10625,8 +10650,10 @@ impl NativeApp {
                                 pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(if dark_t { 60 } else { 20 }));
                             } else if hv > 0.004 {
                                 let sy = (1.0 + 2.0 * hv).round() as i8;
-                                let sb = (4.0 + 6.0 * hv).round() as u8;
-                                let sa = ((if dark_t { 40.0 } else { 12.0 }) + (if dark_t { 24.0 } else { 12.0 }) * hv).round() as u8;
+                                // v0.2.599：主题预览卡悬停浮起投影模糊半径走纯函数 v599_theme_amb_blur（常规逐位一致，饱和转换口径不变）。
+                                let sb = v599_theme_amb_blur(hv);
+                                // v0.2.599：主题预览卡悬停浮起投影 alpha 走纯函数 v599_theme_amb_a（常规逐位一致，饱和转换口径不变）。
+                                let sa = v599_theme_amb_a(dark_t, hv);
                                 pt::shadow(p, rect, 12, [0, sy], sb, cc.shadow_ink(sa));
                             } else {
                                 pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(if dark_t { 40 } else { 12 }));
@@ -13859,5 +13886,115 @@ mod tests {
         assert_eq!(v598_hov_top_a(false, 18.0), 255);
         assert_eq!(v598_hov_top_a(true, -1.0), 0);
         assert_eq!(v598_hov_top_a(false, -1.0), 0);
+    }
+
+    #[test]
+    fn v599_theme_amb_a_branches() {
+        // 常规：hv 为缓动输出 [0, 1]，深色基底 40.0 / 增量 24.0，浅色基底 12.0 / 增量 12.0，旧内联式逐位一致。
+        assert_eq!(v599_theme_amb_a(true, 0.0), 40);
+        assert_eq!(v599_theme_amb_a(true, 0.1), 42);
+        assert_eq!(v599_theme_amb_a(true, 0.25), 46);
+        assert_eq!(v599_theme_amb_a(true, 0.5), 52);
+        assert_eq!(v599_theme_amb_a(true, 0.7), 57);
+        assert_eq!(v599_theme_amb_a(true, 0.999), 64);
+        assert_eq!(v599_theme_amb_a(true, 1.0), 64);
+        assert_eq!(v599_theme_amb_a(false, 0.0), 12);
+        assert_eq!(v599_theme_amb_a(false, 0.1), 13);
+        assert_eq!(v599_theme_amb_a(false, 0.25), 15);
+        assert_eq!(v599_theme_amb_a(false, 0.5), 18);
+        assert_eq!(v599_theme_amb_a(false, 0.7), 20);
+        assert_eq!(v599_theme_amb_a(false, 0.999), 24);
+        assert_eq!(v599_theme_amb_a(false, 1.0), 24);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值与饱和转换）。
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 20.0] {
+                let old = ((if dark { 40.0_f32 } else { 12.0_f32 }) + (if dark { 24.0_f32 } else { 12.0_f32 }) * hv).round() as u8;
+                assert_eq!(v599_theme_amb_a(dark, hv), old);
+            }
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0；超大有限值封顶 255）。
+        assert_eq!(v599_theme_amb_a(true, f32::NAN), 0);
+        assert_eq!(v599_theme_amb_a(false, f32::NAN), 0);
+        assert_eq!(v599_theme_amb_a(true, f32::INFINITY), 255);
+        assert_eq!(v599_theme_amb_a(false, f32::INFINITY), 255);
+        assert_eq!(v599_theme_amb_a(true, f32::NEG_INFINITY), 0);
+        assert_eq!(v599_theme_amb_a(false, f32::NEG_INFINITY), 0);
+        assert_eq!(v599_theme_amb_a(true, 1.5), 76);
+        assert_eq!(v599_theme_amb_a(false, 1.5), 30);
+        assert_eq!(v599_theme_amb_a(true, 4.0), 136);
+        assert_eq!(v599_theme_amb_a(false, 4.0), 60);
+        assert_eq!(v599_theme_amb_a(true, 20.0), 255);
+        assert_eq!(v599_theme_amb_a(false, 20.0), 255);
+        assert_eq!(v599_theme_amb_a(true, -0.5), 28);
+        assert_eq!(v599_theme_amb_a(false, -0.5), 6);
+        assert_eq!(v599_theme_amb_a(true, -1.0), 16);
+        assert_eq!(v599_theme_amb_a(false, -1.0), 0);
+        assert_eq!(v599_theme_amb_a(false, -2.0), 0);
+    }
+
+    #[test]
+    fn v599_dd_hl_a_branches() {
+        // 常规：rh 为缓动输出 [0, 1]，深色基底 14.0、浅色基底 54.0，旧内联式逐位一致。
+        assert_eq!(v599_dd_hl_a(true, 0.0), 0);
+        assert_eq!(v599_dd_hl_a(true, 0.1), 1);
+        assert_eq!(v599_dd_hl_a(true, 0.25), 4);
+        assert_eq!(v599_dd_hl_a(true, 0.5), 7);
+        assert_eq!(v599_dd_hl_a(true, 0.7), 10);
+        assert_eq!(v599_dd_hl_a(true, 0.999), 14);
+        assert_eq!(v599_dd_hl_a(true, 1.0), 14);
+        assert_eq!(v599_dd_hl_a(true, 1.5), 21);
+        assert_eq!(v599_dd_hl_a(true, 4.0), 56);
+        assert_eq!(v599_dd_hl_a(true, 20.0), 255);
+        assert_eq!(v599_dd_hl_a(false, 0.0), 0);
+        assert_eq!(v599_dd_hl_a(false, 0.1), 5);
+        assert_eq!(v599_dd_hl_a(false, 0.25), 14);
+        assert_eq!(v599_dd_hl_a(false, 0.5), 27);
+        assert_eq!(v599_dd_hl_a(false, 0.7), 38);
+        assert_eq!(v599_dd_hl_a(false, 0.999), 54);
+        assert_eq!(v599_dd_hl_a(false, 1.0), 54);
+        assert_eq!(v599_dd_hl_a(false, 1.5), 81);
+        assert_eq!(v599_dd_hl_a(false, 4.0), 216);
+        assert_eq!(v599_dd_hl_a(false, 20.0), 255);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值与饱和转换）。
+        for &dark in &[true, false] {
+            for &rh in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 20.0] {
+                let old = ((if dark { 14.0_f32 } else { 54.0_f32 }) * rh).round() as u8;
+                assert_eq!(v599_dd_hl_a(dark, rh), old);
+            }
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0）。
+        assert_eq!(v599_dd_hl_a(true, f32::NAN), 0);
+        assert_eq!(v599_dd_hl_a(false, f32::NAN), 0);
+        assert_eq!(v599_dd_hl_a(true, f32::INFINITY), 255);
+        assert_eq!(v599_dd_hl_a(false, f32::INFINITY), 255);
+        assert_eq!(v599_dd_hl_a(true, f32::NEG_INFINITY), 0);
+        assert_eq!(v599_dd_hl_a(false, f32::NEG_INFINITY), 0);
+        assert_eq!(v599_dd_hl_a(true, -1.0), 0);
+        assert_eq!(v599_dd_hl_a(false, -1.0), 0);
+    }
+
+    #[test]
+    fn v599_theme_amb_blur_branches() {
+        // 常规：hv 为缓动输出 [0, 1]，旧内联 `(4.0 + 6.0 * hv).round() as u8` 逐位一致。
+        assert_eq!(v599_theme_amb_blur(0.0), 4);
+        assert_eq!(v599_theme_amb_blur(0.1), 5);
+        assert_eq!(v599_theme_amb_blur(0.25), 6);
+        assert_eq!(v599_theme_amb_blur(0.5), 7);
+        assert_eq!(v599_theme_amb_blur(0.7), 8);
+        assert_eq!(v599_theme_amb_blur(0.999), 10);
+        assert_eq!(v599_theme_amb_blur(1.0), 10);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值与饱和转换）。
+        for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 100.0] {
+            let old = (4.0_f32 + 6.0_f32 * hv).round() as u8;
+            assert_eq!(v599_theme_amb_blur(hv), old);
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0）。
+        assert_eq!(v599_theme_amb_blur(f32::NAN), 0);
+        assert_eq!(v599_theme_amb_blur(f32::INFINITY), 255);
+        assert_eq!(v599_theme_amb_blur(f32::NEG_INFINITY), 0);
+        assert_eq!(v599_theme_amb_blur(1.5), 13);
+        assert_eq!(v599_theme_amb_blur(4.0), 28);
+        assert_eq!(v599_theme_amb_blur(-1.0), 0);
+        assert_eq!(v599_theme_amb_blur(100.0), 255);
     }
 }

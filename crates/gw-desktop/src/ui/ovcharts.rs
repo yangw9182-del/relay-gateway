@@ -1,4 +1,13 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.599：图表第一百零三轮低风险打磨（复核 v0.2.598 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.598 未回退：v598_track_tick_a（约 L4475）仍在原位、行为不变；
+//! - 环形图（donut）底环轨道透明度抽成纯函数 v599_donut_track_a（约 L4501，调用点约 L2864）：min(0.115 × boost, 0.18)（先乘后夹，与旧内联次序一致）；
+//!   boost 非有限或乘积非有限回落 0.0（旧式 NaN 经 min 透传进 pt::a、+Inf 经 min 夹到 0.18）；
+//!   常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 1.4 / 1.565 / 1.6 端点）与旧内联逐位一致，退化输入有意加固；
+//! - 富空态（empty_state_rich）纵向顶缘落位抽成纯函数 v599_empty_top_y（约 L4518，调用点约 L4615）：
+//!   max(cy − tot_h × 0.5, rect_min_y + 4)（先乘后减再取大，与旧内联次序一致）；任一输入非有限、中间量溢出或结果非有限回落
+//!   rect_min_y + 4（非有限则 4.0）（旧式 NaN 经 f32::max 透传对侧操作数、+Inf 顶缘把整块推出卡片）；常规有限输入与旧内联逐位一致；
+//! - 新增纯逻辑单测 2 项 v599_donut_track_a_branches / v599_empty_top_y_branches，不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.598：图表第一百零二轮低风险打磨（复核 v0.2.597 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.597 未回退：v597_hbar_cnt_frac（约 L4440）、v597_empty_tile_icon_sz（约 L4457）均在原位、行为不变；
 //! - 条形图（hbar）轨道刻度透明度抽成纯函数 v598_track_tick_a（约 L4475，调用点约 L1654）：
@@ -2851,7 +2860,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     // 底环：柔和轨道 + 内沿微光（深色主题按表面亮度分档提亮，极暗主题下底环仍清晰但不刺眼）
     let boost = dark_boost(col);
     let track_c = if dark {
-        pt::a(Color32::WHITE, (0.115 * boost).min(0.18))
+        // v0.2.599：底环轨道透明度走纯函数 v599_donut_track_a（常规有限输入逐位一致；非有限 / 乘积溢出回落 0.0）。
+        pt::a(Color32::WHITE, v599_donut_track_a(boost))
     } else {
         Color32::from_rgba_unmultiplied(140, 150, 165, 42)
     };
@@ -4484,6 +4494,45 @@ fn v598_track_tick_a(a_base: f32, tick_boost: f32, cap: f32) -> f32 {
     if m.is_finite() { m } else { cap }
 }
 
+/// v0.2.599：环形图（donut）底环轨道透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// min(boost × 0.115, 0.18)（先乘后夹，与旧内联次序一致）；boost 非有限或乘积非有限回落 0.0
+/// （旧式 NaN 经 f32::min 透传进 pt::a、+Inf 经 min 夹到 0.18）；
+/// 常规有限输入（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 1.4 / 1.6 端点）与 donut 旧内联 `(0.115 * boost).min(0.18)` 逐位一致。
+fn v599_donut_track_a(boost: f32) -> f32 {
+    if !boost.is_finite() {
+        return 0.0;
+    }
+    let p = 0.115f32 * boost;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    let m = p.min(0.18f32);
+    if m.is_finite() { m } else { 0.0 }
+}
+
+/// v0.2.599：富空态（empty_state_rich）内容块纵向顶缘落位（纯逻辑，便于极窄 / 极矮 / 退化输入回归）——
+/// max(cy − tot_h × 0.5, rect_min_y + 4)（先乘后减再取大，与旧内联次序一致）；
+/// cy / rect_min_y / tot_h 任一非有限、中间量溢出或结果非有限回落 rect_min_y + 4（非有限则 4.0）
+/// （旧式 NaN 经 f32::max 透传对侧操作数、+Inf 顶缘把整块推出卡片）；
+/// 常规有限输入与 empty_state_rich 旧内联 `(rect.center().y - tot_h * 0.5).max(rect.min.y + 4.0)` 逐位一致。
+fn v599_empty_top_y(cy: f32, rect_min_y: f32, tot_h: f32) -> f32 {
+    let fb = if rect_min_y.is_finite() && (rect_min_y + 4.0).is_finite() {
+        rect_min_y + 4.0
+    } else {
+        4.0
+    };
+    if !cy.is_finite() || !rect_min_y.is_finite() || !tot_h.is_finite() {
+        return fb;
+    }
+    let half = tot_h * 0.5;
+    let y = cy - half;
+    if !half.is_finite() || !y.is_finite() {
+        return fb;
+    }
+    let m = y.max(rect_min_y + 4.0);
+    if m.is_finite() { m } else { fb }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -4562,7 +4611,8 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let cx = rect.center().x;
     let sub_h = if sub.is_empty() { 0.0 } else { 20.0 };
     let tot_h = 42.0 + 12.0 + 18.0 + sub_h;
-    let top = (rect.center().y - tot_h * 0.5).max(rect.min.y + 4.0);
+    // v0.2.599：内容块顶缘落位走纯函数 v599_empty_top_y（常规有限输入逐位一致；非有限 / 溢出回落 rect.min.y + 4）。
+    let top = v599_empty_top_y(rect.center().y, rect.min.y, tot_h);
     // v0.2.516：极窄卡（如 body 宽 40–60px）下 44px 图标底板 + 标题 13pt 会越出 rect 左右缘；
     // 底板缩到可用宽内并按比例收小图标，标题同样按 rect 宽 fit_text，常规宽度（≥ 150px）与原布局完全一致。
     // v0.2.576：底板尺寸走纯函数 empty_tile_sz（常规有限宽逐位不变；非有限回落 16px）。
@@ -7045,5 +7095,83 @@ mod tests {
         assert_eq!(v598_track_tick_a(f32::MIN_POSITIVE, 1.0, 0.22), f32::MIN_POSITIVE);
         assert_eq!(v598_track_tick_a(0.10, -2.0, -0.05).to_bits(), 0xbe4c_cccd);
         assert_eq!(v598_track_tick_a(0.1, 1e38, -0.22).to_bits(), 0xbe61_47ae);
+    }
+
+    #[test]
+    fn v599_donut_track_a_branches() {
+        // v599_donut_track_a：常规有限与旧内联 (0.115 * boost).min(0.18) 逐位一致。
+        // 1.0 → 0.115（0x3deb_851f）；1.1 → 0.1265…；1.2 → 0.138…；1.3 → 0.1495；1.4 → 0.161；0.5 → 0.0575。
+        assert_eq!(v599_donut_track_a(1.0).to_bits(), 0x3deb_851f);
+        assert_eq!(v599_donut_track_a(1.1).to_bits(), 0x3e01_8938);
+        assert_eq!(v599_donut_track_a(1.2).to_bits(), 0x3e0d_4fe0);
+        assert_eq!(v599_donut_track_a(1.3).to_bits(), 0x3e19_1687);
+        assert_eq!(v599_donut_track_a(1.4).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v599_donut_track_a(0.5).to_bits(), 0x3d6b_851f);
+        // 1.565 → 0.179975…（未触上限）；1.6 → 0.184 夹到 0.18（0x3e38_51ec）；2.0 / 3.0 / 1e38 同样夹到 0.18。
+        assert_eq!(v599_donut_track_a(1.565).to_bits(), 0x3e38_4b5e);
+        assert_eq!(v599_donut_track_a(1.6).to_bits(), 0x3e38_51ec);
+        assert_eq!(v599_donut_track_a(2.0).to_bits(), 0x3e38_51ec);
+        assert_eq!(v599_donut_track_a(3.0).to_bits(), 0x3e38_51ec);
+        assert_eq!(v599_donut_track_a(1e38).to_bits(), 0x3e38_51ec);
+        // 零 / 负值：0.0 → +0.0；−0.0 → −0.0（旧式乘法透传负零）；−1.0 → −0.115 原样透传（旧式 min 保留负值）。
+        assert_eq!(v599_donut_track_a(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v599_donut_track_a(-0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v599_donut_track_a(-1.0).to_bits(), 0xbdeb_851f);
+        // 非有限：NaN / ±Inf 回落 0.0（旧式 NaN 经 min 透传 NaN 透明度、+Inf 经 min 夹到 0.18）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v599_donut_track_a(v), 0.0);
+            assert_eq!(v599_donut_track_a(v).to_bits(), 0x0000_0000);
+        }
+        // 极值有限：f32::MAX × 0.115 ≈ 3.913e37 未溢出，经 min 夹到 0.18（0x3e38_51ec）；
+        // f32::MIN（−MAX）× 0.115 ≈ −3.913e37 原样透传（0xfdeb_851e）；0.115 × MIN_POSITIVE ≈ 1.352e-39 下溢为次正规数（0x000e_b852）。
+        assert_eq!(v599_donut_track_a(f32::MAX).to_bits(), 0x3e38_51ec);
+        assert_eq!(v599_donut_track_a(f32::MIN).to_bits(), 0xfdeb_851e);
+        assert_eq!(v599_donut_track_a(f32::MIN_POSITIVE).to_bits(), 0x000e_b852);
+    }
+
+    #[test]
+    fn v599_empty_top_y_branches() {
+        // v599_empty_top_y：常规有限与旧内联 (cy − tot_h × 0.5).max(rect_min_y + 4) 逐位一致。
+        // cy 200 / min 50 / tot 72 → 200 − 36 = 164；cy 200 / min 50 / tot 92 → 154；cy 200 / min 50 / tot 0 → 200。
+        assert_eq!(v599_empty_top_y(200.0, 50.0, 72.0), 164.0);
+        assert_eq!(v599_empty_top_y(200.0, 50.0, 72.0).to_bits(), 0x4324_0000);
+        assert_eq!(v599_empty_top_y(200.0, 50.0, 92.0), 154.0);
+        assert_eq!(v599_empty_top_y(200.0, 50.0, 92.0).to_bits(), 0x431a_0000);
+        assert_eq!(v599_empty_top_y(200.0, 50.0, 0.0), 200.0);
+        // cy 100 / min 40 / tot 72 → 64（恰等于下限 44？否：64 > 44）；cy 100 / min 50 / tot 72 → 64；cy 60 / min 50 / tot 72 → 24 夹到 54；
+        // cy 40 / min 50 / tot 72 → 4 夹到 54（0x4258_0000）。
+        assert_eq!(v599_empty_top_y(100.0, 40.0, 72.0), 64.0);
+        assert_eq!(v599_empty_top_y(100.0, 40.0, 72.0).to_bits(), 0x4280_0000);
+        assert_eq!(v599_empty_top_y(100.0, 50.0, 72.0), 64.0);
+        assert_eq!(v599_empty_top_y(60.0, 50.0, 72.0), 54.0);
+        assert_eq!(v599_empty_top_y(60.0, 50.0, 72.0).to_bits(), 0x4258_0000);
+        assert_eq!(v599_empty_top_y(40.0, 50.0, 72.0), 54.0);
+        // 非精确：cy 100 / min 50 / tot 72.1 → 100 − 36.049999… = 63.95（0x427f_cccd）；cy 123.5 / min 10.25 / tot 51 → 123.5 − 25.5 = 98.0（0x42c4_0000）。
+        assert_eq!(v599_empty_top_y(100.0, 50.0, 72.1).to_bits(), 0x427f_cccd);
+        assert_eq!(v599_empty_top_y(123.5, 10.25, 51.0), 98.0);
+        assert_eq!(v599_empty_top_y(123.5, 10.25, 51.0).to_bits(), 0x42c4_0000);
+        // 下限分支：cy 0 / min 0 / tot 72 → 0 − 36 = −36 夹到 4（0x4080_0000）；cy −100 / min −10 / tot 0 → −100 夹到 −6。
+        assert_eq!(v599_empty_top_y(0.0, 0.0, 72.0), 4.0);
+        assert_eq!(v599_empty_top_y(0.0, 0.0, 72.0).to_bits(), 0x4080_0000);
+        assert_eq!(v599_empty_top_y(-100.0, -10.0, 0.0), -6.0);
+        // 非有限：任一输入 NaN / ±Inf 回落 rect_min_y + 4（非有限则 4.0）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v599_empty_top_y(v, 50.0, 72.0), 54.0);
+            assert_eq!(v599_empty_top_y(200.0, v, 72.0), 4.0);
+            assert_eq!(v599_empty_top_y(200.0, 50.0, v), 54.0);
+            assert_eq!(v599_empty_top_y(v, v, v), 4.0);
+        }
+        // 中间量：tot_h = f32::MAX → half = MAX × 0.5 ≈ 1.701e38（有限），200 − half ≈ −1.701e38 夹到下限 54；
+        // rect_min_y = f32::MAX → rect_min_y + 4 在 f32 下仍为 f32::MAX（有限，非溢出），fb = f32::MAX，
+        // y = 164 取大夹到 MAX → 顶缘 f32::MAX（旧内联 (200 − 36).max(MAX + 4) 同得 MAX）；
+        // cy = f32::MAX、tot_h = f32::MIN（−MAX）→ half = −1.701e38，MAX − (−half) = +Inf 非有限 → 回落 fb = 54.0；
+        // cy = f32::MAX、tot 0 → 顶缘 = f32::MAX。
+        assert_eq!(v599_empty_top_y(200.0, 50.0, f32::MAX), 54.0);
+        assert_eq!(v599_empty_top_y(200.0, f32::MAX, 72.0), f32::MAX);
+        assert_eq!(v599_empty_top_y(200.0, f32::MAX, 72.0).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v599_empty_top_y(f32::MAX, 50.0, f32::MIN), 54.0);
+        assert_eq!(v599_empty_top_y(f32::MAX, 50.0, f32::MIN).to_bits(), 0x4258_0000);
+        assert_eq!(v599_empty_top_y(f32::MAX, 50.0, 0.0), f32::MAX);
+        assert_eq!(v599_empty_top_y(f32::MAX, 50.0, 0.0).to_bits(), f32::MAX.to_bits());
     }
 }

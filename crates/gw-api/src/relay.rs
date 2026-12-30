@@ -64,6 +64,14 @@ fn v598_gen_tps(ct: u64, gen_ms: u64) -> f32 {
     }
 }
 
+/// v0.2.599：重试退避等待毫秒：基数 `80 << min(attempt, 3)`（80/160/320/640ms）
+/// 加 `0..120ms` 抖动，封顶 600ms。`attempt >= 3` 基数与封顶均固定 600ms；
+/// 抖动 `>= 120` 时同样封顶 600ms。与旧内联式逐位一致。
+fn v599_retry_backoff_ms(attempt: usize, jitter_ms: u64) -> u64 {
+    let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
+    base.saturating_add(jitter_ms).min(600)
+}
+
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
 ///
 /// `picker::pick` 返回 `Err(PickError)` 时请求往往还没打到上游（或全池都在冷却/节流），
@@ -3122,9 +3130,9 @@ pub async fn relay_any(
             // （基数 80ms 逐次翻倍，120ms 内随机抖动，封顶 600ms）：
             // 对用户体感几乎无影响，但把重试脉冲摊平，减少同站 429。
             {
-                let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
+                // v0.2.599：基数与抖动封顶合并到纯函数 v599_retry_backoff_ms（逐位一致）。
                 let jitter = gw_runtime::state::now_millis() % 120;
-                let wait = (base + jitter).min(600);
+                let wait = v599_retry_backoff_ms(attempt, jitter);
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
         }
@@ -4969,6 +4977,46 @@ mod tests {
                 0.0
             };
             assert_eq!(v598_gen_tps(ct, ms).to_bits(), old.to_bits(), "ct={ct} ms={ms}");
+        }
+    }
+
+    // ---- v0.2.599：v599_retry_backoff_ms 与旧内联式逐位一致（抖动 0..120ms，封顶 600ms） ----
+    #[test]
+    fn v599_retry_backoff_ms_matches_inline_formula_and_caps_at_600() {
+        use super::v599_retry_backoff_ms;
+        // 手算锚点（Python 精确模拟）：attempt=0 基数 80 → 80/140/199；attempt=1 基数 160 → 160/220/279。
+        assert_eq!(v599_retry_backoff_ms(0, 0), 80);
+        assert_eq!(v599_retry_backoff_ms(0, 60), 140);
+        assert_eq!(v599_retry_backoff_ms(0, 119), 199);
+        assert_eq!(v599_retry_backoff_ms(1, 0), 160);
+        assert_eq!(v599_retry_backoff_ms(1, 60), 220);
+        assert_eq!(v599_retry_backoff_ms(1, 119), 279);
+        assert_eq!(v599_retry_backoff_ms(2, 0), 320);
+        assert_eq!(v599_retry_backoff_ms(2, 119), 439);
+        // attempt>=3 基数 640 已超封顶，抖动多少都恒为 600。
+        assert_eq!(v599_retry_backoff_ms(3, 0), 600);
+        assert_eq!(v599_retry_backoff_ms(3, 119), 600);
+        assert_eq!(v599_retry_backoff_ms(4, 0), 600);
+        assert_eq!(v599_retry_backoff_ms(10, 50), 600);
+        assert_eq!(v599_retry_backoff_ms(100, 0), 600);
+        assert_eq!(v599_retry_backoff_ms(usize::MAX, 0), 600);
+        assert_eq!(v599_retry_backoff_ms(usize::MAX, u64::MAX), 600);
+        // 抖动越界（>=120）仍封顶 600，不回绕。
+        assert_eq!(v599_retry_backoff_ms(0, 520), 600);
+        assert_eq!(v599_retry_backoff_ms(0, 521), 600);
+        assert_eq!(v599_retry_backoff_ms(0, u64::MAX), 600);
+        assert_eq!(v599_retry_backoff_ms(2, u64::MAX), 600);
+        // 与旧内联式逐位比对（覆盖全部 attempt 0..12 与 jitter 0..140）。
+        for attempt in 0usize..12 {
+            let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
+            for jitter in [0u64, 1, 59, 60, 79, 80, 119, 120, 121, 280, 281, 520, 521, 600, u64::MAX] {
+                let old = (base + jitter).min(600);
+                assert_eq!(
+                    v599_retry_backoff_ms(attempt, jitter),
+                    old,
+                    "attempt={attempt} jitter={jitter}"
+                );
+            }
         }
     }
 }

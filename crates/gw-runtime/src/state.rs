@@ -591,6 +591,13 @@ fn acct_key(gid: &str, name: &str) -> String {
     s
 }
 
+/// v0.2.599：把 `acct_key` 拼出的 `gid\u{1}name` 拆回 `(gid, name)`。
+/// 含分隔符时以第一个 `\u{1}` 切分（name 内允许再含 `\u{1}`，与旧 `split_once` 一致）；
+/// 不含分隔符返回 `None`（调用方回落 `(String::new(), st.name.clone())`）。
+fn v599_split_acct_key(key: &str) -> Option<(&str, &str)> {
+    key.split_once('\u{1}')
+}
+
 impl State {
     pub fn new() -> Self {
         Self {
@@ -629,7 +636,8 @@ impl State {
     pub fn all_accounts(&self) -> Vec<(String, String, Arc<AcctState>)> {
         let mut out = Vec::new();
         for (k, st) in self.accounts.lock().iter() {
-            let (gid, name) = match k.split_once('\u{1}') {
+            // v0.2.599：拆分走 v599_split_acct_key（与旧 split_once 逐位一致）。
+            let (gid, name) = match v599_split_acct_key(k) {
                 Some((g, n)) => (g.to_string(), n.to_string()),
                 None => (String::new(), st.name.clone()),
             };
@@ -1578,5 +1586,33 @@ mod tests {
             assert_eq!(v598_minute_bucket(t), old, "t={t}");
             assert_eq!(v598_minute_bucket(t) % 60, 0);
         }
+    }
+
+    // ---- v0.2.599：all_accounts 的键拆分抽成纯函数 v599_split_acct_key ----
+    #[test]
+    fn v599_split_acct_key_splits_on_first_separator_and_handles_edges() {
+        use super::v599_split_acct_key;
+        // 常规：gid \u{1} name。
+        assert_eq!(v599_split_acct_key("g1\u{1}acct"), Some(("g1", "acct")));
+        assert_eq!(v599_split_acct_key("group\u{1}name"), Some(("group", "name")));
+        // 空段：gid 空 / name 空均照切（与旧 split_once 一致）。
+        assert_eq!(v599_split_acct_key("\u{1}acct"), Some(("", "acct")));
+        assert_eq!(v599_split_acct_key("g1\u{1}"), Some(("g1", "")));
+        assert_eq!(v599_split_acct_key("\u{1}"), Some(("", "")));
+        // name 内再含分隔符：只按第一个切，其余原样保留在 name。
+        assert_eq!(v599_split_acct_key("g\u{1}a\u{1}b"), Some(("g", "a\u{1}b")));
+        assert_eq!(v599_split_acct_key("g1\u{1}\u{1}"), Some(("g1", "\u{1}")));
+        // 无分隔符 / 空串 → None（调用方回落 (String::new(), st.name.clone())）。
+        assert_eq!(v599_split_acct_key(""), None);
+        assert_eq!(v599_split_acct_key("nolabel"), None);
+        assert_eq!(v599_split_acct_key("g1:acct"), None);
+        // 接线：State::all_accounts 经 acct() 建立的状态可按 (gid, name) 还原。
+        let st = State::new();
+        st.acct("g2", "b");
+        st.acct("g1", "a");
+        let all = st.all_accounts();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].0.as_str(), all[0].1.as_str()), ("g1", "a"));
+        assert_eq!((all[1].0.as_str(), all[1].1.as_str()), ("g2", "b"));
     }
 }
