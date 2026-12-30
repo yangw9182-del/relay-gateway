@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.617：图表第一百二十一轮低风险打磨（复核 v0.2.616 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.616 未回退：v616_kpi_vfont_sz（现 L3075）仍在原位、行为不变，调用表达式未变（现 L1535）；
+//! - health 环形视图顶部环区基准高度抽成纯函数 v617_health_base_top（L3091，调用点 L4675），替换旧内联
+//!   `if show_small { 78.0f32 } else if tight { 66.0 } else { ring_txt_h.max(63.0) }`：
+//!   show_small → 78.0，否则 tight → 66.0，否则 max(ring_txt_h, 63.0)（分支优先级与次序逐项一致）；
+//!   ring_txt_h 非有限（仅第三分支读取）回落 63.0；常规有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v617_health_base_top_branches（#[test] L8557 / fn L8558），不引入 egui 运行期依赖；测试总数 +1（101 → 102）。
 //! v0.2.616：图表第一百二十轮低风险打磨（复核 v0.2.615 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.615 未回退：v615_ring_sep_ym（现 L3029）仍在原位、行为不变，调用表达式未变（现 L3660）；
 //! - kpi 瓦片主读数字号（vfont）抽成纯函数 v616_kpi_vfont_sz（L3068，调用点 L1528），替换旧内联
@@ -3074,6 +3081,31 @@ fn v616_kpi_vfont_sz(cw: f32) -> f32 {
     if cw < 150.0f32 { 23.0f32 } else { 30.0f32 }
 }
 
+/// v0.2.617：health 环形视图顶部环区基准高度（纯逻辑，便于退化 / 非有限输入回归）——
+/// show_small → 78.0，否则 tight → 66.0，否则 max(ring_txt_h, 63.0)（与旧内联
+/// `if show_small { 78.0f32 } else if tight { 66.0 } else { ring_txt_h.max(63.0) }` 分支与次序逐项一致）；
+/// show_small / tight 为真时不读取 ring_txt_h；其余分支 ring_txt_h 非有限（NaN / ±Inf）回落 63.0
+/// （旧式 NaN 经 f32::max 透传进环区高、+Inf 令环区无限高）；
+/// 常规有限逐位一致、退化输入有意加固：常规 ring_txt_h（含调用点常量 72.0、63.0 端点、0.0 / −0.0 / 负值 /
+/// 1e38 / f32::MAX / f32::MIN / f32::MIN_POSITIVE）与旧内联逐位一致。
+fn v617_health_base_top(show_small: bool, tight: bool, ring_txt_h: f32) -> f32 {
+    // v0.2.617：高度充裕优先 78.0，不读取 ring_txt_h。
+    if show_small {
+        return 78.0f32;
+    }
+    // v0.2.617：紧凑高度取 66.0，不读取 ring_txt_h。
+    if tight {
+        return 66.0f32;
+    }
+    // v0.2.617：ring_txt_h 非有限回落 63.0。
+    if !ring_txt_h.is_finite() {
+        return 63.0f32;
+    }
+    // v0.2.617：与 63.0 取大，结果非有限回落 63.0。
+    let h = ring_txt_h.max(63.0f32);
+    if h.is_finite() { h } else { 63.0f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4639,7 +4671,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // 紧凑高度时顶部环区收紧到 66pt（图例三行末行中心 50pt + 8pt 半高 = 58pt），并把
             // 「分隔线 → 标题 → 首行」的间距一并收紧，把高度让给 Top 列表；行距仍按剩余高度自适应（见下）。
             let tight = body.height() < 180.0;
-            let base_top = if show_small { 78.0f32 } else if tight { 66.0 } else { ring_txt_h.max(63.0) };
+            // v0.2.617：顶部环区基准高走纯函数 v617_health_base_top（常规有限输入逐位一致；非有限回落 63.0）。
+            let base_top = v617_health_base_top(show_small, tight, ring_txt_h);
             // v0.2.572：顶部环区高度走纯函数 health_top_h（常规有限高度逐位不变；非有限回落 56px）。
             let top_h = health_top_h(base_top, body.height());
             // 是否真正画分隔线（与下方绘制判定一致）：内容太矮（如卡高 56px）时不画线也不画 Top 列表，只展示环 + 图例。
@@ -8517,6 +8550,54 @@ mod tests {
             let cw = 60.0f32 + i as f32 * 10.0f32;
             let old = if cw < 150.0 { 23.0f32 } else { 30.0f32 };
             assert_eq!(v616_kpi_vfont_sz(cw).to_bits(), old.to_bits());
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v617_health_base_top_branches() {
+        use super::v617_health_base_top;
+        // v617_health_base_top：旧内联 if show_small { 78.0f32 } else if tight { 66.0 } else { ring_txt_h.max(63.0) }
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固（第三分支 ring_txt_h 非有限回落 63.0）：
+        // 78.0 = 0x429c_0000；66.0 = 0x4284_0000；63.0 = 0x427c_0000；72.0 = 0x4290_0000。
+        // 分支优先级：show_small 为真时无论 tight / ring_txt_h 均 78.0；仅 tight 为真取 66.0；
+        // 两者皆假时取 max(ring_txt_h, 63.0)。
+        assert_eq!(v617_health_base_top(true, false, 72.0).to_bits(), 0x429c_0000);
+        assert_eq!(v617_health_base_top(true, true, 72.0).to_bits(), 0x429c_0000);
+        assert_eq!(v617_health_base_top(true, false, 0.0).to_bits(), 0x429c_0000);
+        assert_eq!(v617_health_base_top(true, false, f32::NAN).to_bits(), 0x429c_0000);
+        assert_eq!(v617_health_base_top(true, false, f32::INFINITY).to_bits(), 0x429c_0000);
+        assert_eq!(v617_health_base_top(false, true, 72.0).to_bits(), 0x4284_0000);
+        assert_eq!(v617_health_base_top(false, true, 0.0).to_bits(), 0x4284_0000);
+        assert_eq!(v617_health_base_top(false, true, f32::NAN).to_bits(), 0x4284_0000);
+        assert_eq!(v617_health_base_top(false, true, f32::NEG_INFINITY).to_bits(), 0x4284_0000);
+        // 第三分支常规有限：72.0 → 72.0（0x4290_0000）；63.0 → 63.0（0x427c_0000）；63.001 → 63.001（0x427c_0106）；
+        // 62.9 → 63.0（0x427c_0000，下限夹紧）；0.0 → 63.0（0x427c_0000）；−0.0 → 63.0（0x427c_0000）；
+        // −1.0 → 63.0（0x427c_0000）；1e38 → 1e38（0x7e96_7699）；f32::MAX → f32::MAX（0x7f7f_ffff）；
+        // f32::MIN（−MAX）→ 63.0（0x427c_0000）；f32::MIN_POSITIVE → 63.0（0x427c_0000）。
+        assert_eq!(v617_health_base_top(false, false, 72.0).to_bits(), 0x4290_0000);
+        assert_eq!(v617_health_base_top(false, false, 63.0).to_bits(), 0x427c_0000);
+        assert_eq!(v617_health_base_top(false, false, 63.001).to_bits(), 0x427c_0106);
+        assert_eq!(v617_health_base_top(false, false, 62.9).to_bits(), 0x427c_0000);
+        assert_eq!(v617_health_base_top(false, false, 0.0).to_bits(), 0x427c_0000);
+        assert_eq!(v617_health_base_top(false, false, -0.0).to_bits(), 0x427c_0000);
+        assert_eq!(v617_health_base_top(false, false, -1.0).to_bits(), 0x427c_0000);
+        assert_eq!(v617_health_base_top(false, false, 1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v617_health_base_top(false, false, f32::MAX).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v617_health_base_top(false, false, f32::MIN).to_bits(), 0x427c_0000);
+        assert_eq!(v617_health_base_top(false, false, f32::MIN_POSITIVE).to_bits(), 0x427c_0000);
+        // 非有限 ring_txt_h（NaN / ±Inf）在第三分支回落 63.0（0x427c_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v617_health_base_top(false, false, v).to_bits(), 0x427c_0000);
+        }
+        // 循环对照旧内联：常规有限 ring_txt_h ∈ [40, 90] 步进 2.5（共 21 组），三种 (show_small, tight) 组合逐位一致。
+        let mut i = 0u32;
+        while i <= 20 {
+            let ring_txt_h = 40.0f32 + i as f32 * 2.5f32;
+            for (show_small, tight) in [(false, false), (false, true), (true, false)] {
+                let old = if show_small { 78.0f32 } else if tight { 66.0f32 } else { ring_txt_h.max(63.0f32) };
+                assert_eq!(v617_health_base_top(show_small, tight, ring_txt_h).to_bits(), old.to_bits());
+            }
             i += 1;
         }
     }

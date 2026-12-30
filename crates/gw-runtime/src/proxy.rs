@@ -64,6 +64,7 @@
 //! - v0.2.614：`latency_secs_to_ms` 的 `(latency_s * 1000.0).round()` 抽离为纯函数 `v614_latency_ms_round(latency_s: f64) -> f64`（定义 L1119，调用 L1278），调用方仍保留 `!latency_s.is_finite() || latency_s <= 0.0` 守卫与 `u32::MAX` 钳位；`* 1000.0` 与 `.round()` 逐位一致，NaN/±Inf 无 panic；测试 `v614_latency_ms_round_branches_match_inline_and_edges`（`#[test]` L3436，函数 L3437），累计 30 → 31。
 //! - v0.2.615：`latency_secs_to_ms` 的 u32 毫秒封顶分支 `if ms >= u32::MAX as f64 { u32::MAX } else { ms as u32 }` 的阈值钳位抽离为纯函数 `v615_ms_cap_u32_f64(ms: f64) -> f64`（定义 L1128，调用 L1292），调用方改走 `v615_ms_cap_u32_f64(ms) as u32` 并保留 `!latency_s.is_finite() || latency_s <= 0.0` 前置守卫；`>= u32::MAX as f64` 封顶为 `u32::MAX as f64`、其余原值，NaN 原样返回（`as u32` 饱和为 0）、+Inf 封顶，逐位一致；测试 `v615_ms_cap_u32_f64_branches_match_inline_and_edges`（`#[test]` L3499，函数 L3500），累计 31 → 32。
 //! - v0.2.616：`epoch_secs_from_f64` 的 `u64::MAX` 封顶 `if ts >= u64::MAX as f64 { u64::MAX } else { ts as u64 }` 抽离为纯函数 `v616_epoch_secs_cap(ts: f64) -> f64`（定义 L1141，调用 L1317），调用方改走 `v616_epoch_secs_cap(ts) as u64` 并保留 `!ts.is_finite() || ts <= 0.0` 前置守卫；`< 2^64` 原值、`>= 2^64`（含 1e20 / `f64::MAX`）封顶 `u64::MAX as f64`，NaN/±Inf 回落 `0.0`（`as u64` 为 0，与调用方旧守卫同值），逐位一致；测试 `v616_epoch_secs_cap_branches_match_inline_and_edges`（`#[test]` L3555，函数 L3556），累计 32 → 33。
+//! - v0.2.617：`latency_secs_to_ms` 的有限正数守卫 `!latency_s.is_finite() || latency_s <= 0.0` 抽离为纯函数 `v617_positive_finite_secs(latency_s: f64) -> f64`（定义 L1317，调用 L1306）；有限值（含 ±0、负数、MAX/MIN/MIN_POSITIVE）原样返回，随后调用方 `<= 0.0` 仍返回 0；NaN/±Inf 回落 `0.0`（旧守卫同样返回 0）；测试 `v617_positive_finite_secs_branches_match_inline_and_edges`（`#[test]` L3616，函数 L3617），累计 33 → 34。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1301,11 +1302,23 @@ fn normalize_import_scheme(proto: &str) -> &'static str {
 /// v0.2.538：把 Python 池里的延迟（秒，f64）换成毫秒 u32。
 /// 非有限值（NaN / Inf）或负数一律记 0（= 未测）；超大值封顶 `u32::MAX`，`as u32` 不回绕。
 fn latency_secs_to_ms(latency_s: f64) -> u32 {
-    if !latency_s.is_finite() || latency_s <= 0.0 {
+    // v0.2.617：有限正数守卫抽离为纯函数 v617_positive_finite_secs（逐位一致，非有限回落 0.0）。
+    let latency_s = v617_positive_finite_secs(latency_s);
+    if latency_s <= 0.0 {
         return 0;
     }
     let ms = v614_latency_ms_round(latency_s);
     v615_ms_cap_u32_f64(ms) as u32
+}
+
+/// v0.2.617：`latency_secs_to_ms` 的有限正数守卫 `if !latency_s.is_finite() || latency_s <= 0.0` 抽离。
+/// 有限正数（含 `f64::MIN_POSITIVE`、`f64::MAX`）原样返回；±0、负数原样返回（调用方
+/// `<= 0.0` 仍返回 0）；NaN / ±Inf 回落 `0.0`（调用方旧守卫同样返回 0）。
+fn v617_positive_finite_secs(latency_s: f64) -> f64 {
+    if !latency_s.is_finite() {
+        return 0.0;
+    }
+    latency_s
 }
 
 /// v0.2.538：把 Python 池里的 unix 秒（f64）换成 u64 时间戳。
@@ -3597,5 +3610,59 @@ mod tests {
         assert_eq!(epoch_secs_from_f64(1_700_000_000.0), 1_700_000_000);
         assert_eq!(epoch_secs_from_f64(1e20), u64::MAX);
         assert_eq!(epoch_secs_from_f64(f64::NAN), 0);
+    }
+
+    // ---- v0.2.617：延迟有限正数守卫抽离 v617_positive_finite_secs ----
+    #[test]
+    fn v617_positive_finite_secs_branches_match_inline_and_edges() {
+        use super::v617_positive_finite_secs;
+
+        // 有限值原样返回（含 0 / ±0 / 负数，调用方 `<= 0.0` 分支仍返回 0）。
+        assert_eq!(v617_positive_finite_secs(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_positive_finite_secs(-0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v617_positive_finite_secs(0.08).to_bits(), 0x3fb4_7ae1_47ae_147bu64);
+        assert_eq!(v617_positive_finite_secs(1.5).to_bits(), 0x3ff8_0000_0000_0000u64);
+        assert_eq!(v617_positive_finite_secs(1e-9).to_bits(), 0x3e11_2e0b_e826_d695u64);
+        assert_eq!(v617_positive_finite_secs(-1.0).to_bits(), 0xbff0_0000_0000_0000u64);
+        // 极值。
+        assert_eq!(v617_positive_finite_secs(f64::MIN_POSITIVE).to_bits(), 0x0010_0000_0000_0000u64);
+        assert_eq!(v617_positive_finite_secs(f64::MAX).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v617_positive_finite_secs(f64::MIN).to_bits(), 0xffef_ffff_ffff_ffffu64);
+        // NaN / ±Inf 回落 0.0。
+        assert_eq!(v617_positive_finite_secs(f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_positive_finite_secs(f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_positive_finite_secs(f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联守卫循环对照（旧式对非有限值返回 0.0）。
+        for &v in &[
+            0.0_f64,
+            -0.0,
+            0.08,
+            1.5,
+            -1.0,
+            1e-9,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let old = if !v.is_finite() || v <= 0.0 { 0.0 } else { v };
+            let new = {
+                let g = v617_positive_finite_secs(v);
+                if g <= 0.0 {
+                    0.0
+                } else {
+                    g
+                }
+            };
+            assert_eq!(new.to_bits(), old.to_bits(), "v={v}");
+        }
+        // 调用端：latency_secs_to_ms 常规与边界口径不变。
+        assert_eq!(latency_secs_to_ms(1.5), 1500);
+        assert_eq!(latency_secs_to_ms(0.08), 80);
+        assert_eq!(latency_secs_to_ms(-1.0), 0);
+        assert_eq!(latency_secs_to_ms(f64::NAN), 0);
+        assert_eq!(latency_secs_to_ms(f64::INFINITY), 0);
     }
 }

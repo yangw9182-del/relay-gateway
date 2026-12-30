@@ -53,6 +53,7 @@
 //! - v0.2.614：`CallSummaryAcc::into_json` 的 `gen_tps_avg` 两位小数取整并钳位 `((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)` 抽离为纯函数 `v614_gen_tps_avg_round(sum_tps: f64, tps_n: u64) -> f64`（定义 L272，调用 L777），保留 `tps_n > 0 && sum_tps.is_finite()` 前置守卫；f64 运算顺序与常量字面量逐位一致，NaN/±Inf 在调用方被守卫、函数本身无 panic；测试 `v614_gen_tps_avg_round_branches_match_inline_and_edges`（`#[test]` L10359，函数 L10360），累计 80 → 81。
 //! - v0.2.615：百分比一位小数取整 `(v * 10.0).round() / 10.0`（`route_fail_fields` 与 `/api/stats.routes` 的 `r1` 两处同式内联）抽离为纯函数 `v615_round_tenth(v: f64) -> f64`（定义 L280，调用 L845、L1543）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX * 10` 溢出）回落 `0.0`，`-0.0` 保留符号；测试 `v615_round_tenth_branches_match_inline_and_edges`（`#[test]` L10427，函数 L10428），累计 81 → 82。
 //! - v0.2.616：展示用三位小数取整 `(v * 1000.0).round() / 1000.0`（`/api/explain` 的 `r.score` 与各因子 `mul` 两处同式内联）抽离为纯函数 `v616_round3(v: f64) -> f64`（定义 L297，调用 L5600、L5607）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX` / `f64::MIN` × 1000 溢出）回落 `0.0`，`-0.0` 与 `-0.0004` 保留符号；测试 `v616_round3_branches_match_inline_and_edges`（`#[test]` L10492，函数 L10493），累计 82 → 83。
+//! - v0.2.617：`nearest_rank_pct` 的近邻秩位置 `p / 100.0 * n as f64` 抽离为纯函数 `v617_pct_rank_pos(p: f64, n: usize) -> f64`（定义 L366，调用 L356，位于 `nearest_rank_pct` 内）；有限常规输入与旧内联逐位一致（含 ±0 符号），NaN/±Inf 或结果非有限回落 `0.0`（调用方仍保留 `p.is_nan() || p <= 0.0` 与 `p >= 100.0` 守卫）；测试 `v617_pct_rank_pos_branches_match_inline_and_edges`（`#[test]` L10567，函数 L10568），累计 83 → 84。
 
 use std::collections::HashMap;
 
@@ -351,10 +352,27 @@ fn nearest_rank_pct(sorted: &[u64], p: f64) -> u64 {
         return sorted[sorted.len() - 1];
     }
     let n = sorted.len();
-    let idx = ((p / 100.0 * n as f64).ceil() as usize)
+    // v0.2.617：近邻秩位置计算抽离为纯函数 v617_pct_rank_pos（常规有限输入逐位一致）。
+    let idx = (v617_pct_rank_pos(p, n).ceil() as usize)
         .saturating_sub(1)
         .min(n - 1);
     sorted[idx]
+}
+
+/// v0.2.617：`nearest_rank_pct` 的近邻秩位置 `p / 100.0 * n as f64` 抽离（纯函数）。
+/// 有限常规输入与旧内联式 `p / 100.0 * n as f64` 逐位一致（含 ±0 符号保留）；
+/// NaN / ±Inf 或结果非有限回落 `0.0`（调用方自身仍保留 `p.is_nan() || p <= 0.0` 与
+/// `p >= 100.0` 前后守卫，故常规输入路径不变）。
+fn v617_pct_rank_pos(p: f64, n: usize) -> f64 {
+    if !p.is_finite() {
+        return 0.0;
+    }
+    let r = p / 100.0 * n as f64;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -10543,5 +10561,38 @@ mod tests {
             let old = (v * 1000.0).round() / 1000.0;
             assert_eq!(v616_round3(v).to_bits(), old.to_bits(), "v={v}");
         }
+    }
+
+    // ---- v0.2.617：近邻秩位置计算抽离 v617_pct_rank_pos ----
+    #[test]
+    fn v617_pct_rank_pos_branches_match_inline_and_edges() {
+        use super::v617_pct_rank_pos;
+
+        // 常规有限值：p / 100.0 * n as f64。
+        assert_eq!(v617_pct_rank_pos(50.0, 4).to_bits(), 0x4000_0000_0000_0000u64);
+        assert_eq!(v617_pct_rank_pos(95.0, 7).to_bits(), 0x401a_9999_9999_9999u64);
+        assert_eq!(v617_pct_rank_pos(12.34, 10).to_bits(), 0x3ff3_be76_c8b4_3958u64);
+        assert_eq!(v617_pct_rank_pos(1e-300, 1).to_bits(), 0x013b_6e3d_2286_5634u64);
+        // ±0 保留符号。
+        assert_eq!(v617_pct_rank_pos(0.0, 4).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pct_rank_pos(-0.0, 4).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极值。
+        assert_eq!(v617_pct_rank_pos(f64::MIN_POSITIVE, 4).to_bits(), 0x0000_a3d7_0a3d_70a4u64);
+        assert_eq!(v617_pct_rank_pos(f64::MAX, 1).to_bits(), 0x7f84_7ae1_47ae_147au64);
+        assert_eq!(v617_pct_rank_pos(f64::MIN, 1).to_bits(), 0xff84_7ae1_47ae_147au64);
+        // NaN / ±Inf 回落 0.0。
+        assert_eq!(v617_pct_rank_pos(f64::NAN, 4).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pct_rank_pos(f64::INFINITY, 4).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pct_rank_pos(f64::NEG_INFINITY, 4).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式循环对照（有限常规值）。
+        for &p in &[0.0_f64, -0.0, 0.5, 12.34, 50.0, 95.0, 99.999, 100.0, 1e-300, f64::MIN_POSITIVE] {
+            for &n in &[0usize, 1, 3, 4, 7, 10, 1000] {
+                let old = p / 100.0 * n as f64;
+                assert_eq!(v617_pct_rank_pos(p, n).to_bits(), old.to_bits(), "p={p} n={n}");
+            }
+        }
+        // 调用点口径：nearest_rank_pct 仍按原分位取值。
+        assert_eq!(super::nearest_rank_pct(&[10, 20, 30, 40], 50.0), 20);
+        assert_eq!(super::nearest_rank_pct(&[10, 20, 30, 40], 100.0), 40);
     }
 }

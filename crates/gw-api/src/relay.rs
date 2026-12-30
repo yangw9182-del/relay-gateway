@@ -44,6 +44,7 @@
 //! - v0.2.614：`RouteStrategy::Fair` 的成功率分支 `if ok + fail <= 0.0 { 0.5 } else { ok / (ok + fail) }` 抽离为纯函数 `v614_fair_ok_rate(ok: f64, fail: f64) -> f64`（定义 L235，调用 L2284）；`ok + fail <= 0.0`（含 -0/负和/NaN 落 else）与除法逐位一致，无 panic；测试 `v614_fair_ok_rate_branches_match_inline_and_edges`（`#[test]` L5719，函数 L5720），累计 74 → 75。
 //! - v0.2.615：`RouteStrategy::SpeedFirst` / `Fastest` 排序的延迟取值链 `caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX)`（`la`/`lb` 两处同式）抽离为纯函数 `v615_latency_or_max(v: Option<f64>) -> f64`（定义 L247，调用 L2253、L2254）；`None`/±0/负数/NaN/-Inf 回落 `f64::MAX`，正有限值与 +Inf 原样，逐位一致；测试 `v615_latency_or_max_branches_match_inline_and_edges`（`#[test]` L5793，函数 L5794），累计 75 → 76。
 //! - v0.2.616：单次请求墙钟上限秒数 `if is_trae { 135 } else { 90 }` 抽离为纯函数 `v616_wall_secs(is_trae: bool) -> u64`（定义 L254，调用 L2190）；`true`（Hertz/途远 UA）→ 135，其余 → 90，纯 bool 分支、无算术、无溢出、无非有限值路径；测试 `v616_wall_secs_branches_match_inline_and_edges`（`#[test]` L5842，函数 L5843），累计 76 → 77。
+//! - v0.2.617：`RouteStrategy::Pace` 的每账号日均消耗 `ctx.hist.day_used(gid) as f64 / n` 抽离为纯函数 `v617_pace_per_account(used: f64, n: f64) -> f64`（定义 L267，调用 L2305）；有限常规输入与旧内联逐位一致（含 ±0 符号与除 ±0 的 ±Inf），任一输入非有限或结果 NaN 回落 `0.0`（调用方 `n >= 1` 不触发）；测试 `v617_pace_per_account_branches_match_inline_and_edges`（`#[test]` L5875，函数 L5876），累计 77 → 78。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -256,6 +257,22 @@ fn v616_wall_secs(is_trae: bool) -> u64 {
         135
     } else {
         90
+    }
+}
+
+/// v0.2.617：`RouteStrategy::Pace` 的每账号日均消耗 `used / n` 抽离（纯函数）。
+/// 旧内联式 `ctx.hist.day_used(gid) as f64 / n`（`n` 已由调用方兜底为正数 `f64`）。
+/// 有限常规输入与旧内联式逐位一致（含 ±0 符号保留；除数为 ±0 产生的 ±Inf 也原样返回）；
+/// 任一输入非有限或结果 NaN（`0.0 / 0.0`）回落 `0.0`（调用方 `n >= 1` 不会走到该路径）。
+fn v617_pace_per_account(used: f64, n: f64) -> f64 {
+    if !used.is_finite() || !n.is_finite() {
+        return 0.0;
+    }
+    let r = used / n;
+    if r.is_nan() {
+        0.0
+    } else {
+        r
     }
 }
 
@@ -2284,7 +2301,8 @@ pub async fn relay_any(
                             .map(|g| g.n_enabled_accounts())
                             .filter(|&n| n > 0)
                             .unwrap_or(1) as f64;
-                        ctx.hist.day_used(gid) as f64 / n
+                        // v0.2.617：每账号日均消耗抽离为纯函数 v617_pace_per_account（逐位一致）。
+                        v617_pace_per_account(ctx.hist.day_used(gid) as f64, n)
                     };
                     avail.sort_by(|a, b| {
                         per_acct(a)
@@ -5850,6 +5868,51 @@ mod tests {
         for &is_trae in &[true, false] {
             let old = if is_trae { 135 } else { 90 };
             assert_eq!(v616_wall_secs(is_trae), old, "is_trae={is_trae}");
+        }
+    }
+
+    // ---- v0.2.617：Pace 每账号日均消耗抽离 v617_pace_per_account ----
+    #[test]
+    fn v617_pace_per_account_branches_match_inline_and_edges() {
+        use super::v617_pace_per_account;
+
+        // 常规有限值：used / n。
+        assert_eq!(v617_pace_per_account(100.0, 4.0).to_bits(), 0x4039_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(3.5, 2.0).to_bits(), 0x3ffc_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(7.0, 1.0).to_bits(), 0x401c_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(1e300, 12.0).to_bits(), 0x7dff_dafb_6000_9cd0u64);
+        assert_eq!(v617_pace_per_account(1e-300, 7.0).to_bits(), 0x0178_7ddb_27f7_f18au64);
+        // ±0 保留符号。
+        assert_eq!(v617_pace_per_account(0.0, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(-0.0, 1.0).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极值。
+        assert_eq!(v617_pace_per_account(f64::MIN_POSITIVE, 4.0).to_bits(), 0x0004_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(f64::MAX, 4.0).to_bits(), 0x7fcf_ffff_ffff_ffffu64);
+        // 0/0 得 NaN 回落 0.0；非零除 ±0 得 ±Inf 原样。
+        assert_eq!(v617_pace_per_account(0.0, 0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(1.0, 0.0).to_bits(), 0x7ff0_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(1.0, -0.0).to_bits(), 0xfff0_0000_0000_0000u64);
+        // NaN / ±Inf 输入回落 0.0。
+        assert_eq!(v617_pace_per_account(f64::NAN, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(1.0, f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(f64::INFINITY, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(1.0, f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_pace_per_account(f64::NEG_INFINITY, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式循环对照（有限值、正除数，与调用方 n >= 1 一致）。
+        for &(used, n) in &[
+            (0.0_f64, 1.0_f64),
+            (-0.0, 2.0),
+            (1.0, 1.0),
+            (100.0, 4.0),
+            (3.5, 2.0),
+            (7.0, 5.0),
+            (1e300, 12.0),
+            (1e-300, 7.0),
+            (f64::MIN_POSITIVE, 4.0),
+            (f64::MAX, 4.0),
+        ] {
+            let old = used / n;
+            assert_eq!(v617_pace_per_account(used, n).to_bits(), old.to_bits(), "used={used} n={n}");
         }
     }
 }

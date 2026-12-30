@@ -82,6 +82,7 @@
 //! - v0.2.614：低风险纯重构（1 处，2026-12-31）—— 卡片（card）悬停描边强调色混比 alpha（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参）抽为纯函数 `v614_card_bd_mix_f`：深色基底 0.55 / 浅色基底 0.45 乘缓动值 hv，按旧内联 `(if dark { 0.55_f32 } else { 0.45_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3e8c_cccd；浅 hv=0.5 → 0x3e66_6666；深 hv=1.0 → 0x3f0c_cccd；浅 hv=1.0 → 0x3ee6_6666；−0.0 保持旧式 0x80000000 符号位；有限极值 hv=f32::MAX：深 0x7f0c_cccc / 浅 0x7ee6_6665，hv=f32::MIN：深 0xff0c_cccc / 浅 0xfee6_6665，乘积仍有限，逐位一致）；定义第 6497 行、调用点第 3146 行（1 处）、测试 `v614_card_bd_mix_f_branches` 第 15479 行（fn 第 15480 行）（mod tests 末尾，新增 1 个 #[test]：68 → 69）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.615：低风险纯重构（1 处，2026-12-31）—— KPI 瓦片（kpi）悬停左上强调色余光混比（f32，作为 `glass_corner_grad(r, cr, tint, ...)` 的淡染入参）抽为纯函数 `v615_kpi_corner_f`：深色基底 0.13 / 增益 0.07，浅色基底 0.095 / 增益 0.055 乘缓动值 hv，按旧内联 `(if dark { 0.13_f32 } else { 0.095_f32 }) + (if dark { 0.07_f32 } else { 0.055_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3e28_f5c2；浅 hv=0.5 → 0x3dfa_e148；深 hv=1.0 → 0x3e4c_cccc；浅 hv=1.0 → 0x3e19_999a；−0.0 得旧式基底 0x3e05_1eb8 / 0x3dc2_8f5c；有限极值 hv=f32::MAX：深 0x7d8f_5c28 / 浅 0x7d61_47ad，hv=f32::MIN：深 0xfd8f_5c28 / 浅 0xfd61_47ad，乘积仍有限，逐位一致）；定义第 6520 行、调用点第 3265 行（1 处）、测试 `v615_kpi_corner_f_branches` 第 15555 行（fn 第 15556 行）（mod tests 末尾，新增 1 个 #[test]：69 → 70）。常规有限输入逐位一致、退化输入有意加固：hv 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / tooltip 文案与布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.616：低风险纯重构（1 处，2026-12-31）—— 紧凑指标小瓦片（micro_tile）悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(ui.painter(), r, cr, dark, ...)` 的 alpha 入参）抽为纯函数 `v616_micro_tile_top_f`：固定基底 0.8 加 0.15 乘缓动值 hv，按旧内联 `0.8 + 0.15 * hv` 逐位一致（to_bits：hv=0.0 → 0x3f4c_cccd；hv=0.1 → 0x3f50_a3d7；hv=0.25 → 0x3f56_6667；hv=0.5 → 0x3f60_0000；hv=0.7 → 0x3f67_ae15；hv=0.999 → 0x3f73_295f；hv=1.0 → 0x3f73_3334；−0.0 得旧式基底 0x3f4c_cccd 逐位一致；有限极值 hv=f32::MAX → 0x7e19_9999 / hv=f32::MIN → 0xfe19_9999，乘积仍有限，逐位一致）；定义第 6521 行、调用点第 3360 行（1 处）、测试 `v616_micro_tile_top_f_branches` 第 15628 行（fn 第 15629 行）（mod tests 末尾，新增 1 个 #[test]：70 → 71）。常规有限输入逐位一致、退化输入有意加固：hv 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / tooltip 文案与布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.617：低风险纯重构（1 处，2026-12-31）—— 信息芯片（kv）悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(ui.painter(), r, 8, dark, ...)` 的 alpha 入参）抽为纯函数 `v617_infocard_top_f`：固定基底 0.55 加 0.35 乘缓动值 hv，按旧内联 `0.55 + 0.35 * hv` 逐位一致（to_bits：hv=0.0 → 0x3f0c_cccd；hv=0.1 → 0x3f15_c290；hv=0.25 → 0x3f23_3333；hv=0.5 → 0x3f39_999a；hv=0.7 → 0x3f4b_851f；hv=0.999 → 0x3f66_4f76；hv=1.0 → 0x3f66_6666；−0.0 得旧式基底 0x3f0c_cccd 逐位一致；有限极值 hv=f32::MAX → 0x7eb3_3332 / hv=f32::MIN → 0xfeb3_3332，乘积仍有限，逐位一致）；定义第 6565 行、调用点第 4247 行（1 处）、测试 `v617_infocard_top_f_branches` 第 15682 行（fn 第 15683 行）（mod tests 末尾，新增 1 个 #[test]：71 → 72）。常规有限逐位一致、退化输入有意加固：hv 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -4242,7 +4243,8 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
         back.push(s);
     }
     ui.painter().set(slot, egui::Shape::Vec(back));
-    pt::top_hl(ui.painter(), r, 8, dark, 0.55 + 0.35 * hv);
+    // v0.2.617：信息芯片悬停顶部高光 alpha 走纯函数 v617_infocard_top_f（常规逐位一致，非有限回落 0）。
+    pt::top_hl(ui.painter(), r, 8, dark, v617_infocard_top_f(hv));
     if hv > 0.01 {
         ui.painter().rect(
             r,
@@ -6549,6 +6551,26 @@ fn v616_micro_tile_top_f(hv: f32) -> f32 {
     let r = 0.8_f32 + 0.15_f32 * hv;
     if !r.is_finite() {
         // v0.2.616：结果非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.617：信息芯片（kv）悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(ui.painter(), r, 8, dark, ...)` 的 alpha 入参）——
+/// 固定基底 0.55 加 0.35 乘缓动值 hv，按旧内联 `0.55 + 0.35 * hv` 逐位一致
+/// （to_bits：hv=0.0 → 0x3f0c_cccd；hv=0.1 → 0x3f15_c290；hv=0.25 → 0x3f23_3333；hv=0.5 → 0x3f39_999a；
+/// hv=0.7 → 0x3f4b_851f；hv=0.999 → 0x3f66_4f76；hv=1.0 → 0x3f66_6666；−0.0 得旧式基底 0x3f0c_cccd 逐位一致；
+/// 有限极值 hv=f32::MAX → 0x7eb3_3332 / hv=f32::MIN → 0xfeb3_3332，乘积仍有限，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）。
+fn v617_infocard_top_f(hv: f32) -> f32 {
+    if !hv.is_finite() {
+        // v0.2.617：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.617：基底加增益乘缓动值，与旧内联逐位一致。
+    let r = 0.55_f32 + 0.35_f32 * hv;
+    if !r.is_finite() {
+        // v0.2.617：结果非有限回落 0.0。
         return 0.0;
     }
     r
@@ -15655,5 +15677,37 @@ mod tests {
         assert_eq!(v616_micro_tile_top_f(f32::NAN).to_bits(), 0);
         assert_eq!(v616_micro_tile_top_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v616_micro_tile_top_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v617_infocard_top_f_branches() {
+        use super::v617_infocard_top_f;
+        // v617_infocard_top_f：常规 [0, 1] 有限 hv 与旧内联 `0.55 + 0.35 * hv` 逐位一致（to_bits）。
+        assert_eq!(v617_infocard_top_f(0.0).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v617_infocard_top_f(0.1).to_bits(), 0x3f15_c290);
+        assert_eq!(v617_infocard_top_f(0.25).to_bits(), 0x3f23_3333);
+        assert_eq!(v617_infocard_top_f(0.5).to_bits(), 0x3f39_999a);
+        assert_eq!(v617_infocard_top_f(0.7).to_bits(), 0x3f4b_851f);
+        assert_eq!(v617_infocard_top_f(0.999).to_bits(), 0x3f66_4f76);
+        assert_eq!(v617_infocard_top_f(1.0).to_bits(), 0x3f66_6666);
+        // −0.0 入参：0.35 乘 −0.0 得 −0.0，加基底后仍为基底（正）符号位不变。
+        assert_eq!(v617_infocard_top_f(-0.0).to_bits(), 0x3f0c_cccd);
+        // 与旧内联逐位对照（有限常规输入，不含会触发溢出的极值）。
+        for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+            let old = 0.55_f32 + 0.35_f32 * hv;
+            assert_eq!(v617_infocard_top_f(hv).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v617_infocard_top_f(4.0).to_bits(), 0x3ff9_999a);
+        assert_eq!(v617_infocard_top_f(-1.0).to_bits(), 0x3e4c_ccce);
+        assert_eq!(v617_infocard_top_f(1e38).to_bits(), 0x7dd2_a609);
+        assert_eq!(v617_infocard_top_f(-1e38).to_bits(), 0xfdd2_a609);
+        assert_eq!(v617_infocard_top_f(f32::MAX).to_bits(), 0x7eb3_3332);
+        assert_eq!(v617_infocard_top_f(f32::MIN).to_bits(), 0xfeb3_3332);
+        assert_eq!(v617_infocard_top_f(f32::MIN_POSITIVE).to_bits(), 0x3f0c_cccd);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v617_infocard_top_f(f32::NAN).to_bits(), 0);
+        assert_eq!(v617_infocard_top_f(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v617_infocard_top_f(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

@@ -29,6 +29,7 @@
 //! - v0.2.614：`v578_health_factor_of` 的比率到权重曲线 `0.5 + 0.5 * ratio.clamp(-1.0, 1.0)` 抽离为纯函数 `v614_health_curve(ratio: f64) -> f64`（定义 L288，调用 L115，位于 `v578_health_factor_of` 内部）；clamp ±1 与常量逐位一致，NaN/±Inf 无 panic；测试 `v614_health_curve_branches_match_inline_and_edges`（`#[test]` L2380，函数 L2381），累计 43 → 44。
 //! - v0.2.615：`v578_health_factor_of` / `v579_smoothed_rate_lap` 的负计数归零守卫 `if v > 0.0 { v } else { 0.0 }`（两函数各对 `ok`/`fail` 共 4 处同式）抽离为纯函数 `v615_positive_or_zero(v: f64) -> f64`（定义 L297，调用 L108、L109、L131、L132）；正有限值原样、±0/负数回落 +0.0，NaN/±Inf 回落 +0.0（调用方仍保留 `is_finite` 前置守卫），逐位一致；测试 `v615_positive_or_zero_branches_match_inline_and_edges`（`#[test]` L2445，函数 L2446），累计 44 → 45。
 //! - v0.2.616：`v578_health_factor_of` 的健康比率 `(ok - fail) / ok.max(1.0)` 抽离为纯函数 `v616_health_ratio(ok: f64, fail: f64) -> f64`（定义 L309，调用 L113）；有限常规输入与旧内联逐位一致，任一输入非有限或结果非有限回落 `0.0`（随后 `v614_health_curve(0.0)` 仍为中性 `0.5`，与调用方旧回落同值）；测试 `v616_health_ratio_branches_match_inline_and_edges`（`#[test]` L2501，函数 L2502），累计 45 → 46。
+//! - v0.2.617：`v579_smoothed_rate_lap` 的平滑比率 `num / den` 抽离为纯函数 `v617_lap_rate(num: f64, den: f64) -> f64`（定义 L148，调用 L142）；有限常规输入（`den > 0.0`）与旧内联逐位一致（含 ±0 符号），任一输入非有限、`den <= 0.0` 或结果非有限回落中性 `0.6`（与调用方旧回落同值）；测试 `v617_lap_rate_branches_match_inline_and_edges`（`#[test]` L2568，函数 L2569），累计 46 → 47。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -134,6 +135,17 @@ fn v579_smoothed_rate_lap(ok: f64, fail: f64) -> f64 {
     let fail = v615_positive_or_zero(fail);
     let num = ok + 1.8;
     let den = ok + fail + 3.0;
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return 0.6;
+    }
+    // v0.2.617：平滑比率除法抽离为纯函数 v617_lap_rate（常规有限输入逐位一致）。
+    v617_lap_rate(num, den)
+}
+
+/// v0.2.617：`v579_smoothed_rate_lap` 的平滑比率 `num / den` 抽离（纯函数）。
+/// 有限常规输入（`num` 有限、`den > 0.0` 有限）与旧内联式 `num / den` 逐位一致（含 ±0 符号保留）；
+/// 任一输入非有限、`den <= 0.0` 或结果非有限回落中性 `0.6`（与调用方旧回落同值）。
+fn v617_lap_rate(num: f64, den: f64) -> f64 {
     if !num.is_finite() || !den.is_finite() || den <= 0.0 {
         return 0.6;
     }
@@ -2550,5 +2562,51 @@ mod tests {
         // 调用方口径一致：健康因子常规值不变，NaN 回落 0.5。
         assert_eq!(super::v578_health_factor_of(3.0, 1.0).to_bits(), 0x3fea_aaaa_aaaa_aaaau64);
         assert_eq!(super::v578_health_factor_of(f64::NAN, 1.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+    }
+
+    // ---- v0.2.617：平滑比率除法抽离 v617_lap_rate ----
+    #[test]
+    fn v617_lap_rate_branches_match_inline_and_edges() {
+        use super::v617_lap_rate;
+
+        // 常规有限值：num / den。
+        assert_eq!(v617_lap_rate(1.8, 3.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(2.8, 4.0).to_bits(), 0x3fe6_6666_6666_6666u64);
+        assert_eq!(v617_lap_rate(3.0, 4.0).to_bits(), 0x3fe8_0000_0000_0000u64);
+        assert_eq!(v617_lap_rate(7.0, 5.0).to_bits(), 0x3ff6_6666_6666_6666u64);
+        assert_eq!(v617_lap_rate(-1.8, 3.0).to_bits(), 0xbfe3_3333_3333_3333u64);
+        // ±0 保留符号。
+        assert_eq!(v617_lap_rate(0.0, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v617_lap_rate(-0.0, 1.0).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极值。
+        assert_eq!(v617_lap_rate(f64::MIN_POSITIVE, 1.0).to_bits(), 0x0010_0000_0000_0000u64);
+        assert_eq!(v617_lap_rate(f64::MAX, 1.0).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v617_lap_rate(0.0, f64::MIN_POSITIVE).to_bits(), 0x0000_0000_0000_0000u64);
+        // 非有限输入 / den <= 0.0：回落中性 0.6（与 1.8/3.0 同位）。
+        assert_eq!(v617_lap_rate(f64::NAN, 1.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(1.0, f64::NAN).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(f64::INFINITY, 1.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(1.0, f64::INFINITY).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(f64::NEG_INFINITY, 1.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(1.0, 0.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(v617_lap_rate(1.0, -1.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        // 与旧内联式循环对照（有限值、den > 0.0）。
+        for &(num, den) in &[
+            (1.8_f64, 3.0_f64),
+            (2.8, 4.0),
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (3.0, 4.0),
+            (7.0, 5.0),
+            (-1.0, 2.0),
+            (f64::MIN_POSITIVE, 1.0),
+            (f64::MAX, 1.0),
+        ] {
+            let old = num / den;
+            assert_eq!(v617_lap_rate(num, den).to_bits(), old.to_bits(), "num={num} den={den}");
+        }
+        // 调用方口径：平滑成功率常规值不变，NaN 回落 0.6。
+        assert_eq!(super::v579_smoothed_rate_lap(0.0, 0.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+        assert_eq!(super::v579_smoothed_rate_lap(f64::NAN, 0.0).to_bits(), 0x3fe3_3333_3333_3333u64);
     }
 }
