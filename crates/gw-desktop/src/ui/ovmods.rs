@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.621：图表第一百二十五轮低风险打磨（复核 v0.2.620 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.620 未回退：v620_hero_bp_budget（现 L3206）仍在原位、行为不变，调用表达式未变（现 L1048）；
+//! - health 模式轨道底色混色权重抽成纯函数 v621_health_track_k（L3224，调用点 L4466，health 模式轨内），替换旧内联
+//!   `if dark { 0.07 } else { 0.045 }`：
+//!   深色恒 0.07（0x3d8f_5c29）、浅色恒 0.045（0x3d38_51ec）（按主题选底色，用于 pt::mix(col.surface, col.ink, k)）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v621_health_track_k_branches（#[test] L8860 / fn L8861），覆盖常规与旧内联循环对照；测试数 105 -> 106。
 //! v0.2.620：图表第一百二十四轮低风险打磨（复核 v0.2.619 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.619 未回退：v619_ops_tile_h（现 L3157）仍在原位、行为不变，调用表达式未变（现 L1860）；
 //! - hero 号池胶囊文案预算抽成纯函数 v620_hero_bp_budget（L3199，调用点 L1041），替换旧内联
@@ -3211,6 +3218,13 @@ fn v620_hero_bp_budget(bp_avail: f32) -> f32 {
     if b.is_finite() { b } else { 0.0f32 }
 }
 
+/// v0.2.621：health 模式轨道底色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.07、浅色恒 0.045（与旧内联 `if dark { 0.07 } else { 0.045 }` 逐位一致，用于 pt::mix(col.surface, col.ink, k)）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v621_health_track_k(dark: bool) -> f32 {
+    if dark { 0.07f32 } else { 0.045f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4448,7 +4462,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let pill_w = pt::tw(p, &pill_txt, &pf) + 20.0;
     head_pill(p, col, &app.grads.pct_pill, r.max.x - 2.0, r.min.y + 4.0, r.min.x + 2.0, &pill_txt, pill_fg);
     let modes: [(&str, &str); 3] = [("ring", "环形"), ("bar", "条形"), ("detail", "明细")];
-    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
+    // v0.2.621：health 模式轨底色混色权重走纯函数 v621_health_track_k（无浮点输入、无退化分支，恒逐位一致）。
+    let track_fill = pt::mix(col.surface, col.ink, v621_health_track_k(dark));
     let m_inset = 3.0;
     let m_gap = 2.0;
     let mf = pt::ui_font(11.0);
@@ -8839,6 +8854,21 @@ mod tests {
             let old = (bp_avail - 30.0f32).max(0.0f32);
             assert_eq!(v620_hero_bp_budget(bp_avail).to_bits(), old.to_bits());
             i += 1;
+        }
+    }
+
+    #[test]
+    fn v621_health_track_k_branches() {
+        // v621_health_track_k：旧内联 if dark { 0.07 } else { 0.045 }（numpy.float32 实算位型）；无浮点输入、无退化分支：
+        // 深色 → 0.07（0x3d8f_5c29）；浅色 → 0.045（0x3d38_51ec）。
+        assert_eq!(v621_health_track_k(true).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v621_health_track_k(false).to_bits(), 0x3d38_51ec);
+        // 与旧内联逐位一致（深 / 浅双分支循环对照）。
+        for dark in [false, true] {
+            let old = if dark { 0.07f32 } else { 0.045f32 };
+            assert_eq!(v621_health_track_k(dark).to_bits(), old.to_bits());
+            assert!(v621_health_track_k(dark).is_finite());
+            assert_eq!(v621_health_track_k(dark).is_sign_positive(), true);
         }
     }
 }

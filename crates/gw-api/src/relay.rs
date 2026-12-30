@@ -54,6 +54,10 @@
 //! 抽成纯函数 `v620_fallback_timeout_secs(fallback_timeout: Option<u64>, upstream_stream: bool) -> u64`（定义 L313，调用 L2702）；
 //! `Some(v)` 原样返回（含 0 与 `u64::MAX`），`None` 时流式 120 秒 / 非流式 150 秒，纯 `Option<u64>`+`bool` 分支逐位一致；新增单测
 //! `v620_fallback_timeout_secs_branches_match_inline_and_edges`（`#[test]` L6038，函数 L6039），测试数 80 -> 81。
+//! - v0.2.621：`StreamMem::finish` 的生成耗时 `total_ms.saturating_sub(ttft_ms)` 抽成纯函数
+//! `v621_gen_ms_elapsed(total_ms: u64, ttft_ms: u64) -> u64`（定义 L333，调用 L677）；
+//! `total >= ttft` 取差值、`total < ttft`（含 0 / `u64::MAX` 反向）饱和为 0，纯 `u64` 饱和减法无溢出，逐位一致；新增单测
+//! `v621_gen_ms_elapsed_branches_match_inline_and_edges`（`#[test]` L6078，函数 L6079），测试数 81 -> 82。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -321,6 +325,13 @@ fn v620_fallback_timeout_secs(fallback_timeout: Option<u64>, upstream_stream: bo
             }
         }
     }
+}
+
+/// v0.2.621：`StreamMem::finish` 的生成耗时 `total_ms.saturating_sub(ttft_ms)` 抽离为纯函数。
+/// `total_ms >= ttft_ms` 时返回差值，`total_ms < ttft_ms`（含首字为 0 / `u64::MAX`）饱和为 0。
+/// 与旧内联式 `total_ms.saturating_sub(ttft_ms)` 逐位一致；全程 `u64` 饱和减法，无溢出、无非有限值（NaN/Inf）路径。
+fn v621_gen_ms_elapsed(total_ms: u64, ttft_ms: u64) -> u64 {
+    total_ms.saturating_sub(ttft_ms)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -662,7 +673,8 @@ impl StreamMem {
         self.done = true;
         let total_ms = self.started.elapsed().as_millis() as u64;
         let ttft_ms = self.ttft_ms;
-        let gen_ms = total_ms.saturating_sub(ttft_ms);
+        // v0.2.621：生成耗时走纯函数 v621_gen_ms_elapsed（饱和减法，逐位一致）。
+        let gen_ms = v621_gen_ms_elapsed(total_ms, ttft_ms);
         let (pt, ct, cached, tk) = (self.pt, self.ct, self.cached, self.tk);
         // v0.2.598：内联式抽成 v598_gen_tps（常规有限输入逐位一致）。
         let gen_tps = v598_gen_tps(ct, gen_ms);
@@ -6059,6 +6071,49 @@ mod tests {
                     "ov={ov:?} upstream_stream={upstream_stream}"
                 );
             }
+        }
+    }
+
+    // ---- v0.2.621：生成耗时饱和减法抽离 v621_gen_ms_elapsed ----
+    #[test]
+    fn v621_gen_ms_elapsed_branches_match_inline_and_edges() {
+        use super::v621_gen_ms_elapsed;
+
+        // 常规：total >= ttft 取差值，total < ttft 饱和为 0。
+        assert_eq!(v621_gen_ms_elapsed(0, 0), 0);
+        assert_eq!(v621_gen_ms_elapsed(0, 1), 0);
+        assert_eq!(v621_gen_ms_elapsed(1, 0), 1);
+        assert_eq!(v621_gen_ms_elapsed(1, 1), 0);
+        assert_eq!(v621_gen_ms_elapsed(800, 120), 680);
+        assert_eq!(v621_gen_ms_elapsed(120, 800), 0);
+        // 极值。
+        assert_eq!(v621_gen_ms_elapsed(u64::MAX, 0), u64::MAX);
+        assert_eq!(v621_gen_ms_elapsed(u64::MAX, 1), u64::MAX - 1);
+        assert_eq!(v621_gen_ms_elapsed(u64::MAX, u64::MAX), 0);
+        assert_eq!(v621_gen_ms_elapsed(0, u64::MAX), 0);
+        assert_eq!(v621_gen_ms_elapsed(u64::MAX - 1, u64::MAX), 0);
+        assert_eq!(v621_gen_ms_elapsed(u64::MAX, u64::MAX - 1), 1);
+        // 与旧内联式循环对照。
+        for &(total_ms, ttft_ms) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (680, 680),
+            (800, 120),
+            (120, 800),
+            (123_456_789, 1_234),
+            (u64::MAX, 0),
+            (u64::MAX, u64::MAX),
+            (0, u64::MAX),
+            (u64::MAX - 1, u64::MAX),
+        ] {
+            let old = total_ms.saturating_sub(ttft_ms);
+            assert_eq!(
+                v621_gen_ms_elapsed(total_ms, ttft_ms),
+                old,
+                "total_ms={total_ms} ttft_ms={ttft_ms}"
+            );
         }
     }
 }

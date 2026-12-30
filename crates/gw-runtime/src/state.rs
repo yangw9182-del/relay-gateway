@@ -39,6 +39,10 @@
 //! 抽成纯函数 `v620_model_bad_prune_over_cap(len: usize) -> bool`（定义 L190，调用 L454，替换旧内联 `if g.len() > 64 {`）；
 //! 0..=64 → false，>= 65（含 `usize::MAX`）→ true，纯 usize 比较无溢出，逐位一致；新增单测
 //! `v620_model_bad_prune_over_cap_branches_match_inline_and_edges`（`#[test]` L2719，函数 L2720），测试数 49 -> 50。
+//! - v0.2.621：`GroupState::mark_gm_dead` 的截止时刻 `now.saturating_add(ttl_secs.saturating_mul(1000))`
+//! 抽成纯函数 `v621_gm_dead_until(now: u64, ttl_secs: u64) -> u64`（定义 L201，调用 L711）；
+//! 乘 1000 与相加均饱和（`ttl_secs = u64::MAX` / `now` 近 `u64::MAX` 不回绕），全 u64 范围无溢出，逐位一致；新增单测
+//! `v621_gm_dead_until_branches_match_inline_and_edges`（`#[test]` L2754，函数 L2755），测试数 50 -> 51。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -189,6 +193,14 @@ fn v619_ms_to_secs_floor(ms: u64) -> u64 {
 /// 与旧内联式逐位一致；纯 `usize` 整数比较，不参与算术，无溢出、无非有限值（NaN/Inf）路径。
 fn v620_model_bad_prune_over_cap(len: usize) -> bool {
     len > 64
+}
+
+/// v0.2.621：`GroupState::mark_gm_dead` 的截止时刻（毫秒）：`now + ttl_secs * 1000`，乘法与加法均饱和。
+/// `ttl_secs = 0` 得 `now`；`ttl_secs = u64::MAX` 或 `now` 近 `u64::MAX` 时饱和为 `u64::MAX`，不溢出、不回绕。
+/// 与旧内联式 `now.saturating_add(ttl_secs.saturating_mul(1000))` 逐位一致；纯 `u64` 饱和运算，无非有限值（NaN/Inf）路径。
+fn v621_gm_dead_until(now: u64, ttl_secs: u64) -> u64 {
+    // v0.2.621：秒级 TTL 转毫秒并饱和加到 now。
+    now.saturating_add(ttl_secs.saturating_mul(1000))
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -695,7 +707,8 @@ impl GroupState {
         if v610_gm_dead_prune_over_cap(g.len()) {
             g.retain(|_, u| *u > now);
         }
-        g.insert(mk.clone(), now.saturating_add(ttl_secs.saturating_mul(1000)));
+        // v0.2.621：截止时刻走纯函数 v621_gm_dead_until（饱和乘加，逐位一致）。
+        g.insert(mk.clone(), v621_gm_dead_until(now, ttl_secs));
         // v0.2.543：上限兜底。128 条全部未过期时 retain 不会缩小 map；
         // 按「最早到期、同到期按 key 升序」确定性淘汰其它项（保留刚写入项）。
         const GM_DEAD_MAX: usize = 128;
@@ -2734,6 +2747,45 @@ mod tests {
         for len in [0usize, 1, 2, 64, 65, 66, 128, 100_000, usize::MAX - 1, usize::MAX] {
             let old = len > 64;
             assert_eq!(v620_model_bad_prune_over_cap(len), old, "len={len}");
+        }
+    }
+
+    // ---- v0.2.621：gm_dead 截止时刻饱和乘加抽离 v621_gm_dead_until ----
+    #[test]
+    fn v621_gm_dead_until_branches_match_inline_and_edges() {
+        use super::v621_gm_dead_until;
+
+        // 常规：now + ttl_secs * 1000。
+        assert_eq!(v621_gm_dead_until(0, 0), 0);
+        assert_eq!(v621_gm_dead_until(0, 1), 1_000);
+        assert_eq!(v621_gm_dead_until(1_000_000, 30), 1_030_000);
+        assert_eq!(v621_gm_dead_until(1_000_000, 0), 1_000_000);
+        assert_eq!(v621_gm_dead_until(123_456_789_000, 3_600), 123_460_389_000);
+        // 极值：乘法饱和与加法饱和。
+        assert_eq!(v621_gm_dead_until(0, u64::MAX), u64::MAX);
+        assert_eq!(v621_gm_dead_until(u64::MAX, 0), u64::MAX);
+        assert_eq!(v621_gm_dead_until(u64::MAX, 1), u64::MAX);
+        assert_eq!(v621_gm_dead_until(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(v621_gm_dead_until(u64::MAX - 1_000, 1), u64::MAX);
+        assert_eq!(v621_gm_dead_until(u64::MAX - 999, 1), u64::MAX);
+        assert_eq!(v621_gm_dead_until(u64::MAX - 1_001, 1), u64::MAX - 1);
+        // 与旧内联式循环对照。
+        for &(now, ttl_secs) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (1_000_000, 30),
+            (1_000_000, 0),
+            (1_700_000_000_000, 120),
+            (0, u64::MAX),
+            (u64::MAX, 0),
+            (u64::MAX, 1),
+            (u64::MAX, u64::MAX),
+            (u64::MAX - 1_000, 1),
+            (u64::MAX - 999, 1),
+            (u64::MAX - 1_001, 1),
+        ] {
+            let old = now.saturating_add(ttl_secs.saturating_mul(1000));
+            assert_eq!(v621_gm_dead_until(now, ttl_secs), old, "now={now} ttl_secs={ttl_secs}");
         }
     }
 }

@@ -64,6 +64,11 @@
 //! 抽成纯函数 `v620_overview_route_keep(lite: bool) -> usize`（定义 L416，调用 L1618、L1698）；`true` → 12，`false` → 200，
 //! 纯 `bool` 分支无溢出、无非有限值路径，逐位一致；新增单测 `v620_overview_route_keep_branches_match_inline_and_edges`
 //! （`#[test]` L10720，函数 L10721），测试数 86 -> 87。
+//! - v0.2.621：`POST /api/checkin/rescue/config` 的单日上限钳位 `v.clamp(1, 500)`（`register_per_day` 与
+//! `renew_per_day` 两处同式内联）抽成纯函数 `v621_rescue_per_day(v: u64) -> u64`（定义 L432，调用 L4343、L4346）；
+//! 0 → 1、1..=500 原值、>= 501（含 `u64::MAX`）封顶 500，纯 `u64` 比较不参与算术、无溢出、无非有限值路径，逐位一致；
+//! 新增单测 `v621_rescue_per_day_branches_match_inline_and_edges`
+//! （`#[test]` L10750，函数 L10751），测试数 87 -> 88。
 
 use std::collections::HashMap;
 
@@ -419,6 +424,14 @@ fn v620_overview_route_keep(lite: bool) -> usize {
     } else {
         200
     }
+}
+
+/// v0.2.621：`POST /api/checkin/rescue/config` 的单日上限钳位（纯函数）：`v.clamp(1, 500)`。
+/// 0 → 1，1..=500 原值返回，>= 501（含 `u64::MAX`）封顶 500；`register_per_day` / `renew_per_day` 两处共用。
+/// 与旧内联式 `v.clamp(1, 500)` 逐位一致；纯 `u64` 整数比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v621_rescue_per_day(v: u64) -> u64 {
+    // v0.2.621：单日注册/续费上限钳到 [1, 500]。
+    v.clamp(1, 500)
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -4326,9 +4339,11 @@ pub async fn set_rescue_config(
         if let Some(o) = cur.as_object_mut() {
             if let Some(v) = b.rescue { o.insert("rescue".into(), Value::Bool(v)); }
             if let Some(v) = b.register { o.insert("register".into(), Value::Bool(v)); }
-            if let Some(v) = b.register_per_day { o.insert("register_per_day".into(), json!(v.clamp(1, 500))); }
+            // v0.2.621：单日上限钳位走纯函数 v621_rescue_per_day（逐位一致）。
+            if let Some(v) = b.register_per_day { o.insert("register_per_day".into(), json!(v621_rescue_per_day(v))); }
             if let Some(v) = b.renew_keys { o.insert("renew_keys".into(), Value::Bool(v)); }
-            if let Some(v) = b.renew_per_day { o.insert("renew_per_day".into(), json!(v.clamp(1, 500))); }
+            // v0.2.621：单日上限钳位走纯函数 v621_rescue_per_day（逐位一致）。
+            if let Some(v) = b.renew_per_day { o.insert("renew_per_day".into(), json!(v621_rescue_per_day(v))); }
         }
         *out2.lock() = cur.clone();
         c.checkin_auto = Some(cur);
@@ -10728,6 +10743,29 @@ mod tests {
         for &lite in &[true, false] {
             let old = if lite { 12 } else { 200 };
             assert_eq!(v620_overview_route_keep(lite), old, "lite={lite}");
+        }
+    }
+
+    // ---- v0.2.621：单日注册/续费上限钳位抽离 v621_rescue_per_day ----
+    #[test]
+    fn v621_rescue_per_day_branches_match_inline_and_edges() {
+        use super::v621_rescue_per_day;
+
+        // 0 抬到 1，1..=500 原值，>= 501 封顶 500。
+        assert_eq!(v621_rescue_per_day(0), 1);
+        assert_eq!(v621_rescue_per_day(1), 1);
+        assert_eq!(v621_rescue_per_day(2), 2);
+        assert_eq!(v621_rescue_per_day(499), 499);
+        assert_eq!(v621_rescue_per_day(500), 500);
+        assert_eq!(v621_rescue_per_day(501), 500);
+        assert_eq!(v621_rescue_per_day(1_000), 500);
+        // 极值。
+        assert_eq!(v621_rescue_per_day(u64::MAX - 1), 500);
+        assert_eq!(v621_rescue_per_day(u64::MAX), 500);
+        // 与旧内联式循环对照。
+        for v in [0u64, 1, 2, 3, 250, 499, 500, 501, 502, 100_000, u64::MAX - 1, u64::MAX] {
+            let old = v.clamp(1, 500);
+            assert_eq!(v621_rescue_per_day(v), old, "v={v}");
         }
     }
 }

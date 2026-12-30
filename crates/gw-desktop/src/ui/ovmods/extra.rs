@@ -79,6 +79,7 @@
 //! - v0.2.617：低风险纯重构（1 处，2026-12-31）—— 未选中模式项悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, ir, pt::R_SMALL, dark, ...)` 的 alpha 入参）抽为纯函数 `v617_mode_top_f`：固定基底 0.45 乘缓动值 hv，按旧内联 `0.45 * hv` 逐位一致（to_bits：hv=0.0 → 0x0000_0000；hv=0.1 → 0x3d38_51eb；hv=0.25 → 0x3de6_6666；hv=0.5 → 0x3e66_6666；hv=0.7 → 0x3ea1_47ae；hv=0.999 → 0x3ee6_2b6b；hv=1.0 → 0x3ee6_6666；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX → 0x7ee6_6665 / hv=f32::MIN → 0xfee6_6665，乘积仍有限，逐位一致）；定义第 3267 行、调用点第 207 行（1 处）、测试 `v617_mode_top_f_branches` 第 5915 行（fn 第 5916 行）（mod tests 末尾，新增 1 个 #[test]：70 → 71）。常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.618：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章（ckb_fx 悬停）柔光外扩 alpha（f32，作为 `pt::glow(p, rr, 7, fg, ..., 6)` 的 alpha 入参）抽为纯函数 `v618_ckb_glow_f`：固定基底 0.16 乘悬停 / 按压合成系数 k，按旧内联 `0.16 * k` 逐位一致（to_bits：k=0.5 → 0x3da3_d70a；k=1.0 → 0x3e23_d70a；−0.0 保持旧式 0x8000_0000 符号位；有限极值 k=f32::MAX → 0x7e23_d709 / k=f32::MIN → 0xfe23_d709，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：k 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 3289 行、调用点第 1565 行（1 处）、测试 `v618_ckb_glow_f_branches` 第 5969 行（fn 第 5970 行）（mod tests 末尾，新增 1 个 #[test]：71 → 72）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.619：低风险纯重构（1 处，2026-12-31）—— 概览链接悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, lr, 5, dark, ...)` 的 alpha 入参）抽为纯函数 `v619_link_top_f`：固定基底 0.85 乘缓动值 hv 再乘按压系数 press_k，按旧内联左结合 `0.85 * hv * press_k` 逐位一致（to_bits：hv=0.5 / press_k=1.0 → 0x3ed9_999a；hv=1.0 / press_k=1.0 → 0x3f59_999a；hv=1.0 / press_k=0.5 → 0x3ed9_999a；hv=1.0 / press_k=0.65 → 0x3f0d_70a4；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX / press_k=1.0 → 0x7f59_9999；hv=f32::MAX / press_k=4.0 与 press_k=f32::MAX 最终乘积溢出时有意回落 0.0）；定义第 3312 行、调用点第 286 行（1 处）、测试 `v619_link_top_f_branches` 第 6029 行（fn 第 6030 行）（mod tests 末尾，新增 1 个 #[test]：72 → 73）。常规有限输入逐位一致、退化输入有意加固：hv / press_k 非有限或中间 / 最终乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.621：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章（ckb_fx）悬停 / 按压合成缓动系数 k（f32，作为 `v618_ckb_glow_f(k)` / `v613_ckb_ring_f(k)` / `v615_ckb_top_f(k)` 的入参）抽为纯函数 `v621_ckb_fade_f`：悬停缓动值 hv 乘 `1.0 − 0.35 × prs`（按压缓动值 prs），按旧内联 `hv * (1.0 - 0.35 * prs)` 逐位一致（to_bits：hv=0.5 / prs=0.0 → 0x3f00_0000；hv=0.5 / prs=0.5 → 0x3ed3_3333；hv=0.5 / prs=1.0 → 0x3ea6_6666；hv=1.0 / prs=0.5 → 0x3f53_3333；hv=1.0 / prs=1.0 → 0x3f26_6666；hv=0.7 / prs=0.3 → 0x3f20_624d；hv=0.1 / prs=0.5 → 0x3da8_f5c3；hv=0.25 / prs=1.0 → 0x3e26_6666；hv=0.999 / prs=0.5 → 0x3f52_fd22；hv=−0.0 / prs=0.0 → 0x8000_0000（保持旧式符号位）；hv=−0.0 / prs=1.0 → 0x8000_0000；hv=0.0 / prs=0.5 → 0x0000_0000；hv=4.0 / prs=1.0 → 0x4026_6666；hv=−1.0 / prs=1.0 → 0xbf26_6666；有限极值 hv=f32::MAX / prs=0.0 → 0x7f7f_ffff；hv=f32::MIN / prs=0.0 → 0xff7f_ffff；hv=f32::MAX / prs=0.5 → 0x7f53_3332；hv=f32::MIN / prs=1.0 → 0xff26_6665，逐位一致）；定义第 3363 行、调用点第 1566 行（1 处）、测试 `v621_ckb_fade_f_branches` 第 6157 行（fn 第 6158 行）（mod tests 末尾，新增 1 个 #[test]：74 → 75）。常规有限输入逐位一致、退化输入有意加固：hv / prs 任一非有限，或 0.35×prs、1.0−0.35×prs、乘积溢出为非有限（如 hv=f32::MAX / prs=f32::MAX → 旧式 −∞）时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.620：低风险纯重构（1 处，2026-12-31）—— 概览链接悬停下划线 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v620_link_ul_f`：固定基底 0.62 乘缓动值 hv，按旧内联 `0.62 * hv` 逐位一致（to_bits：hv=0.0 → 0x0000_0000；0.1 → 0x3d7d_f3b7；0.25 → 0x3e1e_b852；0.5 → 0x3e9e_b852；0.7 → 0x3ede_353f；0.999 → 0x3f1e_8fb0；1.0 → 0x3f1e_b852；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX → 0x7f1e_b851 / hv=f32::MIN → 0xff1e_b851，乘积仍有限，逐位一致）；定义第 3339 行、调用点第 291 行（1 处）、测试 `v620_link_ul_f_branches` 第 6101 行（fn 第 6102 行）（mod tests 末尾，新增 1 个 #[test]：73 → 74）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -1561,7 +1562,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("ckbhov"), held || ui.rect_contains_pointer(br), 0.12);
         let prs = ui.ctx().animate_bool_with_time(resp.id.with("ckbprs"), held, 0.08);
         if hv > 0.004 {
-            let k = hv * (1.0 - 0.35 * prs);
+            // v0.2.621：悬停 / 按压合成缓动系数走纯函数 v621_ckb_fade_f（常规逐位一致，非有限回落 0）。
+            let k = v621_ckb_fade_f(hv, prs);
             let fg = if dark { tone.c500() } else { tone.c600() };
             // 柔光外扩 1px：只加外圈光晕、不盖住徽章内文字；描边 / 顶部高光叠在徽章边框上，按压微收 0.6px。
             let rr = br.expand(1.0 - 1.6 * prs);
@@ -3345,6 +3347,28 @@ fn v620_link_ul_f(hv: f32) -> f32 {
     let r = 0.62_f32 * hv;
     if !r.is_finite() {
         // v0.2.620：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.621：签到概览脚注徽章（ckb_fx）悬停 / 按压合成缓动系数 k（f32，作为 `v618_ckb_glow_f(k)` / `v613_ckb_ring_f(k)` / `v615_ckb_top_f(k)` 的入参）——
+/// 悬停缓动值 hv 乘 `1.0 − 0.35 × prs`（按压缓动值 prs），按旧内联 `hv * (1.0 - 0.35 * prs)` 逐位一致
+/// （to_bits：hv=0.5 / prs=0.0 → 0x3f00_0000；prs=0.5 → 0x3ed3_3333；prs=1.0 → 0x3ea6_6666；hv=1.0 / prs=0.5 → 0x3f53_3333；
+/// hv=1.0 / prs=1.0 → 0x3f26_6666；hv=0.7 / prs=0.3 → 0x3f20_624d；hv=−0.0 / prs=0.0 → 0x8000_0000 保持旧式符号位；
+/// hv=0.0 / prs=0.5 → 0x0000_0000；hv=4.0 / prs=1.0 → 0x4026_6666；hv=−1.0 / prs=1.0 → 0xbf26_6666；
+/// 有限极值 hv=f32::MAX / prs=0.5 → 0x7f53_3332，hv=f32::MIN / prs=1.0 → 0xff26_6665，乘积仍有限，逐位一致）；
+/// 常规有限输入逐位一致、退化输入有意加固：hv / prs 任一非有限，或 0.35×prs、1.0−0.35×prs、乘积溢出为非有限时归 0.0
+/// （旧内联直接得 NaN / ±∞；如 hv=f32::MAX / prs=f32::MAX 旧式 −∞，此处有意归 0）。
+fn v621_ckb_fade_f(hv: f32, prs: f32) -> f32 {
+    if !hv.is_finite() || !prs.is_finite() {
+        // v0.2.621：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.621：悬停缓动乘（1 − 按压增益乘按压缓动），与旧内联逐位一致。
+    let r = hv * (1.0_f32 - 0.35_f32 * prs);
+    if !r.is_finite() {
+        // v0.2.621：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -6128,5 +6152,59 @@ mod tests {
         assert_eq!(v620_link_ul_f(f32::NAN).to_bits(), 0);
         assert_eq!(v620_link_ul_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v620_link_ul_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v621_ckb_fade_f_branches() {
+        use super::v621_ckb_fade_f;
+        // v621_ckb_fade_f：常规 [0, 1] 有限 hv / prs 与旧内联 `hv * (1.0 - 0.35 * prs)` 逐位一致（to_bits）。
+        assert_eq!(v621_ckb_fade_f(0.5_f32, 0.0_f32).to_bits(), 0x3f00_0000);
+        assert_eq!(v621_ckb_fade_f(0.5_f32, 0.5_f32).to_bits(), 0x3ed3_3333);
+        assert_eq!(v621_ckb_fade_f(0.5_f32, 1.0_f32).to_bits(), 0x3ea6_6666);
+        assert_eq!(v621_ckb_fade_f(1.0_f32, 0.0_f32).to_bits(), 0x3f80_0000);
+        assert_eq!(v621_ckb_fade_f(1.0_f32, 0.5_f32).to_bits(), 0x3f53_3333);
+        assert_eq!(v621_ckb_fade_f(1.0_f32, 1.0_f32).to_bits(), 0x3f26_6666);
+        assert_eq!(v621_ckb_fade_f(0.7_f32, 0.3_f32).to_bits(), 0x3f20_624d);
+        assert_eq!(v621_ckb_fade_f(0.1_f32, 0.5_f32).to_bits(), 0x3da8_f5c3);
+        assert_eq!(v621_ckb_fade_f(0.25_f32, 1.0_f32).to_bits(), 0x3e26_6666);
+        assert_eq!(v621_ckb_fade_f(0.999_f32, 0.5_f32).to_bits(), 0x3f52_fd22);
+        // −0.0 入参：hv=−0.0 且 1−0.35·prs > 0 时保持旧式 −0.0 符号位 0x8000_0000；hv=0.0 得全零。
+        assert_eq!(v621_ckb_fade_f(-0.0, 0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v621_ckb_fade_f(-0.0, 0.5).to_bits(), 0x8000_0000);
+        assert_eq!(v621_ckb_fade_f(-0.0, 1.0).to_bits(), 0x8000_0000);
+        assert_eq!(v621_ckb_fade_f(0.0, 0.5).to_bits(), 0x0000_0000);
+        assert_eq!(v621_ckb_fade_f(0.5, -0.0).to_bits(), 0x3f00_0000);
+        // 与旧内联逐位对照（有限常规输入）。
+        for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+            for &prs in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+                let old = hv * (1.0_f32 - 0.35_f32 * prs);
+                assert_eq!(v621_ckb_fade_f(hv, prs).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv / prs 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v621_ckb_fade_f(4.0, 1.0).to_bits(), 0x4026_6666);
+        assert_eq!(v621_ckb_fade_f(-1.0, 1.0).to_bits(), 0xbf26_6666);
+        assert_eq!(v621_ckb_fade_f(4.0, 0.0).to_bits(), 0x4080_0000);
+        assert_eq!(v621_ckb_fade_f(-1.0, 0.0).to_bits(), 0xbf80_0000);
+        assert_eq!(v621_ckb_fade_f(1e38, 0.5).to_bits(), 0x7e78_43af);
+        assert_eq!(v621_ckb_fade_f(-1e38, 0.5).to_bits(), 0xfe78_43af);
+        assert_eq!(v621_ckb_fade_f(f32::MAX, 0.0).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v621_ckb_fade_f(f32::MIN, 0.0).to_bits(), 0xff7f_ffff);
+        assert_eq!(v621_ckb_fade_f(f32::MAX, 0.5).to_bits(), 0x7f53_3332);
+        assert_eq!(v621_ckb_fade_f(f32::MIN, 0.5).to_bits(), 0xff53_3332);
+        assert_eq!(v621_ckb_fade_f(f32::MAX, 1.0).to_bits(), 0x7f26_6665);
+        assert_eq!(v621_ckb_fade_f(f32::MIN, 1.0).to_bits(), 0xff26_6665);
+        assert_eq!(v621_ckb_fade_f(f32::MIN_POSITIVE, 0.5).to_bits(), 0x0069_999a);
+        assert_eq!(v621_ckb_fade_f(f32::MIN_POSITIVE, 0.0).to_bits(), 0x0080_0000);
+        // 常规有限逐位一致、退化输入有意加固：中间 / 乘积溢出（f32::MAX × f32::MAX）归 0.0。
+        assert_eq!(v621_ckb_fade_f(f32::MAX, f32::MAX).to_bits(), 0);
+        assert_eq!(v621_ckb_fade_f(f32::MIN, f32::MAX).to_bits(), 0);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v621_ckb_fade_f(f32::NAN, 0.5).to_bits(), 0);
+        assert_eq!(v621_ckb_fade_f(0.5, f32::NAN).to_bits(), 0);
+        assert_eq!(v621_ckb_fade_f(f32::INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v621_ckb_fade_f(f32::NEG_INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v621_ckb_fade_f(0.5, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v621_ckb_fade_f(0.5, f32::NEG_INFINITY).to_bits(), 0);
     }
 }

@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.621：图表第一百二十五轮低风险打磨（复核 v0.2.620 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.620 未回退：v620_donut_hi_a（现 L5430）仍在原位、行为不变，调用表达式未变（现 L3184）；
+//! - 环形图（donut）中心微弱径向底光半径抽成纯函数 v621_donut_glow_r（L5466，调用点 L3084），替换旧内联
+//!   `(radius - sw * 0.5).max(0.0) * 0.86`：
+//!   先乘 sw × 0.5、再算 radius − half、再与 0.0 取大（−0.0 归 +0.0）、最后乘 0.86，次序与旧内联一致；
+//!   radius / sw 非有限、中间乘积 / 差 / 取大后 / 乘积非有限回落 0.0（旧式 NaN 透传进 circle_filled、±Inf 溢出或负半径）；
+//! - 新增测试 1 个 v621_donut_glow_r_branches（#[test] L9434 / fn L9435），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 109 -> 110。
 //! v0.2.620：图表第一百二十四轮低风险打磨（复核 v0.2.619 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.619 未回退：v619_donut_halo_base（现 L5382）仍在原位、行为不变，调用表达式未变（现 L3153）；v618_donut_dim_ca（现 L5348）仍在原位、行为不变，调用表达式未变（现 L3139）；
 //! - 环形图（donut）悬停段上弧受光高光透明度抽成纯函数 v620_donut_hi_a（L5422，调用点 L3176），替换旧内联
@@ -3073,7 +3080,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         p.circle_stroke(center, radius - sw * 0.5 + 0.6, Stroke::new(1.0, pt::a(Color32::WHITE, 0.55)));
     }
     // 中心微弱径向底光（用低透明圆近似，避免大额外径）
-    p.circle_filled(center, (radius - sw * 0.5).max(0.0) * 0.86, pt::a(col.ink, if dark { 0.035 } else { 0.025 }));
+    // v0.2.621：底光半径走纯函数 v621_donut_glow_r（常规有限输入逐位一致；非有限 / 溢出回落 0.0）。
+    p.circle_filled(center, v621_donut_glow_r(radius, sw), pt::a(col.ink, if dark { 0.035 } else { 0.025 }));
     // v0.2.517：内沿细刻度环（环内侧 1.5px 处 12 等分，每 3 格稍长，如仪表盘刻度）—— 仅在半径 ≥ 22px 且非极窄宿主时绘制，
     // 深色按 dark_boost 提亮、浅色更淡；极暗底上环形图内沿层次更明确，同时不触碰中心读数区域
     // （中心读数最宽到 0.90×(r-sw/2)，刻度起点收到 0.91×(r-sw/2) 以外；半径 < ~38px 时 r_in 不够长自动不画）。
@@ -5447,6 +5455,37 @@ fn v620_donut_hi_a(dark: bool, hw: f32, ca: f32) -> f32 {
     // v0.2.620：再乘 ca，乘积非有限回落 0.24。
     let a = hd * ca;
     if a.is_finite() { a } else { 0.24f32 }
+}
+
+/// v0.2.621：环形图（donut）中心微弱径向底光半径（纯逻辑，便于退化 / 非有限输入回归）——
+/// 先乘 sw × 0.5、再算 radius − half、再与 0.0 取大（−0.0 归 +0.0）、最后乘 0.86（0.86 = 0x3f5c_28f6），
+/// 与旧内联 `(radius - sw * 0.5).max(0.0) * 0.86` 次序逐项对应；
+/// radius / sw 非有限、中间乘积 / 差 / 取大后 / 乘积非有限回落 0.0（旧式 NaN 透传进 circle_filled、
+/// ±Inf 溢出得 ±Inf / 负半径）；常规有限输入（含 radius 50 / 56 / 28 / 22 / 6 与 sw 7 / 7.5 / 5.5 / 5 / 1、
+/// clamp 到 0 的 radius ≤ sw/2 与小半径、±0.0、负值、1e38 / f32::MAX / f32::MIN）与旧内联逐位一致。
+fn v621_donut_glow_r(radius: f32, sw: f32) -> f32 {
+    // v0.2.621：radius / sw 非有限回落 0.0。
+    if !radius.is_finite() || !sw.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.621：先乘 sw × 0.5，乘积非有限回落 0.0。
+    let half = sw * 0.5f32;
+    if !half.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.621：再算 radius − half，差非有限回落 0.0。
+    let d = radius - half;
+    if !d.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.621：与 0.0 取大（含 −0.0 归 +0.0），结果非有限回落 0.0。
+    let m = d.max(0.0f32) + 0.0f32;
+    if !m.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.621：最后乘 0.86，乘积非有限回落 0.0。
+    let a = m * 0.86f32;
+    if a.is_finite() { a } else { 0.0f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9389,6 +9428,97 @@ mod tests {
                 j += 1;
             }
             i += 1;
+        }
+    }
+
+    #[test]
+    fn v621_donut_glow_r_branches() {
+        use super::v621_donut_glow_r;
+        // v621_donut_glow_r：旧内联 `(radius - sw * 0.5).max(0.0) * 0.86`（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限 / 溢出回落 +0.0）：
+        // rad 50 / sw 7 → 39.99（0x421f_f5c3）；56 / 7.5 → 44.935（0x4233_bd71）；28 / 5.5 → 21.715（0x41ad_b852）；
+        // 22 / 5 → 16.77（0x4186_28f6）；6 / 1 → 4.73（0x4097_5c29）；5.5 / 11 → 差 0 夹 0（0x0000_0000）；
+        // 0 / 0、−0.0 / 0、0 / −0.0、−0.0 / −0.0 → +0.0；−5.5 / 11 → 夹 0；50 / 0 → 50 × 0.86 = 43.0（0x422c_0000）；
+        // 100 / −4 → 87.72（0x42af_70a4）；1e38 / 1 → 0x7e81_65ff；f32::MAX / 1 → 0x7f5c_28f5；f32::MIN / 1 → 夹 0；
+        // MAX / MAX → 0x7edc_28f5；MIN / MIN → 夹 0；MIN_POSITIVE / MIN_POSITIVE → 0x0037_0a3e；
+        // MIN_POSITIVE / 0 → 0x006e_147b；1.0 / 1e-45（最小次正规）→ 0x3f5c_28f6。
+        assert_eq!(v621_donut_glow_r(50.0, 7.0).to_bits(), 0x421f_f5c3);
+        assert_eq!(v621_donut_glow_r(56.0, 7.5).to_bits(), 0x4233_bd71);
+        assert_eq!(v621_donut_glow_r(28.0, 5.5).to_bits(), 0x41ad_b852);
+        assert_eq!(v621_donut_glow_r(22.0, 5.0).to_bits(), 0x4186_28f6);
+        assert_eq!(v621_donut_glow_r(6.0, 1.0).to_bits(), 0x4097_5c29);
+        assert_eq!(v621_donut_glow_r(5.5, 11.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(-0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(0.0, -0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(-0.0, -0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(-5.5, 11.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(50.0, 0.0).to_bits(), 0x422c_0000);
+        assert_eq!(v621_donut_glow_r(100.0, -4.0).to_bits(), 0x42af_70a4);
+        assert_eq!(v621_donut_glow_r(1e38, 1.0).to_bits(), 0x7e81_65ff);
+        assert_eq!(v621_donut_glow_r(f32::MAX, 1.0).to_bits(), 0x7f5c_28f5);
+        assert_eq!(v621_donut_glow_r(f32::MIN, 1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(f32::MAX, f32::MAX).to_bits(), 0x7edc_28f5);
+        assert_eq!(v621_donut_glow_r(f32::MIN, f32::MIN).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(f32::MIN_POSITIVE, f32::MIN_POSITIVE).to_bits(), 0x0037_0a3e);
+        assert_eq!(v621_donut_glow_r(f32::MIN_POSITIVE, 0.0).to_bits(), 0x006e_147b);
+        assert_eq!(v621_donut_glow_r(1.0, 1e-45).to_bits(), 0x3f5c_28f6);
+        // 差 / 乘积溢出（MAX / −MAX：差溢出为 +Inf）回落 +0.0（旧式 +Inf × 0.86）；+0.0 归 +0.0。
+        assert_eq!(v621_donut_glow_r(f32::MAX, -f32::MAX).to_bits(), 0x0000_0000);
+        assert_eq!(v621_donut_glow_r(f32::MIN, -f32::MAX).to_bits(), 0x0000_0000);
+        // 1e38 / −MAX：half = −1.7014117e38，差 2.7014117e38，乘 0.86 = 2.3232141e38 仍有限（与旧内联逐位一致）。
+        assert_eq!(v621_donut_glow_r(1e38, -f32::MAX).to_bits(), 0x7f2e_c77a);
+        // 非有限 radius / sw（NaN / ±Inf）一律回落 +0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v621_donut_glow_r(v, 7.0).to_bits(), 0x0000_0000);
+            assert_eq!(v621_donut_glow_r(50.0, v).to_bits(), 0x0000_0000);
+            assert_eq!(v621_donut_glow_r(v, v).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：rad ∈ [0.0, 120.0] 步进 1.5（81 档）× sw ∈ [0.0, 16.0] 步进 0.5（33 档），
+        // 旧式结果有限时逐位一致，否则新函数回落 +0.0 且恒有限。
+        let mut i = 0u32;
+        while i <= 80 {
+            let rad = i as f32 * 1.5f32;
+            let mut j = 0u32;
+            while j <= 32 {
+                let sw = j as f32 * 0.5f32;
+                let old = (rad - sw * 0.5f32).max(0.0f32) * 0.86f32;
+                let got = v621_donut_glow_r(rad, sw);
+                assert!(got.is_finite());
+                if old.is_finite() {
+                    assert_eq!(got.to_bits(), old.to_bits());
+                } else {
+                    assert_eq!(got.to_bits(), 0x0000_0000);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        // 极值 / 非有限抽查也走同一规则：旧内联结果有限逐位一致，否则 +0.0。
+        for (r, s) in [
+            (f32::MAX, 1.0f32),
+            (f32::MIN, 1.0f32),
+            (f32::MAX, f32::MAX),
+            (f32::MAX, -f32::MAX),
+            (f32::MIN, -f32::MAX),
+            (1e38, 1.0),
+            (1e38, -f32::MAX),
+            (f32::MAX, 0.0),
+            (f32::MAX, -0.0),
+            (f32::MAX, f32::MIN_POSITIVE),
+            (f32::MIN_POSITIVE, f32::MAX),
+            (-0.0, 7.0),
+            (7.0, -0.0),
+            (-0.0, -0.0),
+        ] {
+            let old = (r - s * 0.5f32).max(0.0f32) * 0.86f32;
+            let got = v621_donut_glow_r(r, s);
+            assert!(got.is_finite());
+            if old.is_finite() {
+                assert_eq!(got.to_bits(), old.to_bits());
+            } else {
+                assert_eq!(got.to_bits(), 0x0000_0000);
+            }
         }
     }
 

@@ -74,6 +74,10 @@
 //! 抽成纯函数 `v620_geo_region_label(cc: &str) -> &'static str`（定义 L1374，调用 L1015）；仅精确 `"CN"` → `"cn"`，
 //! 其余（含小写 `"cn"` / 空串 / 前后空白 / 多字节）→ `"foreign"`，纯切片比较无 f32 位型，逐位一致；新增单测
 //! `v620_geo_region_label_branches_match_inline_and_edges`（`#[test]` L3796，函数 L3797），测试数 36 -> 37。
+//! - v0.2.621：`normalize_import_scheme` 的小写协议名映射 `socks5`/`socks` → `socks5`、`socks4` → `socks4`、
+//! 其余 → `http` 抽成纯函数 `v621_import_scheme_from_lower(lower: &str) -> &'static str`（定义 L1308，调用 L1323）；
+//! 入参已由调用方 `trim_pool_text(proto).to_ascii_lowercase()` 归一，纯字符串精确匹配，逐位一致；新增单测
+//! `v621_import_scheme_from_lower_branches_match_inline_and_edges`（`#[test]` L3828，函数 L3829），测试数 37 -> 38。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1297,17 +1301,26 @@ fn strip_http_scheme_ci(s: &str) -> &str {
     }
 }
 
+/// v0.2.621：已转小写的导入协议名 → 本池 scheme 名（纯函数）：`socks5`/`socks` → `socks5`，
+/// `socks4` → `socks4`，其余（含空串/未知协议/大小写不符）一律回落 `http`。
+/// 与旧内联 `match trim_pool_text(proto).to_ascii_lowercase().as_str() { ... }` 的匹配分支逐位一致；
+/// 纯字符串精确匹配 + 静态字面量返回，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v621_import_scheme_from_lower(lower: &str) -> &'static str {
+    match lower {
+        "socks5" | "socks" => "socks5",
+        "socks4" => "socks4",
+        _ => "http",
+    }
+}
+
 /// v0.2.571：Python `proxy.db` 的 `protocol` 列归一到本池 scheme 名。
 ///
 /// 先 trim 首尾空白，再 ASCII 大小写不敏感匹配；`socks`/`socks5` → `socks5`，
 /// `socks4` → `socks4`，其余（含空串/未知协议）一律回落 `http`（与旧 `_ => "http"` 一致）。
 fn normalize_import_scheme(proto: &str) -> &'static str {
     // v0.2.576：先走 trim_pool_text（去空白 + 仅剥一层前导 BOM）；常规协议文本逐字节不变。
-    match trim_pool_text(proto).to_ascii_lowercase().as_str() {
-        "socks5" | "socks" => "socks5",
-        "socks4" => "socks4",
-        _ => "http",
-    }
+    // v0.2.621：映射分支走纯函数 v621_import_scheme_from_lower（逐位一致）。
+    v621_import_scheme_from_lower(trim_pool_text(proto).to_ascii_lowercase().as_str())
 }
 
 /// v0.2.538：把 Python 池里的延迟（秒，f64）换成毫秒 u32。
@@ -3808,6 +3821,47 @@ mod tests {
         for &cc in &["", "CN", "cn", "Cn", "CN ", " CN", "US", "JP", "\u{4e2d}\u{56fd}", "\r\n"] {
             let old = if cc == "CN" { "cn" } else { "foreign" };
             assert_eq!(v620_geo_region_label(cc), old, "cc={cc:?}");
+        }
+    }
+
+    // ---- v0.2.621：导入协议小写名映射抽离 v621_import_scheme_from_lower ----
+    #[test]
+    fn v621_import_scheme_from_lower_branches_match_inline_and_edges() {
+        use super::v621_import_scheme_from_lower;
+
+        // 三个已知别名与未知回落。
+        assert_eq!(v621_import_scheme_from_lower("socks5"), "socks5");
+        assert_eq!(v621_import_scheme_from_lower("socks"), "socks5");
+        assert_eq!(v621_import_scheme_from_lower("socks4"), "socks4");
+        assert_eq!(v621_import_scheme_from_lower("http"), "http");
+        assert_eq!(v621_import_scheme_from_lower("https"), "http");
+        assert_eq!(v621_import_scheme_from_lower(""), "http");
+        // 大小写/空白/多字节不做二次归一（调用方已 trim + ASCII 小写）。
+        assert_eq!(v621_import_scheme_from_lower("SOCKS5"), "http");
+        assert_eq!(v621_import_scheme_from_lower(" socks5 "), "http");
+        assert_eq!(v621_import_scheme_from_lower("socks6"), "http");
+        assert_eq!(v621_import_scheme_from_lower("\u{feff}socks5"), "http");
+        // 与旧内联式循环对照（搬入原 match 分支）。
+        for &lower in &[
+            "socks5",
+            "socks",
+            "socks4",
+            "http",
+            "https",
+            "",
+            "SOCKS5",
+            " socks5 ",
+            "socks6",
+            "socks44",
+            "\u{feff}socks5",
+            "\u{a0}socks4",
+        ] {
+            let old = match lower {
+                "socks5" | "socks" => "socks5",
+                "socks4" => "socks4",
+                _ => "http",
+            };
+            assert_eq!(v621_import_scheme_from_lower(lower), old, "lower={lower:?}");
         }
     }
 }
