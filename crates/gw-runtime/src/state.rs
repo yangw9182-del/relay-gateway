@@ -16,6 +16,7 @@
 //! v0.2.605：`GroupState::rate_hits_120s` 的 120 秒新鲜度判定（`ts <= now && now.saturating_sub(ts) <= 120_000`）抽成纯函数 `v605_fresh_within_120s`（定义于 L193，调用点 L498，全 u64 范围饱和减法无溢出，逐位一致），新增单测 `v605_fresh_within_120s_branches_match_inline_and_edges`（`#[test]` L1898，函数 L1899）。
 //! v0.2.606：`State::record_route` 的路由记录保留判定（`v.last_ts.saturating_add(30 * 24 * 3600 * 1000) > now`）抽成纯函数 `v606_route_retain`（定义于 L203，调用点 L770，30 天饱和加法无溢出，逐位一致），新增单测 `v606_route_retain_branches_match_inline_and_edges`（`#[test]` L1940，函数 L1941）。
 //! v0.2.607：`State::routes` 清理时的 4096 条路由表容量阈值判定（`m.len() > 4096`）抽成纯函数 `v607_route_table_over_cap`（定义于 L213，调用点 L778，0..=4096 → false，>= 4097 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v607_route_table_over_cap_branches_match_inline_and_edges`（`#[test]` L2001，函数 L2002）。
+//! v0.2.608：`State::note_hot_model` 的热门模型表容量阈值判定（`m.len() > 512`）抽成纯函数 `v608_hot_model_table_over_cap`（定义于 L223，调用点 L888，0..=512 → false，>= 513 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v608_hot_model_table_over_cap_branches_match_inline_and_edges`（`#[test]` L2061，函数 L2062）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -213,6 +214,15 @@ fn v606_route_retain(last_ts: u64, now: u64) -> bool {
 fn v607_route_table_over_cap(len: usize) -> bool {
     // v0.2.607：严格大于 4096 才清理，恰等 4096 不清理。
     len > 4096
+}
+
+/// v0.2.608：热门模型表容量阈值判定（纯函数）：条数严格大于 512 时返回 `true`（触发清空），
+/// 0..=512（含恰等 512）返回 `false`，>= 513（含 `usize::MAX`）返回 `true`。
+/// 与旧内联式 `m.len() > 512` 逐位一致；纯 `usize` 整数比较，不参与任何算术，
+/// 不存在溢出、回绕或非有限值（NaN/Inf）路径。
+fn v608_hot_model_table_over_cap(len: usize) -> bool {
+    // v0.2.608：严格大于 512 才清空，恰等 512 不清空。
+    len > 512
 }
 
 impl AcctState {
@@ -874,7 +884,8 @@ impl State {
             return;
         }
         let mut m = self.hot_models.lock();
-        if m.len() > 512 {
+        // v0.2.608：热门模型表容量阈值判定走纯函数 v608_hot_model_table_over_cap（逐位一致）。
+        if v608_hot_model_table_over_cap(m.len()) {
             m.clear();
         }
         m.insert(model.to_string(), now_ms());
@@ -2044,5 +2055,47 @@ mod tests {
         assert!(m.contains_key("fresh"));
         assert!(m.contains_key("fresh2"));
         assert!(m.contains_key("fresh3"));
+    }
+
+    // ---- v0.2.608：热门模型表容量阈值判定抽成 v608_hot_model_table_over_cap ----
+    #[test]
+    fn v608_hot_model_table_over_cap_branches_match_inline_and_edges() {
+        use super::{v608_hot_model_table_over_cap, State};
+        // 空表与普通小表不触发清空。
+        assert!(!v608_hot_model_table_over_cap(0));
+        assert!(!v608_hot_model_table_over_cap(1));
+        assert!(!v608_hot_model_table_over_cap(511));
+        // 边界：恰等 512 仍不清空（严格大于）。
+        assert!(!v608_hot_model_table_over_cap(512));
+        // 超过 512 才触发清空。
+        assert!(v608_hot_model_table_over_cap(513));
+        assert!(v608_hot_model_table_over_cap(514));
+        assert!(v608_hot_model_table_over_cap(1_000_000));
+        // 极值：usize::MAX 仅参与比较，无溢出。
+        assert!(v608_hot_model_table_over_cap(usize::MAX));
+        assert!(v608_hot_model_table_over_cap(usize::MAX - 1));
+        // 与旧内联式逐位比对（含边界与极值）。
+        for len in [0usize, 1, 2, 511, 512, 513, 514, 100_000, usize::MAX - 1, usize::MAX] {
+            let old = len > 512;
+            assert_eq!(v608_hot_model_table_over_cap(len), old, "len={len}");
+        }
+        // 接线：note_hot_model 在恰等 512 条时不整体清空，513 条时下次写入先清空再插入。
+        let st = State::new();
+        for i in 0..512usize {
+            st.note_hot_model(&format!("m{i}"));
+        }
+        assert_eq!(st.hot_models.lock().len(), 512);
+        // 写入前看到 512 条不清空，写入后变 513 条。
+        st.note_hot_model("m512");
+        assert_eq!(st.hot_models.lock().len(), 513);
+        assert!(!v608_hot_model_table_over_cap(512));
+        assert!(v608_hot_model_table_over_cap(st.hot_models.lock().len()));
+        // 写入前看到 513 条 → 清空旧表后再插入，仅剩本次模型。
+        st.note_hot_model("fresh");
+        let m = st.hot_models.lock();
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key("fresh"));
+        assert!(!m.contains_key("m0"));
+        assert!(!m.contains_key("m512"));
     }
 }

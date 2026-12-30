@@ -53,6 +53,7 @@
 //! - v0.2.583：细节打磨（1 处，2026-12-29）—— 服务健康与 SLA 瓦片进度条占比抽为纯函数 `v583_meter_frac`：常规有限输入沿用 `(pct / 100.0).clamp(0.0, 1.0)` 逐位不变（50 → 0.5；100 → 1；0 → 0；120 → 1；−10 → 0）；pct 非有限或夹取结果非有限时归 0（不再把 NaN 传入 v572_meter_fill_w）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.588：细节打磨（1 处，2026-12-29）—— 出口池「存活」KPI 副标题存活率百分比抽为纯函数 `v588_pool_alive_pct`：常规（总数 > 0）沿用 `alive as f64 * 100.0 / total as f64` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；5 / 5 → 100.0；3 / 8 → 37.5；超过总数不夹上限如 5 / 4 → 125.0）；总数 ≤ 0（防御性归 0，不除零）或商非有限时归 0；调用处 `pool_total > 0` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
+//! - v0.2.608：低风险纯重构（2 处，2026-12-30）—— ① 主题预览卡悬停表面强调色淡染 alpha（f32，作为 `pt::a(cc.accent, ...)` 的 alpha 入参）抽为纯函数 `v608_theme_wash_f`：深色基底 0.04 / 浅色基底 0.025 乘缓动值 hv，与旧内联 `(if dark_t { 0.04 } else { 0.025 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3ca3d70a；浅 hv=0.5 → 0x3c4ccccd；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7d23d709 / 浅 0x7ccccccc，逐位一致）；常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）；② 主题预览卡悬停外环强调色 alpha（f32，作为 `pt::a(cc.accent, ...)` 的 alpha 入参）抽为纯函数 `v608_theme_ring_f`：深色基底 0.24 / 浅色基底 0.18 乘缓动值 hv，与旧内联 `(if dark_t { 0.24 } else { 0.18 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3df5c28f；浅 hv=0.5 → 0x3db851ec；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e75c28e / 浅 0x7e3851eb，逐位一致）；常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0。两函数共用测试 `v608_theme_f_branches`（mod tests 末尾），不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.587：细节打磨（1 处，2026-12-29）—— 监控与流水「近期调用」KPI 副标题失败率回退百分比抽为纯函数 `v587_fail_rate_pct`：常规（总数 > 0）沿用 `part as f64 / total as f64 * 100.0` 逐位不变（1 / 4 → 25.0；1 / 3 → 33.333333333333336；0 / 5 → 0.0；2 / 2 → 100.0）；总数 ≤ 0（防御性归 0，不除零）或商 / 积非有限时归 0。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.586：细节打磨（1 处，2026-12-29）—— 生态页「账本请求」KPI 副标题成功率百分比抽为纯函数 `v586_ok_rate_pct`：常规有限输入沿用 `ok_rate * 100.0` 逐位不变（0.95 → 95.0；0.5 → 50.0；1.0 → 100.0；0.0 → 0.0；0.3333 → 33.33）；ok_rate 非有限（NaN / ±∞）或乘积溢出 ±∞（极大比例如 f64::MAX）时归 0（不再把 NaN / +∞ 传入「成功率 {:.1}%」文案）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.589：低风险纯重构（1 处，2026-12-30）—— 访问令牌剩余有效期紧凑文案抽为纯函数 `v589_token_rem_txt`：常规（rem > 0）沿用旧内联分支逐字不变（rem == 0 → 「已过期」；rem ≥ 3600 → 「剩余 {h}h{m}m」如 3661 → 「剩余 1h1m」、7200 → 「剩余 2h0m」；1 ≤ rem < 3600 → 「剩余 {m}m」如 59 → 「剩余 0m」、1800 → 「剩余 30m」）；守卫仅在 rem == 0（≤ 0 语义，u64 无负值）或极端大值（rem / 3600 超出 9999 小时即 ≥ 36_000_000 秒，防超长小时数撑破徽章）时归「已过期」，常规输入（< 36_000_000 秒）逐字不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
@@ -6246,6 +6247,46 @@ fn v607_subacct_stroke_f(rhv: f32) -> f32 {
     r
 }
 
+/// v0.2.608：主题预览卡悬停表面强调色淡染 alpha（f32，作为 `pt::a(cc.accent, ...)` 的 alpha 入参）——
+/// 深色 0.04 / 浅色 0.025 基底乘缓动值 hv，与旧内联 `(if dark_t { 0.04 } else { 0.025 }) * hv` 逐位一致
+/// （to_bits：深 hv=0.5 → 0x3ca3d70a；浅 hv=0.5 → 0x3c4ccccd；−0.0 保持旧式 0x80000000 符号位；
+/// 有限 hv 含 f32::MAX 乘积仍有限：深 0x7d23d709 / 浅 0x7ccccccc，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v608_theme_wash_f(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        // v0.2.608：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.04_f32 } else { 0.025_f32 };
+    // v0.2.608：基底乘缓动值，与旧内联逐位一致。
+    let r = base * hv;
+    if !r.is_finite() {
+        // v0.2.608：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.608：主题预览卡悬停外环强调色 alpha（f32，作为 `pt::a(cc.accent, ...)` 的 alpha 入参）——
+/// 深色 0.24 / 浅色 0.18 基底乘缓动值 hv，与旧内联 `(if dark_t { 0.24 } else { 0.18 }) * hv` 逐位一致
+/// （to_bits：深 hv=0.5 → 0x3df5c28f；浅 hv=0.5 → 0x3db851ec；−0.0 保持旧式 0x80000000 符号位；
+/// 有限 hv 含 f32::MAX 乘积仍有限：深 0x7e75c28e / 浅 0x7e3851eb，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v608_theme_ring_f(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        // v0.2.608：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.24_f32 } else { 0.18_f32 };
+    // v0.2.608：基底乘缓动值，与旧内联逐位一致。
+    let r = base * hv;
+    if !r.is_finite() {
+        // v0.2.608：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
 /// v0.2.602：侧栏导航项悬停发光 alpha（f32，作为 `pt::glow` 的 alpha 入参）—— 深色 0.18 / 浅色 0.10 基底乘缓动值 hv。
 /// 与旧内联 `(if col.dark { 0.18_f32 } else { 0.10_f32 }) * hv` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；
 /// 浅 hv=0.5 → 0x3d4ccccd）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e3851eb / 浅 0x7dcccccc，逐位一致）。
@@ -10959,7 +11000,8 @@ impl NativeApp {
                             if selected {
                                 p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, if dark_t { 0.07 } else { 0.04 }));
                             } else if hv > 0.004 {
-                                p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, (if dark_t { 0.04 } else { 0.025 }) * hv));
+                                // v0.2.608：主题预览卡悬停表面强调色淡染 alpha 走纯函数 v608_theme_wash_f（常规逐位一致，非有限回落 0）。
+                                p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, v608_theme_wash_f(dark_t, hv)));
                             }
                             // 顶部高光发丝线。
                             p.hline(
@@ -10988,10 +11030,11 @@ impl NativeApp {
                                     egui::StrokeKind::Outside,
                                 );
                             } else if hv > 0.004 {
+                                // v0.2.608：主题预览卡悬停外环强调色 alpha 走纯函数 v608_theme_ring_f（常规逐位一致，非有限回落 0）。
                                 p.rect_stroke(
                                     rect.expand(1.5),
                                     CornerRadius::same(13),
-                                    Stroke::new(1.0, pt::a(cc.accent, (if dark_t { 0.24 } else { 0.18 }) * hv)),
+                                    Stroke::new(1.0, pt::a(cc.accent, v608_theme_ring_f(dark_t, hv))),
                                     egui::StrokeKind::Outside,
                                 );
                             }
@@ -14837,5 +14880,85 @@ mod tests {
         assert_eq!(v607_subacct_stroke_f(f32::NAN).to_bits(), 0);
         assert_eq!(v607_subacct_stroke_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v607_subacct_stroke_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v608_theme_f_branches() {
+        // ① v608_theme_wash_f：常规 [0, 1] 有限 hv 与旧内联 `(if dark_t { 0.04 } else { 0.025 }) * hv` 逐位一致（to_bits）。
+        assert_eq!(v608_theme_wash_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v608_theme_wash_f(true, 0.1).to_bits(), 0x3b83_126f);
+        assert_eq!(v608_theme_wash_f(true, 0.25).to_bits(), 0x3c23_d70a);
+        assert_eq!(v608_theme_wash_f(true, 0.5).to_bits(), 0x3ca3_d70a);
+        assert_eq!(v608_theme_wash_f(true, 0.7).to_bits(), 0x3ce5_6041);
+        assert_eq!(v608_theme_wash_f(true, 0.999).to_bits(), 0x3d23_ad19);
+        assert_eq!(v608_theme_wash_f(true, 1.0).to_bits(), 0x3d23_d70a);
+        assert_eq!(v608_theme_wash_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v608_theme_wash_f(false, 0.1).to_bits(), 0x3b23_d70b);
+        assert_eq!(v608_theme_wash_f(false, 0.25).to_bits(), 0x3bcc_cccd);
+        assert_eq!(v608_theme_wash_f(false, 0.5).to_bits(), 0x3c4c_cccd);
+        assert_eq!(v608_theme_wash_f(false, 0.7).to_bits(), 0x3c8f_5c29);
+        assert_eq!(v608_theme_wash_f(false, 0.999).to_bits(), 0x3ccc_985f);
+        assert_eq!(v608_theme_wash_f(false, 1.0).to_bits(), 0x3ccc_cccd);
+        // −0.0 入参：base * −0.0 保持旧式 −0.0 符号位（0x80000000）。
+        assert_eq!(v608_theme_wash_f(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v608_theme_wash_f(false, -0.0).to_bits(), 0x8000_0000);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+                let old = (if dark { 0.04_f32 } else { 0.025_f32 }) * hv;
+                assert_eq!(v608_theme_wash_f(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v608_theme_wash_f(true, 4.0).to_bits(), 0x3e23_d70a);
+        assert_eq!(v608_theme_wash_f(false, 4.0).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v608_theme_wash_f(true, -1.0).to_bits(), 0xbd23_d70a);
+        assert_eq!(v608_theme_wash_f(false, -1.0).to_bits(), 0xbccc_cccd);
+        assert_eq!(v608_theme_wash_f(true, f32::MAX).to_bits(), 0x7d23_d709);
+        assert_eq!(v608_theme_wash_f(false, f32::MAX).to_bits(), 0x7ccc_cccc);
+        assert_eq!(v608_theme_wash_f(true, f32::MIN).to_bits(), 0xfd23_d709);
+        assert_eq!(v608_theme_wash_f(false, f32::MIN).to_bits(), 0xfccc_cccc);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v608_theme_wash_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v608_theme_wash_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v608_theme_wash_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v608_theme_wash_f(false, f32::NEG_INFINITY).to_bits(), 0);
+        // ② v608_theme_ring_f：常规 [0, 1] 有限 hv 与旧内联 `(if dark_t { 0.24 } else { 0.18 }) * hv` 逐位一致（to_bits）。
+        assert_eq!(v608_theme_ring_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v608_theme_ring_f(true, 0.1).to_bits(), 0x3cc4_9ba6);
+        assert_eq!(v608_theme_ring_f(true, 0.25).to_bits(), 0x3d75_c28f);
+        assert_eq!(v608_theme_ring_f(true, 0.5).to_bits(), 0x3df5_c28f);
+        assert_eq!(v608_theme_ring_f(true, 0.7).to_bits(), 0x3e2c_0831);
+        assert_eq!(v608_theme_ring_f(true, 0.999).to_bits(), 0x3e75_83a5);
+        assert_eq!(v608_theme_ring_f(true, 1.0).to_bits(), 0x3e75_c28f);
+        assert_eq!(v608_theme_ring_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v608_theme_ring_f(false, 0.1).to_bits(), 0x3c93_74bd);
+        assert_eq!(v608_theme_ring_f(false, 0.25).to_bits(), 0x3d38_51ec);
+        assert_eq!(v608_theme_ring_f(false, 0.5).to_bits(), 0x3db8_51ec);
+        assert_eq!(v608_theme_ring_f(false, 0.7).to_bits(), 0x3e01_0625);
+        assert_eq!(v608_theme_ring_f(false, 0.999).to_bits(), 0x3e38_22bd);
+        assert_eq!(v608_theme_ring_f(false, 1.0).to_bits(), 0x3e38_51ec);
+        // −0.0 入参：base * −0.0 保持旧式 −0.0 符号位（0x80000000）。
+        assert_eq!(v608_theme_ring_f(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v608_theme_ring_f(false, -0.0).to_bits(), 0x8000_0000);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+                let old = (if dark { 0.24_f32 } else { 0.18_f32 }) * hv;
+                assert_eq!(v608_theme_ring_f(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v608_theme_ring_f(true, 4.0).to_bits(), 0x3f75_c28f);
+        assert_eq!(v608_theme_ring_f(false, 4.0).to_bits(), 0x3f38_51ec);
+        assert_eq!(v608_theme_ring_f(true, -1.0).to_bits(), 0xbe75_c28f);
+        assert_eq!(v608_theme_ring_f(false, -1.0).to_bits(), 0xbe38_51ec);
+        assert_eq!(v608_theme_ring_f(true, f32::MAX).to_bits(), 0x7e75_c28e);
+        assert_eq!(v608_theme_ring_f(false, f32::MAX).to_bits(), 0x7e38_51eb);
+        assert_eq!(v608_theme_ring_f(true, f32::MIN).to_bits(), 0xfe75_c28e);
+        assert_eq!(v608_theme_ring_f(false, f32::MIN).to_bits(), 0xfe38_51eb);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v608_theme_ring_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v608_theme_ring_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v608_theme_ring_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v608_theme_ring_f(false, f32::NEG_INFINITY).to_bits(), 0);
     }
 }

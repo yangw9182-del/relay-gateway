@@ -1,4 +1,15 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.608：图表第一百一十二轮低风险打磨（复核 v0.2.607 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.607 未回退：v607_vbar_peak_gk（现 L4925）与 v607_donut_hover_pad（现 L4953）仍在原位、行为不变，两处调用点未变；
+//! - 柱状图（vbar）悬停淡染列顶 2px 亮条透明度抽成纯函数 v608_vbar_hover_top_a（L4982，调用点 L2326，替换旧内联 `0.76 * w_hi`）：
+//!   0.76 × w_hi（与旧内联 `0.76 * w_hi` 次序与参数逐项对应）；w_hi 非有限或乘积非有限回落 0.0
+//!   （旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；常规有限逐位一致、退化输入有意加固；
+//!   常规有限 w_hi（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX 有限乘积）与旧内联逐位一致；
+//! - 柱状图（vbar）悬停列底基线强调线透明度抽成纯函数 v608_vbar_hover_base_a（L4997，调用点 L2329，替换旧内联 `0.92 * w_hi`）：
+//!   0.92 × w_hi（与旧内联 `0.92 * w_hi` 次序与参数逐项对应）；w_hi 非有限或乘积非有限回落 0.0
+//!   （旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；常规有限逐位一致、退化输入有意加固；
+//!   常规有限 w_hi（同上档位）与旧内联逐位一致；
+//! - 新增纯逻辑单测 2 项 v608_vbar_hover_top_a_branches（#[test] L8190 / fn L8191） / v608_vbar_hover_base_a_branches（#[test] L8231 / fn L8232），不引入 egui 运行期依赖；测试总数 +2（94 → 96）。
 //! v0.2.607：图表第一百一十一轮低风险打磨（复核 v0.2.606 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.606 未回退：v606_vbar_bubble_ba（现 L4881）仍在原位、行为不变，调用点未变；
 //! - 柱状图（vbar）峰值柱柔光帽权重 gk 抽成纯函数 v607_vbar_peak_gk（L4912，调用点 L2457，替换旧内联 `let gk = if dimmed { 0.45 } else { 1.0 } * (0.55 + 0.45 * hv);`）：
@@ -2311,9 +2322,11 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let col_r = Rect::from_min_max(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Pos2::new(cx0 + slot - 1.0, base_y));
             // v0.2.603：悬停淡染底色透明度走纯函数 v603_vbar_hover_tint_a（常规有限输入逐位一致；非有限回落底色 0.105 / 0.065）。
             fill_box(p, col_r, CornerRadius::same(5), pt::a(col.accent, v603_vbar_hover_tint_a(dark, hboost, w_hi)));
-            fill_box(p, Rect::from_min_size(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Vec2::new(hl_w, 2.0)), CornerRadius::same(1), pt::a(col.accent, 0.76 * w_hi));
+            // v0.2.608：淡染列顶 2px 亮条透明度走纯函数 v608_vbar_hover_top_a（常规有限逐位一致；非有限 / 溢出回落 0.0）。
+            fill_box(p, Rect::from_min_size(Pos2::new(cx0 + 1.0, plot.min.y - 6.0), Vec2::new(hl_w, 2.0)), CornerRadius::same(1), pt::a(col.accent, v608_vbar_hover_top_a(w_hi)));
             if slot > 4.05 {
-                p.hline(egui::Rangef::new(cx0 + 2.0, cx0 + slot - 2.0), base_y, Stroke::new(1.5, pt::a(col.accent, 0.92 * w_hi)));
+                // v0.2.608：底线强调线透明度走纯函数 v608_vbar_hover_base_a（常规有限逐位一致；非有限 / 溢出回落 0.0）。
+                p.hline(egui::Rangef::new(cx0 + 2.0, cx0 + slot - 2.0), base_y, Stroke::new(1.5, pt::a(col.accent, v608_vbar_hover_base_a(w_hi))));
             }
         }
     }
@@ -4959,6 +4972,36 @@ fn v607_donut_hover_pad(boost: f32) -> f32 {
     }
     let p = 4.0f32 + m;
     if p.is_finite() { p } else { 4.0 }
+}
+
+/// v0.2.608：柱状图（vbar）悬停淡染列顶 2px 亮条透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 0.76 × w_hi（与旧内联 `0.76 * w_hi` 次序与参数逐项对应）；
+/// w_hi 非有限或乘积非有限回落 0.0（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 w_hi（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与
+/// 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX 有限乘积）与旧内联逐位一致。
+fn v608_vbar_hover_top_a(w_hi: f32) -> f32 {
+    // v0.2.608：非有限 w_hi 回落 0.0。
+    if !w_hi.is_finite() {
+        return 0.0;
+    }
+    // v0.2.608：0.76 × w_hi，乘积非有限回落 0.0。
+    let a = 0.76f32 * w_hi;
+    if a.is_finite() { a } else { 0.0 }
+}
+
+/// v0.2.608：柱状图（vbar）悬停列底基线强调线透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 0.92 × w_hi（与旧内联 `0.92 * w_hi` 次序与参数逐项对应）；
+/// w_hi 非有限或乘积非有限回落 0.0（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 w_hi（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与
+/// 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX 有限乘积）与旧内联逐位一致。
+fn v608_vbar_hover_base_a(w_hi: f32) -> f32 {
+    // v0.2.608：非有限 w_hi 回落 0.0。
+    if !w_hi.is_finite() {
+        return 0.0;
+    }
+    // v0.2.608：0.92 × w_hi，乘积非有限回落 0.0。
+    let a = 0.92f32 * w_hi;
+    if a.is_finite() { a } else { 0.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -8141,6 +8184,88 @@ mod tests {
         for boost in [1.0f32, 1.1f32, 1.2f32, 1.3f32] {
             let old = 4.0f32 + 2.1f32 * (boost - 1.0f32).clamp(0.0f32, 1.0f32);
             assert_eq!(v607_donut_hover_pad(boost).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v608_vbar_hover_top_a_branches() {
+        // v608_vbar_hover_top_a：旧内联 0.76 * w_hi（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固：
+        // 0.0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000）；0.05 → 0.038（0x3d1b_a5e3）；
+        // 0.25 → 0.19（0x3e42_8f5c）；0.5 → 0.38（0x3ec2_8f5c）；0.75 → 0.57（0x3f11_eb85）；
+        // 1.0 → 0.76（0x3f42_8f5c）；1.3 → 0.988（0x3f7c_ed91）；2.0 → 1.52（0x3fc2_8f5c）。
+        assert_eq!(v608_vbar_hover_top_a(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v608_vbar_hover_top_a(-0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v608_vbar_hover_top_a(0.05).to_bits(), 0x3d1b_a5e3);
+        assert_eq!(v608_vbar_hover_top_a(0.25).to_bits(), 0x3e42_8f5c);
+        assert_eq!(v608_vbar_hover_top_a(0.5).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v608_vbar_hover_top_a(0.75).to_bits(), 0x3f11_eb85);
+        assert_eq!(v608_vbar_hover_top_a(1.0).to_bits(), 0x3f42_8f5c);
+        assert_eq!(v608_vbar_hover_top_a(1.3).to_bits(), 0x3f7c_ed91);
+        assert_eq!(v608_vbar_hover_top_a(2.0).to_bits(), 0x3fc2_8f5c);
+        // 负值：−0.5 → −0.38（0xbec2_8f5c）；−1.0 → −0.76（0xbf42_8f5c）。
+        assert_eq!(v608_vbar_hover_top_a(-0.5).to_bits(), 0xbec2_8f5c);
+        assert_eq!(v608_vbar_hover_top_a(-1.0).to_bits(), 0xbf42_8f5c);
+        // 极值有限：1e38 → 7.6e37（0x7e64_b445）；f32::MAX → 2.5861458e38 有限（0x7f42_8f5b）；
+        // f32::MIN（−MAX）→ 负有限（0xff42_8f5b，与旧内联逐位一致）。
+        assert_eq!(v608_vbar_hover_top_a(1e38).to_bits(), 0x7e64_b445);
+        assert_eq!(v608_vbar_hover_top_a(f32::MAX).to_bits(), 0x7f42_8f5b);
+        assert_eq!(v608_vbar_hover_top_a(f32::MIN).to_bits(), 0xff42_8f5b);
+        // 非有限 w_hi（NaN / ±Inf）回落 0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v608_vbar_hover_top_a(v).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：常规有限 w_hi ∈ [0.0, 1.0] 步进 0.05，逐位一致。
+        let mut i = 0u32;
+        while i <= 20 {
+            let w = i as f32 * 0.05;
+            assert_eq!(v608_vbar_hover_top_a(w).to_bits(), (0.76f32 * w).to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：悬停缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与旧内联逐位一致。
+        for w_hi in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+            assert_eq!(v608_vbar_hover_top_a(w_hi).to_bits(), (0.76f32 * w_hi).to_bits());
+        }
+    }
+
+    #[test]
+    fn v608_vbar_hover_base_a_branches() {
+        // v608_vbar_hover_base_a：旧内联 0.92 * w_hi（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固：
+        // 0.0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000）；0.05 → 0.046（0x3d3c_6a7f）；
+        // 0.25 → 0.23（0x3e6b_851f）；0.5 → 0.46（0x3eeb_851f）；0.75 → 0.69（0x3f30_a3d7）；
+        // 1.0 → 0.92（0x3f6b_851f）；1.3 → 1.196（0x3f99_1687）；2.0 → 1.84（0x3feb_851f）。
+        assert_eq!(v608_vbar_hover_base_a(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v608_vbar_hover_base_a(-0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v608_vbar_hover_base_a(0.05).to_bits(), 0x3d3c_6a7f);
+        assert_eq!(v608_vbar_hover_base_a(0.25).to_bits(), 0x3e6b_851f);
+        assert_eq!(v608_vbar_hover_base_a(0.5).to_bits(), 0x3eeb_851f);
+        assert_eq!(v608_vbar_hover_base_a(0.75).to_bits(), 0x3f30_a3d7);
+        assert_eq!(v608_vbar_hover_base_a(1.0).to_bits(), 0x3f6b_851f);
+        assert_eq!(v608_vbar_hover_base_a(1.3).to_bits(), 0x3f99_1687);
+        assert_eq!(v608_vbar_hover_base_a(2.0).to_bits(), 0x3feb_851f);
+        // 负值：−0.5 → −0.46（0xbeeb_851f）；−1.0 → −0.92（0xbf6b_851f）。
+        assert_eq!(v608_vbar_hover_base_a(-0.5).to_bits(), 0xbeeb_851f);
+        assert_eq!(v608_vbar_hover_base_a(-1.0).to_bits(), 0xbf6b_851f);
+        // 极值有限：1e38 → 9.2e37（0x7e8a_6d1c）；f32::MAX → 3.1305976e38 有限（0x7f6b_851e）；
+        // f32::MIN（−MAX）→ 负有限（0xff6b_851e，与旧内联逐位一致）。
+        assert_eq!(v608_vbar_hover_base_a(1e38).to_bits(), 0x7e8a_6d1c);
+        assert_eq!(v608_vbar_hover_base_a(f32::MAX).to_bits(), 0x7f6b_851e);
+        assert_eq!(v608_vbar_hover_base_a(f32::MIN).to_bits(), 0xff6b_851e);
+        // 非有限 w_hi（NaN / ±Inf）回落 0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v608_vbar_hover_base_a(v).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：常规有限 w_hi ∈ [0.0, 1.0] 步进 0.05，逐位一致。
+        let mut i = 0u32;
+        while i <= 20 {
+            let w = i as f32 * 0.05;
+            assert_eq!(v608_vbar_hover_base_a(w).to_bits(), (0.92f32 * w).to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：悬停缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与旧内联逐位一致。
+        for w_hi in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+            assert_eq!(v608_vbar_hover_base_a(w_hi).to_bits(), (0.92f32 * w_hi).to_bits());
         }
     }
 }

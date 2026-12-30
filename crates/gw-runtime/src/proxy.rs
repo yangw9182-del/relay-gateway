@@ -45,6 +45,11 @@
 //! `v607_fail_streak_usable`（定义于 L162，调用点 L170，0..=4 → true，>= 5 含 `u32::MAX` → false，
 //! 纯整数比较无溢出，逐位一致），新增单测 `v607_fail_streak_usable_branches_match_inline_and_edges`
 //! （`#[test]` L2982，函数 L2983）。
+//!
+//! v0.2.608：`ProxyPool::blacklist` 的解除拉黑分支判定（`hours == 0`）抽成纯函数
+//! `v608_blacklist_clears`（定义于 L1041，调用点 L686，0 → true，其余含 `u64::MAX` → false，
+//! 纯整数比较无溢出，逐位一致），新增单测 `v608_blacklist_clears_branches_match_inline_and_edges`
+//! （`#[test]` L3035，函数 L3036）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -677,7 +682,8 @@ impl ProxyPool {
             match g.get_mut(url) {
                 None => false,
                 Some(e) => {
-                    if hours == 0 {
+                    // v0.2.608：解除拉黑分支判定走纯函数 v608_blacklist_clears（逐位一致）。
+                    if v608_blacklist_clears(hours) {
                         e.bad_until = 0;
                         e.fail_streak = 0;
                     } else {
@@ -1026,6 +1032,15 @@ fn v600_bad_until_after_failure(fail_streak: u32, now: u64) -> u64 {
 /// （`hours = u64::MAX` 不回绕成过去时刻）。与旧内联式逐位一致。
 fn v600_blacklist_until(now: u64, hours: u64) -> u64 {
     now.saturating_add(hours.saturating_mul(3600))
+}
+
+/// v0.2.608：`ProxyPool::blacklist` 的“解除拉黑”分支判定（纯函数）：`hours == 0` 返回 `true`
+/// （清空 `bad_until` 与 `fail_streak`），`hours >= 1`（含 `u64::MAX`）返回 `false`（按小时数拉黑）。
+/// 与旧内联式 `hours == 0` 逐位一致；纯 `u64` 整数相等比较，不参与算术，
+/// 不存在溢出、回绕或非有限值（NaN/Inf）路径。
+fn v608_blacklist_clears(hours: u64) -> bool {
+    // v0.2.608：0 小时语义是解除拉黑，其余小时数走拉黑分支。
+    hours == 0
 }
 
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
@@ -3014,5 +3029,58 @@ mod tests {
         e.fail_streak = u32::MAX;
         e.bad_until = 0;
         assert!(!e.usable(100));
+    }
+
+    // ---- v0.2.608：blacklist 解除拉黑分支判定抽成 v608_blacklist_clears ----
+    #[test]
+    fn v608_blacklist_clears_branches_match_inline_and_edges() {
+        use super::{v608_blacklist_clears, ProxyPool};
+        // 0 小时表示解除拉黑：走清零分支。
+        assert!(v608_blacklist_clears(0));
+        // 其余小时数（含常规与极值）走拉黑分支。
+        assert!(!v608_blacklist_clears(1));
+        assert!(!v608_blacklist_clears(2));
+        assert!(!v608_blacklist_clears(24));
+        assert!(!v608_blacklist_clears(720));
+        // 极值：u64::MAX 仅参与相等比较，不溢出。
+        assert!(!v608_blacklist_clears(u64::MAX));
+        assert!(!v608_blacklist_clears(u64::MAX - 1));
+        // 与旧内联式逐位比对。
+        for hours in [0u64, 1, 2, 6, 24, 720, 1_000, u64::MAX - 1, u64::MAX] {
+            let old = hours == 0;
+            assert_eq!(v608_blacklist_clears(hours), old, "hours={hours}");
+        }
+        // 接线：blacklist(hours=0) 解除拉黑清零 bad_until/fail_streak；
+        // hours>0 走拉黑分支写入未来截止并抬升 fail_streak 下限到 5。
+        let dir = std::env::temp_dir().join(format!(
+            "gw_proxy_v608_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ProxyPool::open(&dir.join("pool.db")).unwrap();
+        let url = "http://8.8.4.4:8080";
+        {
+            let mut g = pool.entries.write();
+            g.insert(
+                url.to_string(),
+                proxy_entry(url, "8.8.4.4", "foreign", "US", 10, 0, 4, 0),
+            );
+        }
+        assert!(pool.blacklist(url, 2));
+        {
+            let g = pool.entries.read();
+            let e = g.get(url).unwrap();
+            assert!(e.bad_until > 0);
+            assert_eq!(e.fail_streak, 5);
+        }
+        assert!(pool.blacklist(url, 0));
+        {
+            let g = pool.entries.read();
+            let e = g.get(url).unwrap();
+            assert_eq!(e.bad_until, 0);
+            assert_eq!(e.fail_streak, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

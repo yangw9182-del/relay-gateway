@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.608：图表第一百一十二轮低风险打磨（复核 v0.2.607 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.607 未回退：v607_kpi_icon_sz（现 L2762）与 v607_hero_panel_top（现 L2783）仍在原位、行为不变，两处调用点未变；
+//! - kpi 瓦片悬停抬升系数底限抽成纯函数 v608_kpi_elev_k（L2811，调用点 L1413，替换旧内联 `lift_e.max(0.35)`）：
+//!   max(lift_e, 0.35)（与旧内联 `lift_e.max(0.35)` 逐位一致）；lift_e 非有限或取大结果非有限回落 0.35
+//!   （旧式 NaN 经 f32::max 透传进 pt::card_elev 使落影 / 玻璃底透明度异常、−Inf 透传、+Inf 透传）；常规有限逐位一致、退化输入有意加固；
+//!   常规有限 lift_e（含调用点缓动权重 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 0.95 / 1.0 与 −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致；
+//! - 分段轨 / 模式轨滑块缓动步进抽成纯函数 v608_slide_next（L2826，调用点 L842 / L3137 / L3138 / L4114 / L4115，替换旧内联 `cur += (target - cur) * 0.28`）：
+//!   cur + (target − cur) × 0.28（先减后乘再加，与旧内联 `cur += (target - cur) * 0.28` 次序与参数逐项对应）；
+//!   cur / target 非有限或中间结果非有限回落 cur（cur 非有限回落 0.0）（旧式 NaN 透传进滑块 / 缓存轨位、±Inf 溢出轨外）；
+//!   常规有限逐位一致、退化输入有意加固；常规有限输入（数据焦距 0.28 步进对照与调用点 cur_mx / cur_mw 轨位）与旧内联逐位一致；
+//! - 新增纯逻辑单测 2 项 v608_kpi_elev_k_branches（#[test] L7827 / fn L7828） / v608_slide_next_branches（#[test] L7862 / fn L7863），不引入 egui 运行期依赖；测试总数 +2（90 → 92）。
 //! v0.2.607：图表第一百一十一轮低风险打磨（复核 v0.2.606 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.606 未回退：v606_kpi_lift_dy（现 L2734）仍在原位、行为不变，调用点未变；
 //! - kpi 瓦片图标尺寸抽成纯函数 v607_kpi_icon_sz（L2749，调用点 L1450，替换旧内联 `15.0 + 1.0 * lift_e`）：
@@ -827,7 +838,8 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     // v0.2.531：缓存滑块位置按当前格宽夹在轨道内 —— 窗口宽度变化使 cw 缩小时，旧 tx 可能落到轨道右格之外（常规宽度下 t_target 恒 ≤ 轨道右缘，不触发）。
     tx = tx.clamp(inner.min.x, tx_hi);
     if (t_target - tx).abs() > 0.3 {
-        tx += (t_target - tx) * 0.28;
+        // v0.2.608：滑块缓动步进走纯函数 v608_slide_next（常规有限逐位一致；非有限 / 溢出回落 cur）。
+        tx = v608_slide_next(tx, t_target);
         ui.ctx().data_mut(|d| d.insert_temp(sid, tx));
         ui.ctx().request_repaint();
     } else if (tx - t_target).abs() > 0.001 {
@@ -1397,7 +1409,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let tone_c = if dark { tone.c500() } else { tone.c600() };
         // v0.2.497：瓦片恢复光影 —— 语义色渐变底纹 + 两层落影 + 顶部高光；悬停叠语义色光晕与外发光。
         let tex = &app.grads.tone[i % app.grads.tone.len()];
-        pt::card_elev(p, draw, dark, lift_e.max(0.35));
+        // v0.2.608：抬升系数底限走纯函数 v608_kpi_elev_k（常规有限逐位一致；非有限 / 溢出回落 0.35）。
+        pt::card_elev(p, draw, dark, v608_kpi_elev_k(lift_e));
         if lift_e > 0.002 {
             // v0.2.603：瓦片外发光透明度走纯函数 v603_kpi_glow_a（常规有限 lift_e 逐位一致；非有限回落 0.36 / 0.26）。
             pt::glow(p, draw, pt::R_CARD, tone.c500(), v603_kpi_glow_a(dark, lift_e), 14);
@@ -2790,6 +2803,48 @@ fn v607_hero_panel_top(ct: f32, bot: f32, panel_h: f32) -> f32 {
     if top.is_finite() { top } else { fb }
 }
 
+/// v0.2.608：kpi 瓦片悬停抬升系数底限（纯逻辑，便于退化 / 非有限输入回归）——
+/// max(lift_e, 0.35)（与旧内联 `lift_e.max(0.35)` 逐位一致，为 pt::card_elev 抬升系数下限 0.35）；
+/// lift_e 非有限或取大结果非有限回落 0.35（旧式 NaN 经 f32::max 透传进 pt::card_elev 使落影 / 玻璃底透明度异常、±Inf 透传）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 lift_e（含调用点缓动权重 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 0.95 / 1.0 与
+/// −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致。
+fn v608_kpi_elev_k(lift_e: f32) -> f32 {
+    // v0.2.608：非有限 lift_e 回落底限 0.35。
+    if !lift_e.is_finite() {
+        return 0.35;
+    }
+    // v0.2.608：与底限 0.35 取大，结果非有限回落 0.35。
+    let k = lift_e.max(0.35);
+    if k.is_finite() { k } else { 0.35 }
+}
+
+/// v0.2.608：分段轨 / 模式轨滑块缓动步进（纯逻辑，便于退化 / 非有限输入回归）——
+/// cur + (target − cur) × 0.28（先减后乘再加，与旧内联 `cur += (target - cur) * 0.28` 次序与参数逐项对应）；
+/// cur / target 非有限或中间结果非有限回落 cur（cur 非有限回落 0.0）
+/// （旧式 NaN 透传进滑块 / 缓存轨位、±Inf 溢出轨外）；常规有限逐位一致、退化输入有意加固；
+/// 常规有限输入（数据焦距 0.28 步进对照与调用点 cur_mx / cur_mw 轨位）与旧内联逐位一致。
+fn v608_slide_next(cur: f32, target: f32) -> f32 {
+    // v0.2.608：cur 非有限时回落 0.0，否则回落 cur。
+    let fb = if cur.is_finite() { cur } else { 0.0 };
+    // v0.2.608：任一输入非有限回落 fb。
+    if !cur.is_finite() || !target.is_finite() {
+        return fb;
+    }
+    // v0.2.608：先算 target − cur，差非有限回落 fb。
+    let d = target - cur;
+    if !d.is_finite() {
+        return fb;
+    }
+    // v0.2.608：乘 0.28，乘积非有限回落 fb。
+    let p = d * 0.28;
+    if !p.is_finite() {
+        return fb;
+    }
+    // v0.2.608：与 cur 相加，和值非有限回落 fb。
+    let n = cur + p;
+    if n.is_finite() { n } else { fb }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3078,8 +3133,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let mut cur_mx = ui.ctx().data(|d| d.get_temp::<f32>(mt_id)).unwrap_or(m_tx);
     let mut cur_mw = ui.ctx().data(|d| d.get_temp::<f32>(mw_id)).unwrap_or(m_tw);
     if (m_tx - cur_mx).abs() > 0.3 || (m_tw - cur_mw).abs() > 0.3 {
-        cur_mx += (m_tx - cur_mx) * 0.28;
-        cur_mw += (m_tw - cur_mw) * 0.28;
+        // v0.2.608：模式轨滑块缓动步进走纯函数 v608_slide_next（常规有限逐位一致；非有限 / 溢出回落 cur）。
+        cur_mx = v608_slide_next(cur_mx, m_tx);
+        cur_mw = v608_slide_next(cur_mw, m_tw);
         ui.ctx().data_mut(|d| {
             d.insert_temp(mt_id, cur_mx);
             d.insert_temp(mw_id, cur_mw);
@@ -4054,8 +4110,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let mut cur_mx = ui.ctx().data(|d| d.get_temp::<f32>(mt_id)).unwrap_or(m_tx);
     let mut cur_mw = ui.ctx().data(|d| d.get_temp::<f32>(mw_id)).unwrap_or(m_tw);
     if (m_tx - cur_mx).abs() > 0.3 || (m_tw - cur_mw).abs() > 0.3 {
-        cur_mx += (m_tx - cur_mx) * 0.28;
-        cur_mw += (m_tw - cur_mw) * 0.28;
+        // v0.2.608：模式轨滑块缓动步进走纯函数 v608_slide_next（常规有限逐位一致；非有限 / 溢出回落 cur）。
+        cur_mx = v608_slide_next(cur_mx, m_tx);
+        cur_mw = v608_slide_next(cur_mw, m_tw);
         ui.ctx().data_mut(|d| {
             d.insert_temp(mt_id, cur_mx);
             d.insert_temp(mw_id, cur_mw);
@@ -7764,6 +7821,89 @@ mod tests {
             let ph = 80.0f32;
             let old = ct + ((bot - ct - ph) * 0.5f32).max(0.0f32);
             assert_eq!(v607_hero_panel_top(ct, bot, ph).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v608_kpi_elev_k_branches() {
+        // v608_kpi_elev_k：旧内联 lift_e.max(0.35)（numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固：
+        // 0.0 / −0.0 / 0.05 / 0.25 / 0.35 / −0.5 / f32::MIN → 底限 0.35（0x3eb3_3333）；
+        // 0.5 → 0.5（0x3f00_0000）；0.75 → 0.75（0x3f40_0000）；1.0 → 1.0（0x3f80_0000）；
+        // 1.3 → 1.3（0x3fa6_6666）；f32::MAX → f32::MAX（0x7f7f_ffff）。
+        assert_eq!(v608_kpi_elev_k(0.0).to_bits(), 0x3eb3_3333);
+        assert_eq!(v608_kpi_elev_k(-0.0).to_bits(), 0x3eb3_3333);
+        assert_eq!(v608_kpi_elev_k(0.05).to_bits(), 0x3eb3_3333);
+        assert_eq!(v608_kpi_elev_k(0.25).to_bits(), 0x3eb3_3333);
+        assert_eq!(v608_kpi_elev_k(0.35).to_bits(), 0x3eb3_3333);
+        assert_eq!(v608_kpi_elev_k(0.5).to_bits(), 0x3f00_0000);
+        assert_eq!(v608_kpi_elev_k(0.75).to_bits(), 0x3f40_0000);
+        assert_eq!(v608_kpi_elev_k(1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v608_kpi_elev_k(1.3).to_bits(), 0x3fa6_6666);
+        assert_eq!(v608_kpi_elev_k(-0.5).to_bits(), 0x3eb3_3333);
+        assert_eq!(v608_kpi_elev_k(f32::MAX).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v608_kpi_elev_k(f32::MIN).to_bits(), 0x3eb3_3333);
+        // 非有限 lift_e（NaN / ±Inf）回落 0.35（0x3eb3_3333）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v608_kpi_elev_k(v).to_bits(), 0x3eb3_3333);
+        }
+        // 循环对照旧内联：常规有限 lift_e ∈ [0.0, 1.0] 步进 0.05，逐位一致。
+        let mut i = 0u32;
+        while i <= 20 {
+            let e = i as f32 * 0.05;
+            assert_eq!(v608_kpi_elev_k(e).to_bits(), e.max(0.35f32).to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：缓动权重 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 0.95 / 1.0 与旧内联逐位一致。
+        for lift_e in [0.0f32, 0.05f32, 0.25f32, 0.5f32, 0.75f32, 0.95f32, 1.0f32] {
+            assert_eq!(v608_kpi_elev_k(lift_e).to_bits(), lift_e.max(0.35f32).to_bits());
+        }
+    }
+
+    #[test]
+    fn v608_slide_next_branches() {
+        // v608_slide_next：旧内联 cur += (target - cur) * 0.28（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固：
+        // (0.0, 100.0) → 28.0（0x41e0_0000）；(28.0, 100.0) → 48.159998（0x4240_a3d7）；
+        // (0.0, 54.0) → 15.12（0x4171_eb85）；(15.0, 15.0) → 15.0（0x4170_0000）；
+        // (100.0, 0.0) → 72.0（0x4290_0000）；(−10.0, 10.0) → −4.4（0xc08c_cccd）；
+        // (12.5, 33.3) → 18.323999（0x4192_978d）。
+        assert_eq!(v608_slide_next(0.0, 100.0).to_bits(), 0x41e0_0000);
+        assert_eq!(v608_slide_next(28.0, 100.0).to_bits(), 0x4240_a3d7);
+        assert_eq!(v608_slide_next(0.0, 54.0).to_bits(), 0x4171_eb85);
+        assert_eq!(v608_slide_next(15.0, 15.0).to_bits(), 0x4170_0000);
+        assert_eq!(v608_slide_next(100.0, 0.0).to_bits(), 0x4290_0000);
+        assert_eq!(v608_slide_next(-10.0, 10.0).to_bits(), 0xc08c_cccd);
+        assert_eq!(v608_slide_next(12.5, 33.3).to_bits(), 0x4192_978d);
+        // −0.0 输入：(−0.0, 22.0) → 6.12（0x40c5_1eb8）；(0.0, −0.0) → 0.0（0x0000_0000）。
+        assert_eq!(v608_slide_next(-0.0, 22.0).to_bits(), 0x40c5_1eb8);
+        assert_eq!(v608_slide_next(0.0, -0.0).to_bits(), 0x0000_0000);
+        // 极值有限：cur 1e38 / target −1e38 → 差 −2e38 仍有限，× 0.28 后与 cur 相加得 4.4e37（0x7e04_685e）；
+        // cur 1e38 / target 1e38 → 差 0 → 1e38（0x7e96_7699）；cur f32::MIN / target f32::MAX → 差 +Inf 溢出回落 cur f32::MIN（0xff7f_ffff）。
+        assert_eq!(v608_slide_next(1e38, -1e38).to_bits(), 0x7e04_685e);
+        assert_eq!(v608_slide_next(1e38, 1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v608_slide_next(f32::MIN, f32::MAX).to_bits(), 0xff7f_ffff);
+        // 非有限输入（NaN / ±Inf）：任一输入非有限回落 cur（cur 非有限回落 0.0，0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v608_slide_next(10.0, v).to_bits(), 0x4120_0000);
+            assert_eq!(v608_slide_next(v, 10.0).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：cur ∈ [0.0, 100.0] 步进 10.0、target ∈ [8.0, 200.0] 步进 8.0，常规有限逐位一致。
+        let mut ci = 0u32;
+        while ci <= 10 {
+            let cur = ci as f32 * 10.0;
+            let mut ti = 1u32;
+            while ti <= 25 {
+                let target = ti as f32 * 8.0;
+                let old = cur + (target - cur) * 0.28f32;
+                assert_eq!(v608_slide_next(cur, target).to_bits(), old.to_bits());
+                ti += 1;
+            }
+            ci += 1;
+        }
+        // 调用点展开校验：traffic / health 模式轨与 seg 滑块 cur_mx / cur_mw 典型轨位与旧内联逐位一致。
+        for (cur, target) in [(12.0f32, 120.0f32), (120.0, 12.0), (40.5, 41.0), (0.0, 0.5)] {
+            let old = cur + (target - cur) * 0.28f32;
+            assert_eq!(v608_slide_next(cur, target).to_bits(), old.to_bits());
         }
     }
 }

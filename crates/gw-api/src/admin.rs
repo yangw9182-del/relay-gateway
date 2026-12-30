@@ -37,6 +37,10 @@
 //! 抽成纯函数 `v607_ms_u32_cap`（定义于 L190，调用点 L636，<= `u32::MAX` 原值，超过含 `u64::MAX`
 //! 封顶 `u32::MAX`，逐位一致），新增单测 `v607_ms_u32_cap_branches_match_inline_and_clamps`
 //! （`#[test]` L9938，函数 L9939）。
+//!
+//! v0.2.608：`list_limit_from` 的上限兜底判定 `max.max(1)` 抽成纯函数 `v608_list_limit_max`
+//! （定义于 L203，调用点 L1020，0 → 1，其余含 `usize::MAX` 原值，逐位一致），新增单测
+//! `v608_list_limit_max_branches_match_inline_and_edges`（`#[test]` L10019，函数 L10020）。
 
 use std::collections::HashMap;
 
@@ -190,6 +194,15 @@ fn v606_tokentrend_pts_cap(pts: usize) -> usize {
 fn v607_ms_u32_cap(ms: u64) -> u32 {
     // v0.2.607：先按 u64 封顶到 u32::MAX 再收窄，避免大毫秒值按位截断回绕。
     ms.min(u32::MAX as u64) as u32
+}
+
+/// v0.2.608：`list_limit_from` 的 `limit` 上限兜底（纯函数）：`max.max(1)`，0 → 1，
+/// 其余（含 1 与 `usize::MAX`）原值返回，避免调用方误传 0 导致后续 `clamp(1, max)` panic。
+/// 与旧内联式 `max.max(1)` 逐位一致；纯 `usize` 整数比较，不参与算术、
+/// 不存在溢出、回绕或非有限值（NaN/Inf）路径。
+fn v608_list_limit_max(max: usize) -> usize {
+    // v0.2.608：上限至少为 1。
+    max.max(1)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -1003,7 +1016,8 @@ const LOG_FILE_NAME: &str = "rust_gateway.log";
 /// v0.2.517：解析前 trim 首尾空白（`" 10 "` 按 10 处理，旧版会回落默认值），
 /// `max` 兜底至少为 1，避免调用方误传 0 导致 `clamp` panic。
 fn list_limit_from(q: &HashMap<String, String>, default: usize, max: usize) -> usize {
-    let max = max.max(1);
+    // v0.2.608：上限兜底走纯函数 v608_list_limit_max（逐位一致）。
+    let max = v608_list_limit_max(max);
     q.get("limit")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(default)
@@ -9999,5 +10013,43 @@ mod tests {
         assert_eq!(j["ok_n"], 2);
         assert_eq!(j["t2s_p50_ms"], 50);
         assert_eq!(j["t2s_p99_ms"], u32::MAX as u64);
+    }
+
+    // ---- v0.2.608：list_limit_from 的上限兜底 max.max(1) 抽成 v608_list_limit_max ----
+    #[test]
+    fn v608_list_limit_max_branches_match_inline_and_edges() {
+        use super::{list_limit_from, v608_list_limit_max};
+        use std::collections::HashMap;
+        // 0 兜底为 1（避免 clamp(1, 0) panic）。
+        assert_eq!(v608_list_limit_max(0), 1);
+        // 1 与常规上限原值返回。
+        assert_eq!(v608_list_limit_max(1), 1);
+        assert_eq!(v608_list_limit_max(2), 2);
+        assert_eq!(v608_list_limit_max(200), 200);
+        assert_eq!(v608_list_limit_max(2000), 2000);
+        assert_eq!(v608_list_limit_max(50_000), 50_000);
+        // 极值：usize::MAX 原样返回，不参与算术、不溢出。
+        assert_eq!(v608_list_limit_max(usize::MAX), usize::MAX);
+        assert_eq!(v608_list_limit_max(usize::MAX - 1), usize::MAX - 1);
+        // 与旧内联式逐位比对（含 0 与极值）。
+        for max in [0usize, 1, 2, 5, 200, 2000, 50_000, usize::MAX - 1, usize::MAX] {
+            let old = max.max(1);
+            assert_eq!(v608_list_limit_max(max), old, "max={max}");
+        }
+        // 接线：list_limit_from 在 max 误传 0 时不 panic，结果钳到 [1, 1]；
+        // 常规 max 下按 [1, max] 钳制，缺省值同样受上限约束。
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("limit".to_string(), "10".to_string());
+        assert_eq!(list_limit_from(&q, 200, 0), 1);
+        assert_eq!(list_limit_from(&q, 200, 5), 5);
+        assert_eq!(list_limit_from(&q, 200, 200), 10);
+        q.remove("limit");
+        assert_eq!(list_limit_from(&q, 200, 0), 1);
+        assert_eq!(list_limit_from(&q, 200, 5), 5);
+        assert_eq!(list_limit_from(&q, 200, 2000), 200);
+        q.insert("limit".to_string(), "0".to_string());
+        assert_eq!(list_limit_from(&q, 200, 0), 1);
+        q.insert("limit".to_string(), format!("{}", usize::MAX));
+        assert_eq!(list_limit_from(&q, 200, 2000), 2000);
     }
 }

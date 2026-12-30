@@ -29,6 +29,10 @@
 //! （两处同式内联）抽成纯函数 `v607_pace_wait_clamped`（定义于 L154，调用点 L2290、L2311，
 //! 0..=8000 原值，超过 8000 含 `u64::MAX` 封顶 8_000，逐位一致），新增单测
 //! `v607_pace_wait_clamped_branches_match_inline_and_clamps`（`#[test]` L5365，函数 L5366）。
+//! v0.2.608：`find_sub` 的提前返回守卫 `needle.is_empty() || hay.len() < needle.len()`
+//! 抽成纯函数 `v608_find_sub_guard_short`（定义于 L167，调用点 L3651，空 needle 或 hay 更短
+//! 返回 true，其余含 hay 恰等 / 更长返回 false，纯整数比较无溢出，逐位一致），新增单测
+//! `v608_find_sub_guard_short_branches_match_inline_and_edges`（`#[test]` L5421，函数 L5422）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -154,6 +158,15 @@ fn v606_gemini_chars_to_tokens(chars: usize) -> u64 {
 fn v607_pace_wait_clamped(wait_ms: u64) -> u64 {
     // v0.2.607：等待上限统一钳到 pace::MAX_WAIT_MS（8000ms）。
     wait_ms.min(gw_runtime::pace::MAX_WAIT_MS)
+}
+
+/// v0.2.608：`find_sub` 的提前返回守卫（纯函数）：`needle` 为空或 `hay` 比 `needle` 短时
+/// 返回 `true`（直接得 `None`），否则（`hay.len() >= needle.len()` 且 `needle` 非空）返回 `false`。
+/// 与旧内联式 `needle.is_empty() || hay.len() < needle.len()` 逐位一致；
+/// 纯 `usize` 整数比较，不参与算术，不存在溢出、回绕或非有限值（NaN/Inf）路径。
+fn v608_find_sub_guard_short(hay_len: usize, needle_len: usize) -> bool {
+    // v0.2.608：空 needle 或 hay 更短时无需搜索。
+    needle_len == 0 || hay_len < needle_len
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3634,7 +3647,8 @@ fn multipart_field(raw: &[u8], field: &str) -> Option<String> {
 }
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
+    // v0.2.608：提前返回守卫走纯函数 v608_find_sub_guard_short（逐位一致）。
+    if v608_find_sub_guard_short(hay.len(), needle.len()) {
         return None;
     }
     // §4.245：与逐字节搜索答案相同，只是只在最稀有的字节处比对。
@@ -5401,5 +5415,54 @@ mod tests {
         // 接线：Duration::from_millis 在钳位后不会超过 8s（与两处调用点同口径）。
         assert_eq!(Duration::from_millis(v607_pace_wait_clamped(u64::MAX)), Duration::from_millis(cap));
         assert_eq!(Duration::from_millis(v607_pace_wait_clamped(1_500)), Duration::from_millis(1_500));
+    }
+
+    // ---- v0.2.608：find_sub 的提前返回守卫抽成 v608_find_sub_guard_short ----
+    #[test]
+    fn v608_find_sub_guard_short_branches_match_inline_and_edges() {
+        use super::{find_sub, v608_find_sub_guard_short};
+        // needle 为空：恒提前返回（搜索无意义）。
+        assert!(v608_find_sub_guard_short(0, 0));
+        assert!(v608_find_sub_guard_short(1, 0));
+        assert!(v608_find_sub_guard_short(usize::MAX, 0));
+        // hay 比 needle 短：提前返回。
+        assert!(v608_find_sub_guard_short(0, 1));
+        assert!(v608_find_sub_guard_short(1, 2));
+        assert!(v608_find_sub_guard_short(511, 512));
+        // 边界：hay 与 needle 等长不提前返回（交给搜索判定相等）。
+        assert!(!v608_find_sub_guard_short(1, 1));
+        assert!(!v608_find_sub_guard_short(512, 512));
+        // hay 更长：不提前返回。
+        assert!(!v608_find_sub_guard_short(2, 1));
+        assert!(!v608_find_sub_guard_short(1_000_000, 3));
+        // 极值：usize::MAX 仅参与比较，无溢出。
+        assert!(!v608_find_sub_guard_short(usize::MAX, 1));
+        assert!(!v608_find_sub_guard_short(usize::MAX, usize::MAX));
+        assert!(v608_find_sub_guard_short(usize::MAX - 1, usize::MAX));
+        // 与旧内联式逐位比对（含 0、等长与极值）。
+        for &(h, n) in &[
+            (0usize, 0usize),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (511, 512),
+            (512, 512),
+            (513, 512),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, usize::MAX),
+            (usize::MAX, 1),
+        ] {
+            let old = n == 0 || h < n;
+            assert_eq!(v608_find_sub_guard_short(h, n), old, "h={h} n={n}");
+        }
+        // 接线：find_sub 对空 needle / hay 更短返回 None；等长与常规命中按原语义。
+        assert_eq!(find_sub(b"abc", b""), None);
+        assert_eq!(find_sub(b"ab", b"abc"), None);
+        assert_eq!(find_sub(b"", b"a"), None);
+        assert_eq!(find_sub(b"abc", b"abc"), Some(0));
+        assert_eq!(find_sub(b"xxabcxx", b"abc"), Some(2));
+        assert_eq!(find_sub(b"xxabcxx", b"abd"), None);
     }
 }
