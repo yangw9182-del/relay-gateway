@@ -42,6 +42,7 @@
 //! - v0.2.612：合并调度顺序 `groups_first` 判定 `sched.combined_order.eq_ignore_ascii_case("groups_first")`（两处同式内联）抽成纯函数 `v612_groups_first_order(mode: &str) -> bool`（定义于 L216，调用点 L3397、L3472，仅 ASCII 忽略大小写匹配，不 trim，空串/其他顺序名/前后空白/全角字符均返回 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v612_groups_first_order_branches_match_inline_and_edges`（`#[test]` L5599，函数 L5600），测试数 72 → 73。
 //! - v0.2.613：Gemini 路径动作是否流式 `action.eq_ignore_ascii_case("streamGenerateContent")` 抽成纯函数 `v613_gemini_is_stream_action(action: &str) -> bool`（定义于 L226，调用点 L3569，仅 ASCII 忽略大小写精确匹配、不 trim，空串/前后空白/其他动作/全角字符均 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v613_gemini_is_stream_action_branches_match_inline_and_edges`（`#[test]` L5663，函数 L5664），测试数 73 → 74。
 //! - v0.2.614：`RouteStrategy::Fair` 的成功率分支 `if ok + fail <= 0.0 { 0.5 } else { ok / (ok + fail) }` 抽离为纯函数 `v614_fair_ok_rate(ok: f64, fail: f64) -> f64`（定义 L235，调用 L2284）；`ok + fail <= 0.0`（含 -0/负和/NaN 落 else）与除法逐位一致，无 panic；测试 `v614_fair_ok_rate_branches_match_inline_and_edges`（`#[test]` L5719，函数 L5720），累计 74 → 75。
+//! - v0.2.615：`RouteStrategy::SpeedFirst` / `Fastest` 排序的延迟取值链 `caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX)`（`la`/`lb` 两处同式）抽离为纯函数 `v615_latency_or_max(v: Option<f64>) -> f64`（定义 L247，调用 L2253、L2254）；`None`/±0/负数/NaN/-Inf 回落 `f64::MAX`，正有限值与 +Inf 原样，逐位一致；测试 `v615_latency_or_max_branches_match_inline_and_edges`（`#[test]` L5793，函数 L5794），累计 75 → 76。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -238,6 +239,13 @@ fn v614_fair_ok_rate(ok: f64, fail: f64) -> f64 {
     } else {
         ok / (ok + fail)
     }
+}
+
+/// v0.2.615：`SpeedFirst` / `Fastest` 排序的延迟取值 `v.filter(|&x| x > 0.0).unwrap_or(f64::MAX)` 抽离。
+/// `None`、`<= 0.0`（含 ±0 与负数）与 NaN 回落 `f64::MAX`（排到末尾），正有限值与 +Inf 原样返回；
+/// 与旧内联链 `caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX)` 逐值一致。
+fn v615_latency_or_max(v: Option<f64>) -> f64 {
+    v.filter(|&x| x > 0.0).unwrap_or(f64::MAX)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2242,8 +2250,8 @@ pub async fn relay_any(
                 }
                 RouteStrategy::SpeedFirst | RouteStrategy::Fastest => {
                     avail.sort_by(|a, b| {
-                        let la = caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
-                        let lb = caps.as_ref().map(|c| c.latency(b)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
+                        let la = v615_latency_or_max(caps.as_ref().map(|c| c.latency(a)));
+                        let lb = v615_latency_or_max(caps.as_ref().map(|c| c.latency(b)));
                         la.total_cmp(&lb).then_with(|| a.cmp(b))
                     });
                     avail
@@ -5778,6 +5786,44 @@ mod tests {
                 ok / (ok + fail)
             };
             assert_eq!(v614_fair_ok_rate(ok, fail).to_bits(), old.to_bits(), "ok={ok} fail={fail}");
+        }
+    }
+
+    // ---- v0.2.615：SpeedFirst 延迟取值回落 f64::MAX 抽离 v615_latency_or_max ----
+    #[test]
+    fn v615_latency_or_max_branches_match_inline_and_edges() {
+        use super::v615_latency_or_max;
+
+        // 常规正有限值：原值返回。
+        assert_eq!(v615_latency_or_max(Some(12.5)).to_bits(), 0x4029_0000_0000_0000u64);
+        assert_eq!(v615_latency_or_max(Some(0.001)).to_bits(), 0x3f50_624d_d2f1_a9fcu64);
+        assert_eq!(v615_latency_or_max(Some(f64::MIN_POSITIVE)).to_bits(), 0x0010_0000_0000_0000u64);
+        assert_eq!(v615_latency_or_max(Some(f64::MAX)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(f64::INFINITY)).to_bits(), 0x7ff0_0000_0000_0000u64);
+        // None / ±0 / 负数 / NaN / -Inf：回落 f64::MAX（排到末尾）。
+        assert_eq!(v615_latency_or_max(None).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(0.0)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(-0.0)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(-1.0)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(f64::MIN)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(f64::NAN)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v615_latency_or_max(Some(f64::NEG_INFINITY)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        // 与旧内联链循环逐值对照。
+        for &v in &[
+            None,
+            Some(0.0_f64),
+            Some(-0.0),
+            Some(-5.0),
+            Some(0.001),
+            Some(12.5),
+            Some(250.0),
+            Some(1e9),
+            Some(f64::MIN_POSITIVE),
+            Some(f64::MAX),
+            Some(f64::INFINITY),
+        ] {
+            let old = v.filter(|&x| x > 0.0).unwrap_or(f64::MAX);
+            assert_eq!(v615_latency_or_max(v).to_bits(), old.to_bits(), "v={v:?}");
         }
     }
 }

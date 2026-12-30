@@ -74,6 +74,7 @@
 //! - v0.2.612：低风险纯重构（1 处，2026-12-31）—— 最近调用（calls）调用行悬停顶部受光高光 alpha（f32，作为 `pt::top_hl(p, row_r, 7, dark, ...)` 的 alpha 入参）抽为纯函数 `v612_callrow_top_hl_f`：固定基底 0.75 乘缓动值 rhv，按旧内联 `0.75 * rhv` 逐位一致（to_bits：rhv=0.5 → 0x3ec0_0000；0.25 → 0x3e40_0000；1.0 → 0x3f40_0000；−0.0 保持旧式 0x80000000 符号位；有限极值 rhv=f32::MAX → 0x7f3f_ffff / rhv=f32::MIN → 0xff3f_ffff，乘积仍有限，逐位一致）；定义第 3110 行、调用点第 1371 行（1 处）、测试 `v612_callrow_top_hl_f_branches` 第 5633 行（fn 第 5634 行）（mod tests 末尾，新增 1 个 #[test]：65 → 66）。常规有限输入逐位一致、退化输入有意加固：rhv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.613：低风险纯重构（1 处）—— 签到概览脚注徽章悬停描边 alpha（f32，作为 `pt::a(fg, ...)` 的 alpha 入参）抽为纯函数 `v613_ckb_ring_f`：固定基底 0.32 加 0.42 乘缓动值 k，按旧内联 `0.32 + 0.42 * k` 逐位一致（to_bits：k=0.5 → 0x3f07_ae14；k=0.25 → 0x3ed9_9999；k=1.0 → 0x3f3d_70a4；−0.0 得旧式 0x3ea3_d70a 逐位一致；有限极值 k=f32::MAX → 0x7ed7_0a3c / k=f32::MIN → 0xfed7_0a3c，乘积 0.42×MAX 仍有限，逐位一致）；定义第 3131 行、调用点第 1560 行（1 处）、测试 `v613_ckb_ring_f_branches` 第 5686 行（fn 第 5687 行）（mod tests 末尾，新增 1 个 #[test]：66 → 67）。常规有限输入逐位一致、退化输入有意加固：k 或 0.42*k 或和式非有限时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.614：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）未选中态顶部玻璃渐隐底色 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v614_fail_grad_f`：深色基底 0.08 / 浅色基底 0.05 乘缓动值 fh，按旧内联 `(if dark { 0.08 } else { 0.05 }) * fh` 逐位一致（to_bits：深 fh=0.5 → 0x3d23_d70a；浅 fh=0.5 → 0x3ccc_cccd；深 fh=1.0 → 0x3da3_d70a；浅 fh=1.0 → 0x3d4c_cccd；−0.0 保持旧式 0x80000000 符号位；有限极值 fh=f32::MAX：深 0x7da3_d709 / 浅 0x7d4c_cccc，fh=f32::MIN：深 0xfda3_d709 / 浅 0xfd4c_cccc，乘积仍有限，逐位一致）；定义第 3203 行、调用点第 1174 行（1 处）、测试 `v614_fail_grad_f_branches` 第 5736 行（fn 第 5737 行）（mod tests 末尾，新增 1 个 #[test]：67 → 68）。常规有限输入逐位一致、退化输入有意加固：fh 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.615：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章悬停顶部受光高光 alpha（f32，作为 `pt::top_hl(p, br, 7, dark, ...)` 的 alpha 入参）抽为纯函数 `v615_ckb_top_f`：固定基底 0.40 加 0.35 乘缓动值 k，按旧内联 `0.40 + 0.35 * k` 逐位一致（to_bits：k=0.0 → 0x3ecc_cccd；k=0.5 → 0x3f13_3333；k=1.0 → 0x3f40_0000；−0.0 得旧式基底 0x3ecc_cccd 逐位一致；有限极值 k=f32::MAX → 0x7eb3_3332 / k=f32::MIN → 0xfeb3_3332，乘积仍有限，逐位一致）；定义第 3224 行、调用点第 1564 行（1 处）、测试 `v615_ckb_top_f_branches` 第 5808 行（fn 第 5809 行）（mod tests 末尾，新增 1 个 #[test]：68 → 69）。常规有限输入逐位一致、退化输入有意加固：k 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1560,7 +1561,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // v0.2.613：脚注徽章悬停描边 alpha 走纯函数 v613_ckb_ring_f（常规逐位一致，非有限回落 0）。
             p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, pt::a(fg, v613_ckb_ring_f(k))), StrokeKind::Inside);
             // v0.2.553：脚注徽章悬停顶高光改按主题深浅（dark）取值，深色下与其余徽章受光一致。
-            pt::top_hl(p, br, 7, dark, 0.40 + 0.35 * k);
+            pt::top_hl(p, br, 7, dark, v615_ckb_top_f(k));
         }
         resp
     };
@@ -3210,6 +3211,25 @@ fn v614_fail_grad_f(dark: bool, fh: f32) -> f32 {
     let r = base * fh;
     if !r.is_finite() {
         // v0.2.614：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.615：签到概览脚注徽章悬停顶部受光高光 alpha（f32，作为 `pt::top_hl(p, br, 7, dark, ...)` 的 alpha 入参）——
+/// 固定基底 0.40 加 0.35 乘缓动值 k，与旧内联 `0.40 + 0.35 * k` 逐位一致
+/// （to_bits：k=0.0 → 0x3ecc_cccd；k=0.5 → 0x3f13_3333；k=1.0 → 0x3f40_0000；k=4.0 → 0x3fe6_6666；
+/// −0.0 得旧式基底 0x3ecc_cccd 逐位一致；有限极值 k=f32::MAX → 0x7eb3_3332 / k=f32::MIN → 0xfeb3_3332，乘积仍有限，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：k 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）。
+fn v615_ckb_top_f(k: f32) -> f32 {
+    if !k.is_finite() {
+        // v0.2.615：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.615：基底加增益乘缓动值，与旧内联逐位一致。
+    let r = 0.40_f32 + 0.35_f32 * k;
+    if !r.is_finite() {
+        // v0.2.615：结果非有限回落 0.0。
         return 0.0;
     }
     r
@@ -5783,5 +5803,37 @@ mod tests {
         assert_eq!(v614_fail_grad_f(false, f32::NEG_INFINITY).to_bits(), 0);
         assert_eq!(v614_fail_grad_f(true, f32::NEG_INFINITY).to_bits(), 0);
         assert_eq!(v614_fail_grad_f(false, f32::INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v615_ckb_top_f_branches() {
+        use super::v615_ckb_top_f;
+        // v615_ckb_top_f：常规 [0, 1] 有限 k 与旧内联 `0.40 + 0.35 * k` 逐位一致（to_bits）。
+        assert_eq!(v615_ckb_top_f(0.0).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v615_ckb_top_f(0.1).to_bits(), 0x3ede_b852);
+        assert_eq!(v615_ckb_top_f(0.25).to_bits(), 0x3ef9_999a);
+        assert_eq!(v615_ckb_top_f(0.5).to_bits(), 0x3f13_3333);
+        assert_eq!(v615_ckb_top_f(0.7).to_bits(), 0x3f25_1eb8);
+        assert_eq!(v615_ckb_top_f(0.999).to_bits(), 0x3f3f_e910);
+        assert_eq!(v615_ckb_top_f(1.0).to_bits(), 0x3f40_0000);
+        // −0.0 入参：0.35 乘 −0.0 得 −0.0，加基底后仍为基底（正）符号位不变。
+        assert_eq!(v615_ckb_top_f(-0.0).to_bits(), 0x3ecc_cccd);
+        // 与旧内联逐位对照（有限常规输入，不含会触发溢出的极值）。
+        for &k in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+            let old = 0.40_f32 + 0.35_f32 * k;
+            assert_eq!(v615_ckb_top_f(k).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 的有限 k 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v615_ckb_top_f(4.0).to_bits(), 0x3fe6_6666);
+        assert_eq!(v615_ckb_top_f(-1.0).to_bits(), 0x3d4c_ccd0);
+        assert_eq!(v615_ckb_top_f(1e38).to_bits(), 0x7dd2_a609);
+        assert_eq!(v615_ckb_top_f(-1e38).to_bits(), 0xfdd2_a609);
+        assert_eq!(v615_ckb_top_f(f32::MAX).to_bits(), 0x7eb3_3332);
+        assert_eq!(v615_ckb_top_f(f32::MIN).to_bits(), 0xfeb3_3332);
+        assert_eq!(v615_ckb_top_f(f32::MIN_POSITIVE).to_bits(), 0x3ecc_cccd);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v615_ckb_top_f(f32::NAN).to_bits(), 0);
+        assert_eq!(v615_ckb_top_f(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v615_ckb_top_f(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

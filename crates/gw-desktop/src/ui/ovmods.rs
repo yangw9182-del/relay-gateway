@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.615：图表第一百一十九轮低风险打磨（复核 v0.2.614 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.614 未回退：v614_health_panel_w（现 L1883）仍在原位、行为不变，调用表达式未变（现 L1870）；
+//! - traffic 环形旁注分隔线渐隐中段 y 坐标抽成纯函数 v615_ring_sep_ym（L3022，调用点 L3640），替换旧内联 `let ym = (sep_y0 + sep_y1) * 0.5;`：
+//!   (sep_y0 + sep_y1) × 0.5（先加后乘，与旧内联次序逐项一致）；
+//!   sep_y0 / sep_y1 任一非有限或和值溢出非有限回落基准 sep_y0（sep_y0 非有限回落 0.0）；常规有限且和值有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v615_ring_sep_ym_branches（#[test] L8422 / fn L8423），不引入 egui 运行期依赖；测试总数 +1（99 → 100）。
 //! v0.2.614：图表第一百一十八轮低风险打磨（复核 v0.2.613 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.613 未回退：v613_ring_tick_db（现 L3018）仍在原位、行为不变，调用表达式未变（现 L4621）；
 //! - health 环形图宽色注面板宽抽成纯函数 v614_health_panel_w（L1877，调用点 L1864），替换旧内联
@@ -3009,6 +3015,27 @@ fn v612_ops_side_sep_y(ry: f32, row_h: f32) -> f32 {
     if y.is_finite() { y } else { fb }
 }
 
+/// v0.2.615：traffic 环形旁注分隔线渐隐中段 y 坐标（纯逻辑，便于退化 / 非有限输入回归）——
+/// (sep_y0 + sep_y1) × 0.5（先加后乘，与旧内联 `let ym = (sep_y0 + sep_y1) * 0.5;` 次序逐项一致）；
+/// sep_y0 / sep_y1 任一非有限或和值非有限回落基准 sep_y0（sep_y0 非有限回落 0.0）
+/// （旧式 NaN 透传进渐隐 Mesh 顶点、±Inf 拉出屏外）；常规有限且和值有限时与 traffic 环形旁注旧内联逐位一致。
+fn v615_ring_sep_ym(sep_y0: f32, sep_y1: f32) -> f32 {
+    // v0.2.615：基准回落 sep_y0（sep_y0 非有限回落 0.0）。
+    let fb = if sep_y0.is_finite() { sep_y0 } else { 0.0 };
+    // v0.2.615：任一输入非有限回落 fb。
+    if !sep_y0.is_finite() || !sep_y1.is_finite() {
+        return fb;
+    }
+    // v0.2.615：先加 sep_y0 + sep_y1，和值非有限回落 fb。
+    let sum = sep_y0 + sep_y1;
+    if !sum.is_finite() {
+        return fb;
+    }
+    // v0.2.615：再乘 0.5 取中点，结果非有限回落 fb。
+    let ym = sum * 0.5f32;
+    if ym.is_finite() { ym } else { fb }
+}
+
 /// v0.2.613：health 环外 12 刻度透明度补偿系数 db（纯逻辑，便于退化 / 非有限输入回归）——
 /// 浅色恒 1.0（不读取 boost）；深色直接取 boost（暗色亮度补偿，原样透传，与旧内联
 /// `if dark { ch::dark_boost(col) } else { 1.0 }` 次序与参数逐项对应）；
@@ -3609,7 +3636,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let i0 = m.vertices.len() as u32;
                     let e = pt::a(col.border, 0.0);
                     let mid = pt::a(col.border, if dark_d { 0.90 } else { 0.75 });
-                    let ym = (sep_y0 + sep_y1) * 0.5;
+                    // v0.2.615：分隔线渐隐中段 y 走纯函数 v615_ring_sep_ym（常规有限输入逐位一致；非有限回落基准 sep_y0）。
+                    let ym = v615_ring_sep_ym(sep_y0, sep_y1);
                     for (y, cc) in [(sep_y0, e), (ym, mid), (sep_y1, e)] {
                         m.colored_vertex(Pos2::new(lx - 0.5, y), cc);
                         m.colored_vertex(Pos2::new(lx + 0.5, y), cc);
@@ -8387,6 +8415,47 @@ mod tests {
             let body_w = 240.0f32 + i as f32 * 10.0f32;
             let old = 132.0f32.min((body_w * 0.40f32).max(104.0f32));
             assert_eq!(v614_health_panel_w(body_w).to_bits(), old.to_bits());
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v615_ring_sep_ym_branches() {
+        use super::v615_ring_sep_ym;
+        // v615_ring_sep_ym：旧内联 let ym = (sep_y0 + sep_y1) * 0.5;（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限 / 和值溢出回落 sep_y0，sep_y0 非有限回落 0.0）：
+        // (10, 20) → 15（0x4170_0000）；(100, 140) → 120（0x42f0_0000）；(1, 2) → 1.5（0x3fc0_0000）；
+        // (0, 0) → 0（0x0000_0000）；(0, −0.0) → 0（0x0000_0000，和 +0）；(−0.0, −0.0) → −0.0（0x8000_0000，和 −0 保符号）；
+        // (−10, 10) → 0（0x0000_0000）；(1e38, 1e38) → 1e38（0x7e96_7699，和 2e38 有限）；(−1e38, −1e38) → −1e38（0xfe96_7699）；
+        // (f32::MAX, 0) → 1.7014117e38（0x7eff_ffff，和有限）；f32::MIN_POSITIVE ×2 → MIN_POSITIVE（0x0080_0000）。
+        assert_eq!(v615_ring_sep_ym(10.0, 20.0).to_bits(), 0x4170_0000);
+        assert_eq!(v615_ring_sep_ym(100.0, 140.0).to_bits(), 0x42f0_0000);
+        assert_eq!(v615_ring_sep_ym(1.0, 2.0).to_bits(), 0x3fc0_0000);
+        assert_eq!(v615_ring_sep_ym(0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v615_ring_sep_ym(0.0, -0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v615_ring_sep_ym(-0.0, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v615_ring_sep_ym(-10.0, 10.0).to_bits(), 0x0000_0000);
+        assert_eq!(v615_ring_sep_ym(1e38, 1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v615_ring_sep_ym(-1e38, -1e38).to_bits(), 0xfe96_7699);
+        assert_eq!(v615_ring_sep_ym(f32::MAX, 0.0).to_bits(), 0x7eff_ffff);
+        assert_eq!(v615_ring_sep_ym(f32::MIN_POSITIVE, f32::MIN_POSITIVE).to_bits(), 0x0080_0000);
+        // 和值溢出 ±Inf：回落基准 sep_y0（(f32::MAX, f32::MAX) → MAX 0x7f7f_ffff；(f32::MIN, f32::MIN) → MIN 0xff7f_ffff）。
+        assert_eq!(v615_ring_sep_ym(f32::MAX, f32::MAX).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v615_ring_sep_ym(f32::MIN, f32::MIN).to_bits(), 0xff7f_ffff);
+        // 非有限输入：sep_y0 非有限回落 0.0（0x0000_0000）；仅 sep_y1 非有限回落基准 sep_y0。
+        assert_eq!(v615_ring_sep_ym(f32::NAN, 10.0).to_bits(), 0x0000_0000);
+        assert_eq!(v615_ring_sep_ym(f32::INFINITY, 10.0).to_bits(), 0x0000_0000);
+        assert_eq!(v615_ring_sep_ym(f32::NEG_INFINITY, 10.0).to_bits(), 0x0000_0000);
+        assert_eq!(v615_ring_sep_ym(10.0, f32::NAN).to_bits(), 0x4120_0000);
+        assert_eq!(v615_ring_sep_ym(10.0, f32::INFINITY).to_bits(), 0x4120_0000);
+        assert_eq!(v615_ring_sep_ym(10.0, f32::NEG_INFINITY).to_bits(), 0x4120_0000);
+        // 循环对照旧内联：sep_y0 ∈ [0, 200] 步进 5、sep_y1 = sep_y0 + 120，逐位一致（常规有限和值）。
+        let mut i = 0u32;
+        while i <= 40 {
+            let sep_y0 = i as f32 * 5.0;
+            let sep_y1 = sep_y0 + 120.0;
+            let old = (sep_y0 + sep_y1) * 0.5f32;
+            assert_eq!(v615_ring_sep_ym(sep_y0, sep_y1).to_bits(), old.to_bits());
             i += 1;
         }
     }

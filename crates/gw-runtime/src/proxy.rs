@@ -62,6 +62,7 @@
 //! - v0.2.612：`parse_hostport` 的私有地址前缀判定 `host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")` 抽成纯函数 `v612_host_is_private(host: &str) -> bool`（定义于 L1099，调用点 L1222，三个内网前缀任一命中 → true，其余含缺尾点/近似前缀/前导空白/全角数字 → false，纯切片前缀比较无 f32 位型，逐位一致），新增单测 `v612_host_is_private_branches_match_inline_and_edges`（`#[test]` L3308，函数 L3309），测试数 28 → 29。
 //! - v0.2.613：`ProxyPool::stats` 国家分布分桶键 `if e.country.is_empty() { "??" } else { e.country.as_str() }` 抽成纯函数 `v613_country_key_label(country: &str) -> &str`（定义于 L1106，调用点 L352；空串返回占位键 `??`，其余含字面 `??`/空白/小写/多字节原样借用，不 trim 不归一，纯切片判空与前缀比较无 f32 位型，逐位一致），新增单测 `v613_country_key_label_branches_match_inline_and_edges`（`#[test]` L3390，函数 L3391），测试数 29 → 30。
 //! - v0.2.614：`latency_secs_to_ms` 的 `(latency_s * 1000.0).round()` 抽离为纯函数 `v614_latency_ms_round(latency_s: f64) -> f64`（定义 L1119，调用 L1278），调用方仍保留 `!latency_s.is_finite() || latency_s <= 0.0` 守卫与 `u32::MAX` 钳位；`* 1000.0` 与 `.round()` 逐位一致，NaN/±Inf 无 panic；测试 `v614_latency_ms_round_branches_match_inline_and_edges`（`#[test]` L3436，函数 L3437），累计 30 → 31。
+//! - v0.2.615：`latency_secs_to_ms` 的 u32 毫秒封顶分支 `if ms >= u32::MAX as f64 { u32::MAX } else { ms as u32 }` 的阈值钳位抽离为纯函数 `v615_ms_cap_u32_f64(ms: f64) -> f64`（定义 L1128，调用 L1292），调用方改走 `v615_ms_cap_u32_f64(ms) as u32` 并保留 `!latency_s.is_finite() || latency_s <= 0.0` 前置守卫；`>= u32::MAX as f64` 封顶为 `u32::MAX as f64`、其余原值，NaN 原样返回（`as u32` 饱和为 0）、+Inf 封顶，逐位一致；测试 `v615_ms_cap_u32_f64_branches_match_inline_and_edges`（`#[test]` L3499，函数 L3500），累计 31 → 32。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1120,6 +1121,18 @@ fn v614_latency_ms_round(latency_s: f64) -> f64 {
     (latency_s * 1000.0).round()
 }
 
+/// v0.2.615：`latency_secs_to_ms` 的 u32 毫秒封顶 `if ms >= u32::MAX as f64 { u32::MAX as f64 } else { ms }` 抽离。
+/// 有限输入与旧内联分支逐位一致（`>= u32::MAX as f64` 封顶为 `u32::MAX as f64`，其余原值）；
+/// NaN 比较为假原样返回（随后 `as u32` 按 Rust 饱和转换得 0），+Inf 封顶 `u32::MAX as f64`，
+/// -Inf 低于阈值原样返回（随后 `as u32` 得 0）；调用方仍保留 `is_finite()` 前置守卫。
+fn v615_ms_cap_u32_f64(ms: f64) -> f64 {
+    if ms >= u32::MAX as f64 {
+        u32::MAX as f64
+    } else {
+        ms
+    }
+}
+
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
 /// 空串归 `unknown`，其余归 `foreign`。与旧内联 if/else 链逐位一致（非空非 CN 含空白/多字节均 foreign）。
 fn v601_import_region(country: &str) -> &'static str {
@@ -1276,11 +1289,7 @@ fn latency_secs_to_ms(latency_s: f64) -> u32 {
         return 0;
     }
     let ms = v614_latency_ms_round(latency_s);
-    if ms >= u32::MAX as f64 {
-        u32::MAX
-    } else {
-        ms as u32
-    }
+    v615_ms_cap_u32_f64(ms) as u32
 }
 
 /// v0.2.538：把 Python 池里的 unix 秒（f64）换成 u64 时间戳。
@@ -3484,5 +3493,49 @@ mod tests {
             let old = (s * 1000.0).round();
             assert_eq!(v614_latency_ms_round(s).to_bits(), old.to_bits(), "s={s}");
         }
+    }
+
+    // ---- v0.2.615：延迟毫秒 u32 封顶抽离 v615_ms_cap_u32_f64 ----
+    #[test]
+    fn v615_ms_cap_u32_f64_branches_match_inline_and_edges() {
+        use super::v615_ms_cap_u32_f64;
+
+        // 常规值：小于 u32::MAX as f64 (4294967295.0) 原样返回。
+        assert_eq!(v615_ms_cap_u32_f64(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(-0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(400.0).to_bits(), 0x4079_0000_0000_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(4_294_967_294.0).to_bits(), 0x41ef_ffff_ffc0_0000u64);
+        // 恰等阈值 / 超出 / +Inf：封顶 u32::MAX as f64。
+        assert_eq!(v615_ms_cap_u32_f64(4_294_967_295.0).to_bits(), 0x41ef_ffff_ffe0_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(1e12).to_bits(), 0x41ef_ffff_ffe0_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(f64::MAX).to_bits(), 0x41ef_ffff_ffe0_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(f64::INFINITY).to_bits(), 0x41ef_ffff_ffe0_0000u64);
+        // 负数 / -Inf 低于阈值原样返回；NaN 比较为假原样返回（转 u32 饱和为 0）。
+        assert_eq!(v615_ms_cap_u32_f64(-1.0).to_bits(), 0xbff0_0000_0000_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(f64::MIN).to_bits(), 0xffef_ffff_ffff_ffffu64);
+        assert_eq!(v615_ms_cap_u32_f64(f64::NEG_INFINITY).to_bits(), 0xfff0_0000_0000_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(f64::NAN).to_bits(), 0x7ff8_0000_0000_0000u64);
+        assert_eq!(v615_ms_cap_u32_f64(f64::MIN_POSITIVE).to_bits(), 0x0010_0000_0000_0000u64);
+        // 与旧内联分支循环逐值对照（有限输入，单点 MAX 已在上方断言）。
+        for &ms in &[
+            0.0_f64,
+            -0.0,
+            -1.0,
+            1.0,
+            400.0,
+            65_535.0,
+            4_294_967_294.0,
+            4_294_967_295.0,
+            4_294_967_296.0,
+            1e12,
+            1e300,
+            f64::MIN_POSITIVE,
+        ] {
+            let old = if ms >= u32::MAX as f64 { u32::MAX as f64 } else { ms };
+            assert_eq!(v615_ms_cap_u32_f64(ms).to_bits(), old.to_bits(), "ms={ms}");
+        }
+        // 端到端：经 latency_secs_to_ms 的常见输入不变。
+        assert_eq!(latency_secs_to_ms(0.25), 250);
+        assert_eq!(latency_secs_to_ms(1e12), u32::MAX);
     }
 }

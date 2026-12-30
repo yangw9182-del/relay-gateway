@@ -51,6 +51,7 @@
 //! - v0.2.612：回调 / 自定义上游 URL 的 host 段主机名判定 `!host.is_empty() && !host.starts_with(':')` 抽成纯函数 `v612_url_host_has_name(host: &str) -> bool`（定义于 L247，调用点 L4900、L4932，`clean_callback_url` / `clean_base_url` 共用；空串与 `:` 开头返回 false，其余含 IPv6 字面量 / 空格 / 多字节返回 true，纯切片判空与前缀比较无 f32 位型，逐位一致；旧 `url_host_has_name` 包装保留并委托新函数），新增单测 `v612_url_host_has_name_branches_match_inline_and_edges`（`#[test]` L10214，函数 L10215），测试数 78 → 79。
 //! - v0.2.613：调用历史 `protocol` 查询参数归一（旧内联链 `map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))`）抽成纯函数 `v613_protocol_filter(raw: &str) -> Option<String>`（定义于 L257，调用点 L1146；trim 后空串或 ASCII 忽略大小写 `all` → None，其余 Some(trim 后串)，不做 Unicode 折叠，纯字符串 trim/比较无 f32 位型，逐位一致），新增单测 `v613_protocol_filter_branches_match_inline_and_edges`（`#[test]` L10291，函数 L10292），测试数 79 → 80。
 //! - v0.2.614：`CallSummaryAcc::into_json` 的 `gen_tps_avg` 两位小数取整并钳位 `((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)` 抽离为纯函数 `v614_gen_tps_avg_round(sum_tps: f64, tps_n: u64) -> f64`（定义 L272，调用 L777），保留 `tps_n > 0 && sum_tps.is_finite()` 前置守卫；f64 运算顺序与常量字面量逐位一致，NaN/±Inf 在调用方被守卫、函数本身无 panic；测试 `v614_gen_tps_avg_round_branches_match_inline_and_edges`（`#[test]` L10359，函数 L10360），累计 80 → 81。
+//! - v0.2.615：百分比一位小数取整 `(v * 10.0).round() / 10.0`（`route_fail_fields` 与 `/api/stats.routes` 的 `r1` 两处同式内联）抽离为纯函数 `v615_round_tenth(v: f64) -> f64`（定义 L280，调用 L845、L1543）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX * 10` 溢出）回落 `0.0`，`-0.0` 保留符号；测试 `v615_round_tenth_branches_match_inline_and_edges`（`#[test]` L10427，函数 L10428），累计 81 → 82。
 
 use std::collections::HashMap;
 
@@ -271,6 +272,21 @@ fn v613_protocol_filter(raw: &str) -> Option<String> {
 /// 支持任意 f64 输入（含 0/-0、负数、MAX/MIN/MIN_POSITIVE、NaN/±Inf），无 panic。
 fn v614_gen_tps_avg_round(sum_tps: f64, tps_n: u64) -> f64 {
     ((sum_tps / tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)
+}
+
+/// v0.2.615：百分比一位小数取整 `(v * 10.0).round() / 10.0` 抽离（`route_fail_fields` 与
+/// `/api/stats.routes` 的 `r1` 两处同式）。
+/// 有限常规输入与旧内联式逐位一致；NaN / ±Inf 及舍入后非有限回落 `0.0`（避免 JSON null）。
+fn v615_round_tenth(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 10.0).round() / 10.0;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -826,7 +842,7 @@ impl CallSummaryAcc {
 fn route_fail_fields(rm: &crate::history::RouteMetric) -> (u64, f64) {
     let attempts = rm.primary_attempts.saturating_add(rm.other_attempts);
     let fail = attempts.saturating_sub(rm.primary_ok.saturating_add(rm.other_ok));
-    let pct = (crate::history::RouteMetric::pct(fail, attempts) * 10.0).round() / 10.0;
+    let pct = v615_round_tenth(crate::history::RouteMetric::pct(fail, attempts));
     (fail, pct)
 }
 
@@ -1524,7 +1540,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         top.into_iter()
             .map(|(attempts, ok, last_ts, last_gid, m)| {
                 let rm = ctx.hist.route_detail(&m).unwrap_or_default();
-                let r1 = |v: f64| (v * 10.0).round() / 10.0;
+                let r1 = |v: f64| v615_round_tenth(v);
                 // v0.2.582：r2 改走 v582_round2（常规有限值逐位一致，非有限归 0）。
                 let r2 = |v: f64| v582_round2(v);
                 let ttft_avg_ms = if rm.ttft_n > 0 { rm.ttft_sum_ms / rm.ttft_n } else { 0 };
@@ -10404,6 +10420,54 @@ mod tests {
         ] {
             let old = ((s / n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0);
             assert_eq!(v614_gen_tps_avg_round(s, n).to_bits(), old.to_bits(), "s={s} n={n}");
+        }
+    }
+
+    // ---- v0.2.615：百分比一位小数取整抽离 v615_round_tenth ----
+    #[test]
+    fn v615_round_tenth_branches_match_inline_and_edges() {
+        use super::v615_round_tenth;
+
+        // 常规有限值：与 (v * 10.0).round() / 10.0 位型一致。
+        assert_eq!(v615_round_tenth(12.34).to_bits(), 0x4028_9999_9999_999au64);
+        assert_eq!(v615_round_tenth(-0.05).to_bits(), 0xbfb9_9999_9999_999au64);
+        assert_eq!(v615_round_tenth(0.05).to_bits(), 0x3fb9_9999_9999_999au64);
+        assert_eq!(v615_round_tenth(99.95).to_bits(), 0x4059_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(0.25).to_bits(), 0x3fd3_3333_3333_3333u64);
+        assert_eq!(v615_round_tenth(1.005).to_bits(), 0x3ff0_0000_0000_0000u64);
+        // 0 / -0：+0.0 -> +0.0，-0.0 经 round 保留符号 -> -0.0。
+        assert_eq!(v615_round_tenth(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(-0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极值：MAX*10 舍入溢出 +Inf -> 回落 0.0；-MAX -> 0.0；MIN_POSITIVE -> 0.0。
+        assert_eq!(v615_round_tenth(1e308).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(f64::MAX).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(f64::MIN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(f64::MIN_POSITIVE).to_bits(), 0x0000_0000_0000_0000u64);
+        // NaN / ±Inf：非有限回落 0.0。
+        assert_eq!(v615_round_tenth(f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_round_tenth(f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式循环逐值对照（不含会触发 debug 溢出的乘法极值）。
+        for &v in &[
+            0.0_f64,
+            -0.0,
+            0.05,
+            -0.05,
+            0.25,
+            1.005,
+            1.0 / 3.0 * 100.0,
+            12.34,
+            -12.34,
+            50.15,
+            99.95,
+            100.0,
+            -100.0,
+            1e15,
+            -1e15,
+            f64::MIN_POSITIVE,
+        ] {
+            let old = (v * 10.0).round() / 10.0;
+            assert_eq!(v615_round_tenth(v).to_bits(), old.to_bits(), "v={v}");
         }
     }
 }

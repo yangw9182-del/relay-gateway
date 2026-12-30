@@ -27,6 +27,7 @@
 //! - v0.2.612：冷却截止时间戳是否仍生效判定 `*until > now`（`is_hard_cooled` / `is_rate_cooled` / `model_blocked` / `is_gm_dead` 四处同式内联）抽成纯函数 `v612_cooldown_active(until: u64, now: u64) -> bool`（定义于 L269，调用点 L311、L316、L346、L589，`until` 严格大于 `now` → true，恰等 / 已过期 / 0 → false，含 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v612_cooldown_active_branches_match_inline_and_edges`（`#[test]` L2271，函数 L2272），测试数 41 → 42。
 //! - v0.2.613：`mask_proxy_label` 取最后一个 `@` 之后的宿主/标签尾部 `s.rsplit('@').next().unwrap_or(s)`（两处同式内联）抽成纯函数 `v613_last_at_tail(s: &str) -> &str`（定义于 L279，调用点 L670、L680；无 `@`/空串原样返回，多 `@` 取最后之后，尾随 `@` 为空串，多字节按 char 切片，纯切片借用无 f32 位型，逐位一致），新增单测 `v613_last_at_tail_branches_match_inline_and_edges`（`#[test]` L2327，函数 L2328），测试数 42 → 43。
 //! - v0.2.614：`v578_health_factor_of` 的比率到权重曲线 `0.5 + 0.5 * ratio.clamp(-1.0, 1.0)` 抽离为纯函数 `v614_health_curve(ratio: f64) -> f64`（定义 L288，调用 L115，位于 `v578_health_factor_of` 内部）；clamp ±1 与常量逐位一致，NaN/±Inf 无 panic；测试 `v614_health_curve_branches_match_inline_and_edges`（`#[test]` L2380，函数 L2381），累计 43 → 44。
+//! - v0.2.615：`v578_health_factor_of` / `v579_smoothed_rate_lap` 的负计数归零守卫 `if v > 0.0 { v } else { 0.0 }`（两函数各对 `ok`/`fail` 共 4 处同式）抽离为纯函数 `v615_positive_or_zero(v: f64) -> f64`（定义 L297，调用 L108、L109、L131、L132）；正有限值原样、±0/负数回落 +0.0，NaN/±Inf 回落 +0.0（调用方仍保留 `is_finite` 前置守卫），逐位一致；测试 `v615_positive_or_zero_branches_match_inline_and_edges`（`#[test]` L2445，函数 L2446），累计 44 → 45。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -105,8 +106,8 @@ fn v578_health_factor_of(ok: f64, fail: f64) -> f64 {
     if !ok.is_finite() || !fail.is_finite() {
         return 0.5;
     }
-    let ok = if ok > 0.0 { ok } else { 0.0 };
-    let fail = if fail > 0.0 { fail } else { 0.0 };
+    let ok = v615_positive_or_zero(ok);
+    let fail = v615_positive_or_zero(fail);
     let denom = ok.max(1.0);
     let ratio = (ok - fail) / denom;
     if !ratio.is_finite() {
@@ -128,8 +129,8 @@ fn v579_smoothed_rate_lap(ok: f64, fail: f64) -> f64 {
     if !ok.is_finite() || !fail.is_finite() {
         return 0.6;
     }
-    let ok = if ok > 0.0 { ok } else { 0.0 };
-    let fail = if fail > 0.0 { fail } else { 0.0 };
+    let ok = v615_positive_or_zero(ok);
+    let fail = v615_positive_or_zero(fail);
     let num = ok + 1.8;
     let den = ok + fail + 3.0;
     if !num.is_finite() || !den.is_finite() || den <= 0.0 {
@@ -287,6 +288,18 @@ fn v613_last_at_tail(s: &str) -> &str {
 /// 调用方仍保留有限性守卫。支持任意 f64 输入（含 0/-0、负数、MAX/MIN/MIN_POSITIVE、NaN/±Inf），无 panic。
 fn v614_health_curve(ratio: f64) -> f64 {
     0.5 + 0.5 * ratio.clamp(-1.0, 1.0)
+}
+
+/// v0.2.615：`v578_health_factor_of` / `v579_smoothed_rate_lap` 的负计数归零守卫
+/// `if v > 0.0 { v } else { 0.0 }` 抽离（两处共 4 个调用点）。
+/// 有限正数原样返回，+0/-0、负数返回 `0.0`；NaN / ±Inf 回落 `0.0`（两调用方自身仍保留
+/// `is_finite` 前置守卫，故常规有限输入与旧内联式逐位一致）。
+fn v615_positive_or_zero(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
 }
 
 impl AcctState {
@@ -2426,5 +2439,44 @@ mod tests {
             let old = 0.5 + 0.5 * r.clamp(-1.0, 1.0);
             assert_eq!(v614_health_curve(r).to_bits(), old.to_bits(), "r={r}");
         }
+    }
+
+    // ---- v0.2.615：健康度负计数归零守卫抽离 v615_positive_or_zero ----
+    #[test]
+    fn v615_positive_or_zero_branches_match_inline_and_edges() {
+        use super::v615_positive_or_zero;
+
+        // 常规正有限值原样返回。
+        assert_eq!(v615_positive_or_zero(1.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(123.5).to_bits(), 0x405e_e000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(f64::MIN_POSITIVE).to_bits(), 0x0010_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(f64::MAX).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        // ±0 / 负数：回落 +0.0。
+        assert_eq!(v615_positive_or_zero(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(-0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(-1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(f64::MIN).to_bits(), 0x0000_0000_0000_0000u64);
+        // NaN / ±Inf：回落 +0.0。
+        assert_eq!(v615_positive_or_zero(f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v615_positive_or_zero(f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式 `if v > 0.0 { v } else { 0.0 }` 循环逐值对照（有限输入）。
+        for &v in &[
+            0.0_f64,
+            -0.0,
+            -7.0,
+            f64::MIN_POSITIVE,
+            0.5,
+            1.0,
+            42.0,
+            1e15,
+            f64::MAX,
+        ] {
+            let old = if v > 0.0 { v } else { 0.0 };
+            assert_eq!(v615_positive_or_zero(v).to_bits(), old.to_bits(), "v={v}");
+        }
+        // 调用方式一致：经 v578_health_factor_of / v579_smoothed_rate_lap 常规值不变。
+        assert_eq!(v578_health_factor_of(3.0, 1.0).to_bits(), 0x3fea_aaaa_aaaa_aaaau64);
+        assert_eq!(v579_smoothed_rate_lap(4.0, 2.0).to_bits(), 0x3fe4_9f49_f49f_49f4u64);
     }
 }
