@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.597：图表第一百零一轮低风险打磨（复核 v0.2.596 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.596 未回退：v596_tip_ok_pct_f32（约 L2313）仍在原位、行为不变；
+//! - kpi 瓦片进度比例哨兵抽成纯函数 v597_kpi_ratio_sentinel（约 L2332，调用点约 L1249-1250）：
+//!   total > 0.0 时 fin_or_zero((alive ÷ total).clamp(0.0, 1.0)) 否则 −1.0（先除后夹，与旧内联次序一致）；
+//!   与 pool_ratio / ck_ratio 旧内联逐位一致（total 非有限 / NaN → 比较为假走 −1.0；alive 非有限 → fin_or_zero 兜底 0.0；商溢出 → clamp 1.0）；
+//! - 计数取整抽成纯函数 v597_round_i64（约 L2343，调用点约 L3357 / L3395 / L3398 / L3775）：
+//!   有限走 v.round() as i64（f32/f64 半数远离零，与旧式一致；超 i64 范围饱和），非有限回落 0
+//!   （旧式 +Inf → i64::MAX、−Inf → i64::MIN 为有意加固；常规有限逐位一致、退化输入有意加固）；
+//! - 另新增纯逻辑 2 条 v597_kpi_ratio_sentinel_branches / v597_round_i64_branches；测试总数 +2。
 //! v0.2.596：图表第一百轮低风险打磨（复核 v0.2.595 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.595 未回退：v595_mask_key（约 L1839）仍在原位、行为不变；
 //! - traffic 明细悬停浮层「成功率」读数抽成纯函数 v596_tip_ok_pct_f32（约 L2302，调用点约 L3287）：
@@ -1236,8 +1245,9 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     // v0.2.590：活跃站点存活率占比走纯函数 v590_kpi_site_ratio（常规有限输入逐位不变；非有限 / groups ≤ 0 回落 0.0）。
     let site_ratio = v590_kpi_site_ratio(groups_alive, groups);
     // v0.2.427：各瓦片底部进度条比例（-1 表示不画进度条）。
-    let pool_ratio = if pool_total > 0.0 { fin_or_zero((pool_alive / pool_total).clamp(0.0, 1.0)) } else { -1.0 };
-    let ck_ratio = if sites > 0.0 { fin_or_zero((ok_today / sites).clamp(0.0, 1.0)) } else { -1.0 };
+    // v0.2.597：pool_ratio / ck_ratio 走纯函数 v597_kpi_ratio_sentinel（与旧内联逐位一致）。
+    let pool_ratio = v597_kpi_ratio_sentinel(pool_alive, pool_total);
+    let ck_ratio = v597_kpi_ratio_sentinel(ok_today, sites);
     let ratios: [f64; 5] = [site_ratio / 100.0, -1.0, -1.0, pool_ratio, ck_ratio];
     let items: [(&str, Icon, Tone, f64, String, String, View); 5] = [
         ("活跃站点", Icon::Server, Tone::Green, groups_alive, format!("/ {}", fmt_compact(groups)), format!("启用 {} 站，存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio), View::Groups),
@@ -2315,6 +2325,28 @@ fn v596_tip_ok_pct_f32(ok_b: f64, bt: f64) -> f32 {
     p as f32
 }
 
+/// v0.2.597：kpi 瓦片进度比例哨兵（纯逻辑，便于退化输入回归）——
+/// total > 0.0 时 fin_or_zero((alive ÷ total).clamp(0.0, 1.0))，否则 −1.0（先除后夹，与旧内联次序一致）；
+/// 与 pool_ratio / ck_ratio 旧内联 `if total > 0.0 { fin_or_zero((alive / total).clamp(0.0, 1.0)) } else { -1.0 }` 逐位一致
+/// （total 为 NaN / ≤ 0 → 比较为假走 −1.0；total = +Inf → 商 0.0；alive 非有限经 fin_or_zero 兜底；商溢出 +Inf 夹 1.0 再经 fin_or_zero）。
+fn v597_kpi_ratio_sentinel(alive: f64, total: f64) -> f64 {
+    if total > 0.0 {
+        fin_or_zero((alive / total).clamp(0.0, 1.0))
+    } else {
+        -1.0
+    }
+}
+
+/// v0.2.597：计数取整（纯逻辑，便于退化输入回归）——
+/// 有限走 v.round() as i64（半数远离零；超 i64 范围按 Rust 饱和语义转 i64::MIN / i64::MAX），非有限回落 0；
+/// 旧式 +Inf → i64::MAX、−Inf → i64::MIN 为有意加固；常规有限逐位一致、退化输入有意加固。
+fn v597_round_i64(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round() as i64
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3321,7 +3353,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let half_r = traffic_tip_half_r(w, half_l);
                 let time_raw = fit_text(p, &fmt_hm(b.0), half_l, &tf);
                 let time_s: String = if pt::tw(p, &time_raw, &tf) <= half_l { time_raw } else { String::new() };
-                let tot_raw = fit_text(p, &format!("共 {} 次", fmt_int(bt.round() as i64)), half_r, &bf);
+                // v0.2.597：计数取整走纯函数 v597_round_i64（常规有限逐位一致；非有限有意加固回落 0）。
+                let tot_raw = fit_text(p, &format!("共 {} 次", fmt_int(v597_round_i64(bt))), half_r, &bf);
                 let tot_s: String = if pt::tw(p, &tot_raw, &bf) <= half_r { tot_raw } else { String::new() };
                 // v0.2.517：浮层首行时间与明细表头同口径，深色用 tip_sub_c，极暗底更清晰；浅色仍为 muted。
                 p.text(Pos2::new(br.min.x + 8.0, br.min.y + 11.5), Align2::LEFT_CENTER, &time_s, tf.clone(), ch::tip_sub_c(col));
@@ -3359,10 +3392,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // 可能叠字 → 与极矮浮层同口径整行省略（首行时间 + 总数 + 占比条保留）；w ≥ 50px 时 half_l + half_r + 2 ≤ w − 16，
                 // 常规宽度（w 恒 ≥ 96px）像素不变。
                 if hh >= 44.0 && (w - 16.0) >= 34.0 {
-                    let ok_raw = fit_text(p, &format!("成功 {}（{ok_pct_s}%）", fmt_int(ok_b.round() as i64)), half_l, &tf);
+                    let ok_raw = fit_text(p, &format!("成功 {}（{ok_pct_s}%）", fmt_int(v597_round_i64(ok_b))), half_l, &tf);
                     let ok_line: String = if pt::tw(p, &ok_raw, &tf) <= half_l { ok_raw } else { String::new() };
                     p.text(Pos2::new(br.min.x + 8.0, br.min.y + 35.0), Align2::LEFT_CENTER, &ok_line, tf.clone(), pt::mix(Tone::Green.c500(), col.ink, ok_tone));
-                    let fail_raw = fit_text(p, &format!("失败 {}（{fail_pct_s}%）", fmt_int(fail_b.round() as i64)), half_r, &tf);
+                    let fail_raw = fit_text(p, &format!("失败 {}（{fail_pct_s}%）", fmt_int(v597_round_i64(fail_b))), half_r, &tf);
                     let fail_line: String = if pt::tw(p, &fail_raw, &tf) <= half_r { fail_raw } else { String::new() };
                     p.text(Pos2::new(br.max.x - 8.0, br.min.y + 35.0), Align2::RIGHT_CENTER, &fail_line, tf.clone(), pt::mix(Tone::Rose.c500(), col.ink, fail_tone));
                 }
@@ -3739,7 +3772,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     vec![
                         ("成功率".to_string(), format!("{rate:.1}%"), ring_col),
                         ("失败率".to_string(), format!("{req_fail_pct:.1}%"), Tone::Rose.c500()),
-                        ("请求".to_string(), fmt_int(req_total.round() as i64), col.muted),
+                        ("请求".to_string(), fmt_int(v597_round_i64(req_total)), col.muted),
                     ]
                 } else {
                     vec![
@@ -6480,5 +6513,80 @@ mod tests {
         assert_eq!(v596_tip_ok_pct_f32(1e300, 1.0).to_bits(), 0x7f80_0000);
         assert_eq!(v596_tip_ok_pct_f32(1e308, 1e-300), 0.0);
         assert_eq!(v596_tip_ok_pct_f32(1e308, 1e-300).to_bits(), 0x0000_0000);
+    }
+
+    #[test]
+    fn v597_kpi_ratio_sentinel_branches() {
+        // v597_kpi_ratio_sentinel：常规有限 —— 50 / 100 = 0.5；1 / 4 = 0.25；0 / 10 = 0.0；10 / 10 = 1.0。
+        assert_eq!(v597_kpi_ratio_sentinel(50.0, 100.0), 0.5);
+        assert_eq!(v597_kpi_ratio_sentinel(1.0, 4.0), 0.25);
+        assert_eq!(v597_kpi_ratio_sentinel(0.0, 10.0), 0.0);
+        assert_eq!(v597_kpi_ratio_sentinel(10.0, 10.0), 1.0);
+        // f64 近似逐位（先除后夹）：1 / 3 → 0x3fd5_5555_5555_5555；2 / 3 → 0x3fe5_5555_5555_5555；
+        // 7 / 9 → 0x3fe8_e38e_38e3_8e39；1 / 7 → 0x3fc2_4924_9249_2492；1 / 3e9 → 0x3df6_e80f_e033_c8c6。
+        assert_eq!(v597_kpi_ratio_sentinel(1.0, 3.0).to_bits(), 0x3fd5_5555_5555_5555);
+        assert_eq!(v597_kpi_ratio_sentinel(2.0, 3.0).to_bits(), 0x3fe5_5555_5555_5555);
+        assert_eq!(v597_kpi_ratio_sentinel(7.0, 9.0).to_bits(), 0x3fe8_e38e_38e3_8e39);
+        assert_eq!(v597_kpi_ratio_sentinel(1.0, 7.0).to_bits(), 0x3fc2_4924_9249_2492);
+        assert_eq!(v597_kpi_ratio_sentinel(1.0, 3_000_000_000.0).to_bits(), 0x3df6_e80f_e033_c8c6);
+        // 越界夹紧：150 / 100 → 1.0；−5 / 100 = −0.05 夹 0.0；−0.0 / 10 → 夹后 −0.0 经 fin_or_zero 归 +0.0。
+        assert_eq!(v597_kpi_ratio_sentinel(150.0, 100.0), 1.0);
+        assert_eq!(v597_kpi_ratio_sentinel(-5.0, 100.0), 0.0);
+        assert_eq!(v597_kpi_ratio_sentinel(-0.0, 10.0), 0.0);
+        assert_eq!(v597_kpi_ratio_sentinel(-0.0, 10.0).to_bits(), 0x0000_0000_0000_0000);
+        // total ≤ 0 哨兵：0 / −0.0 / −5 / NaN 一律 −1.0（比较为假）；alive 任意（含非有限）不影响哨兵。
+        for t in [0.0, -0.0, -5.0, f64::NAN] {
+            assert_eq!(v597_kpi_ratio_sentinel(5.0, t), -1.0);
+            assert_eq!(v597_kpi_ratio_sentinel(5.0, t).to_bits(), 0xbff0_0000_0000_0000);
+            assert_eq!(v597_kpi_ratio_sentinel(f64::NAN, t), -1.0);
+        }
+        // 非有限 alive：NaN / −Inf → 夹紧透传 / 负夹 0，均经 fin_or_zero 归 0.0（−Inf 夹 0.0）；+Inf → 夹 1.0。
+        assert_eq!(v597_kpi_ratio_sentinel(f64::NAN, 10.0), 0.0);
+        assert_eq!(v597_kpi_ratio_sentinel(f64::INFINITY, 10.0), 1.0);
+        assert_eq!(v597_kpi_ratio_sentinel(f64::NEG_INFINITY, 10.0), 0.0);
+        // total = +Inf：比较为真，有限 alive / +Inf = 0.0；+Inf / +Inf = NaN → fin_or_zero 0.0。
+        assert_eq!(v597_kpi_ratio_sentinel(10.0, f64::INFINITY), 0.0);
+        assert_eq!(v597_kpi_ratio_sentinel(f64::INFINITY, f64::INFINITY), 0.0);
+        // 商溢出：f64::MAX / f64::MIN_POSITIVE → +Inf 夹 1.0；极小商 1 / f64::MAX ≈ 5.6e-309 原样返回。
+        assert_eq!(v597_kpi_ratio_sentinel(f64::MAX, f64::MIN_POSITIVE), 1.0);
+        assert_eq!(v597_kpi_ratio_sentinel(1.0, f64::MAX).to_bits(), 0x0004_0000_0000_0000);
+    }
+
+    #[test]
+    fn v597_round_i64_branches() {
+        // v597_round_i64：常规有限半数远离零 —— 0.5 → 1；−0.5 → −1；2.5 → 3；−2.5 → −3；3.5 → 4；4.5 → 5。
+        assert_eq!(v597_round_i64(0.5), 1);
+        assert_eq!(v597_round_i64(-0.5), -1);
+        assert_eq!(v597_round_i64(2.5), 3);
+        assert_eq!(v597_round_i64(-2.5), -3);
+        assert_eq!(v597_round_i64(3.5), 4);
+        assert_eq!(v597_round_i64(4.5), 5);
+        // 非半数：0.0 / −0.0 / 1.49 / −1.49 → 0 / 0 / 1 / −1；0.49999997 → 0；0.5000001 → 1；12.6 → 13；−12.6 → −13。
+        assert_eq!(v597_round_i64(0.0), 0);
+        assert_eq!(v597_round_i64(-0.0), 0);
+        assert_eq!(v597_round_i64(1.49), 1);
+        assert_eq!(v597_round_i64(-1.49), -1);
+        assert_eq!(v597_round_i64(0.499_999_97), 0);
+        assert_eq!(v597_round_i64(0.500_000_1), 1);
+        assert_eq!(v597_round_i64(12.6), 13);
+        assert_eq!(v597_round_i64(-12.6), -13);
+        // 大整数精确区：1e15 → 1000000000000000；2^53 = 9007199254740992 原样；−2^53 原样。
+        assert_eq!(v597_round_i64(1e15), 1_000_000_000_000_000);
+        assert_eq!(v597_round_i64(9_007_199_254_740_992.0), 9_007_199_254_740_992);
+        assert_eq!(v597_round_i64(-9_007_199_254_740_992.0), -9_007_199_254_740_992);
+        // 超 i64 范围有限值饱和：±1e300 / f64::MAX → i64::MAX / i64::MIN；2^63 = 9223372036854775808.0 → i64::MAX；
+        // −2^63 恰为 i64::MIN。
+        assert_eq!(v597_round_i64(1e300), i64::MAX);
+        assert_eq!(v597_round_i64(f64::MAX), i64::MAX);
+        assert_eq!(v597_round_i64(-1e300), i64::MIN);
+        assert_eq!(v597_round_i64(f64::MIN), i64::MIN);
+        assert_eq!(v597_round_i64(9_223_372_036_854_775_808.0), i64::MAX);
+        assert_eq!(v597_round_i64(-9_223_372_036_854_775_808.0), i64::MIN);
+        // 非有限：NaN / +Inf / −Inf 一律回落 0（旧式 +Inf → i64::MAX、−Inf → i64::MIN 为有意加固）。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v597_round_i64(v), 0);
+        }
+        assert_eq!(v597_round_i64(f64::INFINITY), 0);
+        assert_eq!(v597_round_i64(f64::NEG_INFINITY), 0);
     }
 }

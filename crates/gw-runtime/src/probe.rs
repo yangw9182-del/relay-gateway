@@ -13,6 +13,9 @@
 //!
 //! 写盘策略：**合并而不是覆盖**。只跑部分组（limit）时，没探到的组要保留上次结论，
 //! 否则一次小规模刷新会把整份快照削成几条，选号立刻退化成全池乱撞。
+//!
+//! v0.2.597：`probe_one` 里「哪些状态码值得换头重试」的内联 `matches!` 抽成纯函数
+//! `v597_probe_status_retryable`，常规状态码判定逐位不变。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -330,7 +333,7 @@ async fn probe_one(
                 let k = CapsKind::classify(status as i64, &detail, false);
                 last = (k, lat, status as i64, head(&detail, 180));
                 // 只有"可能是临时抖动/被 WAF 挡"的状态才值得换头再试一次
-                if !matches!(status, 403 | 429 | 500 | 502 | 503 | 0) {
+                if !v597_probe_status_retryable(status) {
                     break;
                 }
             }
@@ -592,6 +595,12 @@ fn v580_secs_2dp(lat: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// v0.2.597：上游失败状态码是否值得换一套请求头重试一次（纯函数）。
+/// 与旧内联 `matches!(status, 403 | 429 | 500 | 502 | 503 | 0)` 对全部 u16 状态码逐位一致。
+fn v597_probe_status_retryable(status: u16) -> bool {
+    matches!(status, 403 | 429 | 500 | 502 | 503 | 0)
 }
 
 /// 写快照（先写临时文件再 rename，别让网关读到半截 JSON）。
@@ -1565,5 +1574,37 @@ mod tests {
         assert_eq!(v580_secs_2dp(f64::MAX), 0.0);
         assert_eq!(v580_secs_2dp(1.0e307), 0.0);
         assert!(v580_secs_2dp(f64::MAX / 100.0).is_finite());
+    }
+
+    // ---------- v0.2.597：失败状态码是否换头重试抽成纯函数 v597_probe_status_retryable ----------
+    #[test]
+    fn v597_probe_status_retryable_matches_inline_and_guards_edges() {
+        // 与旧内联 matches!(status, 403 | 429 | 500 | 502 | 503 | 0) 全量比对与逐项手算。
+        for status in 0u16..=u16::MAX {
+            let old = matches!(status, 403 | 429 | 500 | 502 | 503 | 0);
+            assert_eq!(v597_probe_status_retryable(status), old, "status={status}");
+        }
+        // 值得换头重试：0（连接层失败无状态码）、403、429、500、502、503。
+        assert!(v597_probe_status_retryable(0));
+        assert!(v597_probe_status_retryable(403));
+        assert!(v597_probe_status_retryable(429));
+        assert!(v597_probe_status_retryable(500));
+        assert!(v597_probe_status_retryable(502));
+        assert!(v597_probe_status_retryable(503));
+        // 其余状态码一次定性：不重试。
+        assert!(!v597_probe_status_retryable(1));
+        assert!(!v597_probe_status_retryable(200));
+        assert!(!v597_probe_status_retryable(400));
+        assert!(!v597_probe_status_retryable(401));
+        assert!(!v597_probe_status_retryable(404));
+        assert!(!v597_probe_status_retryable(499));
+        assert!(!v597_probe_status_retryable(501));
+        assert!(!v597_probe_status_retryable(504));
+        assert!(!v597_probe_status_retryable(u16::MAX));
+        // json! 侧验证同函数结果可序列化为预期布尔值。
+        let v = json!({"retry": v597_probe_status_retryable(429)});
+        assert_eq!(v["retry"].as_bool(), Some(true));
+        let v2 = json!({"retry": v597_probe_status_retryable(200)});
+        assert_eq!(v2["retry"].as_bool(), Some(false));
     }
 }

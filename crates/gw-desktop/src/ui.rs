@@ -62,6 +62,7 @@
 //! - v0.2.593：低风险纯重构（1 处，2026-12-30）—— 模型概览「拼写别名」KPI 副标题文案抽为纯函数 `v593_avg_spell_txt`：常规（平均值有限）沿用 `format!("平均 {:.1} 个 / 模型", avg)` 逐字不变（3.5 → 「平均 3.5 个 / 模型」；1.25 → 「平均 1.2 个 / 模型」；0.25 → 「平均 0.2 个 / 模型」；负有限值保持旧式符号如 −2.25 → 「平均 -2.2 个 / 模型」）；平均值非有限（NaN / ±∞，旧版会拼出「平均 NaN / inf 个 / 模型」）时归「平均 — 个 / 模型」；调用处 `models_loaded` 门槛不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 监控流水 / 调用历史行「生成速率」文本抽为纯函数 `v594_tps_txt`：常规（速率有限且 > 0）沿用 `format!("{:.1} t/s", tps)` 逐字不变（12.34 → 「12.3 t/s」；1.25 → 「1.2 t/s」；0.25 → 「0.2 t/s」；100.0 → 「100.0 t/s」；0.04 → 「0.0 t/s」；负有限值保持旧式符号如 −5.0 → 「-5.0 t/s」不夹取）；退化守卫：tps ≤ 0（缺失 / 零 / 负，调用处 `> 0.0` 门槛不变）或非有限（NaN / ±∞，旧版 +∞ 会拼出「inf t/s」）时归「-」（与旧内联 `else` 分支逐字一致，不再拼出「NaN t/s / inf t/s」）；监控流水与调用历史两处生成速率列共用。附 `#[test]`；沿用既有 Id / tooltip 文案（生成速率悬停提示保持原 `{:.1} tok/s` 口径不变），不新增 Id / 不新增常驻重绘。
 //! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 接入客户端网关地址 / 协议芯片「空白兜底「—」+ 超长按字符数截断」抽为纯函数 `v595_opt_trunc`：原始串 `trim()` 为空时归「—」，否则沿用 `trunc(raw, n)` 逐字不变（短串原文不变，超长按 n 字符截断并补「…」）；网关地址（72）与协议（24）两处芯片共用，悬停提示与 `has` 判据口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 预乘颜色通道 / alpha 字节转换抽为纯函数 `v597_premul_u8`：常规（k 有限，常规为 `animate_bool_with_time` 输出的 [0, 1] 值）沿用 `((ch as f32 * k).round().clamp(0.0, 255.0)) as u8` 逐位不变（255 × 1.0 → 255；255 × 0.5 → 128；128 × 0.5 → 64；200 × 0.25 → 50；255 × 0.004 → 1；128 × 1.5 → 192；10 × -0.5 → 0）；见证面（`glass_corner_grad` 四角与 `soft_bloom` 亮核 / 中圈）以 `v597_premul_u8(255, a)` 代替 alpha 字节，有限 k 下 `255.0 * a` 与旧式 `a * 255.0` 在 IEEE-754 下逐位相同；k 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式饱和为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 卡片环境落影 alpha（悬浮缓动）抽为纯函数 `v596_card_amb_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 28.0 } else { 10.0 }) + (if dark { 10.0 } else { 6.0 }) * hv).round() as u8` 逐位不变（深色 dark=true：0.0 → 28；0.5 → 33；1.0 → 38；浅色 dark=false：0.0 → 10；0.5 → 13；1.0 → 16）；`hv` 非有限时保持旧内联 `f32::round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
@@ -2936,10 +2937,10 @@ fn glass_corner_grad(r: Rect, cr: u8, color: Color32, alpha: f32) -> Option<egui
             let right = x0 + w - inset;
             let x = left + (right - left) * tx;
             let ca = alpha * kxv * kyv;
-            let au = (ca * 255.0).round().clamp(0.0, 255.0) as u8;
-            let pr = ((color.r() as f32 * ca).round() as u8).min(au);
-            let pg = ((color.g() as f32 * ca).round() as u8).min(au);
-            let pb = ((color.b() as f32 * ca).round() as u8).min(au);
+            let au = v597_premul_u8(255, ca);
+            let pr = v597_premul_u8(color.r(), ca).min(au);
+            let pg = v597_premul_u8(color.g(), ca).min(au);
+            let pb = v597_premul_u8(color.b(), ca).min(au);
             m.colored_vertex(Pos2::new(x, y), Color32::from_rgba_premultiplied(pr, pg, pb, au));
         }
     }
@@ -2967,17 +2968,17 @@ fn soft_bloom(p: &Painter, clip_r: Rect, center: Pos2, rx: f32, ry: f32, color: 
         return;
     }
     let c0 = Color32::from_rgba_premultiplied(
-        (color.r() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
-        (color.g() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
-        (color.b() as f32 * alpha).round().clamp(0.0, 255.0) as u8,
-        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+        v597_premul_u8(color.r(), alpha),
+        v597_premul_u8(color.g(), alpha),
+        v597_premul_u8(color.b(), alpha),
+        v597_premul_u8(255, alpha),
     );
     let cm_a = alpha * 0.42;
     let cm = Color32::from_rgba_premultiplied(
-        (color.r() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
-        (color.g() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
-        (color.b() as f32 * cm_a).round().clamp(0.0, 255.0) as u8,
-        (cm_a * 255.0).round().clamp(0.0, 255.0) as u8,
+        v597_premul_u8(color.r(), cm_a),
+        v597_premul_u8(color.g(), cm_a),
+        v597_premul_u8(color.b(), cm_a),
+        v597_premul_u8(255, cm_a),
     );
     let c1 = Color32::TRANSPARENT;
     let clip = p.with_clip_rect(clip_r);
@@ -5965,6 +5966,22 @@ fn v596_card_amb_a(dark: bool, hv: f32) -> u8 {
     let base = if dark { 28.0_f32 } else { 10.0_f32 };
     let gain = if dark { 10.0_f32 } else { 6.0_f32 };
     (base + gain * hv).round() as u8
+}
+
+/// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
+/// 结果夹取到 [0, 255] 后转 u8）。常规有限 k 与旧内联 `(ch as f32 * k).round().clamp(0.0, 255.0) as u8` 逐位一致；
+/// `255.0 * k` 与 `k * 255.0` 在 IEEE-754 下逐位相同（alpha 字节以 `v597_premul_u8(255, a)` 调用）。
+/// k 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0：常规有限逐位一致、退化输入有意加固
+/// （+∞ 旧式 saturating cast 为 255，此处有意改为 0）。
+fn v597_premul_u8(ch: u8, k: f32) -> u8 {
+    if !k.is_finite() {
+        return 0;
+    }
+    let v = ch as f32 * k;
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round().clamp(0.0, 255.0) as u8
 }
 
 /// v0.2.358：表格整行底色 —— 第 0 行为表头带，偶数行为极淡斑马纹（配合 `row_end` 铺满卡片宽度）。
@@ -13753,5 +13770,39 @@ mod tests {
         assert_eq!(v596_card_amb_a(false, -0.5), 7);
         assert_eq!(v596_card_amb_a(true, 2.0), 48);
         assert_eq!(v596_card_amb_a(false, 2.0), 22);
+    }
+
+    #[test]
+    fn v597_premul_u8_branches() {
+        // 常规：ch × k 后 round()（half-away-from-zero）再夹取 [0, 255]。
+        assert_eq!(v597_premul_u8(255, 1.0), 255);
+        assert_eq!(v597_premul_u8(255, 0.5), 128);
+        assert_eq!(v597_premul_u8(0, 1.0), 0);
+        assert_eq!(v597_premul_u8(128, 0.5), 64);
+        assert_eq!(v597_premul_u8(200, 0.25), 50);
+        assert_eq!(v597_premul_u8(255, 0.004), 1);
+        assert_eq!(v597_premul_u8(1, 0.5), 1);
+        assert_eq!(v597_premul_u8(128, 1.5), 192);
+        assert_eq!(v597_premul_u8(10, 1.5), 15);
+        assert_eq!(v597_premul_u8(10, -0.5), 0);
+        // 与旧内联式逐位一致（有限 k，含 >1 外插值与舍入边界）。
+        for &ch in &[0u8, 1, 10, 128, 200, 254, 255] {
+            for &k in &[0.0_f32, 0.004, 0.1, 0.25, 0.42, 0.5, 0.7, 1.0, 1.5] {
+                let old = (ch as f32 * k).round().clamp(0.0, 255.0) as u8;
+                assert_eq!(v597_premul_u8(ch, k), old);
+            }
+        }
+        // alpha 字节：v597_premul_u8(255, a) 与旧式 (a * 255.0).round().clamp(0.0, 255.0) as u8 一致。
+        for &a in &[0.0_f32, 0.004, 0.1, 0.25, 0.42, 0.5, 0.7, 1.0] {
+            let old = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            assert_eq!(v597_premul_u8(255, a), old);
+        }
+        // 非有限守卫：常规有限逐位一致、退化输入有意加固 —— 非有限 k 或乘积非有限一律返回 0（+∞ 旧式为 255，此处有意改为 0）。
+        assert_eq!(v597_premul_u8(128, f32::NAN), 0);
+        assert_eq!(v597_premul_u8(128, f32::INFINITY), 0);
+        assert_eq!(v597_premul_u8(255, f32::INFINITY), 0);
+        assert_eq!(v597_premul_u8(128, f32::NEG_INFINITY), 0);
+        assert_eq!(v597_premul_u8(255, f32::MAX), 0);
+        assert_eq!(v597_premul_u8(128, f32::MAX), 0);
     }
 }

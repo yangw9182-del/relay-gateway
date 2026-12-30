@@ -57,6 +57,7 @@
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 成本估算（cost）明细行金额文本抽为纯函数 `v594_cny_txt`：常规（cny 有限）沿用 `format!("¥{cny:.2}")` 逐字不变（0.0 → 「¥0.00」；12.5 → 「¥12.50」；1.005 → 「¥1.00」；2.675 → 「¥2.67」；99.995 → 「¥100.00」；负有限值保持旧式符号如 −3.5 → 「¥-3.50」）；退化守卫：cny 非有限（NaN / ±∞，旧版 +∞ 会拼出「¥inf」）时归「¥—」（不再把 NaN / inf 传入明细行文案与环形图例）；调用处明细追加占比与 `mode == "detail" && cost_cny > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 各积木卡片内容区高度门槛 `body.height() < 24.0` 抽为纯函数 `v595_body_too_short`：常规沿用 `height < 24.0` 判定逐位不变（24.0 → false；23.99 → true；0.0 / 负值 → true），`height` 非有限（NaN / ±∞）时归 true（旧版 NaN 比较为 false 会放行并继续绘制；±∞ 高视为足够不早退，与原比较结果一致，这里统一按「非有限即早退」防御性归 true）；站点分级 / 热门调度 / 签到概览 / 模型热度 / 失败诊断 / 免费模型 / 成本估算七处调用处共用，早退分支与文案口径不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 环形图图例行 / 明细行悬停顶部高光 alpha 抽为纯函数 `v596_hov_hl_a`：常规（t 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 14.0 } else { light }) * t).round() as u8` 逐位不变（环形图例 light=60.0：深色 1.0 → 14、0.5 → 7；浅色 1.0 → 60、0.5 → 30；明细行 light=70.0：浅色 1.0 → 70、0.5 → 35）；`t` 非有限或乘积极限时保持旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；浅色明细行 t=4.0 → 280 封顶 255）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 概览链接悬停落影与「只看失败」按住阴影 alpha 抽为纯函数 `v597_hov_shadow_a`：常规（e / k 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用左结合 `(((if dark { 0.30_f32 } else { 0.09_f32 }) * e * k) * 255.0).round() as u8` 逐位不变（深色满值 77、浅色满值 23；深色 0.5 → 38、浅色 0.5 → 11；深色 e=1 k=0.35 → 27、浅色 → 8）；e 或 k 非有限、或乘积极限溢出 / NaN 时返回 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式 saturating cast 为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -252,7 +253,7 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     if hov {
         pt::glow(p, lr, 5, col.accent, (if dark { 0.16 } else { 0.10 }) * hv * press_k, 7);
         // v0.2.551：链接悬停落影走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
-        pt::shadow(p, lr, 5, [0, 1], 3, col.shadow_ink((((if dark { 0.30_f32 } else { 0.09_f32 }) * hv * press_k) * 255.0).round() as u8));
+        pt::shadow(p, lr, 5, [0, 1], 3, col.shadow_ink(v597_hov_shadow_a(dark, hv, press_k)));
         pt::boxed(p, lr, 5, col.accent_soft(((if dark { 38.0 } else { 24.0 }) * hv).round() as u8), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.36 } else { 0.26 }) * hv)));
         pt::top_hl(p, lr, 5, dark, 0.85 * hv * press_k);
         let tx0 = lr.center().x - pt::tw(p, label, &fh) * 0.5;
@@ -1119,7 +1120,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         if on {
             let gk = 1.0 - 0.70 * fprs;
             pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh * gk, 8);
-            pt::shadow(p, tr, 7, [0, 1], 3, col.shadow_ink((((if dark { 0.30_f32 } else { 0.09_f32 }) * fh * gk) * 255.0).round() as u8));
+            pt::shadow(p, tr, 7, [0, 1], 3, col.shadow_ink(v597_hov_shadow_a(dark, fh, gk)));
         }
         let base_fill = if on {
             let rose_a = (if dark { 0.16 } else { 0.10 }) + (if dark { 0.06 } else { 0.05 }) * fprs;
@@ -2637,6 +2638,21 @@ fn v596_hov_hl_a(dark: bool, t: f32, light: f32) -> u8 {
     (base * t).round() as u8
 }
 
+/// v0.2.597：悬停 / 按住阴影 alpha —— 深色基底 0.30、浅色基底 0.09，按旧式左结合 (((base * e) * k) * 255.0).round() as u8
+/// 逐位计算（f32::round 为 half-away-from-zero）。非有限（e 或 k 为 NaN / ±∞，或乘积溢出 / NaN）返回 0（常规有限逐位一致、退化输入有意加固：
+/// +∞ 旧式 saturating cast 为 255，此处有意改为 0；与 v597_premul_u8 同口径）。e / k 常规为 animate_bool_with_time 输出的 [0, 1] 有限值。
+fn v597_hov_shadow_a(dark: bool, e: f32, k: f32) -> u8 {
+    if !e.is_finite() || !k.is_finite() {
+        return 0;
+    }
+    let base = if dark { 0.30_f32 } else { 0.09_f32 };
+    let v = (base * e * k) * 255.0;
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round() as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4026,5 +4042,44 @@ mod tests {
         assert_eq!(v596_hov_hl_a(false, 4.0, 70.0), 255);
         assert_eq!(v596_hov_hl_a(true, 18.0, 60.0), 252);
         assert_eq!(v596_hov_hl_a(true, -1.0, 60.0), 0);
+    }
+
+    #[test]
+    fn v597_hov_shadow_a_branches() {
+        // 常规：深色基底 0.30 / 浅色 0.09，左结合 (((base * e) * k) * 255.0).round()。
+        assert_eq!(v597_hov_shadow_a(true, 1.0, 1.0), 77);
+        assert_eq!(v597_hov_shadow_a(false, 1.0, 1.0), 23);
+        assert_eq!(v597_hov_shadow_a(true, 0.5, 1.0), 38);
+        assert_eq!(v597_hov_shadow_a(false, 0.5, 1.0), 11);
+        assert_eq!(v597_hov_shadow_a(true, 1.0, 0.35), 27);
+        assert_eq!(v597_hov_shadow_a(false, 1.0, 0.35), 8);
+        assert_eq!(v597_hov_shadow_a(true, 0.5, 0.35), 13);
+        assert_eq!(v597_hov_shadow_a(false, 0.5, 0.35), 4);
+        assert_eq!(v597_hov_shadow_a(true, 0.25, 1.0), 19);
+        assert_eq!(v597_hov_shadow_a(false, 0.25, 1.0), 6);
+        assert_eq!(v597_hov_shadow_a(true, 0.7, 0.65), 35);
+        assert_eq!(v597_hov_shadow_a(false, 0.7, 0.65), 10);
+        assert_eq!(v597_hov_shadow_a(true, 0.0, 1.0), 0);
+        assert_eq!(v597_hov_shadow_a(false, 0.0, 1.0), 0);
+        assert_eq!(v597_hov_shadow_a(true, 1.5, 1.0), 115);
+        assert_eq!(v597_hov_shadow_a(false, 1.5, 1.0), 34);
+        assert_eq!(v597_hov_shadow_a(true, 4.0, 1.0), 255);
+        // 与旧内联式逐位一致（有限输入，含 >1 外插值与舍入边界）。
+        for &dark in &[true, false] {
+            for &ev in &[0.0_f32, 0.004, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 1.5, 4.0, -1.0] {
+                for &k in &[0.0_f32, 0.1, 0.35, 0.5, 0.65, 1.0, 1.3] {
+                    let old = (((if dark { 0.30_f32 } else { 0.09_f32 }) * ev * k) * 255.0).round() as u8;
+                    assert_eq!(v597_hov_shadow_a(dark, ev, k), old);
+                }
+            }
+        }
+        // 非有限守卫：常规有限逐位一致、退化输入有意加固 —— 非有限 e / k 或乘积非有限一律返回 0（+∞ 旧式为 255，此处有意改为 0）。
+        assert_eq!(v597_hov_shadow_a(true, f32::NAN, 1.0), 0);
+        assert_eq!(v597_hov_shadow_a(false, 1.0, f32::NAN), 0);
+        assert_eq!(v597_hov_shadow_a(true, f32::INFINITY, 1.0), 0);
+        assert_eq!(v597_hov_shadow_a(false, 1.0, f32::INFINITY), 0);
+        assert_eq!(v597_hov_shadow_a(true, f32::NEG_INFINITY, 1.0), 0);
+        assert_eq!(v597_hov_shadow_a(false, f32::MAX, 1.0), 0);
+        assert_eq!(v597_hov_shadow_a(true, 1.0e38, 10.0), 0);
     }
 }

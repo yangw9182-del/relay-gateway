@@ -14,6 +14,9 @@
 //!    保留在候选池（`FUNNEL_SOFT`），避免突发 429 时立刻溢出到签到站拉高首字延迟。
 //! 2. 组×模型熔断、账号×模型黑名单、硬冷却、限速冷却中的账号直接排除。
 //! 3. 刚被 429 的账号不排除，只排到队尾（10 秒静默期内重撞成功率极低）。
+//!
+//! v0.2.597：`pick` 与 `explain` 两处排序共用的「非有限分数按 `f64::NEG_INFINITY` 处理」
+//! 内联式抽成纯函数 `v597_picker_sort_score`，常规有限分数与 NaN/±Inf 逐位一致。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -712,16 +715,8 @@ pub fn pick(
             // v0.2.517：非有限分数按最低处理（与 `explain` 排序口径一致），
             // 避免 NaN 让 `partial_cmp` 返回 None 退化成 Equal 而无法按后续 tie-break 定序。
             .then_with(|| {
-                let sa = if ca.score.is_finite() {
-                    ca.score
-                } else {
-                    f64::NEG_INFINITY
-                };
-                let sb = if cb.score.is_finite() {
-                    cb.score
-                } else {
-                    f64::NEG_INFINITY
-                };
+                let sa = v597_picker_sort_score(ca.score);
+                let sb = v597_picker_sort_score(cb.score);
                 sb.total_cmp(&sa)
             })
             .then_with(|| ca.gid.cmp(&cb.gid))
@@ -730,6 +725,16 @@ pub fn pick(
     });
     let chosen = &cands[idxs[0]];
     Ok(Some(take(chosen, state, ctx)))
+}
+
+/// v0.2.597：选号/解释排序用的分数归一 —— 非有限分数（NaN / ±Inf）一律按
+/// `f64::NEG_INFINITY` 处理（排最低），有限分数原样返回（逐位不变，保留 -0.0 符号位）。
+fn v597_picker_sort_score(score: f64) -> f64 {
+    if score.is_finite() {
+        score
+    } else {
+        f64::NEG_INFINITY
+    }
 }
 
 /// v0.2.521: clamp a config weight/speed into `[0.05, 5.0]`, falling back to
@@ -1231,16 +1236,8 @@ pub fn explain(
     // v0.2.513：总分降序；非有限分数按最低处理（避免 `partial_cmp` 返回 None 导致
     // 排序不确定），同分按 (gid, acct, real_model) 升序固定次序，保证解释结果可复现。
     rows.sort_by(|a, b| {
-        let sa = if a.score.is_finite() {
-            a.score
-        } else {
-            f64::NEG_INFINITY
-        };
-        let sb = if b.score.is_finite() {
-            b.score
-        } else {
-            f64::NEG_INFINITY
-        };
+        let sa = v597_picker_sort_score(a.score);
+        let sb = v597_picker_sort_score(b.score);
         sb.total_cmp(&sa)
             .then_with(|| a.gid.cmp(&b.gid))
             .then_with(|| a.acct.cmp(&b.acct))
@@ -1799,5 +1796,42 @@ mod tests {
         assert_eq!(v577_fail_divisor(f64::MAX), f64::MAX);
         assert_eq!(v577_fail_divisor(9.0e307), f64::MAX);
         assert!(v577_fail_divisor(9.0e307).is_finite());
+    }
+
+    // ---------- v0.2.597：排序分数归一抽成纯函数 v597_picker_sort_score ----------
+    #[test]
+    fn v597_picker_sort_score_matches_inline_and_guards_non_finite() {
+        use super::v597_picker_sort_score;
+        // 常规有限分数：与旧内联式 if score.is_finite() { score } else { f64::NEG_INFINITY } 逐位一致。
+        for s in [0.0_f64, -0.0, 1.5, -2.25, 1.0, 0.05, 12.345, f64::MAX, f64::MIN, f64::MIN_POSITIVE] {
+            let old = if s.is_finite() { s } else { f64::NEG_INFINITY };
+            assert_eq!(v597_picker_sort_score(s).to_bits(), old.to_bits(), "s={s}");
+        }
+        // 手算位模式：
+        // 0.0 → 0x0000_0000_0000_0000；-0.0 保留符号位 → 0x8000_0000_0000_0000；
+        // 1.5 → 0x3FF8_0000_0000_0000；-2.25 → 0xC002_0000_0000_0000；
+        // f64::MAX → 0x7FEF_FFFF_FFFF_FFFF；f64::MIN → 0xFFEF_FFFF_FFFF_FFFF。
+        assert_eq!(v597_picker_sort_score(0.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v597_picker_sort_score(-0.0).to_bits(), 0x8000_0000_0000_0000);
+        assert_eq!(v597_picker_sort_score(1.5).to_bits(), 0x3FF8_0000_0000_0000);
+        assert_eq!(v597_picker_sort_score(-2.25).to_bits(), 0xC002_0000_0000_0000);
+        assert_eq!(v597_picker_sort_score(f64::MAX).to_bits(), 0x7FEF_FFFF_FFFF_FFFF);
+        assert_eq!(v597_picker_sort_score(f64::MIN).to_bits(), 0xFFEF_FFFF_FFFF_FFFF);
+        // 非有限（NaN / +Inf / -Inf）一律回落 f64::NEG_INFINITY = 0xFFF0_0000_0000_0000。
+        for s in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -f64::NAN] {
+            assert_eq!(
+                v597_picker_sort_score(s).to_bits(),
+                f64::NEG_INFINITY.to_bits(),
+                "s={s}"
+            );
+            assert_eq!(
+                v597_picker_sort_score(s).to_bits(),
+                0xFFF0_0000_0000_0000
+            );
+        }
+        // 排序方向：非有限按最低处理，因此有限正分应排在 NaN 之前（降序 total_cmp）。
+        assert!(v597_picker_sort_score(1.5) > v597_picker_sort_score(f64::NAN));
+        assert!(v597_picker_sort_score(f64::NAN) < v597_picker_sort_score(0.0));
+        assert_eq!(v597_picker_sort_score(-0.0), v597_picker_sort_score(0.0));
     }
 }

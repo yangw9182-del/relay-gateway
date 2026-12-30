@@ -8,6 +8,10 @@
 //!
 //! `models_inventory.json` 只统计不裁剪：`registry::load_inventory` 已经只反序列化
 //! `models` 字段，重新 compact 只能省 5% 左右，不值得为它改读取路径。
+//!
+//! v0.2.597：报告与清理两处共用的过期截止时刻内联式
+//! `now.saturating_sub(hours.saturating_mul(3600))` 抽成纯函数 `v597_stale_cutoff_sat`
+//! （常规 u64 逐位一致，乘法/减法溢出饱和不 panic）。
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -219,10 +223,17 @@ fn backup_victims<'a>(files: &'a [Entry], keep: usize) -> Vec<&'a Entry> {
     victims
 }
 
+/// v0.2.597：过期判定截止时刻 `now - hours * 3600`（全程饱和运算）。
+/// 常规 u64 输入与旧内联式 `now.saturating_sub(hours.saturating_mul(3600))` 逐位一致；
+/// 极值输入（如 `now = u64::MAX`、`hours = u64::MAX`）饱和不回绕、不 panic。
+fn v597_stale_cutoff_sat(now: u64, hours: u64) -> u64 {
+    now.saturating_sub(hours.saturating_mul(3600))
+}
+
 /// 盘点一份占用报告（只读）。
 pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
     let now = now_secs();
-    let stale_before = now.saturating_sub(ttl_hours.saturating_mul(3600));
+    let stale_before = v597_stale_cutoff_sat(now, ttl_hours);
 
     // 1. 能力探测快照
     let caps = {
@@ -328,7 +339,7 @@ fn v583_cutoff_hours(older_days: u64, ttl_hours: u64) -> u64 {
 pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
     let now = now_secs();
     let hours = v583_cutoff_hours(older_days, ttl_hours);
-    let before = now.saturating_sub(hours.saturating_mul(3600));
+    let before = v597_stale_cutoff_sat(now, hours);
     let files: Vec<Entry> = list_files_where(caps_dir, is_caps_json_name)
         .into_iter()
         .filter(|e| e.mtime > 0 && e.mtime <= before)
@@ -688,5 +699,43 @@ mod tests {
         // json! 侧验证同函数结果可序列化为预期数值。
         let v = json!({"hours": v583_cutoff_hours(3, 12)});
         assert_eq!(v["hours"].as_u64(), Some(72));
+    }
+
+    #[test]
+    fn v597_stale_cutoff_sat_matches_inline_and_saturates_edges() {
+        // 常规有限 u64：与旧内联式 now.saturating_sub(hours.saturating_mul(3600)) 逐位一致。
+        for (now, hours) in [
+            (1_000_000u64, 12u64),
+            (100_000, 12),
+            (10_000, 12),
+            (43_200, 12),
+            (43_201, 12),
+            (0, 0),
+            (0, 12),
+            (u64::MAX, 0),
+            (u64::MAX, 1),
+            (1_000_000, u64::MAX),
+        ] {
+            let old = now.saturating_sub(hours.saturating_mul(3600));
+            assert_eq!(v597_stale_cutoff_sat(now, hours), old, "now={now} hours={hours}");
+        }
+        // 手算样例：
+        // now=1_000_000, hours=12 → 12*3600=43_200 → 1_000_000-43_200=956_800；
+        // now=100_000, hours=12 → 100_000-43_200=56_800；
+        // now=10_000, hours=12 → 10_000-43_200 下溢饱和到 0；
+        // now=43_200, hours=12 → 刚好相等 → 0；now=43_201 → 1。
+        assert_eq!(v597_stale_cutoff_sat(1_000_000, 12), 956_800);
+        assert_eq!(v597_stale_cutoff_sat(100_000, 12), 56_800);
+        assert_eq!(v597_stale_cutoff_sat(10_000, 12), 0);
+        assert_eq!(v597_stale_cutoff_sat(43_200, 12), 0);
+        assert_eq!(v597_stale_cutoff_sat(43_201, 12), 1);
+        assert_eq!(v597_stale_cutoff_sat(0, 0), 0);
+        // 极值：hours=0 时 hr*3600=0，原样返回 now；u64::MAX 时饱和不回绕。
+        assert_eq!(v597_stale_cutoff_sat(u64::MAX, 0), u64::MAX);
+        assert_eq!(v597_stale_cutoff_sat(u64::MAX, 1), u64::MAX - 3600);
+        assert_eq!(v597_stale_cutoff_sat(1_000_000, u64::MAX), 0);
+        // json! 侧验证同函数结果可序列化为预期数值（56800）。
+        let v = json!({"hours": v597_stale_cutoff_sat(100_000, 12)});
+        assert_eq!(v["hours"].as_u64(), Some(56_800));
     }
 }

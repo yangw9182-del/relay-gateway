@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.597：图表第一百零一轮低风险打磨（复核 v0.2.596 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.596 未回退：v596_over_mix_ch_u8（约 L715）仍在原位、行为不变；
+//! - 条形图（hbar）计数行填充比例抽成纯函数 v597_hbar_cnt_frac（约 L4391）：(v ÷ maxv).clamp(0, 1) as f32（先除后夹再转窄，与旧内联次序一致）；
+//!   v / maxv 非有限、maxv ≤ 0、商非有限回落 0.0（旧式商 +Inf 经 clamp 得 1.0 满条）；常规有限逐位一致、退化输入有意加固；
+//! - 富空态图标底板内图标尺寸抽成纯函数 v597_empty_tile_icon_sz（约 L4408）：(tile_sz × 20 ÷ 44).max(8)，先乘后除再夹下限；
+//!   tile_sz 非有限、中间量溢出 / 非有限回落 8.0（旧式 +Inf 经 max 恒为 +Inf 图标尺寸）；常规有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 2 项 v597_hbar_cnt_frac_branches / v597_empty_tile_icon_sz_branches，不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.596：图表第一百轮低风险打磨（复核 v0.2.595 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.595 未回退：v595_hbar_exp_cr（约 L4408）仍在原位、行为不变；
 //! - 半透明前景色叠到底色上的逐通道混色抽成纯函数 v596_over_mix_ch_u8（约 L708，调用点 over 约 L712）：clamp(x + y × (1 − a), 0, 255).round() 饱和转 u8，
@@ -1681,7 +1688,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         lp.text(Pos2::new(rect.min.x + 6.0, cy), Align2::LEFT_CENTER, &lab, f_lab.clone(), pt::a(if is_hov { col.ink } else { pt::mix(col.ink, col.muted, 0.25) }, la));
         let v = clean(r.value);
         // v0.2.593：百分比行填充比例走纯函数 v593_hbar_pct_frac（常规有限输入逐位不变；非有限回落 0.0）。
-        let frac = if r.pct { v593_hbar_pct_frac(v) } else { (v / maxv).clamp(0.0, 1.0) as f32 };
+        // v0.2.597：计数行填充比例走纯函数 v597_hbar_cnt_frac（常规有限逐位一致；退化输入有意加固回落 0.0）。
+        let frac = if r.pct { v593_hbar_pct_frac(v) } else { v597_hbar_cnt_frac(v, maxv) };
         let track = Rect::from_min_max(Pos2::new(track_x0, cy - bar_h * 0.5), Pos2::new(track_x1, cy + bar_h * 0.5));
         let is_max = max_idx == Some(i);
         let is_min = min_idx == Some(i);
@@ -4375,6 +4383,44 @@ fn v593_hbar_pct_frac(v: f64) -> f32 {
     if c.is_finite() { c as f32 } else { 0.0 }
 }
 
+/// v0.2.597：条形图（hbar）计数行填充比例（纯逻辑，便于退化输入回归）——
+/// clamp(v ÷ maxv, 0, 1) 转 f32（先除后夹再转窄，与旧内联次序一致）；
+/// v / maxv 非有限、maxv ≤ 0、商非有限回落 0.0（旧式 NaN 经 clamp 透传 as f32 得 NaN；商 +Inf 经 clamp 得 1.0 满条）；
+/// 常规有限逐位一致、退化输入有意加固。
+/// 与 hbar 计数行旧内联 `(v / maxv).clamp(0.0, 1.0) as f32` 在常规有限输入下逐位一致。
+fn v597_hbar_cnt_frac(v: f64, maxv: f64) -> f32 {
+    if !v.is_finite() || !maxv.is_finite() || maxv <= 0.0 {
+        return 0.0;
+    }
+    let q = v / maxv;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let c = q.clamp(0.0, 1.0);
+    if c.is_finite() { c as f32 } else { 0.0 }
+}
+
+/// v0.2.597：富空态圆角图标底板内图标尺寸（纯逻辑，便于极窄底板 / 退化输入回归）——
+/// (tile_sz × 20 ÷ 44).max(8)（先乘后除再夹下限，与旧内联次序一致）；
+/// tile_sz 非有限、中间量溢出 / 非有限回落 8.0（旧式 +Inf 经 max 恒为 +Inf 图标尺寸，本函数显式回落 8px）；
+/// 常规有限逐位一致、退化输入有意加固；含 tile_sz 30 → 13.636364（位型 0x415a_2e8c）。
+/// 与 empty_state_rich 旧内联 `(tile_sz * 20.0 / 44.0).max(8.0)` 在常规有限输入下逐位一致。
+fn v597_empty_tile_icon_sz(tile_sz: f32) -> f32 {
+    if !tile_sz.is_finite() {
+        return 8.0;
+    }
+    let p = tile_sz * 20.0;
+    if !p.is_finite() {
+        return 8.0;
+    }
+    let q = p / 44.0;
+    if !q.is_finite() {
+        return 8.0;
+    }
+    let m = q.max(8.0);
+    if m.is_finite() { m } else { 8.0 }
+}
+
 /// v0.2.594：条形图（hbar）条体圆角半径（纯逻辑，便于极窄条体 / 退化输入回归）——
 /// (bar_h × 0.5).round() 饱和转 u8（先乘后舍入）；bar_h 非有限、负值、中间量 / 舍入结果非有限回落 0，
 /// 有限正值结果夹在 [0, 255]（旧式 NaN as u8 得 0、+Inf as u8 饱和 255、负值饱和 0）；
@@ -4504,7 +4550,8 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     pt::grad_rect_v(p, tile.shrink(0.5), pt::a(col.accent, if dark { 0.22 } else { 0.13 }), pt::a(col.accent, if dark { 0.10 } else { 0.06 }));
     p.rect_stroke(tile, CornerRadius::same(tile_cr), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.30 })), StrokeKind::Inside);
     pt::top_hl(p, tile, tile_cr, dark, 0.9);
-    pt::icon(p, Rect::from_center_size(tile.center(), Vec2::splat((tile_sz * 20.0 / 44.0).max(8.0))), icon, col.accent, 1.6);
+    // v0.2.597：底板内图标尺寸走纯函数 v597_empty_tile_icon_sz（常规有限逐位一致；退化输入有意加固回落 8.0）。
+    pt::icon(p, Rect::from_center_size(tile.center(), Vec2::splat(v597_empty_tile_icon_sz(tile_sz))), icon, col.accent, 1.6);
     let title_txt: String = if rect.width() >= 150.0 {
         title.to_string()
     } else {
@@ -6870,5 +6917,77 @@ mod tests {
         assert_eq!(v596_over_mix_ch_u8(10, 50, -1.0), 110);
         assert_eq!(v596_over_mix_ch_u8(10, 41, -1.0), 92);
         assert_eq!(v596_over_mix_ch_u8(10, 50, 1.5), 0);
+    }
+
+    #[test]
+    fn v597_hbar_cnt_frac_branches() {
+        // v597_hbar_cnt_frac：常规有限与旧内联 (v / maxv).clamp(0.0, 1.0) as f32 逐位一致。
+        assert_eq!(v597_hbar_cnt_frac(50.0, 100.0), 0.5);
+        assert_eq!(v597_hbar_cnt_frac(100.0, 100.0), 1.0);
+        assert_eq!(v597_hbar_cnt_frac(0.0, 100.0), 0.0);
+        assert_eq!(v597_hbar_cnt_frac(25.0, 200.0), 0.125);
+        // 先除后夹再转窄逐位：33 / 100 = 0.33 → 0x3ea8_f5c3；3 / 7 → 0x3edb_6db7；1 / 3 → 0x3eaa_aaab；
+        // 7 / 9 → 0x3f47_1c72；2 / 3 → 0x3f2a_aaab。
+        assert_eq!(v597_hbar_cnt_frac(33.0, 100.0).to_bits(), 0x3ea8_f5c3);
+        assert_eq!(v597_hbar_cnt_frac(3.0, 7.0).to_bits(), 0x3edb_6db7);
+        assert_eq!(v597_hbar_cnt_frac(1.0, 3.0).to_bits(), 0x3eaa_aaab);
+        assert_eq!(v597_hbar_cnt_frac(7.0, 9.0).to_bits(), 0x3f47_1c72);
+        assert_eq!(v597_hbar_cnt_frac(2.0, 3.0).to_bits(), 0x3f2a_aaab);
+        // 越界夹紧：150 / 100 = 1.5 → 1.0；22 / 7 → 1.0；−10 / 100 = −0.1 → 0.0；−0.0 → 0.0。
+        assert_eq!(v597_hbar_cnt_frac(150.0, 100.0), 1.0);
+        assert_eq!(v597_hbar_cnt_frac(22.0, 7.0), 1.0);
+        assert_eq!(v597_hbar_cnt_frac(-10.0, 100.0), 0.0);
+        assert_eq!(v597_hbar_cnt_frac(-0.0, 100.0), 0.0);
+        // 非有限 v：NaN / +Inf / −Inf 一律回落 0.0（退化输入有意加固）。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v597_hbar_cnt_frac(v, 100.0), 0.0);
+        }
+        // maxv ≤ 0 或非有限：0.0 / −5.0 / NaN / +Inf / −Inf 一律回落 0.0。
+        for m in [0.0, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v597_hbar_cnt_frac(5.0, m), 0.0);
+        }
+        // 商溢出：f64::MAX / f64::MIN_POSITIVE → +Inf 回落 0.0（旧式 clamp 得 1.0，有意加固）；
+        // 极值有限：1 / f64::MAX 商约 5.6e-309 → clamp 原样，as f32 舍入 0.0；f64::MAX / f64::MAX = 1.0。
+        assert_eq!(v597_hbar_cnt_frac(f64::MAX, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(v597_hbar_cnt_frac(f64::MAX, f64::MIN_POSITIVE).to_bits(), 0x0000_0000);
+        assert_eq!(v597_hbar_cnt_frac(1.0, f64::MAX), 0.0);
+        assert_eq!(v597_hbar_cnt_frac(f64::MAX, f64::MAX), 1.0);
+    }
+
+    #[test]
+    fn v597_empty_tile_icon_sz_branches() {
+        // v597_empty_tile_icon_sz：常规有限与旧内联 (tile_sz * 20.0 / 44.0).max(8.0) 逐位一致。
+        assert_eq!(v597_empty_tile_icon_sz(30.0).to_bits(), 0x415a_2e8c);
+        assert_eq!(v597_empty_tile_icon_sz(44.0), 20.0);
+        assert_eq!(v597_empty_tile_icon_sz(44.0).to_bits(), 0x41a0_0000);
+        assert_eq!(v597_empty_tile_icon_sz(22.0), 10.0);
+        assert_eq!(v597_empty_tile_icon_sz(22.0).to_bits(), 0x4120_0000);
+        assert_eq!(v597_empty_tile_icon_sz(33.0), 15.0);
+        assert_eq!(v597_empty_tile_icon_sz(33.0).to_bits(), 0x4170_0000);
+        // 非精确往返：18 → 360 / 44 → 0x4102_e8ba；24 → 480 / 44 → 0x412e_8ba3；
+        // 60 → 1200 / 44 → 0x41da_2e8c；100 → 2000 / 44 → 0x4235_d174；150 → 3000 / 44 → 0x4288_5d17；
+        // 376 → 7520 / 44 → 0x432a_e8ba。
+        assert_eq!(v597_empty_tile_icon_sz(18.0).to_bits(), 0x4102_e8ba);
+        assert_eq!(v597_empty_tile_icon_sz(24.0).to_bits(), 0x412e_8ba3);
+        assert_eq!(v597_empty_tile_icon_sz(60.0).to_bits(), 0x41da_2e8c);
+        assert_eq!(v597_empty_tile_icon_sz(100.0).to_bits(), 0x4235_d174);
+        assert_eq!(v597_empty_tile_icon_sz(150.0).to_bits(), 0x4288_5d17);
+        assert_eq!(v597_empty_tile_icon_sz(376.0).to_bits(), 0x432a_e8ba);
+        // 夹下限 8：16 → 7.272727… → 8.0；17.6 → 352 / 44 = 8.0；17 → 7.727272… → 8.0；11 → 5 → 8.0；
+        // 8 → 3.636… → 8.0；0 → 8.0；负值 −10 → max(…, 8) = 8.0。
+        assert_eq!(v597_empty_tile_icon_sz(16.0), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(17.6), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(17.0), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(11.0), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(8.0), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(0.0), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(-10.0), 8.0);
+        // 非有限 / 中间溢出：NaN / +Inf / −Inf 回落 8.0（退化输入有意加固）；f32::MAX × 20 溢出 +Inf → 8.0；
+        // f32::MIN_POSITIVE × 20 ÷ 44 极小 → max(…, 8) = 8.0。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v597_empty_tile_icon_sz(v), 8.0);
+        }
+        assert_eq!(v597_empty_tile_icon_sz(f32::MAX), 8.0);
+        assert_eq!(v597_empty_tile_icon_sz(f32::MIN_POSITIVE), 8.0);
     }
 }

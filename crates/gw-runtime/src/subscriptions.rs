@@ -12,6 +12,9 @@
 //! - 关闭状态下，`SubStore::state` 保持 `None`，`any_enabled` 为 `false`。
 //! - 所有热路径（`relay.rs` 模型分发、`/v1/models` 汇总、后台刷新轮询）先读一次
 //!   `AtomicBool::load(Relaxed)`：全关闭时零锁、零文件读取、零堆分配、零后台网络请求。
+//!
+//! v0.2.597：`set_base_url_override` 的覆盖 URL 归一（去首尾空白、去尾部 `/`、空串回落
+//! `None`）抽成纯函数 `v597_sub_base_url_override`，与旧内联逐字节一致。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -207,6 +210,16 @@ pub const EXPLICIT_SUB_PREFIXES: [(&str, &str); 11] = [
     ("codearts/", "codearts"),
     ("doubao/", "doubao"),
 ];
+
+/// v0.2.597：订阅反代池 `base_url_override` 输入归一（纯函数）。
+///
+/// 与旧内联 `url.map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty())`
+/// 逐字节一致：先去首尾空白，再去掉尾部全部 `/`，结果为空串则回落 `None`。
+/// `None` 输入原样返回 `None`。
+fn v597_sub_base_url_override(url: Option<String>) -> Option<String> {
+    url.map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
 
 /// v0.2.547：按显式前缀拆分模型名：先去首尾空白，再按 ASCII 大小写不敏感匹配前缀，
 /// 返回 `(provider id, 原始大小写的余部)`；余部可为空（如 `trae/` → `("trae", "")`）。
@@ -625,7 +638,7 @@ impl SubStore {
         data.providers
             .entry(provider.to_string())
             .or_default()
-            .base_url_override = url.map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
+            .base_url_override = v597_sub_base_url_override(url);
         self.save_and_sync(data)
     }
 
@@ -4389,5 +4402,61 @@ mod tests {
                 Some(expires_at_after(n, s))
             );
         }
+    }
+
+    #[test]
+    fn v597_sub_base_url_override_matches_inline_and_trims() {
+        // 常规输入：与旧内联 url.map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()) 一致。
+        let old = |u: Option<&str>| {
+            u.map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+        };
+        for u in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("/"),
+            Some("///"),
+            Some(" https://api.example.com/ "),
+            Some("https://api.example.com///"),
+            Some("https://api.example.com/ /"),
+            Some("http://a/b//"),
+            Some("http://a/b/ / "),
+            Some(" x "),
+            Some("x/"),
+        ] {
+            assert_eq!(
+                v597_sub_base_url_override(u.map(|s| s.to_string())),
+                old(u),
+                "u={u:?}"
+            );
+        }
+        // 手算样例：
+        // " https://api.example.com/ " → trim 得 "https://api.example.com/" → 去尾 / 得 "https://api.example.com"；
+        // "https://api.example.com///" → 去全部尾 / → "https://api.example.com"；
+        // "/" / "///" / "" / "   " → 归一后为空串 → None；
+        // "https://api.example.com/ /" → trim 后尾部是 "/"，去掉后剩下 "https://api.example.com/ "（内部空格保留）。
+        assert_eq!(
+            v597_sub_base_url_override(Some(" https://api.example.com/ ".to_string())),
+            Some("https://api.example.com".to_string())
+        );
+        assert_eq!(
+            v597_sub_base_url_override(Some("https://api.example.com///".to_string())),
+            Some("https://api.example.com".to_string())
+        );
+        assert_eq!(v597_sub_base_url_override(Some("/".to_string())), None);
+        assert_eq!(v597_sub_base_url_override(Some("///".to_string())), None);
+        assert_eq!(v597_sub_base_url_override(Some("".to_string())), None);
+        assert_eq!(v597_sub_base_url_override(Some("   ".to_string())), None);
+        assert_eq!(v597_sub_base_url_override(None), None);
+        assert_eq!(
+            v597_sub_base_url_override(Some("https://api.example.com/ /".to_string())),
+            Some("https://api.example.com/ ".to_string())
+        );
+        // json! 侧验证同函数结果可序列化为预期值。
+        let v = json!({"base_url": v597_sub_base_url_override(Some(" https://api.example.com/ ".to_string()))});
+        assert_eq!(v["base_url"].as_str(), Some("https://api.example.com"));
+        let v2 = json!({"base_url": v597_sub_base_url_override(Some("   ".to_string()))});
+        assert!(v2["base_url"].is_null());
     }
 }
