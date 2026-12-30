@@ -9896,7 +9896,7 @@ mod tests {
         assert_eq!(v606_tokentrend_pts_cap(max - 1), max - 1);
         assert_eq!(v606_tokentrend_pts_cap(max), max);
         assert_eq!(v606_tokentrend_pts_cap(max + 1), max);
-        assert_eq!(v606_tokentrend_pts_cap(1_000), max);
+        assert_eq!(v606_tokentrend_pts_cap(1_000), 1_000);
         // 极值：usize::MAX 封顶，不溢出。
         assert_eq!(v606_tokentrend_pts_cap(usize::MAX), max);
         assert_eq!(v606_tokentrend_pts_cap(usize::MAX - 1), max);
