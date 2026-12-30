@@ -39,6 +39,7 @@
 //! `v609_nonempty_event_name_branches_match_inline_and_edges`（`#[test]` L5482，函数 L5483）。
 //! v0.2.610：失败回执里展示的尝试次数下限 `attempts.len().max(1)` 抽成纯函数 `v610_attempts_shown`（定义于 L195，调用点 L3328，0 → 1，其余含 `usize::MAX` 原值，逐位一致），新增单测 `v610_attempts_shown_branches_match_inline_and_edges`（`#[test]` L5517，函数 L5518）。
 //! - v0.2.611：竞速对冲启用判定 `sched.combined_mode.eq_ignore_ascii_case("race") && sched.hedge_threshold_ms > 0` 抽成纯函数 `v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool`（定义于 L205，调用点 L3399，mode 为 `race` 且 ASCII 忽略大小写且阈值严格 > 0 才为 true，阈值 0 含 `u64::MAX` 边界按原式，纯字符串/整数比较无 f32 位型，逐位一致），新增单测 `v611_race_hedge_enabled_branches_match_inline_and_edges`（`#[test]` L5555，函数 L5556），测试数 71 → 72。
+//! - v0.2.612：合并调度顺序 `groups_first` 判定 `sched.combined_order.eq_ignore_ascii_case("groups_first")`（两处同式内联）抽成纯函数 `v612_groups_first_order(mode: &str) -> bool`（定义于 L216，调用点 L3397、L3472，仅 ASCII 忽略大小写匹配，不 trim，空串/其他顺序名/前后空白/全角字符均返回 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v612_groups_first_order_branches_match_inline_and_edges`（`#[test]` L5599，函数 L5600），测试数 72 → 73。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -205,6 +206,16 @@ fn v610_attempts_shown(count: usize) -> usize {
 fn v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool {
     // v0.2.611：mode 为 race（忽略大小写）且阈值严格大于 0 才启用。
     mode.eq_ignore_ascii_case("race") && hedge_threshold_ms > 0
+}
+
+/// v0.2.612：合并调度顺序是否 `groups_first`（纯函数）：`mode.eq_ignore_ascii_case("groups_first")`。
+/// 仅 ASCII 忽略大小写匹配（不 trim、不折叠非 ASCII 字符），`"groups_first"` / `"GROUPS_FIRST"` /
+/// `"Groups_First"` 返回 `true`；空串、前后带空白、其他顺序名（含 `race`）、含非 ASCII 字符
+/// 一律返回 `false`。与旧内联式 `sched.combined_order.eq_ignore_ascii_case("groups_first")`
+/// 逐位一致；纯字符串比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v612_groups_first_order(mode: &str) -> bool {
+    // v0.2.612：仅忽略 ASCII 大小写比较 groups_first。
+    mode.eq_ignore_ascii_case("groups_first")
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3383,7 +3394,7 @@ pub async fn relay_any(
                     grp_fut.await
                 };
             }
-            if sched.combined_order.eq_ignore_ascii_case("groups_first") {
+            if v612_groups_first_order(&sched.combined_order) {
                 let g = grp_fut.await;
                 if !soft_fail(&g) {
                     return g;
@@ -3458,7 +3469,7 @@ pub async fn relay_any(
                 if !soft_fail(&g) {
                     return g;
                 }
-                return if sched.combined_order.eq_ignore_ascii_case("groups_first") { g } else { g };
+                return if v612_groups_first_order(&sched.combined_order) { g } else { g };
             }
             return grp_fut.await;
         }
@@ -5581,6 +5592,59 @@ mod tests {
                 let old = m.eq_ignore_ascii_case("race") && h > 0;
                 assert_eq!(v611_race_hedge_enabled(m, h), old, "m={m:?} h={h}");
             }
+        }
+    }
+
+    // ---- v0.2.612：合并调度顺序 groups_first 判定抽成 v612_groups_first_order ----
+    #[test]
+    fn v612_groups_first_order_branches_match_inline_and_edges() {
+        use super::v612_groups_first_order;
+        // 精确名与各种 ASCII 大小写写法均为 true。
+        assert!(v612_groups_first_order("groups_first"));
+        assert!(v612_groups_first_order("GROUPS_FIRST"));
+        assert!(v612_groups_first_order("Groups_First"));
+        assert!(v612_groups_first_order("gRoUpS_fIrSt"));
+        // 非 groups_first（含空串、其他顺序名、缺/多字符、连字符变体）为 false。
+        assert!(!v612_groups_first_order(""));
+        assert!(!v612_groups_first_order("race"));
+        assert!(!v612_groups_first_order("RACE"));
+        assert!(!v612_groups_first_order("groups-first"));
+        assert!(!v612_groups_first_order("groupsfirst"));
+        assert!(!v612_groups_first_order("groups_first "));
+        assert!(!v612_groups_first_order(" groups_first"));
+        assert!(!v612_groups_first_order("groups_first\n"));
+        assert!(!v612_groups_first_order("groups_"));
+        assert!(!v612_groups_first_order("groups_first_"));
+        assert!(!v612_groups_first_order("reverse_first"));
+        assert!(!v612_groups_first_order("auto"));
+        // 非 ASCII 与全角字符：仅 ASCII 忽略大小写，不做 Unicode 折叠，全部 false。
+        assert!(!v612_groups_first_order("ＧＲＯＵＰＳ_ＦＩＲＳＴ"));
+        assert!(!v612_groups_first_order("groups_first中"));
+        assert!(!v612_groups_first_order("中文"));
+        // 与旧内联式 `m.eq_ignore_ascii_case("groups_first")` 逐位比对。
+        for m in [
+            "",
+            "groups_first",
+            "GROUPS_FIRST",
+            "Groups_First",
+            "gRoUpS_fIrSt",
+            "race",
+            "RACE",
+            "groups-first",
+            "groupsfirst",
+            "groups_first ",
+            " groups_first",
+            "groups_first\t",
+            "groups_",
+            "groups_first_",
+            "reverse_first",
+            "auto",
+            "ＧＲＯＵＰＳ_ＦＩＲＳＴ",
+            "groups_first中",
+            "中文",
+        ] {
+            let old = m.eq_ignore_ascii_case("groups_first");
+            assert_eq!(v612_groups_first_order(m), old, "m={m:?}");
         }
     }
 }

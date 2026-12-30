@@ -48,6 +48,7 @@
 //! `v609_recent_checkin_ts_branches_match_inline_and_edges`（`#[test]` L10072，函数 L10073）。
 //! v0.2.610：单站点失败重试的每批并发宽度钳位 `concurrency.min(4).max(1)` 抽成纯函数 `v610_checkin_retry_width`（定义于 L227，调用点 L3621，0 → 1，1..=4 原值，>= 5 含 `usize::MAX` 封顶 4，逐位一致），新增单测 `v610_checkin_retry_width_branches_match_inline_and_edges`（`#[test]` L10125，函数 L10126）。
 //! - v0.2.611：`POST /api/proxy/target` 的国内出口采集目标数钳位 `b.pool_cn_target.clamp(1, 5000)` 抽成纯函数 `v611_proxy_target_clamp(target: i64) -> i64`（定义于 L237，调用点 L4069，`<= 1` 含负数与 `i64::MIN` → 1，`2..=5000` 原值，`>= 5000` 含 `i64::MAX` 封顶 5000，纯 i64 比较无 f32 位型，逐位一致），新增单测 `v611_proxy_target_clamp_branches_match_inline_and_edges`（`#[test]` L10160，函数 L10161），测试数 77 → 78。
+//! - v0.2.612：回调 / 自定义上游 URL 的 host 段主机名判定 `!host.is_empty() && !host.starts_with(':')` 抽成纯函数 `v612_url_host_has_name(host: &str) -> bool`（定义于 L247，调用点 L4900、L4932，`clean_callback_url` / `clean_base_url` 共用；空串与 `:` 开头返回 false，其余含 IPv6 字面量 / 空格 / 多字节返回 true，纯切片判空与前缀比较无 f32 位型，逐位一致；旧 `url_host_has_name` 包装保留并委托新函数），新增单测 `v612_url_host_has_name_branches_match_inline_and_edges`（`#[test]` L10214，函数 L10215），测试数 78 → 79。
 
 use std::collections::HashMap;
 
@@ -237,6 +238,15 @@ fn v610_checkin_retry_width(concurrency: usize) -> usize {
 fn v611_proxy_target_clamp(target: i64) -> i64 {
     // v0.2.611：目标数钳到 [1, 5000]。
     target.clamp(1, 5000)
+}
+
+/// v0.2.612：回调 / 自定义上游 URL 的 host 段是否真带主机名（纯函数）：空串或仅端口
+/// （以 `:` 开头，如 `:8080`）返回 `false`；普通域名 / 主机 / IPv6 字面量（`[::1]:8080`）
+/// 返回 `true`。与旧内联式 `!host.is_empty() && !host.starts_with(':')` 逐位一致；
+/// 纯切片判空与前缀比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v612_url_host_has_name(host: &str) -> bool {
+    // v0.2.612：空串或仅端口段不算主机名。
+    !host.is_empty() && !host.starts_with(':')
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -4887,7 +4897,7 @@ fn clean_callback_url(raw: &str) -> Result<String, &'static str> {
     if let Some((scheme, rest)) = s.split_once("://") {
         let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            && url_host_has_name(host)
+            && v612_url_host_has_name(host)
         {
             return Ok(s.to_string());
         }
@@ -4919,7 +4929,7 @@ fn clean_base_url(raw: &str) -> Result<Option<String>, &'static str> {
         return Err("base_url 必须以 http:// 或 https:// 开头");
     }
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if !url_host_has_name(host) {
+    if !v612_url_host_has_name(host) {
         return Err("base_url 缺少主机名");
     }
     Ok(Some(s.to_string()))
@@ -4927,8 +4937,11 @@ fn clean_base_url(raw: &str) -> Result<Option<String>, &'static str> {
 
 /// v0.2.552：host 段是否真带主机名；空串或仅端口（如 `:8080`）视为缺少主机名，
 /// IPv6 字面量（`[::1]:8080`）与普通域名/主机原样放行。
+///
+/// v0.2.612：原 `url_host_has_name` 已抽成纯函数 `v612_url_host_has_name`（逐位一致），
+/// 保留本包装仅供既有单测直接调用。
 fn url_host_has_name(host: &str) -> bool {
-    !host.is_empty() && !host.starts_with(':')
+    v612_url_host_has_name(host)
 }
 
 /// 历史遗留：单账号令牌导入时未按 provider 限制有效期。这里只做纯解析，
@@ -10194,6 +10207,70 @@ mod tests {
         ] {
             let old = v.clamp(1, 5000);
             assert_eq!(v611_proxy_target_clamp(v), old, "v={v}");
+        }
+    }
+
+    // ---- v0.2.612：URL host 段主机名判定抽成 v612_url_host_has_name ----
+    #[test]
+    fn v612_url_host_has_name_branches_match_inline_and_edges() {
+        use super::{url_host_has_name, v612_url_host_has_name};
+        // 空串与仅端口（以 `:` 开头）不算主机名。
+        assert!(!v612_url_host_has_name(""));
+        assert!(!v612_url_host_has_name(":"));
+        assert!(!v612_url_host_has_name(":80"));
+        assert!(!v612_url_host_has_name(":8080"));
+        assert!(!v612_url_host_has_name(":0"));
+        assert!(!v612_url_host_has_name("::1"));
+        // 普通域名 / 主机 / 带端口主机名（含 IPv4 与 userinfo 残留）视为有主机名。
+        assert!(v612_url_host_has_name("a"));
+        assert!(v612_url_host_has_name("example.com"));
+        assert!(v612_url_host_has_name("example.com:443"));
+        assert!(v612_url_host_has_name("localhost:8080"));
+        assert!(v612_url_host_has_name("127.0.0.1"));
+        assert!(v612_url_host_has_name("user@host"));
+        // IPv6 字面量（带方括号）以 `[` 开头、非空，首位不是 `:`，放行。
+        assert!(v612_url_host_has_name("[::1]"));
+        assert!(v612_url_host_has_name("[::1]:8080"));
+        assert!(v612_url_host_has_name("[2001:db8::1]:443"));
+        // 空白 / 多字节 / 特殊字符：只判空与前缀 `:`，其余一律放行（不 trim、不判字符合法性）。
+        assert!(v612_url_host_has_name(" "));
+        assert!(v612_url_host_has_name("\t"));
+        assert!(v612_url_host_has_name("  :8080"));
+        assert!(v612_url_host_has_name("中文"));
+        assert!(v612_url_host_has_name("中文:80"));
+        assert!(v612_url_host_has_name("：8080"));
+        assert!(v612_url_host_has_name("/"));
+        assert!(v612_url_host_has_name("@"));
+        // 与旧内联式 `!host.is_empty() && !host.starts_with(':')` 逐位比对。
+        for host in [
+            "",
+            ":",
+            ":0",
+            ":80",
+            ":8080",
+            "::1",
+            ":abc",
+            "a",
+            "example.com",
+            "example.com:443",
+            "localhost:8080",
+            "127.0.0.1",
+            "[::1]",
+            "[::1]:8080",
+            "user@host",
+            " ",
+            "  :8080",
+            "中文",
+            "中文:80",
+            "：8080",
+            "/",
+        ] {
+            let old = !host.is_empty() && !host.starts_with(':');
+            assert_eq!(v612_url_host_has_name(host), old, "host={host:?}");
+        }
+        // 接线：旧包装 url_host_has_name 与抽出的纯函数一致。
+        for host in ["", ":8080", "example.com", "[::1]:8080"] {
+            assert_eq!(url_host_has_name(host), v612_url_host_has_name(host), "host={host:?}");
         }
     }
 }

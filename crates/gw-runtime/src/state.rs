@@ -24,6 +24,7 @@
 //! （`#[test]` L2118，函数 L2119）。
 //! v0.2.610：`GroupState::mark_gm_dead` 的过期清理触发阈值判定（`g.len() > 128`）抽成纯函数 `v610_gm_dead_prune_over_cap`（定义于 L247，调用点 L573，0..=128 → false，>= 129 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v610_gm_dead_prune_over_cap_branches_match_inline_and_edges`（`#[test]` L2172，函数 L2173）。
 //! - v0.2.611：`GroupState::note_rate` 队首未来/过期弹出判定 `t > now || now.saturating_sub(t) > 120_000` 抽成纯函数 `v611_rate_win_front_expired(t: u64, now: u64) -> bool`（定义于 L258，调用点 L546，未来时间戳或饱和差值严格 > 120_000 → true，恰等 120_000 与窗口内 → false，含 0 与 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v611_rate_win_front_expired_branches_match_inline_and_edges`（`#[test]` L2208，函数 L2209），测试数 40 → 41。
+//! - v0.2.612：冷却截止时间戳是否仍生效判定 `*until > now`（`is_hard_cooled` / `is_rate_cooled` / `model_blocked` / `is_gm_dead` 四处同式内联）抽成纯函数 `v612_cooldown_active(until: u64, now: u64) -> bool`（定义于 L269，调用点 L311、L316、L346、L589，`until` 严格大于 `now` → true，恰等 / 已过期 / 0 → false，含 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v612_cooldown_active_branches_match_inline_and_edges`（`#[test]` L2271，函数 L2272），测试数 41 → 42。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -260,6 +261,16 @@ fn v611_rate_win_front_expired(t: u64, now: u64) -> bool {
     t > now || now.saturating_sub(t) > 120_000
 }
 
+/// v0.2.612：冷却截止时间戳 `until` 在 `now` 时刻是否仍生效（纯函数）：严格 `until > now`
+/// 返回 `true`，`until <= now`（恰等 / 已过期 / `until = 0`）返回 `false`。
+/// `is_hard_cooled` / `is_rate_cooled` / `model_blocked` / `is_gm_dead` 共用同一 `*until > now` 口径；
+/// 与旧内联式 `*until > now` 逐位一致；纯 `u64` 比较，不参与算术，全 `u64` 范围（含
+/// `u64::MAX`）无溢出、无非有限值（NaN/Inf）路径。
+fn v612_cooldown_active(until: u64, now: u64) -> bool {
+    // v0.2.612：截止时间严格晚于当前时刻才算仍在冷却/拉黑。
+    until > now
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -296,11 +307,13 @@ impl AcctState {
     }
 
     pub fn is_hard_cooled(&self, now: u64) -> bool {
-        self.cool_until.load(Ordering::Relaxed) > now
+        // v0.2.612：冷却截止判定走纯函数 v612_cooldown_active（逐位一致）。
+        v612_cooldown_active(self.cool_until.load(Ordering::Relaxed), now)
     }
 
     pub fn is_rate_cooled(&self, now: u64) -> bool {
-        self.rate_until.load(Ordering::Relaxed) > now
+        // v0.2.612：冷却截止判定走纯函数 v612_cooldown_active（逐位一致）。
+        v612_cooldown_active(self.rate_until.load(Ordering::Relaxed), now)
     }
 
     /// 近 10 分钟成功率（拉普拉斯平滑，新账号按 0.6 起）。
@@ -329,7 +342,8 @@ impl AcctState {
             return false;
         }
         let g = self.model_bad.lock();
-        matches!(g.get(mkey), Some((until, _)) if *until > now)
+        // v0.2.612：截止判定走纯函数 v612_cooldown_active（逐位一致）。
+        matches!(g.get(mkey), Some((until, _)) if v612_cooldown_active(*until, now))
     }
 
     pub fn mark_model_bad(&self, model: &str) {
@@ -571,7 +585,8 @@ impl GroupState {
         }
         let now = now_ms();
         let g = self.gm_dead.lock();
-        matches!(g.get(mkey), Some(until) if *until > now)
+        // v0.2.612：截止判定走纯函数 v612_cooldown_active（逐位一致）。
+        matches!(g.get(mkey), Some(until) if v612_cooldown_active(*until, now))
     }
 
     pub fn mark_gm_dead(&self, model: &str, ttl_secs: u64) {
@@ -2249,6 +2264,50 @@ mod tests {
         ] {
             let old = t > n || n.saturating_sub(t) > 120_000;
             assert_eq!(v611_rate_win_front_expired(t, n), old, "t={t} now={n}");
+        }
+    }
+
+    // ---- v0.2.612：冷却截止严格晚于当前时刻判定抽成 v612_cooldown_active ----
+    #[test]
+    fn v612_cooldown_active_branches_match_inline_and_edges() {
+        use super::v612_cooldown_active;
+        // until 严格大于 now 才算仍在冷却。
+        assert!(v612_cooldown_active(1, 0));
+        assert!(v612_cooldown_active(101, 100));
+        assert!(v612_cooldown_active(u64::MAX, 0));
+        assert!(v612_cooldown_active(u64::MAX, u64::MAX - 1));
+        assert!(v612_cooldown_active(1_800_000_000_001, 1_800_000_000_000));
+        // until 等于 now（恰到期）视为已结束。
+        assert!(!v612_cooldown_active(0, 0));
+        assert!(!v612_cooldown_active(100, 100));
+        assert!(!v612_cooldown_active(u64::MAX, u64::MAX));
+        // until 小于 now（已过期）或 until 为 0（无冷却）返回 false。
+        assert!(!v612_cooldown_active(0, 1));
+        assert!(!v612_cooldown_active(99, 100));
+        assert!(!v612_cooldown_active(u64::MAX - 1, u64::MAX));
+        assert!(!v612_cooldown_active(0, u64::MAX));
+        // 与旧内联式 `*until > now` 逐位比对（含 0、亚秒差 1、极值组合）。
+        for (until, now) in [
+            (0u64, 0u64),
+            (0, 1),
+            (0, u64::MAX),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (99, 100),
+            (100, 100),
+            (100, 99),
+            (101, 100),
+            (1_800_000_000_000, 1_800_000_000_000),
+            (1_800_000_000_001, 1_800_000_000_000),
+            (1_800_000_000_000, 1_800_000_000_001),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, 0),
+        ] {
+            let old = until > now;
+            assert_eq!(v612_cooldown_active(until, now), old, "until={until} now={now}");
         }
     }
 }

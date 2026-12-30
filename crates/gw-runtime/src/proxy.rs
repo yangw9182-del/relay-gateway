@@ -59,6 +59,7 @@
 //!
 //! v0.2.610：`parse_hostport` 的端口段解析与 0 端口拒绝（`port.trim().parse::<u16>()` 失败或 `port == 0` 返回 `None`）抽成纯函数 `v610_hostport_port`（定义于 L1070，调用点 L1191，常规 1..=65535 含首尾空白与 `+80` → `Some`，0/负数/非数字/超 `u16::MAX`/空串 → `None`，逐位一致），新增单测 `v610_hostport_port_branches_match_inline_and_edges`（`#[test]` L3160，函数 L3161）。
 //! - v0.2.611：`host_of` 的 `host:port` 尾部纯 ASCII 数字端口剥离 `match rest.rsplit_once(':') { Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h, _ => rest }` 抽成纯函数 `v611_host_strip_port(rest: &str) -> &str`（定义于 L1085，调用点 L1019，尾端口全 ASCII 数字含空端口串 `"host:"` 剥掉，其余无冒号/非数字/非 ASCII 数字原样返回，纯切片比较无 f32 位型，逐位一致），新增单测 `v611_host_strip_port_branches_match_inline_and_edges`（`#[test]` L3235，函数 L3236），测试数 27 → 28。
+//! - v0.2.612：`parse_hostport` 的私有地址前缀判定 `host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")` 抽成纯函数 `v612_host_is_private(host: &str) -> bool`（定义于 L1099，调用点 L1222，三个内网前缀任一命中 → true，其余含缺尾点/近似前缀/前导空白/全角数字 → false，纯切片前缀比较无 f32 位型，逐位一致），新增单测 `v612_host_is_private_branches_match_inline_and_edges`（`#[test]` L3308，函数 L3309），测试数 28 → 29。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1090,6 +1091,16 @@ fn v611_host_strip_port(rest: &str) -> &str {
     }
 }
 
+/// v0.2.612：`parse_hostport` 的私有/内网地址前缀判定（纯函数）：`host` 以 `"127."`、`"10."`
+/// 或 `"192.168."` 之一开头返回 `true`（跳过不入池），其余返回 `false`。
+/// 与旧内联式 `host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")`
+/// 逐位一致（不 trim、仅按字符串前缀，故 `" 127.0.0.1"` / `"100.0.0.1"` / `"192.169.1.1"` 均为 false）；
+/// 纯切片前缀比较，不参与算术，无溢出、无非有限值（NaN/Inf）路径。
+fn v612_host_is_private(host: &str) -> bool {
+    // v0.2.612：三个内网前缀命中任一即视为私有地址。
+    host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")
+}
+
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
 /// 空串归 `unknown`，其余归 `foreign`。与旧内联 if/else 链逐位一致（非空非 CN 含空白/多字节均 foreign）。
 fn v601_import_region(country: &str) -> &'static str {
@@ -1207,7 +1218,8 @@ fn parse_hostport(s: &str) -> Option<(String, u16)> {
         return None;
     }
     // 跳过私有地址
-    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.") {
+    // v0.2.612：私有地址前缀判定走纯函数 v612_host_is_private（逐位一致）。
+    if v612_host_is_private(&host) {
         return None;
     }
     Some((host, port))
@@ -3290,5 +3302,76 @@ mod tests {
         assert_eq!(host_of("http://example.com/path"), "example.com");
         assert_eq!(host_of("http://example.com:abc/path"), "example.com:abc");
         assert_eq!(host_of(""), "");
+    }
+
+    // ---- v0.2.612：parse_hostport 私有地址前缀判定抽成 v612_host_is_private ----
+    #[test]
+    fn v612_host_is_private_branches_match_inline_and_edges() {
+        use super::v612_host_is_private;
+        // 三个内网前缀命中任一即 true（含前缀恰等 / 仅前缀 / 常规内网地址）。
+        assert!(v612_host_is_private("127."));
+        assert!(v612_host_is_private("127.0.0.1"));
+        assert!(v612_host_is_private("127.255.255.254"));
+        assert!(v612_host_is_private("10."));
+        assert!(v612_host_is_private("10.0.0.1"));
+        assert!(v612_host_is_private("10.255.255.255"));
+        assert!(v612_host_is_private("192.168."));
+        assert!(v612_host_is_private("192.168.0.1"));
+        assert!(v612_host_is_private("192.168.255.255"));
+        // 公共地址 / 近似前缀 / 缺尾点 / 前导空格 / 大小写无关项均为 false（不 trim、纯前缀）。
+        assert!(!v612_host_is_private(""));
+        assert!(!v612_host_is_private("."));
+        assert!(!v612_host_is_private("127"));
+        assert!(!v612_host_is_private("1270.0.0.1"));
+        assert!(!v612_host_is_private("1.2.3.4"));
+        assert!(!v612_host_is_private("10"));
+        assert!(!v612_host_is_private("100.0.0.1"));
+        assert!(!v612_host_is_private("1.10.0.1"));
+        assert!(!v612_host_is_private("192.168"));
+        assert!(!v612_host_is_private("192.1680.1.1"));
+        assert!(!v612_host_is_private("192.169.1.1"));
+        assert!(!v612_host_is_private("192.167.1.1"));
+        assert!(!v612_host_is_private(" 127.0.0.1"));
+        assert!(!v612_host_is_private(" 10.0.0.1"));
+        assert!(!v612_host_is_private(" 192.168.1.1"));
+        assert!(v612_host_is_private("127.0.0.1:8080"));
+        assert!(!v612_host_is_private("localhost"));
+        assert!(!v612_host_is_private("example.com"));
+        // 多字节 / 全角数字非 ASCII 前缀，均为 false。
+        assert!(!v612_host_is_private("中文"));
+        assert!(!v612_host_is_private("１２７.０.０.１"));
+        // 与旧内联式逐位比对。
+        for host in [
+            "",
+            ".",
+            "127",
+            "127.",
+            "127.0.0.1",
+            "127.255.255.254",
+            "1270.0.0.1",
+            "10",
+            "10.",
+            "10.0.0.1",
+            "10.255.255.255",
+            "100.0.0.1",
+            "1.10.0.1",
+            "192.168",
+            "192.168.",
+            "192.168.0.1",
+            "192.168.255.255",
+            "192.1680.1.1",
+            "192.169.1.1",
+            "192.167.1.1",
+            " 127.0.0.1",
+            " 10.0.0.1",
+            " 192.168.1.1",
+            "localhost",
+            "example.com",
+            "中文",
+            "１２７.０.０.１",
+        ] {
+            let old = host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.");
+            assert_eq!(v612_host_is_private(host), old, "host={host:?}");
+        }
     }
 }

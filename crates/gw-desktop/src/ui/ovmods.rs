@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.612：图表第一百一十六轮低风险打磨（复核 v0.2.611 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.611 未回退：v611_ring_sep_y（现 L2912）仍在原位、行为不变，调用表达式未变（现 L3522）；
+//! - ops 条形视图旁注读数卡行间细分隔线 y 坐标抽成纯函数 v612_ops_side_sep_y（L2957，调用点 L3643），替换旧内联
+//!   `ry + row_h * 0.5 - 4.0`（先乘 row_h × 0.5，再加 ry，最后减 4.0，次序逐项一致）：
+//!   ry / row_h 任一非有限、中间 half / sum 非有限、结果非有限回落基准 ry（ry 非有限回落 0.0）；
+//!   常规有限且结果有限时与旧内联逐位一致，退化输入有意加固（旧式 NaN 透传进 hline、±Inf 拉出屏外）；
+//! - 新增纯逻辑单测 1 项 v612_ops_side_sep_y_branches（#[test] L8204 / fn L8205），不引入 egui 运行期依赖；测试总数 +1（96 → 97）。
 //! v0.2.611：图表第一百一十五轮低风险打磨（复核 v0.2.610 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.610 未回退：v610_track_hover_k（现 L2902）仍在原位、行为不变，三处调用表达式未变（现 L889 / L3276 / L4254）；
 //! - traffic 环形旁注左侧竖向细分隔线两端 y 坐标抽成纯函数 v611_ring_sep_y（L2912，调用点 L3522），替换旧内联
@@ -2943,6 +2950,32 @@ fn v611_ring_sep_y(cyc: f32, rad: f32, body_max_y: f32, foot_h: f32) -> (f32, f3
     (y0, y1)
 }
 
+/// v0.2.612：ops 条形视图旁注读数卡行间细分隔线 y 坐标（纯逻辑，便于退化 / 非有限输入回归）——
+/// (ry + row_h × 0.5) − 4.0（先乘 row_h × 0.5，再加 ry，最后减 4.0，与旧内联 `ry + row_h * 0.5 - 4.0` 次序逐项对应）；
+/// ry / row_h 任一非有限、row_h × 0.5 或 ry + half 中间非有限、结果非有限回落基准 ry（ry 非有限回落 0.0）
+/// （旧式 NaN 透传进 hline y 坐标、+Inf 分隔线拉出屏外）；常规有限且结果有限时与 ops 旁注旧内联逐位一致。
+fn v612_ops_side_sep_y(ry: f32, row_h: f32) -> f32 {
+    // v0.2.612：基准回落 ry（ry 非有限回落 0.0）。
+    let fb = if ry.is_finite() { ry } else { 0.0 };
+    // v0.2.612：任一输入非有限回落 fb。
+    if !ry.is_finite() || !row_h.is_finite() {
+        return fb;
+    }
+    // v0.2.612：先算 row_h × 0.5，乘积非有限回落 fb。
+    let half = row_h * 0.5f32;
+    if !half.is_finite() {
+        return fb;
+    }
+    // v0.2.612：再加 ry，和溢出非有限回落 fb。
+    let sum = ry + half;
+    if !sum.is_finite() {
+        return fb;
+    }
+    // v0.2.612：最后减 4.0，结果非有限回落 fb。
+    let y = sum - 4.0f32;
+    if y.is_finite() { y } else { fb }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3606,7 +3639,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         p.text(Pos2::new(card_r.min.x + 18.0, cyr), Align2::LEFT_CENTER, &kt, f_k.clone(), sub_c);
                         p.text(Pos2::new(card_r.max.x - 8.0, cyr), Align2::RIGHT_CENTER, &vt, vfont.clone(), pt::mix(*vc, col.ink, if dark_d { 0.28 } else { 0.40 }));
                         if i + 1 < fit_rows {
-                            p.hline(egui::Rangef::new(card_r.min.x + 8.0, card_r.max.x - 8.0), ry + row_h * 0.5 - 4.0, Stroke::new(1.0, pt::a(col.border, 0.30)));
+                            // v0.2.612：行间细分隔线 y 坐标走纯函数 v612_ops_side_sep_y（常规有限输入逐位一致；非有限 / 溢出回落 ry）。
+                            p.hline(egui::Rangef::new(card_r.min.x + 8.0, card_r.max.x - 8.0), v612_ops_side_sep_y(ry, row_h), Stroke::new(1.0, pt::a(col.border, 0.30)));
                         }
                         ry += row_h;
                     }
@@ -8164,6 +8198,58 @@ mod tests {
             let old_y1 = (cyc + rad * 0.86f32).min(bmy - foot - 4.0f32).max(cyc);
             assert_eq!(y0.to_bits(), old_y0.to_bits());
             assert_eq!(y1.to_bits(), old_y1.to_bits());
+        }
+    }
+
+    #[test]
+    fn v612_ops_side_sep_y_branches() {
+        // v612_ops_side_sep_y：旧内联 ry + row_h * 0.5 - 4.0（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限回落基准 ry，ry 非有限回落 0.0）：
+        // (100.0, 23.0) → 107.5（0x42d7_0000）；(110.0, 23.0) → 117.5（0x42eb_0000）；
+        // (50.0, 10.0) → 51.0（0x424c_0000）；(200.0, 48.0) → 220.0（0x435c_0000）；
+        // (4.0, 0.0) → 0.0（0x0000_0000，恰为 +0.0）；(0.0, 0.0) → −4.0（0xc080_0000）；
+        // (−0.0, 0.0) → −4.0（0xc080_0000，−0.0 + 0.0 得 +0.0 再减 4）；(−0.0, 23.0) → 7.5（0x40f0_0000）；
+        // (10.0, −20.0) → −4.0（0xc080_0000，负行距亦与旧式一致）。
+        assert_eq!(v612_ops_side_sep_y(100.0, 23.0).to_bits(), 0x42d7_0000);
+        assert_eq!(v612_ops_side_sep_y(110.0, 23.0).to_bits(), 0x42eb_0000);
+        assert_eq!(v612_ops_side_sep_y(50.0, 10.0).to_bits(), 0x424c_0000);
+        assert_eq!(v612_ops_side_sep_y(200.0, 48.0).to_bits(), 0x435c_0000);
+        assert_eq!(v612_ops_side_sep_y(4.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v612_ops_side_sep_y(0.0, 0.0).to_bits(), 0xc080_0000);
+        assert_eq!(v612_ops_side_sep_y(-0.0, 0.0).to_bits(), 0xc080_0000);
+        assert_eq!(v612_ops_side_sep_y(-0.0, 23.0).to_bits(), 0x40f0_0000);
+        assert_eq!(v612_ops_side_sep_y(10.0, -20.0).to_bits(), 0xc080_0000);
+        // 有限极值：ry = f32::MAX 时 half = 11.5 有限、MAX + 11.5 溢出 +Inf → 回落基准 ry = f32::MAX（0x7f7f_ffff）；
+        // ry = f32::MIN（−MAX）同理回落 f32::MIN（0xff7f_ffff）。
+        assert_eq!(v612_ops_side_sep_y(f32::MAX, 23.0).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v612_ops_side_sep_y(f32::MIN, 23.0).to_bits(), 0xff7f_ffff);
+        // (f32::MIN, f32::MIN)：half = −MAX × 0.5 有限，和 = MIN + (−MAX/2) 溢出 −Inf → 回落基准 ry = f32::MIN（0xff7f_ffff）；
+        // (f32::MAX, f32::MIN)：和 = MAX + (−MAX/2) = +1.7014117e38 有限，减 4.0 同值（0x7eff_ffff）；
+        // (f32::MIN, f32::MAX)：和 = MIN + MAX/2 = −1.7014117e38 有限，减 4.0 同值（0xfeff_ffff，np.float32 实算）。
+        assert_eq!(v612_ops_side_sep_y(f32::MIN, f32::MIN).to_bits(), 0xff7f_ffff);
+        assert_eq!(v612_ops_side_sep_y(f32::MAX, f32::MIN).to_bits(), 0x7eff_ffff);
+        assert_eq!(v612_ops_side_sep_y(f32::MIN, f32::MAX).to_bits(), 0xfeff_ffff);
+        // row_h 极值而 ry 有限有限和：(0.0, f32::MAX) → MAX × 0.5 = 1.7014117e38（0x7eff_ffff），减 4 同值（0x7eff_ffff）；
+        // (0.0, f32::MIN) → −1.7014117e38（0xfeff_ffff），减 4 同值；
+        // (100.0, −f32::MAX) → −1.7014117e38（0xfeff_ffff）；(f32::MAX, f32::MAX) → 和溢出回落 f32::MAX（0x7f7f_ffff）。
+        assert_eq!(v612_ops_side_sep_y(0.0, f32::MAX).to_bits(), 0x7eff_ffff);
+        assert_eq!(v612_ops_side_sep_y(0.0, f32::MIN).to_bits(), 0xfeff_ffff);
+        assert_eq!(v612_ops_side_sep_y(100.0, f32::MIN).to_bits(), 0xfeff_ffff);
+        assert_eq!(v612_ops_side_sep_y(f32::MAX, f32::MAX).to_bits(), 0x7f7f_ffff);
+        // NaN / ±Inf：ry 非有限回落 0.0（0x0000_0000）；row_h 非有限但 ry 有限回落 ry（100.0 → 0x42c8_0000）。
+        for ry in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v612_ops_side_sep_y(ry, 23.0).to_bits(), 0x0000_0000);
+        }
+        for rh in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v612_ops_side_sep_y(100.0, rh).to_bits(), 0x42c8_0000);
+            assert_eq!(v612_ops_side_sep_y(0.0, rh).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：ry = 60 + i × 3.25、row_h = 10 + (i % 5) × 2.5，常规有限逐位一致（共 24 组）。
+        for i in 0..24 {
+            let ry = 60.0f32 + i as f32 * 3.25f32;
+            let rh = 10.0f32 + (i % 5) as f32 * 2.5f32;
+            let old = ry + rh * 0.5f32 - 4.0f32;
+            assert_eq!(v612_ops_side_sep_y(ry, rh).to_bits(), old.to_bits());
         }
     }
 }

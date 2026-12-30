@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.612：图表第一百一十六轮低风险打磨（复核 v0.2.611 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.611 未回退：v611_vbar_lead_line_a（现 L5109）仍在原位、行为不变，调用表达式未变（现 L2715）；
+//! - 读数条（stat_strip）隐藏项省略号三点透明度抽成纯函数 v612_stat_strip_ellipsis_a（L5141，调用点 L1396），替换旧内联
+//!   `if dark { (0.75 * dark_boost(col)).min(0.92) } else { 0.75 }`：
+//!   浅色恒 0.75（不读取 boost）；深色 min(0.75 × boost, 0.92)（先乘后取小，与旧内联次序一致）；
+//!   boost 非有限、中间乘积非有限或取小结果非有限回落 0.75；常规有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v612_stat_strip_ellipsis_a_branches（#[test] L8637 / fn L8638），不引入 egui 运行期依赖；测试总数 +1（100 → 101）。
 //! v0.2.611：图表第一百一十五轮低风险打磨（复核 v0.2.610 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.610 未回退：v610_line_vline_hover_a（现 L5089）仍在原位、行为不变，两处调用表达式未变（现 L3830 / L4066）；
 //! - 柱状图（vbar）悬停浮层指向柱顶引导线透明度抽成纯函数 v611_vbar_lead_line_a（L5109，调用点 L2715），替换旧内联
@@ -1385,7 +1392,8 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
     if hidden > 0 && x + ell_w <= right {
         // v0.2.530：隐藏项省略号三点在极暗深色主题随 dark_boost 略提亮（旧式固定 0.75×muted，obsidian / midnight 底上偏灰），
         // 上限 0.92；浅色与较亮深色像素不变。
-        let ec = pt::a(col.muted, if dark { (0.75 * dark_boost(col)).min(0.92) } else { 0.75 });
+        // v0.2.612：省略号三点透明度走纯函数 v612_stat_strip_ellipsis_a（常规有限输入逐位一致；非有限回落 0.75）。
+        let ec = pt::a(col.muted, v612_stat_strip_ellipsis_a(dark, dark_boost(col)));
         let ex = x + 6.0;
         clip.circle_filled(Pos2::new(ex, cy), 1.1, ec);
         clip.circle_filled(Pos2::new(ex + 4.2, cy), 1.1, ec);
@@ -5124,6 +5132,30 @@ fn v611_vbar_lead_line_a(dark: bool, boost: f32) -> f32 {
     if a.is_finite() { a } else { 0.55f32 }
 }
 
+/// v0.2.612：读数条（stat_strip）隐藏项省略号三点透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色恒 0.75（不读取 boost）；深色 min(0.75 × boost, 0.92)（先乘后取小，与旧内联
+/// `if dark { (0.75 * dark_boost(col)).min(0.92) } else { 0.75 }` 次序与参数逐项对应）；
+/// boost 非有限、中间乘积非有限或取小结果非有限回落 0.75（旧式 NaN 经 f32::min 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3、
+/// 饱和段 2.0 / 1e38 / f32::MAX、0.5 / 0.0 / −0.0 / 负值 / −1e38 / f32::MIN 有限乘积）与旧内联逐位一致。
+fn v612_stat_strip_ellipsis_a(dark: bool, boost: f32) -> f32 {
+    // v0.2.612：浅色恒 0.75，不读取 boost。
+    if !dark {
+        return 0.75f32;
+    }
+    // v0.2.612：boost 非有限回落 0.75。
+    if !boost.is_finite() {
+        return 0.75f32;
+    }
+    // v0.2.612：先乘 0.75 再与 0.92 取小；中间乘积或取小结果非有限回落 0.75。
+    let p = 0.75f32 * boost;
+    if !p.is_finite() {
+        return 0.75f32;
+    }
+    let a = p.min(0.92f32);
+    if a.is_finite() { a } else { 0.75f32 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -8597,6 +8629,55 @@ mod tests {
             for dark in [false, true] {
                 let old = if dark { 0.62f32 * boost.min(1.15f32) } else { 0.55f32 };
                 assert_eq!(v611_vbar_lead_line_a(dark, boost).to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v612_stat_strip_ellipsis_a_branches() {
+        // v612_stat_strip_ellipsis_a：旧内联 if dark { (0.75 * dark_boost(col)).min(0.92) } else { 0.75 }
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固：
+        // 深色：1.0 → 0.75（0x3f40_0000）；1.1 → 0.82500005（0x3f53_3334）；1.2 → 0.90000004（0x3f66_6667）；
+        // 1.225 → 0.91875005（0x3f6b_3334，封顶前）；1.226 → 0.9195（0x3f6b_645a，封顶前）；1.2266667 / 1.23 / 1.3 / 1.5 / 2.0 → 0.92（0x3f6b_851f）；
+        // 0.5 → 0.375（0x3ec0_0000）；0.0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000）；−1.0 → −0.75（0xbf40_0000）；
+        // 1e38 / f32::MAX（正）→ 0.92（0x3f6b_851f，min 封顶）；−1e38 → −7.5000001e37（0xfe61_b1e6，min 取乘积且有限）；
+        // f32::MIN（−MAX）→ −2.5521175e38（0xff3f_ffff，乘积有限，与旧内联逐位一致）。
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.0).to_bits(), 0x3f40_0000);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.1).to_bits(), 0x3f53_3334);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.2).to_bits(), 0x3f66_6667);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.225).to_bits(), 0x3f6b_3334);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.226).to_bits(), 0x3f6b_645a);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.2266667).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.23).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.3).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1.5).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 2.0).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 0.5).to_bits(), 0x3ec0_0000);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, -1.0).to_bits(), 0xbf40_0000);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, 1e38).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, -1e38).to_bits(), 0xfe61_b1e6);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, f32::MAX).to_bits(), 0x3f6b_851f);
+        assert_eq!(v612_stat_strip_ellipsis_a(true, f32::MIN).to_bits(), 0xff3f_ffff);
+        // 浅色（dark=false）不读取 boost：恒 0.75（0x3f40_0000）。
+        assert_eq!(v612_stat_strip_ellipsis_a(false, 1.0).to_bits(), 0x3f40_0000);
+        for v in [0.5f32, 1.1f32, 1.2f32, 2.0f32, 0.0f32, -0.0f32, f32::MAX, f32::MIN] {
+            assert_eq!(v612_stat_strip_ellipsis_a(false, v).to_bits(), 0x3f40_0000);
+        }
+        // 非有限 boost（NaN / ±Inf）深 / 浅均回落 0.75（0x3f40_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v612_stat_strip_ellipsis_a(true, v).to_bits(), 0x3f40_0000);
+            assert_eq!(v612_stat_strip_ellipsis_a(false, v).to_bits(), 0x3f40_0000);
+        }
+        // 循环对照旧内联：常规有限 boost ∈ [0.0, 1.6] 步进 0.05，深 / 浅逐位一致（含 min(·, 0.92) 封顶段）。
+        let mut i = 0u32;
+        while i <= 32 {
+            let boost = i as f32 * 0.05;
+            for dark in [false, true] {
+                let old = if dark { (0.75f32 * boost).min(0.92f32) } else { 0.75f32 };
+                assert_eq!(v612_stat_strip_ellipsis_a(dark, boost).to_bits(), old.to_bits());
             }
             i += 1;
         }
