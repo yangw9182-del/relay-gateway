@@ -11,6 +11,9 @@
 //!
 //! v0.2.598：调用汇总的成功率 / 失败率 / 恢复率百分比内联式抽成纯函数 `v598_sum_ok_pct`
 //! （分母 0 归 0；常规有限输入与旧内联式 `(n as f64 * 1000.0 / d as f64).round() / 10.0` 逐位一致）。
+//!
+//! v0.2.601：`/api/series?minutes=` 的解析与钳位抽成纯函数 `v601_series_minutes_value`
+//! （trim + parse 失败回落 30 + clamp 到 `[5, 180]`，逐位一致）。
 
 use std::collections::HashMap;
 
@@ -103,8 +106,15 @@ fn key_tail(key: &str) -> String {
 /// v0.2.525：`/api/series?minutes=` 解析为先 trim 首尾空白，缺省/非法回落 30，
 /// 再统一 clamp 到 `[5, 180]`（与 `tokentrend_params`/`list_limit_from` 的 trim 口径一致）。
 fn series_minutes_from(q: &HashMap<String, String>) -> u64 {
-    q.get("minutes")
-        .and_then(|v| v.trim().parse().ok())
+    // v0.2.601：解析 + 回落 30 + clamp 到 [5, 180] 走纯函数 v601_series_minutes_value（逐位一致）。
+    v601_series_minutes_value(q.get("minutes").map(|v| v.as_str()))
+}
+
+/// v0.2.601：`minutes` 查询串归一为纯函数：`None` / trim 后解析失败 → 30，否则取解析值并
+/// clamp 到 `[5, 180]`（`0`/`1..4` → 5，`>180` 与 `u64::MAX` → 180；负数 / 非数字因 `u64`
+/// 解析失败回落 30）。与旧内联链 `v.trim().parse().ok().unwrap_or(30).clamp(5, 180)` 逐位一致。
+fn v601_series_minutes_value(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(30)
         .clamp(5, 180)
 }
@@ -9625,5 +9635,63 @@ mod tests {
         for k in ["", "x", "abcd", "sk-abcdef", "中文密钥一二三"] {
             assert_eq!(key_tail(k), v600_key_tail(k), "k={k}");
         }
+    }
+
+    // ---- v0.2.601：series 分钟数解析钳位抽成 v601_series_minutes_value ----
+    #[test]
+    fn v601_series_minutes_value_matches_inline_parse_fallback_and_clamp() {
+        use super::{series_minutes_from, v601_series_minutes_value};
+        use std::collections::HashMap;
+        // 缺省 / 空串 / 非数字 / 负数：回落 30。
+        assert_eq!(v601_series_minutes_value(None), 30);
+        assert_eq!(v601_series_minutes_value(Some("")), 30);
+        assert_eq!(v601_series_minutes_value(Some("   ")), 30);
+        assert_eq!(v601_series_minutes_value(Some("abc")), 30);
+        assert_eq!(v601_series_minutes_value(Some("-5")), 30);
+        assert_eq!(v601_series_minutes_value(Some("1.5")), 30);
+        // 解析成功：trim 生效，再 clamp 到 [5, 180]。
+        assert_eq!(v601_series_minutes_value(Some(" 60 ")), 60);
+        assert_eq!(v601_series_minutes_value(Some("5")), 5);
+        assert_eq!(v601_series_minutes_value(Some("0")), 5);
+        assert_eq!(v601_series_minutes_value(Some("4")), 5);
+        assert_eq!(v601_series_minutes_value(Some("180")), 180);
+        assert_eq!(v601_series_minutes_value(Some("181")), 180);
+        assert_eq!(v601_series_minutes_value(Some("999999")), 180);
+        // 极值：u64::MAX 可解析但钳到 180；溢出 u64 的数字解析失败回落 30。
+        assert_eq!(v601_series_minutes_value(Some("18446744073709551615")), 180);
+        assert_eq!(v601_series_minutes_value(Some("18446744073709551616")), 30);
+        // 与旧内联式逐位比对（全安全输入）。
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("abc"),
+            Some("-1"),
+            Some("0"),
+            Some("1"),
+            Some("4"),
+            Some("5"),
+            Some("30"),
+            Some(" 60 "),
+            Some("180"),
+            Some("181"),
+            Some("4294967296"),
+        ] {
+            let old = raw
+                .map(|v| v.trim().parse::<u64>().ok())
+                .flatten()
+                .unwrap_or(30)
+                .clamp(5, 180);
+            assert_eq!(v601_series_minutes_value(raw), old, "raw={raw:?}");
+        }
+        // 接线：series_minutes_from 走同一实现。
+        let mut q = HashMap::new();
+        assert_eq!(series_minutes_from(&q), 30);
+        q.insert("minutes".to_string(), " 60 ".to_string());
+        assert_eq!(series_minutes_from(&q), 60);
+        q.insert("minutes".to_string(), "0".to_string());
+        assert_eq!(series_minutes_from(&q), 5);
+        q.insert("minutes".to_string(), "999".to_string());
+        assert_eq!(series_minutes_from(&q), 180);
     }
 }

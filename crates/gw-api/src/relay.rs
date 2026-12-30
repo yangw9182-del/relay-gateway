@@ -9,6 +9,9 @@
 //! 常规有限输入与旧内联逐位一致）。
 //! v0.2.600：multipart 字段头部 `name="..."` 的边界判定抽成纯函数 `v600_multipart_name_boundary`
 //! （字段名只在开头/空白/分号/换行之后才生效，避免 `filename="model"` 误命中，逐位一致）。
+//! v0.2.601：`Retry-After` 冷却截止毫秒计算抽成纯函数 `v601_retry_after_until`
+//! （`secs` 先钳到 3600 再乘 1000 并与 `now` 饱和相加；常规输入与旧内联式逐位一致，
+//! 近 `u64::MAX` 的 `now` 有意加固为饱和而非回绕/panic）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -72,6 +75,15 @@ fn v598_gen_tps(ct: u64, gen_ms: u64) -> f32 {
 fn v599_retry_backoff_ms(attempt: usize, jitter_ms: u64) -> u64 {
     let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
     base.saturating_add(jitter_ms).min(600)
+}
+
+/// v0.2.601：上游 `Retry-After` 冷却截止毫秒：`secs` 先钳到 3600 秒（1 小时上限），
+/// 再乘 1000 得到毫秒增量，最后与 `now_ms` 饱和相加。
+/// 常规输入与旧内联式 `now + secs.min(3600) * 1000` 逐位一致；旧式在 `now` 接近
+/// `u64::MAX`（时钟注入 / 极端测试）时会回绕甚至 debug panic，此处有意加固为饱和加法，
+/// 且 `secs.min(3600)` 后有界（最大 `3_600_000`），乘法本身不会溢出。
+fn v601_retry_after_until(now_ms: u64, secs: u64) -> u64 {
+    now_ms.saturating_add(secs.min(3600).saturating_mul(1000))
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2718,8 +2730,11 @@ pub async fn relay_any(
                             ErrKind::Rate | ErrKind::NoBalance | ErrKind::Upstream | ErrKind::Net
                         ) {
                             let st = ctx.state.acct(&picked.gid, &picked.acct_name);
-                            let until =
-                                gw_runtime::state::now_millis() + secs.min(3600) * 1000;
+                            // v0.2.601：截止毫秒走纯函数 v601_retry_after_until（饱和加，逐位一致）。
+                            let until = v601_retry_after_until(
+                                gw_runtime::state::now_millis(),
+                                secs,
+                            );
                             let cur = st.cool_until.load(Ordering::Relaxed);
                             if until > cur {
                                 st.cool_until.store(until, Ordering::Relaxed);
@@ -5081,5 +5096,40 @@ mod tests {
         assert_eq!(multipart_field(body, "model").as_deref(), Some("gpt-4o"));
         let only_file = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"model\"\r\n\r\nFAKE\r\n--b--\r\n";
         assert_eq!(multipart_field(only_file, "model"), None);
+    }
+
+    // ---- v0.2.601：Retry-After 冷却截止毫秒抽成 v601_retry_after_until ----
+    #[test]
+    fn v601_retry_after_until_matches_inline_and_saturates_overflow() {
+        use super::v601_retry_after_until;
+        // 手算：60s → +60_000ms；3600s → +3_600_000ms。
+        assert_eq!(v601_retry_after_until(1_700_000_000_000, 0), 1_700_000_000_000);
+        assert_eq!(v601_retry_after_until(1_700_000_000_000, 1), 1_700_000_001_000);
+        assert_eq!(v601_retry_after_until(1_700_000_000_000, 60), 1_700_000_060_000);
+        assert_eq!(v601_retry_after_until(0, 3600), 3_600_000);
+        // secs 超过 3600 或取 u64::MAX 一律钳到 3600s。
+        assert_eq!(v601_retry_after_until(1000, 3601), 3_601_000);
+        assert_eq!(v601_retry_after_until(1000, 999_999), 3_601_000);
+        assert_eq!(v601_retry_after_until(1000, u64::MAX), 3_601_000);
+        // 溢出边界显式断言（有意加固：饱和而非回绕 / debug panic）。
+        assert_eq!(v601_retry_after_until(u64::MAX, 0), u64::MAX);
+        assert_eq!(v601_retry_after_until(u64::MAX, 1), u64::MAX);
+        assert_eq!(v601_retry_after_until(u64::MAX, 3600), u64::MAX);
+        assert_eq!(v601_retry_after_until(u64::MAX - 3_600_000, 3600), u64::MAX);
+        assert_eq!(
+            v601_retry_after_until(u64::MAX - 3_600_001, 3600),
+            u64::MAX - 1
+        );
+        // 与旧内联式逐位比对（安全输入范围，不触发旧式溢出）。
+        for secs in [0u64, 1, 5, 15, 60, 120, 600, 3599, 3600, 3601, 100_000] {
+            for now in [0u64, 1_700_000_000_000, 1_800_000_000_000] {
+                let old = now + secs.min(3600) * 1000;
+                assert_eq!(
+                    v601_retry_after_until(now, secs),
+                    old,
+                    "secs={secs} now={now}"
+                );
+            }
+        }
     }
 }

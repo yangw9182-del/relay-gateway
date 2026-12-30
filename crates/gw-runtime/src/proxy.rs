@@ -19,6 +19,10 @@
 //!
 //! v0.2.600：`mark_bad` 的拉黑截止抽成纯函数 `v600_bad_until_after_failure`，`blacklist` 的
 //! 小时→截止秒换算抽成 `v600_blacklist_until`（饱和算术，逐位一致）。
+//!
+//! v0.2.601：`import_python_db` 的国家→地域分类抽成纯函数 `v601_import_region`（CN 不分大小写 →
+//! `cn`，空串 → `unknown`，其余 → `foreign`，逐位一致）；`verify_all` 的候选复验判定抽成
+//! `v601_proxy_needs_verify`（未测过或成功时刻距今 > 300s，饱和减法，逐位一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -679,7 +683,8 @@ impl ProxyPool {
             let mut v: Vec<ProxyEntry> = g
                 .values()
                 .filter(|e| e.bad_until <= now)
-                .filter(|e| e.latency_ms == 0 || now.saturating_sub(e.last_ok_ts) > 300)
+                // v0.2.601：未测过 / 距今 > 300s 的复验判定走纯函数 v601_proxy_needs_verify。
+                .filter(|e| v601_proxy_needs_verify(now, e.latency_ms, e.last_ok_ts))
                 .cloned()
                 .collect();
             // 先测新抓的（从没验过的），再测快过期的。否则老的慢代理永远占满并发额度，
@@ -804,13 +809,8 @@ impl ProxyPool {
                 };
                 // v0.2.571：protocol 列统一走 normalize_import_scheme（trim + 大小写不敏感）。
                 let scheme = normalize_import_scheme(&proto);
-                let region = if country.eq_ignore_ascii_case("CN") {
-                    "cn"
-                } else if country.is_empty() {
-                    "unknown"
-                } else {
-                    "foreign"
-                };
+                // v0.2.601：国家→地域分类走纯函数 v601_import_region（逐位一致）。
+                let region = v601_import_region(&country);
                 let url = format!("{scheme}://{host}:{port}");
                 if g.contains_key(&url) {
                     continue;
@@ -993,6 +993,25 @@ fn v600_bad_until_after_failure(fail_streak: u32, now: u64) -> u64 {
 /// （`hours = u64::MAX` 不回绕成过去时刻）。与旧内联式逐位一致。
 fn v600_blacklist_until(now: u64, hours: u64) -> u64 {
     now.saturating_add(hours.saturating_mul(3600))
+}
+
+/// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
+/// 空串归 `unknown`，其余归 `foreign`。与旧内联 if/else 链逐位一致（非空非 CN 含空白/多字节均 foreign）。
+fn v601_import_region(country: &str) -> &'static str {
+    if country.eq_ignore_ascii_case("CN") {
+        "cn"
+    } else if country.is_empty() {
+        "unknown"
+    } else {
+        "foreign"
+    }
+}
+
+/// v0.2.601：`verify_all` 的候选复验判定：从未测过（`latency_ms == 0`）或最近成功距今
+/// 严格大于 300 秒才复验；成功时刻在未来（时钟回拨）时饱和减法为 0 不复验。
+/// 与旧内联式 `latency_ms == 0 || now.saturating_sub(last_ok_ts) > 300` 逐位一致。
+fn v601_proxy_needs_verify(now: u64, latency_ms: u32, last_ok_ts: u64) -> bool {
+    latency_ms == 0 || now.saturating_sub(last_ok_ts) > 300
 }
 
 /// v0.2.576：代理文本字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
@@ -2671,6 +2690,67 @@ mod tests {
             for now in [0u64, 1_700_000_000, 1_000_000_000_000] {
                 let old = now.saturating_add(hours.saturating_mul(3600));
                 assert_eq!(v600_blacklist_until(now, hours), old, "hours={hours} now={now}");
+            }
+        }
+    }
+
+    // ---- v0.2.601：Python 池国家→地域分类 v601_import_region ----
+    #[test]
+    fn v601_import_region_matches_inline_case_rules() {
+        use super::v601_import_region;
+        assert_eq!(v601_import_region("CN"), "cn");
+        assert_eq!(v601_import_region("cn"), "cn");
+        assert_eq!(v601_import_region("Cn"), "cn");
+        assert_eq!(v601_import_region(""), "unknown");
+        assert_eq!(v601_import_region("US"), "foreign");
+        assert_eq!(v601_import_region("CN "), "foreign");
+        assert_eq!(v601_import_region(" CN"), "foreign");
+        assert_eq!(v601_import_region("CHN"), "foreign");
+        assert_eq!(v601_import_region("中国"), "foreign");
+        // 与旧内联式逐位比对。
+        for country in ["CN", "cn", "cN", "US", "JP", "", " ", "CN ", "中"] {
+            let old = if country.eq_ignore_ascii_case("CN") {
+                "cn"
+            } else if country.is_empty() {
+                "unknown"
+            } else {
+                "foreign"
+            };
+            assert_eq!(v601_import_region(country), old, "country={country:?}");
+        }
+    }
+
+    // ---- v0.2.601：verify_all 复验判定 v601_proxy_needs_verify ----
+    #[test]
+    fn v601_proxy_needs_verify_matches_inline_and_saturates() {
+        use super::v601_proxy_needs_verify;
+        // 未测过恒复验（不论成功时刻）。
+        assert!(v601_proxy_needs_verify(1000, 0, 0));
+        assert!(v601_proxy_needs_verify(1000, 0, 1000));
+        assert!(v601_proxy_needs_verify(u64::MAX, 0, u64::MAX));
+        // 已测过：距今 > 300 复验，== 300 不复验。
+        assert!(v601_proxy_needs_verify(1000, 12, 0));
+        assert!(v601_proxy_needs_verify(1000, 12, 699));
+        assert!(!v601_proxy_needs_verify(1000, 12, 700));
+        assert!(!v601_proxy_needs_verify(1000, 12, 1000));
+        // 未来成功时刻（时钟回拨）：饱和减法归 0，不复验。
+        assert!(!v601_proxy_needs_verify(1000, 12, 1001));
+        assert!(!v601_proxy_needs_verify(1000, 12, u64::MAX));
+        // 溢出边界显式断言：now 近 u64::MAX 时饱和减法不回绕（last_ok_ts=0 差值极大 → 需要复验）。
+        assert!(v601_proxy_needs_verify(u64::MAX, 12, 0));
+        assert!(v601_proxy_needs_verify(u64::MAX, 12, u64::MAX - 301));
+        assert!(!v601_proxy_needs_verify(u64::MAX, 12, u64::MAX - 300));
+        // 与旧内联式逐位比对（安全输入范围）。
+        for latency_ms in [0u32, 1, 12, u32::MAX] {
+            for now in [0u64, 1000, 1_700_000_000] {
+                for last_ok_ts in [0u64, 1, now.saturating_sub(301), now.saturating_sub(300), now] {
+                    let old = latency_ms == 0 || now.saturating_sub(last_ok_ts) > 300;
+                    assert_eq!(
+                        v601_proxy_needs_verify(now, latency_ms, last_ok_ts),
+                        old,
+                        "latency_ms={latency_ms} now={now} last_ok_ts={last_ok_ts}"
+                    );
+                }
             }
         }
     }

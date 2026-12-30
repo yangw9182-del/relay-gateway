@@ -1,4 +1,14 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.601：图表第一百零五轮低风险打磨（复核 v0.2.600 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.600 未回退：v600_dark_t（约 L4574）仍在原位、行为不变；tip_sub_c / vbar 柱顶读数色 / ref_tag 底片透明度三处调用未变；
+//! - 玻璃读数浮层（glass_tip）描边色混合权重抽成纯函数 v601_glass_edge_k（约 L4574，调用点约 L926）：
+//!   浅色恒 0.48；深色 min(0.48 + (0.16 × (boost − 1.0)) ÷ 0.30, 0.64)（先乘后除再加再取小，与旧内联次序一致）；
+//!   boost / 中间差 / 乘积 / 商 / 和任一非有限回落 0.64（旧式 NaN 经 f32::min 透传进 pt::mix、−Inf 透传负权重）；
+//!   常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38 / ±f32::MAX）逐位一致，退化输入有意加固；
+//! - 条形图（hbar）悬停浮层百分比行「占峰值 %」读数抽成纯函数 v601_hbar_hover_pct（约 L4594，调用点约 L1900）：
+//!   clean(v) > 0 时取 clean(v) ÷ maxv × 100（先除后乘，与旧内联次序一致）；v / maxv 非有限、maxv ≤ 0、商或乘积非有限回落 0.0
+//!   （旧式 +Inf 直接进浮层文案）；常规有限输入（含 maxv = 1e-9 商有限、1/3 与 5/7 循环小数）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 2 项 v601_glass_edge_k_branches（约 L7250） / v601_hbar_hover_pct_branches（约 L7295），不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.600：图表第一百零四轮低风险打磨（复核 v0.2.599 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.599 未回退：v599_donut_track_a（约 L4512）、v599_empty_top_y（约 L4529）均在原位、行为不变；
 //! - 极暗深色主题亮度档插值权重抽成纯函数 v600_dark_t（约 L4553，调用点约 L889 / L2192 / L3467）：
@@ -902,7 +912,8 @@ pub(super) fn glass_tip(p: &Painter, br: Rect, col: &Colors, edge: Color32, cr: 
     // v0.2.506：极暗主题下浮层底略提亮半档（含少许 ink），与卡片表面拉开层次，文字对比更稳。
     let bg = if dark { pt::mix(col.elevated, col.ink, 0.045 * boost) } else { col.elevated };
     p.rect_filled(br, CornerRadius::same(cr), bg);
-    let edge_k = if dark { (0.48 + 0.16 * (boost - 1.0) / 0.30).min(0.64) } else { 0.48 };
+    // v0.2.601：描边色混合权重走纯函数 v601_glass_edge_k（常规有限 boost 逐位一致；非有限 / 中间量非有限回落 0.64）。
+    let edge_k = v601_glass_edge_k(dark, boost);
     p.rect_stroke(br, CornerRadius::same(cr), Stroke::new(1.0, pt::mix(col.border, edge, edge_k)), StrokeKind::Inside);
     pt::top_hl(p, br, cr, dark, 0.85);
     br
@@ -1877,7 +1888,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let label: String = if pt::tw(p, &label_raw, &pt::ui_font(10.5)) <= hlab_bud { label_raw } else { String::new() };
         let shown = if r.text.is_empty() { crate::paint::fmt_compact(clean(r.value)) } else { r.text.clone() };
         // v0.2.506：百分比行（Row::with_pct）本身即 0–100% 读数，不附加占比；计数行第二行给出「占峰值 / 占比」。
-        let pct = if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 };
+        // v0.2.601：百分比行「占峰值 %」读数走纯函数 v601_hbar_hover_pct（常规有限逐位一致；非有限 / 商或乘积溢出回落 0.0）。
+        let pct = v601_hbar_hover_pct(r.value, maxv);
         let vf = pt::bold_font(11.0);
         let is_pct_like = r.pct || shown.ends_with('%');
         // v0.2.515：有 share 列的计数行（如健康卡出口地区行）浮层第二行优先给「占活跃出口 xx.x%」口径，
@@ -4566,6 +4578,57 @@ fn v600_dark_t(boost: f32) -> f32 {
     if c.is_finite() { c } else { 0.0 }
 }
 
+/// v0.2.601：玻璃读数浮层（glass_tip）描边色混合权重（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色恒 0.48；深色 min(0.48 + (0.16 × (boost − 1.0)) ÷ 0.30, 0.64)（先乘后除再加再取小，与旧内联次序一致）；
+/// boost / 中间差 / 乘积 / 商 / 和任一非有限回落 0.64（旧式 NaN 经 f32::min 透传进 pt::mix、−Inf 透传负权重）；
+/// 常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38 / ±f32::MAX）与 glass_tip 旧内联逐位一致，退化输入有意加固。
+fn v601_glass_edge_k(dark: bool, boost: f32) -> f32 {
+    if !dark {
+        return 0.48;
+    }
+    if !boost.is_finite() {
+        return 0.64;
+    }
+    let d = boost - 1.0;
+    if !d.is_finite() {
+        return 0.64;
+    }
+    let p = 0.16f32 * d;
+    if !p.is_finite() {
+        return 0.64;
+    }
+    let q = p / 0.30;
+    if !q.is_finite() {
+        return 0.64;
+    }
+    let s = 0.48 + q;
+    if !s.is_finite() {
+        return 0.64;
+    }
+    let m = s.min(0.64);
+    if m.is_finite() { m } else { 0.64 }
+}
+
+/// v0.2.601：条形图（hbar）悬停浮层百分比行「占峰值 %」读数（纯逻辑，便于退化 / 非有限输入回归）——
+/// clean(v) > 0 时取 clean(v) ÷ maxv × 100（先除后乘，与旧内联次序一致）；
+/// v 非有限 / ≤ 0、maxv 非有限 / ≤ 0、商或乘积非有限回落 0.0（旧式 +Inf 直接进浮层文案）；
+/// 常规有限输入（含 maxv = 1e-9 商有限、1/3 与 5/7 循环小数）与 hbar 旧内联 `if clean(r.value) > 0.0 { clean(r.value) / maxv * 100.0 } else { 0.0 }` 逐位一致。
+fn v601_hbar_hover_pct(v: f64, maxv: f64) -> f64 {
+    let c = clean(v);
+    if !(c > 0.0) {
+        return 0.0;
+    }
+    if !maxv.is_finite() || maxv <= 0.0 {
+        return 0.0;
+    }
+    let q = c / maxv;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let p = q * 100.0;
+    if p.is_finite() { p } else { 0.0 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -7245,5 +7308,72 @@ mod tests {
         // 1.2 档 → 0.92000002（0x3f6b_851f）。
         assert_eq!((0.14f32 * v600_dark_t(1.2)).to_bits(), 0x3dbf_258f);
         assert_eq!((0.86f32 + 0.09 * v600_dark_t(1.2)).min(0.95).to_bits(), 0x3f6b_851f);
+    }
+
+    #[test]
+    fn v601_glass_edge_k_branches() {
+        // v601_glass_edge_k：浅色不读取 boost，恒 0.48（0x3ef5_c28f），含非有限 boost。
+        assert_eq!(v601_glass_edge_k(false, 1.0).to_bits(), 0x3ef5_c28f);
+        assert_eq!(v601_glass_edge_k(false, 1.3).to_bits(), 0x3ef5_c28f);
+        assert_eq!(v601_glass_edge_k(false, f32::NAN).to_bits(), 0x3ef5_c28f);
+        assert_eq!(v601_glass_edge_k(false, f32::INFINITY).to_bits(), 0x3ef5_c28f);
+        // 深色四档（dark_boost 1.0 / 1.1 / 1.2 / 1.3）与旧内联 (0.48 + 0.16 × (boost − 1.0) / 0.30).min(0.64) 逐位一致：
+        // 1.0 → 0.48（0x3ef5_c28f）；1.1 → 0.53333330（0x3f08_8888）；1.2 → 0.58666664（0x3f16_2fc9）；1.3 → 0.63999999（0x3f23_d70a）。
+        assert_eq!(v601_glass_edge_k(true, 1.0).to_bits(), 0x3ef5_c28f);
+        assert_eq!(v601_glass_edge_k(true, 1.1).to_bits(), 0x3f08_8888);
+        assert_eq!(v601_glass_edge_k(true, 1.2).to_bits(), 0x3f16_2fc9);
+        assert_eq!(v601_glass_edge_k(true, 1.3).to_bits(), 0x3f23_d70a);
+        // 超上限夹到 0.64（0x3f23_d70a）：boost = 2.0 / 1e38 / f32::MAX 均落上限（此时未溢出仍有限）。
+        assert_eq!(v601_glass_edge_k(true, 2.0).to_bits(), 0x3f23_d70a);
+        assert_eq!(v601_glass_edge_k(true, 1e38).to_bits(), 0x3f23_d70a);
+        assert_eq!(v601_glass_edge_k(true, f32::MAX).to_bits(), 0x3f23_d70a);
+        // 低于 1.0：0.5 → 0.48 + 0.16 × (−0.5) / 0.30 = 0.21333334（0x3e5a_740e）；
+        // 0.0 / −0.0 → 0.48 + 0.16 × (−1.0) / 0.30 = −0.05333331（0xbd5a_7408，负值不夹，与旧内联一致）。
+        assert_eq!(v601_glass_edge_k(true, 0.5).to_bits(), 0x3e5a_740e);
+        assert_eq!(v601_glass_edge_k(true, 0.0).to_bits(), 0xbd5a_7408);
+        assert_eq!(v601_glass_edge_k(true, -0.0).to_bits(), 0xbd5a_7408);
+        // −1.0 → 0.48 + 0.16 × (−2.0) / 0.30 = −0.58666658（0xbf16_2fc8，取小透传负权重，旧式一致）。
+        assert_eq!(v601_glass_edge_k(true, -1.0).to_bits(), 0xbf16_2fc8);
+        // 非有限 boost（NaN / ±Inf）回落 0.64（旧式 NaN 经 min 透传、+Inf 得 0.64、−Inf 透传负权，有意加固）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v601_glass_edge_k(true, v).to_bits(), 0x3f23_d70a);
+        }
+        // 有限极值：boost = f32::MIN（−MAX）→ 0.16 × (−MAX) = −5.444517e37，÷ 0.30 = −1.814839e38 有限，
+        // + 0.48 仍在 f32 下为 −1.814839e38 有限 → 取小透传负值（0xff08_8887，与旧内联逐位一致）。
+        assert_eq!(v601_glass_edge_k(true, f32::MIN).to_bits(), 0xff08_8887);
+        // 调用点展开校验：1.1 档 → 0.48 + 0.16 × 0.1 / 0.30 与旧式 (0.48f32 + 0.16 * (1.1f32 - 1.0) / 0.30).min(0.64) 同位。
+        assert_eq!(v601_glass_edge_k(true, 1.1).to_bits(), (0.48f32 + 0.16 * (1.1f32 - 1.0) / 0.30).min(0.64).to_bits());
+    }
+
+    #[test]
+    fn v601_hbar_hover_pct_branches() {
+        // v601_hbar_hover_pct：常规有限 —— 50 / 200 × 100 = 25（0x4039_0000_0000_0000）；100 / 100 × 100 = 100（0x4059_0000_0000_0000）；
+        // 0 → 0.0；25 / 40 → 62.5（0x404f_4000_0000_0000）。
+        assert_eq!(v601_hbar_hover_pct(50.0, 200.0).to_bits(), 0x4039_0000_0000_0000);
+        assert_eq!(v601_hbar_hover_pct(100.0, 100.0).to_bits(), 0x4059_0000_0000_0000);
+        assert_eq!(v601_hbar_hover_pct(0.0, 10.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v601_hbar_hover_pct(25.0, 40.0).to_bits(), 0x404f_4000_0000_0000);
+        // 循环小数：1 / 3 → 33.33333333333333（0x4040_aaaa_aaaa_aaaa）；2 / 3 → 66.66666666666666（0x4050_aaaa_aaaa_aaaa）；
+        // 5 / 7 → 71.42857142857143（0x4051_db6d_b6db_6db7）；1e-9 / 1e-9 → 100.0（商 1.0 精确）。
+        assert_eq!(v601_hbar_hover_pct(1.0, 3.0).to_bits(), 0x4040_aaaa_aaaa_aaaa);
+        assert_eq!(v601_hbar_hover_pct(2.0, 3.0).to_bits(), 0x4050_aaaa_aaaa_aaaa);
+        assert_eq!(v601_hbar_hover_pct(5.0, 7.0).to_bits(), 0x4051_db6d_b6db_6db7);
+        assert_eq!(v601_hbar_hover_pct(1e-9, 1e-9).to_bits(), 0x4059_0000_0000_0000);
+        // 非正 / 非有限 v：0 / −0.0 / 负值 / NaN / ±Inf 一律走 clean → 0.0（旧式 clean(v) > 0.0 判否同得 0.0）。
+        for v in [0.0f64, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v601_hbar_hover_pct(v, 10.0).to_bits(), 0x0000_0000_0000_0000);
+        }
+        // 非正 / 非有限 maxv 回落 0.0（旧式 NaN 透传进文案、+Inf 商 0、有意加固）：10 / NaN、10 / 0、10 / −5、10 / ±Inf 均 0.0。
+        for m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -5.0] {
+            assert_eq!(v601_hbar_hover_pct(10.0, m).to_bits(), 0x0000_0000_0000_0000);
+        }
+        // 商溢出：v = f64::MAX、maxv = 1e-9 → 商 +Inf 非有限 → 回落 0.0（旧式 +Inf 直接进浮层文案）；
+        // 商有限但乘积溢出：v = 1e306、maxv = 1e-9 → 商 1e315 → × 100 = +Inf → 回落 0.0；
+        // v = f64::MAX、maxv = f64::MAX → 商 1.0 → 100.0（f64::MAX 有限且 clean 保留）。
+        assert_eq!(v601_hbar_hover_pct(f64::MAX, 1e-9).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v601_hbar_hover_pct(1e306, 1e-9).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v601_hbar_hover_pct(f64::MAX, f64::MAX).to_bits(), 0x4059_0000_0000_0000);
+        // 调用点展开校验：与旧内联 if clean(v) > 0.0 { clean(v) / maxv * 100.0 } else { 0.0 } 逐位一致。
+        assert_eq!(v601_hbar_hover_pct(7.0, 11.0).to_bits(), (7.0f64 / 11.0 * 100.0).to_bits());
     }
 }

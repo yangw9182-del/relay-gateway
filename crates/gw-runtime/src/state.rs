@@ -8,6 +8,8 @@
 //! v0.2.579：`AcctState::health` 拉普拉斯平滑成功率内联式抽成 `v579_smoothed_rate_lap`（常规计数逐位不变，非有限 / 负值安全回落）。
 //! v0.2.598：`State::bump_series_at` 的分钟桶号 `now_secs - now_secs % 60` 抽成纯函数 `v598_minute_bucket`（全 u64 范围无溢出，逐位一致）。
 //! v0.2.600：`AcctState::speed_factor` 阈值判定抽成 `v600_speed_factor_class`（逐位一致，边界用显式单测锚定）。
+//! v0.2.601：`AcctState::mark_model_bad` 的模型黑名单截止计算抽成 `v601_model_bad_until`（饱和加法，逐位一致）；
+//! `HealthWindow::totals_at` 的分钟桶窗口判定抽成 `v601_bucket_in_window`（未来桶排除，逐位一致）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -139,6 +141,24 @@ fn v600_speed_factor_class(ms: u64) -> f64 {
     }
 }
 
+/// v0.2.601：账号×模型黑名单截止毫秒：连续次数 `>= 3` 取硬黑名单 `MODEL_BAD_HARD`，
+/// 否则取 `MODEL_BAD`，乘 1000 后与 `now` 饱和相加（`now` 近 `u64::MAX` 不回绕）。
+/// 与旧内联式 `now.saturating_add(if e.1 >= 3 { ttl::MODEL_BAD_HARD } else { ttl::MODEL_BAD }.saturating_mul(1000))`
+/// 逐位一致（`consec` 为 `u32` 任意值仅参与比较，不参与算术）。
+fn v601_model_bad_until(now: u64, consec: u32) -> u64 {
+    now.saturating_add(
+        if consec >= 3 { ttl::MODEL_BAD_HARD } else { ttl::MODEL_BAD }.saturating_mul(1000),
+    )
+}
+
+/// v0.2.601：HealthWindow 分钟桶是否落在近 10 分钟窗口内：要求 `m <= now`
+/// （未来分钟桶即时钟回拨 / 极端注入也不得计入，避免 `saturating_sub` 恒 0 永久命中），
+/// 且 `now - m < 10`。与旧内联式 `*m <= now && now.saturating_sub(*m) < 10` 逐位一致，
+/// 全程饱和减法，`m = 0 / u64::MAX` 等极值不溢出、不 panic。
+fn v601_bucket_in_window(m: u64, now: u64) -> bool {
+    m <= now && now.saturating_sub(m) < 10
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -228,9 +248,8 @@ impl AcctState {
         }
         let e = g.entry(mk.clone()).or_insert((0, 0));
         e.1 = e.1.saturating_add(1);
-        e.0 = now.saturating_add(
-            if e.1 >= 3 { ttl::MODEL_BAD_HARD } else { ttl::MODEL_BAD }.saturating_mul(1000),
-        );
+        // v0.2.601：截止计算走纯函数 v601_model_bad_until（饱和加法，逐位一致）。
+        e.0 = v601_model_bad_until(now, e.1);
         // v0.2.543：上限兜底。若 64 条全部仍在有效期内，上面的 retain 不会删任何条目，
         // map 会随新模型不断膨胀；这里按「最早到期、同到期按 key 升序」确定性淘汰其它项，
         // 始终保留刚写入的条目。
@@ -379,7 +398,8 @@ impl HealthWindow {
         let mut ok = 0u64;
         let mut fail = 0u64;
         for (m, o, f) in &self.buckets {
-            if *m <= now && now.saturating_sub(*m) < 10 {
+            // v0.2.601：窗口判定走纯函数 v601_bucket_in_window（未来桶排除，逐位一致）。
+            if v601_bucket_in_window(*m, now) {
                 ok = ok.saturating_add(*o as u64);
                 fail = fail.saturating_add(*f as u64);
             }
@@ -1659,5 +1679,82 @@ mod tests {
         assert_eq!(st.speed_factor(), 1.0);
         st.record_ok_ms(10000);
         assert_eq!(st.speed_factor(), 0.5);
+    }
+
+    // ---- v0.2.601：模型黑名单截止 v601_model_bad_until ----
+    #[test]
+    fn v601_model_bad_until_matches_inline_and_saturates_overflow() {
+        use super::{ttl, v601_model_bad_until};
+        // 手算：MODEL_BAD=1800s → +1_800_000ms；MODEL_BAD_HARD=14400s → +14_400_000ms。
+        assert_eq!(v601_model_bad_until(1_000_000, 0), 2_800_000);
+        assert_eq!(v601_model_bad_until(1_000_000, 1), 2_800_000);
+        assert_eq!(v601_model_bad_until(1_000_000, 2), 2_800_000);
+        assert_eq!(v601_model_bad_until(1_000_000, 3), 15_400_000);
+        assert_eq!(v601_model_bad_until(1_000_000, 4), 15_400_000);
+        assert_eq!(v601_model_bad_until(1_000_000, u32::MAX), 15_400_000);
+        // 溢出边界单独显式断言（不放进旧内联循环做加法）。
+        assert_eq!(v601_model_bad_until(u64::MAX, 0), u64::MAX);
+        assert_eq!(v601_model_bad_until(u64::MAX, 3), u64::MAX);
+        assert_eq!(v601_model_bad_until(u64::MAX - 1_800_000, 0), u64::MAX);
+        assert_eq!(v601_model_bad_until(u64::MAX - 1_800_001, 0), u64::MAX - 1);
+        assert_eq!(v601_model_bad_until(u64::MAX - 14_400_000, 3), u64::MAX);
+        assert_eq!(
+            v601_model_bad_until(u64::MAX - 14_400_001, 3),
+            u64::MAX - 1
+        );
+        // 与旧内联式逐位比对（安全输入范围，不触发溢出）。
+        for consec in [0u32, 1, 2, 3, 4, 8, u32::MAX] {
+            for now in [0u64, 1, 1_700_000_000_000] {
+                let old = now.saturating_add(
+                    if consec >= 3 {
+                        ttl::MODEL_BAD_HARD
+                    } else {
+                        ttl::MODEL_BAD
+                    }
+                    .saturating_mul(1000),
+                );
+                assert_eq!(
+                    v601_model_bad_until(now, consec),
+                    old,
+                    "consec={consec} now={now}"
+                );
+            }
+        }
+    }
+
+    // ---- v0.2.601：HealthWindow 分钟桶窗口判定 v601_bucket_in_window ----
+    #[test]
+    fn v601_bucket_in_window_matches_inline_and_rejects_future_buckets() {
+        use super::v601_bucket_in_window;
+        // 手算：now=100，仅 91..=100 命中（差 0..=9），90（差 10）与 101（未来）排除。
+        for m in 85u64..=105 {
+            let want = m >= 91 && m <= 100;
+            assert_eq!(v601_bucket_in_window(m, 100), want, "m={m}");
+        }
+        assert!(!v601_bucket_in_window(90, 100));
+        assert!(v601_bucket_in_window(91, 100));
+        assert!(v601_bucket_in_window(100, 100));
+        assert!(!v601_bucket_in_window(101, 100));
+        // 极值：now=0 仅 m=0 命中；u64::MAX 附近不回绕，未来桶（m>now）恒排除。
+        assert!(v601_bucket_in_window(0, 0));
+        assert!(!v601_bucket_in_window(1, 0));
+        assert!(v601_bucket_in_window(u64::MAX, u64::MAX));
+        assert!(v601_bucket_in_window(u64::MAX - 9, u64::MAX));
+        assert!(!v601_bucket_in_window(u64::MAX - 10, u64::MAX));
+        assert!(!v601_bucket_in_window(0, u64::MAX));
+        // 与旧内联式逐位比对（覆盖分段邻域与极大值，表达式本身饱和无溢出）。
+        for now in [0u64, 1, 100, 1_700_000_000, u64::MAX] {
+            let probes = [
+                now.saturating_sub(11),
+                now.saturating_sub(10),
+                now.saturating_sub(9),
+                now,
+                now.saturating_add(1),
+            ];
+            for m in probes {
+                let old = m <= now && now.saturating_sub(m) < 10;
+                assert_eq!(v601_bucket_in_window(m, now), old, "m={m} now={now}");
+            }
+        }
     }
 }

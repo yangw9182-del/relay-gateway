@@ -65,6 +65,7 @@
 //! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 预乘颜色通道 / alpha 字节转换抽为纯函数 `v597_premul_u8`：常规（k 有限，常规为 `animate_bool_with_time` 输出的 [0, 1] 值）沿用 `((ch as f32 * k).round().clamp(0.0, 255.0)) as u8` 逐位不变（255 × 1.0 → 255；255 × 0.5 → 128；128 × 0.5 → 64；200 × 0.25 → 50；255 × 0.004 → 1；128 × 1.5 → 192；10 × -0.5 → 0）；见证面（`glass_corner_grad` 四角与 `soft_bloom` 亮核 / 中圈）以 `v597_premul_u8(255, a)` 代替 alpha 字节，有限 k 下 `255.0 * a` 与旧式 `a * 255.0` 在 IEEE-754 下逐位相同；k 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式饱和为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.598：低风险纯重构（1 处，2026-12-30）—— 悬停顶部受光发丝线 alpha（`from_white_alpha` 字节）抽为纯函数 `v598_hov_top_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 18.0 } else { 60.0 }) * hv).round() as u8` 逐位不变（深色：0.0 → 0；0.25 → 5（4.5 half-away-from-zero）；0.5 → 9；0.7 → 13；0.999 → 18；1.0 → 18；浅色：0.25 → 15；0.5 → 30；0.7 → 42；0.999 → 60；1.0 → 60）；hv 非有限或乘积非有限时沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255；如深色 1.5 → 27、4.0 → 72、18.0 → 255、−1.0 → 0；浅色 1.5 → 90、4.0 → 240）。设置行悬停顶光与插件市场 / 市场卡片悬停顶光三处调用点（常规有限与旧内联逐位一致）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 卡片环境落影 alpha（悬浮缓动）抽为纯函数 `v596_card_amb_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 28.0 } else { 10.0 }) + (if dark { 10.0 } else { 6.0 }) * hv).round() as u8` 逐位不变（深色 dark=true：0.0 → 28；0.5 → 33；1.0 → 38；浅色 dark=false：0.0 → 10；0.5 → 13；1.0 → 16）；`hv` 非有限时保持旧内联 `f32::round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.601：低风险纯重构（2 处，2026-12-30）—— ① Provider / 登录反代模型芯片悬停内描边 alpha 抽为纯函数 `v601_chip_ring_f`：固定基底 0.55 乘缓动值 chv，`0.55 * chv` 直接作为 `pt::a` 的 f32 alpha 送入（不做 `round() as u8`），与旧内联逐位一致（to_bits：0.0 → 0x00000000；0.25 → 0x3e0ccccd；0.5 → 0x3e8ccccd；1.0 → 0x3f0ccccd）；hv 非有限（NaN / ±∞）或乘积非有限时归 0（有限 hv 含 f32::MAX 的乘积仍有限，与旧式逐位一致；退化输入有意加固为不再向 `pt::a` 传入 NaN / inf）；② 登录反代账号列表行悬停柔底 alpha 抽为纯函数 `v601_acct_fill_f`：深 0.055 / 浅 0.030 基底乘缓动值 rhv，与旧内联 `(if col.dark { 0.055 } else { 0.030 }) * rhv` 逐位一致（to_bits：深 0.5 → 0x3ce147ae；浅 0.5 → 0x3c75c28f）；rhv 或基底非有限、乘积非有限时归 0（有限 f32::MAX 与旧式逐位一致；非有限输入有意加固）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.600：低风险纯重构（2 处，2026-12-30）—— ① Provider 插件卡片与登录反代订阅 / 供应商卡片模型芯片悬停柔光 alpha 抽为纯函数 `v600_glow_f`：深 / 浅基底由调用处给出（模型芯片 0.26 / 0.16），沿用 `(if dark { hi } else { lo }) * v` 作为 `pt::glow` 的 f32 alpha（不做 `round() as u8`），与旧内联逐位一致（to_bits：深 0.26×0.5 → 0x3e051eb8；浅 0.16×0.5 → 0x3da3d70a）；基底或 v 非有限时归 0（有限 v 含 f32::MAX 乘积仍有限，与旧式逐位一致；非有限输入有意加固）。② 登录反代账号列表行悬停柔光 alpha 抽为纯函数 `v600_glow_pair_f`：固定深 0.20 / 浅 0.12 基底乘缓动值 rhv，与旧内联逐位一致（to_bits：深 0.5 → 0x3dcccccd；浅 0.5 → 0x3d75c28f）；非有限输入归 0（共用 `v600_glow_f` 实现）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.599：低风险纯重构（3 处，2026-12-30）—— ① 主题预览卡悬停浮起投影 alpha 抽为纯函数 `v599_theme_amb_a`：深色基底 40.0 / 增量 24.0，浅色基底 12.0 / 增量 12.0，`(base + gain * hv).round() as u8` 逐位不变（深色 0.0 → 40；0.5 → 52；1.0 → 64；浅色 0.0 → 12；0.5 → 18；1.0 → 24）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 76、4.0 → 136；浅色 1.5 → 30、4.0 → 60）。② 下拉弹层选项悬停顶部高光 alpha（`from_white_alpha` 字节）抽为纯函数 `v599_dd_hl_a`：深色基底 14.0 / 浅色基底 54.0，`(base * rh).round() as u8` 逐位不变（深色 0.1 → 1；0.25 → 4；0.5 → 7；1.0 → 14；浅色 0.1 → 5；0.25 → 14；0.5 → 27；1.0 → 54）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 21、4.0 → 56；浅色 1.5 → 81、4.0 → 216）。③ 主题预览卡悬停投影模糊半径抽为纯函数 `v599_theme_amb_blur`：`(4.0 + 6.0 * hv).round() as u8` 逐位不变（0.0 → 4；0.5 → 7；1.0 → 10），非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；1.5 → 13；4.0 → 28；−1.0 → 0）。三处均为常规有限输入逐位一致；附 `#[test]`；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 
@@ -1355,7 +1356,7 @@ impl NativeApp {
                                             cr,
                                             CornerRadius::same(7),
                                             Color32::TRANSPARENT,
-                                            Stroke::new(1.0, pt::a(info, 0.55 * chv)),
+                                            Stroke::new(1.0, pt::a(info, v601_chip_ring_f(chv))),
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -6020,6 +6021,39 @@ fn v600_glow_pair_f(dark: bool, rhv: f32) -> f32 {
     v600_glow_f(dark, 0.20, 0.12, rhv)
 }
 
+/// v0.2.601：模型芯片悬停内描边 alpha（f32，作为 `pt::a` 的 alpha 入参）—— 固定基底 0.55 乘缓动值 chv，
+/// 与旧内联 `0.55 * chv` 在常规有限输入下逐位一致（不做 `round() as u8`，`pt::a` 内部 clamp 到 [0, 1]）。
+/// 非有限输入（NaN / ±∞）或乘积非有限时归 0.0（有限 chv 含 f32::MAX 的乘积仍有限，与旧式逐位一致；退化输入有意加固）。
+fn v601_chip_ring_f(hv: f32) -> f32 {
+    if !hv.is_finite() {
+        return 0.0;
+    }
+    let r = 0.55_f32 * hv;
+    if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.601：登录反代账号列表行悬停柔底 alpha（f32）—— 深色基底 0.055 / 浅色基底 0.030，乘缓动值 rhv，
+/// 与旧内联 `(if col.dark { 0.055 } else { 0.030 }) * rhv` 逐位一致（作为 `pt::a` 的 f32 alpha 送入）。
+/// 基底或 rhv 非有限、乘积非有限时归 0.0（有限 rhv 含 f32::MAX 与旧式逐位一致；退化输入有意加固）。
+fn v601_acct_fill_f(dark: bool, rhv: f32) -> f32 {
+    if !rhv.is_finite() {
+        return 0.0;
+    }
+    let base = if dark { 0.055_f32 } else { 0.030_f32 };
+    if !base.is_finite() {
+        return 0.0;
+    }
+    let r = base * rhv;
+    if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
+
 /// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
 /// 结果夹取到 [0, 255] 后转 u8）。常规有限 k 与旧内联 `(ch as f32 * k).round().clamp(0.0, 255.0) as u8` 逐位一致；
 /// `255.0 * k` 与 `k * 255.0` 在 IEEE-754 下逐位相同（alpha 字节以 `v597_premul_u8(255, a)` 调用）。
@@ -7091,7 +7125,7 @@ impl NativeApp {
                                             cr,
                                             CornerRadius::same(7),
                                             Color32::TRANSPARENT,
-                                            Stroke::new(1.0, pt::a(info, 0.55 * chv)),
+                                            Stroke::new(1.0, pt::a(info, v601_chip_ring_f(chv))),
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -7391,7 +7425,7 @@ impl NativeApp {
                             rp.rect_filled(
                                 row_r,
                                 CornerRadius::same(9),
-                                pt::a(rc, (if col.dark { 0.055 } else { 0.030 }) * rhv),
+                                pt::a(rc, v601_acct_fill_f(col.dark, rhv)),
                             );
                             rp.rect(
                                 row_r,
@@ -14089,5 +14123,67 @@ mod tests {
         assert_eq!(v600_glow_pair_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v600_glow_pair_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v600_glow_pair_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v601_chip_ring_f_branches() {
+        // 常规：模型芯片悬停内描边 alpha，固定基底 0.55 乘缓动值 hv，与旧内联逐位一致。
+        assert_eq!(v601_chip_ring_f(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v601_chip_ring_f(0.1).to_bits(), 0x3d61_47af);
+        assert_eq!(v601_chip_ring_f(0.25).to_bits(), 0x3e0c_cccd);
+        assert_eq!(v601_chip_ring_f(0.5).to_bits(), 0x3e8c_cccd);
+        assert_eq!(v601_chip_ring_f(0.7).to_bits(), 0x3ec5_1eb8);
+        assert_eq!(v601_chip_ring_f(0.999).to_bits(), 0x3f0c_a8c2);
+        assert_eq!(v601_chip_ring_f(1.0).to_bits(), 0x3f0c_cccd);
+        for &v in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 30.0] {
+            let old = 0.55_f32 * v;
+            assert_eq!(v601_chip_ring_f(v).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 常规外插：4.0 → 0x400ccccd（与旧内联逐位一致）。
+        assert_eq!(v601_chip_ring_f(4.0).to_bits(), 0x400c_cccd);
+        // 负值有限输入与旧内联逐位一致（旧式不过零钳位）。
+        assert_eq!(v601_chip_ring_f(-1.0).to_bits(), 0xbf0c_cccd);
+        // 有限极值：f32::MAX 乘积仍有限，与旧内联逐位一致。
+        assert_eq!(v601_chip_ring_f(f32::MAX).to_bits(), 0x7f0c_cccc);
+        assert_eq!(v601_chip_ring_f(f32::MAX).to_bits(), (0.55_f32 * f32::MAX).to_bits());
+        // 非有限 hv：归 0.0。
+        assert_eq!(v601_chip_ring_f(f32::NAN).to_bits(), 0);
+        assert_eq!(v601_chip_ring_f(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v601_chip_ring_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v601_acct_fill_f_branches() {
+        // 常规：账号行悬停柔底，深 0.055 / 浅 0.030，与旧内联逐位一致。
+        assert_eq!(v601_acct_fill_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v601_acct_fill_f(true, 0.1).to_bits(), 0x3bb4_3958);
+        assert_eq!(v601_acct_fill_f(true, 0.25).to_bits(), 0x3c61_47ae);
+        assert_eq!(v601_acct_fill_f(true, 0.5).to_bits(), 0x3ce1_47ae);
+        assert_eq!(v601_acct_fill_f(true, 0.7).to_bits(), 0x3d1d_b22d);
+        assert_eq!(v601_acct_fill_f(true, 0.999).to_bits(), 0x3d61_0e02);
+        assert_eq!(v601_acct_fill_f(true, 1.0).to_bits(), 0x3d61_47ae);
+        assert_eq!(v601_acct_fill_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v601_acct_fill_f(false, 0.1).to_bits(), 0x3b44_9ba6);
+        assert_eq!(v601_acct_fill_f(false, 0.25).to_bits(), 0x3bf5_c28f);
+        assert_eq!(v601_acct_fill_f(false, 0.5).to_bits(), 0x3c75_c28f);
+        assert_eq!(v601_acct_fill_f(false, 0.7).to_bits(), 0x3cac_0831);
+        assert_eq!(v601_acct_fill_f(false, 0.999).to_bits(), 0x3cf5_83a5);
+        assert_eq!(v601_acct_fill_f(false, 1.0).to_bits(), 0x3cf5_c28f);
+        for &dark in &[true, false] {
+            for &v in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0] {
+                let old = (if dark { 0.055_f32 } else { 0.030_f32 }) * v;
+                assert_eq!(v601_acct_fill_f(dark, v).to_bits(), old.to_bits());
+            }
+        }
+        // 有限极值：f32::MAX 与旧内联逐位一致。
+        assert_eq!(v601_acct_fill_f(true, f32::MAX).to_bits(), 0x7d61_47ad);
+        assert_eq!(v601_acct_fill_f(false, f32::MAX).to_bits(), 0x7cf5_c28e);
+        assert_eq!(v601_acct_fill_f(true, f32::MAX).to_bits(), (0.055_f32 * f32::MAX).to_bits());
+        assert_eq!(v601_acct_fill_f(false, f32::MAX).to_bits(), (0.030_f32 * f32::MAX).to_bits());
+        // 非有限 rhv：归 0.0。
+        assert_eq!(v601_acct_fill_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v601_acct_fill_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v601_acct_fill_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v601_acct_fill_f(false, f32::NEG_INFINITY).to_bits(), 0);
     }
 }
