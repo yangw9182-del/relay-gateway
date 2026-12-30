@@ -70782,4 +70782,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.713.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`34bae1e50e3f32575ad78fedc54a92f2829696a6`（tree `2629665d56b0dc03309c0a10f84f9c692f778de5`）；标签 `v0.2.610`（annotated tag 对象 `9e6f0ede3c64598bc0c670a31b66be10f64fee1e`）。
+- GitHub Actions：CI run `52780847056` — build 成功（success），产物已发布。
+- Release `504137975`：
+  - `RelayGateway-v0.2.610-Setup.exe`：15451559 B（asset id 972499776）。
+  - `relay-gateway-v0.2.610-windows-x64.zip`：36145243 B（asset id 972499773）。
+- 本机安装：旧进程 pid 12840（子进程 3076,6088）→ 新进程 pid 7956，WorkingSet 178（首采）；seed 后 215.6 MB，窗口句柄 7079144，端口 8790 监听；health 版本 `0.2.610`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 7079144、CPU 采样 可见 3.6 / 最小化 0.0 / 恢复 4.1）。
+- 日志最近 400 行：0 条异常。Python 进程 3080 proxy_app.py（pythonw）存活；2536 smart_gateway.py / 2592 gateway_watchdog.py / 5576 codearts_bridge.py 8789 / 1284 ra220/B/watch0647.py / 9084 脚本 / 2344 会话脚本 / 1592 q_watch_ok_1228.py / 14836 _ck_retry_impl_20261226.py / 15604 _auto_topup.py / 12456 _auto_topup_chunk.py 存活（本轮未对这些 pid 做任何停止动作）；本轮安装只结束旧 relay-gateway 进程（旧 pid 12840，子进程 3076,6088），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52780847056`，build 任务 success）完成；测试按 #[test] 计数 gw-api 382（relay 71）/ gw-runtime 467 普通 + 11 tokio（subscriptions 11 / workbuddy 9），以 CI 日志为准；本地未复测。
+- 截图 `screen260.png`（1600×1000，已收回托盘）：运行概览页，雅白云母浅色主题，Rust 引擎在线 v0.2.610（连续运行 9 分 37 秒，监听 127.0.0.1:8790），模块管理 14；控制总览 服务运行中 / 号池 全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快捷按钮 快速自检 测速出口 热重载 签到中心；核心指标 活跃站点 1.2 万 / 2.0 万（启用 2.0 万站、存活率 57%）/ 托管账号 1.4 万 / 可用模型 3,230 / 代理出口 3,934（库存 24 万、国内 0 节点）/ 今日签到 0 / 2.8 万（普通约 1799 亿 tok、今日 +0）；请求吞吐趋势 30 分钟：成功率 100% / 失败率 0% / 峰值 3 (23:41) / P95 桶 3 / 活跃均值 2/桶 / 活跃桶 4/30，共 9 次，最新点 23:47；成功率 100.0% / 失败率 0% / 共 9 次 / 活跃均值 2/桶；健康度与出口分布 100% 成功率，通配兜底 已启用、代理作用域 国内、签到异常 无异常；活跃代理地区 Top 5 GB / 未知 / US / ID / NL；无回归。
+- 本版内容（§4.713.2）：A 图表：ovcharts.rs 595863 -> 601253 B 8528 行（98 -> 99 测试），新增 v610_line_vline_hover_a；ovmods.rs 584464 -> 586932 B 8042 行（94 -> 95 测试），新增 v610_track_hover_k。B 子页面：ui.rs 939395 -> 950284 B 15236 行（64 -> 65 测试），新增 v610_btn_glow_f 与 v610_danger_glow_f；ovmods extra.rs 388082 -> 392907 B 5550 行（63 -> 64 测试），新增 v610_fail_rose_glow_f。C 后端：gw-api src/admin.rs 401879 -> 404161 B 10147 行（76 -> 77 测试），新增 v610_checkin_retry_width；gw-api src/relay.rs 260983 -> 263307 B 5542 行（70 -> 71 测试），新增 v610_attempts_shown；gw-runtime src/proxy.rs 127756 -> 131528 B 3220 行（26 -> 27 测试），新增 v610_hostport_port；gw-runtime src/state.rs 98174 -> 100495 B 2194 行（39 -> 40 测试），新增 v610_gm_dead_prune_over_cap。
+- 安装后 exe：26055168 B 2026-12-30 23:35:34 sha256 00CC69617557A16D247B5831DE874AA2DE00B2BCF8C943B9F6BE476AEE820C8B。
