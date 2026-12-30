@@ -7463,7 +7463,7 @@ const MARKET_BRIDGE_JS: &str = r##"(function () {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_ascii_ci, parse_local_secs, v598_sum_ok_pct, CallSummaryAcc};
+    use super::{contains_ascii_ci, parse_local_secs, v598_sum_ok_pct};
 
     #[test]
     fn fast_local_secs_matches_chrono_across_dates() {
