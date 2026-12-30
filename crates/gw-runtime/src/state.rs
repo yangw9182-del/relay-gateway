@@ -23,6 +23,7 @@
 //! 计入，纯 `u64` 比较逐位一致），新增单测 `v609_series_ts_keep_branches_match_inline_and_edges`
 //! （`#[test]` L2118，函数 L2119）。
 //! v0.2.610：`GroupState::mark_gm_dead` 的过期清理触发阈值判定（`g.len() > 128`）抽成纯函数 `v610_gm_dead_prune_over_cap`（定义于 L247，调用点 L573，0..=128 → false，>= 129 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v610_gm_dead_prune_over_cap_branches_match_inline_and_edges`（`#[test]` L2172，函数 L2173）。
+//! - v0.2.611：`GroupState::note_rate` 队首未来/过期弹出判定 `t > now || now.saturating_sub(t) > 120_000` 抽成纯函数 `v611_rate_win_front_expired(t: u64, now: u64) -> bool`（定义于 L258，调用点 L546，未来时间戳或饱和差值严格 > 120_000 → true，恰等 120_000 与窗口内 → false，含 0 与 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v611_rate_win_front_expired_branches_match_inline_and_edges`（`#[test]` L2208，函数 L2209），测试数 40 → 41。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -247,6 +248,16 @@ fn v609_series_ts_keep(ts: u64, from: u64, bucket: u64) -> bool {
 fn v610_gm_dead_prune_over_cap(len: usize) -> bool {
     // v0.2.610：严格大于 128 才触发一次保留清理，恰等 128 不清理。
     len > 128
+}
+
+/// v0.2.611：`GroupState::note_rate` 队首过期/未来时间戳弹出判定（纯函数）：
+/// `t > now || now.saturating_sub(t) > 120_000`，即未来时间戳（时钟回拨/注入）或距今
+/// 严格超过 120_000 毫秒（恰等 120_000 仍保留）时返回 `true`（弹出队首）。
+/// 与旧内联式 `t > now || now.saturating_sub(t) > 120_000` 逐位一致；
+/// 纯 `u64` 饱和减法与比较，全 `u64` 范围无溢出、无非有限值路径。
+fn v611_rate_win_front_expired(t: u64, now: u64) -> bool {
+    // v0.2.611：未来时间戳或超过 120 秒窗口即弹出。
+    t > now || now.saturating_sub(t) > 120_000
 }
 
 impl AcctState {
@@ -531,7 +542,8 @@ impl GroupState {
         // v0.2.514：队首若残留未来时间戳（时钟回拨/注入），旧写法 saturating_sub 恒 0 会卡住
         // 后续过期清理；这里把它一并弹出，保证队列按时间单调可清理，并加硬上限防无界增长。
         while let Some(&t) = w.front() {
-            if t > now || now.saturating_sub(t) > 120_000 {
+            // v0.2.611：队首未来/过期的弹出判定走纯函数 v611_rate_win_front_expired（逐位一致）。
+            if v611_rate_win_front_expired(t, now) {
                 w.pop_front();
             } else {
                 break;
@@ -2189,6 +2201,54 @@ mod tests {
         for len in [0usize, 1, 2, 64, 127, 128, 129, 130, 256, 100_000, usize::MAX - 1, usize::MAX] {
             let old = len > 128;
             assert_eq!(v610_gm_dead_prune_over_cap(len), old, "len={len}");
+        }
+    }
+
+    // ---- v0.2.611：note_rate 队首未来/过期弹出判定 t > now || now.saturating_sub(t) > 120_000 抽成 v611_rate_win_front_expired ----
+    #[test]
+    fn v611_rate_win_front_expired_branches_match_inline_and_edges() {
+        use super::v611_rate_win_front_expired;
+        let now = 1_700_000_000_000u64;
+        // 未来时间戳（t > now）一律弹出，即使时钟回拨差值为负。
+        assert!(v611_rate_win_front_expired(now + 1, now));
+        assert!(v611_rate_win_front_expired(u64::MAX, now));
+        assert!(v611_rate_win_front_expired(1, 0));
+        // 恰等 now 与窗口内（严格 <= 120_000）保留。
+        assert!(!v611_rate_win_front_expired(now, now));
+        assert!(!v611_rate_win_front_expired(now - 1, now));
+        assert!(!v611_rate_win_front_expired(now - 120_000, now));
+        // 边界：恰等 120_000 保留，超过 1ms 即弹出。
+        assert!(v611_rate_win_front_expired(now - 120_001, now));
+        assert!(v611_rate_win_front_expired(now - 500_000, now));
+        // 极值：t = 0 且 now = u64::MAX 时饱和差为 u64::MAX，弹出。
+        assert!(!v611_rate_win_front_expired(0, 0));
+        assert!(!v611_rate_win_front_expired(0, 120_000));
+        assert!(v611_rate_win_front_expired(0, 120_001));
+        assert!(v611_rate_win_front_expired(0, u64::MAX));
+        assert!(!v611_rate_win_front_expired(u64::MAX - 120_000, u64::MAX));
+        assert!(v611_rate_win_front_expired(u64::MAX - 120_001, u64::MAX));
+        // 与旧内联式逐位比对（含 0 / 边界 / 未来 / u64::MAX）。
+        for &(t, n) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, 120_000),
+            (0, 120_001),
+            (0, u64::MAX),
+            (1, 0),
+            (1, 1),
+            (now + 1, now),
+            (now, now),
+            (now - 120_000, now),
+            (now - 120_001, now),
+            (u64::MAX, 0),
+            (u64::MAX, u64::MAX),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX - 120_000, u64::MAX),
+            (u64::MAX - 120_001, u64::MAX),
+            (1, u64::MAX),
+        ] {
+            let old = t > n || n.saturating_sub(t) > 120_000;
+            assert_eq!(v611_rate_win_front_expired(t, n), old, "t={t} now={n}");
         }
     }
 }

@@ -47,6 +47,7 @@
 //! 严格小于 604_800 秒 → true，未来时间戳饱和差 0 与旧式同样计入，逐位一致），新增单测
 //! `v609_recent_checkin_ts_branches_match_inline_and_edges`（`#[test]` L10072，函数 L10073）。
 //! v0.2.610：单站点失败重试的每批并发宽度钳位 `concurrency.min(4).max(1)` 抽成纯函数 `v610_checkin_retry_width`（定义于 L227，调用点 L3621，0 → 1，1..=4 原值，>= 5 含 `usize::MAX` 封顶 4，逐位一致），新增单测 `v610_checkin_retry_width_branches_match_inline_and_edges`（`#[test]` L10125，函数 L10126）。
+//! - v0.2.611：`POST /api/proxy/target` 的国内出口采集目标数钳位 `b.pool_cn_target.clamp(1, 5000)` 抽成纯函数 `v611_proxy_target_clamp(target: i64) -> i64`（定义于 L237，调用点 L4069，`<= 1` 含负数与 `i64::MIN` → 1，`2..=5000` 原值，`>= 5000` 含 `i64::MAX` 封顶 5000，纯 i64 比较无 f32 位型，逐位一致），新增单测 `v611_proxy_target_clamp_branches_match_inline_and_edges`（`#[test]` L10160，函数 L10161），测试数 77 → 78。
 
 use std::collections::HashMap;
 
@@ -227,6 +228,15 @@ fn v609_recent_checkin_ts(ts: u64, now_s: u64) -> bool {
 fn v610_checkin_retry_width(concurrency: usize) -> usize {
     // v0.2.610：重试并发钳到 [1, 4]，先封顶再兜底下限（顺序同旧内联）。
     concurrency.min(4).max(1)
+}
+
+/// v0.2.611：`POST /api/proxy/target` 的国内出口采集目标数钳位（纯函数）：`i64` 钳到 `[1, 5000]`。
+/// `<= 1`（含负数与 `i64::MIN`）抬到 1，`1..=5000` 原样返回，`>= 5000`（含 `i64::MAX`）封顶 5000。
+/// 与旧内联式 `b.pool_cn_target.clamp(1, 5000)` 逐位一致；纯 `i64` 整数比较，
+/// 不参与算术，无溢出、回绕或非有限值（NaN/Inf）路径。
+fn v611_proxy_target_clamp(target: i64) -> i64 {
+    // v0.2.611：目标数钳到 [1, 5000]。
+    target.clamp(1, 5000)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -4055,7 +4065,8 @@ pub async fn set_proxy_target(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let target = b.pool_cn_target.clamp(1, 5000);
+    // v0.2.611：目标数钳到 [1, 5000] 走纯函数 v611_proxy_target_clamp（逐位一致）。
+    let target = v611_proxy_target_clamp(b.pool_cn_target);
     match ctx.registry.mutate(move |c| {
         c.pool_cn_target = Some(target);
     }) {
@@ -10142,6 +10153,47 @@ mod tests {
         for c in [0usize, 1, 2, 3, 4, 5, 6, 16, 32, 100_000, usize::MAX - 1, usize::MAX] {
             let old = c.min(4).max(1);
             assert_eq!(v610_checkin_retry_width(c), old, "c={c}");
+        }
+    }
+
+    // ---- v0.2.611：国内出口采集目标数钳位 b.pool_cn_target.clamp(1, 5000) 抽成 v611_proxy_target_clamp ----
+    #[test]
+    fn v611_proxy_target_clamp_branches_match_inline_and_edges() {
+        use super::v611_proxy_target_clamp;
+        // <= 1（含负数与 i64::MIN）抬到 1。
+        assert_eq!(v611_proxy_target_clamp(i64::MIN), 1);
+        assert_eq!(v611_proxy_target_clamp(-500), 1);
+        assert_eq!(v611_proxy_target_clamp(0), 1);
+        assert_eq!(v611_proxy_target_clamp(1), 1);
+        // 1..=5000 原样返回（含缺省回落 20 与边界 5000）。
+        assert_eq!(v611_proxy_target_clamp(2), 2);
+        assert_eq!(v611_proxy_target_clamp(20), 20);
+        assert_eq!(v611_proxy_target_clamp(4999), 4999);
+        assert_eq!(v611_proxy_target_clamp(5000), 5000);
+        // >= 5000 封顶 5000（含极值 i64::MAX）。
+        assert_eq!(v611_proxy_target_clamp(5001), 5000);
+        assert_eq!(v611_proxy_target_clamp(1_000_000), 5000);
+        assert_eq!(v611_proxy_target_clamp(i64::MAX - 1), 5000);
+        assert_eq!(v611_proxy_target_clamp(i64::MAX), 5000);
+        // 与旧内联式逐位比对（含负数、0、边界与极值）。
+        for v in [
+            i64::MIN,
+            i64::MIN + 1,
+            -1,
+            -500,
+            0,
+            1,
+            2,
+            20,
+            4999,
+            5000,
+            5001,
+            100_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ] {
+            let old = v.clamp(1, 5000);
+            assert_eq!(v611_proxy_target_clamp(v), old, "v={v}");
         }
     }
 }

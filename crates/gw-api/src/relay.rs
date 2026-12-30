@@ -38,6 +38,7 @@
 //! 空串 → None，非空原样返回 `Some(&str)`，逐位一致），新增单测
 //! `v609_nonempty_event_name_branches_match_inline_and_edges`（`#[test]` L5482，函数 L5483）。
 //! v0.2.610：失败回执里展示的尝试次数下限 `attempts.len().max(1)` 抽成纯函数 `v610_attempts_shown`（定义于 L195，调用点 L3328，0 → 1，其余含 `usize::MAX` 原值，逐位一致），新增单测 `v610_attempts_shown_branches_match_inline_and_edges`（`#[test]` L5517，函数 L5518）。
+//! - v0.2.611：竞速对冲启用判定 `sched.combined_mode.eq_ignore_ascii_case("race") && sched.hedge_threshold_ms > 0` 抽成纯函数 `v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool`（定义于 L205，调用点 L3399，mode 为 `race` 且 ASCII 忽略大小写且阈值严格 > 0 才为 true，阈值 0 含 `u64::MAX` 边界按原式，纯字符串/整数比较无 f32 位型，逐位一致），新增单测 `v611_race_hedge_enabled_branches_match_inline_and_edges`（`#[test]` L5555，函数 L5556），测试数 71 → 72。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -195,6 +196,15 @@ fn v609_nonempty_event_name(raw: &str) -> Option<&str> {
 fn v610_attempts_shown(count: usize) -> usize {
     // v0.2.610：至少展示 1 次尝试。
     count.max(1)
+}
+
+/// v0.2.611：路由调度是否走竞速对冲（纯函数）：组合模式为 `race`（ASCII 大小写不敏感）
+/// 且 `hedge_threshold_ms > 0` 时为 `true`；其余（含等 0、`u64::MAX` 阈值）按原判定返回。
+/// 与旧内联式 `mode.eq_ignore_ascii_case("race") && hedge_threshold_ms > 0` 逐位一致；
+/// 纯字符串比较 + `u64` 整数比较，不参与算术，无溢出或非有限值路径。
+fn v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool {
+    // v0.2.611：mode 为 race（忽略大小写）且阈值严格大于 0 才启用。
+    mode.eq_ignore_ascii_case("race") && hedge_threshold_ms > 0
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3385,7 +3395,8 @@ pub async fn relay_any(
                 }
                 return g;
             }
-            if sched.combined_mode.eq_ignore_ascii_case("race") && sched.hedge_threshold_ms > 0 {
+            // v0.2.611：race 模式且对冲阈值 > 0 的判定走纯函数 v611_race_hedge_enabled（逐位一致）。
+            if v611_race_hedge_enabled(&sched.combined_mode, sched.hedge_threshold_ms) {
                 // 竞速对冲（AI Work hedge_threshold_ms）：反代先发，超过阈值未返回则并行启动 8787 分组，先成功者胜。
                 tokio::pin!(rev_fut);
                 let mut rev_resp: Option<Response> = None;
@@ -5538,5 +5549,38 @@ mod tests {
         assert_eq!(v610_attempts_shown(one.len()), 1);
         let three = [1usize, 2, 3];
         assert_eq!(v610_attempts_shown(three.len()), 3);
+    }
+
+    // ---- v0.2.611：race 模式且对冲阈值 > 0 的判定抽成 v611_race_hedge_enabled ----
+    #[test]
+    fn v611_race_hedge_enabled_branches_match_inline_and_edges() {
+        use super::v611_race_hedge_enabled;
+        // mode 为 race（ASCII 忽略大小写）且阈值严格 > 0 才为 true。
+        assert!(v611_race_hedge_enabled("race", 1));
+        assert!(v611_race_hedge_enabled("race", 800));
+        assert!(v611_race_hedge_enabled("race", u64::MAX));
+        assert!(v611_race_hedge_enabled("RACE", 1));
+        assert!(v611_race_hedge_enabled("Race", 60_000));
+        // 阈值 0 关闭（即使 mode 为 race）。
+        assert!(!v611_race_hedge_enabled("race", 0));
+        assert!(!v611_race_hedge_enabled("RACE", 0));
+        // 非 race 模式（含空串、前后空白、其他模式名）即使阈值 > 0 也为 false。
+        assert!(!v611_race_hedge_enabled("", 800));
+        assert!(!v611_race_hedge_enabled("fallback", 800));
+        assert!(!v611_race_hedge_enabled("fallback", 0));
+        assert!(!v611_race_hedge_enabled(" race", 800));
+        assert!(!v611_race_hedge_enabled("race ", 800));
+        assert!(!v611_race_hedge_enabled("race!", 800));
+        assert!(!v611_race_hedge_enabled("rac", 800));
+        assert!(!v611_race_hedge_enabled("中文", u64::MAX));
+        // 与旧内联式逐位比对（含 0 / 1 / 边界 / u64::MAX 阈值与多种 mode 写法）。
+        let modes = ["race", "RACE", "Race", "rAcE", "", "fallback", " race", "race ", "rac", "race!", "中文"];
+        let thresholds = [0u64, 1, 2, 199, 200, 800, 59_999, 60_000, u64::MAX - 1, u64::MAX];
+        for m in modes {
+            for h in thresholds {
+                let old = m.eq_ignore_ascii_case("race") && h > 0;
+                assert_eq!(v611_race_hedge_enabled(m, h), old, "m={m:?} h={h}");
+            }
+        }
     }
 }

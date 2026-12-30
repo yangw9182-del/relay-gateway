@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.611：图表第一百一十五轮低风险打磨（复核 v0.2.610 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.610 未回退：v610_track_hover_k（现 L2902）仍在原位、行为不变，三处调用表达式未变（现 L889 / L3276 / L4254）；
+//! - traffic 环形旁注左侧竖向细分隔线两端 y 坐标抽成纯函数 v611_ring_sep_y（L2912，调用点 L3522），替换旧内联
+//!   `let sep_y0 = cyc - rad * 0.86;` / `let sep_y1 = (cyc + rad * 0.86).min(body.max.y - foot_h - 4.0);`：
+//!   d = rad × 0.86，sep_y0 = cyc − d，sep_y1 = max(min(cyc + d, body.max.y − foot_h − 4.0), cyc)（仅比旧式多一步对 cyc 取大）；
+//!   任一输入非有限或中间结果非有限回落 (cyc, cyc)（cyc 非有限回落 (0, 0)）；常规有限逐位一致，sep_y1 低于 cyc 时夹回 cyc（有意加固）；
+//! - 新增纯逻辑单测 1 项 v611_ring_sep_y_branches（#[test] L8090 / fn L8091），不引入 egui 运行期依赖；测试总数 +1（95 → 96）。
 //! v0.2.610：图表第一百一十四轮低风险打磨（复核 v0.2.609 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.609 未回退：v609_track_fill_k（现 L2868）与 v609_pill_avail（现 L2877）仍在原位、行为不变，三处调用表达式未变（现 L752 / L834 / L3158）；
 //! - 分段轨 / 模式轨悬停滑块底色混色权重抽成纯函数 v610_track_hover_k（L2895，调用点 L882 / L3229 / L4207），替换旧内联 `if dark { 0.06 } else { 0.04 }`：
@@ -2896,6 +2903,46 @@ fn v610_track_hover_k(dark: bool) -> f32 {
     if dark { 0.06f32 } else { 0.04f32 }
 }
 
+/// v0.2.611：traffic 环形旁注左侧竖向细分隔线两端 y 坐标（纯逻辑，便于退化 / 非有限输入回归）—— 返回 (sep_y0, sep_y1)：
+/// d = rad × 0.86，sep_y0 = cyc − d，sep_y1 = max(min(cyc + d, body_max_y − foot_h − 4.0), cyc)
+/// （与旧内联 `cyc - rad * 0.86` / `(cyc + rad * 0.86).min(body.max.y - foot_h - 4.0)` 次序与参数逐项对应，仅多一步对 cyc 取大）；
+/// 任一输入非有限或中间结果非有限回落 (cyc, cyc)（cyc 非有限回落 (0.0, 0.0)）
+/// （旧式 NaN 透传进分隔线渐隐 Mesh 顶点、+Inf 分隔线拉出屏外）；常规有限输入与 traffic 环形旧内联逐位一致；
+/// 与旧式唯一差异：sep_y1 低于 cyc 时夹回 cyc（旧式会画出从 cyc − d 向上反转的渐隐线），常规布局 body.max.y − foot_h − 4.0 ≥ cyc 恒不触发。
+fn v611_ring_sep_y(cyc: f32, rad: f32, body_max_y: f32, foot_h: f32) -> (f32, f32) {
+    // v0.2.611：cyc 非有限时回落 (0.0, 0.0)，否则回落 (cyc, cyc)。
+    let (fb0, fb1) = if cyc.is_finite() { (cyc, cyc) } else { (0.0, 0.0) };
+    // v0.2.611：任一输入非有限回落 (fb0, fb1)。
+    if !cyc.is_finite() || !rad.is_finite() || !body_max_y.is_finite() || !foot_h.is_finite() {
+        return (fb0, fb1);
+    }
+    // v0.2.611：先算 rad × 0.86，乘积非有限回落 (fb0, fb1)。
+    let d = rad * 0.86f32;
+    if !d.is_finite() {
+        return (fb0, fb1);
+    }
+    // v0.2.611：上 / 下端基准 cyc ∓ d，任一非有限回落 (fb0, fb1)。
+    let y0 = cyc - d;
+    if !y0.is_finite() {
+        return (fb0, fb1);
+    }
+    let hi = cyc + d;
+    if !hi.is_finite() {
+        return (fb0, fb1);
+    }
+    // v0.2.611：下端上限 lim = body.max.y − foot_h − 4.0（先减 body.max.y − foot_h，再减 4.0），非有限回落 (fb0, fb1)。
+    let lim = (body_max_y - foot_h) - 4.0f32;
+    if !lim.is_finite() {
+        return (fb0, fb1);
+    }
+    // v0.2.611：先与 lim 取小（旧内联同序），再与 cyc 取大夹回（不高于 cyc 时不反转），结果非有限回落 (fb0, fb1)。
+    let y1 = hi.min(lim).max(cyc);
+    if !y1.is_finite() {
+        return (fb0, fb1);
+    }
+    (y0, y1)
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3471,8 +3518,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let right = body.max.x - 2.0;
                 // 旁注左侧竖向细分隔线（渐隐：中段可见，两端淡出）+ 极淡背板提升层次
                 let lx = rx - 9.0;
-                let sep_y0 = cyc - rad * 0.86;
-                let sep_y1 = (cyc + rad * 0.86).min(body.max.y - foot_h - 4.0);
+                // v0.2.611：旁注分隔线两端 y 坐标走纯函数 v611_ring_sep_y（常规有限输入逐位一致；非有限 / 溢出回落 cyc）。
+                let (sep_y0, sep_y1) = v611_ring_sep_y(cyc, rad, body.max.y, foot_h);
                 if sep_y1 > sep_y0 + 8.0 {
                     let mut m = egui::Mesh::default();
                     let i0 = m.vertices.len() as u32;
@@ -8037,6 +8084,81 @@ mod tests {
         for dark in [false, true] {
             let old = if dark { 0.06f32 } else { 0.04f32 };
             assert_eq!(v610_track_hover_k(dark).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v611_ring_sep_y_branches() {
+        // v611_ring_sep_y：旧内联 `cyc - rad * 0.86` / `(cyc + rad * 0.86).min(body.max.y - foot_h - 4.0)`（numpy.float32 实算位型）：
+        // 0.86 = 0x3f5c_28f6；d = rad × 0.86；以下前 10 组与旧内联补「sep_y1 与 cyc 取大」后逐位一致
+        // （其中 min 结果低于 cyc 的 4 组为有意加固：夹回 cyc，旧式会反转成向上分隔线）。
+        let cases: [(f32, f32, f32, f32, u32, u32); 10] = [
+            // (cyc, rad, body_max_y, foot_h, sep_y0 bits, sep_y1 bits)
+            (100.0, 40.0, 200.0, 20.0, 0x4283_3333, 0x4306_6666), // 65.6 / 134.4
+            (100.0, 40.0, 120.0, 20.0, 0x4283_3333, 0x42c8_0000), // 65.6 / 100.0（旧式 min 得 96.0 低于 cyc → 新版夹回 cyc 100.0；唯一有意偏差）
+            (80.0, 22.0, 200.0, 20.0, 0x4274_51ec, 0x42c5_d70a),  // 61.08 / 98.92
+            (0.0, 0.0, 0.0, 0.0, 0x0000_0000, 0x0000_0000),       // 0.0 / 0.0（旧式 min 得 -4.0 低于 cyc → 夹回 cyc 0.0；有意偏差）
+            (-0.0, 0.0, 0.0, 0.0, 0x8000_0000, 0x8000_0000),      // -0.0 / -0.0（旧式 min 得 -4.0 → 夹回 cyc -0.0；有意偏差）
+            (123.456, 17.89, 245.0, 20.0, 0x42d8_2426, 0x430a_d766),
+            (100.0, 40.0, 130.0, 20.0, 0x4283_3333, 0x42d4_0000), // 65.6 / 106.0（min 取 body 上限 106.0）
+            (100.0, 40.0, 100.0, 20.0, 0x4283_3333, 0x42c8_0000), // 65.6 / 100.0（旧式 min 得 76.0 低于 cyc → 夹回 cyc 100.0；有意偏差）
+            (10.25, 12.5, 160.5, 0.0, 0xbf00_0000, 0x41a8_0000),  // -0.5 / 21.0（cyc 10.25 低于 0.86d 得到负 y0）
+            (200.0, 56.0, 240.0, 20.0, 0x4317_d70a, 0x4358_0000), // 151.84 / 216.0（min 取 body 上限 216.0）
+        ];
+        for (cyc, rad, bmy, foot, b0, b1) in cases {
+            let (y0, y1) = v611_ring_sep_y(cyc, rad, bmy, foot);
+            assert_eq!(y0.to_bits(), b0);
+            assert_eq!(y1.to_bits(), b1);
+            // 与旧内联逐位一致（先算旧式两式并补与 cyc 取大夹回）。
+            let old_y0 = cyc - rad * 0.86f32;
+            let old_y1 = (cyc + rad * 0.86f32).min(bmy - foot - 4.0f32).max(cyc);
+            assert_eq!(y0.to_bits(), old_y0.to_bits());
+            assert_eq!(y1.to_bits(), old_y1.to_bits());
+        }
+        // 退化输入回落：cyc 非有限 → (0.0, 0.0)；其余任一输入非有限或乘积 / 和值 / 上限非有限 → (cyc, cyc)。
+        for cyc in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (y0, y1) = v611_ring_sep_y(cyc, 40.0, 200.0, 20.0);
+            assert_eq!(y0.to_bits(), 0x0000_0000);
+            assert_eq!(y1.to_bits(), 0x0000_0000);
+        }
+        let fb = 100.0f32;
+        for (cyc, rad, bmy, foot) in [
+            (fb, f32::NAN, 200.0, 20.0),
+            (fb, f32::INFINITY, 200.0, 20.0),
+            (fb, f32::NEG_INFINITY, 200.0, 20.0),
+            (fb, 40.0, f32::NAN, 20.0),
+            (fb, 40.0, f32::INFINITY, 20.0),
+            (fb, 40.0, 200.0, f32::NAN),
+            (fb, 40.0, 200.0, f32::NEG_INFINITY),
+            (fb, 40.0, 100.0, f32::INFINITY), // lim = -Inf → 非有限回落
+            (fb, 40.0, 100.0, f32::NEG_INFINITY), // lim = +Inf → 非有限回落
+            (fb, 40.0, f32::MAX, -f32::MAX), // body_max_y − foot_h 溢出 +Inf → lim 非有限回落
+            (f32::MAX, 40.0, 200.0, 20.0), // y0 = cyc - d 有限，hi = cyc + d 溢出 +Inf → 回落 (cyc, cyc)
+            (f32::MIN, 40.0, 200.0, 20.0), // hi 有限，y0 = cyc - d 溢出 -Inf → 回落 (cyc, cyc)
+        ] {
+            let (y0, y1) = v611_ring_sep_y(cyc, rad, bmy, foot);
+            assert_eq!(y0.to_bits(), fb.to_bits());
+            assert_eq!(y1.to_bits(), fb.to_bits());
+        }
+        // 有限极值 rad：d = rad × 0.86 对任何有限 rad 恒有限（不触发回落），y0 随 rad 取大；y1 经 min / max 回落区间内。
+        let (y0, y1) = v611_ring_sep_y(100.0, f32::MAX, 200.0, 20.0);
+        assert_eq!(y0.to_bits(), 0xff5c_28f5); // −2.9264282e38
+        assert_eq!(y1.to_bits(), 0x4330_0000); // 176.0
+        let (y0, y1) = v611_ring_sep_y(100.0, -f32::MAX, 200.0, 20.0);
+        assert_eq!(y0.to_bits(), 0x7f5c_28f5); // +2.9264282e38
+        assert_eq!(y1.to_bits(), 0x42c8_0000); // 100.0（min 取负值后夹回 cyc）
+        // 循环对照：cyc = 60 + i × 7.25、rad = 12 + (i % 6) × 6.5、body_max_y = 180 + i × 3.5、foot_h = 0 / 20，
+        // 旧式（含 cyc 夹回）与新版逐位一致（迭代覆盖深 / 浅无关的纯几何，共 24 组）。
+        for i in 0..24 {
+            let cyc = 60.0 + i as f32 * 7.25;
+            let rad = 12.0 + (i % 6) as f32 * 6.5;
+            let bmy = 180.0 + i as f32 * 3.5;
+            let foot = if i % 2 == 0 { 0.0 } else { 20.0 };
+            let (y0, y1) = v611_ring_sep_y(cyc, rad, bmy, foot);
+            let old_y0 = cyc - rad * 0.86f32;
+            let old_y1 = (cyc + rad * 0.86f32).min(bmy - foot - 4.0f32).max(cyc);
+            assert_eq!(y0.to_bits(), old_y0.to_bits());
+            assert_eq!(y1.to_bits(), old_y1.to_bits());
         }
     }
 }

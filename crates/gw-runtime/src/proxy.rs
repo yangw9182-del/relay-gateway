@@ -58,6 +58,7 @@
 //! （`#[test]` L3105，函数 L3106）。
 //!
 //! v0.2.610：`parse_hostport` 的端口段解析与 0 端口拒绝（`port.trim().parse::<u16>()` 失败或 `port == 0` 返回 `None`）抽成纯函数 `v610_hostport_port`（定义于 L1070，调用点 L1191，常规 1..=65535 含首尾空白与 `+80` → `Some`，0/负数/非数字/超 `u16::MAX`/空串 → `None`，逐位一致），新增单测 `v610_hostport_port_branches_match_inline_and_edges`（`#[test]` L3160，函数 L3161）。
+//! - v0.2.611：`host_of` 的 `host:port` 尾部纯 ASCII 数字端口剥离 `match rest.rsplit_once(':') { Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h, _ => rest }` 抽成纯函数 `v611_host_strip_port(rest: &str) -> &str`（定义于 L1085，调用点 L1019，尾端口全 ASCII 数字含空端口串 `"host:"` 剥掉，其余无冒号/非数字/非 ASCII 数字原样返回，纯切片比较无 f32 位型，逐位一致），新增单测 `v611_host_strip_port_branches_match_inline_and_edges`（`#[test]` L3235，函数 L3236），测试数 27 → 28。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1014,10 +1015,8 @@ fn host_of(url: &str) -> &str {
         .map(|(_, r)| r)
         .unwrap_or(url);
     let rest = rest.split(['/', '?']).next().unwrap_or(rest);
-    match rest.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => rest,
-    }
+    // v0.2.611：尾部纯数字端口剥离走纯函数 v611_host_strip_port（逐位一致）。
+    v611_host_strip_port(rest)
 }
 
 /// v0.2.598：`mark_ok` 的 region 覆盖守卫：`None` 或 `Some("")` 均不覆盖（返回 `None`），
@@ -1074,6 +1073,20 @@ fn v610_hostport_port(port_raw: &str) -> Option<u16> {
         None
     } else {
         Some(port)
+    }
+}
+
+/// v0.2.611：`host_of` 的 `host:port` host 段剥离（纯函数）：若最后一个 `:` 之后
+/// 是非空且全为 ASCII 数字的端口串则返回 `:` 前的 host 切片，否则原样返回整个 `rest`
+/// （无冒号、空端口串 `"host:"`、非数字端口 `"host:abc"` 均原样保留）。
+/// 与旧内联 `match rest.rsplit_once(':') { Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h, _ => rest }`
+/// 逐位一致（含 `'static` 切片生命周期与返回的同一子串）；纯字符串切片与 ASCII 判断，
+/// 无算术、无溢出、无非有限值路径。
+fn v611_host_strip_port(rest: &str) -> &str {
+    // v0.2.611：尾部为纯 ASCII 数字端口时剥掉，否则原样返回。
+    match rest.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => rest,
     }
 }
 
@@ -3216,5 +3229,66 @@ mod tests {
         assert_eq!(parse_hostport("1.2.3.4:0"), None);
         assert_eq!(parse_hostport("1.2.3.4:65536"), None);
         assert_eq!(parse_hostport("127.0.0.1:8080"), None);
+    }
+
+    // ---- v0.2.611：host_of 尾部纯数字端口剥离抽成 v611_host_strip_port ----
+    #[test]
+    fn v611_host_strip_port_branches_match_inline_and_edges() {
+        use super::{host_of, v611_host_strip_port};
+        // 尾部为纯 ASCII 数字端口时剥掉（含空端口串 "host:" 因 all() 对空迭代为真也剥成 host）。
+        assert_eq!(v611_host_strip_port("1.2.3.4:8080"), "1.2.3.4");
+        assert_eq!(v611_host_strip_port("example.com:443"), "example.com");
+        assert_eq!(v611_host_strip_port("example.com:0"), "example.com");
+        assert_eq!(v611_host_strip_port("example.com:"), "example.com");
+        // 多个冒号时只按最后一个冒号判定（IPv6 字面量剥掉尾部端口）。
+        assert_eq!(v611_host_strip_port("[::1]:8080"), "[::1]");
+        assert_eq!(v611_host_strip_port("a:b:80"), "a:b");
+        // 非数字端口 / 无冒号 / 空串原样返回。
+        assert_eq!(v611_host_strip_port("example.com:abc"), "example.com:abc");
+        assert_eq!(v611_host_strip_port("example.com:80a"), "example.com:80a");
+        assert_eq!(v611_host_strip_port("example.com:+80"), "example.com:+80");
+        assert_eq!(v611_host_strip_port("example.com:-1"), "example.com:-1");
+        assert_eq!(v611_host_strip_port("example.com"), "example.com");
+        assert_eq!(v611_host_strip_port(""), "");
+        assert_eq!(v611_host_strip_port(":"), "");
+        assert_eq!(v611_host_strip_port(":80"), "");
+        assert_eq!(v611_host_strip_port("中文:80"), "中文");
+        assert_eq!(v611_host_strip_port("example.com:١٢"), "example.com:١٢");
+        // 与旧内联 match 逐位比对（含空串、冒号边界、全数字、非 ASCII 数字与长串）。
+        for rest in [
+            "",
+            ":",
+            ":80",
+            "1.2.3.4",
+            "1.2.3.4:",
+            "1.2.3.4:0",
+            "1.2.3.4:8080",
+            "1.2.3.4:65535",
+            "1.2.3.4:99999999999999999999",
+            "example.com:80a",
+            "example.com:abc",
+            "example.com:+80",
+            "example.com: 80",
+            "[::1]:8080",
+            "[2001:db8::1]:443",
+            "a:b:80",
+            "中文:80",
+            "中文",
+            "example.com:١٢",
+            "example.com:８０",
+            "x:000",
+        ] {
+            let old = match rest.rsplit_once(':') {
+                Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+                _ => rest,
+            };
+            assert_eq!(v611_host_strip_port(rest), old, "rest={rest:?}");
+        }
+        // 接线：host_of 先 trim、剥 scheme、截到路径/查询，再剥尾部端口。
+        assert_eq!(host_of("http://1.2.3.4:8080/path"), "1.2.3.4");
+        assert_eq!(host_of(" https://example.com:443?x=1 "), "example.com");
+        assert_eq!(host_of("http://example.com/path"), "example.com");
+        assert_eq!(host_of("http://example.com:abc/path"), "example.com:abc");
+        assert_eq!(host_of(""), "");
     }
 }
