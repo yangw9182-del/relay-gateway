@@ -14,6 +14,7 @@
 //! v0.2.603：`AcctState::in_rate_quiet` 的 429 静默期判定抽成纯函数 `v603_rate_quiet_hit`（0/未来时间戳排除 + 饱和减法 + 毫秒窗口比较，逐位一致）。
 //! v0.2.604：`State::series_at` 与 `fill_series_window` 的窗口上限钳位 `minutes.min(180)` 抽成纯函数 `v604_series_minutes_cap`（全 u64 范围无溢出，逐位一致）。
 //! v0.2.605：`GroupState::rate_hits_120s` 的 120 秒新鲜度判定（`ts <= now && now.saturating_sub(ts) <= 120_000`）抽成纯函数 `v605_fresh_within_120s`（定义于 L193，调用点 L498，全 u64 范围饱和减法无溢出，逐位一致），新增单测 `v605_fresh_within_120s_branches_match_inline_and_edges`（`#[test]` L1898，函数 L1899）。
+//! v0.2.606：`State::record_route` 的路由记录保留判定（`v.last_ts.saturating_add(30 * 24 * 3600 * 1000) > now`）抽成纯函数 `v606_route_retain`（定义于 L203，调用点 L770，30 天饱和加法无溢出，逐位一致），新增单测 `v606_route_retain_branches_match_inline_and_edges`（`#[test]` L1940，函数 L1941）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -193,6 +194,15 @@ fn v604_series_minutes_cap(minutes: u64) -> u64 {
 fn v605_fresh_within_120s(ts: u64, now: u64) -> bool {
     // v0.2.605：未来时间戳（时钟回拨）排除；饱和差值不超过 120_000ms 毫秒窗口。
     ts <= now && now.saturating_sub(ts) <= 120_000
+}
+
+/// v0.2.606：路由记录保留判定（纯函数）：`last_ts` 加 30 天（`30 * 24 * 3600 * 1000`
+/// = `2_592_000_000` 毫秒，饱和加法）严格大于 `now` 才保留。与旧内联式
+/// `v.last_ts.saturating_add(30 * 24 * 3600 * 1000) > now` 逐位一致；
+/// 近 `u64::MAX` 饱和不回绕，不溢出、不 panic；纯整数 `u64` 运算，无非有限值路径。
+fn v606_route_retain(last_ts: u64, now: u64) -> bool {
+    // v0.2.606：饱和加 30 天保留窗口后与 now 严格比较。
+    last_ts.saturating_add(30 * 24 * 3600 * 1000) > now
 }
 
 impl AcctState {
@@ -756,7 +766,8 @@ impl State {
         let mut m = self.routes.lock();
         if m.len() > 4096 {
             let now = now_ms();
-            m.retain(|_, v| v.last_ts.saturating_add(30 * 24 * 3600 * 1000) > now);
+            // v0.2.606：30 天保留判定走纯函数 v606_route_retain（逐位一致）。
+            m.retain(|_, v| v606_route_retain(v.last_ts, now));
         }
         let e = m.entry(model.to_string()).or_default();
         // v0.2.505：饱和加，长期运行/极端注入不因 u64 回绕把计数归零。
@@ -1921,6 +1932,56 @@ mod tests {
             for n in [0u64, 1, now, now + 1, u64::MAX] {
                 let old = t <= n && n.saturating_sub(t) <= 120_000;
                 assert_eq!(v605_fresh_within_120s(t, n), old, "t={t} n={n}");
+            }
+        }
+    }
+
+    // ---- v0.2.606：路由记录 30 天保留判定抽成 v606_route_retain ----
+    #[test]
+    fn v606_route_retain_branches_match_inline_and_edges() {
+        use super::v606_route_retain;
+        const WIN: u64 = 30 * 24 * 3600 * 1000;
+        // 手算：WIN = 2_592_000_000 毫秒（30 天）。
+        assert_eq!(WIN, 2_592_000_000);
+        // 常规：last_ts=0 时 now < WIN 保留，now == WIN 及更大丢弃（严格大于）。
+        assert!(v606_route_retain(0, 0));
+        assert!(v606_route_retain(0, 1));
+        assert!(v606_route_retain(0, WIN - 1));
+        assert!(!v606_route_retain(0, WIN));
+        assert!(!v606_route_retain(0, WIN + 1));
+        assert!(!v606_route_retain(0, u64::MAX));
+        // 典型时间戳：1_700_000_000_000 为基准。
+        let ts = 1_700_000_000_000u64;
+        assert!(v606_route_retain(ts, ts));
+        assert!(v606_route_retain(ts, ts + WIN - 1));
+        assert!(!v606_route_retain(ts, ts + WIN));
+        assert!(!v606_route_retain(ts, ts + WIN + 1));
+        // 未来 last_ts：saturating_add 后仍严格大于 now，保留。
+        assert!(v606_route_retain(ts + 1, ts));
+        // 极值：last_ts=u64::MAX 饱和到 u64::MAX，仅 now=u64::MAX 时丢弃。
+        assert!(v606_route_retain(u64::MAX, 0));
+        assert!(v606_route_retain(u64::MAX, u64::MAX - 1));
+        assert!(!v606_route_retain(u64::MAX, u64::MAX));
+        assert_eq!(u64::MAX.saturating_add(WIN), u64::MAX);
+        // 饱和边界：last_ts + WIN 恰达 / 超出 u64::MAX。
+        assert!(v606_route_retain(u64::MAX - WIN, u64::MAX - 1));
+        assert!(!v606_route_retain(u64::MAX - WIN, u64::MAX));
+        assert!(v606_route_retain(u64::MAX - WIN - 1, u64::MAX - 2));
+        assert!(!v606_route_retain(u64::MAX - WIN - 1, u64::MAX - 1));
+        assert_eq!((u64::MAX - WIN).wrapping_add(WIN), u64::MAX);
+        // 与旧内联式逐位比对（旧式本身用 saturating_add，含极值也不溢出）。
+        for last_ts in [
+            0u64,
+            1,
+            ts,
+            u64::MAX - WIN - 1,
+            u64::MAX - WIN,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            for now in [0u64, 1, ts, ts + WIN - 1, ts + WIN, u64::MAX - 1, u64::MAX] {
+                let old = last_ts.saturating_add(30 * 24 * 3600 * 1000) > now;
+                assert_eq!(v606_route_retain(last_ts, now), old, "last_ts={last_ts} now={now}");
             }
         }
     }

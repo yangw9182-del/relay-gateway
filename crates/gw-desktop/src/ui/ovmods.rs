@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.606：图表第一百一十轮低风险打磨（复核 v0.2.605 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.605 未回退：v605_kpi_trk_a（现 L2688）与 v605_hero_btn_glow_a（现 L2698）仍在原位、行为不变，两处调用点未变；
+//! - kpi 瓦片悬停抬升位移抽成纯函数 v606_kpi_lift_dy（L2721，调用点 L1383，替换旧内联 `let lift = -2.0 * lift_e;`）：
+//!   −2.0 × lift_e（与旧内联 `-2.0 * lift_e` 次序与参数逐项对应）；
+//!   lift_e 非有限或乘积非有限（如 +Inf 溢出为 −Inf）回落 −0.0（0x8000_0000，不产生位移）
+//!   （旧式 NaN 透传进 draw 矩形使整瓦片不绘制、−Inf 把瓦片推至屏幕外、+Inf 溢出为 −Inf）；
+//!   常规有限 lift_e（含调用点 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 0.95 / 1.0 与 −0.0 / 负值 / ±f32::MAX
+//!   中乘积有限者如 ±1e38、−f32::MAX（0.5 × −MAX））逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v606_kpi_lift_dy_branches（#[test] L7578 / fn L7579），不引入 egui 运行期依赖；测试总数 +1（87 → 88）。
 //! v0.2.605：图表第一百零九轮低风险打磨（复核 v0.2.604 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.604 未回退：v604_pill_edge_a（L2639）、v604_btn_glow_a（L2663）仍在原位、行为不变，调用点未变；
 //! - kpi 瓦片底部进度条轨道底色透明度抽成纯函数 v605_kpi_trk_a（L2678，调用点 L1482）：
@@ -1370,7 +1379,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         } else {
             0.0
         };
-        let lift = -2.0 * lift_e;
+        // v0.2.606：悬停抬升位移走纯函数 v606_kpi_lift_dy（常规有限输入逐位一致；非有限 / 溢出回落 −0.0）。
+        let lift = v606_kpi_lift_dy(lift_e);
         let draw = cr.translate(Vec2::new(0.0, lift));
         let tone_c = if dark { tone.c500() } else { tone.c600() };
         // v0.2.497：瓦片恢复光影 —— 语义色渐变底纹 + 两层落影 + 顶部高光；悬停叠语义色光晕与外发光。
@@ -2701,6 +2711,21 @@ fn v605_hero_btn_glow_a(dark: bool, hov: bool, k: f32) -> f32 {
     // v0.2.605：先选底色后乘 k，乘积非有限回落底色。
     let a = base * k;
     if a.is_finite() { a } else { base }
+}
+
+/// v0.2.606：kpi 瓦片悬停抬升位移（纯逻辑，便于退化 / 非有限输入回归）——
+/// −2.0 × lift_e（与旧内联 `-2.0 * lift_e` 次序与参数逐项对应，朝向为向上负位移）；
+/// lift_e 非有限或乘积非有限（如 +Inf 溢出为 −Inf）回落 −0.0（不产生位移）
+/// （旧式 NaN 透传进 draw 矩形使整瓦片不绘制、−Inf 把瓦片推至屏幕外、+Inf 溢出为 −Inf）；
+/// 常规有限 lift_e（含 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 0.95 / 1.0 与 −0.0 / 负值 / ±1e38 / −f32::MAX、+f32::MAX 溢出）中乘积有限者与旧内联逐位一致。
+fn v606_kpi_lift_dy(lift_e: f32) -> f32 {
+    // v0.2.606：非有限 lift_e 回落 −0.0（不位移）。
+    if !lift_e.is_finite() {
+        return -0.0;
+    }
+    // v0.2.606：先乘 −2.0，乘积非有限（+f32::MAX / −f32::MIN 溢出为 ∓Inf）回落 −0.0。
+    let d = -2.0f32 * lift_e;
+    if d.is_finite() { d } else { -0.0 }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -7547,6 +7572,49 @@ mod tests {
             let old_l = if hov { 0.44f32 } else { 0.32f32 };
             assert_eq!(v605_hero_btn_glow_a(true, hov, 1.0).to_bits(), old_d.to_bits());
             assert_eq!(v605_hero_btn_glow_a(false, hov, 1.0).to_bits(), old_l.to_bits());
+        }
+    }
+
+    #[test]
+    fn v606_kpi_lift_dy_branches() {
+        // v606_kpi_lift_dy：旧内联 -2.0 * lift_e（numpy.float32 实算位型）：
+        // 0.0 → −0.0（0x8000_0000）；−0.0 → +0.0（0x0000_0000）；
+        // 0.25 → −0.5（0xbf00_0000）；0.5 → −1.0（0xbf80_0000）；0.75 → −1.5（0xbfc0_0000）；1.0 → −2.0（0xc000_0000）。
+        assert_eq!(v606_kpi_lift_dy(0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v606_kpi_lift_dy(-0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v606_kpi_lift_dy(0.25).to_bits(), 0xbf00_0000);
+        assert_eq!(v606_kpi_lift_dy(0.5).to_bits(), 0xbf80_0000);
+        assert_eq!(v606_kpi_lift_dy(0.75).to_bits(), 0xbfc0_0000);
+        assert_eq!(v606_kpi_lift_dy(1.0).to_bits(), 0xc000_0000);
+        // 常规有限档：1.3 → −2.6（0xc026_6666）；2.0 → −4.0（0xc080_0000）；1e38 → −2e38 有限（0xff16_7699）。
+        assert_eq!(v606_kpi_lift_dy(1.3).to_bits(), 0xc026_6666);
+        assert_eq!(v606_kpi_lift_dy(2.0).to_bits(), 0xc080_0000);
+        assert_eq!(v606_kpi_lift_dy(1e38).to_bits(), 0xff16_7699);
+        // 负值：−0.5 → +1.0（0x3f80_0000）；−2.5 → +5.0（0x40a0_0000）。
+        assert_eq!(v606_kpi_lift_dy(-0.5).to_bits(), 0x3f80_0000);
+        assert_eq!(v606_kpi_lift_dy(-2.5).to_bits(), 0x40a0_0000);
+        // 极值（溢出边界单独显式断言，不进循环）：
+        // lift_e = f32::MAX → −2.0 × MAX 溢出为 −Inf，回落 −0.0（0x8000_0000）；
+        // lift_e = f32::MIN（−MAX）→ −2.0 × −MAX 溢出为 +Inf，回落 −0.0（0x8000_0000）；
+        // lift_e = 0.5 × f32::MIN（非二进制精确，numpy 实算位型 0xfeff_ffff）→ 乘积 +f32::MAX 有限（0x7f7f_ffff）。
+        assert_eq!(v606_kpi_lift_dy(f32::MAX).to_bits(), 0x8000_0000);
+        assert_eq!(v606_kpi_lift_dy(f32::MIN).to_bits(), 0x8000_0000);
+        assert_eq!(v606_kpi_lift_dy(f32::MIN * 0.5).to_bits(), 0x7f7f_ffff);
+        // 非有限 lift_e（NaN / ±Inf）回落 −0.0（0x8000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v606_kpi_lift_dy(v).to_bits(), 0x8000_0000);
+        }
+        // 循环对照旧内联：仅取常规有限、乘积不溢出的区间（−1.0 ..= 1.0 步进 0.01），逐位一致。
+        let mut i = -100i32;
+        while i <= 100 {
+            let e = i as f32 / 100.0;
+            let old = -2.0f32 * e;
+            assert_eq!(v606_kpi_lift_dy(e).to_bits(), old.to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：悬停缓动权重 0.0 / 0.5 / 0.95 / 1.0 与旧内联逐位一致。
+        for lift_e in [0.0f32, 0.05f32, 0.25f32, 0.5f32, 0.75f32, 0.95f32, 1.0f32] {
+            assert_eq!(v606_kpi_lift_dy(lift_e).to_bits(), (-2.0f32 * lift_e).to_bits());
         }
     }
 }

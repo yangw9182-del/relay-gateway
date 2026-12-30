@@ -21,6 +21,10 @@
 //! v0.2.605：竞速对冲阈值延迟 `sched.hedge_threshold_ms.clamp(200, 60_000)` 抽成纯函数
 //! `v605_hedge_threshold_ms`（定义于 L129，调用点 L3330，低于 200 钳到 200、高于 60_000 封顶 60_000，逐位一致），
 //! 新增单测 `v605_hedge_threshold_ms_branches_match_inline_and_clamps`（`#[test]` L5258，函数 L5259）。
+//! v0.2.606：`gemini_count_tokens` 的估算 token 下限 `u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1)`
+//! 抽成纯函数 `v606_gemini_chars_to_tokens`（定义于 L141，调用点 L3509，0..=7 → 1，其余 `chars / 4`，
+//! 逐位一致），新增单测 `v606_gemini_chars_to_tokens_branches_match_inline_and_min_one`
+//! （`#[test]` L5298，函数 L5299）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -128,6 +132,14 @@ fn v604_hedge_delay_ms(raw: Option<u64>) -> u64 {
 /// 201..=59_999 原值，>= 60_000（含 `u64::MAX`）封顶 60_000；纯整数运算，无非有限值路径。
 fn v605_hedge_threshold_ms(ms: u64) -> u64 {
     ms.clamp(200, 60_000)
+}
+
+/// v0.2.606：Gemini `countTokens` 的字符数→估算 token 数（纯函数）：`chars / 4` 后至少为 1。
+/// 与旧内联式 `u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1)` 逐位一致：
+/// `usize as u64` 在 32/64 位目标均无损（`chars / 4 <= usize::MAX`），`try_from` 恒成功，
+/// 空串（0 字符）及 4..=7 字符均得 1；纯整数运算，无非有限值路径。
+fn v606_gemini_chars_to_tokens(chars: usize) -> u64 {
+    u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3493,7 +3505,8 @@ fn gemini_count_tokens(val: &Value) -> u64 {
     let chars = val.to_string().chars().count();
     // v0.2.546：`usize as u64` 在 32 位目标只零扩展，不会溢出；这里显式饱和转 u64，
     // 与 bridge::chat_response_json 同口径。
-    u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1)
+    // v0.2.606：估算 token 下限走纯函数 v606_gemini_chars_to_tokens（逐位一致）。
+    v606_gemini_chars_to_tokens(chars)
 }
 
 /// 透传型端点共用转发：`/v1/embeddings` 与 `/v1/rerank`。
@@ -5279,5 +5292,56 @@ mod tests {
             let old = ms.clamp(200, 60_000);
             assert_eq!(v605_hedge_threshold_ms(ms), old, "ms={ms}");
         }
+    }
+
+    // ---- v0.2.606：Gemini countTokens 字符数→估算 token 抽成 v606_gemini_chars_to_tokens ----
+    #[test]
+    fn v606_gemini_chars_to_tokens_branches_match_inline_and_min_one() {
+        use super::v606_gemini_chars_to_tokens;
+        // 0..=7 字符：chars / 4 为 0 或 1，下限 1（空 JSON 对象 `{}` 2 字符也至少 1）。
+        assert_eq!(v606_gemini_chars_to_tokens(0), 1);
+        assert_eq!(v606_gemini_chars_to_tokens(1), 1);
+        assert_eq!(v606_gemini_chars_to_tokens(2), 1);
+        assert_eq!(v606_gemini_chars_to_tokens(3), 1);
+        assert_eq!(v606_gemini_chars_to_tokens(4), 1);
+        assert_eq!(v606_gemini_chars_to_tokens(7), 1);
+        // 典型值：向下取整除以 4。
+        assert_eq!(v606_gemini_chars_to_tokens(8), 2);
+        assert_eq!(v606_gemini_chars_to_tokens(11), 2);
+        assert_eq!(v606_gemini_chars_to_tokens(12), 3);
+        assert_eq!(v606_gemini_chars_to_tokens(400), 100);
+        assert_eq!(v606_gemini_chars_to_tokens(1_000_003), 250_000);
+        // 极值：usize::MAX / 4 无溢出、不封顶到 u64::MAX。
+        assert_eq!(v606_gemini_chars_to_tokens(usize::MAX), (usize::MAX / 4) as u64);
+        assert_eq!(v606_gemini_chars_to_tokens(usize::MAX - 1), (usize::MAX / 4) as u64);
+        assert_eq!(v606_gemini_chars_to_tokens(usize::MAX - 3), ((usize::MAX - 3) / 4) as u64);
+        // 与旧内联式逐位比对。
+        for chars in [
+            0usize,
+            1,
+            2,
+            3,
+            4,
+            5,
+            7,
+            8,
+            9,
+            11,
+            12,
+            400,
+            1_000_003,
+            usize::MAX - 3,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let old = u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1);
+            assert_eq!(v606_gemini_chars_to_tokens(chars), old, "chars={chars}");
+        }
+        // 接线：gemini_count_tokens 对 JSON 值的字符串长度口径一致（至少 1）。
+        assert_eq!(gemini_count_tokens(&serde_json::json!({})), 1);
+        let v = serde_json::json!({"contents":[{"parts":[{"text":"hello world"}]}]});
+        let chars = v.to_string().chars().count();
+        let old = u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1);
+        assert_eq!(gemini_count_tokens(&v), old);
     }
 }

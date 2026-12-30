@@ -27,6 +27,11 @@
 //! v0.2.605：`POST /api/proxy/blacklist` 的拉黑时长上限钳位 `b.hours.min(24 * 30)` 抽成纯函数
 //! `v605_blacklist_hours`（定义于 L165，调用点 L2624，上限 720 小时，0 / 常规值原样，`u64::MAX` 封顶 720，逐位一致），
 //! 新增单测 `v605_blacklist_hours_branches_match_inline_and_clamps`（`#[test]` L9844，函数 L9845）。
+//!
+//! v0.2.606：`tokentrend_params` 的降采样点数上限钳位 `p.min(TOKENTREND_MAX_PTS)` 抽成纯函数
+//! `v606_tokentrend_pts_cap`（定义于 L177，调用点 L3703，<= 上限原值，超上限含 `usize::MAX` 封顶
+//! `TOKENTREND_MAX_PTS`，逐位一致），新增单测 `v606_tokentrend_pts_cap_branches_match_inline_and_clamps`
+//! （`#[test]` L9881，函数 L9882）。
 
 use std::collections::HashMap;
 
@@ -164,6 +169,13 @@ fn v604_proxy_test_count(count: Option<usize>) -> usize {
 /// 纯整数 `u64` 运算，`u64::MAX` 封顶 720，不溢出、无非有限值（NaN/Inf）路径。
 fn v605_blacklist_hours(hours: u64) -> u64 {
     hours.min(24 * 30)
+}
+
+/// v0.2.606：`/api/stats/tokentrend?pts=` 降采样点数上限钳位（纯函数）：`pts.min(TOKENTREND_MAX_PTS)`，
+/// 1..=`TOKENTREND_MAX_PTS` 原样返回，超过上限（含 `usize::MAX`）封顶 `TOKENTREND_MAX_PTS`。
+/// 与旧内联式 `p.min(TOKENTREND_MAX_PTS)` 逐位一致；纯整数 `usize` 运算，无非有限值路径。
+fn v606_tokentrend_pts_cap(pts: usize) -> usize {
+    pts.min(TOKENTREND_MAX_PTS)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -3687,7 +3699,8 @@ fn tokentrend_params(q: &HashMap<String, String>) -> (u64, Option<usize>) {
         .get("pts")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|p| *p > 0)
-        .map(|p| p.min(TOKENTREND_MAX_PTS));
+        // v0.2.606：点数上限钳位走纯函数 v606_tokentrend_pts_cap（逐位一致）。
+        .map(v606_tokentrend_pts_cap);
     (win_s, pts)
 }
 
@@ -9862,5 +9875,47 @@ mod tests {
             let old = h.min(24 * 30);
             assert_eq!(v605_blacklist_hours(h), old, "h={h}");
         }
+    }
+
+    // ---- v0.2.606：tokentrend 降采样点数上限钳位抽成 v606_tokentrend_pts_cap ----
+    #[test]
+    fn v606_tokentrend_pts_cap_branches_match_inline_and_clamps() {
+        use super::v606_tokentrend_pts_cap;
+        use super::TOKENTREND_MAX_PTS;
+        use super::tokentrend_params;
+        let max = TOKENTREND_MAX_PTS;
+        // MAX_TOK_HOURS = 120 * 24 = 2880，上限 = 2880 + 1。
+        assert_eq!(max, 2881);
+        // 0 与 1（调用侧已滤掉 0，纯函数本身对 0 原样返回）。
+        assert_eq!(v606_tokentrend_pts_cap(0), 0);
+        assert_eq!(v606_tokentrend_pts_cap(1), 1);
+        // 典型值原值。
+        assert_eq!(v606_tokentrend_pts_cap(48), 48);
+        assert_eq!(v606_tokentrend_pts_cap(720), 720);
+        // 上限边界：恰等上限原值，超 1 封顶。
+        assert_eq!(v606_tokentrend_pts_cap(max - 1), max - 1);
+        assert_eq!(v606_tokentrend_pts_cap(max), max);
+        assert_eq!(v606_tokentrend_pts_cap(max + 1), max);
+        assert_eq!(v606_tokentrend_pts_cap(1_000), max);
+        // 极值：usize::MAX 封顶，不溢出。
+        assert_eq!(v606_tokentrend_pts_cap(usize::MAX), max);
+        assert_eq!(v606_tokentrend_pts_cap(usize::MAX - 1), max);
+        // 与旧内联式逐位比对（含 0 与极值，旧式 min 不参与算术）。
+        for p in [0usize, 1, 2, 48, max - 1, max, max + 1, 1_000_000, usize::MAX - 1, usize::MAX] {
+            let old = p.min(TOKENTREND_MAX_PTS);
+            assert_eq!(v606_tokentrend_pts_cap(p), old, "p={p}");
+        }
+        // 接线：tokentrend_params 对超上限/极大 pts 封顶，区间内原值，0/非法仍不降采样。
+        let mut q: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        q.insert("pts".to_string(), "48".to_string());
+        assert_eq!(tokentrend_params(&q).1, Some(48));
+        q.insert("pts".to_string(), "999999".to_string());
+        assert_eq!(tokentrend_params(&q).1, Some(max));
+        q.insert("pts".to_string(), "1000000000".to_string());
+        assert_eq!(tokentrend_params(&q).1, Some(max));
+        q.insert("pts".to_string(), "0".to_string());
+        assert_eq!(tokentrend_params(&q).1, None);
+        q.insert("pts".to_string(), "abc".to_string());
+        assert_eq!(tokentrend_params(&q).1, None);
     }
 }

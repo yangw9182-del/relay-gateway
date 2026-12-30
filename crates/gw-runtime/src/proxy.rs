@@ -36,6 +36,10 @@
 //! v0.2.605：`ProxyPool::verify_all` 的复验并发信号量下限 `concurrency.max(1)` 抽成纯函数
 //! `v605_verify_concurrency`（定义于 L1054，调用点 L708，0 → 1，其余原值，含 `usize::MAX`，逐位一致），
 //! 新增单测 `v605_verify_concurrency_branches_match_inline_and_clamps`（`#[test]` L2910，函数 L2911）。
+//!
+//! v0.2.606：`ProxyPool::blacklist` 手动拉黑时的失败计数下限 `e.fail_streak.max(5)` 抽成纯函数
+//! `v606_blacklist_fail_streak`（定义于 L1066，调用点 L674，0..=4 → 5，>= 5 原值，含 `u32::MAX`，逐位一致），
+//! 新增单测 `v606_blacklist_fail_streak_branches_match_inline_and_clamps`（`#[test]` L2944，函数 L2945）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -666,7 +670,8 @@ impl ProxyPool {
                         // v0.2.538：hours * 3600 与 now + … 双重饱和，极大 hours 不溢出回绕成过去时刻。
                         // v0.2.600：走纯函数 v600_blacklist_until（逐位一致）。
                         e.bad_until = v600_blacklist_until(now, hours);
-                        e.fail_streak = e.fail_streak.max(5);
+                        // v0.2.606：失败计数下限走纯函数 v606_blacklist_fail_streak（逐位一致）。
+                        e.fail_streak = v606_blacklist_fail_streak(e.fail_streak);
                     }
                     true
                 }
@@ -1053,6 +1058,13 @@ fn v603_mark_geo_country(country: &str) -> Option<String> {
 /// 纯整数 `usize` 运算，不存在非有限值（NaN/Inf）路径。
 fn v605_verify_concurrency(concurrency: usize) -> usize {
     concurrency.max(1)
+}
+
+/// v0.2.606：手动拉黑时的失败计数下限（纯函数）：`fail_streak.max(5)`，
+/// 0..=4 抬到 5，>= 5（含 `u32::MAX`）原值返回。与旧内联式 `e.fail_streak.max(5)` 逐位一致；
+/// 纯整数 `u32` 运算，不参与任何算术、不溢出、无非有限值（NaN/Inf）路径。
+fn v606_blacklist_fail_streak(fail_streak: u32) -> u32 {
+    fail_streak.max(5)
 }
 
 /// v0.2.604：代理范围归一（纯函数）：仅精确 `cn` / `foreign` / `all` / `off` 原样返回，
@@ -2925,6 +2937,30 @@ mod tests {
         for c in [0usize, 1, 2, 7, 8, 24, 1_000, usize::MAX - 1, usize::MAX] {
             let old = c.max(1);
             assert_eq!(v605_verify_concurrency(c), old, "c={c}");
+        }
+    }
+
+    // ---- v0.2.606：blacklist 手动拉黑失败计数下限抽成 v606_blacklist_fail_streak ----
+    #[test]
+    fn v606_blacklist_fail_streak_branches_match_inline_and_clamps() {
+        use super::v606_blacklist_fail_streak;
+        // 0..=4 抬到 5（0 解除后再拉黑 / 新出口）。
+        assert_eq!(v606_blacklist_fail_streak(0), 5);
+        assert_eq!(v606_blacklist_fail_streak(1), 5);
+        assert_eq!(v606_blacklist_fail_streak(2), 5);
+        assert_eq!(v606_blacklist_fail_streak(3), 5);
+        assert_eq!(v606_blacklist_fail_streak(4), 5);
+        // 边界 5 与 >= 5 原值返回。
+        assert_eq!(v606_blacklist_fail_streak(5), 5);
+        assert_eq!(v606_blacklist_fail_streak(6), 6);
+        assert_eq!(v606_blacklist_fail_streak(100), 100);
+        // 极值：u32::MAX 原样返回，不参与算术、不溢出。
+        assert_eq!(v606_blacklist_fail_streak(u32::MAX), u32::MAX);
+        assert_eq!(v606_blacklist_fail_streak(u32::MAX - 1), u32::MAX - 1);
+        // 与旧内联式逐位比对。
+        for streak in [0u32, 1, 2, 3, 4, 5, 6, 7, 100, 1_000, u32::MAX - 1, u32::MAX] {
+            let old = streak.max(5);
+            assert_eq!(v606_blacklist_fail_streak(streak), old, "streak={streak}");
         }
     }
 }

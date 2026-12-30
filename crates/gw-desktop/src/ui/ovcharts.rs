@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.606：图表第一百一十轮低风险打磨（复核 v0.2.605 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.605 未回退：v605_vbar_top_a（现 L4820）与 v605_vbar_alt_slot_a（现 L4844）仍在原位、行为不变，两处调用点未变；
+//! - 柱状图（vbar）悬停读数气泡整体 alpha 权重抽成纯函数 v606_vbar_bubble_ba（L4868，调用点 L2708，替换旧内联 `let ba = (0.35 + 0.65 * hw_hi).clamp(0.0, 1.0);`）：
+//!   clamp(0.35 + 0.65 × hw_hi, 0.0, 1.0)（先乘后加再夹，与旧内联 `(0.35 + 0.65 * hw_hi).clamp(0.0, 1.0)` 次序与参数逐项对应）；
+//!   hw_hi 非有限、中间乘积 / 和值 / clamp 结果非有限回落 0.35（旧式 NaN 透传进 pt::a / pt::mix / pt::glow、±Inf 经 clamp 得 1.0 / 0.0）；
+//!   常规有限 hw_hi（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX 有限结果）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v606_vbar_bubble_ba_branches（#[test] L7939 / fn L7940），不引入 egui 运行期依赖；测试总数 +1（91 → 92）。
 //! v0.2.605：图表第一百零九轮低风险打磨（复核 v0.2.604 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.604 未回退：v604_tip_sub_tick_a（L4772）、v604_bubble_edge_a（L4795）仍在原位、行为不变，两处调用点未变；
 //! - 柱状图（vbar）柱槽极淡垂直渐隐背板顶端透明度抽成纯函数 v605_vbar_top_a（L4812，调用点 L2229）：
@@ -2697,7 +2704,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             };
             let clear_top = !bub.expand2(Vec2::new(3.0, 2.0)).intersects(br);
             if clear_top && bub.min.y >= rect.min.y + 1.0 && bub.max.y + 3.5 <= base_y - 1.0 && bub.max.y + 3.5 <= anchor_y - 0.5 {
-                let ba = (0.35 + 0.65 * hw_hi).clamp(0.0, 1.0);
+                // v0.2.606：气泡整体 alpha 权重走纯函数 v606_vbar_bubble_ba（常规有限输入逐位一致；非有限回落 0.35）。
+                let ba = v606_vbar_bubble_ba(hw_hi);
                 // 底部小尖角指向柱顶（v0.2.528：贴近卡片边缘时气泡被夹在 rect 内，尖角改按气泡实际中心夹紧，避免越出气泡底边）
                 let tip_cx = bub_cx.clamp(bub.min.x + 4.4, bub.max.x - 4.4);
                 let tri = vec![
@@ -4850,6 +4858,35 @@ fn v605_vbar_alt_slot_a(dark: bool, boost: f32) -> f32 {
     // v0.2.605：取小结果非有限回落上限。
     let m = p.min(0.05);
     if m.is_finite() { m } else { 0.05 }
+}
+
+/// v0.2.606：柱状图（vbar）悬停读数气泡整体 alpha 权重（纯逻辑，便于退化 / 非有限输入回归）——
+/// clamp(0.35 + 0.65 × hw_hi, 0.0, 1.0)（先乘后加再夹，与旧内联 `(0.35 + 0.65 * hw_hi).clamp(0.0, 1.0)` 次序与参数逐项对应）；
+/// hw_hi 非有限、中间乘积 / 和值 / clamp 结果非有限回落 0.35
+/// （旧式 NaN 经 clamp 透传进 pt::a / pt::mix / pt::glow、+Inf 经 clamp 得 1.0、−Inf 经 clamp 得 0.0）；
+/// 常规有限 hw_hi（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX 有限结果）与旧内联逐位一致。
+fn v606_vbar_bubble_ba(hw_hi: f32) -> f32 {
+    // v0.2.606：非有限 hw_hi 回落底值 0.35。
+    if !hw_hi.is_finite() {
+        return 0.35;
+    }
+    // v0.2.606：先乘 0.65 再加 0.35，中间乘积非有限回落底值。
+    let p = 0.65f32 * hw_hi;
+    if !p.is_finite() {
+        return 0.35;
+    }
+    // v0.2.606：和值非有限回落底值。
+    let s = 0.35f32 + p;
+    if !s.is_finite() {
+        return 0.35;
+    }
+    // v0.2.606：先取小上限 1.0 再取大下限 0.0，结果非有限回落底值。
+    let m = s.min(1.0);
+    if !m.is_finite() {
+        return 0.35;
+    }
+    let c = m.max(0.0);
+    if c.is_finite() { c } else { 0.35 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -7897,5 +7934,46 @@ mod tests {
         let boost = 1.0f32;
         assert_eq!(v605_vbar_alt_slot_a(true, boost).to_bits(), (0.032f32 * boost).min(0.05f32).to_bits());
         assert_eq!(v605_vbar_alt_slot_a(false, boost).to_bits(), 0.022f32.to_bits());
+    }
+
+    #[test]
+    fn v606_vbar_bubble_ba_branches() {
+        // v606_vbar_bubble_ba：旧内联 (0.35 + 0.65 * hw_hi).clamp(0.0, 1.0)；
+        // 常规有限值（numpy.float32 实算）：
+        // 0.0 / −0.0 → 0.35（0x3eb3_3333）；0.05 → 0.3825（0x3ec3_d70a）；
+        // 0.25 → 0.5125（0x3f03_3333）；0.5 → 0.675（0x3f2c_cccc）；0.75 → 0.8375（0x3f56_6666）；1.0 → 1.0（0x3f80_0000）。
+        assert_eq!(v606_vbar_bubble_ba(0.0).to_bits(), 0x3eb3_3333);
+        assert_eq!(v606_vbar_bubble_ba(-0.0).to_bits(), 0x3eb3_3333);
+        assert_eq!(v606_vbar_bubble_ba(0.05).to_bits(), 0x3ec3_d70a);
+        assert_eq!(v606_vbar_bubble_ba(0.25).to_bits(), 0x3f03_3333);
+        assert_eq!(v606_vbar_bubble_ba(0.5).to_bits(), 0x3f2c_cccc);
+        assert_eq!(v606_vbar_bubble_ba(0.75).to_bits(), 0x3f56_6666);
+        assert_eq!(v606_vbar_bubble_ba(1.0).to_bits(), 0x3f80_0000);
+        // 上下限越界：1.3 / 2.0 / 1e38 / f32::MAX 夹到 1.0（0x3f80_0000）；
+        // −0.5 → 0.35 + 0.65 × (−0.5) = 0.025（0x3ccc_ccd0，numpy 实算）；−1.0 → 和值 −0.30 夹到 0.0（0x0000_0000）。
+        assert_eq!(v606_vbar_bubble_ba(1.3).to_bits(), 0x3f80_0000);
+        assert_eq!(v606_vbar_bubble_ba(2.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v606_vbar_bubble_ba(1e38).to_bits(), 0x3f80_0000);
+        assert_eq!(v606_vbar_bubble_ba(f32::MAX).to_bits(), 0x3f80_0000);
+        assert_eq!(v606_vbar_bubble_ba(-0.5).to_bits(), 0x3ccc_ccd0);
+        assert_eq!(v606_vbar_bubble_ba(-1.0).to_bits(), 0x0000_0000);
+        // 极值：hw_hi = f32::MIN（−MAX）→ 0.35 + 0.65 × MIN = −2.2118355e38 有限，clamp 到 0.0（0x0000_0000）。
+        assert_eq!(v606_vbar_bubble_ba(f32::MIN).to_bits(), 0x0000_0000);
+        // 非有限 hw_hi（NaN / ±Inf）回落底值 0.35（0x3eb3_3333）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v606_vbar_bubble_ba(v).to_bits(), 0x3eb3_3333);
+        }
+        // 循环对照旧内联：仅取常规有限且不溢出的区间，逐位一致。
+        let mut i = 0u32;
+        while i <= 200 {
+            let h = i as f32 / 100.0;
+            let old = (0.35f32 + 0.65f32 * h).clamp(0.0, 1.0);
+            assert_eq!(v606_vbar_bubble_ba(h).to_bits(), old.to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：缓动权重 0.0 / 1.0 与旧内联逐位一致。
+        for hw_hi in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+            assert_eq!(v606_vbar_bubble_ba(hw_hi).to_bits(), (0.35f32 + 0.65f32 * hw_hi).clamp(0.0, 1.0).to_bits());
+        }
     }
 }
