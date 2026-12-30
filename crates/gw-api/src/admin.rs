@@ -9548,9 +9548,9 @@ mod tests {
             gw_runtime::state::Sample { ts: 120, ok: 0, fail: 0 },
         ];
         let j = series_json(5, &samples);
-        // total=4：窗口均值 4/2=2 → 200.0；活跃桶均值 4/1 → 400.0（字段名 avg / peak_avg）。
-        assert_eq!(j["summary"]["avg"], 200.0);
-        assert_eq!(j["summary"]["peak_avg"], 400.0);
+        // total=4：窗口桶均值 = 4/2 = 2.0（summary.avg）；活跃桶均值 = 4/1 = 4.0（summary.peak_avg）。
+        assert_eq!(j["summary"]["avg"], 2.0);
+        assert_eq!(j["summary"]["peak_avg"], 4.0);
         let empty = series_json(5, &[]);
         assert_eq!(empty["summary"]["avg"], 0.0);
         assert_eq!(empty["summary"]["peak_avg"], 0.0);

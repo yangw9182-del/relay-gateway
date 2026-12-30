@@ -5009,7 +5009,8 @@ mod tests {
         // 与旧内联式逐位比对（覆盖全部 attempt 0..12 与 jitter 0..140）。
         for attempt in 0usize..12 {
             let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
-            for jitter in [0u64, 1, 59, 60, 79, 80, 119, 120, 121, 280, 281, 520, 521, 600, u64::MAX] {
+            // 旧内联式溢出边界单独校验：jitter = u64::MAX 不纳入循环叠加。
+            for jitter in [0u64, 1, 59, 60, 79, 80, 119, 120, 121, 280, 281, 520, 521, 600] {
                 let old = (base + jitter).min(600);
                 assert_eq!(
                     v599_retry_backoff_ms(attempt, jitter),
