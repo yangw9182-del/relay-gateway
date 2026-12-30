@@ -17,6 +17,9 @@
 //!
 //! v0.2.602：账号冷却剩余秒 `cool_until.saturating_sub(now) / 1000` 抽成纯函数 `v602_cool_left_secs`
 //! （饱和减法 + 整除，逐位一致，`cool_until` 在未来或为 0 时均不溢出/回绕）。
+//!
+//! v0.2.603：`/api/stats/tokentrend?win=` 的解析回落与窗口钳位抽成纯函数 `v603_tokentrend_win`
+//! （trim + parse 失败回落 86400 + clamp 到 `[3600, 90*86400]`，逐位一致）。
 
 use std::collections::HashMap;
 
@@ -129,6 +132,17 @@ fn v601_series_minutes_value(raw: Option<&str>) -> u64 {
 /// 纯 `u64` 运算，不存在非有限值（NaN/Inf）路径。
 fn v602_cool_left_secs(cool_until_ms: u64, now_ms: u64) -> u64 {
     cool_until_ms.saturating_sub(now_ms) / 1000
+}
+
+/// v0.2.603：`/api/stats/tokentrend?win=` 的解析与钳制（纯函数）：`None` / trim 后 u64 解析失败
+/// 回落 86400，否则 clamp 到 `[3600, 90 * 86400]`（`0..=3599` → 3600，`> 7_776_000` 与
+/// `u64::MAX` → 7_776_000，负数/非数字因 u64 解析失败回落 86400）。
+/// 与旧内联链 `v.trim().parse().ok().unwrap_or(86_400).clamp(3600, 90 * 86_400)` 逐位一致。
+fn v603_tokentrend_win(raw: Option<&str>) -> u64 {
+    // v0.2.603：trim 后解析 u64，失败回落 86400，成功值钳到 [3600, 7_776_000]。
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(86_400)
+        .clamp(3600, 90 * 86_400)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -3645,11 +3659,8 @@ const TOKENTREND_MAX_PTS: usize = crate::history::MAX_TOK_HOURS as usize + 1;
 ///   正数钳到 `TOKENTREND_MAX_PTS`。
 fn tokentrend_params(q: &HashMap<String, String>) -> (u64, Option<usize>) {
     // v0.2.523：win/pts 解析前先 trim 首尾空白（`" 48 "` 不再被当成非法值），非法/空值口径不变。
-    let win_s: u64 = q
-        .get("win")
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(86_400)
-        .clamp(3600, 90 * 86_400);
+    // v0.2.603：win 解析回落与钳位走纯函数 v603_tokentrend_win（逐位一致）。
+    let win_s: u64 = v603_tokentrend_win(q.get("win").map(|v| v.as_str()));
     let pts: Option<usize> = q
         .get("pts")
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -9733,6 +9744,51 @@ mod tests {
                 let old = cool.saturating_sub(now) / 1000;
                 assert_eq!(v602_cool_left_secs(cool, now), old, "cool={cool} now={now}");
             }
+        }
+    }
+
+    // ---- v0.2.603：tokentrend 窗口 win 解析与钳制抽成 v603_tokentrend_win ----
+    #[test]
+    fn v603_tokentrend_win_branches_match_inline_and_clamps() {
+        use super::v603_tokentrend_win;
+        // 缺省 / 非法回落 86400。
+        assert_eq!(v603_tokentrend_win(None), 86_400);
+        assert_eq!(v603_tokentrend_win(Some("")), 86_400);
+        assert_eq!(v603_tokentrend_win(Some("abc")), 86_400);
+        assert_eq!(v603_tokentrend_win(Some("-1")), 86_400);
+        // 合法区间原值（含 trim）。
+        assert_eq!(v603_tokentrend_win(Some("3600")), 3_600);
+        assert_eq!(v603_tokentrend_win(Some(" 86400 ")), 86_400);
+        assert_eq!(v603_tokentrend_win(Some("7776000")), 7_776_000);
+        // 下界钳到 3600，上界钳到 90 * 86400 = 7_776_000。
+        assert_eq!(v603_tokentrend_win(Some("0")), 3_600);
+        assert_eq!(v603_tokentrend_win(Some("1")), 3_600);
+        assert_eq!(v603_tokentrend_win(Some("3599")), 3_600);
+        assert_eq!(v603_tokentrend_win(Some("7776001")), 7_776_000);
+        // 极值：u64::MAX 解析成功并钳到上界，不 panic。
+        assert_eq!(v603_tokentrend_win(Some("18446744073709551615")), 7_776_000);
+        // 与旧内联链逐位比对（合法/非法/边界，无算术溢出）。
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("abc"),
+            Some("-1"),
+            Some("0"),
+            Some("1"),
+            Some("3599"),
+            Some("3600"),
+            Some(" 86400 "),
+            Some("7776000"),
+            Some("7776001"),
+            Some("999999999999"),
+            Some("18446744073709551615"),
+        ] {
+            let old = raw
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(86_400)
+                .clamp(3600, 90 * 86_400);
+            assert_eq!(v603_tokentrend_win(raw), old, "raw={raw:?}");
         }
     }
 }

@@ -26,6 +26,9 @@
 //!
 //! v0.2.602：`import_python_db` 的 30 天历史窗口下界 `now.saturating_sub(30 * 24 * 3600)`
 //! 抽成纯函数 `v602_import_since_secs`（饱和减法，逐位一致，近 `u64::MAX` 不回绕）。
+//!
+//! v0.2.603：`mark_geo` 的国家代码归一（空串不覆盖、非空 ASCII 大写）抽成纯函数 `v603_mark_geo_country`
+//! （返回 `Option<String>`，逐位一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -748,8 +751,9 @@ impl ProxyPool {
     pub fn mark_geo(&self, url: &str, country: &str, region: &str) {
         let mut g = self.entries.write();
         if let Some(e) = g.get_mut(url) {
-            if !country.is_empty() {
-                e.country = country.to_ascii_uppercase();
+            // v0.2.603：国家代码归一走纯函数 v603_mark_geo_country（逐位一致）。
+            if let Some(cc) = v603_mark_geo_country(country) {
+                e.country = cc;
             }
             if !region.is_empty() {
                 e.region = region.to_string();
@@ -1024,6 +1028,18 @@ fn v601_proxy_needs_verify(now: u64, latency_ms: u32, last_ok_ts: u64) -> bool {
 /// 纯整数 `u64` 运算，不存在非有限值（NaN/Inf）路径。
 fn v602_import_since_secs(now: u64) -> u64 {
     now.saturating_sub(30 * 24 * 3600)
+}
+
+/// v0.2.603：`mark_geo` 的国家代码归一（纯函数）：空串返回 `None`（不覆盖旧国家），
+/// 非空返回 `Some(ASCII 大写)`。与旧内联式 `if !country.is_empty() { e.country = country.to_ascii_uppercase(); }`
+/// 逐位一致（含已大写输入原样返回、多字节非 ASCII 字符原样保留）。
+fn v603_mark_geo_country(country: &str) -> Option<String> {
+    // v0.2.603：空串不覆盖；非空统一 ASCII 大写。
+    if country.is_empty() {
+        None
+    } else {
+        Some(country.to_ascii_uppercase())
+    }
 }
 
 /// v0.2.576：代理文本字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
@@ -2796,6 +2812,32 @@ mod tests {
         ] {
             let old = now.saturating_sub(30 * 24 * 3600);
             assert_eq!(v602_import_since_secs(now), old, "now={now}");
+        }
+    }
+
+    // ---- v0.2.603：mark_geo 国家代码归一抽成 v603_mark_geo_country ----
+    #[test]
+    fn v603_mark_geo_country_branches_match_inline() {
+        use super::v603_mark_geo_country;
+        // 空串不覆盖（None）。
+        assert_eq!(v603_mark_geo_country(""), None);
+        // 常见两字母代码：ASCII 小写/混合大小写统一大写。
+        assert_eq!(v603_mark_geo_country("cn"), Some("CN".to_string()));
+        assert_eq!(v603_mark_geo_country("Cn"), Some("CN".to_string()));
+        assert_eq!(v603_mark_geo_country("US"), Some("US".to_string()));
+        assert_eq!(v603_mark_geo_country("jp"), Some("JP".to_string()));
+        // 不 trim、不截断、不改非 ASCII 或带空白输入（与旧内联仅 to_ascii_uppercase 一致）。
+        assert_eq!(v603_mark_geo_country(" cn "), Some(" CN ".to_string()));
+        assert_eq!(v603_mark_geo_country("中国"), Some("中国".to_string()));
+        assert_eq!(v603_mark_geo_country("a"), Some("A".to_string()));
+        // 与旧内联分支对照。
+        for c in ["", "cn", "CN", "Cn", "us", "a", " cn ", "中", "c1"] {
+            let old = if !c.is_empty() {
+                Some(c.to_ascii_uppercase())
+            } else {
+                None
+            };
+            assert_eq!(v603_mark_geo_country(c), old, "c={c:?}");
         }
     }
 }

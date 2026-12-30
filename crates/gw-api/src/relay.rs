@@ -14,6 +14,8 @@
 //! 近 `u64::MAX` 的 `now` 有意加固为饱和而非回绕/panic）。
 //! v0.2.602：流式首字节超时秒数的首字回落钳位 `if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }`
 //! 抽成纯函数 `v602_ttft_fallback_timeout_secs`（0 → 20，其余 `min(20)`，逐位一致）。
+//! v0.2.603：`model_locked` 的 `x-aiwork-model-lock` 头部布尔值判定抽成纯函数 `v603_model_lock_flag`
+//! （trim 后 `1` 或 ASCII 忽略大小写 `true` 为真，逐位一致）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -98,6 +100,15 @@ fn v602_ttft_fallback_timeout_secs(ttft_fallback_secs: u64) -> u64 {
     } else {
         20
     }
+}
+
+/// v0.2.603：`model_locked` 的 `x-aiwork-model-lock` 头部值判定（纯函数）：先 trim 首尾空白，
+/// `"1"` 或 ASCII 大小写不敏感的 `"true"` 为真，其余（含空串 / `"0"` / `"yes"` / 其他）为假。
+/// 与旧内联式 `let t = v.trim(); t == "1" || t.eq_ignore_ascii_case("true")` 逐位一致。
+fn v603_model_lock_flag(raw: &str) -> bool {
+    // v0.2.603：trim 后精确 "1" 或忽略 ASCII 大小写的 "true"。
+    let t = raw.trim();
+    t == "1" || t.eq_ignore_ascii_case("true")
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -944,8 +955,8 @@ fn thread_unsupported() -> Response {
 
 fn model_locked(headers: &HeaderMap, payload: &Value) -> bool {
     if let Some(v) = headers.get("x-aiwork-model-lock").and_then(|x| x.to_str().ok()) {
-        let t = v.trim();
-        if t == "1" || t.eq_ignore_ascii_case("true") {
+        // v0.2.603：头部锁开关判定走纯函数 v603_model_lock_flag（逐位一致）。
+        if v603_model_lock_flag(v) {
             return true;
         }
     }
@@ -5165,6 +5176,39 @@ mod tests {
         for secs in [0u64, 1, 2, 10, 19, 20, 21, 120, 86_400, u64::MAX] {
             let old = if secs > 0 { secs.min(20) } else { 20 };
             assert_eq!(v602_ttft_fallback_timeout_secs(secs), old, "secs={secs}");
+        }
+    }
+
+    // ---- v0.2.603：model_locked 头开关判定抽成 v603_model_lock_flag ----
+    #[test]
+    fn v603_model_lock_flag_branches_match_inline() {
+        use super::v603_model_lock_flag;
+        // 真值：trim 后精确 "1" 或 ASCII 忽略大小写 "true"。
+        assert!(v603_model_lock_flag("1"));
+        assert!(v603_model_lock_flag(" 1 "));
+        assert!(v603_model_lock_flag("true"));
+        assert!(v603_model_lock_flag("TRUE"));
+        assert!(v603_model_lock_flag(" True "));
+        assert!(v603_model_lock_flag("tRuE\t"));
+        // 假值：空串、纯空白、0、yes、带多余字符等。
+        assert!(!v603_model_lock_flag(""));
+        assert!(!v603_model_lock_flag("   "));
+        assert!(!v603_model_lock_flag("0"));
+        assert!(!v603_model_lock_flag("yes"));
+        assert!(!v603_model_lock_flag("false"));
+        assert!(!v603_model_lock_flag("11"));
+        assert!(!v603_model_lock_flag("true1"));
+        assert!(!v603_model_lock_flag("是"));
+        // 与旧内联判定逐位比对。
+        for raw in [
+            "", " ", "1", " 1 ", "0", "true", "TRUE", " True ", "tRuE\t", "yes", "false", "11", "true1",
+            "是",
+        ] {
+            let old = {
+                let t = raw.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            };
+            assert_eq!(v603_model_lock_flag(raw), old, "raw={raw:?}");
         }
     }
 }

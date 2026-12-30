@@ -11,6 +11,7 @@
 //! v0.2.601：`AcctState::mark_model_bad` 的模型黑名单截止计算抽成 `v601_model_bad_until`（饱和加法，逐位一致）；
 //! `HealthWindow::totals_at` 的分钟桶窗口判定抽成 `v601_bucket_in_window`（未来桶排除，逐位一致）。
 //! v0.2.602：`HealthWindow::minute` 的毫秒→分钟桶序号 `now / 60_000` 抽成纯函数 `v602_ms_minute_index`（u64 整除无溢出，逐位一致）。
+//! v0.2.603：`AcctState::in_rate_quiet` 的 429 静默期判定抽成纯函数 `v603_rate_quiet_hit`（0/未来时间戳排除 + 饱和减法 + 毫秒窗口比较，逐位一致）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -167,6 +168,15 @@ fn v602_ms_minute_index(now_ms: u64) -> u64 {
     now_ms / 60_000
 }
 
+/// v0.2.603：429 静默期判定（纯函数）：最近一次 429 时间戳 `last_429` 为 0（从未触发）、
+/// 在未来（`> now`，时钟回拨 / 极端注入）或距 `now` 已达/超过 `RATE_QUIET` 秒均不判静默。
+/// 与旧内联式 `t > 0 && t <= now && now.saturating_sub(t) < ttl::RATE_QUIET * 1000` 逐位一致；
+/// 全程饱和减法，`u64::MAX` 等极值不溢出、不 panic。
+fn v603_rate_quiet_hit(last_429: u64, now: u64) -> bool {
+    // v0.2.603：0 表示未触发；未来时间戳排除；饱和差值严格小于静默窗口毫秒。
+    last_429 > 0 && last_429 <= now && now.saturating_sub(last_429) < ttl::RATE_QUIET * 1000
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -198,7 +208,8 @@ impl AcctState {
         let t = self.last_429.load(Ordering::Relaxed);
         // v0.2.509：未来时间戳（时钟回拨 / 极端注入）不得被 `saturating_sub` 恒为 0
         // 而永久判成静默期（与 HealthWindow::totals_at / rate_hits_120s 同口径）。
-        t > 0 && t <= now && now.saturating_sub(t) < ttl::RATE_QUIET * 1000
+        // v0.2.603：判定抽成纯函数 v603_rate_quiet_hit（逐位一致）。
+        v603_rate_quiet_hit(t, now)
     }
 
     pub fn is_hard_cooled(&self, now: u64) -> bool {
@@ -1800,5 +1811,37 @@ mod tests {
         }
         // 接线：HealthWindow::minute 走同一实现。
         assert_eq!(super::HealthWindow::minute(60_000), 1);
+    }
+
+    // ---- v0.2.603：429 静默期判定抽成 v603_rate_quiet_hit ----
+    #[test]
+    fn v603_rate_quiet_hit_branches_match_inline_and_rejects_future() {
+        use super::{ttl, v603_rate_quiet_hit};
+        let now = 1_700_000_000_000u64;
+        let win = ttl::RATE_QUIET * 1000;
+        // 未触发（0）不判静默。
+        assert!(!v603_rate_quiet_hit(0, now));
+        assert!(!v603_rate_quiet_hit(0, 0));
+        // 未来时间戳（时钟回拨 / 极端注入）不判静默。
+        assert!(!v603_rate_quiet_hit(now + 1, now));
+        assert!(!v603_rate_quiet_hit(u64::MAX, now));
+        assert!(!v603_rate_quiet_hit(now + 1, now + 1));
+        // 窗口内严格小于 win；恰等于 win 不命中。
+        assert!(v603_rate_quiet_hit(now, now));
+        assert!(v603_rate_quiet_hit(now - win + 1, now));
+        assert!(!v603_rate_quiet_hit(now - win, now));
+        assert!(!v603_rate_quiet_hit(now - win - 1, now));
+        // 极值：now=0 时 last_429=u64::MAX 为未来不命中；last_429=u64::MAX, now=u64::MAX 命中。
+        assert!(!v603_rate_quiet_hit(u64::MAX, 0));
+        assert!(v603_rate_quiet_hit(u64::MAX, u64::MAX));
+        assert!(v603_rate_quiet_hit(u64::MAX - win + 1, u64::MAX));
+        assert!(!v603_rate_quiet_hit(u64::MAX - win, u64::MAX));
+        // 与旧内联式逐位比对（含极值）。
+        for t in [0u64, 1, now - win, now, now + 1, u64::MAX - win, u64::MAX] {
+            for n in [0u64, 1, now, now + 1, u64::MAX] {
+                let old = t > 0 && t <= n && n.saturating_sub(t) < ttl::RATE_QUIET * 1000;
+                assert_eq!(v603_rate_quiet_hit(t, n), old, "t={t} n={n}");
+            }
+        }
     }
 }

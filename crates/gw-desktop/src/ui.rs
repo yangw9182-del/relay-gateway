@@ -69,6 +69,7 @@
 //! - v0.2.600：低风险纯重构（2 处，2026-12-30）—— ① Provider 插件卡片与登录反代订阅 / 供应商卡片模型芯片悬停柔光 alpha 抽为纯函数 `v600_glow_f`：深 / 浅基底由调用处给出（模型芯片 0.26 / 0.16），沿用 `(if dark { hi } else { lo }) * v` 作为 `pt::glow` 的 f32 alpha（不做 `round() as u8`），与旧内联逐位一致（to_bits：深 0.26×0.5 → 0x3e051eb8；浅 0.16×0.5 → 0x3da3d70a）；基底或 v 非有限时归 0（有限 v 含 f32::MAX 乘积仍有限，与旧式逐位一致；非有限输入有意加固）。② 登录反代账号列表行悬停柔光 alpha 抽为纯函数 `v600_glow_pair_f`：固定深 0.20 / 浅 0.12 基底乘缓动值 rhv，与旧内联逐位一致（to_bits：深 0.5 → 0x3dcccccd；浅 0.5 → 0x3d75c28f）；非有限输入归 0（共用 `v600_glow_f` 实现）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.599：低风险纯重构（3 处，2026-12-30）—— ① 主题预览卡悬停浮起投影 alpha 抽为纯函数 `v599_theme_amb_a`：深色基底 40.0 / 增量 24.0，浅色基底 12.0 / 增量 12.0，`(base + gain * hv).round() as u8` 逐位不变（深色 0.0 → 40；0.5 → 52；1.0 → 64；浅色 0.0 → 12；0.5 → 18；1.0 → 24）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 76、4.0 → 136；浅色 1.5 → 30、4.0 → 60）。② 下拉弹层选项悬停顶部高光 alpha（`from_white_alpha` 字节）抽为纯函数 `v599_dd_hl_a`：深色基底 14.0 / 浅色基底 54.0，`(base * rh).round() as u8` 逐位不变（深色 0.1 → 1；0.25 → 4；0.5 → 7；1.0 → 14；浅色 0.1 → 5；0.25 → 14；0.5 → 27；1.0 → 54）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 21、4.0 → 56；浅色 1.5 → 81、4.0 → 216）。③ 主题预览卡悬停投影模糊半径抽为纯函数 `v599_theme_amb_blur`：`(4.0 + 6.0 * hv).round() as u8` 逐位不变（0.0 → 4；0.5 → 7；1.0 → 10），非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；1.5 → 13；4.0 → 28；−1.0 → 0）。三处均为常规有限输入逐位一致；附 `#[test]`；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.602：低风险纯重构（2 处，2026-12-30）—— ① 侧栏导航项悬停发光 alpha 抽为纯函数 `v602_nav_glow_f`：深色 0.18 / 浅色 0.10 基底乘缓动值 hv，直接作为 `pt::glow` 的 f32 alpha 送入，与旧内联 `v602_nav_glow_f(col.dark, hv)` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；浅 hv=0.5 → 0x3d4ccccd）；hv 非有限或乘积非有限时归 0.0，f32::MAX 乘积仍有限（深 0x7e3851eb / 浅 0x7dcccccc）逐位一致；② Provider / 模型 / 接入卡玻璃高光深度抽为纯函数 `v602_sheen_h45`：`(高度 × 0.45).min(34.0)`，与旧内联逐位一致（to_bits：高度 10.0 → 0x40900000；75.0 → 0x42070000；80.0 及以上 → 34.0 即 0x42080000）；高度非有限或结果非有限时归 0.0（退化输入有意加固，不再把 NaN / +∞ 直接传入 glass_sheen）；两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.603：低风险纯重构（2 处，2026-12-30）—— ① 主操作按钮悬停落影 alpha 抽为纯函数 `v603_btn_primary_amb_a`：深色基底 0.30 / 浅色基底 0.20 乘缓动值 hv 再乘 255，`((base * hv) * 255.0).round() as u8` 逐位一致（深 hv=0.5 → 38、1.0 → 77；浅 hv=0.5 → 26、1.0 → 51），超出 [0, 255] 沿用旧内联 `round() as u8` 饱和语义（深 hv=4.0 → 255、浅 hv=4.0 → 204、−1.0 → 0）；hv 非有限或乘积非有限时归 0（退化输入有意加固：旧式 NaN → 0 一致、+∞ 旧式饱和为 255 有意改为 0）；② 中性小按钮悬停柔光 alpha 抽为纯函数 `v603_btn_ghost_glow_f`：深色 0.16 / 浅色 0.09 基底乘缓动值 hv，直接作为 `pt::glow` 的 f32 alpha 送入，与旧内联逐位一致（to_bits：深 hv=0.5 → 0x3da3d70a；浅 hv=0.5 → 0x3d3851ec）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e23d709 / 浅 0x7db851eb，逐位一致）。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3463,7 +3464,8 @@ fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
             offset: [0, 2],
             blur: (8.0 + 2.0 * hv).round() as u8,
             spread: 0,
-            color: col.shadow_ink(((if col.dark { 0.30_f32 } else { 0.20_f32 }) * hv * 255.0).round() as u8),
+            // v0.2.603：主按钮悬停落影 alpha 走纯函数 v603_btn_primary_amb_a（常规逐位一致，非有限回落 0）。
+            color: col.shadow_ink(v603_btn_primary_amb_a(col.dark, hv)),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, pt::R_CTRL)));
     }
@@ -3664,7 +3666,8 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let hv: f32 = ui.ctx().animate_bool_with_time(resp.id.with("bghv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     chip_lit(ui.painter(), resp.rect, pt::R_CTRL, col.dark);
     if hv > 0.01 {
-        pt::glow(ui.painter(), resp.rect, pt::R_CTRL, col.accent, (if col.dark { 0.16_f32 } else { 0.09_f32 }) * hv, 7);
+        // v0.2.603：中性小按钮悬停柔光 alpha 走纯函数 v603_btn_ghost_glow_f（常规逐位一致，非有限回落 0）。
+        pt::glow(ui.painter(), resp.rect, pt::R_CTRL, col.accent, v603_btn_ghost_glow_f(col.dark, hv), 7);
     }
     resp
 }
@@ -6048,6 +6051,44 @@ fn v601_acct_fill_f(dark: bool, rhv: f32) -> f32 {
     }
     let r = base * rhv;
     if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.603：主操作按钮悬停落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参）—— 深色 0.30 / 浅色 0.20 基底，
+/// 沿用旧内联 `((if col.dark { 0.30_f32 } else { 0.20_f32 }) * hv * 255.0).round() as u8`（左结合 `(base * hv) * 255.0`）。
+/// 常规有限 hv 逐位一致（深 hv=0.5 → 38、1.0 → 77；浅 hv=0.5 → 26、1.0 → 51）；超出 [0, 255] 的有限 hv 沿用旧内联饱和转换
+/// （深 4.0 → 255、浅 4.0 → 204、−1.0 → 0）；hv 非有限（NaN / ±∞）或乘积非有限时归 0
+/// （退化输入有意加固：NaN 旧式即 0；+∞ 旧式饱和 255 有意改为 0；有限 f32::MAX 乘积溢出 +∞ 旧式 255，此处亦有意归 0）。
+fn v603_btn_primary_amb_a(dark: bool, hv: f32) -> u8 {
+    if !hv.is_finite() {
+        // v0.2.603：非有限入参显式回落 0。
+        return 0;
+    }
+    let base = if dark { 0.30_f32 } else { 0.20_f32 };
+    // v0.2.603：沿用旧内联左结合 (base * hv) * 255.0，有限常规与旧式逐位一致。
+    let v = (base * hv) * 255.0_f32;
+    if !v.is_finite() {
+        // v0.2.603：乘积溢出 / 非有限回落 0（不再依赖饱和转换）。
+        return 0;
+    }
+    v.round() as u8
+}
+
+/// v0.2.603：中性小按钮悬停柔光 alpha（f32，作为 `pt::glow` 的 alpha 入参）—— 深色 0.16 / 浅色 0.09 基底乘缓动值 hv，
+/// 与旧内联 `(if col.dark { 0.16_f32 } else { 0.09_f32 }) * hv` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3da3d70a；
+/// 浅 hv=0.5 → 0x3d3851ec）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e23d709 / 浅 0x7db851eb，逐位一致）。
+fn v603_btn_ghost_glow_f(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        // v0.2.603：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.16_f32 } else { 0.09_f32 };
+    // v0.2.603：基底乘缓动值，与旧内联逐位一致。
+    let r = base * hv;
+    if !r.is_finite() {
+        // v0.2.603：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -14284,5 +14325,83 @@ mod tests {
         assert_eq!(v602_sheen_h45(f32::NAN).to_bits(), 0);
         assert_eq!(v602_sheen_h45(f32::INFINITY).to_bits(), 0);
         assert_eq!(v602_sheen_h45(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v603_btn_primary_amb_a_branches() {
+        // 常规：[0, 1] 有限 hv 与旧内联 ((base * hv) * 255.0).round() as u8 逐位一致。
+        assert_eq!(v603_btn_primary_amb_a(true, 0.0), 0);
+        assert_eq!(v603_btn_primary_amb_a(true, 0.1), 8);
+        assert_eq!(v603_btn_primary_amb_a(true, 0.25), 19);
+        assert_eq!(v603_btn_primary_amb_a(true, 0.5), 38);
+        assert_eq!(v603_btn_primary_amb_a(true, 0.7), 54);
+        assert_eq!(v603_btn_primary_amb_a(true, 0.999), 76);
+        assert_eq!(v603_btn_primary_amb_a(true, 1.0), 77);
+        assert_eq!(v603_btn_primary_amb_a(false, 0.0), 0);
+        assert_eq!(v603_btn_primary_amb_a(false, 0.1), 5);
+        assert_eq!(v603_btn_primary_amb_a(false, 0.25), 13);
+        assert_eq!(v603_btn_primary_amb_a(false, 0.5), 26);
+        assert_eq!(v603_btn_primary_amb_a(false, 0.7), 36);
+        assert_eq!(v603_btn_primary_amb_a(false, 0.999), 51);
+        assert_eq!(v603_btn_primary_amb_a(false, 1.0), 51);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 1.5, 4.0, -1.0] {
+                let old = ((if dark { 0.30_f32 } else { 0.20_f32 }) * hv * 255.0_f32).round() as u8;
+                assert_eq!(v603_btn_primary_amb_a(dark, hv), old);
+            }
+        }
+        // 超出 [0, 1] 的有限 hv：沿用旧内联饱和转换（负 → 0，> 255 → 255）。
+        assert_eq!(v603_btn_primary_amb_a(true, 1.5), 115);
+        assert_eq!(v603_btn_primary_amb_a(false, 1.5), 77);
+        assert_eq!(v603_btn_primary_amb_a(true, 4.0), 255);
+        assert_eq!(v603_btn_primary_amb_a(false, 4.0), 204);
+        assert_eq!(v603_btn_primary_amb_a(true, -1.0), 0);
+        assert_eq!(v603_btn_primary_amb_a(false, -1.0), 0);
+        // 有限极值：f32::MAX 乘积溢出 +∞，旧式饱和 255，此处退化输入有意归 0。
+        assert_eq!(v603_btn_primary_amb_a(true, f32::MAX), 0);
+        assert_eq!(v603_btn_primary_amb_a(false, f32::MAX), 0);
+        // 非有限入参显式回落 0（NaN / +∞ / −∞）。
+        assert_eq!(v603_btn_primary_amb_a(true, f32::NAN), 0);
+        assert_eq!(v603_btn_primary_amb_a(false, f32::NAN), 0);
+        assert_eq!(v603_btn_primary_amb_a(true, f32::INFINITY), 0);
+        assert_eq!(v603_btn_primary_amb_a(false, f32::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn v603_btn_ghost_glow_f_branches() {
+        // 常规：[0, 1] 有限 hv 与旧内联逐位一致（to_bits）。
+        assert_eq!(v603_btn_ghost_glow_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v603_btn_ghost_glow_f(true, 0.1).to_bits(), 0x3c83_126f);
+        assert_eq!(v603_btn_ghost_glow_f(true, 0.25).to_bits(), 0x3d23_d70a);
+        assert_eq!(v603_btn_ghost_glow_f(true, 0.5).to_bits(), 0x3da3_d70a);
+        assert_eq!(v603_btn_ghost_glow_f(true, 0.7).to_bits(), 0x3de5_6041);
+        assert_eq!(v603_btn_ghost_glow_f(true, 0.999).to_bits(), 0x3e23_ad19);
+        assert_eq!(v603_btn_ghost_glow_f(true, 1.0).to_bits(), 0x3e23_d70a);
+        assert_eq!(v603_btn_ghost_glow_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v603_btn_ghost_glow_f(false, 0.1).to_bits(), 0x3c13_74bd);
+        assert_eq!(v603_btn_ghost_glow_f(false, 0.25).to_bits(), 0x3cb8_51ec);
+        assert_eq!(v603_btn_ghost_glow_f(false, 0.5).to_bits(), 0x3d38_51ec);
+        assert_eq!(v603_btn_ghost_glow_f(false, 0.7).to_bits(), 0x3d81_0625);
+        assert_eq!(v603_btn_ghost_glow_f(false, 0.999).to_bits(), 0x3db8_22bd);
+        assert_eq!(v603_btn_ghost_glow_f(false, 1.0).to_bits(), 0x3db8_51ec);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0] {
+                let old = (if dark { 0.16_f32 } else { 0.09_f32 }) * hv;
+                assert_eq!(v603_btn_ghost_glow_f(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv：保持旧式 f32 语义（不做 clamp / 饱和转换）。
+        assert_eq!(v603_btn_ghost_glow_f(true, 4.0).to_bits(), 0x3f23_d70a);
+        assert_eq!(v603_btn_ghost_glow_f(false, 4.0).to_bits(), 0x3eb8_51ec);
+        // 有限极值：f32::MAX 乘基底仍有限，与旧式逐位一致（不回落 0）。
+        assert_eq!(v603_btn_ghost_glow_f(true, f32::MAX).to_bits(), 0x7e23_d709);
+        assert_eq!(v603_btn_ghost_glow_f(false, f32::MAX).to_bits(), 0x7db8_51eb);
+        assert_eq!(v603_btn_ghost_glow_f(true, f32::MAX).to_bits(), (0.16_f32 * f32::MAX).to_bits());
+        assert_eq!(v603_btn_ghost_glow_f(false, f32::MAX).to_bits(), (0.09_f32 * f32::MAX).to_bits());
+        // 非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v603_btn_ghost_glow_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v603_btn_ghost_glow_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v603_btn_ghost_glow_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v603_btn_ghost_glow_f(false, f32::NEG_INFINITY).to_bits(), 0);
     }
 }
