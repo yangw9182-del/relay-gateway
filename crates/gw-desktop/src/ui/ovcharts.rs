@@ -1,4 +1,15 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.607：图表第一百一十一轮低风险打磨（复核 v0.2.606 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.606 未回退：v606_vbar_bubble_ba（现 L4881）仍在原位、行为不变，调用点未变；
+//! - 柱状图（vbar）峰值柱柔光帽权重 gk 抽成纯函数 v607_vbar_peak_gk（L4912，调用点 L2457，替换旧内联 `let gk = if dimmed { 0.45 } else { 1.0 } * (0.55 + 0.45 * hv);`）：
+//!   先按压暗态选底（压暗 0.45 / 常态 1.0），再算 0.55 + 0.45 × hv，最后底 × 和值（与旧内联次序与参数逐项对应）；
+//!   hv 非有限或中间结果非有限回落底 × 0.55（压暗 0.2475 / 常态 0.55）；常规有限逐位一致、退化输入有意加固；
+//!   常规有限 hv（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致；
+//! - 环形图（donut）悬停命中余量抽成纯函数 v607_donut_hover_pad（L4940，调用点 L2919，替换旧内联 `let hover_pad = 4.0 + 2.1 * (dark_boost(col) - 1.0).clamp(0.0, 1.0);`）：
+//!   4.0 + 2.1 × clamp(boost − 1.0, 0.0, 1.0)（先减后夹再乘后加，与旧内联次序与参数逐项对应）；
+//!   boost 非有限或中间结果非有限回落 4.0（旧式 NaN 透传进命中比较恒不命中、±Inf 经 clamp 得 4.0 / 6.1）；常规有限逐位一致、退化输入有意加固；
+//!   常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38 / 0 / −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致；
+//! - 新增纯逻辑单测 2 项 v607_vbar_peak_gk_branches / v607_donut_hover_pad_branches，不引入 egui 运行期依赖；测试总数 +2（92 → 94）。
 //! v0.2.606：图表第一百一十轮低风险打磨（复核 v0.2.605 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.605 未回退：v605_vbar_top_a（现 L4820）与 v605_vbar_alt_slot_a（现 L4844）仍在原位、行为不变，两处调用点未变；
 //! - 柱状图（vbar）悬停读数气泡整体 alpha 权重抽成纯函数 v606_vbar_bubble_ba（L4868，调用点 L2708，替换旧内联 `let ba = (0.35 + 0.65 * hw_hi).clamp(0.0, 1.0);`）：
@@ -2442,7 +2453,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             }
             // v0.2.505：峰值柱柔光帽 —— 柱顶上方一枚横向柔光晕 + 白色受光条，叠加在顶部高光帽之上（不改柱体几何）。
             if is_peak {
-                let gk = if dimmed { 0.45 } else { 1.0 } * (0.55 + 0.45 * hv);
+                // v0.2.607：峰值柱柔光帽权重走纯函数 v607_vbar_peak_gk（常规有限逐位一致；非有限回落底 × 0.55）。
+                let gk = v607_vbar_peak_gk(dimmed, hv);
                 let cap_r = Rect::from_min_size(Pos2::new(br.min.x - 1.5, br.min.y - 1.5), Vec2::new(bw + 3.0, 5.0));
                 // v0.2.602：峰值柱柔光帽透明度走纯函数 v602_vbar_peak_glow_a（常规有限 gk 逐位一致；非有限回落 0.44 / 0.28）。
                 pt::glow(p, cap_r, (cap_r.height() * 0.5).min(255.0) as u8, base_c, v602_vbar_peak_glow_a(dark, gk), 9);
@@ -2903,7 +2915,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     if let Some(hp) = p.ctx().pointer_hover_pos().filter(|hp| p.clip_rect().expand(6.0).contains(*hp)) {
         // v0.2.508：极暗主题外环光晕（sw + 4.5 + 6.5）更宽，命中带随 dark_boost 略放宽（6.5→最多 8.1），
         // 悬停环外缘光晕时也能触发段高亮；浅色 / 较亮深色保持原 4.0 命中余量。
-        let hover_pad = 4.0 + 2.1 * (dark_boost(col) - 1.0).clamp(0.0, 1.0);
+        // v0.2.607：悬停命中余量走纯函数 v607_donut_hover_pad（常规有限逐位一致；非有限回落 4.0）。
+        let hover_pad = v607_donut_hover_pad(dark_boost(col));
         let d = hp.distance(center);
         if (d - radius).abs() <= sw * 0.5 + hover_pad {
             // v0.2.558：角度归一走纯逻辑 donut_angle_rel（归一为 [-90, 270)，去掉原第二段冗余归一）。
@@ -4887,6 +4900,65 @@ fn v606_vbar_bubble_ba(hw_hi: f32) -> f32 {
     }
     let c = m.max(0.0);
     if c.is_finite() { c } else { 0.35 }
+}
+
+/// v0.2.607：柱状图（vbar）峰值柱柔光帽权重 gk（纯逻辑，便于退化 / 非有限输入回归）——
+/// 先按压暗态选底（压暗 0.45 / 常态 1.0），再算 0.55 + 0.45 × hv，最后底 × 和值
+/// （与旧内联 `if dimmed { 0.45 } else { 1.0 } * (0.55 + 0.45 * hv)` 次序与参数逐项对应）；
+/// hv 非有限或中间结果非有限回落底 × 0.55（压暗 0.2475 / 常态 0.55）
+/// （旧式 NaN 透传进 v602_vbar_peak_glow_a 回落 0.44 / 0.28、±Inf 经乘加透传后同样回落）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 hv（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与
+/// 0.05 / 1.3 / 2.0 / −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致。
+fn v607_vbar_peak_gk(dimmed: bool, hv: f32) -> f32 {
+    // v0.2.607：压暗底 0.45，常态底 1.0。
+    let base = if dimmed { 0.45f32 } else { 1.0f32 };
+    // v0.2.607：非有限 hv 回落底 × 0.55（hv = 0 时权重）。
+    if !hv.is_finite() {
+        return base * 0.55;
+    }
+    // v0.2.607：先算 0.45 × hv，非有限回落底 × 0.55。
+    let t = 0.45f32 * hv;
+    if !t.is_finite() {
+        return base * 0.55;
+    }
+    // v0.2.607：和值 0.55 + t，非有限回落底 × 0.55。
+    let s = 0.55f32 + t;
+    if !s.is_finite() {
+        return base * 0.55;
+    }
+    // v0.2.607：底 × 和值，结果非有限回落底 × 0.55。
+    let g = base * s;
+    if g.is_finite() { g } else { base * 0.55 }
+}
+
+/// v0.2.607：环形图（donut）悬停命中余量 hover_pad（纯逻辑，便于退化 / 非有限输入回归）——
+/// 4.0 + 2.1 × clamp(boost − 1.0, 0.0, 1.0)（先减后夹再乘后加，与旧内联
+/// `4.0 + 2.1 * (dark_boost(col) - 1.0).clamp(0.0, 1.0)` 次序与参数逐项对应）；
+/// boost 非有限或中间结果非有限回落 4.0（旧式 NaN 进距离比较恒不命中、+Inf 夹到 1.0 得 6.1、−Inf 夹到 0.0 得 4.0）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与
+/// 0.5 / 2.0 / 1e38 / 0 / −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致。
+fn v607_donut_hover_pad(boost: f32) -> f32 {
+    // v0.2.607：非有限 boost 回落 4.0（余量下限）。
+    if !boost.is_finite() {
+        return 4.0;
+    }
+    // v0.2.607：先减 1.0，非有限回落 4.0。
+    let d = boost - 1.0;
+    if !d.is_finite() {
+        return 4.0;
+    }
+    // v0.2.607：夹在 [0.0, 1.0]，非有限回落 4.0。
+    let c = d.clamp(0.0, 1.0);
+    if !c.is_finite() {
+        return 4.0;
+    }
+    // v0.2.607：先乘 2.1 再加 4.0，内层乘积非有限回落 4.0。
+    let m = 2.1f32 * c;
+    if !m.is_finite() {
+        return 4.0;
+    }
+    let p = 4.0f32 + m;
+    if p.is_finite() { p } else { 4.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -7974,6 +8046,101 @@ mod tests {
         // 调用点展开校验：缓动权重 0.0 / 1.0 与旧内联逐位一致。
         for hw_hi in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
             assert_eq!(v606_vbar_bubble_ba(hw_hi).to_bits(), (0.35f32 + 0.65f32 * hw_hi).clamp(0.0, 1.0).to_bits());
+        }
+    }
+
+    #[test]
+    fn v607_vbar_peak_gk_branches() {
+        // v607_vbar_peak_gk：旧内联 (if dimmed { 0.45 } else { 1.0 }) * (0.55 + 0.45 * hv)；
+        // 常规有限逐位一致、退化输入有意加固（numpy.float32 实算位型）：
+        // 常态（dimmed = false）hv 0.0 / −0.0 → 0.55（0x3f0c_cccd）；0.05 → 0x3f12_8f5c；0.25 → 0x3f29_999a；
+        // 0.5 → 0x3f46_6666；0.75 → 0x3f63_3333；1.0 → 1.0（0x3f80_0000）；1.3 → 0x3f91_47ae；2.0 → 0x3fb9_999a；
+        assert_eq!(v607_vbar_peak_gk(false, 0.0).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v607_vbar_peak_gk(false, -0.0).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v607_vbar_peak_gk(false, 0.05).to_bits(), 0x3f12_8f5c);
+        assert_eq!(v607_vbar_peak_gk(false, 0.25).to_bits(), 0x3f29_999a);
+        assert_eq!(v607_vbar_peak_gk(false, 0.5).to_bits(), 0x3f46_6666);
+        assert_eq!(v607_vbar_peak_gk(false, 0.75).to_bits(), 0x3f63_3333);
+        assert_eq!(v607_vbar_peak_gk(false, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v607_vbar_peak_gk(false, 1.3).to_bits(), 0x3f91_47ae);
+        assert_eq!(v607_vbar_peak_gk(false, 2.0).to_bits(), 0x3fb9_999a);
+        // 压暗（dimmed = true）hv 0.0 / −0.0 → 0.2475（0x3e7d_70a4）；0.05 → 0x3e83_e76c；0.25 → 0x3e98_a3d7；
+        // 0.5 → 0x3eb2_8f5b；0.75 → 0x3ecc_7ae1；1.0 → 0x3ee6_6666；1.3 → 0x3f02_c083；2.0 → 0x3f27_0a3e；
+        assert_eq!(v607_vbar_peak_gk(true, 0.0).to_bits(), 0x3e7d_70a4);
+        assert_eq!(v607_vbar_peak_gk(true, -0.0).to_bits(), 0x3e7d_70a4);
+        assert_eq!(v607_vbar_peak_gk(true, 0.05).to_bits(), 0x3e83_e76c);
+        assert_eq!(v607_vbar_peak_gk(true, 0.25).to_bits(), 0x3e98_a3d7);
+        assert_eq!(v607_vbar_peak_gk(true, 0.5).to_bits(), 0x3eb2_8f5b);
+        assert_eq!(v607_vbar_peak_gk(true, 0.75).to_bits(), 0x3ecc_7ae1);
+        assert_eq!(v607_vbar_peak_gk(true, 1.0).to_bits(), 0x3ee6_6666);
+        assert_eq!(v607_vbar_peak_gk(true, 1.3).to_bits(), 0x3f02_c083);
+        assert_eq!(v607_vbar_peak_gk(true, 2.0).to_bits(), 0x3f27_0a3e);
+        // 极值（有限透传）：f32::MAX → 常态 0x7ee6_6665 / 压暗 0x7e4f_5c27；f32::MIN（−MAX）→ 常态 0xfee6_6665 / 压暗 0xfe4f_5c27。
+        assert_eq!(v607_vbar_peak_gk(false, f32::MAX).to_bits(), 0x7ee6_6665);
+        assert_eq!(v607_vbar_peak_gk(true, f32::MAX).to_bits(), 0x7e4f_5c27);
+        assert_eq!(v607_vbar_peak_gk(false, f32::MIN).to_bits(), 0xfee6_6665);
+        assert_eq!(v607_vbar_peak_gk(true, f32::MIN).to_bits(), 0xfe4f_5c27);
+        // 非有限 hv（NaN / ±Inf）回落底 × 0.55：常态 0.55（0x3f0c_cccd）/ 压暗 0.2475（0x3e7d_70a4）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v607_vbar_peak_gk(false, v).to_bits(), 0x3f0c_cccd);
+            assert_eq!(v607_vbar_peak_gk(true, v).to_bits(), 0x3e7d_70a4);
+        }
+        // 循环对照旧内联：常规有限 hv ∈ [0.0, 1.0] 步进 0.01，双态逐位一致。
+        let mut i = 0u32;
+        while i <= 100 {
+            let h = i as f32 / 100.0;
+            let old_l = 1.0f32 * (0.55f32 + 0.45f32 * h);
+            let old_d = 0.45f32 * (0.55f32 + 0.45f32 * h);
+            assert_eq!(v607_vbar_peak_gk(false, h).to_bits(), old_l.to_bits());
+            assert_eq!(v607_vbar_peak_gk(true, h).to_bits(), old_d.to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：悬停缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与旧内联逐位一致。
+        for hv in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+            for dimmed in [false, true] {
+                let old = if dimmed { 0.45f32 } else { 1.0f32 } * (0.55f32 + 0.45f32 * hv);
+                assert_eq!(v607_vbar_peak_gk(dimmed, hv).to_bits(), old.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn v607_donut_hover_pad_branches() {
+        // v607_donut_hover_pad：旧内联 4.0 + 2.1 * (boost - 1.0).clamp(0.0, 1.0)；
+        // 常规有限逐位一致、退化输入有意加固（numpy.float32 实算位型）：
+        // boost 1.0 → 4.0（0x4080_0000）；1.1 → 0x4086_b852；1.2 → 0x408d_70a4；1.3 → 0x4094_28f6；
+        // 0.5 / 0.0 / −0.0 / f32::MIN → 4.0（0x4080_0000）；2.0 / 1e38 / f32::MAX → 6.1（0x40c3_3333）。
+        assert_eq!(v607_donut_hover_pad(1.0).to_bits(), 0x4080_0000);
+        assert_eq!(v607_donut_hover_pad(1.1).to_bits(), 0x4086_b852);
+        assert_eq!(v607_donut_hover_pad(1.2).to_bits(), 0x408d_70a4);
+        assert_eq!(v607_donut_hover_pad(1.3).to_bits(), 0x4094_28f6);
+        assert_eq!(v607_donut_hover_pad(0.5).to_bits(), 0x4080_0000);
+        assert_eq!(v607_donut_hover_pad(0.0).to_bits(), 0x4080_0000);
+        assert_eq!(v607_donut_hover_pad(-0.0).to_bits(), 0x4080_0000);
+        assert_eq!(v607_donut_hover_pad(2.0).to_bits(), 0x40c3_3333);
+        assert_eq!(v607_donut_hover_pad(1e38).to_bits(), 0x40c3_3333);
+        assert_eq!(v607_donut_hover_pad(f32::MAX).to_bits(), 0x40c3_3333);
+        assert_eq!(v607_donut_hover_pad(f32::MIN).to_bits(), 0x4080_0000);
+        // 临近 1.0 的有限微调：1.000001 → 0x4080_0004；1.0000001 → 0x4080_0001；0.9999999 → 0x4080_0000。
+        assert_eq!(v607_donut_hover_pad(1.000001).to_bits(), 0x4080_0004);
+        assert_eq!(v607_donut_hover_pad(1.0000001).to_bits(), 0x4080_0001);
+        assert_eq!(v607_donut_hover_pad(0.9999999).to_bits(), 0x4080_0000);
+        // 非有限 boost（NaN / ±Inf）回落 4.0（0x4080_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v607_donut_hover_pad(v).to_bits(), 0x4080_0000);
+        }
+        // 循环对照旧内联：常规有限 boost ∈ [0.5, 1.8] 步进 0.01，逐位一致。
+        let mut i = 50u32;
+        while i <= 180 {
+            let b = i as f32 / 100.0;
+            let old = 4.0f32 + 2.1f32 * (b - 1.0f32).clamp(0.0f32, 1.0f32);
+            assert_eq!(v607_donut_hover_pad(b).to_bits(), old.to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与旧内联逐位一致。
+        for boost in [1.0f32, 1.1f32, 1.2f32, 1.3f32] {
+            let old = 4.0f32 + 2.1f32 * (boost - 1.0f32).clamp(0.0f32, 1.0f32);
+            assert_eq!(v607_donut_hover_pad(boost).to_bits(), old.to_bits());
         }
     }
 }

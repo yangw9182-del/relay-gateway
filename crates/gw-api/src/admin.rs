@@ -32,6 +32,11 @@
 //! `v606_tokentrend_pts_cap`（定义于 L177，调用点 L3703，<= 上限原值，超上限含 `usize::MAX` 封顶
 //! `TOKENTREND_MAX_PTS`，逐位一致），新增单测 `v606_tokentrend_pts_cap_branches_match_inline_and_clamps`
 //! （`#[test]` L9881，函数 L9882）。
+//!
+//! v0.2.607：`CallSummaryAcc::add` 的失败耗时成功样本上限钳位 `c.ms.min(u32::MAX as u64) as u32`
+//! 抽成纯函数 `v607_ms_u32_cap`（定义于 L190，调用点 L636，<= `u32::MAX` 原值，超过含 `u64::MAX`
+//! 封顶 `u32::MAX`，逐位一致），新增单测 `v607_ms_u32_cap_branches_match_inline_and_clamps`
+//! （`#[test]` L9938，函数 L9939）。
 
 use std::collections::HashMap;
 
@@ -176,6 +181,15 @@ fn v605_blacklist_hours(hours: u64) -> u64 {
 /// 与旧内联式 `p.min(TOKENTREND_MAX_PTS)` 逐位一致；纯整数 `usize` 运算，无非有限值路径。
 fn v606_tokentrend_pts_cap(pts: usize) -> usize {
     pts.min(TOKENTREND_MAX_PTS)
+}
+
+/// v0.2.607：成功耗时样本（毫秒 `u64`）钳位到 `u32`（纯函数）：`ms.min(u32::MAX as u64) as u32`。
+/// 0 与 1..=`u32::MAX` 原值返回，超过上限（含 `u64::MAX`）封顶 `u32::MAX`（4_294_967_295），
+/// 与旧内联式 `c.ms.min(u32::MAX as u64) as u32` 逐位一致；`min` 后必在 `0..=u32::MAX`，
+/// `as u32` 不截断；纯 `u64` 整数比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v607_ms_u32_cap(ms: u64) -> u32 {
+    // v0.2.607：先按 u64 封顶到 u32::MAX 再收窄，避免大毫秒值按位截断回绕。
+    ms.min(u32::MAX as u64) as u32
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -618,7 +632,8 @@ impl CallSummaryAcc {
             self.ok_n = self.ok_n.saturating_add(1);
             // 只统计有耗时的成功请求（与 history::record_route 的 ok_lats 入样本条件一致）。
             if c.ms > 0 {
-                self.ok_lats.push(c.ms.min(u32::MAX as u64) as u32);
+                // v0.2.607：毫秒样本上限钳位走纯函数 v607_ms_u32_cap（逐位一致）。
+                self.ok_lats.push(v607_ms_u32_cap(c.ms));
             }
         }
         self.sum_ms = self.sum_ms.saturating_add(c.ms);
@@ -9917,5 +9932,72 @@ mod tests {
         assert_eq!(tokentrend_params(&q).1, None);
         q.insert("pts".to_string(), "abc".to_string());
         assert_eq!(tokentrend_params(&q).1, None);
+    }
+
+    // ---- v0.2.607：CallSummaryAcc::add 的毫秒样本 u32 上限钳位抽成 v607_ms_u32_cap ----
+    #[test]
+    fn v607_ms_u32_cap_branches_match_inline_and_clamps() {
+        use super::v607_ms_u32_cap;
+        use super::CallSummaryAcc;
+        // 0 与小值原样返回。
+        assert_eq!(v607_ms_u32_cap(0), 0);
+        assert_eq!(v607_ms_u32_cap(1), 1);
+        assert_eq!(v607_ms_u32_cap(120), 120);
+        assert_eq!(v607_ms_u32_cap(60_000), 60_000);
+        // 边界：恰等 u32::MAX 原值，超 1 封顶 u32::MAX（4_294_967_295）。
+        assert_eq!(v607_ms_u32_cap(u32::MAX as u64 - 1), u32::MAX - 1);
+        assert_eq!(v607_ms_u32_cap(u32::MAX as u64), u32::MAX);
+        assert_eq!(v607_ms_u32_cap(u32::MAX as u64 + 1), u32::MAX);
+        // 超过 2^32 不再按位截断回绕成小值。
+        assert_eq!(v607_ms_u32_cap(1u64 << 32), u32::MAX);
+        assert_eq!(v607_ms_u32_cap(1u64 << 32 | 5), u32::MAX);
+        // 极值：u64::MAX 封顶，不溢出。
+        assert_eq!(v607_ms_u32_cap(u64::MAX - 1), u32::MAX);
+        assert_eq!(v607_ms_u32_cap(u64::MAX), u32::MAX);
+        // 与旧内联式逐位比对（含 2^32 与极值）。
+        for ms in [
+            0u64,
+            1,
+            120,
+            60_000,
+            u32::MAX as u64 - 1,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            1u64 << 32,
+            (1u64 << 32) | 5,
+            1u64 << 40,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let old = ms.min(u32::MAX as u64) as u32;
+            assert_eq!(v607_ms_u32_cap(ms), old, "ms={ms}");
+        }
+        // 接线：CallSummaryAcc::add 仅在成功且 ms > 0 时采集样本，并经过上限钳位。
+        let mut acc = CallSummaryAcc::default();
+        acc.add(&gw_runtime::state::CallRecord {
+            ok: true,
+            ms: 50,
+            ..Default::default()
+        });
+        acc.add(&gw_runtime::state::CallRecord {
+            ok: true,
+            ms: (1u64 << 32) + 7,
+            ..Default::default()
+        });
+        acc.add(&gw_runtime::state::CallRecord {
+            ok: true,
+            ms: 0,
+            ..Default::default()
+        });
+        acc.add(&gw_runtime::state::CallRecord {
+            ok: false,
+            ms: 999,
+            ..Default::default()
+        });
+        assert_eq!(acc.ok_lats, vec![50u32, u32::MAX]);
+        let j = acc.into_json();
+        assert_eq!(j["ok_n"], 2);
+        assert_eq!(j["t2s_p50_ms"], 50);
+        assert_eq!(j["t2s_p99_ms"], u32::MAX as u64);
     }
 }

@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.607：图表第一百一十一轮低风险打磨（复核 v0.2.606 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.606 未回退：v606_kpi_lift_dy（现 L2734）仍在原位、行为不变，调用点未变；
+//! - kpi 瓦片图标尺寸抽成纯函数 v607_kpi_icon_sz（L2749，调用点 L1450，替换旧内联 `15.0 + 1.0 * lift_e`）：
+//!   15.0 + 1.0 × lift_e（与旧内联次序与参数逐项对应，1.0 × 显式保留）；常规有限逐位一致、退化输入有意加固；
+//!   lift_e 非有限或中间结果非有限回落 15.0（旧式 NaN 透传 Vec2::splat 进 Rect 使图标不绘制、+Inf 图标无限大）；
+//!   常规有限 lift_e（含调用点缓动权重 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 1.0 与 −0.0 / 负值 / 1e38 / ±f32::MAX）与旧内联逐位一致；
+//! - hero 右侧动作面板顶位抽成纯函数 v607_hero_panel_top（L2770，调用点 L1175，替换旧内联 `let p_top = ct + ((bot - ct - panel_h) * 0.5).max(0.0);`）：
+//!   ct + max((bot − ct − panel_h) × 0.5, 0.0)（先减后乘取大再加，与旧内联次序与参数逐项对应）；
+//!   任一输入非有限或中间结果非有限回落 ct（ct 非有限回落 0.0），旧式 NaN 透传进 Rect 使两枚按钮不绘制、+Inf 推至屏外；常规有限逐位一致、退化输入有意加固；
+//!   常规有限输入（含 panel_h 高于 bot − ct 时夹到 ct）与 hero 旧内联逐位一致；
+//! - 新增纯逻辑单测 2 项 v607_kpi_icon_sz_branches / v607_hero_panel_top_branches，不引入 egui 运行期依赖；测试总数 +2（88 → 90）。
 //! v0.2.606：图表第一百一十轮低风险打磨（复核 v0.2.605 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.605 未回退：v605_kpi_trk_a（现 L2688）与 v605_hero_btn_glow_a（现 L2698）仍在原位、行为不变，两处调用点未变；
 //! - kpi 瓦片悬停抬升位移抽成纯函数 v606_kpi_lift_dy（L2721，调用点 L1383，替换旧内联 `let lift = -2.0 * lift_e;`）：
@@ -1160,7 +1171,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             btn_rects[i] = Rect::from_min_size(Pos2::new(lx + i as f32 * (bw4 + gap4), by), Vec2::new(bw4, 30.0));
         }
     } else {
-        let p_top = ct + ((bot - ct - panel_h) * 0.5).max(0.0);
+        // v0.2.607：右侧动作面板顶位走纯函数 v607_hero_panel_top（常规有限逐位一致；非有限回落 ct）。
+        let p_top = v607_hero_panel_top(ct, bot, panel_h);
         btn_rects[0] = Rect::from_min_size(Pos2::new(bx1, p_top), Vec2::new(bw, btn_h));
         btn_rects[1] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top), Vec2::new(bw, btn_h));
         btn_rects[2] = Rect::from_min_size(Pos2::new(bx1, p_top + btn_h + gap), Vec2::new(bw, btn_h));
@@ -1434,7 +1446,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             pt::a(tone.c500(), chip_fill_a),
         );
         pt::top_hl(p, ib, 9, dark, 0.95);
-        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0 + 1.0 * lift_e)), *icon, tone_c, 1.55);
+        // v0.2.607：图标尺寸走纯函数 v607_kpi_icon_sz（常规有限逐位一致；非有限回落 15.0）。
+        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(v607_kpi_icon_sz(lift_e))), *icon, tone_c, 1.55);
         let v = if do_count {
             ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.4) as f64
         } else {
@@ -2726,6 +2739,55 @@ fn v606_kpi_lift_dy(lift_e: f32) -> f32 {
     // v0.2.606：先乘 −2.0，乘积非有限（+f32::MAX / −f32::MIN 溢出为 ∓Inf）回落 −0.0。
     let d = -2.0f32 * lift_e;
     if d.is_finite() { d } else { -0.0 }
+}
+
+/// v0.2.607：kpi 瓦片图标尺寸（纯逻辑，便于退化 / 非有限输入回归）——
+/// 15.0 + 1.0 × lift_e（与旧内联 `15.0 + 1.0 * lift_e` 次序与参数逐项对应，1.0 × 显式保留）；
+/// lift_e 非有限或中间结果非有限回落 15.0（旧式 NaN 透传 Vec2::splat 进 Rect 使图标不绘制、+Inf 图标无限大）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 lift_e（含调用点缓动权重 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 1.0 与
+/// −0.0 / 负值 / 1e38 / ±f32::MAX）与旧内联逐位一致。
+fn v607_kpi_icon_sz(lift_e: f32) -> f32 {
+    // v0.2.607：非有限 lift_e 回落基准 15.0。
+    if !lift_e.is_finite() {
+        return 15.0;
+    }
+    // v0.2.607：先算 1.0 × lift_e，乘积非有限回落 15.0。
+    let d = 1.0f32 * lift_e;
+    if !d.is_finite() {
+        return 15.0;
+    }
+    // v0.2.607：15.0 + d，和值非有限回落 15.0。
+    let s = 15.0f32 + d;
+    if s.is_finite() { s } else { 15.0 }
+}
+
+/// v0.2.607：hero 右侧动作面板顶位（纯逻辑，便于退化 / 非有限输入回归）——
+/// ct + max((bot − ct − panel_h) × 0.5, 0.0)（先减后乘取大再加，与旧内联
+/// `ct + ((bot - ct - panel_h) * 0.5).max(0.0)` 次序与参数逐项对应）；
+/// 任一输入非有限或中间结果非有限回落 ct（ct 非有限回落 0.0）
+/// （旧式 NaN 透传进 Rect 使两枚按钮不绘制、+Inf 把按钮推至屏外）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限输入（含 panel_h 高于 bot − ct 时夹到 ct）与 hero 旧内联逐位一致。
+fn v607_hero_panel_top(ct: f32, bot: f32, panel_h: f32) -> f32 {
+    // v0.2.607：ct 非有限时回落 0.0，否则回落 ct。
+    let fb = if ct.is_finite() { ct } else { 0.0 };
+    // v0.2.607：任一输入非有限回落 fb。
+    if !ct.is_finite() || !bot.is_finite() || !panel_h.is_finite() {
+        return fb;
+    }
+    // v0.2.607：先算 bot − ct − panel_h，差非有限回落 fb。
+    let raw = (bot - ct) - panel_h;
+    if !raw.is_finite() {
+        return fb;
+    }
+    // v0.2.607：乘 0.5 取半，非有限回落 fb。
+    let half = raw * 0.5;
+    if !half.is_finite() {
+        return fb;
+    }
+    // v0.2.607：与 0.0 取大，再与 ct 相加，非有限回落 fb。
+    let off = half.max(0.0);
+    let top = ct + off;
+    if top.is_finite() { top } else { fb }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -7615,6 +7677,93 @@ mod tests {
         // 调用点展开校验：悬停缓动权重 0.0 / 0.5 / 0.95 / 1.0 与旧内联逐位一致。
         for lift_e in [0.0f32, 0.05f32, 0.25f32, 0.5f32, 0.75f32, 0.95f32, 1.0f32] {
             assert_eq!(v606_kpi_lift_dy(lift_e).to_bits(), (-2.0f32 * lift_e).to_bits());
+        }
+    }
+
+    #[test]
+    fn v607_kpi_icon_sz_branches() {
+        // v607_kpi_icon_sz：旧内联 15.0 + 1.0 * lift_e；
+        // 常规有限逐位一致、退化输入有意加固（numpy.float32 实算位型）：
+        // 0.0 / −0.0 → 15.0（0x4170_0000）；0.05 → 0x4170_cccd；0.25 → 0x4174_0000；0.5 → 0x4178_0000；
+        // 0.75 → 0x417c_0000；1.0 → 16.0（0x4180_0000）；1.3 → 0x4182_6666；2.0 → 0x4188_0000；
+        assert_eq!(v607_kpi_icon_sz(0.0).to_bits(), 0x4170_0000);
+        assert_eq!(v607_kpi_icon_sz(-0.0).to_bits(), 0x4170_0000);
+        assert_eq!(v607_kpi_icon_sz(0.05).to_bits(), 0x4170_cccd);
+        assert_eq!(v607_kpi_icon_sz(0.25).to_bits(), 0x4174_0000);
+        assert_eq!(v607_kpi_icon_sz(0.5).to_bits(), 0x4178_0000);
+        assert_eq!(v607_kpi_icon_sz(0.75).to_bits(), 0x417c_0000);
+        assert_eq!(v607_kpi_icon_sz(1.0).to_bits(), 0x4180_0000);
+        assert_eq!(v607_kpi_icon_sz(1.3).to_bits(), 0x4182_6666);
+        assert_eq!(v607_kpi_icon_sz(2.0).to_bits(), 0x4188_0000);
+        // 负值 / 极值：−0.5 → 14.5（0x4168_0000）；1e38 → 0x7e96_7699；f32::MIN（−MAX）→ 0xff7f_ffff；
+        // f32::MAX → 15.0 + f32::MAX = f32::MAX（0x7f7f_ffff，有限透传）。
+        assert_eq!(v607_kpi_icon_sz(-0.5).to_bits(), 0x4168_0000);
+        assert_eq!(v607_kpi_icon_sz(1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v607_kpi_icon_sz(f32::MIN).to_bits(), 0xff7f_ffff);
+        assert_eq!(v607_kpi_icon_sz(f32::MAX).to_bits(), 0x7f7f_ffff);
+        // 非有限 lift_e（NaN / ±Inf）回落 15.0（0x4170_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v607_kpi_icon_sz(v).to_bits(), 0x4170_0000);
+        }
+        // 循环对照旧内联：常规有限 lift_e ∈ [0.0, 1.0] 步进 0.01，逐位一致。
+        let mut i = 0u32;
+        while i <= 100 {
+            let e = i as f32 / 100.0;
+            let old = 15.0f32 + 1.0f32 * e;
+            assert_eq!(v607_kpi_icon_sz(e).to_bits(), old.to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：悬停缓动权重 0.0 / 0.05 / 0.25 / 0.5 / 0.75 / 1.0 与旧内联逐位一致。
+        for lift_e in [0.0f32, 0.05f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+            assert_eq!(v607_kpi_icon_sz(lift_e).to_bits(), (15.0f32 + 1.0f32 * lift_e).to_bits());
+        }
+    }
+
+    #[test]
+    fn v607_hero_panel_top_branches() {
+        // v607_hero_panel_top：旧内联 ct + ((bot - ct - panel_h) * 0.5).max(0.0)；
+        // 常规有限逐位一致、退化输入有意加固（numpy.float32 实算位型）：
+        // (ct, bot, panel_h) = (100.0, 500.0, 200.0) → 200.0（0x4348_0000）；
+        // (100.0, 500.0, 200.1) → 0x4347_f333；(100.0, 300.0, 400.0) → 夹到 100.0（0x42c8_0000）；
+        assert_eq!(v607_hero_panel_top(100.0, 500.0, 200.0).to_bits(), 0x4348_0000);
+        assert_eq!(v607_hero_panel_top(100.0, 500.0, 200.1).to_bits(), 0x4347_f333);
+        assert_eq!(v607_hero_panel_top(100.0, 300.0, 400.0).to_bits(), 0x42c8_0000);
+        // (0.0, 0.0, 0.0) → 0.0（0x0000_0000）；(12.5, 333.3, 80.0) → 0x4304_e666；
+        // (77.7, 123.4, 45.6) → 0x429b_8000；(−3.5, 20.0, 1.2) → 0x40f4_cccc；
+        // (33.3, 144.4, 36.0) → 0x428d_b332；(10.0, 60.0, 80.0) → 夹到 10.0（0x4120_0000）。
+        assert_eq!(v607_hero_panel_top(0.0, 0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v607_hero_panel_top(12.5, 333.3, 80.0).to_bits(), 0x4304_e666);
+        assert_eq!(v607_hero_panel_top(77.7, 123.4, 45.6).to_bits(), 0x429b_8000);
+        assert_eq!(v607_hero_panel_top(-3.5, 20.0, 1.2).to_bits(), 0x40f4_cccc);
+        assert_eq!(v607_hero_panel_top(33.3, 144.4, 36.0).to_bits(), 0x428d_b332);
+        assert_eq!(v607_hero_panel_top(10.0, 60.0, 80.0).to_bits(), 0x4120_0000);
+        // 非有限输入（NaN / ±Inf 任一）回落 fb：ct = 100.0 → 100.0（0x42c8_0000）；ct 本身 NaN → 0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v607_hero_panel_top(100.0, v, 1.0).to_bits(), 0x42c8_0000);
+            assert_eq!(v607_hero_panel_top(100.0, 500.0, v).to_bits(), 0x42c8_0000);
+            assert_eq!(v607_hero_panel_top(v, 500.0, 1.0).to_bits(), 0x0000_0000);
+        }
+        // 溢出退化：bot − ct − panel_h 溢出 ±Inf 回落 fb（100.0 → 0x42c8_0000）。
+        assert_eq!(v607_hero_panel_top(100.0, f32::MAX, -f32::MAX).to_bits(), 0x42c8_0000);
+        assert_eq!(v607_hero_panel_top(100.0, -f32::MAX, f32::MAX).to_bits(), 0x42c8_0000);
+        // 循环对照旧内联：常规有限 ct / bot / panel_h 以 10px 步进，逐位一致。
+        let mut i = 0u32;
+        while i <= 10 {
+            let f = i as f32 * 10.0;
+            let ct = f + 24.0;
+            let bot = f + 240.0;
+            let ph = 80.0f32;
+            let old = ct + ((bot - ct - ph) * 0.5f32).max(0.0f32);
+            assert_eq!(v607_hero_panel_top(ct, bot, ph).to_bits(), old.to_bits());
+            i += 1;
+        }
+        // 调用点展开校验：常规按钮面板 panel_h = 36 × 2 + 8 与旧内联逐位一致。
+        for w in [200.0f32, 320.0f32, 430.0f32] {
+            let ct = 100.0f32;
+            let bot = ct + w;
+            let ph = 80.0f32;
+            let old = ct + ((bot - ct - ph) * 0.5f32).max(0.0f32);
+            assert_eq!(v607_hero_panel_top(ct, bot, ph).to_bits(), old.to_bits());
         }
     }
 }

@@ -73,6 +73,7 @@
 //! - v0.2.604：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停左上强调色余光混比抽为纯函数 `v604_card_corner_f`：深色 `0.085 + 0.05 * hv`、浅色 `0.055 + 0.04 * hv`，与旧内联逐位一致（to_bits：深 hv=0.0 → 0x3dae147b；0.5 → 0x3de147ae；1.0 → 0x3e0a3d71；浅 hv=0.0 → 0x3d6147ae；0.5 → 0x3d99999a；1.0 → 0x3dc28f5c）；hv 非有限（NaN / ±∞）或结果非有限时归 0.0（有限 hv 含 f32::MAX 结果仍有限：深 0x7d4ccccc / 浅 0x7d23d709，逐位一致）；② 信息芯片悬停左上强调色余光混比抽为纯函数 `v604_infocard_corner_f`：深色 `0.10 * (0.35 + 0.65 * hv)`、浅色 `0.065 * (0.35 + 0.65 * hv)`，与旧内联逐位一致（to_bits：深 hv=0.0 → 0x3d0f5c29；0.5 → 0x3d8a3d70；1.0 → 0x3dcccccd；浅 hv=0.0 → 0x3cba5e35；0.5 → 0x3d33b644；1.0 → 0x3d851eb8）；hv 非有限（NaN / ±∞）或中间量 / 结果非有限时归 0.0（有限 hv 含 f32::MAX 结果仍有限：深 0x7d851eb7 / 浅 0x7d2d0e54，逐位一致）。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.606：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停顶部柔晕 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v606_card_halo_f`：深色基底 0.16 / 浅色基底 0.10 乘缓动值 hv，与旧内联 `(if dark { 0.16_f32 } else { 0.10_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3da3d70a；浅 hv=0.5 → 0x3d4ccccd；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e23d709 / 浅 0x7dcccccc，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0（旧内联直接得 NaN / ±∞）；② 卡片悬停左上强调色余光混比（f32，作为 `glass_corner_grad` 的淡染入参）抽为纯函数 `v606_card_hover_corner_f`：深色基底 0.15 / 浅色基底 0.10 乘缓动值 hv，与旧内联 `(if dark { 0.15_f32 } else { 0.10_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3d99999a；浅 hv=0.5 → 0x3d4ccccd；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e199999 / 浅 0x7dcccccc，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0。两处共用测试 `v606_card_halo_f_branches`（mod tests 末尾），不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.605：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停落影 alpha（u8，作为 `col.shadow_ink(...)` 入参）抽为纯函数 `v605_ovmodel_amb_a`：深色沿用旧内联 `28 + (12.0 * hv).round() as u8`、浅色常量 12（常规 [0, 1] hv 逐字节一致：深 hv=0.0 → 28、0.5 → 34、1.0 → 40；浅恒 12）；超出范围的有限 hv 增量夹到 [0, 227] 得 [28, 255]（旧式饱和 255 后 `28 + 255` 在 debug 下溢出，有意加固），hv 非有限或增量非有限时深色归 0；② 分页条底托底缘中段渐隐强调受光线 alpha 抽为纯函数 `v605_pager_lit_a`：深色 0.26 / 浅色 0.18（to_bits：0x3e851eb8 / 0x3e3851ec），常量分支逐位一致。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.607：低风险纯重构（2 处，2026-12-30）—— ① 设置行悬停强调晕影 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v607_routing_glow_f`：深色基底 0.18 / 浅色基底 0.11 乘缓动值 hv，与旧内联 `(if dark { 0.18 } else { 0.11 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；浅 hv=0.5 → 0x3d6147ae；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e3851eb / 浅 0x7de147ad，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0（旧内联直接得 NaN / ±∞）；② 登录反代账号行悬停内描边 alpha（f32，作为 `pt::a(rc, ...)` 的 alpha 入参）抽为纯函数 `v607_subacct_stroke_f`：固定基底 0.44 乘缓动值 rhv，与旧内联 `0.44 * rhv` 逐位一致（to_bits：rhv=0.5 → 0x3e6147ae；−0.0 保持旧式 0x80000000 符号位；有限 rhv 含 f32::MAX 乘积仍有限：0x7ee147ad，逐位一致）；常规有限输入逐位一致、退化输入（rhv 或乘积非有限）有意加固归 0.0。两函数共用测试 `v607_routing_glow_f_branches`（mod tests 末尾），不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3902,7 +3903,8 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
                 offset: [0, 1],
                 blur: 7,
                 spread: 0,
-                color: pt::a(col.accent, (if dark { 0.18 } else { 0.11 }) * hv),
+                // v0.2.607：设置行悬停强调晕影 alpha 走纯函数 v607_routing_glow_f（常规逐位一致，非有限回落 0）。
+                color: pt::a(col.accent, v607_routing_glow_f(dark, hv)),
             };
             back.push(egui::Shape::Rect(gl.as_shape(r, 10)));
         }
@@ -6206,6 +6208,44 @@ fn v606_card_hover_corner_f(dark: bool, hv: f32) -> f32 {
     r
 }
 
+/// v0.2.607：设置行悬停强调晕影 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色 0.18 / 浅色 0.11 基底乘缓动值 hv，与旧内联 `(if dark { 0.18 } else { 0.11 }) * hv` 逐位一致
+/// （to_bits：深 hv=0.5 → 0x3db851ec；浅 hv=0.5 → 0x3d6147ae；−0.0 保持旧式 0x80000000 符号位；
+/// 有限 hv 含 f32::MAX 乘积仍有限：深 0x7e3851eb / 浅 0x7de147ad，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v607_routing_glow_f(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        // v0.2.607：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.18_f32 } else { 0.11_f32 };
+    // v0.2.607：基底乘缓动值，与旧内联逐位一致。
+    let r = base * hv;
+    if !r.is_finite() {
+        // v0.2.607：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.607：登录反代账号行悬停内描边 alpha（f32，作为 `pt::a(rc, ...)` 的 alpha 入参）——
+/// 固定基底 0.44 乘缓动值 rhv，与旧内联 `0.44 * rhv` 逐位一致（to_bits：rhv=0.5 → 0x3e6147ae；
+/// −0.0 保持旧式 0x80000000 符号位；有限 rhv 含 f32::MAX 乘积仍有限：0x7ee147ad，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：rhv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v607_subacct_stroke_f(rhv: f32) -> f32 {
+    if !rhv.is_finite() {
+        // v0.2.607：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.607：基底乘缓动值，与旧内联逐位一致。
+    let r = 0.44_f32 * rhv;
+    if !r.is_finite() {
+        // v0.2.607：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
 /// v0.2.602：侧栏导航项悬停发光 alpha（f32，作为 `pt::glow` 的 alpha 入参）—— 深色 0.18 / 浅色 0.10 基底乘缓动值 hv。
 /// 与旧内联 `(if col.dark { 0.18_f32 } else { 0.10_f32 }) * hv` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；
 /// 浅 hv=0.5 → 0x3d4ccccd）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e3851eb / 浅 0x7dcccccc，逐位一致）。
@@ -7618,7 +7658,8 @@ impl NativeApp {
                                 row_r,
                                 CornerRadius::same(9),
                                 Color32::TRANSPARENT,
-                                Stroke::new(1.0, pt::a(rc, 0.44 * rhv)),
+                                // v0.2.607：账号行悬停内描边 alpha 走纯函数 v607_subacct_stroke_f（常规逐位一致，非有限回落 0）。
+                                Stroke::new(1.0, pt::a(rc, v607_subacct_stroke_f(rhv))),
                                 StrokeKind::Inside,
                             );
                             pt::top_hl(rp, row_r, 9, col.dark, 0.70 * rhv);
@@ -14731,5 +14772,70 @@ mod tests {
         assert_eq!(v606_card_hover_corner_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v606_card_hover_corner_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v606_card_hover_corner_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v607_routing_glow_f_branches() {
+        // ① v607_routing_glow_f：常规 [0, 1] 有限 hv 与旧内联 `(if dark { 0.18 } else { 0.11 }) * hv` 逐位一致（to_bits）。
+        assert_eq!(v607_routing_glow_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v607_routing_glow_f(true, 0.1).to_bits(), 0x3c93_74bd);
+        assert_eq!(v607_routing_glow_f(true, 0.25).to_bits(), 0x3d38_51ec);
+        assert_eq!(v607_routing_glow_f(true, 0.5).to_bits(), 0x3db8_51ec);
+        assert_eq!(v607_routing_glow_f(true, 0.7).to_bits(), 0x3e01_0625);
+        assert_eq!(v607_routing_glow_f(true, 0.999).to_bits(), 0x3e38_22bd);
+        assert_eq!(v607_routing_glow_f(true, 1.0).to_bits(), 0x3e38_51ec);
+        assert_eq!(v607_routing_glow_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v607_routing_glow_f(false, 0.1).to_bits(), 0x3c34_3958);
+        assert_eq!(v607_routing_glow_f(false, 0.25).to_bits(), 0x3ce1_47ae);
+        assert_eq!(v607_routing_glow_f(false, 0.5).to_bits(), 0x3d61_47ae);
+        assert_eq!(v607_routing_glow_f(false, 0.7).to_bits(), 0x3d9d_b22d);
+        assert_eq!(v607_routing_glow_f(false, 0.999).to_bits(), 0x3de1_0e02);
+        assert_eq!(v607_routing_glow_f(false, 1.0).to_bits(), 0x3de1_47ae);
+        // −0.0 入参：base * −0.0 保持旧式 −0.0 符号位（0x80000000）。
+        assert_eq!(v607_routing_glow_f(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v607_routing_glow_f(false, -0.0).to_bits(), 0x8000_0000);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+                let old = (if dark { 0.18_f32 } else { 0.11_f32 }) * hv;
+                assert_eq!(v607_routing_glow_f(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v607_routing_glow_f(true, 4.0).to_bits(), 0x3f38_51ec);
+        assert_eq!(v607_routing_glow_f(false, 4.0).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v607_routing_glow_f(true, -1.0).to_bits(), 0xbe38_51ec);
+        assert_eq!(v607_routing_glow_f(false, -1.0).to_bits(), 0xbde1_47ae);
+        assert_eq!(v607_routing_glow_f(true, f32::MAX).to_bits(), 0x7e38_51eb);
+        assert_eq!(v607_routing_glow_f(false, f32::MAX).to_bits(), 0x7de1_47ad);
+        assert_eq!(v607_routing_glow_f(true, f32::MIN).to_bits(), 0xfe38_51eb);
+        assert_eq!(v607_routing_glow_f(false, f32::MIN).to_bits(), 0xfde1_47ad);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v607_routing_glow_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v607_routing_glow_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v607_routing_glow_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v607_routing_glow_f(false, f32::NEG_INFINITY).to_bits(), 0);
+        // ② v607_subacct_stroke_f：常规 [0, 1] 有限 rhv 与旧内联 `0.44 * rhv` 逐位一致（to_bits）。
+        assert_eq!(v607_subacct_stroke_f(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v607_subacct_stroke_f(0.1).to_bits(), 0x3d34_3958);
+        assert_eq!(v607_subacct_stroke_f(0.25).to_bits(), 0x3de1_47ae);
+        assert_eq!(v607_subacct_stroke_f(0.5).to_bits(), 0x3e61_47ae);
+        assert_eq!(v607_subacct_stroke_f(0.7).to_bits(), 0x3e9d_b22d);
+        assert_eq!(v607_subacct_stroke_f(0.999).to_bits(), 0x3ee1_0e02);
+        assert_eq!(v607_subacct_stroke_f(1.0).to_bits(), 0x3ee1_47ae);
+        // −0.0 入参：0.44 * −0.0 保持旧式 −0.0 符号位（0x80000000）。
+        assert_eq!(v607_subacct_stroke_f(-0.0).to_bits(), 0x8000_0000);
+        for &rhv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+            let old = 0.44_f32 * rhv;
+            assert_eq!(v607_subacct_stroke_f(rhv).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 的有限 rhv 与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v607_subacct_stroke_f(4.0).to_bits(), 0x3fe1_47ae);
+        assert_eq!(v607_subacct_stroke_f(-1.0).to_bits(), 0xbee1_47ae);
+        assert_eq!(v607_subacct_stroke_f(f32::MAX).to_bits(), 0x7ee1_47ad);
+        assert_eq!(v607_subacct_stroke_f(f32::MIN).to_bits(), 0xfee1_47ad);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v607_subacct_stroke_f(f32::NAN).to_bits(), 0);
+        assert_eq!(v607_subacct_stroke_f(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v607_subacct_stroke_f(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

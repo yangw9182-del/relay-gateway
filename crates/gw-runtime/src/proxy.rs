@@ -40,6 +40,11 @@
 //! v0.2.606：`ProxyPool::blacklist` 手动拉黑时的失败计数下限 `e.fail_streak.max(5)` 抽成纯函数
 //! `v606_blacklist_fail_streak`（定义于 L1066，调用点 L674，0..=4 → 5，>= 5 原值，含 `u32::MAX`，逐位一致），
 //! 新增单测 `v606_blacklist_fail_streak_branches_match_inline_and_clamps`（`#[test]` L2944，函数 L2945）。
+//!
+//! v0.2.607：`ProxyEntry::usable` 的连续失败上限判定（`self.fail_streak < 5`）抽成纯函数
+//! `v607_fail_streak_usable`（定义于 L162，调用点 L170，0..=4 → true，>= 5 含 `u32::MAX` → false，
+//! 纯整数比较无溢出，逐位一致），新增单测 `v607_fail_streak_usable_branches_match_inline_and_edges`
+//! （`#[test]` L2982，函数 L2983）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -151,9 +156,18 @@ pub struct ProxyEntry {
     pub source: String,
 }
 
+/// v0.2.607：连续失败次数是否仍在可用区（纯函数）：`fail_streak < 5`，
+/// 0..=4 → `true`，>= 5（含 `u32::MAX`）→ `false`。与旧内联式 `self.fail_streak < 5`
+/// 逐位一致；纯 `u32` 整数比较，不参与任何算术，不存在溢出或非有限值（NaN/Inf）路径。
+fn v607_fail_streak_usable(fail_streak: u32) -> bool {
+    // v0.2.607：连续失败满 5 次即不可用。
+    fail_streak < 5
+}
+
 impl ProxyEntry {
     pub fn usable(&self, now: u64) -> bool {
-        self.bad_until <= now && self.fail_streak < 5
+        // v0.2.607：失败上限判定走纯函数 v607_fail_streak_usable（逐位一致）。
+        self.bad_until <= now && v607_fail_streak_usable(self.fail_streak)
     }
 }
 
@@ -2962,5 +2976,43 @@ mod tests {
             let old = streak.max(5);
             assert_eq!(v606_blacklist_fail_streak(streak), old, "streak={streak}");
         }
+    }
+
+    // ---- v0.2.607：ProxyEntry::usable 的连续失败上限判定抽成 v607_fail_streak_usable ----
+    #[test]
+    fn v607_fail_streak_usable_branches_match_inline_and_edges() {
+        use super::v607_fail_streak_usable;
+        // 0..=4 次连续失败仍可用。
+        assert!(v607_fail_streak_usable(0));
+        assert!(v607_fail_streak_usable(1));
+        assert!(v607_fail_streak_usable(2));
+        assert!(v607_fail_streak_usable(3));
+        assert!(v607_fail_streak_usable(4));
+        // 边界：满 5 次起不可用。
+        assert!(!v607_fail_streak_usable(5));
+        assert!(!v607_fail_streak_usable(6));
+        assert!(!v607_fail_streak_usable(100));
+        // 极值：u32::MAX 仅参与比较，无溢出。
+        assert!(!v607_fail_streak_usable(u32::MAX));
+        assert!(!v607_fail_streak_usable(u32::MAX - 1));
+        // 与旧内联式逐位比对。
+        for streak in [0u32, 1, 2, 3, 4, 5, 6, 7, 100, 1_000, u32::MAX - 1, u32::MAX] {
+            let old = streak < 5;
+            assert_eq!(v607_fail_streak_usable(streak), old, "streak={streak}");
+        }
+        // 接线：usable(now) = bad_until <= now && fail_streak < 5。
+        let mut e = proxy_entry("http://9.9.9.9:80", "9.9.9.9", "cn", "CN", 10, 0, 4, 0);
+        assert!(e.usable(0));
+        assert!(e.usable(100));
+        e.fail_streak = 5;
+        assert!(!e.usable(0));
+        assert!(!e.usable(u64::MAX));
+        e.fail_streak = 4;
+        e.bad_until = 101;
+        assert!(!e.usable(100));
+        assert!(e.usable(101));
+        e.fail_streak = u32::MAX;
+        e.bad_until = 0;
+        assert!(!e.usable(100));
     }
 }

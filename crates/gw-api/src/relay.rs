@@ -25,6 +25,10 @@
 //! 抽成纯函数 `v606_gemini_chars_to_tokens`（定义于 L141，调用点 L3509，0..=7 → 1，其余 `chars / 4`，
 //! 逐位一致），新增单测 `v606_gemini_chars_to_tokens_branches_match_inline_and_min_one`
 //! （`#[test]` L5298，函数 L5299）。
+//! v0.2.607：账号级节流 / 共享池发车槽等待毫秒上限钳位 `wait_ms.min(gw_runtime::pace::MAX_WAIT_MS)`
+//! （两处同式内联）抽成纯函数 `v607_pace_wait_clamped`（定义于 L154，调用点 L2290、L2311，
+//! 0..=8000 原值，超过 8000 含 `u64::MAX` 封顶 8_000，逐位一致），新增单测
+//! `v607_pace_wait_clamped_branches_match_inline_and_clamps`（`#[test]` L5365，函数 L5366）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -140,6 +144,16 @@ fn v605_hedge_threshold_ms(ms: u64) -> u64 {
 /// 空串（0 字符）及 4..=7 字符均得 1；纯整数运算，无非有限值路径。
 fn v606_gemini_chars_to_tokens(chars: usize) -> u64 {
     u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1)
+}
+
+/// v0.2.607：选号节流 / 共享池发车槽等待毫秒钳位（纯函数）：`wait_ms.min(gw_runtime::pace::MAX_WAIT_MS)`，
+/// 其中 `MAX_WAIT_MS = 8_000`。0 与 1..=8_000 原样返回，超过上限（含 `u64::MAX`）封顶 8_000；
+/// 与旧内联式 `e.wait_ms.min(gw_runtime::pace::MAX_WAIT_MS)` 与
+/// `picked.gate_wait_ms.min(gw_runtime::pace::MAX_WAIT_MS)` 逐位一致；
+/// 纯 `u64` 整数比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v607_pace_wait_clamped(wait_ms: u64) -> u64 {
+    // v0.2.607：等待上限统一钳到 pace::MAX_WAIT_MS（8000ms）。
+    wait_ms.min(gw_runtime::pace::MAX_WAIT_MS)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2272,7 +2286,8 @@ pub async fn relay_any(
                     // 这时正确做法是原地等到点再选，而不是换站——实测原地等 3~4 秒
                     // 的重撞成功率 41~45%，而把整池号刷一遍只有 6%。
                     if e.wait_ms > 0 {
-                        let wait = e.wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
+                        // v0.2.607：等待毫秒上限钳位走纯函数 v607_pace_wait_clamped（逐位一致）。
+                        let wait = v607_pace_wait_clamped(e.wait_ms);
                         if t_req.elapsed() + Duration::from_millis(wait) < wall {
                             tracing::info!(wait_ms = wait, "选号节流：原地等回血后重试");
                             tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -2292,7 +2307,8 @@ pub async fn relay_any(
             };
             // 共享池发车槽：换号/换 IP 都不能扩容，只能错峰发车。
             if picked.gate_wait_ms > 0 {
-                let wait = picked.gate_wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
+                // v0.2.607：等待毫秒上限钳位走纯函数 v607_pace_wait_clamped（逐位一致）。
+                let wait = v607_pace_wait_clamped(picked.gate_wait_ms);
                 if t_req.elapsed() + Duration::from_millis(wait) < wall {
                     tracing::debug!(gid = %picked.gid, wait_ms = wait, "共享池排队等发车槽");
                     tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -5343,5 +5359,47 @@ mod tests {
         let chars = v.to_string().chars().count();
         let old = u64::try_from(chars / 4).unwrap_or(u64::MAX).max(1);
         assert_eq!(gemini_count_tokens(&v), old);
+    }
+
+    // ---- v0.2.607：账号级节流 / 发车槽等待毫秒上限钳位抽成 v607_pace_wait_clamped ----
+    #[test]
+    fn v607_pace_wait_clamped_branches_match_inline_and_clamps() {
+        use super::v607_pace_wait_clamped;
+        let cap = gw_runtime::pace::MAX_WAIT_MS;
+        // 常量锚定：MAX_WAIT_MS = 8_000ms。
+        assert_eq!(cap, 8_000);
+        // 0 与区间内原值返回（调用点仅在 > 0 时进入，纯函数本身对 0 原样返回）。
+        assert_eq!(v607_pace_wait_clamped(0), 0);
+        assert_eq!(v607_pace_wait_clamped(1), 1);
+        assert_eq!(v607_pace_wait_clamped(200), 200);
+        assert_eq!(v607_pace_wait_clamped(3_500), 3_500);
+        // 边界：恰等上限原值，超 1 封顶。
+        assert_eq!(v607_pace_wait_clamped(cap - 1), cap - 1);
+        assert_eq!(v607_pace_wait_clamped(cap), cap);
+        assert_eq!(v607_pace_wait_clamped(cap + 1), cap);
+        assert_eq!(v607_pace_wait_clamped(1_000_000), cap);
+        // 极值：u64::MAX 封顶 8_000，仅参与比较、无溢出。
+        assert_eq!(v607_pace_wait_clamped(u64::MAX - 1), cap);
+        assert_eq!(v607_pace_wait_clamped(u64::MAX), cap);
+        // 与旧内联式逐位比对（含边界与极值）。
+        for ms in [
+            0u64,
+            1,
+            199,
+            200,
+            3_500,
+            cap - 1,
+            cap,
+            cap + 1,
+            1_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let old = ms.min(gw_runtime::pace::MAX_WAIT_MS);
+            assert_eq!(v607_pace_wait_clamped(ms), old, "ms={ms}");
+        }
+        // 接线：Duration::from_millis 在钳位后不会超过 8s（与两处调用点同口径）。
+        assert_eq!(Duration::from_millis(v607_pace_wait_clamped(u64::MAX)), Duration::from_millis(cap));
+        assert_eq!(Duration::from_millis(v607_pace_wait_clamped(1_500)), Duration::from_millis(1_500));
     }
 }
