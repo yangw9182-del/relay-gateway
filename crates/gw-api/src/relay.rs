@@ -37,6 +37,7 @@
 //! 两处同式）抽成纯函数 `v609_nonempty_event_name`（定义于 L181，调用点 L469、L958，
 //! 空串 → None，非空原样返回 `Some(&str)`，逐位一致），新增单测
 //! `v609_nonempty_event_name_branches_match_inline_and_edges`（`#[test]` L5482，函数 L5483）。
+//! v0.2.610：失败回执里展示的尝试次数下限 `attempts.len().max(1)` 抽成纯函数 `v610_attempts_shown`（定义于 L195，调用点 L3328，0 → 1，其余含 `usize::MAX` 原值，逐位一致），新增单测 `v610_attempts_shown_branches_match_inline_and_edges`（`#[test]` L5517，函数 L5518）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -185,6 +186,15 @@ fn v609_nonempty_event_name(raw: &str) -> Option<&str> {
     } else {
         Some(raw)
     }
+}
+
+/// v0.2.610：失败回执里展示的尝试次数下限（纯函数）：`attempts.len().max(1)`。
+/// 0 条 → 1（空尝试列表不会报「全部 0 次尝试失败」），1 条及以上原值返回（含 `usize::MAX`）。
+/// 与旧内联式 `attempts.len().max(1)` 逐位一致；纯 `usize` 比较，不参与算术，
+/// 无溢出、回绕或非有限值（NaN/Inf）路径。
+fn v610_attempts_shown(count: usize) -> usize {
+    // v0.2.610：至少展示 1 次尝试。
+    count.max(1)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3314,7 +3324,8 @@ pub async fn relay_any(
             last_kind.as_str(),
             format!(
                 "全部 {} 次尝试失败（模型 {model}）。最近失败：{}",
-                attempts.len().max(1),
+                // v0.2.610：尝试次数下限走纯函数 v610_attempts_shown（逐位一致）。
+                v610_attempts_shown(attempts.len()),
                 if detail.is_empty() { "无可用账号" } else { detail.as_str() }
             ),
         )
@@ -5500,5 +5511,32 @@ mod tests {
             let old = if raw.is_empty() { None } else { Some(raw) };
             assert_eq!(v609_nonempty_event_name(raw), old, "raw={raw:?}");
         }
+    }
+
+    // ---- v0.2.610：失败回执的尝试次数下限 attempts.len().max(1) 抽成 v610_attempts_shown ----
+    #[test]
+    fn v610_attempts_shown_branches_match_inline_and_edges() {
+        use super::v610_attempts_shown;
+        // 0 次抬到 1（不展示「全部 0 次尝试失败」）。
+        assert_eq!(v610_attempts_shown(0), 1);
+        // 1 次及常规次数原值返回。
+        assert_eq!(v610_attempts_shown(1), 1);
+        assert_eq!(v610_attempts_shown(2), 2);
+        assert_eq!(v610_attempts_shown(80), 80);
+        // 极值：usize::MAX 仅参与比较，无溢出。
+        assert_eq!(v610_attempts_shown(usize::MAX - 1), usize::MAX - 1);
+        assert_eq!(v610_attempts_shown(usize::MAX), usize::MAX);
+        // 与旧内联式逐位比对（含 0、常见次数与极值）。
+        for n in [0usize, 1, 2, 3, 4, 79, 80, 1_000_000, usize::MAX - 1, usize::MAX] {
+            let old = n.max(1);
+            assert_eq!(v610_attempts_shown(n), old, "n={n}");
+        }
+        // 接线：attempts.len() 为 0 与 1 时都展示 1，多条时按实际条数。
+        let empty: Vec<usize> = Vec::new();
+        assert_eq!(v610_attempts_shown(empty.len()), 1);
+        let one = [7usize];
+        assert_eq!(v610_attempts_shown(one.len()), 1);
+        let three = [1usize, 2, 3];
+        assert_eq!(v610_attempts_shown(three.len()), 3);
     }
 }

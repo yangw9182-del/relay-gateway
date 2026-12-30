@@ -46,6 +46,7 @@
 //! 抽成纯函数 `v609_recent_checkin_ts`（定义于 L217，调用点 L2185，ts 为 0 → false，其余饱和差值
 //! 严格小于 604_800 秒 → true，未来时间戳饱和差 0 与旧式同样计入，逐位一致），新增单测
 //! `v609_recent_checkin_ts_branches_match_inline_and_edges`（`#[test]` L10072，函数 L10073）。
+//! v0.2.610：单站点失败重试的每批并发宽度钳位 `concurrency.min(4).max(1)` 抽成纯函数 `v610_checkin_retry_width`（定义于 L227，调用点 L3621，0 → 1，1..=4 原值，>= 5 含 `usize::MAX` 封顶 4，逐位一致），新增单测 `v610_checkin_retry_width_branches_match_inline_and_edges`（`#[test]` L10125，函数 L10126）。
 
 use std::collections::HashMap;
 
@@ -217,6 +218,15 @@ fn v608_list_limit_max(max: usize) -> usize {
 fn v609_recent_checkin_ts(ts: u64, now_s: u64) -> bool {
     // v0.2.609：ts 为 0 视为无效时间戳；否则饱和差值严格小于 7 天窗口。
     ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400
+}
+
+/// v0.2.610：单站点失败重试的每批并发宽度（纯函数）：`concurrency.min(4).max(1)`。
+/// 0 抬到 1（避免 `chunks(0)` 恐慌），1..=4 原值，>= 5（含 `usize::MAX`）封顶 4。
+/// 与旧内联式 `concurrency.min(4).max(1)` 逐位一致；纯 `usize` 整数比较，
+/// 不参与算术，无溢出、回绕或非有限值（NaN/Inf）路径。
+fn v610_checkin_retry_width(concurrency: usize) -> usize {
+    // v0.2.610：重试并发钳到 [1, 4]，先封顶再兜底下限（顺序同旧内联）。
+    concurrency.min(4).max(1)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -3607,7 +3617,8 @@ pub async fn run_checkin_limited(
             .await;
             let again = match eng.as_ref() {
                 Some(eng) => {
-                    let width_retry = concurrency.min(4).max(1);
+                    // v0.2.610：重试并发宽度钳位走纯函数 v610_checkin_retry_width（逐位一致）。
+                    let width_retry = v610_checkin_retry_width(concurrency);
                     let mut out: Vec<(String, gw_runtime::checkin::CheckinResult)> =
                         Vec::with_capacity(retry_sites.len());
                     for chunk in retry_sites.chunks(width_retry) {
@@ -10107,6 +10118,30 @@ mod tests {
         ] {
             let old = ts > 0 && n.saturating_sub(ts) < 7 * 86_400;
             assert_eq!(v609_recent_checkin_ts(ts, n), old, "ts={ts} n={n}");
+        }
+    }
+
+    // ---- v0.2.610：checkin 单站点失败重试的并发宽度钳位 concurrency.min(4).max(1) 抽成 v610_checkin_retry_width ----
+    #[test]
+    fn v610_checkin_retry_width_branches_match_inline_and_edges() {
+        use super::v610_checkin_retry_width;
+        // 0 抬到 1（避免 chunks(0) 恐慌）。
+        assert_eq!(v610_checkin_retry_width(0), 1);
+        // 1..=4 原值返回。
+        assert_eq!(v610_checkin_retry_width(1), 1);
+        assert_eq!(v610_checkin_retry_width(2), 2);
+        assert_eq!(v610_checkin_retry_width(3), 3);
+        assert_eq!(v610_checkin_retry_width(4), 4);
+        // >= 5 封顶 4（含极值）。
+        assert_eq!(v610_checkin_retry_width(5), 4);
+        assert_eq!(v610_checkin_retry_width(32), 4);
+        assert_eq!(v610_checkin_retry_width(100_000), 4);
+        assert_eq!(v610_checkin_retry_width(usize::MAX - 1), 4);
+        assert_eq!(v610_checkin_retry_width(usize::MAX), 4);
+        // 与旧内联式逐位比对（含 0、边界与极值）。
+        for c in [0usize, 1, 2, 3, 4, 5, 6, 16, 32, 100_000, usize::MAX - 1, usize::MAX] {
+            let old = c.min(4).max(1);
+            assert_eq!(v610_checkin_retry_width(c), old, "c={c}");
         }
     }
 }

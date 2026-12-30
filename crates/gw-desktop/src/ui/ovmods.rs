@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.610：图表第一百一十四轮低风险打磨（复核 v0.2.609 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.609 未回退：v609_track_fill_k（现 L2868）与 v609_pill_avail（现 L2877）仍在原位、行为不变，三处调用表达式未变（现 L752 / L834 / L3158）；
+//! - 分段轨 / 模式轨悬停滑块底色混色权重抽成纯函数 v610_track_hover_k（L2895，调用点 L882 / L3229 / L4207），替换旧内联 `if dark { 0.06 } else { 0.04 }`：
+//!   深色恒 0.06、浅色恒 0.04（与旧内联 `if dark { 0.06 } else { 0.04 }` 逐位一致，用于 pt::mix(track_fill, col.ink, k)）；无浮点输入、无退化分支；
+//! - 新增纯逻辑单测 1 项 v610_track_hover_k_branches（#[test] L8030 / fn L8031），不引入 egui 运行期依赖；测试总数 +1（94 → 95）。
 //! v0.2.609：图表第一百一十三轮低风险打磨（复核 v0.2.608 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.608 未回退：v608_kpi_elev_k（现 L2811）与 v608_slide_next（现 L2826）仍在原位、行为不变，两处调用点未变；
 //! - 分段轨 / 模式轨轨道底色混色权重抽成纯函数 v609_track_fill_k（L2862，调用点 L829 / L3145），替换旧内联 `if dark { 0.085 } else { 0.05 }`：
@@ -873,7 +878,8 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         let hov = resp.hovered();
         let p = ui.painter();
         if !on && hov {
-            pt::boxed(p, r, pt::R_SMALL, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
+            // v0.2.610：悬停滑块底色混色权重走纯函数 v610_track_hover_k（无浮点输入、无退化分支，恒逐位一致）。
+            pt::boxed(p, r, pt::R_SMALL, pt::mix(track_fill, col.ink, v610_track_hover_k(dark)), Stroke::NONE);
         }
         // v0.2.527：极窄分段轨（每格 cw < 标签宽）标签按格宽 `cw − 2` fit_text，旧式整串直绘会压到相邻格；常规 126 / 168px 轨像素不变。
         // v0.2.534：与 v0.2.533 traffic / health 模式轨同口径 —— 极窄轨（每格 cw < 23px，预算 cw − 2 < 21px）下 fit_text 保底「单字 + …」约 21px 仍会压到相邻格 →
@@ -2883,6 +2889,13 @@ fn v609_pill_avail(right: f32, left: f32) -> f32 {
     if a.is_finite() { a } else { 24.0 }
 }
 
+/// v0.2.610：分段轨 / 模式轨悬停滑块底色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.06、浅色恒 0.04（与旧内联 `if dark { 0.06 } else { 0.04 }` 逐位一致，用于 pt::mix(track_fill, col.ink, k)）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v610_track_hover_k(dark: bool) -> f32 {
+    if dark { 0.06f32 } else { 0.04f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3212,7 +3225,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let hov = resp.hovered();
         let pa = ui.painter();
         if !active && hov {
-            pt::boxed(pa, mr, 6, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
+            // v0.2.610：悬停滑块底色混色权重走纯函数 v610_track_hover_k（无浮点输入、无退化分支，恒逐位一致）。
+            pt::boxed(pa, mr, 6, pt::mix(track_fill, col.ink, v610_track_hover_k(dark)), Stroke::NONE);
         }
         // v0.2.530：极窄模式轨道（前序模式滑块滑出裁剪区 / 轨道被内容区夹窄）下标签按滑块宽 mr.width − 4 fit_text，不再越格压到相邻标签；
         // 常规宽度（标签宽 + 16 ≥ 文案宽）整串直绘、像素不变。
@@ -4189,7 +4203,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         let hov = resp.hovered();
         let pa = ui.painter();
         if !active && hov {
-            pt::boxed(pa, mr, 8, pt::mix(track_fill, col.ink, if dark { 0.06 } else { 0.04 }), Stroke::NONE);
+            // v0.2.610：悬停滑块底色混色权重走纯函数 v610_track_hover_k（无浮点输入、无退化分支，恒逐位一致）。
+            pt::boxed(pa, mr, 8, pt::mix(track_fill, col.ink, v610_track_hover_k(dark)), Stroke::NONE);
         }
         // v0.2.530：与流量模式轨道同口径 —— 极窄健康卡轨道下标签按滑块宽 mr.width − 4 fit_text，常规宽度整串直绘不变。
         // v0.2.533：滑块宽 < 25px 时 fit_text 保底输出「单字 + …」约 21px 仍会压到相邻模式格 → 预算 < 21px 直接省略标签
@@ -8009,6 +8024,19 @@ mod tests {
         for (right, left) in [(260.0f32, 20.0f32), (300.0, 40.0), (180.0, 170.0), (420.0, 380.5)] {
             let old = (right - left).max(24.0f32);
             assert_eq!(v609_pill_avail(right, left).to_bits(), old.to_bits());
+        }
+    }
+
+    #[test]
+    fn v610_track_hover_k_branches() {
+        // v610_track_hover_k：旧内联 if dark { 0.06 } else { 0.04 }（numpy.float32 实算位型）；无浮点输入、无退化分支：
+        // 深色 → 0.06（0x3d75_c28f）；浅色 → 0.04（0x3d23_d70a）。
+        assert_eq!(v610_track_hover_k(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v610_track_hover_k(false).to_bits(), 0x3d23_d70a);
+        // 与旧内联逐位一致（深 / 浅双分支）。
+        for dark in [false, true] {
+            let old = if dark { 0.06f32 } else { 0.04f32 };
+            assert_eq!(v610_track_hover_k(dark).to_bits(), old.to_bits());
         }
     }
 }

@@ -56,6 +56,8 @@
 //! `v609_pool_line_skip`（定义于 L1058，调用点 L409，空串与两种注释前缀 → true，其余含单 `/`
 //! 与前导空白 → false，逐位一致），新增单测 `v609_pool_line_skip_branches_match_inline_and_edges`
 //! （`#[test]` L3105，函数 L3106）。
+//!
+//! v0.2.610：`parse_hostport` 的端口段解析与 0 端口拒绝（`port.trim().parse::<u16>()` 失败或 `port == 0` 返回 `None`）抽成纯函数 `v610_hostport_port`（定义于 L1070，调用点 L1191，常规 1..=65535 含首尾空白与 `+80` → `Some`，0/负数/非数字/超 `u16::MAX`/空串 → `None`，逐位一致），新增单测 `v610_hostport_port_branches_match_inline_and_edges`（`#[test]` L3160，函数 L3161）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1060,6 +1062,21 @@ fn v609_pool_line_skip(line: &str) -> bool {
     line.is_empty() || line.starts_with('#') || line.starts_with("//")
 }
 
+/// v0.2.610：`parse_hostport` 的端口段解析（纯函数）：先 `trim` 再解析 `u16`，
+/// 解析失败（空串、非数字、负数、溢出 > 65535）或端口为 0 返回 `None`，其余返回 `Some(port)`。
+/// 与旧内联三步 `let port: u16 = port.trim().parse().ok()?; if port == 0 { return None; }`
+/// 逐位一致（`"+80"` 仍按 Rust `u16::from_str` 语义得 80）；纯字符串切片与整数解析，
+/// 不参与算术、无溢出、无非有限值路径。
+fn v610_hostport_port(port_raw: &str) -> Option<u16> {
+    // v0.2.610：trim 后按 u16 解析，0 端口视为无效。
+    let port: u16 = port_raw.trim().parse().ok()?;
+    if port == 0 {
+        None
+    } else {
+        Some(port)
+    }
+}
+
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
 /// 空串归 `unknown`，其余归 `foreign`。与旧内联 if/else 链逐位一致（非空非 CN 含空白/多字节均 foreign）。
 fn v601_import_region(country: &str) -> &'static str {
@@ -1170,10 +1187,8 @@ fn parse_hostport(s: &str) -> Option<(String, u16)> {
     let s = trim_pool_text(s);
     let s = strip_http_scheme_ci(s);
     let (host, port) = s.rsplit_once(':')?;
-    let port: u16 = port.trim().parse().ok()?;
-    if port == 0 {
-        return None;
-    }
+    // v0.2.610：端口解析与 0 端口拒绝走纯函数 v610_hostport_port（逐位一致）。
+    let port = v610_hostport_port(port)?;
     let host = host.trim().trim_matches(['[', ']']).to_string();
     if host.is_empty() || !host.chars().any(|c| c.is_ascii_digit()) {
         return None;
@@ -3139,5 +3154,67 @@ mod tests {
             let old = line.is_empty() || line.starts_with('#') || line.starts_with("//");
             assert_eq!(v609_pool_line_skip(line), old, "line={line:?}");
         }
+    }
+
+    // ---- v0.2.610：parse_hostport 的端口段解析与 0 端口拒绝抽成 v610_hostport_port ----
+    #[test]
+    fn v610_hostport_port_branches_match_inline_and_edges() {
+        use super::{parse_hostport, v610_hostport_port};
+        // 常规端口、首尾空白与 u16 上限。
+        assert_eq!(v610_hostport_port("8080"), Some(8080));
+        assert_eq!(v610_hostport_port(" 8080 "), Some(8080));
+        assert_eq!(v610_hostport_port("1"), Some(1));
+        assert_eq!(v610_hostport_port("65535"), Some(u16::MAX));
+        assert_eq!(v610_hostport_port("+80"), Some(80));
+        // 0 端口拒绝（调用方视为无效代理行）。
+        assert_eq!(v610_hostport_port("0"), None);
+        assert_eq!(v610_hostport_port(" 0 "), None);
+        assert_eq!(v610_hostport_port("000"), None);
+        // 解析失败：空串/纯空白、负数、非数字、超 u16 上限、多字节。
+        assert_eq!(v610_hostport_port(""), None);
+        assert_eq!(v610_hostport_port("   "), None);
+        assert_eq!(v610_hostport_port("-1"), None);
+        assert_eq!(v610_hostport_port("abc"), None);
+        assert_eq!(v610_hostport_port("80a"), None);
+        assert_eq!(v610_hostport_port("65536"), None);
+        assert_eq!(v610_hostport_port("99999999999999999999"), None);
+        assert_eq!(v610_hostport_port("中文"), None);
+        // 与旧内联三步逐位比对（parse -> 0 拒绝 -> Some）。
+        for raw in [
+            "",
+            "   ",
+            "0",
+            " 0 ",
+            "000",
+            "-1",
+            "abc",
+            "80a",
+            "1",
+            "80",
+            " 8080 ",
+            "65535",
+            "65536",
+            "+80",
+            "99999999999999999999",
+            "中文",
+        ] {
+            let old = match raw.trim().parse::<u16>() {
+                Ok(p) if p != 0 => Some(p),
+                _ => None,
+            };
+            assert_eq!(v610_hostport_port(raw), old, "raw={raw:?}");
+        }
+        // 接线：parse_hostport 对 0 端口/溢出端口/私有地址返回 None，常规行仍解析。
+        assert_eq!(
+            parse_hostport("1.2.3.4:8080"),
+            Some(("1.2.3.4".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_hostport("1.2.3.4: 80 "),
+            Some(("1.2.3.4".to_string(), 80))
+        );
+        assert_eq!(parse_hostport("1.2.3.4:0"), None);
+        assert_eq!(parse_hostport("1.2.3.4:65536"), None);
+        assert_eq!(parse_hostport("127.0.0.1:8080"), None);
     }
 }

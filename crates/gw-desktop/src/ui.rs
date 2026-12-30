@@ -75,7 +75,7 @@
 //! - v0.2.606：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停顶部柔晕 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v606_card_halo_f`：深色基底 0.16 / 浅色基底 0.10 乘缓动值 hv，与旧内联 `(if dark { 0.16_f32 } else { 0.10_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3da3d70a；浅 hv=0.5 → 0x3d4ccccd；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e23d709 / 浅 0x7dcccccc，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0（旧内联直接得 NaN / ±∞）；② 卡片悬停左上强调色余光混比（f32，作为 `glass_corner_grad` 的淡染入参）抽为纯函数 `v606_card_hover_corner_f`：深色基底 0.15 / 浅色基底 0.10 乘缓动值 hv，与旧内联 `(if dark { 0.15_f32 } else { 0.10_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3d99999a；浅 hv=0.5 → 0x3d4ccccd；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e199999 / 浅 0x7dcccccc，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0。两处共用测试 `v606_card_halo_f_branches`（mod tests 末尾），不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.605：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停落影 alpha（u8，作为 `col.shadow_ink(...)` 入参）抽为纯函数 `v605_ovmodel_amb_a`：深色沿用旧内联 `28 + (12.0 * hv).round() as u8`、浅色常量 12（常规 [0, 1] hv 逐字节一致：深 hv=0.0 → 28、0.5 → 34、1.0 → 40；浅恒 12）；超出范围的有限 hv 增量夹到 [0, 227] 得 [28, 255]（旧式饱和 255 后 `28 + 255` 在 debug 下溢出，有意加固），hv 非有限或增量非有限时深色归 0；② 分页条底托底缘中段渐隐强调受光线 alpha 抽为纯函数 `v605_pager_lit_a`：深色 0.26 / 浅色 0.18（to_bits：0x3e851eb8 / 0x3e3851ec），常量分支逐位一致。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.607：低风险纯重构（2 处，2026-12-30）—— ① 设置行悬停强调晕影 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v607_routing_glow_f`：深色基底 0.18 / 浅色基底 0.11 乘缓动值 hv，与旧内联 `(if dark { 0.18 } else { 0.11 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；浅 hv=0.5 → 0x3d6147ae；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e3851eb / 浅 0x7de147ad，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0（旧内联直接得 NaN / ±∞）；② 登录反代账号行悬停内描边 alpha（f32，作为 `pt::a(rc, ...)` 的 alpha 入参）抽为纯函数 `v607_subacct_stroke_f`：固定基底 0.44 乘缓动值 rhv，与旧内联 `0.44 * rhv` 逐位一致（to_bits：rhv=0.5 → 0x3e6147ae；−0.0 保持旧式 0x80000000 符号位；有限 rhv 含 f32::MAX 乘积仍有限：0x7ee147ad，逐位一致）；常规有限输入逐位一致、退化输入（rhv 或乘积非有限）有意加固归 0.0。两函数共用测试 `v607_routing_glow_f_branches`（mod tests 末尾），不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
-//! - v0.2.609：低风险纯重构（2 处，2026-12-30）—— ① 规格行（spec_rows）/ 生态按来源统计行 / 设置页系统信息行三处悬停淡染底 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v609_spec_hov_fill_f`：深色基底 0.09 / 浅色基底 0.055 乘缓动值 hv，与旧内联 `(if dark { 0.09 } else { 0.055 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3d38_51ec；浅 hv=0.5 → 0x3ce1_47ae；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7db8_51eb / 浅 0x7d61_47ad，逐位一致；深 hv=4.0 → 0x3eb8_51ec、浅 hv=4.0 → 0x3e61_47ae 逐位一致）；常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）；② 插件市场已安装卡片 / 市场卡片悬停强调色外发光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v609_plug_glow_f`：深色基底 0.24 / 浅色基底 0.16 乘缓动值 hv，与旧内联 `(if col.dark { 0.24 } else { 0.16 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3df5_c28f；浅 hv=0.5 → 0x3da3_d70a；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e75_c28e / 浅 0x7e23_d709，逐位一致）；常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0。两函数共用测试 `v609_spec_hov_fill_f_branches`（mod tests 末尾），不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.610：低风险纯重构（2 处，2026-12-30）—— ① 主按钮（btn_primary）悬停强调色柔光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v610_btn_glow_f`：深色基底 0.34 / 浅色基底 0.24，按旧内联左结合 `((if col.dark { 0.34 } else { 0.24 }) * hv) * (1.0 - 0.85 * bprs)` 逐位一致（to_bits：深 hv=0.5 / bprs=0.5 → 0x3dc8_3127；浅 hv=0.5 / bprs=0.5 → 0x3d8d_4fdf；深 hv=1.0 / bprs=0 → 0x3eae_147b；浅 hv=1.0 / bprs=0 → 0x3e75_c28f；深 hv=1.0 / bprs=1.0 → 0x3d50_e55e；浅 hv=1.0 / bprs=1.0 → 0x3d13_74bb；有限极值 hv=f32::MAX / bprs=0.5：深 0x7e48_3126 / 浅 0x7e0d_4fde；bprs = f32::MAX 时 k 仍为有限负值，结果 −9.83e37 → 0xfe93_f7cf，逐位一致）；定义第 6374 行、调用点第 3622 行（1 处）、测试 `v610_btn_danger_glow_f_branches` 第 15143 行；② 危险操作小按钮（btn_danger）悬停红色柔光 alpha（f32，作为 `pt::a(bad, ...)` 的 alpha 入参）抽为纯函数 `v610_danger_glow_f`：深色基底 0.20 / 浅色基底 0.13，按旧内联左结合 `((if col.dark { 0.20 } else { 0.13 }) * hv) * (1.0 - 0.9 * bprs)` 逐位一致（to_bits：深 hv=0.5 / bprs=0.5 → 0x3d61_47af；浅 hv=0.5 / bprs=0.5 → 0x3d12_6e97；深 hv=1.0 / bprs=0 → 0x3e4c_cccd；浅 hv=1.0 / bprs=0 → 0x3e05_1eb8；深 hv=1.0 / bprs=1.0 → 0x3ca3_d70d；浅 hv=1.0 / bprs=1.0 → 0x3c54_fdf7；有限极值 hv=f32::MAX / bprs=0.5：深 0x7de1_47ae / 浅 0x7d92_6e96；bprs = f32::MAX 时结果 −6.13e37 → 0xfe38_51eb，逐位一致）；定义第 6398 行、调用点第 3719 行（1 处）、测试 `v610_btn_danger_glow_f_branches` 第 15143 行。常规有限输入逐位一致、退化输入有意加固：hv / bprs 非有限、或中间量 / 乘积溢出为非有限时归 0.0（旧内联直接得 NaN / ±∞；有限 bprs 下 0.85·bprs / 0.9·bprs 不会溢出，故 bprs = f32::MAX 仍按旧式得有限负值）。两函数共用测试 `v610_btn_danger_glow_f_branches`（mod tests 末尾，新增 1 个 #[test]：64 → 65）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3618,7 +3618,8 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
                 offset: [0, 1],
                 blur: (8.0 + 2.0 * hv - 3.0 * bprs).max(0.0).round() as u8,
                 spread: 0,
-                color: pt::a(col.accent, (if col.dark { 0.34 } else { 0.24 }) * hv * (1.0 - 0.85 * bprs)),
+                // v0.2.610：主按钮悬停强调色柔光 alpha 走纯函数 v610_btn_glow_f（常规逐位一致，非有限回落 0；旧内联 `(if col.dark { 0.34 } else { 0.24 }) * hv * (1.0 - 0.85 * bprs)`）。
+                color: pt::a(col.accent, v610_btn_glow_f(col.dark, hv, bprs)),
             };
             ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
         }
@@ -3714,7 +3715,8 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
             offset: [0, 1],
             blur: (7.0 - 2.0 * bprs).max(0.0).round() as u8,
             spread: 0,
-            color: pt::a(bad, (if col.dark { 0.20 } else { 0.13 }) * hv * (1.0 - 0.9 * bprs)),
+            // v0.2.610：危险按钮悬停红色柔光 alpha 走纯函数 v610_danger_glow_f（常规逐位一致，非有限回落 0；旧内联 `(if col.dark { 0.20 } else { 0.13 }) * hv * (1.0 - 0.9 * bprs)`）。
+            color: pt::a(bad, v610_danger_glow_f(col.dark, hv, bprs)),
         };
         ui.painter().set(slot, egui::Shape::Rect(g.as_shape(resp.rect, 8)));
     }
@@ -6359,6 +6361,54 @@ fn v609_plug_glow_f(dark: bool, hv: f32) -> f32 {
     let r = base * hv;
     if !r.is_finite() {
         // v0.2.609：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.610：主按钮（btn_primary）悬停强调色柔光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色基底 0.34 / 浅色基底 0.24，按旧内联左结合 `((if col.dark { 0.34 } else { 0.24 }) * hv) * (1.0 - 0.85 * bprs)` 逐位一致
+/// （to_bits：深 hv=0.5 / bprs=0.5 → 0x3dc8_3127；浅 hv=0.5 / bprs=0.5 → 0x3d8d_4fdf；深 hv=1.0 / bprs=0 → 0x3eae_147b；浅 hv=1.0 / bprs=0 → 0x3e75_c28f；
+/// 深 hv=1.0 / bprs=1.0 → 0x3d50_e55e；浅 hv=1.0 / bprs=1.0 → 0x3d13_74bb；有限极值 hv=f32::MAX / bprs=0.5：深 0x7e48_3126 / 浅 0x7e0d_4fde，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv / bprs 或中间量 / 结果非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v610_btn_glow_f(dark: bool, hv: f32, bprs: f32) -> f32 {
+    if !hv.is_finite() || !bprs.is_finite() {
+        // v0.2.610：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.34_f32 } else { 0.24_f32 };
+    // v0.2.610：沿用旧内联左结合 (base * hv) * (1.0 - 0.85 * bprs)，常规有限与旧式逐位一致。
+    let k = 1.0_f32 - 0.85_f32 * bprs;
+    if !k.is_finite() {
+        return 0.0;
+    }
+    let r = (base * hv) * k;
+    if !r.is_finite() {
+        // v0.2.610：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.610：危险操作小按钮（btn_danger）悬停红色柔光 alpha（f32，作为 `pt::a(bad, ...)` 的 alpha 入参）——
+/// 深色基底 0.20 / 浅色基底 0.13，按旧内联左结合 `((if col.dark { 0.20 } else { 0.13 }) * hv) * (1.0 - 0.9 * bprs)` 逐位一致
+/// （to_bits：深 hv=0.5 / bprs=0.5 → 0x3d61_47af；浅 hv=0.5 / bprs=0.5 → 0x3d12_6e97；深 hv=1.0 / bprs=0 → 0x3e4c_cccd；浅 hv=1.0 / bprs=0 → 0x3e05_1eb8；
+/// 深 hv=1.0 / bprs=1.0 → 0x3ca3_d70d；浅 hv=1.0 / bprs=1.0 → 0x3c54_fdf7；有限极值 hv=f32::MAX / bprs=0.5：深 0x7de1_47ae / 浅 0x7d92_6e96，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv / bprs 或中间量 / 结果非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v610_danger_glow_f(dark: bool, hv: f32, bprs: f32) -> f32 {
+    if !hv.is_finite() || !bprs.is_finite() {
+        // v0.2.610：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.20_f32 } else { 0.13_f32 };
+    // v0.2.610：沿用旧内联左结合 (base * hv) * (1.0 - 0.9 * bprs)，常规有限与旧式逐位一致。
+    let k = 1.0_f32 - 0.9_f32 * bprs;
+    if !k.is_finite() {
+        return 0.0;
+    }
+    let r = (base * hv) * k;
+    if !r.is_finite() {
+        // v0.2.610：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -15087,5 +15137,100 @@ mod tests {
         assert_eq!(v609_plug_glow_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v609_plug_glow_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v609_plug_glow_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v610_btn_danger_glow_f_branches() {
+        // ① v610_btn_glow_f：常规 [0, 1] 有限 hv / bprs 与旧内联 `((if col.dark { 0.34 } else { 0.24 }) * hv) * (1.0 - 0.85 * bprs)` 逐位一致（to_bits）。
+        assert_eq!(v610_btn_glow_f(true, 0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v610_btn_glow_f(true, 0.5, 0.5).to_bits(), 0x3dc8_3127);
+        assert_eq!(v610_btn_glow_f(true, 1.0, 0.0).to_bits(), 0x3eae_147b);
+        assert_eq!(v610_btn_glow_f(true, 1.0, 0.5).to_bits(), 0x3e48_3127);
+        assert_eq!(v610_btn_glow_f(true, 1.0, 1.0).to_bits(), 0x3d50_e55e);
+        assert_eq!(v610_btn_glow_f(true, 0.25, 0.25).to_bits(), 0x3d89_1688);
+        assert_eq!(v610_btn_glow_f(true, 0.7, 0.3).to_bits(), 0x3e35_90c1);
+        assert_eq!(v610_btn_glow_f(true, 0.999, 0.4).to_bits(), 0x3e65_8e4a);
+        assert_eq!(v610_btn_glow_f(false, 0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v610_btn_glow_f(false, 0.5, 0.5).to_bits(), 0x3d8d_4fdf);
+        assert_eq!(v610_btn_glow_f(false, 1.0, 0.0).to_bits(), 0x3e75_c28f);
+        assert_eq!(v610_btn_glow_f(false, 1.0, 0.5).to_bits(), 0x3e0d_4fdf);
+        assert_eq!(v610_btn_glow_f(false, 1.0, 1.0).to_bits(), 0x3d13_74bb);
+        assert_eq!(v610_btn_glow_f(false, 0.25, 0.25).to_bits(), 0x3d41_8937);
+        assert_eq!(v610_btn_glow_f(false, 0.7, 0.3).to_bits(), 0x3e00_29f1);
+        assert_eq!(v610_btn_glow_f(false, 0.999, 0.4).to_bits(), 0x3e22_0a15);
+        // 与旧内联逐位对照（有限常规输入）。
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+                for &bprs in &[0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+                    let old = ((if dark { 0.34_f32 } else { 0.24_f32 }) * hv) * (1.0 - 0.85 * bprs);
+                    assert_eq!(v610_btn_glow_f(dark, hv, bprs).to_bits(), old.to_bits());
+                }
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v610_btn_glow_f(true, 4.0, 0.25).to_bits(), 0x3f89_1688);
+        assert_eq!(v610_btn_glow_f(false, 4.0, 0.25).to_bits(), 0x3f41_8937);
+        assert_eq!(v610_btn_glow_f(true, -1.0, 0.5).to_bits(), 0xbe48_3127);
+        assert_eq!(v610_btn_glow_f(false, -1.0, 0.5).to_bits(), 0xbe0d_4fdf);
+        assert_eq!(v610_btn_glow_f(true, f32::MAX, 0.5).to_bits(), 0x7e48_3126);
+        assert_eq!(v610_btn_glow_f(false, f32::MAX, 0.5).to_bits(), 0x7e0d_4fde);
+        assert_eq!(v610_btn_glow_f(true, f32::MIN, 0.5).to_bits(), 0xfe48_3126);
+        assert_eq!(v610_btn_glow_f(false, f32::MIN, 0.5).to_bits(), 0xfe0d_4fde);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v610_btn_glow_f(true, f32::NAN, 0.5).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(false, f32::NAN, 0.5).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(true, 0.5, f32::NAN).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(false, 0.5, f32::NAN).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(true, f32::INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(false, f32::NEG_INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(true, 0.5, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(false, 0.5, f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(v610_btn_glow_f(true, f32::INFINITY, 0.0).to_bits(), 0);
+        // ② v610_danger_glow_f：常规 [0, 1] 有限 hv / bprs 与旧内联 `((if col.dark { 0.20 } else { 0.13 }) * hv) * (1.0 - 0.9 * bprs)` 逐位一致（to_bits）。
+        assert_eq!(v610_danger_glow_f(true, 0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v610_danger_glow_f(true, 0.5, 0.5).to_bits(), 0x3d61_47af);
+        assert_eq!(v610_danger_glow_f(true, 1.0, 0.0).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v610_danger_glow_f(true, 1.0, 0.5).to_bits(), 0x3de1_47af);
+        assert_eq!(v610_danger_glow_f(true, 1.0, 1.0).to_bits(), 0x3ca3_d70d);
+        assert_eq!(v610_danger_glow_f(true, 0.25, 0.25).to_bits(), 0x3d1e_b852);
+        assert_eq!(v610_danger_glow_f(true, 0.7, 0.3).to_bits(), 0x3dd1_4e3c);
+        assert_eq!(v610_danger_glow_f(true, 0.999, 0.4).to_bits(), 0x3e02_f0e0);
+        assert_eq!(v610_danger_glow_f(false, 0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v610_danger_glow_f(false, 0.5, 0.5).to_bits(), 0x3d12_6e97);
+        assert_eq!(v610_danger_glow_f(false, 1.0, 0.0).to_bits(), 0x3e05_1eb8);
+        assert_eq!(v610_danger_glow_f(false, 1.0, 0.5).to_bits(), 0x3d92_6e97);
+        assert_eq!(v610_danger_glow_f(false, 1.0, 1.0).to_bits(), 0x3c54_fdf7);
+        assert_eq!(v610_danger_glow_f(false, 0.25, 0.25).to_bits(), 0x3cce_5603);
+        assert_eq!(v610_danger_glow_f(false, 0.7, 0.3).to_bits(), 0x3d88_0c74);
+        assert_eq!(v610_danger_glow_f(false, 0.999, 0.4).to_bits(), 0x3daa_3924);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+                for &bprs in &[0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+                    let old = ((if dark { 0.20_f32 } else { 0.13_f32 }) * hv) * (1.0 - 0.9 * bprs);
+                    assert_eq!(v610_danger_glow_f(dark, hv, bprs).to_bits(), old.to_bits());
+                }
+            }
+        }
+        assert_eq!(v610_danger_glow_f(true, 4.0, 0.25).to_bits(), 0x3f1e_b852);
+        assert_eq!(v610_danger_glow_f(false, 4.0, 0.25).to_bits(), 0x3ece_5603);
+        assert_eq!(v610_danger_glow_f(true, -1.0, 0.5).to_bits(), 0xbde1_47af);
+        assert_eq!(v610_danger_glow_f(false, -1.0, 0.5).to_bits(), 0xbd92_6e97);
+        assert_eq!(v610_danger_glow_f(true, f32::MAX, 0.5).to_bits(), 0x7de1_47ae);
+        assert_eq!(v610_danger_glow_f(false, f32::MAX, 0.5).to_bits(), 0x7d92_6e96);
+        assert_eq!(v610_danger_glow_f(true, f32::MIN, 0.5).to_bits(), 0xfde1_47ae);
+        assert_eq!(v610_danger_glow_f(false, f32::MIN, 0.5).to_bits(), 0xfd92_6e96);
+        assert_eq!(v610_danger_glow_f(true, f32::NAN, 0.5).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(false, f32::NAN, 0.5).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(true, 0.5, f32::NAN).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(false, 0.5, f32::NAN).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(true, f32::INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(false, f32::NEG_INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(true, 0.5, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v610_danger_glow_f(false, 0.5, f32::NEG_INFINITY).to_bits(), 0);
+        // 有限 bprs = f32::MAX 时 k 为有限负值（未溢出），两函数与旧内联逐位一致。
+        assert_eq!(v610_danger_glow_f(true, 1.0, f32::MAX).to_bits(), 0xfe38_51eb);
+        assert_eq!(v610_danger_glow_f(true, 1.0, f32::MAX).to_bits(), (0.20_f32 * 1.0 * (1.0 - 0.9 * f32::MAX)).to_bits());
+        assert_eq!(v610_btn_glow_f(true, 1.0, f32::MAX).to_bits(), 0xfe93_f7cf);
+        assert_eq!(v610_btn_glow_f(true, 1.0, f32::MAX).to_bits(), (0.34_f32 * 1.0 * (1.0 - 0.85 * f32::MAX)).to_bits());
     }
 }

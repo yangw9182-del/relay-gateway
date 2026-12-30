@@ -69,7 +69,7 @@
 //! - v0.2.605：低风险纯重构（2 处，2026-12-30）—— ① 环形图图例行悬停语义内描边 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v605_donut_row_ring_f`：深色基底 0.34 / 浅色基底 0.24 乘缓动值 lhv，与旧内联 `(if dark { 0.34 } else { 0.24 }) * lhv` 逐位一致（to_bits：深 lhv=0.5 → 0x3e2e147b；浅 lhv=0.5 → 0x3df5c28f；−0.0 入参保持旧式 −0.0 符号位 0x80000000）；lhv 非有限或乘积非有限时归 0.0（有限 lhv 含 f32::MAX 乘积仍有限：深 0x7eae147a / 浅 0x7e75c28e，逐位一致）；② 环形图首行语义底纹淡染 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v605_donut_row_band_f`：深色基底 0.065 / 浅色基底 0.045 乘 `(1.0 - lhv)`，与旧内联 `(if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)` 逐位一致（to_bits：深 lhv=0.0 → 0x3d851eb8、0.5 → 0x3d051eb8、1.0 → 0x00000000；浅 lhv=0.0 → 0x3d3851ec；有限 lhv=f32::MAX 时深 0xfd851eb7 / 浅 0xfd3851eb 逐位一致）；lhv 非有限或乘积非有限时归 0.0。两处均带 `#[test]`，不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.608：低风险纯重构（2 处，2026-12-30）—— ① 明细视图行悬停名称向语义色轻靠混比 alpha（f32，作为 `pt::mix(col.ink, nm_tint, ...)` 的混比入参）抽为纯函数 `v608_name_mix_f`：深色基底 0.22 / 浅色基底 0.16 乘缓动值 hv，与旧内联 `(if dark { 0.22 } else { 0.16 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3de147ae；浅 hv=0.5 → 0x3da3d70a；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7e6147ad / 浅 0x7e23d709，逐位一致）；常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）；② 明细行悬停左侧刻度落影 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参）抽为纯函数 `v608_detail_shadow_f`：深色基底 0.50 / 浅色基底 0.34 乘缓动值 hv，与旧内联 `(if dark { 0.50 } else { 0.34 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3e800000；浅 hv=0.5 → 0x3e2e147b；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7effffff / 浅 0x7eae147a，逐位一致）；常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0。两函数共用测试 `v608_name_mix_f_branches`（mod tests 末尾），不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.607：低风险纯重构（2 处，2026-12-30）—— ① 条形 / 明细视图明细行悬停内描边 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参）抽为纯函数 `v607_detail_ring_f`：深色基底 0.38 / 浅色基底 0.26 乘缓动值 hv，与旧内联 `(if dark { 0.38 } else { 0.26 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3e428f5c；浅 hv=0.5 → 0x3e051eb8；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7ec28f5b / 浅 0x7e851eb7，逐位一致）；常规有限输入逐位一致、退化输入（hv 或乘积非有限）有意加固归 0.0（旧内联直接得 NaN / ±∞）；② 环形图图例行名称悬停向语义色轻靠混比 alpha（f32，作为 `pt::mix(lab_tint, col.ink, ...)` 的混比入参）抽为纯函数 `v607_donut_lab_mix_f`：深色基底 0.20 / 浅色基底 0.16 乘缓动值 lhv，与旧内联 `(if dark { 0.20 } else { 0.16 }) * lhv` 逐位一致（to_bits：深 lhv=0.5 → 0x3dcccccd；浅 lhv=0.5 → 0x3da3d70a；−0.0 保持旧式 0x80000000 符号位；有限 lhv 含 f32::MAX 乘积仍有限：深 0x7e4ccccc / 浅 0x7e23d709，逐位一致）；常规有限输入逐位一致、退化输入（lhv 或乘积非有限）有意加固归 0.0。两函数共用测试 `v607_detail_ring_f_branches`（mod tests 末尾），不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
-//! - v0.2.609：低风险纯重构（2 处，2026-12-30）—— ① 模式轨道未选中项悬停描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v609_mode_ring_f`：深色基底 0.22 / 浅色基底 0.14，按旧内联左结合 `(((if dark { 0.22_f32 } else { 0.14_f32 }) * hv) * (1.0 - mprs))` 逐位一致（to_bits：深 hv=0.5 / mprs=0.5 → 0x3d61_47ae；浅 hv=0.5 / mprs=0.5 → 0x3d0f_5c29；深 hv=1.0 / mprs=0.5 → 0x3de1_47ae；mprs=1.0 → 0x00000000；深 hv=0.5 / mprs=0 → 0x3de1_47ae；浅 hv=0.5 / mprs=0 → 0x3d8f_5c29；有限极值 f32::MAX / 0.5：深 0x7de1_47ad / 浅 0x7d8f_5c28 逐位一致）；常规有限输入逐位一致、退化输入（hv / mprs 或中间量 / 结果非有限）有意加固归 0.0（旧内联直接得 NaN / ±∞）；② 条形 / 明细视图排名行隔行斑马底 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v609_zebra_f`：深色基底 0.036 / 浅色基底 0.018 乘 `(1.0 - hv)`，与旧内联 `(if dark { 0.036 } else { 0.018 }) * (1.0 - hv)` 逐位一致（to_bits：深 hv=0.0 → 0x3d13_74bc；浅 hv=0.0 → 0x3c93_74bc；深 hv=0.5 → 0x3c93_74bc；hv=1.0 → 0x00000000；有限极值 f32::MAX：深 0xfd13_74bb / 浅 0xfc93_74bb，逐位一致）；hv 非有限或中间量 / 乘积非有限时归 0.0（旧内联 NaN 路径直接得 NaN，退化输入有意加固）。两函数共用测试 `v609_mode_ring_f_branches`（mod tests 末尾），不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.610：低风险纯重构（1 处，2026-12-30）—— 「只看失败」开关（calls 卡片）选中态悬停 / 按住玫瑰柔光 alpha（f32，作为 `pt::glow(p, tr, 7, Tone::Rose.c500(), ..., 8)` 的 alpha 入参）抽为纯函数 `v610_fail_rose_glow_f`：深色基底 0.20 / 浅色基底 0.12，按旧内联左结合 `((if dark { 0.20 } else { 0.12 }) * fh) * gk` 逐位一致（to_bits：深 fh=0.5 / gk=0.5 → 0x3d4c_cccd；浅 fh=0.5 / gk=0.5 → 0x3cf5_c28f；深 fh=1.0 / gk=1.0 → 0x3e4c_cccd；浅 fh=1.0 / gk=1.0 → 0x3df5_c28f；深 fh=1.0 / gk=0.65 → 0x3e05_1eb8；浅 fh=1.0 / gk=0.65 → 0x3d9f_be76；深 fh=0.5 / gk=1.0 → 0x3dcc_cccd；浅 fh=0.5 / gk=1.0 → 0x3d75_c28f；有限极值 fh=f32::MAX / gk=0.5：深 0x7dcc_cccc / 浅 0x7d75_c28e，逐位一致）；定义第 3063 行、调用点第 1151 行（1 处）、测试 `v610_fail_rose_glow_f_branches` 第 5503 行（mod tests 末尾，新增 1 个 #[test]：63 → 64）。常规有限输入逐位一致、退化输入有意加固：fh / gk 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1147,7 +1147,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     if hov_a > 0.004 || fprs > 0.004 {
         if on {
             let gk = 1.0 - 0.70 * fprs;
-            pt::glow(p, tr, 7, Tone::Rose.c500(), (if dark { 0.20 } else { 0.12 }) * fh * gk, 8);
+            // v0.2.610：「只看失败」选中态悬停玫瑰柔光 alpha 走纯函数 v610_fail_rose_glow_f（常规逐位一致，非有限回落 0；旧内联 `(if dark { 0.20 } else { 0.12 }) * fh * gk`）。
+            pt::glow(p, tr, 7, Tone::Rose.c500(), v610_fail_rose_glow_f(dark, fh, gk), 8);
             pt::shadow(p, tr, 7, [0, 1], 3, col.shadow_ink(v597_hov_shadow_a(dark, fh, gk)));
         }
         let base_fill = if on {
@@ -3048,6 +3049,27 @@ fn v608_detail_shadow_f(dark: bool, hv: f32) -> f32 {
     let r = base * hv;
     if !r.is_finite() {
         // v0.2.608：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.610：「只看失败」开关（calls 卡片）选中态悬停 / 按住玫瑰柔光 alpha（f32，作为 `pt::glow(..., Tone::Rose.c500(), ..., 8)` 的 alpha 入参）——
+/// 深色基底 0.20 / 浅色基底 0.12，按旧内联左结合 `((if dark { 0.20 } else { 0.12 }) * fh) * gk` 逐位一致
+/// （to_bits：深 fh=0.5 / gk=0.5 → 0x3d4c_cccd；浅 fh=0.5 / gk=0.5 → 0x3cf5_c28f；深 fh=1.0 / gk=1.0 → 0x3e4c_cccd；浅 fh=1.0 / gk=1.0 → 0x3df5_c28f；
+/// 深 fh=1.0 / gk=0.65 → 0x3e05_1eb8；浅 fh=1.0 / gk=0.65 → 0x3d9f_be76；深 fh=0.5 / gk=1.0 → 0x3dcc_cccd；浅 fh=0.5 / gk=1.0 → 0x3d75_c28f；
+/// 有限极值 fh=f32::MAX / gk=0.5：深 0x7dcc_cccc / 浅 0x7d75_c28e，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：fh / gk 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v610_fail_rose_glow_f(dark: bool, fh: f32, gk: f32) -> f32 {
+    if !fh.is_finite() || !gk.is_finite() {
+        // v0.2.610：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.20_f32 } else { 0.12_f32 };
+    // v0.2.610：沿用旧内联左结合 (base * fh) * gk，常规有限与旧式逐位一致。
+    let r = (base * fh) * gk;
+    if !r.is_finite() {
+        // v0.2.610：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -5475,5 +5497,54 @@ mod tests {
         assert_eq!(v609_zebra_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v609_zebra_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v609_zebra_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v610_fail_rose_glow_f_branches() {
+        // v610_fail_rose_glow_f：常规 [0, 1] 有限 fh / gk 与旧内联 `((if dark { 0.20 } else { 0.12 }) * fh) * gk` 逐位一致（to_bits）。
+        assert_eq!(v610_fail_rose_glow_f(true, 0.0, 1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v610_fail_rose_glow_f(true, 0.5, 1.0).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v610_fail_rose_glow_f(true, 1.0, 1.0).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v610_fail_rose_glow_f(true, 0.5, 0.5).to_bits(), 0x3d4c_cccd);
+        assert_eq!(v610_fail_rose_glow_f(true, 1.0, 0.65).to_bits(), 0x3e05_1eb8);
+        assert_eq!(v610_fail_rose_glow_f(true, 0.25, 0.8).to_bits(), 0x3d23_d70b);
+        assert_eq!(v610_fail_rose_glow_f(true, 0.7, 0.3).to_bits(), 0x3d2c_0832);
+        assert_eq!(v610_fail_rose_glow_f(true, 0.999, 0.65).to_bits(), 0x3e04_fca4);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.0, 1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.5, 1.0).to_bits(), 0x3d75_c28f);
+        assert_eq!(v610_fail_rose_glow_f(false, 1.0, 1.0).to_bits(), 0x3df5_c28f);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.5, 0.5).to_bits(), 0x3cf5_c28f);
+        assert_eq!(v610_fail_rose_glow_f(false, 1.0, 0.65).to_bits(), 0x3d9f_be76);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.25, 0.8).to_bits(), 0x3cc4_9ba6);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.7, 0.3).to_bits(), 0x3cce_703b);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.999, 0.65).to_bits(), 0x3d9f_9591);
+        // 与旧内联逐位对照（有限常规输入）。
+        for &dark in &[true, false] {
+            for &fh in &[0.0_f32, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+                for &gk in &[0.0_f32, 0.1, 0.25, 0.3, 0.5, 0.65, 0.8, 1.0] {
+                    let old = ((if dark { 0.20_f32 } else { 0.12_f32 }) * fh) * gk;
+                    assert_eq!(v610_fail_rose_glow_f(dark, fh, gk).to_bits(), old.to_bits());
+                }
+            }
+        }
+        // 超出 [0, 1] 的有限输入与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v610_fail_rose_glow_f(true, 4.0, 0.5).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v610_fail_rose_glow_f(false, 4.0, 0.5).to_bits(), 0x3e75_c28f);
+        assert_eq!(v610_fail_rose_glow_f(true, -1.0, 0.5).to_bits(), 0xbdcc_cccd);
+        assert_eq!(v610_fail_rose_glow_f(false, -1.0, 0.5).to_bits(), 0xbd75_c28f);
+        assert_eq!(v610_fail_rose_glow_f(true, f32::MAX, 0.5).to_bits(), 0x7dcc_cccc);
+        assert_eq!(v610_fail_rose_glow_f(false, f32::MAX, 0.5).to_bits(), 0x7d75_c28e);
+        assert_eq!(v610_fail_rose_glow_f(true, f32::MIN, 0.5).to_bits(), 0xfdcc_cccc);
+        assert_eq!(v610_fail_rose_glow_f(false, f32::MIN, 0.5).to_bits(), 0xfd75_c28e);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v610_fail_rose_glow_f(true, f32::NAN, 1.0).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(false, f32::NAN, 1.0).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(true, 1.0, f32::NAN).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(false, 1.0, f32::NAN).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(true, f32::INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(false, f32::NEG_INFINITY, 0.5).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(true, 0.5, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(false, 0.5, f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(v610_fail_rose_glow_f(true, f32::INFINITY, 1.0).to_bits(), 0);
     }
 }

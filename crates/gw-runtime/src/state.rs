@@ -22,6 +22,7 @@
 //! 抽成纯函数 `v609_series_ts_keep`（定义于 L237，调用点 L959，仅 `[from, bucket]` 闭区间内非零桶
 //! 计入，纯 `u64` 比较逐位一致），新增单测 `v609_series_ts_keep_branches_match_inline_and_edges`
 //! （`#[test]` L2118，函数 L2119）。
+//! v0.2.610：`GroupState::mark_gm_dead` 的过期清理触发阈值判定（`g.len() > 128`）抽成纯函数 `v610_gm_dead_prune_over_cap`（定义于 L247，调用点 L573，0..=128 → false，>= 129 含 `usize::MAX` → true，纯整数比较无溢出，逐位一致），新增单测 `v610_gm_dead_prune_over_cap_branches_match_inline_and_edges`（`#[test]` L2172，函数 L2173）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -237,6 +238,15 @@ fn v608_hot_model_table_over_cap(len: usize) -> bool {
 fn v609_series_ts_keep(ts: u64, from: u64, bucket: u64) -> bool {
     // v0.2.609：0 桶丢弃，仅保留 [from, bucket] 闭区间内的非零桶。
     !(ts == 0 || ts < from || ts > bucket)
+}
+
+/// v0.2.610：`GroupState::mark_gm_dead` 的过期清理触发阈值判定（纯函数）：条数严格大于 128
+/// 时返回 `true`（先 `retain` 清理过期项），0..=128（含恰等 128）返回 `false`。
+/// 与旧内联式 `g.len() > 128` 逐位一致；纯 `usize` 整数比较，不参与任何算术，
+/// 不存在溢出、回绕或非有限值（NaN/Inf）路径。
+fn v610_gm_dead_prune_over_cap(len: usize) -> bool {
+    // v0.2.610：严格大于 128 才触发一次保留清理，恰等 128 不清理。
+    len > 128
 }
 
 impl AcctState {
@@ -559,7 +569,8 @@ impl GroupState {
         }
         let now = now_ms();
         let mut g = self.gm_dead.lock();
-        if g.len() > 128 {
+        // v0.2.610：过期清理触发阈值走纯函数 v610_gm_dead_prune_over_cap（逐位一致）。
+        if v610_gm_dead_prune_over_cap(g.len()) {
             g.retain(|_, u| *u > now);
         }
         g.insert(mk.clone(), now.saturating_add(ttl_secs.saturating_mul(1000)));
@@ -2154,6 +2165,30 @@ mod tests {
                 old,
                 "ts={ts} from={from} bucket={bucket}"
             );
+        }
+    }
+
+    // ---- v0.2.610：mark_gm_dead 的过期清理触发阈值 g.len() > 128 抽成 v610_gm_dead_prune_over_cap ----
+    #[test]
+    fn v610_gm_dead_prune_over_cap_branches_match_inline_and_edges() {
+        use super::v610_gm_dead_prune_over_cap;
+        // 空表与普通小表不触发清理。
+        assert!(!v610_gm_dead_prune_over_cap(0));
+        assert!(!v610_gm_dead_prune_over_cap(1));
+        assert!(!v610_gm_dead_prune_over_cap(127));
+        // 边界：恰等 128 仍不清理（严格大于）。
+        assert!(!v610_gm_dead_prune_over_cap(128));
+        // 超过 128 才触发 retain 清理。
+        assert!(v610_gm_dead_prune_over_cap(129));
+        assert!(v610_gm_dead_prune_over_cap(130));
+        assert!(v610_gm_dead_prune_over_cap(1_000_000));
+        // 极值：usize::MAX 仅参与比较，无溢出。
+        assert!(v610_gm_dead_prune_over_cap(usize::MAX - 1));
+        assert!(v610_gm_dead_prune_over_cap(usize::MAX));
+        // 与旧内联式逐位比对（含边界与极值）。
+        for len in [0usize, 1, 2, 64, 127, 128, 129, 130, 256, 100_000, usize::MAX - 1, usize::MAX] {
+            let old = len > 128;
+            assert_eq!(v610_gm_dead_prune_over_cap(len), old, "len={len}");
         }
     }
 }
