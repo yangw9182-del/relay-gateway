@@ -801,6 +801,7 @@ impl CallSummaryAcc {
         }
         self.sum_ms = self.sum_ms.saturating_add(c.ms);
         self.sum_ttft = self
+            .sum_ttft
             // v0.2.619：首字耗时缺省回落抽离为纯函数 v619_ttft_or_ms（逐位一致）。
             .saturating_add(v619_ttft_or_ms(c.ttft_ms, c.ms));
         self.sum_pt = self.sum_pt.saturating_add(c.prompt_tokens);
