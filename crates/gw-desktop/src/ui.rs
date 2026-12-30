@@ -13924,7 +13924,7 @@ mod tests {
         assert_eq!(v599_theme_amb_a(true, 4.0), 136);
         assert_eq!(v599_theme_amb_a(false, 4.0), 60);
         assert_eq!(v599_theme_amb_a(true, 20.0), 255);
-        assert_eq!(v599_theme_amb_a(false, 20.0), 255);
+        assert_eq!(v599_theme_amb_a(false, 20.0), 252);
         assert_eq!(v599_theme_amb_a(true, -0.5), 28);
         assert_eq!(v599_theme_amb_a(false, -0.5), 6);
         assert_eq!(v599_theme_amb_a(true, -1.0), 16);

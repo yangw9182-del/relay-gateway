@@ -6775,7 +6775,9 @@ mod tests {
         assert_eq!(v599_traffic_rate(0.0, 12.0, f64::MIN_POSITIVE, f64::MAX), 0.0);
         assert_eq!(v599_traffic_rate(0.0, 12.0, 1e300, 1e306), 100.0);
         assert_eq!(v599_traffic_rate(0.0, 12.0, 3e300, 1e306), 100.0);
-        // 商有限但乘积溢出：sum_ok = 1e306、total = 1.0 → 商 1e306 → × 100 = +Inf 回落 0.0（旧式 is_finite 判否同样 0.0）。
-        assert_eq!(v599_traffic_rate(0.0, 12.0, 1.0, 1e306), 0.0);
+        // 商有限但乘积溢出：sum_ok = 1e307、total = 1.0 → 商 1e307 → × 100 = +Inf 回落 0.0（旧式 is_finite 判否同样 0.0）；
+        // sum_ok = 1e306、total = 1.0 → 商 1e306 → × 100 = 1e308 仍有限 → 夹 100.0。
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 1.0, 1e307), 0.0);
+        assert_eq!(v599_traffic_rate(0.0, 12.0, 1.0, 1e306), 100.0);
     }
 }

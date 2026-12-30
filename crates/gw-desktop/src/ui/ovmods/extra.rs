@@ -59,7 +59,7 @@
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 环形图图例行 / 明细行悬停顶部高光 alpha 抽为纯函数 `v596_hov_hl_a`：常规（t 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 14.0 } else { light }) * t).round() as u8` 逐位不变（环形图例 light=60.0：深色 1.0 → 14、0.5 → 7；浅色 1.0 → 60、0.5 → 30；明细行 light=70.0：浅色 1.0 → 70、0.5 → 35）；`t` 非有限或乘积极限时保持旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；浅色明细行 t=4.0 → 280 封顶 255）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.598：低风险纯重构（1 处，2026-12-30）—— 概览链接悬停柔底 alpha（`accent_soft` 字节）抽为纯函数 `v598_link_soft_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 38.0 } else { 24.0 }) * hv).round() as u8` 逐位不变（深色：0.0 → 0；0.1 → 4；0.25 → 10（9.5 half-away-from-zero）；0.5 → 19；0.7 → 27；0.999 → 38；1.0 → 38；4.0 → 152；7.0 → 255；浅色：0.1 → 2；0.25 → 6；0.5 → 12；0.7 → 17；0.999 → 24；1.0 → 24；4.0 → 96；7.0 → 168）；hv 非有限或乘积非有限时沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255；如深色 1.5 → 57、11.0 → 255、−1.0 → 0；浅色 1.5 → 36）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 概览链接悬停落影与「只看失败」按住阴影 alpha 抽为纯函数 `v597_hov_shadow_a`：常规（e / k 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用左结合 `(((if dark { 0.30_f32 } else { 0.09_f32 }) * e * k) * 255.0).round() as u8` 逐位不变（深色满值 77、浅色满值 23；深色 0.5 → 38、浅色 0.5 → 11；深色 e=1 k=0.35 → 27、浅色 → 8）；e 或 k 非有限、或乘积极限溢出 / NaN 时返回 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式 saturating cast 为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
-//! - v0.2.599：低风险纯重构（3 处，2026-12-30）—— ① 模式轨道未选中项 / 「只看失败」未选中态按住时向 ink 轻压的混比抽为纯函数 `v599_press_mix_f`：深色基底 0.07、浅色基底 0.045，乘按压缓动值 mprs / fprs（`pt::mix(..., base * mprs)` 混比），常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3d0f5c29；浅色 0.5 → 0x3cb851ec）；mprs / fprs 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0（常规有限逐位一致、退化输入有意加固：不再向混色传入 NaN / inf）。② 「只看失败」选中态底色中玫瑰强调色混比抽为纯函数 `v599_failonly_rose_f`：深色 0.16 + 0.06 * fprs、浅色 0.10 + 0.05 * fprs，常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3e428f5c；浅色 0.5 → 0x3e000000）；fprs 非有限或结果 / 增量乘积非有限时归 0（退化输入有意加固「按住不加深」，常规有限逐位一致）。③ 最近调用（calls）行悬停左侧刻度光晕 alpha 抽为纯函数 `v599_row_glow_a`：深色基底 0.55、浅色基底 0.34，`base * rhv` 直接作为 `pt::glow` 的 f32 alpha 送入（不再做 `round() as u8` 饱和转换）；与旧内联 `(if dark { 0.55_f32 } else { 0.34_f32 }) * rhv` 在常规有限输入下逐位一致（to_bits：深色 0.5 → 0x3e8ccccd、浅色 0.5 → 0x3e2e147b）；非有限 rhv 或乘积非有限时沿用旧内联 f32 语义（NaN → NaN、+∞ → +∞、−∞ → −∞，原样透传）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.599：低风险纯重构（4 处，2026-12-30）—— ① 模式轨道未选中悬停底 / 「只看失败」未选中悬停底 / 链接悬停柔光三处强调色混比抽为纯函数 `v599_accent_mix_f`：深色基底 0.10、浅色基底 0.06，乘缓动值 hv（调用 `pt::mix(..., base * hv)` 或 `base * hv * press_k`），常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3d4ccccd；浅色 0.5 → 0x3cf5c28f）；hv 非有限（NaN / ±∞）时归 0（base < 1，有限 hv 的乘积不会溢出，f32::MAX 与旧式逐位一致）；退化输入有意加固：不再向混色传入 NaN / inf。② 模式轨道未选中项 / 「只看失败」未选中态按住时向 ink 轻压的混比抽为纯函数 `v599_press_mix_f`：深色基底 0.07、浅色基底 0.045，乘按压缓动值 mprs / fprs，常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3d0f5c29；浅色 0.5 → 0x3cb851ec）；mprs / fprs 非有限（NaN / ±∞）时归 0（f32::MAX 等有限输入与旧式逐位一致）；退化输入有意加固。③ 「只看失败」选中态底色中玫瑰强调色混比抽为纯函数 `v599_failonly_rose_f`：深色 0.16 + 0.06 * fprs、浅色 0.10 + 0.05 * fprs，常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3e428f5c；浅色 0.5 → 0x3e000000）；fprs 非有限时归 0（有限 f32::MAX 的结果仍有限，与旧式逐位一致）；结果非有限守卫仅作兜底。④ 最近调用（calls）行悬停左侧刻度光晕 alpha 抽为纯函数 `v599_row_glow_a`：深色基底 0.55、浅色基底 0.34，`base * rhv` 直接作为 `pt::glow` 的 f32 alpha 送入（不做 `round() as u8` 饱和转换）；与旧内联 `(if dark { 0.55_f32 } else { 0.34_f32 }) * rhv` 在常规有限输入下逐位一致（to_bits：深色 0.5 → 0x3e8ccccd、浅色 0.5 → 0x3e2e147b）；非有限 rhv 沿旧内联 f32 语义（NaN → NaN、+∞ → +∞、−∞ → −∞，原样透传）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -2675,7 +2675,7 @@ fn v598_link_soft_a(dark: bool, hv: f32) -> u8 {
 /// v0.2.599：深 / 浅主题悬停强调色混比（f32）—— 深色基底 0.10、浅色基底 0.06，乘缓动值 hv。
 /// 与旧内联 `(if dark { 0.10_f32 } else { 0.06_f32 }) * hv` 在常规有限输入下逐位一致（用于 `pt::mix` 混比，并经
 /// 模式轨道未选中悬停底 / 「只看失败」未选中悬停底 / 链接悬停柔光 `base * hv * press_k` 三处调用）。
-/// hv 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0：常规有限逐位一致、退化输入有意加固（不再向混色传入 NaN / inf）。
+/// hv 非有限（NaN / ±∞）时归 0（base < 1，有限 hv 的乘积不会溢出；乘积非有限守卫仅作兜底）：常规有限逐位一致、退化输入有意加固（不再向混色传入 NaN / inf）。
 fn v599_accent_mix_f(dark: bool, hv: f32) -> f32 {
     if !hv.is_finite() {
         return 0.0;
@@ -2700,7 +2700,7 @@ fn v599_row_glow_a(dark: bool, rhv: f32) -> f32 {
 /// v0.2.599：按住态向 ink 轻压的混比（f32）—— 深色基底 0.07、浅色基底 0.045，乘按压缓动值（mprs / fprs）。
 /// 与旧内联 `(if dark { 0.07_f32 } else { 0.045_f32 }) * mprs` 在常规有限输入下逐位一致（用于 `pt::mix` 混比，
 /// 模式轨道未选中项按住底与「只看失败」未选中态按住底两处调用）。
-/// 缓动值非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0：常规有限逐位一致、退化输入有意加固（不再向混色传入 NaN / inf）。
+/// 缓动值非有限（NaN / ±∞）时归 0（base < 1，有限 hv 的乘积不会溢出；乘积非有限守卫仅作兜底）：常规有限逐位一致、退化输入有意加固（不再向混色传入 NaN / inf）。
 fn v599_press_mix_f(dark: bool, hv: f32) -> f32 {
     if !hv.is_finite() {
         return 0.0;
@@ -2715,7 +2715,7 @@ fn v599_press_mix_f(dark: bool, hv: f32) -> f32 {
 
 /// v0.2.599：「只看失败」选中态底色玫瑰强调色混比（f32）—— 深色 0.16 + 0.06 * fprs、浅色 0.10 + 0.05 * fprs
 /// （f32::round 无关；左结合 `base + gain * fprs`）。与旧内联在常规有限输入（fprs 为 [0, 1] 按压缓动）下逐位一致。
-/// fprs 非有限或结果非有限（如 f32::MAX）时归 0：退化输入有意加固为「不加深」（旧式 +∞ 会溢出为 inf 混色）。
+/// fprs 非有限（NaN / ±∞）时归 0（有限 f32::MAX 的结果仍有限，与旧内联逐位一致；结果非有限守卫仅作兜底）：退化输入有意加固为「不加深」（旧式 +∞ 会溢出为 inf 混色）。
 fn v599_failonly_rose_f(dark: bool, fprs: f32) -> f32 {
     if !fprs.is_finite() {
         return 0.0;
@@ -4225,9 +4225,19 @@ mod tests {
         assert_eq!(v599_accent_mix_f(false, f32::INFINITY), 0.0);
         assert_eq!(v599_accent_mix_f(true, f32::NEG_INFINITY), 0.0);
         assert_eq!(v599_accent_mix_f(false, f32::NEG_INFINITY), 0.0);
-        assert_eq!(v599_accent_mix_f(true, f32::MAX), 0.0);
-        assert_eq!(v599_accent_mix_f(false, f32::MAX), 0.0);
-        assert_eq!(v599_accent_mix_f(true, 1.0e38_f32), 0.0);
+        // f32::MAX / 1.0e38 仍为有限值：base < 1 的乘积不会溢出，与旧内联逐位一致（仅 ±∞ 等非有限输入归 0）。
+        assert_eq!(
+            v599_accent_mix_f(true, f32::MAX).to_bits(),
+            (0.10_f32 * f32::MAX).to_bits()
+        );
+        assert_eq!(
+            v599_accent_mix_f(false, f32::MAX).to_bits(),
+            (0.06_f32 * f32::MAX).to_bits()
+        );
+        assert_eq!(
+            v599_accent_mix_f(true, 1.0e38_f32).to_bits(),
+            (0.10_f32 * 1.0e38_f32).to_bits()
+        );
     }
 
     #[test]
@@ -4292,9 +4302,19 @@ mod tests {
         assert_eq!(v599_press_mix_f(false, f32::INFINITY), 0.0);
         assert_eq!(v599_press_mix_f(true, f32::NEG_INFINITY), 0.0);
         assert_eq!(v599_press_mix_f(false, f32::NEG_INFINITY), 0.0);
-        assert_eq!(v599_press_mix_f(true, f32::MAX), 0.0);
-        assert_eq!(v599_press_mix_f(false, f32::MAX), 0.0);
-        assert_eq!(v599_press_mix_f(true, 1.0e38_f32), 0.0);
+        // f32::MAX / 1.0e38 仍为有限值：base < 1 的乘积不会溢出，与旧内联逐位一致（仅 ±∞ 等非有限输入归 0）。
+        assert_eq!(
+            v599_press_mix_f(true, f32::MAX).to_bits(),
+            (0.07_f32 * f32::MAX).to_bits()
+        );
+        assert_eq!(
+            v599_press_mix_f(false, f32::MAX).to_bits(),
+            (0.045_f32 * f32::MAX).to_bits()
+        );
+        assert_eq!(
+            v599_press_mix_f(true, 1.0e38_f32).to_bits(),
+            (0.07_f32 * 1.0e38_f32).to_bits()
+        );
     }
 
     #[test]
@@ -4319,7 +4339,14 @@ mod tests {
         assert_eq!(v599_failonly_rose_f(false, f32::INFINITY), 0.0);
         assert_eq!(v599_failonly_rose_f(true, f32::NEG_INFINITY), 0.0);
         assert_eq!(v599_failonly_rose_f(false, f32::NEG_INFINITY), 0.0);
-        assert_eq!(v599_failonly_rose_f(true, f32::MAX), 0.0);
-        assert_eq!(v599_failonly_rose_f(false, f32::MAX), 0.0);
+        // f32::MAX 为有限值：base + gain * MAX 仍有限，与旧内联逐位一致。
+        assert_eq!(
+            v599_failonly_rose_f(true, f32::MAX).to_bits(),
+            (0.16_f32 + 0.06_f32 * f32::MAX).to_bits()
+        );
+        assert_eq!(
+            v599_failonly_rose_f(false, f32::MAX).to_bits(),
+            (0.10_f32 + 0.05_f32 * f32::MAX).to_bits()
+        );
     }
 }
