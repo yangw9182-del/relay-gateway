@@ -54,6 +54,7 @@
 //! - v0.2.615：百分比一位小数取整 `(v * 10.0).round() / 10.0`（`route_fail_fields` 与 `/api/stats.routes` 的 `r1` 两处同式内联）抽离为纯函数 `v615_round_tenth(v: f64) -> f64`（定义 L280，调用 L845、L1543）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX * 10` 溢出）回落 `0.0`，`-0.0` 保留符号；测试 `v615_round_tenth_branches_match_inline_and_edges`（`#[test]` L10427，函数 L10428），累计 81 → 82。
 //! - v0.2.616：展示用三位小数取整 `(v * 1000.0).round() / 1000.0`（`/api/explain` 的 `r.score` 与各因子 `mul` 两处同式内联）抽离为纯函数 `v616_round3(v: f64) -> f64`（定义 L297，调用 L5600、L5607）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX` / `f64::MIN` × 1000 溢出）回落 `0.0`，`-0.0` 与 `-0.0004` 保留符号；测试 `v616_round3_branches_match_inline_and_edges`（`#[test]` L10492，函数 L10493），累计 82 → 83。
 //! - v0.2.617：`nearest_rank_pct` 的近邻秩位置 `p / 100.0 * n as f64` 抽离为纯函数 `v617_pct_rank_pos(p: f64, n: usize) -> f64`（定义 L366，调用 L356，位于 `nearest_rank_pct` 内）；有限常规输入与旧内联逐位一致（含 ±0 符号），NaN/±Inf 或结果非有限回落 `0.0`（调用方仍保留 `p.is_nan() || p <= 0.0` 与 `p >= 100.0` 守卫）；测试 `v617_pct_rank_pos_branches_match_inline_and_edges`（`#[test]` L10567，函数 L10568），累计 83 → 84。
+//! - v0.2.618：`CallSummaryAcc::add` 的 gen_tps 累计步 `self.sum_tps += c.gen_tps as f64` 与非有限冻结回落 `if !self.sum_tps.is_finite() { self.sum_tps = f64::MAX / 2.0; }` 抽离为纯函数 `v618_sum_tps_step(sum: f64, sample: f32) -> f64`（定义 L384，调用 L806）；有限常规输入与旧内联逐位一致（含 ±0 符号），任一输入非有限或相加溢出 ±Inf 回落 `f64::MAX / 2.0`；测试 `v618_sum_tps_step_branches_match_inline_and_edges`（`#[test]` L10613，函数 L10614），累计 84 → 85。
 
 use std::collections::HashMap;
 
@@ -372,6 +373,20 @@ fn v617_pct_rank_pos(p: f64, n: usize) -> f64 {
         r
     } else {
         0.0
+    }
+}
+
+/// v0.2.618：`CallSummaryAcc::add` 的 gen_tps 累计步 `self.sum_tps += c.gen_tps as f64`
+/// 及非有限冻结回落 `if !self.sum_tps.is_finite() { self.sum_tps = f64::MAX / 2.0; }`
+/// 抽离为纯函数（`sum` 为当前累计，`sample` 为样本 f32 值）。
+/// 常规有限输入与旧内联式逐位一致（含 ±0 符号保留）；任一输入非有限或相加溢出 ±Inf
+/// 时回落 `f64::MAX / 2.0`（调用方旧内联同样冻结到该有限值）。
+fn v618_sum_tps_step(sum: f64, sample: f32) -> f64 {
+    let next = sum + sample as f64;
+    if next.is_finite() {
+        next
+    } else {
+        f64::MAX / 2.0
     }
 }
 
@@ -785,12 +800,10 @@ impl CallSummaryAcc {
             // v0.2.504：仅统计有限正值，NaN/Inf 不得污染 gen_tps_avg（旧行为会整个变 NaN）。
             if c.gen_tps.is_finite() && c.gen_tps > 0.0 {
                 self.tps_n = self.tps_n.saturating_add(1);
-                self.sum_tps += c.gen_tps as f64;
                 // v0.2.507：f32::MAX 级别的极端样本累加可能溢出到 +Inf，导致均值变 null；
                 // 溢出后冻结在仍为有限值的累计上，保证 gen_tps_avg 恒为有限数字。
-                if !self.sum_tps.is_finite() {
-                    self.sum_tps = f64::MAX / 2.0;
-                }
+                // v0.2.618：累计与非有限冻结抽离为纯函数 v618_sum_tps_step（逐位一致）。
+                self.sum_tps = v618_sum_tps_step(self.sum_tps, c.gen_tps);
             }
             if c.recovered {
                 self.recovered_n = self.recovered_n.saturating_add(1);
@@ -10594,5 +10607,49 @@ mod tests {
         // 调用点口径：nearest_rank_pct 仍按原分位取值。
         assert_eq!(super::nearest_rank_pct(&[10, 20, 30, 40], 50.0), 20);
         assert_eq!(super::nearest_rank_pct(&[10, 20, 30, 40], 100.0), 40);
+    }
+
+    // ---- v0.2.618：gen_tps 累计与非有限冻结抽离 v618_sum_tps_step ----
+    #[test]
+    fn v618_sum_tps_step_branches_match_inline_and_edges() {
+        use super::v618_sum_tps_step;
+
+        // 常规有限值：sum + sample as f64。
+        assert_eq!(v618_sum_tps_step(20.0, 2.5).to_bits(), 0x4036_8000_0000_0000u64);
+        assert_eq!(v618_sum_tps_step(0.0, 12.5).to_bits(), 0x4029_0000_0000_0000u64);
+        assert_eq!(v618_sum_tps_step(1.0, 0.25).to_bits(), 0x3ff4_0000_0000_0000u64);
+        // ±0 符号：-0 加 -0 得 -0，其余归 +0。
+        assert_eq!(v618_sum_tps_step(-0.0, 0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v618_sum_tps_step(0.0, -0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v618_sum_tps_step(-0.0, -0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极值（仅单点断言，无循环溢出乘加）。
+        assert_eq!(v618_sum_tps_step(f64::MAX, 0.0).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(f64::MAX, f32::MAX).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(f64::MIN, -f32::MAX).to_bits(), 0xffef_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(f64::MIN_POSITIVE, f32::MIN_POSITIVE).to_bits(), 0x3810_0000_0000_0000u64);
+        assert_eq!(v618_sum_tps_step(0.0, f32::MAX).to_bits(), 0x47ef_ffff_e000_0000u64);
+        // 非有限输入：回落 f64::MAX / 2.0。
+        assert_eq!(v618_sum_tps_step(f64::INFINITY, 2.5).to_bits(), 0x7fdf_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(1.0, f32::NAN).to_bits(), 0x7fdf_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(f64::NAN, 1.0).to_bits(), 0x7fdf_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(f64::INFINITY, 1.0).to_bits(), 0x7fdf_ffff_ffff_ffffu64);
+        assert_eq!(v618_sum_tps_step(f64::NEG_INFINITY, 1.0).to_bits(), 0x7fdf_ffff_ffff_ffffu64);
+        // 与旧内联式循环对照（有限常规值）。
+        for &(sum, sample) in &[
+            (20.0_f64, 2.5_f32),
+            (0.0, 12.5),
+            (1.0, 0.25),
+            (-0.0, -0.0),
+            (100.0, 33.5),
+            (1e300, 1.5),
+            (f64::MIN_POSITIVE, 1.1754944e-38_f32),
+        ] {
+            let mut old = sum;
+            old += sample as f64;
+            if !old.is_finite() {
+                old = f64::MAX / 2.0;
+            }
+            assert_eq!(v618_sum_tps_step(sum, sample).to_bits(), old.to_bits(), "sum={sum} sample={sample}");
+        }
     }
 }

@@ -77,6 +77,7 @@
 //! - v0.2.615：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章悬停顶部受光高光 alpha（f32，作为 `pt::top_hl(p, br, 7, dark, ...)` 的 alpha 入参）抽为纯函数 `v615_ckb_top_f`：固定基底 0.40 加 0.35 乘缓动值 k，按旧内联 `0.40 + 0.35 * k` 逐位一致（to_bits：k=0.0 → 0x3ecc_cccd；k=0.5 → 0x3f13_3333；k=1.0 → 0x3f40_0000；−0.0 得旧式基底 0x3ecc_cccd 逐位一致；有限极值 k=f32::MAX → 0x7eb3_3332 / k=f32::MIN → 0xfeb3_3332，乘积仍有限，逐位一致）；定义第 3224 行、调用点第 1564 行（1 处）、测试 `v615_ckb_top_f_branches` 第 5808 行（fn 第 5809 行）（mod tests 末尾，新增 1 个 #[test]：68 → 69）。常规有限输入逐位一致、退化输入有意加固：k 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.616：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）未选中态悬停描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v616_fail_ring_f`：固定基底 0.42 乘缓动值 fh，按旧内联 `0.42 * fh` 逐位一致（to_bits：fh=0.0 → 0x0000_0000；fh=0.1 → 0x3d2c_0831；fh=0.25 → 0x3dd7_0a3d；fh=0.5 → 0x3e57_0a3d；fh=0.7 → 0x3e96_872b；fh=0.999 → 0x3ed6_d330；fh=1.0 → 0x3ed7_0a3d；−0.0 保持旧式 0x8000_0000 符号位；有限极值 fh=f32::MAX → 0x7ed7_0a3c / fh=f32::MIN → 0xfed7_0a3c，乘积仍有限，逐位一致）；定义第 3225 行、调用点第 1171 行（1 处）、测试 `v616_fail_ring_f_branches` 第 5861 行（fn 第 5862 行）（mod tests 末尾，新增 1 个 #[test]：69 → 70）。常规有限输入逐位一致、退化输入有意加固：fh 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.617：低风险纯重构（1 处，2026-12-31）—— 未选中模式项悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, ir, pt::R_SMALL, dark, ...)` 的 alpha 入参）抽为纯函数 `v617_mode_top_f`：固定基底 0.45 乘缓动值 hv，按旧内联 `0.45 * hv` 逐位一致（to_bits：hv=0.0 → 0x0000_0000；hv=0.1 → 0x3d38_51eb；hv=0.25 → 0x3de6_6666；hv=0.5 → 0x3e66_6666；hv=0.7 → 0x3ea1_47ae；hv=0.999 → 0x3ee6_2b6b；hv=1.0 → 0x3ee6_6666；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX → 0x7ee6_6665 / hv=f32::MIN → 0xfee6_6665，乘积仍有限，逐位一致）；定义第 3267 行、调用点第 207 行（1 处）、测试 `v617_mode_top_f_branches` 第 5915 行（fn 第 5916 行）（mod tests 末尾，新增 1 个 #[test]：70 → 71）。常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.618：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章（ckb_fx 悬停）柔光外扩 alpha（f32，作为 `pt::glow(p, rr, 7, fg, ..., 6)` 的 alpha 入参）抽为纯函数 `v618_ckb_glow_f`：固定基底 0.16 乘悬停 / 按压合成系数 k，按旧内联 `0.16 * k` 逐位一致（to_bits：k=0.5 → 0x3da3_d70a；k=1.0 → 0x3e23_d70a；−0.0 保持旧式 0x8000_0000 符号位；有限极值 k=f32::MAX → 0x7e23_d709 / k=f32::MIN → 0xfe23_d709，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：k 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 3289 行、调用点第 1565 行（1 处）、测试 `v618_ckb_glow_f_branches` 第 5969 行（fn 第 5970 行）（mod tests 末尾，新增 1 个 #[test]：71 → 72）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1560,7 +1561,8 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let fg = if dark { tone.c500() } else { tone.c600() };
             // 柔光外扩 1px：只加外圈光晕、不盖住徽章内文字；描边 / 顶部高光叠在徽章边框上，按压微收 0.6px。
             let rr = br.expand(1.0 - 1.6 * prs);
-            pt::glow(p, rr, 7, fg, 0.16 * k, 6);
+            // v0.2.618：脚注徽章悬停柔光 alpha 走纯函数 v618_ckb_glow_f（常规逐位一致，非有限回落 0）。
+            pt::glow(p, rr, 7, fg, v618_ckb_glow_f(k), 6);
             // v0.2.613：脚注徽章悬停描边 alpha 走纯函数 v613_ckb_ring_f（常规逐位一致，非有限回落 0）。
             p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, pt::a(fg, v613_ckb_ring_f(k))), StrokeKind::Inside);
             // v0.2.553：脚注徽章悬停顶高光改按主题深浅（dark）取值，深色下与其余徽章受光一致。
@@ -3273,6 +3275,26 @@ fn v617_mode_top_f(hv: f32) -> f32 {
     let r = 0.45_f32 * hv;
     if !r.is_finite() {
         // v0.2.617：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.618：签到概览脚注徽章（ckb_fx 悬停）柔光外扩 alpha（f32，作为 `pt::glow(p, rr, 7, fg, ..., 6)` 的 alpha 入参）——
+/// 固定基底 0.16 乘悬停 / 按压合成系数 k，按旧内联 `0.16 * k` 逐位一致
+/// （to_bits：k=0.0 → 0x0000_0000；k=0.1 → 0x3c83_126f；k=0.25 → 0x3d23_d70a；k=0.5 → 0x3da3_d70a；
+/// k=0.7 → 0x3de5_6041；k=0.999 → 0x3e23_ad19；k=1.0 → 0x3e23_d70a；−0.0 保持旧式 0x8000_0000 符号位；
+/// 有限极值 k=f32::MAX → 0x7e23_d709 / k=f32::MIN → 0xfe23_d709，乘积仍有限，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：k 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）。
+fn v618_ckb_glow_f(k: f32) -> f32 {
+    if !k.is_finite() {
+        // v0.2.618：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.618：基底乘合成系数，与旧内联逐位一致。
+    let r = 0.16_f32 * k;
+    if !r.is_finite() {
+        // v0.2.618：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -5942,5 +5964,37 @@ mod tests {
         assert_eq!(v617_mode_top_f(f32::NAN).to_bits(), 0);
         assert_eq!(v617_mode_top_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v617_mode_top_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v618_ckb_glow_f_branches() {
+        use super::v618_ckb_glow_f;
+        // v618_ckb_glow_f：常规 [0, 1] 有限 k 与旧内联 `0.16 * k` 逐位一致（to_bits）。
+        assert_eq!(v618_ckb_glow_f(0.0_f32).to_bits(), 0x0000_0000);
+        assert_eq!(v618_ckb_glow_f(0.1_f32).to_bits(), 0x3c83_126f);
+        assert_eq!(v618_ckb_glow_f(0.25_f32).to_bits(), 0x3d23_d70a);
+        assert_eq!(v618_ckb_glow_f(0.5_f32).to_bits(), 0x3da3_d70a);
+        assert_eq!(v618_ckb_glow_f(0.7_f32).to_bits(), 0x3de5_6041);
+        assert_eq!(v618_ckb_glow_f(0.999_f32).to_bits(), 0x3e23_ad19);
+        assert_eq!(v618_ckb_glow_f(1.0_f32).to_bits(), 0x3e23_d70a);
+        // −0.0 入参：保持旧式 −0.0 符号位 0x8000_0000。
+        assert_eq!(v618_ckb_glow_f(-0.0).to_bits(), 0x8000_0000);
+        // 与旧内联逐位对照（有限常规输入，不含会触发溢出的极值）。
+        for &k in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+            let old = 0.16_f32 * k;
+            assert_eq!(v618_ckb_glow_f(k).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 的有限 k 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v618_ckb_glow_f(4.0).to_bits(), 0x3f23_d70a);
+        assert_eq!(v618_ckb_glow_f(-1.0).to_bits(), 0xbe23_d70a);
+        assert_eq!(v618_ckb_glow_f(1e38).to_bits(), 0x7d40_97ce);
+        assert_eq!(v618_ckb_glow_f(-1e38).to_bits(), 0xfd40_97ce);
+        assert_eq!(v618_ckb_glow_f(f32::MAX).to_bits(), 0x7e23_d709);
+        assert_eq!(v618_ckb_glow_f(f32::MIN).to_bits(), 0xfe23_d709);
+        assert_eq!(v618_ckb_glow_f(f32::MIN_POSITIVE).to_bits(), 0x0014_7ae1);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v618_ckb_glow_f(f32::NAN).to_bits(), 0);
+        assert_eq!(v618_ckb_glow_f(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v618_ckb_glow_f(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

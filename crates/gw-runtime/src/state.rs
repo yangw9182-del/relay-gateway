@@ -30,6 +30,7 @@
 //! - v0.2.615：`v578_health_factor_of` / `v579_smoothed_rate_lap` 的负计数归零守卫 `if v > 0.0 { v } else { 0.0 }`（两函数各对 `ok`/`fail` 共 4 处同式）抽离为纯函数 `v615_positive_or_zero(v: f64) -> f64`（定义 L297，调用 L108、L109、L131、L132）；正有限值原样、±0/负数回落 +0.0，NaN/±Inf 回落 +0.0（调用方仍保留 `is_finite` 前置守卫），逐位一致；测试 `v615_positive_or_zero_branches_match_inline_and_edges`（`#[test]` L2445，函数 L2446），累计 44 → 45。
 //! - v0.2.616：`v578_health_factor_of` 的健康比率 `(ok - fail) / ok.max(1.0)` 抽离为纯函数 `v616_health_ratio(ok: f64, fail: f64) -> f64`（定义 L309，调用 L113）；有限常规输入与旧内联逐位一致，任一输入非有限或结果非有限回落 `0.0`（随后 `v614_health_curve(0.0)` 仍为中性 `0.5`，与调用方旧回落同值）；测试 `v616_health_ratio_branches_match_inline_and_edges`（`#[test]` L2501，函数 L2502），累计 45 → 46。
 //! - v0.2.617：`v579_smoothed_rate_lap` 的平滑比率 `num / den` 抽离为纯函数 `v617_lap_rate(num: f64, den: f64) -> f64`（定义 L148，调用 L142）；有限常规输入（`den > 0.0`）与旧内联逐位一致（含 ±0 符号），任一输入非有限、`den <= 0.0` 或结果非有限回落中性 `0.6`（与调用方旧回落同值）；测试 `v617_lap_rate_branches_match_inline_and_edges`（`#[test]` L2568，函数 L2569），累计 46 → 47。
+//! - v0.2.618：`v579_smoothed_rate_lap` 的拉普拉斯分母 `ok + fail + 3.0` 抽离为纯函数 `v618_lap_denom(ok: f64, fail: f64) -> f64`（定义 L165，调用 L138）；有限常规输入与旧内联逐位一致（运算顺序不变，含 ±0 与溢出 +Inf），任一输入非有限回落 `f64::NAN`（调用方已保留 `is_finite` 前置守卫并先行返回中性 0.6）；测试 `v618_lap_denom_branches_match_inline_and_edges`（`#[test]` L2626，函数 L2627），累计 47 → 48。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -134,7 +135,8 @@ fn v579_smoothed_rate_lap(ok: f64, fail: f64) -> f64 {
     let ok = v615_positive_or_zero(ok);
     let fail = v615_positive_or_zero(fail);
     let num = ok + 1.8;
-    let den = ok + fail + 3.0;
+    // v0.2.618：拉普拉斯分母抽离为纯函数 v618_lap_denom（逐位一致）。
+    let den = v618_lap_denom(ok, fail);
     if !num.is_finite() || !den.is_finite() || den <= 0.0 {
         return 0.6;
     }
@@ -155,6 +157,16 @@ fn v617_lap_rate(num: f64, den: f64) -> f64 {
     } else {
         0.6
     }
+}
+
+/// v0.2.618：`v579_smoothed_rate_lap` 的拉普拉斯分母 `ok + fail + 3.0` 抽离为纯函数。
+/// 有限常规输入与旧内联式 `ok + fail + 3.0` 逐位一致（运算顺序不变）；
+/// 任一输入非有限时回落 `f64::NAN`（调用方已保留 `is_finite` 前置守卫并先行返回 0.6）。
+fn v618_lap_denom(ok: f64, fail: f64) -> f64 {
+    if !ok.is_finite() || !fail.is_finite() {
+        return f64::NAN;
+    }
+    ok + fail + 3.0
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -2608,5 +2620,42 @@ mod tests {
         // 调用方口径：平滑成功率常规值不变，NaN 回落 0.6。
         assert_eq!(super::v579_smoothed_rate_lap(0.0, 0.0).to_bits(), 0x3fe3_3333_3333_3333u64);
         assert_eq!(super::v579_smoothed_rate_lap(f64::NAN, 0.0).to_bits(), 0x3fe3_3333_3333_3333u64);
+    }
+
+    // ---- v0.2.618：拉普拉斯分母抽离 v618_lap_denom ----
+    #[test]
+    fn v618_lap_denom_branches_match_inline_and_edges() {
+        use super::v618_lap_denom;
+
+        // 常规有限值：ok + fail + 3.0。
+        assert_eq!(v618_lap_denom(0.0, 0.0).to_bits(), 0x4008_0000_0000_0000u64);
+        assert_eq!(v618_lap_denom(3.0, 1.0).to_bits(), 0x401c_0000_0000_0000u64);
+        assert_eq!(v618_lap_denom(1.0, 2.0).to_bits(), 0x4018_0000_0000_0000u64);
+        assert_eq!(v618_lap_denom(-0.0, -0.0).to_bits(), 0x4008_0000_0000_0000u64);
+        // 极值。
+        assert_eq!(v618_lap_denom(f64::MIN_POSITIVE, 0.0).to_bits(), 0x4008_0000_0000_0000u64);
+        assert_eq!(v618_lap_denom(f64::MAX, 0.0).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v618_lap_denom(f64::MAX, f64::MAX).to_bits(), 0x7ff0_0000_0000_0000u64);
+        assert_eq!(v618_lap_denom(0.0, f64::MIN_POSITIVE).to_bits(), 0x4008_0000_0000_0000u64);
+        // 非有限输入回落 NaN（调用方已先行返回中性 0.6）。
+        assert!(v618_lap_denom(f64::NAN, 1.0).is_nan());
+        assert!(v618_lap_denom(1.0, f64::NAN).is_nan());
+        assert!(v618_lap_denom(f64::INFINITY, 1.0).is_nan());
+        assert!(v618_lap_denom(1.0, f64::INFINITY).is_nan());
+        assert!(v618_lap_denom(f64::NEG_INFINITY, 1.0).is_nan());
+        // 与旧内联式循环对照（有限值）。
+        for &(ok, fail) in &[
+            (0.0_f64, 0.0_f64),
+            (-0.0, -0.0),
+            (1.0, 2.0),
+            (3.0, 1.0),
+            (10.0, 2.0),
+            (7.0, 5.0),
+            (f64::MIN_POSITIVE, 0.0),
+            (f64::MAX, 0.0),
+        ] {
+            let old = ok + fail + 3.0;
+            assert_eq!(v618_lap_denom(ok, fail).to_bits(), old.to_bits(), "ok={ok} fail={fail}");
+        }
     }
 }

@@ -45,6 +45,7 @@
 //! - v0.2.615：`RouteStrategy::SpeedFirst` / `Fastest` 排序的延迟取值链 `caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX)`（`la`/`lb` 两处同式）抽离为纯函数 `v615_latency_or_max(v: Option<f64>) -> f64`（定义 L247，调用 L2253、L2254）；`None`/±0/负数/NaN/-Inf 回落 `f64::MAX`，正有限值与 +Inf 原样，逐位一致；测试 `v615_latency_or_max_branches_match_inline_and_edges`（`#[test]` L5793，函数 L5794），累计 75 → 76。
 //! - v0.2.616：单次请求墙钟上限秒数 `if is_trae { 135 } else { 90 }` 抽离为纯函数 `v616_wall_secs(is_trae: bool) -> u64`（定义 L254，调用 L2190）；`true`（Hertz/途远 UA）→ 135，其余 → 90，纯 bool 分支、无算术、无溢出、无非有限值路径；测试 `v616_wall_secs_branches_match_inline_and_edges`（`#[test]` L5842，函数 L5843），累计 76 → 77。
 //! - v0.2.617：`RouteStrategy::Pace` 的每账号日均消耗 `ctx.hist.day_used(gid) as f64 / n` 抽离为纯函数 `v617_pace_per_account(used: f64, n: f64) -> f64`（定义 L267，调用 L2305）；有限常规输入与旧内联逐位一致（含 ±0 符号与除 ±0 的 ±Inf），任一输入非有限或结果 NaN 回落 `0.0`（调用方 `n >= 1` 不触发）；测试 `v617_pace_per_account_branches_match_inline_and_edges`（`#[test]` L5875，函数 L5876），累计 77 → 78。
+//! - v0.2.618：`RouteStrategy::Weight` 的 speed 缺省权重回落 `snap.group(gid).and_then(|g| g.cfg.speed).unwrap_or(1.0)` 抽离为纯函数 `v618_weight_default(speed: Option<f64>) -> f64`（定义 L284，调用 L2366）；`None` 回落 `1.0`，`Some(v)` 按位原样返回（含 ±0 / 负数 / 极值 / NaN / ±Inf），与旧式逐位一致；测试 `v618_weight_default_branches_match_inline_and_edges`（`#[test]` L5930，函数 L5931），累计 78 → 79。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -274,6 +275,14 @@ fn v617_pace_per_account(used: f64, n: f64) -> f64 {
     } else {
         r
     }
+}
+
+/// v0.2.618：`RouteStrategy::Weight` 的 `group_weights` 缺省权重 `1.0` 抽离为纯函数。
+/// 旧内联式 `.unwrap_or_else(|| snap.group(gid).and_then(|g| g.cfg.speed).unwrap_or(1.0))`
+/// 中 speed 缺省分支的 `1.0`；`Some(v)` 原样返回（含 ±0 / 负数 / NaN / ±Inf 按位保留），
+/// `None` 回落 `1.0`（与旧式逐位一致，无非有限输入回落改写）。
+fn v618_weight_default(speed: Option<f64>) -> f64 {
+    speed.unwrap_or(1.0)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2353,7 +2362,8 @@ pub async fn relay_any(
                                 .get(gid)
                                 .copied()
                                 .or_else(|| snap.group(gid).and_then(|g| g.cfg.weight))
-                                .unwrap_or_else(|| snap.group(gid).and_then(|g| g.cfg.speed).unwrap_or(1.0))
+                                // v0.2.618：speed 缺省权重回落抽离为纯函数 v618_weight_default（逐位一致）。
+                                .unwrap_or_else(|| v618_weight_default(snap.group(gid).and_then(|g| g.cfg.speed)))
                         };
                         wt(b).total_cmp(&wt(a)).then_with(|| a.cmp(b))
                     });
@@ -5913,6 +5923,45 @@ mod tests {
         ] {
             let old = used / n;
             assert_eq!(v617_pace_per_account(used, n).to_bits(), old.to_bits(), "used={used} n={n}");
+        }
+    }
+
+    // ---- v0.2.618：Weight speed 缺省权重回落抽离 v618_weight_default ----
+    #[test]
+    fn v618_weight_default_branches_match_inline_and_edges() {
+        use super::v618_weight_default;
+
+        // Some(v) 原样按位返回（含 ±0 / 非有限值，旧式 unwrap_or 同样不改写）。
+        assert_eq!(v618_weight_default(Some(1.0)).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(0.0)).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(-0.0)).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(0.25)).to_bits(), 0x3fd0_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(2.5)).to_bits(), 0x4004_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(f64::MIN_POSITIVE)).to_bits(), 0x0010_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(f64::MAX)).to_bits(), 0x7fef_ffff_ffff_ffffu64);
+        assert_eq!(v618_weight_default(Some(f64::MIN)).to_bits(), 0xffef_ffff_ffff_ffffu64);
+        // None 回落 1.0。
+        assert_eq!(v618_weight_default(None).to_bits(), 0x3ff0_0000_0000_0000u64);
+        // 非有限值按位保留（Some 内 NaN/±Inf 旧 unwrap_or 同样原样返回）。
+        assert_eq!(v618_weight_default(Some(f64::INFINITY)).to_bits(), 0x7ff0_0000_0000_0000u64);
+        assert_eq!(v618_weight_default(Some(f64::NEG_INFINITY)).to_bits(), 0xfff0_0000_0000_0000u64);
+        assert!(v618_weight_default(Some(f64::NAN)).is_nan());
+        // 与旧内联式循环对照（含 None 与有限值）。
+        for &v in &[
+            None,
+            Some(0.0_f64),
+            Some(-0.0),
+            Some(1.0),
+            Some(0.25),
+            Some(2.5),
+            Some(3.25),
+            Some(f64::MIN_POSITIVE),
+            Some(f64::MAX),
+            Some(f64::MIN),
+            Some(f64::INFINITY),
+        ] {
+            let old = v.unwrap_or(1.0);
+            assert_eq!(v618_weight_default(v).to_bits(), old.to_bits(), "v={v:?}");
         }
     }
 }

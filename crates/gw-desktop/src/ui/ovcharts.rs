@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.618：图表第一百二十二轮低风险打磨（复核 v0.2.617 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.617 未回退：v617_empty_grid_a（现 L5309）仍在原位、行为不变，调用表达式未变（现 L4269）；
+//! - 环形图（donut）非悬停段压暗系数抽成纯函数 v618_donut_dim_ca（L5333，调用点 L3125），替换旧内联
+//!   `let dim_amt = if dark { 0.50 } else { 0.58 }; let ca = 1.0 - dim_amt * any_hw * (1.0 - hw)`；
+//!   深色 dim_amt 0.50、浅色 0.58 先乘 any_hw 再乘 (1 − hw) 后 1 − 乘积，次序与旧内联一致；常规有限逐位一致；
+//!   any_hw / hw 非有限、中间乘积 / 乘积 / 1 − 乘积非有限回落 1.0（不压暗，旧式 NaN 透传、溢出 ±Inf 负透明度）。
+//! - 新增测试 1 个 v618_donut_dim_ca_branches（#[test] L9118 / fn L9119），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 106 -> 107。
 //! v0.2.617：图表第一百二十一轮低风险打磨（复核 v0.2.616 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.616 未回退：v616_axis_c_a（现 L5278）仍在原位、行为不变，调用表达式未变（现 L965）；
 //! - 空态背景极淡网格透明度抽成纯函数 v617_empty_grid_a（L5302，调用点 L4262），替换旧内联
@@ -3114,8 +3121,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             // 压暗段在 obsidian / midnight 等极暗底上仍保有可辨的语义色，不与底环轨混成一片；浅色保持 0.42）。
             // v0.2.523 / v0.2.524 注释勘误：expr `1 − dim_amt·any_hw·(1 − hw)` 是 ca 乘子，dim_amt 即「被压暗段亮度下调幅度」
             // （深色下调 0.50 → 完全悬停其它段时保留 0.50 亮度；浅色下调 0.58 → 保留 0.42 亮度，与 v0.2.519 描述一致）。数值不变。
-            let dim_amt = if dark { 0.50 } else { 0.58 };
-            let ca = 1.0 - dim_amt * any_hw * (1.0 - hw);
+            // v0.2.618：非悬停段压暗系数走纯函数 v618_donut_dim_ca（常规有限输入逐位一致；非有限回落 1.0 不压暗）。
+            let ca = v618_donut_dim_ca(dark, any_hw, hw);
             let step_n = donut_step_n(from, to);
             let mut pts = Vec::with_capacity(step_n + 1);
             for k in 0..=step_n {
@@ -5316,6 +5323,37 @@ fn v617_empty_grid_a(dark: bool, boost: f32) -> f32 {
     // v0.2.617：再与 0.075 取小，结果非有限回落 0.075。
     let m = p.min(0.075f32);
     if m.is_finite() { m } else { 0.075f32 }
+}
+
+/// v0.2.618：环形图（donut）非悬停段压暗系数（纯逻辑，便于退化 / 非有限输入回归）——
+/// 深色 dim_amt = 0.50、浅色 0.58；常规先乘 dim_amt × any_hw 再乘 (1 − hw)，最后 1 − 乘积
+/// （与旧内联 `let dim_amt = if dark { 0.50 } else { 0.58 }; let ca = 1.0 - dim_amt * any_hw * (1.0 - hw)` 次序逐项对应）；
+/// any_hw / hw 非有限、中间乘积 / 乘积 / 1 − 乘积非有限回落 1.0（不压暗；旧式 NaN 透传进 pt::a、溢出得 ±Inf 负透明度）；
+/// 常规有限（含 any_hw = 0 或 hw = 1 恒 1.0、±0.0、越界 hw、1e38 / f32::MAX 有限乘积、f32::MIN_POSITIVE）与旧内联逐位一致。
+fn v618_donut_dim_ca(dark: bool, any_hw: f32, hw: f32) -> f32 {
+    // v0.2.618：any_hw 非有限回落 1.0（不压暗）。
+    if !any_hw.is_finite() {
+        return 1.0f32;
+    }
+    let dim_amt = if dark { 0.50f32 } else { 0.58f32 };
+    // v0.2.618：先乘 dim_amt × any_hw，乘积非有限回落 1.0。
+    let p = dim_amt * any_hw;
+    if !p.is_finite() {
+        return 1.0f32;
+    }
+    // v0.2.618：因子 (1 − hw) 非有限回落 1.0。
+    let q = 1.0f32 - hw;
+    if !q.is_finite() {
+        return 1.0f32;
+    }
+    // v0.2.618：再乘 (1 − hw)，乘积非有限回落 1.0。
+    let t = p * q;
+    if !t.is_finite() {
+        return 1.0f32;
+    }
+    // v0.2.618：1 − 乘积，结果非有限回落 1.0。
+    let ca = 1.0f32 - t;
+    if ca.is_finite() { ca } else { 1.0f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9072,6 +9110,73 @@ mod tests {
             for dark in [false, true] {
                 let old = if dark { (0.050f32 * boost).min(0.075f32) } else { 0.042f32 };
                 assert_eq!(v617_empty_grid_a(dark, boost).to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v618_donut_dim_ca_branches() {
+        use super::v618_donut_dim_ca;
+        // v618_donut_dim_ca：旧内联 `let dim_amt = if dark { 0.50 } else { 0.58 }; let ca = 1.0 - dim_amt * any_hw * (1.0 - hw)`
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固（非有限 / 中间溢出回落 1.0 不压暗）：
+        // 深色：1.0 / 0.0 → 0.5（0x3f00_0000）；1.0 / 1.0 → 1.0（0x3f80_0000）；0.5 / 0.0 → 0.75（0x3f40_0000）；
+        // 0.5 / 0.5 → 0.875（0x3f60_0000）；0.0 / 0.0 → 1.0（0x3f80_0000）；0.0 / 0.25 → 1.0（0x3f80_0000）；
+        // 1.0 / 0.25 → 0.625（0x3f20_0000）；0.0 / 1.0 → 1.0（0x3f80_0000）；
+        // 1e38 / 1.0 → 1 − 0.5×1e38（0xfe16_7699，饱和 −5e37，有限，与旧内联逐位一致）；
+        // 1.0 / 1e38 → 1 − 0.5×(1 − 1e38)（0x7e16_7699）；1.0 / f32::MIN → 0xfeff_ffff；
+        // 1e38 / −1e38 / f32::MAX 同号 / f32::MAX 异号：乘积溢出 ±Inf → 回落 1.0（0x3f80_0000）；
+        // f32::MIN_POSITIVE / 0.0 → 1 − 0.5×MIN_POSITIVE 舍入回 1.0（0x3f80_0000）。
+        // 浅色：1.0 / 0.0 → 0.42（0x3ed7_0a3e）；1.0 / 1.0 → 1.0（0x3f80_0000）；0.5 / 0.0 → 0.71（0x3f35_c290）；
+        // 0.0 / 0.0 → 1.0（0x3f80_0000）；1.0 / 0.25 → 0.565（0x3f10_a3d7）；1.0 / 2.0 → 1.58（0x3fca_3d70）；
+        // 1.0 / −1.0 → −0.16（0xbe23_d708，旧内联同值，有限透传）。
+        assert_eq!(v618_donut_dim_ca(true, 1.0, 0.0).to_bits(), 0x3f00_0000);
+        assert_eq!(v618_donut_dim_ca(true, 1.0, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, 0.5, 0.0).to_bits(), 0x3f40_0000);
+        assert_eq!(v618_donut_dim_ca(true, 0.5, 0.5).to_bits(), 0x3f60_0000);
+        assert_eq!(v618_donut_dim_ca(true, 0.0, 0.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, 0.0, 0.25).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, 1.0, 0.25).to_bits(), 0x3f20_0000);
+        assert_eq!(v618_donut_dim_ca(true, 0.0, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(false, 1.0, 0.0).to_bits(), 0x3ed7_0a3e);
+        assert_eq!(v618_donut_dim_ca(false, 1.0, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(false, 0.5, 0.0).to_bits(), 0x3f35_c290);
+        assert_eq!(v618_donut_dim_ca(false, 0.0, 0.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(false, 1.0, 0.25).to_bits(), 0x3f10_a3d7);
+        assert_eq!(v618_donut_dim_ca(false, 1.0, 2.0).to_bits(), 0x3fca_3d70);
+        assert_eq!(v618_donut_dim_ca(false, 1.0, -1.0).to_bits(), 0xbe23_d708);
+        // ±0.0 组合：any_hw = ±0.0 或 hw = ±0.0 常规得 1.0 / 0.5 / 0.42 等与旧内联逐位一致。
+        assert_eq!(v618_donut_dim_ca(true, 0.0, -0.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, -0.0, 0.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(false, -0.0, 0.0).to_bits(), 0x3f80_0000);
+        // 极值与溢出：有限乘积透传（旧内联逐位一致），溢出 ±Inf / NaN 回落 1.0。
+        assert_eq!(v618_donut_dim_ca(true, 1e38, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, 1e38, 0.0).to_bits(), 0xfe16_7699);
+        assert_eq!(v618_donut_dim_ca(true, 1e38, -1e38).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, f32::MAX, f32::MAX).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, f32::MAX, f32::MIN).to_bits(), 0x3f80_0000);
+        assert_eq!(v618_donut_dim_ca(true, 1.0, 1e38).to_bits(), 0x7e16_7699);
+        assert_eq!(v618_donut_dim_ca(true, 1.0, f32::MIN).to_bits(), 0xfeff_ffff);
+        assert_eq!(v618_donut_dim_ca(true, f32::MIN_POSITIVE, 0.0).to_bits(), 0x3f80_0000);
+        // 非有限输入（NaN / ±Inf）一律回落 1.0（0x3f80_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v618_donut_dim_ca(true, v, 0.0).to_bits(), 0x3f80_0000);
+            assert_eq!(v618_donut_dim_ca(false, v, 0.5).to_bits(), 0x3f80_0000);
+            assert_eq!(v618_donut_dim_ca(true, 1.0, v).to_bits(), 0x3f80_0000);
+        }
+        // 循环对照旧内联：常规有限 any_hw / hw ∈ [0.0, 1.0] 步进 0.125，深 / 浅逐位一致。
+        let mut i = 0u32;
+        while i <= 8 {
+            let any_hw = i as f32 * 0.125;
+            let mut j = 0u32;
+            while j <= 8 {
+                let hw = j as f32 * 0.125;
+                for dark in [false, true] {
+                    let dim_amt = if dark { 0.50f32 } else { 0.58f32 };
+                    let old = 1.0f32 - dim_amt * any_hw * (1.0f32 - hw);
+                    assert_eq!(v618_donut_dim_ca(dark, any_hw, hw).to_bits(), old.to_bits());
+                }
+                j += 1;
             }
             i += 1;
         }

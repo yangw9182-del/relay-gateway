@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.618：图表第一百二十二轮低风险打磨（复核 v0.2.617 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.617 未回退：v617_health_base_top（现 L3097）仍在原位、行为不变，调用表达式未变（现 L4703）；
+//! - health 行「失活 / 异常」差值抽成纯函数 v618_health_down（L3120，调用点 L4517 / L4526），替换旧内联
+//!   `(groups - alive).max(0.0)` 与 `(pool_total - pool_alive).max(0.0)`（均为 f64，转 f32 后走新函数）；
+//!   常规有限逐位一致，负差夹 0（−0.0 归 +0.0），total / alive 非有限或差值溢出回落 0.0；
+//! - 新增测试 1 个 v618_health_down_branches（#[test] L8633 / fn L8634），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 102 -> 103。
 //! v0.2.617：图表第一百二十一轮低风险打磨（复核 v0.2.616 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.616 未回退：v616_kpi_vfont_sz（现 L3075）仍在原位、行为不变，调用表达式未变（现 L1535）；
 //! - health 环形视图顶部环区基准高度抽成纯函数 v617_health_base_top（L3091，调用点 L4675），替换旧内联
@@ -3106,6 +3112,26 @@ fn v617_health_base_top(show_small: bool, tight: bool, ring_txt_h: f32) -> f32 {
     if h.is_finite() { h } else { 63.0f32 }
 }
 
+/// v0.2.618：health 行「失活 / 异常」差值（纯逻辑，便于退化 / 非有限输入回归）——
+/// 常规 max(total − alive, 0.0)（与旧内联 `(total - alive).max(0.0)` 逐项对应，含 −0.0 差归 +0.0）；
+/// total / alive 任一非有限、差值非有限或结果非有限回落 0.0（旧式 total = +Inf / alive = −Inf 得 +Inf 假失活数、
+/// total = −Inf / alive = +Inf 得 −Inf 经 max 回落 0、NaN 经 f32::max 回落 0，新函数对 ±Inf 统一回落 0.0）；
+/// 常规有限（含 total = alive 差 0、alive > total 负差夹 0、±0.0、f32::MAX / MIN 反向相减得 f32::MAX）与旧内联逐位一致。
+fn v618_health_down(total: f32, alive: f32) -> f32 {
+    // v0.2.618：total / alive 非有限回落 0.0。
+    if !total.is_finite() || !alive.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.618：先相减，差值非有限回落 0.0。
+    let d = total - alive;
+    if !d.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.618：负差夹 0（−0.0 归 +0.0），结果非有限回落 0.0。
+    let m = d.max(0.0f32);
+    if m.is_finite() { m + 0.0f32 } else { 0.0f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4487,7 +4513,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 );
             }
             let site_tone = if site_ratio >= 85.0 { Tone::Green.c500() } else if site_ratio >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
-            let site_off = (groups - alive).max(0.0);
+            // v0.2.618：失活 / 异常差值走纯函数 v618_health_down（常规有限输入逐位一致；非有限回落 0.0）。
+            let site_off = v618_health_down(groups as f32, alive as f32);
             rows.push(
                 ch::Row::new("站点存活率", site_ratio, format!("{site_ratio:.0}%"), site_tone)
                     .with_pct(site_tone)
@@ -4495,7 +4522,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     .with_hint(format!("存活 {} 站 · 失活 {} 站 / 共 {} 站", fmt_compact(alive), fmt_compact(site_off), fmt_compact(groups))),
             );
             let proxy_tone = if proxy_health >= 85.0 { Tone::Green.c500() } else if proxy_health >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
-            let pool_down = (pool_total - pool_alive).max(0.0);
+            // v0.2.618：失活 / 异常差值走纯函数 v618_health_down（常规有限输入逐位一致；非有限回落 0.0）。
+            let pool_down = v618_health_down(pool_total as f32, pool_alive as f32);
             rows.push(
                 ch::Row::new("出口健康度", proxy_health, format!("{proxy_health:.0}%"), proxy_tone)
                     .with_pct(proxy_tone)
@@ -8599,6 +8627,47 @@ mod tests {
                 assert_eq!(v617_health_base_top(show_small, tight, ring_txt_h).to_bits(), old.to_bits());
             }
             i += 1;
+        }
+    }
+
+    #[test]
+    fn v618_health_down_branches() {
+        use super::v618_health_down;
+        // v618_health_down：旧内联 `(total - alive).max(0.0)`（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限 / 差值溢出回落 0.0）：
+        // 12 − 10 → 2（0x4000_0000）；10 − 10 → 0（0x0000_0000）；8 − 10 → 0（0x0000_0000，负差夹 0）；
+        // 0.0 / 0.0 与 ±0.0 组合 → +0.0（0x0000_0000，−0.0 差归 +0.0）；
+        // 1e38 − (−1e38) → 2e38（0x7f16_7699）；f32::MIN（−MAX）− 0.0 → 负差夹 0（0x0000_0000）；
+        // f32::MAX − 0.0 → +f32::MAX（0x7f7f_ffff）；f32::MAX − f32::MAX → 0（0x0000_0000）；
+        // f32::MIN_POSITIVE − 0.0 → 2^-126（0x0080_0000）；f32::MIN_POSITIVE − f32::MIN_POSITIVE → 0（0x0000_0000）。
+        assert_eq!(v618_health_down(12.0, 10.0).to_bits(), 0x4000_0000);
+        assert_eq!(v618_health_down(10.0, 10.0).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(8.0, 10.0).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(-0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(0.0, -0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(0.0, f32::MIN_POSITIVE).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(f32::MIN_POSITIVE, 0.0).to_bits(), 0x0080_0000);
+        assert_eq!(v618_health_down(1e38, -1e38).to_bits(), 0x7f16_7699);
+        assert_eq!(v618_health_down(f32::MIN, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(f32::MAX, f32::MAX).to_bits(), 0x0000_0000);
+        assert_eq!(v618_health_down(f32::MAX, 0.0).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v618_health_down(f32::MIN_POSITIVE, f32::MIN_POSITIVE).to_bits(), 0x0000_0000);
+        // 极值溢出：f32::MIN − f32::MAX = −Inf → 回落 0.0（旧式 f32::max 亦回落 0.0，逐位一致）。
+        assert_eq!(v618_health_down(f32::MIN, f32::MAX).to_bits(), 0x0000_0000);
+        // 非有限输入（NaN / ±Inf）一律回落 +0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v618_health_down(v, 1.0).to_bits(), 0x0000_0000);
+            assert_eq!(v618_health_down(1.0, v).to_bits(), 0x0000_0000);
+            assert_eq!(v618_health_down(v, v).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：常规有限 total / alive ∈ {0, 1, 3, 7, 12, 50}，逐位一致（含负差夹 0）。
+        for total in [0.0f32, 1.0, 3.0, 7.0, 12.0, 50.0] {
+            for alive in [0.0f32, 1.0, 3.0, 7.0, 12.0, 50.0] {
+                let old = (total - alive).max(0.0f32);
+                let old_bits = if old == 0.0f32 { 0.0f32.to_bits() } else { old.to_bits() };
+                assert_eq!(v618_health_down(total, alive).to_bits(), old_bits);
+            }
         }
     }
 }
