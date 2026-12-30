@@ -71049,4 +71049,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.720.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`ec4869ab589f922fe37ca13f22759e4253b59234`（tree `fb15787e6d7c8313ceb3f31ac46b2603ac0f0179`）；标签 `v0.2.617`（annotated tag 对象 `6a8e4039a567090ac75046dc9addc7e018008112`）。
+- GitHub Actions：CI run `52838184382` — build 成功（success），产物已发布。
+- Release `504514968`：
+  - `RelayGateway-v0.2.617-Setup.exe`：15453772 B（asset id 974061934）。
+  - `relay-gateway-v0.2.617-windows-x64.zip`：36146188 B（asset id 974061920）。
+- 本机安装：旧进程 pid 17808（子进程 14568,10048）→ 新进程 pid 7316，WorkingSet 177.6（首采）；seed 后 253.9 MB，窗口句柄 7537896，端口 8790 监听；health 版本 `0.2.617`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 7537896、CPU 采样 可见 4.5 / 最小化 0.3 / 恢复 4.7）。
+- 日志最近 400 行：0 条异常。Python 进程 3080 proxy_app.py（pythonw）存活；2536 smart_gateway.py / 2592 gateway_watchdog.py / 5576 codearts_bridge.py 8789 / 1284 ra220/B/watch0647.py / 9084 -c 脚本 / 2344 python -X utf8 - 会话 / 18120 q_watch_ok_1228.py / 17428 _reg_nv.py / 15088 _ck_retry_impl_20261226.py / 9144 _checkin_round.py 存活（本轮未对这些 pid 做任何停止动作）；本轮安装只结束旧 relay-gateway 进程（旧 pid 17808，子进程 14568,10048），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52838184382`，build 任务 success）完成；测试按 #[test] 计数 gw-api 396（relay 78）/ gw-runtime 481 普通 + 11 tokio（subscriptions 11 / workbuddy 9），以 CI 日志为准；本地未复测。
+- 截图 `screen267.png`（1600×1000，已收回托盘）：雅白云母浅色主题，Rust 引擎在线 v0.2.617，连续运行 6 分 09 秒，监听 127.0.0.1:8790，模块管理 14。控制总览：服务运行中 / 号池 全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-?????a822 / 快速自检 测速出口 热重载 签到中心。核心指标五项关键计数：活跃站点 1.2 万 / 2.0 万，启用 2.0 万站，存活率 57%；托管账号 1.4 万（跨全部分组池自动轮换）；可用模型 3,230（支持多站点模糊别名路由）；代理出口 3,935（库存 24 万，国内 0 节点）；今日签到 0 / 2.8 万（普通约 1799 亿 tok，今日 +0）。请求吞吐趋势：按分钟统计成功 / 失败请求数，30 分钟折线视图，读数条 成功率 100% / 失败率 0% / 峰值 2 (05:10) / P95 桶 2 / 活跃均值 2/桶 / 活跃桶 4/30，曲线在 05:09 至 05:12 附近有一段峰值 2 的平台，底部 成功率 100.0% / 失败率 0% / 共 8 次 / 活跃均值 2/桶 / 最新点 05:14，05:02 附近悬停提示无请求。健康度与出口分布：环形视图 成功 100%，通配兜底 已启用，代理作用域 国内，签到异常 无异常；活跃代理地区 Top 5 GB / 未知 / US / ID / NL，1,405 / 506 / 484 / 249 / 125。底部 站点分级 与 热门调度 面板局部可见。无回归。
+- 本版内容（§4.720.2）：A 图表：ovcharts.rs 634597 -> 640273 B 9000 -> 9080 行（105 -> 106 测试），新增 v617_empty_grid_a；ovmods.rs 621779 -> 627922 B 8523 -> 8604 行（101 -> 102 测试），新增 v617_health_base_top。B 子页面：ui.rs 985431 -> 990000 B 15659 -> 15713 行（71 -> 72 测试），新增 v617_infocard_top_f；ovmods extra.rs 420016 -> 424375 B 5892 -> 5946 行（70 -> 71 测试），新增 v617_mode_top_f。C 后端：gw-api src/admin.rs 426579 -> 429774 B 10547 -> 10598 行（83 -> 84 测试），新增 v617_pct_rank_pos；gw-api src/relay.rs 282788 -> 286639 B 5855 -> 5918 行（77 -> 78 测试），新增 v617_pace_per_account；gw-runtime src/state.rs 122388 -> 126056 B 2554 -> 2612 行（46 -> 47 测试），新增 v617_lap_rate；gw-runtime src/proxy.rs 154427 -> 158094 B 3601 -> 3668 行（33 -> 34 测试），新增 v617_positive_finite_secs。
+- 安装后 exe：26054144 B 2026-12-31 05:01:34 sha256 40442DEAEE3063E6DFEAACC4B9B4AEC8B5C5E110A9E8A6577F3A912119EF00DF。
