@@ -70745,4 +70745,16 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.712.4 发布与验收
 
-（待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`11133c8f71635b9ab9eab45cc67fa7ede752d3fc`（tree `caeb40d12b6badb25d216373efa7d507519baf3c`）；标签 `v0.2.609`（annotated tag 对象 `8a1d5dbe8ca24caa88d6d3fb56cb30b5f91d69ad`）。
+- GitHub Actions：CI run `52772525788` — build 成功（success），产物已发布。
+- Release `504080056`：
+  - `RelayGateway-v0.2.609-Setup.exe`：15453344 B（asset id 972278122）。
+  - `relay-gateway-v0.2.609-windows-x64.zip`：36145453 B（asset id 972278121）。
+- 本机安装：旧进程 pid 14964（子进程 15608,16056）→ 新进程 pid 12840，WorkingSet 177.6（首采）；seed 后 48.7 MB，窗口句柄 14288180，端口 8790 监听；health 版本 `0.2.609`。
+- 签到状态：sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0。
+- `verify_0331.py`：0 FAIL（worker_alive true、已安装插件 10/10、MCP 工具正常、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、`UI_CSS_HAS_HIDDEN_STOP False`、HWND 14288180、CPU 采样 可见 3.8 / 最小化 0.3 / 恢复 0.8）。
+- 日志最近 400 行：0 条异常。Python 进程 3080 proxy_app.py（pythonw）存活；2536 smart_gateway.py / 2592 gateway_watchdog.py / 5576 codearts_bridge.py 8789 / 1284 ra220/B/watch0647.py / 9084 检查脚本 / 2344 会话脚本 / 1592 q_watch_ok_1228.py / 14836 _ck_retry_impl_20261226.py / 15604 _auto_topup.py / 12456 _auto_topup_chunk.py 存活（本轮未对这些 pid 做任何停止动作）；本轮安装只结束旧 relay-gateway 进程（旧 pid 14964，子进程 15608,16056），未干扰任何 Python / 无关 node 进程（OpenCode / Codex 客户端走 8787），未开启 GW_CHECKIN_AUTO，未修改 8787 数据目录与配置。
+- 本机按用户要求（2026-12-27 00:53）不执行任何 cargo 编译 / 检查 / 测试，编译、测试与打包全部由云端 GitHub Actions CI（run `52772525788`，build 任务 success）完成；测试按 #[test] 计数 gw-api 380（relay 70）/ gw-runtime 465 普通 + 11 tokio（subscriptions 11 / workbuddy 9），以 CI 日志为准；本地未复测。
+- 截图 `screen259.png`（1600×1000，已收回托盘）：运行概览页，雅白云母浅色主题，Rust 引擎在线 v0.2.609（连续运行 6 分 21 秒，监听 127.0.0.1:8790），模块管理 14；控制总览 服务运行中 / 号池 全部 / 接入地址 http://127.0.0.1:8790/v1 / 入口密钥 sk-gw-•••••a822 / 快捷按钮 快速自检 测速出口 热重载 签到中心；核心指标 活跃站点 1.2 万 / 2.0 万（启用 2.0 万站、存活率 57%）/ 托管账号 1.4 万 / 可用模型 3,230 / 代理出口 3,934（库存 24 万、国内 0 节点）/ 今日签到 0 / 2.8 万（普通约 1799 亿 tok、今日 +0）；请求吞吐趋势 30 分钟：成功率 100% / 失败率 0% / 峰值 3 (22:56) / P95 桶 3 / 活跃均值 2/桶 / 活跃桶 4/30，共 8 次，最新点 22:59；成功率 100.0% / 失败率 0% / 共 8 次 / 活跃均值 2/桶；健康度与出口分布 100% 成功率，通配兜底 已启用、代理作用域 国内、签到异常 无异常；活跃代理地区 Top 5 GB 1,405 / 未知 505 / US 484 / ID 249 / NL 125；无回归。
+- 本版内容（§4.712.2）：A 图表：ovcharts.rs 582297 -> 595863 B 8456 行（96 -> 98 测试），新增 v609_vbar_top_read_a 与 v609_donut_tick_a；ovmods.rs 576794 -> 584464 B 8014 行（92 -> 94 测试），新增 v609_track_fill_k 与 v609_pill_avail。B 子页面：ui.rs 929051 -> 939395 B 15091 行（63 -> 64 测试），新增 v609_spec_hov_fill_f 与 v609_plug_glow_f；ovmods extra.rs 376918 -> 388082 B 5479 行（62 -> 63 测试），新增 v609_mode_ring_f 与 v609_zebra_f。C 后端：gw-api src/admin.rs 398681 -> 401879 B 10112 行（75 -> 76 测试），新增 v609_recent_checkin_ts；gw-api src/relay.rs 258505 -> 260983 B 5504 行（69 -> 70 测试），新增 v609_nonempty_event_name；gw-runtime src/proxy.rs 124973 -> 127756 B 3143 行（25 -> 26 测试），新增 v609_pool_line_skip；gw-runtime src/state.rs 95160 -> 98174 B 2159 行（38 -> 39 测试），新增 v609_series_ts_keep。
+- 安装后 exe：26053120 B 2026-12-30 22:51:26 sha256 7E9C78A23D2887F650E674D3368213289330345FF3AE720D627690EC70A52C66。
