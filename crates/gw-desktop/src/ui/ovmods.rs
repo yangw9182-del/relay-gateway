@@ -1,4 +1,16 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.604：图表第一百零八轮低风险打磨（复核 v0.2.603 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.603 未回退：v603_kpi_glow_a（L2594）与 v603_kpi_edge_k（L2610）仍在原位、行为不变，两处调用点未变；
+//! - 顶栏英雄区三枚胶囊描边还原 alpha 混合权重抽成纯函数 v604_pill_edge_a（L2627，调用点 L988 / L1014 / L1037）：
+//!   状态胶囊 (0.46, 0.24) 深 / (0.34, 0.36) 浅、号池胶囊 (0.38, 0.30) 深 / (0.28, 0.40) 浅、自检胶囊 (0.38, 0.28) 深 / (0.30, 0.40) 浅；
+//!   公式 a × (1.0 − k) + k（先取 1 − k 再乘 a 后加 k，与旧内联次序一致）；
+//!   a / k 非有限、1 − k 非有限、乘积或和值非有限回落 0.0（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+//!   常规有限输入（含三组深 / 浅档、0 / −0.0 / 负值 / 极值有限结果）逐位一致，退化输入有意加固；
+//! - 次按钮悬停柔光透明度抽成纯函数 v604_btn_glow_a（L2651，调用点 L1253）：
+//!   深色 0.30 × k、浅色 0.20 × k（先选底色后乘，与旧内联 `(if dark { 0.30 } else { 0.20 }) * k` 次序一致，k 为 hov ? 1.0 : 0.0）；
+//!   k 非有限或乘积非有限回落底色 0.30（深）/ 0.20（浅）（旧式 NaN 透传进 pt::glow、±Inf 溢出透明度）；
+//!   常规有限 k（0 / 1.0 / 0.5 / 0.25 / 0.75 / 1.3 / −0.0 / 负值 / ±f32::MAX 有限乘积）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 2 项 v604_pill_edge_a_branches（L7306） / v604_btn_glow_a_branches（L7370），不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.603：图表第一百零七轮低风险打磨（复核 v0.2.602 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.602 未回退：v602_kpi_chip_alpha（约 L2561）仍在原位、行为不变，调用点未变；
 //! - kpi 瓦片悬停外发光透明度抽成纯函数 v603_kpi_glow_a（约 L2578，调用点约 L1354）：
@@ -972,7 +984,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // v0.2.521：边框混色先在 rgb 上完成，再按同一线性权重还原 alpha（旧式把带 alpha 的 okc 送进 pt::mix 被 from_rgb 抹成不透明）。
         let st_a = if dark { 0.46 } else { 0.34 };
         let st_k = if dark { 0.24 } else { 0.36 };
-        let st_c = pt::a(pt::mix(okc, col.border, st_k), st_a * (1.0 - st_k) + st_k);
+        // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
+        let st_c = pt::a(pt::mix(okc, col.border, st_k), v604_pill_edge_a(st_a, st_k));
         pt::boxed(p, pr, 11, pt::a(okc, if dark { 0.16 } else { 0.11 }), Stroke::new(1.0, st_c));
         pt::top_hl(p, pr, 11, dark, 0.85);
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
@@ -997,7 +1010,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             // v0.2.521：同状态胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
             let bp_a = if dark { 0.38 } else { 0.28 };
             let bp_k = if dark { 0.30 } else { 0.40 };
-            let bp_c = pt::a(pt::mix(col.accent, col.border, bp_k), bp_a * (1.0 - bp_k) + bp_k);
+            // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
+            let bp_c = pt::a(pt::mix(col.accent, col.border, bp_k), v604_pill_edge_a(bp_a, bp_k));
             pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, bp_c));
             pt::top_hl(p, pr, 11, dark, 0.85);
             let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
@@ -1019,7 +1033,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             // v0.2.521：自检胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
             let sp_a = if dark { 0.38 } else { 0.30 };
             let sp_k = if dark { 0.28 } else { 0.40 };
-            let sp_c = pt::a(pt::mix(tone.c500(), col.border, sp_k), sp_a * (1.0 - sp_k) + sp_k);
+            // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
+            let sp_c = pt::a(pt::mix(tone.c500(), col.border, sp_k), v604_pill_edge_a(sp_a, sp_k));
             pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, sp_c));
             pt::top_hl(p, pr, 11, dark, 0.85);
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
@@ -1234,7 +1249,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             };
             // v0.2.497：次按钮恢复投影 + 顶部高光 + 悬停强调色柔光。
             if !pressed {
-                pt::glow(p, draw_r, pt::R_CTRL, col.accent, if dark { 0.30 } else { 0.20 } * if hov { 1.0 } else { 0.0 }, 11);
+                // v0.2.604：次按钮悬停柔光透明度走纯函数 v604_btn_glow_a（常规有限输入逐位一致；非有限回落 0.30 / 0.20）。
+                pt::glow(p, draw_r, pt::R_CTRL, col.accent, v604_btn_glow_a(dark, if hov { 1.0 } else { 0.0 }), 11);
                 pt::shadow(p, draw_r, pt::R_CTRL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
             }
             pt::boxed(
@@ -2601,6 +2617,47 @@ fn v603_kpi_edge_k(dark: bool, lift_e: f32) -> f32 {
     // v0.2.603：先选底色后乘 lift_e，乘积非有限回落底色。
     let k = base * lift_e;
     if k.is_finite() { k } else { base }
+}
+
+/// v0.2.604：顶栏英雄区胶囊描边还原 alpha 混合权重（纯逻辑，便于退化 / 非有限输入回归）——
+/// a × (1.0 − k) + k（先取 1 − k 再乘 a 后加 k，与旧内联次序一致）；
+/// a / k 非有限、1 − k 非有限、乘积或和值非有限回落 0.0（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限输入（三组胶囊深 / 浅档 (0.46, 0.24) / (0.34, 0.36)、(0.38, 0.30) / (0.28, 0.40)、(0.38, 0.28) / (0.30, 0.40)、
+/// 0 / −0.0 / 负值 / 有限极值）与调用点旧内联逐位一致。
+fn v604_pill_edge_a(a: f32, k: f32) -> f32 {
+    // v0.2.604：非有限 a / k 直接回落 0.0。
+    if !a.is_finite() || !k.is_finite() {
+        return 0.0;
+    }
+    // v0.2.604：先取 1 − k，非有限回落 0.0。
+    let omk = 1.0f32 - k;
+    if !omk.is_finite() {
+        return 0.0;
+    }
+    // v0.2.604：再乘 a，乘积非有限回落 0.0。
+    let p = a * omk;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    // v0.2.604：最后加 k，和值非有限回落 0.0。
+    let r = p + k;
+    if r.is_finite() { r } else { 0.0 }
+}
+
+/// v0.2.604：次按钮悬停柔光透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 深色 0.30 × k、浅色 0.20 × k（先选底色后乘，与旧内联 `(if dark { 0.30 } else { 0.20 }) * k` 次序一致）；
+/// k 非有限或乘积非有限回落底色 0.30（深）/ 0.20（浅）（旧式 NaN 透传进 pt::glow、±Inf 溢出透明度）；
+/// 常规有限 k（含 0 / 1.0 / 0.5 / 0.25 / 0.75 / 1.3 / −0.0 / 负值 / ±f32::MAX 有限乘积）与旧内联逐位一致。
+fn v604_btn_glow_a(dark: bool, k: f32) -> f32 {
+    // v0.2.604：底色按主题选取。
+    let base = if dark { 0.30f32 } else { 0.20f32 };
+    // v0.2.604：非有限 k 直接回落底色。
+    if !k.is_finite() {
+        return base;
+    }
+    // v0.2.604：先选底色后乘 k，乘积非有限回落底色。
+    let a = base * k;
+    if a.is_finite() { a } else { base }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -7243,5 +7300,116 @@ mod tests {
         // 调用点展开校验：0.75 档与旧内联 (if dark { 0.65 } else { 0.55 }) * 0.75 逐位一致。
         assert_eq!(v603_kpi_edge_k(true, 0.75).to_bits(), (0.65f32 * 0.75f32).to_bits());
         assert_eq!(v603_kpi_edge_k(false, 0.75).to_bits(), (0.55f32 * 0.75f32).to_bits());
+    }
+
+    #[test]
+    fn v604_pill_edge_a_branches() {
+        // v604_pill_edge_a：a × (1.0 − k) + k ——
+        // 状态胶囊深 (0.46, 0.24) → 0.5896（0x3f16_f006）；浅 (0.34, 0.36) → 0.5776（0x3f13_dd98）；
+        // 号池胶囊深 (0.38, 0.30) → 0.566（0x3f10_e560）；浅 (0.28, 0.40) → 0.568（0x3f11_6873）；
+        // 自检胶囊深 (0.38, 0.28) → 0.5536（0x3f0d_b8bb）；浅 (0.30, 0.40) → 0.58（0x3f14_7ae2）。
+        assert_eq!(v604_pill_edge_a(0.46, 0.24).to_bits(), 0x3f16_f006);
+        assert_eq!(v604_pill_edge_a(0.34, 0.36).to_bits(), 0x3f13_dd98);
+        assert_eq!(v604_pill_edge_a(0.38, 0.30).to_bits(), 0x3f10_e560);
+        assert_eq!(v604_pill_edge_a(0.28, 0.40).to_bits(), 0x3f11_6873);
+        assert_eq!(v604_pill_edge_a(0.38, 0.28).to_bits(), 0x3f0d_b8bb);
+        assert_eq!(v604_pill_edge_a(0.30, 0.40).to_bits(), 0x3f14_7ae2);
+        // 端点 / 零 / −0.0 / 负值：a 0.46 / k 0.0 → 0.46（0x3eeb_851f）；k 1.0 → 1.0（0x3f80_0000）；
+        // k 2.0 → 1.54（0x3fc5_1eb8）；a 0.0 / k 0.24 → 0.24（0x3e75_c28f）；a −0.0 / k 0.24 → 0.24（0x3e75_c28f）；
+        // a 0.46 / k −0.0 → 0.46（0x3eeb_851f）；a 0.46 / k −0.5 → 0.19（0x3e42_8f5c）。
+        assert_eq!(v604_pill_edge_a(0.46, 0.0).to_bits(), 0x3eeb_851f);
+        assert_eq!(v604_pill_edge_a(0.46, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v604_pill_edge_a(0.46, 2.0).to_bits(), 0x3fc5_1eb8);
+        assert_eq!(v604_pill_edge_a(0.0, 0.24).to_bits(), 0x3e75_c28f);
+        assert_eq!(v604_pill_edge_a(-0.0, 0.24).to_bits(), 0x3e75_c28f);
+        assert_eq!(v604_pill_edge_a(0.46, -0.0).to_bits(), 0x3eeb_851f);
+        assert_eq!(v604_pill_edge_a(0.46, -0.5).to_bits(), 0x3e42_8f5c);
+        // 负 / 大于一权重：a 0.5 / k −0.5 → 0.25（0x3e80_0000）；a 0.5 / k 0.5 → 0.75（0x3f40_0000）；
+        // a 0.3 / k 0.2 → 0.44（0x3ee1_47ae）；a 0.46 / k 0.999 → 0.99946（0x3f7f_dc9c）；a 0.46 / k 1.001 → 1.00054（0x3f80_11b2）；
+        // a 0.46 / k −0.24 → 0.3304（0x3ea9_2a30）；a 0.46 / k −1.0 → −0.08（0xbda3_d708，p 有限透传）。
+        assert_eq!(v604_pill_edge_a(0.5, -0.5).to_bits(), 0x3e80_0000);
+        assert_eq!(v604_pill_edge_a(0.5, 0.5).to_bits(), 0x3f40_0000);
+        assert_eq!(v604_pill_edge_a(0.3, 0.2).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v604_pill_edge_a(0.46, 0.999).to_bits(), 0x3f7f_dc9c);
+        assert_eq!(v604_pill_edge_a(0.46, 1.001).to_bits(), 0x3f80_11b2);
+        assert_eq!(v604_pill_edge_a(0.46, -0.24).to_bits(), 0x3ea9_2a30);
+        assert_eq!(v604_pill_edge_a(0.46, -1.0).to_bits(), 0xbda3_d708);
+        // 极值：a = f32::MAX / k 0.0 → MAX（0x7f7f_ffff）；a = f32::MAX / k 0.24 → 2.5861e38 有限（0x7f42_8f5b）；
+        // a = f32::MAX / k 1.0 → 1.0（0x3f80_0000，MAX × 0 + 1）；
+        // a = f32::MIN（−MAX）/ k 0.24 → −2.5861e38 有限（0xff42_8f5b）；a = −MAX / k 0.0 → −MAX（0xff7f_ffff）；
+        // a = 0.46 / k f32::MAX → 1.8375e38 有限（0x7f0a_3d70）；a = 0.46 / k f32::MIN → −1.8375e38 有限（0xff0a_3d70）；
+        // 乘积溢出：a = f32::MAX / k −1.0 → p = MAX × 2 溢出回落 0.0（0x0000_0000）；
+        // a = f32::MAX / k f32::MAX → 1 − MAX = −MAX，p = −Inf 溢出回落 0.0；a = 1.0 / k f32::MAX → 0.0；
+        // a = −MAX / k −0.5 → p = −MAX × 1.5 = −Inf 溢出回落 0.0；a = −MAX / k 1.5 → 1 − 1.5 = −0.5，p = −MAX × −0.5 = 0.5 × MAX 有限，r ≈ 1.7014e38（0x7eff_ffff）。
+        assert_eq!(v604_pill_edge_a(f32::MAX, 0.0).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v604_pill_edge_a(f32::MAX, 0.24).to_bits(), 0x7f42_8f5b);
+        assert_eq!(v604_pill_edge_a(f32::MAX, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v604_pill_edge_a(f32::MIN, 0.24).to_bits(), 0xff42_8f5b);
+        assert_eq!(v604_pill_edge_a(f32::MIN, 0.0).to_bits(), 0xff7f_ffff);
+        assert_eq!(v604_pill_edge_a(0.46, f32::MAX).to_bits(), 0x7f0a_3d70);
+        assert_eq!(v604_pill_edge_a(0.46, f32::MIN).to_bits(), 0xff0a_3d70);
+        assert_eq!(v604_pill_edge_a(f32::MAX, -1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v604_pill_edge_a(f32::MAX, f32::MAX).to_bits(), 0x0000_0000);
+        assert_eq!(v604_pill_edge_a(1.0, f32::MAX).to_bits(), 0x0000_0000);
+        assert_eq!(v604_pill_edge_a(1.0, f32::MIN).to_bits(), 0x0000_0000);
+        assert_eq!(v604_pill_edge_a(f32::MIN, -0.5).to_bits(), 0x0000_0000);
+        assert_eq!(v604_pill_edge_a(f32::MIN, 1.5).to_bits(), 0x7eff_ffff);
+        // 非有限 a / k（NaN / ±Inf）回落 0.0（0x0000_0000）。
+        assert_eq!(v604_pill_edge_a(f32::NAN, 0.24).to_bits(), 0x0000_0000);
+        assert_eq!(v604_pill_edge_a(0.46, f32::NAN).to_bits(), 0x0000_0000);
+        for v in [f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v604_pill_edge_a(v, 0.24).to_bits(), 0x0000_0000);
+            assert_eq!(v604_pill_edge_a(0.46, v).to_bits(), 0x0000_0000);
+        }
+        // 调用点展开校验：与旧内联 a * (1.0 - k) + k 逐位一致。
+        let (a, k) = (0.46f32, 0.24f32);
+        assert_eq!(v604_pill_edge_a(a, k).to_bits(), (a * (1.0f32 - k) + k).to_bits());
+    }
+
+    #[test]
+    fn v604_btn_glow_a_branches() {
+        // v604_btn_glow_a：深色 0.30 × k —— k 0.0 → 0.0（0x0000_0000）；0.25 → 0.075（0x3d99_999a）；
+        // 0.5 → 0.15（0x3e19_999a）；0.75 → 0.225（0x3e66_6667）；1.0 → 0.30（0x3e99_999a）；
+        // 1.3 → 0.39（0x3ec7_ae15）；2.0 → 0.60（0x3f19_999a）。
+        assert_eq!(v604_btn_glow_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v604_btn_glow_a(true, 0.25).to_bits(), 0x3d99_999a);
+        assert_eq!(v604_btn_glow_a(true, 0.5).to_bits(), 0x3e19_999a);
+        assert_eq!(v604_btn_glow_a(true, 0.75).to_bits(), 0x3e66_6667);
+        assert_eq!(v604_btn_glow_a(true, 1.0).to_bits(), 0x3e99_999a);
+        assert_eq!(v604_btn_glow_a(true, 1.3).to_bits(), 0x3ec7_ae15);
+        assert_eq!(v604_btn_glow_a(true, 2.0).to_bits(), 0x3f19_999a);
+        // 浅色 0.20 × k —— 0.0 → 0.0；0.25 → 0.05（0x3d4c_cccd）；0.5 → 0.10（0x3dcc_cccd）；
+        // 0.75 → 0.15（0x3e19_999a）；1.0 → 0.20（0x3e4c_cccd）；1.3 → 0.26（0x3e85_1eb8）；2.0 → 0.40（0x3ecc_cccd）。
+        assert_eq!(v604_btn_glow_a(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v604_btn_glow_a(false, 0.25).to_bits(), 0x3d4c_cccd);
+        assert_eq!(v604_btn_glow_a(false, 0.5).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v604_btn_glow_a(false, 0.75).to_bits(), 0x3e19_999a);
+        assert_eq!(v604_btn_glow_a(false, 1.0).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v604_btn_glow_a(false, 1.3).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v604_btn_glow_a(false, 2.0).to_bits(), 0x3ecc_cccd);
+        // −0.0 / 负 k：−0.0 → −0.0（0x8000_0000）；−0.5 → 深 −0.15（0xbe19_999a）、浅 −0.10（0xbdcc_cccd）。
+        assert_eq!(v604_btn_glow_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v604_btn_glow_a(false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v604_btn_glow_a(true, -0.5).to_bits(), 0xbe19_999a);
+        assert_eq!(v604_btn_glow_a(false, -0.5).to_bits(), 0xbdcc_cccd);
+        // 极值：k = f32::MAX → 0.30 × MAX = 1.020847e38 有限（0x7e99_9999）/ 0.20 × MAX = 6.805647e37 有限（0x7e4c_cccc）；
+        // k = f32::MIN（−MAX）→ 深 0xfe99_9999 / 浅 0xfe4c_cccc（有限透传，与旧内联逐位一致）；
+        // k = 1e38 → 深 3e37（0x7db4_8e52）/ 浅 2e37（0x7d70_bdc2）。
+        assert_eq!(v604_btn_glow_a(true, f32::MAX).to_bits(), 0x7e99_9999);
+        assert_eq!(v604_btn_glow_a(false, f32::MAX).to_bits(), 0x7e4c_cccc);
+        assert_eq!(v604_btn_glow_a(true, f32::MIN).to_bits(), 0xfe99_9999);
+        assert_eq!(v604_btn_glow_a(false, f32::MIN).to_bits(), 0xfe4c_cccc);
+        assert_eq!(v604_btn_glow_a(true, 1e38).to_bits(), 0x7db4_8e52);
+        assert_eq!(v604_btn_glow_a(false, 1e38).to_bits(), 0x7d70_bdc2);
+        // 非有限 k（NaN / ±Inf）回落底色 0.30（深 0x3e99_999a）/ 0.20（浅 0x3e4c_cccd）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v604_btn_glow_a(true, v).to_bits(), 0x3e99_999a);
+            assert_eq!(v604_btn_glow_a(false, v).to_bits(), 0x3e4c_cccd);
+        }
+        // 调用点展开校验：悬停权重 1.0 / 0.0 与旧内联 (if dark { 0.30 } else { 0.20 }) * k 逐位一致。
+        for k in [1.0f32, 0.0f32] {
+            assert_eq!(v604_btn_glow_a(true, k).to_bits(), (0.30f32 * k).to_bits());
+            assert_eq!(v604_btn_glow_a(false, k).to_bits(), (0.20f32 * k).to_bits());
+        }
     }
 }

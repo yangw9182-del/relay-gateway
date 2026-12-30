@@ -1,4 +1,15 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.604：图表第一百零八轮低风险打磨（复核 v0.2.603 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.603 未回退：v603_vbar_hover_tint_a（L4709）、v603_vbar_empty_a（L4731）仍在原位、行为不变，两处调用点未变；
+//! - 折线图 / 柱状图 Y 轴刻度文字透明度抽成纯函数 v604_tip_sub_tick_a（L4759，调用点 L2179 / L3405）：
+//!   深色恒 0.92（不读取 boost）；浅色 min(0.85 × min(boost, 1.1), 1.0)（先取小再乘后取小，与旧内联 `if dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }` 次序一致）；
+//!   boost 非有限、乘积或取小结果非有限回落浅色底值 0.85（旧式 NaN 透传进 pt::a、−Inf 透传负透明度）；
+//!   常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 0.85 / −0.0 / 负值 / ±f32::MAX）逐位一致，退化输入有意加固；
+//! - 柱状图（vbar）悬停读数气泡描边透明度抽成纯函数 v604_bubble_edge_a（L4782，调用点 L2700）：
+//!   深色 0.52 × ba、浅色 0.42 × ba（先选底色后乘，与旧内联 `(if dark { 0.52 } else { 0.42 }) * ba` 次序一致）；
+//!   ba 非有限或乘积非有限回落底色 0.52（深）/ 0.42（浅）（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+//!   常规有限 ba（含 0 / 0.25 / 0.5 / 0.75 / 1.0 / 1.3、−0.0 / 负值 / ±f32::MAX 有限乘积）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 2 项 v604_tip_sub_tick_a_branches（L7700） / v604_bubble_edge_a_branches（L7733），不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.603：图表第一百零七轮低风险打磨（复核 v0.2.602 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.602 未回退：v602_seg_tick_a（约 L4662）、v602_vbar_peak_glow_a（约 L4681）仍在原位、行为不变，两处调用点未变；
 //! - 柱状图（vbar）悬停整列淡染底色透明度抽成纯函数 v603_vbar_hover_tint_a（约 L4695，调用点约 L2270）：
@@ -2164,7 +2175,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     &tick_s,
                     f_ax.clone(),
                     // v0.2.513：深色主题 Y 轴刻度与折线图 / 图例副文同口径向 ink 靠拢少许，极暗底 9pt 数字更清晰；浅色保持原值。
-                    pt::a(tip_sub_c(col), if dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
+                    // v0.2.604：刻度文字透明度走纯函数 v604_tip_sub_tick_a（常规有限输入逐位一致；非有限回落 0.92 / 0.85）。
+                    pt::a(tip_sub_c(col), v604_tip_sub_tick_a(dark, dark_boost(col))),
                 );
             }
         }
@@ -2684,7 +2696,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 let bbg = pt::mix(col.elevated, r.color, if dark { 0.16 } else { 0.10 });
                 pt::glow(p, bub, 5, r.color, (if dark { 0.26 } else { 0.14 }) * ba, 6);
                 fill_box(p, bub, CornerRadius::same(5), pt::mix(bbg, col.surface, 1.0 - ba));
-                p.rect_stroke(bub, CornerRadius::same(5), Stroke::new(1.0, pt::a(r.color, (if dark { 0.52 } else { 0.42 }) * ba)), StrokeKind::Inside);
+                // v0.2.604：气泡描边透明度走纯函数 v604_bubble_edge_a（常规有限输入逐位一致；非有限回落 0.52 / 0.42）。
+                p.rect_stroke(bub, CornerRadius::same(5), Stroke::new(1.0, pt::a(r.color, v604_bubble_edge_a(dark, ba))), StrokeKind::Inside);
                 // 气泡读数在边界处按宽度截断，极窄槽下也不会溢出胶囊。
                 // v0.2.543：极窄卡下 fit_text 保底「单字 + …」可能仍宽于气泡内预算 → 截断结果按实测宽复检，
                 // 仍超预算则省略气泡读数（气泡底 / 尖角 / 光点保留）；常规宽度像素不变。
@@ -3388,7 +3401,8 @@ fn line_frame(p: &Painter, rect: Rect, maxv: f64, col: &Colors, grid: bool, x_ti
                     &tick_s,
                     f_ax.clone(),
                     // v0.2.513：深色 Y 轴刻度与 vbar 同口径（tip_sub_c 向 ink 靠拢少许），浅色保持原值。
-                    pt::a(tip_sub_c(col), if col.dark { 0.92 } else { (0.85 * dark_boost(col).min(1.1)).min(1.0) }),
+                    // v0.2.604：刻度文字透明度走纯函数 v604_tip_sub_tick_a（常规有限输入逐位一致；非有限回落 0.92 / 0.85）。
+                    pt::a(tip_sub_c(col), v604_tip_sub_tick_a(col.dark, dark_boost(col))),
                 );
             }
         }
@@ -4736,6 +4750,45 @@ fn v603_vbar_empty_a(dark: bool, dimmed: bool, boost: f32) -> f32 {
     // v0.2.603：取小结果非有限回落上限。
     let m = p.min(0.80);
     if m.is_finite() { m } else { 0.80 }
+}
+
+/// v0.2.604：折线图 / 柱状图 Y 轴刻度文字透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 深色恒 0.92（不读取 boost）；浅色 min(0.85 × min(boost, 1.1), 1.0)（先取小再乘后取小，与旧内联次序一致）；
+/// boost 非有限、乘积或取小结果非有限回落浅色底值 0.85（旧式 NaN 透传进 pt::a、−Inf 透传负透明度）；
+/// 常规有限输入（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 0.85 / −0.0 / 负值 / ±f32::MAX）与旧内联逐位一致。
+fn v604_tip_sub_tick_a(dark: bool, boost: f32) -> f32 {
+    // v0.2.604：深色恒 0.92，不读取 boost。
+    if dark {
+        return 0.92;
+    }
+    // v0.2.604：浅色非有限 boost 直接回落底值 0.85。
+    if !boost.is_finite() {
+        return 0.85;
+    }
+    // v0.2.604：浅色先取 boost 上限 1.1 再乘 0.85，乘积非有限回落底值。
+    let p = 0.85f32 * boost.min(1.1);
+    if !p.is_finite() {
+        return 0.85;
+    }
+    // v0.2.604：再取上限 1.0，结果非有限回落底值。
+    let m = p.min(1.0);
+    if m.is_finite() { m } else { 0.85 }
+}
+
+/// v0.2.604：柱状图（vbar）悬停读数气泡描边透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 深色 0.52 × ba、浅色 0.42 × ba（先选底色后乘，与旧内联次序一致）；
+/// ba 非有限或乘积非有限回落底色 0.52（深）/ 0.42（浅）（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限输入（含 ba 0 / 0.25 / 0.5 / 0.75 / 1.0 / 1.3、−0.0 / 负值 / ±f32::MAX 有限乘积）与 vbar 旧内联逐位一致。
+fn v604_bubble_edge_a(dark: bool, ba: f32) -> f32 {
+    // v0.2.604：底色按主题选取。
+    let base = if dark { 0.52f32 } else { 0.42f32 };
+    // v0.2.604：非有限 ba 直接回落底色。
+    if !ba.is_finite() {
+        return base;
+    }
+    // v0.2.604：先选底色后乘 ba，乘积非有限回落底色。
+    let a = base * ba;
+    if a.is_finite() { a } else { base }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -7641,5 +7694,79 @@ mod tests {
         }
         // 调用点展开校验：与旧内联 if dimmed { 0.26 } else if dark { (0.62 * boost).min(0.80) } else { 0.52 } 逐位一致。
         assert_eq!(v603_vbar_empty_a(true, false, 1.1).to_bits(), (0.62f32 * 1.1f32).min(0.80f32).to_bits());
+    }
+
+    #[test]
+    fn v604_tip_sub_tick_a_branches() {
+        // v604_tip_sub_tick_a：深色恒 0.92（0x3f6b_851f），不读取 boost（含非有限 / 极值 boost）。
+        assert_eq!(v604_tip_sub_tick_a(true, 1.0).to_bits(), 0x3f6b_851f);
+        assert_eq!(v604_tip_sub_tick_a(true, f32::NAN).to_bits(), 0x3f6b_851f);
+        assert_eq!(v604_tip_sub_tick_a(true, f32::MAX).to_bits(), 0x3f6b_851f);
+        // 浅色 min(0.85 × min(boost, 1.1), 1.0)：0.0 → 0.0（0x0000_0000）；0.5 → 0.425（0x3ed9_999a）；
+        // 0.85 → 0.7225（0x3f38_f5c3）；1.0 → 0.85（0x3f59_999a）；1.1 → 0.935（0x3f6f_5c2a）；
+        // dark_boost 上两档 1.2 / 1.3 被 min(boost, 1.1) 夹到 1.1 → 0.935（0x3f6f_5c2a）。
+        assert_eq!(v604_tip_sub_tick_a(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v604_tip_sub_tick_a(false, 0.5).to_bits(), 0x3ed9_999a);
+        assert_eq!(v604_tip_sub_tick_a(false, 0.85).to_bits(), 0x3f38_f5c3);
+        assert_eq!(v604_tip_sub_tick_a(false, 1.0).to_bits(), 0x3f59_999a);
+        assert_eq!(v604_tip_sub_tick_a(false, 1.1).to_bits(), 0x3f6f_5c2a);
+        assert_eq!(v604_tip_sub_tick_a(false, 1.2).to_bits(), 0x3f6f_5c2a);
+        assert_eq!(v604_tip_sub_tick_a(false, 1.3).to_bits(), 0x3f6f_5c2a);
+        // −0.0 / 负 boost：−0.0 → −0.0（0x8000_0000）；−0.5 → −0.425（0xbed9_999a）。
+        assert_eq!(v604_tip_sub_tick_a(false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v604_tip_sub_tick_a(false, -0.5).to_bits(), 0xbed9_999a);
+        // 极值：boost = f32::MAX 经 min(..., 1.1) 夹到 1.1 → 0.935（0x3f6f_5c2a）；
+        // boost = f32::MIN（−MAX）经 min 透传 → 0.85 × MIN = −2.8924e38 有限（0xff59_9999）。
+        assert_eq!(v604_tip_sub_tick_a(false, f32::MAX).to_bits(), 0x3f6f_5c2a);
+        assert_eq!(v604_tip_sub_tick_a(false, f32::MIN).to_bits(), 0xff59_9999);
+        // 非有限 boost（NaN / ±Inf）回落浅色底值 0.85（0x3f59_999a）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v604_tip_sub_tick_a(false, v).to_bits(), 0x3f59_999a);
+        }
+        // 调用点展开校验：与旧内联 if dark { 0.92 } else { (0.85 * boost.min(1.1)).min(1.0) } 逐位一致。
+        let boost = 1.0f32;
+        assert_eq!(v604_tip_sub_tick_a(true, boost).to_bits(), 0.92f32.to_bits());
+        assert_eq!(v604_tip_sub_tick_a(false, boost).to_bits(), (0.85f32 * boost.min(1.1f32)).min(1.0f32).to_bits());
+    }
+
+    #[test]
+    fn v604_bubble_edge_a_branches() {
+        // v604_bubble_edge_a：深色 0.52 × ba —— ba 0.0 → 0.0（0x0000_0000）；0.25 → 0.13（0x3e05_1eb8）；
+        // 0.5 → 0.26（0x3e85_1eb8）；0.75 → 0.39（0x3ec7_ae14）；1.0 → 0.52（0x3f05_1eb8）；1.3 → 0.676（0x3f2d_0e55）。
+        assert_eq!(v604_bubble_edge_a(true, 0.25).to_bits(), 0x3e05_1eb8);
+        assert_eq!(v604_bubble_edge_a(true, 0.5).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v604_bubble_edge_a(true, 0.75).to_bits(), 0x3ec7_ae14);
+        assert_eq!(v604_bubble_edge_a(true, 1.0).to_bits(), 0x3f05_1eb8);
+        assert_eq!(v604_bubble_edge_a(true, 1.3).to_bits(), 0x3f2d_0e55);
+        // 浅色 0.42 × ba —— 0.25 → 0.105（0x3dd7_0a3d）；0.5 → 0.21（0x3e57_0a3d）；0.75 → 0.315（0x3ea1_47ae）；
+        // 1.0 → 0.42（0x3ed7_0a3d）；1.3 → 0.546（0x3f0b_c6a7）。
+        assert_eq!(v604_bubble_edge_a(false, 0.25).to_bits(), 0x3dd7_0a3d);
+        assert_eq!(v604_bubble_edge_a(false, 0.5).to_bits(), 0x3e57_0a3d);
+        assert_eq!(v604_bubble_edge_a(false, 0.75).to_bits(), 0x3ea1_47ae);
+        assert_eq!(v604_bubble_edge_a(false, 1.0).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v604_bubble_edge_a(false, 1.3).to_bits(), 0x3f0b_c6a7);
+        // 零 / −0.0 / 负 ba：ba 0.0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000）；
+        // −0.5 → 深 −0.26（0xbe85_1eb8）、浅 −0.21（0xbe57_0a3d）。
+        assert_eq!(v604_bubble_edge_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v604_bubble_edge_a(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v604_bubble_edge_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v604_bubble_edge_a(false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v604_bubble_edge_a(true, -0.5).to_bits(), 0xbe85_1eb8);
+        assert_eq!(v604_bubble_edge_a(false, -0.5).to_bits(), 0xbe57_0a3d);
+        // 极值：ba = f32::MAX → 0.52 × MAX = 1.769468e38 有限（0x7f05_1eb7）/ 0.42 × MAX = 1.4291858e38 有限（0x7ed7_0a3c）；
+        // ba = f32::MIN（−MAX）→ 深 0xff05_1eb7 / 浅 0xfed7_0a3c（有限透传，与旧内联逐位一致）。
+        assert_eq!(v604_bubble_edge_a(true, f32::MAX).to_bits(), 0x7f05_1eb7);
+        assert_eq!(v604_bubble_edge_a(false, f32::MAX).to_bits(), 0x7ed7_0a3c);
+        assert_eq!(v604_bubble_edge_a(true, f32::MIN).to_bits(), 0xff05_1eb7);
+        assert_eq!(v604_bubble_edge_a(false, f32::MIN).to_bits(), 0xfed7_0a3c);
+        // 非有限 ba（NaN / ±Inf）回落底色 0.52（深 0x3f05_1eb8）/ 0.42（浅 0x3ed7_0a3d）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v604_bubble_edge_a(true, v).to_bits(), 0x3f05_1eb8);
+            assert_eq!(v604_bubble_edge_a(false, v).to_bits(), 0x3ed7_0a3d);
+        }
+        // 调用点展开校验：与旧内联 (if dark { 0.52 } else { 0.42 }) * ba 逐位一致。
+        let ba = 0.65f32;
+        assert_eq!(v604_bubble_edge_a(true, ba).to_bits(), (0.52f32 * ba).to_bits());
+        assert_eq!(v604_bubble_edge_a(false, ba).to_bits(), (0.42f32 * ba).to_bits());
     }
 }

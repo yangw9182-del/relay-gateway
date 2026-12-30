@@ -20,6 +20,9 @@
 //!
 //! v0.2.603：`/api/stats/tokentrend?win=` 的解析回落与窗口钳位抽成纯函数 `v603_tokentrend_win`
 //! （trim + parse 失败回落 86400 + clamp 到 `[3600, 90*86400]`，逐位一致）。
+//!
+//! v0.2.604：`POST /api/proxy/test` 的探测次数回落与钳位 `count.unwrap_or(1).clamp(1, 10)`
+//! 抽成纯函数 `v604_proxy_test_count`（缺省 1，0 → 1，> 10 封顶 10，逐位一致）。
 
 use std::collections::HashMap;
 
@@ -143,6 +146,13 @@ fn v603_tokentrend_win(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(86_400)
         .clamp(3600, 90 * 86_400)
+}
+
+/// v0.2.604：`/api/proxy/test` 探测次数（纯函数）：`None` 回落 1，
+/// `Some(n)` 钳到 `[1, 10]`（0 → 1，`> 10` 含 `usize::MAX` 封顶 10）。
+/// 与旧内联式 `count.unwrap_or(1).clamp(1, 10)` 逐位一致；纯整数运算，无非有限值路径。
+fn v604_proxy_test_count(count: Option<usize>) -> usize {
+    count.unwrap_or(1).clamp(1, 10)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -4600,7 +4610,8 @@ pub async fn proxy_test(
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "目标 URL 必须以 http:// 或 https:// 开头");
     }
 
-    let count = b.count.unwrap_or(1).clamp(1, 10);
+    // v0.2.604：回落与钳位走纯函数 v604_proxy_test_count（逐位一致）。
+    let count = v604_proxy_test_count(b.count);
     let region = b
         .region
         .as_deref()
@@ -9789,6 +9800,31 @@ mod tests {
                 .unwrap_or(86_400)
                 .clamp(3600, 90 * 86_400);
             assert_eq!(v603_tokentrend_win(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.604：proxy/test 探测次数回落与钳位抽成 v604_proxy_test_count ----
+    #[test]
+    fn v604_proxy_test_count_branches_match_inline_and_clamps() {
+        use super::v604_proxy_test_count;
+        // 缺省回落 1。
+        assert_eq!(v604_proxy_test_count(None), 1);
+        // 区间内原值。
+        assert_eq!(v604_proxy_test_count(Some(1)), 1);
+        assert_eq!(v604_proxy_test_count(Some(2)), 2);
+        assert_eq!(v604_proxy_test_count(Some(9)), 9);
+        assert_eq!(v604_proxy_test_count(Some(10)), 10);
+        // 下界：0 → 1；上界：> 10 封顶 10。
+        assert_eq!(v604_proxy_test_count(Some(0)), 1);
+        assert_eq!(v604_proxy_test_count(Some(11)), 10);
+        assert_eq!(v604_proxy_test_count(Some(999)), 10);
+        // 极值：usize::MAX 封顶 10，不溢出。
+        assert_eq!(v604_proxy_test_count(Some(usize::MAX)), 10);
+        assert_eq!(v604_proxy_test_count(Some(usize::MAX - 1)), 10);
+        // 与旧内联式逐位比对。
+        for raw in [None, Some(0usize), Some(1), Some(2), Some(9), Some(10), Some(11), Some(120), Some(usize::MAX)] {
+            let old = raw.unwrap_or(1).clamp(1, 10);
+            assert_eq!(v604_proxy_test_count(raw), old, "raw={raw:?}");
         }
     }
 }

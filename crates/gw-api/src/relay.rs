@@ -16,6 +16,8 @@
 //! 抽成纯函数 `v602_ttft_fallback_timeout_secs`（0 → 20，其余 `min(20)`，逐位一致）。
 //! v0.2.603：`model_locked` 的 `x-aiwork-model-lock` 头部布尔值判定抽成纯函数 `v603_model_lock_flag`
 //! （trim 后 `1` 或 ASCII 忽略大小写 `true` 为真，逐位一致）。
+//! v0.2.604：首字竞速对冲延迟 `rp.map(|p| p.hedge_delay_ms).unwrap_or(800).max(50)` 抽成纯函数
+//! `v604_hedge_delay_ms`（缺省 800，低于 50 钳到 50，逐位一致）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -109,6 +111,13 @@ fn v603_model_lock_flag(raw: &str) -> bool {
     // v0.2.603：trim 后精确 "1" 或忽略 ASCII 大小写的 "true"。
     let t = raw.trim();
     t == "1" || t.eq_ignore_ascii_case("true")
+}
+
+/// v0.2.604：首字竞速对冲的延迟毫秒（纯函数）：`None` 回落 800，`Some(ms)` 取 `max(50)`
+/// （0..=50 → 50，> 50 原值；`u64::MAX` 原样返回，不参与算术、无溢出）。
+/// 与旧内联式 `rp.map(|p| p.hedge_delay_ms).unwrap_or(800).max(50)` 逐位一致。
+fn v604_hedge_delay_ms(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(800).max(50)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2495,11 +2504,8 @@ pub async fn relay_any(
             let timeout = g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 });
             // ---- 首字竞速对冲（P3）：仅首个尝试、纯流式、小包、且能拿到换号备选时生效 ----
             let hedge_max_bytes = rp.as_ref().map(|p| p.hedge_max_bytes).unwrap_or(0);
-            let hedge_delay_ms = rp
-                .as_ref()
-                .map(|p| p.hedge_delay_ms)
-                .unwrap_or(800)
-                .max(50);
+            // v0.2.604：缺省回落 800 与下限 50 钳位走纯函数 v604_hedge_delay_ms（逐位一致）。
+            let hedge_delay_ms = v604_hedge_delay_ms(rp.as_ref().map(|p| p.hedge_delay_ms));
             let hedge_plan = attempt == 0
                 && upstream_stream
                 && !g.cfg.extra.get("pace_acct").and_then(Value::as_bool).unwrap_or(false)
@@ -5209,6 +5215,31 @@ mod tests {
                 t == "1" || t.eq_ignore_ascii_case("true")
             };
             assert_eq!(v603_model_lock_flag(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.604：首字竞速对冲延迟抽成 v604_hedge_delay_ms ----
+    #[test]
+    fn v604_hedge_delay_ms_branches_match_inline_and_clamps() {
+        use super::v604_hedge_delay_ms;
+        // 缺省回落 800。
+        assert_eq!(v604_hedge_delay_ms(None), 800);
+        // 低于 50 钳到 50。
+        assert_eq!(v604_hedge_delay_ms(Some(0)), 50);
+        assert_eq!(v604_hedge_delay_ms(Some(1)), 50);
+        assert_eq!(v604_hedge_delay_ms(Some(49)), 50);
+        assert_eq!(v604_hedge_delay_ms(Some(50)), 50);
+        // 高于 50 原值。
+        assert_eq!(v604_hedge_delay_ms(Some(51)), 51);
+        assert_eq!(v604_hedge_delay_ms(Some(800)), 800);
+        assert_eq!(v604_hedge_delay_ms(Some(60_000)), 60_000);
+        // 极值：u64::MAX 原样返回，不参与算术、不溢出。
+        assert_eq!(v604_hedge_delay_ms(Some(u64::MAX)), u64::MAX);
+        assert_eq!(v604_hedge_delay_ms(Some(u64::MAX - 1)), u64::MAX - 1);
+        // 与旧内联式逐位比对。
+        for raw in [None, Some(0u64), Some(1), Some(49), Some(50), Some(51), Some(800), Some(60_000), Some(u64::MAX)] {
+            let old = raw.unwrap_or(800).max(50);
+            assert_eq!(v604_hedge_delay_ms(raw), old, "raw={raw:?}");
         }
     }
 }

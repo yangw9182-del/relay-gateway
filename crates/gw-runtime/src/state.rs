@@ -12,6 +12,7 @@
 //! `HealthWindow::totals_at` 的分钟桶窗口判定抽成 `v601_bucket_in_window`（未来桶排除，逐位一致）。
 //! v0.2.602：`HealthWindow::minute` 的毫秒→分钟桶序号 `now / 60_000` 抽成纯函数 `v602_ms_minute_index`（u64 整除无溢出，逐位一致）。
 //! v0.2.603：`AcctState::in_rate_quiet` 的 429 静默期判定抽成纯函数 `v603_rate_quiet_hit`（0/未来时间戳排除 + 饱和减法 + 毫秒窗口比较，逐位一致）。
+//! v0.2.604：`State::series_at` 与 `fill_series_window` 的窗口上限钳位 `minutes.min(180)` 抽成纯函数 `v604_series_minutes_cap`（全 u64 范围无溢出，逐位一致）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -175,6 +176,13 @@ fn v602_ms_minute_index(now_ms: u64) -> u64 {
 fn v603_rate_quiet_hit(last_429: u64, now: u64) -> bool {
     // v0.2.603：0 表示未触发；未来时间戳排除；饱和差值严格小于静默窗口毫秒。
     last_429 > 0 && last_429 <= now && now.saturating_sub(last_429) < ttl::RATE_QUIET * 1000
+}
+
+/// v0.2.604：分钟级窗口长度上限钳位（纯函数）：`minutes.min(180)`。
+/// 与旧内联式逐位一致；`u64::MAX` 封顶 180，不溢出、不 panic。
+/// 纯整数 `u64` 运算，不存在非有限值（NaN/Inf）路径。
+fn v604_series_minutes_cap(minutes: u64) -> u64 {
+    minutes.min(180)
 }
 
 impl AcctState {
@@ -812,7 +820,8 @@ impl State {
         }
         // v0.2.511：直接调用方传入极大窗口时（如 minutes=u64::MAX）不得按此长度铺桶 OOM/卡死。
         // 已封存桶最多 180 分钟 + 当前分钟，超过 180 分钟的窗口没有更多数据可给，钳到 180。
-        let minutes = minutes.min(180);
+        // v0.2.604：钳位走纯函数 v604_series_minutes_cap（逐位一致）。
+        let minutes = v604_series_minutes_cap(minutes);
         let bucket = v598_minute_bucket(now_secs);
         // 与 fill_series_window 同一窗口下界（含当前分钟共 minutes 个桶），避免多锁/多克隆一个窗口外桶。
         let from = v586_series_from(bucket, minutes);
@@ -883,7 +892,8 @@ fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample
         return Vec::new();
     }
     // v0.2.520：与 series_at 同口径，防御性钳到保留窗口上限，避免直接调用传入极大分钟数时 OOM。
-    let minutes = minutes.min(180);
+    // v0.2.604：钳位走纯函数 v604_series_minutes_cap（逐位一致）。
+    let minutes = v604_series_minutes_cap(minutes);
     let from = v586_series_from(bucket, minutes);
     let mut acc: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
     for s in sealed.iter().chain(std::iter::once(cur)) {
@@ -1844,5 +1854,32 @@ mod tests {
                 assert_eq!(v603_rate_quiet_hit(t, n), old, "t={t} n={n}");
             }
         }
+    }
+
+    // ---- v0.2.604：分钟窗口上限钳位抽成 v604_series_minutes_cap ----
+    #[test]
+    fn v604_series_minutes_cap_branches_match_inline_and_clamps_edges() {
+        use super::v604_series_minutes_cap;
+        // 手算：0..=180 原值；>= 181 含 u64::MAX 封顶 180。
+        assert_eq!(v604_series_minutes_cap(0), 0);
+        assert_eq!(v604_series_minutes_cap(1), 1);
+        assert_eq!(v604_series_minutes_cap(5), 5);
+        assert_eq!(v604_series_minutes_cap(179), 179);
+        assert_eq!(v604_series_minutes_cap(180), 180);
+        assert_eq!(v604_series_minutes_cap(181), 180);
+        assert_eq!(v604_series_minutes_cap(1_000), 180);
+        // 极值：u64::MAX 封顶 180，不溢出。
+        assert_eq!(v604_series_minutes_cap(u64::MAX), 180);
+        assert_eq!(v604_series_minutes_cap(u64::MAX - 1), 180);
+        // 与旧内联式逐位比对。
+        for minutes in [0u64, 1, 2, 59, 179, 180, 181, 360, 1_000, u64::MAX] {
+            let old = minutes.min(180);
+            assert_eq!(v604_series_minutes_cap(minutes), old, "minutes={minutes}");
+        }
+        // 接线：State::series_at 钳到 180 桶与旧口径一致。
+        let st = State::new();
+        assert_eq!(st.series_at(u64::MAX, 1_800_000_125).len(), 180);
+        assert_eq!(st.series_at(180, 1_800_000_125).len(), 180);
+        assert!(st.series_at(0, 1_800_000_125).is_empty());
     }
 }

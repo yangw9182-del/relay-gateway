@@ -29,6 +29,9 @@
 //!
 //! v0.2.603：`mark_geo` 的国家代码归一（空串不覆盖、非空 ASCII 大写）抽成纯函数 `v603_mark_geo_country`
 //! （返回 `Option<String>`，逐位一致）。
+//!
+//! v0.2.604：`ProxyPool::set_scope` 的范围归一（仅 `cn`/`foreign`/`all`/`off` 原样保留，其余回落 `cn`）
+//! 抽成纯函数 `v604_scope_norm`（逐位一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -249,10 +252,8 @@ impl ProxyPool {
     }
 
     pub fn set_scope(&self, s: &str) {
-        let s = match s {
-            "cn" | "foreign" | "all" | "off" => s,
-            _ => "cn",
-        };
+        // v0.2.604：范围归一走纯函数 v604_scope_norm（逐位一致）。
+        let s = v604_scope_norm(s);
         *self.scope.write() = s.to_string();
     }
 
@@ -1039,6 +1040,16 @@ fn v603_mark_geo_country(country: &str) -> Option<String> {
         None
     } else {
         Some(country.to_ascii_uppercase())
+    }
+}
+
+/// v0.2.604：代理范围归一（纯函数）：仅精确 `cn` / `foreign` / `all` / `off` 原样返回，
+/// 其余（含空串、大小写不符、未知值）一律回落 `cn`。
+/// 与旧内联 `match s { "cn" | "foreign" | "all" | "off" => s, _ => "cn" }` 逐位一致。
+fn v604_scope_norm(s: &str) -> &str {
+    match s {
+        "cn" | "foreign" | "all" | "off" => s,
+        _ => "cn",
     }
 }
 
@@ -2839,5 +2850,47 @@ mod tests {
             };
             assert_eq!(v603_mark_geo_country(c), old, "c={c:?}");
         }
+    }
+
+    // ---- v0.2.604：ProxyPool::set_scope 范围归一抽成 v604_scope_norm ----
+    #[test]
+    fn v604_scope_norm_branches_match_inline_and_fallback_to_cn() {
+        use super::v604_scope_norm;
+        // 四个合法值精确透传。
+        assert_eq!(v604_scope_norm("cn"), "cn");
+        assert_eq!(v604_scope_norm("foreign"), "foreign");
+        assert_eq!(v604_scope_norm("all"), "all");
+        assert_eq!(v604_scope_norm("off"), "off");
+        // 其余（空串 / 大小写不符 / 首尾空白 / 未知）回落 cn。
+        assert_eq!(v604_scope_norm(""), "cn");
+        assert_eq!(v604_scope_norm("CN"), "cn");
+        assert_eq!(v604_scope_norm("Foreign"), "cn");
+        assert_eq!(v604_scope_norm(" cn "), "cn");
+        assert_eq!(v604_scope_norm("bogus"), "cn");
+        assert_eq!(v604_scope_norm("direct"), "cn");
+        // 与旧内联分支逐位比对。
+        for s in ["cn", "foreign", "all", "off", "", "CN", "Foreign", " cn ", "bogus", "direct"] {
+            let old = match s {
+                "cn" | "foreign" | "all" | "off" => s,
+                _ => "cn",
+            };
+            assert_eq!(v604_scope_norm(s), old, "s={s:?}");
+        }
+        // 接线：set_scope 非法输入仍回落 cn，合法输入原样生效。
+        let base = now_secs();
+        let dir = std::env::temp_dir().join(format!(
+            "gw_proxy_v604_{}_{}",
+            std::process::id(),
+            base
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ProxyPool::open(&dir.join("pool.db")).unwrap();
+        pool.set_scope("bogus");
+        assert_eq!(pool.scope(), "cn");
+        for v in ["cn", "foreign", "all", "off"] {
+            pool.set_scope(v);
+            assert_eq!(pool.scope(), v);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
