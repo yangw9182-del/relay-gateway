@@ -70,6 +70,10 @@
 //! （定义 L1356，调用 L944，替换旧内联 `if !key.trim().is_empty() { req = req.header("authorization", format!("Bearer {}", key.trim())); }`）；
 //! trim 后非空返回 `Some(trim 后切片)`（复用给 `Bearer {k}`）、空串/纯空白返回 `None`，与旧式逐字节一致；新增单测
 //! `v619_trimmed_nonempty_branches_match_inline_and_edges`（`#[test]` L3750，函数 L3751），测试数 35 -> 36。
+//! - v0.2.620：出口地理探测国家代码对应的池内 region 标签 `if cc == "CN" { "cn" } else { "foreign" }`
+//! 抽成纯函数 `v620_geo_region_label(cc: &str) -> &'static str`（定义 L1374，调用 L1015）；仅精确 `"CN"` → `"cn"`，
+//! 其余（含小写 `"cn"` / 空串 / 前后空白 / 多字节）→ `"foreign"`，纯切片比较无 f32 位型，逐位一致；新增单测
+//! `v620_geo_region_label_branches_match_inline_and_edges`（`#[test]` L3796，函数 L3797），测试数 36 -> 37。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1007,7 +1011,8 @@ async fn probe_geo(http: &crate::upstream::HttpPool, proxy: &str) -> Option<(Str
             .and_then(|x| x.as_str())
             .unwrap_or("");
         if let Some(cc) = v599_geo_country_code(raw_cc) {
-            let region = if cc == "CN" { "cn" } else { "foreign" };
+            // v0.2.620：出口地理国家代码对应的池内 region 标签走纯函数 v620_geo_region_label（逐位一致）。
+            let region = v620_geo_region_label(cc.as_str());
             return Some((cc, region.to_string()));
         }
     }
@@ -1359,6 +1364,18 @@ fn v619_trimmed_nonempty(key: &str) -> Option<&str> {
         None
     } else {
         Some(t)
+    }
+}
+
+/// v0.2.620：出口地理探测国家代码 → 池内 region 标签：仅精确 `"CN"` → `"cn"`，
+/// 其余（含小写 `"cn"`、其他两字母代码、空串、多字节）→ `"foreign"`。
+/// 与旧内联式 `if cc == "CN" { "cn" } else { "foreign" }` 逐位一致；
+/// 纯 `&str` 相等比较 + 静态字面量返回，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v620_geo_region_label(cc: &str) -> &'static str {
+    if cc == "CN" {
+        "cn"
+    } else {
+        "foreign"
     }
 }
 
@@ -3772,6 +3789,25 @@ mod tests {
                 }
             };
             assert_eq!(v619_trimmed_nonempty(v), old, "v={v:?}");
+        }
+    }
+
+    // ---- v0.2.620：出口地理 region 标签抽离 v620_geo_region_label ----
+    #[test]
+    fn v620_geo_region_label_branches_match_inline_and_edges() {
+        use super::v620_geo_region_label;
+
+        // 仅精确 CN 归 cn，其余归 foreign（调用前 v599_geo_country_code 已做 trim+大写归一）。
+        assert_eq!(v620_geo_region_label("CN"), "cn");
+        assert_eq!(v620_geo_region_label("US"), "foreign");
+        assert_eq!(v620_geo_region_label("cn"), "foreign");
+        assert_eq!(v620_geo_region_label(""), "foreign");
+        assert_eq!(v620_geo_region_label(" CN"), "foreign");
+        assert_eq!(v620_geo_region_label("CN "), "foreign");
+        // 与旧内联式循环对照。
+        for &cc in &["", "CN", "cn", "Cn", "CN ", " CN", "US", "JP", "\u{4e2d}\u{56fd}", "\r\n"] {
+            let old = if cc == "CN" { "cn" } else { "foreign" };
+            assert_eq!(v620_geo_region_label(cc), old, "cc={cc:?}");
         }
     }
 }

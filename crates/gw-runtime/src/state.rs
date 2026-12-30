@@ -35,6 +35,10 @@
 //! （定义 L179，调用 L993，替换旧内联 `self.series_at(minutes, now_ms() / 1000)`）；全 u64 范围整除无溢出、
 //! 与旧式逐位一致；新增单测 `v619_ms_to_secs_floor_branches_match_inline_and_edges`
 //! （`#[test]` L2675，函数 L2676），测试数 48 -> 49。
+//! - v0.2.620：`AcctState::mark_model_bad` 的 model_bad 过期清理触发阈值判定 `g.len() > 64`
+//! 抽成纯函数 `v620_model_bad_prune_over_cap(len: usize) -> bool`（定义 L190，调用 L454，替换旧内联 `if g.len() > 64 {`）；
+//! 0..=64 → false，>= 65（含 `usize::MAX`）→ true，纯 usize 比较无溢出，逐位一致；新增单测
+//! `v620_model_bad_prune_over_cap_branches_match_inline_and_edges`（`#[test]` L2719，函数 L2720），测试数 49 -> 50。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -178,6 +182,13 @@ fn v618_lap_denom(ok: f64, fail: f64) -> f64 {
 /// 纯整数除法，不存在非有限值（NaN/Inf）路径。
 fn v619_ms_to_secs_floor(ms: u64) -> u64 {
     ms / 1000
+}
+
+/// v0.2.620：`AcctState::mark_model_bad` 的 model_bad 过期清理触发阈值判定 `g.len() > 64`
+/// 抽离为纯函数：0..=64 → false，>= 65（含 `usize::MAX`）→ true。
+/// 与旧内联式逐位一致；纯 `usize` 整数比较，不参与算术，无溢出、无非有限值（NaN/Inf）路径。
+fn v620_model_bad_prune_over_cap(len: usize) -> bool {
+    len > 64
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -439,7 +450,8 @@ impl AcctState {
         // 条目自身过期：若此时还没进到清理分支（len<=64），单独把这一条清掉，
         // 否则残留的旧计数会让恢复后的第一次失败直接跳到 3 次硬黑名单(4h)。
         let stale = g.get(&mk).is_some_and(|(until, _)| *until <= now);
-        if g.len() > 64 {
+        // v0.2.620：model_bad 过期清理触发阈值走纯函数 v620_model_bad_prune_over_cap（逐位一致）。
+        if v620_model_bad_prune_over_cap(g.len()) {
             g.retain(|_, (until, _)| *until > now);
         }
         if stale {
@@ -2700,6 +2712,28 @@ mod tests {
         ] {
             let old = v / 1000;
             assert_eq!(v619_ms_to_secs_floor(v), old, "v={v}");
+        }
+    }
+
+    // ---- v0.2.620：model_bad 过期清理阈值抽离 v620_model_bad_prune_over_cap ----
+    #[test]
+    fn v620_model_bad_prune_over_cap_branches_match_inline_and_edges() {
+        use super::v620_model_bad_prune_over_cap;
+
+        // 0..=64 不触发，65 起触发。
+        assert!(!v620_model_bad_prune_over_cap(0));
+        assert!(!v620_model_bad_prune_over_cap(1));
+        assert!(!v620_model_bad_prune_over_cap(63));
+        assert!(!v620_model_bad_prune_over_cap(64));
+        assert!(v620_model_bad_prune_over_cap(65));
+        assert!(v620_model_bad_prune_over_cap(66));
+        // 极值。
+        assert!(v620_model_bad_prune_over_cap(usize::MAX - 1));
+        assert!(v620_model_bad_prune_over_cap(usize::MAX));
+        // 与旧内联式循环对照。
+        for len in [0usize, 1, 2, 64, 65, 66, 128, 100_000, usize::MAX - 1, usize::MAX] {
+            let old = len > 64;
+            assert_eq!(v620_model_bad_prune_over_cap(len), old, "len={len}");
         }
     }
 }

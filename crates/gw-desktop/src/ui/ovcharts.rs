@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.620：图表第一百二十四轮低风险打磨（复核 v0.2.619 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.619 未回退：v619_donut_halo_base（现 L5382）仍在原位、行为不变，调用表达式未变（现 L3153）；v618_donut_dim_ca（现 L5348）仍在原位、行为不变，调用表达式未变（现 L3139）；
+//! - 环形图（donut）悬停段上弧受光高光透明度抽成纯函数 v620_donut_hi_a（L5422，调用点 L3176），替换旧内联
+//!   `let hi_dark = 0.24 + 0.06 * hw; ... (if dark { hi_dark } else { 0.40 }) * ca`：
+//!   浅色 0.40 × ca（不读取 hw）；深色 (0.24 + 0.06 × hw) × ca（先乘 0.06 × hw、再加 0.24、最后乘 ca，次序一致）；
+//!   浅色 ca 非有限或乘积非有限回落 0.40；深色 hw / ca 非有限、中间乘积 / 和值 / 乘积非有限回落 0.24（旧式 NaN 透传、±Inf 溢出透明度）；常规有限逐位一致、退化输入有意加固。
+//! - 新增测试 1 个 v620_donut_hi_a_branches（#[test] L9329 / fn L9330），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 108 -> 109。
 //! v0.2.619：图表第一百二十三轮低风险打磨（复核 v0.2.618 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.618 未回退：v618_donut_dim_ca（现 L5341）仍在原位、行为不变，调用表达式未变（现 L3132）；
 //! - 环形图（donut）基础晕透明度抽成纯函数 v619_donut_halo_base（L5375，调用点 L3146），替换旧内联
@@ -3165,8 +3172,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             }
             if sw >= 5.0 {
                 // v0.2.519：深色悬停段上弧受光高光 0.24 → 0.30（随 hw 渐进），极暗主题下悬停段更「亮起来」；其余段随 ca 同步压暗，浅色不变。
-                let hi_dark = 0.24 + 0.06 * hw;
-                p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, (if dark { hi_dark } else { 0.40 }) * ca))));
+                // v0.2.620：上弧高光透明度走纯函数 v620_donut_hi_a（常规有限输入逐位一致；非有限 / 溢出回落基准 0.24 深 / 0.40 浅）。
+                p.add(egui::Shape::line(hi_pts, Stroke::new((sw * 0.16).clamp(1.0, 2.2), pt::a(Color32::WHITE, v620_donut_hi_a(dark, hw, ca)))));
                 p.add(egui::Shape::line(lo_pts, Stroke::new((sw * 0.18).clamp(1.0, 2.4), pt::a(pt::mix(*c, Color32::BLACK, 0.3), 0.16 * ca))));
             }
             // 圆角端点发光帽：在弧的两端各画一枚小圆；悬停段端帽按 hw 渐亮起晕并提亮端点高光。
@@ -5404,6 +5411,42 @@ fn v619_donut_halo_base(dark: bool, boost: f32) -> f32 {
     // v0.2.619：与 0.22 相加，和值非有限回落 0.22。
     let a = 0.22f32 + p;
     if a.is_finite() { a } else { 0.22f32 }
+}
+
+/// v0.2.620：环形图（donut）上弧受光高光透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色 0.40 × ca（不读取 hw）；深色 (0.24 + 0.06 × hw) × ca（先乘 0.06 × hw、再加 0.24、最后乘 ca，
+/// 与旧内联 `let hi_dark = 0.24 + 0.06 * hw; ... (if dark { hi_dark } else { 0.40 }) * ca` 次序逐项一致）；
+/// 浅色 ca 非有限或乘积非有限回落 0.40；深色 hw / ca 非有限、中间乘积 / 和值 / 乘积非有限回落 0.24
+/// （旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；常规有限逐位一致、退化输入有意加固：
+/// 常规有限输入（含 hw 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与 −0.0 / 负值 / ±f32::MAX、ca 0.0 / −0.0 / 0.5 / 0.8 / 1.0 / 1.3 / 负值）与旧内联逐位一致。
+fn v620_donut_hi_a(dark: bool, hw: f32, ca: f32) -> f32 {
+    // v0.2.620：浅色 0.40 × ca，不读取 hw。
+    if !dark {
+        // v0.2.620：ca 非有限回落基准 0.40。
+        if !ca.is_finite() {
+            return 0.40f32;
+        }
+        // v0.2.620：乘积非有限回落 0.40。
+        let a = 0.40f32 * ca;
+        return if a.is_finite() { a } else { 0.40f32 };
+    }
+    // v0.2.620：hw / ca 非有限回落基准 0.24。
+    if !hw.is_finite() || !ca.is_finite() {
+        return 0.24f32;
+    }
+    // v0.2.620：先乘 0.06 × hw，乘积非有限回落 0.24。
+    let t = 0.06f32 * hw;
+    if !t.is_finite() {
+        return 0.24f32;
+    }
+    // v0.2.620：再加 0.24，和值非有限回落 0.24。
+    let hd = 0.24f32 + t;
+    if !hd.is_finite() {
+        return 0.24f32;
+    }
+    // v0.2.620：再乘 ca，乘积非有限回落 0.24。
+    let a = hd * ca;
+    if a.is_finite() { a } else { 0.24f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9278,6 +9321,72 @@ mod tests {
                     0.14f32
                 };
                 assert_eq!(v619_donut_halo_base(dark, boost).to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v620_donut_hi_a_branches() {
+        use super::v620_donut_hi_a;
+        // v620_donut_hi_a：旧内联 `let hi_dark = 0.24 + 0.06 * hw; ... (if dark { hi_dark } else { 0.40 }) * ca`
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固（非有限 / 溢出回落 0.24 深 / 0.40 浅）：
+        // 深色：hw 0.0 / ca 1.0 → 0.24（0x3e75_c28f）；hw 1.0 / ca 1.0 → 0.30（0x3e99_9999）；hw 0.5 / ca 0.8 → 0.27 × 0.8（0x3e5d_2f1a）；
+        // hw 1.0 / ca 0.5 → 0.15（0x3e19_9999）；hw 0.25 / ca 0.0 → +0.0（0x0000_0000）；hw 0.5 / ca −0.0 → −0.0（0x8000_0000）；
+        // hw 0.0 / ca −0.5 → −0.12（0xbdf5_c28f）；hw f32::MAX / ca 1.0 → 0.24 + 0.06 × MAX 有限（0x7d75_c28e）；
+        // hw f32::MIN / ca 1.0 → 0.24 − 0.06 × MAX（0xfd75_c28e）；hw 1e38 / ca 1.0 → 0x7c90_71da；
+        // hw 1.0 / ca f32::MAX → 0x7e99_9998；hw 1.0 / ca 1e38 → 0x7db4_8e50；hw 1.0 / ca −MAX → 0xfe99_9998；
+        // hw MIN_POSITIVE / ca MIN_POSITIVE → 0x001e_b852；hw 0.0 / ca MAX → 0x7e75_c28e。
+        assert_eq!(v620_donut_hi_a(true, 0.0, 1.0).to_bits(), 0x3e75_c28f);
+        assert_eq!(v620_donut_hi_a(true, 1.0, 1.0).to_bits(), 0x3e99_9999);
+        assert_eq!(v620_donut_hi_a(true, 0.5, 0.8).to_bits(), 0x3e5d_2f1a);
+        assert_eq!(v620_donut_hi_a(true, 1.0, 0.5).to_bits(), 0x3e19_9999);
+        assert_eq!(v620_donut_hi_a(true, 0.25, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v620_donut_hi_a(true, 0.5, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v620_donut_hi_a(true, 0.0, -0.5).to_bits(), 0xbdf5_c28f);
+        assert_eq!(v620_donut_hi_a(true, f32::MAX, 1.0).to_bits(), 0x7d75_c28e);
+        assert_eq!(v620_donut_hi_a(true, f32::MIN, 1.0).to_bits(), 0xfd75_c28e);
+        assert_eq!(v620_donut_hi_a(true, 1e38, 1.0).to_bits(), 0x7c90_71da);
+        assert_eq!(v620_donut_hi_a(true, 1.0, f32::MAX).to_bits(), 0x7e99_9998);
+        assert_eq!(v620_donut_hi_a(true, 1.0, 1e38).to_bits(), 0x7db4_8e50);
+        assert_eq!(v620_donut_hi_a(true, 1.0, -f32::MAX).to_bits(), 0xfe99_9998);
+        assert_eq!(v620_donut_hi_a(true, f32::MIN_POSITIVE, f32::MIN_POSITIVE).to_bits(), 0x001e_b852);
+        assert_eq!(v620_donut_hi_a(true, 0.0, f32::MAX).to_bits(), 0x7e75_c28e);
+        // 浅色（dark=false）不读取 hw：恒 0.40 × ca；ca 0.0 → +0.0；ca −0.0 → −0.0（clamp 前的原样乘积）；
+        // ca −0.5 → −0.20（0xbe4c_cccd）；ca MAX → 0x7ecc_cccc；ca 1e38 → 0x7df0_bdc2；ca −MAX → 0xfecc_cccc；ca MIN_POSITIVE → 0x0033_3333。
+        assert_eq!(v620_donut_hi_a(false, 0.0, 1.0).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v620_donut_hi_a(false, 0.5, 0.5).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v620_donut_hi_a(false, 1.0, 0.8).to_bits(), 0x3ea3_d70b);
+        assert_eq!(v620_donut_hi_a(false, 0.5, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v620_donut_hi_a(false, 0.5, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v620_donut_hi_a(false, 0.0, -0.5).to_bits(), 0xbe4c_cccd);
+        assert_eq!(v620_donut_hi_a(false, f32::MAX, 1.0).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v620_donut_hi_a(false, 0.0, f32::MAX).to_bits(), 0x7ecc_cccc);
+        assert_eq!(v620_donut_hi_a(false, 0.0, 1e38).to_bits(), 0x7df0_bdc2);
+        assert_eq!(v620_donut_hi_a(false, 0.0, -f32::MAX).to_bits(), 0xfecc_cccc);
+        assert_eq!(v620_donut_hi_a(false, 0.0, f32::MIN_POSITIVE).to_bits(), 0x0033_3333);
+        // 非有限 hw / ca（NaN / ±Inf）深色回落 0.24（0x3e75_c28f）、浅色回落 0.40（0x3ecc_cccd）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v620_donut_hi_a(true, v, 1.0).to_bits(), 0x3e75_c28f);
+            assert_eq!(v620_donut_hi_a(true, 0.5, v).to_bits(), 0x3e75_c28f);
+            assert_eq!(v620_donut_hi_a(true, v, v).to_bits(), 0x3e75_c28f);
+            assert_eq!(v620_donut_hi_a(false, v, 1.0).to_bits(), 0x3ecc_cccd);
+            assert_eq!(v620_donut_hi_a(false, 0.5, v).to_bits(), 0x3ecc_cccd);
+            assert_eq!(v620_donut_hi_a(false, v, v).to_bits(), 0x3ecc_cccd);
+        }
+        // 循环对照旧内联：常规有限 hw ∈ [0.0, 2.0] 步进 0.05（41 档）× ca ∈ [0.0, 1.0] 步进 0.1（11 档），深 / 浅逐位一致。
+        let mut i = 0u32;
+        while i <= 40 {
+            let hw = i as f32 * 0.05f32;
+            let mut j = 0u32;
+            while j <= 10 {
+                let ca = j as f32 * 0.1f32;
+                for dark in [false, true] {
+                    let hi_dark = 0.24f32 + 0.06f32 * hw;
+                    let old = (if dark { hi_dark } else { 0.40f32 }) * ca;
+                    assert_eq!(v620_donut_hi_a(dark, hw, ca).to_bits(), old.to_bits());
+                }
+                j += 1;
             }
             i += 1;
         }

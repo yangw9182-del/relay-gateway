@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.620：图表第一百二十四轮低风险打磨（复核 v0.2.619 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.619 未回退：v619_ops_tile_h（现 L3157）仍在原位、行为不变，调用表达式未变（现 L1860）；
+//! - hero 号池胶囊文案预算抽成纯函数 v620_hero_bp_budget（L3199，调用点 L1041），替换旧内联
+//!   `let bp_budget: f32 = (bp_avail - 30.0).max(0.0);`：
+//!   max(bp_avail − 30.0, 0.0)（先减后取大，次序一致）；bp_avail 非有限、差值非有限或取大结果非有限回落 0.0；
+//!   常规有限逐位一致（含 30 以下夹 0、−0.0 归 +0.0）、退化输入有意加固；
+//! - 新增测试 1 个 v620_hero_bp_budget_branches（#[test] L8806 / fn L8807），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 104 -> 105。
 //! v0.2.619：图表第一百二十三轮低风险打磨（复核 v0.2.618 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.618 未回退：v618_health_down（现 L3127）仍在原位、行为不变，两处调用表达式未变（现 L4567 / L4576）；
 //! - ops 网格瓦片高抽成纯函数 v619_ops_tile_h（L3149，调用点 L1852，ops_tile_geom 内），替换旧内联
@@ -1030,7 +1037,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     // v0.2.546：号池胶囊文案补实测宽复检 —— 极窄卡（bp_budget 下限 0–20px < 21px）下 fit_text 保底「单字 + …」约 21px 仍宽于预算，
     // 旧式会把 21px 文案塞进仅 18+文字宽的胶囊、文案右端贴边 / 越过可用宽 → 新增显式预算 bp_budget: f32 并按实测宽复检，仍超预算则省略文案（整枚胶囊让位）；
     // 常规宽度（「号池：轮询」等 ≤ ~70px 文案完整放得下）像素不变。
-    let bp_budget: f32 = (bp_avail - 30.0).max(0.0);
+    // v0.2.620：号池胶囊文案预算走纯函数 v620_hero_bp_budget（常规有限输入逐位一致；非有限回落 0px）。
+    let bp_budget: f32 = v620_hero_bp_budget(bp_avail);
     let bp_tw: f32 = pt::tw(p, &balance_pool, &pt::ui_font(11.0));
     let bp_raw = if bp_tw > bp_budget { fit_text(p, &balance_pool, bp_budget, &pt::ui_font(11.0)) } else { balance_pool.clone() };
     let bp_show: String = if pt::tw(p, &bp_raw, &pt::ui_font(11.0)) <= bp_budget { bp_raw } else { String::new() };
@@ -3180,6 +3188,27 @@ fn v619_ops_tile_h(avail_h: f32, rows: usize, gap: f32) -> f32 {
     // v0.2.619：夹在 [26.0, 52.0]，结果非有限回落 26.0。
     let h = fl.clamp(26.0f32, 52.0f32);
     if h.is_finite() { h } else { 26.0f32 }
+}
+
+/// v0.2.620：hero 号池胶囊文案预算（纯逻辑，便于退化 / 非有限输入回归）——
+/// 常规 max(avail − 30, 0)（先减 30.0 再取大，与旧内联 `(bp_avail - 30.0).max(0.0)` 次序与参数逐项对应）；
+/// avail 非有限、差值非有限或取大结果非有限回落 0.0（旧式 NaN 经 f32::max 透传进 fit_text 与实测宽复检、
+/// +Inf 令预算无限带出整枚胶囊文案）；常规有限逐位一致、退化输入有意加固：
+/// 常规有限输入（含 avail 100 / 70 / 30.5 / 30 / 29.9 / 0 / −0.0 / 负值 / 1e38 / −1e38 / f32::MAX / f32::MIN 低值夹 0）
+/// 与 hero 旧内联逐位一致。
+fn v620_hero_bp_budget(bp_avail: f32) -> f32 {
+    // v0.2.620：avail 非有限回落 0.0。
+    if !bp_avail.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.620：先减 30.0，差值非有限回落 0.0。
+    let d = bp_avail - 30.0f32;
+    if !d.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.620：与 0.0 取大（含 −0.0 归 +0.0），结果非有限回落 0.0。
+    let b = d.max(0.0f32);
+    if b.is_finite() { b } else { 0.0f32 }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -8770,6 +8799,45 @@ mod tests {
                     assert_eq!(v619_ops_tile_h(avail_h, rows, gap).to_bits(), old.to_bits());
                 }
             }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v620_hero_bp_budget_branches() {
+        use super::v620_hero_bp_budget;
+        // v620_hero_bp_budget：旧内联 `(bp_avail - 30.0).max(0.0)`（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限 / 差溢出回落 0.0）：
+        // 100 → 70（0x428c_0000）；70 → 40（0x4220_0000）；30 → 0（0x0000_0000）；30.5 → 0.5（0x3f00_0000）；
+        // 29.9 → 夹 0（0x0000_0000）；0 / −0.0 / −100 → 0（0x0000_0000）；1e38 → 1e38 − 30（0x7e96_7699）；
+        // −1e38 → 夹 0；f32::MAX → MAX − 30（0x7f7f_ffff）；f32::MIN（−MAX）→ 夹 0；
+        // f32::MIN_POSITIVE / 1e-38 → 夹 0；800.25 → 770.25（0x4440_9000）；30 + 2^-23 → 2^-23（0x3600_0000）。
+        assert_eq!(v620_hero_bp_budget(100.0).to_bits(), 0x428c_0000);
+        assert_eq!(v620_hero_bp_budget(70.0).to_bits(), 0x4220_0000);
+        assert_eq!(v620_hero_bp_budget(30.0).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(30.5).to_bits(), 0x3f00_0000);
+        assert_eq!(v620_hero_bp_budget(29.9).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(-0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(-100.0).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v620_hero_bp_budget(-1e38).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(f32::MAX).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v620_hero_bp_budget(f32::MIN).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(f32::MIN_POSITIVE).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(1e-38).to_bits(), 0x0000_0000);
+        assert_eq!(v620_hero_bp_budget(800.25).to_bits(), 0x4440_9000);
+        assert_eq!(v620_hero_bp_budget(30.0000019).to_bits(), 0x3600_0000);
+        // 非有限 bp_avail（NaN / ±Inf）一律回落 +0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v620_hero_bp_budget(v).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：常规有限 bp_avail ∈ [0.0, 100.0] 步进 0.1（1001 档），逐位一致（含 30 以下夹 0 段）。
+        let mut i = 0u32;
+        while i <= 1000 {
+            let bp_avail = i as f32 * 0.1f32;
+            let old = (bp_avail - 30.0f32).max(0.0f32);
+            assert_eq!(v620_hero_bp_budget(bp_avail).to_bits(), old.to_bits());
             i += 1;
         }
     }

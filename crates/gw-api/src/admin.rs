@@ -60,6 +60,10 @@
 //! `.saturating_add(if c.ttft_ms > 0 { c.ttft_ms } else { c.ms })`）；ttft_ms 非 0 用首字、0 回落总耗时，
 //! 纯 u64 比较无溢出，逐位一致；新增单测 `v619_ttft_or_ms_branches_match_inline_and_edges`
 //! （`#[test]` L10673，函数 L10674），测试数 85 -> 86。
+//! - v0.2.620：`/api/overview` 的概览路由保留条数 `if lite { 12 } else { 200 }`（`keep` 与 `routes.truncate` 两处同式内联）
+//! 抽成纯函数 `v620_overview_route_keep(lite: bool) -> usize`（定义 L416，调用 L1618、L1698）；`true` → 12，`false` → 200，
+//! 纯 `bool` 分支无溢出、无非有限值路径，逐位一致；新增单测 `v620_overview_route_keep_branches_match_inline_and_edges`
+//! （`#[test]` L10720，函数 L10721），测试数 86 -> 87。
 
 use std::collections::HashMap;
 
@@ -403,6 +407,17 @@ fn v619_ttft_or_ms(ttft_ms: u64, ms: u64) -> u64 {
         ttft_ms
     } else {
         ms
+    }
+}
+
+/// v0.2.620：`/api/overview` 的概览路由保留条数 `if lite { 12 } else { 200 }` 抽离为纯函数：
+/// `lite == true` → 12，`lite == false` → 200；纯 `bool` 分支，无算术、无溢出、无非有限值路径，
+/// 与旧内联式逐位一致（`keep` 与 `routes.truncate` 两处同式调用点共用）。
+fn v620_overview_route_keep(lite: bool) -> usize {
+    if lite {
+        12
+    } else {
+        200
     }
 }
 
@@ -1599,7 +1614,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             })
             .collect();
         drop(r);
-        let keep = if lite { 12 } else { 200 };
+        // v0.2.620：概览路由保留条数抽离为纯函数 v620_overview_route_keep（逐位一致）。
+        let keep = v620_overview_route_keep(lite);
         sort_route_top(&mut top);
         top.truncate(keep);
         top.into_iter()
@@ -1678,7 +1694,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             .collect()
     };
     sort_route_rows(&mut routes);
-    routes.truncate(if lite { 12 } else { 200 });
+    // v0.2.620：概览路由保留条数抽离为纯函数 v620_overview_route_keep（逐位一致）。
+    routes.truncate(v620_overview_route_keep(lite));
 
     // v0.2.499：概览积木（calls）在热环为空时用 `stats.summary.avg_ms` 兜底，
     // 同时 `stats.summary` 给出与 `/api/calls` 完全一致的最近 200 条汇总口径。
@@ -10696,6 +10713,21 @@ mod tests {
         ] {
             let old = if ttft > 0 { ttft } else { ms };
             assert_eq!(v619_ttft_or_ms(ttft, ms), old, "ttft={ttft} ms={ms}");
+        }
+    }
+
+    // ---- v0.2.620：概览路由保留条数抽离 v620_overview_route_keep ----
+    #[test]
+    fn v620_overview_route_keep_branches_match_inline_and_edges() {
+        use super::v620_overview_route_keep;
+
+        // lite 为真保留 12 条，否则保留 200 条。
+        assert_eq!(v620_overview_route_keep(true), 12);
+        assert_eq!(v620_overview_route_keep(false), 200);
+        // 与旧内联式循环对照。
+        for &lite in &[true, false] {
+            let old = if lite { 12 } else { 200 };
+            assert_eq!(v620_overview_route_keep(lite), old, "lite={lite}");
         }
     }
 }

@@ -50,6 +50,10 @@
 //! 抽成纯函数 `v619_nonempty_trimmed(v: &str) -> Option<&str>`（定义 L296，调用 L417）；trim 后非空返回
 //! `Some(trim 后切片)`、空串/纯空白返回 `None`，与旧内联逐位一致；新增单测
 //! `v619_nonempty_trimmed_branches_match_inline_and_edges`（`#[test]` L5986，函数 L5987），测试数 79 -> 80。
+//! - v0.2.620：`relay_any` 的跨组兜底超时缺省回落 `g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 })`
+//! 抽成纯函数 `v620_fallback_timeout_secs(fallback_timeout: Option<u64>, upstream_stream: bool) -> u64`（定义 L313，调用 L2702）；
+//! `Some(v)` 原样返回（含 0 与 `u64::MAX`），`None` 时流式 120 秒 / 非流式 150 秒，纯 `Option<u64>`+`bool` 分支逐位一致；新增单测
+//! `v620_fallback_timeout_secs_branches_match_inline_and_edges`（`#[test]` L6038，函数 L6039），测试数 80 -> 81。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -299,6 +303,23 @@ fn v619_nonempty_trimmed(v: &str) -> Option<&str> {
         None
     } else {
         Some(t)
+    }
+}
+
+/// v0.2.620：`fallback_timeout` 缺省回落（纯函数）：`Some(v)` 原样返回（含 0 与 `u64::MAX`），
+/// `None` 时流式（`upstream_stream == true`）回落 120 秒、否则 150 秒。
+/// 与旧内联式 `g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 })` 逐位一致；
+/// 纯 `Option<u64>` + `bool` 分支，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v620_fallback_timeout_secs(fallback_timeout: Option<u64>, upstream_stream: bool) -> u64 {
+    match fallback_timeout {
+        Some(v) => v,
+        None => {
+            if upstream_stream {
+                120
+            } else {
+                150
+            }
+        }
     }
 }
 
@@ -2677,7 +2698,8 @@ pub async fn relay_any(
             };
 
             let upstream_stream = stream && !use_pseudo_stream;
-            let timeout = g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 });
+            // v0.2.620：跨组兜底超时缺省回落抽离为纯函数 v620_fallback_timeout_secs（逐位一致）。
+            let timeout = v620_fallback_timeout_secs(g.cfg.fallback_timeout, upstream_stream);
             // ---- 首字竞速对冲（P3）：仅首个尝试、纯流式、小包、且能拿到换号备选时生效 ----
             let hedge_max_bytes = rp.as_ref().map(|p| p.hedge_max_bytes).unwrap_or(0);
             // v0.2.604：缺省回落 800 与下限 50 钳位走纯函数 v604_hedge_delay_ms（逐位一致）。
@@ -6009,6 +6031,34 @@ mod tests {
                 }
             };
             assert_eq!(v619_nonempty_trimmed(v), old, "v={v:?}");
+        }
+    }
+
+    // ---- v0.2.620：跨组兜底超时缺省回落抽离 v620_fallback_timeout_secs ----
+    #[test]
+    fn v620_fallback_timeout_secs_branches_match_inline_and_edges() {
+        use super::v620_fallback_timeout_secs;
+
+        // 缺省：流式 120，非流式 150。
+        assert_eq!(v620_fallback_timeout_secs(None, true), 120);
+        assert_eq!(v620_fallback_timeout_secs(None, false), 150);
+        // 显式值原样返回（含 0 与 u64::MAX），不受流式标志影响。
+        assert_eq!(v620_fallback_timeout_secs(Some(0), true), 0);
+        assert_eq!(v620_fallback_timeout_secs(Some(0), false), 0);
+        assert_eq!(v620_fallback_timeout_secs(Some(30), true), 30);
+        assert_eq!(v620_fallback_timeout_secs(Some(150), true), 150);
+        assert_eq!(v620_fallback_timeout_secs(Some(u64::MAX), true), u64::MAX);
+        assert_eq!(v620_fallback_timeout_secs(Some(u64::MAX), false), u64::MAX);
+        // 与旧内联式循环对照。
+        for &ov in &[None, Some(0u64), Some(1), Some(120), Some(150), Some(u64::MAX)] {
+            for &upstream_stream in &[true, false] {
+                let old = ov.unwrap_or(if upstream_stream { 120 } else { 150 });
+                assert_eq!(
+                    v620_fallback_timeout_secs(ov, upstream_stream),
+                    old,
+                    "ov={ov:?} upstream_stream={upstream_stream}"
+                );
+            }
         }
     }
 }
