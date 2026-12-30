@@ -23,6 +23,10 @@
 //!
 //! v0.2.604：`POST /api/proxy/test` 的探测次数回落与钳位 `count.unwrap_or(1).clamp(1, 10)`
 //! 抽成纯函数 `v604_proxy_test_count`（缺省 1，0 → 1，> 10 封顶 10，逐位一致）。
+//!
+//! v0.2.605：`POST /api/proxy/blacklist` 的拉黑时长上限钳位 `b.hours.min(24 * 30)` 抽成纯函数
+//! `v605_blacklist_hours`（定义于 L165，调用点 L2624，上限 720 小时，0 / 常规值原样，`u64::MAX` 封顶 720，逐位一致），
+//! 新增单测 `v605_blacklist_hours_branches_match_inline_and_clamps`（`#[test]` L9844，函数 L9845）。
 
 use std::collections::HashMap;
 
@@ -153,6 +157,13 @@ fn v603_tokentrend_win(raw: Option<&str>) -> u64 {
 /// 与旧内联式 `count.unwrap_or(1).clamp(1, 10)` 逐位一致；纯整数运算，无非有限值路径。
 fn v604_proxy_test_count(count: Option<usize>) -> usize {
     count.unwrap_or(1).clamp(1, 10)
+}
+
+/// v0.2.605：代理拉黑时长上限钳位（纯函数）：`hours.min(24 * 30)`，即超过 720 小时（30 天）
+/// 封顶 720，0 及 1..=720 原样返回。与旧内联式 `b.hours.min(24 * 30)` 逐位一致；
+/// 纯整数 `u64` 运算，`u64::MAX` 封顶 720，不溢出、无非有限值（NaN/Inf）路径。
+fn v605_blacklist_hours(hours: u64) -> u64 {
+    hours.min(24 * 30)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -2609,7 +2620,8 @@ pub async fn proxy_blacklist(
     if url.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "url 不能为空");
     }
-    if !ctx.pool.blacklist(url, b.hours.min(24 * 30)) {
+    // v0.2.605：上限钳位走纯函数 v605_blacklist_hours（逐位一致）。
+    if !ctx.pool.blacklist(url, v605_blacklist_hours(b.hours)) {
         return api_error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -9825,6 +9837,30 @@ mod tests {
         for raw in [None, Some(0usize), Some(1), Some(2), Some(9), Some(10), Some(11), Some(120), Some(usize::MAX)] {
             let old = raw.unwrap_or(1).clamp(1, 10);
             assert_eq!(v604_proxy_test_count(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.605：proxy/blacklist 拉黑时长上限钳位抽成 v605_blacklist_hours ----
+    #[test]
+    fn v605_blacklist_hours_branches_match_inline_and_clamps() {
+        use super::v605_blacklist_hours;
+        // 0（解除拉黑）与常规小时数原样返回。
+        assert_eq!(v605_blacklist_hours(0), 0);
+        assert_eq!(v605_blacklist_hours(1), 1);
+        assert_eq!(v605_blacklist_hours(6), 6);
+        assert_eq!(v605_blacklist_hours(24), 24);
+        assert_eq!(v605_blacklist_hours(719), 719);
+        // 上限边界：720（30 天）原样，> 720 封顶 720。
+        assert_eq!(v605_blacklist_hours(720), 720);
+        assert_eq!(v605_blacklist_hours(721), 720);
+        assert_eq!(v605_blacklist_hours(1_000), 720);
+        // 极值：u64::MAX 封顶 720，不溢出。
+        assert_eq!(v605_blacklist_hours(u64::MAX), 720);
+        assert_eq!(v605_blacklist_hours(u64::MAX - 1), 720);
+        // 与旧内联式逐位比对。
+        for h in [0u64, 1, 6, 24, 168, 719, 720, 721, 1_000, 24 * 365, u64::MAX - 1, u64::MAX] {
+            let old = h.min(24 * 30);
+            assert_eq!(v605_blacklist_hours(h), old, "h={h}");
         }
     }
 }

@@ -71,6 +71,7 @@
 //! - v0.2.602：低风险纯重构（2 处，2026-12-30）—— ① 侧栏导航项悬停发光 alpha 抽为纯函数 `v602_nav_glow_f`：深色 0.18 / 浅色 0.10 基底乘缓动值 hv，直接作为 `pt::glow` 的 f32 alpha 送入，与旧内联 `v602_nav_glow_f(col.dark, hv)` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；浅 hv=0.5 → 0x3d4ccccd）；hv 非有限或乘积非有限时归 0.0，f32::MAX 乘积仍有限（深 0x7e3851eb / 浅 0x7dcccccc）逐位一致；② Provider / 模型 / 接入卡玻璃高光深度抽为纯函数 `v602_sheen_h45`：`(高度 × 0.45).min(34.0)`，与旧内联逐位一致（to_bits：高度 10.0 → 0x40900000；75.0 → 0x42070000；80.0 及以上 → 34.0 即 0x42080000）；高度非有限或结果非有限时归 0.0（退化输入有意加固，不再把 NaN / +∞ 直接传入 glass_sheen）；两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.603：低风险纯重构（2 处，2026-12-30）—— ① 主操作按钮悬停落影 alpha 抽为纯函数 `v603_btn_primary_amb_a`：深色基底 0.30 / 浅色基底 0.20 乘缓动值 hv 再乘 255，`((base * hv) * 255.0).round() as u8` 逐位一致（深 hv=0.5 → 38、1.0 → 77；浅 hv=0.5 → 26、1.0 → 51），超出 [0, 255] 沿用旧内联 `round() as u8` 饱和语义（深 hv=4.0 → 255、浅 hv=4.0 → 204、−1.0 → 0）；hv 非有限或乘积非有限时归 0（退化输入有意加固：旧式 NaN → 0 一致、+∞ 旧式饱和为 255 有意改为 0）；② 中性小按钮悬停柔光 alpha 抽为纯函数 `v603_btn_ghost_glow_f`：深色 0.16 / 浅色 0.09 基底乘缓动值 hv，直接作为 `pt::glow` 的 f32 alpha 送入，与旧内联逐位一致（to_bits：深 hv=0.5 → 0x3da3d70a；浅 hv=0.5 → 0x3d3851ec）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e23d709 / 浅 0x7db851eb，逐位一致）。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.604：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停左上强调色余光混比抽为纯函数 `v604_card_corner_f`：深色 `0.085 + 0.05 * hv`、浅色 `0.055 + 0.04 * hv`，与旧内联逐位一致（to_bits：深 hv=0.0 → 0x3dae147b；0.5 → 0x3de147ae；1.0 → 0x3e0a3d71；浅 hv=0.0 → 0x3d6147ae；0.5 → 0x3d99999a；1.0 → 0x3dc28f5c）；hv 非有限（NaN / ±∞）或结果非有限时归 0.0（有限 hv 含 f32::MAX 结果仍有限：深 0x7d4ccccc / 浅 0x7d23d709，逐位一致）；② 信息芯片悬停左上强调色余光混比抽为纯函数 `v604_infocard_corner_f`：深色 `0.10 * (0.35 + 0.65 * hv)`、浅色 `0.065 * (0.35 + 0.65 * hv)`，与旧内联逐位一致（to_bits：深 hv=0.0 → 0x3d0f5c29；0.5 → 0x3d8a3d70；1.0 → 0x3dcccccd；浅 hv=0.0 → 0x3cba5e35；0.5 → 0x3d33b644；1.0 → 0x3d851eb8）；hv 非有限（NaN / ±∞）或中间量 / 结果非有限时归 0.0（有限 hv 含 f32::MAX 结果仍有限：深 0x7d851eb7 / 浅 0x7d2d0e54，逐位一致）。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.605：低风险纯重构（2 处，2026-12-30）—— ① 卡片悬停落影 alpha（u8，作为 `col.shadow_ink(...)` 入参）抽为纯函数 `v605_ovmodel_amb_a`：深色沿用旧内联 `28 + (12.0 * hv).round() as u8`、浅色常量 12（常规 [0, 1] hv 逐字节一致：深 hv=0.0 → 28、0.5 → 34、1.0 → 40；浅恒 12）；超出范围的有限 hv 增量夹到 [0, 227] 得 [28, 255]（旧式饱和 255 后 `28 + 255` 在 debug 下溢出，有意加固），hv 非有限或增量非有限时深色归 0；② 分页条底托底缘中段渐隐强调受光线 alpha 抽为纯函数 `v605_pager_lit_a`：深色 0.26 / 浅色 0.18（to_bits：0x3e851eb8 / 0x3e3851ec），常量分支逐位一致。两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3303,7 +3304,8 @@ fn micro_tile(ui: &mut Ui, col: &Colors, tint: Color32, width: f32, add: impl Fn
             offset: [0, 1],
             blur: if dark { 4 } else { 3 },
             spread: 0,
-            color: col.shadow_ink(if dark { 28 + (12.0 * hv).round() as u8 } else { 12 }),
+            // v0.2.605：卡片悬停落影 alpha 走纯函数 v605_ovmodel_amb_a（常规逐字节一致，非有限回落 0）。
+            color: col.shadow_ink(v605_ovmodel_amb_a(dark, hv)),
         }
         .as_shape(r, cr)),
     );
@@ -4820,7 +4822,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         let bx0 = rect.min.x + 14.0;
         let bx1 = rect.max.x - 14.0;
         let bxm = (bx0 + bx1) * 0.5;
-        let ba = if dark { 0.26 } else { 0.18 };
+        // v0.2.605：底缘强调受光线 alpha 走纯函数 v605_pager_lit_a（深 0.26 / 浅 0.18 逐位一致）。
+        let ba = v605_pager_lit_a(dark);
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bx0, rect.max.y - 1.6), Vec2::new((bxm - bx0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ba));
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(bxm, rect.max.y - 1.6), Vec2::new((bx1 - bxm).max(1.0), 1.0)), pt::a(col.accent, ba), pt::a(col.accent, 0.0));
     }
@@ -6133,6 +6136,37 @@ fn v604_infocard_corner_f(dark: bool, hv: f32) -> f32 {
         return 0.0;
     }
     r
+}
+
+/// v0.2.605：卡片悬停落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参）——
+/// 深色 `28 + (12.0 * hv).round() as u8`、浅色常量 12，沿用旧内联
+/// `if dark { 28 + (12.0 * hv).round() as u8 } else { 12 }`（常规 [0, 1] 有限 hv 逐字节一致：
+/// 深 hv=0.0 → 28、0.5 → 34、1.0 → 40；浅恒 12）；超出范围的有限 hv 将增量夹到 [0, 227] 再与 28 相加
+/// 得 [28, 255]（旧式 `as u8` 饱和到 255 后 `28 + 255` 在 debug 下溢出，此处有意加固）；hv 非有限或
+/// 增量非有限（如 f32::MAX 乘积溢出 +∞）时归 0（退化输入有意加固）。
+fn v605_ovmodel_amb_a(dark: bool, hv: f32) -> u8 {
+    if !dark {
+        return 12;
+    }
+    if !hv.is_finite() {
+        return 0;
+    }
+    let d = (12.0_f32 * hv).round();
+    if !d.is_finite() {
+        return 0;
+    }
+    28 + d.clamp(0.0, 227.0) as u8
+}
+
+/// v0.2.605：分页条底托底缘中段渐隐强调受光线 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色 0.26 / 浅色 0.18 常量（无缓动），与旧内联 `if dark { 0.26 } else { 0.18 }` 逐位一致
+/// （to_bits：深 0x3e851eb8、浅 0x3e3851ec；常量有限，无非有限分支）。
+fn v605_pager_lit_a(dark: bool) -> f32 {
+    if dark {
+        0.26_f32
+    } else {
+        0.18_f32
+    }
 }
 
 /// v0.2.602：侧栏导航项悬停发光 alpha（f32，作为 `pt::glow` 的 alpha 入参）—— 深色 0.18 / 浅色 0.10 基底乘缓动值 hv。
@@ -14531,5 +14565,54 @@ mod tests {
         assert_eq!(v604_infocard_corner_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v604_infocard_corner_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v604_infocard_corner_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v605_ovmodel_amb_a_branches() {
+        // 常规：深色 28 + round(12 * hv) 与旧内联 [0, 1] 有限 hv 逐字节一致；浅色恒 12。
+        assert_eq!(v605_ovmodel_amb_a(true, 0.0), 28);
+        assert_eq!(v605_ovmodel_amb_a(true, 0.1), 29);
+        assert_eq!(v605_ovmodel_amb_a(true, 0.25), 31);
+        assert_eq!(v605_ovmodel_amb_a(true, 0.5), 34);
+        assert_eq!(v605_ovmodel_amb_a(true, 0.7), 36);
+        assert_eq!(v605_ovmodel_amb_a(true, 0.999), 40);
+        assert_eq!(v605_ovmodel_amb_a(true, 1.0), 40);
+        assert_eq!(v605_ovmodel_amb_a(false, 0.0), 12);
+        assert_eq!(v605_ovmodel_amb_a(false, 0.5), 12);
+        assert_eq!(v605_ovmodel_amb_a(false, 1.0), 12);
+        // −0.0：深 round(−0.0) = −0.0 → 夹到 0 → 28（与 −0.0 入参下旧式 28 + (−0.0 as u8 = 0) 同）。
+        assert_eq!(v605_ovmodel_amb_a(true, -0.0), 28);
+        assert_eq!(v605_ovmodel_amb_a(false, -0.0), 12);
+        for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+            let old = if true { 28 + (12.0 * hv).round() as u8 } else { 12 };
+            assert_eq!(v605_ovmodel_amb_a(true, hv), old);
+            assert_eq!(v605_ovmodel_amb_a(false, hv), 12);
+        }
+        // 超出 [0, 1] 的有限 hv：旧式 as u8 饱和到 255 后 28 + 255 在 debug 下溢出，此处增量夹到 [0, 227] → [28, 255]。
+        assert_eq!(v605_ovmodel_amb_a(true, 1.5), 46);
+        assert_eq!(v605_ovmodel_amb_a(true, 4.0), 76);
+        assert_eq!(v605_ovmodel_amb_a(true, -1.0), 28);
+        assert_eq!(v605_ovmodel_amb_a(true, 100.0), 255);
+        // 有限极值：12 * f32::MAX 溢出 +∞，回落 0；浅色分支不依赖 hv 仍为 12。
+        assert_eq!(v605_ovmodel_amb_a(true, f32::MAX), 0);
+        assert_eq!(v605_ovmodel_amb_a(true, f32::MIN), 0);
+        assert_eq!(v605_ovmodel_amb_a(false, f32::MAX), 12);
+        assert_eq!(v605_ovmodel_amb_a(false, f32::MIN), 12);
+        // 非有限入参（NaN / +∞ / −∞）：深色回落 0，浅色常量 12。
+        assert_eq!(v605_ovmodel_amb_a(true, f32::NAN), 0);
+        assert_eq!(v605_ovmodel_amb_a(true, f32::INFINITY), 0);
+        assert_eq!(v605_ovmodel_amb_a(true, f32::NEG_INFINITY), 0);
+        assert_eq!(v605_ovmodel_amb_a(false, f32::NAN), 12);
+    }
+
+    #[test]
+    fn v605_pager_lit_a_branches() {
+        // 常量分支：深 0.26 / 浅 0.18，逐位对照旧内联。
+        assert_eq!(v605_pager_lit_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v605_pager_lit_a(false).to_bits(), 0x3e38_51ec);
+        for &dark in &[true, false] {
+            let old = if dark { 0.26_f32 } else { 0.18_f32 };
+            assert_eq!(v605_pager_lit_a(dark).to_bits(), old.to_bits());
+        }
     }
 }

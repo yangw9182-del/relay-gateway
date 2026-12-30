@@ -18,6 +18,9 @@
 //! （trim 后 `1` 或 ASCII 忽略大小写 `true` 为真，逐位一致）。
 //! v0.2.604：首字竞速对冲延迟 `rp.map(|p| p.hedge_delay_ms).unwrap_or(800).max(50)` 抽成纯函数
 //! `v604_hedge_delay_ms`（缺省 800，低于 50 钳到 50，逐位一致）。
+//! v0.2.605：竞速对冲阈值延迟 `sched.hedge_threshold_ms.clamp(200, 60_000)` 抽成纯函数
+//! `v605_hedge_threshold_ms`（定义于 L129，调用点 L3330，低于 200 钳到 200、高于 60_000 封顶 60_000，逐位一致），
+//! 新增单测 `v605_hedge_threshold_ms_branches_match_inline_and_clamps`（`#[test]` L5258，函数 L5259）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -118,6 +121,13 @@ fn v603_model_lock_flag(raw: &str) -> bool {
 /// 与旧内联式 `rp.map(|p| p.hedge_delay_ms).unwrap_or(800).max(50)` 逐位一致。
 fn v604_hedge_delay_ms(raw: Option<u64>) -> u64 {
     raw.unwrap_or(800).max(50)
+}
+
+/// v0.2.605：竞速对冲阈值毫秒（纯函数）：`ms.clamp(200, 60_000)`。
+/// 与旧内联式 `sched.hedge_threshold_ms.clamp(200, 60_000)` 逐位一致：0..=200 → 200，
+/// 201..=59_999 原值，>= 60_000（含 `u64::MAX`）封顶 60_000；纯整数运算，无非有限值路径。
+fn v605_hedge_threshold_ms(ms: u64) -> u64 {
+    ms.clamp(200, 60_000)
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -3316,7 +3326,8 @@ pub async fn relay_any(
                 tokio::pin!(rev_fut);
                 let mut rev_resp: Option<Response> = None;
                 {
-                    let delay = Duration::from_millis(sched.hedge_threshold_ms.clamp(200, 60_000));
+                    // v0.2.605：下限 200 与上限 60_000 钳位走纯函数 v605_hedge_threshold_ms（逐位一致）。
+                    let delay = Duration::from_millis(v605_hedge_threshold_ms(sched.hedge_threshold_ms));
                     let mut grp_fut = Some(grp_fut);
                     let sleep = tokio::time::sleep(delay);
                     tokio::pin!(sleep);
@@ -5240,6 +5251,33 @@ mod tests {
         for raw in [None, Some(0u64), Some(1), Some(49), Some(50), Some(51), Some(800), Some(60_000), Some(u64::MAX)] {
             let old = raw.unwrap_or(800).max(50);
             assert_eq!(v604_hedge_delay_ms(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.605：竞速对冲阈值延迟钳位抽成 v605_hedge_threshold_ms ----
+    #[test]
+    fn v605_hedge_threshold_ms_branches_match_inline_and_clamps() {
+        use super::v605_hedge_threshold_ms;
+        // 低于 200 钳到 200（含 0）。
+        assert_eq!(v605_hedge_threshold_ms(0), 200);
+        assert_eq!(v605_hedge_threshold_ms(1), 200);
+        assert_eq!(v605_hedge_threshold_ms(199), 200);
+        assert_eq!(v605_hedge_threshold_ms(200), 200);
+        // 区间内原值。
+        assert_eq!(v605_hedge_threshold_ms(201), 201);
+        assert_eq!(v605_hedge_threshold_ms(800), 800);
+        assert_eq!(v605_hedge_threshold_ms(59_999), 59_999);
+        assert_eq!(v605_hedge_threshold_ms(60_000), 60_000);
+        // 高于 60_000 封顶 60_000。
+        assert_eq!(v605_hedge_threshold_ms(60_001), 60_000);
+        assert_eq!(v605_hedge_threshold_ms(1_000_000), 60_000);
+        // 极值：u64::MAX 封顶 60_000，不溢出。
+        assert_eq!(v605_hedge_threshold_ms(u64::MAX), 60_000);
+        assert_eq!(v605_hedge_threshold_ms(u64::MAX - 1), 60_000);
+        // 与旧内联式逐位比对。
+        for ms in [0u64, 1, 199, 200, 201, 800, 59_999, 60_000, 60_001, 1_000_000, u64::MAX - 1, u64::MAX] {
+            let old = ms.clamp(200, 60_000);
+            assert_eq!(v605_hedge_threshold_ms(ms), old, "ms={ms}");
         }
     }
 }

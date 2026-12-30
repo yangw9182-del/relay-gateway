@@ -65,6 +65,7 @@
 //! - v0.2.602：低风险纯重构（2 处，2026-12-30）—— ① 条形 / 明细视图行间发丝分隔线 alpha 抽为纯函数 `v602_row_hair_a`：深色 0.44 / 浅色 0.34 基底乘 `(1.0 - hv)`，与旧内联 `(if dark { 0.44 } else { 0.34 }) * (1.0 - hv)` 逐位一致（to_bits：深 hv=0.0 → 0x3ee147ae；浅 hv=0.0 → 0x3eae147b；深 hv=0.5 → 0x3e6147ae；hv=1.0 → 0x00000000）；hv 非有限或乘积非有限时归 0.0，f32::MAX 的 `(1.0 - hv)` 仍有限（深 0xfee147ad / 浅 0xfeae147a）逐位一致；② 模式轨道 / 统计项芯片 / 溢出芯片落影 alpha 抽为纯函数 `v602_chip_shadow_a`：`v602_chip_shadow_a(dark)`（u8），与旧内联 `col.shadow_ink(v602_chip_shadow_a(dark))` 字面一致；两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.603：低风险纯重构（2 处，2026-12-30）—— ① 条形 / 明细视图明细行悬停左侧渐隐底 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v603_detail_left_f`：深色基底 0.20 / 浅色基底 0.13 乘缓动值 hv，与旧内联 `(if dark { 0.20 } else { 0.13 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3dcccccd；浅 hv=0.5 → 0x3d851eb8）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e4ccccc / 浅 0x7e051eb7，逐位一致）；② 最近调用（calls）行悬停语义内描边 alpha（f32，作为 `pt::a(tone.c500(), ...)` 入参）抽为纯函数 `v603_callrow_stroke_f`：深色 0.48 / 浅色 0.30 基底乘缓动值 rhv，与旧内联 `(if dark { 0.48 } else { 0.30 }) * rhv` 逐位一致（to_bits：深 rhv=0.5 → 0x3e75c28f；浅 rhv=0.5 → 0x3e19999a）；rhv 非有限或乘积非有限时归 0.0（有限 rhv 含 f32::MAX 乘积仍有限：深 0x7ef5c28e / 浅 0x7e999999，逐位一致）。两处均带 `#[test]`，不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.604：低风险纯重构（2 处，2026-12-30）—— ① 环形图图例行悬停语义淡染底 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v604_donut_row_fill_f`：深色基底 0.13 / 浅色基底 0.085 乘缓动值 lhv，与旧内联 `(if dark { 0.13 } else { 0.085 }) * lhv` 逐位一致（to_bits：深 lhv=0.5 → 0x3d851eb8；浅 lhv=0.5 → 0x3d2e147b）；lhv 非有限（NaN / ±∞）或乘积非有限时归 0.0（有限 lhv 含 f32::MAX 乘积仍有限：深 0x7e051eb7 / 浅 0x7dae147a，逐位一致；−0.0 入参保持旧式 −0.0 符号位 0x80000000）；② 条形 / 明细视图明细行悬停右侧渐隐端 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v604_detail_right_f`：深色基底 0.035 / 浅色基底 0.015 乘缓动值 hv，与旧内联 `(if dark { 0.035 } else { 0.015 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3c8f5c29；浅 hv=0.5 → 0x3bf5c28f）；hv 非有限（NaN / ±∞）或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7d0f5c28 / 浅 0x7c75c28e，逐位一致；−0.0 入参保持旧式 −0.0 符号位 0x80000000）。两处均带 `#[test]`，不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.605：低风险纯重构（2 处，2026-12-30）—— ① 环形图图例行悬停语义内描边 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v605_donut_row_ring_f`：深色基底 0.34 / 浅色基底 0.24 乘缓动值 lhv，与旧内联 `(if dark { 0.34 } else { 0.24 }) * lhv` 逐位一致（to_bits：深 lhv=0.5 → 0x3e2e147b；浅 lhv=0.5 → 0x3df5c28f；−0.0 入参保持旧式 −0.0 符号位 0x80000000）；lhv 非有限或乘积非有限时归 0.0（有限 lhv 含 f32::MAX 乘积仍有限：深 0x7eae147a / 浅 0x7e75c28e，逐位一致）；② 环形图首行语义底纹淡染 alpha（f32，作为 `pt::a(r.color, ...)` 入参）抽为纯函数 `v605_donut_row_band_f`：深色基底 0.065 / 浅色基底 0.045 乘 `(1.0 - lhv)`，与旧内联 `(if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)` 逐位一致（to_bits：深 lhv=0.0 → 0x3d851eb8、0.5 → 0x3d051eb8、1.0 → 0x00000000；浅 lhv=0.0 → 0x3d3851ec；有限 lhv=f32::MAX 时深 0xfd851eb7 / 浅 0xfd3851eb 逐位一致）；lhv 非有限或乘积非有限时归 0.0。两处均带 `#[test]`，不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -395,7 +396,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         if lhv > 0.004 {
                             // v0.2.604：图例行悬停淡染底 alpha 走纯函数 v604_donut_row_fill_f（常规逐位一致，非有限回落 0）。
                             p.rect_filled(row_r, CornerRadius::same(5), pt::a(r.color, v604_donut_row_fill_f(dark, lhv)));
-                            p.rect(row_r, CornerRadius::same(5), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, (if dark { 0.34 } else { 0.24 }) * lhv)), StrokeKind::Inside);
+                            // v0.2.605：图例行悬停内描边 alpha 走纯函数 v605_donut_row_ring_f（常规逐位一致，非有限回落 0）。
+                            p.rect(row_r, CornerRadius::same(5), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(r.color, v605_donut_row_ring_f(dark, lhv))), StrokeKind::Inside);
                             // v0.2.596：悬停顶光 alpha 走纯函数 v596_hov_hl_a（常规逐位一致，饱和转换口径不变）。
                             p.hline(egui::Rangef::new(row_r.min.x + 5.0, row_r.max.x - 5.0), row_r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(v596_hov_hl_a(dark, lhv, 60.0))));
                             p.rect_filled(Rect::from_min_size(Pos2::new(row_r.min.x + 0.5, y - 6.5), Vec2::new(2.0, 13.0)), CornerRadius::same(1), pt::a(r.color, 0.85 * lhv));
@@ -406,7 +408,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             let span = v562_span(lw - 8.0 - all_w);
                             if span > 0.0 {
                                 let rr = Rect::from_min_max(Pos2::new(lx + 4.0, y - row_h * 0.5 + 1.5), Pos2::new(lx + 4.0 + span * frac, y + row_h * 0.5 - 1.5));
-                                p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, (if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)));
+                                // v0.2.605：首行底纹淡染 alpha 走纯函数 v605_donut_row_band_f（常规逐位一致，非有限回落 0）。
+                                p.rect_filled(rr, CornerRadius::same(4), pt::a(r.color, v605_donut_row_band_f(dark, lhv)));
                             }
                         }
                         let dc = Pos2::new(lx + 16.0, y);
@@ -2883,6 +2886,47 @@ fn v602_chip_shadow_a(dark: bool) -> u8 {
     }
 }
 
+/// v0.2.605：环形图图例行悬停语义内描边 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参）——
+/// 深色 0.34 / 浅色 0.24 基底乘缓动值 lhv，与旧内联 `(if dark { 0.34 } else { 0.24 }) * lhv` 逐位一致
+/// （to_bits：深 lhv=0.0 → 0x00000000、0.5 → 0x3e2e147b、1.0 → 0x3eae147b；浅 lhv=0.5 → 0x3df5c28f；
+/// −0.0 保持旧式 0x80000000 符号位；有限 f32::MAX / f32::MIN 乘积仍有限：深 0x7eae147a / 0xfeae147a、
+/// 浅 0x7e75c28e / 0xfe75c28e）；lhv 非有限或乘积非有限时归 0.0（退化输入有意加固）。
+fn v605_donut_row_ring_f(dark: bool, lhv: f32) -> f32 {
+    if !lhv.is_finite() {
+        return 0.0;
+    }
+    let base = if dark { 0.34_f32 } else { 0.24_f32 };
+    if !base.is_finite() {
+        return 0.0;
+    }
+    let r = base * lhv;
+    if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.605：环形图首行语义底纹淡染 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参）——
+/// 深色 0.065 / 浅色 0.045 基底乘 `(1.0 - lhv)`，与旧内联 `(if dark { 0.065 } else { 0.045 }) * (1.0 - lhv)` 逐位一致
+/// （to_bits：深 lhv=0.0 → 0x3d851eb8、0.5 → 0x3d051eb8、1.0 → 0x00000000；浅 lhv=0.0 → 0x3d3851ec、
+/// 0.5 → 0x3cb851ec；−0.0 经 1.0 − (−0.0) = 1.0 得基底；有限 f32::MAX / f32::MIN 的 `1.0 - lhv` 仍有限：
+/// 深 lhv=MAX → 0xfd851eb7 / MIN → 0x7d851eb7；浅 lhv=MAX → 0xfd3851eb / MIN → 0x7d3851eb）；
+/// lhv 非有限或乘积非有限时归 0.0（与 v602_row_hair_a 同口径，退化输入有意加固）。
+fn v605_donut_row_band_f(dark: bool, lhv: f32) -> f32 {
+    if !lhv.is_finite() {
+        return 0.0;
+    }
+    let base = if dark { 0.065_f32 } else { 0.045_f32 };
+    if !base.is_finite() {
+        return 0.0;
+    }
+    let r = base * (1.0_f32 - lhv);
+    if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -4837,5 +4881,90 @@ mod tests {
         assert_eq!(v604_detail_right_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v604_detail_right_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v604_detail_right_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v605_donut_row_ring_f_branches() {
+        // 常规：[0, 1] 有限 lhv 与旧内联逐位一致（to_bits）。
+        assert_eq!(v605_donut_row_ring_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v605_donut_row_ring_f(true, 0.1).to_bits(), 0x3d0b_4396);
+        assert_eq!(v605_donut_row_ring_f(true, 0.25).to_bits(), 0x3dae_147b);
+        assert_eq!(v605_donut_row_ring_f(true, 0.5).to_bits(), 0x3e2e_147b);
+        assert_eq!(v605_donut_row_ring_f(true, 0.7).to_bits(), 0x3e73_b646);
+        assert_eq!(v605_donut_row_ring_f(true, 0.999).to_bits(), 0x3ead_e7eb);
+        assert_eq!(v605_donut_row_ring_f(true, 1.0).to_bits(), 0x3eae_147b);
+        assert_eq!(v605_donut_row_ring_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v605_donut_row_ring_f(false, 0.1).to_bits(), 0x3cc4_9ba6);
+        assert_eq!(v605_donut_row_ring_f(false, 0.25).to_bits(), 0x3d75_c28f);
+        assert_eq!(v605_donut_row_ring_f(false, 0.5).to_bits(), 0x3df5_c28f);
+        assert_eq!(v605_donut_row_ring_f(false, 0.7).to_bits(), 0x3e2c_0831);
+        assert_eq!(v605_donut_row_ring_f(false, 0.999).to_bits(), 0x3e75_83a5);
+        assert_eq!(v605_donut_row_ring_f(false, 1.0).to_bits(), 0x3e75_c28f);
+        // −0.0 入参：base * −0.0 保持旧式 −0.0 符号位（0x80000000）。
+        assert_eq!(v605_donut_row_ring_f(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v605_donut_row_ring_f(false, -0.0).to_bits(), 0x8000_0000);
+        for &dark in &[true, false] {
+            for &lhv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+                let old = (if dark { 0.34_f32 } else { 0.24_f32 }) * lhv;
+                assert_eq!(v605_donut_row_ring_f(dark, lhv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 lhv 与有限极值：与旧式逐位一致（不回落 0）。
+        assert_eq!(v605_donut_row_ring_f(true, 4.0).to_bits(), 0x3fae_147b);
+        assert_eq!(v605_donut_row_ring_f(false, 4.0).to_bits(), 0x3f75_c28f);
+        assert_eq!(v605_donut_row_ring_f(true, -1.0).to_bits(), 0xbeae_147b);
+        assert_eq!(v605_donut_row_ring_f(false, -1.0).to_bits(), 0xbe75_c28f);
+        assert_eq!(v605_donut_row_ring_f(true, f32::MAX).to_bits(), 0x7eae_147a);
+        assert_eq!(v605_donut_row_ring_f(false, f32::MAX).to_bits(), 0x7e75_c28e);
+        assert_eq!(v605_donut_row_ring_f(true, f32::MIN).to_bits(), 0xfeae_147a);
+        assert_eq!(v605_donut_row_ring_f(false, f32::MIN).to_bits(), 0xfe75_c28e);
+        // 非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v605_donut_row_ring_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v605_donut_row_ring_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v605_donut_row_ring_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v605_donut_row_ring_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v605_donut_row_band_f_branches() {
+        // 常规：[0, 1] 有限 lhv 与旧内联逐位一致（to_bits）。
+        assert_eq!(v605_donut_row_band_f(true, 0.0).to_bits(), 0x3d85_1eb8);
+        assert_eq!(v605_donut_row_band_f(true, 0.1).to_bits(), 0x3d6f_9db1);
+        assert_eq!(v605_donut_row_band_f(true, 0.25).to_bits(), 0x3d47_ae14);
+        assert_eq!(v605_donut_row_band_f(true, 0.5).to_bits(), 0x3d05_1eb8);
+        assert_eq!(v605_donut_row_band_f(true, 0.7).to_bits(), 0x3c9f_be77);
+        assert_eq!(v605_donut_row_band_f(true, 0.999).to_bits(), 0x3888_5029);
+        assert_eq!(v605_donut_row_band_f(true, 1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v605_donut_row_band_f(false, 0.0).to_bits(), 0x3d38_51ec);
+        assert_eq!(v605_donut_row_band_f(false, 0.1).to_bits(), 0x3d25_e354);
+        assert_eq!(v605_donut_row_band_f(false, 0.25).to_bits(), 0x3d0a_3d71);
+        assert_eq!(v605_donut_row_band_f(false, 0.5).to_bits(), 0x3cb8_51ec);
+        assert_eq!(v605_donut_row_band_f(false, 0.7).to_bits(), 0x3c5d_2f1c);
+        assert_eq!(v605_donut_row_band_f(false, 0.999).to_bits(), 0x383c_bdc3);
+        assert_eq!(v605_donut_row_band_f(false, 1.0).to_bits(), 0x0000_0000);
+        // −0.0 入参：1.0 − (−0.0) = 1.0，得基底，与旧内联同。
+        assert_eq!(v605_donut_row_band_f(true, -0.0).to_bits(), 0x3d85_1eb8);
+        assert_eq!(v605_donut_row_band_f(false, -0.0).to_bits(), 0x3d38_51ec);
+        for &dark in &[true, false] {
+            for &lhv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+                let old = (if dark { 0.065_f32 } else { 0.045_f32 }) * (1.0_f32 - lhv);
+                assert_eq!(v605_donut_row_band_f(dark, lhv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 lhv：保持旧式 f32 语义（不做 clamp）。
+        assert_eq!(v605_donut_row_band_f(true, 4.0).to_bits(), 0xbe47_ae14);
+        assert_eq!(v605_donut_row_band_f(false, 4.0).to_bits(), 0xbe0a_3d71);
+        assert_eq!(v605_donut_row_band_f(true, -1.0).to_bits(), 0x3e05_1eb8);
+        assert_eq!(v605_donut_row_band_f(false, -1.0).to_bits(), 0x3db8_51ec);
+        // 有限极值：1.0 − f32::MAX = −MAX，乘基底仍有限，与旧式逐位一致（不回落 0）。
+        assert_eq!(v605_donut_row_band_f(true, f32::MAX).to_bits(), 0xfd85_1eb7);
+        assert_eq!(v605_donut_row_band_f(false, f32::MAX).to_bits(), 0xfd38_51eb);
+        assert_eq!(v605_donut_row_band_f(true, f32::MIN).to_bits(), 0x7d85_1eb7);
+        assert_eq!(v605_donut_row_band_f(false, f32::MIN).to_bits(), 0x7d38_51eb);
+        // 非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v605_donut_row_band_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v605_donut_row_band_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v605_donut_row_band_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v605_donut_row_band_f(false, f32::NEG_INFINITY).to_bits(), 0);
     }
 }

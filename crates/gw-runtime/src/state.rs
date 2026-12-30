@@ -13,6 +13,7 @@
 //! v0.2.602：`HealthWindow::minute` 的毫秒→分钟桶序号 `now / 60_000` 抽成纯函数 `v602_ms_minute_index`（u64 整除无溢出，逐位一致）。
 //! v0.2.603：`AcctState::in_rate_quiet` 的 429 静默期判定抽成纯函数 `v603_rate_quiet_hit`（0/未来时间戳排除 + 饱和减法 + 毫秒窗口比较，逐位一致）。
 //! v0.2.604：`State::series_at` 与 `fill_series_window` 的窗口上限钳位 `minutes.min(180)` 抽成纯函数 `v604_series_minutes_cap`（全 u64 范围无溢出，逐位一致）。
+//! v0.2.605：`GroupState::rate_hits_120s` 的 120 秒新鲜度判定（`ts <= now && now.saturating_sub(ts) <= 120_000`）抽成纯函数 `v605_fresh_within_120s`（定义于 L193，调用点 L498，全 u64 范围饱和减法无溢出，逐位一致），新增单测 `v605_fresh_within_120s_branches_match_inline_and_edges`（`#[test]` L1898，函数 L1899）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -183,6 +184,15 @@ fn v603_rate_quiet_hit(last_429: u64, now: u64) -> bool {
 /// 纯整数 `u64` 运算，不存在非有限值（NaN/Inf）路径。
 fn v604_series_minutes_cap(minutes: u64) -> u64 {
     minutes.min(180)
+}
+
+/// v0.2.605：近 120 秒窗口新鲜度判定（纯函数）：时间戳 `ts` 不在未来（`ts <= now`）
+/// 且距 `now` 不超过 `120_000` 毫秒。与旧内联式 `t <= now && now.saturating_sub(t) <= 120_000`
+/// 逐位一致；全程饱和减法，`ts = 0` / `u64::MAX` 等极值不溢出、不 panic。
+/// 纯整数 `u64` 运算，不存在非有限值（NaN/Inf）路径；恰等于 120_000 计入窗口。
+fn v605_fresh_within_120s(ts: u64, now: u64) -> bool {
+    // v0.2.605：未来时间戳（时钟回拨）排除；饱和差值不超过 120_000ms 毫秒窗口。
+    ts <= now && now.saturating_sub(ts) <= 120_000
 }
 
 impl AcctState {
@@ -483,8 +493,9 @@ impl GroupState {
         let now = now_ms();
         let w = self.rate_win.lock();
         // 未来时间戳（时钟回拨）不能让 saturating_sub 恒为 0 而永久计入。
+        // v0.2.605：新鲜度判定走纯函数 v605_fresh_within_120s（逐位一致）。
         w.iter()
-            .filter(|t| **t <= now && now.saturating_sub(**t) <= 120_000)
+            .filter(|t| v605_fresh_within_120s(**t, now))
             .count()
     }
 
@@ -1881,5 +1892,36 @@ mod tests {
         assert_eq!(st.series_at(u64::MAX, 1_800_000_125).len(), 180);
         assert_eq!(st.series_at(180, 1_800_000_125).len(), 180);
         assert!(st.series_at(0, 1_800_000_125).is_empty());
+    }
+
+    // ---- v0.2.605：120 秒窗口新鲜度判定抽成 v605_fresh_within_120s ----
+    #[test]
+    fn v605_fresh_within_120s_branches_match_inline_and_edges() {
+        use super::v605_fresh_within_120s;
+        let now = 1_800_000_000u64;
+        // 窗口内（含边界 120_000）：计入。
+        assert!(v605_fresh_within_120s(now, now));
+        assert!(v605_fresh_within_120s(now - 1, now));
+        assert!(v605_fresh_within_120s(now - 119_999, now));
+        assert!(v605_fresh_within_120s(now - 120_000, now));
+        // 过期：超出 120_000ms 不计入。
+        assert!(!v605_fresh_within_120s(now - 120_001, now));
+        assert!(!v605_fresh_within_120s(0, now));
+        // 未来时间戳（时钟回拨）不计入。
+        assert!(!v605_fresh_within_120s(now + 1, now));
+        assert!(!v605_fresh_within_120s(u64::MAX, now));
+        // 极值：now=0 时仅 ts=0 命中；now=u64::MAX 时差值为 120_000 恰在边界内。
+        assert!(v605_fresh_within_120s(0, 0));
+        assert!(!v605_fresh_within_120s(1, 0));
+        assert!(v605_fresh_within_120s(u64::MAX, u64::MAX));
+        assert!(v605_fresh_within_120s(u64::MAX - 120_000, u64::MAX));
+        assert!(!v605_fresh_within_120s(u64::MAX - 120_001, u64::MAX));
+        // 与旧内联式逐位比对（含极值，全程饱和减法不溢出）。
+        for t in [0u64, 1, now - 120_001, now - 120_000, now, now + 1, u64::MAX - 120_000, u64::MAX] {
+            for n in [0u64, 1, now, now + 1, u64::MAX] {
+                let old = t <= n && n.saturating_sub(t) <= 120_000;
+                assert_eq!(v605_fresh_within_120s(t, n), old, "t={t} n={n}");
+            }
+        }
     }
 }

@@ -32,6 +32,10 @@
 //!
 //! v0.2.604：`ProxyPool::set_scope` 的范围归一（仅 `cn`/`foreign`/`all`/`off` 原样保留，其余回落 `cn`）
 //! 抽成纯函数 `v604_scope_norm`（逐位一致）。
+//!
+//! v0.2.605：`ProxyPool::verify_all` 的复验并发信号量下限 `concurrency.max(1)` 抽成纯函数
+//! `v605_verify_concurrency`（定义于 L1054，调用点 L708，0 → 1，其余原值，含 `usize::MAX`，逐位一致），
+//! 新增单测 `v605_verify_concurrency_branches_match_inline_and_clamps`（`#[test]` L2910，函数 L2911）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -700,7 +704,8 @@ impl ProxyPool {
             v
         };
         let candidates: Vec<ProxyEntry> = candidates.into_iter().take(limit).collect();
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+        // v0.2.605：并发下限走纯函数 v605_verify_concurrency（逐位一致）。
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(v605_verify_concurrency(concurrency)));
         let mut tasks = Vec::new();
         for p in candidates {
             let sem = sem.clone();
@@ -1041,6 +1046,13 @@ fn v603_mark_geo_country(country: &str) -> Option<String> {
     } else {
         Some(country.to_ascii_uppercase())
     }
+}
+
+/// v0.2.605：复验并发下限（纯函数）：`concurrency.max(1)`，0 → 1，其余原值。
+/// 与旧内联式 `concurrency.max(1)` 逐位一致；`usize::MAX` 原样返回，不参与算术、无溢出。
+/// 纯整数 `usize` 运算，不存在非有限值（NaN/Inf）路径。
+fn v605_verify_concurrency(concurrency: usize) -> usize {
+    concurrency.max(1)
 }
 
 /// v0.2.604：代理范围归一（纯函数）：仅精确 `cn` / `foreign` / `all` / `off` 原样返回，
@@ -2892,5 +2904,27 @@ mod tests {
             assert_eq!(pool.scope(), v);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.605：verify_all 并发下限抽成 v605_verify_concurrency ----
+    #[test]
+    fn v605_verify_concurrency_branches_match_inline_and_clamps() {
+        use super::v605_verify_concurrency;
+        // 0 钳到 1。
+        assert_eq!(v605_verify_concurrency(0), 1);
+        assert_eq!(v605_verify_concurrency(1), 1);
+        // 正数原值。
+        assert_eq!(v605_verify_concurrency(2), 2);
+        assert_eq!(v605_verify_concurrency(8), 8);
+        assert_eq!(v605_verify_concurrency(24), 24);
+        assert_eq!(v605_verify_concurrency(1_000), 1_000);
+        // 极值：usize::MAX 原样返回，不参与算术、不溢出。
+        assert_eq!(v605_verify_concurrency(usize::MAX), usize::MAX);
+        assert_eq!(v605_verify_concurrency(usize::MAX - 1), usize::MAX - 1);
+        // 与旧内联式逐位比对。
+        for c in [0usize, 1, 2, 7, 8, 24, 1_000, usize::MAX - 1, usize::MAX] {
+            let old = c.max(1);
+            assert_eq!(v605_verify_concurrency(c), old, "c={c}");
+        }
     }
 }

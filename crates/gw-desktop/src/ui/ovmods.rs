@@ -1,4 +1,14 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.605：图表第一百零九轮低风险打磨（复核 v0.2.604 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.604 未回退：v604_pill_edge_a（L2639）、v604_btn_glow_a（L2663）仍在原位、行为不变，调用点未变；
+//! - kpi 瓦片底部进度条轨道底色透明度抽成纯函数 v605_kpi_trk_a（L2678，调用点 L1482）：
+//!   深色恒 0.20、浅色恒 0.14（与旧内联 `if dark { 0.20 } else { 0.14 }` 逐位一致）；无浮点输入、无退化分支；
+//! - hero 主按钮柔光透明度抽成纯函数 v605_hero_btn_glow_a（L2688，调用点 L1235，调用传 k = 1.0）：
+//!   按悬停 / 主题选四档底色（悬停深 0.56 / 浅 0.44、常态深 0.42 / 浅 0.32），先选底色后乘权重 k，
+//!   与旧内联 `if hov { if dark { 0.56 } else { 0.44 } } else { if dark { 0.42 } else { 0.32 } }` 逐位一致；
+//!   k 非有限或乘积非有限回落对应底色（旧式 NaN 透传进 pt::glow、±Inf 溢出透明度）；
+//!   常规有限 k（1.0 / 0.0 / 0.25 / 0.5 / 0.75 / 1.3 / 2.0 / 1e38 / −0.0 / 负值 / ±f32::MAX）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 2 项 v605_kpi_trk_a_branches（L7460） / v605_hero_btn_glow_a_branches（L7473），不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.604：图表第一百零八轮低风险打磨（复核 v0.2.603 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.603 未回退：v603_kpi_glow_a（L2594）与 v603_kpi_edge_k（L2610）仍在原位、行为不变，两处调用点未变；
 //! - 顶栏英雄区三枚胶囊描边还原 alpha 混合权重抽成纯函数 v604_pill_edge_a（L2627，调用点 L988 / L1014 / L1037）：
@@ -1221,7 +1231,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             if pressed {
                 p.rect_filled(draw_r, cr8, pt::mix(col.accent, col.ink, if dark { 0.26 } else { 0.30 }));
             } else {
-                pt::glow(p, draw_r, pt::R_CTRL, col.accent, if hov { if dark { 0.56 } else { 0.44 } } else { if dark { 0.42 } else { 0.32 } }, 12);
+                // v0.2.605：主按钮柔光透明度走纯函数 v605_hero_btn_glow_a（k 传 1.0，四档底色逐位一致；非有限回落底色）。
+                pt::glow(p, draw_r, pt::R_CTRL, col.accent, v605_hero_btn_glow_a(dark, hov, 1.0), 12);
                 pt::shadow(p, draw_r, pt::R_CTRL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.22 }));
                 pt::paint_tex(p, &app.grads.cta, draw_r, pt::R_CTRL, Stroke::new(1.0, pt::a(pt::mix(col.accent, Color32::WHITE, 0.35), if dark { 0.42 } else { 0.50 })));
                 if hov {
@@ -1467,7 +1478,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let ratio = ratios[i] as f32;
         if ratio >= 0.0 && cw >= 120.0 {
             let trk = Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.max.y - 10.0), Vec2::new(draw.width() - 30.0, 4.0));
-            p.rect_filled(trk, CornerRadius::same(2), pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
+            // v0.2.605：进度条轨道底色透明度走纯函数 v605_kpi_trk_a（常规逐位一致）。
+            p.rect_filled(trk, CornerRadius::same(2), pt::a(tone.c500(), v605_kpi_trk_a(dark)));
             // v0.2.569：进度条宽走纯函数 kpi_bar_fill_w（常规有限输入逐位不变；非有限回落 0px）。
             let fw = kpi_bar_fill_w(trk.width(), ratio);
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
@@ -2656,6 +2668,37 @@ fn v604_btn_glow_a(dark: bool, k: f32) -> f32 {
         return base;
     }
     // v0.2.604：先选底色后乘 k，乘积非有限回落底色。
+    let a = base * k;
+    if a.is_finite() { a } else { base }
+}
+
+/// v0.2.605：kpi 瓦片底部进度条轨道底色透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 深色恒 0.20、浅色恒 0.14（按主题选底色，与旧内联 `if dark { 0.20 } else { 0.14 }` 次序一致）；
+/// 不读取任何浮点输入，故无退化分支；四档深色主题与浅色主题逐位一致。
+fn v605_kpi_trk_a(dark: bool) -> f32 {
+    // v0.2.605：底色按主题选取。
+    if dark { 0.20 } else { 0.14 }
+}
+
+/// v0.2.605：hero 主按钮柔光透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 先按悬停 / 按压与主题选四档底色（悬停深 0.56 / 浅 0.44；常态深 0.42 / 浅 0.32），
+/// 再乘悬停权重 k（调用点为 `hov ? 1.0 : 0.0`，先选底色后乘，与旧内联次序一致）；
+/// k 非有限或乘积非有限回落对应底色（旧式 NaN 透传进 pt::glow、±Inf 溢出透明度）；
+/// 常规有限 k（含 1.0 / 0 / 0.5 / 0.25 / 0.75 / 1.3 / −0.0 / 负值 / ±f32::MAX 有限乘积）与旧内联逐位一致。
+fn v605_hero_btn_glow_a(dark: bool, hov: bool, k: f32) -> f32 {
+    // v0.2.605：底色按悬停态与主题选取。
+    let base = if hov {
+        if dark { 0.56f32 } else { 0.44f32 }
+    } else if dark {
+        0.42f32
+    } else {
+        0.32f32
+    };
+    // v0.2.605：非有限 k 直接回落底色。
+    if !k.is_finite() {
+        return base;
+    }
+    // v0.2.605：先选底色后乘 k，乘积非有限回落底色。
     let a = base * k;
     if a.is_finite() { a } else { base }
 }
@@ -7410,6 +7453,100 @@ mod tests {
         for k in [1.0f32, 0.0f32] {
             assert_eq!(v604_btn_glow_a(true, k).to_bits(), (0.30f32 * k).to_bits());
             assert_eq!(v604_btn_glow_a(false, k).to_bits(), (0.20f32 * k).to_bits());
+        }
+    }
+
+    #[test]
+    fn v605_kpi_trk_a_branches() {
+        // v605_kpi_trk_a：深色恒 0.20（0x3e4c_cccd）、浅色恒 0.14（0x3e0f_5c29）；
+        // 不读取任何浮点输入，仅按主题二分支（无退化分支）；四档深色主题共用深色支、浅色主题走浅色支。
+        for _ in 0..4 {
+            assert_eq!(v605_kpi_trk_a(true).to_bits(), 0x3e4c_cccd);
+        }
+        assert_eq!(v605_kpi_trk_a(false).to_bits(), 0x3e0f_5c29);
+        // 调用点展开校验：与旧内联 if dark { 0.20 } else { 0.14 } 逐位一致。
+        assert_eq!(v605_kpi_trk_a(true).to_bits(), 0.20f32.to_bits());
+        assert_eq!(v605_kpi_trk_a(false).to_bits(), 0.14f32.to_bits());
+    }
+
+    #[test]
+    fn v605_hero_btn_glow_a_branches() {
+        // v605_hero_btn_glow_a：底色四档 —— 悬停深 0.56（0x3f0f_5c29）/ 浅 0.44（0x3ee1_47ae）；
+        // 常态深 0.42（0x3ed7_0a3d）/ 浅 0.32（0x3ea3_d70a）。k = 1.0（调用点取值）与 0.0（一般分支）：
+        assert_eq!(v605_hero_btn_glow_a(true, true, 1.0).to_bits(), 0x3f0f_5c29);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 1.0).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 1.0).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 1.0).to_bits(), 0x3ea3_d70a);
+        assert_eq!(v605_hero_btn_glow_a(true, true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 0.0).to_bits(), 0x0000_0000);
+        // 悬停档深 0.56 × k —— 0.25 → 0.14（0x3e0f_5c29）；0.5 → 0.28（0x3e8f_5c29）；0.75 → 0.42（0x3ed7_0a3e）；
+        // 1.3 → 0.728（0x3f3a_5e35）；2.0 → 1.12（0x3f8f_5c29）；1e38 → 5.6e37（0x7e28_84d4）。
+        assert_eq!(v605_hero_btn_glow_a(true, true, 0.25).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v605_hero_btn_glow_a(true, true, 0.5).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v605_hero_btn_glow_a(true, true, 0.75).to_bits(), 0x3ed7_0a3e);
+        assert_eq!(v605_hero_btn_glow_a(true, true, 1.3).to_bits(), 0x3f3a_5e35);
+        assert_eq!(v605_hero_btn_glow_a(true, true, 2.0).to_bits(), 0x3f8f_5c29);
+        assert_eq!(v605_hero_btn_glow_a(true, true, 1e38).to_bits(), 0x7e28_84d4);
+        // 悬停档浅 0.44 × k —— 0.25 → 0.11（0x3de1_47ae）；0.5 → 0.22（0x3e61_47ae）；0.75 → 0.33（0x3ea8_f5c2）；
+        // 1.3 → 0.572（0x3f12_6e97）；2.0 → 0.88（0x3f61_47ae）；1e38 → 4.4e37（0x7e04_685e）。
+        assert_eq!(v605_hero_btn_glow_a(false, true, 0.25).to_bits(), 0x3de1_47ae);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 0.5).to_bits(), 0x3e61_47ae);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 0.75).to_bits(), 0x3ea8_f5c2);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 1.3).to_bits(), 0x3f12_6e97);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 2.0).to_bits(), 0x3f61_47ae);
+        assert_eq!(v605_hero_btn_glow_a(false, true, 1e38).to_bits(), 0x7e04_685e);
+        // 常态档深 0.42 × k —— 0.25 → 0.105（0x3dd7_0a3d）；0.5 → 0.21（0x3e57_0a3d）；0.75 → 0.315（0x3ea1_47ae）；
+        // 1.3 → 0.546（0x3f0b_c6a7）；2.0 → 0.84（0x3f57_0a3d）；1e38 → 4.2e37（0x7dfc_c73e）。
+        assert_eq!(v605_hero_btn_glow_a(true, false, 0.25).to_bits(), 0x3dd7_0a3d);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 0.5).to_bits(), 0x3e57_0a3d);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 0.75).to_bits(), 0x3ea1_47ae);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 1.3).to_bits(), 0x3f0b_c6a7);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 2.0).to_bits(), 0x3f57_0a3d);
+        assert_eq!(v605_hero_btn_glow_a(true, false, 1e38).to_bits(), 0x7dfc_c73e);
+        // 常态档浅 0.32 × k —— 0.25 → 0.08（0x3da3_d70a）；0.5 → 0.16（0x3e23_d70a）；0.75 → 0.24（0x3e75_c28f）；
+        // 1.3 → 0.416（0x3ed4_fdf3）；2.0 → 0.64（0x3f23_d70a）；1e38 → 3.2e37（0x7dc0_97ce）。
+        assert_eq!(v605_hero_btn_glow_a(false, false, 0.25).to_bits(), 0x3da3_d70a);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 0.5).to_bits(), 0x3e23_d70a);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 0.75).to_bits(), 0x3e75_c28f);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 1.3).to_bits(), 0x3ed4_fdf3);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 2.0).to_bits(), 0x3f23_d70a);
+        assert_eq!(v605_hero_btn_glow_a(false, false, 1e38).to_bits(), 0x7dc0_97ce);
+        // −0.0 / 负 k：四档 −0.0 均保负零（0x8000_0000）；
+        // −0.5 → 悬停深 −0.28（0xbe8f_5c29）、悬停浅 −0.22（0xbe61_47ae）、常态深 −0.21（0xbe57_0a3d）、常态浅 −0.16（0xbe23_d70a）。
+        assert_eq!(v605_hero_btn_glow_a(true, true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v605_hero_btn_glow_a(false, true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v605_hero_btn_glow_a(true, false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v605_hero_btn_glow_a(false, false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v605_hero_btn_glow_a(true, true, -0.5).to_bits(), 0xbe8f_5c29);
+        assert_eq!(v605_hero_btn_glow_a(false, true, -0.5).to_bits(), 0xbe61_47ae);
+        assert_eq!(v605_hero_btn_glow_a(true, false, -0.5).to_bits(), 0xbe57_0a3d);
+        assert_eq!(v605_hero_btn_glow_a(false, false, -0.5).to_bits(), 0xbe23_d70a);
+        // 极值：k = f32::MAX → 悬停深 1.9054e38 有限（0x7f0f_5c28）/ 悬停浅 1.4972e38 有限（0x7ee1_47ad）/
+        // 常态深 1.4292e38 有限（0x7ed7_0a3c）/ 常态浅 1.0889e38 有限（0x7ea3_d709）；
+        // k = f32::MIN（−MAX）→ 同量负值有限透传（0xff0f_5c28 / 0xfee1_47ad / 0xfed7_0a3c / 0xfea3_d709）。
+        assert_eq!(v605_hero_btn_glow_a(true, true, f32::MAX).to_bits(), 0x7f0f_5c28);
+        assert_eq!(v605_hero_btn_glow_a(false, true, f32::MAX).to_bits(), 0x7ee1_47ad);
+        assert_eq!(v605_hero_btn_glow_a(true, false, f32::MAX).to_bits(), 0x7ed7_0a3c);
+        assert_eq!(v605_hero_btn_glow_a(false, false, f32::MAX).to_bits(), 0x7ea3_d709);
+        assert_eq!(v605_hero_btn_glow_a(true, true, f32::MIN).to_bits(), 0xff0f_5c28);
+        assert_eq!(v605_hero_btn_glow_a(false, true, f32::MIN).to_bits(), 0xfee1_47ad);
+        assert_eq!(v605_hero_btn_glow_a(true, false, f32::MIN).to_bits(), 0xfed7_0a3c);
+        assert_eq!(v605_hero_btn_glow_a(false, false, f32::MIN).to_bits(), 0xfea3_d709);
+        // 非有限 k（NaN / ±Inf）回落对应底色 0.56 / 0.44 / 0.42 / 0.32。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v605_hero_btn_glow_a(true, true, v).to_bits(), 0x3f0f_5c29);
+            assert_eq!(v605_hero_btn_glow_a(false, true, v).to_bits(), 0x3ee1_47ae);
+            assert_eq!(v605_hero_btn_glow_a(true, false, v).to_bits(), 0x3ed7_0a3d);
+            assert_eq!(v605_hero_btn_glow_a(false, false, v).to_bits(), 0x3ea3_d70a);
+        }
+        // 调用点展开校验：调用传 k = 1.0 时与旧内联 if hov { if dark { 0.56 } else { 0.44 } } else { if dark { 0.42 } else { 0.32 } } 逐位一致。
+        for hov in [true, false] {
+            let old_d = if hov { 0.56f32 } else { 0.42f32 };
+            let old_l = if hov { 0.44f32 } else { 0.32f32 };
+            assert_eq!(v605_hero_btn_glow_a(true, hov, 1.0).to_bits(), old_d.to_bits());
+            assert_eq!(v605_hero_btn_glow_a(false, hov, 1.0).to_bits(), old_l.to_bits());
         }
     }
 }
