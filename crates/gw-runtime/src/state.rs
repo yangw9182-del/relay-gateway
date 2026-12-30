@@ -7,6 +7,7 @@
 //! v0.2.578：`AcctState::health_factor` 内联式抽成 `v578_health_factor_of`（正常计数逐位不变，非有限 / 负值走中性守卫）。
 //! v0.2.579：`AcctState::health` 拉普拉斯平滑成功率内联式抽成 `v579_smoothed_rate_lap`（常规计数逐位不变，非有限 / 负值安全回落）。
 //! v0.2.598：`State::bump_series_at` 的分钟桶号 `now_secs - now_secs % 60` 抽成纯函数 `v598_minute_bucket`（全 u64 范围无溢出，逐位一致）。
+//! v0.2.600：`AcctState::speed_factor` 阈值判定抽成 `v600_speed_factor_class`（逐位一致，边界用显式单测锚定）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -123,6 +124,21 @@ fn v579_smoothed_rate_lap(ok: f64, fail: f64) -> f64 {
     }
 }
 
+/// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
+/// `< 3000ms` 快站 1.5，`< 10000ms` 正常 1.0，`>= 10000ms`（含 `u64::MAX`）慢站 0.5。
+/// 与旧内联 if/else 链逐位一致（`u64::MAX` 不参与任何算术，无溢出）。
+fn v600_speed_factor_class(ms: u64) -> f64 {
+    if ms == 0 {
+        1.0
+    } else if ms < 3000 {
+        1.5
+    } else if ms < 10000 {
+        1.0
+    } else {
+        0.5
+    }
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -145,15 +161,8 @@ impl AcctState {
     /// 速度因子：快站加权，慢站降权。未测过按 1.0。
     pub fn speed_factor(&self) -> f64 {
         let ms = self.last_ms.load(Ordering::Relaxed);
-        if ms == 0 {
-            1.0
-        } else if ms < 3000 {
-            1.5
-        } else if ms < 10000 {
-            1.0
-        } else {
-            0.5
-        }
+        // v0.2.600：阈值判定抽成纯函数 v600_speed_factor_class（逐位一致）。
+        v600_speed_factor_class(ms)
     }
 
     /// 是否在 429 静默期内（该期间只排到队尾，不排除）。
@@ -1614,5 +1623,41 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!((all[0].0.as_str(), all[0].1.as_str()), ("g1", "a"));
         assert_eq!((all[1].0.as_str(), all[1].1.as_str()), ("g2", "b"));
+    }
+
+    // ---- v0.2.600：speed_factor 阈值判定抽成 v600_speed_factor_class ----
+    #[test]
+    fn v600_speed_factor_class_matches_inline_thresholds_and_edges() {
+        use super::{v600_speed_factor_class, AcctState};
+        // 手算：0=未测 1.0；1..=2999 快站 1.5；3000..=9999 正常 1.0；>=10000 慢站 0.5。
+        assert_eq!(v600_speed_factor_class(0), 1.0);
+        assert_eq!(v600_speed_factor_class(1), 1.5);
+        assert_eq!(v600_speed_factor_class(2999), 1.5);
+        assert_eq!(v600_speed_factor_class(3000), 1.0);
+        assert_eq!(v600_speed_factor_class(9999), 1.0);
+        assert_eq!(v600_speed_factor_class(10000), 0.5);
+        assert_eq!(v600_speed_factor_class(u64::MAX), 0.5);
+        // 与旧内联 if/else 链逐位一致（扫描边界邻域与若干大值）。
+        for ms in (0u64..=10010).chain([60_000, 1_000_000, u64::MAX]) {
+            let old = if ms == 0 {
+                1.0
+            } else if ms < 3000 {
+                1.5
+            } else if ms < 10000 {
+                1.0
+            } else {
+                0.5
+            };
+            assert_eq!(v600_speed_factor_class(ms), old, "ms={ms}");
+        }
+        // 接线：AcctState::speed_factor 读 last_ms 走同一分类。
+        let st = AcctState::new("sf");
+        assert_eq!(st.speed_factor(), 1.0);
+        st.record_ok_ms(2999);
+        assert_eq!(st.speed_factor(), 1.5);
+        st.record_ok_ms(3000);
+        assert_eq!(st.speed_factor(), 1.0);
+        st.record_ok_ms(10000);
+        assert_eq!(st.speed_factor(), 0.5);
     }
 }

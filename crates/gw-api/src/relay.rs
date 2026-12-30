@@ -7,6 +7,8 @@
 //!
 //! v0.2.598：流式/非流式 TPS 计算的内联式抽成纯函数 `v598_gen_tps`（`ct == 0 || gen_ms == 0` 记 0，
 //! 常规有限输入与旧内联逐位一致）。
+//! v0.2.600：multipart 字段头部 `name="..."` 的边界判定抽成纯函数 `v600_multipart_name_boundary`
+//! （字段名只在开头/空白/分号/换行之后才生效，避免 `filename="model"` 误命中，逐位一致）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -3503,6 +3505,15 @@ pub async fn relay_multipart_passthrough(
 ///
 /// 只做定点扫描（`name="field"` → 头结束空行 → 下一个分隔符），不构建完整
 /// multipart 树：图片字段可能几 MB，解析成 `Vec<Part>` 会多一份拷贝。
+/// v0.2.600：multipart 里 `name="..."` 命中的位置是否处于字段边界：
+/// 位于开头（`pos == 0`）或前一字节是空白 / 制表 / 分号 / CR / LF 才算数，
+/// 避免 `filename="model"` 里的 `name="model"` 子串被误认。与旧内联式逐位一致。
+fn v600_multipart_name_boundary(hay: &[u8], pos: usize) -> bool {
+    pos == 0
+        || (pos - 1 < hay.len()
+            && matches!(hay[pos - 1], b' ' | b'\t' | b';' | b'\r' | b'\n'))
+}
+
 fn multipart_field(raw: &[u8], field: &str) -> Option<String> {
     let needle = format!("name=\"{field}\"");
     let nb = needle.as_bytes();
@@ -3512,8 +3523,8 @@ fn multipart_field(raw: &[u8], field: &str) -> Option<String> {
         let pos = find_sub(&hay[from..], nb)? + from;
         // v0.2.546：`name="model"` 会作为子串命中 `filename="model"`；只接受位于
         // 字段边界（开头 / 空白 / 分号 / 换行之后）的 name=。
-        let boundary = pos == 0
-            || matches!(hay[pos - 1], b' ' | b'\t' | b';' | b'\r' | b'\n');
+        // v0.2.600：边界判定走纯函数 v600_multipart_name_boundary（逐位一致）。
+        let boundary = v600_multipart_name_boundary(hay, pos);
         if !boundary {
             from = pos + nb.len();
             continue;
@@ -5019,5 +5030,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- v0.2.600：multipart 字段名边界判定抽成 v600_multipart_name_boundary ----
+    #[test]
+    fn v600_multipart_name_boundary_matches_inline_and_edges() {
+        use super::{multipart_field, v600_multipart_name_boundary};
+        // 位置 0 恒为边界（空切片也不越界访问）。
+        assert!(v600_multipart_name_boundary(b"", 0));
+        assert!(v600_multipart_name_boundary(b"name=\"a\"", 0));
+        // 前一字节为 空格/制表/分号/CR/LF 才放行。
+        let hay = b"x name=\"a\"";
+        assert!(v600_multipart_name_boundary(hay, 2)); // pos-1 为空格
+        assert!(!v600_multipart_name_boundary(hay, 1)); // 'x'
+        for (prefix, want) in [
+            (" ", true),
+            ("\t", true),
+            (";", true),
+            ("\r", true),
+            ("\n", true),
+            ("x", false),
+            ("-", false),
+            ("\"", false),
+            (":", false),
+        ] {
+            let buf = format!("{prefix}name=\"m\"");
+            assert_eq!(
+                v600_multipart_name_boundary(buf.as_bytes(), 1),
+                want,
+                "prefix={prefix:?}"
+            );
+        }
+        // 与旧内联式逐位比对（所有 pos 0..=len 及前后带典型字节的缓冲）。
+        for prefix in [b"".as_slice(), b" ", b"\t", b";", b"\r", b"\n", b"x", b"filename="] {
+            let mut buf = prefix.to_vec();
+            buf.extend_from_slice(b"name=\"model\"");
+            for pos in 0..=buf.len() {
+                let old = pos == 0 || matches!(buf[pos - 1], b' ' | b'\t' | b';' | b'\r' | b'\n');
+                assert_eq!(
+                    v600_multipart_name_boundary(&buf, pos),
+                    old,
+                    "prefix={prefix:?} pos={pos}"
+                );
+            }
+        }
+        // 越界 pos 保守返回 false（旧内联式只在 pos < hay.len() 时由 find_sub 产生）。
+        assert!(!v600_multipart_name_boundary(b"name=", 99));
+        // 接线：filename="model" 在前、真实 name="model" 在后时取到真实字段值而非文件名。
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"x\"; filename=\"model\"\r\n\r\nFAKE\r\n--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o\r\n--b--\r\n";
+        assert_eq!(multipart_field(body, "model").as_deref(), Some("gpt-4o"));
+        let only_file = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"model\"\r\n\r\nFAKE\r\n--b--\r\n";
+        assert_eq!(multipart_field(only_file, "model"), None);
     }
 }

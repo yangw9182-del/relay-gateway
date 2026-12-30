@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.600：图表第一百零四轮低风险打磨（复核 v0.2.599 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.599 未回退：v599_donut_track_a（约 L4512）、v599_empty_top_y（约 L4529）均在原位、行为不变；
+//! - 极暗深色主题亮度档插值权重抽成纯函数 v600_dark_t（约 L4553，调用点约 L889 / L2192 / L3467）：
+//!   clamp((boost − 1.0) ÷ 0.30, 0, 1)（先减后除再夹，与旧内联次序一致）；
+//!   boost 非有限、中间差 / 商非有限回落 0.0（旧式 NaN 透传进 pt::mix / 透明度、+Inf 经 clamp 得 1.0）；
+//!   常规有限 boost（dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38 端点）逐位一致，退化输入（含 f32::MAX 商溢出 +Inf）有意加固回落 0.0；
+//!   tip_sub_c / vbar 柱顶读数色 / ref_tag 底片透明度三处改为走该函数；
+//! - 新增纯逻辑单测 1 项 v600_dark_t_branches（约 L7212），不引入 egui 运行期依赖；测试总数 +1。
 //! v0.2.599：图表第一百零三轮低风险打磨（复核 v0.2.598 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.598 未回退：v598_track_tick_a（约 L4475）仍在原位、行为不变；
 //! - 环形图（donut）底环轨道透明度抽成纯函数 v599_donut_track_a（约 L4501，调用点约 L2864）：min(0.115 × boost, 0.18)（先乘后夹，与旧内联次序一致）；
@@ -877,7 +885,8 @@ fn clean_inline(s: &str) -> String {
 /// 让 10pt 的标签 / hint 在 obsidian / midnight / forest 等暗底上仍然清晰；浅色主题（porcelain 等）不变。
 pub(super) fn tip_sub_c(col: &Colors) -> Color32 {
     if col.dark {
-        let k = 0.10 + 0.10 * ((dark_boost(col) - 1.0) / 0.30).clamp(0.0, 1.0);
+        // v0.2.600：亮度档插值权重走纯函数 v600_dark_t（常规有限 boost 逐位一致；非有限 / 商溢出回落 0.0）。
+        let k = 0.10 + 0.10 * v600_dark_t(dark_boost(col));
         pt::mix(col.muted, col.ink, k)
     } else {
         col.muted
@@ -2179,7 +2188,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
     let f_lab = pt::ui_font(10.0);
     // v0.2.509：柱顶读数 / X 轴标签在极暗深色主题下向 ink 靠拢少许，与折线视图刻度字观感统一；浅色保持原色。
     let lab_c = if dark {
-        pt::mix(col.muted, col.ink, 0.14 * ((dark_boost(col) - 1.0) / 0.30).clamp(0.0, 1.0))
+        // v0.2.600：亮度档插值权重走纯函数 v600_dark_t（常规有限 boost 逐位一致；非有限 / 商溢出回落 0.0）。
+        pt::mix(col.muted, col.ink, 0.14 * v600_dark_t(dark_boost(col)))
     } else {
         col.muted
     };
@@ -3453,7 +3463,8 @@ fn ref_tag(p: &Painter, col: &Colors, x: f32, y: f32, text: &str, fg: Color32, a
     // v0.2.509：极暗深色主题下参考标签底片略加实（上限 0.95），避免柱线透出压低 9pt 读数。
     let bg = pt::a(
         pt::mix(col.elevated, col.surface, 0.25),
-        if dark { (0.86 + 0.09 * ((dark_boost(col) - 1.0) / 0.30).clamp(0.0, 1.0)).min(0.95) } else { 0.90 },
+        // v0.2.600：亮度档插值权重走纯函数 v600_dark_t（常规有限 boost 逐位一致；非有限 / 商溢出回落 0.0）。
+        if dark { (0.86 + 0.09 * v600_dark_t(dark_boost(col))).min(0.95) } else { 0.90 },
     );
     p.rect_filled(r, CornerRadius::same(3), bg);
     p.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, pt::a(fg, 0.34)), StrokeKind::Inside);
@@ -4531,6 +4542,28 @@ fn v599_empty_top_y(cy: f32, rect_min_y: f32, tot_h: f32) -> f32 {
     }
     let m = y.max(rect_min_y + 4.0);
     if m.is_finite() { m } else { fb }
+}
+
+/// v0.2.600：极暗深色主题亮度档插值权重（纯逻辑，便于退化 / 非有限输入回归）——
+/// clamp((boost − 1.0) ÷ 0.30, 0, 1)（先减后除再夹，与旧内联次序一致）；
+/// boost 非有限、中间差 / 商非有限或夹后非有限回落 0.0（旧式 NaN 透传进 pt::mix / 透明度、+Inf 经 clamp 得 1.0 假提亮）；
+/// 常规有限输入（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 3.0 / 1e38 端点、0 / 负值夹 0）
+/// 与 tip_sub_c / vbar 柱顶读数色 / ref_tag 底片透明度三处旧内联 `((dark_boost(col) - 1.0) / 0.30).clamp(0.0, 1.0)` 逐位一致；
+/// f32::MAX 时 (MAX − 1.0) ÷ 0.30 浮点溢出为 +Inf（旧内联经 clamp 得 1.0），本函数有意加固回落 0.0。
+fn v600_dark_t(boost: f32) -> f32 {
+    if !boost.is_finite() {
+        return 0.0;
+    }
+    let d = boost - 1.0;
+    if !d.is_finite() {
+        return 0.0;
+    }
+    let q = d / 0.30;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let c = q.clamp(0.0, 1.0);
+    if c.is_finite() { c } else { 0.0 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -7173,5 +7206,44 @@ mod tests {
         assert_eq!(v599_empty_top_y(f32::MAX, 50.0, f32::MIN).to_bits(), 0x4258_0000);
         assert_eq!(v599_empty_top_y(f32::MAX, 50.0, 0.0), f32::MAX);
         assert_eq!(v599_empty_top_y(f32::MAX, 50.0, 0.0).to_bits(), f32::MAX.to_bits());
+    }
+
+    #[test]
+    fn v600_dark_t_branches() {
+        // v600_dark_t：常规有限（dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3）与旧内联 ((boost − 1.0) / 0.30).clamp(0.0, 1.0) 逐位一致。
+        assert_eq!(v600_dark_t(1.0), 0.0);
+        assert_eq!(v600_dark_t(1.0).to_bits(), 0x0000_0000);
+        // (1.1 − 1.0) / 0.30 → 0.33333340（0x3eaa_aaad）；(1.2 − 1.0) / 0.30 → 0.66666681（0x3f2a_aaad）；
+        // (1.3 − 1.0) / 0.30 → 0.99999982（0x3f7f_fffd）。
+        assert_eq!(v600_dark_t(1.1).to_bits(), 0x3eaa_aaad);
+        assert_eq!(v600_dark_t(1.2).to_bits(), 0x3f2a_aaad);
+        assert_eq!(v600_dark_t(1.3).to_bits(), 0x3f7f_fffd);
+        // 越界夹：boost ≤ 1.0 夹 0.0；boost ≥ 1.3 夹 1.0（2.0 / 3.0 / 1e38 都落 1.0）。
+        assert_eq!(v600_dark_t(0.5).to_bits(), 0x0000_0000);
+        assert_eq!(v600_dark_t(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v600_dark_t(-0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v600_dark_t(-1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v600_dark_t(1.5).to_bits(), 0x3f80_0000);
+        assert_eq!(v600_dark_t(2.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v600_dark_t(3.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v600_dark_t(1e38).to_bits(), 0x3f80_0000);
+        assert_eq!(v600_dark_t(f32::MIN_POSITIVE).to_bits(), 0x0000_0000);
+        // 非有限输入回落 0.0（旧式 NaN 透传、+Inf 经 clamp 得 1.0 假提亮，有意加固）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v600_dark_t(v).to_bits(), 0x0000_0000);
+        }
+        // 中间商溢出：f32::MAX − 1.0 = f32::MAX，÷ 0.30 溢出为 +Inf → 回落 0.0（有意加固；旧内联 clamp 得 1.0）。
+        assert_eq!(v600_dark_t(f32::MAX).to_bits(), 0x0000_0000);
+        // f32::MIN（−MAX）→ 差负有限、商 −Inf（负溢出）→ 回落 0.0（旧式夹 0.0 同值）。
+        assert_eq!(v600_dark_t(f32::MIN).to_bits(), 0x0000_0000);
+        // 调用点展开校验：tip_sub_c 的 k = 0.10 + 0.10 × t。
+        // t = 0.99999982（1.3 档）→ 0.10 + 0.09999998 = 0.19999999（0x3e4c_cccc）。
+        assert_eq!((0.10f32 + 0.10 * v600_dark_t(1.3)).to_bits(), 0x3e4c_cccc);
+        // t = 0.33333340（1.1 档）→ 0.10 + 0.03333334 = 0.13333334（0x3e08_8889）。
+        assert_eq!((0.10f32 + 0.10 * v600_dark_t(1.1)).to_bits(), 0x3e08_8889);
+        // vbar 柱顶读数色混合权重 0.14 × t：1.2 档 → 0.09333336（0x3dbf_258f）；ref_tag 透明度 0.86 + 0.09 × t 取小 0.95：
+        // 1.2 档 → 0.92000002（0x3f6b_851f）。
+        assert_eq!((0.14f32 * v600_dark_t(1.2)).to_bits(), 0x3dbf_258f);
+        assert_eq!((0.86f32 + 0.09 * v600_dark_t(1.2)).min(0.95).to_bits(), 0x3f6b_851f);
     }
 }

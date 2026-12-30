@@ -84,10 +84,18 @@ pub async fn session(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
-fn key_tail(key: &str) -> String {
+/// v0.2.600：密钥尾部 4 字符脱敏（纯函数）：按 Unicode 标量（char，不是字节）取最后 4 个，
+/// 不足 4 个字符原样返回，空串返回空串，不 panic、不按字节切坏多字节字符。
+/// 与旧内联式 `chars[start..].iter().collect()` 逐字符一致。
+fn v600_key_tail(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     let start = chars.len().saturating_sub(4);
     chars[start..].iter().collect()
+}
+
+fn key_tail(key: &str) -> String {
+    // v0.2.600：走纯函数 v600_key_tail（逐字符一致）。
+    v600_key_tail(key)
 }
 
 // ---------------- 读 ----------------
@@ -6608,7 +6616,10 @@ pub async fn eco_artifact_create(
     }
 }
 
-fn escape_html(s: &str) -> String {
+/// v0.2.600：HTML 文本转义纯函数（artifact 预览复用）。单遍按字符映射
+/// `& < > " '` 五个实体，其余字符（含多字节 UTF-8 与空串）原样保留；
+/// 每字符只替换一次，已生成的 `&amp;` 不会被二次转义。
+fn v600_escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -6621,6 +6632,11 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+fn escape_html(s: &str) -> String {
+    // v0.2.600：转义实现抽成 v600_escape_html（逐字节一致）。
+    v600_escape_html(s)
 }
 
 pub async fn eco_artifact_preview(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
@@ -9554,5 +9570,60 @@ mod tests {
         let empty = series_json(5, &[]);
         assert_eq!(empty["summary"]["avg"], 0.0);
         assert_eq!(empty["summary"]["peak_avg"], 0.0);
+    }
+
+    // ---- v0.2.600：HTML 转义抽成 v600_escape_html ----
+    #[test]
+    fn v600_escape_html_escapes_five_entities_and_keeps_other_chars() {
+        use super::{escape_html, v600_escape_html};
+        // 空串与普通文本原样（无匹配字符不分配实体）。
+        assert_eq!(v600_escape_html(""), "");
+        assert_eq!(v600_escape_html("hello world 123"), "hello world 123");
+        // 五个实体逐一映射。
+        assert_eq!(v600_escape_html("&"), "&amp;");
+        assert_eq!(v600_escape_html("<"), "&lt;");
+        assert_eq!(v600_escape_html(">"), "&gt;");
+        assert_eq!(v600_escape_html("\""), "&quot;");
+        assert_eq!(v600_escape_html("'"), "&#39;");
+        // 混合串：按字符单遍替换，`&` 先于其它实体不会二次转义（手算：
+        // `<a href="x">` → `&lt;a href=&quot;x&quot;&gt;`）。
+        assert_eq!(
+            v600_escape_html("<a href=\"x\">"),
+            "&lt;a href=&quot;x&quot;&gt;"
+        );
+        assert_eq!(
+            v600_escape_html("Tom & Jerry's <b>"),
+            "Tom &amp; Jerry&#39;s &lt;b&gt;"
+        );
+        // 已含实体的输入：& 被再次转义一次（即 &amp;amp;），不会跳过（单遍）。
+        assert_eq!(v600_escape_html("&amp;"), "&amp;amp;");
+        assert_eq!(v600_escape_html("&lt;"), "&amp;lt;");
+        // 多字节 UTF-8 与非实体符号保持原样。
+        assert_eq!(v600_escape_html("中文<script>"), "中文&lt;script&gt;");
+        assert_eq!(v600_escape_html("a`b/c\\d"), "a`b/c\\d");
+        // 接线：escape_html 走同一实现。
+        assert_eq!(escape_html("<script>alert('x')</script>"), "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;");
+    }
+
+    // ---- v0.2.600：密钥尾 4 字符脱敏抽成 v600_key_tail ----
+    #[test]
+    fn v600_key_tail_takes_last_four_chars_and_handles_short_and_unicode() {
+        use super::{key_tail, v600_key_tail};
+        // 空串与不足 4 字符：原样返回（不 panic、不补位）。
+        assert_eq!(v600_key_tail(""), "");
+        assert_eq!(v600_key_tail("a"), "a");
+        assert_eq!(v600_key_tail("ab"), "ab");
+        assert_eq!(v600_key_tail("abc"), "abc");
+        // 恰好 4 字符与更长：取最后 4 个字符。
+        assert_eq!(v600_key_tail("abcd"), "abcd");
+        assert_eq!(v600_key_tail("sk-abc123"), "c123");
+        assert_eq!(v600_key_tail("sk-proj-0123456789abcdef"), "cdef");
+        // 多字节：按 char 而非字节截取，不切坏 UTF-8（7 个汉字取后 4 个）。
+        assert_eq!(v600_key_tail("中文密钥一二三"), "钥一二三");
+        assert_eq!(v600_key_tail("密"), "密");
+        // 接线：key_tail 与 v600_key_tail 同值。
+        for k in ["", "x", "abcd", "sk-abcdef", "中文密钥一二三"] {
+            assert_eq!(key_tail(k), v600_key_tail(k), "k={k}");
+        }
     }
 }

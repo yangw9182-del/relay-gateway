@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.600：图表第一百零四轮低风险打磨（复核 v0.2.599 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.599 未回退：v599_traffic_rate（约 L2428）在原位、行为不变；
+//! - hero 右侧动作面板按钮宽抽成纯函数 v600_hero_btn_w（约 L2455，调用点约 L854）：
+//!   floor((panel_w − gap) × 0.5)（先减后乘再 floor，与旧内联次序一致）；
+//!   panel_w / gap 任一非有限、中间差或结果非有限回落 16px（旧式 NaN 进 Rect 宽、+Inf 宽越出卡片）；
+//!   常规有限输入（如 panel_w 200–430、gap 8 → 96 / 106 / 146 / 175 / 194 / 211）逐位一致，退化输入有意加固；
+//! - health 仪表环环外 12 等分刻度透明度抽成纯函数 v600_ring_tick_a（约 L2473，调用点约 L4075）：
+//!   浅色不读取 db：长刻度 0.14 / 短刻度 0.07；深色长刻度 min(0.16 × db, 0.22)、短刻度 min(0.08 × db, 0.11)；
+//!   db 非有限回落对应上限 0.22 / 0.11（旧式 NaN 经 f32::min 已得上限、−Inf 经 min 透传负透明度为有意加固）；
+//!   常规有限 db（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38、0 / −0.0 / 负值 / ±f32::MAX 有限乘积）逐位一致；
+//! - 新增纯逻辑单测 2 项 v600_hero_btn_w_branches（约 L6835） / v600_ring_tick_a_branches（约 L6866），不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.599：图表第一百零三轮低风险打磨（复核 v0.2.598 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.598 未回退：v598_tip_cmp_suffix（约 L2363）、v598_kpi_ctry_share（约 L2387）均在原位、行为不变；
 //! - traffic 头部成功率读数抽成纯函数 v599_traffic_rate（约 L2416，调用点约 L2647）：
@@ -839,7 +850,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let panel_h = btn_h * 2.0 + gap;
     let bx2 = r.max.x - 20.0;
     let bx1 = bx2 - panel_w;
-    let bw = ((panel_w - gap) * 0.5).floor();
+    // v0.2.600：按钮宽走纯函数 v600_hero_btn_w（常规有限 panel_w / gap 逐位一致；非有限或差溢出回落 16px）。
+    let bw = v600_hero_btn_w(panel_w, gap);
     // v0.2.533：极窄卡（w < 146px）panel_w 下限 200 大于 w − 120，bx1 落到 r.min.x 左侧、left_max 落到 lx − 12 左侧，
     // 状态胶囊 / 号池 / 自检胶囊整行排到卡片左缘之外；left_max 不低于 r.min.x + 40（w ≥ 266 时 bx1 − 12 本就 ≥ 该值，像素不变）。
     let left_max = if compact { r.max.x - 20.0 } else { (bx1 - 12.0).max(r.min.x + 40.0) };
@@ -2435,6 +2447,45 @@ fn v599_traffic_rate(sum_total: f64, success_pct: f64, total: f64, sum_ok: f64) 
     if r.is_finite() { r } else { 0.0 }
 }
 
+/// v0.2.600：hero 右侧动作面板单枚按钮宽（纯逻辑，便于极窄 / 退化输入回归）——
+/// floor((panel_w − gap) × 0.5)（先减后乘再 floor，与旧内联次序一致）；
+/// panel_w / gap 任一非有限、中间差或结果非有限回落 16px（旧式 NaN 进 Rect 宽、+Inf 宽越出卡片）；
+/// 常规有限输入（panel_w 200 / 220 / 300 / 430、gap 8 → 96 / 106 / 146 / 211，奇数 panel_w 201 → 96）
+/// 与 hero 旧内联 `((panel_w - gap) * 0.5).floor()` 逐位一致；panel_w = f32::MAX、gap = −f32::MAX 时差溢出 +Inf 回落 16px。
+fn v600_hero_btn_w(panel_w: f32, gap: f32) -> f32 {
+    if !panel_w.is_finite() || !gap.is_finite() {
+        return 16.0;
+    }
+    let inner = panel_w - gap;
+    if !inner.is_finite() {
+        return 16.0;
+    }
+    let r = (inner * 0.5).floor();
+    if r.is_finite() { r } else { 16.0 }
+}
+
+/// v0.2.600：health 仪表环环外 12 等分刻度透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色不读取 db：长刻度（每 3 格）0.14、短刻度 0.07；深色长刻度 min(0.16 × db, 0.22)、短刻度 min(0.08 × db, 0.11)；
+/// db 非有限、乘积非有限或取小非有限回落对应上限 0.22 / 0.11
+/// （旧式 NaN 经 f32::min 本就得上限、−Inf 经 min 透传负透明度为有意加固；有限 db 在 0.16 / 0.08 系数下乘积恒有限，
+/// 含 ±f32::MAX 与次正规数逐位一致）；
+/// 常规有限 db（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38、0 / −0.0 / 负值）与 health 环形旧内联逐位一致。
+fn v600_ring_tick_a(dark: bool, long: bool, db: f32) -> f32 {
+    if !dark {
+        return if long { 0.14 } else { 0.07 };
+    }
+    let (factor, cap) = if long { (0.16f32, 0.22f32) } else { (0.08f32, 0.11f32) };
+    if !db.is_finite() {
+        return cap;
+    }
+    let p = factor * db;
+    if !p.is_finite() {
+        return cap;
+    }
+    let m = p.min(cap);
+    if m.is_finite() { m } else { cap }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4020,9 +4071,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let p1 = Pos2::new(c.x + r1 * a.cos(), c.y + r1 * a.sin());
                     // v0.2.513：极暗深色主题下环外 12 刻度按亮度分档提亮（短刻度 0.08→最多 0.11），浅色不变。
                     let db = if dark { ch::dark_boost(col) } else { 1.0 };
-                    let tick_a = if dark {
-                        if long { (0.16 * db).min(0.22) } else { (0.08 * db).min(0.11) }
-                    } else if long { 0.14 } else { 0.07 };
+                    // v0.2.600：环外刻度透明度走纯函数 v600_ring_tick_a（常规有限 db 逐位一致；非有限回落对应上限 0.22 / 0.11）。
+                    let tick_a = v600_ring_tick_a(dark, long, db);
                     p.line_segment([p0, p1], Stroke::new(1.0, pt::a(col.ink, tick_a)));
                 }
             }
@@ -6779,5 +6829,88 @@ mod tests {
         // sum_ok = 1e306、total = 1.0 → 商 1e306 → × 100 = 1e308 仍有限 → 夹 100.0。
         assert_eq!(v599_traffic_rate(0.0, 12.0, 1.0, 1e307), 0.0);
         assert_eq!(v599_traffic_rate(0.0, 12.0, 1.0, 1e306), 100.0);
+    }
+
+    #[test]
+    fn v600_hero_btn_w_branches() {
+        // v600_hero_btn_w：常规有限（hero panel_w 200 / 220 / 300 / 430，gap 8）与旧内联 ((panel_w − gap) × 0.5).floor() 逐位一致。
+        assert_eq!(v600_hero_btn_w(200.0, 8.0), 96.0);
+        assert_eq!(v600_hero_btn_w(200.0, 8.0).to_bits(), 0x42c0_0000);
+        assert_eq!(v600_hero_btn_w(220.0, 8.0), 106.0);
+        assert_eq!(v600_hero_btn_w(220.0, 8.0).to_bits(), 0x42d4_0000);
+        assert_eq!(v600_hero_btn_w(300.0, 8.0), 146.0);
+        assert_eq!(v600_hero_btn_w(300.0, 8.0).to_bits(), 0x4312_0000);
+        assert_eq!(v600_hero_btn_w(430.0, 8.0), 211.0);
+        assert_eq!(v600_hero_btn_w(430.0, 8.0).to_bits(), 0x4353_0000);
+        // 奇数 panel_w 向下取整：(201 − 8) × 0.5 = 96.5 → 96；(239 − 8) × 0.5 = 115.5 → 115；(358 − 8) × 0.5 = 175。
+        assert_eq!(v600_hero_btn_w(201.0, 8.0), 96.0);
+        assert_eq!(v600_hero_btn_w(239.0, 8.0), 115.0);
+        assert_eq!(v600_hero_btn_w(358.0, 8.0), 175.0);
+        // gap 0 → panel_w / 2 取整：400 → 200；panel_w = gap → 0。
+        assert_eq!(v600_hero_btn_w(400.0, 0.0), 200.0);
+        assert_eq!(v600_hero_btn_w(300.0, 300.0).to_bits(), 0x0000_0000);
+        // 非有限输入回落 16px（0x4180_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v600_hero_btn_w(v, 8.0), 16.0);
+            assert_eq!(v600_hero_btn_w(v, 8.0).to_bits(), 0x4180_0000);
+            assert_eq!(v600_hero_btn_w(300.0, v).to_bits(), 0x4180_0000);
+        }
+        // 极值：(f32::MAX − 8) × 0.5 有限（f32::MAX × 0.5 → 0x7eff_ffff），不回落；
+        // f32::MAX − (−f32::MAX) = +Inf 非有限 → 回落 16px；
+        // 300 − (−f32::MAX) 在 f32 下仍为 f32::MAX 有限（+300 被舍入掉）→ 0x7eff_ffff，不回落。
+        assert_eq!(v600_hero_btn_w(f32::MAX, 8.0).to_bits(), 0x7eff_ffff);
+        assert_eq!(v600_hero_btn_w(f32::MAX, -f32::MAX).to_bits(), 0x4180_0000);
+        assert_eq!(v600_hero_btn_w(300.0, -f32::MAX).to_bits(), 0x7eff_ffff);
+    }
+
+    #[test]
+    fn v600_ring_tick_a_branches() {
+        // v600_ring_tick_a：浅色不读取 db，长刻度 0.14（0x3e0f_5c29）、短刻度 0.07（0x3d8f_5c29）。
+        assert_eq!(v600_ring_tick_a(false, true, 1.0).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v600_ring_tick_a(false, false, 1.0).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v600_ring_tick_a(false, true, f32::NAN).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v600_ring_tick_a(false, false, f32::INFINITY).to_bits(), 0x3d8f_5c29);
+        // 深色长刻度 min(0.16 × db, 0.22)：四档 1.0 / 1.1 / 1.2 / 1.3 → 0.16 / 0.176 / 0.192 / 0.20799999。
+        assert_eq!(v600_ring_tick_a(true, true, 1.0).to_bits(), 0x3e23_d70a);
+        assert_eq!(v600_ring_tick_a(true, true, 1.1).to_bits(), 0x3e34_3958);
+        assert_eq!(v600_ring_tick_a(true, true, 1.2).to_bits(), 0x3e44_9ba6);
+        assert_eq!(v600_ring_tick_a(true, true, 1.3).to_bits(), 0x3e54_fdf3);
+        // 超上限夹到 0.22（0x3e61_47ae）：db = 2.0 / 1e38 均落上限。
+        assert_eq!(v600_ring_tick_a(true, true, 2.0).to_bits(), 0x3e61_47ae);
+        assert_eq!(v600_ring_tick_a(true, true, 1e38).to_bits(), 0x3e61_47ae);
+        // 深色短刻度 min(0.08 × db, 0.11)：四档 → 0.08 / 0.088 / 0.096 / 0.10399999；db = 2.0 夹 0.11（0x3de1_47ae）。
+        assert_eq!(v600_ring_tick_a(true, false, 1.0).to_bits(), 0x3da3_d70a);
+        assert_eq!(v600_ring_tick_a(true, false, 1.1).to_bits(), 0x3db4_3958);
+        assert_eq!(v600_ring_tick_a(true, false, 1.2).to_bits(), 0x3dc4_9ba6);
+        assert_eq!(v600_ring_tick_a(true, false, 1.3).to_bits(), 0x3dd4_fdf3);
+        assert_eq!(v600_ring_tick_a(true, false, 2.0).to_bits(), 0x3de1_47ae);
+        // 零 / 负 db：0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000，旧式一致）；
+        // db = 0.5 → 长 0.08（0x3da3_d70a）、短 0.04（0x3d23_d70a）；db = −1.0 → 长 −0.16（0xbe23_d70a）、短 −0.08（0xbda3_d70a）。
+        assert_eq!(v600_ring_tick_a(true, true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v600_ring_tick_a(true, true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v600_ring_tick_a(true, true, 0.5).to_bits(), 0x3da3_d70a);
+        assert_eq!(v600_ring_tick_a(true, false, 0.5).to_bits(), 0x3d23_d70a);
+        assert_eq!(v600_ring_tick_a(true, true, -1.0).to_bits(), 0xbe23_d70a);
+        assert_eq!(v600_ring_tick_a(true, false, -1.0).to_bits(), 0xbda3_d70a);
+        // 非有限 db（NaN / ±Inf）回落对应上限 0.22（长）/ 0.11（短）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v600_ring_tick_a(true, true, v).to_bits(), 0x3e61_47ae);
+            assert_eq!(v600_ring_tick_a(true, false, v).to_bits(), 0x3de1_47ae);
+        }
+        // 极值：db = f32::MAX → 0.16 × MAX = 5.444517e37 有限（长）/ 0.08 × MAX = 2.722259e37 有限（短），
+        // 经 min 得上限 0.22（0x3e61_47ae）/ 0.11（0x3de1_47ae）。
+        assert_eq!(v600_ring_tick_a(true, true, f32::MAX).to_bits(), 0x3e61_47ae);
+        assert_eq!(v600_ring_tick_a(true, false, f32::MAX).to_bits(), 0x3de1_47ae);
+        // db = f32::MIN（−MAX）→ 0.16 × MIN = −5.444517e37 有限（长，0xfe23_d709）/ 0.08 × MIN = −2.722259e37 有限（短，0xfda3_d709），
+        // 经 min 透传有限负值（与旧内联逐位一致）。
+        assert_eq!(v600_ring_tick_a(true, true, f32::MIN).to_bits(), 0xfe23_d709);
+        assert_eq!(v600_ring_tick_a(true, false, f32::MIN).to_bits(), 0xfda3_d709);
+        // 小正值：db = f32::MIN_POSITIVE（0x0080_0000）→ 0.16 × 该值 = 1.880791e-39 次正规数（长，0x0014_7ae1）/
+        // 0.08 × 该值 = 9.403960e-40（短，0x000a_3d71），均为有限正值逐位保留。
+        assert_eq!(v600_ring_tick_a(true, true, f32::MIN_POSITIVE).to_bits(), 0x0014_7ae1);
+        assert_eq!(v600_ring_tick_a(true, false, f32::MIN_POSITIVE).to_bits(), 0x000a_3d71);
+        // 真下溢：db = f32::from_bits(1)（最小次正规数 ≈ 1.4013e-45）→ 0.16 × 该值 = 0.0 / 0.08 × 该值 = 0.0（位型 0x0000_0000）。
+        assert_eq!(v600_ring_tick_a(true, true, f32::from_bits(1)).to_bits(), 0x0000_0000);
+        assert_eq!(v600_ring_tick_a(true, false, f32::from_bits(1)).to_bits(), 0x0000_0000);
     }
 }

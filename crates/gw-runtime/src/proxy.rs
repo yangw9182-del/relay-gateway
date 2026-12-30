@@ -16,6 +16,9 @@
 //!
 //! v0.2.598：`mark_ok` 的 `region` 非空才覆盖抽成纯函数 `v598_region_override`（`None` 不覆盖，
 //! `Some("")` 不覆盖，常规非空值与旧内联式逐位一致）。
+//!
+//! v0.2.600：`mark_bad` 的拉黑截止抽成纯函数 `v600_bad_until_after_failure`，`blacklist` 的
+//! 小时→截止秒换算抽成 `v600_blacklist_until`（饱和算术，逐位一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -604,7 +607,8 @@ impl ProxyPool {
         if let Some(e) = g.get_mut(url) {
             // v0.2.538：饱和递增 + 饱和加法，避免超大 fail_streak / 近 u64::MAX 的 now 溢出。
             e.fail_streak = e.fail_streak.saturating_add(1);
-            e.bad_until = now.saturating_add(if e.fail_streak >= 5 { 6 * 3600 } else { 180 });
+            // v0.2.600：拉黑截止走纯函数 v600_bad_until_after_failure（逐位一致）。
+            e.bad_until = v600_bad_until_after_failure(e.fail_streak, now);
             drop(g);
             self.touch(url);
         }
@@ -645,7 +649,8 @@ impl ProxyPool {
                         e.fail_streak = 0;
                     } else {
                         // v0.2.538：hours * 3600 与 now + … 双重饱和，极大 hours 不溢出回绕成过去时刻。
-                        e.bad_until = now.saturating_add(hours.saturating_mul(3600));
+                        // v0.2.600：走纯函数 v600_blacklist_until（逐位一致）。
+                        e.bad_until = v600_blacklist_until(now, hours);
                         e.fail_streak = e.fail_streak.max(5);
                     }
                     true
@@ -975,6 +980,19 @@ fn v598_region_override(region: Option<&str>) -> Option<&str> {
         Some(r) if !r.is_empty() => Some(r),
         _ => None,
     }
+}
+
+/// v0.2.600：失败计数累加后的拉黑截止秒：连续失败 `>= 5` 长拉黑 `6*3600` 秒，
+/// 否则短拉黑 `180` 秒，与 `now` 饱和相加（近 `u64::MAX` 不回绕）。
+/// 与旧内联式 `now.saturating_add(if fail_streak >= 5 { 6 * 3600 } else { 180 })` 逐位一致。
+fn v600_bad_until_after_failure(fail_streak: u32, now: u64) -> u64 {
+    now.saturating_add(if fail_streak >= 5 { 6 * 3600 } else { 180 })
+}
+
+/// v0.2.600：手动拉黑的小时数换算截止秒：`now + hours * 3600`，乘法与加法均饱和
+/// （`hours = u64::MAX` 不回绕成过去时刻）。与旧内联式逐位一致。
+fn v600_blacklist_until(now: u64, hours: u64) -> u64 {
+    now.saturating_add(hours.saturating_mul(3600))
 }
 
 /// v0.2.576：代理文本字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
@@ -2601,5 +2619,59 @@ mod tests {
         assert_eq!(region("cn"), Some(("CN".to_string(), "cn".to_string())));
         assert_eq!(region("US"), Some(("US".to_string(), "foreign".to_string())));
         assert_eq!(region(""), None);
+    }
+
+    // ---- v0.2.600：失败拉黑截止 v600_bad_until_after_failure ----
+    #[test]
+    fn v600_bad_until_after_failure_matches_inline_and_saturates() {
+        use super::v600_bad_until_after_failure;
+        // 手算：streak 1..=4 → +180；streak >= 5 → +21600(6h)；now 饱和。
+        assert_eq!(v600_bad_until_after_failure(1, 1000), 1180);
+        assert_eq!(v600_bad_until_after_failure(4, 1000), 1180);
+        assert_eq!(v600_bad_until_after_failure(5, 1000), 22_600);
+        assert_eq!(v600_bad_until_after_failure(6, 1000), 22_600);
+        assert_eq!(v600_bad_until_after_failure(u32::MAX, 1000), 22_600);
+        // 溢出边界单独显式断言（不放进旧式循环做加法）。
+        assert_eq!(v600_bad_until_after_failure(0, u64::MAX), u64::MAX);
+        assert_eq!(v600_bad_until_after_failure(5, u64::MAX), u64::MAX);
+        assert_eq!(v600_bad_until_after_failure(1, u64::MAX - 100), u64::MAX);
+        assert_eq!(v600_bad_until_after_failure(1, u64::MAX - 180), u64::MAX);
+        assert_eq!(v600_bad_until_after_failure(1, u64::MAX - 181), u64::MAX - 1);
+        // 与旧内联式逐位比对（安全输入范围，不触发溢出）。
+        for streak in [0u32, 1, 2, 3, 4, 5, 6, 100, u32::MAX] {
+            for now in [0u64, 1, 1_700_000_000, 1_000_000_000_000] {
+                let old = now.saturating_add(if streak >= 5 { 6 * 3600 } else { 180 });
+                assert_eq!(v600_bad_until_after_failure(streak, now), old, "streak={streak} now={now}");
+            }
+        }
+    }
+
+    // ---- v0.2.600：手动拉黑截止 v600_blacklist_until ----
+    #[test]
+    fn v600_blacklist_until_matches_inline_and_saturates_overflow() {
+        use super::v600_blacklist_until;
+        // 手算：1h → +3600；6h → +21600；24h → +86400。
+        assert_eq!(v600_blacklist_until(1000, 1), 4600);
+        assert_eq!(v600_blacklist_until(1000, 6), 22_600);
+        assert_eq!(v600_blacklist_until(1000, 24), 87_400);
+        assert_eq!(v600_blacklist_until(0, 1), 3600);
+        // 乘法饱和：hours = u64::MAX → 乘积 u64::MAX，再加 now 饱和。
+        assert_eq!(v600_blacklist_until(0, u64::MAX), u64::MAX);
+        assert_eq!(v600_blacklist_until(100, u64::MAX), u64::MAX);
+        // 精确边界：u64::MAX / 3600 = 5124095576030431 → 乘积 18446744073709551600。
+        let h = u64::MAX / 3600;
+        assert_eq!(v600_blacklist_until(0, h), 18_446_744_073_709_551_600);
+        assert_eq!(v600_blacklist_until(15, h), u64::MAX);
+        assert_eq!(v600_blacklist_until(100, h), u64::MAX);
+        assert_eq!(v600_blacklist_until(0, h + 1), u64::MAX);
+        // 溢出边界显式断言：now = u64::MAX 恒饱和。
+        assert_eq!(v600_blacklist_until(u64::MAX, 1), u64::MAX);
+        // 与旧内联式逐位比对（安全输入范围）。
+        for hours in [0u64, 1, 2, 6, 12, 24, 72, 720, 100_000] {
+            for now in [0u64, 1_700_000_000, 1_000_000_000_000] {
+                let old = now.saturating_add(hours.saturating_mul(3600));
+                assert_eq!(v600_blacklist_until(now, hours), old, "hours={hours} now={now}");
+            }
+        }
     }
 }
