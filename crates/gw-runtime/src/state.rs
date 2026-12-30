@@ -10,6 +10,7 @@
 //! v0.2.600：`AcctState::speed_factor` 阈值判定抽成 `v600_speed_factor_class`（逐位一致，边界用显式单测锚定）。
 //! v0.2.601：`AcctState::mark_model_bad` 的模型黑名单截止计算抽成 `v601_model_bad_until`（饱和加法，逐位一致）；
 //! `HealthWindow::totals_at` 的分钟桶窗口判定抽成 `v601_bucket_in_window`（未来桶排除，逐位一致）。
+//! v0.2.602：`HealthWindow::minute` 的毫秒→分钟桶序号 `now / 60_000` 抽成纯函数 `v602_ms_minute_index`（u64 整除无溢出，逐位一致）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -157,6 +158,13 @@ fn v601_model_bad_until(now: u64, consec: u32) -> u64 {
 /// 全程饱和减法，`m = 0 / u64::MAX` 等极值不溢出、不 panic。
 fn v601_bucket_in_window(m: u64, now: u64) -> bool {
     m <= now && now.saturating_sub(m) < 10
+}
+
+/// v0.2.602：HealthWindow 的毫秒时间戳→分钟桶序号（`floor(now_ms / 60_000)`）。
+/// 与旧内联式 `now / 60_000` 逐位一致；输入为 `u64`，不存在非有限值（NaN/Inf）路径，
+/// 全 u64 范围（含 `u64::MAX`）整除无溢出、不 panic。
+fn v602_ms_minute_index(now_ms: u64) -> u64 {
+    now_ms / 60_000
 }
 
 impl AcctState {
@@ -363,7 +371,8 @@ pub struct HealthWindow {
 
 impl HealthWindow {
     fn minute(now: u64) -> u64 {
-        now / 60_000
+        // v0.2.602：毫秒→分钟桶序号走纯函数 v602_ms_minute_index（逐位一致）。
+        v602_ms_minute_index(now)
     }
 
     fn record(&mut self, ok: bool) {
@@ -1756,5 +1765,40 @@ mod tests {
                 assert_eq!(v601_bucket_in_window(m, now), old, "m={m} now={now}");
             }
         }
+    }
+
+    // ---- v0.2.602：HealthWindow 毫秒→分钟桶序号 v602_ms_minute_index ----
+    #[test]
+    fn v602_ms_minute_index_branches_match_inline_and_extremes() {
+        use super::v602_ms_minute_index;
+        // 手算：整除向下取整，余数毫秒丢弃。
+        assert_eq!(v602_ms_minute_index(0), 0);
+        assert_eq!(v602_ms_minute_index(59_999), 0);
+        assert_eq!(v602_ms_minute_index(60_000), 1);
+        assert_eq!(v602_ms_minute_index(60_001), 1);
+        assert_eq!(v602_ms_minute_index(1_800_000_000_000), 30_000_000);
+        assert_eq!(v602_ms_minute_index(1_800_000_059_999), 30_000_000);
+        assert_eq!(v602_ms_minute_index(1_800_000_060_000), 30_000_001);
+        // 极值：u64::MAX = 307445734561825 * 60_000 + 51615。
+        assert_eq!(v602_ms_minute_index(u64::MAX), 307_445_734_561_825);
+        assert_eq!(v602_ms_minute_index(u64::MAX - 1), 307_445_734_561_825);
+        // 与旧内联式 now / 60_000 逐位比对（含分段边界与极值）。
+        for now in [
+            0u64,
+            1,
+            59_999,
+            60_000,
+            60_001,
+            119_999,
+            120_000,
+            1_800_000_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let old = now / 60_000;
+            assert_eq!(v602_ms_minute_index(now), old, "now={now}");
+        }
+        // 接线：HealthWindow::minute 走同一实现。
+        assert_eq!(super::HealthWindow::minute(60_000), 1);
     }
 }

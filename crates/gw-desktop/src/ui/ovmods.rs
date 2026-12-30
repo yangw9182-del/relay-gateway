@@ -1,4 +1,12 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.602：图表第一百零六轮低风险打磨（复核 v0.2.601 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.601 未回退：v601_hero_chip_w（约 L2505）、v601_kpi_glow_a（约 L2521）均在原位、行为不变，调用点未变；
+//! - kpi 瓦片图标芯片描边与底片透明度抽成纯函数 v602_kpi_chip_alpha（约 L2548，调用点约 L1373）：
+//!   dark 时描边 0.42 + 0.22 × lift_e、底片 0.14 + 0.10 × lift_e；浅色 0.32 + 0.20 × lift_e、0.09 + 0.07 × lift_e
+//!   （先乘后加，与旧内联次序一致）；
+//!   lift_e 非有限或中间乘积 / 和值非有限回落对应底色（描边 0.42 / 0.32，底片 0.14 / 0.09）；
+//!   常规 lift_e（0 / 0.25 / 0.5 / 0.75 / 1.0 与 1.3、负值 / −0.0 / ±f32::MAX 有限乘积）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v602_kpi_chip_alpha_branches（约 L7057），不引入 egui 运行期依赖；测试总数 +1。
 //! v0.2.601：图表第一百零五轮低风险打磨（复核 v0.2.600 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.600 未回退：v600_hero_btn_w（约 L2470）、v600_ring_tick_a（约 L2488）均在原位、行为不变；
 //! - hero 地址 / 入口密钥芯片宽抽成纯函数 v601_hero_chip_w（约 L2493，调用点约 L901 / L905）：(tw + 42).min(avail)（先加后取小，与旧内联次序一致）；
@@ -1361,17 +1369,19 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         // v0.2.601：图标芯片柔光透明度走纯函数 v601_kpi_glow_a（常规有限 lift_e 逐位一致；非有限回落 0.28 / 0.16）。
         pt::glow(p, ib, 9, tone.c500(), v601_kpi_glow_a(dark, lift_e), 8);
         pt::shadow(p, ib, 9, [0, 2], 5, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
+        // v0.2.602：芯片描边 / 底片透明度走纯函数 v602_kpi_chip_alpha（常规有限 lift_e 逐位一致；非有限回落底色）。
+        let (chip_stroke_a, chip_fill_a) = v602_kpi_chip_alpha(dark, lift_e);
         pt::paint_tex(
             p,
             &app.grads.kpi_pill,
             ib,
             9,
-            Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.42 + 0.22 * lift_e } else { 0.32 + 0.20 * lift_e })),
+            Stroke::new(1.0, pt::a(tone.c500(), chip_stroke_a)),
         );
         p.rect_filled(
             ib,
             CornerRadius::same(9),
-            pt::a(tone.c500(), if dark { 0.14 + 0.10 * lift_e } else { 0.09 + 0.07 * lift_e }),
+            pt::a(tone.c500(), chip_fill_a),
         );
         pt::top_hl(p, ib, 9, dark, 0.95);
         pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0 + 1.0 * lift_e)), *icon, tone_c, 1.55);
@@ -2529,6 +2539,23 @@ fn v601_kpi_glow_a(dark: bool, lift_e: f32) -> f32 {
     }
     let a = base + p;
     if a.is_finite() { a } else { base }
+}
+
+/// v0.2.602：kpi 瓦片图标芯片描边 / 底片透明度（纯逻辑，便于退化 / 非有限输入回归）—— 返回 (描边 alpha, 底片 alpha)；
+/// 深色 0.42 + 0.22 × lift_e / 0.14 + 0.10 × lift_e，浅色 0.32 + 0.20 × lift_e / 0.09 + 0.07 × lift_e（先乘后加，与旧内联次序一致）；
+/// lift_e 非有限或中间乘积 / 和值非有限回落底色（描边 0.42 / 0.32，底片 0.14 / 0.09）（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规 lift_e（0 / 0.25 / 0.5 / 0.75 / 1.0 与 1.3、负值 / −0.0）逐位一致，退化输入有意加固。
+fn v602_kpi_chip_alpha(dark: bool, lift_e: f32) -> (f32, f32) {
+    let (sb, sk) = if dark { (0.42f32, 0.22f32) } else { (0.32f32, 0.20f32) };
+    let (fb, fk) = if dark { (0.14f32, 0.10f32) } else { (0.09f32, 0.07f32) };
+    if !lift_e.is_finite() {
+        return (sb, fb);
+    }
+    let sp = sk * lift_e;
+    let fp = fk * lift_e;
+    let sa = if sp.is_finite() { sb + sp } else { sb };
+    let fa = if fp.is_finite() { fb + fp } else { fb };
+    (if sa.is_finite() { sa } else { sb }, if fa.is_finite() { fa } else { fb })
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -7024,5 +7051,74 @@ mod tests {
         // 真下溢：db = f32::from_bits(1)（最小次正规数 ≈ 1.4013e-45）→ 0.16 × 该值 = 0.0 / 0.08 × 该值 = 0.0（位型 0x0000_0000）。
         assert_eq!(v600_ring_tick_a(true, true, f32::from_bits(1)).to_bits(), 0x0000_0000);
         assert_eq!(v600_ring_tick_a(true, false, f32::from_bits(1)).to_bits(), 0x0000_0000);
+    }
+
+    #[test]
+    fn v602_kpi_chip_alpha_branches() {
+        // v602_kpi_chip_alpha：深色 描边 0.42 + 0.22 × lift_e、底片 0.14 + 0.10 × lift_e（先乘后加）——
+        // lift_e 0 → (0.42 0x3ed7_0a3d, 0.14 0x3e0f_5c29)；0.25 → (0.475 0x3ef3_3333, 0.165 0x3e28_f5c3)；
+        // 0.5 → (0.53 0x3f07_ae14, 0.19 0x3e42_8f5c)；0.75 → (0.585 0x3f15_c28f, 0.215 0x3e5c_28f6)；
+        // 1.0 → (0.64 0x3f23_d70a, 0.24 0x3e75_c290)；1.3 → (0.706 0x3f34_bc6a, 0.27 0x3e8a_3d70)。
+        assert_eq!(v602_kpi_chip_alpha(true, 0.0).0.to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.0).1.to_bits(), 0x3e0f_5c29);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.25).0.to_bits(), 0x3ef3_3333);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.25).1.to_bits(), 0x3e28_f5c3);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.5).0.to_bits(), 0x3f07_ae14);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.5).1.to_bits(), 0x3e42_8f5c);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.75).0.to_bits(), 0x3f15_c28f);
+        assert_eq!(v602_kpi_chip_alpha(true, 0.75).1.to_bits(), 0x3e5c_28f6);
+        assert_eq!(v602_kpi_chip_alpha(true, 1.0).0.to_bits(), 0x3f23_d70a);
+        assert_eq!(v602_kpi_chip_alpha(true, 1.0).1.to_bits(), 0x3e75_c290);
+        assert_eq!(v602_kpi_chip_alpha(true, 1.3).0.to_bits(), 0x3f34_bc6a);
+        assert_eq!(v602_kpi_chip_alpha(true, 1.3).1.to_bits(), 0x3e8a_3d70);
+        // 浅色 描边 0.32 + 0.20 × lift_e、底片 0.09 + 0.07 × lift_e ——
+        // lift_e 0 → (0.32 0x3ea3_d70a, 0.09 0x3db8_51ec)；0.25 → (0.37 0x3ebd_70a4, 0.1075 0x3ddc_28f6)；
+        // 0.5 → (0.42 0x3ed7_0a3d, 0.125 0x3e00_0000)；0.75 → (0.47 0x3ef0_a3d7, 0.1425 0x3e11_eb86)；
+        // 1.0 → (0.52 0x3f05_1eb8, 0.16 0x3e23_d70a)；1.3 → (0.58 0x3f14_7ae1, 0.181 0x3e39_5810)。
+        assert_eq!(v602_kpi_chip_alpha(false, 0.0).0.to_bits(), 0x3ea3_d70a);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.0).1.to_bits(), 0x3db8_51ec);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.25).0.to_bits(), 0x3ebd_70a4);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.25).1.to_bits(), 0x3ddc_28f6);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.5).0.to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.5).1.to_bits(), 0x3e00_0000);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.75).0.to_bits(), 0x3ef0_a3d7);
+        assert_eq!(v602_kpi_chip_alpha(false, 0.75).1.to_bits(), 0x3e11_eb86);
+        assert_eq!(v602_kpi_chip_alpha(false, 1.0).0.to_bits(), 0x3f05_1eb8);
+        assert_eq!(v602_kpi_chip_alpha(false, 1.0).1.to_bits(), 0x3e23_d70a);
+        assert_eq!(v602_kpi_chip_alpha(false, 1.3).0.to_bits(), 0x3f14_7ae1);
+        assert_eq!(v602_kpi_chip_alpha(false, 1.3).1.to_bits(), 0x3e39_5810);
+        // −0.0 与负 lift_e：−0.0 → 乘积 −0.0、+ 底色 = 底色（深 0x3ed7_0a3d / 0x3e0f_5c29；浅 0x3ea3_d70a / 0x3db8_51ec）；
+        // −0.5 → 深 (0.31 0x3e9e_b852, 0.09 0x3db8_51ec)；浅 (0.22 0x3e61_47ae, 0.055 0x3d61_47af)。
+        assert_eq!(v602_kpi_chip_alpha(true, -0.0).0.to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v602_kpi_chip_alpha(true, -0.0).1.to_bits(), 0x3e0f_5c29);
+        assert_eq!(v602_kpi_chip_alpha(false, -0.0).0.to_bits(), 0x3ea3_d70a);
+        assert_eq!(v602_kpi_chip_alpha(false, -0.0).1.to_bits(), 0x3db8_51ec);
+        assert_eq!(v602_kpi_chip_alpha(true, -0.5).0.to_bits(), 0x3e9e_b852);
+        assert_eq!(v602_kpi_chip_alpha(true, -0.5).1.to_bits(), 0x3db8_51ec);
+        assert_eq!(v602_kpi_chip_alpha(false, -0.5).0.to_bits(), 0x3e61_47ae);
+        assert_eq!(v602_kpi_chip_alpha(false, -0.5).1.to_bits(), 0x3d61_47af);
+        // 非有限 lift_e（NaN / ±Inf）回落底色：描边 0.42（深 0x3ed7_0a3d）/ 0.32（浅 0x3ea3_d70a），
+        // 底片 0.14（深 0x3e0f_5c29）/ 0.09（浅 0x3db8_51ec）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v602_kpi_chip_alpha(true, v).0.to_bits(), 0x3ed7_0a3d);
+            assert_eq!(v602_kpi_chip_alpha(true, v).1.to_bits(), 0x3e0f_5c29);
+            assert_eq!(v602_kpi_chip_alpha(false, v).0.to_bits(), 0x3ea3_d70a);
+            assert_eq!(v602_kpi_chip_alpha(false, v).1.to_bits(), 0x3db8_51ec);
+        }
+        // 极值：lift_e = f32::MAX → 0.22 × MAX = 7.486212e37 有限、+ 0.42 仍为该值（0x7e61_47ad）；
+        // 0.20 × MAX = 6.805647e37 有限、+ 0.32 仍为该值（0x7e4c_cccc）；
+        // 0.10 × MAX = 3.402823e37 有限、+ 0.14 仍为该值（0x7dcc_cccc）；0.07 × MAX = 2.381976e37 有限、+ 0.09 仍为该值（0x7d8f_5c28）。
+        // lift_e = f32::MIN（−MAX）→ 描边 0xfe61_47ad / 0xfe4c_cccc，底片 0xfdcc_cccc / 0xfd8f_5c28，均有限透传（与旧内联逐位一致）。
+        assert_eq!(v602_kpi_chip_alpha(true, f32::MAX).0.to_bits(), 0x7e61_47ad);
+        assert_eq!(v602_kpi_chip_alpha(false, f32::MAX).0.to_bits(), 0x7e4c_cccc);
+        assert_eq!(v602_kpi_chip_alpha(true, f32::MAX).1.to_bits(), 0x7dcc_cccc);
+        assert_eq!(v602_kpi_chip_alpha(false, f32::MAX).1.to_bits(), 0x7d8f_5c28);
+        assert_eq!(v602_kpi_chip_alpha(true, f32::MIN).0.to_bits(), 0xfe61_47ad);
+        assert_eq!(v602_kpi_chip_alpha(false, f32::MIN).0.to_bits(), 0xfe4c_cccc);
+        assert_eq!(v602_kpi_chip_alpha(true, f32::MIN).1.to_bits(), 0xfdcc_cccc);
+        assert_eq!(v602_kpi_chip_alpha(false, f32::MIN).1.to_bits(), 0xfd8f_5c28);
+        // 调用点展开校验：1.0 档与旧内联 (0.42f32 + 0.22 * 1.0f32) / (0.09f32 + 0.07 * 1.0f32) 同位。
+        assert_eq!(v602_kpi_chip_alpha(true, 1.0).0.to_bits(), (0.42f32 + 0.22 * 1.0f32).to_bits());
+        assert_eq!(v602_kpi_chip_alpha(false, 1.0).1.to_bits(), (0.09f32 + 0.07 * 1.0f32).to_bits());
     }
 }

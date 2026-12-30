@@ -1,4 +1,15 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.602：图表第一百零六轮低风险打磨（复核 v0.2.601 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.601 未回退：v601_glass_edge_k（约 L4585）与 v601_hbar_hover_pct（约 L4616）仍在原位、行为不变，两处调用点未变；
+//! - 条形图（hbar）百分比行 25 / 50 / 75% 分段刻度透明度抽成纯函数 v602_seg_tick_a（约 L4649，调用点约 L1827）：
+//!   浅色恒 0.11；深色 min(0.16 × boost, 0.22)（先乘后取小，与旧内联次序一致）；
+//!   boost 非有限、乘积非有限或取小结果非有限回落 0.22（旧式 NaN 经 f32::min 透传进 pt::a、−Inf 经 min 透传负透明度）；
+//!   常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38 / ±f32::MAX）逐位一致，退化输入有意加固；
+//! - 柱状图（vbar）峰值柱柔光帽透明度抽成纯函数 v602_vbar_peak_glow_a（约 L4668，调用点约 L2404）：
+//!   深色 0.44 × gk、浅色 0.28 × gk（先选底色后乘，与旧内联次序一致）；
+//!   gk 非有限或乘积非有限回落 0.44（深）/ 0.28（浅）（旧式 NaN 透传进 pt::glow、±Inf 溢出透明度）；
+//!   常规有限 gk（含 0 / 0.45 / 0.55 / 1.0 与 −0.0 / 负值 / ±f32::MAX 有限乘积）逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 2 项 v602_seg_tick_a_branches（约 L7426） / v602_vbar_peak_glow_a_branches（约 L7458），不引入 egui 运行期依赖；测试总数 +2。
 //! v0.2.601：图表第一百零五轮低风险打磨（复核 v0.2.600 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.600 未回退：v600_dark_t（约 L4574）仍在原位、行为不变；tip_sub_c / vbar 柱顶读数色 / ref_tag 底片透明度三处调用未变；
 //! - 玻璃读数浮层（glass_tip）描边色混合权重抽成纯函数 v601_glass_edge_k（约 L4574，调用点约 L926）：
@@ -1812,7 +1823,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // 计数行不画，避免与柱体 / 光点相互干扰。
         if r.pct && track.width() >= 40.0 {
             // v0.2.509：百分比行 25/50/75% 分段刻度在极暗深色主题按亮度分档提亮（上限 0.22），浅色不变。
-            let seg_a = if dark { (0.16 * dark_boost(col)).min(0.22) } else { 0.11 };
+            // v0.2.602：分段刻度透明度走纯函数 v602_seg_tick_a（常规有限 boost 逐位一致；非有限 / 中间量非有限回落 0.22）。
+            let seg_a = v602_seg_tick_a(dark, dark_boost(col));
             for k in 1..4 {
                 let gx = track.min.x + track.width() * k as f32 / 4.0;
                 // v0.2.525：悬停其它行时本行压暗（fill 降半），25/50/75% 刻度随之从 0.05 收到 0.02，避免刻度线比压暗的条体 / 数值更抢眼。
@@ -2388,7 +2400,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             if is_peak {
                 let gk = if dimmed { 0.45 } else { 1.0 } * (0.55 + 0.45 * hv);
                 let cap_r = Rect::from_min_size(Pos2::new(br.min.x - 1.5, br.min.y - 1.5), Vec2::new(bw + 3.0, 5.0));
-                pt::glow(p, cap_r, (cap_r.height() * 0.5).min(255.0) as u8, base_c, (if dark { 0.44 } else { 0.28 }) * gk, 9);
+                // v0.2.602：峰值柱柔光帽透明度走纯函数 v602_vbar_peak_glow_a（常规有限 gk 逐位一致；非有限回落 0.44 / 0.28）。
+                pt::glow(p, cap_r, (cap_r.height() * 0.5).min(255.0) as u8, base_c, v602_vbar_peak_glow_a(dark, gk), 9);
                 fill_box(p, Rect::from_min_size(Pos2::new(br.min.x + 0.5, br.min.y), Vec2::new((bw - 1.0).max(1.0), 1.6)), CornerRadius::same(1), pt::a(Color32::WHITE, (if dark { 0.80 } else { 0.58 }) * dim_k));
             }
             // 峰值桶强调：柱顶亮芯光点 + 玻璃微胶囊读数；宽槽显示读数，悬停时换成跟随柱顶的气泡 + 顶部浮层。
@@ -4627,6 +4640,38 @@ fn v601_hbar_hover_pct(v: f64, maxv: f64) -> f64 {
     }
     let p = q * 100.0;
     if p.is_finite() { p } else { 0.0 }
+}
+
+/// v0.2.602：条形图（hbar）百分比行 25 / 50 / 75% 分段刻度透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色恒 0.11；深色 min(0.16 × boost, 0.22)（先乘后取小，与旧内联次序一致）；
+/// boost 非有限、乘积非有限或取小结果非有限回落 0.22（旧式 NaN 经 f32::min 透传进 pt::a、−Inf 经 min 透传负透明度）；
+/// 常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 1e38 / ±f32::MAX 有限乘积）与 hbar 旧内联逐位一致，退化输入有意加固。
+fn v602_seg_tick_a(dark: bool, boost: f32) -> f32 {
+    if !dark {
+        return 0.11;
+    }
+    if !boost.is_finite() {
+        return 0.22;
+    }
+    let p = 0.16f32 * boost;
+    if !p.is_finite() {
+        return 0.22;
+    }
+    let m = p.min(0.22);
+    if m.is_finite() { m } else { 0.22 }
+}
+
+/// v0.2.602：柱状图（vbar）峰值柱柔光帽透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 深色 0.44 × gk、浅色 0.28 × gk（先选底色后乘，与旧内联次序一致）；
+/// gk 非有限或乘积非有限回落 0.44（深）/ 0.28（浅）（旧式 NaN 透传进 pt::glow、±Inf 溢出透明度）；
+/// 常规有限 gk（含 0 / 0.45 / 0.55 / 1.0、−0.0 保负零与 ±f32::MAX 有限乘积）与 vbar 旧内联逐位一致，退化输入有意加固。
+fn v602_vbar_peak_glow_a(dark: bool, gk: f32) -> f32 {
+    let base = if dark { 0.44f32 } else { 0.28f32 };
+    if !gk.is_finite() {
+        return base;
+    }
+    let a = base * gk;
+    if a.is_finite() { a } else { base }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -7375,5 +7420,80 @@ mod tests {
         assert_eq!(v601_hbar_hover_pct(f64::MAX, f64::MAX).to_bits(), 0x4059_0000_0000_0000);
         // 调用点展开校验：与旧内联 if clean(v) > 0.0 { clean(v) / maxv * 100.0 } else { 0.0 } 逐位一致。
         assert_eq!(v601_hbar_hover_pct(7.0, 11.0).to_bits(), (7.0f64 / 11.0 * 100.0).to_bits());
+    }
+
+    #[test]
+    fn v602_seg_tick_a_branches() {
+        // v602_seg_tick_a：浅色不读取 boost，恒 0.11（0x3de1_47ae），含非有限 boost。
+        assert_eq!(v602_seg_tick_a(false, 1.0).to_bits(), 0x3de1_47ae);
+        assert_eq!(v602_seg_tick_a(false, 1.3).to_bits(), 0x3de1_47ae);
+        assert_eq!(v602_seg_tick_a(false, f32::NAN).to_bits(), 0x3de1_47ae);
+        assert_eq!(v602_seg_tick_a(false, f32::INFINITY).to_bits(), 0x3de1_47ae);
+        assert_eq!(v602_seg_tick_a(false, f32::NEG_INFINITY).to_bits(), 0x3de1_47ae);
+        // 深色 min(0.16 × boost, 0.22)：dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 → 0.16 / 0.176 / 0.192 / 0.20799999。
+        assert_eq!(v602_seg_tick_a(true, 1.0).to_bits(), 0x3e23_d70a);
+        assert_eq!(v602_seg_tick_a(true, 1.1).to_bits(), 0x3e34_3958);
+        assert_eq!(v602_seg_tick_a(true, 1.2).to_bits(), 0x3e44_9ba6);
+        assert_eq!(v602_seg_tick_a(true, 1.3).to_bits(), 0x3e54_fdf3);
+        // 低于一档：0.5 → 0.08（0x3da3_d70a）；超上限夹到 0.22（0x3e61_47ae）：2.0 / 1e38 / f32::MAX 乘积有限。
+        assert_eq!(v602_seg_tick_a(true, 0.5).to_bits(), 0x3da3_d70a);
+        assert_eq!(v602_seg_tick_a(true, 2.0).to_bits(), 0x3e61_47ae);
+        assert_eq!(v602_seg_tick_a(true, 1e38).to_bits(), 0x3e61_47ae);
+        assert_eq!(v602_seg_tick_a(true, f32::MAX).to_bits(), 0x3e61_47ae);
+        // 零 / 负 boost：0 → 0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000，旧式一致）；−1.0 → −0.16（0xbe23_d70a）；
+        // f32::MIN（−MAX）→ 0.16 × MIN = −5.444517e37 有限，经 min 透传（0xfe23_d709，与旧内联逐位一致）。
+        assert_eq!(v602_seg_tick_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_seg_tick_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v602_seg_tick_a(true, -1.0).to_bits(), 0xbe23_d70a);
+        assert_eq!(v602_seg_tick_a(true, f32::MIN).to_bits(), 0xfe23_d709);
+        // 非有限 boost（NaN / ±Inf）回落上限 0.22（0x3e61_47ae）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v602_seg_tick_a(true, v).to_bits(), 0x3e61_47ae);
+        }
+        // 调用点展开校验：1.3 档与旧内联 (0.16 * 1.3f32).min(0.22) 逐位一致。
+        assert_eq!(v602_seg_tick_a(true, 1.3).to_bits(), (0.16f32 * 1.3f32).min(0.22f32).to_bits());
+    }
+
+    #[test]
+    fn v602_vbar_peak_glow_a_branches() {
+        // v602_vbar_peak_glow_a：深色 0.44 × gk —— 0 → 0.0（0x0000_0000）；0.45 → 0.198（0x3e4a_c083）；
+        // 0.55（静止峰值 gk = 0.55 + 0.45 × 0）→ 0.242（0x3e77_ced9）；1.0（悬停 gk 满档）→ 0.44（0x3ee1_47ae）；
+        // 0.25 → 0.11（0x3de1_47ae）；0.3 → 0.132（0x3e07_2b02）；0.7 → 0.308（0x3e9d_b22d）。
+        assert_eq!(v602_vbar_peak_glow_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_vbar_peak_glow_a(true, 0.45).to_bits(), 0x3e4a_c083);
+        assert_eq!(v602_vbar_peak_glow_a(true, 0.55).to_bits(), 0x3e77_ced9);
+        assert_eq!(v602_vbar_peak_glow_a(true, 1.0).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v602_vbar_peak_glow_a(true, 0.25).to_bits(), 0x3de1_47ae);
+        assert_eq!(v602_vbar_peak_glow_a(true, 0.3).to_bits(), 0x3e07_2b02);
+        assert_eq!(v602_vbar_peak_glow_a(true, 0.7).to_bits(), 0x3e9d_b22d);
+        // 浅色 0.28 × gk —— 0 → 0.0；0.45 → 0.126（0x3e01_0625）；0.55 → 0.154（0x3e1d_b22d）；1.0 → 0.28（0x3e8f_5c29）；
+        // 0.25 → 0.07（0x3d8f_5c29）；0.3 → 0.084（0x3dac_0832）；0.7 → 0.196（0x3e48_b439）。
+        assert_eq!(v602_vbar_peak_glow_a(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_vbar_peak_glow_a(false, 0.45).to_bits(), 0x3e01_0625);
+        assert_eq!(v602_vbar_peak_glow_a(false, 0.55).to_bits(), 0x3e1d_b22d);
+        assert_eq!(v602_vbar_peak_glow_a(false, 1.0).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v602_vbar_peak_glow_a(false, 0.25).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v602_vbar_peak_glow_a(false, 0.3).to_bits(), 0x3dac_0832);
+        assert_eq!(v602_vbar_peak_glow_a(false, 0.7).to_bits(), 0x3e48_b439);
+        // −0.0 / 负 gk：−0.0 → −0.0（0x8000_0000，旧式一致）；−0.5 → 深 −0.22（0xbe61_47ae）、浅 −0.14（0xbe0f_5c29）。
+        assert_eq!(v602_vbar_peak_glow_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v602_vbar_peak_glow_a(false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v602_vbar_peak_glow_a(true, -0.5).to_bits(), 0xbe61_47ae);
+        assert_eq!(v602_vbar_peak_glow_a(false, -0.5).to_bits(), 0xbe0f_5c29);
+        // 非有限 gk（NaN / ±Inf）回落底色 0.44（深 0x3ee1_47ae）/ 0.28（浅 0x3e8f_5c29）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v602_vbar_peak_glow_a(true, v).to_bits(), 0x3ee1_47ae);
+            assert_eq!(v602_vbar_peak_glow_a(false, v).to_bits(), 0x3e8f_5c29);
+        }
+        // 极值：gk = f32::MAX → 0.44 × MAX = 1.497242e38 有限（0x7ee1_47ad）/ 0.28 × MAX = 9.527905e37 有限（0x7e8f_5c28），
+        // 均有限透传不回落；gk = f32::MIN（−MAX）→ 深 0xfee1_47ad / 浅 0xfe8f_5c28（与旧内联逐位一致）。
+        assert_eq!(v602_vbar_peak_glow_a(true, f32::MAX).to_bits(), 0x7ee1_47ad);
+        assert_eq!(v602_vbar_peak_glow_a(false, f32::MAX).to_bits(), 0x7e8f_5c28);
+        assert_eq!(v602_vbar_peak_glow_a(true, f32::MIN).to_bits(), 0xfee1_47ad);
+        assert_eq!(v602_vbar_peak_glow_a(false, f32::MIN).to_bits(), 0xfe8f_5c28);
+        // 调用点展开校验：悬停峰值 gk = 1.0 × (0.55 + 0.45 × 1.0) 与旧内联 (if dark { 0.44 } else { 0.28 }) * gk 逐位一致。
+        let gk = 1.0f32 * (0.55f32 + 0.45f32 * 1.0f32);
+        assert_eq!(v602_vbar_peak_glow_a(true, gk).to_bits(), (0.44f32 * gk).to_bits());
+        assert_eq!(v602_vbar_peak_glow_a(false, gk).to_bits(), (0.28f32 * gk).to_bits());
     }
 }

@@ -68,7 +68,7 @@
 //! - v0.2.601：低风险纯重构（2 处，2026-12-30）—— ① Provider / 登录反代模型芯片悬停内描边 alpha 抽为纯函数 `v601_chip_ring_f`：固定基底 0.55 乘缓动值 chv，`0.55 * chv` 直接作为 `pt::a` 的 f32 alpha 送入（不做 `round() as u8`），与旧内联逐位一致（to_bits：0.0 → 0x00000000；0.25 → 0x3e0ccccd；0.5 → 0x3e8ccccd；1.0 → 0x3f0ccccd）；hv 非有限（NaN / ±∞）或乘积非有限时归 0（有限 hv 含 f32::MAX 的乘积仍有限，与旧式逐位一致；退化输入有意加固为不再向 `pt::a` 传入 NaN / inf）；② 登录反代账号列表行悬停柔底 alpha 抽为纯函数 `v601_acct_fill_f`：深 0.055 / 浅 0.030 基底乘缓动值 rhv，与旧内联 `(if col.dark { 0.055 } else { 0.030 }) * rhv` 逐位一致（to_bits：深 0.5 → 0x3ce147ae；浅 0.5 → 0x3c75c28f）；rhv 或基底非有限、乘积非有限时归 0（有限 f32::MAX 与旧式逐位一致；非有限输入有意加固）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.600：低风险纯重构（2 处，2026-12-30）—— ① Provider 插件卡片与登录反代订阅 / 供应商卡片模型芯片悬停柔光 alpha 抽为纯函数 `v600_glow_f`：深 / 浅基底由调用处给出（模型芯片 0.26 / 0.16），沿用 `(if dark { hi } else { lo }) * v` 作为 `pt::glow` 的 f32 alpha（不做 `round() as u8`），与旧内联逐位一致（to_bits：深 0.26×0.5 → 0x3e051eb8；浅 0.16×0.5 → 0x3da3d70a）；基底或 v 非有限时归 0（有限 v 含 f32::MAX 乘积仍有限，与旧式逐位一致；非有限输入有意加固）。② 登录反代账号列表行悬停柔光 alpha 抽为纯函数 `v600_glow_pair_f`：固定深 0.20 / 浅 0.12 基底乘缓动值 rhv，与旧内联逐位一致（to_bits：深 0.5 → 0x3dcccccd；浅 0.5 → 0x3d75c28f）；非有限输入归 0（共用 `v600_glow_f` 实现）。两函数附 `#[test]`；沿用既有 Id 与 tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.599：低风险纯重构（3 处，2026-12-30）—— ① 主题预览卡悬停浮起投影 alpha 抽为纯函数 `v599_theme_amb_a`：深色基底 40.0 / 增量 24.0，浅色基底 12.0 / 增量 12.0，`(base + gain * hv).round() as u8` 逐位不变（深色 0.0 → 40；0.5 → 52；1.0 → 64；浅色 0.0 → 12；0.5 → 18；1.0 → 24）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 76、4.0 → 136；浅色 1.5 → 30、4.0 → 60）。② 下拉弹层选项悬停顶部高光 alpha（`from_white_alpha` 字节）抽为纯函数 `v599_dd_hl_a`：深色基底 14.0 / 浅色基底 54.0，`(base * rh).round() as u8` 逐位不变（深色 0.1 → 1；0.25 → 4；0.5 → 7；1.0 → 14；浅色 0.1 → 5；0.25 → 14；0.5 → 27；1.0 → 54）；非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（深色 1.5 → 21、4.0 → 56；浅色 1.5 → 81、4.0 → 216）。③ 主题预览卡悬停投影模糊半径抽为纯函数 `v599_theme_amb_blur`：`(4.0 + 6.0 * hv).round() as u8` 逐位不变（0.0 → 4；0.5 → 7；1.0 → 10），非有限 / 乘积溢出处沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；1.5 → 13；4.0 → 28；−1.0 → 0）。三处均为常规有限输入逐位一致；附 `#[test]`；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
-
+//! - v0.2.602：低风险纯重构（2 处，2026-12-30）—— ① 侧栏导航项悬停发光 alpha 抽为纯函数 `v602_nav_glow_f`：深色 0.18 / 浅色 0.10 基底乘缓动值 hv，直接作为 `pt::glow` 的 f32 alpha 送入，与旧内联 `v602_nav_glow_f(col.dark, hv)` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；浅 hv=0.5 → 0x3d4ccccd）；hv 非有限或乘积非有限时归 0.0，f32::MAX 乘积仍有限（深 0x7e3851eb / 浅 0x7dcccccc）逐位一致；② Provider / 模型 / 接入卡玻璃高光深度抽为纯函数 `v602_sheen_h45`：`(高度 × 0.45).min(34.0)`，与旧内联逐位一致（to_bits：高度 10.0 → 0x40900000；75.0 → 0x42070000；80.0 及以上 → 34.0 即 0x42080000）；高度非有限或结果非有限时归 0.0（退化输入有意加固，不再把 NaN / +∞ 直接传入 glass_sheen）；两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3504,7 +3504,7 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let hv: f32 = ui.ctx().animate_bool_with_time(resp.id.with("bshv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     chip_lit(ui.painter(), resp.rect, pt::R_CTRL, col.dark);
     if hv > 0.01 {
-        pt::glow(ui.painter(), resp.rect, pt::R_CTRL, col.accent, (if col.dark { 0.18_f32 } else { 0.10_f32 }) * hv, 8);
+        pt::glow(ui.painter(), resp.rect, pt::R_CTRL, col.accent, v602_nav_glow_f(col.dark, hv), 8);
     }
     resp
 }
@@ -3539,7 +3539,7 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     let hv: f32 = ui.ctx().animate_bool_with_time(resp.id.with("bshv"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
     chip_lit(ui.painter(), resp.rect, pt::R_CTRL, col.dark);
     if hv > 0.01 {
-        pt::glow(ui.painter(), resp.rect, pt::R_CTRL, col.accent, (if col.dark { 0.18_f32 } else { 0.10_f32 }) * hv, 7);
+        pt::glow(ui.painter(), resp.rect, pt::R_CTRL, col.accent, v602_nav_glow_f(col.dark, hv), 7);
     }
     resp
 }
@@ -6051,6 +6051,40 @@ fn v601_acct_fill_f(dark: bool, rhv: f32) -> f32 {
         return 0.0;
     }
     r
+}
+
+/// v0.2.602：侧栏导航项悬停发光 alpha（f32，作为 `pt::glow` 的 alpha 入参）—— 深色 0.18 / 浅色 0.10 基底乘缓动值 hv。
+/// 与旧内联 `(if col.dark { 0.18_f32 } else { 0.10_f32 }) * hv` 在有限输入下逐位一致（to_bits：深 hv=0.5 → 0x3db851ec；
+/// 浅 hv=0.5 → 0x3d4ccccd）；hv 非有限或乘积非有限时归 0.0（有限 hv 含 f32::MAX 乘积仍有限：深 0x7e3851eb / 浅 0x7dcccccc，逐位一致）。
+fn v602_nav_glow_f(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        return 0.0;
+    }
+    let base = if dark { 0.18_f32 } else { 0.10_f32 };
+    if !base.is_finite() {
+        return 0.0;
+    }
+    let r = base * hv;
+    if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.602：卡片 / 悬浮层玻璃高光深度 —— 常规沿用 `(高度 × 0.45).min(34.0)` 逐位一致（10.0 → 4.5；75.0 → 33.75；80.0 → 34.0）；
+/// 有限高度含 f32::MAX 时乘积溢出为 +∞，`.min(34.0)` 仍得 34.0（与旧式逐位一致）；
+/// 高度非有限（NaN / ±∞）或结果非有限时归 0.0（退化输入有意加固，不再把 NaN / +∞ 直接传入 `glass_sheen`）。
+fn v602_sheen_h45(h: f32) -> f32 {
+    if !h.is_finite() {
+        return 0.0;
+    }
+    let raw = h * 0.45_f32;
+    let v = raw.min(34.0_f32);
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 
@@ -9730,7 +9764,7 @@ impl NativeApp {
                     // v0.2.504：深色主题再补底部受光 + 左上角强调余光，与其它内嵌玻璃面板一致。
                     if let Some(slot) = pnl_slot {
                         let mut fx: Vec<egui::Shape> = Vec::new();
-                        if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (pr.height() * 0.45).min(34.0)) {
+                        if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), v602_sheen_h45(pr.height())) {
                             fx.push(s);
                         }
                         if let Some(s) = glass_corner_grad(pr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
@@ -9787,7 +9821,7 @@ impl NativeApp {
                     let pr = pnl.response.rect;
                     if let Some(slot) = pnl_slot {
                         let mut fx: Vec<egui::Shape> = Vec::new();
-                        if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (pr.height() * 0.45).min(34.0)) {
+                        if let Some(s) = glass_sheen(pr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), v602_sheen_h45(pr.height())) {
                             fx.push(s);
                         }
                         if let Some(s) = glass_corner_grad(pr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
@@ -11575,7 +11609,7 @@ impl NativeApp {
                 // v0.2.504：再叠一层底部受光（深色主题），长列表面板深色底不再显闷。
                 if let Some(slot) = sf_slot {
                     let mut fx: Vec<egui::Shape> = Vec::new();
-                    if let Some(s) = glass_sheen(fr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (fr.height() * 0.45).min(34.0)) {
+                    if let Some(s) = glass_sheen(fr, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), v602_sheen_h45(fr.height())) {
                         fx.push(s);
                     }
                     if let Some(s) = glass_corner_grad(fr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
@@ -12340,7 +12374,7 @@ impl NativeApp {
             // v0.2.504：新建子密钥面板补齐 强调柔光底 + 底部受光 + 顶缘柔光，与系统信息等内嵌玻璃面板统一。
             if let Some(slot) = nk_slot {
                 let mut fx: Vec<egui::Shape> = Vec::new();
-                if let Some(s) = glass_sheen(nkf, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), (nkf.height() * 0.45).min(34.0)) {
+                if let Some(s) = glass_sheen(nkf, 10, pt::a(col.accent, if col.dark { 0.060 } else { 0.045 }), v602_sheen_h45(nkf.height())) {
                     fx.push(s);
                 }
                 if let Some(s) = glass_corner_grad(nkf, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
@@ -14185,5 +14219,70 @@ mod tests {
         assert_eq!(v601_acct_fill_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v601_acct_fill_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v601_acct_fill_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v602_nav_glow_f_branches() {
+        // 常规：深色 0.18 / 浅色 0.10 乘缓动值 hv，与旧内联逐位一致。
+        assert_eq!(v602_nav_glow_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_nav_glow_f(true, 0.1).to_bits(), 0x3c93_74bd);
+        assert_eq!(v602_nav_glow_f(true, 0.25).to_bits(), 0x3d38_51ec);
+        assert_eq!(v602_nav_glow_f(true, 0.5).to_bits(), 0x3db8_51ec);
+        assert_eq!(v602_nav_glow_f(true, 0.7).to_bits(), 0x3e01_0625);
+        assert_eq!(v602_nav_glow_f(true, 0.999).to_bits(), 0x3e38_22bd);
+        assert_eq!(v602_nav_glow_f(true, 1.0).to_bits(), 0x3e38_51ec);
+        assert_eq!(v602_nav_glow_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_nav_glow_f(false, 0.1).to_bits(), 0x3c23_d70b);
+        assert_eq!(v602_nav_glow_f(false, 0.25).to_bits(), 0x3ccc_cccd);
+        assert_eq!(v602_nav_glow_f(false, 0.5).to_bits(), 0x3d4c_cccd);
+        assert_eq!(v602_nav_glow_f(false, 0.7).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v602_nav_glow_f(false, 0.999).to_bits(), 0x3dcc_985f);
+        assert_eq!(v602_nav_glow_f(false, 1.0).to_bits(), 0x3dcc_cccd);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 30.0] {
+                let old = (if dark { 0.18_f32 } else { 0.10_f32 }) * hv;
+                assert_eq!(v602_nav_glow_f(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 逐位一致。
+        assert_eq!(v602_nav_glow_f(true, 4.0).to_bits(), 0x3f38_51ec);
+        assert_eq!(v602_nav_glow_f(false, 4.0).to_bits(), 0x3ecc_cccd);
+        // 有限极值：f32::MAX 乘基底仍有限，与旧式逐位一致（不回落 0）。
+        assert_eq!(v602_nav_glow_f(true, f32::MAX).to_bits(), 0x7e38_51eb);
+        assert_eq!(v602_nav_glow_f(false, f32::MAX).to_bits(), 0x7dcc_cccc);
+        assert_eq!(v602_nav_glow_f(true, f32::MAX).to_bits(), (0.18_f32 * f32::MAX).to_bits());
+        assert_eq!(v602_nav_glow_f(false, f32::MAX).to_bits(), (0.10_f32 * f32::MAX).to_bits());
+        // 非有限输入（NaN / ±∞）归 0.0。
+        assert_eq!(v602_nav_glow_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v602_nav_glow_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v602_nav_glow_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v602_nav_glow_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v602_sheen_h45_branches() {
+        // 常规：(高度 × 0.45).min(34.0) 与旧内联逐位一致。
+        assert_eq!(v602_sheen_h45(0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_sheen_h45(2.0).to_bits(), 0x3f66_6666);
+        assert_eq!(v602_sheen_h45(4.0).to_bits(), 0x3fe6_6666);
+        assert_eq!(v602_sheen_h45(10.0).to_bits(), 0x4090_0000);
+        assert_eq!(v602_sheen_h45(75.0).to_bits(), 0x4207_0000);
+        assert_eq!(v602_sheen_h45(80.0).to_bits(), 0x4208_0000);
+        assert_eq!(v602_sheen_h45(100.0).to_bits(), 0x4208_0000);
+        assert_eq!(v602_sheen_h45(1000.0).to_bits(), 0x4208_0000);
+        assert_eq!(v602_sheen_h45(-100.0).to_bits(), 0xc234_0000);
+        assert_eq!(v602_sheen_h45(1.0).to_bits(), 0x3ee6_6666);
+        assert_eq!(v602_sheen_h45(33.9).to_bits(), 0x4174_147b);
+        for &h in &[0.0_f32, 1.0, 2.0, 4.0, 10.0, 33.9, 75.0, 80.0, 100.0, 1000.0, -100.0] {
+            let old = (h * 0.45_f32).min(34.0_f32);
+            assert_eq!(v602_sheen_h45(h).to_bits(), old.to_bits());
+        }
+        // 有限极值：f32::MAX × 0.45 溢出为 +∞ 后 min(34.0) = 34.0，旧式同样得 34.0，逐位一致。
+        assert_eq!(v602_sheen_h45(f32::MAX).to_bits(), 0x4208_0000);
+        assert_eq!(v602_sheen_h45(f32::MAX).to_bits(), ((f32::MAX * 0.45_f32).min(34.0_f32)).to_bits());
+        // 非有限输入（NaN / ±∞）归 0.0。
+        assert_eq!(v602_sheen_h45(f32::NAN).to_bits(), 0);
+        assert_eq!(v602_sheen_h45(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v602_sheen_h45(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

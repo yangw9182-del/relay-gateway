@@ -62,7 +62,7 @@
 //! - v0.2.601：低风险纯重构（2 处，2026-12-30）—— ① 条形 / 明细视图占比条端头高光光点 alpha 抽为纯函数 `v601_bar_cap_a`：深色 `0.46 + 0.22 * hv`、浅色 `0.66 + 0.14 * hv`，与旧内联逐位一致（to_bits：深 hv=0.5 → 0x3f11eb85；浅 hv=0.5 → 0x3f3ae148；深 hv=1.0 → 0x3f2e147b；浅 hv=1.0 → 0x3f4ccccd）；hv 非有限或结果非有限（f32::MAX 等极端输入下 gain × hv 溢出为 +∞）时归 0，有限常规输入（含 f32::MAX）与旧式逐位一致；② 最近调用（calls）行悬停柔底 alpha 抽为纯函数 `v601_callrow_fill_f`：深 0.055 / 浅 0.035 基底乘缓动值 rhv，与旧内联 `(if dark { 0.055 } else { 0.035 }) * rhv` 逐位一致（to_bits：深 0.5 → 0x3ce147ae；浅 0.5 → 0x3c8f5c29）；rhv 非有限或乘积非有限时归 0（有限 f32::MAX 与旧式逐位一致；非有限输入有意加固）。两函数附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.600：低风险纯重构（1 处，2026-12-30）—— 条形 / 明细视图「峰值」徽章悬停柔光 alpha 抽为纯函数 `v600_peak_glow_f`：深 0.22 / 浅 0.12 基底乘 `(1.0 + 0.35 * hv)` 后直接作为 `pt::glow` 的 f32 alpha 送入（不做 `round() as u8`），与旧内联 `(if dark { 0.22 } else { 0.12 }) * (1.0 + 0.35 * hv)` 在常规有限输入下逐位一致（to_bits：深 hv=0.0 → 0x3e6147ae；深 hv=1.0 → 0x3e981062；浅 hv=0.0 → 0x3df5c28f；浅 hv=1.0 → 0x3e25e354）；hv 非有限（NaN / ±∞）或乘积非有限时归 0（有限 hv 含 f32::MAX 与旧式逐位一致；退化输入有意加固）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.599：低风险纯重构（4 处，2026-12-30）—— ① 模式轨道未选中悬停底 / 「只看失败」未选中悬停底 / 链接悬停柔光三处强调色混比抽为纯函数 `v599_accent_mix_f`：深色基底 0.10、浅色基底 0.06，乘缓动值 hv（调用 `pt::mix(..., base * hv)` 或 `base * hv * press_k`），常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3d4ccccd；浅色 0.5 → 0x3cf5c28f）；hv 非有限（NaN / ±∞）时归 0（base < 1，有限 hv 的乘积不会溢出，f32::MAX 与旧式逐位一致）；退化输入有意加固：不再向混色传入 NaN / inf。② 模式轨道未选中项 / 「只看失败」未选中态按住时向 ink 轻压的混比抽为纯函数 `v599_press_mix_f`：深色基底 0.07、浅色基底 0.045，乘按压缓动值 mprs / fprs，常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3d0f5c29；浅色 0.5 → 0x3cb851ec）；mprs / fprs 非有限（NaN / ±∞）时归 0（f32::MAX 等有限输入与旧式逐位一致）；退化输入有意加固。③ 「只看失败」选中态底色中玫瑰强调色混比抽为纯函数 `v599_failonly_rose_f`：深色 0.16 + 0.06 * fprs、浅色 0.10 + 0.05 * fprs，常规有限输入与旧内联逐位一致（to_bits：深色 0.5 → 0x3e428f5c；浅色 0.5 → 0x3e000000）；fprs 非有限时归 0（有限 f32::MAX 的结果仍有限，与旧式逐位一致）；结果非有限守卫仅作兜底。④ 最近调用（calls）行悬停左侧刻度光晕 alpha 抽为纯函数 `v599_row_glow_a`：深色基底 0.55、浅色基底 0.34，`base * rhv` 直接作为 `pt::glow` 的 f32 alpha 送入（不做 `round() as u8` 饱和转换）；与旧内联 `(if dark { 0.55_f32 } else { 0.34_f32 }) * rhv` 在常规有限输入下逐位一致（to_bits：深色 0.5 → 0x3e8ccccd、浅色 0.5 → 0x3e2e147b）；非有限 rhv 沿旧内联 f32 语义（NaN → NaN、+∞ → +∞、−∞ → −∞，原样透传）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id 子盐 / 不新增常驻重绘。
-
+//! - v0.2.602：低风险纯重构（2 处，2026-12-30）—— ① 条形 / 明细视图行间发丝分隔线 alpha 抽为纯函数 `v602_row_hair_a`：深色 0.44 / 浅色 0.34 基底乘 `(1.0 - hv)`，与旧内联 `(if dark { 0.44 } else { 0.34 }) * (1.0 - hv)` 逐位一致（to_bits：深 hv=0.0 → 0x3ee147ae；浅 hv=0.0 → 0x3eae147b；深 hv=0.5 → 0x3e6147ae；hv=1.0 → 0x00000000）；hv 非有限或乘积非有限时归 0.0，f32::MAX 的 `(1.0 - hv)` 仍有限（深 0xfee147ad / 浅 0xfeae147a）逐位一致；② 模式轨道 / 统计项芯片 / 溢出芯片落影 alpha 抽为纯函数 `v602_chip_shadow_a`：`v602_chip_shadow_a(dark)`（u8），与旧内联 `col.shadow_ink(v602_chip_shadow_a(dark))` 字面一致；两处均带 `#[test]`，不改 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -112,7 +112,7 @@ pub(super) fn head(
         // v0.2.551：轨道内凹顶线 / 投影色统一走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
-        pt::shadow(p, track, 9, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
+        pt::shadow(p, track, 9, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
         pt::boxed(p, track, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })));
         let act_idx = items.iter().position(|(m, _, _)| mode == *m).unwrap_or(0);
         let mut th_x = track.min.x + inset;
@@ -620,7 +620,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     // v0.2.513：旧版在 hv=0.004 处硬切消失/出现，改为随 (1-hv) 渐隐，悬停过渡不闪线。
                     // v0.2.514：发丝线移出 `else if`（旧版 hv∈(0.004,0.996) 时整条不画，过渡中仍会「先消失再淡回」），
                     // 现在任意 hv 都按 (1-hv) 连续淡出，深色 0.44 / 浅色 0.34 口径不变。
-                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, (if dark { 0.44 } else { 0.34 }) * (1.0 - hv))));
+                    p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, v602_row_hair_a(dark, hv))));
                 }
                 // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行；悬停态按 hv 淡出避免叠加发脏。
                 if i % 2 == 1 && hv < 0.996 {
@@ -1044,7 +1044,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         bx -= tw + 33.0;
         let tcol = if dark { tone.c500() } else { tone.c600() };
         pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
-        pt::shadow(p, pr, 11, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
+        pt::shadow(p, pr, 11, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
         let glass_base = if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) };
         pt::grad_rect_v(p, pr.shrink2(Vec2::new(6.0, 2.5)), pt::a(tone.c500(), if dark { 0.10 } else { 0.05 }), pt::a(tone.c500(), 0.0));
         pt::boxed(
@@ -1077,7 +1077,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let (gap_ov, room_ov, need_ov, tx_ov, has_ov) = v564_ov_chip(bx, r.min.x, r.max.x, otw);
         if need_ov <= room_ov {
             let orr = Rect::from_min_size(Pos2::new(bx - gap_ov - need_ov, r.min.y + 3.0), Vec2::new(need_ov, 22.0));
-            pt::shadow(p, orr, 11, [0, 1], 3, col.shadow_ink(if dark { 87 } else { 26 }));
+            pt::shadow(p, orr, 11, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
             pt::boxed(
                 p,
                 orr,
@@ -1351,7 +1351,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         if ri + 1 < nrows && rhv < 0.996 {
             // v0.2.506：深色主题行间发丝分隔线略提一档（0.34→0.44），长列表横向对行更清楚。
             // v0.2.513：分隔线随 (1-rhv) 渐隐（旧版 !rhov 硬切），悬停行过渡时不再闪线。
-            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, (if dark { 0.44 } else { 0.34 }) * (1.0 - rhv))));
+            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, v602_row_hair_a(dark, rhv))));
         }
         let dx = body.min.x + 9.0;
         let dot_c = Pos2::new(dx, yy);
@@ -2776,6 +2776,35 @@ fn v601_callrow_fill_f(dark: bool, rhv: f32) -> f32 {
         return 0.0;
     }
     r
+}
+
+/// v0.2.602：条形 / 明细视图行间发丝分隔线 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参）——
+/// 深色 0.44 / 浅色 0.34 基底乘 `(1.0 - hv)`，与旧内联 `(if dark { 0.44 } else { 0.34 }) * (1.0 - hv)` 逐位一致
+/// （to_bits：深 hv=0.0 → 0x3ee147ae；浅 hv=0.0 → 0x3eae147b；深 hv=0.5 → 0x3e6147ae；hv=1.0 → 0x00000000）；
+/// hv 非有限或乘积非有限时归 0.0（f32::MAX 的 `(1.0 - hv)` 仍有限：深 0xfee147ad / 浅 0xfeae147a，逐位一致）。
+fn v602_row_hair_a(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        return 0.0;
+    }
+    let base = if dark { 0.44_f32 } else { 0.34_f32 };
+    if !base.is_finite() {
+        return 0.0;
+    }
+    let r = base * (1.0_f32 - hv);
+    if !r.is_finite() {
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.602：模式轨道 / 统计项芯片 / 溢出芯片落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参）——
+/// `v602_chip_shadow_a(dark)`，与旧内联字面一致、逐字节相同（无浮点、无非有限分支）。
+fn v602_chip_shadow_a(dark: bool) -> u8 {
+    if dark {
+        87
+    } else {
+        26
+    }
 }
 
 
@@ -4521,5 +4550,54 @@ mod tests {
         assert_eq!(v601_callrow_fill_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v601_callrow_fill_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v601_callrow_fill_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v602_row_hair_a_branches() {
+        // 常规：深色 0.44 / 浅色 0.34 乘 (1.0 - hv)，与旧内联逐位一致。
+        assert_eq!(v602_row_hair_a(true, 0.0).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v602_row_hair_a(true, 0.1).to_bits(), 0x3eca_c083);
+        assert_eq!(v602_row_hair_a(true, 0.25).to_bits(), 0x3ea8_f5c2);
+        assert_eq!(v602_row_hair_a(true, 0.5).to_bits(), 0x3e61_47ae);
+        assert_eq!(v602_row_hair_a(true, 0.7).to_bits(), 0x3e07_2b02);
+        assert_eq!(v602_row_hair_a(true, 0.999).to_bits(), 0x39e6_af0a);
+        assert_eq!(v602_row_hair_a(true, 1.0).to_bits(), 0x0000_0000);
+        assert_eq!(v602_row_hair_a(false, 0.0).to_bits(), 0x3eae_147b);
+        assert_eq!(v602_row_hair_a(false, 0.1).to_bits(), 0x3e9c_ac08);
+        assert_eq!(v602_row_hair_a(false, 0.25).to_bits(), 0x3e82_8f5c);
+        assert_eq!(v602_row_hair_a(false, 0.5).to_bits(), 0x3e2e_147b);
+        assert_eq!(v602_row_hair_a(false, 0.7).to_bits(), 0x3dd0_e561);
+        assert_eq!(v602_row_hair_a(false, 0.999).to_bits(), 0x39b2_4171);
+        assert_eq!(v602_row_hair_a(false, 1.0).to_bits(), 0x0000_0000);
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0] {
+                let old = (if dark { 0.44_f32 } else { 0.34_f32 }) * (1.0_f32 - hv);
+                assert_eq!(v602_row_hair_a(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv：4.0 → 负 alpha，逐位一致。
+        assert_eq!(v602_row_hair_a(true, 4.0).to_bits(), 0xbfa8_f5c2);
+        assert_eq!(v602_row_hair_a(false, 4.0).to_bits(), 0xbf82_8f5c);
+        // 有限极值：f32::MAX 的 (1.0 - hv) = -f32::MAX 仍有限，与旧式逐位一致（不回落 0）。
+        assert_eq!(v602_row_hair_a(true, f32::MAX).to_bits(), 0xfee1_47ad);
+        assert_eq!(v602_row_hair_a(false, f32::MAX).to_bits(), 0xfeae_147a);
+        assert_eq!(v602_row_hair_a(true, f32::MAX).to_bits(), (0.44_f32 * (1.0_f32 - f32::MAX)).to_bits());
+        assert_eq!(v602_row_hair_a(false, f32::MAX).to_bits(), (0.34_f32 * (1.0_f32 - f32::MAX)).to_bits());
+        // 非有限输入（NaN / ±∞）归 0.0。
+        assert_eq!(v602_row_hair_a(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v602_row_hair_a(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v602_row_hair_a(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v602_row_hair_a(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v602_chip_shadow_a_branches() {
+        // 与旧内联 `if dark { 87 } else { 26 }` 字面逐字节一致。
+        assert_eq!(v602_chip_shadow_a(true), 87);
+        assert_eq!(v602_chip_shadow_a(false), 26);
+        for &dark in &[true, false] {
+            let old = if dark { 87_u8 } else { 26_u8 };
+            assert_eq!(v602_chip_shadow_a(dark), old);
+        }
     }
 }

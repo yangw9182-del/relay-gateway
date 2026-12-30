@@ -14,6 +14,9 @@
 //!
 //! v0.2.601：`/api/series?minutes=` 的解析与钳位抽成纯函数 `v601_series_minutes_value`
 //! （trim + parse 失败回落 30 + clamp 到 `[5, 180]`，逐位一致）。
+//!
+//! v0.2.602：账号冷却剩余秒 `cool_until.saturating_sub(now) / 1000` 抽成纯函数 `v602_cool_left_secs`
+//! （饱和减法 + 整除，逐位一致，`cool_until` 在未来或为 0 时均不溢出/回绕）。
 
 use std::collections::HashMap;
 
@@ -117,6 +120,15 @@ fn v601_series_minutes_value(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(30)
         .clamp(5, 180)
+}
+
+/// v0.2.602：账号冷却剩余秒数：`cool_until` 与 `now`（毫秒）差值的整秒部分（向下取整）。
+/// 与旧内联式 `cool_until.saturating_sub(now) / 1000` 逐位一致：未冷却 / 已过期
+/// （`cool_until <= now`）或 `cool_until = 0` 时饱和减法得 0；`now = 0` 且 `cool_until = u64::MAX`
+/// 得 `u64::MAX / 1000 = 18_446_744_073_709_551`，全程整数无溢出。
+/// 纯 `u64` 运算，不存在非有限值（NaN/Inf）路径。
+fn v602_cool_left_secs(cool_until_ms: u64, now_ms: u64) -> u64 {
+    cool_until_ms.saturating_sub(now_ms) / 1000
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -1584,7 +1596,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "fail": st.map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                     // v0.2.582：健康度两位小数舍入改走 v582_round2（常规值逐位一致）。
                     "health": st.map(|s| v582_round2(s.health())).unwrap_or(0.6),
-                    "cool_left_s": st.map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
+                    "cool_left_s": st.map(|s| v602_cool_left_secs(s.cool_until.load(std::sync::atomic::Ordering::Relaxed), now)).unwrap_or(0),
                     "models_blocked": st.map(|s| s.model_bad.lock().len()).unwrap_or(0),
                 }));
             }
@@ -1934,7 +1946,7 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
                 "fail": st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                 // v0.2.582：健康度两位小数舍入改走 v582_round2（常规值逐位一致）。
                 "health": st.as_ref().map(|s| v582_round2(s.health())).unwrap_or(0.6),
-                "cool_left_s": st.as_ref().map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
+                "cool_left_s": st.as_ref().map(|s| v602_cool_left_secs(s.cool_until.load(std::sync::atomic::Ordering::Relaxed), now)).unwrap_or(0),
                 "last_ms": st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                 "bound_proxy": bindings.get(&bind_key).cloned().unwrap_or_default(),
                 "models_blocked": models_blocked,
@@ -3723,7 +3735,7 @@ pub async fn accounts_list(
             let st = ctx.state.acct_existing(&g.id, &a.name);
             let cool_left_s = st
                 .as_ref()
-                .map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000)
+                .map(|s| v602_cool_left_secs(s.cool_until.load(std::sync::atomic::Ordering::Relaxed), now))
                 .unwrap_or(0);
             let ok = st.as_ref().map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
             let fail = st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
@@ -9693,5 +9705,34 @@ mod tests {
         assert_eq!(series_minutes_from(&q), 5);
         q.insert("minutes".to_string(), "999".to_string());
         assert_eq!(series_minutes_from(&q), 180);
+    }
+
+    // ---- v0.2.602：账号冷却剩余秒数抽成 v602_cool_left_secs ----
+    #[test]
+    fn v602_cool_left_secs_branches_match_inline_and_saturates() {
+        use super::v602_cool_left_secs;
+        // 已过期 / 未冷却：饱和减法归 0。
+        assert_eq!(v602_cool_left_secs(0, 0), 0);
+        assert_eq!(v602_cool_left_secs(1_000, 1_000), 0);
+        assert_eq!(v602_cool_left_secs(999, 1_000), 0);
+        assert_eq!(v602_cool_left_secs(0, 1_700_000_000_000), 0);
+        // 冷却中：毫秒差整除 1000（余数截断）。
+        assert_eq!(v602_cool_left_secs(1_001, 1_000), 0);
+        assert_eq!(v602_cool_left_secs(1_999, 1_000), 0);
+        assert_eq!(v602_cool_left_secs(2_000, 1_000), 1);
+        assert_eq!(v602_cool_left_secs(1_700_000_015_400, 1_700_000_000_000), 15);
+        assert_eq!(v602_cool_left_secs(1_700_000_001_999, 1_700_000_000_000), 1);
+        // 极值：now=0 且 cool_until=u64::MAX → u64::MAX / 1000 = 18446744073709551。
+        assert_eq!(v602_cool_left_secs(u64::MAX, 0), 18_446_744_073_709_551);
+        assert_eq!(v602_cool_left_secs(u64::MAX, u64::MAX), 0);
+        assert_eq!(v602_cool_left_secs(u64::MAX, u64::MAX - 1_999), 1);
+        assert_eq!(v602_cool_left_secs(u64::MAX, u64::MAX - 1_000), 1);
+        // 与旧内联式逐位比对。
+        for cool in [0u64, 999, 1_000, 1_001, 15_400, 1_700_000_015_400, u64::MAX - 1_000, u64::MAX] {
+            for now in [0u64, 1_000, 1_700_000_000_000, u64::MAX - 1_000, u64::MAX] {
+                let old = cool.saturating_sub(now) / 1000;
+                assert_eq!(v602_cool_left_secs(cool, now), old, "cool={cool} now={now}");
+            }
+        }
     }
 }

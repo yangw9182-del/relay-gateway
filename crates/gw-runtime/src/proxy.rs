@@ -23,6 +23,9 @@
 //! v0.2.601：`import_python_db` 的国家→地域分类抽成纯函数 `v601_import_region`（CN 不分大小写 →
 //! `cn`，空串 → `unknown`，其余 → `foreign`，逐位一致）；`verify_all` 的候选复验判定抽成
 //! `v601_proxy_needs_verify`（未测过或成功时刻距今 > 300s，饱和减法，逐位一致）。
+//!
+//! v0.2.602：`import_python_db` 的 30 天历史窗口下界 `now.saturating_sub(30 * 24 * 3600)`
+//! 抽成纯函数 `v602_import_since_secs`（饱和减法，逐位一致，近 `u64::MAX` 不回绕）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -786,7 +789,8 @@ impl ProxyPool {
              LIMIT 20000",
         )?;
         let rows = stmt.query_map(
-            params![now as i64, (now.saturating_sub(30 * 24 * 3600)) as i64],
+            // v0.2.602：30 天窗口下界走纯函数 v602_import_since_secs（逐位一致）。
+            params![now as i64, v602_import_since_secs(now) as i64],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1012,6 +1016,14 @@ fn v601_import_region(country: &str) -> &'static str {
 /// 与旧内联式 `latency_ms == 0 || now.saturating_sub(last_ok_ts) > 300` 逐位一致。
 fn v601_proxy_needs_verify(now: u64, latency_ms: u32, last_ok_ts: u64) -> bool {
     latency_ms == 0 || now.saturating_sub(last_ok_ts) > 300
+}
+
+/// v0.2.602：`import_python_db` 的 30 天历史窗口下界（秒）：`now - 30*24*3600`（30 天 = 2_592_000 秒）。
+/// 与旧内联式 `now.saturating_sub(30 * 24 * 3600)` 逐位一致；`now` 不足 30 天时饱和为 0
+/// （`now <= 2_592_000` 均得 0），`now = u64::MAX` 得 `u64::MAX - 2_592_000`，不溢出、不 panic。
+/// 纯整数 `u64` 运算，不存在非有限值（NaN/Inf）路径。
+fn v602_import_since_secs(now: u64) -> u64 {
+    now.saturating_sub(30 * 24 * 3600)
 }
 
 /// v0.2.576：代理文本字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
@@ -2752,6 +2764,38 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // ---- v0.2.602：import_python_db 30 天窗口下界 v602_import_since_secs ----
+    #[test]
+    fn v602_import_since_secs_branches_match_inline_and_saturates_at_zero() {
+        use super::v602_import_since_secs;
+        // 手算：30 * 24 * 3600 = 2_592_000。
+        assert_eq!(v602_import_since_secs(0), 0);
+        assert_eq!(v602_import_since_secs(1), 0);
+        assert_eq!(v602_import_since_secs(2_592_000), 0);
+        assert_eq!(v602_import_since_secs(2_592_001), 1);
+        assert_eq!(v602_import_since_secs(1_700_000_000), 1_697_408_000);
+        // 极值：u64::MAX - 2_592_000 不溢出、不饱和到 MAX。
+        assert_eq!(v602_import_since_secs(u64::MAX), u64::MAX - 2_592_000);
+        assert_eq!(
+            v602_import_since_secs(u64::MAX - 2_592_000),
+            u64::MAX - 5_184_000
+        );
+        // 与旧内联式逐位比对。
+        for now in [
+            0u64,
+            1,
+            2_591_999,
+            2_592_000,
+            2_592_001,
+            1_700_000_000,
+            u64::MAX - 2_592_000,
+            u64::MAX,
+        ] {
+            let old = now.saturating_sub(30 * 24 * 3600);
+            assert_eq!(v602_import_since_secs(now), old, "now={now}");
         }
     }
 }

@@ -12,6 +12,8 @@
 //! v0.2.601：`Retry-After` 冷却截止毫秒计算抽成纯函数 `v601_retry_after_until`
 //! （`secs` 先钳到 3600 再乘 1000 并与 `now` 饱和相加；常规输入与旧内联式逐位一致，
 //! 近 `u64::MAX` 的 `now` 有意加固为饱和而非回绕/panic）。
+//! v0.2.602：流式首字节超时秒数的首字回落钳位 `if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }`
+//! 抽成纯函数 `v602_ttft_fallback_timeout_secs`（0 → 20，其余 `min(20)`，逐位一致）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -84,6 +86,18 @@ fn v599_retry_backoff_ms(attempt: usize, jitter_ms: u64) -> u64 {
 /// 且 `secs.min(3600)` 后有界（最大 `3_600_000`），乘法本身不会溢出。
 fn v601_retry_after_until(now_ms: u64, secs: u64) -> u64 {
     now_ms.saturating_add(secs.min(3600).saturating_mul(1000))
+}
+
+/// v0.2.602：流式首字节超时（`first_byte_timeout`）秒数的首字回落计算：
+/// `ttft_fallback_secs == 0` 回落 20 秒，否则取 `min(20)`（即 1..=19 原值、`>= 20` 含 `u64::MAX`
+/// 封顶 20）。与旧内联式 `if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }`
+/// 逐位一致；纯 `u64` 运算，不存在非有限值（NaN/Inf）路径，取值恒在 `[1, 20]`。
+fn v602_ttft_fallback_timeout_secs(ttft_fallback_secs: u64) -> u64 {
+    if ttft_fallback_secs > 0 {
+        ttft_fallback_secs.min(20)
+    } else {
+        20
+    }
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2502,7 +2516,8 @@ pub async fn relay_any(
                 .unwrap_or(false);
             ureq.sdk_version = gw_core::fingerprint::account_profile(&g.cfg.accounts, &picked.acct_name);
             ureq.first_byte_timeout = Duration::from_secs(if upstream_stream {
-                if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }
+                // v0.2.602：首字回落秒数走纯函数 v602_ttft_fallback_timeout_secs（逐位一致）。
+                v602_ttft_fallback_timeout_secs(ttft_fallback_secs)
             } else {
                 timeout
             });
@@ -5130,6 +5145,26 @@ mod tests {
                     "secs={secs} now={now}"
                 );
             }
+        }
+    }
+
+    // ---- v0.2.602：首字回落超时秒数抽成 v602_ttft_fallback_timeout_secs ----
+    #[test]
+    fn v602_ttft_fallback_timeout_secs_branches_match_inline_and_clamps() {
+        use super::v602_ttft_fallback_timeout_secs;
+        // 手算：0 回落 20；1..=19 原值；>=20 封顶 20。
+        assert_eq!(v602_ttft_fallback_timeout_secs(0), 20);
+        assert_eq!(v602_ttft_fallback_timeout_secs(1), 1);
+        assert_eq!(v602_ttft_fallback_timeout_secs(10), 10);
+        assert_eq!(v602_ttft_fallback_timeout_secs(19), 19);
+        assert_eq!(v602_ttft_fallback_timeout_secs(20), 20);
+        assert_eq!(v602_ttft_fallback_timeout_secs(21), 20);
+        // 极值：u64::MAX 封顶 20，不溢出。
+        assert_eq!(v602_ttft_fallback_timeout_secs(u64::MAX), 20);
+        // 与旧内联式逐位比对。
+        for secs in [0u64, 1, 2, 10, 19, 20, 21, 120, 86_400, u64::MAX] {
+            let old = if secs > 0 { secs.min(20) } else { 20 };
+            assert_eq!(v602_ttft_fallback_timeout_secs(secs), old, "secs={secs}");
         }
     }
 }
