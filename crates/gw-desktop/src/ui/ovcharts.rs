@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.598：图表第一百零二轮低风险打磨（复核 v0.2.597 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.597 未回退：v597_hbar_cnt_frac（约 L4440）、v597_empty_tile_icon_sz（约 L4457）均在原位、行为不变；
+//! - 条形图（hbar）轨道刻度透明度抽成纯函数 v598_track_tick_a（约 L4475，调用点约 L1654）：
+//!   min(a_base × tick_boost, cap)（先乘后夹，与旧内联次序一致）；a_base / tick_boost / cap 非有限回落 cap（cap 非有限回落 0.0），
+//!   有限输入但乘积溢出为 ±Inf 时回落 cap（旧式 +Inf 经 min 得 cap、−Inf 经 min 透传 −Inf 负透明度）；
+//!   常规有限输入（含四档静止端点 0.10/0.11/0.12/0.13 与悬停 ×1.4）与 hbar 旧内联逐位一致，退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v598_track_tick_a_branches，不引入 egui 运行期依赖；测试总数 +1。
 //! v0.2.597：图表第一百零一轮低风险打磨（复核 v0.2.596 无回归；不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.596 未回退：v596_over_mix_ch_u8（约 L715）仍在原位、行为不变；
 //! - 条形图（hbar）计数行填充比例抽成纯函数 v597_hbar_cnt_frac（约 L4391）：(v ÷ maxv).clamp(0, 1) as f32（先除后夹再转窄，与旧内联次序一致）；
@@ -1642,7 +1649,9 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             let a_base = if k == 0 || k == n_ticks { if dark { 0.10 } else { 0.08 } } else { if dark { 0.055 } else { 0.045 } };
             // v0.2.517：极暗深色主题（boost ≥ 1.2）刻度上限略放宽（端点 0.22→0.26、中间 0.14→0.17），
             // 此前 0.10*1.30=0.13 被 0.22 封顶后与 boost=1.0 的较亮深色完全相同，亮度分档在这里失效；浅色上限保持不变。
-            let a = (a_base * tick_boost).min(if k == 0 || k == n_ticks { if dark { 0.26 } else { 0.22 } } else { if dark { 0.17 } else { 0.14 } });
+            let a_cap = if k == 0 || k == n_ticks { if dark { 0.26 } else { 0.22 } } else { if dark { 0.17 } else { 0.14 } };
+            // v0.2.598：刻度透明度走纯函数 v598_track_tick_a（常规有限输入逐位一致；非有限 / 乘积溢出回落上限 cap）。
+            let a = v598_track_tick_a(a_base, tick_boost, a_cap);
             let gc = pt::a(col.ink, a);
             if k == 0 || k == n_ticks {
                 p.vline(gx, egui::Rangef::new(rect.min.y + 2.0, rect.max.y - 2.0), Stroke::new(1.0, gc));
@@ -4458,6 +4467,23 @@ fn v595_hbar_exp_cr(bar_h: f32) -> u8 {
     v594_hbar_cr(bar_h + 2.0)
 }
 
+/// v0.2.598：条形图（hbar）轨道刻度透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// min(a_base × tick_boost, cap)（先乘后夹，与旧内联次序一致）；a_base / tick_boost / cap 任一非有限回落 cap（cap 非有限回落 0.0），
+/// 乘积溢出为 ±Inf 时回落 cap（旧式 +Inf 经 min 得 cap、−Inf 经 min 透传 −Inf 负透明度）；
+/// 常规有限输入（含四档静止端点 0.10/0.11/0.12/0.13、悬停 ×1.4 与中间刻度 0.045–0.0715）与 hbar 旧内联
+/// `(a_base * tick_boost).min(cap)` 逐位一致；常规有限逐位一致、退化输入有意加固。
+fn v598_track_tick_a(a_base: f32, tick_boost: f32, cap: f32) -> f32 {
+    if !a_base.is_finite() || !tick_boost.is_finite() || !cap.is_finite() {
+        return if cap.is_finite() { cap } else { 0.0 };
+    }
+    let p = a_base * tick_boost;
+    if !p.is_finite() {
+        return cap;
+    }
+    let m = p.min(cap);
+    if m.is_finite() { m } else { cap }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6989,5 +7015,35 @@ mod tests {
         }
         assert_eq!(v597_empty_tile_icon_sz(f32::MAX), 8.0);
         assert_eq!(v597_empty_tile_icon_sz(f32::MIN_POSITIVE), 8.0);
+    }
+
+    #[test]
+    fn v598_track_tick_a_branches() {
+        // v598_track_tick_a：常规有限（hbar 轨道刻度四档端点 / 中间 × 悬停系数）与旧内联 (a_base * tick_boost).min(cap) 逐位一致。
+        assert_eq!(v598_track_tick_a(0.10, 1.0, 0.22), 0.10);
+        assert_eq!(v598_track_tick_a(0.055, 1.0, 0.17), 0.055);
+        assert_eq!(v598_track_tick_a(0.10, 1.4, 0.26).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v598_track_tick_a(0.055, 1.4, 0.17).to_bits(), 0x3d9d_b22d);
+        assert_eq!(v598_track_tick_a(0.10, 3.0, 0.22).to_bits(), 0x3e61_47ae);
+        // 上限夹紧：0.10 × 4.0 = 0.4 → 0.22；中间刻度 0.045 × 4.0 = 0.18 → 0.14。
+        assert_eq!(v598_track_tick_a(0.10, 4.0, 0.22), 0.22);
+        assert_eq!(v598_track_tick_a(0.045, 4.0, 0.14), 0.14);
+        // 负值 / 零：a_base 负 → 乘积负原样（旧式 min 透传负值）；tick_boost 0 → +0.0。
+        assert_eq!(v598_track_tick_a(-0.10, 1.0, 0.22).to_bits(), 0xbdcc_cccd);
+        assert_eq!(v598_track_tick_a(0.10, 0.0, 0.22), 0.0);
+        // 非有限：任一输入 NaN / ±Inf 回落 cap；cap 非有限回落 0.0（旧式 NaN 经 min 规则透传 NaN 透明度）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v598_track_tick_a(v, 1.0, 0.22), 0.22);
+            assert_eq!(v598_track_tick_a(0.10, v, 0.22), 0.22);
+            assert_eq!(v598_track_tick_a(0.10, 1.0, v), 0.0);
+            assert_eq!(v598_track_tick_a(v, v, v), 0.0);
+        }
+        // 极值有限：乘积溢出 +Inf 回落 cap（旧式 +Inf 经 min 得 cap 一致）；乘积溢出 −Inf 回落 cap（旧式透传 −Inf）；
+        // 极小正乘积原样；cap 为负时乘积超出负上限夹到 cap。
+        assert_eq!(v598_track_tick_a(f32::MAX, 2.0, 0.22), 0.22);
+        assert_eq!(v598_track_tick_a(f32::MIN, 2.0, 0.22), 0.22);
+        assert_eq!(v598_track_tick_a(f32::MIN_POSITIVE, 1.0, 0.22), f32::MIN_POSITIVE);
+        assert_eq!(v598_track_tick_a(0.10, -2.0, -0.05).to_bits(), 0xbe4c_cccd);
+        assert_eq!(v598_track_tick_a(0.1, 1e38, -0.22).to_bits(), 0xbe61_47ae);
     }
 }

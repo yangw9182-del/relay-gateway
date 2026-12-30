@@ -63,6 +63,7 @@
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 监控流水 / 调用历史行「生成速率」文本抽为纯函数 `v594_tps_txt`：常规（速率有限且 > 0）沿用 `format!("{:.1} t/s", tps)` 逐字不变（12.34 → 「12.3 t/s」；1.25 → 「1.2 t/s」；0.25 → 「0.2 t/s」；100.0 → 「100.0 t/s」；0.04 → 「0.0 t/s」；负有限值保持旧式符号如 −5.0 → 「-5.0 t/s」不夹取）；退化守卫：tps ≤ 0（缺失 / 零 / 负，调用处 `> 0.0` 门槛不变）或非有限（NaN / ±∞，旧版 +∞ 会拼出「inf t/s」）时归「-」（与旧内联 `else` 分支逐字一致，不再拼出「NaN t/s / inf t/s」）；监控流水与调用历史两处生成速率列共用。附 `#[test]`；沿用既有 Id / tooltip 文案（生成速率悬停提示保持原 `{:.1} tok/s` 口径不变），不新增 Id / 不新增常驻重绘。
 //! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 接入客户端网关地址 / 协议芯片「空白兜底「—」+ 超长按字符数截断」抽为纯函数 `v595_opt_trunc`：原始串 `trim()` 为空时归「—」，否则沿用 `trunc(raw, n)` 逐字不变（短串原文不变，超长按 n 字符截断并补「…」）；网关地址（72）与协议（24）两处芯片共用，悬停提示与 `has` 判据口径不变。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 预乘颜色通道 / alpha 字节转换抽为纯函数 `v597_premul_u8`：常规（k 有限，常规为 `animate_bool_with_time` 输出的 [0, 1] 值）沿用 `((ch as f32 * k).round().clamp(0.0, 255.0)) as u8` 逐位不变（255 × 1.0 → 255；255 × 0.5 → 128；128 × 0.5 → 64；200 × 0.25 → 50；255 × 0.004 → 1；128 × 1.5 → 192；10 × -0.5 → 0）；见证面（`glass_corner_grad` 四角与 `soft_bloom` 亮核 / 中圈）以 `v597_premul_u8(255, a)` 代替 alpha 字节，有限 k 下 `255.0 * a` 与旧式 `a * 255.0` 在 IEEE-754 下逐位相同；k 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式饱和为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
+//! - v0.2.598：低风险纯重构（1 处，2026-12-30）—— 悬停顶部受光发丝线 alpha（`from_white_alpha` 字节）抽为纯函数 `v598_hov_top_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 18.0 } else { 60.0 }) * hv).round() as u8` 逐位不变（深色：0.0 → 0；0.25 → 5（4.5 half-away-from-zero）；0.5 → 9；0.7 → 13；0.999 → 18；1.0 → 18；浅色：0.25 → 15；0.5 → 30；0.7 → 42；0.999 → 60；1.0 → 60）；hv 非有限或乘积非有限时沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255；如深色 1.5 → 27、4.0 → 72、18.0 → 255、−1.0 → 0；浅色 1.5 → 90、4.0 → 240）。设置行悬停顶光与插件市场 / 市场卡片悬停顶光三处调用点（常规有限与旧内联逐位一致）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 卡片环境落影 alpha（悬浮缓动）抽为纯函数 `v596_card_amb_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 28.0 } else { 10.0 }) + (if dark { 10.0 } else { 6.0 }) * hv).round() as u8` 逐位不变（深色 dark=true：0.0 → 28；0.5 → 33；1.0 → 38；浅色 dark=false：0.0 → 10；0.5 → 13；1.0 → 16）；`hv` 非有限时保持旧内联 `f32::round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255）。附 `#[test]`；沿用既有 Id / tooltip 文案，不新增 Id / 不新增常驻重绘。
 
 use std::collections::HashMap;
@@ -3909,7 +3910,8 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
         p.hline(
             egui::Rangef::new(r.min.x + 12.0, r.max.x - 12.0),
             r.min.y + 1.0,
-            Stroke::new(1.0, Color32::from_white_alpha(((if dark { 18.0 } else { 60.0 }) * hv).round() as u8)),
+            // v0.2.598：悬停顶部受光发丝线 alpha 走纯函数 v598_hov_top_a（常规逐位一致，饱和转换口径不变）。
+            Stroke::new(1.0, Color32::from_white_alpha(v598_hov_top_a(dark, hv))),
         );
     }
 }
@@ -5973,6 +5975,15 @@ fn v596_card_amb_a(dark: bool, hv: f32) -> u8 {
 /// `255.0 * k` 与 `k * 255.0` 在 IEEE-754 下逐位相同（alpha 字节以 `v597_premul_u8(255, a)` 调用）。
 /// k 非有限（NaN / ±∞）或乘积非有限（如 f32::MAX）时归 0：常规有限逐位一致、退化输入有意加固
 /// （+∞ 旧式 saturating cast 为 255，此处有意改为 0）。
+/// v0.2.598：悬停顶部受光发丝线 alpha（`Color32::from_white_alpha` 字节）—— 深色基底 18.0、浅色基底 60.0，
+/// 乘缓动值 hv 后 `round() as u8`（f32::round 为 half-away-from-zero，转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。
+/// 与旧内联 `((if dark { 18.0_f32 } else { 60.0_f32 }) * hv).round() as u8` 逐位一致；hv 非有限或乘积非有限时沿用同一饱和转换
+/// 语义（NaN → 0、+∞ → 255、−∞ → 0，非有限输入与旧内联逐位一致，未改口径）。常规 hv 为 animate_bool_with_time 输出的 [0, 1] 有限值。
+fn v598_hov_top_a(dark: bool, hv: f32) -> u8 {
+    let base = if dark { 18.0_f32 } else { 60.0_f32 };
+    (base * hv).round() as u8
+}
+
 fn v597_premul_u8(ch: u8, k: f32) -> u8 {
     if !k.is_finite() {
         return 0;
@@ -10270,7 +10281,8 @@ impl NativeApp {
                         hp.hline(
                             egui::Rangef::new(card_r.min.x + 14.0, card_r.max.x - 14.0),
                             card_r.min.y + 1.0,
-                            Stroke::new(1.0, Color32::from_white_alpha((((if col.dark { 18.0 } else { 60.0 }) * hv).round()) as u8)),
+                            // v0.2.598：悬停顶部受光发丝线 alpha 走纯函数 v598_hov_top_a（常规逐位一致，饱和转换口径不变）。
+                            Stroke::new(1.0, Color32::from_white_alpha(v598_hov_top_a(col.dark, hv))),
                         );
                         // v0.2.572：卡片底部强调线宽走纯函数 v572_card_gw（常规宽度逐像素一致，非有限 / 溢出归 0）。
                         let gw = v572_card_gw(card_r.width());
@@ -10429,7 +10441,8 @@ impl NativeApp {
                         hp.hline(
                             egui::Rangef::new(card_r.min.x + 14.0, card_r.max.x - 14.0),
                             card_r.min.y + 1.0,
-                            Stroke::new(1.0, Color32::from_white_alpha((((if col.dark { 18.0 } else { 60.0 }) * hv).round()) as u8)),
+                            // v0.2.598：悬停顶部受光发丝线 alpha 走纯函数 v598_hov_top_a（常规逐位一致，饱和转换口径不变）。
+                            Stroke::new(1.0, Color32::from_white_alpha(v598_hov_top_a(col.dark, hv))),
                         );
                         // v0.2.572：卡片底部强调线宽走纯函数 v572_card_gw（常规宽度逐像素一致，非有限 / 溢出归 0）。
                         let gw = v572_card_gw(card_r.width());
@@ -13804,5 +13817,47 @@ mod tests {
         assert_eq!(v597_premul_u8(128, f32::NEG_INFINITY), 0);
         assert_eq!(v597_premul_u8(255, f32::MAX), 0);
         assert_eq!(v597_premul_u8(128, f32::MAX), 0);
+    }
+
+    #[test]
+    fn v598_hov_top_a_branches() {
+        // 常规：hv 为缓动输出 [0, 1]，深色基底 18.0 / 浅色基底 60.0，旧内联式逐位一致。
+        assert_eq!(v598_hov_top_a(true, 0.0), 0);
+        assert_eq!(v598_hov_top_a(true, 0.25), 5);
+        assert_eq!(v598_hov_top_a(true, 0.5), 9);
+        assert_eq!(v598_hov_top_a(true, 0.7), 13);
+        assert_eq!(v598_hov_top_a(true, 0.999), 18);
+        assert_eq!(v598_hov_top_a(true, 1.0), 18);
+        assert_eq!(v598_hov_top_a(false, 0.0), 0);
+        assert_eq!(v598_hov_top_a(false, 0.25), 15);
+        assert_eq!(v598_hov_top_a(false, 0.5), 30);
+        assert_eq!(v598_hov_top_a(false, 0.7), 42);
+        assert_eq!(v598_hov_top_a(false, 0.999), 60);
+        assert_eq!(v598_hov_top_a(false, 1.0), 60);
+        // 舍入边界（half-away-from-zero）：18 × 0.25 = 4.5 → 5；60 × 0.004 = 0.24 → 0；18 × 0.004 = 0.072 → 0。
+        assert_eq!(v598_hov_top_a(true, 0.004), 0);
+        assert_eq!(v598_hov_top_a(false, 0.004), 0);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值与饱和转换）。
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 18.0] {
+                let old = ((if dark { 18.0_f32 } else { 60.0_f32 }) * hv).round() as u8;
+                assert_eq!(v598_hov_top_a(dark, hv), old);
+            }
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0；超大有限值封顶 255）。
+        assert_eq!(v598_hov_top_a(true, f32::NAN), 0);
+        assert_eq!(v598_hov_top_a(false, f32::NAN), 0);
+        assert_eq!(v598_hov_top_a(true, f32::INFINITY), 255);
+        assert_eq!(v598_hov_top_a(false, f32::INFINITY), 255);
+        assert_eq!(v598_hov_top_a(true, f32::NEG_INFINITY), 0);
+        assert_eq!(v598_hov_top_a(false, f32::NEG_INFINITY), 0);
+        assert_eq!(v598_hov_top_a(true, 1.5), 27);
+        assert_eq!(v598_hov_top_a(false, 1.5), 90);
+        assert_eq!(v598_hov_top_a(true, 4.0), 72);
+        assert_eq!(v598_hov_top_a(false, 4.0), 240);
+        assert_eq!(v598_hov_top_a(true, 18.0), 255);
+        assert_eq!(v598_hov_top_a(false, 18.0), 255);
+        assert_eq!(v598_hov_top_a(true, -1.0), 0);
+        assert_eq!(v598_hov_top_a(false, -1.0), 0);
     }
 }

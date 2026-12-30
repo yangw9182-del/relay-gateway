@@ -13,6 +13,9 @@
 //!
 //! v0.2.571：`import_python_db` 的 `protocol` 列归一抽成 `normalize_import_scheme`
 //! （先 trim 再大小写不敏感匹配，未知/空串仍回落 `http`），补 1 个单测。
+//!
+//! v0.2.598：`mark_ok` 的 `region` 非空才覆盖抽成纯函数 `v598_region_override`（`None` 不覆盖，
+//! `Some("")` 不覆盖，常规非空值与旧内联式逐位一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -586,7 +589,8 @@ impl ProxyPool {
             e.fail_streak = 0;
             e.bad_until = 0;
             e.last_ok_ts = now;
-            if let Some(r) = region {
+            // v0.2.598：region 非空才覆盖走纯函数 v598_region_override（常规有限输入逐位一致）。
+            if let Some(r) = v598_region_override(region) {
                 e.region = r.to_string();
             }
             drop(g);
@@ -944,6 +948,16 @@ fn host_of(url: &str) -> &str {
     match rest.rsplit_once(':') {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
         _ => rest,
+    }
+}
+
+/// v0.2.598：`mark_ok` 的 region 覆盖守卫：`None` 或 `Some("")` 均不覆盖（返回 `None`），
+/// 非空 `Some(r)` 原样返回 `Some(r)`（常规输入与旧内联式 `if let Some(r) = region { e.region = r.to_string(); }`
+/// 逐位一致；空串旧写法会写入空 region，此处分流为不覆盖，属有意收敛的边界）。
+fn v598_region_override(region: Option<&str>) -> Option<&str> {
+    match region {
+        Some(r) if !r.is_empty() => Some(r),
+        _ => None,
     }
 }
 
@@ -2493,5 +2507,47 @@ mod tests {
         assert_eq!(sqlite_i64_to_u64_sat(-1), 0);
         assert_eq!(sqlite_i64_to_u64_sat(-86_400), 0);
         assert_eq!(sqlite_i64_to_u64_sat(i64::MIN), 0);
+    }
+
+    // ---- v0.2.598：mark_ok 的 region 覆盖守卫抽成纯函数 v598_region_override ----
+    #[test]
+    fn v598_region_override_skips_none_and_empty_and_keeps_non_empty() {
+        // 常规非空值与旧内联式 `if let Some(r) = region { e.region = r.to_string(); }` 逐位一致。
+        assert_eq!(v598_region_override(Some("cn")), Some("cn"));
+        assert_eq!(v598_region_override(Some("foreign")), Some("foreign"));
+        assert_eq!(v598_region_override(Some("unknown")), Some("unknown"));
+        assert_eq!(v598_region_override(Some(" cn ")), Some(" cn "), "不 trim，与旧写法同值");
+        // None / Some("") 不覆盖（返回 None）。
+        assert_eq!(v598_region_override(None), None);
+        assert_eq!(v598_region_override(Some("")), None);
+        // 接线：mark_ok(url, 42, Some("")) 不再把 region 清空为空串（旧内联会写入 ""），
+        // mark_ok(url, 42, None) 保持原 region，mark_ok(url, 42, Some("foreign")) 覆盖。
+        let mut e = ProxyEntry {
+            url: "http://1.2.3.4:8080".into(),
+            scheme: "http".into(),
+            host: "1.2.3.4".into(),
+            port: 8080,
+            region: "cn".into(),
+            country: "CN".into(),
+            latency_ms: 10,
+            ok: 1,
+            fail_streak: 0,
+            bad_until: 0,
+            last_ok_ts: 0,
+            source: "test".into(),
+        };
+        for r in [None, Some(""), Some("foreign")] {
+            if let Some(x) = v598_region_override(r) {
+                e.region = x.to_string();
+            }
+        }
+        assert_eq!(e.region, "foreign");
+        let mut f = e.clone();
+        for r in [None, Some("")] {
+            if let Some(x) = v598_region_override(r) {
+                f.region = x.to_string();
+            }
+        }
+        assert_eq!(f.region, "foreign", "None 与 Some(\"\") 均不覆盖");
     }
 }

@@ -8,6 +8,9 @@
 //! v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关解析抽为纯函数 `v569_groups_filter_flags`，
 //! 统一委托 `query_bool`（trim + ASCII 忽略大小写；`1`/`true`/`yes` 均为真）。旧写法只认精确
 //! `1`/`true`，`" TRUE "` / `" yes "` 会被漏判；缺省 / 空串 / 非法值仍为假，常规小写精确输入不变。
+//!
+//! v0.2.598：调用汇总的成功率 / 失败率 / 恢复率百分比内联式抽成纯函数 `v598_sum_ok_pct`
+//! （分母 0 归 0；常规有限输入与旧内联式 `(n as f64 * 1000.0 / d as f64).round() / 10.0` 逐位一致）。
 
 use std::collections::HashMap;
 
@@ -172,6 +175,19 @@ fn v582_round2(v: f64) -> f64 {
         r
     } else {
         0.0
+    }
+}
+
+/// v0.2.598：调用汇总百分比（0–100，保留 1 位小数）：`sum / count * 100`。
+///
+/// 分母为 0 返回 0.0；否则与旧内联式 `(sum as f64 * 1000.0 / count as f64).round() / 10.0`
+/// 逐位一致（调用汇总的 `success_pct` / `fail_pct` / `recovery_rate_pct` 同口径）。
+/// `u64::MAX` 级分子时分母非 0 的商仍为有限 f64（最大约 `1.8446744e21`），不经过非有限中间值。
+fn v598_sum_ok_pct(sum: u64, count: u64) -> f64 {
+    if count == 0 {
+        0.0
+    } else {
+        ((sum as f64) * 1000.0 / (count as f64)).round() / 10.0
     }
 }
 
@@ -583,24 +599,13 @@ impl CallSummaryAcc {
         // 失败数是 total - ok；极端注入（ok_n > total）时饱和为 0，且百分比按 clamp 后的口径。
         let fail_n = total_u64.saturating_sub(ok_u64);
         let ok_eff = ok_u64.min(total_u64);
-        let success_pct = if total_u64 > 0 {
-            (ok_eff as f64 * 1000.0 / total_u64 as f64).round() / 10.0
-        } else {
-            0.0
-        };
-        let fail_pct = if total_u64 > 0 {
-            (fail_n as f64 * 1000.0 / total_u64 as f64).round() / 10.0
-        } else {
-            0.0
-        };
+        // v0.2.598：三处百分比统一走 v598_sum_ok_pct（分母 0 归 0，常规有限输入逐位一致）。
+        let success_pct = v598_sum_ok_pct(ok_eff, total_u64);
+        let fail_pct = v598_sum_ok_pct(fail_n, total_u64);
         // v0.2.506：分母用 saturating_add（与 callhist::recovery_rate_pct 同口径），
         // 极端计数下不溢出。
         let rec_den = self.recovered_n.saturating_add(fail_n);
-        let recovery_rate_pct = if rec_den > 0 {
-            (self.recovered_n as f64 * 1000.0 / rec_den as f64).round() / 10.0
-        } else {
-            0.0
-        };
+        let recovery_rate_pct = v598_sum_ok_pct(self.recovered_n, rec_den);
         // 成功耗时分位：与 /api/sla、/api/calls/history 同口径，按 ms 升序取近邻秩。
         let ok_lat_n = self.ok_lats.len();
         let mut ok_lats = self.ok_lats;
@@ -7458,7 +7463,7 @@ const MARKET_BRIDGE_JS: &str = r##"(function () {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_ascii_ci, parse_local_secs};
+    use super::{contains_ascii_ci, parse_local_secs, v598_sum_ok_pct, CallSummaryAcc};
 
     #[test]
     fn fast_local_secs_matches_chrono_across_dates() {
@@ -9431,5 +9436,58 @@ mod tests {
         assert_eq!(v582_est_tokens(f64::INFINITY), 0.0);
         assert_eq!(v582_est_tokens(f64::NEG_INFINITY), 0.0);
         assert_eq!(v582_est_tokens(f64::MAX), 0.0);
+    }
+
+    // ---- v0.2.598：v598_sum_ok_pct 与旧内联式逐位一致（分母 0 归 0） ----
+    #[test]
+    fn v598_sum_ok_pct_matches_inline_formula_and_handles_zero_denominator() {
+        // 手算锚点（Python 精确模拟 round-half-away）：1/3→33.3、2/3→66.7、1/2→50.0、1/7→14.3。
+        assert_eq!(v598_sum_ok_pct(1, 3), 33.3);
+        assert_eq!(v598_sum_ok_pct(2, 3), 66.7);
+        assert_eq!(v598_sum_ok_pct(1, 2), 50.0);
+        assert_eq!(v598_sum_ok_pct(1, 7), 14.3);
+        assert_eq!(v598_sum_ok_pct(0, 7), 0.0);
+        assert_eq!(v598_sum_ok_pct(999, 1000), 99.9);
+        assert_eq!(v598_sum_ok_pct(1, 1), 100.0);
+        // 分母 0 一律 0.0（含 0/0、5/0）。
+        assert_eq!(v598_sum_ok_pct(0, 0), 0.0);
+        assert_eq!(v598_sum_ok_pct(5, 0), 0.0);
+        assert_eq!(v598_sum_ok_pct(u64::MAX, 0), 0.0);
+        // 极值：u64::MAX / u64::MAX → 100.0；u64::MAX / 1 → 1.8446744073709552e21（有限）。
+        assert_eq!(v598_sum_ok_pct(u64::MAX, u64::MAX), 100.0);
+        assert_eq!(v598_sum_ok_pct(u64::MAX - 1, u64::MAX), 100.0);
+        let huge = v598_sum_ok_pct(u64::MAX, 1);
+        assert!(huge.is_finite());
+        assert_eq!(huge, 1.844_674_407_370_955_2e21);
+        assert_eq!(v598_sum_ok_pct(u64::MAX, 3), 6.148_914_691_236_516e20);
+        assert_eq!(v598_sum_ok_pct(u64::MAX, 2), 9.223_372_036_854_776e20);
+        // 极小比例：1 / u64::MAX → 0.0。
+        assert_eq!(v598_sum_ok_pct(1, u64::MAX), 0.0);
+        // 与旧内联式逐位比对（覆盖常见分母与 round-half 边界 0.05 附近）。
+        for n in [0u64, 1, 2, 3, 7, 14, 15, 16, 17, 25, 99, 100, 999, 1000, 12345, 70_000] {
+            for d in [1u64, 2, 3, 4, 7, 8, 9, 10, 16, 20, 40, 100, 200, 333, 1000, 12_345, 70_001] {
+                let old = (n as f64 * 1000.0 / d as f64).round() / 10.0;
+                assert_eq!(v598_sum_ok_pct(n, d), old, "n={n} d={d}");
+            }
+        }
+        // 接线：CallSummaryAcc 的三处百分比字段仍与旧口径一致（total=0 时全 0）。
+        let empty = CallSummaryAcc::default().into_json();
+        assert_eq!(empty["success_pct"], 0.0);
+        assert_eq!(empty["fail_pct"], 0.0);
+        assert_eq!(empty["recovery_rate_pct"], 0.0);
+        let mut acc = CallSummaryAcc::default();
+        for (ok, recovered) in [(true, false), (true, true), (false, false)] {
+            acc.add(&gw_runtime::state::CallRecord {
+                ok,
+                ms: 10,
+                recovered,
+                ..Default::default()
+            });
+        }
+        let j = acc.into_json();
+        // ok=2, fail=1 → success_pct = 66.7, fail_pct = 33.3；recovered=1, fail=1 → 50.0。
+        assert_eq!(j["success_pct"], 66.7);
+        assert_eq!(j["fail_pct"], 33.3);
+        assert_eq!(j["recovery_rate_pct"], 50.0);
     }
 }

@@ -4,6 +4,9 @@
 //! - 入口统一由 `gw-protocol` 把五种线协议归一到 OpenAI Chat，再共享同一套选号/代理/重试内核；
 //! - 发送首字节前允许换号重试；首字节（或流）已建立后绝不中途切换账号；
 //! - 兼容可选内存态隐私脱敏 (`MaskMap`)、分级子 Key (`ck_xxx`) 与零常驻 `codearts-cli` 驱动。
+//!
+//! v0.2.598：流式/非流式 TPS 计算的内联式抽成纯函数 `v598_gen_tps`（`ct == 0 || gen_ms == 0` 记 0，
+//! 常规有限输入与旧内联逐位一致）。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -46,6 +49,19 @@ fn attempt_u8(attempt: usize) -> u8 {
 /// 汇总失败记录里的尝试次数转 `u8`：0 次按 1 记，超过 255 饱和到 255。
 fn attempt_count_u8(count: usize) -> u8 {
     count.clamp(1, u8::MAX as usize) as u8
+}
+
+/// v0.2.598：生成 TPS = `ct * 1000 / gen_ms`（f32），零输出或零耗时为 0.0。
+///
+/// 常规有限输入与旧内联式 `if ct > 0 && gen_ms > 0 { (ct as f64 * 1000.0 / gen_ms as f64) as f32 } else { 0.0 }`
+/// 逐位一致（f32 位型相同）；`u64` 级极值下商仍有限（最大约 `1.8446744e22`），f32 位型仅取决于
+/// IEEE-754 最近偶数舍入，不经过非有限中间值。`ct == 0` 或 `gen_ms == 0` 返回 `+0.0`。
+fn v598_gen_tps(ct: u64, gen_ms: u64) -> f32 {
+    if ct > 0 && gen_ms > 0 {
+        (ct as f64 * 1000.0 / gen_ms as f64) as f32
+    } else {
+        0.0
+    }
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -392,11 +408,8 @@ impl StreamMem {
         let ttft_ms = self.ttft_ms;
         let gen_ms = total_ms.saturating_sub(ttft_ms);
         let (pt, ct, cached, tk) = (self.pt, self.ct, self.cached, self.tk);
-        let gen_tps = if ct > 0 && gen_ms > 0 {
-            (ct as f64 * 1000.0 / gen_ms as f64) as f32
-        } else {
-            0.0
-        };
+        // v0.2.598：内联式抽成 v598_gen_tps（常规有限输入逐位一致）。
+        let gen_tps = v598_gen_tps(ct, gen_ms);
         self.ctx.hist.record_tokens(&self.gid, &self.canonical_model, tk);
         self.ctx.hist.record_route(
             &self.canonical_model,
@@ -2777,11 +2790,8 @@ pub async fn relay_any(
                     // v0.2.487：非流式/伪流式没有可测的「首字」，ttft 记 0（口径：只有真流式首包算首字），
                     // 生成耗时取整段总耗时，TPS = 输出 token / 总耗时。
                     let gen_ms = total_ms;
-                    let gen_tps = if ct > 0 && gen_ms > 0 {
-                        (ct as f64 * 1000.0 / gen_ms as f64) as f32
-                    } else {
-                        0.0
-                    };
+                    // v0.2.598：内联式抽成 v598_gen_tps（常规有限输入逐位一致）。
+                    let gen_tps = v598_gen_tps(ct, gen_ms);
                     ctx.hist.record_route(
                         &ctxp.model,
                         &crate::history::RouteSample {
@@ -3737,7 +3747,7 @@ mod tests {
         multipart_field, names_thread, note_placeholders, normalize_translated_payload,
         split_gemini_model_action,
         normalize_wire_payload, pick_error_kind, responses_to_chat, subscription_direct_allowed,
-        thread_unsupported_body, unfence_reply_when_asked,
+        thread_unsupported_body, unfence_reply_when_asked, v598_gen_tps,
     };
     use crate::routing_policy::ScheduleScope;
     use gw_core::error::ErrKind;
@@ -4920,5 +4930,45 @@ mod tests {
             split_gemini_model_action("MODELS/x:y"),
             ("MODELS/x", "y")
         );
+    }
+
+    // ---- v0.2.598：v598_gen_tps 与旧内联式逐位一致（f32 位型） ----
+    #[test]
+    fn v598_gen_tps_matches_inline_formula_and_guards_zero_edges() {
+        // 手算基准（Python struct 模拟 IEEE-754 f32 舍入）：1*1000/3 = 333.3333435058594。
+        assert_eq!(v598_gen_tps(1, 3).to_bits(), 0x43a6_aaabu32);
+        assert_eq!(v598_gen_tps(1, 3), 333.3333435058594_f32);
+        // 10 token / 1ms = 10000.0。
+        assert_eq!(v598_gen_tps(10, 1), 10_000.0_f32);
+        // 12345 token / 67ms = 184253.734375。
+        assert_eq!(v598_gen_tps(12_345, 67), 184_253.734375_f32);
+        // 1 token / 60ms = 16.66666603088379。
+        assert_eq!(v598_gen_tps(1, 60), 16.666_666_f32);
+        // 100 token / 333ms = 300.30029296875。
+        assert_eq!(v598_gen_tps(100, 333), 300.300_3_f32);
+        // 0 / 0 与任一为 0 → +0.0（位型 0，不产生 -0.0 / NaN）。
+        assert_eq!(v598_gen_tps(0, 0).to_bits(), 0u32);
+        assert_eq!(v598_gen_tps(0, 5).to_bits(), 0u32);
+        assert_eq!(v598_gen_tps(10, 0).to_bits(), 0u32);
+        assert_eq!(v598_gen_tps(0, u64::MAX).to_bits(), 0u32);
+        assert_eq!(v598_gen_tps(u64::MAX, 0).to_bits(), 0u32);
+        // 极值：u64::MAX token / 1ms = 1.8446744073709552e22（有限 f32，位型 0x647a0000）。
+        let huge = v598_gen_tps(u64::MAX, 1);
+        assert!(huge.is_finite());
+        assert_eq!(huge.to_bits(), 0x647a_0000u32);
+        assert_eq!(huge, 1.8446744073709552e22_f32);
+        // u64::MAX / u64::MAX → 1000.0，不溢出。
+        assert_eq!(v598_gen_tps(u64::MAX, u64::MAX), 1000.0_f32);
+        // u64::MAX / 2 → 9.223372036854776e21，位型 0x63fa0000。
+        assert_eq!(v598_gen_tps(u64::MAX, 2).to_bits(), 0x63fa_0000u32);
+        // 与旧内联式逐位比对（若干常规样本）。
+        for (ct, ms) in [(0u64, 0u64), (1, 1), (7, 9), (255, 17), (4096, 1024), (999_999, 1234)] {
+            let old = if ct > 0 && ms > 0 {
+                (ct as f64 * 1000.0 / ms as f64) as f32
+            } else {
+                0.0
+            };
+            assert_eq!(v598_gen_tps(ct, ms).to_bits(), old.to_bits(), "ct={ct} ms={ms}");
+        }
     }
 }

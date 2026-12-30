@@ -1,4 +1,12 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.598：图表第一百零二轮低风险打磨（复核 v0.2.597 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.597 未回退：v597_kpi_ratio_sentinel（约 L2332）、v597_round_i64（约 L2343）均在原位、行为不变；
+//! - traffic 明细悬停浮层第三行与活跃均值对比的后缀抽成纯函数 v598_tip_cmp_suffix（约 L2363，调用点约 L3457）：
+//!   sum.peak_avg > 0.0 且 bt > 0.0 时 ratio = bt ÷ peak_avg（先除后判，与旧内联次序一致）：
+//!   ratio ≥ 1.05 → " 高 {:.0}%"；ratio ≤ 0.95 → " 低 {:.0}%"；其余 → "接近"；前置条件不满足返回空串；
+//!   v598_kpi_ctry_share（约 L2387，调用点约 L4132）：fin_or_zero(n ÷ c_total × 100)（先除后乘，与旧内联次序一致）；
+//!   常规有限输入与旧内联逐位一致；非有限 / 除零 / 溢出等退化输入按显式规则守卫（空串或 0.0），退化输入有意加固；
+//! - 另新增纯逻辑 2 条 v598_tip_cmp_suffix_branches / v598_kpi_ctry_share_branches；测试总数 +2。
 //! v0.2.597：图表第一百零一轮低风险打磨（复核 v0.2.596 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.596 未回退：v596_tip_ok_pct_f32（约 L2313）仍在原位、行为不变；
 //! - kpi 瓦片进度比例哨兵抽成纯函数 v597_kpi_ratio_sentinel（约 L2332，调用点约 L1249-1250）：
@@ -2347,6 +2355,50 @@ fn v597_round_i64(v: f64) -> i64 {
     v.round() as i64
 }
 
+/// v0.2.598：traffic 明细悬停浮层第三行「较活跃均值」对比后缀（纯逻辑，便于边界 / 退化输入回归）——
+/// bt > 0.0 且 peak_avg > 0.0 时 ratio = bt ÷ peak_avg（先除后判，与旧内联次序一致）：
+/// ratio ≥ 1.05 → ` 高 {:.0}%`（(ratio − 1) × 100）；ratio ≤ 0.95 → ` 低 {:.0}%`（(1 − ratio) × 100）；其余 → `接近`；
+/// 前置条件不满足、任一输入非有限、商非有限或百分比非有限回落空串（旧式非有限会写出 NaN% / Inf%）；
+/// 常规有限输入（含 105% / 95% 严格阈值与 104% / 96% 接近区）与旧内联逐位一致；常规有限逐位一致、退化输入有意加固。
+fn v598_tip_cmp_suffix(bt: f64, peak_avg: f64) -> String {
+    if !bt.is_finite() || !peak_avg.is_finite() || peak_avg <= 0.0 || bt <= 0.0 {
+        return String::new();
+    }
+    let ratio = bt / peak_avg;
+    if !ratio.is_finite() {
+        return String::new();
+    }
+    if ratio >= 1.05 {
+        let d = (ratio - 1.0) * 100.0;
+        if d.is_finite() { format!(" 高 {d:.0}%") } else { String::new() }
+    } else if ratio <= 0.95 {
+        let d = (1.0 - ratio) * 100.0;
+        if d.is_finite() { format!(" 低 {d:.0}%") } else { String::new() }
+    } else {
+        "接近".to_string()
+    }
+}
+
+/// v0.2.598：health 拓扑列表地区出口占比（纯逻辑，便于除零 / 退化输入回归）——
+/// total > 0.0 时 fin_or_zero(part ÷ total × 100)（先除后乘，与旧内联次序一致），否则 0.0；
+/// part / total 非有限、商或乘积非有限回落 0.0，负值 part 原样透传（旧式一致），结果 −0.0 归 +0.0；
+/// 常规有限输入（含 part 0 / 负值 / total 端点）与 health 列表旧内联 `fin_or_zero(n / c_total * 100.0)` 逐位一致；
+/// 常规有限逐位一致、退化输入（total ≤ 0 / 非有限）有意加固。
+fn v598_kpi_ctry_share(part: f64, total: f64) -> f64 {
+    if !part.is_finite() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let q = part / total;
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let p = q * 100.0;
+    if !p.is_finite() {
+        return 0.0;
+    }
+    if p == 0.0 { 0.0 } else { p }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3401,14 +3453,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
                 // 第三行：与活跃均值对比（该桶是否高于窗口均值），窄宽自动省略右侧补充。
                 let avg_txt = if sum.peak_avg > 0.0 && bt > 0.0 {
-                    let ratio = bt / sum.peak_avg;
-                    if ratio >= 1.05 {
-                        format!("较活跃均值 {} 高 {:.0}%", fmt_compact(sum.peak_avg), (ratio - 1.0) * 100.0)
-                    } else if ratio <= 0.95 {
-                        format!("较活跃均值 {} 低 {:.0}%", fmt_compact(sum.peak_avg), (1.0 - ratio) * 100.0)
-                    } else {
-                        format!("接近活跃均值 {}", fmt_compact(sum.peak_avg))
-                    }
+                    // v0.2.598：高 / 低 / 接近后缀走纯函数 v598_tip_cmp_suffix（常规有限逐位一致；非有限 / 溢出回落空串）。
+                    format!("较活跃均值 {}{}", fmt_compact(sum.peak_avg), v598_tip_cmp_suffix(bt, sum.peak_avg))
                 } else {
                     String::new()
                 };
@@ -4083,7 +4129,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                         "活跃出口地区 {}：{} 个出口（占全部活跃出口 {:.1}%）",
                         if c_unknown { "未知（未识别国家 / 地区代码）" } else { c_code },
                         fmt_int(n as i64),
-                        fin_or_zero(n / c_total * 100.0)
+                        v598_kpi_ctry_share(n, c_total)
                     ));
                     if c_unknown {
                         p.text(Pos2::new(body.min.x + 2.0, by), Align2::LEFT_CENTER, c_disp, pt::ui_font(10.5), col.muted);
@@ -6588,5 +6634,70 @@ mod tests {
         }
         assert_eq!(v597_round_i64(f64::INFINITY), 0);
         assert_eq!(v597_round_i64(f64::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn v598_tip_cmp_suffix_branches() {
+        // v598_tip_cmp_suffix：常规有限 —— 120 / 100 = 1.2 → 高 20%；150 / 100 → 高 50%；10000 / 9000 → 高 11%（11.11 舍 11）。
+        assert_eq!(v598_tip_cmp_suffix(120.0, 100.0), " 高 20%");
+        assert_eq!(v598_tip_cmp_suffix(150.0, 100.0), " 高 50%");
+        assert_eq!(v598_tip_cmp_suffix(10_000.0, 9_000.0), " 高 11%");
+        // 低分支：80 / 100 = 0.8 → 低 20%；1 / 3 → 低 67%（66.67 舍 67）；3 / 1 → 高 200%。
+        assert_eq!(v598_tip_cmp_suffix(80.0, 100.0), " 低 20%");
+        assert_eq!(v598_tip_cmp_suffix(1.0, 3.0), " 低 67%");
+        assert_eq!(v598_tip_cmp_suffix(3.0, 1.0), " 高 200%");
+        // 阈值边界：105 / 100 = 1.05 → 高 5%；95 / 100 = 0.95 → 低 5%；104 / 100 与 96 / 100 落在接近区。
+        assert_eq!(v598_tip_cmp_suffix(105.0, 100.0), " 高 5%");
+        assert_eq!(v598_tip_cmp_suffix(95.0, 100.0), " 低 5%");
+        assert_eq!(v598_tip_cmp_suffix(104.0, 100.0), "接近");
+        assert_eq!(v598_tip_cmp_suffix(96.0, 100.0), "接近");
+        assert_eq!(v598_tip_cmp_suffix(100.0, 100.0), "接近");
+        // 负值 / 零前置条件：bt ≤ 0 或 peak_avg ≤ 0 返回空串（旧内联外层条件不进入）。
+        assert_eq!(v598_tip_cmp_suffix(0.0, 100.0), "");
+        assert_eq!(v598_tip_cmp_suffix(-5.0, 100.0), "");
+        assert_eq!(v598_tip_cmp_suffix(100.0, 0.0), "");
+        assert_eq!(v598_tip_cmp_suffix(100.0, -50.0), "");
+        assert_eq!(v598_tip_cmp_suffix(0.0, 0.0), "");
+        // 非有限与溢出：NaN / ±Inf 输入或商溢出 +Inf 回落空串（退化输入有意加固）。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v598_tip_cmp_suffix(v, 100.0), "");
+            assert_eq!(v598_tip_cmp_suffix(100.0, v), "");
+            assert_eq!(v598_tip_cmp_suffix(v, v), "");
+        }
+        assert_eq!(v598_tip_cmp_suffix(f64::MAX, 1e-300), "");
+        assert_eq!(v598_tip_cmp_suffix(f64::MAX, f64::MAX), "接近");
+        // 有限但乘积溢出：(ratio − 1) × 100 溢出 +Inf 回落空串。
+        assert_eq!(v598_tip_cmp_suffix(1e308, 1.0), "");
+    }
+
+    #[test]
+    fn v598_kpi_ctry_share_branches() {
+        // v598_kpi_ctry_share：常规有限 —— 25 / 100 → 25.0；1 / 3 → 33.333…（位型 0x4040_aaaa_aaaa_aaaa）；
+        // 2 / 3 → 0x4050_aaaa_aaaa_aaaa；7 / 9 → 0x4053_71c7_1c71_c71d；10 / 10 → 100.0；100 / 200 → 50.0。
+        assert_eq!(v598_kpi_ctry_share(25.0, 100.0), 25.0);
+        assert_eq!(v598_kpi_ctry_share(1.0, 3.0).to_bits(), 0x4040_aaaa_aaaa_aaaa);
+        assert_eq!(v598_kpi_ctry_share(2.0, 3.0).to_bits(), 0x4050_aaaa_aaaa_aaaa);
+        assert_eq!(v598_kpi_ctry_share(7.0, 9.0).to_bits(), 0x4053_71c7_1c71_c71d);
+        assert_eq!(v598_kpi_ctry_share(10.0, 10.0), 100.0);
+        assert_eq!(v598_kpi_ctry_share(100.0, 200.0), 50.0);
+        // 零 / 负 part：0 / 10 → +0.0；−5 / 100 → −5.0（旧内联 fin_or_zero 原样透传负值）。
+        assert_eq!(v598_kpi_ctry_share(0.0, 10.0), 0.0);
+        assert_eq!(v598_kpi_ctry_share(0.0, 10.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v598_kpi_ctry_share(-5.0, 100.0), -5.0);
+        assert_eq!(v598_kpi_ctry_share(-5.0, 100.0).to_bits(), 0xc014_0000_0000_0000);
+        // total ≤ 0 / 非有限：回落 0.0（旧式负 total 会得负占比，有意加固）。
+        for t in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v598_kpi_ctry_share(5.0, t), 0.0);
+            assert_eq!(v598_kpi_ctry_share(5.0, t).to_bits(), 0x0000_0000_0000_0000);
+        }
+        // part 非有限：NaN / ±Inf 回落 0.0。
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v598_kpi_ctry_share(v, 10.0), 0.0);
+            assert_eq!(v598_kpi_ctry_share(v, v), 0.0);
+        }
+        // 极值有限：1e306 / 1.0 × 100 = 1e308 原样（位型 0x7fe1_ccf3_85eb_c8a0）；f64::MAX / 1.0 乘积溢出 +Inf 回落 0.0。
+        assert_eq!(v598_kpi_ctry_share(1e306, 1.0).to_bits(), 0x7fe1_ccf3_85eb_c8a0);
+        assert_eq!(v598_kpi_ctry_share(f64::MAX, 1.0), 0.0);
+        assert_eq!(v598_kpi_ctry_share(f64::MAX, f64::MIN_POSITIVE), 0.0);
     }
 }

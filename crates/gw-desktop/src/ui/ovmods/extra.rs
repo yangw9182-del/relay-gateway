@@ -57,6 +57,7 @@
 //! - v0.2.594：低风险纯重构（1 处，2026-12-30）—— 成本估算（cost）明细行金额文本抽为纯函数 `v594_cny_txt`：常规（cny 有限）沿用 `format!("¥{cny:.2}")` 逐字不变（0.0 → 「¥0.00」；12.5 → 「¥12.50」；1.005 → 「¥1.00」；2.675 → 「¥2.67」；99.995 → 「¥100.00」；负有限值保持旧式符号如 −3.5 → 「¥-3.50」）；退化守卫：cny 非有限（NaN / ±∞，旧版 +∞ 会拼出「¥inf」）时归「¥—」（不再把 NaN / inf 传入明细行文案与环形图例）；调用处明细追加占比与 `mode == "detail" && cost_cny > 0.0` 门槛不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.595：低风险纯重构（1 处，2026-12-30）—— 各积木卡片内容区高度门槛 `body.height() < 24.0` 抽为纯函数 `v595_body_too_short`：常规沿用 `height < 24.0` 判定逐位不变（24.0 → false；23.99 → true；0.0 / 负值 → true），`height` 非有限（NaN / ±∞）时归 true（旧版 NaN 比较为 false 会放行并继续绘制；±∞ 高视为足够不早退，与原比较结果一致，这里统一按「非有限即早退」防御性归 true）；站点分级 / 热门调度 / 签到概览 / 模型热度 / 失败诊断 / 免费模型 / 成本估算七处调用处共用，早退分支与文案口径不变。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.596：低风险纯重构（1 处，2026-12-30）—— 环形图图例行 / 明细行悬停顶部高光 alpha 抽为纯函数 `v596_hov_hl_a`：常规（t 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 14.0 } else { light }) * t).round() as u8` 逐位不变（环形图例 light=60.0：深色 1.0 → 14、0.5 → 7；浅色 1.0 → 60、0.5 → 30；明细行 light=70.0：浅色 1.0 → 70、0.5 → 35）；`t` 非有限或乘积极限时保持旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0；浅色明细行 t=4.0 → 280 封顶 255）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
+//! - v0.2.598：低风险纯重构（1 处，2026-12-30）—— 概览链接悬停柔底 alpha（`accent_soft` 字节）抽为纯函数 `v598_link_soft_a`：常规（hv 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用 `((if dark { 38.0 } else { 24.0 }) * hv).round() as u8` 逐位不变（深色：0.0 → 0；0.1 → 4；0.25 → 10（9.5 half-away-from-zero）；0.5 → 19；0.7 → 27；0.999 → 38；1.0 → 38；4.0 → 152；7.0 → 255；浅色：0.1 → 2；0.25 → 6；0.5 → 12；0.7 → 17；0.999 → 24；1.0 → 24；4.0 → 96；7.0 → 168）；hv 非有限或乘积非有限时沿用旧内联 `round() as u8` 饱和语义（NaN → 0；+∞ → 255；−∞ → 0），超出 [0, 1] 的有限值同样按饱和转换（下限 0 / 上限 255；如深色 1.5 → 57、11.0 → 255、−1.0 → 0；浅色 1.5 → 36）。附 `#[test]`；沿用既有 Id 与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 //! - v0.2.597：低风险纯重构（1 处，2026-12-30）—— 概览链接悬停落影与「只看失败」按住阴影 alpha 抽为纯函数 `v597_hov_shadow_a`：常规（e / k 为 `animate_bool_with_time` 输出的 [0, 1] 有限值）沿用左结合 `(((if dark { 0.30_f32 } else { 0.09_f32 }) * e * k) * 255.0).round() as u8` 逐位不变（深色满值 77、浅色满值 23；深色 0.5 → 38、浅色 0.5 → 11；深色 e=1 k=0.35 → 27、浅色 → 8）；e 或 k 非有限、或乘积极限溢出 / NaN 时返回 0（常规有限逐位一致、退化输入有意加固：+∞ 旧式 saturating cast 为 255，此处有意改为 0）。附 `#[test]`；沿用既有 Id 子盐与 tooltip 文案，不新增 Id 子盐 / 不新增常驻重绘。
 
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
@@ -254,7 +255,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
         pt::glow(p, lr, 5, col.accent, (if dark { 0.16 } else { 0.10 }) * hv * press_k, 7);
         // v0.2.551：链接悬停落影走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
         pt::shadow(p, lr, 5, [0, 1], 3, col.shadow_ink(v597_hov_shadow_a(dark, hv, press_k)));
-        pt::boxed(p, lr, 5, col.accent_soft(((if dark { 38.0 } else { 24.0 }) * hv).round() as u8), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.36 } else { 0.26 }) * hv)));
+        // v0.2.598：悬停柔底 alpha 走纯函数 v598_link_soft_a（常规逐位一致，饱和转换口径不变）。
+        pt::boxed(p, lr, 5, col.accent_soft(v598_link_soft_a(dark, hv)), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.36 } else { 0.26 }) * hv)));
         pt::top_hl(p, lr, 5, dark, 0.85 * hv * press_k);
         let tx0 = lr.center().x - pt::tw(p, label, &fh) * 0.5;
         let tx1 = lr.center().x + pt::tw(p, label, &fh) * 0.5;
@@ -2653,6 +2655,15 @@ fn v597_hov_shadow_a(dark: bool, e: f32, k: f32) -> u8 {
     v.round() as u8
 }
 
+/// v0.2.598：概览链接悬停柔底 alpha（`col.accent_soft` 字节）—— 深色基底 38.0、浅色基底 24.0，
+/// 乘缓动值 hv 后 `round() as u8`（f32::round 为 half-away-from-zero，转 u8 饱和：NaN → 0、+∞ → 255、−∞ → 0）。
+/// 与旧内联 `((if dark { 38.0_f32 } else { 24.0_f32 }) * hv).round() as u8` 逐位一致；hv 非有限或乘积非有限时沿用同一饱和转换
+/// 语义（非有限输入与旧内联逐位一致，未改口径）。常规 hv 为 animate_bool_with_time 输出的 [0, 1] 有限值。
+fn v598_link_soft_a(dark: bool, hv: f32) -> u8 {
+    let base = if dark { 38.0_f32 } else { 24.0_f32 };
+    (base * hv).round() as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4081,5 +4092,51 @@ mod tests {
         assert_eq!(v597_hov_shadow_a(true, f32::NEG_INFINITY, 1.0), 0);
         assert_eq!(v597_hov_shadow_a(false, f32::MAX, 1.0), 0);
         assert_eq!(v597_hov_shadow_a(true, 1.0e38, 10.0), 0);
+    }
+
+    #[test]
+    fn v598_link_soft_a_branches() {
+        // 常规：hv 为缓动输出 [0, 1]，深色基底 38.0 / 浅色基底 24.0，旧内联式逐位一致。
+        assert_eq!(v598_link_soft_a(true, 0.0), 0);
+        assert_eq!(v598_link_soft_a(true, 0.1), 4);
+        assert_eq!(v598_link_soft_a(true, 0.25), 10);
+        assert_eq!(v598_link_soft_a(true, 0.5), 19);
+        assert_eq!(v598_link_soft_a(true, 0.7), 27);
+        assert_eq!(v598_link_soft_a(true, 0.999), 38);
+        assert_eq!(v598_link_soft_a(true, 1.0), 38);
+        assert_eq!(v598_link_soft_a(true, 4.0), 152);
+        assert_eq!(v598_link_soft_a(true, 7.0), 255);
+        assert_eq!(v598_link_soft_a(false, 0.0), 0);
+        assert_eq!(v598_link_soft_a(false, 0.1), 2);
+        assert_eq!(v598_link_soft_a(false, 0.25), 6);
+        assert_eq!(v598_link_soft_a(false, 0.5), 12);
+        assert_eq!(v598_link_soft_a(false, 0.7), 17);
+        assert_eq!(v598_link_soft_a(false, 0.999), 24);
+        assert_eq!(v598_link_soft_a(false, 1.0), 24);
+        assert_eq!(v598_link_soft_a(false, 4.0), 96);
+        assert_eq!(v598_link_soft_a(false, 7.0), 168);
+        // 舍入边界（half-away-from-zero）：38 × 0.25 = 9.5 → 10；38 × 0.004 = 0.152 → 0；24 × 0.004 = 0.096 → 0。
+        assert_eq!(v598_link_soft_a(true, 0.004), 0);
+        assert_eq!(v598_link_soft_a(false, 0.004), 0);
+        // 与旧内联式逐位一致（有限输入，含超出 [0, 1] 的过渡外插值与饱和转换）。
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, 0.004, 0.1, 0.25, 0.333_333_34, 0.5, 0.7, 0.999, 1.0, -1.0, 1.5, 4.0, 7.0, 11.0] {
+                let old = ((if dark { 38.0_f32 } else { 24.0_f32 }) * hv).round() as u8;
+                assert_eq!(v598_link_soft_a(dark, hv), old);
+            }
+        }
+        // 非有限 / 饱和转换口径：沿用旧内联 `round() as u8`（NaN → 0、+∞ → 255、−∞ → 0；超大有限值封顶 255）。
+        assert_eq!(v598_link_soft_a(true, f32::NAN), 0);
+        assert_eq!(v598_link_soft_a(false, f32::NAN), 0);
+        assert_eq!(v598_link_soft_a(true, f32::INFINITY), 255);
+        assert_eq!(v598_link_soft_a(false, f32::INFINITY), 255);
+        assert_eq!(v598_link_soft_a(true, f32::NEG_INFINITY), 0);
+        assert_eq!(v598_link_soft_a(false, f32::NEG_INFINITY), 0);
+        assert_eq!(v598_link_soft_a(true, 1.5), 57);
+        assert_eq!(v598_link_soft_a(false, 1.5), 36);
+        assert_eq!(v598_link_soft_a(true, 11.0), 255);
+        assert_eq!(v598_link_soft_a(false, 11.0), 255);
+        assert_eq!(v598_link_soft_a(true, -1.0), 0);
+        assert_eq!(v598_link_soft_a(false, -1.0), 0);
     }
 }

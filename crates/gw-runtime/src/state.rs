@@ -6,6 +6,7 @@
 //! v0.2.570：`mask_proxy_label` 入口抽成 `trim_proxy_label_input`，先 trim 再剥前导 UTF-8 BOM 并再 trim；常规代理串逐字节不变。
 //! v0.2.578：`AcctState::health_factor` 内联式抽成 `v578_health_factor_of`（正常计数逐位不变，非有限 / 负值走中性守卫）。
 //! v0.2.579：`AcctState::health` 拉普拉斯平滑成功率内联式抽成 `v579_smoothed_rate_lap`（常规计数逐位不变，非有限 / 负值安全回落）。
+//! v0.2.598：`State::bump_series_at` 的分钟桶号 `now_secs - now_secs % 60` 抽成纯函数 `v598_minute_bucket`（全 u64 范围无溢出，逐位一致）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -719,7 +720,8 @@ impl State {
 
     /// 指定时间戳版本的 `bump_series`（秒级，单调测试用）。
     fn bump_series_at(&self, ok: bool, now_secs: u64) {
-        let bucket = now_secs - now_secs % 60;
+        // v0.2.598：分钟桶号走纯函数 v598_minute_bucket（逐位一致，全 u64 范围无溢出）。
+        let bucket = v598_minute_bucket(now_secs);
         let mut cur = self.cur.lock();
         if cur.ts != bucket {
             if cur.ts != 0 {
@@ -754,7 +756,7 @@ impl State {
         // v0.2.511：直接调用方传入极大窗口时（如 minutes=u64::MAX）不得按此长度铺桶 OOM/卡死。
         // 已封存桶最多 180 分钟 + 当前分钟，超过 180 分钟的窗口没有更多数据可给，钳到 180。
         let minutes = minutes.min(180);
-        let bucket = now_secs - now_secs % 60;
+        let bucket = v598_minute_bucket(now_secs);
         // 与 fill_series_window 同一窗口下界（含当前分钟共 minutes 个桶），避免多锁/多克隆一个窗口外桶。
         let from = v586_series_from(bucket, minutes);
         let sealed: Vec<Sample> = self
@@ -800,6 +802,14 @@ fn saturating_fetch_add(c: &AtomicU64, on: bool) {
     let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
         Some(v.saturating_add(1))
     });
+}
+
+/// v0.2.598：秒级时间戳向下取整到分钟桶起始秒（`now_secs - now_secs % 60`）。
+///
+/// 全 u64 范围（含 0 与 u64::MAX）不溢出、不 panic，与旧内联式逐位一致：
+/// 0→0、59→0、60→60、1700000000→1699999980、u64::MAX→18446744073709551600。
+fn v598_minute_bucket(now_secs: u64) -> u64 {
+    now_secs - now_secs % 60
 }
 
 /// v0.2.586：窗口下界 `bucket - (minutes - 1) * 60` 的饱和版本。
@@ -1540,5 +1550,33 @@ mod tests {
         // 边界：bucket == 10740 → 0；bucket=10741 → 1。
         assert_eq!(v586_series_from(10_740, 180), 0);
         assert_eq!(v586_series_from(10_741, 180), 1);
+    }
+
+    // ---------- v0.2.598：分钟桶号 `now_secs - now_secs % 60` 抽成纯函数 v598_minute_bucket ----------
+    #[test]
+    fn v598_minute_bucket_matches_inline_and_handles_u64_edges() {
+        use super::v598_minute_bucket;
+        // 手算（Python 精确模拟）：0→0、1→0、59→0、60→60、61→60、119→60、120→120、121→120。
+        assert_eq!(v598_minute_bucket(0), 0);
+        assert_eq!(v598_minute_bucket(1), 0);
+        assert_eq!(v598_minute_bucket(59), 0);
+        assert_eq!(v598_minute_bucket(60), 60);
+        assert_eq!(v598_minute_bucket(61), 60);
+        assert_eq!(v598_minute_bucket(119), 60);
+        assert_eq!(v598_minute_bucket(120), 120);
+        assert_eq!(v598_minute_bucket(121), 120);
+        // 真实时间戳：1700000000 秒 = 1699999980（整除 60）。
+        assert_eq!(v598_minute_bucket(1_700_000_000), 1_699_999_980);
+        assert_eq!(v598_minute_bucket(1_700_000_040), 1_700_000_040);
+        // 极值：u64::MAX = 18446744073709551615，%60 = 15 → 18446744073709551600，不溢出。
+        assert_eq!(v598_minute_bucket(u64::MAX), 18_446_744_073_709_551_600);
+        assert_eq!(v598_minute_bucket(u64::MAX - 1), 18_446_744_073_709_551_600);
+        assert_eq!(v598_minute_bucket(u64::MAX - 59), 18_446_744_073_709_551_540);
+        // 与旧内联式 `now - now % 60` 逐位一致（扫描前 2 万秒与若干大值）。
+        for t in (0u64..20_000).chain([1_700_000_000, 1_700_000_059, u64::MAX / 2, u64::MAX]) {
+            let old = t - t % 60;
+            assert_eq!(v598_minute_bucket(t), old, "t={t}");
+            assert_eq!(v598_minute_bucket(t) % 60, 0);
+        }
     }
 }
