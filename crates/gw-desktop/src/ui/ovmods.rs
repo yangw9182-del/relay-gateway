@@ -4519,7 +4519,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 ch::Row::new("站点存活率", site_ratio, format!("{site_ratio:.0}%"), site_tone)
                     .with_pct(site_tone)
                     .with_note(format!("活跃 {} / {}", fmt_compact(alive), fmt_compact(groups)))
-                    .with_hint(format!("存活 {} 站 · 失活 {} 站 / 共 {} 站", fmt_compact(alive), fmt_compact(site_off), fmt_compact(groups))),
+                    .with_hint(format!("存活 {} 站 · 失活 {} 站 / 共 {} 站", fmt_compact(alive), fmt_compact(site_off as f64), fmt_compact(groups))),
             );
             let proxy_tone = if proxy_health >= 85.0 { Tone::Green.c500() } else if proxy_health >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
             // v0.2.618：失活 / 异常差值走纯函数 v618_health_down（常规有限输入逐位一致；非有限回落 0.0）。
@@ -4527,8 +4527,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             rows.push(
                 ch::Row::new("出口健康度", proxy_health, format!("{proxy_health:.0}%"), proxy_tone)
                     .with_pct(proxy_tone)
-                    .with_note(format!("异常 {}", fmt_compact(pool_down)))
-                    .with_hint(format!("活跃出口 {} / 共 {}（异常 {}）", fmt_compact(pool_alive), fmt_compact(pool_total), fmt_compact(pool_down))),
+                    .with_note(format!("异常 {}", fmt_compact(pool_down as f64)))
+                    .with_hint(format!("活跃出口 {} / 共 {}（异常 {}）", fmt_compact(pool_alive), fmt_compact(pool_total), fmt_compact(pool_down as f64))),
             );
             rows.push(
                 ch::Row::new("签到异常", failing as f64, format!("{failing} 站"), if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c500() })
