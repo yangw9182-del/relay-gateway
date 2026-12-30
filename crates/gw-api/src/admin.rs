@@ -5604,7 +5604,7 @@ pub async fn routing_explain(
                 "caps_ok": r.caps_ok,
                 "factors": r.factors.iter().map(|(k, v)| json!({
                     "name": k,
-                    "mul": v616_round3(v),
+                    "mul": v616_round3(*v),
                 })).collect::<Vec<_>>(),
                 "notes": r.notes,
             })
