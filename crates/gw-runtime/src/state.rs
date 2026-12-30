@@ -2476,7 +2476,7 @@ mod tests {
             assert_eq!(v615_positive_or_zero(v).to_bits(), old.to_bits(), "v={v}");
         }
         // 调用方式一致：经 v578_health_factor_of / v579_smoothed_rate_lap 常规值不变。
-        assert_eq!(v578_health_factor_of(3.0, 1.0).to_bits(), 0x3fea_aaaa_aaaa_aaaau64);
-        assert_eq!(v579_smoothed_rate_lap(4.0, 2.0).to_bits(), 0x3fe4_9f49_f49f_49f4u64);
+        assert_eq!(super::v578_health_factor_of(3.0, 1.0).to_bits(), 0x3fea_aaaa_aaaa_aaaau64);
+        assert_eq!(super::v579_smoothed_rate_lap(4.0, 2.0).to_bits(), 0x3fe4_9f49_f49f_49f4u64);
     }
 }
