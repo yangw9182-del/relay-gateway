@@ -61,6 +61,7 @@
 //! - v0.2.611：`host_of` 的 `host:port` 尾部纯 ASCII 数字端口剥离 `match rest.rsplit_once(':') { Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h, _ => rest }` 抽成纯函数 `v611_host_strip_port(rest: &str) -> &str`（定义于 L1085，调用点 L1019，尾端口全 ASCII 数字含空端口串 `"host:"` 剥掉，其余无冒号/非数字/非 ASCII 数字原样返回，纯切片比较无 f32 位型，逐位一致），新增单测 `v611_host_strip_port_branches_match_inline_and_edges`（`#[test]` L3235，函数 L3236），测试数 27 → 28。
 //! - v0.2.612：`parse_hostport` 的私有地址前缀判定 `host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")` 抽成纯函数 `v612_host_is_private(host: &str) -> bool`（定义于 L1099，调用点 L1222，三个内网前缀任一命中 → true，其余含缺尾点/近似前缀/前导空白/全角数字 → false，纯切片前缀比较无 f32 位型，逐位一致），新增单测 `v612_host_is_private_branches_match_inline_and_edges`（`#[test]` L3308，函数 L3309），测试数 28 → 29。
 //! - v0.2.613：`ProxyPool::stats` 国家分布分桶键 `if e.country.is_empty() { "??" } else { e.country.as_str() }` 抽成纯函数 `v613_country_key_label(country: &str) -> &str`（定义于 L1106，调用点 L352；空串返回占位键 `??`，其余含字面 `??`/空白/小写/多字节原样借用，不 trim 不归一，纯切片判空与前缀比较无 f32 位型，逐位一致），新增单测 `v613_country_key_label_branches_match_inline_and_edges`（`#[test]` L3390，函数 L3391），测试数 29 → 30。
+//! - v0.2.614：`latency_secs_to_ms` 的 `(latency_s * 1000.0).round()` 抽离为纯函数 `v614_latency_ms_round(latency_s: f64) -> f64`（定义 L1119，调用 L1278），调用方仍保留 `!latency_s.is_finite() || latency_s <= 0.0` 守卫与 `u32::MAX` 钳位；`* 1000.0` 与 `.round()` 逐位一致，NaN/±Inf 无 panic；测试 `v614_latency_ms_round_branches_match_inline_and_edges`（`#[test]` L3436，函数 L3437），累计 30 → 31。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1112,6 +1113,13 @@ fn v613_country_key_label(country: &str) -> &str {
     }
 }
 
+/// v0.2.614：导入延迟秒转毫秒的 `(latency_s * 1000.0).round()` 抽离（调用方保留有限/正数守卫与 u32 钳位）。
+/// 旧内联式 `(latency_s * 1000.0).round()`，运算顺序与常量字面量逐位保持一致；
+/// 支持任意 f64 输入（含 0/-0、负数、MAX/MIN/MIN_POSITIVE、NaN/±Inf），无 panic。
+fn v614_latency_ms_round(latency_s: f64) -> f64 {
+    (latency_s * 1000.0).round()
+}
+
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
 /// 空串归 `unknown`，其余归 `foreign`。与旧内联 if/else 链逐位一致（非空非 CN 含空白/多字节均 foreign）。
 fn v601_import_region(country: &str) -> &'static str {
@@ -1267,7 +1275,7 @@ fn latency_secs_to_ms(latency_s: f64) -> u32 {
     if !latency_s.is_finite() || latency_s <= 0.0 {
         return 0;
     }
-    let ms = (latency_s * 1000.0).round();
+    let ms = v614_latency_ms_round(latency_s);
     if ms >= u32::MAX as f64 {
         u32::MAX
     } else {
@@ -3422,5 +3430,59 @@ mod tests {
         }
         // 接线：stats 空 country 归 unknown_region 之外的 ?? 桶，采用纯函数同一口径。
         assert_eq!(v613_country_key_label(String::new().as_str()), "??");
+    }
+
+    // ---- v0.2.614：导入延迟秒乘 1000 取整抽离 v614_latency_ms_round ----
+    #[test]
+    fn v614_latency_ms_round_branches_match_inline_and_edges() {
+        use super::v614_latency_ms_round;
+        // 典型值：0.25s -> 250.0（0x406f400000000000）；0.0625s -> 62.5 进位 63.0（0x404f800000000000）；
+        // 0.001s -> 1.0；1.0s -> 1000.0；3.0s -> 3000.0；0.1234s -> 123.0。
+        assert_eq!(v614_latency_ms_round(0.25).to_bits(), 0x406f_4000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(0.0625).to_bits(), 0x404f_8000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(0.001).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(1.0).to_bits(), 0x408f_4000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(3.0).to_bits(), 0x40a7_7000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(0.1234).to_bits(), 0x405e_c000_0000_0000u64);
+        // 0 / -0：+0.0 -> 0.0（0x0），-0.0 * 1000 仍为 -0.0 且 round 保留符号（0x8000...）。
+        assert_eq!(v614_latency_ms_round(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(-0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        // 负值：-0.001 -> -1.0；-0.1234 -> -123.0；-0.0004 -> -0.0（0x8000...）。
+        assert_eq!(v614_latency_ms_round(-0.001).to_bits(), 0xbff0_0000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(-0.1234).to_bits(), 0xc05e_c000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(-0.0004).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极大/极小：1e38*1000 -> 1e41（0x48725dfa371a19e7）；MAX*1000 溢出 +Inf；MIN*1000 溢出 -Inf；
+        // MIN_POSITIVE*1000 量级 2.2e-305 round 后为 0.0。
+        assert_eq!(v614_latency_ms_round(1e38).to_bits(), 0x4872_5dfa_371a_19e7u64);
+        assert_eq!(v614_latency_ms_round(f64::MAX).to_bits(), 0x7ff0_0000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(f64::MIN).to_bits(), 0xfff0_0000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(f64::MIN_POSITIVE).to_bits(), 0x0000_0000_0000_0000u64);
+        // NaN / ±Inf：均原样传播（0x7ff8... / 0x7ff0... / 0xfff0...）。
+        assert!(v614_latency_ms_round(f64::NAN).is_nan());
+        assert_eq!(v614_latency_ms_round(f64::INFINITY).to_bits(), 0x7ff0_0000_0000_0000u64);
+        assert_eq!(v614_latency_ms_round(f64::NEG_INFINITY).to_bits(), 0xfff0_0000_0000_0000u64);
+        // 与旧内联公式循环逐值对照（典型 / 0 / -0 / 负数 / 1e38 两侧 / MIN_POSITIVE）。
+        for &s in &[
+            0.0_f64,
+            -0.0,
+            0.001,
+            -0.001,
+            0.0005,
+            -0.0005,
+            0.0004,
+            0.0625,
+            0.1234,
+            -0.1234,
+            0.25,
+            0.5,
+            1.0,
+            3.0,
+            1e38,
+            -1e38,
+            f64::MIN_POSITIVE,
+        ] {
+            let old = (s * 1000.0).round();
+            assert_eq!(v614_latency_ms_round(s).to_bits(), old.to_bits(), "s={s}");
+        }
     }
 }

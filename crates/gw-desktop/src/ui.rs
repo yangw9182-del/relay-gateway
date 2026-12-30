@@ -79,6 +79,7 @@
 //! - v0.2.612：低风险纯重构（1 处，2026-12-31）—— 侧栏导航项悬停底向 ink 轻压的混比 alpha（f32，作为 `pt::mix(pt::side_bg(col), col.ink, ...)` 的混比入参）抽为纯函数 `v612_side_nav_hover_f`：深色基底 0.05 / 浅色基底 0.035，按旧内联 `(if dark { 0.05 } else { 0.035 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3ccc_cccd；浅 hv=0.5 → 0x3c8f_5c29；−0.0 保持旧式 0x80000000 符号位；有限 hv 含 f32::MAX 乘积仍有限：深 0x7d4c_cccc / 浅 0x7d0f_5c28，逐位一致）；定义第 6450 行、调用点第 2317 行（1 处）、测试 `v612_side_nav_hover_f_branches` 第 15339 行（fn 第 15340 行）（mod tests 末尾，新增 1 个 #[test]：66 → 67）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.611：低风险纯重构（1 处，2026-12-30）—— 分页按键（pager）悬停 / 按住强调色柔光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v611_pager_glow_f`：深色基底 0.26 / 浅色基底 0.16，按旧内联左结合 `((if dark { 0.26 } else { 0.16 }) * hv) * (1.0 - 0.55 * prs)` 逐位一致（to_bits：深 hv=0.5 / prs=0.5 → 0x3dc1_0625；浅 hv=0.5 / prs=0.5 → 0x3d6d_9169；深 hv=1.0 / prs=0 → 0x3e85_1eb8；浅 hv=1.0 / prs=0 → 0x3e23_d70a；深 hv=1.0 / prs=1.0 → 0x3def_9db1；浅 hv=1.0 / prs=1.0 → 0x3d93_74bc；有限极值 hv=f32::MAX / prs=0.5：深 0x7e41_0623 / 浅 0x7ded_9167；prs = f32::MAX 时 k 仍为有限负值（未溢出），结果深 −4.87e37 → 0xfe12_6e96 / 浅 −2.99e37 → 0xfdb4_3957，逐位一致）；定义第 6424 行、调用点第 4911 行（1 处）、测试 `v611_pager_glow_f_branches` 第 15263 行（fn 第 15264 行）（mod tests 末尾，新增 1 个 #[test]：65 → 66）。常规有限输入逐位一致、退化输入有意加固：hv / prs 非有限、或中间量 / 乘积溢出为非有限时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.613：低风险纯重构（1 处）—— 多行文本域（textarea）悬停描边 alpha 偏置（f32，作为 `pt::a(pt::mix(col.border, col.accent, 0.42 * hv), ...)` 的 alpha 入参）抽为纯函数 `v613_ta_hov_bd_a`：深色基底 0.86 / 浅色基底 0.90，按旧内联 `(if dark { 0.86 } else { 0.90 }) + 0.10 * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3f68_f5c3；浅 hv=0.5 → 0x3f73_3333；深 hv=1.0 → 0x3f75_c290；浅 hv=1.0 → 0x3f80_0000；−0.0 得到旧式 0x3f5c_28f6 / 0x3f66_6666 逐位一致；有限极值 hv=f32::MAX → 0x7dcc_cccc / hv=f32::MIN → 0xfdcc_cccc，乘积 0.10×MAX 仍有限，逐位一致）；定义第 6471 行、调用点第 5449 行（1 处）、测试 `v613_ta_hov_bd_a_branches` 第 15410 行（fn 第 15411 行）（mod tests 末尾，新增 1 个 #[test]：67 → 68）。常规有限输入逐位一致、退化输入有意加固：hv 或 0.10*hv 或和式非有限时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.614：低风险纯重构（1 处，2026-12-31）—— 卡片（card）悬停描边强调色混比 alpha（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参）抽为纯函数 `v614_card_bd_mix_f`：深色基底 0.55 / 浅色基底 0.45 乘缓动值 hv，按旧内联 `(if dark { 0.55_f32 } else { 0.45_f32 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3e8c_cccd；浅 hv=0.5 → 0x3e66_6666；深 hv=1.0 → 0x3f0c_cccd；浅 hv=1.0 → 0x3ee6_6666；−0.0 保持旧式 0x80000000 符号位；有限极值 hv=f32::MAX：深 0x7f0c_cccc / 浅 0x7ee6_6665，hv=f32::MIN：深 0xff0c_cccc / 浅 0xfee6_6665，乘积仍有限，逐位一致）；定义第 6497 行、调用点第 3146 行（1 处）、测试 `v614_card_bd_mix_f_branches` 第 15479 行（fn 第 15480 行）（mod tests 末尾，新增 1 个 #[test]：68 → 69）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3141,7 +3142,8 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
         bg.push(s);
     }
     let bd = if hv > 0.004 {
-        pt::mix(col.divider(), col.accent, (if dark { 0.55_f32 } else { 0.45_f32 }) * hv)
+        // v0.2.614：卡片悬停描边强调色混比走纯函数 v614_card_bd_mix_f（常规逐位一致，非有限回落 0）。
+        pt::mix(col.divider(), col.accent, v614_card_bd_mix_f(dark, hv))
     } else if dark {
         pt::a(pt::mix(col.border, col.ink, 0.08), 0.95)
     } else {
@@ -6482,6 +6484,26 @@ fn v613_ta_hov_bd_a(dark: bool, hv: f32) -> f32 {
     let r = bd_a + gain;
     if !r.is_finite() {
         // v0.2.613：和式非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.614：卡片（card）悬停描边强调色混比 alpha（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参）——
+/// 深色基底 0.55 / 浅色基底 0.45 乘缓动值 hv，与旧内联 `(if dark { 0.55_f32 } else { 0.45_f32 }) * hv` 逐位一致
+/// （to_bits：深 hv=0.5 → 0x3e8c_cccd；浅 hv=0.5 → 0x3e66_6666；深 hv=1.0 → 0x3f0c_cccd；浅 hv=1.0 → 0x3ee6_6666；
+/// −0.0 保持旧式 0x80000000 符号位；有限极值 hv=f32::MAX：深 0x7f0c_cccc / 浅 0x7ee6_6665，hv=f32::MIN：深 0xff0c_cccc / 浅 0xfee6_6665，乘积仍有限，逐位一致）；
+/// 常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）。
+fn v614_card_bd_mix_f(dark: bool, hv: f32) -> f32 {
+    if !hv.is_finite() {
+        // v0.2.614：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.55_f32 } else { 0.45_f32 };
+    // v0.2.614：基底乘缓动值，与旧内联逐位一致。
+    let r = base * hv;
+    if !r.is_finite() {
+        // v0.2.614：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -15452,5 +15474,57 @@ mod tests {
         assert_eq!(v613_ta_hov_bd_a(false, f32::NEG_INFINITY).to_bits(), 0);
         assert_eq!(v613_ta_hov_bd_a(true, f32::NEG_INFINITY).to_bits(), 0);
         assert_eq!(v613_ta_hov_bd_a(false, f32::INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v614_card_bd_mix_f_branches() {
+        use super::v614_card_bd_mix_f;
+        // v614_card_bd_mix_f：常规 [0, 1] 有限 hv 与旧内联 `(if dark { 0.55_f32 } else { 0.45_f32 }) * hv` 逐位一致（to_bits）。
+        assert_eq!(v614_card_bd_mix_f(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v614_card_bd_mix_f(true, 0.1).to_bits(), 0x3d61_47af);
+        assert_eq!(v614_card_bd_mix_f(true, 0.25).to_bits(), 0x3e0c_cccd);
+        assert_eq!(v614_card_bd_mix_f(true, 0.5).to_bits(), 0x3e8c_cccd);
+        assert_eq!(v614_card_bd_mix_f(true, 0.7).to_bits(), 0x3ec5_1eb8);
+        assert_eq!(v614_card_bd_mix_f(true, 0.999).to_bits(), 0x3f0c_a8c2);
+        assert_eq!(v614_card_bd_mix_f(true, 1.0).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v614_card_bd_mix_f(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v614_card_bd_mix_f(false, 0.1).to_bits(), 0x3d38_51eb);
+        assert_eq!(v614_card_bd_mix_f(false, 0.25).to_bits(), 0x3de6_6666);
+        assert_eq!(v614_card_bd_mix_f(false, 0.5).to_bits(), 0x3e66_6666);
+        assert_eq!(v614_card_bd_mix_f(false, 0.7).to_bits(), 0x3ea1_47ae);
+        assert_eq!(v614_card_bd_mix_f(false, 0.999).to_bits(), 0x3ee6_2b6b);
+        assert_eq!(v614_card_bd_mix_f(false, 1.0).to_bits(), 0x3ee6_6666);
+        // −0.0 入参：两基底乘 −0.0 保持旧式 −0.0 符号位（0x80000000）。
+        assert_eq!(v614_card_bd_mix_f(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v614_card_bd_mix_f(false, -0.0).to_bits(), 0x8000_0000);
+        // 与旧内联逐位对照（有限常规输入）。
+        for &dark in &[true, false] {
+            for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 4.0, -1.0] {
+                let old = (if dark { 0.55_f32 } else { 0.45_f32 }) * hv;
+                assert_eq!(v614_card_bd_mix_f(dark, hv).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值（乘积仍有限）：与旧式逐位一致。
+        assert_eq!(v614_card_bd_mix_f(true, 4.0).to_bits(), 0x400c_cccd);
+        assert_eq!(v614_card_bd_mix_f(false, 4.0).to_bits(), 0x3fe6_6666);
+        assert_eq!(v614_card_bd_mix_f(true, -1.0).to_bits(), 0xbf0c_cccd);
+        assert_eq!(v614_card_bd_mix_f(false, -1.0).to_bits(), 0xbee6_6666);
+        assert_eq!(v614_card_bd_mix_f(true, 1e38).to_bits(), 0x7e25_8275);
+        assert_eq!(v614_card_bd_mix_f(false, 1e38).to_bits(), 0x7e07_6abd);
+        assert_eq!(v614_card_bd_mix_f(true, -1e38).to_bits(), 0xfe25_8275);
+        assert_eq!(v614_card_bd_mix_f(false, -1e38).to_bits(), 0xfe07_6abd);
+        assert_eq!(v614_card_bd_mix_f(true, f32::MAX).to_bits(), 0x7f0c_cccc);
+        assert_eq!(v614_card_bd_mix_f(false, f32::MAX).to_bits(), 0x7ee6_6665);
+        assert_eq!(v614_card_bd_mix_f(true, f32::MIN).to_bits(), 0xff0c_cccc);
+        assert_eq!(v614_card_bd_mix_f(false, f32::MIN).to_bits(), 0xfee6_6665);
+        assert_eq!(v614_card_bd_mix_f(true, f32::MIN_POSITIVE).to_bits(), 0x0046_6666);
+        assert_eq!(v614_card_bd_mix_f(false, f32::MIN_POSITIVE).to_bits(), 0x0039_999a);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v614_card_bd_mix_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v614_card_bd_mix_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v614_card_bd_mix_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v614_card_bd_mix_f(false, f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(v614_card_bd_mix_f(true, f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(v614_card_bd_mix_f(false, f32::INFINITY).to_bits(), 0);
     }
 }

@@ -26,6 +26,7 @@
 //! - v0.2.611：`GroupState::note_rate` 队首未来/过期弹出判定 `t > now || now.saturating_sub(t) > 120_000` 抽成纯函数 `v611_rate_win_front_expired(t: u64, now: u64) -> bool`（定义于 L258，调用点 L546，未来时间戳或饱和差值严格 > 120_000 → true，恰等 120_000 与窗口内 → false，含 0 与 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v611_rate_win_front_expired_branches_match_inline_and_edges`（`#[test]` L2208，函数 L2209），测试数 40 → 41。
 //! - v0.2.612：冷却截止时间戳是否仍生效判定 `*until > now`（`is_hard_cooled` / `is_rate_cooled` / `model_blocked` / `is_gm_dead` 四处同式内联）抽成纯函数 `v612_cooldown_active(until: u64, now: u64) -> bool`（定义于 L269，调用点 L311、L316、L346、L589，`until` 严格大于 `now` → true，恰等 / 已过期 / 0 → false，含 `u64::MAX` 全范围无溢出、纯整数比较无 f32 位型，逐位一致），新增单测 `v612_cooldown_active_branches_match_inline_and_edges`（`#[test]` L2271，函数 L2272），测试数 41 → 42。
 //! - v0.2.613：`mask_proxy_label` 取最后一个 `@` 之后的宿主/标签尾部 `s.rsplit('@').next().unwrap_or(s)`（两处同式内联）抽成纯函数 `v613_last_at_tail(s: &str) -> &str`（定义于 L279，调用点 L670、L680；无 `@`/空串原样返回，多 `@` 取最后之后，尾随 `@` 为空串，多字节按 char 切片，纯切片借用无 f32 位型，逐位一致），新增单测 `v613_last_at_tail_branches_match_inline_and_edges`（`#[test]` L2327，函数 L2328），测试数 42 → 43。
+//! - v0.2.614：`v578_health_factor_of` 的比率到权重曲线 `0.5 + 0.5 * ratio.clamp(-1.0, 1.0)` 抽离为纯函数 `v614_health_curve(ratio: f64) -> f64`（定义 L288，调用 L115，位于 `v578_health_factor_of` 内部）；clamp ±1 与常量逐位一致，NaN/±Inf 无 panic；测试 `v614_health_curve_branches_match_inline_and_edges`（`#[test]` L2380，函数 L2381），累计 43 → 44。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -111,7 +112,7 @@ fn v578_health_factor_of(ok: f64, fail: f64) -> f64 {
     if !ratio.is_finite() {
         return 0.5;
     }
-    let f = 0.5 + 0.5 * ratio.clamp(-1.0, 1.0);
+    let f = v614_health_curve(ratio);
     if f.is_finite() {
         f
     } else {
@@ -279,6 +280,13 @@ fn v612_cooldown_active(until: u64, now: u64) -> bool {
 fn v613_last_at_tail(s: &str) -> &str {
     // v0.2.613：最后一段即最后一个 @ 之后（无 @ 时为整个 s）。
     s.rsplit('@').next().unwrap_or(s)
+}
+
+/// v0.2.614：`v578_health_factor_of` 的比率到权重曲线 `0.5 + 0.5 * ratio.clamp(-1.0, 1.0)` 抽离。
+/// 旧内联表达式 `0.5 + 0.5 * ratio.clamp(-1.0, 1.0)`，运算顺序与常量字面量逐位保持一致；
+/// 调用方仍保留有限性守卫。支持任意 f64 输入（含 0/-0、负数、MAX/MIN/MIN_POSITIVE、NaN/±Inf），无 panic。
+fn v614_health_curve(ratio: f64) -> f64 {
+    0.5 + 0.5 * ratio.clamp(-1.0, 1.0)
 }
 
 impl AcctState {
@@ -2366,5 +2374,57 @@ mod tests {
         }
         // 接线：mask_proxy_label 的非 URL 回退只保留最后一个 @ 之后（绝不泄露凭据）。
         assert_eq!(super::mask_proxy_label(Some("user:secret@1.2.3.4:8080")), "1.2.3.4:8080");
+    }
+
+    // ---- v0.2.614：health_factor 比率到权重曲线抽离 v614_health_curve ----
+    #[test]
+    fn v614_health_curve_branches_match_inline_and_edges() {
+        use super::v614_health_curve;
+        // 典型值：ratio 在 [-1, 1] 内的线性映射 0.5 + 0.5*ratio。
+        assert_eq!(v614_health_curve(-0.5).to_bits(), 0x3fd0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(-0.25).to_bits(), 0x3fd8_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(0.25).to_bits(), 0x3fe4_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(0.5).to_bits(), 0x3fe8_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(0.75).to_bits(), 0x3fec_0000_0000_0000u64);
+        // 0 / -0 都在区间内，结果均为 0.5（0x3fe0000000000000）。
+        assert_eq!(v614_health_curve(0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(-0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        // 区间边界与截断：-2/-1 -> 0.0（0x0），1/2 -> 1.0（0x3ff0000000000000）。
+        assert_eq!(v614_health_curve(-2.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(-1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(1.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(2.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        // 极大/极小：±1e38、MAX/MIN 被 clamp 到 1.0 / 0.0；MIN_POSITIVE 落在区间内返回 0.5。
+        assert_eq!(v614_health_curve(1e38).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(-1e38).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(f64::MAX).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(f64::MIN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(f64::MIN_POSITIVE).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(-f64::MIN_POSITIVE).to_bits(), 0x3fe0_0000_0000_0000u64);
+        // NaN / ±Inf：NaN 保持 NaN；+Inf -> 1.0；-Inf -> 0.0。
+        assert!(v614_health_curve(f64::NAN).is_nan());
+        assert_eq!(v614_health_curve(f64::INFINITY).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_health_curve(f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联公式循环逐值对照（典型 / 0 / -0 / 负数 / 1e38 两侧 / MIN_POSITIVE）。
+        for &r in &[
+            -2.0_f64,
+            -1.0,
+            -0.5,
+            -0.25,
+            -0.0,
+            0.0,
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+            2.0,
+            1e38,
+            -1e38,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+        ] {
+            let old = 0.5 + 0.5 * r.clamp(-1.0, 1.0);
+            assert_eq!(v614_health_curve(r).to_bits(), old.to_bits(), "r={r}");
+        }
     }
 }

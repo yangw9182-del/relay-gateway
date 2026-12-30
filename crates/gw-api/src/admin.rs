@@ -50,6 +50,7 @@
 //! - v0.2.611：`POST /api/proxy/target` 的国内出口采集目标数钳位 `b.pool_cn_target.clamp(1, 5000)` 抽成纯函数 `v611_proxy_target_clamp(target: i64) -> i64`（定义于 L237，调用点 L4069，`<= 1` 含负数与 `i64::MIN` → 1，`2..=5000` 原值，`>= 5000` 含 `i64::MAX` 封顶 5000，纯 i64 比较无 f32 位型，逐位一致），新增单测 `v611_proxy_target_clamp_branches_match_inline_and_edges`（`#[test]` L10160，函数 L10161），测试数 77 → 78。
 //! - v0.2.612：回调 / 自定义上游 URL 的 host 段主机名判定 `!host.is_empty() && !host.starts_with(':')` 抽成纯函数 `v612_url_host_has_name(host: &str) -> bool`（定义于 L247，调用点 L4900、L4932，`clean_callback_url` / `clean_base_url` 共用；空串与 `:` 开头返回 false，其余含 IPv6 字面量 / 空格 / 多字节返回 true，纯切片判空与前缀比较无 f32 位型，逐位一致；旧 `url_host_has_name` 包装保留并委托新函数），新增单测 `v612_url_host_has_name_branches_match_inline_and_edges`（`#[test]` L10214，函数 L10215），测试数 78 → 79。
 //! - v0.2.613：调用历史 `protocol` 查询参数归一（旧内联链 `map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))`）抽成纯函数 `v613_protocol_filter(raw: &str) -> Option<String>`（定义于 L257，调用点 L1146；trim 后空串或 ASCII 忽略大小写 `all` → None，其余 Some(trim 后串)，不做 Unicode 折叠，纯字符串 trim/比较无 f32 位型，逐位一致），新增单测 `v613_protocol_filter_branches_match_inline_and_edges`（`#[test]` L10291，函数 L10292），测试数 79 → 80。
+//! - v0.2.614：`CallSummaryAcc::into_json` 的 `gen_tps_avg` 两位小数取整并钳位 `((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)` 抽离为纯函数 `v614_gen_tps_avg_round(sum_tps: f64, tps_n: u64) -> f64`（定义 L272，调用 L777），保留 `tps_n > 0 && sum_tps.is_finite()` 前置守卫；f64 运算顺序与常量字面量逐位一致，NaN/±Inf 在调用方被守卫、函数本身无 panic；测试 `v614_gen_tps_avg_round_branches_match_inline_and_edges`（`#[test]` L10359，函数 L10360），累计 80 → 81。
 
 use std::collections::HashMap;
 
@@ -262,6 +263,14 @@ fn v613_protocol_filter(raw: &str) -> Option<String> {
     } else {
         Some(t.to_string())
     }
+}
+
+/// v0.2.614：`CallSummaryAcc::into_json` 的 `gen_tps_avg` 保留两位小数并钳位到 `[0, f64::MAX/4]`。
+/// 旧内联表达式 `((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)`，
+/// 运算顺序与常量字面量逐位保持一致；调用方仍保留 `tps_n > 0 && sum_tps.is_finite()` 前置守卫。
+/// 支持任意 f64 输入（含 0/-0、负数、MAX/MIN/MIN_POSITIVE、NaN/±Inf），无 panic。
+fn v614_gen_tps_avg_round(sum_tps: f64, tps_n: u64) -> f64 {
+    ((sum_tps / tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)
 }
 
 /// v0.2.569：`/api/groups` 的 `alive` / `enabled` 开关统一走 `query_bool`（trim + ASCII
@@ -765,7 +774,7 @@ impl CallSummaryAcc {
             0
         };
         let gen_tps_avg = if self.tps_n > 0 && self.sum_tps.is_finite() {
-            ((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)
+            v614_gen_tps_avg_round(self.sum_tps, self.tps_n)
         } else {
             0.0
         };
@@ -10343,6 +10352,58 @@ mod tests {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
             assert_eq!(v613_protocol_filter(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.614：gen_tps_avg 两位小数 + clamp 抽离 v614_gen_tps_avg_round ----
+    #[test]
+    fn v614_gen_tps_avg_round_branches_match_inline_and_edges() {
+        use super::v614_gen_tps_avg_round;
+        // 典型值：123.456 -> 123.46（0x405edd70a3d70a3d）；1/3 -> 0.33；2/3 -> 0.67；999.995 -> 1000.0。
+        assert_eq!(v614_gen_tps_avg_round(123.456, 1).to_bits(), 0x405e_dd70_a3d7_0a3du64);
+        assert_eq!(v614_gen_tps_avg_round(1.0, 3).to_bits(), 0x3fd5_1eb8_51eb_851fu64);
+        assert_eq!(v614_gen_tps_avg_round(2.0, 3).to_bits(), 0x3fe5_70a3_d70a_3d71u64);
+        assert_eq!(v614_gen_tps_avg_round(999.995, 1).to_bits(), 0x408f_4000_0000_0000u64);
+        assert_eq!(v614_gen_tps_avg_round(12.345, 1).to_bits(), 0x4028_b333_3333_3333u64);
+        assert_eq!(v614_gen_tps_avg_round(1.0, 7).to_bits(), 0x3fc1_eb85_1eb8_51ecu64);
+        // 0 / -0：+0.0 保持 +0.0（0x0），-0.0 经除乘 round/clamp 仍为 -0.0（0x8000...）。
+        assert_eq!(v614_gen_tps_avg_round(0.0, 1).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_gen_tps_avg_round(-0.0, 1).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v614_gen_tps_avg_round(-0.0, 3).to_bits(), 0x8000_0000_0000_0000u64);
+        // 负值与负零边界：-0.005 -> 0.0，-1e38 / MIN 被 clamp 到 0.0。
+        assert_eq!(v614_gen_tps_avg_round(-0.005, 1).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_gen_tps_avg_round(-1e38, 1).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_gen_tps_avg_round(f64::MIN, 1).to_bits(), 0x0000_0000_0000_0000u64);
+        // 极大/极小：1e38 保留（0x47d2ced32a16a1b1）；MAX -> clamp 到 f64::MAX/4 = 0x7fcfffffffffffff；
+        // MIN_POSITIVE -> 0.0。
+        assert_eq!(v614_gen_tps_avg_round(1e38, 1).to_bits(), 0x47d2_ced3_2a16_a1b1u64);
+        assert_eq!(v614_gen_tps_avg_round(f64::MAX, 1).to_bits(), 0x7fcf_ffff_ffff_ffffu64);
+        assert_eq!(v614_gen_tps_avg_round(f64::MAX, 10).to_bits(), 0x7fcf_ffff_ffff_ffffu64);
+        assert_eq!(v614_gen_tps_avg_round(f64::MIN_POSITIVE, 1).to_bits(), 0x0000_0000_0000_0000u64);
+        // NaN / ±Inf：NaN 保持 NaN；-Inf -> 0.0；+Inf -> clamp 到 f64::MAX/4。
+        assert!(v614_gen_tps_avg_round(f64::NAN, 1).is_nan());
+        assert!(v614_gen_tps_avg_round(f64::NAN, 0).is_nan());
+        assert_eq!(v614_gen_tps_avg_round(f64::INFINITY, 1).to_bits(), 0x7fcf_ffff_ffff_ffffu64);
+        assert_eq!(v614_gen_tps_avg_round(f64::NEG_INFINITY, 1).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联公式循环逐值对照（典型 / 0 / -0 / 负数 / 1e38 两侧 / MIN_POSITIVE）。
+        for &(s, n) in &[
+            (0.0_f64, 1u64),
+            (-0.0, 1),
+            (1.0, 3),
+            (2.0, 3),
+            (123.456, 1),
+            (-0.005, 1),
+            (1.0 / 3.0, 1),
+            (12.345, 1),
+            (-12.345, 1),
+            (1e38, 1),
+            (-1e38, 1),
+            (f64::MIN_POSITIVE, 1),
+            (1.0, 7),
+            (5.0, 7),
+        ] {
+            let old = ((s / n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0);
+            assert_eq!(v614_gen_tps_avg_round(s, n).to_bits(), old.to_bits(), "s={s} n={n}");
         }
     }
 }

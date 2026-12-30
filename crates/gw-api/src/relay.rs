@@ -41,6 +41,7 @@
 //! - v0.2.611：竞速对冲启用判定 `sched.combined_mode.eq_ignore_ascii_case("race") && sched.hedge_threshold_ms > 0` 抽成纯函数 `v611_race_hedge_enabled(mode: &str, hedge_threshold_ms: u64) -> bool`（定义于 L205，调用点 L3399，mode 为 `race` 且 ASCII 忽略大小写且阈值严格 > 0 才为 true，阈值 0 含 `u64::MAX` 边界按原式，纯字符串/整数比较无 f32 位型，逐位一致），新增单测 `v611_race_hedge_enabled_branches_match_inline_and_edges`（`#[test]` L5555，函数 L5556），测试数 71 → 72。
 //! - v0.2.612：合并调度顺序 `groups_first` 判定 `sched.combined_order.eq_ignore_ascii_case("groups_first")`（两处同式内联）抽成纯函数 `v612_groups_first_order(mode: &str) -> bool`（定义于 L216，调用点 L3397、L3472，仅 ASCII 忽略大小写匹配，不 trim，空串/其他顺序名/前后空白/全角字符均返回 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v612_groups_first_order_branches_match_inline_and_edges`（`#[test]` L5599，函数 L5600），测试数 72 → 73。
 //! - v0.2.613：Gemini 路径动作是否流式 `action.eq_ignore_ascii_case("streamGenerateContent")` 抽成纯函数 `v613_gemini_is_stream_action(action: &str) -> bool`（定义于 L226，调用点 L3569，仅 ASCII 忽略大小写精确匹配、不 trim，空串/前后空白/其他动作/全角字符均 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v613_gemini_is_stream_action_branches_match_inline_and_edges`（`#[test]` L5663，函数 L5664），测试数 73 → 74。
+//! - v0.2.614：`RouteStrategy::Fair` 的成功率分支 `if ok + fail <= 0.0 { 0.5 } else { ok / (ok + fail) }` 抽离为纯函数 `v614_fair_ok_rate(ok: f64, fail: f64) -> f64`（定义 L235，调用 L2284）；`ok + fail <= 0.0`（含 -0/负和/NaN 落 else）与除法逐位一致，无 panic；测试 `v614_fair_ok_rate_branches_match_inline_and_edges`（`#[test]` L5719，函数 L5720），累计 74 → 75。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -226,6 +227,17 @@ fn v612_groups_first_order(mode: &str) -> bool {
 fn v613_gemini_is_stream_action(action: &str) -> bool {
     // v0.2.613：仅忽略 ASCII 大小写比较 streamGenerateContent。
     action.eq_ignore_ascii_case("streamGenerateContent")
+}
+
+/// v0.2.614：`RouteStrategy::Fair` 的成功率 `if ok + fail <= 0.0 { 0.5 } else { ok / (ok + fail) }` 抽离。
+/// 旧内联表达式 `if ok + fail <= 0.0 { 0.5 } else { ok / (ok + fail) }`，运算顺序与常量逐位保持一致；
+/// 支持任意 f64 输入（含 0/-0、负数、MAX/MIN/MIN_POSITIVE、NaN/±Inf），无 panic（NaN 按旧式落入 else）。
+fn v614_fair_ok_rate(ok: f64, fail: f64) -> f64 {
+    if ok + fail <= 0.0 {
+        0.5
+    } else {
+        ok / (ok + fail)
+    }
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2269,11 +2281,7 @@ pub async fn relay_any(
                         let g = ctx.state.group(gid);
                         let ok = g.ok.load(Ordering::Relaxed) as f64;
                         let fail = g.fail.load(Ordering::Relaxed) as f64;
-                        if ok + fail <= 0.0 {
-                            0.5
-                        } else {
-                            ok / (ok + fail)
-                        }
+                        v614_fair_ok_rate(ok, fail)
                     };
                     avail.sort_by(|a, b| {
                         let ia = ctx.state.group(a).inflight.load(Ordering::Relaxed);
@@ -5704,6 +5712,72 @@ mod tests {
         ] {
             let old = a.eq_ignore_ascii_case("streamGenerateContent");
             assert_eq!(v613_gemini_is_stream_action(a), old, "a={a:?}");
+        }
+    }
+
+    // ---- v0.2.614：Fair 路由成功率分支抽离 v614_fair_ok_rate ----
+    #[test]
+    fn v614_fair_ok_rate_branches_match_inline_and_edges() {
+        use super::v614_fair_ok_rate;
+        // 典型值：3/4 -> 0.75（0x3fe8000000000000）；1/4 -> 0.25（0x3fd0000000000000）；
+        // 1/1 -> 1.0（0x3ff0000000000000）。
+        assert_eq!(v614_fair_ok_rate(3.0, 1.0).to_bits(), 0x3fe8_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(1.0, 3.0).to_bits(), 0x3fd0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(1.0, 0.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(2.0, 2.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        // 0 / -0 / 负值：ok+fail <= 0.0 一律回落 0.5（0x3fe0000000000000）。
+        assert_eq!(v614_fair_ok_rate(0.0, 0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(-0.0, 0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(-0.0, -1.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(0.0, -1.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(-2.0, 0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(-1.0, -1.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        // -0.0 / 正数保留 -0.0（0x8000000000000000）；0 / 正数 -> +0.0（0x0）。
+        assert_eq!(v614_fair_ok_rate(-0.0, 1.0).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(0.0, 5.0).to_bits(), 0x0000_0000_0000_0000u64);
+        // 极大/极小：1e38/(1e38+3e38) -> 0.25；MAX/(MAX+MAX) 分母溢出 +Inf -> 0.0；
+        // MIN_POSITIVE / MIN_POSITIVE -> 1.0；负数 MIN -> 0.5。
+        assert_eq!(v614_fair_ok_rate(1e38, 3e38).to_bits(), 0x3fd0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(1e38, 1e38).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(f64::MAX, 0.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(f64::MAX, f64::MAX).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(f64::MIN, 0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(f64::MIN, f64::MIN).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(f64::MIN_POSITIVE, 0.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        // NaN / ±Inf：NaN 落入 else 传播 NaN；+Inf 单独做分子得 NaN（Inf/Inf），
+        // 1.0 / (1.0 + Inf) -> 0.0；-Inf 作为和 <= 0.0 得 0.5。
+        assert!(v614_fair_ok_rate(f64::NAN, 1.0).is_nan());
+        assert!(v614_fair_ok_rate(1.0, f64::NAN).is_nan());
+        assert!(v614_fair_ok_rate(f64::INFINITY, 0.0).is_nan());
+        assert_eq!(v614_fair_ok_rate(1.0, f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v614_fair_ok_rate(f64::NEG_INFINITY, 0.0).to_bits(), 0x3fe0_0000_0000_0000u64);
+        assert!(v614_fair_ok_rate(f64::INFINITY, f64::INFINITY).is_nan());
+        assert!(v614_fair_ok_rate(f64::NEG_INFINITY, f64::INFINITY).is_nan());
+        // 与旧内联公式循环逐值对照（典型 / 0 / -0 / 负数 / 1e38 两侧 / MIN_POSITIVE）。
+        for &(ok, fail) in &[
+            (0.0_f64, 0.0_f64),
+            (-0.0, 0.0),
+            (-0.0, 1.0),
+            (-0.0, -1.0),
+            (-2.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, 3.0),
+            (3.0, 1.0),
+            (2.0, 2.0),
+            (1.0, -0.0),
+            (1e38, 3e38),
+            (1e38, 1e38),
+            (-1e38, 0.0),
+            (f64::MIN_POSITIVE, 0.0),
+            (f64::MIN_POSITIVE, f64::MIN_POSITIVE),
+        ] {
+            let old = if ok + fail <= 0.0 {
+                0.5
+            } else {
+                ok / (ok + fail)
+            };
+            assert_eq!(v614_fair_ok_rate(ok, fail).to_bits(), old.to_bits(), "ok={ok} fail={fail}");
         }
     }
 }

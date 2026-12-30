@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.614：图表第一百一十八轮低风险打磨（复核 v0.2.613 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.613 未回退：v613_ring_tick_db（现 L3018）仍在原位、行为不变，调用表达式未变（现 L4621）；
+//! - health 环形图宽色注面板宽抽成纯函数 v614_health_panel_w（L1877，调用点 L1864），替换旧内联
+//!   `132.0f32.min((body_w * 0.40).max(104.0))`：
+//!   132.0.min(max(body_w × 0.40, 104.0))（先乘后取大再取小，与旧内联次序一致）；
+//!   body_w 非有限或中间乘积非有限回落 104.0；常规有限逐位一致、退化输入有意加固；
+//! - 新增纯逻辑单测 1 项 v614_health_panel_w_branches（#[test] L8349 / fn L8350），不引入 egui 运行期依赖；测试总数 +1（98 → 99）。
 //! v0.2.613：图表第一百一十七轮低风险打磨（复核 v0.2.612 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.612 未回退：v612_ops_side_sep_y（现 L2963）仍在原位、行为不变，调用表达式未变（现 L3667）；
 //! - health 环外 12 刻度透明度补偿系数 db 抽成纯函数 v613_ring_tick_db（L2991，调用点 L4594），替换旧内联
@@ -1854,13 +1861,33 @@ fn health_donut_geom(body_w: f32, area_h: f32, wide: bool, has_note: bool) -> (f
     if !body_w.is_finite() || !area_h.is_finite() {
         return (104.0, 22.0);
     }
-    let wide_panel_w = 132.0f32.min((body_w * 0.40).max(104.0));
+    let wide_panel_w = v614_health_panel_w(body_w);
     let rad = if wide && has_note {
         (area_h * 0.5 - 12.0).clamp(20.0, 50.0).min(((body_w - wide_panel_w - 30.0) * 0.5).max(20.0))
     } else {
         (body_w.min(area_h) * 0.34).clamp(22.0, 56.0)
     };
     (wide_panel_w, rad)
+}
+
+/// v0.2.614：health 环形图宽色注面板宽（纯逻辑，便于退化 / 非有限输入回归）——
+/// 132.0.min(max(body_w × 0.40, 104.0))（先乘后取大再取小，与旧内联 `132.0f32.min((body_w * 0.40).max(104.0))` 次序逐项一致）；
+/// body_w 非有限或中间乘积非有限回落 104.0（与 health_donut_geom 非有限入口同口径）；
+/// 常规有限逐位一致、退化输入有意加固（0 / −0.0 / 负值取大后均为 104.0，+Inf 经回落为 104.0）。
+fn v614_health_panel_w(body_w: f32) -> f32 {
+    // v0.2.614：body_w 非有限回落 104.0。
+    if !body_w.is_finite() {
+        return 104.0f32;
+    }
+    // v0.2.614：先乘 0.40，非有限回落 104.0。
+    let p = body_w * 0.40f32;
+    if !p.is_finite() {
+        return 104.0f32;
+    }
+    // v0.2.614：与 104.0 取大，再与 132.0 取小，结果非有限回落 104.0。
+    let m = p.max(104.0f32);
+    let w = 132.0f32.min(m);
+    if w.is_finite() { w } else { 104.0f32 }
 }
 
 /// v0.2.563：ops 条形视图旁注读数卡值列宽预算（纯逻辑，便于单测）—— min(max(card_w×0.56, 30), max(card_w−46, 16))；
@@ -8316,6 +8343,51 @@ mod tests {
                 let old = if dark { boost } else { 1.0f32 };
                 assert_eq!(v613_ring_tick_db(dark, boost).to_bits(), old.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn v614_health_panel_w_branches() {
+        use super::v614_health_panel_w;
+        // v614_health_panel_w：旧内联 132.0f32.min((body_w * 0.40).max(104.0))（numpy.float32 实算位型）；
+        // 常规有限逐位一致、退化输入有意加固（非有限回落 104.0）：
+        // 窄宽 260 → 132.min(max(104.0, 104.0)) = 104.0（0x42d0_0000）；300 → 120.0（0x42f0_0000）；
+        // 340 → 132.0（0x4304_0000，min 封顶段）；360 / 420 / 440 → 132.0（0x4304_0000）；
+        // 100 / 200 → 104.0（0x42d0_0000）；1.0 / 0.5 / 2.0 → 104.0（0x42d0_0000）；
+        // 0.0 → 104.0（0x42d0_0000）；−0.0 → 104.0（0x42d0_0000）；−1.0 → 104.0（0x42d0_0000）；
+        // 1e38 → 132.0（0x4304_0000，乘积 4e37 有限）；−1e38 → 104.0（0x42d0_0000）；
+        // f32::MAX → 132.0（0x4304_0000，乘积 1.3611294e38 有限）；f32::MIN（−MAX）→ 104.0（0x42d0_0000）；
+        // f32::MIN_POSITIVE → 104.0（0x42d0_0000，乘积 4.701977e-39 有限）。
+        assert_eq!(v614_health_panel_w(260.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(300.0).to_bits(), 0x42f0_0000);
+        assert_eq!(v614_health_panel_w(340.0).to_bits(), 0x4304_0000);
+        assert_eq!(v614_health_panel_w(360.0).to_bits(), 0x4304_0000);
+        assert_eq!(v614_health_panel_w(420.0).to_bits(), 0x4304_0000);
+        assert_eq!(v614_health_panel_w(440.0).to_bits(), 0x4304_0000);
+        assert_eq!(v614_health_panel_w(100.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(200.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(1.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(0.5).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(2.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(0.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(-0.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(-1.0).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(1e38).to_bits(), 0x4304_0000);
+        assert_eq!(v614_health_panel_w(-1e38).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(f32::MAX).to_bits(), 0x4304_0000);
+        assert_eq!(v614_health_panel_w(f32::MIN).to_bits(), 0x42d0_0000);
+        assert_eq!(v614_health_panel_w(f32::MIN_POSITIVE).to_bits(), 0x42d0_0000);
+        // 非有限 body_w（NaN / ±Inf）均回落 104.0（0x42d0_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v614_health_panel_w(v).to_bits(), 0x42d0_0000);
+        }
+        // 循环对照旧内联：窄宽 240..560 步进 10（共 33 组），逐位一致（含 104.0 下限段与 132.0 封顶段）。
+        let mut i = 0u32;
+        while i <= 32 {
+            let body_w = 240.0f32 + i as f32 * 10.0f32;
+            let old = 132.0f32.min((body_w * 0.40f32).max(104.0f32));
+            assert_eq!(v614_health_panel_w(body_w).to_bits(), old.to_bits());
+            i += 1;
         }
     }
 }
