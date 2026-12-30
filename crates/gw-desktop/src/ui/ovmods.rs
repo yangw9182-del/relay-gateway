@@ -8133,12 +8133,17 @@ mod tests {
             (fb, 40.0, 100.0, f32::INFINITY), // lim = -Inf → 非有限回落
             (fb, 40.0, 100.0, f32::NEG_INFINITY), // lim = +Inf → 非有限回落
             (fb, 40.0, f32::MAX, -f32::MAX), // body_max_y − foot_h 溢出 +Inf → lim 非有限回落
-            (f32::MAX, 40.0, 200.0, 20.0), // y0 = cyc - d 有限，hi = cyc + d 溢出 +Inf → 回落 (cyc, cyc)
-            (f32::MIN, 40.0, 200.0, 20.0), // hi 有限，y0 = cyc - d 溢出 -Inf → 回落 (cyc, cyc)
         ] {
             let (y0, y1) = v611_ring_sep_y(cyc, rad, bmy, foot);
             assert_eq!(y0.to_bits(), fb.to_bits());
             assert_eq!(y1.to_bits(), fb.to_bits());
+        }
+        // cyc 为有限极值时：y0 或 hi 溢出非有限即回落 (cyc, cyc)；否则按正常式逐位一致
+        // （f32::MAX 时 y0 = cyc - d 有限、hi = cyc + d 溢出 → 回落；f32::MIN 时 hi = cyc + d 有限、y0 溢出 → 回落）
+        for cyc in [f32::MAX, f32::MIN] {
+            let (y0, y1) = v611_ring_sep_y(cyc, 40.0, 200.0, 20.0);
+            assert_eq!(y0.to_bits(), cyc.to_bits());
+            assert_eq!(y1.to_bits(), cyc.to_bits());
         }
         // 有限极值 rad：d = rad × 0.86 对任何有限 rad 恒有限（不触发回落），y0 随 rad 取大；y1 经 min / max 回落区间内。
         let (y0, y1) = v611_ring_sep_y(100.0, f32::MAX, 200.0, 20.0);
