@@ -78,6 +78,7 @@
 //! - v0.2.616：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）未选中态悬停描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v616_fail_ring_f`：固定基底 0.42 乘缓动值 fh，按旧内联 `0.42 * fh` 逐位一致（to_bits：fh=0.0 → 0x0000_0000；fh=0.1 → 0x3d2c_0831；fh=0.25 → 0x3dd7_0a3d；fh=0.5 → 0x3e57_0a3d；fh=0.7 → 0x3e96_872b；fh=0.999 → 0x3ed6_d330；fh=1.0 → 0x3ed7_0a3d；−0.0 保持旧式 0x8000_0000 符号位；有限极值 fh=f32::MAX → 0x7ed7_0a3c / fh=f32::MIN → 0xfed7_0a3c，乘积仍有限，逐位一致）；定义第 3225 行、调用点第 1171 行（1 处）、测试 `v616_fail_ring_f_branches` 第 5861 行（fn 第 5862 行）（mod tests 末尾，新增 1 个 #[test]：69 → 70）。常规有限输入逐位一致、退化输入有意加固：fh 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.617：低风险纯重构（1 处，2026-12-31）—— 未选中模式项悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, ir, pt::R_SMALL, dark, ...)` 的 alpha 入参）抽为纯函数 `v617_mode_top_f`：固定基底 0.45 乘缓动值 hv，按旧内联 `0.45 * hv` 逐位一致（to_bits：hv=0.0 → 0x0000_0000；hv=0.1 → 0x3d38_51eb；hv=0.25 → 0x3de6_6666；hv=0.5 → 0x3e66_6666；hv=0.7 → 0x3ea1_47ae；hv=0.999 → 0x3ee6_2b6b；hv=1.0 → 0x3ee6_6666；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX → 0x7ee6_6665 / hv=f32::MIN → 0xfee6_6665，乘积仍有限，逐位一致）；定义第 3267 行、调用点第 207 行（1 处）、测试 `v617_mode_top_f_branches` 第 5915 行（fn 第 5916 行）（mod tests 末尾，新增 1 个 #[test]：70 → 71）。常规有限逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.618：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章（ckb_fx 悬停）柔光外扩 alpha（f32，作为 `pt::glow(p, rr, 7, fg, ..., 6)` 的 alpha 入参）抽为纯函数 `v618_ckb_glow_f`：固定基底 0.16 乘悬停 / 按压合成系数 k，按旧内联 `0.16 * k` 逐位一致（to_bits：k=0.5 → 0x3da3_d70a；k=1.0 → 0x3e23_d70a；−0.0 保持旧式 0x8000_0000 符号位；有限极值 k=f32::MAX → 0x7e23_d709 / k=f32::MIN → 0xfe23_d709，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：k 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 3289 行、调用点第 1565 行（1 处）、测试 `v618_ckb_glow_f_branches` 第 5969 行（fn 第 5970 行）（mod tests 末尾，新增 1 个 #[test]：71 → 72）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.619：低风险纯重构（1 处，2026-12-31）—— 概览链接悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, lr, 5, dark, ...)` 的 alpha 入参）抽为纯函数 `v619_link_top_f`：固定基底 0.85 乘缓动值 hv 再乘按压系数 press_k，按旧内联左结合 `0.85 * hv * press_k` 逐位一致（to_bits：hv=0.5 / press_k=1.0 → 0x3ed9_999a；hv=1.0 / press_k=1.0 → 0x3f59_999a；hv=1.0 / press_k=0.5 → 0x3ed9_999a；hv=1.0 / press_k=0.65 → 0x3f0d_70a4；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX / press_k=1.0 → 0x7f59_9999；hv=f32::MAX / press_k=4.0 与 press_k=f32::MAX 最终乘积溢出时有意回落 0.0）；定义第 3312 行、调用点第 286 行（1 处）、测试 `v619_link_top_f_branches` 第 6029 行（fn 第 6030 行）（mod tests 末尾，新增 1 个 #[test]：72 → 73）。常规有限输入逐位一致、退化输入有意加固：hv / press_k 非有限或中间 / 最终乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -281,7 +282,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
         // v0.2.598：悬停柔底 alpha 走纯函数 v598_link_soft_a（常规逐位一致，饱和转换口径不变）。
         // v0.2.606：链接悬停描边 alpha 走纯函数 v606_link_stroke_f（常规逐位一致，非有限回落 0）。
         pt::boxed(p, lr, 5, col.accent_soft(v598_link_soft_a(dark, hv)), Stroke::new(1.0, pt::a(col.accent, v606_link_stroke_f(dark, hv))));
-        pt::top_hl(p, lr, 5, dark, 0.85 * hv * press_k);
+        // v0.2.619：链接悬停顶部高光 alpha 走纯函数 v619_link_top_f（常规逐位一致，非有限 / 溢出回落 0）。
+        pt::top_hl(p, lr, 5, dark, v619_link_top_f(hv, press_k));
         let tx0 = lr.center().x - pt::tw(p, label, &fh) * 0.5;
         let tx1 = lr.center().x + pt::tw(p, label, &fh) * 0.5;
         p.hline(egui::Rangef::new(tx0 + 1.0, tx1), lr.max.y - 3.0, Stroke::new(1.0, pt::a(col.accent, 0.62 * hv)));
@@ -3300,6 +3302,32 @@ fn v618_ckb_glow_f(k: f32) -> f32 {
     r
 }
 
+/// v0.2.619：概览链接悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, lr, 5, dark, ...)` 的 alpha 入参）——
+/// 固定基底 0.85 乘缓动值 hv 再乘按压系数 press_k，按旧内联左结合 `0.85 * hv * press_k` 逐位一致
+/// （to_bits：hv=0.0 / press_k=1.0 → 0x0000_0000；hv=0.1 / press_k=1.0 → 0x3dae_147b；hv=0.25 / press_k=1.0 → 0x3e59_999a；
+/// hv=0.5 / press_k=1.0 → 0x3ed9_999a；hv=1.0 / press_k=1.0 → 0x3f59_999a；hv=0.5 / press_k=0.5 → 0x3e59_999a；
+/// hv=1.0 / press_k=0.65 → 0x3f0d_70a4；−0.0 入参保持旧式 0x8000_0000 符号位（hv=0.0 / press_k=−0.0 亦为 0x8000_0000）；
+/// 有限极值 hv=f32::MAX / press_k=1.0 → 0x7f59_9999；hv=max / press_k=f32::MAX 乘积溢出时有意回落 0.0）；
+/// 常规有限输入逐位一致、退化输入有意加固：hv / press_k 非有限或任一步乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v619_link_top_f(hv: f32, press_k: f32) -> f32 {
+    if !hv.is_finite() || !press_k.is_finite() {
+        // v0.2.619：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.619：先基底乘缓动值，再乘按压系数（左结合，与旧内联逐位一致）。
+    let t = 0.85_f32 * hv;
+    if !t.is_finite() {
+        // v0.2.619：中间乘积非有限回落 0.0。
+        return 0.0;
+    }
+    let r = t * press_k;
+    if !r.is_finite() {
+        // v0.2.619：最终乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5996,5 +6024,55 @@ mod tests {
         assert_eq!(v618_ckb_glow_f(f32::NAN).to_bits(), 0);
         assert_eq!(v618_ckb_glow_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v618_ckb_glow_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v619_link_top_f_branches() {
+        use super::v619_link_top_f;
+        // v619_link_top_f：常规 [0, 1] 有限 hv / press_k 与旧内联左结合 `0.85 * hv * press_k` 逐位一致（to_bits）。
+        assert_eq!(v619_link_top_f(0.0_f32, 1.0_f32).to_bits(), 0x0000_0000);
+        assert_eq!(v619_link_top_f(0.1_f32, 1.0_f32).to_bits(), 0x3dae_147b);
+        assert_eq!(v619_link_top_f(0.25_f32, 1.0_f32).to_bits(), 0x3e59_999a);
+        assert_eq!(v619_link_top_f(0.5_f32, 1.0_f32).to_bits(), 0x3ed9_999a);
+        assert_eq!(v619_link_top_f(0.7_f32, 1.0_f32).to_bits(), 0x3f18_51ec);
+        assert_eq!(v619_link_top_f(0.999_f32, 1.0_f32).to_bits(), 0x3f59_61e6);
+        assert_eq!(v619_link_top_f(1.0_f32, 1.0_f32).to_bits(), 0x3f59_999a);
+        assert_eq!(v619_link_top_f(0.5_f32, 0.5_f32).to_bits(), 0x3e59_999a);
+        assert_eq!(v619_link_top_f(1.0_f32, 0.5_f32).to_bits(), 0x3ed9_999a);
+        assert_eq!(v619_link_top_f(0.5_f32, 0.35_f32).to_bits(), 0x3e18_51ec);
+        assert_eq!(v619_link_top_f(1.0_f32, 0.35_f32).to_bits(), 0x3e98_51ec);
+        assert_eq!(v619_link_top_f(1.0_f32, 0.65_f32).to_bits(), 0x3f0d_70a4);
+        assert_eq!(v619_link_top_f(0.7_f32, 0.65_f32).to_bits(), 0x3ec6_0419);
+        // −0.0 入参：保持旧式 −0.0 符号位 0x8000_0000。
+        assert_eq!(v619_link_top_f(-0.0, 1.0).to_bits(), 0x8000_0000);
+        assert_eq!(v619_link_top_f(0.0, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v619_link_top_f(-0.0, -0.0).to_bits(), 0x0000_0000);
+        // 与旧内联逐位对照（有限常规输入，不含会触发溢出的极值）。
+        for &hv in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0, 0.004, 0.12] {
+            for &pk in &[1.0_f32, 0.35, 0.65, 0.9] {
+                let old = 0.85_f32 * hv * pk;
+                assert_eq!(v619_link_top_f(hv, pk).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 hv 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v619_link_top_f(4.0, 1.0).to_bits(), 0x4059_999a);
+        assert_eq!(v619_link_top_f(-1.0, 1.0).to_bits(), 0xbf59_999a);
+        assert_eq!(v619_link_top_f(1e38, 1.0).to_bits(), 0x7e7f_c99e);
+        assert_eq!(v619_link_top_f(-1e38, 1.0).to_bits(), 0xfe7f_c99e);
+        assert_eq!(v619_link_top_f(f32::MAX, 1.0).to_bits(), 0x7f59_9999);
+        assert_eq!(v619_link_top_f(f32::MIN, 1.0).to_bits(), 0xff59_9999);
+        assert_eq!(v619_link_top_f(f32::MAX, 0.5).to_bits(), 0x7ed9_9999);
+        assert_eq!(v619_link_top_f(1e38, 4.0).to_bits(), 0x7f7f_c99e);
+        assert_eq!(v619_link_top_f(f32::MIN_POSITIVE, 1.0).to_bits(), 0x006c_cccd);
+        // 常规有限逐位一致、退化输入有意加固：中间 / 最终乘积溢出（f32::MAX × f32::MAX）归 0.0。
+        assert_eq!(v619_link_top_f(f32::MAX, 4.0).to_bits(), 0);
+        assert_eq!(v619_link_top_f(f32::MAX, f32::MAX).to_bits(), 0);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v619_link_top_f(f32::NAN, 1.0).to_bits(), 0);
+        assert_eq!(v619_link_top_f(1.0, f32::NAN).to_bits(), 0);
+        assert_eq!(v619_link_top_f(f32::INFINITY, 1.0).to_bits(), 0);
+        assert_eq!(v619_link_top_f(f32::NEG_INFINITY, 1.0).to_bits(), 0);
+        assert_eq!(v619_link_top_f(1.0, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v619_link_top_f(1.0, f32::NEG_INFINITY).to_bits(), 0);
     }
 }

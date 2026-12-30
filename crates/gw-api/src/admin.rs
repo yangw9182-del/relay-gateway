@@ -55,6 +55,11 @@
 //! - v0.2.616：展示用三位小数取整 `(v * 1000.0).round() / 1000.0`（`/api/explain` 的 `r.score` 与各因子 `mul` 两处同式内联）抽离为纯函数 `v616_round3(v: f64) -> f64`（定义 L297，调用 L5600、L5607）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX` / `f64::MIN` × 1000 溢出）回落 `0.0`，`-0.0` 与 `-0.0004` 保留符号；测试 `v616_round3_branches_match_inline_and_edges`（`#[test]` L10492，函数 L10493），累计 82 → 83。
 //! - v0.2.617：`nearest_rank_pct` 的近邻秩位置 `p / 100.0 * n as f64` 抽离为纯函数 `v617_pct_rank_pos(p: f64, n: usize) -> f64`（定义 L366，调用 L356，位于 `nearest_rank_pct` 内）；有限常规输入与旧内联逐位一致（含 ±0 符号），NaN/±Inf 或结果非有限回落 `0.0`（调用方仍保留 `p.is_nan() || p <= 0.0` 与 `p >= 100.0` 守卫）；测试 `v617_pct_rank_pos_branches_match_inline_and_edges`（`#[test]` L10567，函数 L10568），累计 83 → 84。
 //! - v0.2.618：`CallSummaryAcc::add` 的 gen_tps 累计步 `self.sum_tps += c.gen_tps as f64` 与非有限冻结回落 `if !self.sum_tps.is_finite() { self.sum_tps = f64::MAX / 2.0; }` 抽离为纯函数 `v618_sum_tps_step(sum: f64, sample: f32) -> f64`（定义 L384，调用 L806）；有限常规输入与旧内联逐位一致（含 ±0 符号），任一输入非有限或相加溢出 ±Inf 回落 `f64::MAX / 2.0`；测试 `v618_sum_tps_step_branches_match_inline_and_edges`（`#[test]` L10613，函数 L10614），累计 84 → 85。
+//! - v0.2.619：`CallSummaryAcc::add` 的首字耗时缺省回落 `if c.ttft_ms > 0 { c.ttft_ms } else { c.ms }`
+//! 抽成纯函数 `v619_ttft_or_ms(ttft_ms: u64, ms: u64) -> u64`（定义 L401，调用 L805，替换旧内联
+//! `.saturating_add(if c.ttft_ms > 0 { c.ttft_ms } else { c.ms })`）；ttft_ms 非 0 用首字、0 回落总耗时，
+//! 纯 u64 比较无溢出，逐位一致；新增单测 `v619_ttft_or_ms_branches_match_inline_and_edges`
+//! （`#[test]` L10673，函数 L10674），测试数 85 -> 86。
 
 use std::collections::HashMap;
 
@@ -387,6 +392,17 @@ fn v618_sum_tps_step(sum: f64, sample: f32) -> f64 {
         next
     } else {
         f64::MAX / 2.0
+    }
+}
+
+/// v0.2.619：`CallSummaryAcc::add` 的首字耗时缺省回落
+/// `if c.ttft_ms > 0 { c.ttft_ms } else { c.ms }` 抽离为纯函数（`ttft_ms` 非 0 用首字耗时，
+/// 否则用总耗时）。与旧内联逐位一致；纯 `u64` 比较/传递，不参与算术，无溢出、无非有限值路径。
+fn v619_ttft_or_ms(ttft_ms: u64, ms: u64) -> u64 {
+    if ttft_ms > 0 {
+        ttft_ms
+    } else {
+        ms
     }
 }
 
@@ -785,8 +801,8 @@ impl CallSummaryAcc {
         }
         self.sum_ms = self.sum_ms.saturating_add(c.ms);
         self.sum_ttft = self
-            .sum_ttft
-            .saturating_add(if c.ttft_ms > 0 { c.ttft_ms } else { c.ms });
+            // v0.2.619：首字耗时缺省回落抽离为纯函数 v619_ttft_or_ms（逐位一致）。
+            .saturating_add(v619_ttft_or_ms(c.ttft_ms, c.ms));
         self.sum_pt = self.sum_pt.saturating_add(c.prompt_tokens);
         self.sum_ct = self.sum_ct.saturating_add(c.completion_tokens);
         self.sum_cached = self.sum_cached.saturating_add(c.cached_tokens);
@@ -10650,6 +10666,35 @@ mod tests {
                 old = f64::MAX / 2.0;
             }
             assert_eq!(v618_sum_tps_step(sum, sample).to_bits(), old.to_bits(), "sum={sum} sample={sample}");
+        }
+    }
+
+    // ---- v0.2.619：首字耗时缺省回落抽离 v619_ttft_or_ms ----
+    #[test]
+    fn v619_ttft_or_ms_branches_match_inline_and_edges() {
+        use super::v619_ttft_or_ms;
+
+        // 首字耗时非 0 用首字，0 回落总耗时。
+        assert_eq!(v619_ttft_or_ms(120, 800), 120);
+        assert_eq!(v619_ttft_or_ms(0, 800), 800);
+        assert_eq!(v619_ttft_or_ms(1, 0), 1);
+        assert_eq!(v619_ttft_or_ms(0, 0), 0);
+        // 极值。
+        assert_eq!(v619_ttft_or_ms(u64::MAX, 0), u64::MAX);
+        assert_eq!(v619_ttft_or_ms(0, u64::MAX), u64::MAX);
+        assert_eq!(v619_ttft_or_ms(u64::MAX, u64::MAX), u64::MAX);
+        // 与旧内联式循环对照。
+        for &(ttft, ms) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (1, 0),
+            (250, 250),
+            (999, 1234),
+            (1, u64::MAX),
+            (0, u64::MAX),
+        ] {
+            let old = if ttft > 0 { ttft } else { ms };
+            assert_eq!(v619_ttft_or_ms(ttft, ms), old, "ttft={ttft} ms={ms}");
         }
     }
 }

@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.619：图表第一百二十三轮低风险打磨（复核 v0.2.618 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.618 未回退：v618_donut_dim_ca（现 L5341）仍在原位、行为不变，调用表达式未变（现 L3132）；
+//! - 环形图（donut）基础晕透明度抽成纯函数 v619_donut_halo_base（L5375，调用点 L3146），替换旧内联
+//!   `if dark { 0.22 + 0.03 * ((boost - 1.0) / 0.30).clamp(0.0, 1.0) } else { 0.14 }`：
+//!   浅色恒 0.14（不读取 boost）；深色 0.22 + 0.03 × clamp((boost − 1.0) ÷ 0.30, 0, 1)（先减后除再夹、乘 0.03 再加，次序一致）；
+//!   boost 非有限、中间差 / 商 / 夹后 / 乘积 / 和值非有限回落 0.22（旧式 NaN 透传、+Inf 经 clamp 得 0.25）；常规有限逐位一致，f32::MAX 商溢出有意回落 0.22。
+//! - 新增测试 1 个 v619_donut_halo_base_branches（#[test] L9235 / fn L9236），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 107 -> 108。
 //! v0.2.618：图表第一百二十二轮低风险打磨（复核 v0.2.617 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.617 未回退：v617_empty_grid_a（现 L5309）仍在原位、行为不变，调用表达式未变（现 L4269）；
 //! - 环形图（donut）非悬停段压暗系数抽成纯函数 v618_donut_dim_ca（L5333，调用点 L3125），替换旧内联
@@ -3135,7 +3142,8 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             // 现再乘 (1 - any_hw·(1-hw)·0.45) 收到约 ×0.121；静止（any_hw=0）与悬停段（hw=1）完全不受影响。
             // v0.2.519：深色基础晕按 dark_boost 四档线性展开（1.0→0.22 / 1.1→0.23 / 1.2→0.24 / 1.3→0.25），
             // 旧式 0.22×boost.min(1.15) 让 1.30 与 1.20 两档取到完全相同的 0.253，极暗主题分档在此缺失。
-            let halo_base = if dark { 0.22 + 0.03 * ((boost - 1.0) / 0.30).clamp(0.0, 1.0) } else { 0.14 };
+            // v0.2.619：基础晕透明度走纯函数 v619_donut_halo_base（常规有限输入逐位一致；非有限回落 0.22）。
+            let halo_base = v619_donut_halo_base(dark, boost);
             let halo_hov = if dark { 0.42 } else { 0.26 };
             let halo_dim_k = (1.0 - any_hw * (1.0 - hw) * 0.78) * (1.0 - any_hw * (1.0 - hw) * 0.45);
             let halo = (halo_base + (halo_hov - halo_base) * hw) * halo_dim_k;
@@ -5354,6 +5362,48 @@ fn v618_donut_dim_ca(dark: bool, any_hw: f32, hw: f32) -> f32 {
     // v0.2.618：1 − 乘积，结果非有限回落 1.0。
     let ca = 1.0f32 - t;
     if ca.is_finite() { ca } else { 1.0f32 }
+}
+
+/// v0.2.619：环形图（donut）基础晕透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 浅色恒 0.14（不读取 boost）；深色 0.22 + 0.03 × clamp((boost − 1.0) ÷ 0.30, 0, 1)
+/// （先减后除再夹、乘 0.03 再与 0.22 相加，与旧内联
+/// `if dark { 0.22 + 0.03 * ((boost - 1.0) / 0.30).clamp(0.0, 1.0) } else { 0.14 }` 次序逐项一致）；
+/// boost 非有限、中间差 / 商 / 夹后 / 乘积 / 和值非有限回落 0.22（深）（旧式 NaN 透传进 pt::a、
+/// +Inf 经 clamp 得 1.0 → 0.25）；常规有限逐位一致、退化输入有意加固：常规有限 boost（含 dark_boost 四档
+/// 1.0 / 1.1 / 1.2 / 1.3 与 0.5 / 2.0 / 0 / −0.0 / 负值 / −1e38 / f32::MIN / f32::MIN_POSITIVE）
+/// 与旧内联逐位一致；f32::MAX 时商溢出（旧式得 0.25）有意回落 0.22。
+fn v619_donut_halo_base(dark: bool, boost: f32) -> f32 {
+    // v0.2.619：浅色恒 0.14，不读取 boost。
+    if !dark {
+        return 0.14f32;
+    }
+    // v0.2.619：boost 非有限回落基准 0.22。
+    if !boost.is_finite() {
+        return 0.22f32;
+    }
+    // v0.2.619：先减 1.0，差非有限回落 0.22。
+    let d = boost - 1.0f32;
+    if !d.is_finite() {
+        return 0.22f32;
+    }
+    // v0.2.619：再除 0.30，商非有限回落 0.22。
+    let q = d / 0.30f32;
+    if !q.is_finite() {
+        return 0.22f32;
+    }
+    // v0.2.619：夹在 [0.0, 1.0]，结果非有限回落 0.22。
+    let c = q.clamp(0.0f32, 1.0f32);
+    if !c.is_finite() {
+        return 0.22f32;
+    }
+    // v0.2.619：乘 0.03，乘积非有限回落 0.22。
+    let p = 0.03f32 * c;
+    if !p.is_finite() {
+        return 0.22f32;
+    }
+    // v0.2.619：与 0.22 相加，和值非有限回落 0.22。
+    let a = 0.22f32 + p;
+    if a.is_finite() { a } else { 0.22f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9177,6 +9227,57 @@ mod tests {
                     assert_eq!(v618_donut_dim_ca(dark, any_hw, hw).to_bits(), old.to_bits());
                 }
                 j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v619_donut_halo_base_branches() {
+        use super::v619_donut_halo_base;
+        // v619_donut_halo_base：旧内联 `if dark { 0.22 + 0.03 * ((boost - 1.0) / 0.30).clamp(0.0, 1.0) } else { 0.14 }`
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固（非有限 / 商溢出回落 0.22 基准晕）：
+        // 深色：1.0 → 0.22（0x3e61_47ae）；1.1 → 0.23（0x3e6b_851f）；1.2 → 0.24（0x3e75_c290）；
+        // 1.3 / 2.0 / 1e38 → 0.25（0x3e80_0000，clamp 封顶段）；0.5 / 0.0 / −0.0 / −1.0 / −1e38 /
+        // f32::MIN（−MAX）/ f32::MIN_POSITIVE → 0.22（0x3e61_47ae，clamp 夹 0）；f32::MAX 商溢出 → 回落 0.22（0x3e61_47ae）。
+        // 浅色恒 0.14（0x3e0f_5c29，不读取 boost）。
+        assert_eq!(v619_donut_halo_base(true, 1.0).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, 1.1).to_bits(), 0x3e6b_851f);
+        assert_eq!(v619_donut_halo_base(true, 1.2).to_bits(), 0x3e75_c290);
+        assert_eq!(v619_donut_halo_base(true, 1.3).to_bits(), 0x3e80_0000);
+        assert_eq!(v619_donut_halo_base(true, 2.0).to_bits(), 0x3e80_0000);
+        assert_eq!(v619_donut_halo_base(true, 0.5).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, 0.0).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, -0.0).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, -1.0).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, 1e38).to_bits(), 0x3e80_0000);
+        assert_eq!(v619_donut_halo_base(true, -1e38).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, f32::MAX).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, f32::MIN).to_bits(), 0x3e61_47ae);
+        assert_eq!(v619_donut_halo_base(true, f32::MIN_POSITIVE).to_bits(), 0x3e61_47ae);
+        // 浅色（dark=false）不读取 boost：恒 0.14（0x3e0f_5c29）。
+        for v in [
+            1.0f32, 1.1f32, 1.2f32, 1.3f32, 0.5f32, 2.0f32, 0.0f32, -0.0f32, -1.0f32, 1e38f32, -1e38f32,
+            f32::MAX, f32::MIN,
+        ] {
+            assert_eq!(v619_donut_halo_base(false, v).to_bits(), 0x3e0f_5c29);
+        }
+        // 非有限 boost（NaN / ±Inf）深 / 浅均回落 0.22（深）/ 0.14（浅）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v619_donut_halo_base(true, v).to_bits(), 0x3e61_47ae);
+            assert_eq!(v619_donut_halo_base(false, v).to_bits(), 0x3e0f_5c29);
+        }
+        // 循环对照旧内联：常规有限 boost ∈ [0.0, 1.6] 步进 0.01（161 档），深 / 浅逐位一致（含 clamp 封顶 / 夹 0 段）。
+        let mut i = 0u32;
+        while i <= 160 {
+            let boost = i as f32 * 0.01;
+            for dark in [false, true] {
+                let old = if dark {
+                    0.22f32 + 0.03f32 * ((boost - 1.0f32) / 0.30f32).clamp(0.0f32, 1.0f32)
+                } else {
+                    0.14f32
+                };
+                assert_eq!(v619_donut_halo_base(dark, boost).to_bits(), old.to_bits());
             }
             i += 1;
         }

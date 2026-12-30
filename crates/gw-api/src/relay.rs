@@ -46,6 +46,10 @@
 //! - v0.2.616：单次请求墙钟上限秒数 `if is_trae { 135 } else { 90 }` 抽离为纯函数 `v616_wall_secs(is_trae: bool) -> u64`（定义 L254，调用 L2190）；`true`（Hertz/途远 UA）→ 135，其余 → 90，纯 bool 分支、无算术、无溢出、无非有限值路径；测试 `v616_wall_secs_branches_match_inline_and_edges`（`#[test]` L5842，函数 L5843），累计 76 → 77。
 //! - v0.2.617：`RouteStrategy::Pace` 的每账号日均消耗 `ctx.hist.day_used(gid) as f64 / n` 抽离为纯函数 `v617_pace_per_account(used: f64, n: f64) -> f64`（定义 L267，调用 L2305）；有限常规输入与旧内联逐位一致（含 ±0 符号与除 ±0 的 ±Inf），任一输入非有限或结果 NaN 回落 `0.0`（调用方 `n >= 1` 不触发）；测试 `v617_pace_per_account_branches_match_inline_and_edges`（`#[test]` L5875，函数 L5876），累计 77 → 78。
 //! - v0.2.618：`RouteStrategy::Weight` 的 speed 缺省权重回落 `snap.group(gid).and_then(|g| g.cfg.speed).unwrap_or(1.0)` 抽离为纯函数 `v618_weight_default(speed: Option<f64>) -> f64`（定义 L284，调用 L2366）；`None` 回落 `1.0`，`Some(v)` 按位原样返回（含 ±0 / 负数 / 极值 / NaN / ±Inf），与旧式逐位一致；测试 `v618_weight_default_branches_match_inline_and_edges`（`#[test]` L5930，函数 L5931），累计 78 → 79。
+//! - v0.2.619：`bearer` 的 `x-api-key` / `x-goog-api-key` 取值 `let t = v.trim(); if !t.is_empty() { return t.to_string(); }`
+//! 抽成纯函数 `v619_nonempty_trimmed(v: &str) -> Option<&str>`（定义 L296，调用 L417）；trim 后非空返回
+//! `Some(trim 后切片)`、空串/纯空白返回 `None`，与旧内联逐位一致；新增单测
+//! `v619_nonempty_trimmed_branches_match_inline_and_edges`（`#[test]` L5986，函数 L5987），测试数 79 -> 80。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -285,6 +289,19 @@ fn v618_weight_default(speed: Option<f64>) -> f64 {
     speed.unwrap_or(1.0)
 }
 
+/// v0.2.619：`bearer` 的 `x-api-key` / `x-goog-api-key` 取值：`v.trim()` 非空返回
+/// `Some(trim 后切片)`，空串 / 纯空白返回 `None`。与旧内联式 `let t = v.trim();
+/// if !t.is_empty() { return t.to_string(); }` 逐位一致；纯切片 trim 判空，不参与算术、
+/// 无溢出、无非有限值路径。
+fn v619_nonempty_trimmed(v: &str) -> Option<&str> {
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
 ///
 /// `picker::pick` 返回 `Err(PickError)` 时请求往往还没打到上游（或全池都在冷却/节流），
@@ -396,8 +413,8 @@ pub fn bearer(headers: &HeaderMap) -> String {
     }
     for hname in ["x-api-key", "x-goog-api-key"] {
         if let Some(v) = headers.get(hname).and_then(|v| v.to_str().ok()) {
-            let t = v.trim();
-            if !t.is_empty() {
+            // v0.2.619：非空首尾去空白判定抽离为纯函数 v619_nonempty_trimmed（逐位一致）。
+            if let Some(t) = v619_nonempty_trimmed(v) {
                 return t.to_string();
             }
         }
@@ -1019,7 +1036,7 @@ fn wrap_mw_sse_stream(
                                     .and_then(|v| {
                                         v.get("type")
                                             .and_then(Value::as_str)
-                                            .map(str::to_string)
+                                            .map(|s| s.to_string())
                                     })
                                     .unwrap_or_default()
                             };
@@ -1253,7 +1270,7 @@ fn normalize_wire_payload(
                 .get("model")
                 .and_then(Value::as_str)
                 .or(model_hint)
-                .map(str::to_string);
+                .map(|s| s.to_string());
             if asked_model.as_deref().is_some_and(chat::kimi_model)
                 && chat::reasoning_details_as_content(&mut v)
             {
@@ -2183,7 +2200,7 @@ pub async fn relay_any(
         // 亲和 `session` / `strict` 时粘滞优先于主力；`off` 保持旧语义（主力优先）。
         ctxp.affinity_session = affinity_mode != gw_runtime::affinity::AffinityMode::Off;
         ctxp.caps = caps.clone();
-        ctxp.restrict_gid = effective_gid.map(str::to_string);
+        ctxp.restrict_gid = effective_gid.map(|s| s.to_string());
         if let Some(pool) = snap.cfg.balance_pool.as_deref() {
             if matches!(pool, "fast" | "slow") {
                 ctxp.pool = Some(pool.to_string());
@@ -3798,7 +3815,7 @@ async fn relay_passthrough_core(
     let snap = ctx.registry.snapshot();
     let effective_gid = gid.or_else(|| (gate.scoped_groups.len() == 1).then(|| gate.scoped_groups[0].as_str()));
     let mut ctxp = PickCtx::new(model.clone(), String::new());
-    ctxp.restrict_gid = effective_gid.map(str::to_string);
+    ctxp.restrict_gid = effective_gid.map(|s| s.to_string());
     let mut unsupported_hits = 0usize;
     for _ in 0..8 {
         let Ok(Some(picked)) = picker::pick(&snap, &ctx.state, &mut ctxp) else {
@@ -5962,6 +5979,36 @@ mod tests {
         ] {
             let old = v.unwrap_or(1.0);
             assert_eq!(v618_weight_default(v).to_bits(), old.to_bits(), "v={v:?}");
+        }
+    }
+
+    // ---- v0.2.619：bearer 备用头去空白非空判定抽离 v619_nonempty_trimmed ----
+    #[test]
+    fn v619_nonempty_trimmed_branches_match_inline_and_edges() {
+        use super::v619_nonempty_trimmed;
+
+        // 常规非空与首尾空白。
+        assert_eq!(v619_nonempty_trimmed("k").map(|s| s.to_string()), Some("k".to_string()));
+        assert_eq!(v619_nonempty_trimmed("  k  ").map(|s| s.to_string()), Some("k".to_string()));
+        // 空串 / 纯空白回落 None。
+        assert_eq!(v619_nonempty_trimmed("").map(|s| s.to_string()), None);
+        assert_eq!(v619_nonempty_trimmed("   ").map(|s| s.to_string()), None);
+        assert_eq!(v619_nonempty_trimmed("\t\n").map(|s| s.to_string()), None);
+        // 多字节 / 不剥离内部空白 / 不剥 BOM。
+        assert_eq!(v619_nonempty_trimmed("键").map(|s| s.to_string()), Some("键".to_string()));
+        assert_eq!(v619_nonempty_trimmed(" a b ").map(|s| s.to_string()), Some("a b".to_string()));
+        assert!(v619_nonempty_trimmed(" \u{feff} ").is_some());
+        // 与旧内联式循环对照。
+        for &v in &["", " ", "k", " k ", "\u{feff}", "\u{feff}k ", "\u{3000}k\u{3000}", "a b", "\r\n"] {
+            let old = {
+                let t = v.trim();
+                if !t.is_empty() {
+                    Some(t)
+                } else {
+                    None
+                }
+            };
+            assert_eq!(v619_nonempty_trimmed(v), old, "v={v:?}");
         }
     }
 }

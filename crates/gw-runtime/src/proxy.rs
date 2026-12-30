@@ -66,6 +66,10 @@
 //! - v0.2.616：`epoch_secs_from_f64` 的 `u64::MAX` 封顶 `if ts >= u64::MAX as f64 { u64::MAX } else { ts as u64 }` 抽离为纯函数 `v616_epoch_secs_cap(ts: f64) -> f64`（定义 L1141，调用 L1317），调用方改走 `v616_epoch_secs_cap(ts) as u64` 并保留 `!ts.is_finite() || ts <= 0.0` 前置守卫；`< 2^64` 原值、`>= 2^64`（含 1e20 / `f64::MAX`）封顶 `u64::MAX as f64`，NaN/±Inf 回落 `0.0`（`as u64` 为 0，与调用方旧守卫同值），逐位一致；测试 `v616_epoch_secs_cap_branches_match_inline_and_edges`（`#[test]` L3555，函数 L3556），累计 32 → 33。
 //! - v0.2.617：`latency_secs_to_ms` 的有限正数守卫 `!latency_s.is_finite() || latency_s <= 0.0` 抽离为纯函数 `v617_positive_finite_secs(latency_s: f64) -> f64`（定义 L1317，调用 L1306）；有限值（含 ±0、负数、MAX/MIN/MIN_POSITIVE）原样返回，随后调用方 `<= 0.0` 仍返回 0；NaN/±Inf 回落 `0.0`（旧守卫同样返回 0）；测试 `v617_positive_finite_secs_branches_match_inline_and_edges`（`#[test]` L3616，函数 L3617），累计 33 → 34。
 //! - v0.2.618：`epoch_secs_from_f64` 的有限正数守卫 `!ts.is_finite() || ts <= 0.0` 抽离为纯函数 `v618_epoch_guard_secs(ts: f64) -> f64`（定义 L1339，调用 L1329）；有限值（含 ±0、负数、MAX/MIN/MIN_POSITIVE）原样返回，随后调用方 `<= 0.0` 仍返回 0；NaN/±Inf 回落 `0.0`（旧守卫同样返回 0）；测试 `v618_epoch_guard_secs_branches_match_inline_and_edges`（`#[test]` L3684，函数 L3685），累计 34 → 35。
+//! - v0.2.619：`quick_get` 的 API key 守卫 `!key.trim().is_empty()` 抽成纯函数 `v619_trimmed_nonempty(key: &str) -> Option<&str>`
+//! （定义 L1356，调用 L944，替换旧内联 `if !key.trim().is_empty() { req = req.header("authorization", format!("Bearer {}", key.trim())); }`）；
+//! trim 后非空返回 `Some(trim 后切片)`（复用给 `Bearer {k}`）、空串/纯空白返回 `None`，与旧式逐字节一致；新增单测
+//! `v619_trimmed_nonempty_branches_match_inline_and_edges`（`#[test]` L3750，函数 L3751），测试数 35 -> 36。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -936,8 +940,9 @@ async fn quick_get(
         .get(url)
         .timeout(Duration::from_secs(8))
         .header("accept", "application/json");
-    if !key.trim().is_empty() {
-        req = req.header("authorization", format!("Bearer {}", key.trim()));
+    // v0.2.619：API key 去首尾空白后非空才带 Authorization 抽离为纯函数 v619_trimmed_nonempty（逐位一致）。
+    if let Some(k) = v619_trimmed_nonempty(key) {
+        req = req.header("authorization", format!("Bearer {k}"));
     }
     match req.send().await {
         Ok(r) => r.status().is_success(),
@@ -1341,6 +1346,19 @@ fn v618_epoch_guard_secs(ts: f64) -> f64 {
         0.0
     } else {
         ts
+    }
+}
+
+/// v0.2.619：`quick_get` 的 API key 守卫 `!key.trim().is_empty()` 抽离为纯函数：
+/// 去首尾空白后非空返回 `Some(trim 后切片)`（复用给 `Bearer {}` 格式化，与旧式两次
+/// `key.trim()` 结果逐字节一致），空串 / 纯空白返回 `None`（旧式同样不带 Authorization 头）；
+/// 纯切片 trim 判空，不参与算术、无溢出、无非有限值路径。
+fn v619_trimmed_nonempty(key: &str) -> Option<&str> {
+    let t = key.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
     }
 }
 
@@ -3726,5 +3744,34 @@ mod tests {
         assert_eq!(epoch_secs_from_f64(-5.0), 0);
         assert_eq!(epoch_secs_from_f64(f64::NAN), 0);
         assert_eq!(epoch_secs_from_f64(1e20), u64::MAX);
+    }
+
+    // ---- v0.2.619：quick_get API key 去空白非空守卫抽离 v619_trimmed_nonempty ----
+    #[test]
+    fn v619_trimmed_nonempty_branches_match_inline_and_edges() {
+        use super::v619_trimmed_nonempty;
+
+        // 非空原样 / 去首尾空白。
+        assert_eq!(v619_trimmed_nonempty("k").map(|s| s.to_string()), Some("k".to_string()));
+        assert_eq!(v619_trimmed_nonempty("  k  ").map(|s| s.to_string()), Some("k".to_string()));
+        assert_eq!(v619_trimmed_nonempty("sk-abc ").map(|s| s.to_string()), Some("sk-abc".to_string()));
+        // 空串 / 纯空白回落 None。
+        assert_eq!(v619_trimmed_nonempty("").map(|s| s.to_string()), None);
+        assert_eq!(v619_trimmed_nonempty("   ").map(|s| s.to_string()), None);
+        assert_eq!(v619_trimmed_nonempty("\t\n").map(|s| s.to_string()), None);
+        // 多字节 / 不剥 BOM。
+        assert_eq!(v619_trimmed_nonempty(" 键 ").map(|s| s.to_string()), Some("键".to_string()));
+        assert!(v619_trimmed_nonempty(" \u{feff} ").is_some());
+        // 与旧内联式循环对照（u64 之外无其他类型）。
+        for &v in &["", " ", "k", " k ", "\u{feff}", "\u{feff}k ", "\u{3000}k\u{3000}", "a b", "\r\n"] {
+            let old = {
+                if !v.trim().is_empty() {
+                    Some(v.trim())
+                } else {
+                    None
+                }
+            };
+            assert_eq!(v619_trimmed_nonempty(v), old, "v={v:?}");
+        }
     }
 }

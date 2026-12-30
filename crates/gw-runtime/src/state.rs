@@ -31,6 +31,10 @@
 //! - v0.2.616：`v578_health_factor_of` 的健康比率 `(ok - fail) / ok.max(1.0)` 抽离为纯函数 `v616_health_ratio(ok: f64, fail: f64) -> f64`（定义 L309，调用 L113）；有限常规输入与旧内联逐位一致，任一输入非有限或结果非有限回落 `0.0`（随后 `v614_health_curve(0.0)` 仍为中性 `0.5`，与调用方旧回落同值）；测试 `v616_health_ratio_branches_match_inline_and_edges`（`#[test]` L2501，函数 L2502），累计 45 → 46。
 //! - v0.2.617：`v579_smoothed_rate_lap` 的平滑比率 `num / den` 抽离为纯函数 `v617_lap_rate(num: f64, den: f64) -> f64`（定义 L148，调用 L142）；有限常规输入（`den > 0.0`）与旧内联逐位一致（含 ±0 符号），任一输入非有限、`den <= 0.0` 或结果非有限回落中性 `0.6`（与调用方旧回落同值）；测试 `v617_lap_rate_branches_match_inline_and_edges`（`#[test]` L2568，函数 L2569），累计 46 → 47。
 //! - v0.2.618：`v579_smoothed_rate_lap` 的拉普拉斯分母 `ok + fail + 3.0` 抽离为纯函数 `v618_lap_denom(ok: f64, fail: f64) -> f64`（定义 L165，调用 L138）；有限常规输入与旧内联逐位一致（运算顺序不变，含 ±0 与溢出 +Inf），任一输入非有限回落 `f64::NAN`（调用方已保留 `is_finite` 前置守卫并先行返回中性 0.6）；测试 `v618_lap_denom_branches_match_inline_and_edges`（`#[test]` L2626，函数 L2627），累计 47 → 48。
+//! - v0.2.619：`State::series` 的毫秒→秒整除 `now_ms() / 1000` 抽成纯函数 `v619_ms_to_secs_floor(ms: u64) -> u64`
+//! （定义 L179，调用 L993，替换旧内联 `self.series_at(minutes, now_ms() / 1000)`）；全 u64 范围整除无溢出、
+//! 与旧式逐位一致；新增单测 `v619_ms_to_secs_floor_branches_match_inline_and_edges`
+//! （`#[test]` L2675，函数 L2676），测试数 48 -> 49。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -167,6 +171,13 @@ fn v618_lap_denom(ok: f64, fail: f64) -> f64 {
         return f64::NAN;
     }
     ok + fail + 3.0
+}
+
+/// v0.2.619：`State::series` 的毫秒→秒换算（整除向下取整）`now_ms() / 1000` 抽离为纯函数。
+/// 全 `u64` 范围（含 0 与 `u64::MAX`）整除无溢出、不 panic，与旧内联式逐位一致；
+/// 纯整数除法，不存在非有限值（NaN/Inf）路径。
+fn v619_ms_to_secs_floor(ms: u64) -> u64 {
+    ms / 1000
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -978,7 +989,8 @@ impl State {
 
     /// 取最近 `minutes` 分钟的采样点（含当前分钟）。
     pub fn series(&self, minutes: u64) -> Vec<Sample> {
-        self.series_at(minutes, now_ms() / 1000)
+        // v0.2.619：毫秒→秒换算抽离为纯函数 v619_ms_to_secs_floor（逐位一致）。
+        self.series_at(minutes, v619_ms_to_secs_floor(now_ms()))
     }
 
     /// 指定时间戳版本的 `series`；返回按分钟升序、含当前分钟共 `minutes` 个桶，
@@ -2656,6 +2668,38 @@ mod tests {
         ] {
             let old = ok + fail + 3.0;
             assert_eq!(v618_lap_denom(ok, fail).to_bits(), old.to_bits(), "ok={ok} fail={fail}");
+        }
+    }
+
+    // ---- v0.2.619：毫秒→秒整除抽离 v619_ms_to_secs_floor ----
+    #[test]
+    fn v619_ms_to_secs_floor_branches_match_inline_and_edges() {
+        use super::v619_ms_to_secs_floor;
+
+        // 常规与边界。
+        assert_eq!(v619_ms_to_secs_floor(0), 0);
+        assert_eq!(v619_ms_to_secs_floor(999), 0);
+        assert_eq!(v619_ms_to_secs_floor(1000), 1);
+        assert_eq!(v619_ms_to_secs_floor(1999), 1);
+        assert_eq!(v619_ms_to_secs_floor(1_800_000_000_999), 1_800_000_000);
+        // 极值。
+        assert_eq!(v619_ms_to_secs_floor(u64::MAX), u64::MAX / 1000);
+        assert_eq!(v619_ms_to_secs_floor(u64::MAX / 1000 * 1000), u64::MAX / 1000);
+        // 与旧内联式循环对照。
+        for &v in &[
+            0u64,
+            1,
+            999,
+            1000,
+            1001,
+            59_999,
+            60_000,
+            1_700_000_000_123,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let old = v / 1000;
+            assert_eq!(v619_ms_to_secs_floor(v), old, "v={v}");
         }
     }
 }

@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.619：图表第一百二十三轮低风险打磨（复核 v0.2.618 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.618 未回退：v618_health_down（现 L3127）仍在原位、行为不变，两处调用表达式未变（现 L4567 / L4576）；
+//! - ops 网格瓦片高抽成纯函数 v619_ops_tile_h（L3149，调用点 L1852，ops_tile_geom 内），替换旧内联
+//!   `let r = rows.max(1) as f32; let bh = if avail_h.is_finite() { ((avail_h - gap * (r - 1.0)) / r).floor().clamp(26.0, 52.0) } else { 26.0 };`：
+//!   r = max(rows, 1) as f32，floor((avail_h − gap×(r−1)) ÷ r) 夹 [26, 52]（先乘后减再除下取整再夹，次序一致）；
+//!   avail_h / gap 非有限、乘积 / 差 / 商 / 下取整 / 夹后非有限回落 26.0；常规有限逐位一致、退化输入有意加固；
+//! - 新增测试 1 个 v619_ops_tile_h_branches（#[test] L8724 / fn L8725），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 103 -> 104。
 //! v0.2.618：图表第一百二十二轮低风险打磨（复核 v0.2.617 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.617 未回退：v617_health_base_top（现 L3097）仍在原位、行为不变，调用表达式未变（现 L4703）；
 //! - health 行「失活 / 异常」差值抽成纯函数 v618_health_down（L3120，调用点 L4517 / L4526），替换旧内联
@@ -1840,9 +1847,9 @@ fn traffic_foot_left_max(body_w: f32, rw: f32, show_last: bool) -> f32 {
 /// 非有限 avail 显式回落到对应下限（16 / 26），不把 NaN 宽高带进交互矩形。
 fn ops_tile_geom(avail_w: f32, avail_h: f32, cols: usize, rows: usize, gap: f32) -> (f32, f32) {
     let c = cols.max(1) as f32;
-    let r = rows.max(1) as f32;
     let bw = if avail_w.is_finite() { ((avail_w - gap * (c - 1.0)) / c).floor().max(16.0) } else { 16.0 };
-    let bh = if avail_h.is_finite() { ((avail_h - gap * (r - 1.0)) / r).floor().clamp(26.0, 52.0) } else { 26.0 };
+    // v0.2.619：瓦片高走纯函数 v619_ops_tile_h（常规有限输入逐位一致；非有限 / 中间溢出回落 26px）。
+    let bh = v619_ops_tile_h(avail_h, rows, gap);
     (bw, bh)
 }
 
@@ -3130,6 +3137,49 @@ fn v618_health_down(total: f32, alive: f32) -> f32 {
     // v0.2.618：负差夹 0（−0.0 归 +0.0），结果非有限回落 0.0。
     let m = d.max(0.0f32);
     if m.is_finite() { m + 0.0f32 } else { 0.0f32 }
+}
+
+/// v0.2.619：ops 网格瓦片高（纯逻辑，便于退化 / 非有限输入回归）——
+/// rows 至少按 1 计（r = max(rows, 1) as f32），avail_h 有限时 floor((avail_h − gap×(r−1)) ÷ r) 夹在 [26, 52]，
+/// avail_h 非有限回落 26.0（与旧内联 `let r = rows.max(1) as f32; let bh = if avail_h.is_finite() {
+/// ((avail_h - gap * (r - 1.0)) / r).floor().clamp(26.0, 52.0) } else { 26.0 };` 次序与参数逐项对应，ops_tile_geom 第二元同口径）；
+/// avail_h / gap 非有限、gap×(r−1) / 差 / 商 / 下取整非有限回落 26.0（旧式 gap 或差非有限时 NaN 经 clamp 透传 NaN 瓦片高、
+/// 差或商为 ±Inf 时 clamp 得 52.0 / 26.0 假瓦片高）；常规有限逐位一致、退化输入有意加固：
+/// 常规有限输入（含 avail_h 120 / 116 / 100 / 30 / 52 / 51.9 / 26 / 25.9 / 0 / −0.0 / 负值 / 1e38、rows 0..5、gap 0/4/8/12）与旧内联逐位一致。
+fn v619_ops_tile_h(avail_h: f32, rows: usize, gap: f32) -> f32 {
+    // v0.2.619：rows 至少按 1 计。
+    let r = rows.max(1) as f32;
+    // v0.2.619：avail_h 非有限回落 26.0。
+    if !avail_h.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.619：gap 非有限回落 26.0。
+    if !gap.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.619：先算 gap × (r − 1)，乘积非有限回落 26.0。
+    let sub = gap * (r - 1.0);
+    if !sub.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.619：再算 avail_h − sub，差非有限回落 26.0。
+    let inner = avail_h - sub;
+    if !inner.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.619：除 r，商非有限回落 26.0。
+    let q = inner / r;
+    if !q.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.619：下取整，结果非有限回落 26.0。
+    let fl = q.floor();
+    if !fl.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.619：夹在 [26.0, 52.0]，结果非有限回落 26.0。
+    let h = fl.clamp(26.0f32, 52.0f32);
+    if h.is_finite() { h } else { 26.0f32 }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -8668,6 +8718,59 @@ mod tests {
                 let old_bits = if old == 0.0f32 { 0.0f32.to_bits() } else { old.to_bits() };
                 assert_eq!(v618_health_down(total, alive).to_bits(), old_bits);
             }
+        }
+    }
+
+    #[test]
+    fn v619_ops_tile_h_branches() {
+        use super::v619_ops_tile_h;
+        // v619_ops_tile_h：旧内联 `if avail_h.is_finite() { ((avail_h - gap * (r - 1.0)) / r).floor().clamp(26.0, 52.0) } else { 26.0 }`
+        // （r = rows.max(1) as f32，numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固（非有限 / 中间溢出回落 26.0）：
+        // 120 / rows 1 / gap 8 → 120 封顶 52（0x4250_0000）；116 / 2 / 8 → (116−8)/2 = 54 封顶 52（0x4250_0000）；
+        // 100 / 3 / 8 → (100−16)/3 = 28（0x41e0_0000）；30 / 3 / 8 → 4.67 夹 26（0x41d0_0000）；
+        // 40 / rows 0（按 1 计）/ 8 → 40（0x4220_0000）；100 / rows 0 / 8 → 100 封顶 52（0x4250_0000）；
+        // 60 / 2 / 8 → 26（0x41d0_0000）；52 / 1 / 8 → 52（0x4250_0000）；51.9 / 1 / 8 → 51.9（0x424c_0000）；
+        // 26 / 1 / 8 → 26（0x41d0_0000）；25.9 / 1 / 8 → 夹 26（0x41d0_0000）；−100 / 1 / 8 → 夹 26（0x41d0_0000）；
+        // 0 / 1 / 0 → 0 夹 26（0x41d0_0000）；−0.0 / 1 / 0 → 夹 26（0x41d0_0000）；
+        // 1e38 / 1 / 8 → 1e38 封顶 52（0x4250_0000）；−1e38 / 2 / 1e38 → 差 −2e38 负值夹 26（0x41d0_0000）。
+        assert_eq!(v619_ops_tile_h(120.0, 1, 8.0).to_bits(), 0x4250_0000);
+        assert_eq!(v619_ops_tile_h(116.0, 2, 8.0).to_bits(), 0x4250_0000);
+        assert_eq!(v619_ops_tile_h(100.0, 3, 8.0).to_bits(), 0x41e0_0000);
+        assert_eq!(v619_ops_tile_h(30.0, 3, 8.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(40.0, 0, 8.0).to_bits(), 0x4220_0000);
+        assert_eq!(v619_ops_tile_h(100.0, 0, 8.0).to_bits(), 0x4250_0000);
+        assert_eq!(v619_ops_tile_h(60.0, 2, 8.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(52.0, 1, 8.0).to_bits(), 0x4250_0000);
+        assert_eq!(v619_ops_tile_h(51.9, 1, 8.0).to_bits(), 0x424c_0000);
+        assert_eq!(v619_ops_tile_h(26.0, 1, 8.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(25.9, 1, 8.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(-100.0, 1, 8.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(0.0, 1, 0.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(-0.0, 1, 0.0).to_bits(), 0x41d0_0000);
+        assert_eq!(v619_ops_tile_h(1e38, 1, 8.0).to_bits(), 0x4250_0000);
+        assert_eq!(v619_ops_tile_h(-1e38, 2, 1e38).to_bits(), 0x41d0_0000);
+        // 非有限 avail_h / gap（NaN / ±Inf）一律回落 26.0（0x41d0_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v619_ops_tile_h(v, 3, 8.0).to_bits(), 0x41d0_0000);
+            assert_eq!(v619_ops_tile_h(100.0, 3, v).to_bits(), 0x41d0_0000);
+            assert_eq!(v619_ops_tile_h(100.0, 1, v).to_bits(), 0x41d0_0000);
+        }
+        // 循环对照旧内联：常规有限 avail_h ∈ [0.0, 60.0] 步进 0.5（121 档）× rows ∈ {0, 1, 2, 3, 4, 5} × gap ∈ {0, 4, 8, 12}，逐位一致。
+        let mut i = 0u32;
+        while i <= 120 {
+            let avail_h = i as f32 * 0.5f32;
+            for rows in [0usize, 1, 2, 3, 4, 5] {
+                for gap in [0.0f32, 4.0, 8.0, 12.0] {
+                    let r = rows.max(1) as f32;
+                    let old = if avail_h.is_finite() {
+                        ((avail_h - gap * (r - 1.0)) / r).floor().clamp(26.0f32, 52.0f32)
+                    } else {
+                        26.0f32
+                    };
+                    assert_eq!(v619_ops_tile_h(avail_h, rows, gap).to_bits(), old.to_bits());
+                }
+            }
+            i += 1;
         }
     }
 }

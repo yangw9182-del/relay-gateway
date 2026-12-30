@@ -84,6 +84,7 @@
 //! - v0.2.616：低风险纯重构（1 处，2026-12-31）—— 紧凑指标小瓦片（micro_tile）悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(ui.painter(), r, cr, dark, ...)` 的 alpha 入参）抽为纯函数 `v616_micro_tile_top_f`：固定基底 0.8 加 0.15 乘缓动值 hv，按旧内联 `0.8 + 0.15 * hv` 逐位一致（to_bits：hv=0.0 → 0x3f4c_cccd；hv=0.1 → 0x3f50_a3d7；hv=0.25 → 0x3f56_6667；hv=0.5 → 0x3f60_0000；hv=0.7 → 0x3f67_ae15；hv=0.999 → 0x3f73_295f；hv=1.0 → 0x3f73_3334；−0.0 得旧式基底 0x3f4c_cccd 逐位一致；有限极值 hv=f32::MAX → 0x7e19_9999 / hv=f32::MIN → 0xfe19_9999，乘积仍有限，逐位一致）；定义第 6521 行、调用点第 3360 行（1 处）、测试 `v616_micro_tile_top_f_branches` 第 15628 行（fn 第 15629 行）（mod tests 末尾，新增 1 个 #[test]：70 → 71）。常规有限输入逐位一致、退化输入有意加固：hv 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / tooltip 文案与布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.617：低风险纯重构（1 处，2026-12-31）—— 信息芯片（kv）悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(ui.painter(), r, 8, dark, ...)` 的 alpha 入参）抽为纯函数 `v617_infocard_top_f`：固定基底 0.55 加 0.35 乘缓动值 hv，按旧内联 `0.55 + 0.35 * hv` 逐位一致（to_bits：hv=0.0 → 0x3f0c_cccd；hv=0.1 → 0x3f15_c290；hv=0.25 → 0x3f23_3333；hv=0.5 → 0x3f39_999a；hv=0.7 → 0x3f4b_851f；hv=0.999 → 0x3f66_4f76；hv=1.0 → 0x3f66_6666；−0.0 得旧式基底 0x3f0c_cccd 逐位一致；有限极值 hv=f32::MAX → 0x7eb3_3332 / hv=f32::MIN → 0xfeb3_3332，乘积仍有限，逐位一致）；定义第 6565 行、调用点第 4247 行（1 处）、测试 `v617_infocard_top_f_branches` 第 15682 行（fn 第 15683 行）（mod tests 末尾，新增 1 个 #[test]：71 → 72）。常规有限逐位一致、退化输入有意加固：hv 或结果非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.618：低风险纯重构（1 处，2026-12-31）—— 设置行（routing 行）悬停强调色淡染底 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v618_row_hover_wash_f`：深色基底 0.060 / 浅色基底 0.038 乘缓动值 hv，按旧内联 `(if dark { 0.060 } else { 0.038 }) * hv` 逐位一致（to_bits：深 hv=0.5 → 0x3cf5_c28f；深 hv=1.0 → 0x3d75_c28f；浅 hv=0.5 → 0x3c9b_a5e3；浅 hv=1.0 → 0x3d1b_a5e3；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX：深 0x7d75_c28e / 浅 0x7d1b_a5e2，hv=f32::MIN：深 0xfd75_c28e / 浅 0xfd1b_a5e2，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 6586 行、调用点第 3927 行（1 处）、测试 `v618_row_hover_wash_f_branches` 第 15736 行（fn 第 15737 行）（mod tests 末尾，新增 1 个 #[test]：72 → 73）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.619：低风险纯重构（1 处，2026-12-31）—— 多行文本域（textarea）聚焦底缘渐隐强调受光线端点 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v619_ta_foc_ga_f`：深色基底 0.46 / 浅色基底 0.34 乘聚焦缓动值 foc，按旧内联 `(if dark { 0.46 } else { 0.34 }) * foc` 逐位一致（to_bits：深 foc=0.5 → 0x3e6b_851f；深 foc=1.0 → 0x3eeb_851f；浅 foc=0.5 → 0x3e2e_147b；浅 foc=1.0 → 0x3eae_147b；−0.0 保持旧式 0x8000_0000 符号位；有限极值 foc=f32::MAX：深 0x7eeb_851e / 浅 0x7eae_147a，foc=f32::MIN：深 0xfeeb_851e / 浅 0xfeae_147a，乘积仍有限，逐位一致）；定义第 6610 行、调用点第 5443 行（1 处）、测试 `v619_ta_foc_ga_f_branches` 第 15810 行（fn 第 15811 行）（mod tests 末尾，新增 1 个 #[test]：73 → 74）。常规有限输入逐位一致、退化输入有意加固：foc 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -5438,7 +5439,8 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
             let x0 = fr.min.x + 12.0;
             let x1 = fr.max.x - 12.0;
             let xm = (x0 + x1) * 0.5;
-            let ga = (if dark { 0.46 } else { 0.34 }) * foc;
+            // v0.2.619：聚焦底缘受光线端点 alpha 走纯函数 v619_ta_foc_ga_f（常规逐位一致，非有限回落 0）。
+            let ga = v619_ta_foc_ga_f(dark, foc);
             pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(x0, fr.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
             pt::grad_rect_h(ui.painter(), Rect::from_min_size(Pos2::new(xm, fr.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
         }
@@ -6592,6 +6594,29 @@ fn v618_row_hover_wash_f(dark: bool, hv: f32) -> f32 {
     let r = base * hv;
     if !r.is_finite() {
         // v0.2.618：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
+/// v0.2.619：多行文本域（textarea）聚焦底缘渐隐强调受光线端点 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色基底 0.46 / 浅色基底 0.34 乘聚焦缓动值 foc，按旧内联 `(if dark { 0.46 } else { 0.34 }) * foc` 逐位一致
+/// （to_bits：深 foc=0.0 → 0x0000_0000；foc=0.1 → 0x3d3c_6a7f；foc=0.25 → 0x3deb_851f；foc=0.5 → 0x3e6b_851f；
+/// foc=0.7 → 0x3ea4_dd2f；foc=0.999 → 0x3eeb_48d4；foc=1.0 → 0x3eeb_851f；浅 foc=0.1 → 0x3d0b_4396；
+/// foc=0.25 → 0x3dae_147b；foc=0.5 → 0x3e2e_147b；foc=0.7 → 0x3e73_b646；foc=0.999 → 0x3ead_e7eb；foc=1.0 → 0x3eae_147b；
+/// −0.0 保持旧式 0x8000_0000 符号位；有限极值 foc=f32::MAX：深 0x7eeb_851e / 浅 0x7eae_147a，foc=f32::MIN：
+/// 深 0xfeeb_851e / 浅 0xfeae_147a，乘积仍有限，逐位一致）；
+/// 常规有限输入逐位一致、退化输入有意加固：foc 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）。
+fn v619_ta_foc_ga_f(dark: bool, foc: f32) -> f32 {
+    if !foc.is_finite() {
+        // v0.2.619：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    let base = if dark { 0.46_f32 } else { 0.34_f32 };
+    // v0.2.619：基底乘聚焦缓动值，与旧内联逐位一致。
+    let r = base * foc;
+    if !r.is_finite() {
+        // v0.2.619：乘积非有限回落 0.0。
         return 0.0;
     }
     r
@@ -15780,5 +15805,55 @@ mod tests {
         assert_eq!(v618_row_hover_wash_f(false, f32::NAN).to_bits(), 0);
         assert_eq!(v618_row_hover_wash_f(true, f32::INFINITY).to_bits(), 0);
         assert_eq!(v618_row_hover_wash_f(false, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v619_ta_foc_ga_f_branches() {
+        use super::v619_ta_foc_ga_f;
+        // v619_ta_foc_ga_f：常规 [0, 1] 有限 foc 与旧内联 `(if dark { 0.46 } else { 0.34 }) * foc` 逐位一致（to_bits）。
+        assert_eq!(v619_ta_foc_ga_f(true, 0.0_f32).to_bits(), 0x0000_0000);
+        assert_eq!(v619_ta_foc_ga_f(true, 0.1_f32).to_bits(), 0x3d3c_6a7f);
+        assert_eq!(v619_ta_foc_ga_f(true, 0.25_f32).to_bits(), 0x3deb_851f);
+        assert_eq!(v619_ta_foc_ga_f(true, 0.5_f32).to_bits(), 0x3e6b_851f);
+        assert_eq!(v619_ta_foc_ga_f(true, 0.7_f32).to_bits(), 0x3ea4_dd2f);
+        assert_eq!(v619_ta_foc_ga_f(true, 0.999_f32).to_bits(), 0x3eeb_48d4);
+        assert_eq!(v619_ta_foc_ga_f(true, 1.0_f32).to_bits(), 0x3eeb_851f);
+        assert_eq!(v619_ta_foc_ga_f(false, 0.0_f32).to_bits(), 0x0000_0000);
+        assert_eq!(v619_ta_foc_ga_f(false, 0.1_f32).to_bits(), 0x3d0b_4396);
+        assert_eq!(v619_ta_foc_ga_f(false, 0.25_f32).to_bits(), 0x3dae_147b);
+        assert_eq!(v619_ta_foc_ga_f(false, 0.5_f32).to_bits(), 0x3e2e_147b);
+        assert_eq!(v619_ta_foc_ga_f(false, 0.7_f32).to_bits(), 0x3e73_b646);
+        assert_eq!(v619_ta_foc_ga_f(false, 0.999_f32).to_bits(), 0x3ead_e7eb);
+        assert_eq!(v619_ta_foc_ga_f(false, 1.0_f32).to_bits(), 0x3eae_147b);
+        // −0.0 入参：保持旧式 −0.0 符号位 0x8000_0000。
+        assert_eq!(v619_ta_foc_ga_f(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v619_ta_foc_ga_f(false, -0.0).to_bits(), 0x8000_0000);
+        // 与旧内联逐位对照（有限常规输入，不含会触发溢出的极值）。
+        for &dark in &[true, false] {
+            for &foc in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+                let old = (if dark { 0.46_f32 } else { 0.34_f32 }) * foc;
+                assert_eq!(v619_ta_foc_ga_f(dark, foc).to_bits(), old.to_bits());
+            }
+        }
+        // 超出 [0, 1] 的有限 foc 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v619_ta_foc_ga_f(true, 4.0).to_bits(), 0x3feb_851f);
+        assert_eq!(v619_ta_foc_ga_f(true, -1.0).to_bits(), 0xbeeb_851f);
+        assert_eq!(v619_ta_foc_ga_f(true, 1e38).to_bits(), 0x7e0a_6d1c);
+        assert_eq!(v619_ta_foc_ga_f(true, -1e38).to_bits(), 0xfe0a_6d1c);
+        assert_eq!(v619_ta_foc_ga_f(true, f32::MAX).to_bits(), 0x7eeb_851e);
+        assert_eq!(v619_ta_foc_ga_f(true, f32::MIN).to_bits(), 0xfeeb_851e);
+        assert_eq!(v619_ta_foc_ga_f(true, f32::MIN_POSITIVE).to_bits(), 0x003a_e148);
+        assert_eq!(v619_ta_foc_ga_f(false, 4.0).to_bits(), 0x3fae_147b);
+        assert_eq!(v619_ta_foc_ga_f(false, -1.0).to_bits(), 0xbeae_147b);
+        assert_eq!(v619_ta_foc_ga_f(false, 1e38).to_bits(), 0x7dcc_a14b);
+        assert_eq!(v619_ta_foc_ga_f(false, -1e38).to_bits(), 0xfdcc_a14b);
+        assert_eq!(v619_ta_foc_ga_f(false, f32::MAX).to_bits(), 0x7eae_147a);
+        assert_eq!(v619_ta_foc_ga_f(false, f32::MIN).to_bits(), 0xfeae_147a);
+        assert_eq!(v619_ta_foc_ga_f(false, f32::MIN_POSITIVE).to_bits(), 0x002b_851f);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v619_ta_foc_ga_f(true, f32::NAN).to_bits(), 0);
+        assert_eq!(v619_ta_foc_ga_f(false, f32::NAN).to_bits(), 0);
+        assert_eq!(v619_ta_foc_ga_f(true, f32::INFINITY).to_bits(), 0);
+        assert_eq!(v619_ta_foc_ga_f(false, f32::NEG_INFINITY).to_bits(), 0);
     }
 }
