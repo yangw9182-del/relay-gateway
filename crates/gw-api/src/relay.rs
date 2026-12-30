@@ -5364,7 +5364,7 @@ mod tests {
     // ---- v0.2.607：账号级节流 / 发车槽等待毫秒上限钳位抽成 v607_pace_wait_clamped ----
     #[test]
     fn v607_pace_wait_clamped_branches_match_inline_and_clamps() {
-        use super::v607_pace_wait_clamped;
+        use super::{v607_pace_wait_clamped, Duration};
         let cap = gw_runtime::pace::MAX_WAIT_MS;
         // 常量锚定：MAX_WAIT_MS = 8_000ms。
         assert_eq!(cap, 8_000);
