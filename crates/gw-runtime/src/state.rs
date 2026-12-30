@@ -28,6 +28,7 @@
 //! - v0.2.613：`mask_proxy_label` 取最后一个 `@` 之后的宿主/标签尾部 `s.rsplit('@').next().unwrap_or(s)`（两处同式内联）抽成纯函数 `v613_last_at_tail(s: &str) -> &str`（定义于 L279，调用点 L670、L680；无 `@`/空串原样返回，多 `@` 取最后之后，尾随 `@` 为空串，多字节按 char 切片，纯切片借用无 f32 位型，逐位一致），新增单测 `v613_last_at_tail_branches_match_inline_and_edges`（`#[test]` L2327，函数 L2328），测试数 42 → 43。
 //! - v0.2.614：`v578_health_factor_of` 的比率到权重曲线 `0.5 + 0.5 * ratio.clamp(-1.0, 1.0)` 抽离为纯函数 `v614_health_curve(ratio: f64) -> f64`（定义 L288，调用 L115，位于 `v578_health_factor_of` 内部）；clamp ±1 与常量逐位一致，NaN/±Inf 无 panic；测试 `v614_health_curve_branches_match_inline_and_edges`（`#[test]` L2380，函数 L2381），累计 43 → 44。
 //! - v0.2.615：`v578_health_factor_of` / `v579_smoothed_rate_lap` 的负计数归零守卫 `if v > 0.0 { v } else { 0.0 }`（两函数各对 `ok`/`fail` 共 4 处同式）抽离为纯函数 `v615_positive_or_zero(v: f64) -> f64`（定义 L297，调用 L108、L109、L131、L132）；正有限值原样、±0/负数回落 +0.0，NaN/±Inf 回落 +0.0（调用方仍保留 `is_finite` 前置守卫），逐位一致；测试 `v615_positive_or_zero_branches_match_inline_and_edges`（`#[test]` L2445，函数 L2446），累计 44 → 45。
+//! - v0.2.616：`v578_health_factor_of` 的健康比率 `(ok - fail) / ok.max(1.0)` 抽离为纯函数 `v616_health_ratio(ok: f64, fail: f64) -> f64`（定义 L309，调用 L113）；有限常规输入与旧内联逐位一致，任一输入非有限或结果非有限回落 `0.0`（随后 `v614_health_curve(0.0)` 仍为中性 `0.5`，与调用方旧回落同值）；测试 `v616_health_ratio_branches_match_inline_and_edges`（`#[test]` L2501，函数 L2502），累计 45 → 46。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -108,8 +109,8 @@ fn v578_health_factor_of(ok: f64, fail: f64) -> f64 {
     }
     let ok = v615_positive_or_zero(ok);
     let fail = v615_positive_or_zero(fail);
-    let denom = ok.max(1.0);
-    let ratio = (ok - fail) / denom;
+    // v0.2.616：比率计算抽离到 v616_health_ratio，结果非有限回落 0.0（曲线仍为中性 0.5）。
+    let ratio = v616_health_ratio(ok, fail);
     if !ratio.is_finite() {
         return 0.5;
     }
@@ -297,6 +298,22 @@ fn v614_health_curve(ratio: f64) -> f64 {
 fn v615_positive_or_zero(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 {
         v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.616：`v578_health_factor_of` 的健康比率 `(ok - fail) / ok.max(1.0)` 抽离。
+/// 有限常规输入与旧内联式（`let denom = ok.max(1.0); (ok - fail) / denom;`）逐位一致；
+/// 任一输入非有限或结果非有限回落 `0.0`（随后曲线仍为中性 `0.5`，与调用方旧回落同值）。
+fn v616_health_ratio(ok: f64, fail: f64) -> f64 {
+    if !ok.is_finite() || !fail.is_finite() {
+        return 0.0;
+    }
+    let denom = ok.max(1.0);
+    let ratio = (ok - fail) / denom;
+    if ratio.is_finite() {
+        ratio
     } else {
         0.0
     }
@@ -2478,5 +2495,60 @@ mod tests {
         // 调用方式一致：经 v578_health_factor_of / v579_smoothed_rate_lap 常规值不变。
         assert_eq!(super::v578_health_factor_of(3.0, 1.0).to_bits(), 0x3fea_aaaa_aaaa_aaaau64);
         assert_eq!(super::v579_smoothed_rate_lap(4.0, 2.0).to_bits(), 0x3fe4_9f49_f49f_49f4u64);
+    }
+
+    // ---- v0.2.616：健康比率抽离 v616_health_ratio ----
+    #[test]
+    fn v616_health_ratio_branches_match_inline_and_edges() {
+        use super::v616_health_ratio;
+
+        // 常规有限值：与旧内联式 `(ok - fail) / ok.max(1.0)` 逐位一致。
+        assert_eq!(v616_health_ratio(0.0, 0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(1.0, 0.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(0.0, 1.0).to_bits(), 0xbff0_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(3.0, 1.0).to_bits(), 0x3fe5_5555_5555_5555u64);
+        assert_eq!(v616_health_ratio(10.0, 2.0).to_bits(), 0x3fe9_9999_9999_999au64);
+        assert_eq!(v616_health_ratio(7.0, 5.0).to_bits(), 0x3fd2_4924_9249_2492u64);
+        assert_eq!(v616_health_ratio(5.0, 8.0).to_bits(), 0xbfe3_3333_3333_3333u64);
+        // ±0 与负计数：-0.0 与 0.0 同位；0.max(1)=1。
+        assert_eq!(v616_health_ratio(-0.0, -0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(-0.0, 1.0).to_bits(), 0xbff0_0000_0000_0000u64);
+        // 极值：MIN_POSITIVE 保留；最大有限值对自身为 0，对 -MAX 回落 0.0。
+        assert_eq!(v616_health_ratio(f64::MIN_POSITIVE, 0.0).to_bits(), 0x0010_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::MIN_POSITIVE, f64::MIN_POSITIVE).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(0.0, f64::MIN_POSITIVE).to_bits(), 0x8010_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::MAX, 0.0).to_bits(), 0x3ff0_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::MAX, f64::MAX).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::MAX, f64::MIN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::MIN, f64::MIN).to_bits(), 0x0000_0000_0000_0000u64);
+        // NaN / ±Inf 任一输入：回落 0.0（随后曲线仍为中性 0.5）。
+        assert_eq!(v616_health_ratio(f64::NAN, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(1.0, f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::INFINITY, 1.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(1.0, f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(f64::NEG_INFINITY, 0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_health_ratio(0.0, f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式循环对照（仅有限常规值，含 ±0 与 MIN_POSITIVE）。
+        for (ok, fail) in [
+            (0.0_f64, 0.0_f64),
+            (-0.0, -0.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (3.0, 1.0),
+            (10.0, 2.0),
+            (7.0, 5.0),
+            (5.0, 8.0),
+            (-1.0, 2.0),
+            (f64::MIN_POSITIVE, 0.0),
+            (f64::MAX, 0.0),
+            (f64::MAX, f64::MAX),
+        ] {
+            let denom = ok.max(1.0);
+            let old = (ok - fail) / denom;
+            assert_eq!(v616_health_ratio(ok, fail).to_bits(), old.to_bits(), "ok={ok} fail={fail}");
+        }
+        // 调用方口径一致：健康因子常规值不变，NaN 回落 0.5。
+        assert_eq!(super::v578_health_factor_of(3.0, 1.0).to_bits(), 0x3fea_aaaa_aaaa_aaaau64);
+        assert_eq!(super::v578_health_factor_of(f64::NAN, 1.0).to_bits(), 0x3fe0_0000_0000_0000u64);
     }
 }

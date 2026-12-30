@@ -52,6 +52,7 @@
 //! - v0.2.613：调用历史 `protocol` 查询参数归一（旧内联链 `map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))`）抽成纯函数 `v613_protocol_filter(raw: &str) -> Option<String>`（定义于 L257，调用点 L1146；trim 后空串或 ASCII 忽略大小写 `all` → None，其余 Some(trim 后串)，不做 Unicode 折叠，纯字符串 trim/比较无 f32 位型，逐位一致），新增单测 `v613_protocol_filter_branches_match_inline_and_edges`（`#[test]` L10291，函数 L10292），测试数 79 → 80。
 //! - v0.2.614：`CallSummaryAcc::into_json` 的 `gen_tps_avg` 两位小数取整并钳位 `((self.sum_tps / self.tps_n as f64 * 100.0).round() / 100.0).clamp(0.0, f64::MAX / 4.0)` 抽离为纯函数 `v614_gen_tps_avg_round(sum_tps: f64, tps_n: u64) -> f64`（定义 L272，调用 L777），保留 `tps_n > 0 && sum_tps.is_finite()` 前置守卫；f64 运算顺序与常量字面量逐位一致，NaN/±Inf 在调用方被守卫、函数本身无 panic；测试 `v614_gen_tps_avg_round_branches_match_inline_and_edges`（`#[test]` L10359，函数 L10360），累计 80 → 81。
 //! - v0.2.615：百分比一位小数取整 `(v * 10.0).round() / 10.0`（`route_fail_fields` 与 `/api/stats.routes` 的 `r1` 两处同式内联）抽离为纯函数 `v615_round_tenth(v: f64) -> f64`（定义 L280，调用 L845、L1543）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX * 10` 溢出）回落 `0.0`，`-0.0` 保留符号；测试 `v615_round_tenth_branches_match_inline_and_edges`（`#[test]` L10427，函数 L10428），累计 81 → 82。
+//! - v0.2.616：展示用三位小数取整 `(v * 1000.0).round() / 1000.0`（`/api/explain` 的 `r.score` 与各因子 `mul` 两处同式内联）抽离为纯函数 `v616_round3(v: f64) -> f64`（定义 L297，调用 L5600、L5607）；有限常规输入逐位一致，NaN/±Inf 及舍入后非有限（含 `f64::MAX` / `f64::MIN` × 1000 溢出）回落 `0.0`，`-0.0` 与 `-0.0004` 保留符号；测试 `v616_round3_branches_match_inline_and_edges`（`#[test]` L10492，函数 L10493），累计 82 → 83。
 
 use std::collections::HashMap;
 
@@ -282,6 +283,22 @@ fn v615_round_tenth(v: f64) -> f64 {
         return 0.0;
     }
     let r = (v * 10.0).round() / 10.0;
+    if r.is_finite() {
+        r
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.616：展示用三位小数舍入 `(v * 1000.0).round() / 1000.0` 抽离
+/// （`/api/explain` 的 `score` 与各因子 `mul` 两处同式）。
+/// 有限常规输入与旧内联式逐位一致（含 ±0 符号保留）；NaN / ±Inf 及舍入后非有限回落 `0.0`，
+/// 避免 JSON 序列化成 null。
+fn v616_round3(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 1000.0).round() / 1000.0;
     if r.is_finite() {
         r
     } else {
@@ -5580,14 +5597,14 @@ pub async fn routing_explain(
                 "gid": r.gid,
                 "acct": r.acct,
                 "real_model": r.real_model,
-                "score": (r.score * 1000.0).round() / 1000.0,
+                "score": v616_round3(r.score),
                 "primary": r.primary,
                 "soft": r.soft,
                 "declares": r.declares,
                 "caps_ok": r.caps_ok,
                 "factors": r.factors.iter().map(|(k, v)| json!({
                     "name": k,
-                    "mul": (v * 1000.0).round() / 1000.0,
+                    "mul": v616_round3(v),
                 })).collect::<Vec<_>>(),
                 "notes": r.notes,
             })
@@ -10468,6 +10485,63 @@ mod tests {
         ] {
             let old = (v * 10.0).round() / 10.0;
             assert_eq!(v615_round_tenth(v).to_bits(), old.to_bits(), "v={v}");
+        }
+    }
+
+    // ---- v0.2.616：三位小数舍入抽离 v616_round3 ----
+    #[test]
+    fn v616_round3_branches_match_inline_and_edges() {
+        use super::v616_round3;
+
+        // 常规有限值：与旧内联式 (v * 1000.0).round() / 1000.0 逐位一致。
+        assert_eq!(v616_round3(12.3456).to_bits(), 0x4028_b126_e978_d4feu64);
+        assert_eq!(v616_round3(1.2345).to_bits(), 0x3ff3_c28f_5c28_f5c3u64);
+        assert_eq!(v616_round3(2.0005).to_bits(), 0x4000_020c_49ba_5e35u64);
+        assert_eq!(v616_round3(-1.2345).to_bits(), 0xbff3_c28f_5c28_f5c3u64);
+        assert_eq!(v616_round3(0.0005).to_bits(), 0x3f50_624d_d2f1_a9fcu64);
+        assert_eq!(v616_round3(-0.0005).to_bits(), 0xbf50_624d_d2f1_a9fcu64);
+        assert_eq!(v616_round3(123.456).to_bits(), 0x405e_dd2f_1a9f_be77u64);
+        assert_eq!(v616_round3(99.9999).to_bits(), 0x4059_0000_0000_0000u64);
+        // ±0 与缩小到 0 的负零符号保留。
+        assert_eq!(v616_round3(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(-0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v616_round3(0.0004).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(-0.0004).to_bits(), 0x8000_0000_0000_0000u64);
+        // 极值：1e300 原值，1e308/MIN/MAX 乘 1000 溢出非有限回落 0.0，MIN_POSITIVE 舍入为 0.0。
+        assert_eq!(v616_round3(1e300).to_bits(), 0x7e37_e43c_8800_759cu64);
+        assert_eq!(v616_round3(1e308).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(f64::MAX).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(f64::MIN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(f64::MIN_POSITIVE).to_bits(), 0x0000_0000_0000_0000u64);
+        // NaN / ±Inf 回落 0.0。
+        assert_eq!(v616_round3(f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_round3(f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式循环对照（不含会触发 debug 乘加溢出的 MAX/MIN）。
+        for &v in &[
+            0.0_f64,
+            -0.0,
+            0.0004,
+            -0.0004,
+            0.0005,
+            -0.0005,
+            0.1,
+            -0.1,
+            0.25,
+            1.0 / 3.0,
+            3.14159265,
+            12.3456,
+            -12.3456,
+            99.9999,
+            123.456,
+            -123.456,
+            1e15,
+            -1e15,
+            1e300,
+            f64::MIN_POSITIVE,
+        ] {
+            let old = (v * 1000.0).round() / 1000.0;
+            assert_eq!(v616_round3(v).to_bits(), old.to_bits(), "v={v}");
         }
     }
 }

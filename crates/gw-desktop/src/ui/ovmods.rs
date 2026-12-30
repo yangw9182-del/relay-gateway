@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.616：图表第一百二十轮低风险打磨（复核 v0.2.615 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.615 未回退：v615_ring_sep_ym（现 L3029）仍在原位、行为不变，调用表达式未变（现 L3660）；
+//! - kpi 瓦片主读数字号（vfont）抽成纯函数 v616_kpi_vfont_sz（L3068，调用点 L1528），替换旧内联
+//!   `if cw < 150.0 { 23.0 } else { 30.0 }`：
+//!   cw < 150 → 23.0，否则 30.0；cw 非有限（NaN / ±Inf）回落 30.0（旧式 −Inf 得 23.0，有意统一加固）；常规有限逐位一致；
+//! - 新增纯逻辑单测 1 项 v616_kpi_vfont_sz_branches（#[test] L8483 / fn L8484），不引入 egui 运行期依赖；测试总数 +1（100 → 101）。
 //! v0.2.615：图表第一百一十九轮低风险打磨（复核 v0.2.614 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.614 未回退：v614_health_panel_w（现 L1883）仍在原位、行为不变，调用表达式未变（现 L1870）；
 //! - traffic 环形旁注分隔线渐隐中段 y 坐标抽成纯函数 v615_ring_sep_ym（L3022，调用点 L3640），替换旧内联 `let ym = (sep_y0 + sep_y1) * 0.5;`：
@@ -1518,7 +1524,8 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         };
         let vtxt = if *val >= 10000.0 || label == &"活跃站点" { fmt_compact(v) } else { group_num(v.round() as i64) };
         let vy = draw.min.y + 52.0;
-        let vfont = pt::bold_font(if cw < 150.0 { 23.0 } else { 30.0 });
+        // v0.2.616：主读数字号走纯函数 v616_kpi_vfont_sz（常规有限 cw 逐位一致；非有限回落 30.0）。
+        let vfont = pt::bold_font(v616_kpi_vfont_sz(cw));
         // v0.2.524：超大读数（如 123.4M）在极窄瓦片（宽 < ~100px）下按「瓦片宽 − 24px」fit_text 截断，不再越出瓦片右缘。
         // v0.2.536：极窄瓦片（预算 < 21px 或保底输出仍超预算）下 fit_text「单字 + …」仍可能越出右缘 → 实测宽复检，仍超预算则省略主读数；
         // 常规宽度（cw ≥ 150px，预算 ≥ 126px）原文与正常截断结果均 ≤ 预算、像素不变。
@@ -3052,6 +3059,19 @@ fn v613_ring_tick_db(dark: bool, boost: f32) -> f32 {
         return 1.0f32;
     }
     boost
+}
+
+/// v0.2.616：kpi 瓦片主读数字号（纯逻辑，便于窄瓦片 / 非有限 cw 回归）——
+/// cw < 150 → 23.0，否则 30.0（与旧内联 `if cw < 150.0 { 23.0 } else { 30.0 }` 分支逐项一致）；
+/// cw 非有限（NaN / ±Inf）回落 30.0（旧式 NaN 与 +Inf 比较恒 false 也得 30.0、−Inf 得 23.0，新函数对 −Inf 统一加固为 30.0）；
+/// 常规有限逐位一致（23.0 = 0x41b8_0000、30.0 = 0x41f0_0000），退化输入有意加固。
+fn v616_kpi_vfont_sz(cw: f32) -> f32 {
+    // v0.2.616：cw 非有限回落 30.0。
+    if !cw.is_finite() {
+        return 30.0f32;
+    }
+    // v0.2.616：窄瓦片（cw < 150）取 23.0，其余 30.0。
+    if cw < 150.0f32 { 23.0f32 } else { 30.0f32 }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -8456,6 +8476,47 @@ mod tests {
             let sep_y1 = sep_y0 + 120.0;
             let old = (sep_y0 + sep_y1) * 0.5f32;
             assert_eq!(v615_ring_sep_ym(sep_y0, sep_y1).to_bits(), old.to_bits());
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v616_kpi_vfont_sz_branches() {
+        use super::v616_kpi_vfont_sz;
+        // v616_kpi_vfont_sz：旧内联 if cw < 150.0 { 23.0 } else { 30.0 }
+        // （numpy.float32 实算位型）；常规有限逐位一致、退化输入有意加固（非有限回落 30.0）：
+        // 窄瓦片：0.0 → 23.0（0x41b8_0000）；0.5 → 23.0（0x41b8_0000）；100.0 → 23.0（0x41b8_0000）；
+        // 149.0 → 23.0（0x41b8_0000）；149.999 → 23.0（0x41b8_0000）；−1.0 → 23.0（0x41b8_0000）；
+        // −0.0 → 23.0（0x41b8_0000）；−1e38 → 23.0（0x41b8_0000）；f32::MIN（−MAX）→ 23.0（0x41b8_0000）；
+        // f32::MIN_POSITIVE → 23.0（0x41b8_0000，仍 < 150）；150.0 → 30.0（0x41f0_0000）；150.001 → 30.0（0x41f0_0000）；
+        // 200.0 / 300.0 / 420.0 → 30.0（0x41f0_0000）；1e38 / f32::MAX → 30.0（0x41f0_0000）。
+        assert_eq!(v616_kpi_vfont_sz(0.0).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(0.5).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(100.0).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(149.0).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(149.999).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(-1.0).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(-0.0).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(-1e38).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(f32::MIN).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(f32::MIN_POSITIVE).to_bits(), 0x41b8_0000);
+        assert_eq!(v616_kpi_vfont_sz(150.0).to_bits(), 0x41f0_0000);
+        assert_eq!(v616_kpi_vfont_sz(150.001).to_bits(), 0x41f0_0000);
+        assert_eq!(v616_kpi_vfont_sz(200.0).to_bits(), 0x41f0_0000);
+        assert_eq!(v616_kpi_vfont_sz(300.0).to_bits(), 0x41f0_0000);
+        assert_eq!(v616_kpi_vfont_sz(420.0).to_bits(), 0x41f0_0000);
+        assert_eq!(v616_kpi_vfont_sz(1e38).to_bits(), 0x41f0_0000);
+        assert_eq!(v616_kpi_vfont_sz(f32::MAX).to_bits(), 0x41f0_0000);
+        // 非有限 cw（NaN / ±Inf）均回落 30.0（0x41f0_0000；−Inf 旧式得 23.0，有意统一加固）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v616_kpi_vfont_sz(v).to_bits(), 0x41f0_0000);
+        }
+        // 循环对照旧内联：常规有限 cw ∈ [60, 220] 步进 10（共 17 组），逐位一致（含 150 阈值两侧）。
+        let mut i = 0u32;
+        while i <= 16 {
+            let cw = 60.0f32 + i as f32 * 10.0f32;
+            let old = if cw < 150.0 { 23.0f32 } else { 30.0f32 };
+            assert_eq!(v616_kpi_vfont_sz(cw).to_bits(), old.to_bits());
             i += 1;
         }
     }

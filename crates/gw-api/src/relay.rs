@@ -43,6 +43,7 @@
 //! - v0.2.613：Gemini 路径动作是否流式 `action.eq_ignore_ascii_case("streamGenerateContent")` 抽成纯函数 `v613_gemini_is_stream_action(action: &str) -> bool`（定义于 L226，调用点 L3569，仅 ASCII 忽略大小写精确匹配、不 trim，空串/前后空白/其他动作/全角字符均 false，纯字符串比较无 f32 位型，逐位一致），新增单测 `v613_gemini_is_stream_action_branches_match_inline_and_edges`（`#[test]` L5663，函数 L5664），测试数 73 → 74。
 //! - v0.2.614：`RouteStrategy::Fair` 的成功率分支 `if ok + fail <= 0.0 { 0.5 } else { ok / (ok + fail) }` 抽离为纯函数 `v614_fair_ok_rate(ok: f64, fail: f64) -> f64`（定义 L235，调用 L2284）；`ok + fail <= 0.0`（含 -0/负和/NaN 落 else）与除法逐位一致，无 panic；测试 `v614_fair_ok_rate_branches_match_inline_and_edges`（`#[test]` L5719，函数 L5720），累计 74 → 75。
 //! - v0.2.615：`RouteStrategy::SpeedFirst` / `Fastest` 排序的延迟取值链 `caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX)`（`la`/`lb` 两处同式）抽离为纯函数 `v615_latency_or_max(v: Option<f64>) -> f64`（定义 L247，调用 L2253、L2254）；`None`/±0/负数/NaN/-Inf 回落 `f64::MAX`，正有限值与 +Inf 原样，逐位一致；测试 `v615_latency_or_max_branches_match_inline_and_edges`（`#[test]` L5793，函数 L5794），累计 75 → 76。
+//! - v0.2.616：单次请求墙钟上限秒数 `if is_trae { 135 } else { 90 }` 抽离为纯函数 `v616_wall_secs(is_trae: bool) -> u64`（定义 L254，调用 L2190）；`true`（Hertz/途远 UA）→ 135，其余 → 90，纯 bool 分支、无算术、无溢出、无非有限值路径；测试 `v616_wall_secs_branches_match_inline_and_edges`（`#[test]` L5842，函数 L5843），累计 76 → 77。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -246,6 +247,16 @@ fn v614_fair_ok_rate(ok: f64, fail: f64) -> f64 {
 /// 与旧内联链 `caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX)` 逐值一致。
 fn v615_latency_or_max(v: Option<f64>) -> f64 {
     v.filter(|&x| x > 0.0).unwrap_or(f64::MAX)
+}
+
+/// v0.2.616：单次请求墙钟上限秒数 `if is_trae { 135 } else { 90 }` 抽离。
+/// `true`（Hertz/途远 UA）→ 135，其余 → 90；纯 `bool` 分支，无算术、无溢出、无非有限值路径。
+fn v616_wall_secs(is_trae: bool) -> u64 {
+    if is_trae {
+        135
+    } else {
+        90
+    }
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2176,7 +2187,7 @@ pub async fn relay_any(
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ua| ua.to_ascii_lowercase().contains("hertz"));
-        let wall = Duration::from_secs(if is_trae { 135 } else { 90 });
+        let wall = Duration::from_secs(v616_wall_secs(is_trae));
 
         // 策略默认值本身就是"可用的默认行为"（免费优先、128 KiB 小包对冲），
         // 不再要求用户先写一份 `routing_policy.json` 才生效——那样等于默认全关。
@@ -5824,6 +5835,21 @@ mod tests {
         ] {
             let old = v.filter(|&x| x > 0.0).unwrap_or(f64::MAX);
             assert_eq!(v615_latency_or_max(v).to_bits(), old.to_bits(), "v={v:?}");
+        }
+    }
+
+    // ---- v0.2.616：墙钟上限秒数抽离 v616_wall_secs ----
+    #[test]
+    fn v616_wall_secs_branches_match_inline_and_edges() {
+        use super::v616_wall_secs;
+
+        // Hertz/途远 UA 为 true -> 135s，其余 -> 90s。
+        assert_eq!(v616_wall_secs(true), 135);
+        assert_eq!(v616_wall_secs(false), 90);
+        // 与旧内联式 `if is_trae { 135 } else { 90 }` 循环对照。
+        for &is_trae in &[true, false] {
+            let old = if is_trae { 135 } else { 90 };
+            assert_eq!(v616_wall_secs(is_trae), old, "is_trae={is_trae}");
         }
     }
 }

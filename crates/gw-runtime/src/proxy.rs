@@ -63,6 +63,7 @@
 //! - v0.2.613：`ProxyPool::stats` 国家分布分桶键 `if e.country.is_empty() { "??" } else { e.country.as_str() }` 抽成纯函数 `v613_country_key_label(country: &str) -> &str`（定义于 L1106，调用点 L352；空串返回占位键 `??`，其余含字面 `??`/空白/小写/多字节原样借用，不 trim 不归一，纯切片判空与前缀比较无 f32 位型，逐位一致），新增单测 `v613_country_key_label_branches_match_inline_and_edges`（`#[test]` L3390，函数 L3391），测试数 29 → 30。
 //! - v0.2.614：`latency_secs_to_ms` 的 `(latency_s * 1000.0).round()` 抽离为纯函数 `v614_latency_ms_round(latency_s: f64) -> f64`（定义 L1119，调用 L1278），调用方仍保留 `!latency_s.is_finite() || latency_s <= 0.0` 守卫与 `u32::MAX` 钳位；`* 1000.0` 与 `.round()` 逐位一致，NaN/±Inf 无 panic；测试 `v614_latency_ms_round_branches_match_inline_and_edges`（`#[test]` L3436，函数 L3437），累计 30 → 31。
 //! - v0.2.615：`latency_secs_to_ms` 的 u32 毫秒封顶分支 `if ms >= u32::MAX as f64 { u32::MAX } else { ms as u32 }` 的阈值钳位抽离为纯函数 `v615_ms_cap_u32_f64(ms: f64) -> f64`（定义 L1128，调用 L1292），调用方改走 `v615_ms_cap_u32_f64(ms) as u32` 并保留 `!latency_s.is_finite() || latency_s <= 0.0` 前置守卫；`>= u32::MAX as f64` 封顶为 `u32::MAX as f64`、其余原值，NaN 原样返回（`as u32` 饱和为 0）、+Inf 封顶，逐位一致；测试 `v615_ms_cap_u32_f64_branches_match_inline_and_edges`（`#[test]` L3499，函数 L3500），累计 31 → 32。
+//! - v0.2.616：`epoch_secs_from_f64` 的 `u64::MAX` 封顶 `if ts >= u64::MAX as f64 { u64::MAX } else { ts as u64 }` 抽离为纯函数 `v616_epoch_secs_cap(ts: f64) -> f64`（定义 L1141，调用 L1317），调用方改走 `v616_epoch_secs_cap(ts) as u64` 并保留 `!ts.is_finite() || ts <= 0.0` 前置守卫；`< 2^64` 原值、`>= 2^64`（含 1e20 / `f64::MAX`）封顶 `u64::MAX as f64`，NaN/±Inf 回落 `0.0`（`as u64` 为 0，与调用方旧守卫同值），逐位一致；测试 `v616_epoch_secs_cap_branches_match_inline_and_edges`（`#[test]` L3555，函数 L3556），累计 32 → 33。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1133,6 +1134,21 @@ fn v615_ms_cap_u32_f64(ms: f64) -> f64 {
     }
 }
 
+/// v0.2.616：`epoch_secs_from_f64` 的秒时间戳 `u64::MAX` 封顶 `if ts >= u64::MAX as f64 { u64::MAX } else { ts as u64 }` 抽离。
+/// 有限值：`< u64::MAX as f64`（4294967296*4294967296 = 2^64）原值返回，`>=`（含 2^64 / 1e20 / f64::MAX）封顶
+/// `u64::MAX as f64`（`as u64` 饱和为 `u64::MAX`），与旧式逐位一致；NaN / ±Inf 回落 `0.0`（`as u64` 为 0，
+/// 与调用方旧守卫 `!ts.is_finite() || ts <= 0.0` 返回 0 同位）。
+fn v616_epoch_secs_cap(ts: f64) -> f64 {
+    if !ts.is_finite() {
+        return 0.0;
+    }
+    if ts >= u64::MAX as f64 {
+        u64::MAX as f64
+    } else {
+        ts
+    }
+}
+
 /// v0.2.601：Python 池导入时的国家→地域分类：`CN`（ASCII 大小写不敏感）归 `cn`，
 /// 空串归 `unknown`，其余归 `foreign`。与旧内联 if/else 链逐位一致（非空非 CN 含空白/多字节均 foreign）。
 fn v601_import_region(country: &str) -> &'static str {
@@ -1298,11 +1314,7 @@ fn epoch_secs_from_f64(ts: f64) -> u64 {
     if !ts.is_finite() || ts <= 0.0 {
         return 0;
     }
-    if ts >= u64::MAX as f64 {
-        u64::MAX
-    } else {
-        ts as u64
-    }
+    v616_epoch_secs_cap(ts) as u64
 }
 
 fn now_secs() -> u64 {
@@ -3537,5 +3549,53 @@ mod tests {
         // 端到端：经 latency_secs_to_ms 的常见输入不变。
         assert_eq!(latency_secs_to_ms(0.25), 250);
         assert_eq!(latency_secs_to_ms(1e12), u32::MAX);
+    }
+
+    // ---- v0.2.616：秒时间戳 u64::MAX 封顶抽离 v616_epoch_secs_cap ----
+    #[test]
+    fn v616_epoch_secs_cap_branches_match_inline_and_edges() {
+        use super::v616_epoch_secs_cap;
+
+        // 常规有限值：小于 u64::MAX as f64 (2^64) 原值返回。
+        assert_eq!(v616_epoch_secs_cap(0.0).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(-0.0).to_bits(), 0x8000_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(400.0).to_bits(), 0x4079_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(1_700_000_000.0).to_bits(), 0x41d9_54fc_4000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(1e12).to_bits(), 0x426d_1a94_a200_0000u64);
+        assert_eq!(v616_epoch_secs_cap(1.844674407370955e19).to_bits(), 0x43ef_ffff_ffff_ffffu64);
+        // 恰等 / 超过 2^64（含 1e20 / f64::MAX）：封顶 u64::MAX as f64（0x43f0...）。
+        assert_eq!(v616_epoch_secs_cap(1.8446744073709552e19).to_bits(), 0x43f0_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(1e20).to_bits(), 0x43f0_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(f64::MAX).to_bits(), 0x43f0_0000_0000_0000u64);
+        // 负数与极小正值原值返回。
+        assert_eq!(v616_epoch_secs_cap(-1.0).to_bits(), 0xbff0_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(f64::MIN).to_bits(), 0xffef_ffff_ffff_ffffu64);
+        assert_eq!(v616_epoch_secs_cap(f64::MIN_POSITIVE).to_bits(), 0x0010_0000_0000_0000u64);
+        // NaN / ±Inf 回落 0.0。
+        assert_eq!(v616_epoch_secs_cap(f64::NAN).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(f64::INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        assert_eq!(v616_epoch_secs_cap(f64::NEG_INFINITY).to_bits(), 0x0000_0000_0000_0000u64);
+        // 与旧内联式循环对照（有限值，不含会溢出的乘加）。
+        for &ts in &[
+            0.0_f64,
+            -0.0,
+            -1.0,
+            1.0,
+            400.0,
+            1_700_000_000.0,
+            1e12,
+            1.844674407370955e19,
+            1.8446744073709552e19,
+            1e20,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+        ] {
+            let old = if ts >= u64::MAX as f64 { u64::MAX as f64 } else { ts };
+            assert_eq!(v616_epoch_secs_cap(ts).to_bits(), old.to_bits(), "ts={ts}");
+        }
+        // 调用端：epoch_secs_from_f64 常规与溢出口径不变。
+        assert_eq!(epoch_secs_from_f64(1_700_000_000.0), 1_700_000_000);
+        assert_eq!(epoch_secs_from_f64(1e20), u64::MAX);
+        assert_eq!(epoch_secs_from_f64(f64::NAN), 0);
     }
 }
