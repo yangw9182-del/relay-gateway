@@ -198,9 +198,25 @@ pub async fn start_workbuddy_oauth(
         .map_err(|e| format!("WorkBuddy auth/state 响应解析失败 ({status}): {e}"))?;
     let data = v.get("data").unwrap_or(&v);
     let state = pick_str(data, &["state"]).ok_or_else(|| format!("缺少 state: {v}"))?;
+    let fallback = format!("{}/login?state={state}&platform={}", region.origin(), region.platform());
+    // v0.2.634：上游 authUrl 做协议/实体校验，异常值（非 http(s)、空、含空白、U+FFFD、`&amp;`）
+    // 回退到本地按 state 拼出的默认登录地址，避免把坏链接交给系统浏览器打出乱码页。
     let auth_url = pick_str(data, &["authUrl", "url", "loginUrl"])
-        .unwrap_or_else(|| format!("{}/login?state={state}&platform={}", region.origin(), region.platform()));
+        .filter(|u| v634_auth_url_ok(u))
+        .unwrap_or(fallback);
     Ok((state, auth_url))
+}
+
+/// v0.2.634：WorkBuddy 服务端返回的授权地址是否可直接交给系统浏览器打开。
+fn v634_auth_url_ok(u: &str) -> bool {
+    let s = u.trim();
+    if !(s.starts_with("http://") || s.starts_with("https://")) {
+        return false;
+    }
+    if s.len() < 12 || s.chars().any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control()) {
+        return false;
+    }
+    !s.contains("&amp;")
 }
 
 /// 轮询一次 WorkBuddy 登录状态；`Ok(None)` 表示用户尚未在浏览器完成授权。

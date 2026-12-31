@@ -289,8 +289,11 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", u])
+        // 不走 cmd /C start：cmd 会把授权 URL 里的 `&` 当成命令分隔符，导致
+        // Trae/Qoder/CodeArts 等带多参数的 OAuth 授权地址被截断，浏览器落到错误页。
+        // 直接用 explorer.exe 以 URL 协议打开，参数原样传给 ShellExecute，不做命令行再解析。
+        std::process::Command::new("explorer.exe")
+            .arg(u)
             .spawn()
             .map_err(|e| e.to_string())?;
     }

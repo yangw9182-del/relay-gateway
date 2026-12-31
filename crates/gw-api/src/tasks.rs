@@ -128,6 +128,7 @@ pub fn spawn_all(ctx: Ctx) {
     spawn_caps(ctx.clone());
     spawn_sub_refresh(ctx.clone());
     spawn_affinity_save();
+    spawn_sub_checkin_tick(ctx.clone());
     if checkin_auto_on() {
         spawn_checkin(ctx.clone());
     }
@@ -178,6 +179,38 @@ fn spawn_sub_refresh(ctx: Ctx) {
             tick.tick().await;
             if ctx.subs.any_enabled() {
                 ctx.subs.refresh_due_accounts(&ctx.http).await;
+            }
+        }
+    });
+}
+
+/// v0.2.634：订阅池随机签到后台循环（每 180s 一次）。
+///
+/// 与 `spawn_sub_refresh` 同节奏；仅当 `random_checkin.enabled` 开关打开时才会真正触发，
+/// 默认关闭 = 纯空转一次布尔判断，零网络开销。`GW_CHECKIN_AUTO` 仍保持缺省 OFF，不受影响。
+/// 用 `AtomicBool` 互斥，避免上一轮签到网络慢时新 tick 重叠执行。
+fn spawn_sub_checkin_tick(ctx: Ctx) {
+    static SUB_CHECKIN_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(180));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // 第一次 tick 立刻返回，跳过，等满一个周期后再跑（不抢启动流量）。
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if !ctx.random_checkin.is_enabled() || !ctx.subs.any_enabled() {
+                continue;
+            }
+            if SUB_CHECKIN_RUNNING
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                continue;
+            }
+            let ran = crate::admin::run_sub_checkins_for_tick(&ctx).await;
+            SUB_CHECKIN_RUNNING.store(false, Ordering::SeqCst);
+            if ran > 0 {
+                tracing::info!(ran, "订阅池随机签到 tick 完成");
             }
         }
     });

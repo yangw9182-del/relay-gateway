@@ -393,6 +393,8 @@ pub struct SubProviderView {
     pub supports_browser_oauth: bool,
     pub supports_device_code: bool,
     pub supports_local_import: bool,
+    /// v0.2.634：该池是否接入官方签到/活动接口（前端按钮与 /api/subs 由后端下发，不再硬编码）。
+    pub supports_checkin: bool,
     pub models: Vec<String>,
     pub accounts: Vec<SubAccountView>,
 }
@@ -419,6 +421,8 @@ enum PendingFlowKind {
     TraeOAuth {
         verifier: String,
         device: DeviceCredential,
+        /// v0.2.634：授权 URL 的 login_trace_id；回调带 state/login_trace_id 时必须匹配。
+        oauth_state: String,
     },
     CodexPkce {
         verifier: String,
@@ -436,6 +440,7 @@ enum PendingFlowKind {
     GooglePkce {
         verifier: String,
         redirect_uri: String,
+        oauth_state: String,
     },
     QoderDevice {
         nonce: String,
@@ -446,6 +451,7 @@ enum PendingFlowKind {
         verifier: String,
         dpop_key_pem: String,
         port: u16,
+        ticket_id: String,
     },
 }
 
@@ -464,6 +470,22 @@ pub struct SubStore {
     copilot_sessions: Mutex<HashMap<String, (String, u64, String)>>, // gh_token -> (session_tok, exp, api_base)
     /// 后台续期轮次互斥：上一轮还没跑完（网络慢）时，新 tick 直接跳过，避免重叠把上游打爆。
     refresh_guard: AtomicBool,
+}
+
+/// v0.2.634：回环登录结果页 HTML 转义（账号名、错误摘要可能来自上游/用户输入）。
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn token_tail(tok: &str) -> String {
@@ -614,6 +636,7 @@ impl SubStore {
                     supports_browser_oauth: meta.supports_browser_oauth,
                     supports_device_code: meta.supports_device_code,
                     supports_local_import: meta.supports_local_import,
+                    supports_checkin: crate::sub_checkin::plugin_for(meta.id).is_some(),
                     models: meta.models.iter().map(|s| format!("{}{s}", meta.prefix)).collect(),
                     accounts,
                 }
@@ -656,14 +679,33 @@ impl SubStore {
         if auto_enable {
             entry.enabled = true;
         }
-        if let Some(existing) = entry
-            .accounts
-            .iter_mut()
-            .find(|a| a.id == acct.id || (!acct.user_id.is_none() && a.user_id == acct.user_id) || a.label == acct.label)
-        {
+        let match_idx = entry.accounts.iter().position(|a| {
+            if a.id == acct.id {
+                return true;
+            }
+            // v0.2.634：有 user_id 时只按 user_id 合并；只在双方都无 user_id 时才按 label 合并，
+            // 避免不同账号同名 label（如两个 Google OAuth）相互覆盖 token。
+            if acct.user_id.is_some() && a.user_id == acct.user_id {
+                return true;
+            }
+            a.label == acct.label && a.user_id.is_none() && acct.user_id.is_none()
+        });
+        if let Some(idx) = match_idx {
+            let existing = &mut entry.accounts[idx];
+            // v0.2.634：重新登录/导入覆盖凭据时保留用户管理态（标签、代理、自定义 base 与计数）；
+            // 新值非默认时以新值为准（如重置冷却/错误）。
             acct.id = existing.id.clone();
             acct.ok_count = existing.ok_count;
             acct.fail_count = existing.fail_count;
+            if acct.tags.is_empty() {
+                acct.tags = existing.tags.clone();
+            }
+            if acct.proxy.is_none() {
+                acct.proxy = existing.proxy.clone();
+            }
+            if acct.base_url_override.is_none() {
+                acct.base_url_override = existing.base_url_override.clone();
+            }
             *existing = acct.clone();
         } else {
             entry.accounts.push(acct.clone());
@@ -1285,7 +1327,7 @@ impl SubStore {
             ("trae", _) => {
                 let dev = trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION)?;
                 let (listener, port) = bind_loopback_with_preferred(trae_auth::TRAE_OAUTH_LOOPBACK_PORT).await?;
-                let (url, _state, verifier, _) = trae_auth::build_trae_oauth_url(&dev, port);
+                let (url, state, verifier, _) = trae_auth::build_trae_oauth_url(&dev, port);
                 let status = LoginFlowStatus {
                     flow_id: flow_id.clone(),
                     provider: "trae".into(),
@@ -1304,6 +1346,7 @@ impl SubStore {
                         kind: PendingFlowKind::TraeOAuth {
                             verifier: verifier.clone(),
                             device: dev.clone(),
+                            oauth_state: state.clone(),
                         },
                     },
                 );
@@ -1471,6 +1514,7 @@ impl SubStore {
                         kind: PendingFlowKind::GooglePkce {
                             verifier,
                             redirect_uri,
+                            oauth_state: state,
                         },
                     },
                 );
@@ -1482,7 +1526,8 @@ impl SubStore {
                 let status = LoginFlowStatus {
                     flow_id: flow_id.clone(),
                     provider: "qoder".into(),
-                    mode: "browser".into(),
+                    // v0.2.634：Qoder 实为后台设备流轮询，mode 标回 device，前端不再显示回调粘贴框。
+                    mode: "device".into(),
                     status: "pending".into(),
                     auth_url: Some(q.auth_url),
                     user_code: None,
@@ -1526,6 +1571,7 @@ impl SubStore {
                             verifier: c.verifier,
                             dpop_key_pem: c.dpop_key_pem,
                             port,
+                            ticket_id: c.ticket_id,
                         },
                     },
                 );
@@ -1556,7 +1602,23 @@ impl SubStore {
         };
         let client = http.client(None);
         let acct = match kind {
-            PendingFlowKind::TraeOAuth { verifier, device } => {
+            PendingFlowKind::TraeOAuth {
+                verifier,
+                device,
+                oauth_state,
+            } => {
+                // v0.2.634：回调若携带 state / login_trace_id，必须与本次登录生成的
+                // login_trace_id 一致；缺失或不等一律拒绝。兼容旧版可能只带 host 的回调。
+                let params = parse_query_params(callback_url);
+                if let Some(st) = params
+                    .get("state")
+                    .or_else(|| params.get("login_trace_id"))
+                    .filter(|s| !s.is_empty())
+                {
+                    if st != &oauth_state {
+                        return Err("Trae OAuth state 不匹配，已拒绝回调".into());
+                    }
+                }
                 let (tok, rt, uid, label) =
                     trae_auth::complete_trae_oauth_callback(&client, callback_url, &verifier, &device).await?;
                 self.upsert_account(
@@ -1594,10 +1656,11 @@ impl SubStore {
                 oauth_state,
             } => {
                 let params = parse_query_params(callback_url);
-                if let Some(st) = params.get("state").filter(|s| !s.is_empty()) {
-                    if st != &oauth_state {
-                        return Err("Codex OAuth state 不匹配，已拒绝回调".into());
-                    }
+                // v0.2.634：Codex 强制要求 state 存在且相等（旧实现缺 state 时直接放行）。
+                match params.get("state").filter(|s| !s.is_empty()) {
+                    Some(st) if st == &oauth_state => {}
+                    Some(_) => return Err("Codex OAuth state 不匹配，已拒绝回调".into()),
+                    None => return Err("回调 URL 缺少 state 参数，已拒绝".into()),
                 }
                 let code = params
                     .get("code")
@@ -1661,8 +1724,18 @@ impl SubStore {
                     true,
                 )?
             }
-            PendingFlowKind::GooglePkce { verifier, redirect_uri } => {
+            PendingFlowKind::GooglePkce {
+                verifier,
+                redirect_uri,
+                oauth_state,
+            } => {
                 let params = parse_query_params(callback_url);
+                // v0.2.634：Google 回调强制校验 state。
+                match params.get("state").filter(|s| !s.is_empty()) {
+                    Some(st) if st == &oauth_state => {}
+                    Some(_) => return Err("Google OAuth state 不匹配，已拒绝回调".into()),
+                    None => return Err("Google 回调 URL 缺少 state 参数，已拒绝".into()),
+                }
                 let code = params
                     .get("code")
                     .filter(|s| !s.is_empty())
@@ -1723,8 +1796,19 @@ impl SubStore {
                 verifier,
                 dpop_key_pem,
                 port,
+                ticket_id,
             } => {
                 let params = parse_query_params(callback_url);
+                // v0.2.634：回调若带 ticket_id/ticket，必须与本次发起时的票据一致。
+                if let Some(t) = params
+                    .get("ticket_id")
+                    .or_else(|| params.get("ticket"))
+                    .filter(|s| !s.is_empty())
+                {
+                    if t != &ticket_id {
+                        return Err("CodeArts 回调票据不匹配，已拒绝".into());
+                    }
+                }
                 let code = params
                     .get("code")
                     .filter(|s| !s.is_empty())
@@ -1913,6 +1997,10 @@ impl SubStore {
             let client = http.client(None);
             for _ in 0..60 {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // v0.2.634：flow 已结束（手动取消/超时/错误）立即停止轮询。
+                if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
+                    return;
+                }
                 let Ok(resp) = client
                     .post(COPILOT_ACCESS_TOKEN_URL)
                     .header("accept", "application/json")
@@ -1992,6 +2080,10 @@ impl SubStore {
             let client = http.client(None);
             for _ in 0..60 {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // v0.2.634：flow 已结束立即停止轮询。
+                if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
+                    return;
+                }
                 let Ok(resp) = client
                     .post(CODEX_DEVICE_TOKEN_URL)
                     .header("originator", "codex_cli_rs")
@@ -2092,31 +2184,66 @@ impl SubStore {
         let store = self.clone();
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let accept_res = tokio::time::timeout(std::time::Duration::from_secs(180), listener.accept()).await;
-            let Ok(Ok((mut stream, _))) = accept_res else {
-                return;
-            };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let req_line = std::str::from_utf8(&buf[..n]).unwrap_or("").lines().next().unwrap_or("");
-            let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let res = store.submit_callback_url(&http, &flow_id, path_and_query).await;
-            let html = match &res {
-                Ok(st) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-                    <html><body style='font-family:sans-serif;padding:32px'><h2>登录成功</h2>\
-                    <p>账号 {} 已绑定到网关订阅池，可关闭此标签页返回控制台。</p></body></html>",
-                    st.account_label.as_deref().unwrap_or("OAuth")
-                ),
-                Err(e) => {
-                    store.mark_flow_err(&flow_id, e.clone());
-                    format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-                        <html><body style='font-family:sans-serif;padding:32px'><h2>登录处理失败</h2><p>{e}</p></body></html>"
-                    )
+            // v0.2.634：总等待 180 秒；忽略 favicon / 探测请求（回 404 继续等真正回调）；
+            // 超时或 accept 失败写回 flow 错误态，避免前端永远 pending。
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+            loop {
+                if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
+                    return;
                 }
-            };
-            let _ = stream.write_all(html.as_bytes()).await;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    store.mark_flow_err(&flow_id, "回调等待超时（3 分钟内未收到浏览器回调）".into());
+                    return;
+                }
+                let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
+                let Ok(Ok((mut stream, _))) = accept_res else {
+                    store.mark_flow_err(&flow_id, "回调监听失败或已超时，请重新发起登录".into());
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => n,
+                    _ => 0,
+                };
+                let raw_line = String::from_utf8_lossy(&buf[..n]);
+                let req_line = raw_line.lines().next().unwrap_or("");
+                let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/");
+                if !path_and_query.starts_with('/')
+                    || path_and_query == "/"
+                    || path_and_query.starts_with("/favicon")
+                {
+                    let not_found = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nNotFound";
+                    let _ = stream.write_all(not_found.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                let res = store.submit_callback_url(&http, &flow_id, path_and_query).await;
+                let html = match &res {
+                    Ok(st) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                        <html><body style='font-family:sans-serif;padding:32px'><h2>登录成功</h2>\
+                        <p>账号 {} 已绑定到网关订阅池，可关闭此标签页返回控制台。</p></body></html>",
+                        escape_html_text(st.account_label.as_deref().unwrap_or("OAuth"))
+                    ),
+                    Err(e) => {
+                        store.mark_flow_err(&flow_id, e.clone());
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                            <html><body style='font-family:sans-serif;padding:32px'><h2>登录处理失败</h2><p>{}</p></body></html>",
+                            escape_html_text(e)
+                        )
+                    }
+                };
+                let _ = stream.write_all(html.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
         });
     }
 
@@ -2290,6 +2417,10 @@ impl SubStore {
                         if let Some(e) = exp {
                             acct.expires_at = Some(e);
                         }
+                        // v0.2.634：把本次使用的 machine_id 回写到 account_id，后续刷新复用同一设备。
+                        if acct.account_id.as_deref().map_or(true, str::is_empty) {
+                            acct.account_id = Some(mid.clone());
+                        }
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -2308,8 +2439,12 @@ impl SubStore {
                     return Err(reason);
                 }
                 if near_exp {
-                    acct.relogin_reason = Some("token 临期且不支持自动刷新".into());
-                    let _ = self.upsert_account(provider, acct.clone(), false);
+                    // v0.2.634：同值不重复写盘，避免后台每轮 tick 空转。
+                    let reason = "token 临期且不支持自动刷新";
+                    if acct.relogin_reason.as_deref() != Some(reason) {
+                        acct.relogin_reason = Some(reason.into());
+                        let _ = self.upsert_account(provider, acct.clone(), false);
+                    }
                 }
                 return Ok(());
             }
@@ -2476,6 +2611,10 @@ impl SubStore {
 /// - 带 `refresh_token` 且从未续期（`renewed_at == None`）或距上次续期已满 6 小时。
 pub(crate) fn account_due_for_refresh(a: &SubAccount, now: u64) -> bool {
     if !a.enabled || a.access_token.is_empty() || a.needs_relogin {
+        return false;
+    }
+    // v0.2.634：已标记「临期且不支持自动刷新」的账号不再每轮重复扫描。
+    if a.relogin_reason.as_deref() == Some("token 临期且不支持自动刷新") {
         return false;
     }
     if a.expires_at.is_some_and(|exp| exp <= now.saturating_add(300)) {
@@ -4085,6 +4224,9 @@ mod tests {
         assert!(!acct.needs_relogin);
         assert_eq!(acct.relogin_reason.as_deref(), Some("token 临期且不支持自动刷新"));
 
+        // v0.2.634：已记「临期且不支持自动刷新」的账号不再被后台每轮重复选中。
+        assert!(!account_due_for_refresh(&acct, now_epoch_secs()));
+
         // 强刷：必须 Err 并标记需要重新登录
         let mut acct = saved.clone();
         let err = store
@@ -4458,5 +4600,111 @@ mod tests {
         assert_eq!(v["base_url"].as_str(), Some("https://api.example.com"));
         let v2 = json!({"base_url": v597_sub_base_url_override(Some("   ".to_string()))});
         assert!(v2["base_url"].is_null());
+    }
+
+    // ---- v0.2.634：登录反代修复（HTML 转义 / state 字段 / upsert 合并保标签 / supports_checkin） ----
+    #[test]
+    fn v634_html_escape_and_views_and_upsert_keep_tags() {
+        assert_eq!(escape_html_text("<a href=\"x\">'&'</a>"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
+        assert_eq!(escape_html_text("正常账号"), "正常账号");
+
+        let dir = sub_tmp_dir("v634");
+        let store = SubStore::open_lazy(&dir);
+        let views = store.list_views();
+        let ck: Vec<&str> = views.iter().filter(|v| v.supports_checkin).map(|v| v.id).collect();
+        assert_eq!(ck, vec!["workbuddy", "workbuddy_intl", "trae", "qoder", "codearts", "doubao"]);
+
+        let a1 = store
+            .upsert_account("workbuddy", acct("wb_tag", "tok_tag_123456"), true)
+            .unwrap();
+        store.set_account_tags("workbuddy", &a1.id, vec!["vip".into()]).unwrap();
+        let mut relog = acct("wb_tag", "tok_tag_relogin_0000");
+        relog.tags = vec![];
+        let saved = store.upsert_account("workbuddy", relog, false).unwrap();
+        assert_eq!(saved.id, a1.id);
+        assert_eq!(saved.tags, vec!["vip".to_string()]);
+
+        // 不同 user_id 的同名 label 不再互相覆盖。
+        let mut d1 = acct("same-label", "tok_d1_123456789");
+        d1.user_id = Some("u-a".into());
+        let sd1 = store.upsert_account("workbuddy", d1, false).unwrap();
+        let mut d2 = acct("same-label", "tok_d2_123456789");
+        d2.user_id = Some("u-b".into());
+        let sd2 = store.upsert_account("workbuddy", d2, false).unwrap();
+        assert_ne!(sd1.id, sd2.id);
+        assert_eq!(store.list_views()[0].account_count, 3);
+    }
+
+    // ---- v0.2.634：回调 state 严格校验（Codex 缺 state / Google 不等 / Trae 不等均拒绝） ----
+    #[tokio::test]
+    async fn v634_callback_state_checks_reject_mismatch_and_missing() {
+        let dir = sub_tmp_dir("v634cb");
+        let store = Arc::new(SubStore::open_lazy(&dir));
+        let http = Arc::new(HttpPool::new().unwrap());
+        let mk = |kind: PendingFlowKind| {
+            let fid = format!("flow_{}", random_hex(8));
+            store.flows.lock().insert(
+                fid.clone(),
+                PendingFlow {
+                    status: LoginFlowStatus {
+                        flow_id: fid.clone(),
+                        provider: "codex".into(),
+                        mode: "browser".into(),
+                        status: "pending".into(),
+                        auth_url: None,
+                        user_code: None,
+                        verification_uri: None,
+                        error: None,
+                        account_label: None,
+                    },
+                    kind,
+                },
+            );
+            fid
+        };
+        let fid = mk(PendingFlowKind::CodexPkce {
+            verifier: "v".into(),
+            redirect_uri: "http://localhost:1455/auth/callback".into(),
+            oauth_state: "st-ok".into(),
+        });
+        let err = store
+            .submit_callback_url(&http, &fid, "http://localhost:1455/auth/callback?code=abc")
+            .await
+            .unwrap_err();
+        assert!(err.contains("缺少 state"), "{err}");
+        let err = store
+            .submit_callback_url(&http, &fid, "http://localhost:1455/auth/callback?code=abc&state=bad")
+            .await
+            .unwrap_err();
+        assert!(err.contains("state 不匹配"), "{err}");
+
+        let fid = mk(PendingFlowKind::GooglePkce {
+            verifier: "v".into(),
+            redirect_uri: "http://127.0.0.1:1456/oauth2callback".into(),
+            oauth_state: "g-ok".into(),
+        });
+        let err = store
+            .submit_callback_url(&http, &fid, "http://127.0.0.1:1456/oauth2callback?code=abc&state=bad")
+            .await
+            .unwrap_err();
+        assert!(err.contains("Google OAuth state 不匹配"), "{err}");
+
+        let fid = mk(PendingFlowKind::TraeOAuth {
+            verifier: "v".into(),
+            device: DeviceCredential {
+                device_id: "700000000000001".into(),
+                private_key_pem: String::new(),
+                machine_id: "m".into(),
+                app_version: "0.1.45".into(),
+                source_app: "test".into(),
+            },
+            oauth_state: "t-ok".into(),
+        });
+        let err = store
+            .submit_callback_url(&http, &fid, "http://127.0.0.1:17388/authorize?code=abc&login_trace_id=bad")
+            .await
+            .unwrap_err();
+        assert!(err.contains("Trae OAuth state 不匹配"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

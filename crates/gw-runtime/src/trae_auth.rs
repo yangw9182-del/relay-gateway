@@ -494,7 +494,41 @@ pub fn url_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    // v0.2.634：解码后若不是合法 UTF-8（如 `%E4%ZZ` 截断序列），旧实现走
+    // `from_utf8_lossy` 会产出 U+FFFD 乱码并原样写进回环页/错误提示。这里改为把
+    // 非法字节按 `%XX` 原样还原，不再生成替换字符；合法 UTF-8 解码结果不变。
+    match String::from_utf8(out) {
+        Ok(t) => t,
+        Err(e) => {
+            let bytes = e.into_bytes();
+            let mut res = String::with_capacity(bytes.len() + 8);
+            let mut rest: &[u8] = &bytes;
+            while !rest.is_empty() {
+                match std::str::from_utf8(rest) {
+                    Ok(valid) => {
+                        res.push_str(valid);
+                        break;
+                    }
+                    Err(err) => {
+                        let ok = err.valid_up_to();
+                        if ok > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&rest[..ok]) {
+                                res.push_str(valid);
+                            }
+                        }
+                        let bad = err.error_len().unwrap_or(rest.len() - ok);
+                        for b in &rest[ok..ok + bad] {
+                            res.push('%');
+                            res.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                            res.push(char::from_digit((b & 0xF) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                        }
+                        rest = &rest[ok + bad..];
+                    }
+                }
+            }
+            res
+        }
+    }
 }
 
 pub fn parse_query_params(raw_url_or_query: &str) -> HashMap<String, String> {
@@ -533,8 +567,9 @@ pub fn build_trae_oauth_url(cred: &DeviceCredential, redirect_port: u16) -> (Str
         &x_app_type=stable&code_challenge={challenge}&code_challenge_method=S256&channel_name=common",
         cid = TRAE_OAUTH_CLIENT_ID,
         redir = url_encode(&redirect_uri),
-        mid = cred.machine_id,
-        did = cred.device_id,
+        // v0.2.634：设备字段含空白/特殊字符时也做百分号编码，避免授权 URL 被截断或解析错位。
+        mid = url_encode(&cred.machine_id),
+        did = url_encode(&cred.device_id),
     );
     (url, state, verifier, redirect_uri)
 }

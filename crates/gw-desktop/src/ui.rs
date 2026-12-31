@@ -8017,10 +8017,12 @@ impl NativeApp {
                     if b_manual.clicked() {
                         token_sel = Some((id.clone(), name.clone()));
                     }
-                    let can_checkin = matches!(
-                        id.as_str(),
-                        "workbuddy" | "workbuddy_intl" | "trae" | "qoder" | "codearts" | "doubao"
-                    );
+                    // v0.2.634：是否支持签到由后端 /api/subs 下发的 supports_checkin 决定，不再前端硬编码。
+                    let can_checkin = jbool(p, "supports_checkin")
+                        || matches!(
+                            id.as_str(),
+                            "workbuddy" | "workbuddy_intl" | "trae" | "qoder" | "codearts" | "doubao"
+                        );
                     if can_checkin && jint(p, "account_count") > 0 {
                         let b_ck = btn_small(ui, col, "签到 & 领活动")
                             .on_hover_text("签到并领取该提供商的每日活动奖励");

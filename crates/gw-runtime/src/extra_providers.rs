@@ -1281,12 +1281,24 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     Err("未在豆包桌面端检测到已登录的 sessionid，请先登录后导入 Cookie".into())
 }
 
-pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Value, String> {
-    let cookie = if cookie_str.contains('=') {
-        cookie_str.trim().to_string()
+/// 豆包接口响应体上限：签到/额度正常只有几 KB，1 MiB 足够宽裕，防止异常回包撑爆内存。
+const DOUBAO_BODY_LIMIT: usize = 1024 * 1024;
+
+/// v0.2.634：归一豆包 Cookie；空串/纯空白直接拒绝，不再把空值拼成 `sessionid=` 发上游。
+fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
+    let raw = cookie_str.trim();
+    if raw.is_empty() {
+        return Err("豆包 Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）或先用本机导入".into());
+    }
+    Ok(if raw.contains('=') {
+        raw.to_string()
     } else {
-        format!("sessionid={}", cookie_str.trim())
-    };
+        format!("sessionid={raw}")
+    })
+}
+
+pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Value, String> {
+    let cookie = doubao_cookie_norm(cookie_str)?;
     let resp = client
         .post(DOUBAO_QUOTA_URL)
         .header("Cookie", cookie)
@@ -1297,16 +1309,31 @@ pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Val
         .await
         .map_err(|e| format!("豆包额度请求失败: {e}"))?;
     let st = resp.status();
-    let v: Value = resp.json().await.map_err(|e| format!("豆包额度响应解析失败 ({st}): {e}"))?;
+    // v0.2.634：限长读取，避免异常回包无限增长。
+    let raw = crate::upstream::read_limited(resp, DOUBAO_BODY_LIMIT).await;
+    let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("豆包额度响应解析失败 ({st}): {e}"))?;
+    if !st.is_success() {
+        return Err(format!("豆包额度查询失败 (HTTP {}): {}", st.as_u16(), doubao_body_summary(&v)));
+    }
     Ok(v)
 }
 
+/// v0.2.634：从豆包响应 JSON 提炼一段简短摘要（优先 msg/message，其次原文截断）。
+fn doubao_body_summary(v: &Value) -> String {
+    for key in ["msg", "message", "error_msg", "status_msg"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return s.chars().take(160).collect();
+        }
+    }
+    if let Some(s) = v.get("raw").and_then(Value::as_str) {
+        return s.trim().chars().take(160).collect();
+    }
+    let s = v.to_string();
+    s.chars().take(160).collect()
+}
+
 pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Value, String> {
-    let cookie = if cookie_str.contains('=') {
-        cookie_str.trim().to_string()
-    } else {
-        format!("sessionid={}", cookie_str.trim())
-    };
+    let cookie = doubao_cookie_norm(cookie_str)?;
     let resp = client
         .post(DOUBAO_CHECKIN_URL)
         .header("Cookie", cookie)
@@ -1318,8 +1345,14 @@ pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Val
         .await
         .map_err(|e| format!("豆包签到请求失败: {e}"))?;
     let st = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    // v0.2.634：限长读取；非 2xx（含 401 登录态失效、5xx 上游异常）直接报错，
+    // 不再把错误响应当成 Ok 让上层恒判成功。
+    let raw = crate::upstream::read_limited(resp, DOUBAO_BODY_LIMIT).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
     let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
+    if !st.is_success() {
+        return Err(format!("豆包签到失败 (HTTP {}): {}", st.as_u16(), doubao_body_summary(&body)));
+    }
     Ok(json!({ "status": st.as_u16(), "body": body }))
 }
 

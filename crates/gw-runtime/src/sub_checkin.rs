@@ -1454,18 +1454,20 @@ pub async fn run_account_checkin_and_activities(
         "codearts" => run_codearts(client, acct, cfg).await,
         "doubao" => match doubao_run_checkin(client, &acct.access_token).await {
             Ok(v) => {
-                let msg = v.to_string();
+                // v0.2.634：按响应体业务码/文案判定 success / already / fail，不再恒判成功。
+                let (status, msg) = v634_doubao_checkin_verdict(&v);
                 let risk = crate::random_checkin::looks_like_risk_control(&msg);
+                let needs_refresh = v.get("status").and_then(Value::as_u64) == Some(401);
                 AccountCheckinResult {
                     provider: "doubao".into(),
                     account_id: acct.id.clone(),
                     account: acct.label.clone(),
-                    status: "success".into(),
+                    status: status.to_string(),
                     message: msg,
                     reward: None,
                     activities: Vec::new(),
                     risk_control: risk,
-                    needs_refresh: false,
+                    needs_refresh,
                 }
             }
             Err(e) => AccountCheckinResult {
@@ -1492,6 +1494,33 @@ pub async fn run_account_checkin_and_activities(
             needs_refresh: false,
         },
     }
+}
+
+/// v0.2.634：按豆包签到响应体判定结果 `(status, message)`，不再恒判 success。
+///
+/// 判定顺序：
+/// 1. 业务码非 0（`code`/`status_code`/`err_no`/`error_code` 任一为数字且非 0）或
+///    `success == false` → fail；
+/// 2. 文案含已签到/已领取/已完成类关键词 → already；
+/// 3. 其余 2xx 且无错误码 → success。
+fn v634_doubao_checkin_verdict(v: &Value) -> (&'static str, String) {
+    let body = v.get("body").unwrap_or(v);
+    let msg = body.to_string();
+    let lowered = msg.to_ascii_lowercase();
+    let bad_code = ["code", "status_code", "err_no", "error_code"].iter().any(|k| {
+        body.get(*k)
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n != 0)
+    });
+    let success_false = body.get("success").and_then(Value::as_bool) == Some(false);
+    if bad_code || success_false {
+        return ("fail", msg);
+    }
+    let already_words = ["已签到", "已领取", "已完成", "重复签到", "already", "今日已", "已参与"];
+    if already_words.iter().any(|w| lowered.contains(*w)) {
+        return ("already", msg);
+    }
+    ("success", msg)
 }
 
 #[cfg(test)]
@@ -2163,5 +2192,18 @@ mod tests {
         assert_eq!(v585_jitter_delay(u64::MAX, 900, 900), u64::MAX);
         // MAX + (5 % 3=2) 饱和到 u64::MAX。
         assert_eq!(v585_jitter_delay(u64::MAX, 3, 5), u64::MAX);
+    }
+
+    // ---- v0.2.634：豆包签到响应判定（业务码 / 已签到 / 正常） ----
+    #[test]
+    fn v634_doubao_checkin_verdict_reads_code_and_already_words() {
+        let ok = json!({"status": 200, "body": {"code": 0, "msg": "ok"}});
+        assert_eq!(v634_doubao_checkin_verdict(&ok).0, "success");
+        let already = json!({"status": 200, "body": {"code": 0, "msg": "今日已签到"}});
+        assert_eq!(v634_doubao_checkin_verdict(&already).0, "already");
+        let bad = json!({"status": 200, "body": {"code": 1001, "msg": "未登录"}});
+        assert_eq!(v634_doubao_checkin_verdict(&bad).0, "fail");
+        let false_ok = json!({"status": 200, "body": {"success": false}});
+        assert_eq!(v634_doubao_checkin_verdict(&false_ok).0, "fail");
     }
 }

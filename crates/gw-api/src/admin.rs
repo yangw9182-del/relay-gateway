@@ -5460,6 +5460,10 @@ pub async fn subs_import_local(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let provider = match clean_sub_provider(&provider) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_import", e),
+    };
     match ctx.subs.import_local(&provider) {
         Ok(list) => Json(json!({
             "ok": true,
@@ -5996,22 +6000,49 @@ pub async fn subs_decode_jwt(
 
 #[derive(Deserialize)]
 pub struct DoubaoCookieBody {
-    pub cookie: String,
+    /// v0.2.634：cookie 改为可选并带 default，缺字段时不再由 axum 抛 422 `missing field cookie`。
+    #[serde(default)]
+    pub cookie: Option<String>,
 }
 
 pub async fn subs_doubao_action(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
     Path(action): Path<String>,
-    Json(body): Json<DoubaoCookieBody>,
+    body_opt: Option<Json<DoubaoCookieBody>>,
 ) -> Response {
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let action = action.trim().to_ascii_lowercase();
+    if action == "login" {
+        // 旧前端/探测把 doubao 当 browser 登录入口；明确说明仅支持本机/Cookie 导入。
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "subs_login",
+            "豆包不支持浏览器/设备登录，请使用「本机一键导入」或「粘贴 Cookie 导入」",
+        );
+    }
+    let cookie = body_opt
+        .and_then(|b| b.0.cookie)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if action == "checkin" && cookie.is_none() {
+        // v0.2.634：旧 React 面板 / 桌面端发 `{}` 时走账号池签到（Cookie 已存于订阅池账号）。
+        let empty = SubCheckinBody::default();
+        return run_sub_checkin_core(&ctx, "doubao", empty).await;
+    }
+    let Some(cookie) = cookie else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "doubao",
+            "Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）",
+        );
+    };
     let client = ctx.http.client(None);
     let res = match action.as_str() {
-        "quota" => gw_runtime::extra_providers::doubao_query_quota(&client, &body.cookie).await,
-        "checkin" => gw_runtime::extra_providers::doubao_run_checkin(&client, &body.cookie).await,
+        "quota" => gw_runtime::extra_providers::doubao_query_quota(&client, &cookie).await,
+        "checkin" => gw_runtime::extra_providers::doubao_run_checkin(&client, &cookie).await,
         _ => return api_error(StatusCode::BAD_REQUEST, "doubao", "未知动作，仅支持 quota|checkin"),
     };
     match res {
@@ -6028,7 +6059,8 @@ pub async fn checkin_random_status(State(ctx): State<Ctx>, headers: HeaderMap) -
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let snap = ctx.subs.export_snapshot();
     let mut plans = serde_json::Map::new();
-    for pid in ["trae", "workbuddy", "workbuddy_intl", "qoder", "codearts", "doubao"] {
+    // v0.2.634：遍历 sub_checkin 插件表，不再硬编码 provider 列表。
+    for pid in gw_runtime::sub_checkin::plugin_ids() {
         if let Some(p) = snap.providers.get(pid) {
             let uids: Vec<String> = p.accounts.iter().map(|a| a.id.clone()).collect();
             if !uids.is_empty() {
@@ -6091,7 +6123,10 @@ async fn execute_sub_checkin_one(
             let _ = ctx.subs.upsert_account("trae", acct.clone(), false);
         }
     }
-    let _ = ctx.subs.ensure_valid_token(&ctx.http, pid, acct, false).await;
+    // v0.2.634：刷新失败不直接阻断——账号可能仍有尚未过期的 access_token，继续用现有令牌签到。
+    if let Err(e) = ctx.subs.ensure_valid_token(&ctx.http, pid, acct, false).await {
+        tracing::debug!(provider = pid, account = %acct.id, error = %e, "签到前刷新令牌失败，继续使用现有令牌");
+    }
     let client = ctx.http.client(acct.proxy.as_deref());
     let mut res = gw_runtime::sub_checkin::run_account_checkin_and_activities(
         &client,
@@ -6174,7 +6209,8 @@ pub async fn checkin_random_save_or_run(
                 continue;
             }
             if !force_now {
-                if let Some(reason) = ctx.random_checkin.should_skip_now(pid, &a.id, &uids, false) {
+                // v0.2.634：非强制触发时遵守随机排期窗口（旧实现传 false 导致窗口形同虚设）。
+                if let Some(reason) = ctx.random_checkin.should_skip_now(pid, &a.id, &uids, true) {
                     results.push(json!({
                         "provider": pid,
                         "account_id": a.id,
@@ -6195,6 +6231,51 @@ pub async fn checkin_random_save_or_run(
         }
     }
     Json(json!({"ok": true, "results": results})).into_response()
+}
+
+/// v0.2.634：订阅池随机签到后台 tick（由 tasks.rs 每 180s 调用）。
+///
+/// - 仅 `random_checkin.enabled` 打开时动作（默认关 = 零开销，不碰 `GW_CHECKIN_AUTO`）；
+/// - 仅签 `sub_checkin` 插件表内、账号启用的池，遵守随机排期窗口与当日已签/冷却跳过；
+/// - 返回本轮真正执行的签到条数，便于日志观察。
+pub(crate) async fn run_sub_checkins_for_tick(ctx: &Ctx) -> usize {
+    if !ctx.random_checkin.is_enabled() {
+        return 0;
+    }
+    let cfg = ctx.random_checkin.get();
+    if !cfg.enabled {
+        return 0;
+    }
+    let act_cfg = gw_runtime::sub_checkin::CheckinActivitiesConfig {
+        wb_travel: cfg.wb_travel,
+        wb_lottery: cfg.wb_lottery,
+        wb_tasks: cfg.wb_tasks,
+        include_activities: cfg.include_activities,
+    };
+    let snap = ctx.subs.export_snapshot();
+    let mut ran = 0usize;
+    for pid in gw_runtime::sub_checkin::plugin_ids() {
+        let Some(p) = snap.providers.get(pid) else {
+            continue;
+        };
+        if !p.enabled {
+            continue;
+        }
+        let uids: Vec<String> = p.accounts.iter().map(|a| a.id.clone()).collect();
+        for mut a in p.accounts.clone() {
+            if !a.enabled || a.access_token.trim().is_empty() {
+                continue;
+            }
+            if ctx.random_checkin.should_skip_now(pid, &a.id, &uids, true).is_some() {
+                continue;
+            }
+            let res = execute_sub_checkin_one(ctx, pid, &mut a, &act_cfg).await;
+            tracing::debug!(provider = pid, account = %a.id, status = %res.status, "订阅池随机签到 tick 完成");
+            ran += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        }
+    }
+    ran
 }
 
 #[derive(Deserialize, Default)]
@@ -6220,7 +6301,16 @@ pub async fn subs_run_checkin(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    let provider = match clean_sub_provider(&provider) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_checkin", e),
+    };
     let body = body_opt.map(|b| b.0).unwrap_or_default();
+    run_sub_checkin_core(&ctx, &provider, body).await
+}
+
+/// v0.2.634：单 provider 订阅账号池签到核心（/api/subs/{p}/checkin 与豆包缺 cookie 回落共用）。
+async fn run_sub_checkin_core(ctx: &Ctx, provider: &str, body: SubCheckinBody) -> Response {
     let cfg = ctx.random_checkin.get();
     let act_cfg = gw_runtime::sub_checkin::CheckinActivitiesConfig {
         wb_travel: body.wb_travel.unwrap_or(cfg.wb_travel),
@@ -6229,7 +6319,7 @@ pub async fn subs_run_checkin(
         include_activities: body.include_activities.unwrap_or(cfg.include_activities),
     };
     let snap = ctx.subs.export_snapshot();
-    let Some(p) = snap.providers.get(&provider) else {
+    let Some(p) = snap.providers.get(provider) else {
         return Json(json!({
             "ok": true,
             "provider": provider,
@@ -6243,12 +6333,13 @@ pub async fn subs_run_checkin(
     let mut failures: Vec<String> = Vec::new();
     let mut first = true;
     for mut a in p.accounts.clone() {
+        if !a.enabled {
+            continue;
+        }
         if let Some(ref target_id) = body.account_id {
             if &a.id != target_id {
                 continue;
             }
-        } else if !a.enabled {
-            continue;
         }
         if a.access_token.trim().is_empty() {
             continue;
@@ -6257,7 +6348,7 @@ pub async fn subs_run_checkin(
             tokio::time::sleep(std::time::Duration::from_millis(650)).await;
         }
         first = false;
-        let res = execute_sub_checkin_one(&ctx, &provider, &mut a, &act_cfg).await;
+        let res = execute_sub_checkin_one(ctx, provider, &mut a, &act_cfg).await;
         match res.status.as_str() {
             "success" => ok_n += 1,
             "already" => already_n += 1,
@@ -6276,7 +6367,7 @@ pub async fn subs_run_checkin(
     let notifier = ctx.http.client(None);
     let sent = ctx
         .ops_ext
-        .notify_checkin_summary(&notifier, &provider, ok_n, already_n, skip_n, fail_n, &failures)
+        .notify_checkin_summary(&notifier, provider, ok_n, already_n, skip_n, fail_n, &failures)
         .await;
     Json(json!({
         "ok": true,
@@ -7205,11 +7296,17 @@ pub async fn checkin_plugins(State(ctx): State<Ctx>, headers: HeaderMap) -> Resp
     let items: Vec<Value> = gw_runtime::sub_checkin::CHECKIN_PLUGINS
         .iter()
         .map(|p| {
-            let (accounts, enabled) = snap
+            let (accounts, enabled, ready_accounts) = snap
                 .providers
                 .get(p.id)
-                .map(|v| (v.accounts.len(), v.enabled))
-                .unwrap_or((0, false));
+                .map(|v| {
+                    (
+                        v.accounts.len(),
+                        v.enabled,
+                        v.accounts.iter().filter(|a| a.enabled && !a.access_token.trim().is_empty()).count(),
+                    )
+                })
+                .unwrap_or((0, false, 0));
             json!({
                 "id": p.id,
                 "label": p.label,
@@ -7218,7 +7315,8 @@ pub async fn checkin_plugins(State(ctx): State<Ctx>, headers: HeaderMap) -> Resp
                 "note": p.note,
                 "accounts": accounts,
                 "provider_enabled": enabled,
-                "plugin_ready": accounts > 0,
+                // v0.2.634：只有池启用且至少有一个启用并带令牌的账号，才算真正可签到。
+                "plugin_ready": enabled && ready_accounts > 0,
             })
         })
         .collect();
@@ -7619,7 +7717,17 @@ fn market_page_serve(ctx: &Ctx, package: &str, rel: &str) -> Response {
         );
     };
     if mime.starts_with("text/html") {
-        let html = String::from_utf8_lossy(&bytes);
+        // v0.2.634：页面 HTML 必须严格 UTF-8；旧实现 from_utf8_lossy 会把 GBK 等坏页面变成满屏 U+FFFD。
+        let html = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "plugin_market",
+                    "页面插件 HTML 不是有效 UTF-8 编码，已拒绝渲染以免乱码",
+                );
+            }
+        };
         let entry = ctx.plugin_market.page_entry(package).unwrap_or_default();
         let base_dir = match entry.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => format!("{dir}/"),
