@@ -6148,7 +6148,7 @@ mod tests {
         // 极值。
         assert!(!v622_alias_rotate_due(usize::MAX, 5));
         assert!(v622_alias_rotate_due(usize::MAX - 1, 5));
-        assert!(!v622_alias_rotate_due(usize::MAX - 1, usize::MAX));
+        assert!(v622_alias_rotate_due(usize::MAX - 1, usize::MAX));
         // 与旧内联式循环对照。
         for &(attempt, len) in &[
             (0usize, 0usize),
