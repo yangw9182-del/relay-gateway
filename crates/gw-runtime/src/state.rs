@@ -3679,7 +3679,7 @@ mod tests {
             cases += 1;
         }
         assert_eq!(cases, 11);
-        assert_eq!(hits, 7);
+        assert_eq!(hits, 6);
         // 连续区间 0..=9 循环对照：仅 5..=9 共 5 个触发中级摘除。
         let mut mid_low = 0usize;
         for cf in 0u32..=9 {
@@ -3690,7 +3690,7 @@ mod tests {
             }
         }
         assert_eq!(mid_low, 5);
-        // 旧分级分支对照：`cf >= 8` 先硬摘除，否则 `cf >= 5` 中级摘除；9 组中硬 3、中 2、都不 4。
+        // 旧分级分支对照：`cf >= 8` 先硬摘除，否则 `cf >= 5` 中级摘除；9 组中硬 4、中 3、都不 2。
         let rows = [0u32, 4, 5, 6, 7, 8, 9, u32::MAX - 1, u32::MAX];
         let mut hard = 0usize;
         let mut mid = 0usize;
@@ -3708,8 +3708,8 @@ mod tests {
                 none += 1;
             }
         }
-        assert_eq!(hard, 3);
-        assert_eq!(mid, 2);
-        assert_eq!(none, 4);
+        assert_eq!(hard, 4);
+        assert_eq!(mid, 3);
+        assert_eq!(none, 2);
     }
 }
