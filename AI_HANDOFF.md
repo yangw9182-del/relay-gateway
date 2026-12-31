@@ -71874,3 +71874,54 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 本机未执行任何 cargo（用户 2026-12-27 00:53 铁律）；编译与测试由云端 CI run `52962014714` 完成（以 CI 日志为准）。
 - 截图 `screen286.png`（419332 B，1891x1010，登录反代页顶部，Rust 引擎在线 v0.2.636，运行 11 分 05 秒，标题与副标题中文渲染正常，左侧导航与第三方 Provider 插件列表无乱码，已收回托盘）。
 - 回滚：恢复工作树到 v0.2.635 回填提交 `b3b81955bbe4c2862150be2d91c53bbf967acfbe` 即可整体撤销本轮。
+
+## 4.740 v0.2.637：第 141 轮 — 修复桌面端 open_external 打开默认浏览器（ShellExecuteW）+ 焦点环 / 胶囊投影 / 统计值混色常量抽离 + 后端当日配额与假成功冷却纯函数
+
+### 4.740.1 背景
+
+- 用户反馈：在桌面端点「登录」打开的却是文件管理器。排查确认 crates/gw-desktop/src/main.rs 的 open_external 在 Windows 下用 explorer.exe 传 URL，本机实测该方式只会聚焦或弹出文件资源管理器窗口，不会打开默认浏览器（注册表 http/https 的 UserChoice ProgId 为 ChromeHTML，但 explorer.exe 不消费该关联）。本轮优先修复该缺陷，并延续第 140 轮的图表 / 子页面常量抽离与后端纯函数加固。
+- 并行派 A（图表 / 总览：ovcharts.rs 与 ovmods.rs）、B（子页面 / 组件：ui.rs 与 ovmods/extra.rs）、C（后端：gw-api 与 gw-runtime 纯函数）三个子智能体，文件所有权互不重叠；主会话直接修改 gw-desktop/src/main.rs。
+- 本轮延续既有约束：不新增常驻 request_repaint、不新增 egui::Id::new、不新增 animate_bool_with_time、保留 19 套主题 ID 与既有 tooltip / 布局尺寸语义；后端不触碰 sub_relay.rs、ecosystem.rs、gw-runtime lib.rs / upstream.rs / pace.rs、gw-api app.rs 与 desktop/ 旧 React 面板；本机不跑任何 cargo，编译测试与打包全部由云端 GitHub Actions CI 完成。
+
+### 4.740.2 改动
+
+- **主会话修复（crates/gw-desktop/src/main.rs，L290-316）**：open_external 的 #[cfg(windows)] 分支不再用 std::process::Command::new(explorer.exe).arg(u)，改为函数内 use windows_sys::Win32::UI::Shell::ShellExecuteW 与 Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL，把 url 以 UTF-16 宽字符串（追加 NUL）原样作为 lpFile、lpOperation 为 open 传入 ShellExecuteW，走系统 UserChoice 协议关联打开默认浏览器，不经过 cmd 解析（& 与 % 不会被截断）；返回值 (r as isize) <= 32 时返回 Err（无法打开默认浏览器）；保留 http/https 前缀校验与 #[cfg(not(windows))] 的 xdg-open 分支。open_config_dir 仍用 explorer.exe 打开目录，保持不变。该修复由桌面端「登录」「浏览器 OAuth 登录」「Device Code 授权」「打开验证页」「打开 Web 面板」「打开页面」等所有经 open_external 的入口共用。已核实 gw-desktop Cargo.toml 的 windows-sys 0.61 已启用 Win32_UI_Shell 与 Win32_UI_WindowsAndMessaging，ShellExecuteW 签名与 SW_SHOWNORMAL 类型匹配。
+- **A 图表 / 总览（crates/gw-desktop/src/ui/ovcharts.rs、crates/gw-desktop/src/ui/ovmods.rs）**：
+  - ovcharts.rs：新增 fn v637_stat_value_mix_k(dark: bool) -> f32，深色 0.30f32、浅色 0.45f32（位型 0x3e99999a / 0x3ee66666），替换 L1495、L1553 两处 stat_strip 读数条数值文字混色；新增 fn v637_vbar_pill_mix_k(dark: bool) -> f32，深色 0.16f32、浅色 0.10f32（位型 0x3e23d70a / 0x3dcccccd），替换 L2707、L2949、L2950 三处 vbar 悬浮胶囊底、气泡尖角与气泡底混色；新增测试 v637_stat_value_mix_k_branches、v637_vbar_pill_mix_k_branches（各含两分支位型、循环对照旧内联、is_finite 与稳定调用，函数体内显式 use super），测试数 177 -> 179；模块文档 L9-15 补 v0.2.637。
+  - ovmods.rs：新增 fn v637_pill_shadow_a(dark: bool) -> f32，深色 0.34f32、浅色 0.10f32（位型 0x3eae147b / 0x3dcccccd），替换 L974、1223、1249、1272、3820、4804 六处 head_pill、hero 三枚胶囊、traffic 与 ops 模式轨投影 alpha；新增 fn v637_mode_track_edge_a(dark: bool) -> f32，深色 0.88f32、浅色 0.84f32（位型 0x3f6147ae / 0x3f570a3d），替换 L3823、L4808 两处模式轨外框描边 alpha；新增测试 v637_pill_shadow_a_branches、v637_mode_track_edge_a_branches，测试数 174 -> 176；模块文档 L9-15 补 v0.2.637。
+  - 两文件未新增顶层 use、egui::Id::new、request_repaint、animate_bool_with_time；渲染结果逐位一致。
+- **B 子页面 / 组件（crates/gw-desktop/src/ui.rs、crates/gw-desktop/src/ui/ovmods/extra.rs）**：
+  - ui.rs：新增 fn v637_focus_ring_a(dark: bool) -> f32，深色 0.20_f32、浅色 0.13_f32（位型 0x3e4ccccd / 0x3e051eb8），替换 L5238、L5378、L5461 三处 search_box / text_input / text_area 聚焦主描边；新增 fn v637_focus_ring2_a(dark: bool) -> f32，深色 0.09_f32、浅色 0.06_f32（位型 0x3db851ec / 0x3d75c28f），替换 L2024、L2047 两处 top_bar 与 L5239、L5379、L5462 三处聚焦次描边；函数定义在 L13256-13268，新增测试 v637_focus_ring_a_branches（L16695-16714，12 条断言，函数体内显式 use super），测试数 151 -> 152；文件头 L104 补 v0.2.637。
+  - ovmods/extra.rs：新增 fn v637_fail_icon_fill_a(dark: bool) -> f32，深色 0.20_f32、浅色 0.12_f32（位型 0x3e4ccccd / 0x3df5c28f），替换 L689、L752、L1469 三处 mode_chart 徽章与 calls 失败徽章底色；新增 fn v637_dot_fill_a(dark: bool) -> f32，深色 0.18_f32、浅色 0.13_f32（位型 0x3e3851ec / 0x3e051eb8），替换 L1114、L1149 两处 calls 行首状态圆点；函数定义在 L3616-3628，新增测试 v637_fail_icon_fill_a_branches（L6802-6821，12 条断言），测试数 150 -> 151；文件头 L98 补 v0.2.637。
+  - 两文件未新增顶层 use、egui::Id::new、request_repaint、animate_bool_with_time；tooltip 文案与布局尺寸语义未改。
+- **C 后端（crates/gw-api/src/keys.rs、crates/gw-runtime/src/state.rs）**：
+  - keys.rs：新增 fn v637_day_matches_today(day: &str, today: &str) -> bool，函数体 day == today；list_redacted 调用点 L308-313 改为 v637_day_matches_today(&k.day, &today)（锁位置与求值顺序不变）；新增测试 v637_day_matches_today_branches_match_inline_and_edges（L841-915，函数体内显式 use super::v637_day_matches_today，36 组逐对对照旧内联式、真值计数 6、旧内联求和 44），测试数 12 -> 13；模块文档 L12-14 补 v0.2.637。
+  - state.rs：新增 fn v637_fake_success_cools(consec_fail: u32) -> bool，函数体 consec_fail >= 2；apply_penalty 的 FakeSuccess 分支 L785-790 改为 v637_fake_success_cools(cf)（其余 cf >= 8 与 cf >= 5 判定及返回不变）；新增测试 v637_fake_success_cools_branches_match_inline_and_edges（L3563-3619，函数体内显式 use super::v637_fake_success_cools，0 / 1 为 false、2 / 3 / 4 为 true、u32::MAX - 1 与 u32::MAX 为 true，0..=8 区间冷却计数 7 与 8，分支组合 3 组），测试数 96 -> 97；模块文档 L123-126 补 v0.2.637。
+  - 两文件未改顶层 use，未触碰 sub_relay.rs、ecosystem.rs、gw-api app.rs、gw-runtime lib.rs / upstream.rs / pace.rs。
+- 共改动 7 个 rs 文件（ovcharts.rs、ovmods.rs、ui.rs、ui/ovmods/extra.rs、gw-api keys.rs、gw-runtime state.rs、gw-desktop main.rs），全部通过 `python -X utf8 chk71.py`（rustfmt exit 0）；A / B 位型与 C 边界计数均由主会话用 Python struct / 精确模拟复核；实测 ctypes 调 ShellExecuteW 打开 https://example.com/?a=1&b=2 返回 42 并新开 Google Chrome 窗口，而旧 explorer.exe 方式只激活资源管理器。
+
+### 4.740.3 风险与回滚
+
+- 风险：① open_external 改用 ShellExecuteW 后仍只接受 http/https 前缀，URL 作为 lpFile 原样传入不经过 shell 字符串拼接，& 与 % 完整保留；返回错误时以中文 Err 提示，不影响其它流程；open_config_dir 未改；② A / B 类改动只抽离浮点常量并对位型断言，渲染逐位一致，无视觉变化，无新增常驻重绘与 Id；③ keys.rs 的 v637_day_matches_today 与原比较等价；④ state.rs 的 v637_fake_success_cools 与原 cf >= 2 等价，u32::MAX 无溢出；⑤ 禁推文件未触碰，不涉及数据目录与 8787 链路。
+- 教训沿用 101 到 169；新增教训 170：① Windows 下用 explorer.exe 传 URL 依赖 shell 关联行为，在本机只激活资源管理器，打开外部链接必须用 ShellExecuteW 并实测返回码大于 32 且新窗口为浏览器类；② 用户反馈的界面缺陷必须先在桌面端逐项实际点击复现并修复后再次实测，不能只凭单元测试或 CI 通过就宣称修好；③ 子智能体改动文件须逐个独立复跑 chk71.py 并核对 #[test] 增量与顶层 use / Id / request_repaint 计数。
+- 回滚：如需回滚，把工作树恢复到第 140 轮回填提交 `79b8c54504b7ac2812dfcae2ee38f28bd4b69d46`（tree `7c59ba7058aae109ec319d810ee285757f35fa5c`，tag `v0.2.636` 对象 `e17d6b97305e0c6c6f221cfeb70b6daf35477379`）即可整体撤销本轮改动；发布产物可从 GitHub Release 重新下载 v0.2.636（Release 505326391）安装包。
+
+### 4.740.4 发布与验收
+
+- 发布提交：功能 main `c6c680adfe48623bf227d9b367468d7ed7ec2a5a`（tree `4024da8f4070b5178660e76ec3f1c9ca180c6cc1`，push 5037，push_5037d.py，7 个文件：ovcharts.rs、ovmods.rs、ui.rs、ui/ovmods/extra.rs、gw-api keys.rs、gw-runtime state.rs、gw-desktop main.rs）；版本 main `1d187d6fcf1eef5ed605349c48fb3f81a4659b4c`（tree `85c605c8b1e8f7c8909c33970f18416aa3be13f4`，push 5038，push_5038d.py，4 个版本文件 bump 0.2.636 -> 0.2.637）；标签 `v0.2.637`（annotated tag 对象 `32d5cb9b625996a5358e0a67d383dc194f47b934`）。
+- GitHub Actions：CI run `52974658278` — 成功（success，cargo test 与 cargo build --release 均通过并附加产物）。
+- Release `505417080`：
+  - `RelayGateway-v0.2.637-Setup.exe`：15469747 B（asset id 978306561，sha256 520589f92637d0c7d1ef0dfcb0e33693db0722ab2ff50c42ff1978848e095218）。
+  - `relay-gateway-v0.2.637-windows-x64.zip`：36193670 B（asset id 978306560，sha256 58047378901f62abeffa2c43047a214f2493d01274fd55df8efbc0b3083f2aab）。
+- 本机安装：旧进程 pid 13088（v0.2.636，子进程 21860,14460,16368,21428）→ 新进程 pid 20952，启动 2026-12-31 21:50:58，WorkingSet 首采 1.5 MB，窗口句柄 24707516，端口 8790 监听；health version `0.2.637`；安装后 exe 26085376 B，mtime 2026-12-31 21:48:20，sha256 86E662A8026C04EF5EA2F1BA26707ADFE5878700E79488F5A9E3736C611F2EC7。
+- `verify_0331.py`：0 FAIL（GET / 200 1114；bundle index-DoDuX9j3.js 489109 B 含打开页面与接入认证；UI_HAS_MARKET True；UI_HAS_PAGE_BUTTON True；market 200 plugins 163；worker_alive true；PAGE 200 len 1410 charset=utf-8 base_ok/bridge_ok；virtual bridge 4162；目录穿越 404；middleware 测试 ok；MCP 8 工具正常、无鉴权 401；`UI_CSS_HAS_HIDDEN_STOP False`；CPU visible (3.3, 5.6) / minimized (0.0, 5.6) / restored (0.5, 5.9)；HWND 24707516）。
+- `chk_391.py`：health version 0.2.637；checkin sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0；日志最近 400 行 0 异常；chk_exe_576.py 确认 20952 为 relay-gateway.exe --port 8790，父进程 8152。受保护 Python 进程 3080 / 1284 / 2344 / 2536 / 2592 / 5576 / 9084 全部存活，本轮未触碰任何 Python 或无关 node 进程，未开启 GW_CHECKIN_AUTO。
+- 本轮改动（主会话修复 + A 图表总览 / B 子页面 / C 后端；7 个 rs 文件 chk71.py rustfmt exit 0）：
+  - 主会话 `gw-desktop/src/main.rs`（L290-316）：open_external 的 Windows 分支由 explorer.exe 改 ShellExecuteW（lpOperation open、SW_SHOWNORMAL），修复点「登录」打开文件管理器的问题，保留 http/https 校验与 xdg-open 分支；实测打开 https://example.com/?a=1&b=2 返回 42 并新开 Chrome。
+  - A `ovcharts.rs`：新增 `v637_stat_value_mix_k(dark)` 0.30 / 0.45（0x3e99999a / 0x3ee66666）与 `v637_vbar_pill_mix_k(dark)` 0.16 / 0.10（0x3e23d70a / 0x3dcccccd），5 处调用点，测试 177 -> 179；`ovmods.rs`：新增 `v637_pill_shadow_a(dark)` 0.34 / 0.10（0x3eae147b / 0x3dcccccd）6 处与 `v637_mode_track_edge_a(dark)` 0.88 / 0.84（0x3f6147ae / 0x3f570a3d）2 处，测试 174 -> 176。
+  - B `ui.rs`：新增 `v637_focus_ring_a(dark)` 0.20 / 0.13（0x3e4ccccd / 0x3e051eb8）3 处与 `v637_focus_ring2_a(dark)` 0.09 / 0.06（0x3db851ec / 0x3d75c28f）5 处，测试 151 -> 152；`ui/ovmods/extra.rs`：新增 `v637_fail_icon_fill_a(dark)` 0.20 / 0.12（0x3e4ccccd / 0x3df5c28f）3 处与 `v637_dot_fill_a(dark)` 0.18 / 0.13（0x3e3851ec / 0x3e051eb8）2 处，测试 150 -> 151。
+  - C `gw-api/src/keys.rs`：新增 `v637_day_matches_today(day, today) -> bool`（day == today），list_redacted 改调，测试 12 -> 13；`gw-runtime/src/state.rs`：新增 `v637_fake_success_cools(consec_fail) -> bool`（consec_fail >= 2），apply_penalty 的 FakeSuccess 分支改调，测试 96 -> 97。
+  - 期望位型与边界计数由主会话用 Python struct / 精确模拟复核；未新增顶层 use、常驻 request_repaint、egui::Id 或 animate_bool_with_time；19 套主题 ID、tooltip 与布局语义保持不变。
+- 本机未执行任何 cargo（用户 2026-12-27 00:53 铁律）；编译与测试由云端 CI run `52974658278` 完成（以 CI 日志为准）。
+- 截图 `screen287.png`（419195 B，1891x1010，登录反代页，Rust 引擎在线 v0.2.637，运行 6 分 01 秒，顶部已激活 2 个反代池 / 账号总数 8，第三方 Provider 插件列表与中文渲染正常，已收回托盘）。
+- 回滚：恢复工作树到 v0.2.636 回填提交 `79b8c54504b7ac2812dfcae2ee38f28bd4b69d46` 即可整体撤销本轮。
