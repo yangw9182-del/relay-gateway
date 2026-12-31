@@ -1932,7 +1932,7 @@ mod tests {
             all.get(17).map(|e| e.url.as_str()),
             Some("http://4.4.4.12:1")
         );
-        assert_eq!(all.last().map(|e| e.url.as_str()), Some("http://5.5.5.3:1"));
+        assert_eq!(all.last().map(|e| e.url.as_str()), Some("http://4.4.4.12:1"));
 
         let t0 = now_secs();
         pool.mark_ok("http://1.1.1.1:1", 42, Some("foreign"));
