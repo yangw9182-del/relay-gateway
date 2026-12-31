@@ -137,7 +137,7 @@
 //! 抽成纯函数 `v631_scheme_is_socks(scheme: &str) -> bool`（定 603，调 2932，位于 `proxy_state`（定 L2909）内；
 //! 复核上一轮 `v630_daily_ok` 现定 L586、调 L2453，`#[test]` 现 L11223 / 函数 L11224 未回退）；
 //! 先 `to_ascii_lowercase()` 再前缀 `starts_with("socks")`：`socks` / `socks4` / `socks5` / `socks5h` 及任意 ASCII 大小写（`SOCKS5` / `Socks`）
-//! → true；空串 / 纯空白 / `http` / `https` / `HTTP` / `soc` / `sock` / 全角 `ｓｏｃｋｓ` / 首尾带空白 / `socks` 后置 → false；
+//! → true；空串 / 纯空白 / `http` / `https` / `HTTP` / `soc` / `sock` / 全角 `ｓｏｃｋｓ` / 首部带空白 / 尾部带空白或斜杠但前缀仍为 socks（`socks5 ` / `socks5/`）→ true，其余 → false；
 //! 纯 `&str` ASCII 小写化 + 前缀比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v631_scheme_is_socks_branches`（`#[test]` 11289，函数 11290），测试数 97 -> 98。
 
@@ -11313,9 +11313,9 @@ mod tests {
         assert!(!v631_scheme_is_socks("xsocks5"));
         // 边界：不做 trim、不折叠非 ASCII（全角字母小写化后仍不是 ASCII socks 前缀）。
         assert!(!v631_scheme_is_socks(" socks5"));
-        assert!(!v631_scheme_is_socks("socks5 "));
+        assert!(v631_scheme_is_socks("socks5 "));
         assert!(!v631_scheme_is_socks("\tsocks5\n"));
-        assert!(!v631_scheme_is_socks("socks5/"));
+        assert!(v631_scheme_is_socks("socks5/"));
         assert!(!v631_scheme_is_socks("\u{ff53}\u{ff4f}\u{ff43}\u{ff4b}\u{ff53}5"));
         // 逐例对照旧内联式 `to_ascii_lowercase().starts_with("socks")`。
         for &raw in &[
