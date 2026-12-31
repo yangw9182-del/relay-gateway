@@ -12,6 +12,10 @@
 //! v0.2.637：`list_redacted` 当日用量归属判定 `k.day == today` 抽成纯函数
 //! `v637_day_matches_today(day, today)`；相等即归属当日（沿用 `used_today`），否则归零，
 //! 纯 `&str` 逐码点相等比较，无分配、无 panic，与原内联式逐位一致。
+//!
+//! v0.2.640：`consume` / `authenticate_inner` 的子 Key 过期判定 `rec.expires_at.is_some_and(|e| now >= e)`
+//! 抽成纯函数 `v640_subkey_expired_at(expires_at: Option<u64>, now: u64) -> bool`（`None` 永不过期 → false，
+//! `Some(e)` 且 `now >= e`（恰等即过期）→ true；纯 `u64` 比较，全 u64 范围逐位一致，锁语义不变）。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -190,6 +194,19 @@ fn v635_subkey_quota_exhausted(daily_limit: u64, used_today: u64) -> bool {
 fn v637_day_matches_today(day: &str, today: &str) -> bool {
     // v0.2.637：日期串完全相等才视为当日用量。
     day == today
+}
+
+/// v0.2.640：子 Key 过期判定（纯函数，`consume` / `authenticate_inner` 两处同式内联）。
+///
+/// 与旧内联式 `rec.expires_at.is_some_and(|e| now >= e)` 逐位一致：
+/// - `expires_at == None`（永不过期）→ 恒 `false`，`now` 为任意值（含 0 与 `u64::MAX`）都不算过期；
+/// - `expires_at == Some(e)` 且 `now >= e`（恰等即过期，含两边同为 `u64::MAX`）→ `true`；
+/// - `expires_at == Some(e)` 且 `now < e`（含 `e = u64::MAX, now = u64::MAX - 1`）→ `false`；
+///   `Some(0)` 时 `now >= 0` 恒真，任意 `now` 均判过期。
+/// 纯 `u64` 比较，不参与算术，无溢出、无回绕、无 panic、无非有限值（NaN/Inf）路径。
+fn v640_subkey_expired_at(expires_at: Option<u64>, now: u64) -> bool {
+    // v0.2.640：无过期时间永不过期；否则到达/超过截止秒即过期。
+    expires_at.is_some_and(|e| now >= e)
 }
 
 impl KeyStore {
@@ -388,7 +405,8 @@ impl KeyStore {
         let Some(rec) = g.iter_mut().find(|k| k.id == id) else {
             return Err(0);
         };
-        if !rec.enabled || rec.expires_at.is_some_and(|e| now >= e) {
+        // v0.2.640：过期判定走纯函数 v640_subkey_expired_at（逐位一致）。
+        if !rec.enabled || v640_subkey_expired_at(rec.expires_at, now) {
             return Err(0);
         }
         if rec.day != today {
@@ -421,7 +439,8 @@ impl KeyStore {
         if !rec.enabled {
             return SubKeyAuth::Invalid;
         }
-        if rec.expires_at.is_some_and(|e| now >= e) {
+        // v0.2.640：过期判定走纯函数 v640_subkey_expired_at（逐位一致）。
+        if v640_subkey_expired_at(rec.expires_at, now) {
             return SubKeyAuth::Expired;
         }
         if rec.day != today {
@@ -912,5 +931,75 @@ mod tests {
         }
         assert_eq!(today_rows, 2);
         assert_eq!(sum_used, 44);
+    }
+
+    // ---------- v0.2.640：子 Key 过期判定抽成纯函数 v640_subkey_expired_at ----------
+    #[test]
+    fn v640_subkey_expired_at_branches_match_inline_and_edges() {
+        use super::v640_subkey_expired_at;
+
+        // 手算：None 永不过期，now 为任意值（含 0 与 u64::MAX）都不算过期。
+        assert!(!v640_subkey_expired_at(None, 0));
+        assert!(!v640_subkey_expired_at(None, 100));
+        assert!(!v640_subkey_expired_at(None, u64::MAX));
+        // Some(e)：恰等即过期（>= 判定），差 1 秒未过期；e = 0 时任意 now >= 0 均过期。
+        assert!(v640_subkey_expired_at(Some(0), 0));
+        assert!(v640_subkey_expired_at(Some(0), 1));
+        assert!(!v640_subkey_expired_at(Some(1), 0));
+        assert!(v640_subkey_expired_at(Some(1), 1));
+        assert!(v640_subkey_expired_at(Some(1), 2));
+        assert!(!v640_subkey_expired_at(Some(100), 99));
+        assert!(v640_subkey_expired_at(Some(100), 100));
+        assert!(v640_subkey_expired_at(Some(100), 101));
+        // u64 边界：u64::MAX 为截止时 now=MAX-1 未过期、now=MAX 过期；两边同为 MAX 仍过期。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert!(!v640_subkey_expired_at(Some(u64::MAX), u64::MAX - 1));
+        assert!(v640_subkey_expired_at(Some(u64::MAX), u64::MAX));
+        // 逐对对照旧内联式 `expires_at.is_some_and(|e| now >= e)`：6 个截止候选 × 7 个 now = 42 对，20 对判过期。
+        let exps: [Option<u64>; 6] = [None, Some(0), Some(1), Some(100), Some(u64::MAX - 1), Some(u64::MAX)];
+        let nows = [0u64, 1, 99, 100, 101, u64::MAX - 1, u64::MAX];
+        let mut pairs = 0usize;
+        let mut expired = 0usize;
+        for e in exps {
+            for now in nows {
+                let old = e.is_some_and(|x| now >= x);
+                assert_eq!(
+                    v640_subkey_expired_at(e, now),
+                    old,
+                    "e={e:?} now={now}"
+                );
+                if v640_subkey_expired_at(e, now) {
+                    expired += 1;
+                }
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 42);
+        assert_eq!(expired, 20);
+        // 旧内联门控循环对照：`enabled && !expired` 才放行，4 行放行、4 行拒绝（含禁用与过期各分支）。
+        let rows: [(bool, Option<u64>, u64); 8] = [
+            (true, None, 5),
+            (true, Some(10), 9),
+            (true, Some(10), 10),
+            (true, Some(u64::MAX), u64::MAX - 1),
+            (false, Some(10), 0),
+            (true, Some(0), 0),
+            (true, Some(u64::MAX), u64::MAX),
+            (false, None, 100),
+        ];
+        let mut allowed = 0usize;
+        let mut denied = 0usize;
+        for &(enabled, exp, now) in &rows {
+            let old_allow = enabled && !exp.is_some_and(|e| now >= e);
+            let new_allow = enabled && !v640_subkey_expired_at(exp, now);
+            assert_eq!(new_allow, old_allow);
+            if new_allow {
+                allowed += 1;
+            } else {
+                denied += 1;
+            }
+        }
+        assert_eq!(allowed, 4);
+        assert_eq!(denied, 4);
     }
 }

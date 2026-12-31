@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.640：图表第一百四十四轮低风险打磨（复核 v0.2.639 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 条形图（hbar）占比列悬停行 / 悬停浮层读数与 ink 混色权重抽成纯函数 v640_hbar_pct_hover_mix_k（hbar 占比列悬停行 1 处与悬停浮层读数 2 处，共 3 处调用点），替换旧内联
+//!   `if dark { 0.25 } else { 0.30 }`：深色恒 0.25（0x3e80_0000）、浅色恒 0.30（0x3e99_999a）（用于 pt::mix(r.color, col.ink, k)，逐位一致）；
+//! - 环形图主读数与空态胶囊描边混色权重抽成纯函数 v640_ink_hi_mix_k（donut 环心主读数与 empty_state 胶囊描边各 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.35 } else { 0.45 }`：深色恒 0.35（0x3eb3_3333）、浅色恒 0.45（0x3ee6_6666）（用于 pt::mix(c, col.ink, k) / pt::mix(col.accent, col.border, k)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v640_hbar_pct_hover_mix_k_branches / v640_ink_hi_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 183 -> 185。
 //! v0.2.636：图表第一百四十轮低风险打磨（复核 v0.2.635 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 读数条标签文字与 ink 混色权重抽成纯函数 v636_stat_label_mix_k（读数条标签文字内，共 3 处调用点），替换旧内联
 //!   `if dark { 0.10 } else { 0.06 }`：深色恒 0.10（0x3dcc_cccd）、浅色恒 0.06（0x3d75_c28f）（用于 pt::mix(col.muted, col.ink, k)，逐位一致）；
@@ -2146,7 +2153,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
                 let sc = if dimmed {
                     pt::a(col.muted, 0.55)
                 } else if is_hov {
-                    pt::mix(r.color, col.ink, if dark { 0.25 } else { 0.30 })
+                    pt::mix(r.color, col.ink, v640_hbar_pct_hover_mix_k(dark))
                 } else if is_max {
                     pt::mix(r.color, col.ink, if dark { 0.42 } else { 0.38 })
                 } else {
@@ -2262,9 +2269,9 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let vtxt_raw = super::ov::fit_text(p, &valtxt, (w - 12.0).max(12.0), &vf);
         let vtxt: String = if pt::tw(p, &vtxt_raw, &vf) <= (w - 12.0).max(12.0) { vtxt_raw } else { String::new() };
         let vc = if r.pct {
-            if let Some(pc) = r.pct_tone { pt::mix(pc, col.ink, if col.dark { 0.22 } else { 0.32 }) } else { pt::mix(r.color, col.ink, if col.dark { 0.25 } else { 0.30 }) }
+            if let Some(pc) = r.pct_tone { pt::mix(pc, col.ink, if col.dark { 0.22 } else { 0.32 }) } else { pt::mix(r.color, col.ink, v640_hbar_pct_hover_mix_k(col.dark)) }
         } else {
-            pt::mix(r.color, col.ink, if col.dark { 0.25 } else { 0.30 })
+            pt::mix(r.color, col.ink, v640_hbar_pct_hover_mix_k(col.dark))
         };
         // v0.2.515：按浮层实际高度逐行降级 —— 高度足够才画标签 / 读数 / 第三行，极矮浮层只保留居中的读数行。
         // v0.2.516：标签自 br.min.x + 15 起绘，旧预算 w - 12 在窄浮层会越过右缘 3px；改为按实际起始 x 与右留 4px 计算（至少 8px）。
@@ -3396,7 +3403,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
             let vt_raw = super::ov::fit_text(p, &vtxt, inner_w, &f_main);
             let vt: String = if pt::tw(p, &vt_raw, &f_main) <= inner_w { vt_raw } else { String::new() };
             if !vt.is_empty() {
-                p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &vt, f_main, pt::a(pt::mix(c, col.ink, if dark { 0.35 } else { 0.45 }), hov_a));
+                p.text(Pos2::new(center.x, cy_main + dy), Align2::CENTER_CENTER, &vt, f_main, pt::a(pt::mix(c, col.ink, v640_ink_hi_mix_k(dark)), hov_a));
             }
             // 悬停副文：带「占比」前缀的百分比，与主读数层级清晰。
             let sub = format!("占比 {pct:.1}%");
@@ -5912,6 +5919,21 @@ fn v639_pill_glow_a(dark: bool) -> f32 {
     if dark { 0.26f32 } else { 0.14f32 }
 }
 
+/// v0.2.640：条形图占比列悬停行 / 悬停浮层读数与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.25（0x3e80_0000）、浅色恒 0.30（0x3e99_999a），与旧内联 `if dark { 0.25 } else { 0.30 }` 逐位一致，
+/// 用于 pt::mix(r.color, col.ink, k)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v640_hbar_pct_hover_mix_k(dark: bool) -> f32 {
+    if dark { 0.25f32 } else { 0.30f32 }
+}
+
+/// v0.2.640：环形图主读数 / 空态胶囊描边混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.35（0x3eb3_3333）、浅色恒 0.45（0x3ee6_6666），与旧内联 `if dark { 0.35 } else { 0.45 }` 逐位一致，
+/// 用于 pt::mix(c, col.ink, k) 与 pt::mix(col.accent, col.border, k)；无浮点输入、无退化分支；
+/// 常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v640_ink_hi_mix_k(dark: bool) -> f32 {
+    if dark { 0.35f32 } else { 0.45f32 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -5936,7 +5958,7 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
             1.0,
             {
                 let ea = v638_area_mid_k(dark);
-                let ek = if dark { 0.35 } else { 0.45 };
+                let ek = v640_ink_hi_mix_k(dark);
                 pt::a(pt::mix(col.accent, col.border, ek), ea * (1.0 - ek) + ek)
             },
         ),
@@ -10672,5 +10694,49 @@ mod tests {
             assert_eq!(v639_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
         }
         assert_eq!(v639_pill_glow_a(true), v639_pill_glow_a(true));
+    }
+
+    // ---- v0.2.640：条形图占比列悬停行 / 悬停浮层读数与 ink 混色权重抽离 v640_hbar_pct_hover_mix_k ----
+    #[test]
+    fn v640_hbar_pct_hover_mix_k_branches() {
+        use super::v640_hbar_pct_hover_mix_k;
+        assert_eq!(v640_hbar_pct_hover_mix_k(true).to_bits(), 0x3e80_0000);
+        assert_eq!(v640_hbar_pct_hover_mix_k(false).to_bits(), 0x3e99_999a);
+        assert!(v640_hbar_pct_hover_mix_k(true).is_finite());
+        assert!(v640_hbar_pct_hover_mix_k(false).is_finite());
+        assert!(v640_hbar_pct_hover_mix_k(true) > 0.0 && v640_hbar_pct_hover_mix_k(true) <= 1.0);
+        assert!(v640_hbar_pct_hover_mix_k(false) > 0.0 && v640_hbar_pct_hover_mix_k(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.25 } else { 0.30 };
+            assert_eq!(v640_hbar_pct_hover_mix_k(dark).to_bits(), old.to_bits());
+            assert_eq!(v640_hbar_pct_hover_mix_k(dark).to_bits(), v640_hbar_pct_hover_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v640_hbar_pct_hover_mix_k(true).to_bits(), 0x3e80_0000);
+            assert_eq!(v640_hbar_pct_hover_mix_k(false).to_bits(), 0x3e99_999a);
+        }
+        assert_eq!(v640_hbar_pct_hover_mix_k(true), v640_hbar_pct_hover_mix_k(true));
+    }
+
+    // ---- v0.2.640：环形图主读数 / 空态胶囊描边混色权重抽离 v640_ink_hi_mix_k ----
+    #[test]
+    fn v640_ink_hi_mix_k_branches() {
+        use super::v640_ink_hi_mix_k;
+        assert_eq!(v640_ink_hi_mix_k(true).to_bits(), 0x3eb3_3333);
+        assert_eq!(v640_ink_hi_mix_k(false).to_bits(), 0x3ee6_6666);
+        assert!(v640_ink_hi_mix_k(true).is_finite());
+        assert!(v640_ink_hi_mix_k(false).is_finite());
+        assert!(v640_ink_hi_mix_k(true) > 0.0 && v640_ink_hi_mix_k(true) <= 1.0);
+        assert!(v640_ink_hi_mix_k(false) > 0.0 && v640_ink_hi_mix_k(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.35 } else { 0.45 };
+            assert_eq!(v640_ink_hi_mix_k(dark).to_bits(), old.to_bits());
+            assert_eq!(v640_ink_hi_mix_k(dark).to_bits(), v640_ink_hi_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v640_ink_hi_mix_k(true).to_bits(), 0x3eb3_3333);
+            assert_eq!(v640_ink_hi_mix_k(false).to_bits(), 0x3ee6_6666);
+        }
+        assert_eq!(v640_ink_hi_mix_k(false), v640_ink_hi_mix_k(false));
     }
 }

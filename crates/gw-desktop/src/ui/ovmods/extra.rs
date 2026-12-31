@@ -98,6 +98,7 @@
 //! - v0.2.638：低风险纯重构（2 处，2026-12-31）—— 概览卡说明文字前刻度柔光与「只看失败」选中态方框投影 alpha（f32，2 处调用：`pt::glow(p, stk, 1, col.accent, ..., 4)` 与 `pt::a(Tone::Rose.c500(), ...)`）抽为纯函数 `v638_ov_tick_rose_glow_f`：深色 0.42 / 浅色 0.28，按旧内联 `if dark { 0.42 } else { 0.28 }` 逐位一致（to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e8f_5c29）；（环形 / 条形）图例行占比条填充向卡片面色的淡化混比与峰值行数值向行语义色的轻靠混比（f32，2 处调用：`pt::mix(r.color, col.surface, ...)` 与 `pt::mix(col.ink, r.color, ...)`）抽为纯函数 `v638_donut_row_mix_f`：深色 0.30 / 浅色 0.22，按旧内联 `if dark { 0.30 } else { 0.22 }` 逐位一致（to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e61_47ae）。两函数共用测试 `v638_ov_tick_rose_glow_and_donut_row_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.639：低风险纯重构（2 处，2026-12-31）—— 签到概览脚注状态徽章（运行中 / 降级）淡染底 alpha（f32，作为 `pt::a(Tone::Blue.c500() / Tone::Amber.c500(), ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v639_badge_bg_a`：深色 0.16 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.14 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e0f_5c29）；卡片脚注分隔线中段向强调色轻靠的混比系数（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参，1 处调用）抽为纯函数 `v639_accent_soft_mix_f`：深色 0.16 / 浅色 0.12 常量（无缓动），按旧内联 `if col.dark { 0.16 } else { 0.12 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3df5_c28f）。两函数共用测试 `v639_badge_bg_and_accent_soft_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参，3 处调用）抽为纯函数 637_fail_icon_fill_a：深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）；最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参，2 处调用）抽为纯函数 637_dot_fill_a：深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。两函数共用测试 637_fail_icon_fill_a_branches（mod tests 末尾），沿用既有 Id 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.640：低风险纯重构（1 处 / 2 调用点，2026-12-31）—— 环形图图例行名称向卡片面色淡化混比（f32，作为 pt::mix(r.color, col.surface, ...) 的混比入参，2 处调用）抽为纯函数 640_donut_row_tint_f：深色 0.0 / 浅色 0.14 常量（无缓动），按旧内联 if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) } 浅色入参逐位一致（to_bits：dark=true → 0x0000_0000；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；测试 640_donut_row_tint_f_branches（mod tests 末尾，新增 1 个 #[test]：153 → 154）；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -477,7 +478,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         };
                         // v0.2.509：图例行悬停时名称同步向该行语义色轻靠（0.20 比例随 lhv 缓动），与数值提亮 / 行底染同节奏。
                         // v0.2.514：浅色主题下语义色直接混墨色会偏暗发脏，先向表面收一档（0.14）再按 lhv 混入，悬停提色更干净。
-                        let lab_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
+                        let lab_tint = if dark { r.color } else { pt::mix(r.color, col.surface, v640_donut_row_tint_f(dark)) };
                         // v0.2.607：图例行名称悬停向语义色轻靠混比走纯函数 v607_donut_lab_mix_f（常规逐位一致，非有限回落 0）。
                         let lab_c = pt::mix(col.ink, lab_tint, v607_donut_lab_mix_f(dark, lhv));
                         p.text(Pos2::new(lx + 27.0, y - 1.0), Align2::LEFT_CENTER, label, f.clone(), lab_c);
@@ -718,7 +719,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 };
                 // v0.2.510：明细行悬停时名称随 hv 向该行语义色轻靠（与环形图例 / 数值提亮同一节奏），静止行保持墨色。
                 // v0.2.514：浅色主题语义色先向表面收一档（0.14），与环形图例名称同一口径，悬停提色不发脏。
-                let nm_tint = if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) };
+                let nm_tint = if dark { r.color } else { pt::mix(r.color, col.surface, v640_donut_row_tint_f(dark)) };
                 // v0.2.608：明细行悬停名称向语义色轻靠混比走纯函数 v608_name_mix_f（常规逐位一致，非有限回落 0）。
                 p.text(Pos2::new(body.min.x + 44.0, yy), Align2::LEFT_CENTER, &nm, f.clone(), pt::mix(col.ink, nm_tint, v608_name_mix_f(dark, hv)));
                 // 名称与数值之间的迷你占比条（悬停时更明显）。
@@ -3660,6 +3661,15 @@ fn v639_badge_bg_a(dark: bool) -> f32 {
 fn v639_accent_soft_mix_f(dark: bool) -> f32 {
     if dark { 0.16_f32 } else { 0.12_f32 }
 }
+
+/// v0.2.640：环形图图例行名称 / 读数向卡片面色淡化混比（f32，作为 pt::mix(r.color, col.surface, ...) 的混比入参）——
+/// 深色分支不混色、浅色 0.14 常量（无缓动），按旧内联 if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) }
+/// 逐位一致（to_bits：dark=true → 0.0 / 0x0000_0000；dark=false → 0x3e0f_5c29；调用点仅取浅色分支入参，深色保留 r.color 原样）。
+/// 入参仅 bool，无非有限输入。
+fn v640_donut_row_tint_f(dark: bool) -> f32 {
+    if dark { 0.0_f32 } else { 0.14_f32 }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -6895,4 +6905,19 @@ mod tests {
         assert!(v639_accent_soft_mix_f(true).is_finite());
         assert!(v639_accent_soft_mix_f(false).is_finite());
     }
+
+    #[test]
+    fn v640_donut_row_tint_f_branches() {
+        use super::v640_donut_row_tint_f;
+        // v0.2.640：环形图图例行名称 / 读数向面色淡化混比，与旧内联 if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) } 浅色分支逐位一致（to_bits）。
+        assert_eq!(v640_donut_row_tint_f(true).to_bits(), 0x0000_0000);
+        assert_eq!(v640_donut_row_tint_f(false).to_bits(), 0x3e0f_5c29);
+        for &dark in &[true, false] {
+            let old = if dark { 0.0_f32 } else { 0.14_f32 };
+            assert_eq!(v640_donut_row_tint_f(dark).to_bits(), old.to_bits());
+        }
+        assert!(v640_donut_row_tint_f(true).is_finite());
+        assert!(v640_donut_row_tint_f(false).is_finite());
+    }
+
 }

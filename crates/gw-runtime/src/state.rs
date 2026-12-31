@@ -124,6 +124,11 @@
 //! `v637_fake_success_cools(consec_fail: u32) -> bool`（定义 L427，调用 L786，位于 `apply_penalty` 内且仅替换 `if cf >= 2` 阈值本身，锁 / 原子 `load` / 分支与 `fetch_max` 顺序不变）；
 //! `0..=1` → `false`（不冷却），`2..=u32::MAX`（含 `u32::MAX - 1` / `u32::MAX`）→ `true`；纯 `u32` 比较，不参与算术、无溢出、无 panic、无非有限值路径，与旧内联式 `cf >= 2` 逐位一致；
 //! 新增单测 `v637_fake_success_cools_branches_match_inline_and_edges`，覆盖 0 / 1 / 2 / 3 / 4 / `u32::MAX - 1` / `u32::MAX` 手工期望、`0..=8` 循环对照、旧分支 `f && cf >= 2` 组合表对照，测试数 96 -> 97。
+//! - v0.2.640：`AcctState::apply_penalty` 分级摘除的中级阈值判定 `cf >= 5` 抽成纯函数
+//! `v640_quarantine_mid_hit(consec_fail: u32) -> bool`（调用点仅替换 `if cf >= 5` 阈值本身，锁 / 原子 `saturating_inc` / 分支与 `fetch_max` 顺序不变）；
+//! `0..=4` → `false`（不摘除，且此前 `cf >= 8` 已先返回），`5..=u32::MAX`（含 `u32::MAX - 1` / `u32::MAX`）→ `true`；
+//! 纯 `u32` 比较，不参与算术、无溢出、无 panic、无非有限值路径，与旧内联式 `cf >= 5` 逐位一致；
+//! 新增单测 `v640_quarantine_mid_hit_branches_match_inline_and_edges`，测试数 97 -> 98。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -427,6 +432,17 @@ fn v635_penalty_state_any(
 fn v637_fake_success_cools(consec_fail: u32) -> bool {
     // v0.2.637：连续失败满 2 次起对假成功施加冷却。
     consec_fail >= 2
+}
+
+/// v0.2.640：`AcctState::apply_penalty` 分级摘除的中级阈值判定（纯函数）。
+///
+/// 与旧内联式 `cf >= 5` 逐位一致（调用前已由 `cf >= 8` 的硬摘除分支返回）：
+/// - `consec_fail < 5` 即 `0` / `1` / `2` / `3` / `4` → `false`（不触发中级摘除）；
+/// - `consec_fail >= 5`（含恰等 5 及 `u32::MAX - 1` / `u32::MAX`）→ `true`（施加 `QUARANTINE_MID` 冷却）。
+/// 纯 `u32` 比较，不参与算术，无溢出、无回绕、无 panic、无非有限值（NaN/Inf）路径。
+fn v640_quarantine_mid_hit(consec_fail: u32) -> bool {
+    // v0.2.640：连续失败满 5 次起进入中级摘除。
+    consec_fail >= 5
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -798,7 +814,8 @@ impl AcctState {
                 .fetch_max(now.saturating_add(ttl::QUARANTINE_HARD.saturating_mul(1000)), Ordering::Relaxed);
             return true;
         }
-        if cf >= 5 {
+        // v0.2.640：中级摘除阈值判定走纯函数 v640_quarantine_mid_hit（逐位一致）。
+        if v640_quarantine_mid_hit(cf) {
             self.cool_until
                 .fetch_max(now.saturating_add(ttl::QUARANTINE_MID.saturating_mul(1000)), Ordering::Relaxed);
             return true;
@@ -3616,5 +3633,83 @@ mod tests {
             }
         }
         assert_eq!(cooled, 3);
+    }
+
+    // ---------- v0.2.640：`apply_penalty` 中级摘除阈值判定抽成纯函数 v640_quarantine_mid_hit ----------
+    #[test]
+    fn v640_quarantine_mid_hit_branches_match_inline_and_edges() {
+        use super::v640_quarantine_mid_hit;
+
+        // 手算：0..=4 不触发中级摘除（false），5 起触发（true）。
+        assert!(!v640_quarantine_mid_hit(0));
+        assert!(!v640_quarantine_mid_hit(1));
+        assert!(!v640_quarantine_mid_hit(2));
+        assert!(!v640_quarantine_mid_hit(3));
+        assert!(!v640_quarantine_mid_hit(4));
+        assert!(v640_quarantine_mid_hit(5));
+        assert!(v640_quarantine_mid_hit(6));
+        assert!(v640_quarantine_mid_hit(7));
+        assert!(v640_quarantine_mid_hit(8));
+        // u32 边界：u32::MAX - 1 与 u32::MAX 均触发，不回绕成小值。
+        assert_eq!(u32::MAX, 4_294_967_295);
+        assert!(v640_quarantine_mid_hit(u32::MAX - 1));
+        assert!(v640_quarantine_mid_hit(u32::MAX));
+        // 边界候选值逐个对照旧内联式 `cf >= 5`（11 组）。
+        let vals = [
+            0u32,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut hits = 0usize;
+        for cf in vals {
+            let old = cf >= 5;
+            assert_eq!(v640_quarantine_mid_hit(cf), old, "cf={cf}");
+            if v640_quarantine_mid_hit(cf) {
+                hits += 1;
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 11);
+        assert_eq!(hits, 7);
+        // 连续区间 0..=9 循环对照：仅 5..=9 共 5 个触发中级摘除。
+        let mut mid_low = 0usize;
+        for cf in 0u32..=9 {
+            let old = cf >= 5;
+            assert_eq!(v640_quarantine_mid_hit(cf), old, "cf={cf}");
+            if v640_quarantine_mid_hit(cf) {
+                mid_low += 1;
+            }
+        }
+        assert_eq!(mid_low, 5);
+        // 旧分级分支对照：`cf >= 8` 先硬摘除，否则 `cf >= 5` 中级摘除；9 组中硬 3、中 2、都不 4。
+        let rows = [0u32, 4, 5, 6, 7, 8, 9, u32::MAX - 1, u32::MAX];
+        let mut hard = 0usize;
+        let mut mid = 0usize;
+        let mut none = 0usize;
+        for cf in rows {
+            let old_hard = cf >= 8;
+            let old_mid = !old_hard && cf >= 5;
+            let new_mid = !old_hard && v640_quarantine_mid_hit(cf);
+            assert_eq!(new_mid, old_mid, "cf={cf}");
+            if old_hard {
+                hard += 1;
+            } else if new_mid {
+                mid += 1;
+            } else {
+                none += 1;
+            }
+        }
+        assert_eq!(hard, 3);
+        assert_eq!(mid, 2);
+        assert_eq!(none, 4);
     }
 }

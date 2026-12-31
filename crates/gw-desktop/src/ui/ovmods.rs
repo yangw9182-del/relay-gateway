@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.640：图表第一百四十四轮低风险打磨（复核 v0.2.639 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 时间窗口分段轨 / traffic 与 health 模式轨滑块描边半透明混色还原透明度抽成纯函数 v640_mode_track_edge_a（seg、traffic、health 滑块描边各 1 处，共 3 处调用点），替换旧内联
+//!   `if dark { 0.92 } else { 0.88 }`：深色恒 0.92（0x3f6b_851f）、浅色恒 0.88（0x3f61_47ae）（用于 pt::a(pt::mix(col.border, col.accent, 0.46/0.48), a)，逐位一致）；
+//! - hero 运行时徽章与 KPI 图标芯片语义色投影透明度抽成纯函数 v640_tone_shadow_a（hero 运行时徽章与 kpi 图标芯片各 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.34 } else { 0.22 }`：深色恒 0.34（0x3eae_147b）、浅色恒 0.22（0x3e61_47ae）（用于 pt::a(tone.c500(), a)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v640_mode_track_edge_a_branches / v640_tone_shadow_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 180 -> 182。
 //! v0.2.636：图表第一百四十轮低风险打磨（复核 v0.2.635 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 模式轨滑块强调色柔光透明度抽成纯函数 v636_mode_thumb_glow_a（traffic 与 ops 两处模式轨滑块 pt::glow 内，2 处调用点），替换旧内联
 //!   `if dark { 0.26 } else { 0.16 }`：深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a）（用于 pt::glow(..., col.accent, a, 8)，逐位一致）；
@@ -1057,7 +1064,7 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let tr = Rect::from_min_size(Pos2::new(tx, inner.min.y), Vec2::new(cw, inner.height()));
     pt::glow(ui.painter(), tr, pt::R_SMALL, col.accent, if dark { 0.26 } else { 0.18 }, 8);
     pt::shadow(ui.painter(), tr, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.15 }));
-    pt::boxed(ui.painter(), tr, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.46), if dark { 0.92 } else { 0.88 })));
+    pt::boxed(ui.painter(), tr, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.46), v640_mode_track_edge_a(dark))));
     pt::top_hl(ui.painter(), tr, pt::R_SMALL, dark, 0.9);
     for (i, l) in labels.iter().enumerate() {
         let r = Rect::from_min_size(Pos2::new(inner.min.x + i as f32 * cw, inner.min.y), Vec2::new(cw, inner.height()));
@@ -1521,7 +1528,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let ic = tone_c;
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
-                pt::shadow(p, bb, 7, [0, 1], 3, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
+                pt::shadow(p, bb, 7, [0, 1], 3, pt::a(tone.c500(), v640_tone_shadow_a(dark)));
                 p.rect_filled(
                     bb,
                     CornerRadius::same(7),
@@ -1654,7 +1661,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         }
         // v0.2.601：图标芯片柔光透明度走纯函数 v601_kpi_glow_a（常规有限 lift_e 逐位一致；非有限回落 0.28 / 0.16）。
         pt::glow(p, ib, 9, tone.c500(), v601_kpi_glow_a(dark, lift_e), 8);
-        pt::shadow(p, ib, 9, [0, 2], 5, pt::a(tone.c500(), if dark { 0.34 } else { 0.22 }));
+        pt::shadow(p, ib, 9, [0, 2], 5, pt::a(tone.c500(), v640_tone_shadow_a(dark)));
         // v0.2.602：芯片描边 / 底片透明度走纯函数 v602_kpi_chip_alpha（常规有限 lift_e 逐位一致；非有限回落底色）。
         let (chip_stroke_a, chip_fill_a) = v602_kpi_chip_alpha(dark, lift_e);
         pt::paint_tex(
@@ -3580,6 +3587,21 @@ fn v637_mode_track_edge_a(dark: bool) -> f32 {
     if dark { 0.88f32 } else { 0.84f32 }
 }
 
+/// v0.2.640：时间窗口分段轨 / traffic 与 health 模式轨滑块描边半透明混色还原透明度（纯逻辑，便于单测）——
+/// 深色恒 0.92（0x3f6b_851f）、浅色恒 0.88（0x3f61_47ae），与旧内联 `if dark { 0.92 } else { 0.88 }` 逐位一致，
+/// 用于 pt::a(pt::mix(col.border, col.accent, k), a)；无浮点输入、无退化分支；
+/// 常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v640_mode_track_edge_a(dark: bool) -> f32 {
+    if dark { 0.92f32 } else { 0.88f32 }
+}
+
+/// v0.2.640：hero 运行时徽章 / KPI 图标芯片语义色投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.34（0x3eae_147b）、浅色恒 0.22（0x3e61_47ae），与旧内联 `if dark { 0.34 } else { 0.22 }` 逐位一致，
+/// 用于 pt::a(tone.c500(), a)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v640_tone_shadow_a(dark: bool) -> f32 {
+    if dark { 0.34f32 } else { 0.22f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3893,7 +3915,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
     pt::glow(ui.painter(), mthumb_r, 6, col.accent, v636_mode_thumb_glow_a(dark), 8);
     pt::shadow(ui.painter(), mthumb_r, 6, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), v636_mode_thumb_shadow_a(dark)));
-    pt::boxed(ui.painter(), mthumb_r, 6, mthumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), if dark { 0.92 } else { 0.88 })));
+    pt::boxed(ui.painter(), mthumb_r, 6, mthumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), v640_mode_track_edge_a(dark))));
     pt::top_hl(ui.painter(), mthumb_r, 6, dark, 0.9);
     let mut mx = mtrack.min.x + m_inset;
     for (i, (mid, label)) in modes.iter().enumerate() {
@@ -4878,7 +4900,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.15) } else { col.surface };
     pt::glow(ui.painter(), mthumb_r, 8, col.accent, v636_mode_thumb_glow_a(dark), 8);
     pt::shadow(ui.painter(), mthumb_r, 8, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), v636_mode_thumb_shadow_a(dark)));
-    pt::boxed(ui.painter(), mthumb_r, 8, mthumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), if dark { 0.92 } else { 0.88 })));
+    pt::boxed(ui.painter(), mthumb_r, 8, mthumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), v640_mode_track_edge_a(dark))));
     pt::top_hl(ui.painter(), mthumb_r, 8, dark, 0.9);
     let mut mx = mtrack.min.x + m_inset;
     for (i, (mid, label)) in modes.iter().enumerate() {
@@ -9845,5 +9867,49 @@ mod tests {
             assert_eq!(v639_chip_hover_mix_k(false).to_bits(), 0x3d75_c28f);
         }
         assert_eq!(v639_chip_hover_mix_k(false), v639_chip_hover_mix_k(false));
+    }
+
+    // ---- v0.2.640：时间窗口分段轨 / 模式轨滑块描边半透明混色还原透明度抽离 v640_mode_track_edge_a ----
+    #[test]
+    fn v640_mode_track_edge_a_branches() {
+        use super::v640_mode_track_edge_a;
+        assert_eq!(v640_mode_track_edge_a(true).to_bits(), 0x3f6b_851f);
+        assert_eq!(v640_mode_track_edge_a(false).to_bits(), 0x3f61_47ae);
+        assert!(v640_mode_track_edge_a(true).is_finite());
+        assert!(v640_mode_track_edge_a(false).is_finite());
+        assert!(v640_mode_track_edge_a(true) > 0.0 && v640_mode_track_edge_a(true) <= 1.0);
+        assert!(v640_mode_track_edge_a(false) > 0.0 && v640_mode_track_edge_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.92 } else { 0.88 };
+            assert_eq!(v640_mode_track_edge_a(dark).to_bits(), old.to_bits());
+            assert_eq!(v640_mode_track_edge_a(dark).to_bits(), v640_mode_track_edge_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v640_mode_track_edge_a(true).to_bits(), 0x3f6b_851f);
+            assert_eq!(v640_mode_track_edge_a(false).to_bits(), 0x3f61_47ae);
+        }
+        assert_eq!(v640_mode_track_edge_a(true), v640_mode_track_edge_a(true));
+    }
+
+    // ---- v0.2.640：hero 运行时徽章 / KPI 图标芯片语义色投影透明度抽离 v640_tone_shadow_a ----
+    #[test]
+    fn v640_tone_shadow_a_branches() {
+        use super::v640_tone_shadow_a;
+        assert_eq!(v640_tone_shadow_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v640_tone_shadow_a(false).to_bits(), 0x3e61_47ae);
+        assert!(v640_tone_shadow_a(true).is_finite());
+        assert!(v640_tone_shadow_a(false).is_finite());
+        assert!(v640_tone_shadow_a(true) > 0.0 && v640_tone_shadow_a(true) <= 1.0);
+        assert!(v640_tone_shadow_a(false) > 0.0 && v640_tone_shadow_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.34 } else { 0.22 };
+            assert_eq!(v640_tone_shadow_a(dark).to_bits(), old.to_bits());
+            assert_eq!(v640_tone_shadow_a(dark).to_bits(), v640_tone_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v640_tone_shadow_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v640_tone_shadow_a(false).to_bits(), 0x3e61_47ae);
+        }
+        assert_eq!(v640_tone_shadow_a(false), v640_tone_shadow_a(false));
     }
 }

@@ -4,7 +4,7 @@
 //! - egui 只在有输入/后台响应/定时轮询时重绘，空闲不刷帧；
 //! - 只有窗口真正在绘制（最近 2 秒内 ui 被调用过）时才定时轮询，最小化/隐藏到托盘后零请求；
 //! - 重接口（模型列表 / 插件市场）长 TTL，避免反复拉大 JSON；列表全部服务端分页/搜索。
-//! - v0.2.524：悬停/按压打磨沿用各响应既有子盐，egui Id 构造保持 34 处（不新增），不新增常驻重绘。
+//! - v0.2.524：悬停/按压打磨沿用各响应既有子盐，egui Id 构造保持 34 处（不新增）
 //! - v0.2.530：细节打磨 —— 筛选工具条窄容器可换行（仍复用既有控件 Id 子盐，不新增 Id）、KPI 主数字零值/占位弱化统一（台账/流水/签到/模型/出口池/调用历史）、模型表空值兜底、调用历史与密钥表操作行自适应换行、分页条页码胶囊窄宽防溢出。
 //! - v0.2.531：细节打磨 —— 监控流水空态区分加载中与筛选无结果、供应商空列表区分筛选无结果与真无数据、接入客户端与插件运行时 Worker 的零值/未加载 KPI 弱化统一（仍沿用既有 Id，不新增 Id / 不新增常驻重绘）。
 //! - v0.2.532：细节打磨 —— 生态与账本 KPI 零值/未加载弱化统一（成本 / Token / 平均首字）、按来源统计空态区分加载中骨架、监控签到状态未加载时副标题改写「签到快照加载中…」（沿用既有 Id，不新增 Id / 不新增常驻重绘）。
@@ -104,6 +104,7 @@
 //! - v0.2.638：低风险纯重构（2 处，2026-12-31）—— 顶栏 Logo 强调色柔光与 KPI 语义信标圆环描边 alpha（f32，2 处调用：`pt::glow(&p, logo, ...)` 与 `pt::a(tint, ...)`）抽为纯函数 `v638_logo_kpi_glow_f`：深色 0.42 / 浅色 0.30，按旧内联 `if dark { 0.42 } else { 0.30 }` 逐位一致（to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e99_999a）；选中态工具项 / 页码胶囊强调色柔光与细描边 alpha（f32，2 处调用：`pt::glow(..., ..., 8, col.accent, ..., 10)` 与 `pt::a(col.accent, ...)`）抽为纯函数 `v638_selected_ring_f`：深色 0.36 / 浅色 0.26，按旧内联 `if dark { 0.36 } else { 0.26 }` 逐位一致（to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e85_1eb8）。两函数共用测试 `v638_logo_kpi_and_selected_ring_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.639：低风险纯重构（2 处，2026-12-31）—— 单行输入框（text_input）与多行文本域（text_area）顶部受光墨色发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v639_tif_hline_a`：深色 0.12 / 浅色 0.05 常量（无缓动），按旧内联 `if dark { 0.12 } else { 0.05 }` 逐位一致（to_bits：dark=true → 0x3df5_c28f；dark=false → 0x3d4c_cccd）；搜索框（search_box）底缘墨色隐线 alpha 与插件市场芯片 / 默认选项芯片 / 市场插件包名芯片底面墨色淡染混比（f32，作为 `pt::a(col.ink, ...)` 与 `pt::mix(col.surface, col.ink, ...)` 的入参，2 + 3 = 5 处调用）抽为纯函数 `v639_ink_wash_f`：深色 0.05 / 浅色 0.03 常量（无缓动），按旧内联 `if dark { 0.05 } else { 0.03 }` / `if col.dark { 0.05 } else { 0.03 }` 逐位一致（to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3cf5_c28f）。两函数共用测试 `v639_tif_hline_and_ink_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参，3 处调用）抽为纯函数 637_focus_ring_a：深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）；聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参，5 处调用）抽为纯函数 637_focus_ring2_a：深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。两函数共用测试 637_focus_ring_a_branches（mod tests 末尾），沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.640：低风险纯重构（2 处，2026-12-31）—— 卡片 / 面板底面墨色轻染混比（13 处调用）抽为纯函数 640_surface_ink_wash_f：深色 0.06 / 浅色 0.035（to_bits：true → 0x3d75_c28f；false → 0x3d0f_5c29）；底轨 / 语义淡染混比（8 处调用）抽为纯函数 640_surface_ink_mix2_f：深色 0.12 / 浅色 0.07（to_bits：true → 0x3df5_c28f；false → 0x3d8f_5c29）。两函数共用测试 640_ink_wash_and_mix2_f_branches（mod tests 末尾），入参仅 bool，无非有限输入，逐位一致；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。，不新增常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -1398,7 +1399,7 @@ impl NativeApp {
                                 } else {
                                     let rest: Vec<&str> = models.iter().skip(10).filter_map(|m| m.as_str()).collect();
                                     egui::Frame::new()
-                                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                        .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::symmetric(6, 2))
@@ -4044,7 +4045,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let fill = if tv_hv > 0.004 { pt::mix(base, col.accent, (if *on { 0.22 } else { 0.30 }) * tv_hv) } else { base };
     // v0.2.513：按下时轨道向 ink 轻压一档，松手即回（不新增 Id）。
     // v0.2.516：压暗强度随 tprs 缓动，避免按住 / 松开瞬间轨道亮度跳变。
-    let fill = if tprs > 0.004 { pt::mix(fill, col.ink, (if col.dark { 0.12 } else { 0.07 }) * tprs) } else { fill };
+    let fill = if tprs > 0.004 { pt::mix(fill, col.ink, (v640_surface_ink_mix2_f(col.dark)) * tprs) } else { fill };
     // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
     // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
     pt::shadow(p, track, 10, [0, 1], 3, col.shadow_ink(if col.dark { 46 } else { 16 }));
@@ -7089,7 +7090,7 @@ impl NativeApp {
                         let g_path = jstr(g, "path");
                         // v0.2.506：路径芯片补微落影 + 玻璃受光（顶部内受光发丝线 / 顶缘高光），与其它页等宽芯片统一。
                         let gp_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -7108,7 +7109,7 @@ impl NativeApp {
                         // v0.2.458：接入站点表格数值列收进语义 / 中性芯片，与账号运维 / 调用历史表格统一。
                         // v0.2.506：数值芯片补微落影 + 玻璃受光。
                         let gacc_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
@@ -7148,7 +7149,7 @@ impl NativeApp {
                         let g_models = jint(g, "models");
                         // v0.2.506：模型数芯片补微落影 + 玻璃受光，与账号 / 存活芯片同一受光语言。
                         let gmod_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
@@ -7380,7 +7381,7 @@ impl NativeApp {
                         hresp.on_hover_text(format!("健康度 {:.2}（成功 {} · 失败 {}）；≥0.60 良好，≥0.30 一般，其余较差", h, group_num(a_ok), group_num(a_fail)));
                         let hp = ui.painter();
                         let h_track = Rect::from_min_size(Pos2::new(hrect.min.x, hrect.center().y - 2.0), Vec2::new(32.0, 4.0));
-                        hp.rect_filled(h_track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if col.dark { 0.12 } else { 0.07 }));
+                        hp.rect_filled(h_track, CornerRadius::same(2), pt::mix(col.surface, col.ink, v640_surface_ink_mix2_f(col.dark)));
                         // v0.2.514：健康度迷你条补齐内凹顶线与填充顶部受光，与总览进度条 / 明细占比条同一玻璃语言（深浅主题各一档）。
                         hp.hline(egui::Rangef::new(h_track.min.x + 2.0, h_track.max.x - 2.0), h_track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if col.dark { 0.22 } else { 0.08 })));
                         hp.rect_stroke(h_track, CornerRadius::same(2), Stroke::new(1.0, pt::a(col.border, 0.55)), StrokeKind::Inside);
@@ -7401,7 +7402,7 @@ impl NativeApp {
                         let a_sf_txt = format!("{} / {}", group_num(a_ok), group_num(a_fail));
                         let a_sf_hover = format!("成功 {} 次 · 失败 {} 次", group_num(a_ok), group_num(a_fail));
                         egui::Frame::new()
-                            .fill(pt::a(a_sf_col, if col.dark { 0.12 } else { 0.07 }))
+                            .fill(pt::a(a_sf_col, v640_surface_ink_mix2_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(a_sf_col, if col.dark { 0.30 } else { 0.20 })))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
@@ -7415,7 +7416,7 @@ impl NativeApp {
                             let a_ms_txt = format!("{} ms", group_num(a_ms));
                             let a_ms_hover = format!("最近一次调用耗时：{} ms", group_num(a_ms));
                             egui::Frame::new()
-                                .fill(pt::a(a_ms_col, if col.dark { 0.12 } else { 0.07 }))
+                                .fill(pt::a(a_ms_col, v640_surface_ink_mix2_f(col.dark)))
                                 .stroke(Stroke::new(1.0, pt::a(a_ms_col, if col.dark { 0.30 } else { 0.20 })))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(7, 1))
@@ -8006,7 +8007,7 @@ impl NativeApp {
                                     let rest: Vec<&str> = models.iter().skip(8).filter_map(|m| m.as_str()).collect();
                                     // v0.2.444：+N 改为带边芯片，悬停仍列出其余模型。
                                     egui::Frame::new()
-                                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                        .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::symmetric(6, 2))
@@ -8516,7 +8517,7 @@ impl NativeApp {
                             // v0.2.450：协议改为等宽芯片（圆角 6、内边距 6/1），悬停说明保持。
                             // v0.2.502：协议芯片补微投影 + 玻璃受光，与其它页芯片统一。
                             let cp_chip = egui::Frame::new()
-                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
@@ -8789,7 +8790,7 @@ impl NativeApp {
                     let mname = jstr(m, "model");
                     // v0.2.451：模型键改为等宽芯片，与账号运维/生态账本的模型芯片语言统一。
                     let mk_chip = egui::Frame::new()
-                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                        .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(6, 1))
@@ -9110,7 +9111,7 @@ impl NativeApp {
                         let c_acc = jstr(c, "account");
                         // v0.2.452：模型名改等宽芯片（与账号/模型/生态页语言统一）。
                         let cm_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9129,7 +9130,7 @@ impl NativeApp {
                         let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.info() } else { col.warn() };
                         // v0.2.452：耗时改语义色芯片。
                         let ms_chip = egui::Frame::new()
-                            .fill(pt::a(ms_col, if col.dark { 0.12 } else { 0.07 }))
+                            .fill(pt::a(ms_col, v640_surface_ink_mix2_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9577,7 +9578,7 @@ impl NativeApp {
                         let h_acc = jstr(r, "account");
                         // v0.2.454：模型名改等宽芯片（与监控流水 / 可用模型一致）。
                         let hm_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9602,7 +9603,7 @@ impl NativeApp {
                         };
                         // v0.2.454：耗时改语义色芯片。
                         let hms_chip = egui::Frame::new()
-                            .fill(pt::a(ms_col, if col.dark { 0.12 } else { 0.07 }))
+                            .fill(pt::a(ms_col, v640_surface_ink_mix2_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9644,7 +9645,7 @@ impl NativeApp {
                         let cost = jf(r, "cost_usd");
                         // v0.2.454：费用改芯片（有费用→信息蓝淡底，零费用→淡灰描边占位）。
                         let hcost_chip = egui::Frame::new()
-                            .fill(if cost > 0.0 { pt::a(col.info(), if col.dark { 0.12 } else { 0.07 }) } else { pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }) })
+                            .fill(if cost > 0.0 { pt::a(col.info(), v640_surface_ink_mix2_f(col.dark)) } else { pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }) })
                             .stroke(Stroke::new(1.0, if cost > 0.0 { pt::a(col.info(), if col.dark { 0.30 } else { 0.20 }) } else { pt::a(col.border, 0.72) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -10242,7 +10243,7 @@ impl NativeApp {
                             // v0.2.452：出口地址改等宽芯片。
                             // v0.2.502：出口地址芯片补微落影 + 玻璃受光（与签到 / 调用历史数值芯片统一）。
                             let url_chip = egui::Frame::new()
-                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
@@ -10272,7 +10273,7 @@ impl NativeApp {
                             let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.info() } else { col.warn() };
                             // v0.2.452：延迟改语义色芯片。
                             let lat_chip = egui::Frame::new()
-                                .fill(pt::a(lat_col, if col.dark { 0.12 } else { 0.07 }))
+                                .fill(pt::a(lat_col, v640_surface_ink_mix2_f(col.dark)))
                                 .stroke(Stroke::new(1.0, pt::a(lat_col, if col.dark { 0.30 } else { 0.20 })))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
@@ -10442,7 +10443,7 @@ impl NativeApp {
                             // v0.2.447：模型名收进等宽芯片，与调用历史/站点表的芯片语言一致。
                             // v0.2.502：价格表模型芯片补微落影 + 玻璃受光，与其它页芯片统一。
                             let pm_chip = egui::Frame::new()
-                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
@@ -10526,7 +10527,7 @@ impl NativeApp {
                     let bind_disp = if !https_loaded || bind.trim().is_empty() { "—".to_string() } else { bind.to_string() };
                     // v0.2.462：监听地址收进等宽芯片，与全局芯片体系统一。
                     egui::Frame::new()
-                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                        .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(7, 1))
@@ -13058,7 +13059,7 @@ impl NativeApp {
                         let kmasked = jstr(k, "masked");
                         // v0.2.457：密钥遮罩收进等宽芯片（淡墨底 + 协描边 + 微投影），与模型键 / 站名芯片统一。
                         let km_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .fill(pt::mix(col.surface, col.ink, v640_surface_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -13300,6 +13301,21 @@ fn v639_tif_hline_a(dark: bool) -> f32 {
 fn v639_ink_wash_f(dark: bool) -> f32 {
     if dark { 0.05_f32 } else { 0.03_f32 }
 }
+
+/// v0.2.640：卡片 / 面板底面墨色轻染混比（f32，作为 pt::mix(col.surface, col.ink, ...) 的混比入参）——
+/// 深色 0.06 / 浅色 0.035 常量（无缓动），按旧内联 if col.dark { 0.06 } else { 0.035 } 逐位一致
+/// （to_bits：dark=true → 0x3d75_c28f；dark=false → 0x3d0f_5c29）。入参仅 bool，无非有限输入。
+fn v640_surface_ink_wash_f(dark: bool) -> f32 {
+    if dark { 0.06_f32 } else { 0.035_f32 }
+}
+
+/// v0.2.640：进度条底轨 / 迷你条底轨 / 语义淡染 alpha 混比（f32，作为 pt::mix(col.surface, col.ink, ...) 与
+/// pt::a(..., ...) 的入参）—— 深色 0.12 / 浅色 0.07 常量（无缓动），按旧内联 if col.dark { 0.12 } else { 0.07 }
+/// 逐位一致（to_bits：dark=true → 0x3df5_c28f；dark=false → 0x3d8f_5c29）。入参仅 bool，无非有限输入。
+fn v640_surface_ink_mix2_f(dark: bool) -> f32 {
+    if dark { 0.12_f32 } else { 0.07_f32 }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -16788,4 +16804,26 @@ mod tests {
         assert!(v639_ink_wash_f(true).is_finite());
         assert!(v639_ink_wash_f(false).is_finite());
     }
+
+    #[test]
+    fn v640_ink_wash_and_mix2_f_branches() {
+        use super::{v640_surface_ink_mix2_f, v640_surface_ink_wash_f};
+        // v0.2.640：底面墨色轻染混比，与旧内联 if col.dark { 0.06 } else { 0.035 } 逐位一致（to_bits）。
+        assert_eq!(v640_surface_ink_wash_f(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v640_surface_ink_wash_f(false).to_bits(), 0x3d0f_5c29);
+        // v0.2.640：底轨 / 淡染混比，与旧内联 if col.dark { 0.12 } else { 0.07 } 逐位一致（to_bits）。
+        assert_eq!(v640_surface_ink_mix2_f(true).to_bits(), 0x3df5_c28f);
+        assert_eq!(v640_surface_ink_mix2_f(false).to_bits(), 0x3d8f_5c29);
+        for &dark in &[true, false] {
+            let old_wash = if dark { 0.06_f32 } else { 0.035_f32 };
+            assert_eq!(v640_surface_ink_wash_f(dark).to_bits(), old_wash.to_bits());
+            let old_mix2 = if dark { 0.12_f32 } else { 0.07_f32 };
+            assert_eq!(v640_surface_ink_mix2_f(dark).to_bits(), old_mix2.to_bits());
+        }
+        assert!(v640_surface_ink_wash_f(true).is_finite());
+        assert!(v640_surface_ink_wash_f(false).is_finite());
+        assert!(v640_surface_ink_mix2_f(true).is_finite());
+        assert!(v640_surface_ink_mix2_f(false).is_finite());
+    }
+
 }
