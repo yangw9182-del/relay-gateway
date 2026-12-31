@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.644：图表第一百四十八轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 读数条（stat_strip）信标柔光晕底色透明度抽成纯函数 v644_stat_beacon_halo_a（stat_strip 截断值 / 截断标签 / 常规项三处信标晕各 1 处，共 3 处调用点），替换旧内联
+//!   `pt::a(*vc, 0.22)` 中的字面量 0.22：恒 0.22（0x3e61_47ae）；同文件柱状图/环形图等其它 0.22 透明度语义独立保持原位不改；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 折线图与双线成功率图零值退化末点（半径 1.5 小实心点）透明度抽成纯函数 v644_line_zero_end_dot_a（line_chart 与 line_chart2 各 1 处，共 2 处调用点），替换旧内联
+//!   `pt::a(color/okc, 0.70)` 中的字面量 0.70：恒 0.70（0x3f33_3333）；其它 0.70 语义独立保持原位不改；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 2 个 v644_stat_beacon_halo_a_const / v644_line_zero_end_dot_a_const，覆盖位型、旧内联对照与重复调用稳定性；测试数 188 -> 190。
 //! v0.2.643：图表第一百四十七轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 读数条（stat_strip）项间分隔圆点底色透明度抽成纯函数 v643_stat_sep_dot_a（stat_strip 三处分隔点各 1 处，共 3 处调用点），替换旧内联
 //!   `pt::a(col.muted, 0.55)` 中的字面量 0.55：恒 0.55（0x3f0c_cccd）；hbar 占比列暗化态文字 `pt::a(col.muted, 0.55)` 语义独立保持原位不改；
@@ -1523,7 +1531,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                         clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, v643_stat_sep_dot_a()));
                     }
                     let sx = x + sep;
-                    clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
+                    clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, v644_stat_beacon_halo_a()));
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
                     clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, label, fl.clone(), pt::mix(col.muted, col.ink, v636_stat_label_mix_k(dark)));
                     clip.text(Pos2::new(sx + dot_w + wl + 5.0, cy), Align2::LEFT_CENTER, &vtxt, fv.clone(), pt::mix(*vc, col.ink, v637_stat_value_mix_k(dark)));
@@ -1553,7 +1561,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                             clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, v643_stat_sep_dot_a()));
                         }
                         let sx = x + sep;
-                        clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
+                        clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, v644_stat_beacon_halo_a()));
                         clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
                         clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, v636_stat_label_mix_k(dark)));
                         // v0.2.533：同上，极窄紧排（lab_avail 12–18px）下保底输出「单字 + …」可能宽于 lab_avail，
@@ -1568,7 +1576,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, v643_stat_sep_dot_a()));
         }
         x += sep;
-        clip.circle_filled(Pos2::new(x + 3.2, cy), 2.6, pt::a(*vc, 0.22));
+        clip.circle_filled(Pos2::new(x + 3.2, cy), 2.6, pt::a(*vc, v644_stat_beacon_halo_a()));
         clip.circle_filled(Pos2::new(x + 3.2, cy), 1.65, *vc);
         x += dot_w;
         clip.text(
@@ -4031,7 +4039,7 @@ fn line_chart_impl(
             p.circle_filled(*last, 1.4, Color32::WHITE);
         } else {
             p.circle_filled(*last, 2.4, col.surface);
-            p.circle_filled(*last, 1.5, pt::a(color, 0.70));
+            p.circle_filled(*last, 1.5, pt::a(color, v644_line_zero_end_dot_a()));
         }
     }
     // 悬停：准线 + 数据点 + 玻璃读数浮层
@@ -4262,7 +4270,7 @@ fn line_chart2_impl(
             p.circle_filled(*last, 1.4, Color32::WHITE);
         } else {
             p.circle_filled(*last, 2.4, col.surface);
-            p.circle_filled(*last, 1.5, pt::a(okc, 0.70));
+            p.circle_filled(*last, 1.5, pt::a(okc, v644_line_zero_end_dot_a()));
         }
     }
     if let Some(last) = flr.last() {
@@ -5980,6 +5988,24 @@ fn v642_soft_glow_a(dark: bool, strong: bool) -> f32 {
 /// 测试名：v643_stat_sep_dot_a_const。无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v643_stat_sep_dot_a() -> f32 {
     0.55f32
+}
+
+/// v0.2.644：读数条（stat_strip）信标柔光晕底色透明度（纯逻辑，便于单测）——
+/// 恒 0.22（0x3e61_47ae），与旧内联 `pt::a(*vc, 0.22)` 中的字面量 0.22 逐位一致；
+/// 语义：stat_strip 信标（半径 2.6、中心 x + 3.2 / sx + 3.2）的半透明柔光晕底色透明度；
+/// 调用点：截断值分支、截断标签分支、常规项分支各 1 处（共 3 处）；测试名：v644_stat_beacon_halo_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v644_stat_beacon_halo_a() -> f32 {
+    0.22f32
+}
+
+/// v0.2.644：折线图 / 双线成功率图零值退化末点透明度（纯逻辑，便于单测）——
+/// 恒 0.70（0x3f33_3333），与旧内联 `pt::a(color/okc, 0.70)` 中的字面量 0.70 逐位一致；
+/// 语义：末端值为 0 时退化为贴基线小实心点（半径 1.5）的曲线主色透明度（不画大光晕，避免压在轴上）；
+/// 调用点：line_chart 与 line_chart2 各 1 处（共 2 处）；测试名：v644_line_zero_end_dot_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v644_line_zero_end_dot_a() -> f32 {
+    0.70f32
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10865,5 +10891,43 @@ mod tests {
             assert_eq!(v643_stat_sep_dot_a().to_bits(), 0x3f0c_cccd);
         }
         assert_eq!(v643_stat_sep_dot_a(), 0.55f32);
+    }
+
+    // ---- v0.2.644：读数条信标柔光晕底色透明度抽离 v644_stat_beacon_halo_a ----
+    #[test]
+    fn v644_stat_beacon_halo_a_const() {
+        use super::v644_stat_beacon_halo_a;
+        // v644_stat_beacon_halo_a：旧内联 `pt::a(*vc, 0.22)` 中的字面量 0.22（f32，Python struct 精确位型）：
+        // 恒 0.22（0x3e61_47ae）；无输入、无退化分支。
+        assert_eq!(v644_stat_beacon_halo_a().to_bits(), 0x3e61_47ae);
+        assert!(v644_stat_beacon_halo_a().is_finite());
+        assert!(v644_stat_beacon_halo_a() > 0.0 && v644_stat_beacon_halo_a() <= 1.0);
+        {
+            let old: f32 = 0.22;
+            assert_eq!(v644_stat_beacon_halo_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v644_stat_beacon_halo_a().to_bits(), 0x3e61_47ae);
+        }
+        assert_eq!(v644_stat_beacon_halo_a(), 0.22f32);
+    }
+
+    // ---- v0.2.644：折线图 / 双线成功率图零值退化末点透明度抽离 v644_line_zero_end_dot_a ----
+    #[test]
+    fn v644_line_zero_end_dot_a_const() {
+        use super::v644_line_zero_end_dot_a;
+        // v644_line_zero_end_dot_a：旧内联 `pt::a(color/okc, 0.70)` 中的字面量 0.70（f32，Python struct 精确位型）：
+        // 恒 0.70（0x3f33_3333）；无输入、无退化分支。
+        assert_eq!(v644_line_zero_end_dot_a().to_bits(), 0x3f33_3333);
+        assert!(v644_line_zero_end_dot_a().is_finite());
+        assert!(v644_line_zero_end_dot_a() > 0.0 && v644_line_zero_end_dot_a() <= 1.0);
+        {
+            let old: f32 = 0.70;
+            assert_eq!(v644_line_zero_end_dot_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v644_line_zero_end_dot_a().to_bits(), 0x3f33_3333);
+        }
+        assert_eq!(v644_line_zero_end_dot_a(), 0.70f32);
     }
 }

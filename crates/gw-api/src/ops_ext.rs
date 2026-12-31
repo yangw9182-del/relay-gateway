@@ -7,6 +7,10 @@
 //! 抽成纯函数 `v639_budget_cooldown_active(now: u64, prev: u64, window: u64) -> bool`（全 u64 域逐位一致，含时钟回拨/饱和边界）；单测 14 → 15。
 //! v0.2.642：预算告警显式冷却窗（0 回落 30 天）抽成纯函数 `v642_budget_window_or_default(cooldown_secs: u64) -> u64`
 //! （旧内联 `budget_alert_window` 逐值一致，仅替换函数体比较分支）；单测 15 → 16。
+//! v0.2.644：预算告警触发判定 `budget_alert_should_fire` 内联的
+//! `monthly_budget_usd.is_finite() && monthly_budget_usd > 0.0 && spent_usd.is_finite() && spent_usd >= monthly_budget_usd`
+//! 抽成纯函数 `v644_budget_alert_fires(budget_usd: f64, spent_usd: f64) -> bool`（全 f64 域逐位一致，
+//! 含 NaN/±Inf/±0/子正规数/相邻浮点边界；原函数名保留为薄包装）；单测 16 → 17。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,10 +59,25 @@ pub struct OpsNotifyConfig {
 /// v0.2.521: NaN / Inf budget or spend must never trigger an alert.
 /// A non-finite budget is treated as "unset", a non-finite spend as "unknown".
 fn budget_alert_should_fire(monthly_budget_usd: f64, spent_usd: f64) -> bool {
-    monthly_budget_usd.is_finite()
-        && monthly_budget_usd > 0.0
+    // v0.2.644：判定式改走纯函数 v644_budget_alert_fires（逐位一致）。
+    v644_budget_alert_fires(monthly_budget_usd, spent_usd)
+}
+
+/// v0.2.644：预算告警触发判定（纯函数，`budget_alert_should_fire` 内联
+/// `monthly_budget_usd.is_finite() && monthly_budget_usd > 0.0 && spent_usd.is_finite()
+/// && spent_usd >= monthly_budget_usd`）。
+///
+/// 与旧内联式全 f64 域逐位一致（比较与 `is_finite`，无算术、无溢出、无 panic）：
+/// - 预算非有限（NaN / ±Inf）或 `<= 0.0`（含 `+0.0` / `-0.0` / 负数）→ `false`（视作未设预算）；
+/// - 花费非有限（NaN / ±Inf）→ `false`（视作未知，不告警）；
+/// - 两者均有限、预算 `> 0.0` 且 `spent_usd >= monthly_budget_usd` → `true`（恰等阈值也算超）；
+/// - 负零/-0.0 预算因 `> 0.0` 为 false 而落到 `false`；子正规数预算 `> 0.0` 可正常触发。
+fn v644_budget_alert_fires(budget_usd: f64, spent_usd: f64) -> bool {
+    // v0.2.644：预算有限且为正、花费有限且不低于预算才触发。
+    budget_usd.is_finite()
+        && budget_usd > 0.0
         && spent_usd.is_finite()
-        && spent_usd >= monthly_budget_usd
+        && spent_usd >= budget_usd
 }
 
 /// v0.2.521: effective alert cooldown window; explicit 0 falls back to 30 days.
@@ -951,5 +970,125 @@ mod tests {
             cases += 1;
         }
         assert_eq!(cases, 15);
+    }
+
+    // ---------- v0.2.644：预算告警触发判定抽成纯函数 v644_budget_alert_fires ----------
+    #[test]
+    fn v644_budget_alert_fires_branches_match_inline_and_edges() {
+        use super::{budget_alert_should_fire, v644_budget_alert_fires};
+        // 逐位核对常用阈值：9.999 < 10.0 不触发；10.0 恰等触发；12.5 触发（Python struct.pack 核对位型）。
+        assert_eq!(9.999f64.to_bits(), 0x4023_ff7c_ed91_6873);
+        assert_eq!(10.0f64.to_bits(), 0x4024_0000_0000_0000);
+        assert_eq!(12.5f64.to_bits(), 0x4029_0000_0000_0000);
+        assert_eq!(0.1f64.to_bits(), 0x3fb9_9999_9999_999a);
+        // 常规分支：恰等阈值触发；低于阈值不触发。
+        assert!(v644_budget_alert_fires(10.0, 10.0));
+        assert!(v644_budget_alert_fires(10.0, 12.5));
+        assert!(!v644_budget_alert_fires(10.0, 9.999));
+        assert!(v644_budget_alert_fires(0.1, 0.1));
+        // 预算非法：NaN / ±Inf / +0.0 / -0.0 / 负数 → 恒 false。
+        assert!(!v644_budget_alert_fires(f64::NAN, 100.0));
+        assert!(!v644_budget_alert_fires(-f64::NAN, 100.0));
+        assert!(!v644_budget_alert_fires(f64::INFINITY, 100.0));
+        assert!(!v644_budget_alert_fires(f64::NEG_INFINITY, 100.0));
+        assert!(!v644_budget_alert_fires(0.0, 0.0));
+        assert!(!v644_budget_alert_fires(-0.0, 0.0));
+        assert!(!v644_budget_alert_fires(-0.0, -0.0));
+        assert!(!v644_budget_alert_fires(-5.0, 100.0));
+        assert!(!v644_budget_alert_fires(-5.0, f64::INFINITY));
+        assert!(!v644_budget_alert_fires(f64::MIN, f64::MAX));
+        // 花费非法：NaN / ±Inf → 恒 false（即使预算合法）。
+        assert!(!v644_budget_alert_fires(10.0, f64::NAN));
+        assert!(!v644_budget_alert_fires(10.0, -f64::NAN));
+        assert!(!v644_budget_alert_fires(10.0, f64::INFINITY));
+        assert!(!v644_budget_alert_fires(10.0, f64::NEG_INFINITY));
+        assert!(!v644_budget_alert_fires(f64::MAX, f64::NEG_INFINITY));
+        // 极值：预算 f64::MAX 且花费同为 f64::MAX → true；花费取下一个更小浮点（位型 -1）→ false。
+        assert!(v644_budget_alert_fires(f64::MAX, f64::MAX));
+        let max_down = f64::from_bits(f64::MAX.to_bits() - 1);
+        assert!(max_down < f64::MAX);
+        assert!(!v644_budget_alert_fires(f64::MAX, max_down));
+        // f64::MIN 是最大负有限值（-1.7976931348623157e308），作预算因 <= 0 恒不触发。
+        assert!(f64::MIN < 0.0);
+        assert!(!v644_budget_alert_fires(f64::MIN, f64::MAX));
+        // 5e-324 是 f64 最小正子正规数（位型 0x1），> 0.0 成立。
+        assert_eq!(5e-324f64.to_bits(), 0x0000_0000_0000_0001);
+        assert!(5e-324f64 > 0.0);
+        assert!(v644_budget_alert_fires(5e-324, 0.0));
+        assert!(v644_budget_alert_fires(5e-324, 5e-324));
+        // 相邻浮点：0.1 的下邻 < 0.1 不触发；上邻 >= 0.1 触发（0.1 与上邻的位型差 1）。
+        let up = f64::from_bits(0.1f64.to_bits() + 1);
+        let down = f64::from_bits(0.1f64.to_bits() - 1);
+        assert!(up > 0.1);
+        assert!(down < 0.1);
+        assert!(v644_budget_alert_fires(0.1, up));
+        assert!(!v644_budget_alert_fires(0.1, down));
+        assert!(v644_budget_alert_fires(0.1, 0.1));
+        // 逐值对照旧内联式：预算 19 × 花费 15 = 285 组，并同时核对薄包装入口。
+        let budgets = [
+            0.0f64,
+            -0.0,
+            -5.0,
+            -1e-300,
+            5e-324,
+            0.1,
+            1.0,
+            9.999,
+            10.0,
+            10.000000000000002,
+            12.5,
+            100.0,
+            1e6,
+            1e300,
+            f64::MIN,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let spends = [
+            0.0f64,
+            -0.0,
+            -1.0,
+            -f64::MAX,
+            5e-324,
+            0.09999999999999999,
+            0.1,
+            9.999,
+            10.0,
+            12.5,
+            1e6,
+            1e300,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let mut cases = 0usize;
+        let mut fires = 0usize;
+        for b in budgets {
+            for s in spends {
+                let old = b.is_finite() && b > 0.0 && s.is_finite() && s >= b;
+                let got = v644_budget_alert_fires(b, s);
+                assert_eq!(got, old, "b={b} s={s}");
+                assert_eq!(budget_alert_should_fire(b, s), old, "wrapper b={b} s={s}");
+                if got {
+                    fires += 1;
+                }
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 285);
+        // 手算触发数逐行核对（Python f64 实算）：合法预算行（有限且 >0，共 13 行）命中数按序：
+        // 5e-324→9（15 个花费里有限非负的 0.0,5e-324,0.099...,0.1,9.999,10.0,12.5,1e6,1e300,1.79e308 中
+        //   >=5e-324 的有 9 个：0.0 不命中）；0.1→7；1.0→6；9.999→6；10.0→5；10.000000000000002→4；
+        // 12.5→4；100.0→3；1e6→3；1e300→2；f64::MIN_POSITIVE(2.225e-308)→8；f64::MAX→1；
+        // 合计 9+7+6+6+5+4+4+3+3+2+8+1 = 58。
+        assert_eq!(fires, 58);
+        // 重复调用稳定性：同输入 3 次一致。
+        for _ in 0..3 {
+            assert!(v644_budget_alert_fires(10.0, 10.0));
+            assert!(!v644_budget_alert_fires(10.0, 9.999));
+            assert!(!v644_budget_alert_fires(f64::NAN, f64::INFINITY));
+        }
     }
 }

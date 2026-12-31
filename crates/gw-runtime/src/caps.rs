@@ -27,6 +27,10 @@
 //! v0.2.642：`Caps::latency` 的非有限延迟归零 `if e.lat.is_finite() { e.lat } else { 0.0 }`
 //! 抽成纯函数 `v642_finite_lat(lat: f64) -> f64`（全 f64 域逐位一致，含 NaN/±Inf/±0/子正规数）；
 //! 单测 13 → 14。
+//!
+//! v0.2.644：`Caps::for_model` 结果缓存条数超限清空判定 `c.len() > 512` 抽成纯函数
+//! `v644_caps_cache_over_limit(len: usize) -> bool`（全 usize 域逐值一致，含 512/513 边界与 usize::MAX）；
+//! 单测 14 → 15。
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -239,6 +243,17 @@ fn v642_finite_lat(lat: f64) -> f64 {
     }
 }
 
+/// v0.2.644：结果缓存超限清空判定（纯函数，`CapsDb::for_model` 内联 `if c.len() > 512`）。
+///
+/// 与旧内联式全 usize 域逐值一致：
+/// - `len <= 512`（含 0、1、512 自身）→ `false`（不清空，照常插入）；
+/// - `len >= 513`（含 `usize::MAX`）→ `true`（清空后再插入，避免缓存无界增长）。
+/// 纯比较，无算术、无溢出、无 panic。
+fn v644_caps_cache_over_limit(len: usize) -> bool {
+    // v0.2.644：缓存条数严格大于 512 才清空。
+    len > 512
+}
+
 /// v0.2.636：`Caps::for_model` 缓存命中判定（纯函数，旧内联式
 /// `hit.mtime == mtime && now.saturating_sub(hit.loaded_at) < CAPS_TTL`）。
 ///
@@ -307,7 +322,8 @@ impl CapsDb {
         }
         let caps = load_caps(&path).map(Arc::new);
         let mut c = self.cache.lock();
-        if c.len() > 512 {
+        // v0.2.644：超限清空判定改走纯函数 v644_caps_cache_over_limit（逐值一致）。
+        if v644_caps_cache_over_limit(c.len()) {
             c.clear();
         }
         c.insert(
@@ -1138,5 +1154,57 @@ mod tests {
         );
         assert_eq!(c.latency("g").to_bits(), 0u64);
         assert_eq!(c.latency("missing").to_bits(), 0u64);
+    }
+
+    // ---- v0.2.644：缓存超限清空判定纯函数 v644_caps_cache_over_limit ----
+    #[test]
+    fn v644_caps_cache_over_limit_branches_match_inline_and_edges() {
+        use super::v644_caps_cache_over_limit;
+        // 手算：阈值 512 恰不清空；513 起清空。
+        assert!(!v644_caps_cache_over_limit(0));
+        assert!(!v644_caps_cache_over_limit(1));
+        assert!(!v644_caps_cache_over_limit(255));
+        assert!(!v644_caps_cache_over_limit(511));
+        assert!(!v644_caps_cache_over_limit(512));
+        assert!(v644_caps_cache_over_limit(513));
+        assert!(v644_caps_cache_over_limit(514));
+        assert!(v644_caps_cache_over_limit(1024));
+        assert!(v644_caps_cache_over_limit(usize::MAX));
+        assert!(v644_caps_cache_over_limit(usize::MAX - 1));
+        // 逐值对照旧内联式 `len > 512`（14 个取值）。
+        let vals = [
+            0usize,
+            1,
+            2,
+            100,
+            500,
+            510,
+            511,
+            512,
+            513,
+            514,
+            600,
+            1000,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut hits = 0usize;
+        for len in vals {
+            let old = len > 512;
+            assert_eq!(v644_caps_cache_over_limit(len), old, "len={len}");
+            if old {
+                hits += 1;
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 14);
+        // 手算命中数：513, 514, 600, 1000, MAX-1, MAX 共 6 个。
+        assert_eq!(hits, 6);
+        // 重复调用稳定性：同输入 3 次一致。
+        for _ in 0..3 {
+            assert!(!v644_caps_cache_over_limit(512));
+            assert!(v644_caps_cache_over_limit(513));
+        }
     }
 }

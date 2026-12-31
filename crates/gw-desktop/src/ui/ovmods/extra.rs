@@ -102,6 +102,7 @@
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 悬停 / 按压缓动尚未起量判定阈值（11 处调用）抽为纯函数 `v641_hov_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；悬停 / 按压缓动接近满量判定阈值（4 处调用）抽为纯函数 `v641_hov_full_f`：深色 0.996 / 浅色 0.996（to_bits：true → 0x3f7e_f9db；false → 0x3f7e_f9db）。
 //! - v0.2.642：低风险纯重构（1 处 / 7 调用点，2027-01-01）—— 语义色调前景色（Color32，作为 `tcol` / `fg` / `pt::glow` 的语义色入参，7 处调用）抽为纯函数 `v642_tone_fg`：深色 tone.c500() / 浅色 tone.c600()（无缓动），按旧内联 `if dark { tone.c500() } else { tone.c600() }` 逐位一致（Color32 分量逐项相等）；入参 dark 与 Tone，无非有限输入；测试 `v642_tone_fg_branches`（mod tests 末尾，新增 1 个测试）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 三层发光信标 / 统计胶囊信标的白高光点 alpha（3 处调用）抽为纯函数 `v643_dot_gleam_a`：深色 0.62 / 浅色 0.62（to_bits：true → 0x3f1e_b852；false → 0x3f1e_b852）；三层发光信标细环描边 alpha（2 处调用）抽为纯函数 `v643_dot_ring_a`：深色 0.42 / 浅色 0.42（to_bits：true → 0x3ed7_0a3d；false → 0x3ed7_0a3d）。两函数共用测试 `v643_dot_gleam_and_ring_a_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 统计胶囊玻璃底面墨色淡染混比（2 处调用）抽为纯函数 `v644_glass_ink_wash_f`：深色 0.04 / 浅色 0.025（to_bits：true → 0x3d23_d70a；false → 0x3ccc_cccd）；环形图例表头 / 明细表头 / 最近调用表头 muted 向 ink 轻靠混比（3 处调用）抽为纯函数 `v644_head_ink_mix_f`：深色 0.30 / 浅色 0.30（to_bits：true → 0x3e99_999a；false → 0x3e99_999a）。两函数共用测试 `v644_glass_ink_and_head_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -384,7 +385,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     pt::glow(p, htk, 1, col.accent, v636_head_tick_glow_a(dark), 4);
                     p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.74 } else { 0.62 }));
                     // v0.2.509：深色主题图例表头「占比 / 合计」向 ink 混一档、底线略提亮，9pt 细字在极暗表面不发灰；浅色保持原口径。
-                    let lg_hd = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.94) };
+                    let lg_hd = if dark { pt::mix(col.muted, col.ink, v644_head_ink_mix_f(dark)) } else { pt::a(col.muted, 0.94) };
                     p.text(Pos2::new(lx + 14.0, hy), Align2::LEFT_CENTER, "占比", pt::bold_font(9.8), lg_hd);
                     // v0.2.512：表头「合计」按可用宽度自适应 —— 窄宽（尤其补出「其余」列后）先去掉「合计」前缀，
                     // 仍放不下则隐藏，避免与左侧「占比」标签相撞溢出。
@@ -410,7 +411,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         // v0.2.517：修复 pt::mix 丢 alpha —— 浅色主题 lg_hd 带 0.94 透明度，旧版直接 pt::mix(lg_hd, col.ink, 0.22) 会输出不透明纯色；
                         // 改为先在不透明 muted 上混 ink 再按主题赋 alpha，深浅主题口径一致。
                         let tot_c = if dark {
-                            pt::mix(pt::mix(col.muted, col.ink, 0.30), col.ink, 0.22)
+                            pt::mix(pt::mix(col.muted, col.ink, v644_head_ink_mix_f(dark)), col.ink, 0.22)
                         } else {
                             pt::a(pt::mix(col.muted, col.ink, 0.22), 0.94)
                         };
@@ -1110,7 +1111,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let tcol = v642_tone_fg(dark, *tone);
         pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
         pt::shadow(p, pr, 11, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
-        let glass_base = if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) };
+        let glass_base = if dark { pt::mix(col.elevated, col.ink, v644_glass_ink_wash_f(dark)) } else { pt::mix(col.surface, col.ink, v644_glass_ink_wash_f(dark)) };
         pt::grad_rect_v(p, pr.shrink2(Vec2::new(6.0, 2.5)), pt::a(tone.c500(), if dark { 0.10 } else { 0.05 }), pt::a(tone.c500(), 0.0));
         pt::boxed(
             p,
@@ -1147,7 +1148,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 p,
                 orr,
                 11,
-                if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) },
+                if dark { pt::mix(col.elevated, col.ink, v644_glass_ink_wash_f(dark)) } else { pt::mix(col.surface, col.ink, v644_glass_ink_wash_f(dark)) },
                 Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.80 })),
             );
             pt::top_hl(p, orr, 11, dark, 0.9);
@@ -1304,7 +1305,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.84 } else { 0.75 })));
     let hy = head_r.center().y;
     // v0.2.501：三列对齐 —— 时间列等宽起笔（固定 x 基准）：状态信标 / 时间 / 模型 / 右对齐「耗时 · 状态」。
-    let hcol = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.92) };
+    let hcol = if dark { pt::mix(col.muted, col.ink, v644_head_ink_mix_f(dark)) } else { pt::a(col.muted, 0.92) };
     p.text(Pos2::new(body.min.x + 21.0, hy), Align2::LEFT_CENTER, "时间", fh.clone(), hcol);
     // v0.2.527：窄卡表头防重叠 —— 旧版固定画「模型」且右列整段画「耗时 / 状态」，窄卡时右列文字左端会压到「模型」上；
     // 先量右列文字宽，仅当与「模型」留出 >= 12px 间隙时绘制完整表头，否则退化为右对齐短标签 / 不画右列（数据列不受影响）。
@@ -3707,6 +3708,20 @@ fn v643_dot_gleam_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3ed7_0a3d）。入参仅 bool，无非有限输入。
 fn v643_dot_ring_a(dark: bool) -> f32 {
     if dark { 0.42_f32 } else { 0.42_f32 }
+}
+
+/// v0.2.644：统计胶囊玻璃底面墨色淡染混比（f32，作为 `pt::mix(col.elevated / col.surface, col.ink, ...)` 的混比入参，2 处调用）——
+/// 深色 0.04 / 浅色 0.025 常量（无缓动），按旧内联 `if dark { 0.04 } else { 0.025 }` 逐位一致
+/// （to_bits：dark=true → 0x3d23_d70a；dark=false → 0x3ccc_cccd）。入参仅 bool，无非有限输入。
+fn v644_glass_ink_wash_f(dark: bool) -> f32 {
+    if dark { 0.04_f32 } else { 0.025_f32 }
+}
+
+/// v0.2.644：环形图例表头 / 明细表头 / 最近调用表头 muted 向 ink 轻靠混比（f32，作为 `pt::mix(col.muted, col.ink, ...)` 的混比入参，3 处调用）——
+/// 深色 0.30 / 浅色 0.30（两主题同值，无缓动），按旧内联 `if dark { 0.30 } else { 0.30 }` 逐位一致
+/// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e99_999a）。入参仅 bool，无非有限输入。
+fn v644_head_ink_mix_f(dark: bool) -> f32 {
+    if dark { 0.30_f32 } else { 0.30_f32 }
 }
 
 #[cfg(test)]
@@ -7009,5 +7024,37 @@ mod tests {
         assert!(v643_dot_gleam_a(false).is_finite());
         assert!(v643_dot_ring_a(true).is_finite());
         assert!(v643_dot_ring_a(false).is_finite());
+    }
+
+    #[test]
+    fn v644_glass_ink_and_head_mix_f_branches() {
+        use super::{v644_glass_ink_wash_f, v644_head_ink_mix_f};
+        // v0.2.644：统计胶囊玻璃底面墨色淡染混比，与旧内联 if dark { 0.04 } else { 0.025 } 逐位一致（to_bits）。
+        assert_eq!(v644_glass_ink_wash_f(true).to_bits(), 0x3d23_d70a);
+        assert_eq!(v644_glass_ink_wash_f(false).to_bits(), 0x3ccc_cccd);
+        // v0.2.644：表头 muted 向 ink 轻靠混比，与旧内联 if dark { 0.30 } else { 0.30 } 逐位一致（to_bits）。
+        assert_eq!(v644_head_ink_mix_f(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v644_head_ink_mix_f(false).to_bits(), 0x3e99_999a);
+        for &dark in &[true, false] {
+            let old_glass = if dark { 0.04_f32 } else { 0.025_f32 };
+            assert_eq!(v644_glass_ink_wash_f(dark).to_bits(), old_glass.to_bits());
+            let old_head = if dark { 0.30_f32 } else { 0.30_f32 };
+            assert_eq!(v644_head_ink_mix_f(dark).to_bits(), old_head.to_bits());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v644_glass_ink_wash_f(true).to_bits(), 0x3d23_d70a);
+            assert_eq!(v644_glass_ink_wash_f(false).to_bits(), 0x3ccc_cccd);
+            assert_eq!(v644_head_ink_mix_f(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v644_head_ink_mix_f(false).to_bits(), 0x3e99_999a);
+        }
+        assert!(v644_glass_ink_wash_f(true).is_finite());
+        assert!(v644_glass_ink_wash_f(false).is_finite());
+        assert!(v644_head_ink_mix_f(true).is_finite());
+        assert!(v644_head_ink_mix_f(false).is_finite());
+        assert!(v644_glass_ink_wash_f(true) >= 0.0 && v644_glass_ink_wash_f(true) <= 1.0);
+        assert!(v644_glass_ink_wash_f(false) >= 0.0 && v644_glass_ink_wash_f(false) <= 1.0);
+        assert!(v644_head_ink_mix_f(true) >= 0.0 && v644_head_ink_mix_f(true) <= 1.0);
+        assert!(v644_head_ink_mix_f(false) >= 0.0 && v644_head_ink_mix_f(false) <= 1.0);
     }
 }

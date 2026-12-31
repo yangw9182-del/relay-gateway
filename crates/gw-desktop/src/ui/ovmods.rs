@@ -1,4 +1,15 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.644：图表第一百四十八轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 顶边高光常规档透明度抽成纯函数 v644_top_hl_a（hero 头部胶囊 / 号池胶囊 / 自检胶囊 / 地址芯片 / 密钥芯片 / 快速连接胶囊共 6 处 pt::top_hl 调用点），替换旧内联
+//!   `pt::top_hl(..., 0.85)` 中的字面量 0.85：恒 0.85（0x3f59_999a）；同文件 0.9 / 0.95 / 0.75 / 0.80 / 0.65 等其它顶边高光档位语义独立保持原位不改；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 芯片 / 胶囊细描边常态透明度抽成纯函数 v644_border_edge_hi_a（hero 地址 / 密钥芯片描边、快速连接按钮常态描边、连接按钮常态描边、详情图标按钮态描边共 4 处调用点），替换旧内联
+//!   `pt::a(col.border, 0.95)` 中的字面量 0.95：恒 0.95（0x3f73_3333）；其它 0.95 语义独立保持原位不改；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 读数条下方细分隔线透明度抽成纯函数 v644_strip_divider_a（下拉 / 成功率 / 双线 / 延迟四分位四张卡片的 sr 分隔横线各 1 处，共 4 处调用点），替换旧内联
+//!   `pt::a(col.border, 0.42)` 中的字面量 0.42：恒 0.42（0x3ed7_0a3d）；其它 0.42 语义独立保持原位不改；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 3 个 v644_top_hl_a_const / v644_border_edge_hi_a_const / v644_strip_divider_a_const，覆盖位型、旧内联对照与重复调用稳定性；测试数 186 -> 189。
 //! v0.2.643：图表第一百四十七轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - hero 地址 / 密钥芯片悬停强调色柔光透明度抽成纯函数 v643_chip_hover_glow_a（地址芯片与密钥芯片悬停 pt::glow 各 1 处，共 2 处调用点），替换旧内联
 //!   `if dark { 0.30 } else { 0.20 }`：深色恒 0.30（0x3e99_999a）、浅色恒 0.20（0x3e4c_cccd）（用于 pt::glow(p, cp/kr, pt::R_SMALL, col.accent, a, 9)，逐位一致）；
@@ -1009,7 +1020,7 @@ fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y
     pt::glow(p, r, 11, fg, if col.dark { 0.20 } else { 0.14 }, 8);
     pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(col.dark)));
     pt::paint_tex_cr(p, tex, r, CornerRadius::same(11), Stroke::new(1.0, pt::a(fg, 0.34)));
-    pt::top_hl(p, r, 11, col.dark, 0.85);
+    pt::top_hl(p, r, 11, col.dark, v644_top_hl_a());
     let show: String = match head_pill_plan(pill_w, tw) {
         PillLabel::Full => label.to_string(),
         PillLabel::Fitted(bud) => {
@@ -1263,7 +1274,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
         let st_c = pt::a(pt::mix(okc, col.border, st_k), v604_pill_edge_a(st_a, st_k));
         pt::boxed(p, pr, 11, pt::a(okc, if dark { 0.16 } else { 0.11 }), Stroke::new(1.0, st_c));
-        pt::top_hl(p, pr, 11, dark, 0.85);
+        pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
         p.circle_filled(dc, 6.2, pt::a(okc, if dark { 0.14 } else { 0.12 }));
         p.circle_filled(dc, 4.2, pt::a(okc, if dark { 0.30 } else { 0.26 }));
@@ -1290,7 +1301,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
             let bp_c = pt::a(pt::mix(col.accent, col.border, bp_k), v604_pill_edge_a(bp_a, bp_k));
             pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, bp_c));
-            pt::top_hl(p, pr, 11, dark, 0.85);
+            pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
             let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
             p.circle_filled(adc, 5.2, pt::a(col.accent, v641_pill_dot_halo_a(dark)));
             p.circle_filled(adc, 2.4, col.accent);
@@ -1315,7 +1326,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
             let sp_c = pt::a(pt::mix(tone.c500(), col.border, sp_k), v604_pill_edge_a(sp_a, sp_k));
             pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, sp_c));
-            pt::top_hl(p, pr, 11, dark, 0.85);
+            pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
             p.circle_filled(sdc, 5.2, pt::a(tone.c500(), v641_pill_dot_halo_a(dark)));
             p.circle_filled(sdc, 2.4, tone.c500());
@@ -1329,7 +1340,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let cy = py + pill_h + 6.0 + 11.0;
     // v0.2.356：chips 改为中性表面 + 细边（旧版半透明白在浅色渐变上显脏）
     let chip_bg = if dark { col.elevated } else { col.surface };
-    let chip_bd = pt::a(col.border, 0.95);
+    let chip_bd = pt::a(col.border, v644_border_edge_hi_a());
     let chip_fg = col.ink;
     pt::tl(p, lab1, lx, cy, 12.0, false, muted);
     let cp = Rect::from_min_size(Pos2::new(chip1_x, cy - 11.0), Vec2::new(ep_w, 22.0));
@@ -1344,7 +1355,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         pt::glow(p, cp, pt::R_SMALL, col.accent, v643_chip_hover_glow_a(dark), 9);
     }
     pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
-    pt::top_hl(p, cp, pt::R_SMALL, dark, 0.85);
+    pt::top_hl(p, cp, pt::R_SMALL, dark, v644_top_hl_a());
     // v0.2.534：极窄芯片（ep_w < 48px）下预算 `ep_w − 40` 会 ≤ 0，fit_text 保底「单字 + …」仍越出芯片 → 预算下限 8px 且 ≤ 实测宽放不下则省略。
     // v0.2.576：芯片文案预算走纯函数 hero_chip_text_budget（常规有限宽逐位不变；非有限回落 8px）。
     let ep_budget: f32 = hero_chip_text_budget(ep_w);
@@ -1382,7 +1393,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         pt::glow(p, kr, pt::R_SMALL, col.accent, v643_chip_hover_glow_a(dark), 9);
     }
     pt::boxed(p, kr, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
-    pt::top_hl(p, kr, pt::R_SMALL, dark, 0.85);
+    pt::top_hl(p, kr, pt::R_SMALL, dark, v644_top_hl_a());
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         p.rect_filled(kr, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, v639_chip_hover_mix_k(dark)));
@@ -1543,7 +1554,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
                 draw_r,
                 pt::R_CTRL,
                 fill,
-                Stroke::new(1.0, if pressed || hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.95) }),
+                Stroke::new(1.0, if pressed || hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, v644_border_edge_hi_a()) }),
             );
             pt::top_hl(p, draw_r, pt::R_CTRL, dark, 0.9);
             let fg = col.ink;
@@ -3659,6 +3670,33 @@ fn v643_pill_dot_hi_a() -> f32 {
     0.64f32
 }
 
+/// v0.2.644：顶边高光常规档透明度（纯逻辑，便于单测）——
+/// 恒 0.85（0x3f59_999a），与旧内联 `pt::top_hl(..., 0.85)` 中的字面量 0.85 逐位一致；
+/// 语义：hero 头部胶囊、号池 / 自检胶囊、地址 / 密钥芯片、快速连接胶囊六处 pt::top_hl 顶边高光透明度；
+/// 调用点：上述六处各 1 处（共 6 处）；测试名：v644_top_hl_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v644_top_hl_a() -> f32 {
+    0.85f32
+}
+
+/// v0.2.644：芯片 / 胶囊细描边常态透明度（纯逻辑，便于单测）——
+/// 恒 0.95（0x3f73_3333），与旧内联 `pt::a(col.border, 0.95)` 中的字面量 0.95 逐位一致；
+/// 语义：hero 地址芯片与密钥芯片描边、快速连接按钮常态描边、连接按钮常态描边、详情图标按钮常态描边透明度；
+/// 调用点：上述四处各 1 处（共 4 处）；测试名：v644_border_edge_hi_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v644_border_edge_hi_a() -> f32 {
+    0.95f32
+}
+
+/// v0.2.644：读数条下方细分隔线透明度（纯逻辑，便于单测）——
+/// 恒 0.42（0x3ed7_0a3d），与旧内联 `pt::a(col.border, 0.42)` 中的字面量 0.42 逐位一致；
+/// 语义：读数条（sr）下方细分隔横线（sr.max.y + 1.0）的边框色透明度；
+/// 调用点：下拉 / 成功率 / 双线成功率 / 延迟四分位四张卡片各 1 处（共 4 处）；测试名：v644_strip_divider_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v644_strip_divider_a() -> f32 {
+    0.42f32
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4067,7 +4105,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let _ = ui.interact(sr, egui::Id::new(("ovm", key, "bucket_legend", mode)), Sense::hover())
                         .on_hover_text("成功桶 √N：有成功请求的分钟桶数；失败桶 ×N：有失败请求的分钟桶数");
                 }
-                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, v644_strip_divider_a())));
                 chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
             let n = buckets.len().min(48);
@@ -4156,7 +4194,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let _ = ui.interact(sr, egui::Id::new(("ovm", key, "bucket_legend", mode)), Sense::hover())
                         .on_hover_text("成功桶 √N：有成功请求的分钟桶数；失败桶 ×N：有失败请求的分钟桶数");
                 }
-                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, v644_strip_divider_a())));
                 chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
             ch::hbar(p, chart, &rows, col, 26.0);
@@ -4782,7 +4820,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                         .on_hover_text("成功桶 √N：有成功请求的分钟桶数；失败桶 ×N：有失败请求的分钟桶数");
                 }
                 // 读数条下方细分隔线（与绘图区留缝）
-                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, v644_strip_divider_a())));
                 plot = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
             // 底部脚注（成功率 / 总请求 / 最新点）：仅在高度充足时单独预留一行，避免挤压绘图区。
@@ -5101,7 +5139,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     ]
                 };
                 ch::stat_strip(p, sr, col, &items);
-                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, 0.42)));
+                p.hline(egui::Rangef::new(sr.min.x + 2.0, sr.max.x - 2.0), sr.max.y + 1.0, Stroke::new(1.0, pt::a(col.border, v644_strip_divider_a())));
                 chart = Rect::from_min_max(Pos2::new(body.min.x, sr.max.y + 4.0), body.max);
             }
             ch::hbar(p, chart, &rows, col, row_h_b);
@@ -5562,7 +5600,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // v0.2.630：按钮常态暗色投影透明度走纯函数 v630_connect_btn_shadow_u8（无浮点输入、无退化分支，恒逐位一致）。
             pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, v630_connect_btn_shadow_u8(hov, dark)));
         }
-        pt::boxed(p, *br, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.52) } else { pt::a(col.border, 0.95) }));
+        pt::boxed(p, *br, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.52) } else { pt::a(col.border, v644_border_edge_hi_a()) }));
         p.hline(
             egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0),
             br.min.y + 1.0,
@@ -5690,7 +5728,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                 } else if hov {
                     pt::a(col.accent, 0.52)
                 } else {
-                    pt::a(col.border, 0.95)
+                    pt::a(col.border, v644_border_edge_hi_a())
                 },
             ),
         );
@@ -10055,5 +10093,62 @@ mod tests {
             assert_eq!(v643_pill_dot_hi_a().to_bits(), 0x3f23_d70a);
         }
         assert_eq!(v643_pill_dot_hi_a(), 0.64f32);
+    }
+
+    // ---- v0.2.644：顶边高光常规档透明度抽离 v644_top_hl_a ----
+    #[test]
+    fn v644_top_hl_a_const() {
+        use super::v644_top_hl_a;
+        // v644_top_hl_a：旧内联 `pt::top_hl(..., 0.85)` 中的字面量 0.85（f32，Python struct 精确位型）：
+        // 恒 0.85（0x3f59_999a）；无输入、无退化分支。
+        assert_eq!(v644_top_hl_a().to_bits(), 0x3f59_999a);
+        assert!(v644_top_hl_a().is_finite());
+        assert!(v644_top_hl_a() > 0.0 && v644_top_hl_a() <= 1.0);
+        {
+            let old: f32 = 0.85;
+            assert_eq!(v644_top_hl_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v644_top_hl_a().to_bits(), 0x3f59_999a);
+        }
+        assert_eq!(v644_top_hl_a(), 0.85f32);
+    }
+
+    // ---- v0.2.644：芯片 / 胶囊细描边常态透明度抽离 v644_border_edge_hi_a ----
+    #[test]
+    fn v644_border_edge_hi_a_const() {
+        use super::v644_border_edge_hi_a;
+        // v644_border_edge_hi_a：旧内联 `pt::a(col.border, 0.95)` 中的字面量 0.95（f32，Python struct 精确位型）：
+        // 恒 0.95（0x3f73_3333）；无输入、无退化分支。
+        assert_eq!(v644_border_edge_hi_a().to_bits(), 0x3f73_3333);
+        assert!(v644_border_edge_hi_a().is_finite());
+        assert!(v644_border_edge_hi_a() > 0.0 && v644_border_edge_hi_a() <= 1.0);
+        {
+            let old: f32 = 0.95;
+            assert_eq!(v644_border_edge_hi_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v644_border_edge_hi_a().to_bits(), 0x3f73_3333);
+        }
+        assert_eq!(v644_border_edge_hi_a(), 0.95f32);
+    }
+
+    // ---- v0.2.644：读数条下方细分隔线透明度抽离 v644_strip_divider_a ----
+    #[test]
+    fn v644_strip_divider_a_const() {
+        use super::v644_strip_divider_a;
+        // v644_strip_divider_a：旧内联 `pt::a(col.border, 0.42)` 中的字面量 0.42（f32，Python struct 精确位型）：
+        // 恒 0.42（0x3ed7_0a3d）；无输入、无退化分支。
+        assert_eq!(v644_strip_divider_a().to_bits(), 0x3ed7_0a3d);
+        assert!(v644_strip_divider_a().is_finite());
+        assert!(v644_strip_divider_a() > 0.0 && v644_strip_divider_a() <= 1.0);
+        {
+            let old: f32 = 0.42;
+            assert_eq!(v644_strip_divider_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v644_strip_divider_a().to_bits(), 0x3ed7_0a3d);
+        }
+        assert_eq!(v644_strip_divider_a(), 0.42f32);
     }
 }

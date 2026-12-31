@@ -17,6 +17,10 @@
 //!
 //! v0.2.642：`room_size` 的房间下限夹紧 `(total / 32).max(BODY_ROOM_FLOOR)` 抽成纯函数
 //! `v642_room_from_total(total: u64) -> u64`（全 u64 域逐值一致，含下限/极值边界）；单测 18 → 19。
+//!
+//! v0.2.644：`take` 同一请求二次读体的补差额判定与饱和累加 `if n > h { held = held.saturating_add(n - h) }`
+//! 抽成纯函数 `v644_held_growth_or_none(held: u64, old_n: u64, new_n: u64) -> Option<u64>`
+//! （全 u64 域逐值一致，含 n <= h 不补、n - h 不下溢、held 加法饱和到 u64::MAX）；单测 19 → 20。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,9 +269,10 @@ impl BodyRoom {
             }
             if let Some(h) = g.by.get(&id).copied() {
                 // 同一个请求第二次读体（比如压缩过的）：只补差额。
-                if n > h {
+                // v0.2.644：补差额判定与饱和累加改走纯函数 v644_held_growth_or_none（逐值一致）。
+                if let Some(next_held) = v644_held_growth_or_none(g.held, h, n) {
                     // v0.2.520：极端体长下占用值饱和累加，避免回绕/panic。
-                    g.held = g.held.saturating_add(n - h);
+                    g.held = next_held;
                     g.by.insert(id, n);
                 }
                 return Ok(None);
@@ -363,6 +368,22 @@ impl Drop for BodyRoomGuard {
 /// 饱和加不会溢出/回绕/panic，无非有限值路径。
 fn v636_let_in_blocked(held: u64, n: u64, room: u64) -> bool {
     held > 0 && held.saturating_add(n) > room
+}
+
+/// v0.2.644：同一请求第二次读体时，占用值的增量（纯函数，`take` 内联
+/// `if n > h { g.held = g.held.saturating_add(n - h); g.by.insert(id, n); }` 的命中判定与饱和加）。
+///
+/// 全 u64 域与旧内联式逐值一致：
+/// - `new_n > old_n` → `Some(held.saturating_add(new_n - old_n))`（`new_n - old_n >= 1` 不下溢；
+///   加法饱和到 `u64::MAX`，不溢出/不回绕/不 panic）；
+/// - `new_n <= old_n`（含相等）→ `None`（旧写法整段跳过：不补差额、不改写 `by` 表与 `n`）。
+/// 无非有限值路径；调用方只在 `Some` 时写回 `g.held` 并更新 `g.by`。
+fn v644_held_growth_or_none(held: u64, old_n: u64, new_n: u64) -> Option<u64> {
+    if new_n > old_n {
+        Some(held.saturating_add(new_n - old_n))
+    } else {
+        None
+    }
 }
 
 /// 按顺序放行队伍里放得下的：比整个房间还大的，在没人占房时也放。
@@ -1088,5 +1109,66 @@ mod tests {
         assert_eq!(room_size(Some(0)), (0, String::new()));
         assert_eq!(room_size(Some(1)).0, floor);
         assert_eq!(room_size(Some(16u64 << 30)).0, 536_870_912);
+    }
+
+    // ---- v0.2.644：同一请求二次读体补差额饱和加纯函数 v644_held_growth_or_none ----
+    #[test]
+    fn v644_held_growth_or_none_branches_match_inline_and_edges() {
+        use super::v644_held_growth_or_none;
+        // 手算：new_n <= old_n → None（旧写法 if n > h 整段跳过）。
+        assert_eq!(v644_held_growth_or_none(100, 50, 50), None);
+        assert_eq!(v644_held_growth_or_none(100, 50, 49), None);
+        assert_eq!(v644_held_growth_or_none(0, 0, 0), None);
+        assert_eq!(v644_held_growth_or_none(u64::MAX, u64::MAX, 1), None);
+        assert_eq!(v644_held_growth_or_none(7, 10, 0), None);
+        // new_n > old_n → Some(held + (new_n - old_n))，差恰为 1 也得补。
+        assert_eq!(v644_held_growth_or_none(100, 50, 51), Some(101));
+        assert_eq!(v644_held_growth_or_none(0, 0, 1), Some(1));
+        assert_eq!(v644_held_growth_or_none(5, 10, 20), Some(15));
+        assert_eq!(v644_held_growth_or_none(0, 0, 1_048_576), Some(1_048_576));
+        assert_eq!(v644_held_growth_or_none(64 << 20, 1 << 20, 4 << 20), Some(67_108_864));
+        // u64 边界（Python 大整数核对）：
+        // held=M-5, old=10, new=20 → 差 10，M-5+10 饱和到 M。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert_eq!(v644_held_growth_or_none(u64::MAX - 5, 10, 20), Some(u64::MAX));
+        assert_eq!(v644_held_growth_or_none(u64::MAX - 5, 10, 11), Some(u64::MAX - 4));
+        // held=M, old=0, new=1 → 饱和得 M；held=0, old=0, new=M → 差 M 恰得 M。
+        assert_eq!(v644_held_growth_or_none(u64::MAX, 0, 1), Some(u64::MAX));
+        assert_eq!(v644_held_growth_or_none(0, 0, u64::MAX), Some(u64::MAX));
+        // old=M-1, new=M → 差 1，held=M-1 → 饱和到 M；held=M-2 → M-1。
+        assert_eq!(v644_held_growth_or_none(u64::MAX - 1, u64::MAX - 1, u64::MAX), Some(u64::MAX));
+        assert_eq!(v644_held_growth_or_none(u64::MAX - 2, u64::MAX - 1, u64::MAX), Some(u64::MAX - 1));
+        // 逐组对照旧内联式：held 6 × old 6 × new 6 = 216 组。
+        let helds = [0u64, 1, 100, 1u64 << 40, u64::MAX - 5, u64::MAX];
+        let olds = [0u64, 1, 50, 100, u64::MAX - 1, u64::MAX];
+        let news = [0u64, 1, 50, 100, u64::MAX - 1, u64::MAX];
+        let mut cases = 0usize;
+        let mut some_hits = 0usize;
+        for held in helds {
+            for old in olds {
+                for new in news {
+                    let old_res = if new > old {
+                        Some(held.saturating_add(new - old))
+                    } else {
+                        None
+                    };
+                    let got = v644_held_growth_or_none(held, old, new);
+                    assert_eq!(got, old_res, "held={held} old={old} new={new}");
+                    if got.is_some() {
+                        some_hits += 1;
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 216);
+        // 手算 some 命中数：对每个 held（6 个），(old, new) 对中 new > old 的数量
+        // 对 6 个升降序排列值是从 6 取 2 = 15 → 6 × 15 = 90。
+        assert_eq!(some_hits, 90);
+        // 重复调用稳定性：同输入 3 次一致。
+        for _ in 0..3 {
+            assert_eq!(v644_held_growth_or_none(u64::MAX - 5, 10, 20), Some(u64::MAX));
+            assert_eq!(v644_held_growth_or_none(100, 50, 50), None);
+        }
     }
 }

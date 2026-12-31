@@ -18,6 +18,10 @@
 //! v0.2.639：`failed` 的跳过判定 `status == 401 || status == 403` 抽成纯函数
 //! `v639_compact_auth_status_skipped(status: u16) -> bool`（仅替换状态比较本身，
 //! `key.is_empty()` 短路、锁获取与 `why_cut` 顺序不变）；单测 18 → 19。
+//!
+//! v0.2.644：`held` 的熔断窗口判定 `now_ms.saturating_sub(c.last) < COMPACT_HELD_FOR_MS`
+//! 抽成纯函数 `v644_compact_hold_window_active(now_ms: u64, last_ms: u64) -> bool`
+//! （全 u64 域逐值一致，含时钟回拨/饱和边界；`key.is_empty()`、`c.n` 门槛与 left_ms 顺序不变）；单测 19 → 20。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -106,6 +110,20 @@ fn v639_compact_auth_status_skipped(status: u16) -> bool {
     status == 401 || status == 403
 }
 
+/// v0.2.644：熔断保持窗口是否仍生效（纯函数，`held` 内联
+/// `now_ms.saturating_sub(c.last) < COMPACT_HELD_FOR_MS`）。
+///
+/// 与旧内联式全 u64 域逐值一致：
+/// - `now_ms.saturating_sub(last_ms) < COMPACT_HELD_FOR_MS`（300_000）→ `true`（仍熔断，
+///   剩余时长 = 窗口 - 差，由调用方计算）；
+/// - 差恰等窗口或更大 → `false`（到期放行一次）；
+/// - 时钟回拨（`now_ms < last_ms`，含 `now=0, last=u64::MAX`）饱和为 0 → `true`（按满额窗口熔断）。
+/// 纯饱和减 + 比较，无溢出、无 panic；调用方 `key.is_empty()`、锁中毒、`c.n` 门槛顺序不变。
+fn v644_compact_hold_window_active(now_ms: u64, last_ms: u64) -> bool {
+    // v0.2.644：距最后一次失败仍不足熔断窗口。
+    now_ms.saturating_sub(last_ms) < COMPACT_HELD_FOR_MS
+}
+
 #[derive(Clone, Debug, Default)]
 struct Fail {
     /// 连续失败次数。
@@ -142,7 +160,8 @@ impl CompactGuard {
             return None;
         }
         let since = now_ms.saturating_sub(c.last);
-        if since >= COMPACT_HELD_FOR_MS {
+        // v0.2.644：窗口判定改走纯函数 v644_compact_hold_window_active（逐值一致）。
+        if !v644_compact_hold_window_active(now_ms, c.last) {
             return None;
         }
         let left_ms = COMPACT_HELD_FOR_MS - since;
@@ -699,5 +718,80 @@ mod tests {
             }
         }
         assert_eq!(hits, 2);
+    }
+
+    // ---- v0.2.644：held 熔断窗口判定抽成纯函数 v644_compact_hold_window_active ----
+    #[test]
+    fn v644_compact_hold_window_active_branches_match_inline_and_edges() {
+        use super::v644_compact_hold_window_active;
+        const W: u64 = COMPACT_HELD_FOR_MS; // 300_000
+        // 常量核对：5 * 60 * 1000 = 300_000。
+        assert_eq!(W, 300_000);
+        assert_eq!(COMPACT_HELD_FOR_MS, 5 * 60 * 1000);
+        // 手算：last=1000，差 299_999 仍在窗口内；差恰等 300_000 到期；再大 1 也到期。
+        assert!(v644_compact_hold_window_active(1000 + W - 1, 1000));
+        assert!(!v644_compact_hold_window_active(1000 + W, 1000));
+        assert!(!v644_compact_hold_window_active(1000 + W + 1, 1000));
+        // 差 0 在窗口内；时钟回拨（now < last）饱和为 0 → 在窗口内。
+        assert!(v644_compact_hold_window_active(1000, 1000));
+        assert!(v644_compact_hold_window_active(999, 1000));
+        assert!(v644_compact_hold_window_active(0, 1000));
+        assert!(v644_compact_hold_window_active(0, u64::MAX));
+        assert!(v644_compact_hold_window_active(500, u64::MAX - 10));
+        // u64 边界：last=0 时 now=W-1 在窗内、now=W 到期；last=u64::MAX-10 可表示的差至多 10 → 在窗内。
+        assert!(v644_compact_hold_window_active(W - 1, 0));
+        assert!(!v644_compact_hold_window_active(W, 0));
+        assert!(v644_compact_hold_window_active(u64::MAX, u64::MAX - 10));
+        // now=u64::MAX，last 取使差恰等 W / W-1 / W+1 的三个点（Python 大整数核对）。
+        assert_eq!(u64::MAX - W, 18_446_744_073_709_251_615);
+        assert!(!v644_compact_hold_window_active(u64::MAX, u64::MAX - W));
+        assert!(v644_compact_hold_window_active(u64::MAX, u64::MAX - (W - 1)));
+        assert!(!v644_compact_hold_window_active(u64::MAX, u64::MAX - (W + 1)));
+        // 逐对对照旧内联式：now 7 × last 9 = 63 组，并核对命中计数（每行 last=0 列仅 now<W 命中）。
+        let nows = [0u64, 1, 1000, W - 1, W, W + 1, u64::MAX];
+        let lasts = [
+            0u64,
+            1,
+            1000,
+            W - 1,
+            W,
+            W + 1,
+            u64::MAX - W,
+            u64::MAX - (W - 1),
+            u64::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut hits = 0usize;
+        for now in nows {
+            for last in lasts {
+                let old = now.saturating_sub(last) < W;
+                let got = v644_compact_hold_window_active(now, last);
+                assert_eq!(got, old, "now={now} last={last}");
+                if got {
+                    hits += 1;
+                }
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 63);
+        // 手算命中数（Python 大整数逐行核对）：now<=W-1 的 4 行各 9 个全命中（差 < W 或回拨归 0）
+        // → 36；now=W 行仅 last=0 差恰等 W 不命中 → 8；now=W+1 行 last=0/1 不命中 → 7；
+        // now=u64::MAX 行 last=0,1,1000,W-1,W,W+1 差极大不命中、last=M-W 差恰等 W 不命中，
+        // 仅 last=M-(W-1)（差 W-1）与 last=M（差 0）命中 → 2。合计 36+8+7+2 = 53。
+        assert_eq!(hits, 53);
+        // 重复调用稳定性：同输入 3 次一致。
+        for _ in 0..3 {
+            assert!(v644_compact_hold_window_active(1000 + W - 1, 1000));
+            assert!(!v644_compact_hold_window_active(1000 + W, 1000));
+            assert!(v644_compact_hold_window_active(0, u64::MAX));
+        }
+        // 入口串联核对：guard 三次失败后，T0+2000 起在窗口内被熔断、恰到期放行。
+        let (g, key) = guard_with_failures(3, "boom");
+        let last = T0 + 2000;
+        let expect_held = v644_compact_hold_window_active(last + W - 1, last);
+        assert!(expect_held);
+        assert!(g.held(&key, "m", last + W - 1).is_some());
+        assert!(!v644_compact_hold_window_active(last + W, last));
+        assert!(g.held(&key, "m", last + W).is_none());
     }
 }

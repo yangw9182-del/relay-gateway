@@ -108,6 +108,7 @@
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 语义淡染底 / 徽章淡底 alpha（10 处调用）抽为纯函数 `v641_stroke_soft_a`：深色 0.13 / 浅色 0.08（to_bits：true → 0x3e05_1eb8；false → 0x3da3_d70a）；语义徽章描边 / 底部刻线柔光 alpha（8 处调用）抽为纯函数 `v641_stroke_mid_a`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。
 //! - v0.2.642：低风险纯重构（2 处，2027-01-01）—— 悬停 / 按压缓动尚未起量判定阈值（50 行 52 处调用）抽为纯函数 `v642_hover_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；主操作按钮悬停落影 alpha 基底（1 处调用）抽为纯函数 `v642_btn_primary_amb_base_f`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。两函数共用测试 `v642_hover_and_btn_amb_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 芯片 / 徽章微落影 alpha（15 处调用）抽为纯函数 `v643_chip_amb_u8`：深色 20 / 浅色 6（u8：true → 20；false → 6）；芯片底面墨色淡染混比（7 处调用）抽为纯函数 `v643_chip_ink_wash_f`：深色 0.045 / 浅色 0.025（to_bits：true → 0x3d38_51ec；false → 0x3ccc_cccd）。两函数共用测试 `v643_chip_amb_and_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 面板 / 输入框 / 预览卡常态落影 alpha（7 处调用）抽为纯函数 `v644_panel_amb_u8`：深色 40 / 浅色 12（u8：true → 40；false → 12）；选项行 / 刻度条淡染底 alpha（6 处调用）抽为纯函数 `v644_accent_soft_u8`：深色 40 / 浅色 26（u8：true → 40；false → 26）；卡片顶部受光白高光 alpha（5 处调用）抽为纯函数 `v644_card_top_hl_a`：深色 0.16 / 浅色 0.60（to_bits：true → 0x3e23_d70a；false → 0x3f19_999a）。三函数共用测试 `v644_panel_amb_accent_soft_and_card_hl_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3919,7 +3920,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
                     ui.painter().rect_filled(
                         Rect::from_min_size(Pos2::new(ltk.min.x - 2.0, ltk.min.y - 2.0), Vec2::new(7.0, 16.0)),
                         CornerRadius::same(4),
-                        col.accent_soft(if dark { 40 } else { 26 }),
+                        col.accent_soft(v644_accent_soft_u8(dark)),
                     );
                     ui.painter().rect_filled(ltk, CornerRadius::same(2), pt::a(col.accent, 0.86));
                     ui.label(RichText::new(label).size(12.2).strong().color(col.ink)).on_hover_text(tip);
@@ -4953,7 +4954,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
                 // v0.2.611：分页按键悬停 / 按住强调色柔光 alpha 走纯函数 v611_pager_glow_f（常规逐位一致，非有限回落 0；旧内联 `(if dark { 0.26 } else { 0.16 }) * hv * (1.0 - 0.55 * prs)`）。
                 pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, v611_pager_glow_f(dark, hv, prs)));
             }
-            pt::shadow(&p, br, 8, [0, 1], 3, col.shadow_ink(if dark { 40 } else { 12 }));
+            pt::shadow(&p, br, 8, [0, 1], 3, col.shadow_ink(v644_panel_amb_u8(dark)));
         }
         p.rect_filled(br, CornerRadius::same(8), bg);
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
@@ -5177,7 +5178,7 @@ fn loading_pill(ui: &mut Ui, col: &Colors) {
     let p = ui.painter();
     // v0.2.442：加载胶囊重做 —— 淡染底 + 顶部高光 + 光晕呼吸点。
     pt::glow(p, rect, 14, col.accent, if dark { 0.20 } else { 0.12 }, 10);
-    pt::shadow(p, rect, 14, [0, 1], 4, col.shadow_ink(if dark { 40 } else { 12 }));
+    pt::shadow(p, rect, 14, [0, 1], 4, col.shadow_ink(v644_panel_amb_u8(dark)));
     p.rect_filled(rect, CornerRadius::same(14), pt::mix(col.surface, col.accent, if dark { 0.11 } else { 0.06 }));
     p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.32 } else { 0.22 })), StrokeKind::Inside);
     pt::top_hl(p, rect, 14, dark, 0.9);
@@ -5355,7 +5356,7 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
         // v0.2.630：单行文本输入框聚焦柔光 alpha 走纯函数 v630_glow_a（深 0.28 / 浅 0.16 常量，反之逐位一致）。
         pt::glow(&p, rect, 9, col.accent, v630_glow_a(dark), 11);
     }
-    pt::shadow(&p, rect, 9, [0, 1], 3, col.shadow_ink(if dark { 40 } else { 12 }));
+    pt::shadow(&p, rect, 9, [0, 1], 3, col.shadow_ink(v644_panel_amb_u8(dark)));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     // v0.2.517：同搜索框修复 pt::mix 丢 alpha —— 悬停描边先在不透明 border 上混 accent 再按 hh 赋 alpha，浅色不再从半透明瞬跳实色。
     let bd_a = if dark { 0.86 } else { 0.90 };
@@ -5425,7 +5426,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
             offset: [0, 1],
             blur: 3,
             spread: 0,
-            color: col.shadow_ink(if dark { 40 } else { 12 }),
+            color: col.shadow_ink(v644_panel_amb_u8(dark)),
         })
         .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
@@ -5581,7 +5582,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let base_fill = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     // v0.2.512：按住瞬间（held）在悬停底上再叠一档极淡强调色，点按反馈更明确；松手即回。
     let fill = if open {
-        col.accent_soft(if dark { 40 } else { 26 })
+        col.accent_soft(v644_accent_soft_u8(dark))
     } else if dhv > v642_hover_eps_f(dark) {
         // v0.2.513：旧版把带 alpha 的 accent_soft 丢进不透明混色器（pt::mix），按住时底变不透明纯色且丢掉 0.45 混比。
         // v0.2.514：复核发现外层 pt::mix 仍会丢弃 alpha（上轮修复实际未改变输出，按住时 = hover 向 accent 硬混 0.45，偏重）；
@@ -7083,7 +7084,7 @@ impl NativeApp {
                                 ui.painter().rect_filled(
                                     Rect::from_min_size(Pos2::new(tk.min.x - 1.5, tk.min.y - 2.0), Vec2::new(6.0, 16.0)),
                                     CornerRadius::same(4),
-                                    col.accent_soft(if col.dark { 40 } else { 26 }),
+                                    col.accent_soft(v644_accent_soft_u8(col.dark)),
                                 );
                             }
                             ui.painter().rect_filled(tk, CornerRadius::same(2), if on { col.accent } else { pt::a(col.muted, 0.55) });
@@ -8485,7 +8486,7 @@ impl NativeApp {
                             StrokeKind::Inside,
                         );
                     } else {
-                        pt::shadow(ui.painter(), tile, 10, [0, 2], 6, col.shadow_ink(if col.dark { 40 } else { 12 }));
+                        pt::shadow(ui.painter(), tile, 10, [0, 2], 6, col.shadow_ink(v644_panel_amb_u8(col.dark)));
                     }
                     ui.painter().rect_filled(
                         tile,
@@ -10626,7 +10627,7 @@ impl NativeApp {
                     ui.painter().hline(
                         egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
                         pr.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
                     );
                     pt::top_hl(ui.painter(), pr, 10, col.dark, 0.80);
                 }
@@ -10683,7 +10684,7 @@ impl NativeApp {
                     ui.painter().hline(
                         egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
                         pr.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
                     );
                     pt::top_hl(ui.painter(), pr, 10, col.dark, 0.80);
                 }
@@ -10873,7 +10874,7 @@ impl NativeApp {
                     offset: [0, 1],
                     blur: 3,
                     spread: 0,
-                    color: col.shadow_ink(if col.dark { 40 } else { 12 }),
+                    color: col.shadow_ink(v644_panel_amb_u8(col.dark)),
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -10984,7 +10985,7 @@ impl NativeApp {
                             ui.painter().rect_filled(
                                 Rect::from_min_size(Pos2::new(tick.min.x - 2.0, tick.min.y - 2.0), Vec2::new(7.0, 16.0)),
                                 CornerRadius::same(4),
-                                col.accent_soft(if col.dark { 40 } else { 26 }),
+                                col.accent_soft(v644_accent_soft_u8(col.dark)),
                             );
                         }
                         ui.painter().rect_filled(
@@ -11314,7 +11315,7 @@ impl NativeApp {
                                     ui.painter().rect_filled(
                                         Rect::from_min_size(Pos2::new(tick.min.x - 2.0, tick.min.y - 2.0), Vec2::new(7.0, 16.0)),
                                         CornerRadius::same(4),
-                                        col.accent_soft(if col.dark { 40 } else { 26 }),
+                                        col.accent_soft(v644_accent_soft_u8(col.dark)),
                                     );
                                 }
                                 ui.painter().rect_filled(tick, CornerRadius::same(2), if has { col.accent } else { pt::a(col.muted, 0.55) });
@@ -11485,7 +11486,7 @@ impl NativeApp {
                     ui.painter().hline(
                         egui::Rangef::new(mf.min.x + 12.0, mf.max.x - 12.0),
                         mf.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
                     );
                 }
             }
@@ -11600,7 +11601,7 @@ impl NativeApp {
                                 let sa = v599_theme_amb_a(dark_t, hv);
                                 pt::shadow(p, rect, 12, [0, sy], sb, cc.shadow_ink(sa));
                             } else {
-                                pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(if dark_t { 40 } else { 12 }));
+                                pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(v644_panel_amb_u8(dark_t)));
                             }
                             let border = if selected {
                                 cc.accent
@@ -12477,7 +12478,7 @@ impl NativeApp {
                 ui.painter().hline(
                     egui::Rangef::new(fr.min.x + 12.0, fr.max.x - 12.0),
                     fr.min.y + 1.0,
-                    Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                    Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
                 );
                 pt::top_hl(ui.painter(), fr, 10, col.dark, 0.80);
             });
@@ -13181,7 +13182,7 @@ impl NativeApp {
                     ui.painter().rect_filled(
                         Rect::from_min_size(Pos2::new(tk.min.x - 2.0, tk.min.y - 2.0), Vec2::new(7.0, 16.0)),
                         CornerRadius::same(4),
-                        col.accent_soft(if col.dark { 40 } else { 26 }),
+                        col.accent_soft(v644_accent_soft_u8(col.dark)),
                     );
                     ui.painter().rect_filled(tk, CornerRadius::same(2), col.accent);
                     ui.label(RichText::new("新建子密钥").size(12.5).strong().color(col.ink))
@@ -13243,7 +13244,7 @@ impl NativeApp {
             ui.painter().hline(
                 egui::Rangef::new(nkf.min.x + 12.0, nkf.max.x - 12.0),
                 nkf.min.y + 1.0,
-                Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
             );
         });
         apply_ops(self, &ops);
@@ -13359,6 +13360,27 @@ fn v643_chip_amb_u8(dark: bool) -> u8 {
 /// （to_bits：dark=true → 0x3d38_51ec；dark=false → 0x3ccc_cccd）。入参仅 bool，无非有限输入。
 fn v643_chip_ink_wash_f(dark: bool) -> f32 {
     if dark { 0.045_f32 } else { 0.025_f32 }
+}
+
+/// v0.2.644：面板 / 输入框 / 预览卡常态落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，7 处调用）——
+/// 深色 40 / 浅色 12 常量（无缓动），按旧内联 `if dark { 40 } else { 12 }` 逐值一致
+/// （u8：dark=true → 40 / 0x28；dark=false → 12 / 0x0c）。入参仅 bool，无非有限输入。
+fn v644_panel_amb_u8(dark: bool) -> u8 {
+    if dark { 40 } else { 12 }
+}
+
+/// v0.2.644：选项行 / 刻度条淡染底 alpha（u8，作为 `col.accent_soft(...)` 的 alpha 入参，6 处调用）——
+/// 深色 40 / 浅色 26 常量（无缓动），按旧内联 `if dark { 40 } else { 26 }` 逐值一致
+/// （u8：dark=true → 40 / 0x28；dark=false → 26 / 0x1a）。入参仅 bool，无非有限输入。
+fn v644_accent_soft_u8(dark: bool) -> u8 {
+    if dark { 40 } else { 26 }
+}
+
+/// v0.2.644：卡片顶部受光白高光 alpha（f32，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，5 处调用）——
+/// 深色 0.16 / 浅色 0.60 常量（无缓动），按旧内联 `if col.dark { 16 } else { 60 }` 逐位一致
+/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3f19_999a）。入参仅 bool，无非有限输入。
+fn v644_card_top_hl_a(dark: bool) -> f32 {
+    if dark { 0.16_f32 } else { 0.60_f32 }
 }
 
 #[cfg(test)]
@@ -16928,5 +16950,42 @@ mod tests {
         }
         assert!(v643_chip_ink_wash_f(true).is_finite());
         assert!(v643_chip_ink_wash_f(false).is_finite());
+    }
+
+    #[test]
+    fn v644_panel_amb_accent_soft_and_card_hl_branches() {
+        use super::{v644_accent_soft_u8, v644_card_top_hl_a, v644_panel_amb_u8};
+        // v0.2.644：面板 / 输入框 / 预览卡常态落影 alpha（u8），与旧内联 if dark { 40 } else { 12 } 逐值一致。
+        assert_eq!(v644_panel_amb_u8(true), 40);
+        assert_eq!(v644_panel_amb_u8(false), 12);
+        // v0.2.644：选项行 / 刻度条淡染底 alpha（u8），与旧内联 if dark { 40 } else { 26 } 逐值一致。
+        assert_eq!(v644_accent_soft_u8(true), 40);
+        assert_eq!(v644_accent_soft_u8(false), 26);
+        // v0.2.644：卡片顶部受光白高光 alpha，与旧内联 if col.dark { 16 } else { 60 } 逐位一致（to_bits）。
+        assert_eq!(v644_card_top_hl_a(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v644_card_top_hl_a(false).to_bits(), 0x3f19_999a);
+        for &dark in &[true, false] {
+            let old_panel: u8 = if dark { 40 } else { 12 };
+            assert_eq!(v644_panel_amb_u8(dark), old_panel);
+            let old_soft: u8 = if dark { 40 } else { 26 };
+            assert_eq!(v644_accent_soft_u8(dark), old_soft);
+            let old_top: f32 = if dark { 0.16_f32 } else { 0.60_f32 };
+            assert_eq!(v644_card_top_hl_a(dark).to_bits(), old_top.to_bits());
+        }
+        // 重复调用稳定性（3 次一致）与范围 / 有限性。
+        for _ in 0..3 {
+            assert_eq!(v644_panel_amb_u8(true), 40);
+            assert_eq!(v644_panel_amb_u8(false), 12);
+            assert_eq!(v644_accent_soft_u8(true), 40);
+            assert_eq!(v644_accent_soft_u8(false), 26);
+            assert_eq!(v644_card_top_hl_a(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v644_card_top_hl_a(false).to_bits(), 0x3f19_999a);
+        }
+        assert!(v644_panel_amb_u8(true) <= 255 && v644_panel_amb_u8(false) <= 255);
+        assert!(v644_accent_soft_u8(true) <= 255 && v644_accent_soft_u8(false) <= 255);
+        assert!(v644_card_top_hl_a(true).is_finite());
+        assert!(v644_card_top_hl_a(false).is_finite());
+        assert!(v644_card_top_hl_a(true) >= 0.0 && v644_card_top_hl_a(true) <= 1.0);
+        assert!(v644_card_top_hl_a(false) >= 0.0 && v644_card_top_hl_a(false) <= 1.0);
     }
 }
