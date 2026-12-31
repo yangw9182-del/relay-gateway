@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.630：图表第一百三十四轮低风险打磨（复核 v0.2.629 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.629 未回退：v629_connect_btn_hover_mix_k（现 L3414）仍在原位、行为不变，调用表达式未变（现 L5316）；测试 v629_connect_btn_hover_mix_k_branches（现 #[test] L9331 / fn L9332）仍在原位；v628_connect_btn_hover_shadow_a（现 L3406）与调用 L5324、测试 #[test] L9310 / fn L9311 亦未变；
+//! - connect 行按钮阴影透明度抽成纯函数 v630_connect_btn_shadow_u8（L3423，调用点 L5326 / L5329，connect 行按钮悬停 / 常态阴影内），替换旧内联
+//!   `if hov { if dark { 40 } else { 12 } } else if dark { 30 } else { 10 }`（旧内联按分支拆写为悬停 `if dark { 40 } else { 12 }`、常态 `if dark { 30 } else { 10 }`）：
+//!   悬停深 40 / 悬停浅 12 / 常态深 30 / 常态浅 10（u8，用于 Color32::from_rgba_unmultiplied(15, 23, 42, a)，按 hov × dark 选取，与旧内联逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）；
+//! - 新增测试 1 个 v630_connect_btn_shadow_u8_branches（#[test] L9353 / fn L9354），覆盖四组合取值、旧内联循环对照与重复调用稳定性；测试数 114 -> 115。
 //! v0.2.629：图表第一百三十三轮低风险打磨（复核 v0.2.628 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.628 未回退：v628_connect_btn_hover_shadow_a（现 L3399）仍在原位、行为不变，调用表达式未变（现 L5302）；测试 v628_connect_btn_hover_shadow_a_branches（现 #[test] L9286 / fn L9287）仍在原位；v627_connect_btn_top_hi_a（现 L3385）与调用 L5312、测试 #[test] L9259 / fn L9260 亦未变；v626_connect_bullet_a（现 L3377）与调用 L5209、测试 #[test] L9238 / fn L9239 亦未变；v625_ops_hover_bar_a（现 L3370）与调用 L5447、测试 #[test] L9217 / fn L9218 亦未变；
 //! - connect 行双按钮悬停态强调色淡染底权重抽成纯函数 v629_connect_btn_hover_mix_k（L3407，调用点 L5294，connect 行按钮悬停填充内），替换旧内联
@@ -3408,6 +3415,21 @@ fn v629_connect_btn_hover_mix_k(dark: bool) -> f32 {
     if dark { 0.07f32 } else { 0.04f32 }
 }
 
+/// v0.2.630：connect 行双按钮阴影透明度（纯逻辑，便于单测）——
+/// 悬停深 40 / 悬停浅 12 / 常态深 30 / 常态浅 10（与旧内联
+/// `if hov { if dark { 40 } else { 12 } } else if dark { 30 } else { 10 }` 逐位一致，u8 常量用于
+/// Color32::from_rgba_unmultiplied(15, 23, 42, a) 的暗色投影）；无浮点输入、无退化分支；
+/// 对照旧内联上下文推断为 u8 字面量（from_rgba_unmultiplied 形参 u8）。
+fn v630_connect_btn_shadow_u8(hov: bool, dark: bool) -> u8 {
+    if hov {
+        if dark { 40u8 } else { 12u8 }
+    } else if dark {
+        30u8
+    } else {
+        10u8
+    }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5300,9 +5322,11 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if hov {
             // v0.2.628：按钮悬停强调色阴影透明度走纯函数 v628_connect_btn_hover_shadow_a（无浮点输入、无退化分支，恒逐位一致）。
             pt::shadow(p, *br, 10, [0, 2], 7, pt::a(col.accent, v628_connect_btn_hover_shadow_a(dark)));
-            pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+            // v0.2.630：按钮悬停暗色投影透明度走纯函数 v630_connect_btn_shadow_u8（无浮点输入、无退化分支，恒逐位一致）。
+            pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, v630_connect_btn_shadow_u8(hov, dark)));
         } else {
-            pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
+            // v0.2.630：按钮常态暗色投影透明度走纯函数 v630_connect_btn_shadow_u8（无浮点输入、无退化分支，恒逐位一致）。
+            pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, v630_connect_btn_shadow_u8(hov, dark)));
         }
         pt::boxed(p, *br, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.52) } else { pt::a(col.border, 0.95) }));
         p.hline(
@@ -9322,6 +9346,40 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v629_connect_btn_hover_mix_k(true).to_bits(), 0x3d8f_5c29);
             assert_eq!(v629_connect_btn_hover_mix_k(false).to_bits(), 0x3d23_d70a);
+        }
+    }
+
+    // ---- v0.2.630：connect 行按钮阴影透明度抽离 v630_connect_btn_shadow_u8 ----
+    #[test]
+    fn v630_connect_btn_shadow_u8_branches() {
+        use super::v630_connect_btn_shadow_u8;
+        // v630_connect_btn_shadow_u8：旧内联按分支拆写为悬停 `if dark { 40 } else { 12 }`、常态 `if dark { 30 } else { 10 }`（u8）；
+        // 悬停深 40、悬停浅 12、常态深 30、常态浅 10；无浮点输入、无退化分支。
+        assert_eq!(v630_connect_btn_shadow_u8(true, true), 40u8);
+        assert_eq!(v630_connect_btn_shadow_u8(true, false), 12u8);
+        assert_eq!(v630_connect_btn_shadow_u8(false, true), 30u8);
+        assert_eq!(v630_connect_btn_shadow_u8(false, false), 10u8);
+        // 循环对照旧内联：hov / dark 四组合逐位一致，且均落在 u8 合法范围内。
+        for hov in [false, true] {
+            for dark in [false, true] {
+                let old: u8 = if hov {
+                    if dark { 40 } else { 12 }
+                } else if dark {
+                    30
+                } else {
+                    10
+                };
+                let got = v630_connect_btn_shadow_u8(hov, dark);
+                assert_eq!(got, old);
+                assert_eq!(got.to_le_bytes(), old.to_le_bytes());
+            }
+        }
+        // 重复调用稳定：同一状态多次取值不变。
+        for _ in 0..3 {
+            assert_eq!(v630_connect_btn_shadow_u8(true, true), 40u8);
+            assert_eq!(v630_connect_btn_shadow_u8(true, false), 12u8);
+            assert_eq!(v630_connect_btn_shadow_u8(false, true), 30u8);
+            assert_eq!(v630_connect_btn_shadow_u8(false, false), 10u8);
         }
     }
 }

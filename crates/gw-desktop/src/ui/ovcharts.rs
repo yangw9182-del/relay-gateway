@@ -1,4 +1,12 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.630：图表第一百三十四轮低风险打磨（复核 v0.2.629 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.629 未回退：v629_line_hover_hdash_a（现 L5741）仍在原位、行为不变，调用表达式未变（现 L3974）；测试 v629_line_hover_hdash_a_branches（现 #[test] L10103 / fn L10104）仍在原位；v628_line_peak_mix_k（现 L5732）与调用 L4120、测试 #[test] L10082 / fn L10083 亦未变；
+//! - 折线图末端光点三层透明度抽成纯函数 v630_line_end_glow_a（L5757，调用点 L3951/L3952/L3953、L4181/L4182/L4183，line_chart_impl 与 line_chart2_impl 末端光点内），替换旧内联
+//!   `if dark { 0.18 } else { 0.12 }`（layer 0 外晕）与 `if dark { 0.38 } else { 0.26 }`（layer 1 内晕）及不透明彩色芯（layer 2）：
+//!   layer 0 深 0.18（0x3e38_51ec）/ 浅 0.12（0x3df5_c28f）；layer 1 深 0.38（0x3ec2_8f5c）/ 浅 0.26（0x3e85_1eb8）；
+//!   layer 2 恒 1.0（0x3f80_0000，pt::a(color/okc, 1.0) 仍为不透明 255，与原内联不透明 color/okc 逐位一致）；未知 layer 回落 layer 0 口径；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）；
+//! - 新增测试 1 个 v630_line_end_glow_a_branches（#[test] L10168 / fn L10169），覆盖三档深浅位型、未知 layer 回落、旧内联循环对照与重复调用稳定性；测试数 118 -> 119。
 //! v0.2.629：图表第一百三十三轮低风险打磨（复核 v0.2.628 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.628 未回退：v628_line_peak_mix_k（现 L5722）仍在原位、行为不变，调用表达式未变（现 L4111）；测试 v628_line_peak_mix_k_branches（现 #[test] L10059 / fn L10060）仍在原位；v627_line_peak_dash_a（现 L5699）与调用 L4113、测试 #[test] L10012 / fn L10013 亦未变；v626_line_peak_dash_a（现 L5674）与调用 L3898、测试 #[test] L9965 / fn L9966 亦未变；v625_hbar_hover_glow_a（现 L5649）与调用 L1939、测试 #[test] L9919 / fn L9920 亦未变；
 //! - 双折线视图悬停水平读数辅助线透明度抽成纯函数 v629_line_hover_hdash_a（L5731，调用点 L3965，line_chart2_impl 悬停水平读数辅助线内），替换旧内联
@@ -3939,9 +3947,10 @@ fn line_chart_impl(
     // 发光端点（三层光晕 + 白芯）：末端值为 0 时退化为贴基线小实心点，不画大光晕避免压在轴上。
     if let Some(last) = raw.last() {
         if clean(pts[n - 1]) > 0.0 {
-            p.circle_filled(*last, 9.0, pt::a(color, if dark { 0.18 } else { 0.12 }));
-            p.circle_filled(*last, 5.5, pt::a(color, if dark { 0.38 } else { 0.26 }));
-            p.circle_filled(*last, 3.3, color);
+            // v0.2.630：末端光点三层透明度走纯函数 v630_line_end_glow_a（无浮点输入、无退化分支，恒逐位一致）。
+            p.circle_filled(*last, 9.0, pt::a(color, v630_line_end_glow_a(dark, 0)));
+            p.circle_filled(*last, 5.5, pt::a(color, v630_line_end_glow_a(dark, 1)));
+            p.circle_filled(*last, 3.3, pt::a(color, v630_line_end_glow_a(dark, 2)));
             p.circle_filled(*last, 1.4, Color32::WHITE);
         } else {
             p.circle_filled(*last, 2.4, col.surface);
@@ -4168,9 +4177,10 @@ fn line_chart2_impl(
     // 末端光点：成功主点 + 失败小点；末端值为 0 时退化小点不画大光晕（避免压基线）。
     if let Some(last) = okr.last() {
         if clean(ok[n - 1]) > 0.0 || clean(fail[n - 1]) > 0.0 {
-            p.circle_filled(*last, 9.0, pt::a(okc, if dark { 0.18 } else { 0.12 }));
-            p.circle_filled(*last, 5.5, pt::a(okc, if dark { 0.38 } else { 0.26 }));
-            p.circle_filled(*last, 3.3, okc);
+            // v0.2.630：末端光点三层透明度走纯函数 v630_line_end_glow_a（无浮点输入、无退化分支，恒逐位一致）。
+            p.circle_filled(*last, 9.0, pt::a(okc, v630_line_end_glow_a(dark, 0)));
+            p.circle_filled(*last, 5.5, pt::a(okc, v630_line_end_glow_a(dark, 1)));
+            p.circle_filled(*last, 3.3, pt::a(okc, v630_line_end_glow_a(dark, 2)));
             p.circle_filled(*last, 1.4, Color32::WHITE);
         } else {
             p.circle_filled(*last, 2.4, col.surface);
@@ -5737,6 +5747,19 @@ fn v629_line_hover_hdash_a(dark: bool, hboost: f32) -> f32 {
     // v0.2.629：底值 × hboost，乘积非有限回落底色。
     let a = base * hboost;
     if a.is_finite() { a } else { base }
+}
+
+/// v0.2.630：折线图末端光点三层透明度（纯逻辑，便于单测）——
+/// layer 0（外晕）：深 0.18（0x3e38_51ec）/ 浅 0.12（0x3df5_c28f），与旧内联 `if dark { 0.18 } else { 0.12 }` 逐位一致；
+/// layer 1（内晕）：深 0.38（0x3ec2_8f5c）/ 浅 0.26（0x3e85_1eb8），与旧内联 `if dark { 0.38 } else { 0.26 }` 逐位一致；
+/// layer 2（彩色芯）：恒 1.0（0x3f80_0000），旧内联直接使用不透明 color / okc，pt::a(color, 1.0) 仍为 alpha 255 逐位一致；
+/// 未知 layer 回落 layer 0 口径（外晕透明度）；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v630_line_end_glow_a(dark: bool, layer: u8) -> f32 {
+    match layer {
+        1 => if dark { 0.38f32 } else { 0.26f32 },
+        2 => 1.0f32,
+        _ => if dark { 0.18f32 } else { 0.12f32 },
+    }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10138,6 +10161,50 @@ mod tests {
                 assert_eq!(got.to_bits(), old.to_bits());
             }
             i += 1;
+        }
+    }
+
+    // ---- v0.2.630：折线图末端光点三层透明度抽离 v630_line_end_glow_a ----
+    #[test]
+    fn v630_line_end_glow_a_branches() {
+        use super::v630_line_end_glow_a;
+        // v630_line_end_glow_a：旧内联三层透明度（f32 位型，numpy.float32 实算）：
+        // layer 0 外晕 `if dark { 0.18 } else { 0.12 }`：深 0.18（0x3e38_51ec）/ 浅 0.12（0x3df5_c28f）；
+        // layer 1 内晕 `if dark { 0.38 } else { 0.26 }`：深 0.38（0x3ec2_8f5c）/ 浅 0.26（0x3e85_1eb8）；
+        // layer 2 彩色芯恒 1.0（0x3f80_0000）；未知 layer 回落 layer 0 口径。
+        assert_eq!(v630_line_end_glow_a(false, 0).to_bits(), 0x3df5_c28f);
+        assert_eq!(v630_line_end_glow_a(true, 0).to_bits(), 0x3e38_51ec);
+        assert_eq!(v630_line_end_glow_a(false, 1).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v630_line_end_glow_a(true, 1).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v630_line_end_glow_a(false, 2).to_bits(), 0x3f80_0000);
+        assert_eq!(v630_line_end_glow_a(true, 2).to_bits(), 0x3f80_0000);
+        // 未知 layer（3 / 4 / 255）：回落 layer 0（深 0.18 / 浅 0.12）。
+        for layer in [3u8, 4, 255] {
+            assert_eq!(v630_line_end_glow_a(false, layer).to_bits(), 0x3df5_c28f);
+            assert_eq!(v630_line_end_glow_a(true, layer).to_bits(), 0x3e38_51ec);
+        }
+        // 循环对照旧内联：layer ∈ {0, 1, 2} × dark false / true 逐位一致且恒有限、落 [0, 1]。
+        for layer in [0u8, 1, 2] {
+            for dark in [false, true] {
+                let old: f32 = match layer {
+                    0 => if dark { 0.18 } else { 0.12 },
+                    1 => if dark { 0.38 } else { 0.26 },
+                    _ => 1.0,
+                };
+                let got = v630_line_end_glow_a(dark, layer);
+                assert!(got.is_finite());
+                assert!((0.0..=1.0).contains(&got));
+                assert_eq!(got.to_bits(), old.to_bits());
+            }
+        }
+        // 重复调用稳定：同一组合多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v630_line_end_glow_a(false, 0).to_bits(), 0x3df5_c28f);
+            assert_eq!(v630_line_end_glow_a(true, 0).to_bits(), 0x3e38_51ec);
+            assert_eq!(v630_line_end_glow_a(false, 1).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v630_line_end_glow_a(true, 1).to_bits(), 0x3ec2_8f5c);
+            assert_eq!(v630_line_end_glow_a(false, 2).to_bits(), 0x3f80_0000);
+            assert_eq!(v630_line_end_glow_a(true, 2).to_bits(), 0x3f80_0000);
         }
     }
 }

@@ -89,6 +89,7 @@
 //! - v0.2.627：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）选中态按压衰减系数 gk（f32，作为 `v610_fail_rose_glow_f(dark, fh, gk)` 与 `v597_hov_shadow_a(dark, fh, gk)` 的系数入参）抽为纯函数 `v627_fail_gk_f`：固定基底 1.0 减 0.70 乘按压缓动值 fprs，按旧内联 `1.0 - 0.70 * fprs` 逐位一致（to_bits：fprs=0.0 → 0x3f80_0000；0.1 → 0x3f6e_147b；0.25 → 0x3f53_3333；0.5 → 0x3f26_6666；0.7 → 0x3f02_8f5c；0.999 → 0x3e99_f55a；1.0 → 0x3e99_999a；fprs=−0.0 得旧式基底 0x3f80_0000 逐位一致；fprs=4.0 → 0xbfe6_6666；fprs=−1.0 → 0x3fd9_999a；有限极值 fprs=f32::MAX → 0xff33_3332 / fprs=f32::MIN → 0x7f33_3332，0.70×fprs 仍有限，逐位一致；fprs=f32::MIN_POSITIVE → 0x3f80_0000）；定义第 3502 行、调用点第 1175 行（1 处）、测试 `v627_fail_gk_f_branches` 第 6522 行（fn 第 6523 行）（mod tests 末尾，新增 1 个 #[test]：80 → 81）。常规有限输入逐位一致、退化输入有意加固：fprs、0.70×fprs 或差式非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 −∞，此处有意归 0）。复核上一轮 v626_calls_time_mix_f 现定义第 3479 行、调用点第 1482 行、测试第 6490/6491 行，v625_donut_row_tick_f 现定义第 3458 行、调用点第 433 行、测试第 6458/6459 行，v624_donut_pct_mix_f 现定义第 3438 行、调用点第 472 行、测试第 6426/6427 行，无回退。不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.628：低风险纯重构（1 处，2026-12-31）—— 最近调用（calls）失败行模型名字色向玫瑰强调色轻靠混比（f32，作为 `pt::mix(col.ink, Tone::Rose.c500(), ...)` 的混比入参）抽为纯函数 `v628_fail_name_mix_f`：深色 0.16 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.20 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e4c_cccd）；入参仅 bool，无非有限输入；定义第 3524 行、调用点第 1443 行（1 处）、测试 `v628_fail_name_mix_f_branches` 第 6554 行（fn 第 6555 行）（mod tests 末尾，新增 1 个 #[test]：81 → 82）。复核上一轮 v627_fail_gk_f 现定义第 3502 行、调用点第 1175 行、测试第 6522/6523 行，v626_calls_time_mix_f 现定义第 3479 行、调用点第 1482 行、测试第 6490/6491 行，v625_donut_row_tick_f 现定义第 3458 行、调用点第 433 行、测试第 6458/6459 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.629：低风险纯重构（1 处，2026-12-31）—— 概览链接（ovmods::extra::link）文字向墨色轻压混比（f32，作为 `pt::mix(..., col.ink, ...)` 的混比入参）抽为纯函数 `v629_link_text_press_f`：固定基底 0.22 乘按压缓动值 lprs，按旧内联 `0.22 * lprs` 逐位一致（to_bits：lprs=0.0 → 0x0000_0000；0.1 → 0x3cb4_3958；0.25 → 0x3d61_47ae；0.5 → 0x3de1_47ae；0.7 → 0x3e1d_b22d；0.999 → 0x3e61_0e02；1.0 → 0x3e61_47ae；−0.0 保持旧式 0x8000_0000 符号位；有限极值 lprs=f32::MAX → 0x7e61_47ad / lprs=f32::MIN → 0xfe61_47ad，lprs=f32::MIN_POSITIVE → 0x001c_28f6，乘积仍有限，逐位一致）；定义第 3535 行、调用点第 307 行（1 处）、测试 `v629_link_text_press_f_branches` 第 6591 行（fn 第 6592 行）（mod tests 末尾，新增 1 个 #[test]：82 → 83）。常规有限输入逐位一致、退化输入有意加固：lprs 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v628_fail_name_mix_f 现定义第 3525 行、调用点第 1444 行、测试第 6575/6576 行，v627_fail_gk_f 现定义第 3503 行、调用点第 1176 行、测试第 6543/6544 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 环形图例每行底部迷你占比条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v630_ring_track_a`：深色 0.085 / 浅色 0.060 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致（to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d75_c28f）；入参仅 bool，无非有限输入；定义第 3555 行、调用点第 485 行（1 处）、测试 `v630_ring_track_a_branches` 第 6633 行（fn 第 6634 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。复核上一轮 v629_link_text_press_f 现定义第 3538 行、调用点第 308 行、测试第 6602/6603 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -480,7 +481,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         let bar_y = y + row_h * 0.5 - 4.0;
                         if bw > 14.0 {
                             let track = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new(bw, 2.4));
-                            p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, if dark { 0.085 } else { 0.060 }));
+                            // v0.2.630：环形占比条底轨 alpha 走纯函数 v630_ring_track_a（深 0.085 / 浅 0.060 常量，反之逐位一致）。
+                            p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, v630_ring_track_a(dark)));
                             if frac > 0.0 {
                                 // v0.2.571：占比条填充宽走纯函数 v571_donut_bar_fill_w（常规宽度逐像素一致，非有限 / 逆序归 0）。
                                 let fill_w = v571_donut_bar_fill_w(bw, frac);
@@ -3545,6 +3547,13 @@ fn v629_link_text_press_f(lprs: f32) -> f32 {
         return 0.0;
     }
     r
+}
+
+/// v0.2.630：环形图例每行底部迷你占比条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）——
+/// 深色 0.085 / 浅色 0.060 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致
+/// （to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d75_c28f）。入参仅 bool，无非有限输入。
+fn v630_ring_track_a(dark: bool) -> f32 {
+    if dark { 0.085_f32 } else { 0.060_f32 }
 }
 
 #[cfg(test)]
@@ -6619,5 +6628,19 @@ mod tests {
         assert_eq!(v629_link_text_press_f(f32::NAN).to_bits(), 0);
         assert_eq!(v629_link_text_press_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v629_link_text_press_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v630_ring_track_a_branches() {
+        use super::v630_ring_track_a;
+        // v630_ring_track_a：常量分支，与旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致（to_bits）。
+        assert_eq!(v630_ring_track_a(true).to_bits(), 0x3dae_147b);
+        assert_eq!(v630_ring_track_a(false).to_bits(), 0x3d75_c28f);
+        for &dark in &[true, false] {
+            let old = if dark { 0.085_f32 } else { 0.060_f32 };
+            assert_eq!(v630_ring_track_a(dark).to_bits(), old.to_bits());
+        }
+        assert!(v630_ring_track_a(true).is_finite());
+        assert!(v630_ring_track_a(false).is_finite());
     }
 }

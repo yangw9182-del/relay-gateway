@@ -92,6 +92,12 @@
 //! `inc` 由 `u32` 零扩展为 `u64` 后与 `acc` 饱和相加：和 <= `u64::MAX` 原值，超过（含 `acc = u64::MAX`、`u64::MAX - 1, 2` 等）封顶 `u64::MAX` 不回绕；
 //! 单桶最大 `u32::MAX`，多桶汇合常规输入与旧内联式逐位一致；纯 `u64` 饱和加，不溢出、无 panic、无非有限值（NaN/Inf）路径；
 //! 新增单测 `v629_total_sat_add_u64_branches`（`#[test]` L3123，函数 L3124），测试数 58 -> 59。
+//! - v0.2.630：`HealthWindow::record` 新开分钟桶的成败计数对 `(ok as u32, (!ok) as u32)`
+//! 抽成纯函数 `v630_ok_fail_pair(ok: bool) -> (u32, u32)`（定 L335，调 L749，位于 `HealthWindow::record`（定 L734）内；
+//! 复核上一轮 `v629_total_sat_add_u64` 现定 L326、调 L771、L772，`#[test]` 现 L3144 / 函数 L3145 未回退）；
+//! `ok == true` → `(1, 0)`，`ok == false` → `(0, 1)`；纯布尔分支返回常量元组，不参与算术、
+//! 无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `ok as u32` / `(!ok) as u32` 逐位一致；
+//! 新增单测 `v630_ok_fail_pair_branches`（`#[test]` L3188，函数 L3189），测试数 59 -> 60。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -320,6 +326,19 @@ fn v628_model_bad_consec_inc(consec: u32) -> u32 {
 fn v629_total_sat_add_u64(acc: u64, inc: u32) -> u64 {
     // v0.2.629：u32 桶计数零扩展到 u64 后与累计值饱和相加。
     acc.saturating_add(u64::from(inc))
+}
+
+/// v0.2.630：`HealthWindow::record` 新开分钟桶时的成败计数对 `(m, ok as u32, (!ok) as u32)`
+/// 抽成纯函数：`ok == true` → `(1, 0)`，`ok == false` → `(0, 1)`。
+/// 与旧内联式 `ok as u32` / `(!ok) as u32` 逐位一致；纯布尔分支 + 常量元组，无算术、无溢出、
+/// 无 panic、无非有限值（NaN/Inf）路径。
+fn v630_ok_fail_pair(ok: bool) -> (u32, u32) {
+    // v0.2.630：成功记 (1, 0)，失败记 (0, 1)。
+    if ok {
+        (1, 0)
+    } else {
+        (0, 1)
+    }
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -726,7 +745,9 @@ impl HealthWindow {
                 return;
             }
         }
-        self.buckets.push_back((m, ok as u32, (!ok) as u32));
+        // v0.2.630：新桶成败计数对走纯函数 v630_ok_fail_pair（逐位一致）。
+        let (ok_n, fail_n) = v630_ok_fail_pair(ok);
+        self.buckets.push_back((m, ok_n, fail_n));
         while self.buckets.len() > 10 {
             self.buckets.pop_front();
         }
@@ -3161,5 +3182,37 @@ mod tests {
             let old = acc.saturating_add(inc as u64);
             assert_eq!(v629_total_sat_add_u64(acc, inc), old, "acc={acc} inc={inc}");
         }
+    }
+
+    // ---- v0.2.630：HealthWindow::record 新桶成败计数对抽离 v630_ok_fail_pair ----
+    #[test]
+    fn v630_ok_fail_pair_branches() {
+        use super::v630_ok_fail_pair;
+
+        // 成功 → (1, 0)，失败 → (0, 1)。
+        assert_eq!(v630_ok_fail_pair(true), (1u32, 0u32));
+        assert_eq!(v630_ok_fail_pair(false), (0u32, 1u32));
+        // 逐例对照旧内联式 `(ok as u32, (!ok) as u32)`，含 u32 边界常量。
+        for ok in [true, false] {
+            let old = (ok as u32, (!ok) as u32);
+            assert_eq!(v630_ok_fail_pair(ok), old, "ok={ok}");
+        }
+        // 旧内联循环累计对照：每步真值只抬 ok、假值只抬 fail，饱和在 u32::MAX 不回绕。
+        let seq = [true, false, false, true, true, false];
+        let mut acc = (0u32, 0u32);
+        let mut old_acc = (0u32, 0u32);
+        for ok in seq {
+            let (o, f) = v630_ok_fail_pair(ok);
+            acc = (acc.0.saturating_add(o), acc.1.saturating_add(f));
+            let old = (ok as u32, (!ok) as u32);
+            old_acc = (old_acc.0.saturating_add(old.0), old_acc.1.saturating_add(old.1));
+            assert_eq!(acc, old_acc, "ok={ok}");
+        }
+        assert_eq!(acc, (3, 3));
+        // u32 饱和边界：MAX 侧继续累加封顶、0 侧不增。
+        let pair_ok = v630_ok_fail_pair(true);
+        assert_eq!((u32::MAX.saturating_add(pair_ok.0), 0u32.saturating_add(pair_ok.1)), (u32::MAX, 0));
+        let pair_fail = v630_ok_fail_pair(false);
+        assert_eq!((0u32.saturating_add(pair_fail.0), u32::MAX.saturating_add(pair_fail.1)), (0, u32::MAX));
     }
 }

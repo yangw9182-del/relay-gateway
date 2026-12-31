@@ -115,6 +115,12 @@
 //! `pt + ct` 和 <= `u64::MAX` 原值，超过（含 `u64::MAX,0` / `0,u64::MAX` / `u64::MAX,1` / `u64::MAX,u64::MAX`）封顶 `u64::MAX`，不回绕；
 //! 纯 `u64` 比较 + 饱和加，不溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v629_stream_total_or_sum_branches`（`#[test]` L6537，函数 L6538），测试数 89 -> 90。
+//! - v0.2.630：`StreamSniffer::on_event` 的 usage 非零判定 `pt > 0 || ct > 0 || tt > 0`
+//! 抽成纯函数 `v630_usage_has_any(pt: u64, ct: u64, tt: u64) -> bool`（定 L585，调 L953，位于 `StreamSniffer::on_event`（定 L933）内；
+//! 复核上一轮 `v629_stream_total_or_sum` 现定 L572、调 L964，`#[test]` 现 L6553 / 函数 L6554 未回退）；
+//! 三项任一严格大于 0（含 `u64::MAX`）→ `true`；三项全为 0 → `false`；`cached_tokens` 不计入；
+//! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v630_usage_has_any_branches`（`#[test]` L6593，函数 L6594），测试数 90 -> 91。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -572,6 +578,15 @@ fn v629_stream_total_or_sum(tt: u64, pt: u64, ct: u64) -> u64 {
     }
 }
 
+/// v0.2.630：`StreamSniffer::on_event` 的 usage 非零判定 `pt > 0 || ct > 0 || tt > 0`
+/// 抽成纯函数：三项任一严格大于 0（含 `u64::MAX`）→ `true`；三项全为 0 → `false`
+/// （已缓存 `cached_tokens` 不计入本判定，口径与旧内联式一致）。
+/// 与旧内联式逐位一致；纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v630_usage_has_any(pt: u64, ct: u64, tt: u64) -> bool {
+    // v0.2.630：prompt / completion / total 任一非零即视为收到用量。
+    pt > 0 || ct > 0 || tt > 0
+}
+
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
 pub fn bearer(headers: &HeaderMap) -> String {
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
@@ -934,7 +949,8 @@ impl StreamSniffer {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let tt = g("total_tokens");
-        if pt > 0 || ct > 0 || tt > 0 {
+        // v0.2.630：usage 非零判定走纯函数 v630_usage_has_any（逐位一致）。
+        if v630_usage_has_any(pt, ct, tt) {
             if pt > 0 {
                 self.mem.pt = pt;
             }
@@ -6570,6 +6586,44 @@ mod tests {
         ] {
             let old = if tt > 0 { tt } else { pt.saturating_add(ct) };
             assert_eq!(v629_stream_total_or_sum(tt, pt, ct), old, "tt={tt} pt={pt} ct={ct}");
+        }
+    }
+
+    // ---- v0.2.630：StreamSniffer::on_event usage 非零判定抽离 v630_usage_has_any ----
+    #[test]
+    fn v630_usage_has_any_branches() {
+        use super::v630_usage_has_any;
+
+        // 三项全为 0：false。
+        assert!(!v630_usage_has_any(0, 0, 0));
+        // 仅单项非零：各分支分别命中 true。
+        assert!(v630_usage_has_any(1, 0, 0));
+        assert!(v630_usage_has_any(0, 1, 0));
+        assert!(v630_usage_has_any(0, 0, 1));
+        assert!(v630_usage_has_any(10, 20, 30));
+        assert!(v630_usage_has_any(123, 0, 0));
+        assert!(v630_usage_has_any(0, 456, 0));
+        assert!(v630_usage_has_any(0, 0, 789));
+        // u64 边界：任一项为 u64::MAX（含三项全 MAX）均 true，不参与算术不溢出。
+        assert!(v630_usage_has_any(u64::MAX, 0, 0));
+        assert!(v630_usage_has_any(0, u64::MAX, 0));
+        assert!(v630_usage_has_any(0, 0, u64::MAX));
+        assert!(v630_usage_has_any(u64::MAX, u64::MAX, u64::MAX));
+        // 逐例对照旧内联式。
+        for &(pt, ct, tt) in &[
+            (0u64, 0u64, 0u64),
+            (0, 0, 1),
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 2, 3),
+            (0, 0, u64::MAX),
+            (0, u64::MAX, 0),
+            (u64::MAX, 0, 0),
+            (u64::MAX, u64::MAX, u64::MAX),
+            (u64::MAX - 1, 0, 0),
+        ] {
+            let old = pt > 0 || ct > 0 || tt > 0;
+            assert_eq!(v630_usage_has_any(pt, ct, tt), old, "pt={pt} ct={ct} tt={tt}");
         }
     }
 }

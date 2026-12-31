@@ -126,6 +126,13 @@
 //! `limit = u64::MAX` 时 `used = 0` → `Some(u64::MAX)`、`used = 1` → `Some(u64::MAX - 1)`；
 //! 纯 `u64` 比较 + 饱和减法，不溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v629_daily_remaining_branches`（`#[test]` L11160，函数 L11161），测试数 95 -> 96。
+//! - v0.2.630：`daily_for_group` 的日配额可用判定 `limit == 0 || used < limit`
+//! 抽成纯函数 `v630_daily_ok(limit: u64, used: u64) -> bool`（定 L586，调 L2453，位于 `daily_for_group`（定 L2438）内；
+//! 复核上一轮 `v629_daily_remaining` 现定 L573、调 L2446，`#[test]` 现 L11177 / 函数 L11178 未回退）；
+//! `limit == 0`（不限额，`used` 任意含 `u64::MAX`）→ `true`；`limit > 0` 时仅 `used < limit` → `true`，
+//! `used >= limit`（恰等 / 超出 / `u64::MAX`）→ `false`；`limit = u64::MAX` 时仅 `used = u64::MAX` → `false`；
+//! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v630_daily_ok_branches`（`#[test]` L11223，函数 L11224），测试数 96 -> 97。
 
 use std::collections::HashMap;
 
@@ -570,6 +577,15 @@ fn v629_daily_remaining(limit: u64, used: u64) -> Option<u64> {
     } else {
         Some(limit.saturating_sub(used))
     }
+}
+
+/// v0.2.630：`daily_for_group` 的日配额可用判定 `limit == 0 || used < limit`
+/// 抽成纯函数：`limit == 0`（不限额，`used` 任意含 `u64::MAX`）→ `true`；
+/// `limit > 0` 时仅 `used < limit` → `true`，`used >= limit`（恰等 / 超出 / `u64::MAX`）→ `false`。
+/// 与旧内联式逐位一致；纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v630_daily_ok(limit: u64, used: u64) -> bool {
+    // v0.2.630：limit==0 不限额恒可用，否则已用严格小于上限才可用。
+    limit == 0 || used < limit
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -2433,7 +2449,8 @@ pub async fn daily_for_group(ctx: &Ctx, gid: &str) -> Response {
         "daily_tokens": limit,
         "daily_used": used,
         "remaining": remaining,
-        "ok": limit == 0 || used < limit,
+        // v0.2.630：可用判定走纯函数 v630_daily_ok（逐位一致）。
+        "ok": v630_daily_ok(limit, used),
     }))
     .into_response()
 }
@@ -11199,6 +11216,54 @@ mod tests {
         ] {
             let old = if limit == 0 { None } else { Some(limit.saturating_sub(used)) };
             assert_eq!(v629_daily_remaining(limit, used), old, "limit={limit} used={used}");
+        }
+    }
+
+    // ---- v0.2.630：daily_for_group 日配额可用判定抽离 v630_daily_ok ----
+    #[test]
+    fn v630_daily_ok_branches() {
+        use super::v630_daily_ok;
+
+        // limit == 0：不限额恒可用（used 任意值，含 0 与 u64::MAX）。
+        assert!(v630_daily_ok(0, 0));
+        assert!(v630_daily_ok(0, 1));
+        assert!(v630_daily_ok(0, u64::MAX));
+        // limit > 0 且 used 未达上限：可用。
+        assert!(v630_daily_ok(1, 0));
+        assert!(v630_daily_ok(100, 0));
+        assert!(v630_daily_ok(100, 40));
+        assert!(v630_daily_ok(100, 99));
+        // used 恰等上限：不可用。
+        assert!(!v630_daily_ok(1, 1));
+        assert!(!v630_daily_ok(100, 100));
+        // used 超上限 / u64 极大值：不可用。
+        assert!(!v630_daily_ok(1, 2));
+        assert!(!v630_daily_ok(100, 101));
+        assert!(!v630_daily_ok(100, u64::MAX));
+        // limit = u64::MAX 边界：仅 used == u64::MAX 不可用，其余可用。
+        assert!(v630_daily_ok(u64::MAX, 0));
+        assert!(v630_daily_ok(u64::MAX, u64::MAX - 1));
+        assert!(!v630_daily_ok(u64::MAX, u64::MAX));
+        // 逐例对照旧内联式。
+        for &(limit, used) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, u64::MAX),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (100, 0),
+            (100, 40),
+            (100, 99),
+            (100, 100),
+            (100, 101),
+            (100, u64::MAX),
+            (u64::MAX, 0),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            let old = limit == 0 || used < limit;
+            assert_eq!(v630_daily_ok(limit, used), old, "limit={limit} used={used}");
         }
     }
 }

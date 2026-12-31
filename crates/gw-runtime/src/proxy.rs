@@ -126,6 +126,12 @@
 //! `until <= now`（恰等 / 已过期 / 0，含 `u64::MAX - 1, u64::MAX`）→ false；`until > now` 含 `u64::MAX` 且账号不同 → true；
 //! 纯 `&str` 精确比较（不 trim、不折叠大小写）+ `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v629_bind_taken_by_other_branches`（`#[test]` L4246，函数 L4247），累计 45 -> 46。
+//! - v0.2.630：`ProxyEntry::usable` 的坏标记清除判定 `self.bad_until <= now` 与 `verify_all` 的
+//! `e.bad_until <= now` 抽成纯函数 `v630_bad_until_cleared(bad_until: u64, now: u64) -> bool`（定 L1538，调 L257、L805；
+//! 复核上一轮 `v629_bind_taken_by_other` 现定 L1529、调 L647，`#[test]` 现 L4264 / 函数 L4265 未回退）；
+//! `bad_until <= now`（已过期 / 恰等 now / 0）→ `true`，`bad_until > now`（含 `u64::MAX`）→ `false`；
+//! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v630_bad_until_cleared_branches`（`#[test]` L4306，函数 L4307），累计 46 -> 47。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -247,8 +253,10 @@ fn v607_fail_streak_usable(fail_streak: u32) -> bool {
 
 impl ProxyEntry {
     pub fn usable(&self, now: u64) -> bool {
-        // v0.2.607：失败上限判定走纯函数 v607_fail_streak_usable（逐位一致）。
-        self.bad_until <= now && v607_fail_streak_usable(self.fail_streak)
+        // v0.2.630：坏标记清除判定走纯函数 v630_bad_until_cleared（逐位一致）。
+        v630_bad_until_cleared(self.bad_until, now)
+            // v0.2.607：失败上限判定走纯函数 v607_fail_streak_usable（逐位一致）。
+            && v607_fail_streak_usable(self.fail_streak)
     }
 }
 
@@ -793,7 +801,8 @@ impl ProxyPool {
             let g = self.entries.read();
             let mut v: Vec<ProxyEntry> = g
                 .values()
-                .filter(|e| e.bad_until <= now)
+                // v0.2.630：坏标记清除判定走纯函数 v630_bad_until_cleared（逐位一致）。
+                .filter(|e| v630_bad_until_cleared(e.bad_until, now))
                 // v0.2.601：未测过 / 距今 > 300s 的复验判定走纯函数 v601_proxy_needs_verify。
                 .filter(|e| v601_proxy_needs_verify(now, e.latency_ms, e.last_ok_ts))
                 .cloned()
@@ -1520,6 +1529,15 @@ fn v628_fail_streak_inc(streak: u32) -> u32 {
 fn v629_bind_taken_by_other(a: &str, until: u64, account: &str, now: u64) -> bool {
     // v0.2.629：他人绑定且未过期才计入已占用出口。
     a != account && until > now
+}
+
+/// v0.2.630：坏标记（`bad_until`）是否已解除 / 到期可用的判定 `bad_until <= now`
+/// 抽成纯函数：`bad_until <= now`（已过期 / 恰等 now / 0）→ `true`，`bad_until > now` → `false`。
+/// 与旧内联式 `self.bad_until <= now`（`usable`）及 `e.bad_until <= now`（`verify_all`）逐位一致；
+/// 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v630_bad_until_cleared(bad_until: u64, now: u64) -> bool {
+    // v0.2.630：截止时刻不晚于 now 即坏标记已清除。
+    bad_until <= now
 }
 
 fn now_secs() -> u64 {
@@ -4281,6 +4299,50 @@ mod tests {
         ] {
             let old = a != account && until > now;
             assert_eq!(v629_bind_taken_by_other(a, until, account, now), old, "a={a:?} until={until} account={account:?} now={now}");
+        }
+    }
+
+    // ---- v0.2.630：坏标记清除判定抽离 v630_bad_until_cleared ----
+    #[test]
+    fn v630_bad_until_cleared_branches() {
+        use super::v630_bad_until_cleared;
+
+        // bad_until 为 0 或已过期 / 恰等 now：已清除可用。
+        assert!(v630_bad_until_cleared(0, 0));
+        assert!(v630_bad_until_cleared(0, 1));
+        assert!(v630_bad_until_cleared(0, u64::MAX));
+        assert!(v630_bad_until_cleared(99, 100));
+        assert!(v630_bad_until_cleared(100, 100));
+        assert!(v630_bad_until_cleared(100, 101));
+        // bad_until 仍在未来：未清除。
+        assert!(!v630_bad_until_cleared(1, 0));
+        assert!(!v630_bad_until_cleared(101, 100));
+        assert!(!v630_bad_until_cleared(u64::MAX, 0));
+        assert!(!v630_bad_until_cleared(u64::MAX, u64::MAX - 1));
+        // u64 边界：恰等 u64::MAX 可用。
+        assert!(v630_bad_until_cleared(u64::MAX, u64::MAX));
+        assert!(v630_bad_until_cleared(u64::MAX - 1, u64::MAX));
+        // 逐例对照旧内联式 `bad_until <= now`。
+        for &(bad_until, now) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, u64::MAX),
+            (1, 0),
+            (99, 100),
+            (100, 100),
+            (100, 101),
+            (101, 100),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 0),
+        ] {
+            let old = bad_until <= now;
+            assert_eq!(
+                v630_bad_until_cleared(bad_until, now),
+                old,
+                "bad_until={bad_until} now={now}"
+            );
         }
     }
 }
