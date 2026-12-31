@@ -66,6 +66,13 @@
 //! `minutes == 0` 退化为 `bucket`，`bucket` 不足窗口或 `minutes == u64::MAX` 时饱和为 0，全程饱和运算无溢出、无 panic、
 //! 无非有限值路径，与旧内联式逐位一致；新增单测 `v625_series_window_from_branches_match_inline_and_edges`
 //! （`#[test]` L2948，函数 L2949），累计 54 -> 55。
+//! - v0.2.626：`AcctState::record_ok` / `record_fail` 原子计数 `try_update` 闭包的 `Some(v.saturating_add(1))`
+//! 抽成纯函数 `v626_counter_inc1(v: u64) -> Option<u64>`（定义 L276，调用 L575、L592；上一轮
+//! `v625_series_window_from` 现定义 L268、调用 L1174、单测函数现 L2966）；
+//! 0 → Some(1)，1..=`u64::MAX - 1` 原值加 1，`u64::MAX` 饱和仍为 Some(u64::MAX)（恒 `Some`、不回绕）；
+//! 纯 `u64` 饱和加 + `Option` 包装，不溢出、无 panic、无非有限值路径，与旧内联闭包逐位一致；
+//! 新增单测 `v626_counter_inc1_matches_inline_saturates_and_edges`
+//! （`#[test]` L3013，函数 L3014），测试数 55 -> 56。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -261,6 +268,14 @@ fn v624_secs_minute_index(now_secs: u64) -> u64 {
 fn v625_series_window_from(bucket: u64, minutes: u64) -> u64 {
     // v0.2.625：窗口下界 = 当前桶 - (分钟数 - 1) * 60，全程饱和。
     bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60))
+}
+
+/// v0.2.626：原子计数 `try_update` 闭包的饱和自增 `Some(v.saturating_add(1))` 抽成纯函数。
+/// 0 → `Some(1)`，`1..=u64::MAX - 1` → `Some(v + 1)`，`u64::MAX` → `Some(u64::MAX)`（恒 `Some`、
+/// 饱和不回绕，回写原子计数后保持 `u64::MAX`）；与旧内联闭包逐位一致；纯 `u64` 饱和加，无溢出、无非有限值路径。
+fn v626_counter_inc1(v: u64) -> Option<u64> {
+    // v0.2.626：饱和加 1 后包回 Some，供 try_update 回写。
+    Some(v.saturating_add(1))
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -554,9 +569,10 @@ impl AcctState {
     }
 
     pub fn record_ok(&self, _delta_tokens: u64) {
+        // v0.2.626：饱和自增闭包走纯函数 v626_counter_inc1（逐位一致）。
         let _ = self
             .ok
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v626_counter_inc1(v));
         self.consec_fail.store(0, Ordering::Relaxed);
         self.cool_until.store(0, Ordering::Relaxed);
         self.rate_until.store(0, Ordering::Relaxed);
@@ -570,9 +586,10 @@ impl AcctState {
     }
 
     pub fn record_fail(&self) {
+        // v0.2.626：饱和自增闭包走纯函数 v626_counter_inc1（逐位一致）。
         let _ = self
             .fail
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v626_counter_inc1(v));
         self.window.lock().record(false);
     }
 
@@ -2989,6 +3006,28 @@ mod tests {
                 old,
                 "bucket={bucket} minutes={minutes}"
             );
+        }
+    }
+
+    // ---- v0.2.626：原子计数饱和自增闭包抽离 v626_counter_inc1 ----
+    #[test]
+    fn v626_counter_inc1_matches_inline_saturates_and_edges() {
+        use super::v626_counter_inc1;
+
+        // 常规：0 -> 1，其余加 1。
+        assert_eq!(v626_counter_inc1(0), Some(1));
+        assert_eq!(v626_counter_inc1(1), Some(2));
+        assert_eq!(v626_counter_inc1(2), Some(3));
+        // 边界：u64::MAX 前 1 与恰等 / 饱和。
+        assert_eq!(v626_counter_inc1(u64::MAX - 2), Some(u64::MAX - 1));
+        assert_eq!(v626_counter_inc1(u64::MAX - 1), Some(u64::MAX));
+        assert_eq!(v626_counter_inc1(u64::MAX), Some(u64::MAX));
+        // 饱和后恒为 Some，不会出现 None（None 会让 try_update 放弃回写）。
+        assert!(v626_counter_inc1(u64::MAX).is_some());
+        // 与旧内联闭包循环对照。
+        for v in [0u64, 1, 2, 41, 100_000, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+            let old = Some(v.saturating_add(1));
+            assert_eq!(v626_counter_inc1(v), old, "v={v}");
         }
     }
 }

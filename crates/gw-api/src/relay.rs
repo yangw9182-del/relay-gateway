@@ -83,6 +83,13 @@
 //! 纯 `usize` 比较，不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v625_hedge_size_eligible_branches_match_inline_and_edges`
 //! （`#[test]` L6282，函数 L6283），累计 85 -> 86。
+//! - v0.2.626：`attempt_u8` 的尝试序号 1 基 `u8` 饱和换算 `attempt.saturating_add(1).min(u8::MAX as usize) as u8`
+//! 抽成纯函数 `v626_attempt_u8_1based(attempt: usize) -> u8`（定义 L411，调用 L130，位于 `attempt_u8`（定义 L128）内；
+//! 上一轮 `v625_hedge_size_eligible` 现定义 L402，调用 L432，单测函数现 L6300）；
+//! `0` → 1、`253` → 254、`>= 254`（含 `usize::MAX - 1` / `usize::MAX`）饱和为 255，不回绕；
+//! 纯 `usize` 饱和加 + `u8::MAX` 钳位 + 饱和收窄，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v626_attempt_u8_1based_matches_inline_saturates_and_edges`
+//! （`#[test]` L6350，函数 L6351），测试数 86 -> 87。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -119,7 +126,8 @@ fn max_attempts(n_acc: usize, total_acc: usize) -> usize {
 
 /// 尝试序号（0 基）转 1 基 `u8` 计数：在 `u8::MAX` 处饱和，极端重试次数下不回绕。
 fn attempt_u8(attempt: usize) -> u8 {
-    attempt.saturating_add(1).min(u8::MAX as usize) as u8
+    // v0.2.626：1 基饱和换算走纯函数 v626_attempt_u8_1based（逐位一致）。
+    v626_attempt_u8_1based(attempt)
 }
 
 /// 汇总失败记录里的尝试次数转 `u8`：0 次按 1 记，超过 255 饱和到 255。
@@ -394,6 +402,15 @@ fn v624_attempt_count_u8(count: usize) -> u8 {
 fn v625_hedge_size_eligible(max_bytes: usize, body_len: usize) -> bool {
     // v0.2.625：上限为 0 关闭对冲，否则请求体不超过上限才合规。
     max_bytes > 0 && body_len <= max_bytes
+}
+
+/// v0.2.626：尝试序号（0 基）转 1 基 `u8` 计数的饱和换算
+/// `attempt.saturating_add(1).min(u8::MAX as usize) as u8` 抽成纯函数。
+/// 0 → 1，1..=253 → attempt + 1，>= 254（含 `usize::MAX - 1` / `usize::MAX`）→ 255（不回绕）；
+/// 与旧内联式逐位一致；纯 `usize` 饱和加 + 比较 + 饱和收窄，不溢出、无非有限值路径。
+fn v626_attempt_u8_1based(attempt: usize) -> u8 {
+    // v0.2.626：加 1 饱和，钳到 255 后转 u8。
+    attempt.saturating_add(1).min(u8::MAX as usize) as u8
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -6326,6 +6343,33 @@ mod tests {
                 old,
                 "max_bytes={max_bytes} body_len={body_len}"
             );
+        }
+    }
+
+    // ---- v0.2.626：尝试序号 1 基 u8 饱和换算抽离 v626_attempt_u8_1based ----
+    #[test]
+    fn v626_attempt_u8_1based_matches_inline_saturates_and_edges() {
+        use super::{attempt_u8, v626_attempt_u8_1based};
+
+        // 常规：0 基加 1。
+        assert_eq!(v626_attempt_u8_1based(0), 1);
+        assert_eq!(v626_attempt_u8_1based(1), 2);
+        assert_eq!(v626_attempt_u8_1based(2), 3);
+        assert_eq!(v626_attempt_u8_1based(253), 254);
+        // 恰等与饱和边界：254 -> 255，255 及以上（含 usize::MAX）封顶 255 不回绕。
+        assert_eq!(v626_attempt_u8_1based(254), 255);
+        assert_eq!(v626_attempt_u8_1based(255), 255);
+        assert_eq!(v626_attempt_u8_1based(256), 255);
+        assert_eq!(v626_attempt_u8_1based(usize::MAX - 1), 255);
+        assert_eq!(v626_attempt_u8_1based(usize::MAX), 255);
+        // 接线对照：attempt_u8 委托后结果不变。
+        for attempt in [0usize, 1, 2, 253, 254, 255, 256, 65_535, usize::MAX - 1, usize::MAX] {
+            assert_eq!(attempt_u8(attempt), v626_attempt_u8_1based(attempt), "attempt={attempt}");
+        }
+        // 与旧内联式循环对照。
+        for attempt in [0usize, 1, 2, 127, 253, 254, 255, 256, 1_000, usize::MAX - 1, usize::MAX] {
+            let old = attempt.saturating_add(1).min(u8::MAX as usize) as u8;
+            assert_eq!(v626_attempt_u8_1based(attempt), old, "attempt={attempt}");
         }
     }
 }

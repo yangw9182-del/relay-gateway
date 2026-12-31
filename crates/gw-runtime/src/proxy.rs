@@ -101,6 +101,12 @@
 //! 仅精确 `"-cn"` 后缀 → `"cn"`，其余（含空串、仅 `"cn"`、`"-CN"`、尾部带空白、多字节连字符）→ `"unknown"`；
 //! 纯 `&str` 后缀比较 + 静态字面量返回，不 trim、不折叠大小写，无算术溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v625_source_hint_region_branches_match_inline_and_edges`（`#[test]` L4029，函数 L4030），累计 41 -> 42。
+//! - v0.2.626：`host_of` 的 host 段截断 `rest.split(['/', '?']).next().unwrap_or(rest)` 抽成纯函数
+//! `v626_host_authority(rest: &str) -> &str`（定义 L1472，调用 L1068，位于 `host_of`（定义 L1061）内；上一轮
+//! `v625_source_hint_region` 现定义 L1459、调用 L453、单测函数现 L4046）；
+//! 取首个 `/` 或 `?` 之前的切片（`"a/b?c"` → `"a"`，无分隔符原样返回，首字符即分隔符 → `""`）；
+//! 纯 `&str` 查找 + 子串借用，不 trim、不折叠大小写、无算术、无溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v626_host_authority_matches_inline_and_edges`（`#[test]` L4087，函数 L4088），累计 42 -> 43。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1058,7 +1064,8 @@ fn host_of(url: &str) -> &str {
         .split_once("://")
         .map(|(_, r)| r)
         .unwrap_or(url);
-    let rest = rest.split(['/', '?']).next().unwrap_or(rest);
+    // v0.2.626：路径/查询截断走纯函数 v626_host_authority（逐位一致）。
+    let rest = v626_host_authority(rest);
     // v0.2.611：尾部纯数字端口剥离走纯函数 v611_host_strip_port（逐位一致）。
     v611_host_strip_port(rest)
 }
@@ -1456,6 +1463,15 @@ fn v625_source_hint_region(name: &str) -> &'static str {
     } else {
         "unknown"
     }
+}
+
+/// v0.2.626：`host_of` 的 host 段截断 `rest.split(['/', '?']).next().unwrap_or(rest)` 抽成纯函数：
+/// 返回首个 `/` 或 `?` 之前（不含分隔符）的切片；无分隔符原样返回；首字符即分隔符返回空串。
+/// 多字节字符原样保留（分隔符均为 ASCII，不会切坏 UTF-8）；与旧内联式逐位一致；
+/// 纯 `&str` 查找 + 子串借用，不 trim、不折叠大小写，无算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v626_host_authority(rest: &str) -> &str {
+    // v0.2.626：截到首个 '/' 或 '?' 之前，无分隔符返回整个 rest。
+    rest.split(['/', '?']).next().unwrap_or(rest)
 }
 
 fn now_secs() -> u64 {
@@ -4064,6 +4080,54 @@ mod tests {
         ] {
             let old = if name.ends_with("-cn") { "cn" } else { "unknown" };
             assert_eq!(v625_source_hint_region(name), old, "name={name:?}");
+        }
+    }
+
+    // ---- v0.2.626：host 段路径/查询截断抽离 v626_host_authority ----
+    #[test]
+    fn v626_host_authority_matches_inline_and_edges() {
+        use super::{host_of, v626_host_authority};
+
+        // 常规：无分隔符原样，带端口原样，遇 / 或 ? 截断。
+        assert_eq!(v626_host_authority(""), "");
+        assert_eq!(v626_host_authority("1.2.3.4:8080"), "1.2.3.4:8080");
+        assert_eq!(v626_host_authority("1.2.3.4:8080/path"), "1.2.3.4:8080");
+        assert_eq!(v626_host_authority("1.2.3.4?x=1"), "1.2.3.4");
+        assert_eq!(v626_host_authority("a/b?c"), "a");
+        assert_eq!(v626_host_authority("a?b/c"), "a");
+        // 边界：分隔符在首位 / 连续分隔符 / 纯空白 / 多字节 / 全角符号不算分隔符。
+        assert_eq!(v626_host_authority("/"), "");
+        assert_eq!(v626_host_authority("?"), "");
+        assert_eq!(v626_host_authority("///"), "");
+        assert_eq!(v626_host_authority("?a"), "");
+        assert_eq!(v626_host_authority("/?a"), "");
+        assert_eq!(v626_host_authority("   "), "   ");
+        assert_eq!(v626_host_authority(" 1.2.3.4 /x"), " 1.2.3.4 ");
+        assert_eq!(v626_host_authority("\u{4e2d}\u{6587}:80/\u{8def}\u{5f84}"), "\u{4e2d}\u{6587}:80");
+        assert_eq!(v626_host_authority("\u{ff0f}\u{ff1f}"), "\u{ff0f}\u{ff1f}");
+        assert_eq!(v626_host_authority("\u{feff}a/b"), "\u{feff}a");
+        // 接线对照：host_of 经 trim / 剥 scheme / 截断 / 剥端口后结果不变。
+        assert_eq!(host_of("http://1.2.3.4:8080/x/y"), "1.2.3.4");
+        assert_eq!(host_of("https://1.2.3.4:443/abc?x=1"), "1.2.3.4");
+        assert_eq!(host_of("http://1.2.3.4?x=1"), "1.2.3.4");
+        // 与旧内联式循环对照。
+        for &rest in &[
+            "",
+            " ",
+            "/",
+            "?",
+            "1.2.3.4:8080",
+            "1.2.3.4:8080/path",
+            "1.2.3.4?a=1",
+            "example.com:443/p?q=1",
+            "a/b?c",
+            "a?b/c",
+            "///",
+            "\u{4e2d}\u{6587}:80/\u{8def}",
+            "\u{ff0f}\u{ff1f}",
+        ] {
+            let old = rest.split(['/', '?']).next().unwrap_or(rest);
+            assert_eq!(v626_host_authority(rest), old, "rest={rest:?}");
         }
     }
 }

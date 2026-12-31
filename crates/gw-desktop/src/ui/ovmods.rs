@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.626：图表第一百三十轮低风险打磨（复核 v0.2.625 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.625 未回退：v625_ops_hover_bar_a（现 L3349）仍在原位、行为不变，调用表达式未变（现 L5393）；测试 v625_ops_hover_bar_a_branches（现 #[test] L9163 / fn L9164）仍在原位；
+//! - 客户端接入凭证（connect）行标签左侧强调刻度透明度抽成纯函数 v626_connect_bullet_a（L3356，调用点 L5158，connect 行标签刻度内），替换旧内联
+//!   `if dark { 0.72 } else { 0.62 }`：
+//!   深色恒 0.72（0x3f38_51ec）、浅色恒 0.62（0x3f1e_b852）（按主题选取，用于 pt::a(col.accent, a)）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v626_connect_bullet_a_branches（#[test] L9184 / fn L9185），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 110 -> 111。
 //! v0.2.625：图表第一百二十九轮低风险打磨（复核 v0.2.624 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.624 未回退：v624_ops_side_card_off（现 L3320）仍在原位、行为不变，调用表达式未变（现 L3978）；测试 v624_ops_side_card_off_branches（现 #[test] L9093 / fn L9094）仍在原位；
 //! - 运维瓦片（ops tile）悬停态左侧强调刻度透明度抽成纯函数 v625_ops_hover_bar_a（L3342，调用点 L5378，ops 瓦片悬停刻度内），替换旧内联
@@ -3343,6 +3350,13 @@ fn v625_ops_hover_bar_a(dark: bool) -> f32 {
     if dark { 0.82f32 } else { 0.72f32 }
 }
 
+/// v0.2.626：客户端接入凭证（connect）行标签左侧强调刻度透明度（纯逻辑，便于单测）——
+/// 深色恒 0.72（0x3f38_51ec）、浅色恒 0.62（0x3f1e_b852）（与旧内联 `if dark { 0.72 } else { 0.62 }` 逐位一致，用于 pt::a(col.accent, a)）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v626_connect_bullet_a(dark: bool) -> f32 {
+    if dark { 0.72f32 } else { 0.62f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5140,7 +5154,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         p.rect_filled(
             Rect::from_min_size(Pos2::new(r.min.x + 2.0, y - 4.5), Vec2::new(2.5, 9.0)),
             CornerRadius::same(1),
-            pt::a(col.accent, if dark { 0.72 } else { 0.62 }),
+            // v0.2.626：行标签左侧强调刻度透明度走纯函数 v626_connect_bullet_a（无浮点输入、无退化分支，恒逐位一致）。
+            pt::a(col.accent, v626_connect_bullet_a(dark)),
         );
         p.text(
             Pos2::new(r.min.x + 10.0, y),
@@ -9163,6 +9178,27 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v625_ops_hover_bar_a(true).to_bits(), 0x3f51_eb85);
             assert_eq!(v625_ops_hover_bar_a(false).to_bits(), 0x3f38_51ec);
+        }
+    }
+
+    #[test]
+    fn v626_connect_bullet_a_branches() {
+        use super::v626_connect_bullet_a;
+        // v626_connect_bullet_a：旧内联 `if dark { 0.72 } else { 0.62 }`（f32 位型）；
+        // 深色恒 0.72（0x3f38_51ec）、浅色恒 0.62（0x3f1e_b852）；无浮点输入、无退化分支。
+        assert_eq!(v626_connect_bullet_a(true).to_bits(), 0x3f38_51ec);
+        assert_eq!(v626_connect_bullet_a(false).to_bits(), 0x3f1e_b852);
+        // 循环对照旧内联：dark false / true 两档逐位一致且恒有限。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.72 } else { 0.62 };
+            let got = v626_connect_bullet_a(dark);
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一主题多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v626_connect_bullet_a(true).to_bits(), 0x3f38_51ec);
+            assert_eq!(v626_connect_bullet_a(false).to_bits(), 0x3f1e_b852);
         }
     }
 }

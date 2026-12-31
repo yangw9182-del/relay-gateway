@@ -95,6 +95,13 @@
 //! 纯 `&str` trim + 比较，不折叠非 ASCII，无算术溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v625_only_fail_flag_branches_match_inline_and_edges`
 //! （`#[test]` L10918，函数 L10919），测试数 91 -> 92。
+//! - v0.2.626：`logs_scan_lines` 的日志扫描行数上限 `offset.saturating_add(limit).saturating_add(LOG_FILTER_HEADROOM).min(LOG_TAIL_MAX_LINES)`
+//! 抽成纯函数 `v626_logs_scan_lines_cap(offset: usize, limit: usize) -> usize`（定义 L512，调用 L1355，位于 `logs_scan_lines`（定义 L1353）内；
+//! 上一轮 `v625_only_fail_flag` 现定义 L503，调用 L1302，单测函数现 L10935）；
+//! 两次 `usize` 饱和加后再 `min(2000)`：`0,0` → 64，和 <= 2000 原值，和 >= 2001（含 `usize::MAX` / `usize::MAX,usize::MAX`）封顶 2000，
+//! 纯 `usize` 饱和加法与比较，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v626_logs_scan_lines_cap_matches_inline_saturates_and_clamps`
+//! （`#[test]` L10979，函数 L10980），测试数 92 -> 93。
 
 use std::collections::HashMap;
 
@@ -497,6 +504,17 @@ fn v625_only_fail_flag(raw: &str) -> bool {
     // v0.2.625：trim 后 1 / true（ASCII 忽略大小写）为真，其余为假。
     let t = raw.trim();
     t == "1" || t.eq_ignore_ascii_case("true")
+}
+
+/// v0.2.626：`logs_scan_lines` 的日志扫描行数上限 `offset.saturating_add(limit).saturating_add(LOG_FILTER_HEADROOM).min(LOG_TAIL_MAX_LINES)`
+/// 抽成纯函数：两次饱和加后封顶 `LOG_TAIL_MAX_LINES`（2000）。常规输入与旧内联逐位一致；
+/// 极大 offset/limit（含 `usize::MAX`）饱和不回绕，纯 `usize` 运算，无溢出、无非有限值路径。
+fn v626_logs_scan_lines_cap(offset: usize, limit: usize) -> usize {
+    // v0.2.626：offset + limit + 过滤余量，饱和加并封顶扫描行数。
+    offset
+        .saturating_add(limit)
+        .saturating_add(LOG_FILTER_HEADROOM)
+        .min(LOG_TAIL_MAX_LINES)
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -1333,10 +1351,8 @@ fn callhist_query_from(q: &HashMap<String, String>, default_limit: usize) -> cra
 /// 过滤前按 `offset + limit + LOG_FILTER_HEADROOM` 多留余量吸收被 `level`/`q` 过滤掉的行，
 /// 但总扫描行数封顶 `LOG_TAIL_MAX_LINES`；所有加法走饱和加，极大 offset/limit 不回绕。
 fn logs_scan_lines(offset: usize, limit: usize) -> usize {
-    offset
-        .saturating_add(limit)
-        .saturating_add(LOG_FILTER_HEADROOM)
-        .min(LOG_TAIL_MAX_LINES)
+    // v0.2.626：扫描行数上限走纯函数 v626_logs_scan_lines_cap（逐位一致）。
+    v626_logs_scan_lines_cap(offset, limit)
 }
 
 /// v0.2.516：从日志文件尾部只读读取最多 `max_bytes` 字节，再按行切分。
@@ -10956,6 +10972,39 @@ mod tests {
             let t = raw.trim();
             let old = t == "1" || t.eq_ignore_ascii_case("true");
             assert_eq!(v625_only_fail_flag(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.626：日志扫描行数上限抽离 v626_logs_scan_lines_cap ----
+    #[test]
+    fn v626_logs_scan_lines_cap_matches_inline_saturates_and_clamps() {
+        use super::{v626_logs_scan_lines_cap, LOG_FILTER_HEADROOM, LOG_TAIL_MAX_LINES};
+
+        // 常规值：offset + limit + 过滤余量，未到上限原值返回。
+        assert_eq!(v626_logs_scan_lines_cap(0, 0), LOG_FILTER_HEADROOM);
+        assert_eq!(v626_logs_scan_lines_cap(0, 200), 200 + LOG_FILTER_HEADROOM);
+        assert_eq!(v626_logs_scan_lines_cap(500, 300), 800 + LOG_FILTER_HEADROOM);
+        // 恰等 / 上限前后 1：和 = 2000 恰等封顶，1999 原值，2001 封顶。
+        let eq = LOG_TAIL_MAX_LINES - LOG_FILTER_HEADROOM;
+        assert_eq!(v626_logs_scan_lines_cap(eq - 1, 0), LOG_TAIL_MAX_LINES - 1);
+        assert_eq!(v626_logs_scan_lines_cap(eq, 0), LOG_TAIL_MAX_LINES);
+        assert_eq!(v626_logs_scan_lines_cap(0, LOG_TAIL_MAX_LINES), LOG_TAIL_MAX_LINES);
+        assert_eq!(v626_logs_scan_lines_cap(0, LOG_TAIL_MAX_LINES + 1), LOG_TAIL_MAX_LINES);
+        // 饱和极值：usize::MAX 不溢出，两次饱和加后封顶。
+        assert_eq!(v626_logs_scan_lines_cap(usize::MAX, 0), LOG_TAIL_MAX_LINES);
+        assert_eq!(v626_logs_scan_lines_cap(0, usize::MAX), LOG_TAIL_MAX_LINES);
+        assert_eq!(v626_logs_scan_lines_cap(usize::MAX - 1, 1), LOG_TAIL_MAX_LINES);
+        assert_eq!(v626_logs_scan_lines_cap(usize::MAX, usize::MAX), LOG_TAIL_MAX_LINES);
+        assert_eq!(v626_logs_scan_lines_cap(usize::MAX - LOG_FILTER_HEADROOM, 0), LOG_TAIL_MAX_LINES);
+        // 与旧内联式循环对照。
+        for off in [0usize, 1, 63, 64, 500, eq - 1, eq, eq + 1, LOG_TAIL_MAX_LINES, usize::MAX - 1, usize::MAX] {
+            for lim in [0usize, 1, 64, 200, 1_000, usize::MAX - 1, usize::MAX] {
+                let old = off
+                    .saturating_add(lim)
+                    .saturating_add(LOG_FILTER_HEADROOM)
+                    .min(LOG_TAIL_MAX_LINES);
+                assert_eq!(v626_logs_scan_lines_cap(off, lim), old, "off={off} lim={lim}");
+            }
         }
     }
 }
