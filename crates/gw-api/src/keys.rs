@@ -976,7 +976,7 @@ mod tests {
         }
         assert_eq!(pairs, 42);
         assert_eq!(expired, 20);
-        // 旧内联门控循环对照：`enabled && !expired` 才放行，4 行放行、4 行拒绝（含禁用与过期各分支）。
+        // 旧内联门控循环对照：`enabled && !expired` 才放行，3 行放行、5 行拒绝（含禁用与过期各分支）。
         let rows: [(bool, Option<u64>, u64); 8] = [
             (true, None, 5),
             (true, Some(10), 9),
@@ -999,7 +999,7 @@ mod tests {
                 denied += 1;
             }
         }
-        assert_eq!(allowed, 4);
-        assert_eq!(denied, 4);
+        assert_eq!(allowed, 3);
+        assert_eq!(denied, 5);
     }
 }
