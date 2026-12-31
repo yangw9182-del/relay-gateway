@@ -144,6 +144,10 @@
 //! 抽成纯函数 `v632_checkin_manual_full(len: usize) -> bool`；`len >= 200`（含恰等 200 与 `usize::MAX`）→ `true`（满 200 条即停止收集），
 //! `0..=199` → `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `out.len() >= 200` 逐位一致；
 //! 新增单测 `v632_checkin_manual_full_branches`，覆盖 0 / 199 / 200 / 201 / `u32::MAX` / `usize::MAX` 边界并与旧内联式及旧内联容量循环对照，测试数 129 -> 130。
+//! - v0.2.633：`run_checkin_limited` 的分片截断判定 `lim > 0 && targets.len() > lim` 抽成纯函数
+//! `v633_checkin_targets_over_limit(len: usize, lim: usize) -> bool`（定义 L629，调用 L3846）：`lim == 0`（不限片）→ `false`；
+//! `lim > 0` 且 `len > lim` → `true`，`len <= lim`（含恰等）→ `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v633_checkin_targets_over_limit_branches`（`#[test]` L11459，函数 L11460），覆盖常规 / 边界 / `u32::MAX` / `usize::MAX` 并与旧内联式及旧内联截断循环对照，测试数 130 -> 131。
 
 use std::collections::HashMap;
 
@@ -616,6 +620,15 @@ fn v631_scheme_is_socks(scheme: &str) -> bool {
 fn v632_checkin_manual_full(len: usize) -> bool {
     // v0.2.632：清单达到 200 条即视为已满。
     len >= 200
+}
+
+/// v0.2.633：`run_checkin_limited` 的分片截断判定 `lim > 0 && targets.len() > lim` 抽成纯函数。
+/// `lim == 0`（不限片，`len` 任意含 `usize::MAX`）→ `false`；
+/// `lim > 0` 且 `len > lim`（严格大于）→ `true`（按最久未跑排序后截断到 `lim` 条）；`len <= lim`（恰等 / 小于）→ `false`。
+/// 纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致。
+fn v633_checkin_targets_over_limit(len: usize, lim: usize) -> bool {
+    // v0.2.633：lim 为 0 表示不限片，否则目标数严格超过 lim 才截断。
+    lim > 0 && len > lim
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -3829,7 +3842,8 @@ pub async fn run_checkin_limited(
         targets.extend(head);
     }
     if let Some(lim) = limit {
-        if lim > 0 && targets.len() > lim {
+        // v0.2.633：分片截断判定走纯函数 v633_checkin_targets_over_limit（逐位一致）。
+        if v633_checkin_targets_over_limit(targets.len(), lim) {
             targets.sort_by(|a, b| {
                 let la = state_snap
                     .sites
@@ -11439,5 +11453,73 @@ mod tests {
         assert_eq!(new_len, old_len);
         assert!(v632_checkin_manual_full(new_len));
         assert!(!v632_checkin_manual_full(new_len - 1));
+    }
+
+    // ---- v0.2.633：run_checkin_limited 分片截断判定抽离 v633_checkin_targets_over_limit ----
+    #[test]
+    fn v633_checkin_targets_over_limit_branches() {
+        use super::v633_checkin_targets_over_limit;
+
+        // lim == 0（不限片）：无论 len 多少（含 usize::MAX）都不截断。
+        assert!(!v633_checkin_targets_over_limit(0, 0));
+        assert!(!v633_checkin_targets_over_limit(1, 0));
+        assert!(!v633_checkin_targets_over_limit(usize::MAX, 0));
+        // lim > 0 且 len 未超：原样不截断。
+        assert!(!v633_checkin_targets_over_limit(0, 1));
+        assert!(!v633_checkin_targets_over_limit(1, 1));
+        assert!(!v633_checkin_targets_over_limit(5, 5));
+        assert!(!v633_checkin_targets_over_limit(99, 100));
+        // len 恰等 lim：不截断；len 超过 lim：截断。
+        assert!(!v633_checkin_targets_over_limit(10, 10));
+        assert!(v633_checkin_targets_over_limit(10, 9));
+        assert!(!v633_checkin_targets_over_limit(1, 0 + 1));
+        assert!(v633_checkin_targets_over_limit(6, 5));
+        assert!(v633_checkin_targets_over_limit(101, 100));
+        // usize 位宽边界：u32::MAX / usize::MAX。
+        assert!(v633_checkin_targets_over_limit(u32::MAX as usize, 1));
+        assert!(!v633_checkin_targets_over_limit(u32::MAX as usize, u32::MAX as usize));
+        assert!(v633_checkin_targets_over_limit(u32::MAX as usize + 1, u32::MAX as usize));
+        assert!(v633_checkin_targets_over_limit(usize::MAX - 1, 1));
+        assert!(!v633_checkin_targets_over_limit(usize::MAX, usize::MAX));
+        assert!(v633_checkin_targets_over_limit(usize::MAX, usize::MAX - 1));
+        // 逐例对照旧内联式 `lim > 0 && len > lim`。
+        for &(len, lim) in &[
+            (0usize, 0usize),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (5, 5),
+            (6, 5),
+            (10, 0),
+            (100, 100),
+            (101, 100),
+            (u32::MAX as usize, 0),
+            (u32::MAX as usize, 1),
+            (u32::MAX as usize, u32::MAX as usize),
+            (u32::MAX as usize + 1, u32::MAX as usize),
+            (usize::MAX, 0),
+            (usize::MAX, 1),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, usize::MAX - 1),
+            (usize::MAX, usize::MAX),
+        ] {
+            let old = lim > 0 && len > lim;
+            assert_eq!(v633_checkin_targets_over_limit(len, lim), old, "len={len} lim={lim}");
+        }
+        // 旧内联循环对照：模拟 run_checkin_limited 对 10 个目标按 lim=4 截断，结果恒为 4 条。
+        let total = 10usize;
+        let lim = 4usize;
+        let mut new_len = total;
+        if v633_checkin_targets_over_limit(new_len, lim) {
+            new_len = lim;
+        }
+        let mut old_len = total;
+        if lim > 0 && old_len > lim {
+            old_len = lim;
+        }
+        assert_eq!(new_len, 4);
+        assert_eq!(new_len, old_len);
     }
 }

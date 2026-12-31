@@ -92,6 +92,7 @@
 //! - v0.2.631：低风险纯重构（1 处，2026-12-31）—— 概览卡片说明文字前强调色刻度填充 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v631_ov_tick_a`：深色 0.78 / 浅色 0.66 常量（无缓动），按旧内联 `if dark { 0.78 } else { 0.66 }` 逐位一致（to_bits：dark=true → 0x3f47_ae14；dark=false → 0x3f28_f5c3）；入参仅 bool，无非有限输入；定义第 3563 行、调用点第 248 行（1 处）、测试 `v631_ov_tick_a_branches` 第 6655 行（fn 第 6656 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 环形图例每行底部迷你占比条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v630_ring_track_a`：深色 0.085 / 浅色 0.060 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致（to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d75_c28f）；入参仅 bool，无非有限输入；定义第 3555 行、调用点第 485 行（1 处）、测试 `v630_ring_track_a_branches` 第 6633 行（fn 第 6634 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。复核上一轮 v629_link_text_press_f 现定义第 3538 行、调用点第 308 行、测试第 6602/6603 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注「今日进度」迷你进度条底轨顶部发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v632_ck_bar_top_a`：深色 0.22 / 浅色 0.08 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.08 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3da3_d70a）；入参仅 bool，无非有限输入；定义第 3571 行、调用点第 1645 行（1 处）、测试 `v632_ck_bar_top_a_branches` 第 6677 行（fn 第 6678 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.633：低风险纯重构（2 处，2026-12-31）— mode_chart 明细行占比条底轨与 calls 右侧迷你滚动条底轨的墨色 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v633_ink_track_a`：深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits：dark=true 为 0x3d8f_5c29；dark=false 为 0x3d61_47ad）；入参仅 bool，无非有限输入；定义第 3578 行、调用点第 720 行与第 1495 行（2 处）、测试 `v633_ink_track_a_branches` 第 6698 行（fn 第 6699 行）（mod tests 末尾，新增 1 个 #[test]，86 为 87）。复核上一轮 v632_ck_bar_top_a 现定义第 3571 行、调用点第 1645 行、测试第 6677/6678 行，无回退。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -717,7 +718,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let bw = v567_detail_bar_w(body.width(), pt::tw(p, &nm, &f), vw);
                 if bw > 24.0 {
                     let br = Rect::from_min_size(Pos2::new(bar_x0, yy - 1.3), Vec2::new(bw, 2.6));
-                    p.rect_filled(br, CornerRadius::same(2), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
+                    p.rect_filled(br, CornerRadius::same(2), pt::a(col.ink, v633_ink_track_a(dark)));
                     // v0.2.576：占比走纯函数 v576_share_frac（与环形图例同一口径，非有限 / 最大 ≤ 0 归 0）。
                     let frac = v576_share_frac(r.value, maxv);
                     if frac > 0.0 {
@@ -1492,7 +1493,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // v0.2.501：右侧迷你滚动指示条（仅当列表超出可视行数时出现，无交互、无新 Id）。
     if rows.len() > vis_rows && drawn_rows > vis_rows {
         let track = Rect::from_min_max(Pos2::new(body.max.x - 2.5, head_r.max.y + 3.0), Pos2::new(body.max.x - 0.5, body.max.y - 2.0));
-        p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, if dark { 0.07 } else { 0.055 }));
+        p.rect_filled(track, CornerRadius::same(1), pt::a(col.ink, v633_ink_track_a(dark)));
         // v0.2.581：拇指占比走纯函数 v581_calls_thumb_frac（常规与旧式逐位一致，行数为 0 / 商非有限归最小 0.12）。
         let frac = v581_calls_thumb_frac(vis_rows, rows.len());
         // v0.2.560：拇指高不再无条件保底 10px（极短卡轨高 < 10 时旧版拇指会高出轨顶），改走纯函数 v560_thumb_h。
@@ -3570,6 +3571,13 @@ fn v631_ov_tick_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3da3_d70a）。入参仅 bool，无非有限输入。
 fn v632_ck_bar_top_a(dark: bool) -> f32 {
     if dark { 0.22_f32 } else { 0.08_f32 }
+}
+
+/// v0.2.633：条形 / 明细视图占比条底轨与最近调用（calls）迷你滚动条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）——
+/// 深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致
+/// （to_bits：dark=true → 0x3d8f_5c29；dark=false → 0x3d61_47ae）。入参仅 bool，无非有限输入。
+fn v633_ink_track_a(dark: bool) -> f32 {
+    if dark { 0.07_f32 } else { 0.055_f32 }
 }
 
 #[cfg(test)]
@@ -6686,5 +6694,19 @@ mod tests {
         }
         assert!(v632_ck_bar_top_a(true).is_finite());
         assert!(v632_ck_bar_top_a(false).is_finite());
+    }
+
+    #[test]
+    fn v633_ink_track_a_branches() {
+        use super::v633_ink_track_a;
+        // v633_ink_track_a：常量分支，与旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits）。
+        assert_eq!(v633_ink_track_a(true).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v633_ink_track_a(false).to_bits(), 0x3d61_47ae);
+        for &dark in &[true, false] {
+            let old = if dark { 0.07_f32 } else { 0.055_f32 };
+            assert_eq!(v633_ink_track_a(dark).to_bits(), old.to_bits());
+        }
+        assert!(v633_ink_track_a(true).is_finite());
+        assert!(v633_ink_track_a(false).is_finite());
     }
 }

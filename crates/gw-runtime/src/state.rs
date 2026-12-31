@@ -110,6 +110,10 @@
 //! 抽成纯函数 `v632_call_queue_over_cap(len: usize) -> bool`：`len > 200`（严格大于，即 201 起至 `usize::MAX`）→ `true`（弹出最旧记录），
 //! `0..=200`（含恰等 200）→ `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `q.len() > 200` 逐位一致；
 //! 新增单测 `v632_call_queue_over_cap_branches`，覆盖 0 / 199 / 200 / 201 / 202 / `usize::MAX` 边界并与旧内联式及旧内联队列循环对照，测试数 61 -> 62。
+//! - v0.2.633：`State::series_at` 已封存样本时间戳过滤 `s.ts >= from && s.ts <= bucket` 抽成纯函数
+//! `v633_series_ts_in_range(ts: u64, from: u64, bucket: u64) -> bool`（定义 L387，调用 L1232）：`from <= ts <= bucket` → `true`（闭区间计入），
+//! `ts < from` / `ts > bucket`（含 `from > bucket` 时恒 `false`）→ `false`；纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v633_series_ts_in_range_branches`（`#[test]` L3397，函数 L3398），覆盖常规 / 边界 / `u64::MAX` 并与旧内联式及旧内联过滤循环对照，测试数 62 -> 63。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -374,6 +378,15 @@ fn v631_bucket_ok_or_fail_inc(ok: bool, ok_n: u32, fail_n: u32) -> (u32, u32) {
 fn v632_call_queue_over_cap(len: usize) -> bool {
     // v0.2.632：队列长度严格超过 200 才逐出最旧一条。
     len > 200
+}
+
+/// v0.2.633：`State::series_at` 已封存样本时间戳过滤 `s.ts >= from && s.ts <= bucket` 抽成纯函数。
+/// 闭区间 `[from, bucket]` 内（`from <= ts && ts <= bucket`，含恰等两端）→ `true`；区间外 → `false`；
+/// `from > bucket` 时空闭区间恒 `false`。纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，
+/// 与旧内联式 `s.ts >= from && s.ts <= bucket` 逐位一致。
+fn v633_series_ts_in_range(ts: u64, from: u64, bucket: u64) -> bool {
+    // v0.2.633：样本时间戳落在 [from, bucket] 闭区间内才计入。
+    ts >= from && ts <= bucket
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1215,7 +1228,8 @@ impl State {
             .series
             .lock()
             .iter()
-            .filter(|s| s.ts >= from && s.ts <= bucket)
+            // v0.2.633：样本时间戳区间过滤走纯函数 v633_series_ts_in_range（逐位一致）。
+            .filter(|s| v633_series_ts_in_range(s.ts, from, bucket))
             .cloned()
             .collect();
         let cur = self.cur.lock().clone();
@@ -3377,5 +3391,68 @@ mod tests {
         assert_eq!(new_len, 200);
         assert_eq!(new_len, old_len);
         assert!(!v632_call_queue_over_cap(new_len));
+    }
+
+    // ---- v0.2.633：State::series_at 已封存样本时间戳过滤抽离 v633_series_ts_in_range ----
+    #[test]
+    fn v633_series_ts_in_range_branches() {
+        use super::v633_series_ts_in_range;
+
+        // 常规：闭区间内（含恰等两端）为 true。
+        assert!(v633_series_ts_in_range(100, 100, 200));
+        assert!(v633_series_ts_in_range(150, 100, 200));
+        assert!(v633_series_ts_in_range(200, 100, 200));
+        assert!(v633_series_ts_in_range(100, 100, 100));
+        // 区间外为 false。
+        assert!(!v633_series_ts_in_range(99, 100, 200));
+        assert!(!v633_series_ts_in_range(201, 100, 200));
+        assert!(!v633_series_ts_in_range(0, 100, 200));
+        // from > bucket 空闭区间恒 false。
+        assert!(!v633_series_ts_in_range(100, 101, 100));
+        assert!(!v633_series_ts_in_range(200, 200, 100));
+        // u64 边界：u64::MAX 作为上界 / 下界 / ts。
+        assert!(v633_series_ts_in_range(0, 0, 0));
+        assert!(v633_series_ts_in_range(u64::MAX, 0, u64::MAX));
+        assert!(v633_series_ts_in_range(u64::MAX, u64::MAX, u64::MAX));
+        assert!(!v633_series_ts_in_range(u64::MAX, 0, u64::MAX - 1));
+        assert!(!v633_series_ts_in_range(u64::MAX - 1, u64::MAX, u64::MAX));
+        assert!(!v633_series_ts_in_range(0, 1, u64::MAX));
+        // 逐例对照旧内联式 `ts >= from && ts <= bucket`。
+        for &(ts, from, bucket) in &[
+            (0u64, 0u64, 0u64),
+            (0, 0, 1),
+            (0, 1, u64::MAX),
+            (1, 0, 1),
+            (1, 1, 1),
+            (1, 2, 1),
+            (100, 100, 200),
+            (150, 100, 200),
+            (200, 100, 200),
+            (99, 100, 200),
+            (201, 100, 200),
+            (100, 101, 100),
+            (u64::MAX, 0, u64::MAX),
+            (u64::MAX, u64::MAX, u64::MAX),
+            (u64::MAX, 0, u64::MAX - 1),
+            (u64::MAX - 1, u64::MAX, u64::MAX),
+        ] {
+            let old = ts >= from && ts <= bucket;
+            assert_eq!(v633_series_ts_in_range(ts, from, bucket), old, "ts={ts} from={from} bucket={bucket}");
+        }
+        // 旧内联循环对照：模拟 series_at 对 6 个已封存桶按 [100, 130] 过滤，仅 3 个保留。
+        let rows = [(99u64, 1u32), (100, 2), (110, 3), (120, 4), (130, 5), (131, 6)];
+        let (from, bucket) = (100u64, 130u64);
+        let mut new_sum = 0u32;
+        let mut old_sum = 0u32;
+        for &(ts, n) in &rows {
+            if v633_series_ts_in_range(ts, from, bucket) {
+                new_sum += n;
+            }
+            if ts >= from && ts <= bucket {
+                old_sum += n;
+            }
+        }
+        assert_eq!(new_sum, 2 + 3 + 4 + 5);
+        assert_eq!(new_sum, old_sum);
     }
 }

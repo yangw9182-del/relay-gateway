@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.633：图表第一百三十七轮低风险打磨（复核 v0.2.632 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.632 未回退：v632_ring_sep_mid_a（现 L3464）仍在原位、行为不变，调用表达式未变（现 L4057）；测试 v632_ring_sep_mid_a_branches（现 #[test] L9476 / fn L9477）仍在原位；
+//! - 明细列表行悬停整行淡染底色透明度抽成纯函数 v633_detail_row_hover_a（L3471，调用点 L4325，明细表平时行悬停高亮内），替换旧内联
+//!   `if dark_d { 0.10 } else { 0.055 }`：
+//!   深色恒 0.10（0x3dcc_cccd）、浅色恒 0.055（0x3d61_47ae）（按主题选取，用于 pt::a(col.accent, a)，与旧内联逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v633_detail_row_hover_a_branches（#[test] L9453 / fn L9454），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 117 -> 118。
 //! v0.2.632：图表第一百三十六轮低风险打磨（复核 v0.2.631 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.631 未回退：v631_connect_row_sep_hi_u8（现 L3450）仍在原位、行为不变，调用表达式未变（现 L5321）；测试 v631_connect_row_sep_hi_u8_branches（现 #[test] L9417 / fn L9418）仍在原位；
 //! - traffic 环形旁注分隔线渐隐中段透明度抽成纯函数 v632_ring_sep_mid_a（L3457，调用点 L4043，traffic 环形旁注分隔线内），替换旧内联
@@ -3458,6 +3465,13 @@ fn v632_ring_sep_mid_a(dark: bool) -> f32 {
     if dark { 0.90f32 } else { 0.75f32 }
 }
 
+/// v0.2.633：明细列表行悬停整行淡染底色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.10、浅色恒 0.055（与旧内联 `if dark_d { 0.10 } else { 0.055 }` 逐位一致，用于 `pt::a(col.accent, a)`）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v633_detail_row_hover_a(dark: bool) -> f32 {
+    if dark { 0.10f32 } else { 0.055f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4308,7 +4322,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 // v0.2.557：命中判定走纯逻辑 detail_row_hit（半开区间，行为逐位一致）。
                 let hov_row = hover_pos.map(|hp| detail_row_hit(row.min.y, hp.y, rh)).unwrap_or(false);
                 if hov_row {
-                    p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, if dark_d { 0.10 } else { 0.055 }));
+                    p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, v633_detail_row_hover_a(dark_d)));
                     // 左侧强调刻度 + 顶部细高光
                     p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 3.5), Vec2::new(2.0, 12.0)), CornerRadius::same(1), col.accent);
                     pt::top_hl(p, row, 6, dark_d, 0.65);
@@ -9432,6 +9446,29 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v631_connect_row_sep_hi_u8(true), 12u8);
             assert_eq!(v631_connect_row_sep_hi_u8(false), 56u8);
+        }
+    }
+
+    // ---- v0.2.633：明细列表行悬停淡染底色透明度抽离 v633_detail_row_hover_a ----
+    #[test]
+    fn v633_detail_row_hover_a_branches() {
+        use super::v633_detail_row_hover_a;
+        // v633_detail_row_hover_a：旧内联 `if dark_d { 0.10 } else { 0.055 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.10（0x3dcc_cccd）、浅色恒 0.055（0x3d61_47ae）；无浮点输入、无退化分支。
+        assert_eq!(v633_detail_row_hover_a(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v633_detail_row_hover_a(false).to_bits(), 0x3d61_47ae);
+        // 循环对照旧内联：dark 两档逐位一致且恒有限、落 (0, 1]。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.10 } else { 0.055 };
+            let got = v633_detail_row_hover_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一状态多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v633_detail_row_hover_a(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v633_detail_row_hover_a(false).to_bits(), 0x3d61_47ae);
         }
     }
 

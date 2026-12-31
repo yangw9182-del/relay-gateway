@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.633：图表第一百三十七轮低风险打磨（复核 v0.2.632 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.632 未回退：v632_line_glow_stroke_w（现 L5806）仍在原位、行为不变，两处调用表达式未变（现 L3958 / L4183）；测试 v632_line_glow_stroke_w_branches（现 #[test] L10347 / fn L10348）仍在原位；
+//! - 折线图内层高亮芯线透明度抽成纯函数 v633_line_core_a（L5813，调用点 L3959 / L4184，line_chart_impl 与 line_chart2_impl 双遍流光折线内层高亮芯线），替换旧内联
+//!   `if dark { 0.34 } else { 0.22 }`：
+//!   深色恒 0.34（0x3eae_147b）、浅色恒 0.22（0x3e61_47ae）（按主题选取，用于 pt::a(color/okc, a)，与旧内联逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v633_line_core_a_branches（#[test] L10324 / fn L10325），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 121 -> 122。
 //! v0.2.632：图表第一百三十六轮低风险打磨（复核 v0.2.631 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.631 未回退：v631_line_hover_hdash2_a（现 L5785）仍在原位、行为不变，两处调用表达式未变（现 L4225 / L4227）；测试 v631_line_hover_hdash2_a_branches（现 #[test] L10250 / fn L10251）仍在原位；
 //! - 折线图外层柔光描边线宽抽成纯函数 v632_line_glow_stroke_w（L5799，调用点 L3951 / L4176，line_chart_impl 与 line_chart2_impl 双遍流光折线外层柔光内），替换旧内联
@@ -3949,7 +3956,7 @@ fn line_chart_impl(
     }
     // 双遍流光折线：外层柔光 + 内层高亮芯线
     p.add(egui::Shape::line(curve.clone(), Stroke::new(v632_line_glow_stroke_w(dark), pt::a(color, if dark { 0.20 } else { 0.12 }))));
-    p.add(egui::Shape::line(curve.clone(), Stroke::new(3.0, pt::a(color, if dark { 0.34 } else { 0.22 }))));
+    p.add(egui::Shape::line(curve.clone(), Stroke::new(3.0, pt::a(color, v633_line_core_a(dark)))));
     p.add(egui::Shape::line(curve, Stroke::new(1.9, pt::mix(color, Color32::WHITE, if dark { 0.16 } else { 0.02 }))));
     // 数据点：稀疏序列逐点显示，密集序列仅在尾部与悬停处显示
     if n <= 12 {
@@ -4174,7 +4181,7 @@ fn line_chart2_impl(
     p.add(egui::Shape::line(fl_curve, Stroke::new(1.5, pt::a(pt::mix(flc, Color32::WHITE, if dark { 0.10 } else { 0.0 }), 0.92))));
     // 成功线：双遍流光
     p.add(egui::Shape::line(ok_curve.clone(), Stroke::new(v632_line_glow_stroke_w(dark), pt::a(okc, if dark { 0.20 } else { 0.12 }))));
-    p.add(egui::Shape::line(ok_curve.clone(), Stroke::new(3.0, pt::a(okc, if dark { 0.34 } else { 0.22 }))));
+    p.add(egui::Shape::line(ok_curve.clone(), Stroke::new(3.0, pt::a(okc, v633_line_core_a(dark)))));
     p.add(egui::Shape::line(ok_curve, Stroke::new(1.9, pt::mix(okc, Color32::WHITE, if dark { 0.16 } else { 0.02 }))));
     if n <= 12 {
         for pt in &okr {
@@ -5798,6 +5805,13 @@ fn v631_line_hover_hdash2_a(dark: bool, hboost: f32) -> f32 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v632_line_glow_stroke_w(dark: bool) -> f32 {
     if dark { 6.0f32 } else { 5.0f32 }
+}
+
+/// v0.2.633：折线图内层高亮芯线（柔光下层）透明度（纯逻辑，便于单测）——
+/// 深色恒 0.34、浅色恒 0.22（与旧内联 `if dark { 0.34 } else { 0.22 }` 逐位一致，作为 `pt::a(color/okc, ...)` 的 alpha 入参）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v633_line_core_a(dark: bool) -> f32 {
+    if dark { 0.34f32 } else { 0.22f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10303,6 +10317,29 @@ mod tests {
             assert_eq!(v631_line_hover_hdash2_a(true, 1.0).to_bits(), 0x3e8f_5c29);
             assert_eq!(v631_line_hover_hdash2_a(false, 1.15).to_bits(), 0x3e6b_851f);
             assert_eq!(v631_line_hover_hdash2_a(true, 1.15).to_bits(), 0x3ea4_dd2f);
+        }
+    }
+
+    // ---- v0.2.633：折线图内层高亮芯线透明度抽离 v633_line_core_a ----
+    #[test]
+    fn v633_line_core_a_branches() {
+        use super::v633_line_core_a;
+        // v633_line_core_a：旧内联 `if dark { 0.34 } else { 0.22 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.34（0x3eae_147b）、浅色恒 0.22（0x3e61_47ae）；无浮点输入、无退化分支。
+        assert_eq!(v633_line_core_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v633_line_core_a(false).to_bits(), 0x3e61_47ae);
+        // 循环对照旧内联：dark 两档逐位一致且恒有限、落 (0, 1]。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.34 } else { 0.22 };
+            let got = v633_line_core_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一状态多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v633_line_core_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v633_line_core_a(false).to_bits(), 0x3e61_47ae);
         }
     }
 

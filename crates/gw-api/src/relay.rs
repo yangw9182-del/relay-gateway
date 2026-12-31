@@ -133,6 +133,11 @@
 //! 抽成纯函数 `v632_retry_attempts_capped(len: usize) -> bool`：`len >= 3`（恰等 3 或更大，含 `usize::MAX`）→ `true`（达到 3 次尝试即停止重试），
 //! `0..=2` → `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `attempts.len() >= 3` 逐位一致；
 //! 新增单测 `v632_retry_attempts_capped_branches`，覆盖 0 / 1 / 2 / 3 / 4 / `usize::MAX` 边界并与旧内联式及旧内联重试循环对照，测试数 123 -> 124。
+//! - v0.2.633：`relay_any` 页面超限分支已知上限收紧判定 `known > 0 && known < cap`
+//! 抽成纯函数 `v633_body_cap_known_tightens(known: usize, cap: usize) -> bool`（定义 L632，调用 L3101）：`known == 0`（未学到上限）→ `false`；
+//! `known > 0` 时仅 `known < cap` → `true`（按已知更小上限收紧 `cap`），`known >= cap` → `false`；
+//! 纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v633_body_cap_known_tightens_branches`（`#[test]` L6836，函数 L6837），覆盖常规 / 边界 / `u32::MAX` / `usize::MAX` 并与旧内联式及旧内联收紧循环对照，测试数 124 -> 125。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -618,6 +623,15 @@ fn v631_soft_fail_status(code: u16) -> bool {
 fn v632_retry_attempts_capped(len: usize) -> bool {
     // v0.2.632：尝试次数达到 3 次即视为已封顶。
     len >= 3
+}
+
+/// v0.2.633：`relay_any` 页面超限分支的已知上限收紧判定 `known > 0 && known < cap` 抽成纯函数。
+/// `known == 0`（尚未学到上限，`cap` 任意含 `0` / `usize::MAX`）→ `false`；
+/// `known > 0` 时仅 `known < cap` → `true`（已有更小上限，按 `known` 收紧 `cap`），`known >= cap` → `false`。
+/// 纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致。
+fn v633_body_cap_known_tightens(known: usize, cap: usize) -> bool {
+    // v0.2.633：已知上限为正且严格小于当前 cap 时才收紧。
+    known > 0 && known < cap
 }
 
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
@@ -3083,7 +3097,8 @@ pub async fn relay_any(
                                 // 页面只说「这个请求太大」，没给数字；若已经学到更小的
                                 // 上限，就按小的那个拟合。
                                 let known = ctx.body_caps.of(&picked.gid);
-                                if known > 0 && known < cap {
+                                // v0.2.633：已知上限收紧判定走纯函数 v633_body_cap_known_tightens（逐位一致）。
+                                if v633_body_cap_known_tightens(known, cap) {
                                     cap = known;
                                 }
                             } else {
@@ -6815,5 +6830,71 @@ mod tests {
         assert_eq!(new_rounds, old_rounds);
         assert!(v632_retry_attempts_capped(new_rounds));
         assert!(!v632_retry_attempts_capped(new_rounds - 1));
+    }
+
+    // ---- v0.2.633：relay_any 已知上限收紧判定抽离 v633_body_cap_known_tightens ----
+    #[test]
+    fn v633_body_cap_known_tightens_branches() {
+        use super::v633_body_cap_known_tightens;
+
+        // known == 0（未学到上限）：无论 cap 多少（含 usize::MAX）都不收紧。
+        assert!(!v633_body_cap_known_tightens(0, 0));
+        assert!(!v633_body_cap_known_tightens(0, 1));
+        assert!(!v633_body_cap_known_tightens(0, usize::MAX));
+        // known > 0 且严格小于 cap：收紧。
+        assert!(v633_body_cap_known_tightens(1, 2));
+        assert!(v633_body_cap_known_tightens(5, 6));
+        assert!(v633_body_cap_known_tightens(1, usize::MAX));
+        // known 恰等 / 大于 cap：不收紧。
+        assert!(!v633_body_cap_known_tightens(1, 1));
+        assert!(!v633_body_cap_known_tightens(5, 5));
+        assert!(!v633_body_cap_known_tightens(6, 5));
+        assert!(!v633_body_cap_known_tightens(1, 0));
+        // usize 位宽边界：u32::MAX / usize::MAX。
+        assert!(v633_body_cap_known_tightens(u32::MAX as usize, u32::MAX as usize + 1));
+        assert!(!v633_body_cap_known_tightens(u32::MAX as usize, u32::MAX as usize));
+        assert!(v633_body_cap_known_tightens(u32::MAX as usize, usize::MAX));
+        assert!(v633_body_cap_known_tightens(usize::MAX - 1, usize::MAX));
+        assert!(!v633_body_cap_known_tightens(usize::MAX, usize::MAX));
+        assert!(!v633_body_cap_known_tightens(usize::MAX, usize::MAX - 1));
+        // 逐例对照旧内联式 `known > 0 && known < cap`。
+        for &(known, cap) in &[
+            (0usize, 0usize),
+            (0, 1),
+            (0, 5),
+            (0, usize::MAX),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (5, 4),
+            (5, 5),
+            (5, 6),
+            (100, 99),
+            (100, 101),
+            (u32::MAX as usize, 0),
+            (u32::MAX as usize, u32::MAX as usize),
+            (u32::MAX as usize, u32::MAX as usize + 1),
+            (u32::MAX as usize, usize::MAX),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, usize::MAX - 1),
+            (usize::MAX, usize::MAX),
+        ] {
+            let old = known > 0 && known < cap;
+            assert_eq!(v633_body_cap_known_tightens(known, cap), old, "known={known} cap={cap}");
+        }
+        // 旧内联循环对照：模拟 page 分支依次收紧 cap（16 -> 8 -> 4，再遇 6 不抬回）。
+        let mut new_cap = 16usize;
+        let mut old_cap = 16usize;
+        for &known in &[8usize, 4, 6, 12] {
+            if v633_body_cap_known_tightens(known, new_cap) {
+                new_cap = known;
+            }
+            if known > 0 && known < old_cap {
+                old_cap = known;
+            }
+            assert_eq!(new_cap, old_cap, "known={known}");
+        }
+        assert_eq!(new_cap, 4);
+        assert_eq!(new_cap, old_cap);
     }
 }

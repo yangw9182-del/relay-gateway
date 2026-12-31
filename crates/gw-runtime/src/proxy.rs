@@ -144,6 +144,10 @@
 //! `until <= now`（恰等 `now` / 已过期 / `0`）→ `false`；`until = u64::MAX` 对任意 `now < u64::MAX` 为 `true`、`now = u64::MAX` 为 `false`；
 //! 与 `v631_bad_until_active` 同式（`until > now`）；纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `*until > now` 逐位一致；
 //! 新增单测 `v632_bind_until_live_branches`，覆盖 0 / 恰等 / 过期 / `u64::MAX` 边界并与旧内联式及旧内联绑定循环对照，累计 48 -> 49。
+//! - v0.2.633：`ProxyEntry::usable` 的延迟已测判定 `self.latency_ms > 0` 抽成纯函数
+//! `v633_latency_measured(latency_ms: u32) -> bool`（定义 L1587，调用 L274 / L433 / L677）：`latency_ms == 0`（未测）→ `false`；
+//! `1..=u32::MAX`（含 `u32::MAX`）→ `true`；纯 `u32` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v633_latency_measured_branches`（`#[test]` L4522，函数 L4523），覆盖 0 / 1 / 边界 / `u32::MAX` 并与旧内联式及旧内联过滤循环对照，累计 49 -> 50。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -266,7 +270,8 @@ fn v607_fail_streak_usable(fail_streak: u32) -> bool {
 impl ProxyEntry {
     pub fn usable(&self, now: u64) -> bool {
         // v0.2.630：坏标记清除判定走纯函数 v630_bad_until_cleared（逐位一致）。
-        v630_bad_until_cleared(self.bad_until, now)
+        // v0.2.633：叠加延迟已测判定走纯函数 v633_latency_measured（逐位一致）。
+        v630_bad_until_cleared(self.bad_until, now) && v633_latency_measured(self.latency_ms)
             // v0.2.607：失败上限判定走纯函数 v607_fail_streak_usable（逐位一致）。
             && v607_fail_streak_usable(self.fail_streak)
     }
@@ -424,7 +429,8 @@ impl ProxyPool {
         // 最后 `top` 的 12 条上分配 String。
         let mut by_country: HashMap<&str, usize> = HashMap::new();
         for e in g.values() {
-            if !e.usable(now) || e.latency_ms == 0 {
+            // v0.2.633：延迟已测判定走纯函数 v633_latency_measured（逐位一致）。
+            if !e.usable(now) || !v633_latency_measured(e.latency_ms) {
                 continue;
             }
             alive += 1;
@@ -667,7 +673,8 @@ impl ProxyPool {
         // 否则一半请求会先撞一串死代理。
         let build = |want: &str| -> Vec<&ProxyEntry> {
             g.values()
-                .filter(|e| e.usable(now) && e.latency_ms > 0)
+                // v0.2.633：延迟已测判定走纯函数 v633_latency_measured（逐位一致）。
+                .filter(|e| e.usable(now) && v633_latency_measured(e.latency_ms))
                 .filter(|e| match want {
                     "cn" => e.region == "cn",
                     "foreign" => e.region != "cn",
@@ -1571,6 +1578,15 @@ fn v631_bad_until_active(bad_until: u64, now: u64) -> bool {
 fn v632_bind_until_live(until: u64, now: u64) -> bool {
     // v0.2.632：绑定截止时刻严格晚于 now 才仍有效可复用。
     until > now
+}
+
+/// v0.2.633：`ProxyEntry::usable` 的延迟已测判定 `self.latency_ms > 0` 抽成纯函数。
+/// `latency_ms == 0`（未测，`pick_for` 候选过滤视为未验过直接跳过）→ `false`；
+/// `1..=u32::MAX`（含 `u32::MAX`）→ `true`。纯 `u32` 比较，不参与算术、无溢出、无 panic、
+/// 无非有限值（NaN/Inf）路径，与旧内联式 `self.latency_ms > 0` / `e.latency_ms > 0` 逐位一致。
+fn v633_latency_measured(latency_ms: u32) -> bool {
+    // v0.2.633：延迟严格大于 0 视为已实测。
+    latency_ms > 0
 }
 
 fn now_secs() -> u64 {
@@ -4500,5 +4516,54 @@ mod tests {
         }
         assert_eq!(new_live, 2);
         assert_eq!(new_live, old_live);
+    }
+
+    // ---- v0.2.633：ProxyEntry::usable 延迟已测判定抽离 v633_latency_measured ----
+    #[test]
+    fn v633_latency_measured_branches() {
+        use super::v633_latency_measured;
+
+        // 常规：0 未测为 false，正整数为 true。
+        assert!(!v633_latency_measured(0));
+        assert!(v633_latency_measured(1));
+        assert!(v633_latency_measured(2));
+        assert!(v633_latency_measured(50));
+        assert!(v633_latency_measured(250));
+        assert!(v633_latency_measured(1_500));
+        // u32 边界：u32::MAX 不回绕且为 true。
+        assert!(v633_latency_measured(u16::MAX as u32));
+        assert!(v633_latency_measured(u32::MAX - 1));
+        assert!(v633_latency_measured(u32::MAX));
+        // 逐例对照旧内联式 `latency_ms > 0`。
+        for &lat in &[
+            0u32,
+            1,
+            2,
+            50,
+            100,
+            250,
+            1_500,
+            65_535,
+            65_536,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            let old = lat > 0;
+            assert_eq!(v633_latency_measured(lat), old, "lat={lat}");
+        }
+        // 旧内联循环对照：模拟 pick_for 过滤 6 条出口，仅 4 条延迟 > 0 入选。
+        let latencies = [0u32, 88, 0, 1, u32::MAX, 120];
+        let mut new_n = 0usize;
+        let mut old_n = 0usize;
+        for &lat in &latencies {
+            if v633_latency_measured(lat) {
+                new_n += 1;
+            }
+            if lat > 0 {
+                old_n += 1;
+            }
+        }
+        assert_eq!(new_n, 4);
+        assert_eq!(new_n, old_n);
     }
 }

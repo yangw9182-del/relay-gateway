@@ -98,6 +98,7 @@
 //! - v0.2.631：低风险纯重构（1 处，2026-12-31）—— 页头标题下沿渐隐强调线起始端 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v631_header_accent_a`：深色 0.60 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.60 } else { 0.50 }` 逐位一致（to_bits：dark=true → 0x3f19_999a；dark=false → 0x3f00_0000）；入参仅 bool，无非有限输入；定义第 6872 行、调用点第 3072 行（1 处）、测试 `v631_header_accent_a_branches` 第 16547 行（fn 第 16548 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 单行文本输入框（text_input）聚焦柔光 alpha（f32，作为 `pt::glow(&p, rect, 9, col.accent, ..., 11)` 的 alpha 入参）抽为纯函数 `v630_glow_a`：深色 0.28 / 浅色 0.16 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.16 }` 逐位一致（to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e23_d70a）；入参仅 bool，无非有限输入；定义第 6864 行、调用点第 5339 行（1 处）、测试 `v630_glow_a_branches` 第 16525 行（fn 第 16526 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。复核上一轮 v629_kv_glow2_f 现定义第 6845 行、调用点第 4276 行、测试第 16476/16477 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 顶部搜索框聚焦外环强调色描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v632_search_focus_ring_a`：深色 0.22 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.14 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；定义第 6880 行、调用点第 2145 行（1 处）、测试 `v632_search_focus_ring_a_branches` 第 16569 行（fn 第 16570 行）（mod tests 末尾，新增 1 个 #[test]：86 → 87）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.633：低风险纯重构（1 处，2026-12-31）— 卡片顶部玻璃受光（glass_sheen）白色 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v633_card_sheen_a`：深色 0.075 / 浅色 0.72 常量（无缓动），按旧内联 `if dark { 0.075 } else { 0.72 }` 逐位一致（to_bits：dark=true 为 0x3d99_999a；dark=false 为 0x3f38_51ec）；入参仅 bool，无非有限输入；定义第 6887 行、调用点第 3149 行（1 处）、测试 `v633_card_sheen_a_branches` 第 16590 行（fn 第 16591 行）（mod tests 末尾，新增 1 个 #[test]，87 为 88）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -3146,7 +3147,7 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     if let Some(s) = glass_sheen(
         r,
         cr,
-        pt::a(Color32::WHITE, if dark { 0.075_f32 } else { 0.72_f32 }),
+        pt::a(Color32::WHITE, v633_card_sheen_a(dark)),
         (r.height() * 0.62).min(140.0),
     ) {
         bg.push(s);
@@ -6879,6 +6880,13 @@ fn v631_header_accent_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e0f_5c29）。入参仅 bool，无非有限输入。
 fn v632_search_focus_ring_a(dark: bool) -> f32 {
     if dark { 0.22_f32 } else { 0.14_f32 }
+}
+
+/// v0.2.633：卡片（card）顶部玻璃受光渐变起始端 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）——
+/// 深色 0.075 / 浅色 0.72 常量（无缓动），按旧内联 `if dark { 0.075_f32 } else { 0.72_f32 }` 逐位一致
+/// （to_bits：dark=true → 0x3d99_999a；dark=false → 0x3f38_51ec）。入参仅 bool，无非有限输入。
+fn v633_card_sheen_a(dark: bool) -> f32 {
+    if dark { 0.075_f32 } else { 0.72_f32 }
 }
 
 /// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
@@ -16578,5 +16586,19 @@ mod tests {
         }
         assert!(v632_search_focus_ring_a(true).is_finite());
         assert!(v632_search_focus_ring_a(false).is_finite());
+    }
+
+    #[test]
+    fn v633_card_sheen_a_branches() {
+        use super::v633_card_sheen_a;
+        // v633_card_sheen_a：常量分支，与旧内联 `if dark { 0.075 } else { 0.72 }` 逐位一致（to_bits）。
+        assert_eq!(v633_card_sheen_a(true).to_bits(), 0x3d99_999a);
+        assert_eq!(v633_card_sheen_a(false).to_bits(), 0x3f38_51ec);
+        for &dark in &[true, false] {
+            let old = if dark { 0.075_f32 } else { 0.72_f32 };
+            assert_eq!(v633_card_sheen_a(dark).to_bits(), old.to_bits());
+        }
+        assert!(v633_card_sheen_a(true).is_finite());
+        assert!(v633_card_sheen_a(false).is_finite());
     }
 }
