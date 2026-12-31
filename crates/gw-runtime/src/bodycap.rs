@@ -315,6 +315,15 @@ pub fn count_images(shape: Shape, body: &[u8]) -> usize {
     collect_images(shape, body, IMAGE_LEAST, false, IMAGE_LEFT_OUT).len()
 }
 
+/// v0.2.645：剔除一张图像后还剩多少字节待削（`need.saturating_sub((end - at).saturating_sub(with_len))`）。
+/// 与旧内联两步 saturating_sub 逐位一致：`end - at` 为原图区间跨度，减去占位串长度得到净削减量；
+/// 占位串长于原区间时净削减为 0（不增需求），need 不足时归零，usize::MAX 不溢出、不 panic。
+fn v645_image_cut_remaining(need: usize, at: usize, end: usize, with_len: usize) -> usize {
+    let span = end.saturating_sub(at);
+    let cut = span.saturating_sub(with_len);
+    need.saturating_sub(cut)
+}
+
 /// 把 `body` 压到 `most` 字节以下：从最老的图像开始整块替换。
 ///
 /// 返回 `(新字节, 剔除张数, 是否成功)`。压不下来（图像不够多）时原样返回、`ok`
@@ -336,7 +345,7 @@ pub fn without_images(shape: Shape, body: &[u8], most: usize, all: bool) -> (Vec
     let mut n = 0;
     while n < imgs.len() && need > 0 {
         let im = &imgs[n];
-        need = need.saturating_sub((im.end - im.at).saturating_sub(im.with.len()));
+        need = v645_image_cut_remaining(need, im.at, im.end, im.with.len());
         n += 1;
     }
     if need > 0 {
@@ -1443,5 +1452,73 @@ mod tests {
         assert_eq!(stated_cap(b"at most 2 gib", 8 << 30), 2 << 30);
         assert_eq!(stated_cap(b"1023 bytes", 4 << 20), 0);
         assert_eq!(stated_cap(b"1024 bytes", 2048), 1024);
+    }
+
+    // ---------- v0.2.645：图像剔除剩余需求递减抽成纯函数 v645_image_cut_remaining ----------
+    #[test]
+    fn v645_image_cut_remaining_matches_inline_and_edges() {
+        use super::v645_image_cut_remaining;
+
+        // 手算：need=100, at=10, end=30, with_len=5 → span=20, cut=15 → need=85。
+        assert_eq!(v645_image_cut_remaining(100, 10, 30, 5), 85);
+        // 占位串等于原区间：cut=0，需求不变。
+        assert_eq!(v645_image_cut_remaining(100, 10, 10, 10), 100);
+        // 占位串长于原区间：cut 被饱和为 0，需求不变。
+        assert_eq!(v645_image_cut_remaining(100, 10, 20, 25), 100);
+        // need 为 0：保持 0。
+        assert_eq!(v645_image_cut_remaining(0, 10, 50, 5), 0);
+        // 恰好吃平：need=15, cut=15 → 0。
+        assert_eq!(v645_image_cut_remaining(15, 10, 30, 5), 0);
+        // 净削减超过 need：饱和为 0，不回绕。
+        assert_eq!(v645_image_cut_remaining(5, 10, 30, 5), 0);
+        // usize 边界：端点同为 MAX 或跨度=MAX 均不溢出、不 panic。
+        assert_eq!(usize::MAX, 18_446_744_073_709_551_615);
+        assert_eq!(v645_image_cut_remaining(usize::MAX, 0, usize::MAX, 0), 0);
+        assert_eq!(v645_image_cut_remaining(usize::MAX, 0, usize::MAX, usize::MAX), usize::MAX);
+        assert_eq!(v645_image_cut_remaining(5, usize::MAX - 10, usize::MAX, 5), 0);
+        assert_eq!(v645_image_cut_remaining(usize::MAX, 1, 2, usize::MAX), usize::MAX);
+        // 与旧内联两步 saturating_sub 逐值一致（含端点为 MAX 的组合），并统计归零组数。
+        let cases = [
+            (0usize, 0usize, 0usize, 0usize),
+            (100, 10, 30, 5),
+            (100, 10, 10, 10),
+            (100, 10, 20, 25),
+            (15, 10, 30, 5),
+            (5, 10, 30, 5),
+            (usize::MAX, 0, usize::MAX, 0),
+            (usize::MAX, 0, usize::MAX, usize::MAX),
+            (5, usize::MAX - 10, usize::MAX, 5),
+            (usize::MAX, 1, 2, usize::MAX),
+        ];
+        let mut pairs = 0usize;
+        let mut zeroed = 0usize;
+        for (need, at, end, with_len) in cases {
+            let old = need.saturating_sub((end - at).saturating_sub(with_len));
+            let got = v645_image_cut_remaining(need, at, end, with_len);
+            assert_eq!(got, old, "need={need} at={at} end={end} with={with_len}");
+            if got == 0 {
+                zeroed += 1;
+            }
+            pairs += 1;
+        }
+        assert_eq!(pairs, 10);
+        assert_eq!(zeroed, 5);
+        // 逐组旧内联对照循环（多档跨度/占位长度组合）：确认每步一致。
+        let mut loops = 0usize;
+        for &need in &[0usize, 1, 7, 100, usize::MAX] {
+            for &(at, end, with_len) in &[
+                (0usize, 0usize, 0usize),
+                (5, 5, 0),
+                (5, 9, 2),
+                (5, 9, 4),
+                (5, 9, 10),
+                (0, usize::MAX, 1),
+            ] {
+                let old = need.saturating_sub((end - at).saturating_sub(with_len));
+                assert_eq!(v645_image_cut_remaining(need, at, end, with_len), old);
+                loops += 1;
+            }
+        }
+        assert_eq!(loops, 30);
     }
 }

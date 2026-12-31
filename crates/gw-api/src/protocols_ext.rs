@@ -280,6 +280,12 @@ fn v592_history_drop_count(len: usize) -> usize {
     len.saturating_sub(HISTORY_CAP)
 }
 
+/// v0.2.645：Realtime 回复累积文本能否继续追加（`answer.len() < MAX_ANSWER_CHARS`）抽成纯函数。
+/// 与旧内联比较逐位一致：`len < 1_048_576` 返回 true；恰好达到上限及 `usize::MAX` 均返回 false。
+fn v645_realtime_answer_can_push(len: usize) -> bool {
+    len < MAX_ANSWER_CHARS
+}
+
 /// 把 Realtime 会话历史收进上限：先按条数，再按总字符量。
 /// 两处调用（`conversation.item.create` 与 `response.create` 收尾），
 /// 因为客户端可以不发 `response.create` 而只拼命发 `conversation.item.create`，
@@ -461,7 +467,7 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                             // 但坏掉的上游（或永远不收尾的流）能让它一直涨。攒到上限就不再追加，
                             // 仍然照常把 delta 转发给客户端 —— 转发不受影响，只是最终
                             // response.completed 里的文本会被截断（总比把进程吃爆好）。
-                            if answer.len() < MAX_ANSWER_CHARS {
+                            if v645_realtime_answer_can_push(answer.len()) {
                                 answer.push_str(txt);
                             }
                             let _ = $sock
@@ -994,5 +1000,56 @@ mod tests {
         let mut h: Vec<Value> = (0..65).map(|_| json!({"role": "user", "content": 7})).collect();
         trim_history(&mut h);
         assert_eq!(h.len(), 64);
+    }
+
+    // ---------- v0.2.645：Realtime 回复累积字符上限判断抽成纯函数 v645_realtime_answer_can_push ----------
+    #[test]
+    fn v645_realtime_answer_can_push_branches_match_inline_and_edges() {
+        use super::v645_realtime_answer_can_push;
+
+        assert_eq!(MAX_ANSWER_CHARS, 1_048_576);
+        // 上限以内（0、1、少 1）可追加；恰好达到上限起不再追加。
+        assert!(v645_realtime_answer_can_push(0));
+        assert!(v645_realtime_answer_can_push(1));
+        assert!(v645_realtime_answer_can_push(1_048_575));
+        assert!(!v645_realtime_answer_can_push(1_048_576));
+        assert!(!v645_realtime_answer_can_push(1_048_577));
+        // usize 边界：最大值及次大值不 panic、不越界，稳判 false。
+        assert!(!v645_realtime_answer_can_push(usize::MAX));
+        assert!(!v645_realtime_answer_can_push(usize::MAX - 1));
+        // 逐值对照旧内联式 `len < MAX_ANSWER_CHARS`，并统计可追加数。
+        let vals = [
+            0usize,
+            1,
+            1024,
+            1_048_575,
+            1_048_576,
+            1_048_577,
+            2_097_152,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut can = 0usize;
+        for len in vals {
+            let old = len < MAX_ANSWER_CHARS;
+            assert_eq!(v645_realtime_answer_can_push(len), old, "len={len}");
+            if v645_realtime_answer_can_push(len) {
+                can += 1;
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 9);
+        assert_eq!(can, 4);
+        // 边界两侧逐值对照：仅 0、1、MAX_ANSWER_CHARS-2、MAX_ANSWER_CHARS-1 可追加（共 4 个）。
+        let mut low_can = 0usize;
+        for len in [0usize, 1, 1_048_574, 1_048_575, 1_048_576, 1_048_577] {
+            let old = len < MAX_ANSWER_CHARS;
+            assert_eq!(v645_realtime_answer_can_push(len), old, "len={len}");
+            if old {
+                low_can += 1;
+            }
+        }
+        assert_eq!(low_can, 4);
     }
 }

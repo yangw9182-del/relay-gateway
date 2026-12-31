@@ -1,4 +1,16 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.645：图表第一百四十九轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 双线成功率图失败线柔光层线宽 / 透明度与芯线白色混色权重抽成纯函数 v645_line_fail_glow_w / v645_line_fail_glow_a / v645_line_fail_core_mix_k
+//!   （line_chart2 失败线绘制块各 1 处，共 3 处调用点），替换旧内联 `if dark { 4.5 } else { 3.8 }` / `if dark { 0.18 } else { 0.10 }` / `if dark { 0.10 } else { 0.0 }`：
+//!   深 4.5（0x4090_0000）/ 浅 3.8（0x4073_3333）；深 0.18（0x3e38_51ec）/ 浅 0.10（0x3dcc_cccd）；深 0.10（0x3dcc_cccd）/ 浅 0.0（0x0000_0000）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（三函数均无退化输入路径）。
+//! - 极简空态（empty_state）提示胶囊强调色柔光透明度 / 底色强调色混色权重 / 标签 ink 混色权重抽成纯函数
+//!   v645_empty_pill_glow_a / v645_empty_pill_mix_k / v645_empty_pill_label_k（empty_state 内各 1 处，共 3 处调用点），
+//!   替换旧内联 `if dark { 0.20 } else { 0.12 }` / `if dark { 0.08 } else { 0.04 }` / `if dark { 0.18 } else { 0.12 }`：
+//!   深 0.20（0x3e4c_cccd）/ 浅 0.12（0x3df5_c28f）；深 0.08（0x3da3_d70a）/ 浅 0.04（0x3d23_d70a）；深 0.18（0x3e38_51ec）/ 浅 0.12（0x3df5_c28f）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（三函数均无退化输入路径）。
+//! - 新增测试 6 个 v645_line_fail_glow_w_branches / v645_line_fail_glow_a_branches / v645_line_fail_core_mix_k_branches /
+//!   v645_empty_pill_glow_a_branches / v645_empty_pill_mix_k_branches / v645_empty_pill_label_k_branches，覆盖位型、旧内联对照与重复调用稳定性；测试数 190 -> 196。
 //! v0.2.644：图表第一百四十八轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 读数条（stat_strip）信标柔光晕底色透明度抽成纯函数 v644_stat_beacon_halo_a（stat_strip 截断值 / 截断标签 / 常规项三处信标晕各 1 处，共 3 处调用点），替换旧内联
 //!   `pt::a(*vc, 0.22)` 中的字面量 0.22：恒 0.22（0x3e61_47ae）；同文件柱状图/环形图等其它 0.22 透明度语义独立保持原位不改；
@@ -4241,8 +4253,8 @@ fn line_chart2_impl(
         }
     }
     // 失败线：柔光 + 细芯
-    p.add(egui::Shape::line(fl_curve.clone(), Stroke::new(if dark { 4.5 } else { 3.8 }, pt::a(flc, if dark { 0.18 } else { 0.10 }))));
-    p.add(egui::Shape::line(fl_curve, Stroke::new(1.5, pt::a(pt::mix(flc, Color32::WHITE, if dark { 0.10 } else { 0.0 }), 0.92))));
+    p.add(egui::Shape::line(fl_curve.clone(), Stroke::new(v645_line_fail_glow_w(dark), pt::a(flc, v645_line_fail_glow_a(dark)))));
+    p.add(egui::Shape::line(fl_curve, Stroke::new(1.5, pt::a(pt::mix(flc, Color32::WHITE, v645_line_fail_core_mix_k(dark)), 0.92))));
     // 成功线：双遍流光
     // v0.2.635：外层柔光透明度走纯函数 v635_line_glow_a（常规有限逐位一致）。
     p.add(egui::Shape::line(ok_curve.clone(), Stroke::new(v632_line_glow_stroke_w(dark), pt::a(okc, v635_line_glow_a(dark)))));
@@ -6008,6 +6020,60 @@ fn v644_line_zero_end_dot_a() -> f32 {
     0.70f32
 }
 
+/// v0.2.645：双线成功率图失败线柔光层线宽（纯逻辑，便于单测）——
+/// 深色恒 4.5（0x4090_0000）、浅色恒 3.8（0x4073_3333），与旧内联 `if dark { 4.5 } else { 3.8 }` 逐位一致；
+/// 语义：line_chart2 失败线外层柔光 `Stroke::new(w, pt::a(flc, a))` 的线宽；
+/// 调用点：line_chart2 失败线柔光层 1 处；测试名：v645_line_fail_glow_w_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_line_fail_glow_w(dark: bool) -> f32 {
+    if dark { 4.5f32 } else { 3.8f32 }
+}
+
+/// v0.2.645：双线成功率图失败线柔光层透明度（纯逻辑，便于单测）——
+/// 深色恒 0.18（0x3e38_51ec）、浅色恒 0.10（0x3dcc_cccd），与旧内联 `if dark { 0.18 } else { 0.10 }` 逐位一致；
+/// 语义：line_chart2 失败线外层柔光 `pt::a(flc, a)` 的曲线主色透明度；
+/// 调用点：line_chart2 失败线柔光层 1 处；测试名：v645_line_fail_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_line_fail_glow_a(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.10f32 }
+}
+
+/// v0.2.645：双线成功率图失败线芯线与白色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.10（0x3dcc_cccd）、浅色恒 0.0（0x0000_0000），与旧内联 `if dark { 0.10 } else { 0.0 }` 逐位一致；
+/// 语义：line_chart2 失败线芯线 `pt::mix(flc, Color32::WHITE, k)` 的白色混色权重（浅色不混白）；
+/// 调用点：line_chart2 失败线芯线 1 处；测试名：v645_line_fail_core_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_line_fail_core_mix_k(dark: bool) -> f32 {
+    if dark { 0.10f32 } else { 0.0f32 }
+}
+
+/// v0.2.645：极简空态提示胶囊强调色柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.20（0x3e4c_cccd）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.20 } else { 0.12 }` 逐位一致；
+/// 语义：empty_state 居中玻璃胶囊 `pt::glow(p, c, 8, col.accent, a, 10)` 的强调色柔光透明度；
+/// 调用点：empty_state 胶囊柔光 1 处；测试名：v645_empty_pill_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_empty_pill_glow_a(dark: bool) -> f32 {
+    if dark { 0.20f32 } else { 0.12f32 }
+}
+
+/// v0.2.645：极简空态提示胶囊底色与强调色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.08（0x3da3_d70a）、浅色恒 0.04（0x3d23_d70a），与旧内联 `if dark { 0.08 } else { 0.04 }` 逐位一致；
+/// 语义：empty_state 胶囊底 `pt::mix(col.surface, col.accent, k)` 的强调色混色权重；
+/// 调用点：empty_state 胶囊底色 1 处；测试名：v645_empty_pill_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_empty_pill_mix_k(dark: bool) -> f32 {
+    if dark { 0.08f32 } else { 0.04f32 }
+}
+
+/// v0.2.645：极简空态提示胶囊标签与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.18（0x3e38_51ec）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.18 } else { 0.12 }` 逐位一致；
+/// 语义：empty_state 标签 `pt::mix(muted, col.ink, k)` 的 ink 混色权重；
+/// 调用点：empty_state 标签文字 1 处；测试名：v645_empty_pill_label_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_empty_pill_label_k(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.12f32 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6020,13 +6086,13 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     // v0.2.577：空态胶囊宽走纯函数 v577_empty_pill_w（常规有限输入逐位不变；非有限回落 12px）。
     let cw = v577_empty_pill_w(pt::tw(p, label, &f), rect.width());
     let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 28.0));
-    pt::glow(p, c, 8, col.accent, if dark { 0.20 } else { 0.12 }, 10);
+    pt::glow(p, c, 8, col.accent, v645_empty_pill_glow_a(dark), 10);
     pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.10 }));
     pt::boxed(
         p,
         c,
         8,
-        pt::mix(col.surface, col.accent, if dark { 0.08 } else { 0.04 }),
+        pt::mix(col.surface, col.accent, v645_empty_pill_mix_k(dark)),
         // v0.2.521：胶囊描边先在不透明 rgb 上混色，再按同一权重还原 alpha（旧式 pt::mix 抹掉 accent 透明度）。
         Stroke::new(
             1.0,
@@ -6064,7 +6130,7 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let lraw = super::ov::fit_text(p, label, lab_cap, &f);
     let ltxt: String = if pt::tw(p, &lraw, &f) <= lab_cap { lraw } else { String::new() };
     if !ltxt.is_empty() {
-        lp.text(Pos2::new(clip.center().x, c.center().y), Align2::CENTER_CENTER, &ltxt, f, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.12 }));
+        lp.text(Pos2::new(clip.center().x, c.center().y), Align2::CENTER_CENTER, &ltxt, f, pt::mix(muted, col.ink, v645_empty_pill_label_k(dark)));
     }
 }
 
@@ -10929,5 +10995,149 @@ mod tests {
             assert_eq!(v644_line_zero_end_dot_a().to_bits(), 0x3f33_3333);
         }
         assert_eq!(v644_line_zero_end_dot_a(), 0.70f32);
+    }
+
+    // ---- v0.2.645：双线成功率图失败线柔光层线宽抽离 v645_line_fail_glow_w ----
+    #[test]
+    fn v645_line_fail_glow_w_branches() {
+        use super::v645_line_fail_glow_w;
+        // v645_line_fail_glow_w：旧内联 `if dark { 4.5 } else { 3.8 }`（f32，Python struct 精确位型）：
+        // 深色恒 4.5（0x4090_0000）、浅色恒 3.8（0x4073_3333）；无浮点输入、无退化分支。
+        assert_eq!(v645_line_fail_glow_w(true).to_bits(), 0x4090_0000);
+        assert_eq!(v645_line_fail_glow_w(false).to_bits(), 0x4073_3333);
+        assert!(v645_line_fail_glow_w(true).is_finite());
+        assert!(v645_line_fail_glow_w(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_line_fail_glow_w(dark);
+            assert!(got >= 3.0 && got <= 6.0);
+            let old: f32 = if dark { 4.5 } else { 3.8 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_line_fail_glow_w(dark).to_bits(), v645_line_fail_glow_w(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_line_fail_glow_w(true).to_bits(), 0x4090_0000);
+            assert_eq!(v645_line_fail_glow_w(false).to_bits(), 0x4073_3333);
+        }
+        assert_eq!(v645_line_fail_glow_w(false), v645_line_fail_glow_w(false));
+    }
+
+    // ---- v0.2.645：双线成功率图失败线柔光层透明度抽离 v645_line_fail_glow_a ----
+    #[test]
+    fn v645_line_fail_glow_a_branches() {
+        use super::v645_line_fail_glow_a;
+        // v645_line_fail_glow_a：旧内联 `if dark { 0.18 } else { 0.10 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.18（0x3e38_51ec）、浅色恒 0.10（0x3dcc_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v645_line_fail_glow_a(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v645_line_fail_glow_a(false).to_bits(), 0x3dcc_cccd);
+        assert!(v645_line_fail_glow_a(true).is_finite());
+        assert!(v645_line_fail_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_line_fail_glow_a(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.18 } else { 0.10 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_line_fail_glow_a(dark).to_bits(), v645_line_fail_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_line_fail_glow_a(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v645_line_fail_glow_a(false).to_bits(), 0x3dcc_cccd);
+        }
+        assert_eq!(v645_line_fail_glow_a(false), v645_line_fail_glow_a(false));
+    }
+
+    // ---- v0.2.645：双线成功率图失败线芯线白色混色权重抽离 v645_line_fail_core_mix_k ----
+    #[test]
+    fn v645_line_fail_core_mix_k_branches() {
+        use super::v645_line_fail_core_mix_k;
+        // v645_line_fail_core_mix_k：旧内联 `if dark { 0.10 } else { 0.0 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.10（0x3dcc_cccd）、浅色恒 0.0（0x0000_0000，+0.0）；无浮点输入、无退化分支。
+        assert_eq!(v645_line_fail_core_mix_k(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v645_line_fail_core_mix_k(false).to_bits(), 0x0000_0000);
+        assert!(v645_line_fail_core_mix_k(true).is_finite());
+        assert!(v645_line_fail_core_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_line_fail_core_mix_k(dark);
+            assert!(got >= 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.10 } else { 0.0 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_line_fail_core_mix_k(dark).to_bits(), v645_line_fail_core_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_line_fail_core_mix_k(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v645_line_fail_core_mix_k(false).to_bits(), 0x0000_0000);
+        }
+        assert_eq!(v645_line_fail_core_mix_k(false), 0.0f32);
+    }
+
+    // ---- v0.2.645：极简空态提示胶囊强调色柔光透明度抽离 v645_empty_pill_glow_a ----
+    #[test]
+    fn v645_empty_pill_glow_a_branches() {
+        use super::v645_empty_pill_glow_a;
+        // v645_empty_pill_glow_a：旧内联 `if dark { 0.20 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.20（0x3e4c_cccd）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v645_empty_pill_glow_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v645_empty_pill_glow_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v645_empty_pill_glow_a(true).is_finite());
+        assert!(v645_empty_pill_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_empty_pill_glow_a(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.20 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_empty_pill_glow_a(dark).to_bits(), v645_empty_pill_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_empty_pill_glow_a(true).to_bits(), 0x3e4c_cccd);
+            assert_eq!(v645_empty_pill_glow_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v645_empty_pill_glow_a(false), v645_empty_pill_glow_a(false));
+    }
+
+    // ---- v0.2.645：极简空态提示胶囊底色强调色混色权重抽离 v645_empty_pill_mix_k ----
+    #[test]
+    fn v645_empty_pill_mix_k_branches() {
+        use super::v645_empty_pill_mix_k;
+        // v645_empty_pill_mix_k：旧内联 `if dark { 0.08 } else { 0.04 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.08（0x3da3_d70a）、浅色恒 0.04（0x3d23_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v645_empty_pill_mix_k(true).to_bits(), 0x3da3_d70a);
+        assert_eq!(v645_empty_pill_mix_k(false).to_bits(), 0x3d23_d70a);
+        assert!(v645_empty_pill_mix_k(true).is_finite());
+        assert!(v645_empty_pill_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_empty_pill_mix_k(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.08 } else { 0.04 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_empty_pill_mix_k(dark).to_bits(), v645_empty_pill_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_empty_pill_mix_k(true).to_bits(), 0x3da3_d70a);
+            assert_eq!(v645_empty_pill_mix_k(false).to_bits(), 0x3d23_d70a);
+        }
+        assert_eq!(v645_empty_pill_mix_k(false), v645_empty_pill_mix_k(false));
+    }
+
+    // ---- v0.2.645：极简空态提示胶囊标签与 ink 混色权重抽离 v645_empty_pill_label_k ----
+    #[test]
+    fn v645_empty_pill_label_k_branches() {
+        use super::v645_empty_pill_label_k;
+        // v645_empty_pill_label_k：旧内联 `if dark { 0.18 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.18（0x3e38_51ec）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v645_empty_pill_label_k(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v645_empty_pill_label_k(false).to_bits(), 0x3df5_c28f);
+        assert!(v645_empty_pill_label_k(true).is_finite());
+        assert!(v645_empty_pill_label_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_empty_pill_label_k(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.18 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_empty_pill_label_k(dark).to_bits(), v645_empty_pill_label_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_empty_pill_label_k(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v645_empty_pill_label_k(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v645_empty_pill_label_k(false), v645_empty_pill_label_k(false));
     }
 }

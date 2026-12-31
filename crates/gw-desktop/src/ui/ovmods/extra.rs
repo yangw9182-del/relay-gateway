@@ -463,7 +463,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         }
                         let dc = Pos2::new(lx + 16.0, y);
                         p.circle_filled(dc, 6.0, pt::a(r.color, v636_legend_dot_a(dark)));
-                        p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(r.color, if dark { 0.36 } else { 0.28 })));
+                        p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(r.color, v645_legend_ring_a(dark))));
                         p.circle_filled(dc, 2.6, r.color);
                         p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, v643_dot_gleam_a(dark)));
                         // v0.2.579：图例行占比走纯函数 v579_row_pct（常规与旧式逐位一致，非有限 / total ≤ 0 / 溢出归 0）。
@@ -697,7 +697,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     let mc = r.color;
                     pt::shadow(p, mr, 4, [0, 1], 2, pt::a(mc, if dark { 0.30 } else { 0.18 }));
                     pt::boxed(p, mr, 4, pt::a(mc, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(mc, if dark { 0.46 } else { 0.34 })));
-                    p.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 96 })));
+                    p.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v645_badge_hl_u8(dark))));
                     p.text(mr.center(), Align2::CENTER_CENTER, format!("{}", i + 1), pt::bold_font(9.6), tone_ink(col, tone_of(r.color)));
                 } else {
                     p.text(Pos2::new(rx, yy), Align2::CENTER_CENTER, format!("{}", i + 1), pt::ui_font(10.2), pt::a(col.muted, 0.82));
@@ -1432,7 +1432,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_filled(dot_c, 5.8, pt::a(tone.c500(), v636_legend_dot_a(dark)));
         p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), v643_dot_ring_a(dark))));
         p.circle_filled(dot_c, 2.6, tcol);
-        p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
+        p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(v645_gleam_u8(dark)));
         // v0.2.513：时间字色先混后赋 alpha（旧版 mix 丢透明度，静止行时间比表头更黑半档）。
         // v0.2.522：复核 —— 深色主题静止行（rhv=0）时间色为 muted@0.86，比表头 hcol（muted→ink 0.30）明显更暗，
         // 同列上下基线不齐；静止态向表头口径对齐（深色混 ink 0.18，浅色保留 muted），悬停仍过渡到 ink。
@@ -3722,6 +3722,28 @@ fn v644_glass_ink_wash_f(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e99_999a）。入参仅 bool，无非有限输入。
 fn v644_head_ink_mix_f(dark: bool) -> f32 {
     if dark { 0.30_f32 } else { 0.30_f32 }
+}
+
+
+/// v0.2.645：环形图图例行中心语义色细环描边 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.36 / 浅色 0.28 常量（无缓动），按旧内联 `if dark { 0.36 } else { 0.28 }` 逐位一致
+/// （to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e8f_5c29）。入参仅 bool，无非有限输入。
+fn v645_legend_ring_a(dark: bool) -> f32 {
+    if dark { 0.36_f32 } else { 0.28_f32 }
+}
+
+/// v0.2.645：模型 / 峰值徽章顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 26 / 浅色 96 常量（无缓动），按旧内联 `if dark { 26 } else { 96 }` 逐值一致
+/// （u8：dark=true → 26 / 0x1a；dark=false → 96 / 0x60）。入参仅 bool，无非有限输入。
+fn v645_badge_hl_u8(dark: bool) -> u8 {
+    if dark { 26 } else { 96 }
+}
+
+/// v0.2.645：最近调用表行首状态圆点白色高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 120 / 浅色 180 常量（无缓动），按旧内联 `if dark { 120 } else { 180 }` 逐值一致
+/// （u8：dark=true → 120 / 0x78；dark=false → 180 / 0xb4）。入参仅 bool，无非有限输入。
+fn v645_gleam_u8(dark: bool) -> u8 {
+    if dark { 120 } else { 180 }
 }
 
 #[cfg(test)]
@@ -7056,5 +7078,68 @@ mod tests {
         assert!(v644_glass_ink_wash_f(false) >= 0.0 && v644_glass_ink_wash_f(false) <= 1.0);
         assert!(v644_head_ink_mix_f(true) >= 0.0 && v644_head_ink_mix_f(true) <= 1.0);
         assert!(v644_head_ink_mix_f(false) >= 0.0 && v644_head_ink_mix_f(false) <= 1.0);
+    }
+
+    #[test]
+    fn v645_legend_ring_a_branches() {
+        use super::v645_legend_ring_a;
+        // 深色 0.36 / 浅色 0.28，与旧内联 if dark { 0.36 } else { 0.28 } 逐位一致（to_bits）。
+        assert_eq!(v645_legend_ring_a(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v645_legend_ring_a(false).to_bits(), 0x3e8f_5c29);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.36_f32 } else { 0.28_f32 };
+            assert_eq!(v645_legend_ring_a(dark).to_bits(), old.to_bits());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v645_legend_ring_a(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v645_legend_ring_a(false).to_bits(), 0x3e8f_5c29);
+        }
+        assert!(v645_legend_ring_a(true).is_finite());
+        assert!(v645_legend_ring_a(false).is_finite());
+        assert!(v645_legend_ring_a(true) >= 0.0 && v645_legend_ring_a(true) <= 1.0);
+        assert!(v645_legend_ring_a(false) >= 0.0 && v645_legend_ring_a(false) <= 1.0);
+    }
+
+    #[test]
+    fn v645_badge_hl_u8_branches() {
+        use super::v645_badge_hl_u8;
+        // 深色 26 / 浅色 96（u8），与旧内联 if dark { 26 } else { 96 } 逐值一致。
+        assert_eq!(v645_badge_hl_u8(true), 26);
+        assert_eq!(v645_badge_hl_u8(false), 96);
+        assert_eq!(v645_badge_hl_u8(true), 0x1a);
+        assert_eq!(v645_badge_hl_u8(false), 0x60);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 26 } else { 96 };
+            assert_eq!(v645_badge_hl_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v645_badge_hl_u8(true), 26);
+            assert_eq!(v645_badge_hl_u8(false), 96);
+        }
+        assert!(v645_badge_hl_u8(true) <= 255 && v645_badge_hl_u8(false) <= 255);
+        assert!(v645_badge_hl_u8(false) > v645_badge_hl_u8(true));
+    }
+
+    #[test]
+    fn v645_gleam_u8_branches() {
+        use super::v645_gleam_u8;
+        // 深色 120 / 浅色 180（u8），与旧内联 if dark { 120 } else { 180 } 逐值一致。
+        assert_eq!(v645_gleam_u8(true), 120);
+        assert_eq!(v645_gleam_u8(false), 180);
+        assert_eq!(v645_gleam_u8(true), 0x78);
+        assert_eq!(v645_gleam_u8(false), 0xb4);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 120 } else { 180 };
+            assert_eq!(v645_gleam_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v645_gleam_u8(true), 120);
+            assert_eq!(v645_gleam_u8(false), 180);
+        }
+        assert!(v645_gleam_u8(true) <= 255 && v645_gleam_u8(false) <= 255);
+        assert!(v645_gleam_u8(false) > v645_gleam_u8(true));
     }
 }

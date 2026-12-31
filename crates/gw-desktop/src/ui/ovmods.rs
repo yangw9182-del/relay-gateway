@@ -1,4 +1,18 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.645：图表第一百四十九轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - hero 状态胶囊柔光 / 底色透明度抽成纯函数 v645_status_pill_glow_a / v645_status_pill_face_a（hero 状态胶囊内各 1 处，共 2 处调用点），
+//!   替换旧内联 `if dark { 0.22 } else { 0.16 }` / `if dark { 0.16 } else { 0.11 }`：
+//!   深 0.22（0x3e61_47ae）/ 浅 0.16（0x3e23_d70a）；深 0.16（0x3e23_d70a）/ 浅 0.11（0x3de1_47ae）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - traffic 环形视图成功 / 失败徽标淡染底透明度抽成纯函数 v645_ring_pill_face_a（成功 / 失败两枚 badge_max 各 1 处，共 2 处调用点），
+//!   替换旧内联 `if dark { 0.18 } else { 0.12 }`：深 0.18（0x3e38_51ec）/ 浅 0.12（0x3df5_c28f）；无浮点输入、无退化分支；
+//!   常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - connect API 地址芯片底色混色权重 / 顶边高光白透明度 / 细描边透明度抽成纯函数 v645_chip_mix_k / v645_chip_top_hi_u8 / v645_chip_edge_a
+//!   （connect API 地址芯片各 1 处，共 3 处调用点），替换旧内联 `if dark { 0.065 } else { 0.035 }` / `Color32::from_white_alpha(if dark { 16 } else { 64 })` / `pt::a(col.border, 0.86)`：
+//!   深 0.065（0x3d85_1eb8）/ 浅 0.035（0x3d0f_5c29）；u8 深 16（0x10）/ 浅 64（0x40）；恒 0.86（0x3f5c_28f6）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（三函数均无退化输入路径）。
+//! - 新增测试 6 个 v645_status_pill_glow_a_branches / v645_status_pill_face_a_branches / v645_ring_pill_face_a_branches /
+//!   v645_chip_mix_k_branches / v645_chip_top_hi_u8_branches / v645_chip_edge_a_const，覆盖位型、旧内联对照与重复调用稳定性；测试数 189 -> 195。
 //! v0.2.644：图表第一百四十八轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 顶边高光常规档透明度抽成纯函数 v644_top_hl_a（hero 头部胶囊 / 号池胶囊 / 自检胶囊 / 地址芯片 / 密钥芯片 / 快速连接胶囊共 6 处 pt::top_hl 调用点），替换旧内联
 //!   `pt::top_hl(..., 0.85)` 中的字面量 0.85：恒 0.85（0x3f59_999a）；同文件 0.9 / 0.95 / 0.75 / 0.80 / 0.65 等其它顶边高光档位语义独立保持原位不改；
@@ -1266,14 +1280,14 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_pill_w, pill_h));
         // v0.2.497：状态胶囊恢复语义光晕 / 微投影 / 顶部高光 / 三层光晕圆点（晕 / 环 / 芯 / 白芯）。
         let okc = col.ok();
-        pt::glow(p, pr, 11, okc, if dark { 0.22 } else { 0.16 }, 9);
+        pt::glow(p, pr, 11, okc, v645_status_pill_glow_a(dark), 9);
         pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
         // v0.2.521：边框混色先在 rgb 上完成，再按同一线性权重还原 alpha（旧式把带 alpha 的 okc 送进 pt::mix 被 from_rgb 抹成不透明）。
         let st_a = if dark { 0.46 } else { 0.34 };
         let st_k = if dark { 0.24 } else { 0.36 };
         // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
         let st_c = pt::a(pt::mix(okc, col.border, st_k), v604_pill_edge_a(st_a, st_k));
-        pt::boxed(p, pr, 11, pt::a(okc, if dark { 0.16 } else { 0.11 }), Stroke::new(1.0, st_c));
+        pt::boxed(p, pr, 11, pt::a(okc, v645_status_pill_face_a(dark)), Stroke::new(1.0, st_c));
         pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
         p.circle_filled(dc, 6.2, pt::a(okc, if dark { 0.14 } else { 0.12 }));
@@ -3697,6 +3711,61 @@ fn v644_strip_divider_a() -> f32 {
     0.42f32
 }
 
+/// v0.2.645：hero 状态胶囊（自检 ok 胶囊）柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.22（0x3e61_47ae）、浅色恒 0.16（0x3e23_d70a），与旧内联 `if dark { 0.22 } else { 0.16 }` 逐位一致；
+/// 语义：hero 状态胶囊 `pt::glow(p, pr, 11, okc, a, 9)` 的 ok 色柔光透明度；
+/// 调用点：hero 状态胶囊柔光 1 处；测试名：v645_status_pill_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_status_pill_glow_a(dark: bool) -> f32 {
+    if dark { 0.22f32 } else { 0.16f32 }
+}
+
+/// v0.2.645：hero 状态胶囊底色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.16（0x3e23_d70a）、浅色恒 0.11（0x3de1_47ae），与旧内联 `if dark { 0.16 } else { 0.11 }` 逐位一致；
+/// 语义：hero 状态胶囊 `pt::boxed(..., pt::a(okc, a), ...)` 的胶囊底 ok 色透明度；
+/// 调用点：hero 状态胶囊底色 1 处；测试名：v645_status_pill_face_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_status_pill_face_a(dark: bool) -> f32 {
+    if dark { 0.16f32 } else { 0.11f32 }
+}
+
+/// v0.2.645：traffic 环形视图成功 / 失败徽标底色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.18（0x3e38_51ec）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.18 } else { 0.12 }` 逐位一致；
+/// 语义：traffic 环形成功 / 失败两枚 badge_max 的语义色淡染底 `pt::a(Tone::Green/Rose.c500(), a)`；
+/// 调用点：成功徽标底与失败徽标底各 1 处（共 2 处）；测试名：v645_ring_pill_face_a_branches。
+/// 与 v645_empty_pill_label_k 数值同档但语义独立（本函数只服务 traffic 环形徽标淡染底）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_ring_pill_face_a(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.12f32 }
+}
+
+/// v0.2.645：connect API 地址芯片底色与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.065（0x3d85_1eb8）、浅色恒 0.035（0x3d0f_5c29），与旧内联 `if dark { 0.065 } else { 0.035 }` 逐位一致；
+/// 语义：connect API 地址等宽芯片底 `pt::mix(col.surface, col.ink, k)` 的 ink 混色权重；
+/// 调用点：connect API 地址芯片底色 1 处；测试名：v645_chip_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_chip_mix_k(dark: bool) -> f32 {
+    if dark { 0.065f32 } else { 0.035f32 }
+}
+
+/// v0.2.645：connect API 地址芯片顶边高光白透明度（纯逻辑，便于单测）——
+/// 深色恒 16u8（0x10）、浅色恒 64u8（0x40），与旧内联 `if dark { 16 } else { 64 }` 逐位一致；
+/// 语义：connect API 地址芯片顶边细高光 `Color32::from_white_alpha(a)` 的白透明度（u8，无符号位）；
+/// 调用点：connect API 地址芯片顶边高光 1 处；测试名：v645_chip_top_hi_u8_branches。
+/// 无浮点输入、无退化分支；常规输入逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_chip_top_hi_u8(dark: bool) -> u8 {
+    if dark { 16u8 } else { 64u8 }
+}
+
+/// v0.2.645：connect API 地址芯片细描边边框色透明度（纯逻辑，便于单测）——
+/// 恒 0.86（0x3f5c_28f6），与旧内联 `pt::a(col.border, 0.86)` 中的字面量 0.86 逐位一致；
+/// 语义：connect API 地址芯片 `pt::a(col.border, a)` 细描边的边框色透明度（仅芯片描边 1 处）；
+/// 调用点：connect API 地址芯片描边 1 处；测试名：v645_chip_edge_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v645_chip_edge_a() -> f32 {
+    0.86f32
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4252,9 +4321,9 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     // 徽标宽夹在可用宽（右留 2px）内，文案按实测宽截断、仍放不下则整枚让位；常规宽度徽标几何 / 文案像素不变。
                     // v0.2.580：左侧徽标可用宽走纯函数 v580_ring_pill_avail（常规有限输入逐位不变；非有限回落 16px）。
                     let b_avail: f32 = v580_ring_pill_avail(body.max.x, pill_l);
-                    ch::badge_max(p, pill_l, by0, b_avail, &format!("成功 {}", fmt_int(sum_ok as i64)), if dark_d { Tone::Green.c500() } else { Tone::Green.c600() }, pt::a(Tone::Green.c500(), if dark { 0.18 } else { 0.12 }));
+                    ch::badge_max(p, pill_l, by0, b_avail, &format!("成功 {}", fmt_int(sum_ok as i64)), if dark_d { Tone::Green.c500() } else { Tone::Green.c600() }, pt::a(Tone::Green.c500(), v645_ring_pill_face_a(dark)));
                     if by0 + 22.0 <= body.max.y - foot_h - 4.0 {
-                        ch::badge_max(p, pill_l, by0 + 22.0, b_avail, &format!("失败 {}", fmt_int(sum_fail as i64)), if dark_d { Tone::Rose.c500() } else { Tone::Rose.c600() }, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.12 }));
+                        ch::badge_max(p, pill_l, by0 + 22.0, b_avail, &format!("失败 {}", fmt_int(sum_fail as i64)), if dark_d { Tone::Rose.c500() } else { Tone::Rose.c600() }, pt::a(Tone::Rose.c500(), v645_ring_pill_face_a(dark)));
                     }
                 }
             }
@@ -5528,9 +5597,9 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let vw_fit = pt::tw(p, &show, &vf);
             let chip = Rect::from_min_size(Pos2::new(r.min.x + 72.0, y - 9.5), Vec2::new(vw_fit + 14.0, 19.0));
             pt::shadow(p, chip, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 22 } else { 6 }));
-            p.rect_filled(chip, CornerRadius::same(6), pt::mix(col.surface, col.ink, if dark { 0.065 } else { 0.035 }));
-            p.rect_stroke(chip, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.border, 0.86)), StrokeKind::Inside);
-            p.hline(egui::Rangef::new(chip.min.x + 5.0, chip.max.x - 5.0), chip.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 64 })));
+            p.rect_filled(chip, CornerRadius::same(6), pt::mix(col.surface, col.ink, v645_chip_mix_k(dark)));
+            p.rect_stroke(chip, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.border, v645_chip_edge_a())), StrokeKind::Inside);
+            p.hline(egui::Rangef::new(chip.min.x + 5.0, chip.max.x - 5.0), chip.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v645_chip_top_hi_u8(dark))));
             p.text(Pos2::new(chip.min.x + 7.0, y), Align2::LEFT_CENTER, show, vf, pt::a(col.ink, 0.90));
             let cr = Rect::from_center_size(Pos2::new(r.max.x - 12.0, y), Vec2::splat(20.0));
             let resp = ui.interact(cr, egui::Id::new(("ovm", key, "api")), Sense::click()).on_hover_text("点击复制 API 地址");
@@ -10150,5 +10219,145 @@ mod tests {
             assert_eq!(v644_strip_divider_a().to_bits(), 0x3ed7_0a3d);
         }
         assert_eq!(v644_strip_divider_a(), 0.42f32);
+    }
+
+    // ---- v0.2.645：hero 状态胶囊柔光透明度抽离 v645_status_pill_glow_a ----
+    #[test]
+    fn v645_status_pill_glow_a_branches() {
+        use super::v645_status_pill_glow_a;
+        // v645_status_pill_glow_a：旧内联 `if dark { 0.22 } else { 0.16 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.22（0x3e61_47ae）、浅色恒 0.16（0x3e23_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v645_status_pill_glow_a(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v645_status_pill_glow_a(false).to_bits(), 0x3e23_d70a);
+        assert!(v645_status_pill_glow_a(true).is_finite());
+        assert!(v645_status_pill_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_status_pill_glow_a(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.22 } else { 0.16 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_status_pill_glow_a(dark).to_bits(), v645_status_pill_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_status_pill_glow_a(true).to_bits(), 0x3e61_47ae);
+            assert_eq!(v645_status_pill_glow_a(false).to_bits(), 0x3e23_d70a);
+        }
+        assert_eq!(v645_status_pill_glow_a(false), v645_status_pill_glow_a(false));
+    }
+
+    // ---- v0.2.645：hero 状态胶囊底色透明度抽离 v645_status_pill_face_a ----
+    #[test]
+    fn v645_status_pill_face_a_branches() {
+        use super::v645_status_pill_face_a;
+        // v645_status_pill_face_a：旧内联 `if dark { 0.16 } else { 0.11 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.16（0x3e23_d70a）、浅色恒 0.11（0x3de1_47ae）；无浮点输入、无退化分支。
+        assert_eq!(v645_status_pill_face_a(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v645_status_pill_face_a(false).to_bits(), 0x3de1_47ae);
+        assert!(v645_status_pill_face_a(true).is_finite());
+        assert!(v645_status_pill_face_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_status_pill_face_a(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.16 } else { 0.11 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_status_pill_face_a(dark).to_bits(), v645_status_pill_face_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_status_pill_face_a(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v645_status_pill_face_a(false).to_bits(), 0x3de1_47ae);
+        }
+        assert_eq!(v645_status_pill_face_a(false), v645_status_pill_face_a(false));
+    }
+
+    // ---- v0.2.645：traffic 环形成功 / 失败徽标淡染底透明度抽离 v645_ring_pill_face_a ----
+    #[test]
+    fn v645_ring_pill_face_a_branches() {
+        use super::v645_ring_pill_face_a;
+        // v645_ring_pill_face_a：旧内联 `if dark { 0.18 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.18（0x3e38_51ec）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v645_ring_pill_face_a(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v645_ring_pill_face_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v645_ring_pill_face_a(true).is_finite());
+        assert!(v645_ring_pill_face_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_ring_pill_face_a(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.18 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_ring_pill_face_a(dark).to_bits(), v645_ring_pill_face_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_ring_pill_face_a(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v645_ring_pill_face_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v645_ring_pill_face_a(false), v645_ring_pill_face_a(false));
+    }
+
+    // ---- v0.2.645：connect API 地址芯片底色混色权重抽离 v645_chip_mix_k ----
+    #[test]
+    fn v645_chip_mix_k_branches() {
+        use super::v645_chip_mix_k;
+        // v645_chip_mix_k：旧内联 `if dark { 0.065 } else { 0.035 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.065（0x3d85_1eb8）、浅色恒 0.035（0x3d0f_5c29）；无浮点输入、无退化分支。
+        assert_eq!(v645_chip_mix_k(true).to_bits(), 0x3d85_1eb8);
+        assert_eq!(v645_chip_mix_k(false).to_bits(), 0x3d0f_5c29);
+        assert!(v645_chip_mix_k(true).is_finite());
+        assert!(v645_chip_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v645_chip_mix_k(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.065 } else { 0.035 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v645_chip_mix_k(dark).to_bits(), v645_chip_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_chip_mix_k(true).to_bits(), 0x3d85_1eb8);
+            assert_eq!(v645_chip_mix_k(false).to_bits(), 0x3d0f_5c29);
+        }
+        assert_eq!(v645_chip_mix_k(false), v645_chip_mix_k(false));
+    }
+
+    // ---- v0.2.645：connect API 地址芯片顶边高光白透明度抽离 v645_chip_top_hi_u8 ----
+    #[test]
+    fn v645_chip_top_hi_u8_branches() {
+        use super::v645_chip_top_hi_u8;
+        // v645_chip_top_hi_u8：旧内联 `if dark { 16 } else { 64 }`（u8，用于 Color32::from_white_alpha）：
+        // 深色恒 16（0x10）、浅色恒 64（0x40）；无浮点输入、无退化分支。
+        assert_eq!(v645_chip_top_hi_u8(true), 0x10u8);
+        assert_eq!(v645_chip_top_hi_u8(false), 0x40u8);
+        assert_eq!(v645_chip_top_hi_u8(true).to_le_bytes(), [16u8]);
+        assert_eq!(v645_chip_top_hi_u8(false).to_le_bytes(), [64u8]);
+        assert!((v645_chip_top_hi_u8(true) as u32) >= 1 && (v645_chip_top_hi_u8(true) as u32) <= 255);
+        assert!((v645_chip_top_hi_u8(false) as u32) >= 1 && (v645_chip_top_hi_u8(false) as u32) <= 255);
+        for dark in [true, false] {
+            let got = v645_chip_top_hi_u8(dark);
+            let old: u8 = if dark { 16 } else { 64 };
+            assert_eq!(got, old);
+            assert_eq!(got, v645_chip_top_hi_u8(dark));
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_chip_top_hi_u8(true), 16u8);
+            assert_eq!(v645_chip_top_hi_u8(false), 64u8);
+        }
+        assert_eq!(v645_chip_top_hi_u8(false), 64u8);
+    }
+
+    // ---- v0.2.645：connect API 地址芯片细描边透明度抽离 v645_chip_edge_a ----
+    #[test]
+    fn v645_chip_edge_a_const() {
+        use super::v645_chip_edge_a;
+        // v645_chip_edge_a：旧内联 `pt::a(col.border, 0.86)` 中的字面量 0.86（f32，Python struct 精确位型）：
+        // 恒 0.86（0x3f5c_28f6）；无输入、无退化分支。
+        assert_eq!(v645_chip_edge_a().to_bits(), 0x3f5c_28f6);
+        assert!(v645_chip_edge_a().is_finite());
+        assert!(v645_chip_edge_a() > 0.0 && v645_chip_edge_a() <= 1.0);
+        {
+            let old: f32 = 0.86;
+            assert_eq!(v645_chip_edge_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v645_chip_edge_a().to_bits(), 0x3f5c_28f6);
+        }
+        assert_eq!(v645_chip_edge_a(), 0.86f32);
     }
 }

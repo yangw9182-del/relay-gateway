@@ -1360,7 +1360,7 @@ impl NativeApp {
                                             offset: [0, 1],
                                             blur: 3,
                                             spread: 0,
-                                            color: col.shadow_ink(if col.dark { 30 } else { 9 }),
+                                            color: col.shadow_ink(v645_panel_shadow_u8(col.dark)),
                                         })
                                         .show(ui, |ui| {
                                             // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
@@ -1495,7 +1495,7 @@ impl NativeApp {
                         ui.painter().hline(
                             egui::Rangef::new(mr.min.x + 4.0, mr.max.x - 4.0),
                             mr.min.y + 1.0,
-                            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 62 })),
+                            Stroke::new(1.0, Color32::from_white_alpha(v645_card_hl2_u8(col.dark))),
                         );
                         pt::top_hl(ui.painter(), mr, 6, col.dark, 0.70);
                         ui.label(RichText::new(&mlabel).size(12.0).color(col.ink));
@@ -3096,7 +3096,7 @@ fn chip_lit(p: &Painter, r: Rect, cr: u8, dark: bool) {
         p.hline(
             egui::Rangef::new(r.min.x + 4.0, r.max.x - 4.0),
             r.min.y + 1.0,
-            Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 62 })),
+            Stroke::new(1.0, Color32::from_white_alpha(v645_card_hl2_u8(dark))),
         );
     }
     pt::top_hl(p, r, cr, dark, 0.60);
@@ -3940,7 +3940,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
             offset: [0, 1],
             blur: 3,
             spread: 0,
-            color: col.shadow_ink(if dark { 30 } else { 9 }),
+            color: col.shadow_ink(v645_panel_shadow_u8(dark)),
         };
         let mut back: Vec<egui::Shape> = vec![egui::Shape::Rect(sh.as_shape(r, 10))];
         if hv > v642_hover_eps_f(dark) {
@@ -4865,8 +4865,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     ));
     let p = ui.painter().clone();
     // v0.2.502：分页条整体收进玻璃底托（淡强调色染 + 微投影 + 顶部受光 + 优柔描边），与卡片玻璃语言统一。
-    pt::shadow(&p, rect, 10, [0, 1], 4, col.shadow_ink(if dark { 30 } else { 9 }));
-    p.rect_filled(rect, CornerRadius::same(10), pt::mix(col.surface, col.accent, if dark { 0.045 } else { 0.028 }));
+    pt::shadow(&p, rect, 10, [0, 1], 4, col.shadow_ink(v645_panel_shadow_u8(dark)));
+    p.rect_filled(rect, CornerRadius::same(10), pt::mix(col.surface, col.accent, v645_pager_wash_f(dark)));
     if let Some(s) = glass_sheen(rect, 10, pt::a(col.accent, if dark { 0.055 } else { 0.042 }), rect.height() * 0.55) {
         p.add(s);
     }
@@ -7967,7 +7967,7 @@ impl NativeApp {
                                             offset: [0, 1],
                                             blur: 3,
                                             spread: 0,
-                                            color: col.shadow_ink(if col.dark { 30 } else { 9 }),
+                                            color: col.shadow_ink(v645_panel_shadow_u8(col.dark)),
                                         })
                                         .show(ui, |ui| {
                                             // v0.2.552：模型名超长按 30 字符截断，芯片保持单行不再竖排折行；截断时补全文悬停。
@@ -9252,7 +9252,7 @@ impl NativeApp {
                             ui.painter().hline(
                                 egui::Rangef::new(icr.min.x + 4.0, icr.max.x - 4.0),
                                 icr.min.y + 1.0,
-                                Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 62 })),
+                                Stroke::new(1.0, Color32::from_white_alpha(v645_card_hl2_u8(col.dark))),
                             );
                         }
                         pt::top_hl(ui.painter(), icr, 6, col.dark, 0.55);
@@ -12966,7 +12966,7 @@ impl NativeApp {
                                             offset: [0, 1],
                                             blur: 3,
                                             spread: 0,
-                                            color: col.shadow_ink(if dark { 30 } else { 9 }),
+                                            color: col.shadow_ink(v645_panel_shadow_u8(dark)),
                                         })
                                         .show(ui, |ui| {
                                             ex_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -13381,6 +13381,28 @@ fn v644_accent_soft_u8(dark: bool) -> u8 {
 /// （dark=true → 16；dark=false → 60）。入参仅 bool，无非有限输入。
 fn v644_card_top_hl_u8(dark: bool) -> u8 {
     if dark { 16 } else { 60 }
+}
+
+
+/// v0.2.645：面板 / 输入框 / 预览卡 / 分页条常态落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，5 处调用）——
+/// 深色 30 / 浅色 9 常量（无缓动），按旧内联 `if col.dark { 30 } else { 9 }` / `if dark { 30 } else { 9 }` 逐值一致
+/// （u8：dark=true → 30 / 0x1e；dark=false → 9 / 0x09）。入参仅 bool，无非有限输入。
+fn v645_panel_shadow_u8(dark: bool) -> u8 {
+    if dark { 30 } else { 9 }
+}
+
+/// v0.2.645：卡片顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，3 处调用）——
+/// 深色 18 / 浅色 62 常量（无缓动），按旧内联 `if col.dark { 18 } else { 62 }` / `if dark { 18 } else { 62 }` 逐值一致
+/// （u8：dark=true → 18 / 0x12；dark=false → 62 / 0x3e）。入参仅 bool，无非有限输入。
+fn v645_card_hl2_u8(dark: bool) -> u8 {
+    if dark { 18 } else { 62 }
+}
+
+/// v0.2.645：分页条玻璃底托强调色淡染混比（f32，作为 `pt::mix(col.surface, col.accent, ...)` 的混比入参，1 处调用）——
+/// 深色 0.045 / 浅色 0.028 常量（无缓动），按旧内联 `if dark { 0.045 } else { 0.028 }` 逐位一致
+/// （to_bits：dark=true → 0x3d38_51ec；dark=false → 0x3ce5_6042）。入参仅 bool，无非有限输入。
+fn v645_pager_wash_f(dark: bool) -> f32 {
+    if dark { 0.045_f32 } else { 0.028_f32 }
 }
 
 #[cfg(test)]
@@ -16986,5 +17008,68 @@ mod tests {
         assert!(v644_card_top_hl_u8(true) <= 255 && v644_card_top_hl_u8(false) <= 255);
         assert!(v644_card_top_hl_u8(true) > v644_panel_amb_u8(false));
         assert!(v644_card_top_hl_u8(false) > v644_card_top_hl_u8(true));
+    }
+
+    #[test]
+    fn v645_panel_shadow_u8_branches() {
+        use super::v645_panel_shadow_u8;
+        // 深色 30 / 浅色 9（u8），与旧内联 if dark { 30 } else { 9 } 逐值一致。
+        assert_eq!(v645_panel_shadow_u8(true), 30);
+        assert_eq!(v645_panel_shadow_u8(false), 9);
+        assert_eq!(v645_panel_shadow_u8(true), 0x1e);
+        assert_eq!(v645_panel_shadow_u8(false), 0x09);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 30 } else { 9 };
+            assert_eq!(v645_panel_shadow_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v645_panel_shadow_u8(true), 30);
+            assert_eq!(v645_panel_shadow_u8(false), 9);
+        }
+        assert!(v645_panel_shadow_u8(true) <= 255 && v645_panel_shadow_u8(false) <= 255);
+        assert!(v645_panel_shadow_u8(true) > v645_panel_shadow_u8(false));
+    }
+
+    #[test]
+    fn v645_card_hl2_u8_branches() {
+        use super::v645_card_hl2_u8;
+        // 深色 18 / 浅色 62（u8），与旧内联 if dark { 18 } else { 62 } 逐值一致。
+        assert_eq!(v645_card_hl2_u8(true), 18);
+        assert_eq!(v645_card_hl2_u8(false), 62);
+        assert_eq!(v645_card_hl2_u8(true), 0x12);
+        assert_eq!(v645_card_hl2_u8(false), 0x3e);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 18 } else { 62 };
+            assert_eq!(v645_card_hl2_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v645_card_hl2_u8(true), 18);
+            assert_eq!(v645_card_hl2_u8(false), 62);
+        }
+        assert!(v645_card_hl2_u8(true) <= 255 && v645_card_hl2_u8(false) <= 255);
+        assert!(v645_card_hl2_u8(false) > v645_card_hl2_u8(true));
+    }
+
+    #[test]
+    fn v645_pager_wash_f_branches() {
+        use super::v645_pager_wash_f;
+        // 深色 0.045 / 浅色 0.028，与旧内联 if dark { 0.045 } else { 0.028 } 逐位一致（to_bits）。
+        assert_eq!(v645_pager_wash_f(true).to_bits(), 0x3d38_51ec);
+        assert_eq!(v645_pager_wash_f(false).to_bits(), 0x3ce5_6042);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.045_f32 } else { 0.028_f32 };
+            assert_eq!(v645_pager_wash_f(dark).to_bits(), old.to_bits());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v645_pager_wash_f(true).to_bits(), 0x3d38_51ec);
+            assert_eq!(v645_pager_wash_f(false).to_bits(), 0x3ce5_6042);
+        }
+        assert!(v645_pager_wash_f(true).is_finite());
+        assert!(v645_pager_wash_f(false).is_finite());
+        assert!(v645_pager_wash_f(true) >= 0.0 && v645_pager_wash_f(true) <= 1.0);
+        assert!(v645_pager_wash_f(false) >= 0.0 && v645_pager_wash_f(false) <= 1.0);
     }
 }

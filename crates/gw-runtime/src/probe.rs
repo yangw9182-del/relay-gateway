@@ -520,7 +520,7 @@ pub async fn probe_model(
     }
 
     // 并发跑，边跑边记（一轮可能几十分钟，中途崩了也要留下成果）
-    let conc = opts.concurrency.max(1);
+    let conc = v645_probe_concurrency_floor(opts.concurrency);
     let mut results: HashMap<String, Value> = prev.clone();
     let total = todo.len();
     let mut done = 0usize;
@@ -576,6 +576,12 @@ pub async fn probe_model(
     rep.ms = t0.elapsed().as_millis() as u64;
     let _ = total;
     rep
+}
+
+/// v0.2.645：探测并发数下限钳位（`opts.concurrency.max(1)`）抽成纯函数。
+/// 与旧内联 `max(1)` 逐位一致：`0` 归一为 1，`1` 及以上原样返回，`usize::MAX` 不溢出。
+fn v645_probe_concurrency_floor(concurrency: usize) -> usize {
+    concurrency.max(1)
 }
 
 /// v0.2.580：秒级延迟保留两位小数的展示舍入，即 `(lat * 100.0).round() / 100.0`。
@@ -1606,5 +1612,51 @@ mod tests {
         assert_eq!(v["retry"].as_bool(), Some(true));
         let v2 = json!({"retry": v597_probe_status_retryable(200)});
         assert_eq!(v2["retry"].as_bool(), Some(false));
+    }
+
+    // ---------- v0.2.645：探测并发数下限钳位抽成纯函数 v645_probe_concurrency_floor ----------
+    #[test]
+    fn v645_probe_concurrency_floor_matches_inline_and_edges() {
+        use super::v645_probe_concurrency_floor;
+        // 手算：0 → 1；1 → 1；2 → 2；24（默认）→ 24；usize::MAX 原样不溢出。
+        assert_eq!(v645_probe_concurrency_floor(0), 1);
+        assert_eq!(v645_probe_concurrency_floor(1), 1);
+        assert_eq!(v645_probe_concurrency_floor(2), 2);
+        assert_eq!(v645_probe_concurrency_floor(24), 24);
+        assert_eq!(usize::MAX, 18_446_744_073_709_551_615);
+        assert_eq!(v645_probe_concurrency_floor(usize::MAX), usize::MAX);
+        assert_eq!(v645_probe_concurrency_floor(usize::MAX - 1), usize::MAX - 1);
+        // 与旧内联 `concurrency.max(1)` 逐值一致，并统计 0 被抬到 1 的仅 1 组。
+        let vals = [
+            0usize,
+            1,
+            2,
+            3,
+            24,
+            1000,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut raised = 0usize;
+        for c in vals {
+            let old = c.max(1);
+            assert_eq!(v645_probe_concurrency_floor(c), old, "c={c}");
+            if old != c {
+                raised += 1;
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 9);
+        assert_eq!(raised, 1);
+        // 低段循环对照：0..=32 中仅 0 被改写，结果合计 = 1 + (1..=32 之和 528) = 529。
+        let mut sum = 0usize;
+        for c in 0usize..=32 {
+            let old = c.max(1);
+            assert_eq!(v645_probe_concurrency_floor(c), old, "c={c}");
+            sum += v645_probe_concurrency_floor(c);
+        }
+        assert_eq!(sum, 529);
     }
 }

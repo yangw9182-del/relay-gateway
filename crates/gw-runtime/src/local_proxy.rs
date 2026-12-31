@@ -431,6 +431,12 @@ fn connect_reply_is_200(head: &str) -> bool {
     })
 }
 
+/// v0.2.645：HTTP 代理请求头是否超过 16384 字节上限（`buf.len() > 16384`）抽成纯函数。
+/// 与旧内联 `len > 16384` 逐位一致：`<= 16384` 返回 false；`16385` 及 `usize::MAX` 返回 true。
+fn v645_http_header_too_long(len: usize) -> bool {
+    len > 16384
+}
+
 async fn handle_http(mut client: TcpStream, upstream: Option<&str>, allow_direct: bool) -> Result<(), String> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 1024];
@@ -445,7 +451,7 @@ async fn handle_http(mut client: TcpStream, upstream: Option<&str>, allow_direct
             hdr_end = pos + 4;
             break;
         }
-        if buf.len() > 16384 {
+        if v645_http_header_too_long(buf.len()) {
             return Err("HTTP 代理请求头过长".into());
         }
     }
@@ -1150,6 +1156,59 @@ mod tests {
             let old = if h.contains(':') { format!("[{h}]:{p}") } else { format!("{h}:{p}") };
             assert_eq!(v590_lp_socks_target_host_port(h, p), old, "h={h} p={p}");
         }
+    }
+
+    // ---------- v0.2.645：HTTP 请求头超长判断抽成纯函数 v645_http_header_too_long ----------
+    #[test]
+    fn v645_http_header_too_long_matches_inline_and_edges() {
+        use super::v645_http_header_too_long;
+
+        // 上限 16384 以内（含恰好 16384）不报超长；16385 起（含 16385 与 usize::MAX）报超长。
+        assert!(!v645_http_header_too_long(0));
+        assert!(!v645_http_header_too_long(1));
+        assert!(!v645_http_header_too_long(16383));
+        assert!(!v645_http_header_too_long(16384));
+        assert!(v645_http_header_too_long(16385));
+        assert!(v645_http_header_too_long(16386));
+        assert!(v645_http_header_too_long(1_000_000));
+        // usize 边界：最大值 saturating/无溢出，判断为 true。
+        assert!(v645_http_header_too_long(usize::MAX));
+        assert!(v645_http_header_too_long(usize::MAX - 1));
+        // 与旧内联 `len > 16384` 逐值一致，并统计判超长的个数。
+        let vals = [
+            0usize,
+            1,
+            4096,
+            16383,
+            16384,
+            16385,
+            16386,
+            32768,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut too_long = 0usize;
+        for len in vals {
+            let old = len > 16384;
+            assert_eq!(v645_http_header_too_long(len), old, "len={len}");
+            if v645_http_header_too_long(len) {
+                too_long += 1;
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 10);
+        assert_eq!(too_long, 5);
+        // 边界两侧逐值对照（16380..=16390）：仅 16385..=16390 共 6 个判超长。
+        let mut high = 0usize;
+        for len in 16380usize..=16390 {
+            let old = len > 16384;
+            assert_eq!(v645_http_header_too_long(len), old, "len={len}");
+            if old {
+                high += 1;
+            }
+        }
+        assert_eq!(high, 6);
     }
 
     #[test]
