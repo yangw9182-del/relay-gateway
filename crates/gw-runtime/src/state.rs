@@ -2820,7 +2820,7 @@ mod tests {
         assert!(v622_model_bad_entry_stale(Some(1_000), 1_000));
         assert!(v622_model_bad_entry_stale(Some(999), 1_000));
         assert!(!v622_model_bad_entry_stale(Some(1_001), 1_000));
-        assert!(!v622_model_bad_entry_stale(Some(0), u64::MAX));
+        assert!(v622_model_bad_entry_stale(Some(0), u64::MAX));
         // 极值。
         assert!(v622_model_bad_entry_stale(Some(u64::MAX), u64::MAX));
         assert!(!v622_model_bad_entry_stale(Some(u64::MAX), u64::MAX - 1));
