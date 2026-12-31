@@ -8,6 +8,10 @@
 //!
 //! v0.2.635：`consume` / `authenticate_inner` 的每日配额耗尽判定 `daily_limit > 0 && used_today >= daily_limit`
 //! 抽成纯函数 `v635_subkey_quota_exhausted(daily_limit, used_today)`（全 u64 范围逐位一致，纯比较无溢出）。
+//!
+//! v0.2.637：`list_redacted` 当日用量归属判定 `k.day == today` 抽成纯函数
+//! `v637_day_matches_today(day, today)`；相等即归属当日（沿用 `used_today`），否则归零，
+//! 纯 `&str` 逐码点相等比较，无分配、无 panic，与原内联式逐位一致。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -177,6 +181,17 @@ fn v635_subkey_quota_exhausted(daily_limit: u64, used_today: u64) -> bool {
     daily_limit > 0 && used_today >= daily_limit
 }
 
+/// v0.2.637：子 Key 当日用量归属判定（纯函数，`list_redacted` 内联 `k.day == today`）。
+///
+/// 与旧内联式 `k.day == today` 逐位一致：
+/// - `day == today`（逐字节 / 逐码点完全相等，含两边同为空串）→ `true`（沿用 `used_today`）；
+/// - `day != today`（跨日、仅空白差异 `" 2026-12-31"` / `"2026-12-31 "`、空串对非空等）→ `false`（用量按 0 展示）。
+/// 纯 `&str` 比较，不参与算术，无分配、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v637_day_matches_today(day: &str, today: &str) -> bool {
+    // v0.2.637：日期串完全相等才视为当日用量。
+    day == today
+}
+
 impl KeyStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join("gateway_keys.json");
@@ -290,7 +305,12 @@ impl KeyStore {
         let g = self.keys.lock();
         g.iter()
             .map(|k| {
-                let used = if k.day == today { k.used_today } else { 0 };
+                // v0.2.637：当日归属判定走纯函数 v637_day_matches_today（逐位一致）。
+                let used = if v637_day_matches_today(&k.day, &today) {
+                    k.used_today
+                } else {
+                    0
+                };
                 let expired = k.expires_at.is_some_and(|e| now >= e);
                 json!({
                     "id": k.id,
@@ -816,5 +836,81 @@ mod tests {
             }
         }
         assert_eq!(pairs, 49);
+    }
+
+    // ---------- v0.2.637：当日用量归属判定抽成纯函数 v637_day_matches_today ----------
+    #[test]
+    fn v637_day_matches_today_branches_match_inline_and_edges() {
+        use super::v637_day_matches_today;
+
+        // 手算：完全相同（含两边同为空串）→ true；跨日 / 空白差异 / 空串对非空 → false。
+        assert!(v637_day_matches_today("", ""));
+        assert!(v637_day_matches_today("2026-12-31", "2026-12-31"));
+        assert!(!v637_day_matches_today("2026-12-30", "2026-12-31"));
+        assert!(!v637_day_matches_today("2026-12-31", "2026-12-30"));
+        assert!(!v637_day_matches_today("2026-12-31 ", "2026-12-31"));
+        assert!(!v637_day_matches_today(" 2026-12-31", "2026-12-31"));
+        assert!(!v637_day_matches_today("", "2026-12-31"));
+        assert!(!v637_day_matches_today("2026-12-31", ""));
+        // 长度不同 / 仅大小写或分隔符差异同样不等。
+        assert!(!v637_day_matches_today("2026-12-31T00:00:00Z", "2026-12-31"));
+        assert!(!v637_day_matches_today("2026/12/31", "2026-12-31"));
+
+        // 逐对对照旧内联式 `day == today`：6 个候选日期 × 6 = 36 对，仅对角线上 6 对为 true。
+        let days = [
+            "",
+            "2026-12-31",
+            "2026-12-30",
+            " 2026-12-31",
+            "2026-12-31 ",
+            "2026-12-31T00:00:00Z",
+        ];
+        let mut pairs = 0usize;
+        let mut same = 0usize;
+        for day in days {
+            for today in days {
+                let old = day == today;
+                assert_eq!(
+                    v637_day_matches_today(day, today),
+                    old,
+                    "day={day} today={today}"
+                );
+                assert_eq!(v637_day_matches_today(day, today), v637_day_matches_today(today, day));
+                if v637_day_matches_today(day, today) {
+                    same += 1;
+                }
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 36);
+        assert_eq!(same, 6);
+
+        // 旧内联循环对照：5 条子 Key 记录按 `if rec.day == today { used } else { 0 }` 求和，
+        // 当日 2 条（用量 11 + 33）计入，跨日 / 空日期行归零 → 44。
+        let today = "2026-12-31";
+        let rows: [(&str, u64); 5] = [
+            ("2026-12-31", 11),
+            ("2026-12-30", 22),
+            ("2026-12-31", 33),
+            ("", 44),
+            ("2026-12-31 ", 55),
+        ];
+        let mut sum_used = 0u64;
+        let mut today_rows = 0usize;
+        for &(day, used) in &rows {
+            let shown = if v637_day_matches_today(day, today) {
+                used
+            } else {
+                0
+            };
+            let old = if day == today { used } else { 0 };
+            assert_eq!(shown, old);
+            sum_used += shown;
+            if v637_day_matches_today(day, today) {
+                today_rows += 1;
+            }
+        }
+        assert_eq!(today_rows, 2);
+        assert_eq!(sum_used, 44);
     }
 }

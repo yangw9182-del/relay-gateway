@@ -95,6 +95,7 @@
 //! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 模式轨道（head）底缘白高光发丝线 alpha 抽为纯函数 `v634_mode_track_hl_a`：深色 0.06 / 浅色 0.65 常量；环形图图例卡底缘白高光发丝线 alpha 抽为纯函数 `v634_donut_card_hl_a`：深色 0.065 / 浅色 0.55 常量（均无缓动，按旧内联逐位一致；沿用既有 Id 子盐，不新增 Id / 常驻重绘）。
 //! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 环形图图例行（含环形 / 折线图例）图例圆点底晕 alpha（f32，作为 `pt::a(..., ...)` 的 alpha 入参，3 处调用）抽为纯函数 `v636_legend_dot_a`：深色 0.20 / 浅色 0.14 常量；环形图图例表头与明细表头强调刻度柔光 alpha（f32，作为 `pt::glow(p, htk, 1, col.accent, ..., 4)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_head_tick_glow_a`：深色 0.34 / 浅色 0.22 常量（均无缓动，按旧内联逐位一致；to_bits：v636_legend_dot_a true → 0x3e4c_cccd、false → 0x3e0f_5c29；v636_head_tick_glow_a true → 0x3eae_147b、false → 0x3e61_47ae）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（2 处，2026-12-31）— mode_chart 明细行占比条底轨与 calls 右侧迷你滚动条底轨的墨色 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v633_ink_track_a`：深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits：dark=true 为 0x3d8f_5c29；dark=false 为 0x3d61_47ad）；入参仅 bool，无非有限输入；定义第 3578 行、调用点第 720 行与第 1495 行（2 处）、测试 `v633_ink_track_a_branches` 第 6698 行（fn 第 6699 行）（mod tests 末尾，新增 1 个 #[test]，86 为 87）。复核上一轮 v632_ck_bar_top_a 现定义第 3571 行、调用点第 1645 行、测试第 6677/6678 行，无回退。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参，3 处调用）抽为纯函数 637_fail_icon_fill_a：深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）；最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参，2 处调用）抽为纯函数 637_dot_fill_a：深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。两函数共用测试 637_fail_icon_fill_a_branches（mod tests 末尾），沿用既有 Id 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -686,7 +687,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     let mr = Rect::from_center_size(Pos2::new(rx, yy), Vec2::new(18.0, 14.0));
                     let mc = r.color;
                     pt::shadow(p, mr, 4, [0, 1], 2, pt::a(mc, if dark { 0.30 } else { 0.18 }));
-                    pt::boxed(p, mr, 4, pt::a(mc, if dark { 0.20 } else { 0.12 }), Stroke::new(1.0, pt::a(mc, if dark { 0.46 } else { 0.34 })));
+                    pt::boxed(p, mr, 4, pt::a(mc, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(mc, if dark { 0.46 } else { 0.34 })));
                     p.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 96 })));
                     p.text(mr.center(), Align2::CENTER_CENTER, format!("{}", i + 1), pt::bold_font(9.6), tone_ink(col, tone_of(r.color)));
                 } else {
@@ -749,7 +750,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         // v0.2.510：峰值徽章补一层极淡语义柔光（悬停略强），小徽章从平贴色块变为玻璃微章。
                         // v0.2.600：峰值徽章悬停柔光 alpha 走纯函数 v600_peak_glow_f（f32 混比，常规逐位一致）。
                         pt::glow(p, pr, 4, r.color, v600_peak_glow_f(dark, hv), 5);
-                        pt::boxed(p, pr, 4, pt::a(r.color, if dark { 0.20 } else { 0.12 }), Stroke::new(1.0, pt::a(r.color, if dark { 0.44 } else { 0.32 })));
+                        pt::boxed(p, pr, 4, pt::a(r.color, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(r.color, if dark { 0.44 } else { 0.32 })));
                         p.hline(egui::Rangef::new(pr.min.x + 2.5, pr.max.x - 2.5), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })));
                         p.text(pr.center(), Align2::CENTER_CENTER, "峰", pt::bold_font(8.6), tone_ink(col, tone_of(r.color)));
                     }
@@ -1111,7 +1112,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         );
         pt::top_hl(p, pr, 11, dark, 0.9);
         let dc = Pos2::new(pr.min.x + 11.0, pr.center().y);
-        p.circle_filled(dc, 5.0, pt::a(tone.c500(), if dark { 0.18 } else { 0.13 }));
+        p.circle_filled(dc, 5.0, pt::a(tone.c500(), v637_dot_fill_a(dark)));
         p.circle_stroke(dc, 3.3, Stroke::new(1.0, pt::a(tone.c500(), 0.40)));
         p.circle_filled(dc, 2.2, tcol);
         p.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.7, pt::a(Color32::WHITE, 0.62));
@@ -1146,7 +1147,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 let compact_ov = tx_ov < 19.0;
                 let br_ov: f32 = if compact_ov { 3.6 } else { 5.0 };
                 let odc = Pos2::new(orr.min.x + if compact_ov { 8.0 } else { 11.0 }, orr.center().y);
-                p.circle_filled(odc, br_ov, pt::a(col.muted, if dark { 0.18 } else { 0.13 }));
+                p.circle_filled(odc, br_ov, pt::a(col.muted, v637_dot_fill_a(dark)));
                 p.circle_stroke(odc, br_ov * 0.66, Stroke::new(1.0, pt::a(col.muted, 0.40)));
                 p.circle_filled(odc, br_ov * 0.44, pt::a(col.muted, if dark { 0.85 } else { 0.90 }));
             }
@@ -1466,7 +1467,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             let time_r = Rect::from_min_size(Pos2::new(chip_x, yy - 8.5), Vec2::new(chip_w, 17.0));
             let badge_x = v562_chip_left(chip_lo, chip_x - 6.0, sw + 12.0);
             let badge_r = Rect::from_min_size(Pos2::new(badge_x, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
-            pt::glow(p, badge_r, 6, Tone::Rose.c500(), if dark { 0.20 } else { 0.12 }, 6);
+            pt::glow(p, badge_r, 6, Tone::Rose.c500(), v637_fail_icon_fill_a(dark), 6);
             pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
             pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
             pt::top_hl(p, badge_r, 6, dark, 0.95);
@@ -3610,6 +3611,20 @@ fn v636_legend_dot_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3eae_147b；dark=false → 0x3e61_47ae）。入参仅 bool，无非有限输入。
 fn v636_head_tick_glow_a(dark: bool) -> f32 {
     if dark { 0.34_f32 } else { 0.22_f32 }
+}
+
+/// v0.2.637：模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参）——
+/// 深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致
+/// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）。入参仅 bool，无非有限输入。
+fn v637_fail_icon_fill_a(dark: bool) -> f32 {
+    if dark { 0.20_f32 } else { 0.12_f32 }
+}
+
+/// v0.2.637：最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参）——
+/// 深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致
+/// （to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。入参仅 bool，无非有限输入。
+fn v637_dot_fill_a(dark: bool) -> f32 {
+    if dark { 0.18_f32 } else { 0.13_f32 }
 }
 
 #[cfg(test)]
@@ -6782,5 +6797,26 @@ mod tests {
         assert!(v636_legend_dot_a(false).is_finite());
         assert!(v636_head_tick_glow_a(true).is_finite());
         assert!(v636_head_tick_glow_a(false).is_finite());
+    }
+
+    #[test]
+    fn v637_fail_icon_fill_a_branches() {
+        use super::{v637_dot_fill_a, v637_fail_icon_fill_a};
+        // v0.2.637：模型 / 峰值 / 失败徽章淡染底 alpha，与旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits）。
+        assert_eq!(v637_fail_icon_fill_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v637_fail_icon_fill_a(false).to_bits(), 0x3df5_c28f);
+        // v0.2.637：调用行首状态圆点淡染底 alpha，与旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits）。
+        assert_eq!(v637_dot_fill_a(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v637_dot_fill_a(false).to_bits(), 0x3e05_1eb8);
+        for &dark in &[true, false] {
+            let old_fill = if dark { 0.20_f32 } else { 0.12_f32 };
+            assert_eq!(v637_fail_icon_fill_a(dark).to_bits(), old_fill.to_bits());
+            let old_dot = if dark { 0.18_f32 } else { 0.13_f32 };
+            assert_eq!(v637_dot_fill_a(dark).to_bits(), old_dot.to_bits());
+        }
+        assert!(v637_fail_icon_fill_a(true).is_finite());
+        assert!(v637_fail_icon_fill_a(false).is_finite());
+        assert!(v637_dot_fill_a(true).is_finite());
+        assert!(v637_dot_fill_a(false).is_finite());
     }
 }

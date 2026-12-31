@@ -6,6 +6,13 @@
 //!   `if dark { 0.16 } else { 0.02 }`：深色恒 0.16（0x3e23_d70a）、浅色恒 0.02（0x3ca3_d70a）（用于 pt::mix(color/okc, Color32::WHITE, k)，逐位一致）；
 //!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
 //! - 新增测试 2 个 v636_stat_label_mix_k_branches / v636_line_core_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 175 -> 177。
+//! v0.2.637：图表第一百四十一轮低风险打磨（复核 v0.2.636 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 读数条数值文字与 ink 混色权重抽成纯函数 v637_stat_value_mix_k（stat_strip 截断分支与常规分支各 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.30 } else { 0.45 }`：深色恒 0.30（0x3e99_999a）、浅色恒 0.45（0x3ee6_6666）（用于 pt::mix(*vc, col.ink, k)，逐位一致）；
+//! - 柱状图悬浮胶囊 / 气泡底色与元素色混色权重抽成纯函数 v637_vbar_pill_mix_k（vbar 悬浮胶囊底、气泡尖角、气泡底共 3 处调用点），替换旧内联
+//!   `if dark { 0.16 } else { 0.10 }`：深色恒 0.16（0x3e23_d70a）、浅色恒 0.10（0x3dcc_cccd）（用于 pt::mix(col.elevated, base_c/r.color, k)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v637_stat_value_mix_k_branches / v637_vbar_pill_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 177 -> 179。
 //! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 折线图外层柔光描边透明度抽成纯函数 v635_line_glow_a（调用点 line_chart_impl 与 line_chart2_impl 双遍流光折线外层柔光内），替换旧内联
 //!   `if dark { 0.20 } else { 0.12 }`：
@@ -1485,7 +1492,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
                     clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, label, fl.clone(), pt::mix(col.muted, col.ink, v636_stat_label_mix_k(dark)));
-                    clip.text(Pos2::new(sx + dot_w + wl + 5.0, cy), Align2::LEFT_CENTER, &vtxt, fv.clone(), pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }));
+                    clip.text(Pos2::new(sx + dot_w + wl + 5.0, cy), Align2::LEFT_CENTER, &vtxt, fv.clone(), pt::mix(*vc, col.ink, v637_stat_value_mix_k(dark)));
                     // v0.2.533：fit_text 输出恒向右且宽 > 0，但极窄紧排下保底输出「单字 + …」可能宽于 avail_v（值尾越过 right）；
                     // 旧式按原文 wl / vw2 无上限推进 x，返回宽偏大且下一次隐藏省略号判定偏移；改为推进到 end_x 并夹在 right 内（常规宽度不触发）。
                     let end_x = (sx + dot_w + wl + 5.0 + vw2).min(right);
@@ -1543,7 +1550,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             Align2::LEFT_CENTER,
             value,
             fv.clone(),
-            pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }),
+            pt::mix(*vc, col.ink, v637_stat_value_mix_k(dark)),
         );
         x += wv;
         if x + ell_w > right && idx + 1 < items.len() {
@@ -2697,7 +2704,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                         ly -= pill_h + 3.0;
                     }
                     let pill = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
-                    let bg = pt::mix(col.elevated, base_c, if dark { 0.16 } else { 0.10 });
+                    let bg = pt::mix(col.elevated, base_c, v637_vbar_pill_mix_k(dark));
                     pt::glow(p, pill, 6, base_c, if dark { 0.26 } else { 0.14 }, 7);
                     fill_box(p, pill, CornerRadius::same(6), bg);
                     p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0, pt::a(base_c, if dark { 0.54 } else { 0.44 })), StrokeKind::Inside);
@@ -2939,8 +2946,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     Pos2::new(tip_cx + 3.2, bub.max.y - 0.5),
                     Pos2::new(tip_cx, bub.max.y + 3.2),
                 ];
-                p.add(egui::Shape::convex_polygon(tri, pt::a(pt::mix(col.elevated, r.color, if dark { 0.16 } else { 0.10 }), ba), Stroke::NONE));
-                let bbg = pt::mix(col.elevated, r.color, if dark { 0.16 } else { 0.10 });
+                p.add(egui::Shape::convex_polygon(tri, pt::a(pt::mix(col.elevated, r.color, v637_vbar_pill_mix_k(dark)), ba), Stroke::NONE));
+                let bbg = pt::mix(col.elevated, r.color, v637_vbar_pill_mix_k(dark));
                 pt::glow(p, bub, 5, r.color, (if dark { 0.26 } else { 0.14 }) * ba, 6);
                 fill_box(p, bub, CornerRadius::same(5), pt::mix(bbg, col.surface, 1.0 - ba));
                 // v0.2.604：气泡描边透明度走纯函数 v604_bubble_edge_a（常规有限输入逐位一致；非有限回落 0.52 / 0.42）。
@@ -5848,6 +5855,20 @@ fn v636_stat_label_mix_k(dark: bool) -> f32 {
 /// 用于 pt::mix(color/okc, Color32::WHITE, k)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v636_line_core_mix_k(dark: bool) -> f32 {
     if dark { 0.16f32 } else { 0.02f32 }
+}
+
+/// v0.2.637：读数条数值文字与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.30（0x3e99_999a）、浅色恒 0.45（0x3ee6_6666），与旧内联 `if dark { 0.30 } else { 0.45 }` 逐位一致，
+/// 用于 pt::mix(*vc, col.ink, k)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v637_stat_value_mix_k(dark: bool) -> f32 {
+    if dark { 0.30f32 } else { 0.45f32 }
+}
+
+/// v0.2.637：柱状图悬浮胶囊 / 气泡底色与元素色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.16（0x3e23_d70a）、浅色恒 0.10（0x3dcc_cccd），与旧内联 `if dark { 0.16 } else { 0.10 }` 逐位一致，
+/// 用于 pt::mix(col.elevated, base_c/r.color, k)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v637_vbar_pill_mix_k(dark: bool) -> f32 {
+    if dark { 0.16f32 } else { 0.10f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10464,6 +10485,48 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v636_line_core_mix_k(true).to_bits(), 0x3e23_d70a);
             assert_eq!(v636_line_core_mix_k(false).to_bits(), 0x3ca3_d70a);
+        }
+    }
+
+    // ---- v0.2.637：读数条数值文字与 ink 混色权重抽离 v637_stat_value_mix_k ----
+    #[test]
+    fn v637_stat_value_mix_k_branches() {
+        use super::v637_stat_value_mix_k;
+        // 旧内联 `if dark { 0.30 } else { 0.45 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.30（0x3e99_999a）、浅色恒 0.45（0x3ee6_6666）。
+        assert_eq!(v637_stat_value_mix_k(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v637_stat_value_mix_k(false).to_bits(), 0x3ee6_6666);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.30 } else { 0.45 };
+            let got = v637_stat_value_mix_k(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v637_stat_value_mix_k(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v637_stat_value_mix_k(false).to_bits(), 0x3ee6_6666);
+        }
+    }
+
+    // ---- v0.2.637：柱状图悬浮胶囊 / 气泡混色权重抽离 v637_vbar_pill_mix_k ----
+    #[test]
+    fn v637_vbar_pill_mix_k_branches() {
+        use super::v637_vbar_pill_mix_k;
+        // 旧内联 `if dark { 0.16 } else { 0.10 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.16（0x3e23_d70a）、浅色恒 0.10（0x3dcc_cccd）。
+        assert_eq!(v637_vbar_pill_mix_k(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v637_vbar_pill_mix_k(false).to_bits(), 0x3dcc_cccd);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.16 } else { 0.10 };
+            let got = v637_vbar_pill_mix_k(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v637_vbar_pill_mix_k(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v637_vbar_pill_mix_k(false).to_bits(), 0x3dcc_cccd);
         }
     }
 }

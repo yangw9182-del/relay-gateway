@@ -6,6 +6,13 @@
 //!   `if dark { 0.44 } else { 0.14 }`：深色恒 0.44（0x3ee1_47ae）、浅色恒 0.14（0x3e0f_5c29）（用于 pt::a(Color32::from_rgb(15, 23, 42), a)，逐位一致）；
 //!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
 //! - 新增测试 2 个 v636_mode_thumb_glow_a_branches / v636_mode_thumb_shadow_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 172 -> 174。
+//! v0.2.637：图表第一百四十一轮低风险打磨（复核 v0.2.636 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 胶囊 / 模式轨暗色投影透明度抽成纯函数 v637_pill_shadow_a（head_pill、hero 状态 / 号池 / 自检胶囊、traffic 与 ops 模式轨投影共 6 处调用点，含 `col.dark` 1 处），替换旧内联
+//!   `if dark { 0.34 } else { 0.10 }`：深色恒 0.34（0x3eae_147b）、浅色恒 0.10（0x3dcc_cccd）（用于 pt::a(Color32::from_rgb(15, 23, 42), a)，逐位一致）；
+//! - 模式轨外框描边透明度抽成纯函数 v637_mode_track_edge_a（traffic 与 ops 两处模式轨外框 pt::boxed 描边内，2 处调用点），替换旧内联
+//!   `if dark { 0.88 } else { 0.84 }`：深色恒 0.88（0x3f61_47ae）、浅色恒 0.84（0x3f57_0a3d）（用于 pt::a(col.border, a)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v637_pill_shadow_a_branches / v637_mode_track_edge_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 174 -> 176。
 //! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 明细列表行分隔线透明度抽成纯函数 v635_detail_sep_a（明细表每行底部分隔线内），替换旧内联 `pt::a(col.border, 0.30)` 中的字面量 0.30：
 //!   恒 0.30（0x3e99_999a），不读取任何输入（与旧内联逐位一致）；
@@ -964,7 +971,7 @@ fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y
     let r = Rect::from_min_size(Pos2::new(pill_x, y), Vec2::new(pill_w, 22.0));
     // v0.2.498：右上角计数胶囊（成功率 / 站点率 / OpenAI 兼容）启用烘焙贴图 grads.pct_pill（浮层底 + 琥珀柔光）+ 语义光晕。
     pt::glow(p, r, 11, fg, if col.dark { 0.20 } else { 0.14 }, 8);
-    pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if col.dark { 0.34 } else { 0.10 }));
+    pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(col.dark)));
     pt::paint_tex_cr(p, tex, r, CornerRadius::same(11), Stroke::new(1.0, pt::a(fg, 0.34)));
     pt::top_hl(p, r, 11, col.dark, 0.85);
     let show: String = match head_pill_plan(pill_w, tw) {
@@ -1213,7 +1220,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         // v0.2.497：状态胶囊恢复语义光晕 / 微投影 / 顶部高光 / 三层光晕圆点（晕 / 环 / 芯 / 白芯）。
         let okc = col.ok();
         pt::glow(p, pr, 11, okc, if dark { 0.22 } else { 0.16 }, 9);
-        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+        pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
         // v0.2.521：边框混色先在 rgb 上完成，再按同一线性权重还原 alpha（旧式把带 alpha 的 okc 送进 pt::mix 被 from_rgb 抹成不透明）。
         let st_a = if dark { 0.46 } else { 0.34 };
         let st_k = if dark { 0.24 } else { 0.36 };
@@ -1239,7 +1246,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         if bp_pill_w <= bp_avail && !bp_show.is_empty() {
             let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_pill_w, pill_h));
             pt::glow(p, pr, 11, col.accent, if dark { 0.20 } else { 0.14 }, 9);
-            pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+            pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
             // v0.2.521：同状态胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
             let bp_a = if dark { 0.38 } else { 0.28 };
             let bp_k = if dark { 0.30 } else { 0.40 };
@@ -1262,7 +1269,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 29.0, pill_h));
             let tc = if dark { tone.c500() } else { tone.c600() };
             pt::glow(p, pr, 11, tone.c500(), if dark { 0.20 } else { 0.14 }, 9);
-            pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+            pt::shadow(p, pr, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
             // v0.2.521：自检胶囊 —— 先在 rgb 上混色，再还原插值后的 alpha。
             let sp_a = if dark { 0.38 } else { 0.30 };
             let sp_k = if dark { 0.28 } else { 0.40 };
@@ -3523,6 +3530,20 @@ fn v636_mode_thumb_shadow_a(dark: bool) -> f32 {
     if dark { 0.44f32 } else { 0.14f32 }
 }
 
+/// v0.2.637：胶囊 / 模式轨暗色投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.34（0x3eae_147b）、浅色恒 0.10（0x3dcc_cccd），与旧内联 `if dark { 0.34 } else { 0.10 }` 逐位一致，
+/// 用于 pt::a(Color32::from_rgb(15, 23, 42), a)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v637_pill_shadow_a(dark: bool) -> f32 {
+    if dark { 0.34f32 } else { 0.10f32 }
+}
+
+/// v0.2.637：模式轨外框描边透明度（纯逻辑，便于单测）——
+/// 深色恒 0.88（0x3f61_47ae）、浅色恒 0.84（0x3f57_0a3d），与旧内联 `if dark { 0.88 } else { 0.84 }` 逐位一致，
+/// 用于 pt::a(col.border, a)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v637_mode_track_edge_a(dark: bool) -> f32 {
+    if dark { 0.88f32 } else { 0.84f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3796,10 +3817,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let mtop = if two_row { r.min.y + 35.0 } else { r.min.y };
     // v0.2.511：极窄卡（宽 < m_total）模式轨道不再向左越出内容区起边，贴左缘排布并交给裁剪兜底。
     let mtrack = Rect::from_min_size(Pos2::new((r.max.x - m_total).max(r.min.x + 2.0), mtop), Vec2::new(m_total, 30.0));
-    pt::shadow(p, mtrack, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+    pt::shadow(p, mtrack, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
     p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
     p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
-    pt::boxed(p, mtrack, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.88 } else { 0.84 })));
+    pt::boxed(p, mtrack, 9, track_fill, Stroke::new(1.0, pt::a(col.border, v637_mode_track_edge_a(dark))));
     let m_widths: Vec<f32> = modes.iter().map(|(_, label)| pt::tw(p, label, &mf) + 16.0).collect();
     let m_act = modes.iter().position(|(mid, _)| mode == *mid).unwrap_or(0);
     let mut m_tx = mtrack.min.x + m_inset;
@@ -4780,11 +4801,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let head_h = if two_row { 66.0 } else { 36.0 };
     let mleft = mode_track_left(r.min.x, r.max.x, pill_w, m_total, two_row);
     let mtrack = Rect::from_min_size(Pos2::new(mleft, mtop), Vec2::new(m_total, 30.0));
-    pt::shadow(p, mtrack, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.34 } else { 0.10 }));
+    pt::shadow(p, mtrack, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
     // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（与流量卡 / 页头预设分段一致）。
     p.hline(egui::Rangef::new(mtrack.min.x + 11.0, mtrack.max.x - 11.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
     p.hline(egui::Rangef::new(mtrack.min.x + 11.0, mtrack.max.x - 11.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
-    pt::boxed(p, mtrack, 11, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.88 } else { 0.84 })));
+    pt::boxed(p, mtrack, 11, track_fill, Stroke::new(1.0, pt::a(col.border, v637_mode_track_edge_a(dark))));
     let m_widths: Vec<f32> = modes.iter().map(|(_, label)| pt::tw(p, label, &mf) + 16.0).collect();
     let m_act = modes.iter().position(|(mid, _)| mode == *mid).unwrap_or(0);
     let mut m_tx = mtrack.min.x + m_inset;
@@ -9653,6 +9674,48 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v636_mode_thumb_shadow_a(true).to_bits(), 0x3ee1_47ae);
             assert_eq!(v636_mode_thumb_shadow_a(false).to_bits(), 0x3e0f_5c29);
+        }
+    }
+
+    // ---- v0.2.637：胶囊 / 模式轨暗色投影透明度抽离 v637_pill_shadow_a ----
+    #[test]
+    fn v637_pill_shadow_a_branches() {
+        use super::v637_pill_shadow_a;
+        // 旧内联 `if dark { 0.34 } else { 0.10 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.34（0x3eae_147b）、浅色恒 0.10（0x3dcc_cccd）。
+        assert_eq!(v637_pill_shadow_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v637_pill_shadow_a(false).to_bits(), 0x3dcc_cccd);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.34 } else { 0.10 };
+            let got = v637_pill_shadow_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v637_pill_shadow_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v637_pill_shadow_a(false).to_bits(), 0x3dcc_cccd);
+        }
+    }
+
+    // ---- v0.2.637：模式轨外框描边透明度抽离 v637_mode_track_edge_a ----
+    #[test]
+    fn v637_mode_track_edge_a_branches() {
+        use super::v637_mode_track_edge_a;
+        // 旧内联 `if dark { 0.88 } else { 0.84 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.88（0x3f61_47ae）、浅色恒 0.84（0x3f57_0a3d）。
+        assert_eq!(v637_mode_track_edge_a(true).to_bits(), 0x3f61_47ae);
+        assert_eq!(v637_mode_track_edge_a(false).to_bits(), 0x3f57_0a3d);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.88 } else { 0.84 };
+            let got = v637_mode_track_edge_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v637_mode_track_edge_a(true).to_bits(), 0x3f61_47ae);
+            assert_eq!(v637_mode_track_edge_a(false).to_bits(), 0x3f57_0a3d);
         }
     }
 }

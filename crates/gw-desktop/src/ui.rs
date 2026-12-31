@@ -101,6 +101,7 @@
 //! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 空态卡（empty_hint）顶部玻璃受光白 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v634_empty_sheen_a`：深色 0.070 / 浅色 0.66 常量；空态卡左上强调色余光混比（f32，作为 `glass_corner_grad` 的淡染入参）抽为纯函数 `v634_empty_corner_f`：深色 0.085 / 浅色 0.055 常量（均无缓动），按旧内联逐位一致。
 //! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 内嵌玻璃面板底部受光白 alpha（f32，作为 `glass_bottom_lit(..., Color32::WHITE, ...)` 的 alpha 入参，6 处调用）抽为纯函数 `v636_glass_bottom_f`：深色 0.050 / 浅色 0.0 常量；卡片顶部强调色玻璃受光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_card_sheen_accent_f`：深色 0.070 / 浅色 0.060 常量（均无缓动，按旧内联逐位一致；to_bits：v636_glass_bottom_f true → 0x3d4c_cccd、false → 0x0000_0000；v636_card_sheen_accent_f true → 0x3d8f_5c29、false → 0x3d75_c28f）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（1 处，2026-12-31）— 卡片顶部玻璃受光（glass_sheen）白色 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v633_card_sheen_a`：深色 0.075 / 浅色 0.72 常量（无缓动），按旧内联 `if dark { 0.075 } else { 0.72 }` 逐位一致（to_bits：dark=true 为 0x3d99_999a；dark=false 为 0x3f38_51ec）；入参仅 bool，无非有限输入；定义第 6887 行、调用点第 3149 行（1 处）、测试 `v633_card_sheen_a_branches` 第 16590 行（fn 第 16591 行）（mod tests 末尾，新增 1 个 #[test]，87 为 88）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参，3 处调用）抽为纯函数 637_focus_ring_a：深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）；聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参，5 处调用）抽为纯函数 637_focus_ring2_a：深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。两函数共用测试 637_focus_ring_a_branches（mod tests 末尾），沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -2021,7 +2022,7 @@ impl NativeApp {
         }
         let mhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_max").with("hv"), rxm.hovered() || rxm.is_pointer_button_down_on(), 0.12);
         if mhv > 0.001 {
-            p.rect_filled(xmr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * mhv));
+            p.rect_filled(xmr, CornerRadius::same(7), pt::a(col.ink, v637_focus_ring2_a(dark) * mhv));
         }
         pt::icon(
             &p,
@@ -2044,7 +2045,7 @@ impl NativeApp {
         }
         let nhv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_win_min").with("hv"), rxn.hovered() || rxn.is_pointer_button_down_on(), 0.12);
         if nhv > 0.001 {
-            p.rect_filled(xnr, CornerRadius::same(7), pt::a(col.ink, if dark { 0.09 } else { 0.06 } * nhv));
+            p.rect_filled(xnr, CornerRadius::same(7), pt::a(col.ink, v637_focus_ring2_a(dark) * nhv));
         }
         pt::icon(
             &p,
@@ -5235,8 +5236,8 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
         Stroke::new(1.0, pt::a(col.ink, if dark { 0.10 } else { 0.05 })),
     );
     if focused {
-        p.rect_stroke(rect.expand(1.5), CornerRadius::same(12), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
-        p.rect_stroke(rect.expand(3.0), CornerRadius::same(13), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(1.5), CornerRadius::same(12), Stroke::new(2.0, pt::a(col.accent, v637_focus_ring_a(dark))), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(3.0), CornerRadius::same(13), Stroke::new(1.0, pt::a(col.accent, v637_focus_ring2_a(dark))), StrokeKind::Inside);
     }
     // v0.2.510：底缘渐隐强调受光线（聚焦 / 悬停淡入比例，中段亮两端隐），搜索框与下拉控件共享同一玻璃底面语言。
     {
@@ -5375,8 +5376,8 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
         Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
     );
     if focused {
-        p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.20 } else { 0.13 })), StrokeKind::Inside);
-        p.rect_stroke(rect.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, if dark { 0.09 } else { 0.06 })), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, v637_focus_ring_a(dark))), StrokeKind::Inside);
+        p.rect_stroke(rect.expand(3.0), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, v637_focus_ring2_a(dark))), StrokeKind::Inside);
     }
     let pad_y = if h >= 30.0 { 5.0 } else { 3.0 };
     let edit_rect = Rect::from_min_max(Pos2::new(rect.min.x + 9.0, rect.min.y + 1.0), Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0));
@@ -5458,8 +5459,8 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         // v0.2.626：多行文本域聚焦描边强调色 alpha 走纯函数 v626_ta_foc_ring_f（常规逐位一致，非有限回落 0）。
         ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, v626_ta_foc_ring_f(foc))), StrokeKind::Inside);
         if foc > 0.02 {
-            ui.painter().rect_stroke(fr.expand(1.5 * foc), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, (if dark { 0.20 } else { 0.13 }) * foc)), StrokeKind::Inside);
-            ui.painter().rect_stroke(fr.expand(3.0 * foc), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, (if dark { 0.09 } else { 0.06 }) * foc)), StrokeKind::Inside);
+            ui.painter().rect_stroke(fr.expand(1.5 * foc), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, (v637_focus_ring_a(dark)) * foc)), StrokeKind::Inside);
+            ui.painter().rect_stroke(fr.expand(3.0 * foc), CornerRadius::same(12), Stroke::new(1.0, pt::a(col.accent, (v637_focus_ring2_a(dark)) * foc)), StrokeKind::Inside);
         }
         // v0.2.510：多行文本域聚焦时底缘补渐隐强调受光线，与单行输入框 / 搜索框聚焦语言一致。
         if fr.width() > 36.0 {
@@ -13252,6 +13253,20 @@ fn validate_config(p: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// v0.2.637：聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参）——
+/// 深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致
+/// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）。入参仅 bool，无非有限输入。
+fn v637_focus_ring_a(dark: bool) -> f32 {
+    if dark { 0.20_f32 } else { 0.13_f32 }
+}
+
+/// v0.2.637：聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参）——
+/// 深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致
+/// （to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。入参仅 bool，无非有限输入。
+fn v637_focus_ring2_a(dark: bool) -> f32 {
+    if dark { 0.09_f32 } else { 0.06_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16675,5 +16690,26 @@ mod tests {
         assert!(v636_glass_bottom_f(false).is_finite());
         assert!(v636_card_sheen_accent_f(true).is_finite());
         assert!(v636_card_sheen_accent_f(false).is_finite());
+    }
+
+    #[test]
+    fn v637_focus_ring_a_branches() {
+        use super::{v637_focus_ring2_a, v637_focus_ring_a};
+        // v0.2.637：聚焦外环强调色内描边 alpha，与旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits）。
+        assert_eq!(v637_focus_ring_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v637_focus_ring_a(false).to_bits(), 0x3e05_1eb8);
+        // v0.2.637：聚焦外环次描边 / 提示条悬停底墨色 alpha，与旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits）。
+        assert_eq!(v637_focus_ring2_a(true).to_bits(), 0x3db8_51ec);
+        assert_eq!(v637_focus_ring2_a(false).to_bits(), 0x3d75_c28f);
+        for &dark in &[true, false] {
+            let old_ring = if dark { 0.20_f32 } else { 0.13_f32 };
+            assert_eq!(v637_focus_ring_a(dark).to_bits(), old_ring.to_bits());
+            let old_ring2 = if dark { 0.09_f32 } else { 0.06_f32 };
+            assert_eq!(v637_focus_ring2_a(dark).to_bits(), old_ring2.to_bits());
+        }
+        assert!(v637_focus_ring_a(true).is_finite());
+        assert!(v637_focus_ring_a(false).is_finite());
+        assert!(v637_focus_ring2_a(true).is_finite());
+        assert!(v637_focus_ring2_a(false).is_finite());
     }
 }

@@ -120,6 +120,10 @@
 //! 任一来源为真（冷却截止非 0 / 限速截止非 0 / 模型黑名单非空 / 连续失败计数 > 0）即 `true`，全清除态为 `false`；
 //! 纯比较 + 布尔运算，不参与算术，全范围（含 `u64::MAX` / `u32::MAX`）无溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v635_penalty_state_any_branches`，覆盖四个来源各自单独触发、全零清除态、`u64::MAX` / `u32::MAX` 边界并与旧内联式对照，测试数 63 -> 64。
+//! - v0.2.637：`AcctState::apply_penalty` 的 `ErrKind::FakeSuccess` 分支冷却阈值判定 `cf >= 2`（连续失败计数达到 2 即施加上游假成功冷却）抽成纯函数
+//! `v637_fake_success_cools(consec_fail: u32) -> bool`（定义 L427，调用 L786，位于 `apply_penalty` 内且仅替换 `if cf >= 2` 阈值本身，锁 / 原子 `load` / 分支与 `fetch_max` 顺序不变）；
+//! `0..=1` → `false`（不冷却），`2..=u32::MAX`（含 `u32::MAX - 1` / `u32::MAX`）→ `true`；纯 `u32` 比较，不参与算术、无溢出、无 panic、无非有限值路径，与旧内联式 `cf >= 2` 逐位一致；
+//! 新增单测 `v637_fake_success_cools_branches_match_inline_and_edges`，覆盖 0 / 1 / 2 / 3 / 4 / `u32::MAX - 1` / `u32::MAX` 手工期望、`0..=8` 循环对照、旧分支 `f && cf >= 2` 组合表对照，测试数 96 -> 97。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -412,6 +416,17 @@ fn v635_penalty_state_any(
 ) -> bool {
     // v0.2.635：四个惩罚来源任一非清除态即算带惩罚。
     cool_until != 0 || rate_until != 0 || !model_bad_empty || consec_fail > 0
+}
+
+/// v0.2.637：`AcctState::apply_penalty` 的 `ErrKind::FakeSuccess` 冷却阈值判定（纯函数）。
+///
+/// 与旧内联式 `cf >= 2` 逐位一致：
+/// - `consec_fail`（饱和自增后的连续失败计数）`< 2` 即 `0` / `1` → `false`（本次假成功不施加冷却）；
+/// - `consec_fail >= 2`（含恰等 2、3 / 4 及 `u32::MAX - 1` / `u32::MAX`）→ `true`（施加上游假成功冷却）。
+/// 纯 `u32` 比较，不参与算术，无溢出、无回绕、无 panic、无非有限值（NaN/Inf）路径。
+fn v637_fake_success_cools(consec_fail: u32) -> bool {
+    // v0.2.637：连续失败满 2 次起对假成功施加冷却。
+    consec_fail >= 2
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -767,7 +782,8 @@ impl AcctState {
             }
             gw_core::ErrKind::FakeSuccess => {
                 // 假成功（200 + 登录页/错误壳）：站点坏了，别把它当可用站。
-                if cf >= 2 {
+                // v0.2.637：假成功冷却阈值判定走纯函数 v637_fake_success_cools（逐位一致）。
+                if v637_fake_success_cools(cf) {
                     self.cool_until
                         .fetch_max(now.saturating_add(ttl::AUTH_COOL.saturating_mul(1000)), Ordering::Relaxed);
                 }
@@ -3542,5 +3558,63 @@ mod tests {
             }
         }
         assert_eq!(cleared, 4);
+    }
+
+    // ---- v0.2.637：apply_penalty FakeSuccess 冷却阈值 cf >= 2 抽离 v637_fake_success_cools ----
+    #[test]
+    fn v637_fake_success_cools_branches_match_inline_and_edges() {
+        use super::v637_fake_success_cools;
+
+        // 手算：0 / 1 不冷却，2 起（含恰等）冷却。
+        assert!(!v637_fake_success_cools(0));
+        assert!(!v637_fake_success_cools(1));
+        assert!(v637_fake_success_cools(2));
+        assert!(v637_fake_success_cools(3));
+        assert!(v637_fake_success_cools(4));
+        // u32 边界：u32::MAX - 1 与 u32::MAX 均冷却，不回绕成小值。
+        assert_eq!(u32::MAX, 4_294_967_295);
+        assert!(v637_fake_success_cools(u32::MAX - 1));
+        assert!(v637_fake_success_cools(u32::MAX));
+        assert!(!v637_fake_success_cools(0));
+        // 边界候选值逐个对照旧内联式 `cf >= 2`（7 组）。
+        let vals = [0u32, 1, 2, 3, 4, u32::MAX - 1, u32::MAX];
+        let mut cases = 0usize;
+        for cf in vals {
+            let old = cf >= 2;
+            assert_eq!(v637_fake_success_cools(cf), old, "cf={cf}");
+            cases += 1;
+        }
+        assert_eq!(cases, 7);
+        // 连续区间 0..=8 循环对照：仅 0/1 为 false，2..=8 共 7 个触发冷却。
+        let mut cooled_low = 0usize;
+        for cf in 0u32..=8 {
+            let old = cf >= 2;
+            assert_eq!(v637_fake_success_cools(cf), old, "cf={cf}");
+            if v637_fake_success_cools(cf) {
+                cooled_low += 1;
+            }
+        }
+        assert_eq!(cooled_low, 7);
+        // 旧分支对照：(fake_success, cf) 组合，仅 fake_success 且 cf >= 2 的 3 组进入冷却。
+        let rows: [(bool, u32); 8] = [
+            (true, 0),
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (false, 1),
+            (false, 2),
+            (false, u32::MAX),
+            (true, u32::MAX),
+        ];
+        let mut cooled = 0usize;
+        for &(fake, cf) in &rows {
+            let old = fake && cf >= 2;
+            let new = fake && v637_fake_success_cools(cf);
+            assert_eq!(new, old);
+            if new {
+                cooled += 1;
+            }
+        }
+        assert_eq!(cooled, 3);
     }
 }

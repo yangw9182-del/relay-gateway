@@ -289,13 +289,30 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        // 不走 cmd /C start：cmd 会把授权 URL 里的 `&` 当成命令分隔符，导致
-        // Trae/Qoder/CodeArts 等带多参数的 OAuth 授权地址被截断，浏览器落到错误页。
-        // 直接用 explorer.exe 以 URL 协议打开，参数原样传给 ShellExecute，不做命令行再解析。
-        std::process::Command::new("explorer.exe")
-            .arg(u)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // v0.2.637：不再用 explorer.exe 传 URL（本机实测：explorer.exe <url> 只会聚焦/弹出
+        // 文件资源管理器窗口，不会打开默认浏览器，导致点「登录」「打开验证页」「打开 Web 面板」
+        // 打开的是文件管理器）。改为直接调 ShellExecuteW 走系统 URL 协议关联（UserChoice
+        // ProgId），URL 原样作为 lpFile 传入，不经过 cmd 解析，`&` 与 `%` 都不会被截断。
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let verb = wide("open");
+        let file = wide(u);
+        let r = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (r as isize) <= 32 {
+            return Err(format!("无法打开默认浏览器（ShellExecuteW 返回 {}）", r as isize));
+        }
     }
     #[cfg(not(windows))]
     {
