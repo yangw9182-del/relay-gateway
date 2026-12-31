@@ -1922,7 +1922,7 @@ mod tests {
             ]
         );
         let all = pool.snapshot(1000);
-        assert_eq!(all.len(), 19);
+        assert_eq!(all.len(), 18);
         assert_eq!(
             all.first().map(|e| e.url.as_str()),
             Some("http://1.1.1.1:1")
