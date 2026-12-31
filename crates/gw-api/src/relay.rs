@@ -129,6 +129,10 @@
 //! 403（FORBIDDEN）→ true；其余 4xx（400 / 401 / 404 / 408 / 429）与 1xx / 3xx（0 / 100 / 199 / 300 / 399）→ false；
 //! 纯 `u16` 范围比较，不参与算术、无溢出、无 panic、无非有限值路径，与旧内联式逐位一致（502/503/504 已含于 5xx，冗余或保持原式）；
 //! 新增单测 `v631_soft_fail_status_branches`（`#[test]` 6648，函数 6649），测试数 91 -> 92。
+//! - v0.2.632：`relay_any` 重试循环里的尝试上限判定 `attempts.len() >= 3`
+//! 抽成纯函数 `v632_retry_attempts_capped(len: usize) -> bool`：`len >= 3`（恰等 3 或更大，含 `usize::MAX`）→ `true`（达到 3 次尝试即停止重试），
+//! `0..=2` → `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `attempts.len() >= 3` 逐位一致；
+//! 新增单测 `v632_retry_attempts_capped_branches`，覆盖 0 / 1 / 2 / 3 / 4 / `usize::MAX` 边界并与旧内联式及旧内联重试循环对照，测试数 123 -> 124。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -605,6 +609,15 @@ fn v630_usage_has_any(pt: u64, ct: u64, tt: u64) -> bool {
 fn v631_soft_fail_status(code: u16) -> bool {
     // v0.2.631：5xx 或 403 视为软失败可回退，其余（含 2xx）不回退。
     (500..=599).contains(&code) || code == 403
+}
+
+/// v0.2.632：`relay_any` 重试循环里的尝试上限判定 `attempts.len() >= 3` 抽成纯函数。
+/// `len >= 3`（恰等 3 或更大，含 `usize::MAX`）→ `true`（已达 3 次尝试上限，跳出重试循环）；
+/// `0..=2` → `false`。纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，
+/// 与旧内联式 `attempts.len() >= 3` 逐位一致。
+fn v632_retry_attempts_capped(len: usize) -> bool {
+    // v0.2.632：尝试次数达到 3 次即视为已封顶。
+    len >= 3
 }
 
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
@@ -2645,7 +2658,8 @@ pub async fn relay_any(
                             continue;
                         }
                     }
-                    if attempts.len() >= 3 {
+                    // v0.2.632：尝试上限判定走纯函数 v632_retry_attempts_capped（逐位一致）。
+                    if v632_retry_attempts_capped(attempts.len()) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -6744,5 +6758,62 @@ mod tests {
         }
         assert_eq!(new_n, 5);
         assert_eq!(new_n, old_n);
+    }
+
+    // ---- v0.2.632：relay_any 重试尝试上限判定抽离 v632_retry_attempts_capped ----
+    #[test]
+    fn v632_retry_attempts_capped_branches() {
+        use super::v632_retry_attempts_capped;
+
+        // 常规：0 / 1 / 2 次尝试未达到上限，3 次起视为封顶。
+        assert!(!v632_retry_attempts_capped(0));
+        assert!(!v632_retry_attempts_capped(1));
+        assert!(!v632_retry_attempts_capped(2));
+        assert!(v632_retry_attempts_capped(3));
+        assert!(v632_retry_attempts_capped(4));
+        assert!(v632_retry_attempts_capped(100));
+        // 位宽边界：u8::MAX=255 / u16::MAX=65535 / u32::MAX=4294967295 均大于 3；usize::MAX 不回绕且为 true。
+        assert!(v632_retry_attempts_capped(u8::MAX as usize));
+        assert!(v632_retry_attempts_capped(u32::MAX as usize));
+        assert!(v632_retry_attempts_capped(usize::MAX - 1));
+        assert!(v632_retry_attempts_capped(usize::MAX));
+        // 逐例对照旧内联式 `attempts.len() >= 3`。
+        for &len in &[
+            0usize,
+            1,
+            2,
+            3,
+            4,
+            5,
+            10,
+            100,
+            255,
+            256,
+            65_535,
+            65_536,
+            u32::MAX as usize,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let old = len >= 3;
+            assert_eq!(v632_retry_attempts_capped(len), old, "len={len}");
+        }
+        // 旧内联循环对照：模拟 relay_any 里 5 次可重试失败，第 3 次尝试后即 break。
+        let mut new_rounds = 0usize;
+        let mut old_rounds = 0usize;
+        for _ in 0..5 {
+            if v632_retry_attempts_capped(new_rounds) {
+                break;
+            }
+            new_rounds += 1;
+            if old_rounds >= 3 {
+                break;
+            }
+            old_rounds += 1;
+        }
+        assert_eq!(new_rounds, 3);
+        assert_eq!(new_rounds, old_rounds);
+        assert!(v632_retry_attempts_capped(new_rounds));
+        assert!(!v632_retry_attempts_capped(new_rounds - 1));
     }
 }

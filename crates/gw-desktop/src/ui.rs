@@ -97,6 +97,7 @@
 //! - v0.2.629：低风险纯重构（1 处，2026-12-31）—— 信息芯片（信息卡悬停左侧强调刻度）柔光 alpha（f32，作为 `pt::glow(ui.painter(), kt, 1, col.accent, ..., 4)` 的 alpha 入参）抽为纯函数 `v629_kv_glow2_f`：深色基底 0.40 / 浅色基底 0.24 乘悬停缓动值 hv，按旧内联 `(if dark { 0.40 } else { 0.24 }) * hv` 逐位一致（to_bits：深 hv=0.0 → 0x0000_0000；深 0.1 → 0x3d23_d70b；浅 0.1 → 0x3cc4_9ba6；深 0.25 → 0x3dcc_cccd；浅 0.25 → 0x3d75_c28f；深 0.5 → 0x3e4c_cccd；浅 0.5 → 0x3df5_c28f；深 1.0 → 0x3ecc_cccd；浅 1.0 → 0x3e75_c28f；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX：深 0x7ecc_cccc / 浅 0x7e75_c28e，hv=f32::MIN：深 0xfecc_cccc / 浅 0xfe75_c28e，乘积仍有限，逐位一致）；定义第 6842 行、调用点第 4275 行（1 处）、测试 `v629_kv_glow2_f_branches` 第 16464 行（fn 第 16465 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v628_ta_hov_ga_f 现定义第 6820 行、调用点第 5482 行、测试第 16412/16413 行，v627_toggle_wash_f 现定义第 6798 行、调用点第 4021 行、测试第 16364/16365 行，v626_ta_foc_ring_f 现定义第 6778 行、调用点第 5450 行、测试第 16332/16333 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.631：低风险纯重构（1 处，2026-12-31）—— 页头标题下沿渐隐强调线起始端 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v631_header_accent_a`：深色 0.60 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.60 } else { 0.50 }` 逐位一致（to_bits：dark=true → 0x3f19_999a；dark=false → 0x3f00_0000）；入参仅 bool，无非有限输入；定义第 6872 行、调用点第 3072 行（1 处）、测试 `v631_header_accent_a_branches` 第 16547 行（fn 第 16548 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 单行文本输入框（text_input）聚焦柔光 alpha（f32，作为 `pt::glow(&p, rect, 9, col.accent, ..., 11)` 的 alpha 入参）抽为纯函数 `v630_glow_a`：深色 0.28 / 浅色 0.16 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.16 }` 逐位一致（to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e23_d70a）；入参仅 bool，无非有限输入；定义第 6864 行、调用点第 5339 行（1 处）、测试 `v630_glow_a_branches` 第 16525 行（fn 第 16526 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。复核上一轮 v629_kv_glow2_f 现定义第 6845 行、调用点第 4276 行、测试第 16476/16477 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 顶部搜索框聚焦外环强调色描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v632_search_focus_ring_a`：深色 0.22 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.14 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；定义第 6880 行、调用点第 2145 行（1 处）、测试 `v632_search_focus_ring_a_branches` 第 16569 行（fn 第 16570 行）（mod tests 末尾，新增 1 个 #[test]：86 → 87）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -2141,7 +2142,7 @@ impl NativeApp {
         pt::top_hl(&p, sr, 9, dark, 0.85);
         p.hline(egui::Rangef::new(sr.min.x + 9.0, sr.max.x - 9.0), sr.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
         if focused {
-            p.rect_stroke(sr.expand(2.0), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.22 } else { 0.14 })), StrokeKind::Inside);
+            p.rect_stroke(sr.expand(2.0), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, v632_search_focus_ring_a(dark))), StrokeKind::Inside);
         }
         pt::icon(&p, Rect::from_center_size(Pos2::new(sr.min.x + 15.0, cy), Vec2::splat(14.0)), Icon::Search, pt::mix(col.muted, col.accent, shv), 1.45);
         let kbd = "Ctrl+K";
@@ -6871,6 +6872,13 @@ fn v630_glow_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f19_999a；dark=false → 0x3f00_0000）。入参仅 bool，无非有限输入。
 fn v631_header_accent_a(dark: bool) -> f32 {
     if dark { 0.60_f32 } else { 0.50_f32 }
+}
+
+/// v0.2.632：顶部搜索框聚焦外环强调色描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色 0.22 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.14 }` 逐位一致
+/// （to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e0f_5c29）。入参仅 bool，无非有限输入。
+fn v632_search_focus_ring_a(dark: bool) -> f32 {
+    if dark { 0.22_f32 } else { 0.14_f32 }
 }
 
 /// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
@@ -16556,5 +16564,19 @@ mod tests {
         }
         assert!(v631_header_accent_a(true).is_finite());
         assert!(v631_header_accent_a(false).is_finite());
+    }
+
+    #[test]
+    fn v632_search_focus_ring_a_branches() {
+        use super::v632_search_focus_ring_a;
+        // v632_search_focus_ring_a：常量分支，与旧内联 `if dark { 0.22 } else { 0.14 }` 逐位一致（to_bits）。
+        assert_eq!(v632_search_focus_ring_a(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v632_search_focus_ring_a(false).to_bits(), 0x3e0f_5c29);
+        for &dark in &[true, false] {
+            let old = if dark { 0.22_f32 } else { 0.14_f32 };
+            assert_eq!(v632_search_focus_ring_a(dark).to_bits(), old.to_bits());
+        }
+        assert!(v632_search_focus_ring_a(true).is_finite());
+        assert!(v632_search_focus_ring_a(false).is_finite());
     }
 }

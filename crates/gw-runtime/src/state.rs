@@ -106,6 +106,10 @@
 //! 两维均在 `u32::MAX` 饱和不回绕，另一维原样不变；与旧内联式逐位一致；纯 `bool` 分支 + `u32` 饱和加，
 //! 不溢出、无 panic、无非有限值（NaN/Inf）路径；
 //! 新增单测 `v631_bucket_ok_or_fail_inc_branches`（`#[test]` 3241，函数 3242），测试数 60 -> 61。
+//! - v0.2.632：`State::push_call` 调用记录队列的逐出上界判定 `q.len() > 200`
+//! 抽成纯函数 `v632_call_queue_over_cap(len: usize) -> bool`：`len > 200`（严格大于，即 201 起至 `usize::MAX`）→ `true`（弹出最旧记录），
+//! `0..=200`（含恰等 200）→ `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `q.len() > 200` 逐位一致；
+//! 新增单测 `v632_call_queue_over_cap_branches`，覆盖 0 / 199 / 200 / 201 / 202 / `usize::MAX` 边界并与旧内联式及旧内联队列循环对照，测试数 61 -> 62。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -361,6 +365,15 @@ fn v631_bucket_ok_or_fail_inc(ok: bool, ok_n: u32, fail_n: u32) -> (u32, u32) {
     } else {
         (ok_n, fail_n.saturating_add(1))
     }
+}
+
+/// v0.2.632：`State::push_call` 调用记录队列的逐出上界判定 `q.len() > 200` 抽成纯函数。
+/// `len > 200`（严格大于，201 起至 `usize::MAX`）→ `true`（队列超限需 `pop_front` 弹出最旧记录）；
+/// `0..=200`（含恰等 200）→ `false`。纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，
+/// 与旧内联式 `q.len() > 200` 逐位一致。
+fn v632_call_queue_over_cap(len: usize) -> bool {
+    // v0.2.632：队列长度严格超过 200 才逐出最旧一条。
+    len > 200
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1130,7 +1143,8 @@ impl State {
     pub fn push_call(&self, rec: CallRecord) {
         let mut q = self.calls.lock();
         q.push_back(rec);
-        while q.len() > 200 {
+        // v0.2.632：逐出上界判定走纯函数 v632_call_queue_over_cap（逐位一致）。
+        while v632_call_queue_over_cap(q.len()) {
             q.pop_front();
         }
     }
@@ -3301,5 +3315,67 @@ mod tests {
         }
         assert_eq!((new_ok, new_fail), (5, 5));
         assert_eq!(new_ok + new_fail, seq.len() as u32);
+    }
+
+    // ---- v0.2.632：State::push_call 队列逐出上界判定抽离 v632_call_queue_over_cap ----
+    #[test]
+    fn v632_call_queue_over_cap_branches() {
+        use super::v632_call_queue_over_cap;
+
+        // 常规：0..=200（含恰等 200）未超限，201 起超限需逐出。
+        assert!(!v632_call_queue_over_cap(0));
+        assert!(!v632_call_queue_over_cap(1));
+        assert!(!v632_call_queue_over_cap(100));
+        assert!(!v632_call_queue_over_cap(198));
+        assert!(!v632_call_queue_over_cap(199));
+        assert!(!v632_call_queue_over_cap(200));
+        assert!(v632_call_queue_over_cap(201));
+        assert!(v632_call_queue_over_cap(202));
+        assert!(v632_call_queue_over_cap(1_000));
+        // 位宽边界：u16::MAX=65535 / u32::MAX=4294967295 均大于 200；usize::MAX 不回绕且为 true。
+        assert!(v632_call_queue_over_cap(u32::MAX as usize));
+        assert!(v632_call_queue_over_cap(usize::MAX - 1));
+        assert!(v632_call_queue_over_cap(usize::MAX));
+        // 逐例对照旧内联式 `q.len() > 200`。
+        for &len in &[
+            0usize,
+            1,
+            2,
+            10,
+            100,
+            198,
+            199,
+            200,
+            201,
+            202,
+            255,
+            256,
+            300,
+            65_535,
+            65_536,
+            u32::MAX as usize,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let old = len > 200;
+            assert_eq!(v632_call_queue_over_cap(len), old, "len={len}");
+        }
+        // 旧内联循环对照：模拟 push_call 推入 205 条记录后队列稳定在 200 条。
+        let total = 205usize;
+        let mut new_len = 0usize;
+        let mut old_len = 0usize;
+        for _ in 0..total {
+            new_len += 1;
+            while v632_call_queue_over_cap(new_len) {
+                new_len -= 1;
+            }
+            old_len += 1;
+            while old_len > 200 {
+                old_len -= 1;
+            }
+        }
+        assert_eq!(new_len, 200);
+        assert_eq!(new_len, old_len);
+        assert!(!v632_call_queue_over_cap(new_len));
     }
 }

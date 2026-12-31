@@ -139,6 +139,11 @@
 //! 返回 `false` 与 `v630_bad_until_cleared` 互补；`u64::MAX` 对任意 `now < u64::MAX` 为 true、`now = u64::MAX` 为 false；
 //! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `a.bad_until > now` 逐位一致；
 //! 新增单测 `v631_bad_until_active_branches`（`#[test]` 4368，函数 4369），累计 47 -> 48。
+//! - v0.2.632：`ProxyPool::bind_for` 复用已有账号绑定前的有效期判定 `*until > now`
+//! 抽成纯函数 `v632_bind_until_live(until: u64, now: u64) -> bool`：`until` 严格晚于 `now` → `true`（绑定仍有效可复用），
+//! `until <= now`（恰等 `now` / 已过期 / `0`）→ `false`；`until = u64::MAX` 对任意 `now < u64::MAX` 为 `true`、`now = u64::MAX` 为 `false`；
+//! 与 `v631_bad_until_active` 同式（`until > now`）；纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `*until > now` 逐位一致；
+//! 新增单测 `v632_bind_until_live_branches`，覆盖 0 / 恰等 / 过期 / `u64::MAX` 边界并与旧内联式及旧内联绑定循环对照，累计 48 -> 49。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -613,7 +618,8 @@ impl ProxyPool {
         {
             let b = self.binds.lock();
             if let Some((url, until)) = b.get(account) {
-                if *until > now {
+                // v0.2.632：绑定有效期判定走纯函数 v632_bind_until_live（逐位一致）。
+                if v632_bind_until_live(*until, now) {
                     if let Some(e) = self.entries.read().get(url) {
                         if e.usable(now) {
                             return Some(url.clone());
@@ -1556,6 +1562,15 @@ fn v630_bad_until_cleared(bad_until: u64, now: u64) -> bool {
 fn v631_bad_until_active(bad_until: u64, now: u64) -> bool {
     // v0.2.631：截止时刻严格晚于 now 即仍处于拉黑中。
     bad_until > now
+}
+
+/// v0.2.632：`ProxyPool::bind_for` 复用已有账号绑定前的有效期判定 `*until > now` 抽成纯函数。
+/// `until` 严格晚于 `now` → `true`（绑定仍在有效期内，可继续复用）；`until <= now`（恰等 `now` / 已过期 / `0`）→ `false`；
+/// `until = u64::MAX` 对任意 `now < u64::MAX` 为 `true`、`now = u64::MAX` 时为 `false`。
+/// 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `*until > now` 逐位一致。
+fn v632_bind_until_live(until: u64, now: u64) -> bool {
+    // v0.2.632：绑定截止时刻严格晚于 now 才仍有效可复用。
+    until > now
 }
 
 fn now_secs() -> u64 {
@@ -4431,5 +4446,59 @@ mod tests {
         ] {
             assert!(v631_bad_until_active(bad_until, now) ^ super::v630_bad_until_cleared(bad_until, now));
         }
+    }
+
+    // ---- v0.2.632：bind_for 绑定有效期判定抽离 v632_bind_until_live ----
+    #[test]
+    fn v632_bind_until_live_branches() {
+        use super::v632_bind_until_live;
+
+        // 常规：截止时刻严格晚于 now 才有效。
+        assert!(v632_bind_until_live(101, 100));
+        assert!(v632_bind_until_live(1, 0));
+        assert!(v632_bind_until_live(1_800, 1_500));
+        assert!(!v632_bind_until_live(99, 100));
+        assert!(!v632_bind_until_live(100, 100));
+        assert!(!v632_bind_until_live(0, 0));
+        assert!(!v632_bind_until_live(0, 1));
+        assert!(!v632_bind_until_live(0, u64::MAX));
+        // u64 边界：u64::MAX 仅对 now < u64::MAX 为 true，now = u64::MAX 时 false。
+        assert!(v632_bind_until_live(u64::MAX, 0));
+        assert!(v632_bind_until_live(u64::MAX, u64::MAX - 1));
+        assert!(!v632_bind_until_live(u64::MAX, u64::MAX));
+        assert!(!v632_bind_until_live(u64::MAX - 1, u64::MAX));
+        // 逐例对照旧内联式 `*until > now`。
+        for &(until, now) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, u64::MAX),
+            (1, 0),
+            (99, 100),
+            (100, 100),
+            (100, 101),
+            (101, 100),
+            (1_800, 1_500),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 0),
+        ] {
+            let old = until > now;
+            assert_eq!(v632_bind_until_live(until, now), old, "until={until} now={now}");
+        }
+        // 旧内联循环对照：模拟 bind_for 在 now 推进时统计仍有效的绑定条数。
+        let rows = [(0u64, 100u64), (100, 100), (101, 100), (u64::MAX, 100), (u64::MAX, u64::MAX)];
+        let mut new_live = 0usize;
+        let mut old_live = 0usize;
+        for &(until, now) in &rows {
+            if v632_bind_until_live(until, now) {
+                new_live += 1;
+            }
+            if until > now {
+                old_live += 1;
+            }
+        }
+        assert_eq!(new_live, 2);
+        assert_eq!(new_live, old_live);
     }
 }

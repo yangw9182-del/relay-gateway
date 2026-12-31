@@ -91,6 +91,7 @@
 //! - v0.2.629：低风险纯重构（1 处，2026-12-31）—— 概览链接（ovmods::extra::link）文字向墨色轻压混比（f32，作为 `pt::mix(..., col.ink, ...)` 的混比入参）抽为纯函数 `v629_link_text_press_f`：固定基底 0.22 乘按压缓动值 lprs，按旧内联 `0.22 * lprs` 逐位一致（to_bits：lprs=0.0 → 0x0000_0000；0.1 → 0x3cb4_3958；0.25 → 0x3d61_47ae；0.5 → 0x3de1_47ae；0.7 → 0x3e1d_b22d；0.999 → 0x3e61_0e02；1.0 → 0x3e61_47ae；−0.0 保持旧式 0x8000_0000 符号位；有限极值 lprs=f32::MAX → 0x7e61_47ad / lprs=f32::MIN → 0xfe61_47ad，lprs=f32::MIN_POSITIVE → 0x001c_28f6，乘积仍有限，逐位一致）；定义第 3535 行、调用点第 307 行（1 处）、测试 `v629_link_text_press_f_branches` 第 6591 行（fn 第 6592 行）（mod tests 末尾，新增 1 个 #[test]：82 → 83）。常规有限输入逐位一致、退化输入有意加固：lprs 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v628_fail_name_mix_f 现定义第 3525 行、调用点第 1444 行、测试第 6575/6576 行，v627_fail_gk_f 现定义第 3503 行、调用点第 1176 行、测试第 6543/6544 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.631：低风险纯重构（1 处，2026-12-31）—— 概览卡片说明文字前强调色刻度填充 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v631_ov_tick_a`：深色 0.78 / 浅色 0.66 常量（无缓动），按旧内联 `if dark { 0.78 } else { 0.66 }` 逐位一致（to_bits：dark=true → 0x3f47_ae14；dark=false → 0x3f28_f5c3）；入参仅 bool，无非有限输入；定义第 3563 行、调用点第 248 行（1 处）、测试 `v631_ov_tick_a_branches` 第 6655 行（fn 第 6656 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 环形图例每行底部迷你占比条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v630_ring_track_a`：深色 0.085 / 浅色 0.060 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致（to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d75_c28f）；入参仅 bool，无非有限输入；定义第 3555 行、调用点第 485 行（1 处）、测试 `v630_ring_track_a_branches` 第 6633 行（fn 第 6634 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。复核上一轮 v629_link_text_press_f 现定义第 3538 行、调用点第 308 行、测试第 6602/6603 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注「今日进度」迷你进度条底轨顶部发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v632_ck_bar_top_a`：深色 0.22 / 浅色 0.08 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.08 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3da3_d70a）；入参仅 bool，无非有限输入；定义第 3571 行、调用点第 1645 行（1 处）、测试 `v632_ck_bar_top_a_branches` 第 6677 行（fn 第 6678 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1641,7 +1642,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     if sites > 0.0 && bar_w >= 28.0 && nx + 10.0 < bar_x0 {
         let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_w, 5.0));
         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.11 } else { 0.075 }));
-        p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, if dark { 0.22 } else { 0.08 })));
+        p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, v632_ck_bar_top_a(dark))));
         // v0.2.515：轨道补细描边，与运维表健康度迷你条 / 输入框内描边同一玻璃语言，浅色下轨道边界更清晰。
         p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, if dark { 0.58 } else { 0.50 })), StrokeKind::Inside);
         // v0.2.576：进度条占比走纯函数 v576_ck_frac（常规与 `(ok_today / sites).clamp(0, 1)` 逐位一致，非有限 / 站点 ≤ 0 归 0）。
@@ -3562,6 +3563,13 @@ fn v630_ring_track_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f47_ae14；dark=false → 0x3f28_f5c3）。入参仅 bool，无非有限输入。
 fn v631_ov_tick_a(dark: bool) -> f32 {
     if dark { 0.78_f32 } else { 0.66_f32 }
+}
+
+/// v0.2.632：签到概览脚注「今日进度」迷你进度条底轨顶部发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）——
+/// 深色 0.22 / 浅色 0.08 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.08 }` 逐位一致
+/// （to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3da3_d70a）。入参仅 bool，无非有限输入。
+fn v632_ck_bar_top_a(dark: bool) -> f32 {
+    if dark { 0.22_f32 } else { 0.08_f32 }
 }
 
 #[cfg(test)]
@@ -6664,5 +6672,19 @@ mod tests {
         }
         assert!(v631_ov_tick_a(true).is_finite());
         assert!(v631_ov_tick_a(false).is_finite());
+    }
+
+    #[test]
+    fn v632_ck_bar_top_a_branches() {
+        use super::v632_ck_bar_top_a;
+        // v632_ck_bar_top_a：常量分支，与旧内联 `if dark { 0.22 } else { 0.08 }` 逐位一致（to_bits）。
+        assert_eq!(v632_ck_bar_top_a(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v632_ck_bar_top_a(false).to_bits(), 0x3da3_d70a);
+        for &dark in &[true, false] {
+            let old = if dark { 0.22_f32 } else { 0.08_f32 };
+            assert_eq!(v632_ck_bar_top_a(dark).to_bits(), old.to_bits());
+        }
+        assert!(v632_ck_bar_top_a(true).is_finite());
+        assert!(v632_ck_bar_top_a(false).is_finite());
     }
 }

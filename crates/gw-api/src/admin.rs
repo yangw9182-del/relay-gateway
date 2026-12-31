@@ -140,6 +140,10 @@
 //! → true；空串 / 纯空白 / `http` / `https` / `HTTP` / `soc` / `sock` / 全角 `ｓｏｃｋｓ` / 首部带空白 / 尾部带空白或斜杠但前缀仍为 socks（`socks5 ` / `socks5/`）→ true，其余 → false；
 //! 纯 `&str` ASCII 小写化 + 前缀比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v631_scheme_is_socks_branches`（`#[test]` 11289，函数 11290），测试数 97 -> 98。
+//! - v0.2.632：`GET /api/checkin/manual`（`checkin_manual`）的手工签到清单容量上限判定 `out.len() >= 200`
+//! 抽成纯函数 `v632_checkin_manual_full(len: usize) -> bool`；`len >= 200`（含恰等 200 与 `usize::MAX`）→ `true`（满 200 条即停止收集），
+//! `0..=199` → `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `out.len() >= 200` 逐位一致；
+//! 新增单测 `v632_checkin_manual_full_branches`，覆盖 0 / 199 / 200 / 201 / `u32::MAX` / `usize::MAX` 边界并与旧内联式及旧内联容量循环对照，测试数 129 -> 130。
 
 use std::collections::HashMap;
 
@@ -603,6 +607,15 @@ fn v630_daily_ok(limit: u64, used: u64) -> bool {
 fn v631_scheme_is_socks(scheme: &str) -> bool {
     // v0.2.631：ASCII 忽略大小写后以 socks 为前缀视为 socks 出口。
     scheme.to_ascii_lowercase().starts_with("socks")
+}
+
+/// v0.2.632：`checkin_manual` 手工签到清单的容量上限判定 `out.len() >= 200` 抽成纯函数。
+/// `len >= 200`（恰等 200 或更大，含 `usize::MAX`）→ `true`（已达到 200 条上限，停止继续收集）；
+/// `0..=199` → `false`。纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，
+/// 与旧内联式 `out.len() >= 200` 逐位一致。
+fn v632_checkin_manual_full(len: usize) -> bool {
+    // v0.2.632：清单达到 200 条即视为已满。
+    len >= 200
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -2603,7 +2616,8 @@ pub async fn checkin_manual(State(ctx): State<Ctx>, headers: HeaderMap) -> Respo
             "reason": if gw_runtime::checkin::is_captcha(msg) { "打码失败" } else { "会话过期，需重新登录" },
             "msg": msg,
         }));
-        if out.len() >= 200 {
+        // v0.2.632：清单容量判定走纯函数 v632_checkin_manual_full（逐位一致）。
+        if v632_checkin_manual_full(out.len()) {
             break;
         }
     }
@@ -11359,5 +11373,71 @@ mod tests {
         }
         assert_eq!(socks_n, 4);
         assert_eq!(socks_n, old_socks_n);
+    }
+
+    // ---- v0.2.632：checkin_manual 清单容量上限判定抽离 v632_checkin_manual_full ----
+    #[test]
+    fn v632_checkin_manual_full_branches() {
+        use super::v632_checkin_manual_full;
+
+        // 常规：0..=199 未满，恰等 200 起视为已满。
+        assert!(!v632_checkin_manual_full(0));
+        assert!(!v632_checkin_manual_full(1));
+        assert!(!v632_checkin_manual_full(99));
+        assert!(!v632_checkin_manual_full(198));
+        assert!(!v632_checkin_manual_full(199));
+        assert!(v632_checkin_manual_full(200));
+        assert!(v632_checkin_manual_full(201));
+        assert!(v632_checkin_manual_full(1_000));
+        // 位宽边界：u16::MAX=65535 / u32::MAX=4294967295 均大于 200；usize::MAX 不回绕且为 true。
+        assert!(v632_checkin_manual_full(u32::MAX as usize));
+        assert!(v632_checkin_manual_full(usize::MAX - 1));
+        assert!(v632_checkin_manual_full(usize::MAX));
+        // 逐例对照旧内联式 `out.len() >= 200`。
+        for &len in &[
+            0usize,
+            1,
+            2,
+            10,
+            99,
+            100,
+            150,
+            197,
+            198,
+            199,
+            200,
+            201,
+            202,
+            255,
+            256,
+            300,
+            1_000,
+            65_535,
+            65_536,
+            u32::MAX as usize,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let old = len >= 200;
+            assert_eq!(v632_checkin_manual_full(len), old, "len={len}");
+        }
+        // 旧内联循环对照：模拟 checkin_manual 推入条目后满 200 即 break 的容量截断。
+        let total = 205usize;
+        let mut new_len = 0usize;
+        let mut old_len = 0usize;
+        for _ in 0..total {
+            if v632_checkin_manual_full(new_len) {
+                break;
+            }
+            new_len += 1;
+            if old_len >= 200 {
+                break;
+            }
+            old_len += 1;
+        }
+        assert_eq!(new_len, 200);
+        assert_eq!(new_len, old_len);
+        assert!(v632_checkin_manual_full(new_len));
+        assert!(!v632_checkin_manual_full(new_len - 1));
     }
 }
