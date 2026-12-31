@@ -11202,7 +11202,7 @@ mod tests {
         assert!(v646_empty_pill_shadow_a(false).is_finite());
         for dark in [true, false] {
             let got = v646_empty_pill_shadow_a(dark);
-            assert!(got >= 0.35f32 && got <= 0.4f32);
+            assert!(got >= 0.1f32 && got <= 0.36f32);
             let old: f32 = if dark { 0.36 } else { 0.1 };
             assert_eq!(got.to_bits(), old.to_bits());
             assert_eq!(v646_empty_pill_shadow_a(dark).to_bits(), v646_empty_pill_shadow_a(dark).to_bits());
@@ -11226,7 +11226,7 @@ mod tests {
         assert!(v646_empty_tile_shadow_a(false).is_finite());
         for dark in [true, false] {
             let got = v646_empty_tile_shadow_a(dark);
-            assert!(got >= 0.4f32 && got <= 0.45f32);
+            assert!(got >= 0.12f32 && got <= 0.42f32);
             let old: f32 = if dark { 0.42 } else { 0.12 };
             assert_eq!(got.to_bits(), old.to_bits());
             assert_eq!(v646_empty_tile_shadow_a(dark).to_bits(), v646_empty_tile_shadow_a(dark).to_bits());
@@ -11250,7 +11250,7 @@ mod tests {
         assert!(v646_empty_tile_grad_top_a(false).is_finite());
         for dark in [true, false] {
             let got = v646_empty_tile_grad_top_a(dark);
-            assert!(got >= 0.2f32 && got <= 0.25f32);
+            assert!(got >= 0.13f32 && got <= 0.22f32);
             let old: f32 = if dark { 0.22 } else { 0.13 };
             assert_eq!(got.to_bits(), old.to_bits());
             assert_eq!(v646_empty_tile_grad_top_a(dark).to_bits(), v646_empty_tile_grad_top_a(dark).to_bits());
