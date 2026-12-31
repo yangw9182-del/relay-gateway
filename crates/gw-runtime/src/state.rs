@@ -43,6 +43,13 @@
 //! 抽成纯函数 `v621_gm_dead_until(now: u64, ttl_secs: u64) -> u64`（定义 L201，调用 L711）；
 //! 乘 1000 与相加均饱和（`ttl_secs = u64::MAX` / `now` 近 `u64::MAX` 不回绕），全 u64 范围无溢出，逐位一致；新增单测
 //! `v621_gm_dead_until_branches_match_inline_and_edges`（`#[test]` L2754，函数 L2755），测试数 50 -> 51。
+//! - v0.2.622：`AcctState::mark_model_bad` 的 model_bad 过期条目判定 `g.get(&mk).is_some_and(|(until, _)| *until <= now)`
+//! 抽成纯函数 `v622_model_bad_entry_stale(entry_until: Option<u64>, now: u64) -> bool`（定义 L217，调用 L483；上一轮
+//! `v621_gm_dead_until` 函数现 L208，调用现 L730，单测函数现 L2774）；
+//! `None` → false，`Some(until)` 在 `until <= now`（恰等或已过期）→ true，`until > now` → false，
+//! 含 0 与 `u64::MAX` 全范围纯 `u64` 比较，不参与算术、无溢出、无非有限值路径，逐位一致；
+//! 新增单测 `v622_model_bad_entry_stale_branches_match_inline_and_edges`
+//! （`#[test]` L2812，函数 L2813），测试数 51 -> 52。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -201,6 +208,17 @@ fn v620_model_bad_prune_over_cap(len: usize) -> bool {
 fn v621_gm_dead_until(now: u64, ttl_secs: u64) -> u64 {
     // v0.2.621：秒级 TTL 转毫秒并饱和加到 now。
     now.saturating_add(ttl_secs.saturating_mul(1000))
+}
+
+/// v0.2.622：`AcctState::mark_model_bad` 的过期条目判定 `g.get(&mk).is_some_and(|(until, _)| *until <= now)`。
+/// `None`（无条目）→ false；`Some(until)` 且 `until <= now`（恰等当前毫秒也算过期，与 `retain` 的
+/// `*until > now` 保留口径互补）→ true；`until > now` 未过期 → false。
+/// 全 `u64` 范围（含 0 与 `u64::MAX`）纯比较、不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致。
+fn v622_model_bad_entry_stale(entry_until: Option<u64>, now: u64) -> bool {
+    match entry_until {
+        Some(until) => until <= now,
+        None => false,
+    }
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -461,7 +479,8 @@ impl AcctState {
         let mut g = self.model_bad.lock();
         // 条目自身过期：若此时还没进到清理分支（len<=64），单独把这一条清掉，
         // 否则残留的旧计数会让恢复后的第一次失败直接跳到 3 次硬黑名单(4h)。
-        let stale = g.get(&mk).is_some_and(|(until, _)| *until <= now);
+        // v0.2.622：过期条目判定走纯函数 v622_model_bad_entry_stale（逐位一致）。
+        let stale = v622_model_bad_entry_stale(g.get(&mk).map(|(until, _)| *until), now);
         // v0.2.620：model_bad 过期清理触发阈值走纯函数 v620_model_bad_prune_over_cap（逐位一致）。
         if v620_model_bad_prune_over_cap(g.len()) {
             g.retain(|_, (until, _)| *until > now);
@@ -2786,6 +2805,46 @@ mod tests {
         ] {
             let old = now.saturating_add(ttl_secs.saturating_mul(1000));
             assert_eq!(v621_gm_dead_until(now, ttl_secs), old, "now={now} ttl_secs={ttl_secs}");
+        }
+    }
+
+    // ---- v0.2.622：model_bad 过期条目判定抽离 v622_model_bad_entry_stale ----
+    #[test]
+    fn v622_model_bad_entry_stale_branches_match_inline_and_edges() {
+        use super::v622_model_bad_entry_stale;
+
+        // 无条目不算过期；恰等或早于 now 算过期；晚于 now 未过期。
+        assert!(!v622_model_bad_entry_stale(None, 0));
+        assert!(!v622_model_bad_entry_stale(None, 1_000));
+        assert!(v622_model_bad_entry_stale(Some(0), 0));
+        assert!(v622_model_bad_entry_stale(Some(1_000), 1_000));
+        assert!(v622_model_bad_entry_stale(Some(999), 1_000));
+        assert!(!v622_model_bad_entry_stale(Some(1_001), 1_000));
+        assert!(!v622_model_bad_entry_stale(Some(0), u64::MAX));
+        // 极值。
+        assert!(v622_model_bad_entry_stale(Some(u64::MAX), u64::MAX));
+        assert!(!v622_model_bad_entry_stale(Some(u64::MAX), u64::MAX - 1));
+        assert!(v622_model_bad_entry_stale(Some(u64::MAX - 1), u64::MAX));
+        // 与旧内联式循环对照。
+        for &(entry, now) in &[
+            (None, 0u64),
+            (None, u64::MAX),
+            (Some(0u64), 0),
+            (Some(0), 1),
+            (Some(1), 0),
+            (Some(1_000), 1_000),
+            (Some(1_000), 999),
+            (Some(1_000), 1_001),
+            (Some(u64::MAX), u64::MAX),
+            (Some(u64::MAX), u64::MAX - 1),
+            (Some(u64::MAX - 1), u64::MAX),
+        ] {
+            let old = entry.is_some_and(|until| until <= now);
+            assert_eq!(
+                v622_model_bad_entry_stale(entry, now),
+                old,
+                "entry={entry:?} now={now}"
+            );
         }
     }
 }

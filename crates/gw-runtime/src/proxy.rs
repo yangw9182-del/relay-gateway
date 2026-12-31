@@ -78,6 +78,12 @@
 //! 其余 → `http` 抽成纯函数 `v621_import_scheme_from_lower(lower: &str) -> &'static str`（定义 L1308，调用 L1323）；
 //! 入参已由调用方 `trim_pool_text(proto).to_ascii_lowercase()` 归一，纯字符串精确匹配，逐位一致；新增单测
 //! `v621_import_scheme_from_lower_branches_match_inline_and_edges`（`#[test]` L3828，函数 L3829），测试数 37 -> 38。
+//! - v0.2.622：`parse_hostport` 的 host 非空且至少含一位 ASCII 数字判定 `host.is_empty() || !host.chars().any(|c| c.is_ascii_digit())`
+//! 抽成纯函数 `v622_hostport_host_invalid(host: &str) -> bool`（定义 L1406，调用 L1288；上一轮
+//! `v621_import_scheme_from_lower` 函数现 L1315，调用现 L1330，单测函数现 L3844）；
+//! 空串或全无 ASCII 数字（含纯字母 / 符号 / 多字节）→ true（拒绝），非空且含任一 ASCII 数字 → false，
+//! 不 trim、不做 Unicode 折叠，纯字符遍历无 f32 位型，逐位一致；新增单测
+//! `v622_hostport_host_invalid_branches_match_inline_and_edges`（`#[test]` L3884，函数 L3885），测试数 38 -> 39。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1278,7 +1284,8 @@ fn parse_hostport(s: &str) -> Option<(String, u16)> {
     // v0.2.610：端口解析与 0 端口拒绝走纯函数 v610_hostport_port（逐位一致）。
     let port = v610_hostport_port(port)?;
     let host = host.trim().trim_matches(['[', ']']).to_string();
-    if host.is_empty() || !host.chars().any(|c| c.is_ascii_digit()) {
+    // v0.2.622：host 非空且含 ASCII 数字判定走纯函数 v622_hostport_host_invalid（逐位一致）。
+    if v622_hostport_host_invalid(&host) {
         return None;
     }
     // 跳过私有地址
@@ -1390,6 +1397,14 @@ fn v620_geo_region_label(cc: &str) -> &'static str {
     } else {
         "foreign"
     }
+}
+
+/// v0.2.622：`parse_hostport` 的 host 段非法判定 `host.is_empty() || !host.chars().any(|c| c.is_ascii_digit())`。
+/// 空串或完全不含 ASCII 数字（纯字母 / 纯符号 / 多字节数字如全角）→ true（视为非法拒绝）；
+/// 非空且至少含一位 ASCII `0..=9` → false（通过，交由后续私有地址判定）。
+/// 与旧内联式逐位一致；纯 `&str` 判空 + 字符遍历，不 trim、不做 Unicode 折叠，无算术溢出、无非有限值路径。
+fn v622_hostport_host_invalid(host: &str) -> bool {
+    host.is_empty() || !host.chars().any(|c| c.is_ascii_digit())
 }
 
 fn now_secs() -> u64 {
@@ -3862,6 +3877,43 @@ mod tests {
                 _ => "http",
             };
             assert_eq!(v621_import_scheme_from_lower(lower), old, "lower={lower:?}");
+        }
+    }
+
+    // ---- v0.2.622：parse_hostport host 非法判定抽离 v622_hostport_host_invalid ----
+    #[test]
+    fn v622_hostport_host_invalid_branches_match_inline_and_edges() {
+        use super::v622_hostport_host_invalid;
+
+        // 空串 / 无 ASCII 数字 → 非法 true；含任一 ASCII 数字 → false。
+        assert!(v622_hostport_host_invalid(""));
+        assert!(v622_hostport_host_invalid("example.com"));
+        assert!(v622_hostport_host_invalid("localhost"));
+        assert!(!v622_hostport_host_invalid("1.2.3.4"));
+        assert!(!v622_hostport_host_invalid("a1"));
+        assert!(!v622_hostport_host_invalid("1"));
+        // 不 trim、不做 Unicode 折叠、不认全角数字。
+        assert!(!v622_hostport_host_invalid(" 1 "));
+        assert!(v622_hostport_host_invalid("\u{ff11}"));
+        assert!(!v622_hostport_host_invalid(" 1"));
+        assert!(!v622_hostport_host_invalid("\u{4e2d}1"));
+        // 与旧内联式循环对照。
+        for &host in &[
+            "",
+            " ",
+            "localhost",
+            "example.com",
+            "::",
+            "1",
+            "127.0.0.1",
+            "a1b",
+            " 1 ",
+            "\u{ff11}",
+            "\u{4e2d}1",
+            "dead-beef",
+        ] {
+            let old = host.is_empty() || !host.chars().any(|c| c.is_ascii_digit());
+            assert_eq!(v622_hostport_host_invalid(host), old, "host={host:?}");
         }
     }
 }

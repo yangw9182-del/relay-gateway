@@ -81,6 +81,7 @@
 //! - v0.2.619：低风险纯重构（1 处，2026-12-31）—— 概览链接悬停顶部受光发丝线 alpha（f32，作为 `pt::top_hl(p, lr, 5, dark, ...)` 的 alpha 入参）抽为纯函数 `v619_link_top_f`：固定基底 0.85 乘缓动值 hv 再乘按压系数 press_k，按旧内联左结合 `0.85 * hv * press_k` 逐位一致（to_bits：hv=0.5 / press_k=1.0 → 0x3ed9_999a；hv=1.0 / press_k=1.0 → 0x3f59_999a；hv=1.0 / press_k=0.5 → 0x3ed9_999a；hv=1.0 / press_k=0.65 → 0x3f0d_70a4；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX / press_k=1.0 → 0x7f59_9999；hv=f32::MAX / press_k=4.0 与 press_k=f32::MAX 最终乘积溢出时有意回落 0.0）；定义第 3312 行、调用点第 286 行（1 处）、测试 `v619_link_top_f_branches` 第 6029 行（fn 第 6030 行）（mod tests 末尾，新增 1 个 #[test]：72 → 73）。常规有限输入逐位一致、退化输入有意加固：hv / press_k 非有限或中间 / 最终乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.621：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注徽章（ckb_fx）悬停 / 按压合成缓动系数 k（f32，作为 `v618_ckb_glow_f(k)` / `v613_ckb_ring_f(k)` / `v615_ckb_top_f(k)` 的入参）抽为纯函数 `v621_ckb_fade_f`：悬停缓动值 hv 乘 `1.0 − 0.35 × prs`（按压缓动值 prs），按旧内联 `hv * (1.0 - 0.35 * prs)` 逐位一致（to_bits：hv=0.5 / prs=0.0 → 0x3f00_0000；hv=0.5 / prs=0.5 → 0x3ed3_3333；hv=0.5 / prs=1.0 → 0x3ea6_6666；hv=1.0 / prs=0.5 → 0x3f53_3333；hv=1.0 / prs=1.0 → 0x3f26_6666；hv=0.7 / prs=0.3 → 0x3f20_624d；hv=0.1 / prs=0.5 → 0x3da8_f5c3；hv=0.25 / prs=1.0 → 0x3e26_6666；hv=0.999 / prs=0.5 → 0x3f52_fd22；hv=−0.0 / prs=0.0 → 0x8000_0000（保持旧式符号位）；hv=−0.0 / prs=1.0 → 0x8000_0000；hv=0.0 / prs=0.5 → 0x0000_0000；hv=4.0 / prs=1.0 → 0x4026_6666；hv=−1.0 / prs=1.0 → 0xbf26_6666；有限极值 hv=f32::MAX / prs=0.0 → 0x7f7f_ffff；hv=f32::MIN / prs=0.0 → 0xff7f_ffff；hv=f32::MAX / prs=0.5 → 0x7f53_3332；hv=f32::MIN / prs=1.0 → 0xff26_6665，逐位一致）；定义第 3363 行、调用点第 1566 行（1 处）、测试 `v621_ckb_fade_f_branches` 第 6157 行（fn 第 6158 行）（mod tests 末尾，新增 1 个 #[test]：74 → 75）。常规有限输入逐位一致、退化输入有意加固：hv / prs 任一非有限，或 0.35×prs、1.0−0.35×prs、乘积溢出为非有限（如 hv=f32::MAX / prs=f32::MAX → 旧式 −∞）时归 0.0（旧内联直接得 NaN / ±∞）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.620：低风险纯重构（1 处，2026-12-31）—— 概览链接悬停下划线 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v620_link_ul_f`：固定基底 0.62 乘缓动值 hv，按旧内联 `0.62 * hv` 逐位一致（to_bits：hv=0.0 → 0x0000_0000；0.1 → 0x3d7d_f3b7；0.25 → 0x3e1e_b852；0.5 → 0x3e9e_b852；0.7 → 0x3ede_353f；0.999 → 0x3f1e_8fb0；1.0 → 0x3f1e_b852；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX → 0x7f1e_b851 / hv=f32::MIN → 0xff1e_b851，乘积仍有限，逐位一致）；定义第 3339 行、调用点第 291 行（1 处）、测试 `v620_link_ul_f_branches` 第 6101 行（fn 第 6102 行）（mod tests 末尾，新增 1 个 #[test]：73 → 74）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 +∞，此处有意归 0）；不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.622：低风险纯重构（1 处，2026-12-31）—— 概览链接（ovmods::extra::link）按压缩放系数（f32，作为悬停柔光 / 落影 / 顶部高光 / 下划线的按压衰减系数）抽为纯函数 `v622_link_press_k`：固定基底 1.0 减 0.65 乘按压缓动值 lprs，按旧内联 `1.0 - 0.65 * lprs` 逐位一致（to_bits：lprs=0.0 → 0x3f80_0000；lprs=0.1 → 0x3f6f_5c29；lprs=0.25 → 0x3f56_6666；lprs=0.5 → 0x3f2c_cccd；lprs=0.7 → 0x3f0b_851f；lprs=0.999 → 0x3eb3_8866；lprs=1.0 → 0x3eb3_3334；lprs=4.0 → 0xbfcc_cccc；lprs=−1.0 → 0x3fd3_3333；−0.0 得旧式基底 0x3f80_0000 逐位一致；有限极值 lprs=f32::MAX → 0xff26_6665 / lprs=f32::MIN → 0x7f26_6665，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：lprs 或 0.65×lprs 或差式非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 3385 行、调用点第 276 行（1 处）、测试 `v622_link_press_k_branches` 第 6234 行（fn 第 6235 行）（mod tests 末尾，新增 1 个 #[test]：75 → 76）。复核上一轮 v621_ckb_fade_f 现定义第 3365 行、调用点第 1568 行、测试第 6180/6181 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -272,7 +273,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let hov = hv > 0.004;
     // v0.2.516：按住链接时补 80ms 短缓动按压反馈（沿用响应 Id 子盐 lkprs，不新增 Id）—— 柔光 / 落影 / 顶部高光同步收敛，文字向 ink 轻压一档。
     let lprs = ui.ctx().animate_bool_with_time(resp.id.with("lkprs"), resp.is_pointer_button_down_on(), 0.08);
-    let press_k = 1.0 - 0.65 * lprs;
+    // v0.2.622：链接按压缩放系数走纯函数 v622_link_press_k（常规逐位一致，非有限 / 溢出回落 0）。
+    let press_k = v622_link_press_k(lprs);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -3374,6 +3376,26 @@ fn v621_ckb_fade_f(hv: f32, prs: f32) -> f32 {
     r
 }
 
+/// v0.2.622：概览链接（ovmods::extra::link）按压缩放系数（f32，作为悬停柔光 / 落影 / 顶部高光 / 下划线的按压衰减系数）——
+/// 固定基底 1.0 减 0.65 乘按压缓动值 lprs，按旧内联 `1.0 - 0.65 * lprs` 逐位一致
+/// （to_bits：lprs=0.0 → 0x3f80_0000；lprs=0.1 → 0x3f6f_5c29；lprs=0.25 → 0x3f56_6666；lprs=0.5 → 0x3f2c_cccd；
+/// lprs=0.7 → 0x3f0b_851f；lprs=0.999 → 0x3eb3_8866；lprs=1.0 → 0x3eb3_3334；lprs=4.0 → 0xbfcc_cccc；lprs=−1.0 → 0x3fd3_3333；
+/// −0.0 得旧式基底 0x3f80_0000 逐位一致；有限极值 lprs=f32::MAX → 0xff26_6665 / lprs=f32::MIN → 0x7f26_6665，乘积仍有限，逐位一致）；
+/// 常规有限输入逐位一致、退化输入有意加固：lprs 或 0.65×lprs 或差式非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v622_link_press_k(lprs: f32) -> f32 {
+    if !lprs.is_finite() {
+        // v0.2.622：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.622：1 − 0.65 × lprs，与旧内联逐位一致。
+    let r = 1.0_f32 - 0.65_f32 * lprs;
+    if !r.is_finite() {
+        // v0.2.622：结果非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6206,5 +6228,37 @@ mod tests {
         assert_eq!(v621_ckb_fade_f(f32::NEG_INFINITY, 0.5).to_bits(), 0);
         assert_eq!(v621_ckb_fade_f(0.5, f32::INFINITY).to_bits(), 0);
         assert_eq!(v621_ckb_fade_f(0.5, f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v622_link_press_k_branches() {
+        use super::v622_link_press_k;
+        // v622_link_press_k：常规 [0, 1] 有限 lprs 与旧内联 `1.0 - 0.65 * lprs` 逐位一致（to_bits）。
+        assert_eq!(v622_link_press_k(0.0_f32).to_bits(), 0x3f80_0000);
+        assert_eq!(v622_link_press_k(0.1_f32).to_bits(), 0x3f6f_5c29);
+        assert_eq!(v622_link_press_k(0.25_f32).to_bits(), 0x3f56_6666);
+        assert_eq!(v622_link_press_k(0.5_f32).to_bits(), 0x3f2c_cccd);
+        assert_eq!(v622_link_press_k(0.7_f32).to_bits(), 0x3f0b_851f);
+        assert_eq!(v622_link_press_k(0.999_f32).to_bits(), 0x3eb3_8866);
+        assert_eq!(v622_link_press_k(1.0_f32).to_bits(), 0x3eb3_3334);
+        // −0.0 入参：得旧式基底 0x3f80_0000。
+        assert_eq!(v622_link_press_k(-0.0).to_bits(), 0x3f80_0000);
+        // 与旧内联逐位对照（有限常规输入）。
+        for &lprs in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+            let old = 1.0_f32 - 0.65_f32 * lprs;
+            assert_eq!(v622_link_press_k(lprs).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 的有限 lprs 与有限极值（结果仍有限）：与旧式逐位一致。
+        assert_eq!(v622_link_press_k(4.0).to_bits(), 0xbfcc_cccc);
+        assert_eq!(v622_link_press_k(-1.0).to_bits(), 0x3fd3_3333);
+        assert_eq!(v622_link_press_k(1e38).to_bits(), 0xfe43_9a2d);
+        assert_eq!(v622_link_press_k(-1e38).to_bits(), 0x7e43_9a2d);
+        assert_eq!(v622_link_press_k(f32::MAX).to_bits(), 0xff26_6665);
+        assert_eq!(v622_link_press_k(f32::MIN).to_bits(), 0x7f26_6665);
+        assert_eq!(v622_link_press_k(f32::MIN_POSITIVE).to_bits(), 0x3f80_0000);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v622_link_press_k(f32::NAN).to_bits(), 0);
+        assert_eq!(v622_link_press_k(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v622_link_press_k(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

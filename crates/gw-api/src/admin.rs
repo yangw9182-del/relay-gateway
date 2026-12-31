@@ -69,6 +69,12 @@
 //! 0 → 1、1..=500 原值、>= 501（含 `u64::MAX`）封顶 500，纯 `u64` 比较不参与算术、无溢出、无非有限值路径，逐位一致；
 //! 新增单测 `v621_rescue_per_day_branches_match_inline_and_edges`
 //! （`#[test]` L10750，函数 L10751），测试数 87 -> 88。
+//! - v0.2.622：`POST /api/sys/storage` 的备份保留份数 `if body.keep_latest == 0 { 1 } else { body.keep_latest }`
+//! 抽成纯函数 `v622_backup_keep_latest(keep_latest: usize) -> usize`（定义 L446，调用 L6728；上一轮
+//! `v621_rescue_per_day` 函数现 L438，调用现 L4360、L4363，单测函数现 L10765）；
+//! 0 → 1，其余含 `usize::MAX` 原值返回，纯 `usize` 比较、不参与算术、无溢出、无非有限值路径，逐位一致；
+//! 新增单测 `v622_backup_keep_latest_branches_match_inline_and_edges`
+//! （`#[test]` L10787，函数 L10788），测试数 88 -> 89。
 
 use std::collections::HashMap;
 
@@ -432,6 +438,17 @@ fn v620_overview_route_keep(lite: bool) -> usize {
 fn v621_rescue_per_day(v: u64) -> u64 {
     // v0.2.621：单日注册/续费上限钳到 [1, 500]。
     v.clamp(1, 500)
+}
+
+/// v0.2.622：`POST /api/sys/storage` 的备份保留份数 `if body.keep_latest == 0 { 1 } else { body.keep_latest }`。
+/// 0 → 1（至少保留 1 份），其余含 `usize::MAX` 原值返回；纯 `usize` 比较、不参与算术，
+/// 无溢出、无非有限值（NaN/Inf）路径，与旧内联式逐位一致。
+fn v622_backup_keep_latest(keep_latest: usize) -> usize {
+    if keep_latest == 0 {
+        1
+    } else {
+        keep_latest
+    }
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -6707,11 +6724,8 @@ pub async fn sys_storage_purge(
         done.push(crate::storage::purge_caps(&caps_dir, body.older_days, ttl));
     }
     if target.is_empty() || target == "all" || target == "backups" {
-        let keep = if body.keep_latest == 0 {
-            1
-        } else {
-            body.keep_latest
-        };
+        // v0.2.622：备份保留份数走纯函数 v622_backup_keep_latest（逐位一致）。
+        let keep = v622_backup_keep_latest(body.keep_latest);
         done.push(crate::storage::purge_backups(&dir, keep));
     }
     if done.is_empty() {
@@ -10766,6 +10780,26 @@ mod tests {
         for v in [0u64, 1, 2, 3, 250, 499, 500, 501, 502, 100_000, u64::MAX - 1, u64::MAX] {
             let old = v.clamp(1, 500);
             assert_eq!(v621_rescue_per_day(v), old, "v={v}");
+        }
+    }
+
+    // ---- v0.2.622：备份保留份数抽离 v622_backup_keep_latest ----
+    #[test]
+    fn v622_backup_keep_latest_branches_match_inline_and_edges() {
+        use super::v622_backup_keep_latest;
+
+        // 0 抬到 1，其余原值。
+        assert_eq!(v622_backup_keep_latest(0), 1);
+        assert_eq!(v622_backup_keep_latest(1), 1);
+        assert_eq!(v622_backup_keep_latest(2), 2);
+        assert_eq!(v622_backup_keep_latest(10), 10);
+        // 极值。
+        assert_eq!(v622_backup_keep_latest(usize::MAX - 1), usize::MAX - 1);
+        assert_eq!(v622_backup_keep_latest(usize::MAX), usize::MAX);
+        // 与旧内联式循环对照。
+        for keep in [0usize, 1, 2, 3, 5, 100, usize::MAX - 1, usize::MAX] {
+            let old = if keep == 0 { 1 } else { keep };
+            assert_eq!(v622_backup_keep_latest(keep), old, "keep={keep}");
         }
     }
 }

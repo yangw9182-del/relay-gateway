@@ -58,6 +58,12 @@
 //! `v621_gen_ms_elapsed(total_ms: u64, ttft_ms: u64) -> u64`（定义 L333，调用 L677）；
 //! `total >= ttft` 取差值、`total < ttft`（含 0 / `u64::MAX` 反向）饱和为 0，纯 `u64` 饱和减法无溢出，逐位一致；新增单测
 //! `v621_gen_ms_elapsed_branches_match_inline_and_edges`（`#[test]` L6078，函数 L6079），测试数 81 -> 82。
+//! - v0.2.622：重试循环里的别名轮换判定 `attempt > 0 && attempt % 2 == 0 && candidates.len() > 1`
+//! 抽成纯函数 `v622_alias_rotate_due(attempt: usize, candidates_len: usize) -> bool`（定义 L346，调用 L2454；上一轮
+//! `v621_gen_ms_elapsed` 函数现 L339，调用现 L690，单测函数现 L6093）；
+//! `attempt` 为严格正偶数且候选数严格大于 1 才为 true（0 / 奇数 / 候选 0 或 1 均 false，含 `usize::MAX`），
+//! 纯 `usize` 比较，不参与算术溢出、无非有限值路径，逐位一致；新增单测
+//! `v622_alias_rotate_due_branches_match_inline_and_edges`（`#[test]` L6135，函数 L6136），测试数 82 -> 83。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -332,6 +338,13 @@ fn v620_fallback_timeout_secs(fallback_timeout: Option<u64>, upstream_stream: bo
 /// 与旧内联式 `total_ms.saturating_sub(ttft_ms)` 逐位一致；全程 `u64` 饱和减法，无溢出、无非有限值（NaN/Inf）路径。
 fn v621_gen_ms_elapsed(total_ms: u64, ttft_ms: u64) -> u64 {
     total_ms.saturating_sub(ttft_ms)
+}
+
+/// v0.2.622：重试循环的模型别名轮换判定 `attempt > 0 && attempt % 2 == 0 && candidates.len() > 1`。
+/// 严格正偶数尝试且候选别名数大于 1 才需轮换；其余（0 / 奇数 / 候选数 0 或 1）返回 false。
+/// 与旧内联式逐位一致；纯 `usize` 比较，不参与算术（仅取模 2，无溢出），无非有限值路径。
+fn v622_alias_rotate_due(attempt: usize, candidates_len: usize) -> bool {
+    attempt > 0 && attempt % 2 == 0 && candidates_len > 1
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -2437,7 +2450,8 @@ pub async fn relay_any(
             if !node_order.is_empty() {
                 ctxp.restrict_gid = node_order.get(attempt % node_order.len()).cloned();
             }
-            if attempt > 0 && attempt % 2 == 0 && candidates.len() > 1 {
+            // v0.2.622：别名轮换判定走纯函数 v622_alias_rotate_due（逐位一致）。
+            if v622_alias_rotate_due(attempt, candidates.len()) {
                 tried_alias = (tried_alias + 1) % candidates.len();
                 ctxp.model = candidates[tried_alias].clone();
                 ctxp.mkey = model_key(&ctxp.model);
@@ -6113,6 +6127,54 @@ mod tests {
                 v621_gen_ms_elapsed(total_ms, ttft_ms),
                 old,
                 "total_ms={total_ms} ttft_ms={ttft_ms}"
+            );
+        }
+    }
+
+    // ---- v0.2.622：别名轮换判定抽离 v622_alias_rotate_due ----
+    #[test]
+    fn v622_alias_rotate_due_branches_match_inline_and_edges() {
+        use super::v622_alias_rotate_due;
+
+        // 仅正偶数尝试且候选别名 > 1 才轮换。
+        assert!(!v622_alias_rotate_due(0, 5));
+        assert!(!v622_alias_rotate_due(1, 5));
+        assert!(v622_alias_rotate_due(2, 2));
+        assert!(!v622_alias_rotate_due(2, 1));
+        assert!(!v622_alias_rotate_due(2, 0));
+        assert!(!v622_alias_rotate_due(3, 5));
+        assert!(v622_alias_rotate_due(4, 2));
+        assert!(v622_alias_rotate_due(100, 3));
+        // 极值。
+        assert!(!v622_alias_rotate_due(usize::MAX, 5));
+        assert!(v622_alias_rotate_due(usize::MAX - 1, 5));
+        assert!(!v622_alias_rotate_due(usize::MAX - 1, usize::MAX));
+        // 与旧内联式循环对照。
+        for &(attempt, len) in &[
+            (0usize, 0usize),
+            (0, 1),
+            (0, 5),
+            (1, 0),
+            (1, 1),
+            (1, 5),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 5),
+            (3, 5),
+            (4, 2),
+            (5, 1),
+            (6, 3),
+            (usize::MAX, 2),
+            (usize::MAX - 1, 2),
+            (usize::MAX - 1, 1),
+            (usize::MAX - 1, usize::MAX),
+        ] {
+            let old = attempt > 0 && attempt % 2 == 0 && len > 1;
+            assert_eq!(
+                v622_alias_rotate_due(attempt, len),
+                old,
+                "attempt={attempt} len={len}"
             );
         }
     }

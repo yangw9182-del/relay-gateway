@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.622：图表第一百二十六轮低风险打磨（复核 v0.2.621 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.621 未回退：v621_health_track_k（现 L3232）仍在原位、行为不变，调用表达式未变（现 L4499）；测试 v621_health_track_k_branches（现 #[test] L8893 / fn L8894）仍在原位；
+//! - hero 快捷操作按钮图标内容宽抽成纯函数 v622_hero_act_content_w（L3242，调用点 L1357，快捷操作按钮绘制内），替换旧内联
+//!   `let content_w: f32 = if txt_w <= 0.0 { 14.0 } else if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };`：
+//!   txt_w ≤ 0 恒 14.0（不读 badge_ok）；badge_ok 时 (24.0 + 8.0) + txt_w，否则 (14.0 + 6.0) + txt_w（先加常量再与 txt_w 相加，次序与旧内联一致）；
+//!   txt_w 非有限、中间和值或最终和值非有限回落 14.0（旧式 NaN 透传进按钮左缘 gx、+Inf 令内容宽无穷）；
+//! - 新增测试 1 个 v622_hero_act_content_w_branches（#[test] L8908 / fn L8909），覆盖常规、±0.0、负值、极值、非有限回落与旧内联循环对照；测试数 106 -> 107。
 //! v0.2.621：图表第一百二十五轮低风险打磨（复核 v0.2.620 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.620 未回退：v620_hero_bp_budget（现 L3206）仍在原位、行为不变，调用表达式未变（现 L1048）；
 //! - health 模式轨道底色混色权重抽成纯函数 v621_health_track_k（L3224，调用点 L4466，health 模式轨内），替换旧内联
@@ -1346,7 +1353,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let lshow_act: String = if !compact || pt::tw(p, &act_raw, &act_f) <= act_budget { act_raw } else { String::new() };
         let txt_w = pt::tw(p, &lshow_act, &act_f);
         let badge_ok = txt_w > 0.0 && draw_r.width() >= txt_w + 24.0 + 8.0 + 24.0;
-        let content_w: f32 = if txt_w <= 0.0 { 14.0 } else if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };
+        // v0.2.622：按钮图标内容宽走纯函数 v622_hero_act_content_w（常规有限输入逐位一致；非有限 / 溢出回落 14.0）。
+        let content_w: f32 = v622_hero_act_content_w(txt_w, badge_ok);
         let gx = draw_r.center().x - content_w / 2.0;
         let label_x = if badge_ok { gx + 32.0 } else { gx + 20.0 };
         if *primary {
@@ -3223,6 +3231,31 @@ fn v620_hero_bp_budget(bp_avail: f32) -> f32 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v621_health_track_k(dark: bool) -> f32 {
     if dark { 0.07f32 } else { 0.045f32 }
+}
+
+/// v0.2.622：hero 快捷操作按钮图标内容宽（纯逻辑，便于退化 / 非有限输入回归）——
+/// txt_w ≤ 0 恒 14.0（不读 badge_ok）；badge_ok 时 (24.0 + 8.0) + txt_w，否则 (14.0 + 6.0) + txt_w
+/// （先加常量再与 txt_w 相加，与旧内联 `let content_w: f32 = if txt_w <= 0.0 { 14.0 } else if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };` 次序一致）；
+/// txt_w 非有限、中间和值 / 最终和值非有限回落 14.0（旧式 NaN 透传进按钮左缘 gx、+Inf 令内容宽无穷）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 txt_w（含 0.5 / 3.25 / 10.0 / 48.0 / 1e-45 与 −0.0 / 负值 / 1e38 / f32::MAX）
+/// 与 hero 快捷操作按钮旧内联逐位一致。
+fn v622_hero_act_content_w(txt_w: f32, badge_ok: bool) -> f32 {
+    // v0.2.622：txt_w 非有限回落 14.0。
+    if !txt_w.is_finite() {
+        return 14.0f32;
+    }
+    // v0.2.622：无文字（含 −0.0 / 负值）恒 14.0，不读 badge_ok。
+    if txt_w <= 0.0 {
+        return 14.0f32;
+    }
+    // v0.2.622：先加常量（徽章 24 + 8、无徽章 14 + 6），中间和值非有限回落 14.0。
+    let base = if badge_ok { 24.0f32 + 8.0f32 } else { 14.0f32 + 6.0f32 };
+    if !base.is_finite() {
+        return 14.0f32;
+    }
+    // v0.2.622：再与 txt_w 相加，最终和值非有限回落 14.0。
+    let w = base + txt_w;
+    if w.is_finite() { w } else { 14.0f32 }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -8869,6 +8902,48 @@ mod tests {
             assert_eq!(v621_health_track_k(dark).to_bits(), old.to_bits());
             assert!(v621_health_track_k(dark).is_finite());
             assert_eq!(v621_health_track_k(dark).is_sign_positive(), true);
+        }
+    }
+
+    #[test]
+    fn v622_hero_act_content_w_branches() {
+        use super::v622_hero_act_content_w;
+        // v622_hero_act_content_w：旧内联 `if txt_w <= 0.0 { 14.0 } else if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w }`
+        // （numpy.float32 实算位型）；无文字 / 负值恒 14.0（0x4160_0000，不读 badge_ok）；
+        // txt_w 10、徽章开 → 42.0（0x4228_0000）；txt_w 10、徽章关 → 30.0（0x41f0_0000）；
+        // txt_w 48、徽章开 → 80.0（0x42a0_0000）；txt_w 0.5、徽章关 → 20.5（0x41a4_0000）；txt_w 3.25、徽章开 → 35.25（0x420d_0000）。
+        assert_eq!(v622_hero_act_content_w(0.0, false).to_bits(), 0x4160_0000);
+        assert_eq!(v622_hero_act_content_w(0.0, true).to_bits(), 0x4160_0000);
+        assert_eq!(v622_hero_act_content_w(-0.0, true).to_bits(), 0x4160_0000);
+        assert_eq!(v622_hero_act_content_w(-3.0, true).to_bits(), 0x4160_0000);
+        assert_eq!(v622_hero_act_content_w(10.0, true).to_bits(), 0x4228_0000);
+        assert_eq!(v622_hero_act_content_w(10.0, false).to_bits(), 0x41f0_0000);
+        assert_eq!(v622_hero_act_content_w(48.0, true).to_bits(), 0x42a0_0000);
+        assert_eq!(v622_hero_act_content_w(0.5, false).to_bits(), 0x41a4_0000);
+        assert_eq!(v622_hero_act_content_w(3.25, true).to_bits(), 0x420d_0000);
+        // 次正规 / 极值 / 溢出回落：1e-45 → 32.0（徽章开，0x4200_0000）/ 20.0（徽章关，0x41a0_0000）；
+        // 1e38 徽章开 → 0x7e96_7699；f32::MAX 徽章开 / 关 → 0x7f7f_ffff（+32 / +20 舍入回 MAX，有限）。
+        assert_eq!(v622_hero_act_content_w(1e-45, true).to_bits(), 0x4200_0000);
+        assert_eq!(v622_hero_act_content_w(1e-45, false).to_bits(), 0x41a0_0000);
+        assert_eq!(v622_hero_act_content_w(1e38, true).to_bits(), 0x7e96_7699);
+        assert_eq!(v622_hero_act_content_w(f32::MAX, true).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v622_hero_act_content_w(f32::MAX, false).to_bits(), 0x7f7f_ffff);
+        // 非有限 txt_w（NaN / ±Inf）一律回落 14.0（0x4160_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v622_hero_act_content_w(v, false).to_bits(), 0x4160_0000);
+            assert_eq!(v622_hero_act_content_w(v, true).to_bits(), 0x4160_0000);
+        }
+        // 循环对照旧内联：txt_w ∈ [0.0, 100.0] 步进 0.5（201 档）× badge_ok false / true，逐位一致且恒有限。
+        let mut i = 0u32;
+        while i <= 200 {
+            let txt_w = i as f32 * 0.5f32;
+            for badge_ok in [false, true] {
+                let old: f32 = if txt_w <= 0.0 { 14.0 } else if badge_ok { 24.0 + 8.0 + txt_w } else { 14.0 + 6.0 + txt_w };
+                let got = v622_hero_act_content_w(txt_w, badge_ok);
+                assert!(got.is_finite());
+                assert_eq!(got.to_bits(), old.to_bits());
+            }
+            i += 1;
         }
     }
 }

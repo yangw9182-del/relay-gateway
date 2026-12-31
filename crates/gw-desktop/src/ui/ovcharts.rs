@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.622：图表第一百二十六轮低风险打磨（复核 v0.2.621 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.621 未回退：v621_donut_glow_r（现 L5474）仍在原位、行为不变，调用表达式未变（现 L3092）；测试 v621_donut_glow_r_branches（现 #[test] L9472 / fn L9473）仍在原位；
+//! - 柱状图（vbar）非悬停柱压暗乘数抽成纯函数 v622_vbar_dim_k（L5505，调用点 L2506，vbar 柱体绘制内），替换旧内联
+//!   `let dim_k = if dimmed { 1.0 - 0.40 * (1.0 - hv) } else { 1.0 };`：
+//!   未压暗恒 1.0（不读取 hv）；压暗时 1.0 − 0.40 × (1.0 − hv)（先减后乘再减，次序与旧内联一致）；
+//!   hv 非有限、中间差 / 乘积 / 结果非有限回落 1.0（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+//! - 新增测试 1 个 v622_vbar_dim_k_branches（#[test] L9563 / fn L9564），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 110 -> 111。
 //! v0.2.621：图表第一百二十五轮低风险打磨（复核 v0.2.620 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.620 未回退：v620_donut_hi_a（现 L5430）仍在原位、行为不变，调用表达式未变（现 L3184）；
 //! - 环形图（donut）中心微弱径向底光半径抽成纯函数 v621_donut_glow_r（L5466，调用点 L3084），替换旧内联
@@ -2495,7 +2502,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let base_c = r.color;
             // v0.2.504：悬停权重 0→1（120ms 缓动），柱体压暗 / 辉光 / 顶高光随权重平滑过渡。
             let hv = hov_w.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let dim_k = if dimmed { 1.0 - 0.40 * (1.0 - hv) } else { 1.0 };
+            // v0.2.622：压暗乘数走纯函数 v622_vbar_dim_k（常规有限输入逐位一致；非有限 / 溢出回落 1.0 不压暗）。
+            let dim_k = v622_vbar_dim_k(dimmed, hv);
             // 低值短柱（h < 8px）在深色主题下底端渐隐会几乎看不见：抬亮底部混色并保留更强辉光。
             let short = h < 8.0;
             let dboost = dark_boost(col);
@@ -5486,6 +5494,36 @@ fn v621_donut_glow_r(radius: f32, sw: f32) -> f32 {
     // v0.2.621：最后乘 0.86，乘积非有限回落 0.0。
     let a = m * 0.86f32;
     if a.is_finite() { a } else { 0.0f32 }
+}
+
+/// v0.2.622：柱状图（vbar）非悬停柱压暗乘数（纯逻辑，便于退化 / 非有限输入回归）——
+/// 未压暗恒 1.0（不读 hv）；压暗时 1.0 − 0.40 × (1.0 − hv)（先减后乘再减，与旧内联
+/// `let dim_k = if dimmed { 1.0 - 0.40 * (1.0 - hv) } else { 1.0 };` 次序与参数逐项对应）；
+/// hv 非有限、中间差 / 乘积 / 结果非有限回落 1.0（不压暗；旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 hv（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与
+/// −0.0 / 越界 2.0 / −1.0 / 1e38 / ±f32::MAX / f32::MIN_POSITIVE）与旧内联逐位一致。
+fn v622_vbar_dim_k(dimmed: bool, hv: f32) -> f32 {
+    // v0.2.622：未压暗恒 1.0，不读取 hv。
+    if !dimmed {
+        return 1.0f32;
+    }
+    // v0.2.622：hv 非有限回落 1.0。
+    if !hv.is_finite() {
+        return 1.0f32;
+    }
+    // v0.2.622：先算 1.0 − hv，差非有限回落 1.0。
+    let t = 1.0f32 - hv;
+    if !t.is_finite() {
+        return 1.0f32;
+    }
+    // v0.2.622：再乘 0.40，乘积非有限回落 1.0。
+    let p = 0.40f32 * t;
+    if !p.is_finite() {
+        return 1.0f32;
+    }
+    // v0.2.622：最后算 1.0 − p，结果非有限回落 1.0。
+    let a = 1.0f32 - p;
+    if a.is_finite() { a } else { 1.0f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9522,4 +9560,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v622_vbar_dim_k_branches() {
+        use super::v622_vbar_dim_k;
+        // v622_vbar_dim_k：旧内联 `if dimmed { 1.0 - 0.40 * (1.0 - hv) } else { 1.0 }`（numpy.float32 实算位型）；
+        // 未压暗恒 1.0（0x3f80_0000，不读取 hv）；压暗 hv 0 / 0.25 / 0.5 / 0.75 / 1.0 →
+        // 0.60（0x3f19_999a）/ 0.70（0x3f33_3333）/ 0.80（0x3f4c_cccd）/ 0.90（0x3f66_6666）/ 1.0（0x3f80_0000）；
+        // hv −0.0 → 0.60；hv 2.0 → 1.40（0x3fb3_3333）；hv −1.0 → 0.20（0x3e4c_cccc）；hv 1e38 → 0x7df0_bdc2；
+        // hv f32::MAX → 0x7ecc_cccc；hv f32::MIN → 0xfecc_cccc；hv MIN_POSITIVE → 0.60（0x3f19_999a）。
+        assert_eq!(v622_vbar_dim_k(false, 0.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v622_vbar_dim_k(false, 0.5).to_bits(), 0x3f80_0000);
+        assert_eq!(v622_vbar_dim_k(false, f32::NAN).to_bits(), 0x3f80_0000);
+        assert_eq!(v622_vbar_dim_k(true, 0.0).to_bits(), 0x3f19_999a);
+        assert_eq!(v622_vbar_dim_k(true, 0.25).to_bits(), 0x3f33_3333);
+        assert_eq!(v622_vbar_dim_k(true, 0.5).to_bits(), 0x3f4c_cccd);
+        assert_eq!(v622_vbar_dim_k(true, 0.75).to_bits(), 0x3f66_6666);
+        assert_eq!(v622_vbar_dim_k(true, 1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(v622_vbar_dim_k(true, -0.0).to_bits(), 0x3f19_999a);
+        assert_eq!(v622_vbar_dim_k(true, 2.0).to_bits(), 0x3fb3_3333);
+        assert_eq!(v622_vbar_dim_k(true, -1.0).to_bits(), 0x3e4c_cccc);
+        assert_eq!(v622_vbar_dim_k(true, 1e38).to_bits(), 0x7df0_bdc2);
+        assert_eq!(v622_vbar_dim_k(true, f32::MAX).to_bits(), 0x7ecc_cccc);
+        assert_eq!(v622_vbar_dim_k(true, f32::MIN).to_bits(), 0xfecc_cccc);
+        assert_eq!(v622_vbar_dim_k(true, f32::MIN_POSITIVE).to_bits(), 0x3f19_999a);
+        // 非有限 hv（NaN / ±Inf）压暗分支回落 1.0（0x3f80_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v622_vbar_dim_k(true, v).to_bits(), 0x3f80_0000);
+        }
+        // 循环对照旧内联：hv ∈ [0.0, 1.0] 步进 0.01（101 档）× dimmed false / true，逐位一致且恒有限。
+        let mut i = 0u32;
+        while i <= 100 {
+            let hv = i as f32 * 0.01f32;
+            for dimmed in [false, true] {
+                let old = if dimmed { 1.0f32 - 0.40f32 * (1.0f32 - hv) } else { 1.0f32 };
+                let got = v622_vbar_dim_k(dimmed, hv);
+                assert!(got.is_finite());
+                assert_eq!(got.to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
 }
