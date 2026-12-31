@@ -1126,7 +1126,11 @@ mod tests {
         assert_eq!(v644_held_growth_or_none(0, 0, 1), Some(1));
         assert_eq!(v644_held_growth_or_none(5, 10, 20), Some(15));
         assert_eq!(v644_held_growth_or_none(0, 0, 1_048_576), Some(1_048_576));
-        assert_eq!(v644_held_growth_or_none(64 << 20, 1 << 20, 4 << 20), Some(67_108_864));
+        // 64 MiB + (4 MiB - 1 MiB) = 64 MiB + 3 MiB = 67 MiB = 70_254_592（不是 64 MiB 本身）。
+        assert_eq!(v644_held_growth_or_none(64 << 20, 1 << 20, 4 << 20), Some(70_254_592));
+        assert_eq!(64 << 20, 67_108_864);
+        assert_eq!(3 << 20, 3_145_728);
+        assert_eq!(67 << 20, 70_254_592);
         // u64 边界（Python 大整数核对）：
         // held=M-5, old=10, new=20 → 差 10，M-5+10 饱和到 M。
         assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
