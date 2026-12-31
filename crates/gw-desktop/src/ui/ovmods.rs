@@ -13,6 +13,13 @@
 //!   `if dark { 0.88 } else { 0.84 }`：深色恒 0.88（0x3f61_47ae）、浅色恒 0.84（0x3f57_0a3d）（用于 pt::a(col.border, a)，逐位一致）；
 //!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
 //! - 新增测试 2 个 v637_pill_shadow_a_branches / v637_mode_track_edge_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 174 -> 176。
+//! v0.2.639：图表第一百四十三轮低风险打磨（复核 v0.2.638 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - hero 地址 / 密钥芯片常态暗色投影透明度抽成纯函数 v639_chip_shadow_a（接入地址芯片与密钥芯片 `if !resp.hovered() / if !kresp.hovered()` 内 pt::shadow 共 2 处调用点），替换旧内联 `if dark { 0.36 } else { 0.12 }`：
+//!   深色恒 0.36（0x3eb8_51ec）、浅色恒 0.12（0x3df5_c28f）（用于 pt::a(Color32::from_rgb(15, 23, 42), a)，逐位一致）；
+//! - hero 地址 / 密钥芯片悬停底色混色权重抽成纯函数 v639_chip_hover_mix_k（同上两枚芯片悬停底座 pt::mix(chip_bg, col.accent, k) 共 2 处调用点），替换旧内联 `if dark { 0.12 } else { 0.06 }`：
+//!   深色恒 0.12（0x3df5_c28f）、浅色恒 0.06（0x3d75_c28f），逐位一致；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v639_chip_shadow_a_branches / v639_chip_hover_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 178 -> 180。
 //! v0.2.638：图表第一百四十二轮低风险打磨（复核 v0.2.637 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 轨道底部高光透明度抽成纯函数 v638_track_bot_hi_a（traffic 模式轨底边与 ops 模式轨底边共 3 处调用点），深色 0.06（0x3d75_c28f）/ 浅色 0.65（0x3f26_6666）；
 //! - 模式轨顶部内阴影透明度抽成纯函数 v638_track_top_shadow_a（ops 模式轨顶边 2 处调用点），深色 0.28（0x3e8f_5c29）/ 浅色 0.10（0x3dcc_cccd）；
@@ -1303,7 +1310,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         .on_hover_text(format!("接入地址：{ep}\n点击复制到剪贴板"));
     // v0.2.497：地址/密钥芯片恢复微投影 + 顶部高光，悬停时叠加强调色描边与柔光。
     if !resp.hovered() {
-        pt::shadow(p, cp, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.12 }));
+        pt::shadow(p, cp, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v639_chip_shadow_a(dark)));
     } else {
         pt::glow(p, cp, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
     }
@@ -1317,7 +1324,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(cp, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
+        p.rect_filled(cp, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, v639_chip_hover_mix_k(dark)));
         p.rect(cp, CornerRadius::same(pt::R_SMALL), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, if resp.hovered() { col.accent } else { muted }, 1.25);
@@ -1340,7 +1347,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             "入口密钥：已脱敏显示\n点击复制完整密钥到剪贴板".to_string()
         });
     if !kresp.hovered() {
-        pt::shadow(p, kr, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.12 }));
+        pt::shadow(p, kr, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v639_chip_shadow_a(dark)));
     } else {
         pt::glow(p, kr, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
     }
@@ -1348,7 +1355,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     pt::top_hl(p, kr, pt::R_SMALL, dark, 0.85);
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(kr, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, if dark { 0.12 } else { 0.06 }));
+        p.rect_filled(kr, CornerRadius::same(pt::R_SMALL), pt::mix(chip_bg, col.accent, v639_chip_hover_mix_k(dark)));
         p.rect(kr, CornerRadius::same(pt::R_SMALL), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
     pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
@@ -3553,6 +3560,20 @@ fn v638_track_bot_hi_a(dark: bool) -> f32 {
 /// v0.2.638：模式轨顶部内阴影透明度——深色 0.28（0x3e8f_5c29）、浅色 0.10（0x3dcc_cccd）。
 fn v638_track_top_shadow_a(dark: bool) -> f32 {
     if dark { 0.28 } else { 0.10 }
+}
+
+/// v0.2.639：hero 地址 / 密钥芯片常态暗色投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.36（0x3eb8_51ec）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.36 } else { 0.12 }` 逐位一致；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v639_chip_shadow_a(dark: bool) -> f32 {
+    if dark { 0.36f32 } else { 0.12f32 }
+}
+
+/// v0.2.639：hero 地址 / 密钥芯片悬停底色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.12（0x3df5_c28f）、浅色恒 0.06（0x3d75_c28f），与旧内联 `if dark { 0.12 } else { 0.06 }` 逐位一致；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v639_chip_hover_mix_k(dark: bool) -> f32 {
+    if dark { 0.12f32 } else { 0.06f32 }
 }
 
 fn v637_mode_track_edge_a(dark: bool) -> f32 {
@@ -9772,5 +9793,57 @@ mod tests {
             assert_eq!(v638_track_top_shadow_a(true).to_bits(), 0x3e8f_5c29);
             assert_eq!(v638_track_top_shadow_a(false).to_bits(), 0x3dcc_cccd);
         }
+    }
+
+    // ---- v0.2.639：hero 地址 / 密钥芯片常态投影透明度抽离 v639_chip_shadow_a ----
+    #[test]
+    fn v639_chip_shadow_a_branches() {
+        use super::{v639_chip_hover_mix_k, v639_chip_shadow_a};
+        assert_eq!(v639_chip_shadow_a(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v639_chip_shadow_a(false).to_bits(), 0x3df5_c28f);
+        assert_eq!(v639_chip_hover_mix_k(true).to_bits(), 0x3df5_c28f);
+        assert_eq!(v639_chip_hover_mix_k(false).to_bits(), 0x3d75_c28f);
+        assert!(v639_chip_shadow_a(true).is_finite());
+        assert!(v639_chip_shadow_a(false).is_finite());
+        assert!(v639_chip_hover_mix_k(true).is_finite());
+        assert!(v639_chip_hover_mix_k(false).is_finite());
+        assert!(v639_chip_shadow_a(true) > 0.0 && v639_chip_shadow_a(true) <= 1.0);
+        assert!(v639_chip_shadow_a(false) > 0.0 && v639_chip_shadow_a(false) <= 1.0);
+        assert!(v639_chip_hover_mix_k(true) > 0.0 && v639_chip_hover_mix_k(true) <= 1.0);
+        assert!(v639_chip_hover_mix_k(false) > 0.0 && v639_chip_hover_mix_k(false) <= 1.0);
+        for dark in [true, false] {
+            let old_shadow: f32 = if dark { 0.36 } else { 0.12 };
+            let old_mix: f32 = if dark { 0.12 } else { 0.06 };
+            assert_eq!(v639_chip_shadow_a(dark).to_bits(), old_shadow.to_bits());
+            assert_eq!(v639_chip_hover_mix_k(dark).to_bits(), old_mix.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v639_chip_shadow_a(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v639_chip_shadow_a(false).to_bits(), 0x3df5_c28f);
+            assert_eq!(v639_chip_hover_mix_k(true).to_bits(), 0x3df5_c28f);
+            assert_eq!(v639_chip_hover_mix_k(false).to_bits(), 0x3d75_c28f);
+        }
+    }
+
+    // ---- v0.2.639：hero 地址 / 密钥芯片悬停底色混色权重抽离 v639_chip_hover_mix_k ----
+    #[test]
+    fn v639_chip_hover_mix_k_branches() {
+        use super::v639_chip_hover_mix_k;
+        assert_eq!(v639_chip_hover_mix_k(true).to_bits(), 0x3df5_c28f);
+        assert_eq!(v639_chip_hover_mix_k(false).to_bits(), 0x3d75_c28f);
+        assert!(v639_chip_hover_mix_k(true).is_finite());
+        assert!(v639_chip_hover_mix_k(false).is_finite());
+        assert!(v639_chip_hover_mix_k(true) > 0.0 && v639_chip_hover_mix_k(true) <= 1.0);
+        assert!(v639_chip_hover_mix_k(false) > 0.0 && v639_chip_hover_mix_k(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.12 } else { 0.06 };
+            assert_eq!(v639_chip_hover_mix_k(dark).to_bits(), old.to_bits());
+            assert_eq!(v639_chip_hover_mix_k(dark).to_bits(), v639_chip_hover_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v639_chip_hover_mix_k(true).to_bits(), 0x3df5_c28f);
+            assert_eq!(v639_chip_hover_mix_k(false).to_bits(), 0x3d75_c28f);
+        }
+        assert_eq!(v639_chip_hover_mix_k(false), v639_chip_hover_mix_k(false));
     }
 }

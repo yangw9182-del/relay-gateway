@@ -13,6 +13,13 @@
 //!   `if dark { 0.16 } else { 0.10 }`：深色恒 0.16（0x3e23_d70a）、浅色恒 0.10（0x3dcc_cccd）（用于 pt::mix(col.elevated, base_c/r.color, k)，逐位一致）；
 //!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
 //! - 新增测试 2 个 v637_stat_value_mix_k_branches / v637_vbar_pill_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 177 -> 179。
+//! v0.2.639：图表第一百四十三轮低风险打磨（复核 v0.2.638 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 柱状图悬停外扩轨描边 / 环形图悬停端帽内圈晕透明度抽成纯函数 v639_hbar_exp_edge_a（峰值行悬停外扩轨描边与环形图端帽内圈晕 2 处调用点，后处乘 hw），替换旧内联 `if dark { 0.30 } else { 0.22 }`：
+//!   深色恒 0.30（0x3e99_999a）、浅色恒 0.22（0x3e61_47ae）（用于 pt::a(r.color, a) / pt::a(*c, a * hw)，逐位一致）；
+//! - 柱状图峰值读数胶囊 / 悬停气泡柔光透明度抽成纯函数 v639_pill_glow_a（峰值胶囊 pt::glow 与悬停气泡 pt::glow 2 处调用点，后处乘 ba），替换旧内联 `if dark { 0.26 } else { 0.14 }`：
+//!   深色恒 0.26（0x3e85_1eb8）、浅色恒 0.14（0x3e0f_5c29）（用于 pt::glow(..., base_c/r.color, a, 7/6)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v639_hbar_exp_edge_a_branches / v639_pill_glow_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 181 -> 183。
 //! v0.2.638：图表第一百四十二轮低风险打磨（复核 v0.2.637 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 柱状图 / 柱顶网格中段透明度与刻度端点透明度抽成纯函数 v638_grid_end_a（横向轨道刻度、纵向柱图刻度端点各 1 处）与 v638_grid_mid_a（纵向柱图中段网格 1 处），深色 0.10（0x3dcc_cccd）/ 0.055（0x3d61_47ae），浅色 0.08（0x3da3_d70a）/ 0.045（0x3d38_51ec）；
 //! - 折线图面积渐暗中段权重与空态胶囊描边基透明度抽成纯函数 v638_chart_area_mid_k（line_chart_impl、line_chart2_impl、empty_state 胶囊描边共 3 处调用点），深色 0.36（0x3eb8_51ec）/ 浅色 0.24（0x3e75_c28f）；
@@ -2027,7 +2034,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         // v0.2.595：悬停 / 峰值外扩轨圆角走纯函数 v595_hbar_exp_cr（常规有限输入逐位不变；非有限回落 0）。
         let exp_cr = CornerRadius::same(v595_hbar_exp_cr(bar_h));
         if is_max && !dimmed {
-            p.rect_stroke(track.expand(1.0), exp_cr, Stroke::new(1.0, pt::a(r.color, if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
+            p.rect_stroke(track.expand(1.0), exp_cr, Stroke::new(1.0, pt::a(r.color, v639_hbar_exp_edge_a(dark))), StrokeKind::Inside);
         }
         if is_hov {
             fill_box(p, track.expand(1.0), exp_cr, pt::a(r.color, if dark { 0.14 } else { 0.08 }));
@@ -2710,7 +2717,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     }
                     let pill = Rect::from_center_size(Pos2::new(lx, ly), Vec2::new(pill_w, pill_h));
                     let bg = pt::mix(col.elevated, base_c, v637_vbar_pill_mix_k(dark));
-                    pt::glow(p, pill, 6, base_c, if dark { 0.26 } else { 0.14 }, 7);
+                    pt::glow(p, pill, 6, base_c, v639_pill_glow_a(dark), 7);
                     fill_box(p, pill, CornerRadius::same(6), bg);
                     p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0, pt::a(base_c, if dark { 0.54 } else { 0.44 })), StrokeKind::Inside);
                     pt::top_hl(p, pill, 6, dark, 0.85);
@@ -2953,7 +2960,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 ];
                 p.add(egui::Shape::convex_polygon(tri, pt::a(pt::mix(col.elevated, r.color, v637_vbar_pill_mix_k(dark)), ba), Stroke::NONE));
                 let bbg = pt::mix(col.elevated, r.color, v637_vbar_pill_mix_k(dark));
-                pt::glow(p, bub, 5, r.color, (if dark { 0.26 } else { 0.14 }) * ba, 6);
+                pt::glow(p, bub, 5, r.color, v639_pill_glow_a(dark) * ba, 6);
                 fill_box(p, bub, CornerRadius::same(5), pt::mix(bbg, col.surface, 1.0 - ba));
                 // v0.2.604：气泡描边透明度走纯函数 v604_bubble_edge_a（常规有限输入逐位一致；非有限回落 0.52 / 0.42）。
                 p.rect_stroke(bub, CornerRadius::same(5), Stroke::new(1.0, pt::a(r.color, v604_bubble_edge_a(dark, ba))), StrokeKind::Inside);
@@ -3307,7 +3314,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
                         if dark {
                             p.circle_filled(ep, sw * 0.5 + 2.6 + 1.8 * hw, pt::a(*c, 0.14 * hw));
                         }
-                        p.circle_filled(ep, sw * 0.5 + 0.9 + 1.9 * hw, pt::a(*c, (if dark { 0.30 } else { 0.22 }) * hw));
+                        p.circle_filled(ep, sw * 0.5 + 0.9 + 1.9 * hw, pt::a(*c, v639_hbar_exp_edge_a(dark) * hw));
                         p.circle_filled(ep, sw * 0.5 + 0.9, pt::a(pt::mix(*c, Color32::WHITE, 0.40), 0.95 * hw));
                     }
                     p.circle_filled(ep, sw * 0.5, c_eff);
@@ -5889,6 +5896,20 @@ fn v638_grid_mid_a(dark: bool) -> f32 {
 /// v0.2.638：面积渐暗中段权重 / 空态胶囊描边基透明度——深色 0.36（0x3eb8_51ec）、浅色 0.24（0x3e75_c28f）。
 fn v638_area_mid_k(dark: bool) -> f32 {
     if dark { 0.36 } else { 0.24 }
+}
+
+/// v0.2.639：柱状图悬停外扩轨描边 / 环形图悬停端帽内圈晕透明度（纯逻辑，便于单测）——
+/// 深色恒 0.30（0x3e99_999a）、浅色恒 0.22（0x3e61_47ae），与旧内联 `if dark { 0.30 } else { 0.22 }` 逐位一致；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v639_hbar_exp_edge_a(dark: bool) -> f32 {
+    if dark { 0.30f32 } else { 0.22f32 }
+}
+
+/// v0.2.639：柱状图峰值读数胶囊 / 悬停气泡柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.14（0x3e0f_5c29），与旧内联 `if dark { 0.26 } else { 0.14 }` 逐位一致；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v639_pill_glow_a(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.14f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10594,5 +10615,62 @@ mod tests {
             assert_eq!(v638_area_mid_k(true).to_bits(), 0x3eb8_51ec);
             assert_eq!(v638_area_mid_k(false).to_bits(), 0x3e75_c28f);
         }
+    }
+
+    // ---- v0.2.639：柱状图悬停外扩轨描边 / 环形图端帽内圈晕透明度抽离 v639_hbar_exp_edge_a ----
+    #[test]
+    fn v639_hbar_exp_edge_a_branches() {
+        use super::{v639_hbar_exp_edge_a, v639_pill_glow_a};
+        assert_eq!(v639_hbar_exp_edge_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v639_hbar_exp_edge_a(false).to_bits(), 0x3e61_47ae);
+        assert_eq!(v639_pill_glow_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v639_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
+        assert!(v639_hbar_exp_edge_a(true).is_finite());
+        assert!(v639_hbar_exp_edge_a(false).is_finite());
+        assert!(v639_pill_glow_a(true).is_finite());
+        assert!(v639_pill_glow_a(false).is_finite());
+        assert!(v639_hbar_exp_edge_a(true) > 0.0 && v639_hbar_exp_edge_a(true) <= 1.0);
+        assert!(v639_hbar_exp_edge_a(false) > 0.0 && v639_hbar_exp_edge_a(false) <= 1.0);
+        assert!(v639_pill_glow_a(true) > 0.0 && v639_pill_glow_a(true) <= 1.0);
+        assert!(v639_pill_glow_a(false) > 0.0 && v639_pill_glow_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old_edge: f32 = if dark { 0.30 } else { 0.22 };
+            let old_glow: f32 = if dark { 0.26 } else { 0.14 };
+            assert_eq!(v639_hbar_exp_edge_a(dark).to_bits(), old_edge.to_bits());
+            assert_eq!(v639_pill_glow_a(dark).to_bits(), old_glow.to_bits());
+            let hw: f32 = 0.5;
+            let old_cap: f32 = (if dark { 0.30 } else { 0.22 }) * hw;
+            assert_eq!((v639_hbar_exp_edge_a(dark) * hw).to_bits(), old_cap.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v639_hbar_exp_edge_a(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v639_hbar_exp_edge_a(false).to_bits(), 0x3e61_47ae);
+            assert_eq!(v639_pill_glow_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v639_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
+        }
+    }
+
+    // ---- v0.2.639：柱状图峰值读数胶囊 / 悬停气泡柔光透明度抽离 v639_pill_glow_a ----
+    #[test]
+    fn v639_pill_glow_a_branches() {
+        use super::v639_pill_glow_a;
+        assert_eq!(v639_pill_glow_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v639_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
+        assert!(v639_pill_glow_a(true).is_finite());
+        assert!(v639_pill_glow_a(false).is_finite());
+        assert!(v639_pill_glow_a(true) > 0.0 && v639_pill_glow_a(true) <= 1.0);
+        assert!(v639_pill_glow_a(false) > 0.0 && v639_pill_glow_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.26 } else { 0.14 };
+            assert_eq!(v639_pill_glow_a(dark).to_bits(), old.to_bits());
+            let ba: f32 = 0.75;
+            let old_bub: f32 = (if dark { 0.26 } else { 0.14 }) * ba;
+            assert_eq!((v639_pill_glow_a(dark) * ba).to_bits(), old_bub.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v639_pill_glow_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v639_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
+        }
+        assert_eq!(v639_pill_glow_a(true), v639_pill_glow_a(true));
     }
 }

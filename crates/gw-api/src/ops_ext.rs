@@ -3,6 +3,8 @@
 //!
 //! v0.2.541：OIDC JWT 严格要求恰好三段且各段非空；`exp` 浮点越过 u64 上限时显式饱和到 `u64::MAX`。
 //! v0.2.592：本机会话扫描的条数上限夹紧抽成纯函数 `v592_session_scan_limit`（0→1，超 100→100，无 panic）。
+//! v0.2.639：预算告警提醒冷却判定 `now.saturating_sub(prev) < window`（仅 `Some(prev)` 分支内）
+//! 抽成纯函数 `v639_budget_cooldown_active(now: u64, prev: u64, window: u64) -> bool`（全 u64 域逐位一致，含时钟回拨/饱和边界）；单测 14 → 15。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,6 +66,18 @@ fn budget_alert_window(cooldown_secs: u64) -> u64 {
     } else {
         cooldown_secs
     }
+}
+
+/// v0.2.639：预算告警提醒冷却判定（纯函数，`maybe_alert_budget` 在 `Some(prev)` 分支内联）。
+///
+/// 与旧内联式 `now.saturating_sub(prev) < window` 全 u64 域逐位一致：
+/// - `now - prev`（saturating_sub，时钟回拨时饱和为 0）严格小于 `window` → `true`（冷却中，静默跳过）；
+/// - 恰等 `window`（含 `window == 0` 的边界）或大于 `window` → `false`（允许推送）；
+/// - `now = u64::MAX, prev = 0, window = u64::MAX`：差恰等 window → `false`。
+/// 只有比较与饱和减，无溢出、无 panic、无非有限值路径；读写锁与 `Some(prev)` 分支语义不变。
+fn v639_budget_cooldown_active(now: u64, prev: u64, window: u64) -> bool {
+    // v0.2.639：距上次推送仍在冷却窗口内（含时钟回拨归零）。
+    now.saturating_sub(prev) < window
 }
 
 /// v0.2.573：通知目标字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
@@ -264,7 +278,8 @@ impl OpsExtStore {
         {
             let last = self.last_budget_alert.read();
             if let Some(prev) = *last {
-                if now.saturating_sub(prev) < window {
+                // v0.2.639：冷却判定走纯函数 v639_budget_cooldown_active（逐位一致）。
+                if v639_budget_cooldown_active(now, prev, window) {
                     return None;
                 }
             }
@@ -829,5 +844,55 @@ mod tests {
         for l in [0usize, 1, 2, 99, 100, 101, 120, 9999, usize::MAX] {
             assert_eq!(v592_session_scan_limit(l), l.clamp(1, 100));
         }
+    }
+
+    // ---------- v0.2.639：预算告警冷却判定抽成纯函数 v639_budget_cooldown_active ----------
+    #[test]
+    fn v639_budget_cooldown_active_branches_match_inline_and_edges() {
+        use super::v639_budget_cooldown_active;
+        let mut cases = 0u32;
+        // 手算：prev=1000, window=600 → 差 >= 600 放行，差 < 600 冷却中（时钟回拨差归 0 → 冷却中）。
+        assert!(!v639_budget_cooldown_active(1600, 1000, 600));
+        assert!(v639_budget_cooldown_active(1599, 1000, 600));
+        assert!(v639_budget_cooldown_active(1000, 1000, 600));
+        assert!(v639_budget_cooldown_active(500, 1000, 600));
+        // 无上次推送（None 分支不进函数）：prev=0 是等价边界，差恰等 window 放行。
+        assert!(v639_budget_cooldown_active(0, 0, 600));
+        assert!(!v639_budget_cooldown_active(600, 0, 600));
+        // window == 0：旧式 `x < 0` 在 u64 恒 false（含回拨饱和为 0），不再静默。
+        assert!(!v639_budget_cooldown_active(0, 0, 0));
+        assert!(!v639_budget_cooldown_active(1000, 1000, 0));
+        assert!(!v639_budget_cooldown_active(u64::MAX, 0, 0));
+        // window == 1：只有差 0（含时钟回拨）才冷却中。
+        assert!(v639_budget_cooldown_active(1000, 1000, 1));
+        assert!(v639_budget_cooldown_active(0, 1, 1));
+        assert!(!v639_budget_cooldown_active(1001, 1000, 1));
+        assert!(!v639_budget_cooldown_active(u64::MAX, u64::MAX - 1, 1));
+        // u64 极值：差恰等 window 放行 / 差 window-1 冷却 / 时钟回拨归零不溢出。
+        assert!(!v639_budget_cooldown_active(u64::MAX, 0, u64::MAX));
+        assert!(!v639_budget_cooldown_active(u64::MAX, 0, u64::MAX - 1));
+        assert!(v639_budget_cooldown_active(u64::MAX, 1, u64::MAX));
+        assert!(!v639_budget_cooldown_active(u64::MAX, 1, u64::MAX - 1));
+        assert!(v639_budget_cooldown_active(0, u64::MAX, u64::MAX));
+        assert!(v639_budget_cooldown_active(100, u64::MAX, 600));
+        assert!(!v639_budget_cooldown_active(100, u64::MAX, 0));
+        assert!(v639_budget_cooldown_active(u64::MAX, u64::MAX, u64::MAX - 1));
+        assert!(!v639_budget_cooldown_active(u64::MAX, u64::MAX, 0));
+        assert!(v639_budget_cooldown_active(u64::MAX, u64::MAX, u64::MAX));
+        // 逐组对照旧内联式：now 6 × prev 7 × window 6 = 252 组。
+        for now in [0u64, 1, 599, 600, 1000, u64::MAX] {
+            for prev in [0u64, 1, 400, 1000, 1001, u64::MAX - 1, u64::MAX] {
+                for window in [0u64, 1, 2, 599, 600, u64::MAX] {
+                    let old = now.saturating_sub(prev) < window;
+                    assert_eq!(
+                        v639_budget_cooldown_active(now, prev, window),
+                        old,
+                        "now={now} prev={prev} window={window}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 252);
     }
 }

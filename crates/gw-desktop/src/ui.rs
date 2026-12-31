@@ -102,6 +102,7 @@
 //! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 内嵌玻璃面板底部受光白 alpha（f32，作为 `glass_bottom_lit(..., Color32::WHITE, ...)` 的 alpha 入参，6 处调用）抽为纯函数 `v636_glass_bottom_f`：深色 0.050 / 浅色 0.0 常量；卡片顶部强调色玻璃受光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_card_sheen_accent_f`：深色 0.070 / 浅色 0.060 常量（均无缓动，按旧内联逐位一致；to_bits：v636_glass_bottom_f true → 0x3d4c_cccd、false → 0x0000_0000；v636_card_sheen_accent_f true → 0x3d8f_5c29、false → 0x3d75_c28f）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（1 处，2026-12-31）— 卡片顶部玻璃受光（glass_sheen）白色 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v633_card_sheen_a`：深色 0.075 / 浅色 0.72 常量（无缓动），按旧内联 `if dark { 0.075 } else { 0.72 }` 逐位一致（to_bits：dark=true 为 0x3d99_999a；dark=false 为 0x3f38_51ec）；入参仅 bool，无非有限输入；定义第 6887 行、调用点第 3149 行（1 处）、测试 `v633_card_sheen_a_branches` 第 16590 行（fn 第 16591 行）（mod tests 末尾，新增 1 个 #[test]，87 为 88）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.638：低风险纯重构（2 处，2026-12-31）—— 顶栏 Logo 强调色柔光与 KPI 语义信标圆环描边 alpha（f32，2 处调用：`pt::glow(&p, logo, ...)` 与 `pt::a(tint, ...)`）抽为纯函数 `v638_logo_kpi_glow_f`：深色 0.42 / 浅色 0.30，按旧内联 `if dark { 0.42 } else { 0.30 }` 逐位一致（to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e99_999a）；选中态工具项 / 页码胶囊强调色柔光与细描边 alpha（f32，2 处调用：`pt::glow(..., ..., 8, col.accent, ..., 10)` 与 `pt::a(col.accent, ...)`）抽为纯函数 `v638_selected_ring_f`：深色 0.36 / 浅色 0.26，按旧内联 `if dark { 0.36 } else { 0.26 }` 逐位一致（to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e85_1eb8）。两函数共用测试 `v638_logo_kpi_and_selected_ring_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
+//! - v0.2.639：低风险纯重构（2 处，2026-12-31）—— 单行输入框（text_input）与多行文本域（text_area）顶部受光墨色发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v639_tif_hline_a`：深色 0.12 / 浅色 0.05 常量（无缓动），按旧内联 `if dark { 0.12 } else { 0.05 }` 逐位一致（to_bits：dark=true → 0x3df5_c28f；dark=false → 0x3d4c_cccd）；搜索框（search_box）底缘墨色隐线 alpha 与插件市场芯片 / 默认选项芯片 / 市场插件包名芯片底面墨色淡染混比（f32，作为 `pt::a(col.ink, ...)` 与 `pt::mix(col.surface, col.ink, ...)` 的入参，2 + 3 = 5 处调用）抽为纯函数 `v639_ink_wash_f`：深色 0.05 / 浅色 0.03 常量（无缓动），按旧内联 `if dark { 0.05 } else { 0.03 }` / `if col.dark { 0.05 } else { 0.03 }` 逐位一致（to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3cf5_c28f）。两函数共用测试 `v639_tif_hline_and_ink_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参，3 处调用）抽为纯函数 637_focus_ring_a：深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）；聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参，5 处调用）抽为纯函数 637_focus_ring2_a：深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。两函数共用测试 637_focus_ring_a_branches（mod tests 末尾），沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -5251,14 +5252,14 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
             let x0 = rect.min.x + 12.0;
             let x1 = rect.max.x - 12.0;
             let xm = (x0 + x1) * 0.5;
-            p.rect_filled(Rect::from_min_size(Pos2::new(x0, rect.max.y - 1.0), Vec2::new((x1 - x0).max(1.0), 1.0)), CornerRadius::ZERO, pt::a(col.ink, if dark { 0.05 } else { 0.03 }));
+            p.rect_filled(Rect::from_min_size(Pos2::new(x0, rect.max.y - 1.0), Vec2::new((x1 - x0).max(1.0), 1.0)), CornerRadius::ZERO, pt::a(col.ink, v639_ink_wash_f(dark)));
             pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(x0, rect.max.y - 1.4), Vec2::new((xm - x0).max(1.0), 1.2)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
             pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.4), Vec2::new((x1 - xm).max(1.0), 1.2)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
         } else {
             p.hline(
                 egui::Rangef::new(rect.min.x + 8.0, rect.max.x - 8.0),
                 rect.max.y - 1.0,
-                Stroke::new(1.0, pt::a(col.ink, if dark { 0.05 } else { 0.03 })),
+                Stroke::new(1.0, pt::a(col.ink, v639_ink_wash_f(dark))),
             );
         }
     }
@@ -5378,7 +5379,7 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     p.hline(
         egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0),
         rect.min.y + 1.0,
-        Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
+        Stroke::new(1.0, pt::a(col.ink, v639_tif_hline_a(dark))),
     );
     if focused {
         p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, v637_focus_ring_a(dark))), StrokeKind::Inside);
@@ -5441,7 +5442,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
     ui.painter().hline(
         egui::Rangef::new(fr.min.x + 7.0, fr.max.x - 7.0),
         fr.min.y + 1.0,
-        Stroke::new(1.0, pt::a(col.ink, if dark { 0.12 } else { 0.05 })),
+        Stroke::new(1.0, pt::a(col.ink, v639_tif_hline_a(dark))),
     );
     // v0.2.526：聚焦 / 失焦光晕、描边、双层外环与底缘受光线改 120ms 缓动（沿用内部 TextEdit 响应 Id 子盐 tafoc，
     // 不新增 Id、不常驻重绘）；失焦时平滑淡出，原先聚焦瞬切消失的硬跳不再出现。
@@ -11000,7 +11001,7 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(pname, 40)).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
                         if !pkg.is_empty() {
                             egui::Frame::new()
-                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                                .fill(pt::mix(col.surface, col.ink, v639_ink_wash_f(col.dark)))
                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
@@ -11168,7 +11169,7 @@ impl NativeApp {
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             // v0.2.505：默认选项芯片补顶部玻璃受光。
                                             let dfr = egui::Frame::new()
-                                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                                                .fill(pt::mix(col.surface, col.ink, v639_ink_wash_f(col.dark)))
                                                 .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
                                                 .corner_radius(CornerRadius::same(6))
                                                 .inner_margin(Margin::symmetric(6, 1))
@@ -11329,7 +11330,7 @@ impl NativeApp {
                                     pill(ui, col, "社区", col.info());
                                 }
                                 egui::Frame::new()
-                                    .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                                    .fill(pt::mix(col.surface, col.ink, v639_ink_wash_f(col.dark)))
                                     .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(6, 1))
@@ -13284,6 +13285,20 @@ fn v638_logo_kpi_glow_f(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e85_1eb8）。入参仅 bool，无非有限输入。
 fn v638_selected_ring_f(dark: bool) -> f32 {
     if dark { 0.36_f32 } else { 0.26_f32 }
+}
+
+/// v0.2.639：单行输入框 / 多行文本域顶部受光墨色发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）——
+/// 深色 0.12 / 浅色 0.05 常量（无缓动），按旧内联 `if dark { 0.12 } else { 0.05 }` 逐位一致
+/// （to_bits：dark=true → 0x3df5_c28f；dark=false → 0x3d4c_cccd）。入参仅 bool，无非有限输入。
+fn v639_tif_hline_a(dark: bool) -> f32 {
+    if dark { 0.12_f32 } else { 0.05_f32 }
+}
+
+/// v0.2.639：搜索框底缘墨色隐线 alpha 与插件芯片 / 选项芯片底面墨色淡染混比（f32，作为 `pt::a(col.ink, ...)` 与 `pt::mix(col.surface, col.ink, ...)` 的入参）——
+/// 深色 0.05 / 浅色 0.03 常量（无缓动），按旧内联 `if dark { 0.05 } else { 0.03 }` 逐位一致
+/// （to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3cf5_c28f）。入参仅 bool，无非有限输入。
+fn v639_ink_wash_f(dark: bool) -> f32 {
+    if dark { 0.05_f32 } else { 0.03_f32 }
 }
 
 #[cfg(test)]
@@ -16751,5 +16766,26 @@ mod tests {
         assert!(v638_logo_kpi_glow_f(false).is_finite());
         assert!(v638_selected_ring_f(true).is_finite());
         assert!(v638_selected_ring_f(false).is_finite());
+    }
+
+    #[test]
+    fn v639_tif_hline_and_ink_wash_f_branches() {
+        use super::{v639_ink_wash_f, v639_tif_hline_a};
+        // v0.2.639：输入框 / 文本域顶部发丝线墨色 alpha，与旧内联 if dark { 0.12 } else { 0.05 } 逐位一致（to_bits）。
+        assert_eq!(v639_tif_hline_a(true).to_bits(), 0x3df5_c28f);
+        assert_eq!(v639_tif_hline_a(false).to_bits(), 0x3d4c_cccd);
+        // v0.2.639：搜索框底缘隐线 / 芯片底面墨色淡染系数，与旧内联 if dark { 0.05 } else { 0.03 } 逐位一致（to_bits）。
+        assert_eq!(v639_ink_wash_f(true).to_bits(), 0x3d4c_cccd);
+        assert_eq!(v639_ink_wash_f(false).to_bits(), 0x3cf5_c28f);
+        for &dark in &[true, false] {
+            let old_hline = if dark { 0.12_f32 } else { 0.05_f32 };
+            assert_eq!(v639_tif_hline_a(dark).to_bits(), old_hline.to_bits());
+            let old_wash = if dark { 0.05_f32 } else { 0.03_f32 };
+            assert_eq!(v639_ink_wash_f(dark).to_bits(), old_wash.to_bits());
+        }
+        assert!(v639_tif_hline_a(true).is_finite());
+        assert!(v639_tif_hline_a(false).is_finite());
+        assert!(v639_ink_wash_f(true).is_finite());
+        assert!(v639_ink_wash_f(false).is_finite());
     }
 }

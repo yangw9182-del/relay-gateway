@@ -96,6 +96,7 @@
 //! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 环形图图例行（含环形 / 折线图例）图例圆点底晕 alpha（f32，作为 `pt::a(..., ...)` 的 alpha 入参，3 处调用）抽为纯函数 `v636_legend_dot_a`：深色 0.20 / 浅色 0.14 常量；环形图图例表头与明细表头强调刻度柔光 alpha（f32，作为 `pt::glow(p, htk, 1, col.accent, ..., 4)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_head_tick_glow_a`：深色 0.34 / 浅色 0.22 常量（均无缓动，按旧内联逐位一致；to_bits：v636_legend_dot_a true → 0x3e4c_cccd、false → 0x3e0f_5c29；v636_head_tick_glow_a true → 0x3eae_147b、false → 0x3e61_47ae）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（2 处，2026-12-31）— mode_chart 明细行占比条底轨与 calls 右侧迷你滚动条底轨的墨色 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v633_ink_track_a`：深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits：dark=true 为 0x3d8f_5c29；dark=false 为 0x3d61_47ad）；入参仅 bool，无非有限输入；定义第 3578 行、调用点第 720 行与第 1495 行（2 处）、测试 `v633_ink_track_a_branches` 第 6698 行（fn 第 6699 行）（mod tests 末尾，新增 1 个 #[test]，86 为 87）。复核上一轮 v632_ck_bar_top_a 现定义第 3571 行、调用点第 1645 行、测试第 6677/6678 行，无回退。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.638：低风险纯重构（2 处，2026-12-31）—— 概览卡说明文字前刻度柔光与「只看失败」选中态方框投影 alpha（f32，2 处调用：`pt::glow(p, stk, 1, col.accent, ..., 4)` 与 `pt::a(Tone::Rose.c500(), ...)`）抽为纯函数 `v638_ov_tick_rose_glow_f`：深色 0.42 / 浅色 0.28，按旧内联 `if dark { 0.42 } else { 0.28 }` 逐位一致（to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e8f_5c29）；（环形 / 条形）图例行占比条填充向卡片面色的淡化混比与峰值行数值向行语义色的轻靠混比（f32，2 处调用：`pt::mix(r.color, col.surface, ...)` 与 `pt::mix(col.ink, r.color, ...)`）抽为纯函数 `v638_donut_row_mix_f`：深色 0.30 / 浅色 0.22，按旧内联 `if dark { 0.30 } else { 0.22 }` 逐位一致（to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e61_47ae）。两函数共用测试 `v638_ov_tick_rose_glow_and_donut_row_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
+//! - v0.2.639：低风险纯重构（2 处，2026-12-31）—— 签到概览脚注状态徽章（运行中 / 降级）淡染底 alpha（f32，作为 `pt::a(Tone::Blue.c500() / Tone::Amber.c500(), ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v639_badge_bg_a`：深色 0.16 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.14 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e0f_5c29）；卡片脚注分隔线中段向强调色轻靠的混比系数（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参，1 处调用）抽为纯函数 `v639_accent_soft_mix_f`：深色 0.16 / 浅色 0.12 常量（无缓动），按旧内联 `if col.dark { 0.16 } else { 0.12 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3df5_c28f）。两函数共用测试 `v639_badge_bg_and_accent_soft_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参，3 处调用）抽为纯函数 637_fail_icon_fill_a：深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）；最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参，2 处调用）抽为纯函数 637_dot_fill_a：深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。两函数共用测试 637_fail_icon_fill_a_branches（mod tests 末尾），沿用既有 Id 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -810,7 +811,7 @@ fn foot_rule(p: &Painter, col: &Colors, r: Rect) {
         // v0.2.526：深色中段由 0.60 提到 0.76（暗底与卡片面近乎融平），浅色维持 0.65 不变。
         // v0.2.550：分隔线中段往强调色轻靠（沿用既有淡发丝口径，仅中段提一档层次，不改几何）。
         let mid_a = if col.dark { 0.84 } else { 0.74 };
-        let mid_c = pt::mix(col.divider(), col.accent, if col.dark { 0.16_f32 } else { 0.12_f32 });
+        let mid_c = pt::mix(col.divider(), col.accent, v639_accent_soft_mix_f(col.dark));
         // v0.2.575：左右半段宽走纯函数 v575_foot_seg_w（常规逐像素一致，非有限 / 溢出回落 1.0）。
         pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(v575_foot_seg_w(xm, x0), 1.0)), pt::a(mid_c, 0.0), pt::a(mid_c, mid_a));
         pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(xm, y), Vec2::new(v575_foot_seg_w(x1, xm), 1.0)), pt::a(mid_c, mid_a), pt::a(mid_c, 0.0));
@@ -1612,7 +1613,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // v0.2.545：窄卡防溢出 —— 按右缘可用宽度传入 ch::badge_max（常规宽度与旧 ch::badge 输出逐像素一致）；极端放不下返回 0 时整枚让位。
         // v0.2.570：右缘可用宽走纯函数 v570_ck_badge_avail（常规宽度逐像素一致，非有限 / 溢出归 0 整枚让位）。
         let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
-        let bw = ch::badge_max(p, nx, fy, r_avail, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), if dark { 0.16 } else { 0.14 }));
+        let bw = ch::badge_max(p, nx, fy, r_avail, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), v639_badge_bg_a(dark)));
         if bw > 0.0 {
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
             ckb_fx(ui, p, br, Tone::Blue, egui::Id::new(("ovm", key, "ckb", 0))).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
@@ -1624,7 +1625,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // v0.2.570：同走纯函数 v570_ck_badge_avail。
         let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
         let d_txt = format!("降级 {degraded:.0} 站");
-        let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), if dark { 0.16 } else { 0.14 }));
+        let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), v639_badge_bg_a(dark)));
         if w > 0.0 {
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
             ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
@@ -3644,6 +3645,20 @@ fn v638_ov_tick_rose_glow_f(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e61_47ae）。入参仅 bool，无非有限输入。
 fn v638_donut_row_mix_f(dark: bool) -> f32 {
     if dark { 0.30_f32 } else { 0.22_f32 }
+}
+
+/// v0.2.639：签到概览脚注状态徽章（运行中 / 降级）淡染底 alpha（f32，作为 `pt::a(Tone::Blue.c500() / Tone::Amber.c500(), ...)` 的 alpha 入参）——
+/// 深色 0.16 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.14 }` 逐位一致
+/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e0f_5c29）。入参仅 bool，无非有限输入。
+fn v639_badge_bg_a(dark: bool) -> f32 {
+    if dark { 0.16_f32 } else { 0.14_f32 }
+}
+
+/// v0.2.639：卡片脚注分隔线中段向强调色轻靠的混比系数（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参）——
+/// 深色 0.16 / 浅色 0.12 常量（无缓动），按旧内联 `if col.dark { 0.16 } else { 0.12 }` 逐位一致
+/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3df5_c28f）。入参仅 bool，无非有限输入。
+fn v639_accent_soft_mix_f(dark: bool) -> f32 {
+    if dark { 0.16_f32 } else { 0.12_f32 }
 }
 
 #[cfg(test)]
@@ -6858,5 +6873,26 @@ mod tests {
         assert!(v638_ov_tick_rose_glow_f(false).is_finite());
         assert!(v638_donut_row_mix_f(true).is_finite());
         assert!(v638_donut_row_mix_f(false).is_finite());
+    }
+
+    #[test]
+    fn v639_badge_bg_and_accent_soft_mix_f_branches() {
+        use super::{v639_accent_soft_mix_f, v639_badge_bg_a};
+        // v0.2.639：脚注运行中 / 降级徽章淡染底 alpha，与旧内联 if dark { 0.16 } else { 0.14 } 逐位一致（to_bits）。
+        assert_eq!(v639_badge_bg_a(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v639_badge_bg_a(false).to_bits(), 0x3e0f_5c29);
+        // v0.2.639：卡片脚注分隔线中段向强调色轻靠混比，与旧内联 if col.dark { 0.16 } else { 0.12 } 逐位一致（to_bits）。
+        assert_eq!(v639_accent_soft_mix_f(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v639_accent_soft_mix_f(false).to_bits(), 0x3df5_c28f);
+        for &dark in &[true, false] {
+            let old_bg = if dark { 0.16_f32 } else { 0.14_f32 };
+            assert_eq!(v639_badge_bg_a(dark).to_bits(), old_bg.to_bits());
+            let old_mix = if dark { 0.16_f32 } else { 0.12_f32 };
+            assert_eq!(v639_accent_soft_mix_f(dark).to_bits(), old_mix.to_bits());
+        }
+        assert!(v639_badge_bg_a(true).is_finite());
+        assert!(v639_badge_bg_a(false).is_finite());
+        assert!(v639_accent_soft_mix_f(true).is_finite());
+        assert!(v639_accent_soft_mix_f(false).is_finite());
     }
 }

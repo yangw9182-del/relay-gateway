@@ -14,6 +14,10 @@
 //!
 //! v0.2.588：把失败计数推进（窗口内累加、超窗归零后从 1 起算、`u32` 饱和）抽成纯函数
 //! `v588_next_fail_count`，`failed` 沿用同一口径，并补手算单测。
+//!
+//! v0.2.639：`failed` 的跳过判定 `status == 401 || status == 403` 抽成纯函数
+//! `v639_compact_auth_status_skipped(status: u16) -> bool`（仅替换状态比较本身，
+//! `key.is_empty()` 短路、锁获取与 `why_cut` 顺序不变）；单测 18 → 19。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -90,6 +94,18 @@ fn v588_next_fail_count(n: u32, now_ms: u64, last_ms: u64) -> u32 {
     base.saturating_add(1)
 }
 
+/// v0.2.639：压缩失败是否属于「登录问题」而跳过的状态判定（纯函数，`failed` 内联
+/// `status == 401 || status == 403`）。
+///
+/// 与旧内联式 `status == 401 || status == 403` 全 u16 域逐位一致：
+/// - `status == 401`（Unauthorized）或 `status == 403`（Forbidden）→ `true`（不计数、不熔断）；
+/// - 其余任意状态（含 `0`、400、404、429、500、502 及 `u16::MAX`）→ `false`（照常计数）。
+/// 纯 `u16` 相等比较，无算术、无溢出、无 panic；调用处 `key.is_empty() || ...` 的短路顺序不变。
+fn v639_compact_auth_status_skipped(status: u16) -> bool {
+    // v0.2.639：401/403 是登录问题，不计入压缩失败。
+    status == 401 || status == 403
+}
+
 #[derive(Clone, Debug, Default)]
 struct Fail {
     /// 连续失败次数。
@@ -148,7 +164,8 @@ impl CompactGuard {
     /// 两件事被刻意跳过：401/403 说明是登录问题（这一趟没花钱，换好凭据就该放行），
     /// 以及没有对话身份的请求（空 key）。
     pub fn failed(&self, key: &str, status: u16, why: &str, now_ms: u64) {
-        if key.is_empty() || status == 401 || status == 403 {
+        // v0.2.639：登录类状态跳过判定走纯函数 v639_compact_auth_status_skipped（逐位一致）。
+        if key.is_empty() || v639_compact_auth_status_skipped(status) {
             return;
         }
         let why = why_cut(why);
@@ -612,5 +629,75 @@ mod tests {
         // now_ms = u64::MAX、last_ms = 0：差极大 >= w -> 1；now_ms=0,last_ms=u64::MAX -> 回拨 -> 累加。
         assert_eq!(v588_next_fail_count(5, u64::MAX, 0), 1);
         assert_eq!(v588_next_fail_count(5, 0, u64::MAX), 6);
+    }
+
+    // ---- v0.2.639：failed 登录类状态跳过判定抽离 v639_compact_auth_status_skipped ----
+    #[test]
+    fn v639_compact_auth_status_skipped_branches_match_inline_and_edges() {
+        use super::v639_compact_auth_status_skipped;
+        let mut cases = 0u32;
+        // 手算：仅 401 / 403 跳过，邻近值均计数。
+        assert!(v639_compact_auth_status_skipped(401));
+        assert!(v639_compact_auth_status_skipped(403));
+        assert!(!v639_compact_auth_status_skipped(400));
+        assert!(!v639_compact_auth_status_skipped(402));
+        assert!(!v639_compact_auth_status_skipped(404));
+        assert!(!v639_compact_auth_status_skipped(0));
+        assert!(!v639_compact_auth_status_skipped(1));
+        assert!(!v639_compact_auth_status_skipped(200));
+        assert!(!v639_compact_auth_status_skipped(429));
+        assert!(!v639_compact_auth_status_skipped(500));
+        assert!(!v639_compact_auth_status_skipped(502));
+        assert!(!v639_compact_auth_status_skipped(503));
+        // u16 极值边界：u16::MAX 及邻近不命中。
+        assert!(!v639_compact_auth_status_skipped(u16::MAX));
+        assert!(!v639_compact_auth_status_skipped(u16::MAX - 1));
+        // 对照旧内联式：状态集合 × 全体断言。
+        let statuses = [
+            0u16,
+            1,
+            100,
+            200,
+            204,
+            301,
+            400,
+            401,
+            402,
+            403,
+            404,
+            429,
+            500,
+            502,
+            503,
+            599,
+            999,
+            4999,
+            65534,
+            u16::MAX,
+        ];
+        for status in statuses {
+            let old = status == 401 || status == 403;
+            assert_eq!(
+                v639_compact_auth_status_skipped(status),
+                old,
+                "status={status}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 20);
+        // 整段 0..=1023 与旧式逐一一致，仅 401 / 403 两个命中。
+        let mut hits = 0u32;
+        for status in 0u16..=1023 {
+            let old = status == 401 || status == 403;
+            assert_eq!(
+                v639_compact_auth_status_skipped(status),
+                old,
+                "status={status}"
+            );
+            if v639_compact_auth_status_skipped(status) {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 2);
     }
 }
