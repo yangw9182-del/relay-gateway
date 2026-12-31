@@ -93,6 +93,7 @@
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 环形图例每行底部迷你占比条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v630_ring_track_a`：深色 0.085 / 浅色 0.060 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致（to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d75_c28f）；入参仅 bool，无非有限输入；定义第 3555 行、调用点第 485 行（1 处）、测试 `v630_ring_track_a_branches` 第 6633 行（fn 第 6634 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。复核上一轮 v629_link_text_press_f 现定义第 3538 行、调用点第 308 行、测试第 6602/6603 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注「今日进度」迷你进度条底轨顶部发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v632_ck_bar_top_a`：深色 0.22 / 浅色 0.08 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.08 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3da3_d70a）；入参仅 bool，无非有限输入；定义第 3571 行、调用点第 1645 行（1 处）、测试 `v632_ck_bar_top_a_branches` 第 6677 行（fn 第 6678 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 模式轨道（head）底缘白高光发丝线 alpha 抽为纯函数 `v634_mode_track_hl_a`：深色 0.06 / 浅色 0.65 常量；环形图图例卡底缘白高光发丝线 alpha 抽为纯函数 `v634_donut_card_hl_a`：深色 0.065 / 浅色 0.55 常量（均无缓动，按旧内联逐位一致；沿用既有 Id 子盐，不新增 Id / 常驻重绘）。
+//! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 环形图图例行（含环形 / 折线图例）图例圆点底晕 alpha（f32，作为 `pt::a(..., ...)` 的 alpha 入参，3 处调用）抽为纯函数 `v636_legend_dot_a`：深色 0.20 / 浅色 0.14 常量；环形图图例表头与明细表头强调刻度柔光 alpha（f32，作为 `pt::glow(p, htk, 1, col.accent, ..., 4)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_head_tick_glow_a`：深色 0.34 / 浅色 0.22 常量（均无缓动，按旧内联逐位一致；to_bits：v636_legend_dot_a true → 0x3e4c_cccd、false → 0x3e0f_5c29；v636_head_tick_glow_a true → 0x3eae_147b、false → 0x3e61_47ae）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（2 处，2026-12-31）— mode_chart 明细行占比条底轨与 calls 右侧迷你滚动条底轨的墨色 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v633_ink_track_a`：深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits：dark=true 为 0x3d8f_5c29；dark=false 为 0x3d61_47ad）；入参仅 bool，无非有限输入；定义第 3578 行、调用点第 720 行与第 1495 行（2 处）、测试 `v633_ink_track_a_branches` 第 6698 行（fn 第 6699 行）（mod tests 末尾，新增 1 个 #[test]，86 为 87）。复核上一轮 v632_ck_bar_top_a 现定义第 3571 行、调用点第 1645 行、测试第 6677/6678 行，无回退。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -372,7 +373,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     p.hline(egui::Rangef::new(lr.min.x + 8.0, lr.max.x - 8.0), lr.max.y - 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, v634_donut_card_hl_a(dark))));
                     let hy = lr.min.y + hdr_h * 0.5 + 1.0;
                     let htk = Rect::from_min_size(Pos2::new(lx + 8.0, hy - 3.5), Vec2::new(2.2, 7.5));
-                    pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
+                    pt::glow(p, htk, 1, col.accent, v636_head_tick_glow_a(dark), 4);
                     p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.74 } else { 0.62 }));
                     // v0.2.509：深色主题图例表头「占比 / 合计」向 ink 混一档、底线略提亮，9pt 细字在极暗表面不发灰；浅色保持原口径。
                     let lg_hd = if dark { pt::mix(col.muted, col.ink, 0.30) } else { pt::a(col.muted, 0.94) };
@@ -452,7 +453,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             }
                         }
                         let dc = Pos2::new(lx + 16.0, y);
-                        p.circle_filled(dc, 6.0, pt::a(r.color, if dark { 0.20 } else { 0.14 }));
+                        p.circle_filled(dc, 6.0, pt::a(r.color, v636_legend_dot_a(dark)));
                         p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(r.color, if dark { 0.36 } else { 0.28 })));
                         p.circle_filled(dc, 2.6, r.color);
                         p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
@@ -551,7 +552,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 }
                 let cy = lr.center().y;
                 let bg_c = Pos2::new(lr.min.x + 12.0, cy);
-                p.circle_filled(bg_c, 5.6, pt::a(lc, if dark { 0.20 } else { 0.14 }));
+                p.circle_filled(bg_c, 5.6, pt::a(lc, v636_legend_dot_a(dark)));
                 p.circle_stroke(bg_c, 3.6, Stroke::new(1.0, pt::a(lc, 0.42)));
                 p.circle_filled(bg_c, 2.4, lc);
                 p.circle_filled(Pos2::new(bg_c.x - 0.65, bg_c.y - 0.65), 0.8, pt::a(Color32::WHITE, 0.62));
@@ -622,7 +623,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             // 窄卡片下小号 10.6pt 表头仍可读；表头下沿发丝线在深色略提（0.75→0.86）与 calls 表头一致。
             p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.75 })));
             let htk = Rect::from_min_size(Pos2::new(body.min.x + 36.0, hy - 4.0), Vec2::new(2.5, 8.0));
-            pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
+            pt::glow(p, htk, 1, col.accent, v636_head_tick_glow_a(dark), 4);
             p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.72 } else { 0.60 }));
             let hc = if dark { pt::mix(col.muted, col.ink, 0.24) } else { pt::mix(col.muted, col.ink, 0.12) };
             p.text(Pos2::new(body.min.x + 13.0, hy), Align2::CENTER_CENTER, "#", fh.clone(), hc);
@@ -1416,7 +1417,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let dx = body.min.x + 9.0;
         let dot_c = Pos2::new(dx, yy);
         let tcol = if dark { tone.c500() } else { tone.c600() };
-        p.circle_filled(dot_c, 5.8, pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
+        p.circle_filled(dot_c, 5.8, pt::a(tone.c500(), v636_legend_dot_a(dark)));
         p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dot_c, 2.6, tcol);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
@@ -3595,6 +3596,20 @@ fn v634_mode_track_hl_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3d85_1eb8；dark=false → 0x3f0c_cccd）。入参仅 bool，无非有限输入。
 fn v634_donut_card_hl_a(dark: bool) -> f32 {
     if dark { 0.065_f32 } else { 0.55_f32 }
+}
+
+/// v0.2.636：图例圆点底晕 alpha（f32，作为 `pt::a(..., ...)` 的 alpha 入参）——
+/// 深色 0.20 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.20 } else { 0.14 }` 逐位一致
+/// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e0f_5c29）。入参仅 bool，无非有限输入。
+fn v636_legend_dot_a(dark: bool) -> f32 {
+    if dark { 0.20_f32 } else { 0.14_f32 }
+}
+
+/// v0.2.636：图例表头强调刻度柔光 alpha（f32，作为 `pt::glow(p, htk, 1, col.accent, ..., 4)` 的 alpha 入参）——
+/// 深色 0.34 / 浅色 0.22 常量（无缓动），按旧内联 `if dark { 0.34 } else { 0.22 }` 逐位一致
+/// （to_bits：dark=true → 0x3eae_147b；dark=false → 0x3e61_47ae）。入参仅 bool，无非有限输入。
+fn v636_head_tick_glow_a(dark: bool) -> f32 {
+    if dark { 0.34_f32 } else { 0.22_f32 }
 }
 
 #[cfg(test)]
@@ -6746,5 +6761,26 @@ mod tests {
         assert!(v634_mode_track_hl_a(false).is_finite());
         assert!(v634_donut_card_hl_a(true).is_finite());
         assert!(v634_donut_card_hl_a(false).is_finite());
+    }
+
+    #[test]
+    fn v636_legend_dot_and_head_tick_glow_a_branches() {
+        use super::{v636_head_tick_glow_a, v636_legend_dot_a};
+        // v0.2.636：图例圆点底晕 alpha，与旧内联 `if dark { 0.20 } else { 0.14 }` 逐位一致（to_bits）。
+        assert_eq!(v636_legend_dot_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v636_legend_dot_a(false).to_bits(), 0x3e0f_5c29);
+        // v0.2.636：图例表头强调刻度柔光 alpha，与旧内联 `if dark { 0.34 } else { 0.22 }` 逐位一致（to_bits）。
+        assert_eq!(v636_head_tick_glow_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v636_head_tick_glow_a(false).to_bits(), 0x3e61_47ae);
+        for &dark in &[true, false] {
+            let old_dot = if dark { 0.20_f32 } else { 0.14_f32 };
+            assert_eq!(v636_legend_dot_a(dark).to_bits(), old_dot.to_bits());
+            let old_glow = if dark { 0.34_f32 } else { 0.22_f32 };
+            assert_eq!(v636_head_tick_glow_a(dark).to_bits(), old_glow.to_bits());
+        }
+        assert!(v636_legend_dot_a(true).is_finite());
+        assert!(v636_legend_dot_a(false).is_finite());
+        assert!(v636_head_tick_glow_a(true).is_finite());
+        assert!(v636_head_tick_glow_a(false).is_finite());
     }
 }

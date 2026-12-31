@@ -20,6 +20,9 @@
 //!
 //! v0.2.596：`load_caps` 里 ok 组的延迟归一（非有限 / 非正 → 99.0）抽成纯函数
 //! `v596_ok_lat`（数值、NaN/±Inf、±0 与旧内联 `if` 逐位等价，含子正规数原样保留）。
+//!
+//! v0.2.636：`Caps::for_model` 缓存命中判定 `hit.mtime == mtime && now.saturating_sub(hit.loaded_at) < CAPS_TTL`
+//! 抽成纯函数 `v636_caps_cache_fresh`（全 u64 域逐位一致，含时钟回拨/饱和边界）；单测 12 → 13。
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,6 +220,18 @@ fn v583_unknown_ratio_exceeds_half(unk: usize, n: usize) -> bool {
     ratio.is_finite() && ratio > 0.5
 }
 
+/// v0.2.636：`Caps::for_model` 缓存命中判定（纯函数，旧内联式
+/// `hit.mtime == mtime && now.saturating_sub(hit.loaded_at) < CAPS_TTL`）。
+///
+/// 全 u64 域与旧内联式逐位一致：
+/// - `hit_mtime == mtime` 不成立 → 恒 `false`（文件已改，需重读）；
+/// - `hit_mtime == mtime` 且 `now.saturating_sub(hit_loaded_at) < CAPS_TTL`（含时钟回拨时差饱和为 0）→ `true`；
+/// - 恰好 `now - hit_loaded_at == CAPS_TTL`（12 * 3600 = 43200 秒）→ `false`（到期重读）。
+/// 纯比较 + 饱和减，无溢出、无 panic、无非有限值路径。
+fn v636_caps_cache_fresh(mtime: u64, now: u64, hit_mtime: u64, hit_loaded_at: u64) -> bool {
+    hit_mtime == mtime && now.saturating_sub(hit_loaded_at) < CAPS_TTL
+}
+
 struct Cached {
     mtime: u64,
     loaded_at: u64,
@@ -265,7 +280,8 @@ impl CapsDb {
         {
             let c = self.cache.lock();
             if let Some(hit) = c.get(&key) {
-                if hit.mtime == mtime && now.saturating_sub(hit.loaded_at) < CAPS_TTL {
+                // v0.2.636：缓存命中判定改走纯函数 v636_caps_cache_fresh（逐位一致）。
+                if v636_caps_cache_fresh(mtime, now, hit.mtime, hit.loaded_at) {
                     return hit.caps.clone();
                 }
             }
@@ -999,5 +1015,53 @@ mod tests {
         list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let order: Vec<&str> = list.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(order, vec!["a", "b", "m", "z"]);
+    }
+
+    // ---- v0.2.636：缓存命中判定纯函数 v636_caps_cache_fresh ----
+    #[test]
+    fn v636_caps_cache_fresh_branches_match_inline_and_edges() {
+        use super::v636_caps_cache_fresh;
+
+        // 常量核对：CAPS_TTL = 12 * 3600 = 43200。
+        assert_eq!(CAPS_TTL, 43_200);
+        // mtime 不一致：即使刚加载过也一律 false（文件变了必须重读）。
+        assert!(!v636_caps_cache_fresh(100, 1000, 99, 1000));
+        assert!(!v636_caps_cache_fresh(0, 1000, 1, 0));
+        // mtime 相同且年龄在保鲜期内 → true。
+        assert!(v636_caps_cache_fresh(100, 1000, 100, 1000));
+        assert!(v636_caps_cache_fresh(100, 1000, 100, 999));
+        assert!(v636_caps_cache_fresh(7, 10_000, 7, 0));
+        // 边界：差 43199 仍新鲜；恰等 43200 到期 false；43201 false。
+        assert!(v636_caps_cache_fresh(7, 43_199, 7, 0));
+        assert!(!v636_caps_cache_fresh(7, 43_200, 7, 0));
+        assert!(!v636_caps_cache_fresh(7, 43_201, 7, 0));
+        // 时钟回拨（now < loaded_at）：saturating_sub 得 0 < 43200 → 仍判命中。
+        assert!(v636_caps_cache_fresh(7, 500, 7, 900));
+        assert!(v636_caps_cache_fresh(7, 0, 7, u64::MAX));
+        // u64 边界：loaded=0, now=u64::MAX → 差极大 → false。
+        assert!(!v636_caps_cache_fresh(7, u64::MAX, 7, 0));
+        // u64::MAX - 43199 → 差 43199 → true；u64::MAX - 43200 → 差 43200 → false。
+        assert!(v636_caps_cache_fresh(7, u64::MAX, 7, u64::MAX - 43_199));
+        assert!(!v636_caps_cache_fresh(7, u64::MAX, 7, u64::MAX - 43_200));
+        // 逐对对照旧内联式。
+        let nows = [0u64, 1, 43_199, 43_200, 43_201, 1_000_000, u64::MAX];
+        let loaded = [0u64, 1, 1_000_000, u64::MAX - 43_200, u64::MAX - 43_199, u64::MAX];
+        let mut cases = 0usize;
+        for &m in &[7u64, 8] {
+            for &n in &nows {
+                for &hm in &[7u64, 8] {
+                    for &l in &loaded {
+                        let old = hm == m && n.saturating_sub(l) < CAPS_TTL;
+                        assert_eq!(
+                            v636_caps_cache_fresh(m, n, hm, l),
+                            old,
+                            "m={m} n={n} hm={hm} l={l}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 7 * 2 * 6);
     }
 }

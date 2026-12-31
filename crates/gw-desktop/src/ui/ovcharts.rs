@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.636：图表第一百四十轮低风险打磨（复核 v0.2.635 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 读数条标签文字与 ink 混色权重抽成纯函数 v636_stat_label_mix_k（读数条标签文字内，共 3 处调用点），替换旧内联
+//!   `if dark { 0.10 } else { 0.06 }`：深色恒 0.10（0x3dcc_cccd）、浅色恒 0.06（0x3d75_c28f）（用于 pt::mix(col.muted, col.ink, k)，逐位一致）；
+//! - 折线图高亮芯线与白色混色权重抽成纯函数 v636_line_core_mix_k（line_chart_impl 与 line_chart2_impl 芯线内，2 处调用点），替换旧内联
+//!   `if dark { 0.16 } else { 0.02 }`：深色恒 0.16（0x3e23_d70a）、浅色恒 0.02（0x3ca3_d70a）（用于 pt::mix(color/okc, Color32::WHITE, k)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v636_stat_label_mix_k_branches / v636_line_core_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 175 -> 177。
 //! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 折线图外层柔光描边透明度抽成纯函数 v635_line_glow_a（调用点 line_chart_impl 与 line_chart2_impl 双遍流光折线外层柔光内），替换旧内联
 //!   `if dark { 0.20 } else { 0.12 }`：
@@ -1477,7 +1484,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     let sx = x + sep;
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
-                    clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, label, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
+                    clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, label, fl.clone(), pt::mix(col.muted, col.ink, v636_stat_label_mix_k(dark)));
                     clip.text(Pos2::new(sx + dot_w + wl + 5.0, cy), Align2::LEFT_CENTER, &vtxt, fv.clone(), pt::mix(*vc, col.ink, if dark { 0.30 } else { 0.45 }));
                     // v0.2.533：fit_text 输出恒向右且宽 > 0，但极窄紧排下保底输出「单字 + …」可能宽于 avail_v（值尾越过 right）；
                     // 旧式按原文 wl / vw2 无上限推进 x，返回宽偏大且下一次隐藏省略号判定偏移；改为推进到 end_x 并夹在 right 内（常规宽度不触发）。
@@ -1507,7 +1514,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                         let sx = x + sep;
                         clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
                         clip.circle_filled(Pos2::new(sx + 3.2, cy), 1.65, *vc);
-                        clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }));
+                        clip.text(Pos2::new(sx + dot_w, cy), Align2::LEFT_CENTER, &ltxt, fl.clone(), pt::mix(col.muted, col.ink, v636_stat_label_mix_k(dark)));
                         // v0.2.533：同上，极窄紧排（lab_avail 12–18px）下保底输出「单字 + …」可能宽于 lab_avail，
                         // 旧式按 lw2 推进 x 令占用宽越出 rect 右缘；改为按实测宽推进并夹在 right 内（常规宽度不触发）。
                         x = (sx + dot_w + lw2).min(right);
@@ -1528,7 +1535,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             Align2::LEFT_CENTER,
             label,
             fl.clone(),
-            pt::mix(col.muted, col.ink, if dark { 0.10 } else { 0.06 }),
+            pt::mix(col.muted, col.ink, v636_stat_label_mix_k(dark)),
         );
         x += wl + 5.0;
         clip.text(
@@ -3964,7 +3971,7 @@ fn line_chart_impl(
     // v0.2.635：外层柔光透明度走纯函数 v635_line_glow_a（常规有限逐位一致）。
     p.add(egui::Shape::line(curve.clone(), Stroke::new(v632_line_glow_stroke_w(dark), pt::a(color, v635_line_glow_a(dark)))));
     p.add(egui::Shape::line(curve.clone(), Stroke::new(3.0, pt::a(color, v633_line_core_a(dark)))));
-    p.add(egui::Shape::line(curve, Stroke::new(1.9, pt::mix(color, Color32::WHITE, if dark { 0.16 } else { 0.02 }))));
+    p.add(egui::Shape::line(curve, Stroke::new(1.9, pt::mix(color, Color32::WHITE, v636_line_core_mix_k(dark)))));
     // 数据点：稀疏序列逐点显示，密集序列仅在尾部与悬停处显示
     if n <= 12 {
         for pt in &raw {
@@ -4190,7 +4197,7 @@ fn line_chart2_impl(
     // v0.2.635：外层柔光透明度走纯函数 v635_line_glow_a（常规有限逐位一致）。
     p.add(egui::Shape::line(ok_curve.clone(), Stroke::new(v632_line_glow_stroke_w(dark), pt::a(okc, v635_line_glow_a(dark)))));
     p.add(egui::Shape::line(ok_curve.clone(), Stroke::new(3.0, pt::a(okc, v633_line_core_a(dark)))));
-    p.add(egui::Shape::line(ok_curve, Stroke::new(1.9, pt::mix(okc, Color32::WHITE, if dark { 0.16 } else { 0.02 }))));
+    p.add(egui::Shape::line(ok_curve, Stroke::new(1.9, pt::mix(okc, Color32::WHITE, v636_line_core_mix_k(dark)))));
     if n <= 12 {
         for pt in &okr {
             p.circle_filled(*pt, 3.0, col.surface);
@@ -5827,6 +5834,20 @@ fn v633_line_core_a(dark: bool) -> f32 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v635_line_glow_a(dark: bool) -> f32 {
     if dark { 0.20f32 } else { 0.12f32 }
+}
+
+/// v0.2.636：读数条标签文字与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.10（0x3dcc_cccd）、浅色恒 0.06（0x3d75_c28f），与旧内联 `if dark { 0.10 } else { 0.06 }` 逐位一致，
+/// 用于 pt::mix(col.muted, col.ink, k)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v636_stat_label_mix_k(dark: bool) -> f32 {
+    if dark { 0.10f32 } else { 0.06f32 }
+}
+
+/// v0.2.636：折线图高亮芯线与白色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.16（0x3e23_d70a）、浅色恒 0.02（0x3ca3_d70a），与旧内联 `if dark { 0.16 } else { 0.02 }` 逐位一致，
+/// 用于 pt::mix(color/okc, Color32::WHITE, k)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v636_line_core_mix_k(dark: bool) -> f32 {
+    if dark { 0.16f32 } else { 0.02f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10401,6 +10422,48 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v635_line_glow_a(true).to_bits(), 0x3e4c_cccd);
             assert_eq!(v635_line_glow_a(false).to_bits(), 0x3df5_c28f);
+        }
+    }
+
+    // ---- v0.2.636：读数条标签文字与 ink 混色权重抽离 v636_stat_label_mix_k ----
+    #[test]
+    fn v636_stat_label_mix_k_branches() {
+        use super::v636_stat_label_mix_k;
+        // 旧内联 `if dark { 0.10 } else { 0.06 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.10（0x3dcc_cccd）、浅色恒 0.06（0x3d75_c28f）。
+        assert_eq!(v636_stat_label_mix_k(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v636_stat_label_mix_k(false).to_bits(), 0x3d75_c28f);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.10 } else { 0.06 };
+            let got = v636_stat_label_mix_k(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v636_stat_label_mix_k(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v636_stat_label_mix_k(false).to_bits(), 0x3d75_c28f);
+        }
+    }
+
+    // ---- v0.2.636：折线图高亮芯线与白色混色权重抽离 v636_line_core_mix_k ----
+    #[test]
+    fn v636_line_core_mix_k_branches() {
+        use super::v636_line_core_mix_k;
+        // 旧内联 `if dark { 0.16 } else { 0.02 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.16（0x3e23_d70a）、浅色恒 0.02（0x3ca3_d70a）。
+        assert_eq!(v636_line_core_mix_k(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v636_line_core_mix_k(false).to_bits(), 0x3ca3_d70a);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.16 } else { 0.02 };
+            let got = v636_line_core_mix_k(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v636_line_core_mix_k(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v636_line_core_mix_k(false).to_bits(), 0x3ca3_d70a);
         }
     }
 }

@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.636：图表第一百四十轮低风险打磨（复核 v0.2.635 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 模式轨滑块强调色柔光透明度抽成纯函数 v636_mode_thumb_glow_a（traffic 与 ops 两处模式轨滑块 pt::glow 内，2 处调用点），替换旧内联
+//!   `if dark { 0.26 } else { 0.16 }`：深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a）（用于 pt::glow(..., col.accent, a, 8)，逐位一致）；
+//! - 模式轨滑块暗色投影透明度抽成纯函数 v636_mode_thumb_shadow_a（同上两处模式轨滑块 pt::shadow 内，2 处调用点），替换旧内联
+//!   `if dark { 0.44 } else { 0.14 }`：深色恒 0.44（0x3ee1_47ae）、浅色恒 0.14（0x3e0f_5c29）（用于 pt::a(Color32::from_rgb(15, 23, 42), a)，逐位一致）；
+//!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
+//! - 新增测试 2 个 v636_mode_thumb_glow_a_branches / v636_mode_thumb_shadow_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 172 -> 174。
 //! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 明细列表行分隔线透明度抽成纯函数 v635_detail_sep_a（明细表每行底部分隔线内），替换旧内联 `pt::a(col.border, 0.30)` 中的字面量 0.30：
 //!   恒 0.30（0x3e99_999a），不读取任何输入（与旧内联逐位一致）；
@@ -3502,6 +3509,20 @@ fn v635_detail_foot_a(dark: bool) -> f32 {
     if dark { 0.80f32 } else { 0.70f32 }
 }
 
+/// v0.2.636：模式轨滑块强调色柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a），与旧内联 `if dark { 0.26 } else { 0.16 }` 逐位一致，
+/// 用于 pt::glow(..., col.accent, a, 8)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v636_mode_thumb_glow_a(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.16f32 }
+}
+
+/// v0.2.636：模式轨滑块暗色投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.44（0x3ee1_47ae）、浅色恒 0.14（0x3e0f_5c29），与旧内联 `if dark { 0.44 } else { 0.14 }` 逐位一致，
+/// 用于 pt::a(Color32::from_rgb(15, 23, 42), a)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v636_mode_thumb_shadow_a(dark: bool) -> f32 {
+    if dark { 0.44f32 } else { 0.14f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3813,8 +3834,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let (cur_mx, cur_mw) = mode_slider_clamp(mtrack.min.x, mtrack.max.x, mtrack.width(), m_inset, cur_mx, cur_mw);
     let mthumb_r = Rect::from_min_size(Pos2::new(cur_mx, mtrack.min.y + m_inset), Vec2::new(cur_mw, mtrack.height() - m_inset * 2.0));
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
-    pt::glow(ui.painter(), mthumb_r, 6, col.accent, if dark { 0.26 } else { 0.16 }, 8);
-    pt::shadow(ui.painter(), mthumb_r, 6, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.14 }));
+    pt::glow(ui.painter(), mthumb_r, 6, col.accent, v636_mode_thumb_glow_a(dark), 8);
+    pt::shadow(ui.painter(), mthumb_r, 6, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), v636_mode_thumb_shadow_a(dark)));
     pt::boxed(ui.painter(), mthumb_r, 6, mthumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), if dark { 0.92 } else { 0.88 })));
     pt::top_hl(ui.painter(), mthumb_r, 6, dark, 0.9);
     let mut mx = mtrack.min.x + m_inset;
@@ -4798,8 +4819,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let (cur_mx, cur_mw) = mode_slider_clamp(mtrack.min.x, mtrack.max.x, mtrack.width(), m_inset, cur_mx, cur_mw);
     let mthumb_r = Rect::from_min_size(Pos2::new(cur_mx, mtrack.min.y + m_inset), Vec2::new(cur_mw, mtrack.height() - m_inset * 2.0));
     let mthumb_bg = if dark { pt::mix(col.surface, col.accent, 0.15) } else { col.surface };
-    pt::glow(ui.painter(), mthumb_r, 8, col.accent, if dark { 0.26 } else { 0.16 }, 8);
-    pt::shadow(ui.painter(), mthumb_r, 8, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.14 }));
+    pt::glow(ui.painter(), mthumb_r, 8, col.accent, v636_mode_thumb_glow_a(dark), 8);
+    pt::shadow(ui.painter(), mthumb_r, 8, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), v636_mode_thumb_shadow_a(dark)));
     pt::boxed(ui.painter(), mthumb_r, 8, mthumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.48), if dark { 0.92 } else { 0.88 })));
     pt::top_hl(ui.painter(), mthumb_r, 8, dark, 0.9);
     let mut mx = mtrack.min.x + m_inset;
@@ -9590,6 +9611,48 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v635_detail_foot_a(true).to_bits(), 0x3f4c_cccd);
             assert_eq!(v635_detail_foot_a(false).to_bits(), 0x3f33_3333);
+        }
+    }
+
+    // ---- v0.2.636：模式轨滑块强调色柔光透明度抽离 v636_mode_thumb_glow_a ----
+    #[test]
+    fn v636_mode_thumb_glow_a_branches() {
+        use super::v636_mode_thumb_glow_a;
+        // 旧内联 `if dark { 0.26 } else { 0.16 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a）。
+        assert_eq!(v636_mode_thumb_glow_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v636_mode_thumb_glow_a(false).to_bits(), 0x3e23_d70a);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.26 } else { 0.16 };
+            let got = v636_mode_thumb_glow_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v636_mode_thumb_glow_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v636_mode_thumb_glow_a(false).to_bits(), 0x3e23_d70a);
+        }
+    }
+
+    // ---- v0.2.636：模式轨滑块暗色投影透明度抽离 v636_mode_thumb_shadow_a ----
+    #[test]
+    fn v636_mode_thumb_shadow_a_branches() {
+        use super::v636_mode_thumb_shadow_a;
+        // 旧内联 `if dark { 0.44 } else { 0.14 }`（f32，Python struct.pack('<f') 实算位型）：
+        // 深色恒 0.44（0x3ee1_47ae）、浅色恒 0.14（0x3e0f_5c29）。
+        assert_eq!(v636_mode_thumb_shadow_a(true).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v636_mode_thumb_shadow_a(false).to_bits(), 0x3e0f_5c29);
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.44 } else { 0.14 };
+            let got = v636_mode_thumb_shadow_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v636_mode_thumb_shadow_a(true).to_bits(), 0x3ee1_47ae);
+            assert_eq!(v636_mode_thumb_shadow_a(false).to_bits(), 0x3e0f_5c29);
         }
     }
 }

@@ -11,6 +11,9 @@
 //!
 //! 房间大小是「本机内存的三十二分之一」，下限 `BODY_ROOM_FLOOR`（64 MiB）；内存大小未知时
 //! **不设上限**——不知道限量不等于限量很小。
+//!
+//! v0.2.636：`let_in` 的排队阻塞判据 `g.held > 0 && g.held.saturating_add(w.n) > g.room`
+//! 抽成纯函数 `v636_let_in_blocked(held, n, room)`（全 u64 域逐位一致，含饱和边界）；单测 17 → 18。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -333,11 +336,24 @@ impl Drop for BodyRoomGuard {
     }
 }
 
+/// v0.2.636：`let_in` 的排队阻塞判据（纯函数，旧内联式
+/// `held > 0 && held.saturating_add(n) > room`）。
+///
+/// 全 u64 域与旧内联式逐位一致：
+/// - `held == 0` → 恒 `false`（没人占房时，即使 `n` 比整个房间还大也独占放行）；
+/// - `held > 0` 且 `held.saturating_add(n) > room`（含加法饱和到 `u64::MAX`）→ `true`（排队等）；
+/// - `held > 0` 且 `held.saturating_add(n) <= room`（恰等房间总量也算放得下）→ `false`。
+/// 饱和加不会溢出/回绕/panic，无非有限值路径。
+fn v636_let_in_blocked(held: u64, n: u64, room: u64) -> bool {
+    held > 0 && held.saturating_add(n) > room
+}
+
 /// 按顺序放行队伍里放得下的：比整个房间还大的，在没人占房时也放。
 fn let_in(g: &mut Inner) {
     while let Some(w) = g.queue.front() {
         // v0.2.520：饱和加法避免 held + n 在极端尺寸下溢出。
-        if g.held > 0 && g.held.saturating_add(w.n) > g.room {
+        // v0.2.636：阻塞判据改走纯函数 v636_let_in_blocked（逐位一致）。
+        if v636_let_in_blocked(g.held, w.n, g.room) {
             return;
         }
         let w = g.queue.pop_front().expect("front 刚看过");
@@ -943,5 +959,51 @@ mod tests {
         assert_eq!(v582_dur_parts(u64::MAX), (2, 307_445_734_561_825, 51));
         // 分秒边界：59_999ms 仍属秒档；60_000ms 进分档；60_999ms → secs=60 → (2,1,0)。
         assert_eq!(v582_dur_parts(60_999), (2, 1, 0));
+    }
+
+    // ---- v0.2.636：let_in 排队阻塞判据纯函数 v636_let_in_blocked ----
+    #[test]
+    fn v636_let_in_blocked_branches_match_inline_and_edges() {
+        use super::v636_let_in_blocked;
+
+        // 常量核对：BODY_ROOM_FREE = 1 MiB = 1048576，BODY_ROOM_FLOOR = 64 MiB = 67108864。
+        assert_eq!(BODY_ROOM_FREE, 1_048_576);
+        assert_eq!(BODY_ROOM_FLOOR, 67_108_864);
+        // held == 0：没人占房，多大的体都放行（false）。
+        assert!(!v636_let_in_blocked(0, 0, 64 * MIB));
+        assert!(!v636_let_in_blocked(0, 64 * MIB, 64 * MIB));
+        assert!(!v636_let_in_blocked(0, 64 * MIB + 1, 64 * MIB));
+        assert!(!v636_let_in_blocked(0, u64::MAX, 1));
+        // held > 0：放得下（含恰好填满房间）→ false；放不下 → true。
+        assert!(!v636_let_in_blocked(1, 1, 64 * MIB));
+        assert!(!v636_let_in_blocked(60 * MIB, 4 * MIB, 64 * MIB));
+        assert!(v636_let_in_blocked(60 * MIB, 4 * MIB + 1, 64 * MIB));
+        assert!(v636_let_in_blocked(1, 64 * MIB, 64 * MIB));
+        assert!(v636_let_in_blocked(1, u64::MAX, 64 * MIB));
+        // u64 边界：held > 0 时加法饱和到 u64::MAX；room 为 u64::MAX 时饱和结果恰等 room → 不阻塞。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert!(v636_let_in_blocked(u64::MAX, 1, u64::MAX - 1));
+        assert!(!v636_let_in_blocked(u64::MAX, 1, u64::MAX));
+        assert!(!v636_let_in_blocked(u64::MAX, u64::MAX, u64::MAX));
+        assert!(v636_let_in_blocked(u64::MAX - 1, 2, u64::MAX - 1));
+        // 逐对对照旧内联式。
+        let helds = [0u64, 1, 2, 60 * MIB, u64::MAX - 1, u64::MAX];
+        let ns = [0u64, 1, 4 * MIB, 64 * MIB, u64::MAX - 1, u64::MAX];
+        let rooms = [1u64, 64 * MIB, u64::MAX - 1, u64::MAX];
+        let mut cases = 0usize;
+        for &h in &helds {
+            for &n in &ns {
+                for &r in &rooms {
+                    let old = h > 0 && h.saturating_add(n) > r;
+                    assert_eq!(
+                        v636_let_in_blocked(h, n, r),
+                        old,
+                        "h={h} n={n} r={r}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 6 * 6 * 4);
     }
 }

@@ -99,6 +99,7 @@
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 单行文本输入框（text_input）聚焦柔光 alpha（f32，作为 `pt::glow(&p, rect, 9, col.accent, ..., 11)` 的 alpha 入参）抽为纯函数 `v630_glow_a`：深色 0.28 / 浅色 0.16 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.16 }` 逐位一致（to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e23_d70a）；入参仅 bool，无非有限输入；定义第 6864 行、调用点第 5339 行（1 处）、测试 `v630_glow_a_branches` 第 16525 行（fn 第 16526 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。复核上一轮 v629_kv_glow2_f 现定义第 6845 行、调用点第 4276 行、测试第 16476/16477 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 顶部搜索框聚焦外环强调色描边 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v632_search_focus_ring_a`：深色 0.22 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.14 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；定义第 6880 行、调用点第 2145 行（1 处）、测试 `v632_search_focus_ring_a_branches` 第 16569 行（fn 第 16570 行）（mod tests 末尾，新增 1 个 #[test]：86 → 87）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 空态卡（empty_hint）顶部玻璃受光白 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v634_empty_sheen_a`：深色 0.070 / 浅色 0.66 常量；空态卡左上强调色余光混比（f32，作为 `glass_corner_grad` 的淡染入参）抽为纯函数 `v634_empty_corner_f`：深色 0.085 / 浅色 0.055 常量（均无缓动），按旧内联逐位一致。
+//! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 内嵌玻璃面板底部受光白 alpha（f32，作为 `glass_bottom_lit(..., Color32::WHITE, ...)` 的 alpha 入参，6 处调用）抽为纯函数 `v636_glass_bottom_f`：深色 0.050 / 浅色 0.0 常量；卡片顶部强调色玻璃受光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_card_sheen_accent_f`：深色 0.070 / 浅色 0.060 常量（均无缓动，按旧内联逐位一致；to_bits：v636_glass_bottom_f true → 0x3d4c_cccd、false → 0x0000_0000；v636_card_sheen_accent_f true → 0x3d8f_5c29、false → 0x3d75_c28f）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（1 处，2026-12-31）— 卡片顶部玻璃受光（glass_sheen）白色 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v633_card_sheen_a`：深色 0.075 / 浅色 0.72 常量（无缓动），按旧内联 `if dark { 0.075 } else { 0.72 }` 逐位一致（to_bits：dark=true 为 0x3d99_999a；dark=false 为 0x3f38_51ec）；入参仅 bool，无非有限输入；定义第 6887 行、调用点第 3149 行（1 处）、测试 `v633_card_sheen_a_branches` 第 16590 行（fn 第 16591 行）（mod tests 末尾，新增 1 个 #[test]，87 为 88）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6905,6 +6906,20 @@ fn v634_empty_corner_f(dark: bool) -> f32 {
     if dark { 0.085_f32 } else { 0.055_f32 }
 }
 
+/// v0.2.636：内嵌玻璃面板底部受光（`glass_bottom_lit(..., Color32::WHITE, ...)`）白 alpha（f32）——
+/// 深色 0.050 / 浅色 0.0 常量（无缓动），按旧内联 `if col.dark { 0.050 } else { 0.0 }` 逐位一致
+/// （to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x0000_0000）。入参仅 bool，无非有限输入。
+fn v636_glass_bottom_f(dark: bool) -> f32 {
+    if dark { 0.050_f32 } else { 0.0_f32 }
+}
+
+/// v0.2.636：卡片顶部强调色玻璃受光（`pt::a(col.accent, ...)`）alpha（f32）——
+/// 深色 0.070 / 浅色 0.060 常量（无缓动），按旧内联 `if col.dark { 0.070 } else { 0.060 }` 逐位一致
+/// （to_bits：dark=true → 0x3d8f_5c29；dark=false → 0x3d75_c28f）。入参仅 bool，无非有限输入。
+fn v636_card_sheen_accent_f(dark: bool) -> f32 {
+    if dark { 0.070_f32 } else { 0.060_f32 }
+}
+
 /// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
 /// 结果夹取到 [0, 255] 后转 u8）。常规有限 k 与旧内联 `(ch as f32 * k).round().clamp(0.0, 255.0) as u8` 逐位一致；
 /// `255.0 * k` 与 `k * 255.0` 在 IEEE-754 下逐位相同（alpha 字节以 `v597_premul_u8(255, a)` 调用）。
@@ -8578,7 +8593,7 @@ impl NativeApp {
                     if let Some(s) = glass_corner_grad(ir, 9, col.accent, if col.dark { 0.040 } else { 0.028 }) {
                         fx.push(s);
                     }
-                    if let Some(s) = glass_bottom_lit(ir, 9, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                    if let Some(s) = glass_bottom_lit(ir, 9, Color32::WHITE, v636_glass_bottom_f(col.dark)) {
                         fx.push(s);
                     }
                     if !fx.is_empty() {
@@ -10590,7 +10605,7 @@ impl NativeApp {
                         if let Some(s) = glass_corner_grad(pr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
                             fx.push(s);
                         }
-                        if let Some(s) = glass_bottom_lit(pr, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                        if let Some(s) = glass_bottom_lit(pr, 10, Color32::WHITE, v636_glass_bottom_f(col.dark)) {
                             fx.push(s);
                         }
                         if !fx.is_empty() {
@@ -10647,7 +10662,7 @@ impl NativeApp {
                         if let Some(s) = glass_corner_grad(pr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
                             fx.push(s);
                         }
-                        if let Some(s) = glass_bottom_lit(pr, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                        if let Some(s) = glass_bottom_lit(pr, 10, Color32::WHITE, v636_glass_bottom_f(col.dark)) {
                             fx.push(s);
                         }
                         if !fx.is_empty() {
@@ -11188,7 +11203,7 @@ impl NativeApp {
                     {
                         let hp = ui.painter();
                         let mut fx: Vec<egui::Shape> = Vec::new();
-                        if let Some(s) = glass_sheen(card_r, 12, pt::a(col.accent, if col.dark { 0.070 } else { 0.060 }), (card_r.height() * 0.30).min(48.0)) {
+                        if let Some(s) = glass_sheen(card_r, 12, pt::a(col.accent, v636_card_sheen_accent_f(col.dark)), (card_r.height() * 0.30).min(48.0)) {
                             fx.push(s);
                         }
                         if let Some(s) = glass_corner_grad(card_r, 12, col.accent, if col.dark { 0.065 } else { 0.050 }) {
@@ -11349,7 +11364,7 @@ impl NativeApp {
                     {
                         let hp = ui.painter();
                         let mut fx: Vec<egui::Shape> = Vec::new();
-                        if let Some(s) = glass_sheen(card_r, 12, pt::a(col.accent, if col.dark { 0.070 } else { 0.060 }), (card_r.height() * 0.30).min(48.0)) {
+                        if let Some(s) = glass_sheen(card_r, 12, pt::a(col.accent, v636_card_sheen_accent_f(col.dark)), (card_r.height() * 0.30).min(48.0)) {
                             fx.push(s);
                         }
                         if let Some(s) = glass_corner_grad(card_r, 12, col.accent, if col.dark { 0.065 } else { 0.050 }) {
@@ -11452,7 +11467,7 @@ impl NativeApp {
                         });
                     let mf = more_frame.response.rect;
                     // v0.2.504：折叠更多面板补齐底部受光 + 顶缘高光，与内嵌玻璃面板同族。
-                    if let Some(s) = glass_bottom_lit(mf, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                    if let Some(s) = glass_bottom_lit(mf, 10, Color32::WHITE, v636_glass_bottom_f(col.dark)) {
                         ui.painter().add(s);
                     }
                     pt::top_hl(ui.painter(), mf, 10, col.dark, 0.75);
@@ -12441,7 +12456,7 @@ impl NativeApp {
                     if let Some(s) = glass_corner_grad(fr, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
                         fx.push(s);
                     }
-                    if let Some(s) = glass_bottom_lit(fr, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                    if let Some(s) = glass_bottom_lit(fr, 10, Color32::WHITE, v636_glass_bottom_f(col.dark)) {
                         fx.push(s);
                     }
                     if !fx.is_empty() {
@@ -13206,7 +13221,7 @@ impl NativeApp {
                 if let Some(s) = glass_corner_grad(nkf, 10, col.accent, if col.dark { 0.045 } else { 0.030 }) {
                     fx.push(s);
                 }
-                if let Some(s) = glass_bottom_lit(nkf, 10, Color32::WHITE, if col.dark { 0.050 } else { 0.0 }) {
+                if let Some(s) = glass_bottom_lit(nkf, 10, Color32::WHITE, v636_glass_bottom_f(col.dark)) {
                     fx.push(s);
                 }
                 if !fx.is_empty() {
@@ -16639,5 +16654,26 @@ mod tests {
         assert!(v634_empty_sheen_a(false).is_finite());
         assert!(v634_empty_corner_f(true).is_finite());
         assert!(v634_empty_corner_f(false).is_finite());
+    }
+
+    #[test]
+    fn v636_glass_bottom_and_card_sheen_accent_branches() {
+        use super::{v636_card_sheen_accent_f, v636_glass_bottom_f};
+        // v0.2.636：内嵌玻璃面板底部受光白 alpha，与旧内联 `if col.dark { 0.050 } else { 0.0 }` 逐位一致（to_bits）。
+        assert_eq!(v636_glass_bottom_f(true).to_bits(), 0x3d4c_cccd);
+        assert_eq!(v636_glass_bottom_f(false).to_bits(), 0x0000_0000);
+        // v0.2.636：卡片顶部强调色玻璃受光 alpha，与旧内联 `if col.dark { 0.070 } else { 0.060 }` 逐位一致（to_bits）。
+        assert_eq!(v636_card_sheen_accent_f(true).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v636_card_sheen_accent_f(false).to_bits(), 0x3d75_c28f);
+        for &dark in &[true, false] {
+            let old_bottom = if dark { 0.050_f32 } else { 0.0_f32 };
+            assert_eq!(v636_glass_bottom_f(dark).to_bits(), old_bottom.to_bits());
+            let old_sheen = if dark { 0.070_f32 } else { 0.060_f32 };
+            assert_eq!(v636_card_sheen_accent_f(dark).to_bits(), old_sheen.to_bits());
+        }
+        assert!(v636_glass_bottom_f(true).is_finite());
+        assert!(v636_glass_bottom_f(false).is_finite());
+        assert!(v636_card_sheen_accent_f(true).is_finite());
+        assert!(v636_card_sheen_accent_f(false).is_finite());
     }
 }
