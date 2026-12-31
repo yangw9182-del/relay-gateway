@@ -71826,3 +71826,51 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 本机未执行任何 cargo（用户 2026-12-27 00:53 铁律）；编译与测试由云端 CI run `52956440975` 完成（以 CI 日志为准）。
 - 截图 `screen285.png`（435272 B，1891x1010，登录反代页顶部，标题与副标题中文渲染正常，左侧导航与第三方 Provider 插件列表无乱码，Rust 引擎在线 v0.2.635，运行 6 分 43 秒，已收回托盘）。
 - 回滚：恢复工作树到 v0.2.634 回填提交 `109c5f28682cbd37acdbfa02c9271385c9d990af` 即可整体撤销本轮。
+
+## 4.739 v0.2.636：第 140 轮 — 图表与子页面细节常量抽离（读数条 / 折线核心 / 模式轨滑块 / 空态卡底部与图例圆点）与后端纯函数加固（caps 缓存新鲜度、bodyroom 准入饱和判定）
+
+### 4.739.1 背景
+
+- 第 139 轮（v0.2.635）完成图表 / 子页面亮度常量抽离与后端子 Key 配额耗尽、账号惩罚态判定纯函数加固（§4.738）后，按版本映射继续：v0.2.636 对应第 140 轮，并行派 A（图表 / 总览：ovcharts.rs 与 ovmods.rs）、B（子页面 / 组件：ui.rs 与 ovmods/extra.rs）、C（后端：gw-api 与 gw-runtime 纯函数）三个子智能体，文件所有权互不重叠。
+- 本轮延续既有约束：不新增常驻 request_repaint、不新增 egui::Id::new、不新增 animate_bool_with_time、保留 19 套主题 ID 与既有 tooltip / 布局尺寸语义；后端不触碰 sub_relay.rs、ecosystem.rs、gw-runtime lib.rs / upstream.rs / pace.rs、gw-api app.rs 与 desktop/ 旧 React 面板；本机不跑任何 cargo，编译测试与打包全部由云端 GitHub Actions CI 完成。
+
+### 4.739.2 改动
+
+- **A 图表 / 总览（crates/gw-desktop/src/ui/ovcharts.rs、crates/gw-desktop/src/ui/ovmods.rs）**：
+  - ovcharts.rs：读数条标签文字混色比与折线核心混白比抽为纯函数：v636_stat_label_mix_k(dark) 深色 0.10、浅色 0.06（f32 位型 0x3dcccccd / 0x3d75c28f），用于 L1487 / L1517 / L1538 三处 pt::mix(col.muted, col.ink, ...) 标签文字；v636_line_core_mix_k(dark) 深色 0.16、浅色 0.02（位型 0x3e23d70a / 0x3ca3d70a），用于 L3974 line_chart_impl 与 L4200 line_chart2_impl 的折线核心混白；新增测试 v636_stat_label_mix_k_branches、v636_line_core_mix_k_branches（各 17 条断言，含 to_bits 对照），测试数 175 -> 177；文件头补 v0.2.636 条目。
+  - ovmods.rs：模式轨滑块（traffic 与 ops 两处）的辉光 alpha 与阴影 alpha 抽为纯函数：v636_mode_thumb_glow_a(dark) 深色 0.26、浅色 0.16（位型 0x3e851eb8 / 0x3e0f5c29），替换 L3837-3838 与 L4822-4823 的 pt::glow(..., if dark { 0.26 } else { 0.16 }, 8)；v636_mode_thumb_shadow_a(dark) 深色 0.44、浅色 0.14（位型 0x3ee147ae / 0x3e0f5c29），替换两处 pt::shadow(..., pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.14 }))；新增测试 v636_mode_thumb_glow_a_branches、v636_mode_thumb_shadow_a_branches（各 17 条断言），测试数 172 -> 174；文件头补 v0.2.636 条目。
+  - 两文件渲染结果与改动前逐位一致（仅常量抽离）；未新增 egui::Id::new、request_repaint、animate_bool_with_time，未新增顶层 use。
+- **B 子页面 / 组件（crates/gw-desktop/src/ui.rs、crates/gw-desktop/src/ui/ovmods/extra.rs）**：
+  - ui.rs：空态卡与卡片的玻璃底部受光 alpha、卡片顶部强调色受光 alpha 抽为纯函数：v636_glass_bottom_f(dark) 深色 0.050、浅色 0.0（位型 0x3d4ccccd / 0x0，替换 L8596 / L10608 / L10665 / L11470 / L12459 / L13224 六处 glass_bottom_lit(..., Color32::WHITE, ...)）；v636_card_sheen_accent_f(dark) 深色 0.070、浅色 0.060（位型 0x3d8f5c29 / 0x3d75c28f，替换 L11206 / L11367 两处 glass_sheen(card_r, 12, pt::a(col.accent, ...))）；新增函数 L6908-6921，新增测试 v636_glass_bottom_and_card_sheen_accent_branches（L16658-16678，函数体内显式 use super::{v636_card_sheen_accent_f, v636_glass_bottom_f}，4 条位型 + 4 条旧内联逐位对照 + 4 条 is_finite，共 10 条断言），测试数 150 -> 151；文件头补 v0.2.636 条目。
+  - ovmods/extra.rs：图例圆点底晕 alpha 与表头强调刻度辉光 alpha 抽为纯函数：v636_legend_dot_a(dark) 深色 0.20、浅色 0.14（位型 0x3e4ccccd / 0x3e0f5c29），替换 L456 / L555 / L1420 三处 pt::a(..., if dark { 0.20 } else { 0.14 })；v636_head_tick_glow_a(dark) 深色 0.34、浅色 0.22（位型 0x3eae147b / 0x3e6147ae），替换 L376 / L626 两处 pt::glow(p, htk, 1, col.accent, ..., 4)；新增函数 L3601-3613，新增测试 v636_legend_dot_and_head_tick_glow_a_branches（L6765-6785，函数体内显式 use super::{v636_head_tick_glow_a, v636_legend_dot_a}，10 条断言），测试数 149 -> 150；文件头补 v0.2.636 条目。
+  - 两文件未新增 egui::Id::new、request_repaint、animate_bool_with_time，未改 tooltip 文案与布局尺寸语义。
+- **C 后端（crates/gw-runtime/src/caps.rs、crates/gw-runtime/src/bodyroom.rs）**：
+  - caps.rs：新增纯函数 v636_caps_cache_fresh(mtime: u64, now: u64, hit_mtime: u64, hit_loaded_at: u64) -> bool，函数体 hit_mtime == mtime && now.saturating_sub(hit_loaded_at) < CAPS_TTL（CAPS_TTL = 12 * 3600 = 43200），与旧内联式逐字符一致；Caps::for_model 调用点 L283-285 改调；新增测试 v636_caps_cache_fresh_branches_match_inline_and_edges（L1020-1067，函数体内显式 use super::v636_caps_cache_fresh，CAPS_TTL == 43_200 核对、mtime 不等 false、正常命中 true、边界 43199 true / 43200 false / 43201 false、时钟回拨 now < loaded 时 saturating_sub 为 0 仍 true、u64::MAX 边界 3 条、2 x 7 x 2 x 6 = 168 组逐对对照旧内联式并断言 cases == 168），测试数 12 -> 13；模块文档 L23-25 补 v0.2.636 条目。
+  - bodyroom.rs：新增纯函数 v636_let_in_blocked(held: u64, n: u64, room: u64) -> bool，函数体 held > 0 && held.saturating_add(n) > room，与旧内联式 if g.held > 0 && g.held.saturating_add(w.n) > g.room 逐字符一致；let_in 调用点 L352-357 改调；新增测试 v636_let_in_blocked_branches_match_inline_and_edges（L964-1008，函数体内显式 use super::v636_let_in_blocked，BODY_ROOM_FREE == 1_048_576 与 BODY_ROOM_FLOOR == 67_108_864 核对、held == 0 全放行 4 条、held > 0 放得下 / 放不下边界 5 条、u64::MAX == 18_446_744_073_709_551_615 与饱和边界 5 条、6 x 6 x 4 = 144 组逐对对照旧内联式并断言 cases == 144），测试数 17 -> 18；模块文档 L14-16 补 v0.2.636 条目。
+  - 两文件仅改本文件内私有纯函数与调用点，未改顶层 use，未触碰 sub_relay.rs、ecosystem.rs、gw-api app.rs、gw-runtime lib.rs / upstream.rs / pace.rs。
+- 共改动 6 个 rs 文件，全部通过 `python -X utf8 chk71.py`（rustfmt exit 0）；各新增测试期望位型与饱和边界均已用 Python struct / 大整数实算复核。
+
+### 4.739.3 风险与回滚
+
+- 风险：① A / B 类改动只抽离常量并对位型断言，渲染逐位一致，无视觉变化，无新增常驻重绘与 Id；② caps.rs 的 v636_caps_cache_fresh 保留旧内联式全部语义：时钟回拨时 saturating_sub 为 0 仍视为新鲜，恰满 43200 秒即过期返回 false，u64::MAX 边界无溢出、无 panic；③ bodyroom.rs 的 v636_let_in_blocked 保留 held == 0 全放行与 saturating_add 饱和语义，u64::MAX 下饱和后仍大于 room 返回 true，无算术溢出；④ 两处纯函数为模块级私有 fn，调用点在同文件同模块内可裸名解析，不改变可见性；⑤ 禁推文件未触碰，不涉及数据目录与 8787 链路。
+- 教训沿用 101 到 168；新增教训 169：① 饱和算术（saturating_sub / saturating_add）类纯函数必须把时钟回拨与 u64::MAX 写入测试（Python 大整数模拟），并对旧内联式做网格逐对对照；② 同一轮子智能体改动多个文件时，逐个文件独立复跑 chk71.py 并核对 #[test] 计数增量，不能只看子智能体回报；③ 正文文档 TEXT 禁用英文双引号与单引号，凡代码片段只写标识符不写字符串字面量。
+- 回滚：如需回滚，把工作树恢复到第 139 轮回填提交 `b3b81955bbe4c2862150be2d91c53bbf967acfbe`（tree `94d367c92cfb247cbe39fe56b8734903bb547321`，tag `v0.2.635` 对象 `6ceffac2ee657ac88923cb687f30dd5aeccd4040`）即可整体撤销本轮改动；发布产物可从 GitHub Release 重新下载 v0.2.635（Release 505286056）安装包。
+
+### 4.739.4 发布与验收
+
+- 发布提交：功能 main `d881940397bf3524d523d83248da45bb1cc380fc`（tree `bc211e084d3dc5341d957fa8e3c7a885e29592ae`，push 5034，push_5034c.py，6 个文件：ovcharts.rs、ovmods.rs、ui.rs、ui/ovmods/extra.rs、gw-runtime caps.rs、gw-runtime bodyroom.rs）；版本 main `f882781ebde38f5acbb0c3465bf2c8c4e7497db4`（tree `ab3f542cff141e621e2ec84792703efbf065c0ec`，push 5035，push_5035c.py，4 个版本文件 bump 0.2.635 -> 0.2.636）；标签 `v0.2.636`（annotated tag 对象 `e17d6b97305e0c6c6f221cfeb70b6daf35477379`）。
+- GitHub Actions：CI run `52962014714` — 成功（success，cargo test 与 cargo build --release 均通过并附加产物）。
+- Release `505326391`：
+  - `RelayGateway-v0.2.636-Setup.exe`：15470689 B（asset id 977891587，sha256 02bcabfab430c7af8480a0b3b8a2a34f58819e35a47ff25ef8892b347f5ca7a2）。
+  - `relay-gateway-v0.2.636-windows-x64.zip`：36192684 B（asset id 977891592，sha256 e43d56586b2d8d20971f7774436ca0efa3e179fc856971b99ca05c09497a2633）。
+- 本机安装：旧进程 pid 9384（v0.2.635，子进程 900,21520,18296,17528）→ 新进程 pid 13088，启动 2026-12-31 20:20:17，WorkingSet 首采 145.4 MB，窗口句柄 7995500，端口 8790 监听；health version `0.2.636`；安装后 exe 26084352 B，mtime 2026-12-31 20:18:26，sha256 48FD28FBE6D0C349DA0BA5A402518AFF0B1131CFA429AF8EACE1B8BF612BB3F2。
+- `verify_0331.py`：0 FAIL（GET / 200 1114；bundle index-L3NUz9l7.js 489109 B 含打开页面与接入认证；UI_HAS_MARKET True；market 200 plugins 163；worker_alive true；PAGE 200 len 1410 charset=utf-8 base_ok/bridge_ok；virtual bridge 4162；目录穿越 404；middleware 测试 ok；MCP 8 工具正常、无鉴权 401；`UI_CSS_HAS_HIDDEN_STOP False`；CPU visible (2.8, 4.1) / minimized (0.5, 4.2) / restored (0.5, 4.4)；HWND 7995500）。
+- `chk_391.py`：health version 0.2.636；checkin sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0；日志最近 400 行 0 异常；chk_exe_576.py 确认 13088 为 relay-gateway.exe --port 8790。受保护 Python 进程 3080 / 1284 / 2344 / 2536 / 2592 / 5576 / 9084 全部存活，本轮未触碰任何 Python 或无关 node 进程，未开启 GW_CHECKIN_AUTO。
+- 本轮改动（A 图表总览 / B 子页面 / C 后端；6 个 rs 文件 chk71.py rustfmt exit 0）：
+  - A `ovcharts.rs`：新增 `v636_stat_label_mix_k(dark)`（深 0.10 / 浅 0.06，位型 0x3dcccccd / 0x3d75c28f）与 `v636_line_core_mix_k(dark)`（深 0.16 / 浅 0.02，位型 0x3e23d70a / 0x3ca3d70a），5 处读数条标签与折线核心混色改调，新增测试 `v636_stat_label_mix_k_branches`、`v636_line_core_mix_k_branches`（测试 175 -> 177）；`ovmods.rs`：新增 `v636_mode_thumb_glow_a(dark)` 0.26 / 0.16（0x3e851eb8 / 0x3e0f5c29）与 `v636_mode_thumb_shadow_a(dark)` 0.44 / 0.14（0x3ee147ae / 0x3e0f5c29），4 处模式轨滑块辉光与投影改调，新增测试 `v636_mode_thumb_glow_a_branches`、`v636_mode_thumb_shadow_a_branches`（172 -> 174）。
+  - B `ui.rs`：新增 `v636_glass_bottom_f(dark)` 0.050 / 0.0（0x3d4ccccd / 0x0）与 `v636_card_sheen_accent_f(dark)` 0.070 / 0.060（0x3d8f5c29 / 0x3d75c28f），8 处玻璃底部受光与卡片强调微光改调，新增测试 `v636_glass_bottom_and_card_sheen_accent_branches`（150 -> 151）；`ui/ovmods/extra.rs`：新增 `v636_legend_dot_a(dark)` 0.20 / 0.14（0x3e4ccccd / 0x3e0f5c29）与 `v636_head_tick_glow_a(dark)` 0.34 / 0.22（0x3eae147b / 0x3e6147ae），5 处图例圆点底晕与表头刻度辉光改调，新增测试 `v636_legend_dot_and_head_tick_glow_a_branches`（149 -> 150）。
+  - C `gw-runtime/src/caps.rs`：新增 `v636_caps_cache_fresh(mtime, now, hit_mtime, hit_loaded_at) -> bool`（CAPS_TTL 43200），`Caps::for_model` 改调，新增测试 `v636_caps_cache_fresh_branches_match_inline_and_edges`（12 -> 13）；`gw-runtime/src/bodyroom.rs`：新增 `v636_let_in_blocked(held, n, room) -> bool`（held > 0 且 held.saturating_add(n) > room），`let_in` 改调，新增测试 `v636_let_in_blocked_branches_match_inline_and_edges`（17 -> 18）。
+  - 期望位型由主会话用 Python struct 实算复核；未新增常驻 request_repaint、egui::Id 或 animate_bool_with_time；19 套主题 ID、tooltip 与布局语义保持不变。
+- 本机未执行任何 cargo（用户 2026-12-27 00:53 铁律）；编译与测试由云端 CI run `52962014714` 完成（以 CI 日志为准）。
+- 截图 `screen286.png`（419332 B，1891x1010，登录反代页顶部，Rust 引擎在线 v0.2.636，运行 11 分 05 秒，标题与副标题中文渲染正常，左侧导航与第三方 Provider 插件列表无乱码，已收回托盘）。
+- 回滚：恢复工作树到 v0.2.635 回填提交 `b3b81955bbe4c2862150be2d91c53bbf967acfbe` 即可整体撤销本轮。
