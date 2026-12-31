@@ -6553,7 +6553,7 @@ mod tests {
         assert_eq!(v629_stream_total_or_sum(0, u64::MAX, u64::MAX), u64::MAX);
         assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 2, 5), u64::MAX);
         assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 5, 5), u64::MAX);
-        assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 4, 5), u64::MAX - 1);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 4, 5), u64::MAX);
         // 与旧内联式循环对齐。
         for &(tt, pt, ct) in &[
             (0u64, 0u64, 0u64),
