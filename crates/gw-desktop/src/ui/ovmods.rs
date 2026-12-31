@@ -13,6 +13,11 @@
 //!   `if dark { 0.88 } else { 0.84 }`：深色恒 0.88（0x3f61_47ae）、浅色恒 0.84（0x3f57_0a3d）（用于 pt::a(col.border, a)，逐位一致）；
 //!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
 //! - 新增测试 2 个 v637_pill_shadow_a_branches / v637_mode_track_edge_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 174 -> 176。
+//! v0.2.638：图表第一百四十二轮低风险打磨（复核 v0.2.637 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 轨道底部高光透明度抽成纯函数 v638_track_bot_hi_a（traffic 模式轨底边与 ops 模式轨底边共 3 处调用点），深色 0.06（0x3d75_c28f）/ 浅色 0.65（0x3f26_6666）；
+//! - 模式轨顶部内阴影透明度抽成纯函数 v638_track_top_shadow_a（ops 模式轨顶边 2 处调用点），深色 0.28（0x3e8f_5c29）/ 浅色 0.10（0x3dcc_cccd）；
+//!   两函数均无浮点输入、无退化分支；替换旧内联 `if dark { X } else { Y }`，逐位一致。
+//! - 新增测试 2 个 v638_track_bot_hi_a_branches / v638_track_top_shadow_a_branches；测试数 176 -> 178。
 //! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 明细列表行分隔线透明度抽成纯函数 v635_detail_sep_a（明细表每行底部分隔线内），替换旧内联 `pt::a(col.border, 0.30)` 中的字面量 0.30：
 //!   恒 0.30（0x3e99_999a），不读取任何输入（与旧内联逐位一致）；
@@ -1015,7 +1020,7 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let tp = ui.painter();
     // v0.2.497：轨道内凹（顶部内阴影 + 底部高光），滑块恢复投影 / 强调色柔光。
     tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.08 })));
-    tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
+    tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v638_track_bot_hi_a(dark))));
     pt::boxed(
         tp,
         rect,
@@ -3540,6 +3545,16 @@ fn v637_pill_shadow_a(dark: bool) -> f32 {
 /// v0.2.637：模式轨外框描边透明度（纯逻辑，便于单测）——
 /// 深色恒 0.88（0x3f61_47ae）、浅色恒 0.84（0x3f57_0a3d），与旧内联 `if dark { 0.88 } else { 0.84 }` 逐位一致，
 /// 用于 pt::a(col.border, a)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+/// v0.2.638：轨道底部高光透明度——深色 0.06（0x3d75_c28f）、浅色 0.65（0x3f26_6666）。
+fn v638_track_bot_hi_a(dark: bool) -> f32 {
+    if dark { 0.06 } else { 0.65 }
+}
+
+/// v0.2.638：模式轨顶部内阴影透明度——深色 0.28（0x3e8f_5c29）、浅色 0.10（0x3dcc_cccd）。
+fn v638_track_top_shadow_a(dark: bool) -> f32 {
+    if dark { 0.28 } else { 0.10 }
+}
+
 fn v637_mode_track_edge_a(dark: bool) -> f32 {
     if dark { 0.88f32 } else { 0.84f32 }
 }
@@ -3818,8 +3833,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.511：极窄卡（宽 < m_total）模式轨道不再向左越出内容区起边，贴左缘排布并交给裁剪兜底。
     let mtrack = Rect::from_min_size(Pos2::new((r.max.x - m_total).max(r.min.x + 2.0), mtop), Vec2::new(m_total, 30.0));
     pt::shadow(p, mtrack, 9, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
-    p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
-    p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
+    p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), v638_track_top_shadow_a(dark))));
+    p.hline(egui::Rangef::new(mtrack.min.x + 9.0, mtrack.max.x - 9.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v638_track_bot_hi_a(dark))));
     pt::boxed(p, mtrack, 9, track_fill, Stroke::new(1.0, pt::a(col.border, v637_mode_track_edge_a(dark))));
     let m_widths: Vec<f32> = modes.iter().map(|(_, label)| pt::tw(p, label, &mf) + 16.0).collect();
     let m_act = modes.iter().position(|(mid, _)| mode == *mid).unwrap_or(0);
@@ -4803,8 +4818,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let mtrack = Rect::from_min_size(Pos2::new(mleft, mtop), Vec2::new(m_total, 30.0));
     pt::shadow(p, mtrack, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(dark)));
     // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（与流量卡 / 页头预设分段一致）。
-    p.hline(egui::Rangef::new(mtrack.min.x + 11.0, mtrack.max.x - 11.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.10 })));
-    p.hline(egui::Rangef::new(mtrack.min.x + 11.0, mtrack.max.x - 11.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
+    p.hline(egui::Rangef::new(mtrack.min.x + 11.0, mtrack.max.x - 11.0), mtrack.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), v638_track_top_shadow_a(dark))));
+    p.hline(egui::Rangef::new(mtrack.min.x + 11.0, mtrack.max.x - 11.0), mtrack.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v638_track_bot_hi_a(dark))));
     pt::boxed(p, mtrack, 11, track_fill, Stroke::new(1.0, pt::a(col.border, v637_mode_track_edge_a(dark))));
     let m_widths: Vec<f32> = modes.iter().map(|(_, label)| pt::tw(p, label, &mf) + 16.0).collect();
     let m_act = modes.iter().position(|(mid, _)| mode == *mid).unwrap_or(0);
@@ -9716,6 +9731,46 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v637_mode_track_edge_a(true).to_bits(), 0x3f61_47ae);
             assert_eq!(v637_mode_track_edge_a(false).to_bits(), 0x3f57_0a3d);
+        }
+    }
+
+    // ---- v0.2.638：轨道底部高光透明度抽离 v638_track_bot_hi_a ----
+    #[test]
+    fn v638_track_bot_hi_a_branches() {
+        use super::v638_track_bot_hi_a;
+        assert_eq!(v638_track_bot_hi_a(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v638_track_bot_hi_a(false).to_bits(), 0x3f26_6666);
+        assert!(v638_track_bot_hi_a(true).is_finite());
+        assert!(v638_track_bot_hi_a(false).is_finite());
+        assert!(v638_track_bot_hi_a(true) > 0.0 && v638_track_bot_hi_a(true) <= 1.0);
+        assert!(v638_track_bot_hi_a(false) > 0.0 && v638_track_bot_hi_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.06 } else { 0.65 };
+            assert_eq!(v638_track_bot_hi_a(dark).to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v638_track_bot_hi_a(true).to_bits(), 0x3d75_c28f);
+            assert_eq!(v638_track_bot_hi_a(false).to_bits(), 0x3f26_6666);
+        }
+    }
+
+    // ---- v0.2.638：模式轨顶部内阴影透明度抽离 v638_track_top_shadow_a ----
+    #[test]
+    fn v638_track_top_shadow_a_branches() {
+        use super::v638_track_top_shadow_a;
+        assert_eq!(v638_track_top_shadow_a(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v638_track_top_shadow_a(false).to_bits(), 0x3dcc_cccd);
+        assert!(v638_track_top_shadow_a(true).is_finite());
+        assert!(v638_track_top_shadow_a(false).is_finite());
+        assert!(v638_track_top_shadow_a(true) > 0.0 && v638_track_top_shadow_a(true) <= 1.0);
+        assert!(v638_track_top_shadow_a(false) > 0.0 && v638_track_top_shadow_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.28 } else { 0.10 };
+            assert_eq!(v638_track_top_shadow_a(dark).to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v638_track_top_shadow_a(true).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v638_track_top_shadow_a(false).to_bits(), 0x3dcc_cccd);
         }
     }
 }

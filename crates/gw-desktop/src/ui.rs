@@ -101,6 +101,7 @@
 //! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 空态卡（empty_hint）顶部玻璃受光白 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v634_empty_sheen_a`：深色 0.070 / 浅色 0.66 常量；空态卡左上强调色余光混比（f32，作为 `glass_corner_grad` 的淡染入参）抽为纯函数 `v634_empty_corner_f`：深色 0.085 / 浅色 0.055 常量（均无缓动），按旧内联逐位一致。
 //! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 内嵌玻璃面板底部受光白 alpha（f32，作为 `glass_bottom_lit(..., Color32::WHITE, ...)` 的 alpha 入参，6 处调用）抽为纯函数 `v636_glass_bottom_f`：深色 0.050 / 浅色 0.0 常量；卡片顶部强调色玻璃受光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_card_sheen_accent_f`：深色 0.070 / 浅色 0.060 常量（均无缓动，按旧内联逐位一致；to_bits：v636_glass_bottom_f true → 0x3d4c_cccd、false → 0x0000_0000；v636_card_sheen_accent_f true → 0x3d8f_5c29、false → 0x3d75_c28f）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（1 处，2026-12-31）— 卡片顶部玻璃受光（glass_sheen）白色 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）抽为纯函数 `v633_card_sheen_a`：深色 0.075 / 浅色 0.72 常量（无缓动），按旧内联 `if dark { 0.075 } else { 0.72 }` 逐位一致（to_bits：dark=true 为 0x3d99_999a；dark=false 为 0x3f38_51ec）；入参仅 bool，无非有限输入；定义第 6887 行、调用点第 3149 行（1 处）、测试 `v633_card_sheen_a_branches` 第 16590 行（fn 第 16591 行）（mod tests 末尾，新增 1 个 #[test]，87 为 88）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.638：低风险纯重构（2 处，2026-12-31）—— 顶栏 Logo 强调色柔光与 KPI 语义信标圆环描边 alpha（f32，2 处调用：`pt::glow(&p, logo, ...)` 与 `pt::a(tint, ...)`）抽为纯函数 `v638_logo_kpi_glow_f`：深色 0.42 / 浅色 0.30，按旧内联 `if dark { 0.42 } else { 0.30 }` 逐位一致（to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e99_999a）；选中态工具项 / 页码胶囊强调色柔光与细描边 alpha（f32，2 处调用：`pt::glow(..., ..., 8, col.accent, ..., 10)` 与 `pt::a(col.accent, ...)`）抽为纯函数 `v638_selected_ring_f`：深色 0.36 / 浅色 0.26，按旧内联 `if dark { 0.36 } else { 0.26 }` 逐位一致（to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e85_1eb8）。两函数共用测试 `v638_logo_kpi_and_selected_ring_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参，3 处调用）抽为纯函数 637_focus_ring_a：深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）；聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参，5 处调用）抽为纯函数 637_focus_ring2_a：深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。两函数共用测试 637_focus_ring_a_branches（mod tests 末尾），沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1938,7 +1939,8 @@ impl NativeApp {
         let mut toggle_max = false;
         // ---- 左：Logo + 标题 + 接口地址胶囊 ----
         let logo = Rect::from_min_size(Pos2::new(rect.min.x + 19.0, cy - 12.0), Vec2::splat(24.0));
-        pt::glow(&p, logo, 7, col.accent, if dark { 0.42 } else { 0.30 }, 10);
+        // v0.2.638：Logo 柔光 alpha 走纯函数 v638_logo_kpi_glow_f（深 0.42 / 浅 0.30 常量，逐位一致）。
+        pt::glow(&p, logo, 7, col.accent, v638_logo_kpi_glow_f(dark), 10);
         pt::shadow(&p, logo, 7, [0, 1], 2, col.shadow_ink(if dark { 115 } else { 56 }));
         pt::paint_tex(&p, &self.grads.logo, logo, 7, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.16 } else { 0.22 })));
         pt::top_hl(&p, logo, 7, dark, 0.9);
@@ -2071,7 +2073,8 @@ impl NativeApp {
                 }
                 let hv = ui.ctx().animate_bool_with_time(egui::Id::new($id).with("hv"), hov || resp.is_pointer_button_down_on(), 0.14);
                 if $on {
-                    pt::glow(&p, r, 8, col.accent, if dark { 0.36 } else { 0.26 }, 10);
+                    // v0.2.638：选中态柔光 alpha 走纯函数 v638_selected_ring_f（深 0.36 / 浅 0.26 常量，逐位一致）。
+                    pt::glow(&p, r, 8, col.accent, v638_selected_ring_f(dark), 10);
                     p.rect_filled(r, CornerRadius::same(8), col.accent_soft(if dark { 46 } else { 30 }));
                     p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.55 } else { 0.42 })), StrokeKind::Inside);
                     pt::top_hl(&p, r, 8, dark, 0.9);
@@ -3226,7 +3229,8 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
                     let dc = dr.center();
                     let dp = ui.painter();
                     dp.circle_filled(dc, 4.2, pt::a(tint, if dark { 0.20 } else { 0.14 }));
-                    dp.circle_stroke(dc, 3.3, Stroke::new(1.0, pt::a(tint, if dark { 0.42 } else { 0.30 })));
+                    // v0.2.638：KPI 信标圆环描边 alpha 走纯函数 v638_logo_kpi_glow_f（深 0.42 / 浅 0.30 常量，逐位一致）。
+                    dp.circle_stroke(dc, 3.3, Stroke::new(1.0, pt::a(tint, v638_logo_kpi_glow_f(dark))));
                     dp.circle_filled(dc, 2.1, tint);
                     ui.label(RichText::new(label).size(11.8).strong().color(col.muted));
                 });
@@ -4985,7 +4989,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         // v0.2.460：页码胶囊重做——强调色柔光 + 顶部高光 + 细描边 + 左侧刻度条。
         pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
         p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 }));
-        p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })), StrokeKind::Inside);
+        // v0.2.638：页码胶囊细描边 alpha 走纯函数 v638_selected_ring_f（深 0.36 / 浅 0.26 常量，逐位一致）。
+        p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, v638_selected_ring_f(dark))), StrokeKind::Inside);
         pt::top_hl(&p, cr, 8, dark, 0.95);
         p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
         // v0.2.530：窄容器 / 大页码防溢出 —— 页码胶囊固定 72 宽，页码位数多时「/ N 页」不再伸出胶囊右缘，
@@ -13267,6 +13272,20 @@ fn v637_focus_ring2_a(dark: bool) -> f32 {
     if dark { 0.09_f32 } else { 0.06_f32 }
 }
 
+/// v0.2.638：顶栏 Logo 强调色柔光与 KPI 语义信标圆环描边 alpha（f32，作为 `pt::glow(..., col.accent, ..., 10)` 与 `pt::a(tint, ...)` 的 alpha 入参）——
+/// 深色 0.42 / 浅色 0.30 常量（无缓动），按旧内联 `if dark { 0.42 } else { 0.30 }` 逐位一致
+/// （to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e99_999a）。入参仅 bool，无非有限输入。
+fn v638_logo_kpi_glow_f(dark: bool) -> f32 {
+    if dark { 0.42_f32 } else { 0.30_f32 }
+}
+
+/// v0.2.638：选中态工具项柔光与页码胶囊细描边强调色 alpha（f32，作为 `pt::glow(..., col.accent, ..., 10)` 与 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色 0.36 / 浅色 0.26 常量（无缓动），按旧内联 `if dark { 0.36 } else { 0.26 }` 逐位一致
+/// （to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e85_1eb8）。入参仅 bool，无非有限输入。
+fn v638_selected_ring_f(dark: bool) -> f32 {
+    if dark { 0.36_f32 } else { 0.26_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16711,5 +16730,26 @@ mod tests {
         assert!(v637_focus_ring_a(false).is_finite());
         assert!(v637_focus_ring2_a(true).is_finite());
         assert!(v637_focus_ring2_a(false).is_finite());
+    }
+
+    #[test]
+    fn v638_logo_kpi_and_selected_ring_f_branches() {
+        use super::{v638_logo_kpi_glow_f, v638_selected_ring_f};
+        // v0.2.638：Logo 柔光 / KPI 圆环描边 alpha，与旧内联 if dark { 0.42 } else { 0.30 } 逐位一致（to_bits）。
+        assert_eq!(v638_logo_kpi_glow_f(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v638_logo_kpi_glow_f(false).to_bits(), 0x3e99_999a);
+        // v0.2.638：选中态柔光 / 页码胶囊细描边 alpha，与旧内联 if dark { 0.36 } else { 0.26 } 逐位一致（to_bits）。
+        assert_eq!(v638_selected_ring_f(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v638_selected_ring_f(false).to_bits(), 0x3e85_1eb8);
+        for &dark in &[true, false] {
+            let old_logo = if dark { 0.42_f32 } else { 0.30_f32 };
+            assert_eq!(v638_logo_kpi_glow_f(dark).to_bits(), old_logo.to_bits());
+            let old_ring = if dark { 0.36_f32 } else { 0.26_f32 };
+            assert_eq!(v638_selected_ring_f(dark).to_bits(), old_ring.to_bits());
+        }
+        assert!(v638_logo_kpi_glow_f(true).is_finite());
+        assert!(v638_logo_kpi_glow_f(false).is_finite());
+        assert!(v638_selected_ring_f(true).is_finite());
+        assert!(v638_selected_ring_f(false).is_finite());
     }
 }

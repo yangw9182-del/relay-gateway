@@ -148,6 +148,11 @@
 //! `v633_checkin_targets_over_limit(len: usize, lim: usize) -> bool`（定义 L629，调用 L3846）：`lim == 0`（不限片）→ `false`；
 //! `lim > 0` 且 `len > lim` → `true`，`len <= lim`（含恰等）→ `false`；纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v633_checkin_targets_over_limit_branches`（`#[test]` L11459，函数 L11460），覆盖常规 / 边界 / `u32::MAX` / `usize::MAX` 并与旧内联式及旧内联截断循环对照，测试数 130 -> 131。
+//! - v0.2.638：`checkin_status_body` 与 `run_checkin_limited` 的人机验证 7 天窗口判定
+//! `(now_s.saturating_sub(hs) / 86_400) <= 7` 抽成纯函数 `v638_human_day_in_window(now_s: u64, hs: u64) -> bool`（定义 L644，调用 L2816 / L3834）：
+//! 饱和差值整除 86_400 后 `<= 7`（差值 0..=691_199，即含恰等 7 天 604_800 秒到不足 8 天）→ `true`；差值 `>= 691_200` → `false`；
+//! `hs > now_s`（未来时间戳 / 时钟回拨）饱和差为 0 → `true`；纯 `u64` 饱和减法 + 整除 + 比较，不溢出、无 panic、无非有限值路径，
+//! 与旧内联式逐位一致；新增单测 `v638_human_day_in_window_branches_match_inline_and_edges`，测试数 131 -> 132。
 
 use std::collections::HashMap;
 
@@ -629,6 +634,16 @@ fn v632_checkin_manual_full(len: usize) -> bool {
 fn v633_checkin_targets_over_limit(len: usize, lim: usize) -> bool {
     // v0.2.633：lim 为 0 表示不限片，否则目标数严格超过 lim 才截断。
     lim > 0 && len > lim
+}
+
+/// v0.2.638：`checkin_status_body` 与 `run_checkin_limited` 的人机验证 7 天窗口判定
+/// `(now_s.saturating_sub(hs) / 86_400) <= 7` 抽成纯函数：饱和差值整除 86_400 后不大于 7
+/// （差值 0..=691_199，含恰等 7 天 604_800 秒）→ `true`；差值 `>= 691_200`（8 天及以上）→ `false`；
+/// `hs > now_s`（未来时间戳 / 时钟回拨）饱和差为 0 → `true`。纯 `u64` 饱和减法 + 整除 + 比较，
+/// 不溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致。
+fn v638_human_day_in_window(now_s: u64, hs: u64) -> bool {
+    // v0.2.638：距标记日零点的饱和差值整除天数不超过 7 即仍在人机验证窗口内。
+    now_s.saturating_sub(hs) / 86_400 <= 7
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -2797,7 +2812,8 @@ pub async fn checkin_sites(
                         return false;
                     }
                     match parse_local_secs(&format!("{hd} 00:00:00")) {
-                        Some(hs) => (now_s.saturating_sub(hs) / 86_400) <= 7,
+                        // v0.2.638：7 天窗口判定走纯函数 v638_human_day_in_window（逐位一致）。
+                        Some(hs) => v638_human_day_in_window(now_s, hs),
                         None => true,
                     }
                 })
@@ -3814,7 +3830,8 @@ pub async fn run_checkin_limited(
                     let hd = v.hum_day.as_str();
                     if !hd.is_empty() {
                         let in_win = match parse_local_secs(&format!("{hd} 00:00:00")) {
-                            Some(hs) => (now_s.saturating_sub(hs) / 86_400) <= 7,
+                            // v0.2.638：7 天窗口判定走纯函数 v638_human_day_in_window（逐位一致）。
+                        Some(hs) => v638_human_day_in_window(now_s, hs),
                             None => true,
                         };
                         if in_win {
@@ -11629,5 +11646,89 @@ mod tests {
         }
         assert_eq!(new_len, 4);
         assert_eq!(new_len, old_len);
+    }
+
+    // ---- v0.2.638：人机验证 7 天窗口判定抽离 v638_human_day_in_window ----
+    #[test]
+    fn v638_human_day_in_window_branches_match_inline_and_edges() {
+        use super::v638_human_day_in_window;
+
+        // 手算：差值恰等 0 天 / 7 天（604_800 秒）在窗内；恰等 8 天（691_200 秒）出窗。
+        assert!(v638_human_day_in_window(0, 0));
+        assert!(v638_human_day_in_window(86_400, 0));
+        assert!(v638_human_day_in_window(604_800, 0));
+        assert!(v638_human_day_in_window(604_800 + 86_399, 0));
+        assert!(!v638_human_day_in_window(691_200, 0));
+        assert!(!v638_human_day_in_window(691_200 + 1, 0));
+        // 窗口内最大差值 691_199 → true；窗口外最小差值 691_200 → false。
+        assert_eq!(691_199u64 / 86_400, 7);
+        assert_eq!(691_200u64 / 86_400, 8);
+        assert!(v638_human_day_in_window(691_199, 0));
+        assert!(!v638_human_day_in_window(691_200, 0));
+        // 非零基准 hs：差值口径与 hs=0 一致。
+        assert!(v638_human_day_in_window(1_000_000, 1_000_000));
+        assert!(v638_human_day_in_window(1_000_000 + 604_800, 1_000_000));
+        assert!(!v638_human_day_in_window(1_000_000 + 691_200, 1_000_000));
+        // 未来时间戳（hs > now_s）饱和差为 0 → true（旧内联式同）。
+        assert!(v638_human_day_in_window(0, 1));
+        assert!(v638_human_day_in_window(100, 200));
+        assert!(v638_human_day_in_window(0, u64::MAX));
+        assert!(v638_human_day_in_window(0, u64::MAX - 1));
+        // u64 边界：u64::MAX 与 0 的差值饱和为 u64::MAX，整除后远超 7 → false。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert!(!v638_human_day_in_window(u64::MAX, 0));
+        assert!(!v638_human_day_in_window(u64::MAX - 604_800, 0));
+        assert!(!v638_human_day_in_window(u64::MAX - 691_199, 0));
+        assert!(!v638_human_day_in_window(u64::MAX - 691_200, 0));
+        assert!(v638_human_day_in_window(u64::MAX, u64::MAX));
+        assert!(v638_human_day_in_window(u64::MAX, u64::MAX - 691_199));
+        assert!(!v638_human_day_in_window(u64::MAX, u64::MAX - 691_200));
+        assert!(v638_human_day_in_window(u64::MAX - 691_199, u64::MAX - 691_200));
+        assert!(!v638_human_day_in_window(u64::MAX, u64::MAX - 691_200));
+        // 逐例对照旧内联式 `(now_s.saturating_sub(hs) / 86_400) <= 7`。
+        let pairs: [(u64, u64); 18] = [
+            (0, 0),
+            (0, 1),
+            (100, 200),
+            (86_399, 0),
+            (86_400, 0),
+            (604_800, 0),
+            (604_800 + 86_399, 0),
+            (691_200, 0),
+            (691_200 + 1, 0),
+            (1_000_000, 1_000_000),
+            (1_000_000 + 691_199, 1_000_000),
+            (1_000_000 + 691_200, 1_000_000),
+            (u32::MAX as u64, 0),
+            (0, u64::MAX),
+            (u64::MAX - 691_199, 0),
+            (u64::MAX - 691_200, 0),
+            (u64::MAX, u64::MAX - 691_199),
+            (u64::MAX, u64::MAX - 691_200),
+        ];
+        let mut cases = 0usize;
+        for &(now_s, hs) in &pairs {
+            let old = (now_s.saturating_sub(hs) / 86_400) <= 7;
+            assert_eq!(v638_human_day_in_window(now_s, hs), old, "now_s={now_s} hs={hs}");
+            cases += 1;
+        }
+        assert_eq!(cases, 18);
+        // 旧内联循环对照：模拟 10 个周期的 now_s（hs=0），仅差值整除 <= 7 的入窗，共 5 个。
+        let mut new_in = 0usize;
+        let mut old_in = 0usize;
+        for day in 0u64..=10 {
+            let now_s = day * 86_400 + 12_345;
+            if v638_human_day_in_window(now_s, 0) {
+                new_in += 1;
+            }
+            if (now_s.saturating_sub(0) / 86_400) <= 7 {
+                old_in += 1;
+            }
+        }
+        assert_eq!(new_in, 8);
+        assert_eq!(new_in, old_in);
+        assert_eq!(new_in, 8);
+        assert_eq!(old_in, 8);
+        assert_eq!(new_in + 2, 10);
     }
 }

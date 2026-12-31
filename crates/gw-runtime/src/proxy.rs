@@ -148,6 +148,11 @@
 //! `v633_latency_measured(latency_ms: u32) -> bool`（定义 L1587，调用 L274 / L433 / L677）：`latency_ms == 0`（未测）→ `false`；
 //! `1..=u32::MAX`（含 `u32::MAX`）→ `true`；纯 `u32` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v633_latency_measured_branches`（`#[test]` L4522，函数 L4523），覆盖 0 / 1 / 边界 / `u32::MAX` 并与旧内联式及旧内联过滤循环对照，累计 49 -> 50。
+//! - v0.2.638：`ProxyPool::verify_all` 候选排序键的已测位 `e.latency_ms > 0` 抽成纯函数
+//! `v638_latency_rank_measured(latency_ms: u32) -> bool`（定义 L1602，调用 L839）：`latency_ms == 0`（未测，排序键布尔位为 false 排在新验过之前）→ `false`；
+//! `1..=u32::MAX`（含 `u32::MAX`）→ `true`；与 `v633_latency_measured` 同式（`latency_ms > 0`），纯 `u32` 比较，
+//! 不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `e.latency_ms > 0` 逐位一致；
+//! 新增单测 `v638_latency_rank_measured_branches_match_inline_and_edges`，累计 82 -> 83。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -830,7 +835,8 @@ impl ProxyPool {
                 .collect();
             // 先测新抓的（从没验过的），再测快过期的。否则老的慢代理永远占满并发额度，
             // 新抓到的一直排不上号，池子就死在"全是不通的"。
-            v.sort_by_key(|e| (e.latency_ms > 0, e.fail_streak, e.latency_ms));
+            // v0.2.638：已测位排序键走纯函数 v638_latency_rank_measured（逐位一致）。
+            v.sort_by_key(|e| (v638_latency_rank_measured(e.latency_ms), e.fail_streak, e.latency_ms));
             v
         };
         let candidates: Vec<ProxyEntry> = candidates.into_iter().take(limit).collect();
@@ -1586,6 +1592,15 @@ fn v632_bind_until_live(until: u64, now: u64) -> bool {
 /// 无非有限值（NaN/Inf）路径，与旧内联式 `self.latency_ms > 0` / `e.latency_ms > 0` 逐位一致。
 fn v633_latency_measured(latency_ms: u32) -> bool {
     // v0.2.633：延迟严格大于 0 视为已实测。
+    latency_ms > 0
+}
+
+/// v0.2.638：`ProxyPool::verify_all` 候选排序键里的已测位 `e.latency_ms > 0` 抽成纯函数：
+/// `latency_ms == 0`（未测，排序键 `(false, ..)` 排在新验过之前）→ `false`；
+/// `1..=u32::MAX`（含 `u32::MAX`）→ `true`（排序键 `(true, ..)`）。纯 `u32` 比较，不参与算术、
+/// 无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `e.latency_ms > 0` 逐位一致。
+fn v638_latency_rank_measured(latency_ms: u32) -> bool {
+    // v0.2.638：延迟严格大于 0 视为已测，排序键布尔位。
     latency_ms > 0
 }
 
@@ -4565,5 +4580,68 @@ mod tests {
         }
         assert_eq!(new_n, 4);
         assert_eq!(new_n, old_n);
+    }
+
+    // ---- v0.2.638：verify_all 候选排序键已测位抽离 v638_latency_rank_measured ----
+    #[test]
+    fn v638_latency_rank_measured_branches_match_inline_and_edges() {
+        use super::v638_latency_rank_measured;
+
+        // 常规：0 未测为 false，正整数为 true。
+        assert!(!v638_latency_rank_measured(0));
+        assert!(v638_latency_rank_measured(1));
+        assert!(v638_latency_rank_measured(2));
+        assert!(v638_latency_rank_measured(50));
+        assert!(v638_latency_rank_measured(250));
+        assert!(v638_latency_rank_measured(1_500));
+        // u32 边界：u32::MAX 不回绕且为 true。
+        assert_eq!(u32::MAX, 4_294_967_295);
+        assert!(v638_latency_rank_measured(u16::MAX as u32));
+        assert!(v638_latency_rank_measured(u32::MAX - 1));
+        assert!(v638_latency_rank_measured(u32::MAX));
+        // 逐例对照旧内联式 `latency_ms > 0`（11 组）。
+        let vals = [
+            0u32, 1, 2, 50, 100, 250, 1_500, 65_535, 65_536, u32::MAX - 1, u32::MAX,
+        ];
+        let mut cases = 0usize;
+        for &lat in &vals {
+            let old = lat > 0;
+            assert_eq!(v638_latency_rank_measured(lat), old, "lat={lat}");
+            cases += 1;
+        }
+        assert_eq!(cases, 11);
+        // 旧内联排序对照：6 条出口按 (已测位, 失败数, 延迟) 排序，未测的 2 条排在前面。
+        let rows = [
+            (0u32, 0u32, 0u32),
+            (180, 2, 2),
+            (0, 0, 1),
+            (90, 0, 3),
+            (u32::MAX, 9, 5),
+            (120, 1, 4),
+        ];
+        let mut new_rows = rows;
+        new_rows.sort_by_key(|e| (v638_latency_rank_measured(e.0), e.1, e.2));
+        let mut old_rows = rows;
+        old_rows.sort_by_key(|e| (e.0 > 0, e.1, e.2));
+        assert_eq!(new_rows, old_rows);
+        assert_eq!(new_rows[0].0, 0);
+        assert_eq!(new_rows[1].0, 0);
+        assert_eq!(new_rows[2].0, 90);
+        assert_eq!(new_rows[5].0, u32::MAX);
+        let mut measured = 0usize;
+        for &(lat, _, _) in &new_rows {
+            if v638_latency_rank_measured(lat) {
+                measured += 1;
+            }
+        }
+        assert_eq!(measured, 4);
+        let mut unmeasured = 0usize;
+        for &(lat, _, _) in &new_rows {
+            if !v638_latency_rank_measured(lat) {
+                unmeasured += 1;
+            }
+        }
+        assert_eq!(unmeasured, 2);
+        assert_eq!(measured + unmeasured, 6);
     }
 }

@@ -13,6 +13,11 @@
 //!   `if dark { 0.16 } else { 0.10 }`：深色恒 0.16（0x3e23_d70a）、浅色恒 0.10（0x3dcc_cccd）（用于 pt::mix(col.elevated, base_c/r.color, k)，逐位一致）；
 //!   两函数均无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（两函数均无退化输入路径）。
 //! - 新增测试 2 个 v637_stat_value_mix_k_branches / v637_vbar_pill_mix_k_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 177 -> 179。
+//! v0.2.638：图表第一百四十二轮低风险打磨（复核 v0.2.637 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 柱状图 / 柱顶网格中段透明度与刻度端点透明度抽成纯函数 v638_grid_end_a（横向轨道刻度、纵向柱图刻度端点各 1 处）与 v638_grid_mid_a（纵向柱图中段网格 1 处），深色 0.10（0x3dcc_cccd）/ 0.055（0x3d61_47ae），浅色 0.08（0x3da3_d70a）/ 0.045（0x3d38_51ec）；
+//! - 折线图面积渐暗中段权重与空态胶囊描边基透明度抽成纯函数 v638_chart_area_mid_k（line_chart_impl、line_chart2_impl、empty_state 胶囊描边共 3 处调用点），深色 0.36（0x3eb8_51ec）/ 浅色 0.24（0x3e75_c28f）；
+//!   四函数均无浮点输入、无退化分支；替换旧内联 `if dark { X } else { Y }`，逐位一致。
+//! - 新增测试 2 个 v638_grid_end_a_branches / v638_area_mid_k_branches；测试数 179 -> 181。
 //! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 折线图外层柔光描边透明度抽成纯函数 v635_line_glow_a（调用点 line_chart_impl 与 line_chart2_impl 双遍流光折线外层柔光内），替换旧内联
 //!   `if dark { 0.20 } else { 0.12 }`：
@@ -1951,7 +1956,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
         let n_ticks = 4usize;
         for k in 0..=n_ticks {
             let gx = track_x0 + track_w * k as f32 / n_ticks as f32;
-            let a_base = if k == 0 || k == n_ticks { if dark { 0.10 } else { 0.08 } } else { if dark { 0.055 } else { 0.045 } };
+            let a_base = if k == 0 || k == n_ticks { v638_grid_end_a(dark) } else { v638_grid_mid_a(dark) };
             // v0.2.517：极暗深色主题（boost ≥ 1.2）刻度上限略放宽（端点 0.22→0.26、中间 0.14→0.17），
             // 此前 0.10*1.30=0.13 被 0.22 封顶后与 boost=1.0 的较亮深色完全相同，亮度分档在这里失效；浅色上限保持不变。
             let a_cap = if k == 0 || k == n_ticks { if dark { 0.26 } else { 0.22 } } else { if dark { 0.17 } else { 0.14 } };
@@ -2607,7 +2612,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let short = h < 8.0;
             let dboost = dark_boost(col);
             let c_top = pt::mix(base_c, Color32::WHITE, if dark { if is_peak { 0.30 } else if short { 0.30 } else { 0.20 } } else { if is_peak { 0.12 } else if short { 0.10 } else { 0.06 } });
-            let c_mid = pt::mix(base_c, col.surface, if dark { 0.10 } else { 0.08 });
+            let c_mid = pt::mix(base_c, col.surface, v638_grid_end_a(dark));
             let c_bot = pt::mix(base_c, col.surface, if dark { if short { 0.26 / dboost } else { 0.52 } } else { if short { 0.42 } else { 0.62 } });
             let g_base = if is_peak { if dark { 0.36 } else { 0.22 } } else if short { if dark { 0.30 } else { 0.18 } } else { if dark { 0.22 } else { 0.13 } };
             let g_hov = if dark { 0.50 } else { 0.32 };
@@ -3909,7 +3914,7 @@ fn line_chart_impl(
     let top_a = if dark { 0.38 } else { 0.24 };
     if fill.is_some() {
         // 浅色主题面积中段衰减更快，避免叠加后发灰发脏；深色保留更饱满的流光层次。
-        area_gradient(p, &curve, plot.max.y, pt::a(color, top_a), if dark { 0.36 } else { 0.24 });
+        area_gradient(p, &curve, plot.max.y, pt::a(color, top_a), v638_area_mid_k(dark));
         area_base_line(p, plot.min.x, plot.max.x, plot.max.y, color, if dark { 0.55 } else { 0.42 });
     }
     // 参考线（P95 水平 / 峰值垂直）：画在曲线之下、面积之上
@@ -4123,7 +4128,7 @@ fn line_chart2_impl(
     let fl_curve = smooth_line(&flr, plot.min.y, plot.max.y);
     // 失败在底、成功在上：两片半透明渐变面积在交叠处自然混合。
     // 浅色主题中段衰减更快（mid_k 更小），减少两片面积叠加后的发灰发脏。
-    let mid_k = if dark { 0.36 } else { 0.24 };
+    let mid_k = v638_area_mid_k(dark);
     area_gradient(p, &fl_curve, plot.max.y, pt::a(flc, if dark { 0.16 } else { 0.09 }), if dark { mid_k } else { 0.20 });
     area_gradient(p, &ok_curve, plot.max.y, pt::a(okc, if dark { 0.36 } else { 0.22 }), mid_k);
     // 底部基线：重申语义色渐隐线
@@ -5871,6 +5876,21 @@ fn v637_vbar_pill_mix_k(dark: bool) -> f32 {
     if dark { 0.16f32 } else { 0.10f32 }
 }
 
+/// v0.2.638：网格 / 刻度端点透明度——深色 0.10（0x3dcc_cccd）、浅色 0.08（0x3da3_d70a）。
+fn v638_grid_end_a(dark: bool) -> f32 {
+    if dark { 0.10 } else { 0.08 }
+}
+
+/// v0.2.638：网格 / 刻度中段透明度——深色 0.055（0x3d61_47ae）、浅色 0.045（0x3d38_51ec）。
+fn v638_grid_mid_a(dark: bool) -> f32 {
+    if dark { 0.055 } else { 0.045 }
+}
+
+/// v0.2.638：面积渐暗中段权重 / 空态胶囊描边基透明度——深色 0.36（0x3eb8_51ec）、浅色 0.24（0x3e75_c28f）。
+fn v638_area_mid_k(dark: bool) -> f32 {
+    if dark { 0.36 } else { 0.24 }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -5894,7 +5914,7 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
         Stroke::new(
             1.0,
             {
-                let ea = if dark { 0.36 } else { 0.24 };
+                let ea = v638_area_mid_k(dark);
                 let ek = if dark { 0.35 } else { 0.45 };
                 pt::a(pt::mix(col.accent, col.border, ek), ea * (1.0 - ek) + ek)
             },
@@ -10527,6 +10547,52 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v637_vbar_pill_mix_k(true).to_bits(), 0x3e23_d70a);
             assert_eq!(v637_vbar_pill_mix_k(false).to_bits(), 0x3dcc_cccd);
+        }
+    }
+
+    // ---- v0.2.638：网格 / 刻度透明度抽离 v638_grid_end_a / v638_grid_mid_a ----
+    #[test]
+    fn v638_grid_end_a_branches() {
+        use super::{v638_grid_end_a, v638_grid_mid_a};
+        assert_eq!(v638_grid_end_a(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v638_grid_end_a(false).to_bits(), 0x3da3_d70a);
+        assert_eq!(v638_grid_mid_a(true).to_bits(), 0x3d61_47ae);
+        assert_eq!(v638_grid_mid_a(false).to_bits(), 0x3d38_51ec);
+        assert!(v638_grid_end_a(true).is_finite());
+        assert!(v638_grid_end_a(false).is_finite());
+        assert!(v638_grid_mid_a(true).is_finite());
+        assert!(v638_grid_mid_a(false).is_finite());
+        for dark in [true, false] {
+            let old_end: f32 = if dark { 0.10 } else { 0.08 };
+            let old_mid: f32 = if dark { 0.055 } else { 0.045 };
+            assert_eq!(v638_grid_end_a(dark).to_bits(), old_end.to_bits());
+            assert_eq!(v638_grid_mid_a(dark).to_bits(), old_mid.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v638_grid_end_a(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v638_grid_end_a(false).to_bits(), 0x3da3_d70a);
+            assert_eq!(v638_grid_mid_a(true).to_bits(), 0x3d61_47ae);
+            assert_eq!(v638_grid_mid_a(false).to_bits(), 0x3d38_51ec);
+        }
+    }
+
+    // ---- v0.2.638：面积渐暗中段权重 / 空态胶囊描边基透明度抽离 v638_area_mid_k ----
+    #[test]
+    fn v638_area_mid_k_branches() {
+        use super::v638_area_mid_k;
+        assert_eq!(v638_area_mid_k(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v638_area_mid_k(false).to_bits(), 0x3e75_c28f);
+        assert!(v638_area_mid_k(true).is_finite());
+        assert!(v638_area_mid_k(false).is_finite());
+        assert!(v638_area_mid_k(true) > 0.0 && v638_area_mid_k(true) <= 1.0);
+        assert!(v638_area_mid_k(false) > 0.0 && v638_area_mid_k(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.36 } else { 0.24 };
+            assert_eq!(v638_area_mid_k(dark).to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v638_area_mid_k(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v638_area_mid_k(false).to_bits(), 0x3e75_c28f);
         }
     }
 }

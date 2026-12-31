@@ -95,6 +95,7 @@
 //! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 模式轨道（head）底缘白高光发丝线 alpha 抽为纯函数 `v634_mode_track_hl_a`：深色 0.06 / 浅色 0.65 常量；环形图图例卡底缘白高光发丝线 alpha 抽为纯函数 `v634_donut_card_hl_a`：深色 0.065 / 浅色 0.55 常量（均无缓动，按旧内联逐位一致；沿用既有 Id 子盐，不新增 Id / 常驻重绘）。
 //! - v0.2.636：低风险纯重构（2 处，2026-12-31）—— 环形图图例行（含环形 / 折线图例）图例圆点底晕 alpha（f32，作为 `pt::a(..., ...)` 的 alpha 入参，3 处调用）抽为纯函数 `v636_legend_dot_a`：深色 0.20 / 浅色 0.14 常量；环形图图例表头与明细表头强调刻度柔光 alpha（f32，作为 `pt::glow(p, htk, 1, col.accent, ..., 4)` 的 alpha 入参，2 处调用）抽为纯函数 `v636_head_tick_glow_a`：深色 0.34 / 浅色 0.22 常量（均无缓动，按旧内联逐位一致；to_bits：v636_legend_dot_a true → 0x3e4c_cccd、false → 0x3e0f_5c29；v636_head_tick_glow_a true → 0x3eae_147b、false → 0x3e61_47ae）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.633：低风险纯重构（2 处，2026-12-31）— mode_chart 明细行占比条底轨与 calls 右侧迷你滚动条底轨的墨色 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v633_ink_track_a`：深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits：dark=true 为 0x3d8f_5c29；dark=false 为 0x3d61_47ad）；入参仅 bool，无非有限输入；定义第 3578 行、调用点第 720 行与第 1495 行（2 处）、测试 `v633_ink_track_a_branches` 第 6698 行（fn 第 6699 行）（mod tests 末尾，新增 1 个 #[test]，86 为 87）。复核上一轮 v632_ck_bar_top_a 现定义第 3571 行、调用点第 1645 行、测试第 6677/6678 行，无回退。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.638：低风险纯重构（2 处，2026-12-31）—— 概览卡说明文字前刻度柔光与「只看失败」选中态方框投影 alpha（f32，2 处调用：`pt::glow(p, stk, 1, col.accent, ..., 4)` 与 `pt::a(Tone::Rose.c500(), ...)`）抽为纯函数 `v638_ov_tick_rose_glow_f`：深色 0.42 / 浅色 0.28，按旧内联 `if dark { 0.42 } else { 0.28 }` 逐位一致（to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e8f_5c29）；（环形 / 条形）图例行占比条填充向卡片面色的淡化混比与峰值行数值向行语义色的轻靠混比（f32，2 处调用：`pt::mix(r.color, col.surface, ...)` 与 `pt::mix(col.ink, r.color, ...)`）抽为纯函数 `v638_donut_row_mix_f`：深色 0.30 / 浅色 0.22，按旧内联 `if dark { 0.30 } else { 0.22 }` 逐位一致（to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e61_47ae）。两函数共用测试 `v638_ov_tick_rose_glow_and_donut_row_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参，3 处调用）抽为纯函数 637_fail_icon_fill_a：深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）；最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参，2 处调用）抽为纯函数 637_dot_fill_a：深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。两函数共用测试 637_fail_icon_fill_a_branches（mod tests 末尾），沿用既有 Id 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -250,7 +251,8 @@ pub(super) fn head(
             // v0.2.470：说明文字前加 2.5×9 强调色刻度，与配置项标签/表格状态刻度统一。
             // v0.2.499：刻度补柔光晕，与 calls 表头 / 浮层行刻度呼应。
             let stk = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 11.5), Vec2::new(2.5, 9.0));
-            pt::glow(p, stk, 1, col.accent, if dark { 0.42 } else { 0.28 }, 4);
+            // v0.2.638：刻度柔光 alpha 走纯函数 v638_ov_tick_rose_glow_f（深 0.42 / 浅 0.28 常量，逐位一致）。
+            pt::glow(p, stk, 1, col.accent, v638_ov_tick_rose_glow_f(dark), 4);
             p.rect_filled(stk, CornerRadius::same(1), pt::a(col.accent, v631_ov_tick_a(dark)));
             let ts_w = pt::tw(p, &ts, &sf);
             p.text(Pos2::new(r.min.x + 10.0, r.min.y + 16.0), Align2::LEFT_CENTER, ts.clone(), sf.clone(), pt::a(col.muted, 0.96));
@@ -495,7 +497,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                                 // v0.2.571：占比条填充宽走纯函数 v571_donut_bar_fill_w（常规宽度逐像素一致，非有限 / 逆序归 0）。
                                 let fill_w = v571_donut_bar_fill_w(bw, frac);
                                 let fill = Rect::from_min_size(Pos2::new(bx, bar_y), Vec2::new(fill_w, 2.4));
-                                pt::grad_rect_h(p, fill, pt::mix(r.color, col.surface, if dark { 0.30 } else { 0.22 }), r.color);
+                                // v0.2.638：图例行占比条填充淡化混比走纯函数 v638_donut_row_mix_f（深 0.30 / 浅 0.22 常量，逐位一致）。
+                                pt::grad_rect_h(p, fill, pt::mix(r.color, col.surface, v638_donut_row_mix_f(dark)), r.color);
                                 if fill.width() > 6.0 {
                                     p.circle_filled(Pos2::new(fill.max.x - 1.2, fill.center().y), 1.6, pt::a(Color32::WHITE, if dark { 0.55 } else { 0.70 }));
                                 }
@@ -740,7 +743,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // 数值：右对齐加粗数字，悬停提亮为强调色；最大值行数值左侧补一枚语义色「峰」标记。
                 let vt = &r.text;
                 let is_peak_row = clean_v(r.value) >= maxv - 1e-9 && maxv > 0.0 && nrows > 1;
-                let vc_base = if is_peak_row { pt::mix(col.ink, r.color, if dark { 0.30 } else { 0.22 }) } else { pt::mix(col.ink, col.info(), if dark { 0.22 } else { 0.30 }) };
+                // v0.2.638：峰值行数值向行语义色轻靠混比走纯函数 v638_donut_row_mix_f（深 0.30 / 浅 0.22 常量，逐位一致）；非峰值行仍为反向 0.22 / 0.30。
+                let vc_base = if is_peak_row { pt::mix(col.ink, r.color, v638_donut_row_mix_f(dark)) } else { pt::mix(col.ink, col.info(), if dark { 0.22 } else { 0.30 }) };
                 let vc_row = pt::mix(vc_base, col.accent, hv);
                 p.text(Pos2::new(body.max.x - 10.0, yy), Align2::RIGHT_CENTER, vt, fnum.clone(), vc_row);
                 if is_peak_row {
@@ -1215,7 +1219,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     if tr.width() <= 0.0 {
         // v0.2.560：极窄卡（r.width < 16）无可用脚注带，开关方框 / 标签整块让位（不画反转或越界图形）。
     } else if on {
-        pt::shadow(p, box_r, 5, [0, 1], 4, pt::a(Tone::Rose.c500(), if dark { 0.42 } else { 0.28 }));
+        // v0.2.638：「只看失败」选中态方框投影 alpha 走纯函数 v638_ov_tick_rose_glow_f（深 0.42 / 浅 0.28 常量，逐位一致）。
+        pt::shadow(p, box_r, 5, [0, 1], 4, pt::a(Tone::Rose.c500(), v638_ov_tick_rose_glow_f(dark)));
         pt::boxed(p, box_r, 5, Tone::Rose.c500(), Stroke::new(1.0, Tone::Rose.c500()));
         p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 40 } else { 80 })));
         p.line_segment([Pos2::new(box_r.min.x + 3.4, box_r.center().y + 0.4), Pos2::new(box_r.min.x + 6.0, box_r.center().y + 3.0)], Stroke::new(1.6, Color32::WHITE));
@@ -3625,6 +3630,20 @@ fn v637_fail_icon_fill_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。入参仅 bool，无非有限输入。
 fn v637_dot_fill_a(dark: bool) -> f32 {
     if dark { 0.18_f32 } else { 0.13_f32 }
+}
+
+/// v0.2.638：概览卡说明文字前刻度柔光与「只看失败」选中态方框投影 alpha（f32，作为 `pt::glow(p, stk, 1, col.accent, ..., 4)` 与 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参）——
+/// 深色 0.42 / 浅色 0.28 常量（无缓动），按旧内联 `if dark { 0.42 } else { 0.28 }` 逐位一致
+/// （to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3e8f_5c29）。入参仅 bool，无非有限输入。
+fn v638_ov_tick_rose_glow_f(dark: bool) -> f32 {
+    if dark { 0.42_f32 } else { 0.28_f32 }
+}
+
+/// v0.2.638：（环形 / 条形）图例行占比条填充向卡片面色的淡化混比与峰值行数值向行语义色的轻靠混比（f32，作为 `pt::mix` 的混比入参）——
+/// 深色 0.30 / 浅色 0.22 常量（无缓动），按旧内联 `if dark { 0.30 } else { 0.22 }` 逐位一致
+/// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e61_47ae）。入参仅 bool，无非有限输入。
+fn v638_donut_row_mix_f(dark: bool) -> f32 {
+    if dark { 0.30_f32 } else { 0.22_f32 }
 }
 
 #[cfg(test)]
@@ -6818,5 +6837,26 @@ mod tests {
         assert!(v637_fail_icon_fill_a(false).is_finite());
         assert!(v637_dot_fill_a(true).is_finite());
         assert!(v637_dot_fill_a(false).is_finite());
+    }
+
+    #[test]
+    fn v638_ov_tick_rose_glow_and_donut_row_mix_f_branches() {
+        use super::{v638_donut_row_mix_f, v638_ov_tick_rose_glow_f};
+        // v0.2.638：刻度柔光 / 「只看失败」选中态方框投影 alpha，与旧内联 if dark { 0.42 } else { 0.28 } 逐位一致（to_bits）。
+        assert_eq!(v638_ov_tick_rose_glow_f(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v638_ov_tick_rose_glow_f(false).to_bits(), 0x3e8f_5c29);
+        // v0.2.638：图例行占比条淡化混比 / 峰值行数值轻靠混比，与旧内联 if dark { 0.30 } else { 0.22 } 逐位一致（to_bits）。
+        assert_eq!(v638_donut_row_mix_f(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v638_donut_row_mix_f(false).to_bits(), 0x3e61_47ae);
+        for &dark in &[true, false] {
+            let old_glow = if dark { 0.42_f32 } else { 0.28_f32 };
+            assert_eq!(v638_ov_tick_rose_glow_f(dark).to_bits(), old_glow.to_bits());
+            let old_mix = if dark { 0.30_f32 } else { 0.22_f32 };
+            assert_eq!(v638_donut_row_mix_f(dark).to_bits(), old_mix.to_bits());
+        }
+        assert!(v638_ov_tick_rose_glow_f(true).is_finite());
+        assert!(v638_ov_tick_rose_glow_f(false).is_finite());
+        assert!(v638_donut_row_mix_f(true).is_finite());
+        assert!(v638_donut_row_mix_f(false).is_finite());
     }
 }
