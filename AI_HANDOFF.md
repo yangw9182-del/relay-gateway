@@ -71925,3 +71925,53 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 本机未执行任何 cargo（用户 2026-12-27 00:53 铁律）；编译与测试由云端 CI run `52974658278` 完成（以 CI 日志为准）。
 - 截图 `screen287.png`（419195 B，1891x1010，登录反代页，Rust 引擎在线 v0.2.637，运行 6 分 01 秒，顶部已激活 2 个反代池 / 账号总数 8，第三方 Provider 插件列表与中文渲染正常，已收回托盘）。
 - 回滚：恢复工作树到 v0.2.636 回填提交 `79b8c54504b7ac2812dfcae2ee38f28bd4b69d46` 即可整体撤销本轮。
+
+
+## 4.741 v0.2.638：第 142 轮 — 图表网格与面积渐变 / 模式轨双端描边 / 顶栏 KPI 与选中环 / 概览刻度与环形图例细节常量抽离，后端签到窗口与代理延迟排序纯函数加固
+
+### 4.741.1 背景
+
+- 第 141 轮（v0.2.637）完成图表 / 子页面亮度常量抽离、后端日匹配与假成功冷却纯函数加固，并修复 Windows 桌面端打开外部链接（open_external 改走 ShellExecuteW，避免 explorer.exe 误开文件管理器）（§4.740）后，按版本映射继续：v0.2.638 对应第 142 轮，并行派 A（图表 / 总览：ovcharts.rs 与 ovmods.rs）、B（子页面 / 组件：ui.rs 与 ovmods/extra.rs）、C（后端：gw-api 与 gw-runtime 纯函数）三个子智能体，文件所有权互不重叠；主会话另排查用户反馈的登录失败提示，定位为 zcode Provider 插件对上游账号套餐的判定，非客户端缺陷。
+- 本轮延续既有约束：不新增常驻 request_repaint、不新增 egui::Id::new、不新增 animate_bool_with_time、保留 19 套主题 ID 与既有 tooltip / 布局尺寸语义；后端不触碰 sub_relay.rs、ecosystem.rs、gw-runtime lib.rs / upstream.rs / pace.rs、gw-api app.rs 与 desktop/ 旧 React 面板；本机不跑任何 cargo，编译测试与打包全部由云端 GitHub Actions CI 完成。
+
+### 4.741.2 改动
+
+- **A 图表 / 总览（crates/gw-desktop/src/ui/ovcharts.rs、crates/gw-desktop/src/ui/ovmods.rs）**：
+  - ovcharts.rs：图表网格线端部 / 中部透明度与面积图渐变中段混比抽为纯函数：v638_grid_end_a(dark) 深色 0.10、浅色 0.08（f32 位型 0x3dcccccd / 0x3da3d70a，L5880，2 处调用）；v638_grid_mid_a(dark) 深色 0.055、浅色 0.045（位型 0x3d6147ae / 0x3d3851ec，L5885，1 处调用）；v638_area_mid_k(dark) 深色 0.36、浅色 0.24（位型 0x3eb851ec / 0x3e75c28f，L5890，3 处面积渐变中段调用）；新增测试 v638_grid_end_a_branches（L10555）与 v638_area_mid_k_branches（L10581），测试数 179 -> 181；模块头 L16-20 补 v0.2.638 条目。
+  - ovmods.rs：模式轨滑块底端高光 alpha 与顶端阴影 alpha 抽为纯函数：v638_track_bot_hi_a(dark) 深色 0.06、浅色 0.65（位型 0x3d75c28f / 0x3f266666，L3549，3 处调用）；v638_track_top_shadow_a(dark) 深色 0.28、浅色 0.10（位型 0x3e8f5c29 / 0x3dcccccd，L3554，2 处调用）；新增测试 v638_track_bot_hi_a_branches（L9739）与 v638_track_top_shadow_a_branches（L9759），测试数 176 -> 178；模块头 L16-20 补 v0.2.638 条目。
+  - 两文件渲染结果与改动前逐位一致（仅常量抽离）；未新增 egui::Id::new、request_repaint、animate_bool_with_time，未新增顶层 use。
+- **B 子页面 / 组件（crates/gw-desktop/src/ui.rs、crates/gw-desktop/src/ui/ovmods/extra.rs）**：
+  - ui.rs：顶栏 Logo 柔光 / KPI 信标 alpha 与选中工具项柔光 / 页码胶囊细描边 alpha 抽为纯函数：v638_logo_kpi_glow_f(dark) 深色 0.42、浅色 0.30（位型 0x3ed70a3d / 0x3e99999a，L13278，L1943 与 L3233 两处调用）；v638_selected_ring_f(dark) 深色 0.36、浅色 0.26（位型 0x3eb851ec / 0x3e851eb8，L13285，L2077 与 L4993 两处调用）；新增测试 v638_logo_kpi_and_selected_ring_f_branches（L16736，函数体内显式 use super::{v638_logo_kpi_glow_f, v638_selected_ring_f}，10 条断言），测试数 152 -> 153；模块头 L104 补 v0.2.638 条目。
+  - ovmods/extra.rs：概览卡刻度柔光 / 只看失败选中方框投影 alpha 与环形图例占比条淡化 / 峰值行数值轻靠混比抽为纯函数：v638_ov_tick_rose_glow_f(dark) 深色 0.42、浅色 0.28（位型 0x3ed70a3d / 0x3e8f5c29，L3638，L255 与 L1223 两处调用）；v638_donut_row_mix_f(dark) 深色 0.30、浅色 0.22（位型 0x3e99999a / 0x3e6147ae，L3645，替换 L501 与 L747 两处；非峰值行保留反向 0.22 / 0.30）；新增测试 v638_ov_tick_rose_glow_and_donut_row_mix_f_branches（L6843，函数体内显式 use super::{v638_donut_row_mix_f, v638_ov_tick_rose_glow_f}，10 条断言），测试数 151 -> 152；模块头 L98 补 v0.2.638 条目。
+  - 两文件未新增 egui::Id::new、request_repaint、animate_bool_with_time，未改 tooltip 文案与布局尺寸语义。
+- **C 后端（crates/gw-api/src/admin.rs、crates/gw-runtime/src/proxy.rs）**：
+  - admin.rs：新增纯函数 v638_human_day_in_window(now_s: u64, hs: u64) -> bool，函数体 now_s.saturating_sub(hs) / 86_400 <= 7（L641-647）；调用点 L2815-2816（checkin_status_body 的 human 分支）与 L3833-3834（run_checkin_limited 的 in_win）改为调用；新增测试 v638_human_day_in_window_branches_match_inline_and_edges（L11652，函数体内显式 use super::v638_human_day_in_window，含手算边界 604_800 在窗 / 691_199 在窗 / 691_200 出窗、常量核对 691_199 / 86_400 == 7 与 691_200 / 86_400 == 8、非零基准、未来时间戳饱和为 0 仍 true、u64::MAX 边界、18 组逐对对照旧内联式并断言 cases == 18 / new_in == 8 / old_in == 8），测试数 132 -> 133；模块 doc L151-155 补 v0.2.638 条目。
+  - proxy.rs：新增纯函数 v638_latency_rank_measured(latency_ms: u32) -> bool，函数体 latency_ms > 0（L1599-1604）；调用点 L838-839 的排序键改为 v.sort_by_key(|e| (v638_latency_rank_measured(e.latency_ms), e.fail_streak, e.latency_ms))；新增测试 v638_latency_rank_measured_branches_match_inline_and_edges（L4586，函数体内显式 use super::v638_latency_rank_measured，含 0 未测 false 与正整数 true、u32::MAX == 4_294_967_295 核对与边界不回绕、11 组逐对对照旧内联式 latency_ms > 0 并断言 cases == 11、6 条出口新旧排序对照且 measured == 4 / unmeasured == 2），测试数 82 -> 83；模块 doc L151-155 补 v0.2.638 条目。
+  - 两文件仅改本文件内私有纯函数与调用点，未改顶层 use，未触碰 sub_relay.rs、ecosystem.rs、gw-api app.rs、gw-runtime lib.rs / upstream.rs / pace.rs。
+- 共改动 6 个 rs 文件，全部通过 `python -X utf8 chk71.py`（rustfmt exit 0）；各新增测试期望位型与边界均已用 Python struct / 大整数实算复核。
+
+### 4.741.3 风险与回滚
+
+- 风险：① A / B 类改动只抽离常量并对位型断言，渲染逐位一致，无视觉变化，无新增常驻重绘与 Id；② admin.rs 的 v638_human_day_in_window 保留旧内联式全部语义：saturating_sub 在 hs > now_s 时饱和为 0，整除 86_400 后为 0 仍判定在窗（与旧式一致），恰 691_199 秒为第 7 天在窗、691_200 秒为第 8 天出窗，u64::MAX 边界无溢出、无 panic；③ proxy.rs 的 v638_latency_rank_measured 为 latency_ms > 0 的恒等封装，0 未测排在已测之前，排序键元组顺序（已测位, fail_streak, latency_ms）不变；④ 两处纯函数为模块级私有 fn，调用点在同文件同模块内可裸名解析，不改变可见性；⑤ 禁推文件未触碰，不涉及数据目录与 8787 链路；⑥ 用户反馈的登录失败提示来自 zcode Provider 插件对上游 Z.ai 账号套餐的判定（账号无 GLM Coding Plan 或 ZCode Start Plan 未开通），客户端 toast 已按 72 字符截断并可悬停查看全文，本轮不改插件市场资产。
+- 教训沿用 101 到 169；新增教训 170：① 子智能体回报的测试数需以主会话独立 grep #[test] 实测为准（如 admin.rs 回报 131 -> 132 而实测为 133）；② 同类浮点常量存在反向使用（非峰值行保留反向 0.22 / 0.30）时，只替换同向同值调用点，不能整文件替换；③ 对用户乱码消息（截断的英文片段）先在网关日志与客户端 toast 文案中检索原文片段再定位来源，避免误判为客户端缺陷。
+- 回滚：如需回滚，把工作树恢复到第 141 轮回填提交 `fc117098bb8c9a4ef32ae2959e0795b6ff9fdc9d`（tree `2b22df90cd31ad4fb4e518b8ff40472087b0a313`，tag `v0.2.637` 对象 `32d5cb9b625996a5358e0a67d383dc194f47b934`）即可整体撤销本轮改动；发布产物可从 GitHub Release 重新下载 v0.2.637（Release 505417080）安装包。
+
+### 4.741.4 发布与验收
+
+- 发布提交：功能 main `78efcdfc019a25f18bed9f1e14579cd1d8c90ad6`（tree `bee35ca9e148ebab575a1ed916de4ed0f9cb950c`，push 5040，push_5040d.py，6 个文件：ovcharts.rs、ovmods.rs、ui.rs、ui/ovmods/extra.rs、gw-api admin.rs、gw-runtime proxy.rs）；版本 main `0576455ca14c013e7ad895b4d8b134495d9a5107`（tree `1ce182e969e713208f78317f05e12e3386db63db`，push 5041，push_5041d.py，4 个版本文件 bump 0.2.637 -> 0.2.638）；标签 `v0.2.638`（annotated tag 对象 `02d4b7d1ebb5435ca6fbf9831c217b621579514d`）。
+- GitHub Actions：CI run `52980418954` — 成功（success，cargo test 与 cargo build --release 均通过并附加产物）。
+- Release `505460798`：
+  - `RelayGateway-v0.2.638-Setup.exe`：15472307 B（asset id 978495034，sha256 49047cf51ce8034a9293daa4bb965dd4538263b31b060981e34aee883b3cacee）。
+  - `relay-gateway-v0.2.638-windows-x64.zip`：36196261 B（asset id 978495039，sha256 82d363c688ca8dcf0ae3feb035fd78196a2776688b0452d063151c8182316bf0）。
+- 本机安装：旧进程 pid 20952（v0.2.637，子进程 9540,21468,17004,19172）→ 新进程 pid 6560，启动 2026-12-31 22:30:04，WorkingSet 首采 145.3 MB，窗口句柄 7341140，端口 8790 监听；health version `0.2.638`；安装后 exe 26085888 B，mtime 2026-12-31 22:28:12，sha256 82B763BF4F5CE00F25596C1C32FF6D0371D3475AB946B82E99DA4F480499A091。
+- `verify_0331.py`：0 FAIL（GET / 200 1114；bundle index-Nc8rYAXx.js 489109 B 含打开页面与接入认证；UI_HAS_MARKET True；market 200 plugins 163；worker_alive true；PAGE 200 UTF-8；virtual bridge、目录穿越 404、middleware 测试 ok；MCP 8 工具正常、无鉴权 401；`UI_CSS_HAS_HIDDEN_STOP False`；CPU visible (2.5, 4.4) / minimized (0.0, 4.4) / restored (2.2, 4.9)；HWND 7341140）。
+- `chk_391.py`：health version 0.2.638；checkin sites 28932 / state_sites 27865 / ok_today 0 / failing 0 / ran_today 0 / running False / degraded 0；日志最近 400 行 0 异常；chk_exe_576.py 确认 6560 为 relay-gateway.exe --port 8790。受保护 Python 进程 3080 / 1284 / 2344 / 2536 / 2592 / 5576 / 9084 全部存活，本轮未触碰任何 Python 或无关 node 进程，未开启 GW_CHECKIN_AUTO。
+- 本轮改动（A 图表总览 / B 子页面 / C 后端；6 个 rs 文件 chk71.py rustfmt exit 0）：
+  - A `ovcharts.rs`：新增 `v638_grid_end_a(dark)`（深 0.10 / 浅 0.08，位型 0x3dcccccd / 0x3da3d70a）3 处坐标网格末端透明度、`v638_grid_mid_a(dark)`（0.055 / 0.045，0x3d6147ae / 0x3d3851ec）1 处网格中点、`v638_area_mid_k(dark)`（0.36 / 0.24，0x3eb851ec / 0x3e75c28f）3 处面积渐变中点，新增测试 `v638_grid_end_a_branches`、`v638_area_mid_k_branches`（179 -> 181）；`ovmods.rs`：新增 `v638_track_bot_hi_a(dark)` 0.06 / 0.65（0x3d75c28f / 0x3f266666）3 处与 `v638_track_top_shadow_a(dark)` 0.28 / 0.10（0x3e8f5c29 / 0x3dcccccd）2 处，新增测试（176 -> 178）。
+  - B `ui.rs`：新增 `v638_logo_kpi_glow_f(dark)` 0.42 / 0.30（0x3ed70a3d / 0x3e99999a）2 处与 `v638_selected_ring_f(dark)` 0.36 / 0.26（0x3eb851ec / 0x3e851eb8）2 处，新增测试 `v638_logo_kpi_and_selected_ring_f_branches` 10 条断言（152 -> 153）；`ui/ovmods/extra.rs`：新增 `v638_ov_tick_rose_glow_f(dark)` 0.42 / 0.28（0x3ed70a3d / 0x3e8f5c29）2 处、`v638_donut_row_mix_f(dark)` 0.30 / 0.22（0x3e99999a / 0x3e6147ae）2 处（非峰值行保留反向 0.22 / 0.30），新增测试 10 条断言（151 -> 152）。
+  - C `gw-api/src/admin.rs`：新增 `v638_human_day_in_window(now_s, hs) -> bool`（now_s.saturating_sub(hs) / 86_400 <= 7），2 处调用点改调，新增测试 `v638_human_day_in_window_branches_match_inline_and_edges`（18 组对照，边界 691199 在窗 / 691200 出窗，未来时间戳 true，u64::MAX false；132 -> 133）；`gw-runtime/src/proxy.rs`：新增 `v638_latency_rank_measured(latency_ms: u32) -> bool`（latency_ms > 0），排序键改调，新增测试 `v638_latency_rank_measured_branches_match_inline_and_edges`（11 组对照 + 6 出站新旧排序对照；82 -> 83）。
+  - 期望位型由主会话用 Python struct 实算复核；未新增常驻 request_repaint、egui::Id 或 animate_bool_with_time；19 套主题 ID、tooltip 与布局语义保持不变。
+- 用户反馈登录失败提示说明：桌面端「登录失败：this Z.ai account has no GLM Coding Plan, of its own or a team's ...」来自插件市场包 zcode 的 index.mjs 中 signedIn()，是 zcode Provider 对未开通 GLM Coding Plan 账号（或游客）的判定，并非客户端缺陷；subs 登录（如 codex browser mode）可正常返回 auth_url pending。建议使用已开通 GLM Coding Plan 的账号，或改用其它 Provider。
+- 本机未执行任何 cargo（用户 2026-12-27 00:53 铁律）；编译与测试由云端 CI run `52980418954` 完成（以 CI 日志为准）。
+- 截图 `screen288.png`（419502 B，1891x1010，登录反代页顶部，Rust 引擎在线 v0.2.638，运行 5 分 39 秒，顶部显示已激活 3 个反代池 / 账号总数 9，第三方 Provider 插件列表中文渲染正常，已收回托盘）。
+- 回滚：恢复工作树到 v0.2.637 回填提交 `fc117098bb8c9a4ef32ae2959e0795b6ff9fdc9d` 即可整体撤销本轮。
