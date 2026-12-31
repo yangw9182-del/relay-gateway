@@ -5,6 +5,9 @@
 //!
 //! v0.2.536：加载 `gateway_keys.json` 时剥离 UTF-8 BOM（避免合法文件被误判损坏而空库启动）；
 //! `model_allowed` 忽略纯空白 pattern，全部空白时按未限制处理（与 `create()` 去空口径一致）。
+//!
+//! v0.2.635：`consume` / `authenticate_inner` 的每日配额耗尽判定 `daily_limit > 0 && used_today >= daily_limit`
+//! 抽成纯函数 `v635_subkey_quota_exhausted(daily_limit, used_today)`（全 u64 范围逐位一致，纯比较无溢出）。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -160,6 +163,18 @@ fn normalize_scope_list(items: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+/// v0.2.635：子 Key 每日配额耗尽判定（纯函数，`consume` / `authenticate_inner` 两处同式内联）。
+///
+/// 与旧内联式 `rec.daily_limit > 0 && rec.used_today >= rec.daily_limit` 逐位一致：
+/// - `daily_limit == 0`（不限量）→ 恒 `false`，`used_today` 为任意值（含 `u64::MAX`）都不耗尽；
+/// - `daily_limit > 0` 且 `used_today >= daily_limit`（恰等即耗尽，含两边同为 `u64::MAX`）→ `true`；
+/// - `daily_limit > 0` 且 `used_today < daily_limit`（含 `daily_limit = u64::MAX, used_today = u64::MAX - 1`）→ `false`。
+/// 纯 `u64` 比较，不参与算术，无溢出、无回绕、无 panic、无非有限值（NaN/Inf）路径。
+fn v635_subkey_quota_exhausted(daily_limit: u64, used_today: u64) -> bool {
+    // v0.2.635：0 表示不限量；否则用满（>= 上限）即耗尽。
+    daily_limit > 0 && used_today >= daily_limit
 }
 
 impl KeyStore {
@@ -360,7 +375,8 @@ impl KeyStore {
             rec.day = today;
             rec.used_today = 0;
         }
-        if rec.daily_limit > 0 && rec.used_today >= rec.daily_limit {
+        // v0.2.635：配额耗尽判定走纯函数 v635_subkey_quota_exhausted（逐位一致）。
+        if v635_subkey_quota_exhausted(rec.daily_limit, rec.used_today) {
             return Err(rec.daily_limit);
         }
         // v0.2.509：饱和自增，极端注入/长期运行不溢出回绕（配额判定只看 used_today>=limit，语义不变）。
@@ -392,7 +408,8 @@ impl KeyStore {
             rec.day = today;
             rec.used_today = 0;
         }
-        if rec.daily_limit > 0 && rec.used_today >= rec.daily_limit {
+        // v0.2.635：配额耗尽判定走纯函数 v635_subkey_quota_exhausted（逐位一致）。
+        if v635_subkey_quota_exhausted(rec.daily_limit, rec.used_today) {
             return SubKeyAuth::QuotaExceeded {
                 limit: rec.daily_limit,
             };
@@ -763,5 +780,41 @@ mod tests {
         );
         // now=0 时就是 h*3600。
         assert_eq!(KeyStore::v585_expires_at(0, Some(2)), Some(7200));
+    }
+
+    // ---------- v0.2.635：每日配额耗尽判定抽成纯函数 v635_subkey_quota_exhausted ----------
+    #[test]
+    fn v635_subkey_quota_exhausted_branches() {
+        use super::v635_subkey_quota_exhausted;
+
+        // 手算：daily_limit == 0 表示不限量，used_today 任意值（含 u64::MAX）都不算耗尽。
+        assert!(!v635_subkey_quota_exhausted(0, 0));
+        assert!(!v635_subkey_quota_exhausted(0, 100));
+        assert!(!v635_subkey_quota_exhausted(0, u64::MAX));
+        // daily_limit > 0：恰等即耗尽（>= 判定），差 1 仍放行。
+        assert!(!v635_subkey_quota_exhausted(1, 0));
+        assert!(v635_subkey_quota_exhausted(1, 1));
+        assert!(v635_subkey_quota_exhausted(1, 2));
+        assert!(!v635_subkey_quota_exhausted(2, 1));
+        assert!(v635_subkey_quota_exhausted(2, 2));
+        // u64 边界：u64::MAX 为上限时 used=MAX-1 放行、used=MAX 耗尽；两边同为 MAX 仍耗尽。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert!(!v635_subkey_quota_exhausted(u64::MAX, u64::MAX - 1));
+        assert!(v635_subkey_quota_exhausted(u64::MAX, u64::MAX));
+        // 逐对对照旧内联式 `daily_limit > 0 && used_today >= daily_limit`。
+        let vals = [0u64, 1, 2, 3, 5, u64::MAX - 1, u64::MAX];
+        let mut pairs = 0usize;
+        for limit in vals {
+            for used in vals {
+                let old = limit > 0 && used >= limit;
+                assert_eq!(
+                    v635_subkey_quota_exhausted(limit, used),
+                    old,
+                    "limit={limit} used={used}"
+                );
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 49);
     }
 }

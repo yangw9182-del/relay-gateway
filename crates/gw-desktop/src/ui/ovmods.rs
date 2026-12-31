@@ -1,4 +1,13 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.635：图表第一百三十九轮低风险打磨（复核 v0.2.633 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 明细列表行分隔线透明度抽成纯函数 v635_detail_sep_a（明细表每行底部分隔线内），替换旧内联 `pt::a(col.border, 0.30)` 中的字面量 0.30：
+//!   恒 0.30（0x3e99_999a），不读取任何输入（与旧内联逐位一致）；
+//! - 明细空行态提示透明度抽成纯函数 v635_detail_empty_hint_a（明细表空行态提示内），替换旧内联 `if col.dark { 0.92 } else { 0.85 }`：
+//!   深色恒 0.92（0x3f6b_851f）、浅色恒 0.85（0x3f59_999a）（与旧内联逐位一致）；
+//! - 明细行尾脚注透明度抽成纯函数 v635_detail_foot_a（明细表行尾脚注内），替换旧内联 `if col.dark { 0.80 } else { 0.70 }`：
+//!   深色恒 0.80（0x3f4c_cccd）、浅色恒 0.70（0x3f33_3333）（与旧内联逐位一致）；
+//!   三函数均无退化输入路径，常规逐位一致、退化输入有意加固。
+//! - 新增测试 3 个 v635_detail_sep_a_const / v635_detail_empty_hint_a_branches / v635_detail_foot_a_branches，覆盖位型、旧内联循环对照与重复调用稳定性；测试数 118 -> 121。
 //! v0.2.633：图表第一百三十七轮低风险打磨（复核 v0.2.632 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.632 未回退：v632_ring_sep_mid_a（现 L3464）仍在原位、行为不变，调用表达式未变（现 L4057）；测试 v632_ring_sep_mid_a_branches（现 #[test] L9476 / fn L9477）仍在原位；
 //! - 明细列表行悬停整行淡染底色透明度抽成纯函数 v633_detail_row_hover_a（L3471，调用点 L4325，明细表平时行悬停高亮内），替换旧内联
@@ -3472,6 +3481,27 @@ fn v633_detail_row_hover_a(dark: bool) -> f32 {
     if dark { 0.10f32 } else { 0.055f32 }
 }
 
+/// v0.2.635：明细列表行分隔线透明度（纯逻辑，便于单测）——
+/// 恒 0.30（0x3e99_999a），与旧内联 `pt::a(col.border, 0.30)` 中的字面量逐位一致；
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v635_detail_sep_a() -> f32 {
+    0.30f32
+}
+
+/// v0.2.635：明细列表空行态提示文字透明度（纯逻辑，便于单测）——
+/// 深色恒 0.92（0x3f6b_851f）、浅色恒 0.85（0x3f59_999a），与旧内联 `if col.dark { 0.92 } else { 0.85 }` 逐位一致；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v635_detail_empty_hint_a(dark: bool) -> f32 {
+    if dark { 0.92f32 } else { 0.85f32 }
+}
+
+/// v0.2.635：明细列表行尾脚注文字透明度（纯逻辑，便于单测）——
+/// 深色恒 0.80（0x3f4c_cccd）、浅色恒 0.70（0x3f33_3333），与旧内联 `if col.dark { 0.80 } else { 0.70 }` 逐位一致；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v635_detail_foot_a(dark: bool) -> f32 {
+    if dark { 0.80f32 } else { 0.70f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -4392,7 +4422,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 }
                 // v0.2.557：分隔线准入走纯逻辑 detail_sep_fits（行为逐位一致）。
                 if detail_sep_fits(yy, rh, body.max.y) {
-                    p.hline(egui::Rangef::new(row.min.x + 8.0, row.max.x - 8.0), yy + rh * 0.5, Stroke::new(1.0, pt::a(col.border, 0.30)));
+                    // v0.2.635：行分隔线透明度走纯函数 v635_detail_sep_a（恒 0.30，逐位一致）。
+                    p.hline(egui::Rangef::new(row.min.x + 8.0, row.max.x - 8.0), yy + rh * 0.5, Stroke::new(1.0, pt::a(col.border, v635_detail_sep_a())));
                 }
                 yy += rh;
             }
@@ -4411,7 +4442,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let etxt: String = if pt::tw(p, &etxt_raw, &ef) <= empty_bud { etxt_raw } else { String::new() };
                     if !etxt.is_empty() {
                         // v0.2.545：深色主题空行态提示改用 tip_sub_c 并略提 alpha（极暗底 11pt 提示更清晰），浅色与旧式逐像素一致。
-                        let ec = pt::a(ch::tip_sub_c(col), if col.dark { 0.92 } else { 0.85 });
+                        // v0.2.635：空行态提示透明度走纯函数 v635_detail_empty_hint_a（深 0.92 / 浅 0.85，逐位一致）。
+                        let ec = pt::a(ch::tip_sub_c(col), v635_detail_empty_hint_a(col.dark));
                         p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, ec);
                     }
                 }
@@ -4432,7 +4464,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     let (ol, or) = v581_detail_foot_clip(body.min.x, body.max.x);
                     let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
                     // v0.2.545：深色主题行尾脚注改用 tip_sub_c 并略提 alpha（极暗底 10pt 脚注更清晰），浅色与旧式逐像素一致。
-                    let fc = pt::a(ch::tip_sub_c(col), if col.dark { 0.80 } else { 0.70 });
+                    // v0.2.635：行尾脚注透明度走纯函数 v635_detail_foot_a（深 0.80 / 浅 0.70，逐位一致）。
+                    let fc = pt::a(ch::tip_sub_c(col), v635_detail_foot_a(col.dark));
                     ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, fc);
                 }
             }
@@ -9492,6 +9525,71 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v632_ring_sep_mid_a(true).to_bits(), 0x3f66_6666);
             assert_eq!(v632_ring_sep_mid_a(false).to_bits(), 0x3f40_0000);
+        }
+    }
+
+    // ---- v0.2.635：明细列表行分隔线透明度抽离 v635_detail_sep_a ----
+    #[test]
+    fn v635_detail_sep_a_const() {
+        use super::v635_detail_sep_a;
+        // v635_detail_sep_a：旧内联 `pt::a(col.border, 0.30)` 中的字面量 0.30（f32，Python struct 精确位型）：
+        // 恒 0.30（0x3e99_999a）；无输入、无退化分支。
+        assert_eq!(v635_detail_sep_a().to_bits(), 0x3e99_999a);
+        let old: f32 = 0.30;
+        let got = v635_detail_sep_a();
+        assert!(got.is_finite());
+        assert!(got > 0.0 && got <= 1.0);
+        assert_eq!(got.to_bits(), old.to_bits());
+        // 多次调用位型不变。
+        for _ in 0..3 {
+            assert_eq!(v635_detail_sep_a().to_bits(), 0x3e99_999a);
+        }
+        assert_eq!(v635_detail_sep_a(), 0.30f32);
+    }
+
+    // ---- v0.2.635：明细列表空行态提示透明度抽离 v635_detail_empty_hint_a ----
+    #[test]
+    fn v635_detail_empty_hint_a_branches() {
+        use super::v635_detail_empty_hint_a;
+        // v635_detail_empty_hint_a：旧内联 `if col.dark { 0.92 } else { 0.85 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.92（0x3f6b_851f）、浅色恒 0.85（0x3f59_999a）；无浮点输入、无退化分支。
+        assert_eq!(v635_detail_empty_hint_a(true).to_bits(), 0x3f6b_851f);
+        assert_eq!(v635_detail_empty_hint_a(false).to_bits(), 0x3f59_999a);
+        // 循环对照旧内联：dark 两档逐位一致且恒有限、落 (0, 1]。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.92 } else { 0.85 };
+            let got = v635_detail_empty_hint_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一状态多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v635_detail_empty_hint_a(true).to_bits(), 0x3f6b_851f);
+            assert_eq!(v635_detail_empty_hint_a(false).to_bits(), 0x3f59_999a);
+        }
+    }
+
+    // ---- v0.2.635：明细列表行尾脚注透明度抽离 v635_detail_foot_a ----
+    #[test]
+    fn v635_detail_foot_a_branches() {
+        use super::v635_detail_foot_a;
+        // v635_detail_foot_a：旧内联 `if col.dark { 0.80 } else { 0.70 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.80（0x3f4c_cccd）、浅色恒 0.70（0x3f33_3333）；无浮点输入、无退化分支。
+        assert_eq!(v635_detail_foot_a(true).to_bits(), 0x3f4c_cccd);
+        assert_eq!(v635_detail_foot_a(false).to_bits(), 0x3f33_3333);
+        // 循环对照旧内联：dark 两档逐位一致且恒有限、落 (0, 1]。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.80 } else { 0.70 };
+            let got = v635_detail_foot_a(dark);
+            assert!(got.is_finite());
+            assert!(got > 0.0 && got <= 1.0);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一状态多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v635_detail_foot_a(true).to_bits(), 0x3f4c_cccd);
+            assert_eq!(v635_detail_foot_a(false).to_bits(), 0x3f33_3333);
         }
     }
 }

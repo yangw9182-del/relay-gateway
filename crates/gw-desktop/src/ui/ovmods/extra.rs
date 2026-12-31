@@ -92,6 +92,7 @@
 //! - v0.2.631：低风险纯重构（1 处，2026-12-31）—— 概览卡片说明文字前强调色刻度填充 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v631_ov_tick_a`：深色 0.78 / 浅色 0.66 常量（无缓动），按旧内联 `if dark { 0.78 } else { 0.66 }` 逐位一致（to_bits：dark=true → 0x3f47_ae14；dark=false → 0x3f28_f5c3）；入参仅 bool，无非有限输入；定义第 3563 行、调用点第 248 行（1 处）、测试 `v631_ov_tick_a_branches` 第 6655 行（fn 第 6656 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 环形图例每行底部迷你占比条底轨 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v630_ring_track_a`：深色 0.085 / 浅色 0.060 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.060 }` 逐位一致（to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d75_c28f）；入参仅 bool，无非有限输入；定义第 3555 行、调用点第 485 行（1 处）、测试 `v630_ring_track_a_branches` 第 6633 行（fn 第 6634 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。复核上一轮 v629_link_text_press_f 现定义第 3538 行、调用点第 308 行、测试第 6602/6603 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.632：低风险纯重构（1 处，2026-12-31）—— 签到概览脚注「今日进度」迷你进度条底轨顶部发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v632_ck_bar_top_a`：深色 0.22 / 浅色 0.08 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.08 }` 逐位一致（to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3da3_d70a）；入参仅 bool，无非有限输入；定义第 3571 行、调用点第 1645 行（1 处）、测试 `v632_ck_bar_top_a_branches` 第 6677 行（fn 第 6678 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.635：低风险纯重构（2 处，2026-12-31）—— 模式轨道（head）底缘白高光发丝线 alpha 抽为纯函数 `v634_mode_track_hl_a`：深色 0.06 / 浅色 0.65 常量；环形图图例卡底缘白高光发丝线 alpha 抽为纯函数 `v634_donut_card_hl_a`：深色 0.065 / 浅色 0.55 常量（均无缓动，按旧内联逐位一致；沿用既有 Id 子盐，不新增 Id / 常驻重绘）。
 //! - v0.2.633：低风险纯重构（2 处，2026-12-31）— mode_chart 明细行占比条底轨与 calls 右侧迷你滚动条底轨的墨色 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参）抽为纯函数 `v633_ink_track_a`：深色 0.07 / 浅色 0.055 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.055 }` 逐位一致（to_bits：dark=true 为 0x3d8f_5c29；dark=false 为 0x3d61_47ad）；入参仅 bool，无非有限输入；定义第 3578 行、调用点第 720 行与第 1495 行（2 处）、测试 `v633_ink_track_a_branches` 第 6698 行（fn 第 6699 行）（mod tests 末尾，新增 1 个 #[test]，86 为 87）。复核上一轮 v632_ck_bar_top_a 现定义第 3571 行、调用点第 1645 行、测试第 6677/6678 行，无回退。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -141,7 +142,8 @@ pub(super) fn head(
         // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（光晕 / 投影 / 顶部高光），与流量卡 / 健康卡 / 页头预设分段统一。
         // v0.2.551：轨道内凹顶线 / 投影色统一走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
-        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.06 } else { 0.65 })));
+        // v0.2.635：模式轨道底缘白高光 alpha 走纯函数 v634_mode_track_hl_a（常量分支逐位一致）。
+        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v634_mode_track_hl_a(dark))));
         pt::shadow(p, track, 9, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
         pt::boxed(p, track, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })));
         let act_idx = items.iter().position(|(m, _, _)| mode == *m).unwrap_or(0);
@@ -366,7 +368,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     pt::shadow(p, lr, 8, [0, 1], 3, col.shadow_ink(if dark { 30 } else { 10 }));
                     pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.divider(), if dark { 0.80 } else { 0.85 })));
                     pt::top_hl(p, lr, 8, dark, 0.9);
-                    p.hline(egui::Rangef::new(lr.min.x + 8.0, lr.max.x - 8.0), lr.max.y - 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.065 } else { 0.55 })));
+                    // v0.2.635：图例卡底缘白高光 alpha 走纯函数 v634_donut_card_hl_a（常量分支逐位一致）。
+                    p.hline(egui::Rangef::new(lr.min.x + 8.0, lr.max.x - 8.0), lr.max.y - 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, v634_donut_card_hl_a(dark))));
                     let hy = lr.min.y + hdr_h * 0.5 + 1.0;
                     let htk = Rect::from_min_size(Pos2::new(lx + 8.0, hy - 3.5), Vec2::new(2.2, 7.5));
                     pt::glow(p, htk, 1, col.accent, if dark { 0.34 } else { 0.22 }, 4);
@@ -3580,6 +3583,20 @@ fn v633_ink_track_a(dark: bool) -> f32 {
     if dark { 0.07_f32 } else { 0.055_f32 }
 }
 
+/// v0.2.635：模式轨道（ovmods::extra::head）底缘白高光发丝线 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）——
+/// 深色 0.06 / 浅色 0.65 常量（无缓动），按旧内联 `if dark { 0.06 } else { 0.65 }` 逐位一致
+/// （to_bits：dark=true → 0x3d75_c28f；dark=false → 0x3f26_6666）。入参仅 bool，无非有限输入。
+fn v634_mode_track_hl_a(dark: bool) -> f32 {
+    if dark { 0.06_f32 } else { 0.65_f32 }
+}
+
+/// v0.2.635：环形图图例卡（ovmods::extra::mode_chart donut）底缘白高光发丝线 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参）——
+/// 深色 0.065 / 浅色 0.55 常量（无缓动），按旧内联 `if dark { 0.065 } else { 0.55 }` 逐位一致
+/// （to_bits：dark=true → 0x3d85_1eb8；dark=false → 0x3f0c_cccd）。入参仅 bool，无非有限输入。
+fn v634_donut_card_hl_a(dark: bool) -> f32 {
+    if dark { 0.065_f32 } else { 0.55_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6708,5 +6725,26 @@ mod tests {
         }
         assert!(v633_ink_track_a(true).is_finite());
         assert!(v633_ink_track_a(false).is_finite());
+    }
+
+    #[test]
+    fn v634_extra_hl_a_branches() {
+        use super::{v634_donut_card_hl_a, v634_mode_track_hl_a};
+        // v0.2.635：模式轨道底缘白高光 alpha，与旧内联 `if dark { 0.06 } else { 0.65 }` 逐位一致（to_bits）。
+        assert_eq!(v634_mode_track_hl_a(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v634_mode_track_hl_a(false).to_bits(), 0x3f26_6666);
+        // v0.2.635：环形图图例卡底缘白高光 alpha，与旧内联 `if dark { 0.065 } else { 0.55 }` 逐位一致（to_bits）。
+        assert_eq!(v634_donut_card_hl_a(true).to_bits(), 0x3d85_1eb8);
+        assert_eq!(v634_donut_card_hl_a(false).to_bits(), 0x3f0c_cccd);
+        for &dark in &[true, false] {
+            let old_track = if dark { 0.06_f32 } else { 0.65_f32 };
+            assert_eq!(v634_mode_track_hl_a(dark).to_bits(), old_track.to_bits());
+            let old_donut = if dark { 0.065_f32 } else { 0.55_f32 };
+            assert_eq!(v634_donut_card_hl_a(dark).to_bits(), old_donut.to_bits());
+        }
+        assert!(v634_mode_track_hl_a(true).is_finite());
+        assert!(v634_mode_track_hl_a(false).is_finite());
+        assert!(v634_donut_card_hl_a(true).is_finite());
+        assert!(v634_donut_card_hl_a(false).is_finite());
     }
 }

@@ -114,6 +114,12 @@
 //! `v633_series_ts_in_range(ts: u64, from: u64, bucket: u64) -> bool`（定义 L387，调用 L1232）：`from <= ts <= bucket` → `true`（闭区间计入），
 //! `ts < from` / `ts > bucket`（含 `from > bucket` 时恒 `false`）→ `false`；纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v633_series_ts_in_range_branches`（`#[test]` L3397，函数 L3398），覆盖常规 / 边界 / `u64::MAX` 并与旧内联式及旧内联过滤循环对照，测试数 62 -> 63。
+//! - v0.2.635：`State::clear_penalties` 的「该账号是否带惩罚」判定
+//! `cool_until != 0 || rate_until != 0 || !model_bad.is_empty() || consec_fail > 0` 抽成纯函数
+//! `v635_penalty_state_any(cool_until: u64, rate_until: u64, model_bad_empty: bool, consec_fail: u32) -> bool`：
+//! 任一来源为真（冷却截止非 0 / 限速截止非 0 / 模型黑名单非空 / 连续失败计数 > 0）即 `true`，全清除态为 `false`；
+//! 纯比较 + 布尔运算，不参与算术，全范围（含 `u64::MAX` / `u32::MAX`）无溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v635_penalty_state_any_branches`，覆盖四个来源各自单独触发、全零清除态、`u64::MAX` / `u32::MAX` 边界并与旧内联式对照，测试数 63 -> 64。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -387,6 +393,25 @@ fn v632_call_queue_over_cap(len: usize) -> bool {
 fn v633_series_ts_in_range(ts: u64, from: u64, bucket: u64) -> bool {
     // v0.2.633：样本时间戳落在 [from, bucket] 闭区间内才计入。
     ts >= from && ts <= bucket
+}
+
+/// v0.2.635：`State::clear_penalties` 的「该账号是否带惩罚」判定（纯函数）。
+///
+/// 与旧内联式 `cool_until != 0 || rate_until != 0 || !model_bad.is_empty() || consec_fail > 0` 逐位一致：
+/// - `cool_until != 0`（硬冷却截止非零）→ `true`；`rate_until != 0`（限速冷却截止非零）→ `true`；
+/// - `model_bad_empty == false`（账号×模型黑名单非空）→ `true`；
+/// - `consec_fail > 0`（连续失败计数非零，直到 `u32::MAX`）→ `true`；
+/// - 仅当 `cool_until == 0 && rate_until == 0 && model_bad_empty && consec_fail == 0` → `false`（无需计入被清惩罚数）。
+/// 纯 `u64`/`u32` 比较 + 布尔或，不参与算术，含 `u64::MAX` / `u32::MAX` 极值无溢出、无回绕、无 panic、
+/// 无非有限值（NaN/Inf）路径。
+fn v635_penalty_state_any(
+    cool_until: u64,
+    rate_until: u64,
+    model_bad_empty: bool,
+    consec_fail: u32,
+) -> bool {
+    // v0.2.635：四个惩罚来源任一非清除态即算带惩罚。
+    cool_until != 0 || rate_until != 0 || !model_bad_empty || consec_fail > 0
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1107,10 +1132,13 @@ impl State {
     pub fn clear_penalties(&self) -> usize {
         let mut n = 0usize;
         for (_, _, st) in self.all_accounts() {
-            let was = st.cool_until.load(Ordering::Relaxed) != 0
-                || st.rate_until.load(Ordering::Relaxed) != 0
-                || !st.model_bad.lock().is_empty()
-                || st.consec_fail.load(Ordering::Relaxed) > 0;
+            // v0.2.635：惩罚态判定走纯函数 v635_penalty_state_any（逐位一致）。
+            let was = v635_penalty_state_any(
+                st.cool_until.load(Ordering::Relaxed),
+                st.rate_until.load(Ordering::Relaxed),
+                st.model_bad.lock().is_empty(),
+                st.consec_fail.load(Ordering::Relaxed),
+            );
             st.cool_until.store(0, Ordering::Relaxed);
             st.rate_until.store(0, Ordering::Relaxed);
             st.last_429.store(0, Ordering::Relaxed);
@@ -3454,5 +3482,65 @@ mod tests {
         }
         assert_eq!(new_sum, 2 + 3 + 4 + 5);
         assert_eq!(new_sum, old_sum);
+    }
+
+    // ---- v0.2.635：State::clear_penalties 惩罚态判定抽离 v635_penalty_state_any ----
+    #[test]
+    fn v635_penalty_state_any_branches() {
+        use super::v635_penalty_state_any;
+
+        // 全清除态（截止为 0、黑名单为空、连续失败为 0）→ false，不计入被清惩罚数。
+        assert!(!v635_penalty_state_any(0, 0, true, 0));
+        // 四个来源各自单独触发 → true。
+        assert!(v635_penalty_state_any(1, 0, true, 0));
+        assert!(v635_penalty_state_any(0, 1, true, 0));
+        assert!(v635_penalty_state_any(0, 0, false, 0));
+        assert!(v635_penalty_state_any(0, 0, true, 1));
+        // 多来源同时存在 → 仍为 true。
+        assert!(v635_penalty_state_any(1, 1, false, 1));
+        // u64 / u32 边界：u64::MAX 截止（非 0）与 u32::MAX 连续失败均判带惩罚。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert_eq!(u32::MAX, 4_294_967_295);
+        assert!(v635_penalty_state_any(u64::MAX, 0, true, 0));
+        assert!(v635_penalty_state_any(0, u64::MAX, true, 0));
+        assert!(v635_penalty_state_any(0, 0, true, u32::MAX));
+        assert!(!v635_penalty_state_any(0, 0, true, 0));
+        // 逐组对照旧内联式
+        // `cool != 0 || rate != 0 || !empty || cf > 0`。
+        let u64s = [0u64, 1, u64::MAX - 1, u64::MAX];
+        let u32s = [0u32, 1, u32::MAX - 1, u32::MAX];
+        let mut combos = 0usize;
+        for &cool in &u64s {
+            for &rate in &u64s {
+                for &empty in &[true, false] {
+                    for &cf in &u32s {
+                        let old = cool != 0 || rate != 0 || !empty || cf > 0;
+                        assert_eq!(
+                            v635_penalty_state_any(cool, rate, empty, cf),
+                            old,
+                            "cool={cool} rate={rate} empty={empty} cf={cf}"
+                        );
+                        combos += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(combos, 128);
+        // 旧内联循环对照：5 个账号槽依次为 [全清, 仅硬冷却, 仅限速, 仅黑名单, 仅连续失败]，
+        // 仅「全清」那个不计入被清惩罚数 → 4 个带惩罚。
+        let rows = [
+            (0u64, 0u64, true, 0u32),
+            (9_000, 0, true, 0),
+            (0, 1_000, true, 0),
+            (0, 0, false, 0),
+            (0, 0, true, 2),
+        ];
+        let mut cleared = 0usize;
+        for &(cool, rate, empty, cf) in &rows {
+            if v635_penalty_state_any(cool, rate, empty, cf) {
+                cleared += 1;
+            }
+        }
+        assert_eq!(cleared, 4);
     }
 }
