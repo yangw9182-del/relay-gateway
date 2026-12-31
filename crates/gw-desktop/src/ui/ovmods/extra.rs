@@ -1106,7 +1106,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         }
         drawn_chips += 1;
         bx -= tw + 33.0;
-        let tcol = v642_tone_fg(dark, tone);
+        let tcol = v642_tone_fg(dark, *tone);
         pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
         pt::shadow(p, pr, 11, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
         let glass_base = if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) };
@@ -6960,6 +6960,7 @@ mod tests {
         assert!(v641_hov_eps_f(false).is_finite());
         assert!(v641_hov_full_f(true).is_finite());
         assert!(v641_hov_full_f(false).is_finite());
+    }
 
     #[test]
     fn v642_tone_fg_branches() {
@@ -6974,6 +6975,5 @@ mod tests {
             assert_eq!(v642_tone_fg(true, tone), tone.c500());
             assert_eq!(v642_tone_fg(false, tone), tone.c600());
         }
-    }
     }
 }

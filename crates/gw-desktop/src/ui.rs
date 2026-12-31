@@ -12414,7 +12414,7 @@ impl NativeApp {
                             // v0.2.502：行悬停淡染 / 刻度 / 顶部高光 / 发丝线改 120ms 缓动，与 spec_rows 同步。
                             // v0.2.524：按住系统信息行也计入悬停缓动目标，与 spec_rows 同口径。
                             let hv = ui.ctx().animate_bool_with_time(resp.id.with("sf_hov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
-                            let hov = hv > v642_hover_eps_f(dark_r);
+                            let hov = hv > v642_hover_eps_f(col.dark);
                             if hov {
                                 let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
                                 p.rect_filled(
@@ -16874,6 +16874,7 @@ mod tests {
         assert!(v641_stroke_soft_a(false).is_finite());
         assert!(v641_stroke_mid_a(true).is_finite());
         assert!(v641_stroke_mid_a(false).is_finite());
+    }
 
     #[test]
     fn v642_hover_and_btn_amb_f_branches() {
@@ -16893,6 +16894,5 @@ mod tests {
         assert!(v642_hover_eps_f(false).is_finite());
         assert!(v642_btn_primary_amb_base_f(true).is_finite());
         assert!(v642_btn_primary_amb_base_f(false).is_finite());
-    }
     }
 }
