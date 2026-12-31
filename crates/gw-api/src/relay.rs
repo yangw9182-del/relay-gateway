@@ -70,6 +70,12 @@
 //! 多字节 Unicode，不 trim）；纯 `&str` 判空 + 切片借用，无算术、无溢出、无非有限值路径，与旧内联式
 //! 逐位一致；新增测试 `v623_fail_detail_or_placeholder_branches_match_inline_and_edges`
 //! （`#[test]` L6202 / L6203），累计 83 -> 84。
+//! - v0.2.624：`attempt_count_u8` 的尝试次数 u8 钳位 `count.clamp(1, u8::MAX as usize) as u8` 抽成纯函数
+//! `v624_attempt_count_u8(count: usize) -> u8`（定义 L378，调用 L121；上一轮 `v623_fail_detail_or_placeholder`
+//! 现定义 L366、调用 L3514，`v622_alias_rotate_due` 现定义 L359、调用 L2487、单测函数现 L6170）；
+//! 0 → 1，1..=255 原值，>= 256（含 `usize::MAX`）封顶 255；纯 `usize` 整数比较，不参与算术、无溢出、无非有限值路径，逐位一致；
+//! 新增单测 `v624_attempt_count_u8_branches_match_inline_and_edges`
+//! （`#[test]` L6242，函数 L6243），累计 84 -> 85。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -111,7 +117,8 @@ fn attempt_u8(attempt: usize) -> u8 {
 
 /// 汇总失败记录里的尝试次数转 `u8`：0 次按 1 记，超过 255 饱和到 255。
 fn attempt_count_u8(count: usize) -> u8 {
-    count.clamp(1, u8::MAX as usize) as u8
+    // v0.2.624：钳位转换走纯函数 v624_attempt_count_u8（逐位一致）。
+    v624_attempt_count_u8(count)
 }
 
 /// v0.2.598：生成 TPS = `ct * 1000 / gen_ms`（f32），零输出或零耗时为 0.0。
@@ -363,6 +370,14 @@ fn v623_fail_detail_or_placeholder(detail: &str) -> &str {
     } else {
         detail
     }
+}
+
+/// v0.2.624：汇总失败记录里的尝试次数转 `u8` 的钳位 `count.clamp(1, u8::MAX as usize) as u8` 抽成纯函数。
+/// `0` → 1，`1..=255` 原值，`>= 256`（含 `usize::MAX`）封顶 255；与旧内联式逐位一致；
+/// 纯 `usize` 整数比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v624_attempt_count_u8(count: usize) -> u8 {
+    // v0.2.624：至少 1 次，超过 255 饱和到 255。
+    count.clamp(1, u8::MAX as usize) as u8
 }
 
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
@@ -6220,6 +6235,29 @@ mod tests {
                 old,
                 "detail={detail:?}"
             );
+        }
+    }
+
+    // ---- v0.2.624：尝试次数 u8 钳位抽离 v624_attempt_count_u8 ----
+    #[test]
+    fn v624_attempt_count_u8_branches_match_inline_and_edges() {
+        use super::v624_attempt_count_u8;
+
+        // 0 抬到 1，1..=255 原值，>= 256 封顶 255。
+        assert_eq!(v624_attempt_count_u8(0), 1);
+        assert_eq!(v624_attempt_count_u8(1), 1);
+        assert_eq!(v624_attempt_count_u8(2), 2);
+        assert_eq!(v624_attempt_count_u8(254), 254);
+        assert_eq!(v624_attempt_count_u8(255), 255);
+        assert_eq!(v624_attempt_count_u8(256), 255);
+        assert_eq!(v624_attempt_count_u8(1_000), 255);
+        // 极值。
+        assert_eq!(v624_attempt_count_u8(usize::MAX - 1), 255);
+        assert_eq!(v624_attempt_count_u8(usize::MAX), 255);
+        // 与旧内联式循环对齐。
+        for count in [0usize, 1, 2, 3, 127, 254, 255, 256, 257, 100_000, usize::MAX - 1, usize::MAX] {
+            let old = count.clamp(1, u8::MAX as usize) as u8;
+            assert_eq!(v624_attempt_count_u8(count), old, "count={count}");
         }
     }
 }

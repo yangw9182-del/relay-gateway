@@ -1,11 +1,18 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.624：图表第一百二十八轮低风险打磨（复核 v0.2.623 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.623 未回退：v623_ops_tile_inner_w（现 L3282）仍在原位、行为不变，调用表达式未变（现 L5380）；测试 v623_ops_tile_inner_w_branches（现 #[test] L9022 / fn L9023）仍在原位；v622_hero_act_content_w（现 L3256）与调用 L1371、测试 #[test] L8980 / fn L8981 亦未变；v621_health_track_k（现 L3246）与调用 L4570、测试 fn L8966 亦未变；
+//! - ops 旁注宽布局玻璃读数卡垂直居中上移量抽成纯函数 v624_ops_side_card_off（L3313，调用点 L3964，ops_side 宽布局卡绘制内），替换旧内联
+//!   `((avail_h - card_h) * 0.5).max(0.0)`：
+//!   先减（avail_h − card_h）、再乘 0.5、最后与 0.0 取大；非正值（含 −0.0 / ±0）统一归 +0.0；
+//!   avail_h / card_h 非有限、差 / 乘积非有限回落 0.0（旧式 NaN 经 max 透传进 card_r 顶边、差溢出 +Inf 令卡片越界）；
+//! - 新增测试 1 个 v624_ops_side_card_off_branches（#[test] L9078 / fn L9079），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 108 -> 109。
 //! v0.2.623：图表第一百二十七轮低风险打磨（复核 v0.2.622 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.622 未回退：v622_hero_act_content_w（现 L3249）仍在原位、行为不变，调用表达式未变（现 L1364）；测试 v622_hero_act_content_w_branches（现 #[test] L8947 / fn L8948）仍在原位；v621_health_track_k（现 L3239）与调用 L4537、测试 fn L8933 亦未变；
-//! - 运维瓦片（ops tile）图标 + 标签内容总宽抽成纯函数 v623_ops_tile_inner_w（L3275，调用点 L5347，ops_tile 绘制内），替换旧内联
+//! - 复核 v0.2.622 未回退：v622_hero_act_content_w（现 L3256）仍在原位、行为不变，调用表达式未变（现 L1371）；测试 v622_hero_act_content_w_branches（现 #[test] L8980 / fn L8981）仍在原位；v621_health_track_k（现 L3246）与调用 L4570、测试 fn L8966 亦未变；
+//! - 运维瓦片（ops tile）图标 + 标签内容总宽抽成纯函数 v623_ops_tile_inner_w（L3282，调用点 L5380，ops_tile 绘制内），替换旧内联
 //!   `let inner_w = if label_show.is_empty() { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };`：
 //!   无标签恒 26.0（不读 badge_ok）；有标签且徽章开 (26.0 + 7.0) + lw，徽章关 lw + 26.0（次序与旧内联一致）；
 //!   lw 非有限、中间和值 / 最终和值非有限回落 26.0（旧式 NaN 透传进 start、+Inf 令内容宽无穷）；
-//! - 新增测试 1 个 v623_ops_tile_inner_w_branches（#[test] L8989 / fn L8990），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 107 -> 108。
+//! - 新增测试 1 个 v623_ops_tile_inner_w_branches（#[test] L9022 / fn L9023），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 107 -> 108。
 //! v0.2.622：图表第一百二十六轮低风险打磨（复核 v0.2.621 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.621 未回退：v621_health_track_k（现 L3232）仍在原位、行为不变，调用表达式未变（现 L4499）；测试 v621_health_track_k_branches（现 #[test] L8893 / fn L8894）仍在原位；
 //! - hero 快捷操作按钮图标内容宽抽成纯函数 v622_hero_act_content_w（L3242，调用点 L1357，快捷操作按钮绘制内），替换旧内联
@@ -3296,6 +3303,32 @@ fn v623_ops_tile_inner_w(lw: f32, has_label: bool, badge_ok: bool) -> f32 {
     if w.is_finite() { w } else { 26.0f32 }
 }
 
+
+/// v0.2.624：ops 旁注宽布局玻璃读数卡相对可用高的垂直居中上移量（纯逻辑，便于退化 / 非有限输入回归）——
+/// max((avail_h − card_h) × 0.5, 0)（先减后乘再取大，与旧内联 `((avail_h - card_h) * 0.5).max(0.0)` 次序逐项一致）；
+/// avail_h / card_h 非有限、中间差 / 乘积非有限回落 0.0（旧式 NaN 经 max 透传进 card_r 顶边、+Inf 溢出卡片越界）；
+/// 非正值（含卡高于可用高、−0.0 / ±0）归 +0.0；常规有限（含 avail_h 100 / card_h 40 → 30.0、
+/// 100.5 / 33.25 → 33.625、10.25 / 3.75 → 3.25、200 / 50.5 → 74.75、MIN_POSITIVE / 0 → 0x0040_0000、
+/// MAX / 0 → 0x7eff_ffff、1e38 / −1e38 → 0x7e96_7699）与旧内联逐位一致。
+fn v624_ops_side_card_off(avail_h: f32, card_h: f32) -> f32 {
+    // v0.2.624：任一输入非有限回落 0.0。
+    if !avail_h.is_finite() || !card_h.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.624：先减（差非有限回落 0.0）。
+    let d = avail_h - card_h;
+    if !d.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.624：再乘 0.5（乘积非有限回落 0.0）。
+    let h = d * 0.5f32;
+    if !h.is_finite() {
+        return 0.0f32;
+    }
+    // v0.2.624：最后与 0.0 取大（非正值 / −0.0 归 +0.0）。
+    if h > 0.0f32 { h } else { 0.0f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -3928,7 +3961,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                     // v0.2.559：行数准入与卡高改走纯逻辑 ops_side_fit_rows / ops_side_card_h（常规逐位一致；NaN / n_show == 0 / 极矮可用高不再 panic 或越界）。
                     let fit_rows = ops_side_fit_rows(avail_h, pad_top, row_h, n_show);
                     let card_h = ops_side_card_h(pad_top, row_h, fit_rows, want_h, avail_h);
-                    let card_r = Rect::from_min_size(Pos2::new(rx, body.min.y + 2.0 + ((avail_h - card_h) * 0.5).max(0.0)), Vec2::new(right - rx, card_h));
+                    let card_r = Rect::from_min_size(Pos2::new(rx, body.min.y + 2.0 + v624_ops_side_card_off(avail_h, card_h)), Vec2::new(right - rx, card_h));
                     pt::shadow(p, card_r, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark_d { 0.30 } else { 0.09 }));
                     let base_fill = pt::mix(col.surface, col.elevated, if dark_d { 0.55 } else { 0.65 });
                     ch::fill_box(p, card_r, CornerRadius::same(8), base_fill);
@@ -9037,6 +9070,61 @@ mod tests {
                     assert!(got.is_finite());
                     assert_eq!(got.to_bits(), old.to_bits());
                 }
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v624_ops_side_card_off_branches() {
+        use super::v624_ops_side_card_off;
+        // v624_ops_side_card_off：旧内联 `((avail_h - card_h) * 0.5).max(0.0)`（numpy.float32 实算位型）；
+        // 常规：100 / 40 → 30.0（0x41f0_0000）；100.5 / 33.25 → 33.625（0x4206_8000）；10.25 / 3.75 → 3.25（0x4050_0000）；
+        // 200 / 50.5 → 74.75（0x4295_8000）；MIN_POSITIVE / 0 → 5.8774718e-39（0x0040_0000）；1e-45 / 0 → 下溢 0（0x0000_0000）。
+        assert_eq!(v624_ops_side_card_off(100.0, 40.0).to_bits(), 0x41f0_0000);
+        assert_eq!(v624_ops_side_card_off(100.5, 33.25).to_bits(), 0x4206_8000);
+        assert_eq!(v624_ops_side_card_off(10.25, 3.75).to_bits(), 0x4050_0000);
+        assert_eq!(v624_ops_side_card_off(200.0, 50.5).to_bits(), 0x4295_8000);
+        assert_eq!(v624_ops_side_card_off(f32::MIN_POSITIVE, 0.0).to_bits(), 0x0040_0000);
+        assert_eq!(v624_ops_side_card_off(1e-45, 0.0).to_bits(), 0x0000_0000);
+        // 归零段（卡高 ≥ 可用高 / ±0 / 负值）：恒 +0.0（0x0000_0000）。
+        assert_eq!(v624_ops_side_card_off(100.0, 100.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(80.0, 100.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(100.0, 101.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(-0.0, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(0.0, -0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(-0.0, -0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(0.0, 1e-45).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(f32::MIN, 0.0).to_bits(), 0x0000_0000);
+        // 极值 / 溢出回落：1e38 / 1e38 → 差 0（0x0000_0000）；1e38 / −1e38 → 1e38（0x7e96_7699）；
+        // MAX / 0 → 0x7eff_ffff；MAX / MAX → 0；MAX / MIN → 差 +Inf 回落 +0.0；MIN / MAX → 差 −Inf 回落 +0.0。
+        assert_eq!(v624_ops_side_card_off(1e38, 1e38).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(1e38, -1e38).to_bits(), 0x7e96_7699);
+        assert_eq!(v624_ops_side_card_off(f32::MAX, 0.0).to_bits(), 0x7eff_ffff);
+        assert_eq!(v624_ops_side_card_off(f32::MAX, f32::MAX).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(f32::MAX, f32::MIN).to_bits(), 0x0000_0000);
+        assert_eq!(v624_ops_side_card_off(f32::MIN, f32::MAX).to_bits(), 0x0000_0000);
+        // 非有限输入（NaN / ±Inf）一律回落 +0.0（0x0000_0000）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v624_ops_side_card_off(v, 20.0).to_bits(), 0x0000_0000);
+            assert_eq!(v624_ops_side_card_off(100.0, v).to_bits(), 0x0000_0000);
+            assert_eq!(v624_ops_side_card_off(v, v).to_bits(), 0x0000_0000);
+        }
+        // 循环对照旧内联：avail_h ∈ [0.0, 240.0] 步进 4.0（61 档）× card_h ∈ [0.0, 240.0] 步进 4.0（61 档），
+        // 逐位一致且恒有限非负。
+        let mut i = 0u32;
+        while i <= 60 {
+            let avail_h = i as f32 * 4.0f32;
+            let mut j = 0u32;
+            while j <= 60 {
+                let card_h = j as f32 * 4.0f32;
+                let old = ((avail_h - card_h) * 0.5f32).max(0.0f32);
+                let got = v624_ops_side_card_off(avail_h, card_h);
+                assert!(got.is_finite());
+                assert!(got >= 0.0f32);
+                assert_eq!(got.to_bits(), old.to_bits());
+                j += 1;
             }
             i += 1;
         }

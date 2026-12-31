@@ -82,6 +82,12 @@
 //! 其余（含大小写不符、前后带空白、未知目标）→ false；纯 `&str` 判空 + 精确匹配，无 trim/大小写折叠、
 //! 无算术溢出、无非有限值路径，与旧内联式逐位一致；新增测试
 //! `v623_storage_purge_target_branches_match_inline_and_edges`（`#[test]` L10826 / L10827），累计 89 -> 90。
+//! - v0.2.624：`POST /api/probe/model` 的探测并发宽度钳位 `b.concurrency.clamp(1, 64)` 抽成纯函数
+//! `v624_probe_concurrency(concurrency: usize) -> usize`（定义 L480，调用 L3003；上一轮 `v623_storage_purge_target`
+//! 现定义 L472、调用 L6756、L6760，`v622_backup_keep_latest` 现定义 L459、调用 L6762、单测函数现 L10822）；
+//! 0 → 1，1..=64 原值，>= 65（含 `usize::MAX`）封顶 64；纯 `usize` 整数比较，不参与算术、无溢出、无非有限值路径，逐位一致；
+//! 新增单测 `v624_probe_concurrency_branches_match_inline_and_clamps`
+//! （`#[test]` L10879，函数 L10880），测试数 90 -> 91。
 
 use std::collections::HashMap;
 
@@ -466,6 +472,14 @@ fn v622_backup_keep_latest(keep_latest: usize) -> usize {
 fn v623_storage_purge_target(target: &str, name: &str) -> bool {
     // v0.2.623：空串或 all 命中全部目标，否则精确匹配目标名。
     target.is_empty() || target == "all" || target == name
+}
+
+/// v0.2.624：`POST /api/probe/model` 的探测并发宽度钳位 `b.concurrency.clamp(1, 64)` 抽成纯函数。
+/// `0` → 1，`1..=64` 原值，`>= 65`（含 `usize::MAX`）封顶 64；与旧内联式 `b.concurrency.clamp(1, 64)`
+/// 逐位一致；纯 `usize` 整数比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v624_probe_concurrency(concurrency: usize) -> usize {
+    // v0.2.624：探测并发钳到 [1, 64]。
+    concurrency.clamp(1, 64)
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -2985,7 +2999,8 @@ pub async fn caps_probe(
     let snap = ctx.registry.snapshot();
     let opts = gw_runtime::probe::ProbeOpts {
         limit: b.limit,
-        concurrency: b.concurrency.clamp(1, 64),
+        // v0.2.624：探测并发钳位走纯函数 v624_probe_concurrency（逐位一致）。
+        concurrency: v624_probe_concurrency(b.concurrency),
         all: b.all,
         ..Default::default()
     };
@@ -10857,6 +10872,30 @@ mod tests {
                     "target={target:?} name={name:?}"
                 );
             }
+        }
+    }
+
+    // ---- v0.2.624：探测并发钳位抽离 v624_probe_concurrency ----
+    #[test]
+    fn v624_probe_concurrency_branches_match_inline_and_clamps() {
+        use super::v624_probe_concurrency;
+
+        // 0 抬到 1，1..=64 原值，>= 65 封顶 64。
+        assert_eq!(v624_probe_concurrency(0), 1);
+        assert_eq!(v624_probe_concurrency(1), 1);
+        assert_eq!(v624_probe_concurrency(2), 2);
+        assert_eq!(v624_probe_concurrency(32), 32);
+        assert_eq!(v624_probe_concurrency(63), 63);
+        assert_eq!(v624_probe_concurrency(64), 64);
+        assert_eq!(v624_probe_concurrency(65), 64);
+        assert_eq!(v624_probe_concurrency(1_000), 64);
+        // 极值。
+        assert_eq!(v624_probe_concurrency(usize::MAX - 1), 64);
+        assert_eq!(v624_probe_concurrency(usize::MAX), 64);
+        // 与旧内联式循环对齐。
+        for c in [0usize, 1, 2, 3, 32, 63, 64, 65, 66, 100_000, usize::MAX - 1, usize::MAX] {
+            let old = c.clamp(1, 64);
+            assert_eq!(v624_probe_concurrency(c), old, "c={c}");
         }
     }
 }

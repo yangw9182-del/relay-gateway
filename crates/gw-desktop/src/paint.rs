@@ -2,6 +2,8 @@
 //!
 //! 所有渐变只在启动 / 切换主题时烘焙一次（小尺寸 RGBA 纹理），之后每帧只是普通贴图绘制，
 //! 不参与逐像素计算；空闲时 egui 不重绘，CPU 接近 0。
+//! v0.2.624：去模板化纸面化 —— 卡片双层投影收为单层轻影、外发光上限 0.10 / blur 8、
+//! 顶部高光与底边反光整体减半（四个纯函数 + 四组单元测试）。
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
@@ -377,16 +379,17 @@ pub fn paint_tex_cr(p: &Painter, tex: &TextureHandle, rect: Rect, cr: CornerRadi
 }
 
 /// v0.2.550：普通卡片外壳的「纸面 + 柔影 + 顶部受光 + 发丝描边」统一绘制。
-/// 顺序：双层柔和投影 → 烘焙卡片渐变贴图（含发丝描边）→ 顶部内侧受光线 → 底部内侧反光细线。
-/// 整个调用只产生 1 次贴图矩形 + 2 个阴影 + 1 条 6 顶点网格，空闲时不触发重绘。
+/// 顺序：柔和投影 → 烘焙卡片渐变贴图（含发丝描边）→ 顶部内侧受光线 → 底部内侧反光细线。
+/// v0.2.624：投影收为单层轻贴地影、顶部高光与底部反光整体减半，去掉模板化的塑胶浮起感。
 pub fn paint_card_shell(p: &Painter, card_tex: &TextureHandle, rect: Rect, col: &Colors, lift: f32, border: Color32) {
     let lift = lift.clamp(0.0, 1.0);
     let dark = col.dark;
     card_elev(p, rect, dark, lift);
     paint_tex(p, card_tex, rect, R_CARD, Stroke::new(1.0, border));
     top_hl(p, rect, R_CARD, dark, 0.95 + 0.10 * lift);
-    // 底部内侧反光：浅色仅悬停 / 深色常驻，让卡片底边有轻微受光体积感。
-    let bot_a = if dark { 0.075 + 0.045 * lift } else { 0.05 * lift };
+    // 底部内侧反光：浅色仅悬停 / 深色常驻，让卡片底边有轻微受光体积感（v0.2.624 减半）。
+    let (d0, d1, l1) = card_bottom_gloss(dark);
+    let bot_a = if dark { d0 + d1 * lift } else { l1 * lift };
     if bot_a > 0.004 {
         let c = Color32::WHITE;
         let al = bot_a;
@@ -432,29 +435,52 @@ pub const R_CARD: u8 = 12;
 pub const R_CTRL: u8 = 8;
 pub const R_SMALL: u8 = 6;
 
-/// 卡片双层柔和投影（v0.2.550 恢复）：
-/// 1) 环境弥散层：大半径、低透明，把卡片从画布上轻轻托起；
-/// 2) 贴地接触层：1px 偏移小半径，勾出卡片底边。
-/// 悬停抬升时两层同步加深一档，仍保持克制（浅色总透明 ≤ 0.13，深色 ≤ 0.22）。
-pub fn card_elev(p: &Painter, rect: Rect, dark: bool, lift: f32) {
-    let lift: f32 = lift.clamp(0.0, 1.0);
-    let (amb_a, amb_blur, amb_dy, con_a, con_blur) = if dark {
-        (
-            (26.0 + 16.0 * lift).round() as u8,
-            (14.0 + 6.0 * lift).round() as u8,
-            (3.0 + 2.0 * lift).round() as i8,
-            (22.0 + 10.0 * lift).round() as u8,
-            (3.0 + 1.0 * lift).round() as u8,
-        )
+/// v0.2.624：纸面化卡片投影参数（返回 模糊半径 blur / 垂直偏移 dy / 阴影 alpha）。
+/// 不再用「大半径弥散 + 贴地接触」双层塑胶影，改为单层小半径轻影贴住画布；
+/// 悬停抬升只让影深一档、模糊半径 +2，克制到几乎只提供层次提示。
+pub fn card_elev_k(dark: bool, lift: f32) -> (u8, i8, u8) {
+    let lift = if lift.is_finite() { lift.clamp(0.0, 1.0) } else { 0.0 };
+    let (base_a, gain_a, base_blur, base_dy) = if dark {
+        (15.0f32, 8.0f32, 7.0f32, 2.0f32)
     } else {
-        (
-            (10.0 + 8.0 * lift).round() as u8,
-            (12.0 + 6.0 * lift).round() as u8,
-            (3.0 + 2.0 * lift).round() as i8,
-            (9.0 + 5.0 * lift).round() as u8,
-            (2.0 + 1.0 * lift).round() as u8,
-        )
+        (6.0f32, 4.0f32, 6.0f32, 2.0f32)
     };
+    let alpha = (base_a + gain_a * lift).round().clamp(0.0, 255.0) as u8;
+    let blur = (base_blur + 2.0 * lift).round().clamp(1.0, 24.0) as u8;
+    let dy = (base_dy + lift).round().clamp(0.0, 8.0) as i8;
+    (blur, dy, alpha)
+}
+
+/// v0.2.624：卡片底边内侧反光（深色常驻底值 / 深色悬停增量 / 浅色悬停增量），较 v0.2.550 减半。
+pub fn card_bottom_gloss(dark: bool) -> (f32, f32, f32) {
+    if dark {
+        (0.036, 0.022, 0.0)
+    } else {
+        (0.0, 0.0, 0.024)
+    }
+}
+
+/// v0.2.624：外发光的克制上限 —— 所有调用方名义 alpha 统一乘 0.38 并封顶 0.10，blur 上限 8。
+/// 旧版 0.28 / 18 更像是「模板 SaaS 的彩色辉光」；纸面化的界面只保留可感知的细边色晕。
+pub fn glow_cap(alpha: f32, blur: u8) -> (f32, u8) {
+    let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+    let capped = (alpha * 0.38).min(0.10);
+    (capped, blur.min(8))
+}
+
+/// v0.2.624：顶部内侧高光强度上限 —— 深色最高 0.055、浅色最高 0.13，随调用方 strength 线性缩放。
+pub fn top_hl_alpha(dark: bool, strength: f32) -> f32 {
+    let k = if strength.is_finite() { strength.clamp(0.0, 1.2) } else { 0.0 };
+    if dark {
+        (0.048 * k).min(0.055)
+    } else {
+        (0.105 * k).min(0.13)
+    }
+}
+
+/// 卡片轻影（v0.2.624 单层纸面影）：替代 v0.2.550 的双层投影。
+pub fn card_elev(p: &Painter, rect: Rect, dark: bool, lift: f32) {
+    let (blur, dy, alpha) = card_elev_k(dark, lift);
     let tone = if dark {
         Color32::from_rgb(0, 0, 0)
     } else {
@@ -464,49 +490,35 @@ pub fn card_elev(p: &Painter, rect: Rect, dark: bool, lift: f32) {
         p,
         rect,
         R_CARD,
-        [0, amb_dy],
-        amb_blur,
-        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), amb_a),
-    );
-    shadow(
-        p,
-        rect,
-        R_CARD,
-        [0, 1],
-        con_blur,
-        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), con_a),
+        [0, dy],
+        blur,
+        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), alpha),
     );
 }
 
-/// 外发光（克制档：最大 alpha 0.28、blur 18；调用方多传较高的名义值，由这里统一压低，
-/// 保留柔和的品牌色辉光但不至于发虚成霓虹灯）。
+/// 外发光（v0.2.624 克制档：见 `glow_cap`，最大 alpha 0.10、blur 8；调用方多传较高的名义值，
+/// 由这里统一压低，去掉霓虹灯式的彩色光晕）。
 pub fn glow(p: &Painter, rect: Rect, cr: u8, color: Color32, alpha: f32, blur: u8) {
-    let alpha: f32 = alpha.clamp(0.0, 0.28);
+    let (alpha, blur) = glow_cap(alpha, blur);
     if alpha <= 0.004 {
         return;
     }
     let s = egui::Shadow {
         offset: [0, 1],
-        blur: blur.min(18),
+        blur,
         spread: 0,
         color: a(color, alpha),
     };
     p.add(Shape::Rect(s.as_shape(rect, cr)));
 }
 
-/// 顶部内侧高光线（v0.2.550 恢复浅色态）：用白色细线在卡片 / 胶囊顶边做出玻璃受光感；
-/// 浅色最高 0.34、深色最高 0.12，随调用方 strength 线性缩放。
+/// 顶部内侧高光线（v0.2.624 纸面化：浅色最高 0.13、深色最高 0.055，见 `top_hl_alpha`）。
 pub fn top_hl(p: &Painter, rect: Rect, cr: u8, dark: bool, strength: f32) {
     if rect.width() <= 6.0 || rect.height() <= 4.0 {
         return;
     }
     let r = CornerRadius::same(cr);
-    let k: f32 = strength.clamp(0.0, 1.2);
-    let al: f32 = if dark {
-        (0.115 * k).min(0.14)
-    } else {
-        (0.28 * k).min(0.34)
-    };
+    let al: f32 = top_hl_alpha(dark, strength);
     if al <= 0.004 {
         return;
     }
@@ -780,5 +792,53 @@ pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
 /// 圆角矩形小工具（填充 + 可选描边）。
 pub fn boxed(p: &Painter, rect: Rect, cr: u8, fill: Color32, stroke: Stroke) {
     p.rect(rect, CornerRadius::same(cr), fill, stroke, StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{card_bottom_gloss, card_elev_k, glow_cap, top_hl_alpha};
+
+    #[test]
+    fn v624_card_elev_k_branches() {
+        assert_eq!(card_elev_k(true, 0.0), (7, 2, 15));
+        assert_eq!(card_elev_k(true, 1.0), (9, 3, 23));
+        assert_eq!(card_elev_k(false, 0.0), (6, 2, 6));
+        assert_eq!(card_elev_k(false, 1.0), (8, 3, 10));
+        assert_eq!(card_elev_k(false, 0.25), (7, 2, 7));
+        assert_eq!(card_elev_k(true, 2.0), card_elev_k(true, 1.0));
+        assert_eq!(card_elev_k(false, -1.0), card_elev_k(false, 0.0));
+        assert_eq!(card_elev_k(true, f32::NAN), card_elev_k(true, 0.0));
+    }
+
+    #[test]
+    fn v624_glow_cap_branches() {
+        assert_eq!(glow_cap(0.0, 18), (0.0, 8));
+        assert_eq!(glow_cap(0.5, 18), (0.10, 8));
+        assert_eq!(glow_cap(0.5, 4), (0.10, 4));
+        assert_eq!(glow_cap(0.3, 18), (0.10, 8));
+        assert_eq!(glow_cap(f32::NAN, 6), (0.0, 6));
+        let (a, b) = glow_cap(0.1, 6);
+        assert!(a > 0.0 && a < 0.10 && b == 6);
+        let (a2, _) = glow_cap(0.2, 6);
+        assert!(a2 > a);
+    }
+
+    #[test]
+    fn v624_top_hl_alpha_branches() {
+        assert_eq!(top_hl_alpha(true, 0.0), 0.0);
+        assert_eq!(top_hl_alpha(true, 1.0), 0.048);
+        assert_eq!(top_hl_alpha(true, 2.0), 0.055);
+        assert_eq!(top_hl_alpha(false, 0.0), 0.0);
+        assert_eq!(top_hl_alpha(false, 1.0), 0.105);
+        let hi = top_hl_alpha(false, 2.0);
+        assert!(hi > 0.12 && hi < 0.13);
+        assert_eq!(top_hl_alpha(false, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn v624_card_bottom_gloss_branches() {
+        assert_eq!(card_bottom_gloss(true), (0.036, 0.022, 0.0));
+        assert_eq!(card_bottom_gloss(false), (0.0, 0.0, 0.024));
+    }
 }
 

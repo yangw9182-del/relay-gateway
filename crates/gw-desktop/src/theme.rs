@@ -514,17 +514,19 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
     // v0.2.550：浮层/窗口柔和阴影 —— 浅色 slate 低透明、深色近黑，建立浮层与画布层次。
+    let ws = chrome_shadow(p.dark, false);
     v.window_shadow = egui::Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, ws.0],
+        blur: ws.1,
         spread: 0,
-        color: col.shadow_ink(if p.dark { 88 } else { 24 }),
+        color: col.shadow_ink(ws.2),
     };
+    let ps = chrome_shadow(p.dark, true);
     v.popup_shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 16,
+        offset: [0, ps.0],
+        blur: ps.1,
         spread: 0,
-        color: col.shadow_ink(if p.dark { 96 } else { 28 }),
+        color: col.shadow_ink(ps.2),
     };
     v.hyperlink_color = col.accent;
     v.selection.bg_fill = col.accent_soft(if p.dark { 72 } else { 56 });
@@ -719,4 +721,45 @@ pub fn install_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../assets/phosphor-light.ttf")),
         icon_families,
     ));
+}
+
+/// v0.2.624：去除模板化的重投影 —— 窗口与浮层阴影回收到更小偏移、更小模糊半径与更低透明，
+/// 由「浮起来的卡片」变成贴合纸面的细边层次（返回 偏移dy / 模糊半径 / 阴影 alpha）。
+pub fn chrome_shadow(dark: bool, popup: bool) -> (i8, u8, u8) {
+    let blur = if popup { 9 } else { 12 };
+    let dy = if popup { 2 } else { 4 };
+    let alpha = match (dark, popup) {
+        (true, true) => 54,
+        (true, false) => 46,
+        (false, true) => 16,
+        (false, false) => 14,
+    };
+    (dy, blur, alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chrome_shadow, theme_index, Colors, THEMES};
+
+    #[test]
+    fn v624_chrome_shadow_branches() {
+        assert_eq!(chrome_shadow(true, false), (4, 12, 46));
+        assert_eq!(chrome_shadow(true, true), (2, 9, 54));
+        assert_eq!(chrome_shadow(false, false), (4, 12, 14));
+        assert_eq!(chrome_shadow(false, true), (2, 9, 16));
+    }
+
+    #[test]
+    fn v624_theme_registry_intact() {
+        assert_eq!(THEMES.len(), 19);
+        assert_eq!(THEMES[0].id, "porcelain");
+        assert_eq!(THEMES[2].id, "obsidian");
+        assert_eq!(theme_index("porcelain"), 0);
+        assert_eq!(theme_index("obsidian"), 2);
+        assert_eq!(theme_index("no-such-theme"), 0);
+        let c = Colors::from(&THEMES[0]);
+        assert!(!c.dark);
+        assert!(c.surface_hi().r() >= 248);
+        assert!(c.surface_lo().b() <= c.surface.b());
+    }
 }

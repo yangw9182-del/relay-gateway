@@ -90,6 +90,11 @@
 //! 前后带空白、空串、`cn`/`foreign`/`all`）→ false；纯 `&str` 精确相等比较，不 trim、不折叠大小写、
 //! 无算术溢出、无非有限值路径，与旧内联式逐位一致；新增测试
 //! `v623_region_disabled_branches_match_inline_and_edges`（`#[test]` L3937 / L3938），累计 39 -> 40。
+//! - v0.2.624：`parse_hostport` 的 host 去空白与方括号 `host.trim().trim_matches(['[', ']'])` 抽成纯函数
+//! `v624_hostport_host_clean(host: &str) -> &str`（定义 L1435，调用 L1300；上一轮 `v623_region_disabled`
+//! 现定义 L1427、调用 L602、L634，`v622_hostport_host_invalid` 现定义 L1420、调用 L1302、单测函数现 L3915）；
+//! 先 trim 首尾空白再剥首尾所有 `[` / `]`，常规输入逐字节一致，纯切片借用无算术、无溢出、无非有限值路径；
+//! 新增单测 `v624_hostport_host_clean_branches_match_inline_and_edges`（`#[test]` L3975，函数 L3976），累计 40 -> 41。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1291,7 +1296,8 @@ fn parse_hostport(s: &str) -> Option<(String, u16)> {
     let (host, port) = s.rsplit_once(':')?;
     // v0.2.610：端口解析与 0 端口拒绝走纯函数 v610_hostport_port（逐位一致）。
     let port = v610_hostport_port(port)?;
-    let host = host.trim().trim_matches(['[', ']']).to_string();
+    // v0.2.624：host 去空白与方括号走纯函数 v624_hostport_host_clean（逐位一致）。
+    let host = v624_hostport_host_clean(host).to_string();
     // v0.2.622：host 非空且含 ASCII 数字判定走纯函数 v622_hostport_host_invalid（逐位一致）。
     if v622_hostport_host_invalid(&host) {
         return None;
@@ -1421,6 +1427,14 @@ fn v622_hostport_host_invalid(host: &str) -> bool {
 fn v623_region_disabled(region: &str) -> bool {
     // v0.2.623：仅精确 off 表示禁用代理池。
     region == "off"
+}
+
+/// v0.2.624：`parse_hostport` 的 host 段空白与包裹方括号剥离 `host.trim().trim_matches(['[', ']'])` 抽成纯函数。
+/// 先 trim 首尾空白，再剥掉首尾所有 `[` / `]`（不只一层）；常规输入与旧内联逐字节一致；
+/// 纯 `&str` 切片借用，无算术、无溢出、无非有限值（NaN/Inf）路径，不做大小写折叠。
+fn v624_hostport_host_clean(host: &str) -> &str {
+    // v0.2.624：host 去首尾空白与首尾方括号。
+    host.trim().trim_matches(['[', ']'])
 }
 
 fn now_secs() -> u64 {
@@ -3954,6 +3968,39 @@ mod tests {
             assert_eq!(v623_region_disabled(region), old, "region={region:?}");
             let old_skip = region != "off";
             assert_eq!(!v623_region_disabled(region), old_skip, "skip region={region:?}");
+        }
+    }
+
+    // ---- v0.2.624：host 去空白与方括号抽离 v624_hostport_host_clean ----
+    #[test]
+    fn v624_hostport_host_clean_branches_match_inline_and_edges() {
+        use super::v624_hostport_host_clean;
+
+        // 常规主机原样，首尾空白被去除，包裹方括号剥掉。
+        assert_eq!(v624_hostport_host_clean("1.2.3.4"), "1.2.3.4");
+        assert_eq!(v624_hostport_host_clean(" 1.2.3.4 "), "1.2.3.4");
+        assert_eq!(v624_hostport_host_clean("\t1.2.3.4\n"), "1.2.3.4");
+        assert_eq!(v624_hostport_host_clean("[::1]"), "::1");
+        assert_eq!(v624_hostport_host_clean(" [::1] "), "::1");
+        assert_eq!(v624_hostport_host_clean("[::1"), "::1");
+        assert_eq!(v624_hostport_host_clean("::1]"), "::1");
+        // 边界：空串 / 纯空白 / 单个括号 / 多个连续括号 / 中间括号保留 / 大小写不折叠 / 多字节。
+        assert_eq!(v624_hostport_host_clean(""), "");
+        assert_eq!(v624_hostport_host_clean("   "), "");
+        assert_eq!(v624_hostport_host_clean("["), "");
+        assert_eq!(v624_hostport_host_clean("]"), "");
+        assert_eq!(v624_hostport_host_clean("[]"), "");
+        assert_eq!(v624_hostport_host_clean("[  [::1]  ]"), "  [::1]  ");
+        assert_eq!(v624_hostport_host_clean("[[::1]]"), "::1");
+        assert_eq!(v624_hostport_host_clean("[::1]]"), "::1");
+        assert_eq!(v624_hostport_host_clean("a[b]c"), "a[b]c");
+        assert_eq!(v624_hostport_host_clean("LOCALHOST"), "LOCALHOST");
+        assert_eq!(v624_hostport_host_clean("\u{4e2d}\u{6587}"), "\u{4e2d}\u{6587}");
+        assert_eq!(v624_hostport_host_clean("\u{ff3b}1\u{ff3d}"), "\u{ff3b}1\u{ff3d}");
+        // 与旧内联式循环对齐。
+        for &host in &["", " ", "  ", "1.2.3.4", " 1.2.3.4 ", "[::1]", " [::1] ", "[::1", "::1]", "[[::1]]", "[  [::1]  ]", "a[b]c", "LOCALHOST", "\t[::1]\r\n", "\u{4e2d}\u{6587}", "\u{ff3b}1\u{ff3d}"] {
+            let old = host.trim().trim_matches(['[', ']']);
+            assert_eq!(v624_hostport_host_clean(host), old, "host={host:?}");
         }
     }
 }

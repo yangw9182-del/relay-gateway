@@ -55,6 +55,11 @@
 //! `v622_model_bad_entry_stale` 现定义 L222、调用 L496、单测函数现 L2827）；`0` → true，`>= 1`（含 `u64::MAX`）→ false；
 //! 纯 `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；新增测试
 //! `v623_series_minutes_empty_branches_match_inline_and_edges`（`#[test]` L2867 / L2868），累计 52 -> 53。
+//! - v0.2.624：`v598_minute_bucket` 的整分钟序号 `now_secs / 60` 抽成纯函数 `v624_secs_minute_index(now_secs: u64) -> u64`
+//! （定义 L245，调用 L1132，分钟桶 = 序号 * 60；上一轮 `v623_series_minutes_empty`
+//! 现定义 L237、调用 L1070、L1146，`v622_model_bad_entry_stale` 现定义 L227、调用 L509、单测函数现 L2842）；
+//! 全 u64 范围（含 0 与 `u64::MAX`）整除无溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v624_secs_minute_index_branches_match_inline_and_edges`（`#[test]` L2905，函数 L2906），累计 53 -> 54。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -232,6 +237,14 @@ fn v622_model_bad_entry_stale(entry_until: Option<u64>, now: u64) -> bool {
 fn v623_series_minutes_empty(minutes: u64) -> bool {
     // v0.2.623：0 分钟窗口直接判空短路。
     minutes == 0
+}
+
+/// v0.2.624：`v598_minute_bucket` 的整分钟序号 `now_secs / 60` 抽成纯函数（分钟桶号 = 序号 * 60）。
+/// 全 u64 范围（含 0 与 `u64::MAX`）与旧内联式 `now_secs - now_secs % 60` 逐位一致；
+/// 纯 `u64` 整除（除数常量 60 非 0），无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v624_secs_minute_index(now_secs: u64) -> u64 {
+    // v0.2.624：整分钟序号。
+    now_secs / 60
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1115,7 +1128,8 @@ fn saturating_fetch_add(c: &AtomicU64, on: bool) {
 /// 全 u64 范围（含 0 与 u64::MAX）不溢出、不 panic，与旧内联式逐位一致：
 /// 0→0、59→0、60→60、1700000000→1699999980、u64::MAX→18446744073709551600。
 fn v598_minute_bucket(now_secs: u64) -> u64 {
-    now_secs - now_secs % 60
+    // v0.2.624：整分钟序号走纯函数 v624_secs_minute_index（逐位一致）。
+    v624_secs_minute_index(now_secs) * 60
 }
 
 /// v0.2.586：窗口下界 `bucket - (minutes - 1) * 60` 的饱和版本。
@@ -2884,6 +2898,32 @@ mod tests {
                 old,
                 "minutes={minutes}"
             );
+        }
+    }
+
+    // ---- v0.2.624：整分钟序号抽离 v624_secs_minute_index ----
+    #[test]
+    fn v624_secs_minute_index_branches_match_inline_and_edges() {
+        use super::v624_secs_minute_index;
+
+        // 整分钟序号：不足 60 秒为 0，恰等进位，余数截断。
+        assert_eq!(v624_secs_minute_index(0), 0);
+        assert_eq!(v624_secs_minute_index(1), 0);
+        assert_eq!(v624_secs_minute_index(59), 0);
+        assert_eq!(v624_secs_minute_index(60), 1);
+        assert_eq!(v624_secs_minute_index(61), 1);
+        assert_eq!(v624_secs_minute_index(119), 1);
+        assert_eq!(v624_secs_minute_index(120), 2);
+        assert_eq!(v624_secs_minute_index(1_700_000_000), 28_333_333);
+        // 极值。
+        assert_eq!(v624_secs_minute_index(u64::MAX - 1), 307_445_734_561_825_860);
+        assert_eq!(v624_secs_minute_index(u64::MAX), 307_445_734_561_825_860);
+        // 与旧内联式循环对齐（序号 * 60 还原旧分钟桶）。
+        for &now_secs in &[0u64, 1, 59, 60, 61, 119, 120, 121, 3599, 3600, 1_700_000_000, u64::MAX - 1, u64::MAX] {
+            let old_bucket = now_secs - now_secs % 60;
+            let old_index = now_secs / 60;
+            assert_eq!(v624_secs_minute_index(now_secs), old_index, "now_secs={now_secs}");
+            assert_eq!(v624_secs_minute_index(now_secs) * 60, old_bucket, "now_secs={now_secs}");
         }
     }
 }
