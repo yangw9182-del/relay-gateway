@@ -84,6 +84,12 @@
 //! 空串或全无 ASCII 数字（含纯字母 / 符号 / 多字节）→ true（拒绝），非空且含任一 ASCII 数字 → false，
 //! 不 trim、不做 Unicode 折叠，纯字符遍历无 f32 位型，逐位一致；新增单测
 //! `v622_hostport_host_invalid_branches_match_inline_and_edges`（`#[test]` L3884，函数 L3885），测试数 38 -> 39。
+//! - v0.2.623：`ProxyPool::pick_for` 的 `region == "off"` 禁用判定（含 `region != "off"` 取反）抽离为纯函数
+//! `v623_region_disabled(region: &str) -> bool`（定义 L1421），调用 L597、L629（上一轮
+//! `v622_hostport_host_invalid` 现定义 L1414、调用 L1296、单测函数现 L3900）；仅精确 `"off"` → true，其余（含大小写不符、
+//! 前后带空白、空串、`cn`/`foreign`/`all`）→ false；纯 `&str` 精确相等比较，不 trim、不折叠大小写、
+//! 无算术溢出、无非有限值路径，与旧内联式逐位一致；新增测试
+//! `v623_region_disabled_branches_match_inline_and_edges`（`#[test]` L3937 / L3938），累计 39 -> 40。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -587,7 +593,8 @@ impl ProxyPool {
     /// 这正是"多账号被连坐封禁"的典型特征。Python 版在 `pick_all_proxy` 里
     /// 也是这么做的（`exclude_ips = {p.split(":")[0] ...}`）。
     pub fn pick_for(&self, account: &str, region: &str) -> Option<String> {
-        if region == "off" {
+        // v0.2.623：region 禁用判定走纯函数 v623_region_disabled（逐位一致）。
+        if v623_region_disabled(region) {
             return None;
         }
         let now = now_secs();
@@ -618,7 +625,8 @@ impl ProxyPool {
         // **必须**退回全池，否则等于让账号裸奔直连——用本机真实 IP 打上游，
         // 是最容易被连坐封 key 的做法。这与 Python 版 `pick_cn_proxy` 的
         // `strict=False` 回落语义一致。
-        if pool.is_empty() && region != "off" {
+        // v0.2.623：region 禁用判定走纯函数 v623_region_disabled（逐位一致）。
+        if pool.is_empty() && !v623_region_disabled(region) {
             pool = build("all");
         }
         if pool.is_empty() {
@@ -1405,6 +1413,14 @@ fn v620_geo_region_label(cc: &str) -> &'static str {
 /// 与旧内联式逐位一致；纯 `&str` 判空 + 字符遍历，不 trim、不做 Unicode 折叠，无算术溢出、无非有限值路径。
 fn v622_hostport_host_invalid(host: &str) -> bool {
     host.is_empty() || !host.chars().any(|c| c.is_ascii_digit())
+}
+
+/// v0.2.623：`ProxyPool::pick_for` 的 `region == "off"` 禁用判定（`if region == "off"` 与 `region != "off"` 取反）
+/// 抽离为纯函数：精确 `"off"` → `true`，其余（含 `"OFF"`、前后带空白、空串、`"cn"` / `"foreign"` / `"all"`）→ `false`。
+/// 与旧内联式逐位一致；纯 `&str` 精确相等比较，不 trim、不做大小写折叠，不参与算术、无溢出、无非有限值路径。
+fn v623_region_disabled(region: &str) -> bool {
+    // v0.2.623：仅精确 off 表示禁用代理池。
+    region == "off"
 }
 
 fn now_secs() -> u64 {
@@ -3914,6 +3930,30 @@ mod tests {
         ] {
             let old = host.is_empty() || !host.chars().any(|c| c.is_ascii_digit());
             assert_eq!(v622_hostport_host_invalid(host), old, "host={host:?}");
+        }
+    }
+
+    // ---- v0.2.623：region 禁用判定纯函数 v623_region_disabled ----
+    #[test]
+    fn v623_region_disabled_branches_match_inline_and_edges() {
+        use super::v623_region_disabled;
+
+        // 仅精确 "off" 禁用。
+        assert!(v623_region_disabled("off"));
+        assert!(!v623_region_disabled("OFF"));
+        assert!(!v623_region_disabled("Off"));
+        assert!(!v623_region_disabled(" off"));
+        assert!(!v623_region_disabled("off "));
+        assert!(!v623_region_disabled(""));
+        assert!(!v623_region_disabled("cn"));
+        assert!(!v623_region_disabled("foreign"));
+        assert!(!v623_region_disabled("all"));
+        // 与旧内联式循环对齐（含 != 取反分支）。
+        for &region in &["", "off", "OFF", " off", "off ", "cn", "foreign", "all", "offf", "o"] {
+            let old = region == "off";
+            assert_eq!(v623_region_disabled(region), old, "region={region:?}");
+            let old_skip = region != "off";
+            assert_eq!(!v623_region_disabled(region), old_skip, "skip region={region:?}");
         }
     }
 }

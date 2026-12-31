@@ -50,6 +50,11 @@
 //! 含 0 与 `u64::MAX` 全范围纯 `u64` 比较，不参与算术、无溢出、无非有限值路径，逐位一致；
 //! 新增单测 `v622_model_bad_entry_stale_branches_match_inline_and_edges`
 //! （`#[test]` L2812，函数 L2813），测试数 51 -> 52。
+//! - v0.2.623：`State::series_at` 与 `fill_series_window` 的空窗口短路判定 `minutes == 0` 抽离为纯函数
+//! `v623_series_minutes_empty(minutes: u64) -> bool`（定义 L232），调用 L1057、L1132（上一轮
+//! `v622_model_bad_entry_stale` 现定义 L222、调用 L496、单测函数现 L2827）；`0` → true，`>= 1`（含 `u64::MAX`）→ false；
+//! 纯 `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；新增测试
+//! `v623_series_minutes_empty_branches_match_inline_and_edges`（`#[test]` L2867 / L2868），累计 52 -> 53。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -219,6 +224,14 @@ fn v622_model_bad_entry_stale(entry_until: Option<u64>, now: u64) -> bool {
         Some(until) => until <= now,
         None => false,
     }
+}
+
+/// v0.2.623：`State::series_at` 与 `fill_series_window` 的空窗口短路判定 `minutes == 0` 抽离为纯函数。
+/// `0` → `true`（直接返回空序列 / 空桶）；`>= 1`（含 `u64::MAX`）→ `false`。与旧内联式
+/// `if minutes == 0` 逐位一致；纯 `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v623_series_minutes_empty(minutes: u64) -> bool {
+    // v0.2.623：0 分钟窗口直接判空短路。
+    minutes == 0
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1040,7 +1053,8 @@ impl State {
     /// 指定时间戳版本的 `series`；返回按分钟升序、含当前分钟共 `minutes` 个桶，
     /// 无请求的分钟补零（老消费方只读 `ts/ok/fail`，补零不影响其求和）。
     pub fn series_at(&self, minutes: u64, now_secs: u64) -> Vec<Sample> {
-        if minutes == 0 {
+        // v0.2.623：空窗口短路判定走纯函数 v623_series_minutes_empty（逐位一致）。
+        if v623_series_minutes_empty(minutes) {
             return Vec::new();
         }
         // v0.2.511：直接调用方传入极大窗口时（如 minutes=u64::MAX）不得按此长度铺桶 OOM/卡死。
@@ -1114,7 +1128,8 @@ fn v586_series_from(bucket: u64, minutes: u64) -> u64 {
 
 /// 把已封存桶与当前桶铺成固定的 `minutes` 个分钟桶（升序，含 `bucket` 当前分钟，空分钟补零）。
 fn fill_series_window(minutes: u64, bucket: u64, sealed: &[Sample], cur: &Sample) -> Vec<Sample> {
-    if minutes == 0 {
+    // v0.2.623：空窗口短路判定走纯函数 v623_series_minutes_empty（逐位一致）。
+    if v623_series_minutes_empty(minutes) {
         return Vec::new();
     }
     // v0.2.520：与 series_at 同口径，防御性钳到保留窗口上限，避免直接调用传入极大分钟数时 OOM。
@@ -2844,6 +2859,30 @@ mod tests {
                 v622_model_bad_entry_stale(entry, now),
                 old,
                 "entry={entry:?} now={now}"
+            );
+        }
+    }
+
+    // ---- v0.2.623：空窗口短路判定纯函数 v623_series_minutes_empty ----
+    #[test]
+    fn v623_series_minutes_empty_branches_match_inline_and_edges() {
+        use super::v623_series_minutes_empty;
+
+        // 仅 0 判空短路。
+        assert!(v623_series_minutes_empty(0));
+        assert!(!v623_series_minutes_empty(1));
+        assert!(!v623_series_minutes_empty(2));
+        assert!(!v623_series_minutes_empty(180));
+        // 极值：u64::MAX 不短路。
+        assert!(!v623_series_minutes_empty(u64::MAX));
+        assert!(!v623_series_minutes_empty(u64::MAX - 1));
+        // 与旧内联式循环对齐。
+        for &minutes in &[0u64, 1, 2, 179, 180, 181, 60_000, u64::MAX - 1, u64::MAX] {
+            let old = minutes == 0;
+            assert_eq!(
+                v623_series_minutes_empty(minutes),
+                old,
+                "minutes={minutes}"
             );
         }
     }

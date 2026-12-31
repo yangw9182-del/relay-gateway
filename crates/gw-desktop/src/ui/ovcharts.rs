@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.623：图表第一百二十七轮低风险打磨（复核 v0.2.622 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.622 未回退：v622_vbar_dim_k（现 L5513）仍在原位、行为不变，调用表达式未变（现 L2513）；测试 v622_vbar_dim_k_branches（现 #[test] L9599 / fn L9600）仍在原位；v621_donut_glow_r（现 L5482）与调用 L3100、测试 #[test] L9508 / fn L9509 亦未变；
+//! - 柱状图（vbar）顶帽高光透明度抽成纯函数 v623_vbar_topcap_a（L5543，调用点 L2560，vbar 柱体绘制内），替换旧内联
+//!   `let cap_a = if dimmed { 0.24 + (0.86 - 0.24) * hv } else { 0.62 + (0.86 - 0.62) * hv };`：
+//!   压暗底 0.24 / 未压暗底 0.62，先算跨度（0.86 − 0.24 / 0.86 − 0.62）、再乘 hv、最后加底值（次序与旧内联一致）；
+//!   hv 非有限、跨度 / 乘积 / 结果非有限回落对应底色（0.24 / 0.62；旧式 NaN 透传进 top_cap、±Inf 溢出透明度）；
+//! - 新增测试 1 个 v623_vbar_topcap_a_branches（#[test] L9640 / fn L9641），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 111 -> 112。
 //! v0.2.622：图表第一百二十六轮低风险打磨（复核 v0.2.621 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.621 未回退：v621_donut_glow_r（现 L5474）仍在原位、行为不变，调用表达式未变（现 L3092）；测试 v621_donut_glow_r_branches（现 #[test] L9472 / fn L9473）仍在原位；
 //! - 柱状图（vbar）非悬停柱压暗乘数抽成纯函数 v622_vbar_dim_k（L5505，调用点 L2506，vbar 柱体绘制内），替换旧内联
@@ -2549,7 +2556,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 // v0.2.573：帽高走纯函数 vbar_cap_h（与渐变顶边同源，常规有限输入逐位不变）。
                 let cap_h = vbar_cap_h(rr, h);
                 fill_box(p, Rect::from_min_size(br.min, Vec2::new(bw, cap_h)), cr, pt::a(c_top, dim_k));
-                let cap_a = if dimmed { 0.24 + (0.86 - 0.24) * hv } else { 0.62 + (0.86 - 0.62) * hv };
+                // v0.2.623：顶帽高光透明度走纯函数 v623_vbar_topcap_a（常规有限输入逐位一致；非有限 / 溢出回落对应底色）。
+                let cap_a = v623_vbar_topcap_a(dimmed, hv);
                 top_cap(p, br, cap_a);
             }
             // v0.2.504：柱底微圆角过渡（底部淡出段小圆角端帽，避免直角硬切在基线上）
@@ -5524,6 +5532,34 @@ fn v622_vbar_dim_k(dimmed: bool, hv: f32) -> f32 {
     // v0.2.622：最后算 1.0 − p，结果非有限回落 1.0。
     let a = 1.0f32 - p;
     if a.is_finite() { a } else { 1.0f32 }
+}
+
+/// v0.2.623：柱状图（vbar）顶帽高光透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 压暗底 0.24、跨度 (0.86 − 0.24)；未压暗底 0.62、跨度 (0.86 − 0.62)；先算跨度、再乘 hv、再加底值
+/// （与旧内联 `let cap_a = if dimmed { 0.24 + (0.86 - 0.24) * hv } else { 0.62 + (0.86 - 0.62) * hv };` 次序逐项对应）；
+/// hv 非有限、跨度 / 中间乘积 / 结果非有限回落对应底色（压暗 0.24 / 未压暗 0.62；旧式 NaN 透传进 top_cap、±Inf 溢出）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 hv（含调用点缓动权重 0.0 / 0.25 / 0.5 / 0.75 / 1.0 与
+/// −0.0 / 次正规 1e-45 / MIN_POSITIVE / 越界 2.0 / −1.0 / 1e38 / ±f32::MAX）与旧内联逐位一致。
+fn v623_vbar_topcap_a(dimmed: bool, hv: f32) -> f32 {
+    // v0.2.623：压暗底 0.24 / 未压暗底 0.62（按主题分支选取）。
+    let base = if dimmed { 0.24f32 } else { 0.62f32 };
+    // v0.2.623：hv 非有限回落对应底色。
+    if !hv.is_finite() {
+        return base;
+    }
+    // v0.2.623：先算跨度（压暗 0.86 − 0.24 / 未压暗 0.86 − 0.62），跨度非有限回落底色。
+    let span = if dimmed { 0.86f32 - 0.24f32 } else { 0.86f32 - 0.62f32 };
+    if !span.is_finite() {
+        return base;
+    }
+    // v0.2.623：再乘 hv，乘积非有限回落底色。
+    let p = span * hv;
+    if !p.is_finite() {
+        return base;
+    }
+    // v0.2.623：最后加底值，结果非有限回落底色。
+    let a = base + p;
+    if a.is_finite() { a } else { base }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9594,6 +9630,61 @@ mod tests {
             for dimmed in [false, true] {
                 let old = if dimmed { 1.0f32 - 0.40f32 * (1.0f32 - hv) } else { 1.0f32 };
                 let got = v622_vbar_dim_k(dimmed, hv);
+                assert!(got.is_finite());
+                assert_eq!(got.to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v623_vbar_topcap_a_branches() {
+        use super::v623_vbar_topcap_a;
+        // v623_vbar_topcap_a：旧内联 `if dimmed { 0.24 + (0.86 - 0.24) * hv } else { 0.62 + (0.86 - 0.62) * hv }`
+        // （numpy.float32 实算位型）；压暗（底 0.24、跨度 0x3f1eb852）：hv 0 / -0.0 / 1e-45 / MIN_POSITIVE → 0.24（0x3e75_c28f）；
+        // hv 0.25 → 0x3eca_3d70；0.5 → 0x3f0c_cccd；0.75 → 0x3f34_7ae1；1.0 → 0.86（0x3f5c_28f6）；
+        // 2.0 → 0x3fbd_70a4；-1.0 → 0xbec2_8f5c；1e38 → 0x7e3a_9310；MAX → 0x7f1e_b851；MIN → 0xff1e_b851。
+        assert_eq!(v623_vbar_topcap_a(true, 0.0).to_bits(), 0x3e75_c28f);
+        assert_eq!(v623_vbar_topcap_a(true, -0.0).to_bits(), 0x3e75_c28f);
+        assert_eq!(v623_vbar_topcap_a(true, 1e-45).to_bits(), 0x3e75_c28f);
+        assert_eq!(v623_vbar_topcap_a(true, f32::MIN_POSITIVE).to_bits(), 0x3e75_c28f);
+        assert_eq!(v623_vbar_topcap_a(true, 0.25).to_bits(), 0x3eca_3d70);
+        assert_eq!(v623_vbar_topcap_a(true, 0.5).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v623_vbar_topcap_a(true, 0.75).to_bits(), 0x3f34_7ae1);
+        assert_eq!(v623_vbar_topcap_a(true, 1.0).to_bits(), 0x3f5c_28f6);
+        assert_eq!(v623_vbar_topcap_a(true, 2.0).to_bits(), 0x3fbd_70a4);
+        assert_eq!(v623_vbar_topcap_a(true, -1.0).to_bits(), 0xbec2_8f5c);
+        assert_eq!(v623_vbar_topcap_a(true, 1e38).to_bits(), 0x7e3a_9310);
+        assert_eq!(v623_vbar_topcap_a(true, f32::MAX).to_bits(), 0x7f1e_b851);
+        assert_eq!(v623_vbar_topcap_a(true, f32::MIN).to_bits(), 0xff1e_b851);
+        // 未压暗（底 0.62、跨度 0x3e75c290）：hv 0 / -0.0 / 1e-45 / MIN_POSITIVE → 0.62（0x3f1e_b852）；
+        // hv 0.25 → 0x3f2e_147b；0.5 → 0x3f3d_70a4；0.75 → 0x3f4c_cccd；1.0 → 0.86（0x3f5c_28f6）；
+        // 2.0 → 0x3f8c_cccd；-1.0 → 0x3ec2_8f5c；1e38 → 0x7d90_71db；MAX → 0x7e75_c28f；MIN → 0xfe75_c28f。
+        assert_eq!(v623_vbar_topcap_a(false, 0.0).to_bits(), 0x3f1e_b852);
+        assert_eq!(v623_vbar_topcap_a(false, -0.0).to_bits(), 0x3f1e_b852);
+        assert_eq!(v623_vbar_topcap_a(false, 1e-45).to_bits(), 0x3f1e_b852);
+        assert_eq!(v623_vbar_topcap_a(false, f32::MIN_POSITIVE).to_bits(), 0x3f1e_b852);
+        assert_eq!(v623_vbar_topcap_a(false, 0.25).to_bits(), 0x3f2e_147b);
+        assert_eq!(v623_vbar_topcap_a(false, 0.5).to_bits(), 0x3f3d_70a4);
+        assert_eq!(v623_vbar_topcap_a(false, 0.75).to_bits(), 0x3f4c_cccd);
+        assert_eq!(v623_vbar_topcap_a(false, 1.0).to_bits(), 0x3f5c_28f6);
+        assert_eq!(v623_vbar_topcap_a(false, 2.0).to_bits(), 0x3f8c_cccd);
+        assert_eq!(v623_vbar_topcap_a(false, -1.0).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v623_vbar_topcap_a(false, 1e38).to_bits(), 0x7d90_71db);
+        assert_eq!(v623_vbar_topcap_a(false, f32::MAX).to_bits(), 0x7e75_c28f);
+        assert_eq!(v623_vbar_topcap_a(false, f32::MIN).to_bits(), 0xfe75_c28f);
+        // 非有限 hv（NaN / ±Inf）回落对应底色：压暗 0.24（0x3e75_c28f）、未压暗 0.62（0x3f1e_b852）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v623_vbar_topcap_a(true, v).to_bits(), 0x3e75_c28f);
+            assert_eq!(v623_vbar_topcap_a(false, v).to_bits(), 0x3f1e_b852);
+        }
+        // 循环对照旧内联：hv ∈ [0.0, 1.0] 步进 0.01（101 档）× dimmed false / true，逐位一致且恒有限。
+        let mut i = 0u32;
+        while i <= 100 {
+            let hv = i as f32 * 0.01f32;
+            for dimmed in [false, true] {
+                let old = if dimmed { 0.24f32 + (0.86f32 - 0.24f32) * hv } else { 0.62f32 + (0.86f32 - 0.62f32) * hv };
+                let got = v623_vbar_topcap_a(dimmed, hv);
                 assert!(got.is_finite());
                 assert_eq!(got.to_bits(), old.to_bits());
             }

@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.623：图表第一百二十七轮低风险打磨（复核 v0.2.622 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.622 未回退：v622_hero_act_content_w（现 L3249）仍在原位、行为不变，调用表达式未变（现 L1364）；测试 v622_hero_act_content_w_branches（现 #[test] L8947 / fn L8948）仍在原位；v621_health_track_k（现 L3239）与调用 L4537、测试 fn L8933 亦未变；
+//! - 运维瓦片（ops tile）图标 + 标签内容总宽抽成纯函数 v623_ops_tile_inner_w（L3275，调用点 L5347，ops_tile 绘制内），替换旧内联
+//!   `let inner_w = if label_show.is_empty() { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };`：
+//!   无标签恒 26.0（不读 badge_ok）；有标签且徽章开 (26.0 + 7.0) + lw，徽章关 lw + 26.0（次序与旧内联一致）；
+//!   lw 非有限、中间和值 / 最终和值非有限回落 26.0（旧式 NaN 透传进 start、+Inf 令内容宽无穷）；
+//! - 新增测试 1 个 v623_ops_tile_inner_w_branches（#[test] L8989 / fn L8990），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 107 -> 108。
 //! v0.2.622：图表第一百二十六轮低风险打磨（复核 v0.2.621 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.621 未回退：v621_health_track_k（现 L3232）仍在原位、行为不变，调用表达式未变（现 L4499）；测试 v621_health_track_k_branches（现 #[test] L8893 / fn L8894）仍在原位；
 //! - hero 快捷操作按钮图标内容宽抽成纯函数 v622_hero_act_content_w（L3242，调用点 L1357，快捷操作按钮绘制内），替换旧内联
@@ -3258,6 +3265,37 @@ fn v622_hero_act_content_w(txt_w: f32, badge_ok: bool) -> f32 {
     if w.is_finite() { w } else { 14.0f32 }
 }
 
+/// v0.2.623：运维瓦片（ops tile）图标 + 标签内容总宽（纯逻辑，便于退化 / 非有限输入回归）——
+/// label_show 为空（无标签）恒 26.0（不读 badge_ok）；badge_ok 时 (26.0 + 7.0) + lw，否则 lw + 26.0
+/// （先加常量再与 lw 相加 / 先 lw 加 26.0，与旧内联
+/// `let inner_w = if label_show.is_empty() { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };` 次序一致）；
+/// lw 非有限、中间和值 / 最终和值非有限回落 26.0（旧式 NaN 透传进 start、+Inf 令内容宽无穷）；
+/// 常规有限逐位一致、退化输入有意加固：常规有限 lw（含空标签对应 0.0 / −0.0、0.5 / 1.0 / 10.0 / 48.0、1e-45、−f32::MAX、
+/// 1e38 / f32::MAX）与运维瓦片旧内联逐位一致。
+fn v623_ops_tile_inner_w(lw: f32, has_label: bool, badge_ok: bool) -> f32 {
+    // v0.2.623：无标签恒 26.0，不读 lw / badge_ok。
+    if !has_label {
+        return 26.0f32;
+    }
+    // v0.2.623：lw 非有限回落 26.0。
+    if !lw.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.623：无徽章仅 lw + 26.0，和值非有限回落 26.0。
+    if !badge_ok {
+        let w = lw + 26.0f32;
+        return if w.is_finite() { w } else { 26.0f32 };
+    }
+    // v0.2.623：先加常量（26 + 7），中间和值非有限回落 26.0。
+    let base = 26.0f32 + 7.0f32;
+    if !base.is_finite() {
+        return 26.0f32;
+    }
+    // v0.2.623：再与 lw 相加，最终和值非有限回落 26.0。
+    let w = base + lw;
+    if w.is_finite() { w } else { 26.0f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5305,7 +5343,8 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         let label_show = if lw_fit + 26.0 + 4.0 <= br.width() { label_fit } else { String::new() };
         let lw = pt::tw(p, &label_show, &lf);
         let badge_ok = !label_show.is_empty() && br.width() >= lw + 26.0 + 7.0 + 20.0;
-        let inner_w = if label_show.is_empty() { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };
+        // v0.2.623：内容总宽走纯函数 v623_ops_tile_inner_w（常规有限输入逐位一致；非有限 / 溢出回落 26.0）。
+        let inner_w: f32 = v623_ops_tile_inner_w(lw, !label_show.is_empty(), badge_ok);
         let start = br.center().x - inner_w / 2.0 + if hov && !*hot { 1.0 } else { 0.0 };
         let lbl_col = if hov || *hot { col.ink } else { pt::mix(col.muted, col.ink, if dark { 0.30 } else { 0.24 }) };
         if badge_ok {
@@ -8942,6 +8981,62 @@ mod tests {
                 let got = v622_hero_act_content_w(txt_w, badge_ok);
                 assert!(got.is_finite());
                 assert_eq!(got.to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v623_ops_tile_inner_w_branches() {
+        use super::v623_ops_tile_inner_w;
+        // v623_ops_tile_inner_w：旧内联 `if label_show.is_empty() { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 }`
+        // （numpy.float32 实算位型）；无标签恒 26.0（0x41d0_0000，不读 lw / badge_ok）；
+        // 有标签 + 徽章（底 33.0）：lw 0 / 0.5 / 1.0 / 10.0 / 48.0 → 33.0（0x4204_0000）/ 33.5（0x4206_0000）/
+        // 34.0（0x4208_0000）/ 43.0（0x422c_0000）/ 81.0（0x42a2_0000）；
+        // 有标签无徽章（底 26.0）：lw 0 / 0.5 / 1.0 / 10.0 / 48.0 → 26.0（0x41d0_0000）/ 26.5（0x41d4_0000）/
+        // 27.0（0x41d8_0000）/ 36.0（0x4210_0000）/ 74.0（0x4294_0000）。
+        assert_eq!(v623_ops_tile_inner_w(0.0, false, false).to_bits(), 0x41d0_0000);
+        assert_eq!(v623_ops_tile_inner_w(10.0, false, true).to_bits(), 0x41d0_0000);
+        assert_eq!(v623_ops_tile_inner_w(f32::NAN, false, true).to_bits(), 0x41d0_0000);
+        assert_eq!(v623_ops_tile_inner_w(0.0, true, true).to_bits(), 0x4204_0000);
+        assert_eq!(v623_ops_tile_inner_w(-0.0, true, true).to_bits(), 0x4204_0000);
+        assert_eq!(v623_ops_tile_inner_w(0.5, true, true).to_bits(), 0x4206_0000);
+        assert_eq!(v623_ops_tile_inner_w(1.0, true, true).to_bits(), 0x4208_0000);
+        assert_eq!(v623_ops_tile_inner_w(10.0, true, true).to_bits(), 0x422c_0000);
+        assert_eq!(v623_ops_tile_inner_w(48.0, true, true).to_bits(), 0x42a2_0000);
+        assert_eq!(v623_ops_tile_inner_w(0.0, true, false).to_bits(), 0x41d0_0000);
+        assert_eq!(v623_ops_tile_inner_w(-0.0, true, false).to_bits(), 0x41d0_0000);
+        assert_eq!(v623_ops_tile_inner_w(0.5, true, false).to_bits(), 0x41d4_0000);
+        assert_eq!(v623_ops_tile_inner_w(1.0, true, false).to_bits(), 0x41d8_0000);
+        assert_eq!(v623_ops_tile_inner_w(10.0, true, false).to_bits(), 0x4210_0000);
+        assert_eq!(v623_ops_tile_inner_w(48.0, true, false).to_bits(), 0x4294_0000);
+        // 次正规 / 极值 / 舍入回 MAX：1e-45 有标签 → 33.0（0x4204_0000）/ 26.0（0x41d0_0000）；
+        // 1e38 徽章开 → 0x7e96_7699、徽章关 → 0x7e96_7699；f32::MAX 徽章开 / 关 → 0x7f7f_ffff；-f32::MAX 徽章开 / 关 → 0xff7f_ffff（有限）。
+        assert_eq!(v623_ops_tile_inner_w(1e-45, true, true).to_bits(), 0x4204_0000);
+        assert_eq!(v623_ops_tile_inner_w(1e-45, true, false).to_bits(), 0x41d0_0000);
+        assert_eq!(v623_ops_tile_inner_w(f32::MIN_POSITIVE, true, true).to_bits(), 0x4204_0000);
+        assert_eq!(v623_ops_tile_inner_w(1e38, true, true).to_bits(), 0x7e96_7699);
+        assert_eq!(v623_ops_tile_inner_w(1e38, true, false).to_bits(), 0x7e96_7699);
+        assert_eq!(v623_ops_tile_inner_w(f32::MAX, true, true).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v623_ops_tile_inner_w(f32::MAX, true, false).to_bits(), 0x7f7f_ffff);
+        assert_eq!(v623_ops_tile_inner_w(f32::MIN, true, true).to_bits(), 0xff7f_ffff);
+        assert_eq!(v623_ops_tile_inner_w(f32::MIN, true, false).to_bits(), 0xff7f_ffff);
+        // 非有限 lw（NaN / ±Inf）有标签一律回落 26.0（0x41d0_0000），徽章开关不影响。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v623_ops_tile_inner_w(v, true, false).to_bits(), 0x41d0_0000);
+            assert_eq!(v623_ops_tile_inner_w(v, true, true).to_bits(), 0x41d0_0000);
+        }
+        // 循环对照旧内联：lw ∈ [0.0, 100.0] 步进 0.5（201 档）× has_label / badge_ok 四种组合，逐位一致且恒有限。
+        let mut i = 0u32;
+        while i <= 200 {
+            let lw = i as f32 * 0.5f32;
+            for has_label in [false, true] {
+                for badge_ok in [false, true] {
+                    let old: f32 = if !has_label { 26.0 } else if badge_ok { 26.0 + 7.0 + lw } else { lw + 26.0 };
+                    let got = v623_ops_tile_inner_w(lw, has_label, badge_ok);
+                    assert!(got.is_finite());
+                    assert_eq!(got.to_bits(), old.to_bits());
+                }
             }
             i += 1;
         }

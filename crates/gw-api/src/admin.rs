@@ -75,6 +75,13 @@
 //! 0 → 1，其余含 `usize::MAX` 原值返回，纯 `usize` 比较、不参与算术、无溢出、无非有限值路径，逐位一致；
 //! 新增单测 `v622_backup_keep_latest_branches_match_inline_and_edges`
 //! （`#[test]` L10787，函数 L10788），测试数 88 -> 89。
+//! - v0.2.623：`POST /api/sys/storage` 的瘦身目标匹配 `target.is_empty() || target == "all" || target == "caps"`
+//! 与 `target.is_empty() || target == "all" || target == "backups"` 抽离为纯函数
+//! `v623_storage_purge_target(target: &str, name: &str) -> bool`（定义 L466），调用 L6741、L6745（上一轮
+//! `v622_backup_keep_latest` 现定义 L453、调用 L6747、单测函数现 L10806）；空串 / `"all"` / 精确等于 `name` → true，
+//! 其余（含大小写不符、前后带空白、未知目标）→ false；纯 `&str` 判空 + 精确匹配，无 trim/大小写折叠、
+//! 无算术溢出、无非有限值路径，与旧内联式逐位一致；新增测试
+//! `v623_storage_purge_target_branches_match_inline_and_edges`（`#[test]` L10826 / L10827），累计 89 -> 90。
 
 use std::collections::HashMap;
 
@@ -449,6 +456,16 @@ fn v622_backup_keep_latest(keep_latest: usize) -> usize {
     } else {
         keep_latest
     }
+}
+
+/// v0.2.623：`POST /api/sys/storage` 瘦身目标匹配 `target.is_empty() || target == "all" || target == "caps"`
+/// 与 `target.is_empty() || target == "all" || target == "backups"` 抽离为纯函数。
+/// 空串 / `"all"` / 精确等于 `name`（`"caps"` 或 `"backups"`）→ `true`；其余（含大小写不符、
+/// 前后带空白、其他目标名）→ `false`。调用方已 `trim().to_ascii_lowercase()`，本函数不做
+/// trim/大小写折叠，与旧内联式逐位一致；纯 `&str` 判空 + 精确匹配，无算术溢出、无非有限值路径。
+fn v623_storage_purge_target(target: &str, name: &str) -> bool {
+    // v0.2.623：空串或 all 命中全部目标，否则精确匹配目标名。
+    target.is_empty() || target == "all" || target == name
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -6720,10 +6737,12 @@ pub async fn sys_storage_purge(
     let caps_dir = ctx.caps.dir().to_path_buf();
     let ttl = gw_runtime::caps::CAPS_TTL / 3600;
     let mut done: Vec<Value> = Vec::new();
-    if target.is_empty() || target == "all" || target == "caps" {
+    // v0.2.623：瘦身目标匹配走纯函数 v623_storage_purge_target（逐位一致）。
+    if v623_storage_purge_target(&target, "caps") {
         done.push(crate::storage::purge_caps(&caps_dir, body.older_days, ttl));
     }
-    if target.is_empty() || target == "all" || target == "backups" {
+    // v0.2.623：瘦身目标匹配走纯函数 v623_storage_purge_target（逐位一致）。
+    if v623_storage_purge_target(&target, "backups") {
         // v0.2.622：备份保留份数走纯函数 v622_backup_keep_latest（逐位一致）。
         let keep = v622_backup_keep_latest(body.keep_latest);
         done.push(crate::storage::purge_backups(&dir, keep));
@@ -10800,6 +10819,44 @@ mod tests {
         for keep in [0usize, 1, 2, 3, 5, 100, usize::MAX - 1, usize::MAX] {
             let old = if keep == 0 { 1 } else { keep };
             assert_eq!(v622_backup_keep_latest(keep), old, "keep={keep}");
+        }
+    }
+
+    // ---- v0.2.623：storage 瘦身目标匹配纯函数 v623_storage_purge_target ----
+    #[test]
+    fn v623_storage_purge_target_branches_match_inline_and_edges() {
+        use super::v623_storage_purge_target;
+
+        // 空串 / all 命中任一目标。
+        assert!(v623_storage_purge_target("", "caps"));
+        assert!(v623_storage_purge_target("", "backups"));
+        assert!(v623_storage_purge_target("all", "caps"));
+        assert!(v623_storage_purge_target("all", "backups"));
+        // 精确匹配各自目标名。
+        assert!(v623_storage_purge_target("caps", "caps"));
+        assert!(v623_storage_purge_target("backups", "backups"));
+        assert!(!v623_storage_purge_target("caps", "backups"));
+        assert!(!v623_storage_purge_target("backups", "caps"));
+        // 不做 trim / 大小写折叠；其他目标名不命中。
+        assert!(!v623_storage_purge_target("CAPS", "caps"));
+        assert!(!v623_storage_purge_target(" caps", "caps"));
+        assert!(!v623_storage_purge_target("caps ", "caps"));
+        assert!(!v623_storage_purge_target("all ", "caps"));
+        assert!(!v623_storage_purge_target("other", "caps"));
+        // 空目标名只由空串 / all 命中。
+        assert!(v623_storage_purge_target("", ""));
+        assert!(v623_storage_purge_target("all", ""));
+        assert!(!v623_storage_purge_target("caps", ""));
+        // 与旧内联式循环对齐。
+        for &target in &["", "all", "caps", "backups", "CAPS", " caps", "all ", "other"] {
+            for &name in &["caps", "backups", ""] {
+                let old = target.is_empty() || target == "all" || target == name;
+                assert_eq!(
+                    v623_storage_purge_target(target, name),
+                    old,
+                    "target={target:?} name={name:?}"
+                );
+            }
         }
     }
 }
