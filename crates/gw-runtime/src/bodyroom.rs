@@ -14,6 +14,9 @@
 //!
 //! v0.2.636：`let_in` 的排队阻塞判据 `g.held > 0 && g.held.saturating_add(w.n) > g.room`
 //! 抽成纯函数 `v636_let_in_blocked(held, n, room)`（全 u64 域逐位一致，含饱和边界）；单测 17 → 18。
+//!
+//! v0.2.642：`room_size` 的房间下限夹紧 `(total / 32).max(BODY_ROOM_FLOOR)` 抽成纯函数
+//! `v642_room_from_total(total: u64) -> u64`（全 u64 域逐值一致，含下限/极值边界）；单测 18 → 19。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,11 +39,25 @@ pub const BODY_ROOM_FLOOR: u64 = 64 << 20;
 ///
 /// 返回 `(0, "")` 表示「不知道内存大小 → 不设上限」。第二个返回值是写进 503 文案里的
 /// 依据说明。
+/// v0.2.642：由已知内存总量（字节，> 0）算房间大小（纯函数，`room_size` 内联
+/// `(total / 32).max(BODY_ROOM_FLOOR)`）。
+///
+/// 与旧内联式全 u64 域逐值一致：
+/// - `total / 32 <= BODY_ROOM_FLOOR`（含 `total < 32` 时商为 0）→ `BODY_ROOM_FLOOR`（64 MiB）；
+/// - `total / 32 > BODY_ROOM_FLOOR` → `total / 32`（整除向下取整，无饱和/无溢出/无 panic）；
+/// - 边界：`total = 2_147_483_680`（64 MiB * 32）商恰等下限 → 64 MiB；
+///   `total = 2_147_483_711` 商 = 67_108_864 仍 = 下限；`total = 2_147_483_712` 商 = 67_108_865。
+///   调用方 `room_size` 已先滤掉 `total == 0`/`None`（返回 (0, "")）。
+fn v642_room_from_total(total: u64) -> u64 {
+    (total / 32).max(BODY_ROOM_FLOOR)
+}
+
 pub fn room_size(total: Option<u64>) -> (u64, String) {
     let Some(total) = total.filter(|t| *t > 0) else {
         return (0, String::new());
     };
-    let room = (total / 32).max(BODY_ROOM_FLOOR);
+    // v0.2.642：三十二分之一并夹紧下限改走纯函数 v642_room_from_total（逐值一致）。
+    let room = v642_room_from_total(total);
     (
         room,
         format!(
@@ -1005,5 +1022,70 @@ mod tests {
             }
         }
         assert_eq!(cases, 6 * 6 * 4);
+    }
+
+    // ---- v0.2.642：房间下限夹紧纯函数 v642_room_from_total ----
+    #[test]
+    fn v642_room_from_total_branches_match_inline_and_edges() {
+        use super::v642_room_from_total;
+        let floor = BODY_ROOM_FLOOR;
+        // 常量核对：BODY_ROOM_FLOOR = 64 MiB = 67_108_864；floor * 32 = 2_147_483_648。
+        assert_eq!(floor, 67_108_864);
+        assert_eq!(floor, 64 * MIB);
+        assert_eq!(floor * 32, 2_147_483_648);
+        // 小总量：商 0 或远低于下限 → 恒为下限。
+        assert_eq!(v642_room_from_total(1), floor);
+        assert_eq!(v642_room_from_total(31), floor);
+        assert_eq!(v642_room_from_total(32), floor);
+        assert_eq!(v642_room_from_total(64), floor);
+        assert_eq!(v642_room_from_total(1024), floor);
+        assert_eq!(v642_room_from_total(floor), floor);
+        // 下限边界：floor*32 - 1 / floor*32 / floor*32 + 31 → 商 = floor；+32 → floor + 1。
+        assert_eq!(v642_room_from_total(floor * 32 - 1), floor);
+        assert_eq!(v642_room_from_total(floor * 32), floor);
+        assert_eq!(v642_room_from_total(floor * 32 + 31), floor);
+        assert_eq!(v642_room_from_total(floor * 32 + 32), floor + 1);
+        // 常见内存：1 GiB / 16 GiB / 128 GiB（向下取整，无舍入）。
+        assert_eq!(v642_room_from_total(1u64 << 30), 33_554_432);
+        assert_eq!(v642_room_from_total(16u64 << 30), 536_870_912);
+        assert_eq!(v642_room_from_total(128u64 << 30), 4_294_967_296);
+        // u64 极值：(2^64 - 1) / 32 = 576_460_752_303_423_487（余 15），不溢出。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert_eq!(u64::MAX / 32, 576_460_752_303_423_487);
+        assert_eq!(v642_room_from_total(u64::MAX), 576_460_752_303_423_487);
+        assert_eq!(v642_room_from_total(u64::MAX - 15), 576_460_752_303_423_487);
+        // 逐值对照旧内联式，并核对 room_size 入口（Some(0)/None 仍返回 (0, "")）。
+        let totals = [
+            0u64,
+            1,
+            31,
+            32,
+            33,
+            63,
+            64,
+            1024,
+            floor - 1,
+            floor,
+            floor * 32 - 1,
+            floor * 32,
+            floor * 32 + 31,
+            floor * 32 + 32,
+            1u64 << 30,
+            16u64 << 30,
+            128u64 << 30,
+            u64::MAX - 15,
+            u64::MAX,
+        ];
+        let mut cases = 0usize;
+        for t in totals {
+            let old = (t / 32).max(BODY_ROOM_FLOOR);
+            assert_eq!(v642_room_from_total(t), old, "t={t}");
+            cases += 1;
+        }
+        assert_eq!(cases, 19);
+        assert_eq!(room_size(None), (0, String::new()));
+        assert_eq!(room_size(Some(0)), (0, String::new()));
+        assert_eq!(room_size(Some(1)).0, floor);
+        assert_eq!(room_size(Some(16u64 << 30)).0, 536_870_912);
     }
 }

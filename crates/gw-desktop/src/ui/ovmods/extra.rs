@@ -100,6 +100,7 @@
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参，3 处调用）抽为纯函数 637_fail_icon_fill_a：深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）；最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参，2 处调用）抽为纯函数 637_dot_fill_a：深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。两函数共用测试 637_fail_icon_fill_a_branches（mod tests 末尾），沿用既有 Id 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.640：低风险纯重构（1 处 / 2 调用点，2026-12-31）—— 环形图图例行名称向卡片面色淡化混比（f32，作为 pt::mix(r.color, col.surface, ...) 的混比入参，2 处调用）抽为纯函数 640_donut_row_tint_f：深色 0.0 / 浅色 0.14 常量（无缓动），按旧内联 if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) } 浅色入参逐位一致（to_bits：dark=true → 0x0000_0000；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；测试 640_donut_row_tint_f_branches（mod tests 末尾，新增 1 个 #[test]：153 → 154）；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 悬停 / 按压缓动尚未起量判定阈值（11 处调用）抽为纯函数 `v641_hov_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；悬停 / 按压缓动接近满量判定阈值（4 处调用）抽为纯函数 `v641_hov_full_f`：深色 0.996 / 浅色 0.996（to_bits：true → 0x3f7e_f9db；false → 0x3f7e_f9db）。
+//! - v0.2.642：低风险纯重构（1 处 / 7 调用点，2027-01-01）—— 语义色调前景色（Color32，作为 `tcol` / `fg` / `pt::glow` 的语义色入参，7 处调用）抽为纯函数 `v642_tone_fg`：深色 tone.c500() / 浅色 tone.c600()（无缓动），按旧内联 `if dark { tone.c500() } else { tone.c600() }` 逐位一致（Color32 分量逐项相等）；入参 dark 与 Tone，无非有限输入；测试 `v642_tone_fg_branches`（mod tests 末尾，新增 1 个测试）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1105,7 +1106,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         }
         drawn_chips += 1;
         bx -= tw + 33.0;
-        let tcol = if dark { tone.c500() } else { tone.c600() };
+        let tcol = v642_tone_fg(dark, tone);
         pt::glow(p, pr, 11, tone.c500(), if dark { 0.16 } else { 0.10 }, 8);
         pt::shadow(p, pr, 11, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
         let glass_base = if dark { pt::mix(col.elevated, col.ink, 0.04) } else { pt::mix(col.surface, col.ink, 0.025) };
@@ -1257,7 +1258,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             fail_txt,
             fail_font,
             // v0.2.513：字重只随选中态固定（旧版在 hov_a=0.5 处 ui→bold 硬切，悬停淡入时字宽微跳），悬停只做字色混合。
-            if on { if dark { Tone::Rose.c500() } else { Tone::Rose.c600() } } else { pt::mix(col.muted, col.ink, hov_a) },
+            if on { v642_tone_fg(dark, Tone::Rose) } else { pt::mix(col.muted, col.ink, hov_a) },
         );
     }
     if resp.clicked() {
@@ -1425,7 +1426,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         }
         let dx = body.min.x + 9.0;
         let dot_c = Pos2::new(dx, yy);
-        let tcol = if dark { tone.c500() } else { tone.c600() };
+        let tcol = v642_tone_fg(dark, tone);
         p.circle_filled(dot_c, 5.8, pt::a(tone.c500(), v636_legend_dot_a(dark)));
         p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dot_c, 2.6, tcol);
@@ -1598,7 +1599,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if hv > v641_hov_eps_f(dark) {
             // v0.2.621：悬停 / 按压合成缓动系数走纯函数 v621_ckb_fade_f（常规逐位一致，非有限回落 0）。
             let k = v621_ckb_fade_f(hv, prs);
-            let fg = if dark { tone.c500() } else { tone.c600() };
+            let fg = v642_tone_fg(dark, tone);
             // 柔光外扩 1px：只加外圈光晕、不盖住徽章内文字；描边 / 顶部高光叠在徽章边框上，按压微收 0.6px。
             let rr = br.expand(1.0 - 1.6 * prs);
             // v0.2.618：脚注徽章悬停柔光 alpha 走纯函数 v618_ckb_glow_f（常规逐位一致，非有限回落 0）。
@@ -1615,7 +1616,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // v0.2.545：窄卡防溢出 —— 按右缘可用宽度传入 ch::badge_max（常规宽度与旧 ch::badge 输出逐像素一致）；极端放不下返回 0 时整枚让位。
         // v0.2.570：右缘可用宽走纯函数 v570_ck_badge_avail（常规宽度逐像素一致，非有限 / 溢出归 0 整枚让位）。
         let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
-        let bw = ch::badge_max(p, nx, fy, r_avail, "正在后台分批执行签到…", if dark { Tone::Blue.c500() } else { Tone::Blue.c600() }, pt::a(Tone::Blue.c500(), v639_badge_bg_a(dark)));
+        let bw = ch::badge_max(p, nx, fy, r_avail, "正在后台分批执行签到…", v642_tone_fg(dark, Tone::Blue), pt::a(Tone::Blue.c500(), v639_badge_bg_a(dark)));
         if bw > 0.0 {
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
             ckb_fx(ui, p, br, Tone::Blue, egui::Id::new(("ovm", key, "ckb", 0))).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
@@ -1627,7 +1628,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         // v0.2.570：同走纯函数 v570_ck_badge_avail。
         let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
         let d_txt = format!("降级 {degraded:.0} 站");
-        let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, if dark { Tone::Amber.c500() } else { Tone::Amber.c600() }, pt::a(Tone::Amber.c500(), v639_badge_bg_a(dark)));
+        let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, v642_tone_fg(dark, Tone::Amber), pt::a(Tone::Amber.c500(), v639_badge_bg_a(dark)));
         if w > 0.0 {
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
             ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
@@ -1639,7 +1640,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let tok_need = pt::tw(p, &tok_txt, &pt::bold_font(10.5)) + 16.0;
     // v0.2.564：与上方 has_foot 预检共用 v564_ck_tok_fits（tok_need − 16 + 4 = tw + 4 与之等价）。
     if normal_tokens > 0.0 && v564_ck_tok_fits(nx, r.max.x, tok_need - 16.0) {
-        let w = ch::badge(p, nx, fy, &tok_txt, if dark { Tone::Violet.c500() } else { Tone::Violet.c600() }, pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
+        let w = ch::badge(p, nx, fy, &tok_txt, v642_tone_fg(dark, Tone::Violet), pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
         let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
         ckb_fx(ui, p, br, Tone::Violet, egui::Id::new(("ovm", key, "ckb", 2))).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
         nx += w + 6.0;
@@ -3686,6 +3687,12 @@ fn v641_hov_full_f(dark: bool) -> f32 {
     if dark { 0.996_f32 } else { 0.996_f32 }
 }
 
+/// v0.2.642：语义色调前景色（Color32，作为 `tcol` / `fg` / `pt::glow` 的语义色入参，7 处调用）——
+/// 深色 tone.c500() / 浅色 tone.c600()（无缓动），按旧内联 `if dark { tone.c500() } else { tone.c600() }` 逐位一致（Color32 分量逐项相等）。
+/// 入参 dark 与 Tone，无非有限输入。
+fn v642_tone_fg(dark: bool, tone: Tone) -> Color32 {
+    if dark { tone.c500() } else { tone.c600() }
+}
 
 #[cfg(test)]
 mod tests {
@@ -6953,5 +6960,20 @@ mod tests {
         assert!(v641_hov_eps_f(false).is_finite());
         assert!(v641_hov_full_f(true).is_finite());
         assert!(v641_hov_full_f(false).is_finite());
+
+    #[test]
+    fn v642_tone_fg_branches() {
+        use super::v642_tone_fg;
+        let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Amber, Tone::Rose];
+        // v0.2.642：语义色调前景色，与旧内联 if dark { tone.c500() } else { tone.c600() } 逐位一致（Color32 分量相等）。
+        for &tone in &tones {
+            for &dark in &[true, false] {
+                let old = if dark { tone.c500() } else { tone.c600() };
+                assert_eq!(v642_tone_fg(dark, tone), old);
+            }
+            assert_eq!(v642_tone_fg(true, tone), tone.c500());
+            assert_eq!(v642_tone_fg(false, tone), tone.c600());
+        }
+    }
     }
 }

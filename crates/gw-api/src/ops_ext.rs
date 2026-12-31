@@ -5,6 +5,8 @@
 //! v0.2.592：本机会话扫描的条数上限夹紧抽成纯函数 `v592_session_scan_limit`（0→1，超 100→100，无 panic）。
 //! v0.2.639：预算告警提醒冷却判定 `now.saturating_sub(prev) < window`（仅 `Some(prev)` 分支内）
 //! 抽成纯函数 `v639_budget_cooldown_active(now: u64, prev: u64, window: u64) -> bool`（全 u64 域逐位一致，含时钟回拨/饱和边界）；单测 14 → 15。
+//! v0.2.642：预算告警显式冷却窗（0 回落 30 天）抽成纯函数 `v642_budget_window_or_default(cooldown_secs: u64) -> u64`
+//! （旧内联 `budget_alert_window` 逐值一致，仅替换函数体比较分支）；单测 15 → 16。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,6 +63,16 @@ fn budget_alert_should_fire(monthly_budget_usd: f64, spent_usd: f64) -> bool {
 
 /// v0.2.521: effective alert cooldown window; explicit 0 falls back to 30 days.
 fn budget_alert_window(cooldown_secs: u64) -> u64 {
+    // v0.2.642：0 回落 30 天分支改走纯函数 v642_budget_window_or_default（逐值一致）。
+    v642_budget_window_or_default(cooldown_secs)
+}
+
+/// v0.2.642：预算告警冷却窗口（纯函数，`budget_alert_window` 内联 `if cooldown_secs == 0`）。
+///
+/// 与旧内联 `if cooldown_secs == 0 { 2_592_000 } else { cooldown_secs }` 全 u64 域逐值一致：
+/// - `cooldown_secs == 0` → `2_592_000`（30 天 = 2_592_000 秒）；
+/// - 任意非零值（含 1、`2_592_000` 自身、`u64::MAX`）原样返回，不饱和、不溢出、无 panic。
+fn v642_budget_window_or_default(cooldown_secs: u64) -> u64 {
     if cooldown_secs == 0 {
         2_592_000
     } else {
@@ -894,5 +906,50 @@ mod tests {
             }
         }
         assert_eq!(cases, 252);
+    }
+
+    // ---------- v0.2.642：预算告警冷却窗（0 → 30 天）抽成纯函数 v642_budget_window_or_default ----------
+    #[test]
+    fn v642_budget_window_or_default_branches_match_inline_and_edges() {
+        use super::v642_budget_window_or_default;
+        // 30 天秒数常量核对：30 * 86400 = 2_592_000。
+        assert_eq!(30u64 * 86_400, 2_592_000);
+        // 0 → 默认 30 天。
+        assert_eq!(v642_budget_window_or_default(0), 2_592_000);
+        // 非零原样返回：1、60、一天、30 天自身、30 天 ±1、超大值 u64::MAX 均不改写。
+        assert_eq!(v642_budget_window_or_default(1), 1);
+        assert_eq!(v642_budget_window_or_default(60), 60);
+        assert_eq!(v642_budget_window_or_default(86_400), 86_400);
+        assert_eq!(v642_budget_window_or_default(2_591_999), 2_591_999);
+        assert_eq!(v642_budget_window_or_default(2_592_000), 2_592_000);
+        assert_eq!(v642_budget_window_or_default(2_592_001), 2_592_001);
+        assert_eq!(v642_budget_window_or_default(u64::MAX), u64::MAX);
+        assert_eq!(v642_budget_window_or_default(1u64 << 63), 1u64 << 63);
+        // 逐值对照旧内联 `if` 与预算窗口入口本身（17 个取值）。
+        let vals = [
+            0u64,
+            1,
+            2,
+            59,
+            60,
+            3_600,
+            86_400,
+            2_591_999,
+            2_592_000,
+            2_592_001,
+            2_592_000 * 2,
+            1u64 << 32,
+            1u64 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut cases = 0usize;
+        for c in vals {
+            let old = if c == 0 { 2_592_000u64 } else { c };
+            assert_eq!(v642_budget_window_or_default(c), old, "c={c}");
+            assert_eq!(budget_alert_window(c), old, "entry c={c}");
+            cases += 1;
+        }
+        assert_eq!(cases, 15);
     }
 }

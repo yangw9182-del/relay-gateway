@@ -106,6 +106,7 @@
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参，3 处调用）抽为纯函数 637_focus_ring_a：深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）；聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参，5 处调用）抽为纯函数 637_focus_ring2_a：深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。两函数共用测试 637_focus_ring_a_branches（mod tests 末尾），沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.640：低风险纯重构（2 处，2026-12-31）—— 卡片 / 面板底面墨色轻染混比（13 处调用）抽为纯函数 640_surface_ink_wash_f：深色 0.06 / 浅色 0.035（to_bits：true → 0x3d75_c28f；false → 0x3d0f_5c29）；底轨 / 语义淡染混比（8 处调用）抽为纯函数 640_surface_ink_mix2_f：深色 0.12 / 浅色 0.07（to_bits：true → 0x3df5_c28f；false → 0x3d8f_5c29）。两函数共用测试 640_ink_wash_and_mix2_f_branches（mod tests 末尾），入参仅 bool，无非有限输入，逐位一致；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。，不新增常驻重绘。
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 语义淡染底 / 徽章淡底 alpha（10 处调用）抽为纯函数 `v641_stroke_soft_a`：深色 0.13 / 浅色 0.08（to_bits：true → 0x3e05_1eb8；false → 0x3da3_d70a）；语义徽章描边 / 底部刻线柔光 alpha（8 处调用）抽为纯函数 `v641_stroke_mid_a`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。
+//! - v0.2.642：低风险纯重构（2 处，2027-01-01）—— 悬停 / 按压缓动尚未起量判定阈值（50 行 52 处调用）抽为纯函数 `v642_hover_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；主操作按钮悬停落影 alpha 基底（1 处调用）抽为纯函数 `v642_btn_primary_amb_base_f`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。两函数共用测试 `v642_hover_and_btn_amb_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -1386,7 +1387,7 @@ impl NativeApp {
                                         cr.min.y + 1.0,
                                         Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
                                     );
-                                    if chv > 0.004 {
+                                    if chv > v642_hover_eps_f(col.dark) {
                                         // v0.2.600：模型芯片悬停柔光 alpha 走纯函数 v600_glow_f（f32 混比，常规逐位一致）。
                                         pt::glow(cp, cr, 7, info, v600_glow_f(col.dark, 0.26, 0.16, chv), 7);
                                         cp.rect(
@@ -3170,7 +3171,7 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
     ) {
         bg.push(s);
     }
-    let bd = if hv > 0.004 {
+    let bd = if hv > v642_hover_eps_f(dark) {
         // v0.2.614：卡片悬停描边强调色混比走纯函数 v614_card_bd_mix_f（常规逐位一致，非有限回落 0）。
         pt::mix(col.divider(), col.accent, v614_card_bd_mix_f(dark, hv))
     } else if dark {
@@ -3295,7 +3296,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
     ) {
         back.push(s);
     }
-    let bd = if hv > 0.004 {
+    let bd = if hv > v642_hover_eps_f(dark) {
         pt::a(
             // v0.2.622：KPI 瓦片悬停描边强调色混比走纯函数 v622_kpi_bd_mix_f（常规逐位一致，非有限回落 0）。
             pt::mix(col.divider(), pt::mix(tint, col.accent, 0.35), v622_kpi_bd_mix_f(dark, hv)),
@@ -3367,7 +3368,7 @@ fn micro_tile(ui: &mut Ui, col: &Colors, tint: Color32, width: f32, add: impl Fn
     ) {
         back.push(s);
     }
-    if hv > 0.004 {
+    if hv > v642_hover_eps_f(dark) {
         // v0.2.606：卡片悬停左上强调色余光混比走纯函数 v606_card_hover_corner_f（常规逐位一致，非有限回落 0）。
         if let Some(s) = glass_corner_grad(r, cr, tint, v606_card_hover_corner_f(dark, hv)) {
             back.push(s);
@@ -3940,7 +3941,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
             color: col.shadow_ink(if dark { 30 } else { 9 }),
         };
         let mut back: Vec<egui::Shape> = vec![egui::Shape::Rect(sh.as_shape(r, 10))];
-        if hv > 0.004 {
+        if hv > v642_hover_eps_f(dark) {
             let gl = egui::Shadow {
                 offset: [0, 1],
                 blur: 7,
@@ -3954,7 +3955,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
         // v0.2.618：设置行悬停淡染底 alpha 走纯函数 v618_row_hover_wash_f（常规逐位一致，非有限回落 0）。
         p.rect_filled(r, CornerRadius::same(10), pt::a(col.accent, v618_row_hover_wash_f(dark, hv)));
     }
-    if hv > 0.004 {
+    if hv > v642_hover_eps_f(dark) {
         let p = ui.painter();
         p.rect(
             r,
@@ -4030,7 +4031,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     // v0.2.502：开关行悬停时行底淡染强调色 + 顶部柔光，作为「整行可点」的玻璃态反馈。
     let tv_hv = ui.ctx().animate_bool_with_time(resp.id.with("tghov"), resp.hovered() || pressed, 0.12);
     let wash_r = rect.expand2(Vec2::new(6.0, 2.0));
-    if tv_hv > 0.004 {
+    if tv_hv > v642_hover_eps_f(col.dark) {
         let wp = ui.painter();
         // v0.2.627：开关行（toggle）悬停淡染强调色混比 alpha 走纯函数 v627_toggle_wash_f（常规逐位一致，非有限回落 0；旧内联 `(if col.dark { 0.075 } else { 0.048 }) * tv_hv`）。
         wp.rect_filled(wash_r, CornerRadius::same(8), pt::a(col.accent, v627_toggle_wash_f(col.dark, tv_hv)));
@@ -4043,10 +4044,10 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
     let base = pt::mix(off, col.accent, t);
     // v0.2.512：开关轨道悬停提亮与标签淡染都随既有 tv_hv 缓动，不再瞬切（不新增 Id / 不常驻重绘）。
-    let fill = if tv_hv > 0.004 { pt::mix(base, col.accent, (if *on { 0.22 } else { 0.30 }) * tv_hv) } else { base };
+    let fill = if tv_hv > v642_hover_eps_f(col.dark) { pt::mix(base, col.accent, (if *on { 0.22 } else { 0.30 }) * tv_hv) } else { base };
     // v0.2.513：按下时轨道向 ink 轻压一档，松手即回（不新增 Id）。
     // v0.2.516：压暗强度随 tprs 缓动，避免按住 / 松开瞬间轨道亮度跳变。
-    let fill = if tprs > 0.004 { pt::mix(fill, col.ink, (v640_surface_ink_mix2_f(col.dark)) * tprs) } else { fill };
+    let fill = if tprs > v642_hover_eps_f(col.dark) { pt::mix(fill, col.ink, (v640_surface_ink_mix2_f(col.dark)) * tprs) } else { fill };
     // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
     // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
     pt::shadow(p, track, 10, [0, 1], 3, col.shadow_ink(if col.dark { 46 } else { 16 }));
@@ -4065,7 +4066,7 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     p.circle_filled(c, 7.0, Color32::WHITE);
     p.circle_stroke(c, 7.0, Stroke::new(1.0, pt::a(col.accent, 0.30 * t)));
     let ty = rect.center().y - galley.size().y / 2.0;
-    let lcol = if tv_hv > 0.004 { pt::mix(col.ink, col.accent, 0.35 * tv_hv) } else { col.ink };
+    let lcol = if tv_hv > v642_hover_eps_f(col.dark) { pt::mix(col.ink, col.accent, 0.35 * tv_hv) } else { col.ink };
     p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, lcol);
     (changed, resp)
 }
@@ -4166,7 +4167,7 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
         let cy = rr.center().y;
         // v0.2.524：按住规格行也计入悬停缓动目标，点按不闪回常态。
         let hv = ui.ctx().animate_bool_with_time(rresp.id.with("sphov"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
-        let hov = hv > 0.004;
+        let hov = hv > v642_hover_eps_f(dark);
         if hov {
             let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
             p.rect_filled(
@@ -4260,7 +4261,7 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
         pt::mix(if dark { col.elevated } else { col.surface }, col.surface_hi(), if dark { 0.35_f32 } else { 0.82_f32 }),
         Stroke::new(
             1.0,
-            if hv > 0.004 {
+            if hv > v642_hover_eps_f(dark) {
                 pt::a(pt::mix(col.divider(), col.accent, 0.58 * hv), 0.72 + 0.24 * hv)
             } else {
                 pt::a(col.divider(), 0.72)
@@ -4929,24 +4930,24 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         let base_bg = if dark { col.elevated } else { col.surface };
         let bg = if !enable {
             pt::a(col.muted, if dark { 0.06 } else { 0.04 })
-        } else if hv > 0.004 || prs > 0.004 {
+        } else if hv > v642_hover_eps_f(dark) || prs > v642_hover_eps_f(dark) {
             // v0.2.513：按下态并入 hv 缓动（旧版 held 瞬切到 col.hover 且松手硬跳回），按住时底/描边/字色与悬停同一节奏；
             // 同时仍保持 enabled / 既有 Id / 子盐 phov 语义不变。
             let b = pt::mix(base_bg, col.hover(), hv);
-            if prs > 0.004 { pt::mix(b, col.ink, (if dark { 0.10 } else { 0.055 }) * prs) } else { b }
+            if prs > v642_hover_eps_f(dark) { pt::mix(b, col.ink, (if dark { 0.10 } else { 0.055 }) * prs) } else { b }
         } else {
             base_bg
         };
         let bd = if !enable {
             pt::a(col.border, 0.55)
-        } else if hv > 0.004 {
+        } else if hv > v642_hover_eps_f(dark) {
             pt::a(pt::mix(col.border, col.accent, 0.55 * hv), 0.95)
         } else {
             pt::a(col.border, 0.95)
         };
         // v0.2.460：分页按键加三态投影、顶部高光与悬停强调色柔光。
         if enable {
-            if hv > 0.004 {
+            if hv > v642_hover_eps_f(dark) {
                 // 按住时压低强调色外晕，与底/顶缘高光一起呈现「按下沉一点」的反馈。
                 // v0.2.611：分页按键悬停 / 按住强调色柔光 alpha 走纯函数 v611_pager_glow_f（常规逐位一致，非有限回落 0；旧内联 `(if dark { 0.26 } else { 0.16 }) * hv * (1.0 - 0.55 * prs)`）。
                 pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, v611_pager_glow_f(dark, hv, prs)));
@@ -5214,7 +5215,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     let rest_bg = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     let bg = if focused {
         if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
-    } else if hh > 0.004 {
+    } else if hh > v642_hover_eps_f(dark) {
         pt::mix(rest_bg, col.hover(), hh)
     } else {
         rest_bg
@@ -5229,7 +5230,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     let bd_a = if dark { 0.86 } else { 0.90 };
     let bd = if focused {
         pt::a(col.accent, 0.78)
-    } else if hh > 0.004 {
+    } else if hh > v642_hover_eps_f(dark) {
         pt::a(pt::mix(col.border, col.accent, 0.42 * hh), bd_a + 0.10 * hh)
     } else {
         rest_bd
@@ -5249,7 +5250,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     }
     // v0.2.510：底缘渐隐强调受光线（聚焦 / 悬停淡入比例，中段亮两端隐），搜索框与下拉控件共享同一玻璃底面语言。
     {
-        let ga = if focused { if dark { 0.46 } else { 0.34 } } else if hh > 0.004 { (if dark { 0.26 } else { 0.18 }) * hh } else { 0.0 };
+        let ga = if focused { if dark { 0.46 } else { 0.34 } } else if hh > v642_hover_eps_f(dark) { (if dark { 0.26 } else { 0.18 }) * hh } else { 0.0 };
         if ga > 0.0 && rect.width() > 36.0 {
             let x0 = rect.min.x + 12.0;
             let x1 = rect.max.x - 12.0;
@@ -5306,7 +5307,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
         // v0.2.515：按住加深改 80ms 短缓动（沿用响应 Id 子盐 sbprs，与分页键 pprs 同节奏），松手平滑回弹、不留瞬跳；仅过渡期重绘。
         let prs = cresp.is_pointer_button_down_on() && cresp.hovered();
         let cprs = ui.ctx().animate_bool_with_time(cresp.id.with("sbprs"), prs, 0.08);
-        if chv > 0.004 {
+        if chv > v642_hover_eps_f(dark) {
             // 按住时圆底略深一档（同样带缓动），点按反馈更明确；圆底与叉号在深浅主题下均以 ink 混色，不依赖背景亮度。
             // 深色主题 ink 偏亮，Hover 圆底 base alpha 略降一档，避免 × 周围出现一块亮斑。
             let base_a = if dark { 0.30 } else { 0.353 };
@@ -5343,9 +5344,9 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     let rest_bg = if dark { pt::mix(col.elevated, col.ink, 0.045) } else { col.surface };
     let bg = if focused {
         if dark { pt::mix(col.elevated, col.accent, 0.05) } else { pt::mix(col.surface, col.accent, 0.025) }
-    } else if hh > 0.004 || ti_prs > 0.004 {
+    } else if hh > v642_hover_eps_f(dark) || ti_prs > v642_hover_eps_f(dark) {
         let b = pt::mix(rest_bg, col.hover(), hh);
-        if ti_prs > 0.004 { pt::mix(b, col.ink, (if dark { 0.07 } else { 0.04 }) * ti_prs) } else { b }
+        if ti_prs > v642_hover_eps_f(dark) { pt::mix(b, col.ink, (if dark { 0.07 } else { 0.04 }) * ti_prs) } else { b }
     } else {
         rest_bg
     };
@@ -5359,7 +5360,7 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     let bd_a = if dark { 0.86 } else { 0.90 };
     let bd = if focused {
         pt::a(col.accent, 0.78)
-    } else if hh > 0.004 {
+    } else if hh > v642_hover_eps_f(dark) {
         pt::a(pt::mix(col.border, col.accent, 0.42 * hh), bd_a + 0.10 * hh)
     } else {
         rest_bd
@@ -5369,7 +5370,7 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     chip_lit(&p, rect, 9, dark);
     // v0.2.510：聚焦 / 悬停时底缘补一条渐隐强调色受光线（中段亮、两端隐），与搜索框 / 下拉控件底缘语言统一。
     {
-        let ga = if focused { if dark { 0.50 } else { 0.38 } } else if hh > 0.004 { (if dark { 0.30 } else { 0.22 }) * hh } else { 0.0 };
+        let ga = if focused { if dark { 0.50 } else { 0.38 } } else if hh > v642_hover_eps_f(dark) { (if dark { 0.30 } else { 0.22 }) * hh } else { 0.0 };
         if ga > 0.0 && rect.width() > 24.0 {
             let x0 = rect.min.x + 8.0;
             let x1 = rect.max.x - 8.0;
@@ -5455,7 +5456,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
         let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
         ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, rest_bd), StrokeKind::Inside);
     }
-    if foc > 0.004 {
+    if foc > v642_hover_eps_f(dark) {
         // 光晕强度随 foc 淡入，模糊半径同时从 3 → 11 展开，避免失焦瞬间外扩阴影硬缩。
         let gl = egui::Shadow {
             offset: [0, 1],
@@ -5487,7 +5488,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
     // v0.2.526：聚焦期间把悬停反馈按 (1 - foc) 淡出，聚焦成功时不再与聚焦描边叠加成双重强调边。
     let hov = ui.rect_contains_pointer(fr) || resp.is_pointer_button_down_on();
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("tahov"), hov, 0.12) * (1.0 - foc);
-    if hv > 0.004 {
+    if hv > v642_hover_eps_f(dark) {
         // v0.2.517：同搜索框 / 单行输入框，悬停描边先混色再赋 alpha，修正 pt::mix 丢透明度（浅色悬停不再瞬跳实色）。
         // v0.2.613：悬停描边 alpha 偏置走纯函数 v613_ta_hov_bd_a（常规逐位一致，非有限回落 0）。
         let bd_c = pt::a(pt::mix(col.border, col.accent, 0.42 * hv), v613_ta_hov_bd_a(dark, hv));
@@ -5580,7 +5581,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // v0.2.512：按住瞬间（held）在悬停底上再叠一档极淡强调色，点按反馈更明确；松手即回。
     let fill = if open {
         col.accent_soft(if dark { 40 } else { 26 })
-    } else if dhv > 0.004 {
+    } else if dhv > v642_hover_eps_f(dark) {
         // v0.2.513：旧版把带 alpha 的 accent_soft 丢进不透明混色器（pt::mix），按住时底变不透明纯色且丢掉 0.45 混比。
         // v0.2.514：复核发现外层 pt::mix 仍会丢弃 alpha（上轮修复实际未改变输出，按住时 = hover 向 accent 硬混 0.45，偏重）；
         // 改为全程在「不透明色」上按 accent_soft 的真实透明度（深 56/255、浅 40/255）把强调色混进 hover 底，再随 dhv 缓动，
@@ -5597,7 +5598,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     pt::shadow(&p, rect, 9, [0, 1], 3, col.shadow_ink(if dark { 44 } else { 14 }));
     // v0.2.499：开 / 悬停时加一层强调色外发光，控件状态更立体。
     // v0.2.511：外发光强度随缓动变量 dact 过渡，收起时平滑淡出。
-    if dact > 0.004 {
+    if dact > v642_hover_eps_f(dark) {
         let ga = if open { if dark { 0.26 } else { 0.16 } } else { if dark { 0.14 } else { 0.08 } };
         pt::glow(&p, rect, 9, col.accent, ga * dact, 10);
     }
@@ -5613,7 +5614,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     };
     let bd_light_base = if selected > 0 { pt::mix(col.border, col.accent, 0.34) } else { col.border };
     let bd = if dark {
-        if dact > 0.004 { pt::mix(bd_dark_base, col.accent, dact) } else { bd_dark_base }
+        if dact > v642_hover_eps_f(dark) { pt::mix(bd_dark_base, col.accent, dact) } else { bd_dark_base }
     } else {
         pt::a(pt::mix(bd_light_base, col.accent, dact), 0.90 - 0.28 * dact)
     };
@@ -5629,7 +5630,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(rect.min.x + 6.0, rect.max.y - 1.5), Vec2::new((xm - rect.min.x - 6.0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.5), Vec2::new((rect.max.x - 6.0 - xm).max(1.0), 1.0)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
     }
-    if dopen > 0.004 {
+    if dopen > v642_hover_eps_f(dark) {
         p.hline(egui::Rangef::new(rect.min.x + 9.0, rect.max.x - 9.0), rect.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.32 * dopen)));
     }
     let cur = selected.min(options.len().saturating_sub(1));
@@ -5650,7 +5651,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let cy = rect.center().y;
     let ac_base = if selected > 0 { pt::mix(col.muted, col.accent, if dark { 0.55 } else { 0.40 }) } else { col.muted };
     // v0.2.511：箭头字色随 dact 缓动（悬停向 ink 提亮、展开转强调色），不再瞬切。
-    let ac = if dact > 0.004 {
+    let ac = if dact > v642_hover_eps_f(dark) {
         let act_c = if open { col.accent } else { pt::mix(col.muted, col.ink, 0.5) };
         pt::mix(ac_base, act_c, dact)
     } else {
@@ -5716,7 +5717,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                     pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
                     pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 86 })));
                     pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
-                } else if rh > 0.004 {
+                } else if rh > v642_hover_eps_f(dark) {
                     pp.rect_filled(rr, CornerRadius::same(8), pt::a(col.accent, (if dark { 0.085 } else { 0.055 }) * rh));
                     pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, (if dark { 0.24 } else { 0.16 }) * rh)), StrokeKind::Inside);
                     // v0.2.599：选项行悬停顶部高光 alpha 走纯函数 v599_dd_hl_a（常规逐位一致，饱和转换口径不变）。
@@ -6132,7 +6133,7 @@ fn v603_btn_primary_amb_a(dark: bool, hv: f32) -> u8 {
         // v0.2.603：非有限入参显式回落 0。
         return 0;
     }
-    let base = if dark { 0.30_f32 } else { 0.20_f32 };
+    let base = v642_btn_primary_amb_base_f(dark);
     // v0.2.603：沿用旧内联左结合 (base * hv) * 255.0，有限常规与旧式逐位一致。
     let v = (base * hv) * 255.0_f32;
     if !v.is_finite() {
@@ -7993,7 +7994,7 @@ impl NativeApp {
                                         cr.min.y + 1.0,
                                         Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
                                     );
-                                    if chv > 0.004 {
+                                    if chv > v642_hover_eps_f(col.dark) {
                                         // v0.2.600：模型芯片悬停柔光 alpha 走纯函数 v600_glow_f（f32 混比，常规逐位一致）。
                                         pt::glow(cp, cr, 7, info, v600_glow_f(col.dark, 0.26, 0.16, chv), 7);
                                         cp.rect(
@@ -8294,7 +8295,7 @@ impl NativeApp {
                         let row_r = row_frame.response.rect;
                         let row_hov = ui.ctx().pointer_hover_pos().map(|pp| row_r.contains(pp)).unwrap_or(false);
                         let rhv = ui.ctx().animate_bool_with_time(row_frame.response.id.with("sub_acct_hov"), row_hov, 0.12);
-                        if rhv > 0.004 {
+                        if rhv > v642_hover_eps_f(col.dark) {
                             let rc = if relog { col.bad() } else { col.accent };
                             let rp = ui.painter();
                             // v0.2.600：账号行悬停柔光 alpha 走纯函数 v600_glow_pair_f（f32 混比，常规逐位一致）。
@@ -10703,7 +10704,7 @@ impl NativeApp {
                         // v0.2.502：悬停淡染 / 顶部受光 / 左侧刻度改为 120ms 缓动，刻度加柔光晕（静止不重绘）。
                         // v0.2.524：按住行也计入悬停缓动目标，按来源统计行点按不闪回常态。
                         let bhv = ui.ctx().animate_bool_with_time(resp.id.with("byp_hov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
-                        if bhv > 0.004 {
+                        if bhv > v642_hover_eps_f(col.dark) {
                             let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
                             p.rect_filled(
                                 bg_r,
@@ -10753,7 +10754,7 @@ impl NativeApp {
                             p.circle_filled(dot, 1.5, Color32::from_white_alpha(if col.dark { 190 } else { 220 }));
                         }
                         // v0.2.509：悬停行变为最明显的一条时，条尾光点外晕略强化（按 bhv 缓动），与行底 / 刻度共同指示当前行。
-                        if w > 8.0 && bhv > 0.004 {
+                        if w > 8.0 && bhv > v642_hover_eps_f(col.dark) {
                             let dot2 = Pos2::new(bar.max.x - 2.4, bar.center().y);
                             p.circle_filled(dot2, 3.0 + 1.6 * bhv, pt::a(col.accent, 0.20 * bhv));
                         }
@@ -11223,7 +11224,7 @@ impl NativeApp {
                                 hp.set(slot, egui::Shape::Vec(fx));
                             }
                         }
-                        if hv > 0.004 {
+                        if hv > v642_hover_eps_f(col.dark) {
                             let gl = egui::Shadow {
                                 offset: [0, 2],
                                 blur: 12,
@@ -11234,7 +11235,7 @@ impl NativeApp {
                             hp.add(egui::Shape::Rect(gl.as_shape(card_r, 12)));
                         }
                     }
-                    if hv > 0.004 {
+                    if hv > v642_hover_eps_f(col.dark) {
                         // v0.2.502：悬停内描边与顶部受光线改为随 hv 缓动，并叠一条顶部强调渐隐线贯穿卡片上沿。
                         let hp = ui.painter();
                         hp.rect(
@@ -11384,7 +11385,7 @@ impl NativeApp {
                                 hp.set(slot, egui::Shape::Vec(fx));
                             }
                         }
-                        if hv > 0.004 {
+                        if hv > v642_hover_eps_f(col.dark) {
                             let gl = egui::Shadow {
                                 offset: [0, 2],
                                 blur: 12,
@@ -11395,7 +11396,7 @@ impl NativeApp {
                             hp.add(egui::Shape::Rect(gl.as_shape(card_r, 12)));
                         }
                     }
-                    if hv > 0.004 {
+                    if hv > v642_hover_eps_f(col.dark) {
                         // v0.2.502：悬停内描边 / 顶部受光线缓动 + 底部强调渐隐线，市场卡片悬停更有流光层次。
                         let hp = ui.painter();
                         hp.rect(
@@ -11584,13 +11585,13 @@ impl NativeApp {
                             // v0.2.526：主题卡片悬停反馈改 120ms 缓动（沿用响应 Id 子盐 thhv，不新增 Id）——
                             // 投影浮起 / 描边混色 / 表面淡染 / 外环 / 角标 / 状态文案同步过渡；选中态仍直接优先。
                             let hv = ui.ctx().animate_bool_with_time(resp.id.with("thhv"), (resp.hovered() || resp.is_pointer_button_down_on()) && !selected, 0.12);
-                            let hot = selected || hv > 0.004;
+                            let hot = selected || hv > v642_hover_eps_f(col.dark);
                             let dark_t = cc.dark;
                             // v0.2.446：三态投影 —— 常态微投影、悬停浮起投影、选中强调色光晕投影。
                             if selected {
                                 pt::shadow(p, rect, 12, [0, 5], 16, pt::a(cc.accent, if dark_t { 0.30 } else { 0.24 }));
                                 pt::shadow(p, rect, 12, [0, 1], 4, cc.shadow_ink(if dark_t { 60 } else { 20 }));
-                            } else if hv > 0.004 {
+                            } else if hv > v642_hover_eps_f(dark_t) {
                                 let sy = (1.0 + 2.0 * hv).round() as i8;
                                 // v0.2.599：主题预览卡悬停浮起投影模糊半径走纯函数 v599_theme_amb_blur（常规逐位一致，饱和转换口径不变）。
                                 let sb = v599_theme_amb_blur(hv);
@@ -11602,7 +11603,7 @@ impl NativeApp {
                             }
                             let border = if selected {
                                 cc.accent
-                            } else if hv > 0.004 {
+                            } else if hv > v642_hover_eps_f(dark_t) {
                                 pt::a(pt::mix(cc.border, cc.accent, 0.58 * hv), 0.94 + 0.06 * hv)
                             } else {
                                 pt::a(cc.border, 0.94)
@@ -11611,7 +11612,7 @@ impl NativeApp {
                             // 选中态：表面向强调色轻染 + 内侧高光，形成「抬起」的实体感。
                             if selected {
                                 p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, if dark_t { 0.07 } else { 0.04 }));
-                            } else if hv > 0.004 {
+                            } else if hv > v642_hover_eps_f(dark_t) {
                                 // v0.2.608：主题预览卡悬停表面强调色淡染 alpha 走纯函数 v608_theme_wash_f（常规逐位一致，非有限回落 0）。
                                 p.rect_filled(rect, CornerRadius::same(12), pt::a(cc.accent, v608_theme_wash_f(dark_t, hv)));
                             }
@@ -11641,7 +11642,7 @@ impl NativeApp {
                                     Stroke::new(1.5, pt::a(cc.accent, if dark_t { 0.30 } else { 0.22 })),
                                     egui::StrokeKind::Outside,
                                 );
-                            } else if hv > 0.004 {
+                            } else if hv > v642_hover_eps_f(dark_t) {
                                 // v0.2.608：主题预览卡悬停外环强调色 alpha 走纯函数 v608_theme_ring_f（常规逐位一致，非有限回落 0）。
                                 p.rect_stroke(
                                     rect.expand(1.5),
@@ -11717,12 +11718,12 @@ impl NativeApp {
                                 pt::tl(p, "当前主题", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, cc.accent);
                             } else {
                                 let dots_a = (1.0 - hv).clamp(0.0, 1.0);
-                                if dots_a > 0.004 {
+                                if dots_a > v642_hover_eps_f(dark_t) {
                                     for (j, c) in [cc.accent, cc.ok(), cc.warn(), cc.bad()].iter().enumerate() {
                                         p.circle_filled(Pos2::new(rect.min.x + 60.0 + j as f32 * 11.0, rect.min.y + 42.0), 3.0, pt::a(*c, dots_a));
                                     }
                                 }
-                                if hv > 0.004 {
+                                if hv > v642_hover_eps_f(dark_t) {
                                     pt::tl(p, "点击切换", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, pt::a(cc.muted, hv));
                                 }
                             }
@@ -12139,7 +12140,7 @@ impl NativeApp {
                             let rp = ui.painter().clone();
                             // v0.2.524：按住行也计入悬停缓动目标，失败排行点按不闪回常态。
                             let hv = ui.ctx().animate_bool_with_time(rresp.id.with("rfr_hov"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
-                            if hv > 0.004 {
+                            if hv > v642_hover_eps_f(dark_r) {
                                 // v0.2.506：深色主题行悬停淡染略提（0.085→0.11），暗底上更能看清当前指向行。
                                 rp.rect_filled(rr, CornerRadius::same(6), pt::a(col.bad(), (if dark_r { 0.11 } else { 0.050 }) * hv));
                                 pt::top_hl(&rp, rr, 6, dark_r, 0.55 * hv);
@@ -12413,7 +12414,7 @@ impl NativeApp {
                             // v0.2.502：行悬停淡染 / 刻度 / 顶部高光 / 发丝线改 120ms 缓动，与 spec_rows 同步。
                             // v0.2.524：按住系统信息行也计入悬停缓动目标，与 spec_rows 同口径。
                             let hv = ui.ctx().animate_bool_with_time(resp.id.with("sf_hov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
-                            let hov = hv > 0.004;
+                            let hov = hv > v642_hover_eps_f(dark_r);
                             if hov {
                                 let bg_r = Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0));
                                 p.rect_filled(
@@ -13017,7 +13018,7 @@ impl NativeApp {
                                     let er = ex_resp.response.rect;
                                     // v0.2.524：按住例外卡片也计入悬停缓动目标，点按瞬间强调描边不闪回。
                                     let ehv = ui.ctx().animate_bool_with_time(ex_resp.response.id.with("ex_hov"), ex_resp.response.hovered() || ex_resp.response.is_pointer_button_down_on(), 0.12);
-                                    if ehv > 0.004 {
+                                    if ehv > v642_hover_eps_f(dark) {
                                         let ep = ui.painter();
                                         ep.rect(er, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.42 * ehv)), StrokeKind::Inside);
                                         ep.rect_filled(Rect::from_min_size(Pos2::new(er.min.x, er.min.y + 5.0), Vec2::new(2.5, v574_row_bar_h(er.height()))), CornerRadius::same(1), pt::a(col.accent, ehv));
@@ -13331,7 +13332,19 @@ fn v641_stroke_soft_a(dark: bool) -> f32 {
 fn v641_stroke_mid_a(dark: bool) -> f32 {
     if dark { 0.30_f32 } else { 0.20_f32 }
 }
+/// v0.2.642：悬停 / 按压缓动尚未起量阈值（f32，作为 `... > ...` 的比较阈值，50 行 52 处调用）——
+/// 深色 0.004 / 浅色 0.004（两主题同值，无缓动），按旧内联 `> 0.004` 逐位一致
+/// （to_bits：dark=true → 0x3b83_126f；dark=false → 0x3b83_126f）。入参仅 bool，无非有限输入。
+fn v642_hover_eps_f(dark: bool) -> f32 {
+    if dark { 0.004_f32 } else { 0.004_f32 }
+}
 
+/// v0.2.642：主操作按钮悬停落影 alpha 基底（f32，作为 `v603_btn_primary_amb_a` 的 base 入参，1 处调用）——
+/// 深色 0.30 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.30 } else { 0.20 }` 逐位一致
+/// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
+fn v642_btn_primary_amb_base_f(dark: bool) -> f32 {
+    if dark { 0.30_f32 } else { 0.20_f32 }
+}
 
 #[cfg(test)]
 mod tests {
@@ -16861,5 +16874,25 @@ mod tests {
         assert!(v641_stroke_soft_a(false).is_finite());
         assert!(v641_stroke_mid_a(true).is_finite());
         assert!(v641_stroke_mid_a(false).is_finite());
+
+    #[test]
+    fn v642_hover_and_btn_amb_f_branches() {
+        use super::{v642_btn_primary_amb_base_f, v642_hover_eps_f};
+        // v0.2.642：悬停起量阈值，与旧内联 > 0.004 逐位一致（to_bits）。
+        assert_eq!(v642_hover_eps_f(true).to_bits(), 0x3b83_126f);
+        assert_eq!(v642_hover_eps_f(false).to_bits(), 0x3b83_126f);
+        // v0.2.642：主按钮悬停落影 alpha 基底，与旧内联 if dark { 0.30 } else { 0.20 } 逐位一致（to_bits）。
+        assert_eq!(v642_btn_primary_amb_base_f(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v642_btn_primary_amb_base_f(false).to_bits(), 0x3e4c_cccd);
+        for &dark in &[true, false] {
+            assert_eq!(v642_hover_eps_f(dark).to_bits(), 0.004_f32.to_bits());
+            let old_base = if dark { 0.30_f32 } else { 0.20_f32 };
+            assert_eq!(v642_btn_primary_amb_base_f(dark).to_bits(), old_base.to_bits());
+        }
+        assert!(v642_hover_eps_f(true).is_finite());
+        assert!(v642_hover_eps_f(false).is_finite());
+        assert!(v642_btn_primary_amb_base_f(true).is_finite());
+        assert!(v642_btn_primary_amb_base_f(false).is_finite());
+    }
     }
 }

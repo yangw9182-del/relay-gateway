@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.642：图表第一百四十六轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 柱状图非峰值柱柔光底透明度（短柱 / 常规两档）与富空态图标底板强调色柔光透明度抽成纯函数 v642_soft_glow_a（vbar 非峰值柱 g_base 1 处 + empty_state_rich 底板 pt::glow 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.30 } else { 0.18 }`（强档）与 `if dark { 0.22 } else { 0.13 }`（常规档）：强档深 0.30（0x3e99_999a）/ 浅 0.18（0x3e38_51ec），常规档深 0.22（0x3e61_47ae）/ 浅 0.13（0x3e05_1eb8）；
+//!   峰值柱仍走 v641_vbar_peak_glow_a（复核仍在原位、调用点未变）；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v642_soft_glow_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 186 -> 187。
 //! v0.2.641：图表第一百四十五轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 柱状图峰值柱柔光底透明度 / 双线成功率面积填充基透明度抽成纯函数 v641_vbar_peak_glow_a（vbar 峰值柱 g_base 与 line_chart2 成功率曲线 area_gradient 基透明度各 1 处，共 2 处调用点），替换旧内联
 //!   `if dark { 0.36 } else { 0.22 }`：深色恒 0.36（0x3eb8_51ec）、浅色恒 0.22（0x3e61_47ae）（分别用于 pt::glow 透明度与 pt::a(okc, a)，逐位一致）；
@@ -2633,7 +2638,8 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let c_top = pt::mix(base_c, Color32::WHITE, if dark { if is_peak { 0.30 } else if short { 0.30 } else { 0.20 } } else { if is_peak { 0.12 } else if short { 0.10 } else { 0.06 } });
             let c_mid = pt::mix(base_c, col.surface, v638_grid_end_a(dark));
             let c_bot = pt::mix(base_c, col.surface, if dark { if short { 0.26 / dboost } else { 0.52 } } else { if short { 0.42 } else { 0.62 } });
-            let g_base = if is_peak { v641_vbar_peak_glow_a(dark) } else if short { if dark { 0.30 } else { 0.18 } } else { if dark { 0.22 } else { 0.13 } };
+            // v0.2.642：非峰值柱柔光底透明度走纯函数 v642_soft_glow_a（强档 / 常规档，逐位一致）。
+            let g_base = if is_peak { v641_vbar_peak_glow_a(dark) } else { v642_soft_glow_a(dark, short) };
             let g_hov = if dark { 0.50 } else { 0.32 };
             let glow_a = if dimmed { 0.10 + (g_hov - 0.10) * hv } else { g_base + (g_hov - g_base) * hv };
             pt::glow(p, br, cr.nw, base_c, glow_a, if is_hov || hv > 0.3 { 10 } else { 7 });
@@ -5947,6 +5953,21 @@ fn v641_vbar_peak_glow_a(dark: bool) -> f32 {
     if dark { 0.36f32 } else { 0.22f32 }
 }
 
+/// v0.2.642：柱状图非峰值柱柔光底透明度（短柱强档 / 常规档）与富空态图标底板强调色柔光透明度（纯逻辑，便于单测）——
+/// 强档深 0.30（0x3e99_999a）、浅 0.18（0x3e38_51ec）；常规档深 0.22（0x3e61_47ae）、浅 0.13（0x3e05_1eb8），
+/// 与旧内联 `if dark { 0.30 } else { 0.18 }` / `if dark { 0.22 } else { 0.13 }` 逐位一致；
+/// 用于 vbar 非峰值柱 g_base（pt::glow）与 empty_state_rich 底板 pt::glow；无浮点输入、无退化分支；
+/// 常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v642_soft_glow_a(dark: bool, strong: bool) -> f32 {
+    if strong {
+        if dark { 0.30f32 } else { 0.18f32 }
+    } else if dark {
+        0.22f32
+    } else {
+        0.13f32
+    }
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6035,7 +6056,8 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let tile = Rect::from_center_size(Pos2::new(cx, top + 21.0), Vec2::splat(tile_sz));
     // v0.2.592：底板圆角走纯函数 v592_empty_tile_cr（常规有限输入逐位一致；非有限 / 负值回落 4）。
     let tile_cr = v592_empty_tile_cr(tile_sz);
-    pt::glow(p, tile, tile_cr, col.accent, if dark { 0.30 } else { 0.18 }, 14);
+    // v0.2.642：底板强调色柔光透明度走纯函数 v642_soft_glow_a 强档（逐位一致）。
+    pt::glow(p, tile, tile_cr, col.accent, v642_soft_glow_a(dark, true), 14);
     pt::shadow(p, tile, tile_cr, [0, 3], 8, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.12 }));
     pt::grad_rect_v(p, tile.shrink(0.5), pt::a(col.accent, if dark { 0.22 } else { 0.13 }), pt::a(col.accent, if dark { 0.10 } else { 0.06 }));
     p.rect_stroke(tile, CornerRadius::same(tile_cr), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.30 })), StrokeKind::Inside);
@@ -10773,5 +10795,42 @@ mod tests {
             assert_eq!(v641_vbar_peak_glow_a(false).to_bits(), 0x3e61_47ae);
         }
         assert_eq!(v641_vbar_peak_glow_a(false), v641_vbar_peak_glow_a(false));
+    }
+
+    // ---- v0.2.642：柱状图非峰值柱 / 富空态底板柔光透明度抽离 v642_soft_glow_a ----
+    #[test]
+    fn v642_soft_glow_a_branches() {
+        use super::v642_soft_glow_a;
+        assert_eq!(v642_soft_glow_a(true, true).to_bits(), 0x3e99_999a);
+        assert_eq!(v642_soft_glow_a(false, true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v642_soft_glow_a(true, false).to_bits(), 0x3e61_47ae);
+        assert_eq!(v642_soft_glow_a(false, false).to_bits(), 0x3e05_1eb8);
+        for dark in [true, false] {
+            for strong in [true, false] {
+                assert!(v642_soft_glow_a(dark, strong).is_finite());
+                assert!(v642_soft_glow_a(dark, strong) > 0.0 && v642_soft_glow_a(dark, strong) <= 1.0);
+            }
+        }
+        for dark in [true, false] {
+            for strong in [true, false] {
+                let old: f32 = if strong {
+                    if dark { 0.30 } else { 0.18 }
+                } else if dark {
+                    0.22
+                } else {
+                    0.13
+                };
+                assert_eq!(v642_soft_glow_a(dark, strong).to_bits(), old.to_bits());
+                assert_eq!(v642_soft_glow_a(dark, strong).to_bits(), v642_soft_glow_a(dark, strong).to_bits());
+            }
+        }
+        for _ in 0..3 {
+            assert_eq!(v642_soft_glow_a(true, true).to_bits(), 0x3e99_999a);
+            assert_eq!(v642_soft_glow_a(false, true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v642_soft_glow_a(true, false).to_bits(), 0x3e61_47ae);
+            assert_eq!(v642_soft_glow_a(false, false).to_bits(), 0x3e05_1eb8);
+        }
+        assert_eq!(v642_soft_glow_a(false, true), v642_soft_glow_a(false, true));
+        assert_eq!(v642_soft_glow_a(false, false), v642_soft_glow_a(false, false));
     }
 }

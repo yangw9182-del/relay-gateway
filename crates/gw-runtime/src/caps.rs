@@ -23,6 +23,10 @@
 //!
 //! v0.2.636：`Caps::for_model` 缓存命中判定 `hit.mtime == mtime && now.saturating_sub(hit.loaded_at) < CAPS_TTL`
 //! 抽成纯函数 `v636_caps_cache_fresh`（全 u64 域逐位一致，含时钟回拨/饱和边界）；单测 12 → 13。
+//!
+//! v0.2.642：`Caps::latency` 的非有限延迟归零 `if e.lat.is_finite() { e.lat } else { 0.0 }`
+//! 抽成纯函数 `v642_finite_lat(lat: f64) -> f64`（全 f64 域逐位一致，含 NaN/±Inf/±0/子正规数）；
+//! 单测 13 → 14。
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -198,8 +202,9 @@ impl Caps {
     }
     pub fn latency(&self, gid: &str) -> f64 {
         // v0.2.520：非有限延迟（NaN/±Inf）不直接外泄给排序/展示，按无数据 0.0 处理。
+        // v0.2.642：非有限归零改走纯函数 v642_finite_lat（逐位一致）。
         self.lookup(gid)
-            .map(|e| if e.lat.is_finite() { e.lat } else { 0.0 })
+            .map(|e| v642_finite_lat(e.lat))
             .unwrap_or(0.0)
     }
     pub fn is_ok(&self, gid: &str) -> bool {
@@ -218,6 +223,20 @@ fn v583_unknown_ratio_exceeds_half(unk: usize, n: usize) -> bool {
     }
     let ratio = (unk as f64) / (n as f64);
     ratio.is_finite() && ratio > 0.5
+}
+
+/// v0.2.642：延迟展示归一（纯函数，`Caps::latency` 内联 `if e.lat.is_finite() { e.lat } else { 0.0 }`）。
+///
+/// 与旧内联式逐位一致（含符号位）：
+/// - 有限值（含 `0.0`、`-0.0`、负数、子正规数、`f64::MAX`）原样返回，不做截断/夹紧；
+/// - 非有限值（`NaN`、`+Inf`、`-Inf`）统一返回 `+0.0`（位型 0x0000_0000_0000_0000）。
+/// 纯 `is_finite` 判定 + 常量返回，无算术、无溢出、无 panic；缺失组仍由调用方 `unwrap_or(0.0)` 处理。
+fn v642_finite_lat(lat: f64) -> f64 {
+    if lat.is_finite() {
+        lat
+    } else {
+        0.0
+    }
 }
 
 /// v0.2.636：`Caps::for_model` 缓存命中判定（纯函数，旧内联式
@@ -1063,5 +1082,61 @@ mod tests {
             }
         }
         assert_eq!(cases, 2 * 7 * 2 * 6);
+    }
+
+    // ---- v0.2.642：延迟展示归一纯函数 v642_finite_lat ----
+    #[test]
+    fn v642_finite_lat_branches_match_inline_and_bits() {
+        use super::v642_finite_lat;
+        // 有限值原样保留（按位型比对，含 -0.0 符号位保留、子正规数、f64::MAX/MIN）。
+        assert_eq!(v642_finite_lat(0.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(v642_finite_lat(-0.0).to_bits(), 0x8000_0000_0000_0000);
+        assert_eq!(v642_finite_lat(1.5).to_bits(), 1.5f64.to_bits());
+        assert_eq!(v642_finite_lat(3.5).to_bits(), 3.5f64.to_bits());
+        assert_eq!(v642_finite_lat(-2.25).to_bits(), (-2.25f64).to_bits());
+        assert_eq!(v642_finite_lat(5e-324).to_bits(), 0x0000_0000_0000_0001);
+        assert_eq!(v642_finite_lat(f64::MAX).to_bits(), f64::MAX.to_bits());
+        assert_eq!(v642_finite_lat(f64::MIN).to_bits(), f64::MIN.to_bits());
+        // 非有限值：NaN / +Inf / -Inf 一律归 +0.0（位型全 0）。
+        assert_eq!(v642_finite_lat(f64::NAN).to_bits(), 0u64);
+        assert_eq!(v642_finite_lat(-f64::NAN).to_bits(), 0u64);
+        assert_eq!(v642_finite_lat(f64::INFINITY).to_bits(), 0u64);
+        assert_eq!(v642_finite_lat(f64::NEG_INFINITY).to_bits(), 0u64);
+        // 逐值对照旧内联 `if e.lat.is_finite() { e.lat } else { 0.0 }`（按位型）。
+        let vals = [
+            0.0f64,
+            -0.0,
+            -2.25,
+            1.5,
+            3.5,
+            99.0,
+            5e-324,
+            -5e-324,
+            1.7976931348623157e308,
+            -1.7976931348623157e308,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut cases = 0usize;
+        for v in vals {
+            let old = if v.is_finite() { v } else { 0.0 };
+            assert_eq!(v642_finite_lat(v).to_bits(), old.to_bits(), "v={v}");
+            cases += 1;
+        }
+        assert_eq!(cases, 13);
+        // 入口 Caps::latency：缺失组 / 非有限延迟组 → 0.0；正常 ok 组仍返原值。
+        let mut c = Caps::default();
+        c.groups.insert(
+            "g".into(),
+            CapsEntry {
+                kind: CapsKind::Ok,
+                lat: f64::NAN,
+                code: 0,
+                err: String::new(),
+            },
+        );
+        assert_eq!(c.latency("g").to_bits(), 0u64);
+        assert_eq!(c.latency("missing").to_bits(), 0u64);
     }
 }
