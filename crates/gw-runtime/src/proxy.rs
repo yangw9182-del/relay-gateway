@@ -119,6 +119,13 @@
 //! `0` → 1，`1..=u32::MAX - 1`（含 `u32::MAX - 2` / `u32::MAX - 1`）原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
 //! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
 //! 新增单测 `v628_fail_streak_inc_branches`（`#[test]` L4207，函数 L4208），累计 44 -> 45。
+//! - v0.2.629：`ProxyPool::pick_for` 的绑定占用排除判定 `a.as_str() != account && v.1 > now`
+//! 抽成纯函数 `v629_bind_taken_by_other(a: &str, until: u64, account: &str, now: u64) -> bool`（定 L1520，调 L639，位于 `pick_for`（定 L629）内；
+//! 复核上一轮 `v628_fail_streak_inc` 现定 L1510、调 L722，`#[test]` 现 L4225 / 函数 L4226，`v627_source_scheme` 现定 L1498、调 L466、`#[test]` 现 L4183 / 函数 L4184，均未回退）；
+//! 绑定账号不等于 `account` 且 `until > now`（严格大于）才为 true；`a == account` 自身绑定（含空串同名）→ false，
+//! `until <= now`（恰等 / 已过期 / 0，含 `u64::MAX - 1, u64::MAX`）→ false；`until > now` 含 `u64::MAX` 且账号不同 → true；
+//! 纯 `&str` 精确比较（不 trim、不折叠大小写）+ `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v629_bind_taken_by_other_branches`（`#[test]` L4246，函数 L4247），累计 45 -> 46。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -628,7 +635,8 @@ impl ProxyPool {
         let taken: Vec<String> = {
             let b = self.binds.lock();
             b.iter()
-                .filter(|(a, v)| a.as_str() != account && v.1 > now)
+                // v0.2.629：他人占用判定走纯函数 v629_bind_taken_by_other（逐位一致）。
+                .filter(|(a, v)| v629_bind_taken_by_other(a.as_str(), v.1, account, now))
                 .map(|(_, v)| host_of(&v.0).to_string())
                 .collect()
         };
@@ -1502,6 +1510,16 @@ fn v627_source_scheme(name: &str) -> &'static str {
 fn v628_fail_streak_inc(streak: u32) -> u32 {
     // v0.2.628：连续失败计数饱和加 1，u32::MAX 保持不变。
     streak.saturating_add(1)
+}
+
+/// v0.2.629：`ProxyPool::pick_for` 的绑定占用排除判定 `a.as_str() != account && v.1 > now`
+/// 抽成纯函数：绑定账号不是当前账号且绑定截止时刻严格晚于 `now` 才算他人占用 → `true`。
+/// `a == account`（自身绑定，含空串同名）→ `false`；`until <= now`（恰等 / 已过期 / 0）→ `false`；
+/// `until > now`（含 `u64::MAX`）且 `a != account` → `true`；与旧内联式逐位一致；
+/// 纯 `&str` 比较 + `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径。
+fn v629_bind_taken_by_other(a: &str, until: u64, account: &str, now: u64) -> bool {
+    // v0.2.629：他人绑定且未过期才计入已占用出口。
+    a != account && until > now
 }
 
 fn now_secs() -> u64 {
@@ -4221,6 +4239,48 @@ mod tests {
         for streak in [0u32, 1, 2, 3, 4, 5, 41, 100_000, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
             let old = streak.saturating_add(1);
             assert_eq!(v628_fail_streak_inc(streak), old, "streak={streak}");
+        }
+    }
+
+    // ---- v0.2.629：pick_for 绑定占用排除判定抽离 v629_bind_taken_by_other ----
+    #[test]
+    fn v629_bind_taken_by_other_branches() {
+        use super::v629_bind_taken_by_other;
+
+        // 他人且未过期：true（含 until 极大值）。
+        assert!(v629_bind_taken_by_other("other", 101, "me", 100));
+        assert!(v629_bind_taken_by_other("other", 1, "me", 0));
+        assert!(v629_bind_taken_by_other("other", u64::MAX, "me", 0));
+        assert!(v629_bind_taken_by_other("other", u64::MAX, "me", u64::MAX - 1));
+        // 他人但恰等 / 已过期 / 0：false（严格大于 now）。
+        assert!(!v629_bind_taken_by_other("other", 100, "me", 100));
+        assert!(!v629_bind_taken_by_other("other", 99, "me", 100));
+        assert!(!v629_bind_taken_by_other("other", 0, "me", 0));
+        assert!(!v629_bind_taken_by_other("other", 0, "me", 1));
+        assert!(!v629_bind_taken_by_other("other", u64::MAX - 1, "me", u64::MAX));
+        // 自身账号即使未过期也不计入：false。
+        assert!(!v629_bind_taken_by_other("me", 101, "me", 100));
+        assert!(!v629_bind_taken_by_other("me", u64::MAX, "me", 0));
+        // 空串 / 大小写 / 空白精确比较，不 trim 不折叠。
+        assert!(v629_bind_taken_by_other("", 101, "me", 100));
+        assert!(!v629_bind_taken_by_other("", 101, "", 100));
+        assert!(v629_bind_taken_by_other("ME", 101, "me", 100));
+        assert!(v629_bind_taken_by_other(" me", 101, "me", 100));
+        // 逐例对照旧内联式。
+        for &(a, until, account, now) in &[
+            ("other", 101u64, "me", 100u64),
+            ("other", 100, "me", 100),
+            ("other", 99, "me", 100),
+            ("other", 0, "me", 0),
+            ("other", u64::MAX, "me", 0),
+            ("other", u64::MAX, "me", u64::MAX),
+            ("me", u64::MAX, "me", 0),
+            ("", 101, "me", 100),
+            ("", 101, "", 100),
+            ("ME", 101, "me", 100),
+        ] {
+            let old = a != account && until > now;
+            assert_eq!(v629_bind_taken_by_other(a, until, account, now), old, "a={a:?} until={until} account={account:?} now={now}");
         }
     }
 }

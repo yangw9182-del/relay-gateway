@@ -88,6 +88,7 @@
 //! - v0.2.626：低风险纯重构（1 处，2026-12-31）—— 最近调用（calls）成功行耗时芯片字色悬停向强调色轻靠混比（f32，作为 `pt::mix(col.ink, col.accent, ...)` 的混比入参）抽为纯函数 `v626_calls_time_mix_f`：固定基底 0.34 乘悬停缓动值 rhv，按旧内联 `0.34 * rhv` 逐位一致（to_bits：rhv=0.0 → 0x0000_0000；0.1 → 0x3d0b_4396；0.25 → 0x3dae_147b；0.5 → 0x3e2e_147b；0.7 → 0x3e73_b646；0.999 → 0x3ead_e7eb；1.0 → 0x3eae_147b；−0.0 保持旧式 0x8000_0000 符号位；有限极值 rhv=f32::MAX → 0x7eae_147a / rhv=f32::MIN → 0xfeae_147a，rhv=f32::MIN_POSITIVE → 0x002b_851f，乘积仍有限，逐位一致）；定义第 3475 行、调用点第 1478 行（1 处）、测试 `v626_calls_time_mix_f_branches` 第 6451 行（fn 第 6452 行）（mod tests 末尾，新增 1 个 #[test]：79 → 80）。常规有限输入逐位一致、退化输入有意加固：rhv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v625_donut_row_tick_f 现定义第 3454 行、调用点第 431 行、测试 `v625_donut_row_tick_f_branches` 第 6419 行（fn 第 6420 行），v624_donut_pct_mix_f 现定义第 3434 行、调用点第 470 行、测试第 6387/6388 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.627：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）选中态按压衰减系数 gk（f32，作为 `v610_fail_rose_glow_f(dark, fh, gk)` 与 `v597_hov_shadow_a(dark, fh, gk)` 的系数入参）抽为纯函数 `v627_fail_gk_f`：固定基底 1.0 减 0.70 乘按压缓动值 fprs，按旧内联 `1.0 - 0.70 * fprs` 逐位一致（to_bits：fprs=0.0 → 0x3f80_0000；0.1 → 0x3f6e_147b；0.25 → 0x3f53_3333；0.5 → 0x3f26_6666；0.7 → 0x3f02_8f5c；0.999 → 0x3e99_f55a；1.0 → 0x3e99_999a；fprs=−0.0 得旧式基底 0x3f80_0000 逐位一致；fprs=4.0 → 0xbfe6_6666；fprs=−1.0 → 0x3fd9_999a；有限极值 fprs=f32::MAX → 0xff33_3332 / fprs=f32::MIN → 0x7f33_3332，0.70×fprs 仍有限，逐位一致；fprs=f32::MIN_POSITIVE → 0x3f80_0000）；定义第 3502 行、调用点第 1175 行（1 处）、测试 `v627_fail_gk_f_branches` 第 6522 行（fn 第 6523 行）（mod tests 末尾，新增 1 个 #[test]：80 → 81）。常规有限输入逐位一致、退化输入有意加固：fprs、0.70×fprs 或差式非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 −∞，此处有意归 0）。复核上一轮 v626_calls_time_mix_f 现定义第 3479 行、调用点第 1482 行、测试第 6490/6491 行，v625_donut_row_tick_f 现定义第 3458 行、调用点第 433 行、测试第 6458/6459 行，v624_donut_pct_mix_f 现定义第 3438 行、调用点第 472 行、测试第 6426/6427 行，无回退。不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.628：低风险纯重构（1 处，2026-12-31）—— 最近调用（calls）失败行模型名字色向玫瑰强调色轻靠混比（f32，作为 `pt::mix(col.ink, Tone::Rose.c500(), ...)` 的混比入参）抽为纯函数 `v628_fail_name_mix_f`：深色 0.16 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.20 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e4c_cccd）；入参仅 bool，无非有限输入；定义第 3524 行、调用点第 1443 行（1 处）、测试 `v628_fail_name_mix_f_branches` 第 6554 行（fn 第 6555 行）（mod tests 末尾，新增 1 个 #[test]：81 → 82）。复核上一轮 v627_fail_gk_f 现定义第 3502 行、调用点第 1175 行、测试第 6522/6523 行，v626_calls_time_mix_f 现定义第 3479 行、调用点第 1482 行、测试第 6490/6491 行，v625_donut_row_tick_f 现定义第 3458 行、调用点第 433 行、测试第 6458/6459 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.629：低风险纯重构（1 处，2026-12-31）—— 概览链接（ovmods::extra::link）文字向墨色轻压混比（f32，作为 `pt::mix(..., col.ink, ...)` 的混比入参）抽为纯函数 `v629_link_text_press_f`：固定基底 0.22 乘按压缓动值 lprs，按旧内联 `0.22 * lprs` 逐位一致（to_bits：lprs=0.0 → 0x0000_0000；0.1 → 0x3cb4_3958；0.25 → 0x3d61_47ae；0.5 → 0x3de1_47ae；0.7 → 0x3e1d_b22d；0.999 → 0x3e61_0e02；1.0 → 0x3e61_47ae；−0.0 保持旧式 0x8000_0000 符号位；有限极值 lprs=f32::MAX → 0x7e61_47ad / lprs=f32::MIN → 0xfe61_47ad，lprs=f32::MIN_POSITIVE → 0x001c_28f6，乘积仍有限，逐位一致）；定义第 3535 行、调用点第 307 行（1 处）、测试 `v629_link_text_press_f_branches` 第 6591 行（fn 第 6592 行）（mod tests 末尾，新增 1 个 #[test]：82 → 83）。常规有限输入逐位一致、退化输入有意加固：lprs 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v628_fail_name_mix_f 现定义第 3525 行、调用点第 1444 行、测试第 6575/6576 行，v627_fail_gk_f 现定义第 3503 行、调用点第 1176 行、测试第 6543/6544 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -302,7 +303,8 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     }
     // 悬停时标题提亮并向强调色靠拢（按 hv 混色），字重保持稳定避免抖动。
     // v0.2.509：修正旧版在 hv=0.5 处目标色硬切（accent→ink）造成的亮度跳变，改为全程 `accent → ink` 连续混色。
-    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, pt::mix(pt::mix(col.accent, col.ink, hv), col.ink, 0.22 * lprs));
+    // v0.2.629：概览链接文字按压缩放混比走纯函数 v629_link_text_press_f（常规逐位一致，非有限回落 0；旧内联 `0.22 * lprs`）。
+    p.text(Pos2::new(lr.center().x, lr.center().y), Align2::CENTER_CENTER, label, f, pt::mix(pt::mix(col.accent, col.ink, hv), col.ink, v629_link_text_press_f(lprs)));
     resp.clicked()
 }
 
@@ -3525,6 +3527,26 @@ fn v628_fail_name_mix_f(dark: bool) -> f32 {
     if dark { 0.16_f32 } else { 0.20_f32 }
 }
 
+/// v0.2.629：概览链接（ovmods::extra::link）文字向墨色轻压混比（f32，作为 `pt::mix(..., col.ink, ...)` 的混比入参）——
+/// 固定基底 0.22 乘按压缓动值 lprs，按旧内联 `0.22 * lprs` 逐位一致
+/// （to_bits：lprs=0.0 → 0x0000_0000；lprs=0.1 → 0x3cb4_3958；lprs=0.25 → 0x3d61_47ae；lprs=0.5 → 0x3de1_47ae；
+/// lprs=0.7 → 0x3e1d_b22d；lprs=0.999 → 0x3e61_0e02；lprs=1.0 → 0x3e61_47ae；−0.0 保持旧式 0x8000_0000 符号位；
+/// 有限极值 lprs=f32::MAX → 0x7e61_47ad / lprs=f32::MIN → 0xfe61_47ad，lprs=f32::MIN_POSITIVE → 0x001c_28f6，乘积仍有限，逐位一致）。
+/// 常规有限输入逐位一致、退化输入有意加固：lprs 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。
+fn v629_link_text_press_f(lprs: f32) -> f32 {
+    if !lprs.is_finite() {
+        // v0.2.629：非有限入参显式回落 0.0。
+        return 0.0;
+    }
+    // v0.2.629：基底乘按压缓动值，与旧内联逐位一致。
+    let r = 0.22_f32 * lprs;
+    if !r.is_finite() {
+        // v0.2.629：乘积非有限回落 0.0。
+        return 0.0;
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6565,5 +6587,37 @@ mod tests {
         }
         assert!(v628_fail_name_mix_f(true).is_finite());
         assert!(v628_fail_name_mix_f(false).is_finite());
+    }
+
+    #[test]
+    fn v629_link_text_press_f_branches() {
+        use super::v629_link_text_press_f;
+        // v629_link_text_press_f：常规 [0, 1] 有限 lprs 与旧内联 `0.22 * lprs` 逐位一致（to_bits）。
+        assert_eq!(v629_link_text_press_f(0.0_f32).to_bits(), 0x0000_0000);
+        assert_eq!(v629_link_text_press_f(0.1_f32).to_bits(), 0x3cb4_3958);
+        assert_eq!(v629_link_text_press_f(0.25_f32).to_bits(), 0x3d61_47ae);
+        assert_eq!(v629_link_text_press_f(0.5_f32).to_bits(), 0x3de1_47ae);
+        assert_eq!(v629_link_text_press_f(0.7_f32).to_bits(), 0x3e1d_b22d);
+        assert_eq!(v629_link_text_press_f(0.999_f32).to_bits(), 0x3e61_0e02);
+        assert_eq!(v629_link_text_press_f(1.0_f32).to_bits(), 0x3e61_47ae);
+        // −0.0 入参：保持旧式 0x8000_0000 符号位。
+        assert_eq!(v629_link_text_press_f(-0.0).to_bits(), 0x8000_0000);
+        // 与旧内联逐位对照（有限常规输入）。
+        for &lprs in &[0.0_f32, -0.0, 0.1, 0.25, 0.5, 0.7, 0.999, 1.0] {
+            let old = 0.22_f32 * lprs;
+            assert_eq!(v629_link_text_press_f(lprs).to_bits(), old.to_bits());
+        }
+        // 超出 [0, 1] 的有限 lprs 与有限极值（乘积仍有限）：与旧式逐位一致。
+        assert_eq!(v629_link_text_press_f(4.0).to_bits(), 0x3f61_47ae);
+        assert_eq!(v629_link_text_press_f(-1.0).to_bits(), 0xbe61_47ae);
+        assert_eq!(v629_link_text_press_f(1e38).to_bits(), 0x7d84_685e);
+        assert_eq!(v629_link_text_press_f(-1e38).to_bits(), 0xfd84_685e);
+        assert_eq!(v629_link_text_press_f(f32::MAX).to_bits(), 0x7e61_47ad);
+        assert_eq!(v629_link_text_press_f(f32::MIN).to_bits(), 0xfe61_47ad);
+        assert_eq!(v629_link_text_press_f(f32::MIN_POSITIVE).to_bits(), 0x001c_28f6);
+        // 常规有限逐位一致、退化输入有意加固：非有限入参（NaN / +∞ / −∞）显式回落 0.0。
+        assert_eq!(v629_link_text_press_f(f32::NAN).to_bits(), 0);
+        assert_eq!(v629_link_text_press_f(f32::INFINITY).to_bits(), 0);
+        assert_eq!(v629_link_text_press_f(f32::NEG_INFINITY).to_bits(), 0);
     }
 }

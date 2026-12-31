@@ -86,6 +86,12 @@
 //! `0` → 1，`1..=u32::MAX - 1`（含 `u32::MAX - 2` / `u32::MAX - 1`）原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
 //! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
 //! 新增单测 `v628_model_bad_consec_inc_branches`（`#[test]` L3086，函数 L3087），测试数 57 -> 58。
+//! - v0.2.629：`HealthWindow::totals_at` 的分钟桶计数汇合 `ok = ok.saturating_add(*o as u64)` /
+//! `fail = fail.saturating_add(*f as u64)`（u32 -> u64 累加）抽成纯函数 `v629_total_sat_add_u64(acc: u64, inc: u32) -> u64`（定 L320，调 L750、L751，位于 `totals_at`（定 L742）内；
+//! 复核上一轮 `v628_model_bad_consec_inc` 现定 L311、调 L593，`#[test]` 现 L3102 / 函数 L3103，`v627_u32_sat_inc` 现定 L303、调 L1187、`#[test]` 现 L3081 / 函数 L3082，均未回退）；
+//! `inc` 由 `u32` 零扩展为 `u64` 后与 `acc` 饱和相加：和 <= `u64::MAX` 原值，超过（含 `acc = u64::MAX`、`u64::MAX - 1, 2` 等）封顶 `u64::MAX` 不回绕；
+//! 单桶最大 `u32::MAX`，多桶汇合常规输入与旧内联式逐位一致；纯 `u64` 饱和加，不溢出、无 panic、无非有限值（NaN/Inf）路径；
+//! 新增单测 `v629_total_sat_add_u64_branches`（`#[test]` L3123，函数 L3124），测试数 58 -> 59。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -305,6 +311,15 @@ fn v627_u32_sat_inc(prev: u32) -> u32 {
 fn v628_model_bad_consec_inc(consec: u32) -> u32 {
     // v0.2.628：连续次数饱和加 1，u32::MAX 保持不变。
     consec.saturating_add(1)
+}
+
+/// v0.2.629：`HealthWindow::totals_at` 的分钟桶计数汇合 `ok = ok.saturating_add(*o as u64)` /
+/// `fail = fail.saturating_add(*f as u64)`（u32 -> u64 累加）抽成纯函数：
+/// `acc` 与 `inc`（`u32` 零扩展为 `u64`）饱和相加，和 `<= u64::MAX` 原值、超过封顶 `u64::MAX` 不回绕。
+/// 单次桶计数最大 `u32::MAX`，常规累加与旧内联式逐位一致；纯 `u64` 饱和加，不溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v629_total_sat_add_u64(acc: u64, inc: u32) -> u64 {
+    // v0.2.629：u32 桶计数零扩展到 u64 后与累计值饱和相加。
+    acc.saturating_add(u64::from(inc))
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -731,8 +746,9 @@ impl HealthWindow {
         for (m, o, f) in &self.buckets {
             // v0.2.601：窗口判定走纯函数 v601_bucket_in_window（未来桶排除，逐位一致）。
             if v601_bucket_in_window(*m, now) {
-                ok = ok.saturating_add(*o as u64);
-                fail = fail.saturating_add(*f as u64);
+                // v0.2.629：u32 桶计数汇合走纯函数 v629_total_sat_add_u64（逐位一致）。
+                ok = v629_total_sat_add_u64(ok, *o);
+                fail = v629_total_sat_add_u64(fail, *f);
             }
         }
         (ok, fail)
@@ -3100,6 +3116,50 @@ mod tests {
         for consec in [0u32, 1, 2, 3, 41, 100_000, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
             let old = consec.saturating_add(1);
             assert_eq!(v628_model_bad_consec_inc(consec), old, "consec={consec}");
+        }
+    }
+
+    // ---- v0.2.629：HealthWindow::totals_at 计数汇合抽离 v629_total_sat_add_u64 ----
+    #[test]
+    fn v629_total_sat_add_u64_branches() {
+        use super::v629_total_sat_add_u64;
+
+        // 常规：0 与 0 相加、再加小值。
+        assert_eq!(v629_total_sat_add_u64(0, 0), 0);
+        assert_eq!(v629_total_sat_add_u64(0, 1), 1);
+        assert_eq!(v629_total_sat_add_u64(0, u32::MAX), u32::MAX as u64);
+        assert_eq!(v629_total_sat_add_u64(1, 2), 3);
+        assert_eq!(v629_total_sat_add_u64(100, 23), 123);
+        // 多桶 u32::MAX 汇合：不溢出、不回绕。
+        let one = u32::MAX as u64;
+        assert_eq!(v629_total_sat_add_u64(one, u32::MAX), one * 2);
+        assert_eq!(v629_total_sat_add_u64(one * 4, u32::MAX), one * 5);
+        // 边界：近 u64::MAX 饱和封顶，不 panic。
+        assert_eq!(v629_total_sat_add_u64(u64::MAX, 0), u64::MAX);
+        assert_eq!(v629_total_sat_add_u64(u64::MAX, 1), u64::MAX);
+        assert_eq!(v629_total_sat_add_u64(u64::MAX, u32::MAX), u64::MAX);
+        assert_eq!(v629_total_sat_add_u64(u64::MAX - 1, 1), u64::MAX);
+        assert_eq!(v629_total_sat_add_u64(u64::MAX - 1, 2), u64::MAX);
+        assert_eq!(v629_total_sat_add_u64(u64::MAX - u32::MAX as u64, u32::MAX), u64::MAX);
+        assert_eq!(v629_total_sat_add_u64(u64::MAX - u32::MAX as u64 - 1, u32::MAX), u64::MAX - 1);
+        // 逐例对照旧内联式。
+        for &(acc, inc) in &[
+            (0u64, 0u32),
+            (0, 1),
+            (0, u32::MAX),
+            (7, 5),
+            (one, u32::MAX),
+            (one * 4, u32::MAX),
+            (u64::MAX - 1, 0),
+            (u64::MAX - 1, 1),
+            (u64::MAX - 1, 2),
+            (u64::MAX - u32::MAX as u64, u32::MAX),
+            (u64::MAX - u32::MAX as u64 - 1, u32::MAX),
+            (u64::MAX, 1),
+            (u64::MAX, u32::MAX),
+        ] {
+            let old = acc.saturating_add(inc as u64);
+            assert_eq!(v629_total_sat_add_u64(acc, inc), old, "acc={acc} inc={inc}");
         }
     }
 }

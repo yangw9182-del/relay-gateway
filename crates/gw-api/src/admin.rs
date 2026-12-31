@@ -118,6 +118,14 @@
 //! 带尾随空格 / 前导空格 / `T00:00:00` 后缀 / 全角数字均不匹配）；纯 `&str` 判空 + 相等比较，
 //! 不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v628_checkin_is_today_branches`（`#[test]` L11100，函数 L11101），测试数 94 -> 95。
+//! - v0.2.629：`daily_for_group` 的日配额剩余 `if limit == 0 { None } else { Some(limit.saturating_sub(used)) }`
+//! 抽成纯函数 `v629_daily_remaining(limit: u64, used: u64) -> Option<u64>`（定 L566，调 L2430，位于 `daily_for_group`（定 L2422）内；
+//! 复核上一轮 `v628_checkin_is_today` 现定 L557、调 L2496，`#[test]` 现 L11122 / 函数 L11123，`v627_host_name_for_loopback` 现定 L545、调 L170、`#[test]` 现 L11068 / 函数 L11069，均未回退）；
+//! `limit == 0`（不限额）→ `None`（`used` 任意含 `u64::MAX`）；`limit > 0` → `Some(limit.saturating_sub(used))`：
+//! `used < limit` 原值差、`used == limit` 与 `used > limit`（含 `u64::MAX`）饱和为 `Some(0)` 不回绕；
+//! `limit = u64::MAX` 时 `used = 0` → `Some(u64::MAX)`、`used = 1` → `Some(u64::MAX - 1)`；
+//! 纯 `u64` 比较 + 饱和减法，不溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v629_daily_remaining_branches`（`#[test]` L11160，函数 L11161），测试数 95 -> 96。
 
 use std::collections::HashMap;
 
@@ -549,6 +557,19 @@ fn v627_host_name_for_loopback(host: &str) -> &str {
 fn v628_checkin_is_today(day: &str, today: &str) -> bool {
     // v0.2.628：非空且与今天日期串精确相等。
     !day.is_empty() && day == today
+}
+
+/// v0.2.629：`daily_for_group` 的日配额剩余 `if limit == 0 { None } else { Some(limit.saturating_sub(used)) }`
+/// 抽成纯函数：`limit == 0`（未设上限）→ `None`；`limit > 0` → `Some(limit.saturating_sub(used))`。
+/// `used > limit`（含 `used = u64::MAX`）饱和为 `Some(0)`、不回绕；`limit = u64::MAX` 与任意 `used` 不溢出；
+/// 与旧内联式逐位一致；纯 `u64` 比较 + 饱和减法，不溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v629_daily_remaining(limit: u64, used: u64) -> Option<u64> {
+    // v0.2.629：limit==0 表示不限额返回 None，否则饱和减出剩余配额。
+    if limit == 0 {
+        None
+    } else {
+        Some(limit.saturating_sub(used))
+    }
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -2405,7 +2426,8 @@ pub async fn daily_for_group(ctx: &Ctx, gid: &str) -> Response {
     };
     let limit = gw_core::config::as_u64(g.cfg.daily_tokens.as_deref()).unwrap_or(0);
     let used = ctx.hist.day_used(&g.id);
-    let remaining = if limit == 0 { None } else { Some(limit.saturating_sub(used)) };
+    // v0.2.629：日配额剩余走纯函数 v629_daily_remaining（逐位一致）。
+    let remaining = v629_daily_remaining(limit, used);
     Json(json!({
         "gid": g.id,
         "daily_tokens": limit,
@@ -11131,6 +11153,52 @@ mod tests {
         ] {
             let old = !day.is_empty() && day == today;
             assert_eq!(v628_checkin_is_today(day, today), old, "day={day:?} today={today:?}");
+        }
+    }
+
+    // ---- v0.2.629：daily_for_group 日配额剩余抽离 v629_daily_remaining ----
+    #[test]
+    fn v629_daily_remaining_branches() {
+        use super::v629_daily_remaining;
+
+        // limit == 0：不限额 -> None（used 任意值，含 0 与 u64::MAX）。
+        assert_eq!(v629_daily_remaining(0, 0), None);
+        assert_eq!(v629_daily_remaining(0, 1), None);
+        assert_eq!(v629_daily_remaining(0, u64::MAX), None);
+        // limit > 0 且 used 未超：原值差。
+        assert_eq!(v629_daily_remaining(100, 0), Some(100));
+        assert_eq!(v629_daily_remaining(100, 40), Some(60));
+        assert_eq!(v629_daily_remaining(100, 99), Some(1));
+        // used 恰等 limit：Some(0)。
+        assert_eq!(v629_daily_remaining(100, 100), Some(0));
+        assert_eq!(v629_daily_remaining(1, 1), Some(0));
+        // used 超 limit / u64 极大值：饱和为 Some(0)，不回绕。
+        assert_eq!(v629_daily_remaining(100, 101), Some(0));
+        assert_eq!(v629_daily_remaining(1, u64::MAX), Some(0));
+        assert_eq!(v629_daily_remaining(u64::MAX, u64::MAX), Some(0));
+        assert_eq!(v629_daily_remaining(u64::MAX, u64::MAX - 1), Some(1));
+        assert_eq!(v629_daily_remaining(u64::MAX, 0), Some(u64::MAX));
+        assert_eq!(v629_daily_remaining(u64::MAX, 1), Some(u64::MAX - 1));
+        // 逐例对照旧内联式。
+        for &(limit, used) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, u64::MAX),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (100, 0),
+            (100, 40),
+            (100, 100),
+            (100, 101),
+            (100, u64::MAX),
+            (u64::MAX, 0),
+            (u64::MAX, 1),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            let old = if limit == 0 { None } else { Some(limit.saturating_sub(used)) };
+            assert_eq!(v629_daily_remaining(limit, used), old, "limit={limit} used={used}");
         }
     }
 }

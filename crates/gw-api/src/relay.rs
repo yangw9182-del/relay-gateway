@@ -108,6 +108,13 @@
 //! 闭包仍在函数内延迟求值，`Some` 分支不做加法；纯 `Option<u64>` + `u64` 饱和加，不溢出、不 panic、
 //! 无非有限值（NaN/Inf）路径，与旧内联链逐位一致；
 //! 新增单测 `v628_usage_total_or_sum_branches`（`#[test]` L6481，函数 L6482），测试数 88 -> 89。
+//! - v0.2.629：`StreamSniffer::on_event` 的 `total_tokens` 缺省回落 `if tt > 0 { tt } else { pt.saturating_add(ct) }`
+//! 抽成纯函数 `v629_stream_total_or_sum(tt: u64, pt: u64, ct: u64) -> u64`（定 L566，调 L948，位于 `StreamSniffer::on_event`（定 L918）内；
+//! 复核上一轮 `v628_usage_total_or_sum` 现定 L556、调 L3187，`#[test]` 现 L6499 / 函数 L6500，`v627_strip_bearer_prefixes` 现定 L539、调 L582、`#[test]` 现 L6437 / 函数 L6438，均未回退）；
+//! `tt > 0`（含 `u64::MAX`）原样返回 `tt`、不做加法；`tt == 0` 回落 `pt.saturating_add(ct)`：
+//! `pt + ct` 和 <= `u64::MAX` 原值，超过（含 `u64::MAX,0` / `0,u64::MAX` / `u64::MAX,1` / `u64::MAX,u64::MAX`）封顶 `u64::MAX`，不回绕；
+//! 纯 `u64` 比较 + 饱和加，不溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v629_stream_total_or_sum_branches`（`#[test]` L6537，函数 L6538），测试数 89 -> 90。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -551,6 +558,20 @@ fn v628_usage_total_or_sum(total: Option<u64>, pt: u64, ct: u64) -> u64 {
     total.unwrap_or_else(|| pt.saturating_add(ct))
 }
 
+/// v0.2.629：`StreamSniffer::on_event` 的 `total_tokens` 缺省回落
+/// `if tt > 0 { tt } else { pt.saturating_add(ct) }` 抽成纯函数：
+/// `tt > 0`（含 `u64::MAX`）→ 原值 `tt`；`tt == 0` → `pt.saturating_add(ct)`。
+/// `pt + ct` 和 `<= u64::MAX` 原值，超过（含 `u64::MAX,0` / `0,u64::MAX` / `u64::MAX,1` / `u64::MAX,u64::MAX`）封顶 `u64::MAX`，不回绕；
+/// 与旧内联式逐位一致；纯 `u64` 比较 + 饱和加法，不溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v629_stream_total_or_sum(tt: u64, pt: u64, ct: u64) -> u64 {
+    // v0.2.629：total_tokens>0 用原值，否则饱和相加 prompt + completion。
+    if tt > 0 {
+        tt
+    } else {
+        pt.saturating_add(ct)
+    }
+}
+
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
 pub fn bearer(headers: &HeaderMap) -> String {
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
@@ -923,11 +944,8 @@ impl StreamSniffer {
             if ca > 0 {
                 self.mem.cached = ca;
             }
-            self.mem.tk = if tt > 0 {
-                tt
-            } else {
-                self.mem.pt.saturating_add(self.mem.ct)
-            };
+            // v0.2.629：total_tokens 缺省回落走纯函数 v629_stream_total_or_sum（逐位一致）。
+            self.mem.tk = v629_stream_total_or_sum(tt, self.mem.pt, self.mem.ct);
         }
     }
 
@@ -6512,6 +6530,46 @@ mod tests {
         ] {
             let old = total.unwrap_or_else(|| pt.saturating_add(ct));
             assert_eq!(v628_usage_total_or_sum(total, pt, ct), old, "total={total:?} pt={pt} ct={ct}");
+        }
+    }
+
+    // ---- v0.2.629：StreamSniffer::on_event total_tokens 缺省饱和求和抽离 v629_stream_total_or_sum ----
+    #[test]
+    fn v629_stream_total_or_sum_branches() {
+        use super::v629_stream_total_or_sum;
+
+        // tt > 0 原样返回（含 1 与 u64::MAX），不做加法。
+        assert_eq!(v629_stream_total_or_sum(1, 10, 20), 1);
+        assert_eq!(v629_stream_total_or_sum(7, 10, 20), 7);
+        assert_eq!(v629_stream_total_or_sum(123, 0, 0), 123);
+        assert_eq!(v629_stream_total_or_sum(u64::MAX, 10, 20), u64::MAX);
+        // tt == 0 回落 pt + ct 饱和加。
+        assert_eq!(v629_stream_total_or_sum(0, 0, 0), 0);
+        assert_eq!(v629_stream_total_or_sum(0, 10, 20), 30);
+        assert_eq!(v629_stream_total_or_sum(0, 1, 1), 2);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX, 0), u64::MAX);
+        assert_eq!(v629_stream_total_or_sum(0, 0, u64::MAX), u64::MAX);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX, 1), u64::MAX);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 2, 5), u64::MAX);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 5, 5), u64::MAX);
+        assert_eq!(v629_stream_total_or_sum(0, u64::MAX - 4, 5), u64::MAX - 1);
+        // 与旧内联式循环对齐。
+        for &(tt, pt, ct) in &[
+            (0u64, 0u64, 0u64),
+            (0, 10, 20),
+            (0, 1, u64::MAX),
+            (0, u64::MAX, 1),
+            (0, u64::MAX, u64::MAX),
+            (0, u64::MAX - 2, 5),
+            (0, u64::MAX - 4, 5),
+            (1, 10, 20),
+            (7, 0, 0),
+            (u64::MAX, 1, 2),
+            (u64::MAX, u64::MAX, u64::MAX),
+        ] {
+            let old = if tt > 0 { tt } else { pt.saturating_add(ct) };
+            assert_eq!(v629_stream_total_or_sum(tt, pt, ct), old, "tt={tt} pt={pt} ct={ct}");
         }
     }
 }

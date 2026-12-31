@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.629：图表第一百三十三轮低风险打磨（复核 v0.2.628 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.628 未回退：v628_connect_btn_hover_shadow_a（现 L3399）仍在原位、行为不变，调用表达式未变（现 L5302）；测试 v628_connect_btn_hover_shadow_a_branches（现 #[test] L9286 / fn L9287）仍在原位；v627_connect_btn_top_hi_a（现 L3385）与调用 L5312、测试 #[test] L9259 / fn L9260 亦未变；v626_connect_bullet_a（现 L3377）与调用 L5209、测试 #[test] L9238 / fn L9239 亦未变；v625_ops_hover_bar_a（现 L3370）与调用 L5447、测试 #[test] L9217 / fn L9218 亦未变；
+//! - connect 行双按钮悬停态强调色淡染底权重抽成纯函数 v629_connect_btn_hover_mix_k（L3407，调用点 L5294，connect 行按钮悬停填充内），替换旧内联
+//!   `if dark { 0.07 } else { 0.04 }`：
+//!   深色恒 0.07（0x3d8f_5c29）、浅色恒 0.04（0x3d23_d70a）（按主题选取，用于 pt::mix(col.hover(), col.accent, k)，仅在 hov 分支内取值）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v629_connect_btn_hover_mix_k_branches（#[test] L9307 / fn L9308），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 113 -> 114。
 //! v0.2.628：图表第一百三十二轮低风险打磨（复核 v0.2.627 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.627 未回退：v627_connect_btn_top_hi_a（现 L3378）仍在原位、行为不变，调用表达式未变（现 L5296）；测试 v627_connect_btn_top_hi_a_branches（现 #[test] L9243 / fn L9244）仍在原位；v626_connect_bullet_a（现 L3370）与调用 L5194、测试 #[test] L9222 / fn L9223 亦未变；v625_ops_hover_bar_a（现 L3363）与调用 L5431、测试 #[test] L9201 / fn L9202 亦未变；
 //! - connect 行双按钮悬停态强调色阴影透明度抽成纯函数 v628_connect_btn_hover_shadow_a（L3392，调用点 L5286，connect 行按钮悬停阴影内），替换旧内联
@@ -3393,6 +3400,14 @@ fn v628_connect_btn_hover_shadow_a(dark: bool) -> f32 {
     if dark { 0.26f32 } else { 0.16f32 }
 }
 
+/// v0.2.629：connect 行双按钮悬停态强调色淡染底混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.07（0x3d8f_5c29）、浅色恒 0.04（0x3d23_d70a）（与旧内联 `if dark { 0.07 } else { 0.04 }` 逐位一致，
+/// 用于 pt::mix(col.hover(), col.accent, k) 生成悬停填充色，仅在 hov 分支内取值）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v629_connect_btn_hover_mix_k(dark: bool) -> f32 {
+    if dark { 0.07f32 } else { 0.04f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5275,7 +5290,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         }
         // v0.2.467：按钮加图标、悬停强调色淡染底、常驻顶部高光与语义图标色。
         let fill = if hov {
-            pt::mix(col.hover(), col.accent, if dark { 0.07 } else { 0.04 })
+            // v0.2.629：按钮悬停强调色淡染权重走纯函数 v629_connect_btn_hover_mix_k（无浮点输入、无退化分支，恒逐位一致）。
+            pt::mix(col.hover(), col.accent, v629_connect_btn_hover_mix_k(dark))
         } else if dark {
             col.elevated
         } else {
@@ -9285,6 +9301,27 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v628_connect_btn_hover_shadow_a(true).to_bits(), 0x3e85_1eb8);
             assert_eq!(v628_connect_btn_hover_shadow_a(false).to_bits(), 0x3e23_d70a);
+        }
+    }
+
+    #[test]
+    fn v629_connect_btn_hover_mix_k_branches() {
+        use super::v629_connect_btn_hover_mix_k;
+        // v629_connect_btn_hover_mix_k：旧内联 `if dark { 0.07 } else { 0.04 }`（f32 位型）；
+        // 深色恒 0.07（0x3d8f_5c29）、浅色恒 0.04（0x3d23_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v629_connect_btn_hover_mix_k(true).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v629_connect_btn_hover_mix_k(false).to_bits(), 0x3d23_d70a);
+        // 循环对照旧内联：dark false / true 两档逐位一致且恒有限。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.07 } else { 0.04 };
+            let got = v629_connect_btn_hover_mix_k(dark);
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一主题多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v629_connect_btn_hover_mix_k(true).to_bits(), 0x3d8f_5c29);
+            assert_eq!(v629_connect_btn_hover_mix_k(false).to_bits(), 0x3d23_d70a);
         }
     }
 }
