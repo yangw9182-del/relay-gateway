@@ -1045,8 +1045,9 @@ mod tests {
         assert_eq!(v642_room_from_total(floor * 32), floor);
         assert_eq!(v642_room_from_total(floor * 32 + 31), floor);
         assert_eq!(v642_room_from_total(floor * 32 + 32), floor + 1);
-        // 常见内存：1 GiB / 16 GiB / 128 GiB（向下取整，无舍入）。
-        assert_eq!(v642_room_from_total(1u64 << 30), 33_554_432);
+        // 常见内存：1 GiB（商 33_554_432 低于下限 → 夹紧为 floor）/ 16 GiB / 128 GiB（向下取整，无舍入）。
+        assert_eq!(v642_room_from_total(1u64 << 30), floor);
+        assert_eq!(1u64 << 30, 33_554_432 * 32);
         assert_eq!(v642_room_from_total(16u64 << 30), 536_870_912);
         assert_eq!(v642_room_from_total(128u64 << 30), 4_294_967_296);
         // u64 极值：(2^64 - 1) / 32 = 576_460_752_303_423_487（余 15），不溢出。
