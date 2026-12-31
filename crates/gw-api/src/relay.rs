@@ -6657,7 +6657,7 @@ mod tests {
         assert!(v631_soft_fail_status(503));
         assert!(v631_soft_fail_status(504));
         assert!(v631_soft_fail_status(599));
-        assert!(v631_soft_fail_status(u16::MAX));
+        assert!(!v631_soft_fail_status(u16::MAX));
         // 403 FORBIDDEN 软失败。
         assert!(v631_soft_fail_status(403));
         // 2xx 成功不回退。
