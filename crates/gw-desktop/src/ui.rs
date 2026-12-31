@@ -108,7 +108,7 @@
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 语义淡染底 / 徽章淡底 alpha（10 处调用）抽为纯函数 `v641_stroke_soft_a`：深色 0.13 / 浅色 0.08（to_bits：true → 0x3e05_1eb8；false → 0x3da3_d70a）；语义徽章描边 / 底部刻线柔光 alpha（8 处调用）抽为纯函数 `v641_stroke_mid_a`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。
 //! - v0.2.642：低风险纯重构（2 处，2027-01-01）—— 悬停 / 按压缓动尚未起量判定阈值（50 行 52 处调用）抽为纯函数 `v642_hover_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；主操作按钮悬停落影 alpha 基底（1 处调用）抽为纯函数 `v642_btn_primary_amb_base_f`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。两函数共用测试 `v642_hover_and_btn_amb_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 芯片 / 徽章微落影 alpha（15 处调用）抽为纯函数 `v643_chip_amb_u8`：深色 20 / 浅色 6（u8：true → 20；false → 6）；芯片底面墨色淡染混比（7 处调用）抽为纯函数 `v643_chip_ink_wash_f`：深色 0.045 / 浅色 0.025（to_bits：true → 0x3d38_51ec；false → 0x3ccc_cccd）。两函数共用测试 `v643_chip_amb_and_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
-//! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 面板 / 输入框 / 预览卡常态落影 alpha（7 处调用）抽为纯函数 `v644_panel_amb_u8`：深色 40 / 浅色 12（u8：true → 40；false → 12）；选项行 / 刻度条淡染底 alpha（6 处调用）抽为纯函数 `v644_accent_soft_u8`：深色 40 / 浅色 26（u8：true → 40；false → 26）；卡片顶部受光白高光 alpha（5 处调用）抽为纯函数 `v644_card_top_hl_a`：深色 0.16 / 浅色 0.60（to_bits：true → 0x3e23_d70a；false → 0x3f19_999a）。三函数共用测试 `v644_panel_amb_accent_soft_and_card_hl_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 面板 / 输入框 / 预览卡常态落影 alpha（7 处调用）抽为纯函数 `v644_panel_amb_u8`：深色 40 / 浅色 12（u8：true → 40；false → 12）；选项行 / 刻度条淡染底 alpha（6 处调用）抽为纯函数 `v644_accent_soft_u8`：深色 40 / 浅色 26（u8：true → 40；false → 26）；卡片顶部受光白高光 alpha（5 处调用）抽为纯函数 `v644_card_top_hl_u8`：深色 16 / 浅色 60（u8：true → 16；false → 60，作为 `Color32::from_white_alpha` 的 alpha 入参，旧内联 `if col.dark { 16 } else { 60 }`）。三函数共用测试 `v644_panel_amb_accent_soft_and_card_hl_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -10627,7 +10627,7 @@ impl NativeApp {
                     ui.painter().hline(
                         egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
                         pr.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
+                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_u8(col.dark))),
                     );
                     pt::top_hl(ui.painter(), pr, 10, col.dark, 0.80);
                 }
@@ -10684,7 +10684,7 @@ impl NativeApp {
                     ui.painter().hline(
                         egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
                         pr.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
+                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_u8(col.dark))),
                     );
                     pt::top_hl(ui.painter(), pr, 10, col.dark, 0.80);
                 }
@@ -11486,7 +11486,7 @@ impl NativeApp {
                     ui.painter().hline(
                         egui::Rangef::new(mf.min.x + 12.0, mf.max.x - 12.0),
                         mf.min.y + 1.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
+                        Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_u8(col.dark))),
                     );
                 }
             }
@@ -12478,7 +12478,7 @@ impl NativeApp {
                 ui.painter().hline(
                     egui::Rangef::new(fr.min.x + 12.0, fr.max.x - 12.0),
                     fr.min.y + 1.0,
-                    Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
+                    Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_u8(col.dark))),
                 );
                 pt::top_hl(ui.painter(), fr, 10, col.dark, 0.80);
             });
@@ -13244,7 +13244,7 @@ impl NativeApp {
             ui.painter().hline(
                 egui::Rangef::new(nkf.min.x + 12.0, nkf.max.x - 12.0),
                 nkf.min.y + 1.0,
-                Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_a(col.dark))),
+                Stroke::new(1.0, Color32::from_white_alpha(v644_card_top_hl_u8(col.dark))),
             );
         });
         apply_ops(self, &ops);
@@ -13376,11 +13376,11 @@ fn v644_accent_soft_u8(dark: bool) -> u8 {
     if dark { 40 } else { 26 }
 }
 
-/// v0.2.644：卡片顶部受光白高光 alpha（f32，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，5 处调用）——
-/// 深色 0.16 / 浅色 0.60 常量（无缓动），按旧内联 `if col.dark { 16 } else { 60 }` 逐位一致
-/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3f19_999a）。入参仅 bool，无非有限输入。
-fn v644_card_top_hl_a(dark: bool) -> f32 {
-    if dark { 0.16_f32 } else { 0.60_f32 }
+/// v0.2.644：卡片顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，5 处调用）——
+/// 深色 16 / 浅色 60 常量（无缓动），按旧内联 `if col.dark { 16 } else { 60 }` 逐值一致
+/// （dark=true → 16；dark=false → 60）。入参仅 bool，无非有限输入。
+fn v644_card_top_hl_u8(dark: bool) -> u8 {
+    if dark { 16 } else { 60 }
 }
 
 #[cfg(test)]
@@ -16954,38 +16954,37 @@ mod tests {
 
     #[test]
     fn v644_panel_amb_accent_soft_and_card_hl_branches() {
-        use super::{v644_accent_soft_u8, v644_card_top_hl_a, v644_panel_amb_u8};
+        use super::{v644_accent_soft_u8, v644_card_top_hl_u8, v644_panel_amb_u8};
         // v0.2.644：面板 / 输入框 / 预览卡常态落影 alpha（u8），与旧内联 if dark { 40 } else { 12 } 逐值一致。
         assert_eq!(v644_panel_amb_u8(true), 40);
         assert_eq!(v644_panel_amb_u8(false), 12);
         // v0.2.644：选项行 / 刻度条淡染底 alpha（u8），与旧内联 if dark { 40 } else { 26 } 逐值一致。
         assert_eq!(v644_accent_soft_u8(true), 40);
         assert_eq!(v644_accent_soft_u8(false), 26);
-        // v0.2.644：卡片顶部受光白高光 alpha，与旧内联 if col.dark { 16 } else { 60 } 逐位一致（to_bits）。
-        assert_eq!(v644_card_top_hl_a(true).to_bits(), 0x3e23_d70a);
-        assert_eq!(v644_card_top_hl_a(false).to_bits(), 0x3f19_999a);
+        // v0.2.644：卡片顶部受光白高光 alpha（u8），与旧内联 if col.dark { 16 } else { 60 } 逐值一致。
+        assert_eq!(v644_card_top_hl_u8(true), 16);
+        assert_eq!(v644_card_top_hl_u8(false), 60);
         for &dark in &[true, false] {
             let old_panel: u8 = if dark { 40 } else { 12 };
             assert_eq!(v644_panel_amb_u8(dark), old_panel);
             let old_soft: u8 = if dark { 40 } else { 26 };
             assert_eq!(v644_accent_soft_u8(dark), old_soft);
-            let old_top: f32 = if dark { 0.16_f32 } else { 0.60_f32 };
-            assert_eq!(v644_card_top_hl_a(dark).to_bits(), old_top.to_bits());
+            let old_top: u8 = if dark { 16 } else { 60 };
+            assert_eq!(v644_card_top_hl_u8(dark), old_top);
         }
-        // 重复调用稳定性（3 次一致）与范围 / 有限性。
+        // 重复调用稳定性（3 次一致）与范围校验。
         for _ in 0..3 {
             assert_eq!(v644_panel_amb_u8(true), 40);
             assert_eq!(v644_panel_amb_u8(false), 12);
             assert_eq!(v644_accent_soft_u8(true), 40);
             assert_eq!(v644_accent_soft_u8(false), 26);
-            assert_eq!(v644_card_top_hl_a(true).to_bits(), 0x3e23_d70a);
-            assert_eq!(v644_card_top_hl_a(false).to_bits(), 0x3f19_999a);
+            assert_eq!(v644_card_top_hl_u8(true), 16);
+            assert_eq!(v644_card_top_hl_u8(false), 60);
         }
         assert!(v644_panel_amb_u8(true) <= 255 && v644_panel_amb_u8(false) <= 255);
         assert!(v644_accent_soft_u8(true) <= 255 && v644_accent_soft_u8(false) <= 255);
-        assert!(v644_card_top_hl_a(true).is_finite());
-        assert!(v644_card_top_hl_a(false).is_finite());
-        assert!(v644_card_top_hl_a(true) >= 0.0 && v644_card_top_hl_a(true) <= 1.0);
-        assert!(v644_card_top_hl_a(false) >= 0.0 && v644_card_top_hl_a(false) <= 1.0);
+        assert!(v644_card_top_hl_u8(true) <= 255 && v644_card_top_hl_u8(false) <= 255);
+        assert!(v644_card_top_hl_u8(true) > v644_panel_amb_u8(false));
+        assert!(v644_card_top_hl_u8(false) > v644_card_top_hl_u8(true));
     }
 }
