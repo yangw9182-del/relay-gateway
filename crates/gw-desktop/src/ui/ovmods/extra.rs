@@ -99,6 +99,7 @@
 //! - v0.2.639：低风险纯重构（2 处，2026-12-31）—— 签到概览脚注状态徽章（运行中 / 降级）淡染底 alpha（f32，作为 `pt::a(Tone::Blue.c500() / Tone::Amber.c500(), ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v639_badge_bg_a`：深色 0.16 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.14 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e0f_5c29）；卡片脚注分隔线中段向强调色轻靠的混比系数（f32，作为 `pt::mix(col.divider(), col.accent, ...)` 的混比入参，1 处调用）抽为纯函数 `v639_accent_soft_mix_f`：深色 0.16 / 浅色 0.12 常量（无缓动），按旧内联 `if col.dark { 0.16 } else { 0.12 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3df5_c28f）。两函数共用测试 `v639_badge_bg_and_accent_soft_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 模型 / 峰值徽章及失败徽章底晕的语义色淡染底 alpha（f32，作为 pt::a(mc / r.color, ...) 与 pt::glow(..., ...) 的 alpha 入参，3 处调用）抽为纯函数 637_fail_icon_fill_a：深色 0.20 / 浅色 0.12 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.12 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3df5_c28f）；最近调用（calls）行首状态圆点淡染底 alpha（f32，作为 pt::a(tone.c500() / col.muted, ...) 的 alpha 入参，2 处调用）抽为纯函数 637_dot_fill_a：深色 0.18 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.18 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3e05_1eb8）。两函数共用测试 637_fail_icon_fill_a_branches（mod tests 末尾），沿用既有 Id 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.640：低风险纯重构（1 处 / 2 调用点，2026-12-31）—— 环形图图例行名称向卡片面色淡化混比（f32，作为 pt::mix(r.color, col.surface, ...) 的混比入参，2 处调用）抽为纯函数 640_donut_row_tint_f：深色 0.0 / 浅色 0.14 常量（无缓动），按旧内联 if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) } 浅色入参逐位一致（to_bits：dark=true → 0x0000_0000；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；测试 640_donut_row_tint_f_branches（mod tests 末尾，新增 1 个 #[test]：153 → 154）；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
+//! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 悬停 / 按压缓动尚未起量判定阈值（11 处调用）抽为纯函数 `v641_hov_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；悬停 / 按压缓动接近满量判定阈值（4 处调用）抽为纯函数 `v641_hov_full_f`：深色 0.996 / 浅色 0.996（to_bits：true → 0x3f7e_f9db；false → 0x3f7e_f9db）。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -204,12 +205,12 @@ pub(super) fn head(
             // v0.2.506：模式项悬停改为 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色与字色同步过渡。
             // v0.2.524：按住也计入悬停缓动目标（与 link() 的 lkhov 同口径），按压层次不再依赖两项各自起量的时序。
             let hv = ui.ctx().animate_bool_with_time(resp.id.with("mhov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
-            let hov = hv > 0.004;
+            let hov = hv > v641_hov_eps_f(dark);
             // v0.2.516：按住加深改 80ms 短缓动（沿用响应 Id 子盐 mprs，与分页键 pprs / 搜索清空 sbprs 同节奏），松手平滑回弹；仅过渡期重绘。
             let mprs = ui.ctx().animate_bool_with_time(resp.id.with("mprs"), resp.is_pointer_button_down_on(), 0.08);
             // v0.2.522：复核 —— 按住瞬间 mprs 已起而 hv 尚未到 0.004 时旧条件会漏画按压底（极快点按几乎看不到下沉），
             // 放宽为 (hov || mprs > 0.004)，同一 mix 公式不变，松手后两项都归零再撤底。
-            if !active && (hov || mprs > 0.004) {
+            if !active && (hov || mprs > v641_hov_eps_f(dark)) {
                 // v0.2.515：未选中模式项按住时底再向 ink 轻压一档，点按有下沉反馈（不新增 Id / 不常驻重绘）。
                 // v0.2.550：悬停底加极淡强调染底 + 微顶光，未选中项悬停也有玻璃态反馈。
                 pt::boxed(
@@ -232,7 +233,7 @@ pub(super) fn head(
             let fg = if active { col.accent } else { pt::mix(col.muted, col.ink, hv) };
             // v0.2.521：按住时字色同样向 ink 轻压一档（随 mprs 80ms 缓动），与底/描边按压语言一致。
             // v0.2.623：未选中模式项按住向 ink 轻压混比走纯函数 v623_mode_press_fg_f（常规逐位一致，非有限回落 0）。
-            let fg = if active { col.accent } else if mprs > 0.004 { pt::mix(fg, col.ink, v623_mode_press_fg_f(mprs)) } else { fg };
+            let fg = if active { col.accent } else if mprs > v641_hov_eps_f(dark) { pt::mix(fg, col.ink, v623_mode_press_fg_f(mprs)) } else { fg };
             let ff = if active { pt::bold_font(11.0) } else { tf.clone() };
             p.text(ir.center(), Align2::CENTER_CENTER, label, ff, fg);
             if resp.clicked() {
@@ -290,7 +291,7 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     let resp = ui.interact(lr, id, Sense::click()).on_hover_text(format!("跳转到「{}」", clean));
     // v0.2.523：按住（主键压住链接）也计入悬停缓动目标，极快点按瞬间 hv 尚未升到阈值时也能画出悬停底部与按压反馈（与 calls 行 chov 同口径）。
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("lkhov"), resp.hovered() || resp.is_pointer_button_down_on(), 0.12);
-    let hov = hv > 0.004;
+    let hov = hv > v641_hov_eps_f(dark);
     // v0.2.516：按住链接时补 80ms 短缓动按压反馈（沿用响应 Id 子盐 lkprs，不新增 Id）—— 柔光 / 落影 / 顶部高光同步收敛，文字向 ink 轻压一档。
     let lprs = ui.ctx().animate_bool_with_time(resp.id.with("lkprs"), resp.is_pointer_button_down_on(), 0.08);
     // v0.2.622：链接按压缩放系数走纯函数 v622_link_press_k（常规逐位一致，非有限 / 溢出回落 0）。
@@ -437,7 +438,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             hover_t,
                             0.12,
                         );
-                        if lhv > 0.004 {
+                        if lhv > v641_hov_eps_f(dark) {
                             // v0.2.604：图例行悬停淡染底 alpha 走纯函数 v604_donut_row_fill_f（常规逐位一致，非有限回落 0）。
                             p.rect_filled(row_r, CornerRadius::same(5), pt::a(r.color, v604_donut_row_fill_f(dark, lhv)));
                             // v0.2.605：图例行悬停内描边 alpha 走纯函数 v605_donut_row_ring_f（常规逐位一致，非有限回落 0）。
@@ -448,7 +449,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                             p.rect_filled(Rect::from_min_size(Pos2::new(row_r.min.x + 0.5, y - 6.5), Vec2::new(2.0, 13.0)), CornerRadius::same(1), pt::a(r.color, v625_donut_row_tick_f(lhv)));
                         }
                         // 行内极淡语义底纹（仅首行/比例最高行略强调，避免整卡花哨；悬停时让位给悬停染底避免叠加过重）。
-                        if i == 0 && frac > 0.0 && lhv < 0.996 {
+                        if i == 0 && frac > 0.0 && lhv < v641_hov_full_f(dark) {
                             // v0.2.562：底纹水平跨度经 v562_span 夹到 ≥ 0 且有限（极窄 body 下 lw − 8 − all_w 可为负，旧版会画出右缘 < 左缘的反转矩形）。
                             let span = v562_span(lw - 8.0 - all_w);
                             if span > 0.0 {
@@ -653,7 +654,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     hov_t,
                     0.12,
                 );
-                let hov = hv > 0.004;
+                let hov = hv > v641_hov_eps_f(dark);
                 if hov {
                     // 悬停：横向强调色渐隐底（左实右虚）+ 内描边 + 顶部微高光 + 左侧 2×11 刻度。
                     // v0.2.603：明细行悬停左侧渐隐底 alpha 走纯函数 v603_detail_left_f（常规逐位一致，非有限回落 0）。
@@ -673,7 +674,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         pt::a(pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }), hv),
                     );
                 }
-                if i + 1 < nrows && hv < 0.996 {
+                if i + 1 < nrows && hv < v641_hov_full_f(dark) {
                     // v0.2.505：行间发丝线在深色主题下略提一档，长列表横向对行更清楚。
                     // v0.2.507：深色 0.42→0.44，与 calls 行间发丝线（0.44 / 0.34）统一。
                     // v0.2.513：旧版在 hv=0.004 处硬切消失/出现，改为随 (1-hv) 渐隐，悬停过渡不闪线。
@@ -682,7 +683,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     p.hline(egui::Rangef::new(row_r.min.x + 8.0, row_r.max.x - 8.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, v602_row_hair_a(dark, hv))));
                 }
                 // 非悬停行：隔行极淡斑马底（仅深色主题略加强），长列表读数更容易横向对行；悬停态按 hv 淡出避免叠加发脏。
-                if i % 2 == 1 && hv < 0.996 {
+                if i % 2 == 1 && hv < v641_hov_full_f(dark) {
                     // v0.2.609：排名行隔行斑马底 alpha 走纯函数 v609_zebra_f（常规逐位一致，非有限回落 0）。
                     p.rect_filled(row_r.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(6), pt::a(col.ink, v609_zebra_f(dark, hv)));
                 }
@@ -1187,7 +1188,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let hov_a = fh.max(if on { 1.0 } else { 0.0 });
     // v0.2.523：与 mode_chart 的 v0.2.522 修复同口径 —— 按住瞬间 fprs 已起而 hov_a 尚未到阈值时旧条件整块跳过（极快点按看不到按压底），
     // 放宽为 (hov_a > 0.004 || fprs > 0.004)；未选中态按住时由既有的 fprs 混 ink 公式给出下沉底，松手两项归零再撤底。
-    if hov_a > 0.004 || fprs > 0.004 {
+    if hov_a > v641_hov_eps_f(dark) || fprs > v641_hov_eps_f(dark) {
         if on {
             // v0.2.627：「只看失败」选中态按压衰减系数 gk 走纯函数 v627_fail_gk_f（常规逐位一致，非有限回落 0；旧内联 `1.0 - 0.70 * fprs`）。
             let gk = v627_fail_gk_f(fprs);
@@ -1204,7 +1205,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             // v0.2.599：「只看失败」未选中悬停底强调色混比走纯函数 v599_accent_mix_f（常规逐位一致，非有限归 0）。
             let hv_fill = pt::mix(col.surface, col.accent, v599_accent_mix_f(dark, fh));
             // v0.2.599：「只看失败」未选中态按住向 ink 轻压混比走纯函数 v599_press_mix_f（常规逐位一致，非有限归 0）。
-            if fprs > 0.004 { pt::mix(hv_fill, col.ink, v599_press_mix_f(dark, fprs)) } else { hv_fill }
+            if fprs > v641_hov_eps_f(dark) { pt::mix(hv_fill, col.ink, v599_press_mix_f(dark, fprs)) } else { hv_fill }
         };
         pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.32 }) } else { pt::a(col.accent, v616_fail_ring_f(fh)) }));
         // 玻璃渐隐：上沿贴色、下沿透明，配合渐隐顶部高光。
@@ -1402,7 +1403,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.506：悬停改 120ms 缓动（沿用响应 Id 子盐，不新增 Id），底色 / 描边 / 文字亮度平滑过渡。
         // v0.2.522：按住行时也计入悬停目标，点按/滚动条拖过行时有反馈、不闪回常态。
         let rhv = ui.ctx().animate_bool_with_time(rresp.id.with("chov"), rresp.hovered() || rresp.is_pointer_button_down_on(), 0.12);
-        let rhov = rhv > 0.004;
+        let rhov = rhv > v641_hov_eps_f(dark);
         if rhov {
             // v0.2.606：调用行悬停左侧渐隐底起始 alpha 走纯函数 v606_callrow_left_f（常规逐位一致，非有限回落 0）。
             let r0 = pt::a(tone.c500(), v606_callrow_left_f(dark, rhv));
@@ -1417,7 +1418,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             pt::glow(p, tick, 1, tone.c500(), v599_row_glow_a(dark, rhv), 4);
             p.rect_filled(tick, CornerRadius::same(1), pt::a(pt::mix(tone.c500(), Color32::WHITE, if dark { 0.16 } else { 0.0 }), rhv));
         }
-        if ri + 1 < nrows && rhv < 0.996 {
+        if ri + 1 < nrows && rhv < v641_hov_full_f(dark) {
             // v0.2.506：深色主题行间发丝分隔线略提一档（0.34→0.44），长列表横向对行更清楚。
             // v0.2.513：分隔线随 (1-rhv) 渐隐（旧版 !rhov 硬切），悬停行过渡时不再闪线。
             p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, v602_row_hair_a(dark, rhv))));
@@ -1594,7 +1595,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         let held = ui.rect_contains_pointer(br) && ui.input(|i| i.pointer.primary_down());
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("ckbhov"), held || ui.rect_contains_pointer(br), 0.12);
         let prs = ui.ctx().animate_bool_with_time(resp.id.with("ckbprs"), held, 0.08);
-        if hv > 0.004 {
+        if hv > v641_hov_eps_f(dark) {
             // v0.2.621：悬停 / 按压合成缓动系数走纯函数 v621_ckb_fade_f（常规逐位一致，非有限回落 0）。
             let k = v621_ckb_fade_f(hv, prs);
             let fg = if dark { tone.c500() } else { tone.c600() };
@@ -3668,6 +3669,21 @@ fn v639_accent_soft_mix_f(dark: bool) -> f32 {
 /// 入参仅 bool，无非有限输入。
 fn v640_donut_row_tint_f(dark: bool) -> f32 {
     if dark { 0.0_f32 } else { 0.14_f32 }
+}
+
+
+/// v0.2.641：悬停 / 按压缓动尚未起量阈值（f32，作为 `hv / hov_a / fprs / mprs / lhv / rhv > ...` 的比较阈值，11 处调用）——
+/// 深色 0.004 / 浅色 0.004（两主题同值，无缓动），按旧内联 `> 0.004` 逐位一致
+/// （to_bits：dark=true → 0x3b83_126f；dark=false → 0x3b83_126f）。入参仅 bool，无非有限输入。
+fn v641_hov_eps_f(dark: bool) -> f32 {
+    if dark { 0.004_f32 } else { 0.004_f32 }
+}
+
+/// v0.2.641：悬停 / 按压缓动接近满量阈值（f32，作为 `hv / lhv / rhv < ...` 的比较阈值，4 处调用）——
+/// 深色 0.996 / 浅色 0.996（两主题同值，无缓动），按旧内联 `< 0.996` 逐位一致
+/// （to_bits：dark=true → 0x3f7e_f9db；dark=false → 0x3f7e_f9db）。入参仅 bool，无非有限输入。
+fn v641_hov_full_f(dark: bool) -> f32 {
+    if dark { 0.996_f32 } else { 0.996_f32 }
 }
 
 
@@ -6920,4 +6936,22 @@ mod tests {
         assert!(v640_donut_row_tint_f(false).is_finite());
     }
 
+    #[test]
+    fn v641_hov_threshold_f_branches() {
+        use super::{v641_hov_eps_f, v641_hov_full_f};
+        // v0.2.641：起量阈值，与旧内联 > 0.004 逐位一致（to_bits）。
+        assert_eq!(v641_hov_eps_f(true).to_bits(), 0x3b83_126f);
+        assert_eq!(v641_hov_eps_f(false).to_bits(), 0x3b83_126f);
+        // v0.2.641：满量阈值，与旧内联 < 0.996 逐位一致（to_bits）。
+        assert_eq!(v641_hov_full_f(true).to_bits(), 0x3f7e_f9db);
+        assert_eq!(v641_hov_full_f(false).to_bits(), 0x3f7e_f9db);
+        for &dark in &[true, false] {
+            assert_eq!(v641_hov_eps_f(dark).to_bits(), 0.004_f32.to_bits());
+            assert_eq!(v641_hov_full_f(dark).to_bits(), 0.996_f32.to_bits());
+        }
+        assert!(v641_hov_eps_f(true).is_finite());
+        assert!(v641_hov_eps_f(false).is_finite());
+        assert!(v641_hov_full_f(true).is_finite());
+        assert!(v641_hov_full_f(false).is_finite());
+    }
 }

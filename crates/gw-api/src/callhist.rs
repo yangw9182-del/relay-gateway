@@ -11,6 +11,8 @@
 //! v0.2.571：`callhist_config.json` 入口抽成 `parse_callhist_config`，先剥前导 UTF-8 BOM
 //! 并 trim 判空（带 BOM 的合法配置不再被误判为损坏/回落默认关闭）；无 BOM 逐字节沿用旧行为。
 //! v0.2.592：明细查询的 `offset` 转 SQLite `i64` 抽成纯函数 `v592_offset_as_i64`（超上限饱和到 `i64::MAX`，不再回绕）。
+//! v0.2.641：summary 的 `fail_attempts` 有效值 `if total_i > 0 { fail_n.max(0).min(total_i - ok_i.max(0).min(total_i)) } else { fail_n.max(0) }`
+//! 抽成模块级私有纯函数 `v641_fail_attempts_eff`（与旧内联式全 i64 域逐位一致）；单测 27 → 28。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -381,11 +383,7 @@ impl CallHistStore {
         if let Some(o) = summary.as_object_mut() {
             // v0.2.516：fail_attempts 与 fail_pct 同源——异常库 fail 列超过 total 剩余空间时
             // 夹到 total-ok，保证 fail_attempts 与 fail_pct 口径一致；正常数据不变。
-            let fail_eff = if total_i > 0 {
-                fail_n.max(0).min(total_i - ok_i.max(0).min(total_i))
-            } else {
-                fail_n.max(0)
-            };
+            let fail_eff = v641_fail_attempts_eff(ok_i, fail_n, total_i);
             o.insert("fail_attempts".into(), json!(fail_eff));
             o.insert("success_pct".into(), json!(success_pct));
             o.insert("fail_pct".into(), json!(fail_pct_eff));
@@ -685,6 +683,19 @@ fn open_ro(db_path: &Path) -> Result<Connection, String> {
 /// 而非回绕成负数（SQLite 把负 OFFSET 当 0，会悄悄返回第一页）。
 fn v592_offset_as_i64(offset: usize) -> i64 {
     offset.min(i64::MAX as usize) as i64
+}
+
+/// v0.2.641：summary 的 `fail_attempts` 有效值（纯函数）。
+///
+/// 与旧内联式 `if total_i > 0 { fail_n.max(0).min(total_i - ok_i.max(0).min(total_i)) } else { fail_n.max(0) }`
+/// 全 i64 域逐位一致：`total_i > 0` 时 `ok_i.max(0).min(total_i)` 落在 `[0, total_i]`，故 `total_i - ...`
+/// 不会下溢（无需饱和减，也不改变任何输入的结果）；`total_i <= 0` 时只取 `fail_n.max(0)`。
+fn v641_fail_attempts_eff(ok_i: i64, fail_n: i64, total_i: i64) -> i64 {
+    if total_i > 0 {
+        fail_n.max(0).min(total_i - ok_i.max(0).min(total_i))
+    } else {
+        fail_n.max(0)
+    }
 }
 
 /// v0.2.511：调用历史 summary 的成功率/失败率百分比（0–100，1 位小数）。
@@ -2102,6 +2113,47 @@ mod tests {
         // 与旧内联式 `offset.min(i64::MAX as usize) as i64` 逐值一致。
         for o in [0usize, 1, 2, 63, 64, 1000, 1_000_000, usize::MAX] {
             assert_eq!(v592_offset_as_i64(o), o.min(i64::MAX as usize) as i64);
+        }
+    }
+
+    /// v0.2.641：`v641_fail_attempts_eff` 与原内联 if 式对照（逐项期望值由 Python 大整数实算）。
+    #[test]
+    fn v641_fail_attempts_eff_matches_inline() {
+        use super::v641_fail_attempts_eff;
+        let old = |ok_i: i64, fail_n: i64, total_i: i64| -> i64 {
+            if total_i > 0 {
+                fail_n.max(0).min(total_i - ok_i.max(0).min(total_i))
+            } else {
+                fail_n.max(0)
+            }
+        };
+        let table: [(i64, i64, i64, i64); 18] = [
+            (0, 0, 0, 0),
+            (0, 5, 0, 5),
+            (10, -3, 5, 0),
+            (0, 7, 10, 7),
+            (0, 20, 10, 10),
+            (30, 20, 10, 0),
+            (-10, -5, -3, 0),
+            (i64::MAX, i64::MAX, i64::MAX, 0),
+            (i64::MAX, 0, i64::MAX, 0),
+            (i64::MAX, i64::MIN, i64::MAX, 0),
+            (i64::MIN, i64::MIN, i64::MIN, 0),
+            (i64::MIN, 0, 10, 0),
+            (i64::MIN, 10, 10, 10),
+            (4, 3, 7, 3),
+            (3, 4, 7, 4),
+            (i64::MAX, i64::MAX, 0, i64::MAX),
+            (-1, 5, 5, 5),
+            (i64::MIN, i64::MAX, i64::MAX, i64::MAX),
+        ];
+        for (ok_i, fail_n, total_i, want) in table {
+            assert_eq!(
+                v641_fail_attempts_eff(ok_i, fail_n, total_i),
+                want,
+                "k=({ok_i},{fail_n},{total_i})"
+            );
+            assert_eq!(v641_fail_attempts_eff(ok_i, fail_n, total_i), old(ok_i, fail_n, total_i));
         }
     }
 }

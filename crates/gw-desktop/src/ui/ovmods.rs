@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.641：图表第一百四十五轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - hero 号池胶囊与自检胶囊圆点外晕透明度抽成纯函数 v641_pill_dot_halo_a（号池胶囊 adc 与自检胶囊 sdc 的 pt::a(..., a) 各 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.16 } else { 0.13 }`：深色恒 0.16（0x3e23_d70a）、浅色恒 0.13（0x3e05_1eb8）（用于 pt::a(col.accent/tone.c500(), a)，逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v641_pill_dot_halo_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 182 -> 183。
 //! v0.2.640：图表第一百四十四轮低风险打磨（复核 v0.2.639 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 时间窗口分段轨 / traffic 与 health 模式轨滑块描边半透明混色还原透明度抽成纯函数 v640_mode_track_edge_a（seg、traffic、health 滑块描边各 1 处，共 3 处调用点），替换旧内联
 //!   `if dark { 0.92 } else { 0.88 }`：深色恒 0.92（0x3f6b_851f）、浅色恒 0.88（0x3f61_47ae）（用于 pt::a(pt::mix(col.border, col.accent, 0.46/0.48), a)，逐位一致）；
@@ -1274,7 +1279,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             pt::boxed(p, pr, 11, pt::a(col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, bp_c));
             pt::top_hl(p, pr, 11, dark, 0.85);
             let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
-            p.circle_filled(adc, 5.2, pt::a(col.accent, if dark { 0.16 } else { 0.13 }));
+            p.circle_filled(adc, 5.2, pt::a(col.accent, v641_pill_dot_halo_a(dark)));
             p.circle_filled(adc, 2.4, col.accent);
             p.circle_filled(Pos2::new(adc.x - 0.55, adc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
             pt::tl(p, &bp_show, pr.min.x + 18.0, pr.center().y, 11.0, false, pt::mix(col.ink, col.accent, 0.45));
@@ -1297,7 +1302,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, sp_c));
             pt::top_hl(p, pr, 11, dark, 0.85);
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
-            p.circle_filled(sdc, 5.2, pt::a(tone.c500(), if dark { 0.16 } else { 0.13 }));
+            p.circle_filled(sdc, 5.2, pt::a(tone.c500(), v641_pill_dot_halo_a(dark)));
             p.circle_filled(sdc, 2.4, tone.c500());
             p.circle_filled(Pos2::new(sdc.x - 0.55, sdc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
             pt::tl(p, label, pr.min.x + 18.0, pr.center().y, 11.0, false, tc);
@@ -3600,6 +3605,14 @@ fn v640_mode_track_edge_a(dark: bool) -> f32 {
 /// 用于 pt::a(tone.c500(), a)；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v640_tone_shadow_a(dark: bool) -> f32 {
     if dark { 0.34f32 } else { 0.22f32 }
+}
+
+/// v0.2.641：hero 号池胶囊与自检胶囊圆点外晕透明度（纯逻辑，便于单测）——
+/// 深色恒 0.16（0x3e23_d70a）、浅色恒 0.13（0x3e05_1eb8），与旧内联 `if dark { 0.16 } else { 0.13 }` 逐位一致，
+/// 用于 pt::a(col.accent / tone.c500(), a)；无浮点输入、无退化分支；
+/// 常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v641_pill_dot_halo_a(dark: bool) -> f32 {
+    if dark { 0.16f32 } else { 0.13f32 }
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -9911,5 +9924,27 @@ mod tests {
             assert_eq!(v640_tone_shadow_a(false).to_bits(), 0x3e61_47ae);
         }
         assert_eq!(v640_tone_shadow_a(false), v640_tone_shadow_a(false));
+    }
+
+    // ---- v0.2.641：hero 号池胶囊 / 自检胶囊圆点外晕透明度抽离 v641_pill_dot_halo_a ----
+    #[test]
+    fn v641_pill_dot_halo_a_branches() {
+        use super::v641_pill_dot_halo_a;
+        assert_eq!(v641_pill_dot_halo_a(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v641_pill_dot_halo_a(false).to_bits(), 0x3e05_1eb8);
+        assert!(v641_pill_dot_halo_a(true).is_finite());
+        assert!(v641_pill_dot_halo_a(false).is_finite());
+        assert!(v641_pill_dot_halo_a(true) > 0.0 && v641_pill_dot_halo_a(true) <= 1.0);
+        assert!(v641_pill_dot_halo_a(false) > 0.0 && v641_pill_dot_halo_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.16 } else { 0.13 };
+            assert_eq!(v641_pill_dot_halo_a(dark).to_bits(), old.to_bits());
+            assert_eq!(v641_pill_dot_halo_a(dark).to_bits(), v641_pill_dot_halo_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v641_pill_dot_halo_a(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v641_pill_dot_halo_a(false).to_bits(), 0x3e05_1eb8);
+        }
+        assert_eq!(v641_pill_dot_halo_a(false), v641_pill_dot_halo_a(false));
     }
 }

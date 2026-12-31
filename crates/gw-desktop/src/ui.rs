@@ -105,6 +105,7 @@
 //! - v0.2.639：低风险纯重构（2 处，2026-12-31）—— 单行输入框（text_input）与多行文本域（text_area）顶部受光墨色发丝线 alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参，2 处调用）抽为纯函数 `v639_tif_hline_a`：深色 0.12 / 浅色 0.05 常量（无缓动），按旧内联 `if dark { 0.12 } else { 0.05 }` 逐位一致（to_bits：dark=true → 0x3df5_c28f；dark=false → 0x3d4c_cccd）；搜索框（search_box）底缘墨色隐线 alpha 与插件市场芯片 / 默认选项芯片 / 市场插件包名芯片底面墨色淡染混比（f32，作为 `pt::a(col.ink, ...)` 与 `pt::mix(col.surface, col.ink, ...)` 的入参，2 + 3 = 5 处调用）抽为纯函数 `v639_ink_wash_f`：深色 0.05 / 浅色 0.03 常量（无缓动），按旧内联 `if dark { 0.05 } else { 0.03 }` / `if col.dark { 0.05 } else { 0.03 }` 逐位一致（to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3cf5_c28f）。两函数共用测试 `v639_tif_hline_and_ink_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.637：低风险纯重构（2 处，2026-12-31）—— 聚焦外环（搜索框 / 单行输入框 / 多行文本域 focused 分支）强调色内描边 alpha（f32，作为 pt::a(col.accent, ...) 的 alpha 入参，3 处调用）抽为纯函数 637_focus_ring_a：深色 0.20 / 浅色 0.13 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.13 } 逐位一致（to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e05_1eb8）；聚焦外环次描边与提示条悬停底墨色 alpha（f32，作为 pt::a(col.accent / col.ink, ...) 的 alpha 入参，5 处调用）抽为纯函数 637_focus_ring2_a：深色 0.09 / 浅色 0.06 常量（无缓动），按旧内联 if dark { 0.09 } else { 0.06 } 逐位一致（to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d75_c28f）。两函数共用测试 637_focus_ring_a_branches（mod tests 末尾），沿用既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.640：低风险纯重构（2 处，2026-12-31）—— 卡片 / 面板底面墨色轻染混比（13 处调用）抽为纯函数 640_surface_ink_wash_f：深色 0.06 / 浅色 0.035（to_bits：true → 0x3d75_c28f；false → 0x3d0f_5c29）；底轨 / 语义淡染混比（8 处调用）抽为纯函数 640_surface_ink_mix2_f：深色 0.12 / 浅色 0.07（to_bits：true → 0x3df5_c28f；false → 0x3d8f_5c29）。两函数共用测试 640_ink_wash_and_mix2_f_branches（mod tests 末尾），入参仅 bool，无非有限输入，逐位一致；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。，不新增常驻重绘。
+//! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 语义淡染底 / 徽章淡底 alpha（10 处调用）抽为纯函数 `v641_stroke_soft_a`：深色 0.13 / 浅色 0.08（to_bits：true → 0x3e05_1eb8；false → 0x3da3_d70a）；语义徽章描边 / 底部刻线柔光 alpha（8 处调用）抽为纯函数 `v641_stroke_mid_a`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -2081,7 +2082,7 @@ impl NativeApp {
                     p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.55 } else { 0.42 })), StrokeKind::Inside);
                     pt::top_hl(&p, r, 8, dark, 0.9);
                 } else if hv > 0.001 {
-                    p.rect_filled(r, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.13 } else { 0.08 } * hv));
+                    p.rect_filled(r, CornerRadius::same(8), pt::mix(col.surface, col.accent, v641_stroke_soft_a(dark) * hv));
                     pt::top_hl(&p, r, 8, dark, 0.7 * hv);
                 }
                 let ic = if $on { col.accent } else { pt::mix(col.muted, col.ink, hv) };
@@ -2114,7 +2115,7 @@ impl NativeApp {
         let thv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_theme").with("hv"), rt.hovered() || rt.is_pointer_button_down_on(), 0.14);
         pt::glow(&p, tr, 9, col.accent, 0.26 * thv, 10);
         pt::shadow(&p, tr, 9, [0, 1], 3, col.shadow_ink(if dark { 97 } else { 31 }));
-        let tr_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.13 } else { 0.08 } * thv);
+        let tr_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, v641_stroke_soft_a(dark) * thv);
         pt::boxed(&p, tr, 9, tr_fill, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.48 * thv)));
         pt::top_hl(&p, tr, 9, dark, 0.9);
         pt::icon(&p, Rect::from_center_size(Pos2::new(tr.min.x + 16.0, cy), Vec2::splat(14.0)), Icon::Palette, pt::mix(col.muted, col.accent, thv), 1.45);
@@ -3912,7 +3913,7 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
                 ui.allocate_ui_with_layout(Vec2::new(104.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
-                    pt::glow(ui.painter(), ltk, 2, col.accent, if dark { 0.30 } else { 0.20 }, 5);
+                    pt::glow(ui.painter(), ltk, 2, col.accent, v641_stroke_mid_a(dark), 5);
                     ui.painter().rect_filled(
                         Rect::from_min_size(Pos2::new(ltk.min.x - 2.0, ltk.min.y - 2.0), Vec2::new(7.0, 16.0)),
                         CornerRadius::same(4),
@@ -7129,7 +7130,7 @@ impl NativeApp {
                         let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
                         let av_is_muted = g_alive <= 0 && g_cooled <= 0;
                         egui::Frame::new()
-                            .fill(pt::a(g_color, if av_is_muted { if col.dark { 0.07 } else { 0.045 } } else if col.dark { 0.13 } else { 0.08 }))
+                            .fill(pt::a(g_color, if av_is_muted { if col.dark { 0.07 } else { 0.045 } } else { v641_stroke_soft_a(col.dark) }))
                             .stroke(Stroke::new(
                                 1.0,
                                 pt::a(g_color, if av_is_muted { 0.62 } else if col.dark { 0.34 } else { 0.24 })),
@@ -7176,7 +7177,7 @@ impl NativeApp {
                             (col.muted, true)
                         };
                         egui::Frame::new()
-                            .fill(pt::a(g_sf_color, if sf_muted { if col.dark { 0.07 } else { 0.045 } } else if col.dark { 0.13 } else { 0.08 }))
+                            .fill(pt::a(g_sf_color, if sf_muted { if col.dark { 0.07 } else { 0.045 } } else { v641_stroke_soft_a(col.dark) }))
                             .stroke(Stroke::new(
                                 1.0,
                                 pt::a(g_sf_color, if sf_muted { 0.62 } else if col.dark { 0.34 } else { 0.24 })),
@@ -7403,7 +7404,7 @@ impl NativeApp {
                         let a_sf_hover = format!("成功 {} 次 · 失败 {} 次", group_num(a_ok), group_num(a_fail));
                         egui::Frame::new()
                             .fill(pt::a(a_sf_col, v640_surface_ink_mix2_f(col.dark)))
-                            .stroke(Stroke::new(1.0, pt::a(a_sf_col, if col.dark { 0.30 } else { 0.20 })))
+                            .stroke(Stroke::new(1.0, pt::a(a_sf_col, v641_stroke_mid_a(col.dark))))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
                             .show(ui, |ui| {
@@ -7417,7 +7418,7 @@ impl NativeApp {
                             let a_ms_hover = format!("最近一次调用耗时：{} ms", group_num(a_ms));
                             egui::Frame::new()
                                 .fill(pt::a(a_ms_col, v640_surface_ink_mix2_f(col.dark)))
-                                .stroke(Stroke::new(1.0, pt::a(a_ms_col, if col.dark { 0.30 } else { 0.20 })))
+                                .stroke(Stroke::new(1.0, pt::a(a_ms_col, v641_stroke_mid_a(col.dark))))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(7, 1))
                                 .show(ui, |ui| {
@@ -7683,7 +7684,7 @@ impl NativeApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (ftk, _) = ui.allocate_exact_size(Vec2::new(2.5, 10.0), Sense::hover());
-                            pt::glow(ui.painter(), ftk, 1, col.accent, if col.dark { 0.30 } else { 0.20 }, 4);
+                            pt::glow(ui.painter(), ftk, 1, col.accent, v641_stroke_mid_a(col.dark), 4);
                             ui.painter().rect_filled(ftk, CornerRadius::same(1), pt::a(col.accent, 0.74));
                             ui.label(RichText::new(t).size(11.6).strong().color(pt::mix(col.muted, col.ink, 0.16)));
                         });
@@ -8814,7 +8815,7 @@ impl NativeApp {
                         let sp_txt = group_num(sp);
                         // v0.2.506：语义芯片补微落影 + 玻璃受光，与对照表数值芯片统一。
                         let sp_chip = egui::Frame::new()
-                            .fill(pt::a(col.info(), if col.dark { 0.13 } else { 0.08 }))
+                            .fill(pt::a(col.info(), v641_stroke_soft_a(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.info(), if col.dark { 0.34 } else { 0.22 })))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 1))
@@ -8839,7 +8840,7 @@ impl NativeApp {
                     let al_tip = if al > 0 { format!("当前存活账号数：{} 个", group_num(al)) } else { "暂无存活账号可调度".to_string() };
                     // v0.2.506：存活账号芯片补微落影 + 玻璃受光，与拼写数芯片一致。
                     let al_chip = egui::Frame::new()
-                        .fill(pt::a(al_tone, if col.dark { 0.13 } else { 0.08 }))
+                        .fill(pt::a(al_tone, v641_stroke_soft_a(col.dark)))
                         .stroke(Stroke::new(1.0, pt::a(al_tone, if col.dark { 0.34 } else { 0.22 })))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(7, 1))
@@ -9131,7 +9132,7 @@ impl NativeApp {
                         // v0.2.452：耗时改语义色芯片。
                         let ms_chip = egui::Frame::new()
                             .fill(pt::a(ms_col, v640_surface_ink_mix2_f(col.dark)))
-                            .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
+                            .stroke(Stroke::new(1.0, pt::a(ms_col, v641_stroke_mid_a(col.dark))))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
                             .show(ui, |ui| {
@@ -9229,7 +9230,7 @@ impl NativeApp {
                         // v0.2.452：入账改语义色芯片（正绿 / 负红 / 零淡灰）。
                         // v0.2.502：芯片补微落影 + 顶部受光发丝线（语义色芯片统一玻璃态）。
                         let inc_chip = egui::Frame::new()
-                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, if col.dark { 0.13 } else { 0.08 }) })
+                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, v641_stroke_soft_a(col.dark)) })
                             .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9604,7 +9605,7 @@ impl NativeApp {
                         // v0.2.454：耗时改语义色芯片。
                         let hms_chip = egui::Frame::new()
                             .fill(pt::a(ms_col, v640_surface_ink_mix2_f(col.dark)))
-                            .stroke(Stroke::new(1.0, pt::a(ms_col, if col.dark { 0.30 } else { 0.20 })))
+                            .stroke(Stroke::new(1.0, pt::a(ms_col, v641_stroke_mid_a(col.dark))))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
                             .show(ui, |ui| {
@@ -9646,7 +9647,7 @@ impl NativeApp {
                         // v0.2.454：费用改芯片（有费用→信息蓝淡底，零费用→淡灰描边占位）。
                         let hcost_chip = egui::Frame::new()
                             .fill(if cost > 0.0 { pt::a(col.info(), v640_surface_ink_mix2_f(col.dark)) } else { pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }) })
-                            .stroke(Stroke::new(1.0, if cost > 0.0 { pt::a(col.info(), if col.dark { 0.30 } else { 0.20 }) } else { pt::a(col.border, 0.72) }))
+                            .stroke(Stroke::new(1.0, if cost > 0.0 { pt::a(col.info(), v641_stroke_mid_a(col.dark)) } else { pt::a(col.border, 0.72) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
                             .shadow(egui::Shadow {
@@ -9886,7 +9887,7 @@ impl NativeApp {
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
                         let inc_txt = if inc == 0.0 { "—".to_string() } else { format!("{:+.2}", inc) };
                         let inc_chip2 = egui::Frame::new()
-                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, if col.dark { 0.13 } else { 0.08 }) })
+                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, v641_stroke_soft_a(col.dark)) })
                             .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -10274,7 +10275,7 @@ impl NativeApp {
                             // v0.2.452：延迟改语义色芯片。
                             let lat_chip = egui::Frame::new()
                                 .fill(pt::a(lat_col, v640_surface_ink_mix2_f(col.dark)))
-                                .stroke(Stroke::new(1.0, pt::a(lat_col, if col.dark { 0.30 } else { 0.20 })))
+                                .stroke(Stroke::new(1.0, pt::a(lat_col, v641_stroke_mid_a(col.dark))))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 1))
                                 .shadow(egui::Shadow {
@@ -13078,7 +13079,7 @@ impl NativeApp {
                         let total_reqs = jint(k, "total_reqs");
                         let use_tone = if total_reqs > 0 { col.info() } else { col.muted };
                         egui::Frame::new()
-                            .fill(pt::a(use_tone, if total_reqs > 0 { if col.dark { 0.13 } else { 0.08 } } else { if col.dark { 0.07 } else { 0.045 } }))
+                            .fill(pt::a(use_tone, if total_reqs > 0 { v641_stroke_soft_a(col.dark) } else { if col.dark { 0.07 } else { 0.045 } }))
                             .stroke(Stroke::new(
                                 1.0,
                                 pt::a(use_tone, if total_reqs > 0 { if col.dark { 0.34 } else { 0.24 } } else { 0.66 }),
@@ -13102,7 +13103,7 @@ impl NativeApp {
                         let daily_limit = jint(k, "daily_limit");
                         let lim_tone = if daily_limit > 0 { col.accent } else { col.muted };
                         egui::Frame::new()
-                            .fill(pt::a(lim_tone, if daily_limit > 0 { if col.dark { 0.13 } else { 0.08 } } else { if col.dark { 0.07 } else { 0.045 } }))
+                            .fill(pt::a(lim_tone, if daily_limit > 0 { v641_stroke_soft_a(col.dark) } else { if col.dark { 0.07 } else { 0.045 } }))
                             .stroke(Stroke::new(
                                 1.0,
                                 pt::a(lim_tone, if daily_limit > 0 { if col.dark { 0.34 } else { 0.24 } } else { 0.66 }),
@@ -13314,6 +13315,21 @@ fn v640_surface_ink_wash_f(dark: bool) -> f32 {
 /// 逐位一致（to_bits：dark=true → 0x3df5_c28f；dark=false → 0x3d8f_5c29）。入参仅 bool，无非有限输入。
 fn v640_surface_ink_mix2_f(dark: bool) -> f32 {
     if dark { 0.12_f32 } else { 0.07_f32 }
+}
+
+
+/// v0.2.641：语义淡染底 / 徽章淡底 alpha（f32，作为 `pt::a(..., ...)` 与 `pt::mix(col.surface, col.accent, ... * hv)` 的 alpha 入参，10 处调用）——
+/// 深色 0.13 / 浅色 0.08 常量（无缓动），按旧内联 `if col.dark { 0.13 } else { 0.08 }` / `if dark { 0.13 } else { 0.08 }` 逐位一致
+/// （to_bits：dark=true → 0x3e05_1eb8；dark=false → 0x3da3_d70a）。入参仅 bool，无非有限输入。
+fn v641_stroke_soft_a(dark: bool) -> f32 {
+    if dark { 0.13_f32 } else { 0.08_f32 }
+}
+
+/// v0.2.641：语义徽章描边 / 底部刻线柔光 alpha（f32，作为 `pt::a(..., ...)` 与 `pt::glow(..., col.accent, ...)` 的 alpha 入参，8 处调用）——
+/// 深色 0.30 / 浅色 0.20 常量（无缓动），按旧内联 `if col.dark { 0.30 } else { 0.20 }` / `if dark { 0.30 } else { 0.20 }` 逐位一致
+/// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
+fn v641_stroke_mid_a(dark: bool) -> f32 {
+    if dark { 0.30_f32 } else { 0.20_f32 }
 }
 
 
@@ -16826,4 +16842,24 @@ mod tests {
         assert!(v640_surface_ink_mix2_f(false).is_finite());
     }
 
+    #[test]
+    fn v641_stroke_alpha_f_branches() {
+        use super::{v641_stroke_mid_a, v641_stroke_soft_a};
+        // v0.2.641：淡染底 alpha，与旧内联 if col.dark { 0.13 } else { 0.08 } 逐位一致（to_bits）。
+        assert_eq!(v641_stroke_soft_a(true).to_bits(), 0x3e05_1eb8);
+        assert_eq!(v641_stroke_soft_a(false).to_bits(), 0x3da3_d70a);
+        // v0.2.641：徽章描边 alpha，与旧内联 if col.dark { 0.30 } else { 0.20 } 逐位一致（to_bits）。
+        assert_eq!(v641_stroke_mid_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v641_stroke_mid_a(false).to_bits(), 0x3e4c_cccd);
+        for &dark in &[true, false] {
+            let old_soft = if dark { 0.13_f32 } else { 0.08_f32 };
+            assert_eq!(v641_stroke_soft_a(dark).to_bits(), old_soft.to_bits());
+            let old_mid = if dark { 0.30_f32 } else { 0.20_f32 };
+            assert_eq!(v641_stroke_mid_a(dark).to_bits(), old_mid.to_bits());
+        }
+        assert!(v641_stroke_soft_a(true).is_finite());
+        assert!(v641_stroke_soft_a(false).is_finite());
+        assert!(v641_stroke_mid_a(true).is_finite());
+        assert!(v641_stroke_mid_a(false).is_finite());
+    }
 }

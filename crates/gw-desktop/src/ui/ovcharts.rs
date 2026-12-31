@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.641：图表第一百四十五轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 柱状图峰值柱柔光底透明度 / 双线成功率面积填充基透明度抽成纯函数 v641_vbar_peak_glow_a（vbar 峰值柱 g_base 与 line_chart2 成功率曲线 area_gradient 基透明度各 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.36 } else { 0.22 }`：深色恒 0.36（0x3eb8_51ec）、浅色恒 0.22（0x3e61_47ae）（分别用于 pt::glow 透明度与 pt::a(okc, a)，逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v641_vbar_peak_glow_a_branches，覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 185 -> 186。
 //! v0.2.640：图表第一百四十四轮低风险打磨（复核 v0.2.639 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 条形图（hbar）占比列悬停行 / 悬停浮层读数与 ink 混色权重抽成纯函数 v640_hbar_pct_hover_mix_k（hbar 占比列悬停行 1 处与悬停浮层读数 2 处，共 3 处调用点），替换旧内联
 //!   `if dark { 0.25 } else { 0.30 }`：深色恒 0.25（0x3e80_0000）、浅色恒 0.30（0x3e99_999a）（用于 pt::mix(r.color, col.ink, k)，逐位一致）；
@@ -2628,7 +2633,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let c_top = pt::mix(base_c, Color32::WHITE, if dark { if is_peak { 0.30 } else if short { 0.30 } else { 0.20 } } else { if is_peak { 0.12 } else if short { 0.10 } else { 0.06 } });
             let c_mid = pt::mix(base_c, col.surface, v638_grid_end_a(dark));
             let c_bot = pt::mix(base_c, col.surface, if dark { if short { 0.26 / dboost } else { 0.52 } } else { if short { 0.42 } else { 0.62 } });
-            let g_base = if is_peak { if dark { 0.36 } else { 0.22 } } else if short { if dark { 0.30 } else { 0.18 } } else { if dark { 0.22 } else { 0.13 } };
+            let g_base = if is_peak { v641_vbar_peak_glow_a(dark) } else if short { if dark { 0.30 } else { 0.18 } } else { if dark { 0.22 } else { 0.13 } };
             let g_hov = if dark { 0.50 } else { 0.32 };
             let glow_a = if dimmed { 0.10 + (g_hov - 0.10) * hv } else { g_base + (g_hov - g_base) * hv };
             pt::glow(p, br, cr.nw, base_c, glow_a, if is_hov || hv > 0.3 { 10 } else { 7 });
@@ -4144,7 +4149,7 @@ fn line_chart2_impl(
     // 浅色主题中段衰减更快（mid_k 更小），减少两片面积叠加后的发灰发脏。
     let mid_k = v638_area_mid_k(dark);
     area_gradient(p, &fl_curve, plot.max.y, pt::a(flc, if dark { 0.16 } else { 0.09 }), if dark { mid_k } else { 0.20 });
-    area_gradient(p, &ok_curve, plot.max.y, pt::a(okc, if dark { 0.36 } else { 0.22 }), mid_k);
+    area_gradient(p, &ok_curve, plot.max.y, pt::a(okc, v641_vbar_peak_glow_a(dark)), mid_k);
     // 底部基线：重申语义色渐隐线
     area_base_line(p, plot.min.x, plot.max.x, plot.max.y, okc, if dark { 0.40 } else { 0.28 });
     // 参考层：P95 水平虚线 + 峰值桶垂直虚线（summary 提供时）
@@ -5932,6 +5937,14 @@ fn v640_hbar_pct_hover_mix_k(dark: bool) -> f32 {
 /// 常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v640_ink_hi_mix_k(dark: bool) -> f32 {
     if dark { 0.35f32 } else { 0.45f32 }
+}
+
+/// v0.2.641：柱状图峰值柱柔光底透明度 / 双线成功率面积填充基透明度（纯逻辑，便于单测）——
+/// 深色恒 0.36（0x3eb8_51ec）、浅色恒 0.22（0x3e61_47ae），与旧内联 `if dark { 0.36 } else { 0.22 }` 逐位一致，
+/// 用于 vbar 峰值柱 g_base（pt::glow）与 line_chart2 成功率面积填充 pt::a(okc, a)；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v641_vbar_peak_glow_a(dark: bool) -> f32 {
+    if dark { 0.36f32 } else { 0.22f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10738,5 +10751,27 @@ mod tests {
             assert_eq!(v640_ink_hi_mix_k(false).to_bits(), 0x3ee6_6666);
         }
         assert_eq!(v640_ink_hi_mix_k(false), v640_ink_hi_mix_k(false));
+    }
+
+    // ---- v0.2.641：柱状图峰值柱柔光底 / 双线成功率面积填充基透明度抽离 v641_vbar_peak_glow_a ----
+    #[test]
+    fn v641_vbar_peak_glow_a_branches() {
+        use super::v641_vbar_peak_glow_a;
+        assert_eq!(v641_vbar_peak_glow_a(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v641_vbar_peak_glow_a(false).to_bits(), 0x3e61_47ae);
+        assert!(v641_vbar_peak_glow_a(true).is_finite());
+        assert!(v641_vbar_peak_glow_a(false).is_finite());
+        assert!(v641_vbar_peak_glow_a(true) > 0.0 && v641_vbar_peak_glow_a(true) <= 1.0);
+        assert!(v641_vbar_peak_glow_a(false) > 0.0 && v641_vbar_peak_glow_a(false) <= 1.0);
+        for dark in [true, false] {
+            let old: f32 = if dark { 0.36 } else { 0.22 };
+            assert_eq!(v641_vbar_peak_glow_a(dark).to_bits(), old.to_bits());
+            assert_eq!(v641_vbar_peak_glow_a(dark).to_bits(), v641_vbar_peak_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v641_vbar_peak_glow_a(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v641_vbar_peak_glow_a(false).to_bits(), 0x3e61_47ae);
+        }
+        assert_eq!(v641_vbar_peak_glow_a(false), v641_vbar_peak_glow_a(false));
     }
 }

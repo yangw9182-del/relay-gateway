@@ -10,6 +10,10 @@
 //!    旧站点数远大于新数时拒绝写入（历史上出过 4158 站被写成 139 站的事故）。
 //! 2. **并发只用来跑请求，落盘必须串行**：每个 worker 只把结果塞队列，
 //!    主线程独占写盘。
+//!
+//! v0.2.641：配置缓存闲置到期判定 `now.saturating_sub(used) >= CONFIG_IDLE_RELEASE`
+//! 抽成模块级私有纯函数 `v641_config_cache_idle_expired`（`tick_idle`/`site_count` 两处 `>=` 判定共用；
+//! `load_config` 的 `<` 命中判定保持原式），全 u64 域逐位一致，含时钟回拨/饱和边界；单测 25 → 26。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -1648,6 +1652,17 @@ pub struct Checkiner {
 /// 整份配置闲置多久后释放（秒）。
 const CONFIG_IDLE_RELEASE: u64 = 180;
 
+/// v0.2.641：配置缓存闲置到期判定（纯函数，旧内联式 `now.saturating_sub(used) >= CONFIG_IDLE_RELEASE`）。
+///
+/// 全 u64 域与旧内联式逐位一致：
+/// - `now >= used`：`now - used >= 180` → `true`（到期释放）；`now - used < 180` → `false`（仍命中）；
+/// - 时钟回拨 `now < used`：饱和减得 0，`0 >= 180` 为 `false`（不释放，视为刚用过）；
+/// - 极端边界：`now == u64::MAX` 时 `used <= u64::MAX - 180`（差 >= 180）为 `true`，
+///   `used == u64::MAX - 179`（差 179）为 `false`。
+fn v641_config_cache_idle_expired(now: u64, used: u64) -> bool {
+    now.saturating_sub(used) >= CONFIG_IDLE_RELEASE
+}
+
 impl Checkiner {
     pub fn new(
         config_path: PathBuf,
@@ -1697,7 +1712,7 @@ impl Checkiner {
         let now = now_secs();
         let mut g = self.cache.lock();
         if let Some((_, used, _)) = g.as_ref() {
-            if now.saturating_sub(*used) >= CONFIG_IDLE_RELEASE {
+            if v641_config_cache_idle_expired(now, *used) {
                 *g = None;
             }
         }
@@ -1711,7 +1726,7 @@ impl Checkiner {
         {
             let mut g = self.cache.lock();
             if let Some((_, used, _)) = g.as_ref() {
-                if now.saturating_sub(*used) >= CONFIG_IDLE_RELEASE {
+                if v641_config_cache_idle_expired(now, *used) {
                     *g = None;
                 }
             }
@@ -3842,5 +3857,31 @@ mod tests {
         assert_eq!(v581_busy_lock_pid(" \t\n"), 0);
         assert_eq!(v581_busy_lock_pid("not-a-pid"), 0);
         assert_eq!(v581_busy_lock_pid("-7"), 0);
+    }
+
+    /// v0.2.641：`v641_config_cache_idle_expired` 与原内联 `now.saturating_sub(used) >= CONFIG_IDLE_RELEASE` 对照。
+    #[test]
+    fn v641_config_cache_idle_expired_edges() {
+        use super::v641_config_cache_idle_expired;
+        let old = |now: u64, used: u64| -> bool { now.saturating_sub(used) >= 180 };
+        let table: [(u64, u64, bool); 13] = [
+            (0, 0, false),
+            (179, 0, false),
+            (180, 0, true),
+            (180, 1, false),
+            (200, 0, true),
+            (100, 200, false),
+            (u64::MAX, 0, true),
+            (u64::MAX, u64::MAX - 180, true),
+            (u64::MAX, u64::MAX - 179, false),
+            (u64::MAX, u64::MAX - 181, true),
+            (u64::MAX, u64::MAX, false),
+            (180, u64::MAX, false),
+            (u64::MAX / 2, u64::MAX, false),
+        ];
+        for (now, used, want) in table {
+            assert_eq!(v641_config_cache_idle_expired(now, used), want, "k=({now},{used})");
+            assert_eq!(v641_config_cache_idle_expired(now, used), old(now, used));
+        }
     }
 }
