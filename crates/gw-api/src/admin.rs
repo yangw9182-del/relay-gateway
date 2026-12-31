@@ -133,6 +133,13 @@
 //! `used >= limit`（恰等 / 超出 / `u64::MAX`）→ `false`；`limit = u64::MAX` 时仅 `used = u64::MAX` → `false`；
 //! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v630_daily_ok_branches`（`#[test]` L11223，函数 L11224），测试数 96 -> 97。
+//! - v0.2.631：`GET /api/proxy`（`proxy_state`）的方案归类判定 `p.scheme.to_ascii_lowercase().starts_with("socks")`
+//! 抽成纯函数 `v631_scheme_is_socks(scheme: &str) -> bool`（定 603，调 2932，位于 `proxy_state`（定 L2909）内；
+//! 复核上一轮 `v630_daily_ok` 现定 L586、调 L2453，`#[test]` 现 L11223 / 函数 L11224 未回退）；
+//! 先 `to_ascii_lowercase()` 再前缀 `starts_with("socks")`：`socks` / `socks4` / `socks5` / `socks5h` 及任意 ASCII 大小写（`SOCKS5` / `Socks`）
+//! → true；空串 / 纯空白 / `http` / `https` / `HTTP` / `soc` / `sock` / 全角 `ｓｏｃｋｓ` / 首尾带空白 / `socks` 后置 → false；
+//! 纯 `&str` ASCII 小写化 + 前缀比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v631_scheme_is_socks_branches`（`#[test]` 11289，函数 11290），测试数 97 -> 98。
 
 use std::collections::HashMap;
 
@@ -586,6 +593,16 @@ fn v629_daily_remaining(limit: u64, used: u64) -> Option<u64> {
 fn v630_daily_ok(limit: u64, used: u64) -> bool {
     // v0.2.630：limit==0 不限额恒可用，否则已用严格小于上限才可用。
     limit == 0 || used < limit
+}
+
+/// v0.2.631：`proxy_state` 的方案归类判定 `p.scheme.to_ascii_lowercase().starts_with("socks")` 抽成纯函数。
+/// 先按 ASCII 折叠成小写再判前缀 `"socks"`：`"socks"` / `"socks4"` / `"socks5"` / `"socks5h"` 及任意 ASCII 大小写
+/// （`"SOCKS"` / `"Socks5"` / `"sOcKs4"`）→ `true`；空串、`"http"` / `"https"` / `"soc"` / `"sock"`、全角字母、
+/// 前后带空白、首尾带换行均 → `false`。与旧内联式 `to_ascii_lowercase().starts_with("socks")` 逐位一致；
+/// 纯 `&str` ASCII 小写化 + 前缀比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v631_scheme_is_socks(scheme: &str) -> bool {
+    // v0.2.631：ASCII 忽略大小写后以 socks 为前缀视为 socks 出口。
+    scheme.to_ascii_lowercase().starts_with("socks")
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -2911,7 +2928,8 @@ pub async fn proxy_state(State(ctx): State<Ctx>) -> Response {
     let mut http_n = 0usize;
     let mut socks_n = 0usize;
     for p in &all_alive {
-        if p.scheme.to_ascii_lowercase().starts_with("socks") {
+        // v0.2.631：方案归类判定走纯函数 v631_scheme_is_socks（逐位一致）。
+        if v631_scheme_is_socks(p.scheme.as_str()) {
             socks_n += 1;
         } else {
             http_n += 1;
@@ -11265,5 +11283,81 @@ mod tests {
             let old = limit == 0 || used < limit;
             assert_eq!(v630_daily_ok(limit, used), old, "limit={limit} used={used}");
         }
+    }
+
+    // ---- v0.2.631：proxy_state 方案归类判定抽离 v631_scheme_is_socks ----
+    #[test]
+    fn v631_scheme_is_socks_branches() {
+        use super::v631_scheme_is_socks;
+
+        // 常规：socks 系列（小写）全部归 socks。
+        assert!(v631_scheme_is_socks("socks"));
+        assert!(v631_scheme_is_socks("socks4"));
+        assert!(v631_scheme_is_socks("socks5"));
+        assert!(v631_scheme_is_socks("socks5h"));
+        assert!(v631_scheme_is_socks("socks4a"));
+        // ASCII 大小写折叠：混合 / 全大写仍归 socks。
+        assert!(v631_scheme_is_socks("SOCKS"));
+        assert!(v631_scheme_is_socks("SOCKS5"));
+        assert!(v631_scheme_is_socks("Socks4"));
+        assert!(v631_scheme_is_socks("sOcKs5H"));
+        // 非 socks：http 系列（含大写）及其它前缀。
+        assert!(!v631_scheme_is_socks(""));
+        assert!(!v631_scheme_is_socks("http"));
+        assert!(!v631_scheme_is_socks("https"));
+        assert!(!v631_scheme_is_socks("HTTP"));
+        assert!(!v631_scheme_is_socks("HTTPS"));
+        assert!(!v631_scheme_is_socks("soc"));
+        assert!(!v631_scheme_is_socks("sock"));
+        assert!(!v631_scheme_is_socks("sock5"));
+        assert!(!v631_scheme_is_socks("xsocks5"));
+        // 边界：不做 trim、不折叠非 ASCII（全角字母小写化后仍不是 ASCII socks 前缀）。
+        assert!(!v631_scheme_is_socks(" socks5"));
+        assert!(!v631_scheme_is_socks("socks5 "));
+        assert!(!v631_scheme_is_socks("\tsocks5\n"));
+        assert!(!v631_scheme_is_socks("socks5/"));
+        assert!(!v631_scheme_is_socks("\u{ff53}\u{ff4f}\u{ff43}\u{ff4b}\u{ff53}5"));
+        // 逐例对照旧内联式 `to_ascii_lowercase().starts_with("socks")`。
+        for &raw in &[
+            "",
+            " ",
+            "socks",
+            "socks4",
+            "socks5",
+            "socks5h",
+            "SOCKS",
+            "SOCKS5",
+            "Socks4",
+            "sOcKs5H",
+            "http",
+            "https",
+            "HTTP",
+            "soc",
+            "sock",
+            "sock5",
+            "xsocks5",
+            " socks5",
+            "socks5 ",
+            "\tsocks5\n",
+            "socks5/",
+            "\u{ff53}\u{ff4f}\u{ff43}\u{ff4b}\u{ff53}5",
+            "socks socks",
+        ] {
+            let old = raw.to_ascii_lowercase().starts_with("socks");
+            assert_eq!(v631_scheme_is_socks(raw), old, "scheme={raw:?}");
+        }
+        // 旧内联循环汇总对照：按 `/api/proxy` 原逻辑统计 socks 计数与 http 计数之和恒等总数。
+        let mut socks_n = 0usize;
+        let mut old_socks_n = 0usize;
+        for &raw in &["http", "SOCKS5", "socks4", "https", "Socks", "socks5h", "http"] {
+            if v631_scheme_is_socks(raw) {
+                socks_n += 1;
+            }
+            if raw.to_ascii_lowercase().starts_with("socks") {
+                old_socks_n += 1;
+            }
+        }
+        assert_eq!(socks_n, 4);
+        assert_eq!(socks_n, old_socks_n);
     }
 }

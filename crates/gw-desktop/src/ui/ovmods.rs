@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.631：图表第一百三十五轮低风险打磨（复核 v0.2.630 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.630 未回退：v630_connect_btn_shadow_u8（现 L3430）仍在原位、行为不变，两处调用表达式未变（现 L5341 / L5344）；测试 v630_connect_btn_shadow_u8_branches（现 #[test] L9368 / fn L9369）仍在原位；v629_connect_btn_hover_mix_k（现 L3421）与调用 L5331、测试 v629_connect_btn_hover_mix_k_branches（现 #[test] L9346 / fn L9347）亦未变；
+//! - connect 列表行分隔线高光白透明度抽成纯函数 v631_connect_row_sep_hi_u8（L3443，调用点 L5306，connect 行分隔线内），替换旧内联
+//!   `if dark { 12 } else { 56 }`（u8，用于 Color32::from_white_alpha）：
+//!   深色恒 12、浅色恒 56（按主题选取，与旧内联逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）；
+//! - 新增测试 1 个 v631_connect_row_sep_hi_u8_branches（#[test] L9402 / fn L9403），覆盖深浅两档取值、旧内联循环对照与重复调用稳定性；测试数 115 -> 116。
 //! v0.2.630：图表第一百三十四轮低风险打磨（复核 v0.2.629 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.629 未回退：v629_connect_btn_hover_mix_k（现 L3414）仍在原位、行为不变，调用表达式未变（现 L5316）；测试 v629_connect_btn_hover_mix_k_branches（现 #[test] L9331 / fn L9332）仍在原位；v628_connect_btn_hover_shadow_a（现 L3406）与调用 L5324、测试 #[test] L9310 / fn L9311 亦未变；
 //! - connect 行按钮阴影透明度抽成纯函数 v630_connect_btn_shadow_u8（L3423，调用点 L5326 / L5329，connect 行按钮悬停 / 常态阴影内），替换旧内联
@@ -3430,6 +3437,13 @@ fn v630_connect_btn_shadow_u8(hov: bool, dark: bool) -> u8 {
     }
 }
 
+/// v0.2.631：客户端接入凭证（connect）列表行分隔线高光白透明度（纯逻辑，便于单测）——
+/// 深色恒 12、浅色恒 56（与旧内联 `if dark { 12 } else { 56 }` 逐位一致，u8 常量用于 Color32::from_white_alpha）；
+/// 无浮点输入、无退化分支；对照旧内联上下文推断为 u8 字面量（from_white_alpha 形参 u8）。
+fn v631_connect_row_sep_hi_u8(dark: bool) -> u8 {
+    if dark { 12u8 } else { 56u8 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5288,7 +5302,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         }
         if ri + 1 < rows.len() {
             p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 11.0, Stroke::new(1.0, pt::a(col.border, 0.50)));
-            p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 12.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 12 } else { 56 })));
+            // v0.2.631：列表行分隔线高光白透明度走纯函数 v631_connect_row_sep_hi_u8（无浮点输入、无退化分支，恒逐位一致）。
+            p.hline(egui::Rangef::new(r.min.x + 2.0, r.max.x - 2.0), y + 12.5, Stroke::new(1.0, Color32::from_white_alpha(v631_connect_row_sep_hi_u8(dark))));
             p.rect_filled(
                 Rect::from_min_size(Pos2::new(r.min.x + 2.0, y + 10.2), Vec2::new(22.0, 1.6)),
                 CornerRadius::same(1),
@@ -9380,6 +9395,28 @@ mod tests {
             assert_eq!(v630_connect_btn_shadow_u8(true, false), 12u8);
             assert_eq!(v630_connect_btn_shadow_u8(false, true), 30u8);
             assert_eq!(v630_connect_btn_shadow_u8(false, false), 10u8);
+        }
+    }
+
+    // ---- v0.2.631：connect 列表行分隔线高光白透明度抽离 v631_connect_row_sep_hi_u8 ----
+    #[test]
+    fn v631_connect_row_sep_hi_u8_branches() {
+        use super::v631_connect_row_sep_hi_u8;
+        // v631_connect_row_sep_hi_u8：旧内联 `if dark { 12 } else { 56 }`（u8，用于 Color32::from_white_alpha）；
+        // 深色恒 12、浅色恒 56；无浮点输入、无退化分支。
+        assert_eq!(v631_connect_row_sep_hi_u8(true), 12u8);
+        assert_eq!(v631_connect_row_sep_hi_u8(false), 56u8);
+        // 循环对照旧内联：dark 两档逐位一致，且均落在 u8 合法范围内。
+        for dark in [false, true] {
+            let old: u8 = if dark { 12 } else { 56 };
+            let got = v631_connect_row_sep_hi_u8(dark);
+            assert_eq!(got, old);
+            assert_eq!(got.to_le_bytes(), old.to_le_bytes());
+        }
+        // 重复调用稳定：同一状态多次取值不变。
+        for _ in 0..3 {
+            assert_eq!(v631_connect_row_sep_hi_u8(true), 12u8);
+            assert_eq!(v631_connect_row_sep_hi_u8(false), 56u8);
         }
     }
 }

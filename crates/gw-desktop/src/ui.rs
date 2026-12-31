@@ -95,6 +95,7 @@
 //! - v0.2.627：低风险纯重构（1 处，2026-12-31）—— 开关行（toggle）悬停淡染底强调色混比 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v627_toggle_wash_f`：深色基底 0.075 / 浅色基底 0.048 乘悬停缓动值 tv_hv，按旧内联 `(if col.dark { 0.075 } else { 0.048 }) * tv_hv` 逐位一致（to_bits：深 tv_hv=0.0 → 0x0000_0000；深 0.5 → 0x3d19_999a；浅 0.5 → 0x3cc4_9ba6；深 1.0 → 0x3d99_999a；浅 1.0 → 0x3d44_9ba6；−0.0 保持旧式 0x8000_0000 符号位；有限极值 tv_hv=f32::MAX：深 0x7d99_9999 / 浅 0x7d44_9ba5，tv_hv=f32::MIN：深 0xfd99_9999 / 浅 0xfd44_9ba5，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：tv_hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 6797 行、调用点第 4021 行（1 处）、测试 `v627_toggle_wash_f_branches` 第 16341 行（fn 第 16342 行）（mod tests 末尾，新增 1 个 #[test]：81 → 82）。复核上一轮 v626_ta_foc_ring_f 现定义第 6777 行、调用点第 5449 行、测试第 16309/16310 行，v625_kv_tick_core_f 现定义第 6756 行、调用点第 4275 行、测试第 16277/16278 行，v624_kv_glow_f 现定义第 6736 行、调用点第 4237 行、测试第 16229/16230 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.628：低风险纯重构（1 处，2026-12-31）—— 多行文本域（textarea）悬停底缘渐隐强调受光线端点 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v628_ta_hov_ga_f`：深色基底 0.30 / 浅色基底 0.22 乘悬停缓动值 hv，按旧内联 `(if dark { 0.30 } else { 0.22 }) * hv` 逐位一致（to_bits：深 hv=0.0 → 0x0000_0000；深 0.1 → 0x3cf5_c290；浅 0.1 → 0x3cb4_3958；深 0.5 → 0x3e19_999a；浅 0.5 → 0x3de1_47ae；深 1.0 → 0x3e99_999a；浅 1.0 → 0x3e61_47ae；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX：深 0x7e99_9999 / 浅 0x7e61_47ad，hv=f32::MIN：深 0xfe99_9999 / 浅 0xfe61_47ad，乘积仍有限，逐位一致）；定义第 6819 行、调用点第 5481 行（1 处）、测试 `v628_ta_hov_ga_f_branches` 第 16389 行（fn 第 16390 行）（mod tests 末尾，新增 1 个 #[test]：82 → 83）。常规有限输入逐位一致、退化输入有意加固：hv、0.30/0.22×hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v627_toggle_wash_f 现定义第 6797 行、调用点第 4021 行、测试第 16341/16342 行，v626_ta_foc_ring_f 现定义第 6777 行、调用点第 5449 行、测试第 16309/16310 行，v625_kv_tick_core_f 现定义第 6756 行、调用点第 4275 行、测试第 16277/16278 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.629：低风险纯重构（1 处，2026-12-31）—— 信息芯片（信息卡悬停左侧强调刻度）柔光 alpha（f32，作为 `pt::glow(ui.painter(), kt, 1, col.accent, ..., 4)` 的 alpha 入参）抽为纯函数 `v629_kv_glow2_f`：深色基底 0.40 / 浅色基底 0.24 乘悬停缓动值 hv，按旧内联 `(if dark { 0.40 } else { 0.24 }) * hv` 逐位一致（to_bits：深 hv=0.0 → 0x0000_0000；深 0.1 → 0x3d23_d70b；浅 0.1 → 0x3cc4_9ba6；深 0.25 → 0x3dcc_cccd；浅 0.25 → 0x3d75_c28f；深 0.5 → 0x3e4c_cccd；浅 0.5 → 0x3df5_c28f；深 1.0 → 0x3ecc_cccd；浅 1.0 → 0x3e75_c28f；−0.0 保持旧式 0x8000_0000 符号位；有限极值 hv=f32::MAX：深 0x7ecc_cccc / 浅 0x7e75_c28e，hv=f32::MIN：深 0xfecc_cccc / 浅 0xfe75_c28e，乘积仍有限，逐位一致）；定义第 6842 行、调用点第 4275 行（1 处）、测试 `v629_kv_glow2_f_branches` 第 16464 行（fn 第 16465 行）（mod tests 末尾，新增 1 个 #[test]：83 → 84）。常规有限输入逐位一致、退化输入有意加固：hv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v628_ta_hov_ga_f 现定义第 6820 行、调用点第 5482 行、测试第 16412/16413 行，v627_toggle_wash_f 现定义第 6798 行、调用点第 4021 行、测试第 16364/16365 行，v626_ta_foc_ring_f 现定义第 6778 行、调用点第 5450 行、测试第 16332/16333 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.631：低风险纯重构（1 处，2026-12-31）—— 页头标题下沿渐隐强调线起始端 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）抽为纯函数 `v631_header_accent_a`：深色 0.60 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.60 } else { 0.50 }` 逐位一致（to_bits：dark=true → 0x3f19_999a；dark=false → 0x3f00_0000）；入参仅 bool，无非有限输入；定义第 6872 行、调用点第 3072 行（1 处）、测试 `v631_header_accent_a_branches` 第 16547 行（fn 第 16548 行）（mod tests 末尾，新增 1 个 #[test]：85 → 86）。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.630：低风险纯重构（1 处，2026-12-31）—— 单行文本输入框（text_input）聚焦柔光 alpha（f32，作为 `pt::glow(&p, rect, 9, col.accent, ..., 11)` 的 alpha 入参）抽为纯函数 `v630_glow_a`：深色 0.28 / 浅色 0.16 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.16 }` 逐位一致（to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e23_d70a）；入参仅 bool，无非有限输入；定义第 6864 行、调用点第 5339 行（1 处）、测试 `v630_glow_a_branches` 第 16525 行（fn 第 16526 行）（mod tests 末尾，新增 1 个 #[test]：84 → 85）。复核上一轮 v629_kv_glow2_f 现定义第 6845 行、调用点第 4276 行、测试第 16476/16477 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -3068,7 +3069,7 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
         pt::grad_rect_h(
             &p,
             Rect::from_min_size(Pos2::new(rect.min.x, rect.max.y - 1.3), Vec2::new(aw, 1.3)),
-            pt::a(col.accent, if dark { 0.60 } else { 0.50 }),
+            pt::a(col.accent, v631_header_accent_a(dark)),
             pt::a(col.accent, 0.0),
         );
     }
@@ -6863,6 +6864,13 @@ fn v629_kv_glow2_f(dark: bool, hv: f32) -> f32 {
 /// 入参仅 bool，无非有限输入。
 fn v630_glow_a(dark: bool) -> f32 {
     if dark { 0.28_f32 } else { 0.16_f32 }
+}
+
+/// v0.2.631：页头标题下沿渐隐强调线起始端 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参）——
+/// 深色 0.60 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.60 } else { 0.50 }` 逐位一致
+/// （to_bits：dark=true → 0x3f19_999a；dark=false → 0x3f00_0000）。入参仅 bool，无非有限输入。
+fn v631_header_accent_a(dark: bool) -> f32 {
+    if dark { 0.60_f32 } else { 0.50_f32 }
 }
 
 /// v0.2.597：预乘颜色通道 / alpha 字节 —— `ch` 乘 `k` 后 `round() as u8`（f32::round 为 half-away-from-zero，
@@ -16534,5 +16542,19 @@ mod tests {
         }
         assert!(v630_glow_a(true).is_finite());
         assert!(v630_glow_a(false).is_finite());
+    }
+
+    #[test]
+    fn v631_header_accent_a_branches() {
+        use super::v631_header_accent_a;
+        // v631_header_accent_a：常量分支，与旧内联 `if dark { 0.60 } else { 0.50 }` 逐位一致（to_bits）。
+        assert_eq!(v631_header_accent_a(true).to_bits(), 0x3f19_999a);
+        assert_eq!(v631_header_accent_a(false).to_bits(), 0x3f00_0000);
+        for &dark in &[true, false] {
+            let old = if dark { 0.60_f32 } else { 0.50_f32 };
+            assert_eq!(v631_header_accent_a(dark).to_bits(), old.to_bits());
+        }
+        assert!(v631_header_accent_a(true).is_finite());
+        assert!(v631_header_accent_a(false).is_finite());
     }
 }

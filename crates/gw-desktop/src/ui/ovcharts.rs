@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.631：图表第一百三十五轮低风险打磨（复核 v0.2.630 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.630 未回退：v630_line_end_glow_a（现 L5765）仍在原位、行为不变，六处调用表达式未变（现 L3958/L3959/L3960、L4188/L4189/L4190）；测试 v630_line_end_glow_a_branches（现 #[test] L10192 / fn L10193）仍在原位；v629_line_hover_hdash_a（现 L5749）与调用 L3981、测试 #[test] L10127 / fn L10128 亦未变；
+//! - 双折线视图悬停水平辅助线透明度抽成纯函数 v631_line_hover_hdash2_a（L5778，调用点 L4218 / L4220，line_chart2_impl 悬停水平读数辅助线内），替换旧内联
+//!   `(if dark { 0.28 } else { 0.20 }) * hboost`：
+//!   先按主题选底（深 0.28 = 0x3e8f_5c29 / 浅 0.20 = 0x3e4c_cccd），再乘 hboost（次序与旧内联逐项一致）；
+//!   hboost 非有限或乘积非有限回落对应底色（深 0.28 / 浅 0.20；旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；常规有限逐位一致、退化输入有意加固；
+//! - 新增测试 1 个 v631_line_hover_hdash2_a_branches（#[test] L10236 / fn L10237），覆盖常规、±0.0、负值、极值、非有限回落与旧内联循环对照及重复调用稳定性；测试数 119 -> 120。
 //! v0.2.630：图表第一百三十四轮低风险打磨（复核 v0.2.629 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.629 未回退：v629_line_hover_hdash_a（现 L5741）仍在原位、行为不变，调用表达式未变（现 L3974）；测试 v629_line_hover_hdash_a_branches（现 #[test] L10103 / fn L10104）仍在原位；v628_line_peak_mix_k（现 L5732）与调用 L4120、测试 #[test] L10082 / fn L10083 亦未变；
 //! - 折线图末端光点三层透明度抽成纯函数 v630_line_end_glow_a（L5757，调用点 L3951/L3952/L3953、L4181/L4182/L4183，line_chart_impl 与 line_chart2_impl 末端光点内），替换旧内联
@@ -4207,9 +4214,10 @@ fn line_chart2_impl(
             let hx = okr[i].x;
             let hboost = if dark { dark_boost(col).min(1.15) } else { 1.0 };
             // 水平辅助线：两级读数到 Y 轴的淡虚线
-            h_dash(p, plot.min.x, hx, okr[i].y, pt::a(okc, (if dark { 0.28 } else { 0.20 }) * hboost), 2.5, 3.5);
+            // v0.2.631：水平辅助线透明度走纯函数 v631_line_hover_hdash2_a（常规有限输入逐位一致；非有限回落对应底色）。
+            h_dash(p, plot.min.x, hx, okr[i].y, pt::a(okc, v631_line_hover_hdash2_a(dark, hboost)), 2.5, 3.5);
             if clean(fail[i]) > 0.0 {
-                h_dash(p, plot.min.x, hx, flr[i].y, pt::a(flc, (if dark { 0.28 } else { 0.20 }) * hboost), 2.5, 3.5);
+                h_dash(p, plot.min.x, hx, flr[i].y, pt::a(flc, v631_line_hover_hdash2_a(dark, hboost)), 2.5, 3.5);
             }
             // v0.2.610：悬停竖向准线透明度走纯函数 v610_line_vline_hover_a（常规有限输入逐位一致；非有限回落 0.20）。
             p.vline(hx, plot.y_range(), Stroke::new(1.0, pt::a(col.ink, v610_line_vline_hover_a(dark, hboost))));
@@ -5760,6 +5768,22 @@ fn v630_line_end_glow_a(dark: bool, layer: u8) -> f32 {
         2 => 1.0f32,
         _ => if dark { 0.18f32 } else { 0.12f32 },
     }
+}
+
+/// v0.2.631：双折线视图悬停水平辅助线透明度（纯逻辑，便于退化 / 非有限输入回归）——
+/// 先按主题选底（深 0.28 即 0x3e8f_5c29 / 浅 0.20 即 0x3e4c_cccd），再乘 hboost（与旧内联
+/// `(if dark { 0.28 } else { 0.20 }) * hboost` 次序逐项一致）；
+/// hboost 非有限或乘积非有限回落对应底色（深 0.28 / 浅 0.20；旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；
+/// 常规有限逐位一致、退化输入有意加固。
+fn v631_line_hover_hdash2_a(dark: bool, hboost: f32) -> f32 {
+    // v0.2.631：按主题选底值，非有限 hboost 回落底色。
+    let base = if dark { 0.28f32 } else { 0.20f32 };
+    if !hboost.is_finite() {
+        return base;
+    }
+    // v0.2.631：底值 × hboost，乘积非有限回落底色。
+    let a = base * hboost;
+    if a.is_finite() { a } else { base }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10205,6 +10229,66 @@ mod tests {
             assert_eq!(v630_line_end_glow_a(true, 1).to_bits(), 0x3ec2_8f5c);
             assert_eq!(v630_line_end_glow_a(false, 2).to_bits(), 0x3f80_0000);
             assert_eq!(v630_line_end_glow_a(true, 2).to_bits(), 0x3f80_0000);
+        }
+    }
+
+    // ---- v0.2.631：双折线悬挂水平辅助线透明度抽离 v631_line_hover_hdash2_a ----
+    #[test]
+    fn v631_line_hover_hdash2_a_branches() {
+        use super::v631_line_hover_hdash2_a;
+        // v631_line_hover_hdash2_a：旧内联 `(if dark { 0.28 } else { 0.20 }) * hboost`（numpy.float32 实算位型）：
+        // 浅底 0.20（0x3e4c_cccd）/ 深底 0.28（0x3e8f_5c29）；非有限 hboost 或乘积非有限回落对应底色。
+        assert_eq!(v631_line_hover_hdash2_a(false, 1.0).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v631_line_hover_hdash2_a(true, 1.0).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v631_line_hover_hdash2_a(false, 0.5).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v631_line_hover_hdash2_a(true, 0.5).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v631_line_hover_hdash2_a(false, 1.15).to_bits(), 0x3e6b_851f);
+        assert_eq!(v631_line_hover_hdash2_a(true, 1.15).to_bits(), 0x3ea4_dd2f);
+        assert_eq!(v631_line_hover_hdash2_a(false, 2.0).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v631_line_hover_hdash2_a(true, 2.0).to_bits(), 0x3f0f_5c29);
+        // ±0.0：0.20 × ±0 = ±0（0x0000_0000 / 0x8000_0000 逐位保持），0.28 × ±0 同理。
+        assert_eq!(v631_line_hover_hdash2_a(false, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v631_line_hover_hdash2_a(false, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v631_line_hover_hdash2_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v631_line_hover_hdash2_a(true, -0.0).to_bits(), 0x8000_0000);
+        // 负值：0.20 × -1.0 = -0.20（0xbe4c_cccd）、0.28 × -1.0 = -0.28（0xbe8f_5c29）。
+        assert_eq!(v631_line_hover_hdash2_a(false, -1.0).to_bits(), 0xbe4c_cccd);
+        assert_eq!(v631_line_hover_hdash2_a(true, -1.0).to_bits(), 0xbe8f_5c29);
+        // 极值：有限乘积保持位型，溢出乘积非有限回落对应底色。
+        assert_eq!(v631_line_hover_hdash2_a(false, 1e38).to_bits(), 0x7d70_bdc2);
+        assert_eq!(v631_line_hover_hdash2_a(true, 1e38).to_bits(), 0x7da8_84d4);
+        assert_eq!(v631_line_hover_hdash2_a(false, f32::MAX).to_bits(), 0x7e4c_cccc);
+        assert_eq!(v631_line_hover_hdash2_a(true, f32::MAX).to_bits(), 0x7e8f_5c28);
+        assert_eq!(v631_line_hover_hdash2_a(false, f32::MIN).to_bits(), 0xfe4c_cccc);
+        assert_eq!(v631_line_hover_hdash2_a(true, f32::MIN).to_bits(), 0xfe8f_5c28);
+        assert_eq!(v631_line_hover_hdash2_a(false, f32::MIN_POSITIVE).to_bits(), 0x1999_9a);
+        assert_eq!(v631_line_hover_hdash2_a(true, f32::MIN_POSITIVE).to_bits(), 0x23d7_0a);
+        assert_eq!(v631_line_hover_hdash2_a(false, f32::INFINITY).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v631_line_hover_hdash2_a(true, f32::INFINITY).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v631_line_hover_hdash2_a(false, f32::NEG_INFINITY).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v631_line_hover_hdash2_a(true, f32::NEG_INFINITY).to_bits(), 0x3e8f_5c29);
+        // 循环对照旧内联：有限 / 非有限输入，旧内联仅在结果有限时逐位一致，非有限时新函数回落对应底色。
+        for dark in [false, true] {
+            for hboost in [
+                0.0f32, -0.0, 0.1, 0.5, 0.75, 1.0, 1.15, 1.3, 2.0, -1.0, 1e38, f32::MAX, f32::MIN,
+                f32::MIN_POSITIVE, f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+            ] {
+                let old: f32 = (if dark { 0.28 } else { 0.20 }) * hboost;
+                let got = v631_line_hover_hdash2_a(dark, hboost);
+                if old.is_finite() {
+                    assert_eq!(got.to_bits(), old.to_bits());
+                } else {
+                    let base = if dark { 0.28f32 } else { 0.20f32 };
+                    assert_eq!(got.to_bits(), base.to_bits());
+                }
+            }
+        }
+        // 重复调用稳定：同一组合多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v631_line_hover_hdash2_a(false, 1.0).to_bits(), 0x3e4c_cccd);
+            assert_eq!(v631_line_hover_hdash2_a(true, 1.0).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v631_line_hover_hdash2_a(false, 1.15).to_bits(), 0x3e6b_851f);
+            assert_eq!(v631_line_hover_hdash2_a(true, 1.15).to_bits(), 0x3ea4_dd2f);
         }
     }
 }

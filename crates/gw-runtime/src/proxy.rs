@@ -132,6 +132,13 @@
 //! `bad_until <= now`（已过期 / 恰等 now / 0）→ `true`，`bad_until > now`（含 `u64::MAX`）→ `false`；
 //! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v630_bad_until_cleared_branches`（`#[test]` L4306，函数 L4307），累计 46 -> 47。
+//! - v0.2.631：`ProxyPool::pick_for` 候选排序键的坏标记位 `a.bad_until > now` / `b.bad_until > now`
+//! 抽成纯函数 `v631_bad_until_active(bad_until: u64, now: u64) -> bool`（定 1556，调 690，位于 `pick_for`（定 L637）内；
+//! 复核上一轮 `v630_bad_until_cleared` 现定 L1538、调 L257、L805，`#[test]` 现 L4306 / 函数 L4307 未回退）；
+//! 严格 `bad_until > now` 才返回 `true`（该候选排在未拉黑之后）；`bad_until <= now`（恰等 now / 已过期 / 0）
+//! 返回 `false` 与 `v630_bad_until_cleared` 互补；`u64::MAX` 对任意 `now < u64::MAX` 为 true、`now = u64::MAX` 为 false；
+//! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `a.bad_until > now` 逐位一致；
+//! 新增单测 `v631_bad_until_active_branches`（`#[test]` 4368，函数 4369），累计 47 -> 48。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -678,14 +685,15 @@ impl ProxyPool {
         // v0.2.538：主键全相同时按 url 升序 tie-break（HashMap 迭代序随机，
         // 否则同延迟同时间的代理谁被选到每次进程都不同）。
         pool.sort_by(|a, b| {
+            // v0.2.631：坏标记位走纯函数 v631_bad_until_active（逐位一致）。
             (
-                a.bad_until > now,
+                v631_bad_until_active(a.bad_until, now),
                 u64::MAX - a.last_ok_ts,
                 a.latency_ms,
                 a.fail_streak,
             )
                 .cmp(&(
-                    b.bad_until > now,
+                    v631_bad_until_active(b.bad_until, now),
                     u64::MAX - b.last_ok_ts,
                     b.latency_ms,
                     b.fail_streak,
@@ -1538,6 +1546,16 @@ fn v629_bind_taken_by_other(a: &str, until: u64, account: &str, now: u64) -> boo
 fn v630_bad_until_cleared(bad_until: u64, now: u64) -> bool {
     // v0.2.630：截止时刻不晚于 now 即坏标记已清除。
     bad_until <= now
+}
+
+/// v0.2.631：`ProxyPool::pick_for` 候选排序键里的坏标记位 `a.bad_until > now` / `b.bad_until > now`
+/// 抽成纯函数：`bad_until` 严格晚于 `now` → `true`（该出口排序时降权排在未拉黑之后）；
+/// `bad_until <= now`（恰等 now / 已过期 / `0`）→ `false`（与 `v630_bad_until_cleared` 完全互补）。
+/// `u64::MAX` 对任意 `now < u64::MAX` 为 true、`now = u64::MAX` 为 false；纯 `u64` 比较，
+/// 不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致。
+fn v631_bad_until_active(bad_until: u64, now: u64) -> bool {
+    // v0.2.631：截止时刻严格晚于 now 即仍处于拉黑中。
+    bad_until > now
 }
 
 fn now_secs() -> u64 {
@@ -4343,6 +4361,75 @@ mod tests {
                 old,
                 "bad_until={bad_until} now={now}"
             );
+        }
+    }
+
+    // ---- v0.2.631：pick_for 候选排序键坏标记位抽离 v631_bad_until_active ----
+    #[test]
+    fn v631_bad_until_active_branches() {
+        use super::v631_bad_until_active;
+
+        // bad_until 为 0 或已到期 / 恰等 now：不再拉黑。
+        assert!(!v631_bad_until_active(0, 0));
+        assert!(!v631_bad_until_active(0, 1));
+        assert!(!v631_bad_until_active(0, u64::MAX));
+        assert!(!v631_bad_until_active(99, 100));
+        assert!(!v631_bad_until_active(100, 100));
+        assert!(!v631_bad_until_active(100, 101));
+        // bad_until 严格晚于 now：仍在拉黑中（排序降权）。
+        assert!(v631_bad_until_active(1, 0));
+        assert!(v631_bad_until_active(101, 100));
+        assert!(v631_bad_until_active(u64::MAX, 0));
+        assert!(v631_bad_until_active(u64::MAX, u64::MAX - 1));
+        // u64 边界：now = u64::MAX 时任何 bad_until 均不严格大于。
+        assert!(!v631_bad_until_active(u64::MAX, u64::MAX));
+        assert!(!v631_bad_until_active(u64::MAX - 1, u64::MAX));
+        // 逐例对照旧内联式 `bad_until > now`。
+        for &(bad_until, now) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, u64::MAX),
+            (1, 0),
+            (99, 100),
+            (100, 100),
+            (100, 101),
+            (101, 100),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 0),
+        ] {
+            let old = bad_until > now;
+            assert_eq!(
+                v631_bad_until_active(bad_until, now),
+                old,
+                "bad_until={bad_until} now={now}"
+            );
+        }
+        // 旧内联循环对照：模拟 pick_for 排序键首位的坏标记位分组，true 组排在 false 组之后。
+        let now = 1_000u64;
+        let rows = [(1u64, 5u32), (2_000, 200), (1_000, 10), (1_001, 50), (0, 1)];
+        let mut new_key: Vec<(bool, u32)> = rows
+            .iter()
+            .map(|&(until, lat)| (v631_bad_until_active(until, now), lat))
+            .collect();
+        let mut old_key: Vec<(bool, u32)> = rows
+            .iter()
+            .map(|&(until, lat)| (until > now, lat))
+            .collect();
+        new_key.sort();
+        old_key.sort();
+        assert_eq!(new_key, old_key);
+        assert_eq!(new_key, vec![(false, 1), (false, 5), (false, 10), (true, 50), (true, 200)]);
+        // 互补性：active 与 cleared 对任意对恒为互斥且完备（恰等 / 极值）。
+        for &(bad_until, now) in &[
+            (0u64, 0u64),
+            (100, 100),
+            (101, 100),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert!(v631_bad_until_active(bad_until, now) ^ super::v630_bad_until_cleared(bad_until, now));
         }
     }
 }

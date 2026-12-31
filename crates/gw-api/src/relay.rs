@@ -121,6 +121,14 @@
 //! 三项任一严格大于 0（含 `u64::MAX`）→ `true`；三项全为 0 → `false`；`cached_tokens` 不计入；
 //! 纯 `u64` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v630_usage_has_any_branches`（`#[test]` L6593，函数 L6594），测试数 90 -> 91。
+//! - v0.2.631：`relay_any` 跨组兜底回退判定闭包 `soft_fail` 的 HTTP 状态归类
+//! `st.is_server_error() || st == SERVICE_UNAVAILABLE || st == BAD_GATEWAY || st == GATEWAY_TIMEOUT || st == FORBIDDEN`
+//! 抽成纯函数 `v631_soft_fail_status(code: u16) -> bool`（定 605，调 3656，位于 `relay_any`（定 L1893）内；
+//! 复核上一轮 `v630_usage_has_any` 现定 L585、调 L953，`#[test]` 现 L6593 / 函数 L6594 未回退）；
+//! 2xx（200 / 201 / 204 / 299）→ false（成功不回退）；500..=599（含 500 / 502 / 503 / 504 / 599）→ true，`u16::MAX`=65535 不在区间 → false；
+//! 403（FORBIDDEN）→ true；其余 4xx（400 / 401 / 404 / 408 / 429）与 1xx / 3xx（0 / 100 / 199 / 300 / 399）→ false；
+//! 纯 `u16` 范围比较，不参与算术、无溢出、无 panic、无非有限值路径，与旧内联式逐位一致（502/503/504 已含于 5xx，冗余或保持原式）；
+//! 新增单测 `v631_soft_fail_status_branches`（`#[test]` 6648，函数 6649），测试数 91 -> 92。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -585,6 +593,18 @@ fn v629_stream_total_or_sum(tt: u64, pt: u64, ct: u64) -> u64 {
 fn v630_usage_has_any(pt: u64, ct: u64, tt: u64) -> bool {
     // v0.2.630：prompt / completion / total 任一非零即视为收到用量。
     pt > 0 || ct > 0 || tt > 0
+}
+
+/// v0.2.631：`relay_any` 的 `soft_fail` 闭包内 HTTP 状态码归类判定
+/// `st.is_server_error() || st == SERVICE_UNAVAILABLE || st == BAD_GATEWAY || st == GATEWAY_TIMEOUT || st == FORBIDDEN`
+/// 抽成纯函数：`code` 为 5xx（500..=599）或 403 → `true`（反代响应视为可回退的软失败），
+/// 其余（1xx / 2xx / 3xx / 非 403 的 4xx，含 0 / 100 / 200 / 299 / 400 / 401 / 429 / 500 以下）→ `false`。
+/// 注意 502 / 503 / 504 本就落在 5xx 内；`is_success()` 由调用方前置短路，本函数仅对非 2xx 做归类，
+/// 即使对 2xx 调用也返回 false（与旧逻辑「先 is_success 返 false」一致）。与旧内联式逐位一致；
+/// 纯 `u16` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v631_soft_fail_status(code: u16) -> bool {
+    // v0.2.631：5xx 或 403 视为软失败可回退，其余（含 2xx）不回退。
+    (500..=599).contains(&code) || code == 403
 }
 
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
@@ -3632,11 +3652,8 @@ pub async fn relay_any(
             return false;
         }
         // 反代返回的 400/403 授权/作用域类错误与 5xx 视为可回退
-        st.is_server_error()
-            || st == StatusCode::SERVICE_UNAVAILABLE
-            || st == StatusCode::BAD_GATEWAY
-            || st == StatusCode::GATEWAY_TIMEOUT
-            || st == StatusCode::FORBIDDEN
+        // v0.2.631：状态归类走纯函数 v631_soft_fail_status（逐位一致）。
+        v631_soft_fail_status(st.as_u16())
     };
 
     use crate::routing_policy::ScheduleScope;
@@ -6625,5 +6642,107 @@ mod tests {
             let old = pt > 0 || ct > 0 || tt > 0;
             assert_eq!(v630_usage_has_any(pt, ct, tt), old, "pt={pt} ct={ct} tt={tt}");
         }
+    }
+
+    // ---- v0.2.631：relay_any soft_fail 状态归类抽离 v631_soft_fail_status ----
+    #[test]
+    fn v631_soft_fail_status_branches() {
+        use super::v631_soft_fail_status;
+        use axum::http::StatusCode;
+
+        // 5xx 全部软失败（含 502 / 503 / 504）。
+        assert!(v631_soft_fail_status(500));
+        assert!(v631_soft_fail_status(501));
+        assert!(v631_soft_fail_status(502));
+        assert!(v631_soft_fail_status(503));
+        assert!(v631_soft_fail_status(504));
+        assert!(v631_soft_fail_status(599));
+        assert!(v631_soft_fail_status(u16::MAX));
+        // 403 FORBIDDEN 软失败。
+        assert!(v631_soft_fail_status(403));
+        // 2xx 成功不回退。
+        assert!(!v631_soft_fail_status(200));
+        assert!(!v631_soft_fail_status(201));
+        assert!(!v631_soft_fail_status(204));
+        assert!(!v631_soft_fail_status(299));
+        // 其余 4xx 与 1xx / 3xx / 0 不回退。
+        assert!(!v631_soft_fail_status(0));
+        assert!(!v631_soft_fail_status(99));
+        assert!(!v631_soft_fail_status(100));
+        assert!(!v631_soft_fail_status(199));
+        assert!(!v631_soft_fail_status(300));
+        assert!(!v631_soft_fail_status(399));
+        assert!(!v631_soft_fail_status(400));
+        assert!(!v631_soft_fail_status(401));
+        assert!(!v631_soft_fail_status(402));
+        assert!(!v631_soft_fail_status(404));
+        assert!(!v631_soft_fail_status(408));
+        assert!(!v631_soft_fail_status(429));
+        assert!(!v631_soft_fail_status(499));
+        assert!(!v631_soft_fail_status(600));
+        assert!(!v631_soft_fail_status(999));
+        assert!(!v631_soft_fail_status(4999));
+        assert!(!v631_soft_fail_status(u16::MAX));
+        // 逐例对照旧内联式（StatusCode 构造 + is_success + is_server_error 链）。
+        // StatusCode 只接受 100..=999 的合法状态码，边界取 100 / 999；其余越界值由上面的直接断言覆盖。
+        for &code in &[
+            100u16,
+            199,
+            200,
+            201,
+            204,
+            299,
+            300,
+            399,
+            400,
+            401,
+            402,
+            403,
+            404,
+            408,
+            429,
+            499,
+            500,
+            501,
+            502,
+            503,
+            504,
+            599,
+            600,
+            999,
+        ] {
+            let st = StatusCode::from_u16(code).unwrap();
+            let old = if st.is_success() {
+                false
+            } else {
+                st.is_server_error()
+                    || st == StatusCode::SERVICE_UNAVAILABLE
+                    || st == StatusCode::BAD_GATEWAY
+                    || st == StatusCode::GATEWAY_TIMEOUT
+                    || st == StatusCode::FORBIDDEN
+            };
+            assert_eq!(v631_soft_fail_status(code), old, "code={code}");
+        }
+        // 旧内联循环汇总对照：对一组响应状态统计「可回退」次数。
+        let sample = [200u16, 400, 403, 429, 500, 502, 503, 504];
+        let mut new_n = 0usize;
+        let mut old_n = 0usize;
+        for &code in &sample {
+            let st = StatusCode::from_u16(code).unwrap();
+            if v631_soft_fail_status(code) {
+                new_n += 1;
+            }
+            if !st.is_success()
+                && (st.is_server_error()
+                    || st == StatusCode::SERVICE_UNAVAILABLE
+                    || st == StatusCode::BAD_GATEWAY
+                    || st == StatusCode::GATEWAY_TIMEOUT
+                    || st == StatusCode::FORBIDDEN)
+            {
+                old_n += 1;
+            }
+        }
+        assert_eq!(new_n, 5);
+        assert_eq!(new_n, old_n);
     }
 }

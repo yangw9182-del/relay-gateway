@@ -98,6 +98,14 @@
 //! `ok == true` → `(1, 0)`，`ok == false` → `(0, 1)`；纯布尔分支返回常量元组，不参与算术、
 //! 无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式 `ok as u32` / `(!ok) as u32` 逐位一致；
 //! 新增单测 `v630_ok_fail_pair_branches`（`#[test]` L3188，函数 L3189），测试数 59 -> 60。
+//! - v0.2.631：`HealthWindow::record` 同分钟桶计数饱和自增的成败选择
+//! `if ok { last.1 = last.1.saturating_add(1) } else { last.2 = last.2.saturating_add(1) }`
+//! 抽成纯函数 `v631_bucket_ok_or_fail_inc(ok: bool, ok_n: u32, fail_n: u32) -> (u32, u32)`（定 357，调 763，位于 `HealthWindow::record`（定 L734）内；
+//! 复核上一轮 `v630_ok_fail_pair` 现定 L335、调 L749，`#[test]` 现 L3188 / 函数 L3189 未回退）；
+//! `ok == true` → `(ok_n.saturating_add(1), fail_n)`，`ok == false` → `(ok_n, fail_n.saturating_add(1))`；
+//! 两维均在 `u32::MAX` 饱和不回绕，另一维原样不变；与旧内联式逐位一致；纯 `bool` 分支 + `u32` 饱和加，
+//! 不溢出、无 panic、无非有限值（NaN/Inf）路径；
+//! 新增单测 `v631_bucket_ok_or_fail_inc_branches`（`#[test]` 3241，函数 3242），测试数 60 -> 61。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -338,6 +346,20 @@ fn v630_ok_fail_pair(ok: bool) -> (u32, u32) {
         (1, 0)
     } else {
         (0, 1)
+    }
+}
+
+/// v0.2.631：`HealthWindow::record` 同分钟桶计数饱和自增的成败选择（纯函数）：
+/// `ok == true` → `(ok_n.saturating_add(1), fail_n)`（只抬成功桶），`ok == false` →
+/// `(ok_n, fail_n.saturating_add(1))`（只抬失败桶）；另一维原样返回（含 `u32::MAX`）。
+/// 两维 `u32::MAX` 饱和不回绕（与旧内联 `last.1 = last.1.saturating_add(1)` / `last.2 = ...` 逐位一致）；
+/// 纯布尔分支 + `u32` 饱和加，不溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v631_bucket_ok_or_fail_inc(ok: bool, ok_n: u32, fail_n: u32) -> (u32, u32) {
+    // v0.2.631：成功只抬成功计数，失败只抬失败计数，各自饱和。
+    if ok {
+        (ok_n.saturating_add(1), fail_n)
+    } else {
+        (ok_n, fail_n.saturating_add(1))
     }
 }
 
@@ -737,11 +759,10 @@ impl HealthWindow {
         if let Some(last) = self.buckets.back_mut() {
             if last.0 == m {
                 // v0.2.505：分钟桶计数饱和加（u32 极端注入不回绕）。
-                if ok {
-                    last.1 = last.1.saturating_add(1);
-                } else {
-                    last.2 = last.2.saturating_add(1);
-                }
+                // v0.2.631：同桶成败计数饱和自增走纯函数 v631_bucket_ok_or_fail_inc（逐位一致）。
+                let (ok_n, fail_n) = v631_bucket_ok_or_fail_inc(ok, last.1, last.2);
+                last.1 = ok_n;
+                last.2 = fail_n;
                 return;
             }
         }
@@ -3214,5 +3235,71 @@ mod tests {
         assert_eq!((u32::MAX.saturating_add(pair_ok.0), 0u32.saturating_add(pair_ok.1)), (u32::MAX, 0));
         let pair_fail = v630_ok_fail_pair(false);
         assert_eq!((0u32.saturating_add(pair_fail.0), u32::MAX.saturating_add(pair_fail.1)), (0, u32::MAX));
+    }
+
+    // ---- v0.2.631：HealthWindow::record 同桶成败计数饱和自增抽离 v631_bucket_ok_or_fail_inc ----
+    #[test]
+    fn v631_bucket_ok_or_fail_inc_branches() {
+        use super::v631_bucket_ok_or_fail_inc;
+
+        // 常规：成功只抬 ok，失败只抬 fail，另一维原样。
+        assert_eq!(v631_bucket_ok_or_fail_inc(true, 0, 0), (1, 0));
+        assert_eq!(v631_bucket_ok_or_fail_inc(false, 0, 0), (0, 1));
+        assert_eq!(v631_bucket_ok_or_fail_inc(true, 3, 7), (4, 7));
+        assert_eq!(v631_bucket_ok_or_fail_inc(false, 3, 7), (3, 8));
+        // 边界：u32::MAX 前 1 与 MAX 饱和不回绕，另一维保持不变。
+        assert_eq!(v631_bucket_ok_or_fail_inc(true, u32::MAX - 1, 5), (u32::MAX, 5));
+        assert_eq!(v631_bucket_ok_or_fail_inc(true, u32::MAX, 5), (u32::MAX, 5));
+        assert_eq!(v631_bucket_ok_or_fail_inc(false, 5, u32::MAX - 1), (5, u32::MAX));
+        assert_eq!(v631_bucket_ok_or_fail_inc(false, 5, u32::MAX), (5, u32::MAX));
+        assert_eq!(v631_bucket_ok_or_fail_inc(true, u32::MAX, u32::MAX), (u32::MAX, u32::MAX));
+        assert_eq!(v631_bucket_ok_or_fail_inc(false, u32::MAX, u32::MAX), (u32::MAX, u32::MAX));
+        // 逐例对照旧内联式（if ok 只抬 ok_n，否则只抬 fail_n）。
+        for &(ok, ok_n, fail_n) in &[
+            (true, 0u32, 0u32),
+            (false, 0, 0),
+            (true, 1, 2),
+            (false, 1, 2),
+            (true, 100, 200),
+            (false, 100, 200),
+            (true, u32::MAX - 1, 0),
+            (true, u32::MAX, 0),
+            (false, 0, u32::MAX - 1),
+            (false, 0, u32::MAX),
+            (true, u32::MAX - 1, u32::MAX),
+            (false, u32::MAX, u32::MAX - 1),
+            (true, u32::MAX, u32::MAX),
+            (false, u32::MAX, u32::MAX),
+        ] {
+            let (mut o, mut f) = (ok_n, fail_n);
+            if ok {
+                o = o.saturating_add(1);
+            } else {
+                f = f.saturating_add(1);
+            }
+            let old = (o, f);
+            assert_eq!(
+                v631_bucket_ok_or_fail_inc(ok, ok_n, fail_n),
+                old,
+                "ok={ok} ok_n={ok_n} fail_n={fail_n}"
+            );
+        }
+        // 旧内联循环对照：一串成功/失败后累计的桶计数与逐次调用一致且总和守恒。
+        let seq = [true, false, false, true, true, true, false, true, false, false];
+        let (mut new_ok, mut new_fail) = (0u32, 0u32);
+        let (mut old_ok, mut old_fail) = (0u32, 0u32);
+        for ok in seq {
+            let (o, f) = v631_bucket_ok_or_fail_inc(ok, new_ok, new_fail);
+            new_ok = o;
+            new_fail = f;
+            if ok {
+                old_ok = old_ok.saturating_add(1);
+            } else {
+                old_fail = old_fail.saturating_add(1);
+            }
+            assert_eq!((new_ok, new_fail), (old_ok, old_fail), "ok={ok}");
+        }
+        assert_eq!((new_ok, new_fail), (5, 5));
+        assert_eq!(new_ok + new_fail, seq.len() as u32);
     }
 }
