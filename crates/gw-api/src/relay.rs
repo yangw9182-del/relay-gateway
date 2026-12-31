@@ -84,21 +84,30 @@
 //! 新增单测 `v625_hedge_size_eligible_branches_match_inline_and_edges`
 //! （`#[test]` L6282，函数 L6283），累计 85 -> 86。
 //! - v0.2.626：`attempt_u8` 的尝试序号 1 基 `u8` 饱和换算 `attempt.saturating_add(1).min(u8::MAX as usize) as u8`
-//! 抽成纯函数 `v626_attempt_u8_1based(attempt: usize) -> u8`（定义 L411，调用 L130，位于 `attempt_u8`（定义 L128）内；
-//! 上一轮 `v625_hedge_size_eligible` 现定义 L402，调用 L432，单测函数现 L6300）；
+//! 抽成纯函数 `v626_attempt_u8_1based(attempt: usize) -> u8`（定义 L420，调用 L139，位于 `attempt_u8`（定义 L137）内；
+//! 上一轮 `v625_hedge_size_eligible` 现定义 L411，调用 L441，单测函数现 L6333）；
 //! `0` → 1、`253` → 254、`>= 254`（含 `usize::MAX - 1` / `usize::MAX`）饱和为 255，不回绕；
 //! 纯 `usize` 饱和加 + `u8::MAX` 钳位 + 饱和收窄，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v626_attempt_u8_1based_matches_inline_saturates_and_edges`
-//! （`#[test]` L6350，函数 L6351），测试数 86 -> 87。
+//! （`#[test]` L6383，函数 L6384），测试数 87 -> 88。
 //! - v0.2.627：`bearer` 的 Authorization scheme 剥离循环
 //! `while s.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"bearer ")) { s = &s[7..]; }`
-//! 抽成纯函数 `v627_strip_bearer_prefixes(s: &str) -> &str`（定义 L523，调用 L543，位于 `bearer`（定义 L537）内；
-//! 上一轮 `v626_attempt_u8_1based` 现定义 L420，调用 L139，单测函数现 L6374）；
+//! 抽成纯函数 `v627_strip_bearer_prefixes(s: &str) -> &str`（定义 L523，调用 L552，位于 `bearer`（定义 L546）内；
+//! 上一轮 `v626_attempt_u8_1based` 现定义 L420，调用 L139，单测函数现 L6384）；
 //! 循环剥掉所有完整、ASCII 忽略大小写的 `"bearer "`（后跟空格）前缀并返回剩余切片：空串/无前缀原样，
 //! `"Bearer Bearer abc"` → `"abc"`，`"bearer "` → `""`，末尾无空格 `"Bearer"`/`"Bearer\tabc"`、全角 `ｂｅａｒｅｒ`、
 //! 非 ASCII `béarer`、前导空白均不剥（不 trim）；纯 `&str` 字节前缀比较 + 切片借用，与旧内联 while 循环逐位一致，
 //! 无算术溢出、无非有限值路径；新增单测 `v627_strip_bearer_prefixes_matches_inline_and_edges`
-//! （`#[test]` L6400，函数 L6401），测试数 87 -> 88。
+//! （`#[test]` L6410，函数 L6411），测试数 88 -> 89。
+//! - v0.2.628：`relay_any` 内 usage 的 `total_tokens` 缺省回落链
+//! `parsed.pointer("/usage/total_tokens").and_then(Value::as_u64).unwrap_or_else(|| pt.saturating_add(ct))`
+//! 的尾部求和抽成纯函数 `v628_usage_total_or_sum(total: Option<u64>, pt: u64, ct: u64) -> u64`（定义 L540，调用 L3160，位于 `relay_any`（定义 L1850）内；
+//! 上一轮 `v627_strip_bearer_prefixes` 现定义 L523，调用 L552，单测函数现 L6411）；
+//! `Some(t)` 原样返回（含 `Some(0)` 与 `Some(u64::MAX)`）；`None` 回落 `pt.saturating_add(ct)`：
+//! `pt + ct` 和 <= `u64::MAX` 原值，超过（含 `u64::MAX,0` / `0,u64::MAX` / `u64::MAX,1` / `u64::MAX,u64::MAX`）封顶 `u64::MAX`，不回绕；
+//! 闭包仍在函数内延迟求值，`Some` 分支不做加法；纯 `Option<u64>` + `u64` 饱和加，不溢出、不 panic、
+//! 无非有限值（NaN/Inf）路径，与旧内联链逐位一致；
+//! 新增单测 `v628_usage_total_or_sum_branches`（`#[test]` L6472，函数 L6473），测试数 88 -> 89。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -531,6 +540,15 @@ fn v627_strip_bearer_prefixes(s: &str) -> &str {
         s = &s[7..];
     }
     s
+}
+
+/// v0.2.628：流式/非流式 usage 的 `total_tokens` 缺省回落 `Some(t)` 原样返回（含 0 与 `u64::MAX`），
+/// `None` 时回落 `pt.saturating_add(ct)`（`pt + ct` 饱和加，不回绕、不 panic）。
+/// 旧内联链 `.unwrap_or_else(|| pt.saturating_add(ct))` 的闭包改为延迟求值留在本函数内，与旧式逐位一致；
+/// 纯 `Option<u64>` + `u64` 饱和加法，无非有限值（NaN/Inf）路径。
+fn v628_usage_total_or_sum(total: Option<u64>, pt: u64, ct: u64) -> u64 {
+    // v0.2.628：有 total_tokens 用原值，缺省饱和相加 prompt + completion。
+    total.unwrap_or_else(|| pt.saturating_add(ct))
 }
 
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
@@ -3148,10 +3166,11 @@ pub async fn relay_any(
                             .pointer("/usage/prompt_tokens_details/cached_tokens")
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
-                        let tk = parsed
-                            .pointer("/usage/total_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_else(|| pt.saturating_add(ct));
+                        let tk = v628_usage_total_or_sum(
+                            parsed.pointer("/usage/total_tokens").and_then(Value::as_u64),
+                            pt,
+                            ct,
+                        );
                         ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
                         (pt, ct, cached)
                     } else {
@@ -6455,6 +6474,44 @@ mod tests {
                 old = &old[7..];
             }
             assert_eq!(v627_strip_bearer_prefixes(raw), old, "raw={raw:?}");
+        }
+    }
+
+    // ---- v0.2.628：usage total 缺省饱和求和抽离 v628_usage_total_or_sum ----
+    #[test]
+    fn v628_usage_total_or_sum_branches() {
+        use super::v628_usage_total_or_sum;
+
+        // Some 原样返回（含 0 与 u64::MAX）。
+        assert_eq!(v628_usage_total_or_sum(Some(0), 10, 20), 0);
+        assert_eq!(v628_usage_total_or_sum(Some(7), 10, 20), 7);
+        assert_eq!(v628_usage_total_or_sum(Some(123), 10, 20), 123);
+        assert_eq!(v628_usage_total_or_sum(Some(u64::MAX), 10, 20), u64::MAX);
+        // None 回落 pt + ct 饱和加。
+        assert_eq!(v628_usage_total_or_sum(None, 0, 0), 0);
+        assert_eq!(v628_usage_total_or_sum(None, 10, 20), 30);
+        assert_eq!(v628_usage_total_or_sum(None, 1, 1), 2);
+        assert_eq!(v628_usage_total_or_sum(None, u64::MAX, 0), u64::MAX);
+        assert_eq!(v628_usage_total_or_sum(None, 0, u64::MAX), u64::MAX);
+        assert_eq!(v628_usage_total_or_sum(None, u64::MAX, 1), u64::MAX);
+        assert_eq!(v628_usage_total_or_sum(None, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(v628_usage_total_or_sum(None, u64::MAX - 2, 5), u64::MAX);
+        // 与旧内联链循环对齐。
+        for &(total, pt, ct) in &[
+            (Some(0u64), 0u64, 0u64),
+            (Some(7), 10, 20),
+            (Some(u64::MAX), 1, 2),
+            (None, 0, 0),
+            (None, 10, 20),
+            (None, 1, u64::MAX),
+            (None, u64::MAX, 1),
+            (None, u64::MAX, u64::MAX),
+            (None, u64::MAX - 2, 5),
+            (None, u64::MAX - 5, 5),
+            (None, u64::MAX - 4, 5),
+        ] {
+            let old = total.unwrap_or_else(|| pt.saturating_add(ct));
+            assert_eq!(v628_usage_total_or_sum(total, pt, ct), old, "total={total:?} pt={pt} ct={ct}");
         }
     }
 }

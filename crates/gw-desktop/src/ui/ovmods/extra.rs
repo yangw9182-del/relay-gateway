@@ -86,7 +86,8 @@
 //! - v0.2.624：低风险纯重构（1 处，2026-12-31）—— 环形图图例行占比读数悬停向该行语义色轻靠混比 alpha（f32，作为 `pt::mix(pt::mix(col.ink, r.color, 0.35), r.color, ...)` 的混比入参）抽为纯函数 `v624_donut_pct_mix_f`：固定基底 0.30 乘悬停缓动值 lhv，按旧内联 `0.30 * lhv` 逐位一致（to_bits：lhv=0.0 → 0x0000_0000；lhv=0.5 → 0x3e19_999a；lhv=1.0 → 0x3e99_999a；−0.0 保持旧式 0x8000_0000 符号位；有限极值 lhv=f32::MAX → 0x7e99_9999 / lhv=f32::MIN → 0xfe99_9999，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：lhv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 3430 行、调用点第 467 行（1 处）、测试 `v624_donut_pct_mix_f_branches` 第 6342 行（fn 第 6343 行）（mod tests 末尾，新增 1 个 #[test]：77 → 78）。复核上一轮 v623_mode_press_fg_f 现定义第 3410 行、调用点第 219 行、测试第 6310/6311 行，v622_link_press_k 现定义第 3389 行、调用点第 280 行、测试第 6278/6279 行，v621_ckb_fade_f 现定义第 3369 行、调用点第 1572 行、测试第 6224/6225 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.625：低风险纯重构（1 处，2026-12-31）—— 环形图图例行悬停左侧强调刻度 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参）抽为纯函数 `v625_donut_row_tick_f`：固定基底 0.85 乘悬停缓动值 lhv，按旧内联 `0.85 * lhv` 逐位一致（to_bits：lhv=0.0 → 0x0000_0000；0.1 → 0x3dae_147b；0.25 → 0x3e59_999a；0.5 → 0x3ed9_999a；0.7 → 0x3f18_51ec；0.999 → 0x3f59_61e6；1.0 → 0x3f59_999a；−0.0 保持旧式 0x8000_0000 符号位；有限极值 lhv=f32::MAX → 0x7f59_9999 / lhv=f32::MIN → 0xff59_9999，lhv=f32::MIN_POSITIVE → 0x006c_cccd，乘积仍有限，逐位一致）；常规有限输入逐位一致、退化输入有意加固：lhv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。定义第 3452 行、调用点第 430 行（1 处）、测试 `v625_donut_row_tick_f_branches` 第 6396 行（fn 第 6397 行）（mod tests 末尾，新增 1 个 #[test]：78 → 79）。复核上一轮 v624_donut_pct_mix_f 现定义第 3431 行、调用点第 468 行、测试第 6363/6364 行，v623_mode_press_fg_f 现定义第 3411 行、调用点第 219 行、测试第 6331/6332 行，v622_link_press_k 现定义第 3390 行、调用点第 280 行、测试第 6299/6300 行，v621_ckb_fade_f 现定义第 3370 行、调用点第 1573 行、测试第 6245/6246 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.626：低风险纯重构（1 处，2026-12-31）—— 最近调用（calls）成功行耗时芯片字色悬停向强调色轻靠混比（f32，作为 `pt::mix(col.ink, col.accent, ...)` 的混比入参）抽为纯函数 `v626_calls_time_mix_f`：固定基底 0.34 乘悬停缓动值 rhv，按旧内联 `0.34 * rhv` 逐位一致（to_bits：rhv=0.0 → 0x0000_0000；0.1 → 0x3d0b_4396；0.25 → 0x3dae_147b；0.5 → 0x3e2e_147b；0.7 → 0x3e73_b646；0.999 → 0x3ead_e7eb；1.0 → 0x3eae_147b；−0.0 保持旧式 0x8000_0000 符号位；有限极值 rhv=f32::MAX → 0x7eae_147a / rhv=f32::MIN → 0xfeae_147a，rhv=f32::MIN_POSITIVE → 0x002b_851f，乘积仍有限，逐位一致）；定义第 3475 行、调用点第 1478 行（1 处）、测试 `v626_calls_time_mix_f_branches` 第 6451 行（fn 第 6452 行）（mod tests 末尾，新增 1 个 #[test]：79 → 80）。常规有限输入逐位一致、退化输入有意加固：rhv 或乘积非有限时归 0.0（旧内联直接得 NaN / ±∞）。复核上一轮 v625_donut_row_tick_f 现定义第 3454 行、调用点第 431 行、测试 `v625_donut_row_tick_f_branches` 第 6419 行（fn 第 6420 行），v624_donut_pct_mix_f 现定义第 3434 行、调用点第 470 行、测试第 6387/6388 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
-//! - v0.2.627：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）选中态按压衰减系数 gk（f32，作为 `v610_fail_rose_glow_f(dark, fh, gk)` 与 `v597_hov_shadow_a(dark, fh, gk)` 的系数入参）抽为纯函数 `v627_fail_gk_f`：固定基底 1.0 减 0.70 乘按压缓动值 fprs，按旧内联 `1.0 - 0.70 * fprs` 逐位一致（to_bits：fprs=0.0 → 0x3f80_0000；0.1 → 0x3f6e_147b；0.25 → 0x3f53_3333；0.5 → 0x3f26_6666；0.7 → 0x3f02_8f5c；0.999 → 0x3e99_f55a；1.0 → 0x3e99_999a；fprs=−0.0 得旧式基底 0x3f80_0000 逐位一致；fprs=4.0 → 0xbfe6_6666；fprs=−1.0 → 0x3fd9_999a；有限极值 fprs=f32::MAX → 0xff33_3332 / fprs=f32::MIN → 0x7f33_3332，0.70×fprs 仍有限，逐位一致；fprs=f32::MIN_POSITIVE → 0x3f80_0000）；定义第 3500 行、调用点第 1174 行（1 处）、测试 `v627_fail_gk_f_branches` 第 6514 行（fn 第 6515 行）（mod tests 末尾，新增 1 个 #[test]：80 → 81）。常规有限输入逐位一致、退化输入有意加固：fprs、0.70×fprs 或差式非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 −∞，此处有意归 0）。复核上一轮 v626_calls_time_mix_f 现定义第 3477 行、调用点第 1480 行、测试第 6482/6483 行，v625_donut_row_tick_f 现定义第 3456 行、调用点第 432 行、测试第 6450/6451 行，v624_donut_pct_mix_f 现定义第 3436 行、调用点第 471 行、测试第 6418/6419 行，无回退。不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.627：低风险纯重构（1 处，2026-12-31）—— 「只看失败」开关（calls 卡片）选中态按压衰减系数 gk（f32，作为 `v610_fail_rose_glow_f(dark, fh, gk)` 与 `v597_hov_shadow_a(dark, fh, gk)` 的系数入参）抽为纯函数 `v627_fail_gk_f`：固定基底 1.0 减 0.70 乘按压缓动值 fprs，按旧内联 `1.0 - 0.70 * fprs` 逐位一致（to_bits：fprs=0.0 → 0x3f80_0000；0.1 → 0x3f6e_147b；0.25 → 0x3f53_3333；0.5 → 0x3f26_6666；0.7 → 0x3f02_8f5c；0.999 → 0x3e99_f55a；1.0 → 0x3e99_999a；fprs=−0.0 得旧式基底 0x3f80_0000 逐位一致；fprs=4.0 → 0xbfe6_6666；fprs=−1.0 → 0x3fd9_999a；有限极值 fprs=f32::MAX → 0xff33_3332 / fprs=f32::MIN → 0x7f33_3332，0.70×fprs 仍有限，逐位一致；fprs=f32::MIN_POSITIVE → 0x3f80_0000）；定义第 3502 行、调用点第 1175 行（1 处）、测试 `v627_fail_gk_f_branches` 第 6522 行（fn 第 6523 行）（mod tests 末尾，新增 1 个 #[test]：80 → 81）。常规有限输入逐位一致、退化输入有意加固：fprs、0.70×fprs 或差式非有限时归 0.0（旧内联直接得 NaN / ±∞；+∞ 旧式得到 −∞，此处有意归 0）。复核上一轮 v626_calls_time_mix_f 现定义第 3479 行、调用点第 1482 行、测试第 6490/6491 行，v625_donut_row_tick_f 现定义第 3458 行、调用点第 433 行、测试第 6458/6459 行，v624_donut_pct_mix_f 现定义第 3438 行、调用点第 472 行、测试第 6426/6427 行，无回退。不改既有 Id 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.628：低风险纯重构（1 处，2026-12-31）—— 最近调用（calls）失败行模型名字色向玫瑰强调色轻靠混比（f32，作为 `pt::mix(col.ink, Tone::Rose.c500(), ...)` 的混比入参）抽为纯函数 `v628_fail_name_mix_f`：深色 0.16 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.20 }` 逐位一致（to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e4c_cccd）；入参仅 bool，无非有限输入；定义第 3524 行、调用点第 1443 行（1 处）、测试 `v628_fail_name_mix_f_branches` 第 6554 行（fn 第 6555 行）（mod tests 末尾，新增 1 个 #[test]：81 → 82）。复核上一轮 v627_fail_gk_f 现定义第 3502 行、调用点第 1175 行、测试第 6522/6523 行，v626_calls_time_mix_f 现定义第 3479 行、调用点第 1482 行、测试第 6490/6491 行，v625_donut_row_tick_f 现定义第 3458 行、调用点第 433 行、测试第 6458/6459 行，无回退。不改既有 Id / 子盐与 tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1438,7 +1439,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             Align2::LEFT_CENTER,
             name,
             f.clone(),
-            if ok { col.ink } else { pt::mix(pt::mix(col.ink, Tone::Rose.c500(), if dark { 0.16 } else { 0.20 }), col.ink, rhv) },
+            // v0.2.628：失败行模型名字色向玫瑰强调色轻靠混比走纯函数 v628_fail_name_mix_f（旧内联 `if dark { 0.16 } else { 0.20 }`）。
+            if ok { col.ink } else { pt::mix(pt::mix(col.ink, Tone::Rose.c500(), v628_fail_name_mix_f(dark)), col.ink, rhv) },
         );
         if !ok {
             // 失败行：HTTP 状态徽章（圆角 6 + 玫瑰投影 + 顶部高光）+ 耗时语义芯片
@@ -3514,6 +3516,13 @@ fn v627_fail_gk_f(fprs: f32) -> f32 {
         return 0.0;
     }
     r
+}
+
+/// v0.2.628：失败行模型名字色向玫瑰强调色轻靠混比（f32，作为 `pt::mix(col.ink, Tone::Rose.c500(), ...)` 的混比入参）——
+/// 深色 0.16 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.20 }` 逐位一致
+/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
+fn v628_fail_name_mix_f(dark: bool) -> f32 {
+    if dark { 0.16_f32 } else { 0.20_f32 }
 }
 
 #[cfg(test)]
@@ -6540,5 +6549,21 @@ mod tests {
         assert_eq!(v627_fail_gk_f(f32::NAN).to_bits(), 0);
         assert_eq!(v627_fail_gk_f(f32::INFINITY).to_bits(), 0);
         assert_eq!(v627_fail_gk_f(f32::NEG_INFINITY).to_bits(), 0);
+    }
+
+    #[test]
+    fn v628_fail_name_mix_f_branches() {
+        use super::v628_fail_name_mix_f;
+        // v628_fail_name_mix_f：常量分支，与旧内联 `if dark { 0.16 } else { 0.20 }` 逐位一致（to_bits）。
+        assert_eq!(v628_fail_name_mix_f(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v628_fail_name_mix_f(false).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v628_fail_name_mix_f(true).to_bits(), 0.16_f32.to_bits());
+        assert_eq!(v628_fail_name_mix_f(false).to_bits(), 0.20_f32.to_bits());
+        for &dark in &[true, false] {
+            let old = if dark { 0.16_f32 } else { 0.20_f32 };
+            assert_eq!(v628_fail_name_mix_f(dark).to_bits(), old.to_bits());
+        }
+        assert!(v628_fail_name_mix_f(true).is_finite());
+        assert!(v628_fail_name_mix_f(false).is_finite());
     }
 }

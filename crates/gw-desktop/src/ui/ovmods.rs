@@ -1,25 +1,32 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.628：图表第一百三十二轮低风险打磨（复核 v0.2.627 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.627 未回退：v627_connect_btn_top_hi_a（现 L3378）仍在原位、行为不变，调用表达式未变（现 L5296）；测试 v627_connect_btn_top_hi_a_branches（现 #[test] L9243 / fn L9244）仍在原位；v626_connect_bullet_a（现 L3370）与调用 L5194、测试 #[test] L9222 / fn L9223 亦未变；v625_ops_hover_bar_a（现 L3363）与调用 L5431、测试 #[test] L9201 / fn L9202 亦未变；
+//! - connect 行双按钮悬停态强调色阴影透明度抽成纯函数 v628_connect_btn_hover_shadow_a（L3392，调用点 L5286，connect 行按钮悬停阴影内），替换旧内联
+//!   `if dark { 0.26 } else { 0.16 }`：
+//!   深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a）（按主题选取，用于 pt::a(col.accent, a)，仅在 hov 分支内取值）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v628_connect_btn_hover_shadow_a_branches（#[test] L9270 / fn L9271），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 112 -> 113。
 //! v0.2.627：图表第一百三十一轮低风险打磨（复核 v0.2.626 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.626 未回退：v626_connect_bullet_a（现 L3363）仍在原位、行为不变，调用表达式未变（现 L5179）；测试 v626_connect_bullet_a_branches（现 #[test] L9206 / fn L9207）仍在原位；v625_ops_hover_bar_a（现 L3356）与调用 L5415、测试 #[test] L9185 / fn L9186 亦未变；
-//! - connect 行双按钮顶部高光白透明度抽成纯函数 v627_connect_btn_top_hi_a（L3371，调用点 L5280，connect 行按钮顶部高光 hline 内），替换旧内联
+//! - 复核 v0.2.626 未回退：v626_connect_bullet_a（现 L3370）仍在原位、行为不变，调用表达式未变（现 L5194）；测试 v626_connect_bullet_a_branches（现 #[test] L9222 / fn L9223）仍在原位；v625_ops_hover_bar_a（现 L3363）与调用 L5431、测试 #[test] L9201 / fn L9202 亦未变；
+//! - connect 行双按钮顶部高光白透明度抽成纯函数 v627_connect_btn_top_hi_a（L3378，调用点 L5296，connect 行按钮顶部高光 hline 内），替换旧内联
 //!   `if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 }`（u8，用于 Color32::from_white_alpha）：
 //!   悬停深 30、悬停浅 96、常态深 14、常态浅 52（按 hover × dark 选取，与旧内联逐位一致）；
 //!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
-//! - 新增测试 1 个 v627_connect_btn_top_hi_a_branches（#[test] L9227 / fn L9228），覆盖四组合取值、旧内联循环对照与重复调用稳定性；测试数 111 -> 112。
+//! - 新增测试 1 个 v627_connect_btn_top_hi_a_branches（#[test] L9243 / fn L9244），覆盖四组合取值、旧内联循环对照与重复调用稳定性；测试数 111 -> 112。
 //! v0.2.626：图表第一百三十轮低风险打磨（复核 v0.2.625 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.625 未回退：v625_ops_hover_bar_a（现 L3349）仍在原位、行为不变，调用表达式未变（现 L5393）；测试 v625_ops_hover_bar_a_branches（现 #[test] L9163 / fn L9164）仍在原位；
-//! - 客户端接入凭证（connect）行标签左侧强调刻度透明度抽成纯函数 v626_connect_bullet_a（L3356，调用点 L5158，connect 行标签刻度内），替换旧内联
+//! - 复核 v0.2.625 未回退：v625_ops_hover_bar_a（现 L3363）仍在原位、行为不变，调用表达式未变（现 L5431）；测试 v625_ops_hover_bar_a_branches（现 #[test] L9201 / fn L9202）仍在原位；
+//! - 客户端接入凭证（connect）行标签左侧强调刻度透明度抽成纯函数 v626_connect_bullet_a（L3370，调用点 L5194，connect 行标签刻度内），替换旧内联
 //!   `if dark { 0.72 } else { 0.62 }`：
 //!   深色恒 0.72（0x3f38_51ec）、浅色恒 0.62（0x3f1e_b852）（按主题选取，用于 pt::a(col.accent, a)）；
 //!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
-//! - 新增测试 1 个 v626_connect_bullet_a_branches（#[test] L9184 / fn L9185），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 110 -> 111。
+//! - 新增测试 1 个 v626_connect_bullet_a_branches（#[test] L9222 / fn L9223），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 110 -> 111。
 //! v0.2.625：图表第一百二十九轮低风险打磨（复核 v0.2.624 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.624 未回退：v624_ops_side_card_off（现 L3320）仍在原位、行为不变，调用表达式未变（现 L3978）；测试 v624_ops_side_card_off_branches（现 #[test] L9093 / fn L9094）仍在原位；
-//! - 运维瓦片（ops tile）悬停态左侧强调刻度透明度抽成纯函数 v625_ops_hover_bar_a（L3342，调用点 L5378，ops 瓦片悬停刻度内），替换旧内联
+//! - 复核 v0.2.624 未回退：v624_ops_side_card_off（现 L3341）仍在原位、行为不变，调用表达式未变（现 L4028）；测试 v624_ops_side_card_off_branches（现 #[test] L9146 / fn L9147）仍在原位；
+//! - 运维瓦片（ops tile）悬停态左侧强调刻度透明度抽成纯函数 v625_ops_hover_bar_a（L3363，调用点 L5431，ops 瓦片悬停刻度内），替换旧内联
 //!   `if dark { 0.82 } else { 0.72 }`：
 //!   深色恒 0.82（0x3f51_eb85）、浅色恒 0.72（0x3f38_51ec）（按主题选取，用于 pt::a(col.accent, a)）；
 //!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
-//! - 新增测试 1 个 v625_ops_hover_bar_a_branches（#[test] L9148 / fn L9149），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 109 -> 110。
+//! - 新增测试 1 个 v625_ops_hover_bar_a_branches（#[test] L9201 / fn L9202），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 109 -> 110。
 //! v0.2.624：图表第一百二十八轮低风险打磨（复核 v0.2.623 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.623 未回退：v623_ops_tile_inner_w（现 L3289）仍在原位、行为不变，调用表达式未变（现 L5395）；测试 v623_ops_tile_inner_w_branches（现 #[test] L9037 / fn L9038）仍在原位；v622_hero_act_content_w（现 L3263）与调用 L1378、测试 #[test] L8995 / fn L8996 亦未变；v621_health_track_k（现 L3253）与调用 L4584、测试 #[test] L8980 / fn L8981 亦未变；
 //! - ops 旁注宽布局玻璃读数卡垂直居中上移量抽成纯函数 v624_ops_side_card_off（L3320，调用点 L3978，ops_side 宽布局卡绘制内），替换旧内联
@@ -3378,6 +3385,14 @@ fn v627_connect_btn_top_hi_a(hov: bool, dark: bool) -> u8 {
     }
 }
 
+/// v0.2.628：connect 行双按钮悬停态强调色阴影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a）（与旧内联 `if dark { 0.26 } else { 0.16 }` 逐位一致，
+/// 用于 pt::a(col.accent, a) 绘制悬停阴影，仅在 hov 分支内取值）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v628_connect_btn_hover_shadow_a(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.16f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5267,7 +5282,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             col.surface
         };
         if hov {
-            pt::shadow(p, *br, 10, [0, 2], 7, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            // v0.2.628：按钮悬停强调色阴影透明度走纯函数 v628_connect_btn_hover_shadow_a（无浮点输入、无退化分支，恒逐位一致）。
+            pt::shadow(p, *br, 10, [0, 2], 7, pt::a(col.accent, v628_connect_btn_hover_shadow_a(dark)));
             pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
         } else {
             pt::shadow(p, *br, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 10 }));
@@ -9248,6 +9264,27 @@ mod tests {
             assert_eq!(v627_connect_btn_top_hi_a(true, false), 96u8);
             assert_eq!(v627_connect_btn_top_hi_a(false, true), 14u8);
             assert_eq!(v627_connect_btn_top_hi_a(false, false), 52u8);
+        }
+    }
+
+    #[test]
+    fn v628_connect_btn_hover_shadow_a_branches() {
+        use super::v628_connect_btn_hover_shadow_a;
+        // v628_connect_btn_hover_shadow_a：旧内联 `if dark { 0.26 } else { 0.16 }`（f32 位型）；
+        // 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.16（0x3e23_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v628_connect_btn_hover_shadow_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v628_connect_btn_hover_shadow_a(false).to_bits(), 0x3e23_d70a);
+        // 循环对照旧内联：dark false / true 两档逐位一致且恒有限。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.26 } else { 0.16 };
+            let got = v628_connect_btn_hover_shadow_a(dark);
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一主题多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v628_connect_btn_hover_shadow_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v628_connect_btn_hover_shadow_a(false).to_bits(), 0x3e23_d70a);
         }
     }
 }

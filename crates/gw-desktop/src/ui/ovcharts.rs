@@ -1,18 +1,25 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.628：图表第一百三十二轮低风险打磨（复核 v0.2.627 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.627 未回退：v627_line_peak_dash_a（现 L5691）仍在原位、行为不变，调用表达式未变（现 L4105）；测试 v627_line_peak_dash_a_branches（现 #[test] L9988 / fn L9989）仍在原位；v626_line_peak_dash_a（现 L5666）与调用 L3891、测试 #[test] L9941 / fn L9942 亦未变；v625_hbar_hover_glow_a（现 L5641）与调用 L1932、测试 #[test] L9895 / fn L9896 亦未变；
+//! - 双线视图峰值桶混合色权重抽成纯函数 v628_line_peak_mix_k（L5714，调用点 L4103，line_chart_impl 峰值桶 pcol 内），替换旧内联
+//!   `if dark { 0.18 } else { 0.04 }`：
+//!   深色恒 0.18（0x3e38_51ec）、浅色恒 0.04（0x3d23_d70a）（按主题选取，用于 pt::mix(okc, Color32::WHITE, k) 生成 pcol，并驱动峰值竖向虚线与底部小三角）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v628_line_peak_mix_k_branches（#[test] L10035 / fn L10036），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 116 -> 117。
 //! v0.2.627：图表第一百三十一轮低风险打磨（复核 v0.2.626 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.626 未回退：v626_line_peak_dash_a（现 L5658）仍在原位、行为不变，调用表达式未变（现 L3884）；测试 v626_line_peak_dash_a_branches（现 #[test] L9925 / fn L9926）仍在原位；v625_hbar_hover_glow_a（现 L5633）与调用 L1925、测试 #[test] L9879 / fn L9880 亦未变；
-//! - 双线视图峰值参照竖向虚线透明度抽成纯函数 v627_line_peak_dash_a（L5683，调用点 L4097，line_chart_impl 峰值参考线内），替换旧内联
+//! - 复核 v0.2.626 未回退：v626_line_peak_dash_a（现 L5666）仍在原位、行为不变，调用表达式未变（现 L3891）；测试 v626_line_peak_dash_a_branches（现 #[test] L9941 / fn L9942）仍在原位；v625_hbar_hover_glow_a（现 L5641）与调用 L1932、测试 #[test] L9895 / fn L9896 亦未变；
+//! - 双线视图峰值参照竖向虚线透明度抽成纯函数 v627_line_peak_dash_a（L5691，调用点 L4105，line_chart_impl 峰值参考线内），替换旧内联
 //!   `if dark { 0.44 * dark_boost(col).min(1.15) } else { 0.38 }`：
 //!   浅色恒 0.38（0x3ec2_8f5c，不读取 boost）；深色先取 boost 上限 1.15、再乘 0.44（次序与旧内联一致）；
 //!   深色 boost 非有限、min 结果 / 乘积非有限回落底值 0.44（0x3ee1_47ae；旧式 NaN 透传进 pt::a、+Inf 经 min 得 0.506）；浅色无浮点退化分支，逐位一致；
-//! - 新增测试 1 个 v627_line_peak_dash_a_branches（#[test] L9972 / fn L9973），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 115 -> 116。
+//! - 新增测试 1 个 v627_line_peak_dash_a_branches（#[test] L9988 / fn L9989），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 115 -> 116。
 //! v0.2.626：图表第一百三十轮低风险打磨（复核 v0.2.625 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.625 未回退：v625_hbar_hover_glow_a（现 L5625）仍在原位、行为不变，调用表达式未变（现 L1918）；测试 v625_hbar_hover_glow_a_branches（现 #[test] L9846 / fn L9847）仍在原位；v624_line_xtick_a（现 L5595）与调用 L3647、测试 #[test] L9799 / fn L9800 亦未变；
-//! - 折线图（单线 area fill）峰值参考竖向虚线透明度抽成纯函数 v626_line_peak_dash_a（L5650，调用点 L3877，line_chart_impl 峰值参考线内），替换旧内联
+//! - 复核 v0.2.625 未回退：v625_hbar_hover_glow_a（现 L5641）仍在原位、行为不变，调用表达式未变（现 L1932）；测试 v625_hbar_hover_glow_a_branches（现 #[test] L9895 / fn L9896）仍在原位；v624_line_xtick_a（现 L5611）与调用 L3661、测试 #[test] L9848 / fn L9849 亦未变；
+//! - 折线图（单线 area fill）峰值参考竖向虚线透明度抽成纯函数 v626_line_peak_dash_a（L5666，调用点 L3891，line_chart_impl 峰值参考线内），替换旧内联
 //!   `if dark { 0.46 * dark_boost(col).min(1.15) } else { 0.40 }`：
 //!   浅色恒 0.40（0x3ecc_cccd，不读取 boost）；深色先取 boost 上限 1.15、再乘 0.46（次序与旧内联一致）；
 //!   深色 boost 非有限、min 结果 / 乘积非有限回落底值 0.46（0x3eeb_851f；旧式 NaN 透传进 pt::a、+Inf 经 min 得 0.529）；浅色无浮点退化分支，逐位一致；
-//! - 新增测试 1 个 v626_line_peak_dash_a_branches（#[test] L9892 / fn L9893），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 114 -> 115。
+//! - 新增测试 1 个 v626_line_peak_dash_a_branches（#[test] L9941 / fn L9942），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 114 -> 115。
 //! v0.2.625：图表第一百二十九轮低风险打磨（复核 v0.2.624 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.624 未回退：v624_line_xtick_a（现 L5587）仍在原位、行为不变，调用表达式未变（现 L3640）；测试 v624_line_xtick_a_branches（现 #[test] L9766 / fn L9767）仍在原位；
 //! - 条形图（hbar）悬停整行柔光透明度抽成纯函数 v625_hbar_hover_glow_a（L5617，调用点 L1911，hbar 行悬停高亮带内），替换旧内联
@@ -4092,7 +4099,8 @@ fn line_chart2_impl(
             let pi = s.peak_idx.filter(|&i| i < n).or_else(|| peak_fallback_idx(ok, fail, n, s.peak));
             if let Some(pi) = pi {
                 let px = x_of(pi);
-                let pcol = pt::mix(okc, Color32::WHITE, if dark { 0.18 } else { 0.04 });
+                // v0.2.628：峰值桶混合色权重走纯函数 v628_line_peak_mix_k（无浮点输入、无退化分支，恒逐位一致）。
+                let pcol = pt::mix(okc, Color32::WHITE, v628_line_peak_mix_k(dark));
                 // v0.2.627：双线视图峰值参照竖向虚线透明度走纯函数 v627_line_peak_dash_a（常规有限输入逐位一致；非有限 / 溢出回落底值 0.44 深 / 0.38 浅）。
                 v_dash(p, px, plot.min.y + 15.0, plot.max.y, pt::a(pcol, v627_line_peak_dash_a(dark, dark_boost(col))), 3.0, 3.5);
                 // 峰值桶底标高亮小三角
@@ -5697,6 +5705,14 @@ fn v627_line_peak_dash_a(dark: bool, boost: f32) -> f32 {
     // v0.2.627：再乘 0.44，乘积非有限回落 0.44。
     let a = 0.44f32 * m;
     if a.is_finite() { a } else { 0.44f32 }
+}
+
+/// v0.2.628：双线视图峰值桶混合色权重（纯逻辑，便于单测）——
+/// 深色恒 0.18（0x3e38_51ec）、浅色恒 0.04（0x3d23_d70a）（与旧内联 `if dark { 0.18 } else { 0.04 }` 逐位一致，
+/// 用于 pt::mix(okc, Color32::WHITE, k) 生成峰值 pcol，再驱动峰值竖向虚线与底部小三角）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v628_line_peak_mix_k(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.04f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10013,6 +10029,27 @@ mod tests {
                 assert_eq!(got.to_bits(), old.to_bits());
             }
             i += 1;
+        }
+    }
+
+    #[test]
+    fn v628_line_peak_mix_k_branches() {
+        use super::v628_line_peak_mix_k;
+        // v628_line_peak_mix_k：旧内联 `if dark { 0.18 } else { 0.04 }`（f32 位型）；
+        // 深色恒 0.18（0x3e38_51ec）、浅色恒 0.04（0x3d23_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v628_line_peak_mix_k(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v628_line_peak_mix_k(false).to_bits(), 0x3d23_d70a);
+        // 循环对照旧内联：dark false / true 两档逐位一致且恒有限。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.18 } else { 0.04 };
+            let got = v628_line_peak_mix_k(dark);
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一主题多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v628_line_peak_mix_k(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v628_line_peak_mix_k(false).to_bits(), 0x3d23_d70a);
         }
     }
 }

@@ -67,19 +67,25 @@
 //! 无非有限值路径，与旧内联式逐位一致；新增单测 `v625_series_window_from_branches_match_inline_and_edges`
 //! （`#[test]` L2948，函数 L2949），累计 54 -> 55。
 //! - v0.2.626：`AcctState::record_ok` / `record_fail` 原子计数 `try_update` 闭包的 `Some(v.saturating_add(1))`
-//! 抽成纯函数 `v626_counter_inc1(v: u64) -> Option<u64>`（定义 L276，调用 L575、L592；上一轮
-//! `v625_series_window_from` 现定义 L268、调用 L1174、单测函数现 L2966）；
+//! 抽成纯函数 `v626_counter_inc1(v: u64) -> Option<u64>`（定义 L283，调用 L598、L615；上一轮
+//! `v625_series_window_from` 现定义 L275、调用 L1198、单测函数现 L2990）；
 //! 0 → Some(1)，1..=`u64::MAX - 1` 原值加 1，`u64::MAX` 饱和仍为 Some(u64::MAX)（恒 `Some`、不回绕）；
 //! 纯 `u64` 饱和加 + `Option` 包装，不溢出、无 panic、无非有限值路径，与旧内联闭包逐位一致；
 //! 新增单测 `v626_counter_inc1_matches_inline_saturates_and_edges`
-//! （`#[test]` L3013，函数 L3014），测试数 55 -> 56。
+//! （`#[test]` L3037，函数 L3038），测试数 56 -> 57。
 //! - v0.2.627：`saturating_inc` 的 `u32` 原子计数饱和自增步 `prev.saturating_add(1)` 抽成纯函数
-//! `v627_u32_sat_inc(prev: u32) -> u32`（定义 L291，调用 L1157，位于 `saturating_inc`（定义 L1153）内；
-//! 上一轮 `v626_counter_inc1` 现定义 L283，调用 L590、L607，单测函数现 L3030）；
+//! `v627_u32_sat_inc(prev: u32) -> u32`（定义 L291，调用 L1165，位于 `saturating_inc`（定义 L1161）内；
+//! 上一轮 `v626_counter_inc1` 现定义 L283，调用 L598、L615，单测函数现 L3038）；
 //! `0` → 1，`1..=u32::MAX - 1` 原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
 //! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
 //! 新增单测 `v627_u32_sat_inc_matches_inline_saturates_and_edges`
-//! （`#[test]` L3051，函数 L3052），测试数 56 -> 57。
+//! （`#[test]` L3059，函数 L3060），测试数 57 -> 58。
+//! - v0.2.628：`AcctState::mark_model_bad` 的连续失败计数自增步 `e.1.saturating_add(1)` 抽成纯函数
+//! `v628_model_bad_consec_inc(consec: u32) -> u32`（定义 L299，调用 L572，位于 `mark_model_bad`（定义 L553）内；
+//! 上一轮 `v627_u32_sat_inc` 现定义 L291，调用 L1165，单测函数现 L3060）；
+//! `0` → 1，`1..=u32::MAX - 1`（含 `u32::MAX - 2` / `u32::MAX - 1`）原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
+//! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
+//! 新增单测 `v628_model_bad_consec_inc_branches`（`#[test]` L3080，函数 L3081），测试数 57 -> 58。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -291,6 +297,14 @@ fn v626_counter_inc1(v: u64) -> Option<u64> {
 fn v627_u32_sat_inc(prev: u32) -> u32 {
     // v0.2.627：饱和加 1，u32::MAX 保持不变。
     prev.saturating_add(1)
+}
+
+/// v0.2.628：`AcctState::mark_model_bad` 的连续失败计数自增步 `e.1.saturating_add(1)` 抽成纯函数。
+/// `0` → 1，`1..=u32::MAX - 1` 原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`（不回绕）；
+/// 与旧内联表达式逐位一致；纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径。
+fn v628_model_bad_consec_inc(consec: u32) -> u32 {
+    // v0.2.628：连续次数饱和加 1，u32::MAX 保持不变。
+    consec.saturating_add(1)
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -561,7 +575,7 @@ impl AcctState {
             g.remove(&mk);
         }
         let e = g.entry(mk.clone()).or_insert((0, 0));
-        e.1 = e.1.saturating_add(1);
+        e.1 = v628_model_bad_consec_inc(e.1);
         // v0.2.601：截止计算走纯函数 v601_model_bad_until（饱和加法，逐位一致）。
         e.0 = v601_model_bad_until(now, e.1);
         // v0.2.543：上限兜底。若 64 条全部仍在有效期内，上面的 retain 不会删任何条目，
@@ -3065,6 +3079,27 @@ mod tests {
         for prev in [0u32, 1, 2, 41, 100_000, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
             let old = prev.saturating_add(1);
             assert_eq!(v627_u32_sat_inc(prev), old, "prev={prev}");
+        }
+    }
+
+    // ---- v0.2.628：model_bad 连续次数自增步抽离 v628_model_bad_consec_inc ----
+    #[test]
+    fn v628_model_bad_consec_inc_branches() {
+        use super::v628_model_bad_consec_inc;
+
+        // 常规：0 -> 1，其余加 1。
+        assert_eq!(v628_model_bad_consec_inc(0), 1);
+        assert_eq!(v628_model_bad_consec_inc(1), 2);
+        assert_eq!(v628_model_bad_consec_inc(2), 3);
+        assert_eq!(v628_model_bad_consec_inc(41), 42);
+        // 边界：u32::MAX 前 1 恰等 / 饱和。
+        assert_eq!(v628_model_bad_consec_inc(u32::MAX - 2), u32::MAX - 1);
+        assert_eq!(v628_model_bad_consec_inc(u32::MAX - 1), u32::MAX);
+        assert_eq!(v628_model_bad_consec_inc(u32::MAX), u32::MAX);
+        // 逐例对照旧内联公式。
+        for consec in [0u32, 1, 2, 3, 41, 100_000, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            let old = consec.saturating_add(1);
+            assert_eq!(v628_model_bad_consec_inc(consec), old, "consec={consec}");
         }
     }
 }
