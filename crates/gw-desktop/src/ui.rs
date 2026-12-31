@@ -107,6 +107,7 @@
 //! - v0.2.640：低风险纯重构（2 处，2026-12-31）—— 卡片 / 面板底面墨色轻染混比（13 处调用）抽为纯函数 640_surface_ink_wash_f：深色 0.06 / 浅色 0.035（to_bits：true → 0x3d75_c28f；false → 0x3d0f_5c29）；底轨 / 语义淡染混比（8 处调用）抽为纯函数 640_surface_ink_mix2_f：深色 0.12 / 浅色 0.07（to_bits：true → 0x3df5_c28f；false → 0x3d8f_5c29）。两函数共用测试 640_ink_wash_and_mix2_f_branches（mod tests 末尾），入参仅 bool，无非有限输入，逐位一致；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。，不新增常驻重绘。
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 语义淡染底 / 徽章淡底 alpha（10 处调用）抽为纯函数 `v641_stroke_soft_a`：深色 0.13 / 浅色 0.08（to_bits：true → 0x3e05_1eb8；false → 0x3da3_d70a）；语义徽章描边 / 底部刻线柔光 alpha（8 处调用）抽为纯函数 `v641_stroke_mid_a`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。
 //! - v0.2.642：低风险纯重构（2 处，2027-01-01）—— 悬停 / 按压缓动尚未起量判定阈值（50 行 52 处调用）抽为纯函数 `v642_hover_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；主操作按钮悬停落影 alpha 基底（1 处调用）抽为纯函数 `v642_btn_primary_amb_base_f`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。两函数共用测试 `v642_hover_and_btn_amb_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 芯片 / 徽章微落影 alpha（15 处调用）抽为纯函数 `v643_chip_amb_u8`：深色 20 / 浅色 6（u8：true → 20；false → 6）；芯片底面墨色淡染混比（7 处调用）抽为纯函数 `v643_chip_ink_wash_f`：深色 0.045 / 浅色 0.025（to_bits：true → 0x3d38_51ec；false → 0x3ccc_cccd）。两函数共用测试 `v643_chip_amb_and_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -7100,7 +7101,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(g_path, 28)).size(10.8).monospace().color(pt::a(col.muted, 0.96)))
@@ -7119,7 +7120,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(g_accounts)).size(10.8).color(if g_accounts > 0 { col.ink } else { col.muted }).monospace())
@@ -7159,7 +7160,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(g_models)).size(10.8).color(if g_models > 0 { pt::a(col.ink, 0.92) } else { col.muted }).monospace())
@@ -8824,7 +8825,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(&sp_txt).size(10.8).strong().color(col.info()).monospace()).on_hover_text(&sp_tip);
@@ -8849,7 +8850,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 2,
                             spread: 0,
-                            color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                            color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                         })
                         .show(ui, |ui| {
                             ui.label(RichText::new(&al_txt).size(10.8).strong().color(al_tone).monospace()).on_hover_text(&al_tip);
@@ -9163,7 +9164,7 @@ impl NativeApp {
                         let c_out = jint(c, "completion_tokens");
                         // v0.2.452：Token 用量改淡底等宽芯片。
                         let tk_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .fill(pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9171,7 +9172,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} / {}", group_num(c_in), group_num(c_out))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
@@ -9231,7 +9232,7 @@ impl NativeApp {
                         // v0.2.452：入账改语义色芯片（正绿 / 负红 / 零淡灰）。
                         // v0.2.502：芯片补微落影 + 顶部受光发丝线（语义色芯片统一玻璃态）。
                         let inc_chip = egui::Frame::new()
-                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, v641_stroke_soft_a(col.dark)) })
+                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)) } else { pt::a(inc_col, v641_stroke_soft_a(col.dark)) })
                             .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9629,7 +9630,7 @@ impl NativeApp {
                                 "无生成速率（未返回 usage 输出 token，或非成功请求）".to_string()
                             });
                         let htk_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .fill(pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9637,7 +9638,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} / {}", group_num(jint(r, "prompt_tokens")), group_num(jint(r, "completion_tokens")))).size(10.8).color(pt::a(col.muted, 0.96)).monospace())
@@ -9655,7 +9656,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{:.4}", cost)).size(10.8).strong().color(if cost > 0.0 { col.info() } else { pt::a(col.muted, 0.85) }).monospace())
@@ -9686,7 +9687,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                    color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(note, 24)).size(10.8).color(pt::a(col.bad(), 0.95))).on_hover_text(note);
@@ -9869,7 +9870,7 @@ impl NativeApp {
                         // v0.2.453：数值列统一为芯片（中性淡底 / 正负语义色 / 等宽加粗 + 悬停说明）。
                         // v0.2.502：数值芯片补微落影 + 玻璃受光（顶部内受光线 / 顶缘高光），与调用历史表格芯片统一。
                         let acc_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .fill(pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9877,7 +9878,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(s_acc)).size(10.8).strong().color(pt::a(col.ink, 0.92)).monospace())
@@ -9888,7 +9889,7 @@ impl NativeApp {
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
                         let inc_txt = if inc == 0.0 { "—".to_string() } else { format!("{:+.2}", inc) };
                         let inc_chip2 = egui::Frame::new()
-                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }) } else { pt::a(inc_col, v641_stroke_soft_a(col.dark)) })
+                            .fill(if inc == 0.0 { pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)) } else { pt::a(inc_col, v641_stroke_soft_a(col.dark)) })
                             .stroke(Stroke::new(1.0, if inc == 0.0 { pt::a(col.border, 0.82) } else { pt::a(inc_col, if col.dark { 0.34 } else { 0.24 }) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9896,7 +9897,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(inc_txt).size(10.8).strong().color(inc_col).monospace())
@@ -9905,7 +9906,7 @@ impl NativeApp {
                         chip_lit(ui.painter(), inc_chip2.response.rect, 6, col.dark);
                         let bal = jf(s, "balance");
                         let bal_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .fill(pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9913,7 +9914,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{:.2}", bal)).size(10.8).color(pt::a(col.ink, 0.92)).monospace())
@@ -9922,7 +9923,7 @@ impl NativeApp {
                         chip_lit(ui.painter(), bal_chip.response.rect, 6, col.dark);
                         let tok = jf(s, "est_tokens") as i64;
                         let tok_chip = egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
+                            .fill(pt::mix(col.surface, col.ink, v643_chip_ink_wash_f(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -9930,7 +9931,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(group_num(tok)).size(10.8).color(if tok > 0 { pt::a(col.ink, 0.92) } else { pt::a(col.muted, 0.85) }).monospace())
@@ -10283,7 +10284,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                    color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(format!("{} ms", group_num(lat))).size(10.8).strong().color(lat_col).monospace())
@@ -10477,7 +10478,7 @@ impl NativeApp {
                                         offset: [0, 1],
                                         blur: 2,
                                         spread: 0,
-                                        color: col.shadow_ink(if col.dark { 20 } else { 6 }),
+                                        color: col.shadow_ink(v643_chip_amb_u8(col.dark)),
                                     })
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(format!("${:.3}", p_cache)).size(10.8).color(col.ok()).monospace())
@@ -13344,6 +13345,20 @@ fn v642_hover_eps_f(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
 fn v642_btn_primary_amb_base_f(dark: bool) -> f32 {
     if dark { 0.30_f32 } else { 0.20_f32 }
+}
+
+/// v0.2.643：芯片 / 徽章微落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，15 处调用）——
+/// 深色 20 / 浅色 6 常量（无缓动），按旧内联 `if col.dark { 20 } else { 6 }` 逐值一致
+/// （u8：dark=true → 20 / 0x14；dark=false → 6 / 0x06）。入参仅 bool，无非有限输入。
+fn v643_chip_amb_u8(dark: bool) -> u8 {
+    if dark { 20 } else { 6 }
+}
+
+/// v0.2.643：芯片底面墨色淡染混比（f32，作为 `pt::mix(col.surface, col.ink, ...)` 的混比入参，7 处调用）——
+/// 深色 0.045 / 浅色 0.025 常量（无缓动），按旧内联 `if col.dark { 0.045 } else { 0.025 }` 逐位一致
+/// （to_bits：dark=true → 0x3d38_51ec；dark=false → 0x3ccc_cccd）。入参仅 bool，无非有限输入。
+fn v643_chip_ink_wash_f(dark: bool) -> f32 {
+    if dark { 0.045_f32 } else { 0.025_f32 }
 }
 
 #[cfg(test)]
@@ -16894,5 +16909,24 @@ mod tests {
         assert!(v642_hover_eps_f(false).is_finite());
         assert!(v642_btn_primary_amb_base_f(true).is_finite());
         assert!(v642_btn_primary_amb_base_f(false).is_finite());
+    }
+
+    #[test]
+    fn v643_chip_amb_and_wash_f_branches() {
+        use super::{v643_chip_amb_u8, v643_chip_ink_wash_f};
+        // v0.2.643：芯片微落影 alpha（u8），与旧内联 if col.dark { 20 } else { 6 } 逐值一致。
+        assert_eq!(v643_chip_amb_u8(true), 20);
+        assert_eq!(v643_chip_amb_u8(false), 6);
+        // v0.2.643：芯片底面墨色淡染混比，与旧内联 if col.dark { 0.045 } else { 0.025 } 逐位一致（to_bits）。
+        assert_eq!(v643_chip_ink_wash_f(true).to_bits(), 0x3d38_51ec);
+        assert_eq!(v643_chip_ink_wash_f(false).to_bits(), 0x3ccc_cccd);
+        for &dark in &[true, false] {
+            let old_amb: u8 = if dark { 20 } else { 6 };
+            assert_eq!(v643_chip_amb_u8(dark), old_amb);
+            let old_wash: f32 = if dark { 0.045_f32 } else { 0.025_f32 };
+            assert_eq!(v643_chip_ink_wash_f(dark).to_bits(), old_wash.to_bits());
+        }
+        assert!(v643_chip_ink_wash_f(true).is_finite());
+        assert!(v643_chip_ink_wash_f(false).is_finite());
     }
 }

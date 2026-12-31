@@ -101,6 +101,7 @@
 //! - v0.2.640：低风险纯重构（1 处 / 2 调用点，2026-12-31）—— 环形图图例行名称向卡片面色淡化混比（f32，作为 pt::mix(r.color, col.surface, ...) 的混比入参，2 处调用）抽为纯函数 640_donut_row_tint_f：深色 0.0 / 浅色 0.14 常量（无缓动），按旧内联 if dark { r.color } else { pt::mix(r.color, col.surface, 0.14) } 浅色入参逐位一致（to_bits：dark=true → 0x0000_0000；dark=false → 0x3e0f_5c29）；入参仅 bool，无非有限输入；测试 640_donut_row_tint_f_branches（mod tests 末尾，新增 1 个 #[test]：153 → 154）；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 不新增常驻重绘。
 //! - v0.2.641：低风险纯重构（2 处，2026-12-31）—— 悬停 / 按压缓动尚未起量判定阈值（11 处调用）抽为纯函数 `v641_hov_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；悬停 / 按压缓动接近满量判定阈值（4 处调用）抽为纯函数 `v641_hov_full_f`：深色 0.996 / 浅色 0.996（to_bits：true → 0x3f7e_f9db；false → 0x3f7e_f9db）。
 //! - v0.2.642：低风险纯重构（1 处 / 7 调用点，2027-01-01）—— 语义色调前景色（Color32，作为 `tcol` / `fg` / `pt::glow` 的语义色入参，7 处调用）抽为纯函数 `v642_tone_fg`：深色 tone.c500() / 浅色 tone.c600()（无缓动），按旧内联 `if dark { tone.c500() } else { tone.c600() }` 逐位一致（Color32 分量逐项相等）；入参 dark 与 Tone，无非有限输入；测试 `v642_tone_fg_branches`（mod tests 末尾，新增 1 个测试）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 三层发光信标 / 统计胶囊信标的白高光点 alpha（3 处调用）抽为纯函数 `v643_dot_gleam_a`：深色 0.62 / 浅色 0.62（to_bits：true → 0x3f1e_b852；false → 0x3f1e_b852）；三层发光信标细环描边 alpha（2 处调用）抽为纯函数 `v643_dot_ring_a`：深色 0.42 / 浅色 0.42（to_bits：true → 0x3ed7_0a3d；false → 0x3ed7_0a3d）。两函数共用测试 `v643_dot_gleam_and_ring_a_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -463,7 +464,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         p.circle_filled(dc, 6.0, pt::a(r.color, v636_legend_dot_a(dark)));
                         p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(r.color, if dark { 0.36 } else { 0.28 })));
                         p.circle_filled(dc, 2.6, r.color);
-                        p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, 0.62));
+                        p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.8, pt::a(Color32::WHITE, v643_dot_gleam_a(dark)));
                         // v0.2.579：图例行占比走纯函数 v579_row_pct（常规与旧式逐位一致，非有限 / total ≤ 0 / 溢出归 0）。
                         let pct_txt = if total > 0.0 { format!("{:.1}%", v579_row_pct(r.value, total)) } else { String::new() };
                         let pw = if pct_txt.is_empty() { 0.0 } else { pt::tw(p, &pct_txt, &fv) + 8.0 };
@@ -561,9 +562,9 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 let cy = lr.center().y;
                 let bg_c = Pos2::new(lr.min.x + 12.0, cy);
                 p.circle_filled(bg_c, 5.6, pt::a(lc, v636_legend_dot_a(dark)));
-                p.circle_stroke(bg_c, 3.6, Stroke::new(1.0, pt::a(lc, 0.42)));
+                p.circle_stroke(bg_c, 3.6, Stroke::new(1.0, pt::a(lc, v643_dot_ring_a(dark))));
                 p.circle_filled(bg_c, 2.4, lc);
-                p.circle_filled(Pos2::new(bg_c.x - 0.65, bg_c.y - 0.65), 0.8, pt::a(Color32::WHITE, 0.62));
+                p.circle_filled(Pos2::new(bg_c.x - 0.65, bg_c.y - 0.65), 0.8, pt::a(Color32::WHITE, v643_dot_gleam_a(dark)));
                 let f_l1 = pt::ui_font(10.4);
                 // v0.2.570：首标签预算走纯函数 v570_line_lab_w（常规宽度逐像素一致，非有限输入归最小 20）。
                 let first = fit_text(p, &rows[0].label, v570_line_lab_w(lr.width()), &f_l1);
@@ -1123,7 +1124,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_filled(dc, 5.0, pt::a(tone.c500(), v637_dot_fill_a(dark)));
         p.circle_stroke(dc, 3.3, Stroke::new(1.0, pt::a(tone.c500(), 0.40)));
         p.circle_filled(dc, 2.2, tcol);
-        p.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.7, pt::a(Color32::WHITE, 0.62));
+        p.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.7, pt::a(Color32::WHITE, v643_dot_gleam_a(dark)));
         p.text(
             Pos2::new(pr.min.x + 19.0, pr.center().y),
             Align2::LEFT_CENTER,
@@ -1428,7 +1429,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let dot_c = Pos2::new(dx, yy);
         let tcol = v642_tone_fg(dark, tone);
         p.circle_filled(dot_c, 5.8, pt::a(tone.c500(), v636_legend_dot_a(dark)));
-        p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
+        p.circle_stroke(dot_c, 4.0, Stroke::new(1.0, pt::a(tone.c500(), v643_dot_ring_a(dark))));
         p.circle_filled(dot_c, 2.6, tcol);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.8, Color32::from_white_alpha(if dark { 120 } else { 180 }));
         // v0.2.513：时间字色先混后赋 alpha（旧版 mix 丢透明度，静止行时间比表头更黑半档）。
@@ -3692,6 +3693,20 @@ fn v641_hov_full_f(dark: bool) -> f32 {
 /// 入参 dark 与 Tone，无非有限输入。
 fn v642_tone_fg(dark: bool, tone: Tone) -> Color32 {
     if dark { tone.c500() } else { tone.c600() }
+}
+
+/// v0.2.643：三层发光信标 / 统计胶囊信标的白高光点 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，3 处调用）——
+/// 深色 0.62 / 浅色 0.62（两主题同值，无缓动），按旧内联 `0.62` 逐位一致
+/// （to_bits：dark=true → 0x3f1e_b852；dark=false → 0x3f1e_b852）。入参仅 bool，无非有限输入。
+fn v643_dot_gleam_a(dark: bool) -> f32 {
+    if dark { 0.62_f32 } else { 0.62_f32 }
+}
+
+/// v0.2.643：三层发光信标细环描边 alpha（f32，作为 `pt::a(lc / tone.c500(), ...)` 的 alpha 入参，2 处调用）——
+/// 深色 0.42 / 浅色 0.42（两主题同值，无缓动），按旧内联 `0.42` 逐位一致
+/// （to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3ed7_0a3d）。入参仅 bool，无非有限输入。
+fn v643_dot_ring_a(dark: bool) -> f32 {
+    if dark { 0.42_f32 } else { 0.42_f32 }
 }
 
 #[cfg(test)]
@@ -6975,5 +6990,24 @@ mod tests {
             assert_eq!(v642_tone_fg(true, tone), tone.c500());
             assert_eq!(v642_tone_fg(false, tone), tone.c600());
         }
+    }
+
+    #[test]
+    fn v643_dot_gleam_and_ring_a_branches() {
+        use super::{v643_dot_gleam_a, v643_dot_ring_a};
+        // v0.2.643：信标白高光点 alpha，与旧内联 0.62 逐位一致（to_bits）。
+        assert_eq!(v643_dot_gleam_a(true).to_bits(), 0x3f1e_b852);
+        assert_eq!(v643_dot_gleam_a(false).to_bits(), 0x3f1e_b852);
+        // v0.2.643：信标细环描边 alpha，与旧内联 0.42 逐位一致（to_bits）。
+        assert_eq!(v643_dot_ring_a(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v643_dot_ring_a(false).to_bits(), 0x3ed7_0a3d);
+        for &dark in &[true, false] {
+            assert_eq!(v643_dot_gleam_a(dark).to_bits(), 0.62_f32.to_bits());
+            assert_eq!(v643_dot_ring_a(dark).to_bits(), 0.42_f32.to_bits());
+        }
+        assert!(v643_dot_gleam_a(true).is_finite());
+        assert!(v643_dot_gleam_a(false).is_finite());
+        assert!(v643_dot_ring_a(true).is_finite());
+        assert!(v643_dot_ring_a(false).is_finite());
     }
 }

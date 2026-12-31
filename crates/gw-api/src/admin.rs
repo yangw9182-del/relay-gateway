@@ -153,6 +153,11 @@
 //! 饱和差值整除 86_400 后 `<= 7`（差值 0..=691_199，即含恰等 7 天 604_800 秒到不足 8 天）→ `true`；差值 `>= 691_200` → `false`；
 //! `hs > now_s`（未来时间戳 / 时钟回拨）饱和差为 0 → `true`；纯 `u64` 饱和减法 + 整除 + 比较，不溢出、无 panic、无非有限值路径，
 //! 与旧内联式逐位一致；新增单测 `v638_human_day_in_window_branches_match_inline_and_edges`，测试数 131 -> 132。
+//! - v0.2.643：`route_row_extras` 的平均耗时零分母回落 `if attempts > 0 { rm.ok_lat_sum_ms / attempts } else { 0 }`
+//! 抽成纯函数 `v643_avg_or_zero(sum: u64, n: u64) -> u64`（定义见下方、调用 `route_row_extras`）：
+//! `n > 0` → `sum / n`（`u64` 整除向下取整，含 `sum = u64::MAX` / `n = u64::MAX` 无溢出），
+//! `n == 0` → `0`（不除零、不 panic）；纯 `u64` 比较 + 整除，无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
+//! 新增单测 `v643_avg_or_zero_branches_match_inline_and_edges`，测试数 133 -> 134。
 
 use std::collections::HashMap;
 
@@ -1171,16 +1176,27 @@ fn route_share_pcts(rm: &crate::history::RouteMetric) -> (f64, f64, f64, f64, f6
     )
 }
 
+/// v0.2.643：平均耗时零分母回落（纯函数）：`n > 0` → `sum / n`（`u64` 整除向下取整），
+/// `n == 0` → `0`（不除零、不 panic）。全 `u64` 范围（含 `sum = u64::MAX` / `n = u64::MAX`）无溢出、
+/// 无回绕，与旧内联式 `if attempts > 0 { rm.ok_lat_sum_ms / attempts } else { 0 }` 逐位一致。
+/// 调用点：`route_row_extras`（`/api/stats.routes[]` 的 `avg_ms`）。
+/// 测试：`v643_avg_or_zero_branches_match_inline_and_edges`。
+fn v643_avg_or_zero(sum: u64, n: u64) -> u64 {
+    // v0.2.643：分母为 0 回落 0，否则整数平均值。
+    if n > 0 {
+        sum / n
+    } else {
+        0
+    }
+}
+
 /// v0.2.511：`/api/stats.routes[]` 与 `history::RouteMetric::route_metric_json`（即
 /// `/api/stats.sla` / `/api/stats.sla_by_model[]`）补齐剩余同口径字段：
 /// `(avg_ms, recovery_rate_pct)`。纯新增字段，旧字段不变。
 fn route_row_extras(rm: &crate::history::RouteMetric) -> (u64, f64) {
     let attempts = rm.primary_attempts.saturating_add(rm.other_attempts);
-    let avg_ms = if attempts > 0 {
-        rm.ok_lat_sum_ms / attempts
-    } else {
-        0
-    };
+    // v0.2.643：平均耗时零分母回落走纯函数 v643_avg_or_zero（逐位一致）。
+    let avg_ms = v643_avg_or_zero(rm.ok_lat_sum_ms, attempts);
     let rec_den = rm.rec_ok.saturating_add(rm.final_fail);
     let recovery_rate_pct = crate::history::RouteMetric::pct(rm.rec_ok, rec_den);
     (avg_ms, recovery_rate_pct)
@@ -11730,5 +11746,64 @@ mod tests {
         assert_eq!(new_in, 8);
         assert_eq!(old_in, 8);
         assert_eq!(new_in + 2, 10);
+    }
+
+    // ---- v0.2.643：平均耗时零分母回落纯函数 v643_avg_or_zero ----
+    #[test]
+    fn v643_avg_or_zero_branches_match_inline_and_edges() {
+        use super::v643_avg_or_zero;
+        // 手算：分母 0 恒回落 0（含分子为 u64::MAX）。
+        assert_eq!(v643_avg_or_zero(0, 0), 0);
+        assert_eq!(v643_avg_or_zero(1, 0), 0);
+        assert_eq!(v643_avg_or_zero(u64::MAX, 0), 0);
+        // 常规整除（向下取整，不四舍五入）。
+        assert_eq!(v643_avg_or_zero(0, 1), 0);
+        assert_eq!(v643_avg_or_zero(123, 1), 123);
+        assert_eq!(v643_avg_or_zero(123, 2), 61);
+        assert_eq!(v643_avg_or_zero(1000, 7), 142);
+        assert_eq!(v643_avg_or_zero(1, 2), 0);
+        // u64 极值边界：(2^64-1) = 18_446_744_073_709_551_615。
+        assert_eq!(u64::MAX, 18_446_744_073_709_551_615);
+        assert_eq!(v643_avg_or_zero(u64::MAX, u64::MAX), 1);
+        assert_eq!(v643_avg_or_zero(u64::MAX, 1), u64::MAX);
+        assert_eq!(v643_avg_or_zero(u64::MAX, u64::MAX - 1), 1);
+        assert_eq!(v643_avg_or_zero(u64::MAX, 2), 9_223_372_036_854_775_807);
+        assert_eq!(v643_avg_or_zero(i64::MAX as u64, 3), 3_074_457_345_618_258_602);
+        // 逐例对照旧内联式 `if n > 0 { s / n } else { 0 }`。
+        let pairs = [
+            (0u64, 0u64),
+            (1, 0),
+            (u64::MAX, 0),
+            (0, 1),
+            (123, 1),
+            (123, 2),
+            (1000, 7),
+            (1, 2),
+            (9_999, 10),
+            (u64::MAX, 1),
+            (u64::MAX, 2),
+            (u64::MAX, 3),
+            (u64::MAX, u64::MAX - 1),
+            (u64::MAX, u64::MAX),
+            (i64::MAX as u64, 3),
+            (18_446_744_073_709_551_614, 7),
+        ];
+        let mut cases = 0usize;
+        for &(s, n) in &pairs {
+            let old = if n > 0 { s / n } else { 0 };
+            assert_eq!(v643_avg_or_zero(s, n), old, "s={s} n={n}");
+            cases += 1;
+        }
+        assert_eq!(cases, 16);
+        // 旧内联循环对照：模拟累加耗时后逐次求平均（分母 0..=5）。
+        let mut new_seq = Vec::new();
+        let mut old_seq = Vec::new();
+        let sum = 12_345u64;
+        for n in 0u64..=5 {
+            new_seq.push(v643_avg_or_zero(sum, n));
+            old_seq.push(if n > 0 { sum / n } else { 0 });
+        }
+        assert_eq!(new_seq, vec![0, 12_345, 6_172, 4_115, 3_086, 2_469]);
+        assert_eq!(new_seq, old_seq);
     }
 }

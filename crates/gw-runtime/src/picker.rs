@@ -17,6 +17,14 @@
 //!
 //! v0.2.597：`pick` 与 `explain` 两处排序共用的「非有限分数按 `f64::NEG_INFINITY` 处理」
 //! 内联式抽成纯函数 `v597_picker_sort_score`，常规有限分数与 NaN/±Inf 逐位一致。
+//!
+//! v0.2.643：`pick` 在无候选时算「建议等待毫秒」的 `short_cool = cool_wait_ms > 0 && cool_wait_ms <= 15_000`
+//! 与优先级回落 `if pace_wait > 0 { pace_wait } else if short_cool { cool_wait_ms } else { 0 }`
+//! 抽成纯函数 `v643_wait_ms_or_zero(pace_wait: u64, cool_wait_ms: u64) -> u64`（定义于 `pick` 之前、
+//! 调用 `pick` 内 `wait_ms` 处）：`pace_wait > 0` → `pace_wait`（含 `u64::MAX`）；否则 `cool_wait_ms`
+//! 在 `1..=15_000` → `cool_wait_ms`；`cool_wait_ms == 0` 或 `>= 15_001`（含 `u64::MAX`）→ `0`；
+//! 纯 `u64` 比较/传递，不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v643_wait_ms_or_zero_branches_match_inline_and_edges`，测试数 20 -> 21。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -568,13 +576,8 @@ pub fn pick(
         let pace_wait = ctx.pace_wait_ms;
         // 对齐 8787：冷却剩余 ≤15 秒值得原地等；更长的冷却快速失败让调用方换模型/稍后重试。
         let short_cool = cool_wait_ms > 0 && cool_wait_ms <= 15_000;
-        let wait_ms = if pace_wait > 0 {
-            pace_wait
-        } else if short_cool {
-            cool_wait_ms
-        } else {
-            0
-        };
+        // v0.2.643：等待毫秒优先级回落走纯函数 v643_wait_ms_or_zero（逐位一致）。
+        let wait_ms = v643_wait_ms_or_zero(pace_wait, cool_wait_ms);
         let msg = if pace_wait > 0 {
             // 节流场景：不是"没有号"，是"号都在喘气"。
             // 这里明确告诉上层要等多久，避免它把整池号再刷一遍。
@@ -734,6 +737,26 @@ fn v597_picker_sort_score(score: f64) -> f64 {
         score
     } else {
         f64::NEG_INFINITY
+    }
+}
+
+/// v0.2.643：`pick` 在候选为空时求「建议等待毫秒」的优先级回落（纯函数）：
+/// `pace_wait > 0` → `pace_wait`（节流等待优先，含 `u64::MAX`）；否则 `cool_wait_ms`
+/// 在 `1..=15_000`（短冷却，含恰等 15_000）→ `cool_wait_ms`；`cool_wait_ms == 0` 或
+/// `>= 15_001`（含 `u64::MAX`）→ `0`（快速失败等待）。
+/// 调用点：`pick` 无候选分支的 `wait_ms`（`short_cool` 文案分支仍用原有布尔判定，口径不变）。
+/// 测试：`v643_wait_ms_or_zero_branches_match_inline_and_edges`。
+/// 与旧内联式 `short_cool = cool_wait_ms > 0 && cool_wait_ms <= 15_000` 及
+/// `if pace_wait > 0 { pace_wait } else if short_cool { cool_wait_ms } else { 0 }` 逐位一致；
+/// 纯 `u64` 比较/传递，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径。
+fn v643_wait_ms_or_zero(pace_wait: u64, cool_wait_ms: u64) -> u64 {
+    // v0.2.643：节流等待优先；否则仅 1..=15_000 的短冷却值得原地等。
+    if pace_wait > 0 {
+        pace_wait
+    } else if cool_wait_ms > 0 && cool_wait_ms <= 15_000 {
+        cool_wait_ms
+    } else {
+        0
     }
 }
 
@@ -1833,5 +1856,85 @@ mod tests {
         assert!(v597_picker_sort_score(1.5) > v597_picker_sort_score(f64::NAN));
         assert!(v597_picker_sort_score(f64::NAN) < v597_picker_sort_score(0.0));
         assert_eq!(v597_picker_sort_score(-0.0), v597_picker_sort_score(0.0));
+    }
+
+    // ---- v0.2.643：pick 无候选等待毫秒优先级回落抽离 v643_wait_ms_or_zero ----
+    #[test]
+    fn v643_wait_ms_or_zero_branches_match_inline_and_edges() {
+        use super::v643_wait_ms_or_zero;
+        // 手算：节流等待 > 0 时恒优先（无视冷却剩余多少）。
+        assert_eq!(v643_wait_ms_or_zero(1, 0), 1);
+        assert_eq!(v643_wait_ms_or_zero(1, 15_000), 1);
+        assert_eq!(v643_wait_ms_or_zero(8_000, 15_000), 8_000);
+        assert_eq!(v643_wait_ms_or_zero(u64::MAX, 15_000), u64::MAX);
+        assert_eq!(v643_wait_ms_or_zero(u64::MAX, 15_001), u64::MAX);
+        // 节流等待为 0：短冷却 1..=15_000 原样返回，0 / >= 15_001 回落 0。
+        assert_eq!(v643_wait_ms_or_zero(0, 0), 0);
+        assert_eq!(v643_wait_ms_or_zero(0, 1), 1);
+        assert_eq!(v643_wait_ms_or_zero(0, 7_000), 7_000);
+        assert_eq!(v643_wait_ms_or_zero(0, 14_999), 14_999);
+        assert_eq!(v643_wait_ms_or_zero(0, 15_000), 15_000);
+        assert_eq!(v643_wait_ms_or_zero(0, 15_001), 0);
+        assert_eq!(v643_wait_ms_or_zero(0, u64::MAX), 0);
+        assert_eq!(v643_wait_ms_or_zero(0, u64::MAX - 1), 0);
+        // 逐例对照旧内联式（short_cool + if/else 链）。
+        let cases_in = [
+            (0u64, 0u64),
+            (0, 1),
+            (0, 14_999),
+            (0, 15_000),
+            (0, 15_001),
+            (0, 15_002),
+            (0, u64::MAX - 1),
+            (0, u64::MAX),
+            (1, 0),
+            (1, 5),
+            (1, 15_000),
+            (1, 15_001),
+            (5, 5),
+            (8_000, 15_000),
+            (8_000, 15_001),
+            (15_000, 15_000),
+            (15_001, 15_000),
+            (u64::MAX, 0),
+            (u64::MAX, 15_000),
+            (u64::MAX, 15_001),
+            (u64::MAX, u64::MAX),
+        ];
+        let mut cases = 0usize;
+        for &(pace_wait, cool_wait_ms) in &cases_in {
+            let short_cool = cool_wait_ms > 0 && cool_wait_ms <= 15_000;
+            let old = if pace_wait > 0 {
+                pace_wait
+            } else if short_cool {
+                cool_wait_ms
+            } else {
+                0
+            };
+            assert_eq!(
+                v643_wait_ms_or_zero(pace_wait, cool_wait_ms),
+                old,
+                "pace_wait={pace_wait} cool_wait_ms={cool_wait_ms}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 21);
+        // 旧内联循环对照：按 1ms 步长扫边界附近，结果与旧式逐一一致。
+        let mut matched = 0usize;
+        for cool in [0u64, 1, 2, 14_998, 14_999, 15_000, 15_001, 15_002] {
+            for pace in [0u64, 1, 2, 15_000, 15_001] {
+                let short_cool = cool > 0 && cool <= 15_000;
+                let old = if pace > 0 {
+                    pace
+                } else if short_cool {
+                    cool
+                } else {
+                    0
+                };
+                assert_eq!(v643_wait_ms_or_zero(pace, cool), old, "pace={pace} cool={cool}");
+                matched += 1;
+            }
+        }
+        assert_eq!(matched, 8 * 5);
     }
 }

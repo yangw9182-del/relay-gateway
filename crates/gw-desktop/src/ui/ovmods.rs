@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.643：图表第一百四十七轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - hero 地址 / 密钥芯片悬停强调色柔光透明度抽成纯函数 v643_chip_hover_glow_a（地址芯片与密钥芯片悬停 pt::glow 各 1 处，共 2 处调用点），替换旧内联
+//!   `if dark { 0.30 } else { 0.20 }`：深色恒 0.30（0x3e99_999a）、浅色恒 0.20（0x3e4c_cccd）（用于 pt::glow(p, cp/kr, pt::R_SMALL, col.accent, a, 9)，逐位一致）；
+//!   与既有 v604_btn_glow_a 底色同档但语义独立（本函数只服务 hero 芯片悬停柔光），无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - hero 号池胶囊与自检胶囊状态光点白色高光透明度抽成纯函数 v643_pill_dot_hi_a（号池胶囊 adc 与自检胶囊 sdc 的 pt::a(Color32::WHITE, a) 各 1 处，共 2 处调用点），替换旧内联
+//!   `pt::a(Color32::WHITE, 0.64)` 中的字面量 0.64：恒 0.64（0x3f23_d70a）；无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 2 个 v643_chip_hover_glow_a_branches / v643_pill_dot_hi_a_const，覆盖位型、旧内联循环对照与重复调用稳定性；测试数 184 -> 186。
 //! v0.2.642：图表第一百四十六轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - hero 号池胶囊与自检胶囊柔光透明度抽成纯函数 v642_pill_glow_a（号池胶囊 pt::glow 与自检胶囊 pt::glow 各 1 处，共 2 处调用点），替换旧内联
 //!   `if dark { 0.20 } else { 0.14 }`：深色恒 0.20（0x3e4c_cccd）、浅色恒 0.14（0x3e0f_5c29）（用于 pt::glow(p, pr, 11, col.accent/tone.c500(), a, 9)，逐位一致）；
@@ -1287,7 +1294,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let adc = Pos2::new(pr.min.x + 11.0, pr.center().y);
             p.circle_filled(adc, 5.2, pt::a(col.accent, v641_pill_dot_halo_a(dark)));
             p.circle_filled(adc, 2.4, col.accent);
-            p.circle_filled(Pos2::new(adc.x - 0.55, adc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
+            // v0.2.643：胶囊状态光点白色高光透明度走纯函数 v643_pill_dot_hi_a（逐位一致）。
+            p.circle_filled(Pos2::new(adc.x - 0.55, adc.y - 0.55), 0.75, pt::a(Color32::WHITE, v643_pill_dot_hi_a()));
             pt::tl(p, &bp_show, pr.min.x + 18.0, pr.center().y, 11.0, false, pt::mix(col.ink, col.accent, 0.45));
             x = pr.max.x + 6.0;
         }
@@ -1311,7 +1319,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
             p.circle_filled(sdc, 5.2, pt::a(tone.c500(), v641_pill_dot_halo_a(dark)));
             p.circle_filled(sdc, 2.4, tone.c500());
-            p.circle_filled(Pos2::new(sdc.x - 0.55, sdc.y - 0.55), 0.75, pt::a(Color32::WHITE, 0.64));
+            // v0.2.643：胶囊状态光点白色高光透明度走纯函数 v643_pill_dot_hi_a（逐位一致）。
+            p.circle_filled(Pos2::new(sdc.x - 0.55, sdc.y - 0.55), 0.75, pt::a(Color32::WHITE, v643_pill_dot_hi_a()));
             pt::tl(p, label, pr.min.x + 18.0, pr.center().y, 11.0, false, tc);
         }
     }
@@ -1331,7 +1340,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     if !resp.hovered() {
         pt::shadow(p, cp, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v639_chip_shadow_a(dark)));
     } else {
-        pt::glow(p, cp, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
+        // v0.2.643：芯片悬停强调色柔光透明度走纯函数 v643_chip_hover_glow_a（逐位一致）。
+        pt::glow(p, cp, pt::R_SMALL, col.accent, v643_chip_hover_glow_a(dark), 9);
     }
     pt::boxed(p, cp, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     pt::top_hl(p, cp, pt::R_SMALL, dark, 0.85);
@@ -1368,7 +1378,8 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     if !kresp.hovered() {
         pt::shadow(p, kr, pt::R_SMALL, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v639_chip_shadow_a(dark)));
     } else {
-        pt::glow(p, kr, pt::R_SMALL, col.accent, if dark { 0.30 } else { 0.20 }, 9);
+        // v0.2.643：芯片悬停强调色柔光透明度走纯函数 v643_chip_hover_glow_a（逐位一致）。
+        pt::glow(p, kr, pt::R_SMALL, col.accent, v643_chip_hover_glow_a(dark), 9);
     }
     pt::boxed(p, kr, pt::R_SMALL, chip_bg, Stroke::new(1.0, chip_bd));
     pt::top_hl(p, kr, pt::R_SMALL, dark, 0.85);
@@ -3628,6 +3639,24 @@ fn v641_pill_dot_halo_a(dark: bool) -> f32 {
 /// 常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v642_pill_glow_a(dark: bool) -> f32 {
     if dark { 0.20f32 } else { 0.14f32 }
+}
+
+/// v0.2.643：hero 地址 / 密钥芯片悬停强调色柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.30（0x3e99_999a）、浅色恒 0.20（0x3e4c_cccd），与旧内联 `if dark { 0.30 } else { 0.20 }` 逐位一致；
+/// 语义：hero 地址芯片（cp）与密钥芯片（kr）悬停时 pt::glow(p, cp/kr, pt::R_SMALL, col.accent, a, 9) 的强调色柔光透明度；
+/// 调用点：hero 地址芯片悬停分支与密钥芯片悬停分支各 1 处（共 2 处）；测试名：v643_chip_hover_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v643_chip_hover_glow_a(dark: bool) -> f32 {
+    if dark { 0.30f32 } else { 0.20f32 }
+}
+
+/// v0.2.643：hero 号池胶囊与自检胶囊状态光点白色高光透明度（纯逻辑，便于单测）——
+/// 恒 0.64（0x3f23_d70a），与旧内联 `pt::a(Color32::WHITE, 0.64)` 中的字面量 0.64 逐位一致；
+/// 语义：号池胶囊 adc 与自检胶囊 sdc 左上偏移 0.55px 的小白高光（半径 0.75）透明度；
+/// 调用点：号池胶囊白高光与自检胶囊白高光各 1 处（共 2 处）；测试名：v643_pill_dot_hi_a_const。
+/// 无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v643_pill_dot_hi_a() -> f32 {
+    0.64f32
 }
 
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
@@ -9983,5 +10012,48 @@ mod tests {
             assert_eq!(v642_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
         }
         assert_eq!(v642_pill_glow_a(false), v642_pill_glow_a(false));
+    }
+
+    // ---- v0.2.643：hero 地址 / 密钥芯片悬停强调色柔光透明度抽离 v643_chip_hover_glow_a ----
+    #[test]
+    fn v643_chip_hover_glow_a_branches() {
+        use super::v643_chip_hover_glow_a;
+        // v643_chip_hover_glow_a：旧内联 `if dark { 0.30 } else { 0.20 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.30（0x3e99_999a）、浅色恒 0.20（0x3e4c_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v643_chip_hover_glow_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v643_chip_hover_glow_a(false).to_bits(), 0x3e4c_cccd);
+        assert!(v643_chip_hover_glow_a(true).is_finite());
+        assert!(v643_chip_hover_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v643_chip_hover_glow_a(dark);
+            assert!(got > 0.0 && got <= 1.0);
+            let old: f32 = if dark { 0.30 } else { 0.20 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v643_chip_hover_glow_a(dark).to_bits(), v643_chip_hover_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v643_chip_hover_glow_a(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v643_chip_hover_glow_a(false).to_bits(), 0x3e4c_cccd);
+        }
+        assert_eq!(v643_chip_hover_glow_a(false), v643_chip_hover_glow_a(false));
+    }
+
+    // ---- v0.2.643：hero 号池胶囊 / 自检胶囊状态光点白色高光透明度抽离 v643_pill_dot_hi_a ----
+    #[test]
+    fn v643_pill_dot_hi_a_const() {
+        use super::v643_pill_dot_hi_a;
+        // v643_pill_dot_hi_a：旧内联 `pt::a(Color32::WHITE, 0.64)` 中的字面量 0.64（f32，Python struct 精确位型）：
+        // 恒 0.64（0x3f23_d70a）；无输入、无退化分支。
+        assert_eq!(v643_pill_dot_hi_a().to_bits(), 0x3f23_d70a);
+        assert!(v643_pill_dot_hi_a().is_finite());
+        assert!(v643_pill_dot_hi_a() > 0.0 && v643_pill_dot_hi_a() <= 1.0);
+        {
+            let old: f32 = 0.64;
+            assert_eq!(v643_pill_dot_hi_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v643_pill_dot_hi_a().to_bits(), 0x3f23_d70a);
+        }
+        assert_eq!(v643_pill_dot_hi_a(), 0.64f32);
     }
 }

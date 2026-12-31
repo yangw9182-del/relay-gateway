@@ -138,6 +138,13 @@
 //! `known > 0` 时仅 `known < cap` → `true`（按已知更小上限收紧 `cap`），`known >= cap` → `false`；
 //! 纯 `usize` 比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；
 //! 新增单测 `v633_body_cap_known_tightens_branches`（`#[test]` L6836，函数 L6837），覆盖常规 / 边界 / `u32::MAX` / `usize::MAX` 并与旧内联式及旧内联收紧循环对照，测试数 124 -> 125。
+//! - v0.2.643：`relay_passthrough_core` 判断上游是否不支持所请求端点（404/405/501）的
+//! `matches!(st.as_u16(), 404 | 405 | 501)` 抽成纯函数 `v643_unsupported_passthrough_status(code: u16) -> bool`
+//! （定 L651，调 L4130；`relay_passthrough` 与 `passthrough_for_group` 共用 `relay_passthrough_core`）：
+//! 仅 404 / 405 / 501 → `true`（计入 `unsupported_hits`，循环后仍有命中则回 501 Not Implemented），
+//! 其余任意 `u16`（含 0 / 200 / 403 / 502 / 504 / `u16::MAX`）→ `false`；纯 `u16` 相等比较，不参与算术、
+//! 无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；新增单测
+//! `v643_unsupported_passthrough_status_branches_match_inline_and_edges`（`#[test]` L6922 / 函数 L6923），累计 125 -> 126。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -632,6 +639,18 @@ fn v632_retry_attempts_capped(len: usize) -> bool {
 fn v633_body_cap_known_tightens(known: usize, cap: usize) -> bool {
     // v0.2.633：已知上限为正且严格小于当前 cap 时才收紧。
     known > 0 && known < cap
+}
+
+/// v0.2.643：`relay_passthrough_core` 中「上游不支持 /{suffix} 端点」的状态码归类
+/// `matches!(st.as_u16(), 404 | 405 | 501)` 抽成纯函数：`code` 为 404 / 405 / 501 → `true`
+/// （计入 `unsupported_hits`，循环结束仍有命中时回 501 Not Implemented）；其余任意 `u16`
+/// （含 0 / 200 / 403 / 502 / 504 / `u16::MAX`）→ `false`。
+/// 调用点：`relay_passthrough_core`（`relay_passthrough` / `passthrough_for_group` 共用）。
+/// 测试：`v643_unsupported_passthrough_status_branches_match_inline_and_edges`。
+/// 纯 `u16` 相等比较，不参与算术、无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致。
+fn v643_unsupported_passthrough_status(code: u16) -> bool {
+    // v0.2.643：上游回 404 / 405 / 501 视为不支持该端点。
+    code == 404 || code == 405 || code == 501
 }
 
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
@@ -4107,7 +4126,8 @@ async fn relay_passthrough_core(
                         .body(Body::from(body))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
-                if matches!(st.as_u16(), 404 | 405 | 501) {
+                // v0.2.643：端点不支持的状态归类走纯函数 v643_unsupported_passthrough_status（逐位一致）。
+                if v643_unsupported_passthrough_status(st.as_u16()) {
                     unsupported_hits += 1;
                 }
             }
@@ -6896,5 +6916,89 @@ mod tests {
         }
         assert_eq!(new_cap, 4);
         assert_eq!(new_cap, old_cap);
+    }
+
+    // ---- v0.2.643：relay_passthrough_core 端点不支持状态归类抽离 v643_unsupported_passthrough_status ----
+    #[test]
+    fn v643_unsupported_passthrough_status_branches_match_inline_and_edges() {
+        use super::v643_unsupported_passthrough_status;
+        // 手算：仅 404 / 405 / 501 计入不支持。
+        assert!(v643_unsupported_passthrough_status(404));
+        assert!(v643_unsupported_passthrough_status(405));
+        assert!(v643_unsupported_passthrough_status(501));
+        // 邻近与常见状态均不命中。
+        assert!(!v643_unsupported_passthrough_status(0));
+        assert!(!v643_unsupported_passthrough_status(1));
+        assert!(!v643_unsupported_passthrough_status(200));
+        assert!(!v643_unsupported_passthrough_status(400));
+        assert!(!v643_unsupported_passthrough_status(403));
+        assert!(!v643_unsupported_passthrough_status(406));
+        assert!(!v643_unsupported_passthrough_status(500));
+        assert!(!v643_unsupported_passthrough_status(502));
+        assert!(!v643_unsupported_passthrough_status(503));
+        assert!(!v643_unsupported_passthrough_status(504));
+        assert!(!v643_unsupported_passthrough_status(600));
+        // u16 极值边界：u16::MAX 与邻近均不命中。
+        assert!(!v643_unsupported_passthrough_status(u16::MAX));
+        assert!(!v643_unsupported_passthrough_status(u16::MAX - 1));
+        // 逐例对照旧内联式 `matches!(code, 404 | 405 | 501)`。
+        let codes = [
+            0u16,
+            1,
+            200,
+            204,
+            301,
+            400,
+            403,
+            404,
+            405,
+            406,
+            500,
+            501,
+            502,
+            503,
+            504,
+            599,
+            65534,
+            u16::MAX,
+        ];
+        let mut cases = 0u32;
+        for code in codes {
+            let old = matches!(code, 404 | 405 | 501);
+            assert_eq!(
+                v643_unsupported_passthrough_status(code),
+                old,
+                "code={code}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 18);
+        // 整段 0..=1023 与旧内联式逐一一致，仅 404 / 405 / 501 三个命中。
+        let mut hits = 0u32;
+        for code in 0u16..=1023 {
+            let old = matches!(code, 404 | 405 | 501);
+            assert_eq!(
+                v643_unsupported_passthrough_status(code),
+                old,
+                "code={code}"
+            );
+            if v643_unsupported_passthrough_status(code) {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 3);
+        // 旧内联循环对照：一串上游状态里仅 404 / 405 / 501 计入 unsupported_hits。
+        let mut new_hits = 0usize;
+        let mut old_hits = 0usize;
+        for &code in &[200u16, 404, 405, 500, 501, 503] {
+            if v643_unsupported_passthrough_status(code) {
+                new_hits += 1;
+            }
+            if matches!(code, 404 | 405 | 501) {
+                old_hits += 1;
+            }
+        }
+        assert_eq!(new_hits, 3);
+        assert_eq!(new_hits, old_hits);
     }
 }

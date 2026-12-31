@@ -1,4 +1,9 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.643：图表第一百四十七轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 读数条（stat_strip）项间分隔圆点底色透明度抽成纯函数 v643_stat_sep_dot_a（stat_strip 三处分隔点各 1 处，共 3 处调用点），替换旧内联
+//!   `pt::a(col.muted, 0.55)` 中的字面量 0.55：恒 0.55（0x3f0c_cccd）；hbar 占比列暗化态文字 `pt::a(col.muted, 0.55)` 语义独立保持原位不改；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v643_stat_sep_dot_a_const，覆盖位型、旧内联对照与重复调用稳定性；测试数 187 -> 188。
 //! v0.2.642：图表第一百四十六轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 柱状图非峰值柱柔光底透明度（短柱 / 常规两档）与富空态图标底板强调色柔光透明度抽成纯函数 v642_soft_glow_a（vbar 非峰值柱 g_base 1 处 + empty_state_rich 底板 pt::glow 1 处，共 2 处调用点），替换旧内联
 //!   `if dark { 0.30 } else { 0.18 }`（强档）与 `if dark { 0.22 } else { 0.13 }`（常规档）：强档深 0.30（0x3e99_999a）/ 浅 0.18（0x3e38_51ec），常规档深 0.22（0x3e61_47ae）/ 浅 0.13（0x3e05_1eb8）；
@@ -1515,7 +1520,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     // v0.2.533：右侧首项即放不下时 x = rect.min.x + 3、sep = 0，旧式分隔点（x + 5.5）会与信标圆（x + 3.2，含晕右缘 x + 5.8）重叠成双点；
                     // 仅在上一个已绘项存在时画分隔点（常规首项不走本分支，像素不变）。
                     if drawn > 0 {
-                        clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
+                        clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, v643_stat_sep_dot_a()));
                     }
                     let sx = x + sep;
                     clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
@@ -1545,7 +1550,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
                     // 超预算则连同信标一起不占位（只留右侧「…」）；放得下时保持 v0.2.533 的实测宽推进并夹在 right 内（常规宽度不触发）。
                     if lw2 > 0.0 && lw2 <= lab_avail {
                         if drawn > 0 {
-                            clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
+                            clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, v643_stat_sep_dot_a()));
                         }
                         let sx = x + sep;
                         clip.circle_filled(Pos2::new(sx + 3.2, cy), 2.6, pt::a(*vc, 0.22));
@@ -1560,7 +1565,7 @@ pub(super) fn stat_strip(p: &Painter, rect: Rect, col: &Colors, items: &[(String
             break;
         }
         if drawn > 0 {
-            clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, 0.55));
+            clip.circle_filled(Pos2::new(x + 5.5, cy), 1.15, pt::a(col.muted, v643_stat_sep_dot_a()));
         }
         x += sep;
         clip.circle_filled(Pos2::new(x + 3.2, cy), 2.6, pt::a(*vc, 0.22));
@@ -5966,6 +5971,15 @@ fn v642_soft_glow_a(dark: bool, strong: bool) -> f32 {
     } else {
         0.13f32
     }
+}
+
+/// v0.2.643：读数条（stat_strip）项间分隔圆点底色透明度（纯逻辑，便于单测）——
+/// 恒 0.55（0x3f0c_cccd），与旧内联 `pt::a(col.muted, 0.55)` 中的字面量 0.55 逐位一致；
+/// 语义：stat_strip 内已绘项之后的分隔小圆点（半径 1.15）以 muted 底色 0.55 透明度绘制。
+/// 调用点：stat_strip 截断值分支（drawn > 0）、截断标签分支（drawn > 0）、常规项分支（drawn > 0）共 3 处；
+/// 测试名：v643_stat_sep_dot_a_const。无输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v643_stat_sep_dot_a() -> f32 {
+    0.55f32
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -10832,5 +10846,24 @@ mod tests {
         }
         assert_eq!(v642_soft_glow_a(false, true), v642_soft_glow_a(false, true));
         assert_eq!(v642_soft_glow_a(false, false), v642_soft_glow_a(false, false));
+    }
+
+    // ---- v0.2.643：读数条分隔圆点底色透明度抽离 v643_stat_sep_dot_a ----
+    #[test]
+    fn v643_stat_sep_dot_a_const() {
+        use super::v643_stat_sep_dot_a;
+        // v643_stat_sep_dot_a：旧内联 `pt::a(col.muted, 0.55)` 中的字面量 0.55（f32，Python struct 精确位型）：
+        // 恒 0.55（0x3f0c_cccd）；无输入、无退化分支。
+        assert_eq!(v643_stat_sep_dot_a().to_bits(), 0x3f0c_cccd);
+        assert!(v643_stat_sep_dot_a().is_finite());
+        assert!(v643_stat_sep_dot_a() > 0.0 && v643_stat_sep_dot_a() <= 1.0);
+        {
+            let old: f32 = 0.55;
+            assert_eq!(v643_stat_sep_dot_a().to_bits(), old.to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v643_stat_sep_dot_a().to_bits(), 0x3f0c_cccd);
+        }
+        assert_eq!(v643_stat_sep_dot_a(), 0.55f32);
     }
 }
