@@ -84,30 +84,30 @@
 //! 新增单测 `v625_hedge_size_eligible_branches_match_inline_and_edges`
 //! （`#[test]` L6282，函数 L6283），累计 85 -> 86。
 //! - v0.2.626：`attempt_u8` 的尝试序号 1 基 `u8` 饱和换算 `attempt.saturating_add(1).min(u8::MAX as usize) as u8`
-//! 抽成纯函数 `v626_attempt_u8_1based(attempt: usize) -> u8`（定义 L420，调用 L139，位于 `attempt_u8`（定义 L137）内；
-//! 上一轮 `v625_hedge_size_eligible` 现定义 L411，调用 L441，单测函数现 L6333）；
+//! 抽成纯函数 `v626_attempt_u8_1based(attempt: usize) -> u8`（定义 L429，调用 L148，位于 `attempt_u8`（定义 L146）内；
+//! 上一轮 `v625_hedge_size_eligible` 现定义 L420，调用 L450，单测函数现 L6341）；
 //! `0` → 1、`253` → 254、`>= 254`（含 `usize::MAX - 1` / `usize::MAX`）饱和为 255，不回绕；
 //! 纯 `usize` 饱和加 + `u8::MAX` 钳位 + 饱和收窄，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v626_attempt_u8_1based_matches_inline_saturates_and_edges`
-//! （`#[test]` L6383，函数 L6384），测试数 87 -> 88。
+//! （`#[test]` L6392，函数 L6393），测试数 87 -> 88。
 //! - v0.2.627：`bearer` 的 Authorization scheme 剥离循环
 //! `while s.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"bearer ")) { s = &s[7..]; }`
-//! 抽成纯函数 `v627_strip_bearer_prefixes(s: &str) -> &str`（定义 L523，调用 L552，位于 `bearer`（定义 L546）内；
-//! 上一轮 `v626_attempt_u8_1based` 现定义 L420，调用 L139，单测函数现 L6384）；
+//! 抽成纯函数 `v627_strip_bearer_prefixes(s: &str) -> &str`（定义 L532，调用 L561，位于 `bearer`（定义 L555）内；
+//! 上一轮 `v626_attempt_u8_1based` 现定义 L429，调用 L148，单测函数现 L6393）；
 //! 循环剥掉所有完整、ASCII 忽略大小写的 `"bearer "`（后跟空格）前缀并返回剩余切片：空串/无前缀原样，
 //! `"Bearer Bearer abc"` → `"abc"`，`"bearer "` → `""`，末尾无空格 `"Bearer"`/`"Bearer\tabc"`、全角 `ｂｅａｒｅｒ`、
 //! 非 ASCII `béarer`、前导空白均不剥（不 trim）；纯 `&str` 字节前缀比较 + 切片借用，与旧内联 while 循环逐位一致，
 //! 无算术溢出、无非有限值路径；新增单测 `v627_strip_bearer_prefixes_matches_inline_and_edges`
-//! （`#[test]` L6410，函数 L6411），测试数 88 -> 89。
+//! （`#[test]` L6419，函数 L6420），测试数 88 -> 89。
 //! - v0.2.628：`relay_any` 内 usage 的 `total_tokens` 缺省回落链
 //! `parsed.pointer("/usage/total_tokens").and_then(Value::as_u64).unwrap_or_else(|| pt.saturating_add(ct))`
-//! 的尾部求和抽成纯函数 `v628_usage_total_or_sum(total: Option<u64>, pt: u64, ct: u64) -> u64`（定义 L540，调用 L3160，位于 `relay_any`（定义 L1850）内；
-//! 上一轮 `v627_strip_bearer_prefixes` 现定义 L523，调用 L552，单测函数现 L6411）；
+//! 的尾部求和抽成纯函数 `v628_usage_total_or_sum(total: Option<u64>, pt: u64, ct: u64) -> u64`（定义 L549，调用 L3169，位于 `relay_any`（定义 L1859）内；
+//! 上一轮 `v627_strip_bearer_prefixes` 现定义 L532，调用 L561，单测函数现 L6420）；
 //! `Some(t)` 原样返回（含 `Some(0)` 与 `Some(u64::MAX)`）；`None` 回落 `pt.saturating_add(ct)`：
 //! `pt + ct` 和 <= `u64::MAX` 原值，超过（含 `u64::MAX,0` / `0,u64::MAX` / `u64::MAX,1` / `u64::MAX,u64::MAX`）封顶 `u64::MAX`，不回绕；
 //! 闭包仍在函数内延迟求值，`Some` 分支不做加法；纯 `Option<u64>` + `u64` 饱和加，不溢出、不 panic、
 //! 无非有限值（NaN/Inf）路径，与旧内联链逐位一致；
-//! 新增单测 `v628_usage_total_or_sum_branches`（`#[test]` L6472，函数 L6473），测试数 88 -> 89。
+//! 新增单测 `v628_usage_total_or_sum_branches`（`#[test]` L6481，函数 L6482），测试数 88 -> 89。
 
 use std::collections::VecDeque;
 use std::pin::Pin;

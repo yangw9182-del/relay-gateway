@@ -67,25 +67,25 @@
 //! 无非有限值路径，与旧内联式逐位一致；新增单测 `v625_series_window_from_branches_match_inline_and_edges`
 //! （`#[test]` L2948，函数 L2949），累计 54 -> 55。
 //! - v0.2.626：`AcctState::record_ok` / `record_fail` 原子计数 `try_update` 闭包的 `Some(v.saturating_add(1))`
-//! 抽成纯函数 `v626_counter_inc1(v: u64) -> Option<u64>`（定义 L283，调用 L598、L615；上一轮
-//! `v625_series_window_from` 现定义 L275、调用 L1198、单测函数现 L2990）；
+//! 抽成纯函数 `v626_counter_inc1(v: u64) -> Option<u64>`（定义 L289，调用 L604、L621；上一轮
+//! `v625_series_window_from` 现定义 L281、调用 L1204、单测函数现 L2999）；
 //! 0 → Some(1)，1..=`u64::MAX - 1` 原值加 1，`u64::MAX` 饱和仍为 Some(u64::MAX)（恒 `Some`、不回绕）；
 //! 纯 `u64` 饱和加 + `Option` 包装，不溢出、无 panic、无非有限值路径，与旧内联闭包逐位一致；
 //! 新增单测 `v626_counter_inc1_matches_inline_saturates_and_edges`
-//! （`#[test]` L3037，函数 L3038），测试数 56 -> 57。
+//! （`#[test]` L3043，函数 L3044），测试数 56 -> 57。
 //! - v0.2.627：`saturating_inc` 的 `u32` 原子计数饱和自增步 `prev.saturating_add(1)` 抽成纯函数
-//! `v627_u32_sat_inc(prev: u32) -> u32`（定义 L291，调用 L1165，位于 `saturating_inc`（定义 L1161）内；
-//! 上一轮 `v626_counter_inc1` 现定义 L283，调用 L598、L615，单测函数现 L3038）；
+//! `v627_u32_sat_inc(prev: u32) -> u32`（定义 L297，调用 L1171，位于 `saturating_inc`（定义 L1167）内；
+//! 上一轮 `v626_counter_inc1` 现定义 L289，调用 L604、L621，单测函数现 L3044）；
 //! `0` → 1，`1..=u32::MAX - 1` 原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
 //! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
 //! 新增单测 `v627_u32_sat_inc_matches_inline_saturates_and_edges`
-//! （`#[test]` L3059，函数 L3060），测试数 57 -> 58。
+//! （`#[test]` L3065，函数 L3066），测试数 57 -> 58。
 //! - v0.2.628：`AcctState::mark_model_bad` 的连续失败计数自增步 `e.1.saturating_add(1)` 抽成纯函数
-//! `v628_model_bad_consec_inc(consec: u32) -> u32`（定义 L299，调用 L572，位于 `mark_model_bad`（定义 L553）内；
-//! 上一轮 `v627_u32_sat_inc` 现定义 L291，调用 L1165，单测函数现 L3060）；
+//! `v628_model_bad_consec_inc(consec: u32) -> u32`（定义 L305，调用 L578，位于 `mark_model_bad`（定义 L559）内；
+//! 上一轮 `v627_u32_sat_inc` 现定义 L297，调用 L1171，单测函数现 L3066）；
 //! `0` → 1，`1..=u32::MAX - 1`（含 `u32::MAX - 2` / `u32::MAX - 1`）原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
 //! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
-//! 新增单测 `v628_model_bad_consec_inc_branches`（`#[test]` L3080，函数 L3081），测试数 57 -> 58。
+//! 新增单测 `v628_model_bad_consec_inc_branches`（`#[test]` L3086，函数 L3087），测试数 57 -> 58。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

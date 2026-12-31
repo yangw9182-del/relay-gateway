@@ -102,23 +102,23 @@
 //! 纯 `&str` 后缀比较 + 静态字面量返回，不 trim、不折叠大小写，无算术溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v625_source_hint_region_branches_match_inline_and_edges`（`#[test]` L4029，函数 L4030），累计 41 -> 42。
 //! - v0.2.626：`host_of` 的 host 段截断 `rest.split(['/', '?']).next().unwrap_or(rest)` 抽成纯函数
-//! `v626_host_authority(rest: &str) -> &str`（定义 L1475，调用 L1071，位于 `host_of`（定义 L1064）内；上一轮
-//! `v625_source_hint_region` 现定义 L1462、调用 L456、单测函数现 L4070）；
+//! `v626_host_authority(rest: &str) -> &str`（定义 L1481，调用 L1077，位于 `host_of`（定义 L1070）内；上一轮
+//! `v625_source_hint_region` 现定义 L1468、调用 L462、单测函数现 L4076）；
 //! 取首个 `/` 或 `?` 之前的切片（`"a/b?c"` → `"a"`，无分隔符原样返回，首字符即分隔符 → `""`）；
 //! 纯 `&str` 查找 + 子串借用，不 trim、不折叠大小写、无算术、无溢出、无非有限值路径，与旧内联式逐位一致；
-//! 新增单测 `v626_host_authority_matches_inline_and_edges`（`#[test]` L4111，函数 L4112），累计 43 -> 44。
+//! 新增单测 `v626_host_authority_matches_inline_and_edges`（`#[test]` L4117，函数 L4118），累计 43 -> 44。
 //! - v0.2.627：`ProxyPool::refresh` 的拉取源协议判定 `if name.contains("socks5") { "socks5" } else { "http" }`
-//! 抽成纯函数 `v627_source_scheme(name: &str) -> &'static str`（定义 L1484，调用 L453，位于 `refresh`（定义 L441）内；
-//! 上一轮 `v626_host_authority` 现定义 L1475，调用 L1071，单测函数现 L4112）；
+//! 抽成纯函数 `v627_source_scheme(name: &str) -> &'static str`（定义 L1490，调用 L459，位于 `refresh`（定义 L447）内；
+//! 上一轮 `v626_host_authority` 现定义 L1481，调用 L1077，单测函数现 L4118）；
 //! 名字包含精确小写子串 `"socks5"` → `"socks5"`，其余（空串、`"SOCKS5"` 大写、`"socks"`、前后带空白、全角字符、非 ASCII）→ `"http"`；
 //! 纯 `&str` 子串包含判断 + 静态字面量返回，不 trim、不折叠大小写，无算术溢出、无非有限值路径，与旧内联式逐位一致；
-//! 新增单测 `v627_source_scheme_matches_inline_and_edges`（`#[test]` L4159，函数 L4160），累计 44 -> 45。
+//! 新增单测 `v627_source_scheme_matches_inline_and_edges`（`#[test]` L4165，函数 L4166），累计 44 -> 45。
 //! - v0.2.628：`ProxyPool::mark_bad` 的连续失败计数自增步 `e.fail_streak.saturating_add(1)` 抽成纯函数
-//! `v628_fail_streak_inc(streak: u32) -> u32`（定义 L1496，调用 L708，位于 `mark_bad`（定义 L703）内；
-//! 上一轮 `v627_source_scheme` 现定义 L1484，调用 L453，单测函数现 L4160）；
+//! `v628_fail_streak_inc(streak: u32) -> u32`（定义 L1502，调用 L714，位于 `mark_bad`（定义 L709）内；
+//! 上一轮 `v627_source_scheme` 现定义 L1490，调用 L459，单测函数现 L4166）；
 //! `0` → 1，`1..=u32::MAX - 1`（含 `u32::MAX - 2` / `u32::MAX - 1`）原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
 //! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
-//! 新增单测 `v628_fail_streak_inc_branches`（`#[test]` L4201，函数 L4202），累计 44 -> 45。
+//! 新增单测 `v628_fail_streak_inc_branches`（`#[test]` L4207，函数 L4208），累计 44 -> 45。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

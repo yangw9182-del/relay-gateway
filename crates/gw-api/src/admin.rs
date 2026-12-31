@@ -96,28 +96,28 @@
 //! 新增单测 `v625_only_fail_flag_branches_match_inline_and_edges`
 //! （`#[test]` L10918，函数 L10919），测试数 91 -> 92。
 //! - v0.2.626：`logs_scan_lines` 的日志扫描行数上限 `offset.saturating_add(limit).saturating_add(LOG_FILTER_HEADROOM).min(LOG_TAIL_MAX_LINES)`
-//! 抽成纯函数 `v626_logs_scan_lines_cap(offset: usize, limit: usize) -> usize`（定义 L516，调用 L1381，位于 `logs_scan_lines`（定义 L1379）内；
-//! 上一轮 `v625_only_fail_flag` 现定义 L507，调用 L1328，单测函数现 L10961）；
+//! 抽成纯函数 `v626_logs_scan_lines_cap(offset: usize, limit: usize) -> usize`（定义 L524，调用 L1389，位于 `logs_scan_lines`（定义 L1387）内；
+//! 上一轮 `v625_only_fail_flag` 现定义 L515，调用 L1336，单测函数现 L10969）；
 //! 两次 `usize` 饱和加后再 `min(2000)`：`0,0` → 64，和 <= 2000 原值，和 >= 2001（含 `usize::MAX` / `usize::MAX,usize::MAX`）封顶 2000，
 //! 纯 `usize` 饱和加法与比较，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v626_logs_scan_lines_cap_matches_inline_saturates_and_clamps`
-//! （`#[test]` L11005，函数 L11006），测试数 93 -> 94。
+//! （`#[test]` L11013，函数 L11014），测试数 93 -> 94。
 //! - v0.2.627：`session` 的 Host 头主机名归一
 //! `host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).trim_start_matches('[').trim_end_matches(']')`
-//! 抽成纯函数 `v627_host_name_for_loopback(host: &str) -> &str`（定义 L529，调用 L154，位于 `session`（定义 L148）内；
-//! 上一轮 `v626_logs_scan_lines_cap` 现定义 L516，调用 L1381，单测函数现 L11006）；
+//! 抽成纯函数 `v627_host_name_for_loopback(host: &str) -> &str`（定义 L537，调用 L162，位于 `session`（定义 L156）内；
+//! 上一轮 `v626_logs_scan_lines_cap` 现定义 L524，调用 L1389，单测函数现 L11014）；
 //! 按最后一个 `:` 截断（无 `:` 原样）、再剥首尾所有 `[` / `]`（不只一层）；空串、无冒号、`[::1]:8787` → `::1`、
 //! 全角冒号/中文不切、不 trim、不折叠大小写；纯 `&str` 切片借用，无算术、无溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v627_host_name_for_loopback_matches_inline_and_edges`
-//! （`#[test]` L11038，函数 L11039），测试数 94 -> 95。
+//! （`#[test]` L11046，函数 L11047），测试数 94 -> 95。
 //! - v0.2.628：`checkin_status_body` 的「是否今天」标记判定 `!day.is_empty() && day == today` 抽成纯函数
-//! `v628_checkin_is_today(day: &str, today: &str) -> bool`（定义 L541，调用 L2466，位于 `checkin_status_body`（定义 L2421）内；
-//! 上一轮 `v627_host_name_for_loopback` 现定义 L529，调用 L154，单测函数现 L11039）；
+//! `v628_checkin_is_today(day: &str, today: &str) -> bool`（定义 L549，调用 L2474，位于 `checkin_status_body`（定义 L2429）内；
+//! 上一轮 `v627_host_name_for_loopback` 现定义 L537，调用 L162，单测函数现 L11047）；
 //! 空 `day` 或空 `today` 一律 false（含 `"",""`）；两者均非空且逐字节精确相等才 true；
 //! 不 trim、不折叠大小写、不做日期解析（`"2026-12-3"` 与 `"2026-12-31"` 不匹配，
 //! 带尾随空格 / 前导空格 / `T00:00:00` 后缀 / 全角数字均不匹配）；纯 `&str` 判空 + 相等比较，
 //! 不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致；
-//! 新增单测 `v628_checkin_is_today_branches`（`#[test]` L11092，函数 L11093），测试数 94 -> 95。
+//! 新增单测 `v628_checkin_is_today_branches`（`#[test]` L11100，函数 L11101），测试数 94 -> 95。
 
 use std::collections::HashMap;
 
@@ -2471,7 +2471,7 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
                 "ts": ts,
                 "last_run": v.last_run.as_str(),
                 "day": day,
-                "today": v628_checkin_is_today(day, today),
+                "today": v628_checkin_is_today(day, &today),
                 "today_in": v.today_in,
                 "balance": v.balance,
                 "est_tokens": est_tokens,
