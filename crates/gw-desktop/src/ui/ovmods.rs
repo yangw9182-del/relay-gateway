@@ -3766,6 +3766,55 @@ fn v645_chip_edge_a() -> f32 {
     0.86f32
 }
 
+
+/// v0.2.646：connect 行标签与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.34（0x3eae_147b）、浅色恒 0.28（0x3e8f_5c29），与旧内联 `if dark { 0.34 } else { 0.28 }` 逐位一致；
+/// 语义：connect 行标签 `pt::mix(muted, col.ink, k)` 的 ink 混色权重；
+/// 调用点：connect 行标签文字 1 处；测试名：v646_connect_label_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_connect_label_mix_k(dark: bool) -> f32 {
+    if dark { 0.34f32 } else { 0.28f32 }
+}
+/// v0.2.646：connect 复制徽章悬停强调色光晕透明度（纯逻辑，便于单测）——
+/// 深色恒 0.3（0x3e99_999a）、浅色恒 0.18（0x3e38_51ec），与旧内联 `if dark { 0.3 } else { 0.18 }` 逐位一致；
+/// 语义：connect 复制徽章悬停 `pt::shadow(p, cr, 7, [0, 1], 4, pt::a(col.accent, a))` 的强调色光晕透明度；
+/// 调用点：connect 复制徽章悬停光晕 1 处；测试名：v646_connect_copy_halo_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_connect_copy_halo_a(dark: bool) -> f32 {
+    if dark { 0.3f32 } else { 0.18f32 }
+}
+/// v0.2.646：connect 复制徽章悬停底色与强调色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.18（0x3e38_51ec）、浅色恒 0.1（0x3dcc_cccd），与旧内联 `if dark { 0.18 } else { 0.1 }` 逐位一致；
+/// 语义：connect 复制徽章悬停底 `pt::mix(col.surface, col.accent, k)` 的强调色混色权重；
+/// 调用点：connect 复制徽章悬停底色 1 处；测试名：v646_connect_copy_hov_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_connect_copy_hov_mix_k(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.1f32 }
+}
+/// v0.2.646：connect 复制徽章常态底色与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.06（0x3d75_c28f）、浅色恒 0.035（0x3d0f_5c29），与旧内联 `if dark { 0.06 } else { 0.035 }` 逐位一致；
+/// 语义：connect 复制徽章常态底 `pt::mix(col.surface, col.ink, k)` 的 ink 混色权重；
+/// 调用点：connect 复制徽章常态底色 1 处；测试名：v646_connect_copy_idle_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_connect_copy_idle_mix_k(dark: bool) -> f32 {
+    if dark { 0.06f32 } else { 0.035f32 }
+}
+/// v0.2.646：connect 复制徽章常态顶边高光白透明度（纯逻辑，便于单测）——
+/// 深色恒 18u8（0x12）、浅色恒 70u8（0x46），与旧内联 `if dark { 18 } else { 70 }` 逐位一致；
+/// 语义：connect 复制徽章 `Color32::from_white_alpha(a)` 的常态顶边高光白透明度（u8，无符号位；悬停边仍为 0.52 强调色，不抽）；
+/// 调用点：connect 复制徽章常态顶边高光 1 处；测试名：v646_connect_copy_edge_hi_u8_branches。
+/// 无浮点输入、无退化分支；常规输入逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_connect_copy_edge_hi_u8(dark: bool) -> u8 {
+    if dark { 18u8 } else { 70u8 }
+}
+/// v0.2.646：常用运维瓦片常态标签与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.3（0x3e99_999a）、浅色恒 0.24（0x3e75_c28f），与旧内联 `if dark { 0.3 } else { 0.24 }` 逐位一致；
+/// 语义：ops 瓦片常态标签 `pt::mix(col.muted, col.ink, k)` 的 ink 混色权重（悬停 / 确认态直接用 col.ink，不抽）；
+/// 调用点：常用运维瓦片常态标签 1 处；测试名：v646_ops_label_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_ops_label_mix_k(dark: bool) -> f32 {
+    if dark { 0.3f32 } else { 0.24f32 }
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5575,7 +5624,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             Align2::LEFT_CENTER,
             *label,
             pt::bold_font(11.2),
-            pt::mix(muted, col.ink, if dark { 0.34 } else { 0.28 }),
+            pt::mix(muted, col.ink, v646_connect_label_mix_k(dark)),
         );
         let vf = if *tag == "api" { FontId::monospace(11.5) } else { pt::ui_font(11.5) };
         // v0.2.518：极窄卡片（宽 < 170px）下固定 60px 下限会让地址芯片 / 启动时间越出右缘或压到复制徽章；
@@ -5606,12 +5655,12 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let hov = resp.hovered();
             if hov {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                pt::shadow(p, cr, 7, [0, 1], 4, pt::a(col.accent, if dark { 0.30 } else { 0.18 }));
+                pt::shadow(p, cr, 7, [0, 1], 4, pt::a(col.accent, v646_connect_copy_halo_a(dark)));
             }
             p.rect_filled(
                 cr,
                 CornerRadius::same(7),
-                if hov { pt::mix(col.surface, col.accent, if dark { 0.18 } else { 0.10 }) } else { pt::mix(col.surface, col.ink, if dark { 0.06 } else { 0.035 }) },
+                if hov { pt::mix(col.surface, col.accent, v646_connect_copy_hov_mix_k(dark)) } else { pt::mix(col.surface, col.ink, v646_connect_copy_idle_mix_k(dark)) },
             );
             p.rect_stroke(
                 cr,
@@ -5619,7 +5668,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 Stroke::new(1.0, if hov { pt::a(col.accent, 0.52) } else { pt::a(col.border, 0.86) }),
                 StrokeKind::Inside,
             );
-            p.hline(egui::Rangef::new(cr.min.x + 4.0, cr.max.x - 4.0), cr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 70 })));
+            p.hline(egui::Rangef::new(cr.min.x + 4.0, cr.max.x - 4.0), cr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v646_connect_copy_edge_hi_u8(dark))));
             pt::icon(p, Rect::from_center_size(cr.center(), Vec2::splat(11.5)), Icon::Copy, if hov { col.accent } else { muted }, 1.35);
             if resp.clicked() {
                 out.copy = Some(api.clone());
@@ -5828,7 +5877,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         // v0.2.623：内容总宽走纯函数 v623_ops_tile_inner_w（常规有限输入逐位一致；非有限 / 溢出回落 26.0）。
         let inner_w: f32 = v623_ops_tile_inner_w(lw, !label_show.is_empty(), badge_ok);
         let start = br.center().x - inner_w / 2.0 + if hov && !*hot { 1.0 } else { 0.0 };
-        let lbl_col = if hov || *hot { col.ink } else { pt::mix(col.muted, col.ink, if dark { 0.30 } else { 0.24 }) };
+        let lbl_col = if hov || *hot { col.ink } else { pt::mix(col.muted, col.ink, v646_ops_label_mix_k(dark)) };
         if badge_ok {
             let bb = Rect::from_min_size(Pos2::new(start, br.center().y - 13.0), Vec2::splat(26.0));
             p.rect_filled(
@@ -10359,5 +10408,151 @@ mod tests {
             assert_eq!(v645_chip_edge_a().to_bits(), 0x3f5c_28f6);
         }
         assert_eq!(v645_chip_edge_a(), 0.86f32);
+    }
+
+    // ---- v0.2.646：connect 行标签与 ink 混色权重抽离 v646_connect_label_mix_k ----
+    #[test]
+    fn v646_connect_label_mix_k_branches() {
+        use super::v646_connect_label_mix_k;
+        // v646_connect_label_mix_k：旧内联 `if dark { 0.34 } else { 0.28 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.34（0x3eae_147b）、浅色恒 0.28（0x3e8f_5c29）；无浮点输入、无退化分支。
+        assert_eq!(v646_connect_label_mix_k(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v646_connect_label_mix_k(false).to_bits(), 0x3e8f_5c29);
+        assert!(v646_connect_label_mix_k(true).is_finite());
+        assert!(v646_connect_label_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_connect_label_mix_k(dark);
+            assert!(got >= 0.25f32 && got <= 0.35f32);
+            let old: f32 = if dark { 0.34 } else { 0.28 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_connect_label_mix_k(dark).to_bits(), v646_connect_label_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_connect_label_mix_k(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v646_connect_label_mix_k(false).to_bits(), 0x3e8f_5c29);
+        }
+        assert_eq!(v646_connect_label_mix_k(false), 0.28f32);
+    }
+
+    // ---- v0.2.646：connect 复制徽章悬停强调色光晕透明度抽离 v646_connect_copy_halo_a ----
+    #[test]
+    fn v646_connect_copy_halo_a_branches() {
+        use super::v646_connect_copy_halo_a;
+        // v646_connect_copy_halo_a：旧内联 `if dark { 0.3 } else { 0.18 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.3（0x3e99_999a）、浅色恒 0.18（0x3e38_51ec）；无浮点输入、无退化分支。
+        assert_eq!(v646_connect_copy_halo_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v646_connect_copy_halo_a(false).to_bits(), 0x3e38_51ec);
+        assert!(v646_connect_copy_halo_a(true).is_finite());
+        assert!(v646_connect_copy_halo_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_connect_copy_halo_a(dark);
+            assert!(got >= 0.15f32 && got <= 0.3f32);
+            let old: f32 = if dark { 0.3 } else { 0.18 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_connect_copy_halo_a(dark).to_bits(), v646_connect_copy_halo_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_connect_copy_halo_a(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v646_connect_copy_halo_a(false).to_bits(), 0x3e38_51ec);
+        }
+        assert_eq!(v646_connect_copy_halo_a(false), 0.18f32);
+    }
+
+    // ---- v0.2.646：connect 复制徽章悬停底色与强调色混色权重抽离 v646_connect_copy_hov_mix_k ----
+    #[test]
+    fn v646_connect_copy_hov_mix_k_branches() {
+        use super::v646_connect_copy_hov_mix_k;
+        // v646_connect_copy_hov_mix_k：旧内联 `if dark { 0.18 } else { 0.1 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.18（0x3e38_51ec）、浅色恒 0.1（0x3dcc_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v646_connect_copy_hov_mix_k(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v646_connect_copy_hov_mix_k(false).to_bits(), 0x3dcc_cccd);
+        assert!(v646_connect_copy_hov_mix_k(true).is_finite());
+        assert!(v646_connect_copy_hov_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_connect_copy_hov_mix_k(dark);
+            assert!(got >= 0.08f32 && got <= 0.2f32);
+            let old: f32 = if dark { 0.18 } else { 0.1 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_connect_copy_hov_mix_k(dark).to_bits(), v646_connect_copy_hov_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_connect_copy_hov_mix_k(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v646_connect_copy_hov_mix_k(false).to_bits(), 0x3dcc_cccd);
+        }
+        assert_eq!(v646_connect_copy_hov_mix_k(false), 0.1f32);
+    }
+
+    // ---- v0.2.646：connect 复制徽章常态底色与 ink 混色权重抽离 v646_connect_copy_idle_mix_k ----
+    #[test]
+    fn v646_connect_copy_idle_mix_k_branches() {
+        use super::v646_connect_copy_idle_mix_k;
+        // v646_connect_copy_idle_mix_k：旧内联 `if dark { 0.06 } else { 0.035 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.06（0x3d75_c28f）、浅色恒 0.035（0x3d0f_5c29）；无浮点输入、无退化分支。
+        assert_eq!(v646_connect_copy_idle_mix_k(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v646_connect_copy_idle_mix_k(false).to_bits(), 0x3d0f_5c29);
+        assert!(v646_connect_copy_idle_mix_k(true).is_finite());
+        assert!(v646_connect_copy_idle_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_connect_copy_idle_mix_k(dark);
+            assert!(got >= 0.03f32 && got <= 0.07f32);
+            let old: f32 = if dark { 0.06 } else { 0.035 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_connect_copy_idle_mix_k(dark).to_bits(), v646_connect_copy_idle_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_connect_copy_idle_mix_k(true).to_bits(), 0x3d75_c28f);
+            assert_eq!(v646_connect_copy_idle_mix_k(false).to_bits(), 0x3d0f_5c29);
+        }
+        assert_eq!(v646_connect_copy_idle_mix_k(false), 0.035f32);
+    }
+
+    // ---- v0.2.646：connect 复制徽章常态顶边高光白透明度抽离 v646_connect_copy_edge_hi_u8 ----
+    #[test]
+    fn v646_connect_copy_edge_hi_u8_branches() {
+        use super::v646_connect_copy_edge_hi_u8;
+        // v646_connect_copy_edge_hi_u8：旧内联 `if dark { 18 } else { 70 }`（u8，用于 Color32::from_white_alpha）：
+        // 深色恒 18（0x12）、浅色恒 70（0x46）；无浮点输入、无退化分支。
+        assert_eq!(v646_connect_copy_edge_hi_u8(true), 18u8);
+        assert_eq!(v646_connect_copy_edge_hi_u8(false), 70u8);
+        assert_eq!(v646_connect_copy_edge_hi_u8(true).to_le_bytes(), [18u8]);
+        assert_eq!(v646_connect_copy_edge_hi_u8(false).to_le_bytes(), [70u8]);
+        assert!((v646_connect_copy_edge_hi_u8(true) as u32) >= 1 && (v646_connect_copy_edge_hi_u8(true) as u32) <= 255);
+        assert!((v646_connect_copy_edge_hi_u8(false) as u32) >= 1 && (v646_connect_copy_edge_hi_u8(false) as u32) <= 255);
+        for dark in [true, false] {
+            let got = v646_connect_copy_edge_hi_u8(dark);
+            assert!((got as u32) >= 17 && (got as u32) <= 70);
+            let old: u8 = if dark { 18 } else { 70 };
+            assert_eq!(got, old);
+            assert_eq!(got, v646_connect_copy_edge_hi_u8(dark));
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_connect_copy_edge_hi_u8(true), 18u8);
+            assert_eq!(v646_connect_copy_edge_hi_u8(false), 70u8);
+        }
+        assert_eq!(v646_connect_copy_edge_hi_u8(false), 70u8);
+    }
+
+    // ---- v0.2.646：常用运维瓦片常态标签与 ink 混色权重抽离 v646_ops_label_mix_k ----
+    #[test]
+    fn v646_ops_label_mix_k_branches() {
+        use super::v646_ops_label_mix_k;
+        // v646_ops_label_mix_k：旧内联 `if dark { 0.3 } else { 0.24 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.3（0x3e99_999a）、浅色恒 0.24（0x3e75_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v646_ops_label_mix_k(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v646_ops_label_mix_k(false).to_bits(), 0x3e75_c28f);
+        assert!(v646_ops_label_mix_k(true).is_finite());
+        assert!(v646_ops_label_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_ops_label_mix_k(dark);
+            assert!(got >= 0.2f32 && got <= 0.3f32);
+            let old: f32 = if dark { 0.3 } else { 0.24 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_ops_label_mix_k(dark).to_bits(), v646_ops_label_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_ops_label_mix_k(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v646_ops_label_mix_k(false).to_bits(), 0x3e75_c28f);
+        }
+        assert_eq!(v646_ops_label_mix_k(false), 0.24f32);
     }
 }

@@ -272,6 +272,14 @@ fn v584_completion_tokens(chars: usize) -> u64 {
     u64::try_from(n / 3).unwrap_or(u64::MAX).max(1)
 }
 
+/// v0.2.646：chat_response_json 的 `total_tokens` 饱和求和抽成纯函数。
+///
+/// 与旧内联式 `prompt_tok.saturating_add(comp_tok)` 全 u64 域逐位一致：
+/// 常规输入直接相加；和溢出 u64 时饱和到 `u64::MAX`，不回绕。
+fn v646_chat_total_tokens(prompt_tok: u64, comp_tok: u64) -> u64 {
+    prompt_tok.saturating_add(comp_tok)
+}
+
 pub fn chat_response_json(model: &str, text: &str) -> Value {
     let prompt_tok: u64 = 16;
     // v0.2.533：`chars().count()` 是 usize，32 位目标上超大文本直接 `as u64` 只做零扩展，
@@ -290,7 +298,7 @@ pub fn chat_response_json(model: &str, text: &str) -> Value {
         "usage": {
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
-            "total_tokens": prompt_tok.saturating_add(comp_tok)
+            "total_tokens": v646_chat_total_tokens(prompt_tok, comp_tok)
         }
     })
 }
@@ -478,6 +486,36 @@ mod tests {
         assert_eq!(v584_completion_tokens(usize::MAX), 6_148_914_691_236_517_205);
         // 与 chat_response_json 端到端一致：空文本 16+1=17。
         let v = chat_response_json("m", "");
+        assert_eq!(v["usage"]["completion_tokens"], 1);
+        assert_eq!(v["usage"]["total_tokens"], 17);
+    }
+
+    // ---------- v0.2.646：chat total_tokens 饱和求和纯函数 v646_chat_total_tokens ----------
+    #[test]
+    fn v646_chat_total_tokens_matches_inline_and_edges() {
+        use super::v646_chat_total_tokens;
+        // 常规与手算锚点：16+1=17、0+0=0、100+200=300。
+        assert_eq!(v646_chat_total_tokens(16, 1), 17);
+        assert_eq!(v646_chat_total_tokens(0, 0), 0);
+        assert_eq!(v646_chat_total_tokens(100, 200), 300);
+        // u64 边界：MAX+0 / (MAX-1)+1 恰为 MAX；MAX+1 与 MAX+MAX 饱和不回绕。
+        assert_eq!(v646_chat_total_tokens(u64::MAX, 0), 18_446_744_073_709_551_615);
+        assert_eq!(v646_chat_total_tokens(u64::MAX - 1, 1), 18_446_744_073_709_551_615);
+        assert_eq!(v646_chat_total_tokens(u64::MAX - 16, 16), 18_446_744_073_709_551_615);
+        assert_eq!(v646_chat_total_tokens(u64::MAX, 1), 18_446_744_073_709_551_615);
+        assert_eq!(v646_chat_total_tokens(u64::MAX - 16, 17), 18_446_744_073_709_551_615);
+        assert_eq!(v646_chat_total_tokens(5, u64::MAX), 18_446_744_073_709_551_615);
+        assert_eq!(v646_chat_total_tokens(u64::MAX, u64::MAX), 18_446_744_073_709_551_615);
+        // 逐组对照旧内联式。
+        for a in [0u64, 1, 5, 16, 179, 1_000_000, u64::MAX - 16, u64::MAX - 1, u64::MAX] {
+            for b in [0u64, 1, 2, 16, 17, 33, 900, u64::MAX - 16, u64::MAX] {
+                let old = a.saturating_add(b);
+                assert_eq!(v646_chat_total_tokens(a, b), old, "a={a} b={b}");
+            }
+        }
+        // 端到端：json 数值放进对象里取字段，空文本 16+1=17。
+        let v = chat_response_json("m", "");
+        assert_eq!(v["usage"]["prompt_tokens"], 16);
         assert_eq!(v["usage"]["completion_tokens"], 1);
         assert_eq!(v["usage"]["total_tokens"], 17);
     }

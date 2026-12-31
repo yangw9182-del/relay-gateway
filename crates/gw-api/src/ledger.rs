@@ -860,14 +860,23 @@ impl LedgerStore {
             "recent_total": recent_total,
             "offset": recent_offset,
             "limit": recent_limit,
-            "has_more": u64::try_from(recent_offset)
-                .unwrap_or(u64::MAX)
-                .saturating_add(u64::try_from(recent.len()).unwrap_or(u64::MAX))
-                < recent_total,
+            "has_more": v646_paged_has_more(recent_offset, recent.len(), recent_total),
             "pricing": pricing,
             "pricing_total": pricing_total,
         }))
     }
+}
+
+/// v0.2.646：usage_ledger 汇总的 `has_more` 分页判定抽成纯函数。
+///
+/// 旧内联式：
+/// `u64::try_from(recent_offset).unwrap_or(u64::MAX).saturating_add(u64::try_from(recent.len()).unwrap_or(u64::MAX)) < recent_total`。
+/// offset 与返回条数各自转 u64（失败回落 u64::MAX），饱和相加后严格小于总数才算还有下一页。
+fn v646_paged_has_more(offset: usize, returned: usize, total: u64) -> bool {
+    u64::try_from(offset)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(returned).unwrap_or(u64::MAX))
+        < total
 }
 
 #[cfg(test)]
@@ -1581,5 +1590,51 @@ mod tests {
         assert_eq!(huge, 0.0);
         let big = v582_price_usd(u64::MAX, u64::MAX, u64::MAX, &p);
         assert!(big.is_finite(), "big={big}");
+    }
+
+    // ---------- v0.2.646：has_more 分页判定纯函数 v646_paged_has_more ----------
+    #[test]
+    fn v646_paged_has_more_matches_inline_and_edges() {
+        use super::v646_paged_has_more;
+        let old = |offset: usize, returned: usize, total: u64| -> bool {
+            u64::try_from(offset)
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(returned).unwrap_or(u64::MAX))
+                < total
+        };
+        // 手算锚点：(0,0,0)→false；(0,1,2)→true；(1,2,4)→true；(2,2,4)→false 恰好末页。
+        assert!(!v646_paged_has_more(0, 0, 0));
+        assert!(v646_paged_has_more(0, 1, 2));
+        assert!(v646_paged_has_more(1, 2, 4));
+        assert!(!v646_paged_has_more(2, 2, 4));
+        assert!(!v646_paged_has_more(4, 0, 4));
+        assert!(v646_paged_has_more(1, 0, 2));
+        // usize/u64 边界（Python 大整数复核）：MAX+1 饱和到 18446744073709551615 不小于 MAX → false；
+        // (0, MAX, MAX) 也不小于 MAX → false；(0, 0, 1) 仍可翻页 → true。
+        assert!(!v646_paged_has_more(usize::MAX, 1, u64::MAX));
+        assert!(!v646_paged_has_more(usize::MAX - 1, 1, u64::MAX));
+        assert!(!v646_paged_has_more(usize::MAX, 0, u64::MAX));
+        assert!(!v646_paged_has_more(0, usize::MAX, u64::MAX));
+        assert!(v646_paged_has_more(0, 0, 1));
+        for offset in [0usize, 1, 2, 3, 4, usize::MAX - 1, usize::MAX] {
+            for returned in [0usize, 1, 2, 4, usize::MAX] {
+                for total in [0u64, 1, 2, 4, 10, u64::MAX - 1, u64::MAX] {
+                    assert_eq!(
+                        v646_paged_has_more(offset, returned, total),
+                        old(offset, returned, total),
+                        "offset={offset} returned={returned} total={total}"
+                    );
+                }
+            }
+        }
+        // json 数值断言放进对象里取字段。
+        let obj = json!({
+            "recent_total": 4u64,
+            "offset": 1usize,
+            "returned": 2usize,
+            "has_more": v646_paged_has_more(1, 2, 4),
+        });
+        assert_eq!(obj["has_more"], true);
+        assert_eq!(obj["recent_total"], 4);
     }
 }

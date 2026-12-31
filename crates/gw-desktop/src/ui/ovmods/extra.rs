@@ -147,7 +147,7 @@ pub(super) fn head(
     if !items.is_empty() {
         // v0.2.470：模式轨道统一为加深淡染凹槽（下投影 + 混合描边 + 内凹顶线 + 底部白高光），与总览 seg / 流量模式轨一致。
         let track = Rect::from_min_size(Pos2::new(r.max.x - 2.0 - total, r.min.y), Vec2::new(total, 30.0));
-        let track_fill = pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.05 });
+        let track_fill = pt::mix(col.surface, col.ink, v646_mode_track_mix_f(dark));
         // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（光晕 / 投影 / 顶部高光），与流量卡 / 健康卡 / 页头预设分段统一。
         // v0.2.551：轨道内凹顶线 / 投影色统一走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
@@ -188,7 +188,7 @@ pub(super) fn head(
         let thumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
         pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.18 }, 9);
         // v0.2.551：投影色改语义阴影色（深色近黑 / 浅色 slate），与通用卡片口径一致。
-        pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, col.shadow_ink(if dark { 112 } else { 36 }));
+        pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, col.shadow_ink(v646_thumb_amb_u8(dark)));
         // v0.2.550：滑块补顶部受光面（纸白 / 强调色轻染）+ 底缘反光线 + 强调色描边，选中态更有分量。
         let t_hi = if dark { pt::mix(thumb_bg, col.accent, 0.16_f32) } else { pt::mix(thumb_bg, col.surface_hi(), 0.85_f32) };
         pt::boxed(p, thumb_r, pt::R_SMALL, t_hi, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.52_f32), if dark { 0.94 } else { 0.90 })));
@@ -761,7 +761,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         // v0.2.600：峰值徽章悬停柔光 alpha 走纯函数 v600_peak_glow_f（f32 混比，常规逐位一致）。
                         pt::glow(p, pr, 4, r.color, v600_peak_glow_f(dark, hv), 5);
                         pt::boxed(p, pr, 4, pt::a(r.color, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(r.color, if dark { 0.44 } else { 0.32 })));
-                        p.hline(egui::Rangef::new(pr.min.x + 2.5, pr.max.x - 2.5), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })));
+                        p.hline(egui::Rangef::new(pr.min.x + 2.5, pr.max.x - 2.5), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v646_peak_hl_u8(dark))));
                         p.text(pr.center(), Align2::CENTER_CENTER, "峰", pt::bold_font(8.6), tone_ink(col, tone_of(r.color)));
                     }
                 }
@@ -3744,6 +3744,27 @@ fn v645_badge_hl_u8(dark: bool) -> u8 {
 /// （u8：dark=true → 120 / 0x78；dark=false → 180 / 0xb4）。入参仅 bool，无非有限输入。
 fn v645_gleam_u8(dark: bool) -> u8 {
     if dark { 120 } else { 180 }
+}
+
+/// v0.2.646：模式轨道加深淡染凹槽底面墨色混比（f32，作为 `pt::mix(col.surface, col.ink, ...)` 的混比入参，1 处调用）——
+/// 深色 0.085 / 浅色 0.05 常量（无缓动），按旧内联 `if dark { 0.085 } else { 0.05 }` 逐位一致
+/// （to_bits：dark=true → 0x3dae_147b；dark=false → 0x3d4c_cccd）。入参仅 bool，无非有限输入。
+fn v646_mode_track_mix_f(dark: bool) -> f32 {
+    if dark { 0.085_f32 } else { 0.05_f32 }
+}
+
+/// v0.2.646：滑块拇指投影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 112 / 浅色 36 常量（无缓动），按旧内联 `if dark { 112 } else { 36 }` 逐值一致
+/// （u8：dark=true → 112 / 0x70；dark=false → 36 / 0x24）。入参仅 bool，无非有限输入。
+fn v646_thumb_amb_u8(dark: bool) -> u8 {
+    if dark { 112 } else { 36 }
+}
+
+/// v0.2.646：峰值徽章顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 22 / 浅色 90 常量（无缓动），按旧内联 `if dark { 22 } else { 90 }` 逐值一致
+/// （u8：dark=true → 22 / 0x16；dark=false → 90 / 0x5a）。入参仅 bool，无非有限输入。
+fn v646_peak_hl_u8(dark: bool) -> u8 {
+    if dark { 22 } else { 90 }
 }
 
 #[cfg(test)]
@@ -7141,5 +7162,68 @@ mod tests {
         }
         assert!(v645_gleam_u8(true) <= 255 && v645_gleam_u8(false) <= 255);
         assert!(v645_gleam_u8(false) > v645_gleam_u8(true));
+    }
+
+    #[test]
+    fn v646_mode_track_mix_f_branches() {
+        use super::v646_mode_track_mix_f;
+        // 深色 0.085 / 浅色 0.05，与旧内联 if dark { 0.085 } else { 0.05 } 逐位一致（to_bits）。
+        assert_eq!(v646_mode_track_mix_f(true).to_bits(), 0x3dae_147b);
+        assert_eq!(v646_mode_track_mix_f(false).to_bits(), 0x3d4c_cccd);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.085_f32 } else { 0.05_f32 };
+            assert_eq!(v646_mode_track_mix_f(dark).to_bits(), old.to_bits());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v646_mode_track_mix_f(true).to_bits(), 0x3dae_147b);
+            assert_eq!(v646_mode_track_mix_f(false).to_bits(), 0x3d4c_cccd);
+        }
+        assert!(v646_mode_track_mix_f(true).is_finite());
+        assert!(v646_mode_track_mix_f(false).is_finite());
+        assert!(v646_mode_track_mix_f(true) >= 0.0 && v646_mode_track_mix_f(true) <= 1.0);
+        assert!(v646_mode_track_mix_f(false) >= 0.0 && v646_mode_track_mix_f(false) <= 1.0);
+    }
+
+    #[test]
+    fn v646_thumb_amb_u8_branches() {
+        use super::v646_thumb_amb_u8;
+        // 深色 112 / 浅色 36（u8），与旧内联 if dark { 112 } else { 36 } 逐值一致。
+        assert_eq!(v646_thumb_amb_u8(true), 112);
+        assert_eq!(v646_thumb_amb_u8(false), 36);
+        assert_eq!(v646_thumb_amb_u8(true), 0x70);
+        assert_eq!(v646_thumb_amb_u8(false), 0x24);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 112 } else { 36 };
+            assert_eq!(v646_thumb_amb_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v646_thumb_amb_u8(true), 112);
+            assert_eq!(v646_thumb_amb_u8(false), 36);
+        }
+        assert!(v646_thumb_amb_u8(true) <= 255 && v646_thumb_amb_u8(false) <= 255);
+        assert!(v646_thumb_amb_u8(true) > v646_thumb_amb_u8(false));
+    }
+
+    #[test]
+    fn v646_peak_hl_u8_branches() {
+        use super::v646_peak_hl_u8;
+        // 深色 22 / 浅色 90（u8），与旧内联 if dark { 22 } else { 90 } 逐值一致。
+        assert_eq!(v646_peak_hl_u8(true), 22);
+        assert_eq!(v646_peak_hl_u8(false), 90);
+        assert_eq!(v646_peak_hl_u8(true), 0x16);
+        assert_eq!(v646_peak_hl_u8(false), 0x5a);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 22 } else { 90 };
+            assert_eq!(v646_peak_hl_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v646_peak_hl_u8(true), 22);
+            assert_eq!(v646_peak_hl_u8(false), 90);
+        }
+        assert!(v646_peak_hl_u8(true) <= 255 && v646_peak_hl_u8(false) <= 255);
+        assert!(v646_peak_hl_u8(false) > v646_peak_hl_u8(true));
     }
 }

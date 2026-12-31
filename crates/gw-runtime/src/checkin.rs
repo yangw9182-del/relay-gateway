@@ -1274,7 +1274,7 @@ impl StateStore {
         {
             let g = self.summary.lock();
             if let Some((at, s)) = g.as_ref() {
-                if now.saturating_sub(*at) < 5 {
+                if v646_summary_cache_fresh(now, *at) {
                     return s.clone();
                 }
             }
@@ -2235,6 +2235,16 @@ pub fn round4(v: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// v0.2.646：今日汇总 5 秒缓存的「仍新鲜」判定抽成纯函数。
+///
+/// 与旧内联式 `now.saturating_sub(at) < 5` 全 u64 域逐位一致：
+/// - 常规：差值 0..=4 → true（命中缓存），>=5 → false（过期重算）；
+/// - 时钟回拨（now < at）：saturating_sub 归 0 → 仍判新鲜；
+/// - 极值：MAX - (MAX - 4) = 4 → true；MAX - (MAX - 5) = 5 → false。
+fn v646_summary_cache_fresh(now: u64, at: u64) -> bool {
+    now.saturating_sub(at) < 5
 }
 
 #[cfg(test)]
@@ -3882,6 +3892,39 @@ mod tests {
         for (now, used, want) in table {
             assert_eq!(v641_config_cache_idle_expired(now, used), want, "k=({now},{used})");
             assert_eq!(v641_config_cache_idle_expired(now, used), old(now, used));
+        }
+    }
+
+    // ---------- v0.2.646：summary 缓存新鲜判定纯函数 v646_summary_cache_fresh ----------
+    #[test]
+    fn v646_summary_cache_fresh_matches_inline_and_edges() {
+        use super::v646_summary_cache_fresh;
+        let old = |now: u64, at: u64| -> bool { now.saturating_sub(at) < 5 };
+        // 手算锚点：(0,0) 差 0 → true；(4,0) 差 4 → true；(5,0) 差 5 → false；
+        // (100,96) 差 4 → true；(100,95) 差 5 → false；(100,200) 回拨归 0 → true。
+        assert!(v646_summary_cache_fresh(0, 0));
+        assert!(v646_summary_cache_fresh(4, 0));
+        assert!(!v646_summary_cache_fresh(5, 0));
+        assert!(v646_summary_cache_fresh(100, 96));
+        assert!(!v646_summary_cache_fresh(100, 95));
+        assert!(v646_summary_cache_fresh(100, 200));
+        // u64 边界（Python 大整数复核）：MAX-4=18446744073709551611 差 4 → true；
+        // MAX-5=18446744073709551610 差 5 → false；MAX 与 0 差饱和为 MAX → false。
+        assert_eq!(u64::MAX - 4, 18_446_744_073_709_551_611);
+        assert_eq!(u64::MAX - 5, 18_446_744_073_709_551_610);
+        assert!(v646_summary_cache_fresh(u64::MAX, 18_446_744_073_709_551_611));
+        assert!(!v646_summary_cache_fresh(u64::MAX, 18_446_744_073_709_551_610));
+        assert!(!v646_summary_cache_fresh(u64::MAX, 0));
+        assert!(!v646_summary_cache_fresh(18_446_744_073_709_551_611, 0));
+        assert!(v646_summary_cache_fresh(u64::MAX, u64::MAX));
+        for now in [0u64, 4, 5, 100, u64::MAX - 5, u64::MAX - 4, u64::MAX] {
+            for at in [0u64, 1, 95, 96, 100, 200, u64::MAX - 5, u64::MAX - 4, u64::MAX] {
+                assert_eq!(
+                    v646_summary_cache_fresh(now, at),
+                    old(now, at),
+                    "now={now} at={at}"
+                );
+            }
         }
     }
 }

@@ -1387,7 +1387,7 @@ impl NativeApp {
                                     cp.hline(
                                         egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
                                         cr.min.y + 1.0,
-                                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
+                                        Stroke::new(1.0, Color32::from_white_alpha(v646_chip_top_hl_u8(col.dark))),
                                     );
                                     if chv > v642_hover_eps_f(col.dark) {
                                         // v0.2.600：模型芯片悬停柔光 alpha 走纯函数 v600_glow_f（f32 混比，常规逐位一致）。
@@ -7994,7 +7994,7 @@ impl NativeApp {
                                     cp.hline(
                                         egui::Rangef::new(cr.min.x + 5.0, cr.max.x - 5.0),
                                         cr.min.y + 1.0,
-                                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 56 })),
+                                        Stroke::new(1.0, Color32::from_white_alpha(v646_chip_top_hl_u8(col.dark))),
                                     );
                                     if chv > v642_hover_eps_f(col.dark) {
                                         // v0.2.600：模型芯片悬停柔光 alpha 走纯函数 v600_glow_f（f32 混比，常规逐位一致）。
@@ -8529,7 +8529,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                    color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(cproto_disp).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(cp_tip);
@@ -8802,7 +8802,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 2,
                             spread: 0,
-                            color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                            color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                         })
                         .show(ui, |ui| {
                             ui.label(RichText::new(trunc(mkey, 52)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(mkey);
@@ -9123,7 +9123,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(c_model, 36)).size(11.4).strong().color(col.ink).monospace()).on_hover_text(c_model);
@@ -9241,7 +9241,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(inc_txt.clone()).size(10.8).strong().color(inc_col).monospace())
@@ -9590,7 +9590,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(trunc(h_model, 30)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(h_model);
@@ -9649,7 +9649,7 @@ impl NativeApp {
                         let cost = jf(r, "cost_usd");
                         // v0.2.454：费用改芯片（有费用→信息蓝淡底，零费用→淡灰描边占位）。
                         let hcost_chip = egui::Frame::new()
-                            .fill(if cost > 0.0 { pt::a(col.info(), v640_surface_ink_mix2_f(col.dark)) } else { pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }) })
+                            .fill(if cost > 0.0 { pt::a(col.info(), v640_surface_ink_mix2_f(col.dark)) } else { pt::mix(col.surface, col.ink, v646_surface_ink_wash_f(col.dark)) })
                             .stroke(Stroke::new(1.0, if cost > 0.0 { pt::a(col.info(), v641_stroke_mid_a(col.dark)) } else { pt::a(col.border, 0.72) }))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 1))
@@ -10255,7 +10255,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                    color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(&url, 36)).size(10.8).strong().color(col.ink).monospace()).on_hover_text(url);
@@ -10455,7 +10455,7 @@ impl NativeApp {
                                     offset: [0, 1],
                                     blur: 2,
                                     spread: 0,
-                                    color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                    color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                                 })
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(trunc(pid, 34)).size(11.0).color(col.ink).monospace()).on_hover_text(pid);
@@ -10539,7 +10539,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 2,
                             spread: 0,
-                            color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                            color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                         })
                         .show(ui, |ui| {
                             ui.label(RichText::new(format!("监听 {}", bind_disp)).size(11.0).color(if https_loaded { pt::a(col.ink, 0.90) } else { col.muted }).monospace())
@@ -10579,7 +10579,7 @@ impl NativeApp {
                 {
                     let mut pnl_slot = None;
                     let pnl = egui::Frame::new()
-                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+                        .fill(pt::mix(col.surface, col.ink, v646_surface_ink_wash_f(col.dark)))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(11, 7))
@@ -10636,7 +10636,7 @@ impl NativeApp {
                 {
                     let mut pnl_slot = None;
                     let pnl = egui::Frame::new()
-                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+                        .fill(pt::mix(col.surface, col.ink, v646_surface_ink_wash_f(col.dark)))
                         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(11, 7))
@@ -12396,7 +12396,7 @@ impl NativeApp {
                 ];
                 let mut sf_slot = None;
                 let spec_frame = egui::Frame::new()
-                    .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+                    .fill(pt::mix(col.surface, col.ink, v646_surface_ink_wash_f(col.dark)))
                     .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(11, 7))
@@ -13071,7 +13071,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 2,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 22 } else { 6 }),
+                                color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.label(RichText::new(kmasked).size(11.0).color(pt::a(col.ink, 0.88)).monospace())
@@ -13403,6 +13403,27 @@ fn v645_card_hl2_u8(dark: bool) -> u8 {
 /// （to_bits：dark=true → 0x3d38_51ec；dark=false → 0x3ce5_6042）。入参仅 bool，无非有限输入。
 fn v645_pager_wash_f(dark: bool) -> f32 {
     if dark { 0.045_f32 } else { 0.028_f32 }
+}
+
+/// v0.2.646：芯片 / 徽章微落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，9 处调用）——
+/// 深色 22 / 浅色 6 常量（无缓动），按旧内联 `if col.dark { 22 } else { 6 }` 逐值一致
+/// （u8：dark=true → 22 / 0x16；dark=false → 6 / 0x06）。入参仅 bool，无非有限输入。
+fn v646_chip_shadow_soft_u8(dark: bool) -> u8 {
+    if dark { 22 } else { 6 }
+}
+
+/// v0.2.646：模型芯片顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，2 处调用）——
+/// 深色 16 / 浅色 56 常量（无缓动），按旧内联 `if col.dark { 16 } else { 56 }` 逐值一致
+/// （u8：dark=true → 16 / 0x10；dark=false → 56 / 0x38）。入参仅 bool，无非有限输入。
+fn v646_chip_top_hl_u8(dark: bool) -> u8 {
+    if dark { 16 } else { 56 }
+}
+
+/// v0.2.646：芯片 / 小胶囊常态底面墨色轻染混比（f32，作为 `pt::mix(col.surface, col.ink, ...)` 的混比入参，4 处调用）——
+/// 深色 0.035 / 浅色 0.02 常量（无缓动），按旧内联 `if col.dark { 0.035 } else { 0.02 }` 逐位一致
+/// （to_bits：dark=true → 0x3d0f_5c29；dark=false → 0x3ca3_d70a）。入参仅 bool，无非有限输入。
+fn v646_surface_ink_wash_f(dark: bool) -> f32 {
+    if dark { 0.035_f32 } else { 0.02_f32 }
 }
 
 #[cfg(test)]
@@ -17071,5 +17092,68 @@ mod tests {
         assert!(v645_pager_wash_f(false).is_finite());
         assert!(v645_pager_wash_f(true) >= 0.0 && v645_pager_wash_f(true) <= 1.0);
         assert!(v645_pager_wash_f(false) >= 0.0 && v645_pager_wash_f(false) <= 1.0);
+    }
+
+    #[test]
+    fn v646_chip_shadow_soft_u8_branches() {
+        use super::v646_chip_shadow_soft_u8;
+        // 深色 22 / 浅色 6（u8），与旧内联 if col.dark { 22 } else { 6 } 逐值一致。
+        assert_eq!(v646_chip_shadow_soft_u8(true), 22);
+        assert_eq!(v646_chip_shadow_soft_u8(false), 6);
+        assert_eq!(v646_chip_shadow_soft_u8(true), 0x16);
+        assert_eq!(v646_chip_shadow_soft_u8(false), 0x06);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 22 } else { 6 };
+            assert_eq!(v646_chip_shadow_soft_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v646_chip_shadow_soft_u8(true), 22);
+            assert_eq!(v646_chip_shadow_soft_u8(false), 6);
+        }
+        assert!(v646_chip_shadow_soft_u8(true) <= 255 && v646_chip_shadow_soft_u8(false) <= 255);
+        assert!(v646_chip_shadow_soft_u8(true) > v646_chip_shadow_soft_u8(false));
+    }
+
+    #[test]
+    fn v646_chip_top_hl_u8_branches() {
+        use super::v646_chip_top_hl_u8;
+        // 深色 16 / 浅色 56（u8），与旧内联 if col.dark { 16 } else { 56 } 逐值一致。
+        assert_eq!(v646_chip_top_hl_u8(true), 16);
+        assert_eq!(v646_chip_top_hl_u8(false), 56);
+        assert_eq!(v646_chip_top_hl_u8(true), 0x10);
+        assert_eq!(v646_chip_top_hl_u8(false), 0x38);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 16 } else { 56 };
+            assert_eq!(v646_chip_top_hl_u8(dark), old);
+        }
+        // 重复调用稳定性（3 次一致）与范围校验。
+        for _ in 0..3 {
+            assert_eq!(v646_chip_top_hl_u8(true), 16);
+            assert_eq!(v646_chip_top_hl_u8(false), 56);
+        }
+        assert!(v646_chip_top_hl_u8(true) <= 255 && v646_chip_top_hl_u8(false) <= 255);
+        assert!(v646_chip_top_hl_u8(false) > v646_chip_top_hl_u8(true));
+    }
+
+    #[test]
+    fn v646_surface_ink_wash_f_branches() {
+        use super::v646_surface_ink_wash_f;
+        // 深色 0.035 / 浅色 0.02，与旧内联 if col.dark { 0.035 } else { 0.02 } 逐位一致（to_bits）。
+        assert_eq!(v646_surface_ink_wash_f(true).to_bits(), 0x3d0f_5c29);
+        assert_eq!(v646_surface_ink_wash_f(false).to_bits(), 0x3ca3_d70a);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.035_f32 } else { 0.02_f32 };
+            assert_eq!(v646_surface_ink_wash_f(dark).to_bits(), old.to_bits());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v646_surface_ink_wash_f(true).to_bits(), 0x3d0f_5c29);
+            assert_eq!(v646_surface_ink_wash_f(false).to_bits(), 0x3ca3_d70a);
+        }
+        assert!(v646_surface_ink_wash_f(true).is_finite());
+        assert!(v646_surface_ink_wash_f(false).is_finite());
+        assert!(v646_surface_ink_wash_f(true) >= 0.0 && v646_surface_ink_wash_f(true) <= 1.0);
+        assert!(v646_surface_ink_wash_f(false) >= 0.0 && v646_surface_ink_wash_f(false) <= 1.0);
     }
 }

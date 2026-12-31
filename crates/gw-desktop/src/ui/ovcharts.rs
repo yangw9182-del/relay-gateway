@@ -6074,6 +6074,55 @@ fn v645_empty_pill_label_k(dark: bool) -> f32 {
     if dark { 0.18f32 } else { 0.12f32 }
 }
 
+
+/// v0.2.646：极简空态提示胶囊投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.36（0x3eb8_51ec）、浅色恒 0.1（0x3dcc_cccd），与旧内联 `if dark { 0.36 } else { 0.1 }` 逐位一致；
+/// 语义：empty_state 胶囊 `pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), a))` 的投影色透明度；
+/// 调用点：empty_state 胶囊投影 1 处；测试名：v646_empty_pill_shadow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_empty_pill_shadow_a(dark: bool) -> f32 {
+    if dark { 0.36f32 } else { 0.1f32 }
+}
+/// v0.2.646：富空态图标底板投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.42（0x3ed7_0a3d）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.42 } else { 0.12 }` 逐位一致；
+/// 语义：empty_state_rich 图标底板 `pt::shadow(p, tile, tile_cr, [0, 3], 8, pt::a(Color32::from_rgb(15, 23, 42), a))` 的投影色透明度；
+/// 调用点：empty_state_rich 底板投影 1 处；测试名：v646_empty_tile_shadow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_empty_tile_shadow_a(dark: bool) -> f32 {
+    if dark { 0.42f32 } else { 0.12f32 }
+}
+/// v0.2.646：富空态图标底板渐变顶部强调色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.22（0x3e61_47ae）、浅色恒 0.13（0x3e05_1eb8），与旧内联 `if dark { 0.22 } else { 0.13 }` 逐位一致；
+/// 语义：empty_state_rich 底板 `pt::grad_rect_v(p, tile.shrink(0.5), pt::a(col.accent, top), ...)` 的顶部强调色透明度；
+/// 调用点：empty_state_rich 底板渐变顶色 1 处；测试名：v646_empty_tile_grad_top_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_empty_tile_grad_top_a(dark: bool) -> f32 {
+    if dark { 0.22f32 } else { 0.13f32 }
+}
+/// v0.2.646：富空态图标底板渐变底部强调色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.1（0x3dcc_cccd）、浅色恒 0.06（0x3d75_c28f），与旧内联 `if dark { 0.1 } else { 0.06 }` 逐位一致；
+/// 语义：empty_state_rich 底板 `pt::grad_rect_v(p, ..., pt::a(col.accent, bot))` 的底部强调色透明度；
+/// 调用点：empty_state_rich 底板渐变底色 1 处；测试名：v646_empty_tile_grad_bot_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_empty_tile_grad_bot_a(dark: bool) -> f32 {
+    if dark { 0.1f32 } else { 0.06f32 }
+}
+/// v0.2.646：富空态图标底板描边强调色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.44（0x3ee1_47ae）、浅色恒 0.3（0x3e99_999a），与旧内联 `if dark { 0.44 } else { 0.3 }` 逐位一致；
+/// 语义：empty_state_rich 底板 `Stroke::new(1.0, pt::a(col.accent, a))` 描边的强调色透明度；
+/// 调用点：empty_state_rich 底板描边 1 处；测试名：v646_empty_tile_edge_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_empty_tile_edge_a(dark: bool) -> f32 {
+    if dark { 0.44f32 } else { 0.3f32 }
+}
+/// v0.2.646：富空态说明文字与 ink 混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.18（0x3e38_51ec）、浅色恒 0.0（0x0000_0000），与旧内联 `if dark { 0.18 } else { 0.0 }` 逐位一致；
+/// 语义：empty_state_rich 说明行 `pt::mix(muted, col.ink, k)` 的 ink 混色权重（浅色不混 ink）；
+/// 调用点：empty_state_rich 说明文字 1 处；测试名：v646_empty_rich_label_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v646_empty_rich_label_k(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.0f32 }
+}
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -6087,7 +6136,7 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let cw = v577_empty_pill_w(pt::tw(p, label, &f), rect.width());
     let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 28.0));
     pt::glow(p, c, 8, col.accent, v645_empty_pill_glow_a(dark), 10);
-    pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.36 } else { 0.10 }));
+    pt::shadow(p, c, 8, [0, 2], 6, pt::a(Color32::from_rgb(15, 23, 42), v646_empty_pill_shadow_a(dark)));
     pt::boxed(
         p,
         c,
@@ -6164,9 +6213,9 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let tile_cr = v592_empty_tile_cr(tile_sz);
     // v0.2.642：底板强调色柔光透明度走纯函数 v642_soft_glow_a 强档（逐位一致）。
     pt::glow(p, tile, tile_cr, col.accent, v642_soft_glow_a(dark, true), 14);
-    pt::shadow(p, tile, tile_cr, [0, 3], 8, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.12 }));
-    pt::grad_rect_v(p, tile.shrink(0.5), pt::a(col.accent, if dark { 0.22 } else { 0.13 }), pt::a(col.accent, if dark { 0.10 } else { 0.06 }));
-    p.rect_stroke(tile, CornerRadius::same(tile_cr), Stroke::new(1.0, pt::a(col.accent, if dark { 0.44 } else { 0.30 })), StrokeKind::Inside);
+    pt::shadow(p, tile, tile_cr, [0, 3], 8, pt::a(Color32::from_rgb(15, 23, 42), v646_empty_tile_shadow_a(dark)));
+    pt::grad_rect_v(p, tile.shrink(0.5), pt::a(col.accent, v646_empty_tile_grad_top_a(dark)), pt::a(col.accent, v646_empty_tile_grad_bot_a(dark)));
+    p.rect_stroke(tile, CornerRadius::same(tile_cr), Stroke::new(1.0, pt::a(col.accent, v646_empty_tile_edge_a(dark))), StrokeKind::Inside);
     pt::top_hl(p, tile, tile_cr, dark, 0.9);
     // v0.2.597：底板内图标尺寸走纯函数 v597_empty_tile_icon_sz（常规有限逐位一致；退化输入有意加固回落 8.0）。
     pt::icon(p, Rect::from_center_size(tile.center(), Vec2::splat(v597_empty_tile_icon_sz(tile_sz))), icon, col.accent, 1.6);
@@ -6185,7 +6234,7 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
         let st_raw = super::ov::fit_text(p, sub, sb, &sf);
         let st: String = if pt::tw(p, &st_raw, &sf) <= sb { st_raw } else { String::new() };
         // v0.2.512：深色主题说明文字与 empty_state 胶囊同口径向 ink 靠拢 0.18，极暗底小字更清楚；浅色保持 muted。
-        pt::tm(p, &st, cx, top + 42.0 + 12.0 + 18.0, 11.0, false, pt::mix(muted, col.ink, if dark { 0.18 } else { 0.0 }));
+        pt::tm(p, &st, cx, top + 42.0 + 12.0 + 18.0, 11.0, false, pt::mix(muted, col.ink, v646_empty_rich_label_k(dark)));
     }
 }
 
@@ -11139,5 +11188,149 @@ mod tests {
             assert_eq!(v645_empty_pill_label_k(false).to_bits(), 0x3df5_c28f);
         }
         assert_eq!(v645_empty_pill_label_k(false), v645_empty_pill_label_k(false));
+    }
+
+    // ---- v0.2.646：极简空态提示胶囊投影透明度抽离 v646_empty_pill_shadow_a ----
+    #[test]
+    fn v646_empty_pill_shadow_a_branches() {
+        use super::v646_empty_pill_shadow_a;
+        // v646_empty_pill_shadow_a：旧内联 `if dark { 0.36 } else { 0.1 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.36（0x3eb8_51ec）、浅色恒 0.1（0x3dcc_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v646_empty_pill_shadow_a(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v646_empty_pill_shadow_a(false).to_bits(), 0x3dcc_cccd);
+        assert!(v646_empty_pill_shadow_a(true).is_finite());
+        assert!(v646_empty_pill_shadow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_empty_pill_shadow_a(dark);
+            assert!(got >= 0.35f32 && got <= 0.4f32);
+            let old: f32 = if dark { 0.36 } else { 0.1 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_empty_pill_shadow_a(dark).to_bits(), v646_empty_pill_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_empty_pill_shadow_a(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v646_empty_pill_shadow_a(false).to_bits(), 0x3dcc_cccd);
+        }
+        assert_eq!(v646_empty_pill_shadow_a(false), 0.1f32);
+    }
+
+    // ---- v0.2.646：富空态图标底板投影透明度抽离 v646_empty_tile_shadow_a ----
+    #[test]
+    fn v646_empty_tile_shadow_a_branches() {
+        use super::v646_empty_tile_shadow_a;
+        // v646_empty_tile_shadow_a：旧内联 `if dark { 0.42 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.42（0x3ed7_0a3d）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v646_empty_tile_shadow_a(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v646_empty_tile_shadow_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v646_empty_tile_shadow_a(true).is_finite());
+        assert!(v646_empty_tile_shadow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_empty_tile_shadow_a(dark);
+            assert!(got >= 0.4f32 && got <= 0.45f32);
+            let old: f32 = if dark { 0.42 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_empty_tile_shadow_a(dark).to_bits(), v646_empty_tile_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_empty_tile_shadow_a(true).to_bits(), 0x3ed7_0a3d);
+            assert_eq!(v646_empty_tile_shadow_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v646_empty_tile_shadow_a(false), 0.12f32);
+    }
+
+    // ---- v0.2.646：富空态图标底板渐变顶部强调色透明度抽离 v646_empty_tile_grad_top_a ----
+    #[test]
+    fn v646_empty_tile_grad_top_a_branches() {
+        use super::v646_empty_tile_grad_top_a;
+        // v646_empty_tile_grad_top_a：旧内联 `if dark { 0.22 } else { 0.13 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.22（0x3e61_47ae）、浅色恒 0.13（0x3e05_1eb8）；无浮点输入、无退化分支。
+        assert_eq!(v646_empty_tile_grad_top_a(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v646_empty_tile_grad_top_a(false).to_bits(), 0x3e05_1eb8);
+        assert!(v646_empty_tile_grad_top_a(true).is_finite());
+        assert!(v646_empty_tile_grad_top_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_empty_tile_grad_top_a(dark);
+            assert!(got >= 0.2f32 && got <= 0.25f32);
+            let old: f32 = if dark { 0.22 } else { 0.13 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_empty_tile_grad_top_a(dark).to_bits(), v646_empty_tile_grad_top_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_empty_tile_grad_top_a(true).to_bits(), 0x3e61_47ae);
+            assert_eq!(v646_empty_tile_grad_top_a(false).to_bits(), 0x3e05_1eb8);
+        }
+        assert_eq!(v646_empty_tile_grad_top_a(false), 0.13f32);
+    }
+
+    // ---- v0.2.646：富空态图标底板渐变底部强调色透明度抽离 v646_empty_tile_grad_bot_a ----
+    #[test]
+    fn v646_empty_tile_grad_bot_a_branches() {
+        use super::v646_empty_tile_grad_bot_a;
+        // v646_empty_tile_grad_bot_a：旧内联 `if dark { 0.1 } else { 0.06 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.1（0x3dcc_cccd）、浅色恒 0.06（0x3d75_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v646_empty_tile_grad_bot_a(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v646_empty_tile_grad_bot_a(false).to_bits(), 0x3d75_c28f);
+        assert!(v646_empty_tile_grad_bot_a(true).is_finite());
+        assert!(v646_empty_tile_grad_bot_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_empty_tile_grad_bot_a(dark);
+            assert!(got >= 0.05f32 && got <= 0.1f32);
+            let old: f32 = if dark { 0.1 } else { 0.06 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_empty_tile_grad_bot_a(dark).to_bits(), v646_empty_tile_grad_bot_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_empty_tile_grad_bot_a(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v646_empty_tile_grad_bot_a(false).to_bits(), 0x3d75_c28f);
+        }
+        assert_eq!(v646_empty_tile_grad_bot_a(false), 0.06f32);
+    }
+
+    // ---- v0.2.646：富空态图标底板描边强调色透明度抽离 v646_empty_tile_edge_a ----
+    #[test]
+    fn v646_empty_tile_edge_a_branches() {
+        use super::v646_empty_tile_edge_a;
+        // v646_empty_tile_edge_a：旧内联 `if dark { 0.44 } else { 0.3 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.44（0x3ee1_47ae）、浅色恒 0.3（0x3e99_999a）；无浮点输入、无退化分支。
+        assert_eq!(v646_empty_tile_edge_a(true).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v646_empty_tile_edge_a(false).to_bits(), 0x3e99_999a);
+        assert!(v646_empty_tile_edge_a(true).is_finite());
+        assert!(v646_empty_tile_edge_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_empty_tile_edge_a(dark);
+            assert!(got >= 0.29f32 && got <= 0.45f32);
+            let old: f32 = if dark { 0.44 } else { 0.3 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_empty_tile_edge_a(dark).to_bits(), v646_empty_tile_edge_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_empty_tile_edge_a(true).to_bits(), 0x3ee1_47ae);
+            assert_eq!(v646_empty_tile_edge_a(false).to_bits(), 0x3e99_999a);
+        }
+        assert_eq!(v646_empty_tile_edge_a(false), 0.3f32);
+    }
+
+    // ---- v0.2.646：富空态说明文字与 ink 混色权重抽离 v646_empty_rich_label_k ----
+    #[test]
+    fn v646_empty_rich_label_k_branches() {
+        use super::v646_empty_rich_label_k;
+        // v646_empty_rich_label_k：旧内联 `if dark { 0.18 } else { 0.0 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.18（0x3e38_51ec）、浅色恒 0.0（0x0000_0000）；无浮点输入、无退化分支。
+        assert_eq!(v646_empty_rich_label_k(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v646_empty_rich_label_k(false).to_bits(), 0x0000_0000);
+        assert!(v646_empty_rich_label_k(true).is_finite());
+        assert!(v646_empty_rich_label_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v646_empty_rich_label_k(dark);
+            assert!(got >= 0.0f32 && got <= 0.2f32);
+            let old: f32 = if dark { 0.18 } else { 0.0 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v646_empty_rich_label_k(dark).to_bits(), v646_empty_rich_label_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v646_empty_rich_label_k(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v646_empty_rich_label_k(false).to_bits(), 0x0000_0000);
+        }
+        assert_eq!(v646_empty_rich_label_k(false), 0.0f32);
     }
 }
