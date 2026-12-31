@@ -1,11 +1,18 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.625：图表第一百二十九轮低风险打磨（复核 v0.2.624 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.624 未回退：v624_ops_side_card_off（现 L3320）仍在原位、行为不变，调用表达式未变（现 L3978）；测试 v624_ops_side_card_off_branches（现 #[test] L9093 / fn L9094）仍在原位；
+//! - 运维瓦片（ops tile）悬停态左侧强调刻度透明度抽成纯函数 v625_ops_hover_bar_a（L3342，调用点 L5378，ops 瓦片悬停刻度内），替换旧内联
+//!   `if dark { 0.82 } else { 0.72 }`：
+//!   深色恒 0.82（0x3f51_eb85）、浅色恒 0.72（0x3f38_51ec）（按主题选取，用于 pt::a(col.accent, a)）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v625_ops_hover_bar_a_branches（#[test] L9148 / fn L9149），覆盖深浅两档位型、旧内联循环对照与重复调用稳定性；测试数 109 -> 110。
 //! v0.2.624：图表第一百二十八轮低风险打磨（复核 v0.2.623 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.623 未回退：v623_ops_tile_inner_w（现 L3282）仍在原位、行为不变，调用表达式未变（现 L5380）；测试 v623_ops_tile_inner_w_branches（现 #[test] L9022 / fn L9023）仍在原位；v622_hero_act_content_w（现 L3256）与调用 L1371、测试 #[test] L8980 / fn L8981 亦未变；v621_health_track_k（现 L3246）与调用 L4570、测试 fn L8966 亦未变；
-//! - ops 旁注宽布局玻璃读数卡垂直居中上移量抽成纯函数 v624_ops_side_card_off（L3313，调用点 L3964，ops_side 宽布局卡绘制内），替换旧内联
+//! - 复核 v0.2.623 未回退：v623_ops_tile_inner_w（现 L3289）仍在原位、行为不变，调用表达式未变（现 L5395）；测试 v623_ops_tile_inner_w_branches（现 #[test] L9037 / fn L9038）仍在原位；v622_hero_act_content_w（现 L3263）与调用 L1378、测试 #[test] L8995 / fn L8996 亦未变；v621_health_track_k（现 L3253）与调用 L4584、测试 #[test] L8980 / fn L8981 亦未变；
+//! - ops 旁注宽布局玻璃读数卡垂直居中上移量抽成纯函数 v624_ops_side_card_off（L3320，调用点 L3978，ops_side 宽布局卡绘制内），替换旧内联
 //!   `((avail_h - card_h) * 0.5).max(0.0)`：
 //!   先减（avail_h − card_h）、再乘 0.5、最后与 0.0 取大；非正值（含 −0.0 / ±0）统一归 +0.0；
 //!   avail_h / card_h 非有限、差 / 乘积非有限回落 0.0（旧式 NaN 经 max 透传进 card_r 顶边、差溢出 +Inf 令卡片越界）；
-//! - 新增测试 1 个 v624_ops_side_card_off_branches（#[test] L9078 / fn L9079），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 108 -> 109。
+//! - 新增测试 1 个 v624_ops_side_card_off_branches（#[test] L9093 / fn L9094），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 108 -> 109。
 //! v0.2.623：图表第一百二十七轮低风险打磨（复核 v0.2.622 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.622 未回退：v622_hero_act_content_w（现 L3256）仍在原位、行为不变，调用表达式未变（现 L1371）；测试 v622_hero_act_content_w_branches（现 #[test] L8980 / fn L8981）仍在原位；v621_health_track_k（现 L3246）与调用 L4570、测试 fn L8966 亦未变；
 //! - 运维瓦片（ops tile）图标 + 标签内容总宽抽成纯函数 v623_ops_tile_inner_w（L3282，调用点 L5380，ops_tile 绘制内），替换旧内联
@@ -3329,6 +3336,13 @@ fn v624_ops_side_card_off(avail_h: f32, card_h: f32) -> f32 {
     if h > 0.0f32 { h } else { 0.0f32 }
 }
 
+/// v0.2.625：运维瓦片（ops tile）悬停态左侧强调刻度透明度（纯逻辑，便于单测）——
+/// 深色恒 0.82（0x3f51_eb85）、浅色恒 0.72（0x3f38_51ec）（与旧内联 `if dark { 0.82 } else { 0.72 }` 逐位一致，用于 pt::a(col.accent, a)）；
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v625_ops_hover_bar_a(dark: bool) -> f32 {
+    if dark { 0.82f32 } else { 0.72f32 }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5360,7 +5374,8 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
             p.rect_filled(
                 Rect::from_min_size(Pos2::new(br.min.x + 1.0, br.min.y + 9.0), Vec2::new(2.5, br.height() - 18.0)),
                 CornerRadius::same(1),
-                pt::a(col.accent, if dark { 0.82 } else { 0.72 }),
+                // v0.2.625：悬停左侧强调刻度透明度走纯函数 v625_ops_hover_bar_a（无浮点输入、无退化分支，恒逐位一致）。
+                pt::a(col.accent, v625_ops_hover_bar_a(dark)),
             );
         }
         let label_raw = if *hot { "再次点击确认换绑" } else { *label };
@@ -9127,6 +9142,27 @@ mod tests {
                 j += 1;
             }
             i += 1;
+        }
+    }
+
+    #[test]
+    fn v625_ops_hover_bar_a_branches() {
+        use super::v625_ops_hover_bar_a;
+        // v625_ops_hover_bar_a：旧内联 `if dark { 0.82 } else { 0.72 }`（f32 位型）；
+        // 深色恒 0.82（0x3f51_eb85）、浅色恒 0.72（0x3f38_51ec）；无浮点输入、无退化分支。
+        assert_eq!(v625_ops_hover_bar_a(true).to_bits(), 0x3f51_eb85);
+        assert_eq!(v625_ops_hover_bar_a(false).to_bits(), 0x3f38_51ec);
+        // 循环对照旧内联：dark false / true 两档逐位一致且恒有限。
+        for dark in [false, true] {
+            let old: f32 = if dark { 0.82 } else { 0.72 };
+            let got = v625_ops_hover_bar_a(dark);
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+        // 重复调用稳定：同一主题多次取值位型不变。
+        for _ in 0..3 {
+            assert_eq!(v625_ops_hover_bar_a(true).to_bits(), 0x3f51_eb85);
+            assert_eq!(v625_ops_hover_bar_a(false).to_bits(), 0x3f38_51ec);
         }
     }
 }

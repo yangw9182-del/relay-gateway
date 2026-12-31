@@ -91,10 +91,16 @@
 //! 无算术溢出、无非有限值路径，与旧内联式逐位一致；新增测试
 //! `v623_region_disabled_branches_match_inline_and_edges`（`#[test]` L3937 / L3938），累计 39 -> 40。
 //! - v0.2.624：`parse_hostport` 的 host 去空白与方括号 `host.trim().trim_matches(['[', ']'])` 抽成纯函数
-//! `v624_hostport_host_clean(host: &str) -> &str`（定义 L1435，调用 L1300；上一轮 `v623_region_disabled`
-//! 现定义 L1427、调用 L602、L634，`v622_hostport_host_invalid` 现定义 L1420、调用 L1302、单测函数现 L3915）；
+//! `v624_hostport_host_clean(host: &str) -> &str`（现定义 L1442，调用 L1307；上一轮 `v623_region_disabled`
+//! 现定义 L1434、调用 L609、L641，`v622_hostport_host_invalid` 现定义 L1427、调用 L1309、单测函数现 L3936）；
 //! 先 trim 首尾空白再剥首尾所有 `[` / `]`，常规输入逐字节一致，纯切片借用无算术、无溢出、无非有限值路径；
-//! 新增单测 `v624_hostport_host_clean_branches_match_inline_and_edges`（`#[test]` L3975，函数 L3976），累计 40 -> 41。
+//! 新增单测 `v624_hostport_host_clean_branches_match_inline_and_edges`（现 `#[test]` L3996，函数 L3997），累计 40 -> 41。
+//! - v0.2.625：`ProxyPool::refresh` 的来源地域提示 `if name.ends_with("-cn") { "cn" } else { "unknown" }`
+//! 抽成纯函数 `v625_source_hint_region(name: &str) -> &'static str`（定义 L1452，调用 L447；上一轮
+//! `v624_hostport_host_clean` 现定义 L1442、调用 L1307、单测函数现 L3997）；
+//! 仅精确 `"-cn"` 后缀 → `"cn"`，其余（含空串、仅 `"cn"`、`"-CN"`、尾部带空白、多字节连字符）→ `"unknown"`；
+//! 纯 `&str` 后缀比较 + 静态字面量返回，不 trim、不折叠大小写，无算术溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v625_source_hint_region_branches_match_inline_and_edges`（`#[test]` L4029，函数 L4030），累计 41 -> 42。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -437,7 +443,8 @@ impl ProxyPool {
                             "http"
                         };
                         // 源自称中国 → 先按 cn 落库；真实归属由 verify 的出口探测覆盖。
-                        let hint_region = if name.ends_with("-cn") { "cn" } else { "unknown" };
+                        // v0.2.625：地域提示判定走纯函数 v625_source_hint_region（逐位一致）。
+                        let hint_region = v625_source_hint_region(name);
                         let mut n = 0;
                         for line in text.lines() {
                             let line = line.trim();
@@ -1435,6 +1442,20 @@ fn v623_region_disabled(region: &str) -> bool {
 fn v624_hostport_host_clean(host: &str) -> &str {
     // v0.2.624：host 去首尾空白与首尾方括号。
     host.trim().trim_matches(['[', ']'])
+}
+
+/// v0.2.625：拉取源名字的初始地域提示 `if name.ends_with("-cn") { "cn" } else { "unknown" }`
+/// （`ProxyPool::refresh` 旧内联式）抽成纯函数：名字以精确后缀 `"-cn"` 结尾 → `"cn"`，
+/// 其余（含空串、仅 `"cn"`、大小写不符 `"-CN"`、尾部带空白、多字节）→ `"unknown"`。
+/// 与旧内联式逐位一致；纯 `&str` 后缀比较 + 静态字面量返回，不 trim、不折叠大小写，
+/// 无算术溢出、无非有限值（NaN/Inf）路径。
+fn v625_source_hint_region(name: &str) -> &'static str {
+    // v0.2.625：仅 -cn 后缀的来源先按国内提示落库。
+    if name.ends_with("-cn") {
+        "cn"
+    } else {
+        "unknown"
+    }
 }
 
 fn now_secs() -> u64 {
@@ -4001,6 +4022,48 @@ mod tests {
         for &host in &["", " ", "  ", "1.2.3.4", " 1.2.3.4 ", "[::1]", " [::1] ", "[::1", "::1]", "[[::1]]", "[  [::1]  ]", "a[b]c", "LOCALHOST", "\t[::1]\r\n", "\u{4e2d}\u{6587}", "\u{ff3b}1\u{ff3d}"] {
             let old = host.trim().trim_matches(['[', ']']);
             assert_eq!(v624_hostport_host_clean(host), old, "host={host:?}");
+        }
+    }
+
+    // ---- v0.2.625：来源地域提示判定抽离 v625_source_hint_region ----
+    #[test]
+    fn v625_source_hint_region_branches_match_inline_and_edges() {
+        use super::v625_source_hint_region;
+
+        // 仅精确 -cn 后缀提示为 cn。
+        assert_eq!(v625_source_hint_region("proxyscrape-cn-http"), "unknown");
+        assert_eq!(v625_source_hint_region("kangproxy-cn"), "cn");
+        assert_eq!(v625_source_hint_region("-cn"), "cn");
+        assert_eq!(v625_source_hint_region("a-cn-cn"), "cn");
+        // 空串 / 仅 cn / 大小写不符 / 尾部带空白 / 多字节均回落 unknown。
+        assert_eq!(v625_source_hint_region(""), "unknown");
+        assert_eq!(v625_source_hint_region("cn"), "unknown");
+        assert_eq!(v625_source_hint_region("KANGPROXY-CN"), "unknown");
+        assert_eq!(v625_source_hint_region("kangproxy-cn "), "unknown");
+        assert_eq!(v625_source_hint_region(" kangproxy-cn"), "cn");
+        assert_eq!(v625_source_hint_region("kangproxy-Cn"), "unknown");
+        assert_eq!(v625_source_hint_region("kangproxy\u{ff0d}cn"), "unknown");
+        assert_eq!(v625_source_hint_region("-c"), "unknown");
+        assert_eq!(v625_source_hint_region("-cnx"), "unknown");
+        // 与旧内联式循环对照。
+        for &name in &[
+            "",
+            "cn",
+            "-cn",
+            "kangproxy-cn",
+            "proxyscrape-cn-http",
+            "KANGPROXY-CN",
+            " kangproxy-cn",
+            "kangproxy-cn ",
+            "kangproxy-Cn",
+            "a-cn-cn",
+            "-c",
+            "-cnx",
+            "kangproxy\u{ff0d}cn",
+            "socks5",
+        ] {
+            let old = if name.ends_with("-cn") { "cn" } else { "unknown" };
+            assert_eq!(v625_source_hint_region(name), old, "name={name:?}");
         }
     }
 }

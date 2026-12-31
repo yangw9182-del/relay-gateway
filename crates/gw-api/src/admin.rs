@@ -83,11 +83,18 @@
 //! 无算术溢出、无非有限值路径，与旧内联式逐位一致；新增测试
 //! `v623_storage_purge_target_branches_match_inline_and_edges`（`#[test]` L10826 / L10827），累计 89 -> 90。
 //! - v0.2.624：`POST /api/probe/model` 的探测并发宽度钳位 `b.concurrency.clamp(1, 64)` 抽成纯函数
-//! `v624_probe_concurrency(concurrency: usize) -> usize`（定义 L480，调用 L3003；上一轮 `v623_storage_purge_target`
-//! 现定义 L472、调用 L6756、L6760，`v622_backup_keep_latest` 现定义 L459、调用 L6762、单测函数现 L10822）；
+//! `v624_probe_concurrency(concurrency: usize) -> usize`（现定义 L487，调用现 L3018；上一轮 `v623_storage_purge_target`
+//! 现定义 L479、调用 L6771、L6775，`v622_backup_keep_latest` 现定义 L466、调用 L6777、单测函数现 L10837）；
 //! 0 → 1，1..=64 原值，>= 65（含 `usize::MAX`）封顶 64；纯 `usize` 整数比较，不参与算术、无溢出、无非有限值路径，逐位一致；
 //! 新增单测 `v624_probe_concurrency_branches_match_inline_and_clamps`
-//! （`#[test]` L10879，函数 L10880），测试数 90 -> 91。
+//! （现 `#[test]` L10894，函数 L10895），测试数 90 -> 91。
+//! - v0.2.625：`callhist_fail_flag_from` 的 `only_fail` 取值解析 `let t = v.trim(); t == "1" || t.eq_ignore_ascii_case("true")`
+//! 抽成纯函数 `v625_only_fail_flag(raw: &str) -> bool`（定义 L496，调用 L1284，位于 `callhist_fail_flag_from`（定义 L1282）内；
+//! 上一轮 `v624_probe_concurrency` 现定义 L487、调用 L3018、单测函数现 L10895）；
+//! trim 后精确 `"1"` 或 ASCII 忽略大小写 `"true"` → true，其余（含空串 / 纯空白 / `"yes"` / `"0"` / 全角数字）→ false；
+//! 纯 `&str` trim + 比较，不折叠非 ASCII，无算术溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v625_only_fail_flag_branches_match_inline_and_edges`
+//! （`#[test]` L10918，函数 L10919），测试数 91 -> 92。
 
 use std::collections::HashMap;
 
@@ -480,6 +487,16 @@ fn v623_storage_purge_target(target: &str, name: &str) -> bool {
 fn v624_probe_concurrency(concurrency: usize) -> usize {
     // v0.2.624：探测并发钳到 [1, 64]。
     concurrency.clamp(1, 64)
+}
+
+/// v0.2.625：`callhist_fail_flag_from` 的 `only_fail` 取值解析 `let t = v.trim(); t == "1" || t.eq_ignore_ascii_case("true")`
+/// 抽成纯函数：先 trim 首尾空白，再判定精确 `"1"` 或 ASCII 忽略大小写 `"true"`。
+/// 与旧内联逐位一致；其余（含空串 / 纯空白 / `"yes"` / `"0"` / 全角字符）→ false；
+/// 纯 `&str` trim + 比较，无算术溢出、无非有限值（NaN/Inf）路径。
+fn v625_only_fail_flag(raw: &str) -> bool {
+    // v0.2.625：trim 后 1 / true（ASCII 忽略大小写）为真，其余为假。
+    let t = raw.trim();
+    t == "1" || t.eq_ignore_ascii_case("true")
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -1263,10 +1280,8 @@ fn list_offset_from(q: &HashMap<String, String>) -> usize {
 /// 先 trim 首尾空白再做大小写不敏感比较（`" 1 "`、`TRUE` 均生效；旧版仅精确匹配 `1`/`true`）。
 /// 其余取值仍视为 false，空串/缺省行为不变。
 fn callhist_fail_flag_from(q: &HashMap<String, String>) -> bool {
-    q.get("only_fail").is_some_and(|v| {
-        let t = v.trim();
-        t == "1" || t.eq_ignore_ascii_case("true")
-    })
+    // v0.2.625：取值解析走纯函数 v625_only_fail_flag（逐位一致）。
+    q.get("only_fail").is_some_and(|v| v625_only_fail_flag(v))
 }
 
 /// 把 `/api/calls/history` 与 `/api/calls/export` 共用的查询参数映射为 `CallHistQuery`。
@@ -10896,6 +10911,51 @@ mod tests {
         for c in [0usize, 1, 2, 3, 32, 63, 64, 65, 66, 100_000, usize::MAX - 1, usize::MAX] {
             let old = c.clamp(1, 64);
             assert_eq!(v624_probe_concurrency(c), old, "c={c}");
+        }
+    }
+
+    // ---- v0.2.625：only_fail 取值判定抽离 v625_only_fail_flag ----
+    #[test]
+    fn v625_only_fail_flag_branches_match_inline_and_edges() {
+        use super::v625_only_fail_flag;
+
+        // trim 后精确 1 或 ASCII 忽略大小写 true 为真。
+        assert!(v625_only_fail_flag("1"));
+        assert!(v625_only_fail_flag("true"));
+        assert!(v625_only_fail_flag("TRUE"));
+        assert!(v625_only_fail_flag("TrUe"));
+        assert!(v625_only_fail_flag(" 1 "));
+        assert!(v625_only_fail_flag("\tTRUE\r\n"));
+        // 空串 / 纯空白 / 其他取值均为假（不 trim 后折叠非 ASCII）。
+        assert!(!v625_only_fail_flag(""));
+        assert!(!v625_only_fail_flag("   "));
+        assert!(!v625_only_fail_flag("0"));
+        assert!(!v625_only_fail_flag("false"));
+        assert!(!v625_only_fail_flag("yes"));
+        assert!(!v625_only_fail_flag("11"));
+        assert!(!v625_only_fail_flag("true1"));
+        assert!(!v625_only_fail_flag("\u{ff11}"));
+        // 与旧内联式循环对照。
+        for &raw in &[
+            "",
+            " ",
+            "1",
+            " 1 ",
+            "0",
+            "true",
+            "TRUE",
+            "TrUe",
+            " true ",
+            "false",
+            "yes",
+            "11",
+            "1 1",
+            "\t1\n",
+            "\u{ff11}",
+        ] {
+            let t = raw.trim();
+            let old = t == "1" || t.eq_ignore_ascii_case("true");
+            assert_eq!(v625_only_fail_flag(raw), old, "raw={raw:?}");
         }
     }
 }

@@ -56,10 +56,16 @@
 //! 纯 `u64` 比较，不参与算术、无溢出、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；新增测试
 //! `v623_series_minutes_empty_branches_match_inline_and_edges`（`#[test]` L2867 / L2868），累计 52 -> 53。
 //! - v0.2.624：`v598_minute_bucket` 的整分钟序号 `now_secs / 60` 抽成纯函数 `v624_secs_minute_index(now_secs: u64) -> u64`
-//! （定义 L245，调用 L1132，分钟桶 = 序号 * 60；上一轮 `v623_series_minutes_empty`
-//! 现定义 L237、调用 L1070、L1146，`v622_model_bad_entry_stale` 现定义 L227、调用 L509、单测函数现 L2842）；
+//! （现定义 L251，调用现 L1148，分钟桶 = 序号 * 60；上一轮 `v623_series_minutes_empty`
+//! 现定义 L243、调用 L1086、L1163，`v622_model_bad_entry_stale` 现定义 L233、调用 L525、单测函数现 L2859）；
 //! 全 u64 范围（含 0 与 `u64::MAX`）整除无溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
-//! 新增单测 `v624_secs_minute_index_branches_match_inline_and_edges`（`#[test]` L2905，函数 L2906），累计 53 -> 54。
+//! 新增单测 `v624_secs_minute_index_branches_match_inline_and_edges`（现 `#[test]` L2922，函数 L2923），累计 53 -> 54。
+//! - v0.2.625：`v586_series_from` 的窗口下界公式 `bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60))`
+//! 抽成纯函数 `v625_series_window_from(bucket: u64, minutes: u64) -> u64`（定义 L261，调用 L1157，位于
+//! `v586_series_from`（定义 L1155）内；上一轮 `v624_secs_minute_index` 现定义 L251、调用 L1148、单测函数现 L2923）；
+//! `minutes == 0` 退化为 `bucket`，`bucket` 不足窗口或 `minutes == u64::MAX` 时饱和为 0，全程饱和运算无溢出、无 panic、
+//! 无非有限值路径，与旧内联式逐位一致；新增单测 `v625_series_window_from_branches_match_inline_and_edges`
+//! （`#[test]` L2948，函数 L2949），累计 54 -> 55。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -245,6 +251,16 @@ fn v623_series_minutes_empty(minutes: u64) -> bool {
 fn v624_secs_minute_index(now_secs: u64) -> u64 {
     // v0.2.624：整分钟序号。
     now_secs / 60
+}
+
+/// v0.2.625：秒级时间戳窗口下界 `bucket - (minutes - 1) * 60` 抽成纯函数（`v586_series_from` 的旧内联式）。
+/// `minutes == 0` 时 `minutes - 1` 经 `saturating_sub` 归 0，结果退化为 `bucket`；
+/// `minutes == u64::MAX` 或 `bucket == 0` 时饱和为 0；全 u64 范围无溢出、无 panic，
+/// 与旧内联式 `bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60))` 逐位一致；
+/// 纯 `u64` 饱和运算，无非有限值（NaN/Inf）路径。
+fn v625_series_window_from(bucket: u64, minutes: u64) -> u64 {
+    // v0.2.625：窗口下界 = 当前桶 - (分钟数 - 1) * 60，全程饱和。
+    bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60))
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1137,7 +1153,8 @@ fn v598_minute_bucket(now_secs: u64) -> u64 {
 /// `minutes == 0` 退化为 `bucket`（与原式 `0.saturating_mul(60)` 扣除 0 一致）；
 /// 乘法与减法均饱和，`bucket = 0` / `minutes = u64::MAX` 极值不溢出、不 panic。
 fn v586_series_from(bucket: u64, minutes: u64) -> u64 {
-    bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60))
+    // v0.2.625：窗口下界公式走纯函数 v625_series_window_from（逐位一致）。
+    v625_series_window_from(bucket, minutes)
 }
 
 /// 把已封存桶与当前桶铺成固定的 `minutes` 个分钟桶（升序，含 `bucket` 当前分钟，空分钟补零）。
@@ -2924,6 +2941,54 @@ mod tests {
             let old_index = now_secs / 60;
             assert_eq!(v624_secs_minute_index(now_secs), old_index, "now_secs={now_secs}");
             assert_eq!(v624_secs_minute_index(now_secs) * 60, old_bucket, "now_secs={now_secs}");
+        }
+    }
+
+    // ---- v0.2.625：窗口下界公式抽离 v625_series_window_from ----
+    #[test]
+    fn v625_series_window_from_branches_match_inline_and_edges() {
+        use super::v625_series_window_from;
+
+        // minutes == 0 退化为 bucket 本身。
+        assert_eq!(v625_series_window_from(0, 0), 0);
+        assert_eq!(v625_series_window_from(600, 0), 600);
+        // 常规：bucket - (minutes - 1) * 60。
+        assert_eq!(v625_series_window_from(0, 1), 0);
+        assert_eq!(v625_series_window_from(600, 1), 600);
+        assert_eq!(v625_series_window_from(600, 2), 540);
+        assert_eq!(v625_series_window_from(600, 11), 0);
+        assert_eq!(v625_series_window_from(600, 12), 0);
+        assert_eq!(v625_series_window_from(60, 12), 0);
+        // 饱和边界：bucket 不足窗口时归 0，不溢出、不回绕。
+        assert_eq!(v625_series_window_from(u64::MAX, 1), u64::MAX);
+        assert_eq!(v625_series_window_from(u64::MAX, 2), u64::MAX - 60);
+        assert_eq!(v625_series_window_from(0, u64::MAX), 0);
+        assert_eq!(v625_series_window_from(u64::MAX, u64::MAX), 0);
+        // 与旧内联式循环对照。
+        for &(bucket, minutes) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (600, 0),
+            (600, 1),
+            (600, 2),
+            (600, 11),
+            (600, 12),
+            (1_700_000_000, 30),
+            (1_700_000_000, 180),
+            (u64::MAX, 0),
+            (u64::MAX, 1),
+            (u64::MAX, 2),
+            (0, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (u64::MAX - 59, 2),
+            (u64::MAX - 60, 2),
+        ] {
+            let old = bucket.saturating_sub(minutes.saturating_sub(1).saturating_mul(60));
+            assert_eq!(
+                v625_series_window_from(bucket, minutes),
+                old,
+                "bucket={bucket} minutes={minutes}"
+            );
         }
     }
 }

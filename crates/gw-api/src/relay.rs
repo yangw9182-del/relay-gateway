@@ -71,11 +71,18 @@
 //! 逐位一致；新增测试 `v623_fail_detail_or_placeholder_branches_match_inline_and_edges`
 //! （`#[test]` L6202 / L6203），累计 83 -> 84。
 //! - v0.2.624：`attempt_count_u8` 的尝试次数 u8 钳位 `count.clamp(1, u8::MAX as usize) as u8` 抽成纯函数
-//! `v624_attempt_count_u8(count: usize) -> u8`（定义 L378，调用 L121；上一轮 `v623_fail_detail_or_placeholder`
-//! 现定义 L366、调用 L3514，`v622_alias_rotate_due` 现定义 L359、调用 L2487、单测函数现 L6170）；
+//! `v624_attempt_count_u8(count: usize) -> u8`（现定义 L385，调用现 L128；上一轮 `v623_fail_detail_or_placeholder`
+//! 现定义 L373、调用现 L3531，`v622_alias_rotate_due` 现定义 L366、调用现 L2504、单测函数现 L6187）；
 //! 0 → 1，1..=255 原值，>= 256（含 `usize::MAX`）封顶 255；纯 `usize` 整数比较，不参与算术、无溢出、无非有限值路径，逐位一致；
 //! 新增单测 `v624_attempt_count_u8_branches_match_inline_and_edges`
-//! （`#[test]` L6242，函数 L6243），累计 84 -> 85。
+//! （现 `#[test]` L6259，函数 L6260），累计 84 -> 85。
+//! - v0.2.625：`hedge_eligible` 的首字竞速对冲资格判定 `max_bytes > 0 && body_len <= max_bytes` 抽成纯函数
+//! `v625_hedge_size_eligible(max_bytes: usize, body_len: usize) -> bool`（定义 L394，调用 L415，位于
+//! `hedge_eligible`（定义 L413）内；上一轮 `v624_attempt_count_u8` 现定义 L385、调用 L128、单测函数现 L6260）；
+//! `max_bytes == 0` → false（关闭对冲），否则 `body_len <= max_bytes` 放行（含恰等与 `usize::MAX` 极值）；
+//! 纯 `usize` 比较，不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v625_hedge_size_eligible_branches_match_inline_and_edges`
+//! （`#[test]` L6282，函数 L6283），累计 85 -> 86。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -380,6 +387,15 @@ fn v624_attempt_count_u8(count: usize) -> u8 {
     count.clamp(1, u8::MAX as usize) as u8
 }
 
+/// v0.2.625：首字竞速对冲资格判定 `max_bytes > 0 && body_len <= max_bytes`（`hedge_eligible` 旧内联式）
+/// 抽成纯函数：`max_bytes == 0`（关闭对冲）→ false，否则请求体字节数 `body_len <= max_bytes` 才放行。
+/// 与旧内联式逐位一致（含 `usize::MAX` 极值、`body_len = 0`）；纯 `usize` 比较，不参与算术、
+/// 无溢出、无非有限值（NaN/Inf）路径。
+fn v625_hedge_size_eligible(max_bytes: usize, body_len: usize) -> bool {
+    // v0.2.625：上限为 0 关闭对冲，否则请求体不超过上限才合规。
+    max_bytes > 0 && body_len <= max_bytes
+}
+
 /// 选号失败（无候选 / 全池冷却 / 账号节流）时的终态类别。
 ///
 /// `picker::pick` 返回 `Err(PickError)` 时请求往往还没打到上游（或全池都在冷却/节流），
@@ -395,7 +411,8 @@ fn pick_error_kind(err: &gw_runtime::picker::PickError) -> ErrKind {
 
 /// 首字竞速对冲资格（P3）：`max_bytes == 0` 视为关闭；请求体超过上限直接放弃对冲（大包不打双份）。
 fn hedge_eligible(max_bytes: usize, body_len: usize) -> bool {
-    max_bytes > 0 && body_len <= max_bytes
+    // v0.2.625：资格判定走纯函数 v625_hedge_size_eligible（逐位一致）。
+    v625_hedge_size_eligible(max_bytes, body_len)
 }
 
 /// v0.2.546：算出本次请求最终生效的调度范围（与 relay_any 内原表达式同口径）：
@@ -6258,6 +6275,57 @@ mod tests {
         for count in [0usize, 1, 2, 3, 127, 254, 255, 256, 257, 100_000, usize::MAX - 1, usize::MAX] {
             let old = count.clamp(1, u8::MAX as usize) as u8;
             assert_eq!(v624_attempt_count_u8(count), old, "count={count}");
+        }
+    }
+
+    // ---- v0.2.625：对冲资格判定抽离 v625_hedge_size_eligible ----
+    #[test]
+    fn v625_hedge_size_eligible_branches_match_inline_and_edges() {
+        use super::v625_hedge_size_eligible;
+
+        // max_bytes == 0 关闭对冲。
+        assert!(!v625_hedge_size_eligible(0, 0));
+        assert!(!v625_hedge_size_eligible(0, 1024));
+        assert!(!v625_hedge_size_eligible(0, usize::MAX));
+        // 上限 > 0：body_len <= max_bytes 放行，恰等放行，超出拒绝。
+        assert!(v625_hedge_size_eligible(1, 0));
+        assert!(v625_hedge_size_eligible(1, 1));
+        assert!(!v625_hedge_size_eligible(1, 2));
+        assert!(v625_hedge_size_eligible(262_144, 0));
+        assert!(v625_hedge_size_eligible(262_144, 262_144));
+        assert!(!v625_hedge_size_eligible(262_144, 262_145));
+        // 极值。
+        assert!(v625_hedge_size_eligible(usize::MAX, 0));
+        assert!(v625_hedge_size_eligible(usize::MAX, usize::MAX - 1));
+        assert!(v625_hedge_size_eligible(usize::MAX, usize::MAX));
+        assert!(v625_hedge_size_eligible(usize::MAX - 1, usize::MAX - 1));
+        assert!(!v625_hedge_size_eligible(usize::MAX - 1, usize::MAX));
+        // 与旧内联式循环对照。
+        for &(max_bytes, body_len) in &[
+            (0usize, 0usize),
+            (0, 1),
+            (0, usize::MAX),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (1024, 0),
+            (1024, 1023),
+            (1024, 1024),
+            (1024, 1025),
+            (262_144, 262_144),
+            (262_144, 262_145),
+            (1_048_576, 1_048_576),
+            (1_048_576, 1_048_577),
+            (usize::MAX - 1, usize::MAX - 1),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ] {
+            let old = max_bytes > 0 && body_len <= max_bytes;
+            assert_eq!(
+                v625_hedge_size_eligible(max_bytes, body_len),
+                old,
+                "max_bytes={max_bytes} body_len={body_len}"
+            );
         }
     }
 }

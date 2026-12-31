@@ -1,11 +1,18 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.625：图表第一百二十九轮低风险打磨（复核 v0.2.624 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.624 未回退：v624_line_xtick_a（现 L5587）仍在原位、行为不变，调用表达式未变（现 L3640）；测试 v624_line_xtick_a_branches（现 #[test] L9766 / fn L9767）仍在原位；
+//! - 条形图（hbar）悬停整行柔光透明度抽成纯函数 v625_hbar_hover_glow_a（L5617，调用点 L1911，hbar 行悬停高亮带内），替换旧内联
+//!   `if dark { 0.14 * boost.min(1.15) } else { 0.09 }`：
+//!   浅色恒 0.09（0x3db8_51ec，不读取 boost）；深色先取 boost 上限 1.15、再乘 0.14（次序与旧内联一致）；
+//!   深色 boost 非有限、min 结果 / 乘积非有限回落底值 0.14（0x3e0f_5c29；旧式 NaN 透传进 pt::glow、+Inf 经 min 得 0.161）；浅色无浮点退化分支，逐位一致；
+//! - 新增测试 1 个 v625_hbar_hover_glow_a_branches（#[test] L9813 / fn L9814），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 113 -> 114。
 //! v0.2.624：图表第一百二十八轮低风险打磨（复核 v0.2.623 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
-//! - 复核 v0.2.623 未回退：v623_vbar_topcap_a（现 L5550）仍在原位、行为不变，调用表达式未变（现 L2567）；测试 v623_vbar_topcap_a_branches（现 #[test] L9678 / fn L9679）仍在原位；v622_vbar_dim_k（现 L5520）与调用 L2520、测试 #[test] L9637 / fn L9638 亦未变；
-//! - 折线图（line_frame）X 轴时间标签透明度抽成纯函数 v624_line_xtick_a（L5579，调用点 L3632，line_frame 标签绘制内），替换旧内联
+//! - 复核 v0.2.623 未回退：v623_vbar_topcap_a（现 L5558）仍在原位、行为不变，调用表达式未变（现 L2575）；测试 v623_vbar_topcap_a_branches（现 #[test] L9711 / fn L9712）仍在原位；v622_vbar_dim_k（现 L5528）与调用 L2528、测试 #[test] L9670 / fn L9671 亦未变；
+//! - 折线图（line_frame）X 轴时间标签透明度抽成纯函数 v624_line_xtick_a（L5587，调用点 L3640，line_frame 标签绘制内），替换旧内联
 //!   `if col.dark { 0.94 } else { (0.88 * dark_boost(col).min(1.1)).min(1.0) }`：
 //!   深色恒 0.94（不读取 boost）；浅色先取 boost 上限 1.1、再乘 0.88、最后取上限 1.0（次序与旧内联一致）；
 //!   浅色 boost 非有限、min 结果 / 乘积 / 取小非有限回落 0.85（旧式 NaN 透传进 pt::a、±Inf 溢出透明度）；深色无浮点输入不变；
-//! - 新增测试 1 个 v624_line_xtick_a_branches（#[test] L9733 / fn L9734），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 112 -> 113。
+//! - 新增测试 1 个 v624_line_xtick_a_branches（#[test] L9766 / fn L9767），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 112 -> 113。
 //! v0.2.623：图表第一百二十七轮低风险打磨（复核 v0.2.622 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.622 未回退：v622_vbar_dim_k（现 L5520）仍在原位、行为不变，调用表达式未变（现 L2520）；测试 v622_vbar_dim_k_branches（现 #[test] L9637 / fn L9638）仍在原位；v621_donut_glow_r（现 L5489）与调用 L3107、测试 #[test] L9546 / fn L9547 亦未变；
 //! - 柱状图（vbar）顶帽高光透明度抽成纯函数 v623_vbar_topcap_a（L5550，调用点 L2567，vbar 柱体绘制内），替换旧内联
@@ -1900,7 +1907,8 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             // 整行高亮带：左语义色刻度 + 淡染底（行色 / 强调色）+ 轨道整行柔光；深色按亮度分档微调 alpha。
             let boost = dark_boost(col);
             let hr = row_r.shrink2(Vec2::new(0.0, 1.0));
-            pt::glow(p, hr, 6, r.color, if dark { 0.14 * boost.min(1.15) } else { 0.09 }, 7);
+            // v0.2.625：悬停整行柔光透明度走纯函数 v625_hbar_hover_glow_a（常规有限输入逐位一致；非有限 / 溢出回落底值 0.14 深 / 0.09 浅）。
+            pt::glow(p, hr, 6, r.color, v625_hbar_hover_glow_a(dark, boost), 7);
             fill_box(p, hr, CornerRadius::same(5), pt::a(col.accent, if dark { 0.11 * boost } else { 0.065 }));
             fill_box(p, hr, CornerRadius::same(5), pt::a(r.color, if dark { 0.055 } else { 0.035 }));
             pt::top_hl(p, hr, 5, dark, 0.55);
@@ -5598,6 +5606,31 @@ fn v624_line_xtick_a(dark: bool, boost: f32) -> f32 {
     // v0.2.624：最后取上限 1.0，结果非有限回落 0.85。
     let a = p.min(1.0f32);
     if a.is_finite() { a } else { 0.85f32 }
+}
+
+/// v0.2.625：条形图（hbar）悬停整行柔光透明度（纯逻辑，便于非有限 / 溢出输入回归）——
+/// 深色 0.14 × min(boost, 1.15)、浅色恒 0.09（0x3db8_51ec，不读取 boost；先取小后乘，与旧内联
+/// `if dark { 0.14 * boost.min(1.15) } else { 0.09 }` 次序逐项一致）；
+/// boost 非有限、min 结果或乘积非有限回落底值（深 0.14 即 0x3e0f_5c29 / 浅 0.09 即 0x3db8_51ec）；
+/// 常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.0 / −0.0 / 1e-45 / MIN_POSITIVE /
+/// 0.5 / 0.75 / 1.15 / 2.0 / −1.0 / 1e38 / ±f32::MAX）与旧内联逐位一致。
+fn v625_hbar_hover_glow_a(dark: bool, boost: f32) -> f32 {
+    // v0.2.625：浅色恒 0.09，不读取 boost。
+    if !dark {
+        return 0.09f32;
+    }
+    // v0.2.625：深色 boost 非有限回落底值 0.14。
+    if !boost.is_finite() {
+        return 0.14f32;
+    }
+    // v0.2.625：先取 boost 上限 1.15，min 结果非有限回落 0.14。
+    let m = boost.min(1.15f32);
+    if !m.is_finite() {
+        return 0.14f32;
+    }
+    // v0.2.625：再乘 0.14，乘积非有限回落 0.14。
+    let a = 0.14f32 * m;
+    if a.is_finite() { a } else { 0.14f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9770,6 +9803,52 @@ mod tests {
             for dark in [false, true] {
                 let old = if dark { 0.94f32 } else { (0.88f32 * boost.min(1.1f32)).min(1.0f32) };
                 let got = v624_line_xtick_a(dark, boost);
+                assert!(got.is_finite());
+                assert_eq!(got.to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v625_hbar_hover_glow_a_branches() {
+        use super::v625_hbar_hover_glow_a;
+        // v625_hbar_hover_glow_a：旧内联 `if dark { 0.14 * boost.min(1.15) } else { 0.09 }`（numpy.float32 实算位型）；
+        // 浅色恒 0.09（0x3db8_51ec，不读 boost）；深色底值 0.14（0x3e0f_5c29）、上限 1.15 后乘积封顶 0.161（0x3e24_dd2f）；
+        // boost 0.0 → +0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000，min 保留负零）；1e-45 → +0.0（0x0000_0000）；
+        // MIN_POSITIVE → 0x0011_eb85；0.5 → 0x3d8f_5c29；0.75 → 0x3dd7_0a3e；1.0 → 0x3e0f_5c29；1.1 → 0x3e1d_b22d；
+        // 1.15 / 1.2 / 1.3 / 2.0 / 1e38 / MAX → 0x3e24_dd2f；−1.0 → 0xbe0f_5c29；f32::MIN → 0xfe0f_5c28。
+        assert_eq!(v625_hbar_hover_glow_a(false, 0.0).to_bits(), 0x3db8_51ec);
+        assert_eq!(v625_hbar_hover_glow_a(false, 1.0).to_bits(), 0x3db8_51ec);
+        assert_eq!(v625_hbar_hover_glow_a(false, 2.0).to_bits(), 0x3db8_51ec);
+        assert_eq!(v625_hbar_hover_glow_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v625_hbar_hover_glow_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1e-45).to_bits(), 0x0000_0000);
+        assert_eq!(v625_hbar_hover_glow_a(true, f32::MIN_POSITIVE).to_bits(), 0x0011_eb85);
+        assert_eq!(v625_hbar_hover_glow_a(true, 0.5).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v625_hbar_hover_glow_a(true, 0.75).to_bits(), 0x3dd7_0a3e);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1.0).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1.1).to_bits(), 0x3e1d_b22d);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1.15).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1.2).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1.3).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v625_hbar_hover_glow_a(true, 2.0).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v625_hbar_hover_glow_a(true, -1.0).to_bits(), 0xbe0f_5c29);
+        assert_eq!(v625_hbar_hover_glow_a(true, 1e38).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v625_hbar_hover_glow_a(true, f32::MAX).to_bits(), 0x3e24_dd2f);
+        assert_eq!(v625_hbar_hover_glow_a(true, f32::MIN).to_bits(), 0xfe0f_5c28);
+        // 非有限 boost（NaN / ±Inf）：浅色仍恒 0.09（0x3db8_51ec），深色回落底值 0.14（0x3e0f_5c29）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v625_hbar_hover_glow_a(false, v).to_bits(), 0x3db8_51ec);
+            assert_eq!(v625_hbar_hover_glow_a(true, v).to_bits(), 0x3e0f_5c29);
+        }
+        // 循环对照旧内联：boost ∈ [0.0, 2.0] 步进 0.05（41 档）× dark false / true，逐位一致且恒有限。
+        let mut i = 0u32;
+        while i <= 40 {
+            let boost = i as f32 * 0.05f32;
+            for dark in [false, true] {
+                let old = if dark { 0.14f32 * boost.min(1.15f32) } else { 0.09f32 };
+                let got = v625_hbar_hover_glow_a(dark, boost);
                 assert!(got.is_finite());
                 assert_eq!(got.to_bits(), old.to_bits());
             }
