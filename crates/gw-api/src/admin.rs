@@ -102,6 +102,14 @@
 //! 纯 `usize` 饱和加法与比较，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v626_logs_scan_lines_cap_matches_inline_saturates_and_clamps`
 //! （`#[test]` L10979，函数 L10980），测试数 92 -> 93。
+//! - v0.2.627：`session` 的 Host 头主机名归一
+//! `host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).trim_start_matches('[').trim_end_matches(']')`
+//! 抽成纯函数 `v627_host_name_for_loopback(host: &str) -> &str`（定义 L529，调用 L154，位于 `session`（定义 L148）内；
+//! 上一轮 `v626_logs_scan_lines_cap` 现定义 L516，调用 L1373，单测函数现 L10998）；
+//! 按最后一个 `:` 截断（无 `:` 原样）、再剥首尾所有 `[` / `]`（不只一层）；空串、无冒号、`[::1]:8787` → `::1`、
+//! 全角冒号/中文不切、不 trim、不折叠大小写；纯 `&str` 切片借用，无算术、无溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v627_host_name_for_loopback_matches_inline_and_edges`
+//! （`#[test]` L11030，函数 L11031），测试数 93 -> 94。
 
 use std::collections::HashMap;
 
@@ -142,12 +150,8 @@ pub async fn session(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let host_name = host
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host)
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    // v0.2.627：主机名归一走纯函数 v627_host_name_for_loopback（逐位一致）。
+    let host_name = v627_host_name_for_loopback(host);
     if !matches!(host_name, "127.0.0.1" | "localhost" | "::1") {
         return api_error(
             StatusCode::FORBIDDEN,
@@ -515,6 +519,20 @@ fn v626_logs_scan_lines_cap(offset: usize, limit: usize) -> usize {
         .saturating_add(limit)
         .saturating_add(LOG_FILTER_HEADROOM)
         .min(LOG_TAIL_MAX_LINES)
+}
+
+/// v0.2.627：`session` 的 Host 头主机名归一
+/// `host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).trim_start_matches('[').trim_end_matches(']')`
+/// 抽成纯函数：按最后一个 `:` 截出主机部分（无 `:` 原样），再剥掉首尾所有 `[` / `]`（不只一层）。
+/// 空串 → 空串；`localhost:8787` → `localhost`；`[::1]:8787` → `::1`；`[::1]` / `::1` → `:`（旧式同结果）；
+/// 全角冒号 / 中文不切；不 trim、不折叠大小写；纯 `&str` 切片借用，与旧内联式逐位一致，无算术溢出、无非有限值路径。
+fn v627_host_name_for_loopback(host: &str) -> &str {
+    // v0.2.627：先按最后一个冒号截主机，再剥首尾方括号。
+    host.rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
 }
 
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
@@ -11005,6 +11023,60 @@ mod tests {
                     .min(LOG_TAIL_MAX_LINES);
                 assert_eq!(v626_logs_scan_lines_cap(off, lim), old, "off={off} lim={lim}");
             }
+        }
+    }
+
+    // ---- v0.2.627：Host 头主机名归一抽离 v627_host_name_for_loopback ----
+    #[test]
+    fn v627_host_name_for_loopback_matches_inline_and_edges() {
+        use super::v627_host_name_for_loopback;
+
+        // 常规：端口截断、无端口原样、IPv6 去方括号。
+        assert_eq!(v627_host_name_for_loopback(""), "");
+        assert_eq!(v627_host_name_for_loopback("localhost"), "localhost");
+        assert_eq!(v627_host_name_for_loopback("localhost:8787"), "localhost");
+        assert_eq!(v627_host_name_for_loopback("127.0.0.1:8787"), "127.0.0.1");
+        assert_eq!(v627_host_name_for_loopback("[::1]:8787"), "::1");
+        // 边界：仅方括号 / 裸 IPv6 按最后冒号截断后仅剩单个冒号（旧式同结果）。
+        assert_eq!(v627_host_name_for_loopback("[::1]"), ":");
+        assert_eq!(v627_host_name_for_loopback("::1"), ":");
+        // 多层方括号全剥、多冒号取最后一段。
+        assert_eq!(v627_host_name_for_loopback("[localhost]:80"), "localhost");
+        assert_eq!(v627_host_name_for_loopback("[[[host]]]:80"), "host");
+        assert_eq!(v627_host_name_for_loopback("a:b:c"), "a:b");
+        assert_eq!(v627_host_name_for_loopback("["), "");
+        assert_eq!(v627_host_name_for_loopback("]"), "");
+        // 全角冒号 / 中文 / 空白 / 大小写均不切、不 trim、不折叠。
+        assert_eq!(v627_host_name_for_loopback("localhost\u{ff1a}80"), "localhost\u{ff1a}80");
+        assert_eq!(v627_host_name_for_loopback("\u{4e2d}\u{6587}:80"), "\u{4e2d}\u{6587}");
+        assert_eq!(v627_host_name_for_loopback(" localhost:80"), " localhost");
+        assert_eq!(v627_host_name_for_loopback("LOCALHOST:80"), "LOCALHOST");
+        // 逐例对照旧内联公式。
+        for host in [
+            "",
+            "localhost",
+            "localhost:8787",
+            "127.0.0.1:8787",
+            "[::1]:8787",
+            "[::1]",
+            "::1",
+            "[localhost]:80",
+            "[[[host]]]:80",
+            "a:b:c",
+            "[",
+            "]",
+            "localhost\u{ff1a}80",
+            "\u{4e2d}\u{6587}:80",
+            " localhost:80",
+            "LOCALHOST:80",
+        ] {
+            let old = host
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(host)
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            assert_eq!(v627_host_name_for_loopback(host), old, "host={host:?}");
         }
     }
 }

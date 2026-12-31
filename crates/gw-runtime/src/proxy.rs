@@ -107,6 +107,12 @@
 //! 取首个 `/` 或 `?` 之前的切片（`"a/b?c"` → `"a"`，无分隔符原样返回，首字符即分隔符 → `""`）；
 //! 纯 `&str` 查找 + 子串借用，不 trim、不折叠大小写、无算术、无溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v626_host_authority_matches_inline_and_edges`（`#[test]` L4087，函数 L4088），累计 42 -> 43。
+//! - v0.2.627：`ProxyPool::refresh` 的拉取源协议判定 `if name.contains("socks5") { "socks5" } else { "http" }`
+//! 抽成纯函数 `v627_source_scheme(name: &str) -> &'static str`（定义 L1484，调用 L453，位于 `refresh`（定义 L441）内；
+//! 上一轮 `v626_host_authority` 现定义 L1475，调用 L1068，单测函数现 L4104）；
+//! 名字包含精确小写子串 `"socks5"` → `"socks5"`，其余（空串、`"SOCKS5"` 大写、`"socks"`、前后带空白、全角字符、非 ASCII）→ `"http"`；
+//! 纯 `&str` 子串包含判断 + 静态字面量返回，不 trim、不折叠大小写，无算术溢出、无非有限值路径，与旧内联式逐位一致；
+//! 新增单测 `v627_source_scheme_matches_inline_and_edges`（`#[test]` L4151，函数 L4152），累计 43 -> 44。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -443,11 +449,8 @@ impl ProxyPool {
                 Ok(Ok(resp)) => match resp.text().await {
                     Err(e) => health.push(((*name).to_string(), 0, e.to_string())),
                     Ok(text) => {
-                        let scheme = if name.contains("socks5") {
-                            "socks5"
-                        } else {
-                            "http"
-                        };
+                        // v0.2.627：协议判定走纯函数 v627_source_scheme（逐位一致）。
+                        let scheme = v627_source_scheme(name);
                         // 源自称中国 → 先按 cn 落库；真实归属由 verify 的出口探测覆盖。
                         // v0.2.625：地域提示判定走纯函数 v625_source_hint_region（逐位一致）。
                         let hint_region = v625_source_hint_region(name);
@@ -1472,6 +1475,19 @@ fn v625_source_hint_region(name: &str) -> &'static str {
 fn v626_host_authority(rest: &str) -> &str {
     // v0.2.626：截到首个 '/' 或 '?' 之前，无分隔符返回整个 rest。
     rest.split(['/', '?']).next().unwrap_or(rest)
+}
+
+/// v0.2.627：`ProxyPool::refresh` 的拉取源协议判定 `if name.contains("socks5") { "socks5" } else { "http" }`
+/// 抽成纯函数：名字包含精确小写子串 `"socks5"` → `"socks5"`，其余（含空串、`"SOCKS5"`、`"socks"`、
+/// 前后带空白、全角字符、非 ASCII）→ `"http"`。与旧内联式逐位一致；纯 `&str` 子串判断 + 静态字面量返回，
+/// 不 trim、不折叠大小写，无算术溢出、无非有限值（NaN/Inf）路径。
+fn v627_source_scheme(name: &str) -> &'static str {
+    // v0.2.627：名字含小写 socks5 子串按 socks5 落库，否则 http。
+    if name.contains("socks5") {
+        "socks5"
+    } else {
+        "http"
+    }
 }
 
 fn now_secs() -> u64 {
@@ -4128,6 +4144,48 @@ mod tests {
         ] {
             let old = rest.split(['/', '?']).next().unwrap_or(rest);
             assert_eq!(v626_host_authority(rest), old, "rest={rest:?}");
+        }
+    }
+
+    // ---- v0.2.627：拉取源协议判定抽离 v627_source_scheme ----
+    #[test]
+    fn v627_source_scheme_matches_inline_and_edges() {
+        use super::v627_source_scheme;
+
+        // 常规：含小写 socks5 子串 -> socks5，其余 -> http。
+        assert_eq!(v627_source_scheme(""), "http");
+        assert_eq!(v627_source_scheme("socks5"), "socks5");
+        assert_eq!(v627_source_scheme("socks5-cn"), "socks5");
+        assert_eq!(v627_source_scheme("proxysocks5free"), "socks5");
+        assert_eq!(v627_source_scheme("http-cn"), "http");
+        assert_eq!(v627_source_scheme("-socks5-"), "socks5");
+        // 边界：大写 / socks / 空白 / 全角 / 非 ASCII / 拆字均不命中。
+        assert_eq!(v627_source_scheme("SOCKS5"), "http");
+        assert_eq!(v627_source_scheme(" socks5 "), "socks5");
+        assert_eq!(v627_source_scheme("socks"), "http");
+        assert_eq!(v627_source_scheme("sock s5"), "http");
+        assert_eq!(
+            v627_source_scheme("\u{ff53}\u{ff4f}\u{ff43}\u{ff4b}\u{ff53}\u{ff15}"),
+            "http"
+        );
+        assert_eq!(v627_source_scheme("\u{56fd}\u{5185}socks5\u{6e90}"), "socks5");
+        // 逐例对照旧内联公式。
+        for name in [
+            "",
+            "socks5",
+            "socks5-cn",
+            "proxysocks5free",
+            "http-cn",
+            "-socks5-",
+            "SOCKS5",
+            " socks5 ",
+            "socks",
+            "sock s5",
+            "\u{ff53}\u{ff4f}\u{ff43}\u{ff4b}\u{ff53}\u{ff15}",
+            "\u{56fd}\u{5185}socks5\u{6e90}",
+        ] {
+            let old = if name.contains("socks5") { "socks5" } else { "http" };
+            assert_eq!(v627_source_scheme(name), old, "name={name:?}");
         }
     }
 }

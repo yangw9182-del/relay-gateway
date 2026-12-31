@@ -90,6 +90,15 @@
 //! 纯 `usize` 饱和加 + `u8::MAX` 钳位 + 饱和收窄，不溢出、无 panic、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v626_attempt_u8_1based_matches_inline_saturates_and_edges`
 //! （`#[test]` L6350，函数 L6351），测试数 86 -> 87。
+//! - v0.2.627：`bearer` 的 Authorization scheme 剥离循环
+//! `while s.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"bearer ")) { s = &s[7..]; }`
+//! 抽成纯函数 `v627_strip_bearer_prefixes(s: &str) -> &str`（定义 L523，调用 L543，位于 `bearer`（定义 L537）内；
+//! 上一轮 `v626_attempt_u8_1based` 现定义 L420，调用 L139，单测函数现 L6374）；
+//! 循环剥掉所有完整、ASCII 忽略大小写的 `"bearer "`（后跟空格）前缀并返回剩余切片：空串/无前缀原样，
+//! `"Bearer Bearer abc"` → `"abc"`，`"bearer "` → `""`，末尾无空格 `"Bearer"`/`"Bearer\tabc"`、全角 `ｂｅａｒｅｒ`、
+//! 非 ASCII `béarer`、前导空白均不剥（不 trim）；纯 `&str` 字节前缀比较 + 切片借用，与旧内联 while 循环逐位一致，
+//! 无算术溢出、无非有限值路径；新增单测 `v627_strip_bearer_prefixes_matches_inline_and_edges`
+//! （`#[test]` L6400，函数 L6401），测试数 87 -> 88。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -505,19 +514,33 @@ fn ledger_extra(
     v
 }
 
+/// v0.2.627：`bearer` 的 Authorization scheme 剥离循环
+/// `while s.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"bearer ")) { s = &s[7..]; }`
+/// 抽成纯函数：循环剥掉所有完整、ASCII 忽略大小写的 `"bearer "` 前缀并返回剩余切片。
+/// 空串 / 无前缀原样返回；`"Bearer Bearer abc"` → `"abc"`；`"bearer "` → `""`；
+/// 末尾无空格（`"Bearer"` / `"Bearer\tabc"`）、全角 `ｂｅａｒｅｒ`、非 ASCII、前导空白均不剥（不 trim）。
+/// 纯 `&str` 字节前缀比较 + 切片借用，与旧内联 while 循环逐位一致，无算术溢出、无非有限值路径。
+fn v627_strip_bearer_prefixes(s: &str) -> &str {
+    // v0.2.627：循环剥掉大小写不敏感的 "bearer " 前缀。
+    let mut s = s;
+    while s
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+    {
+        s = &s[7..];
+    }
+    s
+}
+
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
 pub fn bearer(headers: &HeaderMap) -> String {
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         // v0.2.552：scheme 按 ASCII 大小写不敏感剥离（兼容 `BEARER`/`bEaReR`），
         // 仅剥离完整 `bearer `（后跟空格），其余文本逐字节保持原样。
-        let mut s = auth.trim();
-        while s
-            .as_bytes()
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
-        {
-            s = &s[7..];
-        }
+        let s = auth.trim();
+        // v0.2.627：scheme 剥离循环走纯函数 v627_strip_bearer_prefixes（逐位一致）。
+        let s = v627_strip_bearer_prefixes(s);
         let trimmed = s.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -6370,6 +6393,68 @@ mod tests {
         for attempt in [0usize, 1, 2, 127, 253, 254, 255, 256, 1_000, usize::MAX - 1, usize::MAX] {
             let old = attempt.saturating_add(1).min(u8::MAX as usize) as u8;
             assert_eq!(v626_attempt_u8_1based(attempt), old, "attempt={attempt}");
+        }
+    }
+
+    // ---- v0.2.627：Authorization scheme 剥离循环抽离 v627_strip_bearer_prefixes ----
+    #[test]
+    fn v627_strip_bearer_prefixes_matches_inline_and_edges() {
+        use super::v627_strip_bearer_prefixes;
+
+        // 常规：空串 / 无前缀原样，单个前缀大小写不敏感剥离。
+        assert_eq!(v627_strip_bearer_prefixes(""), "");
+        assert_eq!(v627_strip_bearer_prefixes("token"), "token");
+        assert_eq!(v627_strip_bearer_prefixes("Bearer abc"), "abc");
+        assert_eq!(v627_strip_bearer_prefixes("bearer abc"), "abc");
+        assert_eq!(v627_strip_bearer_prefixes("BEARER abc"), "abc");
+        // 边界：双空格保留一个、多重前缀循环剥净、仅前缀得空串。
+        assert_eq!(v627_strip_bearer_prefixes("bEaReR  abc"), " abc");
+        assert_eq!(v627_strip_bearer_prefixes("Bearer Bearer abc"), "abc");
+        assert_eq!(v627_strip_bearer_prefixes("Bearer bearer BEARER x"), "x");
+        assert_eq!(v627_strip_bearer_prefixes("bearer "), "");
+        assert_eq!(v627_strip_bearer_prefixes("bearer bearer "), "");
+        // 末尾无空格 / 制表符 / 前导空白均不剥（不 trim）。
+        assert_eq!(v627_strip_bearer_prefixes("Bearer"), "Bearer");
+        assert_eq!(v627_strip_bearer_prefixes("Bearer\tabc"), "Bearer\tabc");
+        assert_eq!(v627_strip_bearer_prefixes("  bearer abc"), "  bearer abc");
+        // 全角 / 非 ASCII / 前导中文不剥。
+        assert_eq!(
+            v627_strip_bearer_prefixes("\u{ff42}\u{ff45}\u{ff41}\u{ff52}\u{ff45}\u{ff52} abc"),
+            "\u{ff42}\u{ff45}\u{ff41}\u{ff52}\u{ff45}\u{ff52} abc"
+        );
+        assert_eq!(v627_strip_bearer_prefixes("b\u{e9}arer x"), "b\u{e9}arer x");
+        assert_eq!(
+            v627_strip_bearer_prefixes("\u{4e2d}\u{6587}Bearer abc"),
+            "\u{4e2d}\u{6587}Bearer abc"
+        );
+        // 逐例对照旧内联 while 循环公式。
+        for raw in [
+            "",
+            "token",
+            "Bearer abc",
+            "bearer abc",
+            "BEARER abc",
+            "bEaReR  abc",
+            "Bearer Bearer abc",
+            "bearer ",
+            "bearer bearer ",
+            "Bearer",
+            "Bearer\tabc",
+            "  bearer abc",
+            "\u{ff42}\u{ff45}\u{ff41}\u{ff52}\u{ff45}\u{ff52} abc",
+            "b\u{e9}arer x",
+            "\u{4e2d}\u{6587}Bearer abc",
+            "Bearer bearer BEARER x",
+        ] {
+            let mut old = raw;
+            while old
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            {
+                old = &old[7..];
+            }
+            assert_eq!(v627_strip_bearer_prefixes(raw), old, "raw={raw:?}");
         }
     }
 }

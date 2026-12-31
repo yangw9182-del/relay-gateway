@@ -1,4 +1,11 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.627：图表第一百三十一轮低风险打磨（复核 v0.2.626 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.626 未回退：v626_connect_bullet_a（现 L3363）仍在原位、行为不变，调用表达式未变（现 L5179）；测试 v626_connect_bullet_a_branches（现 #[test] L9206 / fn L9207）仍在原位；v625_ops_hover_bar_a（现 L3356）与调用 L5415、测试 #[test] L9185 / fn L9186 亦未变；
+//! - connect 行双按钮顶部高光白透明度抽成纯函数 v627_connect_btn_top_hi_a（L3371，调用点 L5280，connect 行按钮顶部高光 hline 内），替换旧内联
+//!   `if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 }`（u8，用于 Color32::from_white_alpha）：
+//!   悬停深 30、悬停浅 96、常态深 14、常态浅 52（按 hover × dark 选取，与旧内联逐位一致）；
+//!   无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+//! - 新增测试 1 个 v627_connect_btn_top_hi_a_branches（#[test] L9227 / fn L9228），覆盖四组合取值、旧内联循环对照与重复调用稳定性；测试数 111 -> 112。
 //! v0.2.626：图表第一百三十轮低风险打磨（复核 v0.2.625 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.625 未回退：v625_ops_hover_bar_a（现 L3349）仍在原位、行为不变，调用表达式未变（现 L5393）；测试 v625_ops_hover_bar_a_branches（现 #[test] L9163 / fn L9164）仍在原位；
 //! - 客户端接入凭证（connect）行标签左侧强调刻度透明度抽成纯函数 v626_connect_bullet_a（L3356，调用点 L5158，connect 行标签刻度内），替换旧内联
@@ -3357,6 +3364,20 @@ fn v626_connect_bullet_a(dark: bool) -> f32 {
     if dark { 0.72f32 } else { 0.62f32 }
 }
 
+/// v0.2.627：connect 行双按钮顶部高光白透明度（纯逻辑，便于单测）——
+/// 悬停深 30 / 悬停浅 96 / 常态深 14 / 常态浅 52（与旧内联
+/// `if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 }` 逐位一致，u8 常量用于 Color32::from_white_alpha）；
+/// 无浮点输入、无退化分支；对照旧内联上下文推断为 u8 字面量（from_white_alpha 形参 u8）。
+fn v627_connect_btn_top_hi_a(hov: bool, dark: bool) -> u8 {
+    if hov {
+        if dark { 30u8 } else { 96u8 }
+    } else if dark {
+        14u8
+    } else {
+        52u8
+    }
+}
+
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5255,7 +5276,8 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         p.hline(
             egui::Rangef::new(br.min.x + 8.0, br.max.x - 8.0),
             br.min.y + 1.0,
-            Stroke::new(1.0, Color32::from_white_alpha(if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 })),
+            // v0.2.627：按钮顶部高光白透明度走纯函数 v627_connect_btn_top_hi_a（无浮点输入、无退化分支，恒逐位一致）。
+            Stroke::new(1.0, Color32::from_white_alpha(v627_connect_btn_top_hi_a(hov, dark))),
         );
         let bf = pt::bold_font(11.4);
         // v0.2.518：窄按钮下标签按「按钮宽 − 图标 16px − 左右各 4px」fit_text 截断，不再溢出按钮左右缘。
@@ -9199,6 +9221,33 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(v626_connect_bullet_a(true).to_bits(), 0x3f38_51ec);
             assert_eq!(v626_connect_bullet_a(false).to_bits(), 0x3f1e_b852);
+        }
+    }
+
+    #[test]
+    fn v627_connect_btn_top_hi_a_branches() {
+        use super::v627_connect_btn_top_hi_a;
+        // v627_connect_btn_top_hi_a：旧内联 `if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 }`（u8）；
+        // 悬停深 30、悬停浅 96、常态深 14、常态浅 52；无浮点输入、无退化分支。
+        assert_eq!(v627_connect_btn_top_hi_a(true, true), 30u8);
+        assert_eq!(v627_connect_btn_top_hi_a(true, false), 96u8);
+        assert_eq!(v627_connect_btn_top_hi_a(false, true), 14u8);
+        assert_eq!(v627_connect_btn_top_hi_a(false, false), 52u8);
+        // 循环对照旧内联：hov / dark 四组合逐位一致，且均落在 u8 合法范围内。
+        for hov in [false, true] {
+            for dark in [false, true] {
+                let old: u8 = if hov { if dark { 30 } else { 96 } } else if dark { 14 } else { 52 };
+                let got = v627_connect_btn_top_hi_a(hov, dark);
+                assert_eq!(got, old);
+                assert_eq!(got.to_le_bytes(), old.to_le_bytes());
+            }
+        }
+        // 重复调用稳定：同一状态多次取值不变。
+        for _ in 0..3 {
+            assert_eq!(v627_connect_btn_top_hi_a(true, true), 30u8);
+            assert_eq!(v627_connect_btn_top_hi_a(true, false), 96u8);
+            assert_eq!(v627_connect_btn_top_hi_a(false, true), 14u8);
+            assert_eq!(v627_connect_btn_top_hi_a(false, false), 52u8);
         }
     }
 }

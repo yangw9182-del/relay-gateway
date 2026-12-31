@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.627：图表第一百三十一轮低风险打磨（复核 v0.2.626 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 复核 v0.2.626 未回退：v626_line_peak_dash_a（现 L5658）仍在原位、行为不变，调用表达式未变（现 L3884）；测试 v626_line_peak_dash_a_branches（现 #[test] L9925 / fn L9926）仍在原位；v625_hbar_hover_glow_a（现 L5633）与调用 L1925、测试 #[test] L9879 / fn L9880 亦未变；
+//! - 双线视图峰值参照竖向虚线透明度抽成纯函数 v627_line_peak_dash_a（L5683，调用点 L4097，line_chart_impl 峰值参考线内），替换旧内联
+//!   `if dark { 0.44 * dark_boost(col).min(1.15) } else { 0.38 }`：
+//!   浅色恒 0.38（0x3ec2_8f5c，不读取 boost）；深色先取 boost 上限 1.15、再乘 0.44（次序与旧内联一致）；
+//!   深色 boost 非有限、min 结果 / 乘积非有限回落底值 0.44（0x3ee1_47ae；旧式 NaN 透传进 pt::a、+Inf 经 min 得 0.506）；浅色无浮点退化分支，逐位一致；
+//! - 新增测试 1 个 v627_line_peak_dash_a_branches（#[test] L9972 / fn L9973），覆盖常规、±0.0、极值、非有限回落与旧内联循环对照；测试数 115 -> 116。
 //! v0.2.626：图表第一百三十轮低风险打磨（复核 v0.2.625 无回归；本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 复核 v0.2.625 未回退：v625_hbar_hover_glow_a（现 L5625）仍在原位、行为不变，调用表达式未变（现 L1918）；测试 v625_hbar_hover_glow_a_branches（现 #[test] L9846 / fn L9847）仍在原位；v624_line_xtick_a（现 L5595）与调用 L3647、测试 #[test] L9799 / fn L9800 亦未变；
 //! - 折线图（单线 area fill）峰值参考竖向虚线透明度抽成纯函数 v626_line_peak_dash_a（L5650，调用点 L3877，line_chart_impl 峰值参考线内），替换旧内联
@@ -4086,7 +4093,8 @@ fn line_chart2_impl(
             if let Some(pi) = pi {
                 let px = x_of(pi);
                 let pcol = pt::mix(okc, Color32::WHITE, if dark { 0.18 } else { 0.04 });
-                v_dash(p, px, plot.min.y + 15.0, plot.max.y, pt::a(pcol, if dark { 0.44 * dark_boost(col).min(1.15) } else { 0.38 }), 3.0, 3.5);
+                // v0.2.627：双线视图峰值参照竖向虚线透明度走纯函数 v627_line_peak_dash_a（常规有限输入逐位一致；非有限 / 溢出回落底值 0.44 深 / 0.38 浅）。
+                v_dash(p, px, plot.min.y + 15.0, plot.max.y, pt::a(pcol, v627_line_peak_dash_a(dark, dark_boost(col))), 3.0, 3.5);
                 // 峰值桶底标高亮小三角
                 let tri = vec![
                     Pos2::new(px, plot.max.y - 1.0),
@@ -5664,6 +5672,31 @@ fn v626_line_peak_dash_a(dark: bool, boost: f32) -> f32 {
     // v0.2.626：再乘 0.46，乘积非有限回落 0.46。
     let a = 0.46f32 * m;
     if a.is_finite() { a } else { 0.46f32 }
+}
+
+/// v0.2.627：双线视图峰值参照竖向虚线透明度（纯逻辑，便于非有限 / 溢出输入回归）——
+/// 深色 0.44 × min(boost, 1.15)、浅色恒 0.38（0x3ec2_8f5c，不读取 boost；先取小后乘，与旧内联
+/// `if dark { 0.44 * dark_boost(col).min(1.15) } else { 0.38 }` 次序逐项一致）；
+/// boost 非有限、min 结果或乘积非有限回落底值（深 0.44 即 0x3ee1_47ae / 浅 0.38 即 0x3ec2_8f5c）；
+/// 常规有限 boost（含 dark_boost 四档 1.0 / 1.1 / 1.2 / 1.3 与 0.0 / −0.0 / 1e-45 / MIN_POSITIVE / 0.25 / 0.5 /
+/// 0.75 / 1.15 / 2.0 / −1.0 / 1e38 / ±f32::MAX）与旧内联逐位一致。
+fn v627_line_peak_dash_a(dark: bool, boost: f32) -> f32 {
+    // v0.2.627：浅色恒 0.38，不读取 boost。
+    if !dark {
+        return 0.38f32;
+    }
+    // v0.2.627：深色 boost 非有限回落底值 0.44。
+    if !boost.is_finite() {
+        return 0.44f32;
+    }
+    // v0.2.627：先取 boost 上限 1.15，min 结果非有限回落 0.44。
+    let m = boost.min(1.15f32);
+    if !m.is_finite() {
+        return 0.44f32;
+    }
+    // v0.2.627：再乘 0.44，乘积非有限回落 0.44。
+    let a = 0.44f32 * m;
+    if a.is_finite() { a } else { 0.44f32 }
 }
 
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
@@ -9929,6 +9962,53 @@ mod tests {
             for dark in [false, true] {
                 let old = if dark { 0.46f32 * boost.min(1.15f32) } else { 0.40f32 };
                 let got = v626_line_peak_dash_a(dark, boost);
+                assert!(got.is_finite());
+                assert_eq!(got.to_bits(), old.to_bits());
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn v627_line_peak_dash_a_branches() {
+        use super::v627_line_peak_dash_a;
+        // v627_line_peak_dash_a：旧内联 `if dark { 0.44 * dark_boost(col).min(1.15) } else { 0.38 }`（numpy.float32 实算位型）；
+        // 浅色恒 0.38（0x3ec2_8f5c，不读 boost）；深色底值 0.44（0x3ee1_47ae）、上限 1.15 后乘积封顶 0.506（0x3f01_8937）；
+        // boost 0.0 → +0.0（0x0000_0000）；−0.0 → −0.0（0x8000_0000，min 保留负零）；1e-45 → +0.0（0x0000_0000）；
+        // MIN_POSITIVE → 0x0038_51ec；0.25 → 0x3de1_47ae；0.5 → 0x3e61_47ae；0.75 → 0x3ea8_f5c2；1.0 → 0x3ee1_47ae；
+        // 1.1 → 0x3ef7_ced9；1.15 / 1.2 / 1.3 / 2.0 / 1e38 / MAX → 0x3f01_8937；−1.0 → 0xbee1_47ae；f32::MIN → 0xfee1_47ad。
+        assert_eq!(v627_line_peak_dash_a(false, 0.0).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v627_line_peak_dash_a(false, 1.0).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v627_line_peak_dash_a(false, 2.0).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v627_line_peak_dash_a(true, 0.0).to_bits(), 0x0000_0000);
+        assert_eq!(v627_line_peak_dash_a(true, -0.0).to_bits(), 0x8000_0000);
+        assert_eq!(v627_line_peak_dash_a(true, 1e-45).to_bits(), 0x0000_0000);
+        assert_eq!(v627_line_peak_dash_a(true, f32::MIN_POSITIVE).to_bits(), 0x0038_51ec);
+        assert_eq!(v627_line_peak_dash_a(true, 0.25).to_bits(), 0x3de1_47ae);
+        assert_eq!(v627_line_peak_dash_a(true, 0.5).to_bits(), 0x3e61_47ae);
+        assert_eq!(v627_line_peak_dash_a(true, 0.75).to_bits(), 0x3ea8_f5c2);
+        assert_eq!(v627_line_peak_dash_a(true, 1.0).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v627_line_peak_dash_a(true, 1.1).to_bits(), 0x3ef7_ced9);
+        assert_eq!(v627_line_peak_dash_a(true, 1.15).to_bits(), 0x3f01_8937);
+        assert_eq!(v627_line_peak_dash_a(true, 1.2).to_bits(), 0x3f01_8937);
+        assert_eq!(v627_line_peak_dash_a(true, 1.3).to_bits(), 0x3f01_8937);
+        assert_eq!(v627_line_peak_dash_a(true, 2.0).to_bits(), 0x3f01_8937);
+        assert_eq!(v627_line_peak_dash_a(true, -1.0).to_bits(), 0xbee1_47ae);
+        assert_eq!(v627_line_peak_dash_a(true, 1e38).to_bits(), 0x3f01_8937);
+        assert_eq!(v627_line_peak_dash_a(true, f32::MAX).to_bits(), 0x3f01_8937);
+        assert_eq!(v627_line_peak_dash_a(true, f32::MIN).to_bits(), 0xfee1_47ad);
+        // 非有限 boost（NaN / ±Inf）：浅色仍恒 0.38（0x3ec2_8f5c），深色回落底值 0.44（0x3ee1_47ae）。
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(v627_line_peak_dash_a(false, v).to_bits(), 0x3ec2_8f5c);
+            assert_eq!(v627_line_peak_dash_a(true, v).to_bits(), 0x3ee1_47ae);
+        }
+        // 循环对照旧内联：boost ∈ [0.0, 2.0] 步进 0.05（41 档）× dark false / true，逐位一致且恒有限。
+        let mut i = 0u32;
+        while i <= 40 {
+            let boost = i as f32 * 0.05f32;
+            for dark in [false, true] {
+                let old = if dark { 0.44f32 * boost.min(1.15f32) } else { 0.38f32 };
+                let got = v627_line_peak_dash_a(dark, boost);
                 assert!(got.is_finite());
                 assert_eq!(got.to_bits(), old.to_bits());
             }

@@ -73,6 +73,13 @@
 //! 纯 `u64` 饱和加 + `Option` 包装，不溢出、无 panic、无非有限值路径，与旧内联闭包逐位一致；
 //! 新增单测 `v626_counter_inc1_matches_inline_saturates_and_edges`
 //! （`#[test]` L3013，函数 L3014），测试数 55 -> 56。
+//! - v0.2.627：`saturating_inc` 的 `u32` 原子计数饱和自增步 `prev.saturating_add(1)` 抽成纯函数
+//! `v627_u32_sat_inc(prev: u32) -> u32`（定义 L291，调用 L1157，位于 `saturating_inc`（定义 L1153）内；
+//! 上一轮 `v626_counter_inc1` 现定义 L283，调用 L590、L607，单测函数现 L3030）；
+//! `0` → 1，`1..=u32::MAX - 1` 原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`、不回绕；
+//! 纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径，与旧内联表达式逐位一致；
+//! 新增单测 `v627_u32_sat_inc_matches_inline_saturates_and_edges`
+//! （`#[test]` L3051，函数 L3052），测试数 56 -> 57。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -276,6 +283,14 @@ fn v625_series_window_from(bucket: u64, minutes: u64) -> u64 {
 fn v626_counter_inc1(v: u64) -> Option<u64> {
     // v0.2.626：饱和加 1 后包回 Some，供 try_update 回写。
     Some(v.saturating_add(1))
+}
+
+/// v0.2.627：`saturating_inc` 的 `u32` 原子计数饱和自增步 `prev.saturating_add(1)` 抽成纯函数。
+/// `0` → 1，`1..=u32::MAX - 1` 原值加 1，`u32::MAX` 饱和仍为 `u32::MAX`（不回绕）；
+/// 与旧内联表达式逐位一致；纯 `u32` 饱和加，不溢出、不 panic、无非有限值（NaN/Inf）路径。
+fn v627_u32_sat_inc(prev: u32) -> u32 {
+    // v0.2.627：饱和加 1，u32::MAX 保持不变。
+    prev.saturating_add(1)
 }
 
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
@@ -1138,7 +1153,8 @@ impl State {
 fn saturating_inc(c: &AtomicU32) -> u32 {
     let mut prev = c.load(Ordering::Relaxed);
     loop {
-        let next = prev.saturating_add(1);
+        // v0.2.627：饱和自增步走纯函数 v627_u32_sat_inc（逐位一致）。
+        let next = v627_u32_sat_inc(prev);
         match c.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
             Err(actual) => prev = actual,
@@ -3028,6 +3044,27 @@ mod tests {
         for v in [0u64, 1, 2, 41, 100_000, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
             let old = Some(v.saturating_add(1));
             assert_eq!(v626_counter_inc1(v), old, "v={v}");
+        }
+    }
+
+    // ---- v0.2.627：u32 原子计数饱和自增步抽离 v627_u32_sat_inc ----
+    #[test]
+    fn v627_u32_sat_inc_matches_inline_saturates_and_edges() {
+        use super::v627_u32_sat_inc;
+
+        // 常规：0 -> 1，其余加 1。
+        assert_eq!(v627_u32_sat_inc(0), 1);
+        assert_eq!(v627_u32_sat_inc(1), 2);
+        assert_eq!(v627_u32_sat_inc(2), 3);
+        assert_eq!(v627_u32_sat_inc(41), 42);
+        // 边界：u32::MAX 前 1 恰等 / 饱和。
+        assert_eq!(v627_u32_sat_inc(u32::MAX - 2), u32::MAX - 1);
+        assert_eq!(v627_u32_sat_inc(u32::MAX - 1), u32::MAX);
+        assert_eq!(v627_u32_sat_inc(u32::MAX), u32::MAX);
+        // 逐例对照旧内联公式。
+        for prev in [0u32, 1, 2, 41, 100_000, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            let old = prev.saturating_add(1);
+            assert_eq!(v627_u32_sat_inc(prev), old, "prev={prev}");
         }
     }
 }
