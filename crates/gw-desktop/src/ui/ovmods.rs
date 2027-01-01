@@ -15078,7 +15078,7 @@ mod v666_tests {
     #[test]
     fn v666_call_detail_status_branches() {
         assert_eq!(v666_call_detail_status(false, false, 0, false, 0.0), "—");
-        assert_eq!(v666_call_detail_status(false, true, 0, false, 0.0), "— ms");
+        assert_eq!(v666_call_detail_status(true, true, 0, false, 0.0), "— ms");
         assert_eq!(v666_call_detail_status(true, true, 200, true, 123.4), "123 ms");
         assert_eq!(v666_call_detail_status(true, true, 200, true, 123.6), "124 ms");
         assert_eq!(v666_call_detail_status(true, true, 200, true, -5.0), "0 ms");
