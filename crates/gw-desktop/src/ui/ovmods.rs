@@ -4212,6 +4212,58 @@ fn v653_ops_legend_gap_w(items: usize) -> f32 {
     let extra = items.min(10) as f32;
     10.0f32 + 2.0f32 * extra
 }
+/// v0.2.654: mods-column narrow width -> content half width minus 6px side gutter (pure, unit-testable) --
+/// reuses v653_ops_narrow_col_w for width rounding/clamping; non-finite falls back to 124.0 (260 half - 6);
+/// call site: none (constant knob); test: v654_ops_narrow_half_content_w_alt.
+fn v654_ops_narrow_half_content_w_alt(w: f32) -> f32 {
+    let cw = v653_ops_narrow_col_w(w);
+    cw * 0.5f32 - 6.0f32
+}
+/// v0.2.654: mods legend dot diameter in px clamped 1.25..=4.5 (pure, unit-testable) --
+/// non-finite falls back to 1.75f32 (0x3fe0_0000); call site: none (constant knob);
+/// test: v654_ops_legend_dot_d_bounds.
+fn v654_ops_legend_dot_d(d: f32) -> f32 {
+    if !d.is_finite() {
+        return 1.75f32;
+    }
+    d.clamp(1.25f32, 4.5f32)
+}
+/// v0.2.654: mods card subtitle alpha weight (pure, unit-testable) --
+/// dark 0.44f32 (0x3ee1_47ae), light 0.30f32 (0x3e99_999a);
+/// call site: none (dark/light contrast constant); test: v654_ops_card_sub_a_contrast.
+fn v654_ops_card_sub_a(dark: bool) -> f32 {
+    if dark { 0.44f32 } else { 0.30f32 }
+}
+/// v0.2.654: normalize value in [lo, hi] to 0..=1 for mods sparkline y mapping --
+/// degenerate (non-finite, hi <= lo, non-finite span, non-finite ratio) falls back to 0.5f32 (mid line);
+/// call site: none (sparkline scale knob); test: v654_ops_spark_norm_t_clamps.
+fn v654_ops_spark_norm_t(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() || !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return 0.5f32;
+    }
+    let span = hi - lo;
+    if !span.is_finite() || span <= 0.0f32 {
+        return 0.5f32;
+    }
+    let t = (v - lo) / span;
+    if !t.is_finite() {
+        return 0.5f32;
+    }
+    t.clamp(0.0f32, 1.0f32)
+}
+/// v0.2.654: mods legend total height in px from swatch row count (14px base + 3px per row, cap 4 rows -> 26) --
+/// call site: none (legend layout knob); test: v654_ops_legend_block_h_rows.
+fn v654_ops_legend_block_h(rows: usize) -> f32 {
+    let extra = rows.min(4) as f32;
+    14.0f32 + 3.0f32 * extra
+}
+/// v0.2.654: percent readout from basis points (0..=10000 bps) with one decimal, clamped at 100.0% --
+/// bps >= 10000 -> "100.0%"; 0 -> "0.0%"; 1234 -> "12.3%"; call site: none (readout format helper);
+/// test: v654_ops_bps_pct_readout_probes.
+fn v654_ops_bps_pct_readout(bps: usize) -> String {
+    let b = bps.min(10000);
+    format!("{}.{}%", b / 100, (b % 100) / 10)
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -12030,5 +12082,115 @@ mod tests {
             let old: f32 = 10.0f32 + 2.0f32 * capped as f32;
             assert_eq!(got.to_bits(), old.to_bits());
         }
+    }
+    #[test]
+    fn v654_ops_narrow_half_content_w_alt_probes() {
+        assert_eq!(v654_ops_narrow_half_content_w_alt(f32::NAN).to_bits(), 124.0f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(f32::INFINITY).to_bits(), 124.0f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(f32::NEG_INFINITY).to_bits(), 124.0f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(0.0f32).to_bits(), 124.0f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(300.0f32).to_bits(), 144.0f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(300.6f32).to_bits(), 144.5f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(420.0f32).to_bits(), 204.0f32.to_bits());
+        assert_eq!(v654_ops_narrow_half_content_w_alt(500.0f32).to_bits(), 204.0f32.to_bits());
+        for w in [0.0f32, 259.4, 260.0, 300.0, 350.6, 420.0, 421.0, 999.0] {
+            let got = v654_ops_narrow_half_content_w_alt(w);
+            assert!(got >= 124.0f32 && got <= 204.0f32);
+            let old: f32 = v653_ops_narrow_col_w(w) * 0.5f32 - 6.0f32;
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v654_ops_legend_dot_d_bounds() {
+        assert_eq!(v654_ops_legend_dot_d(f32::NAN).to_bits(), 1.75f32.to_bits());
+        assert_eq!(v654_ops_legend_dot_d(f32::INFINITY).to_bits(), 1.75f32.to_bits());
+        assert_eq!(v654_ops_legend_dot_d(-1.0f32).to_bits(), 1.25f32.to_bits());
+        assert_eq!(v654_ops_legend_dot_d(1.25f32).to_bits(), 1.25f32.to_bits());
+        assert_eq!(v654_ops_legend_dot_d(2.0f32).to_bits(), 2.0f32.to_bits());
+        assert_eq!(v654_ops_legend_dot_d(4.5f32).to_bits(), 4.5f32.to_bits());
+        assert_eq!(v654_ops_legend_dot_d(9.0f32).to_bits(), 4.5f32.to_bits());
+        for d in [-2.0f32, 0.0, 1.0, 1.25, 1.75, 3.0, 4.5, 8.0] {
+            let got = v654_ops_legend_dot_d(d);
+            assert!(got >= 1.25f32 && got <= 4.5f32);
+            let old: f32 = d.clamp(1.25f32, 4.5f32);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v654_ops_card_sub_a_contrast() {
+        assert_eq!(v654_ops_card_sub_a(true).to_bits(), 0x3ee1_47aeu32);
+        assert_eq!(v654_ops_card_sub_a(false).to_bits(), 0x3e99_999au32);
+        assert_eq!(v654_ops_card_sub_a(true).to_bits(), 0.44f32.to_bits());
+        assert_eq!(v654_ops_card_sub_a(false).to_bits(), 0.30f32.to_bits());
+        assert_eq!(v654_ops_card_sub_a(true).to_bits(), 0x3ee1_47aeu32);
+        assert_eq!(v654_ops_card_sub_a(false).to_bits(), 0x3e99_999au32);
+        for dark in [false, true] {
+            let got = v654_ops_card_sub_a(dark);
+            assert!(got > 0.0f32 && got < 1.0f32);
+            let old: f32 = if dark { 0.44f32 } else { 0.30f32 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert!(v654_ops_card_sub_a(dark).to_bits() >= 0x3e99_999au32);
+            assert!(v654_ops_card_sub_a(dark).to_bits() <= 0x3ee1_47aeu32);
+        }
+        assert_ne!(v654_ops_card_sub_a(true).to_bits(), v654_ops_card_sub_a(false).to_bits());
+    }
+    #[test]
+    fn v654_ops_spark_norm_t_clamps() {
+        assert_eq!(v654_ops_spark_norm_t(5.0f32, 0.0f32, 10.0f32).to_bits(), 0.5f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(-2.0f32, 0.0f32, 10.0f32).to_bits(), 0.0f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(20.0f32, 0.0f32, 10.0f32).to_bits(), 1.0f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(0.0f32, 0.0f32, 10.0f32).to_bits(), 0.0f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(10.0f32, 0.0f32, 10.0f32).to_bits(), 1.0f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(2.5f32, 0.0f32, 10.0f32).to_bits(), 0.25f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(3.0f32, 1.0f32, 4.0f32).to_bits(), 0x3f2a_aaabu32);
+        assert_eq!(v654_ops_spark_norm_t(0.0f32, 0.0f32, 0.0f32).to_bits(), 0.5f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(5.0f32, 10.0f32, 0.0f32).to_bits(), 0.5f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(f32::NAN, 0.0f32, 10.0f32).to_bits(), 0.5f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(f32::INFINITY, 0.0f32, 10.0f32).to_bits(), 0.5f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(5.0f32, f32::NEG_INFINITY, 10.0f32).to_bits(), 0.5f32.to_bits());
+        assert_eq!(v654_ops_spark_norm_t(5.0f32, -3.4e38f32, 3.4e38f32).to_bits(), 0.5f32.to_bits());
+        for (v, lo, hi) in [(-5.0f32, 0.0f32, 10.0f32), (0.0f32, 0.0f32, 10.0f32), (1.25f32, 0.0f32, 10.0f32), (7.5f32, 0.0f32, 10.0f32), (10.0f32, 0.0f32, 10.0f32), (99.0f32, 0.0f32, 10.0f32)] {
+            let got = v654_ops_spark_norm_t(v, lo, hi);
+            assert!(got >= 0.0f32 && got <= 1.0f32);
+            let old: f32 = ((v - lo) / (hi - lo)).clamp(0.0f32, 1.0f32);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v654_ops_legend_block_h_rows() {
+        assert_eq!(v654_ops_legend_block_h(0usize).to_bits(), 14.0f32.to_bits());
+        assert_eq!(v654_ops_legend_block_h(1usize).to_bits(), 17.0f32.to_bits());
+        assert_eq!(v654_ops_legend_block_h(2usize).to_bits(), 20.0f32.to_bits());
+        assert_eq!(v654_ops_legend_block_h(3usize).to_bits(), 23.0f32.to_bits());
+        assert_eq!(v654_ops_legend_block_h(4usize).to_bits(), 26.0f32.to_bits());
+        assert_eq!(v654_ops_legend_block_h(5usize).to_bits(), 26.0f32.to_bits());
+        assert_eq!(v654_ops_legend_block_h(usize::MAX).to_bits(), 26.0f32.to_bits());
+        for n in [0usize, 1, 2, 4, 9, 64, 4096] {
+            let got = v654_ops_legend_block_h(n);
+            assert!(got >= 14.0f32 && got <= 26.0f32);
+            let capped = if n > 4 { 4usize } else { n };
+            let old: f32 = 14.0f32 + 3.0f32 * capped as f32;
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v654_ops_bps_pct_readout_probes() {
+        assert_eq!(v654_ops_bps_pct_readout(0usize), "0.0%");
+        assert_eq!(v654_ops_bps_pct_readout(1usize), "0.0%");
+        assert_eq!(v654_ops_bps_pct_readout(9usize), "0.0%");
+        assert_eq!(v654_ops_bps_pct_readout(10usize), "0.1%");
+        assert_eq!(v654_ops_bps_pct_readout(99usize), "0.9%");
+        assert_eq!(v654_ops_bps_pct_readout(100usize), "1.0%");
+        assert_eq!(v654_ops_bps_pct_readout(105usize), "1.0%");
+        assert_eq!(v654_ops_bps_pct_readout(150usize), "1.5%");
+        assert_eq!(v654_ops_bps_pct_readout(999usize), "9.9%");
+        assert_eq!(v654_ops_bps_pct_readout(1000usize), "10.0%");
+        assert_eq!(v654_ops_bps_pct_readout(1234usize), "12.3%");
+        assert_eq!(v654_ops_bps_pct_readout(4699usize), "46.9%");
+        assert_eq!(v654_ops_bps_pct_readout(9999usize), "99.9%");
+        assert_eq!(v654_ops_bps_pct_readout(10000usize), "100.0%");
+        assert_eq!(v654_ops_bps_pct_readout(10001usize), "100.0%");
+        assert_eq!(v654_ops_bps_pct_readout(99999usize), "100.0%");
+        assert_eq!(v654_ops_bps_pct_readout(usize::MAX), "100.0%");
     }
 }

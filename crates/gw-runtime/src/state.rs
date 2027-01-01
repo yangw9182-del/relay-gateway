@@ -445,6 +445,13 @@ fn v640_quarantine_mid_hit(consec_fail: u32) -> bool {
     consec_fail >= 5
 }
 
+/// v0.2.654：`State::bump_series_at` 已封存分钟桶队列的逐出上界判定 `s.len() > 180` 抽成纯函数。
+/// `0..=180`（含恰等 180 与 `usize::MAX` 之外的所有小值）→ `false`；`>= 181`（含 `usize::MAX`）→ `true`。
+/// 与旧内联式 `while s.len() > 180` 逐位一致；纯 `usize` 比较，不参与算术，无溢出、无 panic。
+pub fn v654_sealed_over_cap(len: usize) -> bool {
+    len > 180
+}
+
 /// v0.2.600：`AcctState::speed_factor` 的阈值判定（纯函数）：`0`=未测按 1.0，
 /// `< 3000ms` 快站 1.5，`< 10000ms` 正常 1.0，`>= 10000ms`（含 `u64::MAX`）慢站 0.5。
 /// 与旧内联 if/else 链逐位一致（`u64::MAX` 不参与任何算术，无溢出）。
@@ -1250,7 +1257,8 @@ impl State {
             if cur.ts != 0 {
                 let mut s = self.series.lock();
                 s.push_back(cur.clone());
-                while s.len() > 180 {
+                // v0.2.654：已封存分钟桶队列超过 180 的逐出判定走纯函数 v654_sealed_over_cap。
+                while v654_sealed_over_cap(s.len()) {
                     s.pop_front();
                 }
             }
@@ -3711,5 +3719,50 @@ mod tests {
         assert_eq!(hard, 4);
         assert_eq!(mid, 3);
         assert_eq!(none, 2);
+    }
+
+    // ---- v0.2.654：已封存分钟桶队列逐出上界 `s.len() > 180` 抽成纯函数 v654_sealed_over_cap ----
+
+    #[test]
+    fn v654_sealed_over_cap_matches_inline_and_edges() {
+        use super::v654_sealed_over_cap;
+        // 手算：len > 180 严格大于；0/1/179/180 不逐出，181 起逐出。
+        assert!(!v654_sealed_over_cap(0));
+        assert!(!v654_sealed_over_cap(1));
+        assert!(!v654_sealed_over_cap(179));
+        assert!(!v654_sealed_over_cap(180));
+        assert!(v654_sealed_over_cap(181));
+        assert!(v654_sealed_over_cap(182));
+        assert!(v654_sealed_over_cap(4096));
+        // usize 极值不溢出，仍为超限。
+        assert!(v654_sealed_over_cap(usize::MAX - 1));
+        assert!(v654_sealed_over_cap(usize::MAX));
+        // 逐组对照旧内联 `len > 180`（9 组：5 真 4 假，经 Python 实算核对）。
+        let lens = [0usize, 1, 179, 180, 181, 200, 4096, usize::MAX - 1, usize::MAX];
+        let mut trues = 0usize;
+        for len in lens {
+            let old = len > 180;
+            assert_eq!(v654_sealed_over_cap(len), old, "len={len}");
+            if old {
+                trues += 1;
+            }
+        }
+        assert_eq!(lens.len(), 9);
+        assert_eq!(trues, 5);
+        assert_eq!(lens.len() - trues, 4);
+        // 0..=400 全枚举：逐出态 220 组（181..=400），保留态 181 组（0..=180）。
+        let mut over = 0usize;
+        let mut keep = 0usize;
+        for len in 0usize..=400 {
+            let old = len > 180;
+            assert_eq!(v654_sealed_over_cap(len), old, "len={len}");
+            if old {
+                over += 1;
+            } else {
+                keep += 1;
+            }
+        }
+        assert_eq!(over, 220);
+        assert_eq!(keep, 181);
     }
 }

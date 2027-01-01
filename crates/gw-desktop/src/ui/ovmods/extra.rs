@@ -421,10 +421,10 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     }
                     // v0.2.511：「其余」列以竖发丝线与占比列分隔，列名随表头墨色口径；无剩余时隐藏。
                     if all_w > 0.0 {
-                        p.vline(lr.max.x - all_w - 4.0, egui::Rangef::new(lr.min.y + 4.0, lr.max.y - 4.0), Stroke::new(1.0, pt::a(col.border, if dark { 0.55 } else { 0.50 })));
+                        p.vline(lr.max.x - all_w - 4.0, egui::Rangef::new(lr.min.y + 4.0, lr.max.y - 4.0), Stroke::new(1.0, pt::a(col.border, v654_mode_all_col_sep_a(dark))));
                         p.text(Pos2::new(lr.max.x - 8.0, hy), Align2::RIGHT_CENTER, "其余", pt::bold_font(9.0), lg_hd);
                     }
-                    p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0 - all_w), lr.min.y + hdr_h, Stroke::new(1.0, pt::a(col.border, if dark { 0.80 } else { 0.70 })));
+                    p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0 - all_w), lr.min.y + hdr_h, Stroke::new(1.0, pt::a(col.border, v654_mode_hdr_rule_a(dark))));
                     let mut y = lr.min.y + hdr_h + 4.0 + row_h * 0.5;
                     let mut drawn_n2 = 0usize;
                     for (i, r) in rows.iter().take(n).enumerate() {
@@ -556,7 +556,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 pt::shadow(p, lr, 6, [0, 2], 6, col.shadow_ink(if dark { 30 } else { 11 }));
                 pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.divider(), v653_legend_band_ring_a(dark))));
                 pt::top_hl(p, lr, 6, dark, 0.9);
-                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.78 })));
+                p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, v654_legend_bottom_mend_a(dark))));
                 p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, v648_legend_top_hl_a(dark))));
                 if lr.width() > 36.0 {
                     // v0.2.572：渐变线宽走纯函数 v572_line_gw（常规宽度逐像素一致，非有限宽归最小 16）。
@@ -3914,6 +3914,27 @@ fn v653_legend_band_ring_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f38_51ec；dark=false → 0x3f19_999a）。入参仅 bool，无非有限输入。
 fn v653_head_tick_a(dark: bool) -> f32 {
     if dark { 0.72_f32 } else { 0.60_f32 }
+}
+
+/// v0.2.654：模式图「其余」列竖发丝（border）alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.55 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.55 } else { 0.50 }` 逐位一致
+/// （to_bits：dark=true → 0x3f0c_cccd；dark=false → 0x3f00_0000）。入参仅 bool，无非有限输入。
+fn v654_mode_all_col_sep_a(dark: bool) -> f32 {
+    if dark { 0.55_f32 } else { 0.50_f32 }
+}
+
+/// v0.2.654：模式图表头（border）横发丝 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.80 / 浅色 0.70 常量（无缓动），按旧内联 `if dark { 0.80 } else { 0.70 }` 逐位一致
+/// （to_bits：dark=true → 0x3f4c_cccd；dark=false → 0x3f33_3333）。入参仅 bool，无非有限输入。
+fn v654_mode_hdr_rule_a(dark: bool) -> f32 {
+    if dark { 0.80_f32 } else { 0.70_f32 }
+}
+
+/// v0.2.654：折线图例条底缘受光线（border）alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.86 / 浅色 0.78 常量（无缓动），按旧内联 `if dark { 0.86 } else { 0.78 }` 逐位一致
+/// （to_bits：dark=true → 0x3f5c_28f6；dark=false → 0x3f47_ae14）。入参仅 bool，无非有限输入。
+fn v654_legend_bottom_mend_a(dark: bool) -> f32 {
+    if dark { 0.86_f32 } else { 0.78_f32 }
 }
 
 #[cfg(test)]
@@ -7911,5 +7932,80 @@ mod tests {
             assert_eq!(v653_head_tick_a(false).to_bits(), 0x3f19_999a);
         }
         assert!(v653_head_tick_a(true).to_bits() != v653_head_tick_a(false).to_bits());
+    }
+
+    #[test]
+    fn v654_mode_all_col_sep_a_branches() {
+        use super::v654_mode_all_col_sep_a;
+        assert_eq!(v654_mode_all_col_sep_a(true).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v654_mode_all_col_sep_a(false).to_bits(), 0x3f00_0000);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.55 } else { 0.50 };
+            assert_eq!(v654_mode_all_col_sep_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v654_mode_all_col_sep_a(true).min(v654_mode_all_col_sep_a(false));
+        let hi = v654_mode_all_col_sep_a(true).max(v654_mode_all_col_sep_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v654_mode_all_col_sep_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v654_mode_all_col_sep_a(true).to_bits(), 0x3f0c_cccd);
+            assert_eq!(v654_mode_all_col_sep_a(false).to_bits(), 0x3f00_0000);
+        }
+        assert!(v654_mode_all_col_sep_a(true).to_bits() != v654_mode_all_col_sep_a(false).to_bits());
+    }
+
+    #[test]
+    fn v654_mode_hdr_rule_a_branches() {
+        use super::v654_mode_hdr_rule_a;
+        assert_eq!(v654_mode_hdr_rule_a(true).to_bits(), 0x3f4c_cccd);
+        assert_eq!(v654_mode_hdr_rule_a(false).to_bits(), 0x3f33_3333);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.80 } else { 0.70 };
+            assert_eq!(v654_mode_hdr_rule_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v654_mode_hdr_rule_a(true).min(v654_mode_hdr_rule_a(false));
+        let hi = v654_mode_hdr_rule_a(true).max(v654_mode_hdr_rule_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v654_mode_hdr_rule_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v654_mode_hdr_rule_a(true).to_bits(), 0x3f4c_cccd);
+            assert_eq!(v654_mode_hdr_rule_a(false).to_bits(), 0x3f33_3333);
+        }
+        assert!(v654_mode_hdr_rule_a(true).to_bits() != v654_mode_hdr_rule_a(false).to_bits());
+    }
+
+    #[test]
+    fn v654_legend_bottom_mend_a_branches() {
+        use super::v654_legend_bottom_mend_a;
+        assert_eq!(v654_legend_bottom_mend_a(true).to_bits(), 0x3f5c_28f6);
+        assert_eq!(v654_legend_bottom_mend_a(false).to_bits(), 0x3f47_ae14);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.86 } else { 0.78 };
+            assert_eq!(v654_legend_bottom_mend_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v654_legend_bottom_mend_a(true).min(v654_legend_bottom_mend_a(false));
+        let hi = v654_legend_bottom_mend_a(true).max(v654_legend_bottom_mend_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v654_legend_bottom_mend_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v654_legend_bottom_mend_a(true).to_bits(), 0x3f5c_28f6);
+            assert_eq!(v654_legend_bottom_mend_a(false).to_bits(), 0x3f47_ae14);
+        }
+        assert!(v654_legend_bottom_mend_a(true).to_bits() != v654_legend_bottom_mend_a(false).to_bits());
     }
 }

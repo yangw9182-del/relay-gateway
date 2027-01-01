@@ -3444,7 +3444,7 @@ fn pill_core(ui: &mut Ui, col: &Colors, text: &str, fg: Color32, tip: String) ->
     }
     p.set(slot, egui::Shape::Vec(back));
     let bdc = pt::mix(pt::mix(fg, col.border, if dark { 0.34_f32 } else { 0.46_f32 }), fg, if dark { 0.24_f32 } else { 0.18_f32 });
-    p.rect(r, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(bdc, if dark { 0.56 } else { 0.42 })), StrokeKind::Inside);
+    p.rect(r, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(bdc, v654_pill_rim_a(dark))), StrokeKind::Inside);
     pt::top_hl(p, r, 9, dark, 0.70);
     resp.response.on_hover_text(tip)
 }
@@ -4005,7 +4005,7 @@ fn seg_track(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui)) {
     p.hline(
         egui::Rangef::new(r.min.x + 10.0, r.max.x - 10.0),
         r.min.y + 1.0,
-        Stroke::new(1.0, pt::a(col.ink, if dark { 0.28 } else { 0.11 })),
+        Stroke::new(1.0, pt::a(col.ink, v654_seg_top_ink_a(dark))),
     );
     p.hline(
         egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0),
@@ -5039,7 +5039,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         // v0.2.536：旧版以 Stroke::NONE + 零高区间（cy..cy）绘制，实际无任何像素输出；现改为在页码胶囊左侧留白处画一条 16px 高淡竖线，
         // 仅在左侧区间文案已收起、与胶囊间距 > 12px 时出现；不交互、不新增 Id、不改变既有布局尺寸。
         let sep_x = chip_x - 7.0;
-        p.vline(sep_x, egui::Rangef::new(cy - 8.0, cy + 8.0), Stroke::new(1.0, pt::a(col.border, if dark { 0.55 } else { 0.50 })));
+        p.vline(sep_x, egui::Rangef::new(cy - 8.0, cy + 8.0), Stroke::new(1.0, pt::a(col.border, v654_pager_sep_a(dark))));
     }
     let prev_tip = if offset > 0 { "上一页：回退一页" } else { "已是第一页" };
     let next_tip = if end < total { "下一页：前进一页" } else { "已是最后一页" };
@@ -13582,6 +13582,27 @@ fn v653_empty_halo_r(dark: bool) -> f32 {
     if dark { 20.0_f32 } else { 20.0_f32 }
 }
 
+/// v0.2.654：胶囊控件外描边（border）alpha（f32，作为 `pt::a(bdc, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.56 / 浅色 0.42 常量（无缓动），按旧内联 `if dark { 0.56 } else { 0.42 }` 逐位一致
+/// （to_bits：dark=true → 0x3f0f_5c29；dark=false → 0x3ed7_0a3d）。入参仅 bool，无非有限输入。
+fn v654_pill_rim_a(dark: bool) -> f32 {
+    if dark { 0.56_f32 } else { 0.42_f32 }
+}
+
+/// v0.2.654：分段轨顶部内暗线（ink）alpha（f32，作为 `pt::a(col.ink, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.28 / 浅色 0.11 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.11 }` 逐位一致
+/// （to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3de1_47ae）。入参仅 bool，无非有限输入。
+fn v654_seg_top_ink_a(dark: bool) -> f32 {
+    if dark { 0.28_f32 } else { 0.11_f32 }
+}
+
+/// v0.2.654：分页留白处淡竖线（border）alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.55 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.55 } else { 0.50 }` 逐位一致
+/// （to_bits：dark=true → 0x3f0c_cccd；dark=false → 0x3f00_0000）。入参仅 bool，无非有限输入。
+fn v654_pager_sep_a(dark: bool) -> f32 {
+    if dark { 0.55_f32 } else { 0.50_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17863,5 +17884,80 @@ mod tests {
             assert_eq!(v653_empty_halo_r(false).to_bits(), 0x41a0_0000);
         }
         assert!(v653_empty_halo_r(true).to_bits() == v653_empty_halo_r(false).to_bits());
+    }
+
+    #[test]
+    fn v654_pill_rim_a_branches() {
+        use super::v654_pill_rim_a;
+        assert_eq!(v654_pill_rim_a(true).to_bits(), 0x3f0f_5c29);
+        assert_eq!(v654_pill_rim_a(false).to_bits(), 0x3ed7_0a3d);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.56 } else { 0.42 };
+            assert_eq!(v654_pill_rim_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v654_pill_rim_a(true).min(v654_pill_rim_a(false));
+        let hi = v654_pill_rim_a(true).max(v654_pill_rim_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v654_pill_rim_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v654_pill_rim_a(true).to_bits(), 0x3f0f_5c29);
+            assert_eq!(v654_pill_rim_a(false).to_bits(), 0x3ed7_0a3d);
+        }
+        assert!(v654_pill_rim_a(true).to_bits() != v654_pill_rim_a(false).to_bits());
+    }
+
+    #[test]
+    fn v654_seg_top_ink_a_branches() {
+        use super::v654_seg_top_ink_a;
+        assert_eq!(v654_seg_top_ink_a(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v654_seg_top_ink_a(false).to_bits(), 0x3de1_47ae);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.28 } else { 0.11 };
+            assert_eq!(v654_seg_top_ink_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v654_seg_top_ink_a(true).min(v654_seg_top_ink_a(false));
+        let hi = v654_seg_top_ink_a(true).max(v654_seg_top_ink_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v654_seg_top_ink_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v654_seg_top_ink_a(true).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v654_seg_top_ink_a(false).to_bits(), 0x3de1_47ae);
+        }
+        assert!(v654_seg_top_ink_a(true).to_bits() != v654_seg_top_ink_a(false).to_bits());
+    }
+
+    #[test]
+    fn v654_pager_sep_a_branches() {
+        use super::v654_pager_sep_a;
+        assert_eq!(v654_pager_sep_a(true).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v654_pager_sep_a(false).to_bits(), 0x3f00_0000);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.55 } else { 0.50 };
+            assert_eq!(v654_pager_sep_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v654_pager_sep_a(true).min(v654_pager_sep_a(false));
+        let hi = v654_pager_sep_a(true).max(v654_pager_sep_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v654_pager_sep_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v654_pager_sep_a(true).to_bits(), 0x3f0c_cccd);
+            assert_eq!(v654_pager_sep_a(false).to_bits(), 0x3f00_0000);
+        }
+        assert!(v654_pager_sep_a(true).to_bits() != v654_pager_sep_a(false).to_bits());
     }
 }

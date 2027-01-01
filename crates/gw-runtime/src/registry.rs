@@ -690,6 +690,17 @@ fn v585_groups_dropped(old_n: usize, new_n: usize) -> bool {
     old_n >= 200 && new_n.saturating_mul(100) < old_n.saturating_mul(98)
 }
 
+/// v0.2.654：`Registry::reload_if_changed` 的「无需重载」判定 `disk == 0 || disk == file_mtime` 抽成纯函数。
+///
+/// 与旧内联式逐位一致：
+/// - `disk == 0`（mtime 不可用 / 读取失败回落 0）→ `true`（不重载，保留当前快照）；
+/// - `disk == file_mtime`（磁盘文件未变）→ `true`（不重载）；
+/// - 其余（`disk != 0` 且 `disk != file_mtime`，含任一侧 `u64::MAX`）→ `false`（应尝试重载）。
+/// 纯 `u64` 比较，不参与算术，无溢出、无回绕、无非有限值（NaN/Inf）路径。
+pub fn v654_mtime_unchanged(disk: u64, file_mtime: u64) -> bool {
+    disk == 0 || disk == file_mtime
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -1023,7 +1034,8 @@ impl Registry {
     pub fn reload_if_changed(&self) -> bool {
         let cur = self.snapshot();
         let disk = file_mtime(&cur.source);
-        if disk == 0 || disk == cur.file_mtime {
+        // v0.2.654：磁盘 mtime 不可用或与快照相同的「无需重载」判定走纯函数 v654_mtime_unchanged。
+        if v654_mtime_unchanged(disk, cur.file_mtime) {
             return false;
         }
         match Snapshot::load(&cur.source) {
@@ -1474,5 +1486,47 @@ mod tests {
         // 极值：usize::MAX 侧饱和后不误判（usize::MAX >= 200 但 new 侧也饱和到 MAX）。
         assert!(!v585_groups_dropped(usize::MAX, usize::MAX));
         assert!(!v585_groups_dropped(usize::MAX, usize::MAX / 2));
+    }
+
+    // ---- v0.2.654：reload_if_changed 的「无需重载」判定抽成纯函数 v654_mtime_unchanged ----
+
+    #[test]
+    fn v654_mtime_unchanged_matches_inline_and_edges() {
+        // 旧内联：disk == 0 || disk == file_mtime（disk 为 0 表示 mtime 不可用）。
+        let old = |disk: u64, file_mtime: u64| -> bool { disk == 0 || disk == file_mtime };
+        assert!(v654_mtime_unchanged(0, 0));
+        assert!(v654_mtime_unchanged(0, 1));
+        assert!(v654_mtime_unchanged(0, u64::MAX));
+        assert!(v654_mtime_unchanged(1, 1));
+        assert!(v654_mtime_unchanged(u64::MAX, u64::MAX));
+        assert!(!v654_mtime_unchanged(1, 2));
+        assert!(!v654_mtime_unchanged(1, 0));
+        assert!(!v654_mtime_unchanged(2, 1));
+        assert!(!v654_mtime_unchanged(u64::MAX, u64::MAX - 1));
+        assert!(!v654_mtime_unchanged(u64::MAX - 1, u64::MAX));
+        // 逐组对照（10 组：6 真 4 假，经 Python 实算核对）。
+        let cases: [(u64, u64); 10] = [
+            (0, 0),
+            (0, 5),
+            (1, 0),
+            (1, 1),
+            (5, 5),
+            (5, 6),
+            (u64::MAX, 0),
+            (0, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, u64::MAX - 1),
+        ];
+        let mut trues = 0usize;
+        for (disk, file_mtime) in cases {
+            let want = old(disk, file_mtime);
+            assert_eq!(v654_mtime_unchanged(disk, file_mtime), want, "disk={disk} mtime={file_mtime}");
+            if want {
+                trues += 1;
+            }
+        }
+        assert_eq!(cases.len(), 10);
+        assert_eq!(trues, 6);
+        assert_eq!(cases.len() - trues, 4);
     }
 }

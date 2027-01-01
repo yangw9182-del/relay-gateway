@@ -580,7 +580,8 @@ impl ProviderHost {
         if status == "done" {
             let key = v.get("provider").and_then(Value::as_str).unwrap_or("");
             let auth = v.get("auth").cloned().unwrap_or(Value::Null);
-            if !key.is_empty() && !auth.is_null() {
+            // v0.2.654：登录轮询落幕是否落盘凭证的判定走纯函数 v654_login_poll_should_store。
+            if v654_login_poll_should_store(key, &auth) {
                 let _ = self.store_auth(key, auth.clone());
             }
         }
@@ -966,6 +967,18 @@ fn auth_view(auth: Option<&Value>) -> Value {
     })
 }
 
+/// v0.2.654：`ProviderHost::login_poll` 拿到 `status == "done"` 时是否应落盘凭证的判定
+/// `!key.is_empty() && !auth.is_null()` 抽成纯函数。
+///
+/// 与旧内联式逐位一致：
+/// - `key` 为空串（缺失 / 非字符串回落 `""`）→ `false`（无 provider 可写）；
+/// - `key` 非空但 `auth` 为 JSON `null`（缺失 / 插件未返回凭证）→ `false`；
+/// - `key` 非空且 `auth` 非 null（对象 / 字符串 / 数字 / 数组 / 布尔，含 `{}` 与空串）→ `true`。
+/// 纯字符串/JSON 空值判定，不参与算术，无溢出、无 panic。
+pub fn v654_login_poll_should_store(key: &str, auth: &Value) -> bool {
+    !key.is_empty() && !auth.is_null()
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1137,5 +1150,45 @@ mod tests {
         // 与 auth_view 集成口径一致。
         let v = auth_view(Some(&json!({"type": "api", "key": "  sk-123456789  "})));
         assert_eq!(v["key_tail"].as_str(), Some("…456789"));
+    }
+
+    // ---- v0.2.654：login_poll 落幕是否落盘凭证判定 `!key.is_empty() && !auth.is_null()` 抽成纯函数 ----
+
+    #[test]
+    fn v654_login_poll_should_store_matches_inline_and_edges() {
+        // 旧内联：!key.is_empty() && !auth.is_null()。
+        let old = |key: &str, auth: &Value| -> bool { !key.is_empty() && !auth.is_null() };
+        let cases: [(&str, Value); 12] = [
+            ("", Value::Null),
+            ("", json!({})),
+            ("k", Value::Null),
+            ("k", json!({})),
+            (" ", Value::Null),
+            (" ", json!({})),
+            ("pkg|prov", json!({"type": "api", "key": "sk-test"})),
+            ("long-key", json!("access-token")),
+            ("num", json!(1)),
+            ("arr", json!([])),
+            ("bool", json!(false)),
+            ("zero", json!(0)),
+        ];
+        let mut trues = 0usize;
+        for (key, auth) in cases {
+            let want = old(key, &auth);
+            assert_eq!(v654_login_poll_should_store(key, &auth), want, "key={key:?} auth={auth}");
+            if want {
+                trues += 1;
+            }
+        }
+        // Python 实算：12 组中 8 组 true、4 组 false（空 key 或 null auth 一律 false）。
+        assert_eq!(cases.len(), 12);
+        assert_eq!(trues, 8);
+        assert_eq!(cases.len() - trues, 4);
+        // 边界锚点。
+        assert!(!v654_login_poll_should_store("", &json!({"type": "api"})));
+        assert!(!v654_login_poll_should_store("pkg|prov", &Value::Null));
+        assert!(v654_login_poll_should_store("pkg|prov", &json!({})));
+        assert!(v654_login_poll_should_store("k", &json!(0)));
+        assert!(v654_login_poll_should_store("k", &json!(false)));
     }
 }

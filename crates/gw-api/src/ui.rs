@@ -115,6 +115,17 @@ fn should_fallback_to_index(path: &str) -> bool {
     // v0.2.573：trim 后仅剥一层前导 BOM 再 trim，带 BOM 的 `assets/` 路径同样不回落首页。
     let p = strip_ui_bom(path.trim()).trim().trim_start_matches('/');
     let lower = p.to_ascii_lowercase();
+    v654_ui_missing_is_page_route(p, &lower)
+}
+
+/// v0.2.654：缺失资源是否按单页应用页面路由回落首页的路径判定。
+///
+/// 与原内联 `!p.contains('.') && !lower.starts_with("assets/")` 逐字节等价：
+/// `p` 为已归一（trim → 剥一层 BOM → trim → 去前导 `/`）的原始路径，`lower` 为 `p` 的 ASCII 小写。
+/// - `p == ""` → `true`（空路由回落首页）；`p == "."` 等含 `.` → `false`；
+/// - `lower` 以 `"assets/"` 开头 → `false`（assets 下缺失资源必须 404）；
+/// - 其余不含 `.` 且不带 `assets/` 前缀的路径 → `true`。
+pub fn v654_ui_missing_is_page_route(p: &str, lower: &str) -> bool {
     !p.contains('.') && !lower.starts_with("assets/")
 }
 
@@ -286,5 +297,57 @@ mod tests {
         // 含 '.' 的隐藏文件名与点路径不被改写。
         assert_eq!(v589_resolve_ui_route("/.env"), ".env");
         assert_eq!(v589_resolve_ui_route(".."), "..");
+    }
+
+    // ---- v0.2.654：缺失资源页面回落判定抽成纯函数 v654_ui_missing_is_page_route ----
+
+    #[test]
+    fn v654_ui_missing_is_page_route_matches_inline_and_edges() {
+        // 旧内联：!p.contains('.') && !lower.starts_with("assets/")；lower 为 p 的 ASCII 小写。
+        let old = |p: &str, lower: &str| -> bool { !p.contains('.') && !lower.starts_with("assets/") };
+        let cases: [(&str, &str); 14] = [
+            ("", ""),
+            ("settings", "settings"),
+            ("s", "s"),
+            (".", "."),
+            ("...", "..."),
+            ("settings.html", "settings.html"),
+            ("a.b/c", "a.b/c"),
+            ("assets", "assets"),
+            ("assets/", "assets/"),
+            ("assets/chunk", "assets/chunk"),
+            ("ASSETS/chunk", "assets/chunk"),
+            ("nested/route", "nested/route"),
+            ("/", "/"),
+            ("..", ".."),
+        ];
+        let mut trues = 0usize;
+        for (p, lower) in cases {
+            let want = old(p, lower);
+            assert_eq!(v654_ui_missing_is_page_route(p, lower), want, "p={p:?}");
+            if want {
+                trues += 1;
+            }
+        }
+        // Python 实算：14 组中 6 组 true、8 组 false。
+        assert_eq!(trues, 6);
+        assert_eq!(cases.len() - trues, 8);
+        // 边界锚点：空串回落首页；单点/扩展名/大写 ASSETS/前缀目录均不回落。
+        assert!(v654_ui_missing_is_page_route("", ""));
+        assert!(v654_ui_missing_is_page_route("settings", "settings"));
+        assert!(!v654_ui_missing_is_page_route(".", "."));
+        assert!(!v654_ui_missing_is_page_route("settings.html", "settings.html"));
+        assert!(!v654_ui_missing_is_page_route("ASSETS/chunk", "assets/chunk"));
+        assert!(v654_ui_missing_is_page_route("assets", "assets"));
+        // 与 should_fallback_to_index 的归一后口径一致（带空白/前导斜杠/BOM 均先归一）。
+        for raw in ["  settings  ", " /settings ", "\u{feff}settings", "  settings.html ", " /Assets/chunk "] {
+            let p = strip_ui_bom(raw.trim()).trim().trim_start_matches('/');
+            let lower = p.to_ascii_lowercase();
+            assert_eq!(
+                should_fallback_to_index(raw),
+                v654_ui_missing_is_page_route(p, &lower),
+                "raw={raw:?}"
+            );
+        }
     }
 }
