@@ -1173,7 +1173,7 @@ mod tests {
             ("zero", json!(0)),
         ];
         let mut trues = 0usize;
-        for (key, auth) in cases {
+        for (key, auth) in &cases {
             let want = old(key, &auth);
             assert_eq!(v654_login_poll_should_store(key, &auth), want, "key={key:?} auth={auth}");
             if want {
