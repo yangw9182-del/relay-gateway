@@ -4753,8 +4753,9 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
     pt::top_hl(p, head, 6, dark_d, 0.8);
     p.hline(egui::Rangef::new(head.min.x, head.max.x), head.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
     let head_c = ch::tip_sub_c(col);
+    let narrow = body.width() < 230.0;
     let x_time = body.min.x + 21.0;
-    let x_model = body.min.x + if body.width() < 230.0 { 58.0 } else { 86.0 };
+    let x_model = body.min.x + if narrow { 58.0 } else { 86.0 };
     let right_x = body.max.x - 10.0;
     let time_hdr_bud = (x_model - 4.0 - x_time).max(8.0);
     let time_hdr_raw = fit_text(p, "时间", time_hdr_bud, &fh);
@@ -4762,7 +4763,7 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
     if !time_hdr_s.is_empty() {
         p.text(Pos2::new(x_time, head.center().y), Align2::LEFT_CENTER, &time_hdr_s, fh.clone(), head_c);
     }
-    let rlab = if body.width() >= 230.0 { "耗时 / 状态" } else { "耗时" };
+    let rlab = if narrow { "耗时" } else { "耗时 / 状态" };
     let rlab_bud = (body.max.x - 6.0 - x_model - 4.0).max(8.0);
     let rlab_raw = fit_text(p, rlab, rlab_bud, &fh);
     let rlab_s: String = if pt::tw(p, &rlab_raw, &fh) <= rlab_bud { rlab_raw } else { String::new() };
@@ -4770,23 +4771,26 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
     if !rlab_s.is_empty() {
         p.text(Pos2::new(right_x, head.center().y), Align2::RIGHT_CENTER, &rlab_s, fh.clone(), head_c);
     }
-    let model_hdr_bud = (right_x - rlab_w - 6.0 - x_model).max(8.0);
-    let model_hdr_raw = fit_text(p, "模型", model_hdr_bud, &fh);
-    let model_hdr_s: String = if pt::tw(p, &model_hdr_raw, &fh) <= model_hdr_bud { model_hdr_raw } else { String::new() };
+    // v0.2.667：模型列表头预算走 v667_call_model_budget（去掉旧 max(8) 下限，极窄卡不再压到右列）。
+    let model_hdr_bud = v667_call_model_budget(right_x, rlab_w, x_model);
+    let model_hdr_raw = if model_hdr_bud <= 0.0 { String::new() } else { fit_text(p, "模型", model_hdr_bud, &fh) };
+    let model_hdr_s: String = if model_hdr_bud > 0.0 && pt::tw(p, &model_hdr_raw, &fh) <= model_hdr_bud { model_hdr_raw } else { String::new() };
     if !model_hdr_s.is_empty() {
         p.text(Pos2::new(x_model, head.center().y), Align2::LEFT_CENTER, &model_hdr_s, fh.clone(), head_c);
     }
     let hover_pos = ui.ctx().pointer_hover_pos().filter(|hp| body.contains(*hp));
-    let rh = 22.0f32;
+    // v0.2.667：行高改走 v666_call_detail_row_h（窄列 / 矮卡紧凑档真实生效），底部越界判定同步按行高半幅。
+    let rh = v666_call_detail_row_h(narrow, body.height() < 150.0);
     let mut yy = head.max.y + 12.0;
     let mut drawn = 0usize;
     for c in calls.iter() {
-        if yy + 8.0 > body.max.y {
+        if yy + rh * 0.5 > body.max.y {
             break;
         }
         drawn += 1;
         let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
-        let hov_row = hover_pos.map(|hp| hp.y >= yy - rh * 0.5 && hp.y < yy + rh * 0.5).unwrap_or(false);
+        // v0.2.667：命中判定与明细桶行同源 detail_row_hit（半开区间 [yy − rh/2, yy + rh/2)）。
+        let hov_row = hover_pos.map(|hp| detail_row_hit(yy - rh * 0.5, hp.y, rh)).unwrap_or(false);
         if hov_row {
             p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, v633_detail_row_hover_a(dark_d)));
             p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 3.5), Vec2::new(2.0, 12.0)), CornerRadius::same(1), col.accent);
@@ -4804,18 +4808,10 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
             if m.is_empty() { jstr(c, "req_model") } else { m }
         };
         let model_val = if model_raw.is_empty() { "（未知模型）" } else { model_raw };
-        let right_val = if !ok_present && !ms_present && status <= 0 {
-            "—".to_string()
-        } else if ok {
-            if ms_present && ms.is_finite() { format!("{:.0} ms", ms.max(0.0)) } else { "— ms".to_string() }
-        } else if status > 0 {
-            if ms_present && ms.is_finite() { format!("HTTP {status} · {:.0} ms", ms.max(0.0)) } else { format!("HTTP {status}") }
-        } else if ms_present && ms.is_finite() {
-            format!("失败 · {:.0} ms", ms.max(0.0))
-        } else {
-            "失败".to_string()
-        };
-        let (tone, ink) = if !ok_present && status <= 0 && !ms_present {
+        // v0.2.667：右列文案改走 v666_call_detail_status（消除与纯函数重复的内联分支，ms 非有限按缺失口径一致）。
+        let right_val = v666_call_detail_status(ok_present, ok, status, ms_present, ms);
+        let ms_ok = ms_present && ms.is_finite();
+        let (tone, ink) = if !ok_present && status <= 0 && !ms_ok {
             (col.muted, col.muted)
         } else if ok {
             (Tone::Green.c500(), pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }))
@@ -4836,11 +4832,12 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
         let right_raw = if pt::tw(p, &right_val, &fm) > right_bud { fit_text(p, &right_val, right_bud, &fm) } else { right_val.clone() };
         let right_s: String = if pt::tw(p, &right_raw, &fm) <= right_bud { right_raw } else { String::new() };
         let right_w = if right_s.is_empty() { 0.0 } else { pt::tw(p, &right_s, &fm) };
-        let model_bud = (right_x - right_w - 6.0 - x_model).max(8.0);
-        let model_txt = fit_text(p, model_val, model_bud, &f);
-        let model_s: String = if pt::tw(p, &model_txt, &f) <= model_bud { model_txt } else { String::new() };
+        // v0.2.667：模型列预算走 v667_call_model_budget（预算不足时省略模型文字，不再以 8px 下限压到右列）。
+        let model_bud = v667_call_model_budget(right_x, right_w, x_model);
+        let model_txt = if model_bud <= 0.0 { String::new() } else { fit_text(p, model_val, model_bud, &f) };
+        let model_s: String = if model_bud > 0.0 && pt::tw(p, &model_txt, &f) <= model_bud { model_txt } else { String::new() };
         if !model_s.is_empty() {
-            p.text(Pos2::new(x_model, yy), Align2::LEFT_CENTER, &model_s, f.clone(), if hov_row { col.ink } else { col.ink });
+            p.text(Pos2::new(x_model, yy), Align2::LEFT_CENTER, &model_s, f.clone(), col.ink);
         }
         if !right_s.is_empty() {
             p.text(Pos2::new(right_x, yy), Align2::RIGHT_CENTER, &right_s, fm.clone(), ink);
@@ -15001,23 +14998,25 @@ mod v665_tests {
 
 /// v0.2.666：traffic 明细真实调用流水右列文案——字段缺失（无 ok / 无 ms / status ≤ 0）给「—」；
 /// 成功给「N ms」；失败有 HTTP 状态给「HTTP 状态 · N ms」或「HTTP 状态」；无状态给「失败 · N ms」或「失败」；
-/// ms 非有限按缺失处理，负值夹到 0。调用点：无（明细行状态文案助手）；测试：v666_call_detail_status_branches。
+/// ms 非有限按缺失处理（v0.2.667：ms_present 但非有限且无 ok / status 时同样给「—」，与文档口径一致），负值夹到 0。
+/// 调用点：traffic_call_detail 数据行；测试：v666_call_detail_status_branches。
 pub fn v666_call_detail_status(ok_present: bool, ok: bool, status: i64, ms_present: bool, ms: f64) -> String {
-    if !ok_present && !ms_present && status <= 0 {
+    let ms_ok = ms_present && ms.is_finite();
+    if !ok_present && !ms_ok && status <= 0 {
         "—".to_string()
     } else if ok {
-        if ms_present && ms.is_finite() {
+        if ms_ok {
             format!("{:.0} ms", ms.max(0.0))
         } else {
             "— ms".to_string()
         }
     } else if status > 0 {
-        if ms_present && ms.is_finite() {
+        if ms_ok {
             format!("HTTP {status} · {:.0} ms", ms.max(0.0))
         } else {
             format!("HTTP {status}")
         }
-    } else if ms_present && ms.is_finite() {
+    } else if ms_ok {
         format!("失败 · {:.0} ms", ms.max(0.0))
     } else {
         "失败".to_string()
@@ -15064,11 +15063,27 @@ pub fn v666_primary_success_pct(
 }
 
 /// v0.2.666：traffic 明细调用行高（px）——紧凑态基 20.0 / 常规基 22.0，窄布局再减 2.0，夹紧 16..=26。
-/// 调用点：无（明细行高旋钮）；测试：v666_call_detail_row_h_bounds。
+/// 调用点：traffic_call_detail（narrow = 内容宽 < 230px，compact = 内容高 < 150px）；测试：v666_call_detail_row_h_bounds。
 pub fn v666_call_detail_row_h(narrow: bool, compact: bool) -> f32 {
     let base = if compact { 20.0f32 } else { 22.0f32 };
     let raw = if narrow { base - 2.0f32 } else { base };
     raw.clamp(16.0f32, 26.0f32)
+}
+
+/// v0.2.667：traffic 调用明细「模型」列可用宽——right_x − right_w − 6px 气口 − x_model。
+/// 常规宽度与原内联一致（> 0）；极窄卡右列占满时夹到 0（旧 max(8) 下限会让模型文字压到右列 6px）；
+/// 任一入参非有限或结果非有限时返回 0.0，负值夹到 0。
+/// 调用点：traffic_call_detail 表头 / 数据行；测试：v667_call_model_budget_bounds。
+pub fn v667_call_model_budget(right_x: f32, right_w: f32, x_model: f32) -> f32 {
+    if !right_x.is_finite() || !right_w.is_finite() || !x_model.is_finite() {
+        return 0.0;
+    }
+    let raw = right_x - right_w - 6.0 - x_model;
+    if raw.is_finite() {
+        raw.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -15090,6 +15105,12 @@ mod v666_tests {
         assert_eq!(v666_call_detail_status(true, false, 0, false, 0.0), "失败");
         assert_eq!(v666_call_detail_status(true, false, 0, true, f64::NAN), "失败");
         assert_eq!(v666_call_detail_status(false, false, 429, true, 12.0), "HTTP 429 · 12 ms");
+        // v0.2.667：ms 存在但非有限按缺失口径处理 —— 无 ok / status 时归「—」（旧式误判为「失败」）。
+        assert_eq!(v666_call_detail_status(false, false, 0, true, f64::NAN), "—");
+        assert_eq!(v666_call_detail_status(false, false, 0, true, f64::INFINITY), "—");
+        assert_eq!(v666_call_detail_status(false, true, 0, true, f64::NEG_INFINITY), "—");
+        assert_eq!(v666_call_detail_status(true, true, 0, true, f64::NEG_INFINITY), "— ms");
+        assert_eq!(v666_call_detail_status(false, false, 503, true, f64::NAN), "HTTP 503");
     }
 
     #[test]
@@ -15120,5 +15141,33 @@ mod v666_tests {
             }
         }
         assert!(v666_call_detail_row_h(true, true) <= v666_call_detail_row_h(false, false));
+    }
+}
+
+#[cfg(test)]
+mod v667_tests {
+    use super::v667_call_model_budget;
+
+    #[test]
+    fn v667_call_model_budget_bounds() {
+        // 常规卡：right_x = 290, right_w = 40, x_model = 86 → 290 − 40 − 6 − 86 = 158。
+        assert_eq!(v667_call_model_budget(290.0, 40.0, 86.0).to_bits(), 158.0f32.to_bits());
+        // 恰好紧贴：right_x − right_w − 6 = x_model → 0。
+        assert_eq!(v667_call_model_budget(190.0, 98.0, 86.0), 0.0);
+        // 极窄卡旧内联 max(8) 会放行 8px 并压到右列；新口径夹回 0。
+        assert_eq!(v667_call_model_budget(118.0, 58.0, 58.0), 0.0);
+        assert_eq!(v667_call_model_budget(118.0, 70.0, 58.0), 0.0);
+        // 负 / 溢出 / 非有限入参统一回落 0.0。
+        assert_eq!(v667_call_model_budget(50.0, -20.0, 100.0), 0.0);
+        assert_eq!(v667_call_model_budget(f32::INFINITY, 10.0, 20.0), 0.0);
+        assert_eq!(v667_call_model_budget(100.0, f32::NAN, 20.0), 0.0);
+        assert_eq!(v667_call_model_budget(100.0, 10.0, f32::NEG_INFINITY), 0.0);
+        assert_eq!(v667_call_model_budget(f32::MAX, -f32::MAX, 10.0), 0.0);
+        // 常规有限非负路径恒 ≥ 0，且随可用宽单调不减。
+        for rw in [0.0f32, 12.0, 40.0, 80.0] {
+            let b = v667_call_model_budget(290.0, rw, 86.0);
+            assert!(b >= 0.0);
+        }
+        assert!(v667_call_model_budget(290.0, 10.0, 86.0) >= v667_call_model_budget(290.0, 40.0, 86.0));
     }
 }

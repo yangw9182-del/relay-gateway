@@ -1026,56 +1026,10 @@ impl NativeApp {
 
     /// v0.2.666：扫描 subscriptions / providers 响应里的账号，首次发现 needs_relogin 时主动 toast 提醒；
     /// 按账号 id 记录已提醒集合，账号恢复（重登成功或不再 needs_relogin）后自动移出集合。
+    /// v0.2.667：提醒集合按响应来源命名空间隔离（逻辑见纯函数 v667_relogin_merge），
+    /// 避免 subscriptions 与 providers 两个响应交替到达时互相清空对方的已提醒记录而反复 toast。
     fn note_relogin_reminders(&mut self, key: &str, v: &Value, now: Instant) {
-        if key != "subscriptions" && key != "providers" {
-            return;
-        }
-        let mut all: Vec<String> = Vec::new();
-        let mut need: Vec<String> = Vec::new();
-        let push_acc = |a: &Value, all: &mut Vec<String>, need: &mut Vec<String>| {
-            if !a.is_object() {
-                return;
-            }
-            let id = jstr(a, "id");
-            let lab = a
-                .get("label")
-                .and_then(|x| x.as_str())
-                .or_else(|| a.get("name").and_then(|x| x.as_str()))
-                .unwrap_or("");
-            let k = if !id.is_empty() {
-                id.to_string()
-            } else if !lab.is_empty() {
-                lab.to_string()
-            } else {
-                return;
-            };
-            all.push(k.clone());
-            if jbool(a, "needs_relogin") {
-                need.push(k);
-            }
-        };
-        for a in jarr(v, "accounts") {
-            push_acc(a, &mut all, &mut need);
-        }
-        for p in jarr(v, "providers") {
-            for a in jarr(p, "accounts") {
-                push_acc(a, &mut all, &mut need);
-            }
-            if let Some(a) = p.get("account") {
-                push_acc(a, &mut all, &mut need);
-            }
-        }
-        if all.is_empty() {
-            return;
-        }
-        // 仅保留当前仍 needs_relogin 的账号，账号恢复 / 重登成功后即从已提醒集合清除。
-        self.relogin_reminded.retain(|k| need.iter().any(|x| x == k));
-        let mut fresh: Vec<String> = Vec::new();
-        for k in &need {
-            if self.relogin_reminded.insert(k.clone()) {
-                fresh.push(k.clone());
-            }
-        }
+        let fresh = v667_relogin_merge(&mut self.relogin_reminded, key, v);
         if !fresh.is_empty() {
             self.toast = Some((
                 format!(
@@ -1176,9 +1130,7 @@ impl NativeApp {
                 }
             };
             // 重登成功：清除该账号的已提醒记录（后续刷新若仍异常可再次提醒）。
-            if !who.is_empty() {
-                self.relogin_reminded.retain(|k| k != &who && !k.contains(&who));
-            }
+            v667_relogin_clear(&mut self.relogin_reminded, &who);
             self.toast = Some((
                 match dup_note {
                     Some(n) => format!("已登录并启用：{who} · {n}"),
@@ -1287,9 +1239,7 @@ impl NativeApp {
                 format!("已登录 provider：{who}")
             };
             self.toast = Some((msg, now));
-            if !who.is_empty() {
-                self.relogin_reminded.retain(|k| !k.contains(&who));
-            }
+            v667_relogin_clear(&mut self.relogin_reminded, &who);
             self.prov_flow = None;
             self.fail_at.remove("providers");
             self.api.get_force("providers", "/api/providers");
@@ -9995,17 +9945,12 @@ impl NativeApp {
         } else {
             jf(&ck, "today_in")
         };
-        let mut recent: Vec<Value> = jarr(&ut, "recent_calls").to_vec();
-        if recent.is_empty() {
-            if let Some(d) = self.cached("logs_calls") {
-                recent = jarr(&d, "calls").to_vec();
-            }
-        }
-        if recent.is_empty() {
-            if let Some(d) = self.cached("calls") {
-                recent = jarr(&d, "calls").to_vec();
-            }
-        }
+        // v0.2.667：调用历史回退改走纯函数 v667_recent_calls —— 优先 ov_calls（未筛选），
+        // 监控流水 logs_calls 仅在未启用任何筛选时作末级回退，不再读取已废弃的旧 `calls` key。
+        let logs_filtered = !self.logs_q.trim().is_empty() || self.logs_only_fail || !self.logs_protocol.is_empty();
+        let ov_calls_cache = self.cached("ov_calls");
+        let logs_calls_cache = self.cached("logs_calls");
+        let recent: Vec<Value> = v667_recent_calls(&ut, ov_calls_cache.as_ref(), logs_calls_cache.as_ref(), logs_filtered);
         let groups_doc = self.cached("groups_full").or_else(|| self.cached("groups")).unwrap_or(Value::Null);
         let grows: Vec<Value> = jarr(&groups_doc, "data").to_vec();
         let date_txt = cu.get("date").and_then(|x| x.as_str()).unwrap_or("今日").to_string();
@@ -14404,6 +14349,132 @@ pub fn v666_rev_group(enabled: bool, id: &str, disabled: &[String]) -> u8 {
     } else {
         0
     }
+}
+
+/// v0.2.667：账号重登提醒合并（纯逻辑，便于回归）——
+/// 提醒键按响应来源加命名空间（subscriptions → `subs:` / providers → `prov:`，并带 provider 作用域），
+/// 仅清理本来源下已恢复（不再 needs_relogin）的键；其它来源的已提醒记录保持不变。
+/// 修复 v0.2.666 旧逻辑：providers 响应通常不带 needs_relogin 字段，旧版统一 retain 会把 subscriptions 刚记录的
+/// 提醒全部清掉，导致两个接口轮询交替到达时每次刷新都重复 toast。
+/// 返回本次新发现需重登的账号显示名（id 优先，缺省 label/name；按响应顺序，重复项去重）。
+pub fn v667_relogin_merge(
+    reminded: &mut std::collections::HashSet<String>,
+    key: &str,
+    v: &Value,
+) -> Vec<String> {
+    let src = match key {
+        "subscriptions" => "subs",
+        "providers" => "prov",
+        _ => return Vec::new(),
+    };
+    let prefix = format!("{src}:");
+    let mut total = 0usize;
+    let mut need: Vec<(String, String)> = Vec::new();
+    let push_acc = |a: &Value, scope: &str, total: &mut usize, need: &mut Vec<(String, String)>| {
+        if !a.is_object() {
+            return;
+        }
+        *total += 1;
+        let id = jstr(a, "id").trim();
+        let lab = a
+            .get("label")
+            .and_then(|x| x.as_str())
+            .or_else(|| a.get("name").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .trim();
+        let base = if !id.is_empty() {
+            id.to_string()
+        } else if !lab.is_empty() {
+            lab.to_string()
+        } else {
+            return;
+        };
+        if jbool(a, "needs_relogin") {
+            // 键尾附带 label（与 base 不同时），重登成功按账号显示名清除时仍可精确命中。
+            let suffix = if !lab.is_empty() && lab != base.as_str() { format!("|{lab}") } else { String::new() };
+            need.push((format!("{prefix}{scope}{base}{suffix}"), base));
+        }
+    };
+    for a in jarr(v, "accounts") {
+        push_acc(a, "", &mut total, &mut need);
+    }
+    for p in jarr(v, "providers") {
+        let pid = [jstr(p, "id"), jstr(p, "key"), jstr(p, "provider")]
+            .into_iter()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let scope = if pid.is_empty() { String::new() } else { format!("{pid}:") };
+        for a in jarr(p, "accounts") {
+            push_acc(a, &scope, &mut total, &mut need);
+        }
+        if let Some(a) = p.get("account") {
+            push_acc(a, &scope, &mut total, &mut need);
+        }
+    }
+    if total == 0 {
+        return Vec::new();
+    }
+    // 仅清理本来源下已恢复的键；其它来源（例如 providers 响应不含 needs_relogin）的提醒记录继续保留。
+    reminded.retain(|k| !k.starts_with(&prefix) || need.iter().any(|(nk, _)| nk == k));
+    let mut fresh: Vec<String> = Vec::new();
+    for (nk, disp) in need {
+        if reminded.insert(nk) {
+            fresh.push(disp);
+        }
+    }
+    fresh
+}
+
+/// v0.2.667：重登成功后按账号显示名 / provider key 清除对应已提醒键（纯逻辑，便于回归）——
+/// 精确匹配键的来源后各段（provider key、账号 id）或 `|` 后的 label 段；
+/// 不再用 `contains` 宽泛子串（旧版可能误清其它账号，且 id 键与 label 不同时清不掉）。
+pub fn v667_relogin_clear(reminded: &mut std::collections::HashSet<String>, who: &str) {
+    let who = who.trim();
+    if who.is_empty() {
+        return;
+    }
+    reminded.retain(|k| {
+        if k == who {
+            return false;
+        }
+        let mut seg = k.splitn(2, '|');
+        let head = seg.next().unwrap_or("");
+        let label = seg.next().unwrap_or("");
+        if label == who {
+            return false;
+        }
+        // 键格式：<src>:<scope?>:<base>；按 provider key / 账号 id / label 精确匹配任一段（忽略来源前缀）。
+        let mut parts = head.split(':');
+        let _src = parts.next();
+        !parts.any(|s| s == who)
+    });
+}
+
+/// v0.2.667：签到与使用统计卡「调用历史」数据源选择（纯逻辑）——
+/// 1) usage_today.recent_calls 非空优先；2) 概览专属未筛选缓存 ov_calls；
+/// 3) 监控流水缓存 logs_calls 仅在未启用任何筛选时作末级回退（避免把筛选结果当全量最近调用展示）。
+/// 旧版末级回退读取已不再拉取的旧 `calls` key（v0.2.666 起概览改用 `ov_calls`），会使回退恒为空。
+pub fn v667_recent_calls(ut: &Value, ov: Option<&Value>, logs: Option<&Value>, logs_filtered: bool) -> Vec<Value> {
+    let a = jarr(ut, "recent_calls");
+    if !a.is_empty() {
+        return a.to_vec();
+    }
+    if let Some(d) = ov {
+        let b = jarr(d, "calls");
+        if !b.is_empty() {
+            return b.to_vec();
+        }
+    }
+    if !logs_filtered {
+        if let Some(d) = logs {
+            let c = jarr(d, "calls");
+            if !c.is_empty() {
+                return c.to_vec();
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -19399,5 +19470,111 @@ mod tests {
         assert_eq!(v666_rev_group(true, "", &dis), 2);
         assert_eq!(v666_rev_group(true, "rev-a", &[]), 0);
         assert_eq!(v666_rev_group(true, "rev-a", &["rev-a".to_string()]), 1);
+    }
+
+    #[test]
+    fn v667_relogin_merge_and_recent_calls_branches() {
+        use super::{v667_recent_calls, v667_relogin_clear, v667_relogin_merge};
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        // 1) 重登提醒合并：subscriptions 首次发现 needs_relogin → 返回显示名并记入 subs 命名空间；
+        //    id 与 label 不同时键尾附带 `|label`，便于重登成功按显示名精确清除。
+        let mut rem: HashSet<String> = HashSet::new();
+        let subs1 = json!({"providers":[{"id":"workbuddy","accounts":[
+            {"id":"a1","label":"主号","needs_relogin":true},
+            {"id":"a2","label":"备号","needs_relogin":false},
+            null,
+            {"label":"无 id 缺省"}
+        ]}]});
+        assert_eq!(v667_relogin_merge(&mut rem, "subscriptions", &subs1), vec!["a1".to_string()]);
+        assert!(rem.contains("subs:workbuddy:a1|主号"));
+        assert_eq!(rem.len(), 1);
+        // 同一响应再次到达不重复提醒。
+        assert!(v667_relogin_merge(&mut rem, "subscriptions", &subs1).is_empty());
+        // 2) providers 响应（账号无 needs_relogin 字段）不得清空 subscriptions 的已提醒记录。
+        let prov1 = json!({"providers":[{"key":"zcode","account":{"label":"ZCode"}}]});
+        assert!(v667_relogin_merge(&mut rem, "providers", &prov1).is_empty());
+        assert!(rem.contains("subs:workbuddy:a1|主号"));
+        // subscriptions 下一次轮询仍不重复 toast。
+        assert!(v667_relogin_merge(&mut rem, "subscriptions", &subs1).is_empty());
+        // 3) providers 账号需要重登时用 prov 命名空间，返回 label 作显示名。
+        let prov2 = json!({"providers":[{"key":"zcode","account":{"label":"ZCode","needs_relogin":true}}]});
+        assert_eq!(v667_relogin_merge(&mut rem, "providers", &prov2), vec!["ZCode".to_string()]);
+        assert!(rem.contains("prov:zcode:ZCode"));
+        assert_eq!(rem.len(), 2);
+        // 4) subscriptions 账号恢复后只清理 subs 键，prov 提醒保留；再次异常可重新提醒。
+        let subs_ok = json!({"providers":[{"id":"workbuddy","accounts":[{"id":"a1","label":"主号","needs_relogin":false}]}]});
+        assert!(v667_relogin_merge(&mut rem, "subscriptions", &subs_ok).is_empty());
+        assert!(!rem.contains("subs:workbuddy:a1|主号"));
+        assert!(rem.contains("prov:zcode:ZCode"));
+        assert_eq!(v667_relogin_merge(&mut rem, "subscriptions", &subs1), vec!["a1".to_string()]);
+        // 5) 空响应不清理既有提醒；未知 key 直接返回空。
+        let empty = json!({"providers":[{"id":"workbuddy","accounts":[]}]});
+        assert!(v667_relogin_merge(&mut rem, "subscriptions", &empty).is_empty());
+        assert!(rem.contains("subs:workbuddy:a1|主号"));
+        assert!(rem.contains("prov:zcode:ZCode"));
+        assert!(v667_relogin_merge(&mut rem, "stats", &subs1).is_empty());
+        // 6) 顶层 accounts 也纳入扫描；重复 id 只提醒一次；本来源旧键按恢复清理，prov 键保留。
+        let top = json!({"accounts":[{"id":"top1","needs_relogin":true},{"id":"top1","needs_relogin":true}]});
+        assert_eq!(v667_relogin_merge(&mut rem, "subscriptions", &top), vec!["top1".to_string()]);
+        assert!(rem.contains("subs:top1"));
+        assert!(!rem.contains("subs:workbuddy:a1|主号"));
+        assert!(rem.contains("prov:zcode:ZCode"));
+
+        // 7) 重登成功清除：按显示名（label 段）精确清除对应键，不误清其它账号；按 id / 空名分支。
+        let mut clr: HashSet<String> = HashSet::new();
+        for k in [
+            "subs:workbuddy:a1|主号",
+            "subs:workbuddy:a2|备号",
+            "subs:workbuddy:a3",
+            "prov:zcode:ZCode",
+            "prov:zcode:ZCode2|主号2",
+        ] {
+            clr.insert(k.to_string());
+        }
+        v667_relogin_clear(&mut clr, "主号");
+        assert!(!clr.contains("subs:workbuddy:a1|主号"));
+        assert!(clr.contains("subs:workbuddy:a2|备号"));
+        assert!(clr.contains("subs:workbuddy:a3"));
+        assert!(clr.contains("prov:zcode:ZCode"));
+        assert!(clr.contains("prov:zcode:ZCode2|主号2"));
+        // 按 id 精确清除（不误伤前缀 / 子串相近的 id）。
+        v667_relogin_clear(&mut clr, "a3");
+        assert!(!clr.contains("subs:workbuddy:a3"));
+        assert!(clr.contains("subs:workbuddy:a2|备号"));
+        // 按无 label 后缀的 provider 键清除；空名 / 空白名不清理任何键。
+        v667_relogin_clear(&mut clr, "ZCode");
+        assert!(!clr.contains("prov:zcode:ZCode"));
+        assert!(clr.contains("prov:zcode:ZCode2|主号2"));
+        let before = clr.len();
+        v667_relogin_clear(&mut clr, "");
+        v667_relogin_clear(&mut clr, "  ");
+        assert_eq!(clr.len(), before);
+        // 按 provider key（scope 段）清除该 provider 名下剩余提醒。
+        clr.insert("prov:zcode:acc|账号".to_string());
+        v667_relogin_clear(&mut clr, "zcode");
+        assert!(!clr.contains("prov:zcode:ZCode2|主号2"));
+        assert!(!clr.contains("prov:zcode:acc|账号"));
+        assert!(clr.contains("subs:workbuddy:a2|备号"));
+
+        // 调用历史数据源：usage_today.recent_calls 优先。
+        let ut = json!({"recent_calls":[{"id":"ut"}]});
+        let ov = json!({"calls":[{"id":"ov"}]});
+        let logs = json!({"calls":[{"id":"logs"}]});
+        assert_eq!(v667_recent_calls(&ut, Some(&ov), Some(&logs), false), vec![json!({"id":"ut"})]);
+        // 缺失时优先未筛选的 ov_calls（即使 logs_calls 存在且未筛选）。
+        let ut0 = json!({});
+        assert_eq!(v667_recent_calls(&ut0, Some(&ov), Some(&logs), false), vec![json!({"id":"ov"})]);
+        // ov_calls 为空 / 缺失时，未筛选的 logs_calls 作末级回退。
+        let ov_empty = json!({"calls":[]});
+        assert_eq!(v667_recent_calls(&ut0, Some(&ov_empty), Some(&logs), false), vec![json!({"id":"logs"})]);
+        assert_eq!(v667_recent_calls(&ut0, None, Some(&logs), false), vec![json!({"id":"logs"})]);
+        // 监控流水启用了筛选 → 不把筛选结果当全量最近调用。
+        assert!(v667_recent_calls(&ut0, Some(&ov_empty), Some(&logs), true).is_empty());
+        assert!(v667_recent_calls(&ut0, None, Some(&logs), true).is_empty());
+        // 全部缺失 / 为空 → 空列表。
+        assert!(v667_recent_calls(&ut0, None, None, false).is_empty());
+        assert!(v667_recent_calls(&json!({"recent_calls":[]}), Some(&json!({"ok":true})), Some(&json!({"calls":[]})), false).is_empty());
     }
 }

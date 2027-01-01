@@ -2844,10 +2844,13 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
     // 最近签到（今日，最新 50 条，来自 checkin_state）。
     let mut recent_checkins: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
-        let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
-        if ts < day_start_s {
+        // v0.2.667：`last_run` 是本地 wall-clock 字符串，`parse_local_secs` 按 UTC 计秒；
+        // 直接与本地零点 epoch（day_start_s）比较会在非 UTC 时区混入昨日记录。
+        // 这里按本地日期前缀精确判定「今日」，`ts` 仅保留既有展示口径。
+        if !v667_last_run_is_today(v.last_run.as_str(), &today) {
             continue;
         }
+        let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
         recent_checkins.push(json!({
             "name": name,
             "ok": v.ok,
@@ -4261,6 +4264,29 @@ fn v666_checkin_priority(
     score
 }
 
+/// v0.2.667：分片截断前排序键（元组升序）：首要键 `pending`（false 普通站 < true 上轮
+/// 超时遗留站，保持「pending 排到队尾」语义），其次 `v666_checkin_priority`（越小越先），
+/// 再次最久未跑（空串最早），最后名称。
+fn v667_checkin_order_key<'a>(
+    site: &'a gw_runtime::checkin::CheckinSite,
+    st: Option<&'a gw_runtime::checkin::SiteState>,
+    pending: bool,
+) -> (bool, i32, &'a str, &'a str) {
+    let pri = v666_checkin_priority(site, st);
+    let last = st.map(|v| v.last_run.as_str()).unwrap_or("");
+    (pending, pri, last, site.name.as_str())
+}
+
+/// v0.2.667：`last_run`（本地时间字符串 `YYYY-MM-DD HH:MM:SS`）的日期部分是否等于
+/// 本地日期 `today`。`parse_local_secs` 把本地 naive 时间按 UTC 计秒，直接与本地零点
+/// epoch 比较会在非 UTC 时区漏掉或混入跨日记录；这里改为日期前缀精确比较。
+fn v667_last_run_is_today(last_run: &str, today: &str) -> bool {
+    if today.is_empty() {
+        return false;
+    }
+    last_run.get(..10) == Some(today)
+}
+
 /// 与 [`run_checkin`] 相同，但可选 `limit` 分片上限（与 Python `run_all(limit=...)`
 /// 同口径：按 `(last_run, name)` 最久未跑优先排序，只取前 `limit` 站）。
 /// 每日自动轮用它做"分片推进"，避免整轮 1500s 被截断导致尾巴站永远轮不到。
@@ -4369,14 +4395,14 @@ pub async fn run_checkin_limited(
             targets.sort_by(|a, b| {
                 let sa = state_snap.sites.get(&a.name);
                 let sb = state_snap.sites.get(&b.name);
+                // v0.2.667：排序前已按 pending 做过队尾分区，这里必须把 pending 作为首要
+                // 排序键，否则 v0.2.666 的优先级排序会把上轮超时遗留站重新顶到前面，
+                // 截断后普通站反而轮不到。
+                let pend_a = pend.iter().any(|n| n == &a.name);
+                let pend_b = pend.iter().any(|n| n == &b.name);
                 // v0.2.666：大厂/高价值优先、重复失败靠后；同档仍按最久未跑 + 名称定序。
-                let pa = v666_checkin_priority(a, sa);
-                let pb = v666_checkin_priority(b, sb);
-                let la = sa.map(|v| v.last_run.as_str()).unwrap_or("");
-                let lb = sb.map(|v| v.last_run.as_str()).unwrap_or("");
-                pa.cmp(&pb)
-                    .then_with(|| la.cmp(lb))
-                    .then_with(|| a.name.cmp(&b.name))
+                v667_checkin_order_key(a, sa, pend_a)
+                    .cmp(&v667_checkin_order_key(b, sb, pend_b))
             });
             targets.truncate(lim);
         }
@@ -12660,6 +12686,66 @@ mod v661_tests {
         assert!(v666_checkin_priority(&hv_multi, Some(&st_combo)) < 0);
         // 普通站 + 重复失败 → 80，排在普通正常站之后。
         assert!(v666_checkin_priority(&base, Some(&st_fail3)) > 0);
+    }
+
+    // ---------- v0.2.667：签到排序保留 pending 队尾 + 用量最近签到按本地日期过滤 ----------
+    #[test]
+    fn v667_checkin_order_keeps_pending_tail_and_usage_today_filter() {
+        use super::{v667_checkin_order_key, v667_last_run_is_today};
+        use gw_runtime::checkin::{CheckinSite, SiteState};
+
+        // 本地日期前缀判定：今天任意时刻为 true，昨天/明天/空串/坏格式为 false。
+        assert!(v667_last_run_is_today("2027-01-02 00:00:00", "2027-01-02"));
+        assert!(v667_last_run_is_today("2027-01-02 23:59:59", "2027-01-02"));
+        assert!(v667_last_run_is_today("2027-01-02", "2027-01-02"));
+        assert!(!v667_last_run_is_today("2027-01-01 23:59:59", "2027-01-02"));
+        assert!(!v667_last_run_is_today("2027-01-03 00:00:00", "2027-01-02"));
+        assert!(!v667_last_run_is_today("", "2027-01-02"));
+        assert!(!v667_last_run_is_today("2027-01-02 09:00:00", ""));
+        // 非 ASCII / 短串不 panic。
+        assert!(!v667_last_run_is_today("中文日期前缀超过十个字符", "2027-01-02"));
+        assert!(!v667_last_run_is_today("2027-01", "2027-01-02"));
+
+        let base = CheckinSite {
+            name: "普通小站".into(),
+            ..CheckinSite::default()
+        };
+        let mut hv = base.clone();
+        hv.name = "词元树_Tree.ai".into();
+        let st = |v: serde_json::Value| -> SiteState { serde_json::from_value(v).unwrap() };
+        let old_st = st(serde_json::json!({"last_run": "2026-12-31 08:00:00"}));
+        let new_st = st(serde_json::json!({"last_run": "2027-01-01 08:00:00"}));
+
+        // 同层：高价值（-100）排在普通站（0）前；同分按 last_run 最久未跑优先。
+        assert!(
+            v667_checkin_order_key(&hv, None, false) < v667_checkin_order_key(&base, None, false)
+        );
+        assert!(
+            v667_checkin_order_key(&base, Some(&old_st), false)
+                < v667_checkin_order_key(&base, Some(&new_st), false)
+        );
+        // pending 是首要键：即使高价值，pending=true 也必须排在普通站之后（队尾）。
+        assert!(
+            v667_checkin_order_key(&base, None, false)
+                < v667_checkin_order_key(&hv, None, true)
+        );
+        // 同档同 last_run 时按名称稳定定序。
+        let mut base_a = base.clone();
+        base_a.name = "a站".into();
+        let mut base_b = base.clone();
+        base_b.name = "b站".into();
+        assert!(
+            v667_checkin_order_key(&base_a, None, false)
+                < v667_checkin_order_key(&base_b, None, false)
+        );
+        // 模拟截断：普通站 + pending 高价值站，limit=1 时必须保留普通站。
+        let mut targets = vec![(hv.clone(), true), (base.clone(), false)];
+        targets.sort_by(|a, b| {
+            v667_checkin_order_key(&a.0, None, a.1)
+                .cmp(&v667_checkin_order_key(&b.0, None, b.1))
+        });
+        targets.truncate(1);
+        assert_eq!(targets[0].0.name, "普通小站");
     }
 
     // ---------- v0.2.666：豆包 login 粘贴 Cookie 导入字段解析与助手 ----------

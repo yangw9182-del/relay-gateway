@@ -8,9 +8,13 @@ use std::process::Command;
 /// 在 PATH 与 Windows Kits 目录中查找 rc.exe（按 SDK 版本号倒序取最新）。
 fn find_rc() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RC_EXE") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
+        // v0.2.667：兼容用户在 PowerShell / 环境变量里写成带双引号的路径。
+        let raw = p.trim().trim_matches('"');
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     if let Ok(out) = Command::new("where").arg("rc.exe").output() {
@@ -61,6 +65,7 @@ fn find_rc() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-env-changed=RC_EXE");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -83,17 +88,23 @@ fn main() {
     let out = PathBuf::from(out_dir);
     let rc_file = out.join("relay_gateway_icon.rc");
     let res_file = out.join("relay_gateway_icon.res");
-    // .rc 正文只用 ASCII 相对路径，rc.exe 的工作目录设为 crate 根，
-    // 避免仓库路径含中文 / 空格时 ANSI .rc 解析失败；输出路径经 Command 以 Unicode 传递。
-    if std::fs::write(&rc_file, "1 ICON \"icons/icon.ico\"\n").is_err() {
+    let ico_file = out.join("relay_gateway_icon.ico");
+    // v0.2.667：rc.exe 对命令行 / .rc 文件里的非 ASCII 路径兼容性差（本仓库位于中文目录时 OUT_DIR
+    // 本身含中文，旧版把 OUT_DIR 下的 .rc / .res 绝对路径直接交给 rc.exe 可能静默失败）。
+    // 改为先把图标暂存到 OUT_DIR，再让 rc.exe 以 OUT_DIR 为工作目录、只接收纯 ASCII 相对文件名，
+    // .rc 正文也只引用同目录 ASCII 文件名；最终 OUTPUT_DIR 下的 .res 路径只交给 rustc / link.exe。
+    if std::fs::copy(manifest.join("icons").join("icon.ico"), &ico_file).is_err() {
+        return;
+    }
+    if std::fs::write(&rc_file, "1 ICON \"relay_gateway_icon.ico\"\n").is_err() {
         return;
     }
     let status = Command::new(&rc)
-        .current_dir(&manifest)
+        .current_dir(&out)
         .arg("/nologo")
         .arg("/fo")
-        .arg(&res_file)
-        .arg(&rc_file)
+        .arg("relay_gateway_icon.res")
+        .arg("relay_gateway_icon.rc")
         .status();
     if let Ok(s) = status {
         if s.success() && res_file.is_file() {

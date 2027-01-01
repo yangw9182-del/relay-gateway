@@ -41,17 +41,32 @@ fn ov_refresh_ttl(focused: bool) -> f64 {
     if focused { OV_TTL_FOCUSED } else { OV_TTL_UNFOCUSED }
 }
 
+/// v0.2.667：stats 是否比 ov_calls 更晚返回（用于避免写操作 / 托盘动作刷新 stats 后仍展示陈旧 ov_calls）。
+fn ov_stats_is_newer(stats_at: Option<Instant>, own_at: Option<Instant>) -> bool {
+    match (stats_at, own_at) {
+        (Some(s), Some(o)) => s.saturating_duration_since(o) > std::time::Duration::ZERO,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 /// v0.2.666：概览最近调用行选择（纯逻辑，便于回归）——
-/// 1) 概览专属缓存 `ov_calls`（/api/calls?limit=60）有行时优先；
+/// 1) 概览专属缓存 `ov_calls`（/api/calls?limit=60）有行且不比 stats 旧时优先；
 /// 2) 否则若 stats 已返回（非 null）用 `stats.calls`（lite 最近 20 条，同源且未经日志页筛选）；
 /// 3) 仅当 stats 尚未返回时才退回旧共享 `calls` 缓存作首帧占位。
-fn ov_pick_calls(own: &Value, stats: &Value, legacy: &Value) -> Vec<Value> {
+/// v0.2.667：若 stats 比 ov_calls 更新（如写操作刚强制刷新 stats），先展示更新鲜的 stats.calls，
+/// 不再优先展示陈旧的 ov_calls 快照；常规轮询同帧先发 stats 后发 ov_calls，仍优先 ov_calls。
+fn ov_pick_calls(own: &Value, stats: &Value, legacy: &Value, stats_newer: bool) -> Vec<Value> {
     let a = jarr(own, "calls");
-    if !a.is_empty() {
+    let stats_loaded = !stats.is_null();
+    if !a.is_empty() && !(stats_newer && stats_loaded) {
         return a.to_vec();
     }
-    if !stats.is_null() {
+    if stats_loaded {
         return jarr(stats, "calls").to_vec();
+    }
+    if !a.is_empty() {
+        return a.to_vec();
     }
     jarr(legacy, "calls").to_vec()
 }
@@ -570,7 +585,11 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     let calls: Vec<Value> = {
         let own = app.cached(OV_CALLS_KEY).unwrap_or(Value::Null);
         let legacy = app.cached("calls").unwrap_or(Value::Null);
-        ov_pick_calls(&own, &stats, &legacy)
+        let stats_newer = ov_stats_is_newer(
+            app.at.get(OV_STATS_KEY).copied(),
+            app.at.get(OV_CALLS_KEY).copied(),
+        );
+        ov_pick_calls(&own, &stats, &legacy, stats_newer)
     };
     let data = OvData { stats, series, ck, groups, models, ledger, calls };
     let mut out = OvOut::default();
@@ -1538,7 +1557,7 @@ mod tests {
         let own = serde_json::json!({"calls": [{"id": "own"}]});
         let stats = serde_json::json!({"calls": [{"id": "stats"}], "sla": {"success_pct": 99.5}, "routes": [{"model": "m"}]});
         let legacy = serde_json::json!({"calls": [{"id": "legacy"}]});
-        let got = ov_pick_calls(&own, &stats, &legacy);
+        let got = ov_pick_calls(&own, &stats, &legacy, false);
         assert_eq!(got.len(), 1);
         assert_eq!(call_id(&got[0]), Some("own"));
         // stats 的 sla / routes 字段随 OvData::stats 原样透传给 ovmods::draw_body。
@@ -1546,17 +1565,48 @@ mod tests {
         assert_eq!(jarr(&stats, "routes").len(), 1);
 
         let empty_own = serde_json::json!({"calls": []});
-        let got = ov_pick_calls(&empty_own, &stats, &legacy);
+        let got = ov_pick_calls(&empty_own, &stats, &legacy, false);
         assert_eq!(call_id(&got[0]), Some("stats"));
 
-        let got = ov_pick_calls(&empty_own, &Value::Null, &legacy);
+        let got = ov_pick_calls(&empty_own, &Value::Null, &legacy, false);
         assert_eq!(call_id(&got[0]), Some("legacy"));
 
-        assert!(ov_pick_calls(&Value::Null, &Value::Null, &Value::Null).is_empty());
+        assert!(ov_pick_calls(&Value::Null, &Value::Null, &Value::Null, false).is_empty());
 
         // stats 已加载且调用为空：不再退回可能被日志页筛选污染的共享 calls。
         let empty_stats = serde_json::json!({"calls": []});
-        assert!(ov_pick_calls(&empty_own, &empty_stats, &legacy).is_empty());
+        assert!(ov_pick_calls(&empty_own, &empty_stats, &legacy, false).is_empty());
+    }
+
+    #[test]
+    fn v667_ov_pick_calls_prefers_newer_stats_over_stale_own() {
+        let own = serde_json::json!({"calls": [{"id": "own-old"}]});
+        let stats = serde_json::json!({"calls": [{"id": "stats-fresh"}]});
+        let legacy = serde_json::json!({"calls": [{"id": "legacy"}]});
+        // 写操作刚强制刷新 stats：stats 更新鲜，先展示 stats.calls。
+        let got = ov_pick_calls(&own, &stats, &legacy, true);
+        assert_eq!(call_id(&got[0]), Some("stats-fresh"));
+        // stats 新鲜但调用为空：不应回退到陈旧 ov_calls 快照。
+        let empty_stats = serde_json::json!({"calls": []});
+        assert!(ov_pick_calls(&own, &empty_stats, &legacy, true).is_empty());
+        // stats 未返回时即使 stats_newer 为真也仍可展示已有 ov_calls。
+        let got = ov_pick_calls(&own, &Value::Null, &legacy, true);
+        assert_eq!(call_id(&got[0]), Some("own-old"));
+        // 常规轮询 stats 不比 ov_calls 新：仍优先 ov_calls（60 条）。
+        let got = ov_pick_calls(&own, &stats, &legacy, false);
+        assert_eq!(call_id(&got[0]), Some("own-old"));
+    }
+
+    #[test]
+    fn v667_ov_stats_is_newer_boundaries() {
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(5);
+        assert!(!ov_stats_is_newer(Some(t0), Some(t0)));
+        assert!(!ov_stats_is_newer(Some(t0), Some(t1)));
+        assert!(ov_stats_is_newer(Some(t1), Some(t0)));
+        assert!(ov_stats_is_newer(Some(t1), None));
+        assert!(!ov_stats_is_newer(None, Some(t0)));
+        assert!(!ov_stats_is_newer(None, None));
     }
 }
 

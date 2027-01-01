@@ -812,6 +812,17 @@ impl SubStore {
             if acct.base_url_override.is_none() {
                 acct.base_url_override = existing.base_url_override.clone();
             }
+            // v0.2.667：新值未携带 user_id（None/空白）时保留旧 user_id，
+            // 避免合并后身份丢失，导致后续同 label 但不同 user_id 的账号被误合并。
+            if acct
+                .user_id
+                .as_deref()
+                .map(v666_norm_identity)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                acct.user_id = existing.user_id.clone();
+            }
             // v0.2.666：同账号合并规则 ——
             // - `renewed_at` 非默认（Some）代表「登录成功 / 刷新成功」写回，允许以新状态清掉旧错误与重登标记；
             // - 否则 needs_relogin / relogin_reason / last_error / renewed_at / expires_at 仅在新值
@@ -2470,6 +2481,20 @@ impl SubStore {
         // 防止同一账号被并发刷新导致 refresh_token 轮换互相覆盖或状态写回乱序。
         let acct_lock = self.account_refresh_lock(provider, acct);
         let _acct_guard = acct_lock.lock().await;
+        // v0.2.667：等待锁期间账号可能已被其他路径刷新/更新；拿到锁后以最新快照为准，
+        // 避免拿旧 refresh_token 重复刷新，或把旧凭据/错误状态写回覆盖新值。
+        if !acct.id.trim().is_empty() {
+            let latest = {
+                let data = self.load_or_read();
+                data.providers
+                    .get(provider)
+                    .and_then(|p| p.accounts.iter().find(|a| a.id == acct.id))
+                    .cloned()
+            };
+            if let Some(latest) = latest {
+                *acct = latest;
+            }
+        }
         let client = http.client(acct.proxy.as_deref());
         let now = now_epoch_secs();
         let near_exp = acct.expires_at.is_some_and(|exp| exp <= now.saturating_add(120));
@@ -5488,6 +5513,95 @@ mod tests {
             .expect("same-account refresh should finish after lock release")
             .unwrap();
         assert!(res.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v667_apply_upsert_preserves_user_id_when_incoming_missing() {
+        let mut data = SubStoreFile::default();
+        let first = SubAccount {
+            id: "acc-uid".into(),
+            label: "same@example.com".into(),
+            user_id: Some("UID-A".into()),
+            access_token: "t1".into(),
+            ..Default::default()
+        };
+        let saved1 = SubStore::apply_upsert(&mut data, "gemini", first, true);
+        assert_eq!(saved1.id, "acc-uid");
+
+        // 新值无 user_id（None）：按 label 合并，但必须保留旧 user_id。
+        let reimport = SubAccount {
+            label: " SAME@example.com ".into(),
+            access_token: "t2".into(),
+            ..Default::default()
+        };
+        let saved2 = SubStore::apply_upsert(&mut data, "gemini", reimport, false);
+        assert_eq!(saved2.id, "acc-uid");
+        assert_eq!(saved2.access_token, "t2");
+        assert_eq!(saved2.user_id.as_deref(), Some("UID-A"));
+
+        // 空白 user_id 同样视为缺失并保留旧值。
+        let reimport_blank = SubAccount {
+            label: "same@example.com".into(),
+            user_id: Some("   ".into()),
+            access_token: "t3".into(),
+            ..Default::default()
+        };
+        let saved3 = SubStore::apply_upsert(&mut data, "gemini", reimport_blank, false);
+        assert_eq!(saved3.id, "acc-uid");
+        assert_eq!(saved3.user_id.as_deref(), Some("UID-A"));
+
+        // 身份保留后，同 label 但不同 user_id 的账号绝不能再被误合并。
+        let other = SubAccount {
+            label: "same@example.com".into(),
+            user_id: Some("uid-b".into()),
+            access_token: "t4".into(),
+            ..Default::default()
+        };
+        let saved4 = SubStore::apply_upsert(&mut data, "gemini", other, false);
+        assert_ne!(saved4.id, "acc-uid");
+        assert_eq!(data.providers["gemini"].accounts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn v667_ensure_valid_token_reloads_latest_snapshot_after_lock() {
+        let (store, dir) = temp_sub_store("v667reload");
+        let http = Arc::new(HttpPool::new().unwrap());
+        let now = now_epoch_secs();
+        let fresh_exp = now.saturating_add(3600);
+        store
+            .upsert_account(
+                "workbuddy",
+                SubAccount {
+                    id: "wb-acc-1".into(),
+                    label: "User@Example.com".into(),
+                    access_token: "new-tok-123456".into(),
+                    refresh_token: None,
+                    expires_at: Some(fresh_exp),
+                    enabled: true,
+                    renewed_at: Some(now),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        // 模拟后台续期持有的旧快照：过期时间已临期、token 仍是旧的。
+        let mut stale = SubAccount {
+            id: "wb-acc-1".into(),
+            label: "User@Example.com".into(),
+            access_token: "old-tok-123456".into(),
+            refresh_token: None,
+            expires_at: Some(now.saturating_sub(10)),
+            enabled: true,
+            ..Default::default()
+        };
+        store
+            .ensure_valid_token(&http, "workbuddy", &mut stale, false)
+            .await
+            .unwrap();
+        // 拿到锁后必须采用最新快照：不应停留在旧 token / 旧过期时间。
+        assert_eq!(stale.access_token, "new-tok-123456");
+        assert_eq!(stale.expires_at, Some(fresh_exp));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

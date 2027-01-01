@@ -32,15 +32,21 @@ const DEFAULT_PORT: u16 = 8788;
 /// 与 tauri.conf.json 的 identifier 保持一致，安装版快捷方式与运行中窗口可归为同一任务栏项。
 const APP_USER_MODEL_ID: &str = "com.relaygateway.desktop";
 
+/// v0.2.667：AUMID 的 UTF-16 零结尾缓冲抽成纯函数，便于单测校验结尾与内容。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn aumid_wide() -> Vec<u16> {
+    APP_USER_MODEL_ID
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// v0.2.666：必须在创建任何窗口 / 托盘图标之前调用（main 第一条语句）。
 /// FFI 传入的 PCWSTR 指向本函数内的 UTF-16 缓冲；缓冲在调用返回前始终存活。
 #[cfg(windows)]
 fn set_app_user_model_id() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-    let wide: Vec<u16> = APP_USER_MODEL_ID
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = aumid_wide();
     // HRESULT < 0 表示失败：此时不阻塞启动，窗口仍会回退到 with_icon / exe 资源图标。
     let _hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
 }
@@ -586,4 +592,33 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v667_aumid_wide_is_nul_terminated_ascii() {
+        let w = aumid_wide();
+        assert_eq!(w.last().copied(), Some(0));
+        assert!(!w[..w.len() - 1].contains(&0));
+        assert_eq!(
+            String::from_utf16(&w[..w.len() - 1]).unwrap(),
+            APP_USER_MODEL_ID
+        );
+        assert!(APP_USER_MODEL_ID
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"'));
+    }
+
+    #[test]
+    fn v667_aumid_matches_tauri_identifier() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json 应为合法 JSON");
+        assert_eq!(
+            conf.get("identifier").and_then(|v| v.as_str()),
+            Some(APP_USER_MODEL_ID)
+        );
+    }
 }

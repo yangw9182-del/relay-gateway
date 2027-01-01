@@ -297,7 +297,11 @@ impl CallHistStore {
         let Ok(conn) = open_ro(&db_path) else {
             return json!({"ok": false, "error": "打开 call_history.db 失败"});
         };
-        let (where_sql, binds) = build_where(p);
+        // v0.2.667：旧版 call_history.db 可能还没有 site_host/site 两列（只在写入端首次
+        // init_db 时才 ALTER）。读路径必须以只读连接兼容旧库，否则 SELECT 失败会让
+        // 整页明细/汇总凭空变空。
+        let has_site = callhist_has_site_cols(&conn);
+        let (where_sql, binds) = build_where(p, has_site);
         let args = bind_refs(&binds);
 
         let total: i64 = conn
@@ -402,8 +406,9 @@ impl CallHistStore {
         // v0.2.592：饱和口径抽到 v592_offset_as_i64，常规值逐值不变。
         let offset = v592_offset_as_i64(p.offset);
         let rows: Vec<Value> = {
+            let site_sel = callhist_site_select(has_site);
             let sql = format!(
-                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,site_host,site
+                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,{site_sel}
                  FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
             );
             match conn.prepare(&sql) {
@@ -448,14 +453,16 @@ impl CallHistStore {
         let Ok(conn) = open_ro(&db_path) else {
             return out;
         };
-        let (where_sql, binds) = build_where(p);
+        let has_site = callhist_has_site_cols(&conn);
+        let (where_sql, binds) = build_where(p, has_site);
         let args = bind_refs(&binds);
         let limit = p.limit.clamp(1, 50_000) as i64;
         // usize::MAX 直接 as i64 会回绕成 -1；先饱和到 i64::MAX（与 query 一致）。
         // v0.2.592：复用 v592_offset_as_i64，query 与 export 同一口径。
         let offset = v592_offset_as_i64(p.offset);
+        let site_sel = callhist_site_select(has_site);
         let sql = format!(
-            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,site_host,site
+            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,{site_sel}
              FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -570,7 +577,22 @@ fn like_escape(s: &str) -> String {
     out
 }
 
-fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
+/// v0.2.667：只读连接上探测旧库是否已有 `site_host`/`site` 列（表不存在时同样 false）。
+fn callhist_has_site_cols(conn: &Connection) -> bool {
+    conn.prepare("SELECT site_host, site FROM call_history LIMIT 0")
+        .is_ok()
+}
+
+/// v0.2.667：明细查询投影里的站点列；旧库缺列时补空串占位，保证 `row_to_json` 列下标不变。
+fn callhist_site_select(has_site: bool) -> &'static str {
+    if has_site {
+        "site_host,site"
+    } else {
+        "'' AS site_host,'' AS site"
+    }
+}
+
+fn build_where(p: &CallHistQuery, has_site: bool) -> (String, Vec<rusqlite::types::Value>) {
     let mut wheres: Vec<String> = Vec::new();
     let mut binds: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(v) = p.from {
@@ -644,9 +666,16 @@ fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
         // 会把首尾空格带进 LIKE，导致搜索框" foo "永远搜不到。
         // v0.2.506：转义 LIKE 通配符（与 /api/calls 的按字面量 contains 口径一致）。
         let v = like_escape(v.trim());
-        wheres.push(format!(
-            "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\' OR account LIKE ?{n} ESCAPE '\\' OR provider LIKE ?{n} ESCAPE '\\' OR note LIKE ?{n} ESCAPE '\\' OR gid LIKE ?{n} ESCAPE '\\' OR site LIKE ?{n} ESCAPE '\\' OR site_host LIKE ?{n} ESCAPE '\\')"
-        ));
+        // v0.2.667：旧库缺 site_host/site 列时不把这两列写进 WHERE，避免 q 搜索整页失败。
+        if has_site {
+            wheres.push(format!(
+                "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\' OR account LIKE ?{n} ESCAPE '\\' OR provider LIKE ?{n} ESCAPE '\\' OR note LIKE ?{n} ESCAPE '\\' OR gid LIKE ?{n} ESCAPE '\\' OR site LIKE ?{n} ESCAPE '\\' OR site_host LIKE ?{n} ESCAPE '\\')"
+            ));
+        } else {
+            wheres.push(format!(
+                "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\' OR account LIKE ?{n} ESCAPE '\\' OR provider LIKE ?{n} ESCAPE '\\' OR note LIKE ?{n} ESCAPE '\\' OR gid LIKE ?{n} ESCAPE '\\')"
+            ));
+        }
         binds.push(rusqlite::types::Value::Text(format!("%{v}%")));
     }
     let sql = if wheres.is_empty() {
@@ -1372,11 +1401,14 @@ mod tests {
         use rusqlite::types::Value as Sql;
         // from/to 超过 i64::MAX 不得回绕为负数：from 退化到 i64::MAX（不会匹配任何记录），
         // to 退化到 i64::MAX（覆盖全部记录），而不是反向过滤。
-        let (sql, binds) = build_where(&CallHistQuery {
-            from: Some(u64::MAX),
-            to: Some(u64::MAX),
-            ..Default::default()
-        });
+        let (sql, binds) = build_where(
+            &CallHistQuery {
+                from: Some(u64::MAX),
+                to: Some(u64::MAX),
+                ..Default::default()
+            },
+            true,
+        );
         assert_eq!(sql, "WHERE ts >= ?1 AND ts <= ?2");
         assert_eq!(binds.len(), 2);
         match (&binds[0], &binds[1]) {
@@ -1574,12 +1606,15 @@ mod tests {
         assert_eq!(like_escape("c:\\tmp"), "c:\\\\tmp");
         assert_eq!(like_escape("%_\\"), "\\%\\_\\\\");
         // 与 build_where 的绑定保持一致：q 里 trim 后转义，account/model 同样转义。
-        let (sql, binds) = build_where(&CallHistQuery {
-            q: Some("  a%b_c  ".into()),
-            account: Some("x%".into()),
-            model: Some("m_1".into()),
-            ..Default::default()
-        });
+        let (sql, binds) = build_where(
+            &CallHistQuery {
+                q: Some("  a%b_c  ".into()),
+                account: Some("x%".into()),
+                model: Some("m_1".into()),
+                ..Default::default()
+            },
+            true,
+        );
         assert!(
             sql.starts_with("WHERE account LIKE ?1 ESCAPE '\\' AND (model LIKE ?2 ESCAPE '\\' OR req_model LIKE ?2 ESCAPE '\\' OR real_model LIKE ?2 ESCAPE '\\') AND (model LIKE ?3 ESCAPE '\\'"),
             "{sql}"
@@ -1598,12 +1633,15 @@ mod tests {
             other => panic!("q 应为 trim 并转义后的文本: {other:?}"),
         }
         // v0.2.506：provider/account/model 绑定前同样 trim 首尾空白。
-        let (sql2, binds2) = build_where(&CallHistQuery {
-            provider: Some("  api.openai.com  ".into()),
-            account: Some(" acct1 ".into()),
-            model: Some(" gpt-4o ".into()),
-            ..Default::default()
-        });
+        let (sql2, binds2) = build_where(
+            &CallHistQuery {
+                provider: Some("  api.openai.com  ".into()),
+                account: Some(" acct1 ".into()),
+                model: Some(" gpt-4o ".into()),
+                ..Default::default()
+            },
+            true,
+        );
         assert!(sql2.contains("provider = ?1"), "{sql2}");
         assert_eq!(binds2.len(), 3);
         match (&binds2[0], &binds2[1], &binds2[2]) {
@@ -2359,6 +2397,66 @@ mod tests {
         assert_eq!(v2["rows"][0]["site"], "", "{v2}");
         assert_eq!(v2["rows"][0]["site_host"], "", "{v2}");
         store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // v0.2.667：旧库（26 列、无 site_host/site）只读查询 / q 搜索 / CSV 导出不得变空。
+    #[test]
+    fn v667_legacy_db_without_site_columns_still_queryable() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_667_legacy_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("call_history.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE call_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL, gid TEXT NOT NULL, provider TEXT NOT NULL,
+                    model TEXT NOT NULL, account TEXT NOT NULL, stream INTEGER NOT NULL,
+                    ms INTEGER NOT NULL, ok INTEGER NOT NULL, note TEXT NOT NULL,
+                    protocol TEXT NOT NULL, req_model TEXT NOT NULL, real_model TEXT NOT NULL,
+                    status INTEGER NOT NULL, ttft_ms INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL, client_key TEXT NOT NULL, proxy TEXT NOT NULL,
+                    attempt INTEGER NOT NULL, err_kind TEXT NOT NULL, cost_usd REAL NOT NULL,
+                    total_ms INTEGER NOT NULL DEFAULT 0, gen_ms INTEGER NOT NULL DEFAULT 0,
+                    gen_tps REAL NOT NULL DEFAULT 0, recovered INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered)
+                VALUES (1700000000000,'legacyg','p','m','a',0,12,1,'','chat','m','m',200,0,3,4,0,'','',1,'',0.5,12,12,0.0,0);",
+            )
+            .unwrap();
+        }
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let conn = open_ro(&db).unwrap();
+        assert!(!callhist_has_site_cols(&conn), "测试前提：旧库没有站点列");
+        drop(conn);
+        // 全量查询：旧行仍可见，站点列回落空串。
+        let v = store.query(&CallHistQuery::default());
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["rows"][0]["gid"], "legacyg", "{v}");
+        assert_eq!(v["rows"][0]["site"], "", "{v}");
+        assert_eq!(v["rows"][0]["site_host"], "", "{v}");
+        assert_eq!(v["summary"]["ok"], 1, "{v}");
+        // q 搜索命中旧列（gid），不得因缺站点列而整页失败。
+        let vq = store.query(&CallHistQuery {
+            q: Some("legacyg".into()),
+            ..Default::default()
+        });
+        assert_eq!(vq["total"], 1, "{vq}");
+        assert_eq!(vq["rows"][0]["gid"], "legacyg", "{vq}");
+        // CSV 导出同样不因缺列变空。
+        let csv = store.export_csv(&CallHistQuery::default());
+        assert!(csv.contains("legacyg"), "{csv}");
         store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

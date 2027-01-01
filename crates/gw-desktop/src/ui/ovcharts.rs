@@ -1419,10 +1419,11 @@ impl SeriesSummary {
         if s.is_object() {
             // v0.2.548：summary 覆盖值非有限兜底 —— 字段缺失或为非有限值（NaN / Inf）时回落本地推算默认值 d，
             // 不再把非有限值透传给 out.ok / total / peak / p95 等读数；有限值逐位不变。
+            // v0.2.667：summary 字段非有限回落改走 v666_summary_finite_or（字段缺失 / 非数值仍用本地推算 d）。
             let num = |k: &str, d: f64| -> f64 {
                 match s.get(k).and_then(|x| x.as_f64()) {
-                    Some(v) if v.is_finite() => v,
-                    _ => d,
+                    Some(v) => v666_summary_finite_or(v, d),
+                    None => d,
                 }
             };
             out.ok = num("ok", out.ok);
@@ -3483,7 +3484,8 @@ fn smooth_line(pts: &[Pos2], ymin: f32, ymax: f32) -> Vec<Pos2> {
     if n < 3 {
         return pts.to_vec();
     }
-    let mut out: Vec<Pos2> = Vec::with_capacity((n - 1) * 8 + 1);
+    // v0.2.667：采样容量走 v666_smooth_capacity（常规 n 与原 (n − 1) × 8 + 1 逐位一致，极大 n 饱和不溢出）。
+    let mut out: Vec<Pos2> = Vec::with_capacity(v666_smooth_capacity(n));
     for i in 0..n - 1 {
         let p0 = pts[i.saturating_sub(1)];
         let p1 = pts[i];
@@ -15434,7 +15436,7 @@ mod v665_tests {
 
 /// v0.2.666：summary 覆盖值有限性回落——v 有限时原样返回（保留 -0.0 符号位），
 /// 否则返回 fallback（fallback 亦非有限时回落 +0.0）。
-/// 调用点：无（summary 字段回落助手）；测试：v666_summary_finite_or_branches。
+/// 调用点：SeriesSummary::parse summary 覆盖字段 num 闭包；测试：v666_summary_finite_or_branches。
 pub fn v666_summary_finite_or(v: f64, fallback: f64) -> f64 {
     if v.is_finite() {
         v
@@ -15447,7 +15449,7 @@ pub fn v666_summary_finite_or(v: f64, fallback: f64) -> f64 {
 
 /// v0.2.666：Catmull-Rom 样条采样容量——n < 3 时原样返回 n（直接返回输入点集），
 /// 否则 (n − 1) × 8 + 1，饱和运算防止极大 n 溢出。
-/// 调用点：无（样条采样容量助手）；测试：v666_smooth_capacity_bounds。
+/// 调用点：smooth_line 采样输出容量；测试：v666_smooth_capacity_bounds。
 pub fn v666_smooth_capacity(n: usize) -> usize {
     if n < 3 {
         n
@@ -15519,5 +15521,32 @@ mod v666_tests {
                 assert!(hov >= idle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v667_tests {
+    use super::*;
+
+    #[test]
+    fn v667_v666_helpers_wired_into_parse_and_smooth_line() {
+        use serde_json::json;
+        // summary 字段缺失 / null → 回落本地推算；有限覆盖值仍逐位生效。
+        let root = json!({"summary": {"ok": null, "total": null}});
+        let s = SeriesSummary::parse(&root, &[0], &[3.0], &[1.0]);
+        assert_eq!((s.ok, s.total), (3.0, 4.0));
+        let root = json!({"summary": {"ok": 9.0}});
+        let s = SeriesSummary::parse(&root, &[0], &[3.0], &[1.0]);
+        assert_eq!(s.ok, 9.0);
+        // smooth_line 采样点数与 v666_smooth_capacity 一致（n ≥ 3）：3 点 → 17、4 点 → 25；n < 3 原样返回。
+        let pts = [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1.0, 1.0),
+            Pos2::new(2.0, 2.0),
+            Pos2::new(3.0, 3.0),
+        ];
+        assert_eq!(smooth_line(&pts[..3], 0.0, 10.0).len(), v666_smooth_capacity(3));
+        assert_eq!(smooth_line(&pts, 0.0, 10.0).len(), v666_smooth_capacity(4));
+        assert_eq!(smooth_line(&pts[..2], 0.0, 10.0).len(), v666_smooth_capacity(2));
     }
 }

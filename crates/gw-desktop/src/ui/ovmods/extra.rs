@@ -1322,7 +1322,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // v0.2.567：三列避让判定抽为纯函数 v567_calls_head_cols（常规宽度逐像素不变，非有限输入全部不绘制）。
     // v0.2.666：新增「站点」列（时间与模型之间），列宽 / 模型起笔 / 避让判定走 v666_calls_* 纯函数。
     let site_x = v666_calls_site_x(body.min.x);
-    let site_w = v666_calls_site_w(body.width());
+    // v0.2.667：窄卡（内容宽 < 300）隐藏站点列，回退旧版两列布局，避免站点列 / 右移后的模型列越出卡片右缘或压住耗时芯片。
+    let site_w = if v667_calls_site_show(body.width()) { v666_calls_site_w(body.width()) } else { 0.0 };
     let model_x = v666_calls_model_x(body.min.x, site_w);
     let model_w = pt::tw(p, "模型", &fh);
     let short_w = pt::tw(p, "耗时", &fh);
@@ -4225,6 +4226,13 @@ pub fn v666_calls_site_w(body_w: f32) -> f32 {
     }
     let v = (body_w * 0.16).clamp(48.0, 108.0);
     if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.667：最近调用（calls）卡片是否展示站点列 —— 仅当内容区宽有限且 ≥ 300：
+/// 此时 站点列 48 + 模型最小宽 20 + 失败行右侧双芯片保留宽仍可在卡内排开；
+/// 更窄或非有限宽度隐藏站点列（site_w 归 0，表头 / 行 / 模型起笔与名称预算沿用旧版两列口径）。
+pub fn v667_calls_site_show(body_w: f32) -> bool {
+    body_w.is_finite() && body_w >= 300.0
 }
 
 /// v0.2.666：最近调用（calls）站点列起笔 x —— body 左缘 + 86（时间列后留白）；非有限 body_min_x 归 0。
@@ -8981,5 +8989,31 @@ mod tests {
             v666_calls_head_cols(100.0, 200.0, 192.0, 20.0, 100.0, 30.0),
             super::v567_calls_head_cols(100.0, 200.0, 20.0, 100.0, 30.0)
         );
+    }
+
+    #[test]
+    fn v667_calls_site_show_branches() {
+        use super::{v666_calls_site_w, v667_calls_site_show};
+        // 仅内容宽有限且 >= 300 才展示站点列：临界 300 → 显示，299.9 → 隐藏。
+        assert!(v667_calls_site_show(300.0));
+        assert!(!v667_calls_site_show(299.9));
+        // 常规 / 宽卡显示；极窄与零 / 负宽隐藏。
+        assert!(v667_calls_site_show(360.0));
+        assert!(v667_calls_site_show(500.0));
+        assert!(!v667_calls_site_show(250.0));
+        assert!(!v667_calls_site_show(200.0));
+        assert!(!v667_calls_site_show(100.0));
+        assert!(!v667_calls_site_show(0.0));
+        assert!(!v667_calls_site_show(-50.0));
+        // 非有限输入一律隐藏（不绘制站点列）。
+        assert!(!v667_calls_site_show(f32::NAN));
+        assert!(!v667_calls_site_show(f32::INFINITY));
+        assert!(!v667_calls_site_show(f32::NEG_INFINITY));
+        // 与列宽函数配合：可见时宽仍走 v666_calls_site_w（300 → 48）；窄卡宽度公式本身不变（200 → 48，但由 show 门控隐藏）。
+        assert_eq!(v666_calls_site_w(300.0), 48.0);
+        assert_eq!(v666_calls_site_w(200.0), 48.0);
+        // 窄卡隐藏后模型列回退到 site_w = 0 的起笔（body_min_x + 96），不再右移 48。
+        assert_eq!(super::v666_calls_model_x(100.0, 0.0), 196.0);
+        assert_eq!(super::v666_calls_model_x(100.0, v666_calls_site_w(300.0)), 244.0);
     }
 }

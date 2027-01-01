@@ -1488,6 +1488,7 @@ pub fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
         return Ok(format!("sessionid={raw}"));
     }
     let mut pairs: Vec<String> = Vec::new();
+    let mut has_sessionid = false;
     for seg in raw.split(|c| c == ';' || c == '\n' || c == '\r') {
         let seg = seg.trim();
         if seg.is_empty() {
@@ -1504,16 +1505,26 @@ pub fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
         if k.is_empty() {
             return Err("豆包 Cookie 格式不正确：存在空 Cookie 名（应形如 `sessionid=...`）".into());
         }
-        if k.eq_ignore_ascii_case("sessionid") && val.is_empty() {
-            return Err(
-                "豆包 Cookie 的 sessionid 为空，请重新复制浏览器 Cookie（`sessionid=...; sid_guard=...`）"
-                    .into(),
-            );
+        if k.eq_ignore_ascii_case("sessionid") {
+            if val.is_empty() {
+                return Err(
+                    "豆包 Cookie 的 sessionid 为空，请重新复制浏览器 Cookie（`sessionid=...; sid_guard=...`）"
+                        .into(),
+                );
+            }
+            has_sessionid = true;
         }
         pairs.push(format!("{k}={val}"));
     }
     if pairs.is_empty() {
         return Err("豆包 Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）或先用本机导入".into());
+    }
+    // v0.2.667：必须包含非空 sessionid，避免只有 sid_guard 等附属字段的 Cookie 被导入成不可用账号。
+    if !has_sessionid {
+        return Err(
+            "豆包 Cookie 缺少 sessionid，请粘贴包含 `sessionid=...` 的完整浏览器 Cookie（如 `sessionid=...; sid_guard=...`）"
+                .into(),
+        );
     }
     Ok(pairs.join("; "))
 }
@@ -2847,5 +2858,30 @@ mod qoder_err_tests {
         assert!(!hs
             .iter()
             .any(|(k, _)| *k == "authorization" || k.contains("cookie") || k.contains("refresh")));
+    }
+
+    #[test]
+    fn v667_doubao_cookie_norm_requires_nonempty_sessionid() {
+        // 只有附属字段、缺少 sessionid → 拒绝导入，避免写入不可用账号。
+        for bad in [
+            "foo=bar",
+            "Cookie: sid_guard=xyz; foo=bar",
+            "sid_guard=xyz\nother=1",
+        ] {
+            let err = doubao_cookie_norm(bad).unwrap_err();
+            assert!(err.contains("sessionid"), "bad={bad:?} err={err}");
+        }
+        // 大小写不敏感识别 sessionid，位于任意段均可；原键名与顺序保持不变。
+        assert_eq!(
+            doubao_cookie_norm("Cookie: sid_guard=x; SessionID=abc").unwrap(),
+            "sid_guard=x; SessionID=abc"
+        );
+        // 合法含 sessionid 的 Cookie 不受影响。
+        assert_eq!(
+            doubao_cookie_norm("sessionid=abc; sid_guard=xyz").unwrap(),
+            "sessionid=abc; sid_guard=xyz"
+        );
+        // import 助手与 quota/checkin 共用同一归一校验：缺 sessionid 直接报错。
+        assert!(doubao_import_cookie_string("sid_guard=xyz", None).is_err());
     }
 }
