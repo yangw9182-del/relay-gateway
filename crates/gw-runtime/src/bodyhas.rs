@@ -76,6 +76,14 @@ fn v587_should_fallback_search(misses: usize, i: usize) -> bool {
     misses > 64 && misses.saturating_mul(64) > i
 }
 
+/// v0.2.653：是否直接走普通搜索（纯判定）。
+///
+/// 与旧内联式 `needle.len() < 2 || hay.len() < 1024` 逐位一致：needle 短于 2 字节
+/// 或 hay 短于 1024 字节时跳过稀有字节快路径；恰为 2 / 1024 时仍走快路径。
+fn v653_use_fast_path(hay_len: usize, needle_len: usize) -> bool {
+    needle_len < 2 || hay_len < 1024
+}
+
 /// 第一次出现的位置，语义与 `bytes.Index` / `windows().position()` 相同。
 ///
 /// needle 短于 2 字节、或 hay 短于 1024 字节时直接走普通搜索：构造稀有字节
@@ -84,7 +92,7 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    if needle.len() < 2 || hay.len() < 1024 {
+    if v653_use_fast_path(hay.len(), needle.len()) {
         return plain(hay, needle);
     }
     let k = rarest_byte(needle);
@@ -526,5 +534,37 @@ mod tests {
         let dense = vec![b' '; 5000];
         assert_eq!(find(&dense, b"eta "), naive(&dense, b"eta "));
         assert_eq!(find(&dense, b"  "), Some(0));
+    }
+
+    // v0.2.653：快路径入口阈值 `needle.len() < 2 || hay.len() < 1024` 抽成 v653_use_fast_path，
+    // 与原内联式逐位对照并核对边界（Python 大整数核对 1024/1023、2/1 阈值）。
+    #[test]
+    fn v653_use_fast_path_matches_inline_and_thresholds() {
+        let old = |hay_len: usize, needle_len: usize| -> bool { needle_len < 2 || hay_len < 1024 };
+        for hay_len in [0usize, 1, 2, 512, 1023, 1024, 1025, 4096] {
+            for needle_len in [0usize, 1, 2, 3, 8, 16] {
+                assert_eq!(
+                    v653_use_fast_path(hay_len, needle_len),
+                    old(hay_len, needle_len),
+                    "h={hay_len} n={needle_len}"
+                );
+            }
+        }
+        // 边界手算：needle 0/1 走普通搜索；needle=2 且 hay=1023 仍走普通搜索；needle=2 且 hay=1024 走快路径。
+        assert!(v653_use_fast_path(4096, 0));
+        assert!(v653_use_fast_path(4096, 1));
+        assert!(v653_use_fast_path(1023, 2));
+        assert!(!v653_use_fast_path(1024, 2));
+        assert!(!v653_use_fast_path(1024, 1024));
+        assert!(v653_use_fast_path(0, 0));
+        assert!(v653_use_fast_path(usize::MAX, 1));
+        assert!(!v653_use_fast_path(usize::MAX, 2));
+        // 与 find 实际分支一致：hay 恰好 1024 且 needle 长 2 时走快路径，结果仍与朴素搜索相同。
+        let hay = vec![b'x'; 1024];
+        assert_eq!(find(&hay, b"xx"), Some(0));
+        assert_eq!(find(&hay, b"xx"), naive(&hay, b"xx"));
+        // 复核两分支布尔值。
+        assert!(v653_use_fast_path(1023, 2));
+        assert!(!v653_use_fast_path(1024, 2));
     }
 }

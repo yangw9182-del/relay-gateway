@@ -488,9 +488,16 @@ fn escape_html_text(s: &str) -> String {
     out
 }
 
+/// v0.2.653：token 太短（≤ 6 个字符）时只显示 `***`、不暴露任何尾段（纯判定）。
+///
+/// 与旧内联式 `chars.len() <= 6` 逐位一致：7 个字符起才显示 `...` + 末 4 字符。
+fn v653_token_too_short(char_len: usize) -> bool {
+    char_len <= 6
+}
+
 fn token_tail(tok: &str) -> String {
     let chars: Vec<char> = tok.chars().collect();
-    if chars.len() <= 6 {
+    if v653_token_too_short(chars.len()) {
         return "***".into();
     }
     let tail: String = chars[chars.len() - 4..].iter().collect();
@@ -4706,5 +4713,38 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("Trae OAuth state 不匹配"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.653：token 尾段长度阈值 `chars.len() <= 6` 抽成纯函数 v653_token_too_short ----
+    #[test]
+    fn v653_token_too_short_thresholds() {
+        // 手算：长度 0..=6 视为过短（`***`），7 起才保留尾段。
+        for n in 0usize..=6 {
+            assert!(v653_token_too_short(n), "n={n}");
+        }
+        for n in [7usize, 8, 10, 100, usize::MAX] {
+            assert!(!v653_token_too_short(n), "n={n}");
+        }
+        // 与 token_tail 集成口径一致（多字节字符按 char 计数）。
+        assert_eq!(token_tail(""), "***");
+        assert_eq!(token_tail("123456"), "***");
+        assert_eq!(token_tail("1234567"), "...4567");
+        assert_eq!(token_tail("abcdefgh"), "...efgh");
+        // 6 个汉字 → 过短；7 个汉字 → 保留末 4 个（按 char 计数，不按字节）。
+        assert_eq!(token_tail("中文六个字符"), "***");
+        assert_eq!(token_tail("中文六个字符测"), "...个字符测");
+        assert_eq!(token_tail("中文六个字符测试"), "...字符测试");
+        for tok in ["", "a", "123456", "1234567", "abcdefgh", "中文六个字符测试"] {
+            let n = tok.chars().len();
+            assert_eq!(
+                token_tail(tok) == "***",
+                v653_token_too_short(n),
+                "tok={tok:?} n={n}"
+            );
+        }
+        // json 数值放进对象里取字段。
+        let v = json!({ "short6": v653_token_too_short(6), "short7": v653_token_too_short(7) });
+        assert_eq!(v["short6"], true);
+        assert_eq!(v["short7"], false);
     }
 }

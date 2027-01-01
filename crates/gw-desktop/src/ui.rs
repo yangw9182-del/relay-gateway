@@ -3640,8 +3640,8 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
             8,
             [
                 (col.accent, Stroke::NONE),
-                (pt::mix(col.accent, col.ink, if col.dark { 0.10 } else { 0.12 }), Stroke::NONE),
-                (pt::mix(col.accent, col.ink, if col.dark { 0.20 } else { 0.22 }), Stroke::NONE),
+                (pt::mix(col.accent, col.ink, v653_btn_press_mix(col.dark, false)), Stroke::NONE),
+                (pt::mix(col.accent, col.ink, v653_btn_press_mix(col.dark, true)), Stroke::NONE),
             ],
             |ui| {
                 ui.add(
@@ -4214,7 +4214,7 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     let max_v = v560_kv_max_v(ui.available_width());
     // v0.2.543：值为空 / 纯空白时改显示「—」降 muted 并给出空值悬停说明，不再渲染空白芯片与空提示；有值时文案与提示逐字不变。
     let v_empty = v.trim().is_empty();
-    let vshow = if v_empty { "—".to_string() } else { trunc(v, if dark { 96 } else { 96 }) };
+    let vshow = if v_empty { "—".to_string() } else { trunc(v, v653_table_trunc_chars(dark)) };
     let vcol = if v_empty { col.muted } else { col.ink };
     let vtip = if v_empty { format!("{}：尚未返回或为空（—）", k) } else { v.to_string() };
     let slot = ui.painter().add(egui::Shape::Noop);
@@ -5110,7 +5110,7 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
                     let ic_c = ir.center();
                     let ip = ui.painter();
-                    ip.circle_filled(ic_c, 20.0, pt::a(col.accent, if dark { 0.10 } else { 0.07 }));
+                    ip.circle_filled(ic_c, v653_empty_halo_r(dark), pt::a(col.accent, if dark { 0.10 } else { 0.07 }));
                     ip.circle_filled(ic_c, 16.0, col.elevated);
                     ip.circle_stroke(ic_c, 16.0, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.22)));
                     ip.hline(egui::Rangef::new(ic_c.x - 8.0, ic_c.x + 8.0), ic_c.y - 14.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 150 })));
@@ -13554,6 +13554,34 @@ fn v652_endpoint_dot_fill_a(dark: bool) -> f32 {
     if dark { 0.10_f32 } else { 0.09_f32 }
 }
 
+/// v0.2.653：主按钮（btn_primary_enabled）按压混色比（f32，作为 `pt::mix(col.accent, col.ink, ...)` 的混比入参，2 处调用）——
+/// 深色悬停 0.10 / 按压 0.20、浅色悬停 0.12 / 按压 0.22 常量（无缓动），按旧内联
+/// `if col.dark { 0.10 } else { 0.12 }` / `if col.dark { 0.20 } else { 0.22 }` 逐位一致
+/// （to_bits：pressed=false 深 0x3dcc_cccd / 浅 0x3df5_c28f；pressed=true 深 0x3e4c_cccd / 浅 0x3e61_47ae）。
+/// 入参仅 bool，无非有限输入。
+fn v653_btn_press_mix(dark: bool, pressed: bool) -> f32 {
+    match (dark, pressed) {
+        (true, false) => 0.10_f32,
+        (false, false) => 0.12_f32,
+        (true, true) => 0.20_f32,
+        (false, true) => 0.22_f32,
+    }
+}
+
+/// v0.2.653：表格窄宽截断字符阈值（usize，作为 `trunc(v, ...)` 的字符上限入参，1 处调用）——
+/// 深色 96 / 浅色 96 常量（无缓动），按旧内联 `if dark { 96 } else { 96 }` 逐值一致
+/// （usize：dark=true → 96；dark=false → 96）。入参仅 bool，无非有限输入。
+fn v653_table_trunc_chars(dark: bool) -> usize {
+    if dark { 96 } else { 96 }
+}
+
+/// v0.2.653：空态光环外半径（f32，作为 `ip.circle_filled(ic_c, ...)` 的半径入参，1 处调用）——
+/// 深色 20.0 / 浅色 20.0 常量（无缓动），按旧内联常量 `20.0` 逐位一致
+/// （to_bits：dark=true → 0x41a0_0000；dark=false → 0x41a0_0000）。入参仅 bool，无非有限输入。
+fn v653_empty_halo_r(dark: bool) -> f32 {
+    if dark { 20.0_f32 } else { 20.0_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17744,5 +17772,96 @@ mod tests {
             assert_eq!(v652_endpoint_dot_fill_a(false).to_bits(), 0x3db8_51ec);
         }
         assert!(v652_endpoint_dot_fill_a(true).to_bits() != v652_endpoint_dot_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v653_btn_press_mix_branches() {
+        use super::v653_btn_press_mix;
+        assert_eq!(v653_btn_press_mix(true, false).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v653_btn_press_mix(false, false).to_bits(), 0x3df5_c28f);
+        assert_eq!(v653_btn_press_mix(true, true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v653_btn_press_mix(false, true).to_bits(), 0x3e61_47ae);
+        for &dark in &[true, false] {
+            let old_rest: f32 = if dark { 0.10 } else { 0.12 };
+            let old_press: f32 = if dark { 0.20 } else { 0.22 };
+            assert_eq!(v653_btn_press_mix(dark, false).to_bits(), old_rest.to_bits());
+            assert_eq!(v653_btn_press_mix(dark, true).to_bits(), old_press.to_bits());
+        }
+        let lo = v653_btn_press_mix(true, false)
+            .min(v653_btn_press_mix(false, false))
+            .min(v653_btn_press_mix(true, true))
+            .min(v653_btn_press_mix(false, true));
+        let hi = v653_btn_press_mix(true, false)
+            .max(v653_btn_press_mix(false, false))
+            .max(v653_btn_press_mix(true, true))
+            .max(v653_btn_press_mix(false, true));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            for &pressed in &[false, true] {
+                let v = v653_btn_press_mix(dark, pressed);
+                assert!(v >= lo && v <= hi);
+                assert!(v.is_finite());
+                assert!(v653_btn_press_mix(dark, pressed) < v653_btn_press_mix(dark, true) || pressed);
+            }
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v653_btn_press_mix(true, false).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v653_btn_press_mix(false, false).to_bits(), 0x3df5_c28f);
+            assert_eq!(v653_btn_press_mix(true, true).to_bits(), 0x3e4c_cccd);
+            assert_eq!(v653_btn_press_mix(false, true).to_bits(), 0x3e61_47ae);
+        }
+        assert!(v653_btn_press_mix(true, true).to_bits() != v653_btn_press_mix(true, false).to_bits());
+    }
+
+    #[test]
+    fn v653_table_trunc_chars_branches() {
+        use super::v653_table_trunc_chars;
+        assert_eq!(v653_table_trunc_chars(true), 96);
+        assert_eq!(v653_table_trunc_chars(false), 96);
+        assert_eq!(v653_table_trunc_chars(true), 0x60);
+        assert_eq!(v653_table_trunc_chars(false), 0x60);
+        for &dark in &[true, false] {
+            let old: usize = if dark { 96 } else { 96 };
+            assert_eq!(v653_table_trunc_chars(dark), old);
+        }
+        let lo = v653_table_trunc_chars(true).min(v653_table_trunc_chars(false));
+        let hi = v653_table_trunc_chars(true).max(v653_table_trunc_chars(false));
+        assert!(lo == 96 && hi == 96 && hi >= 1);
+        for &dark in &[true, false] {
+            let v = v653_table_trunc_chars(dark);
+            assert!(v >= lo && v <= hi);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v653_table_trunc_chars(true), 96);
+            assert_eq!(v653_table_trunc_chars(false), 96);
+        }
+        assert!(v653_table_trunc_chars(true) == v653_table_trunc_chars(false));
+    }
+
+    #[test]
+    fn v653_empty_halo_r_branches() {
+        use super::v653_empty_halo_r;
+        assert_eq!(v653_empty_halo_r(true).to_bits(), 0x41a0_0000);
+        assert_eq!(v653_empty_halo_r(false).to_bits(), 0x41a0_0000);
+        for &dark in &[true, false] {
+            let old: f32 = 20.0;
+            assert_eq!(v653_empty_halo_r(dark).to_bits(), old.to_bits());
+        }
+        let lo = v653_empty_halo_r(true).min(v653_empty_halo_r(false));
+        let hi = v653_empty_halo_r(true).max(v653_empty_halo_r(false));
+        assert!(lo == 20.0 && hi == 20.0 && lo > 16.0);
+        for &dark in &[true, false] {
+            let v = v653_empty_halo_r(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v653_empty_halo_r(true).to_bits(), 0x41a0_0000);
+            assert_eq!(v653_empty_halo_r(false).to_bits(), 0x41a0_0000);
+        }
+        assert!(v653_empty_halo_r(true).to_bits() == v653_empty_halo_r(false).to_bits());
     }
 }

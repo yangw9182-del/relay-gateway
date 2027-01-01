@@ -50,8 +50,9 @@ fn need_auth(ctx: &Ctx, headers: &HeaderMap) -> Option<Response> {
 /// 避免把 `"  "` 当成合法 provider key 透传到 worker 里查表/报错文案。
 fn clean_key(raw: &str) -> Result<String, Response> {
     // v0.2.567：容忍首尾空白里夹着的前导 UTF-8 BOM（记事本写入常见），常规输入不变。
+    // v0.2.653：归一表达式抽成 v653_key_is_blank（先判空白再归一，返回值不变）。
     let k = raw.trim().trim_start_matches('\u{feff}').trim();
-    if k.is_empty() {
+    if v653_key_is_blank(k) {
         Err(api_error(
             StatusCode::BAD_REQUEST,
             "providers",
@@ -74,6 +75,14 @@ fn clean_inputs(raw: Value) -> Result<Value, Response> {
             "inputs 必须是 JSON 对象",
         )),
     }
+}
+
+/// v0.2.653：providers key 归一后是否为空（纯判定）。
+///
+/// 与旧内联式 `k.is_empty()` 逐位一致：只含空白的输入在调用方先经 trim 归一为空串，
+/// 此处再按空串拒绝（不额外 trim，保留「中间/末尾空白不改写 key」的既有语义）。
+fn v653_key_is_blank(k: &str) -> bool {
+    k.trim().is_empty()
 }
 
 /// v0.2.572：providers 的 flow ID 归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，
@@ -514,5 +523,36 @@ mod tests {
         // 与 clean_flow 集成口径一致：129 字节拒绝，128 字节通过。
         assert!(clean_flow(&long129).is_err());
         assert_eq!(clean_flow(&ok128).ok().as_deref(), Some(ok128.as_str()));
+    }
+
+    // ---------- v0.2.653：key 归一后空白判定抽成纯函数 v653_key_is_blank ----------
+
+    #[test]
+    fn v653_key_is_blank_branches() {
+        // 手算：空白/空串为空白，非空可见字符不是空白。
+        assert!(v653_key_is_blank(""));
+        assert!(v653_key_is_blank(" "));
+        assert!(v653_key_is_blank(" \t\n"));
+        assert!(v653_key_is_blank("\u{3000}"));
+        assert!(v653_key_is_blank("\u{00a0}\t"));
+        // 单独 BOM：char::is_whitespace('\u{feff}') 为 false，故按约定不视为空白（由 clean_key 先剥 BOM 处理）。
+        assert!(!v653_key_is_blank("\u{feff}"));
+        assert!(!v653_key_is_blank("zcode"));
+        assert!(!v653_key_is_blank("a\tb"));
+        assert!(!v653_key_is_blank(" k "));
+        // 与 clean_key 口径一致：归一后为空 → 400；非空 → 取 trim/BOM 后的 key。
+        for blank in ["", "   ", "\t\n\u{3000}", "\u{00a0}\t"] {
+            assert!(clean_key(blank).is_err(), "blank={blank:?}");
+            assert!(v653_key_is_blank(blank.trim()), "blank={blank:?}");
+        }
+        for (raw, want) in [(" zcode ", "zcode"), ("\u{feff}zcode", "zcode"), (" \u{feff}copilot ", "copilot")] {
+            let k = raw.trim().trim_start_matches('\u{feff}').trim();
+            assert!(!v653_key_is_blank(k));
+            assert_eq!(clean_key(raw).ok().as_deref(), Some(want));
+        }
+        // json 数值验证放进对象里取字段。
+        let v = json!({ "blank": v653_key_is_blank(" "), "kept": !v653_key_is_blank("zcode") });
+        assert_eq!(v["blank"], true);
+        assert_eq!(v["kept"], true);
     }
 }

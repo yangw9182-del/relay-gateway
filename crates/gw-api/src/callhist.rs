@@ -264,7 +264,7 @@ impl CallHistStore {
                     }
                 }
                 // 每写满约 512 行修剪一次，避免逐批查 MAX(id)
-                if max_rows > 0 && written % 512 == 0 {
+                if v653_should_trim_rows(max_rows, written) {
                     let _ = c.execute(
                         "DELETE FROM call_history WHERE id <= (SELECT MAX(id) FROM call_history) - ?1",
                         params![max_rows as i64],
@@ -696,6 +696,15 @@ fn v641_fail_attempts_eff(ok_i: i64, fail_n: i64, total_i: i64) -> i64 {
     } else {
         fail_n.max(0)
     }
+}
+
+/// v0.2.653：写满约 512 行时是否修剪一次历史（纯函数）。
+///
+/// 与旧内联式 `max_rows > 0 && written % 512 == 0` 全 u64 域逐位一致：
+/// `max_rows == 0` 表示不修剪；`written` 为 0 时 `0 % 512 == 0` 成立，旧式在
+/// `max_rows > 0` 时同样为真（但写入循环内 `written` 自增后才判定，实际不会为 0）。
+fn v653_should_trim_rows(max_rows: u64, written: u64) -> bool {
+    max_rows > 0 && written % 512 == 0
 }
 
 /// v0.2.511：调用历史 summary 的成功率/失败率百分比（0–100，1 位小数）。
@@ -2154,6 +2163,42 @@ mod tests {
                 "k=({ok_i},{fail_n},{total_i})"
             );
             assert_eq!(v641_fail_attempts_eff(ok_i, fail_n, total_i), old(ok_i, fail_n, total_i));
+        }
+    }
+
+    /// v0.2.653：`v653_should_trim_rows` 与原内联 `max_rows > 0 && written % 512 == 0` 逐位对照
+    /// （u64 边界期望值由 Python 大整数实算：u64::MAX % 512 == 511）。
+    #[test]
+    fn v653_should_trim_rows_matches_inline() {
+        let old = |max_rows: u64, written: u64| -> bool { max_rows > 0 && written % 512 == 0 };
+        let table: [(u64, u64, bool); 18] = [
+            (0, 0, false),
+            (0, 1, false),
+            (0, 512, false),
+            (0, 1024, false),
+            (0, u64::MAX, false),
+            (1, 0, true),
+            (1, 1, false),
+            (1, 511, false),
+            (1, 512, true),
+            (1, 513, false),
+            (1, 1024, true),
+            (50_000, 0, true),
+            (50_000, 1023, false),
+            (50_000, 1024, true),
+            (50_000, u64::MAX, false),
+            (u64::MAX, 511, false),
+            (u64::MAX, 512, true),
+            (u64::MAX, u64::MAX, false),
+        ];
+        for (max_rows, written, want) in table {
+            assert_eq!(v653_should_trim_rows(max_rows, written), want, "m={max_rows} w={written}");
+            assert_eq!(v653_should_trim_rows(max_rows, written), old(max_rows, written));
+        }
+        // 边界复算：u64::MAX = 512 * 36028797018963967 + 511，故不整除。
+        assert_eq!(u64::MAX % 512, 511);
+        for w in 0u64..=2048 {
+            assert_eq!(v653_should_trim_rows(7, w), old(7, w), "w={w}");
         }
     }
 }
