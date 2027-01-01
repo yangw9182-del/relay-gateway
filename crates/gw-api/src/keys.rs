@@ -1016,19 +1016,18 @@ mod tests {
 
     #[test]
     fn v651_clean_subkey_name_matches_inline_and_edges() {
-        use super::KeyStore::v651_clean_subkey_name;
         // 空串 / 纯空白回退默认名 "sub-key"。
-        assert_eq!(v651_clean_subkey_name(""), "sub-key");
-        assert_eq!(v651_clean_subkey_name(" "), "sub-key");
-        assert_eq!(v651_clean_subkey_name("\t\r\n"), "sub-key");
-        assert_eq!(v651_clean_subkey_name(" \u{3000} "), "sub-key");
+        assert_eq!(KeyStore::v651_clean_subkey_name(""), "sub-key");
+        assert_eq!(KeyStore::v651_clean_subkey_name(" "), "sub-key");
+        assert_eq!(KeyStore::v651_clean_subkey_name("\t\r\n"), "sub-key");
+        assert_eq!(KeyStore::v651_clean_subkey_name(" \u{3000} "), "sub-key");
         // 常规名字去首尾空白后原样保留。
-        assert_eq!(v651_clean_subkey_name("my-key"), "my-key");
-        assert_eq!(v651_clean_subkey_name("  my-key  "), "my-key");
-        assert_eq!(v651_clean_subkey_name("\tkey_1\n"), "key_1");
+        assert_eq!(KeyStore::v651_clean_subkey_name("my-key"), "my-key");
+        assert_eq!(KeyStore::v651_clean_subkey_name("  my-key  "), "my-key");
+        assert_eq!(KeyStore::v651_clean_subkey_name("\tkey_1\n"), "key_1");
         // 中文 / emoji 名字按 trim 字符边界保留完整。
-        assert_eq!(v651_clean_subkey_name(" 密钥甲 "), "密钥甲");
-        assert_eq!(v651_clean_subkey_name("\u{feff}key"), "\u{feff}key");
+        assert_eq!(KeyStore::v651_clean_subkey_name(" 密钥甲 "), "密钥甲");
+        assert_eq!(KeyStore::v651_clean_subkey_name("\u{feff}key"), "\u{feff}key");
         // 与旧内联式逐项一致（回归对照）。
         let samples = [
             "", " ", "   ", "\t\n", "a", " a ", "sub-key", " 中文 ", "🔑", " 🔑🔒 ",
@@ -1040,11 +1039,11 @@ mod tests {
             } else {
                 sample.trim().to_string()
             };
-            assert_eq!(v651_clean_subkey_name(sample), old, "sample={sample:?}");
+            assert_eq!(KeyStore::v651_clean_subkey_name(sample), old, "sample={sample:?}");
         }
         // 结果字节长度与字符数一致于旧式（纯 ASCII 名字）。
-        assert_eq!(v651_clean_subkey_name("  abc  ").len(), 3);
-        assert_eq!(v651_clean_subkey_name("  abc  ").chars().count(), 3);
-        assert_eq!(v651_clean_subkey_name(" ").len(), "sub-key".len());
+        assert_eq!(KeyStore::v651_clean_subkey_name("  abc  ").len(), 3);
+        assert_eq!(KeyStore::v651_clean_subkey_name("  abc  ").chars().count(), 3);
+        assert_eq!(KeyStore::v651_clean_subkey_name(" ").len(), "sub-key".len());
     }
 }
