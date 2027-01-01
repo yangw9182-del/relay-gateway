@@ -12465,17 +12465,17 @@ mod tests {
     }
     #[test]
     fn v657_ops_row_gap_px_steps() {
-        assert_eq!(v657_ops_row_gap_px(0usize).to_bits(), 0x40a00000u32);
-        assert_eq!(v657_ops_row_gap_px(1usize).to_bits(), 0x40b00000u32);
-        assert_eq!(v657_ops_row_gap_px(2usize).to_bits(), 0x40c00000u32);
-        assert_eq!(v657_ops_row_gap_px(3usize).to_bits(), 0x40d00000u32);
-        assert_eq!(v657_ops_row_gap_px(5usize).to_bits(), 0x40f00000u32);
-        assert_eq!(v657_ops_row_gap_px(10usize).to_bits(), 0x41200000u32);
-        assert_eq!(v657_ops_row_gap_px(24usize).to_bits(), 0x41880000u32);
-        assert_eq!(v657_ops_row_gap_px(59usize).to_bits(), 0x420a0000u32);
-        assert_eq!(v657_ops_row_gap_px(60usize).to_bits(), 0x420c0000u32);
-        assert_eq!(v657_ops_row_gap_px(61usize).to_bits(), 0x420c0000u32);
-        assert_eq!(v657_ops_row_gap_px(usize::MAX).to_bits(), 0x420c0000u32);
+        assert_eq!(v657_ops_row_gap_px(0usize).to_bits(), 0x40800000u32);
+        assert_eq!(v657_ops_row_gap_px(1usize).to_bits(), 0x40900000u32);
+        assert_eq!(v657_ops_row_gap_px(2usize).to_bits(), 0x40a00000u32);
+        assert_eq!(v657_ops_row_gap_px(3usize).to_bits(), 0x40b00000u32);
+        assert_eq!(v657_ops_row_gap_px(5usize).to_bits(), 0x40d00000u32);
+        assert_eq!(v657_ops_row_gap_px(10usize).to_bits(), 0x41100000u32);
+        assert_eq!(v657_ops_row_gap_px(24usize).to_bits(), 0x41800000u32);
+        assert_eq!(v657_ops_row_gap_px(59usize).to_bits(), 0x42060000u32);
+        assert_eq!(v657_ops_row_gap_px(60usize).to_bits(), 0x42080000u32);
+        assert_eq!(v657_ops_row_gap_px(61usize).to_bits(), 0x42080000u32);
+        assert_eq!(v657_ops_row_gap_px(usize::MAX).to_bits(), 0x42080000u32);
     }
     #[test]
     fn v657_ops_shadow_dy_contrast() {

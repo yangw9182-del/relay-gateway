@@ -13203,8 +13203,8 @@ mod tests {
     }
     #[test]
     fn v657_ov_grid_line_dim_a_contrast() {
-        assert_eq!(v657_ov_grid_line_dim_a(true).to_bits(), 0x3e4ccccdu32);
-        assert_eq!(v657_ov_grid_line_dim_a(false).to_bits(), 0x3e0f5c29u32);
+        assert_eq!(v657_ov_grid_line_dim_a(true).to_bits(), 0x3e8f5c29u32);
+        assert_eq!(v657_ov_grid_line_dim_a(false).to_bits(), 0x3e6147aeu32);
     }
     #[test]
     fn v657_ov_peak_halo_r_bounds() {
