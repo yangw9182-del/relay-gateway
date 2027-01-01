@@ -98,6 +98,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/checkin/sites", get(admin::checkin_sites))
         .route("/checkin/manual", get(admin::checkin_manual))
         .route("/checkin/cookie", post(admin::checkin_cookie))
+        .route("/checkin/site/toggle", post(admin::checkin_site_toggle))
         .route("/checkin/run", post(admin::checkin_run))
         .route("/checkin/capmonster", get(admin::checkin_capmonster).post(admin::set_checkin_capmonster))
         .route("/checkin/rescue/config", get(admin::rescue_config).post(admin::set_rescue_config))

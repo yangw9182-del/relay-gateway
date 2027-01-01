@@ -627,7 +627,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             let fnum = pt::bold_font(11.0);
             let hover = p.ctx().pointer_hover_pos();
             let head_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
-            pt::paint_tex(p, band, head_r, 6, Stroke::new(1.0, pt::a(col.border, if dark { 0.66 } else { 0.55 })));
+            pt::paint_tex(p, band, head_r, 6, Stroke::new(1.0, pt::a(col.border, v661_detail_head_stroke_a(dark))));
             pt::top_hl(p, head_r, 6, dark, 0.8);
             let hy = head_r.center().y;
             // v0.2.501：明细表头三列对齐精修 —— # 徽章列（中心 x=+13）/ 名称列（起笔 x=+44，与行内名称同基准）/
@@ -1152,7 +1152,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 orr,
                 11,
                 if dark { pt::mix(col.elevated, col.ink, v644_glass_ink_wash_f(dark)) } else { pt::mix(col.surface, col.ink, v644_glass_ink_wash_f(dark)) },
-                Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.80 })),
+                Stroke::new(1.0, pt::a(col.border, v661_ov_chip_stroke_a(dark))),
             );
             pt::top_hl(p, orr, 11, dark, 0.9);
             if has_ov {
@@ -1162,7 +1162,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 let odc = Pos2::new(orr.min.x + if compact_ov { 8.0 } else { 11.0 }, orr.center().y);
                 p.circle_filled(odc, br_ov, pt::a(col.muted, v637_dot_fill_a(dark)));
                 p.circle_stroke(odc, br_ov * 0.66, Stroke::new(1.0, pt::a(col.muted, 0.40)));
-                p.circle_filled(odc, br_ov * 0.44, pt::a(col.muted, if dark { 0.85 } else { 0.90 }));
+                p.circle_filled(odc, br_ov * 0.44, pt::a(col.muted, v661_ov_chip_dot_a(dark)));
             }
             p.text(
                 Pos2::new(orr.min.x + tx_ov, orr.center().y),
@@ -4041,6 +4041,27 @@ pub fn v660_checkin_head_rule_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3eae_147b）。入参仅 bool，无非有限输入。
 pub fn v660_checkin_bar_top_hl_a(dark: bool) -> f32 {
     if dark { 0.20_f32 } else { 0.34_f32 }
+}
+
+/// v0.2.661：明细视图表头玻璃带描边 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.66 / 浅色 0.55 常量（无缓动），按旧内联 `if dark { 0.66 } else { 0.55 }` 逐位一致
+/// （to_bits：dark=true → 0x3f28_f5c3；dark=false → 0x3f0c_cccd）。入参仅 bool，无非有限输入。
+pub fn v661_detail_head_stroke_a(dark: bool) -> f32 {
+    if dark { 0.66_f32 } else { 0.55_f32 }
+}
+
+/// v0.2.661：统计胶囊「+N」溢出读数描边 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.86 / 浅色 0.80 常量（无缓动），按旧内联 `if dark { 0.86 } else { 0.80 }` 逐位一致
+/// （to_bits：dark=true → 0x3f5c_28f6；dark=false → 0x3f4c_cccd）。入参仅 bool，无非有限输入。
+pub fn v661_ov_chip_stroke_a(dark: bool) -> f32 {
+    if dark { 0.86_f32 } else { 0.80_f32 }
+}
+
+/// v0.2.661：统计胶囊「+N」溢出读数信标圆点填充 alpha（f32，作为 `pt::a(col.muted, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.85 / 浅色 0.90 常量（无缓动），按旧内联 `if dark { 0.85 } else { 0.90 }` 逐位一致
+/// （to_bits：dark=true → 0x3f59_999a；dark=false → 0x3f66_6666）。入参仅 bool，无非有限输入。
+pub fn v661_ov_chip_dot_a(dark: bool) -> f32 {
+    if dark { 0.85_f32 } else { 0.90_f32 }
 }
 
 #[cfg(test)]
@@ -8450,5 +8471,54 @@ mod tests {
         assert!(v660_detail_head_stroke_a(true) > v660_detail_head_stroke_a(false));
         assert!(v660_checkin_head_rule_a(true) > v660_checkin_head_rule_a(false));
         assert!(v660_checkin_bar_top_hl_a(true) < v660_checkin_bar_top_hl_a(false));
+    }
+
+    #[test]
+    fn v661_extra_extracted_consts() {
+        // 明细表头玻璃带描边 alpha：dark=true → 0.66（0x3f28_f5c3），dark=false → 0.55（0x3f0c_cccd）。
+        assert_eq!(v661_detail_head_stroke_a(true).to_bits(), 0x3f28_f5c3);
+        assert_eq!(v661_detail_head_stroke_a(false).to_bits(), 0x3f0c_cccd);
+        // 统计胶囊「+N」溢出读数描边 alpha：dark=true → 0.86（0x3f5c_28f6），dark=false → 0.80（0x3f4c_cccd）。
+        assert_eq!(v661_ov_chip_stroke_a(true).to_bits(), 0x3f5c_28f6);
+        assert_eq!(v661_ov_chip_stroke_a(false).to_bits(), 0x3f4c_cccd);
+        // 统计胶囊「+N」信标圆点填充 alpha：dark=true → 0.85（0x3f59_999a），dark=false → 0.90（0x3f66_6666）。
+        assert_eq!(v661_ov_chip_dot_a(true).to_bits(), 0x3f59_999a);
+        assert_eq!(v661_ov_chip_dot_a(false).to_bits(), 0x3f66_6666);
+        // 与旧内联公式（if dark { ... } else { ... }）逐位一致，并覆盖重复调用稳定性。
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                let old_detail: f32 = if dark { 0.66_f32 } else { 0.55_f32 };
+                let old_ov_stroke: f32 = if dark { 0.86_f32 } else { 0.80_f32 };
+                let old_ov_dot: f32 = if dark { 0.85_f32 } else { 0.90_f32 };
+                assert_eq!(
+                    v661_detail_head_stroke_a(dark).to_bits(),
+                    old_detail.to_bits()
+                );
+                assert_eq!(
+                    v661_ov_chip_stroke_a(dark).to_bits(),
+                    old_ov_stroke.to_bits()
+                );
+                assert_eq!(v661_ov_chip_dot_a(dark).to_bits(), old_ov_dot.to_bits());
+            }
+        }
+        // 边界：f32 均落在 (0, 1) 合法 alpha 区间且有限、非负、非 NaN；pt::a 量化后介于 140..=230。
+        for &dark in &[true, false] {
+            let detail: f32 = v661_detail_head_stroke_a(dark);
+            let ov_stroke: f32 = v661_ov_chip_stroke_a(dark);
+            let ov_dot: f32 = v661_ov_chip_dot_a(dark);
+            assert!(detail.is_finite() && detail > 0.0 && detail < 1.0);
+            assert!(ov_stroke.is_finite() && ov_stroke > 0.0 && ov_stroke < 1.0);
+            assert!(ov_dot.is_finite() && ov_dot > 0.0 && ov_dot < 1.0);
+            assert_eq!(detail.clamp(0.0, 1.0).to_bits(), detail.to_bits());
+            assert_eq!(ov_stroke.clamp(0.0, 1.0).to_bits(), ov_stroke.to_bits());
+            assert_eq!(ov_dot.clamp(0.0, 1.0).to_bits(), ov_dot.to_bits());
+            for v in [detail, ov_stroke, ov_dot] {
+                let q: f32 = (v * 255.0).round();
+                assert!(q >= 140.0 && q <= 230.0);
+            }
+        }
+        assert!(v661_detail_head_stroke_a(true) > v661_detail_head_stroke_a(false));
+        assert!(v661_ov_chip_stroke_a(true) > v661_ov_chip_stroke_a(false));
+        assert!(v661_ov_chip_dot_a(true) < v661_ov_chip_dot_a(false));
     }
 }

@@ -1663,6 +1663,16 @@ fn v641_config_cache_idle_expired(now: u64, used: u64) -> bool {
     now.saturating_sub(used) >= CONFIG_IDLE_RELEASE
 }
 
+/// v0.2.661：配置缓存 mtime 命中判定（纯函数）。
+///
+/// 与旧内联条件 `*at == mtime && mtime != 0` 逐位一致：
+/// - 记录时间戳 `at` 与文件当前 `mtime` 相等且 `mtime` 非 0 → `true`（命中）；
+/// - `at != mtime` → `false`；
+/// - `mtime == 0`（文件不存在/取不到 mtime）即使 `at == 0` 也 → `false`，避免把「都取不到」误判为命中。
+fn v661_config_cache_hit(at: u64, mtime: u64) -> bool {
+    at == mtime && mtime != 0
+}
+
 impl Checkiner {
     pub fn new(
         config_path: PathBuf,
@@ -1684,7 +1694,9 @@ impl Checkiner {
         {
             let mut g = self.cache.lock();
             if let Some((at, used, cfg)) = g.as_mut() {
-                if *at == mtime && mtime != 0 && now.saturating_sub(*used) < CONFIG_IDLE_RELEASE {
+                if v661_config_cache_hit(*at, mtime)
+                    && now.saturating_sub(*used) < CONFIG_IDLE_RELEASE
+                {
                     *used = now;
                     return Ok(cfg.clone());
                 }
@@ -1697,6 +1709,15 @@ impl Checkiner {
         let cfg = Arc::new(serde_json::from_slice::<CheckinConfig>(raw)?);
         *self.cache.lock() = Some((mtime, now, cfg.clone()));
         Ok(cfg)
+    }
+
+    /// 清空配置缓存与站点数缓存。
+    ///
+    /// 用于配置写盘后文件 mtime 在同秒内未发生变化（mtime 精度只到秒）时，
+    /// 强制让下一次 `load_config` / `site_count` 忽略 mtime 缓存并重新读盘。
+    pub fn invalidate_cache(&self) {
+        *self.cache.lock() = None;
+        *self.count.lock() = None;
     }
 
     /// 站点数。
@@ -3923,6 +3944,35 @@ mod tests {
                     v646_summary_cache_fresh(now, at),
                     old(now, at),
                     "now={now} at={at}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod v661_tests {
+    use super::v661_config_cache_hit;
+
+    #[test]
+    fn v661_config_cache_hit_cases() {
+        assert!(v661_config_cache_hit(123, 123));
+        assert!(v661_config_cache_hit(1, 1));
+        assert!(!v661_config_cache_hit(124, 123));
+        assert!(!v661_config_cache_hit(123, 124));
+        assert!(!v661_config_cache_hit(0, 0));
+        assert!(!v661_config_cache_hit(0, 1));
+        assert!(!v661_config_cache_hit(1, 0));
+        assert!(v661_config_cache_hit(u64::MAX, u64::MAX));
+        assert!(!v661_config_cache_hit(u64::MAX, u64::MAX - 1));
+        assert!(!v661_config_cache_hit(0, u64::MAX));
+        assert_eq!(v661_config_cache_hit(u64::MAX, u64::MAX), u64::MAX != 0);
+        for at in [0u64, 1, 123, u64::MAX - 1, u64::MAX] {
+            for mtime in [0u64, 1, 123, u64::MAX - 1, u64::MAX] {
+                assert_eq!(
+                    v661_config_cache_hit(at, mtime),
+                    at == mtime && mtime != 0,
+                    "at={at} mtime={mtime}"
                 );
             }
         }

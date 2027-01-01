@@ -2567,7 +2567,7 @@ impl NativeApp {
                 let h = 44.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                 pt::shadow(&p, rect, 14, [0, 14], 32, col.shadow_ink(v660_toast_shadow_far_u8(dark)));
-                pt::shadow(&p, rect, 14, [0, 3], 10, col.shadow_ink(if dark { 80 } else { 44 }));
+                pt::shadow(&p, rect, 14, [0, 3], 10, col.shadow_ink(v661_toast_shadow_near_u8(dark)));
                 p.rect_filled(rect, CornerRadius::same(14), bg);
                 p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::mix(bd, tint, 0.18), 0.90)), StrokeKind::Inside);
                 p.hline(egui::Rangef::new(rect.min.x + 14.0, rect.max.x - 14.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v647_toast_top_hl_u8(dark))));
@@ -3076,7 +3076,16 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     let dark = col.dark;
     let p = ui.painter().clone();
     // v0.2.550：页头补极淡品牌色余光 + 标题下沿渐隐强调线，保持 52px 单行几何不变。
-    soft_bloom(&p, rect, Pos2::new(rect.min.x + 12.0, rect.min.y + 15.0), 220.0, 46.0, col.accent, if dark { 0.10 } else { 0.065 }, 20);
+    soft_bloom(
+        &p,
+        rect,
+        Pos2::new(rect.min.x + 12.0, rect.min.y + 15.0),
+        220.0,
+        46.0,
+        col.accent,
+        v661_head_bloom_a(dark),
+        20,
+    );
     pt::tl(&p, title, rect.min.x, rect.min.y + 17.0, 20.0, true, col.ink);
     pt::tl(&p, subtitle, rect.min.x, rect.min.y + 39.0, 12.2, false, col.muted);
     p.hline(rect.min.x..=rect.max.x, rect.max.y - 0.5, Stroke::new(1.0, pt::hairline(col)));
@@ -4997,7 +5006,7 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         let cr = Rect::from_min_size(Pos2::new(chip_x, cy - bh * 0.5), Vec2::new(chip_w, bh));
         // v0.2.460：页码胶囊重做——强调色柔光 + 顶部高光 + 细描边 + 左侧刻度条。
         pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
-        p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 }));
+        p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, v661_pager_chip_wash_f(dark)));
         // v0.2.638：页码胶囊细描边 alpha 走纯函数 v638_selected_ring_f（深 0.36 / 浅 0.26 常量，逐位一致）。
         p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, v638_selected_ring_f(dark))), StrokeKind::Inside);
         pt::top_hl(&p, cr, 8, dark, 0.95);
@@ -13709,6 +13718,27 @@ pub fn v660_ta_foc_glow_base_a(dark: bool) -> f32 {
     if dark { 0.28_f32 } else { 0.16_f32 }
 }
 
+/// v0.2.661：Toast 近层投影墨色字节（u8，作为 `col.shadow_ink(...)` 的入参，1 处调用）——
+/// 深色 80 / 浅色 44 常量（无缓动），按旧内联 `if dark { 80 } else { 44 }` 逐值一致
+/// （u8：dark=true → 80；dark=false → 44）。入参仅 bool，无非有限输入。
+pub fn v661_toast_shadow_near_u8(dark: bool) -> u8 {
+    if dark { 80 } else { 44 }
+}
+
+/// v0.2.661：页头品牌色补光柔晕 alpha 常量（f32，作为 `soft_bloom(..., alpha, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.10 / 浅色 0.065 常量（无缓动），按旧内联 `if dark { 0.10 } else { 0.065 }` 逐位一致
+/// （to_bits：dark=true → 0x3dcc_cccd；dark=false → 0x3d85_1eb8）。入参仅 bool，无非有限输入。
+pub fn v661_head_bloom_a(dark: bool) -> f32 {
+    if dark { 0.10_f32 } else { 0.065_f32 }
+}
+
+/// v0.2.661：页码胶囊选中态底强调色淡染混比（f32，作为 `pt::mix(col.surface, col.accent, ...)` 的混比入参，1 处调用）——
+/// 深色 0.14 / 浅色 0.08 常量（无缓动），按旧内联 `if dark { 0.14 } else { 0.08 }` 逐位一致
+/// （to_bits：dark=true → 0x3e0f_5c29；dark=false → 0x3da3_d70a）。入参仅 bool，无非有限输入。
+pub fn v661_pager_chip_wash_f(dark: bool) -> f32 {
+    if dark { 0.14_f32 } else { 0.08_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18379,5 +18409,43 @@ mod tests {
         assert!(v660_toast_shadow_far_u8(true) > v660_toast_shadow_far_u8(false));
         assert!(v660_cell_shadow_con_u8(true) > v660_cell_shadow_con_u8(false));
         assert!(v660_ta_foc_glow_base_a(true) > v660_ta_foc_glow_base_a(false));
+    }
+
+    #[test]
+    fn v661_ui_extracted_consts() {
+        // Toast 近层投影墨色：dark=true → 80，dark=false → 44（u8 常量，逐值一致）。
+        assert_eq!(v661_toast_shadow_near_u8(true), 80u8);
+        assert_eq!(v661_toast_shadow_near_u8(false), 44u8);
+        // 页头品牌色补光柔晕 alpha：dark=true → 0.10（0x3dcc_cccd），dark=false → 0.065（0x3d85_1eb8）。
+        assert_eq!(v661_head_bloom_a(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v661_head_bloom_a(false).to_bits(), 0x3d85_1eb8);
+        // 页码胶囊选中态淡染混比：dark=true → 0.14（0x3e0f_5c29），dark=false → 0.08（0x3da3_d70a）。
+        assert_eq!(v661_pager_chip_wash_f(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v661_pager_chip_wash_f(false).to_bits(), 0x3da3_d70a);
+        // 与旧内联公式（if dark { ... } else { ... }）逐位 / 逐值一致，并覆盖重复调用稳定性。
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                let old_shadow: u8 = if dark { 80 } else { 44 };
+                let old_bloom: f32 = if dark { 0.10_f32 } else { 0.065_f32 };
+                let old_wash: f32 = if dark { 0.14_f32 } else { 0.08_f32 };
+                assert_eq!(v661_toast_shadow_near_u8(dark), old_shadow);
+                assert_eq!(v661_head_bloom_a(dark).to_bits(), old_bloom.to_bits());
+                assert_eq!(v661_pager_chip_wash_f(dark).to_bits(), old_wash.to_bits());
+            }
+        }
+        // 边界：u8 满量程内不越界；f32 均落在 (0, 1] 合法 alpha 区间且有限、非负、非 NaN。
+        assert_eq!(v661_toast_shadow_near_u8(true).saturating_add(175), 255u8);
+        assert_eq!(v661_toast_shadow_near_u8(false).saturating_add(211), 255u8);
+        for &dark in &[true, false] {
+            let bloom: f32 = v661_head_bloom_a(dark);
+            let wash: f32 = v661_pager_chip_wash_f(dark);
+            assert!(bloom.is_finite() && bloom > 0.0 && bloom <= 1.0);
+            assert!(wash.is_finite() && wash > 0.0 && wash <= 1.0);
+            assert_eq!(bloom.clamp(0.0, 1.0).to_bits(), bloom.to_bits());
+            assert_eq!(wash.clamp(0.0, 1.0).to_bits(), wash.to_bits());
+        }
+        assert!(v661_toast_shadow_near_u8(true) > v661_toast_shadow_near_u8(false));
+        assert!(v661_head_bloom_a(true) > v661_head_bloom_a(false));
+        assert!(v661_pager_chip_wash_f(true) > v661_pager_chip_wash_f(false));
     }
 }

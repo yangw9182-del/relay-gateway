@@ -1,14 +1,12 @@
 //! 签到自动抢救 / 自动注册 / key 续期（Rust 原生实现）。
 //!
-//! 复刻 Python 版 `auto_rescue.py` 三段语义，核心阶段（阶段 0 强试、阶段 R 注册、续期）
-//! 为纯 Rust 原生实现；仅阶段 1 浏览器抢救在 `browser_checkin_cdp.py` 存在时才以 Python
-//! 子进程作为可选补充（脚本不存在自动跳过，不影响其它阶段）。
+//! 复刻 Python 版 `auto_rescue.py` 三段语义，全部阶段（阶段 0 强试、阶段 1 原生重试、
+//! 阶段 R 注册、续期）均为纯 Rust 原生实现，不再启动任何 Python 子进程。
 //!
 //! * 阶段 0：对当日失败站做强制重试，直接复用 [`crate::admin::run_checkin`]
 //!   （跳过判定 / 瞬态重试 / 落盘护栏全部现成）。
-//! * 阶段 1：打码站 / 需要真浏览器的站交给 `browser_checkin_cdp.py`
-//!   （若同目录存在），每站每天最多一次。浏览器接管属于「人机交互」范畴，
-//!   继续保留 Python 子进程，但它是可选的：脚本不在就跳过本阶段。
+//! * 阶段 1：v0.2.661 起改为原生 Rust 重试（复用 [`crate::admin::run_checkin`]，
+//!   每站每天最多一次），不再调用 `browser_checkin_cdp.py`，彻底脱离 Python 8787 链。
 //! * 阶段 R：凭据死站（「凭据错」/「登录失败」）走原生注册管线
 //!   —— 注册 → 登录 → 签到探测 → 建 key → 回写签到配置与网关账号表。
 //! * 续期：`renew_keys` 打开时，对「账号有用户名密码但 key 为空 / 已失效」的
@@ -39,10 +37,6 @@ const STAGE0_MAX: usize = 20;
 const STAGE0_ATT: u32 = 3;
 /// 阶段 1 每轮最多站数。
 const STAGE1_MAX: usize = 40;
-/// 阶段 1 里 CDP 引擎每轮只试这么多站（每站 1~3 分钟）。
-const STAGE1_CDP: usize = 6;
-/// CDP 单站硬超时（秒）。
-const CDP_SITE_TIMEOUT: u64 = 180;
 /// 注册阶段：单次注册管线的并发。
 const REG_CONCURRENCY: usize = 4;
 /// 注册阶段：每站 HTTP 超时（秒）。
@@ -57,7 +51,6 @@ const RENEW_MAX: usize = 8;
 const STATE_FILE: &str = "rescue_state.json";
 const REG_DAY_FILE: &str = "_register_day.json";
 const TURNSTILE_FILE: &str = "_reg_turnstile_skip.json";
-const CDP_SCRIPT: &str = "browser_checkin_cdp.py";
 
 /// 注册管线固定凭据（与 Python `_r604_batch_loose_reg.py` 同值，
 /// 站方没有邮箱验证，这就是既定事实，不要改）。
@@ -736,47 +729,18 @@ async fn stage0(ctx: &Ctx, names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// 阶段 1：真浏览器抢救（可选，脚本不在就跳过）。
-async fn stage1(ctx: &Ctx, dir: &Path, names: &[String], log: &mut Vec<String>) -> Vec<String> {
-    let script = dir.join(CDP_SCRIPT);
-    if names.is_empty() || !script.exists() {
+/// 阶段 1：原生 Rust 重试（v0.2.661 起不再调用 Python `browser_checkin_cdp.py`）。
+/// 对阶段 0 已累计失败的站做一次强制重试，每站每天最多一次，返回救活名单。
+async fn stage1(ctx: &Ctx, _dir: &Path, names: &[String], log: &mut Vec<String>) -> Vec<String> {
+    if names.is_empty() {
         return Vec::new();
     }
-    let mut revived = Vec::new();
-    let batch: Vec<String> = names.iter().take(STAGE1_CDP).cloned().collect();
-    for n in &batch {
-        let script2 = script.clone();
-        let dir2 = dir.to_path_buf();
-        let name = n.clone();
-        let join = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new("python");
-            cmd.arg("-X")
-                .arg("utf8")
-                .arg(&script2)
-                .arg("--site")
-                .arg(&name)
-                .current_dir(&dir2)
-                .stdin(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            cmd.output()
-        });
-        // 单站硬超时：卡死站最多浪费 3 分钟。超时后不再等它，
-        // 子进程会随站点自身的内部超时退出（Python 侧自己有兜底）。
-        match tokio::time::timeout(std::time::Duration::from_secs(CDP_SITE_TIMEOUT), join).await {
-            Ok(Ok(Err(e))) => log.push(format!("[阶段1] {n} 启动浏览器失败：{e}")),
-            Ok(Ok(Ok(o))) if !o.status.success() => {
-                log.push(format!("[阶段1] {n} 浏览器退出码 {:?}", o.status.code()))
-            }
-            Err(_) => log.push(format!("[阶段1] {n} 超时 {}s，跳过", CDP_SITE_TIMEOUT)),
-            _ => {}
-        }
-    }
+    let batch: Vec<String> = names.iter().take(STAGE1_MAX).cloned().collect();
+    log.push(format!("[阶段1] 原生重试 {} 站", batch.len()));
+    let _ = crate::admin::run_checkin(ctx, false, true, &batch, 2).await;
     let today = today();
     let snap = ctx.checkin_state.snapshot();
+    let mut revived = Vec::new();
     for n in &batch {
         if snap.sites.get(n).map(|s| s.done_on(&today)).unwrap_or(false) {
             revived.push(n.clone());
@@ -1021,7 +985,7 @@ pub async fn rescue_once(ctx: &Ctx, manual: bool) -> Value {
     let today = today();
     let now = now_secs();
     // 23 点让路给每日全量轮，避免两轮同时打站方。
-    if !manual && chrono::Local::now().format("%H").to_string() == "23" {
+    if !manual && v661_rescue_daily_window_hour(&chrono::Local::now().format("%H").to_string()) {
         return json!({"skip": "daily-round-window"});
     }
     if ctx
@@ -1113,7 +1077,7 @@ async fn rescue_inner(
         .collect();
     let mut revived1 = Vec::new();
     if !b1.is_empty() {
-        log.push(format!("[阶段1] 浏览器抢救 {} 站", b1.len()));
+        log.push(format!("[阶段1] 原生重试 {} 站", b1.len()));
         revived1 = stage1(ctx, dir, &b1, log).await;
         for n in &b1 {
             let r = st.sites.entry(n.clone()).or_default();
@@ -1188,6 +1152,30 @@ pub fn read_meta(dir: &Path) -> Value {
     read_json(&dir.join(STATE_FILE))
         .and_then(|v| v.get("_meta").cloned())
         .unwrap_or(Value::Null)
+}
+
+/// v0.2.661：23 点让路窗口判定（原内联 `hour == "23"`）。
+fn v661_rescue_daily_window_hour(hour: &str) -> bool {
+    hour == "23"
+}
+
+#[cfg(test)]
+mod v661_tests {
+    use super::v661_rescue_daily_window_hour;
+
+    #[test]
+    fn v661_rescue_daily_window_hour_matches_inline_and_edges() {
+        // 逐条与旧内联 `hour == "23"` 对比。
+        for h in ["00", "01", "09", "10", "22", "23", "0", "3", " 23", "23 ", "", "233"] {
+            assert_eq!(v661_rescue_daily_window_hour(h), h == "23", "hour={h}");
+        }
+        // 只有精确的 23 点让路。
+        assert!(v661_rescue_daily_window_hour("23"));
+        assert!(!v661_rescue_daily_window_hour("22"));
+        assert!(!v661_rescue_daily_window_hour("00"));
+        assert!(!v661_rescue_daily_window_hour(""));
+        assert!(!v661_rescue_daily_window_hour(" 23"));
+    }
 }
 
 #[cfg(test)]

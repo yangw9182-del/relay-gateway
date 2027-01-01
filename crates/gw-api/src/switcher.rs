@@ -10,7 +10,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use base64::Engine as _;
@@ -301,46 +300,8 @@ where
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// P2: 按需 Python CDP 救号子进程调用器
+// P2: 救号已全面迁移 Rust 原生（v0.2.661 起不再调用 Python 子进程）
 // ════════════════════════════════════════════════════════════════════════════
-
-pub fn run_python_rescue_script(
-    script_name: &str,
-    extra_args: &[String],
-) -> Result<Value, String> {
-    let allowed = ["auto_rescue.py", "browser_failover.py"];
-    if !allowed.contains(&script_name) {
-        return Err(format!("仅允许执行受控救号脚本: {allowed:?}"));
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let candidates = [
-        cwd.join(script_name),
-        cwd.join("..").join(script_name),
-        PathBuf::from(r"D:\个人文件\桌面\代理IP工具").join(script_name),
-    ];
-    let script_path = candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("未找到救号脚本 {script_name}"))?;
-
-    let python = if Command::new("python").arg("--version").output().is_ok() {
-        "python"
-    } else {
-        "python3"
-    };
-    let out = Command::new(python)
-        .arg(&script_path)
-        .args(extra_args)
-        .output()
-        .map_err(|e| format!("启动 {python} 救号脚本失败: {e}"))?;
-    Ok(json!({
-        "ok": out.status.success(),
-        "code": out.status.code(),
-        "script": script_path.display().to_string(),
-        "stdout": String::from_utf8_lossy(&out.stdout).chars().take(4000).collect::<String>(),
-        "stderr": String::from_utf8_lossy(&out.stderr).chars().take(2000).collect::<String>(),
-    }))
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // P3: 并发上游 /v1/models 同步 & TOML / 剪贴板批量 Key 解析

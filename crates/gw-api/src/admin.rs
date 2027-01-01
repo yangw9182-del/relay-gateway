@@ -651,6 +651,35 @@ fn v638_human_day_in_window(now_s: u64, hs: u64) -> bool {
     now_s.saturating_sub(hs) / 86_400 <= 7
 }
 
+/// v0.2.661：签到站跳过判定（旧内联 `gateway_skip || checkin_enabled == Some(false)`）。
+/// `gateway_skip == true` → 跳过；`checkin_enabled == Some(false)` → 跳过；其余（`None` / `Some(true)`）不跳过。
+fn v661_checkin_site_skip(gateway_skip: bool, checkin_enabled: Option<bool>) -> bool {
+    gateway_skip || checkin_enabled == Some(false)
+}
+
+/// v0.2.661：站点签到开关补丁结果 `(enabled, gateway_skip)`。
+/// 先应用 `want_enabled`；当显式启用且未显式给出 `want_gateway_skip` 时自动清掉 `gateway_skip`；
+/// 最后显式给出的 `want_gateway_skip` 覆盖。纯布尔运算，无 panic 路径。
+fn v661_site_toggle_result(
+    enabled: bool,
+    gateway_skip: bool,
+    want_enabled: Option<bool>,
+    want_gateway_skip: Option<bool>,
+) -> (bool, bool) {
+    let mut e = enabled;
+    let mut g = gateway_skip;
+    if let Some(v) = want_enabled {
+        e = v;
+        if v && want_gateway_skip.is_none() {
+            g = false;
+        }
+    }
+    if let Some(v) = want_gateway_skip {
+        g = v;
+    }
+    (e, g)
+}
+
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
 /// 分母为 0 返回 0；非 0 分母与旧内联式 `((n as f64) * 1000.0 / den as f64).round() / 10.0`
 /// 逐位一致（`/api/series` 的桶/汇总与 `/api/stats.req` 同口径）。
@@ -2635,7 +2664,7 @@ pub async fn checkin_manual(State(ctx): State<Ctx>, headers: HeaderMap) -> Respo
     let mut out: Vec<Value> = Vec::new();
     for s in cfg.sites.iter() {
         // 只收"参与签到"的站：`gateway_skip` 的站额度与网关同源，不需要单独登录
-        if s.gateway_skip || s.checkin_enabled == Some(false) {
+        if v661_checkin_site_skip(s.gateway_skip, s.checkin_enabled) {
             continue;
         }
         let ts_checkin = s.ts_checkin;
@@ -2754,6 +2783,119 @@ pub async fn checkin_cookie(
         );
     }
     Json(json!({"ok": true, "msg": "tokenfaucet cookie 已更新"})).into_response()
+}
+
+/// `POST /api/checkin/site/toggle` 请求体（v0.2.661）。
+#[derive(Deserialize)]
+pub struct SiteToggleBody {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub gateway_skip: Option<bool>,
+}
+
+/// `POST /api/checkin/site/toggle` — 启用/停用单个签到站（v0.2.661）。
+///
+/// 解决历史缺口：面板与接口此前只能读 `checkin_enabled` / `gateway_skip`，
+/// 无法把被禁用的站（如豆包工作相关站点）重新启用。写盘前留备份、原子写入，
+/// 并失效 `Checkiner` 配置缓存，保证同秒内 mtime 不变也能在下一次读取生效。
+pub async fn checkin_site_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<SiteToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let name = b.name.trim().to_string();
+    if name.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "站点名不能为空");
+    }
+    let path = ctx.checkin.config_path.clone();
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "read_failed",
+                format!("签到配置读取失败：{e}"),
+            )
+        }
+    };
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let mut cfg: Value = match serde_json::from_slice(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "bad_config",
+                format!("签到配置不是合法 JSON：{e}"),
+            )
+        }
+    };
+    let mut out: Option<(bool, bool)> = None;
+    if let Some(arr) = cfg.get_mut("sites").and_then(Value::as_array_mut) {
+        for s in arr.iter_mut() {
+            if s.get("name").and_then(Value::as_str) == Some(name.as_str()) {
+                if let Some(o) = s.as_object_mut() {
+                    let cur_enabled = o
+                        .get("checkin_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let cur_skip = o
+                        .get("gateway_skip")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let (en, skip) =
+                        v661_site_toggle_result(cur_enabled, cur_skip, b.enabled, b.gateway_skip);
+                    o.insert("checkin_enabled".into(), Value::Bool(en));
+                    o.insert("gateway_skip".into(), Value::Bool(skip));
+                    out = Some((en, skip));
+                }
+                break;
+            }
+        }
+    }
+    let Some((en, skip)) = out else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("签到配置里没有站点 {name}"),
+        );
+    };
+    let text = match serde_json::to_vec_pretty(&cfg) {
+        Ok(t) => t,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encode_failed",
+                format!("序列化失败：{e}"),
+            )
+        }
+    };
+    // 写前留档：签到配置 3 万站，写坏了等于全站重登
+    let bak = path.with_extension(format!(
+        "json.bak_rust_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    let _ = std::fs::copy(&path, &bak);
+    if let Err(e) = gw_runtime::registry::atomic_write(&path, &text) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write_failed",
+            format!("写入失败：{e}"),
+        );
+    }
+    ctx.checkin.invalidate_cache();
+    Json(json!({
+        "ok": true,
+        "name": name,
+        "enabled": en,
+        "gateway_skip": skip,
+        "msg": "站点签到开关已更新",
+    }))
+    .into_response()
 }
 
 /// `GET /api/checkin/sites?q=&filter=&offset=&limit=` — 签到站点清单（分页）。
@@ -3822,7 +3964,7 @@ pub async fn run_checkin_limited(
         if site.base_url.trim().is_empty() {
             continue;
         }
-        if site.checkin_enabled == Some(false) || site.gateway_skip {
+        if v661_checkin_site_skip(site.gateway_skip, site.checkin_enabled) {
             continue;
         }
         if !only.is_empty() && !only.iter().any(|n| n == &site.name) {
@@ -4658,7 +4800,10 @@ pub struct FailoverBody {
     pub site: Option<String>,
 }
 
-/// `POST /api/checkin/failover` — 调用 `browser_checkin_cdp.py` 接管今日签到失败站点。
+/// `POST /api/checkin/failover` — 原生接管今日签到失败站点。
+///
+/// v0.2.661 起不再启动 `browser_checkin_cdp.py`：指定 `site` 时直接原生强制重试该站；
+/// 未指定时触发一轮原生自动抢救（`crate::rescue::rescue_once`，manual=true）。
 pub async fn run_failover(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
@@ -4667,19 +4812,11 @@ pub async fn run_failover(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let script = ctx.config_dir().join("browser_checkin_cdp.py");
-    if !script.exists() {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "missing_script",
-            format!("未在配置目录找到 browser_checkin_cdp.py：{}", script.display()),
-        );
-    }
     let site = b.site.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     {
         let mut j = ctx.failover_job.lock();
         if j.state == "running" {
-            return api_error(StatusCode::CONFLICT, "busy", "浏览器接管任务正在运行中");
+            return api_error(StatusCode::CONFLICT, "busy", "自动接管任务正在运行中");
         }
         *j = crate::app::BgJobState {
             state: "running".into(),
@@ -4691,36 +4828,27 @@ pub async fn run_failover(
         };
     }
     let ctx2 = ctx.clone();
-    let dir = ctx.config_dir();
-    std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new("python");
-        cmd.arg("-X").arg("utf8").arg(&script).current_dir(&dir);
-        if let Some(s) = &site {
-            cmd.arg("--login").arg(s);
-        } else {
-            cmd.args(["--auto", "--visible", "--limit", "3"]);
-        }
-        let out = cmd.output();
+    tokio::spawn(async move {
+        let (ok, body) = match site {
+            Some(name) => {
+                let names = vec![name];
+                match run_checkin(&ctx2, false, true, &names, 1).await {
+                    Ok(v) => (true, v.to_string()),
+                    Err(e) => (false, format!("原生重试失败：{e}")),
+                }
+            }
+            None => {
+                let out = crate::rescue::rescue_once(&ctx2, true).await;
+                (out.get("skip").is_none(), out.to_string())
+            }
+        };
         let mut j = ctx2.failover_job.lock();
         j.state = "done".into();
         j.finished = now_millis() / 1000;
-        match out {
-            Ok(o) => {
-                j.ok = Some(o.status.success());
-                let txt = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                j.output = txt.chars().rev().take(1500).collect::<String>().chars().rev().collect();
-            }
-            Err(e) => {
-                j.ok = Some(false);
-                j.output = format!("启动 python 失败：{e}");
-            }
-        }
+        j.ok = Some(ok);
+        j.output = body.chars().rev().take(1500).collect::<String>().chars().rev().collect();
     });
-    Json(json!({"ok": true, "started": true, "msg": "浏览器自动过码接管已在后台启动"})).into_response()
+    Json(json!({"ok": true, "started": true, "msg": "原生自动接管已在后台启动"})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -6557,35 +6685,21 @@ pub async fn switcher_parse_ccswitch(
     }
 }
 
-#[derive(Deserialize)]
-pub struct RescuePythonBody {
-    #[serde(default = "default_rescue_script")]
-    pub script: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-
-fn default_rescue_script() -> String {
-    "auto_rescue.py".into()
-}
-
+/// `POST /api/rescue/python` — v0.2.661 起原生接管，不再启动任何 Python 抢救脚本。
+/// 保留路由用于兼容旧客户端，统一返回 410 Gone 并提示改调原生接口。
 pub async fn rescue_python_run(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
-    Json(body): Json<RescuePythonBody>,
+    Json(_body): Json<Value>,
 ) -> Response {
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let res = tokio::task::spawn_blocking(move || {
-        crate::switcher::run_python_rescue_script(&body.script, &body.args)
-    })
-    .await;
-    match res {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "rescue_python", e),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "rescue_python", e.to_string()),
-    }
+    api_error(
+        StatusCode::GONE,
+        "native_only",
+        "已切换为 Rust 原生抢救，不再启动 Python 脚本；请调用 POST /api/checkin/rescue",
+    )
 }
 
 pub async fn group_sync_models(
@@ -11805,5 +11919,68 @@ mod tests {
         }
         assert_eq!(new_seq, vec![0, 12_345, 6_172, 4_115, 3_086, 2_469]);
         assert_eq!(new_seq, old_seq);
+    }
+}
+
+#[cfg(test)]
+mod v661_tests {
+    use super::{v661_checkin_site_skip, v661_site_toggle_result};
+
+    #[test]
+    fn v661_checkin_site_skip_matches_inline_and_all_combos() {
+        // 6 种组合逐条与旧内联 `gateway_skip || checkin_enabled == Some(false)` 对照。
+        let enabled_cases: [Option<bool>; 3] = [None, Some(true), Some(false)];
+        for gs in [false, true] {
+            for &ce in &enabled_cases {
+                let old = gs || ce == Some(false);
+                assert_eq!(v661_checkin_site_skip(gs, ce), old, "gs={gs} ce={ce:?}");
+            }
+        }
+        assert!(v661_checkin_site_skip(false, Some(false)));
+        assert!(v661_checkin_site_skip(true, None));
+        assert!(v661_checkin_site_skip(true, Some(true)));
+        assert!(!v661_checkin_site_skip(false, None));
+        assert!(!v661_checkin_site_skip(false, Some(true)));
+    }
+
+    #[test]
+    fn v661_site_toggle_result_rules_and_edges() {
+        // 仅启用：启用时自动清 gateway_skip。
+        assert_eq!(v661_site_toggle_result(false, true, Some(true), None), (true, false));
+        assert_eq!(v661_site_toggle_result(true, true, Some(true), None), (true, false));
+        // 仅禁用：保持 gateway_skip 不变。
+        assert_eq!(v661_site_toggle_result(true, false, Some(false), None), (false, false));
+        assert_eq!(v661_site_toggle_result(true, true, Some(false), None), (false, true));
+        // 仅改 gateway_skip：enabled 保持。
+        assert_eq!(v661_site_toggle_result(true, false, None, Some(true)), (true, true));
+        assert_eq!(v661_site_toggle_result(false, true, None, Some(false)), (false, false));
+        // 两者同时给出：显式 gateway_skip 优先于自动清除。
+        assert_eq!(v661_site_toggle_result(false, true, Some(true), Some(true)), (true, true));
+        assert_eq!(v661_site_toggle_result(false, false, Some(false), Some(true)), (false, true));
+        // 都不给：原样返回。
+        assert_eq!(v661_site_toggle_result(false, true, None, None), (false, true));
+        assert_eq!(v661_site_toggle_result(true, false, None, None), (true, false));
+        // 全枚举穷举：验证与分步补丁语义逐位一致。
+        for e0 in [false, true] {
+            for g0 in [false, true] {
+                for we in [None, Some(false), Some(true)] {
+                    for wg in [None, Some(false), Some(true)] {
+                        let (e, g) = v661_site_toggle_result(e0, g0, we, wg);
+                        let mut e1 = e0;
+                        let mut g1 = g0;
+                        if let Some(v) = we {
+                            e1 = v;
+                            if v && wg.is_none() {
+                                g1 = false;
+                            }
+                        }
+                        if let Some(v) = wg {
+                            g1 = v;
+                        }
+                        assert_eq!((e, g), (e1, g1), "e0={e0} g0={g0} we={we:?} wg={wg:?}");
+                    }
+                }
+            }
+        }
     }
 }
