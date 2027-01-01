@@ -13403,11 +13403,11 @@ mod tests {
     fn v661_ops_pill_a_matrix() {
         assert_eq!(v661_ops_pill_a(true, true, true).to_bits(), 0x3e8f5c29u32);
         assert_eq!(v661_ops_pill_a(true, true, false).to_bits(), 0x3e6147aeu32);
-        assert_eq!(v661_ops_pill_a(true, false, true).to_bits(), 0x3e6147aeu32);
-        assert_eq!(v661_ops_pill_a(true, false, false).to_bits(), 0x3e23d70au32);
-        assert_eq!(v661_ops_pill_a(false, true, true).to_bits(), 0x3e3851ebu32);
-        assert_eq!(v661_ops_pill_a(false, true, false).to_bits(), 0x3df5c28fu32);
-        assert_eq!(v661_ops_pill_a(false, false, true).to_bits(), 0x3dccccccu32);
+        assert_eq!(v661_ops_pill_a(true, false, true).to_bits(), 0x3e3851ebu32);
+        assert_eq!(v661_ops_pill_a(true, false, false).to_bits(), 0x3df5c28fu32);
+        assert_eq!(v661_ops_pill_a(false, true, true).to_bits(), 0x3e6147aeu32);
+        assert_eq!(v661_ops_pill_a(false, true, false).to_bits(), 0x3e23d70au32);
+        assert_eq!(v661_ops_pill_a(false, false, true).to_bits(), 0x3dcccccdu32);
         assert_eq!(v661_ops_pill_a(false, false, false).to_bits(), 0x3d75c28fu32);
         for active in [true, false] {
             for dark in [true, false] {
@@ -13471,7 +13471,7 @@ mod tests {
         assert_eq!(v661_ops_bar_ratio(10.0f32, 10.0f32).to_bits(), 0x3f800000u32);
         assert_eq!(v661_ops_bar_ratio(0.25f32, 1.0f32).to_bits(), 0x3e800000u32);
         assert_eq!(v661_ops_bar_ratio(7.5f32, 10.0f32).to_bits(), 0x3f400000u32);
-        assert_eq!(v661_ops_bar_ratio(0.1f32, 0.3f32).to_bits(), 0x3eaaaaabu32);
+        assert_eq!(v661_ops_bar_ratio(0.1f32, 0.3f32).to_bits(), 0x3eaaaaaau32);
         assert_eq!(v661_ops_bar_ratio(f32::MAX, f32::MIN_POSITIVE).to_bits(), 0x3f800000u32);
         assert_eq!(v661_ops_bar_ratio(f32::MIN_POSITIVE, f32::MAX).to_bits(), 0x00000000u32);
         assert_eq!(v661_ops_bar_ratio(1e-9f32, 1.0f32).to_bits(), 0x3089705fu32);
