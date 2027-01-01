@@ -13504,8 +13504,9 @@ mod tests {
         assert_eq!(v661_ops_count_fmt(12345678u64), "12.3M");
         assert_eq!(v661_ops_count_fmt(1000000000u64), "1000.0M");
         assert_eq!(v661_ops_count_fmt(u64::MAX), "18446744073709.6M");
-        for x in ["0", "999", "1.0k", "12.3M"] {
-            assert!(*x == "0" || *x == "999" || *x == "1.0k" || *x == "12.3M");
+        for n in [0u64, 999, 1000, 12345678] {
+            let got = v661_ops_count_fmt(n);
+            assert!(got == "0" || got == "999" || got == "1.0k" || got == "12.3M");
         }
         for n in [0u64, 42, 999, 1000, 54890, 999999, 1000000, 7777777] {
             let got = v661_ops_count_fmt(n);
