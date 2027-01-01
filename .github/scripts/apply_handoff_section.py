@@ -19,6 +19,7 @@ ANCHOR = (
 # section -> (exact utf-8 bytes, exact git blob sha1) for append-mode checks
 EXPECT = {
     '4.755': (8393389, '18ce69943177566fa7efa76b2b9e4a0541890d89'),
+    '4.756': (8417245, '078edb0b096448e707f88d37c23f78cd6dabb84c'),
 }
 
 
