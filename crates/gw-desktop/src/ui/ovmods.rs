@@ -5937,52 +5937,11 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     // v0.2.666：主站成功率 / 整体成功率口径（health 各视图共用；无数据显示占位）。
     // 主站优先 sla.primary_success_pct（需有主站尝试）→ routes[].primary_success_pct 汇总 → sla.success_pct → req.success_pct。
     let sla_h = stats.get("sla").unwrap_or(&null_v);
-    let routes_h = jarr(stats, "routes");
     // v0.2.669：overall_pct 走 v669_overall_pct —— success_pct 为 null / 非数值 / 非有限时不再变成 0.0% 假读数，回落请求口径。
-    let overall_pct = v669_overall_pct(
-        jf(sla_h, "attempts"),
-        sla_h.get("success_pct").and_then(Value::as_f64),
-        req_total,
-        req_rate,
-    );
-    let primary_metric: Option<(f64, f64, f64, &'static str)> = {
-        let p_att = fin_or_zero(jf(sla_h, "primary_attempts"));
-        let p_ok = fin_or_zero(jf(sla_h, "primary_ok"));
-        let p_raw = jf(sla_h, "primary_success_pct");
-        if p_att > 0.0 && sla_h.get("primary_success_pct").is_some() && p_raw.is_finite() {
-            Some((pct_clamp(p_raw), p_ok, p_att, "总览主站"))
-        } else {
-            let mut r_att = 0.0f64;
-            let mut r_ok = 0.0f64;
-            let mut pct_sum = 0.0f64;
-            let mut pct_n = 0usize;
-            for r in routes_h {
-                let ra = fin_or_zero(jf(r, "primary_attempts"));
-                if ra > 0.0 {
-                    r_att = fin_or_zero(r_att + ra);
-                    r_ok = fin_or_zero(r_ok + fin_or_zero(jf(r, "primary_ok")));
-                }
-                let rp = jf(r, "primary_success_pct");
-                if r.get("primary_success_pct").is_some() && rp.is_finite() {
-                    pct_sum = fin_or_zero(pct_sum + pct_clamp(rp));
-                    pct_n += 1;
-                }
-            }
-            if r_att > 0.0 {
-                Some((v588_ratio_pct(r_ok, r_att), r_ok, r_att, "路由汇总"))
-            } else if pct_n > 0 {
-                Some((pct_clamp(pct_sum / pct_n as f64), 0.0, 0.0, "路由汇总"))
-            } else if fin_or_zero(jf(sla_h, "attempts")) > 0.0 && sla_h.get("success_pct").is_some() {
-                Some((pct_clamp(jf(sla_h, "success_pct")), 0.0, 0.0, "整体回退"))
-            } else if req.get("success_pct").is_some() && jf(req, "success_pct").is_finite() {
-                Some((pct_clamp(jf(req, "success_pct")), 0.0, 0.0, "请求回退"))
-            } else if req_total > 0.0 {
-                Some((req_rate, 0.0, 0.0, "请求回退"))
-            } else {
-                None
-            }
-        }
-    };
+    let sla_pct_h = v670_json_finite(sla_h.get("success_pct"));
+    let overall_pct = v669_overall_pct(jf(sla_h, "attempts"), sla_pct_h, req_total, req_rate);
+    // v0.2.670：主站成功率回退链走 v670_health_primary_metric —— null / 非数值 / 非有限不再经 jf 成 0.0% 假读数。
+    let primary_metric: Option<(f64, f64, f64, &'static str)> = v670_health_primary_metric(stats, req_total, req_rate);
     let rate = req_rate;
     let score = if req_total > 0.0 { rate } else { site_ratio };
     let (ring_col, pill_fg) = if score >= 85.0 {
@@ -6112,7 +6071,13 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let sla_att_b = fin_or_zero(jf(&sla_b, "attempts"));
             let sla_ok_b = fin_or_zero(jf(&sla_b, "ok"));
             // v0.2.558：成功率 / 主力份额与 health 头部同口径走 pct_clamp（越界 / 非有限统一夹回 0–100，常规值逐位不变）。
-            let sla_rate_b = pct_clamp(jf(&sla_b, "success_pct"));
+            // v0.2.670：成功率与 overall_pct 同口径（success_pct 为 null / 非有限时回落请求口径，不再显示 0.0% 假读数）。
+            let sla_rate_b = v670_sla_rate_pct(
+                jf(&sla_b, "attempts"),
+                v670_json_finite(sla_b.get("success_pct")),
+                req_total,
+                req_rate,
+            );
             let sla_share_b = pct_clamp(jf(&sla_b, "primary_share_pct"));
             let mut rows = Vec::new();
             // v0.2.505：与 SLA 卡语言一致 —— 请求成功率行补「尝试级」补充浮层（成功 / 失败拆分），
@@ -6259,7 +6224,13 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let sla_att = fin_or_zero(jf(&sla, "attempts"));
             let sla_ok = fin_or_zero(jf(&sla, "ok"));
             // v0.2.558：明细 SLA 的百分比读数与 health 头部 / 条形视图统一走 pct_clamp（越界 / 非有限夹回 0–100，常规值逐位不变）。
-            let sla_rate = pct_clamp(jf(&sla, "success_pct"));
+            // v0.2.670：成功率与 overall_pct 同口径（success_pct 为 null / 非有限时回落请求口径，不再显示 0.0% 假读数）。
+            let sla_rate = v670_sla_rate_pct(
+                jf(&sla, "attempts"),
+                v670_json_finite(sla.get("success_pct")),
+                req_total,
+                req_rate,
+            );
             let sla_pok = fin_or_zero(jf(&sla, "primary_ok"));
             let sla_share = pct_clamp(jf(&sla, "primary_share_pct"));
             let sla_ttft = fin_or_zero(jf(&sla, "ttft_avg_ms"));
@@ -6276,7 +6247,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let sla_rrate = pct_clamp(jf(&sla, "recovery_rate_pct"));
             let sla_fail_n = fin_or_zero(jf(&sla, "fail"));
             // v0.2.558：明细失败率走纯逻辑 sla_fail_show（fail_pct 优先，否则 100 − 成功率兜底，统一夹紧 0–100）。
-            let sla_fail_pct = sla_fail_show(jf(&sla, "fail_pct"), jf(&sla, "success_pct"));
+            // v0.2.670：兜底成功率复用统一后的 sla_rate（success_pct 为 null / 非有限时不再补成 100.0% 假失败率）。
+            let sla_fail_pct = sla_fail_show(jf(&sla, "fail_pct"), sla_rate);
             let sla_avg_attempt = fin_or_zero(jf(&sla, "avg_ms"));
             let sla_detail_rate = if sla_att > 0.0 {
                 format!(
@@ -15168,6 +15140,74 @@ pub fn v669_health_pill_txt(primary: Option<f64>, overall: Option<f64>, has_req:
     }
 }
 
+/// v0.2.670：JSON 数值字段有限性读取（纯逻辑，便于单测）—— 仅 JSON 数值且有限时返回 Some（保留原值，含负数 / 负零），
+/// null / 字符串 / 布尔 / 对象 / 数组 / 缺失 / 非有限一律 None（不再经 jf 回落 0.0 被当作有效 0.0% 读数）。
+/// 调用点：health 主站成功率回退链 / bar / detail 的 SLA success_pct；测试：v670_json_finite_and_primary_metric。
+pub fn v670_json_finite(v: Option<&Value>) -> Option<f64> {
+    v.and_then(|x| x.as_f64()).filter(|f| f.is_finite())
+}
+
+/// v0.2.670：health 主站成功率指标（纯逻辑，便于单测）—— 完整保留既有回退链与来源标注：
+/// 1) sla.primary_attempts > 0 且 sla.primary_success_pct 为有限数值 → 总览主站；
+/// 2) routes[].primary_attempts > 0 汇总（按尝试数加权）→ 路由汇总；
+/// 3) routes[].primary_success_pct 有限值均值 → 路由汇总；
+/// 4) sla.attempts > 0 且 sla.success_pct 为有限数值 → 整体回退；
+/// 5) req.success_pct 为有限数值 → 请求回退；6) req_total > 0 → 请求回退（req_rate）；7) 否则 None。
+/// null / 非数值 / 非有限不再经 jf 回落 0.0 被误判为有效 0.0% 读数；常规有限值逐位不变。
+/// 调用点：health primary_metric；测试：v670_json_finite_and_primary_metric。
+pub fn v670_health_primary_metric(stats: &Value, req_total: f64, req_rate: f64) -> Option<(f64, f64, f64, &'static str)> {
+    let null_v = Value::Null;
+    let sla = stats.get("sla").unwrap_or(&null_v);
+    let p_att = fin_or_zero(jf(sla, "primary_attempts"));
+    let p_ok = fin_or_zero(jf(sla, "primary_ok"));
+    if p_att > 0.0 {
+        if let Some(v) = v670_json_finite(sla.get("primary_success_pct")) {
+            return Some((pct_clamp(v), p_ok, p_att, "总览主站"));
+        }
+    }
+    let mut r_att = 0.0f64;
+    let mut r_ok = 0.0f64;
+    let mut pct_sum = 0.0f64;
+    let mut pct_n = 0usize;
+    for r in jarr(stats, "routes") {
+        let ra = fin_or_zero(jf(r, "primary_attempts"));
+        if ra > 0.0 {
+            r_att = fin_or_zero(r_att + ra);
+            r_ok = fin_or_zero(r_ok + fin_or_zero(jf(r, "primary_ok")));
+        }
+        if let Some(rp) = v670_json_finite(r.get("primary_success_pct")) {
+            pct_sum = fin_or_zero(pct_sum + pct_clamp(rp));
+            pct_n += 1;
+        }
+    }
+    if r_att > 0.0 {
+        return Some((v588_ratio_pct(r_ok, r_att), r_ok, r_att, "路由汇总"));
+    }
+    if pct_n > 0 {
+        return Some((pct_clamp(pct_sum / pct_n as f64), 0.0, 0.0, "路由汇总"));
+    }
+    if fin_or_zero(jf(sla, "attempts")) > 0.0 {
+        if let Some(v) = v670_json_finite(sla.get("success_pct")) {
+            return Some((pct_clamp(v), 0.0, 0.0, "整体回退"));
+        }
+    }
+    if let Some(v) = v670_json_finite(stats.get("req").and_then(|r| r.get("success_pct"))) {
+        return Some((pct_clamp(v), 0.0, 0.0, "请求回退"));
+    }
+    if req_total > 0.0 {
+        return Some((req_rate, 0.0, 0.0, "请求回退"));
+    }
+    None
+}
+
+/// v0.2.670：health bar / detail 视图的 SLA 成功率读数（纯逻辑，便于单测）—— 与头部胶囊 / 条形备注 overall_pct 同口径：
+/// 有 SLA 尝试且 success_pct 为有限数值时取夹紧后的 SLA 值（常规有限值逐位不变）；
+/// null / 非数值 / 非有限时回落请求口径（req_total > 0 取 req_rate，否则 0.0 占位），不再显示 0.0% 假读数。
+/// 调用点：health bar sla_rate_b / detail sla_rate；测试：v670_sla_rate_matches_overall_pct。
+pub fn v670_sla_rate_pct(sla_attempts: f64, sla_pct: Option<f64>, req_total: f64, req_rate: f64) -> f64 {
+    v669_overall_pct(sla_attempts, sla_pct, req_total, req_rate).unwrap_or(0.0)
+}
+
 #[cfg(test)]
 mod v666_tests {
     use super::{v666_call_detail_row_h, v666_call_detail_status, v666_primary_success_pct};
@@ -15366,5 +15406,95 @@ mod v669_tests {
         // 旧胶囊主站分支用请求口径 rate 拼「整体」；SLA 整体不同时新值与之不同（确认口径切换生效）。
         let old = format!("主站 {:.1}% · 整体 {:.1}%", 91.24, 86.0);
         assert_ne!(v669_health_pill_txt(Some(91.24), Some(88.36), true, 86.0, 95.0), old);
+    }
+}
+
+#[cfg(test)]
+mod v670_tests {
+    use super::{pct_clamp, v588_ratio_pct, v669_overall_pct, v670_health_primary_metric, v670_json_finite, v670_sla_rate_pct};
+    use serde_json::json;
+
+    #[test]
+    fn v670_json_finite_and_primary_metric() {
+        // 仅有限 JSON 数值返回 Some；null / 字符串 / 布尔 / 对象 / 数组 / 缺失一律 None。
+        let v = json!({"a": 12.5, "z": 0.0, "n": null, "s": "88", "b": true, "o": {}, "r": [1]});
+        assert_eq!(v670_json_finite(v.get("a")), Some(12.5));
+        assert_eq!(v670_json_finite(v.get("z")), Some(0.0));
+        for k in ["n", "s", "b", "o", "r", "missing"] {
+            assert_eq!(v670_json_finite(v.get(k)), None);
+        }
+        assert_eq!(v670_json_finite(None), None);
+
+        // 主站有限值：逐位保留主站口径与计数。
+        let stats = json!({"sla": {"primary_attempts": 10, "primary_ok": 8, "primary_success_pct": 80.0}});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((80.0, 8.0, 10.0, "总览主站")));
+        // 越界 / 负零经 pct_clamp 夹紧且负零归 +0.0。
+        let stats = json!({"sla": {"primary_attempts": 10, "primary_ok": 8, "primary_success_pct": 150.0}});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0).map(|m| m.0), Some(100.0));
+        let stats = json!({"sla": {"primary_attempts": 10, "primary_ok": 0, "primary_success_pct": -0.0}});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0).map(|m| m.0.to_bits()), Some(0u64));
+
+        // 主站 success_pct 为 null / 字符串：不再被 jf 误当 0.0% 主站读数，回落路由汇总（按尝试数加权）。
+        for bad in [json!(null), json!("80")] {
+            let stats = json!({
+                "sla": {"primary_attempts": 10, "primary_ok": 8, "primary_success_pct": bad},
+                "routes": [{"primary_attempts": 10, "primary_ok": 9, "primary_success_pct": null}]
+            });
+            let got = v670_health_primary_metric(&stats, 0.0, 0.0);
+            assert_eq!(got, Some((v588_ratio_pct(9.0, 10.0), 9.0, 10.0, "路由汇总")));
+            // 旧内联对 null 会走主站分支得到 0.0%（is_some 且 jf 0.0 有限），确认修复非空转。
+            assert_ne!(got, Some((0.0, 8.0, 10.0, "总览主站")));
+        }
+
+        // 路由 primary_success_pct 仅统计有限数值均值：null / 字符串跳过。
+        let stats = json!({
+            "sla": {"attempts": 10, "success_pct": null},
+            "routes": [
+                {"primary_success_pct": null},
+                {"primary_success_pct": "x"},
+                {"primary_success_pct": 80.0},
+                {"primary_success_pct": 90.0}
+            ],
+            "req": {"success_pct": null}
+        });
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((85.0, 0.0, 0.0, "路由汇总")));
+
+        // SLA 整体 success_pct 为 null：回落请求口径（不再产生 0.0%「整体回退」假读数）。
+        let stats = json!({"sla": {"attempts": 100, "success_pct": null}, "req": {"success_pct": null}});
+        let got = v670_health_primary_metric(&stats, 200.0, 86.0);
+        assert_eq!(got, Some((86.0, 0.0, 0.0, "请求回退")));
+        assert_ne!(got, Some((0.0, 0.0, 0.0, "整体回退")));
+        // SLA 整体有限值正常走整体回退；SLA 无尝试则跳过。
+        let stats = json!({"sla": {"attempts": 100, "success_pct": 70.5}});
+        assert_eq!(v670_health_primary_metric(&stats, 200.0, 86.0), Some((70.5, 0.0, 0.0, "整体回退")));
+        let stats = json!({"sla": {"attempts": 0, "success_pct": 99.0}, "req": {"success_pct": 60.0}});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((60.0, 0.0, 0.0, "请求回退")));
+        // 请求 success_pct 为 null / 字符串且无请求总量：None（占位），不再 Some(0.0)。
+        for bad in [json!(null), json!("60")] {
+            let stats = json!({"sla": {}, "req": {"success_pct": bad}});
+            assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), None);
+        }
+        // 请求总量存在时回落 req_rate。
+        let stats = json!({"sla": {}, "req": {"success_pct": null}});
+        assert_eq!(v670_health_primary_metric(&stats, 10.0, 73.2), Some((73.2, 0.0, 0.0, "请求回退")));
+    }
+
+    #[test]
+    fn v670_sla_rate_matches_overall_pct() {
+        // 常规有限 SLA：与 pct_clamp 逐位一致（含越界夹紧与负零归一）。
+        for v in [88.36f64, 0.0, 100.0, 150.0, -5.0] {
+            assert_eq!(v670_sla_rate_pct(100.0, Some(v), 200.0, 86.0).to_bits(), pct_clamp(v).to_bits());
+        }
+        assert_eq!(v670_sla_rate_pct(100.0, Some(-0.0), 200.0, 86.0).to_bits(), 0u64);
+        // success_pct 为 null / 非有限：回落请求口径，不再显示 0.0% 假读数（旧式 pct_clamp(jf(null)) = 0.0）。
+        for p in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+            assert_eq!(v670_sla_rate_pct(100.0, p, 200.0, 86.0), 86.0);
+            assert_ne!(v670_sla_rate_pct(100.0, p, 200.0, 86.0), pct_clamp(f64::NAN));
+        }
+        // 与 overall_pct 同口径：无请求总量时回落 0.0 占位；SLA 无尝试时跳过 SLA。
+        assert_eq!(v670_sla_rate_pct(100.0, None, 0.0, 0.0), 0.0);
+        assert_eq!(v670_sla_rate_pct(0.0, Some(99.0), 200.0, 86.0), 86.0);
+        assert_eq!(v670_sla_rate_pct(f64::NAN, Some(99.0), 200.0, 86.0), 86.0);
+        assert_eq!(v670_sla_rate_pct(100.0, None, 0.0, 0.0), v669_overall_pct(100.0, None, 0.0, 0.0).unwrap_or(0.0));
     }
 }

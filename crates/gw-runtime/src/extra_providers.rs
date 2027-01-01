@@ -676,24 +676,29 @@ pub async fn qoder_poll_device_flow(
     for (k, val) in v666_oauth_browser_headers(QODER_WEB_BASE, &format!("{QODER_WEB_BASE}/")) {
         req = req.header(k, val);
     }
+    // v0.2.670：轮询错误统一走结构化 fatal/retryable 分类，供上层区分致命错误与可重试抖动。
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("Qoder 轮询失败: {e}"))?;
-    if resp.status().as_u16() == 404 {
+        .map_err(|e| v668_qoder_refresh_error(0, "轮询", &e.to_string()))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
         return Ok(None);
     }
-    if !resp.status().is_success() {
-        let s = resp.status();
+    if !(200..300).contains(&status) {
         let t = resp.text().await.unwrap_or_default();
-        return Err(format!("Qoder 授权失败 ({s}): {t}"));
+        return Err(v668_qoder_refresh_error(status, "轮询", &t));
     }
-    let v: Value = resp.json().await.map_err(|e| format!("Qoder 响应解析失败: {e}"))?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| v668_qoder_refresh_error(status, "轮询解析", &e.to_string()))?;
     let tok = v
         .get("token")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Qoder 响应缺少 token: {v}"))?
+        .ok_or_else(|| v668_qoder_refresh_error(status, "轮询", &format!("响应缺少 token: {v}")))?
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
     // v0.2.666：统一解析 expires_at / expires_in（原仅 expires_in），上层缺失时回落 3600s。
@@ -718,6 +723,11 @@ pub(crate) fn v668_qoder_refresh_error(status: u16, op: &str, detail: &str) -> S
     let body_fatal = [
         "invalid_grant",
         "invalid_token",
+        "expired_token",
+        "token_expired",
+        "refresh_token_expired",
+        "invalid token",
+        "token invalid",
         "invalid refresh token",
         "refresh token invalid",
         "refresh_token invalid",
@@ -3000,5 +3010,25 @@ mod qoder_err_tests {
         // 普通 4xx 仍 retryable。
         let e = v669_qoder_token_from_response(400, "刷新", &json!({"error": "invalid_request"})).unwrap_err();
         assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+    }
+
+    #[test]
+    fn v670_qoder_refresh_error_recognizes_expired_token_variants() {
+        // v0.2.670：与 Trae / 订阅致命词表对齐，4xx 下的 expired_token 等变体判 fatal。
+        for body in [
+            "{\"error\":\"expired_token\"}",
+            "token_expired",
+            "refresh_token_expired",
+            "invalid token",
+            "token invalid",
+        ] {
+            let e = v668_qoder_refresh_error(400, "刷新", body);
+            assert!(e.contains("[fatal]"), "body={body} e={e}");
+        }
+        // 瞬态状态仍优先归 retryable，即使正文回显 expired_token。
+        for st in [0u16, 429, 500, 502, 503] {
+            let e = v668_qoder_refresh_error(st, "刷新", "expired_token invalid_grant");
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+        }
     }
 }

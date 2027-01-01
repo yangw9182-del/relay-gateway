@@ -21,6 +21,18 @@ fn strip_quotes(raw: &str) -> &str {
     }
 }
 
+/// v0.2.670：把已确认存在的路径转成绝对路径；即使 `std::path::absolute` 失败也回退到
+/// `current_dir().join(path)`，避免后续 `current_dir(OUT_DIR)` 把相对路径解析错位。
+fn absolute_or_cwd(p: PathBuf) -> PathBuf {
+    match std::path::absolute(&p) {
+        Ok(a) => a,
+        Err(_) => match std::env::current_dir() {
+            Ok(d) => d.join(&p),
+            Err(_) => p,
+        },
+    }
+}
+
 /// v0.2.668：解析 `RC_EXE`。返回绝对路径，避免后续 `Command::current_dir(OUT_DIR)`
 /// 把相对路径的 rc.exe 解析到 OUT_DIR 下（旧版仅校验 build.rs 当前目录存在）。
 fn resolve_rc_exe(raw: &str) -> Option<PathBuf> {
@@ -32,7 +44,7 @@ fn resolve_rc_exe(raw: &str) -> Option<PathBuf> {
     if !p.is_file() {
         return None;
     }
-    Some(std::path::absolute(&p).unwrap_or(p))
+    Some(absolute_or_cwd(p))
 }
 
 /// 在 PATH 与 Windows Kits 目录中查找 rc.exe（按 SDK 版本号倒序取最新）。
@@ -46,8 +58,9 @@ fn find_rc() -> Option<PathBuf> {
     if let Ok(out) = Command::new("where").arg("rc.exe").output() {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let p = PathBuf::from(line.trim());
-                if p.is_file() {
+                // v0.2.670：where 的输出同样走 resolve_rc_exe（trim / 剥引号 / 绝对化），
+                // 避免相对或带引号的结果在切换工作目录后找不到文件。
+                if let Some(p) = resolve_rc_exe(line) {
                     return Some(p);
                 }
             }
@@ -87,7 +100,8 @@ fn find_rc() -> Option<PathBuf> {
         for v in versions {
             let cand = v.join(arch).join("rc.exe");
             if cand.is_file() {
-                return Some(cand);
+                // v0.2.670：SDK 根目录来自环境变量，可能是相对路径，返回前同样绝对化。
+                return Some(absolute_or_cwd(cand));
             }
         }
     }

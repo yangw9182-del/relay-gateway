@@ -279,6 +279,13 @@ pub fn v666_wb_refresh_is_fatal(code: Option<i64>, message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     for needle in [
         "invalid_grant",
+        "invalid_token",
+        "expired_token",
+        "token_expired",
+        "refresh_token_expired",
+        "invalid token",
+        "token invalid",
+        "access_denied",
         "invalid refresh token",
         "refresh token invalid",
         "refresh_token invalid",
@@ -1443,5 +1450,34 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         // 普通非 pending 的 error 字段仍返回 retryable 错误，不静默吞掉。
         let e = v666_wb_poll_error(200, &json!({"error": "server_error"})).unwrap();
         assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+    }
+
+    #[test]
+    fn v670_workbuddy_fatal_keywords_align_with_subscription_table() {
+        // v0.2.670：补齐 expired_token / token_expired / refresh_token_expired / access_denied 等变体，
+        // 与 subscriptions.rs 的 refresh_error_is_fatal 致命词表对齐，避免 4xx 业务错误被误判为可重试。
+        for msg in [
+            "expired_token",
+            "Token_Expired",
+            "refresh_token_expired",
+            "invalid_token",
+            "invalid token",
+            "token invalid",
+            "access_denied",
+        ] {
+            assert!(v666_wb_refresh_is_fatal(None, msg), "msg={msg}");
+            let e = v666_wb_refresh_result(400, &json!({"code": 1003, "message": msg})).unwrap_err();
+            assert!(e.contains("[fatal]"), "msg={msg} e={e}");
+        }
+        // 200 缺 token 且 message 为致命词时也标 fatal。
+        let e = v666_wb_refresh_result(200, &json!({"code": 0, "message": "expired_token"})).unwrap_err();
+        assert!(e.contains("[fatal]"), "{e}");
+        // 5xx 仍优先归 retryable（即使 message 含致命词），保持 v0.2.666 语义。
+        let e = v666_wb_refresh_result(502, &json!({"message": "expired_token"})).unwrap_err();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+        // 普通可重试文案不误判。
+        for msg in ["too many requests", "temporary busy", "server_error"] {
+            assert!(!v666_wb_refresh_is_fatal(Some(429), msg), "msg={msg}");
+        }
     }
 }

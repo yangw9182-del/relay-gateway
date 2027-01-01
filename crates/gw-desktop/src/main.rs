@@ -38,8 +38,12 @@ const APP_USER_MODEL_ID_LIMIT_UTF16: usize = 128;
 /// v0.2.669：严格校验 AUMID 缓冲满足 Shell 上限 —— 长度必须「小于」128 个 UTF-16 单元
 /// （含结尾 NUL，即最多 127 个单元 / 126 个可见单元 + NUL），且末位必须是 NUL。
 /// 旧版按 `len > 128` 放行，会误放行 len == 128（127 单元 + NUL）这一 Shell 必然拒绝的边界。
+/// v0.2.670：进一步要求至少 1 个可见单元且可见段不含内嵌 NUL，避免空 AUMID / 截断串误调 Shell。
 fn aumid_fits_limit(wide: &[u16]) -> bool {
-    wide.len() < APP_USER_MODEL_ID_LIMIT_UTF16 && wide.last().copied() == Some(0)
+    wide.len() >= 2
+        && wide.len() < APP_USER_MODEL_ID_LIMIT_UTF16
+        && wide.last().copied() == Some(0)
+        && !wide[..wide.len() - 1].contains(&0)
 }
 
 /// v0.2.667：AUMID 的 UTF-16 零结尾缓冲抽成纯函数，便于单测校验结尾与内容。
@@ -663,6 +667,19 @@ mod tests {
         assert!(!aumid_fits_limit(&[]));
         assert!(!aumid_fits_limit(&[b'a' as u16, b'b' as u16]));
         // 当前常量对应的缓冲仍然通过。
+        assert!(aumid_fits_limit(&aumid_wide()));
+    }
+
+    #[test]
+    fn v670_aumid_limit_rejects_empty_and_interior_nul() {
+        // v0.2.670：仅一个 NUL（空 AUMID）必须拒绝。
+        assert!(!aumid_fits_limit(&[0]));
+        // 可见段内嵌 NUL：Shell 会截断成前缀，必须拒绝。
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0, b'b' as u16, 0]));
+        assert!(!aumid_fits_limit(&[0, b'a' as u16, 0]));
+        // 最短合法 AUMID：1 个可见单元 + NUL。
+        assert!(aumid_fits_limit(&[b'a' as u16, 0]));
+        // 当前常量仍满足全部约束。
         assert!(aumid_fits_limit(&aumid_wide()));
     }
 }

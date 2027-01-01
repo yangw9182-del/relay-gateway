@@ -803,6 +803,28 @@ impl SubStore {
             acct.id = existing.id.clone();
             acct.ok_count = existing.ok_count;
             acct.fail_count = existing.fail_count;
+            // v0.2.670：新值未携带 refresh_token 或身份元数据（None/空白）时保留旧值，
+            // 避免重新登录/局部导入（如上游未轮换 refresh_token、回调缺 account_id/device）
+            // 把已有可用凭据与设备/项目信息抹掉；新值非空时仍以新值为准。
+            let blank_opt = |o: &Option<String>| o.as_deref().map_or(true, |s| s.trim().is_empty());
+            if blank_opt(&acct.refresh_token) {
+                acct.refresh_token = existing.refresh_token.clone();
+            }
+            if blank_opt(&acct.account_id) {
+                acct.account_id = existing.account_id.clone();
+            }
+            if blank_opt(&acct.enterprise_id) {
+                acct.enterprise_id = existing.enterprise_id.clone();
+            }
+            if blank_opt(&acct.domain) {
+                acct.domain = existing.domain.clone();
+            }
+            if blank_opt(&acct.project_id) {
+                acct.project_id = existing.project_id.clone();
+            }
+            if acct.device.is_none() {
+                acct.device = existing.device.clone();
+            }
             if acct.tags.is_empty() {
                 acct.tags = existing.tags.clone();
             }
@@ -2057,6 +2079,7 @@ impl SubStore {
                 return;
             };
             let client = http.client(None);
+            let mut last_poll_err: Option<String> = None;
             for _ in 0..120 {
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                 if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
@@ -2087,12 +2110,25 @@ impl SubStore {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        store.mark_flow_err(&flow_id, e);
-                        return;
+                        // v0.2.670：与 WorkBuddy 轮询对齐 —— 致命错误（401/403、access_denied 等）
+                        // 立即结束登录流；网络抖动/5xx/429 等可重试错误继续轮询直至超时，并保留最近错误。
+                        tracing::warn!(flow_id = %flow_id, error = %e, "qoder oauth poll error");
+                        if refresh_error_is_fatal(&e) {
+                            store.mark_flow_err(
+                                &flow_id,
+                                format!("Qoder 登录失败（需重新发起登录）: {e}"),
+                            );
+                            return;
+                        }
+                        last_poll_err = Some(e);
                     }
                 }
             }
-            store.mark_flow_err(&flow_id, "Qoder 设备流授权超时".into());
+            let timeout_msg = match last_poll_err {
+                Some(e) => format!("Qoder 设备流授权超时（最近错误: {e}）"),
+                None => "Qoder 设备流授权超时".into(),
+            };
+            store.mark_flow_err(&flow_id, timeout_msg);
         });
     }
 
@@ -5665,5 +5701,119 @@ mod tests {
         assert_eq!(merged3.refresh_fails, 0);
         assert_eq!(merged3.user_id.as_deref(), Some("UID-COOL"));
         assert_eq!(data.providers["gemini"].accounts.len(), 1);
+    }
+
+    #[test]
+    fn v670_apply_upsert_preserves_refresh_token_and_identity_metadata() {
+        let mut data = SubStoreFile::default();
+        let dev = DeviceCredential {
+            device_id: "dev-1".into(),
+            machine_id: "mach-1".into(),
+            private_key_pem: "pem-1".into(),
+            app_version: "1.0.0".into(),
+            source_app: "Trae".into(),
+        };
+        let first = SubAccount {
+            id: "acc-meta".into(),
+            label: "meta@example.com".into(),
+            user_id: Some("UID-META".into()),
+            access_token: "at1".into(),
+            refresh_token: Some("rt-old".into()),
+            account_id: Some("acct-1".into()),
+            enterprise_id: Some("ent-1".into()),
+            domain: Some("corp.example.com".into()),
+            project_id: Some("proj-1".into()),
+            device: Some(dev.clone()),
+            renewed_at: Some(100),
+            ..Default::default()
+        };
+        SubStore::apply_upsert(&mut data, "trae", first, true);
+
+        // 重新登录写回（renewed_at 非默认）但未带 refresh_token 与身份元数据：旧值必须保留。
+        let relogin = SubAccount {
+            label: " META@example.com ".into(),
+            access_token: "at2".into(),
+            expires_at: Some(5000),
+            renewed_at: Some(200),
+            ..Default::default()
+        };
+        let merged = SubStore::apply_upsert(&mut data, "trae", relogin, false);
+        assert_eq!(merged.id, "acc-meta");
+        assert_eq!(merged.access_token, "at2");
+        assert_eq!(merged.refresh_token.as_deref(), Some("rt-old"));
+        assert_eq!(merged.account_id.as_deref(), Some("acct-1"));
+        assert_eq!(merged.enterprise_id.as_deref(), Some("ent-1"));
+        assert_eq!(merged.domain.as_deref(), Some("corp.example.com"));
+        assert_eq!(merged.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(merged.device.as_ref().map(|d| d.device_id.as_str()), Some("dev-1"));
+        assert_eq!(merged.user_id.as_deref(), Some("UID-META"));
+
+        // 空白 refresh_token 同样视为缺失并保留旧值。
+        let blank = SubAccount {
+            label: "meta@example.com".into(),
+            access_token: "at3".into(),
+            refresh_token: Some("   ".into()),
+            ..Default::default()
+        };
+        let merged_blank = SubStore::apply_upsert(&mut data, "trae", blank, false);
+        assert_eq!(merged_blank.refresh_token.as_deref(), Some("rt-old"));
+
+        // 新值非空时以新值为准（轮换 refresh_token / 更新设备与元数据）。
+        let dev2 = DeviceCredential {
+            device_id: "dev-2".into(),
+            ..dev.clone()
+        };
+        let rotated = SubAccount {
+            label: "meta@example.com".into(),
+            access_token: "at4".into(),
+            refresh_token: Some("rt-new".into()),
+            account_id: Some("acct-2".into()),
+            enterprise_id: Some("ent-2".into()),
+            domain: Some("new.example.com".into()),
+            project_id: Some("proj-2".into()),
+            device: Some(dev2),
+            renewed_at: Some(300),
+            ..Default::default()
+        };
+        let merged_rot = SubStore::apply_upsert(&mut data, "trae", rotated, false);
+        assert_eq!(merged_rot.refresh_token.as_deref(), Some("rt-new"));
+        assert_eq!(merged_rot.account_id.as_deref(), Some("acct-2"));
+        assert_eq!(merged_rot.enterprise_id.as_deref(), Some("ent-2"));
+        assert_eq!(merged_rot.domain.as_deref(), Some("new.example.com"));
+        assert_eq!(merged_rot.project_id.as_deref(), Some("proj-2"));
+        assert_eq!(merged_rot.device.as_ref().map(|d| d.device_id.as_str()), Some("dev-2"));
+        assert_eq!(data.providers["trae"].accounts.len(), 1);
+    }
+
+    #[test]
+    fn v670_qoder_poll_errors_classified_for_fatal_and_retryable() {
+        // 致命：401/403、4xx 的 access_denied / expired_token 变体 -> 轮询立即终止并标需重登。
+        for (st, body) in [
+            (401u16, "unauthorized"),
+            (403, "forbidden"),
+            (400, "{\"error\":\"access_denied\"}"),
+            (400, "{\"error\":\"expired_token\"}"),
+            (400, "token_expired"),
+            (400, "refresh_token_expired"),
+            (400, "invalid token"),
+            (400, "token invalid"),
+            (400, "{\"error\":\"invalid_grant\"}"),
+        ] {
+            let e = extra_providers::v668_qoder_refresh_error(st, "轮询", body);
+            assert!(e.contains("[fatal]"), "st={st} e={e}");
+            assert!(refresh_error_is_fatal(&e), "st={st} e={e}");
+        }
+        // 可重试：网络错误(status=0)、429、5xx、200 缺 token（如 pending 回包）-> 继续轮询。
+        for (st, body) in [
+            (0u16, "connection reset"),
+            (429, "too many requests"),
+            (502, "bad gateway"),
+            (500, "expired_token"),
+            (200, "响应缺少 token: {\"error\":\"authorization_pending\"}"),
+        ] {
+            let e = extra_providers::v668_qoder_refresh_error(st, "轮询", body);
+            assert!(e.contains("[retryable]"), "st={st} e={e}");
+            assert!(!refresh_error_is_fatal(&e), "st={st} e={e}");
+        }
     }
 }

@@ -329,7 +329,7 @@ fn v575_float_to_u64_sat(f: f64) -> u64 {
 impl SiteState {
     /// 今天是否已签到成功。
     pub fn done_on(&self, today: &str) -> bool {
-        self.ok && self.day.as_str() == today
+        self.ok && same_day(self.day.as_str(), today)
     }
     /// 冷却还剩多少秒。
     ///
@@ -544,7 +544,7 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
     }
     // 今天已失败 3 次：当天不再打扰上游（v0.2.669：先 trim/剥 BOM，脏 last_run 不丢当天判定）
     let last_day = day_prefix(trim_day_input(v.last_run.as_str()));
-    if last_day == today && v.fail_n >= 3 {
+    if same_day(last_day, today) && v.fail_n >= 3 {
         return true;
     }
     // 站本身不支持签到 / 已停服：自动轮长期跳过（手动 force 仍可重试）
@@ -571,6 +571,15 @@ fn day_prefix(s: &str) -> &str {
 pub fn trim_day_input(s: &str) -> &str {
     let t = s.trim();
     t.strip_prefix('\u{feff}').unwrap_or(t).trim()
+}
+
+/// v0.2.670：日期字段（`day`/`fail_day`/`cred_day`/`trans_day`/`hum_day`）与今天
+/// 是否同一天：两侧都按 `trim_day_input` 去首尾空白并剥前导 BOM，再精确比较；
+/// 任一侧为空 → false。干净输入与 `raw == today` 逐位一致，脏日期不再漏判。
+pub fn same_day(raw: &str, today: &str) -> bool {
+    let d = trim_day_input(raw);
+    let t = trim_day_input(today);
+    !d.is_empty() && !t.is_empty() && d == t
 }
 
 /// 把 `"YYYY-MM-DD"`（或 `"YYYY-MM-DD HH:MM:SS"`）解析成本地零点 epoch 秒。
@@ -782,7 +791,7 @@ impl SkipAux {
                 }
             }
         }
-        if last_day == today && BAD_SKIP.iter().any(|k| msg.contains(k)) {
+        if same_day(last_day, today) && BAD_SKIP.iter().any(|k| msg.contains(k)) {
             return true;
         }
         if v.cred_n >= 3 && msg.contains("登录失败") && !is_login_failure_transient(msg) {
@@ -794,7 +803,7 @@ impl SkipAux {
                 return true;
             }
         }
-        if last_day == today && v.fail_n >= 3 && RETRY_MSG.iter().any(|k| msg.contains(k)) {
+        if same_day(last_day, today) && v.fail_n >= 3 && RETRY_MSG.iter().any(|k| msg.contains(k)) {
             return true;
         }
         // _ck_cred_bad.json
@@ -871,7 +880,7 @@ pub fn topup_plan(
     let blocked = |n: &str| aux.session_locked(n, now) || aux.nontarget_active(n, now);
     let mut names: Vec<String> = Vec::new();
     for (n, v) in &state.sites {
-        if v.day.as_str() != today && v.ok && cfg_names.contains(n.as_str()) {
+        if !same_day(v.day.as_str(), today) && v.ok && cfg_names.contains(n.as_str()) {
             if !skip_names.contains(n.as_str()) && !blocked(n) {
                 names.push(n.clone());
             }
@@ -889,7 +898,7 @@ pub fn topup_plan(
     }
     let mut partial: Vec<String> = Vec::new();
     for (n, v) in &state.sites {
-        if v.day.as_str() != today || !v.ok {
+        if !same_day(v.day.as_str(), today) || !v.ok {
             continue;
         }
         if !cfg_names.contains(n.as_str()) || skip_names.contains(n.as_str()) || blocked(n) {
@@ -951,10 +960,10 @@ pub fn write_login_why(root_dir: &Path, state: &CheckinState, today: &str) {
     let mut hum: Vec<(String, String)> = Vec::new();
     let mut ok_names: Vec<String> = Vec::new();
     for (n, s) in &state.sites {
-        if s.hum_day.as_str() == today {
+        if same_day(s.hum_day.as_str(), today) {
             hum.push((n.clone(), s.msg.chars().take(120).collect()));
         }
-        if s.ok && s.day.as_str() == today {
+        if s.ok && same_day(s.day.as_str(), today) {
             ok_names.push(n.clone());
         }
     }
@@ -1295,7 +1304,7 @@ impl StateStore {
         let st = self.state.lock();
         let mut out = TodaySummary::default();
         for v in st.sites.values() {
-            if v.day.as_str() == today {
+            if same_day(v.day.as_str(), &today) {
                 out.ran_today += 1;
                 out.today_in += v.today_in;
                 if v.ok {
@@ -1305,7 +1314,7 @@ impl StateStore {
             // 今天失败 3 次以上才算"反复失败"，瞬时冷却不算（v0.2.668：429/限流/网络/5xx/
             // 验证码等短冷却失败不再计入 failing，只统计真凭据错或非瞬时的反复失败）
             if !v.ok
-                && v.fail_day.as_str() == today
+                && same_day(v.fail_day.as_str(), &today)
                 && v.fail_n >= 3
                 && counts_as_failing(&v.msg)
             {
@@ -1394,7 +1403,7 @@ impl StateStore {
                     st.hum_day = Text(None);
                 } else {
                     let msg = &r.message;
-                    if st.fail_day.as_str() == day {
+                    if same_day(st.fail_day.as_str(), &day) {
                         // v0.2.542：历史状态里的 `fail_n` 可被外部写成 u32::MAX，饱和累加不溢出；
                         // 正常计数下结果与 `+= 1` 完全一致。
                         st.fail_n = st.fail_n.saturating_add(1);
@@ -1411,7 +1420,7 @@ impl StateStore {
                         // v0.2.668：旧条件 `msg.contains("登录失败") && !is_transient(msg)` 因
                         // TRANSIENT 含「登录失败」恒为假，cred_n 永不累计；改用 Python r648 同口径
                         // 的瞬时原因表区分（429/5xx/网络/DB/验证码不计凭据失败，裸「登录失败」仍瞬态）。
-                        if st.cred_day.as_str() != day {
+                        if !same_day(st.cred_day.as_str(), &day) {
                             st.cred_day.set(&day);
                             // v0.2.542：与 fail_n 同口径饱和累加，避免畸形历史值在 debug 下 panic。
                             st.cred_n = st.cred_n.saturating_add(1);
@@ -1425,7 +1434,7 @@ impl StateStore {
                 }
                 // 跨日重置（Python：`if st.get("day") != _day`）：当日入账归零，
                 // 当日基线取昨天的收尾余额。少了这一步昨天的入账会一直算到今天头上。
-                if st.day.as_str() != day {
+                if !same_day(st.day.as_str(), &day) {
                     st.today_in = 0.0;
                     st.day = Text(Some(day.clone()));
                     st.bal_base = st.balance;
@@ -4346,6 +4355,114 @@ mod v668_tests {
         // 跨日后靠 last_ts 的 7 天窗口：窗口内跳过、过期放行。
         assert!(aux.should_skip(&aux_state, "nodaily", (t + 3600) as u64, "2026-12-21"));
         assert!(!aux.should_skip(&aux_state, "nodaily", (t + 8 * 86400) as u64, "2026-12-28"));
+    }
+
+    #[test]
+    fn v670_dirty_day_fields_normalized_in_done_summary_and_apply() {
+        use super::{same_day, StateStore};
+        // 干净输入与旧式精确比较逐位一致；空白/BOM 归一后命中；空串不命中。
+        assert!(same_day("2026-12-20", "2026-12-20"));
+        assert!(!same_day("2026-12-19", "2026-12-20"));
+        assert!(same_day(" 2026-12-20 ", "2026-12-20"));
+        assert!(same_day("\u{feff}2026-12-20", "2026-12-20"));
+        assert!(same_day("\t2026-12-20\r\n", " 2026-12-20"));
+        assert!(!same_day("", ""));
+        assert!(!same_day("2026-12-20", ""));
+        assert!(!same_day("2026-12-20T00:00:00", "2026-12-20"));
+        assert!(!same_day("2026-12-2", "2026-12-20"));
+
+        let today = today_str();
+        let mut state = CheckinState::default();
+        state.sites.insert(
+            "ok_ws".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some(format!(" {today} "))),
+                today_in: 1.5,
+                ..SiteState::default()
+            },
+        );
+        state.sites.insert(
+            "ok_bom".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some(format!("\u{feff}{today}"))),
+                today_in: 2.5,
+                ..SiteState::default()
+            },
+        );
+        state.sites.insert(
+            "fail_ws".into(),
+            SiteState {
+                ok: false,
+                fail_day: Text(Some(format!(" {today} "))),
+                fail_n: 3,
+                msg: "上游异常".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(state.sites["ok_ws"].done_on(&today));
+        assert!(state.sites["ok_bom"].done_on(&today));
+        assert!(!state.sites["ok_ws"].done_on("2099-01-01"));
+        assert!(should_skip_site(&state, "ok_ws", 0, &today));
+        assert!(should_skip_site(&state, "ok_bom", 0, &today));
+
+        let dir = ck_tmp("v670day");
+        let store = StateStore::open(dir.join("state.json"));
+        *store.state.lock() = Arc::new(state);
+        let sum = store.summary();
+        assert_eq!(sum.ran_today, 2);
+        assert_eq!(sum.ok_today, 2);
+        assert_eq!(sum.failing, 1);
+        assert_eq!(sum.today_in, 4.0);
+
+        // apply：脏 fail_day/cred_day/day 视作同一天，不重置计数也不重复累计。
+        let mut st = CheckinState::default();
+        st.sites.insert(
+            "f".into(),
+            SiteState {
+                fail_day: Text(Some(" 2026-12-20 ".into())),
+                fail_n: 2,
+                day: Text(Some("\u{feff}2026-12-20".into())),
+                today_in: 7.0,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "c".into(),
+            SiteState {
+                cred_day: Text(Some(" 2026-12-20 ".into())),
+                cred_n: 1,
+                day: Text(Some("2026-12-20 ".into())),
+                ..SiteState::default()
+            },
+        );
+        *store.state.lock() = Arc::new(st);
+        let day = today_str();
+        // 测试用脏日期必须命中 today_str()，否则跨零点时断言不稳定。
+        let mut st = store.state.lock().as_ref().clone();
+        for key in ["f", "c"] {
+            if let Some(v) = st.sites.get_mut(key) {
+                if !v.fail_day.as_str().trim().is_empty() {
+                    v.fail_day = Text(Some(format!(" {day} ")));
+                }
+                if !v.cred_day.as_str().trim().is_empty() {
+                    v.cred_day = Text(Some(format!(" {day} ")));
+                }
+                v.day = Text(Some(format!("\u{feff}{day} ")));
+            }
+        }
+        *store.state.lock() = Arc::new(st);
+        store.apply_in_memory(&[
+            ck_res("f", false, "上游异常", 1),
+            ck_res("c", false, "登录失败(http200 Username or password is incorrect)", 1),
+        ]);
+        let snap = store.snapshot();
+        assert_eq!(snap.sites["f"].fail_n, 3);
+        assert_eq!(snap.sites["f"].today_in, 7.0);
+        assert_eq!(snap.sites["c"].cred_n, 1);
+        assert!(same_day(snap.sites["c"].day.as_str(), &day));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

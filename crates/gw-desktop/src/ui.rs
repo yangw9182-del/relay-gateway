@@ -1107,28 +1107,19 @@ impl NativeApp {
         }
         let now = Instant::now();
         if status == "done" {
-            let label = jstr(fl, "account_label").to_string();
+            // v0.2.670：流程账号名先 trim，空白视为缺失回退 provider 名（与 v669_acct_label 同口径）。
+            let label = jstr(fl, "account_label").trim().to_string();
             let who = if label.is_empty() { provider_name } else { label.clone() };
             // v0.2.666：登录返回同账号 / 重复账号时提示已合并 / 发现重复。
+            // v0.2.670：重复检测统一走 v670_acct_dup（trim + v669_acct_label 显示名口径）。
             let dup_note = {
                 let mut found = jbool(fl, "duplicate")
                     || jbool(fl, "merged")
                     || !jstr(fl, "merged_into").is_empty()
                     || !jstr(fl, "duplicate_of").is_empty();
-                if !label.is_empty() {
+                if !found {
                     if let Some(d) = self.cache.get("subscriptions") {
-                        for p in jarr(d, "providers") {
-                            for a in jarr(p, "accounts") {
-                                let lab = a
-                                    .get("label")
-                                    .and_then(|x| x.as_str())
-                                    .or_else(|| a.get("name").and_then(|x| x.as_str()))
-                                    .unwrap_or("");
-                                if !lab.is_empty() && lab.eq_ignore_ascii_case(&label) {
-                                    found = true;
-                                }
-                            }
-                        }
+                        found = v670_acct_dup(&label, jarr(d, "providers"));
                     }
                 }
                 if found {
@@ -12892,7 +12883,9 @@ impl NativeApp {
                 let preset_desc = preset_hit
                     .map(|p| format!("[{} · {}] {}", jstr(p, "family"), jstr(p, "source"), jstr(p, "desc")))
                     .unwrap_or_else(|| "尚未套用内置预设，按下方开关与手动规则生效".to_string());
-                let n_disabled = rev_dis.len();
+                // v0.2.670：禁用数按反代通道实际分组口径统计（enabled 且在 reverse_disabled），
+                // 不再用 reverse_disabled 原始长度（可能含已不存在 / 后端未启用的通道 id）。
+                let (n_rev_on, n_disabled) = v670_rev_counts(reverse, &rev_dis);
                 let n_rules = rules.len();
                 let n_gchain = grp_order.len();
                 routing_row(ui, col, "当前状态", "实时汇总：预设、范围、合并顺序/模式、对冲阈值、反代通道禁用数、8787 分组链长度、手动规则数（写入 routing_policy.json 后立即生效）", |ui| {
@@ -12923,7 +12916,7 @@ impl NativeApp {
                             );
                         }
                         pill_tip(ui, col, &format!("分组链 {} 项", group_num(n_gchain as i64)), if n_gchain > 0 { col.accent } else { col.muted }, "group_order 已选分组数（含 sensenova / auto）");
-                        pill_tip(ui, col, &format!("反代禁用 {} 个", group_num(n_disabled as i64)), if n_disabled > 0 { col.warn() } else { col.muted }, "reverse_disabled 中已禁用的反代通道数");
+                        pill_tip(ui, col, &format!("反代禁用 {} 个", group_num(n_disabled as i64)), if n_disabled > 0 { col.warn() } else { col.muted }, "反代通道中已禁用的数量（enabled 且在 reverse_disabled）");
                         pill_tip(ui, col, &format!("手动规则 {} 条", group_num(n_rules as i64)), if n_rules > 0 { col.accent } else { col.muted }, "model_rules 中的按模型覆盖规则数");
                     });
                 });
@@ -13348,15 +13341,13 @@ impl NativeApp {
             // 每个通道补全启用开关（写 reverse_disabled），并新增「免费优先」策略开关（写 policy.free_first）。
             ui.add_space(8.0);
             card(ui, col, |ui| {
-                let n_on = reverse
-                    .iter()
-                    .filter(|r| v666_rev_group(jbool(r, "enabled"), jstr(r, "id"), &rev_dis) == 0)
-                    .count();
+                // v0.2.670：复用上方 v670_rev_counts 的实际通道口径，卡片标题 / 工具条 / 分组标题一致。
+                let n_on = n_rev_on;
                 card_title(
                     ui,
                     col,
                     "反代通道",
-                    &format!("{} 个通道 · 可承接 {} · 已禁用 {}", reverse.len(), n_on, rev_dis.len()),
+                    &format!("{} 个通道 · 可承接 {} · 已禁用 {}", reverse.len(), n_on, n_disabled),
                 );
                 routing_row(
                     ui,
@@ -13389,11 +13380,11 @@ impl NativeApp {
                     ui.horizontal(|ui| {
                         text_input(ui, col, &mut self.sched_q_rev, "过滤反代通道名 / 描述…", 200.0, 26.0, false, 11.6);
                         ui.label(
-                            RichText::new(format!("已启用 {}/{} · 禁用 {} 个", n_on, reverse.len(), group_num(rev_dis.len() as i64)))
+                            RichText::new(format!("已启用 {}/{} · 禁用 {} 个", n_on, reverse.len(), group_num(n_disabled as i64)))
                                 .size(11.2)
                                 .color(col.muted),
                         )
-                        .on_hover_text("已启用通道数 / 全部通道数 · reverse_disabled 中禁用数");
+                        .on_hover_text("已启用通道数 / 全部通道数 · 反代通道中实际禁用数（enabled 且在 reverse_disabled）");
                     });
                     let rneedle = self.sched_q_rev.trim().to_lowercase();
                     let mut hit = 0usize;
@@ -14320,7 +14311,8 @@ pub fn v668_site_label_groups(row: &Value, groups: &[Value]) -> String {
         groups
             .iter()
             .find(|g| {
-                let id = jstr(g, "id");
+                // v0.2.670：分组 id 与 gid 同口径 trim 后比较。
+                let id = jstr(g, "id").trim();
                 !id.is_empty() && id == gid
             })
             .map(|g| (jstr(g, "name").to_string(), jstr(g, "path").to_string()))
@@ -14358,6 +14350,41 @@ pub fn v669_acct_label(a: &Value) -> &str {
 /// 键存在但值为 null 时视为缺失并继续回退下一来源；false / 0 / 空串仍视为存在。
 pub fn v669_present(v: &Value, key: &str) -> bool {
     matches!(v.get(key), Some(x) if !x.is_null())
+}
+
+/// v0.2.670：登录流程重复账号检测 —— 流程账号名先 trim（空白视为缺失，不参与匹配），
+/// 与缓存 providers[].accounts[] 的显示名（v669_acct_label：label → name，逐项 trim）做 ASCII 大小写不敏感比较。
+/// 任一账号命中返回 true；空名 / 无账号返回 false。
+pub fn v670_acct_dup(label: &str, providers: &[Value]) -> bool {
+    let needle = label.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    for p in providers {
+        for a in jarr(p, "accounts") {
+            let lab = v669_acct_label(a);
+            if !lab.is_empty() && lab.eq_ignore_ascii_case(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// v0.2.670：反代通道口径统计 —— 返回（可承接数, 实际已禁用数）：
+/// 仅统计 reverse 列表内存在的通道；可承接 = v666_rev_group == 0，已禁用 = v666_rev_group == 1
+/// （enabled 且 id 在 reverse_disabled）；后端未启用通道与已不存在于列表的禁用 id 均不计入。
+pub fn v670_rev_counts(reverse: &[Value], disabled: &[String]) -> (usize, usize) {
+    let mut on = 0usize;
+    let mut dis = 0usize;
+    for r in reverse {
+        match v666_rev_group(jbool(r, "enabled"), jstr(r, "id"), disabled) {
+            0 => on += 1,
+            1 => dis += 1,
+            _ => {}
+        }
+    }
+    (on, dis)
 }
 
 /// v0.2.666：账号可用性统计核对 —— 返回（账号总数, 可用数, 需重登数）：
@@ -19700,5 +19727,64 @@ mod tests {
         assert!(v669_present(&json!({"a":0}), "a"));
         assert!(v669_present(&json!({"a":0.0}), "a"));
         assert!(v669_present(&json!({"a":""}), "a"));
+    }
+
+    #[test]
+    fn v670_review_fixes_branches() {
+        use super::{v670_acct_dup, v670_rev_counts, v668_site_label_groups};
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        // 1) 登录流程重复账号检测：流程账号名 trim、缓存账号显示名按 v669_acct_label（label → name，逐项 trim）、
+        //    ASCII 大小写不敏感；空白流程名 / 空显示名不命中。
+        let provs = vec![json!({"accounts":[
+            {"label":"主号","name":"备用"},
+            {"label":"  ","name":" 备用名 "},
+            {"label":"","name":""},
+            {"name":"NoLabel"}
+        ]})];
+        assert!(v670_acct_dup("主号", &provs));
+        assert!(v670_acct_dup(" 主号 ", &provs));
+        assert!(v670_acct_dup("备用名", &provs));
+        assert!(v670_acct_dup("备用名 ", &provs));
+        assert!(v670_acct_dup("nolabel", &provs));
+        assert!(!v670_acct_dup("备用", &provs));
+        assert!(!v670_acct_dup("", &provs));
+        assert!(!v670_acct_dup("   ", &provs));
+        assert!(!v670_acct_dup("主号", &[]));
+        assert!(!v670_acct_dup("主号", &[json!({"accounts":[]})]));
+        // 流程名 trim 后清除重登提醒键（与 v667_relogin_clear 的 trim 口径一致）。
+        let mut rem: HashSet<String> = HashSet::new();
+        rem.insert("subs:wb:a1|主号".to_string());
+        super::v667_relogin_clear(&mut rem, " 主号 ".trim());
+        assert!(rem.is_empty());
+
+        // 2) 反代通道口径统计：只统计 reverse 列表内通道；可承接 / 已禁用 / 未启用三分，
+        //    reverse_disabled 中的过期 id 与后端未启用通道不计入已禁用。
+        let reverse = vec![
+            json!({"id":"r1","enabled":true}),
+            json!({"id":"r2","enabled":true}),
+            json!({"id":"r3","enabled":false}),
+            json!({"id":"","enabled":true}),
+            json!({"id":"r4"}),
+        ];
+        let disabled: Vec<String> = vec!["r2".into(), "r3".into(), "stale".into()];
+        assert_eq!(v670_rev_counts(&reverse, &disabled), (1, 1));
+        assert_eq!(v670_rev_counts(&reverse, &[]), (2, 0));
+        assert_eq!(v670_rev_counts(&[], &disabled), (0, 0));
+        // 禁用列表含重复 id 仍按通道计数一次；仅禁用 id 不重复计。
+        let dup_dis: Vec<String> = vec!["r1".into(), "r1".into(), "r2".into()];
+        assert_eq!(v670_rev_counts(&reverse, &dup_dis), (0, 2));
+
+        // 3) 站点标签分组 id 同口径 trim：分组 id 带空白仍可匹配 trim 后的 gid。
+        let groups = vec![
+            json!({"id":" g1 ","name":"空格组","path":"/p1"}),
+            json!({"id":"g2","name":"普通组","path":"/p2"}),
+            json!({"id":"   ","name":"空 id 组"}),
+        ];
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g1"}), &groups), "空格组");
+        assert_eq!(v668_site_label_groups(&json!({"gid":" g2 "}), &groups), "普通组");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g3"}), &groups), "g3");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"   "}), &groups), "未知站点");
     }
 }

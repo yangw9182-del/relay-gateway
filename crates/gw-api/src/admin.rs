@@ -591,6 +591,12 @@ fn v628_checkin_is_today(day: &str, today: &str) -> bool {
     !day.is_empty() && day == today
 }
 
+/// v0.2.670：带脏日期归一（首尾空白/前导 BOM）的「今天」判定；干净输入与
+/// [`v628_checkin_is_today`] 逐位一致，供签到状态/用量接口输出 `today` 字段使用。
+fn v670_checkin_day_is_today(day: &str, today: &str) -> bool {
+    v628_checkin_is_today(day, today) || gw_runtime::checkin::same_day(day, today)
+}
+
 /// v0.2.629：`daily_for_group` 的日配额剩余 `if limit == 0 { None } else { Some(limit.saturating_sub(used)) }`
 /// 抽成纯函数：`limit == 0`（未设上限）→ `None`；`limit > 0` → `Some(limit.saturating_sub(used))`。
 /// `used > limit`（含 `used = u64::MAX`）饱和为 `Some(0)`、不回绕；`limit = u64::MAX` 与任意 `used` 不溢出；
@@ -2618,7 +2624,7 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
                 "ts": ts,
                 "last_run": v.last_run.as_str(),
                 "day": day,
-                "today": v628_checkin_is_today(day, &today),
+                "today": v670_checkin_day_is_today(day, &today),
                 "today_in": v.today_in,
                 "balance": v.balance,
                 "est_tokens": est_tokens,
@@ -2860,7 +2866,7 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
             "ts": ts,
             "last_run": v.last_run.as_str(),
             "day": v.day.as_str(),
-            "today": v628_checkin_is_today(v.day.as_str(), &today),
+            "today": v670_checkin_day_is_today(v.day.as_str(), &today),
             "today_in": v.today_in,
             "balance": v.balance,
         }));
@@ -3234,7 +3240,7 @@ pub async fn checkin_sites(
                     if v.done_on(&today) {
                         return false;
                     }
-                    let hd = v.hum_day.as_str();
+                    let hd = gw_runtime::checkin::trim_day_input(v.hum_day.as_str());
                     if hd.is_empty() {
                         return false;
                     }
@@ -3276,7 +3282,7 @@ pub async fn checkin_sites(
             "need_manual": gw_runtime::checkin::is_captcha(msg),
             // 人机验证窗截止日（hum_day + 7 天），空串表示没有该标记
             "human_until": st
-                .map(|v| v.hum_day.as_str())
+                .map(|v| gw_runtime::checkin::trim_day_input(v.hum_day.as_str()))
                 .filter(|h| !h.is_empty())
                 .and_then(|h| parse_local_secs(&format!("{h} 00:00:00")))
                 .map(|hs| {
@@ -4275,7 +4281,11 @@ fn v667_checkin_order_key<'a>(
     pending: bool,
 ) -> (bool, i32, &'a str, &'a str) {
     let pri = v666_checkin_priority(site, st);
-    let last = st.map(|v| v.last_run.as_str()).unwrap_or("");
+    // v0.2.670：脏 last_run（首尾空白/前导 BOM）先归一再参与最久未跑排序，
+    // 避免脏串按字典序被排到队尾、分片截断后长期轮不到。
+    let last = st
+        .map(|v| gw_runtime::checkin::trim_day_input(v.last_run.as_str()))
+        .unwrap_or("");
     (pending, pri, last, site.name.as_str())
 }
 
@@ -4397,7 +4407,7 @@ pub async fn run_checkin_limited(
             // 人机验证 7 天窗口（state.hum_day；`_ck_login_why.json` 尚未写入时的兜底）。
             if let Some(v) = state_snap.sites.get(&site.name) {
                 if !v.done_on(&today) {
-                    let hd = v.hum_day.as_str();
+                    let hd = gw_runtime::checkin::trim_day_input(v.hum_day.as_str());
                     if !hd.is_empty() {
                         let in_win = match parse_local_secs(&format!("{hd} 00:00:00")) {
                             // v0.2.638：7 天窗口判定走纯函数 v638_human_day_in_window（逐位一致）。
@@ -12925,5 +12935,43 @@ mod v668_tests {
         assert_eq!(v668_checkin_retry_width(4, true), 2);
         assert_eq!(v668_checkin_retry_width(32, true), 2);
         assert_eq!(v668_checkin_retry_width(8, false), 4);
+    }
+}
+
+#[cfg(test)]
+mod v670_tests {
+    use super::{v667_checkin_order_key, v670_checkin_day_is_today};
+    use gw_runtime::checkin::{CheckinSite, SiteState};
+
+    #[test]
+    fn v670_dirty_day_helpers_and_last_run_order_key() {
+        // 干净输入与旧口径一致。
+        assert!(v670_checkin_day_is_today("2026-12-20", "2026-12-20"));
+        assert!(!v670_checkin_day_is_today("2026-12-19", "2026-12-20"));
+        assert!(!v670_checkin_day_is_today("", ""));
+        assert!(!v670_checkin_day_is_today("2026-12-20", ""));
+        assert!(!v670_checkin_day_is_today("2026-12-20T00:00:00", "2026-12-20"));
+        // 首尾空白 / 前导 BOM 归一后命中。
+        assert!(v670_checkin_day_is_today(" 2026-12-20 ", "2026-12-20"));
+        assert!(v670_checkin_day_is_today("\u{feff}2026-12-20", "2026-12-20"));
+        assert!(v670_checkin_day_is_today("\t2026-12-20\r\n", " 2026-12-20"));
+
+        // 排序键：脏 last_run 先 trim/剥 BOM，与干净串同序，不再被字典序排到队尾。
+        let site = CheckinSite {
+            name: "站".into(),
+            ..CheckinSite::default()
+        };
+        let st = |v: serde_json::Value| -> SiteState { serde_json::from_value(v).unwrap() };
+        let clean = st(serde_json::json!({"last_run": "2027-01-01 08:00:00"}));
+        let dirty_ws = st(serde_json::json!({"last_run": " 2027-01-01 08:00:00"}));
+        let dirty_bom = st(serde_json::json!({"last_run": "\u{feff}2027-01-01 08:00:00"}));
+        assert_eq!(
+            v667_checkin_order_key(&site, Some(&clean), false),
+            v667_checkin_order_key(&site, Some(&dirty_ws), false)
+        );
+        assert_eq!(
+            v667_checkin_order_key(&site, Some(&clean), false),
+            v667_checkin_order_key(&site, Some(&dirty_bom), false)
+        );
     }
 }

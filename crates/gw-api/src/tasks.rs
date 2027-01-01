@@ -832,7 +832,9 @@ fn topup_remaining(ctx: &Ctx, names: &[String], today: &str) -> Vec<String> {
     let st = ctx.checkin_state.snapshot();
     names
         .iter()
-        .filter(|n| !matches!(st.sites.get(n.as_str()), Some(v) if v.day.as_str() == today))
+        .filter(|n| {
+            !matches!(st.sites.get(n.as_str()), Some(v) if gw_runtime::checkin::same_day(v.day.as_str(), today))
+        })
         .cloned()
         .collect()
 }
@@ -980,7 +982,9 @@ async fn run_topup(ctx: &Ctx) -> bool {
     let st2 = ctx.checkin_state.snapshot();
     let revived = names
         .iter()
-        .filter(|n| matches!(st2.sites.get(n.as_str()), Some(v) if v.day.as_str() == today && v.ok))
+        .filter(|n| {
+            matches!(st2.sites.get(n.as_str()), Some(v) if gw_runtime::checkin::same_day(v.day.as_str(), &today) && v.ok)
+        })
         .count();
     tracing::info!(
         targets = names.len(),

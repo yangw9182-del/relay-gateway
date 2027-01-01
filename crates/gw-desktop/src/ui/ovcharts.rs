@@ -1431,15 +1431,17 @@ impl SeriesSummary {
             out.total = num("total", out.total);
             // v0.2.549：字段存在但非有限时，回落值按覆盖后的 out.ok / out.fail / out.total 现算（旧式回落本地旧和，
             // summary 覆盖了 ok / fail / total 时口径不一致）；字段缺失分支与常规有限值逐位不变。
+            // v0.2.670：字段缺失分支同样按覆盖后的 out.ok / out.fail / out.total 现算（与字段存在但非有限回落分支同口径）；
+            // 旧式 pct(out.ok) 闭包捕获本地旧和 total，summary 覆盖 ok / fail / total 但缺 pct 字段时会得到与覆盖值不一致的读数。
             out.success_pct = if s.get("success_pct").is_some() {
                 num("success_pct", pct_of(out.ok, out.total))
             } else {
-                pct(out.ok)
+                pct_of(out.ok, out.total)
             };
             out.error_pct = if s.get("error_pct").is_some() {
                 num("error_pct", pct_of(out.fail, out.total))
             } else {
-                pct(out.fail)
+                pct_of(out.fail, out.total)
             };
             out.peak = num("peak", out.peak);
             out.peak_ts = s.get("peak_ts").and_then(|x| x.as_i64()).unwrap_or(out.peak_ts);
@@ -15611,5 +15613,37 @@ mod v668_tests {
         let out = smooth_line(&pts, 10.0, 0.0);
         assert_eq!(out.len(), v666_smooth_capacity(3));
         assert_eq!(out[out.len() - 1].y, 50.0);
+    }
+}
+
+#[cfg(test)]
+mod v670_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v670_series_summary_override_without_pct_uses_overridden_totals() {
+        // summary 覆盖 ok/fail/total 但缺 success_pct / error_pct：按覆盖后的 ok / total 现算。
+        // 本地序列只有 1 个桶 (ok=1, fail=0 → 本地 total=1)；旧式 pct(out.ok) 会得到 800.0% / 200.0%。
+        let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 10.0}});
+        let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+        assert_eq!((s.ok, s.fail, s.total), (8.0, 2.0, 10.0));
+        assert_eq!((s.success_pct, s.error_pct), (80.0, 20.0));
+        // 旧内联（捕获本地 total=1）的输出确实不同，确认修复非空转。
+        let old_success = pct_of(8.0, 1.0);
+        let old_error = pct_of(2.0, 1.0);
+        assert_ne!((s.success_pct, s.error_pct), (old_success, old_error));
+        // 无 summary 覆盖时保持既有本地推算口径。
+        let root = json!({});
+        let s = SeriesSummary::parse(&root, &[0, 60], &[3.0, 1.0], &[1.0, 0.0]);
+        assert_eq!((s.success_pct, s.error_pct), (80.0, 20.0));
+        // 部分覆盖：覆盖后 total 仍为本地 4，success_pct 按 9 / 4 现算（与旧式 pct(9) 一致）。
+        let root = json!({"summary": {"ok": 9.0}});
+        let s = SeriesSummary::parse(&root, &[0], &[3.0], &[1.0]);
+        assert_eq!((s.ok, s.total, s.success_pct), (9.0, 4.0, 225.0));
+        // success_pct 字段显式给出有限值时仍以覆盖值为准。
+        let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 10.0, "success_pct": 77.5, "error_pct": 22.5}});
+        let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+        assert_eq!((s.success_pct, s.error_pct), (77.5, 22.5));
     }
 }

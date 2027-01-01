@@ -4205,7 +4205,8 @@ pub fn v666_calls_site_label(c: &Value, groups: &[Value]) -> String {
     }
     let gid = jstr(c, "gid").trim();
     if !gid.is_empty() {
-        if let Some(g) = groups.iter().find(|g| jstr(g, "id") == gid) {
+        // v0.2.670：分组 id 与 gid 同口径 trim 后比较（与 ui.rs v668_site_label_groups 一致）。
+        if let Some(g) = groups.iter().find(|g| jstr(g, "id").trim() == gid) {
             let nm = jstr(g, "name").trim();
             if !nm.is_empty() {
                 return nm.to_string();
@@ -9117,6 +9118,27 @@ mod tests {
         assert_eq!(
             v668_calls_head_cols(f32::NAN, 600.0, 300.0, 20.0, 60.0, 30.0),
             v666_calls_head_cols(f32::NAN, 600.0, v668_calls_model_x(f32::NAN, 300.0), 20.0, 60.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn v670_calls_site_group_id_trim() {
+        use super::v666_calls_site_label;
+        use serde_json::json;
+        // v0.2.670：分组 id 与 gid 同口径 trim 后匹配，与 ui.rs v668_site_label_groups 一致。
+        let groups = vec![
+            json!({"id":" g1 ","name":"空格组","path":"/p1"}),
+            json!({"id":"g2","name":"普通组","path":"/p2"}),
+            json!({"id":"   ","name":"空 id 组"}),
+        ];
+        assert_eq!(v666_calls_site_label(&json!({"gid":"g1"}), &groups), "空格组");
+        assert_eq!(v666_calls_site_label(&json!({"gid":" g2 "}), &groups), "普通组");
+        assert_eq!(v666_calls_site_label(&json!({"gid":"g3"}), &groups), "g3");
+        assert_eq!(v666_calls_site_label(&json!({"gid":"   "}), &groups), "未知站点");
+        // 高优先级 site_host / site 不受影响。
+        assert_eq!(
+            v666_calls_site_label(&json!({"site_host":" api.example.com ","gid":"g1"}), &groups),
+            "api.example.com"
         );
     }
 }

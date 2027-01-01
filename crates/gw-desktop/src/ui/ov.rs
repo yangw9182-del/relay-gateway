@@ -47,6 +47,23 @@ fn ov_should_force_calls(need_calls: bool, poll: bool, inflight: bool) -> bool {
     need_calls && poll && !inflight
 }
 
+/// v0.2.670：写操作（POST / DELETE）是否仍在途；ui.rs 的 after 列表未把 `ov_calls` 纳入 wants，
+/// 由概览在写操作完成后再补刷一次专属调用流水。
+fn ov_is_write_inflight_key(key: &str) -> bool {
+    key.starts_with("POST ") || key.starts_with("DELETE ")
+}
+
+/// v0.2.670：写操作完成后补刷 `ov_calls` 的纯条件 —— 有待补刷标记、仍消费调用流水、
+/// 当前可轮询（未隐藏 / 未最小化）且没有写操作在途；确保补刷请求排在 after 刷新之后。
+fn ov_should_refresh_calls_after_post(
+    pending: bool,
+    need_calls: bool,
+    poll: bool,
+    write_inflight: bool,
+) -> bool {
+    pending && need_calls && poll && !write_inflight
+}
+
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
 fn ov_stats_has_calls(stats: &Value) -> bool {
     stats.get("calls").map_or(false, Value::is_array)
@@ -579,6 +596,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         (vp.focused.unwrap_or(true), vp.minimized.unwrap_or(false))
     });
     let ov_poll = ov_should_poll(app.hidden, ov_minimized);
+    // v0.2.670：写操作补刷 ov_calls 的跨帧标记（仅存 egui 临时数据，不新增常驻重绘）。
+    let mut post_pending = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::new("ov_calls_post_pending")))
+        .unwrap_or(false);
     let ov_ttl = ov_refresh_ttl(ov_focused);
     let ov_need_calls = ov_calls_wanted(app.dash.has("calls"), app.dash.has("failRank"));
     if ov_poll {
@@ -1255,6 +1276,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         ctx.copy_text(t);
     }
     let posts = std::mem::take(&mut out.posts);
+    if !posts.is_empty() {
+        // v0.2.670：记录待补刷标记；等写操作完成（ui.rs 处理 Done 并入队 after 刷新）后再补拉 ov_calls。
+        post_pending = true;
+    }
     for (path, body, toast) in posts {
         // v0.2.666：附带 "ov_calls"（B 将 ov_calls 纳入 ui.rs::wants() 后，写操作完成会自动强刷首页调用流水；未纳入时 ui.rs 安全忽略）。
         app.api.post(path, body, Some(toast), vec!["stats", "series", "view", "ov_calls"]);
@@ -1272,6 +1297,28 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             app.fail_at.remove(OV_CALLS_KEY);
             app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
         }
+    }
+    // v0.2.670：写操作完成后的 ov_calls 补刷（隐藏 / 最小化时保留标记，恢复可见后再补拉）。
+    let write_inflight = app
+        .api
+        .inflight
+        .keys()
+        .any(|k| ov_is_write_inflight_key(k));
+    if ov_should_refresh_calls_after_post(post_pending, ov_need_calls, ov_poll, write_inflight) {
+        app.fail_at.remove(OV_CALLS_KEY);
+        app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
+        post_pending = false;
+    } else if post_pending && !ov_need_calls {
+        post_pending = false;
+    }
+    if post_pending {
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("ov_calls_post_pending"), true);
+        });
+    } else {
+        ctx.data_mut(|d| {
+            d.remove_temp::<bool>(egui::Id::new("ov_calls_post_pending"));
+        });
     }
     if out.dirty {
         app.save_prefs();
@@ -1693,5 +1740,30 @@ mod tests {
         assert!(!ov_should_force_calls(true, false, true));
         assert!(!ov_should_force_calls(false, false, false));
     }
-}
 
+    #[test]
+    fn v670_ov_refresh_calls_after_post_waits_for_write_and_poll() {
+        // 写操作全部完成、可见、仍需要调用流水：补刷开启。
+        assert!(ov_should_refresh_calls_after_post(true, true, true, false));
+        // 无待补刷标记 / 无消费模块 / 隐藏最小化 / 写操作仍在途：不补刷。
+        assert!(!ov_should_refresh_calls_after_post(
+            false, true, true, false
+        ));
+        assert!(!ov_should_refresh_calls_after_post(
+            true, false, true, false
+        ));
+        assert!(!ov_should_refresh_calls_after_post(
+            true, true, false, false
+        ));
+        assert!(!ov_should_refresh_calls_after_post(true, true, true, true));
+        assert!(!ov_should_refresh_calls_after_post(
+            true, false, false, true
+        ));
+        // 写操作 key 识别：GET 的 stats / ov_calls 不算写操作。
+        assert!(ov_is_write_inflight_key("POST /api/groups"));
+        assert!(ov_is_write_inflight_key("DELETE /api/groups/1"));
+        assert!(!ov_is_write_inflight_key("stats"));
+        assert!(!ov_is_write_inflight_key("ov_calls"));
+        assert!(!ov_is_write_inflight_key("POSTS"));
+    }
+}
