@@ -12862,6 +12862,9 @@ impl NativeApp {
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
             let rules = policy.get("model_rules").and_then(Value::as_object).cloned().unwrap_or_default();
+            // v0.2.670：禁用数按反代通道实际分组口径统计（enabled 且在 reverse_disabled），
+            // 不再用 reverse_disabled 原始长度（可能含已不存在 / 后端未启用的通道 id）。
+            let (n_rev_on, n_disabled) = v670_rev_counts(reverse, &rev_dis);
             card(ui, col, |ui| {
                 card_title(ui, col, "同模型调度", "反代 / 8787 分组 / 合并 · 多预设 · 手动锁定");
                 // v0.2.479：状态摘要条 —— 一眼看清当前生效的预设 / 范围 / 策略 / 合并方式 / 对冲 / 分组链 / 手动规则。
@@ -12883,9 +12886,6 @@ impl NativeApp {
                 let preset_desc = preset_hit
                     .map(|p| format!("[{} · {}] {}", jstr(p, "family"), jstr(p, "source"), jstr(p, "desc")))
                     .unwrap_or_else(|| "尚未套用内置预设，按下方开关与手动规则生效".to_string());
-                // v0.2.670：禁用数按反代通道实际分组口径统计（enabled 且在 reverse_disabled），
-                // 不再用 reverse_disabled 原始长度（可能含已不存在 / 后端未启用的通道 id）。
-                let (n_rev_on, n_disabled) = v670_rev_counts(reverse, &rev_dis);
                 let n_rules = rules.len();
                 let n_gchain = grp_order.len();
                 routing_row(ui, col, "当前状态", "实时汇总：预设、范围、合并顺序/模式、对冲阈值、反代通道禁用数、8787 分组链长度、手动规则数（写入 routing_policy.json 后立即生效）", |ui| {
