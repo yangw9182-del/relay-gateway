@@ -9263,8 +9263,9 @@ impl NativeApp {
                     empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
                 }
             } else {
-                // v0.2.666：新增「站点」列（site_host → site → groups name/path → gid），列数 8 → 9。
-                egui::Grid::new("tbl_calls").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                // v0.2.666：新增「站点」列（site_host → site → groups name/path → gid），表头 / 单元格各 8 列（原 7 列 → 8 列）。
+                // v0.2.668：列数 9 → 8，与表头数组和每行实际单元格数一致（旧值多算 1 列）。
+                egui::Grid::new("tbl_calls").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["模型", "账号", "站点", "耗时", "首字", "速率", "Token", "状态"] {
                         th(ui, col, h);
                     }
@@ -9296,16 +9297,9 @@ impl NativeApp {
                         chip_lit(ui.painter(), cm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(c_acc, 20)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(c_acc);
                         // v0.2.666：站点列（site_host 优先 → site → 缓存 groups 的 name/path → gid）。
+                        // v0.2.668：查分组 / 回退逻辑抽到 v668_site_label_groups，与调用历史 / 统计卡同一实现。
                         let c_gid = jstr(c, "gid");
-                        let (c_gname, c_gpath) = grows
-                            .iter()
-                            .find(|g| {
-                                let gid = jstr(g, "id");
-                                !gid.is_empty() && gid == c_gid
-                            })
-                            .map(|g| (jstr(g, "name"), jstr(g, "path")))
-                            .unwrap_or(("", ""));
-                        let c_site = v666_site_label(jstr(c, "site_host"), jstr(c, "site"), c_gname, c_gpath, c_gid);
+                        let c_site = v668_site_label_groups(c, &grows);
                         ui.label(RichText::new(trunc(&c_site, 24)).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
                             .on_hover_text(format!("站点 / 域名：{c_site}（gid：{}）", if c_gid.is_empty() { "—" } else { c_gid }));
                         let ms = jint(c, "ms");
@@ -9568,6 +9562,9 @@ impl NativeApp {
         let total = jint(&data, "total").max(0) as usize;
         // v0.2.540：将调用历史加载判据前移到筛选工具条之前，供「结果 / 供应商」胶囊未加载占位与下方状态行共用。
         let hist_loaded = !data.is_null();
+        // v0.2.668：调用历史站点列与监控流水 / 统计卡同口径，按缓存 groups 补全分组 name/path。
+        let hgroups_doc = self.cached("groups_full").or_else(|| self.cached("groups")).unwrap_or(Value::Null);
+        let hgrows: Vec<Value> = jarr(&hgroups_doc, "data").to_vec();
         ui.add_space(6.0);
         // v0.2.481：筛选栏 —— 关键字搜索 + 供应商下拉 + 仅看失败 + 清空筛选 + 结果计数。
         let mut hq = self.hist_q.clone();
@@ -9742,8 +9739,9 @@ impl NativeApp {
                     empty_hint(ui, col, data.is_null(), "暂无调用历史");
                 }
             } else {
-                // v0.2.666：新增「站点」列（site_host → site → gid），列数 10 → 11。
-                egui::Grid::new("tbl_callhist").num_columns(11).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                // v0.2.666：新增「站点」列（site_host → site → groups name/path → gid），表头 / 单元格各 10 列（原 9 列 → 10 列）。
+                // v0.2.668：列数 11 → 10，与表头数组和每行实际单元格数一致（旧值多算 1 列）。
+                egui::Grid::new("tbl_callhist").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["时间", "模型", "账号", "站点", "耗时", "速率", "Token", "费用($)", "状态", "备注"] {
                         th(ui, col, h);
                     }
@@ -9778,8 +9776,9 @@ impl NativeApp {
                         chip_lit(ui.painter(), hm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(h_acc, 18)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(h_acc);
                         // v0.2.666：站点列（历史行 site_host/site 已由后端补全，缺失回退 gid）。
+                        // v0.2.668：与监控流水 / 统计卡同口径补全缓存 groups 的 name/path，避免历史行缺 site 时只显示 gid。
                         let h_gid = jstr(r, "gid");
-                        let h_site = v666_site_label(jstr(r, "site_host"), jstr(r, "site"), "", "", h_gid);
+                        let h_site = v668_site_label_groups(r, &hgrows);
                         ui.label(RichText::new(trunc(&h_site, 24)).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
                             .on_hover_text(format!("站点 / 域名：{h_site}（gid：{}）", if h_gid.is_empty() { "—" } else { h_gid }));
                         let ms = jint(r, "ms");
@@ -10032,16 +10031,8 @@ impl NativeApp {
                             let ts = jint(c, "ts");
                             ui.label(RichText::new(ago(ts)).size(11.0).color(pt::a(col.muted, 0.92)).monospace())
                                 .on_hover_text(format!("调用时间戳：{ts}"));
-                            let gid = jstr(c, "gid");
-                            let (gname, gpath) = grows
-                                .iter()
-                                .find(|g| {
-                                    let id = jstr(g, "id");
-                                    !id.is_empty() && id == gid
-                                })
-                                .map(|g| (jstr(g, "name"), jstr(g, "path")))
-                                .unwrap_or(("", ""));
-                            let site = v666_site_label(jstr(c, "site_host"), jstr(c, "site"), gname, gpath, gid);
+                            // v0.2.668：与监控流水 / 调用历史 / 总览最近调用共用同一站点展示口径。
+                            let site = v668_site_label_groups(c, &grows);
                             ui.label(RichText::new(trunc(&site, 20)).size(11.0).color(pt::a(col.muted, 0.92)).monospace())
                                 .on_hover_text(format!("站点 / 域名：{site}"));
                             let mraw = {
@@ -14308,6 +14299,26 @@ pub fn v666_site_label(site_host: &str, site: &str, gname: &str, gpath: &str, gi
         }
     }
     "未知站点".to_string()
+}
+
+/// v0.2.668：按缓存 groups（`data` 数组）补全分组 name / path 后再生成站点展示文本，
+/// 让监控流水 / 调用历史 / 签到与使用统计卡与总览最近调用共用同一优先级：
+/// site_host → site → group.name → group.path → gid → 未知站点（每段先 trim，空串跳过）。
+pub fn v668_site_label_groups(row: &Value, groups: &[Value]) -> String {
+    let gid = jstr(row, "gid").trim();
+    let (gname, gpath) = if gid.is_empty() {
+        (String::new(), String::new())
+    } else {
+        groups
+            .iter()
+            .find(|g| {
+                let id = jstr(g, "id");
+                !id.is_empty() && id == gid
+            })
+            .map(|g| (jstr(g, "name").to_string(), jstr(g, "path").to_string()))
+            .unwrap_or_else(|| (String::new(), String::new()))
+    };
+    v666_site_label(jstr(row, "site_host"), jstr(row, "site"), &gname, &gpath, &gid)
 }
 
 /// v0.2.666：账号可用性统计核对 —— 返回（账号总数, 可用数, 需重登数）：
@@ -19576,5 +19587,29 @@ mod tests {
         // 全部缺失 / 为空 → 空列表。
         assert!(v667_recent_calls(&ut0, None, None, false).is_empty());
         assert!(v667_recent_calls(&json!({"recent_calls":[]}), Some(&json!({"ok":true})), Some(&json!({"calls":[]})), false).is_empty());
+    }
+
+    #[test]
+    fn v668_site_label_groups_branches() {
+        use super::v668_site_label_groups;
+        use serde_json::json;
+        let groups = vec![
+            json!({"id":"g1","name":"主力组","path":"/p1"}),
+            json!({"id":"g2","name":"  ","path":"/p2"}),
+            json!({"id":"g3"}),
+            json!({"id":"","name":"空 id 组"}),
+        ];
+        // 优先级与总览一致：site_host → site → group.name → group.path → gid → 未知站点。
+        assert_eq!(v668_site_label_groups(&json!({"site_host":"api.example.com","site":"s","gid":"g1"}), &groups), "api.example.com");
+        assert_eq!(v668_site_label_groups(&json!({"site_host":"  ","site":" site-x ","gid":"g1"}), &groups), "site-x");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g1"}), &groups), "主力组");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g2"}), &groups), "/p2");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g3"}), &groups), "g3");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g-missing"}), &groups), "g-missing");
+        assert_eq!(v668_site_label_groups(&json!({}), &groups), "未知站点");
+        assert_eq!(v668_site_label_groups(&json!({"site_host":"","site":"","gid":"  "}), &groups), "未知站点");
+        // gid 先 trim 再查组；空 groups 时回退 gid；空 id 分组不会被空 gid 误命中。
+        assert_eq!(v668_site_label_groups(&json!({"gid":" g1 "}), &groups), "主力组");
+        assert_eq!(v668_site_label_groups(&json!({"gid":"g1"}), &[]), "g1");
     }
 }

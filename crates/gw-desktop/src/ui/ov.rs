@@ -59,14 +59,16 @@ fn ov_stats_is_newer(stats_at: Option<Instant>, own_at: Option<Instant>) -> bool
 fn ov_pick_calls(own: &Value, stats: &Value, legacy: &Value, stats_newer: bool) -> Vec<Value> {
     let a = jarr(own, "calls");
     let stats_loaded = !stats.is_null();
-    if !a.is_empty() && !(stats_newer && stats_loaded) {
-        return a.to_vec();
-    }
-    if stats_loaded {
+    // v0.2.668：stats 已加载且更新鲜时直接采用 stats.calls（即使为空也不再回退陈旧快照）；
+    // 否则 own 非空优先，own 为空时 stats 已加载仍以 stats 为准，仅在 stats 未返回时退回 legacy。
+    if stats_newer && stats_loaded {
         return jarr(stats, "calls").to_vec();
     }
     if !a.is_empty() {
         return a.to_vec();
+    }
+    if stats_loaded {
+        return jarr(stats, "calls").to_vec();
     }
     jarr(legacy, "calls").to_vec()
 }
@@ -1595,6 +1597,26 @@ mod tests {
         // 常规轮询 stats 不比 ov_calls 新：仍优先 ov_calls（60 条）。
         let got = ov_pick_calls(&own, &stats, &legacy, false);
         assert_eq!(call_id(&got[0]), Some("own-old"));
+    }
+
+    #[test]
+    fn v668_ov_pick_calls_tolerates_malformed_payloads() {
+        let legacy = serde_json::json!({"calls": [{"id": "legacy"}]});
+        // stats 未返回：own 非数组 / 缺失时退回 legacy，不 panic。
+        let bad_own = serde_json::json!({"calls": "not-an-array"});
+        let got = ov_pick_calls(&bad_own, &Value::Null, &legacy, false);
+        assert_eq!(got.len(), 1);
+        assert_eq!(call_id(&got[0]), Some("legacy"));
+        let got = ov_pick_calls(&serde_json::json!("x"), &Value::Null, &legacy, true);
+        assert_eq!(call_id(&got[0]), Some("legacy"));
+        // stats 已加载但 calls 缺失 / 非数组：以 stats 为准返回空，不回退 legacy。
+        let bad_stats = serde_json::json!({"calls": {"oops": 1}});
+        assert!(ov_pick_calls(&bad_own, &bad_stats, &legacy, false).is_empty());
+        assert!(ov_pick_calls(&bad_own, &bad_stats, &legacy, true).is_empty());
+        let no_calls_stats = serde_json::json!({"sla": {}});
+        assert!(ov_pick_calls(&bad_own, &no_calls_stats, &legacy, false).is_empty());
+        // 全部缺失：空结果。
+        assert!(ov_pick_calls(&Value::Null, &Value::Null, &Value::Null, true).is_empty());
     }
 
     #[test]

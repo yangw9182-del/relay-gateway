@@ -4788,19 +4788,25 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
             break;
         }
         drawn += 1;
-        let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
+        // v0.2.668：行高亮矩形 / 左侧强调条按实际行高 rh 收敛（窄列 / 矮卡 rh 16–18 时不再以 ±9.5 越界压到相邻行；rh ≥ 20 保持旧 ±9.5 / 12px 逐位一致）。
+        let row_half = v668_call_row_half(rh);
+        let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - row_half), Pos2::new(body.max.x - 2.0, yy + row_half));
         // v0.2.667：命中判定与明细桶行同源 detail_row_hit（半开区间 [yy − rh/2, yy + rh/2)）。
         let hov_row = hover_pos.map(|hp| detail_row_hit(yy - rh * 0.5, hp.y, rh)).unwrap_or(false);
         if hov_row {
             p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, v633_detail_row_hover_a(dark_d)));
-            p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 3.5), Vec2::new(2.0, 12.0)), CornerRadius::same(1), col.accent);
+            let bar_h = v668_call_bar_h(row.height());
+            let bar_y = row.center().y - bar_h * 0.5;
+            p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, bar_y), Vec2::new(2.0, bar_h)), CornerRadius::same(1), col.accent);
             pt::top_hl(p, row, 6, dark_d, 0.65);
         }
         let ok_present = c.get("ok").is_some();
         let ok = jbool(c, "ok");
         let status = jint(c, "status");
-        let ms_present = c.get("ms").is_some();
-        let ms = jf(c, "ms");
+        // v0.2.668：ms 仅在 JSON 数值且有限时视为有效（"ms": null / 字符串不再被 jf 回落成 0.0 而误显示「0 ms」）。
+        let ms_opt = v668_call_ms(c.get("ms"));
+        let ms_present = ms_opt.is_some();
+        let ms = ms_opt.unwrap_or(0.0);
         let ts = jint(c, "ts");
         let time_val = if ts > 0 { fmt_hm(ts) } else { "—".to_string() };
         let model_raw = {
@@ -15086,6 +15092,35 @@ pub fn v667_call_model_budget(right_x: f32, right_w: f32, x_model: f32) -> f32 {
     }
 }
 
+/// v0.2.668：traffic 调用行高亮半高（px）——按实际行高 rh 的 rh/2 收敛，上限 9.5（rh ≥ 20 与旧固定 ±9.5 逐位一致）；
+/// 非有限 / 非正 rh 回落 9.5。
+/// 调用点：traffic_call_detail 行高亮矩形；测试：v668_call_row_and_bar_metrics。
+pub fn v668_call_row_half(rh: f32) -> f32 {
+    if rh.is_finite() && rh > 0.0 {
+        (rh * 0.5).min(9.5)
+    } else {
+        9.5
+    }
+}
+
+/// v0.2.668：traffic 调用行左侧强调条高度（px）——随行高亮矩形高度收敛：height − 7，下限 4（19px 高亮 → 12px 与旧式一致）；
+/// 非有限 / 非正高度回落 12.0。
+/// 调用点：traffic_call_detail 行高亮强调条；测试：v668_call_row_and_bar_metrics。
+pub fn v668_call_bar_h(row_h: f32) -> f32 {
+    if row_h.is_finite() && row_h > 0.0 {
+        (row_h - 7.0).max(4.0)
+    } else {
+        12.0
+    }
+}
+
+/// v0.2.668：traffic 调用明细 ms 解析——仅 JSON 数值且有限时返回 Some（保留原值，含负数 / 负零，由展示层夹到 0），
+/// null / 字符串 / 布尔 / 对象 / 数组 / 缺失 / 非有限一律 None（按缺失占位，不再经 jf 回落成 0.0 误显示「0 ms」）。
+/// 调用点：traffic_call_detail 数据行；测试：v668_call_ms_validation。
+pub fn v668_call_ms(v: Option<&Value>) -> Option<f64> {
+    v.and_then(|x| x.as_f64()).filter(|f| f.is_finite())
+}
+
 #[cfg(test)]
 mod v666_tests {
     use super::{v666_call_detail_row_h, v666_call_detail_status, v666_primary_success_pct};
@@ -15169,5 +15204,52 @@ mod v667_tests {
             assert!(b >= 0.0);
         }
         assert!(v667_call_model_budget(290.0, 10.0, 86.0) >= v667_call_model_budget(290.0, 40.0, 86.0));
+    }
+}
+
+#[cfg(test)]
+mod v668_tests {
+    use super::{v666_call_detail_row_h, v668_call_bar_h, v668_call_ms, v668_call_row_half};
+    use serde_json::json;
+
+    #[test]
+    fn v668_call_row_and_bar_metrics() {
+        // 常规 rh=22 / 20：半高维持旧 ±9.5，强调条高 12 → 高亮矩形与旧式逐位一致。
+        assert_eq!(v668_call_row_half(22.0).to_bits(), 9.5f32.to_bits());
+        assert_eq!(v668_call_row_half(20.0).to_bits(), 9.5f32.to_bits());
+        let h19 = 9.5f32 * 2.0;
+        assert_eq!(v668_call_bar_h(h19).to_bits(), 12.0f32.to_bits());
+        // 窄列 / 矮卡 rh=18 / 16：半高随 rh 收敛到 9 / 8，不再超出本行命中区间。
+        assert_eq!(v668_call_row_half(18.0).to_bits(), 9.0f32.to_bits());
+        assert_eq!(v668_call_row_half(16.0).to_bits(), 8.0f32.to_bits());
+        for (narrow, compact) in [(false, false), (false, true), (true, false), (true, true)] {
+            let rh = v666_call_detail_row_h(narrow, compact);
+            let half = v668_call_row_half(rh);
+            assert!(half.is_finite() && half > 0.0 && half * 2.0 <= rh + 1e-4);
+            let row_h = half * 2.0;
+            let bh = v668_call_bar_h(row_h);
+            assert!(bh.is_finite() && bh >= 4.0 && bh <= row_h);
+        }
+        // 非有限 / 非正入参回落默认值。
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -8.0] {
+            assert_eq!(v668_call_row_half(bad).to_bits(), 9.5f32.to_bits());
+            assert_eq!(v668_call_bar_h(bad).to_bits(), 12.0f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn v668_call_ms_validation() {
+        // 有效数值（含负数 / 0）原样返回。
+        let v = json!({"ms": 123.5});
+        assert_eq!(v668_call_ms(v.get("ms")), Some(123.5));
+        let v = json!({"ms": 0});
+        assert_eq!(v668_call_ms(v.get("ms")), Some(0.0));
+        let v = json!({"ms": -5.0});
+        assert_eq!(v668_call_ms(v.get("ms")), Some(-5.0));
+        // null / 字符串 / 布尔 / 对象 / 数组 / 缺失一律 None（旧 jf 回落 0.0 会误显示「0 ms」）。
+        for v in [json!({"ms": null}), json!({"ms": "123"}), json!({"ms": true}), json!({"ms": {}}), json!({"ms": [1]}), json!({})] {
+            assert_eq!(v668_call_ms(v.get("ms")), None);
+        }
+        assert_eq!(v668_call_ms(None), None);
     }
 }

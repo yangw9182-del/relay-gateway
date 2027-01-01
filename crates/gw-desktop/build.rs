@@ -5,16 +5,42 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// v0.2.668：剥掉环境变量路径首尾空白与成对引号（支持双引号 / 单引号，可多层嵌套）。
+fn strip_quotes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        let b = s.as_bytes();
+        if b.len() >= 2
+            && ((b[0] == b'"' && b[b.len() - 1] == b'"')
+                || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+        {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+/// v0.2.668：解析 `RC_EXE`。返回绝对路径，避免后续 `Command::current_dir(OUT_DIR)`
+/// 把相对路径的 rc.exe 解析到 OUT_DIR 下（旧版仅校验 build.rs 当前目录存在）。
+fn resolve_rc_exe(raw: &str) -> Option<PathBuf> {
+    let cleaned = strip_quotes(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(cleaned);
+    if !p.is_file() {
+        return None;
+    }
+    Some(std::path::absolute(&p).unwrap_or(p))
+}
+
 /// 在 PATH 与 Windows Kits 目录中查找 rc.exe（按 SDK 版本号倒序取最新）。
 fn find_rc() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RC_EXE") {
         // v0.2.667：兼容用户在 PowerShell / 环境变量里写成带双引号的路径。
-        let raw = p.trim().trim_matches('"');
-        if !raw.is_empty() {
-            let p = PathBuf::from(raw);
-            if p.is_file() {
-                return Some(p);
-            }
+        if let Some(p) = resolve_rc_exe(&p) {
+            return Some(p);
         }
     }
     if let Ok(out) = Command::new("where").arg("rc.exe").output() {
@@ -29,11 +55,17 @@ fn find_rc() -> Option<PathBuf> {
     }
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(sdk) = std::env::var("WindowsSdkDir") {
-        roots.push(PathBuf::from(sdk).join("bin"));
+        let sdk = strip_quotes(&sdk);
+        if !sdk.is_empty() {
+            roots.push(PathBuf::from(sdk).join("bin"));
+        }
     }
     for key in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Ok(pf) = std::env::var(key) {
-            roots.push(PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
+            let pf = strip_quotes(&pf);
+            if !pf.is_empty() {
+                roots.push(PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
+            }
         }
     }
     let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
@@ -66,6 +98,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-env-changed=RC_EXE");
+    for key in ["WindowsSdkDir", "ProgramFiles(x86)", "ProgramFiles"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -99,6 +134,8 @@ fn main() {
     if std::fs::write(&rc_file, "1 ICON \"relay_gateway_icon.ico\"\n").is_err() {
         return;
     }
+    // v0.2.668：先清掉旧 .res，避免 rc.exe 未真正写出文件时误把上一次的产物交给链接器。
+    let _ = std::fs::remove_file(&res_file);
     let status = Command::new(&rc)
         .current_dir(&out)
         .arg("/nologo")

@@ -1323,14 +1323,15 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // v0.2.666：新增「站点」列（时间与模型之间），列宽 / 模型起笔 / 避让判定走 v666_calls_* 纯函数。
     let site_x = v666_calls_site_x(body.min.x);
     // v0.2.667：窄卡（内容宽 < 300）隐藏站点列，回退旧版两列布局，避免站点列 / 右移后的模型列越出卡片右缘或压住耗时芯片。
-    let site_w = if v667_calls_site_show(body.width()) { v666_calls_site_w(body.width()) } else { 0.0 };
-    let model_x = v666_calls_model_x(body.min.x, site_w);
+    // v0.2.668：回退统一走 v668_calls_* 门控纯函数：隐藏时模型起笔 / 表头避让 / 名称预算精确回到旧版两列口径（+92），不再残留 +96。
+    let site_w = v668_calls_site_w(body.width());
+    let model_x = v668_calls_model_x(body.min.x, body.width());
     let model_w = pt::tw(p, "模型", &fh);
     let short_w = pt::tw(p, "耗时", &fh);
     if site_w > 0.0 {
         p.text(Pos2::new(site_x, hy), Align2::LEFT_CENTER, "站点", fh.clone(), hcol);
     }
-    let (h_model, h_full, h_short) = v666_calls_head_cols(body.min.x, body.max.x, model_x, model_w, pt::tw(p, "耗时 / 状态", &fh), short_w);
+    let (h_model, h_full, h_short) = v668_calls_head_cols(body.min.x, body.max.x, body.width(), model_w, pt::tw(p, "耗时 / 状态", &fh), short_w);
     if h_full {
         p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
         p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), hcol);
@@ -1477,7 +1478,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let right_reserve = if ok { time_chip_w } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
         // v0.2.562：模型名预算走纯函数 v562_calls_name_max（常规宽度与原式逐像素一致，非有限输入归 0）。
         // v0.2.666：新增站点列后预算改走 v666_calls_name_max（扣掉站点列占位，仍走 v569_calls_name_fit 下限保护）。
-        let name_max = v666_calls_name_max(body.width(), site_w, right_reserve);
+        // v0.2.668：窄卡隐藏站点列时由 v668_calls_name_max 精确回退 v562_calls_name_max（92 口径）。
+        let name_max = v668_calls_name_max(body.width(), right_reserve);
         // v0.2.569：模型名文字预算改走纯函数 v569_calls_name_fit（有限常规输入逐像素一致，非有限输入归最小 20）。
         let name = fit_text(p, mfull, v569_calls_name_fit(name_max), &f);
         // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
@@ -4233,6 +4235,57 @@ pub fn v666_calls_site_w(body_w: f32) -> f32 {
 /// 更窄或非有限宽度隐藏站点列（site_w 归 0，表头 / 行 / 模型起笔与名称预算沿用旧版两列口径）。
 pub fn v667_calls_site_show(body_w: f32) -> bool {
     body_w.is_finite() && body_w >= 300.0
+}
+
+/// v0.2.668：最近调用（calls）经窄卡门控后的实际站点列宽 —— 仅 v667_calls_site_show 为真时取
+/// v666_calls_site_w，否则归 0（隐藏站点列，不再占宽）。
+pub fn v668_calls_site_w(body_w: f32) -> f32 {
+    if v667_calls_site_show(body_w) {
+        v666_calls_site_w(body_w)
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.668：最近调用（calls）模型列起笔 x —— 宽卡（显示站点列）走 v666_calls_model_x；
+/// 窄卡（隐藏站点列）回退旧版两列口径 body_min_x + 92（与 v567_calls_head_cols 一致）；非有限 body_min_x 归 0。
+pub fn v668_calls_model_x(body_min_x: f32, body_w: f32) -> f32 {
+    if !body_min_x.is_finite() {
+        return 0.0;
+    }
+    if v667_calls_site_show(body_w) {
+        v666_calls_model_x(body_min_x, v666_calls_site_w(body_w))
+    } else {
+        body_min_x + 92.0
+    }
+}
+
+/// v0.2.668：最近调用（calls）行模型名可用宽 —— 宽卡走 v666_calls_name_max（扣站点列）；
+/// 窄卡（隐藏站点列）回退 v562_calls_name_max（旧版 92 口径，含非有限输入归 0）。
+pub fn v668_calls_name_max(body_w: f32, right_reserve: f32) -> f32 {
+    if v667_calls_site_show(body_w) {
+        v666_calls_name_max(body_w, v666_calls_site_w(body_w), right_reserve)
+    } else {
+        v562_calls_name_max(body_w, right_reserve)
+    }
+}
+
+/// v0.2.668：最近调用（calls）表头三列避让判定门控 —— 宽卡走 v666_calls_head_cols（含站点列右移的模型起笔）；
+/// 窄卡（隐藏站点列）回退 v567_calls_head_cols（旧版两列 +92 口径）；各分支非有限输入行为沿用对应纯函数。
+pub fn v668_calls_head_cols(
+    body_min_x: f32,
+    body_max_x: f32,
+    body_w: f32,
+    model_w: f32,
+    full_w: f32,
+    short_w: f32,
+) -> (bool, bool, bool) {
+    if v667_calls_site_show(body_w) {
+        let model_x = v668_calls_model_x(body_min_x, body_w);
+        v666_calls_head_cols(body_min_x, body_max_x, model_x, model_w, full_w, short_w)
+    } else {
+        v567_calls_head_cols(body_min_x, body_max_x, model_w, full_w, short_w)
+    }
 }
 
 /// v0.2.666：最近调用（calls）站点列起笔 x —— body 左缘 + 86（时间列后留白）；非有限 body_min_x 归 0。
@@ -9015,5 +9068,55 @@ mod tests {
         // 窄卡隐藏后模型列回退到 site_w = 0 的起笔（body_min_x + 96），不再右移 48。
         assert_eq!(super::v666_calls_model_x(100.0, 0.0), 196.0);
         assert_eq!(super::v666_calls_model_x(100.0, v666_calls_site_w(300.0)), 244.0);
+    }
+
+    #[test]
+    fn v668_calls_narrow_fallback_matches_legacy_two_col() {
+        use super::{
+            v562_calls_name_max, v567_calls_head_cols, v666_calls_head_cols, v666_calls_name_max,
+            v668_calls_head_cols, v668_calls_model_x, v668_calls_name_max, v668_calls_site_w,
+        };
+        // 门控列宽：宽卡走 v666_calls_site_w，窄卡 / 非有限归 0。
+        assert_eq!(v668_calls_site_w(300.0), 48.0);
+        assert_eq!(v668_calls_site_w(500.0), 80.0);
+        assert_eq!(v668_calls_site_w(299.9), 0.0);
+        assert_eq!(v668_calls_site_w(f32::NAN), 0.0);
+        assert_eq!(v668_calls_site_w(f32::INFINITY), 0.0);
+        // 模型起笔：宽卡 = body_min_x + 96 + 站点列宽；窄卡回退旧版两列 +92（不是 +96）。
+        assert_eq!(v668_calls_model_x(100.0, 300.0), 244.0);
+        assert_eq!(v668_calls_model_x(100.0, 500.0), 276.0);
+        assert_eq!(v668_calls_model_x(100.0, 299.9), 192.0);
+        assert_eq!(v668_calls_model_x(100.0, 200.0), 192.0);
+        assert_eq!(v668_calls_model_x(0.0, 100.0), 92.0);
+        assert_eq!(v668_calls_model_x(f32::NAN, 300.0), 0.0);
+        assert_eq!(v668_calls_model_x(f32::INFINITY, 300.0), 0.0);
+        // 名称预算：宽卡扣站点列走 v666；窄卡精确等于旧版 v562（92 口径）。
+        assert_eq!(v668_calls_name_max(300.0, 40.0), v666_calls_name_max(300.0, 48.0, 40.0));
+        assert_eq!(v668_calls_name_max(500.0, 60.0), v666_calls_name_max(500.0, 80.0, 60.0));
+        assert_eq!(v668_calls_name_max(299.9, 40.0), v562_calls_name_max(299.9, 40.0));
+        assert_eq!(v668_calls_name_max(200.0, 30.0), 200.0 - 92.0 - 16.0 - 30.0 - 10.0);
+        assert_eq!(v668_calls_name_max(f32::NAN, 40.0), 0.0);
+        assert_eq!(v668_calls_name_max(300.0, f32::INFINITY), 0.0);
+        // 表头避让：窄卡逐项等于旧 v567；宽卡逐项等于 v666（模型起笔含站点列右移）。
+        assert_eq!(
+            v668_calls_head_cols(100.0, 400.0, 299.9, 20.0, 100.0, 30.0),
+            v567_calls_head_cols(100.0, 400.0, 20.0, 100.0, 30.0)
+        );
+        assert_eq!(
+            v668_calls_head_cols(0.0, 200.0, 250.0, 20.0, 70.0, 20.0),
+            v567_calls_head_cols(0.0, 200.0, 20.0, 70.0, 20.0)
+        );
+        assert_eq!(
+            v668_calls_head_cols(100.0, 600.0, 300.0, 20.0, 60.0, 30.0),
+            v666_calls_head_cols(100.0, 600.0, v668_calls_model_x(100.0, 300.0), 20.0, 60.0, 30.0)
+        );
+        assert_eq!(
+            v668_calls_head_cols(f32::NAN, 400.0, 299.9, 20.0, 100.0, 30.0),
+            v567_calls_head_cols(f32::NAN, 400.0, 20.0, 100.0, 30.0)
+        );
+        assert_eq!(
+            v668_calls_head_cols(f32::NAN, 600.0, 300.0, 20.0, 60.0, 30.0),
+            v666_calls_head_cols(f32::NAN, 600.0, v668_calls_model_x(f32::NAN, 300.0), 20.0, 60.0, 30.0)
+        );
     }
 }

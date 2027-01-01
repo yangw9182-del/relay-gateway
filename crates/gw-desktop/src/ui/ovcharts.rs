@@ -3479,10 +3479,11 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
 // ============================================================ 折线图辅助
 
 /// Catmull-Rom 样条采样（每段 8 个细分点），纵向钳制在绘图区内。
+/// v0.2.668：纵向钳制统一走 v668_smooth_clamp_y（n < 3 原样返回与末点也做钳制；边界非有限 / 倒置不再 panic）。
 fn smooth_line(pts: &[Pos2], ymin: f32, ymax: f32) -> Vec<Pos2> {
     let n = pts.len();
     if n < 3 {
-        return pts.to_vec();
+        return pts.iter().map(|q| Pos2::new(q.x, v668_smooth_clamp_y(q.y, ymin, ymax))).collect();
     }
     // v0.2.667：采样容量走 v666_smooth_capacity（常规 n 与原 (n − 1) × 8 + 1 逐位一致，极大 n 饱和不溢出）。
     let mut out: Vec<Pos2> = Vec::with_capacity(v666_smooth_capacity(n));
@@ -3499,11 +3500,25 @@ fn smooth_line(pts: &[Pos2], ymin: f32, ymax: f32) -> Vec<Pos2> {
                 * (2.0 * p1.x + (-p0.x + p2.x) * t + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
             let y = 0.5
                 * (2.0 * p1.y + (-p0.y + p2.y) * t + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-            out.push(Pos2::new(x, y.clamp(ymin, ymax)));
+            out.push(Pos2::new(x, v668_smooth_clamp_y(y, ymin, ymax)));
         }
     }
-    out.push(pts[n - 1]);
+    let last = pts[n - 1];
+    out.push(Pos2::new(last.x, v668_smooth_clamp_y(last.y, ymin, ymax)));
     out
+}
+
+/// v0.2.668：样条纵向钳制（纯逻辑，便于单测）—— ymin / ymax 有限且 ymin ≤ ymax 时与 f32::clamp 逐位一致
+/// （y 为 NaN 时原样返回 NaN）；边界非有限或倒置时不再触发 clamp panic，原样返回 y。
+/// 调用点：smooth_line 采样点 / 短序列 / 末点；测试：v668_smooth_clamp_y_guards_and_identity。
+pub fn v668_smooth_clamp_y(y: f32, ymin: f32, ymax: f32) -> f32 {
+    if !ymin.is_finite() || !ymax.is_finite() || ymin > ymax {
+        return y;
+    }
+    if y.is_nan() {
+        return y;
+    }
+    y.clamp(ymin, ymax)
 }
 
 /// v0.2.553：面积渐变中段顶点 y（纯逻辑，便于单测）—— 中段取曲线到基线 55% 高处，
@@ -15548,5 +15563,53 @@ mod v667_tests {
         assert_eq!(smooth_line(&pts[..3], 0.0, 10.0).len(), v666_smooth_capacity(3));
         assert_eq!(smooth_line(&pts, 0.0, 10.0).len(), v666_smooth_capacity(4));
         assert_eq!(smooth_line(&pts[..2], 0.0, 10.0).len(), v666_smooth_capacity(2));
+    }
+}
+
+#[cfg(test)]
+mod v668_tests {
+    use super::*;
+
+    #[test]
+    fn v668_smooth_clamp_y_guards_and_identity() {
+        // 常规有限边界：与 f32::clamp 逐位一致（含区间内 / 下越界 / 上越界 / ±Inf）。
+        for (y, want) in [(5.0f32, 5.0f32), (-1.0, 0.0), (11.0, 10.0), (f32::INFINITY, 10.0), (f32::NEG_INFINITY, 0.0)] {
+            assert_eq!(v668_smooth_clamp_y(y, 0.0, 10.0).to_bits(), want.to_bits());
+        }
+        assert_eq!(v668_smooth_clamp_y(2.25, -3.0, 7.5).to_bits(), 2.25f32.to_bits());
+        // y 为 NaN：原样传播 NaN（不 panic）。
+        assert!(v668_smooth_clamp_y(f32::NAN, 0.0, 10.0).is_nan());
+        // 边界倒置 / 非有限：不 panic，原样返回 y。
+        assert_eq!(v668_smooth_clamp_y(5.0, 10.0, 0.0), 5.0);
+        assert_eq!(v668_smooth_clamp_y(5.0, f32::NAN, 10.0), 5.0);
+        assert_eq!(v668_smooth_clamp_y(5.0, 0.0, f32::NAN), 5.0);
+        assert_eq!(v668_smooth_clamp_y(5.0, f32::NEG_INFINITY, 10.0), 5.0);
+        assert_eq!(v668_smooth_clamp_y(5.0, 0.0, f32::INFINITY), 5.0);
+    }
+
+    #[test]
+    fn v668_smooth_line_clamps_short_series_and_endpoint() {
+        // 空 / 单点 / 两点：保持点数与 x，纵向越界被钳制（旧式 n < 3 原样返回越界 y）。
+        assert!(smooth_line(&[], 0.0, 10.0).is_empty());
+        let one = [Pos2::new(3.0, -4.0)];
+        let out = smooth_line(&one, 0.0, 10.0);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].x, out[0].y), (3.0, 0.0));
+        let two = [Pos2::new(0.0, -5.0), Pos2::new(1.0, 20.0)];
+        let out = smooth_line(&two, 0.0, 10.0);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].x, out[0].y), (0.0, 0.0));
+        assert_eq!((out[1].x, out[1].y), (1.0, 10.0));
+        // n ≥ 3：末点同步钳制，所有采样点 y 落在绘图区内（旧式末点未钳制会跳出绘图区）。
+        let pts = [Pos2::new(0.0, 5.0), Pos2::new(1.0, 5.0), Pos2::new(2.0, 50.0)];
+        let out = smooth_line(&pts, 0.0, 10.0);
+        assert_eq!(out.len(), v666_smooth_capacity(3));
+        let last = out[out.len() - 1];
+        assert_eq!((last.x, last.y), (2.0, 10.0));
+        assert!(out.iter().all(|q| q.y.is_finite() && q.y >= 0.0 && q.y <= 10.0));
+        // 边界倒置不 panic（旧式 clamp 会在首采样点 panic），原样保留采样 y。
+        let out = smooth_line(&pts, 10.0, 0.0);
+        assert_eq!(out.len(), v666_smooth_capacity(3));
+        assert_eq!(out[out.len() - 1].y, 50.0);
     }
 }

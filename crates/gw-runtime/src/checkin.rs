@@ -537,8 +537,9 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
     if v.done_on(today) {
         return true;
     }
-    // 凭据/域名已死：连续 3 天登录失败
-    if v.cred_n >= 3 && v.msg.contains("登录失败") {
+    // 凭据/域名已死：连续 3 天登录失败（v0.2.668：当前消息若是 429/限流/网络等瞬时原因，
+    // 不得沿用历史 cred_n 把活站拉黑 7 天；历史状态里有 178 站携带 cred_n>=3 + http429）
+    if v.cred_n >= 3 && v.msg.contains("登录失败") && !is_login_failure_transient(&v.msg) {
         return true;
     }
     // 今天已失败 3 次：当天不再打扰上游
@@ -782,7 +783,7 @@ impl SkipAux {
         if last_day == today && BAD_SKIP.iter().any(|k| msg.contains(k)) {
             return true;
         }
-        if v.cred_n >= 3 && msg.contains("登录失败") {
+        if v.cred_n >= 3 && msg.contains("登录失败") && !is_login_failure_transient(msg) {
             let age = match parse_day_secs(v.cred_day.as_str()) {
                 Some(t) => now_i.saturating_sub(t),
                 None => 8 * 86400,
@@ -1299,8 +1300,13 @@ impl StateStore {
                     out.ok_today += 1;
                 }
             }
-            // 今天失败 3 次以上才算"反复失败"，瞬时冷却不算
-            if !v.ok && v.fail_day.as_str() == today && v.fail_n >= 3 {
+            // 今天失败 3 次以上才算"反复失败"，瞬时冷却不算（v0.2.668：429/限流/网络/5xx/
+            // 验证码等短冷却失败不再计入 failing，只统计真凭据错或非瞬时的反复失败）
+            if !v.ok
+                && v.fail_day.as_str() == today
+                && v.fail_n >= 3
+                && counts_as_failing(&v.msg)
+            {
                 out.failing += 1;
             }
         }
@@ -1398,8 +1404,11 @@ impl StateStore {
                         // 站方要人机验证：只打标记（7 天窗口跳过），不累加凭据失败
                         st.hum_day.set(&day);
                         st.cred_n = 0;
-                    } else if msg.contains("登录失败") && !is_transient(msg) {
+                    } else if is_login_cred_failure(msg) {
                         // 凭据级失败按"不同日期"累计：连续 3 天仍登录失败 → 判定不可恢复
+                        // v0.2.668：旧条件 `msg.contains("登录失败") && !is_transient(msg)` 因
+                        // TRANSIENT 含「登录失败」恒为假，cred_n 永不累计；改用 Python r648 同口径
+                        // 的瞬时原因表区分（429/5xx/网络/DB/验证码不计凭据失败，裸「登录失败」仍瞬态）。
                         if st.cred_day.as_str() != day {
                             st.cred_day.set(&day);
                             // v0.2.542：与 fail_n 同口径饱和累加，避免畸形历史值在 debug 下 panic。
@@ -2201,6 +2210,108 @@ pub fn is_captcha(msg: &str) -> bool {
 
 pub fn is_hopeless(msg: &str) -> bool {
     HOPELESS.iter().any(|k| msg.contains(k))
+}
+
+/// v0.2.668：限流类失败（429 / Too Many / 会话槽上限 / 系统繁忙），ASCII 大小写不敏感。
+/// 外层签到重试只对这类失败（含 `登录失败(http429)`）做加长退避 + 低并发重试。
+pub fn is_rate_limit(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    [
+        "429",
+        "409",
+        "conflict",
+        "too many",
+        "rate limit",
+        "ratelimit",
+        "auth_session_limit",
+        "系统繁忙",
+        "稍后重试",
+        "限流",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+/// v0.2.668：含「登录失败」的瞬时原因表（对齐 Python `relay_checkin.py` r648
+/// `_LOGIN_TRANSIENT_HINTS`，含 Rust reqwest 侧网络文案）。命中这些说明站是活的，
+/// 只是限流/5xx/DB 坏/反代/DNS/网络抖动，不能累计 `cred_n` 永久拉黑。
+pub fn is_login_failure_transient(msg: &str) -> bool {
+    if !msg.contains("登录失败") {
+        return false;
+    }
+    let low = msg.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "429",
+        "too many",
+        "409",
+        "conflict",
+        "502",
+        "521",
+        "522",
+        "525",
+        "503",
+        "504",
+        "database error",
+        "timeout",
+        "timed out",
+        "限流",
+        "稍后重试",
+        "系统繁忙",
+        "unauthorized, not logged in",
+        "invalid access token",
+        "auth_unauthorized",
+        "域名不可达",
+        "getaddrinfo",
+        "urlopen error",
+        "ssl",
+        "handshake",
+        "unexpected_eof",
+        "10054",
+        "10060",
+        "10061",
+        "强迫关闭",
+        "connection reset",
+        "connection refused",
+        "remote end closed",
+        "tunnel connection failed",
+        "expecting value",
+        "no cffi",
+        "无 cffi",
+        "cffi 通道",
+        "eof occurred",
+        "connection aborted",
+        "network is unreachable",
+        "error sending request",
+        "request failed",
+        "http0",
+    ];
+    HINTS.iter().any(|k| low.contains(k))
+}
+
+/// v0.2.668：真·凭据级登录失败（含 `登录失败` 且不命中瞬时原因，且不是裸 `登录失败`）。
+/// 裸 `登录失败` 在 Rust 侧沿用既有瞬态口径（30 分钟冷却 + `trans_day`），
+/// 带详细证据的凭据错（如 `http200 Username or password is incorrect`）才累计 `cred_n`。
+pub fn is_login_cred_failure(msg: &str) -> bool {
+    msg.contains("登录失败")
+        && msg.trim() != "登录失败"
+        && !is_login_failure_transient(msg)
+}
+
+/// v0.2.668：`TodaySummary::failing` 判定口径——失败 3 次以上的状态是否算「反复失败」。
+/// 空 message（旧状态/测试）与非瞬时非登录失败沿用旧口径计入；验证码、429/限流、网络、
+/// 5xx、裸「登录失败」等短冷却瞬态失败不计入。
+pub fn counts_as_failing(msg: &str) -> bool {
+    let t = msg.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if is_captcha(msg) {
+        return false;
+    }
+    if msg.contains("登录失败") {
+        return is_login_cred_failure(msg);
+    }
+    !is_transient(msg)
 }
 
 /// 从站点文案里抠奖励额度：`入账+500000` / `奖励 +1.5`。
@@ -3956,6 +4067,234 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v668_tests {
+    use super::*;
+
+    fn ck_tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gwck668_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ck_res(name: &str, ok: bool, message: &str, ms: u64) -> (String, CheckinResult) {
+        (
+            name.to_string(),
+            CheckinResult {
+                name: name.to_string(),
+                ok,
+                message: message.to_string(),
+                kind: "newapi".into(),
+                ms,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn v668_login_failure_classification_and_failing_summary() {
+        // 瞬时原因（对齐 Python relay_checkin.py r648 _LOGIN_TRANSIENT_HINTS + Rust reqwest 文案）
+        for m in [
+            "登录失败(http429)",
+            "登录失败(http429 Too Many Requests)",
+            "登录失败(http409 Conflict)",
+            "登录失败(http502 Bad Gateway)",
+            "登录失败(http521)",
+            "登录失败(http525 error code: 525)",
+            "登录失败(http503 Service Unavailable)",
+            "登录失败(http200 Database error, please contact the administrator)",
+            "登录失败(net 域名不可达且无 cffi 通道, 跳过真登录)",
+            "登录失败(net error sending request for url (https://x/api/user/login))",
+            "登录失败(http0 error sending request for url (https://x/api/user/login))",
+            "登录失败(http401 Unauthorized, invalid access token)",
+            "登录失败(net timed out)",
+        ] {
+            assert!(is_login_failure_transient(m), "should transient: {m}");
+            assert!(!is_login_cred_failure(m), "not cred: {m}");
+            assert!(!counts_as_failing(m), "not failing: {m}");
+        }
+        // 真凭据错（带详细证据）
+        for m in [
+            "登录失败(http200 Username or password is incorrect, or user has been banned)",
+            "登录失败(http401 密码错误)",
+        ] {
+            assert!(!is_login_failure_transient(m), "not transient: {m}");
+            assert!(is_login_cred_failure(m), "cred: {m}");
+            assert!(counts_as_failing(m), "failing: {m}");
+        }
+        // 裸「登录失败」沿用 Rust 瞬态口径；空 message / 非瞬时错误沿用旧计数
+        assert!(!is_login_failure_transient("登录失败"));
+        assert!(!is_login_cred_failure("登录失败"));
+        assert!(is_transient("登录失败"));
+        assert!(!counts_as_failing("登录失败"));
+        assert!(counts_as_failing(""));
+        assert!(counts_as_failing("上游异常"));
+        assert!(!counts_as_failing("Too Many Requests"));
+        assert!(!counts_as_failing("请完成人机验证"));
+
+        // 限流判定大小写不敏感
+        for m in [
+            "登录失败(http429)",
+            "HTTP 429",
+            "登录失败(http409 Conflict)",
+            "Too Many Requests",
+            "AUTH_SESSION_LIMIT",
+            "系统繁忙",
+        ] {
+            assert!(is_rate_limit(m), "{m}");
+        }
+        assert!(!is_rate_limit("登录失败(http401 Unauthorized)"));
+        assert!(!is_rate_limit("登录失败"));
+
+        // summary：429/网络瞬时失败 fail_n>=3 不计入 failing；真凭据错/空 msg 计入
+        let dir = ck_tmp("v668fail");
+        let store = StateStore::open(dir.join("state.json"));
+        let today = today_str();
+        let mut st = CheckinState::default();
+        let mk = |ok: bool, msg: &str, fail_n: u32| SiteState {
+            ok,
+            msg: msg.to_string(),
+            day: Text(Some(today.clone())),
+            fail_day: Text(Some(today.clone())),
+            fail_n,
+            ..SiteState::default()
+        };
+        st.sites.insert(
+            "rl".into(),
+            mk(false, "登录失败(http429); 登录失败(http429)", 3),
+        );
+        st.sites.insert(
+            "net".into(),
+            mk(false, "登录失败(net 域名不可达且无 cffi 通道, 跳过真登录)", 3),
+        );
+        st.sites.insert(
+            "cred".into(),
+            mk(
+                false,
+                "登录失败(http200 Username or password is incorrect, or user has been banned)",
+                3,
+            ),
+        );
+        st.sites.insert("empty".into(), mk(false, "", 3));
+        st.sites.insert("two".into(), mk(false, "登录失败(http429)", 2));
+        st.sites.insert("ok".into(), mk(true, "签到成功", 0));
+        *store.state.lock() = Arc::new(st);
+        let sum = store.summary();
+        assert_eq!(sum.ran_today, 6);
+        assert_eq!(sum.ok_today, 1);
+        assert_eq!(sum.failing, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v668_cred_accumulates_and_stale_cred_skip_ignores_transient() {
+        // apply：详细凭据错跨日累计 cred_n；429 不累计；裸「登录失败」保持旧瞬态
+        let dir = ck_tmp("v668cred");
+        let store = StateStore::open(dir.join("state.json"));
+        let today = today_str();
+        let mut st = CheckinState::default();
+        st.sites.insert(
+            "cred".into(),
+            SiteState {
+                cred_day: Text(Some("1999-01-01".into())),
+                cred_n: 2,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "rl".into(),
+            SiteState {
+                cred_day: Text(Some("1999-01-01".into())),
+                cred_n: 2,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert("bare".into(), SiteState::default());
+        *store.state.lock() = Arc::new(st);
+        store
+            .apply(&[
+                ck_res(
+                    "cred",
+                    false,
+                    "登录失败(http200 Username or password is incorrect, or user has been banned)",
+                    1,
+                ),
+                ck_res("rl", false, "登录失败(http429)", 1),
+                ck_res("bare", false, "登录失败", 1),
+            ])
+            .unwrap();
+        let snap = store.snapshot();
+        assert_eq!(snap.sites["cred"].cred_n, 3);
+        assert_eq!(snap.sites["cred"].cred_day.as_str(), today.as_str());
+        assert!(snap.sites["cred"].trans_day.is_none());
+        assert_eq!(snap.sites["rl"].cred_n, 2);
+        assert_eq!(snap.sites["rl"].trans_day.as_str(), today.as_str());
+        assert_eq!(snap.sites["bare"].cred_n, 0);
+        assert_eq!(snap.sites["bare"].trans_day.as_str(), today.as_str());
+
+        // skip：cred_n>=3 + 历史 429/网络消息不得 7 天拉黑；真凭据错与裸登录失败仍跳过
+        let mut skip_state = CheckinState::default();
+        let cred_msgs =
+            "登录失败(http200 Username or password is incorrect, or user has been banned)";
+        skip_state.sites.insert(
+            "stale429".into(),
+            SiteState {
+                cred_n: 3,
+                msg: "登录失败(http429)".into(),
+                cred_day: Text(Some(today.clone())),
+                fail_n: 1,
+                ..SiteState::default()
+            },
+        );
+        skip_state.sites.insert(
+            "stale_net".into(),
+            SiteState {
+                cred_n: 3,
+                msg: "登录失败(net 域名不可达且无 cffi 通道, 跳过真登录)".into(),
+                cred_day: Text(Some(today.clone())),
+                ..SiteState::default()
+            },
+        );
+        skip_state.sites.insert(
+            "real_cred".into(),
+            SiteState {
+                cred_n: 3,
+                msg: cred_msgs.into(),
+                cred_day: Text(Some(today.clone())),
+                ..SiteState::default()
+            },
+        );
+        skip_state.sites.insert(
+            "bare_cred".into(),
+            SiteState {
+                cred_n: 3,
+                msg: "登录失败".into(),
+                cred_day: Text(Some(today.clone())),
+                ..SiteState::default()
+            },
+        );
+        let now = now_secs();
+        assert!(!should_skip_site(&skip_state, "stale429", now, &today));
+        assert!(!should_skip_site(&skip_state, "stale_net", now, &today));
+        assert!(should_skip_site(&skip_state, "real_cred", now, &today));
+        assert!(should_skip_site(&skip_state, "bare_cred", now, &today));
+        let aux = SkipAux::default();
+        assert!(!aux.should_skip(&skip_state, "stale429", now, &today));
+        assert!(!aux.should_skip(&skip_state, "stale_net", now, &today));
+        assert!(aux.should_skip(&skip_state, "real_cred", now, &today));
+        assert!(aux.should_skip(&skip_state, "bare_cred", now, &today));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

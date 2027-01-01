@@ -32,13 +32,18 @@ const DEFAULT_PORT: u16 = 8788;
 /// 与 tauri.conf.json 的 identifier 保持一致，安装版快捷方式与运行中窗口可归为同一任务栏项。
 const APP_USER_MODEL_ID: &str = "com.relaygateway.desktop";
 
+/// v0.2.668：Shell 要求显式 AppUserModelID 少于 128 个 UTF-16 单元（含结尾 NUL）。
+const APP_USER_MODEL_ID_LIMIT_UTF16: usize = 128;
+
 /// v0.2.667：AUMID 的 UTF-16 零结尾缓冲抽成纯函数，便于单测校验结尾与内容。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn aumid_wide() -> Vec<u16> {
-    APP_USER_MODEL_ID
+    let wide: Vec<u16> = APP_USER_MODEL_ID
         .encode_utf16()
         .chain(std::iter::once(0))
-        .collect()
+        .collect();
+    debug_assert!(wide.len() <= APP_USER_MODEL_ID_LIMIT_UTF16);
+    wide
 }
 
 /// v0.2.666：必须在创建任何窗口 / 托盘图标之前调用（main 第一条语句）。
@@ -47,6 +52,10 @@ fn aumid_wide() -> Vec<u16> {
 fn set_app_user_model_id() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let wide = aumid_wide();
+    // v0.2.668：超长直接跳过，避免必然失败的 Shell 调用。
+    if wide.len() > APP_USER_MODEL_ID_LIMIT_UTF16 {
+        return;
+    }
     // HRESULT < 0 表示失败：此时不阻塞启动，窗口仍会回退到 with_icon / exe 资源图标。
     let _hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
 }
@@ -610,6 +619,15 @@ mod tests {
         assert!(APP_USER_MODEL_ID
             .bytes()
             .all(|b| b.is_ascii_graphic() && b != b'"'));
+    }
+
+    #[test]
+    fn v668_aumid_fits_shell_limit_and_has_no_blank() {
+        let w = aumid_wide();
+        assert!(w.len() <= APP_USER_MODEL_ID_LIMIT_UTF16);
+        assert_eq!(w.len(), APP_USER_MODEL_ID.encode_utf16().count() + 1);
+        assert!(!APP_USER_MODEL_ID.is_empty());
+        assert!(!APP_USER_MODEL_ID.chars().any(|c| c.is_whitespace() || c.is_control()));
     }
 
     #[test]

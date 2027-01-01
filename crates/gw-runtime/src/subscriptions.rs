@@ -840,6 +840,11 @@ impl SubStore {
                 if acct.refresh_fails == 0 {
                     acct.refresh_fails = existing.refresh_fails;
                 }
+                // v0.2.668：新值未携带冷却（默认 0）时保留旧冷却，避免重复导入/局部更新
+                // 把请求失败写入的冷却时间抹掉（与 apply_upsert 文档的「继承 cooldown_until」一致）。
+                if acct.cooldown_until == 0 {
+                    acct.cooldown_until = existing.cooldown_until;
+                }
                 if acct.expires_at.is_none() {
                     acct.expires_at = existing.expires_at;
                 }
@@ -5603,5 +5608,62 @@ mod tests {
         assert_eq!(stale.access_token, "new-tok-123456");
         assert_eq!(stale.expires_at, Some(fresh_exp));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v668_apply_upsert_preserves_cooldown_on_partial_merge_but_clears_on_login() {
+        let mut data = SubStoreFile::default();
+        let first = SubAccount {
+            id: "acc-cool".into(),
+            label: "cool@example.com".into(),
+            user_id: Some("UID-COOL".into()),
+            access_token: "t1".into(),
+            cooldown_until: 12_345,
+            needs_relogin: true,
+            relogin_reason: Some("old".into()),
+            refresh_fails: 2,
+            ..Default::default()
+        };
+        SubStore::apply_upsert(&mut data, "gemini", first, true);
+
+        // 局部更新（renewed_at 缺省、cooldown_until 默认 0）：保留旧冷却与错误态。
+        let partial = SubAccount {
+            label: "cool@example.com".into(),
+            access_token: "t2".into(),
+            ..Default::default()
+        };
+        let merged = SubStore::apply_upsert(&mut data, "gemini", partial, false);
+        assert_eq!(merged.id, "acc-cool");
+        assert_eq!(merged.cooldown_until, 12_345);
+        assert!(merged.needs_relogin);
+        assert_eq!(merged.refresh_fails, 2);
+        assert_eq!(merged.user_id.as_deref(), Some("UID-COOL"));
+
+        // 非默认冷却显式传入时仍以新值为准。
+        let override_cool = SubAccount {
+            label: "cool@example.com".into(),
+            access_token: "t2b".into(),
+            cooldown_until: 99_999,
+            ..Default::default()
+        };
+        let merged2 = SubStore::apply_upsert(&mut data, "gemini", override_cool, false);
+        assert_eq!(merged2.cooldown_until, 99_999);
+
+        // 登录/刷新成功写回（renewed_at 非默认）：清掉旧冷却与重登标记。
+        let relogin = SubAccount {
+            label: "cool@example.com".into(),
+            access_token: "t3".into(),
+            renewed_at: Some(2_000),
+            expires_at: Some(5_600),
+            ..Default::default()
+        };
+        let merged3 = SubStore::apply_upsert(&mut data, "gemini", relogin, false);
+        assert_eq!(merged3.id, "acc-cool");
+        assert_eq!(merged3.cooldown_until, 0);
+        assert!(!merged3.needs_relogin);
+        assert!(merged3.relogin_reason.is_none());
+        assert_eq!(merged3.refresh_fails, 0);
+        assert_eq!(merged3.user_id.as_deref(), Some("UID-COOL"));
+        assert_eq!(data.providers["gemini"].accounts.len(), 1);
     }
 }

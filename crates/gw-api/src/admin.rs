@@ -4287,6 +4287,41 @@ fn v667_last_run_is_today(last_run: &str, today: &str) -> bool {
     last_run.get(..10) == Some(today)
 }
 
+/// v0.2.668：单站失败是否值得外层重试。
+/// - 验证码 / 无望站不重试；
+/// - 含「登录失败」的消息只重试限流类（`登录失败(http429)` 等），凭据错/纯登录失败/网络失败不重试；
+/// - 其它消息沿用 `checkin::is_transient`（429/Too Many/超时等）。
+fn v668_checkin_retry_eligible(msg: &str) -> bool {
+    if gw_runtime::checkin::is_captcha(msg) || gw_runtime::checkin::is_hopeless(msg) {
+        return false;
+    }
+    if msg.contains("登录失败") {
+        return gw_runtime::checkin::is_rate_limit(msg);
+    }
+    gw_runtime::checkin::is_transient(msg)
+}
+
+/// v0.2.668：签到外层重试退避毫秒（round 0/1）：限流类 5s / 15s，其它瞬态沿用 1.2s / 3s。
+fn v668_checkin_retry_backoff_ms(round: usize, rate_limited: bool) -> u64 {
+    match (rate_limited, round) {
+        (true, 0) => 5_000,
+        (true, _) => 15_000,
+        (false, 0) => 1_200,
+        (false, _) => 3_000,
+    }
+}
+
+/// v0.2.668：重试批次并发宽度：限流类压到最多 2 并保持 v610 的 [1,4] 钳位，避免同一时机
+/// 多站齐发再次撞 429；其它瞬态沿用 `v610_checkin_retry_width`。
+fn v668_checkin_retry_width(concurrency: usize, rate_limited: bool) -> usize {
+    let base = v610_checkin_retry_width(concurrency);
+    if rate_limited {
+        base.min(2)
+    } else {
+        base
+    }
+}
+
 /// 与 [`run_checkin`] 相同，但可选 `limit` 分片上限（与 Python `run_all(limit=...)`
 /// 同口径：按 `(last_run, name)` 最久未跑优先排序，只取前 `limit` 站）。
 /// 每日自动轮用它做"分片推进"，避免整轮 1500s 被截断导致尾巴站永远轮不到。
@@ -4501,18 +4536,15 @@ pub async fn run_checkin_limited(
         }
     }
     // 单站点失败重试（带退避）：只对瞬态失败补两次，验证码 / 永久拒绝 / 凭据错不重试。
+    // v0.2.668：`登录失败(http429)` 等限流类此前因含「登录失败」被整体排除，完全不重试；
+    // 现在按 `v668_checkin_retry_eligible` 放行限流类并使用更长退避（5s/15s）+ 最多 2 并发。
     let mut retried = 0usize;
     if !dry && !truncated {
         for round in 0..2usize {
             let retry_names: Vec<String> = results
                 .iter()
                 .filter(|(_, r)| !r.ok)
-                .filter(|(_, r)| {
-                    !gw_runtime::checkin::is_captcha(&r.message)
-                        && !gw_runtime::checkin::is_hopeless(&r.message)
-                        && !r.message.contains("登录失败")
-                        && gw_runtime::checkin::is_transient(&r.message)
-                })
+                .filter(|(_, r)| v668_checkin_retry_eligible(&r.message))
                 .map(|(n, _)| n.clone())
                 .collect();
             if retry_names.is_empty() {
@@ -4526,17 +4558,21 @@ pub async fn run_checkin_limited(
             if retry_sites.is_empty() {
                 break;
             }
+            let rate_limited = results.iter().any(|(n, r)| {
+                !r.ok
+                    && retry_names.iter().any(|x| x == n)
+                    && gw_runtime::checkin::is_rate_limit(&r.message)
+            });
             retried += retry_sites.len();
-            tokio::time::sleep(std::time::Duration::from_millis(if round == 0 {
-                1200
-            } else {
-                3000
-            }))
+            tokio::time::sleep(std::time::Duration::from_millis(
+                v668_checkin_retry_backoff_ms(round, rate_limited),
+            ))
             .await;
             let again = match eng.as_ref() {
                 Some(eng) => {
-                    // v0.2.610：重试并发宽度钳位走纯函数 v610_checkin_retry_width（逐位一致）。
-                    let width_retry = v610_checkin_retry_width(concurrency);
+                    // v0.2.610：重试并发宽度钳位走纯函数 v610_checkin_retry_width（逐位一致）；
+                    // v0.2.668：限流类再压到最多 2 并发（v668_checkin_retry_width）。
+                    let width_retry = v668_checkin_retry_width(concurrency, rate_limited);
                     let mut out: Vec<(String, gw_runtime::checkin::CheckinResult)> =
                         Vec::with_capacity(retry_sites.len());
                     for chunk in retry_sites.chunks(width_retry) {
@@ -12808,5 +12844,72 @@ mod v661_tests {
         // 空 Cookie / 空 sessionid 明确报错。
         assert!(gw_runtime::extra_providers::doubao_import_cookie_string("  ", None).is_err());
         assert!(gw_runtime::extra_providers::doubao_import_cookie_string("sessionid=; sid=1", None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v668_tests {
+    use super::{
+        v610_checkin_retry_width, v668_checkin_retry_backoff_ms, v668_checkin_retry_eligible,
+        v668_checkin_retry_width,
+    };
+
+    #[test]
+    fn v668_retry_policy_handles_rate_limit_with_longer_backoff_and_lower_width() {
+        // 限流登录失败（429/409/Too Many）放行重试
+        for m in [
+            "登录失败(http429)",
+            "登录失败(http429 Too Many Requests)",
+            "登录失败(http409 Conflict)",
+            "登录失败(http429); 登录失败(http429); 登录失败(http429)",
+            "HTTP 429",
+            "Too Many Requests",
+            "AUTH_SESSION_LIMIT",
+        ] {
+            assert!(v668_checkin_retry_eligible(m), "eligible: {m}");
+        }
+        // 凭据错/纯登录失败/网络失败/验证码/无望站不重试
+        for m in [
+            "登录失败",
+            "登录失败(http200 Username or password is incorrect, or user has been banned)",
+            "登录失败(http401 Unauthorized)",
+            "登录失败(net 域名不可达且无 cffi 通道, 跳过真登录)",
+            "登录失败(net timed out)",
+            "请完成人机验证",
+            "Turnstile token 为空",
+            "HTTP 404 Not Found",
+            "签到功能未启用",
+        ] {
+            assert!(!v668_checkin_retry_eligible(m), "not eligible: {m}");
+        }
+        // 普通瞬态仍沿用旧重试
+        assert!(v668_checkin_retry_eligible("复用会话失效"));
+        assert!(!v668_checkin_retry_eligible("上游异常"));
+        assert!(!v668_checkin_retry_eligible(""));
+
+        // 退避：限流 5s/15s，其它 1.2s/3s；更高 round 维持第二档上限
+        assert_eq!(v668_checkin_retry_backoff_ms(0, true), 5_000);
+        assert_eq!(v668_checkin_retry_backoff_ms(1, true), 15_000);
+        assert_eq!(v668_checkin_retry_backoff_ms(2, true), 15_000);
+        assert_eq!(v668_checkin_retry_backoff_ms(0, false), 1_200);
+        assert_eq!(v668_checkin_retry_backoff_ms(1, false), 3_000);
+        assert_eq!(v668_checkin_retry_backoff_ms(usize::MAX, false), 3_000);
+
+        // 并发宽度：限流最多 2（且仍走 v610 的 1..=4 钳位），其它沿用 v610
+        for c in [0usize, 1, 2, 3, 4, 8, 32, usize::MAX] {
+            assert_eq!(
+                v668_checkin_retry_width(c, false),
+                v610_checkin_retry_width(c),
+                "c={c}"
+            );
+            let w = v668_checkin_retry_width(c, true);
+            assert_eq!(w, v610_checkin_retry_width(c).min(2), "c={c}");
+            assert!((1..=2).contains(&w), "c={c} w={w}");
+        }
+        assert_eq!(v668_checkin_retry_width(0, true), 1);
+        assert_eq!(v668_checkin_retry_width(1, true), 1);
+        assert_eq!(v668_checkin_retry_width(4, true), 2);
+        assert_eq!(v668_checkin_retry_width(32, true), 2);
+        assert_eq!(v668_checkin_retry_width(8, false), 4);
     }
 }

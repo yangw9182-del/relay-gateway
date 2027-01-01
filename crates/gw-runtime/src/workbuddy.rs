@@ -360,8 +360,23 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
     let code = v666_wb_code(v);
     let msg = v666_wb_message(v);
     let lower = msg.to_ascii_lowercase();
+    let err_field = v
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let err_lower = err_field.to_ascii_lowercase();
     let pending_status = (200..300).contains(&status) || status == 404;
-    if pending_status {
+    // v0.2.668：显式致命业务码/错误字段优先于 pending 文案判定，
+    // 避免如 `code=12153` 且文案含「未授权」时被当成仍在等待扫码而吞掉错误。
+    let fatal_early = matches!(code, Some(12153))
+        || matches!(
+            err_lower.as_str(),
+            "invalid_grant" | "invalid_token" | "access_denied" | "expired_token"
+        )
+        || (status < 500 && v666_wb_refresh_is_fatal(None, &msg));
+    if pending_status && !fatal_early {
         for pending in [
             "pending",
             "waiting",
@@ -379,27 +394,13 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
             }
         }
     }
-    let err_field = v
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
     let status_bad = !(200..300).contains(&status);
     let code_bad = code.is_some_and(|c| c != 0 && c != 200);
     let explicit = code_bad || !err_field.is_empty() || !msg.is_empty() || status >= 500 || status == 401 || status == 403;
     if !explicit {
         return None;
     }
-    let fatal = matches!(code, Some(12153))
-        || (status < 500
-            && (v666_wb_refresh_is_fatal(None, &msg)
-                || matches!(
-                    err_field.to_ascii_lowercase().as_str(),
-                    "invalid_grant" | "invalid_token" | "access_denied" | "expired_token"
-                )))
-        || status == 401
-        || status == 403;
+    let fatal = fatal_early || status == 401 || status == 403;
     let tag = if fatal { "fatal" } else { "retryable" };
     let detail = if !msg.is_empty() {
         msg
@@ -1407,5 +1408,19 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         assert!(!chat.iter().any(|(k, _)| k.contains("refresh")));
         assert!(!chat.iter().any(|(k, _)| k.starts_with("sec-ch-ua")));
         assert_eq!(kv(&chat, "user-agent").as_deref(), Some(WorkBuddyRegion::Cn.user_agent()));
+
+        // v0.2.668：显式致命业务码 / error 字段优先于 pending 文案，不被当成仍在等待扫码而吞掉。
+        let e = v666_wb_poll_error(200, &json!({"code": 12153, "message": "未授权，请重新登录"}))
+            .expect("fatal business code must not be swallowed as pending");
+        assert!(e.contains("[fatal]") && e.contains("12153"), "{e}");
+        let e = v666_wb_poll_error(
+            200,
+            &json!({"error": "access_denied", "message": "等待用户确认"}),
+        )
+        .expect("access_denied must not be swallowed as pending");
+        assert!(e.contains("[fatal]") && e.contains("等待用户确认"), "{e}");
+        // 普通 pending（无致命信号）仍返回 None，不影响继续轮询。
+        assert!(v666_wb_poll_error(200, &json!({"code": 0, "message": "等待扫码"})).is_none());
+        assert!(v666_wb_poll_error(404, &json!({"message": "未授权"})).is_none());
     }
 }

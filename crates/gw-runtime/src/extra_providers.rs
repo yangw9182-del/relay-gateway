@@ -708,6 +708,35 @@ pub async fn qoder_poll_device_flow(
     Ok(Some((tok, rt, exp, uid, label)))
 }
 
+/// v0.2.668：Qoder 刷新 / PAT 换票失败结构化分类。
+/// - `status == 0`（网络/响应解析等无明确 HTTP 状态）与 429/5xx 一律 `[retryable]`，
+///   即使响应体回显 `invalid_grant` 也不误标需重新登录；
+/// - 401/403 或 4xx（非 429）且响应体含 refresh token 失效关键词时 `[fatal]`；
+/// - 其余 4xx `[retryable]`。文本裁剪到 240 字符，避免把整段异常回包写进账号状态。
+pub(crate) fn v668_qoder_refresh_error(status: u16, op: &str, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let body_fatal = [
+        "invalid_grant",
+        "invalid_token",
+        "invalid refresh token",
+        "refresh token invalid",
+        "refresh_token invalid",
+        "refresh token expired",
+        "refresh_token expired",
+        "revoked",
+        "access_denied",
+        "已失效",
+        "已过期",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let transient_status = status == 0 || status == 429 || (500..600).contains(&status);
+    let fatal = !transient_status && (status == 401 || status == 403 || body_fatal);
+    let tag = if fatal { "fatal" } else { "retryable" };
+    let clipped: String = detail.trim().chars().take(240).collect();
+    format!("Qoder {op} 失败 (status={status}, [{tag}]): {clipped}")
+}
+
 pub async fn qoder_refresh_with_rt(
     client: &Client,
     refresh_or_pat: &str,
@@ -726,15 +755,18 @@ pub async fn qoder_refresh_with_rt(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("Qoder PAT 换取令牌失败: {e}"))?;
+            .map_err(|e| v668_qoder_refresh_error(0, "PAT 换取令牌", &e.to_string()))?;
         let st = resp.status();
-        let v: Value = resp.json().await.map_err(|e| format!("Qoder PAT 解析失败 ({st}): {e}"))?;
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| v668_qoder_refresh_error(st.as_u16(), "PAT 解析", &e.to_string()))?;
         let tok = v
             .get("token")
             .or_else(|| v.get("access_token"))
             .or_else(|| v.get("device_token"))
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("Qoder PAT 换票失败 ({st}): {v}"))?
+            .ok_or_else(|| v668_qoder_refresh_error(st.as_u16(), "PAT 换票", &v.to_string()))?
             .to_string();
         // v0.2.666：上游未给过期时间时保守回落 3600s（旧值 86_000s 过长）。
         let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
@@ -752,16 +784,19 @@ pub async fn qoder_refresh_with_rt(
         .json(&json!({ "refresh_token": refresh_or_pat }))
         .send()
         .await
-        .map_err(|e| format!("Qoder 刷新失败: {e}"))?;
+        .map_err(|e| v668_qoder_refresh_error(0, "刷新", &e.to_string()))?;
     let st = resp.status();
-    let v: Value = resp.json().await.map_err(|e| format!("Qoder 刷新解析失败 ({st}): {e}"))?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| v668_qoder_refresh_error(st.as_u16(), "刷新解析", &e.to_string()))?;
     // 真实响应：{device_token, refresh_token, token_type, expires_at(RFC3339), ...}
     let tok = v
         .get("token")
         .or_else(|| v.get("access_token"))
         .or_else(|| v.get("device_token"))
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("Qoder 刷新失败 ({st}): {v}"))?
+        .ok_or_else(|| v668_qoder_refresh_error(st.as_u16(), "刷新", &v.to_string()))?
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
     // v0.2.666：刷新响应缺失过期时间时保守回落 3600s，避免 expires_at 永久为空。
@@ -2883,5 +2918,40 @@ mod qoder_err_tests {
         );
         // import 助手与 quota/checkin 共用同一归一校验：缺 sessionid 直接报错。
         assert!(doubao_import_cookie_string("sid_guard=xyz", None).is_err());
+    }
+
+    #[test]
+    fn v668_qoder_refresh_error_classifies_fatal_and_retryable() {
+        // 网络/解析错误（status=0）、5xx、429 一律 retryable，即使正文回显 invalid_grant。
+        for (st, body) in [
+            (0u16, "connection reset invalid_grant"),
+            (502, "{\"error\":\"invalid_grant\"}"),
+            (500, "refresh_token invalid"),
+            (429, "invalid_token too many requests"),
+        ] {
+            let e = v668_qoder_refresh_error(st, "刷新", body);
+            assert!(e.contains("[retryable]"), "st={st} e={e}");
+            assert!(!e.contains("[fatal]"), "st={st} e={e}");
+        }
+        // 401/403 与 4xx 的 refresh token 失效关键词 -> fatal。
+        for (st, body) in [
+            (401u16, ""),
+            (403, "forbidden"),
+            (400, "{\"error\":\"invalid_grant\"}"),
+            (400, "invalid refresh token"),
+            (422, "refresh_token 已失效"),
+            (200, "{\"code\":\"access_denied\"}"),
+        ] {
+            let e = v668_qoder_refresh_error(st, "刷新", body);
+            assert!(e.contains("[fatal]"), "st={st} e={e}");
+        }
+        // 其他普通 4xx 不误标 fatal。
+        let e = v668_qoder_refresh_error(400, "PAT 换票", "{\"error\":\"invalid_request\"}");
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+        assert!(e.contains("PAT 换票") && e.contains("status=400"), "{e}");
+        // 超长正文裁剪到 240 字符以内。
+        let long = "x".repeat(1000);
+        let e = v668_qoder_refresh_error(400, "刷新", &long);
+        assert!(e.chars().count() < 300, "len={}", e.chars().count());
     }
 }
