@@ -495,7 +495,7 @@ impl ProviderHost {
                 "hasUsage": p.get("hasUsage"),
                 "hasCheckin": p.get("hasCheckin"),
                 "enabled": st.map(|s| s.enabled).unwrap_or(true),
-                "signed_in": auth.is_some(),
+                "signed_in": v657_provider_signed_in(auth.as_ref()),
                 "account": auth_view(auth.as_ref()),
                 "auth": auth,
             }));
@@ -988,6 +988,13 @@ pub fn v656_checkin_due(next_at: Option<u64>, now: u64) -> bool {
     }
 }
 
+/// v0.2.657：provider 视图里的 `signed_in` 标记判定（纯函数）：
+/// `auth` 为 `Some`（含空对象 / 任意 JSON 值）即视为已登录，`None` 为未登录。
+/// 与旧内联式 `auth.is_some()` 逐位一致，纯 Option 判定，无算术、无溢出、无 panic。
+pub fn v657_provider_signed_in(auth: Option<&Value>) -> bool {
+    auth.is_some()
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1223,6 +1230,23 @@ mod tests {
                 let old = next.map(|n| n <= now).unwrap_or(true);
                 assert_eq!(v656_checkin_due(next, now), old, "now={now} next={next:?}");
             }
+        }
+    }
+
+    // ---- v0.2.657：provider 视图 signed_in 标记判定纯函数 ----
+    #[test]
+    fn v657_provider_signed_in_branches() {
+        // 有 auth（任意 JSON 值，含空对象 / null 值 / 空串）都算已登录。
+        assert!(v657_provider_signed_in(Some(&json!({"type": "api"}))));
+        assert!(v657_provider_signed_in(Some(&json!({}))));
+        assert!(v657_provider_signed_in(Some(&Value::Null)));
+        assert!(v657_provider_signed_in(Some(&json!(""))));
+        // 无 auth → 未登录。
+        assert!(!v657_provider_signed_in(None));
+        // 与旧内联式 auth.is_some() 逐值一致。
+        let cases = [None, Some(json!({})), Some(json!(null)), Some(json!("x"))];
+        for auth in &cases {
+            assert_eq!(v657_provider_signed_in(auth.as_ref()), auth.is_some());
         }
     }
 }

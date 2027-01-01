@@ -1482,7 +1482,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             let badge_r = Rect::from_min_size(Pos2::new(badge_x, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
             pt::glow(p, badge_r, 6, Tone::Rose.c500(), v637_fail_icon_fill_a(dark), 6);
             pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), v655_fail_badge_shadow_a(dark)));
-            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
+            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), v657_fail_badge_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
             pt::top_hl(p, badge_r, 6, dark, 0.95);
             p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), tone_ink(col, Tone::Rose));
             pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.14 } else { 0.085 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.32 } else { 0.24 })));
@@ -1672,9 +1672,9 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let fr = Rect::from_min_size(track.min, Vec2::new(fw, track.height()));
             let gcol = if failing > 0.0 { Tone::Amber.c500() } else { Tone::Green.c500() };
             if frac >= 0.999 {
-                pt::glow(p, fr, 3, gcol, if dark { 0.36 } else { 0.24 }, 6);
+                pt::glow(p, fr, 3, gcol, v657_ck_bar_done_glow_a(dark), 6);
             }
-            p.rect_filled(fr, CornerRadius::same(3), pt::a(gcol, if dark { 0.78 } else { 0.84 }));
+            p.rect_filled(fr, CornerRadius::same(3), pt::a(gcol, v657_ck_bar_fill_a(dark)));
             pt::grad_rect_v(p, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, if dark { 0.20 } else { 0.34 }), Color32::TRANSPARENT);
             if fw > 4.0 {
                 let hx = fr.max.x - 1.5;
@@ -3956,6 +3956,27 @@ fn v655_fail_badge_shadow_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f14_7ae1；dark=false → 0x3f00_0000）。入参仅 bool，无非有限输入。
 fn v655_ck_bar_track_ring_a(dark: bool) -> f32 {
     if dark { 0.58_f32 } else { 0.50_f32 }
+}
+
+/// v0.2.657：最近调用（calls）失败徽章淡染底玫瑰 alpha（f32，作为 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.18 / 浅色 0.11 常量（无缓动），按旧内联 `if dark { 0.18 } else { 0.11 }` 逐位一致
+/// （to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3de1_47ae）。入参仅 bool，无非有限输入。
+pub fn v657_fail_badge_fill_a(dark: bool) -> f32 {
+    if dark { 0.18_f32 } else { 0.11_f32 }
+}
+
+/// v0.2.657：签到概览脚注进度条全部签完时语义色柔光 alpha（f32，作为 `pt::glow(p, fr, 3, gcol, ..., 6)` 的 alpha 入参，1 处调用）——
+/// 深色 0.36 / 浅色 0.24 常量（无缓动），按旧内联 `if dark { 0.36 } else { 0.24 }` 逐位一致
+/// （to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e75_c28f）。入参仅 bool，无非有限输入。
+pub fn v657_ck_bar_done_glow_a(dark: bool) -> f32 {
+    if dark { 0.36_f32 } else { 0.24_f32 }
+}
+
+/// v0.2.657：签到概览脚注进度条填充语义色 alpha（f32，作为 `pt::a(gcol, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.78 / 浅色 0.84 常量（无缓动），按旧内联 `if dark { 0.78 } else { 0.84 }` 逐位一致
+/// （to_bits：dark=true → 0x3f47_ae14；dark=false → 0x3f57_0a3d）。入参仅 bool，无非有限输入。
+pub fn v657_ck_bar_fill_a(dark: bool) -> f32 {
+    if dark { 0.78_f32 } else { 0.84_f32 }
 }
 
 #[cfg(test)]
@@ -8106,5 +8127,83 @@ mod tests {
             assert_eq!(v655_ck_bar_track_ring_a(false).to_bits(), 0x3f00_0000);
         }
         assert!(v655_ck_bar_track_ring_a(true).to_bits() != v655_ck_bar_track_ring_a(false).to_bits());
+    }
+
+    #[test]
+    fn v657_fail_badge_fill_a_branches() {
+        use super::v657_fail_badge_fill_a;
+        assert_eq!(v657_fail_badge_fill_a(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v657_fail_badge_fill_a(false).to_bits(), 0x3de1_47ae);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.18 } else { 0.11 };
+            assert_eq!(v657_fail_badge_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v657_fail_badge_fill_a(true).min(v657_fail_badge_fill_a(false));
+        let hi = v657_fail_badge_fill_a(true).max(v657_fail_badge_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v657_fail_badge_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v657_fail_badge_fill_a(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v657_fail_badge_fill_a(false).to_bits(), 0x3de1_47ae);
+        }
+        assert!(v657_fail_badge_fill_a(true).to_bits() != v657_fail_badge_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v657_ck_bar_done_glow_a_branches() {
+        use super::v657_ck_bar_done_glow_a;
+        assert_eq!(v657_ck_bar_done_glow_a(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v657_ck_bar_done_glow_a(false).to_bits(), 0x3e75_c28f);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.36 } else { 0.24 };
+            assert_eq!(v657_ck_bar_done_glow_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v657_ck_bar_done_glow_a(true).min(v657_ck_bar_done_glow_a(false));
+        let hi = v657_ck_bar_done_glow_a(true).max(v657_ck_bar_done_glow_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v657_ck_bar_done_glow_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v657_ck_bar_done_glow_a(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v657_ck_bar_done_glow_a(false).to_bits(), 0x3e75_c28f);
+        }
+        assert!(v657_ck_bar_done_glow_a(true).to_bits() != v657_ck_bar_done_glow_a(false).to_bits());
+    }
+
+    #[test]
+    fn v657_ck_bar_fill_a_branches() {
+        use super::v657_ck_bar_fill_a;
+        assert_eq!(v657_ck_bar_fill_a(true).to_bits(), 0x3f47_ae14);
+        assert_eq!(v657_ck_bar_fill_a(false).to_bits(), 0x3f57_0a3d);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.78 } else { 0.84 };
+            assert_eq!(v657_ck_bar_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v657_ck_bar_fill_a(true).min(v657_ck_bar_fill_a(false));
+        let hi = v657_ck_bar_fill_a(true).max(v657_ck_bar_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v657_ck_bar_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v657_ck_bar_fill_a(true).to_bits(), 0x3f47_ae14);
+            assert_eq!(v657_ck_bar_fill_a(false).to_bits(), 0x3f57_0a3d);
+        }
+        assert!(v657_ck_bar_fill_a(true).to_bits() != v657_ck_bar_fill_a(false).to_bits());
     }
 }

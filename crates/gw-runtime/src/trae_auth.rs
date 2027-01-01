@@ -143,6 +143,18 @@ pub fn v655_token_len_acceptable(tok: &str) -> bool {
     tok.len() > 20
 }
 
+/// v0.2.657：Trae 聊天请求 `max_tokens` 缺省回落值（纯函数）。
+///
+/// 旧内联式 `.and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(4096)`：
+/// `Some(n)` 且 `n > 0` 原值返回；`None` / `Some(0)` / 负数无法转 u64 一律回落 4096。
+/// 纯 u64 比较，无溢出、无 panic，行为与旧内联逐位一致。
+pub fn v657_trae_chat_max_tokens(raw: Option<u64>) -> u64 {
+    match raw {
+        Some(n) if n > 0 => n,
+        _ => 4096,
+    }
+}
+
 pub fn random_hex(len: usize) -> String {
     use p256::elliptic_curve::rand_core::RngCore as _;
     let mut bytes = vec![0u8; len.div_ceil(2)];
@@ -885,12 +897,11 @@ pub fn prepare_trae_chat_request_ext(
         }
     }
 
-    let max_tokens = obj
-        .get("max_tokens")
-        .or_else(|| obj.get("max_completion_tokens"))
-        .and_then(|v| v.as_u64())
-        .filter(|&n| n > 0)
-        .unwrap_or(4096);
+    let max_tokens = v657_trae_chat_max_tokens(
+        obj.get("max_tokens")
+            .or_else(|| obj.get("max_completion_tokens"))
+            .and_then(|v| v.as_u64()),
+    );
 
     let first_user = obj
         .get("messages")
@@ -3720,5 +3731,24 @@ mod tests {
         let huge = "z".repeat(100_000);
         assert!(v655_token_len_acceptable(&huge));
         assert_eq!(v655_token_len_acceptable(&huge), huge.len() > 20);
+    }
+
+    // ---- v0.2.657：Trae 聊天 max_tokens 缺省回落纯函数 ----
+    #[test]
+    fn v657_trae_chat_max_tokens_branches() {
+        // 缺省 / 0 / 无有效值 → 4096。
+        assert_eq!(v657_trae_chat_max_tokens(None), 4096);
+        assert_eq!(v657_trae_chat_max_tokens(Some(0)), 4096);
+        // 正整数原值返回（含 1 / 321 / 7 / 极大）。
+        assert_eq!(v657_trae_chat_max_tokens(Some(1)), 1);
+        assert_eq!(v657_trae_chat_max_tokens(Some(7)), 7);
+        assert_eq!(v657_trae_chat_max_tokens(Some(321)), 321);
+        assert_eq!(v657_trae_chat_max_tokens(Some(4096)), 4096);
+        assert_eq!(v657_trae_chat_max_tokens(Some(u64::MAX)), u64::MAX);
+        // 与旧内联链 .filter(|&n| n > 0).unwrap_or(4096) 逐值一致。
+        for raw in [None, Some(0u64), Some(1), Some(7), Some(321), Some(4096), Some(u64::MAX)] {
+            let old = raw.filter(|&n| n > 0).unwrap_or(4096);
+            assert_eq!(v657_trae_chat_max_tokens(raw), old, "raw={raw:?}");
+        }
     }
 }

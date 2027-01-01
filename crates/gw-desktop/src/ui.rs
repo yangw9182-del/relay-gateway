@@ -1308,7 +1308,7 @@ impl NativeApp {
                                 offset: [0, 1],
                                 blur: 3,
                                 spread: 0,
-                                color: col.shadow_ink(if col.dark { 26 } else { 8 }),
+                                color: col.shadow_ink(v657_chip_shadow_ink_u8(col.dark)),
                             })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1352,7 +1352,7 @@ impl NativeApp {
                                 if idx < chips.len() {
                                     let (ms, mshow, elided) = (&chips[idx].0, &chips[idx].1, chips[idx].2);
                                     let chip = egui::Frame::new()
-                                        .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
+                                        .fill(pt::a(info, v657_info_chip_fill_a(col.dark)))
                                         .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
                                         .corner_radius(CornerRadius::same(7))
                                         .inner_margin(Margin::symmetric(7, 2))
@@ -5110,7 +5110,7 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
                     let ic_c = ir.center();
                     let ip = ui.painter();
-                    ip.circle_filled(ic_c, v653_empty_halo_r(dark), pt::a(col.accent, if dark { 0.10 } else { 0.07 }));
+                    ip.circle_filled(ic_c, v653_empty_halo_r(dark), pt::a(col.accent, v657_empty_halo_fill_a(dark)));
                     ip.circle_filled(ic_c, 16.0, col.elevated);
                     ip.circle_stroke(ic_c, 16.0, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.22)));
                     ip.hline(egui::Rangef::new(ic_c.x - 8.0, ic_c.x + 8.0), ic_c.y - 14.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 150 })));
@@ -7961,7 +7961,7 @@ impl NativeApp {
                                     let (ms, mshow, elided) = (&chips[idx].0, &chips[idx].1, chips[idx].2);
                                     // v0.2.444：模型芯片统一为圆角 7 + 微投影 + 顶部高光 + 悬停内描边。
                                     let chip = egui::Frame::new()
-                                        .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
+                                        .fill(pt::a(info, v657_info_chip_fill_a(col.dark)))
                                         .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
                                         .corner_radius(CornerRadius::same(7))
                                         .inner_margin(Margin::symmetric(7, 2))
@@ -11444,7 +11444,7 @@ impl NativeApp {
                             offset: [0, 1],
                             blur: 4,
                             spread: 0,
-                            color: col.shadow_ink(if col.dark { 26 } else { 8 }),
+                            color: col.shadow_ink(v657_chip_shadow_ink_u8(col.dark)),
                         })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -13173,7 +13173,7 @@ impl NativeApp {
                     offset: [0, 1],
                     blur: 4,
                     spread: 0,
-                    color: col.shadow_ink(if col.dark { 26 } else { 8 }),
+                    color: col.shadow_ink(v657_chip_shadow_ink_u8(col.dark)),
                 })
                 .show(ui, |ui| {
                 nk_slot = Some(ui.painter().add(egui::Shape::Noop));
@@ -13622,6 +13622,27 @@ fn v655_toast_icon_tint_mix_f(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e19_999a）。入参仅 bool，无非有限输入。
 fn v655_chip_dot_fill_a(dark: bool) -> f32 {
     if dark { 0.22_f32 } else { 0.15_f32 }
+}
+
+/// v0.2.657：账号信息行淡底面板与模型芯片微投影落影墨 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，3 处调用）——
+/// 深色 26 / 浅色 8 常量（无缓动），按旧内联 `if col.dark { 26 } else { 8 }` 逐值一致
+/// （u8：dark=true → 26；dark=false → 8）。入参仅 bool，无非有限输入。
+pub fn v657_chip_shadow_ink_u8(dark: bool) -> u8 {
+    if dark { 26 } else { 8 }
+}
+
+/// v0.2.657：信息 / 模型芯片语义色淡染底 alpha（f32，作为 `pt::a(info, ...)` 的 alpha 入参，2 处调用）——
+/// 深色 0.15 / 浅色 0.085 常量（无缓动），按旧内联 `if col.dark { 0.15 } else { 0.085 }` 逐位一致
+/// （to_bits：dark=true → 0x3e19_999a；dark=false → 0x3dae_147b）。入参仅 bool，无非有限输入。
+pub fn v657_info_chip_fill_a(dark: bool) -> f32 {
+    if dark { 0.15_f32 } else { 0.085_f32 }
+}
+
+/// v0.2.657：空态光环外圈强调色淡染 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.10 / 浅色 0.07 常量（无缓动），按旧内联 `if dark { 0.10 } else { 0.07 }` 逐位一致
+/// （to_bits：dark=true → 0x3dcc_cccd；dark=false → 0x3d8f_5c29）。入参仅 bool，无非有限输入。
+pub fn v657_empty_halo_fill_a(dark: bool) -> f32 {
+    if dark { 0.10_f32 } else { 0.07_f32 }
 }
 
 #[cfg(test)]
@@ -18058,5 +18079,84 @@ mod tests {
             assert_eq!(v655_chip_dot_fill_a(false).to_bits(), 0x3e19_999a);
         }
         assert!(v655_chip_dot_fill_a(true).to_bits() != v655_chip_dot_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v657_chip_shadow_ink_u8_branches() {
+        use super::v657_chip_shadow_ink_u8;
+        assert_eq!(v657_chip_shadow_ink_u8(true), 26);
+        assert_eq!(v657_chip_shadow_ink_u8(false), 8);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 26 } else { 8 };
+            assert_eq!(v657_chip_shadow_ink_u8(dark), old);
+        }
+        let lo = v657_chip_shadow_ink_u8(false).min(v657_chip_shadow_ink_u8(true));
+        let hi = v657_chip_shadow_ink_u8(false).max(v657_chip_shadow_ink_u8(true));
+        assert!(lo == 8 && hi == 26 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v657_chip_shadow_ink_u8(dark);
+            assert!(v >= 1 && v <= 120);
+            assert!(v >= lo && v <= hi);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v657_chip_shadow_ink_u8(true), 26);
+            assert_eq!(v657_chip_shadow_ink_u8(false), 8);
+        }
+        assert!(v657_chip_shadow_ink_u8(true) != v657_chip_shadow_ink_u8(false));
+        // 边界：u8 饱和语义下深浅均远低于 255，不与 255 混淆。
+        assert!(v657_chip_shadow_ink_u8(true) < u8::MAX && v657_chip_shadow_ink_u8(false) < u8::MAX);
+    }
+
+    #[test]
+    fn v657_info_chip_fill_a_branches() {
+        use super::v657_info_chip_fill_a;
+        assert_eq!(v657_info_chip_fill_a(true).to_bits(), 0x3e19_999a);
+        assert_eq!(v657_info_chip_fill_a(false).to_bits(), 0x3dae_147b);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.15 } else { 0.085 };
+            assert_eq!(v657_info_chip_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v657_info_chip_fill_a(true).min(v657_info_chip_fill_a(false));
+        let hi = v657_info_chip_fill_a(true).max(v657_info_chip_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v657_info_chip_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v657_info_chip_fill_a(true).to_bits(), 0x3e19_999a);
+            assert_eq!(v657_info_chip_fill_a(false).to_bits(), 0x3dae_147b);
+        }
+        assert!(v657_info_chip_fill_a(true).to_bits() != v657_info_chip_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v657_empty_halo_fill_a_branches() {
+        use super::v657_empty_halo_fill_a;
+        assert_eq!(v657_empty_halo_fill_a(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v657_empty_halo_fill_a(false).to_bits(), 0x3d8f_5c29);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.10 } else { 0.07 };
+            assert_eq!(v657_empty_halo_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v657_empty_halo_fill_a(true).min(v657_empty_halo_fill_a(false));
+        let hi = v657_empty_halo_fill_a(true).max(v657_empty_halo_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v657_empty_halo_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v657_empty_halo_fill_a(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v657_empty_halo_fill_a(false).to_bits(), 0x3d8f_5c29);
+        }
+        assert!(v657_empty_halo_fill_a(true).to_bits() != v657_empty_halo_fill_a(false).to_bits());
     }
 }
