@@ -17285,7 +17285,7 @@ mod tests {
         assert_eq!(v648_acc_chip_ring_a(true).to_bits(), 0x3e8f_5c29);
         assert_eq!(v648_acc_chip_ring_a(false).to_bits(), 0x3e4c_cccd);
         for &dark in &[true, false] {
-            let old = if dark { 0.28 } else { 0.20 };
+            let old: f32 = if dark { 0.28 } else { 0.20 };
             assert_eq!(v648_acc_chip_ring_a(dark).to_bits(), old.to_bits());
         }
         let lo = v648_acc_chip_ring_a(true).min(v648_acc_chip_ring_a(false));

@@ -7357,7 +7357,7 @@ mod tests {
         assert_eq!(v648_mode_track_bd_a(true).to_bits(), 0x3f59_999a);
         assert_eq!(v648_mode_track_bd_a(false).to_bits(), 0x3f4c_cccd);
         for &dark in &[true, false] {
-            let old = if dark { 0.85 } else { 0.80 };
+            let old: f32 = if dark { 0.85 } else { 0.80 };
             assert_eq!(v648_mode_track_bd_a(dark).to_bits(), old.to_bits());
         }
         let lo = v648_mode_track_bd_a(true).min(v648_mode_track_bd_a(false));
@@ -7408,7 +7408,7 @@ mod tests {
         assert_eq!(v648_legend_top_hl_a(true).to_bits(), 0x3d8f_5c29);
         assert_eq!(v648_legend_top_hl_a(false).to_bits(), 0x3f19_999a);
         for &dark in &[true, false] {
-            let old = if dark { 0.07 } else { 0.60 };
+            let old: f32 = if dark { 0.07 } else { 0.60 };
             assert_eq!(v648_legend_top_hl_a(dark).to_bits(), old.to_bits());
         }
         let lo = v648_legend_top_hl_a(true).min(v648_legend_top_hl_a(false));
