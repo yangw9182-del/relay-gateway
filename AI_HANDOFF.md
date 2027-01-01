@@ -73515,3 +73515,58 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
   - 主会话复核：5 个改动 rs 文件 chk71.py rustfmt exit 0，全部 CR 0、无 BOM、末尾换行；未触碰 sub_relay.rs、ecosystem.rs、hd_facts.py、fx492.py、gw-api app.rs、gw-runtime lib.rs/upstream.rs/pace.rs 与 desktop/ 只读面板（4 个版本文件由版本提交更新）；未运行本机 cargo build/release，云端 CI 负责编译与测试。
 - 验收截图：screen313.png 已用工具截取并目视检查，v0.2.663 界面主题、读数条与监控页面正常。
 - 回滚：恢复工作树到 v0.2.662 回填提交 `4ae0422858b7d0ca6b1c136f7be6b9f60ae6a248`（tree f910572d5a343123b2ed891bc10b0df110fcdcfc，tag v0.2.662 对象 36275dd4b63c263c8aeb904a1ffcc970674dca87，Release 506743294）即可整体撤销本轮代码；运行配置备份文件 routing_policy.json.bak_v663_gwfix 可恢复旧路由策略。
+
+## 4.767 v0.2.664：第 168 轮 — 流式预头保护边界加固、推理补发解敏与响应头补齐、v664_ 扩展
+
+### 4.767.1 背景
+
+第 167 轮（v0.2.663）已把流式预头保护接入 `relay.rs` 的 SSE 主链路，但首次上线后仍需覆盖跨 chunk 字节重组、EOF 与读错误、`finish_reason=length`、工具调用增量、非 SSE 错误体、重复 `[DONE]` 以及 `[推理候选]` 补发出口等边界。本轮后端只改 `relay.rs`：兼容旧版 OpenAI `delta.function_call` 工具调用增量，避免合法工具调用流被误判为空流而重试；把 16 KiB 与 20 秒 fail-open 策略抽成纯函数；为 `[推理候选]` 补发出口补齐分组与账号响应头，并在补发前按 `MaskMap` 还原占位符；同时新增 4 条覆盖上述边界的异步单测。
+
+本轮前端两路并行：A 组在图表总览两文件各新增 6 个无调用点 `v664_` 纯函数与 6 条测试（悬停命中、浮层裁剪、空态与窄宽适配等）；B 组在子页面两文件各把 3 处内联主题值抽成 `v664_` 纯函数并替换调用点，各新增 1 条聚合测试，保持 19 套主题、既有 `egui::Id`、tooltip 与布局语义不变。
+
+运行配置方面：v0.2.663 运行期间 `deepseek-flash` 因前序路由组冷却后全池无可用账号，导致用户会话 `ses_d67f005a1ffda528Ey7pgliX6b` 在 02:51 短暂停止。主会话先备份 `routing_policy.json` 为 `.bak_v664_gwfix`（同时保留上一轮 `.bak_v663_gwfix`），热更新为 `strategy=order`、`scope=groups`、`free_first=false`、`group_order=["g_api_camel_hub_com","api_camel-hub_com","e_www_diyiapi_com","sensenova","g_ai_api_rpa_cn","g_tokease_cn","g_api_jinmaoapi_top","g_dmwai_click","g_hkjt_cc","yunhe"]`，POST `/api/settings/schedule` 返回 200 并落盘。实测 `deepseek-flash` 非流式 200（4.01 秒）与流式 200（1.91 秒）均经 `g_api_camel_hub_com` 账号 `2832926282`；随后以立即提示恢复用户会话，两个指定会话均回到 active。
+
+### 4.767.2 改动
+
+- C 后端（仅 `crates/gw-api/src/relay.rs` 一个文件，404010 B / 8284 行 / 行精确 `#[test]` 107，基线 103；子串 140，基线 135）：
+  - L792 `v662_message_visible` 增加对旧版 `delta.function_call` 非空增量的识别，避免工具调用流被误判为空流。
+  - L1048 `v664_preheader_limit_reached(len)` 判断 16 KiB 边界；L1054 `v664_preheader_fail_open()` 统一超限与 20 秒无新块的 fail-open 策略；L1114、L1116、L1129 调用点替换内联逻辑，行为逐值不变。
+  - L1060 `v664_backfill_headers(origin)` 生成 `x-gateway-group` 与 `x-gateway-account` 响应头（空值省略）；L2952 新增 `v663_reasoning_origin`，L4124 在推理候选更新时记录最近一次产生候选的分组与账号；L4207–4240 补发出口先按 `MaskMap` 还原占位符，再补齐响应头。
+  - 正常正文流仍走原 `head`/`rest` 零拷贝 200 路径，非流式成功路径与调度、换号重试结构未改。
+  - 新增 4 条测试：`v664_guard_reassembles_cross_chunk_and_preserves_zero_copy`（L7914，含 `v664_block_on` 辅助 L7905）、`v664_guard_eof_error_and_fail_open_edges`（L8010）、`v664_decision_handles_length_tools_non_sse_and_duplicate_done`（L8113）、`v664_backfill_headers_and_repeated_done_are_single`（L8227）。
+- A 图表总览（各 6 个无调用点纯函数 + 6 个测试）：
+  - `crates/gw-desktop/src/ui/ovcharts.rs`（1019031 B / 15132 行 / 行精确 `#[test]` 258，基线 252；子串 310）：L14822 `v664_ov_tick_step_px`、L14837 `v664_ov_tip_clamp_y`、L14859 `v664_ov_hover_hit_y`、L14877 `v664_ov_empty_alpha_a`、L14886 `v664_ov_single_point_inset_t`、L14906 `v664_ov_column_gap_px`；测试 L14942–15096 对应 `v664_ov_tick_step_px_bounds`、`v664_ov_tip_clamp_y_bounds`、`v664_ov_hover_hit_y_edges`、`v664_ov_empty_alpha_a_bounds`、`v664_ov_single_point_inset_t_bounds`、`v664_ov_column_gap_px_bounds`。
+  - `crates/gw-desktop/src/ui/ovmods.rs`（988589 B / 14398 行 / 行精确 `#[test]` 258，基线 252；子串 309）：L14090 `v664_ops_tip_clamp_y`、L14112 `v664_ops_row_hover_hit_x`、L14130 `v664_ops_empty_alpha_a`、L14139 `v664_ops_single_point_inset_ratio`、L14159 `v664_ops_narrow_col_w_px`、L14193 `v664_ops_chip_text_a`；测试 L14208–14370 对应 `v664_ops_tip_clamp_y_bounds`、`v664_ops_row_hover_hit_x_edges`、`v664_ops_empty_alpha_a_bounds`、`v664_ops_single_point_inset_ratio_bounds`、`v664_ops_narrow_col_w_px_bounds`、`v664_ops_chip_text_a_bounds`。f32 断言由 Python `struct` 按位实算。
+- B 子页面组件（每文件 3 个内联主题值抽成 `v664_` 纯函数并替换调用点，各新增 1 条聚合测试）：
+  - `crates/gw-desktop/src/ui.rs`（1194568 B / 18758 行 / 行精确 `#[test]` 145，基线 144；子串 208）：L13839 `v664_hist_model_trunc_chars(dark)` 返回 30/30，替换 L9623 调用历史表模型名截断；L13846 `v664_oauth_url_trunc_chars(dark)` 返回 110/110，替换 L1750 OAuth 地址 tooltip 缓冲并保留全文提示；L13853 `v664_empty_near_shadow_u8(dark)` 返回 24/11，替换 L5163 空态卡近距落影；聚合测试 `v664_ui_details_branches`（L18702）。
+  - `crates/gw-desktop/src/ui/ovmods/extra.rs`（614088 B / 8755 行 / 行精确 `#[test]` 144，基线 143；子串 208）：L4144 `v664_detail_bar_grad_l_f(dark)` 返回 0.35/0.22，L4151 `v664_detail_bar_grad_r_f(dark)` 返回 0.20/0.04，替换 L753 明细行占比条渐变两端；L4158 `v664_failonly_bd_a(dark)` 返回 0.46/0.32，替换 L1227 只看失败选中态描边 alpha；聚合测试 `v664_extra_ov_branches`（L8719）。
+
+**主会话复核**：5 个 rs 文件 `python -X utf8 chk71.py` 全部 rustfmt exit 0；全部 CR 0 / 无 BOM / 末尾换行；改动文件清单仅 `relay.rs`、`ovcharts.rs`、`ovmods.rs`、`ui.rs`、`ovmods/extra.rs`；未触碰 `sub_relay.rs`、`ecosystem.rs`、`hd_facts.py`、`fx492.py`、`gw-api app.rs`、`gw-runtime lib.rs/upstream.rs/pace.rs`、`state.rs`、`picker.rs`、`registry.rs` 与 `desktop/`（4 个版本文件由版本提交单独更新）；新增 `v664_` 测试 4 + 12 + 2 = 18 个；离线 cargo check/test 因依赖索引缺 `eframe` 仍 exit 101，未运行任何本机 cargo build/release，编译与测试由云端 CI 完成。
+
+### 4.767.3 风险与回滚
+
+- 流式边界新单测首次在无本地编译条件下写入，重点风险在测试类型转换（`Pin<Box<Iter>>` 到 `BoxStream` 的隐式 unsize 强制）、多线程与 current-thread Tokio 运行时构建、以及跨 chunk 切分循环的期望值；实现改动均为纯函数抽离、字段补齐与工具调用识别，未改正常正文流零拷贝与非流式成功路径。若 CI 编译或断言失败，按日志最小修复后重推修复提交并重新打标签。
+- `[推理候选]` 补发出口现在会还原占位符并附加来源响应头；若 `MaskMap` 在异常路径为空仍走原文本，不影响主流程。推理候选仍沿用最新一次非空推理覆盖的既有语义，补发 `finish_reason` 仍固定为 `stop`。
+- A 组为无调用点纯函数，不影响现有界面；B 组为逐值等价内联抽离并带对照测试；不新增 `egui::Id`、不新增常驻 `request_repaint`、不改 tooltip 与布局语义，19 套主题 ID 不变。
+- 回滚基准 v0.2.663：远端 main 回填提交 `d62a61a626418557a7c23a69fe899a0c5400a809`（tree `9c84e4819e7e497ba2be3f860896d87a168f29e0`，Release 506782171，tag 对象 `327790c04d29942d1b5a28228e64378cf9c5ec52`），恢复该提交即可整体撤销本轮；`routing_policy.json` 已保留 `.bak_v664_gwfix` 备份。
+- 教训沿用：f32 测试期望须按位型实算核对；离线依赖缺包时仅能用 rustfmt 与源码复核，最终以云端 CI 编译测试为准；运行配置变更必须先备份并热更后实测落盘。
+
+### 4.767.4 发布与验收
+
+- 发布提交：功能 main 2f67543c67f30839640826055bc845915c195459（tree 33edd40e68be8b574df3dc65af1bc51aef6bfec7，push 5122，5 个文件：gw-api relay.rs、gw-desktop ui.rs / ovcharts.rs / ovmods.rs / ovmods/extra.rs）；版本 main 9188e84a5b023d7647002bbd4e75d823bf64a93d（tree 091fd13bdca285238fdd9c96c60fbfb26757c82f，push 5123，4 个版本文件 0.2.663 到 0.2.664）；无修复提交（首轮 CI 即通过）；回填提交（push 5124）；标签 v0.2.664（tag 对象 2d9e36d88231f489d74714f076054aa64008ea39）。
+- GitHub Actions：CI run 53184441412 — success，cargo test、cargo build --release 与 NSIS 安装程序打包全部由云端完成并附加产物到 Release。
+- Release 506806559：Setup 15489200 B（asset id 985402537，sha256 F21E06B1EC45F5A9618D1969C4F9FE687A8A43F17530C79B55586D0918F8C4A6）；zip 36235278 B（asset id 985402536，sha256 818622EF6CDFE70F5563EBC9C34C7CFBB426F683B24C760BC84FBBA7D52883CD）。
+- 本机安装：旧进程 pid 8628（v0.2.663）→ 新进程 pid 11860，启动 2027-01-02 03:10:35，WorkingSet 首采 150.5 MB，窗口句柄 9964088，端口 8790；health version 0.2.664；安装后 exe 26125824 B，mtime 2027-01-02 03:09:18，sha256 3E7487E28848489A79188EEA24F921AA3197AE5B7C83FD798BF8C788880E2890。
+- verify_0331.py：verify_0331 全部通过，FAIL 0：UI_HAS_MARKET True、UI_HAS_PAGE_BUTTON True；插件市场 161 个插件（page 22/middleware 29/agent 33/provider 66/tools 11）已装 10 启用 10、runtime node、worker_alive true、last_error null；MCP /api/mcp 与 /mcp 均 8 工具，calc_eval 返回精确 101/14，无鉴权 401；页面 HTML 200、CSS/JS/图标/桥均 200、traversal 404、options/usage 200、middleware test ok 且 changed model deepseek-chat；CPU 采样可见 3.9、最小化 0.3、恢复 3.1（relay-gateway 进程分别 2.7/2.8/3.4，单位百分比），HWND 9964088。
+- chk_391.py：health version 0.2.664；checkin sites 31784 / state_sites 30722；日志最近 400 行异常计数 0；chk_exe_576.py 确认新进程 pid 11860。
+- 运行配置与双会话网关测试（发布安装前后由主会话执行，先备份后原子写入）：
+  - 用户指定 opencode 会话 ses_d67ffc517ffdPKgYSaOdRcTh2x 与 ses_d67f005a1ffda528Ey7pgliX6b 持续通过 8790 测试网关；两会话均为 gw8787/deepseek-flash。主会话通过 opencode API 查询活跃会话、读取转录尾部并检查 opencode.log 与 rust_gateway.log。
+  - v0.2.663 运行期间，因前序三个路由组冷却后全池无可用账号，用户会话 ses_d67f005a1ffda528Ey7pgliX6b 在 2027-01-02 02:51 短暂停止（opencode.log 记录 Failed to drain Session）。主会话先备份 routing_policy.json 为 .bak_v664_gwfix（保留上一轮 .bak_v663_gwfix），热更新为 strategy=order、scope=groups、free_first=false、`group_order=["g_api_camel_hub_com","api_camel-hub_com","e_www_diyiapi_com","sensenova","g_ai_api_rpa_cn","g_tokease_cn","g_api_jinmaoapi_top","g_dmwai_click","g_hkjt_cc","yunhe"]`，POST /api/settings/schedule 返回 200 并落盘。
+  - 热更后实测 deepseek-flash 非流式 200（4.01 秒）与流式 200（1.91 秒）均经 g_api_camel_hub_com 账号 2832926282；随后以 queue:false 立即提示恢复用户会话，两个指定会话均回到 active；opencode.log 在 18:51:39 之后无新的 Failed to drain Session。
+- 本轮改动摘要：
+  - C 后端 relay.rs 只改 1 个文件（404010 B / 8284 行 / 行精确 #[test] 107，基线 103；子串 140，基线 135）：v662_message_visible 兼容旧版 delta.function_call 工具调用增量；新增 v664_preheader_limit_reached 与 v664_preheader_fail_open 纯函数并接入守卫，行为逐值不变；新增 v664_backfill_headers，记录最近推理候选来源分组与账号并在 [推理候选] 补发出口补齐响应头，同时按 MaskMap 还原占位符；新增 4 条 v664_ 异步边界测试，覆盖跨 chunk 字节重组与零拷贝、EOF/读错误/fail-open、finish_reason=length 与工具调用及非 SSE 与重复 [DONE]、补发响应头与单条 [DONE]。
+  - A 图表总览新增 12 个无调用点 v664_ 纯函数与 12 个单测（ovcharts.rs 6 个：轴刻度间距、浮层纵向裁剪、纵向悬停命中、空态透明度、单点极值内边距、列间距；ovmods.rs 6 个：行浮层纵向裁剪、横向悬停命中、空态透明度、单点极值内边距、窄宽列宽、标签文字透明度）。
+  - B 子页面新增 6 个 v664_ 主题纯函数替换内联值（ui.rs：调用历史模型名截断、OAuth 地址 tooltip 缓冲、空态近距落影；extra.rs：明细行占比条渐变两端透明度、只看失败选中态描边 alpha）并新增 2 个聚合测试，精确 #[test] ui.rs 144 到 145、extra.rs 143 到 144。
+  - 主会话复核：5 个改动 rs 文件 chk71.py rustfmt exit 0，全部 CR 0、无 BOM、末尾换行；未触碰 sub_relay.rs、ecosystem.rs、hd_facts.py、fx492.py、gw-api app.rs、gw-runtime lib.rs/upstream.rs/pace.rs 与 desktop/ 只读面板（4 个版本文件由版本提交更新）；未运行本机 cargo build/release，云端 CI 负责编译与测试。
+- 验收截图：screen314.png 已用工具截取并目视检查，v0.2.664 界面主题、读数条与监控页面正常。
+- 回滚：恢复工作树到 v0.2.663 回填提交 `d62a61a626418557a7c23a69fe899a0c5400a809`（tree 9c84e4819e7e497ba2be3f860896d87a168f29e0，tag v0.2.663 对象 327790c04d29942d1b5a28228e64378cf9c5ec52，Release 506782171）即可整体撤销本轮代码；运行配置备份文件 routing_policy.json.bak_v664_gwfix 可恢复旧路由策略。
