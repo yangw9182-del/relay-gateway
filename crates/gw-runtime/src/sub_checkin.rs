@@ -2237,7 +2237,7 @@ mod tests {
                 for &include_activities in &[false, true] {
                     for &claimable in &[false, true] {
                         let old_skip = cstat.is_empty()
-                            || !(is_daily || (include_activities && claimable && cstat == "ELIGIBLE"));
+                            || !(is_daily || (include_activities && claimable && *cstat == "ELIGIBLE"));
                         let new_skip = !v655_codearts_campaign_considered(
                             cstat,
                             is_daily,
