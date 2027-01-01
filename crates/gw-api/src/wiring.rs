@@ -189,6 +189,15 @@ fn in_path(bin: &str) -> bool {
     false
 }
 
+/// v0.2.652：`gateway_http_base` 去尾斜杠循环里的 `scheme_end.is_some_and(|p| end - 1 < p)`
+/// 抽成纯函数：当前尾字符下标（`end - 1`）是否落在 `scheme://` 的 scheme 段内。
+/// 调用点保证 `end >= 1`（`while end > 0`），纯比较不溢出。
+pub fn v652_scheme_slash_guard(end: usize, scheme_end: Option<usize>) -> bool {
+    scheme_end.is_some_and(|p| end - 1 < p)
+}
+
+/// v0.2.551：去掉末尾多余斜杠，避免后续 `{base}/v1` 拼出 `//v1`；
+/// 同时保留 `scheme://` 自身的两个斜杠（与 sys_utils 同口径）。
 pub fn gateway_http_base(listen: &str) -> String {
     let trimmed = listen.trim();
     let host_port = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
@@ -211,7 +220,8 @@ pub fn gateway_http_base(listen: &str) -> String {
     let scheme_end = with_scheme.find("://").map(|i| i + 3);
     let mut end = with_scheme.len();
     while end > 0 && with_scheme.as_bytes()[end - 1] == b'/' {
-        if scheme_end.is_some_and(|p| end - 1 < p) {
+        // v0.2.652：scheme 内斜杠保护改走纯函数 v652_scheme_slash_guard。
+        if v652_scheme_slash_guard(end, scheme_end) {
             break;
         }
         end -= 1;
@@ -905,5 +915,43 @@ mod tests {
             let old: String = t.chars().skip(n.saturating_sub(4)).collect();
             assert_eq!(v590_wiring_subkey_tail(t), format!("...{old}"), "t={t}");
         }
+    }
+
+    // ---------- v0.2.652：gateway_http_base 尾斜杠循环的 scheme 保护 ----------
+    #[test]
+    fn v652_scheme_slash_guard_matches_inline_and_edges() {
+        use super::v652_scheme_slash_guard;
+        // scheme 末位（p=5，如 http: 的 4 个字符 + ':' 后位置 5）之前全算保护。
+        assert!(v652_scheme_slash_guard(1, Some(5)));
+        assert!(v652_scheme_slash_guard(5, Some(5)));
+        assert!(!v652_scheme_slash_guard(6, Some(5)));
+        assert!(!v652_scheme_slash_guard(10, Some(5)));
+        // scheme_end == Some(0)：任何 end >= 1 都不保护。
+        assert!(!v652_scheme_slash_guard(1, Some(0)));
+        assert!(!v652_scheme_slash_guard(4, Some(0)));
+        // scheme_end == None：不保护（end == 0 由短路避免下溢）。
+        assert!(!v652_scheme_slash_guard(0, None));
+        assert!(!v652_scheme_slash_guard(3, None));
+        // end == 1 且 Some(1)：0 < 1 命中；Some(0) 不命中。
+        assert!(v652_scheme_slash_guard(1, Some(1)));
+        assert!(!v652_scheme_slash_guard(1, Some(0)));
+        // 极大 end / scheme_end 纯比较不溢出。
+        assert!(v652_scheme_slash_guard(usize::MAX, Some(usize::MAX)));
+        assert!(!v652_scheme_slash_guard(usize::MAX, Some(usize::MAX - 1)));
+        assert!(!v652_scheme_slash_guard(usize::MAX, Some(5)));
+        // 与旧内联表达式逐值一致（调用点 while end > 0 保证 end >= 1）。
+        for se in [None, 0, 1, 4, 5, 7, usize::MAX] {
+            for end in [1usize, 2, 3, 4, 5, 6, 7, 8, 10, 64] {
+                let old = se.is_some_and(|p| end - 1 < p);
+                assert_eq!(v652_scheme_slash_guard(end, se), old, "end={end} se={se:?}");
+            }
+        }
+        // json 布尔放进对象里取字段。
+        let obj = json!({
+            "keep": v652_scheme_slash_guard(5, Some(5)),
+            "cut": v652_scheme_slash_guard(6, Some(5))
+        });
+        assert_eq!(obj["keep"].as_bool(), Some(true));
+        assert_eq!(obj["cut"].as_bool(), Some(false));
     }
 }

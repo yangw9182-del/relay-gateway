@@ -430,6 +430,12 @@ fn v593_route_ok_ratio(ok: i64, n: i64) -> f64 {
     }
 }
 
+/// v0.2.652：DNS fake-ip 判定 `ip.starts_with("198.18.") || ip.starts_with("198.19.")`
+/// 抽成纯函数（区分大小写的前缀匹配；非 IP 文本如 `"198.18."` 本身同样命中，逐位一致）。
+pub fn v652_fakeip_prefix(ip: &str) -> bool {
+    ip.starts_with("198.18.") || ip.starts_with("198.19.")
+}
+
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -611,7 +617,8 @@ impl EngineCtx {
             .and_then(|mut it| it.next())
             .map(|a| {
                 let ip = a.ip().to_string();
-                ip.starts_with("198.18.") || ip.starts_with("198.19.")
+                // v0.2.652：fake-ip 前缀判定改走纯函数 v652_fakeip_prefix。
+                v652_fakeip_prefix(&ip)
             })
             .unwrap_or(false);
         self.inner.route.lock().dns.insert(host, (is_fake, now));
@@ -645,7 +652,8 @@ impl EngineCtx {
                 .next()
                 .map(|a| {
                     let ip = a.ip().to_string();
-                    ip.starts_with("198.18.") || ip.starts_with("198.19.")
+                    // v0.2.652：fake-ip 前缀判定改走纯函数 v652_fakeip_prefix。
+                    v652_fakeip_prefix(&ip)
                 })
                 .unwrap_or(false),
             _ => false,
@@ -3352,5 +3360,51 @@ mod tests {
         assert!(v593_route_ok_ratio(3, 4) > v593_route_ok_ratio(2, 4));
         // 相等（含 0/0 与 0/5）按旧式 `pr > dr` 为 false → 走 direct。
         assert!(!(v593_route_ok_ratio(0, 0) > v593_route_ok_ratio(0, 5)));
+    }
+
+    // ---------- v0.2.652：DNS fake-ip 前缀判定纯函数 ----------
+    #[test]
+    fn v652_fakeip_prefix_matches_inline_and_edges() {
+        use super::v652_fakeip_prefix;
+        // 198.18.0.0/15 两段前缀（含 198.18. / 198.19.）命中。
+        assert!(v652_fakeip_prefix("198.18.0.1"));
+        assert!(v652_fakeip_prefix("198.19.255.255"));
+        assert!(v652_fakeip_prefix("198.18."));
+        assert!(v652_fakeip_prefix("198.19."));
+        assert!(v652_fakeip_prefix("198.18.0.1 "));
+        // 前缀残缺 / 邻段 / 带前导空格 / 含 IPv6 映射均不命中。
+        assert!(!v652_fakeip_prefix(""));
+        assert!(!v652_fakeip_prefix("198.18"));
+        assert!(!v652_fakeip_prefix("198.180.0.1"));
+        assert!(!v652_fakeip_prefix("198.20.0.1"));
+        assert!(!v652_fakeip_prefix("2198.18.1"));
+        assert!(!v652_fakeip_prefix("1981.8.0.1"));
+        assert!(!v652_fakeip_prefix(" 198.18.0.1"));
+        assert!(!v652_fakeip_prefix("::ffff:198.18.0.1"));
+        // 与旧内联表达式逐值一致。
+        let cases = [
+            "",
+            "198.18.0.1",
+            "198.19.0.1",
+            "198.18.",
+            "198.19.",
+            "198.18",
+            "198.180.0.1",
+            "198.20.0.1",
+            "2198.18.1",
+            "::ffff:198.18.0.1",
+            "127.0.0.1",
+        ];
+        for ip in cases {
+            let old = ip.starts_with("198.18.") || ip.starts_with("198.19.");
+            assert_eq!(v652_fakeip_prefix(ip), old, "ip={ip}");
+        }
+        // json 布尔放进对象里取字段。
+        let obj = json!({
+            "fake": v652_fakeip_prefix("198.19.1.2"),
+            "real": v652_fakeip_prefix("198.20.1.2")
+        });
+        assert_eq!(obj["fake"].as_bool(), Some(true));
+        assert_eq!(obj["real"].as_bool(), Some(false));
     }
 }

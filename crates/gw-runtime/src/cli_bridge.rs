@@ -118,7 +118,8 @@ impl CliBridgeManager {
         {
             let mut g = self.sessions.lock();
             if let Some(map) = g.as_mut() {
-                if map.len() >= 32 {
+                // v0.2.652：容量守卫改走纯函数 v652_cli_session_map_full。
+                if v652_cli_session_map_full(map.len()) {
                     map.clear();
                 }
                 map.insert(sid.clone(), summary);
@@ -132,6 +133,11 @@ impl CliBridgeManager {
             "stderr": v589_cli_truncate_chars(&stderr, 2000),
         }))
     }
+}
+
+/// v0.2.652：会话表容量守卫 `map.len() >= 32` 抽成纯函数（满 32 条即整表清空）。
+pub fn v652_cli_session_map_full(len: usize) -> bool {
+    len >= 32
 }
 
 /// 归一化 CLI 工作目录：去掉首尾空白，空白或缺失回落到当前目录 `.`。
@@ -485,5 +491,29 @@ mod tests {
         for n in [0usize, 1, 4, 7, 12, 50] {
             assert_eq!(v589_cli_truncate_chars(s, n), s.chars().take(n).collect::<String>());
         }
+    }
+
+    // ---------- v0.2.652：会话表容量守卫纯函数 ----------
+    #[test]
+    fn v652_cli_session_map_full_matches_inline_and_edges() {
+        use super::v652_cli_session_map_full;
+        assert!(!v652_cli_session_map_full(0));
+        assert!(!v652_cli_session_map_full(1));
+        assert!(!v652_cli_session_map_full(31));
+        assert!(v652_cli_session_map_full(32));
+        assert!(v652_cli_session_map_full(33));
+        assert!(v652_cli_session_map_full(usize::MAX));
+        // 与旧内联 `len >= 32` 逐值一致。
+        for n in [0usize, 1, 2, 15, 30, 31, 32, 33, 63, 64, 1024, usize::MAX] {
+            let old = n >= 32;
+            assert_eq!(v652_cli_session_map_full(n), old, "n={n}");
+        }
+        // json 布尔放进对象里取字段。
+        let obj = json!({
+            "at31": v652_cli_session_map_full(31),
+            "at32": v652_cli_session_map_full(32)
+        });
+        assert_eq!(obj["at31"].as_bool(), Some(false));
+        assert_eq!(obj["at32"].as_bool(), Some(true));
     }
 }

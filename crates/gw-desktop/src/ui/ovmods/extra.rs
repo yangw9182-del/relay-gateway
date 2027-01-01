@@ -375,15 +375,17 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 if lr.height() >= hdr_h + row_h * 0.75 {
                     // v0.2.550：图例卡补双层柔影（环境弥散 + 贴地接触）+ 底部内侧受光线，与通用卡片同一套托举语言。
                     pt::shadow(p, lr, 8, [0, 3], 10, col.shadow_ink(v647_donut_card_shadow_u8(dark)));
-                    pt::shadow(p, lr, 8, [0, 1], 3, col.shadow_ink(if dark { 30 } else { 10 }));
-                    pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.divider(), if dark { 0.80 } else { 0.85 })));
+                    // v0.2.652：图例卡贴地接触影 alpha 与渐变描边环 alpha 走纯函数 v652_legend_contact_shadow_u8 / v652_legend_band_ring_a（常量分支逐位一致）。
+                    pt::shadow(p, lr, 8, [0, 1], 3, col.shadow_ink(v652_legend_contact_shadow_u8(dark)));
+                    pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.divider(), v652_legend_band_ring_a(dark))));
                     pt::top_hl(p, lr, 8, dark, 0.9);
                     // v0.2.635：图例卡底缘白高光 alpha 走纯函数 v634_donut_card_hl_a（常量分支逐位一致）。
                     p.hline(egui::Rangef::new(lr.min.x + 8.0, lr.max.x - 8.0), lr.max.y - 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, v634_donut_card_hl_a(dark))));
                     let hy = lr.min.y + hdr_h * 0.5 + 1.0;
                     let htk = Rect::from_min_size(Pos2::new(lx + 8.0, hy - 3.5), Vec2::new(2.2, 7.5));
                     pt::glow(p, htk, 1, col.accent, v636_head_tick_glow_a(dark), 4);
-                    p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, if dark { 0.74 } else { 0.62 }));
+                    // v0.2.652：图例表头强调刻度填充 alpha 走纯函数 v652_legend_head_tick_fill_a（常量分支逐位一致）。
+                    p.rect_filled(htk, CornerRadius::same(1), pt::a(col.accent, v652_legend_head_tick_fill_a(dark)));
                     // v0.2.509：深色主题图例表头「占比 / 合计」向 ink 混一档、底线略提亮，9pt 细字在极暗表面不发灰；浅色保持原口径。
                     let lg_hd = if dark { pt::mix(col.muted, col.ink, v644_head_ink_mix_f(dark)) } else { pt::a(col.muted, 0.94) };
                     p.text(Pos2::new(lx + 14.0, hy), Align2::LEFT_CENTER, "占比", pt::bold_font(9.8), lg_hd);
@@ -3870,6 +3872,27 @@ fn v651_rank_badge_shadow_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3de1_47ae；dark=false → 0x3d99_999a）。入参仅 bool，无非有限输入。
 fn v651_ck_bar_track_mix_f(dark: bool) -> f32 {
     if dark { 0.11_f32 } else { 0.075_f32 }
+}
+
+/// v0.2.652：环形图图例卡贴地接触影墨色 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 30 / 浅色 10 常量（无缓动），按旧内联 if dark { 30 } else { 10 } 逐值一致
+/// （u8：dark=true → 30 / 0x1e；dark=false → 10 / 0x0a）。入参仅 bool，无非有限输入。
+fn v652_legend_contact_shadow_u8(dark: bool) -> u8 {
+    if dark { 30 } else { 10 }
+}
+
+/// v0.2.652：环形图图例卡渐变描边环（divider）alpha（f32，作为 `pt::a(col.divider(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.80 / 浅色 0.85 常量（无缓动），按旧内联 if dark { 0.80 } else { 0.85 } 逐位一致
+/// （to_bits：dark=true → 0x3f4c_cccd；dark=false → 0x3f59_999a）。入参仅 bool，无非有限输入。
+fn v652_legend_band_ring_a(dark: bool) -> f32 {
+    if dark { 0.80_f32 } else { 0.85_f32 }
+}
+
+/// v0.2.652：环形图图例表头强调刻度填充 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.74 / 浅色 0.62 常量（无缓动），按旧内联 if dark { 0.74 } else { 0.62 } 逐位一致
+/// （to_bits：dark=true → 0x3f3d_70a4；dark=false → 0x3f1e_b852）。入参仅 bool，无非有限输入。
+fn v652_legend_head_tick_fill_a(dark: bool) -> f32 {
+    if dark { 0.74_f32 } else { 0.62_f32 }
 }
 
 #[cfg(test)]
@@ -7716,5 +7739,81 @@ mod tests {
             assert_eq!(v651_ck_bar_track_mix_f(false).to_bits(), 0x3d99_999a);
         }
         assert!(v651_ck_bar_track_mix_f(true).to_bits() != v651_ck_bar_track_mix_f(false).to_bits());
+    }
+
+    #[test]
+    fn v652_legend_contact_shadow_u8_branches() {
+        use super::v652_legend_contact_shadow_u8;
+        assert_eq!(v652_legend_contact_shadow_u8(true), 30);
+        assert_eq!(v652_legend_contact_shadow_u8(false), 10);
+        assert_eq!(v652_legend_contact_shadow_u8(true), 0x1e);
+        assert_eq!(v652_legend_contact_shadow_u8(false), 0x0a);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 30 } else { 10 };
+            assert_eq!(v652_legend_contact_shadow_u8(dark), old);
+        }
+        let lo = v652_legend_contact_shadow_u8(true).min(v652_legend_contact_shadow_u8(false));
+        let hi = v652_legend_contact_shadow_u8(true).max(v652_legend_contact_shadow_u8(false));
+        assert!(lo == 10 && hi == 30 && hi <= 255);
+        for &dark in &[true, false] {
+            let v = v652_legend_contact_shadow_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v652_legend_contact_shadow_u8(true), 30);
+            assert_eq!(v652_legend_contact_shadow_u8(false), 10);
+        }
+        assert!(v652_legend_contact_shadow_u8(true) != v652_legend_contact_shadow_u8(false));
+    }
+
+    #[test]
+    fn v652_legend_band_ring_a_branches() {
+        use super::v652_legend_band_ring_a;
+        assert_eq!(v652_legend_band_ring_a(true).to_bits(), 0x3f4c_cccd);
+        assert_eq!(v652_legend_band_ring_a(false).to_bits(), 0x3f59_999a);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.80 } else { 0.85 };
+            assert_eq!(v652_legend_band_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v652_legend_band_ring_a(true).min(v652_legend_band_ring_a(false));
+        let hi = v652_legend_band_ring_a(true).max(v652_legend_band_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v652_legend_band_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v652_legend_band_ring_a(true).to_bits(), 0x3f4c_cccd);
+            assert_eq!(v652_legend_band_ring_a(false).to_bits(), 0x3f59_999a);
+        }
+        assert!(v652_legend_band_ring_a(true).to_bits() != v652_legend_band_ring_a(false).to_bits());
+    }
+
+    #[test]
+    fn v652_legend_head_tick_fill_a_branches() {
+        use super::v652_legend_head_tick_fill_a;
+        assert_eq!(v652_legend_head_tick_fill_a(true).to_bits(), 0x3f3d_70a4);
+        assert_eq!(v652_legend_head_tick_fill_a(false).to_bits(), 0x3f1e_b852);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.74 } else { 0.62 };
+            assert_eq!(v652_legend_head_tick_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v652_legend_head_tick_fill_a(true).min(v652_legend_head_tick_fill_a(false));
+        let hi = v652_legend_head_tick_fill_a(true).max(v652_legend_head_tick_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v652_legend_head_tick_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v652_legend_head_tick_fill_a(true).to_bits(), 0x3f3d_70a4);
+            assert_eq!(v652_legend_head_tick_fill_a(false).to_bits(), 0x3f1e_b852);
+        }
+        assert!(v652_legend_head_tick_fill_a(true).to_bits() != v652_legend_head_tick_fill_a(false).to_bits());
     }
 }

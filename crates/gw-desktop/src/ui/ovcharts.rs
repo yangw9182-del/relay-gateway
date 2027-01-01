@@ -2021,7 +2021,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             let a_base = if k == 0 || k == n_ticks { v638_grid_end_a(dark) } else { v638_grid_mid_a(dark) };
             // v0.2.517：极暗深色主题（boost ≥ 1.2）刻度上限略放宽（端点 0.22→0.26、中间 0.14→0.17），
             // 此前 0.10*1.30=0.13 被 0.22 封顶后与 boost=1.0 的较亮深色完全相同，亮度分档在这里失效；浅色上限保持不变。
-            let a_cap = if k == 0 || k == n_ticks { if dark { 0.26 } else { 0.22 } } else { if dark { 0.17 } else { 0.14 } };
+            let a_cap = if k == 0 || k == n_ticks { v652_hbar_tick_cap_end_a(dark) } else { v652_hbar_tick_cap_mid_a(dark) };
             // v0.2.598：刻度透明度走纯函数 v598_track_tick_a（常规有限输入逐位一致；非有限 / 乘积溢出回落上限 cap）。
             let a = v598_track_tick_a(a_base, tick_boost, a_cap);
             let gc = pt::a(col.ink, a);
@@ -4498,9 +4498,9 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
     let (rx, ry) = empty_aura_rxy(rect);
     let c = Pos2::new(rect.center().x, cy);
     let layers = [
-        (1.20f32, if dark { 0.040 } else { 0.035 }),
-        (0.98, if dark { 0.060 } else { 0.048 }),
-        (0.76, if dark { 0.080 } else { 0.060 }),
+        (1.20f32, v652_empty_aura_outer_a(dark)),
+        (0.98, v652_empty_aura_mid_a(dark)),
+        (0.76, v652_empty_aura_inner_a(dark)),
     ];
     for (k, al) in layers {
         let pts: Vec<Pos2> = (0..=48)
@@ -4534,7 +4534,7 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
             prev = Some(pt2);
         }
     };
-    ring(1.16, 1.22, if dark { 0.22 } else { 0.18 }, 6.5, 5.0);
+    ring(1.16, 1.22, v652_empty_ring_outer_a(dark), 6.5, 5.0);
     ring(0.72, 0.68, v651_empty_inner_ring_a(dark), 3.5, 4.5);
     // 椭圆轨道上的两枚微弱节点光点
     // v0.2.534：极窄 / 极矮容器（rx < 40 或 ry < 20）固定半径 4.0 的外晕会越出 rect → 光点半径随 min(rx × 0.10, ry × 0.20) 收缩（夹在 1.0–4.0）；
@@ -6357,6 +6357,42 @@ fn v651_empty_inner_ring_a(dark: bool) -> f32 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v651_empty_node_core_a(dark: bool) -> f32 {
     if dark { 0.55f32 } else { 0.45f32 }
+}
+/// v0.2.652: hbar track end tick alpha cap (pure, unit-testable) --
+/// dark 0.26f32 (0x3e85_1eb8), light 0.22f32 (0x3e61_47ae), bit-identical to old inline `if dark { 0.26 } else { 0.22 }`;
+/// call site: hbar track end tick alpha cap 1 place; test: v652_hbar_tick_cap_end_a_branches.
+fn v652_hbar_tick_cap_end_a(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.22f32 }
+}
+/// v0.2.652: hbar track middle tick alpha cap (pure, unit-testable) --
+/// dark 0.17f32 (0x3e2e_147b), light 0.14f32 (0x3e0f_5c29), bit-identical to old inline `if dark { 0.17 } else { 0.14 }`;
+/// call site: hbar track middle tick alpha cap 1 place; test: v652_hbar_tick_cap_mid_a_branches.
+fn v652_hbar_tick_cap_mid_a(dark: bool) -> f32 {
+    if dark { 0.17f32 } else { 0.14f32 }
+}
+/// v0.2.652: empty state outer soft aura ellipse alpha (pure, unit-testable) --
+/// dark 0.04f32 (0x3d23_d70a), light 0.035f32 (0x3d0f_5c29), bit-identical to old inline `if dark { 0.04 } else { 0.035 }`;
+/// call site: empty state outer soft aura ellipse 1 place; test: v652_empty_aura_outer_a_branches.
+fn v652_empty_aura_outer_a(dark: bool) -> f32 {
+    if dark { 0.04f32 } else { 0.035f32 }
+}
+/// v0.2.652: empty state middle soft aura ellipse alpha (pure, unit-testable) --
+/// dark 0.06f32 (0x3d75_c28f), light 0.048f32 (0x3d44_9ba6), bit-identical to old inline `if dark { 0.06 } else { 0.048 }`;
+/// call site: empty state middle soft aura ellipse 1 place; test: v652_empty_aura_mid_a_branches.
+fn v652_empty_aura_mid_a(dark: bool) -> f32 {
+    if dark { 0.06f32 } else { 0.048f32 }
+}
+/// v0.2.652: empty state inner soft aura ellipse alpha (pure, unit-testable) --
+/// dark 0.08f32 (0x3da3_d70a), light 0.06f32 (0x3d75_c28f), bit-identical to old inline `if dark { 0.08 } else { 0.06 }`;
+/// call site: empty state inner soft aura ellipse 1 place; test: v652_empty_aura_inner_a_branches.
+fn v652_empty_aura_inner_a(dark: bool) -> f32 {
+    if dark { 0.08f32 } else { 0.06f32 }
+}
+/// v0.2.652: empty state outer dashed ellipse ring alpha (pure, unit-testable) --
+/// dark 0.22f32 (0x3e61_47ae), light 0.18f32 (0x3e38_51ec), bit-identical to old inline `if dark { 0.22 } else { 0.18 }`;
+/// call site: empty state outer dashed ellipse ring 1 place; test: v652_empty_ring_outer_a_branches.
+fn v652_empty_ring_outer_a(dark: bool) -> f32 {
+    if dark { 0.22f32 } else { 0.18f32 }
 }
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
@@ -12270,5 +12306,143 @@ mod tests {
             assert_eq!(v651_empty_node_core_a(false).to_bits(), 0x3ee6_6666);
         }
         assert!(v651_empty_node_core_a(true).to_bits() != v651_empty_node_core_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_hbar_tick_cap_end_a ----
+    #[test]
+    fn v652_hbar_tick_cap_end_a_branches() {
+        use super::v652_hbar_tick_cap_end_a;
+        // v652_hbar_tick_cap_end_a: old inline `if dark { 0.26 } else { 0.22 }` (f32, Python struct exact bits):
+        // dark 0.26f32 (0x3e85_1eb8), light 0.22f32 (0x3e61_47ae); no float input, no degenerate branch.
+        assert_eq!(v652_hbar_tick_cap_end_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v652_hbar_tick_cap_end_a(false).to_bits(), 0x3e61_47ae);
+        assert!(v652_hbar_tick_cap_end_a(true).is_finite());
+        assert!(v652_hbar_tick_cap_end_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_hbar_tick_cap_end_a(dark);
+            assert!(got >= 0.22f32 && got <= 0.26f32);
+            let old: f32 = if dark { 0.26 } else { 0.22 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_hbar_tick_cap_end_a(dark).to_bits(), v652_hbar_tick_cap_end_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_hbar_tick_cap_end_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v652_hbar_tick_cap_end_a(false).to_bits(), 0x3e61_47ae);
+        }
+        assert!(v652_hbar_tick_cap_end_a(true).to_bits() != v652_hbar_tick_cap_end_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_hbar_tick_cap_mid_a ----
+    #[test]
+    fn v652_hbar_tick_cap_mid_a_branches() {
+        use super::v652_hbar_tick_cap_mid_a;
+        // v652_hbar_tick_cap_mid_a: old inline `if dark { 0.17 } else { 0.14 }` (f32, Python struct exact bits):
+        // dark 0.17f32 (0x3e2e_147b), light 0.14f32 (0x3e0f_5c29); no float input, no degenerate branch.
+        assert_eq!(v652_hbar_tick_cap_mid_a(true).to_bits(), 0x3e2e_147b);
+        assert_eq!(v652_hbar_tick_cap_mid_a(false).to_bits(), 0x3e0f_5c29);
+        assert!(v652_hbar_tick_cap_mid_a(true).is_finite());
+        assert!(v652_hbar_tick_cap_mid_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_hbar_tick_cap_mid_a(dark);
+            assert!(got >= 0.14f32 && got <= 0.17f32);
+            let old: f32 = if dark { 0.17 } else { 0.14 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_hbar_tick_cap_mid_a(dark).to_bits(), v652_hbar_tick_cap_mid_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_hbar_tick_cap_mid_a(true).to_bits(), 0x3e2e_147b);
+            assert_eq!(v652_hbar_tick_cap_mid_a(false).to_bits(), 0x3e0f_5c29);
+        }
+        assert!(v652_hbar_tick_cap_mid_a(true).to_bits() != v652_hbar_tick_cap_mid_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_empty_aura_outer_a ----
+    #[test]
+    fn v652_empty_aura_outer_a_branches() {
+        use super::v652_empty_aura_outer_a;
+        // v652_empty_aura_outer_a: old inline `if dark { 0.04 } else { 0.035 }` (f32, Python struct exact bits):
+        // dark 0.04f32 (0x3d23_d70a), light 0.035f32 (0x3d0f_5c29); no float input, no degenerate branch.
+        assert_eq!(v652_empty_aura_outer_a(true).to_bits(), 0x3d23_d70a);
+        assert_eq!(v652_empty_aura_outer_a(false).to_bits(), 0x3d0f_5c29);
+        assert!(v652_empty_aura_outer_a(true).is_finite());
+        assert!(v652_empty_aura_outer_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_empty_aura_outer_a(dark);
+            assert!(got >= 0.035f32 && got <= 0.04f32);
+            let old: f32 = if dark { 0.04 } else { 0.035 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_empty_aura_outer_a(dark).to_bits(), v652_empty_aura_outer_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_empty_aura_outer_a(true).to_bits(), 0x3d23_d70a);
+            assert_eq!(v652_empty_aura_outer_a(false).to_bits(), 0x3d0f_5c29);
+        }
+        assert!(v652_empty_aura_outer_a(true).to_bits() != v652_empty_aura_outer_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_empty_aura_mid_a ----
+    #[test]
+    fn v652_empty_aura_mid_a_branches() {
+        use super::v652_empty_aura_mid_a;
+        // v652_empty_aura_mid_a: old inline `if dark { 0.06 } else { 0.048 }` (f32, Python struct exact bits):
+        // dark 0.06f32 (0x3d75_c28f), light 0.048f32 (0x3d44_9ba6); no float input, no degenerate branch.
+        assert_eq!(v652_empty_aura_mid_a(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v652_empty_aura_mid_a(false).to_bits(), 0x3d44_9ba6);
+        assert!(v652_empty_aura_mid_a(true).is_finite());
+        assert!(v652_empty_aura_mid_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_empty_aura_mid_a(dark);
+            assert!(got >= 0.048f32 && got <= 0.06f32);
+            let old: f32 = if dark { 0.06 } else { 0.048 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_empty_aura_mid_a(dark).to_bits(), v652_empty_aura_mid_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_empty_aura_mid_a(true).to_bits(), 0x3d75_c28f);
+            assert_eq!(v652_empty_aura_mid_a(false).to_bits(), 0x3d44_9ba6);
+        }
+        assert!(v652_empty_aura_mid_a(true).to_bits() != v652_empty_aura_mid_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_empty_aura_inner_a ----
+    #[test]
+    fn v652_empty_aura_inner_a_branches() {
+        use super::v652_empty_aura_inner_a;
+        // v652_empty_aura_inner_a: old inline `if dark { 0.08 } else { 0.06 }` (f32, Python struct exact bits):
+        // dark 0.08f32 (0x3da3_d70a), light 0.06f32 (0x3d75_c28f); no float input, no degenerate branch.
+        assert_eq!(v652_empty_aura_inner_a(true).to_bits(), 0x3da3_d70a);
+        assert_eq!(v652_empty_aura_inner_a(false).to_bits(), 0x3d75_c28f);
+        assert!(v652_empty_aura_inner_a(true).is_finite());
+        assert!(v652_empty_aura_inner_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_empty_aura_inner_a(dark);
+            assert!(got >= 0.06f32 && got <= 0.08f32);
+            let old: f32 = if dark { 0.08 } else { 0.06 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_empty_aura_inner_a(dark).to_bits(), v652_empty_aura_inner_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_empty_aura_inner_a(true).to_bits(), 0x3da3_d70a);
+            assert_eq!(v652_empty_aura_inner_a(false).to_bits(), 0x3d75_c28f);
+        }
+        assert!(v652_empty_aura_inner_a(true).to_bits() != v652_empty_aura_inner_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_empty_ring_outer_a ----
+    #[test]
+    fn v652_empty_ring_outer_a_branches() {
+        use super::v652_empty_ring_outer_a;
+        // v652_empty_ring_outer_a: old inline `if dark { 0.22 } else { 0.18 }` (f32, Python struct exact bits):
+        // dark 0.22f32 (0x3e61_47ae), light 0.18f32 (0x3e38_51ec); no float input, no degenerate branch.
+        assert_eq!(v652_empty_ring_outer_a(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v652_empty_ring_outer_a(false).to_bits(), 0x3e38_51ec);
+        assert!(v652_empty_ring_outer_a(true).is_finite());
+        assert!(v652_empty_ring_outer_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_empty_ring_outer_a(dark);
+            assert!(got >= 0.18f32 && got <= 0.22f32);
+            let old: f32 = if dark { 0.22 } else { 0.18 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_empty_ring_outer_a(dark).to_bits(), v652_empty_ring_outer_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_empty_ring_outer_a(true).to_bits(), 0x3e61_47ae);
+            assert_eq!(v652_empty_ring_outer_a(false).to_bits(), 0x3e38_51ec);
+        }
+        assert!(v652_empty_ring_outer_a(true).to_bits() != v652_empty_ring_outer_a(false).to_bits());
     }
 }

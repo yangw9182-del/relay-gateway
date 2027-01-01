@@ -628,6 +628,13 @@ fn re_antml_param() -> &'static Regex {
     })
 }
 
+/// v0.2.652：`rescue_antml_text_tool_calls` 的正文早退条件
+/// `!text.contains("<invoke") && !text.contains("<antml:invoke")` 抽成纯函数。
+/// 任一 ASCII 子串（区分大小写）出现即返回 false；空串/无标记文本返回 true。
+pub fn v652_antml_text_missing_invoke(text: &str) -> bool {
+    !text.contains("<invoke") && !text.contains("<antml:invoke")
+}
+
 /// P4 边角修复（对齐 `responses_compat.py`）：当少数中转站在回复正文里吐出文本态 `<invoke>` 标签时，
 /// 转换为标准 OpenAI `message.tool_calls` 并清空冗余 XML 块，避免 Codex / Claude 客户端丢工具调用。
 pub fn rescue_antml_text_tool_calls(chat_resp: &mut Value) -> bool {
@@ -644,7 +651,8 @@ pub fn rescue_antml_text_tool_calls(chat_resp: &mut Value) -> bool {
     let Some(text) = msg.get("content").and_then(Value::as_str).map(str::to_string) else {
         return false;
     };
-    if !text.contains("<invoke") && !text.contains("<antml:invoke") {
+    // v0.2.652：早退判定改走纯函数 v652_antml_text_missing_invoke。
+    if v652_antml_text_missing_invoke(&text) {
         return false;
     }
     let mut tool_calls = Vec::new();
@@ -1112,5 +1120,50 @@ mod tests {
         }
         // 退化边界：u64::MAX 仍判为对冲开启（"race"），纯比较不溢出。
         assert_eq!(v594_combined_mode_for_hedge(u64::MAX), "race");
+    }
+
+    // ---------- v0.2.652：antml 正文早退条件纯函数 ----------
+    #[test]
+    fn v652_antml_text_missing_invoke_matches_inline_and_edges() {
+        use super::v652_antml_text_missing_invoke;
+        // 空串 / 普通文本：无标记，返回 true。
+        assert!(v652_antml_text_missing_invoke(""));
+        assert!(v652_antml_text_missing_invoke("plain text"));
+        // 任一标记出现（含前缀不全串）即 false。
+        assert!(!v652_antml_text_missing_invoke("<invoke"));
+        assert!(!v652_antml_text_missing_invoke("<invoke name=\"x\">"));
+        assert!(!v652_antml_text_missing_invoke("<antml:invoke name=\"x\">"));
+        assert!(!v652_antml_text_missing_invoke("a<invoke b<antml:invoke"));
+        assert!(!v652_antml_text_missing_invoke("<antml:invokex"));
+        // 大小写敏感、拼写残缺、非开标签均不算。
+        assert!(v652_antml_text_missing_invoke("<invok"));
+        assert!(v652_antml_text_missing_invoke("<INVOKE"));
+        assert!(v652_antml_text_missing_invoke("< invoke"));
+        assert!(v652_antml_text_missing_invoke("x</invoke>"));
+        assert!(v652_antml_text_missing_invoke("<antml:invo"));
+        // 与旧内联表达式逐值一致。
+        let cases = [
+            "",
+            "plain",
+            "<invoke",
+            "<invoke name=\"x\">",
+            "<antml:invoke>",
+            "<invok",
+            "<INVOKE",
+            "x</invoke>",
+            "<antml:invo",
+            "a<invoke b<antml:invoke",
+        ];
+        for t in cases {
+            let old = !t.contains("<invoke") && !t.contains("<antml:invoke");
+            assert_eq!(v652_antml_text_missing_invoke(t), old, "t={t}");
+        }
+        // json 数值/布尔放进对象里取字段。
+        let obj = json!({
+            "none": v652_antml_text_missing_invoke(""),
+            "has": v652_antml_text_missing_invoke("<invoke>")
+        });
+        assert_eq!(obj["none"].as_bool(), Some(true));
+        assert_eq!(obj["has"].as_bool(), Some(false));
     }
 }

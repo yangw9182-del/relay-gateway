@@ -1350,7 +1350,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let sp_k = if dark { 0.28 } else { 0.40 };
             // v0.2.604：胶囊描边透明度走纯函数 v604_pill_edge_a（常规有限输入逐位一致；非有限回落 0.0）。
             let sp_c = pt::a(pt::mix(tone.c500(), col.border, sp_k), v604_pill_edge_a(sp_a, sp_k));
-            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }), Stroke::new(1.0, sp_c));
+            pt::boxed(p, pr, 11, pt::a(tone.c500(), v652_pill_ledge_face_a(dark)), Stroke::new(1.0, sp_c));
             pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
             let sdc = Pos2::new(pr.min.x + 11.0, pr.center().y);
             p.circle_filled(sdc, 5.2, pt::a(tone.c500(), v641_pill_dot_halo_a(dark)));
@@ -1562,7 +1562,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         } else {
             let base = if dark { col.elevated } else { col.surface };
             let fill = if pressed {
-                pt::mix(base, col.ink, if dark { 0.10 } else { 0.06 })
+                pt::mix(base, col.ink, v652_menu_press_mix_k(dark))
             } else if hov {
                 col.hover()
             } else {
@@ -4048,6 +4048,42 @@ fn v651_hero_bp_face_a(dark: bool) -> f32 {
 fn v651_ops_idle_shadow_u8(dark: bool) -> u8 {
     if dark { 36u8 } else { 12u8 }
 }
+/// v0.2.652: self-check pill base face alpha (pure, unit-testable) --
+/// dark 0.15f32 (0x3e19_999a), light 0.1f32 (0x3dcc_cccd), bit-identical to old inline `if dark { 0.15 } else { 0.1 }`;
+/// call site: self-check pill base face 1 place; test: v652_pill_ledge_face_a_branches.
+fn v652_pill_ledge_face_a(dark: bool) -> f32 {
+    if dark { 0.15f32 } else { 0.1f32 }
+}
+/// v0.2.652: nav menu pressed item ink mix weight (pure, unit-testable) --
+/// dark 0.1f32 (0x3dcc_cccd), light 0.06f32 (0x3d75_c28f), bit-identical to old inline `if dark { 0.1 } else { 0.06 }`;
+/// call site: nav menu pressed item ink mix 1 place; test: v652_menu_press_mix_k_branches.
+fn v652_menu_press_mix_k(dark: bool) -> f32 {
+    if dark { 0.1f32 } else { 0.06f32 }
+}
+/// v0.2.652: hero radius legend dot halo alpha (pure, unit-testable) --
+/// dark 0.18f32 (0x3e38_51ec), light 0.14f32 (0x3e0f_5c29), bit-identical to old inline `if dark { 0.18 } else { 0.14 }`;
+/// call site: hero radius legend dot halo 1 place; test: v652_hero_legend_dot_halo_a_branches.
+fn v652_hero_legend_dot_halo_a(dark: bool) -> f32 {
+    if dark { 0.18f32 } else { 0.14f32 }
+}
+/// v0.2.652: hero radius legend dot ring alpha (pure, unit-testable) --
+/// dark 0.38f32 (0x3ec2_8f5c), light 0.3f32 (0x3e99_999a), bit-identical to old inline `if dark { 0.38 } else { 0.3 }`;
+/// call site: hero radius legend dot ring 1 place; test: v652_hero_legend_dot_ring_a_branches.
+fn v652_hero_legend_dot_ring_a(dark: bool) -> f32 {
+    if dark { 0.38f32 } else { 0.3f32 }
+}
+/// v0.2.652: ops tile hover fill accent mix weight (pure, unit-testable) --
+/// dark 0.06f32 (0x3d75_c28f), light 0.035f32 (0x3d0f_5c29), bit-identical to old inline `if dark { 0.06 } else { 0.035 }`;
+/// call site: ops tile hover fill accent mix 1 place; test: v652_ops_hov_accent_mix_k_branches.
+fn v652_ops_hov_accent_mix_k(dark: bool) -> f32 {
+    if dark { 0.06f32 } else { 0.035f32 }
+}
+/// v0.2.652: ops tile hot ring stroke alpha (pure, unit-testable) --
+/// dark 0.34f32 (0x3eae_147b), light 0.24f32 (0x3e75_c28f), bit-identical to old inline `if dark { 0.34 } else { 0.24 }`;
+/// call site: ops tile hot ring stroke 1 place; test: v652_ops_hot_ring_a_branches.
+fn v652_ops_hot_ring_a(dark: bool) -> f32 {
+    if dark { 0.34f32 } else { 0.24f32 }
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5673,8 +5709,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 }
                 let dc = Pos2::new(lx + 3.0, yy);
                 let tc = tone.c500();
-                p.circle_filled(dc, if dark { 5.6 } else { 5.2 }, pt::a(tc, if dark { 0.18 } else { 0.14 }));
-                p.circle_stroke(dc, 3.8, Stroke::new(1.0, pt::a(tc, if dark { 0.38 } else { 0.30 })));
+                p.circle_filled(dc, if dark { 5.6 } else { 5.2 }, pt::a(tc, v652_hero_legend_dot_halo_a(dark)));
+                p.circle_stroke(dc, 3.8, Stroke::new(1.0, pt::a(tc, v652_hero_legend_dot_ring_a(dark))));
                 p.circle_filled(dc, 2.8, tc);
                 p.circle_filled(Pos2::new(dc.x - 0.6, dc.y - 0.6), 0.8, pt::a(Color32::WHITE, 0.70));
                 let leg_tip = match k {
@@ -6055,7 +6091,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         let fill = if *hot {
             pt::a(Tone::Rose.c500(), v650_ops_hot_face_a(dark))
         } else if hov {
-            pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 })
+            pt::mix(col.hover(), col.accent, v652_ops_hov_accent_mix_k(dark))
         } else if dark {
             col.elevated
         } else {
@@ -6085,7 +6121,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         );
         if *hot {
             let ring = br.expand(1.5);
-            p.rect(ring, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.2, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
+            p.rect(ring, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.2, pt::a(Tone::Rose.c500(), v652_ops_hot_ring_a(dark))), StrokeKind::Inside);
         } else if hov {
             p.rect_filled(
                 Rect::from_min_size(Pos2::new(br.min.x + 1.0, br.min.y + 9.0), Vec2::new(2.5, br.height() - 18.0)),
@@ -11490,5 +11526,143 @@ mod tests {
         }
         for _ in 0..3 { assert_eq!(v651_ops_idle_shadow_u8(true), 36); assert_eq!(v651_ops_idle_shadow_u8(false), 12); }
         assert!(v651_ops_idle_shadow_u8(true) != v651_ops_idle_shadow_u8(false));
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_pill_ledge_face_a ----
+    #[test]
+    fn v652_pill_ledge_face_a_branches() {
+        use super::v652_pill_ledge_face_a;
+        // v652_pill_ledge_face_a: old inline `if dark { 0.15 } else { 0.1 }` (f32, Python struct exact bits):
+        // dark 0.15f32 (0x3e19_999a), light 0.1f32 (0x3dcc_cccd); no float input, no degenerate branch.
+        assert_eq!(v652_pill_ledge_face_a(true).to_bits(), 0x3e19_999a);
+        assert_eq!(v652_pill_ledge_face_a(false).to_bits(), 0x3dcc_cccd);
+        assert!(v652_pill_ledge_face_a(true).is_finite());
+        assert!(v652_pill_ledge_face_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_pill_ledge_face_a(dark);
+            assert!(got >= 0.1f32 && got <= 0.15f32);
+            let old: f32 = if dark { 0.15 } else { 0.1 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_pill_ledge_face_a(dark).to_bits(), v652_pill_ledge_face_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_pill_ledge_face_a(true).to_bits(), 0x3e19_999a);
+            assert_eq!(v652_pill_ledge_face_a(false).to_bits(), 0x3dcc_cccd);
+        }
+        assert!(v652_pill_ledge_face_a(true).to_bits() != v652_pill_ledge_face_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_menu_press_mix_k ----
+    #[test]
+    fn v652_menu_press_mix_k_branches() {
+        use super::v652_menu_press_mix_k;
+        // v652_menu_press_mix_k: old inline `if dark { 0.1 } else { 0.06 }` (f32, Python struct exact bits):
+        // dark 0.1f32 (0x3dcc_cccd), light 0.06f32 (0x3d75_c28f); no float input, no degenerate branch.
+        assert_eq!(v652_menu_press_mix_k(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v652_menu_press_mix_k(false).to_bits(), 0x3d75_c28f);
+        assert!(v652_menu_press_mix_k(true).is_finite());
+        assert!(v652_menu_press_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_menu_press_mix_k(dark);
+            assert!(got >= 0.06f32 && got <= 0.1f32);
+            let old: f32 = if dark { 0.1 } else { 0.06 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_menu_press_mix_k(dark).to_bits(), v652_menu_press_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_menu_press_mix_k(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v652_menu_press_mix_k(false).to_bits(), 0x3d75_c28f);
+        }
+        assert!(v652_menu_press_mix_k(true).to_bits() != v652_menu_press_mix_k(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_hero_legend_dot_halo_a ----
+    #[test]
+    fn v652_hero_legend_dot_halo_a_branches() {
+        use super::v652_hero_legend_dot_halo_a;
+        // v652_hero_legend_dot_halo_a: old inline `if dark { 0.18 } else { 0.14 }` (f32, Python struct exact bits):
+        // dark 0.18f32 (0x3e38_51ec), light 0.14f32 (0x3e0f_5c29); no float input, no degenerate branch.
+        assert_eq!(v652_hero_legend_dot_halo_a(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v652_hero_legend_dot_halo_a(false).to_bits(), 0x3e0f_5c29);
+        assert!(v652_hero_legend_dot_halo_a(true).is_finite());
+        assert!(v652_hero_legend_dot_halo_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_hero_legend_dot_halo_a(dark);
+            assert!(got >= 0.14f32 && got <= 0.18f32);
+            let old: f32 = if dark { 0.18 } else { 0.14 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_hero_legend_dot_halo_a(dark).to_bits(), v652_hero_legend_dot_halo_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_hero_legend_dot_halo_a(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v652_hero_legend_dot_halo_a(false).to_bits(), 0x3e0f_5c29);
+        }
+        assert!(v652_hero_legend_dot_halo_a(true).to_bits() != v652_hero_legend_dot_halo_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_hero_legend_dot_ring_a ----
+    #[test]
+    fn v652_hero_legend_dot_ring_a_branches() {
+        use super::v652_hero_legend_dot_ring_a;
+        // v652_hero_legend_dot_ring_a: old inline `if dark { 0.38 } else { 0.3 }` (f32, Python struct exact bits):
+        // dark 0.38f32 (0x3ec2_8f5c), light 0.3f32 (0x3e99_999a); no float input, no degenerate branch.
+        assert_eq!(v652_hero_legend_dot_ring_a(true).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v652_hero_legend_dot_ring_a(false).to_bits(), 0x3e99_999a);
+        assert!(v652_hero_legend_dot_ring_a(true).is_finite());
+        assert!(v652_hero_legend_dot_ring_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_hero_legend_dot_ring_a(dark);
+            assert!(got >= 0.3f32 && got <= 0.38f32);
+            let old: f32 = if dark { 0.38 } else { 0.3 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_hero_legend_dot_ring_a(dark).to_bits(), v652_hero_legend_dot_ring_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_hero_legend_dot_ring_a(true).to_bits(), 0x3ec2_8f5c);
+            assert_eq!(v652_hero_legend_dot_ring_a(false).to_bits(), 0x3e99_999a);
+        }
+        assert!(v652_hero_legend_dot_ring_a(true).to_bits() != v652_hero_legend_dot_ring_a(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_ops_hov_accent_mix_k ----
+    #[test]
+    fn v652_ops_hov_accent_mix_k_branches() {
+        use super::v652_ops_hov_accent_mix_k;
+        // v652_ops_hov_accent_mix_k: old inline `if dark { 0.06 } else { 0.035 }` (f32, Python struct exact bits):
+        // dark 0.06f32 (0x3d75_c28f), light 0.035f32 (0x3d0f_5c29); no float input, no degenerate branch.
+        assert_eq!(v652_ops_hov_accent_mix_k(true).to_bits(), 0x3d75_c28f);
+        assert_eq!(v652_ops_hov_accent_mix_k(false).to_bits(), 0x3d0f_5c29);
+        assert!(v652_ops_hov_accent_mix_k(true).is_finite());
+        assert!(v652_ops_hov_accent_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_ops_hov_accent_mix_k(dark);
+            assert!(got >= 0.035f32 && got <= 0.06f32);
+            let old: f32 = if dark { 0.06 } else { 0.035 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_ops_hov_accent_mix_k(dark).to_bits(), v652_ops_hov_accent_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_ops_hov_accent_mix_k(true).to_bits(), 0x3d75_c28f);
+            assert_eq!(v652_ops_hov_accent_mix_k(false).to_bits(), 0x3d0f_5c29);
+        }
+        assert!(v652_ops_hov_accent_mix_k(true).to_bits() != v652_ops_hov_accent_mix_k(false).to_bits());
+    }
+    // ---- v0.2.652: extracted dark/light constant v652_ops_hot_ring_a ----
+    #[test]
+    fn v652_ops_hot_ring_a_branches() {
+        use super::v652_ops_hot_ring_a;
+        // v652_ops_hot_ring_a: old inline `if dark { 0.34 } else { 0.24 }` (f32, Python struct exact bits):
+        // dark 0.34f32 (0x3eae_147b), light 0.24f32 (0x3e75_c28f); no float input, no degenerate branch.
+        assert_eq!(v652_ops_hot_ring_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v652_ops_hot_ring_a(false).to_bits(), 0x3e75_c28f);
+        assert!(v652_ops_hot_ring_a(true).is_finite());
+        assert!(v652_ops_hot_ring_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v652_ops_hot_ring_a(dark);
+            assert!(got >= 0.24f32 && got <= 0.34f32);
+            let old: f32 = if dark { 0.34 } else { 0.24 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v652_ops_hot_ring_a(dark).to_bits(), v652_ops_hot_ring_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v652_ops_hot_ring_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v652_ops_hot_ring_a(false).to_bits(), 0x3e75_c28f);
+        }
+        assert!(v652_ops_hot_ring_a(true).to_bits() != v652_ops_hot_ring_a(false).to_bits());
     }
 }

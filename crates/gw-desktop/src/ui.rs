@@ -1947,8 +1947,9 @@ impl NativeApp {
         let logo = Rect::from_min_size(Pos2::new(rect.min.x + 19.0, cy - 12.0), Vec2::splat(24.0));
         // v0.2.638：Logo 柔光 alpha 走纯函数 v638_logo_kpi_glow_f（深 0.42 / 浅 0.30 常量，逐位一致）。
         pt::glow(&p, logo, 7, col.accent, v638_logo_kpi_glow_f(dark), 10);
-        pt::shadow(&p, logo, 7, [0, 1], 2, col.shadow_ink(if dark { 115 } else { 56 }));
-        pt::paint_tex(&p, &self.grads.logo, logo, 7, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.16 } else { 0.22 })));
+        // v0.2.652：Logo 贴地投影 alpha 与玻璃顶缘白高光 alpha 走纯函数 v652_logo_shadow_u8 / v652_logo_led_hl_a（常量分支逐位一致）。
+        pt::shadow(&p, logo, 7, [0, 1], 2, col.shadow_ink(v652_logo_shadow_u8(dark)));
+        pt::paint_tex(&p, &self.grads.logo, logo, 7, Stroke::new(1.0, pt::a(Color32::WHITE, v652_logo_led_hl_a(dark))));
         pt::top_hl(&p, logo, 7, dark, 0.9);
         pt::icon(&p, Rect::from_center_size(logo.center(), Vec2::splat(14.0)), Icon::Activity, Color32::WHITE, 1.7);
         pt::tl(&p, "Relay Gateway", logo.max.x + 10.0, cy, 13.5, true, col.ink);
@@ -1978,7 +1979,8 @@ impl NativeApp {
         pt::top_hl(&p, pill, 12, dark, 0.9);
         let dot_c = Pos2::new(pill.min.x + 15.0, cy);
         let g5 = Tone::Green.c500();
-        p.circle_filled(dot_c, 7.0, pt::a(g5, if dark { 0.10 } else { 0.09 }));
+        // v0.2.652：接口胶囊在线光点外晕淡染 alpha 走纯函数 v652_endpoint_dot_fill_a（常量分支逐位一致）。
+        p.circle_filled(dot_c, 7.0, pt::a(g5, v652_endpoint_dot_fill_a(dark)));
         p.circle_filled(dot_c, 4.8, pt::a(g5, v647_pill_online_mid_a(dark)));
         p.circle_filled(dot_c, 2.8, g5);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.9, pt::a(Color32::WHITE, 0.65));
@@ -13531,6 +13533,27 @@ fn v651_rt_badge_glint_u8(dark: bool) -> u8 {
     if dark { 100 } else { 170 }
 }
 
+/// v0.2.652：顶栏 Logo 贴地投影墨色 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 115 / 浅色 56 常量（无缓动），按旧内联 if dark { 115 } else { 56 } 逐值一致
+/// （u8：dark=true → 115 / 0x73；dark=false → 56 / 0x38）。入参仅 bool，无非有限输入。
+fn v652_logo_shadow_u8(dark: bool) -> u8 {
+    if dark { 115 } else { 56 }
+}
+
+/// v0.2.652：顶栏 Logo 玻璃顶缘受光白高光 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.16 / 浅色 0.22 常量（无缓动），按旧内联 if dark { 0.16 } else { 0.22 } 逐位一致
+/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3e61_47ae）。入参仅 bool，无非有限输入。
+fn v652_logo_led_hl_a(dark: bool) -> f32 {
+    if dark { 0.16_f32 } else { 0.22_f32 }
+}
+
+/// v0.2.652：接口地址胶囊在线光点外晕淡染 alpha（f32，作为 `pt::a(g5, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.10 / 浅色 0.09 常量（无缓动），按旧内联 if dark { 0.10 } else { 0.09 } 逐位一致
+/// （to_bits：dark=true → 0x3dcc_cccd；dark=false → 0x3db8_51ec）。入参仅 bool，无非有限输入。
+fn v652_endpoint_dot_fill_a(dark: bool) -> f32 {
+    if dark { 0.10_f32 } else { 0.09_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17645,5 +17668,81 @@ mod tests {
             assert_eq!(v651_rt_badge_glint_u8(false), 170);
         }
         assert!(v651_rt_badge_glint_u8(true) != v651_rt_badge_glint_u8(false));
+    }
+
+    #[test]
+    fn v652_logo_shadow_u8_branches() {
+        use super::v652_logo_shadow_u8;
+        assert_eq!(v652_logo_shadow_u8(true), 115);
+        assert_eq!(v652_logo_shadow_u8(false), 56);
+        assert_eq!(v652_logo_shadow_u8(true), 0x73);
+        assert_eq!(v652_logo_shadow_u8(false), 0x38);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 115 } else { 56 };
+            assert_eq!(v652_logo_shadow_u8(dark), old);
+        }
+        let lo = v652_logo_shadow_u8(true).min(v652_logo_shadow_u8(false));
+        let hi = v652_logo_shadow_u8(true).max(v652_logo_shadow_u8(false));
+        assert!(lo == 56 && hi == 115 && hi <= 255);
+        for &dark in &[true, false] {
+            let v = v652_logo_shadow_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v652_logo_shadow_u8(true), 115);
+            assert_eq!(v652_logo_shadow_u8(false), 56);
+        }
+        assert!(v652_logo_shadow_u8(true) != v652_logo_shadow_u8(false));
+    }
+
+    #[test]
+    fn v652_logo_led_hl_a_branches() {
+        use super::v652_logo_led_hl_a;
+        assert_eq!(v652_logo_led_hl_a(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v652_logo_led_hl_a(false).to_bits(), 0x3e61_47ae);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.16 } else { 0.22 };
+            assert_eq!(v652_logo_led_hl_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v652_logo_led_hl_a(true).min(v652_logo_led_hl_a(false));
+        let hi = v652_logo_led_hl_a(true).max(v652_logo_led_hl_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v652_logo_led_hl_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v652_logo_led_hl_a(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v652_logo_led_hl_a(false).to_bits(), 0x3e61_47ae);
+        }
+        assert!(v652_logo_led_hl_a(true).to_bits() != v652_logo_led_hl_a(false).to_bits());
+    }
+
+    #[test]
+    fn v652_endpoint_dot_fill_a_branches() {
+        use super::v652_endpoint_dot_fill_a;
+        assert_eq!(v652_endpoint_dot_fill_a(true).to_bits(), 0x3dcc_cccd);
+        assert_eq!(v652_endpoint_dot_fill_a(false).to_bits(), 0x3db8_51ec);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.10 } else { 0.09 };
+            assert_eq!(v652_endpoint_dot_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v652_endpoint_dot_fill_a(true).min(v652_endpoint_dot_fill_a(false));
+        let hi = v652_endpoint_dot_fill_a(true).max(v652_endpoint_dot_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v652_endpoint_dot_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v652_endpoint_dot_fill_a(true).to_bits(), 0x3dcc_cccd);
+            assert_eq!(v652_endpoint_dot_fill_a(false).to_bits(), 0x3db8_51ec);
+        }
+        assert!(v652_endpoint_dot_fill_a(true).to_bits() != v652_endpoint_dot_fill_a(false).to_bits());
     }
 }
