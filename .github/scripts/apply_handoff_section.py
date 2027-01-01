@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Insert a pending handoff section into AI_HANDOFF.md and commit it.
+"""Insert or append a pending handoff section into AI_HANDOFF.md and commit it.
 
 Runs inside GitHub Actions on windows-latest, invoked by the handoff-doc
 workflow. The pending section text lives in
@@ -7,15 +7,19 @@ docs/handoff_pending/sections/<section>.md, so it reaches the repository as a
 small blob and the multi-megabyte AI_HANDOFF.md blob is only ever produced
 server-side by the runner's git push (no 60s API upload window involved).
 """
+import hashlib
 import io
 import os
 import subprocess
-import sys
 
 ANCHOR = (
     '## 5. \u7ed9\u4e0b\u4e00\u4e2a AI \u7684\u5f00\u5c40\u63d0\u793a\u8bcd'
     '\uff08\u53ef\u76f4\u63a5\u590d\u5236\uff09'
 )
+# section -> (exact utf-8 bytes, exact git blob sha1) for append-mode checks
+EXPECT = {
+    '4.755': (8393389, '18ce69943177566fa7efa76b2b9e4a0541890d89'),
+}
 
 
 def run(args):
@@ -23,6 +27,13 @@ def run(args):
     r = subprocess.run(args, check=False)
     if r.returncode != 0:
         raise SystemExit('command failed (%d): %s' % (r.returncode, ' '.join(args)))
+
+
+def blob_sha(data):
+    h = hashlib.sha1()
+    h.update(b'blob %d\x00' % len(data))
+    h.update(data)
+    return h.hexdigest()
 
 
 def main():
@@ -40,16 +51,27 @@ def main():
     print('section         chars=%d bytes=%d' % (len(sec), len(sec.encode('utf-8'))))
     print('anchor count    %d' % s.count(ANCHOR))
 
-    if s.count(ANCHOR) != 1:
-        raise SystemExit('anchor must be unique, got %d' % s.count(ANCHOR))
     if (section + '.1') in s:
         raise SystemExit('section %s already present' % section)
+    if s.count(ANCHOR) == 1:
+        i = s.find(ANCHOR)
+        out = s[:i] + sec.rstrip('\n') + '\n\n' + s[i:]
+    elif s.count(ANCHOR) == 0 and os.environ.get('APPEND_MODE', '1') == '1':
+        out = s + '\n' + sec
+    else:
+        raise SystemExit('anchor count %d unsupported' % s.count(ANCHOR))
 
-    i = s.find(ANCHOR)
-    out = s[:i] + sec.rstrip('\n') + '\n\n' + s[i:]
+    raw = out.encode('utf-8')
+    sha = blob_sha(raw)
+    print('handoff after   chars=%d bytes=%d blob=%s' % (len(out), len(raw), sha))
+    exp = EXPECT.get(section)
+    if exp is not None:
+        if len(raw) != exp[0]:
+            raise SystemExit('size mismatch %d != %d' % (len(raw), exp[0]))
+        if sha != exp[1]:
+            raise SystemExit('blob mismatch %s != %s' % (sha, exp[1]))
+        print('expect ok       bytes=%d blob=%s' % exp)
     io.open(handoff, 'w', encoding='utf-8', newline='').write(out)
-    print('handoff after   chars=%d bytes=%d' % (len(out), len(out.encode('utf-8'))))
-    print('delta           chars=%d' % (len(out) - len(s)))
 
     os.remove(pending)
 
