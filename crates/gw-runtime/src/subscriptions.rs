@@ -4735,7 +4735,7 @@ mod tests {
         assert_eq!(token_tail("中文六个字符测"), "...个字符测");
         assert_eq!(token_tail("中文六个字符测试"), "...字符测试");
         for tok in ["", "a", "123456", "1234567", "abcdefgh", "中文六个字符测试"] {
-            let n = tok.chars().len();
+            let n = tok.chars().count();
             assert_eq!(
                 token_tail(tok) == "***",
                 v653_token_too_short(n),
