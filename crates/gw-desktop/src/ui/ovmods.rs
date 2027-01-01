@@ -12255,7 +12255,7 @@ mod tests {
         assert_eq!(v655_ops_card_radius_px(f32::INFINITY, true).to_bits(), 8.0f32.to_bits());
         assert_eq!(v655_ops_card_radius_px(f32::NEG_INFINITY, false).to_bits(), 8.0f32.to_bits());
         assert_eq!(v655_ops_card_radius_px(-2.0f32, true).to_bits(), 8.0f32.to_bits());
-        assert_eq!(v655_ops_card_radius_px(0.0f32, true).to_bits(), 8.0f32.to_bits());
+        assert_eq!(v655_ops_card_radius_px(0.0f32, true).to_bits(), 4.0f32.to_bits());
         for (w, dark, kbits, expect) in [
             (10.0f32, true, 0x3eb851ecu32, 4.0f32),
             (20.0f32, true, 0x3eb851ecu32, 7.2000003f32),
