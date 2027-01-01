@@ -4248,7 +4248,7 @@ pub async fn relay_any(
                         .body(Body::from(final_bytes))
                         .unwrap_or_else(|_| v662_build_failed_response(wire));
                 }
-                gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, status, .. } => {
+                gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
                     // v0.2.663：流式预头保护——先扣住响应头/事件直到出现可见正文；
                     // 仅 reasoning（stream-reasononly-prehdr）或空流（stream-empty-prehdr）
                     // 不发 200 头、丢弃上游流后走现有重试/换号逻辑。
