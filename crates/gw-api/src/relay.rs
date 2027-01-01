@@ -7227,7 +7227,7 @@ mod tests {
         assert_eq!(v662_next_node_idx(1, 3), Some(2));
         assert_eq!(v662_next_node_idx(2, 3), None);
         assert_eq!(v662_next_node_idx(3, 3), None);
-        assert_eq!(v662_next_node_idx(usize::MAX - 1, usize::MAX), Some(usize::MAX));
+        assert_eq!(v662_next_node_idx(usize::MAX - 1, usize::MAX), None);
         assert_eq!(v662_next_node_idx(usize::MAX, usize::MAX), None);
 
         // 模拟：入口节点多个账号期间始终停在节点 0，耗尽后依次推进，全部耗尽不再前进。
