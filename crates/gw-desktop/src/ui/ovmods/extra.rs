@@ -154,7 +154,7 @@ pub(super) fn head(
         // v0.2.635：模式轨道底缘白高光 alpha 走纯函数 v634_mode_track_hl_a（常量分支逐位一致）。
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v634_mode_track_hl_a(dark))));
         pt::shadow(p, track, 9, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
-        pt::boxed(p, track, 9, track_fill, Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })));
+        pt::boxed(p, track, 9, track_fill, Stroke::new(1.0, pt::a(col.border, v648_mode_track_bd_a(dark))));
         let act_idx = items.iter().position(|(m, _, _)| mode == *m).unwrap_or(0);
         let mut th_x = track.min.x + inset;
         for (k, (_, _, w)) in items.iter().enumerate() {
@@ -192,7 +192,7 @@ pub(super) fn head(
         // v0.2.550：滑块补顶部受光面（纸白 / 强调色轻染）+ 底缘反光线 + 强调色描边，选中态更有分量。
         let t_hi = if dark { pt::mix(thumb_bg, col.accent, 0.16_f32) } else { pt::mix(thumb_bg, col.surface_hi(), 0.85_f32) };
         pt::boxed(p, thumb_r, pt::R_SMALL, t_hi, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.52_f32), if dark { 0.94 } else { 0.90 })));
-        p.hline(egui::Rangef::new(thumb_r.min.x + 5.0, thumb_r.max.x - 5.0), thumb_r.max.y - 1.2, Stroke::new(1.0, Color32::from_white_alpha(if dark { 16 } else { 120 })));
+        p.hline(egui::Rangef::new(thumb_r.min.x + 5.0, thumb_r.max.x - 5.0), thumb_r.max.y - 1.2, Stroke::new(1.0, Color32::from_white_alpha(v648_thumb_top_hl_u8(dark))));
         pt::top_hl(p, thumb_r, pt::R_SMALL, dark, 0.95);
         let mut ix = track.min.x + inset;
         for (m, label, w) in items.iter() {
@@ -555,7 +555,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 pt::paint_tex(p, band, lr, 6, Stroke::new(1.0, pt::a(col.divider(), if dark { 0.82 } else { 0.80 })));
                 pt::top_hl(p, lr, 6, dark, 0.9);
                 p.hline(egui::Rangef::new(lr.min.x, lr.max.x), lr.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.86 } else { 0.78 })));
-                p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.07 } else { 0.60 })));
+                p.hline(egui::Rangef::new(lr.min.x + 6.0, lr.max.x - 6.0), lr.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, v648_legend_top_hl_a(dark))));
                 if lr.width() > 36.0 {
                     // v0.2.572：渐变线宽走纯函数 v572_line_gw（常规宽度逐像素一致，非有限宽归最小 16）。
                     pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(lr.min.x + 10.0, lr.max.y - 1.4), Vec2::new(v572_line_gw(lr.width()), 1.2)), pt::a(col.accent, if dark { 0.52 } else { 0.40 }), pt::a(col.accent, 0.0));
@@ -3786,6 +3786,27 @@ fn v647_donut_card_shadow_u8(dark: bool) -> u8 {
 /// （u8：dark=true → 40 / 0x28；dark=false → 80 / 0x50）。入参仅 bool，无非有限输入。
 fn v647_fail_tick_top_hl_u8(dark: bool) -> u8 {
     if dark { 40 } else { 80 }
+}
+
+/// v0.2.648：模式分段轨道描边边框色 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.85 / 浅色 0.80 常量（无缓动），按旧内联 `if dark { 0.85 } else { 0.80 }` 逐位一致
+/// （to_bits：dark=true → 0x3f59_999a；dark=false → 0x3f4c_cccd）。入参仅 bool，无非有限输入。
+fn v648_mode_track_bd_a(dark: bool) -> f32 {
+    if dark { 0.85_f32 } else { 0.80_f32 }
+}
+
+/// v0.2.648：链路条占比拇指顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 16 / 浅色 120 常量（无缓动），按旧内联 if dark { 16 } else { 120 } 逐值一致
+/// （u8：dark=true → 16 / 0x10；dark=false → 120 / 0x78）。入参仅 bool，无非有限输入。
+fn v648_thumb_top_hl_u8(dark: bool) -> u8 {
+    if dark { 16 } else { 120 }
+}
+
+/// v0.2.648：环形图图例条顶部受光白高光 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.07 / 浅色 0.60 常量（无缓动），按旧内联 `if dark { 0.07 } else { 0.60 }` 逐位一致
+/// （to_bits：dark=true → 0x3d8f_5c29；dark=false → 0x3f19_999a）。入参仅 bool，无非有限输入。
+fn v648_legend_top_hl_a(dark: bool) -> f32 {
+    if dark { 0.07_f32 } else { 0.60_f32 }
 }
 
 #[cfg(test)]
@@ -7328,5 +7349,81 @@ mod tests {
             assert_eq!(v647_fail_tick_top_hl_u8(false), 80);
         }
         assert!(v647_fail_tick_top_hl_u8(false) > v647_fail_tick_top_hl_u8(true));
+    }
+
+    #[test]
+    fn v648_mode_track_bd_a_branches() {
+        use super::v648_mode_track_bd_a;
+        assert_eq!(v648_mode_track_bd_a(true).to_bits(), 0x3f59_999a);
+        assert_eq!(v648_mode_track_bd_a(false).to_bits(), 0x3f4c_cccd);
+        for &dark in &[true, false] {
+            let old = if dark { 0.85 } else { 0.80 };
+            assert_eq!(v648_mode_track_bd_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v648_mode_track_bd_a(true).min(v648_mode_track_bd_a(false));
+        let hi = v648_mode_track_bd_a(true).max(v648_mode_track_bd_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v648_mode_track_bd_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v648_mode_track_bd_a(true).to_bits(), 0x3f59_999a);
+            assert_eq!(v648_mode_track_bd_a(false).to_bits(), 0x3f4c_cccd);
+        }
+        assert!(v648_mode_track_bd_a(true).to_bits() == 0x3f59_999a && v648_mode_track_bd_a(false).to_bits() == 0x3f4c_cccd);
+    }
+
+    #[test]
+    fn v648_thumb_top_hl_u8_branches() {
+        use super::v648_thumb_top_hl_u8;
+        assert_eq!(v648_thumb_top_hl_u8(true), 16);
+        assert_eq!(v648_thumb_top_hl_u8(false), 120);
+        assert_eq!(v648_thumb_top_hl_u8(true), 0x10);
+        assert_eq!(v648_thumb_top_hl_u8(false), 0x78);
+        for &dark in &[true, false] {
+            let old = if dark { 16 } else { 120 };
+            assert_eq!(v648_thumb_top_hl_u8(dark), old);
+        }
+        let lo = v648_thumb_top_hl_u8(true).min(v648_thumb_top_hl_u8(false));
+        let hi = v648_thumb_top_hl_u8(true).max(v648_thumb_top_hl_u8(false));
+        assert!(lo == 16 && hi == 120);
+        for &dark in &[true, false] {
+            let v = v648_thumb_top_hl_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v648_thumb_top_hl_u8(true), 16);
+            assert_eq!(v648_thumb_top_hl_u8(false), 120);
+        }
+        assert!(v648_thumb_top_hl_u8(true) != v648_thumb_top_hl_u8(false));
+    }
+
+    #[test]
+    fn v648_legend_top_hl_a_branches() {
+        use super::v648_legend_top_hl_a;
+        assert_eq!(v648_legend_top_hl_a(true).to_bits(), 0x3d8f_5c29);
+        assert_eq!(v648_legend_top_hl_a(false).to_bits(), 0x3f19_999a);
+        for &dark in &[true, false] {
+            let old = if dark { 0.07 } else { 0.60 };
+            assert_eq!(v648_legend_top_hl_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v648_legend_top_hl_a(true).min(v648_legend_top_hl_a(false));
+        let hi = v648_legend_top_hl_a(true).max(v648_legend_top_hl_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v648_legend_top_hl_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v648_legend_top_hl_a(true).to_bits(), 0x3d8f_5c29);
+            assert_eq!(v648_legend_top_hl_a(false).to_bits(), 0x3f19_999a);
+        }
+        assert!(v648_legend_top_hl_a(true).to_bits() == 0x3d8f_5c29 && v648_legend_top_hl_a(false).to_bits() == 0x3f19_999a);
     }
 }

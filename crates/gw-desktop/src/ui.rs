@@ -1301,7 +1301,7 @@ impl NativeApp {
                         };
                         let acc_chip = egui::Frame::new()
                             .fill(pt::a(atone, if col.dark { 0.09 } else { 0.055 }))
-                            .stroke(Stroke::new(1.0, pt::a(atone, if col.dark { 0.28 } else { 0.20 })))
+                            .stroke(Stroke::new(1.0, pt::a(atone, v648_acc_chip_ring_a(col.dark))))
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(Margin::symmetric(8, 3))
                             .shadow(egui::Shadow {
@@ -1971,7 +1971,7 @@ impl NativeApp {
         // v0.2.497：接口胶囊恢复光影 —— 浮层底 + 投影 + 顶部高光 + 三层绿色在线光点，悬停染强调色并起光晕。
         let phv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_anim_endpt"), pill_hov, 0.14);
         pt::glow(&p, pill, 12, col.accent, 0.22 * phv, 10);
-        pt::shadow(&p, pill, 12, [0, 1], 3, col.shadow_ink(if dark { 102 } else { 33 }));
+        pt::shadow(&p, pill, 12, [0, 1], 3, col.shadow_ink(v648_pill_shadow_u8(dark)));
         let pill_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.14 } else { 0.08 } * phv);
         let pill_bd = pt::mix(col.border, col.accent, 0.55 * phv);
         pt::boxed(&p, pill, 12, pill_fill, Stroke::new(1.0, pill_bd));
@@ -2148,7 +2148,7 @@ impl NativeApp {
         // v0.2.497：搜索框恢复光影 —— 内凹底 + 落影 + 顶部内阴影；聚焦 / 悬停时起强调色光晕与描边。
         let focus_glow = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_search").with("fg"), focused, 0.14);
         pt::glow(&p, sr, 9, col.accent, (0.20 + 0.22 * shv) * (0.35 + 0.65 * focus_glow), 12);
-        pt::shadow(&p, sr, 9, [0, 1], 3, col.shadow_ink(if dark { 107 } else { 33 }));
+        pt::shadow(&p, sr, 9, [0, 1], 3, col.shadow_ink(v648_search_shadow_u8(dark)));
         let search_fill = pt::mix(col.elevated, col.accent, if dark { 0.10 } else { 0.05 } * shv);
         let search_stroke = if focused { pt::a(col.accent, 0.78) } else { pt::mix(col.border, col.accent, 0.42 * shv) };
         pt::boxed(&p, sr, 9, search_fill, Stroke::new(1.0, search_stroke));
@@ -13447,6 +13447,27 @@ fn v647_toast_top_hl_u8(dark: bool) -> u8 {
     if dark { 18 } else { 34 }
 }
 
+/// v0.2.648：登录反代账号信息芯片描边语义色 alpha（f32，作为 `pt::a(atone, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.28 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.20 }` 逐位一致
+/// （to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
+fn v648_acc_chip_ring_a(dark: bool) -> f32 {
+    if dark { 0.28_f32 } else { 0.20_f32 }
+}
+
+/// v0.2.648：接口胶囊底部柔和落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 102 / 浅色 33 常量（无缓动），按旧内联 if dark { 102 } else { 33 } 逐值一致
+/// （u8：dark=true → 102 / 0x66；dark=false → 33 / 0x21）。入参仅 bool，无非有限输入。
+fn v648_pill_shadow_u8(dark: bool) -> u8 {
+    if dark { 102 } else { 33 }
+}
+
+/// v0.2.648：顶部搜索框底部柔和落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 107 / 浅色 33 常量（无缓动），按旧内联 if dark { 107 } else { 33 } 逐值一致
+/// （u8：dark=true → 107 / 0x6b；dark=false → 33 / 0x21）。入参仅 bool，无非有限输入。
+fn v648_search_shadow_u8(dark: bool) -> u8 {
+    if dark { 107 } else { 33 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17256,5 +17277,82 @@ mod tests {
             assert_eq!(v647_toast_top_hl_u8(false), 34);
         }
         assert!(v647_toast_top_hl_u8(false) > v647_toast_top_hl_u8(true));
+    }
+
+    #[test]
+    fn v648_acc_chip_ring_a_branches() {
+        use super::v648_acc_chip_ring_a;
+        assert_eq!(v648_acc_chip_ring_a(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v648_acc_chip_ring_a(false).to_bits(), 0x3e4c_cccd);
+        for &dark in &[true, false] {
+            let old = if dark { 0.28 } else { 0.20 };
+            assert_eq!(v648_acc_chip_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v648_acc_chip_ring_a(true).min(v648_acc_chip_ring_a(false));
+        let hi = v648_acc_chip_ring_a(true).max(v648_acc_chip_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v648_acc_chip_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v648_acc_chip_ring_a(true).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v648_acc_chip_ring_a(false).to_bits(), 0x3e4c_cccd);
+        }
+        assert!(v648_acc_chip_ring_a(true).to_bits() == 0x3e8f_5c29 && v648_acc_chip_ring_a(false).to_bits() == 0x3e4c_cccd);
+    }
+
+    #[test]
+    fn v648_pill_shadow_u8_branches() {
+        use super::v648_pill_shadow_u8;
+        assert_eq!(v648_pill_shadow_u8(true), 102);
+        assert_eq!(v648_pill_shadow_u8(false), 33);
+        assert_eq!(v648_pill_shadow_u8(true), 0x66);
+        assert_eq!(v648_pill_shadow_u8(false), 0x21);
+        for &dark in &[true, false] {
+            let old = if dark { 102 } else { 33 };
+            assert_eq!(v648_pill_shadow_u8(dark), old);
+        }
+        let lo = v648_pill_shadow_u8(true).min(v648_pill_shadow_u8(false));
+        let hi = v648_pill_shadow_u8(true).max(v648_pill_shadow_u8(false));
+        assert!(lo == 33 && hi == 102);
+        for &dark in &[true, false] {
+            let v = v648_pill_shadow_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v648_pill_shadow_u8(true), 102);
+            assert_eq!(v648_pill_shadow_u8(false), 33);
+        }
+        assert!(v648_pill_shadow_u8(true) != v648_pill_shadow_u8(false));
+    }
+
+    #[test]
+    fn v648_search_shadow_u8_branches() {
+        use super::v648_search_shadow_u8;
+        assert_eq!(v648_search_shadow_u8(true), 107);
+        assert_eq!(v648_search_shadow_u8(false), 33);
+        assert_eq!(v648_search_shadow_u8(true), 0x6b);
+        assert_eq!(v648_search_shadow_u8(false), 0x21);
+        for &dark in &[true, false] {
+            let old = if dark { 107 } else { 33 };
+            assert_eq!(v648_search_shadow_u8(dark), old);
+        }
+        let lo = v648_search_shadow_u8(true).min(v648_search_shadow_u8(false));
+        let hi = v648_search_shadow_u8(true).max(v648_search_shadow_u8(false));
+        assert!(lo == 33 && hi == 107);
+        for &dark in &[true, false] {
+            let v = v648_search_shadow_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v648_search_shadow_u8(true), 107);
+            assert_eq!(v648_search_shadow_u8(false), 33);
+        }
+        assert!(v648_search_shadow_u8(true) != v648_search_shadow_u8(false));
     }
 }

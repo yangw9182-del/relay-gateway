@@ -1,4 +1,10 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.648：总览模块第一百五十二轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 头部计数胶囊语义柔光 / 分段控件轨道描边透明度抽成纯函数 v648_head_pill_glow_a / v648_seg_track_edge_a（head_pill / seg 各 1 处，共 2 处调用点）；
+//! - hero 状态胶囊信标外晕 / hero 竖分隔线强调色透明度抽成纯函数 v648_status_pill_dot_halo_a / v648_hero_divider_a（hero 状态胶囊 / hero 右栏各 1 处，共 2 处调用点）；
+//! - 常用运维瓦片进度条柔光 / traffic 迷你轨道墨色混色权重抽成纯函数 v648_kpi_bar_glow_a / v648_traffic_track_mix_k（kpi 瓦片 / traffic 迷你轨道各 1 处，共 2 处调用点）；
+//! - 新增测试 6 个 v648_head_pill_glow_a_branches / v648_seg_track_edge_a_branches / v648_status_pill_dot_halo_a_branches /
+//!   v648_hero_divider_a_branches / v648_kpi_bar_glow_a_branches / v648_traffic_track_mix_k_branches，覆盖深浅两档位型、旧内联对照与重复调用稳定性；测试数 207 -> 213。
 //! v0.2.647：总览模块第一百五十一轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 分段控件轨顶内阴影 / 滑块强调色柔光 / 滑块投影透明度抽成纯函数 v647_seg_track_inset_a / v647_seg_thumb_glow_a / v647_seg_thumb_shadow_a（seg 各 1 处，共 3 处调用点）；
 //! - 主操作按钮常态投影 / 独立徽章底白透明度 / 次按钮常态投影透明度抽成纯函数 v647_hero_primary_shadow_a / v647_hero_badge_hi_u8 / v647_hero_secondary_shadow_a（hero 动作按钮各 1 处，共 3 处调用点）；
@@ -1036,7 +1042,7 @@ fn head_pill(p: &Painter, col: &Colors, tex: &egui::TextureHandle, right: f32, y
     let (pill_w, pill_x) = head_pill_geom(tw, right, left);
     let r = Rect::from_min_size(Pos2::new(pill_x, y), Vec2::new(pill_w, 22.0));
     // v0.2.498：右上角计数胶囊（成功率 / 站点率 / OpenAI 兼容）启用烘焙贴图 grads.pct_pill（浮层底 + 琥珀柔光）+ 语义光晕。
-    pt::glow(p, r, 11, fg, if col.dark { 0.20 } else { 0.14 }, 8);
+    pt::glow(p, r, 11, fg, v648_head_pill_glow_a(col.dark), 8);
     pt::shadow(p, r, 11, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v637_pill_shadow_a(col.dark)));
     pt::paint_tex_cr(p, tex, r, CornerRadius::same(11), Stroke::new(1.0, pt::a(fg, 0.34)));
     pt::top_hl(p, r, 11, col.dark, v644_top_hl_a());
@@ -1087,7 +1093,7 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         rect,
         pt::R_CTRL,
         track_fill,
-        Stroke::new(1.0, pt::a(col.border, if dark { 0.85 } else { 0.80 })),
+        Stroke::new(1.0, pt::a(col.border, v648_seg_track_edge_a(dark))),
     );
     let inset = 3.0;
     let inner = rect.shrink(inset);
@@ -1295,7 +1301,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         pt::boxed(p, pr, 11, pt::a(okc, v645_status_pill_face_a(dark)), Stroke::new(1.0, st_c));
         pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
-        p.circle_filled(dc, 6.2, pt::a(okc, if dark { 0.14 } else { 0.12 }));
+        p.circle_filled(dc, 6.2, pt::a(okc, v648_status_pill_dot_halo_a(dark)));
         p.circle_filled(dc, 4.2, pt::a(okc, if dark { 0.30 } else { 0.26 }));
         p.circle_filled(dc, 2.8, okc);
         p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.85, pt::a(Color32::WHITE, 0.68));
@@ -1466,7 +1472,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let vy0 = ct + 8.0;
         let vy1 = bot - 8.0;
         let (d0, d1) = (vy0 + 10.0, vy1 - 10.0);
-        p.vline(vx, egui::Rangef::new(d0, d1), Stroke::new(1.0, pt::a(col.accent, if dark { 0.24 } else { 0.18 })));
+        p.vline(vx, egui::Rangef::new(d0, d1), Stroke::new(1.0, pt::a(col.accent, v648_hero_divider_a(dark))));
         let mut m = egui::Mesh::default();
         let tr = Color32::TRANSPARENT;
         let cc = pt::a(col.border, 0.85);
@@ -1792,7 +1798,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             let fw = kpi_bar_fill_w(trk.width(), ratio);
             let fill = Rect::from_min_size(trk.min, Vec2::new(fw, 4.0));
             // v0.2.497：进度条恢复柔光 + 微高光。
-            pt::glow(p, fill, 2, tone.c500(), if dark { 0.50 } else { 0.34 }, 6);
+            pt::glow(p, fill, 2, tone.c500(), v648_kpi_bar_glow_a(dark), 6);
             p.rect_filled(fill, CornerRadius::same(2), if dark { pt::mix(tone.c500(), Color32::WHITE, 0.12) } else { tone.c600() });
             p.hline(egui::Rangef::new(fill.min.x + 2.0, fill.max.x - 2.0), fill.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::WHITE, 0.34)));
         }
@@ -3868,6 +3874,54 @@ fn v647_hero_badge_hi_u8(dark: bool) -> u8 {
 fn v647_hero_secondary_shadow_a(dark: bool) -> f32 {
     if dark { 0.38f32 } else { 0.12f32 }
 }
+/// v0.2.648：头部计数胶囊语义柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.20（0x3e4c_cccd）、浅色恒 0.14（0x3e0f_5c29），与旧内联 `if dark { 0.20 } else { 0.14 }` 逐位一致；
+/// 语义：头部计数胶囊 `pt::glow(p, r, 11, fg, a, 8)` 的前景语义色柔光透明度；
+/// 调用点：头部计数胶囊柔光 1 处；测试名：v648_head_pill_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v648_head_pill_glow_a(dark: bool) -> f32 {
+    if dark { 0.20f32 } else { 0.14f32 }
+}
+/// v0.2.648：分段控件轨道描边透明度（纯逻辑，便于单测）——
+/// 深色恒 0.85（0x3f59_999a）、浅色恒 0.80（0x3f4c_cccd），与旧内联 `if dark { 0.85 } else { 0.80 }` 逐位一致；
+/// 语义：seg 轨道 `pt::a(col.border, a)` 的描边色透明度；
+/// 调用点：seg 轨道描边 1 处；测试名：v648_seg_track_edge_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v648_seg_track_edge_a(dark: bool) -> f32 {
+    if dark { 0.85f32 } else { 0.80f32 }
+}
+/// v0.2.648：hero 状态胶囊信标外晕透明度（纯逻辑，便于单测）——
+/// 深色恒 0.14（0x3e0f_5c29）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.14 } else { 0.12 }` 逐位一致；
+/// 语义：状态胶囊信标外晕 `pt::a(okc, a)` 的语义色透明度；
+/// 调用点：hero 状态胶囊信标外晕 1 处；测试名：v648_status_pill_dot_halo_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v648_status_pill_dot_halo_a(dark: bool) -> f32 {
+    if dark { 0.14f32 } else { 0.12f32 }
+}
+/// v0.2.648：hero 竖分隔线强调色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.24（0x3e75_c28f）、浅色恒 0.18（0x3e38_51ec），与旧内联 `if dark { 0.24 } else { 0.18 }` 逐位一致；
+/// 语义：hero 右侧竖分隔线 `pt::a(col.accent, a)` 的强调色透明度；
+/// 调用点：hero 竖分隔线 1 处；测试名：v648_hero_divider_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v648_hero_divider_a(dark: bool) -> f32 {
+    if dark { 0.24f32 } else { 0.18f32 }
+}
+/// v0.2.648：常用运维瓦片进度条柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.50（0x3f00_0000）、浅色恒 0.34（0x3eae_147b），与旧内联 `if dark { 0.50 } else { 0.34 }` 逐位一致；
+/// 语义：KPI 瓦片进度条 `pt::glow(p, fill, 2, tone.c500(), a, 6)` 的语义色柔光透明度；
+/// 调用点：KPI 瓦片进度条柔光 1 处；测试名：v648_kpi_bar_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v648_kpi_bar_glow_a(dark: bool) -> f32 {
+    if dark { 0.50f32 } else { 0.34f32 }
+}
+/// v0.2.648：traffic 迷你轨道墨色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.085（0x3dae_147b）、浅色恒 0.06（0x3d75_c28f），与旧内联 `if dark { 0.085 } else { 0.06 }` 逐位一致；
+/// 语义：traffic 迷你轨道 `pt::mix(col.surface, col.ink, k)` 的墨色混色权重；
+/// 调用点：traffic 迷你轨道底色 1 处；测试名：v648_traffic_track_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v648_traffic_track_mix_k(dark: bool) -> f32 {
+    if dark { 0.085f32 } else { 0.06f32 }
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5624,7 +5678,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let tx1 = body.max.x - 44.0;
                     if tx1 > tx0 {
                         let trk = Rect::from_min_max(Pos2::new(tx0, by - 2.0), Pos2::new(tx1, by + 2.0));
-                        p.rect_filled(trk, CornerRadius::same(2), pt::mix(col.surface, col.ink, if dark { 0.085 } else { 0.06 }));
+                        p.rect_filled(trk, CornerRadius::same(2), pt::mix(col.surface, col.ink, v648_traffic_track_mix_k(dark)));
                         // v0.2.572：占比条填充宽走纯函数 geo_bar_fill_w（常规有限输入逐位不变；非有限 / 退化回落 0）。
                         let wfill = geo_bar_fill_w(tx1 - tx0, n, mx_n);
                         let bar = Rect::from_min_max(Pos2::new(tx0, by - 2.0), Pos2::new(tx0 + wfill, by + 2.0));
@@ -10753,5 +10807,149 @@ mod tests {
             assert_eq!(v647_hero_secondary_shadow_a(false).to_bits(), 0x3df5_c28f);
         }
         assert_eq!(v647_hero_secondary_shadow_a(false), 0.12f32);
+    }
+
+    // ---- v0.2.648：头部计数胶囊语义柔光透明度抽离 v648_head_pill_glow_a ----
+    #[test]
+    fn v648_head_pill_glow_a_branches() {
+        use super::v648_head_pill_glow_a;
+        // v648_head_pill_glow_a：旧内联 `if dark { 0.20 } else { 0.14 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.20（0x3e4c_cccd）、浅色恒 0.14（0x3e0f_5c29）；无浮点输入、无退化分支。
+        assert_eq!(v648_head_pill_glow_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v648_head_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
+        assert!(v648_head_pill_glow_a(true).is_finite());
+        assert!(v648_head_pill_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v648_head_pill_glow_a(dark);
+            assert!(got >= 0.14f32 && got <= 0.2f32);
+            let old: f32 = if dark { 0.20 } else { 0.14 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v648_head_pill_glow_a(dark).to_bits(), v648_head_pill_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v648_head_pill_glow_a(true).to_bits(), 0x3e4c_cccd);
+            assert_eq!(v648_head_pill_glow_a(false).to_bits(), 0x3e0f_5c29);
+        }
+        assert_eq!(v648_head_pill_glow_a(false), 0.14f32);
+    }
+
+    // ---- v0.2.648：分段控件轨道描边透明度抽离 v648_seg_track_edge_a ----
+    #[test]
+    fn v648_seg_track_edge_a_branches() {
+        use super::v648_seg_track_edge_a;
+        // v648_seg_track_edge_a：旧内联 `if dark { 0.85 } else { 0.80 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.85（0x3f59_999a）、浅色恒 0.80（0x3f4c_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v648_seg_track_edge_a(true).to_bits(), 0x3f59_999a);
+        assert_eq!(v648_seg_track_edge_a(false).to_bits(), 0x3f4c_cccd);
+        assert!(v648_seg_track_edge_a(true).is_finite());
+        assert!(v648_seg_track_edge_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v648_seg_track_edge_a(dark);
+            assert!(got >= 0.8f32 && got <= 0.85f32);
+            let old: f32 = if dark { 0.85 } else { 0.80 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v648_seg_track_edge_a(dark).to_bits(), v648_seg_track_edge_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v648_seg_track_edge_a(true).to_bits(), 0x3f59_999a);
+            assert_eq!(v648_seg_track_edge_a(false).to_bits(), 0x3f4c_cccd);
+        }
+        assert_eq!(v648_seg_track_edge_a(false), 0.8f32);
+    }
+
+    // ---- v0.2.648：hero 状态胶囊信标外晕透明度抽离 v648_status_pill_dot_halo_a ----
+    #[test]
+    fn v648_status_pill_dot_halo_a_branches() {
+        use super::v648_status_pill_dot_halo_a;
+        // v648_status_pill_dot_halo_a：旧内联 `if dark { 0.14 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.14（0x3e0f_5c29）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v648_status_pill_dot_halo_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v648_status_pill_dot_halo_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v648_status_pill_dot_halo_a(true).is_finite());
+        assert!(v648_status_pill_dot_halo_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v648_status_pill_dot_halo_a(dark);
+            assert!(got >= 0.12f32 && got <= 0.14f32);
+            let old: f32 = if dark { 0.14 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v648_status_pill_dot_halo_a(dark).to_bits(), v648_status_pill_dot_halo_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v648_status_pill_dot_halo_a(true).to_bits(), 0x3e0f_5c29);
+            assert_eq!(v648_status_pill_dot_halo_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v648_status_pill_dot_halo_a(false), 0.12f32);
+    }
+
+    // ---- v0.2.648：hero 竖分隔线强调色透明度抽离 v648_hero_divider_a ----
+    #[test]
+    fn v648_hero_divider_a_branches() {
+        use super::v648_hero_divider_a;
+        // v648_hero_divider_a：旧内联 `if dark { 0.24 } else { 0.18 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.24（0x3e75_c28f）、浅色恒 0.18（0x3e38_51ec）；无浮点输入、无退化分支。
+        assert_eq!(v648_hero_divider_a(true).to_bits(), 0x3e75_c28f);
+        assert_eq!(v648_hero_divider_a(false).to_bits(), 0x3e38_51ec);
+        assert!(v648_hero_divider_a(true).is_finite());
+        assert!(v648_hero_divider_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v648_hero_divider_a(dark);
+            assert!(got >= 0.18f32 && got <= 0.24f32);
+            let old: f32 = if dark { 0.24 } else { 0.18 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v648_hero_divider_a(dark).to_bits(), v648_hero_divider_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v648_hero_divider_a(true).to_bits(), 0x3e75_c28f);
+            assert_eq!(v648_hero_divider_a(false).to_bits(), 0x3e38_51ec);
+        }
+        assert_eq!(v648_hero_divider_a(false), 0.18f32);
+    }
+
+    // ---- v0.2.648：常用运维瓦片进度条柔光透明度抽离 v648_kpi_bar_glow_a ----
+    #[test]
+    fn v648_kpi_bar_glow_a_branches() {
+        use super::v648_kpi_bar_glow_a;
+        // v648_kpi_bar_glow_a：旧内联 `if dark { 0.50 } else { 0.34 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.50（0x3f00_0000）、浅色恒 0.34（0x3eae_147b）；无浮点输入、无退化分支。
+        assert_eq!(v648_kpi_bar_glow_a(true).to_bits(), 0x3f00_0000);
+        assert_eq!(v648_kpi_bar_glow_a(false).to_bits(), 0x3eae_147b);
+        assert!(v648_kpi_bar_glow_a(true).is_finite());
+        assert!(v648_kpi_bar_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v648_kpi_bar_glow_a(dark);
+            assert!(got >= 0.34f32 && got <= 0.5f32);
+            let old: f32 = if dark { 0.50 } else { 0.34 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v648_kpi_bar_glow_a(dark).to_bits(), v648_kpi_bar_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v648_kpi_bar_glow_a(true).to_bits(), 0x3f00_0000);
+            assert_eq!(v648_kpi_bar_glow_a(false).to_bits(), 0x3eae_147b);
+        }
+        assert_eq!(v648_kpi_bar_glow_a(false), 0.34f32);
+    }
+
+    // ---- v0.2.648：traffic 迷你轨道墨色混色权重抽离 v648_traffic_track_mix_k ----
+    #[test]
+    fn v648_traffic_track_mix_k_branches() {
+        use super::v648_traffic_track_mix_k;
+        // v648_traffic_track_mix_k：旧内联 `if dark { 0.085 } else { 0.06 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.085（0x3dae_147b）、浅色恒 0.06（0x3d75_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v648_traffic_track_mix_k(true).to_bits(), 0x3dae_147b);
+        assert_eq!(v648_traffic_track_mix_k(false).to_bits(), 0x3d75_c28f);
+        assert!(v648_traffic_track_mix_k(true).is_finite());
+        assert!(v648_traffic_track_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v648_traffic_track_mix_k(dark);
+            assert!(got >= 0.06f32 && got <= 0.085f32);
+            let old: f32 = if dark { 0.085 } else { 0.06 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v648_traffic_track_mix_k(dark).to_bits(), v648_traffic_track_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v648_traffic_track_mix_k(true).to_bits(), 0x3dae_147b);
+            assert_eq!(v648_traffic_track_mix_k(false).to_bits(), 0x3d75_c28f);
+        }
+        assert_eq!(v648_traffic_track_mix_k(false), 0.06f32);
     }
 }

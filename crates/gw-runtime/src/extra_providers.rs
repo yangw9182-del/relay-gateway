@@ -172,6 +172,16 @@ fn aes128_cbc_base64(key16: &str, plaintext: &[u8]) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&ciphertext))
 }
 
+/// v0.2.648：RSA 密文左侧补零偏移量（纯函数，`rsa_encrypt_base64` 内联
+/// `key_len.saturating_sub(raw.len())` 抽离）。
+///
+/// 全 `usize` 域与旧内联式逐位一致：
+/// - `raw_len <= key_len`（含恰好等长 `raw_len == key_len`）→ `key_len - raw_len`（左补零个数）；
+/// - `raw_len > key_len`（极端输入）→ 饱和为 0（不 panic、不回绕）。
+pub fn v648_rsa_left_pad_offset(key_len: usize, raw_len: usize) -> usize {
+    key_len.saturating_sub(raw_len)
+}
+
 fn rsa_encrypt_base64(plaintext: &str) -> Result<String, String> {
     let modulus = BigUint::parse_bytes(QODER_RSA_MODULUS_HEX.as_bytes(), 16)
         .ok_or_else(|| "Qoder RSA 公钥解析失败".to_string())?;
@@ -199,7 +209,7 @@ fn rsa_encrypt_base64(plaintext: &str) -> Result<String, String> {
     let cipher = BigUint::from_bytes_be(&encoded).modpow(&BigUint::from(QODER_RSA_EXPONENT), &modulus);
     let raw = cipher.to_bytes_be();
     let mut out = vec![0u8; key_len];
-    let offset = key_len.saturating_sub(raw.len());
+    let offset = v648_rsa_left_pad_offset(key_len, raw.len());
     let take = raw.len().min(key_len);
     out[offset..].copy_from_slice(&raw[raw.len() - take..]);
     Ok(base64::engine::general_purpose::STANDARD.encode(&out))
@@ -2424,5 +2434,48 @@ mod qoder_err_tests {
         assert_eq!(v586_duration_secs(3_153_600_001_000), 3_153_600_000);
         // 极值：u64::MAX 先除 1000（18446744073709551）再被上限钳住。
         assert_eq!(v586_duration_secs(u64::MAX), 3_153_600_000);
+    }
+
+    // ---------- v0.2.648：RSA 密文左补零偏移抽成纯函数 v648_rsa_left_pad_offset ----------
+    #[test]
+    fn v648_rsa_left_pad_offset_matches_inline_and_edges() {
+        use super::v648_rsa_left_pad_offset;
+        // 典型 2048 位模数：key_len = 256 字节。
+        assert_eq!(v648_rsa_left_pad_offset(256, 0), 256);
+        assert_eq!(v648_rsa_left_pad_offset(256, 1), 255);
+        assert_eq!(v648_rsa_left_pad_offset(256, 128), 128);
+        assert_eq!(v648_rsa_left_pad_offset(256, 255), 1);
+        // raw_len 恰等 key_len：无需补零，偏移 0。
+        assert_eq!(v648_rsa_left_pad_offset(256, 256), 0);
+        // raw_len > key_len：饱和为 0，不回绕、不 panic。
+        assert_eq!(v648_rsa_left_pad_offset(256, 257), 0);
+        assert_eq!(v648_rsa_left_pad_offset(0, 1), 0);
+        assert_eq!(v648_rsa_left_pad_offset(1, usize::MAX), 0);
+        // 零长度：两侧同为 0 → 0。
+        assert_eq!(v648_rsa_left_pad_offset(0, 0), 0);
+        // usize::MAX 边界：key_len = MAX、raw_len 小值 → MAX - raw_len。
+        assert_eq!(v648_rsa_left_pad_offset(usize::MAX, 0), usize::MAX);
+        assert_eq!(v648_rsa_left_pad_offset(usize::MAX, 1), usize::MAX - 1);
+        assert_eq!(v648_rsa_left_pad_offset(usize::MAX, usize::MAX), 0);
+        // 逐对对照旧内联式：9 × 9 = 81 组。
+        let keys = [0usize, 1, 16, 256, 257, 512, 1024, usize::MAX - 1, usize::MAX];
+        let raws = [0usize, 1, 16, 255, 256, 257, 512, usize::MAX - 1, usize::MAX];
+        let mut cases = 0usize;
+        let mut zeroed = 0usize;
+        for &k in &keys {
+            for &r in &raws {
+                let old = k.saturating_sub(r);
+                let got = v648_rsa_left_pad_offset(k, r);
+                assert_eq!(got, old, "k={k} r={r}");
+                if got == 0 {
+                    zeroed += 1;
+                }
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 9 * 9);
+        // 归零组数经 Python 逐组实算核对：81 组中 41 组饱和归零、40 组为正。
+        assert_eq!(zeroed, 41);
+        assert_eq!(cases - zeroed, 40);
     }
 }

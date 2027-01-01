@@ -161,6 +161,18 @@ fn v581_parse_cap_bytes(num: &str, unit: &str) -> Option<usize> {
     Some((f * mul as f64) as usize)
 }
 
+/// v0.2.648：拒绝报文里读出的候选上限是否可采纳（纯函数，`stated_cap` 内联
+/// `!(n < (1 << 10) || n >= sent)` / `n >= (1 << 10) && n < sent` 抽离）。
+///
+/// 与旧内联跳过条件 `n < (1 << 10) || n >= sent` 取反逐位一致：
+/// - `n == 0` 或 `n < 1024`（1 KiB）→ `false`（太小，不认）；
+/// - `1024 <= n < sent` → `true`（比已发字节小才可能是真上限）；
+/// - `n >= sent`（含 `n == sent` 与 `usize::MAX`）→ `false`（报文把 body 自身大小也写出来了）。
+/// 纯 `usize` 比较，无算术、无溢出、无非有限值路径。
+pub fn v648_stated_cap_acceptable(n: usize, sent: usize) -> bool {
+    n >= (1 << 10) && n < sent
+}
+
 /// 从拒绝报文里读出「上限是多少字节」。
 ///
 /// 只认比 `sent` 小、且不小于 1 KiB 的数字（报文里常把 body 自身大小也写出来）。
@@ -177,7 +189,7 @@ pub fn stated_cap(err_body: &[u8], sent: usize) -> usize {
         else {
             continue;
         };
-        if n < (1 << 10) || n >= sent {
+        if !v648_stated_cap_acceptable(n, sent) {
             continue;
         }
         if best == 0 || n < best {
@@ -1520,5 +1532,52 @@ mod tests {
             }
         }
         assert_eq!(loops, 30);
+    }
+
+    // ---------- v0.2.648：拒绝报文候选上限采纳判定抽成纯函数 v648_stated_cap_acceptable ----------
+    #[test]
+    fn v648_stated_cap_acceptable_matches_inline_and_edges() {
+        use super::v648_stated_cap_acceptable;
+        // 1 KiB 下限常量：1 << 10 = 1024。
+        assert_eq!(1usize << 10, 1024);
+        // 手算锚点：低于 1 KiB 不认；达到 1 KiB 且严格小于 sent 才采纳。
+        assert!(!v648_stated_cap_acceptable(0, 8 << 20));
+        assert!(!v648_stated_cap_acceptable(1, 8 << 20));
+        assert!(!v648_stated_cap_acceptable(1023, 8 << 20));
+        assert!(v648_stated_cap_acceptable(1024, 8 << 20));
+        assert!(v648_stated_cap_acceptable(1025, 8 << 20));
+        assert!(v648_stated_cap_acceptable(1024, 1025));
+        // n == sent：报文字身大小不算；n > sent 也不算。
+        assert!(!v648_stated_cap_acceptable(1024, 1024));
+        assert!(!v648_stated_cap_acceptable(1025, 1024));
+        assert!(!v648_stated_cap_acceptable(8 << 20, 8 << 20));
+        // sent == 0：任何 n 都 >= sent，全不采纳。
+        assert!(!v648_stated_cap_acceptable(0, 0));
+        assert!(!v648_stated_cap_acceptable(1024, 0));
+        assert!(!v648_stated_cap_acceptable(usize::MAX, 0));
+        // usize::MAX 边界：sent = usize::MAX 时 1024..=MAX-1 可采纳，MAX 本身不采纳。
+        assert!(v648_stated_cap_acceptable(1024, usize::MAX));
+        assert!(v648_stated_cap_acceptable(usize::MAX - 1, usize::MAX));
+        assert!(!v648_stated_cap_acceptable(usize::MAX, usize::MAX));
+        // 逐组对照旧内联跳过条件取反：n 7 × sent 7 = 49 组。
+        let ns = [0usize, 1, 1023, 1024, 1025, usize::MAX - 1, usize::MAX];
+        let sents = [0usize, 1, 1024, 1025, 2048, usize::MAX - 1, usize::MAX];
+        let mut cases = 0usize;
+        let mut accepted = 0usize;
+        for &n in &ns {
+            for &sent in &sents {
+                let old_skip = n < (1 << 10) || n >= sent;
+                let got = v648_stated_cap_acceptable(n, sent);
+                assert_eq!(got, !old_skip, "n={n} sent={sent}");
+                if got {
+                    accepted += 1;
+                }
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 7 * 7);
+        // 采纳组数经 Python 逐组实算核对：49 组中恰好 8 组采纳，41 组跳过。
+        assert_eq!(accepted, 8);
+        assert_eq!(cases - accepted, 41);
     }
 }

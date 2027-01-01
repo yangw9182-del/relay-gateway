@@ -125,6 +125,18 @@ fn v591_cooldown_secs(minutes: i64) -> i64 {
     minutes.saturating_mul(60)
 }
 
+/// v0.2.648：今日错峰排期里白天槽位条数（纯函数，`plan_today_minutes` 内联
+/// `n.saturating_sub(if n >= EVENING_MIN_ACCOUNTS { 1 } else { 0 })` 抽离）。
+///
+/// 全 `usize` 域与旧内联式逐位一致：
+/// - `n < EVENING_MIN_ACCOUNTS`（5）→ 晚间槽 0 个 → 白天条数 = `n`（含 `n = 0`）；
+/// - `n >= 5`（含 `usize::MAX`）→ 保留 1 个晚间槽 → 白天条数 = `n - 1`（`n >= 5` 不下溢）。
+/// 饱和减不会回绕，无溢出、无非有限值路径。
+pub fn v648_day_slot_count(n: usize) -> usize {
+    let eve_n = if n >= EVENING_MIN_ACCOUNTS { 1 } else { 0 };
+    n.saturating_sub(eve_n)
+}
+
 /// 生成今日确定性随机错峰签到时刻表 `(uid, minutes_since_midnight)`。
 pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(String, u32)> {
     let mut items: Vec<(u64, String)> = uids
@@ -134,8 +146,8 @@ pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(S
     items.sort_by_key(|(h, _)| *h);
     let n = items.len();
     // v0.2.544：`n - eve_n` 用饱和减，结构上杜绝任何情况下下溢（正常 n>=5 时结果与旧写法一致）。
-    let eve_n = if n >= EVENING_MIN_ACCOUNTS { 1 } else { 0 };
-    let day_n = n.saturating_sub(eve_n);
+    // v0.2.648：走纯函数 v648_day_slot_count（逐值一致，晚间槽阈值 5 不变）。
+    let day_n = v648_day_slot_count(n);
     let day_len = DAY_END_MIN - DAY_START_MIN;
     let eve_len = EVE_END_MIN - EVE_START_MIN;
 
@@ -1234,5 +1246,46 @@ mod tests {
         let single = plan_today_minutes("qoder", &["only".to_string()], "2026-01-01");
         assert_eq!(v596_first_slot_min(&single, "only"), Some(574));
         assert_eq!(hhmm_from_minutes(574), "09:34");
+    }
+
+    // ---------- v0.2.648：错峰排期白天槽位条数抽成纯函数 v648_day_slot_count ----------
+    #[test]
+    fn v648_day_slot_count_matches_inline_and_edges() {
+        use super::{v648_day_slot_count, EVENING_MIN_ACCOUNTS};
+        // 阈值常量核对：5 个账号起保留 1 个晚间槽。
+        assert_eq!(EVENING_MIN_ACCOUNTS, 5);
+        // 手算锚点：0..=4 个账号全部排白天；5 个起留 1 个给晚间。
+        assert_eq!(v648_day_slot_count(0), 0);
+        assert_eq!(v648_day_slot_count(1), 1);
+        assert_eq!(v648_day_slot_count(2), 2);
+        assert_eq!(v648_day_slot_count(4), 4);
+        assert_eq!(v648_day_slot_count(5), 4);
+        assert_eq!(v648_day_slot_count(6), 5);
+        assert_eq!(v648_day_slot_count(10), 9);
+        assert_eq!(v648_day_slot_count(100), 99);
+        // usize 极值：MAX - 1 / MAX 仅减 1，不回绕。
+        assert_eq!(v648_day_slot_count(usize::MAX), usize::MAX - 1);
+        assert_eq!(v648_day_slot_count(usize::MAX - 1), usize::MAX - 2);
+        // 逐值对照旧内联式：0..=600 全扫，再补若干大值。
+        let mut cases = 0usize;
+        for n in (0usize..=600).chain([1000, 9999, 1_000_000, usize::MAX - 1, usize::MAX]) {
+            let eve_n = if n >= EVENING_MIN_ACCOUNTS { 1 } else { 0 };
+            let old = n.saturating_sub(eve_n);
+            assert_eq!(v648_day_slot_count(n), old, "n={n}");
+            cases += 1;
+        }
+        assert_eq!(cases, 606);
+        // 分桶计数：0..=4 共 5 个全白天（不改动），5..=100 共 96 个都少 1。
+        let mut small = 0usize;
+        let mut big = 0usize;
+        for n in 0usize..=100 {
+            if v648_day_slot_count(n) == n {
+                small += 1;
+            } else if v648_day_slot_count(n) == n - 1 {
+                big += 1;
+            }
+        }
+        assert_eq!(small, 5);
+        assert_eq!(big, 96);
     }
 }

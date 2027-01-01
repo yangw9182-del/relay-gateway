@@ -282,6 +282,18 @@ fn v582_downsample_step(len: usize, points: usize) -> usize {
     step.max(1)
 }
 
+/// v0.2.648：历史小时桶是否越出保留窗口（纯函数，`HistStore::open` 两处内联
+/// `h > cur_h || cur_h.saturating_sub(h) > cap` 抽离）。
+///
+/// 全 u64 域与旧内联式逐位一致：
+/// - `h > cur_h`（未来小时桶 / 时钟回拨脏文件）→ `true`（丢弃）；
+/// - `h <= cur_h` 且 `cur_h - h > cap`（差严格大于窗口上限）→ `true`；
+/// - 差恰等 `cap`（边界，含 `cap = 0` 且 `h == cur_h`）→ `false`（保留在窗口内）。
+/// 全程 `u64` 比较 + 饱和减，无溢出、无非有限值（NaN/Inf）路径。
+pub fn v648_hist_bucket_out_of_window(h: u64, cur_h: u64, cap: u64) -> bool {
+    h > cur_h || cur_h.saturating_sub(h) > cap
+}
+
 impl HistStore {
     pub fn open(path: &Path) -> Self {
         let mut inner = Inner::default();
@@ -298,7 +310,7 @@ impl HistStore {
                         let Ok(h) = h_str.parse::<u64>() else { continue };
                         // 未来小时桶（时钟回拨/脏文件）不能永久驻留：旧条件只看
                         // cur_h.saturating_sub(h)，未来值恒为 0 永不淘汰。
-                        if h > cur_h || cur_h.saturating_sub(h) > MAX_TOK_HOURS {
+                        if v648_hist_bucket_out_of_window(h, cur_h, MAX_TOK_HOURS) {
                             continue;
                         }
                         let e = inner.tok.entry(h).or_insert((0, 0));
@@ -309,7 +321,7 @@ impl HistStore {
                             continue;
                         };
                         let Ok(h) = h_str.parse::<u64>() else { continue };
-                        if h > cur_h || cur_h.saturating_sub(h) > MAX_HIST_HOURS {
+                        if v648_hist_bucket_out_of_window(h, cur_h, MAX_HIST_HOURS) {
                             continue;
                         }
                         if let Some((gid, model)) = gm.split_once('|') {
@@ -1462,5 +1474,63 @@ mod tests {
         assert_eq!(v582_downsample_step(usize::MAX, usize::MAX), 1);
         // len 与 points 相邻但都大于 2^53：f64 舍入后比值 1.0 → ceil 1，与旧内联式一致。
         assert_eq!(v582_downsample_step(usize::MAX, usize::MAX - 1), 1);
+    }
+
+    // ---------- v0.2.648：历史小时桶越窗判定抽成纯函数 v648_hist_bucket_out_of_window ----------
+    #[test]
+    fn v648_hist_bucket_out_of_window_matches_inline_and_edges() {
+        use super::{v648_hist_bucket_out_of_window, MAX_HIST_HOURS, MAX_TOK_HOURS};
+        // 常量核对：30 天 = 720 小时，120 天 = 2880 小时。
+        assert_eq!(MAX_HIST_HOURS, 720);
+        assert_eq!(MAX_TOK_HOURS, 2880);
+        // 常规窗口：差恰等上限保留（false），差上限 + 1 丢弃（true）。
+        assert!(!v648_hist_bucket_out_of_window(0, 720, MAX_HIST_HOURS));
+        assert!(v648_hist_bucket_out_of_window(0, 721, MAX_HIST_HOURS));
+        assert!(v648_hist_bucket_out_of_window(0, 722, MAX_HIST_HOURS));
+        assert!(!v648_hist_bucket_out_of_window(1, 720, MAX_HIST_HOURS));
+        assert!(!v648_hist_bucket_out_of_window(1, 721, MAX_HIST_HOURS));
+        assert!(!v648_hist_bucket_out_of_window(719, 720, MAX_HIST_HOURS));
+        assert!(!v648_hist_bucket_out_of_window(720, 720, MAX_HIST_HOURS));
+        // 未来小时桶（h > cur_h）恒丢弃，即使差值饱和为 0。
+        assert!(v648_hist_bucket_out_of_window(1, 0, MAX_HIST_HOURS));
+        assert!(v648_hist_bucket_out_of_window(5, 4, 0));
+        assert!(v648_hist_bucket_out_of_window(u64::MAX, u64::MAX - 1, 0));
+        // 0 点边界：h == cur_h 且 cap = 0 时差为 0，不算越窗。
+        assert!(!v648_hist_bucket_out_of_window(0, 0, 0));
+        assert!(!v648_hist_bucket_out_of_window(5, 5, 0));
+        assert!(!v648_hist_bucket_out_of_window(u64::MAX, u64::MAX, 0));
+        // u64 近极值：差恰等 cap 保留，差 cap + 1 丢弃。
+        assert!(!v648_hist_bucket_out_of_window(0, u64::MAX, u64::MAX));
+        assert!(!v648_hist_bucket_out_of_window(u64::MAX - 720, u64::MAX, MAX_HIST_HOURS));
+        assert!(v648_hist_bucket_out_of_window(u64::MAX - 721, u64::MAX, MAX_HIST_HOURS));
+        assert!(!v648_hist_bucket_out_of_window(u64::MAX - 2880, u64::MAX, MAX_TOK_HOURS));
+        assert!(v648_hist_bucket_out_of_window(u64::MAX - 2881, u64::MAX, MAX_TOK_HOURS));
+        // tokentrend 分支窗口 2880：差 2880 保留，差 2881 丢弃。
+        assert!(!v648_hist_bucket_out_of_window(0, 2880, MAX_TOK_HOURS));
+        assert!(v648_hist_bucket_out_of_window(0, 2881, MAX_TOK_HOURS));
+        assert!(v648_hist_bucket_out_of_window(0, 2882, MAX_TOK_HOURS));
+        // 逐组对照旧内联式：h 7 × cur 8 × cap 4 = 224 组。
+        let hs = [0u64, 1, 719, 720, 721, 2880, u64::MAX];
+        let curs = [0u64, 1, 720, 721, 2880, 2881, u64::MAX - 1, u64::MAX];
+        let caps = [0u64, 720, 2880, u64::MAX];
+        let mut cases = 0usize;
+        let mut dropped = 0usize;
+        for &h in &hs {
+            for &cur in &curs {
+                for &cap in &caps {
+                    let old = h > cur || cur.saturating_sub(h) > cap;
+                    let got = v648_hist_bucket_out_of_window(h, cur, cap);
+                    assert_eq!(got, old, "h={h} cur={cur} cap={cap}");
+                    if got {
+                        dropped += 1;
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 7 * 8 * 4);
+        // 丢弃/保留计数经 Python 逐组实算核对：224 组中丢弃 143 组、保留 81 组。
+        assert_eq!(dropped, 143);
+        assert_eq!(cases - dropped, 81);
     }
 }
