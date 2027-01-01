@@ -1024,7 +1024,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         assert!(v634_auth_url_ok("https://example.com/login"));
         assert!(!v634_auth_url_ok("https://example.com/ login"));
         assert!(!v634_auth_url_ok("https://example.com/\u{fffd}"));
-        assert!(!v634_auth_url_ok("https://a.co"));
+        assert!(!v634_auth_url_ok("https://a.b"));
         // json 侧验证：布尔/码点放入对象后按字段断言。
         let obj = serde_json::json!({
             "clean": v650_auth_url_has_bad_char("https://example.com/login"),
