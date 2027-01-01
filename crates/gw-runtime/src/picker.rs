@@ -1252,7 +1252,8 @@ pub fn explain(
             });
         }
         // v0.2.513：limit 极大（如 usize::MAX）时 `limit * 8` 会溢出 panic，改为饱和乘。
-        if rows.len() >= limit.saturating_mul(8) {
+        // v0.2.660：提前收工判定改走纯函数 v660_rows_reach_cap（逐位一致）。
+        if v660_rows_reach_cap(rows.len(), limit) {
             break;
         }
     }
@@ -1268,6 +1269,19 @@ pub fn explain(
     });
     rows.truncate(limit);
     rows
+}
+
+/// v0.2.660：`explain` 每轮「已凑够 8×limit 行就提前收工」的判定抽成纯函数
+/// （原内联 `rows.len() >= limit.saturating_mul(8)`，len 为 usize、比较在 usize 域）。
+///
+/// 与旧内联式全 (usize, usize) 域逐位一致：
+/// - 饱和乘：`limit.saturating_mul(8)`，`limit <= usize::MAX / 8` 时精确为 `8*limit`，
+///   更大（含 `usize::MAX`）封顶 `usize::MAX` 不回绕；
+/// - `rows_len >= cap` → `true`（`limit == 0` 时 cap 为 0，任何 len 含 0 都 true）；
+/// - 否则 `false`。
+/// 纯比较与饱和乘，无溢出 panic。
+pub fn v660_rows_reach_cap(rows_len: usize, limit: usize) -> bool {
+    rows_len >= limit.saturating_mul(8)
 }
 
 /// 合并同模型多写法：把声明了同一归一 key 的组归并（供 /v1/models 友好输出）。
@@ -1936,5 +1950,59 @@ mod tests {
             }
         }
         assert_eq!(matched, 8 * 5);
+    }
+
+    // ---------- v0.2.660：explain 8×limit 提前收工判定抽成纯函数 v660_rows_reach_cap ----------
+    #[test]
+    fn v660_rows_reach_cap_matches_inline_and_edges() {
+        use super::v660_rows_reach_cap;
+        // limit=0：cap=0，任何行数（含 0）都立即收工。
+        assert!(v660_rows_reach_cap(0, 0));
+        assert!(v660_rows_reach_cap(1, 0));
+        assert!(v660_rows_reach_cap(usize::MAX, 0));
+        // limit=1：cap=8，7 行不够、8 行恰够、9 行超过。
+        assert!(!v660_rows_reach_cap(0, 1));
+        assert!(!v660_rows_reach_cap(7, 1));
+        assert!(v660_rows_reach_cap(8, 1));
+        assert!(v660_rows_reach_cap(9, 1));
+        // limit=10：cap=80。
+        assert!(!v660_rows_reach_cap(79, 10));
+        assert!(v660_rows_reach_cap(80, 10));
+        assert!(v660_rows_reach_cap(81, 10));
+        // usize::MAX / 8 = 2305843009213693951，×8 = 18446744073709551608（Python 实算）。
+        assert_eq!(usize::MAX / 8, 2_305_843_009_213_693_951);
+        assert_eq!((usize::MAX / 8) * 8, 18_446_744_073_709_551_608);
+        assert_eq!(usize::MAX - 7, 18_446_744_073_709_551_608);
+        assert!(!v660_rows_reach_cap(usize::MAX - 8, usize::MAX / 8));
+        assert!(v660_rows_reach_cap(usize::MAX - 7, usize::MAX / 8));
+        // usize::MAX / 8 + 1 起饱和到 usize::MAX：差 1 不够、恰等足够。
+        assert_eq!(
+            (usize::MAX / 8 + 1).saturating_mul(8),
+            usize::MAX
+        );
+        assert!(!v660_rows_reach_cap(usize::MAX - 1, usize::MAX / 8 + 1));
+        assert!(v660_rows_reach_cap(usize::MAX, usize::MAX / 8 + 1));
+        assert!(v660_rows_reach_cap(usize::MAX, usize::MAX));
+        assert!(!v660_rows_reach_cap(usize::MAX - 1, usize::MAX));
+        // 逐项对照旧内联式 `rows_len >= limit.saturating_mul(8)`。
+        let lens = [0usize, 7, 8, 9, 80, usize::MAX - 8, usize::MAX - 1, usize::MAX];
+        let limits = [0usize, 1, 10, usize::MAX / 8, usize::MAX / 8 + 1, usize::MAX];
+        let mut hits = 0usize;
+        for &rows_len in &lens {
+            for &limit in &limits {
+                let old = rows_len >= limit.saturating_mul(8);
+                assert_eq!(
+                    v660_rows_reach_cap(rows_len, limit),
+                    old,
+                    "rows_len={rows_len} limit={limit}"
+                );
+                if old {
+                    hits += 1;
+                }
+            }
+        }
+        // Python 实算：8 × 6 = 48 组中 true 22 组、false 26 组。
+        assert_eq!(lens.len() * limits.len(), 48);
+        assert_eq!(hits, 22);
     }
 }

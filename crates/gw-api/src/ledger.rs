@@ -684,7 +684,8 @@ impl LedgerStore {
     /// `limit=50, offset=0` 时与旧 `query_analytics` 输出逐字段一致（旧调用方语义不变）。
     pub fn query_analytics_paged(&self, limit: usize, offset: usize) -> Result<Value, String> {
         let recent_limit = limit.clamp(1, Self::RECENT_MAX_LIMIT);
-        let recent_offset = offset.min(i64::MAX as usize);
+        // v0.2.660：offset 夹紧改走纯函数 v660_paged_offset（逐值一致）。
+        let recent_offset = v660_paged_offset(offset);
         let db_path = self.cfg_dir.join("usage_ledger.db");
         // v0.2.524：配置从手改 JSON 读入时可能带 NaN/Inf/非正汇率，先归一再参与换算/回显。
         let fx = norm_fx(self.cfg.read().usd_cny_rate);
@@ -865,6 +866,17 @@ impl LedgerStore {
             "pricing_total": pricing_total,
         }))
     }
+}
+
+/// v0.2.660：`query_analytics_paged` 的 `recent` 明细 `offset` 夹紧（纯函数，原内联
+/// `offset.min(i64::MAX as usize)`）。
+///
+/// 与旧内联式全 usize 域逐值一致（64 位下 `i64::MAX as usize == 9_223_372_036_854_775_807`）：
+/// - `offset <= i64::MAX` → 原样返回；
+/// - `offset > i64::MAX`（含 `usize::MAX`）→ `i64::MAX as usize`。
+/// 纯比较，不截断符号、不回绕、无 panic。
+pub fn v660_paged_offset(offset: usize) -> usize {
+    offset.min(i64::MAX as usize)
 }
 
 /// v0.2.646：usage_ledger 汇总的 `has_more` 分页判定抽成纯函数。
@@ -1636,5 +1648,44 @@ mod tests {
         });
         assert_eq!(obj["has_more"], true);
         assert_eq!(obj["recent_total"], 4);
+    }
+
+    // ---------- v0.2.660：recent 明细 offset 夹紧抽成纯函数 v660_paged_offset ----------
+    #[test]
+    fn v660_paged_offset_matches_min_and_edges() {
+        use super::v660_paged_offset;
+        // 常规值原样返回。
+        for offset in [0usize, 1, 50, 200, 49_999_999] {
+            assert_eq!(v660_paged_offset(offset), offset);
+        }
+        // i64::MAX 边界（Python 实算：9_223_372_036_854_775_807）恰等保留。
+        assert_eq!(i64::MAX as usize, 9_223_372_036_854_775_807);
+        assert_eq!(v660_paged_offset(9_223_372_036_854_775_807), 9_223_372_036_854_775_807);
+        // 超过 i64::MAX 全部饱和到 i64::MAX（含 usize::MAX 极值）。
+        assert_eq!(v660_paged_offset(9_223_372_036_854_775_808), i64::MAX as usize);
+        assert_eq!(v660_paged_offset(u64::MAX as usize), i64::MAX as usize);
+        assert_eq!(v660_paged_offset(usize::MAX), i64::MAX as usize);
+        // Python 实算：usize::MAX = 18_446_744_073_709_551_615。
+        assert_eq!(usize::MAX, 18_446_744_073_709_551_615);
+        // 逐项对照旧内联式 `offset.min(i64::MAX as usize)`。
+        let mut clamped = 0usize;
+        for offset in [
+            0usize,
+            1,
+            500,
+            i64::MAX as usize - 1,
+            i64::MAX as usize,
+            i64::MAX as usize + 1,
+            u64::MAX as usize,
+            usize::MAX,
+        ] {
+            let old = offset.min(i64::MAX as usize);
+            assert_eq!(v660_paged_offset(offset), old, "offset={offset}");
+            if v660_paged_offset(offset) != offset {
+                clamped += 1;
+            }
+        }
+        // Python 实算：8 个样本中 3 个被夹紧（i64::MAX+1、u64::MAX as usize、usize::MAX）。
+        assert_eq!(clamped, 3);
     }
 }

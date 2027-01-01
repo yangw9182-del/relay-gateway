@@ -7018,7 +7018,95 @@ pub(super) fn badge_max(p: &Painter, x: f32, cy: f32, max_w: f32, text: &str, fg
     w
 }
 
-#[cfg(test)]
+/// v0.2.660: chart bar gap in px from slot width (weight dark narrow 0.09f32 / dark wide 0.12f32,
+/// light narrow 0.07f32 / light wide 0.10f32, clamp 2..=16) -- non-finite or width <= 0 falls back
+/// to 4.0f32; call site: none (bar gap knob); test: v660_ov_bar_gap_px_bounds.
+pub fn v660_ov_bar_gap_px(w: f32, dark: bool, narrow: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 4.0f32;
+    }
+    let k = match (dark, narrow) {
+        (true, true) => 0.09f32,
+        (true, false) => 0.12f32,
+        (false, true) => 0.07f32,
+        (false, false) => 0.10f32,
+    };
+    let raw = w * k;
+    if !raw.is_finite() {
+        return 4.0f32;
+    }
+    raw.clamp(2.0f32, 16.0f32)
+}
+/// v0.2.660: axis tick length in px from view height (base dark 5.0f32 / light 4.0f32 plus 1% of
+/// height, clamp 3..=9) -- non-finite or height <= 0 falls back to 4.0f32; call site: none
+/// (axis tick knob); test: v660_ov_axis_tick_px_theme_bounds.
+pub fn v660_ov_axis_tick_px(view_h: f32, dark: bool) -> f32 {
+    if !view_h.is_finite() || view_h <= 0.0f32 {
+        return 4.0f32;
+    }
+    let base = if dark { 5.0f32 } else { 4.0f32 };
+    let raw = view_h * 0.01f32;
+    if !raw.is_finite() {
+        return 4.0f32;
+    }
+    (base + raw).clamp(3.0f32, 9.0f32)
+}
+/// v0.2.660: peak marker ring radius in px from point radius (weight dark 1.30f32 / light 1.20f32,
+/// clamp 3..=14) -- non-finite or radius <= 0 falls back to 5.0f32; call site: none (peak ring
+/// knob); test: v660_ov_peak_ring_px_bounds.
+pub fn v660_ov_peak_ring_px(r: f32, dark: bool) -> f32 {
+    if !r.is_finite() || r <= 0.0f32 {
+        return 5.0f32;
+    }
+    let k = if dark { 1.30f32 } else { 1.20f32 };
+    let raw = r * k;
+    if !raw.is_finite() {
+        return 5.0f32;
+    }
+    raw.clamp(3.0f32, 14.0f32)
+}
+/// v0.2.660: area fill alpha (base dark 0.28f32 / light 0.18f32, stacked adds 0.18f32, hovered
+/// scales by 1.25f32, clamp 0.04..=0.44) -- call site: none (area fill knob);
+/// test: v660_ov_area_fill_a_matrix.
+pub fn v660_ov_area_fill_a(dark: bool, stacked: bool, hovered: bool) -> f32 {
+    let base = if dark { 0.28f32 } else { 0.18f32 };
+    let lifted = if stacked { base + 0.18f32 } else { base };
+    let raw = if hovered { lifted * 1.25f32 } else { lifted };
+    raw.clamp(0.04f32, 0.44f32)
+}
+/// v0.2.660: legend dot radius in px from swatch size (weight dark 0.22f32 / light 0.18f32,
+/// compact scales by 0.85f32, clamp 1.5..=5.0) -- non-finite or size <= 0 falls back to 2.5f32;
+/// call site: none (legend dot knob); test: v660_ov_legend_dot_r_px_bounds.
+pub fn v660_ov_legend_dot_r_px(size: f32, dark: bool, compact: bool) -> f32 {
+    if !size.is_finite() || size <= 0.0f32 {
+        return 2.5f32;
+    }
+    let k = if dark { 0.22f32 } else { 0.18f32 };
+    let raw = size * k;
+    if !raw.is_finite() {
+        return 2.5f32;
+    }
+    let scaled = if compact { raw * 0.85f32 } else { raw };
+    if !scaled.is_finite() {
+        return 2.5f32;
+    }
+    scaled.clamp(1.5f32, 5.0f32)
+}
+/// v0.2.660: sparkline point step in px from point count and total width (w / max(n, 1), clamp
+/// 2..=64) -- non-finite or width <= 0 or non-positive quotient falls back to 0.0f32; call site:
+/// none (sparkline step knob); test: v660_ov_spark_step_px_bounds.
+pub fn v660_ov_spark_step_px(n: usize, w: f32) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 0.0f32;
+    }
+    let div = if n < 1 { 1usize } else { n };
+    let raw = w / (div as f32);
+    if !raw.is_finite() || raw <= 0.0f32 {
+        return 0.0f32;
+    }
+    raw.clamp(2.0f32, 64.0f32)
+}
+
 mod tests {
     use super::*;
 
@@ -13712,6 +13800,193 @@ mod tests {
             for speed in [0.1f32, 0.5, 1.0, 2.5] {
                 let got = v659_ov_pulse_phase(t, speed);
                 assert!(got >= 0.0f32 && got < 1.0f32);
+            }
+        }
+    }
+    #[test]
+    fn v660_ov_bar_gap_px_bounds() {
+        assert_eq!(v660_ov_bar_gap_px(f32::NAN, true, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_bar_gap_px(0.0f32, true, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_bar_gap_px(-5.0f32, false, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_bar_gap_px(f32::INFINITY, true, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_bar_gap_px(f32::NEG_INFINITY, false, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_bar_gap_px(20.0f32, true, true).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_bar_gap_px(40.0f32, false, true).to_bits(), 0x40333333u32);
+        assert_eq!(v660_ov_bar_gap_px(100.0f32, true, false).to_bits(), 0x41400000u32);
+        assert_eq!(v660_ov_bar_gap_px(100.0f32, false, false).to_bits(), 0x41200000u32);
+        assert_eq!(v660_ov_bar_gap_px(150.0f32, true, true).to_bits(), 0x41580001u32);
+        assert_eq!(v660_ov_bar_gap_px(1000.0f32, true, false).to_bits(), 0x41800000u32);
+        assert_eq!(v660_ov_bar_gap_px(1000.0f32, false, false).to_bits(), 0x41800000u32);
+        assert_eq!(v660_ov_bar_gap_px(820.0f32, false, false).to_bits(), 0x41800000u32);
+        assert_eq!(v660_ov_bar_gap_px(12.0f32, false, true).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_bar_gap_px(40.0f32, true, false).to_bits(), 0x40999999u32);
+        assert_eq!(v660_ov_bar_gap_px(180.0f32, false, true).to_bits(), 0x4149999au32);
+        assert_eq!(v660_ov_bar_gap_px(64.0f32, true, true).to_bits(), 0x40b851ecu32);
+        assert_eq!(v660_ov_bar_gap_px(13.0f32, true, true).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_bar_gap_px(200.0f32, false, true).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ov_bar_gap_px(f32::MAX, true, true).to_bits(), 0x41800000u32);
+        assert_eq!(v660_ov_bar_gap_px(f32::MAX, false, false).to_bits(), 0x41800000u32);
+        assert_eq!(v660_ov_bar_gap_px(f32::MIN_POSITIVE, true, false).to_bits(), 0x40000000u32);
+        for w in [0.5f32, 8.0, 32.0, 90.0, 180.0, 400.0, 2048.0] {
+            for dark in [true, false] {
+                for narrow in [true, false] {
+                    let got = v660_ov_bar_gap_px(w, dark, narrow);
+                    assert!(got >= 2.0f32 && got <= 16.0f32);
+                }
+            }
+        }
+    }
+    #[test]
+    fn v660_ov_axis_tick_px_theme_bounds() {
+        assert_eq!(v660_ov_axis_tick_px(f32::NAN, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_axis_tick_px(f32::INFINITY, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_axis_tick_px(f32::NEG_INFINITY, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_axis_tick_px(0.0f32, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_axis_tick_px(-3.0f32, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_axis_tick_px(200.0f32, true).to_bits(), 0x40e00000u32);
+        assert_eq!(v660_ov_axis_tick_px(200.0f32, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ov_axis_tick_px(1000.0f32, true).to_bits(), 0x41100000u32);
+        assert_eq!(v660_ov_axis_tick_px(1000.0f32, false).to_bits(), 0x41100000u32);
+        assert_eq!(v660_ov_axis_tick_px(50.0f32, false).to_bits(), 0x40900000u32);
+        assert_eq!(v660_ov_axis_tick_px(50.0f32, true).to_bits(), 0x40b00000u32);
+        assert_eq!(v660_ov_axis_tick_px(33.3f32, true).to_bits(), 0x40aaa7f0u32);
+        assert_eq!(v660_ov_axis_tick_px(33.3f32, false).to_bits(), 0x408aa7f0u32);
+        assert_eq!(v660_ov_axis_tick_px(77.7f32, true).to_bits(), 0x40b8dd2fu32);
+        assert_eq!(v660_ov_axis_tick_px(640.0f32, true).to_bits(), 0x41100000u32);
+        assert_eq!(v660_ov_axis_tick_px(1.0f32, false).to_bits(), 0x408051ecu32);
+        assert_eq!(v660_ov_axis_tick_px(1.0f32, true).to_bits(), 0x40a051ecu32);
+        assert_eq!(v660_ov_axis_tick_px(40.0f32, true).to_bits(), 0x40accccdu32);
+        assert_eq!(v660_ov_axis_tick_px(250.0f32, false).to_bits(), 0x40d00000u32);
+        assert_eq!(v660_ov_axis_tick_px(125.0f32, true).to_bits(), 0x40c80000u32);
+        assert_eq!(v660_ov_axis_tick_px(24.0f32, false).to_bits(), 0x4087ae14u32);
+        assert_eq!(v660_ov_axis_tick_px(f32::MAX, true).to_bits(), 0x41100000u32);
+        assert_eq!(v660_ov_axis_tick_px(f32::MAX, false).to_bits(), 0x41100000u32);
+        assert_eq!(v660_ov_axis_tick_px(f32::MIN_POSITIVE, true).to_bits(), 0x40a00000u32);
+        for view_h in [0.25f32, 20.0, 80.0, 140.0, 400.0, 1200.0] {
+            let dk = v660_ov_axis_tick_px(view_h, true);
+            let lt = v660_ov_axis_tick_px(view_h, false);
+            assert!(dk >= 3.0f32 && dk <= 9.0f32);
+            assert!(lt >= 3.0f32 && lt <= 9.0f32);
+        }
+    }
+    #[test]
+    fn v660_ov_peak_ring_px_bounds() {
+        assert_eq!(v660_ov_peak_ring_px(f32::NAN, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_peak_ring_px(f32::INFINITY, false).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_peak_ring_px(f32::NEG_INFINITY, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_peak_ring_px(0.0f32, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_peak_ring_px(-1.0f32, false).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_peak_ring_px(4.0f32, true).to_bits(), 0x40a66666u32);
+        assert_eq!(v660_ov_peak_ring_px(4.0f32, false).to_bits(), 0x4099999au32);
+        assert_eq!(v660_ov_peak_ring_px(2.0f32, true).to_bits(), 0x40400000u32);
+        assert_eq!(v660_ov_peak_ring_px(2.0f32, false).to_bits(), 0x40400000u32);
+        assert_eq!(v660_ov_peak_ring_px(20.0f32, false).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ov_peak_ring_px(20.0f32, true).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ov_peak_ring_px(3.7f32, true).to_bits(), 0x4099eb85u32);
+        assert_eq!(v660_ov_peak_ring_px(3.7f32, false).to_bits(), 0x408e147bu32);
+        assert_eq!(v660_ov_peak_ring_px(6.25f32, true).to_bits(), 0x41020000u32);
+        assert_eq!(v660_ov_peak_ring_px(8.0f32, false).to_bits(), 0x4119999au32);
+        assert_eq!(v660_ov_peak_ring_px(11.0f32, true).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ov_peak_ring_px(5.0f32, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ov_peak_ring_px(9.5f32, true).to_bits(), 0x41459999u32);
+        assert_eq!(v660_ov_peak_ring_px(12.0f32, false).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ov_peak_ring_px(3.0f32, true).to_bits(), 0x40799999u32);
+        assert_eq!(v660_ov_peak_ring_px(3.0f32, false).to_bits(), 0x40666667u32);
+        assert_eq!(v660_ov_peak_ring_px(f32::MAX, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_peak_ring_px(f32::MAX, false).to_bits(), 0x40a00000u32);
+        for r in [0.5f32, 1.0, 3.0, 7.5, 15.0, 40.0] {
+            let dk = v660_ov_peak_ring_px(r, true);
+            let lt = v660_ov_peak_ring_px(r, false);
+            assert!(dk >= 3.0f32 && dk <= 14.0f32);
+            assert!(lt >= 3.0f32 && lt <= 14.0f32);
+        }
+    }
+    #[test]
+    fn v660_ov_area_fill_a_matrix() {
+        assert_eq!(v660_ov_area_fill_a(true, true, true).to_bits(), 0x3ee147aeu32);
+        assert_eq!(v660_ov_area_fill_a(true, true, false).to_bits(), 0x3ee147aeu32);
+        assert_eq!(v660_ov_area_fill_a(true, false, true).to_bits(), 0x3eb33333u32);
+        assert_eq!(v660_ov_area_fill_a(true, false, false).to_bits(), 0x3e8f5c29u32);
+        assert_eq!(v660_ov_area_fill_a(false, true, true).to_bits(), 0x3ee147aeu32);
+        assert_eq!(v660_ov_area_fill_a(false, true, false).to_bits(), 0x3eb851ecu32);
+        assert_eq!(v660_ov_area_fill_a(false, false, true).to_bits(), 0x3e666667u32);
+        assert_eq!(v660_ov_area_fill_a(false, false, false).to_bits(), 0x3e3851ecu32);
+        for dark in [true, false] {
+            for stacked in [true, false] {
+                for hovered in [true, false] {
+                    let got = v660_ov_area_fill_a(dark, stacked, hovered);
+                    assert!(got >= 0.04f32 && got <= 0.44f32);
+                }
+            }
+        }
+    }
+    #[test]
+    fn v660_ov_legend_dot_r_px_bounds() {
+        assert_eq!(v660_ov_legend_dot_r_px(f32::NAN, true, false).to_bits(), 0x40200000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(f32::INFINITY, false, true).to_bits(), 0x40200000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(f32::NEG_INFINITY, true, true).to_bits(), 0x40200000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(0.0f32, true, false).to_bits(), 0x40200000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(-2.0f32, false, true).to_bits(), 0x40200000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(10.0f32, true, false).to_bits(), 0x400ccccdu32);
+        assert_eq!(v660_ov_legend_dot_r_px(10.0f32, false, false).to_bits(), 0x3fe66667u32);
+        assert_eq!(v660_ov_legend_dot_r_px(10.0f32, true, true).to_bits(), 0x3fef5c2au32);
+        assert_eq!(v660_ov_legend_dot_r_px(10.0f32, false, true).to_bits(), 0x3fc3d70bu32);
+        assert_eq!(v660_ov_legend_dot_r_px(4.0f32, false, false).to_bits(), 0x3fc00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(4.0f32, true, true).to_bits(), 0x3fc00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(30.0f32, true, false).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(30.0f32, true, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(12.5f32, false, true).to_bits(), 0x3ff4cccdu32);
+        assert_eq!(v660_ov_legend_dot_r_px(12.5f32, true, false).to_bits(), 0x40300000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(18.0f32, false, true).to_bits(), 0x4030418au32);
+        assert_eq!(v660_ov_legend_dot_r_px(25.0f32, false, false).to_bits(), 0x40900000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(6.0f32, true, false).to_bits(), 0x3fc00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(6.0f32, true, true).to_bits(), 0x3fc00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(40.0f32, false, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(16.0f32, true, true).to_bits(), 0x403f7ceeu32);
+        assert_eq!(v660_ov_legend_dot_r_px(f32::MAX, true, false).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(f32::MAX, false, false).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ov_legend_dot_r_px(f32::MIN_POSITIVE, false, false).to_bits(), 0x3fc00000u32);
+        for size in [0.5f32, 3.0, 8.0, 14.0, 22.0, 60.0] {
+            for dark in [true, false] {
+                for compact in [true, false] {
+                    let got = v660_ov_legend_dot_r_px(size, dark, compact);
+                    assert!(got >= 1.5f32 && got <= 5.0f32);
+                }
+            }
+        }
+    }
+    #[test]
+    fn v660_ov_spark_step_px_bounds() {
+        assert_eq!(v660_ov_spark_step_px(0usize, f32::NAN).to_bits(), 0x00000000u32);
+        assert_eq!(v660_ov_spark_step_px(1usize, f32::INFINITY).to_bits(), 0x00000000u32);
+        assert_eq!(v660_ov_spark_step_px(1usize, f32::NEG_INFINITY).to_bits(), 0x00000000u32);
+        assert_eq!(v660_ov_spark_step_px(1usize, 0.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v660_ov_spark_step_px(1usize, -8.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v660_ov_spark_step_px(0usize, 64.0f32).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(1usize, 64.0f32).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(10usize, 64.0f32).to_bits(), 0x40cccccdu32);
+        assert_eq!(v660_ov_spark_step_px(8usize, 120.0f32).to_bits(), 0x41700000u32);
+        assert_eq!(v660_ov_spark_step_px(100usize, 64.0f32).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_spark_step_px(3usize, 10.0f32).to_bits(), 0x40555555u32);
+        assert_eq!(v660_ov_spark_step_px(7usize, 1.0f32).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_spark_step_px(4usize, 250.0f32).to_bits(), 0x427a0000u32);
+        assert_eq!(v660_ov_spark_step_px(0usize, 128.0f32).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(5usize, 9.5f32).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_spark_step_px(16usize, 40.0f32).to_bits(), 0x40200000u32);
+        assert_eq!(v660_ov_spark_step_px(32usize, 0.5f32).to_bits(), 0x40000000u32);
+        assert_eq!(v660_ov_spark_step_px(2usize, 200.0f32).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(3usize, 200.0f32).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(9usize, 30.0f32).to_bits(), 0x40555555u32);
+        assert_eq!(v660_ov_spark_step_px(13usize, 144.0f32).to_bits(), 0x41313b14u32);
+        assert_eq!(v660_ov_spark_step_px(128usize, 512.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ov_spark_step_px(20usize, 44.0f32).to_bits(), 0x400ccccdu32);
+        assert_eq!(v660_ov_spark_step_px(1usize, f32::MAX).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(5usize, f32::MAX).to_bits(), 0x42800000u32);
+        assert_eq!(v660_ov_spark_step_px(3usize, f32::MIN_POSITIVE).to_bits(), 0x40000000u32);
+        for n in [0usize, 1, 2, 6, 24, 96, 512] {
+            for w in [0.25f32, 3.0, 16.0, 90.0, 640.0] {
+                let got = v660_ov_spark_step_px(n, w);
+                assert!(got >= 2.0f32 && got <= 64.0f32);
             }
         }
     }

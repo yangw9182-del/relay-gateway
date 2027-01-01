@@ -1303,9 +1303,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     let fh = pt::bold_font(10.4);
     let head_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 21.0));
     // v0.2.506：深色主题下表头带描边 / 底线 / 列名逐项提一档，极暗表面上的表头层次更清楚。
-    pt::paint_tex(p, &app.grads.band, head_r, 6, Stroke::new(1.0, pt::a(col.border, if dark { 0.68 } else { 0.55 })));
+    pt::paint_tex(p, &app.grads.band, head_r, 6, Stroke::new(1.0, pt::a(col.border, v660_detail_head_stroke_a(dark))));
     pt::top_hl(p, head_r, 6, dark, 0.8);
-    p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, if dark { 0.84 } else { 0.75 })));
+    p.hline(egui::Rangef::new(head_r.min.x, head_r.max.x), head_r.max.y, Stroke::new(1.0, pt::a(col.border, v660_checkin_head_rule_a(dark))));
     let hy = head_r.center().y;
     // v0.2.501：三列对齐 —— 时间列等宽起笔（固定 x 基准）：状态信标 / 时间 / 模型 / 右对齐「耗时 · 状态」。
     let hcol = if dark { pt::mix(col.muted, col.ink, v644_head_ink_mix_f(dark)) } else { pt::a(col.muted, 0.92) };
@@ -1676,7 +1676,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 pt::glow(p, fr, 3, gcol, v657_ck_bar_done_glow_a(dark), 6);
             }
             p.rect_filled(fr, CornerRadius::same(3), pt::a(gcol, v657_ck_bar_fill_a(dark)));
-            pt::grad_rect_v(p, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, if dark { 0.20 } else { 0.34 }), Color32::TRANSPARENT);
+            pt::grad_rect_v(p, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, v660_checkin_bar_top_hl_a(dark)), Color32::TRANSPARENT);
             if fw > 4.0 {
                 let hx = fr.max.x - 1.5;
                 p.circle_filled(Pos2::new(hx, fr.center().y), 2.4, pt::a(Color32::WHITE, v649_ck_bar_cap_a(dark)));
@@ -4020,6 +4020,27 @@ pub fn v659_legend_line_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f5c_28f6；dark=false → 0x3f40_0000）。入参仅 bool，无非有限输入。
 pub fn v659_head_rule_a(dark: bool) -> f32 {
     if dark { 0.86_f32 } else { 0.75_f32 }
+}
+
+/// v0.2.660：明细视图表头玻璃带描边 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.68 / 浅色 0.55 常量（无缓动），按旧内联 `if dark { 0.68 } else { 0.55 }` 逐位一致
+/// （to_bits：dark=true → 0x3f2e_147b；dark=false → 0x3f0c_cccd）。入参仅 bool，无非有限输入。
+pub fn v660_detail_head_stroke_a(dark: bool) -> f32 {
+    if dark { 0.68_f32 } else { 0.55_f32 }
+}
+
+/// v0.2.660：签到 30 日概览表头玻璃带底缘分隔线 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.84 / 浅色 0.75 常量（无缓动），按旧内联 `if dark { 0.84 } else { 0.75 }` 逐位一致
+/// （to_bits：dark=true → 0x3f57_0a3d；dark=false → 0x3f40_0000）。入参仅 bool，无非有限输入。
+pub fn v660_checkin_head_rule_a(dark: bool) -> f32 {
+    if dark { 0.84_f32 } else { 0.75_f32 }
+}
+
+/// v0.2.660：签到进度条顶部高光白色 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.20 / 浅色 0.34 常量（无缓动），按旧内联 `if dark { 0.20 } else { 0.34 }` 逐位一致
+/// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3eae_147b）。入参仅 bool，无非有限输入。
+pub fn v660_checkin_bar_top_hl_a(dark: bool) -> f32 {
+    if dark { 0.20_f32 } else { 0.34_f32 }
 }
 
 #[cfg(test)]
@@ -8397,5 +8418,37 @@ mod tests {
             assert_eq!(v659_head_rule_a(false).to_bits(), 0x3f40_0000);
         }
         assert!(v659_head_rule_a(true).to_bits() != v659_head_rule_a(false).to_bits());
+    }
+
+    #[test]
+    fn v660_extra_extracted_consts() {
+        // 明细表头玻璃带描边 alpha：dark=true → 0.68（0x3f2e_147b），dark=false → 0.55（0x3f0c_cccd）。
+        assert_eq!(v660_detail_head_stroke_a(true).to_bits(), 0x3f2e_147b);
+        assert_eq!(v660_detail_head_stroke_a(false).to_bits(), 0x3f0c_cccd);
+        // 签到表头分隔线 alpha：dark=true → 0.84（0x3f57_0a3d），dark=false → 0.75（0x3f40_0000）。
+        assert_eq!(v660_checkin_head_rule_a(true).to_bits(), 0x3f57_0a3d);
+        assert_eq!(v660_checkin_head_rule_a(false).to_bits(), 0x3f40_0000);
+        // 签到进度条顶部高光 alpha：dark=true → 0.20（0x3e4c_cccd），dark=false → 0.34（0x3eae_147b）。
+        assert_eq!(v660_checkin_bar_top_hl_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v660_checkin_bar_top_hl_a(false).to_bits(), 0x3eae_147b);
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                assert_eq!(
+                    v660_detail_head_stroke_a(dark).to_bits(),
+                    (if dark { 0.68_f32 } else { 0.55_f32 }).to_bits()
+                );
+                assert_eq!(
+                    v660_checkin_head_rule_a(dark).to_bits(),
+                    (if dark { 0.84_f32 } else { 0.75_f32 }).to_bits()
+                );
+                assert_eq!(
+                    v660_checkin_bar_top_hl_a(dark).to_bits(),
+                    (if dark { 0.20_f32 } else { 0.34_f32 }).to_bits()
+                );
+            }
+        }
+        assert!(v660_detail_head_stroke_a(true) > v660_detail_head_stroke_a(false));
+        assert!(v660_checkin_head_rule_a(true) > v660_checkin_head_rule_a(false));
+        assert!(v660_checkin_bar_top_hl_a(true) < v660_checkin_bar_top_hl_a(false));
     }
 }

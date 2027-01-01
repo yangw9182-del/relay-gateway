@@ -2566,7 +2566,7 @@ impl NativeApp {
                 let w = v567_toast_w(pt::tw(&p, &msg, &font));
                 let h = 44.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                pt::shadow(&p, rect, 14, [0, 14], 32, col.shadow_ink(if dark { 120 } else { 70 }));
+                pt::shadow(&p, rect, 14, [0, 14], 32, col.shadow_ink(v660_toast_shadow_far_u8(dark)));
                 pt::shadow(&p, rect, 14, [0, 3], 10, col.shadow_ink(if dark { 80 } else { 44 }));
                 p.rect_filled(rect, CornerRadius::same(14), bg);
                 p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::mix(bd, tint, 0.18), 0.90)), StrokeKind::Inside);
@@ -5228,7 +5228,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     if focused {
         pt::glow(&p, rect, 10, col.accent, if dark { 0.30 } else { 0.18 }, 12);
     }
-    pt::shadow(&p, rect, 10, [0, 1], 4, col.shadow_ink(if dark { 46 } else { 14 }));
+    pt::shadow(&p, rect, 10, [0, 1], 4, col.shadow_ink(v660_cell_shadow_con_u8(dark)));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     // v0.2.517：修复 pt::mix 丢 alpha —— 旧版 `pt::mix(rest_bd, pt::a(accent, 0.42), hh)` 输出不透明色，
     // 浅色主题悬停时描边由 0.90 半透明直接跳成实色、深色主题也丢掉 0.42 混比；改为先在不透明 border 上混 accent 再赋 alpha，随 hh 连续过渡。
@@ -5467,7 +5467,7 @@ fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usiz
             offset: [0, 1],
             blur: (3.0 + 8.0 * foc).round() as u8,
             spread: 0,
-            color: pt::a(col.accent, (if dark { 0.28 } else { 0.16 }) * foc),
+            color: pt::a(col.accent, v660_ta_foc_glow_base_a(dark) * foc),
         };
         ui.painter().set(glow_slot, egui::Shape::Rect(gl.as_shape(fr, 9)));
         // v0.2.626：多行文本域聚焦描边强调色 alpha 走纯函数 v626_ta_foc_ring_f（常规逐位一致，非有限回落 0）。
@@ -13688,6 +13688,27 @@ pub fn v659_search_ink_shadow_u8(dark: bool) -> u8 {
     if dark { 71 } else { 26 }
 }
 
+/// v0.2.660：Toast 远层投影墨色字节（u8，作为 `col.shadow_ink(...)` 的入参，1 处调用）——
+/// 深色 120 / 浅色 70 常量（无缓动），按旧内联 `if dark { 120 } else { 70 }` 逐值一致
+/// （u8：dark=true → 120；dark=false → 70）。入参仅 bool，无非有限输入。
+pub fn v660_toast_shadow_far_u8(dark: bool) -> u8 {
+    if dark { 120 } else { 70 }
+}
+
+/// v0.2.660：卡片近层投影墨色字节（u8，作为 `col.shadow_ink(...)` 的入参，1 处调用）——
+/// 深色 46 / 浅色 14 常量（无缓动），按旧内联 `if dark { 46 } else { 14 }` 逐值一致
+/// （u8：dark=true → 46；dark=false → 14）。入参仅 bool，无非有限输入。
+pub fn v660_cell_shadow_con_u8(dark: bool) -> u8 {
+    if dark { 46 } else { 14 }
+}
+
+/// v0.2.660：多行文本域聚焦光晕强调色底 alpha 常量（f32，作为 `(if dark { 0.28 } else { 0.16 }) * foc` 的乘数，1 处调用）——
+/// 深色 0.28 / 浅色 0.16 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.16 }` 逐位一致
+/// （to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e23_d70a）。入参仅 bool，无非有限输入。
+pub fn v660_ta_foc_glow_base_a(dark: bool) -> f32 {
+    if dark { 0.28_f32 } else { 0.16_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18332,5 +18353,31 @@ mod tests {
             }
         }
         assert!(v659_search_ink_shadow_u8(true) != v659_search_ink_shadow_u8(false));
+    }
+
+    #[test]
+    fn v660_ui_extracted_consts() {
+        // Toast 远层投影墨色：dark=true → 120，dark=false → 70（u8 常量，逐值一致）。
+        assert_eq!(v660_toast_shadow_far_u8(true), 120u8);
+        assert_eq!(v660_toast_shadow_far_u8(false), 70u8);
+        // 卡片近层投影墨色：dark=true → 46，dark=false → 14（u8 常量，逐值一致）。
+        assert_eq!(v660_cell_shadow_con_u8(true), 46u8);
+        assert_eq!(v660_cell_shadow_con_u8(false), 14u8);
+        // 多行文本域聚焦光晕底 alpha：dark=true → 0.28（0x3e8f_5c29），dark=false → 0.16（0x3e23_d70a）。
+        assert_eq!(v660_ta_foc_glow_base_a(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v660_ta_foc_glow_base_a(false).to_bits(), 0x3e23_d70a);
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                assert_eq!(v660_toast_shadow_far_u8(dark), if dark { 120 } else { 70 });
+                assert_eq!(v660_cell_shadow_con_u8(dark), if dark { 46 } else { 14 });
+                assert_eq!(
+                    v660_ta_foc_glow_base_a(dark).to_bits(),
+                    (if dark { 0.28_f32 } else { 0.16_f32 }).to_bits()
+                );
+            }
+        }
+        assert!(v660_toast_shadow_far_u8(true) > v660_toast_shadow_far_u8(false));
+        assert!(v660_cell_shadow_con_u8(true) > v660_cell_shadow_con_u8(false));
+        assert!(v660_ta_foc_glow_base_a(true) > v660_ta_foc_glow_base_a(false));
     }
 }

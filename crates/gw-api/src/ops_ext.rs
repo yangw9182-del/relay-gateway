@@ -463,6 +463,26 @@ pub fn validate_oidc_claims(oidc_jwt: &str, required_issuer: &str) -> Result<Val
     Ok(claims)
 }
 
+/// v0.2.660：OIDC `exp` 浮点编码的饱和 / 截断判定抽成纯函数（`oidc_exp_unix` 内联
+/// `!f.is_finite() || f < 0.0 → None`、`f >= u64::MAX as f64 → Some(u64::MAX)`、否则 `Some(f as u64)`）。
+///
+/// 与旧内联式全 f64 域逐位一致（含 NaN / ±Inf / ±0 / 子正规数 / u64 上限相邻浮点）：
+/// - 非有限或严格小于 0.0（含 -1.0、-0.1）→ `None`；
+/// - `-0.0` 不满足 `< 0.0`，落到 `f as u64` → `Some(0)`；
+/// - `0.0 < f < 1.0`（含最小子正规数 `5e-324`、`0.999`）截断为 `Some(0)`；
+/// - `0.0 <= f < u64::MAX as f64`（`u64::MAX as f64 == 2^64`）向零截断为 `Some(f as u64)`；
+/// - `f >= u64::MAX as f64`（恰等或更大，含 `1e300` / `f64::MAX`）显式饱和为 `Some(u64::MAX)`。
+/// 纯比较与截断，无算术溢出、无 panic。
+pub fn v660_exp_unix_floor(f: f64) -> Option<u64> {
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    if f >= (u64::MAX as f64) {
+        return Some(u64::MAX);
+    }
+    Some(f as u64)
+}
+
 /// v0.2.528：`exp` 兼容整数 / 有限浮点 / 字符串数字三种编码（旧写法只认 `as_u64`，
 /// 上游把 `exp` 写成字符串或带小数时会退化成 0 从而跳过过期校验），非数字 / 负数返回 None。
 fn oidc_exp_unix(v: &Value) -> Option<u64> {
@@ -470,14 +490,8 @@ fn oidc_exp_unix(v: &Value) -> Option<u64> {
         return Some(n);
     }
     if let Some(f) = v.as_f64() {
-        if !f.is_finite() || f < 0.0 {
-            return None;
-        }
-        // v0.2.541：越过 u64 上限的有限浮点显式饱和到 u64::MAX（不依赖 float→int 转换语义）。
-        if f >= (u64::MAX as f64) {
-            return Some(u64::MAX);
-        }
-        return Some(f as u64);
+        // v0.2.660：浮点饱和 / 截断判定改走纯函数 v660_exp_unix_floor（逐位一致）。
+        return v660_exp_unix_floor(f);
     }
     // v0.2.574：字符串 exp 先走 trim_oidc_token；仅 BOM / BOM+空白 → 空串 → None（视作缺失）。
     v.as_str()
@@ -1091,6 +1105,90 @@ mod tests {
             assert!(v644_budget_alert_fires(10.0, 10.0));
             assert!(!v644_budget_alert_fires(10.0, 9.999));
             assert!(!v644_budget_alert_fires(f64::NAN, f64::INFINITY));
+        }
+    }
+
+    // ---------- v0.2.660：OIDC exp 浮点饱和 / 截断抽成纯函数 v660_exp_unix_floor ----------
+    #[test]
+    fn v660_exp_unix_floor_matches_inline_and_edges() {
+        use super::v660_exp_unix_floor;
+        // 旧内联式逐位对照（含 NaN / ±Inf / ±0 / 子正规数 / 相邻浮点边界）。
+        let old = |f: f64| -> Option<u64> {
+            if !f.is_finite() || f < 0.0 {
+                None
+            } else if f >= (u64::MAX as f64) {
+                Some(u64::MAX)
+            } else {
+                Some(f as u64)
+            }
+        };
+        // 非有限与负数：None。
+        for f in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.1,
+            f64::MIN,
+            -f64::MIN_POSITIVE,
+        ] {
+            assert_eq!(v660_exp_unix_floor(f), None, "f={f}");
+        }
+        // -0.0 不小于 0.0：截断到 0。
+        assert_eq!(v660_exp_unix_floor(-0.0), Some(0));
+        assert_eq!(v660_exp_unix_floor(0.0), Some(0));
+        // 子正规数与 (0, 1) 截断为 0（5e-324 位型 0x0000_0000_0000_0001）。
+        assert_eq!(v660_exp_unix_floor(f64::from_bits(1)), Some(0));
+        assert_eq!(v660_exp_unix_floor(0.999), Some(0));
+        assert_eq!(v660_exp_unix_floor(1.9), Some(1));
+        // 正常时间戳：向零截断。
+        assert_eq!(v660_exp_unix_floor(1_798_794_286.0), Some(1_798_794_286));
+        assert_eq!(v660_exp_unix_floor(1_798_794_286.75), Some(1_798_794_286));
+        // u64 上限相邻浮点：2^64 以下最近可表示值 2^64 - 2048 精确截断。
+        let below = f64::from_bits(0x43EF_FFFF_FFFF_FFFF);
+        assert_eq!(below, 18_446_744_073_709_549_568.0);
+        assert_eq!(v660_exp_unix_floor(below), Some(18_446_744_073_709_549_568));
+        assert_eq!(v660_exp_unix_floor(u64::MAX as f64), Some(u64::MAX));
+        assert_eq!(v660_exp_unix_floor(u64::MAX as f64 + 2048.0), Some(u64::MAX));
+        assert_eq!(v660_exp_unix_floor(1e300), Some(u64::MAX));
+        assert_eq!(v660_exp_unix_floor(f64::MAX), Some(u64::MAX));
+        // 逐项对照旧内联式。
+        let samples = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN,
+            f64::MAX,
+            -1.0,
+            -0.1,
+            -0.0,
+            0.0,
+            0.999,
+            1.0,
+            1.9,
+            5e-324,
+            1e300,
+            1_798_794_286.0,
+            1_798_794_286.75,
+            18_446_744_073_709_549_568.0,
+            u64::MAX as f64,
+        ];
+        let mut some_count = 0usize;
+        for f in samples {
+            let got = v660_exp_unix_floor(f);
+            assert_eq!(got, old(f), "f={f}");
+            if got.is_some() {
+                some_count += 1;
+            }
+        }
+        // Python 实算：18 个样本中 12 个 Some（-0.0/0.0/0.999/1.0/1.9/5e-324/1e300/两时间戳/两边界/f64::MAX），6 个 None。
+        assert_eq!(samples.len(), 18);
+        assert_eq!(some_count, 12);
+        // 重复调用稳定性。
+        for _ in 0..3 {
+            assert_eq!(v660_exp_unix_floor(1.9), Some(1));
+            assert_eq!(v660_exp_unix_floor(u64::MAX as f64), Some(u64::MAX));
+            assert_eq!(v660_exp_unix_floor(f64::NAN), None);
         }
     }
 }

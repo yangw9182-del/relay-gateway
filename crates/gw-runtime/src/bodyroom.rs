@@ -71,6 +71,16 @@ pub fn room_size(total: Option<u64>) -> (u64, String) {
     )
 }
 
+/// v0.2.660：`take` 开头「体太小不占房」的判定抽成纯函数（原内联 `n < BODY_ROOM_FREE`）。
+///
+/// 与旧内联式全 u64 域逐位一致：
+/// - `n < BODY_ROOM_FREE`（1 MiB = 1_048_576，含 0 / 1 / 1_048_575）→ `true`（直接 `Ok(None)` 不记账）；
+/// - `n >= BODY_ROOM_FREE`（含恰等 1_048_576、`1 << 63`、`u64::MAX`）→ `false`（进入占房流程）。
+/// 纯比较，无算术、无溢出、无 panic。
+pub fn v660_body_skip_small(n: u64) -> bool {
+    n < BODY_ROOM_FREE
+}
+
 /// 本机内存总量（字节）。拿不到就 `None`（此时不设上限）。
 pub fn mem_total() -> Option<u64> {
     #[cfg(windows)]
@@ -250,7 +260,8 @@ impl BodyRoom {
         id: u64,
         n: u64,
     ) -> Result<Option<BodyRoomGuard>, BodyFull> {
-        if n < BODY_ROOM_FREE {
+        // v0.2.660：小体直过判定改走纯函数 v660_body_skip_small（逐位一致）。
+        if v660_body_skip_small(n) {
             return Ok(None);
         }
         let (tx, rx) = oneshot::channel();
@@ -1174,5 +1185,45 @@ mod tests {
             assert_eq!(v644_held_growth_or_none(u64::MAX - 5, 10, 20), Some(u64::MAX));
             assert_eq!(v644_held_growth_or_none(100, 50, 50), None);
         }
+    }
+
+    // ---------- v0.2.660：take 开头小体直过判定抽成纯函数 v660_body_skip_small ----------
+    #[test]
+    fn v660_body_skip_small_matches_inline_and_edges() {
+        use super::{v660_body_skip_small, BODY_ROOM_FREE};
+        // 常量核对：1 << 20 = 1_048_576（1 MiB）。
+        assert_eq!(BODY_ROOM_FREE, 1_048_576);
+        // 小于门槛一律跳过（含 0 / 1 / 门槛 - 1）。
+        assert!(v660_body_skip_small(0));
+        assert!(v660_body_skip_small(1));
+        assert!(v660_body_skip_small(1_048_574));
+        assert!(v660_body_skip_small(1_048_575));
+        // 恰等门槛开始占房；更大值（含 1<<63、u64::MAX）均不跳过。
+        assert!(!v660_body_skip_small(1_048_576));
+        assert!(!v660_body_skip_small(1_048_577));
+        assert!(!v660_body_skip_small(1u64 << 63));
+        assert!(!v660_body_skip_small(u64::MAX));
+        // 逐项对照旧内联式 `n < BODY_ROOM_FREE`。
+        let mut skipped = 0usize;
+        for n in [
+            0u64,
+            1,
+            1024,
+            1_048_575,
+            1_048_576,
+            1_048_577,
+            1u64 << 20,
+            1u64 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let old = n < BODY_ROOM_FREE;
+            assert_eq!(v660_body_skip_small(n), old, "n={n}");
+            if old {
+                skipped += 1;
+            }
+        }
+        // Python 实算：10 个样本中 4 个跳过（0、1、1024、1_048_575）。
+        assert_eq!(skipped, 4);
     }
 }

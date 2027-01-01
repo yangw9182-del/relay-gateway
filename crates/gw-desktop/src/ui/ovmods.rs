@@ -6663,7 +6663,108 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
     }
 }
 
-#[cfg(test)]
+/// v0.2.660: modules KPI tile height in px from view width (base dark 54.0f32 / light 50.0f32;
+/// width < 360 subtract 6.0f32, < 520 subtract 3.0f32, else base; clamp 34..=72) -- non-finite or
+/// width <= 0 falls back to 44.0f32; call site: none (tile height knob);
+/// test: v660_ops_kpi_tile_h_px_tiers.
+pub fn v660_ops_kpi_tile_h_px(w: f32, dark: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 44.0f32;
+    }
+    let base = if dark { 54.0f32 } else { 50.0f32 };
+    let raw = if w < 360.0f32 {
+        base - 6.0f32
+    } else if w < 520.0f32 {
+        base - 3.0f32
+    } else {
+        base
+    };
+    raw.clamp(34.0f32, 72.0f32)
+}
+/// v0.2.660: modules row divider inset in px from view width (weight dark 0.06f32 / light 0.05f32,
+/// clamp 4..=28) -- non-finite or width <= 0 falls back to 8.0f32; call site: none (divider inset
+/// knob); test: v660_ops_divider_inset_px_bounds.
+pub fn v660_ops_divider_inset_px(w: f32, dark: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 8.0f32;
+    }
+    let k = if dark { 0.06f32 } else { 0.05f32 };
+    let raw = w * k;
+    if !raw.is_finite() {
+        return 8.0f32;
+    }
+    raw.clamp(4.0f32, 28.0f32)
+}
+/// v0.2.660: modules row chevron width in px from row height (base dark 4.0f32 / light 3.5f32 plus
+/// 12% of height in dark or 10% in light, clamp 4..=11) -- non-finite or height <= 0 falls back to
+/// 6.0f32; call site: none (chevron knob); test: v660_ops_chevron_w_px_bounds.
+pub fn v660_ops_chevron_w_px(row_h: f32, dark: bool) -> f32 {
+    if !row_h.is_finite() || row_h <= 0.0f32 {
+        return 6.0f32;
+    }
+    let (base, k) = if dark {
+        (4.0f32, 0.12f32)
+    } else {
+        (3.5f32, 0.10f32)
+    };
+    let grow = row_h * k;
+    if !grow.is_finite() {
+        return 6.0f32;
+    }
+    let raw = base + grow;
+    raw.clamp(4.0f32, 11.0f32)
+}
+/// v0.2.660: modules badge inner padding in px from row width (base dark 4.0f32 / light 3.5f32
+/// plus 1.2% of width, compact scales by 0.70f32, clamp 3..=14) -- non-finite or width <= 0 falls
+/// back to 6.0f32; call site: none (badge pad knob); test: v660_ops_badge_pad_px_bounds.
+pub fn v660_ops_badge_pad_px(w: f32, dark: bool, compact: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 6.0f32;
+    }
+    let base = if dark { 4.0f32 } else { 3.5f32 };
+    let grow = w * 0.012f32;
+    if !grow.is_finite() {
+        return 6.0f32;
+    }
+    let raw = base + grow;
+    let scaled = if compact { raw * 0.70f32 } else { raw };
+    if !scaled.is_finite() {
+        return 6.0f32;
+    }
+    scaled.clamp(3.0f32, 14.0f32)
+}
+/// v0.2.660: modules diff pill height in px from changed row count (base dark 20.0f32 / light
+/// 17.0f32; rows <= 1 adds 0, == 2 adds 4.0f32, == 3 adds 9.0f32, >= 4 adds 14.0f32; clamp
+/// 18..=30) -- call site: none (pill height knob); test: v660_ops_pill_h_px_buckets.
+pub fn v660_ops_pill_h_px(rows: usize, dark: bool) -> f32 {
+    let base = if dark { 20.0f32 } else { 17.0f32 };
+    let bump = if rows <= 1 {
+        0.0f32
+    } else if rows == 2 {
+        4.0f32
+    } else if rows == 3 {
+        9.0f32
+    } else {
+        14.0f32
+    };
+    (base + bump).clamp(18.0f32, 30.0f32)
+}
+/// v0.2.660: modules KPI delta readout with forced sign and 0..=2 decimals ("--" on non-finite
+/// input; "+" prefix only when signed and v > 0.0; negative zero keeps its sign) --
+/// call site: none (delta format helper); test: v660_ops_delta_fmt_signed.
+pub fn v660_ops_delta_fmt(v: f64, decimals: u8, signed: bool) -> String {
+    if !v.is_finite() {
+        return "--".to_string();
+    }
+    let d = if decimals > 2 { 2usize } else { decimals as usize };
+    let body = format!("{:.*}", d, v);
+    if signed && v > 0.0 {
+        format!("+{}", body)
+    } else {
+        body
+    }
+}
+
 mod tests {
     use super::*;
 
@@ -12970,6 +13071,204 @@ mod tests {
                     assert!(got >= 0.5f32 && got <= 4.0f32);
                 }
             }
+        }
+    }
+    #[test]
+    fn v660_ops_kpi_tile_h_px_tiers() {
+        assert_eq!(v660_ops_kpi_tile_h_px(f32::NAN, true).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(f32::INFINITY, false).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(f32::NEG_INFINITY, true).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(0.0f32, true).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(-1.0f32, false).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(300.0f32, true).to_bits(), 0x42400000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(300.0f32, false).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(400.0f32, true).to_bits(), 0x424c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(400.0f32, false).to_bits(), 0x423c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(600.0f32, true).to_bits(), 0x42580000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(600.0f32, false).to_bits(), 0x42480000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(360.0f32, true).to_bits(), 0x424c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(360.0f32, false).to_bits(), 0x423c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(519.9f32, true).to_bits(), 0x424c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(519.9f32, false).to_bits(), 0x423c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(359.9f32, false).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(520.0f32, false).to_bits(), 0x42480000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(1.0f32, true).to_bits(), 0x42400000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(1.0f32, false).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(900.0f32, true).to_bits(), 0x42580000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(280.0f32, false).to_bits(), 0x42300000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(480.0f32, true).to_bits(), 0x424c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(519.0f32, false).to_bits(), 0x423c0000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(f32::MAX, true).to_bits(), 0x42580000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(f32::MAX, false).to_bits(), 0x42480000u32);
+        assert_eq!(v660_ops_kpi_tile_h_px(f32::MIN_POSITIVE, false).to_bits(), 0x42300000u32);
+        for w in [1.0f32, 100.0, 300.0, 359.5, 360.0, 420.0, 519.5, 520.0, 1600.0] {
+            let dk = v660_ops_kpi_tile_h_px(w, true);
+            let lt = v660_ops_kpi_tile_h_px(w, false);
+            assert!(dk >= 34.0f32 && dk <= 72.0f32);
+            assert!(lt >= 34.0f32 && lt <= 72.0f32);
+        }
+    }
+    #[test]
+    fn v660_ops_divider_inset_px_bounds() {
+        assert_eq!(v660_ops_divider_inset_px(f32::NAN, true).to_bits(), 0x41000000u32);
+        assert_eq!(v660_ops_divider_inset_px(f32::INFINITY, false).to_bits(), 0x41000000u32);
+        assert_eq!(v660_ops_divider_inset_px(f32::NEG_INFINITY, true).to_bits(), 0x41000000u32);
+        assert_eq!(v660_ops_divider_inset_px(0.0f32, true).to_bits(), 0x41000000u32);
+        assert_eq!(v660_ops_divider_inset_px(-4.0f32, false).to_bits(), 0x41000000u32);
+        assert_eq!(v660_ops_divider_inset_px(40.0f32, true).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ops_divider_inset_px(60.0f32, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ops_divider_inset_px(200.0f32, true).to_bits(), 0x41400000u32);
+        assert_eq!(v660_ops_divider_inset_px(200.0f32, false).to_bits(), 0x41200000u32);
+        assert_eq!(v660_ops_divider_inset_px(300.0f32, false).to_bits(), 0x41700000u32);
+        assert_eq!(v660_ops_divider_inset_px(500.0f32, true).to_bits(), 0x41e00000u32);
+        assert_eq!(v660_ops_divider_inset_px(500.0f32, false).to_bits(), 0x41c80000u32);
+        assert_eq!(v660_ops_divider_inset_px(66.7f32, true).to_bits(), 0x40801062u32);
+        assert_eq!(v660_ops_divider_inset_px(66.7f32, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ops_divider_inset_px(460.0f32, true).to_bits(), 0x41dcccccu32);
+        assert_eq!(v660_ops_divider_inset_px(560.0f32, false).to_bits(), 0x41e00000u32);
+        assert_eq!(v660_ops_divider_inset_px(10.0f32, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ops_divider_inset_px(100.0f32, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_divider_inset_px(100.0f32, false).to_bits(), 0x40a00000u32);
+        assert_eq!(v660_ops_divider_inset_px(250.0f32, true).to_bits(), 0x41700000u32);
+        assert_eq!(v660_ops_divider_inset_px(420.0f32, false).to_bits(), 0x41a80000u32);
+        assert_eq!(v660_ops_divider_inset_px(466.0f32, true).to_bits(), 0x41dfae14u32);
+        assert_eq!(v660_ops_divider_inset_px(600.0f32, true).to_bits(), 0x41e00000u32);
+        assert_eq!(v660_ops_divider_inset_px(f32::MAX, true).to_bits(), 0x41e00000u32);
+        assert_eq!(v660_ops_divider_inset_px(f32::MAX, false).to_bits(), 0x41e00000u32);
+        assert_eq!(v660_ops_divider_inset_px(f32::MIN_POSITIVE, false).to_bits(), 0x40800000u32);
+        for w in [1.0f32, 30.0, 120.0, 240.0, 464.0, 900.0] {
+            let dk = v660_ops_divider_inset_px(w, true);
+            let lt = v660_ops_divider_inset_px(w, false);
+            assert!(dk >= 4.0f32 && dk <= 28.0f32);
+            assert!(lt >= 4.0f32 && lt <= 28.0f32);
+        }
+    }
+    #[test]
+    fn v660_ops_chevron_w_px_bounds() {
+        assert_eq!(v660_ops_chevron_w_px(f32::NAN, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_chevron_w_px(f32::INFINITY, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_chevron_w_px(f32::NEG_INFINITY, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_chevron_w_px(0.0f32, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_chevron_w_px(-3.0f32, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_chevron_w_px(10.0f32, true).to_bits(), 0x40a66666u32);
+        assert_eq!(v660_ops_chevron_w_px(10.0f32, false).to_bits(), 0x40900000u32);
+        assert_eq!(v660_ops_chevron_w_px(1.0f32, true).to_bits(), 0x4083d70au32);
+        assert_eq!(v660_ops_chevron_w_px(1.0f32, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ops_chevron_w_px(100.0f32, true).to_bits(), 0x41300000u32);
+        assert_eq!(v660_ops_chevron_w_px(100.0f32, false).to_bits(), 0x41300000u32);
+        assert_eq!(v660_ops_chevron_w_px(18.0f32, true).to_bits(), 0x40c51eb8u32);
+        assert_eq!(v660_ops_chevron_w_px(18.0f32, false).to_bits(), 0x40a9999au32);
+        assert_eq!(v660_ops_chevron_w_px(24.0f32, true).to_bits(), 0x40dc28f6u32);
+        assert_eq!(v660_ops_chevron_w_px(24.0f32, false).to_bits(), 0x40bccccdu32);
+        assert_eq!(v660_ops_chevron_w_px(12.5f32, true).to_bits(), 0x40b00000u32);
+        assert_eq!(v660_ops_chevron_w_px(12.5f32, false).to_bits(), 0x40980000u32);
+        assert_eq!(v660_ops_chevron_w_px(0.5f32, true).to_bits(), 0x4081eb85u32);
+        assert_eq!(v660_ops_chevron_w_px(0.5f32, false).to_bits(), 0x40800000u32);
+        assert_eq!(v660_ops_chevron_w_px(30.0f32, false).to_bits(), 0x40d00000u32);
+        assert_eq!(v660_ops_chevron_w_px(44.0f32, true).to_bits(), 0x41147ae1u32);
+        assert_eq!(v660_ops_chevron_w_px(16.0f32, false).to_bits(), 0x40a33333u32);
+        assert_eq!(v660_ops_chevron_w_px(20.0f32, true).to_bits(), 0x40ccccccu32);
+        assert_eq!(v660_ops_chevron_w_px(f32::MAX, true).to_bits(), 0x41300000u32);
+        assert_eq!(v660_ops_chevron_w_px(f32::MAX, false).to_bits(), 0x41300000u32);
+        assert_eq!(v660_ops_chevron_w_px(f32::MIN_POSITIVE, true).to_bits(), 0x40800000u32);
+        for v in [0.25f32, 1.0, 5.0, 12.0, 28.0, 80.0] {
+            let dk = v660_ops_chevron_w_px(v, true);
+            let lt = v660_ops_chevron_w_px(v, false);
+            assert!(dk >= 4.0f32 && dk <= 11.0f32);
+            assert!(lt >= 4.0f32 && lt <= 11.0f32);
+        }
+    }
+    #[test]
+    fn v660_ops_badge_pad_px_bounds() {
+        assert_eq!(v660_ops_badge_pad_px(f32::NAN, true, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_badge_pad_px(f32::INFINITY, false, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_badge_pad_px(f32::NEG_INFINITY, true, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_badge_pad_px(0.0f32, true, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_badge_pad_px(-2.0f32, false, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v660_ops_badge_pad_px(1.0f32, true, true).to_bits(), 0x40400000u32);
+        assert_eq!(v660_ops_badge_pad_px(1.0f32, false, true).to_bits(), 0x40400000u32);
+        assert_eq!(v660_ops_badge_pad_px(1.0f32, true, false).to_bits(), 0x4080624eu32);
+        assert_eq!(v660_ops_badge_pad_px(40.0f32, true, false).to_bits(), 0x408f5c29u32);
+        assert_eq!(v660_ops_badge_pad_px(40.0f32, true, true).to_bits(), 0x4048b439u32);
+        assert_eq!(v660_ops_badge_pad_px(40.0f32, false, false).to_bits(), 0x407eb852u32);
+        assert_eq!(v660_ops_badge_pad_px(40.0f32, false, true).to_bits(), 0x40400000u32);
+        assert_eq!(v660_ops_badge_pad_px(200.0f32, true, false).to_bits(), 0x40cccccdu32);
+        assert_eq!(v660_ops_badge_pad_px(200.0f32, true, true).to_bits(), 0x408f5c29u32);
+        assert_eq!(v660_ops_badge_pad_px(200.0f32, false, true).to_bits(), 0x408428f6u32);
+        assert_eq!(v660_ops_badge_pad_px(800.0f32, true, false).to_bits(), 0x4159999au32);
+        assert_eq!(v660_ops_badge_pad_px(800.0f32, true, true).to_bits(), 0x411851ecu32);
+        assert_eq!(v660_ops_badge_pad_px(800.0f32, false, false).to_bits(), 0x4151999au32);
+        assert_eq!(v660_ops_badge_pad_px(800.0f32, false, true).to_bits(), 0x4112b852u32);
+        assert_eq!(v660_ops_badge_pad_px(1000.0f32, true, false).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ops_badge_pad_px(1000.0f32, false, false).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ops_badge_pad_px(500.0f32, true, true).to_bits(), 0x40e00000u32);
+        assert_eq!(v660_ops_badge_pad_px(500.0f32, false, true).to_bits(), 0x40d4cccdu32);
+        assert_eq!(v660_ops_badge_pad_px(12.0f32, false, false).to_bits(), 0x4069374cu32);
+        assert_eq!(v660_ops_badge_pad_px(100.0f32, false, true).to_bits(), 0x40528f5bu32);
+        assert_eq!(v660_ops_badge_pad_px(f32::MAX, true, false).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ops_badge_pad_px(f32::MAX, false, true).to_bits(), 0x41600000u32);
+        assert_eq!(v660_ops_badge_pad_px(f32::MIN_POSITIVE, false, false).to_bits(), 0x40600000u32);
+        for w in [0.5f32, 5.0, 50.0, 180.0, 600.0, 2000.0] {
+            for dark in [true, false] {
+                for compact in [true, false] {
+                    let got = v660_ops_badge_pad_px(w, dark, compact);
+                    assert!(got >= 3.0f32 && got <= 14.0f32);
+                }
+            }
+        }
+    }
+    #[test]
+    fn v660_ops_pill_h_px_buckets() {
+        assert_eq!(v660_ops_pill_h_px(0usize, true).to_bits(), 0x41a00000u32);
+        assert_eq!(v660_ops_pill_h_px(0usize, false).to_bits(), 0x41900000u32);
+        assert_eq!(v660_ops_pill_h_px(1usize, true).to_bits(), 0x41a00000u32);
+        assert_eq!(v660_ops_pill_h_px(1usize, false).to_bits(), 0x41900000u32);
+        assert_eq!(v660_ops_pill_h_px(2usize, true).to_bits(), 0x41c00000u32);
+        assert_eq!(v660_ops_pill_h_px(2usize, false).to_bits(), 0x41a80000u32);
+        assert_eq!(v660_ops_pill_h_px(3usize, true).to_bits(), 0x41e80000u32);
+        assert_eq!(v660_ops_pill_h_px(3usize, false).to_bits(), 0x41d00000u32);
+        assert_eq!(v660_ops_pill_h_px(4usize, true).to_bits(), 0x41f00000u32);
+        assert_eq!(v660_ops_pill_h_px(4usize, false).to_bits(), 0x41f00000u32);
+        assert_eq!(v660_ops_pill_h_px(255usize, true).to_bits(), 0x41f00000u32);
+        assert_eq!(v660_ops_pill_h_px(255usize, false).to_bits(), 0x41f00000u32);
+        assert_eq!(v660_ops_pill_h_px(8usize, true).to_bits(), 0x41f00000u32);
+        assert_eq!(v660_ops_pill_h_px(8usize, false).to_bits(), 0x41f00000u32);
+        for rows in [0usize, 1, 2, 3, 9, 64] {
+            let dk = v660_ops_pill_h_px(rows, true);
+            let lt = v660_ops_pill_h_px(rows, false);
+            assert!(dk >= 18.0f32 && dk <= 30.0f32);
+            assert!(lt >= 18.0f32 && lt <= 30.0f32);
+        }
+    }
+    #[test]
+    fn v660_ops_delta_fmt_signed() {
+        assert_eq!(v660_ops_delta_fmt(f64::NAN, 2, true), "--");
+        assert_eq!(v660_ops_delta_fmt(f64::INFINITY, 1, false), "--");
+        assert_eq!(v660_ops_delta_fmt(f64::NEG_INFINITY, 0, true), "--");
+        assert_eq!(v660_ops_delta_fmt(f64::from_bits(0x7ff8000000000000u64), 3, true), "--");
+        assert_eq!(v660_ops_delta_fmt(12.346f64, 1, true), "+12.3");
+        assert_eq!(v660_ops_delta_fmt(12.345f64, 2, true), "+12.35");
+        assert_eq!(v660_ops_delta_fmt(0.0f64, 2, true), "0.00");
+        assert_eq!(v660_ops_delta_fmt(-0.0f64, 1, true), "-0.0");
+        assert_eq!(v660_ops_delta_fmt(-3.5f64, 1, true), "-3.5");
+        assert_eq!(v660_ops_delta_fmt(-3.5f64, 1, false), "-3.5");
+        assert_eq!(v660_ops_delta_fmt(3.5f64, 0, true), "+4");
+        assert_eq!(v660_ops_delta_fmt(2.5f64, 0, true), "+2");
+        assert_eq!(v660_ops_delta_fmt(5.0f64, 5, true), "+5.00");
+        assert_eq!(v660_ops_delta_fmt(0.125f64, 2, false), "0.12");
+        assert_eq!(v660_ops_delta_fmt(1.005f64, 2, true), "+1.00");
+        assert_eq!(v660_ops_delta_fmt(-2.5f64, 0, true), "-2");
+        assert_eq!(v660_ops_delta_fmt(7.0f64, 0, false), "7");
+        assert_eq!(v660_ops_delta_fmt(-7.0f64, 0, false), "-7");
+        assert_eq!(v660_ops_delta_fmt(0.5f64, 1, true), "+0.5");
+        assert_eq!(v660_ops_delta_fmt(-0.5f64, 1, true), "-0.5");
+        assert_eq!(v660_ops_delta_fmt(99.999f64, 1, true), "+100.0");
+        assert_eq!(v660_ops_delta_fmt(-0.004f64, 2, true), "-0.00");
+        assert_eq!(v660_ops_delta_fmt(1.23456f64, 2, false), "1.23");
+        for d in [0u8, 1, 2, 3, 4, 255] {
+            let got = v660_ops_delta_fmt(3.14159f64, d, true);
+            assert!(got.starts_with('+'));
+            assert!(got.len() >= 2usize && got.len() <= 6usize);
         }
     }
 }
