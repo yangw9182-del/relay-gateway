@@ -929,6 +929,13 @@ fn v587_plan_add_bytes(planned: usize, size: u64) -> usize {
     planned.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
 }
 
+/// v0.2.649：中间件 onRequest 拒绝时的 HTTP 状态码（缺省 400，夹取到 400..=599 再转 u16）。
+///
+/// 与原内联 `raw.unwrap_or(400).clamp(400, 599) as u16` 逐位等价；夹取后 <= 599 不截断。
+fn v649_reject_status_u16(raw: Option<u64>) -> u16 {
+    raw.unwrap_or(400).clamp(400, 599) as u16
+}
+
 /// 按包目录规划 tree 整包下载清单：去掉已抓取的 `package.json`，去重并做数量/字节上限检查。
 fn plan_tree_files(
     entries: &[(String, u64)],
@@ -1385,11 +1392,7 @@ impl PluginMarket {
         match self.call_worker(&msg, Duration::from_millis(8000)) {
             Ok(v) => {
                 if let Some(rej) = v.get("rejected").filter(|r| !r.is_null()) {
-                    let status = rej
-                        .get("status")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(400)
-                        .clamp(400, 599) as u16;
+                    let status = v649_reject_status_u16(rej.get("status").and_then(Value::as_u64));
                     let message = rej
                         .get("message")
                         .and_then(Value::as_str)
@@ -2781,5 +2784,52 @@ export function onResponse(body, ctx) {
         // u64 超过 usize 可表示范围（64 位平台 usize::MAX == u64::MAX，此处仅取 u64::MAX）。
         assert_eq!(v587_plan_add_bytes(0, u64::MAX), usize::MAX);
         assert_eq!(v587_plan_add_bytes(1, u64::MAX), usize::MAX);
+    }
+
+    // v0.2.649：中间件拒绝状态码缺省 400 + clamp(400, 599) as u16 抽成纯函数。
+    #[test]
+    fn v649_reject_status_u16_matches_inline_and_edges() {
+        use super::v649_reject_status_u16;
+        // 先复算旧内联公式对照（若干真实入参）。
+        for raw in [
+            None,
+            Some(0u64),
+            Some(200),
+            Some(399),
+            Some(400),
+            Some(403),
+            Some(599),
+            Some(600),
+            Some(1000),
+            Some(u64::MAX - 1),
+            Some(u64::MAX),
+        ] {
+            let old = raw.unwrap_or(400).clamp(400, 599) as u16;
+            assert_eq!(v649_reject_status_u16(raw), old, "{raw:?}");
+        }
+        // 边界：None 缺省 400；低于 400 抬到 400；高于 599 压到 599；区间内原样。
+        assert_eq!(v649_reject_status_u16(None), 400);
+        assert_eq!(v649_reject_status_u16(Some(0)), 400);
+        assert_eq!(v649_reject_status_u16(Some(399)), 400);
+        assert_eq!(v649_reject_status_u16(Some(400)), 400);
+        assert_eq!(v649_reject_status_u16(Some(429)), 429);
+        assert_eq!(v649_reject_status_u16(Some(599)), 599);
+        assert_eq!(v649_reject_status_u16(Some(600)), 599);
+        // 极大值 u64::MAX 夹取后为 599，转 u16 不截断。
+        assert_eq!(v649_reject_status_u16(Some(u64::MAX)), 599);
+        assert_eq!(v649_reject_status_u16(Some(u64::MAX - 1)), 599);
+        // JSON 对象里取字段断言数值结果。
+        let obj = serde_json::json!({
+            "missing": v649_reject_status_u16(None),
+            "low": v649_reject_status_u16(Some(399)),
+            "mid": v649_reject_status_u16(Some(429)),
+            "high": v649_reject_status_u16(Some(600)),
+            "max": v649_reject_status_u16(Some(u64::MAX)),
+        });
+        assert_eq!(obj["missing"].as_u64(), Some(400));
+        assert_eq!(obj["low"].as_u64(), Some(400));
+        assert_eq!(obj["mid"].as_u64(), Some(429));
+        assert_eq!(obj["high"].as_u64(), Some(599));
+        assert_eq!(obj["max"].as_u64(), Some(599));
     }
 }

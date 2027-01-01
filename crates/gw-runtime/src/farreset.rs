@@ -57,6 +57,13 @@ fn v584_wait_secs_i64(wait_secs: u64) -> i64 {
     i64::try_from(wait_secs).unwrap_or(i64::MAX)
 }
 
+/// v0.2.649：促销文案截断后回找空格时，是否在超过半程（`PROMO_MOST / 2`）处切在空格上。
+///
+/// 与原内联 `i > PROMO_MOST / 2` 逐值等价；纯比较不溢出。
+fn v649_promo_space_cut(i: usize) -> bool {
+    i > PROMO_MOST / 2
+}
+
 /// 这次 429 要等多久，且它是不是「远」到该按额度耗尽来说。
 ///
 /// `wait` 是上游 `Retry-After` 解析出的秒数（本地 `upstream::parse_retry_after`
@@ -116,7 +123,7 @@ pub fn promo_words(msg: &str) -> String {
         // 只在字符边界上截：上面只留下了 ASCII，所以字节下标即字符下标。
         out.truncate(PROMO_MOST);
         if let Some(i) = out.rfind(' ') {
-            if i > PROMO_MOST / 2 {
+            if v649_promo_space_cut(i) {
                 out.truncate(i);
             }
         }
@@ -802,5 +809,36 @@ mod tests {
         // i64::MAX + 1 与 u64::MAX：超出即封顶 i64::MAX。
         assert_eq!(v584_wait_secs_i64(i64::MAX as u64 + 1), i64::MAX);
         assert_eq!(v584_wait_secs_i64(u64::MAX), i64::MAX);
+    }
+
+    // ---- v0.2.649：促销文案截断空格回切阈值 `i > PROMO_MOST / 2` 抽成纯函数 ----
+    #[test]
+    fn v649_promo_space_cut_matches_inline_and_edges() {
+        use super::{v649_promo_space_cut, PROMO_MOST};
+        // 先复算旧内联公式对照（若干真实入参）。
+        for i in [0usize, 1, 299, 300, 301, 599, 600, 601, usize::MAX - 1, usize::MAX] {
+            let old = i > PROMO_MOST / 2;
+            assert_eq!(v649_promo_space_cut(i), old, "{i}");
+        }
+        // PROMO_MOST = 600，半程 = 300：严格大于 300 才切。
+        assert_eq!(PROMO_MOST, 600);
+        assert!(!v649_promo_space_cut(0));
+        assert!(!v649_promo_space_cut(1));
+        assert!(!v649_promo_space_cut(299));
+        assert!(!v649_promo_space_cut(300));
+        assert!(v649_promo_space_cut(301));
+        assert!(v649_promo_space_cut(600));
+        // 极大值不溢出，仍为真。
+        assert!(v649_promo_space_cut(usize::MAX - 1));
+        assert!(v649_promo_space_cut(usize::MAX));
+        // JSON 对象里取字段断言布尔结果。
+        let obj = serde_json::json!({
+            "at_half": v649_promo_space_cut(300),
+            "over_half": v649_promo_space_cut(301),
+            "max": v649_promo_space_cut(usize::MAX),
+        });
+        assert_eq!(obj["at_half"].as_bool(), Some(false));
+        assert_eq!(obj["over_half"].as_bool(), Some(true));
+        assert_eq!(obj["max"].as_bool(), Some(true));
     }
 }

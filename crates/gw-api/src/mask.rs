@@ -179,6 +179,13 @@ fn v587_shape_char(ch: char, b: u8) -> char {
     }
 }
 
+/// v0.2.649：SSE 增量还原时「末尾 `{{` 占位尚未闭合且不长于 32 字节」是否暂存到下一片。
+///
+/// 与原内联 `!tail.contains("}}") && tail.len() <= 32` 逐位等价（`tail` 以 `{{` 开头）。
+fn v649_placeholder_tail_holdable(tail: &str) -> bool {
+    !tail.contains("}}") && tail.len() <= 32
+}
+
 fn shape_secret(salt: &[u8; 32], raw: &str) -> Option<String> {
     let head = key_head(raw);
     let tail = &raw[head.len()..];
@@ -412,7 +419,7 @@ impl SseDeltaUnmasker {
 
             if let Some(pos) = combined.rfind("{{") {
                 let tail = &combined[pos..];
-                if !tail.contains("}}") && tail.len() <= 32 {
+                if v649_placeholder_tail_holdable(tail) {
                     self.carry = tail.to_string();
                     combined.truncate(pos);
                 }
@@ -614,5 +621,52 @@ mod tests {
         assert_eq!(v587_shape_char('0', 9), '9');
         assert_eq!(v587_shape_char('5', 12), '2'); // 12 % 10 = 2 → '2'
         assert_eq!(v587_shape_char('9', 255), '5'); // 255 % 10 = 5 → '5'
+    }
+
+    // v0.2.649：SSE 占位尾暂存判定 `!tail.contains("}}") && tail.len() <= 32` 抽成纯函数。
+    #[test]
+    fn v649_placeholder_tail_holdable_matches_inline_and_edges() {
+        use super::v649_placeholder_tail_holdable;
+        // 先复算旧内联公式对照（若干真实入参）。
+        for tail in [
+            "{{",
+            "{{SECRET_",
+            "{{SECRET_abc}}",
+            "{{a",
+            "}}",
+            "{{123456789012345678901234567890",
+            "{{1234567890123456789012345678901",
+            "plain",
+            "",
+        ] {
+            let old = !tail.contains("}}") && tail.len() <= 32;
+            assert_eq!(v649_placeholder_tail_holdable(tail), old, "{tail:?}");
+        }
+        // 未闭合且长度恰在 32 上限：暂存。
+        assert!(v649_placeholder_tail_holdable("{{"));
+        assert!(v649_placeholder_tail_holdable("{{x"));
+        // 32 字节整（2 + 30 个 x）：仍在窗口内。
+        let at32 = format!("{{{{{}", "x".repeat(30));
+        assert_eq!(at32.len(), 32);
+        assert!(v649_placeholder_tail_holdable(&at32));
+        // 33 字节整（2 + 31 个 x）：越出 32 上限，不暂存。
+        let at33 = format!("{{{{{}", "x".repeat(31));
+        assert_eq!(at33.len(), 33);
+        assert!(!v649_placeholder_tail_holdable(&at33));
+        // 闭合 `}}` 出现即不暂存（即使很短）；未闭合但超 32 也不暂存。
+        assert!(!v649_placeholder_tail_holdable("{{}}"));
+        assert!(!v649_placeholder_tail_holdable("{{SECRET_}}"));
+        assert!(!v649_placeholder_tail_holdable("{{12345678901234567890123456789012345"));
+        // 空串（长度 0 且不含 `}}`）按旧式仍为真；与内联逐值一致。
+        assert!(v649_placeholder_tail_holdable(""));
+        // JSON 对象里取字段断言布尔结果。
+        let obj = serde_json::json!({
+            "fit": v649_placeholder_tail_holdable(&at32),
+            "over": v649_placeholder_tail_holdable(&at33),
+            "closed": v649_placeholder_tail_holdable("{{a}}"),
+        });
+        assert_eq!(obj["fit"].as_bool(), Some(true));
+        assert_eq!(obj["over"].as_bool(), Some(false));
+        assert_eq!(obj["closed"].as_bool(), Some(false));
     }
 }

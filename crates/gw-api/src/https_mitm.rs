@@ -186,7 +186,7 @@ impl HttpsMitmManager {
                                     {
                                         let mut g = me2.captures.lock();
                                         let q = g.get_or_insert_with(|| VecDeque::with_capacity(64));
-                                        if q.len() >= 64 {
+                                        if v649_capture_queue_full(q.len()) {
                                             q.pop_front();
                                         }
                                         q.push_back(MitmCaptureItem {
@@ -240,6 +240,13 @@ fn v589_mitm_capture_hint(head: &str) -> &'static str {
     } else {
         "https_tls_request"
     }
+}
+
+/// v0.2.649：捕获队列是否已到上限（满 64 条时先弹出一条再压入新条目）。
+///
+/// 与原内联 `q.len() >= 64` 逐位等价；纯比较不溢出。
+fn v649_capture_queue_full(len: usize) -> bool {
+    len >= 64
 }
 
 /// 用 CA 私钥给叶子参数签证书（issuer DN 必须与 `ensure_ca()` 生成的 Root CA 一致，
@@ -354,5 +361,34 @@ mod tests {
             v589_mitm_capture_hint("X: foo sessionid bar"),
             "credential_header_detected"
         );
+    }
+
+    // v0.2.649：捕获队列满判定 `q.len() >= 64` 抽成纯函数。
+    #[test]
+    fn v649_capture_queue_full_matches_inline_and_edges() {
+        use super::v649_capture_queue_full;
+        // 先复算旧内联公式对照（若干真实入参）。
+        for len in [0usize, 1, 32, 63, 64, 65, 100, usize::MAX - 1, usize::MAX] {
+            let old = len >= 64;
+            assert_eq!(v649_capture_queue_full(len), old, "{len}");
+        }
+        // 边界：0/1 未满；63 未满；64 恰好满；65 满。
+        assert!(!v649_capture_queue_full(0));
+        assert!(!v649_capture_queue_full(1));
+        assert!(!v649_capture_queue_full(63));
+        assert!(v649_capture_queue_full(64));
+        assert!(v649_capture_queue_full(65));
+        // 极大值不溢出，仍为满。
+        assert!(v649_capture_queue_full(usize::MAX - 1));
+        assert!(v649_capture_queue_full(usize::MAX));
+        // JSON 对象里取字段断言布尔结果。
+        let obj = json!({
+            "under": v649_capture_queue_full(63),
+            "at": v649_capture_queue_full(64),
+            "max": v649_capture_queue_full(usize::MAX),
+        });
+        assert_eq!(obj["under"].as_bool(), Some(false));
+        assert_eq!(obj["at"].as_bool(), Some(true));
+        assert_eq!(obj["max"].as_bool(), Some(true));
     }
 }

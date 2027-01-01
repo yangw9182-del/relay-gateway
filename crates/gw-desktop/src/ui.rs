@@ -2117,7 +2117,7 @@ impl NativeApp {
         // v0.2.524：按住主题按钮也计入悬停缓动目标，与同排 icon_tool! 按钮同口径。
         let thv = ui.ctx().animate_bool_with_time(egui::Id::new("rg_tb_theme").with("hv"), rt.hovered() || rt.is_pointer_button_down_on(), 0.14);
         pt::glow(&p, tr, 9, col.accent, 0.26 * thv, 10);
-        pt::shadow(&p, tr, 9, [0, 1], 3, col.shadow_ink(if dark { 97 } else { 31 }));
+        pt::shadow(&p, tr, 9, [0, 1], 3, col.shadow_ink(v649_tr_shadow_u8(dark)));
         let tr_fill = pt::mix(if dark { col.elevated } else { col.surface }, col.accent, v641_stroke_soft_a(dark) * thv);
         pt::boxed(&p, tr, 9, tr_fill, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.48 * thv)));
         pt::top_hl(&p, tr, 9, dark, 0.9);
@@ -3234,7 +3234,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
                     let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
                     let dc = dr.center();
                     let dp = ui.painter();
-                    dp.circle_filled(dc, 4.2, pt::a(tint, if dark { 0.20 } else { 0.14 }));
+                    dp.circle_filled(dc, 4.2, pt::a(tint, v649_kpi_dot_fill_a(dark)));
                     // v0.2.638：KPI 信标圆环描边 alpha 走纯函数 v638_logo_kpi_glow_f（深 0.42 / 浅 0.30 常量，逐位一致）。
                     dp.circle_stroke(dc, 3.3, Stroke::new(1.0, pt::a(tint, v638_logo_kpi_glow_f(dark))));
                     dp.circle_filled(dc, 2.1, tint);
@@ -3285,7 +3285,7 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
     if let Some(s) = glass_sheen(
         r,
         cr,
-        pt::a(Color32::WHITE, if dark { 0.075_f32 } else { 0.68_f32 }),
+        pt::a(Color32::WHITE, v649_glass_sheen_top_a(dark)),
         (r.height() * 0.78).min(96.0),
     ) {
         back.push(s);
@@ -13468,6 +13468,27 @@ fn v648_search_shadow_u8(dark: bool) -> u8 {
     if dark { 107 } else { 33 }
 }
 
+/// v0.2.649：顶栏主题切换按钮底部柔和落影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 97 / 浅色 31 常量（无缓动），按旧内联 if dark { 97 } else { 31 } 逐值一致
+/// （u8：dark=true → 97 / 0x61；dark=false → 31 / 0x1f）。入参仅 bool，无非有限输入。
+fn v649_tr_shadow_u8(dark: bool) -> u8 {
+    if dark { 97 } else { 31 }
+}
+
+/// v0.2.649：KPI 语义信标圆点内填充 alpha（f32，作为 `pt::a(tint, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.20 / 浅色 0.14 常量（无缓动），按旧内联 if dark { 0.20 } else { 0.14 } 逐位一致
+/// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3e0f_5c29）。入参仅 bool，无非有限输入。
+fn v649_kpi_dot_fill_a(dark: bool) -> f32 {
+    if dark { 0.20_f32 } else { 0.14_f32 }
+}
+
+/// v0.2.649：顶部玻璃受光白高光 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.075 / 浅色 0.68 常量（无缓动），按旧内联 if dark { 0.075_f32 } else { 0.68_f32 } 逐位一致
+/// （to_bits：dark=true → 0x3d99_999a；dark=false → 0x3f2e_147b）。入参仅 bool，无非有限输入。
+fn v649_glass_sheen_top_a(dark: bool) -> f32 {
+    if dark { 0.075_f32 } else { 0.68_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17354,5 +17375,81 @@ mod tests {
             assert_eq!(v648_search_shadow_u8(false), 33);
         }
         assert!(v648_search_shadow_u8(true) != v648_search_shadow_u8(false));
+    }
+
+    #[test]
+    fn v649_tr_shadow_u8_branches() {
+        use super::v649_tr_shadow_u8;
+        assert_eq!(v649_tr_shadow_u8(true), 97);
+        assert_eq!(v649_tr_shadow_u8(false), 31);
+        assert_eq!(v649_tr_shadow_u8(true), 0x61);
+        assert_eq!(v649_tr_shadow_u8(false), 0x1f);
+        for &dark in &[true, false] {
+            let old = if dark { 97 } else { 31 };
+            assert_eq!(v649_tr_shadow_u8(dark), old);
+        }
+        let lo = v649_tr_shadow_u8(true).min(v649_tr_shadow_u8(false));
+        let hi = v649_tr_shadow_u8(true).max(v649_tr_shadow_u8(false));
+        assert!(lo == 31 && hi == 97);
+        for &dark in &[true, false] {
+            let v = v649_tr_shadow_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v649_tr_shadow_u8(true), 97);
+            assert_eq!(v649_tr_shadow_u8(false), 31);
+        }
+        assert!(v649_tr_shadow_u8(true) != v649_tr_shadow_u8(false));
+    }
+
+    #[test]
+    fn v649_kpi_dot_fill_a_branches() {
+        use super::v649_kpi_dot_fill_a;
+        assert_eq!(v649_kpi_dot_fill_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v649_kpi_dot_fill_a(false).to_bits(), 0x3e0f_5c29);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.20 } else { 0.14 };
+            assert_eq!(v649_kpi_dot_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v649_kpi_dot_fill_a(true).min(v649_kpi_dot_fill_a(false));
+        let hi = v649_kpi_dot_fill_a(true).max(v649_kpi_dot_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v649_kpi_dot_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v649_kpi_dot_fill_a(true).to_bits(), 0x3e4c_cccd);
+            assert_eq!(v649_kpi_dot_fill_a(false).to_bits(), 0x3e0f_5c29);
+        }
+        assert!(v649_kpi_dot_fill_a(true).to_bits() == 0x3e4c_cccd && v649_kpi_dot_fill_a(false).to_bits() == 0x3e0f_5c29);
+    }
+
+    #[test]
+    fn v649_glass_sheen_top_a_branches() {
+        use super::v649_glass_sheen_top_a;
+        assert_eq!(v649_glass_sheen_top_a(true).to_bits(), 0x3d99_999a);
+        assert_eq!(v649_glass_sheen_top_a(false).to_bits(), 0x3f2e_147b);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.075 } else { 0.68 };
+            assert_eq!(v649_glass_sheen_top_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v649_glass_sheen_top_a(true).min(v649_glass_sheen_top_a(false));
+        let hi = v649_glass_sheen_top_a(true).max(v649_glass_sheen_top_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v649_glass_sheen_top_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v649_glass_sheen_top_a(true).to_bits(), 0x3d99_999a);
+            assert_eq!(v649_glass_sheen_top_a(false).to_bits(), 0x3f2e_147b);
+        }
+        assert!(v649_glass_sheen_top_a(true).to_bits() == 0x3d99_999a && v649_glass_sheen_top_a(false).to_bits() == 0x3f2e_147b);
     }
 }

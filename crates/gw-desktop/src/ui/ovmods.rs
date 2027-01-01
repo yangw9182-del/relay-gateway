@@ -1302,7 +1302,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         pt::top_hl(p, pr, 11, dark, v644_top_hl_a());
         let dc = Pos2::new(pr.min.x + 12.0, pr.center().y);
         p.circle_filled(dc, 6.2, pt::a(okc, v648_status_pill_dot_halo_a(dark)));
-        p.circle_filled(dc, 4.2, pt::a(okc, if dark { 0.30 } else { 0.26 }));
+        p.circle_filled(dc, 4.2, pt::a(okc, v649_status_dot_core_a(dark)));
         p.circle_filled(dc, 2.8, okc);
         p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.85, pt::a(Color32::WHITE, 0.68));
         // v0.2.533：标签走 st_show（常规宽度整串、极窄卡省略），不再直绘 st_label 越出胶囊右缘。
@@ -1539,12 +1539,12 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             // v0.2.497：主按钮恢复强调色光晕 + 投影；常态用竖向高光渐变贴图，悬停/按压切为实体加深色保持反馈明确。
             let cr8 = CornerRadius::same(pt::R_CTRL);
             if pressed {
-                p.rect_filled(draw_r, cr8, pt::mix(col.accent, col.ink, if dark { 0.26 } else { 0.30 }));
+                p.rect_filled(draw_r, cr8, pt::mix(col.accent, col.ink, v649_hero_primary_press_mix_k(dark)));
             } else {
                 // v0.2.605：主按钮柔光透明度走纯函数 v605_hero_btn_glow_a（k 传 1.0，四档底色逐位一致；非有限回落底色）。
                 pt::glow(p, draw_r, pt::R_CTRL, col.accent, v605_hero_btn_glow_a(dark, hov, 1.0), 12);
                 pt::shadow(p, draw_r, pt::R_CTRL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), v647_hero_primary_shadow_a(dark)));
-                pt::paint_tex(p, &app.grads.cta, draw_r, pt::R_CTRL, Stroke::new(1.0, pt::a(pt::mix(col.accent, Color32::WHITE, 0.35), if dark { 0.42 } else { 0.50 })));
+                pt::paint_tex(p, &app.grads.cta, draw_r, pt::R_CTRL, Stroke::new(1.0, pt::a(pt::mix(col.accent, Color32::WHITE, 0.35), v649_hero_cta_edge_a(dark))));
                 if hov {
                     p.rect_filled(draw_r, cr8, pt::a(if dark { Color32::WHITE } else { col.ink }, if dark { 0.08 } else { 0.10 }));
                 }
@@ -1696,7 +1696,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             // v0.2.603：瓦片描边混色权重走纯函数 v603_kpi_edge_k（常规有限 lift_e 逐位一致；非有限回落 0.65 / 0.55）。
             pt::mix(col.border, tone.c500(), v603_kpi_edge_k(dark, lift_e))
         } else {
-            pt::a(col.border, if dark { 0.95 } else { 0.88 })
+            pt::a(col.border, v649_kpi_idle_edge_a(dark))
         };
         pt::paint_tex(p, tex, draw, pt::R_CARD, Stroke::new(1.0, edge));
         // v0.2.498 悬停中段叠加 grads.kpi_band（卡片底 + 强调色顶部渐隐光带），营造玻璃受光抬升感
@@ -3922,6 +3922,48 @@ fn v648_kpi_bar_glow_a(dark: bool) -> f32 {
 fn v648_traffic_track_mix_k(dark: bool) -> f32 {
     if dark { 0.085f32 } else { 0.06f32 }
 }
+/// v0.2.649：状态胶囊光点内芯透明度（纯逻辑，便于单测）——
+/// 深色恒 0.30（0x3e99_999a）、浅色恒 0.26（0x3e85_1eb8），与旧内联 `if dark { 0.30 } else { 0.26 }` 逐位一致；
+/// 调用点：hero 状态胶囊光点内芯 1 处；测试名：v649_status_dot_core_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v649_status_dot_core_a(dark: bool) -> f32 {
+    if dark { 0.30f32 } else { 0.26f32 }
+}
+/// v0.2.649：hero 主按钮渐变描边透明度（纯逻辑，便于单测）——
+/// 深色恒 0.42（0x3ed7_0a3d）、浅色恒 0.50（0x3f00_0000），与旧内联 `if dark { 0.42 } else { 0.50 }` 逐位一致；
+/// 调用点：hero 主按钮渐变描边 1 处；测试名：v649_hero_cta_edge_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v649_hero_cta_edge_a(dark: bool) -> f32 {
+    if dark { 0.42f32 } else { 0.50f32 }
+}
+/// v0.2.649：hero 主按钮按压态向墨色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.30（0x3e99_999a），与旧内联 `if dark { 0.26 } else { 0.30 }` 逐位一致；
+/// 调用点：hero 主按钮按压态 1 处；测试名：v649_hero_primary_press_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v649_hero_primary_press_mix_k(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.30f32 }
+}
+/// v0.2.649：常用运维瓦片静态描边透明度（纯逻辑，便于单测）——
+/// 深色恒 0.95（0x3f73_3333）、浅色恒 0.88（0x3f61_47ae），与旧内联 `if dark { 0.95 } else { 0.88 }` 逐位一致；
+/// 调用点：KPI 瓦片静态描边 1 处；测试名：v649_kpi_idle_edge_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v649_kpi_idle_edge_a(dark: bool) -> f32 {
+    if dark { 0.95f32 } else { 0.88f32 }
+}
+/// v0.2.649：ops tile 热态玫瑰色投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.34（0x3eae_147b）、浅色恒 0.20（0x3e4c_cccd），与旧内联 `if dark { 0.34 } else { 0.20 }` 逐位一致；
+/// 调用点：ops tile 热态投影 1 处；测试名：v649_ops_hot_shadow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v649_ops_hot_shadow_a(dark: bool) -> f32 {
+    if dark { 0.34f32 } else { 0.20f32 }
+}
+/// v0.2.649：API 地址芯片微投影 alpha（u8）（纯逻辑，便于单测）——
+/// 深色恒 22、浅色恒 6，与旧内联 `if dark { 22 } else { 6 }` 逐位一致（u8，透明度入参）；
+/// 调用点：API 地址芯片微投影 1 处；测试名：v649_chip_shadow_u8_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v649_chip_shadow_u8(dark: bool) -> u8 {
+    if dark { 22u8 } else { 6u8 }
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5752,7 +5794,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             // API 地址：等宽芯片（淡染底 + 细描边 + 微投影 + 顶部高光）；复制图标改为 20×20 圆角徽章，悬停强调色高亮。
             let vw_fit = pt::tw(p, &show, &vf);
             let chip = Rect::from_min_size(Pos2::new(r.min.x + 72.0, y - 9.5), Vec2::new(vw_fit + 14.0, 19.0));
-            pt::shadow(p, chip, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 22 } else { 6 }));
+            pt::shadow(p, chip, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, v649_chip_shadow_u8(dark)));
             p.rect_filled(chip, CornerRadius::same(6), pt::mix(col.surface, col.ink, v645_chip_mix_k(dark)));
             p.rect_stroke(chip, CornerRadius::same(6), Stroke::new(1.0, pt::a(col.border, v645_chip_edge_a())), StrokeKind::Inside);
             p.hline(egui::Rangef::new(chip.min.x + 5.0, chip.max.x - 5.0), chip.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v645_chip_top_hi_u8(dark))));
@@ -5936,7 +5978,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
             col.surface
         };
         if *hot {
-            pt::shadow(p, br, 11, [0, 3], 12, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
+            pt::shadow(p, br, 11, [0, 3], 12, pt::a(Tone::Rose.c500(), v649_ops_hot_shadow_a(dark)));
             pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 13 }));
         } else {
             pt::shadow(p, br, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 12 }));
@@ -10910,6 +10952,7 @@ mod tests {
     fn v648_kpi_bar_glow_a_branches() {
         use super::v648_kpi_bar_glow_a;
         // v648_kpi_bar_glow_a：旧内联 `if dark { 0.50 } else { 0.34 }`（f32，Python struct 精确位型）：
+
         // 深色恒 0.50（0x3f00_0000）、浅色恒 0.34（0x3eae_147b）；无浮点输入、无退化分支。
         assert_eq!(v648_kpi_bar_glow_a(true).to_bits(), 0x3f00_0000);
         assert_eq!(v648_kpi_bar_glow_a(false).to_bits(), 0x3eae_147b);
@@ -10951,5 +10994,142 @@ mod tests {
             assert_eq!(v648_traffic_track_mix_k(false).to_bits(), 0x3d75_c28f);
         }
         assert_eq!(v648_traffic_track_mix_k(false), 0.06f32);
+    }
+
+    // ---- v0.2.649：状态胶囊光点内芯透明度抽离 v649_status_dot_core_a ----
+    #[test]
+    fn v649_status_dot_core_a_branches() {
+        use super::v649_status_dot_core_a;
+        // v649_status_dot_core_a：旧内联 `if dark { 0.30 } else { 0.26 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.30（0x3e99_999a）、浅色恒 0.26（0x3e85_1eb8）；无浮点输入、无退化分支。
+        assert_eq!(v649_status_dot_core_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v649_status_dot_core_a(false).to_bits(), 0x3e85_1eb8);
+        assert!(v649_status_dot_core_a(true).is_finite());
+        assert!(v649_status_dot_core_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v649_status_dot_core_a(dark);
+            assert!(got >= 0.26f32 && got <= 0.3f32);
+            let old: f32 = if dark { 0.30 } else { 0.26 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v649_status_dot_core_a(dark).to_bits(), v649_status_dot_core_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v649_status_dot_core_a(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v649_status_dot_core_a(false).to_bits(), 0x3e85_1eb8);
+        }
+        assert_eq!(v649_status_dot_core_a(false), 0.26f32);
+    }
+    // ---- v0.2.649：hero 主按钮渐变描边透明度抽离 v649_hero_cta_edge_a ----
+    #[test]
+    fn v649_hero_cta_edge_a_branches() {
+        use super::v649_hero_cta_edge_a;
+        // v649_hero_cta_edge_a：旧内联 `if dark { 0.42 } else { 0.50 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.42（0x3ed7_0a3d）、浅色恒 0.50（0x3f00_0000）；无浮点输入、无退化分支。
+        assert_eq!(v649_hero_cta_edge_a(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v649_hero_cta_edge_a(false).to_bits(), 0x3f00_0000);
+        assert!(v649_hero_cta_edge_a(true).is_finite());
+        assert!(v649_hero_cta_edge_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v649_hero_cta_edge_a(dark);
+            assert!(got >= 0.42f32 && got <= 0.5f32);
+            let old: f32 = if dark { 0.42 } else { 0.50 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v649_hero_cta_edge_a(dark).to_bits(), v649_hero_cta_edge_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v649_hero_cta_edge_a(true).to_bits(), 0x3ed7_0a3d);
+            assert_eq!(v649_hero_cta_edge_a(false).to_bits(), 0x3f00_0000);
+        }
+        assert_eq!(v649_hero_cta_edge_a(false), 0.50f32);
+    }
+    // ---- v0.2.649：hero 主按钮按压态向墨色混色权重抽离 v649_hero_primary_press_mix_k ----
+    #[test]
+    fn v649_hero_primary_press_mix_k_branches() {
+        use super::v649_hero_primary_press_mix_k;
+        // v649_hero_primary_press_mix_k：旧内联 `if dark { 0.26 } else { 0.30 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.30（0x3e99_999a）；无浮点输入、无退化分支。
+        assert_eq!(v649_hero_primary_press_mix_k(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v649_hero_primary_press_mix_k(false).to_bits(), 0x3e99_999a);
+        assert!(v649_hero_primary_press_mix_k(true).is_finite());
+        assert!(v649_hero_primary_press_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v649_hero_primary_press_mix_k(dark);
+            assert!(got >= 0.26f32 && got <= 0.3f32);
+            let old: f32 = if dark { 0.26 } else { 0.30 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v649_hero_primary_press_mix_k(dark).to_bits(), v649_hero_primary_press_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v649_hero_primary_press_mix_k(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v649_hero_primary_press_mix_k(false).to_bits(), 0x3e99_999a);
+        }
+        assert_eq!(v649_hero_primary_press_mix_k(false), 0.30f32);
+    }
+    // ---- v0.2.649：常用运维瓦片静态描边透明度抽离 v649_kpi_idle_edge_a ----
+    #[test]
+    fn v649_kpi_idle_edge_a_branches() {
+        use super::v649_kpi_idle_edge_a;
+        // v649_kpi_idle_edge_a：旧内联 `if dark { 0.95 } else { 0.88 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.95（0x3f73_3333）、浅色恒 0.88（0x3f61_47ae）；无浮点输入、无退化分支。
+        assert_eq!(v649_kpi_idle_edge_a(true).to_bits(), 0x3f73_3333);
+        assert_eq!(v649_kpi_idle_edge_a(false).to_bits(), 0x3f61_47ae);
+        assert!(v649_kpi_idle_edge_a(true).is_finite());
+        assert!(v649_kpi_idle_edge_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v649_kpi_idle_edge_a(dark);
+            assert!(got >= 0.88f32 && got <= 0.95f32);
+            let old: f32 = if dark { 0.95 } else { 0.88 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v649_kpi_idle_edge_a(dark).to_bits(), v649_kpi_idle_edge_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v649_kpi_idle_edge_a(true).to_bits(), 0x3f73_3333);
+            assert_eq!(v649_kpi_idle_edge_a(false).to_bits(), 0x3f61_47ae);
+        }
+        assert_eq!(v649_kpi_idle_edge_a(false), 0.88f32);
+    }
+    // ---- v0.2.649：ops tile 热态玫瑰色投影透明度抽离 v649_ops_hot_shadow_a ----
+    #[test]
+    fn v649_ops_hot_shadow_a_branches() {
+        use super::v649_ops_hot_shadow_a;
+        // v649_ops_hot_shadow_a：旧内联 `if dark { 0.34 } else { 0.20 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.34（0x3eae_147b）、浅色恒 0.20（0x3e4c_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v649_ops_hot_shadow_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v649_ops_hot_shadow_a(false).to_bits(), 0x3e4c_cccd);
+        assert!(v649_ops_hot_shadow_a(true).is_finite());
+        assert!(v649_ops_hot_shadow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v649_ops_hot_shadow_a(dark);
+            assert!(got >= 0.2f32 && got <= 0.34f32);
+            let old: f32 = if dark { 0.34 } else { 0.20 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v649_ops_hot_shadow_a(dark).to_bits(), v649_ops_hot_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v649_ops_hot_shadow_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v649_ops_hot_shadow_a(false).to_bits(), 0x3e4c_cccd);
+        }
+        assert_eq!(v649_ops_hot_shadow_a(false), 0.20f32);
+    }
+    // ---- v0.2.649：API 地址芯片微投影 alpha（u8）抽离 v649_chip_shadow_u8 ----
+    #[test]
+    fn v649_chip_shadow_u8_branches() {
+        use super::v649_chip_shadow_u8;
+        // v649_chip_shadow_u8：旧内联 `if dark { 22 } else { 6 }`（u8，Color32::from_rgba_unmultiplied 透明度入参）：
+        // 深色恒 22、浅色恒 6；无浮点输入、无退化分支。
+        assert_eq!(v649_chip_shadow_u8(true), 22u8);
+        assert_eq!(v649_chip_shadow_u8(false), 6u8);
+        for dark in [true, false] {
+            let got = v649_chip_shadow_u8(dark);
+            assert!(got >= 6u8 && got <= 22u8);
+            let old: u8 = if dark { 22 } else { 6 };
+            assert_eq!(got, old);
+            assert_eq!(v649_chip_shadow_u8(dark), v649_chip_shadow_u8(dark));
+        }
+        for _ in 0..3 {
+            assert_eq!(v649_chip_shadow_u8(true), 22u8);
+            assert_eq!(v649_chip_shadow_u8(false), 6u8);
+        }
+        assert_eq!(v649_chip_shadow_u8(false), 6u8);
     }
 }

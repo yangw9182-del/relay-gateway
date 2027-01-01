@@ -815,7 +815,7 @@ fn foot_rule(p: &Painter, col: &Colors, r: Rect) {
         let xm = (x0 + x1) * 0.5;
         // v0.2.526：深色中段由 0.60 提到 0.76（暗底与卡片面近乎融平），浅色维持 0.65 不变。
         // v0.2.550：分隔线中段往强调色轻靠（沿用既有淡发丝口径，仅中段提一档层次，不改几何）。
-        let mid_a = if col.dark { 0.84 } else { 0.74 };
+        let mid_a = v649_foot_seg_mid_a(col.dark);
         let mid_c = pt::mix(col.divider(), col.accent, v639_accent_soft_mix_f(col.dark));
         // v0.2.575：左右半段宽走纯函数 v575_foot_seg_w（常规逐像素一致，非有限 / 溢出回落 1.0）。
         pt::grad_rect_h(p, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(v575_foot_seg_w(xm, x0), 1.0)), pt::a(mid_c, 0.0), pt::a(mid_c, mid_a));
@@ -1241,7 +1241,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             // v0.2.513：半透明描边改为「先混色再赋 alpha」（旧版 mix 两个带 alpha 的颜色会盖掉透明度）。
             Stroke::new(1.0, pt::a(pt::mix(col.muted, col.accent, fh), 0.80)),
         );
-        p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
+        p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v649_fail_box_top_hl_u8(dark))));
     }
     // v0.2.527：窄卡防重叠 —— 「只看失败」文字与右侧「全部流水 →」链接位于同一 y 带（脚注带），
     // 旧版固定绘制文字，卡片过窄时文字尾部会压到链接左端；此处按链接实际占位（文字宽 + 10px 命中框 + 12px 间隙）裁剪显示。
@@ -1676,7 +1676,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             pt::grad_rect_v(p, fr.shrink2(Vec2::new(0.0, 0.5)), pt::a(Color32::WHITE, if dark { 0.20 } else { 0.34 }), Color32::TRANSPARENT);
             if fw > 4.0 {
                 let hx = fr.max.x - 1.5;
-                p.circle_filled(Pos2::new(hx, fr.center().y), 2.4, pt::a(Color32::WHITE, if dark { 0.43 } else { 0.59 }));
+                p.circle_filled(Pos2::new(hx, fr.center().y), 2.4, pt::a(Color32::WHITE, v649_ck_bar_cap_a(dark)));
             }
         }
         // v0.2.509：今日进度计数——全部签完转 ok 色强调，深色主题向 ink 混一档提升暗底可读性。
@@ -3807,6 +3807,27 @@ fn v648_thumb_top_hl_u8(dark: bool) -> u8 {
 /// （to_bits：dark=true → 0x3d8f_5c29；dark=false → 0x3f19_999a）。入参仅 bool，无非有限输入。
 fn v648_legend_top_hl_a(dark: bool) -> f32 {
     if dark { 0.07_f32 } else { 0.60_f32 }
+}
+
+/// v0.2.649：图例脚注分隔线中段向强调色轻靠后的 alpha（f32，作为 `pt::a(mid_c, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.84 / 浅色 0.74 常量（无缓动），按旧内联 `if col.dark { 0.84 } else { 0.74 }` 逐位一致
+/// （to_bits：dark=true → 0x3f57_0a3d；dark=false → 0x3f3d_70a4）。入参仅 bool，无非有限输入。
+fn v649_foot_seg_mid_a(dark: bool) -> f32 {
+    if dark { 0.84_f32 } else { 0.74_f32 }
+}
+
+/// v0.2.649：「只看失败」方框顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 14 / 浅色 60 常量（无缓动），按旧内联 if dark { 14 } else { 60 } 逐值一致
+/// （u8：dark=true → 14 / 0x0e；dark=false → 60 / 0x3c）。入参仅 bool，无非有限输入。
+fn v649_fail_box_top_hl_u8(dark: bool) -> u8 {
+    if dark { 14 } else { 60 }
+}
+
+/// v0.2.649：签到今日进度条端头高光光点 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.43 / 浅色 0.59 常量（无缓动），按旧内联 `if dark { 0.43 } else { 0.59 }` 逐位一致
+/// （to_bits：dark=true → 0x3edc_28f6；dark=false → 0x3f17_0a3d）。入参仅 bool，无非有限输入。
+fn v649_ck_bar_cap_a(dark: bool) -> f32 {
+    if dark { 0.43_f32 } else { 0.59_f32 }
 }
 
 #[cfg(test)]
@@ -7425,5 +7446,81 @@ mod tests {
             assert_eq!(v648_legend_top_hl_a(false).to_bits(), 0x3f19_999a);
         }
         assert!(v648_legend_top_hl_a(true).to_bits() == 0x3d8f_5c29 && v648_legend_top_hl_a(false).to_bits() == 0x3f19_999a);
+    }
+
+    #[test]
+    fn v649_foot_seg_mid_a_branches() {
+        use super::v649_foot_seg_mid_a;
+        assert_eq!(v649_foot_seg_mid_a(true).to_bits(), 0x3f57_0a3d);
+        assert_eq!(v649_foot_seg_mid_a(false).to_bits(), 0x3f3d_70a4);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.84 } else { 0.74 };
+            assert_eq!(v649_foot_seg_mid_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v649_foot_seg_mid_a(true).min(v649_foot_seg_mid_a(false));
+        let hi = v649_foot_seg_mid_a(true).max(v649_foot_seg_mid_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v649_foot_seg_mid_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v649_foot_seg_mid_a(true).to_bits(), 0x3f57_0a3d);
+            assert_eq!(v649_foot_seg_mid_a(false).to_bits(), 0x3f3d_70a4);
+        }
+        assert!(v649_foot_seg_mid_a(true).to_bits() == 0x3f57_0a3d && v649_foot_seg_mid_a(false).to_bits() == 0x3f3d_70a4);
+    }
+
+    #[test]
+    fn v649_fail_box_top_hl_u8_branches() {
+        use super::v649_fail_box_top_hl_u8;
+        assert_eq!(v649_fail_box_top_hl_u8(true), 14);
+        assert_eq!(v649_fail_box_top_hl_u8(false), 60);
+        assert_eq!(v649_fail_box_top_hl_u8(true), 0x0e);
+        assert_eq!(v649_fail_box_top_hl_u8(false), 0x3c);
+        for &dark in &[true, false] {
+            let old = if dark { 14 } else { 60 };
+            assert_eq!(v649_fail_box_top_hl_u8(dark), old);
+        }
+        let lo = v649_fail_box_top_hl_u8(true).min(v649_fail_box_top_hl_u8(false));
+        let hi = v649_fail_box_top_hl_u8(true).max(v649_fail_box_top_hl_u8(false));
+        assert!(lo == 14 && hi == 60);
+        for &dark in &[true, false] {
+            let v = v649_fail_box_top_hl_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v649_fail_box_top_hl_u8(true), 14);
+            assert_eq!(v649_fail_box_top_hl_u8(false), 60);
+        }
+        assert!(v649_fail_box_top_hl_u8(true) != v649_fail_box_top_hl_u8(false));
+    }
+
+    #[test]
+    fn v649_ck_bar_cap_a_branches() {
+        use super::v649_ck_bar_cap_a;
+        assert_eq!(v649_ck_bar_cap_a(true).to_bits(), 0x3edc_28f6);
+        assert_eq!(v649_ck_bar_cap_a(false).to_bits(), 0x3f17_0a3d);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.43 } else { 0.59 };
+            assert_eq!(v649_ck_bar_cap_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v649_ck_bar_cap_a(true).min(v649_ck_bar_cap_a(false));
+        let hi = v649_ck_bar_cap_a(true).max(v649_ck_bar_cap_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v649_ck_bar_cap_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v649_ck_bar_cap_a(true).to_bits(), 0x3edc_28f6);
+            assert_eq!(v649_ck_bar_cap_a(false).to_bits(), 0x3f17_0a3d);
+        }
+        assert!(v649_ck_bar_cap_a(true).to_bits() == 0x3edc_28f6 && v649_ck_bar_cap_a(false).to_bits() == 0x3f17_0a3d);
     }
 }
