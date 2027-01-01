@@ -979,6 +979,15 @@ pub fn v654_login_poll_should_store(key: &str, auth: &Value) -> bool {
     !key.is_empty() && !auth.is_null()
 }
 
+/// v0.2.656：自动领取赠额是否到期（`next_at` 缺失视为从未跑过 → 到期；否则 `next_at <= now`）。
+/// 与旧内联 `next_at.map(|n| n <= now).unwrap_or(true)` 逐位一致；u64 比较无溢出、无 panic。
+pub fn v656_checkin_due(next_at: Option<u64>, now: u64) -> bool {
+    match next_at {
+        None => true,
+        Some(n) => n <= now,
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1190,5 +1199,30 @@ mod tests {
         assert!(v654_login_poll_should_store("pkg|prov", &json!({})));
         assert!(v654_login_poll_should_store("k", &json!(0)));
         assert!(v654_login_poll_should_store("k", &json!(false)));
+    }
+
+    // ---- v0.2.656：自动领取赠额到期判定 next_at <= now（缺失视为到期） ----
+
+    #[test]
+    fn v656_checkin_due_branches() {
+        // 从未跑过（None）→ 到期。
+        assert!(v656_checkin_due(None, 0));
+        assert!(v656_checkin_due(None, 1798794286));
+        // next_at 早于 / 等于 now → 到期；晚于 now 1 秒 → 未到期。
+        assert!(v656_checkin_due(Some(0), 0));
+        assert!(v656_checkin_due(Some(1_000_000), 1_000_001));
+        assert!(v656_checkin_due(Some(1_000_000), 1_000_000));
+        assert!(!v656_checkin_due(Some(1_000_000), 999_999));
+        // 极值：u64::MAX 只在 now == u64::MAX 时到期；0 在任意 now 到期。
+        assert!(v656_checkin_due(Some(u64::MAX), u64::MAX));
+        assert!(!v656_checkin_due(Some(u64::MAX), u64::MAX - 1));
+        assert!(v656_checkin_due(Some(0), u64::MAX));
+        // 逐项对照旧内联式 next_at.map(|n| n <= now).unwrap_or(true)。
+        for now in [0u64, 1, 1798794286, u64::MAX] {
+            for next in [None, Some(0u64), Some(now), Some(now.saturating_add(1)), Some(u64::MAX)] {
+                let old = next.map(|n| n <= now).unwrap_or(true);
+                assert_eq!(v656_checkin_due(next, now), old, "now={now} next={next:?}");
+            }
+        }
     }
 }

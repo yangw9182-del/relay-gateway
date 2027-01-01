@@ -135,6 +135,9 @@ pub fn spawn_all(ctx: Ctx) {
     spawn_sub_refresh(ctx.clone());
     spawn_affinity_save();
     spawn_sub_checkin_tick(ctx.clone());
+    // v0.2.656：provider 插件（zcode 等）可领取赠额时自动领取；默认开，GW_PROVIDER_CLAIM=0 可关。
+    // 与 GW_CHECKIN_AUTO 无关（后者仍缺省 OFF），无 provider 登录零网络调用。
+    crate::provider_claim::spawn(ctx.clone());
     if checkin_auto_on() {
         spawn_checkin(ctx.clone());
     }

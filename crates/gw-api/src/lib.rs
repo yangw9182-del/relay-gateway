@@ -17,6 +17,7 @@ pub mod ledger;
 pub mod mask;
 pub mod ops_ext;
 pub mod protocols_ext;
+pub mod provider_claim;
 pub mod providers_ext;
 pub mod relay;
 pub mod rescue;
@@ -202,6 +203,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/providers/logout", post(providers_ext::providers_logout))
         .route("/providers/usage", post(providers_ext::providers_usage))
         .route("/providers/checkin", post(providers_ext::providers_checkin))
+        // v0.2.656：provider 自动领取赠额调度状态（zcode 抢积分）
+        .route("/providers/checkin/status", get(provider_claim::claim_status))
         // §4.433：同一 MCP 聚合路由器同时挂在 `/api/mcp`（根路由 `/mcp` 保留）
         .route("/mcp", post(admin::mcp_rpc_endpoint))
         // C3 Ollama 本地兼容协议
