@@ -145,6 +145,17 @@
 //! 其余任意 `u16`（含 0 / 200 / 403 / 502 / 504 / `u16::MAX`）→ `false`；纯 `u16` 相等比较，不参与算术、
 //! 无溢出、无 panic、无非有限值（NaN/Inf）路径，与旧内联式逐位一致；新增单测
 //! `v643_unsupported_passthrough_status_branches_match_inline_and_edges`（`#[test]` L6922 / 函数 L6923），累计 125 -> 126。
+//!
+//! v0.2.662：
+//! - 响应构建失败兜底 `v662_build_failed_response` 改为按线协议返回显式 JSON 500（`internal_error`），
+//!   替换 `relay_any` 内 6 处空正文 500，不再只回 `StatusCode::INTERNAL_SERVER_ERROR`；
+//! - 流式预头分类纯函数 `v662_classify_stream_prefix`（返回 `V662StreamPrefix::Visible /
+//!   ReasoningOnly / Empty` 与 terminal 标志），当前仅提供判定与单测，尚未接入 SSE 预读重试主链路；
+//! - 节点游标模型 `v662_next_node_idx`：`relay_any` 重试改为先在同一 `node_order` 节点内换账号，
+//!   仅该节点 pick 返回 `wait_ms==0` 的错误时推进到下一节点；所有节点未耗尽前不因
+//!   `attempts.len()>=3` 提前中断；首字竞速 hedge 备选优先当前节点换号、无备选再下一节点；
+//! - 新增单测 `v662_stream_prefix_classifies_visible_reasoning_and_empty`、
+//!   `v662_next_node_idx_advances_then_exhausts`、`v662_build_failed_response_returns_explicit_json_500`。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -715,6 +726,139 @@ pub fn wire_error(wire: Wire, status: StatusCode, kind: &str, message: impl Into
 /// 默认 OpenAI 错误响应体。
 pub fn api_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
     wire_error(Wire::Chat, status, kind, message)
+}
+
+/// v0.2.662：响应构建失败（`.unwrap_or_else`）时的兜底：回按线协议编码的显式 JSON 500，
+/// 不再只回一个空正文 500。纯错误体构造，无算术/溢出/非有限值路径。
+fn v662_build_failed_response(wire: Wire) -> Response {
+    wire_error(
+        wire,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "网关内部响应构建失败",
+    )
+}
+
+/// v0.2.662：流式预头前缀分类（纯函数，供首字节保护判定）。
+/// 只读解析 SSE `data:` / 整段 JSON：有 content/tool_calls → Visible；
+/// 仅 reasoning/thinking → ReasoningOnly；其余（空流/[DONE]/仅 finish）→ Empty。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V662StreamPrefix {
+    Visible,
+    ReasoningOnly,
+    Empty,
+}
+
+fn v662_text_nonempty(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => a.iter().any(v662_text_nonempty),
+        Value::Object(m) => m.values().any(v662_text_nonempty),
+        _ => false,
+    }
+}
+
+fn v662_message_visible(m: &Value) -> bool {
+    if m.get("content").is_some_and(v662_text_nonempty) {
+        return true;
+    }
+    m.get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
+fn v662_message_reasoning(m: &Value) -> bool {
+    ["reasoning_content", "thinking", "reasoning", "thought", "analysis"]
+        .iter()
+        .any(|k| m.get(*k).is_some_and(v662_text_nonempty))
+}
+
+fn v662_inspect_stream_json(
+    v: &Value,
+    visible: &mut bool,
+    reasoning: &mut bool,
+    terminal: &mut bool,
+) {
+    if v.get("finish_reason").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        *terminal = true;
+    }
+    let Some(choices) = v.get("choices").and_then(Value::as_array) else {
+        return;
+    };
+    for ch in choices {
+        for key in ["delta", "message"] {
+            if let Some(m) = ch.get(key) {
+                if v662_message_visible(m) {
+                    *visible = true;
+                }
+                if v662_message_reasoning(m) {
+                    *reasoning = true;
+                }
+            }
+        }
+        if ch
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            *terminal = true;
+        }
+    }
+}
+
+fn v662_classify_stream_prefix(bytes: &[u8]) -> (V662StreamPrefix, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut saw_data = false;
+    let mut visible = false;
+    let mut reasoning = false;
+    let mut terminal = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = rest.trim();
+        if data.is_empty() {
+            continue;
+        }
+        saw_data = true;
+        if data == "[DONE]" {
+            terminal = true;
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            v662_inspect_stream_json(&v, &mut visible, &mut reasoning, &mut terminal);
+        }
+    }
+    if !saw_data {
+        let t = text.trim();
+        if !t.is_empty() {
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                v662_inspect_stream_json(&v, &mut visible, &mut reasoning, &mut terminal);
+            }
+        }
+    }
+    let kind = if visible {
+        V662StreamPrefix::Visible
+    } else if reasoning {
+        V662StreamPrefix::ReasoningOnly
+    } else {
+        V662StreamPrefix::Empty
+    };
+    (kind, terminal)
+}
+
+/// v0.2.662：节点游标推进（纯函数）。当前节点仍有下一节点时返回 `Some(idx + 1)`；
+/// 空列表或已到最后一个节点（所有 node 耗尽）返回 `None`。
+fn v662_next_node_idx(node_idx: usize, node_len: usize) -> Option<usize> {
+    if node_len == 0 {
+        return None;
+    }
+    if node_idx.saturating_add(1) < node_len {
+        Some(node_idx.saturating_add(1))
+    } else {
+        None
+    }
 }
 
 /// 线协议 → 历史数组/图像 part 的形状（§4.239）。
@@ -2469,6 +2613,7 @@ pub async fn relay_any(
         let mut attempts: Vec<String> = Vec::new();
         let mut last_kind = ErrKind::Upstream;
         let mut tried_alias = 0usize;
+        let mut node_idx = 0usize;
         let mut pushed_call = false;
         // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
         // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
@@ -2656,7 +2801,10 @@ pub async fn relay_any(
                 break;
             }
             if !node_order.is_empty() {
-                ctxp.restrict_gid = node_order.get(attempt % node_order.len()).cloned();
+                // v0.2.662：节点游标模型——上游失败后下一轮仍留在同一节点换账号，
+                // 只有该节点 pick 返回无等待错误时才推进到下一个节点。
+                let cur = node_idx.min(node_order.len().saturating_sub(1));
+                ctxp.restrict_gid = node_order.get(cur).cloned();
             }
             // v0.2.622：别名轮换判定走纯函数 v622_alias_rotate_due（逐位一致）。
             if v622_alias_rotate_due(attempt, candidates.len()) {
@@ -2688,6 +2836,15 @@ pub async fn relay_any(
                             // 按分钟桶算的，睡过 3 秒后这些号早已回血，不清零会自锁。
                             ctxp.pace_tries.clear();
                             ctxp.pace_wait_ms = 0;
+                            continue;
+                        }
+                    }
+                    // v0.2.662：当前节点账号已耗尽（pick 无等待错误）→ 推进节点游标；
+                    // 所有节点未耗尽前不因 attempts.len()>=3 提前中断。节流等待路径
+                    // （wait_ms > 0）即使墙钟不够等也不推进节点，仍走原 cap/break。
+                    if e.wait_ms == 0 {
+                        if let Some(next) = v662_next_node_idx(node_idx, node_order.len()) {
+                            node_idx = next;
                             continue;
                         }
                     }
@@ -2848,7 +3005,7 @@ pub async fn relay_any(
                                 .header("x-gateway-group", &picked.gid)
                                 .header("x-gateway-account", &picked.acct_name)
                                 .body(Body::from(bytes))
-                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                                .unwrap_or_else(|_| v662_build_failed_response(wire));
                         }
                         let encoded = encode_nonstream_response(wire, &chat_json, &model);
                         return Response::builder()
@@ -2857,7 +3014,7 @@ pub async fn relay_any(
                             .header("x-gateway-group", &picked.gid)
                             .header("x-gateway-account", &picked.acct_name)
                             .body(Body::from(encoded.to_string()))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                            .unwrap_or_else(|_| v662_build_failed_response(wire));
                     }
                     Err(err) => {
                         let cli_ms = t_req.elapsed().as_millis() as u64;
@@ -2977,10 +3134,21 @@ pub async fn relay_any(
                 // 借 ctxp 临时选出另一路的号（换站/换账号），选完立刻还原排除集
                 let saved_tried = std::mem::take(&mut ctxp.tried);
                 let saved_restrict = ctxp.restrict_gid.clone();
-                if node_order.len() > 1 {
-                    ctxp.restrict_gid = node_order.get((attempt + 1) % node_order.len()).cloned();
-                }
-                let mut alt = picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten();
+                // v0.2.662：备选优先当前节点换号（排除刚选中的账号），无备选再下一节点。
+                ctxp.tried.insert((picked.gid.clone(), picked.acct_idx));
+                let mut alt = if node_order.len() > 1 {
+                    let cur = node_idx.min(node_order.len().saturating_sub(1));
+                    ctxp.restrict_gid = node_order.get(cur).cloned();
+                    let mut a = picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten();
+                    if a.is_none() {
+                        let next = (cur + 1) % node_order.len();
+                        ctxp.restrict_gid = node_order.get(next).cloned();
+                        a = picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten();
+                    }
+                    a
+                } else {
+                    picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten()
+                };
                 ctxp.tried = saved_tried;
                 ctxp.restrict_gid = saved_restrict;
                 if let Some(a) = alt.as_ref() {
@@ -3488,7 +3656,7 @@ pub async fn relay_any(
                             .header("x-gateway-account", &picked.acct_name)
                             .header("x-gateway-pseudo-stream", "1")
                             .body(Body::from(bytes))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                            .unwrap_or_else(|_| v662_build_failed_response(wire));
                     }
 
                     let final_bytes = if wire == Wire::Chat
@@ -3516,7 +3684,7 @@ pub async fn relay_any(
                         .header("x-gateway-group", &picked.gid)
                         .header("x-gateway-account", &picked.acct_name)
                         .body(Body::from(final_bytes))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        .unwrap_or_else(|_| v662_build_failed_response(wire));
                 }
                 gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
                     // §4.244：流式摘要同样算成功，清掉失败计数。
@@ -3602,7 +3770,7 @@ pub async fn relay_any(
                         .header("x-gateway-group", &picked.gid)
                         .header("x-gateway-account", &picked.acct_name)
                         .body(body_stream)
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        .unwrap_or_else(|_| v662_build_failed_response(wire));
                 }
             }
 
@@ -3678,7 +3846,7 @@ pub async fn relay_any(
             }
             return b
                 .body(Body::from(said.body))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                .unwrap_or_else(|_| v662_build_failed_response(wire));
         }
         wire_error(
             wire,
@@ -7000,5 +7168,85 @@ mod tests {
         }
         assert_eq!(new_hits, 3);
         assert_eq!(new_hits, old_hits);
+    }
+
+    // ---- v0.2.662：流式预头零正文/纯推理判定纯函数 + 500 显式 JSON 兜底 ----
+    #[test]
+    fn v662_stream_prefix_classifies_visible_reasoning_and_empty() {
+        use super::{v662_classify_stream_prefix, V662StreamPrefix};
+        let visible = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+        assert_eq!(
+            v662_classify_stream_prefix(visible),
+            (V662StreamPrefix::Visible, false)
+        );
+        let reason = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            v662_classify_stream_prefix(reason),
+            (V662StreamPrefix::ReasoningOnly, true)
+        );
+        assert_eq!(
+            v662_classify_stream_prefix(b"data: [DONE]\n\n"),
+            (V662StreamPrefix::Empty, true)
+        );
+        let only_finish =
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(
+            v662_classify_stream_prefix(only_finish),
+            (V662StreamPrefix::Empty, true)
+        );
+        let partial = b"data: {\"choices\":[{\"delta\":{}}]}\n\n";
+        assert_eq!(
+            v662_classify_stream_prefix(partial),
+            (V662StreamPrefix::Empty, false)
+        );
+        // 非流式整段 JSON（无 data: 行）也按可见正文/终态识别。
+        let nonstream =
+            br#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+        assert_eq!(
+            v662_classify_stream_prefix(nonstream),
+            (V662StreamPrefix::Visible, true)
+        );
+        // tool_calls 同样算用户可见输出，不能当空流重试。
+        let tools = br#"{"choices":[{"delta":{"tool_calls":[{"id":"t1"}]}}]}"#;
+        assert_eq!(
+            v662_classify_stream_prefix(tools),
+            (V662StreamPrefix::Visible, false)
+        );
+    }
+
+    #[test]
+    fn v662_next_node_idx_advances_then_exhausts() {
+        use super::v662_next_node_idx;
+        assert_eq!(v662_next_node_idx(0, 0), None);
+        assert_eq!(v662_next_node_idx(usize::MAX, 0), None);
+        assert_eq!(v662_next_node_idx(0, 1), None);
+        assert_eq!(v662_next_node_idx(0, 2), Some(1));
+        assert_eq!(v662_next_node_idx(1, 2), None);
+        assert_eq!(v662_next_node_idx(2, 2), None);
+        assert_eq!(v662_next_node_idx(0, 3), Some(1));
+        assert_eq!(v662_next_node_idx(1, 3), Some(2));
+        assert_eq!(v662_next_node_idx(2, 3), None);
+        assert_eq!(v662_next_node_idx(3, 3), None);
+        assert_eq!(v662_next_node_idx(usize::MAX - 1, usize::MAX), Some(usize::MAX));
+        assert_eq!(v662_next_node_idx(usize::MAX, usize::MAX), None);
+
+        // 模拟：入口节点多个账号期间始终停在节点 0，耗尽后依次推进，全部耗尽不再前进。
+        let mut cur = 0usize;
+        let mut visited = vec![cur];
+        while let Some(next) = v662_next_node_idx(cur, 3) {
+            cur = next;
+            visited.push(cur);
+        }
+        assert_eq!(visited, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn v662_build_failed_response_returns_explicit_json_500() {
+        let r = super::v662_build_failed_response(Wire::Chat);
+        assert_eq!(r.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            r.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
     }
 }

@@ -110,6 +110,7 @@
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 芯片 / 徽章微落影 alpha（15 处调用）抽为纯函数 `v643_chip_amb_u8`：深色 20 / 浅色 6（u8：true → 20；false → 6）；芯片底面墨色淡染混比（7 处调用）抽为纯函数 `v643_chip_ink_wash_f`：深色 0.045 / 浅色 0.025（to_bits：true → 0x3d38_51ec；false → 0x3ccc_cccd）。两函数共用测试 `v643_chip_amb_and_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 面板 / 输入框 / 预览卡常态落影 alpha（7 处调用）抽为纯函数 `v644_panel_amb_u8`：深色 40 / 浅色 12（u8：true → 40；false → 12）；选项行 / 刻度条淡染底 alpha（6 处调用）抽为纯函数 `v644_accent_soft_u8`：深色 40 / 浅色 26（u8：true → 40；false → 26）；卡片顶部受光白高光 alpha（5 处调用）抽为纯函数 `v644_card_top_hl_u8`：深色 16 / 浅色 60（u8：true → 16；false → 60，作为 `Color32::from_white_alpha` 的 alpha 入参，旧内联 `if col.dark { 16 } else { 60 }`）。三函数共用测试 `v644_panel_amb_accent_soft_and_card_hl_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.658：低风险纯重构（3 处，2027-01-01，第 162 轮）—— 控件深浅主题字面量抽为 v658_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 顶栏工具按钮选中态底强调淡染字节 `v658_tool_sel_soft_u8`：深色 46 / 浅色 30（u8：true → 46；false → 30），旧内联 `if dark { 46 } else { 30 }`；② 空态光环图标顶白色发丝线 alpha 字节 `v658_empty_halo_glint_u8`：深色 26 / 浅色 150（u8：true → 26；false → 150），旧内联 `if dark { 26 } else { 150 }`；③ 下拉弹层选中项内描边强调色 alpha `v658_dd_sel_ring_a`：深色 0.34 / 浅色 0.24（to_bits：true → 0x3eae_147b；false → 0x3e75_c28f），旧内联 `if dark { 0.34 } else { 0.24 }`。沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.662：低风险纯重构（6 处，2027-01-02，第 166 轮）—— 控件 / 表单 / 弹窗深浅主题字面量抽为 v662_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致）：① 搜索框与单行文本输入框悬停描边 alpha 底值 `v662_field_base_bd_a`：深色 0.86 / 浅色 0.90（to_bits：true → 0x3f5c_28f6；false → 0x3f66_6666），旧内联 `if dark { 0.86 } else { 0.90 }`（2 处调用）；② 下拉控件外发光底值 `v662_dd_glow_a`：展开深 0.26 / 浅 0.16、收起悬停深 0.14 / 浅 0.08（to_bits：展开 true → 0x3e85_1eb8 / false → 0x3e23_d70a；收起 true → 0x3e0f_5c29 / false → 0x3da3_d70a），旧内联 `if open { if dark { 0.26 } else { 0.16 } } else { if dark { 0.14 } else { 0.08 } }`；③ 下拉底缘受光线基准 `v662_dd_light_base_a`：选中深 0.26 / 浅 0.18、未选中深 0.12 / 浅 0.08（to_bits：选中 true → 0x3e85_1eb8 / false → 0x3e38_51ec；未选中 true → 0x3df5_c28f / false → 0x3da3_d70a）；④ 下拉底缘受光线激活值 `v662_dd_light_act_a`：深 0.42 / 浅 0.32（to_bits：true → 0x3ed7_0a3d；false → 0x3ea3_d70a）；⑤ 下拉弹层底面混比 `v662_dd_pop_fill_mix_f`：深 0.040 / 浅 0.020（to_bits：true → 0x3d23_d70a；false → 0x3ca3_d70a）；⑥ 下拉弹层描边混比 `v662_dd_pop_bd_mix_f`：深 0.24 / 浅 0.14（to_bits：true → 0x3e75_c28f；false → 0x3e0f_5c29）。测试 `v662_ui_details_branches`（mod tests 末尾，新增 1 个 #[test]：142 → 143）。入参仅 bool（含 open / selected 布尔），无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -5241,7 +5242,7 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     // v0.2.517：修复 pt::mix 丢 alpha —— 旧版 `pt::mix(rest_bd, pt::a(accent, 0.42), hh)` 输出不透明色，
     // 浅色主题悬停时描边由 0.90 半透明直接跳成实色、深色主题也丢掉 0.42 混比；改为先在不透明 border 上混 accent 再赋 alpha，随 hh 连续过渡。
-    let bd_a = if dark { 0.86 } else { 0.90 };
+    let bd_a = v662_field_base_bd_a(dark);
     let bd = if focused {
         pt::a(col.accent, 0.78)
     } else if hh > v642_hover_eps_f(dark) {
@@ -5371,7 +5372,7 @@ fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f3
     pt::shadow(&p, rect, 9, [0, 1], 3, col.shadow_ink(v644_panel_amb_u8(dark)));
     let rest_bd = if dark { pt::mix(col.border, col.ink, 0.14) } else { pt::a(col.border, 0.90) };
     // v0.2.517：同搜索框修复 pt::mix 丢 alpha —— 悬停描边先在不透明 border 上混 accent 再按 hh 赋 alpha，浅色不再从半透明瞬跳实色。
-    let bd_a = if dark { 0.86 } else { 0.90 };
+    let bd_a = v662_field_base_bd_a(dark);
     let bd = if focused {
         pt::a(col.accent, 0.78)
     } else if hh > v642_hover_eps_f(dark) {
@@ -5613,7 +5614,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // v0.2.499：开 / 悬停时加一层强调色外发光，控件状态更立体。
     // v0.2.511：外发光强度随缓动变量 dact 过渡，收起时平滑淡出。
     if dact > v642_hover_eps_f(dark) {
-        let ga = if open { if dark { 0.26 } else { 0.16 } } else { if dark { 0.14 } else { 0.08 } };
+        let ga = v662_dd_glow_a(dark, open);
         pt::glow(&p, rect, 9, col.accent, ga * dact, 10);
     }
     p.rect_filled(rect, CornerRadius::same(9), fill);
@@ -5638,8 +5639,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     // v0.2.510：底部渐隐受光线（中段略亮、两端隐去），下拉控件底缘不再一刀切；选中非默认项略强。
     {
         let xm = rect.center().x;
-        let ga_base = if selected > 0 { if dark { 0.26 } else { 0.18 } } else { if dark { 0.12 } else { 0.08 } };
-        let ga_act = if dark { 0.42 } else { 0.32 };
+        let ga_base = v662_dd_light_base_a(dark, selected > 0);
+        let ga_act = v662_dd_light_act_a(dark);
         let ga = ga_base + (ga_act - ga_base) * dact;
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(rect.min.x + 6.0, rect.max.y - 1.5), Vec2::new((xm - rect.min.x - 6.0).max(1.0), 1.0)), pt::a(col.accent, 0.0), pt::a(col.accent, ga));
         pt::grad_rect_h(&p, Rect::from_min_size(Pos2::new(xm, rect.max.y - 1.5), Vec2::new((rect.max.x - 6.0 - xm).max(1.0), 1.0)), pt::a(col.accent, ga), pt::a(col.accent, 0.0));
@@ -5686,8 +5687,8 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     let pop_w = v561_pop_w(width, max_opt_w);
     // v0.2.460：弹层改用强调色混合描边 + 双层投影（远距柔影 + 近距硬影）。
     let frame = egui::Frame::new()
-        .fill(pt::mix(col.surface, col.accent, if dark { 0.040 } else { 0.020 }))
-        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.24 } else { 0.14 })))
+        .fill(pt::mix(col.surface, col.accent, v662_dd_pop_fill_mix_f(dark)))
+        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, v662_dd_pop_bd_mix_f(dark))))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(5, 5))
         .shadow(egui::Shadow {
@@ -13739,6 +13740,64 @@ pub fn v661_pager_chip_wash_f(dark: bool) -> f32 {
     if dark { 0.14_f32 } else { 0.08_f32 }
 }
 
+/// v0.2.662：搜索框与单行文本输入框悬停描边 alpha 底值（f32，作为 `pt::a(..., bd_a + 0.10 * hh)` 的底值，2 处调用）——
+/// 深色 0.86 / 浅色 0.90 常量（无缓动），按旧内联 `if dark { 0.86 } else { 0.90 }` 逐位一致
+/// （to_bits：dark=true → 0x3f5c_28f6；dark=false → 0x3f66_6666）。入参仅 bool，无非有限输入。
+fn v662_field_base_bd_a(dark: bool) -> f32 {
+    if dark { 0.86_f32 } else { 0.90_f32 }
+}
+
+/// v0.2.662：下拉控件外发光强度底值（f32，作为 `pt::glow(..., ga * dact, 10)` 的底值，1 处调用）——
+/// 展开态深 0.26 / 浅 0.16，收起悬停态深 0.14 / 浅 0.08，按旧内联
+/// `if open { if dark { 0.26 } else { 0.16 } } else { if dark { 0.14 } else { 0.08 } }` 逐位一致
+/// （to_bits：展开 dark=true → 0x3e85_1eb8；展开 dark=false → 0x3e23_d70a；
+/// 收起 dark=true → 0x3e0f_5c29；收起 dark=false → 0x3da3_d70a）。入参仅 bool，无非有限输入。
+fn v662_dd_glow_a(dark: bool, open: bool) -> f32 {
+    if open {
+        if dark { 0.26_f32 } else { 0.16_f32 }
+    } else if dark {
+        0.14_f32
+    } else {
+        0.08_f32
+    }
+}
+
+/// v0.2.662：下拉控件底缘渐隐受光线基准 alpha（f32，作为 `ga_base + (ga_act - ga_base) * dact` 的基准，1 处调用）——
+/// 有已选非默认项时深 0.26 / 浅 0.18，否则深 0.12 / 浅 0.08，按旧内联
+/// `if selected > 0 { if dark { 0.26 } else { 0.18 } } else { if dark { 0.12 } else { 0.08 } }` 逐位一致
+/// （to_bits：选中 dark=true → 0x3e85_1eb8；选中 dark=false → 0x3e38_51ec；
+/// 未选中 dark=true → 0x3df5_c28f；未选中 dark=false → 0x3da3_d70a）。入参仅 bool，无非有限输入。
+fn v662_dd_light_base_a(dark: bool, selected: bool) -> f32 {
+    if selected {
+        if dark { 0.26_f32 } else { 0.18_f32 }
+    } else if dark {
+        0.12_f32
+    } else {
+        0.08_f32
+    }
+}
+
+/// v0.2.662：下拉控件底缘渐隐受光线激活态 alpha（f32，作为 `ga_base + (ga_act - ga_base) * dact` 的激活值，1 处调用）——
+/// 深色 0.42 / 浅色 0.32 常量（无缓动），按旧内联 `if dark { 0.42 } else { 0.32 }` 逐位一致
+/// （to_bits：dark=true → 0x3ed7_0a3d；dark=false → 0x3ea3_d70a）。入参仅 bool，无非有限输入。
+fn v662_dd_light_act_a(dark: bool) -> f32 {
+    if dark { 0.42_f32 } else { 0.32_f32 }
+}
+
+/// v0.2.662：下拉弹层底面强调色淡染混比（f32，作为 `pt::mix(col.surface, col.accent, ...)` 的混比入参，1 处调用）——
+/// 深色 0.040 / 浅色 0.020 常量（无缓动），按旧内联 `if dark { 0.040 } else { 0.020 }` 逐位一致
+/// （to_bits：dark=true → 0x3d23_d70a；dark=false → 0x3ca3_d70a）。入参仅 bool，无非有限输入。
+fn v662_dd_pop_fill_mix_f(dark: bool) -> f32 {
+    if dark { 0.040_f32 } else { 0.020_f32 }
+}
+
+/// v0.2.662：下拉弹层描边强调色混比（f32，作为 `pt::mix(col.border, col.accent, ...)` 的混比入参，1 处调用）——
+/// 深色 0.24 / 浅色 0.14 常量（无缓动），按旧内联 `if dark { 0.24 } else { 0.14 }` 逐位一致
+/// （to_bits：dark=true → 0x3e75_c28f；dark=false → 0x3e0f_5c29）。入参仅 bool，无非有限输入。
+fn v662_dd_pop_bd_mix_f(dark: bool) -> f32 {
+    if dark { 0.24_f32 } else { 0.14_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18447,5 +18506,88 @@ mod tests {
         assert!(v661_toast_shadow_near_u8(true) > v661_toast_shadow_near_u8(false));
         assert!(v661_head_bloom_a(true) > v661_head_bloom_a(false));
         assert!(v661_pager_chip_wash_f(true) > v661_pager_chip_wash_f(false));
+    }
+
+    #[test]
+    fn v662_ui_details_branches() {
+        // 搜索框 / 单行输入框悬停描边底值：dark=true → 0.86（0x3f5c_28f6），dark=false → 0.90（0x3f66_6666）。
+        assert_eq!(v662_field_base_bd_a(true).to_bits(), 0x3f5c_28f6);
+        assert_eq!(v662_field_base_bd_a(false).to_bits(), 0x3f66_6666);
+        // 下拉外发光底值：展开深 0.26（0x3e85_1eb8）/ 浅 0.16（0x3e23_d70a）；收起深 0.14（0x3e0f_5c29）/ 浅 0.08（0x3da3_d70a）。
+        assert_eq!(v662_dd_glow_a(true, true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v662_dd_glow_a(false, true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v662_dd_glow_a(true, false).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v662_dd_glow_a(false, false).to_bits(), 0x3da3_d70a);
+        // 下拉底缘受光线基准：选中深 0.26 / 浅 0.18（0x3e38_51ec）；未选中深 0.12（0x3df5_c28f）/ 浅 0.08。
+        assert_eq!(v662_dd_light_base_a(true, true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v662_dd_light_base_a(false, true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v662_dd_light_base_a(true, false).to_bits(), 0x3df5_c28f);
+        assert_eq!(v662_dd_light_base_a(false, false).to_bits(), 0x3da3_d70a);
+        // 下拉底缘受光线激活值：深 0.42（0x3ed7_0a3d）/ 浅 0.32（0x3ea3_d70a）。
+        assert_eq!(v662_dd_light_act_a(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v662_dd_light_act_a(false).to_bits(), 0x3ea3_d70a);
+        // 下拉弹层底面混比：深 0.040（0x3d23_d70a）/ 浅 0.020（0x3ca3_d70a）；描边混比：深 0.24（0x3e75_c28f）/ 浅 0.14（0x3e0f_5c29）。
+        assert_eq!(v662_dd_pop_fill_mix_f(true).to_bits(), 0x3d23_d70a);
+        assert_eq!(v662_dd_pop_fill_mix_f(false).to_bits(), 0x3ca3_d70a);
+        assert_eq!(v662_dd_pop_bd_mix_f(true).to_bits(), 0x3e75_c28f);
+        assert_eq!(v662_dd_pop_bd_mix_f(false).to_bits(), 0x3e0f_5c29);
+        // 与旧内联公式逐位一致，并覆盖深 / 浅双分支与重复调用稳定性。
+        for &dark in &[true, false] {
+            for &open in &[true, false] {
+                for _ in 0..3 {
+                    let old_glow: f32 = if open {
+                        if dark { 0.26_f32 } else { 0.16_f32 }
+                    } else if dark {
+                        0.14_f32
+                    } else {
+                        0.08_f32
+                    };
+                    assert_eq!(v662_dd_glow_a(dark, open).to_bits(), old_glow.to_bits());
+                }
+            }
+            for &selected in &[true, false] {
+                let old_base: f32 = if selected {
+                    if dark { 0.26_f32 } else { 0.18_f32 }
+                } else if dark {
+                    0.12_f32
+                } else {
+                    0.08_f32
+                };
+                assert_eq!(v662_dd_light_base_a(dark, selected).to_bits(), old_base.to_bits());
+            }
+            let old_bd: f32 = if dark { 0.86_f32 } else { 0.90_f32 };
+            let old_act: f32 = if dark { 0.42_f32 } else { 0.32_f32 };
+            let old_fill: f32 = if dark { 0.040_f32 } else { 0.020_f32 };
+            let old_pop_bd: f32 = if dark { 0.24_f32 } else { 0.14_f32 };
+            assert_eq!(v662_field_base_bd_a(dark).to_bits(), old_bd.to_bits());
+            assert_eq!(v662_dd_light_act_a(dark).to_bits(), old_act.to_bits());
+            assert_eq!(v662_dd_pop_fill_mix_f(dark).to_bits(), old_fill.to_bits());
+            assert_eq!(v662_dd_pop_bd_mix_f(dark).to_bits(), old_pop_bd.to_bits());
+        }
+        // 边界：全部落在 (0, 1) 合法 alpha 区间、有限、非负、非 NaN；重复调用一致。
+        for &dark in &[true, false] {
+            let vals = [
+                v662_field_base_bd_a(dark),
+                v662_dd_glow_a(dark, true),
+                v662_dd_glow_a(dark, false),
+                v662_dd_light_base_a(dark, true),
+                v662_dd_light_base_a(dark, false),
+                v662_dd_light_act_a(dark),
+                v662_dd_pop_fill_mix_f(dark),
+                v662_dd_pop_bd_mix_f(dark),
+            ];
+            for &v in &vals {
+                assert!(v.is_finite() && v > 0.0 && v < 1.0);
+                assert_eq!(v.clamp(0.0, 1.0).to_bits(), v.to_bits());
+            }
+        }
+        assert!(v662_field_base_bd_a(false) > v662_field_base_bd_a(true));
+        assert!(v662_dd_glow_a(true, true) > v662_dd_glow_a(true, false));
+        assert!(v662_dd_glow_a(false, true) > v662_dd_glow_a(false, false));
+        assert!(v662_dd_light_base_a(true, true) > v662_dd_light_base_a(true, false));
+        assert!(v662_dd_light_base_a(false, true) > v662_dd_light_base_a(false, false));
+        assert!(v662_dd_light_act_a(true) > v662_dd_light_act_a(false));
+        assert!(v662_dd_pop_fill_mix_f(true) > v662_dd_pop_fill_mix_f(false));
+        assert!(v662_dd_pop_bd_mix_f(true) > v662_dd_pop_bd_mix_f(false));
     }
 }

@@ -25,6 +25,18 @@
 //! 在 `1..=15_000` → `cool_wait_ms`；`cool_wait_ms == 0` 或 `>= 15_001`（含 `u64::MAX`）→ `0`；
 //! 纯 `u64` 比较/传递，不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致；
 //! 新增单测 `v643_wait_ms_or_zero_branches_match_inline_and_edges`，测试数 20 -> 21。
+//!
+//! v0.2.662：对齐 8787 调度口径：
+//! - 入口/主力组优先：`v662_pick_priority` 选定层级（入口组可用 → 仅入口；否则主力组可用 →
+//!   仅主力；均耗尽才跨组兜底），free_first 等加权不得压过入口/主力；
+//! - 跨组同名模型限制：`v662_spill_model_allowed` 仅入口组保留 model_rewrite，非入口组
+//!   （默认 `spill_same_model_only=true`）只接 `same_model_name` 同名模型；
+//! - gm_dead 豁免：`v662_should_skip_gm_dead` 让入口/主力组不因组×模型熔断被跳过，
+//!   `v662_should_mark_gm_dead` 仅 `ErrKind::Model` 升级组×模型熔断（对齐 8787 仅 K_MODEL），
+//!   401/Auth/Upstream/NoBalance 等只隔离账号；explain 同步 restrict_gid/同名门禁/gm_dead；
+//! - 新增单测 `v662_pick_priority_pure_and_entry_beats_free_first`、
+//!   `v662_spill_same_model_blocks_non_entry_rewrite_but_keeps_entry`、
+//!   `v662_gm_dead_protects_entry_primary_but_not_others`。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -192,6 +204,8 @@ struct Cand {
     pace: bool,
     /// 该组是共享池
     pool_shared: bool,
+    /// v0.2.662：是否入口组（配置 entry_gid）
+    entry: bool,
 }
 
 /// 挑一个账号。返回 None 表示没有可用账号，错误里带原因。
@@ -223,6 +237,36 @@ fn same_model_name(real: &str, want: &str) -> bool {
     let a = norm(real);
     let b = norm(want);
     !a.is_empty() && a == b
+}
+
+/// v0.2.662：入口/主力组优先级别（0=入口组有可用候选，1=主力组有可用候选，
+/// 2=入口/主力组均耗尽，才允许跨组兜底）。纯 bool 分支，无算术溢出。
+fn v662_pick_priority(entry_live: bool, primary_live: bool) -> u8 {
+    if entry_live {
+        0
+    } else if primary_live {
+        1
+    } else {
+        2
+    }
+}
+
+/// v0.2.662：跨组兜底模型门禁（对齐 8787 `_spill_same_only/_same_model_name`）。
+/// 入口组保留既有改写；非入口组在开关开启时只允许同名模型，其它族改写（如
+/// deepseek-flash → deepseek-v4.1-flash-free）不得成为候选。
+fn v662_spill_model_allowed(
+    is_entry: bool,
+    spill_same_only: bool,
+    real: &str,
+    want: &str,
+) -> bool {
+    is_entry || !spill_same_only || same_model_name(real, want)
+}
+
+/// v0.2.662：组×模型熔断只跳过非入口/非主力组（对齐 8787 `gm_blocked` 只在
+/// `cgid != entry_gid` 时生效；入口/主力组永不因 gm_dead 整组消失）。
+fn v662_should_skip_gm_dead(protected: bool, gm_dead: bool) -> bool {
+    gm_dead && !protected
 }
 
 pub fn pick(
@@ -384,7 +428,9 @@ pub fn pick(
             }
         }
         let gs = state.group(&g.id);
-        if gs.is_gm_dead(&ctx.mkey) {
+        // v0.2.662：入口/主力组不因 gm_dead 跳过（对齐 8787 仅非入口组 gm_blocked）。
+        let protected_group = snap.is_primary(gi) || Some(gi) == snap.entry_gid;
+        if v662_should_skip_gm_dead(protected_group, gs.is_gm_dead(&ctx.mkey)) {
             continue;
         }
         // 组级硬并发闸（组配置 `max_group_inflight`）：整站同时在飞超上限就不再往上堆。
@@ -404,11 +450,12 @@ pub fn pick(
         } else {
             PACE_TRY_CAP
         };
-        let primary_group = snap.is_primary(gi);
+        let primary_group = protected_group;
+        let is_entry_group = Some(gi) == snap.entry_gid;
         // 溢出白名单：入口组 / 实测出过字 / 站方清单里有该模型
         let group_ok = gs.ok.load(std::sync::atomic::Ordering::Relaxed) > 0;
-        let spill = primary_group || group_ok || g.inv_map(&ctx.model).is_some();
         let inv_hit = g.inv_map(&ctx.model).is_some();
+        let spill = primary_group || group_ok || inv_hit;
         let mut group_has_alive = false;
         for (idx, acct) in g.enabled_accounts() {
             let key = (g.id.clone(), idx);
@@ -419,17 +466,21 @@ pub fn pick(
                 Some(m) => m,
                 None => continue,
             };
-            // 跨站兜底同模型限制（对齐 8787 非入口组 `_spill_same_only`，组可用
-            // `extra.spill_same_model_only=false` 关闭）：非主力组只接同名模型，避免把请求
-            // 换个模型发到别站。主力组/入口组不受限（它们本来就声明/别名为该模型）。
-            if !primary_group
-                && g.cfg
-                    .extra
-                    .get("spill_same_model_only")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(true)
-                && !same_model_name(&real, &ctx.model)
-            {
+            // 跨站兜底同模型限制（对齐 8787 `_spill_same_only/_same_model_name`）：
+            // 只有入口组保留既有 model_rewrite；非入口组（含主力组）改写出的真实模型名
+            // 与请求不同名时不得成为候选，避免把 deepseek-flash 换成别的模型。
+            let spill_same_only = g
+                .cfg
+                .extra
+                .get("spill_same_model_only")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if !v662_spill_model_allowed(
+                is_entry_group,
+                spill_same_only,
+                &real,
+                &ctx.model,
+            ) {
                 continue;
             }
             // "声明"= 站方清单命中，或账号/组清单里有该模型。
@@ -562,6 +613,7 @@ pub fn pick(
                 caps_ok,
                 pace: pace_on,
                 pool_shared,
+                entry: is_entry_group,
             });
             if cands.len() >= CAND_CAP {
                 break 'grp;
@@ -661,24 +713,22 @@ pub fn pick(
         }
     }
 
-    // 逐级放宽选池
+    // 逐级放宽选池：入口组有可用候选 → 只用入口组；入口组耗尽后 → 只用主力组；
+    // 两者都耗尽才允许跨组兜底。free_first 等分数加权只能在选定层级内比较，
+    // 不能把入口/主力组压过去（对齐 8787 入口/主力优先）。
     let mut idxs: Vec<usize> = (0..cands.len()).collect();
-    // 入口组（商汤）还有活号就只在它里面挑——这是生产口径：
-    // 主力没打满之前不要碰其它站，否则一次 429 就会把请求甩到慢站上，
-    // 首字延迟从 1s 变 40s，而商汤那边其实还有 20 多个号闲着。
-    // 入口组 + 全部主力组（tier=fast）任一有活号就只在主力集里挑（对齐 8787 `_entry_has_alive`）。
-    if snap.entry_gid.is_some() && entry_live_now {
-        let entry_live: Vec<usize> = idxs
-            .iter()
-            .copied()
-            .filter(|i| {
-                let c = &cands[*i];
-                !c.soft && entry_set.contains(c.gid.as_str())
-            })
-            .collect();
-        if !entry_live.is_empty() {
-            idxs = entry_live;
-        }
+    let entry_group_live = cands.iter().any(|c| c.entry && !c.soft);
+    let primary_group_live = cands.iter().any(|c| c.primary && !c.entry && !c.soft);
+    match v662_pick_priority(entry_group_live, primary_group_live) {
+        0 => idxs.retain(|i| {
+            let c = &cands[*i];
+            c.entry && !c.soft
+        }),
+        1 => idxs.retain(|i| {
+            let c = &cands[*i];
+            c.primary && !c.entry && !c.soft
+        }),
+        _ => {}
     }
     if idxs.len() == cands.len() {
         // 实测 ok 的组：站方那一刻真的出过字，比任何"配置声明"都硬。
@@ -873,6 +923,13 @@ fn saturating_dec(c: &std::sync::atomic::AtomicU32) {
     );
 }
 
+/// v0.2.662：是否把 (组, 模型) 整体标记 gm_dead。
+/// 对齐 8787：仅明确 `ErrKind::Model`（两账号明确 model-unavailable）才升级为
+/// 组×模型熔断；单账号 401/Auth、Upstream/NoBalance 等隔离/摘除不得把整组×模型拉黑。
+fn v662_should_mark_gm_dead(kind: gw_core::ErrKind, _quarantined: bool) -> bool {
+    matches!(kind, gw_core::ErrKind::Model)
+}
+
 /// 记录一次失败并施加冷却。
 pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core::ErrKind) {
     let st = state.acct(&pick.gid, &pick.acct_name);
@@ -905,7 +962,8 @@ pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core:
     // 组 × 模型熔断：账号被隔离（连续失败 5/8 次）或明确"没有该模型"时，
     // 把这个 (组, 模型) 组合整体摘掉一段时间，避免其余账号继续逐个撞墙。
     // 成功路径 report_ok 里的 clear_gm_dead 负责提前解除。
-    if quarantined || matches!(kind, gw_core::ErrKind::Model) {
+    // v0.2.662：401/Auth 只隔离账号本身，不升级为组×模型 2h 熔断。
+    if v662_should_mark_gm_dead(kind, quarantined) {
         let ttl = if matches!(kind, gw_core::ErrKind::Model) {
             ttl::MODEL_BAD
         } else {
@@ -1067,21 +1125,30 @@ pub fn explain(
             order.push(i);
         }
     };
-    if let Some(caps) = ctx.caps.as_ref() {
-        for gid in &caps.ok_sorted {
-            if let Some(i) = snap.path_index.get(gid) {
-                push(*i, &mut order);
+    // v0.2.662：与 pick 的 restrict_gid 口径一致，只解释被限制的那一组。
+    if let Some(restrict) = ctx.restrict_gid.as_ref() {
+        if let Some(g) = snap.group(restrict) {
+            if let Some(i) = snap.path_index.get(&g.id) {
+                order.push(*i);
             }
         }
-    }
-    for i in snap.candidate_groups(&ctx.model) {
-        push(i, &mut order);
-    }
-    for i in &snap.primary_order {
-        push(*i, &mut order);
-    }
-    if let Some(e) = snap.entry_gid {
-        push(e, &mut order);
+    } else {
+        if let Some(caps) = ctx.caps.as_ref() {
+            for gid in &caps.ok_sorted {
+                if let Some(i) = snap.path_index.get(gid) {
+                    push(*i, &mut order);
+                }
+            }
+        }
+        for i in snap.candidate_groups(&ctx.model) {
+            push(i, &mut order);
+        }
+        for i in &snap.primary_order {
+            push(*i, &mut order);
+        }
+        if let Some(e) = snap.entry_gid {
+            push(e, &mut order);
+        }
     }
 
     let mut rows: Vec<ExplainRow> = Vec::new();
@@ -1093,10 +1160,12 @@ pub fn explain(
             continue;
         }
         let gs = state.group(&g.id);
-        if gs.is_gm_dead(&ctx.mkey) {
+        // v0.2.662：explain 与 pick 同步，入口/主力组不因 gm_dead 消失。
+        let protected_group = snap.is_primary(gi) || Some(gi) == snap.entry_gid;
+        if v662_should_skip_gm_dead(protected_group, gs.is_gm_dead(&ctx.mkey)) {
             continue;
         }
-        let primary_group = snap.is_primary(gi);
+        let primary_group = protected_group;
         let inv_hit = g.inv_map(&ctx.model).is_some();
         let (acct_cap, group_cap) = pace::inflight_caps(&g.cfg.extra);
         for (idx, acct) in g.enabled_accounts() {
@@ -1106,6 +1175,22 @@ pub fn explain(
             let Some(real) = g.match_model(&ctx.model, idx, wildcard_on) else {
                 continue;
             };
+            // v0.2.662：explain 与 pick 同步跨组同名模型门禁（入口组保留改写）。
+            let is_entry_group = Some(gi) == snap.entry_gid;
+            let spill_same_only = g
+                .cfg
+                .extra
+                .get("spill_same_model_only")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if !v662_spill_model_allowed(
+                is_entry_group,
+                spill_same_only,
+                &real,
+                &ctx.model,
+            ) {
+                continue;
+            }
             let declares = inv_hit
                 || g.match_model(&ctx.model, idx, false)
                     .is_some_and(|_| !g.models.known_keys.is_empty());
@@ -2004,5 +2089,215 @@ mod tests {
         // Python 实算：8 × 6 = 48 组中 true 22 组、false 26 组。
         assert_eq!(lens.len() * limits.len(), 48);
         assert_eq!(hits, 22);
+    }
+
+    // ---------- v0.2.662：explain 尊重 restrict_gid + Auth 不触发组×模型熔断 ----------
+    #[test]
+    fn v662_explain_respects_restrict_gid() {
+        let (dir, snap) = snapshot_for("v662-explain-restrict");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t662|explain-restrict");
+        ctx.restrict_gid = Some("sensenova".to_string());
+        let rows = explain(&snap, &state, &mut ctx, 10);
+        assert!(!rows.is_empty(), "入口组应有可解释候选");
+        assert!(
+            rows.iter().all(|r| r.gid == "sensenova"),
+            "restrict_gid 下 explain 不得混入其它组, got={:?}",
+            rows.iter().map(|r| r.gid.as_str()).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v662_auth_quarantine_does_not_mark_group_model_dead() {
+        use super::v662_should_mark_gm_dead;
+        // 纯函数真值表：仅 Model 为真；Auth/Upstream/NoBalance 即使 quarantined 也为假。
+        assert!(v662_should_mark_gm_dead(gw_core::ErrKind::Model, false));
+        assert!(v662_should_mark_gm_dead(gw_core::ErrKind::Model, true));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::Auth, false));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::Auth, true));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::Upstream, false));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::Upstream, true));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::NoBalance, true));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::Rate, true));
+        assert!(!v662_should_mark_gm_dead(gw_core::ErrKind::FakeSuccess, true));
+
+        let (dir, snap) = snapshot_for("v662-auth-gm");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t662|auth-gm");
+        ctx.restrict_gid = Some("sensenova".to_string());
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        // 连续 401 直到该账号被隔离（quarantined=true），组×模型仍不得 gm_dead。
+        for _ in 0..8 {
+            report_fail(&state, &mut ctx, &picked, gw_core::ErrKind::Auth);
+        }
+        assert!(
+            !state.group(&picked.gid).is_gm_dead(&ctx.mkey),
+            "401/Auth 只隔离账号，不得把整组×模型标 2h gm_dead"
+        );
+        // Upstream/NoBalance 即使账号已被隔离，也不得升级 gm_dead（对齐 8787 仅 Model）。
+        report_fail(&state, &mut ctx, &picked, gw_core::ErrKind::Upstream);
+        report_fail(&state, &mut ctx, &picked, gw_core::ErrKind::NoBalance);
+        assert!(
+            !state.group(&picked.gid).is_gm_dead(&ctx.mkey),
+            "Upstream/NoBalance 隔离不得把整组×模型标 gm_dead"
+        );
+        // Model 类明确无模型时仍应标记 gm_dead。
+        report_fail(&state, &mut ctx, &picked, gw_core::ErrKind::Model);
+        assert!(
+            state.group(&picked.gid).is_gm_dead(&ctx.mkey),
+            "Model 类失败应触发组×模型熔断"
+        );
+        release(&state, &picked.gid, &picked.acct_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.662：入口/主力优先 + 跨组同名模型限制 + gm_dead 豁免 ----------
+    #[test]
+    fn v662_pick_priority_pure_and_entry_beats_free_first() {
+        use super::v662_pick_priority;
+        assert_eq!(v662_pick_priority(true, true), 0);
+        assert_eq!(v662_pick_priority(true, false), 0);
+        assert_eq!(v662_pick_priority(false, true), 1);
+        assert_eq!(v662_pick_priority(false, false), 2);
+
+        const CFG_FREE: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "sensenova": {
+              "path": "/sen", "tier": "fast", "weight": 0.1, "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "a1", "key": "k1", "models": ["m1"]}]
+            },
+            "hms_100milionseek": {
+              "path": "/hms", "tier": "fast", "weight": 5.0, "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "c1", "key": "k2", "models": ["m1-free"]}]
+            },
+            "zz_slow": {
+              "path": "/zz", "tier": "slow", "weight": 5.0, "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "b1", "key": "k3", "models": ["m1-free"]}]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_v662_free_{}_{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG_FREE).unwrap();
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t662|free-first");
+        ctx.free_first = true;
+        let p1 = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        assert_eq!(p1.gid, "sensenova", "入口组有活号时不得被免费主力组压过");
+        release(&state, &p1.gid, &p1.acct_name);
+
+        // 入口组耗尽 → 只允许免费主力组，不得直接落慢站。
+        let mut ctx2 = PickCtx::new("m1", "t662|primary");
+        ctx2.free_first = true;
+        ctx2.tried.insert(("sensenova".to_string(), 0));
+        let p2 = pick(&snap, &state, &mut ctx2).unwrap().unwrap();
+        assert_eq!(p2.gid, "hms_100milionseek", "入口耗尽后应先走主力组");
+        release(&state, &p2.gid, &p2.acct_name);
+
+        // 入口与主力均耗尽 → 才允许跨组兜底到慢站。
+        let mut ctx3 = PickCtx::new("m1", "t662|fallback");
+        ctx3.free_first = true;
+        ctx3.tried.insert(("sensenova".to_string(), 0));
+        ctx3.tried.insert(("hms_100milionseek".to_string(), 0));
+        let p3 = pick(&snap, &state, &mut ctx3).unwrap().unwrap();
+        assert_eq!(p3.gid, "zz_slow", "仅入口/主力都耗尽后才跨组兜底");
+        release(&state, &p3.gid, &p3.acct_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v662_spill_same_model_blocks_non_entry_rewrite_but_keeps_entry() {
+        use super::v662_spill_model_allowed;
+        // 入口组保留改写；非入口组默认只允许同名，开关关闭才放行。
+        assert!(v662_spill_model_allowed(true, true, "deepseek-v4.1-flash-free", "deepseek-flash"));
+        assert!(!v662_spill_model_allowed(false, true, "deepseek-v4.1-flash-free", "deepseek-flash"));
+        assert!(v662_spill_model_allowed(false, false, "deepseek-v4.1-flash-free", "deepseek-flash"));
+        assert!(v662_spill_model_allowed(false, true, "deepseek-flash-0731", "deepseek-flash"));
+        assert!(v662_spill_model_allowed(false, true, "DeepSeek-Flash", "deepseek-flash"));
+
+        const CFG_REWRITE: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "sensenova": {
+              "path": "/sen", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "a1", "key": "k1"}],
+              "model_rewrite": {"entry-alias": "sensenova-real"}
+            },
+            "hms_100milionseek": {
+              "path": "/hms", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "c1", "key": "k2"}],
+              "model_rewrite": {"deepseek-flash": "deepseek-v4.1-flash-free"}
+            },
+            "good_same": {
+              "path": "/good", "tier": "slow", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "g1", "key": "k3", "models": ["deepseek-flash"]}]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_v662_spill_{}_{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG_REWRITE).unwrap();
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+        let state = State::new();
+
+        let mut ctx_e = PickCtx::new("entry-alias", "t662|entry-rewrite");
+        let pe = pick(&snap, &state, &mut ctx_e).unwrap().unwrap();
+        assert_eq!(pe.gid, "sensenova", "入口组保持既有改写");
+        assert_eq!(pe.real_model, "sensenova-real");
+        release(&state, &pe.gid, &pe.acct_name);
+
+        let mut ctx = PickCtx::new("deepseek-flash", "t662|spill-same");
+        let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        assert_eq!(p.gid, "good_same", "非入口组的异族改写不得作为候选");
+        assert_eq!(p.real_model, "deepseek-flash");
+        release(&state, &p.gid, &p.acct_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v662_gm_dead_protects_entry_primary_but_not_others() {
+        use super::v662_should_skip_gm_dead;
+        assert!(!v662_should_skip_gm_dead(true, true));
+        assert!(!v662_should_skip_gm_dead(true, false));
+        assert!(v662_should_skip_gm_dead(false, true));
+        assert!(!v662_should_skip_gm_dead(false, false));
+
+        let (dir, snap) = snapshot_for("v662-gm-protect");
+        let state = State::new();
+        state.group("sensenova").mark_gm_dead("m1", 3600);
+        let mut ctx = PickCtx::new("m1", "t662|gm-entry");
+        let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        assert_eq!(p.gid, "sensenova", "入口/主力组不得因 gm_dead 整组消失");
+        release(&state, &p.gid, &p.acct_name);
+        let explain_ctx = &mut PickCtx::new("m1", "t662|gm-explain");
+        assert!(
+            explain(&snap, &state, explain_ctx, 10)
+                .iter()
+                .any(|r| r.gid == "sensenova"),
+            "explain 同步保留入口组"
+        );
+
+        // 非主力/非入口组仍按 gm_dead 跳过。
+        state.group("zz_slow").mark_gm_dead("m2", 3600);
+        let mut ctx2 = PickCtx::new("m2", "t662|gm-other");
+        assert!(pick(&snap, &state, &mut ctx2).is_err(), "非主力组 gm_dead 仍跳过");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

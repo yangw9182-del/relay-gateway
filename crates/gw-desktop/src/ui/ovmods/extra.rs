@@ -104,6 +104,7 @@
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 三层发光信标 / 统计胶囊信标的白高光点 alpha（3 处调用）抽为纯函数 `v643_dot_gleam_a`：深色 0.62 / 浅色 0.62（to_bits：true → 0x3f1e_b852；false → 0x3f1e_b852）；三层发光信标细环描边 alpha（2 处调用）抽为纯函数 `v643_dot_ring_a`：深色 0.42 / 浅色 0.42（to_bits：true → 0x3ed7_0a3d；false → 0x3ed7_0a3d）。两函数共用测试 `v643_dot_gleam_and_ring_a_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 统计胶囊玻璃底面墨色淡染混比（2 处调用）抽为纯函数 `v644_glass_ink_wash_f`：深色 0.04 / 浅色 0.025（to_bits：true → 0x3d23_d70a；false → 0x3ccc_cccd）；环形图例表头 / 明细表头 / 最近调用表头 muted 向 ink 轻靠混比（3 处调用）抽为纯函数 `v644_head_ink_mix_f`：深色 0.30 / 浅色 0.30（to_bits：true → 0x3e99_999a；false → 0x3e99_999a）。两函数共用测试 `v644_glass_ink_and_head_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.658：低风险纯重构（3 处，2027-01-01，第 162 轮）—— 徽章 / 芯片深浅主题字面量抽为 v658_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 最近调用失败行「失败」徽章描边玫瑰 alpha `v658_fail_badge_ring_a`：深色 0.46 / 浅色 0.36（to_bits：true → 0x3eeb_851f；false → 0x3eb8_51ec），旧内联 `if dark { 0.46 } else { 0.36 }`；② 最近调用失败行耗时芯片玫瑰淡染底 alpha `v658_fail_time_fill_a`：深色 0.14 / 浅色 0.085（to_bits：true → 0x3e0f_5c29；false → 0x3dae_147b），旧内联 `if dark { 0.14 } else { 0.085 }`；③ 签到概览脚注「普通约 N tok」徽章紫罗兰淡染底 alpha `v658_ck_tok_badge_fill_a`：深色 0.16 / 浅色 0.12（to_bits：true → 0x3e23_d70a；false → 0x3df5_c28f），旧内联 `if dark { 0.16 } else { 0.12 }`。沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.662：低风险纯重构（6 处，2027-01-02，第 166 轮）—— 图表 / 概览徽章深浅主题字面量抽为 v662_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 最近调用「今日」折线图强调色柔光 alpha `v662_ov_chart_glow_a`：深色 0.14 / 浅色 0.10（to_bits：true → 0x3e0f_5c29；false → 0x3dcc_cccd），旧内联 `if dark { 0.14 } else { 0.10 }`；② 环形图图例行悬停左刻度向白高光混比 `v662_donut_col_hl_mix_f`：深色 0.18 / 浅色 0.0（to_bits：true → 0x3e38_51ec；false → 0x0000_0000），旧内联 `if dark { 0.18 } else { 0.0 }`；③ 明细视图前三名玻璃序号徽章描边 alpha `v662_rank_ring_a`：深色 0.46 / 浅色 0.34（to_bits：true → 0x3eeb_851f；false → 0x3eae_147b），旧内联 `if dark { 0.46 } else { 0.34 }`；④ 明细视图峰值徽章描边 alpha `v662_peak_ring_a`：深色 0.44 / 浅色 0.32（to_bits：true → 0x3ee1_47ae；false → 0x3ea3_d70a），旧内联 `if dark { 0.44 } else { 0.32 }`；⑤ 最近调用失败行耗时芯片玫瑰描边 alpha `v662_fail_time_ring_a`：深色 0.32 / 浅色 0.24（to_bits：true → 0x3ea3_d70a；false → 0x3e75_c28f），旧内联 `if dark { 0.32 } else { 0.24 }`；⑥ 最近调用卡滚动条拇指强调色填充 alpha `v662_thumb_fill_a`：深色 0.52 / 浅色 0.42（to_bits：true → 0x3f05_1eb8；false → 0x3ed7_0a3d），旧内联 `if dark { 0.52 } else { 0.42 }`。六函数共用测试 `v662_extra_ov_branches`（mod tests 末尾，新增 1 个 #[test]：141 → 142）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -617,7 +618,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
             } else {
                 body
             };
-            ch::line_chart(p, plot, &pts, lc, Some(pt::a(col.accent, if dark { 0.14 } else { 0.10 })), col, true);
+            ch::line_chart(p, plot, &pts, lc, Some(pt::a(col.accent, v662_ov_chart_glow_a(dark))), col, true);
         }
         "detail" => {
             // v0.2.499：明细视图精修 —— grads.band 圆角表头 + 顶高光；行悬停渐变底 + 左侧刻度 + 语义色信标；
@@ -677,7 +678,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     p.rect_filled(
                         Rect::from_min_size(Pos2::new(row_r.min.x + 2.5, row_r.min.y + 4.0), Vec2::new(2.0, 10.0)),
                         CornerRadius::same(1),
-                        pt::a(pt::mix(r.color, Color32::WHITE, if dark { 0.18 } else { 0.0 }), hv),
+                        pt::a(pt::mix(r.color, Color32::WHITE, v662_donut_col_hl_mix_f(dark)), hv),
                     );
                 }
                 if i + 1 < nrows && hv < v641_hov_full_f(dark) {
@@ -699,7 +700,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     let mr = Rect::from_center_size(Pos2::new(rx, yy), Vec2::new(18.0, 14.0));
                     let mc = r.color;
                     pt::shadow(p, mr, 4, [0, 1], 2, pt::a(mc, v651_rank_badge_shadow_a(dark)));
-                    pt::boxed(p, mr, 4, pt::a(mc, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(mc, if dark { 0.46 } else { 0.34 })));
+                    pt::boxed(p, mr, 4, pt::a(mc, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(mc, v662_rank_ring_a(dark))));
                     p.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v645_badge_hl_u8(dark))));
                     p.text(mr.center(), Align2::CENTER_CENTER, format!("{}", i + 1), pt::bold_font(9.6), tone_ink(col, tone_of(r.color)));
                 } else {
@@ -763,7 +764,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                         // v0.2.510：峰值徽章补一层极淡语义柔光（悬停略强），小徽章从平贴色块变为玻璃微章。
                         // v0.2.600：峰值徽章悬停柔光 alpha 走纯函数 v600_peak_glow_f（f32 混比，常规逐位一致）。
                         pt::glow(p, pr, 4, r.color, v600_peak_glow_f(dark, hv), 5);
-                        pt::boxed(p, pr, 4, pt::a(r.color, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(r.color, if dark { 0.44 } else { 0.32 })));
+                        pt::boxed(p, pr, 4, pt::a(r.color, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(r.color, v662_peak_ring_a(dark))));
                         p.hline(egui::Rangef::new(pr.min.x + 2.5, pr.max.x - 2.5), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v646_peak_hl_u8(dark))));
                         p.text(pr.center(), Align2::CENTER_CENTER, "峰", pt::bold_font(8.6), tone_ink(col, tone_of(r.color)));
                     }
@@ -1486,7 +1487,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), v657_fail_badge_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), v658_fail_badge_ring_a(dark))));
             pt::top_hl(p, badge_r, 6, dark, 0.95);
             p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), tone_ink(col, Tone::Rose));
-            pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), v658_fail_time_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.32 } else { 0.24 })));
+            pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), v658_fail_time_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), v662_fail_time_ring_a(dark))));
             pt::top_hl(p, time_r, 6, dark, 0.65);
             p.text(time_r.center(), Align2::CENTER_CENTER, &time_txt, mf.clone(), pt::mix(tone_ink(col, Tone::Rose), col.ink, 0.10));
         } else {
@@ -1518,7 +1519,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.560：拇指高不再无条件保底 10px（极短卡轨高 < 10 时旧版拇指会高出轨顶），改走纯函数 v560_thumb_h。
         let thumb_h = v560_thumb_h(track.height(), frac);
         let thumb = Rect::from_min_size(track.min, Vec2::new(track.width(), thumb_h));
-        p.rect_filled(thumb, CornerRadius::same(1), pt::a(col.accent, if dark { 0.52 } else { 0.42 }));
+        p.rect_filled(thumb, CornerRadius::same(1), pt::a(col.accent, v662_thumb_fill_a(dark)));
         // v0.2.562：拇指内受光高光高度走纯函数 v562_thumb_lit_h（旧版拇指高 0 时仍画 1px 高光越出拇指，现退化为不画；常规高度不变）。
         let lit_h = v562_thumb_lit_h(thumb_h);
         if lit_h > 0.0 {
@@ -4062,6 +4063,48 @@ pub fn v661_ov_chip_stroke_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f59_999a；dark=false → 0x3f66_6666）。入参仅 bool，无非有限输入。
 pub fn v661_ov_chip_dot_a(dark: bool) -> f32 {
     if dark { 0.85_f32 } else { 0.90_f32 }
+}
+
+/// v0.2.662：最近调用「今日」折线图强调色柔光 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.14 / 浅色 0.10 常量（无缓动），按旧内联 `if dark { 0.14 } else { 0.10 }` 逐位一致
+/// （to_bits：dark=true → 0x3e0f_5c29；dark=false → 0x3dcc_cccd）。入参仅 bool，无非有限输入。
+pub fn v662_ov_chart_glow_a(dark: bool) -> f32 {
+    if dark { 0.14_f32 } else { 0.10_f32 }
+}
+
+/// v0.2.662：环形图图例行悬停左刻度向白高光混比（f32，作为 `pt::mix(r.color, Color32::WHITE, ...)` 的混比入参，1 处调用）——
+/// 深色 0.18 / 浅色 0.0 常量（无缓动），按旧内联 `if dark { 0.18 } else { 0.0 }` 逐位一致
+/// （to_bits：dark=true → 0x3e38_51ec；dark=false → 0x0000_0000）。入参仅 bool，无非有限输入。
+pub fn v662_donut_col_hl_mix_f(dark: bool) -> f32 {
+    if dark { 0.18_f32 } else { 0.0_f32 }
+}
+
+/// v0.2.662：明细视图前三名玻璃序号徽章描边 alpha（f32，作为 `pt::a(mc, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.46 / 浅色 0.34 常量（无缓动），按旧内联 `if dark { 0.46 } else { 0.34 }` 逐位一致
+/// （to_bits：dark=true → 0x3eeb_851f；dark=false → 0x3eae_147b）。入参仅 bool，无非有限输入。
+pub fn v662_rank_ring_a(dark: bool) -> f32 {
+    if dark { 0.46_f32 } else { 0.34_f32 }
+}
+
+/// v0.2.662：明细视图峰值徽章描边 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.44 / 浅色 0.32 常量（无缓动），按旧内联 `if dark { 0.44 } else { 0.32 }` 逐位一致
+/// （to_bits：dark=true → 0x3ee1_47ae；dark=false → 0x3ea3_d70a）。入参仅 bool，无非有限输入。
+pub fn v662_peak_ring_a(dark: bool) -> f32 {
+    if dark { 0.44_f32 } else { 0.32_f32 }
+}
+
+/// v0.2.662：最近调用失败行耗时芯片玫瑰描边 alpha（f32，作为 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.32 / 浅色 0.24 常量（无缓动），按旧内联 `if dark { 0.32 } else { 0.24 }` 逐位一致
+/// （to_bits：dark=true → 0x3ea3_d70a；dark=false → 0x3e75_c28f）。入参仅 bool，无非有限输入。
+pub fn v662_fail_time_ring_a(dark: bool) -> f32 {
+    if dark { 0.32_f32 } else { 0.24_f32 }
+}
+
+/// v0.2.662：最近调用卡滚动条拇指强调色填充 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.52 / 浅色 0.42 常量（无缓动），按旧内联 `if dark { 0.52 } else { 0.42 }` 逐位一致
+/// （to_bits：dark=true → 0x3f05_1eb8；dark=false → 0x3ed7_0a3d）。入参仅 bool，无非有限输入。
+pub fn v662_thumb_fill_a(dark: bool) -> f32 {
+    if dark { 0.52_f32 } else { 0.42_f32 }
 }
 
 #[cfg(test)]
@@ -8520,5 +8563,66 @@ mod tests {
         assert!(v661_detail_head_stroke_a(true) > v661_detail_head_stroke_a(false));
         assert!(v661_ov_chip_stroke_a(true) > v661_ov_chip_stroke_a(false));
         assert!(v661_ov_chip_dot_a(true) < v661_ov_chip_dot_a(false));
+    }
+
+    #[test]
+    fn v662_extra_ov_branches() {
+        // 折线图强调色柔光：深色 0.14（0x3e0f_5c29）/ 浅色 0.10（0x3dcc_cccd）。
+        assert_eq!(v662_ov_chart_glow_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v662_ov_chart_glow_a(false).to_bits(), 0x3dcc_cccd);
+        // 环形图图例行悬停左刻度向白高光混比：深色 0.18（0x3e38_51ec）/ 浅色 0.0（0x0000_0000）。
+        assert_eq!(v662_donut_col_hl_mix_f(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v662_donut_col_hl_mix_f(false).to_bits(), 0x0000_0000);
+        // 序号徽章描边：深色 0.46（0x3eeb_851f）/ 浅色 0.34（0x3eae_147b）。
+        assert_eq!(v662_rank_ring_a(true).to_bits(), 0x3eeb_851f);
+        assert_eq!(v662_rank_ring_a(false).to_bits(), 0x3eae_147b);
+        // 峰值徽章描边：深色 0.44（0x3ee1_47ae）/ 浅色 0.32（0x3ea3_d70a）。
+        assert_eq!(v662_peak_ring_a(true).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v662_peak_ring_a(false).to_bits(), 0x3ea3_d70a);
+        // 失败行耗时芯片描边：深色 0.32（0x3ea3_d70a）/ 浅色 0.24（0x3e75_c28f）。
+        assert_eq!(v662_fail_time_ring_a(true).to_bits(), 0x3ea3_d70a);
+        assert_eq!(v662_fail_time_ring_a(false).to_bits(), 0x3e75_c28f);
+        // 滚动条拇指填充：深色 0.52（0x3f05_1eb8）/ 浅色 0.42（0x3ed7_0a3d）。
+        assert_eq!(v662_thumb_fill_a(true).to_bits(), 0x3f05_1eb8);
+        assert_eq!(v662_thumb_fill_a(false).to_bits(), 0x3ed7_0a3d);
+        // 与旧内联公式逐位一致，覆盖深 / 浅双分支、重复调用稳定性。
+        for &dark in &[true, false] {
+            let old_glow: f32 = if dark { 0.14_f32 } else { 0.10_f32 };
+            let old_hl: f32 = if dark { 0.18_f32 } else { 0.0_f32 };
+            let old_rank: f32 = if dark { 0.46_f32 } else { 0.34_f32 };
+            let old_peak: f32 = if dark { 0.44_f32 } else { 0.32_f32 };
+            let old_time: f32 = if dark { 0.32_f32 } else { 0.24_f32 };
+            let old_thumb: f32 = if dark { 0.52_f32 } else { 0.42_f32 };
+            for _ in 0..3 {
+                assert_eq!(v662_ov_chart_glow_a(dark).to_bits(), old_glow.to_bits());
+                assert_eq!(v662_donut_col_hl_mix_f(dark).to_bits(), old_hl.to_bits());
+                assert_eq!(v662_rank_ring_a(dark).to_bits(), old_rank.to_bits());
+                assert_eq!(v662_peak_ring_a(dark).to_bits(), old_peak.to_bits());
+                assert_eq!(v662_fail_time_ring_a(dark).to_bits(), old_time.to_bits());
+                assert_eq!(v662_thumb_fill_a(dark).to_bits(), old_thumb.to_bits());
+            }
+            // 边界：六项均有限、非负、不超 1、非 NaN；除浅色 0.0 混比外均落在 (0, 1) 合法 alpha 区间。
+            let vals = [
+                v662_ov_chart_glow_a(dark),
+                v662_donut_col_hl_mix_f(dark),
+                v662_rank_ring_a(dark),
+                v662_peak_ring_a(dark),
+                v662_fail_time_ring_a(dark),
+                v662_thumb_fill_a(dark),
+            ];
+            for (idx, &v) in vals.iter().enumerate() {
+                assert!(v.is_finite() && v >= 0.0 && v <= 1.0);
+                assert_eq!(v.clamp(0.0, 1.0).to_bits(), v.to_bits());
+                if !(idx == 1 && !dark) {
+                    assert!(v > 0.0 && v < 1.0);
+                }
+            }
+        }
+        assert!(v662_ov_chart_glow_a(true) > v662_ov_chart_glow_a(false));
+        assert!(v662_donut_col_hl_mix_f(true) > v662_donut_col_hl_mix_f(false));
+        assert!(v662_rank_ring_a(true) > v662_rank_ring_a(false));
+        assert!(v662_peak_ring_a(true) > v662_peak_ring_a(false));
+        assert!(v662_fail_time_ring_a(true) > v662_fail_time_ring_a(false));
+        assert!(v662_thumb_fill_a(true) > v662_thumb_fill_a(false));
     }
 }

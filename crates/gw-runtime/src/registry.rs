@@ -7,6 +7,10 @@
 //!
 //! v0.2.570：`model_rules` 单条规则归一抽成 `clean_model_rule`（trim + 剥前导 BOM + 再 trim），
 //! `wildcard_rule` 通配判定与 `wildcard_anywhere` 具体规则过滤共用同一口径，常规无 BOM 规则行为不变。
+//!
+//! v0.2.662：`GroupView::match_model` 抽出 `v662_rewrite_target` 并把显式 `model_rewrite`
+//! 匹配移到 `models_inventory` 的 `inv_map` 之前，避免库存反查覆盖配置改写；新增单测
+//! `v662_match_model_rewrite_wins_over_inventory_inv_map`。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -231,6 +235,28 @@ impl GroupView {
             .cloned()
     }
 
+    /// v0.2.662：显式 `model_rewrite` 命中优先于站方清单 `inv_map`（含版本尾巴归一）。
+    /// 旧内联逻辑：先精确 `rewrite_keys.get(&k)`，再按 `strip_version_tail` 归一 key 找第一条。
+    /// 纯 `&str`/map 查找，无算术溢出，与旧内联逐位一致。
+    fn v662_rewrite_target(
+        model: &str,
+        rewrite_keys: &HashMap<String, String>,
+    ) -> Option<String> {
+        let k = model_key(model);
+        if let Some(dst) = rewrite_keys.get(&k) {
+            return Some(dst.clone());
+        }
+        let sk = model_key(&gw_core::model::strip_version_tail(model));
+        if !sk.is_empty() {
+            for (src_key, dst) in rewrite_keys {
+                if src_key == &sk {
+                    return Some(dst.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// 解析该组处理这个模型时应发给上游的真实模型名；不支持返回 None。
     pub fn match_model(&self, model: &str, acct_idx: usize, wildcard_on: bool) -> Option<String> {
         if model.trim().is_empty() {
@@ -309,22 +335,14 @@ impl GroupView {
             }
         }
 
+        // v0.2.662：显式模型改写优先于站方清单，避免失效/过期的 inv_map 覆盖 model_rewrite。
+        if let Some(dst) = Self::v662_rewrite_target(model, &self.models.rewrite_keys) {
+            return Some(dst);
+        }
+
         // 站方真实 /models 清单命中 → 用站内写法转发（比配置里的声明更新）
         if let Some(real) = self.inv_map(model) {
             return Some(real.to_string());
-        }
-
-        // 模型改写映射（含版本尾巴通配）
-        if let Some(dst) = self.models.rewrite_keys.get(&k) {
-            return Some(dst.clone());
-        }
-        let sk = model_key(&gw_core::model::strip_version_tail(model));
-        if !sk.is_empty() {
-            for (src_key, dst) in &self.models.rewrite_keys {
-                if src_key == &sk {
-                    return Some(dst.clone());
-                }
-            }
         }
 
         // glob 通配：命中即原名转发
@@ -1528,5 +1546,68 @@ mod tests {
         assert_eq!(cases.len(), 10);
         assert_eq!(trues, 6);
         assert_eq!(cases.len() - trues, 4);
+    }
+
+    // ---- v0.2.662：显式 model_rewrite 优先于失效 inventory inv_map ----
+    #[test]
+    fn v662_match_model_rewrite_wins_over_inventory_inv_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_registry_v662_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("gateway_config.json");
+        std::fs::write(
+            &source,
+            br#"{
+                "groups": {
+                    "g1": {
+                        "name": "G1",
+                        "enabled": true,
+                        "base_url": "https://api.example.invalid/v1",
+                        "accounts": [{"name": "a1", "key": "sk-test-key", "enabled": true}],
+                        "model_rewrite": {"alias-model": "rewritten-upstream"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        // 失效清单：alias-model 命中 inv_map 会返回 stale-model；rewrite 必须胜出。
+        std::fs::write(
+            dir.join("models_inventory.json"),
+            br#"{"groups":{"g1":{"models":["alias-model"]}}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot::load(&source).expect("load temp config");
+        let g = snap.group("g1").expect("g1 存在");
+        assert_eq!(
+            g.inv_map("alias-model"),
+            Some("alias-model"),
+            "前提：inventory 命中"
+        );
+        assert_eq!(
+            g.match_model("alias-model", 0, true).as_deref(),
+            Some("rewritten-upstream"),
+            "显式 model_rewrite 必须优先于 inv_map"
+        );
+        // 未配置 rewrite 的模型仍走 inventory 原名。
+        assert_eq!(
+            g.match_model("other-model", 0, true),
+            None,
+            "既无声明也无 rewrite 的模型不应被误放行"
+        );
+        // 纯函数：精确 key 命中、空映射返回 None。
+        let mut rw = HashMap::new();
+        rw.insert(model_key("alias-model"), "exact-dst".to_string());
+        assert_eq!(
+            GroupView::v662_rewrite_target("alias-model", &rw).as_deref(),
+            Some("exact-dst")
+        );
+        assert_eq!(GroupView::v662_rewrite_target("alias-model", &HashMap::new()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
