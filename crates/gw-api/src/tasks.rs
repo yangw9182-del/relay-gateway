@@ -56,9 +56,6 @@ fn hour_ok() -> bool {
     chrono::Local::now().hour() >= checkin_min_hour()
 }
 
-/// 是否启用自动签到轮。**默认关**：生产环境的签到由 Python 版负责，
-/// 两个进程同时跑会对同一批站重复登录、抢状态文件。要交给 Rust 管时显式
-/// 设 `GW_CHECKIN_AUTO=1`（并先停掉 Python 侧的签到线程）。
 /// v0.2.548：布尔开关环境变量统一解析：去首尾空白并忽略 ASCII 大小写，只认 `1` / `true` / `on`。
 fn env_flag_on(raw: Option<&str>) -> bool {
     let Some(v) = raw else {
@@ -67,8 +64,32 @@ fn env_flag_on(raw: Option<&str>) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
 }
 
+/// v0.2.658：自动签到 / 自动抢救后台任务改为**默认开启**（Rust 独立接管，
+/// Python 8787 链停用后仍完整运行）。仅当环境变量显式设为 `0` / `false` / `off`
+/// （去首尾空白、忽略 ASCII 大小写）时关闭；未设置、空白串或 `1` / `true` / `on`
+/// 等其余取值一律视为开启。与 provider 赠额自动领取（`GW_PROVIDER_CLAIM`）互不影响。
+fn v658_auto_default_on(raw: Option<&str>) -> bool {
+    let Some(v) = raw else {
+        return true;
+    };
+    let t = v.trim().to_ascii_lowercase();
+    !matches!(t.as_str(), "0" | "false" | "off")
+}
+
+fn v658_checkin_auto_default_on(raw: Option<&str>) -> bool {
+    v658_auto_default_on(raw)
+}
+
+fn v658_rescue_auto_default_on(raw: Option<&str>) -> bool {
+    v658_auto_default_on(raw)
+}
+
+/// 是否启用自动签到轮：v0.2.658 起默认开；`GW_CHECKIN_AUTO=0` 可关。
+/// 旧开关语义（v0.2.548 的 `1/true/on`）与新的默认开判定取并集。
 fn checkin_auto_on() -> bool {
-    env_flag_on(std::env::var("GW_CHECKIN_AUTO").ok().as_deref())
+    let raw = std::env::var("GW_CHECKIN_AUTO").ok();
+    let raw = raw.as_deref();
+    env_flag_on(raw) || v658_checkin_auto_default_on(raw)
 }
 
 /// v0.2.580：每日签到异常重试的退避秒数 `min(1800 × 第几次, 5400)`。
@@ -136,22 +157,22 @@ pub fn spawn_all(ctx: Ctx) {
     spawn_affinity_save();
     spawn_sub_checkin_tick(ctx.clone());
     // v0.2.656：provider 插件（zcode 等）可领取赠额时自动领取；默认开，GW_PROVIDER_CLAIM=0 可关。
-    // 与 GW_CHECKIN_AUTO 无关（后者仍缺省 OFF），无 provider 登录零网络调用。
+    // 无 provider 登录零网络调用。
     crate::provider_claim::spawn(ctx.clone());
+    // v0.2.658：自动签到与自动抢救默认开启（Rust 独立接管，不依赖 Python 8787 链）。
+    // 需要临时停用时分别设 GW_CHECKIN_AUTO=0 / GW_RESCUE_AUTO=0。
     if checkin_auto_on() {
         spawn_checkin(ctx.clone());
     }
-    // 自动抢救循环：默认关（`GW_RESCUE_AUTO=1` 才开）。
-    // 生产环境的 Python 网关仍在同目录跑 `auto_rescue.py`，两边同时跑会互相
-    // 抢 `rescue_state.json` / 站方配额，所以默认让 Python 那侧负责，Rust 侧
-    // 只在明确接管后用这个开关打开。
     if rescue_auto_on() {
         crate::rescue::spawn_loop(ctx);
     }
 }
 
 fn rescue_auto_on() -> bool {
-    env_flag_on(std::env::var("GW_RESCUE_AUTO").ok().as_deref())
+    let raw = std::env::var("GW_RESCUE_AUTO").ok();
+    let raw = raw.as_deref();
+    env_flag_on(raw) || v658_rescue_auto_default_on(raw)
 }
 
 /// 会话粘滞表落盘（§4.238）：60s 一次，只在表真的改过时写。
@@ -196,7 +217,7 @@ fn spawn_sub_refresh(ctx: Ctx) {
 /// v0.2.634：订阅池随机签到后台循环（每 180s 一次）。
 ///
 /// 与 `spawn_sub_refresh` 同节奏；仅当 `random_checkin.enabled` 开关打开时才会真正触发，
-/// 默认关闭 = 纯空转一次布尔判断，零网络开销。`GW_CHECKIN_AUTO` 仍保持缺省 OFF，不受影响。
+/// 默认关闭 = 纯空转一次布尔判断，零网络开销。与 `GW_CHECKIN_AUTO`（v0.2.658 起缺省开）互不影响。
 /// 用 `AtomicBool` 互斥，避免上一轮签到网络慢时新 tick 重叠执行。
 fn spawn_sub_checkin_tick(ctx: Ctx) {
     static SUB_CHECKIN_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -425,9 +446,9 @@ fn probe_target(ctx: &Ctx) -> (String, String) {
 ///   结果"的站 + 新站 + 账号级部分失败站（见 `_auto_topup.py` 口径）；
 ///   失败按 30/60 分钟退避，连续 3 次降到 6 小时。
 ///
-/// 共存约束：`GW_CHECKIN_AUTO` 缺省仍为 OFF，只有显式打开（并停掉 Python 侧
-/// 签到线程）才会调度；Rust 只读 Python 的完成标记、只写自己的 `checkin_rust_*`
-/// 标记，绝不改 Python 的 marker / 脚本。
+/// 独立接管（v0.2.658）：自动签到缺省开启，不依赖 Python 8787 链即可完整调度；
+/// 仍可用 `GW_CHECKIN_AUTO=0` 临时停用。兼容读取旧标记，只写自己的 `checkin_rust_*`
+/// 标记，绝不改旧 marker / 脚本。
 fn spawn_checkin(ctx: Ctx) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1001,6 +1022,37 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // ---------- v0.2.658：自动签到 / 自动抢救默认开启判定 v658_*_auto_default_on ----------
+    #[test]
+    fn v658_auto_default_on_branches() {
+        // 未设置 / 空白：默认开启。
+        assert!(v658_checkin_auto_default_on(None));
+        assert!(v658_rescue_auto_default_on(None));
+        assert!(v658_checkin_auto_default_on(Some("")));
+        assert!(v658_rescue_auto_default_on(Some("   ")));
+        // 显式关闭（去首尾空白、忽略 ASCII 大小写）。
+        for raw in ["0", " 0 ", "false", "FALSE", " False ", "off", "OFF", " off"] {
+            assert!(!v658_checkin_auto_default_on(Some(raw)), "raw={raw:?}");
+            assert!(!v658_rescue_auto_default_on(Some(raw)), "raw={raw:?}");
+        }
+        // 显式开启与其它取值：一律开启。
+        for raw in ["1", " 1 ", "true", "TRUE", " On ", "yes", "2"] {
+            assert!(v658_checkin_auto_default_on(Some(raw)), "raw={raw:?}");
+            assert!(v658_rescue_auto_default_on(Some(raw)), "raw={raw:?}");
+        }
+        // 全角数字与带符号写法不是 ASCII 0/false/off，保持开启。
+        assert!(v658_checkin_auto_default_on(Some("\u{ff10}")));
+        assert!(v658_rescue_auto_default_on(Some("-0")));
+        // 两入口逐项等价。
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("1"), Some("yes")] {
+            assert_eq!(
+                v658_checkin_auto_default_on(raw),
+                v658_rescue_auto_default_on(raw),
+                "raw={raw:?}"
+            );
         }
     }
 

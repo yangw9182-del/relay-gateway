@@ -109,6 +109,7 @@
 //! - v0.2.642：低风险纯重构（2 处，2027-01-01）—— 悬停 / 按压缓动尚未起量判定阈值（50 行 52 处调用）抽为纯函数 `v642_hover_eps_f`：深色 0.004 / 浅色 0.004（to_bits：true → 0x3b83_126f；false → 0x3b83_126f）；主操作按钮悬停落影 alpha 基底（1 处调用）抽为纯函数 `v642_btn_primary_amb_base_f`：深色 0.30 / 浅色 0.20（to_bits：true → 0x3e99_999a；false → 0x3e4c_cccd）。两函数共用测试 `v642_hover_and_btn_amb_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 芯片 / 徽章微落影 alpha（15 处调用）抽为纯函数 `v643_chip_amb_u8`：深色 20 / 浅色 6（u8：true → 20；false → 6）；芯片底面墨色淡染混比（7 处调用）抽为纯函数 `v643_chip_ink_wash_f`：深色 0.045 / 浅色 0.025（to_bits：true → 0x3d38_51ec；false → 0x3ccc_cccd）。两函数共用测试 `v643_chip_amb_and_wash_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 面板 / 输入框 / 预览卡常态落影 alpha（7 处调用）抽为纯函数 `v644_panel_amb_u8`：深色 40 / 浅色 12（u8：true → 40；false → 12）；选项行 / 刻度条淡染底 alpha（6 处调用）抽为纯函数 `v644_accent_soft_u8`：深色 40 / 浅色 26（u8：true → 40；false → 26）；卡片顶部受光白高光 alpha（5 处调用）抽为纯函数 `v644_card_top_hl_u8`：深色 16 / 浅色 60（u8：true → 16；false → 60，作为 `Color32::from_white_alpha` 的 alpha 入参，旧内联 `if col.dark { 16 } else { 60 }`）。三函数共用测试 `v644_panel_amb_accent_soft_and_card_hl_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.658：低风险纯重构（3 处，2027-01-01，第 162 轮）—— 控件深浅主题字面量抽为 v658_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 顶栏工具按钮选中态底强调淡染字节 `v658_tool_sel_soft_u8`：深色 46 / 浅色 30（u8：true → 46；false → 30），旧内联 `if dark { 46 } else { 30 }`；② 空态光环图标顶白色发丝线 alpha 字节 `v658_empty_halo_glint_u8`：深色 26 / 浅色 150（u8：true → 26；false → 150），旧内联 `if dark { 26 } else { 150 }`；③ 下拉弹层选中项内描边强调色 alpha `v658_dd_sel_ring_a`：深色 0.34 / 浅色 0.24（to_bits：true → 0x3eae_147b；false → 0x3e75_c28f），旧内联 `if dark { 0.34 } else { 0.24 }`。沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -2083,7 +2084,7 @@ impl NativeApp {
                 if $on {
                     // v0.2.638：选中态柔光 alpha 走纯函数 v638_selected_ring_f（深 0.36 / 浅 0.26 常量，逐位一致）。
                     pt::glow(&p, r, 8, col.accent, v638_selected_ring_f(dark), 10);
-                    p.rect_filled(r, CornerRadius::same(8), col.accent_soft(if dark { 46 } else { 30 }));
+                    p.rect_filled(r, CornerRadius::same(8), col.accent_soft(v658_tool_sel_soft_u8(dark)));
                     p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.55 } else { 0.42 })), StrokeKind::Inside);
                     pt::top_hl(&p, r, 8, dark, 0.9);
                 } else if hv > 0.001 {
@@ -5113,7 +5114,7 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     ip.circle_filled(ic_c, v653_empty_halo_r(dark), pt::a(col.accent, v657_empty_halo_fill_a(dark)));
                     ip.circle_filled(ic_c, 16.0, col.elevated);
                     ip.circle_stroke(ic_c, 16.0, Stroke::new(1.0, pt::mix(col.border, col.accent, 0.22)));
-                    ip.hline(egui::Rangef::new(ic_c.x - 8.0, ic_c.x + 8.0), ic_c.y - 14.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 150 })));
+                    ip.hline(egui::Rangef::new(ic_c.x - 8.0, ic_c.x + 8.0), ic_c.y - 14.0, Stroke::new(1.0, Color32::from_white_alpha(v658_empty_halo_glint_u8(dark))));
                     pt::icon(ip, Rect::from_center_size(ic_c, Vec2::splat(15.0)), empty_icon(text), pt::mix(col.muted, col.accent, 0.28), 1.5);
                     ui.add_space(6.0);
                     ui.label(RichText::new(text).size(12.6).strong().color(pt::mix(col.muted, col.ink, 0.22))).on_hover_text(format!("空列表提示：{}", text));
@@ -5718,7 +5719,7 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                 // v0.2.460：选项行圆角 8，选中行淡染底 + 内描边 + 顶部高光 + 左侧强调色刻度条。
                 if on {
                     pp.rect_filled(rr, CornerRadius::same(8), col.accent_soft(if dark { 52 } else { 34 }));
-                    pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
+                    pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, v658_dd_sel_ring_a(dark))), StrokeKind::Inside);
                     pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 86 })));
                     pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
                 } else if rh > v642_hover_eps_f(dark) {
@@ -13645,6 +13646,27 @@ pub fn v657_empty_halo_fill_a(dark: bool) -> f32 {
     if dark { 0.10_f32 } else { 0.07_f32 }
 }
 
+/// v0.2.658：顶栏工具按钮选中态底强调淡染字节（u8，作为 `col.accent_soft(...)` 的入参，1 处调用）——
+/// 深色 46 / 浅色 30 常量（无缓动），按旧内联 `if dark { 46 } else { 30 }` 逐值一致
+/// （u8：dark=true → 46；dark=false → 30）。入参仅 bool，无非有限输入。
+pub fn v658_tool_sel_soft_u8(dark: bool) -> u8 {
+    if dark { 46 } else { 30 }
+}
+
+/// v0.2.658：空态光环图标顶白色发丝线 alpha 字节（u8，作为 `Color32::from_white_alpha(...)` 的入参，1 处调用）——
+/// 深色 26 / 浅色 150 常量（无缓动），按旧内联 `if dark { 26 } else { 150 }` 逐值一致
+/// （u8：dark=true → 26；dark=false → 150）。入参仅 bool，无非有限输入。
+pub fn v658_empty_halo_glint_u8(dark: bool) -> u8 {
+    if dark { 26 } else { 150 }
+}
+
+/// v0.2.658：下拉弹层选中项内描边强调色 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.34 / 浅色 0.24 常量（无缓动），按旧内联 `if dark { 0.34 } else { 0.24 }` 逐位一致
+/// （to_bits：dark=true → 0x3eae_147b；dark=false → 0x3e75_c28f）。入参仅 bool，无非有限输入。
+pub fn v658_dd_sel_ring_a(dark: bool) -> f32 {
+    if dark { 0.34_f32 } else { 0.24_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18158,5 +18180,70 @@ mod tests {
             assert_eq!(v657_empty_halo_fill_a(false).to_bits(), 0x3d8f_5c29);
         }
         assert!(v657_empty_halo_fill_a(true).to_bits() != v657_empty_halo_fill_a(false).to_bits());
+    }
+    #[test]
+    fn v658_tool_sel_soft_u8_branches() {
+        use super::v658_tool_sel_soft_u8;
+        assert_eq!(v658_tool_sel_soft_u8(true), 46);
+        assert_eq!(v658_tool_sel_soft_u8(false), 30);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 46 } else { 30 };
+            assert_eq!(v658_tool_sel_soft_u8(dark), old);
+        }
+        let lo = v658_tool_sel_soft_u8(true).min(v658_tool_sel_soft_u8(false));
+        let hi = v658_tool_sel_soft_u8(true).max(v658_tool_sel_soft_u8(false));
+        assert!(lo == 30 && hi == 46 && lo < hi && hi > 0);
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                assert_eq!(v658_tool_sel_soft_u8(dark), if dark { 46 } else { 30 });
+            }
+        }
+        assert!(v658_tool_sel_soft_u8(true) != v658_tool_sel_soft_u8(false));
+    }
+
+    #[test]
+    fn v658_empty_halo_glint_u8_branches() {
+        use super::v658_empty_halo_glint_u8;
+        assert_eq!(v658_empty_halo_glint_u8(true), 26);
+        assert_eq!(v658_empty_halo_glint_u8(false), 150);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 26 } else { 150 };
+            assert_eq!(v658_empty_halo_glint_u8(dark), old);
+        }
+        let lo = v658_empty_halo_glint_u8(true).min(v658_empty_halo_glint_u8(false));
+        let hi = v658_empty_halo_glint_u8(true).max(v658_empty_halo_glint_u8(false));
+        assert!(lo == 26 && hi == 150 && lo < hi && hi <= 255);
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                assert_eq!(v658_empty_halo_glint_u8(dark), if dark { 26 } else { 150 });
+            }
+        }
+        assert!(v658_empty_halo_glint_u8(true) != v658_empty_halo_glint_u8(false));
+    }
+
+    #[test]
+    fn v658_dd_sel_ring_a_branches() {
+        use super::v658_dd_sel_ring_a;
+        assert_eq!(v658_dd_sel_ring_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v658_dd_sel_ring_a(false).to_bits(), 0x3e75_c28f);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.34 } else { 0.24 };
+            assert_eq!(v658_dd_sel_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v658_dd_sel_ring_a(true).min(v658_dd_sel_ring_a(false));
+        let hi = v658_dd_sel_ring_a(true).max(v658_dd_sel_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v658_dd_sel_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v658_dd_sel_ring_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v658_dd_sel_ring_a(false).to_bits(), 0x3e75_c28f);
+        }
+        assert!(v658_dd_sel_ring_a(true).to_bits() != v658_dd_sel_ring_a(false).to_bits());
     }
 }

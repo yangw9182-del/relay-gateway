@@ -1,6 +1,8 @@
 //! 签到自动抢救 / 自动注册 / key 续期（Rust 原生实现）。
 //!
-//! 复刻 Python 版 `auto_rescue.py` 三段语义，但**不再依赖任何 Python 脚本**：
+//! 复刻 Python 版 `auto_rescue.py` 三段语义，核心阶段（阶段 0 强试、阶段 R 注册、续期）
+//! 为纯 Rust 原生实现；仅阶段 1 浏览器抢救在 `browser_checkin_cdp.py` 存在时才以 Python
+//! 子进程作为可选补充（脚本不存在自动跳过，不影响其它阶段）。
 //!
 //! * 阶段 0：对当日失败站做强制重试，直接复用 [`crate::admin::run_checkin`]
 //!   （跳过判定 / 瞬态重试 / 落盘护栏全部现成）。

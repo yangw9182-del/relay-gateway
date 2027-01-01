@@ -103,6 +103,7 @@
 //! - v0.2.642：低风险纯重构（1 处 / 7 调用点，2027-01-01）—— 语义色调前景色（Color32，作为 `tcol` / `fg` / `pt::glow` 的语义色入参，7 处调用）抽为纯函数 `v642_tone_fg`：深色 tone.c500() / 浅色 tone.c600()（无缓动），按旧内联 `if dark { tone.c500() } else { tone.c600() }` 逐位一致（Color32 分量逐项相等）；入参 dark 与 Tone，无非有限输入；测试 `v642_tone_fg_branches`（mod tests 末尾，新增 1 个测试）。不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.643：低风险纯重构（2 处，2027-01-01）—— 三层发光信标 / 统计胶囊信标的白高光点 alpha（3 处调用）抽为纯函数 `v643_dot_gleam_a`：深色 0.62 / 浅色 0.62（to_bits：true → 0x3f1e_b852；false → 0x3f1e_b852）；三层发光信标细环描边 alpha（2 处调用）抽为纯函数 `v643_dot_ring_a`：深色 0.42 / 浅色 0.42（to_bits：true → 0x3ed7_0a3d；false → 0x3ed7_0a3d）。两函数共用测试 `v643_dot_gleam_and_ring_a_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 统计胶囊玻璃底面墨色淡染混比（2 处调用）抽为纯函数 `v644_glass_ink_wash_f`：深色 0.04 / 浅色 0.025（to_bits：true → 0x3d23_d70a；false → 0x3ccc_cccd）；环形图例表头 / 明细表头 / 最近调用表头 muted 向 ink 轻靠混比（3 处调用）抽为纯函数 `v644_head_ink_mix_f`：深色 0.30 / 浅色 0.30（to_bits：true → 0x3e99_999a；false → 0x3e99_999a）。两函数共用测试 `v644_glass_ink_and_head_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.658：低风险纯重构（3 处，2027-01-01，第 162 轮）—— 徽章 / 芯片深浅主题字面量抽为 v658_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 最近调用失败行「失败」徽章描边玫瑰 alpha `v658_fail_badge_ring_a`：深色 0.46 / 浅色 0.36（to_bits：true → 0x3eeb_851f；false → 0x3eb8_51ec），旧内联 `if dark { 0.46 } else { 0.36 }`；② 最近调用失败行耗时芯片玫瑰淡染底 alpha `v658_fail_time_fill_a`：深色 0.14 / 浅色 0.085（to_bits：true → 0x3e0f_5c29；false → 0x3dae_147b），旧内联 `if dark { 0.14 } else { 0.085 }`；③ 签到概览脚注「普通约 N tok」徽章紫罗兰淡染底 alpha `v658_ck_tok_badge_fill_a`：深色 0.16 / 浅色 0.12（to_bits：true → 0x3e23_d70a；false → 0x3df5_c28f），旧内联 `if dark { 0.16 } else { 0.12 }`。沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1482,10 +1483,10 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             let badge_r = Rect::from_min_size(Pos2::new(badge_x, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
             pt::glow(p, badge_r, 6, Tone::Rose.c500(), v637_fail_icon_fill_a(dark), 6);
             pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), v655_fail_badge_shadow_a(dark)));
-            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), v657_fail_badge_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
+            pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), v657_fail_badge_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), v658_fail_badge_ring_a(dark))));
             pt::top_hl(p, badge_r, 6, dark, 0.95);
             p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), tone_ink(col, Tone::Rose));
-            pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.14 } else { 0.085 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.32 } else { 0.24 })));
+            pt::boxed(p, time_r, 6, pt::a(Tone::Rose.c500(), v658_fail_time_fill_a(dark)), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.32 } else { 0.24 })));
             pt::top_hl(p, time_r, 6, dark, 0.65);
             p.text(time_r.center(), Align2::CENTER_CENTER, &time_txt, mf.clone(), pt::mix(tone_ink(col, Tone::Rose), col.ink, 0.10));
         } else {
@@ -1644,7 +1645,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let tok_need = pt::tw(p, &tok_txt, &pt::bold_font(10.5)) + 16.0;
     // v0.2.564：与上方 has_foot 预检共用 v564_ck_tok_fits（tok_need − 16 + 4 = tw + 4 与之等价）。
     if normal_tokens > 0.0 && v564_ck_tok_fits(nx, r.max.x, tok_need - 16.0) {
-        let w = ch::badge(p, nx, fy, &tok_txt, v642_tone_fg(dark, Tone::Violet), pt::a(Tone::Violet.c500(), if dark { 0.16 } else { 0.12 }));
+        let w = ch::badge(p, nx, fy, &tok_txt, v642_tone_fg(dark, Tone::Violet), pt::a(Tone::Violet.c500(), v658_ck_tok_badge_fill_a(dark)));
         let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
         ckb_fx(ui, p, br, Tone::Violet, egui::Id::new(("ovm", key, "ckb", 2))).on_hover_text(format!("普通签到预计消耗约 {} Token", fmt_compact(normal_tokens)));
         nx += w + 6.0;
@@ -3977,6 +3978,27 @@ pub fn v657_ck_bar_done_glow_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f47_ae14；dark=false → 0x3f57_0a3d）。入参仅 bool，无非有限输入。
 pub fn v657_ck_bar_fill_a(dark: bool) -> f32 {
     if dark { 0.78_f32 } else { 0.84_f32 }
+}
+
+/// v0.2.658：最近调用（calls）失败行「失败」徽章玫瑰描边 alpha（f32，作为 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.46 / 浅色 0.36 常量（无缓动），按旧内联 `if dark { 0.46 } else { 0.36 }` 逐位一致
+/// （to_bits：dark=true → 0x3eeb_851f；dark=false → 0x3eb8_51ec）。入参仅 bool，无非有限输入。
+pub fn v658_fail_badge_ring_a(dark: bool) -> f32 {
+    if dark { 0.46_f32 } else { 0.36_f32 }
+}
+
+/// v0.2.658：最近调用（calls）失败行耗时芯片玫瑰淡染底 alpha（f32，作为 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.14 / 浅色 0.085 常量（无缓动），按旧内联 `if dark { 0.14 } else { 0.085 }` 逐位一致
+/// （to_bits：dark=true → 0x3e0f_5c29；dark=false → 0x3dae_147b）。入参仅 bool，无非有限输入。
+pub fn v658_fail_time_fill_a(dark: bool) -> f32 {
+    if dark { 0.14_f32 } else { 0.085_f32 }
+}
+
+/// v0.2.658：签到概览脚注普通 Token 徽章紫罗兰淡染底 alpha（f32，作为 `pt::a(Tone::Violet.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.16 / 浅色 0.12 常量（无缓动），按旧内联 `if dark { 0.16 } else { 0.12 }` 逐位一致
+/// （to_bits：dark=true → 0x3e23_d70a；dark=false → 0x3df5_c28f）。入参仅 bool，无非有限输入。
+pub fn v658_ck_tok_badge_fill_a(dark: bool) -> f32 {
+    if dark { 0.16_f32 } else { 0.12_f32 }
 }
 
 #[cfg(test)]
@@ -8205,5 +8227,82 @@ mod tests {
             assert_eq!(v657_ck_bar_fill_a(false).to_bits(), 0x3f57_0a3d);
         }
         assert!(v657_ck_bar_fill_a(true).to_bits() != v657_ck_bar_fill_a(false).to_bits());
+    }
+    #[test]
+    fn v658_fail_badge_ring_a_branches() {
+        use super::v658_fail_badge_ring_a;
+        assert_eq!(v658_fail_badge_ring_a(true).to_bits(), 0x3eeb_851f);
+        assert_eq!(v658_fail_badge_ring_a(false).to_bits(), 0x3eb8_51ec);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.46 } else { 0.36 };
+            assert_eq!(v658_fail_badge_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v658_fail_badge_ring_a(true).min(v658_fail_badge_ring_a(false));
+        let hi = v658_fail_badge_ring_a(true).max(v658_fail_badge_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v658_fail_badge_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v658_fail_badge_ring_a(true).to_bits(), 0x3eeb_851f);
+            assert_eq!(v658_fail_badge_ring_a(false).to_bits(), 0x3eb8_51ec);
+        }
+        assert!(v658_fail_badge_ring_a(true).to_bits() != v658_fail_badge_ring_a(false).to_bits());
+    }
+
+    #[test]
+    fn v658_fail_time_fill_a_branches() {
+        use super::v658_fail_time_fill_a;
+        assert_eq!(v658_fail_time_fill_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v658_fail_time_fill_a(false).to_bits(), 0x3dae_147b);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.14 } else { 0.085 };
+            assert_eq!(v658_fail_time_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v658_fail_time_fill_a(true).min(v658_fail_time_fill_a(false));
+        let hi = v658_fail_time_fill_a(true).max(v658_fail_time_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v658_fail_time_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v658_fail_time_fill_a(true).to_bits(), 0x3e0f_5c29);
+            assert_eq!(v658_fail_time_fill_a(false).to_bits(), 0x3dae_147b);
+        }
+        assert!(v658_fail_time_fill_a(true).to_bits() != v658_fail_time_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v658_ck_tok_badge_fill_a_branches() {
+        use super::v658_ck_tok_badge_fill_a;
+        assert_eq!(v658_ck_tok_badge_fill_a(true).to_bits(), 0x3e23_d70a);
+        assert_eq!(v658_ck_tok_badge_fill_a(false).to_bits(), 0x3df5_c28f);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.16 } else { 0.12 };
+            assert_eq!(v658_ck_tok_badge_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v658_ck_tok_badge_fill_a(true).min(v658_ck_tok_badge_fill_a(false));
+        let hi = v658_ck_tok_badge_fill_a(true).max(v658_ck_tok_badge_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v658_ck_tok_badge_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v658_ck_tok_badge_fill_a(true).to_bits(), 0x3e23_d70a);
+            assert_eq!(v658_ck_tok_badge_fill_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert!(v658_ck_tok_badge_fill_a(true).to_bits() != v658_ck_tok_badge_fill_a(false).to_bits());
     }
 }

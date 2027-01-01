@@ -317,7 +317,7 @@ pub fn prepare_qoder_chat_body(
         .or_else(|| clean.get("max_completion_tokens"))
         .and_then(Value::as_i64)
         .filter(|v| *v > 0)
-        .map(|v| v.min(QODER_MAX_OUTPUT_TOKENS))
+        .map(v658_qoder_max_tokens_cap)
         .unwrap_or(QODER_MAX_OUTPUT_TOKENS);
 
     let text_of_content = |c: &Value| -> String {
@@ -825,6 +825,14 @@ fn expires_in_unix(e: &Value, now: u64) -> Option<u64> {
 fn v586_duration_secs(raw: u64) -> u64 {
     let secs = if raw > 10_000_000 { raw / 1000 } else { raw };
     secs.min(100 * 365 * 24 * 3600)
+}
+
+/// v0.2.658：Qoder 请求 `max_tokens` 上限钳位（纯函数）—— `v.min(QODER_MAX_OUTPUT_TOKENS)`。
+///
+/// 与旧内联 `.map(|v| v.min(QODER_MAX_OUTPUT_TOKENS))` 逐值一致（调用前已过滤为正数）：
+/// 小于等于 32_768 原样返回，超过则封顶 32_768；含 `i64::MAX` 亦封顶，无算术溢出。
+pub fn v658_qoder_max_tokens_cap(v: i64) -> i64 {
+    v.min(QODER_MAX_OUTPUT_TOKENS)
 }
 
 #[derive(Clone, Debug)]
@@ -2477,5 +2485,84 @@ mod qoder_err_tests {
         // 归零组数经 Python 逐组实算核对：81 组中 41 组饱和归零、40 组为正。
         assert_eq!(zeroed, 41);
         assert_eq!(cases - zeroed, 40);
+    }
+
+    // ---------- v0.2.658：v658_qoder_max_tokens_cap（v.min(QODER_MAX_OUTPUT_TOKENS)） ----------
+    #[test]
+    fn v658_qoder_max_tokens_cap_matches_inline_min() {
+        let vals = [
+            i64::MIN,
+            -1,
+            0,
+            1,
+            1024,
+            32_767,
+            32_768,
+            32_769,
+            65_536,
+            131_072,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let mut capped = 0usize;
+        let mut same = 0usize;
+        for v in vals {
+            let old = v.min(QODER_MAX_OUTPUT_TOKENS);
+            assert_eq!(v658_qoder_max_tokens_cap(v), old, "v={v}");
+            if old != v {
+                capped += 1;
+            } else {
+                same += 1;
+            }
+        }
+        // Python 逐值实算：12 个样本中 32769/65536/131072/i64::MAX-1/i64::MAX 共 5 个被封顶到 32768，
+        // 其余 7 个（含负值与 i64::MIN）原样返回。
+        assert_eq!(vals.len(), 12);
+        assert_eq!(capped, 5);
+        assert_eq!(same, 7);
+        assert_eq!(QODER_MAX_OUTPUT_TOKENS, 32_768);
+        // 与旧内联链 `.filter(|v| *v > 0).map(|v| v.min(QODER_MAX_OUTPUT_TOKENS)).unwrap_or(...)` 逐值一致。
+        let samples: [Option<i64>; 7] = [
+            None,
+            Some(0),
+            Some(-5),
+            Some(1),
+            Some(32_768),
+            Some(32_769),
+            Some(i64::MAX),
+        ];
+        let mut positive = 0usize;
+        let mut resolved = 0usize;
+        for s in samples {
+            let old = s
+                .filter(|v| *v > 0)
+                .map(|v| v.min(QODER_MAX_OUTPUT_TOKENS))
+                .unwrap_or(QODER_MAX_OUTPUT_TOKENS);
+            let new = s
+                .filter(|v| *v > 0)
+                .map(v658_qoder_max_tokens_cap)
+                .unwrap_or(QODER_MAX_OUTPUT_TOKENS);
+            assert_eq!(new, old);
+            if s.is_some_and(|v| v > 0) {
+                positive += 1;
+            }
+            if s == Some(32_768) {
+                resolved += 1;
+            }
+        }
+        assert_eq!(positive, 4);
+        assert_eq!(resolved, 1);
+        assert_eq!(v658_qoder_max_tokens_cap(32_769), 32_768);
+        assert_eq!(v658_qoder_max_tokens_cap(i64::MAX), 32_768);
+        assert_eq!(v658_qoder_max_tokens_cap(i64::MIN), i64::MIN);
+        // json 数值放进对象里取字段。
+        let obj = json!({
+            "small": v658_qoder_max_tokens_cap(1024),
+            "exact": v658_qoder_max_tokens_cap(32_768),
+            "big": v658_qoder_max_tokens_cap(i64::MAX),
+        });
+        assert_eq!(obj["small"].as_i64(), Some(1024));
+        assert_eq!(obj["exact"].as_i64(), Some(32_768));
+        assert_eq!(obj["big"].as_i64(), Some(32_768));
     }
 }

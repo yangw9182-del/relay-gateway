@@ -188,7 +188,7 @@ pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Resul
         .spawn()
         .map_err(|e| format!("拉起 codearts CLI 失败：{e}"))?;
     let pid = child.id();
-    let timeout = Duration::from_secs(timeout_secs.max(10));
+    let timeout = Duration::from_secs(v658_bridge_timeout_secs(timeout_secs));
     let done = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
     let done_w = done.clone();
@@ -278,6 +278,14 @@ fn v584_completion_tokens(chars: usize) -> u64 {
 /// 常规输入直接相加；和溢出 u64 时饱和到 `u64::MAX`，不回绕。
 fn v646_chat_total_tokens(prompt_tok: u64, comp_tok: u64) -> u64 {
     prompt_tok.saturating_add(comp_tok)
+}
+
+/// v0.2.658：codearts CLI 看门狗超时秒数下限（纯函数）—— `timeout_secs.max(10)`。
+///
+/// 与旧内联式 `Duration::from_secs(timeout_secs.max(10))` 逐值一致：
+/// 0..=9 抬到 10；10 及以上（含 `u64::MAX`）原样返回。纯整数比较，无算术溢出。
+pub fn v658_bridge_timeout_secs(timeout_secs: u64) -> u64 {
+    timeout_secs.max(10)
 }
 
 pub fn chat_response_json(model: &str, text: &str) -> Value {
@@ -518,5 +526,63 @@ mod tests {
         assert_eq!(v["usage"]["prompt_tokens"], 16);
         assert_eq!(v["usage"]["completion_tokens"], 1);
         assert_eq!(v["usage"]["total_tokens"], 17);
+    }
+
+    // ---------- v0.2.658：v658_bridge_timeout_secs（timeout_secs.max(10)） ----------
+    #[test]
+    fn v658_bridge_timeout_secs_matches_inline_max10() {
+        let vals = [
+            0u64,
+            1,
+            5,
+            9,
+            10,
+            11,
+            30,
+            120,
+            900,
+            9_007_199_254_740_991,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut clamped = 0usize;
+        let mut unchanged = 0usize;
+        for v in vals {
+            let old = v.max(10);
+            assert_eq!(v658_bridge_timeout_secs(v), old, "v={v}");
+            assert_eq!(v658_bridge_timeout_secs(v), old.max(10), "v={v}");
+            if old != v {
+                clamped += 1;
+            } else {
+                unchanged += 1;
+            }
+        }
+        // Python 逐值实算：12 个样本中 0/1/5/9 共 4 个被抬到 10，其余 8 个原样（含 u64::MAX）。
+        assert_eq!(vals.len(), 12);
+        assert_eq!(clamped, 4);
+        assert_eq!(unchanged, 8);
+        // 单点边界：9 → 10、10 → 10、11 → 11、u64::MAX 不回绕。
+        assert_eq!(v658_bridge_timeout_secs(9), 10);
+        assert_eq!(v658_bridge_timeout_secs(10), 10);
+        assert_eq!(v658_bridge_timeout_secs(11), 11);
+        assert_eq!(v658_bridge_timeout_secs(u64::MAX), u64::MAX);
+        // 与 Duration::from_secs 组合同旧内联。
+        assert_eq!(
+            std::time::Duration::from_secs(v658_bridge_timeout_secs(3)),
+            std::time::Duration::from_secs((3u64).max(10))
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(v658_bridge_timeout_secs(45)),
+            std::time::Duration::from_secs((45u64).max(10))
+        );
+        // json 数值放进对象里取字段。
+        let obj = serde_json::json!({
+            "low": v658_bridge_timeout_secs(0),
+            "mid": v658_bridge_timeout_secs(10),
+            "high": v658_bridge_timeout_secs(u64::MAX),
+        });
+        assert_eq!(obj["low"].as_u64(), Some(10));
+        assert_eq!(obj["mid"].as_u64(), Some(10));
+        assert_eq!(obj["high"].as_u64(), Some(u64::MAX));
     }
 }

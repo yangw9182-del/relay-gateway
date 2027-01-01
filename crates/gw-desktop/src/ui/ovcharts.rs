@@ -1,4 +1,7 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.658：图表第一百六十二轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 柱条宽度系数 / 网格步长 / 峰值标记宽 / 点步长 / 卡片内圆角 / 边缘渐隐宽抽成纯函数 v658_ov_bar_width_k / v658_ov_grid_step_px / v658_ov_peak_marker_w / v658_ov_point_stride / v658_ov_card_inner_r_px / v658_ov_edge_fade_w_px（均为纯常量/纯计算，调用点：无）；
+//! - 新增测试 6 个 v658_ov_bar_width_k_matrix / v658_ov_grid_step_px_bounds / v658_ov_peak_marker_w_bounds / v658_ov_point_stride_steps / v658_ov_card_inner_r_px_bounds / v658_ov_edge_fade_w_px_bounds，覆盖深浅主题、窄宽分支与位型；测试数 216 -> 222。
 //! v0.2.648：图表第一百五十二轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 条形图悬停行淡染底行色透明度 / 峰值行端点白描边透明度抽成纯函数 v648_hbar_hover_tint_a / v648_hbar_peak_outline_a（hbar 各 1 处，共 2 处调用点）；
 //! - 单线面积图底边渐隐墨色透明度 / 峰值柱顶边高光白透明度抽成纯函数 v648_area_base_fade_a / v648_vbar_peak_top_hl_a（line_chart / vbar 各 1 处，共 2 处调用点）；
@@ -6689,6 +6692,83 @@ pub fn v657_ov_edge_fade_a(dark: bool) -> f32 {
     if dark { 0.65f32 } else { 0.40f32 }
 }
 
+/// v0.2.658: chart bar width weight for dark/light themes and narrow width (dark narrow 0.56f32 / dark wide 0.68f32,
+/// light narrow 0.44f32 / light wide 0.54f32) -- call site: none (bar width knob); test: v658_ov_bar_width_k_matrix.
+pub fn v658_ov_bar_width_k(dark: bool, narrow: bool) -> f32 {
+    match (dark, narrow) {
+        (true, true) => 0.56f32,
+        (true, false) => 0.68f32,
+        (false, true) => 0.44f32,
+        (false, false) => 0.54f32,
+    }
+}
+/// v0.2.658: chart grid step in px from view height (25% of height, clamp 12..=48) --
+/// non-finite or height <= 0 falls back to 16.0f32; call site: none (grid step knob);
+/// test: v658_ov_grid_step_px_bounds.
+pub fn v658_ov_grid_step_px(h: f32) -> f32 {
+    if !h.is_finite() || h <= 0.0f32 {
+        return 16.0f32;
+    }
+    let raw = h * 0.25f32;
+    if !raw.is_finite() {
+        return 16.0f32;
+    }
+    raw.clamp(12.0f32, 48.0f32)
+}
+/// v0.2.658: peak marker width in px from bar width (dark 0.38f32 / light 0.32f32 weight, clamp 1.5..=9.0) --
+/// non-finite or bar width <= 0 falls back to 2.0f32; call site: none (peak knob);
+/// test: v658_ov_peak_marker_w_bounds.
+pub fn v658_ov_peak_marker_w(bar_w: f32, dark: bool) -> f32 {
+    if !bar_w.is_finite() || bar_w <= 0.0f32 {
+        return 2.0f32;
+    }
+    let k = if dark { 0.38f32 } else { 0.32f32 };
+    let raw = bar_w * k;
+    if !raw.is_finite() {
+        return 2.0f32;
+    }
+    raw.clamp(1.5f32, 9.0f32)
+}
+/// v0.2.658: line point stride from point count (count / 24 clamped to 1..=64) --
+/// call site: none (point density knob); test: v658_ov_point_stride_steps.
+pub fn v658_ov_point_stride(points: usize) -> usize {
+    let s = points / 24;
+    if s < 1 {
+        1
+    } else if s > 64 {
+        64
+    } else {
+        s
+    }
+}
+/// v0.2.658: overview card inner corner radius in px from outer radius (radius - 1.5px, clamp 1.5..=10.5) --
+/// non-finite or radius <= 0 falls back to 2.5f32; call site: none (card inset knob);
+/// test: v658_ov_card_inner_r_px_bounds.
+pub fn v658_ov_card_inner_r_px(r: f32) -> f32 {
+    if !r.is_finite() || r <= 0.0f32 {
+        return 2.5f32;
+    }
+    let raw = r - 1.5f32;
+    if !raw.is_finite() {
+        return 2.5f32;
+    }
+    raw.clamp(1.5f32, 10.5f32)
+}
+/// v0.2.658: narrow overview edge fade width in px from view width (dark 0.12f32 / light 0.09f32 weight,
+/// clamp 6..=28) -- non-finite or width <= 0 falls back to 8.0f32; call site: none (edge fade width knob);
+/// test: v658_ov_edge_fade_w_px_bounds.
+pub fn v658_ov_edge_fade_w_px(w: f32, dark: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 8.0f32;
+    }
+    let k = if dark { 0.12f32 } else { 0.09f32 };
+    let raw = w * k;
+    if !raw.is_finite() {
+        return 8.0f32;
+    }
+    raw.clamp(6.0f32, 28.0f32)
+}
+
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -13257,5 +13337,109 @@ mod tests {
     fn v657_ov_edge_fade_a_contrast() {
         assert_eq!(v657_ov_edge_fade_a(true).to_bits(), 0x3f266666u32);
         assert_eq!(v657_ov_edge_fade_a(false).to_bits(), 0x3ecccccdu32);
+    }
+    #[test]
+    fn v658_ov_bar_width_k_matrix() {
+        assert_eq!(v658_ov_bar_width_k(true, true).to_bits(), 0x3f0f5c29u32);
+        assert_eq!(v658_ov_bar_width_k(true, false).to_bits(), 0x3f2e147bu32);
+        assert_eq!(v658_ov_bar_width_k(false, true).to_bits(), 0x3ee147aeu32);
+        assert_eq!(v658_ov_bar_width_k(false, false).to_bits(), 0x3f0a3d71u32);
+        assert_eq!(v658_ov_bar_width_k(true, true).to_bits(), v658_ov_bar_width_k(true, true).to_bits());
+    }
+    #[test]
+    fn v658_ov_grid_step_px_bounds() {
+        assert_eq!(v658_ov_grid_step_px(f32::NAN).to_bits(), 0x41800000u32);
+        assert_eq!(v658_ov_grid_step_px(f32::INFINITY).to_bits(), 0x41800000u32);
+        assert_eq!(v658_ov_grid_step_px(f32::NEG_INFINITY).to_bits(), 0x41800000u32);
+        assert_eq!(v658_ov_grid_step_px(0.0f32).to_bits(), 0x41800000u32);
+        assert_eq!(v658_ov_grid_step_px(-8.0f32).to_bits(), 0x41800000u32);
+        assert_eq!(v658_ov_grid_step_px(1.0f32).to_bits(), 0x41400000u32);
+        assert_eq!(v658_ov_grid_step_px(32.0f32).to_bits(), 0x41400000u32);
+        assert_eq!(v658_ov_grid_step_px(48.0f32).to_bits(), 0x41400000u32);
+        assert_eq!(v658_ov_grid_step_px(49.0f32).to_bits(), 0x41440000u32);
+        assert_eq!(v658_ov_grid_step_px(60.0f32).to_bits(), 0x41700000u32);
+        assert_eq!(v658_ov_grid_step_px(120.0f32).to_bits(), 0x41f00000u32);
+        assert_eq!(v658_ov_grid_step_px(160.0f32).to_bits(), 0x42200000u32);
+        assert_eq!(v658_ov_grid_step_px(192.0f32).to_bits(), 0x42400000u32);
+        assert_eq!(v658_ov_grid_step_px(200.0f32).to_bits(), 0x42400000u32);
+        assert_eq!(v658_ov_grid_step_px(f32::MAX).to_bits(), 0x42400000u32);
+    }
+    #[test]
+    fn v658_ov_peak_marker_w_bounds() {
+        assert_eq!(v658_ov_peak_marker_w(f32::NAN, true).to_bits(), 0x40000000u32);
+        assert_eq!(v658_ov_peak_marker_w(f32::INFINITY, true).to_bits(), 0x40000000u32);
+        assert_eq!(v658_ov_peak_marker_w(f32::NEG_INFINITY, false).to_bits(), 0x40000000u32);
+        assert_eq!(v658_ov_peak_marker_w(0.0f32, true).to_bits(), 0x40000000u32);
+        assert_eq!(v658_ov_peak_marker_w(-3.0f32, false).to_bits(), 0x40000000u32);
+        assert_eq!(v658_ov_peak_marker_w(1.0f32, true).to_bits(), 0x3fc00000u32);
+        assert_eq!(v658_ov_peak_marker_w(4.0f32, true).to_bits(), 0x3fc28f5cu32);
+        assert_eq!(v658_ov_peak_marker_w(4.0f32, false).to_bits(), 0x3fc00000u32);
+        assert_eq!(v658_ov_peak_marker_w(6.0f32, true).to_bits(), 0x4011eb85u32);
+        assert_eq!(v658_ov_peak_marker_w(6.0f32, false).to_bits(), 0x3ff5c28fu32);
+        assert_eq!(v658_ov_peak_marker_w(10.0f32, true).to_bits(), 0x40733333u32);
+        assert_eq!(v658_ov_peak_marker_w(10.0f32, false).to_bits(), 0x404cccccu32);
+        assert_eq!(v658_ov_peak_marker_w(20.0f32, true).to_bits(), 0x40f33333u32);
+        assert_eq!(v658_ov_peak_marker_w(25.0f32, true).to_bits(), 0x41100000u32);
+        assert_eq!(v658_ov_peak_marker_w(30.0f32, false).to_bits(), 0x41100000u32);
+        assert_eq!(v658_ov_peak_marker_w(f32::MAX, true).to_bits(), 0x41100000u32);
+        assert_eq!(v658_ov_peak_marker_w(f32::MAX, false).to_bits(), 0x41100000u32);
+    }
+    #[test]
+    fn v658_ov_point_stride_steps() {
+        assert_eq!(v658_ov_point_stride(0usize), 1usize);
+        assert_eq!(v658_ov_point_stride(1usize), 1usize);
+        assert_eq!(v658_ov_point_stride(23usize), 1usize);
+        assert_eq!(v658_ov_point_stride(24usize), 1usize);
+        assert_eq!(v658_ov_point_stride(25usize), 1usize);
+        assert_eq!(v658_ov_point_stride(47usize), 1usize);
+        assert_eq!(v658_ov_point_stride(48usize), 2usize);
+        assert_eq!(v658_ov_point_stride(71usize), 2usize);
+        assert_eq!(v658_ov_point_stride(72usize), 3usize);
+        assert_eq!(v658_ov_point_stride(240usize), 10usize);
+        assert_eq!(v658_ov_point_stride(1535usize), 63usize);
+        assert_eq!(v658_ov_point_stride(1536usize), 64usize);
+        assert_eq!(v658_ov_point_stride(1537usize), 64usize);
+        assert_eq!(v658_ov_point_stride(1560usize), 64usize);
+        assert_eq!(v658_ov_point_stride(usize::MAX), 64usize);
+    }
+    #[test]
+    fn v658_ov_card_inner_r_px_bounds() {
+        assert_eq!(v658_ov_card_inner_r_px(f32::NAN).to_bits(), 0x40200000u32);
+        assert_eq!(v658_ov_card_inner_r_px(f32::INFINITY).to_bits(), 0x40200000u32);
+        assert_eq!(v658_ov_card_inner_r_px(f32::NEG_INFINITY).to_bits(), 0x40200000u32);
+        assert_eq!(v658_ov_card_inner_r_px(0.0f32).to_bits(), 0x40200000u32);
+        assert_eq!(v658_ov_card_inner_r_px(-2.0f32).to_bits(), 0x40200000u32);
+        assert_eq!(v658_ov_card_inner_r_px(1.0f32).to_bits(), 0x3fc00000u32);
+        assert_eq!(v658_ov_card_inner_r_px(1.5f32).to_bits(), 0x3fc00000u32);
+        assert_eq!(v658_ov_card_inner_r_px(2.0f32).to_bits(), 0x3fc00000u32);
+        assert_eq!(v658_ov_card_inner_r_px(3.0f32).to_bits(), 0x3fc00000u32);
+        assert_eq!(v658_ov_card_inner_r_px(4.0f32).to_bits(), 0x40200000u32);
+        assert_eq!(v658_ov_card_inner_r_px(6.0f32).to_bits(), 0x40900000u32);
+        assert_eq!(v658_ov_card_inner_r_px(10.0f32).to_bits(), 0x41080000u32);
+        assert_eq!(v658_ov_card_inner_r_px(12.0f32).to_bits(), 0x41280000u32);
+        assert_eq!(v658_ov_card_inner_r_px(14.0f32).to_bits(), 0x41280000u32);
+        assert_eq!(v658_ov_card_inner_r_px(f32::MAX).to_bits(), 0x41280000u32);
+    }
+    #[test]
+    fn v658_ov_edge_fade_w_px_bounds() {
+        assert_eq!(v658_ov_edge_fade_w_px(f32::NAN, true).to_bits(), 0x41000000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(f32::INFINITY, true).to_bits(), 0x41000000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(f32::NEG_INFINITY, false).to_bits(), 0x41000000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(0.0f32, true).to_bits(), 0x41000000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(-4.0f32, false).to_bits(), 0x41000000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(30.0f32, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(30.0f32, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(50.0f32, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(60.0f32, true).to_bits(), 0x40e66666u32);
+        assert_eq!(v658_ov_edge_fade_w_px(60.0f32, false).to_bits(), 0x40c00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(100.0f32, true).to_bits(), 0x41400000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(100.0f32, false).to_bits(), 0x41100000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(200.0f32, true).to_bits(), 0x41c00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(200.0f32, false).to_bits(), 0x41900000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(230.0f32, true).to_bits(), 0x41dcccccu32);
+        assert_eq!(v658_ov_edge_fade_w_px(240.0f32, true).to_bits(), 0x41e00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(240.0f32, false).to_bits(), 0x41accccdu32);
+        assert_eq!(v658_ov_edge_fade_w_px(400.0f32, false).to_bits(), 0x41e00000u32);
+        assert_eq!(v658_ov_edge_fade_w_px(f32::MAX, true).to_bits(), 0x41e00000u32);
     }
 }

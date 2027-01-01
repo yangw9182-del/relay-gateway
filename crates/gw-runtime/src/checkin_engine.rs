@@ -751,7 +751,7 @@ impl EngineCtx {
         pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         // 把总条数从 `data.len()` 压到 3500。keep 在 data 里，候选数 = data.len()-1，
         // 最多删到只剩 keep 为止（take 自动截断），故不会删掉 keep。
-        let drop_n = data.len().saturating_sub(3500);
+        let drop_n = v658_route_drop_count(data.len());
         let mut removed = 0usize;
         for (k, _) in pairs.into_iter().take(drop_n) {
             if data.remove(&k).is_some() {
@@ -2901,6 +2901,14 @@ impl EngineCtx {
     }
 }
 
+/// v0.2.658：路由表超限裁剪时需删除的条数（纯函数）—— `len.saturating_sub(3500)`。
+///
+/// 与 `trim_route_data` 内旧内联式 `data.len().saturating_sub(3500)` 全 `usize` 域逐位一致：
+/// `len <= 3500` 返回 0（`len == 3500` 恰为 0），超出返回 `len - 3500`，饱和减不会下溢。
+pub fn v658_route_drop_count(len: usize) -> usize {
+    len.saturating_sub(3500)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3406,5 +3414,56 @@ mod tests {
         });
         assert_eq!(obj["fake"].as_bool(), Some(true));
         assert_eq!(obj["real"].as_bool(), Some(false));
+    }
+
+    // ---------- v0.2.658：v658_route_drop_count（len.saturating_sub(3500)） ----------
+    #[test]
+    fn v658_route_drop_count_matches_inline_saturating_sub() {
+        let vals = [
+            0usize,
+            1,
+            100,
+            3499,
+            3500,
+            3501,
+            4000,
+            4001,
+            10_000,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let mut zero = 0usize;
+        let mut pos = 0usize;
+        for v in vals {
+            let old = v.saturating_sub(3500);
+            assert_eq!(v658_route_drop_count(v), old, "v={v}");
+            if v658_route_drop_count(v) == 0 {
+                zero += 1;
+            } else {
+                pos += 1;
+            }
+        }
+        // Python 逐值实算：11 个样本中 0..=3500 共 5 个返回 0，其余 6 个为正的 len-3500。
+        assert_eq!(vals.len(), 11);
+        assert_eq!(zero, 5);
+        assert_eq!(pos, 6);
+        // 边界：3500 恰为 0，3501 → 1，u64 末值饱和减结果与旧式一致。
+        assert_eq!(v658_route_drop_count(0), 0);
+        assert_eq!(v658_route_drop_count(3500), 0);
+        assert_eq!(v658_route_drop_count(3501), 1);
+        assert_eq!(v658_route_drop_count(4001), 501);
+        assert_eq!(v658_route_drop_count(usize::MAX), usize::MAX - 3500);
+        // 与旧内联在 trim 场景的数值对齐：4001 条 → 删 501 剩 3500 条；3500 条 → 删 0 条。
+        assert_eq!(4001usize - v658_route_drop_count(4001), 3500);
+        assert_eq!(3500usize - v658_route_drop_count(3500), 3500);
+        // json 数值放进对象里取字段。
+        let obj = json!({
+            "exact": v658_route_drop_count(3500),
+            "over": v658_route_drop_count(4001),
+            "huge": v658_route_drop_count(usize::MAX),
+        });
+        assert_eq!(obj["exact"].as_u64(), Some(0));
+        assert_eq!(obj["over"].as_u64(), Some(501));
+        assert!(obj["huge"].is_u64());
     }
 }

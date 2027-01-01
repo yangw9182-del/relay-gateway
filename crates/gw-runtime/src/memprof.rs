@@ -37,6 +37,14 @@ fn v595_realloc_delta(old_size: usize, new_size: usize) -> (usize, usize) {
     }
 }
 
+/// v0.2.658：`realloc` 字节账走增长分支的判定（纯函数）。
+///
+/// 等价于旧内联 `if new >= l.size()`：`new_size >= old_size` 返回 `true`（含等长，等长时增量 0，
+/// 与旧式走 `fetch_add(0)` 分支一致），否则返回 `false`（收缩分支）；全 `usize` 域纯比较、无算术。
+pub fn v658_realloc_grows(old_size: usize, new_size: usize) -> bool {
+    new_size >= old_size
+}
+
 pub fn cur() -> usize {
     CUR.load(Ordering::Relaxed)
 }
@@ -74,12 +82,11 @@ unsafe impl std::alloc::GlobalAlloc for Count {
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
         let q = unsafe { std::alloc::System.realloc(p, l, new) };
         if !q.is_null() {
-            if new >= l.size() {
-                let (add, _) = v595_realloc_delta(l.size(), new);
+            let (add, sub) = v595_realloc_delta(l.size(), new);
+            if v658_realloc_grows(l.size(), new) {
                 let n = CUR.fetch_add(add, Ordering::Relaxed) + add;
                 PEAK.fetch_max(n, Ordering::Relaxed);
             } else {
-                let (_, sub) = v595_realloc_delta(l.size(), new);
                 CUR.fetch_sub(sub, Ordering::Relaxed);
             }
         }
@@ -157,5 +164,57 @@ mod tests {
         let obj = serde_json::json!({ "add": delta.0, "sub": delta.1 });
         assert_eq!(obj["add"].as_u64(), Some(48));
         assert_eq!(obj["sub"].as_u64(), Some(0));
+    }
+
+    // ---------- v0.2.658：v658_realloc_grows（new >= old 分支判定） ----------
+    #[test]
+    fn v658_realloc_grows_matches_inline_ge() {
+        let pairs = [
+            (0usize, 0usize),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (16, 64),
+            (64, 16),
+            (1024, 4096),
+            (4096, 1024),
+            (usize::MAX, usize::MAX),
+            (usize::MAX, 0),
+            (0, usize::MAX),
+        ];
+        let mut grow = 0usize;
+        let mut shrink = 0usize;
+        for (old, new) in pairs {
+            let legacy = new >= old;
+            assert_eq!(v658_realloc_grows(old, new), legacy, "old={old} new={new}");
+            let (add, sub) = v595_realloc_delta(old, new);
+            // 增长/等长分支只用 add，收缩分支只用 sub；与旧内联分支取值逐值一致。
+            if v658_realloc_grows(old, new) {
+                assert!(sub == 0, "old={old} new={new}");
+                grow += 1;
+            } else {
+                assert!(add == 0, "old={old} new={new}");
+                shrink += 1;
+            }
+        }
+        // Python 逐值实算：11 对样本中 7 对走增长/等长分支，4 对走收缩分支。
+        assert_eq!(pairs.len(), 11);
+        assert_eq!(grow, 7);
+        assert_eq!(shrink, 4);
+        // 等长边界：走增长分支（增量 0），与旧 `new >= l.size()` 一致。
+        assert!(v658_realloc_grows(0, 0));
+        assert!(v658_realloc_grows(32, 32));
+        assert!(v658_realloc_grows(usize::MAX, usize::MAX));
+        assert!(!v658_realloc_grows(1, 0));
+        assert!(v658_realloc_grows(0, usize::MAX));
+        // json 布尔放进对象里取字段。
+        let obj = serde_json::json!({
+            "same": v658_realloc_grows(64, 64),
+            "up": v658_realloc_grows(16, 64),
+            "down": v658_realloc_grows(64, 16),
+        });
+        assert_eq!(obj["same"].as_bool(), Some(true));
+        assert_eq!(obj["up"].as_bool(), Some(true));
+        assert_eq!(obj["down"].as_bool(), Some(false));
     }
 }
