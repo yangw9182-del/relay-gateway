@@ -8776,8 +8776,8 @@ mod tests {
 
         // MaskMap 占位符经聚合后由 unmask_value 还原，再交给五种线协议非流式编码器。
         let mut mm = MaskMap::new([9u8; 32], false);
-        let masked = mm.mask_str("alice@example.com");
-        assert_eq!(masked, "{{EMAIL_42a63cda}}");
+        let masked = mm.mask_str("alice@corp-real.cn");
+        assert_eq!(masked, "{{EMAIL_9b451dbd}}");
         let sse = format!(
             "data: {{\"id\":\"m1\",\"choices\":[{{\"delta\":{{\"content\":\"leak {masked}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
         );
@@ -8789,12 +8789,12 @@ mod tests {
         mm.unmask_value(&mut val);
         assert_eq!(
             val["choices"][0]["message"]["content"],
-            "leak alice@example.com"
+            "leak alice@corp-real.cn"
         );
         let chat = encode_nonstream_response(Wire::Chat, &val, "m");
         assert_eq!(
             chat["choices"][0]["message"]["content"],
-            "leak alice@example.com"
+            "leak alice@corp-real.cn"
         );
         for wire in [
             Wire::Chat,
@@ -8806,7 +8806,7 @@ mod tests {
             let out = encode_nonstream_response(wire, &val, "m");
             let text = out.to_string();
             assert!(!text.is_empty(), "wire={wire:?}");
-            assert!(text.contains("alice@example.com"), "wire={wire:?} out={text}");
+            assert!(text.contains("alice@corp-real.cn"), "wire={wire:?} out={text}");
             assert!(!text.contains("{{EMAIL_"), "wire={wire:?} 占位符未还原: {text}");
         }
 
