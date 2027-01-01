@@ -260,7 +260,7 @@ impl KeyStore {
     /// v0.2.651：`create` 里的子 Key 展示名归一 —— 把旧内联表达式
     /// `if name.trim().is_empty() { "sub-key".to_string() } else { name.trim().to_string() }`
     /// 抽成纯函数。返回去首尾空白后的名字；空/纯空白回退到 `"sub-key"`。
-    /// 调用点：`KeyStore::create` 内 `let clean_name = v651_clean_subkey_name(&name);`。
+    /// 调用点：`KeyStore::create` 内 `let clean_name = Self::v651_clean_subkey_name(&name);`。
     /// 常规非空名字与原内联式逐字节一致；多字节中文/emoji 按 trim 字符边界处理。
     pub fn v651_clean_subkey_name(name: &str) -> String {
         if name.trim().is_empty() {
@@ -290,7 +290,7 @@ impl KeyStore {
         daily_limit: u64,
         ttl_hours: Option<u64>,
     ) -> anyhow::Result<(SubKeyRecord, String)> {
-        let clean_name = v651_clean_subkey_name(&name);
+        let clean_name = Self::v651_clean_subkey_name(&name);
         let token = gen_subkey_token(&clean_name);
         let now = now_secs();
         let tail: String = token.chars().rev().take(4).collect::<String>().chars().rev().collect();
@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn v651_clean_subkey_name_matches_inline_and_edges() {
-        use super::v651_clean_subkey_name;
+        use super::KeyStore::v651_clean_subkey_name;
         // 空串 / 纯空白回退默认名 "sub-key"。
         assert_eq!(v651_clean_subkey_name(""), "sub-key");
         assert_eq!(v651_clean_subkey_name(" "), "sub-key");
