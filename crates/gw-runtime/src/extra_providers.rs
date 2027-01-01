@@ -61,6 +61,27 @@ fn strip_utf8_bom(raw: &str) -> &str {
     raw.strip_prefix('\u{feff}').unwrap_or(raw)
 }
 
+/// v0.2.666：Qoder / CodeArts OAuth 轮询与刷新统一浏览器 UA。
+pub const V666_OAUTH_BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+/// v0.2.666：OAuth 轮询/刷新通用浏览器请求头（UA / Accept / Origin / Referer / Client-Hints）。
+pub fn v666_oauth_browser_headers(origin: &str, referer: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("user-agent", V666_OAUTH_BROWSER_UA.to_string()),
+        ("accept", "application/json, text/plain, */*".to_string()),
+        ("accept-language", "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
+        ("origin", origin.to_string()),
+        ("referer", referer.to_string()),
+        (
+            "sec-ch-ua",
+            "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"147\"".to_string(),
+        ),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", "\"Windows\"".to_string()),
+    ]
+}
+
 pub fn resolve_qoder_model_key(model: &str) -> (String, String, bool) {
     let norm: String = model
         .chars()
@@ -647,12 +668,15 @@ pub async fn qoder_poll_device_flow(
         crate::trae_auth::url_encode(nonce),
         crate::trae_auth::url_encode(verifier)
     );
-    let resp = client
+    let mut req = client
         .get(&url)
-        .header("User-Agent", "Qoder")
         .header("Cosy-ClientType", QODER_CLIENT_TYPE_API)
         .header("Cosy-Version", QODER_CLIENT_COSY_VERSION)
-        .header("Cosy-MachineId", machine_id)
+        .header("Cosy-MachineId", machine_id);
+    for (k, val) in v666_oauth_browser_headers(QODER_WEB_BASE, &format!("{QODER_WEB_BASE}/")) {
+        req = req.header(k, val);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("Qoder 轮询失败: {e}"))?;
@@ -672,7 +696,8 @@ pub async fn qoder_poll_device_flow(
         .ok_or_else(|| format!("Qoder 响应缺少 token: {v}"))?
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-    let exp = v.get("expires_in").and_then(|e| expires_in_unix(e, qoder_now_unix()));
+    // v0.2.666：统一解析 expires_at / expires_in（原仅 expires_in），上层缺失时回落 3600s。
+    let exp = qoder_exp_from(&v);
     let uid = v.get("user_id").and_then(Value::as_str).map(str::to_string);
     let label = v
         .get("name")
@@ -690,11 +715,15 @@ pub async fn qoder_refresh_with_rt(
 ) -> Result<(String, Option<String>, Option<u64>), String> {
     if refresh_or_pat.trim().starts_with("pt-") {
         let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/exchange");
-        let resp = client
+        let mut req = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", refresh_or_pat.trim()))
             .header("Cosy-ClientType", QODER_CLIENT_TYPE_API)
-            .header("Cosy-MachineId", machine_id)
+            .header("Cosy-MachineId", machine_id);
+        for (k, val) in v666_oauth_browser_headers(QODER_WEB_BASE, &format!("{QODER_WEB_BASE}/")) {
+            req = req.header(k, val);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Qoder PAT 换取令牌失败: {e}"))?;
@@ -707,14 +736,19 @@ pub async fn qoder_refresh_with_rt(
             .and_then(Value::as_str)
             .ok_or_else(|| format!("Qoder PAT 换票失败 ({st}): {v}"))?
             .to_string();
-        let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(86_000));
+        // v0.2.666：上游未给过期时间时保守回落 3600s（旧值 86_000s 过长）。
+        let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
         return Ok((tok, Some(refresh_or_pat.to_string()), Some(exp)));
     }
     let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/refresh");
-    let resp = client
+    let mut req = client
         .post(&url)
         .header("Cosy-ClientType", QODER_CLIENT_TYPE_API)
-        .header("Cosy-MachineId", machine_id)
+        .header("Cosy-MachineId", machine_id);
+    for (k, val) in v666_oauth_browser_headers(QODER_WEB_BASE, &format!("{QODER_WEB_BASE}/")) {
+        req = req.header(k, val);
+    }
+    let resp = req
         .json(&json!({ "refresh_token": refresh_or_pat }))
         .send()
         .await
@@ -730,8 +764,9 @@ pub async fn qoder_refresh_with_rt(
         .ok_or_else(|| format!("Qoder 刷新失败 ({st}): {v}"))?
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-    let exp = qoder_exp_from(&v);
-    Ok((tok, rt, exp))
+    // v0.2.666：刷新响应缺失过期时间时保守回落 3600s，避免 expires_at 永久为空。
+    let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
+    Ok((tok, rt, Some(exp)))
 }
 
 /// v0.2.576：Qoder 过期时间字段归一 —— 先去首尾空白，再仅剥一层前导 UTF-8 BOM，再 trim。
@@ -1128,9 +1163,13 @@ pub async fn codearts_exchange_code(
 ) -> Result<(String, Option<String>, Option<u64>, String), String> {
     let dpop = sign_dpop_es256(dpop_pem, "POST", CODEARTS_STS_TOKEN_ENDPOINT)?;
     let redirect = format!("http://127.0.0.1:{port}/oauth/callback");
-    let resp = client
-        .post(CODEARTS_STS_TOKEN_ENDPOINT)
-        .header("DPoP", dpop)
+    let mut req = client.post(CODEARTS_STS_TOKEN_ENDPOINT).header("DPoP", dpop);
+    for (k, val) in
+        v666_oauth_browser_headers("https://codearts.huaweicloud.com", "https://codearts.huaweicloud.com/")
+    {
+        req = req.header(k, val);
+    }
+    let resp = req
         .form(&[
             ("client_id", CODEARTS_CLIENT_ID),
             ("grant_type", "authorization_code"),
@@ -1150,12 +1189,15 @@ pub async fn codearts_exchange_code(
     let sec = find_first_str(&v, &["security_token", "securityToken"]);
     let rt = find_first_str(&v, &["refresh_token"]);
     // v0.2.528：与 Qoder 同口径解析 expires_in（兼容字符串 / 浮点 / 毫秒，饱和防溢出）。
+    // v0.2.666：上游缺 expires_in 时保守回落 3600s，确保登录完成后 expires_at 必定写入。
+    let now = qoder_now_unix();
     let exp = v
         .get("expires_in")
-        .and_then(|e| expires_in_unix(e, qoder_now_unix()));
+        .and_then(|e| expires_in_unix(e, now))
+        .unwrap_or_else(|| now.saturating_add(3600));
     let packed_tok = json!({"ak": ak, "sk": sk, "security_token": sec.unwrap_or_default()}).to_string();
     let label = find_first_str(&v, &["user_name", "user_id"]).unwrap_or_else(|| "CodeArts OAuth".into());
-    Ok((packed_tok, rt, exp, label))
+    Ok((packed_tok, rt, Some(exp), label))
 }
 
 pub async fn codearts_heartbeat(
@@ -1242,6 +1284,8 @@ const DOUBAO_QUOTA_URL: &str = "https://www.doubao.com/alice/commerce/sale/subsc
 const DOUBAO_CHECKIN_URL: &str = "https://www.doubao.com/alice/ug/campaign/landing/checkin?version_code=20800&language=zh&device_platform=web&aid=497858&real_aid=497858&pc_version=2.33.5&samantha_web=1&web_platform=desktop&use-olympus-account=1";
 
 /// 扫描本机 Doubao Desktop `Cookies` SQLite 表检验 `sessionid` 状态或导入 Cookie。
+/// v0.2.666：支持从 Local State / Cookies 读取明文 sessionid（非 v10/v11 加密值），
+/// 并对数据库占用、SQLite 读取失败、Chromium DPAPI 加密等情况给出可操作的解密/导入提示。
 pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     let Some(local) = dirs::data_local_dir() else {
         return Err("无法定位 LocalAppData 目录".into());
@@ -1250,69 +1294,228 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     if !ud.exists() {
         return Err("未安装或未登录豆包桌面端（缺少 LocalAppData/Doubao/User Data）".into());
     }
-    let mut profile = "Default".to_string();
+    let mut profile: Option<String> = None;
     if let Ok(raw) = std::fs::read_to_string(ud.join("Local State")) {
         if let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
-            if let Some(p) = v.pointer("/profile/last_used").and_then(Value::as_str) {
-                profile = p.to_string();
+            if let Some(p) = v
+                .pointer("/profile/last_used")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                profile = Some(p.to_string());
             }
-            if let Some(uid) = find_first_str(&v, &["user_id", "uid"]) {
-                if let Some(tok) = v.pointer("/profile/info_cache").and_then(|_| find_first_str(&v, &["sessionid"])) {
-                    return Ok(LocalImportedToken {
-                        label: format!("Doubao {uid}"),
-                        access_token: format!("sessionid={tok}"),
-                        refresh_token: None,
-                        expires_at: None,
-                        user_id: Some(uid),
-                        account_id: None,
-                        domain: Some("www.doubao.com".into()),
-                    });
+            if let Some(tok) = find_first_str(&v, &["sessionid"]) {
+                let uid = find_first_str(&v, &["user_id", "uid"]);
+                return Ok(LocalImportedToken {
+                    label: uid
+                        .as_ref()
+                        .map(|u| format!("Doubao {u}"))
+                        .unwrap_or_else(|| "Doubao Desktop".into()),
+                    access_token: format!("sessionid={tok}"),
+                    refresh_token: None,
+                    expires_at: None,
+                    user_id: uid,
+                    account_id: None,
+                    domain: Some("www.doubao.com".into()),
+                });
+            }
+        }
+    }
+    let mut profiles: Vec<String> = Vec::new();
+    if let Some(p) = profile {
+        profiles.push(p);
+    }
+    for p in ["Default", "Profile 1"] {
+        if !profiles.iter().any(|x| x == p) {
+            profiles.push(p.to_string());
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&ud) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if ent.path().is_dir()
+                && !name.starts_with('.')
+                && !profiles.iter().any(|x| x == &name)
+                && ent.path().join("Network").join("Cookies").is_file()
+            {
+                profiles.push(name);
+            }
+        }
+    }
+    let mut saw_db = false;
+    let mut last_hint = String::new();
+    for prof in profiles {
+        let cookie_db = ud.join(&prof).join("Network").join("Cookies");
+        if !cookie_db.is_file() {
+            continue;
+        }
+        saw_db = true;
+        let tmp = std::env::temp_dir().join(format!("rg_doubao_cookies_{}.db", random_hex(4)));
+        if let Err(e) = std::fs::copy(&cookie_db, &tmp) {
+            last_hint = format!(
+                "检测到豆包 Cookies 数据库 ({}) 但复制失败: {e}；可能正被桌面端占用，请完全退出豆包后重试，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`)",
+                cookie_db.display()
+            );
+            continue;
+        }
+        let mut plain: Option<String> = None;
+        let mut count: i64 = 0;
+        let mut read_err: Option<String> = None;
+        match rusqlite::Connection::open_with_flags(
+            &tmp,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            Ok(conn) => {
+                match conn.query_row(
+                    "SELECT count(*) FROM cookies WHERE host_key LIKE '%doubao.com' AND name='sessionid'",
+                    [],
+                    |r| r.get(0),
+                ) {
+                    Ok(c) => count = c,
+                    Err(e) => read_err = Some(e.to_string()),
+                }
+                if count > 0 {
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT value FROM cookies WHERE host_key LIKE '%doubao.com' AND name='sessionid' AND length(value) > 0 LIMIT 1",
+                    ) {
+                        if let Ok(mut rows) = stmt.query([]) {
+                            if let Ok(Some(row)) = rows.next() {
+                                // SQLite 里 value 可能是 TEXT 或 BLOB：用 ValueRef 同时兼容，避免类型不匹配。
+                                if let Ok(raw) = row.get_ref(0) {
+                                    let bytes: Option<&[u8]> = match raw {
+                                        rusqlite::types::ValueRef::Text(b)
+                                        | rusqlite::types::ValueRef::Blob(b) => Some(b),
+                                        _ => None,
+                                    };
+                                    if let Some(bytes) = bytes {
+                                        // Chromium Windows 加密值以 v10/v11 开头；非加密明文可直接导入。
+                                        let encrypted =
+                                            bytes.starts_with(b"v10") || bytes.starts_with(b"v11");
+                                        if !encrypted {
+                                            if let Ok(s) = std::str::from_utf8(bytes) {
+                                                let s = s.trim();
+                                                if !s.is_empty() {
+                                                    plain = Some(s.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            Err(e) => read_err = Some(e.to_string()),
+        }
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(tok) = plain {
+            return Ok(LocalImportedToken {
+                label: "Doubao Desktop".into(),
+                access_token: format!("sessionid={tok}"),
+                refresh_token: None,
+                expires_at: None,
+                user_id: None,
+                account_id: None,
+                domain: Some("www.doubao.com".into()),
+            });
+        }
+        if let Some(e) = read_err {
+            last_hint = format!(
+                "读取豆包 Cookies 数据库 ({}) 失败: {e}；请退出豆包后重试，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`) 或通过内置 MITM 代理自动抓取",
+                cookie_db.display()
+            );
+            continue;
+        }
+        if count > 0 {
+            last_hint = "检测到豆包 Chromium 存在加密 sessionid（Windows DPAPI / Local State os_crypt 无法直接解密）：请退出豆包后从浏览器复制 Cookie 用「手动导入」粘贴 `sessionid=...; sid_guard=...`，或通过内置 MITM 代理自动抓取".into();
+            break;
         }
     }
-    let cookie_db = ud.join(&profile).join("Network").join("Cookies");
-    if cookie_db.exists() {
-        let tmp = std::env::temp_dir().join(format!("rg_doubao_cookies_{}.db", random_hex(4)));
-        if std::fs::copy(&cookie_db, &tmp).is_ok() {
-            let conn = rusqlite::Connection::open_with_flags(
-                &tmp,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            );
-            let count: i64 = conn
-                .ok()
-                .and_then(|c| {
-                    c.query_row(
-                        "SELECT count(*) FROM cookies WHERE host_key LIKE '%doubao.com' AND name='sessionid'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                })
-                .unwrap_or(0);
-            let _ = std::fs::remove_file(&tmp);
-            if count > 0 {
-                return Err("检测到豆包 Chromium 存在加密 sessionid，请用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`) 或通过内置 MITM 代理自动抓取".into());
-            }
-        }
+    if !last_hint.is_empty() {
+        return Err(last_hint);
+    }
+    if saw_db {
+        return Err("检测到豆包 Cookies 数据库但未找到 doubao.com 的 sessionid，请先在豆包桌面端登录，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`)".into());
     }
     Err("未在豆包桌面端检测到已登录的 sessionid，请先登录后导入 Cookie".into())
+}
+
+/// v0.2.666：明文 Cookie 字符串导入助手（供管理接口「粘贴 Cookie 导入」或前端调用）。
+/// 与 `doubao_query_quota` / `doubao_run_checkin` 使用同一 `doubao_cookie_norm` 口径：
+/// 兼容 `Cookie:` 前缀、多行/分号分隔、裸 `sessionid`，并校验空键/空 sessionid。
+pub fn doubao_import_cookie_string(
+    cookie_str: &str,
+    label: Option<&str>,
+) -> Result<LocalImportedToken, String> {
+    let cookie = doubao_cookie_norm(cookie_str)?;
+    let label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Doubao Cookie".to_string());
+    Ok(LocalImportedToken {
+        label,
+        access_token: cookie,
+        refresh_token: None,
+        expires_at: None,
+        user_id: None,
+        account_id: None,
+        domain: Some("www.doubao.com".into()),
+    })
 }
 
 /// 豆包接口响应体上限：签到/额度正常只有几 KB，1 MiB 足够宽裕，防止异常回包撑爆内存。
 const DOUBAO_BODY_LIMIT: usize = 1024 * 1024;
 
 /// v0.2.634：归一豆包 Cookie；空串/纯空白直接拒绝，不再把空值拼成 `sessionid=` 发上游。
-fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
-    let raw = cookie_str.trim();
+/// v0.2.666：支持 `Cookie:` 前缀、多行/分号分隔归一、裸 token 补 `sessionid=`，
+/// 并拒绝缺 `=` 的脏片段、空 Cookie 名与空 `sessionid` 值。
+pub fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
+    let mut raw = cookie_str.trim();
+    // 用 `get(..7)` 保证多字节字符开头时不会在非字符边界切片 panic。
+    if raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
+        raw = raw[7..].trim();
+    }
     if raw.is_empty() {
         return Err("豆包 Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）或先用本机导入".into());
     }
-    Ok(if raw.contains('=') {
-        raw.to_string()
-    } else {
-        format!("sessionid={raw}")
-    })
+    if !raw.contains('=') {
+        if raw.chars().any(|c| c == ';' || c == '\n' || c == '\r' || c.is_whitespace()) {
+            return Err("豆包 Cookie 格式不正确：应为 `sessionid=...; sid_guard=...`，或直接粘贴纯 sessionid".into());
+        }
+        return Ok(format!("sessionid={raw}"));
+    }
+    let mut pairs: Vec<String> = Vec::new();
+    for seg in raw.split(|c| c == ';' || c == '\n' || c == '\r') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let Some((k, val)) = seg.split_once('=') else {
+            return Err(format!(
+                "豆包 Cookie 格式不正确（片段缺少 `=`）: {}",
+                seg.chars().take(40).collect::<String>()
+            ));
+        };
+        let k = k.trim();
+        let val = val.trim();
+        if k.is_empty() {
+            return Err("豆包 Cookie 格式不正确：存在空 Cookie 名（应形如 `sessionid=...`）".into());
+        }
+        if k.eq_ignore_ascii_case("sessionid") && val.is_empty() {
+            return Err(
+                "豆包 Cookie 的 sessionid 为空，请重新复制浏览器 Cookie（`sessionid=...; sid_guard=...`）"
+                    .into(),
+            );
+        }
+        pairs.push(format!("{k}={val}"));
+    }
+    if pairs.is_empty() {
+        return Err("豆包 Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）或先用本机导入".into());
+    }
+    Ok(pairs.join("; "))
 }
 
 pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Value, String> {
@@ -2564,5 +2767,85 @@ mod qoder_err_tests {
         assert_eq!(obj["small"].as_i64(), Some(1024));
         assert_eq!(obj["exact"].as_i64(), Some(32_768));
         assert_eq!(obj["big"].as_i64(), Some(32_768));
+    }
+
+    // ---- v0.2.666：豆包 Cookie 归一/明文导入助手 + OAuth 统一浏览器请求头 ----
+    #[test]
+    fn v666_doubao_cookie_norm_handles_prefix_newlines_bare_token_and_errors() {
+        // Cookie: 前缀 + 多行/分号 → 去前缀、逐段 trim 后用 "; " 重连。
+        assert_eq!(
+            doubao_cookie_norm("Cookie: sessionid=abc; sid_guard=xyz\n; foo=bar").unwrap(),
+            "sessionid=abc; sid_guard=xyz; foo=bar"
+        );
+        // 小写 cookie: 前缀、CRLF、制表符/多空格。
+        assert_eq!(
+            doubao_cookie_norm("  cookie:\r\n sessionid=abc \r\n sid_guard=x y \r\n").unwrap(),
+            "sessionid=abc; sid_guard=x y"
+        );
+        // 裸 token（无 '=' 且无空白）→ 补 sessionid=。
+        assert_eq!(doubao_cookie_norm("  abc123  ").unwrap(), "sessionid=abc123");
+        // 常规 "k=v; k2=v2" 去首尾空白、段内空白保留在值里。
+        assert_eq!(
+            doubao_cookie_norm(" sessionid=abc ; sid_guard=xyz ").unwrap(),
+            "sessionid=abc; sid_guard=xyz"
+        );
+        // 空值/脏片段/空 Cookie 名/sessionid 空值 → 明确错误，不发送 sessionid= 空值。
+        for bad in [
+            "",
+            "   ",
+            "cookie:   ",
+            "=abc",
+            "sessionid=",
+            "sessionid=abc\nno-equals-here",
+            "abc def",
+            "; ;",
+        ] {
+            assert!(doubao_cookie_norm(bad).is_err(), "bad={bad:?}");
+        }
+        let empty_sid = doubao_cookie_norm("sessionid= ; sid_guard=x").unwrap_err();
+        assert!(empty_sid.contains("sessionid") && empty_sid.contains("为空"), "{empty_sid}");
+    }
+
+    #[test]
+    fn v666_doubao_import_cookie_string_builds_local_imported_token() {
+        let t = doubao_import_cookie_string("Cookie: sessionid=abc; sid_guard=xyz", Some(" 我的豆包 "))
+            .unwrap();
+        assert_eq!(t.label, "我的豆包");
+        assert_eq!(t.access_token, "sessionid=abc; sid_guard=xyz");
+        assert_eq!(t.domain.as_deref(), Some("www.doubao.com"));
+        assert!(t.refresh_token.is_none());
+        assert!(t.expires_at.is_none());
+        assert!(t.user_id.is_none());
+        assert!(t.account_id.is_none());
+        // label 缺省/全空白 → 默认 "Doubao Cookie"；裸 token 自动补 sessionid=。
+        let t2 = doubao_import_cookie_string("  tok-only  ", None).unwrap();
+        assert_eq!(t2.label, "Doubao Cookie");
+        assert_eq!(t2.access_token, "sessionid=tok-only");
+        let t3 = doubao_import_cookie_string("sessionid=v", Some("   ")).unwrap();
+        assert_eq!(t3.label, "Doubao Cookie");
+        assert_eq!(t3.access_token, "sessionid=v");
+        assert!(doubao_import_cookie_string("   ", None).is_err());
+        assert!(doubao_import_cookie_string("sessionid=", None).is_err());
+    }
+
+    #[test]
+    fn v666_oauth_browser_headers_unified_and_safe() {
+        let hs = v666_oauth_browser_headers("https://qoder.cn", "https://qoder.cn/");
+        // 手算：8 个键（UA / Accept / Accept-Language / Origin / Referer / 3 个 Client-Hint）。
+        assert_eq!(hs.len(), 8);
+        let kv = |k: &str| hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(kv("user-agent"), Some(V666_OAUTH_BROWSER_UA));
+        assert!(kv("user-agent").unwrap().contains("Chrome/147"));
+        assert_eq!(kv("origin"), Some("https://qoder.cn"));
+        assert_eq!(kv("referer"), Some("https://qoder.cn/"));
+        assert_eq!(kv("sec-ch-ua-mobile"), Some("?0"));
+        assert_eq!(kv("sec-ch-ua-platform"), Some("\"Windows\""));
+        assert!(kv("sec-ch-ua").unwrap().contains("Chromium"));
+        assert!(kv("accept").unwrap().contains("application/json"));
+        assert!(kv("accept-language").unwrap().contains("zh-CN"));
+        // 浏览器头不得夹带凭据类头。
+        assert!(!hs
+            .iter()
+            .any(|(k, _)| *k == "authorization" || k.contains("cookie") || k.contains("refresh")));
     }
 }

@@ -270,6 +270,31 @@ fn v599_retry_backoff_ms(attempt: usize, jitter_ms: u64) -> u64 {
     base.saturating_add(jitter_ms).min(600)
 }
 
+/// v0.2.666：失败归类修正 —— HTTP 404 且被归为临时 `Upstream` 时，上游大多表示
+/// "这个站没有该模型/路由"，按 `ErrKind::Model` 处理（记账号×模型黑名单、
+/// 组×模型熔断并在本请求内过滤该组其它账号），避免把 404 当成可重试的临时错误
+/// 在入口/主力组的十几个账号上逐个撞墙。其它状态码/类别原样返回。
+fn v666_effective_fail_kind(status: u16, kind: ErrKind) -> ErrKind {
+    if status == 404 && matches!(kind, ErrKind::Upstream) {
+        ErrKind::Model
+    } else {
+        kind
+    }
+}
+
+/// v0.2.666：按失败类别调整重试退避 —— 确定性失败（Model/Auth/NoBalance/Client）
+/// 换号/换站即可，无需睡眠等待；其余沿用 `v599_retry_backoff_ms`（80..600ms 带抖动）。
+fn v666_retry_backoff_ms(kind: ErrKind, attempt: usize, jitter_ms: u64) -> u64 {
+    if matches!(
+        kind,
+        ErrKind::Model | ErrKind::Auth | ErrKind::NoBalance | ErrKind::Client
+    ) {
+        0
+    } else {
+        v599_retry_backoff_ms(attempt, jitter_ms)
+    }
+}
+
 /// v0.2.601：上游 `Retry-After` 冷却截止毫秒：`secs` 先钳到 3600 秒（1 小时上限），
 /// 再乘 1000 得到毫秒增量，最后与 `now_ms` 饱和相加。
 /// 常规输入与旧内联式 `now + secs.min(3600) * 1000` 逐位一致；旧式在 `now` 接近
@@ -3807,13 +3832,15 @@ pub async fn relay_any(
 
             match out {
                 gw_runtime::upstream::UpstreamOutcome::Fail {
-                    kind,
+                    kind: raw_kind,
                     status,
                     detail,
                     ms,
                     retry_after,
                     raw,
                 } => {
+                    // v0.2.666：HTTP 404（未命中模型关键词）按 ErrKind::Model 处理。
+                    let kind = v666_effective_fail_kind(status, raw_kind);
                     // v0.2.665：非流式请求收到 SSE（data: 开头）被 upstream.rs 判为非 JSON 时，
                     // 这不是账号失败而是上游强制流式；放回账号并让同一账号下一轮按流式读取，
                     // 由 Stream 分支聚合为非流式 JSON 返回，不计失败/不推失败调用记录。
@@ -3918,6 +3945,16 @@ pub async fn relay_any(
                         "上游尝试失败"
                     );
                     picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
+                    // v0.2.666：模型不支持（含 404）时，本请求内不再尝试同组其它账号。
+                    // 入口/主力组受保护不因 gm_dead 跳过，这里补请求级过滤，避免
+                    // 同一站十几个账号逐个 404 白烧时间与成功率。
+                    if matches!(kind, ErrKind::Model) {
+                        if let Some(gv) = snap.group(&picked.gid) {
+                            for (idx, _) in gv.enabled_accounts() {
+                                ctxp.tried.insert((picked.gid.clone(), idx));
+                            }
+                        }
+                    }
                     // 上游显式给了 Retry-After：以它为准延长冷却（上限 1 小时），
                     // 避免按固定 RATE_COOL(15s) 提前再打一次，白烧配额与 CPU。
                     if let Some(secs) = retry_after {
@@ -4559,10 +4596,12 @@ pub async fn relay_any(
             // （基数 80ms 逐次翻倍，120ms 内随机抖动，封顶 600ms）：
             // 对用户体感几乎无影响，但把重试脉冲摊平，减少同站 429。
             {
-                // v0.2.599：基数与抖动封顶合并到纯函数 v599_retry_backoff_ms（逐位一致）。
+                // v0.2.666：确定性失败不睡眠（直接换号/换站），其余走 v599 退避。
                 let jitter = gw_runtime::state::now_millis() % 120;
-                let wait = v599_retry_backoff_ms(attempt, jitter);
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let wait = v666_retry_backoff_ms(last_kind, attempt, jitter);
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
             }
         }
 
@@ -8905,5 +8944,48 @@ mod tests {
         let err = v664_block_on(v665_collect_stream_bytes(Bytes::new(), rest))
             .expect_err("读错误应上抛");
         assert_eq!(err, "reset");
+    }
+
+    // ---- v0.2.666：404 归类修正 + 按失败类别的重试退避 ----
+    #[test]
+    fn v666_effective_fail_kind_404_and_backoff_by_kind() {
+        use super::{v599_retry_backoff_ms, v666_effective_fail_kind, v666_retry_backoff_ms};
+        use gw_core::ErrKind;
+
+        // HTTP 404 + 临时 Upstream → Model（记模型黑名单/组熔断/请求内过滤）。
+        assert_eq!(v666_effective_fail_kind(404, ErrKind::Upstream), ErrKind::Model);
+        // 其它类别/状态码原样返回（不改变既有分类口径）。
+        assert_eq!(v666_effective_fail_kind(404, ErrKind::Model), ErrKind::Model);
+        assert_eq!(v666_effective_fail_kind(404, ErrKind::Auth), ErrKind::Auth);
+        assert_eq!(v666_effective_fail_kind(404, ErrKind::Rate), ErrKind::Rate);
+        assert_eq!(v666_effective_fail_kind(404, ErrKind::NoBalance), ErrKind::NoBalance);
+        assert_eq!(v666_effective_fail_kind(400, ErrKind::Upstream), ErrKind::Upstream);
+        assert_eq!(v666_effective_fail_kind(500, ErrKind::Upstream), ErrKind::Upstream);
+        assert_eq!(v666_effective_fail_kind(0, ErrKind::Net), ErrKind::Net);
+
+        // 确定性失败：不睡眠直接换号/换站。
+        for k in [ErrKind::Model, ErrKind::Auth, ErrKind::NoBalance, ErrKind::Client] {
+            assert_eq!(v666_retry_backoff_ms(k, 0, 0), 0, "k={k:?}");
+            assert_eq!(v666_retry_backoff_ms(k, 3, 60), 0, "k={k:?}");
+            assert_eq!(v666_retry_backoff_ms(k, usize::MAX, 119), 0, "k={k:?}");
+        }
+        // 可重试类：与旧 v599 退避逐位一致（80..600ms 带抖动）。
+        for k in [
+            ErrKind::Rate,
+            ErrKind::Net,
+            ErrKind::Upstream,
+            ErrKind::FakeSuccess,
+            ErrKind::Refusal,
+        ] {
+            for attempt in [0usize, 1, 2, 3, 10, usize::MAX] {
+                for jitter in [0u64, 60, 119, 521] {
+                    assert_eq!(
+                        v666_retry_backoff_ms(k, attempt, jitter),
+                        v599_retry_backoff_ms(attempt, jitter),
+                        "k={k:?} attempt={attempt} jitter={jitter}"
+                    );
+                }
+            }
+        }
     }
 }

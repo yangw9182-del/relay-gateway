@@ -4741,9 +4741,146 @@ fn detail_cols(width: f32) -> DetailCols {
     }
 }
 
+/// v0.2.666：traffic 明细视图的真实调用流水表（复用 OvData.calls / stats.calls：时间 | 模型 | 耗时 / 状态）。
+/// 字段缺失时逐项安全占位；不新增 egui Id、不请求重绘，仅按当前指针位置绘制行高亮（静止空闲零额外绘制）。
+fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls: &[Value], body: Rect, p: &Painter) {
+    let dark_d = col.dark;
+    let f = pt::ui_font(11.0);
+    let fh = pt::bold_font(10.6);
+    let fm = pt::mono_font(10.5);
+    let head = Rect::from_min_max(Pos2::new(body.min.x + 1.0, body.min.y + 1.0), Pos2::new(body.max.x - 1.0, body.min.y + 23.0));
+    pt::paint_tex(p, band, head, 6, Stroke::new(1.0, pt::a(col.border, 0.55)));
+    pt::top_hl(p, head, 6, dark_d, 0.8);
+    p.hline(egui::Rangef::new(head.min.x, head.max.x), head.max.y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+    let head_c = ch::tip_sub_c(col);
+    let x_time = body.min.x + 21.0;
+    let x_model = body.min.x + if body.width() < 230.0 { 58.0 } else { 86.0 };
+    let right_x = body.max.x - 10.0;
+    let time_hdr_bud = (x_model - 4.0 - x_time).max(8.0);
+    let time_hdr_raw = fit_text(p, "时间", time_hdr_bud, &fh);
+    let time_hdr_s: String = if pt::tw(p, &time_hdr_raw, &fh) <= time_hdr_bud { time_hdr_raw } else { String::new() };
+    if !time_hdr_s.is_empty() {
+        p.text(Pos2::new(x_time, head.center().y), Align2::LEFT_CENTER, &time_hdr_s, fh.clone(), head_c);
+    }
+    let rlab = if body.width() >= 230.0 { "耗时 / 状态" } else { "耗时" };
+    let rlab_bud = (body.max.x - 6.0 - x_model - 4.0).max(8.0);
+    let rlab_raw = fit_text(p, rlab, rlab_bud, &fh);
+    let rlab_s: String = if pt::tw(p, &rlab_raw, &fh) <= rlab_bud { rlab_raw } else { String::new() };
+    let rlab_w = if rlab_s.is_empty() { 0.0 } else { pt::tw(p, &rlab_s, &fh) };
+    if !rlab_s.is_empty() {
+        p.text(Pos2::new(right_x, head.center().y), Align2::RIGHT_CENTER, &rlab_s, fh.clone(), head_c);
+    }
+    let model_hdr_bud = (right_x - rlab_w - 6.0 - x_model).max(8.0);
+    let model_hdr_raw = fit_text(p, "模型", model_hdr_bud, &fh);
+    let model_hdr_s: String = if pt::tw(p, &model_hdr_raw, &fh) <= model_hdr_bud { model_hdr_raw } else { String::new() };
+    if !model_hdr_s.is_empty() {
+        p.text(Pos2::new(x_model, head.center().y), Align2::LEFT_CENTER, &model_hdr_s, fh.clone(), head_c);
+    }
+    let hover_pos = ui.ctx().pointer_hover_pos().filter(|hp| body.contains(*hp));
+    let rh = 22.0f32;
+    let mut yy = head.max.y + 12.0;
+    let mut drawn = 0usize;
+    for c in calls.iter() {
+        if yy + 8.0 > body.max.y {
+            break;
+        }
+        drawn += 1;
+        let row = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.5), Pos2::new(body.max.x - 2.0, yy + 9.5));
+        let hov_row = hover_pos.map(|hp| hp.y >= yy - rh * 0.5 && hp.y < yy + rh * 0.5).unwrap_or(false);
+        if hov_row {
+            p.rect_filled(row, CornerRadius::same(6), pt::a(col.accent, v633_detail_row_hover_a(dark_d)));
+            p.rect_filled(Rect::from_min_size(Pos2::new(row.min.x + 2.0, row.min.y + 3.5), Vec2::new(2.0, 12.0)), CornerRadius::same(1), col.accent);
+            pt::top_hl(p, row, 6, dark_d, 0.65);
+        }
+        let ok_present = c.get("ok").is_some();
+        let ok = jbool(c, "ok");
+        let status = jint(c, "status");
+        let ms_present = c.get("ms").is_some();
+        let ms = jf(c, "ms");
+        let ts = jint(c, "ts");
+        let time_val = if ts > 0 { fmt_hm(ts) } else { "—".to_string() };
+        let model_raw = {
+            let m = jstr(c, "model");
+            if m.is_empty() { jstr(c, "req_model") } else { m }
+        };
+        let model_val = if model_raw.is_empty() { "（未知模型）" } else { model_raw };
+        let right_val = if !ok_present && !ms_present && status <= 0 {
+            "—".to_string()
+        } else if ok {
+            if ms_present && ms.is_finite() { format!("{:.0} ms", ms.max(0.0)) } else { "— ms".to_string() }
+        } else if status > 0 {
+            if ms_present && ms.is_finite() { format!("HTTP {status} · {:.0} ms", ms.max(0.0)) } else { format!("HTTP {status}") }
+        } else if ms_present && ms.is_finite() {
+            format!("失败 · {:.0} ms", ms.max(0.0))
+        } else {
+            "失败".to_string()
+        };
+        let (tone, ink) = if !ok_present && status <= 0 && !ms_present {
+            (col.muted, col.muted)
+        } else if ok {
+            (Tone::Green.c500(), pt::mix(Tone::Green.c500(), col.ink, if dark_d { 0.12 } else { 0.18 }))
+        } else {
+            (Tone::Rose.c500(), pt::mix(Tone::Rose.c600(), col.ink, if dark_d { 0.15 } else { 0.0 }))
+        };
+        let dc = Pos2::new(body.min.x + 9.0, yy);
+        p.circle_filled(dc, 5.2, pt::a(tone, 0.20));
+        p.circle_filled(dc, 2.5, tone);
+        p.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.7, pt::a(Color32::WHITE, 0.68));
+        let time_bud = (x_model - 4.0 - x_time).max(8.0);
+        let time_raw = fit_text(p, &time_val, time_bud, &f);
+        let time_s: String = if pt::tw(p, &time_raw, &f) <= time_bud { time_raw } else { String::new() };
+        if !time_s.is_empty() {
+            p.text(Pos2::new(x_time, yy), Align2::LEFT_CENTER, &time_s, f.clone(), if hov_row { col.ink } else { pt::a(col.ink, 0.88) });
+        }
+        let right_bud = (body.max.x - 4.0 - x_model - 8.0).max(8.0);
+        let right_raw = if pt::tw(p, &right_val, &fm) > right_bud { fit_text(p, &right_val, right_bud, &fm) } else { right_val.clone() };
+        let right_s: String = if pt::tw(p, &right_raw, &fm) <= right_bud { right_raw } else { String::new() };
+        let right_w = if right_s.is_empty() { 0.0 } else { pt::tw(p, &right_s, &fm) };
+        let model_bud = (right_x - right_w - 6.0 - x_model).max(8.0);
+        let model_txt = fit_text(p, model_val, model_bud, &f);
+        let model_s: String = if pt::tw(p, &model_txt, &f) <= model_bud { model_txt } else { String::new() };
+        if !model_s.is_empty() {
+            p.text(Pos2::new(x_model, yy), Align2::LEFT_CENTER, &model_s, f.clone(), if hov_row { col.ink } else { col.ink });
+        }
+        if !right_s.is_empty() {
+            p.text(Pos2::new(right_x, yy), Align2::RIGHT_CENTER, &right_s, fm.clone(), ink);
+        }
+        if detail_sep_fits(yy, rh, body.max.y) {
+            p.hline(egui::Rangef::new(row.min.x + 8.0, row.max.x - 8.0), yy + rh * 0.5, Stroke::new(1.0, pt::a(col.border, v635_detail_sep_a())));
+        }
+        yy += rh;
+    }
+    if drawn == 0 {
+        let ey = yy + 12.0;
+        if ey + 8.0 <= body.max.y {
+            let ef = pt::ui_font(11.0);
+            let empty_bud = detail_note_budget(body.width());
+            let etxt_raw = fit_text(p, "暂无可展示的调用明细", empty_bud, &ef);
+            let etxt: String = if pt::tw(p, &etxt_raw, &ef) <= empty_bud { etxt_raw } else { String::new() };
+            if !etxt.is_empty() {
+                p.text(Pos2::new(body.center().x, ey), Align2::CENTER_CENTER, &etxt, ef, pt::a(ch::tip_sub_c(col), v635_detail_empty_hint_a(col.dark)));
+            }
+        }
+    } else if drawn < calls.len() && drawn <= 2 {
+        let ny = v583_detail_foot_y(yy, body.max.y);
+        let of = pt::ui_font(10.0);
+        let foot_bud = detail_note_budget(body.width());
+        let otxt_raw = fit_text(p, &format!("其余 {} 条调用未展开", calls.len() - drawn), foot_bud, &of);
+        let otxt: String = if pt::tw(p, &otxt_raw, &of) <= foot_bud { otxt_raw } else { String::new() };
+        if !otxt.is_empty() {
+            let (ol, or) = v581_detail_foot_clip(body.min.x, body.max.x);
+            let ot = p.with_clip_rect(Rect::from_min_max(Pos2::new(ol, ny - 7.0), Pos2::new(or, ny + 7.0)));
+            ot.text(Pos2::new((ol + or) * 0.5, ny), Align2::CENTER_CENTER, &otxt, of, pt::a(ch::tip_sub_c(col), v635_detail_foot_a(col.dark)));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
     let dark = col.dark;
+    // v0.2.666：明细模式优先复用入参中的最近调用流水（OvData.calls，缺省回退 stats.calls）；字段缺失时安全空态。
+    let call_src: &[Value] = if !d.calls.is_empty() { &d.calls } else { jarr(&d.stats, "calls") };
+    let detail_calls = mode == "detail" && !call_src.is_empty();
     let ser = jarr(&d.series, "series");
     let mut buckets: Vec<(i64, f64, f64)> = Vec::with_capacity(ser.len());
     for b in ser {
@@ -4794,21 +4931,23 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         col.muted
     };
     // 成功耗时样本（/api/stats.summary 新增 t2s_p95_ms / ok_avg_ms / ok_n；缺失时回退 stats.sla 同口径字段）。
-    let stats_sum = d.stats.get("summary").cloned().unwrap_or(Value::Null);
-    let sla_sum = d.stats.get("sla").cloned().unwrap_or(Value::Null);
+    // v0.2.666：空闲绘制优化 —— 直接借用 stats 内字段，避免每帧两次 Value 深拷贝。
+    let null_stats = Value::Null;
+    let stats_sum = d.stats.get("summary").unwrap_or(&null_stats);
+    let sla_sum = d.stats.get("sla").unwrap_or(&null_stats);
     // v0.2.550：t2s_p95_ms / ok_avg_ms / ok_n 非有限（+Inf 通过 > 0 门控、NaN 经 else 回落）时回落 0.0；
     // 旧式 Inf 会写入旁注 has_note / 读数条（fmt_ms 虽兜底但 has_note 仍为真），lat_n 还会饱和成 i64::MAX；常规有限值逐位不变。
     let lat_p95 = {
-        let v = jf(&stats_sum, "t2s_p95_ms");
-        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(&sla_sum, "t2s_p95_ms")) }
+        let v = jf(stats_sum, "t2s_p95_ms");
+        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(sla_sum, "t2s_p95_ms")) }
     };
     let lat_avg = {
-        let v = jf(&stats_sum, "ok_avg_ms");
-        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(&sla_sum, "ok_avg_ms")) }
+        let v = jf(stats_sum, "ok_avg_ms");
+        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(sla_sum, "ok_avg_ms")) }
     };
     let lat_n = {
-        let v = jf(&stats_sum, "ok_n");
-        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(&sla_sum, "ok_n")) }
+        let v = jf(stats_sum, "ok_n");
+        if v > 0.0 { fin_or_zero(v) } else { fin_or_zero(jf(sla_sum, "ok_n")) }
     };
     // 标题已由通用卡片头绘制；内容区顶部只放模式切换与时间窗口
     // v0.2.428：头部重做 —— 左侧时间窗口为 30 高带轨道分段控件；右侧五种视图模式合并为同风格分段轨道。
@@ -4921,7 +5060,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     if body.height() < 30.0 {
         return;
     }
-    if !has_data {
+    if !has_data && !detail_calls {
         ch::empty_state_rich(p, body, col, Icon::Activity, "等待第一批请求", "发起模型调用后，这里会实时绘制吞吐曲线与成功率");
         return;
     }
@@ -5305,6 +5444,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             }
         }
         "detail" => {
+            // v0.2.666：有最近调用流水时展示真实调用明细（时间 | 模型 | 耗时 / 状态）；无调用数据回退既有分钟桶明细。
+            if detail_calls {
+                traffic_call_detail(ui, col, &app.grads.band, call_src, body, p);
+                return;
+            }
             // v0.2.500：明细视图四列右对齐 —— 时间 | 成功 | 失败 | 成功率（窄布局隐藏成功率列）；悬停行浮层给出分桶占比。
             let dark_d = col.dark;
             let f = pt::ui_font(11.0);
@@ -5735,10 +5879,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
 fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
     let dark = col.dark;
     let stats = &d.stats;
-    let totals = stats.get("totals").cloned().unwrap_or(Value::Null);
-    let pool = stats.get("pool").cloned().unwrap_or(Value::Null);
-    let settings = stats.get("settings").cloned().unwrap_or(Value::Null);
-    let ck = stats.get("checkin").cloned().unwrap_or(Value::Null);
+    // v0.2.666：空闲绘制优化 —— 借用 stats 内各子对象，避免每帧 5 次 Value 深拷贝。
+    let null_v = Value::Null;
+    let totals = stats.get("totals").unwrap_or(&null_v);
+    let pool = stats.get("pool").unwrap_or(&null_v);
+    let settings = stats.get("settings").unwrap_or(&null_v);
+    let ck = stats.get("checkin").unwrap_or(&null_v);
     let groups = jf(&totals, "groups");
     let alive = jf(&totals, "groups_alive");
     // v0.2.550：groups / alive（或 pool 总数 / 存活）同为 +Inf 时 Inf / Inf 得 NaN，旧式经 clamp 仍为 NaN 并写进全卡读数；
@@ -5759,7 +5905,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         other => other.to_string(),
     };
     // 请求成功率优先；没有请求数据时回退到站点存活率
-    let req = stats.get("req").cloned().unwrap_or(Value::Null);
+    // v0.2.666：空闲绘制优化 —— 借用 stats.req，避免每帧深拷贝。
+    let req = stats.get("req").unwrap_or(&null_v);
     // v0.2.555：ok / fail 经 fin_or_zero 兜底、总计改走 req_total_or_sum（total = +Inf / ok + fail 溢出不再流入 req_total）。
     let req_ok = fin_or_zero(jf(&req, "ok"));
     let req_fail = fin_or_zero(jf(&req, "fail"));
@@ -5783,6 +5930,55 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     } else {
         0.0
     };
+    // v0.2.666：主站成功率 / 整体成功率口径（health 各视图共用；无数据显示占位）。
+    // 主站优先 sla.primary_success_pct（需有主站尝试）→ routes[].primary_success_pct 汇总 → sla.success_pct → req.success_pct。
+    let sla_h = stats.get("sla").unwrap_or(&null_v);
+    let routes_h = jarr(stats, "routes");
+    let overall_pct: Option<f64> = if fin_or_zero(jf(sla_h, "attempts")) > 0.0 && sla_h.get("success_pct").is_some() {
+        Some(pct_clamp(jf(sla_h, "success_pct")))
+    } else if req_total > 0.0 {
+        Some(req_rate)
+    } else {
+        None
+    };
+    let primary_metric: Option<(f64, f64, f64, &'static str)> = {
+        let p_att = fin_or_zero(jf(sla_h, "primary_attempts"));
+        let p_ok = fin_or_zero(jf(sla_h, "primary_ok"));
+        let p_raw = jf(sla_h, "primary_success_pct");
+        if p_att > 0.0 && sla_h.get("primary_success_pct").is_some() && p_raw.is_finite() {
+            Some((pct_clamp(p_raw), p_ok, p_att, "总览主站"))
+        } else {
+            let mut r_att = 0.0f64;
+            let mut r_ok = 0.0f64;
+            let mut pct_sum = 0.0f64;
+            let mut pct_n = 0usize;
+            for r in routes_h {
+                let ra = fin_or_zero(jf(r, "primary_attempts"));
+                if ra > 0.0 {
+                    r_att = fin_or_zero(r_att + ra);
+                    r_ok = fin_or_zero(r_ok + fin_or_zero(jf(r, "primary_ok")));
+                }
+                let rp = jf(r, "primary_success_pct");
+                if r.get("primary_success_pct").is_some() && rp.is_finite() {
+                    pct_sum = fin_or_zero(pct_sum + pct_clamp(rp));
+                    pct_n += 1;
+                }
+            }
+            if r_att > 0.0 {
+                Some((v588_ratio_pct(r_ok, r_att), r_ok, r_att, "路由汇总"))
+            } else if pct_n > 0 {
+                Some((pct_clamp(pct_sum / pct_n as f64), 0.0, 0.0, "路由汇总"))
+            } else if fin_or_zero(jf(sla_h, "attempts")) > 0.0 && sla_h.get("success_pct").is_some() {
+                Some((pct_clamp(jf(sla_h, "success_pct")), 0.0, 0.0, "整体回退"))
+            } else if req.get("success_pct").is_some() && jf(req, "success_pct").is_finite() {
+                Some((pct_clamp(jf(req, "success_pct")), 0.0, 0.0, "请求回退"))
+            } else if req_total > 0.0 {
+                Some((req_rate, 0.0, 0.0, "请求回退"))
+            } else {
+                None
+            }
+        }
+    };
     let rate = req_rate;
     let score = if req_total > 0.0 { rate } else { site_ratio };
     let (ring_col, pill_fg) = if score >= 85.0 {
@@ -5792,7 +5988,18 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     } else {
         (Tone::Rose.c500(), Tone::Rose.c600())
     };
-    let pill_txt = if req_total > 0.0 { format!("成功 {rate:.1}%") } else { format!("站点 {site_ratio:.0}%") };
+    // v0.2.666：头部语义胶囊同时呈现主站成功率与整体成功率；缺主站口径时保留旧文案。
+    let pill_txt = if let Some((p_pct, _, _, _)) = primary_metric {
+        if req_total > 0.0 {
+            format!("主站 {p_pct:.1}% · 整体 {rate:.1}%")
+        } else {
+            format!("主站 {p_pct:.1}%")
+        }
+    } else if req_total > 0.0 {
+        format!("成功 {rate:.1}%")
+    } else {
+        format!("站点 {site_ratio:.0}%")
+    };
     // v0.2.429：头部重做 —— 语义胶囊居中于 30 高轨道；右侧三种视图模式合并为同风格分段轨道（与流量卡一致）。
     let pf = pt::ui_font(11.0);
     let pill_w = pt::tw(p, &pill_txt, &pf) + 20.0;
@@ -5894,11 +6101,12 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     if body.height() < 40.0 {
         return;
     }
-    let countries = jarr(&pool, "countries").to_vec();
+    // v0.2.666：空闲绘制优化 —— 直接借用 countries 数组，避免每帧 to_vec 深拷贝。
+    let countries = jarr(pool, "countries");
     match mode {
         "bar" => {
             // v0.2.487：bar 视图前置 SLA 口径行 —— 整体成功率（请求级）与商汤主力承接占比（成功请求中的主力份额）。
-            let sla_b = stats.get("sla").cloned().unwrap_or(Value::Null);
+            let sla_b = sla_h;
             // v0.2.550：SLA 摘要字段非有限时回落 0.0（旧式 Inf 会写入「请求成功率 / 商汤主力承接」读数与浮层文案）；常规有限值逐位不变。
             let sla_att_b = fin_or_zero(jf(&sla_b, "attempts"));
             let sla_ok_b = fin_or_zero(jf(&sla_b, "ok"));
@@ -5911,6 +6119,42 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // 百分比行（成功率 / 承接占比 / 存活率 / 健康度）沿用既有口径，不改 value 语义。
             // v0.2.506：行尾语义读数与浮层 hint 补齐 —— 成功率行追加失败率、占比行追加「占窗口」、存活率 / 健康度行
             // 给出缺失数 / 异常出口数提示（仅消费既有字段）；百分比行不参与占比列，出口地区行保留占比列。
+            // v0.2.666：主站成功率指标行（无数据时占位），整体成功率仍由下方「请求成功率」行给出。
+            let (p_tone_b, p_val_b, p_note_b, p_hint_b) = match primary_metric {
+                Some((p, pok, patt, src)) => {
+                    let tone = if p >= 85.0 { Tone::Green.c500() } else if p >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() };
+                    let val = if patt > 0.0 {
+                        format!("{p:.1}%（{} / {}）", fmt_compact(pok), fmt_compact(patt))
+                    } else {
+                        format!("{p:.1}%")
+                    };
+                    let note = match overall_pct {
+                        Some(o) => format!("整体 {o:.1}%"),
+                        None => "整体 暂无数据".to_string(),
+                    };
+                    let hint = if patt > 0.0 {
+                        format!("主站成功率（{src}）：{p:.1}%（主力 {} / 尝试 {}）", fmt_compact(pok), fmt_compact(patt))
+                    } else {
+                        format!("主站成功率（{src}）：{p:.1}%（主站口径缺失，回退整体成功率）")
+                    };
+                    (tone, val, note, hint)
+                }
+                None => (
+                    col.muted,
+                    "暂无数据".to_string(),
+                    match overall_pct {
+                        Some(o) => format!("整体 {o:.1}%"),
+                        None => "整体 暂无数据".to_string(),
+                    },
+                    "暂无主站请求数据（等待首批模型调用）".to_string(),
+                ),
+            };
+            rows.push(
+                ch::Row::new("主站成功率", primary_metric.map(|(p, _, _, _)| p).unwrap_or(0.0), p_val_b, p_tone_b)
+                    .with_pct(p_tone_b)
+                    .with_note(p_note_b)
+                    .with_hint(p_hint_b),
+            );
             if sla_att_b > 0.0 {
                 let sla_fail_b = fin_or_zero(jf(&sla_b, "fail"));
                 let sla_fail_eff = if sla_fail_b > 0.0 { sla_fail_b } else { (sla_att_b - sla_ok_b).max(0.0) };
@@ -6007,7 +6251,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         "detail" => {
             let mut yy = body.min.y + 8.0;
             // v0.2.487：读取后端 /api/stats 的 sla 摘要（history.rs overall()），缺失时回退为占位。
-            let sla = stats.get("sla").cloned().unwrap_or(Value::Null);
+            // v0.2.666：空闲绘制优化 —— 复用 health 顶部借用的 sla，避免每帧深拷贝。
+            let sla = sla_h;
             // v0.2.550：明细 SLA 数值字段统一先做非有限兜底（NaN / ±Inf → 0.0），
             // 旧式 Inf 会经 fmt_compact / {:.1} / as i64（饱和 i64::MAX）写进「整体成功率 / 成功耗时 / 失败恢复率」等行；常规有限值逐位不变。
             let sla_att = fin_or_zero(jf(&sla, "attempts"));
@@ -6041,6 +6286,17 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 )
             } else {
                 "暂无数据".to_string()
+            };
+            // v0.2.666：主站成功率明细（无数据时占位）。
+            let primary_detail = match primary_metric {
+                Some((p, pok, patt, src)) => {
+                    if patt > 0.0 {
+                        format!("{p:.1}%（主力 {} / {} · {src}）", fmt_compact(pok), fmt_compact(patt))
+                    } else {
+                        format!("{p:.1}%（{src}）")
+                    }
+                }
+                None => "暂无数据".to_string(),
             };
             let sla_detail_share = if sla_ok > 0.0 {
                 format!("{sla_share:.1}%（主力 {} 次 · 他站 {:.1}%）", fmt_compact(sla_pok), fin_or_zero(jf(&sla, "other_share_pct")))
@@ -6079,6 +6335,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 ("出口库存", format!("{} 活 / {} 总", fmt_int(pool_alive as i64), fmt_int(pool_total as i64))),
                 // v0.2.487：以下为 SLA 口径 —— 所有比率按「尝试级 / 请求级」分别统计，耗时只取成功样本。
                 ("整体成功率", sla_detail_rate.clone()),
+                ("主站成功率", primary_detail.clone()),
                 ("商汤主力承接", sla_detail_share.clone()),
                 ("首字均值（流式）", sla_detail_ttft.clone()),
                 ("生成速率", sla_detail_tps.clone()),
@@ -6285,6 +6542,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 // v0.2.571：悬停命中半高走纯函数 health_top_hit_hh（常规逐位不变；非有限回落 4.5px）。
                 let hit_hh = health_top_hit_hh(row_h);
                 let mut by = rows_top + row_h * 0.5;
+                // v0.2.666：空闲绘制优化 —— 地区出口总数提到循环外只算一次（循环内为不变量）。
+                let c_total: f64 = fin_or_zero(countries.iter().map(|x| fin_or_zero(jf(x, "n"))).sum::<f64>()).max(1.0);
                 for c in countries.iter().take(5) {
                     if by + 5.0 > rows_bot {
                         break;
@@ -6293,7 +6552,6 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let c_code = jstr(c, "code");
                     let c_unknown = c_code.is_empty() || c_code == "??";
                     let c_disp = if c_unknown { "未知" } else { c_code };
-                    let c_total: f64 = fin_or_zero(countries.iter().map(|x| fin_or_zero(jf(x, "n"))).sum::<f64>()).max(1.0);
                     let _ = ui.interact(
                         Rect::from_min_max(Pos2::new(body.min.x, by - hit_hh), Pos2::new(body.max.x, by + hit_hh)),
                         egui::Id::new(("ovm", key, "ctry", c_code)),
@@ -14738,5 +14996,129 @@ mod v665_tests {
             let s: f32 = v665_ops_single_point_span(lo, hi, floor);
             assert!(s.is_finite() && s >= 0.25f32 && s <= 1.0e6f32);
         }
+    }
+}
+
+/// v0.2.666：traffic 明细真实调用流水右列文案——字段缺失（无 ok / 无 ms / status ≤ 0）给「—」；
+/// 成功给「N ms」；失败有 HTTP 状态给「HTTP 状态 · N ms」或「HTTP 状态」；无状态给「失败 · N ms」或「失败」；
+/// ms 非有限按缺失处理，负值夹到 0。调用点：无（明细行状态文案助手）；测试：v666_call_detail_status_branches。
+pub fn v666_call_detail_status(ok_present: bool, ok: bool, status: i64, ms_present: bool, ms: f64) -> String {
+    if !ok_present && !ms_present && status <= 0 {
+        "—".to_string()
+    } else if ok {
+        if ms_present && ms.is_finite() {
+            format!("{:.0} ms", ms.max(0.0))
+        } else {
+            "— ms".to_string()
+        }
+    } else if status > 0 {
+        if ms_present && ms.is_finite() {
+            format!("HTTP {status} · {:.0} ms", ms.max(0.0))
+        } else {
+            format!("HTTP {status}")
+        }
+    } else if ms_present && ms.is_finite() {
+        format!("失败 · {:.0} ms", ms.max(0.0))
+    } else {
+        "失败".to_string()
+    }
+}
+
+/// v0.2.666：健康区主站成功率回退链——sla.primary_success_pct（有限）优先，
+/// 其次 routes[].primary_success_pct 有限值均值，再回退 sla.success_pct、req.success_pct；
+/// 全部缺失 / 非有限返回 None（界面显示占位）；各百分比经 pct_clamp 夹紧 0–100 且负零归 +0.0。
+/// 调用点：无（主站成功率回退口径助手）；测试：v666_primary_success_pct_branches。
+pub fn v666_primary_success_pct(
+    sla_pct: Option<f64>,
+    routes: &[f64],
+    sla_all: Option<f64>,
+    req: Option<f64>,
+) -> Option<f64> {
+    if let Some(v) = sla_pct {
+        if v.is_finite() {
+            return Some(pct_clamp(v));
+        }
+    }
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for r in routes {
+        if r.is_finite() {
+            sum = fin_or_zero(sum + pct_clamp(*r));
+            n += 1;
+        }
+    }
+    if n > 0 {
+        return Some(pct_clamp(sum / n as f64));
+    }
+    if let Some(v) = sla_all {
+        if v.is_finite() {
+            return Some(pct_clamp(v));
+        }
+    }
+    if let Some(v) = req {
+        if v.is_finite() {
+            return Some(pct_clamp(v));
+        }
+    }
+    None
+}
+
+/// v0.2.666：traffic 明细调用行高（px）——紧凑态基 20.0 / 常规基 22.0，窄布局再减 2.0，夹紧 16..=26。
+/// 调用点：无（明细行高旋钮）；测试：v666_call_detail_row_h_bounds。
+pub fn v666_call_detail_row_h(narrow: bool, compact: bool) -> f32 {
+    let base = if compact { 20.0f32 } else { 22.0f32 };
+    let raw = if narrow { base - 2.0f32 } else { base };
+    raw.clamp(16.0f32, 26.0f32)
+}
+
+#[cfg(test)]
+mod v666_tests {
+    use super::{v666_call_detail_row_h, v666_call_detail_status, v666_primary_success_pct};
+
+    #[test]
+    fn v666_call_detail_status_branches() {
+        assert_eq!(v666_call_detail_status(false, false, 0, false, 0.0), "—");
+        assert_eq!(v666_call_detail_status(false, true, 0, false, 0.0), "— ms");
+        assert_eq!(v666_call_detail_status(true, true, 200, true, 123.4), "123 ms");
+        assert_eq!(v666_call_detail_status(true, true, 200, true, 123.6), "124 ms");
+        assert_eq!(v666_call_detail_status(true, true, 200, true, -5.0), "0 ms");
+        assert_eq!(v666_call_detail_status(true, true, 200, true, f64::NAN), "— ms");
+        assert_eq!(v666_call_detail_status(true, false, 502, true, 250.0), "HTTP 502 · 250 ms");
+        assert_eq!(v666_call_detail_status(true, false, 502, false, 0.0), "HTTP 502");
+        assert_eq!(v666_call_detail_status(true, false, 502, true, f64::INFINITY), "HTTP 502");
+        assert_eq!(v666_call_detail_status(true, false, 0, true, 88.0), "失败 · 88 ms");
+        assert_eq!(v666_call_detail_status(true, false, 0, false, 0.0), "失败");
+        assert_eq!(v666_call_detail_status(true, false, 0, true, f64::NAN), "失败");
+        assert_eq!(v666_call_detail_status(false, false, 429, true, 12.0), "HTTP 429 · 12 ms");
+    }
+
+    #[test]
+    fn v666_primary_success_pct_branches() {
+        assert_eq!(v666_primary_success_pct(Some(87.5), &[10.0, 20.0], Some(70.0), Some(60.0)), Some(87.5));
+        assert_eq!(v666_primary_success_pct(Some(f64::NAN), &[80.0, 90.0], Some(70.0), Some(60.0)), Some(85.0));
+        assert_eq!(v666_primary_success_pct(None, &[80.0, f64::INFINITY, 90.0], Some(70.0), Some(60.0)), Some(85.0));
+        assert_eq!(v666_primary_success_pct(None, &[], Some(70.0), Some(60.0)), Some(70.0));
+        assert_eq!(v666_primary_success_pct(Some(f64::NAN), &[f64::NAN], Some(f64::NAN), Some(60.0)), Some(60.0));
+        assert_eq!(v666_primary_success_pct(None, &[], None, None), None);
+        assert_eq!(v666_primary_success_pct(Some(f64::NAN), &[f64::INFINITY], Some(f64::NEG_INFINITY), Some(f64::NAN)), None);
+        assert_eq!(v666_primary_success_pct(Some(150.0), &[], None, None), Some(100.0));
+        assert_eq!(v666_primary_success_pct(Some(-5.0), &[], None, None), Some(0.0));
+        assert_eq!(v666_primary_success_pct(Some(-0.0), &[], None, None).map(f64::to_bits), Some(0u64));
+        assert_eq!(v666_primary_success_pct(None, &[100.0, 0.0], None, None), Some(50.0));
+    }
+
+    #[test]
+    fn v666_call_detail_row_h_bounds() {
+        assert_eq!(v666_call_detail_row_h(false, false).to_bits(), 0x41b00000u32);
+        assert_eq!(v666_call_detail_row_h(false, true).to_bits(), 0x41a00000u32);
+        assert_eq!(v666_call_detail_row_h(true, false).to_bits(), 0x41a00000u32);
+        assert_eq!(v666_call_detail_row_h(true, true).to_bits(), 0x41900000u32);
+        for narrow in [true, false] {
+            for compact in [true, false] {
+                let h = v666_call_detail_row_h(narrow, compact);
+                assert!(h >= 16.0f32 && h <= 26.0f32);
+            }
+        }
+        assert!(v666_call_detail_row_h(true, true) <= v666_call_detail_row_h(false, false));
     }
 }

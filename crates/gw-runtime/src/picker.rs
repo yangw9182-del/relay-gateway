@@ -206,6 +206,8 @@ struct Cand {
     pool_shared: bool,
     /// v0.2.662：是否入口组（配置 entry_gid）
     entry: bool,
+    /// v0.2.666：是否当日免费模型（免费后缀 / 当日库存清单 / 上游免费标记）
+    free_today: bool,
 }
 
 /// 挑一个账号。返回 None 表示没有可用账号，错误里带原因。
@@ -592,10 +594,14 @@ pub fn pick(
             if soft {
                 score *= 0.02;
             }
-            // 免费优先：该组声明了 `:free`/`-free` 模型时显著加权。
+            // v0.2.666：当日免费判定（免费后缀 / 当日库存清单 / 上游免费标记）。
+            let free_today =
+                crate::registry::free_source_of(&real, &snap.free_today, g.has_free_models)
+                    != "none";
+            // 免费优先：当日免费模型显著加权，并在同层排序中作为第一排序键。
             // `model_key` 会剥掉 free 尾巴，因此同模型的免费/付费写法天然归并，
             // 这里的加权即「同一模型优先用免费额度」。
-            if ctx.free_first && g.has_free_models {
+            if ctx.free_first && free_today {
                 score *= 3.0;
             }
             cands.push(Cand {
@@ -614,6 +620,7 @@ pub fn pick(
                 pace: pace_on,
                 pool_shared,
                 entry: is_entry_group,
+                free_today,
             });
             if cands.len() >= CAND_CAP {
                 break 'grp;
@@ -761,8 +768,16 @@ pub fn pick(
     // 固定按 gid/idx 升序，保证同一状态重复调用选号结果确定，便于排障与单测。
     idxs.sort_by(|a, b| {
         let (ca, cb) = (&cands[*a], &cands[*b]);
-        cb.caps_ok
-            .cmp(&ca.caps_ok)
+        // v0.2.666：free_first 时「当日免费」为同层第一排序键（同层内先白嫖）。
+        let free_ord = if ctx.free_first {
+            let fa = ca.free_today;
+            let fb = cb.free_today;
+            fb.cmp(&fa)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        free_ord
+            .then_with(|| cb.caps_ok.cmp(&ca.caps_ok))
             .then(ca.rate_quiet.cmp(&cb.rate_quiet))
             .then(ca.last_pick.cmp(&cb.last_pick))
             // v0.2.517：非有限分数按最低处理（与 `explain` 排序口径一致），
@@ -1100,6 +1115,10 @@ pub struct ExplainRow {
     pub soft: bool,
     pub declares: bool,
     pub caps_ok: bool,
+    /// v0.2.666：是否当日免费模型
+    pub free_today: bool,
+    /// v0.2.666：免费来源 `suffix` / `inventory_today` / `upstream` / `none`
+    pub free_source: &'static str,
     /// 各因子乘数，按相乘顺序排列，便于前端展开"为什么是它"
     pub factors: Vec<(&'static str, f64)>,
     /// 人话说明（命中/排除原因）
@@ -1286,10 +1305,19 @@ pub fn explain(
                 score *= 0.02;
                 factors.push(("soft", 0.02));
             }
-            if ctx.free_first && g.has_free_models {
+            // v0.2.666：与 pick 同步的当日免费判定。
+            let free_source =
+                crate::registry::free_source_of(&real, &snap.free_today, g.has_free_models);
+            let free_today = free_source != "none";
+            if ctx.free_first && free_today {
                 score *= 3.0;
                 factors.push(("free", 3.0));
-                notes.push("该组声明了免费模型，同模型优先白嫖".into());
+                let why = match free_source {
+                    "suffix" => "模型名自带免费标记",
+                    "inventory_today" => "当日库存清单标记为免费",
+                    _ => "该组声明了免费模型",
+                };
+                notes.push(format!("{why}，同模型优先白嫖"));
             }
             if pace_on {
                 let gw = pace::gate_wait(&g.id, now);
@@ -1332,6 +1360,8 @@ pub fn explain(
                 soft,
                 declares,
                 caps_ok,
+                free_today,
+                free_source,
                 factors,
                 notes,
             });
@@ -1347,7 +1377,14 @@ pub fn explain(
     rows.sort_by(|a, b| {
         let sa = v597_picker_sort_score(a.score);
         let sb = v597_picker_sort_score(b.score);
-        sb.total_cmp(&sa)
+        // v0.2.666：free_first 时当日免费为第一排序键（与 pick 同口径）。
+        let free_ord = if ctx.free_first {
+            b.free_today.cmp(&a.free_today)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        free_ord
+            .then_with(|| sb.total_cmp(&sa))
             .then_with(|| a.gid.cmp(&b.gid))
             .then_with(|| a.acct.cmp(&b.acct))
             .then_with(|| a.real_model.cmp(&b.real_model))
@@ -2298,6 +2335,89 @@ mod tests {
         state.group("zz_slow").mark_gm_dead("m2", 3600);
         let mut ctx2 = PickCtx::new("m2", "t662|gm-other");
         assert!(pick(&snap, &state, &mut ctx2).is_err(), "非主力组 gm_dead 仍跳过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.666：free_first 同层第一排序键 + explain free_source ----
+    #[test]
+    fn v666_free_first_orders_within_layer_and_explain_reports_source() {
+        const CFG_FREE: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "sensenova": {
+              "path": "/sen",
+              "tier": "fast",
+              "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "a1", "key": "k1", "models": ["m1"]}]
+            },
+            "ga": {
+              "path": "/ga",
+              "tier": "fast",
+              "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "a1", "key": "k2", "models": ["m1"]}]
+            },
+            "gb": {
+              "path": "/gb",
+              "tier": "fast",
+              "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "b1", "key": "k3", "models": ["m1:free"]}]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_v666_{}_{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG_FREE).expect("写测试配置");
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+
+        // 入口组账号刚被限速（soft），让同层候选落在 ga/gb 两个主力组。
+        let make_state = || {
+            let st = State::new();
+            let a = st.acct("sensenova", "a1");
+            a.apply_penalty(gw_core::ErrKind::Rate);
+            st
+        };
+
+        // 关闭 free_first：同分同 last_pick 按 gid 升序 → ga 胜出。
+        let state_off = make_state();
+        let mut ctx_off = PickCtx::new("m1", "t666|free-off");
+        ctx_off.free_first = false;
+        let p_off = pick(&snap, &state_off, &mut ctx_off).unwrap().unwrap();
+        assert_eq!(p_off.gid, "ga");
+        release(&state_off, &p_off.gid, &p_off.acct_name);
+
+        // 打开 free_first：gb 声明了 m1:free → 当日免费第一排序键，胜过同层 ga。
+        let state_on = make_state();
+        let mut ctx_on = PickCtx::new("m1", "t666|free-on");
+        ctx_on.free_first = true;
+        let p_on = pick(&snap, &state_on, &mut ctx_on).unwrap().unwrap();
+        assert_eq!(p_on.gid, "gb", "free_first 应让当日免费组成为同层第一");
+        assert_eq!(p_on.real_model, "m1:free");
+        release(&state_on, &p_on.gid, &p_on.acct_name);
+
+        // explain 同步：free_source 透出，且 free_first 时免费行排最前。
+        let state_ex = make_state();
+        let mut ctx_ex = PickCtx::new("m1", "t666|free-explain");
+        ctx_ex.free_first = true;
+        let rows = explain(&snap, &state_ex, &mut ctx_ex, 10);
+        assert!(!rows.is_empty());
+        assert_eq!(rows[0].gid, "gb", "explain 首行应为当日免费组");
+        assert!(rows[0].free_today);
+        assert_eq!(rows[0].free_source, "suffix");
+        let ga_row = rows.iter().find(|r| r.gid == "ga").expect("ga 行应存在");
+        assert!(!ga_row.free_today);
+        assert_eq!(ga_row.free_source, "none");
+        // 关闭 free_first 时 explain 不强制免费置顶（排序按分数）。
+        let mut ctx_ex_off = PickCtx::new("m1", "t666|free-explain-off");
+        ctx_ex_off.free_first = false;
+        let rows_off = explain(&snap, &state_ex, &mut ctx_ex_off, 10);
+        let ga_off = rows_off.iter().find(|r| r.gid == "ga").expect("ga 行应存在");
+        assert_eq!(ga_off.free_source, "none");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

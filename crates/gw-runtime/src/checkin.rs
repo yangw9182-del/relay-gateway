@@ -120,6 +120,15 @@ pub struct CheckinSite {
     /// 打码方式（`ddddocr` 等；Rust 侧一律按无打码处理）
     #[serde(default)]
     pub captcha: Option<String>,
+    /// v0.2.666：站方备注（旧配置里的 `note`，含价值/失败历史描述；只读用于排序，不写回）。
+    #[serde(default)]
+    pub note: String,
+    /// v0.2.666：大客户/高价值标记（配置里可能是 bool / 字符串 / 数字，宽松收 Value）。
+    #[serde(default)]
+    pub large: Option<Value>,
+    /// v0.2.666：大客户/高价值标记（与 `large` 同义，兼容不同批次配置写法）。
+    #[serde(default)]
+    pub big: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

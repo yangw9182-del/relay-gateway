@@ -1036,6 +1036,8 @@ fn call_to_json(c: &gw_runtime::state::CallRecord) -> Value {
         "gen_ms": c.gen_ms,
         "gen_tps": c.gen_tps,
         "recovered": c.recovered,
+        "site": c.site,
+        "site_host": c.site_host,
     })
 }
 
@@ -1305,6 +1307,8 @@ fn calls_page_json(
                 c.note.as_str(),
                 c.proxy.as_str(),
                 c.err_kind.as_str(),
+                c.site.as_str(),
+                c.site_host.as_str(),
             ]
             .iter()
             .any(|f| contains_ascii_ci(f, &needle))
@@ -2644,6 +2648,266 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     Json(val)
 }
 
+/// v0.2.666：签到余额/今日入账聚合（大额阈值 500_000 与 `/api/checkin/status` 一致）。
+///
+/// 非有限余额/入账按 0 计，防止外部写入 NaN/Inf 污染 JSON 输出。
+fn v666_balance_totals<'a, I>(items: I) -> (f64, f64, usize, f64)
+where
+    I: IntoIterator<Item = (Option<f64>, f64)>,
+{
+    let (mut normal, mut big, mut big_n, mut today_in) = (0.0_f64, 0.0_f64, 0usize, 0.0_f64);
+    for (bal, tin) in items {
+        let b = bal.filter(|v| v.is_finite()).unwrap_or(0.0);
+        if b > 500_000.0 {
+            big += b;
+            big_n += 1;
+        } else if b > 0.0 {
+            normal += b;
+        }
+        if tin.is_finite() && tin > 0.0 {
+            today_in += tin;
+        }
+    }
+    (normal, big, big_n, today_in)
+}
+
+/// v0.2.666：订阅池账号与今日签到记录聚合（只输出计数/状态，不含任何令牌）。
+fn v666_subs_summary(
+    snap: &gw_runtime::subscriptions::SubStoreFile,
+    records_today: Option<
+        &std::collections::HashMap<String, gw_runtime::random_checkin::RandomCheckinDayRecord>,
+    >,
+) -> Value {
+    let mut accounts_total = 0usize;
+    let mut accounts_enabled = 0usize;
+    let mut provider_list: Vec<Value> = Vec::new();
+    for (pid, p) in &snap.providers {
+        let n = p.accounts.len();
+        let en = p.accounts.iter().filter(|a| a.enabled).count();
+        accounts_total += n;
+        accounts_enabled += en;
+        let name = gw_runtime::subscriptions::provider_meta(pid)
+            .map(|m| m.name)
+            .unwrap_or(pid.as_str());
+        provider_list.push(json!({
+            "id": pid,
+            "name": name,
+            "enabled": p.enabled,
+            "accounts": n,
+            "active": en,
+        }));
+    }
+    provider_list.sort_by(|a, b| {
+        a["id"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["id"].as_str().unwrap_or(""))
+    });
+    let mut ok_n = 0usize;
+    let mut failed_n = 0usize;
+    let mut risk_n = 0usize;
+    let mut recent: Vec<Value> = Vec::new();
+    if let Some(map) = records_today {
+        for (key, r) in map {
+            match r.status.as_str() {
+                "ok" => ok_n += 1,
+                "risk_skip" => risk_n += 1,
+                _ => failed_n += 1,
+            }
+            recent.push(json!({
+                "key": key,
+                "status": r.status,
+                "message": r.message,
+                "hhmm": r.hhmm,
+                "at": r.at,
+                "fail_kind": r.fail_kind,
+            }));
+        }
+    }
+    recent.sort_by(|a, b| {
+        b["at"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["at"].as_str().unwrap_or(""))
+            .then_with(|| {
+                a["key"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["key"].as_str().unwrap_or(""))
+            })
+    });
+    recent.truncate(100);
+    json!({
+        "providers": provider_list.len(),
+        "accounts": accounts_total,
+        "enabled": accounts_enabled,
+        "provider_list": provider_list,
+        "checked_in_today": ok_n > 0,
+        "ok_today": ok_n,
+        "failed_today": failed_n,
+        "risk_today": risk_n,
+        "recent": recent,
+    })
+}
+
+/// v0.2.666：`GET /api/checkin/usage` — 签到 + 订阅 + 今日用量聚合（只读）。
+///
+/// 字段全部为加性输出；`usage_today` 优先取调用历史库，其次用量账本库，
+/// 均不可用时回落内存热环。`subs` 只含计数与今日签到记录，不返回任何令牌。
+pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
+    let now_ms = now_millis();
+    let now_s = now_ms / 1000;
+    let today = gw_runtime::checkin::today_str();
+    let day_start_s = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| d.and_local_timezone(chrono::Local).single())
+        .map(|d| d.timestamp())
+        .unwrap_or(0)
+        .max(0) as u64;
+    let day_start_ms = day_start_s.saturating_mul(1000);
+
+    let state = ctx.checkin_state.all();
+    let sum = ctx.checkin_state.summary();
+    let (normal_balance, big_balance, big_count, state_today_in) = v666_balance_totals(
+        state
+            .sites
+            .values()
+            .map(|v| (v.balance, v.today_in)),
+    );
+    let total_balance = normal_balance + big_balance;
+    let today_in = if sum.today_in.is_finite() {
+        sum.today_in
+    } else {
+        state_today_in
+    };
+
+    // 订阅池：账号统计 + 今日签到记录（来自 random_checkin 持久化记录）。
+    let snap = ctx.subs.export_snapshot();
+    let rck = ctx.random_checkin.get();
+    let records_today = rck.records.get(&today);
+    let subs = v666_subs_summary(&snap, records_today);
+
+    // 今日用量：优先调用历史 SQLite，其次账本 SQLite，最后内存热环。
+    let dir = ctx.config_dir();
+    let ch_db = dir.join("call_history.db");
+    let lg_db = dir.join("usage_ledger.db");
+    let mut usage = if ctx.callhist.is_enabled() && ch_db.is_file() {
+        sqlite_usage_summary(&ch_db, day_start_ms as i64, true)
+    } else {
+        None
+    };
+    if usage.is_none() && ctx.ledger.is_enabled() && lg_db.is_file() {
+        usage = sqlite_usage_summary(&lg_db, day_start_ms as i64, false);
+    }
+    let usage = usage.unwrap_or_else(|| {
+        let (mut calls, mut errors, mut input, mut output, mut cache_read) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        {
+            let guard = ctx.state.calls.lock();
+            for c in guard.iter().filter(|c| c.ts >= day_start_ms) {
+                calls += 1;
+                if !c.ok {
+                    errors += 1;
+                }
+                input += c.prompt_tokens;
+                output += c.completion_tokens;
+                cache_read += c.cached_tokens;
+            }
+        }
+        json!({
+            "calls": calls,
+            "errors": errors,
+            "input": input,
+            "output": output,
+            "cacheRead": cache_read,
+            "cost": 0.0,
+            "models": [],
+        })
+    });
+
+    // 最近调用（今日，最新 20 条，热环）。
+    let mut recent_calls: Vec<Value> = Vec::new();
+    {
+        let guard = ctx.state.calls.lock();
+        for c in guard.iter().rev() {
+            if c.ts < day_start_ms {
+                continue;
+            }
+            recent_calls.push(call_to_json(c));
+            if recent_calls.len() >= 20 {
+                break;
+            }
+        }
+    }
+
+    // 最近签到（今日，最新 50 条，来自 checkin_state）。
+    let mut recent_checkins: Vec<Value> = Vec::new();
+    for (name, v) in &state.sites {
+        let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
+        if ts < day_start_s {
+            continue;
+        }
+        recent_checkins.push(json!({
+            "name": name,
+            "ok": v.ok,
+            "message": v.msg,
+            "ts": ts,
+            "last_run": v.last_run.as_str(),
+            "day": v.day.as_str(),
+            "today": v628_checkin_is_today(v.day.as_str(), &today),
+            "today_in": v.today_in,
+            "balance": v.balance,
+        }));
+    }
+    recent_checkins.sort_by(|a, b| b["ts"].as_u64().cmp(&a["ts"].as_u64()));
+    recent_checkins.truncate(50);
+
+    let calls = usage.get("calls").and_then(Value::as_u64).unwrap_or(0);
+    let errors = usage.get("errors").and_then(Value::as_u64).unwrap_or(0);
+    let cost = usage.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+    let checked_in_today = sum.ran_today > 0 || sum.ok_today > 0;
+    Json(json!({
+        "ok": true,
+        "date": today,
+        "ts": now_s,
+        "subs": subs,
+        "usage_today": {
+            "date": today,
+            "calls": calls,
+            "calls_today": calls,
+            "errors": errors,
+            "ok": calls.saturating_sub(errors),
+            "input_tokens": usage.get("input").cloned().unwrap_or(json!(0)),
+            "output_tokens": usage.get("output").cloned().unwrap_or(json!(0)),
+            "cached_tokens": usage.get("cacheRead").cloned().unwrap_or(json!(0)),
+            "spend_usd": cost,
+            "cost": cost,
+            "spend_cny": cost * 7.2,
+            // v0.2.666：前端 usage_stats_card 读取 points_spent / spend_points / used_points
+            // 作为「今日消耗积分」；当前数据源只有费用口径（call_history/usage_ledger.cost_usd），
+            // 三字段统一镜像该费用值（有限数、两位小数），无数据时为 0。
+            "points_spent": v582_round2(cost),
+            "spend_points": v582_round2(cost),
+            "used_points": v582_round2(cost),
+            "balance": v582_round2(total_balance),
+            "points_balance": v582_round2(total_balance),
+            "normal_balance": v582_round2(normal_balance),
+            "big_balance": v582_round2(big_balance),
+            "big_count": big_count,
+            "today_in": today_in,
+            "points_today": today_in,
+            "checked_in_today": checked_in_today,
+            "checkin_ok_today": sum.ok_today,
+            "checkin_ran_today": sum.ran_today,
+            "failing": sum.failing,
+            "recent_calls": recent_calls,
+            "recent_checkins": recent_checkins,
+        },
+    }))
+    .into_response()
+}
+
 /// `GET /api/checkin/manual` — 今天还没签到、且卡在验证码上的站点。
 ///
 /// 面板拿这份清单给真人过码：带上登录页与账号密码，省得再去翻
@@ -3914,6 +4178,89 @@ pub async fn run_checkin(
     run_checkin_limited(ctx, dry, force, only, concurrency, None).await
 }
 
+/// v0.2.666：宽松布尔标记判定（bool / 数字 / 字符串 / 数组 / 对象）。
+/// `None`、`null`、`false`、`0`、空串、`"false"/"off"/"no"` 视为关闭，其余非空值视为开启。
+fn v666_marker_on(v: &Option<Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
+        Some(Value::String(s)) => {
+            let t = s.trim().to_ascii_lowercase();
+            !(t.is_empty() || matches!(t.as_str(), "0" | "false" | "off" | "no"))
+        }
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// v0.2.666：大厂/高价值关键词判定（ASCII 大小写不敏感；`co` 仅按独立词匹配，
+/// 避免把 `com` / `code` / `cookie` 之类全部误判成大厂）。
+fn v666_high_value_keyword(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    const KWS: &[&str] = &[
+        "tree",
+        "沃克",
+        "body迪",
+        "bodydi",
+        "sensenova",
+        "商汤",
+        "claude",
+        "anthropic",
+        "openai",
+        "gpt",
+        "gemini",
+        "deepseek",
+        "vertex",
+        "大厂",
+    ];
+    if KWS.iter().any(|k| low.contains(k)) {
+        return true;
+    }
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "co")
+}
+
+/// v0.2.666：签到截断/分片前的优先级分值（越小越先跑）。
+///
+/// - 大厂/高价值（关键词或 `large`/`big` 标记）置前；
+/// - 多账号站略置前；
+/// - 重复失败（`fail_n`）、凭据错误（`cred_n`）、上次失败/验证码/无望错误靠后。
+fn v666_checkin_priority(
+    site: &gw_runtime::checkin::CheckinSite,
+    st: Option<&gw_runtime::checkin::SiteState>,
+) -> i32 {
+    let mut score = 0i32;
+    let marked = v666_marker_on(&site.large) || v666_marker_on(&site.big);
+    if marked || v666_high_value_keyword(&site.name) || v666_high_value_keyword(&site.note) {
+        score -= 100;
+    }
+    if site.accounts.len() > 1 {
+        score -= 10;
+    }
+    if let Some(st) = st {
+        let fail_n = st.fail_n.min(1000) as i32;
+        if fail_n >= 3 {
+            score += 80;
+        } else if fail_n > 0 {
+            score += 20 * fail_n;
+        }
+        if st.cred_n > 0 {
+            score += 30;
+        }
+        if !st.last_run.as_str().is_empty() && !st.ok {
+            score += 20;
+        }
+        if !st.msg.is_empty()
+            && (gw_runtime::checkin::is_captcha(&st.msg)
+                || gw_runtime::checkin::is_hopeless(&st.msg))
+        {
+            score += 20;
+        }
+    }
+    score
+}
+
 /// 与 [`run_checkin`] 相同，但可选 `limit` 分片上限（与 Python `run_all(limit=...)`
 /// 同口径：按 `(last_run, name)` 最久未跑优先排序，只取前 `limit` 站）。
 /// 每日自动轮用它做"分片推进"，避免整轮 1500s 被截断导致尾巴站永远轮不到。
@@ -4020,17 +4367,16 @@ pub async fn run_checkin_limited(
         // v0.2.633：分片截断判定走纯函数 v633_checkin_targets_over_limit（逐位一致）。
         if v633_checkin_targets_over_limit(targets.len(), lim) {
             targets.sort_by(|a, b| {
-                let la = state_snap
-                    .sites
-                    .get(&a.name)
-                    .map(|v| v.last_run.as_str().to_string())
-                    .unwrap_or_default();
-                let lb = state_snap
-                    .sites
-                    .get(&b.name)
-                    .map(|v| v.last_run.as_str().to_string())
-                    .unwrap_or_default();
-                (la, a.name.as_str()).cmp(&(lb, b.name.as_str()))
+                let sa = state_snap.sites.get(&a.name);
+                let sb = state_snap.sites.get(&b.name);
+                // v0.2.666：大厂/高价值优先、重复失败靠后；同档仍按最久未跑 + 名称定序。
+                let pa = v666_checkin_priority(a, sa);
+                let pb = v666_checkin_priority(b, sb);
+                let la = sa.map(|v| v.last_run.as_str()).unwrap_or("");
+                let lb = sb.map(|v| v.last_run.as_str()).unwrap_or("");
+                pa.cmp(&pb)
+                    .then_with(|| la.cmp(lb))
+                    .then_with(|| a.name.cmp(&b.name))
             });
             targets.truncate(lim);
         }
@@ -4056,12 +4402,31 @@ pub async fn run_checkin_limited(
         use futures_util::StreamExt;
         let width = concurrency.clamp(1, 32);
         let save_each = total <= 12;
+        // v0.2.666：限速配置来自 automation.json（qps=0 不限速），用共享节拍器错峰发车。
+        let qps_ms = crate::tasks::v666_qps_interval_ms(crate::tasks::load_automation(ctx).qps);
+        let throttle = if qps_ms > 0 {
+            Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+                tokio::time::Instant::now(),
+            )))
+        } else {
+            None
+        };
+        let qps_interval = std::time::Duration::from_millis(qps_ms.max(1));
         // 惰性流：同时最多只构造/驱动 width 个站任务，避免 7000 个 future 一起占内存；
         // 站点在流的 map 里逐个 clone（原来先 `targets.clone()` 整份深拷贝一遍）。
         let eng_for_map = eng.clone();
         let mut stream = futures_util::stream::iter(targets.iter().cloned().map(move |site| {
             let eng = eng_for_map.clone();
+            let throttle = throttle.clone();
             async move {
+                if let Some(th) = throttle {
+                    let mut next = th.lock().await;
+                    let now = tokio::time::Instant::now();
+                    if *next > now {
+                        tokio::time::sleep_until(*next).await;
+                    }
+                    *next = tokio::time::Instant::now() + qps_interval;
+                }
                 let uname = site.username.clone().unwrap_or_default();
                 let pass = site.password.clone().unwrap_or_default();
                 let r = eng.run_one(&site, &uname, &pass, true).await;
@@ -5830,6 +6195,63 @@ pub async fn set_routing_policy(
     }
 }
 
+/// v0.2.666：`GET /api/settings/automation` — 读取自动化设置（签到/续期/并发/限速）。
+pub async fn get_automation_settings(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let s = crate::tasks::load_automation(&ctx);
+    Json(json!({
+        "ok": true,
+        "auto_checkin_enabled": s.auto_checkin_enabled,
+        "auto_renew_enabled": s.auto_renew_enabled,
+        "workers": s.workers,
+        "qps": s.qps,
+        "settings": s,
+    }))
+    .into_response()
+}
+
+/// v0.2.666：`POST /api/settings/automation` — 部分更新并持久化自动化设置。
+///
+/// 接受 `{...}` 或 `{"settings": {...}}`；缺省字段保持当前值，数值自动钳位。
+pub async fn set_automation_settings(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let src = body.get("settings").unwrap_or(&body);
+    let mut cur = crate::tasks::load_automation(&ctx);
+    if let Some(v) = src.get("auto_checkin_enabled").and_then(Value::as_bool) {
+        cur.auto_checkin_enabled = v;
+    }
+    if let Some(v) = src.get("auto_renew_enabled").and_then(Value::as_bool) {
+        cur.auto_renew_enabled = v;
+    }
+    if let Some(v) = src.get("workers").and_then(Value::as_u64) {
+        cur.workers = v.min(usize::MAX as u64) as usize;
+    }
+    if let Some(v) = src.get("qps").and_then(Value::as_f64) {
+        cur.qps = v;
+    }
+    let cur = cur.normalized();
+    match crate::tasks::save_automation(&ctx, &cur) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "auto_checkin_enabled": cur.auto_checkin_enabled,
+            "auto_renew_enabled": cur.auto_renew_enabled,
+            "workers": cur.workers,
+            "qps": cur.qps,
+            "settings": cur,
+        }))
+        .into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "automation", e),
+    }
+}
+
 /// `GET /api/settings/schedule` — 同模型调度：当前策略 + 内置预设目录 + 可选反代通道 / 8787 分组。
 ///
 /// 一次返回面板渲染所需的全部数据：前端据此画预设、通道开关、分组链与按模型覆盖编辑器。
@@ -6046,6 +6468,8 @@ pub async fn routing_explain(
                 "soft": r.soft,
                 "declares": r.declares,
                 "caps_ok": r.caps_ok,
+                "free_today": r.free_today,
+                "free_source": r.free_source,
                 "factors": r.factors.iter().map(|(k, v)| json!({
                     "name": k,
                     "mul": v616_round3(*v),
@@ -6059,6 +6483,7 @@ pub async fn routing_explain(
         "known": true,
         "limit": limit,
         "free_first": policy.free_first || sched.free_first,
+        "inventory_fetched_at": snap.inventory_fetched_at,
         "rows": out,
         "schedule": sched_json,
         "reverse": reverse_json,
@@ -6164,6 +6589,25 @@ pub struct DoubaoCookieBody {
     /// v0.2.634：cookie 改为可选并带 default，缺字段时不再由 axum 抛 422 `missing field cookie`。
     #[serde(default)]
     pub cookie: Option<String>,
+    /// v0.2.666：粘贴 Cookie 导入时的显示名（可选，缺省 "Doubao Cookie"）。
+    #[serde(default)]
+    pub label: Option<String>,
+    /// v0.2.666：粘贴 Cookie 导入时的账号 user_id 覆盖（可选，缺省留空由上游/用户填写）。
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+/// v0.2.666：解析豆包 login 请求字段（cookie/label/user_id 去空白，空串视为未提供）。
+fn v666_doubao_login_fields(
+    body: &DoubaoCookieBody,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let clean = |v: &Option<String>| -> Option<String> {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    (clean(&body.cookie), clean(&body.label), clean(&body.user_id))
 }
 
 pub async fn subs_doubao_action(
@@ -6176,16 +6620,66 @@ pub async fn subs_doubao_action(
         return r;
     }
     let action = action.trim().to_ascii_lowercase();
+    let body = body_opt.map(|b| b.0);
     if action == "login" {
-        // 旧前端/探测把 doubao 当 browser 登录入口；明确说明仅支持本机/Cookie 导入。
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "subs_login",
-            "豆包不支持浏览器/设备登录，请使用「本机一键导入」或「粘贴 Cookie 导入」",
-        );
+        // v0.2.666：login 支持粘贴 Cookie 写入豆包账号（label/user_id 可选）；
+        // 未带 Cookie 时给出清晰可用的导入路径提示（本机一键导入 / 粘贴 Cookie 导入）。
+        let (cookie, label, user_id) = match body.as_ref() {
+            Some(b) => v666_doubao_login_fields(b),
+            None => (None, None, None),
+        };
+        let Some(cookie) = cookie else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "subs_login",
+                "豆包不支持浏览器/设备登录：请使用「粘贴 Cookie 导入」（POST /api/subs/doubao/login {\"cookie\":\"sessionid=...; sid_guard=...\"}）或「本机一键导入」（读取本机豆包桌面端 Cookies）",
+            );
+        };
+        let tok = match gw_runtime::extra_providers::doubao_import_cookie_string(
+            &cookie,
+            label.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+        };
+        let acct = gw_runtime::subscriptions::SubAccount {
+            id: String::new(),
+            label: tok.label,
+            enabled: true,
+            access_token: tok.access_token,
+            refresh_token: tok.refresh_token,
+            expires_at: tok.expires_at,
+            user_id: user_id.or(tok.user_id),
+            account_id: tok.account_id,
+            enterprise_id: None,
+            domain: tok.domain,
+            project_id: None,
+            device: None,
+            proxy: None,
+            base_url_override: None,
+            ok_count: 0,
+            fail_count: 0,
+            cooldown_until: 0,
+            last_error: None,
+            tags: Vec::new(),
+            needs_relogin: false,
+            relogin_reason: None,
+            refresh_fails: 0,
+            renewed_at: None,
+        };
+        return match ctx.subs.upsert_account("doubao", acct, true) {
+            Ok(saved) => Json(json!({
+                "ok": true,
+                "provider": "doubao",
+                "id": saved.id,
+                "label": saved.label,
+            }))
+            .into_response(),
+            Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+        };
     }
-    let cookie = body_opt
-        .and_then(|b| b.0.cookie)
+    let cookie = body
+        .and_then(|b| b.cookie)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if action == "checkin" && cookie.is_none() {
@@ -6204,7 +6698,7 @@ pub async fn subs_doubao_action(
     let res = match action.as_str() {
         "quota" => gw_runtime::extra_providers::doubao_query_quota(&client, &cookie).await,
         "checkin" => gw_runtime::extra_providers::doubao_run_checkin(&client, &cookie).await,
-        _ => return api_error(StatusCode::BAD_REQUEST, "doubao", "未知动作，仅支持 quota|checkin"),
+        _ => return api_error(StatusCode::BAD_REQUEST, "doubao", "未知动作，仅支持 login|quota|checkin"),
     };
     match res {
         Ok(v) => Json(json!({"ok": true, "data": v})).into_response(),
@@ -11982,5 +12476,251 @@ mod v661_tests {
                 }
             }
         }
+    }
+
+    // ---------- v0.2.666：签到/用量聚合纯函数 ----------
+    #[test]
+    fn v666_balance_totals_and_subs_summary() {
+        use super::{v666_balance_totals, v666_subs_summary};
+        let (n, b, bn, t) = v666_balance_totals([
+            (Some(100.0), 1.5),
+            (Some(600_000.0), 2.0),
+            // 恰等阈值 500_000 不算大额（与 status 的 `> 500_000` 一致）。
+            (Some(500_000.0), 0.0),
+            // 非有限余额/入账按 0；负数余额/入账不计。
+            (Some(f64::NAN), f64::INFINITY),
+            (None, 3.0),
+            (Some(-5.0), -1.0),
+        ]);
+        // 普通余额口径不含大额（> 500_000 单列进 big）：100 + 500_000 = 500_100。
+        assert_eq!(n, 500_100.0);
+        assert_eq!(b, 600_000.0);
+        assert_eq!(bn, 1);
+        assert_eq!(t, 6.5);
+        let (n0, b0, bn0, t0) = v666_balance_totals(std::iter::empty());
+        assert_eq!((n0, b0, bn0, t0), (0.0, 0.0, 0, 0.0));
+
+        let mut snap = gw_runtime::subscriptions::SubStoreFile::default();
+        let mut p = gw_runtime::subscriptions::SubProviderConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut a1 = gw_runtime::subscriptions::SubAccount::default();
+        a1.id = "u1".into();
+        a1.enabled = true;
+        let mut a2 = gw_runtime::subscriptions::SubAccount::default();
+        a2.id = "u2".into();
+        a2.enabled = false;
+        p.accounts = vec![a1, a2];
+        snap.providers.insert("trae".into(), p);
+        let mut recs = std::collections::HashMap::new();
+        recs.insert(
+            "trae:u1".to_string(),
+            gw_runtime::random_checkin::RandomCheckinDayRecord {
+                status: "ok".into(),
+                message: "签到成功".into(),
+                hhmm: "09:00".into(),
+                at: "2027-01-02 09:00:00".into(),
+                fail_kind: String::new(),
+            },
+        );
+        recs.insert(
+            "trae:u2".to_string(),
+            gw_runtime::random_checkin::RandomCheckinDayRecord {
+                status: "failed".into(),
+                message: "网络超时".into(),
+                hhmm: "09:05".into(),
+                at: "2027-01-02 09:05:00".into(),
+                fail_kind: String::new(),
+            },
+        );
+        let v = v666_subs_summary(&snap, Some(&recs));
+        assert_eq!(v["providers"], 1);
+        assert_eq!(v["accounts"], 2);
+        assert_eq!(v["enabled"], 1);
+        assert_eq!(v["checked_in_today"], true);
+        assert_eq!(v["ok_today"], 1);
+        assert_eq!(v["failed_today"], 1);
+        assert_eq!(v["risk_today"], 0);
+        let recent = v["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 2);
+        // 按 at 倒序：09:05 在 09:00 前。
+        assert_eq!(recent[0]["key"], "trae:u2");
+        assert_eq!(recent[1]["key"], "trae:u1");
+        let v0 = v666_subs_summary(&gw_runtime::subscriptions::SubStoreFile::default(), None);
+        assert_eq!(v0["providers"], 0);
+        assert_eq!(v0["accounts"], 0);
+        assert_eq!(v0["checked_in_today"], false);
+    }
+
+    // ---------- v0.2.666：签到截断前优先级排序（大厂/高价值置前、重复失败靠后） ----------
+    #[test]
+    fn v666_checkin_priority_keywords_markers_and_failures() {
+        use super::{v666_checkin_priority, v666_high_value_keyword, v666_marker_on};
+        use gw_runtime::checkin::{CheckinSite, SiteAccount, SiteState};
+
+        // 标记宽松解析。
+        assert!(!v666_marker_on(&None));
+        assert!(!v666_marker_on(&Some(serde_json::json!(null))));
+        assert!(!v666_marker_on(&Some(serde_json::json!(false))));
+        assert!(!v666_marker_on(&Some(serde_json::json!(0))));
+        assert!(!v666_marker_on(&Some(serde_json::json!("false"))));
+        assert!(!v666_marker_on(&Some(serde_json::json!(""))));
+        assert!(v666_marker_on(&Some(serde_json::json!(true))));
+        assert!(v666_marker_on(&Some(serde_json::json!(1))));
+        assert!(v666_marker_on(&Some(serde_json::json!("yes"))));
+        assert!(v666_marker_on(&Some(serde_json::json!(["x"]))));
+        assert!(v666_marker_on(&Some(serde_json::json!({"k": 1}))));
+
+        // 关键词：Tree/沃克/body迪 大小写不敏感；Co 只按独立词。
+        assert!(v666_high_value_keyword("api_xistree_hk"));
+        assert!(v666_high_value_keyword("TreeAI"));
+        assert!(v666_high_value_keyword("沃克中转"));
+        assert!(v666_high_value_keyword("body迪"));
+        assert!(v666_high_value_keyword("api_co_cn"));
+        assert!(v666_high_value_keyword("Co"));
+        assert!(v666_high_value_keyword("sensenova"));
+        assert!(!v666_high_value_keyword("example.com"));
+        assert!(!v666_high_value_keyword("codehub"));
+        assert!(!v666_high_value_keyword("cookie"));
+        assert!(!v666_high_value_keyword("普通小站"));
+
+        let base = CheckinSite {
+            name: "普通小站".into(),
+            ..CheckinSite::default()
+        };
+        assert_eq!(v666_checkin_priority(&base, None), 0);
+
+        // 名称含 Tree / 备注含沃克 / large=true / big="yes" → 置前 -100。
+        let mut tree = base.clone();
+        tree.name = "词元树_Tree.ai".into();
+        assert_eq!(v666_checkin_priority(&tree, None), -100);
+        let mut note = base.clone();
+        note.note = "2026-12-01 | 沃克大厂 | 签到+2".into();
+        assert_eq!(v666_checkin_priority(&note, None), -100);
+        let mut large = base.clone();
+        large.large = Some(serde_json::json!(true));
+        assert_eq!(v666_checkin_priority(&large, None), -100);
+        let mut big = base.clone();
+        big.big = Some(serde_json::json!("yes"));
+        assert_eq!(v666_checkin_priority(&big, None), -100);
+        let mut big_off = base.clone();
+        big_off.big = Some(serde_json::json!(false));
+        assert_eq!(v666_checkin_priority(&big_off, None), 0);
+
+        // 多账号 -10。
+        let mut multi = base.clone();
+        multi.accounts = vec![
+            SiteAccount {
+                username: "u1".into(),
+                password: "p".into(),
+                ..SiteAccount::default()
+            },
+            SiteAccount {
+                username: "u2".into(),
+                password: "p".into(),
+                ..SiteAccount::default()
+            },
+        ];
+        assert_eq!(v666_checkin_priority(&multi, None), -10);
+
+        // 失败/凭据/上次失败/验证码靠后（SiteState 有私有字段，统一走 serde 反序列化构造）。
+        let st = |v: serde_json::Value| -> SiteState { serde_json::from_value(v).unwrap() };
+        let st_fail1 = st(serde_json::json!({"fail_n": 1}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_fail1)), 20);
+        let st_fail2 = st(serde_json::json!({"fail_n": 2}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_fail2)), 40);
+        let st_fail3 = st(serde_json::json!({"fail_n": 3}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_fail3)), 80);
+        // fail_n 极大也不溢出。
+        let st_fail_max = st(serde_json::json!({"fail_n": u32::MAX}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_fail_max)), 80);
+        let st_cred = st(serde_json::json!({"cred_n": 2}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_cred)), 30);
+        let st_last_fail = st(serde_json::json!({
+            "last_run": "2026-12-31 08:00:00",
+            "ok": false
+        }));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_last_fail)), 20);
+        // 上次成功不加分。
+        let st_last_ok = st(serde_json::json!({
+            "last_run": "2026-12-31 08:00:00",
+            "ok": true
+        }));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_last_ok)), 0);
+        let st_cap = st(serde_json::json!({"msg": "需要人机验证"}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_cap)), 20);
+        let st_hopeless = st(serde_json::json!({"msg": "签到功能未启用"}));
+        assert_eq!(v666_checkin_priority(&base, Some(&st_hopeless)), 20);
+        // 叠加：大厂 + 多账号 + fail_n=3 → -100-10+80 = -30，仍排普通站 0 之前。
+        let st_combo = st(serde_json::json!({"fail_n": 3}));
+        let mut hv_multi = tree.clone();
+        hv_multi.accounts = multi.accounts.clone();
+        assert_eq!(v666_checkin_priority(&hv_multi, Some(&st_combo)), -30);
+        assert!(v666_checkin_priority(&hv_multi, Some(&st_combo)) < 0);
+        // 普通站 + 重复失败 → 80，排在普通正常站之后。
+        assert!(v666_checkin_priority(&base, Some(&st_fail3)) > 0);
+    }
+
+    // ---------- v0.2.666：豆包 login 粘贴 Cookie 导入字段解析与助手 ----------
+    #[test]
+    fn v666_doubao_login_fields_and_cookie_import() {
+        use super::{v666_doubao_login_fields, DoubaoCookieBody};
+
+        // 缺字段 / 空白 → None；正常值去首尾空白。
+        let empty = DoubaoCookieBody {
+            cookie: None,
+            label: None,
+            user_id: None,
+        };
+        assert_eq!(v666_doubao_login_fields(&empty), (None, None, None));
+        let blank = DoubaoCookieBody {
+            cookie: Some("   ".into()),
+            label: Some("\t".into()),
+            user_id: Some("  ".into()),
+        };
+        assert_eq!(v666_doubao_login_fields(&blank), (None, None, None));
+        let full = DoubaoCookieBody {
+            cookie: Some("  sessionid=abc; sid_guard=xyz  ".into()),
+            label: Some(" 我的豆包 ".into()),
+            user_id: Some(" u-123 ".into()),
+        };
+        assert_eq!(
+            v666_doubao_login_fields(&full),
+            (
+                Some("sessionid=abc; sid_guard=xyz".into()),
+                Some("我的豆包".into()),
+                Some("u-123".into()),
+            )
+        );
+        // 只带 cookie（label/user_id 缺省）。
+        let only_cookie = DoubaoCookieBody {
+            cookie: Some("sid_guard=only".into()),
+            label: None,
+            user_id: None,
+        };
+        assert_eq!(
+            v666_doubao_login_fields(&only_cookie),
+            (Some("sid_guard=only".into()), None, None)
+        );
+
+        // 复用豆包 Cookie 归一助手：label 缺省 "Doubao Cookie"，domain=www.doubao.com。
+        let t = gw_runtime::extra_providers::doubao_import_cookie_string(
+            "Cookie: sessionid=abc; sid_guard=xyz",
+            None,
+        )
+        .expect("合法 Cookie 应可导入");
+        assert_eq!(t.label, "Doubao Cookie");
+        assert_eq!(t.access_token, "sessionid=abc; sid_guard=xyz");
+        assert_eq!(t.domain.as_deref(), Some("www.doubao.com"));
+        let t2 = gw_runtime::extra_providers::doubao_import_cookie_string(
+            "sessionid=abc; sid_guard=xyz",
+            Some(" 我的豆包 "),
+        )
+        .unwrap();
+        assert_eq!(t2.label, "我的豆包");
+        // 空 Cookie / 空 sessionid 明确报错。
+        assert!(gw_runtime::extra_providers::doubao_import_cookie_string("  ", None).is_err());
+        assert!(gw_runtime::extra_providers::doubao_import_cookie_string("sessionid=; sid=1", None).is_err());
     }
 }

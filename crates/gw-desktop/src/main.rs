@@ -28,6 +28,26 @@ use gw_api::{App, AppConfig, Ctx};
 pub(crate) const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
 
+/// v0.2.666：Windows 任务栏分组 / 图标归属用的显式 AppUserModelID。
+/// 与 tauri.conf.json 的 identifier 保持一致，安装版快捷方式与运行中窗口可归为同一任务栏项。
+const APP_USER_MODEL_ID: &str = "com.relaygateway.desktop";
+
+/// v0.2.666：必须在创建任何窗口 / 托盘图标之前调用（main 第一条语句）。
+/// FFI 传入的 PCWSTR 指向本函数内的 UTF-16 缓冲；缓冲在调用返回前始终存活。
+#[cfg(windows)]
+fn set_app_user_model_id() {
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let wide: Vec<u16> = APP_USER_MODEL_ID
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // HRESULT < 0 表示失败：此时不阻塞启动，窗口仍会回退到 with_icon / exe 资源图标。
+    let _hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+}
+
+#[cfg(not(windows))]
+fn set_app_user_model_id() {}
+
 /// v0.2.356：读取主屏工作区（排除任务栏），并按系统 DPI 换算成 egui 逻辑点。
 /// 失败时返回 None，调用方回退到固定默认尺寸（另有 eframe 的 clamp_size_to_monitor_size 兜底）。
 #[cfg(windows)]
@@ -340,6 +360,8 @@ pub(crate) fn open_config_dir(config_path: &Path) {
 }
 
 fn main() -> anyhow::Result<()> {
+    // v0.2.666：最早处声明进程 AppUserModelID（早于单实例互斥、窗口与托盘创建）。
+    set_app_user_model_id();
     tune_mimalloc();
     // 单实例：已有实例在跑就直接唤醒它并退出本进程。
     if !api::claim_single_instance() {

@@ -1413,7 +1413,9 @@ impl SeriesSummary {
             fail_buckets: fail_bn,
             peak_idx: None,
         };
-        let s = root.get("summary").cloned().unwrap_or(Value::Null);
+        // v0.2.666：空闲绘制优化 —— 借用 summary 对象，避免每帧深拷贝整个 summary JSON。
+        let null_s = Value::Null;
+        let s = root.get("summary").unwrap_or(&null_s);
         if s.is_object() {
             // v0.2.548：summary 覆盖值非有限兜底 —— 字段缺失或为非有限值（NaN / Inf）时回落本地推算默认值 d，
             // 不再把非有限值透传给 out.ok / total / peak / p95 等读数；有限值逐位不变。
@@ -15425,6 +15427,96 @@ mod v665_tests {
                 let n: f32 = v665_ov_single_point_dot_r(dark, peak, true);
                 let w: f32 = v665_ov_single_point_dot_r(dark, peak, false);
                 assert!(n <= w);
+            }
+        }
+    }
+}
+
+/// v0.2.666：summary 覆盖值有限性回落——v 有限时原样返回（保留 -0.0 符号位），
+/// 否则返回 fallback（fallback 亦非有限时回落 +0.0）。
+/// 调用点：无（summary 字段回落助手）；测试：v666_summary_finite_or_branches。
+pub fn v666_summary_finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else if fallback.is_finite() {
+        fallback
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.666：Catmull-Rom 样条采样容量——n < 3 时原样返回 n（直接返回输入点集），
+/// 否则 (n − 1) × 8 + 1，饱和运算防止极大 n 溢出。
+/// 调用点：无（样条采样容量助手）；测试：v666_smooth_capacity_bounds。
+pub fn v666_smooth_capacity(n: usize) -> usize {
+    if n < 3 {
+        n
+    } else {
+        (n - 1).saturating_mul(8).saturating_add(1)
+    }
+}
+
+/// v0.2.666：图表悬停圆点透明度——暗色基 0.92 / 亮色基 0.88，悬停加 0.04，窄体再减 0.03，
+/// 夹紧到 0.0..=1.0（常量入参无回落分支）。
+/// 调用点：无（悬停圆点对比旋钮）；测试：v666_hover_dot_alpha_bounds。
+pub fn v666_hover_dot_alpha(dark: bool, hovered: bool, narrow: bool) -> f32 {
+    let base = if dark { 0.92f32 } else { 0.88f32 };
+    let hov = if hovered { base + 0.04f32 } else { base };
+    let raw = if narrow { hov - 0.03f32 } else { hov };
+    raw.clamp(0.0f32, 1.0f32)
+}
+
+#[cfg(test)]
+mod v666_tests {
+    use super::{v666_hover_dot_alpha, v666_smooth_capacity, v666_summary_finite_or};
+
+    #[test]
+    fn v666_summary_finite_or_branches() {
+        assert_eq!(v666_summary_finite_or(12.5, 3.5).to_bits(), 0x4029000000000000u64);
+        assert_eq!(v666_summary_finite_or(-0.0, 3.5).to_bits(), 0x8000000000000000u64);
+        assert_eq!(v666_summary_finite_or(f64::NAN, 3.5), 3.5);
+        assert_eq!(v666_summary_finite_or(f64::INFINITY, 3.5), 3.5);
+        assert_eq!(v666_summary_finite_or(f64::NEG_INFINITY, 3.5), 3.5);
+        assert_eq!(v666_summary_finite_or(f64::NAN, f64::NAN).to_bits(), 0u64);
+        assert_eq!(v666_summary_finite_or(f64::INFINITY, f64::NEG_INFINITY).to_bits(), 0u64);
+        assert_eq!(v666_summary_finite_or(0.0, 3.5), 0.0);
+    }
+
+    #[test]
+    fn v666_smooth_capacity_bounds() {
+        assert_eq!(v666_smooth_capacity(0), 0);
+        assert_eq!(v666_smooth_capacity(1), 1);
+        assert_eq!(v666_smooth_capacity(2), 2);
+        assert_eq!(v666_smooth_capacity(3), 17);
+        assert_eq!(v666_smooth_capacity(10), 73);
+        assert_eq!(v666_smooth_capacity(usize::MAX), usize::MAX);
+        for n in [0usize, 1, 2, 3, 4, 8, 64, 1024] {
+            let c = v666_smooth_capacity(n);
+            if n < 3 {
+                assert_eq!(c, n);
+            } else {
+                assert_eq!(c, (n - 1) * 8 + 1);
+                assert!(c >= n);
+            }
+        }
+    }
+
+    #[test]
+    fn v666_hover_dot_alpha_bounds() {
+        assert_eq!(v666_hover_dot_alpha(true, true, true).to_bits(), 0x3f6e147cu32);
+        assert_eq!(v666_hover_dot_alpha(true, true, false).to_bits(), 0x3f75c290u32);
+        assert_eq!(v666_hover_dot_alpha(true, false, true).to_bits(), 0x3f63d70bu32);
+        assert_eq!(v666_hover_dot_alpha(true, false, false).to_bits(), 0x3f6b851fu32);
+        assert_eq!(v666_hover_dot_alpha(false, true, true).to_bits(), 0x3f63d70bu32);
+        assert_eq!(v666_hover_dot_alpha(false, true, false).to_bits(), 0x3f6b851fu32);
+        assert_eq!(v666_hover_dot_alpha(false, false, true).to_bits(), 0x3f59999au32);
+        assert_eq!(v666_hover_dot_alpha(false, false, false).to_bits(), 0x3f6147aeu32);
+        for dark in [true, false] {
+            for narrow in [true, false] {
+                let idle: f32 = v666_hover_dot_alpha(dark, false, narrow);
+                let hov: f32 = v666_hover_dot_alpha(dark, true, narrow);
+                assert!(idle >= 0.0f32 && hov <= 1.0f32);
+                assert!(hov >= idle);
             }
         }
     }

@@ -139,7 +139,9 @@ mod ovpanels;
 use ov::OvDrag;
 use crate::dash;
 
-const POLL_SECS: u64 = 5;
+/// v0.2.666：降低空闲轮询频率（5s → 10s），配合 logic() 的最小重绘间隔 1s，
+/// 空闲时不再高频唤醒 CPU / 后端。
+const POLL_SECS: u64 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -475,6 +477,8 @@ pub struct NativeApp {
     prov_flow: Option<ProvFlow>,
     prov_flow_poll: Instant,
     prov_inputs: Vec<(String, String)>,
+    /// v0.2.666：已主动提醒过「需重新登录」的账号 id 集合（重登成功 / 账号恢复后清除）。
+    relogin_reminded: std::collections::HashSet<String>,
     _tray: Option<tray_icon::TrayIcon>,
     _menu: Option<muda::Menu>,
     _items: Vec<muda::MenuItem>,
@@ -668,6 +672,7 @@ impl NativeApp {
             prov_flow: None,
             prov_flow_poll: now,
             prov_inputs: Vec::new(),
+            relogin_reminded: std::collections::HashSet::new(),
             _tray: tray,
             _menu: menu,
             _items: items,
@@ -796,8 +801,11 @@ impl NativeApp {
 
     /// 当前视图需要的全部 (key, path, ttl)。
     fn wants(&self) -> Vec<(String, String, f64)> {
+        // v0.2.666：stats TTL 聚焦 5s / 失焦 15s（纯函数 v666_stats_ttl），与概览页口径一致。
+        let focused = self.ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let stats_ttl = v666_stats_ttl(focused);
         let mut v = vec![
-            ("stats".to_string(), "/api/stats?lite=1".to_string(), 5.0),
+            ("stats".to_string(), "/api/stats?lite=1".to_string(), stats_ttl),
             ("series".to_string(), format!("/api/series?minutes={}", self.series_min), 5.0),
         ];
         let p = self.view_path();
@@ -809,7 +817,11 @@ impl NativeApp {
             View::Settings => 10.0,
             _ => 6.0,
         };
-        v.push((self.view.id().to_string(), p.clone(), ttl));
+        // v0.2.666：Logs 页改用独立 key `logs_calls`（不再与 Overview 共享 `calls`），避免筛选污染首页；
+        // 其余视图仍用 view.id() 作为主数据 key。
+        if self.view != View::Logs {
+            v.push((self.view.id().to_string(), p.clone(), ttl));
+        }
         match self.view {
             View::Overview => {
                 v.push(("checkin_status".into(), "/api/checkin/status".into(), 10.0));
@@ -823,16 +835,20 @@ impl NativeApp {
                 if d.has("modelRank") || d.has("cost") {
                     v.push(("ledger".into(), "/api/usage/ledger".into(), 30.0));
                 }
-                if d.has("calls") || d.has("failRank") {
-                    v.push(("calls".into(), "/api/calls?limit=60".into(), 5.0));
-                }
+                // v0.2.666：移除旧的 ("calls", "/api/calls?limit=60", 5.0) —— ov.rs 已用专属 `ov_calls` key 拉取，
+                // 避免与日志页共享 key 互相覆盖。
             }
             View::Logs => {
-                v.push(("calls".into(), p, 4.0));
+                v.push(("logs_calls".into(), p, 4.0));
                 v.push(("checkin_status".into(), "/api/checkin/status".into(), 6.0));
+                v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 10.0));
             }
             View::Checkin => {
                 v.push(("checkin_status".into(), "/api/checkin/status".into(), 6.0));
+                v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 10.0));
+            }
+            View::Subscriptions => {
+                v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 10.0));
             }
             View::Ecosystem => {
                 v.push(("https".into(), "/api/https".into(), 20.0));
@@ -892,13 +908,15 @@ impl NativeApp {
                         self.update_prov_flow(&v);
                         continue;
                     }
+                    // v0.2.666：账号过期 / needs_relogin 首次出现时主动 toast 提醒（按账号 id 记录已提醒集合）。
+                    self.note_relogin_reminders(&key, &v, now);
                     self.cache.insert(key.clone(), v);
                     self.at.insert(key.clone(), now);
                     self.fail_at.remove(&key);
                 }
                 Event::Res(key, Err(e)) => {
                     self.fail_at.insert(key.clone(), now);
-                    if key == self.view.id() || key == "stats" {
+                    if key == self.view.id() || key == "logs_calls" || key == "stats" {
                         self.toast = Some((format!("加载失败：{e}"), now));
                     }
                 }
@@ -1006,6 +1024,70 @@ impl NativeApp {
         }
     }
 
+    /// v0.2.666：扫描 subscriptions / providers 响应里的账号，首次发现 needs_relogin 时主动 toast 提醒；
+    /// 按账号 id 记录已提醒集合，账号恢复（重登成功或不再 needs_relogin）后自动移出集合。
+    fn note_relogin_reminders(&mut self, key: &str, v: &Value, now: Instant) {
+        if key != "subscriptions" && key != "providers" {
+            return;
+        }
+        let mut all: Vec<String> = Vec::new();
+        let mut need: Vec<String> = Vec::new();
+        let push_acc = |a: &Value, all: &mut Vec<String>, need: &mut Vec<String>| {
+            if !a.is_object() {
+                return;
+            }
+            let id = jstr(a, "id");
+            let lab = a
+                .get("label")
+                .and_then(|x| x.as_str())
+                .or_else(|| a.get("name").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let k = if !id.is_empty() {
+                id.to_string()
+            } else if !lab.is_empty() {
+                lab.to_string()
+            } else {
+                return;
+            };
+            all.push(k.clone());
+            if jbool(a, "needs_relogin") {
+                need.push(k);
+            }
+        };
+        for a in jarr(v, "accounts") {
+            push_acc(a, &mut all, &mut need);
+        }
+        for p in jarr(v, "providers") {
+            for a in jarr(p, "accounts") {
+                push_acc(a, &mut all, &mut need);
+            }
+            if let Some(a) = p.get("account") {
+                push_acc(a, &mut all, &mut need);
+            }
+        }
+        if all.is_empty() {
+            return;
+        }
+        // 仅保留当前仍 needs_relogin 的账号，账号恢复 / 重登成功后即从已提醒集合清除。
+        self.relogin_reminded.retain(|k| need.iter().any(|x| x == k));
+        let mut fresh: Vec<String> = Vec::new();
+        for k in &need {
+            if self.relogin_reminded.insert(k.clone()) {
+                fresh.push(k.clone());
+            }
+        }
+        if !fresh.is_empty() {
+            self.toast = Some((
+                format!(
+                    "有 {} 个账号需重新登录（{}），请到「登录反代」页重新登录或导入",
+                    fresh.len(),
+                    fresh[0]
+                ),
+                now,
+            ));
+        }
+    }
+
     /// §4.438：把后端返回的 flow JSON 写入进行中流程，必要时打开浏览器。
     fn start_sub_flow(&mut self, fl: &Value) {
         let pid = jstr(fl, "provider").to_string();
@@ -1064,12 +1146,51 @@ impl NativeApp {
         let now = Instant::now();
         if status == "done" {
             let label = jstr(fl, "account_label").to_string();
-            let who = if label.is_empty() { provider_name } else { label };
-            self.toast = Some((format!("已登录并启用：{who}"), now));
+            let who = if label.is_empty() { provider_name } else { label.clone() };
+            // v0.2.666：登录返回同账号 / 重复账号时提示已合并 / 发现重复。
+            let dup_note = {
+                let mut found = jbool(fl, "duplicate")
+                    || jbool(fl, "merged")
+                    || !jstr(fl, "merged_into").is_empty()
+                    || !jstr(fl, "duplicate_of").is_empty();
+                if !label.is_empty() {
+                    if let Some(d) = self.cache.get("subscriptions") {
+                        for p in jarr(d, "providers") {
+                            for a in jarr(p, "accounts") {
+                                let lab = a
+                                    .get("label")
+                                    .and_then(|x| x.as_str())
+                                    .or_else(|| a.get("name").and_then(|x| x.as_str()))
+                                    .unwrap_or("");
+                                if !lab.is_empty() && lab.eq_ignore_ascii_case(&label) {
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if found {
+                    Some(format!("检测到重复账号「{who}」：已合并到现有账号"))
+                } else {
+                    None
+                }
+            };
+            // 重登成功：清除该账号的已提醒记录（后续刷新若仍异常可再次提醒）。
+            if !who.is_empty() {
+                self.relogin_reminded.retain(|k| k != &who && !k.contains(&who));
+            }
+            self.toast = Some((
+                match dup_note {
+                    Some(n) => format!("已登录并启用：{who} · {n}"),
+                    None => format!("已登录并启用：{who}"),
+                },
+                now,
+            ));
             self.sub_flow = None;
             self.fail_at.remove("subscriptions");
             self.api.get_force("subscriptions", "/api/subs");
             self.api.get_force("stats", "/api/stats?lite=1");
+            self.api.get_force("checkin_usage", "/api/checkin/usage");
         } else if status == "error" {
             let e = jstr(fl, "error").to_string();
             let msg = if e.is_empty() { "未知错误".to_string() } else { e };
@@ -1146,15 +1267,39 @@ impl NativeApp {
         }
         let now = Instant::now();
         if status == "done" {
-            let who = if label.is_empty() { key } else { label };
-            self.toast = Some((format!("已登录 provider：{who}"), now));
+            let who = if label.is_empty() { key.clone() } else { label };
+            // v0.2.666：同 provider 再次登录（已有凭证）时提示已合并 / 更新。
+            let dup = {
+                let mut found = jbool(v, "duplicate") || jbool(v, "merged");
+                if let Some(pv) = self.cache.get("providers") {
+                    if jarr(pv, "providers")
+                        .iter()
+                        .any(|p| jstr(p, "key") == key && jbool(p, "signed_in"))
+                    {
+                        found = true;
+                    }
+                }
+                found
+            };
+            let msg = if dup {
+                format!("已登录 provider：{who} · 检测到重复/已有凭证，已合并更新")
+            } else {
+                format!("已登录 provider：{who}")
+            };
+            self.toast = Some((msg, now));
+            if !who.is_empty() {
+                self.relogin_reminded.retain(|k| !k.contains(&who));
+            }
             self.prov_flow = None;
             self.fail_at.remove("providers");
             self.api.get_force("providers", "/api/providers");
             let vp = self.view_path();
             let vid = self.view.id().to_string();
-            self.api.get_force(&vid, &vp);
+            if self.view != View::Logs {
+                self.api.get_force(&vid, &vp);
+            }
             self.api.get_force("stats", "/api/stats?lite=1");
+            self.api.get_force("checkin_usage", "/api/checkin/usage");
         } else {
             let e = jstr(&flow, "error").to_string();
             let msg = if !e.is_empty() {
@@ -2738,7 +2883,8 @@ impl eframe::App for NativeApp {
                 self.sync();
             }
             let left = Duration::from_secs(POLL_SECS).saturating_sub(self.last_poll.elapsed());
-            ctx.request_repaint_after(left.max(Duration::from_millis(250)));
+            // v0.2.666：最小重绘间隔 250ms → 1000ms，空闲时不再每秒多次唤醒。
+            ctx.request_repaint_after(left.max(Duration::from_millis(1000)));
         }
     }
 
@@ -3130,7 +3276,8 @@ fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(cr))
-        .inner_margin(Margin::same(16))
+        // v0.2.666：压缩卡片内边距（16 → 12），减少页面留白。
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -3927,10 +4074,11 @@ fn routing_row(ui: &mut Ui, col: &Colors, label: &str, tip: &str, add: impl FnOn
         .fill(pt::mix(col.surface, col.ink, if dark { 0.03 } else { 0.018 }))
         .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 5))
+        // v0.2.666：压缩设置行边距（(10,5) → (8,4)）与标签列宽（104 → 92），消除留白与文字挤出。
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(Vec2::new(104.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(Vec2::new(92.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (ltk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                     pt::glow(ui.painter(), ltk, 2, col.accent, v641_stroke_mid_a(dark), 5);
@@ -5217,7 +5365,8 @@ fn loading_pill(ui: &mut Ui, col: &Colors) {
         pt::ui_font(11.8),
         pt::mix(col.muted, col.accent, 0.22),
     );
-    ui.ctx().request_repaint();
+    // v0.2.666：呼吸圆点动画改定时重绘（120ms），不再每帧无条件 request_repaint 常驻空转。
+    ui.ctx().request_repaint_after(Duration::from_millis(120));
 }
 
 fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &mut bool) {
@@ -7487,12 +7636,25 @@ impl NativeApp {
             "登录反代",
             "订阅凭证与反代登录会话 · WorkBuddy / Trae SOLO / Codex / Gemini / Qoder / CodeArts 等 · 默认关闭零开销",
         );
+        // v0.2.666：页面顶部「签到与使用统计」卡片。
+        self.usage_stats_card(ui, col);
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         if data.is_null() {
             empty_hint(ui, col, true, "暂无数据");
             return;
         }
         let base_url = self.base_url.clone();
+        // v0.2.666：账号可用性统计核对（可用 = 已启用且未需重登且未过期；需重登 = needs_relogin=true）。
+        let now_s = now_secs();
+        let mut acc_tot = 0usize;
+        let mut acc_avail = 0usize;
+        let mut acc_relog = 0usize;
+        for p in jarr(&data, "providers") {
+            let (t, av, rl) = v666_acct_avail(jarr(p, "accounts"), now_s);
+            acc_tot += t;
+            acc_avail += av;
+            acc_relog += rl;
+        }
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         let mut dels: Vec<(String, String)> = Vec::new();
         let mut logins: Vec<(String, String)> = Vec::new();
@@ -7512,6 +7674,23 @@ impl NativeApp {
                 &format!("账号总数 {}", group_num(jint(&data, "total_accounts"))),
                 col.info(),
             );
+            // v0.2.666：可用性统计核对（可用 / 需重登），与账号行实时计数一致。
+            pill_tip(
+                ui,
+                col,
+                &format!("可用 {}/{}", group_num(acc_avail as i64), group_num(acc_tot as i64)),
+                if acc_avail > 0 { col.ok() } else { col.muted },
+                "可用账号：已启用、未需重登且未过期 / 账号总数（按各 provider 账号列表实时核对）",
+            );
+            if acc_relog > 0 {
+                pill_tip(
+                    ui,
+                    col,
+                    &format!("需重登 {}", group_num(acc_relog as i64)),
+                    col.bad(),
+                    "needs_relogin=true 的账号数：刷新凭证失效，需重新登录或重新导入",
+                );
+            }
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
                 RichText::new("用浏览器 OAuth / 设备码授权，或一键导入本机凭证、手动粘贴 Token")
@@ -7924,15 +8103,27 @@ impl NativeApp {
                             )
                             .on_hover_text(format!("模型前缀：{}*", pfx));
                         });
+                    // v0.2.666：账号行可用性统计核对 —— 可用 = 已启用且未需重登且未过期；需重登单独计数。
+                    let (p_tot, p_avail, p_relog) = v666_acct_avail(jarr(p, "accounts"), now_s);
                     if on {
-                        pill(
+                        pill_tip(
                             ui,
                             col,
-                            &format!("已启用 · {}/{} 可用", group_num(jint(p, "active_count")), group_num(jint(p, "account_count"))),
+                            &format!("已启用 · {}/{} 可用", group_num(p_avail as i64), group_num(p_tot as i64)),
                             col.ok(),
+                            "可用账号：已启用、未需重登且访问令牌未过期 / 该 provider 账号总数",
                         );
                     } else {
                         pill(ui, col, "未启用（零开销）", col.muted);
+                    }
+                    if p_relog > 0 {
+                        pill_tip(
+                            ui,
+                            col,
+                            &format!("需重登 {}", group_num(p_relog as i64)),
+                            col.bad(),
+                            "该 provider 下 needs_relogin=true 的账号数，需重新登录或重新导入凭证",
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let b_toggle = btn_small(ui, col, if on { "停用" } else { "启用" })
@@ -8902,8 +9093,12 @@ impl NativeApp {
     // ---------- 监控与流水 ----------
     fn view_logs(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "监控与流水", "实时请求日志与调用流水");
-        let calls_doc = self.cached(self.view.id()).unwrap_or(Value::Null);
+        // v0.2.666：Logs 使用独立 key `logs_calls`（不再与 Overview 共享 `calls`），筛选只刷新本 key。
+        let calls_doc = self.cached("logs_calls").unwrap_or(Value::Null);
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
+        // 站点列查缓存 groups 的 name / path（groups_full 优先，回退 groups）。
+        let groups_doc = self.cached("groups_full").or_else(|| self.cached("groups")).unwrap_or(Value::Null);
+        let grows: Vec<Value> = jarr(&groups_doc, "data").to_vec();
         let summary = calls_doc.get("summary").unwrap_or(&Value::Null);
         ui.columns(4, |cols| {
             // v0.2.530：调用记录未加载（calls_doc 为空）时 Token 主数字显示「—」并降 muted；
@@ -9044,8 +9239,7 @@ impl NativeApp {
             if toggle_tip(ui, col, &mut lfail, "仅看失败", "仅看失败：只保留最近调用中状态失败的请求记录") {
                 if lfail != self.logs_only_fail {
                     self.logs_only_fail = lfail;
-                    let vid = self.view.id().to_string();
-                    self.api.get_force(&vid, &self.view_path());
+                    self.api.get_force("logs_calls", &self.view_path());
                 }
             }
             let has_any = !lq.trim().is_empty() || lfail || self.logs_only_fail || lproto_changed || !lproto.is_empty() || !self.logs_protocol.is_empty();
@@ -9093,8 +9287,7 @@ impl NativeApp {
                 self.logs_q = lq.trim().to_string();
                 self.logs_protocol = lproto;
             }
-            let vid = self.view.id().to_string();
-            self.api.get_force(&vid, &self.view_path());
+            self.api.get_force("logs_calls", &self.view_path());
         }
         ui.add_space(8.0);
         card(ui, col, |ui| {
@@ -9120,8 +9313,9 @@ impl NativeApp {
                     empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
                 }
             } else {
-                egui::Grid::new("tbl_calls").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
-                    for h in ["模型", "账号", "耗时", "首字", "速率", "Token", "状态"] {
+                // v0.2.666：新增「站点」列（site_host → site → groups name/path → gid），列数 8 → 9。
+                egui::Grid::new("tbl_calls").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                    for h in ["模型", "账号", "站点", "耗时", "首字", "速率", "Token", "状态"] {
                         th(ui, col, h);
                     }
                     row_end(ui);
@@ -9151,6 +9345,19 @@ impl NativeApp {
                             });
                         chip_lit(ui.painter(), cm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(c_acc, 20)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(c_acc);
+                        // v0.2.666：站点列（site_host 优先 → site → 缓存 groups 的 name/path → gid）。
+                        let c_gid = jstr(c, "gid");
+                        let (c_gname, c_gpath) = grows
+                            .iter()
+                            .find(|g| {
+                                let gid = jstr(g, "id");
+                                !gid.is_empty() && gid == c_gid
+                            })
+                            .map(|g| (jstr(g, "name"), jstr(g, "path")))
+                            .unwrap_or(("", ""));
+                        let c_site = v666_site_label(jstr(c, "site_host"), jstr(c, "site"), c_gname, c_gpath, c_gid);
+                        ui.label(RichText::new(trunc(&c_site, 24)).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
+                            .on_hover_text(format!("站点 / 域名：{c_site}（gid：{}）", if c_gid.is_empty() { "—" } else { c_gid }));
                         let ms = jint(c, "ms");
                         let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.info() } else { col.warn() };
                         // v0.2.452：耗时改语义色芯片。
@@ -9585,8 +9792,9 @@ impl NativeApp {
                     empty_hint(ui, col, data.is_null(), "暂无调用历史");
                 }
             } else {
-                egui::Grid::new("tbl_callhist").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
-                    for h in ["时间", "模型", "账号", "耗时", "速率", "Token", "费用($)", "状态", "备注"] {
+                // v0.2.666：新增「站点」列（site_host → site → gid），列数 10 → 11。
+                egui::Grid::new("tbl_callhist").num_columns(11).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                    for h in ["时间", "模型", "账号", "站点", "耗时", "速率", "Token", "费用($)", "状态", "备注"] {
                         th(ui, col, h);
                     }
                     row_end(ui);
@@ -9619,6 +9827,11 @@ impl NativeApp {
                             });
                         chip_lit(ui.painter(), hm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(h_acc, 18)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(h_acc);
+                        // v0.2.666：站点列（历史行 site_host/site 已由后端补全，缺失回退 gid）。
+                        let h_gid = jstr(r, "gid");
+                        let h_site = v666_site_label(jstr(r, "site_host"), jstr(r, "site"), "", "", h_gid);
+                        ui.label(RichText::new(trunc(&h_site, 24)).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
+                            .on_hover_text(format!("站点 / 域名：{h_site}（gid：{}）", if h_gid.is_empty() { "—" } else { h_gid }));
                         let ms = jint(r, "ms");
                         let ms_col = if ms <= 1500 {
                             col.ok()
@@ -9730,9 +9943,186 @@ impl NativeApp {
         apply_ops(self, &ops);
     }
 
+    /// v0.2.666：页面顶部「签到与使用统计」卡片 —— 优先读 `/api/checkin/usage` 的 `usage_today`，
+    /// 缺失时回退 `checkin_status` / `ledger` / 调用缓存字段；缺失项安全显示 0 / 未知，不显示假读数。
+    fn usage_stats_card(&self, ui: &mut Ui, col: &Colors) {
+        let cu = self.cached("checkin_usage").unwrap_or(Value::Null);
+        let ck = self.cached("checkin_status").unwrap_or(Value::Null);
+        let ledger = self.cached("ledger").unwrap_or(Value::Null);
+        let ut = cu.get("usage_today").cloned().unwrap_or(Value::Null);
+        let has_ut = !ut.is_null();
+        let loaded = has_ut || !ck.is_null();
+        let points_bal = if ut.get("points_balance").is_some() {
+            jf(&ut, "points_balance")
+        } else if ut.get("balance").is_some() {
+            jf(&ut, "balance")
+        } else if !ck.is_null() {
+            jf(&ck, "normal_balance") + jf(&ck, "big_balance")
+        } else {
+            0.0
+        };
+        let spent = if ut.get("points_spent").is_some() {
+            jf(&ut, "points_spent")
+        } else if ut.get("spend_points").is_some() {
+            jf(&ut, "spend_points")
+        } else if ut.get("used_points").is_some() {
+            jf(&ut, "used_points")
+        } else if ledger.get("points_spent").is_some() {
+            jf(&ledger, "points_spent")
+        } else {
+            0.0
+        };
+        let calls_today = if ut.get("calls_today").is_some() {
+            jint(&ut, "calls_today")
+        } else if ut.get("calls").is_some() {
+            jint(&ut, "calls")
+        } else {
+            jint(&ck, "calls_today")
+        };
+        let checked = if ut.get("checked_in_today").is_some() {
+            jbool(&ut, "checked_in_today")
+        } else if ut.get("checkin_ok_today").is_some() {
+            jint(&ut, "checkin_ok_today") > 0
+        } else if ut.get("checkin_ran_today").is_some() {
+            jint(&ut, "checkin_ran_today") > 0
+        } else {
+            jint(&ck, "ok_today") > 0 || jint(&ck, "ran_today") > 0
+        };
+        let points_today = if ut.get("points_today").is_some() {
+            jf(&ut, "points_today")
+        } else if ut.get("today_in").is_some() {
+            jf(&ut, "today_in")
+        } else {
+            jf(&ck, "today_in")
+        };
+        let mut recent: Vec<Value> = jarr(&ut, "recent_calls").to_vec();
+        if recent.is_empty() {
+            if let Some(d) = self.cached("logs_calls") {
+                recent = jarr(&d, "calls").to_vec();
+            }
+        }
+        if recent.is_empty() {
+            if let Some(d) = self.cached("calls") {
+                recent = jarr(&d, "calls").to_vec();
+            }
+        }
+        let groups_doc = self.cached("groups_full").or_else(|| self.cached("groups")).unwrap_or(Value::Null);
+        let grows: Vec<Value> = jarr(&groups_doc, "data").to_vec();
+        let date_txt = cu.get("date").and_then(|x| x.as_str()).unwrap_or("今日").to_string();
+        card(ui, col, |ui| {
+            let sub = if !loaded {
+                "数据加载中…".to_string()
+            } else {
+                format!("{} · 今日消耗积分 {:.2} · 今日调用 {} 次", date_txt, spent, group_num(calls_today))
+            };
+            card_title(ui, col, "签到与使用统计", &sub);
+            let val = |v: String| if loaded { v } else { "—".to_string() };
+            ui.columns(5, |cols| {
+                kpi(
+                    &mut cols[0],
+                    col,
+                    "当前积分",
+                    &val(format!("{:.2}", points_bal)),
+                    if has_ut { "usage_today.points_balance" } else { "回退签到快照余额" },
+                    if points_bal > 0.0 { col.accent } else { col.muted },
+                );
+                kpi(
+                    &mut cols[1],
+                    col,
+                    "今日消耗积分",
+                    &val(format!("{:.2}", spent)),
+                    "缺失字段按 0 显示",
+                    if spent > 0.0 { col.warn() } else { col.muted },
+                );
+                kpi(
+                    &mut cols[2],
+                    col,
+                    "今日调用次数",
+                    &val(group_num(calls_today)),
+                    if has_ut { "usage_today.calls_today" } else { "调用缓存今日调用" },
+                    if calls_today > 0 { col.info() } else { col.muted },
+                );
+                kpi(
+                    &mut cols[3],
+                    col,
+                    "今日是否签到",
+                    &val(if checked { "是".to_string() } else { "否".to_string() }),
+                    if has_ut { "usage_today.checked_in_today" } else { "签到快照回退" },
+                    if checked { col.ok() } else { col.muted },
+                );
+                kpi(
+                    &mut cols[4],
+                    col,
+                    "今日签到所得积分",
+                    &val(format!("{:.2}", points_today)),
+                    "usage_today.points_today / today_in",
+                    if points_today > 0.0 { col.ok() } else { col.muted },
+                );
+            });
+            ui.add_space(6.0);
+            let shown = recent.len().min(6);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("调用历史").size(12.2).strong().color(col.ink));
+                ui.label(
+                    RichText::new(if recent.is_empty() {
+                        "暂无调用记录".to_string()
+                    } else {
+                        format!("最近 {} 条（按时间倒序）", shown)
+                    })
+                    .size(11.0)
+                    .color(col.muted),
+                );
+            });
+            if !recent.is_empty() {
+                egui::Grid::new("tbl_usage_recent")
+                    .num_columns(5)
+                    .with_row_color(tbl_rows(col))
+                    .spacing([10.0, 5.0])
+                    .show(ui, |ui| {
+                        for h in ["时间", "站点", "模型", "耗时", "状态"] {
+                            th(ui, col, h);
+                        }
+                        row_end(ui);
+                        for c in recent.iter().take(6) {
+                            let ts = jint(c, "ts");
+                            ui.label(RichText::new(ago(ts)).size(11.0).color(pt::a(col.muted, 0.92)).monospace())
+                                .on_hover_text(format!("调用时间戳：{ts}"));
+                            let gid = jstr(c, "gid");
+                            let (gname, gpath) = grows
+                                .iter()
+                                .find(|g| {
+                                    let id = jstr(g, "id");
+                                    !id.is_empty() && id == gid
+                                })
+                                .map(|g| (jstr(g, "name"), jstr(g, "path")))
+                                .unwrap_or(("", ""));
+                            let site = v666_site_label(jstr(c, "site_host"), jstr(c, "site"), gname, gpath, gid);
+                            ui.label(RichText::new(trunc(&site, 20)).size(11.0).color(pt::a(col.muted, 0.92)).monospace())
+                                .on_hover_text(format!("站点 / 域名：{site}"));
+                            let mraw = {
+                                let m = jstr(c, "model");
+                                if m.is_empty() { jstr(c, "req_model") } else { m }
+                            };
+                            let mshow = if mraw.is_empty() { "（未知模型）" } else { mraw };
+                            ui.label(RichText::new(trunc(mshow, 28)).size(11.0).color(col.ink).monospace())
+                                .on_hover_text(mshow);
+                            let ms = jint(c, "ms");
+                            ui.label(RichText::new(format!("{} ms", group_num(ms))).size(11.0).color(pt::a(col.muted, 0.92)).monospace());
+                            let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
+                            pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
+                            row_end(ui);
+                        }
+                    });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     // ---------- 签到中心 ----------
     fn view_checkin(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "签到中心", "每日签到执行状态与积分入账");
+        // v0.2.666：页面顶部「签到与使用统计」卡片。
+        self.usage_stats_card(ui, col);
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
@@ -12614,7 +13004,8 @@ impl NativeApp {
                             let fam = jstr(p, "family");
                             let src = jstr(p, "source");
                             let tip = format!("[{} · {}] {}", fam, src, jstr(p, "desc"));
-                            if chip_tip(ui, col, cur_preset == id, name, &tip) && cur_preset != id {
+                            // v0.2.666：每个预设 chip 带「?」并复用 chip_tip 悬停解释（完整说明见下方自动换行文本）。
+                            if chip_tip(ui, col, cur_preset == id, &format!("{} ?", name), &tip) && cur_preset != id {
                                 ops.push((
                                     "/api/settings/schedule".into(),
                                     Some(json!({"preset": id})),
@@ -12622,14 +13013,16 @@ impl NativeApp {
                                 ));
                             }
                         }
-                        if cur_fam == "all" && chip_tip(ui, col, cur_preset.is_empty(), "自定义 / 默认", "未套用任何预设（按下方手工设置）") && !cur_preset.is_empty() {
+                        if cur_fam == "all" && chip_tip(ui, col, cur_preset.is_empty(), "自定义 / 默认 ?", "未套用任何预设（按下方手工设置）") && !cur_preset.is_empty() {
                             ops.push(("/api/settings/schedule".into(), Some(json!({"preset": ""})), "已重置调度预设".into()));
                         }
                     });
                     if let Some(p) = preset_hit {
-                        // v0.2.546：当前预设说明可能很长，按 96 字符截断并保留全文悬停（短文案逐字不变）。
+                        // v0.2.666：去掉 96 字符截断，改为自动换行完整展示当前预设说明。
                         let preset_full = format!("当前预设：{} · 来源 {} · {}", jstr(p, "name"), jstr(p, "source"), jstr(p, "desc"));
-                        ui.label(RichText::new(trunc(&preset_full, 96)).size(11.2).color(col.muted)).on_hover_text(&preset_full);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&preset_full).size(11.2).color(col.muted));
+                        });
                     }
                 });
                 // —— 调度范围 ——
@@ -12686,60 +13079,7 @@ impl NativeApp {
                         }
                     }
                 });
-                // —— 反代通道开关（单独调动反代，可按名称/描述过滤）——
-                routing_row(ui, col, "反代通道", "单独控制允许承接的反代通道：可先按名称/描述过滤，点击禁用/启用（写入 reverse_disabled）", |ui| {
-                    if reverse.is_empty() {
-                        empty_hint(ui, col, false, "尚无已启用的反代通道");
-                    } else {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                text_input(ui, col, &mut self.sched_q_rev, "过滤反代通道名 / 描述…", 200.0, 26.0, false, 11.6);
-                                let n_on = reverse.iter().filter(|r| jbool(r, "enabled") && !rev_dis.iter().any(|d| d == jstr(r, "id"))).count();
-                                ui.label(RichText::new(format!("已启用 {}/{} · 禁用 {} 个", n_on, reverse.len(), group_num(n_disabled as i64))).size(11.2).color(col.muted))
-                                    .on_hover_text("已启用通道数 / 全部通道数 · reverse_disabled 中禁用数");
-                            });
-                            let rneedle = self.sched_q_rev.trim().to_lowercase();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                let mut hit = 0usize;
-                                for r in reverse {
-                                    let id = jstr(r, "id");
-                                    let name = jstr(r, "name");
-                                    let desc = jstr(r, "description");
-                                    if !rneedle.is_empty() && !id.to_lowercase().contains(&rneedle) && !name.to_lowercase().contains(&rneedle) && !desc.to_lowercase().contains(&rneedle) {
-                                        continue;
-                                    }
-                                    hit += 1;
-                                    let en = jbool(r, "enabled");
-                                    let on = en && !rev_dis.iter().any(|d| d == id);
-                                    let tip = format!(
-                                        "{} · 模型 {} · 账号 {}/{} · 通道 {} · {}",
-                                        desc,
-                                        jarr(r, "models").len(),
-                                        jint(r, "active_count"),
-                                        jint(r, "account_count"),
-                                        id,
-                                        if !en { "未启用" } else if on { "点击禁用" } else { "点击启用" }
-                                    );
-                                    if chip_tip(ui, col, on, name, &tip) && en {
-                                        let mut p = policy.clone();
-                                        let mut v: Vec<String> = rev_dis.clone();
-                                        if let Some(pos) = v.iter().position(|d| d == id) {
-                                            v.remove(pos);
-                                        } else {
-                                            v.push(id.to_string());
-                                        }
-                                        p["reverse_disabled"] = json!(v);
-                                        ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("反代通道 {name} 已{}", if on { "禁用" } else { "启用" })));
-                                    }
-                                }
-                                if hit == 0 {
-                                    ui.label(RichText::new("没有匹配该关键字的反代通道").size(11.4).color(col.muted));
-                                }
-                            });
-                        });
-                    }
-                });
+                // v0.2.666：反代通道区块移出主卡，改为独立分组卡片（见本卡下方「反代通道」card）。
                 // —— 8787 分组顺序链（商汤主力组优先，支持过滤海量分组）——
                 routing_row(ui, col, "8787 分组链", "按点击顺序写入 group_order（商汤 sensenova 为主力组）；选 auto 表示其余分组自动补齐；未选时按默认智能评分。可用过滤框在全部启用分组中搜索", |ui| {
                     ui.vertical(|ui| {
@@ -13059,6 +13399,144 @@ impl NativeApp {
                         }
                     });
                 });
+            });
+            // v0.2.666：反代通道独立分组卡片 —— 按用途分组（可承接 / reverse_disabled 禁用 / 后端未启用），
+            // 每个通道补全启用开关（写 reverse_disabled），并新增「免费优先」策略开关（写 policy.free_first）。
+            ui.add_space(8.0);
+            card(ui, col, |ui| {
+                let n_on = reverse
+                    .iter()
+                    .filter(|r| v666_rev_group(jbool(r, "enabled"), jstr(r, "id"), &rev_dis) == 0)
+                    .count();
+                card_title(
+                    ui,
+                    col,
+                    "反代通道",
+                    &format!("{} 个通道 · 可承接 {} · 已禁用 {}", reverse.len(), n_on, rev_dis.len()),
+                );
+                routing_row(
+                    ui,
+                    col,
+                    "免费优先",
+                    "free_first=true：同模型调度时声明免费模型的通道/分组获得加权（优先用免费额度）；写入 policy.free_first，POST /api/settings/schedule",
+                    |ui| {
+                        let mut ff = jbool(&policy, "free_first");
+                        if toggle_tip(
+                            ui,
+                            col,
+                            &mut ff,
+                            "免费优先（free_first）",
+                            "开启后同模型调度优先选择声明免费的分组/通道；关闭按常规评分。保存到 routing_policy.json 后立即生效",
+                        ) {
+                            let mut p = policy.clone();
+                            p["free_first"] = json!(ff);
+                            ops.push((
+                                "/api/settings/schedule".into(),
+                                Some(json!({"policy": p})),
+                                format!("免费优先策略已{}", if ff { "开启" } else { "关闭" }),
+                            ));
+                        }
+                    },
+                );
+                ui.add_space(4.0);
+                if reverse.is_empty() {
+                    empty_hint(ui, col, false, "尚无已启用的反代通道");
+                } else {
+                    ui.horizontal(|ui| {
+                        text_input(ui, col, &mut self.sched_q_rev, "过滤反代通道名 / 描述…", 200.0, 26.0, false, 11.6);
+                        ui.label(
+                            RichText::new(format!("已启用 {}/{} · 禁用 {} 个", n_on, reverse.len(), group_num(rev_dis.len() as i64)))
+                                .size(11.2)
+                                .color(col.muted),
+                        )
+                        .on_hover_text("已启用通道数 / 全部通道数 · reverse_disabled 中禁用数");
+                    });
+                    let rneedle = self.sched_q_rev.trim().to_lowercase();
+                    let mut hit = 0usize;
+                    let group_titles = ["可承接（已启用）", "已禁用（reverse_disabled）", "未启用（后端关闭）"];
+                    let mut grouped: Vec<(u8, Vec<&Value>)> = vec![(0, Vec::new()), (1, Vec::new()), (2, Vec::new())];
+                    for r in reverse {
+                        let id = jstr(r, "id");
+                        let name = jstr(r, "name");
+                        let desc = jstr(r, "description");
+                        if !rneedle.is_empty()
+                            && !id.to_lowercase().contains(&rneedle)
+                            && !name.to_lowercase().contains(&rneedle)
+                            && !desc.to_lowercase().contains(&rneedle)
+                        {
+                            continue;
+                        }
+                        hit += 1;
+                        let g = v666_rev_group(jbool(r, "enabled"), id, &rev_dis) as usize;
+                        if let Some(slot) = grouped.get_mut(g.min(2)) {
+                            slot.1.push(r);
+                        }
+                    }
+                    if hit == 0 {
+                        ui.label(RichText::new("没有匹配该关键字的反代通道").size(11.4).color(col.muted));
+                    }
+                    for (g, items) in grouped {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{} · {} 个", group_titles[g as usize], items.len()))
+                                .size(11.4)
+                                .strong()
+                                .color(if g == 0 { col.ok() } else if g == 1 { col.bad() } else { col.muted }),
+                        );
+                        for r in items {
+                            let id = jstr(r, "id");
+                            let name = jstr(r, "name");
+                            let desc = jstr(r, "description");
+                            let en = jbool(r, "enabled");
+                            let on = g == 0;
+                            let tip = format!(
+                                "{} · 模型 {} · 账号 {}/{} · 通道 {} · {}",
+                                desc,
+                                jarr(r, "models").len(),
+                                jint(r, "active_count"),
+                                jint(r, "account_count"),
+                                id,
+                                if !en { "后端未启用（不可切换）" } else if on { "点击禁用该反代通道" } else { "点击启用该反代通道" }
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                let mut sw = on;
+                                let switched = toggle_tip(ui, col, &mut sw, if name.is_empty() { id } else { name }, &tip);
+                                if switched && en {
+                                    let mut p = policy.clone();
+                                    let mut v: Vec<String> = rev_dis.clone();
+                                    if let Some(pos) = v.iter().position(|d| d == id) {
+                                        v.remove(pos);
+                                    } else {
+                                        v.push(id.to_string());
+                                    }
+                                    p["reverse_disabled"] = json!(v);
+                                    ops.push((
+                                        "/api/settings/schedule".into(),
+                                        Some(json!({"policy": p})),
+                                        format!("反代通道 {name} 已{}", if on { "禁用" } else { "启用" }),
+                                    ));
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · 模型 {} · 账号 {}/{} · {}",
+                                        if desc.is_empty() { id } else { desc },
+                                        jarr(r, "models").len(),
+                                        jint(r, "active_count"),
+                                        jint(r, "account_count"),
+                                        id
+                                    ))
+                                    .size(11.0)
+                                    .color(col.muted),
+                                )
+                                .on_hover_text(&tip);
+                            });
+                        }
+                    }
+                }
             });
         }
         ui.add_space(10.0);
@@ -13868,6 +14346,64 @@ fn v665_ti_prs_ink_mix_f(dark: bool) -> f32 {
 /// （u8：dark=true → 88；dark=false → 30）。入参仅 bool，无非有限输入。
 fn v665_dd_pop_far_shadow_u8(dark: bool) -> u8 {
     if dark { 88 } else { 30 }
+}
+
+/// v0.2.666：stats 轮询 TTL（秒）—— 窗口聚焦 5.0 / 失焦 15.0（与 ov.rs 的 OV_TTL_FOCUSED / OV_TTL_UNFOCUSED 口径一致）。
+pub fn v666_stats_ttl(focused: bool) -> f64 {
+    if focused { 5.0 } else { 15.0 }
+}
+
+/// v0.2.666：调用记录「站点」列展示文本 —— 优先级 site_host → site → 缓存 groups 的 name → path → gid；
+/// 每项先 trim，空串跳过；全部为空归「未知站点」。
+pub fn v666_site_label(site_host: &str, site: &str, gname: &str, gpath: &str, gid: &str) -> String {
+    for s in [site_host, site, gname, gpath, gid] {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    "未知站点".to_string()
+}
+
+/// v0.2.666：账号可用性统计核对 —— 返回（账号总数, 可用数, 需重登数）：
+/// 可用 = enabled 且非 needs_relogin 且未过期（expires_at <= 1000 视为无过期 / 永久，expires_at <= now_s 视为已过期）；
+/// 需重登 = needs_relogin=true（无论是否启用）；非对象元素忽略。
+pub fn v666_acct_avail(accounts: &[Value], now_s: i64) -> (usize, usize, usize) {
+    let mut total = 0usize;
+    let mut avail = 0usize;
+    let mut relog = 0usize;
+    for a in accounts {
+        if !a.is_object() {
+            continue;
+        }
+        total += 1;
+        let on = a.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        let needs = a.get("needs_relogin").and_then(|x| x.as_bool()).unwrap_or(false);
+        if needs {
+            relog += 1;
+        }
+        let exp = a
+            .get("expires_at")
+            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+            .unwrap_or(0);
+        let expired = exp > 1000 && exp <= now_s;
+        if on && !needs && !expired {
+            avail += 1;
+        }
+    }
+    (total, avail, relog)
+}
+
+/// v0.2.666：反代通道用途分组 —— 0 可承接（enabled 且不在 reverse_disabled）；1 已禁用（enabled 但在 reverse_disabled）；
+/// 2 未启用（id 为空或 enabled=false）。
+pub fn v666_rev_group(enabled: bool, id: &str, disabled: &[String]) -> u8 {
+    if id.is_empty() || !enabled {
+        2
+    } else if disabled.iter().any(|d| d == id) {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -18809,5 +19345,59 @@ mod tests {
         assert!(v665_search_fill_mix_f(true) > v665_search_fill_mix_f(false));
         assert!(v665_ti_prs_ink_mix_f(true) > v665_ti_prs_ink_mix_f(false));
         assert!(v665_dd_pop_far_shadow_u8(true) > v665_dd_pop_far_shadow_u8(false));
+    }
+
+    #[test]
+    fn v666_ui_details_branches() {
+        use super::{v666_acct_avail, v666_rev_group, v666_site_label, v666_stats_ttl};
+        use serde_json::json;
+        // stats TTL：聚焦 5.0（0x4014_0000_0000_0000）/ 失焦 15.0（0x402e_0000_0000_0000）。
+        assert_eq!(v666_stats_ttl(true).to_bits(), 0x4014_0000_0000_0000);
+        assert_eq!(v666_stats_ttl(false).to_bits(), 0x402e_0000_0000_0000);
+        assert_eq!(v666_stats_ttl(true), 5.0);
+        assert_eq!(v666_stats_ttl(false), 15.0);
+        assert!(v666_stats_ttl(false) > v666_stats_ttl(true));
+        // 站点列：site_host → site → group name → group path → gid → 未知站点；空白 trim 后跳过。
+        assert_eq!(v666_site_label("api.example.com", "site-x", "组A", "/a", "g1"), "api.example.com");
+        assert_eq!(v666_site_label("", "site-x", "组A", "/a", "g1"), "site-x");
+        assert_eq!(v666_site_label("  ", "", "组A", "/a", "g1"), "组A");
+        assert_eq!(v666_site_label("", "", "", "/a", "g1"), "/a");
+        assert_eq!(v666_site_label("", "", "", "", "g1"), "g1");
+        assert_eq!(v666_site_label("", "", "", "", ""), "未知站点");
+        assert_eq!(v666_site_label(" api.x ", "", "", "", ""), "api.x");
+        assert_eq!(v666_site_label("a", "b", "c", "d", "e"), "a");
+        assert_eq!(v666_site_label("", "", "", "", "gid-7"), "gid-7");
+        // 账号可用性统计：enabled && !needs_relogin && 未过期 → 可用；needs_relogin 单独计数（不论 enabled）。
+        let accs = vec![
+            json!({"id":"a1","enabled":true,"needs_relogin":false,"expires_at":0}),
+            json!({"id":"a2","enabled":true,"needs_relogin":false,"expires_at":2000}),
+            json!({"id":"a3","enabled":true,"needs_relogin":true,"expires_at":2000}),
+            json!({"id":"a4","enabled":false,"needs_relogin":false,"expires_at":0}),
+            json!({"id":"a5","enabled":true,"needs_relogin":false,"expires_at":900}),
+            json!({"id":"a6","enabled":true,"needs_relogin":true,"expires_at":900}),
+            json!(null),
+            json!("bad"),
+        ];
+        // now_s=1500：a1 永久可用、a2 未过期(2000>1500)可用、a5 exp=900<=1000 视为无过期可用；a3/a6 需重登；a4 停用。
+        assert_eq!(v666_acct_avail(&accs, 1500), (6, 3, 2));
+        // now_s=2500：a2 过期(2000<=2500)不可用；a1/a5 可用（exp<=1000 视为永久）；需重登仍 2。
+        assert_eq!(v666_acct_avail(&accs, 2500), (6, 2, 2));
+        // now_s=2000：exp 等于 now 视为已过期（<=）。
+        assert_eq!(v666_acct_avail(&accs, 2000), (6, 2, 2));
+        // 空数组与纯非对象：全 0。
+        assert_eq!(v666_acct_avail(&[], 1500), (0, 0, 0));
+        assert_eq!(v666_acct_avail(&[json!(1), json!(false)], 1500), (0, 0, 0));
+        // 单账号浮点 expires_at 兼容：1500.9 → as_i64 失败转 f64 → 1500。
+        assert_eq!(v666_acct_avail(&[json!({"enabled":true,"needs_relogin":false,"expires_at":1500.9})], 1500), (1, 0, 0));
+        // 反代通道用途分组：0 可承接 / 1 已禁用 / 2 未启用（空 id 或 enabled=false）。
+        let dis = vec!["rev-b".to_string(), "rev-c".to_string()];
+        assert_eq!(v666_rev_group(true, "rev-a", &dis), 0);
+        assert_eq!(v666_rev_group(true, "rev-b", &dis), 1);
+        assert_eq!(v666_rev_group(true, "rev-c", &dis), 1);
+        assert_eq!(v666_rev_group(false, "rev-a", &dis), 2);
+        assert_eq!(v666_rev_group(false, "rev-b", &dis), 2);
+        assert_eq!(v666_rev_group(true, "", &dis), 2);
+        assert_eq!(v666_rev_group(true, "rev-a", &[]), 0);
+        assert_eq!(v666_rev_group(true, "rev-a", &["rev-a".to_string()]), 1);
     }
 }

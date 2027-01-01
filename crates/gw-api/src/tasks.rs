@@ -22,10 +22,128 @@
 //! v0.2.596：能力快照补测「有客户端流量且已有快照可让路」的判定抽成纯函数
 //! `v596_caps_yield`（与旧内联 `recent && fresh_any && last != 0` 逐位等价）。
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::app::Ctx;
+
+/// v0.2.666：自动化设置（`automation.json` 持久化，Web 可通过
+/// `GET/POST /api/settings/automation` 读写）。
+///
+/// - `auto_checkin_enabled`：默认开启，控制 `spawn_checkin` 每日全量轮/补漏；
+/// - `auto_renew_enabled`：默认开启，控制 `spawn_sub_refresh` 订阅池令牌续期；
+/// - `workers`：签到全量轮并发数（夹在 1..=32）；
+/// - `qps`：签到请求发车速率上限（0 = 不限速，夹在 0..=100）。
+///
+/// 只控制后台任务行为，不改变 `GW_CHECKIN_AUTO` / `GW_RESCUE_AUTO` 的开启判定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutomationSettings {
+    #[serde(default = "automation_default_true")]
+    pub auto_checkin_enabled: bool,
+    #[serde(default = "automation_default_true")]
+    pub auto_renew_enabled: bool,
+    #[serde(default = "automation_default_workers")]
+    pub workers: usize,
+    #[serde(default)]
+    pub qps: f64,
+}
+
+fn automation_default_true() -> bool {
+    true
+}
+
+fn automation_default_workers() -> usize {
+    24
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            auto_checkin_enabled: true,
+            auto_renew_enabled: true,
+            workers: automation_default_workers(),
+            qps: 0.0,
+        }
+    }
+}
+
+/// v0.2.666：签到并发夹取（1..=32，纯函数；usize::MAX 也不溢出）。
+pub fn v666_clamp_workers(raw: usize) -> usize {
+    raw.clamp(1, 32)
+}
+
+/// v0.2.666：签到限速夹取（非有限/负数/0 → 0=不限；上限 100 qps）。
+pub fn v666_clamp_qps(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        0.0
+    } else if raw > 100.0 {
+        100.0
+    } else {
+        raw
+    }
+}
+
+/// v0.2.666：由 qps 推出发车最小间隔毫秒（0 或非有限 → 0=不节流）。
+pub fn v666_qps_interval_ms(qps: f64) -> u64 {
+    let q = v666_clamp_qps(qps);
+    if q <= 0.0 {
+        0
+    } else {
+        let ms = 1000.0 / q;
+        if ms.is_finite() && ms > 0.0 {
+            ms.ceil() as u64
+        } else {
+            0
+        }
+    }
+}
+
+impl AutomationSettings {
+    pub fn normalized(mut self) -> Self {
+        self.workers = v666_clamp_workers(self.workers);
+        self.qps = v666_clamp_qps(self.qps);
+        self
+    }
+
+    /// 读取 `dir/automation.json`：不存在/损坏/字段非法时回落默认值，绝不让任务 panic。
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("automation.json");
+        let Ok(raw) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        match serde_json::from_slice::<AutomationSettings>(raw) {
+            Ok(s) => s.normalized(),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "automation.json 解析失败，使用默认自动化设置");
+                Self::default()
+            }
+        }
+    }
+
+    /// 原子写入 `dir/automation.json`。
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let path = dir.join("automation.json");
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        let data = serde_json::to_vec_pretty(&self.clone().normalized())
+            .map_err(|e| format!("序列化自动化设置失败: {e}"))?;
+        gw_runtime::registry::atomic_write(&path, &data)
+            .map_err(|e| format!("写入 automation.json 失败: {e}"))
+    }
+}
+
+/// v0.2.666：读取当前 `Ctx` 配置目录下的自动化设置（默认值见 [`AutomationSettings`]）。
+pub fn load_automation(ctx: &Ctx) -> AutomationSettings {
+    AutomationSettings::load(&ctx.config_dir())
+}
+
+/// v0.2.666：保存自动化设置到 `Ctx` 配置目录。
+pub fn save_automation(ctx: &Ctx, settings: &AutomationSettings) -> Result<(), String> {
+    settings.save(&ctx.config_dir())
+}
 
 /// 每日签到触发的本地小时下限（24 小时制）。可用 `GW_CHECKIN_HOUR` 覆盖。
 ///
@@ -207,7 +325,8 @@ fn spawn_sub_refresh(ctx: Ctx) {
         tick.tick().await;
         loop {
             tick.tick().await;
-            if ctx.subs.any_enabled() {
+            // v0.2.666：自动续期开关（Web 可配，默认开启）；关闭时零网络调用。
+            if load_automation(&ctx).auto_renew_enabled && ctx.subs.any_enabled() {
                 ctx.subs.refresh_due_accounts(&ctx.http).await;
             }
         }
@@ -482,6 +601,9 @@ fn spawn_checkin(ctx: Ctx) {
             if marker_read(&mk) != today0 {
                 mark(&mk, &today0);
             }
+        } else if !load_automation(&ctx).auto_checkin_enabled {
+            // v0.2.666：Web 关闭自动签到 → 启动轮跳过，主循环里仍会周期性检查以便热开启。
+            tracing::info!("自动签到已在 automation.json 中关闭，跳过启动轮");
         } else {
             tracing::info!("启动签到开始（已签站点由 run_all 逐站跳过）");
             match run_full_round(&ctx).await {
@@ -525,6 +647,12 @@ fn spawn_checkin(ctx: Ctx) {
                 tp_try_day = today.clone();
                 tp_try = 0;
                 tp_next = tokio::time::Instant::now();
+            }
+            // v0.2.666：Web 关闭自动签到后整轮跳过（保留循环以便热开启），
+            // 同时不推进 `last_day`，重新开启后当天仍会补跑。
+            if !load_automation(&ctx).auto_checkin_enabled {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                continue;
             }
             let now_i = tokio::time::Instant::now();
             if last_day != today && now_i >= daily_next_try && hour_ok() {
@@ -625,7 +753,12 @@ enum RoundOutcome {
 /// 每片 `shard` 站（按最久未跑优先），整轮预算 `budget` 秒；某片被
 /// `_ROUND_TIMEOUT`(1500s) 截断时下一片保持同尺寸继续，只有真正跑空才收尾。
 async fn run_full_round(ctx: &Ctx) -> Result<RoundOutcome, String> {
-    let workers = v647_checkin_workers_clamp(env_usize("GW_CHECKIN_WORKERS", 24));
+    // v0.2.666：并发优先取 automation.json（Web 可配，默认 24），环境变量仍可覆盖。
+    let settings = load_automation(ctx);
+    let env_workers = std::env::var("GW_CHECKIN_WORKERS")
+        .ok()
+        .and_then(|v| parse_nonneg::<usize>(&v));
+    let workers = v647_checkin_workers_clamp(env_workers.unwrap_or(settings.workers));
     let shard = env_usize("GW_CHECKIN_SHARD", 260).max(1);
     let budget = env_u64("GW_CHECKIN_BUDGET", 12000);
     let t0 = tokio::time::Instant::now();
@@ -1078,5 +1211,85 @@ mod tests {
                 "raw={raw}"
             );
         }
+    }
+
+    // ---------- v0.2.666：自动化设置默认值 / 钳位 / 持久化 ----------
+    #[test]
+    fn v666_automation_settings_defaults_clamp_and_roundtrip() {
+        use super::{
+            v666_clamp_qps, v666_clamp_workers, v666_qps_interval_ms, AutomationSettings,
+        };
+        let d = AutomationSettings::default();
+        assert!(d.auto_checkin_enabled);
+        assert!(d.auto_renew_enabled);
+        assert_eq!(d.workers, 24);
+        assert_eq!(d.qps, 0.0);
+
+        // 部分 JSON：缺省字段补默认值（签到/续期仍默认开启）。
+        let p: AutomationSettings = serde_json::from_str(r#"{"auto_checkin_enabled":false}"#).unwrap();
+        assert!(!p.auto_checkin_enabled);
+        assert!(p.auto_renew_enabled);
+        assert_eq!(p.workers, 24);
+        assert_eq!(p.qps, 0.0);
+
+        // 并发钳位：0→1，32→32，33→32，usize::MAX→32。
+        assert_eq!(v666_clamp_workers(0), 1);
+        assert_eq!(v666_clamp_workers(1), 1);
+        assert_eq!(v666_clamp_workers(24), 24);
+        assert_eq!(v666_clamp_workers(32), 32);
+        assert_eq!(v666_clamp_workers(33), 32);
+        assert_eq!(v666_clamp_workers(usize::MAX), 32);
+
+        // 限速钳位：NaN/±Inf/负数/0 → 0；上限 100；常规保留。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+            assert_eq!(v666_clamp_qps(bad), 0.0, "bad={bad}");
+        }
+        assert_eq!(v666_clamp_qps(0.5), 0.5);
+        assert_eq!(v666_clamp_qps(8.0), 8.0);
+        assert_eq!(v666_clamp_qps(100.0), 100.0);
+        assert_eq!(v666_clamp_qps(150.0), 100.0);
+
+        // 发车间隔毫秒：0 → 0；4 qps → 250ms；3 qps → ceil(333.333)=334ms；
+        // 100 qps → 10ms；0.5 qps → 2000ms。
+        assert_eq!(v666_qps_interval_ms(0.0), 0);
+        assert_eq!(v666_qps_interval_ms(f64::NAN), 0);
+        assert_eq!(v666_qps_interval_ms(4.0), 250);
+        assert_eq!(v666_qps_interval_ms(3.0), 334);
+        assert_eq!(v666_qps_interval_ms(100.0), 10);
+        assert_eq!(v666_qps_interval_ms(0.5), 2000);
+
+        // 持久化往返：越界值写入时被归一，读回一致；损坏文件回落默认。
+        let dir = std::env::temp_dir().join(format!(
+            "gw_tasks_automation_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = AutomationSettings {
+            auto_checkin_enabled: false,
+            auto_renew_enabled: false,
+            workers: 999,
+            qps: 250.0,
+        };
+        saved.save(&dir).expect("save automation.json");
+        let back = AutomationSettings::load(&dir);
+        assert!(!back.auto_checkin_enabled);
+        assert!(!back.auto_renew_enabled);
+        assert_eq!(back.workers, 32);
+        assert_eq!(back.qps, 100.0);
+        // 落盘内容本身也应是归一后的值。
+        let raw = std::fs::read_to_string(dir.join("automation.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["workers"], 32);
+        assert_eq!(v["qps"], 100.0);
+
+        // 损坏 JSON → 默认值。
+        std::fs::write(dir.join("automation.json"), b"{not json").unwrap();
+        let fallback = AutomationSettings::load(&dir);
+        assert_eq!(fallback, AutomationSettings::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

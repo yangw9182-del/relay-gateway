@@ -7,6 +7,9 @@
 //!
 //! v0.2.650：授权地址非法字符扫描 `s.chars().any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control())`
 //! 抽成纯函数 `v650_auth_url_has_bad_char`，常规授权地址逐值不变。
+//!
+//! v0.2.666：登录/刷新错误结构化（`[fatal]` / `[retryable]` + 业务 code/message，12153 等致命码）、
+//! 按上游 `expiresIn` 回传过期秒数（缺省 3600s），OAuth/刷新统一浏览器请求头（聊天 3 铁律头不变）。
 
 use std::path::PathBuf;
 
@@ -24,6 +27,10 @@ pub const WB_INTL_PLATFORM: &str = "workbuddy-ai";
 pub const WB_INTL_UA: &str = "WorkBuddy/5.8.4 WorkBuddy AI/5.8.4";
 
 pub const WB_REFRESH_URL: &str = "https://www.codebuddy.cn/v2/plugin/auth/token/refresh";
+/// v0.2.666：上游未返回 expiresIn 时的保守过期秒数（1800-3600 区间取上限）。
+pub const WB_DEFAULT_EXPIRES_IN: u64 = 3600;
+/// v0.2.666：OAuth/刷新请求统一使用的桌面浏览器 UA（聊天 3 铁律头仍使用 region.user_agent()）。
+pub const WB_AUTH_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +89,9 @@ pub struct WorkBuddyDesktopAuth {
     pub enterprise_id: Option<String>,
     pub domain: Option<String>,
     pub label: String,
+    /// v0.2.666：上游 token 响应里的 expiresIn/expires_in（秒），缺失为 None。
+    #[serde(default)]
+    pub expires_in: Option<u64>,
 }
 
 fn desktop_info_candidates() -> Vec<PathBuf> {
@@ -155,6 +165,7 @@ pub fn import_workbuddy_from_paths(paths: &[PathBuf]) -> Result<WorkBuddyDesktop
             enterprise_id: eid,
             domain,
             label,
+            expires_in: v666_parse_expires_in(&v),
         });
     }
     Err("本机未找到已登录的 WorkBuddy / CodeBuddy 桌面凭证".into())
@@ -180,16 +191,242 @@ fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+/// v0.2.666：从 JSON 中解析 expiresIn / expires_in（兼容驼峰、下划线与数字字符串）。
+/// 仅接受 > 0 的秒数；缺失 / 0 / 负数 / 非法值返回 None，由调用方套用保守默认值。
+pub fn v666_parse_expires_in(v: &Value) -> Option<u64> {
+    const KEYS: [&str; 4] = ["expiresIn", "expires_in", "expiresInSeconds", "expires_in_seconds"];
+    for key in KEYS {
+        let Some(raw) = v.get(key) else {
+            continue;
+        };
+        let parsed = raw.as_u64().or_else(|| {
+            raw.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+        if let Some(n) = parsed.filter(|n| *n > 0) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// v0.2.666：OAuth 登录 / 轮询 / 刷新统一的浏览器请求头（贴近官方桌面端）。
+/// 不含任何 token；聊天请求的 3 铁律头仍由 `build_wb_chat_headers` 单独构造（绝不带 X-Refresh-Token）。
+pub fn v666_wb_auth_headers(region: WorkBuddyRegion) -> Vec<(&'static str, String)> {
+    vec![
+        ("user-agent", WB_AUTH_BROWSER_UA.to_string()),
+        ("accept", "application/json, text/plain, */*".to_string()),
+        ("accept-language", "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
+        ("origin", region.origin().to_string()),
+        ("referer", format!("{}/", region.origin())),
+        (
+            "sec-ch-ua",
+            "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"147\"".to_string(),
+        ),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", "\"Windows\"".to_string()),
+    ]
+}
+
+fn v666_wb_code(v: &Value) -> Option<i64> {
+    for ptr in ["/code", "/errcode", "/errCode", "/data/code", "/error/code"] {
+        let Some(raw) = v.pointer(ptr) else {
+            continue;
+        };
+        if let Some(n) = raw.as_i64() {
+            return Some(n);
+        }
+        if let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(n) = s.parse::<i64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn v666_wb_message(v: &Value) -> String {
+    for ptr in [
+        "/message",
+        "/msg",
+        "/error_description",
+        "/error",
+        "/error_msg",
+        "/errMsg",
+        "/data/message",
+        "/data/msg",
+    ] {
+        if let Some(s) = v
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+/// v0.2.666：WorkBuddy 业务错误是否属于 refresh_token 不可恢复（fatal）类。
+/// 12153 / invalid_grant / revoked / refresh token invalid / expired 判致命；其余（网络/5xx/限流）可重试。
+pub fn v666_wb_refresh_is_fatal(code: Option<i64>, message: &str) -> bool {
+    if matches!(code, Some(12153)) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    for needle in [
+        "invalid_grant",
+        "invalid refresh token",
+        "refresh token invalid",
+        "refresh_token invalid",
+        "refresh token expired",
+        "refresh_token expired",
+        "revoked",
+        "已失效",
+        "已过期",
+        "已被撤销",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// v0.2.666：解析刷新响应为可判定的结果。
+/// - 成功：`Ok((access_token, new_refresh_token, expires_in))`
+/// - 失败：`Err("[fatal] ...")`（需重新登录）或 `Err("[retryable] ...")`（网络/5xx/临时错误）
+/// 文本包含 `[fatal]` / `[retryable]` 标记、HTTP 状态、业务 code 与 message，供上层
+/// `refresh_error_is_fatal` 结构化判定，不再依赖裸子串猜测。
+pub fn v666_wb_refresh_result(
+    status: u16,
+    v: &Value,
+) -> Result<(String, Option<String>, Option<u64>), String> {
+    let data = v.get("data").unwrap_or(v);
+    let code = v666_wb_code(v);
+    let msg = v666_wb_message(v);
+    let status_ok = (200..300).contains(&status);
+    let business_bad = code.is_some_and(|c| c != 0 && c != 200);
+    // v0.2.666：5xx 优先归为可重试（网络/上游临时故障），仅 12153 业务码例外；
+    // 其余 2xx/4xx 业务错误按 code/message 判定 fatal。
+    let fatal = matches!(code, Some(12153))
+        || status == 401
+        || status == 403
+        || (status < 500 && v666_wb_refresh_is_fatal(None, &msg));
+    if !status_ok || business_bad {
+        let tag = if fatal { "fatal" } else { "retryable" };
+        let detail = if msg.is_empty() {
+            v.to_string().chars().take(200).collect::<String>()
+        } else {
+            msg
+        };
+        return Err(format!(
+            "WorkBuddy 刷新失败 ({status}, [{tag}], code={}): {detail}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "none".to_string())
+        ));
+    }
+    let Some(at) = pick_str(data, &["accessToken", "access_token", "token"]) else {
+        let tag = if v666_wb_refresh_is_fatal(code, &msg) {
+            "fatal"
+        } else {
+            "retryable"
+        };
+        let detail = if msg.is_empty() {
+            format!("缺少 accessToken: {}", v.to_string().chars().take(200).collect::<String>())
+        } else {
+            msg
+        };
+        return Err(format!(
+            "WorkBuddy 刷新失败 ({status}, [{tag}], code={}): {detail}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "none".to_string())
+        ));
+    };
+    let new_rt = pick_str(data, &["refreshToken", "refresh_token"]);
+    let exp = v666_parse_expires_in(data).or_else(|| v666_parse_expires_in(v));
+    Ok((at, new_rt, exp))
+}
+
+/// v0.2.666：OAuth 轮询响应的显式错误判定（纯函数）。
+/// 返回 `Some(错误文本)` 表示网络/5xx 或业务错误（fatal/retryable 已标注）；
+/// 返回 `None` 表示仍在等待授权或已拿到 token。常见 pending 文案不误判为失败。
+pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
+    let data = v.get("data").unwrap_or(v);
+    if pick_str(data, &["accessToken", "access_token", "token"]).is_some() {
+        return None;
+    }
+    let code = v666_wb_code(v);
+    let msg = v666_wb_message(v);
+    let lower = msg.to_ascii_lowercase();
+    let pending_status = (200..300).contains(&status) || status == 404;
+    if pending_status {
+        for pending in [
+            "pending",
+            "waiting",
+            "not scan",
+            "not_scan",
+            "slow_down",
+            "authorization_pending",
+            "未扫码",
+            "未授权",
+            "等待",
+            "授权中",
+        ] {
+            if lower.contains(pending) {
+                return None;
+            }
+        }
+    }
+    let err_field = v
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let status_bad = !(200..300).contains(&status);
+    let code_bad = code.is_some_and(|c| c != 0 && c != 200);
+    let explicit = code_bad || !err_field.is_empty() || !msg.is_empty() || status >= 500 || status == 401 || status == 403;
+    if !explicit {
+        return None;
+    }
+    let fatal = matches!(code, Some(12153))
+        || (status < 500
+            && (v666_wb_refresh_is_fatal(None, &msg)
+                || matches!(
+                    err_field.to_ascii_lowercase().as_str(),
+                    "invalid_grant" | "invalid_token" | "access_denied" | "expired_token"
+                )))
+        || status == 401
+        || status == 403;
+    let tag = if fatal { "fatal" } else { "retryable" };
+    let detail = if !msg.is_empty() {
+        msg
+    } else if !err_field.is_empty() {
+        err_field.to_string()
+    } else if status_bad {
+        format!("HTTP {status}")
+    } else {
+        v.to_string().chars().take(200).collect::<String>()
+    };
+    Some(format!(
+        "WorkBuddy token 轮询失败 ({status}, [{tag}], code={}): {detail}",
+        code.map(|c| c.to_string()).unwrap_or_else(|| "none".to_string())
+    ))
+}
+
 /// 发起 WorkBuddy 浏览器 OAuth 登录：`POST {base}/v2/plugin/auth/state?platform={platform}`。
 pub async fn start_workbuddy_oauth(
     http: &reqwest::Client,
     region: WorkBuddyRegion,
 ) -> Result<(String, String), String> {
     let url = format!("{}/v2/plugin/auth/state?platform={}", region.api_base(), region.platform());
-    let resp = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("user-agent", region.user_agent())
+    let mut req = http.post(&url).header("content-type", "application/json");
+    for (k, val) in v666_wb_auth_headers(region) {
+        req = req.header(k, val);
+    }
+    let resp = req
         .body("{}")
         .send()
         .await
@@ -236,16 +473,24 @@ pub async fn poll_workbuddy_oauth_once(
     state: &str,
 ) -> Result<Option<WorkBuddyDesktopAuth>, String> {
     let tok_url = format!("{}/v2/plugin/auth/token?state={state}", region.api_base());
-    let resp = http
-        .get(&tok_url)
-        .header("user-agent", region.user_agent())
+    let mut req = http.get(&tok_url);
+    for (k, val) in v666_wb_auth_headers(region) {
+        req = req.header(k, val);
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| format!("轮询 WorkBuddy token 失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Ok(None);
+        .map_err(|e| format!("[retryable] 轮询 WorkBuddy token 失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("[retryable] 读取 WorkBuddy token 响应失败 ({status}): {e}"))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("[retryable] 解析 token 失败 ({status}): {e}"))?;
+    if let Some(err) = v666_wb_poll_error(status, &v) {
+        return Err(err);
     }
-    let v: Value = resp.json().await.map_err(|e| format!("解析 token 失败: {e}"))?;
     let data = v.get("data").unwrap_or(&v);
     let Some(at) = pick_str(data, &["accessToken", "access_token", "token"]) else {
         return Ok(None);
@@ -254,19 +499,20 @@ pub async fn poll_workbuddy_oauth_once(
     let uid = pick_str(data, &["uid", "userId", "user_id"]);
     let eid = pick_str(data, &["enterpriseId", "enterprise_id"]);
     let domain = pick_str(data, &["domain"]);
+    let expires_in = v666_parse_expires_in(data).or_else(|| v666_parse_expires_in(&v));
     let mut label = pick_str(data, &["userName", "nickname", "email"])
         .or_else(|| uid.clone())
         .unwrap_or_else(|| "WorkBuddy OAuth".into());
 
     // 补充查询 account 昵称/企业域
     let acc_url = format!("{}/v2/plugin/login/account?state={state}", region.api_base());
-    if let Ok(r) = http
+    let mut acc_req = http
         .get(&acc_url)
-        .header("authorization", format!("Bearer {at}"))
-        .header("user-agent", region.user_agent())
-        .send()
-        .await
-    {
+        .header("authorization", format!("Bearer {at}"));
+    for (k, val) in v666_wb_auth_headers(region) {
+        acc_req = acc_req.header(k, val);
+    }
+    if let Ok(r) = acc_req.send().await {
         if let Ok(av) = r.json::<Value>().await {
             if let Some(nick) = pick_str(&av, &["nickname", "userName", "email"]) {
                 label = nick;
@@ -281,38 +527,47 @@ pub async fn poll_workbuddy_oauth_once(
         enterprise_id: eid,
         domain,
         label,
+        expires_in,
     }))
 }
 
+/// v0.2.666：刷新 WorkBuddy token，返回 `(access_token, new_refresh_token, expires_in)`。
+/// 失败文本始终带 `[fatal]` / `[retryable]` 结构化标记（见 `v666_wb_refresh_result`）。
 pub async fn refresh_workbuddy_token(
     http: &reqwest::Client,
     region: WorkBuddyRegion,
     refresh_token: &str,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>, Option<u64>), String> {
     let url = match region {
         WorkBuddyRegion::Cn => WB_REFRESH_URL.to_string(),
         WorkBuddyRegion::Intl => format!("{}/v2/plugin/auth/token/refresh", region.api_base()),
     };
-    let resp = http
+    let mut req = http
         .post(&url)
-        .header("user-agent", region.user_agent())
-        .header("x-auth-refresh-source", "workbuddy")
-        .header("x-refresh-token", refresh_token)
         .header("content-type", "application/json")
+        .header("x-auth-refresh-source", "workbuddy")
+        .header("x-refresh-token", refresh_token);
+    for (k, val) in v666_wb_auth_headers(region) {
+        req = req.header(k, val);
+    }
+    let resp = req
         .body("{}")
         .send()
         .await
-        .map_err(|e| format!("WorkBuddy 刷新令牌网络错误: {e}"))?;
-    let status = resp.status();
-    let v: Value = resp
-        .json()
+        .map_err(|e| format!("[retryable] WorkBuddy 刷新令牌网络错误: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
         .await
-        .map_err(|e| format!("WorkBuddy 刷新响应解析失败 ({status}): {e}"))?;
-    let data = v.get("data").unwrap_or(&v);
-    let at = pick_str(data, &["accessToken", "access_token", "token"])
-        .ok_or_else(|| format!("WorkBuddy 刷新未返回 accessToken: {v}"))?;
-    let new_rt = pick_str(data, &["refreshToken", "refresh_token"]);
-    Ok((at, new_rt))
+        .map_err(|e| format!("[retryable] 读取 WorkBuddy 刷新响应失败 ({status}): {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| {
+        let tag = if status == 401 || status == 403 { "fatal" } else { "retryable" };
+        format!(
+            "WorkBuddy 刷新响应解析失败 ({status}, [{tag}]): {e}; body={}",
+            text.chars().take(200).collect::<String>()
+        )
+    })?;
+    v666_wb_refresh_result(status, &v)
 }
 
 /// 构造 WorkBuddy 上游 3 铁律请求头（绝不携带 `X-Refresh-Token`）。
@@ -1038,5 +1293,119 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         assert_eq!(obj["repl"].as_bool(), Some(true));
         assert_eq!(obj["nul"].as_bool(), Some(true));
         assert_eq!(obj["repl_code"].as_u64(), Some(65_533));
+    }
+
+    // ---------- v0.2.666：WorkBuddy 刷新错误结构化 / expiresIn / 浏览器请求头 ----------
+    #[test]
+    fn v666_workbuddy_expires_in_parse_and_defaults() {
+        // 手算：驼峰/下划线/字符串数字都解析为秒；0/负数/非法/缺失返回 None。
+        assert_eq!(v666_parse_expires_in(&json!({"expiresIn": 1800})), Some(1800));
+        assert_eq!(v666_parse_expires_in(&json!({"expires_in": 3600})), Some(3600));
+        assert_eq!(v666_parse_expires_in(&json!({"expiresIn": " 2400 "})), Some(2400));
+        assert_eq!(v666_parse_expires_in(&json!({"expiresInSeconds": 900})), Some(900));
+        assert_eq!(v666_parse_expires_in(&json!({"expiresIn": 0})), None);
+        assert_eq!(v666_parse_expires_in(&json!({"expiresIn": -5})), None);
+        assert_eq!(v666_parse_expires_in(&json!({"expiresIn": "abc"})), None);
+        assert_eq!(v666_parse_expires_in(&json!({"expiresIn": 1.5})), None);
+        assert_eq!(v666_parse_expires_in(&json!({})), None);
+        // 默认保守值 3600 落在 1800-3600 区间。
+        assert!((1800..=3600).contains(&WB_DEFAULT_EXPIRES_IN));
+        assert_eq!(WB_DEFAULT_EXPIRES_IN, 3600);
+    }
+
+    #[test]
+    fn v666_workbuddy_refresh_result_classifies_fatal_and_retryable() {
+        // 成功：data 包装 + expiresIn 透传。
+        let ok = json!({
+            "code": 0,
+            "data": {"accessToken": " at_new ", "refreshToken": " rt_new ", "expiresIn": 7200}
+        });
+        assert_eq!(
+            v666_wb_refresh_result(200, &ok).unwrap(),
+            ("at_new".to_string(), Some("rt_new".to_string()), Some(7200))
+        );
+        // 顶层直接返回 token 也兼容；无 expiresIn -> None（由上层回落 3600）。
+        let ok2 = json!({"access_token": "at2", "expires_in": 1800});
+        assert_eq!(
+            v666_wb_refresh_result(200, &ok2).unwrap(),
+            ("at2".to_string(), None, Some(1800))
+        );
+        // 12153 业务码 -> [fatal]。
+        let fatal = json!({"code": 12153, "message": "refresh token expired"});
+        let e = v666_wb_refresh_result(200, &fatal).unwrap_err();
+        assert!(e.contains("[fatal]"), "{e}");
+        assert!(e.contains("code=12153"), "{e}");
+        assert!(e.contains("refresh token expired"), "{e}");
+        // invalid_grant / revoked -> [fatal]。
+        for v in [
+            json!({"code": 1001, "message": "invalid_grant"}),
+            json!({"code": 1002, "msg": "token revoked"}),
+        ] {
+            let e = v666_wb_refresh_result(400, &v).unwrap_err();
+            assert!(e.contains("[fatal]"), "{e}");
+        }
+        // 5xx / 网络 / 限流 -> [retryable]。
+        for (st, v) in [
+            (502u16, json!({"message": "bad gateway"})),
+            (429, json!({"code": 429, "message": "too many requests"})),
+            (200, json!({"code": 500, "message": "internal error"})),
+        ] {
+            let e = v666_wb_refresh_result(st, &v).unwrap_err();
+            assert!(e.contains("[retryable]"), "st={st} e={e}");
+            assert!(!v666_wb_refresh_is_fatal(None, &e), "e={e}");
+        }
+        // 2xx 但缺 token 且无 message -> retryable，不静默当成功。
+        let e = v666_wb_refresh_result(200, &json!({"code": 0, "data": {}})).unwrap_err();
+        assert!(e.contains("[retryable]"), "{e}");
+        // 纯判定：12153 / invalid_grant / revoked 致命；普通业务码不致命。
+        assert!(v666_wb_refresh_is_fatal(Some(12153), ""));
+        assert!(v666_wb_refresh_is_fatal(None, "Invalid_Grant"));
+        assert!(v666_wb_refresh_is_fatal(None, "refresh token revoked"));
+        assert!(!v666_wb_refresh_is_fatal(Some(0), "ok"));
+        assert!(!v666_wb_refresh_is_fatal(Some(500), "temporary busy"));
+    }
+
+    #[test]
+    fn v666_workbuddy_poll_error_waits_on_pending_and_flags_errors() {
+        // 正常 pending：code 0 / 空 message / 无 token -> None。
+        assert!(v666_wb_poll_error(200, &json!({"code": 0, "data": {}})).is_none());
+        assert!(v666_wb_poll_error(200, &json!({"code": 10086, "message": "未扫码，请继续等待"})).is_none());
+        assert!(v666_wb_poll_error(404, &json!({})).is_none());
+        // 已拿到 token -> None（成功路径）。
+        assert!(v666_wb_poll_error(200, &json!({"code": 0, "data": {"accessToken": "at"}})).is_none());
+        // 12153 -> fatal。
+        let e = v666_wb_poll_error(200, &json!({"code": 12153, "message": "refresh token invalid"})).unwrap();
+        assert!(e.contains("[fatal]") && e.contains("12153"), "{e}");
+        // 5xx / 网络类 -> retryable。
+        let e = v666_wb_poll_error(502, &json!({"message": "upstream error"})).unwrap();
+        assert!(e.contains("[retryable]"), "{e}");
+        assert!(!v666_wb_refresh_is_fatal(None, &e));
+        // 401 -> fatal。
+        let e = v666_wb_poll_error(401, &json!({})).unwrap();
+        assert!(e.contains("[fatal]"), "{e}");
+    }
+
+    #[test]
+    fn v666_workbuddy_auth_headers_browser_like_and_chat_rule_intact() {
+        let cn = v666_wb_auth_headers(WorkBuddyRegion::Cn);
+        let kv = |hs: &Vec<(&'static str, String)>, k: &str| {
+            hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+        };
+        assert_eq!(kv(&cn, "user-agent").as_deref(), Some(WB_AUTH_BROWSER_UA));
+        assert!(kv(&cn, "user-agent").unwrap().contains("Chrome/"));
+        assert!(kv(&cn, "accept").unwrap().contains("application/json"));
+        assert_eq!(kv(&cn, "origin").as_deref(), Some("https://www.workbuddy.cn"));
+        assert_eq!(kv(&cn, "referer").as_deref(), Some("https://www.workbuddy.cn/"));
+        assert!(kv(&cn, "sec-ch-ua").unwrap().contains("Chromium"));
+        assert_eq!(kv(&cn, "sec-ch-ua-mobile").as_deref(), Some("?0"));
+        assert_eq!(kv(&cn, "sec-ch-ua-platform").as_deref(), Some("\"Windows\""));
+        let intl = v666_wb_auth_headers(WorkBuddyRegion::Intl);
+        assert_eq!(kv(&intl, "origin").as_deref(), Some("https://www.workbuddy.ai"));
+        assert_eq!(kv(&intl, "referer").as_deref(), Some("https://www.workbuddy.ai/"));
+        // 既有铁律：聊天请求头绝不携带 X-Refresh-Token，也不含浏览器 sec-ch-ua。
+        let chat = build_wb_chat_headers(WorkBuddyRegion::Cn, "tok", None, None, None);
+        assert!(!chat.iter().any(|(k, _)| k.contains("refresh")));
+        assert!(!chat.iter().any(|(k, _)| k.starts_with("sec-ch-ua")));
+        assert_eq!(kv(&chat, "user-agent").as_deref(), Some(WorkBuddyRegion::Cn.user_agent()));
     }
 }

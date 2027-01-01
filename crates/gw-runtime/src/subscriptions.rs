@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures_util::stream::{self, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,6 +58,28 @@ pub const GEMINI_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135
 pub const GEMINI_CLIENT_SECRET: &str = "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";
 
 pub const CLAUDE_BASE_URL: &str = "https://api.anthropic.com";
+
+/// v0.2.666：OAuth 交换 / 轮询 / 刷新统一浏览器 UA（贴近官方桌面端 Chromium）。
+pub(crate) const V666_SUB_BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+/// v0.2.666：订阅 OAuth 交换 / Device 轮询 / token 刷新通用浏览器请求头
+/// （UA / Accept / Accept-Language / Origin / Referer / Client-Hints）。
+pub(crate) fn v666_sub_browser_headers(origin: &str, referer: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("user-agent", V666_SUB_BROWSER_UA.to_string()),
+        ("accept", "application/json, text/plain, */*".to_string()),
+        ("accept-language", "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
+        ("origin", origin.to_string()),
+        ("referer", referer.to_string()),
+        (
+            "sec-ch-ua",
+            "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"147\"".to_string(),
+        ),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", "\"Windows\"".to_string()),
+    ]
+}
 
 pub const ALL_PROVIDERS: [&str; 10] = [
     "workbuddy",
@@ -470,6 +493,43 @@ pub struct SubStore {
     copilot_sessions: Mutex<HashMap<String, (String, u64, String)>>, // gh_token -> (session_tok, exp, api_base)
     /// 后台续期轮次互斥：上一轮还没跑完（网络慢）时，新 tick 直接跳过，避免重叠把上游打爆。
     refresh_guard: AtomicBool,
+    /// v0.2.666：按账号粒度的异步刷新锁，串行化后台续期与请求路径 `ensure_valid_token(force)`，
+    /// 避免同一账号被并发刷新导致 refresh_token 轮换互相覆盖。
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// v0.2.666：账号身份归一（用于同账号合并去重）：
+/// - 邮箱（含 `@`，可带 `mailto:` 前缀）：去全部空白 + 小写；
+/// - 手机号（仅由数字、空格、`-`、`(`、`)`、`.`、`+` 组成且数字 >= 7 位）：只保留数字（去 `+`/空格/横线/括号）；
+/// - 其他文本：去首尾空白、内部连续空白折叠为单个空格并小写。
+pub(crate) fn v666_norm_identity(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.contains('@') {
+        if let Some(rest) = compact.strip_prefix("mailto:") {
+            return rest.to_string();
+        }
+        return compact;
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    let phone_like = trimmed.chars().all(|c| {
+        c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ' | '\t' | '.' | '\u{00a0}')
+    });
+    if phone_like && digits.len() >= 7 {
+        return digits;
+    }
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 /// v0.2.634：回环登录结果页 HTML 转义（账号名、错误摘要可能来自上游/用户输入）。
@@ -534,7 +594,34 @@ impl SubStore {
             flows: Mutex::new(HashMap::new()),
             copilot_sessions: Mutex::new(HashMap::new()),
             refresh_guard: AtomicBool::new(false),
+            refresh_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// v0.2.666：取某账号对应的异步刷新锁（按 provider + id/uid/label/token 归一键）。
+    fn account_refresh_lock(&self, provider: &str, acct: &SubAccount) -> Arc<tokio::sync::Mutex<()>> {
+        let key = if !acct.id.trim().is_empty() {
+            format!("{provider}:id:{}", acct.id.trim())
+        } else if let Some(uid) = acct
+            .user_id
+            .as_deref()
+            .map(v666_norm_identity)
+            .filter(|s| !s.is_empty())
+        {
+            format!("{provider}:uid:{uid}")
+        } else if !v666_norm_identity(&acct.label).is_empty() {
+            format!("{provider}:label:{}", v666_norm_identity(&acct.label))
+        } else {
+            format!("{provider}:tok:{}", acct.access_token)
+        };
+        let mut map = self.refresh_locks.lock();
+        // 防止长期运行/反复导入产生无限锁条目：只清理当前无人持有的旧锁。
+        if map.len() > 4096 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn path(&self) -> &Path {
@@ -672,7 +759,7 @@ impl SubStore {
         self.save_and_sync(data)
     }
 
-    /// 把单条账号并入 `data`：补 id、按需开池、按 `id || user_id || label` 合并、继承计数。
+    /// 把单条账号并入 `data`：补 id、按需开池、按 `id || 归一 user_id || 归一 label` 合并、继承计数。
     ///
     /// 抽成静态方法，是为了让 `upsert_account`（单条、每条落一次盘）和
     /// `upsert_many`（批量、整份落一次盘）**走完全相同的合并语义**。
@@ -686,16 +773,28 @@ impl SubStore {
         if auto_enable {
             entry.enabled = true;
         }
+        let new_uid = acct
+            .user_id
+            .as_deref()
+            .map(v666_norm_identity)
+            .filter(|s| !s.is_empty());
+        let new_label = v666_norm_identity(&acct.label);
         let match_idx = entry.accounts.iter().position(|a| {
             if a.id == acct.id {
                 return true;
             }
-            // v0.2.634：有 user_id 时只按 user_id 合并；只在双方都无 user_id 时才按 label 合并，
-            // 避免不同账号同名 label（如两个 Google OAuth）相互覆盖 token。
-            if acct.user_id.is_some() && a.user_id == acct.user_id {
-                return true;
+            let old_uid = a
+                .user_id
+                .as_deref()
+                .map(v666_norm_identity)
+                .filter(|s| !s.is_empty());
+            // v0.2.666：双方都有 user_id 时只在归一后相等时合并；不相等绝不按 label 合并
+            // （保持 v0.2.634 语义：两个 Google OAuth 同名 label 但 user_id 不同不能互相覆盖）。
+            if old_uid.is_some() && new_uid.is_some() {
+                return old_uid == new_uid;
             }
-            a.label == acct.label && a.user_id.is_none() && acct.user_id.is_none()
+            // 至少一方无 user_id：按归一 label（邮箱/手机号/大小写/空白）去重。
+            !new_label.is_empty() && new_label == v666_norm_identity(&a.label)
         });
         if let Some(idx) = match_idx {
             let existing = &mut entry.accounts[idx];
@@ -712,6 +811,28 @@ impl SubStore {
             }
             if acct.base_url_override.is_none() {
                 acct.base_url_override = existing.base_url_override.clone();
+            }
+            // v0.2.666：同账号合并规则 ——
+            // - `renewed_at` 非默认（Some）代表「登录成功 / 刷新成功」写回，允许以新状态清掉旧错误与重登标记；
+            // - 否则 needs_relogin / relogin_reason / last_error / renewed_at / expires_at 仅在新值
+            //   非默认时覆盖，避免重复导入或局部更新把已有续期时间、过期时间、错误/重登标记抹掉。
+            if acct.renewed_at.is_none() {
+                if !acct.needs_relogin {
+                    acct.needs_relogin = existing.needs_relogin;
+                }
+                if acct.relogin_reason.is_none() {
+                    acct.relogin_reason = existing.relogin_reason.clone();
+                }
+                if acct.last_error.is_none() {
+                    acct.last_error = existing.last_error.clone();
+                }
+                if acct.refresh_fails == 0 {
+                    acct.refresh_fails = existing.refresh_fails;
+                }
+                if acct.expires_at.is_none() {
+                    acct.expires_at = existing.expires_at;
+                }
+                acct.renewed_at = existing.renewed_at;
             }
             *existing = acct.clone();
         } else {
@@ -1361,9 +1482,16 @@ impl SubStore {
                 Ok(status)
             }
             ("codex", "device") => {
-                let resp = client
+                let mut req = client
                     .post(CODEX_DEVICE_USERCODE_URL)
-                    .header("originator", "codex_cli_rs")
+                    .header("originator", "codex_cli_rs");
+                for (k, val) in v666_sub_browser_headers(
+                    "https://auth.openai.com",
+                    "https://auth.openai.com/codex/device",
+                ) {
+                    req = req.header(k, val);
+                }
+                let resp = req
                     .json(&json!({ "client_id": CODEX_CLIENT_ID }))
                     .send()
                     .await
@@ -1443,9 +1571,14 @@ impl SubStore {
                 Ok(status)
             }
             ("copilot", _) => {
-                let resp = client
-                    .post(COPILOT_DEVICE_CODE_URL)
-                    .header("accept", "application/json")
+                let mut req = client.post(COPILOT_DEVICE_CODE_URL);
+                for (k, val) in v666_sub_browser_headers(
+                    "https://github.com",
+                    "https://github.com/login/device",
+                ) {
+                    req = req.header(k, val);
+                }
+                let resp = req
                     .form(&[("client_id", COPILOT_CLIENT_ID), ("scope", "read:user")])
                     .send()
                     .await
@@ -1626,8 +1759,9 @@ impl SubStore {
                         return Err("Trae OAuth state 不匹配，已拒绝回调".into());
                     }
                 }
-                let (tok, rt, uid, label) =
+                let (tok, rt, uid, label, exp) =
                     trae_auth::complete_trae_oauth_callback(&client, callback_url, &verifier, &device).await?;
+                let now = now_epoch_secs();
                 self.upsert_account(
                     "trae",
                     SubAccount {
@@ -1636,7 +1770,11 @@ impl SubStore {
                         enabled: true,
                         access_token: tok,
                         refresh_token: rt,
-                        expires_at: None,
+                        // v0.2.666：登录完成即写入 expires_at（上游 expiresIn，缺失回落保守 3600s）。
+                        expires_at: Some(expires_at_after(
+                            now,
+                            exp.unwrap_or(trae_auth::TRAE_DEFAULT_EXPIRES_IN),
+                        )),
                         user_id: uid,
                         account_id: None,
                         enterprise_id: None,
@@ -1652,7 +1790,7 @@ impl SubStore {
                         needs_relogin: false,
                         relogin_reason: None,
                         refresh_fails: 0,
-                        renewed_at: None,
+                        renewed_at: Some(now),
                     },
                     true,
                 )?
@@ -1673,9 +1811,15 @@ impl SubStore {
                     .get("code")
                     .filter(|s| !s.is_empty())
                     .ok_or("回调 URL 中缺少 code 参数")?;
-                let resp = client
+                let mut req = client
                     .post(CODEX_TOKEN_URL)
-                    .header("originator", "codex_cli_rs")
+                    .header("originator", "codex_cli_rs");
+                for (k, val) in
+                    v666_sub_browser_headers("https://auth.openai.com", "https://auth.openai.com/")
+                {
+                    req = req.header(k, val);
+                }
+                let resp = req
                     .form(&[
                         ("grant_type", "authorization_code"),
                         ("code", code.as_str()),
@@ -1702,6 +1846,8 @@ impl SubStore {
                     .and_then(Value::as_str)
                     .and_then(extract_email_from_jwt)
                     .unwrap_or_else(|| "ChatGPT OAuth".into());
+                let now = now_epoch_secs();
+                let exp = v666_login_expires_at(&v, now);
                 self.upsert_account(
                     "codex",
                     SubAccount {
@@ -1710,7 +1856,7 @@ impl SubStore {
                         enabled: true,
                         access_token: at,
                         refresh_token: rt,
-                        expires_at: oauth_expires_at(&v, now_epoch_secs()),
+                        expires_at: Some(exp),
                         user_id: None,
                         account_id: aid,
                         enterprise_id: None,
@@ -1726,7 +1872,7 @@ impl SubStore {
                         needs_relogin: false,
                         relogin_reason: None,
                         refresh_fails: 0,
-                        renewed_at: None,
+                        renewed_at: Some(now),
                     },
                     true,
                 )?
@@ -1747,8 +1893,14 @@ impl SubStore {
                     .get("code")
                     .filter(|s| !s.is_empty())
                     .ok_or("回调 URL 中缺少 code 参数")?;
-                let resp = client
-                    .post(GOOGLE_TOKEN_URL)
+                let mut req = client.post(GOOGLE_TOKEN_URL);
+                for (k, val) in v666_sub_browser_headers(
+                    "https://accounts.google.com",
+                    "https://accounts.google.com/",
+                ) {
+                    req = req.header(k, val);
+                }
+                let resp = req
                     .form(&[
                         ("grant_type", "authorization_code"),
                         ("code", code.as_str()),
@@ -1767,7 +1919,8 @@ impl SubStore {
                     .ok_or_else(|| format!("Google 未返回 access_token: {v}"))?
                     .to_string();
                 let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-                let exp = oauth_expires_at(&v, now_epoch_secs());
+                let now = now_epoch_secs();
+                let exp = Some(v666_login_expires_at(&v, now));
                 let email = fetch_google_email(&client, &at).await.unwrap_or_else(|| "Google OAuth".into());
                 let project = fetch_codeassist_project(&client, &at).await;
                 self.upsert_account(
@@ -1794,7 +1947,7 @@ impl SubStore {
                         needs_relogin: false,
                         relogin_reason: None,
                         refresh_fails: 0,
-                        renewed_at: None,
+                        renewed_at: Some(now),
                     },
                     true,
                 )?
@@ -1828,13 +1981,16 @@ impl SubStore {
                     port,
                 )
                 .await?;
+                let now = now_epoch_secs();
                 self.upsert_account(
                     "codearts",
                     SubAccount {
                         label,
                         access_token: tok,
                         refresh_token: rt,
-                        expires_at: exp,
+                        // v0.2.666：上游缺 expires_in 时保守回落 3600s，并记录登录续期时间。
+                        expires_at: Some(exp.unwrap_or_else(|| expires_at_after(now, 3600))),
+                        renewed_at: Some(now),
                         ..Default::default()
                     },
                     true,
@@ -1892,15 +2048,18 @@ impl SubStore {
                 }
                 match extra_providers::qoder_poll_device_flow(&client, &nonce, &verifier, &machine_id).await {
                     Ok(Some((tok, rt, exp, uid, label))) => {
+                        let now = now_epoch_secs();
                         match store.upsert_account(
                             "qoder",
                             SubAccount {
                                 label,
                                 access_token: tok,
                                 refresh_token: rt,
-                                expires_at: exp,
+                                // v0.2.666：登录完成即写入 expires_at（上游缺失回落 3600s）+ renewed_at。
+                                expires_at: Some(exp.unwrap_or_else(|| expires_at_after(now, 3600))),
                                 user_id: uid,
                                 account_id: Some(machine_id.clone()),
+                                renewed_at: Some(now),
                                 ..Default::default()
                             },
                             true,
@@ -1939,6 +2098,7 @@ impl SubStore {
             } else {
                 "workbuddy"
             };
+            let mut last_poll_err: Option<String> = None;
             for _ in 0..90 {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
@@ -1946,6 +2106,10 @@ impl SubStore {
                 }
                 match workbuddy::poll_workbuddy_oauth_once(&client, region, &wb_state).await {
                     Ok(Some(auth)) => {
+                        let now = now_epoch_secs();
+                        let exp_in = auth
+                            .expires_in
+                            .unwrap_or(workbuddy::WB_DEFAULT_EXPIRES_IN);
                         match store.upsert_account(
                             provider,
                             SubAccount {
@@ -1954,7 +2118,8 @@ impl SubStore {
                                 enabled: true,
                                 access_token: auth.access_token,
                                 refresh_token: auth.refresh_token,
-                                expires_at: None,
+                                // v0.2.666：登录完成即写入 expires_at（expiresIn，缺失回落 3600s）+ renewed_at。
+                                expires_at: Some(expires_at_after(now, exp_in)),
                                 user_id: auth.user_id,
                                 account_id: None,
                                 enterprise_id: auth.enterprise_id,
@@ -1970,7 +2135,7 @@ impl SubStore {
                                 needs_relogin: false,
                                 relogin_reason: None,
                                 refresh_fails: 0,
-                                renewed_at: None,
+                                renewed_at: Some(now),
                             },
                             true,
                         ) {
@@ -1980,10 +2145,26 @@ impl SubStore {
                         return;
                     }
                     Ok(None) => {}
-                    Err(_) => {}
+                    Err(e) => {
+                        // v0.2.666：不再静默吞掉轮询错误 —— 致命/业务错误立即结束登录流并写回错误；
+                        // 临时网络/5xx 错误记录最近一次，供最终超时提示带出，不会再假装仍在等待扫码。
+                        tracing::warn!(flow_id = %flow_id, error = %e, "workbuddy oauth poll error");
+                        if e.contains("[fatal]") || refresh_error_is_fatal(&e) {
+                            store.mark_flow_err(
+                                &flow_id,
+                                format!("WorkBuddy 登录失败（需重新发起登录）: {e}"),
+                            );
+                            return;
+                        }
+                        last_poll_err = Some(e);
+                    }
                 }
             }
-            store.mark_flow_err(&flow_id, "WorkBuddy 登录超时（3 分钟内未完成扫码授权）".into());
+            let timeout_msg = match last_poll_err {
+                Some(e) => format!("WorkBuddy 登录超时（3 分钟内未完成扫码授权；最近错误: {e}）"),
+                None => "WorkBuddy 登录超时（3 分钟内未完成扫码授权）".into(),
+            };
+            store.mark_flow_err(&flow_id, timeout_msg);
         });
     }
 
@@ -2008,9 +2189,14 @@ impl SubStore {
                 if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
                     return;
                 }
-                let Ok(resp) = client
-                    .post(COPILOT_ACCESS_TOKEN_URL)
-                    .header("accept", "application/json")
+                let mut req = client.post(COPILOT_ACCESS_TOKEN_URL);
+                for (k, val) in v666_sub_browser_headers(
+                    "https://github.com",
+                    "https://github.com/login/device",
+                ) {
+                    req = req.header(k, val);
+                }
+                let Ok(resp) = req
                     .form(&[
                         ("client_id", COPILOT_CLIENT_ID),
                         ("device_code", device_code.as_str()),
@@ -2026,6 +2212,7 @@ impl SubStore {
                 };
                 if let Some(tok) = v.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     let login = fetch_github_login(&client, tok).await.unwrap_or_else(|| "GitHub Copilot".into());
+                    let now = now_epoch_secs();
                     match store.upsert_account(
                         "copilot",
                         SubAccount {
@@ -2034,7 +2221,8 @@ impl SubStore {
                             enabled: true,
                             access_token: tok.to_string(),
                             refresh_token: None,
-                            expires_at: None,
+                            // v0.2.666：GitHub device token 无明确过期时间，保守回落 3600s + renewed_at。
+                            expires_at: Some(expires_at_after(now, 3600)),
                             user_id: Some(login),
                             account_id: None,
                             enterprise_id: None,
@@ -2050,7 +2238,7 @@ impl SubStore {
                             needs_relogin: false,
                             relogin_reason: None,
                             refresh_fails: 0,
-                            renewed_at: None,
+                            renewed_at: Some(now),
                         },
                         true,
                     ) {
@@ -2091,9 +2279,16 @@ impl SubStore {
                 if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
                     return;
                 }
-                let Ok(resp) = client
+                let mut dev_req = client
                     .post(CODEX_DEVICE_TOKEN_URL)
-                    .header("originator", "codex_cli_rs")
+                    .header("originator", "codex_cli_rs");
+                for (k, val) in v666_sub_browser_headers(
+                    "https://auth.openai.com",
+                    "https://auth.openai.com/codex/device",
+                ) {
+                    dev_req = dev_req.header(k, val);
+                }
+                let Ok(resp) = dev_req
                     .json(&json!({
                         "device_auth_id": device_auth_id,
                         "user_code": user_code,
@@ -2113,9 +2308,16 @@ impl SubStore {
                     continue;
                 };
                 let verifier = v.get("code_verifier").and_then(Value::as_str).unwrap_or("");
-                let resp2 = match client
+                let mut exch_req = client
                     .post(CODEX_TOKEN_URL)
-                    .header("originator", "codex_cli_rs")
+                    .header("originator", "codex_cli_rs");
+                for (k, val) in v666_sub_browser_headers(
+                    "https://auth.openai.com",
+                    "https://auth.openai.com/deviceauth/callback",
+                ) {
+                    exch_req = exch_req.header(k, val);
+                }
+                let resp2 = match exch_req
                     .form(&[
                         ("grant_type", "authorization_code"),
                         ("code", auth_code),
@@ -2150,6 +2352,8 @@ impl SubStore {
                     .and_then(Value::as_str)
                     .and_then(extract_email_from_jwt)
                     .unwrap_or_else(|| "ChatGPT Device".into());
+                let now = now_epoch_secs();
+                let exp = v666_login_expires_at(&tok, now);
                 match store.upsert_account(
                     "codex",
                     SubAccount {
@@ -2158,7 +2362,7 @@ impl SubStore {
                         enabled: true,
                         access_token: at.to_string(),
                         refresh_token: rt,
-                        expires_at: oauth_expires_at(&tok, now_epoch_secs()),
+                        expires_at: Some(exp),
                         user_id: None,
                         account_id: aid,
                         enterprise_id: None,
@@ -2174,7 +2378,7 @@ impl SubStore {
                         needs_relogin: false,
                         relogin_reason: None,
                         refresh_fails: 0,
-                        renewed_at: None,
+                        renewed_at: Some(now),
                     },
                     true,
                 ) {
@@ -2262,6 +2466,10 @@ impl SubStore {
         acct: &mut SubAccount,
         force: bool,
     ) -> Result<(), String> {
+        // v0.2.666：按账号串行化刷新（后台续期与请求路径强刷共用同一把锁），
+        // 防止同一账号被并发刷新导致 refresh_token 轮换互相覆盖或状态写回乱序。
+        let acct_lock = self.account_refresh_lock(provider, acct);
+        let _acct_guard = acct_lock.lock().await;
         let client = http.client(acct.proxy.as_deref());
         let now = now_epoch_secs();
         let near_exp = acct.expires_at.is_some_and(|exp| exp <= now.saturating_add(120));
@@ -2340,7 +2548,9 @@ impl SubStore {
             return Ok(());
         }
 
-        if !force && !near_exp {
+        // v0.2.666：不支持自动刷新的 provider 即使未临期也继续走下面的分支，
+        // 以便写入显式 relogin_reason（提示用户到期需重新登录/导入）。
+        if !force && !near_exp && v666_provider_has_auto_refresh(provider) {
             if provider == "gemini" && acct.project_id.is_none() {
                 if let Some(proj) = fetch_codeassist_project(&client, &acct.access_token).await {
                     acct.project_id = Some(proj.clone());
@@ -2372,28 +2582,34 @@ impl SubStore {
                     WorkBuddyRegion::Cn
                 };
                 match workbuddy::refresh_workbuddy_token(&client, region, &rt).await {
-                    Ok((at, new_rt)) => {
+                    Ok((at, new_rt, exp)) => {
                         acct.access_token = at;
                         if let Some(r) = new_rt {
                             acct.refresh_token = Some(r);
                         }
-                        // v0.2.542：极端 now 下饱和加法（正常时间戳结果不变）。
-                        acct.expires_at = Some(now.saturating_add(3600));
+                        // v0.2.666：按上游 expiresIn 写 expires_at（缺失回落保守 3600s），饱和加法防溢出。
+                        acct.expires_at = Some(expires_at_after(
+                            now,
+                            exp.unwrap_or(workbuddy::WB_DEFAULT_EXPIRES_IN),
+                        ));
                         Ok(())
                     }
                     Err(e) => Err(e),
                 }
             }
             "trae" => {
-                // 生成设备凭据可能因熵源/PEM 失败：返回 Err 由下面统一记账，不能 expect
-                // —— token 刷新是后台常驻任务，panic 会连带打掉整个 runtime 线程。
-                let dev_res = match acct.device.clone() {
-                    Some(d) => Ok(d),
-                    None => trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION),
+                // v0.2.666：刷新签名必须使用登录时保存的 DeviceCredential；缺失或字段为空时
+                // 返回可判定的 [fatal] 明确错误（由下面统一记账并标 needs_relogin），不再伪造设备。
+                let dev_res: Result<DeviceCredential, String> = match acct.device.clone() {
+                    Some(d) if !trae_auth::v666_device_credential_missing(&d) => Ok(d),
+                    _ => Err(
+                        "[fatal] Trae 缺少 DeviceCredential（设备凭据），无法签名刷新，请重新登录 Trae"
+                            .into(),
+                    ),
                 };
                 match dev_res {
                     Ok(dev) => match trae_auth::refresh_trae_token(&client, &rt, &dev).await {
-                        Ok((at, new_rt, uid)) => {
+                        Ok((at, new_rt, uid, exp)) => {
                             acct.access_token = at;
                             if let Some(r) = new_rt {
                                 acct.refresh_token = Some(r);
@@ -2402,8 +2618,11 @@ impl SubStore {
                                 acct.user_id = uid;
                             }
                             acct.device = Some(dev);
-                            // v0.2.542：同 workbuddy 分支，饱和加法。
-                            acct.expires_at = Some(now.saturating_add(6 * 3600));
+                            // v0.2.666：按上游 expiresIn 写 expires_at（缺失回落保守 3600s，不再写死 6 小时）。
+                            acct.expires_at = Some(expires_at_after(
+                                now,
+                                exp.unwrap_or(trae_auth::TRAE_DEFAULT_EXPIRES_IN),
+                            ));
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -2423,6 +2642,9 @@ impl SubStore {
                         }
                         if let Some(e) = exp {
                             acct.expires_at = Some(e);
+                        } else {
+                            // v0.2.666：刷新响应缺过期时间时保守回落 3600s。
+                            acct.expires_at = Some(expires_at_after(now, 3600));
                         }
                         // v0.2.634：把本次使用的 machine_id 回写到 account_id，后续刷新复用同一设备。
                         if acct.account_id.as_deref().map_or(true, str::is_empty) {
@@ -2452,6 +2674,12 @@ impl SubStore {
                         acct.relogin_reason = Some(reason.into());
                         let _ = self.upsert_account(provider, acct.clone(), false);
                     }
+                } else if acct.relogin_reason.is_none() {
+                    // v0.2.666：未临期也写入明确原因，提示该 provider 不支持自动刷新。
+                    acct.relogin_reason = Some(format!(
+                        "提供商 {provider} 暂不支持自动刷新，到期后请重新登录或导入新 Token"
+                    ));
+                    let _ = self.upsert_account(provider, acct.clone(), false);
                 }
                 return Ok(());
             }
@@ -2564,52 +2792,71 @@ impl SubStore {
             }
             out
         };
-        let (mut checked, mut refreshed, mut failed) = (0usize, 0usize, 0usize);
-        for (pid, mut acct) in targets {
-            checked += 1;
-            let before_renewed = acct.renewed_at;
-            let before_reason = acct.relogin_reason.clone();
-            let before_fails = acct.refresh_fails;
-            match self.ensure_valid_token(http, &pid, &mut acct, false).await {
-                Ok(()) => {
-                    // 只有续期时间真的被推进才算 refreshed（不支持自动刷新的 provider 非强刷会原样返回 Ok）。
-                    if acct.renewed_at != before_renewed {
-                        refreshed += 1;
-                        tracing::info!(
-                            provider = %pid,
-                            account = %acct.id,
-                            expires_at = ?acct.expires_at,
-                            "subscription token refreshed"
-                        );
-                    } else if acct.relogin_reason != before_reason || acct.refresh_fails != before_fails {
-                        failed += 1;
+        // v0.2.666：有界并发（4）刷新目标账号；每个账号内部再由 `ensure_valid_token` 的
+        // per-account 异步锁与请求路径 `ensure_valid_token(force)` 串行化，避免并发刷新竞态。
+        const REFRESH_CONCURRENCY: usize = 4;
+        let outcomes: Vec<(bool, bool)> = stream::iter(targets)
+            .map(move |(pid, mut acct)| async move {
+                let before_renewed = acct.renewed_at;
+                let before_reason = acct.relogin_reason.clone();
+                let before_fails = acct.refresh_fails;
+                match self.ensure_valid_token(http, &pid, &mut acct, false).await {
+                    Ok(()) => {
+                        // 只有续期时间真的被推进才算 refreshed（不支持自动刷新的 provider 非强刷会原样返回 Ok）。
+                        if acct.renewed_at != before_renewed {
+                            tracing::info!(
+                                provider = %pid,
+                                account = %acct.id,
+                                expires_at = ?acct.expires_at,
+                                "subscription token refreshed"
+                            );
+                            (true, false)
+                        } else if acct.relogin_reason != before_reason
+                            || acct.refresh_fails != before_fails
+                        {
+                            tracing::warn!(
+                                provider = %pid,
+                                account = %acct.id,
+                                reason = ?acct.relogin_reason,
+                                "subscription token not refreshed"
+                            );
+                            (false, true)
+                        } else {
+                            tracing::debug!(
+                                provider = %pid,
+                                account = %acct.id,
+                                "subscription token refresh skipped"
+                            );
+                            (false, false)
+                        }
+                    }
+                    Err(e) => {
                         tracing::warn!(
                             provider = %pid,
                             account = %acct.id,
-                            reason = ?acct.relogin_reason,
-                            "subscription token not refreshed"
+                            error = %e,
+                            "subscription token refresh failed"
                         );
-                    } else {
-                        tracing::debug!(
-                            provider = %pid,
-                            account = %acct.id,
-                            "subscription token refresh skipped"
-                        );
+                        (false, true)
                     }
                 }
-                Err(e) => {
-                    failed += 1;
-                    tracing::warn!(
-                        provider = %pid,
-                        account = %acct.id,
-                        error = %e,
-                        "subscription token refresh failed"
-                    );
-                }
-            }
-        }
+            })
+            .buffer_unordered(REFRESH_CONCURRENCY)
+            .collect()
+            .await;
+        let checked = outcomes.len();
+        let refreshed = outcomes.iter().filter(|(r, _)| *r).count();
+        let failed = outcomes.iter().filter(|(_, f)| *f).count();
         Some((checked, refreshed, failed))
     }
+}
+
+/// v0.2.666：该 provider 是否已接入自动刷新（供 `ensure_valid_token` 区分不支持自动刷新的池）。
+pub(crate) fn v666_provider_has_auto_refresh(provider: &str) -> bool {
+    matches!(
+        provider,
+        "workbuddy" | "workbuddy_intl" | "trae" | "codex" | "gemini" | "qoder" | "copilot"
+    )
 }
 
 /// 后台续期目标判定（纯函数，便于单测）：
@@ -2634,20 +2881,87 @@ pub(crate) fn account_due_for_refresh(a: &SubAccount, now: u64) -> bool {
     false
 }
 
+/// v0.2.666：按词边界匹配 ASCII token（前后不能是 ASCII 字母/数字/下划线）。
+/// 用于避免把 `401` 误匹配进 `1401`、或把 `expired` 误匹配进无关短语。
+fn v666_has_word_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while start + tb.len() <= lower.len() {
+        let Some(rel) = lower[start..].find(token) else {
+            break;
+        };
+        let i = start + rel;
+        let before_ok = i == 0 || {
+            let b = bytes[i - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let after_ok = i + tb.len() >= lower.len() || {
+            let b = bytes[i + tb.len()];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        // 前进一个完整 UTF-8 字符，保证后续切片始终落在字符边界上。
+        start = i + lower[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// 刷新失败是否属于「refresh_token 已失效、必须重新登录」类不可恢复错误（纯函数）。
+///
+/// v0.2.666：优先识别结构化标记 `[fatal]` / `[retryable]`（由 WorkBuddy/Trae 刷新器产出），
+/// 其余按短语/词边界匹配；**移除了危险的裸 `expired` 与裸 `401` 子串匹配**。
 pub(crate) fn refresh_error_is_fatal(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    const NEEDLES: [&str; 8] = [
+    if lower.contains("[fatal]") {
+        return true;
+    }
+    if lower.contains("[retryable]") {
+        return false;
+    }
+    const FATAL_PHRASES: [&str; 19] = [
         "invalid_grant",
         "invalid_token",
-        "refresh_token",
-        "refresh token",
-        "expired",
+        "expired_token",
+        "token_expired",
+        "refresh token invalid",
+        "refresh_token invalid",
+        "invalid refresh token",
+        "refresh token expired",
+        "refresh_token expired",
+        "refresh_token_expired",
+        "access_denied",
+        "设备凭据",
+        "refresh_token 已失效",
+        "refresh token 已失效",
+        "refresh_token 已过期",
+        "refresh token 已过期",
+        "刷新令牌已失效",
+        "缺少 refresh_token",
+        "未携带 refresh_token",
+    ];
+    if FATAL_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const FATAL_WORDS: [&str; 9] = [
         "unauthorized",
+        "revoked",
+        "12153",
+        "20101",
         "401",
         "403",
+        "devicecredential",
+        "device_credential",
+        "device credential",
     ];
-    NEEDLES.iter().any(|n| lower.contains(n))
+    FATAL_WORDS
+        .iter()
+        .any(|w| v666_has_word_token(&lower, w))
 }
 
 /// 从上游错误文本提炼一条简短、可直接展示给用户的重新登录原因（纯函数）。
@@ -2656,17 +2970,42 @@ pub(crate) fn short_relogin_reason(err: &str) -> String {
     if lower.contains("invalid_grant") {
         return "refresh_token 已失效（invalid_grant），请重新登录".into();
     }
-    if lower.contains("401") || lower.contains("unauthorized") {
+    if v666_has_word_token(&lower, "12153") {
+        return "WorkBuddy refresh_token 已失效（12153），请重新登录".into();
+    }
+    if v666_has_word_token(&lower, "20101") {
+        return "Trae refresh_token 已失效（20101），请重新登录".into();
+    }
+    if v666_has_word_token(&lower, "401") || lower.contains("unauthorized") {
         return "refresh_token 未授权（401），请重新登录".into();
     }
-    if lower.contains("403") {
+    if v666_has_word_token(&lower, "403") {
         return "refresh_token 被拒绝（403），请重新登录".into();
     }
-    if lower.contains("refresh_token") || lower.contains("refresh token") {
+    if lower.contains("devicecredential")
+        || lower.contains("device_credential")
+        || lower.contains("device credential")
+        || lower.contains("设备凭据")
+    {
+        return "缺少设备凭据（DeviceCredential），请重新登录".into();
+    }
+    if lower.contains("revoked") {
+        return "refresh_token 已被撤销（revoked），请重新登录".into();
+    }
+    if lower.contains("invalid_token")
+        || lower.contains("expired_token")
+        || lower.contains("token_expired")
+        || lower.contains("refresh_token")
+        || lower.contains("refresh token")
+    {
         return "refresh_token 已失效，请重新登录".into();
     }
-    let clipped: String = err.chars().take(120).collect();
-    format!("刷新失败，请重新登录：{clipped}")
+    let prefix = "刷新失败，请重新登录：";
+    let clipped: String = err
+        .chars()
+        .take(120usize.saturating_sub(prefix.chars().count()))
+        .collect();
+    format!("{prefix}{clipped}")
 }
 
 /// 刷新失败统一记账（纯状态修改）：累加 `refresh_fails`、记录 `last_error`，
@@ -2698,6 +3037,28 @@ fn oauth_expires_at(v: &Value, now: u64) -> Option<u64> {
         .map(|s| expires_at_after(now, s))
 }
 
+/// v0.2.666：登录/刷新完成后的 `expires_at` 统一计算：
+/// 解析上游 `expires_in` / `expiresIn`（正整数或纯数字字符串，仅接受 > 0）；
+/// 缺失 / 0 / 非法时保守回落 3600 秒（位于 1800–3600s 区间），并统一走饱和加法防溢出。
+pub(crate) fn v666_login_expires_at(v: &Value, now: u64) -> u64 {
+    const FALLBACK_IN: u64 = 3600;
+    for key in ["expires_in", "expiresIn", "ExpiresIn", "expires_in_seconds"] {
+        let Some(raw) = v.get(key) else {
+            continue;
+        };
+        let parsed = raw.as_u64().or_else(|| {
+            raw.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+        if let Some(n) = parsed.filter(|n| *n > 0) {
+            return expires_at_after(now, n);
+        }
+    }
+    expires_at_after(now, FALLBACK_IN)
+}
+
 /// Codex OAuth refresh_token 换新 access_token。
 async fn refresh_codex_token(
     client: &reqwest::Client,
@@ -2705,9 +3066,15 @@ async fn refresh_codex_token(
     rt: &str,
     now: u64,
 ) -> Result<(), String> {
-    let resp = client
+    let mut req = client
         .post(CODEX_TOKEN_URL)
-        .header("originator", "codex_cli_rs")
+        .header("originator", "codex_cli_rs");
+    for (k, val) in
+        v666_sub_browser_headers("https://auth.openai.com", "https://auth.openai.com/")
+    {
+        req = req.header(k, val);
+    }
+    let resp = req
         .json(&json!({
             "client_id": CODEX_CLIENT_ID,
             "grant_type": "refresh_token",
@@ -2731,10 +3098,8 @@ async fn refresh_codex_token(
     if let Some(nr) = v.get("refresh_token").and_then(Value::as_str) {
         acct.refresh_token = Some(nr.to_string());
     }
-    // v0.2.542：`expires_in` 缺失仍按 3600 兜底；极端 now / expires_in 下改为饱和加法，
-    // 正常值（如 3600）结果与旧写法逐位一致。
-    let exp_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
-    acct.expires_at = Some(expires_at_after(now, exp_in));
+    // v0.2.666：`expires_in` / `expiresIn` 统一解析（缺失按 3600s 兜底，饱和加法）。
+    acct.expires_at = Some(v666_login_expires_at(&v, now));
     Ok(())
 }
 
@@ -2745,8 +3110,13 @@ async fn refresh_google_token(
     rt: &str,
     now: u64,
 ) -> Result<(), String> {
-    let resp = client
-        .post(GOOGLE_TOKEN_URL)
+    let mut req = client.post(GOOGLE_TOKEN_URL);
+    for (k, val) in
+        v666_sub_browser_headers("https://accounts.google.com", "https://accounts.google.com/")
+    {
+        req = req.header(k, val);
+    }
+    let resp = req
         .form(&[
             ("client_id", GEMINI_CLIENT_ID),
             ("client_secret", GEMINI_CLIENT_SECRET),
@@ -2767,9 +3137,8 @@ async fn refresh_google_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?
         .to_string();
-    // v0.2.542：同 Codex 分支，经 `expires_at_after` 饱和加法避免极端 now / expires_in 溢出。
-    let exp_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
-    acct.expires_at = Some(expires_at_after(now, exp_in));
+    // v0.2.666：同 Codex 分支，统一解析 expires_in / expiresIn（缺失 3600s 兜底）。
+    acct.expires_at = Some(v666_login_expires_at(&v, now));
     if acct.project_id.is_none() {
         acct.project_id = fetch_codeassist_project(client, &acct.access_token).await;
     }
@@ -4746,5 +5115,379 @@ mod tests {
         let v = json!({ "short6": v653_token_too_short(6), "short7": v653_token_too_short(7) });
         assert_eq!(v["short6"], true);
         assert_eq!(v["short7"], false);
+    }
+
+    // ---- v0.2.666：登录/刷新 P0 修复（同账号合并、结构化错误分类、expires_at、并发锁、统一浏览器头） ----
+    #[test]
+    fn v666_norm_identity_email_phone_case_and_whitespace() {
+        // 邮箱：去空白 + 小写 + 兼容 mailto: 前缀。
+        assert_eq!(v666_norm_identity("  User@Example.COM "), "user@example.com");
+        assert_eq!(v666_norm_identity("mailto:Foo.Bar @Baz.com"), "foo.bar@baz.com");
+        // 手机号：仅数字、空格、+-().，且 >= 7 位数字 → 仅保留数字（+86 与 86 视为同一号码）。
+        assert_eq!(v666_norm_identity("+86 138-0013-8000"), "8613800138000");
+        assert_eq!(v666_norm_identity("(86) 138 0013 8000"), "8613800138000");
+        assert_eq!(v666_norm_identity("138.0013.8000"), "13800138000");
+        // 普通文本：折叠空白 + 小写；短数字（<7 位）不按手机处理，仅折叠空白。
+        assert_eq!(v666_norm_identity("  Claude   Code Local "), "claude code local");
+        assert_eq!(v666_norm_identity("12345"), "12345");
+        assert_eq!(v666_norm_identity(""), "");
+        assert_eq!(v666_norm_identity("   \t\n "), "");
+    }
+
+    #[test]
+    fn v666_apply_upsert_merges_same_account_and_keeps_non_default_fields() {
+        let mut data = SubStoreFile::default();
+        let first = SubAccount {
+            id: "acc1".into(),
+            label: "User@Example.com".into(),
+            access_token: "tok1".into(),
+            refresh_token: Some("rt1".into()),
+            expires_at: Some(1000),
+            renewed_at: Some(900),
+            last_error: Some("olderr".into()),
+            needs_relogin: true,
+            relogin_reason: Some("oldreason".into()),
+            refresh_fails: 2,
+            ok_count: 5,
+            fail_count: 3,
+            tags: vec!["vip".into()],
+            ..Default::default()
+        };
+        let saved1 = SubStore::apply_upsert(&mut data, "gemini", first, true);
+        assert_eq!(saved1.id, "acc1");
+
+        // 同邮箱（大小写/空白不同）+ 新值全为默认：合并进 acc1，旧计数/标签/错误/续期/过期时间全部保留。
+        let mut second = SubAccount {
+            label: "  user@example.com ".into(),
+            access_token: "tok2".into(),
+            refresh_token: Some("rt2".into()),
+            ..Default::default()
+        };
+        second.ok_count = 0;
+        second.fail_count = 0;
+        let saved2 = SubStore::apply_upsert(&mut data, "gemini", second, false);
+        assert_eq!(saved2.id, "acc1");
+        assert_eq!(saved2.access_token, "tok2");
+        assert_eq!(saved2.refresh_token.as_deref(), Some("rt2"));
+        assert_eq!(saved2.ok_count, 5);
+        assert_eq!(saved2.fail_count, 3);
+        assert_eq!(saved2.tags, vec!["vip".to_string()]);
+        assert_eq!(saved2.last_error.as_deref(), Some("olderr"));
+        assert!(saved2.needs_relogin);
+        assert_eq!(saved2.relogin_reason.as_deref(), Some("oldreason"));
+        assert_eq!(saved2.refresh_fails, 2);
+        assert_eq!(saved2.expires_at, Some(1000));
+        assert_eq!(saved2.renewed_at, Some(900));
+        assert_eq!(data.providers["gemini"].accounts.len(), 1);
+        // 新标签非默认（非空）时以新值为准（保留旧 id 与计数/标签）。
+        assert_eq!(saved2.label, "  user@example.com ");
+
+        // 登录/刷新成功写回（renewed_at + expires_at 非默认）：清掉旧错误与重登标记，仍保计数/标签/旧 id。
+        let third = SubAccount {
+            label: "USER@EXAMPLE.COM".into(),
+            access_token: "tok3".into(),
+            refresh_token: Some("rt3".into()),
+            expires_at: Some(5600),
+            renewed_at: Some(2000),
+            ..Default::default()
+        };
+        let saved3 = SubStore::apply_upsert(&mut data, "gemini", third, false);
+        assert_eq!(saved3.id, "acc1");
+        assert_eq!(saved3.access_token, "tok3");
+        assert_eq!(saved3.ok_count, 5);
+        assert_eq!(saved3.fail_count, 3);
+        assert_eq!(saved3.tags, vec!["vip".to_string()]);
+        assert!(!saved3.needs_relogin);
+        assert!(saved3.relogin_reason.is_none());
+        assert!(saved3.last_error.is_none());
+        assert_eq!(saved3.refresh_fails, 0);
+        assert_eq!(saved3.expires_at, Some(5600));
+        assert_eq!(saved3.renewed_at, Some(2000));
+        assert_eq!(data.providers["gemini"].accounts.len(), 1);
+
+        // 手机号含 +/空格/横线 与纯数字（无国家码前缀差异）合并；归一 user_id 合并。
+        let ph1 = SubAccount {
+            label: "+86 138-0013-8000".into(),
+            access_token: "ph1".into(),
+            ..Default::default()
+        };
+        let s_ph1 = SubStore::apply_upsert(&mut data, "gemini", ph1, false);
+        let ph2 = SubAccount {
+            label: "8613800138000".into(),
+            access_token: "ph2".into(),
+            ..Default::default()
+        };
+        let s_ph2 = SubStore::apply_upsert(&mut data, "gemini", ph2, false);
+        assert_eq!(s_ph1.id, s_ph2.id);
+        let uid1 = SubAccount {
+            label: "label-a".into(),
+            user_id: Some("UID-ABC".into()),
+            access_token: "u1".into(),
+            ..Default::default()
+        };
+        let suid1 = SubStore::apply_upsert(&mut data, "gemini", uid1, false);
+        let uid2 = SubAccount {
+            label: "label-b".into(),
+            user_id: Some("  uid-abc ".into()),
+            access_token: "u2".into(),
+            ..Default::default()
+        };
+        let suid2 = SubStore::apply_upsert(&mut data, "gemini", uid2, false);
+        assert_eq!(suid1.id, suid2.id);
+        // 双方 user_id 不同：即使 label 归一后相同也绝不合并。
+        let d1 = SubAccount {
+            label: "same@example.com".into(),
+            user_id: Some("u-a".into()),
+            access_token: "d1".into(),
+            ..Default::default()
+        };
+        let sd1 = SubStore::apply_upsert(&mut data, "gemini", d1, false);
+        let d2 = SubAccount {
+            label: " SAME@example.com ".into(),
+            user_id: Some("u-b".into()),
+            access_token: "d2".into(),
+            ..Default::default()
+        };
+        let sd2 = SubStore::apply_upsert(&mut data, "gemini", d2, false);
+        assert_ne!(sd1.id, sd2.id);
+        // 空 label 不应把互不相关的账号合并到一起。
+        let before = data.providers["gemini"].accounts.len();
+        let e1 = SubAccount {
+            access_token: "e1".into(),
+            ..Default::default()
+        };
+        let e2 = SubAccount {
+            access_token: "e2".into(),
+            ..Default::default()
+        };
+        SubStore::apply_upsert(&mut data, "gemini", e1, false);
+        SubStore::apply_upsert(&mut data, "gemini", e2, false);
+        assert_eq!(data.providers["gemini"].accounts.len(), before + 2);
+    }
+
+    #[test]
+    fn v666_refresh_error_is_fatal_structured_and_word_boundary() {
+        for msg in [
+            "[fatal] anything at all",
+            "WorkBuddy 刷新失败 (200, [fatal], code=12153): token gone",
+            "Trae refresh 失败 (200, [fatal], code=20101, standard_code=none): refresh token invalid",
+            "Google refresh 被拒绝 (400): {\"error\":\"invalid_grant\"}",
+            "Google refresh 被拒绝 (401): unauthorized",
+            "Codex refresh 被拒绝 (403 Forbidden)",
+            "refresh_token invalid_token",
+            "token revoked by server",
+            "HTTP 401",
+            "status=403",
+            "err 12153",
+            "code 20101",
+            "devicecredential missing",
+            "Trae 缺少 DeviceCredential（设备凭据）",
+            "refresh_token 已失效，请重新登录",
+            "access_denied",
+        ] {
+            assert!(refresh_error_is_fatal(msg), "expected fatal: {msg}");
+        }
+        for msg in [
+            "temporary network timeout",
+            "connection reset by peer",
+            "operating system timed out",
+            // 结构化 [retryable] 优先：即使正文里带 20101 / invalid_grant 也不判 fatal。
+            "[retryable] Trae refresh 失败 (502, [retryable], code=20101): invalid_grant",
+            "[retryable] WorkBuddy 刷新令牌网络错误: connection reset",
+            // 裸 expired 不再 fatal（旧实现误判）。
+            "access token expired",
+            "certificate expired",
+            // 裸 401/403 子串不再误匹配（1401/1403/x401y/4030ms 均非 fatal）。
+            "error 1401",
+            "error 1403",
+            "x401y",
+            "4010 invalid",
+            "timeout after 4030ms",
+            "refresh_tokenization failed",
+        ] {
+            assert!(!refresh_error_is_fatal(msg), "expected non-fatal: {msg}");
+        }
+        // 应用记账：fatal 置 needs_relogin + 短原因；非 fatal 只记 last_error。
+        let mut acct = SubAccount::default();
+        apply_refresh_failure(&mut acct, "access token expired");
+        assert!(!acct.needs_relogin);
+        assert_eq!(acct.refresh_fails, 1);
+        apply_refresh_failure(&mut acct, "error 1401");
+        assert!(!acct.needs_relogin);
+        apply_refresh_failure(&mut acct, "WorkBuddy 刷新失败 (200, [fatal], code=12153): x");
+        assert!(acct.needs_relogin);
+        assert_eq!(acct.refresh_fails, 3);
+        assert!(acct
+            .relogin_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("12153")));
+    }
+
+    #[test]
+    fn v666_short_relogin_reason_variants_and_clip() {
+        let cases = [
+            ("invalid_grant", "invalid_grant"),
+            ("[fatal] code=12153 revoked", "12153"),
+            ("[fatal] code=20101 refresh token invalid", "20101"),
+            ("Google (401): unauthorized", "401"),
+            ("Codex (403 Forbidden)", "403"),
+            ("Trae 缺少 DeviceCredential（设备凭据）", "DeviceCredential"),
+            ("token revoked", "revoked"),
+            ("refresh_token invalid_token", "refresh_token"),
+        ];
+        for (err, needle) in cases {
+            let r = short_relogin_reason(err);
+            assert!(r.contains(needle), "err={err} reason={r}");
+            assert!(r.chars().count() <= 120, "err={err} len={}", r.chars().count());
+        }
+        // 未知长错误：总长度也裁剪到 <= 120 字符。
+        let long = "x".repeat(300);
+        let r = short_relogin_reason(&long);
+        assert!(r.starts_with("刷新失败，请重新登录："));
+        assert_eq!(r.chars().count(), 120);
+    }
+
+    #[test]
+    fn v666_login_expires_at_parses_and_falls_back() {
+        let now = 1_800_000_000u64;
+        assert_eq!(v666_login_expires_at(&json!({"expires_in": 3600}), now), now + 3600);
+        assert_eq!(v666_login_expires_at(&json!({"expiresIn": 1800}), now), now + 1800);
+        assert_eq!(v666_login_expires_at(&json!({"expires_in": " 900 "}), now), now + 900);
+        assert_eq!(v666_login_expires_at(&json!({"ExpiresIn": 7200}), now), now + 7200);
+        // 缺失 / 0 / 负数 / 非数字 / null → 保守回落 3600s（1800..=3600 区间）。
+        for v in [
+            json!({}),
+            json!({"expires_in": 0}),
+            json!({"expires_in": -1}),
+            json!({"expires_in": "0"}),
+            json!({"expires_in": "abc"}),
+            json!({"expires_in": null}),
+            json!({"expires_in": 12.5}),
+        ] {
+            let got = v666_login_expires_at(&v, now);
+            assert_eq!(got, now + 3600, "v={v}");
+            assert!((now + 1800..=now + 3600).contains(&got));
+        }
+        // 极端值走饱和加法不回绕。
+        assert_eq!(
+            v666_login_expires_at(&json!({"expires_in": u64::MAX}), now),
+            u64::MAX
+        );
+        assert_eq!(v666_login_expires_at(&json!({"expires_in": 60}), u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn v666_sub_browser_headers_unified_and_safe() {
+        let hs = v666_sub_browser_headers("https://auth.openai.com", "https://auth.openai.com/");
+        // 手算：8 个键（UA / Accept / Accept-Language / Origin / Referer / 3 个 Client-Hint）。
+        assert_eq!(hs.len(), 8);
+        let kv = |k: &str| hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(kv("user-agent"), Some(V666_SUB_BROWSER_UA));
+        assert!(kv("user-agent").unwrap().contains("Chrome/147"));
+        assert_eq!(kv("origin"), Some("https://auth.openai.com"));
+        assert_eq!(kv("referer"), Some("https://auth.openai.com/"));
+        assert_eq!(kv("sec-ch-ua-mobile"), Some("?0"));
+        assert_eq!(kv("sec-ch-ua-platform"), Some("\"Windows\""));
+        assert!(kv("sec-ch-ua").unwrap().contains("Chromium"));
+        assert!(kv("accept").unwrap().contains("application/json"));
+        assert!(!hs
+            .iter()
+            .any(|(k, _)| *k == "authorization" || k.contains("cookie") || k.contains("refresh")));
+    }
+
+    #[test]
+    fn v666_provider_has_auto_refresh_table() {
+        for p in ["workbuddy", "workbuddy_intl", "trae", "codex", "gemini", "qoder", "copilot"] {
+            assert!(v666_provider_has_auto_refresh(p), "{p}");
+        }
+        for p in ["claude", "codearts", "doubao", "", "unknown"] {
+            assert!(!v666_provider_has_auto_refresh(p), "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v666_ensure_valid_token_per_account_lock_and_unsupported_reason() {
+        let (store, dir) = temp_sub_store("v666lock");
+        let http = Arc::new(HttpPool::new().unwrap());
+        let now = now_epoch_secs();
+        let saved = store
+            .upsert_account(
+                "claude",
+                SubAccount {
+                    id: "claude-acc-1".into(),
+                    label: "claude non-near".into(),
+                    access_token: "tok-claude-123456".into(),
+                    refresh_token: Some("rt-claude".into()),
+                    expires_at: Some(now + 3600),
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+
+        // 锁键：同 provider + 同 id 返回同一把 Arc；不同 id 不同 Arc。
+        let l1 = store.account_refresh_lock("claude", &saved);
+        let l2 = store.account_refresh_lock("claude", &saved);
+        assert!(Arc::ptr_eq(&l1, &l2));
+        let mut other = saved.clone();
+        other.id = "claude-acc-2".into();
+        let l3 = store.account_refresh_lock("claude", &other);
+        assert!(!Arc::ptr_eq(&l1, &l3));
+        // id 为空时按归一 user_id / label 回退建键：大小写空白不同仍同一把锁。
+        let mut a = SubAccount::default();
+        a.user_id = Some("UID-XYZ".into());
+        let mut b = SubAccount::default();
+        b.user_id = Some(" uid-xyz ".into());
+        assert!(Arc::ptr_eq(
+            &store.account_refresh_lock("workbuddy", &a),
+            &store.account_refresh_lock("workbuddy", &b)
+        ));
+
+        // 不支持自动刷新的 provider（claude 有 rt 且未临期）：非强刷也要写入明确 relogin_reason，
+        // 但不置 needs_relogin（不误标红）。
+        let mut check = saved.clone();
+        store
+            .ensure_valid_token(&http, "claude", &mut check, false)
+            .await
+            .unwrap();
+        assert!(!check.needs_relogin);
+        let reason = check.relogin_reason.clone().expect("explicit relogin_reason");
+        assert!(reason.contains("暂不支持自动刷新"), "{reason}");
+
+        // 同账号串行化：手工占住 claude-acc-1 的异步锁期间，ensure_valid_token 必须等待；
+        // 不同账号（claude-acc-2）不被阻塞。
+        let store = Arc::new(store);
+        let lock = store.account_refresh_lock("claude", &saved);
+        let guard = lock.lock().await;
+        let handle = {
+            let store = store.clone();
+            let http = http.clone();
+            let mut acct = saved.clone();
+            tokio::spawn(async move {
+                store.ensure_valid_token(&http, "claude", &mut acct, false).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !handle.is_finished(),
+            "same-account refresh must wait on the per-account lock"
+        );
+        let mut other_acct = saved.clone();
+        other_acct.id = "claude-acc-2".into();
+        let other_res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            store.ensure_valid_token(&http, "claude", &mut other_acct, false),
+        )
+        .await
+        .expect("different account must not be blocked by another account's lock");
+        assert!(other_res.is_ok());
+        drop(guard);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("same-account refresh should finish after lock release")
+            .unwrap();
+        assert!(res.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

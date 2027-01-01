@@ -221,7 +221,7 @@ impl CallHistStore {
                 }
                 {
                     let mut stmt = match c.prepare_cached(
-                        "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+                        "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,site_host,site) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
                     ) {
                         Ok(s) => s,
                         Err(_) => {
@@ -259,6 +259,8 @@ impl CallHistStore {
                             r.gen_ms as i64,
                             r.gen_tps as f64,
                             if r.recovered { 1 } else { 0 },
+                            r.site_host,
+                            r.site,
                         ]);
                         written += 1;
                     }
@@ -401,7 +403,7 @@ impl CallHistStore {
         let offset = v592_offset_as_i64(p.offset);
         let rows: Vec<Value> = {
             let sql = format!(
-                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
+                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,site_host,site
                  FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
             );
             match conn.prepare(&sql) {
@@ -453,7 +455,7 @@ impl CallHistStore {
         // v0.2.592：复用 v592_offset_as_i64，query 与 export 同一口径。
         let offset = v592_offset_as_i64(p.offset);
         let sql = format!(
-            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
+            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,site_host,site
              FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -550,6 +552,8 @@ fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "gen_ms": int(24),
         "gen_tps": real(25),
         "recovered": int(26) != 0,
+        "site_host": text(27),
+        "site": text(28),
     }))
 }
 
@@ -641,7 +645,7 @@ fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
         // v0.2.506：转义 LIKE 通配符（与 /api/calls 的按字面量 contains 口径一致）。
         let v = like_escape(v.trim());
         wheres.push(format!(
-            "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\' OR account LIKE ?{n} ESCAPE '\\' OR provider LIKE ?{n} ESCAPE '\\' OR note LIKE ?{n} ESCAPE '\\' OR gid LIKE ?{n} ESCAPE '\\')"
+            "(model LIKE ?{n} ESCAPE '\\' OR req_model LIKE ?{n} ESCAPE '\\' OR real_model LIKE ?{n} ESCAPE '\\' OR account LIKE ?{n} ESCAPE '\\' OR provider LIKE ?{n} ESCAPE '\\' OR note LIKE ?{n} ESCAPE '\\' OR gid LIKE ?{n} ESCAPE '\\' OR site LIKE ?{n} ESCAPE '\\' OR site_host LIKE ?{n} ESCAPE '\\')"
         ));
         binds.push(rusqlite::types::Value::Text(format!("%{v}%")));
     }
@@ -974,7 +978,9 @@ fn init_db(db_path: &Path) -> Result<Connection, String> {
              total_ms INTEGER NOT NULL DEFAULT 0,
              gen_ms INTEGER NOT NULL DEFAULT 0,
              gen_tps REAL NOT NULL DEFAULT 0,
-             recovered INTEGER NOT NULL DEFAULT 0
+             recovered INTEGER NOT NULL DEFAULT 0,
+             site_host TEXT NOT NULL DEFAULT '',
+             site TEXT NOT NULL DEFAULT ''
          );
          CREATE INDEX IF NOT EXISTS idx_callhist_ts ON call_history(ts DESC);
          CREATE INDEX IF NOT EXISTS idx_callhist_provider ON call_history(provider);
@@ -987,6 +993,8 @@ fn init_db(db_path: &Path) -> Result<Connection, String> {
         "gen_ms INTEGER NOT NULL DEFAULT 0",
         "gen_tps REAL NOT NULL DEFAULT 0",
         "recovered INTEGER NOT NULL DEFAULT 0",
+        "site_host TEXT NOT NULL DEFAULT ''",
+        "site TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute_batch(&format!("ALTER TABLE call_history ADD COLUMN {col};"));
     }
@@ -998,7 +1006,7 @@ fn init_db(db_path: &Path) -> Result<Connection, String> {
 /// 先 trim 首尾空白、空串不解析；解析失败或无主机返回 `None`；主机名先 trim 再剥 `www.`
 /// 前缀，剥后为空（如 `https://www./v1`）同样返回 `None`。旧 `provider_of` 内联写法
 /// 的等价抽取，常规输入返回逐字节相同的 `Some(host)`。
-fn v581_provider_host(chat_url: Option<&str>) -> Option<String> {
+pub fn v581_provider_host(chat_url: Option<&str>) -> Option<String> {
     let u = chat_url.map(str::trim).filter(|s| !s.is_empty())?;
     let parsed = url::Url::parse(u).ok()?;
     let h = parsed.host_str()?;
@@ -1018,10 +1026,56 @@ pub fn provider_of(chat_url: Option<&str>, gid: &str) -> String {
     v581_provider_host(chat_url).unwrap_or_else(|| gid.to_string())
 }
 
+/// v0.2.666：用组信息补全调用记录的 `site_host`/`site`（已有值不覆盖）。
+///
+/// - `site_host` 优先取 `chat_url` 主机名，其次 `base_url` 主机名，均无则保持空串；
+/// - `site` 优先组名（trim 后非空），其次组 id，无组信息时回落记录自身的 `gid`。
+fn v666_apply_site(
+    rec: &mut CallRecord,
+    group_id: Option<&str>,
+    group_name: Option<&str>,
+    chat_url: Option<&str>,
+    base_url: Option<&str>,
+) {
+    if rec.site_host.is_empty() {
+        if let Some(h) = v581_provider_host(chat_url)
+            .or_else(|| v581_provider_host(base_url))
+        {
+            rec.site_host = h;
+        }
+    }
+    if rec.site.is_empty() {
+        let name = group_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(n) = name {
+            rec.site = n;
+        } else if let Some(id) = group_id.map(str::trim).filter(|s| !s.is_empty()) {
+            rec.site = id.to_string();
+        } else {
+            rec.site = rec.gid.clone();
+        }
+    }
+}
+
 /// 统一入口：写入内存热环（200 条）+ 可选持久化历史。
 ///
 /// 所有 relay/sub_relay 的 `push_call` 都走这里，保证两条通道一致。
-pub fn push(ctx: &crate::app::Ctx, rec: CallRecord) {
+pub fn push(ctx: &crate::app::Ctx, mut rec: CallRecord) {
+    if rec.site_host.is_empty() || rec.site.is_empty() {
+        let snap = ctx.registry.snapshot();
+        match snap.group(&rec.gid) {
+            Some(g) => v666_apply_site(
+                &mut rec,
+                Some(&g.id),
+                g.cfg.name.as_deref(),
+                Some(&g.chat_url),
+                g.cfg.base_url.as_deref(),
+            ),
+            None => v666_apply_site(&mut rec, None, None, None, None),
+        }
+    }
     ctx.state.push_call(rec.clone());
     if !ctx.callhist.is_enabled() {
         return;
@@ -2200,5 +2254,112 @@ mod tests {
         for w in 0u64..=2048 {
             assert_eq!(v653_should_trim_rows(7, w), old(7, w), "w={w}");
         }
+    }
+
+    // ---------- v0.2.666：调用记录补站点/主机（site/site_host）并落库查询 ----------
+    #[test]
+    fn v666_apply_site_and_callhist_site_roundtrip() {
+        use super::v666_apply_site;
+        // 纯函数：chat_url 主机优先于 base_url；已有 site_host/site 不覆盖。
+        let mut r = CallRecord::default();
+        r.gid = "g1".into();
+        v666_apply_site(
+            &mut r,
+            Some("g1"),
+            Some("  站点甲  "),
+            Some("https://www.api.example.com/v1"),
+            Some("https://backup.example.com/v1"),
+        );
+        assert_eq!(r.site_host, "api.example.com");
+        assert_eq!(r.site, "站点甲");
+        // chat_url 不可解析 → 回落 base_url。
+        let mut r = CallRecord::default();
+        r.gid = "g2".into();
+        v666_apply_site(&mut r, Some("g2"), None, Some("not a url"), Some("https://www.b.example.com/v1"));
+        assert_eq!(r.site_host, "b.example.com");
+        assert_eq!(r.site, "g2", "组名缺失回落组 id");
+        // 组名空白视作缺失；无组信息 site 回落 rec.gid、site_host 保持空串。
+        let mut r = CallRecord::default();
+        r.gid = "g3".into();
+        v666_apply_site(&mut r, Some("gid3"), Some("   "), Some("https://www./v1"), None);
+        assert_eq!(r.site_host, "");
+        assert_eq!(r.site, "gid3");
+        let mut r = CallRecord::default();
+        r.gid = "g4".into();
+        v666_apply_site(&mut r, None, None, None, None);
+        assert_eq!(r.site_host, "");
+        assert_eq!(r.site, "g4");
+        // 已有值不被覆盖（如调用方显式指定）。
+        let mut r = CallRecord::default();
+        r.gid = "g5".into();
+        r.site_host = "keep.example.com".into();
+        r.site = "保留站".into();
+        v666_apply_site(&mut r, Some("g5"), Some("新站"), Some("https://new.example.com/v1"), None);
+        assert_eq!(r.site_host, "keep.example.com");
+        assert_eq!(r.site, "保留站");
+
+        // 落库 + row_to_json + q 搜索 site/site_host。
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_666_site_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mut rec = CallRecord::default();
+            rec.ts = 1_700_000_000_000;
+            rec.gid = "g1".into();
+            rec.model = "m".into();
+            rec.account = "a".into();
+            rec.ok = true;
+            rec.site_host = "api.example.com".into();
+            rec.site = "示例站".into();
+            store.record(rec, "p".into(), 0.0);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let v = store.query(&CallHistQuery::default());
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["rows"][0]["site_host"], "api.example.com", "{v}");
+        assert_eq!(v["rows"][0]["site"], "示例站", "{v}");
+        let vh = store.query(&CallHistQuery {
+            q: Some("api.example".into()),
+            ..Default::default()
+        });
+        assert_eq!(vh["total"], 1, "q 命中 site_host: {vh}");
+        let vs = store.query(&CallHistQuery {
+            q: Some("示例".into()),
+            ..Default::default()
+        });
+        assert_eq!(vs["total"], 1, "q 命中 site: {vs}");
+        // 旧 26 列手写 INSERT 仍兼容，新列默认空串。
+        let db = dir.join("call_history.db");
+        {
+            let conn = init_db(&db).unwrap();
+            conn.execute(
+                "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (1700000000001,'legacyg','p','m','a',0,10,1,'','chat','m','m',200,0,0,0,0,'','',1,'',0.0,10,10,0.0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        let v2 = store.query(&CallHistQuery {
+            q: Some("legacyg".into()),
+            ..Default::default()
+        });
+        assert_eq!(v2["total"], 1, "{v2}");
+        assert_eq!(v2["rows"][0]["site"], "", "{v2}");
+        assert_eq!(v2["rows"][0]["site_host"], "", "{v2}");
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

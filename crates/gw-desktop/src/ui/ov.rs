@@ -16,6 +16,45 @@ const GAP: f32 = 10.0;
 const HEADER_H: f32 = 48.0;
 const TITLE_H: f32 = 38.0;
 const ROW_H: f32 = dash::ROW_PITCH;
+/// v0.2.666：概览专属的最近调用缓存 key / 路径 / 刷新周期。
+/// 独立于日志页的共享 `calls` key，避免日志筛选（only_fail / q / protocol）污染首页最近调用与失败诊断。
+const OV_CALLS_KEY: &str = "ov_calls";
+const OV_CALLS_PATH: &str = "/api/calls?limit=60";
+const OV_STATS_KEY: &str = "stats";
+const OV_STATS_PATH: &str = "/api/stats?lite=1";
+/// 聚焦时 5 秒（与后端 lite 缓存 2 秒桶 / 控制台心跳同档）；失焦时放宽到 15 秒减少后台请求。
+const OV_TTL_FOCUSED: f64 = 5.0;
+const OV_TTL_UNFOCUSED: f64 = 15.0;
+
+/// v0.2.666：概览是否需要拉取 `/api/calls` 明细（最近调用 / 失败诊断两块消费 `OvData::calls`）。
+fn ov_calls_wanted(has_calls: bool, has_fail_rank: bool) -> bool {
+    has_calls || has_fail_rank
+}
+
+/// v0.2.666：窗口隐藏或最小化时不发起概览专属请求（空闲零轮询）。
+fn ov_should_poll(hidden: bool, minimized: bool) -> bool {
+    !hidden && !minimized
+}
+
+/// v0.2.666：概览刷新 TTL：聚焦 5s、失焦 15s（纯 bool 分支，保守少请求）。
+fn ov_refresh_ttl(focused: bool) -> f64 {
+    if focused { OV_TTL_FOCUSED } else { OV_TTL_UNFOCUSED }
+}
+
+/// v0.2.666：概览最近调用行选择（纯逻辑，便于回归）——
+/// 1) 概览专属缓存 `ov_calls`（/api/calls?limit=60）有行时优先；
+/// 2) 否则若 stats 已返回（非 null）用 `stats.calls`（lite 最近 20 条，同源且未经日志页筛选）；
+/// 3) 仅当 stats 尚未返回时才退回旧共享 `calls` 缓存作首帧占位。
+fn ov_pick_calls(own: &Value, stats: &Value, legacy: &Value) -> Vec<Value> {
+    let a = jarr(own, "calls");
+    if !a.is_empty() {
+        return a.to_vec();
+    }
+    if !stats.is_null() {
+        return jarr(stats, "calls").to_vec();
+    }
+    jarr(legacy, "calls").to_vec()
+}
 
 /// 正在进行的拖拽 / 缩放。
 #[derive(Clone)]
@@ -498,6 +537,23 @@ fn mode_icon(m: &str) -> Icon {
 pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     let ctx = ui.ctx().clone();
     let dark = col.dark;
+    // v0.2.666：概览自管取数（仅依赖 ui.rs 的 cache / want / api 既有能力，不改 ui.rs）：
+    // - `stats` 用 `/api/stats?lite=1`（已含 sla / routes / calls 字段）→ 传给 ovmods::draw_body 的 `d.stats`；
+    // - `ov_calls` 用 `/api/calls?limit=60`，与日志页共享的 `calls` key 隔离，避免筛选结果串到首页；
+    // - 隐藏 / 最小化时不发起请求，失焦时 TTL 放宽到 15s；本函数不新增任何 request_repaint。
+    let (ov_focused, ov_minimized) = ctx.input(|i| {
+        let vp = i.viewport();
+        (vp.focused.unwrap_or(true), vp.minimized.unwrap_or(false))
+    });
+    let ov_poll = ov_should_poll(app.hidden, ov_minimized);
+    let ov_ttl = ov_refresh_ttl(ov_focused);
+    let ov_need_calls = ov_calls_wanted(app.dash.has("calls"), app.dash.has("failRank"));
+    if ov_poll {
+        app.want(OV_STATS_KEY, OV_STATS_PATH, ov_ttl);
+        if ov_need_calls {
+            app.want(OV_CALLS_KEY, OV_CALLS_PATH, ov_ttl);
+        }
+    }
     // ---------- 取数（全部来自已经缓存的接口结果）
     let stats = app.cached("stats").unwrap_or(Value::Null);
     let series = app.cached("series").unwrap_or(Value::Null);
@@ -512,13 +568,9 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     };
     let ledger = app.cached("ledger").unwrap_or(Value::Null);
     let calls: Vec<Value> = {
-        let c = app.cached("calls").unwrap_or(Value::Null);
-        let a = jarr(&c, "calls");
-        if !a.is_empty() {
-            a.to_vec()
-        } else {
-            jarr(&stats, "calls").to_vec()
-        }
+        let own = app.cached(OV_CALLS_KEY).unwrap_or(Value::Null);
+        let legacy = app.cached("calls").unwrap_or(Value::Null);
+        ov_pick_calls(&own, &stats, &legacy)
     };
     let data = OvData { stats, series, ck, groups, models, ledger, calls };
     let mut out = OvOut::default();
@@ -1167,7 +1219,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     }
     let posts = std::mem::take(&mut out.posts);
     for (path, body, toast) in posts {
-        app.api.post(path, body, Some(toast), vec!["stats", "series", "view"]);
+        // v0.2.666：附带 "ov_calls"（B 将 ov_calls 纳入 ui.rs::wants() 后，写操作完成会自动强刷首页调用流水；未纳入时 ui.rs 安全忽略）。
+        app.api.post(path, body, Some(toast), vec!["stats", "series", "view", "ov_calls"]);
     }
     if let Some(m) = out.new_min {
         app.series_min = m;
@@ -1176,6 +1229,11 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     }
     if out.force {
         app.force_all();
+        // v0.2.666：刷新按钮同时强制重拉概览专属调用流水；若 ui.rs 的 wants 已纳入 ov_calls 则避免重复投递。
+        if ov_need_calls && !app.api.inflight.contains_key(OV_CALLS_KEY) {
+            app.fail_at.remove(OV_CALLS_KEY);
+            app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
+        }
     }
     if out.dirty {
         app.save_prefs();
@@ -1447,5 +1505,58 @@ fn draw_card_fx(ctx: &egui::Context, _ui: &mut Ui, p: &Painter, r: Rect, col: &C
         }
     }
     let _ = (lift_e, radius);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_id(v: &Value) -> Option<&str> {
+        v.get("id").and_then(Value::as_str)
+    }
+
+    #[test]
+    fn v666_ov_calls_wanted_matches_modules() {
+        assert!(!ov_calls_wanted(false, false));
+        assert!(ov_calls_wanted(true, false));
+        assert!(ov_calls_wanted(false, true));
+        assert!(ov_calls_wanted(true, true));
+    }
+
+    #[test]
+    fn v666_ov_poll_and_ttl() {
+        assert!(ov_should_poll(false, false));
+        assert!(!ov_should_poll(true, false));
+        assert!(!ov_should_poll(false, true));
+        assert!(!ov_should_poll(true, true));
+        assert_eq!(ov_refresh_ttl(true), 5.0);
+        assert_eq!(ov_refresh_ttl(false), 15.0);
+    }
+
+    #[test]
+    fn v666_ov_pick_calls_prefers_own_then_stats_then_legacy() {
+        let own = serde_json::json!({"calls": [{"id": "own"}]});
+        let stats = serde_json::json!({"calls": [{"id": "stats"}], "sla": {"success_pct": 99.5}, "routes": [{"model": "m"}]});
+        let legacy = serde_json::json!({"calls": [{"id": "legacy"}]});
+        let got = ov_pick_calls(&own, &stats, &legacy);
+        assert_eq!(got.len(), 1);
+        assert_eq!(call_id(&got[0]), Some("own"));
+        // stats 的 sla / routes 字段随 OvData::stats 原样透传给 ovmods::draw_body。
+        assert_eq!(stats["sla"]["success_pct"].as_f64(), Some(99.5));
+        assert_eq!(jarr(&stats, "routes").len(), 1);
+
+        let empty_own = serde_json::json!({"calls": []});
+        let got = ov_pick_calls(&empty_own, &stats, &legacy);
+        assert_eq!(call_id(&got[0]), Some("stats"));
+
+        let got = ov_pick_calls(&empty_own, &Value::Null, &legacy);
+        assert_eq!(call_id(&got[0]), Some("legacy"));
+
+        assert!(ov_pick_calls(&Value::Null, &Value::Null, &Value::Null).is_empty());
+
+        // stats 已加载且调用为空：不再退回可能被日志页筛选污染的共享 calls。
+        let empty_stats = serde_json::json!({"calls": []});
+        assert!(ov_pick_calls(&empty_own, &empty_stats, &legacy).is_empty());
+    }
 }
 

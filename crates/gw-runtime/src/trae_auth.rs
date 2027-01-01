@@ -1,6 +1,10 @@
 //! Trae CN / SOLO 登录解密、DeviceProof 签名与 `llm_utils_chat` 协议适配（纯 Rust，无 Tauri/Bun 依赖）。
 //!
 //! 仅在用户开启 `trae` 订阅反向代理池或触发导入/OAuth 登录时按需调用，关闭时零常驻内存。
+//!
+//! v0.2.666：刷新解析 `ResponseMetadata.Error.Code` / `StandardCode`（20101 / refresh token invalid 为 fatal，
+//! 网络/5xx 可重试）；缺少 DeviceCredential 明确报错；按上游 `expiresIn` 回传过期秒数；
+//! OAuth/刷新统一浏览器请求头。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +62,10 @@ pub const TRAE_IDE_VERSION_CODE: &str = "20260811";
 pub const TRAE_EXCHANGE_COM_URL: &str = "https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken";
 pub const TRAE_EXCHANGE_NEW_URL: &str = "https://api.trae.com.cn/trae/api/v3/oauth/ExchangeToken";
 const TRAE_PLATFORM_CODE: i64 = 10;
+/// v0.2.666：上游未返回 expiresIn 时的保守过期秒数（1800-3600 区间取上限）。
+pub const TRAE_DEFAULT_EXPIRES_IN: u64 = 3600;
+/// v0.2.666：OAuth 交换 / 刷新统一浏览器请求头里的 UA。
+pub const TRAE_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
 const EXCHANGE_HOST_ALLOWLIST: [&str; 3] = ["api.trae.com.cn", "api.trae.cn", "api.trae.com"];
 
@@ -624,13 +632,158 @@ fn validate_exchange_host(host: &str) -> Result<String, String> {
     }
 }
 
+/// v0.2.666：DeviceCredential 关键字段缺失判定（纯函数）。
+/// device_id / machine_id / private_key_pem 任一为空（仅空白）即视为缺失，刷新前明确报错。
+pub fn v666_device_credential_missing(cred: &DeviceCredential) -> bool {
+    cred.device_id.trim().is_empty()
+        || cred.machine_id.trim().is_empty()
+        || cred.private_key_pem.trim().is_empty()
+}
+
+/// v0.2.666：Trae OAuth 交换 / 刷新统一浏览器请求头（贴近官方 Web/桌面端）。
+pub fn v666_trae_browser_headers(cred: &DeviceCredential) -> Vec<(&'static str, String)> {
+    vec![
+        ("user-agent", TRAE_BROWSER_UA.to_string()),
+        ("accept", "application/json, text/plain, */*".to_string()),
+        ("accept-language", "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
+        ("origin", "https://www.trae.cn".to_string()),
+        ("referer", "https://www.trae.cn/".to_string()),
+        (
+            "sec-ch-ua",
+            "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"147\"".to_string(),
+        ),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", "\"Windows\"".to_string()),
+        ("x-device-id", cred.device_id.clone()),
+        ("x-machine-id", cred.machine_id.clone()),
+    ]
+}
+
+/// v0.2.666：解析 Trae 响应里的 expiresIn / expires_in（数字或数字字符串，仅接受 > 0）。
+pub fn v666_trae_expires_in(v: &Value) -> Option<u64> {
+    let scopes = [v.get("Result").unwrap_or(v), v];
+    for scope in scopes {
+        for key in ["expiresIn", "expires_in", "ExpiresIn", "expiresInSeconds"] {
+            let Some(raw) = scope.get(key) else {
+                continue;
+            };
+            let parsed = raw.as_u64().or_else(|| {
+                raw.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u64>().ok())
+            });
+            if let Some(n) = parsed.filter(|n| *n > 0) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// v0.2.666：解析 Trae `ResponseMetadata.Error.Code` / `StandardCode` 及 HTTP 状态。
+/// 返回 `Some((fatal, 可判定错误文本))`：20101 / refresh token invalid / 401/403 为 fatal，
+/// 5xx/网络/其他临时错误为 retryable；无显式错误返回 None。
+pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)> {
+    let meta = v.get("ResponseMetadata");
+    // v0.2.666：`Error: null` / 空对象不算错误；StandardCode 同时兼容顶层与 Error 内。
+    let err_obj = meta
+        .and_then(|m| m.get("Error"))
+        .filter(|e| !e.is_null() && !e.as_object().is_some_and(|m| m.is_empty()));
+    let pick_code = |c: &Value| {
+        c.as_str()
+            .map(str::trim)
+            .map(str::to_string)
+            .or_else(|| c.as_i64().map(|n| n.to_string()))
+            .unwrap_or_default()
+    };
+    let code = err_obj
+        .and_then(|e| e.get("Code"))
+        .or_else(|| meta.and_then(|m| m.get("ErrorCode")))
+        .map(|c| pick_code(c))
+        .filter(|s| !s.is_empty());
+    let std_code = meta
+        .and_then(|m| m.get("StandardCode"))
+        .or_else(|| err_obj.and_then(|e| e.get("StandardCode")))
+        .map(|c| pick_code(c))
+        .filter(|s| !s.is_empty());
+    let msg = [
+        err_obj.and_then(|e| e.get("Message")),
+        meta.and_then(|m| m.get("Message")),
+        v.get("Message"),
+        v.get("message"),
+        v.get("msg"),
+        v.get("error_description"),
+        v.get("error"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    .next()
+    .unwrap_or("")
+    .to_string();
+    let has_result_token = find_string_ci(v.get("Result").unwrap_or(v), &["Token", "AccessToken", "access_token"]).is_some();
+    let code_bad = code
+        .as_deref()
+        .is_some_and(|c| !matches!(c.to_ascii_lowercase().as_str(), "0" | "200" | "ok" | "success"));
+    let std_bad = std_code
+        .as_deref()
+        .is_some_and(|c| !matches!(c.to_ascii_lowercase().as_str(), "0" | "200" | "ok" | "success"));
+    let status_bad = !(200..300).contains(&status);
+    let explicit = code_bad
+        || std_bad
+        || status == 401
+        || status == 403
+        || status >= 500
+        || (!msg.is_empty() && !has_result_token)
+        || (status_bad && !has_result_token)
+        || (err_obj.is_some() && !has_result_token);
+    if !explicit || (has_result_token && !code_bad && !std_bad && !status_bad) {
+        return None;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let fatal_code = matches!(code.as_deref(), Some("20101")) || matches!(std_code.as_deref(), Some("20101"));
+    let fatal_msg = [
+        "refresh token invalid",
+        "invalid refresh token",
+        "invalid_grant",
+        "invalid token",
+        "token invalid",
+        "refresh token expired",
+        "refresh_token expired",
+        "revoked",
+        "已失效",
+        "已过期",
+        "已被撤销",
+    ]
+    .iter()
+    .any(|n| lower.contains(n));
+    // v0.2.666：5xx 归可重试（除非显式 20101 业务码）；2xx/4xx 业务错误按消息判定。
+    let fatal = fatal_code || status == 401 || status == 403 || (status < 500 && fatal_msg);
+    let tag = if fatal { "fatal" } else { "retryable" };
+    let detail = if msg.is_empty() {
+        v.to_string().chars().take(200).collect::<String>()
+    } else {
+        msg
+    };
+    Some((
+        fatal,
+        format!(
+            "Trae refresh 失败 ({status}, [{tag}], code={}, standard_code={}): {detail}",
+            code.as_deref().unwrap_or("none"),
+            std_code.as_deref().unwrap_or("none")
+        ),
+    ))
+}
+
 /// 解析 Trae OAuth 回调并按需完成 AuthCode -> Token 交换。
+/// v0.2.666：返回 `(access_token, refresh_token, user_id, label, expires_in)`。
 pub async fn complete_trae_oauth_callback(
     http: &reqwest::Client,
     callback_url: &str,
     verifier: &str,
     cred: &DeviceCredential,
-) -> Result<(String, Option<String>, Option<String>, String), String> {
+) -> Result<(String, Option<String>, Option<String>, String, Option<u64>), String> {
     let params = parse_query_params(callback_url);
     if let Some(rt) = params
         .get("refreshToken")
@@ -651,14 +804,19 @@ pub async fn complete_trae_oauth_callback(
             .cloned()
             .or_else(|| uid.clone())
             .unwrap_or_else(|| "Trae OAuth".into());
-        let token = match at {
-            Some(t) => canonical_cloud_ide_jwt(&t),
+        let query_exp = ["expiresIn", "expires_in"]
+            .iter()
+            .find_map(|k| params.get(*k))
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0);
+        let (token, exp) = match at {
+            Some(t) => (canonical_cloud_ide_jwt(&t), query_exp),
             None => {
-                let (new_at, _, _) = refresh_trae_token(http, rt, cred).await?;
-                new_at
+                let (new_at, _, _, exp) = refresh_trae_token(http, rt, cred).await?;
+                (new_at, exp.or(query_exp))
             }
         };
-        return Ok((token, Some(rt.clone()), uid, label));
+        return Ok((token, Some(rt.clone()), uid, label, exp));
     }
 
     let code = params
@@ -694,27 +852,36 @@ pub async fn complete_trae_oauth_callback(
         },
         "IDEVersion": cred.app_version,
     });
-    let resp = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("x-cloudide-token", "")
+    let mut req = http.post(&url).header("content-type", "application/json").header("x-cloudide-token", "");
+    for (k, val) in v666_trae_browser_headers(cred) {
+        req = req.header(k, val);
+    }
+    let resp = req
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Trae ExchangeToken 网络错误: {e}"))?;
-    let status = resp.status();
+        .map_err(|e| format!("Trae ExchangeToken 网络错误 [retryable]: {e}"))?;
+    let status = resp.status().as_u16();
     let v: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Trae ExchangeToken 解析失败 ({status}): {e}"))?;
-    extract_exchange_result(&v)
+        .map_err(|e| format!("Trae ExchangeToken 解析失败 ({status}, [retryable]): {e}"))?;
+    if let Some((_, err)) = v666_trae_response_error(status, &v) {
+        return Err(err);
+    }
+    let (tok, rt, uid, label) = extract_exchange_result(&v)?;
+    Ok((tok, rt, uid, label, v666_trae_expires_in(&v)))
 }
 
+/// v0.2.666：刷新 Trae token，返回 `(access_token, refresh_token, user_id, expires_in)`。
 pub async fn refresh_trae_token(
     http: &reqwest::Client,
     refresh_token: &str,
     cred: &DeviceCredential,
-) -> Result<(String, Option<String>, Option<String>), String> {
+) -> Result<(String, Option<String>, Option<String>, Option<u64>), String> {
+    if v666_device_credential_missing(cred) {
+        return Err("[fatal] Trae 缺少 DeviceCredential（设备凭据），请重新登录或重新导入本机会话".into());
+    }
     let variants = [
         (ProofSigFormat::P1363, TRAE_EXCHANGE_NEW_URL, "/trae/api/v3/oauth/ExchangeToken"),
         (ProofSigFormat::Der, TRAE_EXCHANGE_NEW_URL, "/trae/api/v3/oauth/ExchangeToken"),
@@ -726,8 +893,12 @@ pub async fn refresh_trae_token(
     ];
     let mut last_err = String::new();
     for (fmt, url, sign_path) in variants {
-        let Ok(proof) = sign_device_proof(cred, sign_path, TRAE_OAUTH_CLIENT_ID, refresh_token, fmt) else {
-            continue;
+        let proof = match sign_device_proof(cred, sign_path, TRAE_OAUTH_CLIENT_ID, refresh_token, fmt) {
+            Ok(p) => p,
+            Err(e) => {
+                last_err = format!("Trae 生成 DeviceProof 失败 [retryable]: {e}");
+                continue;
+            }
         };
         let payload = json!({
             "ClientID": TRAE_OAUTH_CLIENT_ID,
@@ -736,30 +907,43 @@ pub async fn refresh_trae_token(
             "PlatformCode": TRAE_PLATFORM_CODE,
             "DeviceProof": proof,
         });
-        let Ok(resp) = http
+        let mut req = http
             .post(url)
             .header("content-type", "application/json")
-            .header("x-cloudide-token", "")
-            .header("x-device-id", &cred.device_id)
-            .header("x-machine-id", &cred.machine_id)
-            .json(&payload)
-            .send()
-            .await
-        else {
-            last_err = format!("请求 {url} 失败");
-            continue;
+            .header("x-cloudide-token", "");
+        for (k, val) in v666_trae_browser_headers(cred) {
+            req = req.header(k, val);
+        }
+        let resp = match req.json(&payload).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("请求 {url} 失败 [retryable]: {e}");
+                continue;
+            }
         };
-        let Ok(v) = resp.json::<Value>().await else {
-            last_err = format!("{url} 响应非 JSON");
-            continue;
+        let status = resp.status().as_u16();
+        let v: Value = match resp.json::<Value>().await {
+            Ok(v) => v,
+            Err(e) => {
+                let tag = if status == 401 || status == 403 { "fatal" } else { "retryable" };
+                last_err = format!("{url} 响应非 JSON ({status}, [{tag}]): {e}");
+                continue;
+            }
         };
+        if let Some((fatal, err)) = v666_trae_response_error(status, &v) {
+            if fatal {
+                return Err(err);
+            }
+            last_err = err;
+            continue;
+        }
         match extract_exchange_result(&v) {
-            Ok((tok, new_rt, uid, _)) => return Ok((tok, new_rt, uid)),
+            Ok((tok, new_rt, uid, _)) => return Ok((tok, new_rt, uid, v666_trae_expires_in(&v))),
             Err(e) => last_err = e,
         }
     }
     Err(if last_err.is_empty() {
-        "Trae refresh_token 刷新失败".into()
+        "[retryable] Trae refresh_token 刷新失败".into()
     } else {
         last_err
     })
@@ -3750,5 +3934,122 @@ mod tests {
             let old = raw.filter(|&n| n > 0).unwrap_or(4096);
             assert_eq!(v657_trae_chat_max_tokens(raw), old, "raw={raw:?}");
         }
+    }
+
+    // ---- v0.2.666：Trae 刷新错误结构化（20101 / StandardCode）、DeviceCredential 缺失、
+    // expiresIn 解析与统一浏览器请求头 ----
+    #[test]
+    fn v666_trae_device_credential_missing_checks_all_three_fields() {
+        let base = DeviceCredential {
+            device_id: "700000000000001".into(),
+            private_key_pem: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----".into(),
+            machine_id: "machine-1".into(),
+            app_version: TRAE_IDE_VERSION.into(),
+            source_app: "test".into(),
+        };
+        assert!(!v666_device_credential_missing(&base));
+        let cases = [
+            DeviceCredential { device_id: String::new(), ..base.clone() },
+            DeviceCredential { device_id: "   ".into(), ..base.clone() },
+            DeviceCredential { machine_id: "\t\n".into(), ..base.clone() },
+            DeviceCredential { private_key_pem: String::new(), ..base.clone() },
+        ];
+        // 手算：4 个缺字段变体全部判定缺失；原完整凭据与带空白但非空的字段不算缺失。
+        assert_eq!(cases.iter().filter(|c| v666_device_credential_missing(c)).count(), 4);
+        for c in &cases {
+            assert!(v666_device_credential_missing(c));
+        }
+        let spaced = DeviceCredential {
+            device_id: " 700000000000001 ".into(),
+            machine_id: " m ".into(),
+            private_key_pem: " pem ".into(),
+            ..base
+        };
+        assert!(!v666_device_credential_missing(&spaced));
+    }
+
+    #[test]
+    fn v666_trae_response_error_classifies_20101_standard_code_and_5xx() {
+        // Error.Code = 20101 -> fatal，文本含 code=20101。
+        let v = json!({
+            "ResponseMetadata": {
+                "Error": {"Code": "20101", "Message": "refresh token invalid"},
+                "StandardCode": "InvalidParameter"
+            }
+        });
+        let (fatal, err) = v666_trae_response_error(200, &v).unwrap();
+        assert!(fatal, "{err}");
+        assert!(err.contains("[fatal]") && err.contains("code=20101"), "{err}");
+        assert!(err.contains("refresh token invalid"), "{err}");
+        // 顶层 StandardCode = 20101（Error 缺失）也判 fatal。
+        let v = json!({"ResponseMetadata": {"StandardCode": 20101, "Message": "refresh invalid"}});
+        let (fatal, err) = v666_trae_response_error(200, &v).unwrap();
+        assert!(fatal && err.contains("standard_code=20101"), "{err}");
+        // Error.StandardCode = 20101 同样识别。
+        let v = json!({"ResponseMetadata": {"Error": {"StandardCode": "20101", "Message": "x"}}});
+        let (fatal, err) = v666_trae_response_error(200, &v).unwrap();
+        assert!(fatal && err.contains("standard_code=20101"), "{err}");
+        // 消息 refresh token invalid 即使无 code 也 fatal。
+        let v = json!({"ResponseMetadata": {"Message": "Refresh Token Invalid"}});
+        let (fatal, err) = v666_trae_response_error(200, &v).unwrap();
+        assert!(fatal && err.contains("[fatal]"), "{err}");
+        // 5xx 属于 retryable（即使消息里含 expired 字样也不误判 fatal）。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "500", "Message": "refresh token expired"}}});
+        let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
+        // 401/403 fatal。
+        for st in [401u16, 403] {
+            let (fatal, err) = v666_trae_response_error(st, &json!({"message": "nope"})).unwrap();
+            assert!(fatal && err.contains("[fatal]"), "st={st} err={err}");
+        }
+        // 成功响应（有 token）且 Error:null / StandardCode=0 -> None。
+        let ok = json!({
+            "Result": {"Token": "Cloud-IDE-JWT tok1", "expiresIn": 1800},
+            "ResponseMetadata": {"Error": null, "StandardCode": "0", "RequestId": "r1"}
+        });
+        assert!(v666_trae_response_error(200, &ok).is_none());
+        // 普通 2xx 且无任何错误信息 -> None。
+        assert!(v666_trae_response_error(200, &json!({"Result": {"Token": "tok2"}})).is_none());
+        assert!(v666_trae_response_error(404, &json!({"message": "not found"})).is_some());
+    }
+
+    #[test]
+    fn v666_trae_expires_in_parses_result_and_top_level() {
+        assert_eq!(v666_trae_expires_in(&json!({"Result": {"expiresIn": 1800}})), Some(1800));
+        assert_eq!(v666_trae_expires_in(&json!({"Result": {"expires_in": " 900 "}})), Some(900));
+        assert_eq!(v666_trae_expires_in(&json!({"expiresIn": 3600})), Some(3600));
+        assert_eq!(v666_trae_expires_in(&json!({"ExpiresIn": 7200})), Some(7200));
+        assert_eq!(v666_trae_expires_in(&json!({"Result": {"expiresIn": 0}})), None);
+        assert_eq!(v666_trae_expires_in(&json!({"Result": {"expiresIn": "abc"}})), None);
+        assert_eq!(v666_trae_expires_in(&json!({"Result": {"Token": "t"}})), None);
+        // 手算：默认保守过期秒数在 1800-3600 区间。
+        assert!((1800..=3600).contains(&TRAE_DEFAULT_EXPIRES_IN));
+        assert_eq!(TRAE_DEFAULT_EXPIRES_IN, 3600);
+    }
+
+    #[test]
+    fn v666_trae_browser_headers_unified() {
+        let cred = DeviceCredential {
+            device_id: "dev-1".into(),
+            private_key_pem: "pem".into(),
+            machine_id: "mac-1".into(),
+            app_version: TRAE_IDE_VERSION.into(),
+            source_app: "test".into(),
+        };
+        let hs = v666_trae_browser_headers(&cred);
+        let kv = |k: &str| hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        assert_eq!(kv("user-agent").as_deref(), Some(TRAE_BROWSER_UA));
+        assert!(kv("user-agent").unwrap().contains("Chrome/"));
+        assert!(kv("accept").unwrap().contains("application/json"));
+        assert_eq!(kv("origin").as_deref(), Some("https://www.trae.cn"));
+        assert_eq!(kv("referer").as_deref(), Some("https://www.trae.cn/"));
+        assert!(kv("sec-ch-ua").unwrap().contains("Chromium"));
+        assert_eq!(kv("sec-ch-ua-mobile").as_deref(), Some("?0"));
+        assert_eq!(kv("sec-ch-ua-platform").as_deref(), Some("\"Windows\""));
+        assert_eq!(kv("x-device-id").as_deref(), Some("dev-1"));
+        assert_eq!(kv("x-machine-id").as_deref(), Some("mac-1"));
+        // 手算：共 10 个请求头键，且不含 refresh token / authorization。
+        assert_eq!(hs.len(), 10);
+        assert!(!hs.iter().any(|(k, _)| k.contains("refresh") || *k == "authorization"));
     }
 }

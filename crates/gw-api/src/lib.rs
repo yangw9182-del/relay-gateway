@@ -85,6 +85,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/settings/routing", get(admin::get_routing_policy).post(admin::set_routing_policy))
         .route("/routing/explain", get(admin::routing_explain))
         .route("/settings/schedule", get(admin::get_schedule).post(admin::set_schedule))
+        .route(
+            "/settings/automation",
+            get(admin::get_automation_settings).post(admin::set_automation_settings),
+        )
         .route("/keys", get(admin::keys_list))
         .route("/keys/new", post(admin::create_key))
         .route("/keys/{id}/toggle", post(admin::toggle_key))
@@ -95,6 +99,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/proxy/refresh", post(admin::proxy_refresh))
         .route("/proxy/test", post(admin::proxy_test))
         .route("/checkin/status", get(admin::checkin_status))
+        .route("/checkin/usage", get(admin::checkin_usage))
         .route("/checkin/sites", get(admin::checkin_sites))
         .route("/checkin/manual", get(admin::checkin_manual))
         .route("/checkin/cookie", post(admin::checkin_cookie))

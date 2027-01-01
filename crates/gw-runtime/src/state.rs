@@ -1035,7 +1035,7 @@ pub fn mask_proxy_label(proxy: Option<&str>) -> String {
 }
 
 /// 最近调用记录，供面板展示实时流量与全链路诊断。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CallRecord {
     pub ts: u64,
     pub gid: String,
@@ -1065,6 +1065,12 @@ pub struct CallRecord {
     pub gen_tps: f32,
     /// 被前序失败尝试救回来的请求（attempt > 1 且最终成功）。
     pub recovered: bool,
+    /// v0.2.666：站点主机名（由组 `chat_url`/`base_url` 解析，订阅通道可为空）。
+    #[serde(default)]
+    pub site_host: String,
+    /// v0.2.666：站点展示名（组名优先，缺失回落 gid）。
+    #[serde(default)]
+    pub site: String,
 }
 
 /// 一分钟粒度的时序采样点（面板折线图用）。

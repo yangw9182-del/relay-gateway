@@ -1320,10 +1320,16 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // v0.2.527：窄卡表头防重叠 —— 旧版固定画「模型」且右列整段画「耗时 / 状态」，窄卡时右列文字左端会压到「模型」上；
     // 先量右列文字宽，仅当与「模型」留出 >= 12px 间隙时绘制完整表头，否则退化为右对齐短标签 / 不画右列（数据列不受影响）。
     // v0.2.567：三列避让判定抽为纯函数 v567_calls_head_cols（常规宽度逐像素不变，非有限输入全部不绘制）。
-    let model_x = body.min.x + 92.0;
+    // v0.2.666：新增「站点」列（时间与模型之间），列宽 / 模型起笔 / 避让判定走 v666_calls_* 纯函数。
+    let site_x = v666_calls_site_x(body.min.x);
+    let site_w = v666_calls_site_w(body.width());
+    let model_x = v666_calls_model_x(body.min.x, site_w);
     let model_w = pt::tw(p, "模型", &fh);
     let short_w = pt::tw(p, "耗时", &fh);
-    let (h_model, h_full, h_short) = v567_calls_head_cols(body.min.x, body.max.x, model_w, pt::tw(p, "耗时 / 状态", &fh), short_w);
+    if site_w > 0.0 {
+        p.text(Pos2::new(site_x, hy), Align2::LEFT_CENTER, "站点", fh.clone(), hcol);
+    }
+    let (h_model, h_full, h_short) = v666_calls_head_cols(body.min.x, body.max.x, model_x, model_w, pt::tw(p, "耗时 / 状态", &fh), short_w);
     if h_full {
         p.text(Pos2::new(model_x, hy), Align2::LEFT_CENTER, "模型", fh.clone(), hcol);
         p.text(Pos2::new(body.max.x - 10.0, hy), Align2::RIGHT_CENTER, "耗时 / 状态", fh.clone(), hcol);
@@ -1448,6 +1454,12 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // 同列上下基线不齐；静止态向表头口径对齐（深色混 ink 0.18，浅色保留 muted），悬停仍过渡到 ink。
         let t_base = if dark { pt::mix(col.muted, col.ink, 0.18) } else { col.muted };
         p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
+        // v0.2.666：站点 / 域名列（site_host → site → groups 按 gid 查 name/path → gid），按列宽裁剪。
+        if site_w > 0.0 {
+            let site_txt = v666_calls_site_label(c, &d.groups);
+            let sshow = fit_text(p, &site_txt, (site_w - 4.0).max(12.0), &mf);
+            p.text(Pos2::new(site_x, yy), Align2::LEFT_CENTER, sshow, mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.82));
+        }
         // v0.2.539：失败行 HTTP 状态缺失（0 / 负数）时不再绘制「HTTP 0」，与失败徽章（纯耗时芯片）和悬停提示同口径；
         // 成功行 right_txt 仍为「N ms」，用于下方耗时芯片绘制，宽度统一由 time_chip_w 推算。
         // v0.2.591：耗时文案改走纯函数 v591_calls_ms_txt（常规逐字一致，非有限归「— ms」）。
@@ -1463,12 +1475,13 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let time_chip_w = time_w + 12.0;
         let right_reserve = if ok { time_chip_w } else { status_w + 12.0 + 6.0 + time_w + 12.0 + 2.0 };
         // v0.2.562：模型名预算走纯函数 v562_calls_name_max（常规宽度与原式逐像素一致，非有限输入归 0）。
-        let name_max = v562_calls_name_max(body.width(), right_reserve);
+        // v0.2.666：新增站点列后预算改走 v666_calls_name_max（扣掉站点列占位，仍走 v569_calls_name_fit 下限保护）。
+        let name_max = v666_calls_name_max(body.width(), site_w, right_reserve);
         // v0.2.569：模型名文字预算改走纯函数 v569_calls_name_fit（有限常规输入逐像素一致，非有限输入归最小 20）。
         let name = fit_text(p, mfull, v569_calls_name_fit(name_max), &f);
         // 模型名字色随状态微调：失败行略降饱和，避免与右侧玫瑰徽章抢戏。
         p.text(
-            Pos2::new(body.min.x + 92.0, yy),
+            Pos2::new(model_x, yy),
             Align2::LEFT_CENTER,
             name,
             f.clone(),
@@ -4174,6 +4187,88 @@ pub fn v665_detail_foot_rule_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3cf5_c28f）。入参仅 bool，无非有限输入。
 pub fn v665_fail_box_mix_f(dark: bool) -> f32 {
     if dark { 0.05_f32 } else { 0.03_f32 }
+}
+
+/// v0.2.666：最近调用（calls）站点列展示文本 —— site_host → site → groups 按 gid 匹配的 name → path → gid；
+/// 各项 trim 后为空跳过；全空归「未知站点」。
+pub fn v666_calls_site_label(c: &Value, groups: &[Value]) -> String {
+    let host = jstr(c, "site_host").trim();
+    if !host.is_empty() {
+        return host.to_string();
+    }
+    let site = jstr(c, "site").trim();
+    if !site.is_empty() {
+        return site.to_string();
+    }
+    let gid = jstr(c, "gid").trim();
+    if !gid.is_empty() {
+        if let Some(g) = groups.iter().find(|g| jstr(g, "id") == gid) {
+            let nm = jstr(g, "name").trim();
+            if !nm.is_empty() {
+                return nm.to_string();
+            }
+            let pth = jstr(g, "path").trim();
+            if !pth.is_empty() {
+                return pth.to_string();
+            }
+        }
+        return gid.to_string();
+    }
+    "未知站点".to_string()
+}
+
+/// v0.2.666：最近调用（calls）站点列宽 —— `(body_w * 0.16).clamp(48, 108)`；
+/// 非有限或非正行宽归 0（不绘制站点列）。
+pub fn v666_calls_site_w(body_w: f32) -> f32 {
+    if !body_w.is_finite() || body_w <= 0.0 {
+        return 0.0;
+    }
+    let v = (body_w * 0.16).clamp(48.0, 108.0);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// v0.2.666：最近调用（calls）站点列起笔 x —— body 左缘 + 86（时间列后留白）；非有限 body_min_x 归 0。
+pub fn v666_calls_site_x(body_min_x: f32) -> f32 {
+    if !body_min_x.is_finite() {
+        return 0.0;
+    }
+    body_min_x + 86.0
+}
+
+/// v0.2.666：最近调用（calls）模型列起笔 x —— 站点列起笔 + 站点列宽 + 10（列间距）；
+/// site_w 非有限或负值按 0 处理。
+pub fn v666_calls_model_x(body_min_x: f32, site_w: f32) -> f32 {
+    let sw = if site_w.is_finite() && site_w > 0.0 { site_w } else { 0.0 };
+    v666_calls_site_x(body_min_x) + 10.0 + sw
+}
+
+/// v0.2.666：最近调用（calls）行模型名可用宽 —— `body_w − (96 + site_w) − 16 − right_reserve − 10`；
+/// body_w / right_reserve 非有限归 0，site_w 非有限或负值按 0。
+pub fn v666_calls_name_max(body_w: f32, site_w: f32, right_reserve: f32) -> f32 {
+    if !body_w.is_finite() || !right_reserve.is_finite() {
+        return 0.0;
+    }
+    let sw = if site_w.is_finite() && site_w > 0.0 { site_w } else { 0.0 };
+    body_w - 96.0 - sw - 16.0 - right_reserve - 10.0
+}
+
+/// v0.2.666：最近调用（calls）表头避让判定（站点列加入后的可变模型起笔版本，原 v567_calls_head_cols 保留）——
+/// 返回 (绘制「模型」, 绘制完整右列「耗时 / 状态」, 绘制短标签「耗时」)：右缘 − 10 − full_w ≥ model_x + model_w + 12
+/// 时画完整右列；否则宽 ≥ 150 画模型，短标签按同一门槛或宽 < 150 绘制；任一输入非有限归 (false, false, false)。
+pub fn v666_calls_head_cols(body_min_x: f32, body_max_x: f32, model_x: f32, model_w: f32, full_w: f32, short_w: f32) -> (bool, bool, bool) {
+    if !body_min_x.is_finite() || !body_max_x.is_finite() || !model_x.is_finite() || !model_w.is_finite() || !full_w.is_finite() || !short_w.is_finite() {
+        return (false, false, false);
+    }
+    let need = model_x + model_w + 12.0;
+    let rcol_x = body_max_x - 10.0 - full_w;
+    if rcol_x < need {
+        let width = body_max_x - body_min_x;
+        let show_model = width >= 150.0;
+        let show_short = body_max_x - 10.0 - short_w >= need || width < 150.0;
+        (show_model, false, show_short)
+    } else {
+        (true, true, false)
+    }
 }
 
 #[cfg(test)]
@@ -8807,5 +8902,84 @@ mod tests {
         assert!(v665_donut_nonpeak_val_mix_f(true) < v665_donut_nonpeak_val_mix_f(false));
         assert!(v665_detail_foot_rule_a(true) > v665_detail_foot_rule_a(false));
         assert!(v665_fail_box_mix_f(true) > v665_fail_box_mix_f(false));
+    }
+
+    #[test]
+    fn v666_extra_ov_branches() {
+        use super::{
+            v666_calls_head_cols, v666_calls_model_x, v666_calls_name_max, v666_calls_site_label, v666_calls_site_w,
+            v666_calls_site_x,
+        };
+        use serde_json::json;
+        // 站点列展示文本：site_host → site → groups[gid].name → groups[gid].path → gid → 未知站点。
+        let groups = vec![
+            json!({"id":"g1","name":"主力组","path":"/groups/main"}),
+            json!({"id":"g2","name":"","path":"/groups/pathonly"}),
+            json!({"id":"g3","name":"  ","path":"  "}),
+        ];
+        assert_eq!(
+            v666_calls_site_label(&json!({"site_host":"api.example.com","site":"s","gid":"g1"}), &groups),
+            "api.example.com"
+        );
+        assert_eq!(
+            v666_calls_site_label(&json!({"site_host":"","site":"site-x","gid":"g1"}), &groups),
+            "site-x"
+        );
+        assert_eq!(
+            v666_calls_site_label(&json!({"site_host":"  ","site":"  ","gid":"g1"}), &groups),
+            "主力组"
+        );
+        assert_eq!(v666_calls_site_label(&json!({"gid":"g2"}), &groups), "/groups/pathonly");
+        assert_eq!(v666_calls_site_label(&json!({"gid":"g3"}), &groups), "g3");
+        assert_eq!(v666_calls_site_label(&json!({"gid":"g-missing"}), &groups), "g-missing");
+        assert_eq!(v666_calls_site_label(&json!({}), &groups), "未知站点");
+        assert_eq!(v666_calls_site_label(&json!({"site":"  a.b  "}), &[]), "a.b");
+        // 站点列宽：(body_w * 0.16).clamp(48, 108)；非正 / 非有限归 0。
+        assert_eq!(v666_calls_site_w(500.0), 80.0);
+        assert_eq!(v666_calls_site_w(300.0), 48.0);
+        assert_eq!(v666_calls_site_w(200.0), 48.0);
+        assert_eq!(v666_calls_site_w(625.0), 100.0);
+        assert_eq!(v666_calls_site_w(900.0), 108.0);
+        assert_eq!(v666_calls_site_w(2000.0), 108.0);
+        assert_eq!(v666_calls_site_w(0.0), 0.0);
+        assert_eq!(v666_calls_site_w(-50.0), 0.0);
+        assert_eq!(v666_calls_site_w(f32::NAN), 0.0);
+        assert_eq!(v666_calls_site_w(f32::INFINITY), 0.0);
+        // 站点列起笔：body_min_x + 86；非有限归 0。
+        assert_eq!(v666_calls_site_x(100.0), 186.0);
+        assert_eq!(v666_calls_site_x(0.0), 86.0);
+        assert_eq!(v666_calls_site_x(f32::NAN), 0.0);
+        assert_eq!(v666_calls_site_x(f32::INFINITY), 0.0);
+        // 模型列起笔：body_min_x + 96 + site_w（site_w 非有限 / 负值按 0）。
+        assert_eq!(v666_calls_model_x(100.0, 80.0), 276.0);
+        assert_eq!(v666_calls_model_x(100.0, 0.0), 196.0);
+        assert_eq!(v666_calls_model_x(100.0, -5.0), 196.0);
+        assert_eq!(v666_calls_model_x(100.0, f32::NAN), 196.0);
+        assert_eq!(v666_calls_model_x(0.0, 48.0), 144.0);
+        // 模型名可用宽：body_w − (96 + site_w) − 16 − right_reserve − 10。
+        assert_eq!(v666_calls_name_max(500.0, 80.0, 60.0), 238.0);
+        assert_eq!(v666_calls_name_max(300.0, 48.0, 40.0), 90.0);
+        assert_eq!(v666_calls_name_max(500.0, f32::NAN, 60.0), 318.0);
+        assert_eq!(v666_calls_name_max(f32::NAN, 80.0, 60.0), 0.0);
+        assert_eq!(v666_calls_name_max(500.0, 80.0, f32::INFINITY), 0.0);
+        // 表头避让：完整右列 / 退化短标签 / 窄卡不画模型 / 非有限不绘制。
+        assert_eq!(v666_calls_head_cols(100.0, 600.0, 276.0, 20.0, 60.0, 30.0), (true, true, false));
+        assert_eq!(v666_calls_head_cols(100.0, 400.0, 276.0, 20.0, 100.0, 30.0), (true, false, true));
+        assert_eq!(v666_calls_head_cols(100.0, 200.0, 150.0, 20.0, 100.0, 30.0), (false, false, true));
+        assert_eq!(v666_calls_head_cols(f32::NAN, 600.0, 276.0, 20.0, 60.0, 30.0), (false, false, false));
+        assert_eq!(v666_calls_head_cols(100.0, f32::INFINITY, 276.0, 20.0, 60.0, 30.0), (false, false, false));
+        // 与旧 v567 逐项一致（当 model_x = body_min_x + 92 时）。
+        assert_eq!(
+            v666_calls_head_cols(100.0, 600.0, 192.0, 20.0, 60.0, 30.0),
+            super::v567_calls_head_cols(100.0, 600.0, 20.0, 60.0, 30.0)
+        );
+        assert_eq!(
+            v666_calls_head_cols(100.0, 400.0, 192.0, 20.0, 100.0, 30.0),
+            super::v567_calls_head_cols(100.0, 400.0, 20.0, 100.0, 30.0)
+        );
+        assert_eq!(
+            v666_calls_head_cols(100.0, 200.0, 192.0, 20.0, 100.0, 30.0),
+            super::v567_calls_head_cols(100.0, 200.0, 20.0, 100.0, 30.0)
+        );
     }
 }

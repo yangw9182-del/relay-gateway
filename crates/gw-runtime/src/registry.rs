@@ -397,6 +397,10 @@ pub struct Snapshot {
     pub primary_order: Vec<usize>,
     pub loaded_at: u64,
     pub file_mtime: u64,
+    /// v0.2.666：`models_inventory.json` 抓取时间（epoch 秒；无清单时为 0）。
+    pub inventory_fetched_at: u64,
+    /// v0.2.666：当日免费模型集合（归一 key；来自库存清单里带免费标记的写法）。
+    pub free_today: HashSet<String>,
     pub source: PathBuf,
 }
 
@@ -741,21 +745,148 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// 读取同目录的 `models_inventory.json`（各站真实 `/models` 抓取结果），
-/// 把里面出现过的模型名归一成 key 集合。
+/// v0.2.666：模型名是否带免费标记（免费后缀 `:free`/`-free`/`_free`，
+/// 或 `[free]`/`(free)`/`/free` 等常见站方写法）。纯字符串判定。
+pub fn v666_free_marker(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    if gw_core::model::is_free_model(&s) {
+        return true;
+    }
+    if s.contains("[free]") || s.contains("(free)") || s.contains("（free）") {
+        return true;
+    }
+    s.split('/').any(|seg| seg.trim() == "free")
+}
+
+/// v0.2.666：免费模型的基础归一 key（剥掉 `[free]`/`(free)`/`（free）` 与
+/// `/free` 路径段后再走 `model_key`，使同一模型的免费写法与普通写法归并）。
+fn v666_free_base_key(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    let s = s
+        .replace("[free]", " ")
+        .replace("(free)", " ")
+        .replace("（free）", " ");
+    let segs: Vec<&str> = s
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != "free")
+        .collect();
+    model_key(&segs.join("/"))
+}
+
+/// v0.2.666：免费来源判定（纯函数）。
 ///
-/// 结构：`{"at": "...", "groups": {"<gid>": {"models": ["a","b"] | [{"id":"a"}]}}}`
-/// 文件不存在/损坏都返回 None——它只是"认知边界"的加强，不是必需品。
+/// 优先级：模型名自带免费后缀/标记 → `"suffix"`；当日库存免费集合命中归一 key →
+/// `"inventory_today"`；上游组声明了免费模型（`upstream_free`）→ `"upstream"`；
+/// 否则 `"none"`。
+pub fn free_source_of(
+    model: &str,
+    free_today: &HashSet<String>,
+    upstream_free: bool,
+) -> &'static str {
+    if v666_free_marker(model) {
+        return "suffix";
+    }
+    let k = model_key(model);
+    if !k.is_empty() && free_today.contains(&k) {
+        return "inventory_today";
+    }
+    if upstream_free {
+        return "upstream";
+    }
+    "none"
+}
+
+/// v0.2.666：是否当日免费（纯函数，口径同 [`free_source_of`]）。
+pub fn is_free_today(model: &str, free_today: &HashSet<String>, upstream_free: bool) -> bool {
+    free_source_of(model, free_today, upstream_free) != "none"
+}
+
+/// v0.2.666：解析库存 `at` 字段（数字 epoch 秒/毫秒，或本地时间字符串）。
+fn v666_parse_inv_at(v: Option<&Value>) -> Option<u64> {
+    use chrono::TimeZone;
+    let norm = |n: u64| -> u64 {
+        // 毫秒 epoch（> 1e12）折算成秒。
+        if n > 1_000_000_000_000 {
+            n / 1000
+        } else {
+            n
+        }
+    };
+    match v? {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                return Some(norm(u));
+            }
+            let f = n.as_f64()?;
+            if f.is_finite() && f > 0.0 {
+                Some(norm(f.floor() as u64))
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(u) = s.parse::<u64>() {
+                return Some(norm(u));
+            }
+            for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"] {
+                if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+                    return chrono::Local
+                        .from_local_datetime(&naive)
+                        .earliest()
+                        .map(|d| d.timestamp().max(0) as u64);
+                }
+            }
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                return d
+                    .and_hms_opt(0, 0, 0)
+                    .and_then(|naive| chrono::Local.from_local_datetime(&naive).earliest())
+                    .map(|d| d.timestamp().max(0) as u64);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// v0.2.666：库存清单完整解析结果（组清单 + 抓取时间 + 当日免费模型集合）。
+pub struct InventoryData {
+    pub groups: HashMap<String, HashMap<String, String>>,
+    pub fetched_at: u64,
+    pub free_today: HashSet<String>,
+}
+
+/// 读取同目录的 `models_inventory.json`（各站真实 `/models` 抓取结果），
+/// 把里面出现过的模型名归一成 key 集合（旧签名包装，保留给既有调用/测试）。
+#[allow(dead_code)]
 fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, String>>> {
+    load_inventory_full(source).map(|d| d.groups)
+}
+
+/// v0.2.666：完整读取库存清单——除组模型映射外，还记录 `fetched_at`
+/// （顶层 `at` 优先，回落组级 `at` 最大值，再回落文件 mtime）与当日免费模型集合。
+///
+/// 结构：`{"at": "...", "groups": {"<gid>": {"models": ["a","b"] | [{"id":"a"}], "at": 1.7e9}}}`
+/// 文件不存在/损坏都返回 None——它只是"认知边界"的加强，不是必需品。
+fn load_inventory_full(source: &Path) -> Option<InventoryData> {
     let dir = source.parent()?;
     let path = dir.join("models_inventory.json");
     let raw = std::fs::read(&path).ok()?;
     let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-    // 只反序列化 `models` 一个字段：整份 7 MB 的 Value 树在 1.8 万组时要多吃
-    // 八十多 MB，而构建峰值正是最容易触发 OOM 的时刻。`code`/`err`/`hdr`/`at`
+    // 只反序列化需要的字段：整份 7 MB 的 Value 树在 1.8 万组时要多吃
+    // 八十多 MB，而构建峰值正是最容易触发 OOM 的时刻。`code`/`err`/`hdr`
     // 这些字段这里根本不用，交给 serde 直接跳过。
     #[derive(Deserialize)]
     struct InvFile {
+        #[serde(default)]
+        at: Option<Value>,
         #[serde(default)]
         groups: HashMap<String, InvRec>,
     }
@@ -763,6 +894,8 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
     struct InvRec {
         #[serde(default)]
         models: Vec<InvItem>,
+        #[serde(default)]
+        at: Option<Value>,
     }
     /// 清单元素两种写法：纯字符串或 `{"id": "..."}`。
     ///
@@ -783,10 +916,16 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
         id: String,
     }
     let mut file: InvFile = serde_json::from_slice(raw).ok()?;
+    let top_at = v666_parse_inv_at(file.at.as_ref());
+    let mut max_group_at = 0u64;
     let mut groups = std::mem::take(&mut file.groups);
     let mut out: HashMap<String, HashMap<String, String>> = HashMap::with_capacity(groups.len());
+    let mut free_today: HashSet<String> = HashSet::new();
     let mut total = 0usize;
     for (gid, rec) in groups.drain() {
+        if let Some(at) = v666_parse_inv_at(rec.at.as_ref()) {
+            max_group_at = max_group_at.max(at);
+        }
         if rec.models.is_empty() {
             continue;
         }
@@ -804,6 +943,12 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
             if k.is_empty() {
                 continue;
             }
+            if v666_free_marker(name) {
+                let fk = v666_free_base_key(name);
+                if !fk.is_empty() {
+                    free_today.insert(fk);
+                }
+            }
             m.insert(k, name.to_string());
         }
         total += m.len();
@@ -811,13 +956,26 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
             out.insert(gid, m);
         }
     }
+    let fetched_at = top_at.unwrap_or_else(|| {
+        if max_group_at > 0 {
+            max_group_at
+        } else {
+            file_mtime(&path)
+        }
+    });
     tracing::info!(
         groups = out.len(),
         entries = total,
+        free_today = free_today.len(),
+        fetched_at,
         path = %path.display(),
         "已载入站方模型清单"
     );
-    Some(out)
+    Some(InventoryData {
+        groups: out,
+        fetched_at,
+        free_today,
+    })
 }
 
 fn file_mtime(path: &Path) -> u64 {
@@ -834,7 +992,11 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
     // 映射成站内真实写法（带版本尾巴/前缀的那种）。
     #[cfg(feature = "memprof")]
     crate::memprof::mark("进入 build_snapshot");
-    let mut inventory = load_inventory(&source);
+    let inv_data = load_inventory_full(&source);
+    let (mut inventory, inventory_fetched_at, free_today) = match inv_data {
+        Some(d) => (Some(d.groups), d.fetched_at, d.free_today),
+        None => (None, 0u64, HashSet::new()),
+    };
     #[cfg(feature = "memprof")]
     crate::memprof::mark("读完 inventory");
     let raw_groups = cfg.groups.len();
@@ -1007,6 +1169,8 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
         primary_order,
         loaded_at: gw_core::model::now_secs(),
         file_mtime: mtime,
+        inventory_fetched_at,
+        free_today,
         source,
     }
 }
@@ -1399,6 +1563,8 @@ mod tests {
             primary_order: Vec::new(),
             loaded_at: 0,
             file_mtime: 0,
+            inventory_fetched_at: 0,
+            free_today: HashSet::new(),
             source: PathBuf::new(),
         };
         let hits = snap.suggest("abc", 2);
@@ -1608,6 +1774,115 @@ mod tests {
             Some("exact-dst")
         );
         assert_eq!(GroupView::v662_rewrite_target("alias-model", &HashMap::new()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.666：库存 fetched_at / 当日免费集合 / is_free_today 来源判定 ----
+    #[test]
+    fn v666_inventory_fetched_at_free_today_and_free_source() {
+        use super::{
+            free_source_of, is_free_today, load_inventory_full, v666_free_marker, InventoryData,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "gw_registry_v666_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("gateway_config.json");
+        std::fs::write(&source, b"{}").unwrap();
+        let inv_path = dir.join("models_inventory.json");
+
+        // 免费标记判定：后缀 / [free] / (free) / 路径段 free。
+        assert!(v666_free_marker("qwen-plus:free"));
+        assert!(v666_free_marker("gpt-4o-mini-free"));
+        assert!(v666_free_marker("glm-4.5_free"));
+        assert!(v666_free_marker("DeepSeek-V4-Flash[free]"));
+        assert!(v666_free_marker("[free]gemini-3.8-flash"));
+        assert!(v666_free_marker("openrouter/free"));
+        assert!(v666_free_marker("foo (FREE)"));
+        assert!(!v666_free_marker("gpt-4o"));
+        assert!(!v666_free_marker("freedom-model"));
+        assert!(!v666_free_marker("  "));
+
+        // 顶层 at 优先；免费模型归一 key 进入 free_today。
+        std::fs::write(
+            &inv_path,
+            br#"{
+                "at": 1700000000,
+                "groups": {
+                    "g1": {
+                        "at": 1800000000,
+                        "models": [
+                            "GPT-4o",
+                            "DeepSeek-V4-Flash[free]",
+                            "qwen-plus:free",
+                            "openrouter/free/llama-3",
+                            "glm-4.5_free"
+                        ]
+                    },
+                    "g2": {"models": ["claude-sonnet-4"]}
+                }
+            }"#,
+        )
+        .unwrap();
+        let data: InventoryData = load_inventory_full(&source).expect("库存应可载入");
+        assert_eq!(data.fetched_at, 1700000000, "顶层 at 优先于组级 at");
+        assert_eq!(data.groups.len(), 2);
+        for (raw, base) in [
+            ("DeepSeek-V4-Flash[free]", "DeepSeek-V4-Flash"),
+            ("qwen-plus:free", "qwen-plus"),
+            ("openrouter/free/llama-3", "llama-3"),
+            ("glm-4.5_free", "glm-4.5"),
+        ] {
+            assert!(
+                data.free_today.contains(&model_key(base)),
+                "免费模型应进当日集合: raw={raw} base={base}"
+            );
+        }
+        assert!(!data.free_today.contains(&model_key("GPT-4o")));
+        assert!(!data.free_today.contains(&model_key("claude-sonnet-4")));
+
+        // 纯函数来源判定与优先级。
+        let mut free = HashSet::new();
+        free.insert(model_key("DeepSeek-V4-Flash"));
+        // 免费写法与普通写法归并到同一基础 key。
+        assert_eq!(
+            model_key("DeepSeek-V4-Flash"),
+            model_key("DeepSeek-V4-Flash[free]").trim_end_matches("free")
+        );
+        assert_eq!(free_source_of("deepseek-v4-flash", &free, false), "inventory_today");
+        assert_eq!(free_source_of("DeepSeek-V4-Flash[free]", &free, false), "suffix");
+        assert_eq!(free_source_of("qwen-plus:free", &HashSet::new(), false), "suffix");
+        assert_eq!(free_source_of("gpt-4o", &free, true), "upstream");
+        assert_eq!(free_source_of("gpt-4o", &free, false), "none");
+        assert!(is_free_today("deepseek-v4-flash", &free, false));
+        assert!(is_free_today("gpt-4o", &free, true));
+        assert!(!is_free_today("gpt-4o", &free, false));
+        // 后缀优先于库存/上游：同模型同时满足时仍报 suffix。
+        assert_eq!(free_source_of("qwen-plus:free", &free, true), "suffix");
+
+        // 快照加载后字段同步。
+        let snap = Snapshot::load(&source).expect("快照应可加载");
+        assert_eq!(snap.inventory_fetched_at, 1700000000);
+        assert!(snap.free_today.contains(&model_key("DeepSeek-V4-Flash")));
+
+        // 无顶层 at：回落组级最大 at。
+        std::fs::write(
+            &inv_path,
+            br#"{
+                "groups": {
+                    "g1": {"at": 1800000000, "models": ["m1"]},
+                    "g2": {"at": 1750000000.5, "models": ["m2"]}
+                }
+            }"#,
+        )
+        .unwrap();
+        let data2 = load_inventory_full(&source).expect("组级 at 库存应可载入");
+        assert_eq!(data2.fetched_at, 1800000000, "无顶层 at 时取组级最大 at");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

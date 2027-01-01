@@ -1167,3 +1167,51 @@ mod tests {
         assert_eq!(obj["has"].as_bool(), Some(false));
     }
 }
+
+#[cfg(test)]
+mod v666_tests {
+    use super::*;
+
+    // ---- v0.2.666：free_first 默认开启 / 预设 / 模型覆盖 / effective_schedule 透传 ----
+    #[test]
+    fn v666_free_first_default_preset_and_effective_schedule() {
+        // 默认开启，且不算"非默认自定义"。
+        let d = RoutingPolicyConfig::default();
+        assert!(d.free_first);
+        assert!(!d.is_non_default());
+
+        // 关闭 free_first 视为非默认，并能在 JSON 往返中保留。
+        let mut off = RoutingPolicyConfig::default();
+        off.free_first = false;
+        assert!(off.is_non_default());
+        let raw = serde_json::to_string(&off).unwrap();
+        let back: RoutingPolicyConfig = serde_json::from_str(&raw).unwrap();
+        assert!(!back.free_first);
+
+        // 空预设重置回默认（free_first=true）。
+        let mut cfg = RoutingPolicyConfig::default();
+        cfg.free_first = false;
+        assert!(cfg.apply_preset(""));
+        assert!(cfg.free_first, "空预设重置应恢复 free_first 默认 true");
+
+        // 内置预设：记录各预设的 free_first 值，并验证套用后生效。
+        let presets = builtin_presets();
+        assert!(!presets.is_empty());
+        for p in &presets {
+            let mut c = RoutingPolicyConfig::default();
+            c.free_first = !p.free_first;
+            assert!(c.apply_preset(&p.id), "预设 {} 应可套用", p.id);
+            assert_eq!(c.free_first, p.free_first, "预设 {} free_first", p.id);
+            assert_eq!(c.preset, p.id);
+        }
+
+        // effective_schedule 原样透传 free_first（含模型级覆盖不改该字段）。
+        let mut pol = RoutingPolicyConfig::default();
+        pol.free_first = false;
+        let eff = pol.effective_schedule("gpt-4o");
+        assert!(!eff.free_first);
+        pol.free_first = true;
+        let eff2 = pol.effective_schedule("gpt-4o");
+        assert!(eff2.free_first);
+    }
+}
