@@ -286,6 +286,15 @@ fn v645_realtime_answer_can_push(len: usize) -> bool {
     len < MAX_ANSWER_CHARS
 }
 
+/// v0.2.659：Realtime 流式 tool_calls 的外来槽位下标是否落在可分配范围内
+/// （原内联 `if i >= MAX_TOOL_CALL_SLOTS { continue; }`）。
+///
+/// 与旧内联式逐位一致：`i < 64` 返回 true（允许分配）；`i >= 64`（含 64 与
+/// `usize::MAX`）返回 false（跳过，避免远端指定本地分配无界 `Value` 槽位）。
+pub fn v659_tool_slot_in_range(i: usize) -> bool {
+    i < MAX_TOOL_CALL_SLOTS
+}
+
 /// 把 Realtime 会话历史收进上限：先按条数，再按总字符量。
 /// 两处调用（`conversation.item.create` 与 `response.create` 收尾），
 /// 因为客户端可以不发 `response.create` 而只拼命发 `conversation.item.create`，
@@ -512,7 +521,8 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                                     if let Some(idx) = tc.get("index").and_then(Value::as_u64) {
                                         let i = idx as usize;
                                         // 外来 index 必须夹住，见 MAX_TOOL_CALL_SLOTS 的说明。
-                                        if i >= MAX_TOOL_CALL_SLOTS {
+                                        // v0.2.659：槽位范围判定走纯函数 v659_tool_slot_in_range（逐位一致）。
+                                        if !v659_tool_slot_in_range(i) {
                                             continue;
                                         }
                                         if tool_calls.len() <= i {
@@ -1051,5 +1061,50 @@ mod tests {
             }
         }
         assert_eq!(low_can, 4);
+    }
+
+    // ---------- v0.2.659：Realtime tool_calls 外来槽位下标范围判定抽成纯函数 v659_tool_slot_in_range ----------
+    #[test]
+    fn v659_tool_slot_in_range_branches_match_inline_and_edges() {
+        use super::v659_tool_slot_in_range;
+
+        assert_eq!(MAX_TOOL_CALL_SLOTS, 64);
+        // 手算：0..=63 可分配；64 起越界跳过。
+        assert!(v659_tool_slot_in_range(0));
+        assert!(v659_tool_slot_in_range(1));
+        assert!(v659_tool_slot_in_range(63));
+        assert!(!v659_tool_slot_in_range(64));
+        assert!(!v659_tool_slot_in_range(65));
+        assert!(!v659_tool_slot_in_range(1024));
+        // usize 边界：MAX / MAX-1 均越界跳过，不 panic、不分配。
+        assert!(!v659_tool_slot_in_range(usize::MAX));
+        assert!(!v659_tool_slot_in_range(usize::MAX - 1));
+        // 逐值对照旧内联反条件 `!(i >= MAX_TOOL_CALL_SLOTS)` 并统计命中数。
+        let vals = [
+            0usize,
+            1,
+            2,
+            62,
+            63,
+            64,
+            65,
+            128,
+            1024,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut in_range = 0usize;
+        for i in vals {
+            let old = !(i >= MAX_TOOL_CALL_SLOTS);
+            assert_eq!(v659_tool_slot_in_range(i), old, "i={i}");
+            if v659_tool_slot_in_range(i) {
+                in_range += 1;
+            }
+            cases += 1;
+        }
+        // 手算：vals 中仅 0、1、2、62、63 共 5 个在范围内。
+        assert_eq!(cases, 11);
+        assert_eq!(in_range, 5);
     }
 }

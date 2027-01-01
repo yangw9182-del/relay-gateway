@@ -57,9 +57,18 @@ pub fn rarest_byte(needle: &[u8]) -> usize {
     k
 }
 
+/// v0.2.659：needle 是否为空（纯判定，`plain` 与 `find` 的内联 `needle.is_empty()`
+/// 早退分支）。
+///
+/// 与旧内联式逐位一致：空切片 → `true`（空 needle 立即在偏移 0 命中）；
+/// 任意非空切片（含 1 字节、全零字节）→ `false`。
+pub fn v659_needle_empty(needle: &[u8]) -> bool {
+    needle.is_empty()
+}
+
 /// 普通搜索：与逐字节 `windows()` 完全一致。
 fn plain(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    if v659_needle_empty(needle) {
         return Some(0);
     }
     if hay.len() < needle.len() {
@@ -89,7 +98,7 @@ fn v653_use_fast_path(hay_len: usize, needle_len: usize) -> bool {
 /// needle 短于 2 字节、或 hay 短于 1024 字节时直接走普通搜索：构造稀有字节
 /// 的开销会盖过收益。
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    if v659_needle_empty(needle) {
         return Some(0);
     }
     if v653_use_fast_path(hay.len(), needle.len()) {
@@ -566,5 +575,36 @@ mod tests {
         // 复核两分支布尔值。
         assert!(v653_use_fast_path(1023, 2));
         assert!(!v653_use_fast_path(1024, 2));
+    }
+
+    // v0.2.659：needle 判空抽成 v659_needle_empty，与旧内联 `needle.is_empty()` 逐值对照。
+    #[test]
+    fn v659_needle_empty_matches_inline_and_find_early_return() {
+        assert!(v659_needle_empty(b""));
+        assert!(!v659_needle_empty(b"a"));
+        assert!(!v659_needle_empty(&[0u8]));
+        assert!(!v659_needle_empty(&[0u8, 0]));
+        assert!(!v659_needle_empty(b"image"));
+        assert!(!v659_needle_empty(&[0xFFu8; 1024]));
+        // 逐项与旧内联式 `needle.is_empty()` 对照并核对命中数。
+        let samples: [&[u8]; 6] = [b"", b"a", b"ab", b"inlineData", &[0u8], &[0u8, 1, 2]];
+        let mut cases = 0usize;
+        let mut empties = 0usize;
+        for s in samples {
+            let old = s.is_empty();
+            assert_eq!(v659_needle_empty(s), old, "len={}", s.len());
+            if v659_needle_empty(s) {
+                empties += 1;
+            }
+            cases += 1;
+        }
+        // 手算：6 个样本里仅首项为空 → 1 个命中。
+        assert_eq!(cases, 6);
+        assert_eq!(empties, 1);
+        // 入口串联：空 needle 仍立即在偏移 0 命中（空与非空 hay 皆然）。
+        assert!(v659_needle_empty(b""));
+        assert_eq!(find(b"anything", b""), Some(0));
+        assert_eq!(find(b"", b""), Some(0));
+        assert_eq!(plain(b"anything", b""), Some(0));
     }
 }

@@ -1926,7 +1926,7 @@ impl NativeApp {
         pt::paint_tex(&p, &self.grads.topbar, rect, 0, Stroke::NONE);
         let hl = pt::hairline(col);
         p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, hl));
-        pt::shadow(&p, rect, 0, [0, 3], 10, col.shadow_ink(if dark { 56 } else { 18 }));
+        pt::shadow(&p, rect, 0, [0, 3], 10, col.shadow_ink(v659_topbar_shadow_u8(dark)));
         p.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v647_topbar_hl_a(dark))));
         // 空余区域可拖拽 / 双击最大化
         let drag_resp = ui.interact(rect, egui::Id::new("rg_topbar_drag"), Sense::click_and_drag());
@@ -2085,7 +2085,7 @@ impl NativeApp {
                     // v0.2.638：选中态柔光 alpha 走纯函数 v638_selected_ring_f（深 0.36 / 浅 0.26 常量，逐位一致）。
                     pt::glow(&p, r, 8, col.accent, v638_selected_ring_f(dark), 10);
                     p.rect_filled(r, CornerRadius::same(8), col.accent_soft(v658_tool_sel_soft_u8(dark)));
-                    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.55 } else { 0.42 })), StrokeKind::Inside);
+                    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, v659_tool_sel_ring_a(dark))), StrokeKind::Inside);
                     pt::top_hl(&p, r, 8, dark, 0.9);
                 } else if hv > 0.001 {
                     p.rect_filled(r, CornerRadius::same(8), pt::mix(col.surface, col.accent, v641_stroke_soft_a(dark) * hv));
@@ -2156,7 +2156,7 @@ impl NativeApp {
         let search_stroke = if focused { pt::a(col.accent, 0.78) } else { pt::mix(col.border, col.accent, 0.42 * shv) };
         pt::boxed(&p, sr, 9, search_fill, Stroke::new(1.0, search_stroke));
         pt::top_hl(&p, sr, 9, dark, 0.85);
-        p.hline(egui::Rangef::new(sr.min.x + 9.0, sr.max.x - 9.0), sr.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
+        p.hline(egui::Rangef::new(sr.min.x + 9.0, sr.max.x - 9.0), sr.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(v659_search_ink_shadow_u8(dark))));
         if focused {
             p.rect_stroke(sr.expand(2.0), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, v632_search_focus_ring_a(dark))), StrokeKind::Inside);
         }
@@ -13667,6 +13667,27 @@ pub fn v658_dd_sel_ring_a(dark: bool) -> f32 {
     if dark { 0.34_f32 } else { 0.24_f32 }
 }
 
+/// v0.2.659：顶栏底部柔影墨色字节（u8，作为 `col.shadow_ink(...)` 的入参，1 处调用）——
+/// 深色 56 / 浅色 18 常量（无缓动），按旧内联 `if dark { 56 } else { 18 }` 逐值一致
+/// （u8：dark=true → 56；dark=false → 18）。入参仅 bool，无非有限输入。
+pub fn v659_topbar_shadow_u8(dark: bool) -> u8 {
+    if dark { 56 } else { 18 }
+}
+
+/// v0.2.659：顶栏工具按钮选中态内描边强调色 alpha（f32，作为 `pt::a(col.accent, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.55 / 浅色 0.42 常量（无缓动），按旧内联 `if dark { 0.55 } else { 0.42 }` 逐位一致
+/// （to_bits：dark=true → 0x3f0c_cccd；dark=false → 0x3ed7_0a3d）。入参仅 bool，无非有限输入。
+pub fn v659_tool_sel_ring_a(dark: bool) -> f32 {
+    if dark { 0.55_f32 } else { 0.42_f32 }
+}
+
+/// v0.2.659：顶部搜索框顶部内阴影墨色字节（u8，作为 `col.shadow_ink(...)` 的入参，1 处调用）——
+/// 深色 71 / 浅色 26 常量（无缓动），按旧内联 `if dark { 71 } else { 26 }` 逐值一致
+/// （u8：dark=true → 71；dark=false → 26）。入参仅 bool，无非有限输入。
+pub fn v659_search_ink_shadow_u8(dark: bool) -> u8 {
+    if dark { 71 } else { 26 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18245,5 +18266,71 @@ mod tests {
             assert_eq!(v658_dd_sel_ring_a(false).to_bits(), 0x3e75_c28f);
         }
         assert!(v658_dd_sel_ring_a(true).to_bits() != v658_dd_sel_ring_a(false).to_bits());
+    }
+
+    #[test]
+    fn v659_topbar_shadow_u8_branches() {
+        use super::v659_topbar_shadow_u8;
+        assert_eq!(v659_topbar_shadow_u8(true), 56);
+        assert_eq!(v659_topbar_shadow_u8(false), 18);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 56 } else { 18 };
+            assert_eq!(v659_topbar_shadow_u8(dark), old);
+        }
+        let lo = v659_topbar_shadow_u8(true).min(v659_topbar_shadow_u8(false));
+        let hi = v659_topbar_shadow_u8(true).max(v659_topbar_shadow_u8(false));
+        assert!(lo == 18 && hi == 56 && lo < hi && hi > 0);
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                assert_eq!(v659_topbar_shadow_u8(dark), if dark { 56 } else { 18 });
+            }
+        }
+        assert!(v659_topbar_shadow_u8(true) != v659_topbar_shadow_u8(false));
+    }
+
+    #[test]
+    fn v659_tool_sel_ring_a_branches() {
+        use super::v659_tool_sel_ring_a;
+        assert_eq!(v659_tool_sel_ring_a(true).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v659_tool_sel_ring_a(false).to_bits(), 0x3ed7_0a3d);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.55 } else { 0.42 };
+            assert_eq!(v659_tool_sel_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v659_tool_sel_ring_a(true).min(v659_tool_sel_ring_a(false));
+        let hi = v659_tool_sel_ring_a(true).max(v659_tool_sel_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v659_tool_sel_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v659_tool_sel_ring_a(true).to_bits(), 0x3f0c_cccd);
+            assert_eq!(v659_tool_sel_ring_a(false).to_bits(), 0x3ed7_0a3d);
+        }
+        assert!(v659_tool_sel_ring_a(true).to_bits() != v659_tool_sel_ring_a(false).to_bits());
+    }
+
+    #[test]
+    fn v659_search_ink_shadow_u8_branches() {
+        use super::v659_search_ink_shadow_u8;
+        assert_eq!(v659_search_ink_shadow_u8(true), 71);
+        assert_eq!(v659_search_ink_shadow_u8(false), 26);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 71 } else { 26 };
+            assert_eq!(v659_search_ink_shadow_u8(dark), old);
+        }
+        let lo = v659_search_ink_shadow_u8(true).min(v659_search_ink_shadow_u8(false));
+        let hi = v659_search_ink_shadow_u8(true).max(v659_search_ink_shadow_u8(false));
+        assert!(lo == 26 && hi == 71 && lo < hi && hi > 0);
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                assert_eq!(v659_search_ink_shadow_u8(dark), if dark { 71 } else { 26 });
+            }
+        }
+        assert!(v659_search_ink_shadow_u8(true) != v659_search_ink_shadow_u8(false));
     }
 }

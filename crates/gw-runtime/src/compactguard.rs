@@ -66,11 +66,20 @@ fn why_cut(why: &str) -> String {
     out
 }
 
+/// v0.2.659：`go_dur` 是否采用「分+秒」形态（纯判定，原内联 `if secs >= 60`）。
+///
+/// 与旧内联式逐位一致：`secs >= 60`（含 60、61、3600、`u64::MAX`）→ `true`
+/// （输出 `{分}m{秒}s`）；`secs < 60`（0..=59）→ `false`（输出 `{secs}s`）。
+pub fn v659_go_dur_uses_minutes(secs: u64) -> bool {
+    // v0.2.659：满 60 秒改写成「分+秒」形态。
+    secs >= 60
+}
+
 /// Go 的 `time.Duration.String()` 常见形态：`5m0s` / `4m12s` / `59s`。
 ///
 /// 上游把剩余时间直接塞进那句话里，跟着 Go 的写法能让两边的错误文案一致。
 fn go_dur(secs: u64) -> String {
-    if secs >= 60 {
+    if v659_go_dur_uses_minutes(secs) {
         format!("{}m{}s", secs / 60, secs % 60)
     } else {
         format!("{secs}s")
@@ -793,5 +802,56 @@ mod tests {
         assert!(g.held(&key, "m", last + W - 1).is_some());
         assert!(!v644_compact_hold_window_active(last + W, last));
         assert!(g.held(&key, "m", last + W).is_none());
+    }
+
+    // ---- v0.2.659：go_dur 的「分+秒 / 纯秒」形态判定抽成纯函数 v659_go_dur_uses_minutes ----
+    #[test]
+    fn v659_go_dur_uses_minutes_matches_inline_and_edges() {
+        // 手算：0..=59 纯秒；60 起「分+秒」。
+        assert!(!v659_go_dur_uses_minutes(0));
+        assert!(!v659_go_dur_uses_minutes(1));
+        assert!(!v659_go_dur_uses_minutes(58));
+        assert!(!v659_go_dur_uses_minutes(59));
+        assert!(v659_go_dur_uses_minutes(60));
+        assert!(v659_go_dur_uses_minutes(61));
+        assert!(v659_go_dur_uses_minutes(300));
+        assert!(v659_go_dur_uses_minutes(3600));
+        // u64 边界：极大值不 panic、不溢出，稳判 true。
+        assert!(v659_go_dur_uses_minutes(u64::MAX));
+        assert!(v659_go_dur_uses_minutes(u64::MAX - 1));
+        // 逐值对照旧内联式 `secs >= 60`，并统计命中数。
+        let vals = [
+            0u64,
+            1,
+            30,
+            58,
+            59,
+            60,
+            61,
+            119,
+            120,
+            300,
+            3599,
+            3600,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut cases = 0usize;
+        let mut uses_min = 0usize;
+        for secs in vals {
+            let old = secs >= 60;
+            assert_eq!(v659_go_dur_uses_minutes(secs), old, "secs={secs}");
+            if v659_go_dur_uses_minutes(secs) {
+                uses_min += 1;
+            }
+            cases += 1;
+        }
+        // 手算：vals 前 5 项（0/1/30/58/59）为纯秒，其余 9 项（60..=u64::MAX）为分+秒。
+        assert_eq!(cases, 14);
+        assert_eq!(uses_min, 9);
+        // 入口串联：go_dur 两种形态边界不变。
+        assert_eq!(go_dur(59), "59s");
+        assert_eq!(go_dur(60), "1m0s");
+        assert_eq!(go_dur(61), "1m1s");
     }
 }

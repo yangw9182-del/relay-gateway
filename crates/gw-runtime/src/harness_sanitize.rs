@@ -253,8 +253,17 @@ pub fn aggressive_rules() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// v0.2.659：候选改写串是否含 `|` 多候选分隔符（纯判定，原内联
+/// `if !replacement.contains('|')`）。
+///
+/// 与旧内联式逐位一致：含任意一个 `|`（含首尾空候选如 `"|b"` / `"a|"`）→ `true`；
+/// 不含 `|`（含空串与普通单词）→ `false`。
+pub fn v659_has_variant_separator(replacement: &str) -> bool {
+    replacement.contains('|')
+}
+
 fn pick_variant(replacement: &str, seed: u64) -> &str {
-    if !replacement.contains('|') {
+    if !v659_has_variant_separator(replacement) {
         return replacement;
     }
     let parts: Vec<&str> = replacement.split('|').collect();
@@ -1380,5 +1389,51 @@ mod tests {
             {"role": "assistant", "content": "a1"}
         ]});
         assert_eq!(trim_context_window(&mut body0, 0), 0);
+    }
+
+    // ---- v0.2.659：pick_variant 的多候选分隔符判定抽成纯函数 v659_has_variant_separator ----
+    #[test]
+    fn v659_has_variant_separator_matches_inline_and_pick_variant() {
+        // 手算：含 `|` 才走候选轮换。
+        assert!(!v659_has_variant_separator(""));
+        assert!(!v659_has_variant_separator("plain"));
+        assert!(v659_has_variant_separator("|"));
+        assert!(v659_has_variant_separator("a|b"));
+        assert!(v659_has_variant_separator("|b"));
+        assert!(v659_has_variant_separator("a|"));
+        assert!(v659_has_variant_separator("a|b|c"));
+        assert!(v659_has_variant_separator("中文|英文"));
+        assert!(!v659_has_variant_separator("中文无分隔"));
+        // 逐样本对照旧内联式 `replacement.contains('|')` 并统计含分隔符数。
+        let samples = [
+            "",
+            "plain",
+            "a b c",
+            "a|b",
+            "x|y|z",
+            "|",
+            "|a",
+            "a|",
+            "中文|中文",
+            "no_sep_here",
+        ];
+        let mut cases = 0usize;
+        let mut with_sep = 0usize;
+        for s in samples {
+            let old = s.contains('|');
+            assert_eq!(v659_has_variant_separator(s), old, "s={s:?}");
+            if v659_has_variant_separator(s) {
+                with_sep += 1;
+            }
+            cases += 1;
+        }
+        // 手算：samples 中含 `|` 的是 a|b、x|y|z、|、|a、a|、中文|中文 共 6 项。
+        assert_eq!(cases, 10);
+        assert_eq!(with_sep, 6);
+        // 入口串联：无分隔符原样返回，有分隔符按 seed 取模轮换。
+        assert_eq!(pick_variant("plain", 12345), "plain");
+        assert_eq!(pick_variant("a|b", 0), "a");
+        assert_eq!(pick_variant("a|b", 1), "b");
+        assert_eq!(pick_variant("a|b", u64::MAX), "b");
     }
 }
