@@ -2577,8 +2577,8 @@ impl NativeApp {
                 p.rect_filled(bar, CornerRadius::same(2), tint);
                 // 语义图标：成功=对勾，警告=感叹号，失败=叉
                 let c = Pos2::new(rect.min.x + 30.0, rect.center().y - 1.0);
-                let tinted = pt::mix(bg, tint, if dark { 0.28 } else { 0.24 });
-                p.circle_filled(c, 14.5, pt::a(tint, if dark { 0.14 } else { 0.12 }));
+                let tinted = pt::mix(bg, tint, v655_toast_icon_tint_mix_f(dark));
+                p.circle_filled(c, 14.5, pt::a(tint, v655_toast_icon_disc_fill_a(dark)));
                 p.circle_stroke(c, 11.5, Stroke::new(1.0, pt::a(tint, 0.42)));
                 p.circle_filled(c, 10.0, tinted);
                 match glyph {
@@ -3421,7 +3421,7 @@ fn pill_core(ui: &mut Ui, col: &Colors, text: &str, fg: Color32, tip: String) ->
                 let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
                 let dc = dot.center();
                 let dp = ui.painter();
-                dp.circle_filled(dc, 3.2, pt::a(fg, if dark { 0.22 } else { 0.15 }));
+                dp.circle_filled(dc, 3.2, pt::a(fg, v655_chip_dot_fill_a(dark)));
                 dp.circle_stroke(dc, 2.6, Stroke::new(1.0, pt::a(fg, 0.34)));
                 dp.circle_filled(dc, 1.9, fg);
                 dp.circle_filled(Pos2::new(dc.x - 0.6, dc.y - 0.6), 0.7, pt::a(Color32::WHITE, 0.66));
@@ -13603,6 +13603,27 @@ fn v654_pager_sep_a(dark: bool) -> f32 {
     if dark { 0.55_f32 } else { 0.50_f32 }
 }
 
+/// v0.2.655：提示条（toast）语义图标外圆淡染底 alpha（f32，作为 `pt::a(tint, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.14 / 浅色 0.12 常量（无缓动），按旧内联 `if dark { 0.14 } else { 0.12 }` 逐位一致
+/// （to_bits：dark=true → 0x3e0f_5c29；dark=false → 0x3df5_c28f）。入参仅 bool，无非有限输入。
+fn v655_toast_icon_disc_fill_a(dark: bool) -> f32 {
+    if dark { 0.14_f32 } else { 0.12_f32 }
+}
+
+/// v0.2.655：提示条（toast）语义图标内圆耦合混比 alpha（f32，作为 `pt::mix(bg, tint, ...)` 的混比入参，1 处调用）——
+/// 深色 0.28 / 浅色 0.24 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.24 }` 逐位一致
+/// （to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e75_c28f）。入参仅 bool，无非有限输入。
+fn v655_toast_icon_tint_mix_f(dark: bool) -> f32 {
+    if dark { 0.28_f32 } else { 0.24_f32 }
+}
+
+/// v0.2.655：状态胶囊（chip）前圆点淡染底 alpha（f32，作为 `pt::a(fg, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.22 / 浅色 0.15 常量（无缓动），按旧内联 `if dark { 0.22 } else { 0.15 }` 逐位一致
+/// （to_bits：dark=true → 0x3e61_47ae；dark=false → 0x3e19_999a）。入参仅 bool，无非有限输入。
+fn v655_chip_dot_fill_a(dark: bool) -> f32 {
+    if dark { 0.22_f32 } else { 0.15_f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17959,5 +17980,83 @@ mod tests {
             assert_eq!(v654_pager_sep_a(false).to_bits(), 0x3f00_0000);
         }
         assert!(v654_pager_sep_a(true).to_bits() != v654_pager_sep_a(false).to_bits());
+    }
+
+    #[test]
+    fn v655_toast_icon_disc_fill_a_branches() {
+        use super::v655_toast_icon_disc_fill_a;
+        assert_eq!(v655_toast_icon_disc_fill_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v655_toast_icon_disc_fill_a(false).to_bits(), 0x3df5_c28f);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.14 } else { 0.12 };
+            assert_eq!(v655_toast_icon_disc_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v655_toast_icon_disc_fill_a(true).min(v655_toast_icon_disc_fill_a(false));
+        let hi = v655_toast_icon_disc_fill_a(true).max(v655_toast_icon_disc_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v655_toast_icon_disc_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v655_toast_icon_disc_fill_a(true).to_bits(), 0x3e0f_5c29);
+            assert_eq!(v655_toast_icon_disc_fill_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert!(v655_toast_icon_disc_fill_a(true).to_bits() != v655_toast_icon_disc_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v655_toast_icon_tint_mix_f_branches() {
+        use super::v655_toast_icon_tint_mix_f;
+        assert_eq!(v655_toast_icon_tint_mix_f(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v655_toast_icon_tint_mix_f(false).to_bits(), 0x3e75_c28f);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.28 } else { 0.24 };
+            assert_eq!(v655_toast_icon_tint_mix_f(dark).to_bits(), old.to_bits());
+        }
+        let lo = v655_toast_icon_tint_mix_f(true).min(v655_toast_icon_tint_mix_f(false));
+        let hi = v655_toast_icon_tint_mix_f(true).max(v655_toast_icon_tint_mix_f(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v655_toast_icon_tint_mix_f(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v655_toast_icon_tint_mix_f(true).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v655_toast_icon_tint_mix_f(false).to_bits(), 0x3e75_c28f);
+        }
+        assert!(v655_toast_icon_tint_mix_f(true).to_bits() != v655_toast_icon_tint_mix_f(false).to_bits());
+    }
+
+    #[test]
+    fn v655_chip_dot_fill_a_branches() {
+        use super::v655_chip_dot_fill_a;
+        assert_eq!(v655_chip_dot_fill_a(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v655_chip_dot_fill_a(false).to_bits(), 0x3e19_999a);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.22 } else { 0.15 };
+            assert_eq!(v655_chip_dot_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v655_chip_dot_fill_a(true).min(v655_chip_dot_fill_a(false));
+        let hi = v655_chip_dot_fill_a(true).max(v655_chip_dot_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v655_chip_dot_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v655_chip_dot_fill_a(true).to_bits(), 0x3e61_47ae);
+            assert_eq!(v655_chip_dot_fill_a(false).to_bits(), 0x3e19_999a);
+        }
+        assert!(v655_chip_dot_fill_a(true).to_bits() != v655_chip_dot_fill_a(false).to_bits());
     }
 }

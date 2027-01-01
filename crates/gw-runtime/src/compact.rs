@@ -134,6 +134,17 @@ fn v595_lead_fits(idx: usize) -> bool {
     idx <= COMPACT_LEAD
 }
 
+
+/// v0.2.655：`ask_in_user_text` 的 Minis 形状命中判定
+/// `text.trim_start().starts_with(opens) && text.contains(ask)` 抽成纯函数（无副作用、无全局状态）。
+/// 先去前导空白再比 `opens` 前缀，且正文包含 `ask`；`opens` 为空时 `starts_with("")` 恒真，
+/// 退化为 `text.contains(ask)`；不 trim 尾部、只去前导空白；多字节/空串/超长输入均安全；
+/// 纯切片前缀/子串判断，不参与算术、无溢出、无非有限值路径，与旧内联式逐位一致。
+pub fn v655_opens_ask_match(text: &str, opens: &str, ask: &str) -> bool {
+    // v0.2.655：去前导空白后以 opens 开头且包含 ask 才算命中。
+    text.trim_start().starts_with(opens) && text.contains(ask)
+}
+
 /// 最后一条 user 消息的「文本部分」里有没有命中任何一条 [`COMPACT_ASKS`]。
 fn ask_in_user_text(text: &str) -> bool {
     for a in COMPACT_ASKS {
@@ -141,7 +152,8 @@ fn ask_in_user_text(text: &str) -> bool {
             if leads(text, a.ask) {
                 return true;
             }
-        } else if text.trim_start().starts_with(a.opens) && text.contains(a.ask) {
+        } else if v655_opens_ask_match(text, a.opens, a.ask) {
+            // v0.2.655：opens 引子 + ask 正文命中判定走纯函数 v655_opens_ask_match（逐位一致）。
             return true;
         }
     }
@@ -288,6 +300,11 @@ mod tests {
 
     fn sys_chat(system: &str, messages: Value) -> Value {
         json!({"model": "m", "system": system, "messages": messages})
+    }
+
+    // v0.2.655：构造在开头 2048 字节内包含 ask 的文本（供 opens/ask 对照样本用）。
+    fn lead_containing(ask: &str) -> String {
+        format!("前导 {ask} 尾巴")
     }
 
     #[test]
@@ -897,5 +914,74 @@ mod tests {
         });
         assert_eq!(obj["fits"].as_bool(), Some(true));
         assert_eq!(obj["over"].as_bool(), Some(false));
+    }
+
+    // ---------- v0.2.655：opens 引子 + ask 正文命中判定（分支 + 边界 + 非 ASCII） ----------
+    #[test]
+    fn v655_opens_ask_match_branches_match_inline_and_edges() {
+        use super::v655_opens_ask_match;
+        let minis = COMPACT_ASKS[3];
+        assert!(!minis.opens.is_empty());
+        // 分支断言：前缀 + 正文均满足才命中（前导空白先 trim_start）。
+        let hit = format!("  \n {}\n...对话...\n{}", minis.opens, minis.ask);
+        assert!(v655_opens_ask_match(&hit, minis.opens, minis.ask));
+        assert!(v655_opens_ask_match(
+            &format!("{}{}", minis.opens, minis.ask),
+            minis.opens,
+            minis.ask
+        ));
+        // 缺 opens 前导（前面有多余非空白字符）→ false，即便正文含 ask。
+        assert!(!v655_opens_ask_match(
+            &format!("x {} {}", minis.opens, minis.ask),
+            minis.opens,
+            minis.ask
+        ));
+        // 只有 opens 没有 ask → false；只有 ask 没 opens → false。
+        assert!(!v655_opens_ask_match(minis.opens, minis.opens, minis.ask));
+        assert!(!v655_opens_ask_match(minis.ask, minis.opens, minis.ask));
+        // opens 为空：starts_with("") 恒真，等价 text.contains(ask)。
+        let first = COMPACT_ASKS[0];
+        assert_eq!(first.opens, "");
+        for text in ["", lead_containing(first.ask).as_str(), "无关文本", "中文"] {
+            let old = text.trim_start().starts_with(first.opens) && text.contains(first.ask);
+            assert_eq!(v655_opens_ask_match(text, first.opens, first.ask), old);
+        }
+        // 全部 COMPACT_ASKS 条目与原内联式逐项对照（含空 opens 与非空 opens）。
+        let samples = [
+            String::from(""),
+            String::from("   "),
+            minis.opens.to_string(),
+            format!("\t\n{}{}", minis.opens, minis.ask),
+            format!("{}\n{}", minis.opens, minis.ask),
+            format!("前缀{}", minis.ask),
+            lead_containing(minis.ask),
+            format!(" {}", lead_containing(COMPACT_ASKS[0].ask)),
+        ];
+        for a in &COMPACT_ASKS {
+            for text in &samples {
+                let old = if a.opens.is_empty() {
+                    text.trim_start().starts_with(a.opens) && text.contains(a.ask)
+                } else {
+                    text.trim_start().starts_with(a.opens) && text.contains(a.ask)
+                };
+                assert_eq!(v655_opens_ask_match(text, a.opens, a.ask), old);
+            }
+        }
+        // 非 ASCII 与极端输入：空 ask 恒被 contains 命中；多字节前缀不切坏 UTF-8。
+        assert!(v655_opens_ask_match("任何文本", "", ""));
+        assert!(!v655_opens_ask_match("任何文本", "开头", "文本"));
+        assert!(v655_opens_ask_match("  开头中文正文", "开头", "中文"));
+        assert!(!v655_opens_ask_match("", "开头", ""));
+        let tail_only = format!("{}x", minis.opens);
+        assert!(!v655_opens_ask_match(&tail_only, minis.opens, minis.ask));
+        // 尾部空白不影响判定（只 trim_start），opens 后紧跟空格再跟 ask 仍命中。
+        assert!(v655_opens_ask_match(
+            &format!("{} {}", minis.opens, minis.ask),
+            minis.opens,
+            minis.ask
+        ));
+        // 极长输入：仅在末尾含 ask 不要求 2048 字节内（本函数只看 opens 前缀 + contains）。
+        let long = format!("{}{}{}", minis.opens, "字".repeat(5000), minis.ask);
+        assert!(v655_opens_ask_match(&long, minis.opens, minis.ask));
     }
 }

@@ -938,6 +938,23 @@ pub fn qoder_minimal_headers(access_token: &str) -> Vec<(&'static str, String)> 
     ]
 }
 
+
+/// v0.2.655：CodeArts campaign 过滤判定（纯函数，无副作用、无全局状态）。
+/// 旧内联跳过条件 `cstat.is_empty() || !(is_daily || (cfg.include_activities && claimable && cstat == "ELIGIBLE"))`
+/// 的取反即本函数：`cstat` 非空，且「日常任务 `is_daily` 为真，或（开启活动 `include_activities`、可领取
+/// `claimable` 且状态精确为 `"ELIGIBLE"` 大写）」时返回 `true`（纳入处理），其余返回 `false`（跳过）。
+/// 状态比较区分大小写、不 trim；纯字符串判空/相等 + 布尔组合，不参与算术、无溢出、无非有限值路径。
+pub fn v655_codearts_campaign_considered(
+    cstat: &str,
+    is_daily: bool,
+    include_activities: bool,
+    claimable: bool,
+) -> bool {
+    // v0.2.655：状态为空一律跳过；日常任务直接纳入，其余活动需开启且可领取且 ELIGIBLE。
+    !cstat.is_empty()
+        && (is_daily || (include_activities && claimable && cstat == "ELIGIBLE"))
+}
+
 pub fn is_safe_campaign_id(id: &str) -> bool {
     // v0.2.564：先去掉首尾空白再判字符集（调用方虽已 val_str trim，这里独立防误判）；
     // 纯空白按空串拒绝，常规无空白 id 逐字节不变。
@@ -1276,7 +1293,8 @@ async fn run_codearts(
         let is_daily = typ == "USER_LOGIN" || cid.as_i64() == Some(1);
         let claimable = val_truthy(dig(c, &["claimable"]));
         let cstat = val_str(dig(c, &["status"])).to_ascii_uppercase();
-        if cstat.is_empty() || !(is_daily || (cfg.include_activities && claimable && cstat == "ELIGIBLE")) {
+        // v0.2.655：CodeArts campaign 是否纳入处理走纯函数 v655_codearts_campaign_considered（逐位一致）。
+        if !v655_codearts_campaign_considered(&cstat, is_daily, cfg.include_activities, claimable) {
             continue;
         }
         if matches!(cstat.as_str(), "CLAIMED" | "CONFIRMED" | "CONSUMED") {
@@ -2205,5 +2223,49 @@ mod tests {
         assert_eq!(v634_doubao_checkin_verdict(&bad).0, "fail");
         let false_ok = json!({"status": 200, "body": {"success": false}});
         assert_eq!(v634_doubao_checkin_verdict(&false_ok).0, "fail");
+    }
+
+    // ---- v0.2.655：CodeArts campaign 过滤判定与原内联跳过量等价 + 布尔全量枚举 ----
+    #[test]
+    fn v655_codearts_campaign_considered_matches_inline_and_enumeration() {
+        use super::v655_codearts_campaign_considered;
+        // 状态样本（含空串、规范大写、大小写不符、带空白、非 ASCII 与非 ELIGIBLE 状态）。
+        let stats = ["", "ELIGIBLE", "CLAIMABLE", "CLAIMED", "eligible", " ELIGIBLE ", "Eligible", "合规"];
+        // 全量枚举：4 个布尔位 × 8 个状态，逐项与原内联跳过条件取反对照。
+        for cstat in &stats {
+            for &is_daily in &[false, true] {
+                for &include_activities in &[false, true] {
+                    for &claimable in &[false, true] {
+                        let old_skip = cstat.is_empty()
+                            || !(is_daily || (include_activities && claimable && cstat == "ELIGIBLE"));
+                        let new_skip = !v655_codearts_campaign_considered(
+                            cstat,
+                            is_daily,
+                            include_activities,
+                            claimable,
+                        );
+                        assert_eq!(new_skip, old_skip, "cstat={cstat:?}");
+                    }
+                }
+            }
+        }
+        // 分支断言：空状态即便 is_daily 也为 false。
+        assert!(!v655_codearts_campaign_considered("", true, true, true));
+        // 日常任务：只要状态非空即纳入，与活动开关无关。
+        assert!(v655_codearts_campaign_considered("CLAIMED", true, false, false));
+        assert!(v655_codearts_campaign_considered("ELIGIBLE", true, false, false));
+        // 非日常：需三条件齐备；任一缺失即跳过（阈值两侧逐项）。
+        assert!(v655_codearts_campaign_considered("ELIGIBLE", false, true, true));
+        assert!(!v655_codearts_campaign_considered("ELIGIBLE", false, true, false));
+        assert!(!v655_codearts_campaign_considered("ELIGIBLE", false, false, true));
+        assert!(!v655_codearts_campaign_considered("ELIGIBLE", false, false, false));
+        // 状态非精确 ELIGIBLE（小写 / 带空白 / 其他状态 / 非 ASCII）均不纳入。
+        assert!(!v655_codearts_campaign_considered("eligible", false, true, true));
+        assert!(!v655_codearts_campaign_considered(" ELIGIBLE ", false, true, true));
+        assert!(!v655_codearts_campaign_considered("CLAIMABLE", false, true, true));
+        assert!(!v655_codearts_campaign_considered("合规", false, true, true));
+        // 状态字符数核对（Chars 无 .len()，用 .chars().count()）。
+        assert_eq!("ELIGIBLE".chars().count(), 8);
+        assert_eq!("合".chars().count(), 1);
     }
 }

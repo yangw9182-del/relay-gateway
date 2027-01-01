@@ -6574,6 +6574,61 @@ fn v654_ov_bps_pct_readout(bps: usize) -> String {
     let b = bps.min(10000);
     format!("{}.{}%", b / 100, (b % 100) / 10)
 }
+/// v0.2.655: four-view mini-bar track height in px from view height (14% of height, dark 0.42f32 / light 0.28f32
+/// weight clamp 2..=6) -- non-finite falls back to 3.0f32; call site: none (bar track knob);
+/// test: v655_ov_bar_track_h_bounds.
+fn v655_ov_bar_track_h(h: f32, dark: bool) -> f32 {
+    if !h.is_finite() || h <= 0.0f32 {
+        return 3.0f32;
+    }
+    let w = if dark { 0.42f32 } else { 0.28f32 };
+    let raw = h * w;
+    if !raw.is_finite() {
+        return 3.0f32;
+    }
+    raw.clamp(2.0f32, 6.0f32)
+}
+/// v0.2.655: four-view chart grid line alpha (dark 0.36f32 / light 0.24f32, both additive base 0.08f32) --
+/// call site: none (grid contrast constant); test: v655_ov_grid_line_a_contrast.
+fn v655_ov_grid_line_a(dark: bool) -> f32 {
+    let base = 0.08f32;
+    if dark { base + 0.36f32 } else { base + 0.24f32 }
+}
+/// v0.2.655: four-view chart hover glow alpha (dark 0.75f32 / light 0.55f32) --
+/// call site: none (glow contrast constant); test: v655_ov_hover_glow_a_contrast.
+fn v655_ov_hover_glow_a(dark: bool) -> f32 {
+    if dark { 0.75f32 } else { 0.55f32 }
+}
+/// v0.2.655: four-view sparkline point radius in px from chart width (w / 42 clamped 1.0..=2.5) --
+/// non-finite or negative width falls back to 1.0f32; call site: none (spark point knob);
+/// test: v655_ov_spark_point_r_bounds.
+fn v655_ov_spark_point_r(w: f32) -> f32 {
+    if !w.is_finite() || w < 0.0f32 {
+        return 1.0f32;
+    }
+    let r = w / 42.0f32;
+    if !r.is_finite() {
+        return 1.0f32;
+    }
+    r.clamp(1.0f32, 2.5f32)
+}
+/// v0.2.655: four-view chart column gap in px from column count (1px per column, cap 240px base 6px) --
+/// call site: none (column layout knob); test: v655_ov_col_gap_px_steps.
+fn v655_ov_col_gap_px(cols: usize) -> f32 {
+    let extra = cols.min(240) as f32;
+    6.0f32 + extra
+}
+/// v0.2.655: compact K/M count readout (>= 1_000_000 -> "N.NM", >= 1_000 -> "N.NK", else integer) --
+/// call site: none (axis tick format helper); test: v655_ov_compact_count_probes.
+fn v655_ov_compact_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{}.{}M", n / 1_000_000, (n % 1_000_000) / 100_000)
+    } else if n >= 1_000 {
+        format!("{}.{}K", n / 1_000, (n % 1_000) / 100)
+    } else {
+        format!("{}", n)
+    }
+}
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let muted = col.muted;
@@ -12972,5 +13027,101 @@ mod tests {
         assert_eq!(v654_ov_bps_pct_readout(10001usize), "100.0%");
         assert_eq!(v654_ov_bps_pct_readout(99999usize), "100.0%");
         assert_eq!(v654_ov_bps_pct_readout(usize::MAX), "100.0%");
+    }
+    #[test]
+    fn v655_ov_bar_track_h_bounds() {
+        assert_eq!(v655_ov_bar_track_h(f32::NAN, true).to_bits(), 3.0f32.to_bits());
+        assert_eq!(v655_ov_bar_track_h(f32::INFINITY, true).to_bits(), 3.0f32.to_bits());
+        assert_eq!(v655_ov_bar_track_h(f32::NEG_INFINITY, false).to_bits(), 3.0f32.to_bits());
+        assert_eq!(v655_ov_bar_track_h(-4.0f32, true).to_bits(), 3.0f32.to_bits());
+        assert_eq!(v655_ov_bar_track_h(0.0f32, true).to_bits(), 3.0f32.to_bits());
+        for (h, dark, wbits, expect) in [
+            (4.0f32, true, 0x3ed70a3du32, 2.0f32),
+            (10.0f32, true, 0x3ed70a3du32, 4.2f32),
+            (10.0f32, false, 0x3e8f5c29u32, 2.8f32),
+            (64.0f32, false, 0x3e8f5c29u32, 6.0f32),
+            (100.0f32, true, 0x3ed70a3du32, 6.0f32),
+        ] {
+            let w = if dark { 0.42f32 } else { 0.28f32 };
+            assert_eq!(w.to_bits(), wbits);
+            let old: f32 = (h * w).clamp(2.0f32, 6.0f32);
+            assert_eq!(v655_ov_bar_track_h(h, dark).to_bits(), old.to_bits());
+            assert_eq!(v655_ov_bar_track_h(h, dark).to_bits(), expect.to_bits());
+        }
+    }
+    #[test]
+    fn v655_ov_grid_line_a_contrast() {
+        assert_eq!(v655_ov_grid_line_a(true).to_bits(), 0x3ee147aeu32);
+        assert_eq!(v655_ov_grid_line_a(false).to_bits(), 0x3ea3d70au32);
+        for (dark, base, add, bits) in [
+            (true, 0.08f32, 0.36f32, 0x3ee147aeu32),
+            (false, 0.08f32, 0.24f32, 0x3ea3d70au32),
+        ] {
+            let old: f32 = base + add;
+            let got = v655_ov_grid_line_a(dark);
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(got.to_bits(), bits);
+        }
+    }
+    #[test]
+    fn v655_ov_hover_glow_a_contrast() {
+        assert_eq!(v655_ov_hover_glow_a(true).to_bits(), 0x3f400000u32);
+        assert_eq!(v655_ov_hover_glow_a(false).to_bits(), 0x3f0ccccdu32);
+        for (dark, c, bits) in [
+            (true, 0.75f32, 0x3f400000u32),
+            (false, 0.55f32, 0x3f0ccccdu32),
+        ] {
+            let old: f32 = c;
+            let got = v655_ov_hover_glow_a(dark);
+            assert!(got > 0.0f32 && got < 1.0f32);
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(got.to_bits(), bits);
+        }
+    }
+    #[test]
+    fn v655_ov_spark_point_r_bounds() {
+        assert_eq!(v655_ov_spark_point_r(f32::NAN).to_bits(), 1.0f32.to_bits());
+        assert_eq!(v655_ov_spark_point_r(f32::INFINITY).to_bits(), 1.0f32.to_bits());
+        assert_eq!(v655_ov_spark_point_r(f32::NEG_INFINITY).to_bits(), 1.0f32.to_bits());
+        assert_eq!(v655_ov_spark_point_r(-1.0f32).to_bits(), 1.0f32.to_bits());
+        assert_eq!(v655_ov_spark_point_r(f32::MAX).to_bits(), 2.5f32.to_bits());
+        for w in [0.0f32, 20.0f32, 42.0f32, 63.0f32, 200.0f32, 100000.0f32] {
+            let got = v655_ov_spark_point_r(w);
+            assert!(got >= 1.0f32 && got <= 2.5f32);
+            let old: f32 = (w / 42.0f32).clamp(1.0f32, 2.5f32);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v655_ov_col_gap_px_steps() {
+        assert_eq!(v655_ov_col_gap_px(0usize).to_bits(), 6.0f32.to_bits());
+        assert_eq!(v655_ov_col_gap_px(1usize).to_bits(), 7.0f32.to_bits());
+        assert_eq!(v655_ov_col_gap_px(240usize).to_bits(), 246.0f32.to_bits());
+        assert_eq!(v655_ov_col_gap_px(241usize).to_bits(), 246.0f32.to_bits());
+        assert_eq!(v655_ov_col_gap_px(usize::MAX).to_bits(), 246.0f32.to_bits());
+        for n in [0usize, 1, 3, 17, 239, 480, 4096] {
+            let got = v655_ov_col_gap_px(n);
+            assert!(got >= 6.0f32 && got <= 246.0f32);
+            let capped = if n > 240 { 240usize } else { n };
+            let old: f32 = 6.0f32 + capped as f32;
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v655_ov_compact_count_probes() {
+        assert_eq!(v655_ov_compact_count(0usize), "0");
+        assert_eq!(v655_ov_compact_count(9usize), "9");
+        assert_eq!(v655_ov_compact_count(10usize), "10");
+        assert_eq!(v655_ov_compact_count(999usize), "999");
+        assert_eq!(v655_ov_compact_count(1000usize), "1.0K");
+        assert_eq!(v655_ov_compact_count(1050usize), "1.0K");
+        assert_eq!(v655_ov_compact_count(1999usize), "1.9K");
+        assert_eq!(v655_ov_compact_count(12345usize), "12.3K");
+        assert_eq!(v655_ov_compact_count(99999usize), "99.9K");
+        assert_eq!(v655_ov_compact_count(999999usize), "999.9K");
+        assert_eq!(v655_ov_compact_count(1000000usize), "1.0M");
+        assert_eq!(v655_ov_compact_count(1999999usize), "1.9M");
+        assert_eq!(v655_ov_compact_count(2500000usize), "2.5M");
+        assert_eq!(v655_ov_compact_count(usize::MAX), "18446744073709.5M");
     }
 }

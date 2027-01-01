@@ -456,7 +456,8 @@ impl ProxyPool {
             "alive": alive,
             "cn": cn,
             "foreign": foreign,
-            "unknown_region": alive.saturating_sub(cn + foreign),
+            // v0.2.655：未知地域计数走纯函数 v655_unknown_region_alive（逐位一致，且对 cn + foreign 做饱和防溢出）。
+            "unknown_region": v655_unknown_region_alive(alive, cn, foreign),
             "countries": top
                 .into_iter()
                 .map(|(k, v)| serde_json::json!({"code": k, "n": v}))
@@ -1602,6 +1603,16 @@ fn v633_latency_measured(latency_ms: u32) -> bool {
 fn v638_latency_rank_measured(latency_ms: u32) -> bool {
     // v0.2.638：延迟严格大于 0 视为已测，排序键布尔位。
     latency_ms > 0
+}
+
+
+/// v0.2.655：`ProxyPool::stats` 的未知地域计数 `alive.saturating_sub(cn + foreign)` 抽成纯函数（无副作用、无全局状态）。
+/// 常规 `cn + foreign <= alive` 时与旧内联式逐位一致；`cn + foreign` 的加法改饱和加，
+/// 极端输入（如 `cn = usize::MAX`）不会溢出 panic，饱和后 `alive.saturating_sub(usize::MAX)` 得 0；
+/// `alive == 0` 或 `cn + foreign >= alive` 均得 0；纯 `usize` 运算，无非有限值路径。
+pub fn v655_unknown_region_alive(alive: usize, cn: usize, foreign: usize) -> usize {
+    // v0.2.655：未知地域 = 存活数减去 cn 与 foreign 之和（下界 0）。
+    alive.saturating_sub(cn.saturating_add(foreign))
 }
 
 fn now_secs() -> u64 {
@@ -4643,5 +4654,39 @@ mod tests {
         }
         assert_eq!(unmeasured, 2);
         assert_eq!(measured + unmeasured, 6);
+    }
+
+    // ---------- v0.2.655：未知地域计数饱和判定（闭区间 0..=8 全量枚举 + 极端值） ----------
+    #[test]
+    fn v655_unknown_region_alive_matches_inline_and_edges() {
+        use super::v655_unknown_region_alive;
+        // 小范围全量枚举：与原内联式 `alive.saturating_sub(cn + foreign)` 逐值一致。
+        for alive in 0usize..=8 {
+            for cn in 0usize..=8 {
+                for foreign in 0usize..=8 {
+                    let old = alive.saturating_sub(cn + foreign);
+                    assert_eq!(v655_unknown_region_alive(alive, cn, foreign), old);
+                }
+            }
+        }
+        // 边界两侧：全 0、恰好相等、总和超界、正常有余量。
+        assert_eq!(v655_unknown_region_alive(0, 0, 0), 0);
+        assert_eq!(v655_unknown_region_alive(5, 2, 3), 0);
+        assert_eq!(v655_unknown_region_alive(5, 3, 2), 0);
+        assert_eq!(v655_unknown_region_alive(5, 6, 0), 0);
+        assert_eq!(v655_unknown_region_alive(5, 0, 6), 0);
+        assert_eq!(v655_unknown_region_alive(10, 3, 4), 3);
+        assert_eq!(v655_unknown_region_alive(usize::MAX, 1, 2), usize::MAX - 3);
+        assert_eq!(v655_unknown_region_alive(usize::MAX, 0, 0), usize::MAX);
+        // 极端：cn / foreign 取 usize::MAX 时和溢出，本函数饱和加后下界钳到 0（不 panic、不回绕）。
+        assert_eq!(v655_unknown_region_alive(usize::MAX, usize::MAX, 1), 0);
+        assert_eq!(v655_unknown_region_alive(usize::MAX, 1, usize::MAX), 0);
+        assert_eq!(v655_unknown_region_alive(usize::MAX, usize::MAX, usize::MAX), 0);
+        assert_eq!(v655_unknown_region_alive(0, usize::MAX, usize::MAX), 0);
+        // 与 ProxyPool::stats 的 JSON 口径对齐：10 alive / 3 cn / 4 foreign → unknown_region = 3。
+        let v = serde_json::json!({"unknown_region": v655_unknown_region_alive(10, 3, 4)});
+        assert_eq!(v["unknown_region"].as_u64(), Some(3));
+        let v0 = serde_json::json!({"unknown_region": v655_unknown_region_alive(0, 0, 0)});
+        assert_eq!(v0["unknown_region"].as_u64(), Some(0));
     }
 }

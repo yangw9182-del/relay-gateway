@@ -133,6 +133,16 @@ pub enum ProofSigFormat {
     Der,
 }
 
+
+/// v0.2.655：Trae 本地会话条目 token 长度门槛 `tok.len() > 20` 抽成纯函数（无副作用、无全局状态）。
+/// 按 UTF-8 字节长度判定：0..=20 字节返回 `false`（过短，跳过），>= 21 字节返回 `true`；
+/// 多字节非 ASCII 与超长串同样安全（纯 `&str` 字节长度比较，不 trim、不按字符数计）。
+/// 不参与算术、无溢出、无非有限值路径；与旧内联式 `tok.len() > 20` 逐位一致。
+pub fn v655_token_len_acceptable(tok: &str) -> bool {
+    // v0.2.655：严格大于 20 字节才视为可用 token。
+    tok.len() > 20
+}
+
 pub fn random_hex(len: usize) -> String {
     use p256::elliptic_curve::rand_core::RngCore as _;
     let mut bytes = vec![0u8; len.div_ceil(2)];
@@ -335,7 +345,8 @@ pub fn scan_trae_paths(paths: &[PathBuf]) -> Result<Vec<LocalTraeSession>, Strin
         // 第二遍：提取带 token 的会话条目
         for (k, val) in decrypted {
             if let Some(tok) = find_string_ci(&val, &["token", "accessToken", "access_token", "jwt"]) {
-                if tok.len() > 20 {
+                // v0.2.655：token 长度门槛走纯函数 v655_token_len_acceptable（逐位一致）。
+                if v655_token_len_acceptable(&tok) {
                     auth_blobs.push((k, source_app.clone(), val));
                 }
             }
@@ -3670,5 +3681,44 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(tok, "Cloud-IDE-JWT tok1");
+    }
+
+    #[test]
+    fn v655_token_len_acceptable_matches_inline_and_edges() {
+        use super::v655_token_len_acceptable;
+        // 边界两侧：20 字节不达标，21 字节达标。
+        assert!(!v655_token_len_acceptable(""));
+        assert!(!v655_token_len_acceptable("a"));
+        assert!(!v655_token_len_acceptable(&"a".repeat(19)));
+        assert!(!v655_token_len_acceptable(&"a".repeat(20)));
+        assert!(v655_token_len_acceptable(&"a".repeat(21)));
+        assert!(v655_token_len_acceptable(&"a".repeat(22)));
+        // 全量小范围枚举：0..=64 字节逐长度与原内联式 `s.len() > 20` 对照。
+        for n in 0usize..=64 {
+            let s = "x".repeat(n);
+            let old = s.len() > 20;
+            assert_eq!(v655_token_len_acceptable(&s), old, "len={n}");
+            assert_eq!(v655_token_len_acceptable(&s), n > 20);
+        }
+        // 非 ASCII：按字节计数而非字符数。"中" 占 3 字节：6 字 = 18 字节 false，7 字 = 21 字节 true。
+        let han6 = "中".repeat(6);
+        let han7 = "中".repeat(7);
+        assert_eq!(han6.chars().count(), 6);
+        assert_eq!(han6.len(), 18);
+        assert_eq!(han7.len(), 21);
+        assert!(!v655_token_len_acceptable(&han6));
+        assert!(v655_token_len_acceptable(&han7));
+        assert_eq!(v655_token_len_acceptable(&han6), han6.len() > 20);
+        assert_eq!(v655_token_len_acceptable(&han7), han7.len() > 20);
+        // 混合空白/表情：' ' 20 个 + '😀'（4 字节）= 24 字节 true；不 trim（纯空白 20 字节仍 false）。
+        let ws20 = " ".repeat(20);
+        assert!(!v655_token_len_acceptable(&ws20));
+        assert!(v655_token_len_acceptable(&format!("{ws20}😀")));
+        // 典型 JWT 形状与极端超长字符串。
+        assert!(v655_token_len_acceptable("eyJhbGciOiJIUzI1NiJ9.payload.sig"));
+        assert!(!v655_token_len_acceptable("eyJhbGciOiJIUzI1NiJ9"));
+        let huge = "z".repeat(100_000);
+        assert!(v655_token_len_acceptable(&huge));
+        assert_eq!(v655_token_len_acceptable(&huge), huge.len() > 20);
     }
 }

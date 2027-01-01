@@ -707,7 +707,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 // 名称前语义色信标（光晕 + 实心 + 白芯）。
                 let dx = body.min.x + 34.0;
                 let dc = Pos2::new(dx, yy);
-                p.circle_filled(dc, 5.4, pt::a(r.color, if dark { 0.18 } else { 0.12 }));
+                p.circle_filled(dc, 5.4, pt::a(r.color, v655_donut_beacon_core_a(dark)));
                 p.circle_filled(dc, 2.7, r.color);
                 p.circle_filled(Pos2::new(dc.x - 0.65, dc.y - 0.65), 0.8, pt::a(Color32::WHITE, 0.60));
                 // 右侧数值宽度，为名称预留足够空间。
@@ -1481,7 +1481,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             let badge_x = v562_chip_left(chip_lo, chip_x - 6.0, sw + 12.0);
             let badge_r = Rect::from_min_size(Pos2::new(badge_x, yy - 8.5), Vec2::new(sw + 12.0, 17.0));
             pt::glow(p, badge_r, 6, Tone::Rose.c500(), v637_fail_icon_fill_a(dark), 6);
-            pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), if dark { 0.34 } else { 0.20 }));
+            pt::shadow(p, badge_r, 6, [0, 1], 3, pt::a(Tone::Rose.c500(), v655_fail_badge_shadow_a(dark)));
             pt::boxed(p, badge_r, 6, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.36 })));
             pt::top_hl(p, badge_r, 6, dark, 0.95);
             p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), tone_ink(col, Tone::Rose));
@@ -1663,7 +1663,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, v651_ck_bar_track_mix_f(dark)));
         p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, v632_ck_bar_top_a(dark))));
         // v0.2.515：轨道补细描边，与运维表健康度迷你条 / 输入框内描边同一玻璃语言，浅色下轨道边界更清晰。
-        p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, if dark { 0.58 } else { 0.50 })), StrokeKind::Inside);
+        p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, v655_ck_bar_track_ring_a(dark))), StrokeKind::Inside);
         // v0.2.576：进度条占比走纯函数 v576_ck_frac（常规与 `(ok_today / sites).clamp(0, 1)` 逐位一致，非有限 / 站点 ≤ 0 归 0）。
         let frac = v576_ck_frac(ok_today, sites);
         if frac > 0.0 {
@@ -3935,6 +3935,27 @@ fn v654_mode_hdr_rule_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f5c_28f6；dark=false → 0x3f47_ae14）。入参仅 bool，无非有限输入。
 fn v654_legend_bottom_mend_a(dark: bool) -> f32 {
     if dark { 0.86_f32 } else { 0.78_f32 }
+}
+
+/// v0.2.655：环形图图例行语义信标淡染芯 alpha（f32，作为 `pt::a(r.color, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.18 / 浅色 0.12 常量（无缓动），按旧内联 `if dark { 0.18 } else { 0.12 }` 逐位一致
+/// （to_bits：dark=true → 0x3e38_51ec；dark=false → 0x3df5_c28f）。入参仅 bool，无非有限输入。
+fn v655_donut_beacon_core_a(dark: bool) -> f32 {
+    if dark { 0.18_f32 } else { 0.12_f32 }
+}
+
+/// v0.2.655：最近调用（calls）失败状态徽章落影 alpha（f32，作为 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.34 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.34 } else { 0.20 }` 逐位一致
+/// （to_bits：dark=true → 0x3eae_147b；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
+fn v655_fail_badge_shadow_a(dark: bool) -> f32 {
+    if dark { 0.34_f32 } else { 0.20_f32 }
+}
+
+/// v0.2.655：签到概览脚注进度条底轨描边 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.58 / 浅色 0.50 常量（无缓动），按旧内联 `if dark { 0.58 } else { 0.50 }` 逐位一致
+/// （to_bits：dark=true → 0x3f14_7ae1；dark=false → 0x3f00_0000）。入参仅 bool，无非有限输入。
+fn v655_ck_bar_track_ring_a(dark: bool) -> f32 {
+    if dark { 0.58_f32 } else { 0.50_f32 }
 }
 
 #[cfg(test)]
@@ -8007,5 +8028,83 @@ mod tests {
             assert_eq!(v654_legend_bottom_mend_a(false).to_bits(), 0x3f47_ae14);
         }
         assert!(v654_legend_bottom_mend_a(true).to_bits() != v654_legend_bottom_mend_a(false).to_bits());
+    }
+
+    #[test]
+    fn v655_donut_beacon_core_a_branches() {
+        use super::v655_donut_beacon_core_a;
+        assert_eq!(v655_donut_beacon_core_a(true).to_bits(), 0x3e38_51ec);
+        assert_eq!(v655_donut_beacon_core_a(false).to_bits(), 0x3df5_c28f);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.18 } else { 0.12 };
+            assert_eq!(v655_donut_beacon_core_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v655_donut_beacon_core_a(true).min(v655_donut_beacon_core_a(false));
+        let hi = v655_donut_beacon_core_a(true).max(v655_donut_beacon_core_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v655_donut_beacon_core_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v655_donut_beacon_core_a(true).to_bits(), 0x3e38_51ec);
+            assert_eq!(v655_donut_beacon_core_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert!(v655_donut_beacon_core_a(true).to_bits() != v655_donut_beacon_core_a(false).to_bits());
+    }
+
+    #[test]
+    fn v655_fail_badge_shadow_a_branches() {
+        use super::v655_fail_badge_shadow_a;
+        assert_eq!(v655_fail_badge_shadow_a(true).to_bits(), 0x3eae_147b);
+        assert_eq!(v655_fail_badge_shadow_a(false).to_bits(), 0x3e4c_cccd);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.34 } else { 0.20 };
+            assert_eq!(v655_fail_badge_shadow_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v655_fail_badge_shadow_a(true).min(v655_fail_badge_shadow_a(false));
+        let hi = v655_fail_badge_shadow_a(true).max(v655_fail_badge_shadow_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v655_fail_badge_shadow_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v655_fail_badge_shadow_a(true).to_bits(), 0x3eae_147b);
+            assert_eq!(v655_fail_badge_shadow_a(false).to_bits(), 0x3e4c_cccd);
+        }
+        assert!(v655_fail_badge_shadow_a(true).to_bits() != v655_fail_badge_shadow_a(false).to_bits());
+    }
+
+    #[test]
+    fn v655_ck_bar_track_ring_a_branches() {
+        use super::v655_ck_bar_track_ring_a;
+        assert_eq!(v655_ck_bar_track_ring_a(true).to_bits(), 0x3f14_7ae1);
+        assert_eq!(v655_ck_bar_track_ring_a(false).to_bits(), 0x3f00_0000);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.58 } else { 0.50 };
+            assert_eq!(v655_ck_bar_track_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v655_ck_bar_track_ring_a(true).min(v655_ck_bar_track_ring_a(false));
+        let hi = v655_ck_bar_track_ring_a(true).max(v655_ck_bar_track_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v655_ck_bar_track_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite() && !v.is_nan());
+            assert!(v > 0.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v655_ck_bar_track_ring_a(true).to_bits(), 0x3f14_7ae1);
+            assert_eq!(v655_ck_bar_track_ring_a(false).to_bits(), 0x3f00_0000);
+        }
+        assert!(v655_ck_bar_track_ring_a(true).to_bits() != v655_ck_bar_track_ring_a(false).to_bits());
     }
 }

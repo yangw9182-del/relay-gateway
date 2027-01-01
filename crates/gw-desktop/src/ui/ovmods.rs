@@ -4264,6 +4264,62 @@ fn v654_ops_bps_pct_readout(bps: usize) -> String {
     let b = bps.min(10000);
     format!("{}.{}%", b / 100, (b % 100) / 10)
 }
+/// v0.2.655: modules view card corner radius in px from card width (10% of width, dark 0.36f32 / light 0.28f32
+/// weight, clamp 4..=14) -- non-finite or negative width falls back to 8.0f32; call site: none (card radius knob);
+/// test: v655_ops_card_radius_px_bounds.
+fn v655_ops_card_radius_px(w: f32, dark: bool) -> f32 {
+    if !w.is_finite() || w < 0.0f32 {
+        return 8.0f32;
+    }
+    let k = if dark { 0.36f32 } else { 0.28f32 };
+    let raw = w * k;
+    if !raw.is_finite() {
+        return 8.0f32;
+    }
+    raw.clamp(4.0f32, 14.0f32)
+}
+/// v0.2.655: modules view card divider alpha (dark 0.42f32 / light 0.24f32, both subtractive base 0.08f32) --
+/// call site: none (divider contrast constant); test: v655_ops_divider_a_contrast.
+fn v655_ops_divider_a(dark: bool) -> f32 {
+    let base = 0.08f32;
+    if dark { base + 0.42f32 } else { base + 0.24f32 }
+}
+/// v0.2.655: modules view card lift shadow alpha (dark 0.75f32 / light 0.55f32) --
+/// call site: none (shadow contrast constant); test: v655_ops_lift_shadow_a_contrast.
+fn v655_ops_lift_shadow_a(dark: bool) -> f32 {
+    if dark { 0.75f32 } else { 0.55f32 }
+}
+/// v0.2.655: modules view card icon dot diameter in px from card height (h / 6 clamped 2.0..=2.5) --
+/// non-finite or height <= 0 falls back to 2.0f32; call site: none (icon dot knob);
+/// test: v655_ops_icon_dot_d_bounds.
+fn v655_ops_icon_dot_d(h: f32) -> f32 {
+    if !h.is_finite() || h <= 0.0f32 {
+        return 2.0f32;
+    }
+    let d = h / 6.0f32;
+    if !d.is_finite() {
+        return 2.0f32;
+    }
+    d.clamp(2.0f32, 2.5f32)
+}
+/// v0.2.655: modules view card list gap in px from card count (2px per card, cap 180px, base 4px) --
+/// call site: none (list layout knob); test: v655_ops_card_gap_px_steps.
+fn v655_ops_card_gap_px(cards: usize) -> f32 {
+    let extra = cards.min(180) as f32;
+    4.0f32 + 2.0f32 * extra
+}
+/// v0.2.655: modules view latency readout from milliseconds ("--" on non-finite or negative, "<1ms" under 1ms,
+/// else integer ms with "ms" suffix) -- call site: none (latency format helper);
+/// test: v655_ops_latency_ms_readout_probes.
+fn v655_ops_latency_ms_readout(ms: f64) -> String {
+    if !ms.is_finite() || ms < 0.0 {
+        return "--".to_string();
+    }
+    if ms < 1.0 {
+        return "<1ms".to_string();
+    }
+    format!("{}ms", ms.round() as u64)
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -12192,5 +12248,103 @@ mod tests {
         assert_eq!(v654_ops_bps_pct_readout(10001usize), "100.0%");
         assert_eq!(v654_ops_bps_pct_readout(99999usize), "100.0%");
         assert_eq!(v654_ops_bps_pct_readout(usize::MAX), "100.0%");
+    }
+    #[test]
+    fn v655_ops_card_radius_px_bounds() {
+        assert_eq!(v655_ops_card_radius_px(f32::NAN, true).to_bits(), 8.0f32.to_bits());
+        assert_eq!(v655_ops_card_radius_px(f32::INFINITY, true).to_bits(), 8.0f32.to_bits());
+        assert_eq!(v655_ops_card_radius_px(f32::NEG_INFINITY, false).to_bits(), 8.0f32.to_bits());
+        assert_eq!(v655_ops_card_radius_px(-2.0f32, true).to_bits(), 8.0f32.to_bits());
+        assert_eq!(v655_ops_card_radius_px(0.0f32, true).to_bits(), 8.0f32.to_bits());
+        for (w, dark, kbits, expect) in [
+            (10.0f32, true, 0x3eb851ecu32, 4.0f32),
+            (20.0f32, true, 0x3eb851ecu32, 7.2000003f32),
+            (20.0f32, false, 0x3e8f5c29u32, 5.6f32),
+            (80.0f32, false, 0x3e8f5c29u32, 14.0f32),
+            (200.0f32, true, 0x3eb851ecu32, 14.0f32),
+        ] {
+            let k = if dark { 0.36f32 } else { 0.28f32 };
+            assert_eq!(k.to_bits(), kbits);
+            let old: f32 = (w * k).clamp(4.0f32, 14.0f32);
+            assert_eq!(v655_ops_card_radius_px(w, dark).to_bits(), old.to_bits());
+            assert_eq!(v655_ops_card_radius_px(w, dark).to_bits(), expect.to_bits());
+        }
+    }
+    #[test]
+    fn v655_ops_divider_a_contrast() {
+        assert_eq!(v655_ops_divider_a(true).to_bits(), 0x3f000000u32);
+        assert_eq!(v655_ops_divider_a(false).to_bits(), 0x3ea3d70au32);
+        for (dark, base, add, bits) in [
+            (true, 0.08f32, 0.42f32, 0x3f000000u32),
+            (false, 0.08f32, 0.24f32, 0x3ea3d70au32),
+        ] {
+            let old: f32 = base + add;
+            let got = v655_ops_divider_a(dark);
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(got.to_bits(), bits);
+        }
+    }
+    #[test]
+    fn v655_ops_lift_shadow_a_contrast() {
+        assert_eq!(v655_ops_lift_shadow_a(true).to_bits(), 0x3f400000u32);
+        assert_eq!(v655_ops_lift_shadow_a(false).to_bits(), 0x3f0ccccdu32);
+        for (dark, c, bits) in [
+            (true, 0.75f32, 0x3f400000u32),
+            (false, 0.55f32, 0x3f0ccccdu32),
+        ] {
+            let old: f32 = c;
+            let got = v655_ops_lift_shadow_a(dark);
+            assert!(got > 0.0f32 && got < 1.0f32);
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(got.to_bits(), bits);
+        }
+    }
+    #[test]
+    fn v655_ops_icon_dot_d_bounds() {
+        assert_eq!(v655_ops_icon_dot_d(f32::NAN).to_bits(), 2.0f32.to_bits());
+        assert_eq!(v655_ops_icon_dot_d(f32::INFINITY).to_bits(), 2.0f32.to_bits());
+        assert_eq!(v655_ops_icon_dot_d(f32::NEG_INFINITY).to_bits(), 2.0f32.to_bits());
+        assert_eq!(v655_ops_icon_dot_d(-0.5f32).to_bits(), 2.0f32.to_bits());
+        assert_eq!(v655_ops_icon_dot_d(0.0f32).to_bits(), 2.0f32.to_bits());
+        assert_eq!(v655_ops_icon_dot_d(600.0f32).to_bits(), 2.5f32.to_bits());
+        for h in [1.0f32, 6.0f32, 12.0f32, 15.0f32, 17.0f32, 100.0f32, f32::MAX] {
+            let got = v655_ops_icon_dot_d(h);
+            assert!(got >= 2.0f32 && got <= 2.5f32);
+            let old: f32 = (h / 6.0f32).clamp(2.0f32, 2.5f32);
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v655_ops_card_gap_px_steps() {
+        assert_eq!(v655_ops_card_gap_px(0usize).to_bits(), 4.0f32.to_bits());
+        assert_eq!(v655_ops_card_gap_px(1usize).to_bits(), 6.0f32.to_bits());
+        assert_eq!(v655_ops_card_gap_px(2usize).to_bits(), 8.0f32.to_bits());
+        assert_eq!(v655_ops_card_gap_px(180usize).to_bits(), 364.0f32.to_bits());
+        assert_eq!(v655_ops_card_gap_px(181usize).to_bits(), 364.0f32.to_bits());
+        assert_eq!(v655_ops_card_gap_px(usize::MAX).to_bits(), 364.0f32.to_bits());
+        for n in [0usize, 1, 7, 179, 360, 8192] {
+            let got = v655_ops_card_gap_px(n);
+            assert!(got >= 4.0f32 && got <= 364.0f32);
+            let capped = if n > 180 { 180usize } else { n };
+            let old: f32 = 4.0f32 + 2.0f32 * capped as f32;
+            assert_eq!(got.to_bits(), old.to_bits());
+        }
+    }
+    #[test]
+    fn v655_ops_latency_ms_readout_probes() {
+        assert_eq!(v655_ops_latency_ms_readout(f64::NAN), "--");
+        assert_eq!(v655_ops_latency_ms_readout(f64::INFINITY), "--");
+        assert_eq!(v655_ops_latency_ms_readout(f64::NEG_INFINITY), "--");
+        assert_eq!(v655_ops_latency_ms_readout(-0.4), "--");
+        assert_eq!(v655_ops_latency_ms_readout(-0.0), "<1ms");
+        assert_eq!(v655_ops_latency_ms_readout(0.0), "<1ms");
+        assert_eq!(v655_ops_latency_ms_readout(0.99), "<1ms");
+        assert_eq!(v655_ops_latency_ms_readout(1.0), "1ms");
+        assert_eq!(v655_ops_latency_ms_readout(1.4), "1ms");
+        assert_eq!(v655_ops_latency_ms_readout(1.6), "2ms");
+        assert_eq!(v655_ops_latency_ms_readout(42.0), "42ms");
+        assert_eq!(v655_ops_latency_ms_readout(1234.6), "1235ms");
+        assert_eq!(v655_ops_latency_ms_readout(99999.0), "99999ms");
+        assert_eq!(v655_ops_latency_ms_readout(1e300), format!("{}ms", 1e300f64.round() as u64));
     }
 }
