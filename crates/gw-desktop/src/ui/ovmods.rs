@@ -1,4 +1,9 @@
 //! §4.439：14 种总览积木的内容渲染（随卡片尺寸自适应重排）。
+//! v0.2.647：总览模块第一百五十一轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 分段控件轨顶内阴影 / 滑块强调色柔光 / 滑块投影透明度抽成纯函数 v647_seg_track_inset_a / v647_seg_thumb_glow_a / v647_seg_thumb_shadow_a（seg 各 1 处，共 3 处调用点）；
+//! - 主操作按钮常态投影 / 独立徽章底白透明度 / 次按钮常态投影透明度抽成纯函数 v647_hero_primary_shadow_a / v647_hero_badge_hi_u8 / v647_hero_secondary_shadow_a（hero 动作按钮各 1 处，共 3 处调用点）；
+//! - 新增测试 6 个 v647_seg_track_inset_a_branches / v647_seg_thumb_glow_a_branches / v647_seg_thumb_shadow_a_branches /
+//!   v647_hero_primary_shadow_a_branches / v647_hero_badge_hi_u8_branches / v647_hero_secondary_shadow_a_branches，覆盖深浅两档位型、旧内联对照与重复调用稳定性；测试数 201 -> 207。
 //! v0.2.645：图表第一百四十九轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - hero 状态胶囊柔光 / 底色透明度抽成纯函数 v645_status_pill_glow_a / v645_status_pill_face_a（hero 状态胶囊内各 1 处，共 2 处调用点），
 //!   替换旧内联 `if dark { 0.22 } else { 0.16 }` / `if dark { 0.16 } else { 0.11 }`：
@@ -1075,7 +1080,7 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
     let track_fill = pt::mix(col.surface, col.ink, v609_track_fill_k(dark));
     let tp = ui.painter();
     // v0.2.497：轨道内凹（顶部内阴影 + 底部高光），滑块恢复投影 / 强调色柔光。
-    tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.28 } else { 0.08 })));
+    tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.min.y + 1.0, Stroke::new(1.0, pt::a(Color32::from_rgb(15, 23, 42), v647_seg_track_inset_a(dark))));
     tp.hline(egui::Rangef::new(rect.min.x + pt::R_CTRL as f32, rect.max.x - pt::R_CTRL as f32), rect.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v638_track_bot_hi_a(dark))));
     pt::boxed(
         tp,
@@ -1104,8 +1109,8 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
         ui.ctx().data_mut(|d| d.insert_temp(sid, tx));
     }
     let tr = Rect::from_min_size(Pos2::new(tx, inner.min.y), Vec2::new(cw, inner.height()));
-    pt::glow(ui.painter(), tr, pt::R_SMALL, col.accent, if dark { 0.26 } else { 0.18 }, 8);
-    pt::shadow(ui.painter(), tr, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.44 } else { 0.15 }));
+    pt::glow(ui.painter(), tr, pt::R_SMALL, col.accent, v647_seg_thumb_glow_a(dark), 8);
+    pt::shadow(ui.painter(), tr, pt::R_SMALL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), v647_seg_thumb_shadow_a(dark)));
     pt::boxed(ui.painter(), tr, pt::R_SMALL, thumb_bg, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.46), v640_mode_track_edge_a(dark))));
     pt::top_hl(ui.painter(), tr, pt::R_SMALL, dark, 0.9);
     for (i, l) in labels.iter().enumerate() {
@@ -1532,7 +1537,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             } else {
                 // v0.2.605：主按钮柔光透明度走纯函数 v605_hero_btn_glow_a（k 传 1.0，四档底色逐位一致；非有限回落底色）。
                 pt::glow(p, draw_r, pt::R_CTRL, col.accent, v605_hero_btn_glow_a(dark, hov, 1.0), 12);
-                pt::shadow(p, draw_r, pt::R_CTRL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.42 } else { 0.22 }));
+                pt::shadow(p, draw_r, pt::R_CTRL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), v647_hero_primary_shadow_a(dark)));
                 pt::paint_tex(p, &app.grads.cta, draw_r, pt::R_CTRL, Stroke::new(1.0, pt::a(pt::mix(col.accent, Color32::WHITE, 0.35), if dark { 0.42 } else { 0.50 })));
                 if hov {
                     p.rect_filled(draw_r, cr8, pt::a(if dark { Color32::WHITE } else { col.ink }, if dark { 0.08 } else { 0.10 }));
@@ -1542,7 +1547,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             let fg = pt::primary_fg(col);
             if badge_ok {
                 let bb = Rect::from_min_size(Pos2::new(gx, draw_r.center().y - 12.0), Vec2::splat(24.0));
-                p.rect_filled(bb, CornerRadius::same(7), Color32::from_white_alpha(if dark { 26 } else { 40 }));
+                p.rect_filled(bb, CornerRadius::same(7), Color32::from_white_alpha(v647_hero_badge_hi_u8(dark)));
                 pt::icon(p, Rect::from_center_size(bb.center(), Vec2::splat(14.0)), *icon, fg, 1.6);
             } else {
                 pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, fg, 1.5);
@@ -1561,7 +1566,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             if !pressed {
                 // v0.2.604：次按钮悬停柔光透明度走纯函数 v604_btn_glow_a（常规有限输入逐位一致；非有限回落 0.30 / 0.20）。
                 pt::glow(p, draw_r, pt::R_CTRL, col.accent, v604_btn_glow_a(dark, if hov { 1.0 } else { 0.0 }), 11);
-                pt::shadow(p, draw_r, pt::R_CTRL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.38 } else { 0.12 }));
+                pt::shadow(p, draw_r, pt::R_CTRL, [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), v647_hero_secondary_shadow_a(dark)));
             }
             pt::boxed(
                 p,
@@ -3814,6 +3819,54 @@ fn v646_connect_copy_edge_hi_u8(dark: bool) -> u8 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v646_ops_label_mix_k(dark: bool) -> f32 {
     if dark { 0.3f32 } else { 0.24f32 }
+}
+/// v0.2.647：分段控件轨道顶部内阴影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.28（0x3e8f_5c29）、浅色恒 0.08（0x3da3_d70a），与旧内联 `if dark { 0.28 } else { 0.08 }` 逐位一致；
+/// 语义：seg 轨道顶沿内凹阴影 `tp.hline(..., pt::a(Color32::from_rgb(15, 23, 42), a))` 的投影色透明度；
+/// 调用点：seg 轨道顶沿内阴影 1 处；测试名：v647_seg_track_inset_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_seg_track_inset_a(dark: bool) -> f32 {
+    if dark { 0.28f32 } else { 0.08f32 }
+}
+/// v0.2.647：分段控件滑块强调色柔光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.18（0x3e38_51ec），与旧内联 `if dark { 0.26 } else { 0.18 }` 逐位一致；
+/// 语义：seg 滑块 `pt::glow(..., col.accent, a, 8)` 的强调色柔光透明度；
+/// 调用点：seg 滑块强调色柔光 1 处；测试名：v647_seg_thumb_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_seg_thumb_glow_a(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.18f32 }
+}
+/// v0.2.647：分段控件滑块投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.44（0x3ee1_47ae）、浅色恒 0.15（0x3e19_999a），与旧内联 `if dark { 0.44 } else { 0.15 }` 逐位一致；
+/// 语义：seg 滑块 `pt::shadow(..., pt::a(Color32::from_rgb(15, 23, 42), a))` 的投影色透明度；
+/// 调用点：seg 滑块投影 1 处；测试名：v647_seg_thumb_shadow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_seg_thumb_shadow_a(dark: bool) -> f32 {
+    if dark { 0.44f32 } else { 0.15f32 }
+}
+/// v0.2.647：hero 主操作按钮常态投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.42（0x3ed7_0a3d）、浅色恒 0.22（0x3e61_47ae），与旧内联 `if dark { 0.42 } else { 0.22 }` 逐位一致；
+/// 语义：hero 主按钮常态 `pt::shadow(..., [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), a))` 的投影色透明度；
+/// 调用点：hero 主按钮常态投影 1 处；测试名：v647_hero_primary_shadow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_hero_primary_shadow_a(dark: bool) -> f32 {
+    if dark { 0.42f32 } else { 0.22f32 }
+}
+/// v0.2.647：hero 主操作按钮独立徽章底白透明度（纯逻辑，便于单测）——
+/// 深色恒 26u8（0x1a）、浅色恒 40u8（0x28），与旧内联 `if dark { 26 } else { 40 }` 逐位一致；
+/// 语义：hero 主按钮徽章底 `Color32::from_white_alpha(a)` 的白色透明度（u8，无符号位）；
+/// 调用点：hero 主按钮徽章底 1 处；测试名：v647_hero_badge_hi_u8_branches。
+/// 无浮点输入、无退化分支；常规输入逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_hero_badge_hi_u8(dark: bool) -> u8 {
+    if dark { 26u8 } else { 40u8 }
+}
+/// v0.2.647：hero 次操作按钮常态投影透明度（纯逻辑，便于单测）——
+/// 深色恒 0.38（0x3ec2_8f5c）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.38 } else { 0.12 }` 逐位一致；
+/// 语义：hero 次按钮常态 `pt::shadow(..., [0, 1], 4, pt::a(Color32::from_rgb(15, 23, 42), a))` 的投影色透明度；
+/// 调用点：hero 次按钮常态投影 1 处；测试名：v647_hero_secondary_shadow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_hero_secondary_shadow_a(dark: bool) -> f32 {
+    if dark { 0.38f32 } else { 0.12f32 }
 }
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
@@ -10554,5 +10607,151 @@ mod tests {
             assert_eq!(v646_ops_label_mix_k(false).to_bits(), 0x3e75_c28f);
         }
         assert_eq!(v646_ops_label_mix_k(false), 0.24f32);
+    }
+
+    // ---- v0.2.647：分段控件轨顶内阴影透明度抽离 v647_seg_track_inset_a ----
+    #[test]
+    fn v647_seg_track_inset_a_branches() {
+        use super::v647_seg_track_inset_a;
+        // v647_seg_track_inset_a：旧内联 `if dark { 0.28 } else { 0.08 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.28（0x3e8f_5c29）、浅色恒 0.08（0x3da3_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v647_seg_track_inset_a(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v647_seg_track_inset_a(false).to_bits(), 0x3da3_d70a);
+        assert!(v647_seg_track_inset_a(true).is_finite());
+        assert!(v647_seg_track_inset_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_seg_track_inset_a(dark);
+            assert!(got >= 0.08f32 && got <= 0.28f32);
+            let old: f32 = if dark { 0.28 } else { 0.08 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_seg_track_inset_a(dark).to_bits(), v647_seg_track_inset_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_seg_track_inset_a(true).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v647_seg_track_inset_a(false).to_bits(), 0x3da3_d70a);
+        }
+        assert_eq!(v647_seg_track_inset_a(false), 0.08f32);
+    }
+
+    // ---- v0.2.647：分段控件滑块强调色柔光透明度抽离 v647_seg_thumb_glow_a ----
+    #[test]
+    fn v647_seg_thumb_glow_a_branches() {
+        use super::v647_seg_thumb_glow_a;
+        // v647_seg_thumb_glow_a：旧内联 `if dark { 0.26 } else { 0.18 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.18（0x3e38_51ec）；无浮点输入、无退化分支。
+        assert_eq!(v647_seg_thumb_glow_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v647_seg_thumb_glow_a(false).to_bits(), 0x3e38_51ec);
+        assert!(v647_seg_thumb_glow_a(true).is_finite());
+        assert!(v647_seg_thumb_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_seg_thumb_glow_a(dark);
+            assert!(got >= 0.18f32 && got <= 0.26f32);
+            let old: f32 = if dark { 0.26 } else { 0.18 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_seg_thumb_glow_a(dark).to_bits(), v647_seg_thumb_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_seg_thumb_glow_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v647_seg_thumb_glow_a(false).to_bits(), 0x3e38_51ec);
+        }
+        assert_eq!(v647_seg_thumb_glow_a(false), 0.18f32);
+    }
+
+    // ---- v0.2.647：分段控件滑块投影透明度抽离 v647_seg_thumb_shadow_a ----
+    #[test]
+    fn v647_seg_thumb_shadow_a_branches() {
+        use super::v647_seg_thumb_shadow_a;
+        // v647_seg_thumb_shadow_a：旧内联 `if dark { 0.44 } else { 0.15 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.44（0x3ee1_47ae）、浅色恒 0.15（0x3e19_999a）；无浮点输入、无退化分支。
+        assert_eq!(v647_seg_thumb_shadow_a(true).to_bits(), 0x3ee1_47ae);
+        assert_eq!(v647_seg_thumb_shadow_a(false).to_bits(), 0x3e19_999a);
+        assert!(v647_seg_thumb_shadow_a(true).is_finite());
+        assert!(v647_seg_thumb_shadow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_seg_thumb_shadow_a(dark);
+            assert!(got >= 0.15f32 && got <= 0.44f32);
+            let old: f32 = if dark { 0.44 } else { 0.15 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_seg_thumb_shadow_a(dark).to_bits(), v647_seg_thumb_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_seg_thumb_shadow_a(true).to_bits(), 0x3ee1_47ae);
+            assert_eq!(v647_seg_thumb_shadow_a(false).to_bits(), 0x3e19_999a);
+        }
+        assert_eq!(v647_seg_thumb_shadow_a(false), 0.15f32);
+    }
+
+    // ---- v0.2.647：hero 主操作按钮常态投影透明度抽离 v647_hero_primary_shadow_a ----
+    #[test]
+    fn v647_hero_primary_shadow_a_branches() {
+        use super::v647_hero_primary_shadow_a;
+        // v647_hero_primary_shadow_a：旧内联 `if dark { 0.42 } else { 0.22 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.42（0x3ed7_0a3d）、浅色恒 0.22（0x3e61_47ae）；无浮点输入、无退化分支。
+        assert_eq!(v647_hero_primary_shadow_a(true).to_bits(), 0x3ed7_0a3d);
+        assert_eq!(v647_hero_primary_shadow_a(false).to_bits(), 0x3e61_47ae);
+        assert!(v647_hero_primary_shadow_a(true).is_finite());
+        assert!(v647_hero_primary_shadow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_hero_primary_shadow_a(dark);
+            assert!(got >= 0.22f32 && got <= 0.42f32);
+            let old: f32 = if dark { 0.42 } else { 0.22 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_hero_primary_shadow_a(dark).to_bits(), v647_hero_primary_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_hero_primary_shadow_a(true).to_bits(), 0x3ed7_0a3d);
+            assert_eq!(v647_hero_primary_shadow_a(false).to_bits(), 0x3e61_47ae);
+        }
+        assert_eq!(v647_hero_primary_shadow_a(false), 0.22f32);
+    }
+
+    // ---- v0.2.647：hero 主操作按钮独立徽章底白透明度抽离 v647_hero_badge_hi_u8 ----
+    #[test]
+    fn v647_hero_badge_hi_u8_branches() {
+        use super::v647_hero_badge_hi_u8;
+        // v647_hero_badge_hi_u8：旧内联 `if dark { 26 } else { 40 }`（u8，用于 Color32::from_white_alpha）：
+        // 深色恒 26（0x1a）、浅色恒 40（0x28）；无浮点输入、无退化分支。
+        assert_eq!(v647_hero_badge_hi_u8(true), 26u8);
+        assert_eq!(v647_hero_badge_hi_u8(false), 40u8);
+        assert_eq!(v647_hero_badge_hi_u8(true).to_le_bytes(), [26u8]);
+        assert_eq!(v647_hero_badge_hi_u8(false).to_le_bytes(), [40u8]);
+        assert!((v647_hero_badge_hi_u8(true) as u32) >= 1 && (v647_hero_badge_hi_u8(true) as u32) <= 255);
+        assert!((v647_hero_badge_hi_u8(false) as u32) >= 1 && (v647_hero_badge_hi_u8(false) as u32) <= 255);
+        for dark in [true, false] {
+            let got = v647_hero_badge_hi_u8(dark);
+            assert!((got as u32) >= 26 && (got as u32) <= 40);
+            let old: u8 = if dark { 26 } else { 40 };
+            assert_eq!(got, old);
+            assert_eq!(got, v647_hero_badge_hi_u8(dark));
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_hero_badge_hi_u8(true), 26u8);
+            assert_eq!(v647_hero_badge_hi_u8(false), 40u8);
+        }
+        assert_eq!(v647_hero_badge_hi_u8(false), 40u8);
+    }
+
+    // ---- v0.2.647：hero 次操作按钮常态投影透明度抽离 v647_hero_secondary_shadow_a ----
+    #[test]
+    fn v647_hero_secondary_shadow_a_branches() {
+        use super::v647_hero_secondary_shadow_a;
+        // v647_hero_secondary_shadow_a：旧内联 `if dark { 0.38 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.38（0x3ec2_8f5c）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v647_hero_secondary_shadow_a(true).to_bits(), 0x3ec2_8f5c);
+        assert_eq!(v647_hero_secondary_shadow_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v647_hero_secondary_shadow_a(true).is_finite());
+        assert!(v647_hero_secondary_shadow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_hero_secondary_shadow_a(dark);
+            assert!(got >= 0.12f32 && got <= 0.38f32);
+            let old: f32 = if dark { 0.38 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_hero_secondary_shadow_a(dark).to_bits(), v647_hero_secondary_shadow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_hero_secondary_shadow_a(true).to_bits(), 0x3ec2_8f5c);
+            assert_eq!(v647_hero_secondary_shadow_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v647_hero_secondary_shadow_a(false), 0.12f32);
     }
 }

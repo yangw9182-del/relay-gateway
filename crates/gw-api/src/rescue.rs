@@ -133,6 +133,12 @@ fn v586_reg_day_after(used: u64, added: usize) -> u64 {
     used.saturating_add(added as u64)
 }
 
+/// v0.2.647：阶段 R 今日剩余注册名额 `register_per_day.saturating_sub(used)`（纯函数）。
+/// 与旧内联式逐位一致：预算已用完/超额（used >= per_day）返回 0；极值不回绕、不 panic。
+fn v647_reg_left_budget(register_per_day: u64, used: u64) -> u64 {
+    register_per_day.saturating_sub(used)
+}
+
 // ───────────────────────── 落盘状态 ─────────────────────────
 
 /// 单站抢救进度。字段名与 Python `rescue_state.json` 完全一致。
@@ -811,7 +817,7 @@ async fn stage_register(
     // fixed (accounts desc, name asc) tie-break so ordering stays deterministic.
     cand.sort_by(|a, b| rescue_balance_order(a, b));
     let used = load_reg_day(dir, &today);
-    let left = cfg.register_per_day.saturating_sub(used) as usize;
+    let left = v647_reg_left_budget(cfg.register_per_day, used) as usize;
     if left == 0 {
         log.push(format!(
             "[阶段R] 今日注册预算已用完（{}/{}）",
@@ -1292,6 +1298,38 @@ mod tests {
             username_for("a-very-long-hostname-that-exceeds.example.com").len(),
             20
         );
+    }
+
+    #[test]
+    fn v647_reg_left_budget_matches_inline_and_clamps_at_zero() {
+        use super::v647_reg_left_budget;
+        // 常规：20 - 0 = 20；20 - 7 = 13；20 - 20 = 0；超额 20 - 25 饱和到 0。
+        assert_eq!(v647_reg_left_budget(20, 0), 20);
+        assert_eq!(v647_reg_left_budget(20, 7), 13);
+        assert_eq!(v647_reg_left_budget(20, 20), 0);
+        assert_eq!(v647_reg_left_budget(20, 25), 0);
+        assert_eq!(v647_reg_left_budget(500, 499), 1);
+        assert_eq!(v647_reg_left_budget(1, 2), 0);
+        assert_eq!(v647_reg_left_budget(0, 0), 0);
+        assert_eq!(v647_reg_left_budget(0, 5), 0);
+        // 极值：u64::MAX 预算与边界差 1。
+        assert_eq!(
+            v647_reg_left_budget(u64::MAX, 0),
+            18_446_744_073_709_551_615
+        );
+        assert_eq!(v647_reg_left_budget(u64::MAX, u64::MAX), 0);
+        assert_eq!(v647_reg_left_budget(u64::MAX, u64::MAX - 1), 1);
+        assert_eq!(v647_reg_left_budget(u64::MAX, 1), u64::MAX - 1);
+        // 逐项对照旧内联式。
+        for per in [0u64, 1, 20, 500, u64::MAX] {
+            for used in [0u64, 1, 7, 20, 25, u64::MAX - 1, u64::MAX] {
+                assert_eq!(
+                    v647_reg_left_budget(per, used),
+                    per.saturating_sub(used),
+                    "per={per} used={used}"
+                );
+            }
+        }
     }
 }
 

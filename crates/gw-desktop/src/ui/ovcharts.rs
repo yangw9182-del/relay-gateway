@@ -1,4 +1,11 @@
 //! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+//! v0.2.647：图表第一百五十一轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
+//! - 玻璃读数浮层外投影 / 内投影透明度抽成纯函数 v647_glass_tip_shadow_w_a / v647_glass_tip_shadow_n_a（glass_tip 各 1 处，共 2 处调用点）；
+//! - 条形图悬停轨道柔光底透明度抽成纯函数 v647_hbar_hover_fill_a（hbar 悬停行 1 处调用点）；
+//! - 柱状图悬停辉光透明度与柱顶亮芯白透明度抽成纯函数 v647_vbar_glow_hov_a / v647_vbar_top_core_a（vbar 各 1 处，共 2 处调用点）；
+//! - 环形图中心微弱底光透明度抽成纯函数 v647_donut_glow_a（donut 环心底光 1 处调用点）；
+//! - 新增测试 6 个 v647_glass_tip_shadow_w_a_branches / v647_glass_tip_shadow_n_a_branches / v647_hbar_hover_fill_a_branches /
+//!   v647_vbar_glow_hov_a_branches / v647_donut_glow_a_branches / v647_vbar_top_core_a_branches，覆盖深浅两档位型、旧内联对照与重复调用稳定性；测试数 202 -> 208。
 //! v0.2.645：图表第一百四十九轮低风险打磨（本文件不新建 egui Id、不新增重绘请求或缓动调用，无新增常驻重绘）——
 //! - 双线成功率图失败线柔光层线宽 / 透明度与芯线白色混色权重抽成纯函数 v645_line_fail_glow_w / v645_line_fail_glow_a / v645_line_fail_core_mix_k
 //!   （line_chart2 失败线绘制块各 1 处，共 3 处调用点），替换旧内联 `if dark { 4.5 } else { 3.8 }` / `if dark { 0.18 } else { 0.10 }` / `if dark { 0.10 } else { 0.0 }`：
@@ -1236,8 +1243,8 @@ pub(super) fn tip_sub_c(col: &Colors) -> Color32 {
 pub(super) fn glass_tip(p: &Painter, br: Rect, col: &Colors, edge: Color32, cr: u8) -> Rect {
     let dark = col.dark;
     let boost = dark_boost(col);
-    pt::shadow(p, br, cr, [0, 4], 12, pt::a(Color32::from_rgb(2, 6, 23), if dark { 0.56 } else { 0.20 }));
-    pt::shadow(p, br, cr, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), if dark { 0.40 } else { 0.12 }));
+    pt::shadow(p, br, cr, [0, 4], 12, pt::a(Color32::from_rgb(2, 6, 23), v647_glass_tip_shadow_w_a(dark)));
+    pt::shadow(p, br, cr, [0, 1], 3, pt::a(Color32::from_rgb(15, 23, 42), v647_glass_tip_shadow_n_a(dark)));
     // v0.2.506：极暗主题下浮层底略提亮半档（含少许 ink），与卡片表面拉开层次，文字对比更稳。
     let bg = if dark { pt::mix(col.elevated, col.ink, 0.045 * boost) } else { col.elevated };
     p.rect_filled(br, CornerRadius::same(cr), bg);
@@ -2079,7 +2086,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             p.rect_stroke(track.expand(1.0), exp_cr, Stroke::new(1.0, pt::a(r.color, v639_hbar_exp_edge_a(dark))), StrokeKind::Inside);
         }
         if is_hov {
-            fill_box(p, track.expand(1.0), exp_cr, pt::a(r.color, if dark { 0.14 } else { 0.08 }));
+            fill_box(p, track.expand(1.0), exp_cr, pt::a(r.color, v647_hbar_hover_fill_a(dark)));
             fill_box(p, track, track_cr, tr_c);
         }
         // 空值行（v = 0）：虚线淡槽提示「无数据」，避免轨道空着像丢数据。
@@ -2665,7 +2672,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
             let c_bot = pt::mix(base_c, col.surface, if dark { if short { 0.26 / dboost } else { 0.52 } } else { if short { 0.42 } else { 0.62 } });
             // v0.2.642：非峰值柱柔光底透明度走纯函数 v642_soft_glow_a（强档 / 常规档，逐位一致）。
             let g_base = if is_peak { v641_vbar_peak_glow_a(dark) } else { v642_soft_glow_a(dark, short) };
-            let g_hov = if dark { 0.50 } else { 0.32 };
+            let g_hov = v647_vbar_glow_hov_a(dark);
             let glow_a = if dimmed { 0.10 + (g_hov - 0.10) * hv } else { g_base + (g_hov - g_base) * hv };
             pt::glow(p, br, cr.nw, base_c, glow_a, if is_hov || hv > 0.3 { 10 } else { 7 });
             // 柱体三段渐变：底部向底色淡出（玻璃柱底），顶部鲜亮
@@ -2782,7 +2789,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                 // 柱顶亮芯光点（峰值柱带外晕，悬停时外层光晕更大）
                 let top_p = Pos2::new(cx, base_y - h);
                 p.circle_filled(top_p, if is_hov { 6.5 } else { 4.4 }, pt::a(base_c, if dark { 0.34 } else { 0.22 }));
-                p.circle_filled(top_p, 2.2, pt::a(Color32::WHITE, if dark { 0.85 } else { 0.55 }));
+                p.circle_filled(top_p, 2.2, pt::a(Color32::WHITE, v647_vbar_top_core_a(dark)));
             } else if !r.text.is_empty() && slot >= 24.0 && !is_hov && v > 0.0 {
                 // 普通柱顶小数值：仅宽槽且非悬停时显示，弱化避免拥挤；若与峰值读数矩形相交则让位不画。
                 // v0.2.527：读数先按槽宽（slot − 2）与 rect 宽 − 4 取小后 fit_text，再按实测字宽的一半夹在 rect 内 ——
@@ -3244,7 +3251,7 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
     }
     // 中心微弱径向底光（用低透明圆近似，避免大额外径）
     // v0.2.621：底光半径走纯函数 v621_donut_glow_r（常规有限输入逐位一致；非有限 / 溢出回落 0.0）。
-    p.circle_filled(center, v621_donut_glow_r(radius, sw), pt::a(col.ink, if dark { 0.035 } else { 0.025 }));
+    p.circle_filled(center, v621_donut_glow_r(radius, sw), pt::a(col.ink, v647_donut_glow_a(dark)));
     // v0.2.517：内沿细刻度环（环内侧 1.5px 处 12 等分，每 3 格稍长，如仪表盘刻度）—— 仅在半径 ≥ 22px 且非极窄宿主时绘制，
     // 深色按 dark_boost 提亮、浅色更淡；极暗底上环形图内沿层次更明确，同时不触碰中心读数区域
     // （中心读数最宽到 0.90×(r-sw/2)，刻度起点收到 0.91×(r-sw/2) 以外；半径 < ~38px 时 r_in 不够长自动不画）。
@@ -6122,6 +6129,54 @@ fn v646_empty_tile_edge_a(dark: bool) -> f32 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v646_empty_rich_label_k(dark: bool) -> f32 {
     if dark { 0.18f32 } else { 0.0f32 }
+}
+/// v0.2.647：玻璃读数浮层外投影（宽软影）透明度（纯逻辑，便于单测）——
+/// 深色恒 0.56（0x3f0f_5c29）、浅色恒 0.20（0x3e4c_cccd），与旧内联 `if dark { 0.56 } else { 0.20 }` 逐位一致；
+/// 语义：glass_tip 宽软影 `pt::a(Color32::from_rgb(2, 6, 23), a)` 的投影色透明度；
+/// 调用点：glass_tip 外投影 1 处；测试名：v647_glass_tip_shadow_w_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_glass_tip_shadow_w_a(dark: bool) -> f32 {
+    if dark { 0.56f32 } else { 0.20f32 }
+}
+/// v0.2.647：玻璃读数浮层内投影（近距贴影）透明度（纯逻辑，便于单测）——
+/// 深色恒 0.40（0x3ecc_cccd）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.40 } else { 0.12 }` 逐位一致；
+/// 语义：glass_tip 近距贴影 `pt::a(Color32::from_rgb(15, 23, 42), a)` 的投影色透明度；
+/// 调用点：glass_tip 内投影 1 处；测试名：v647_glass_tip_shadow_n_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_glass_tip_shadow_n_a(dark: bool) -> f32 {
+    if dark { 0.40f32 } else { 0.12f32 }
+}
+/// v0.2.647：条形图悬停行轨道柔光底透明度（纯逻辑，便于单测）——
+/// 深色恒 0.14（0x3e0f_5c29）、浅色恒 0.08（0x3da3_d70a），与旧内联 `if dark { 0.14 } else { 0.08 }` 逐位一致；
+/// 语义：hbar 悬停行外扩轨 `pt::a(r.color, a)` 的行色柔光底透明度；
+/// 调用点：hbar 悬停行外扩轨淡染底 1 处；测试名：v647_hbar_hover_fill_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_hbar_hover_fill_a(dark: bool) -> f32 {
+    if dark { 0.14f32 } else { 0.08f32 }
+}
+/// v0.2.647：柱状图悬停柱辉光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.50（0x3f00_0000）、浅色恒 0.32（0x3ea3_d70a），与旧内联 `if dark { 0.50 } else { 0.32 }` 逐位一致；
+/// 语义：vbar 悬停柱柔光 `pt::glow(p, br, cr.nw, base_c, glow_a, ...)` 中 glow_a 的悬停目标透明度（hv → 1）；
+/// 调用点：vbar 悬停柱辉光目标透明度 1 处；测试名：v647_vbar_glow_hov_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_vbar_glow_hov_a(dark: bool) -> f32 {
+    if dark { 0.50f32 } else { 0.32f32 }
+}
+/// v0.2.647：环形图环心微弱底光墨色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.035（0x3d0f_5c29）、浅色恒 0.025（0x3ccc_cccd），与旧内联 `if dark { 0.035 } else { 0.025 }` 逐位一致；
+/// 语义：donut 环心底光 `pt::a(col.ink, a)` 的墨色透明度；
+/// 调用点：donut 环心底光 1 处；测试名：v647_donut_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_donut_glow_a(dark: bool) -> f32 {
+    if dark { 0.035f32 } else { 0.025f32 }
+}
+/// v0.2.647：柱状图柱顶亮芯白色高光透明度（纯逻辑，便于单测）——
+/// 深色恒 0.85（0x3f59_999a）、浅色恒 0.55（0x3f0c_cccd），与旧内联 `if dark { 0.85 } else { 0.55 }` 逐位一致；
+/// 语义：vbar 柱顶亮芯光点 `pt::a(Color32::WHITE, a)` 的白色高光透明度；
+/// 调用点：vbar 柱顶亮芯光点 1 处；测试名：v647_vbar_top_core_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v647_vbar_top_core_a(dark: bool) -> f32 {
+    if dark { 0.85f32 } else { 0.55f32 }
 }
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
@@ -11332,5 +11387,149 @@ mod tests {
             assert_eq!(v646_empty_rich_label_k(false).to_bits(), 0x0000_0000);
         }
         assert_eq!(v646_empty_rich_label_k(false), 0.0f32);
+    }
+
+    // ---- v0.2.647：玻璃读数浮层外投影透明度抽离 v647_glass_tip_shadow_w_a ----
+    #[test]
+    fn v647_glass_tip_shadow_w_a_branches() {
+        use super::v647_glass_tip_shadow_w_a;
+        // v647_glass_tip_shadow_w_a：旧内联 `if dark { 0.56 } else { 0.20 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.56（0x3f0f_5c29）、浅色恒 0.20（0x3e4c_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v647_glass_tip_shadow_w_a(true).to_bits(), 0x3f0f_5c29);
+        assert_eq!(v647_glass_tip_shadow_w_a(false).to_bits(), 0x3e4c_cccd);
+        assert!(v647_glass_tip_shadow_w_a(true).is_finite());
+        assert!(v647_glass_tip_shadow_w_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_glass_tip_shadow_w_a(dark);
+            assert!(got >= 0.20f32 && got <= 0.56f32);
+            let old: f32 = if dark { 0.56 } else { 0.20 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_glass_tip_shadow_w_a(dark).to_bits(), v647_glass_tip_shadow_w_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_glass_tip_shadow_w_a(true).to_bits(), 0x3f0f_5c29);
+            assert_eq!(v647_glass_tip_shadow_w_a(false).to_bits(), 0x3e4c_cccd);
+        }
+        assert_eq!(v647_glass_tip_shadow_w_a(false), 0.20f32);
+    }
+
+    // ---- v0.2.647：玻璃读数浮层内投影透明度抽离 v647_glass_tip_shadow_n_a ----
+    #[test]
+    fn v647_glass_tip_shadow_n_a_branches() {
+        use super::v647_glass_tip_shadow_n_a;
+        // v647_glass_tip_shadow_n_a：旧内联 `if dark { 0.40 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.40（0x3ecc_cccd）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v647_glass_tip_shadow_n_a(true).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v647_glass_tip_shadow_n_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v647_glass_tip_shadow_n_a(true).is_finite());
+        assert!(v647_glass_tip_shadow_n_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_glass_tip_shadow_n_a(dark);
+            assert!(got >= 0.12f32 && got <= 0.40f32);
+            let old: f32 = if dark { 0.40 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_glass_tip_shadow_n_a(dark).to_bits(), v647_glass_tip_shadow_n_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_glass_tip_shadow_n_a(true).to_bits(), 0x3ecc_cccd);
+            assert_eq!(v647_glass_tip_shadow_n_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert_eq!(v647_glass_tip_shadow_n_a(false), 0.12f32);
+    }
+
+    // ---- v0.2.647：条形图悬停行轨道柔光底透明度抽离 v647_hbar_hover_fill_a ----
+    #[test]
+    fn v647_hbar_hover_fill_a_branches() {
+        use super::v647_hbar_hover_fill_a;
+        // v647_hbar_hover_fill_a：旧内联 `if dark { 0.14 } else { 0.08 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.14（0x3e0f_5c29）、浅色恒 0.08（0x3da3_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v647_hbar_hover_fill_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v647_hbar_hover_fill_a(false).to_bits(), 0x3da3_d70a);
+        assert!(v647_hbar_hover_fill_a(true).is_finite());
+        assert!(v647_hbar_hover_fill_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_hbar_hover_fill_a(dark);
+            assert!(got >= 0.08f32 && got <= 0.14f32);
+            let old: f32 = if dark { 0.14 } else { 0.08 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_hbar_hover_fill_a(dark).to_bits(), v647_hbar_hover_fill_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_hbar_hover_fill_a(true).to_bits(), 0x3e0f_5c29);
+            assert_eq!(v647_hbar_hover_fill_a(false).to_bits(), 0x3da3_d70a);
+        }
+        assert_eq!(v647_hbar_hover_fill_a(false), 0.08f32);
+    }
+
+    // ---- v0.2.647：柱状图悬停柱辉光透明度抽离 v647_vbar_glow_hov_a ----
+    #[test]
+    fn v647_vbar_glow_hov_a_branches() {
+        use super::v647_vbar_glow_hov_a;
+        // v647_vbar_glow_hov_a：旧内联 `if dark { 0.50 } else { 0.32 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.50（0x3f00_0000）、浅色恒 0.32（0x3ea3_d70a）；无浮点输入、无退化分支。
+        assert_eq!(v647_vbar_glow_hov_a(true).to_bits(), 0x3f00_0000);
+        assert_eq!(v647_vbar_glow_hov_a(false).to_bits(), 0x3ea3_d70a);
+        assert!(v647_vbar_glow_hov_a(true).is_finite());
+        assert!(v647_vbar_glow_hov_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_vbar_glow_hov_a(dark);
+            assert!(got >= 0.32f32 && got <= 0.50f32);
+            let old: f32 = if dark { 0.50 } else { 0.32 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_vbar_glow_hov_a(dark).to_bits(), v647_vbar_glow_hov_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_vbar_glow_hov_a(true).to_bits(), 0x3f00_0000);
+            assert_eq!(v647_vbar_glow_hov_a(false).to_bits(), 0x3ea3_d70a);
+        }
+        assert_eq!(v647_vbar_glow_hov_a(false), 0.32f32);
+    }
+
+    // ---- v0.2.647：环形图环心微弱底光墨色透明度抽离 v647_donut_glow_a ----
+    #[test]
+    fn v647_donut_glow_a_branches() {
+        use super::v647_donut_glow_a;
+        // v647_donut_glow_a：旧内联 `if dark { 0.035 } else { 0.025 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.035（0x3d0f_5c29）、浅色恒 0.025（0x3ccc_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v647_donut_glow_a(true).to_bits(), 0x3d0f_5c29);
+        assert_eq!(v647_donut_glow_a(false).to_bits(), 0x3ccc_cccd);
+        assert!(v647_donut_glow_a(true).is_finite());
+        assert!(v647_donut_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_donut_glow_a(dark);
+            assert!(got >= 0.025f32 && got <= 0.035f32);
+            let old: f32 = if dark { 0.035 } else { 0.025 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_donut_glow_a(dark).to_bits(), v647_donut_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_donut_glow_a(true).to_bits(), 0x3d0f_5c29);
+            assert_eq!(v647_donut_glow_a(false).to_bits(), 0x3ccc_cccd);
+        }
+        assert_eq!(v647_donut_glow_a(false), 0.025f32);
+    }
+
+    // ---- v0.2.647：柱状图柱顶亮芯白色高光透明度抽离 v647_vbar_top_core_a ----
+    #[test]
+    fn v647_vbar_top_core_a_branches() {
+        use super::v647_vbar_top_core_a;
+        // v647_vbar_top_core_a：旧内联 `if dark { 0.85 } else { 0.55 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.85（0x3f59_999a）、浅色恒 0.55（0x3f0c_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v647_vbar_top_core_a(true).to_bits(), 0x3f59_999a);
+        assert_eq!(v647_vbar_top_core_a(false).to_bits(), 0x3f0c_cccd);
+        assert!(v647_vbar_top_core_a(true).is_finite());
+        assert!(v647_vbar_top_core_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v647_vbar_top_core_a(dark);
+            assert!(got >= 0.55f32 && got <= 0.85f32);
+            let old: f32 = if dark { 0.85 } else { 0.55 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v647_vbar_top_core_a(dark).to_bits(), v647_vbar_top_core_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v647_vbar_top_core_a(true).to_bits(), 0x3f59_999a);
+            assert_eq!(v647_vbar_top_core_a(false).to_bits(), 0x3f0c_cccd);
+        }
+        assert_eq!(v647_vbar_top_core_a(false), 0.55f32);
     }
 }

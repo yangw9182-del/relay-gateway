@@ -374,7 +374,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 );
                 if lr.height() >= hdr_h + row_h * 0.75 {
                     // v0.2.550：图例卡补双层柔影（环境弥散 + 贴地接触）+ 底部内侧受光线，与通用卡片同一套托举语言。
-                    pt::shadow(p, lr, 8, [0, 3], 10, col.shadow_ink(if dark { 34 } else { 12 }));
+                    pt::shadow(p, lr, 8, [0, 3], 10, col.shadow_ink(v647_donut_card_shadow_u8(dark)));
                     pt::shadow(p, lr, 8, [0, 1], 3, col.shadow_ink(if dark { 30 } else { 10 }));
                     pt::paint_tex(p, band, lr, 8, Stroke::new(1.0, pt::a(col.divider(), if dark { 0.80 } else { 0.85 })));
                     pt::top_hl(p, lr, 8, dark, 0.9);
@@ -506,7 +506,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                                 // v0.2.638：图例行占比条填充淡化混比走纯函数 v638_donut_row_mix_f（深 0.30 / 浅 0.22 常量，逐位一致）。
                                 pt::grad_rect_h(p, fill, pt::mix(r.color, col.surface, v638_donut_row_mix_f(dark)), r.color);
                                 if fill.width() > 6.0 {
-                                    p.circle_filled(Pos2::new(fill.max.x - 1.2, fill.center().y), 1.6, pt::a(Color32::WHITE, if dark { 0.55 } else { 0.70 }));
+                                    p.circle_filled(Pos2::new(fill.max.x - 1.2, fill.center().y), 1.6, pt::a(Color32::WHITE, v647_donut_bar_tip_a(dark)));
                                 }
                             }
                         }
@@ -1228,7 +1228,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.638：「只看失败」选中态方框投影 alpha 走纯函数 v638_ov_tick_rose_glow_f（深 0.42 / 浅 0.28 常量，逐位一致）。
         pt::shadow(p, box_r, 5, [0, 1], 4, pt::a(Tone::Rose.c500(), v638_ov_tick_rose_glow_f(dark)));
         pt::boxed(p, box_r, 5, Tone::Rose.c500(), Stroke::new(1.0, Tone::Rose.c500()));
-        p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 40 } else { 80 })));
+        p.hline(egui::Rangef::new(box_r.min.x + 3.0, box_r.max.x - 3.0), box_r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v647_fail_tick_top_hl_u8(dark))));
         p.line_segment([Pos2::new(box_r.min.x + 3.4, box_r.center().y + 0.4), Pos2::new(box_r.min.x + 6.0, box_r.center().y + 3.0)], Stroke::new(1.6, Color32::WHITE));
         p.line_segment([Pos2::new(box_r.min.x + 6.0, box_r.center().y + 3.0), Pos2::new(box_r.max.x - 3.2, box_r.min.y + 4.2)], Stroke::new(1.6, Color32::WHITE));
     } else {
@@ -3765,6 +3765,27 @@ fn v646_thumb_amb_u8(dark: bool) -> u8 {
 /// （u8：dark=true → 22 / 0x16；dark=false → 90 / 0x5a）。入参仅 bool，无非有限输入。
 fn v646_peak_hl_u8(dark: bool) -> u8 {
     if dark { 22 } else { 90 }
+}
+
+/// v0.2.647：图例行占比条末端白高光点 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.55 / 浅色 0.70 常量（无缓动），按旧内联 `if dark { 0.55 } else { 0.70 }` 逐位一致
+/// （to_bits：dark=true → 0x3f0c_cccd；dark=false → 0x3f33_3333）。入参仅 bool，无非有限输入。
+fn v647_donut_bar_tip_a(dark: bool) -> f32 {
+    if dark { 0.55_f32 } else { 0.70_f32 }
+}
+
+/// v0.2.647：图例卡环境弥散柔影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 34 / 浅色 12 常量（无缓动），按旧内联 `if dark { 34 } else { 12 }` 逐值一致
+/// （u8：dark=true → 34 / 0x22；dark=false → 12 / 0x0c）。入参仅 bool，无非有限输入。
+fn v647_donut_card_shadow_u8(dark: bool) -> u8 {
+    if dark { 34 } else { 12 }
+}
+
+/// v0.2.647：「只看失败」选中态方框顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 40 / 浅色 80 常量（无缓动），按旧内联 `if dark { 40 } else { 80 }` 逐值一致
+/// （u8：dark=true → 40 / 0x28；dark=false → 80 / 0x50）。入参仅 bool，无非有限输入。
+fn v647_fail_tick_top_hl_u8(dark: bool) -> u8 {
+    if dark { 40 } else { 80 }
 }
 
 #[cfg(test)]
@@ -7225,5 +7246,87 @@ mod tests {
         }
         assert!(v646_peak_hl_u8(true) <= 255 && v646_peak_hl_u8(false) <= 255);
         assert!(v646_peak_hl_u8(false) > v646_peak_hl_u8(true));
+    }
+
+    #[test]
+    fn v647_donut_bar_tip_a_branches() {
+        use super::v647_donut_bar_tip_a;
+        // 深色 0.55 / 浅色 0.70，与旧内联 if dark { 0.55 } else { 0.70 } 逐位一致（to_bits）。
+        assert_eq!(v647_donut_bar_tip_a(true).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v647_donut_bar_tip_a(false).to_bits(), 0x3f33_3333);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.55_f32 } else { 0.70_f32 };
+            assert_eq!(v647_donut_bar_tip_a(dark).to_bits(), old.to_bits());
+        }
+        // 深 / 浅两值区间同时覆盖（教训 182）：min 0.55 .. max 0.70。
+        let lo = v647_donut_bar_tip_a(true).min(v647_donut_bar_tip_a(false));
+        let hi = v647_donut_bar_tip_a(true).max(v647_donut_bar_tip_a(false));
+        assert!(lo == 0.55_f32 && hi == 0.70_f32);
+        for &dark in &[true, false] {
+            let v = v647_donut_bar_tip_a(dark);
+            assert!(v >= lo && v <= hi && v.is_finite());
+            assert!(v >= 0.0 && v <= 1.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v647_donut_bar_tip_a(true).to_bits(), 0x3f0c_cccd);
+            assert_eq!(v647_donut_bar_tip_a(false).to_bits(), 0x3f33_3333);
+        }
+    }
+
+    #[test]
+    fn v647_donut_card_shadow_u8_branches() {
+        use super::v647_donut_card_shadow_u8;
+        // 深色 34 / 浅色 12（u8），与旧内联 if dark { 34 } else { 12 } 逐值一致。
+        assert_eq!(v647_donut_card_shadow_u8(true), 34);
+        assert_eq!(v647_donut_card_shadow_u8(false), 12);
+        assert_eq!(v647_donut_card_shadow_u8(true), 0x22);
+        assert_eq!(v647_donut_card_shadow_u8(false), 0x0c);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 34 } else { 12 };
+            assert_eq!(v647_donut_card_shadow_u8(dark), old);
+        }
+        // 深 / 浅两值范围同时覆盖：min 12 .. max 34。
+        let lo = v647_donut_card_shadow_u8(true).min(v647_donut_card_shadow_u8(false));
+        let hi = v647_donut_card_shadow_u8(true).max(v647_donut_card_shadow_u8(false));
+        assert!(lo == 12 && hi == 34);
+        for &dark in &[true, false] {
+            let v = v647_donut_card_shadow_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v647_donut_card_shadow_u8(true), 34);
+            assert_eq!(v647_donut_card_shadow_u8(false), 12);
+        }
+        assert!(v647_donut_card_shadow_u8(true) > v647_donut_card_shadow_u8(false));
+    }
+
+    #[test]
+    fn v647_fail_tick_top_hl_u8_branches() {
+        use super::v647_fail_tick_top_hl_u8;
+        // 深色 40 / 浅色 80（u8），与旧内联 if dark { 40 } else { 80 } 逐值一致。
+        assert_eq!(v647_fail_tick_top_hl_u8(true), 40);
+        assert_eq!(v647_fail_tick_top_hl_u8(false), 80);
+        assert_eq!(v647_fail_tick_top_hl_u8(true), 0x28);
+        assert_eq!(v647_fail_tick_top_hl_u8(false), 0x50);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 40 } else { 80 };
+            assert_eq!(v647_fail_tick_top_hl_u8(dark), old);
+        }
+        // 深 / 浅两值范围同时覆盖：min 40 .. max 80。
+        let lo = v647_fail_tick_top_hl_u8(true).min(v647_fail_tick_top_hl_u8(false));
+        let hi = v647_fail_tick_top_hl_u8(true).max(v647_fail_tick_top_hl_u8(false));
+        assert!(lo == 40 && hi == 80);
+        for &dark in &[true, false] {
+            let v = v647_fail_tick_top_hl_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v647_fail_tick_top_hl_u8(true), 40);
+            assert_eq!(v647_fail_tick_top_hl_u8(false), 80);
+        }
+        assert!(v647_fail_tick_top_hl_u8(false) > v647_fail_tick_top_hl_u8(true));
     }
 }

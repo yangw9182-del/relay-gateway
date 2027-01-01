@@ -35,6 +35,13 @@ pub const STICKS_KEPT: usize = 4096;
 /// fork 映射表上限（同 magpie 的 4096）。
 pub const FORKS_KEPT: usize = 4096;
 
+/// v0.2.647：粘滞记录是否仍在保留期内（旧 `Stick::alive` 内联
+/// `at <= now && now - at <= STICK_KEEP_MS` 抽出的纯函数）。
+/// `at > now`（未来时间戳）直接 false，不会发生减法下溢；恰等 30 天仍存活，多 1ms 即过期。
+pub fn v647_stick_alive(at: u64, now: u64) -> bool {
+    at <= now && now - at <= STICK_KEEP_MS
+}
+
 /// 会话粘滞模式（对应 magpie 的 Affinity 模式字符串）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AffinityMode {
@@ -99,7 +106,7 @@ impl Stick {
 
     /// 是否仍在保留期内。
     pub fn alive(&self, now: u64) -> bool {
-        self.at <= now && now - self.at <= STICK_KEEP_MS
+        v647_stick_alive(self.at, now)
     }
 }
 
@@ -1552,5 +1559,38 @@ mod tests {
         }
         // 退化边界：极大长度 usize::MAX 仍判超限，纯比较不溢出。
         assert!(v594_sticks_over_cap(usize::MAX));
+    }
+
+    // ---------- v0.2.647：粘滞存活判定抽成纯函数 v647_stick_alive ----------
+    #[test]
+    fn v647_stick_alive_branches_match_inline_and_edges() {
+        use super::{v647_stick_alive, STICK_KEEP_MS};
+        // 常量核对：30 天毫秒数。
+        assert_eq!(STICK_KEEP_MS, 2_592_000_000);
+        // 常规：at=100，now 在保留窗口内 / 恰等窗口 / 窗口外 1ms。
+        assert!(v647_stick_alive(100, 100));
+        assert!(v647_stick_alive(100, 101));
+        assert!(v647_stick_alive(100, 100 + STICK_KEEP_MS));
+        assert!(!v647_stick_alive(100, 100 + STICK_KEEP_MS + 1));
+        // at=0 边界（Python 实算：2_592_000_000 与 2_592_000_001）。
+        assert!(v647_stick_alive(0, 0));
+        assert!(v647_stick_alive(0, 2_592_000_000));
+        assert!(!v647_stick_alive(0, 2_592_000_001));
+        // 未来时间戳：at > now 一律 false（短路，不发生下溢）。
+        assert!(!v647_stick_alive(101, 100));
+        assert!(!v647_stick_alive(u64::MAX, 0));
+        // 极值：u64::MAX - KEEP = 18_446_744_071_117_551_615 恰等窗口存活，差 1 即过期。
+        assert_eq!(u64::MAX - STICK_KEEP_MS, 18_446_744_071_117_551_615);
+        assert!(v647_stick_alive(u64::MAX, u64::MAX));
+        assert!(v647_stick_alive(u64::MAX - 1, u64::MAX));
+        assert!(v647_stick_alive(18_446_744_071_117_551_615, u64::MAX));
+        assert!(!v647_stick_alive(18_446_744_071_117_551_614, u64::MAX));
+        // 逐项对照旧内联式。
+        for at in [0u64, 100, 101, u64::MAX - STICK_KEEP_MS, u64::MAX - 1, u64::MAX] {
+            for now in [0u64, 100, 101, 100 + STICK_KEEP_MS, u64::MAX] {
+                let old = at <= now && now - at <= STICK_KEEP_MS;
+                assert_eq!(v647_stick_alive(at, now), old, "at={at} now={now}");
+            }
+        }
     }
 }

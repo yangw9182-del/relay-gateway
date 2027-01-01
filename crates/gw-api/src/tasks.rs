@@ -109,6 +109,12 @@ fn v591_at_least(value: u64, floor: u64) -> u64 {
     }
 }
 
+/// v0.2.647：签到全量轮并发数 `env.clamp(1, 32)`（纯函数，与旧内联式逐位一致）。
+/// 0 → 1、1 → 1、32 → 32、33 → 32、极大值（含 usize::MAX）→ 32；区间恒非空，不 panic。
+fn v647_checkin_workers_clamp(raw: usize) -> usize {
+    raw.clamp(1, 32)
+}
+
 /// v0.2.596：能力快照补测是否让路给客户端流量（纯函数）。
 ///
 /// 旧内联式：`now.saturating_sub(last) < 180 && fresh_any && last != 0`。
@@ -595,7 +601,7 @@ enum RoundOutcome {
 /// 每片 `shard` 站（按最久未跑优先），整轮预算 `budget` 秒；某片被
 /// `_ROUND_TIMEOUT`(1500s) 截断时下一片保持同尺寸继续，只有真正跑空才收尾。
 async fn run_full_round(ctx: &Ctx) -> Result<RoundOutcome, String> {
-    let workers = env_usize("GW_CHECKIN_WORKERS", 24).clamp(1, 32);
+    let workers = v647_checkin_workers_clamp(env_usize("GW_CHECKIN_WORKERS", 24));
     let shard = env_usize("GW_CHECKIN_SHARD", 260).max(1);
     let budget = env_u64("GW_CHECKIN_BUDGET", 12000);
     let t0 = tokio::time::Instant::now();
@@ -992,6 +998,30 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // ---------- v0.2.647：全量轮并发数夹取纯函数 v647_checkin_workers_clamp ----------
+    #[test]
+    fn v647_checkin_workers_clamp_branches_match_inline_and_edges() {
+        use super::v647_checkin_workers_clamp;
+        // 常规：默认 24、上限 32、下限 1 逐位不变。
+        assert_eq!(v647_checkin_workers_clamp(0), 1);
+        assert_eq!(v647_checkin_workers_clamp(1), 1);
+        assert_eq!(v647_checkin_workers_clamp(2), 2);
+        assert_eq!(v647_checkin_workers_clamp(24), 24);
+        assert_eq!(v647_checkin_workers_clamp(31), 31);
+        assert_eq!(v647_checkin_workers_clamp(32), 32);
+        assert_eq!(v647_checkin_workers_clamp(33), 32);
+        assert_eq!(v647_checkin_workers_clamp(100), 32);
+        // 极值：usize::MAX 钳到 32，不溢出。
+        assert_eq!(v647_checkin_workers_clamp(usize::MAX), 32);
+        for raw in [0usize, 1, 2, 24, 31, 32, 33, 100, 4096, usize::MAX] {
+            assert_eq!(
+                v647_checkin_workers_clamp(raw),
+                raw.clamp(1, 32),
+                "raw={raw}"
+            );
         }
     }
 }

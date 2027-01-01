@@ -1926,7 +1926,7 @@ impl NativeApp {
         let hl = pt::hairline(col);
         p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, hl));
         pt::shadow(&p, rect, 0, [0, 3], 10, col.shadow_ink(if dark { 56 } else { 18 }));
-        p.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.05 } else { 0.70 })));
+        p.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v647_topbar_hl_a(dark))));
         // 空余区域可拖拽 / 双击最大化
         let drag_resp = ui.interact(rect, egui::Id::new("rg_topbar_drag"), Sense::click_and_drag());
         if drag_resp.drag_started() {
@@ -1979,7 +1979,7 @@ impl NativeApp {
         let dot_c = Pos2::new(pill.min.x + 15.0, cy);
         let g5 = Tone::Green.c500();
         p.circle_filled(dot_c, 7.0, pt::a(g5, if dark { 0.10 } else { 0.09 }));
-        p.circle_filled(dot_c, 4.8, pt::a(g5, if dark { 0.24 } else { 0.20 }));
+        p.circle_filled(dot_c, 4.8, pt::a(g5, v647_pill_online_mid_a(dark)));
         p.circle_filled(dot_c, 2.8, g5);
         p.circle_filled(Pos2::new(dot_c.x - 0.7, dot_c.y - 0.7), 0.9, pt::a(Color32::WHITE, 0.65));
         pt::tmono_l(&p, &self.listen, dot_c.x + 10.0, cy, 11.0, col.ink);
@@ -2567,7 +2567,7 @@ impl NativeApp {
                 pt::shadow(&p, rect, 14, [0, 3], 10, col.shadow_ink(if dark { 80 } else { 44 }));
                 p.rect_filled(rect, CornerRadius::same(14), bg);
                 p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::mix(bd, tint, 0.18), 0.90)), StrokeKind::Inside);
-                p.hline(egui::Rangef::new(rect.min.x + 14.0, rect.max.x - 14.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 34 })));
+                p.hline(egui::Rangef::new(rect.min.x + 14.0, rect.max.x - 14.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v647_toast_top_hl_u8(dark))));
                 // 左侧语义色条（光晕 + 核心，随高度内缩）
                 let bar_halo = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 7.0), Vec2::new(7.0, h - 14.0));
                 p.rect_filled(bar_halo, CornerRadius::same(3), pt::a(tint, 0.20));
@@ -13426,6 +13426,27 @@ fn v646_surface_ink_wash_f(dark: bool) -> f32 {
     if dark { 0.035_f32 } else { 0.02_f32 }
 }
 
+/// v0.2.647：顶栏顶部受光白线 alpha（f32，作为 `pt::a(Color32::WHITE, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.05 / 浅色 0.70 常量（无缓动），按旧内联 `if dark { 0.05 } else { 0.70 }` 逐位一致
+/// （to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3f33_3333）。入参仅 bool，无非有限输入。
+fn v647_topbar_hl_a(dark: bool) -> f32 {
+    if dark { 0.05_f32 } else { 0.70_f32 }
+}
+
+/// v0.2.647：接口胶囊在线光点中层 alpha（f32，作为 `pt::a(g5, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.24 / 浅色 0.20 常量（无缓动），按旧内联 `if dark { 0.24 } else { 0.20 }` 逐位一致
+/// （to_bits：dark=true → 0x3e75_c28f；dark=false → 0x3e4c_cccd）。入参仅 bool，无非有限输入。
+fn v647_pill_online_mid_a(dark: bool) -> f32 {
+    if dark { 0.24_f32 } else { 0.20_f32 }
+}
+
+/// v0.2.647：浮层提示顶部受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 18 / 浅色 34 常量（无缓动），按旧内联 `if dark { 18 } else { 34 }` 逐值一致
+/// （u8：dark=true → 18 / 0x12；dark=false → 34 / 0x22）。入参仅 bool，无非有限输入。
+fn v647_toast_top_hl_u8(dark: bool) -> u8 {
+    if dark { 18 } else { 34 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17155,5 +17176,85 @@ mod tests {
         assert!(v646_surface_ink_wash_f(false).is_finite());
         assert!(v646_surface_ink_wash_f(true) >= 0.0 && v646_surface_ink_wash_f(true) <= 1.0);
         assert!(v646_surface_ink_wash_f(false) >= 0.0 && v646_surface_ink_wash_f(false) <= 1.0);
+    }
+
+    #[test]
+    fn v647_topbar_hl_a_branches() {
+        use super::v647_topbar_hl_a;
+        // 深色 0.05 / 浅色 0.70，与旧内联 if dark { 0.05 } else { 0.70 } 逐位一致（to_bits）。
+        assert_eq!(v647_topbar_hl_a(true).to_bits(), 0x3d4c_cccd);
+        assert_eq!(v647_topbar_hl_a(false).to_bits(), 0x3f33_3333);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.05_f32 } else { 0.70_f32 };
+            assert_eq!(v647_topbar_hl_a(dark).to_bits(), old.to_bits());
+        }
+        // 深 / 浅两值区间同时覆盖（教训 182）：min 0.05 .. max 0.70。
+        let lo = v647_topbar_hl_a(true).min(v647_topbar_hl_a(false));
+        let hi = v647_topbar_hl_a(true).max(v647_topbar_hl_a(false));
+        assert!(lo == 0.05_f32 && hi == 0.70_f32);
+        for &dark in &[true, false] {
+            let v = v647_topbar_hl_a(dark);
+            assert!(v >= lo && v <= hi && v.is_finite());
+            assert!(v >= 0.0 && v <= 1.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v647_topbar_hl_a(true).to_bits(), 0x3d4c_cccd);
+            assert_eq!(v647_topbar_hl_a(false).to_bits(), 0x3f33_3333);
+        }
+    }
+
+    #[test]
+    fn v647_pill_online_mid_a_branches() {
+        use super::v647_pill_online_mid_a;
+        // 深色 0.24 / 浅色 0.20，与旧内联 if dark { 0.24 } else { 0.20 } 逐位一致（to_bits）。
+        assert_eq!(v647_pill_online_mid_a(true).to_bits(), 0x3e75_c28f);
+        assert_eq!(v647_pill_online_mid_a(false).to_bits(), 0x3e4c_cccd);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.24_f32 } else { 0.20_f32 };
+            assert_eq!(v647_pill_online_mid_a(dark).to_bits(), old.to_bits());
+        }
+        // 深 / 浅两值区间同时覆盖（教训 182）：min 0.20 .. max 0.24。
+        let lo = v647_pill_online_mid_a(true).min(v647_pill_online_mid_a(false));
+        let hi = v647_pill_online_mid_a(true).max(v647_pill_online_mid_a(false));
+        assert!(lo == 0.20_f32 && hi == 0.24_f32);
+        for &dark in &[true, false] {
+            let v = v647_pill_online_mid_a(dark);
+            assert!(v >= lo && v <= hi && v.is_finite());
+            assert!(v >= 0.0 && v <= 1.0);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v647_pill_online_mid_a(true).to_bits(), 0x3e75_c28f);
+            assert_eq!(v647_pill_online_mid_a(false).to_bits(), 0x3e4c_cccd);
+        }
+    }
+
+    #[test]
+    fn v647_toast_top_hl_u8_branches() {
+        use super::v647_toast_top_hl_u8;
+        // 深色 18 / 浅色 34（u8），与旧内联 if dark { 18 } else { 34 } 逐值一致。
+        assert_eq!(v647_toast_top_hl_u8(true), 18);
+        assert_eq!(v647_toast_top_hl_u8(false), 34);
+        assert_eq!(v647_toast_top_hl_u8(true), 0x12);
+        assert_eq!(v647_toast_top_hl_u8(false), 0x22);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 18 } else { 34 };
+            assert_eq!(v647_toast_top_hl_u8(dark), old);
+        }
+        // 深 / 浅两值范围同时覆盖：min 18 .. max 34。
+        let lo = v647_toast_top_hl_u8(true).min(v647_toast_top_hl_u8(false));
+        let hi = v647_toast_top_hl_u8(true).max(v647_toast_top_hl_u8(false));
+        assert!(lo == 18 && hi == 34);
+        for &dark in &[true, false] {
+            let v = v647_toast_top_hl_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v647_toast_top_hl_u8(true), 18);
+            assert_eq!(v647_toast_top_hl_u8(false), 34);
+        }
+        assert!(v647_toast_top_hl_u8(false) > v647_toast_top_hl_u8(true));
     }
 }
