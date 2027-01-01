@@ -267,6 +267,14 @@ pub fn parse_ccswitch_uri(uri: &str) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("ccswitch JSON 无效: {e}"))
 }
 
+/// v0.2.651：`patch_json_file` 读到的 `storage.json` 文本是否为空/纯空白 ——
+/// 把旧内联条件 `raw.trim().is_empty()` 抽成纯函数。返回 `true` 表示内容空白、
+/// 应从空 JSON 对象起步；调用点：`patch_json_file` 内 `if v651_patch_raw_blank(&raw)`。
+/// 常规非空 JSON 与原式逐位一致；含 BOM/全角空格等不属 ASCII 空白的情况也保持同口径。
+pub fn v651_patch_raw_blank(raw: &str) -> bool {
+    raw.trim().is_empty()
+}
+
 fn patch_json_file<F>(path: &Path, f: F) -> Result<(), String>
 where
     F: FnOnce(&mut serde_json::Map<String, Value>),
@@ -277,7 +285,7 @@ where
     let mut val = if path.is_file() {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("读取 {} 失败（已放弃写入）: {e}", path.display()))?;
-        if raw.trim().is_empty() {
+        if v651_patch_raw_blank(&raw) {
             json!({})
         } else {
             serde_json::from_str::<Value>(&raw)
@@ -807,5 +815,41 @@ sk-proj-abcdef1234567890";
         for sample in ["https://x.example.com/v1", "https://x.example.com/v1 ", "abc", "a.b?c=1&d=2", "https://x/中文、"] {
             assert_eq!(v596_trim_url_tail(sample), legacy(sample), "sample={sample:?}");
         }
+    }
+
+    // ---------- v0.2.651：storage.json 文本空白判据抽成纯函数 v651_patch_raw_blank ----------
+
+    #[test]
+    fn v651_patch_raw_blank_matches_inline_and_edges() {
+        use super::v651_patch_raw_blank;
+        // 空串 / 纯空白（空格、制表、换行、回车及其混排）判为空白。
+        assert!(v651_patch_raw_blank(""));
+        assert!(v651_patch_raw_blank(" "));
+        assert!(v651_patch_raw_blank("   "));
+        assert!(v651_patch_raw_blank("\t"));
+        assert!(v651_patch_raw_blank("\n"));
+        assert!(v651_patch_raw_blank("\r\n\t  "));
+        // 常规 JSON 文本不空白（含短对象、嵌套、带首尾空白包裹的对象）。
+        assert!(!v651_patch_raw_blank("{}"));
+        assert!(!v651_patch_raw_blank("{\"a\":1}"));
+        assert!(!v651_patch_raw_blank("  {\"a\":1}  "));
+        assert!(!v651_patch_raw_blank("[1,2,3]"));
+        // Unicode 空白：trim 按 Unicode White_Space 判定，全角空格 U+3000 属于空白。
+        assert!(v651_patch_raw_blank("\u{3000}"));
+        assert!(v651_patch_raw_blank(" \u{3000}\t "));
+        // BOM U+FEFF 不是 trim 认可的空白：仅 BOM 的串不视为空白（与旧内联式一致）。
+        assert!(!v651_patch_raw_blank("\u{feff}"));
+        assert!(!v651_patch_raw_blank("\u{feff}{}"));
+        // 与旧内联式 `raw.trim().is_empty()` 逐项一致（回归对照）。
+        let samples = [
+            "", " ", "   ", "\t\r\n", "{}", " {\"x\": 1} ", "[", "\u{3000}", "\u{feff}",
+            "\u{feff} ", "a", "a b", "\n{}\n", "中文", "  中文  ",
+        ];
+        for sample in samples {
+            let old = sample.trim().is_empty();
+            assert_eq!(v651_patch_raw_blank(sample), old, "sample={sample:?}");
+        }
+        // 多字节空白逐字符覆盖：NBSP U+00A0 在 Rust trim 中属空白。
+        assert!(v651_patch_raw_blank("\u{00a0}"));
     }
 }

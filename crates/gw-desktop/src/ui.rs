@@ -3674,7 +3674,7 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
         8,
         [(
             pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.05 }),
-            Stroke::new(1.0, pt::a(col.border, if col.dark { 0.72 } else { 0.62 })),
+            Stroke::new(1.0, pt::a(col.border, v651_disabled_btn_ring_a(col.dark))),
         ); 3],
         |ui| {
             ui.add(
@@ -10862,7 +10862,7 @@ impl NativeApp {
             let rt_tone = if rt_unloaded_tb { col.muted } else if jbool(&status, "worker_alive") { col.ok() } else { col.warn() };
             // v0.2.456：运行时 / worker 徽章重做——光晕圆点 + 语义淡底 + 细描边 + 微投影 + 顶部高光。
             let rt_frame = egui::Frame::new()
-                .fill(pt::a(rt_tone, if col.dark { 0.14 } else { 0.09 }))
+                .fill(pt::a(rt_tone, v651_rt_badge_fill_a(col.dark)))
                 .stroke(Stroke::new(
                     1.0,
                     // v0.2.518：修复 pt::mix 丢 alpha —— 先在不透明 rt_tone 上混 border，再按主题赋 0.42 / 0.32 透明度。
@@ -10884,7 +10884,7 @@ impl NativeApp {
                         let dp = ui.painter();
                         dp.circle_filled(dc, 3.5, pt::a(rt_tone, if col.dark { 0.22 } else { 0.16 }));
                         dp.circle_filled(dc, 2.0, rt_tone);
-                        dp.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.65, Color32::from_white_alpha(if col.dark { 100 } else { 170 }));
+                        dp.circle_filled(Pos2::new(dc.x - 0.55, dc.y - 0.55), 0.65, Color32::from_white_alpha(v651_rt_badge_glint_u8(col.dark)));
                         // v0.2.534：插件数据尚未加载时徽章文案改「加载中…」，不再拼出「- · worker 未启动」的假状态。
                         let rt_txt = if rt_unloaded_tb {
                             "运行时 worker 加载中…".to_string()
@@ -13508,6 +13508,27 @@ fn v650_login_chip_ring_a(dark: bool) -> f32 {
 /// （u8：dark=true → 28 / 0x1c；dark=false → 100 / 0x64）。入参仅 bool，无非有限输入。
 fn v650_seg_track_bot_hl_u8(dark: bool) -> u8 {
     if dark { 28 } else { 100 }
+}
+
+/// v0.2.651：主按钮禁用态玻璃描边 alpha（f32，作为 `pt::a(col.border, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.72 / 浅色 0.62 常量（无缓动），按旧内联 if col.dark { 0.72 } else { 0.62 } 逐位一致
+/// （to_bits：dark=true → 0x3f38_51ec；dark=false → 0x3f1e_b852）。入参仅 bool，无非有限输入。
+fn v651_disabled_btn_ring_a(dark: bool) -> f32 {
+    if dark { 0.72_f32 } else { 0.62_f32 }
+}
+
+/// v0.2.651：运行时 / worker 徽章淡染底 alpha（f32，作为 `pt::a(rt_tone, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.14 / 浅色 0.09 常量（无缓动），按旧内联 if col.dark { 0.14 } else { 0.09 } 逐位一致
+/// （to_bits：dark=true → 0x3e0f_5c29；dark=false → 0x3db8_51ec）。入参仅 bool，无非有限输入。
+fn v651_rt_badge_fill_a(dark: bool) -> f32 {
+    if dark { 0.14_f32 } else { 0.09_f32 }
+}
+
+/// v0.2.651：运行时 / worker 徽章圆点玻璃高光点 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 100 / 浅色 170 常量（无缓动），按旧内联 if col.dark { 100 } else { 170 } 逐值一致
+/// （u8：dark=true → 100 / 0x64；dark=false → 170 / 0xaa）。入参仅 bool，无非有限输入。
+fn v651_rt_badge_glint_u8(dark: bool) -> u8 {
+    if dark { 100 } else { 170 }
 }
 
 #[cfg(test)]
@@ -17548,5 +17569,81 @@ mod tests {
             assert_eq!(v650_seg_track_bot_hl_u8(false), 100);
         }
         assert!(v650_seg_track_bot_hl_u8(true) != v650_seg_track_bot_hl_u8(false));
+    }
+
+    #[test]
+    fn v651_disabled_btn_ring_a_branches() {
+        use super::v651_disabled_btn_ring_a;
+        assert_eq!(v651_disabled_btn_ring_a(true).to_bits(), 0x3f38_51ec);
+        assert_eq!(v651_disabled_btn_ring_a(false).to_bits(), 0x3f1e_b852);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.72 } else { 0.62 };
+            assert_eq!(v651_disabled_btn_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v651_disabled_btn_ring_a(true).min(v651_disabled_btn_ring_a(false));
+        let hi = v651_disabled_btn_ring_a(true).max(v651_disabled_btn_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v651_disabled_btn_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v651_disabled_btn_ring_a(true).to_bits(), 0x3f38_51ec);
+            assert_eq!(v651_disabled_btn_ring_a(false).to_bits(), 0x3f1e_b852);
+        }
+        assert!(v651_disabled_btn_ring_a(true).to_bits() != v651_disabled_btn_ring_a(false).to_bits());
+    }
+
+    #[test]
+    fn v651_rt_badge_fill_a_branches() {
+        use super::v651_rt_badge_fill_a;
+        assert_eq!(v651_rt_badge_fill_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v651_rt_badge_fill_a(false).to_bits(), 0x3db8_51ec);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.14 } else { 0.09 };
+            assert_eq!(v651_rt_badge_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v651_rt_badge_fill_a(true).min(v651_rt_badge_fill_a(false));
+        let hi = v651_rt_badge_fill_a(true).max(v651_rt_badge_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v651_rt_badge_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v651_rt_badge_fill_a(true).to_bits(), 0x3e0f_5c29);
+            assert_eq!(v651_rt_badge_fill_a(false).to_bits(), 0x3db8_51ec);
+        }
+        assert!(v651_rt_badge_fill_a(true).to_bits() != v651_rt_badge_fill_a(false).to_bits());
+    }
+
+    #[test]
+    fn v651_rt_badge_glint_u8_branches() {
+        use super::v651_rt_badge_glint_u8;
+        assert_eq!(v651_rt_badge_glint_u8(true), 100);
+        assert_eq!(v651_rt_badge_glint_u8(false), 170);
+        assert_eq!(v651_rt_badge_glint_u8(true), 0x64);
+        assert_eq!(v651_rt_badge_glint_u8(false), 0xaa);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 100 } else { 170 };
+            assert_eq!(v651_rt_badge_glint_u8(dark), old);
+        }
+        let lo = v651_rt_badge_glint_u8(true).min(v651_rt_badge_glint_u8(false));
+        let hi = v651_rt_badge_glint_u8(true).max(v651_rt_badge_glint_u8(false));
+        assert!(lo == 100 && hi == 170 && hi <= 255);
+        for &dark in &[true, false] {
+            let v = v651_rt_badge_glint_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v651_rt_badge_glint_u8(true), 100);
+            assert_eq!(v651_rt_badge_glint_u8(false), 170);
+        }
+        assert!(v651_rt_badge_glint_u8(true) != v651_rt_badge_glint_u8(false));
     }
 }

@@ -2116,7 +2116,7 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             let cr = CornerRadius::same((bar_h * 0.5).round() as u8);
             let ext = if is_max { if dark { 0.10 } else { 0.06 } } else { 0.0 };
             let c_start = pt::mix(r.color, col.surface, if dark { 0.30 - ext } else { 0.22 - ext * 0.6 });
-            let c_end = pt::mix(r.color, Color32::WHITE, if dark { 0.26 } else { 0.06 });
+            let c_end = pt::mix(r.color, Color32::WHITE, v651_vbar_cap_mix_k(dark));
             let g0 = if dimmed { 0.32 } else if is_max { if dark { 0.52 } else { 0.32 } } else if dark { 0.40 } else { 0.24 };
             pt::glow(p, fr, cr.nw, r.color, g0, if is_hov { 9 } else if is_max { 8 } else { 6 });
             // 圆角胶囊底 + 内嵌竖向渐变（左右留 1px 纯色端帽，保证圆角不被渐变直角顶出）
@@ -2775,7 +2775,7 @@ pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize
                     let bg = pt::mix(col.elevated, base_c, v637_vbar_pill_mix_k(dark));
                     pt::glow(p, pill, 6, base_c, v639_pill_glow_a(dark), 7);
                     fill_box(p, pill, CornerRadius::same(6), bg);
-                    p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0, pt::a(base_c, if dark { 0.54 } else { 0.44 })), StrokeKind::Inside);
+                    p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0, pt::a(base_c, v651_vbar_pill_peak_edge_a(dark))), StrokeKind::Inside);
                     pt::top_hl(p, pill, 6, dark, 0.85);
                     // v0.2.541：极窄 rect（宽 60–70px，pill_w 下限 12px，标签预算 pill_w − 6 = 8–12px < 21px）下 fit_text 保底「单字 + …」约 21px 仍会越出胶囊左右缘 →
                     // 截断结果按实测宽复检，仍超预算则省略标签（胶囊底 / 光点保留）；常规宽度（截断结果放得下）像素不变。
@@ -4195,7 +4195,7 @@ fn line_chart2_impl(
     area_gradient(p, &fl_curve, plot.max.y, pt::a(flc, if dark { 0.16 } else { 0.09 }), if dark { mid_k } else { 0.20 });
     area_gradient(p, &ok_curve, plot.max.y, pt::a(okc, v641_vbar_peak_glow_a(dark)), mid_k);
     // 底部基线：重申语义色渐隐线
-    area_base_line(p, plot.min.x, plot.max.x, plot.max.y, okc, if dark { 0.40 } else { 0.28 });
+    area_base_line(p, plot.min.x, plot.max.x, plot.max.y, okc, v651_area_base_a(dark));
     // 参考层：P95 水平虚线 + 峰值桶垂直虚线（summary 提供时）
     if let Some(s) = sum {
         let show_tag = plot.width() >= 130.0 && plot.height() >= 54.0;
@@ -4300,7 +4300,7 @@ fn line_chart2_impl(
     }
     if let Some(last) = flr.last() {
         if clean(fail[n - 1]) > 0.0 {
-            p.circle_filled(*last, 6.0, pt::a(flc, if dark { 0.20 } else { 0.14 }));
+            p.circle_filled(*last, 6.0, pt::a(flc, v651_area_end_dot_glow_a(dark)));
             p.circle_filled(*last, 3.0, flc);
             p.circle_filled(*last, 1.2, Color32::WHITE);
         }
@@ -4535,7 +4535,7 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
         }
     };
     ring(1.16, 1.22, if dark { 0.22 } else { 0.18 }, 6.5, 5.0);
-    ring(0.72, 0.68, if dark { 0.14 } else { 0.12 }, 3.5, 4.5);
+    ring(0.72, 0.68, v651_empty_inner_ring_a(dark), 3.5, 4.5);
     // 椭圆轨道上的两枚微弱节点光点
     // v0.2.534：极窄 / 极矮容器（rx < 40 或 ry < 20）固定半径 4.0 的外晕会越出 rect → 光点半径随 min(rx × 0.10, ry × 0.20) 收缩（夹在 1.0–4.0）；
     // 常规尺寸（rx ≥ 40 且 ry ≥ 20）仍为 4.0 / 1.8，像素不变。
@@ -4543,7 +4543,7 @@ fn empty_backdrop(p: &Painter, rect: Rect, col: &Colors, cy: f32) {
     for (ang, r) in [(-0.5f32, (1.16f32, 1.22f32)), (2.35, (1.16, 1.22))] {
         let q = Pos2::new(c.x + rx * r.0 * ang.cos(), c.y + ry * r.1 * ang.sin());
         p.circle_filled(q, node_r, pt::a(col.accent, if dark { 0.14 } else { 0.10 }));
-        p.circle_filled(q, node_r * 0.45, pt::a(col.accent, if dark { 0.55 } else { 0.45 }));
+        p.circle_filled(q, node_r * 0.45, pt::a(col.accent, v651_empty_node_core_a(dark)));
     }
 }
 
@@ -6315,6 +6315,48 @@ fn v650_line_area_base_a(dark: bool) -> f32 {
 /// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
 fn v650_line_peak_mix_k(dark: bool) -> f32 {
     if dark { 0.2f32 } else { 0.05f32 }
+}
+/// v0.2.651：柱状图（vbar）柱端帽向白色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.06（0x3d75_c28f），与旧内联 `if dark { 0.26 } else { 0.06 }` 逐位一致；
+/// 调用点：柱状图（vbar）柱端帽向白色混色 1 处；测试名：v651_vbar_cap_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v651_vbar_cap_mix_k(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.06f32 }
+}
+/// v0.2.651：柱状图（vbar）峰值读数胶囊描边透明度（纯逻辑，便于单测）——
+/// 深色恒 0.54（0x3f0a_3d71）、浅色恒 0.44（0x3ee1_47ae），与旧内联 `if dark { 0.54 } else { 0.44 }` 逐位一致；
+/// 调用点：柱状图（vbar）峰值读数胶囊描边 1 处；测试名：v651_vbar_pill_peak_edge_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v651_vbar_pill_peak_edge_a(dark: bool) -> f32 {
+    if dark { 0.54f32 } else { 0.44f32 }
+}
+/// v0.2.651：成功率面积图底部基线渐隐线透明度（纯逻辑，便于单测）——
+/// 深色恒 0.40（0x3ecc_cccd）、浅色恒 0.28（0x3e8f_5c29），与旧内联 `if dark { 0.40 } else { 0.28 }` 逐位一致；
+/// 调用点：成功率面积图底部基线渐隐线 1 处；测试名：v651_area_base_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v651_area_base_a(dark: bool) -> f32 {
+    if dark { 0.40f32 } else { 0.28f32 }
+}
+/// v0.2.651：失败率面积图末端圆点外晕透明度（纯逻辑，便于单测）——
+/// 深色恒 0.20（0x3e4c_cccd）、浅色恒 0.14（0x3e0f_5c29），与旧内联 `if dark { 0.20 } else { 0.14 }` 逐位一致；
+/// 调用点：失败率面积图末端圆点外晕 1 处；测试名：v651_area_end_dot_glow_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v651_area_end_dot_glow_a(dark: bool) -> f32 {
+    if dark { 0.20f32 } else { 0.14f32 }
+}
+/// v0.2.651：空态虚线椭圆内圈描边透明度（纯逻辑，便于单测）——
+/// 深色恒 0.14（0x3e0f_5c29）、浅色恒 0.12（0x3df5_c28f），与旧内联 `if dark { 0.14 } else { 0.12 }` 逐位一致；
+/// 调用点：空态虚线椭圆内圈描边 1 处；测试名：v651_empty_inner_ring_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v651_empty_inner_ring_a(dark: bool) -> f32 {
+    if dark { 0.14f32 } else { 0.12f32 }
+}
+/// v0.2.651：空态椭圆轨道节点光点芯部透明度（纯逻辑，便于单测）——
+/// 深色恒 0.55（0x3f0c_cccd）、浅色恒 0.45（0x3ee6_6666），与旧内联 `if dark { 0.55 } else { 0.45 }` 逐位一致；
+/// 调用点：空态椭圆轨道节点光点芯部 1 处；测试名：v651_empty_node_core_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v651_empty_node_core_a(dark: bool) -> f32 {
+    if dark { 0.55f32 } else { 0.45f32 }
 }
 /// 极简空态：淡网格 + 虚线椭圆光圈 + 居中玻璃提示胶囊 + 信标点。
 pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
@@ -12090,5 +12132,143 @@ mod tests {
             assert_eq!(v650_line_peak_mix_k(false).to_bits(), 0x3d4c_cccd);
         }
         assert_eq!(v650_line_peak_mix_k(false), 0.05f32);
+    }
+    // ---- v0.2.651：旧内联深浅常量 抽离 v651_vbar_cap_mix_k ----
+    #[test]
+    fn v651_vbar_cap_mix_k_branches() {
+        use super::v651_vbar_cap_mix_k;
+        // v651_vbar_cap_mix_k：旧内联 `if dark { 0.26 } else { 0.06 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.06（0x3d75_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v651_vbar_cap_mix_k(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v651_vbar_cap_mix_k(false).to_bits(), 0x3d75_c28f);
+        assert!(v651_vbar_cap_mix_k(true).is_finite());
+        assert!(v651_vbar_cap_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v651_vbar_cap_mix_k(dark);
+            assert!(got >= 0.06f32 && got <= 0.26f32);
+            let old: f32 = if dark { 0.26 } else { 0.06 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v651_vbar_cap_mix_k(dark).to_bits(), v651_vbar_cap_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v651_vbar_cap_mix_k(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v651_vbar_cap_mix_k(false).to_bits(), 0x3d75_c28f);
+        }
+        assert!(v651_vbar_cap_mix_k(true).to_bits() != v651_vbar_cap_mix_k(false).to_bits());
+    }
+    // ---- v0.2.651：旧内联深浅常量 抽离 v651_vbar_pill_peak_edge_a ----
+    #[test]
+    fn v651_vbar_pill_peak_edge_a_branches() {
+        use super::v651_vbar_pill_peak_edge_a;
+        // v651_vbar_pill_peak_edge_a：旧内联 `if dark { 0.54 } else { 0.44 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.54（0x3f0a_3d71）、浅色恒 0.44（0x3ee1_47ae）；无浮点输入、无退化分支。
+        assert_eq!(v651_vbar_pill_peak_edge_a(true).to_bits(), 0x3f0a_3d71);
+        assert_eq!(v651_vbar_pill_peak_edge_a(false).to_bits(), 0x3ee1_47ae);
+        assert!(v651_vbar_pill_peak_edge_a(true).is_finite());
+        assert!(v651_vbar_pill_peak_edge_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v651_vbar_pill_peak_edge_a(dark);
+            assert!(got >= 0.44f32 && got <= 0.54f32);
+            let old: f32 = if dark { 0.54 } else { 0.44 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v651_vbar_pill_peak_edge_a(dark).to_bits(), v651_vbar_pill_peak_edge_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v651_vbar_pill_peak_edge_a(true).to_bits(), 0x3f0a_3d71);
+            assert_eq!(v651_vbar_pill_peak_edge_a(false).to_bits(), 0x3ee1_47ae);
+        }
+        assert!(v651_vbar_pill_peak_edge_a(true).to_bits() != v651_vbar_pill_peak_edge_a(false).to_bits());
+    }
+    // ---- v0.2.651：旧内联深浅常量 抽离 v651_area_base_a ----
+    #[test]
+    fn v651_area_base_a_branches() {
+        use super::v651_area_base_a;
+        // v651_area_base_a：旧内联 `if dark { 0.40 } else { 0.28 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.40（0x3ecc_cccd）、浅色恒 0.28（0x3e8f_5c29）；无浮点输入、无退化分支。
+        assert_eq!(v651_area_base_a(true).to_bits(), 0x3ecc_cccd);
+        assert_eq!(v651_area_base_a(false).to_bits(), 0x3e8f_5c29);
+        assert!(v651_area_base_a(true).is_finite());
+        assert!(v651_area_base_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v651_area_base_a(dark);
+            assert!(got >= 0.28f32 && got <= 0.4f32);
+            let old: f32 = if dark { 0.40 } else { 0.28 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v651_area_base_a(dark).to_bits(), v651_area_base_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v651_area_base_a(true).to_bits(), 0x3ecc_cccd);
+            assert_eq!(v651_area_base_a(false).to_bits(), 0x3e8f_5c29);
+        }
+        assert!(v651_area_base_a(true).to_bits() != v651_area_base_a(false).to_bits());
+    }
+    // ---- v0.2.651：旧内联深浅常量 抽离 v651_area_end_dot_glow_a ----
+    #[test]
+    fn v651_area_end_dot_glow_a_branches() {
+        use super::v651_area_end_dot_glow_a;
+        // v651_area_end_dot_glow_a：旧内联 `if dark { 0.20 } else { 0.14 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.20（0x3e4c_cccd）、浅色恒 0.14（0x3e0f_5c29）；无浮点输入、无退化分支。
+        assert_eq!(v651_area_end_dot_glow_a(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v651_area_end_dot_glow_a(false).to_bits(), 0x3e0f_5c29);
+        assert!(v651_area_end_dot_glow_a(true).is_finite());
+        assert!(v651_area_end_dot_glow_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v651_area_end_dot_glow_a(dark);
+            assert!(got >= 0.14f32 && got <= 0.2f32);
+            let old: f32 = if dark { 0.20 } else { 0.14 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v651_area_end_dot_glow_a(dark).to_bits(), v651_area_end_dot_glow_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v651_area_end_dot_glow_a(true).to_bits(), 0x3e4c_cccd);
+            assert_eq!(v651_area_end_dot_glow_a(false).to_bits(), 0x3e0f_5c29);
+        }
+        assert!(v651_area_end_dot_glow_a(true).to_bits() != v651_area_end_dot_glow_a(false).to_bits());
+    }
+    // ---- v0.2.651：旧内联深浅常量 抽离 v651_empty_inner_ring_a ----
+    #[test]
+    fn v651_empty_inner_ring_a_branches() {
+        use super::v651_empty_inner_ring_a;
+        // v651_empty_inner_ring_a：旧内联 `if dark { 0.14 } else { 0.12 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.14（0x3e0f_5c29）、浅色恒 0.12（0x3df5_c28f）；无浮点输入、无退化分支。
+        assert_eq!(v651_empty_inner_ring_a(true).to_bits(), 0x3e0f_5c29);
+        assert_eq!(v651_empty_inner_ring_a(false).to_bits(), 0x3df5_c28f);
+        assert!(v651_empty_inner_ring_a(true).is_finite());
+        assert!(v651_empty_inner_ring_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v651_empty_inner_ring_a(dark);
+            assert!(got >= 0.12f32 && got <= 0.14f32);
+            let old: f32 = if dark { 0.14 } else { 0.12 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v651_empty_inner_ring_a(dark).to_bits(), v651_empty_inner_ring_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v651_empty_inner_ring_a(true).to_bits(), 0x3e0f_5c29);
+            assert_eq!(v651_empty_inner_ring_a(false).to_bits(), 0x3df5_c28f);
+        }
+        assert!(v651_empty_inner_ring_a(true).to_bits() != v651_empty_inner_ring_a(false).to_bits());
+    }
+    // ---- v0.2.651：旧内联深浅常量 抽离 v651_empty_node_core_a ----
+    #[test]
+    fn v651_empty_node_core_a_branches() {
+        use super::v651_empty_node_core_a;
+        // v651_empty_node_core_a：旧内联 `if dark { 0.55 } else { 0.45 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.55（0x3f0c_cccd）、浅色恒 0.45（0x3ee6_6666）；无浮点输入、无退化分支。
+        assert_eq!(v651_empty_node_core_a(true).to_bits(), 0x3f0c_cccd);
+        assert_eq!(v651_empty_node_core_a(false).to_bits(), 0x3ee6_6666);
+        assert!(v651_empty_node_core_a(true).is_finite());
+        assert!(v651_empty_node_core_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v651_empty_node_core_a(dark);
+            assert!(got >= 0.45f32 && got <= 0.55f32);
+            let old: f32 = if dark { 0.55 } else { 0.45 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v651_empty_node_core_a(dark).to_bits(), v651_empty_node_core_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v651_empty_node_core_a(true).to_bits(), 0x3f0c_cccd);
+            assert_eq!(v651_empty_node_core_a(false).to_bits(), 0x3ee6_6666);
+        }
+        assert!(v651_empty_node_core_a(true).to_bits() != v651_empty_node_core_a(false).to_bits());
     }
 }

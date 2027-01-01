@@ -319,9 +319,18 @@ fn seal(plain: &[u8]) -> Option<Vec<u8>> {
     aes_seal(plain)
 }
 
+/// v0.2.651：`unseal` 的密文头最短长度门槛 —— 把旧内联条件
+/// `raw.len() < 6 || &raw[..4] != MAGIC` 里的长度判据抽成纯函数。
+/// 返回 `true` 表示旧条件「过短（或不足 4 字节 MAGIC）」成立；
+/// 调用点：`unseal` 开头 `if v651_unseal_too_short(raw) || &raw[..4] != MAGIC`。
+/// 常规 >= 6 字节密文与原式逐位一致；< 6 返回 true 直接不猜。
+pub fn v651_unseal_too_short(raw: &[u8]) -> bool {
+    raw.len() < 6
+}
+
 /// 解密：按文件头选择后端。
 fn unseal(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 6 || &raw[..4] != MAGIC {
+    if v651_unseal_too_short(raw) || &raw[..4] != MAGIC {
         return None;
     }
     match raw[4] {
@@ -668,5 +677,31 @@ mod tests {
         assert_eq!(mask_hint("abc"), "***");
         assert_eq!(mask_hint("abcdef"), "ab**ef");
         assert_eq!(mask_hint("abcdefghijklmnop"), "ab********op");
+    }
+
+    // ---------- v0.2.651：unseal 最短头长度门槛抽成纯函数 v651_unseal_too_short ----------
+
+    #[test]
+    fn v651_unseal_too_short_matches_inline_and_edges() {
+        use super::v651_unseal_too_short;
+        // 手算：长度 < 6 才视为过短（含 0 / 1 / 4 / 5 字节残文件）。
+        assert!(v651_unseal_too_short(&[]));
+        assert!(v651_unseal_too_short(&[0u8]));
+        assert!(v651_unseal_too_short(b"GWVB"));
+        assert!(v651_unseal_too_short(&[0u8, 1, 2, 3, 4]));
+        // 长度 6 起不算过短（后续由 MAGIC / 后端字节决定）。
+        assert!(!v651_unseal_too_short(&[0u8, 1, 2, 3, 4, 5]));
+        assert!(!v651_unseal_too_short(&[7u8; 6]));
+        assert!(!v651_unseal_too_short(&[7u8; 64]));
+        // 与旧内联式 `raw.len() < 6` 逐长度一致（0..=40）。
+        for n in 0usize..=40 {
+            let raw = vec![0u8; n];
+            let old = raw.len() < 6;
+            assert_eq!(v651_unseal_too_short(&raw), old, "n={n}");
+        }
+        // 退化边界：极长切片仍按纯比较返回 false。
+        assert!(!v651_unseal_too_short(&[0u8; 1025]));
+        // 与常量 NONCE_LEN 无冲突（NONCE_LEN = 12 > 6）。
+        assert!(NONCE_LEN > 6);
     }
 }

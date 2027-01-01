@@ -150,7 +150,7 @@ pub(super) fn head(
         let track_fill = pt::mix(col.surface, col.ink, v646_mode_track_mix_f(dark));
         // v0.2.498：轨道内凹（顶部内阴影 + 底部高光）+ 滑动强调色滑块（光晕 / 投影 / 顶部高光），与流量卡 / 健康卡 / 页头预设分段统一。
         // v0.2.551：轨道内凹顶线 / 投影色统一走 col.shadow_ink 语义阴影色（深色近黑 / 浅色 slate）。
-        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(if dark { 71 } else { 26 })));
+        p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.min.y + 1.0, Stroke::new(1.0, col.shadow_ink(v651_head_track_inner_ink_u8(dark))));
         // v0.2.635：模式轨道底缘白高光 alpha 走纯函数 v634_mode_track_hl_a（常量分支逐位一致）。
         p.hline(egui::Rangef::new(track.min.x + 9.0, track.max.x - 9.0), track.max.y - 0.5, Stroke::new(1.0, pt::a(Color32::WHITE, v634_mode_track_hl_a(dark))));
         pt::shadow(p, track, 9, [0, 1], 3, col.shadow_ink(v602_chip_shadow_a(dark)));
@@ -695,7 +695,7 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                 if i < 3 {
                     let mr = Rect::from_center_size(Pos2::new(rx, yy), Vec2::new(18.0, 14.0));
                     let mc = r.color;
-                    pt::shadow(p, mr, 4, [0, 1], 2, pt::a(mc, if dark { 0.30 } else { 0.18 }));
+                    pt::shadow(p, mr, 4, [0, 1], 2, pt::a(mc, v651_rank_badge_shadow_a(dark)));
                     pt::boxed(p, mr, 4, pt::a(mc, v637_fail_icon_fill_a(dark)), Stroke::new(1.0, pt::a(mc, if dark { 0.46 } else { 0.34 })));
                     p.hline(egui::Rangef::new(mr.min.x + 3.0, mr.max.x - 3.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(v645_badge_hl_u8(dark))));
                     p.text(mr.center(), Align2::CENTER_CENTER, format!("{}", i + 1), pt::bold_font(9.6), tone_ink(col, tone_of(r.color)));
@@ -1658,7 +1658,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.518：无启用站点（sites <= 0）时不画进度条，避免 0/0 空轨；脚注徽章仍照常显示。
     if sites > 0.0 && bar_w >= 28.0 && nx + 10.0 < bar_x0 {
         let track = Rect::from_min_size(Pos2::new(bar_x0, fy - 2.5), Vec2::new(bar_w, 5.0));
-        p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.11 } else { 0.075 }));
+        p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, v651_ck_bar_track_mix_f(dark)));
         p.hline(egui::Rangef::new(track.min.x + 3.0, track.max.x - 3.0), track.min.y + 0.5, Stroke::new(1.0, pt::a(col.ink, v632_ck_bar_top_a(dark))));
         // v0.2.515：轨道补细描边，与运维表健康度迷你条 / 输入框内描边同一玻璃语言，浅色下轨道边界更清晰。
         p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, if dark { 0.58 } else { 0.50 })), StrokeKind::Inside);
@@ -3849,6 +3849,27 @@ fn v650_slider_thumb_ring_a(dark: bool) -> f32 {
 /// （u8：dark=true → 60 / 0x3c；dark=false → 120 / 0x78）。入参仅 bool，无非有限输入。
 fn v650_calls_thumb_lit_u8(dark: bool) -> u8 {
     if dark { 60 } else { 120 }
+}
+
+/// v0.2.651：模式轨道内凹顶线墨色阴影 alpha（u8，作为 `col.shadow_ink(...)` 的 alpha 入参，1 处调用）——
+/// 深色 71 / 浅色 26 常量（无缓动），按旧内联 if dark { 71 } else { 26 } 逐值一致
+/// （u8：dark=true → 71 / 0x47；dark=false → 26 / 0x1a）。入参仅 bool，无非有限输入。
+fn v651_head_track_inner_ink_u8(dark: bool) -> u8 {
+    if dark { 71 } else { 26 }
+}
+
+/// v0.2.651：明细行前三名序号徽章语义色落影 alpha（f32，作为 `pt::a(mc, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.30 / 浅色 0.18 常量（无缓动），按旧内联 if dark { 0.30 } else { 0.18 } 逐位一致
+/// （to_bits：dark=true → 0x3e99_999a；dark=false → 0x3e38_51ec）。入参仅 bool，无非有限输入。
+fn v651_rank_badge_shadow_a(dark: bool) -> f32 {
+    if dark { 0.30_f32 } else { 0.18_f32 }
+}
+
+/// v0.2.651：签到今日进度条底轨墨色淡染混比（f32，作为 `pt::mix(col.surface, col.ink, ...)` 的混比入参，1 处调用）——
+/// 深色 0.11 / 浅色 0.075 常量（无缓动），按旧内联 if dark { 0.11 } else { 0.075 } 逐位一致
+/// （to_bits：dark=true → 0x3de1_47ae；dark=false → 0x3d99_999a）。入参仅 bool，无非有限输入。
+fn v651_ck_bar_track_mix_f(dark: bool) -> f32 {
+    if dark { 0.11_f32 } else { 0.075_f32 }
 }
 
 #[cfg(test)]
@@ -7619,5 +7640,81 @@ mod tests {
             assert_eq!(v650_calls_thumb_lit_u8(false), 120);
         }
         assert!(v650_calls_thumb_lit_u8(true) != v650_calls_thumb_lit_u8(false));
+    }
+
+    #[test]
+    fn v651_head_track_inner_ink_u8_branches() {
+        use super::v651_head_track_inner_ink_u8;
+        assert_eq!(v651_head_track_inner_ink_u8(true), 71);
+        assert_eq!(v651_head_track_inner_ink_u8(false), 26);
+        assert_eq!(v651_head_track_inner_ink_u8(true), 0x47);
+        assert_eq!(v651_head_track_inner_ink_u8(false), 0x1a);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 71 } else { 26 };
+            assert_eq!(v651_head_track_inner_ink_u8(dark), old);
+        }
+        let lo = v651_head_track_inner_ink_u8(true).min(v651_head_track_inner_ink_u8(false));
+        let hi = v651_head_track_inner_ink_u8(true).max(v651_head_track_inner_ink_u8(false));
+        assert!(lo == 26 && hi == 71 && hi <= 255);
+        for &dark in &[true, false] {
+            let v = v651_head_track_inner_ink_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v651_head_track_inner_ink_u8(true), 71);
+            assert_eq!(v651_head_track_inner_ink_u8(false), 26);
+        }
+        assert!(v651_head_track_inner_ink_u8(true) != v651_head_track_inner_ink_u8(false));
+    }
+
+    #[test]
+    fn v651_rank_badge_shadow_a_branches() {
+        use super::v651_rank_badge_shadow_a;
+        assert_eq!(v651_rank_badge_shadow_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v651_rank_badge_shadow_a(false).to_bits(), 0x3e38_51ec);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.30 } else { 0.18 };
+            assert_eq!(v651_rank_badge_shadow_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v651_rank_badge_shadow_a(true).min(v651_rank_badge_shadow_a(false));
+        let hi = v651_rank_badge_shadow_a(true).max(v651_rank_badge_shadow_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v651_rank_badge_shadow_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v651_rank_badge_shadow_a(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v651_rank_badge_shadow_a(false).to_bits(), 0x3e38_51ec);
+        }
+        assert!(v651_rank_badge_shadow_a(true).to_bits() != v651_rank_badge_shadow_a(false).to_bits());
+    }
+
+    #[test]
+    fn v651_ck_bar_track_mix_f_branches() {
+        use super::v651_ck_bar_track_mix_f;
+        assert_eq!(v651_ck_bar_track_mix_f(true).to_bits(), 0x3de1_47ae);
+        assert_eq!(v651_ck_bar_track_mix_f(false).to_bits(), 0x3d99_999a);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.11 } else { 0.075 };
+            assert_eq!(v651_ck_bar_track_mix_f(dark).to_bits(), old.to_bits());
+        }
+        let lo = v651_ck_bar_track_mix_f(true).min(v651_ck_bar_track_mix_f(false));
+        let hi = v651_ck_bar_track_mix_f(true).max(v651_ck_bar_track_mix_f(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v651_ck_bar_track_mix_f(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v651_ck_bar_track_mix_f(true).to_bits(), 0x3de1_47ae);
+            assert_eq!(v651_ck_bar_track_mix_f(false).to_bits(), 0x3d99_999a);
+        }
+        assert!(v651_ck_bar_track_mix_f(true).to_bits() != v651_ck_bar_track_mix_f(false).to_bits());
     }
 }

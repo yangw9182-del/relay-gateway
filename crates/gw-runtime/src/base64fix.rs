@@ -315,6 +315,16 @@ fn walk(
     }
 }
 
+/// v0.2.651：`data_url_fix` 的 `data:` 前缀判据 —— 把旧内联条件
+/// `bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"data:")` 抽成纯函数。
+/// 返回 `true` 表示 `inner` 不是（或短于 5 字节而不可能是）`data:` 前缀；
+/// 调用点：`data_url_fix` 内 `if v651_not_data_url_prefix(inner)`。
+/// 大小写无关识别（`DATA:` 也认），非 ASCII 多字节输入按字节长度 < 5 时安全返回 true。
+pub fn v651_not_data_url_prefix(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"data:")
+}
+
 /// `data:` URL 里的 base64 段返回 `(段在 `inner` 里的偏移, 标准形式)`。
 ///
 /// 只认图像字段（`url` / `image_url`）——正文里出现的 `data:` 字样不动。
@@ -325,10 +335,10 @@ fn data_url_fix(key: Option<&[u8]>, inner: &str) -> Option<(usize, String)> {
     // v0.2.539：`data:` 与 `;base64,` 前导按 ASCII 大小写无关识别
     // （`DATA:image/png;BASE64,...` 也是合法的 rfc2397 data URL）。
     // 两段标记长度固定且全为 ASCII，所以偏移仍直接对应原串的字符边界。
-    let bytes = inner.as_bytes();
-    if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"data:") {
+    if v651_not_data_url_prefix(inner) {
         return None;
     }
+    let bytes = inner.as_bytes();
     let rest = &bytes[5..];
     const MARK: &[u8] = b";base64,";
     let at = rest.windows(MARK.len()).position(|w| w.eq_ignore_ascii_case(MARK))?;
@@ -1023,6 +1033,42 @@ mod tests {
                     "run={run} odd={odd}"
                 );
             }
+        }
+    }
+
+    // ---------- v0.2.651：data: 前缀判据抽成纯函数 v651_not_data_url_prefix ----------
+
+    #[test]
+    fn v651_not_data_url_prefix_matches_inline_and_edges() {
+        use super::v651_not_data_url_prefix;
+        // 空串 / 短于 5 字节：一律视为非 data: 前缀（不越界切片）。
+        assert!(v651_not_data_url_prefix(""));
+        assert!(v651_not_data_url_prefix("d"));
+        assert!(v651_not_data_url_prefix("data"));
+        assert!(v651_not_data_url_prefix("dat"));
+        // 恰好 5 字节且大小写无关匹配 "data:" → 不是"非前缀"。
+        assert!(!v651_not_data_url_prefix("data:"));
+        assert!(!v651_not_data_url_prefix("DATA:"));
+        assert!(!v651_not_data_url_prefix("DaTa:"));
+        assert!(!v651_not_data_url_prefix("data:image/png;base64,AAAA"));
+        // 长度 >= 5 但前 5 字节不匹配 → true。
+        assert!(v651_not_data_url_prefix("data;"));
+        assert!(v651_not_data_url_prefix("dat a:"));
+        assert!(v651_not_data_url_prefix("http://x"));
+        assert!(v651_not_data_url_prefix("DATA;"));
+        // 多字节中文（3 字节/字）：长度 < 5 与 >= 5 都不得 panic，且与旧内联一致。
+        assert!(v651_not_data_url_prefix("中"));
+        assert!(v651_not_data_url_prefix("中文"));
+        assert!(v651_not_data_url_prefix("中文数据"));
+        // 与旧内联式 `bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"data:")` 逐项一致。
+        let samples = [
+            "", "d", "data", "data:", "DATA:", "data:x", "xdata:", "http:", "中", "中文",
+            "中data:", "δata:", "data：",
+        ];
+        for sample in samples {
+            let bytes = sample.as_bytes();
+            let old = bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"data:");
+            assert_eq!(v651_not_data_url_prefix(sample), old, "sample={sample:?}");
         }
     }
 }

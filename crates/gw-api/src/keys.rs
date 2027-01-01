@@ -257,6 +257,19 @@ impl KeyStore {
         }
     }
 
+    /// v0.2.651：`create` 里的子 Key 展示名归一 —— 把旧内联表达式
+    /// `if name.trim().is_empty() { "sub-key".to_string() } else { name.trim().to_string() }`
+    /// 抽成纯函数。返回去首尾空白后的名字；空/纯空白回退到 `"sub-key"`。
+    /// 调用点：`KeyStore::create` 内 `let clean_name = v651_clean_subkey_name(&name);`。
+    /// 常规非空名字与原内联式逐字节一致；多字节中文/emoji 按 trim 字符边界处理。
+    pub fn v651_clean_subkey_name(name: &str) -> String {
+        if name.trim().is_empty() {
+            "sub-key".to_string()
+        } else {
+            name.trim().to_string()
+        }
+    }
+
     /// v0.2.585：子 Key 过期时间戳（`now + ttl_hours * 3600`，全饱和）。
     ///
     /// 原内联式：`ttl_hours.filter(|h| *h > 0).map(|h| now.saturating_add(h.saturating_mul(3600)))`。
@@ -277,11 +290,7 @@ impl KeyStore {
         daily_limit: u64,
         ttl_hours: Option<u64>,
     ) -> anyhow::Result<(SubKeyRecord, String)> {
-        let clean_name = if name.trim().is_empty() {
-            "sub-key".to_string()
-        } else {
-            name.trim().to_string()
-        };
+        let clean_name = v651_clean_subkey_name(&name);
         let token = gen_subkey_token(&clean_name);
         let now = now_secs();
         let tail: String = token.chars().rev().take(4).collect::<String>().chars().rev().collect();
@@ -1001,5 +1010,41 @@ mod tests {
         }
         assert_eq!(allowed, 3);
         assert_eq!(denied, 5);
+    }
+
+    // ---------- v0.2.651：子 Key 展示名归一抽成纯函数 v651_clean_subkey_name ----------
+
+    #[test]
+    fn v651_clean_subkey_name_matches_inline_and_edges() {
+        use super::v651_clean_subkey_name;
+        // 空串 / 纯空白回退默认名 "sub-key"。
+        assert_eq!(v651_clean_subkey_name(""), "sub-key");
+        assert_eq!(v651_clean_subkey_name(" "), "sub-key");
+        assert_eq!(v651_clean_subkey_name("\t\r\n"), "sub-key");
+        assert_eq!(v651_clean_subkey_name(" \u{3000} "), "sub-key");
+        // 常规名字去首尾空白后原样保留。
+        assert_eq!(v651_clean_subkey_name("my-key"), "my-key");
+        assert_eq!(v651_clean_subkey_name("  my-key  "), "my-key");
+        assert_eq!(v651_clean_subkey_name("\tkey_1\n"), "key_1");
+        // 中文 / emoji 名字按 trim 字符边界保留完整。
+        assert_eq!(v651_clean_subkey_name(" 密钥甲 "), "密钥甲");
+        assert_eq!(v651_clean_subkey_name("\u{feff}key"), "\u{feff}key");
+        // 与旧内联式逐项一致（回归对照）。
+        let samples = [
+            "", " ", "   ", "\t\n", "a", " a ", "sub-key", " 中文 ", "🔑", " 🔑🔒 ",
+            "a\u{3000}b", "\u{00a0}x\u{00a0}",
+        ];
+        for sample in samples {
+            let old = if sample.trim().is_empty() {
+                "sub-key".to_string()
+            } else {
+                sample.trim().to_string()
+            };
+            assert_eq!(v651_clean_subkey_name(sample), old, "sample={sample:?}");
+        }
+        // 结果字节长度与字符数一致于旧式（纯 ASCII 名字）。
+        assert_eq!(v651_clean_subkey_name("  abc  ").len(), 3);
+        assert_eq!(v651_clean_subkey_name("  abc  ").chars().count(), 3);
+        assert_eq!(v651_clean_subkey_name(" ").len(), "sub-key".len());
     }
 }
