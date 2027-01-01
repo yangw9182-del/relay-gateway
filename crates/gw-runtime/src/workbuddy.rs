@@ -4,6 +4,9 @@
 //!
 //! v0.2.590：SSE 聚合的 `tool_calls[].index` 归一抽成纯函数 `v590_workbuddy_tool_index`：
 //! 缺失 / 非无符号整数 / 超出 usize 范围时回落数组下标，常规 `index` 与旧内联写法逐值一致。
+//!
+//! v0.2.650：授权地址非法字符扫描 `s.chars().any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control())`
+//! 抽成纯函数 `v650_auth_url_has_bad_char`，常规授权地址逐值不变。
 
 use std::path::PathBuf;
 
@@ -207,13 +210,20 @@ pub async fn start_workbuddy_oauth(
     Ok((state, auth_url))
 }
 
+/// v0.2.650：授权地址是否含非法字符（空白 / U+FFFD 替换符 / 控制字符）—— 抽成纯函数。
+/// 与旧内联闭包 `s.chars().any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control())`
+/// 对任意字符串逐字符一致；空串无字符返回 false。
+pub fn v650_auth_url_has_bad_char(s: &str) -> bool {
+    s.chars().any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control())
+}
+
 /// v0.2.634：WorkBuddy 服务端返回的授权地址是否可直接交给系统浏览器打开。
 fn v634_auth_url_ok(u: &str) -> bool {
     let s = u.trim();
     if !(s.starts_with("http://") || s.starts_with("https://")) {
         return false;
     }
-    if s.len() < 12 || s.chars().any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control()) {
+    if s.len() < 12 || v650_auth_url_has_bad_char(s) {
         return false;
     }
     !s.contains("&amp;")
@@ -970,5 +980,63 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         // 缺失文件 + 空路径仍按原错误返回。
         assert!(import_workbuddy_from_paths(&[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.650：授权地址非法字符扫描抽成纯函数 v650_auth_url_has_bad_char ----------
+    #[test]
+    fn v650_auth_url_has_bad_char_matches_inline_and_edges() {
+        use super::v650_auth_url_has_bad_char;
+        // 旧内联闭包对照：常规授权地址逐字符一致。
+        let clean = [
+            "",
+            "https://example.com/login",
+            "https://example.com/a?b=1&c=2",
+            "https://example.com/中文路径",
+        ];
+        for s in clean {
+            let old = s
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\u{fffd}' || c.is_control());
+            assert_eq!(v650_auth_url_has_bad_char(s), old, "s={s:?}");
+            assert!(!v650_auth_url_has_bad_char(s), "s={s:?}");
+        }
+        // 浅常量：ASCII 空格、制表、换行、U+3000 全角空格、U+00A0 不换行空格。
+        for c in [' ', '\t', '\n', '\u{3000}', '\u{00a0}'] {
+            let s = format!("a{c}b");
+            assert!(c.is_whitespace(), "c={:?}", c);
+            assert!(v650_auth_url_has_bad_char(&s), "c={:?}", c);
+        }
+        // U+FFFD 替换符单独命中（不是空白也不是控制字符）。
+        let bad_repl = "https://example.com/\u{fffd}";
+        assert!(!'\u{fffd}'.is_whitespace());
+        assert!(!'\u{fffd}'.is_control());
+        assert!(v650_auth_url_has_bad_char(bad_repl));
+        // 深常量：NUL(0x00) / BEL(0x07) / DEL(0x7F) / U+0085 / U+009F 均为控制字符。
+        for c in ['\u{0000}', '\u{0007}', '\u{007f}', '\u{0085}', '\u{009f}'] {
+            let s = format!("x{c}y");
+            assert!(c.is_control(), "c={:?}", c);
+            assert!(v650_auth_url_has_bad_char(&s), "c={:?}", c);
+        }
+        assert_eq!('\u{0000}' as u32, 0);
+        assert_eq!('\u{007f}' as u32, 127);
+        assert_eq!('\u{fffd}' as u32, 65_533);
+        // 端到端：抽离后 v634_auth_url_ok 仍拒绝含空白/替换符的地址，放行干净地址。
+        assert!(v634_auth_url_ok("https://example.com/login"));
+        assert!(!v634_auth_url_ok("https://example.com/ login"));
+        assert!(!v634_auth_url_ok("https://example.com/\u{fffd}"));
+        assert!(!v634_auth_url_ok("https://a.co"));
+        // json 侧验证：布尔/码点放入对象后按字段断言。
+        let obj = serde_json::json!({
+            "clean": v650_auth_url_has_bad_char("https://example.com/login"),
+            "space": v650_auth_url_has_bad_char("a b"),
+            "repl": v650_auth_url_has_bad_char("a\u{fffd}b"),
+            "nul": v650_auth_url_has_bad_char("a\u{0000}b"),
+            "repl_code": '\u{fffd}' as u32,
+        });
+        assert_eq!(obj["clean"].as_bool(), Some(false));
+        assert_eq!(obj["space"].as_bool(), Some(true));
+        assert_eq!(obj["repl"].as_bool(), Some(true));
+        assert_eq!(obj["nul"].as_bool(), Some(true));
+        assert_eq!(obj["repl_code"].as_u64(), Some(65_533));
     }
 }

@@ -1300,7 +1300,7 @@ impl NativeApp {
                             col.muted
                         };
                         let acc_chip = egui::Frame::new()
-                            .fill(pt::a(atone, if col.dark { 0.09 } else { 0.055 }))
+                            .fill(pt::a(atone, v650_acc_chip_fill_a(col.dark)))
                             .stroke(Stroke::new(1.0, pt::a(atone, v648_acc_chip_ring_a(col.dark))))
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(Margin::symmetric(8, 3))
@@ -1474,7 +1474,7 @@ impl NativeApp {
                         // v0.2.502：登录方式徽章补微落影 + 顶部受光，与 pill / plugin_badge 玻璃语言一致。
                         let mt_chip = egui::Frame::new()
                             .fill(pt::a(tone, if col.dark { 0.16 } else { 0.10 }))
-                            .stroke(Stroke::new(1.0, pt::a(tone, if col.dark { 0.36 } else { 0.30 })))
+                            .stroke(Stroke::new(1.0, pt::a(tone, v650_login_chip_ring_a(col.dark))))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(7, 2))
                             .shadow(egui::Shadow {
@@ -4008,7 +4008,7 @@ fn seg_track(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui)) {
     p.hline(
         egui::Rangef::new(r.min.x + 8.0, r.max.x - 8.0),
         r.max.y - 1.5,
-        Stroke::new(1.0, Color32::from_white_alpha(if dark { 28 } else { 100 })),
+        Stroke::new(1.0, Color32::from_white_alpha(v650_seg_track_bot_hl_u8(dark))),
     );
     pt::top_hl(p, r, 14, dark, 0.45);
 }
@@ -13489,6 +13489,27 @@ fn v649_glass_sheen_top_a(dark: bool) -> f32 {
     if dark { 0.075_f32 } else { 0.68_f32 }
 }
 
+/// v0.2.650：登录反代账号信息芯片淡染底 alpha（f32，作为 `pt::a(atone, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.09 / 浅色 0.055 常量（无缓动），按旧内联 `if col.dark { 0.09 } else { 0.055 }` 逐位一致
+/// （to_bits：dark=true → 0x3db8_51ec；dark=false → 0x3d61_47ae）。入参仅 bool，无非有限输入。
+fn v650_acc_chip_fill_a(dark: bool) -> f32 {
+    if dark { 0.09_f32 } else { 0.055_f32 }
+}
+
+/// v0.2.650：登录方式徽章描边色 alpha（f32，作为 `pt::a(tone, ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.36 / 浅色 0.30 常量（无缓动），按旧内联 `if col.dark { 0.36 } else { 0.30 }` 逐位一致
+/// （to_bits：dark=true → 0x3eb8_51ec；dark=false → 0x3e99_999a）。入参仅 bool，无非有限输入。
+fn v650_login_chip_ring_a(dark: bool) -> f32 {
+    if dark { 0.36_f32 } else { 0.30_f32 }
+}
+
+/// v0.2.650：分段选择轨道底部受光发丝线 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 28 / 浅色 100 常量（无缓动），按旧内联 `if dark { 28 } else { 100 }` 逐值一致
+/// （u8：dark=true → 28 / 0x1c；dark=false → 100 / 0x64）。入参仅 bool，无非有限输入。
+fn v650_seg_track_bot_hl_u8(dark: bool) -> u8 {
+    if dark { 28 } else { 100 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17451,5 +17472,81 @@ mod tests {
             assert_eq!(v649_glass_sheen_top_a(false).to_bits(), 0x3f2e_147b);
         }
         assert!(v649_glass_sheen_top_a(true).to_bits() == 0x3d99_999a && v649_glass_sheen_top_a(false).to_bits() == 0x3f2e_147b);
+    }
+
+    #[test]
+    fn v650_acc_chip_fill_a_branches() {
+        use super::v650_acc_chip_fill_a;
+        assert_eq!(v650_acc_chip_fill_a(true).to_bits(), 0x3db8_51ec);
+        assert_eq!(v650_acc_chip_fill_a(false).to_bits(), 0x3d61_47ae);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.09 } else { 0.055 };
+            assert_eq!(v650_acc_chip_fill_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v650_acc_chip_fill_a(true).min(v650_acc_chip_fill_a(false));
+        let hi = v650_acc_chip_fill_a(true).max(v650_acc_chip_fill_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v650_acc_chip_fill_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v650_acc_chip_fill_a(true).to_bits(), 0x3db8_51ec);
+            assert_eq!(v650_acc_chip_fill_a(false).to_bits(), 0x3d61_47ae);
+        }
+        assert!(v650_acc_chip_fill_a(true).to_bits() == 0x3db8_51ec && v650_acc_chip_fill_a(false).to_bits() == 0x3d61_47ae);
+    }
+
+    #[test]
+    fn v650_login_chip_ring_a_branches() {
+        use super::v650_login_chip_ring_a;
+        assert_eq!(v650_login_chip_ring_a(true).to_bits(), 0x3eb8_51ec);
+        assert_eq!(v650_login_chip_ring_a(false).to_bits(), 0x3e99_999a);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.36 } else { 0.30 };
+            assert_eq!(v650_login_chip_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v650_login_chip_ring_a(true).min(v650_login_chip_ring_a(false));
+        let hi = v650_login_chip_ring_a(true).max(v650_login_chip_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v650_login_chip_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v650_login_chip_ring_a(true).to_bits(), 0x3eb8_51ec);
+            assert_eq!(v650_login_chip_ring_a(false).to_bits(), 0x3e99_999a);
+        }
+        assert!(v650_login_chip_ring_a(true).to_bits() == 0x3eb8_51ec && v650_login_chip_ring_a(false).to_bits() == 0x3e99_999a);
+    }
+
+    #[test]
+    fn v650_seg_track_bot_hl_u8_branches() {
+        use super::v650_seg_track_bot_hl_u8;
+        assert_eq!(v650_seg_track_bot_hl_u8(true), 28);
+        assert_eq!(v650_seg_track_bot_hl_u8(false), 100);
+        assert_eq!(v650_seg_track_bot_hl_u8(true), 0x1c);
+        assert_eq!(v650_seg_track_bot_hl_u8(false), 0x64);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 28 } else { 100 };
+            assert_eq!(v650_seg_track_bot_hl_u8(dark), old);
+        }
+        let lo = v650_seg_track_bot_hl_u8(true).min(v650_seg_track_bot_hl_u8(false));
+        let hi = v650_seg_track_bot_hl_u8(true).max(v650_seg_track_bot_hl_u8(false));
+        assert!(lo == 28 && hi == 100);
+        for &dark in &[true, false] {
+            let v = v650_seg_track_bot_hl_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v650_seg_track_bot_hl_u8(true), 28);
+            assert_eq!(v650_seg_track_bot_hl_u8(false), 100);
+        }
+        assert!(v650_seg_track_bot_hl_u8(true) != v650_seg_track_bot_hl_u8(false));
     }
 }

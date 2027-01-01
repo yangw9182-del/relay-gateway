@@ -4,6 +4,9 @@
 //!
 //! v0.2.588：上游状态探测的耗时从 `as_millis() as u64` 截断改为纯函数
 //! `v588_millis_saturating`（超过 `u64::MAX` 毫秒时饱和而非回绕），常规耗时任逐位不变。
+//!
+//! v0.2.650：上游状态页探测的 `ok` 判定 `status < 500` 抽成纯函数
+//! `v650_status_ok_u16`（`u16` 阈值比较），常规状态码逐值不变。
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,6 +185,12 @@ fn v588_millis_saturating(d: std::time::Duration) -> u64 {
     d.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+/// v0.2.650：上游状态页探测的 `ok` 判定 —— `code < 500` 抽成纯函数（`u16` 阈值 500）。
+/// 与旧内联式 `r.status().as_u16() < 500` 逐值一致：0..=499 为 true，500..=u16::MAX 为 false。
+pub fn v650_status_ok_u16(code: u16) -> bool {
+    code < 500
+}
+
 /// 并发探测各上游公共服务可达性与响应延时。
 pub async fn probe_upstream_statuses(client: &Client) -> Vec<Value> {
     let targets = [
@@ -199,7 +208,7 @@ pub async fn probe_upstream_statuses(client: &Client) -> Vec<Value> {
                 Ok(Ok(r)) => json!({
                     "name": name,
                     "url": url,
-                    "ok": r.status().as_u16() < 500,
+                    "ok": v650_status_ok_u16(r.status().as_u16()),
                     "status": r.status().as_u16(),
                     "ms": v588_millis_saturating(t0.elapsed()),
                 }),
@@ -615,5 +624,46 @@ mod tests {
         assert_eq!(wrap.as_millis() as u64, 0);
         assert_eq!(v588_millis_saturating(wrap), u64::MAX);
         assert_eq!(v588_millis_saturating(wrap), 18_446_744_073_709_551_615u64);
+    }
+
+    // ---------- v0.2.650：上游状态页 ok 判定 status < 500 抽成纯函数 v650_status_ok_u16 ----------
+    #[test]
+    fn v650_status_ok_u16_matches_inline_and_edges() {
+        use super::v650_status_ok_u16;
+        // 旧内联式 `code < 500` 对照：浅常量逐值一致。
+        for code in [0u16, 1, 99, 100, 101, 199, 200, 201, 204, 299, 300, 301, 399, 400, 401, 403, 404, 429, 499, 500, 501, 502, 503, 599, 600, 1000] {
+            assert_eq!(v650_status_ok_u16(code), code < 500, "code={code}");
+        }
+        // 阈值两侧：499 为 true，500 为 false。
+        let ok_side: u16 = 499;
+        let fail_side: u16 = 500;
+        assert!(v650_status_ok_u16(ok_side));
+        assert!(!v650_status_ok_u16(fail_side));
+        // 循环范围断言：0..=499 步长 37 全 true；500..=599 步长 7 全 false。
+        for code in (0u16..=499).step_by(37) {
+            assert!(v650_status_ok_u16(code), "code={code}");
+        }
+        for code in (500u16..=599).step_by(7) {
+            assert!(!v650_status_ok_u16(code), "code={code}");
+        }
+        // 深常量：u16::MAX 与 u16::MAX - 1 均为 false（65535 / 65534）。
+        let max = u16::MAX;
+        assert!(!v650_status_ok_u16(max));
+        assert!(!v650_status_ok_u16(max - 1));
+        assert_eq!(u16::MAX, 65_535u16);
+        assert_eq!(u16::MAX - 1, 65_534u16);
+        assert_eq!(v650_status_ok_u16(max), max < 500);
+        assert_eq!(v650_status_ok_u16(max - 1), (max - 1) < 500);
+        // json 侧验证：数值/布尔放入对象后按字段断言。
+        let obj = serde_json::json!({
+            "below": v650_status_ok_u16(ok_side),
+            "at": v650_status_ok_u16(fail_side),
+            "max": v650_status_ok_u16(max),
+            "code": u32::from(max),
+        });
+        assert_eq!(obj["below"].as_bool(), Some(true));
+        assert_eq!(obj["at"].as_bool(), Some(false));
+        assert_eq!(obj["max"].as_bool(), Some(false));
+        assert_eq!(obj["code"].as_u64(), Some(65_535));
     }
 }

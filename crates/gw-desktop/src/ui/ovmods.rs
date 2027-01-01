@@ -1546,7 +1546,7 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
                 pt::shadow(p, draw_r, pt::R_CTRL, [0, 2], 5, pt::a(Color32::from_rgb(15, 23, 42), v647_hero_primary_shadow_a(dark)));
                 pt::paint_tex(p, &app.grads.cta, draw_r, pt::R_CTRL, Stroke::new(1.0, pt::a(pt::mix(col.accent, Color32::WHITE, 0.35), v649_hero_cta_edge_a(dark))));
                 if hov {
-                    p.rect_filled(draw_r, cr8, pt::a(if dark { Color32::WHITE } else { col.ink }, if dark { 0.08 } else { 0.10 }));
+                    p.rect_filled(draw_r, cr8, pt::a(if dark { Color32::WHITE } else { col.ink }, v650_hero_cta_hov_a(dark)));
                 }
             }
             pt::top_hl(p, draw_r, pt::R_CTRL, false, 0.55);
@@ -3964,6 +3964,48 @@ fn v649_ops_hot_shadow_a(dark: bool) -> f32 {
 fn v649_chip_shadow_u8(dark: bool) -> u8 {
     if dark { 22u8 } else { 6u8 }
 }
+/// v0.2.650：hero 主按钮悬停态覆盖膜透明度（纯逻辑，便于单测）——
+/// 深色恒 0.08（0x3da3_d70a）、浅色恒 0.1（0x3dcc_cccd），与旧内联 `if dark { 0.08 } else { 0.1 }` 逐位一致；
+/// 调用点：hero 主按钮悬停覆盖膜 1 处；测试名：v650_hero_cta_hov_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v650_hero_cta_hov_a(dark: bool) -> f32 {
+    if dark { 0.08f32 } else { 0.1f32 }
+}
+/// v0.2.650：health 图例成功率小字向墨色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.25（0x3e80_0000）、浅色恒 0.35（0x3eb3_3333），与旧内联 `if dark { 0.25 } else { 0.35 }` 逐位一致；
+/// 调用点：health 图例成功率小字 1 处；测试名：v650_health_ok_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v650_health_ok_mix_k(dark: bool) -> f32 {
+    if dark { 0.25f32 } else { 0.35f32 }
+}
+/// v0.2.650：health 图例失败率小字向墨色混色权重（纯逻辑，便于单测）——
+/// 深色恒 0.22（0x3e61_47ae）、浅色恒 0.3（0x3e99_999a），与旧内联 `if dark { 0.22 } else { 0.3 }` 逐位一致；
+/// 调用点：health 图例失败率小字 1 处；测试名：v650_health_fail_mix_k_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v650_health_fail_mix_k(dark: bool) -> f32 {
+    if dark { 0.22f32 } else { 0.3f32 }
+}
+/// v0.2.650：ops tile 热态确认底色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.13（0x3e05_1eb8），与旧内联 `if dark { 0.26 } else { 0.13 }` 逐位一致；
+/// 调用点：ops tile 热态确认底色 1 处；测试名：v650_ops_hot_face_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v650_ops_hot_face_a(dark: bool) -> f32 {
+    if dark { 0.26f32 } else { 0.13f32 }
+}
+/// v0.2.650：ops tile 热态玫瑰色投影下方暗色投影透明度（纯逻辑，便于单测）——
+/// 深色恒 40（0x28）、浅色恒 13（0x0d），与旧内联 `if dark { 40 } else { 13 }` 逐位一致（u8 透明度入参）；
+/// 调用点：ops tile 热态第二层暗色投影 1 处；测试名：v650_ops_hot_shadow_u8_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v650_ops_hot_shadow_u8(dark: bool) -> u8 {
+    if dark { 40u8 } else { 13u8 }
+}
+/// v0.2.650：ops tile 热态图标徽章底色透明度（纯逻辑，便于单测）——
+/// 深色恒 0.3（0x3e99_999a）、浅色恒 0.17（0x3e2e_147b），与旧内联 `if dark { 0.3 } else { 0.17 }` 逐位一致；
+/// 调用点：ops tile 热态图标徽章底 1 处；测试名：v650_ops_hot_badge_face_a_branches。
+/// 无浮点输入、无退化分支；常规有限逐位一致、退化输入有意加固（本函数无退化输入路径）。
+fn v650_ops_hot_badge_face_a(dark: bool) -> f32 {
+    if dark { 0.3f32 } else { 0.17f32 }
+}
 /// v0.2.588：health 请求成功率行「失败率」备注值（纯逻辑，便于退化输入回归）——
 /// clamp(part / total × 100, 0, 100)（先除后乘，与旧内联次序一致）；part / total 任一非有限、total ≤ 0、
 /// 比值或乘积非有限回落 0.0（旧式 +Inf 经 clamp 得 100.0 假失败率，且 NaN 透传）；
@@ -5629,8 +5671,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             // 第四行：成功率 / 失败率小字（请求级有数据且高度充裕时；不压分隔线）
             if show_small && yy + 6.0 <= div_y - 2.0 {
                 let f_s = pt::ui_font(10.3);
-                let ok_c = pt::mix(ring_col, col.ink, if dark { 0.25 } else { 0.35 });
-                let fl_c = pt::mix(Tone::Rose.c500(), col.ink, if dark { 0.22 } else { 0.30 });
+                let ok_c = pt::mix(ring_col, col.ink, v650_health_ok_mix_k(dark));
+                let fl_c = pt::mix(Tone::Rose.c500(), col.ink, v650_health_fail_mix_k(dark));
                 let t1 = format!("成功 {:.1}%", rate);
                 let t2 = format!("失败 {:.1}%", req_fail_pct);
                 let w1 = pt::tw(p, &t1, &f_s);
@@ -5969,7 +6011,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         };
         let _ = hov;
         let fill = if *hot {
-            pt::a(Tone::Rose.c500(), if dark { 0.26 } else { 0.13 })
+            pt::a(Tone::Rose.c500(), v650_ops_hot_face_a(dark))
         } else if hov {
             pt::mix(col.hover(), col.accent, if dark { 0.06 } else { 0.035 })
         } else if dark {
@@ -5979,7 +6021,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         };
         if *hot {
             pt::shadow(p, br, 11, [0, 3], 12, pt::a(Tone::Rose.c500(), v649_ops_hot_shadow_a(dark)));
-            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 13 }));
+            pt::shadow(p, br, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, v650_ops_hot_shadow_u8(dark)));
         } else {
             pt::shadow(p, br, 11, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 36 } else { 12 }));
         }
@@ -6033,7 +6075,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
                 bb,
                 CornerRadius::same(8),
                 if *hot {
-                    pt::a(Tone::Rose.c500(), if dark { 0.30 } else { 0.17 })
+                    pt::a(Tone::Rose.c500(), v650_ops_hot_badge_face_a(dark))
                 } else if hov {
                     pt::a(ic, if dark { 0.28 } else { 0.15 })
                 } else {
@@ -11131,5 +11173,141 @@ mod tests {
             assert_eq!(v649_chip_shadow_u8(false), 6u8);
         }
         assert_eq!(v649_chip_shadow_u8(false), 6u8);
+    }
+    // ---- v0.2.650：hero 主按钮悬停态覆盖膜透明度抽离 v650_hero_cta_hov_a ----
+    #[test]
+    fn v650_hero_cta_hov_a_branches() {
+        use super::v650_hero_cta_hov_a;
+        // v650_hero_cta_hov_a：旧内联 `if dark { 0.08 } else { 0.1 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.08（0x3da3_d70a）、浅色恒 0.1（0x3dcc_cccd）；无浮点输入、无退化分支。
+        assert_eq!(v650_hero_cta_hov_a(true).to_bits(), 0x3da3_d70a);
+        assert_eq!(v650_hero_cta_hov_a(false).to_bits(), 0x3dcc_cccd);
+        assert!(v650_hero_cta_hov_a(true).is_finite());
+        assert!(v650_hero_cta_hov_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v650_hero_cta_hov_a(dark);
+            assert!(got >= 0.08f32 && got <= 0.1f32);
+            let old: f32 = if dark { 0.08 } else { 0.1 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v650_hero_cta_hov_a(dark).to_bits(), v650_hero_cta_hov_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v650_hero_cta_hov_a(true).to_bits(), 0x3da3_d70a);
+            assert_eq!(v650_hero_cta_hov_a(false).to_bits(), 0x3dcc_cccd);
+        }
+        assert_eq!(v650_hero_cta_hov_a(false), 0.1f32);
+    }
+    // ---- v0.2.650：health 图例成功率小字向墨色混色权重抽离 v650_health_ok_mix_k ----
+    #[test]
+    fn v650_health_ok_mix_k_branches() {
+        use super::v650_health_ok_mix_k;
+        // v650_health_ok_mix_k：旧内联 `if dark { 0.25 } else { 0.35 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.25（0x3e80_0000）、浅色恒 0.35（0x3eb3_3333）；无浮点输入、无退化分支。
+        assert_eq!(v650_health_ok_mix_k(true).to_bits(), 0x3e80_0000);
+        assert_eq!(v650_health_ok_mix_k(false).to_bits(), 0x3eb3_3333);
+        assert!(v650_health_ok_mix_k(true).is_finite());
+        assert!(v650_health_ok_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v650_health_ok_mix_k(dark);
+            assert!(got >= 0.25f32 && got <= 0.35f32);
+            let old: f32 = if dark { 0.25 } else { 0.35 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v650_health_ok_mix_k(dark).to_bits(), v650_health_ok_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v650_health_ok_mix_k(true).to_bits(), 0x3e80_0000);
+            assert_eq!(v650_health_ok_mix_k(false).to_bits(), 0x3eb3_3333);
+        }
+        assert_eq!(v650_health_ok_mix_k(false), 0.35f32);
+    }
+    // ---- v0.2.650：health 图例失败率小字向墨色混色权重抽离 v650_health_fail_mix_k ----
+    #[test]
+    fn v650_health_fail_mix_k_branches() {
+        use super::v650_health_fail_mix_k;
+        // v650_health_fail_mix_k：旧内联 `if dark { 0.22 } else { 0.3 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.22（0x3e61_47ae）、浅色恒 0.3（0x3e99_999a）；无浮点输入、无退化分支。
+        assert_eq!(v650_health_fail_mix_k(true).to_bits(), 0x3e61_47ae);
+        assert_eq!(v650_health_fail_mix_k(false).to_bits(), 0x3e99_999a);
+        assert!(v650_health_fail_mix_k(true).is_finite());
+        assert!(v650_health_fail_mix_k(false).is_finite());
+        for dark in [true, false] {
+            let got = v650_health_fail_mix_k(dark);
+            assert!(got >= 0.22f32 && got <= 0.3f32);
+            let old: f32 = if dark { 0.22 } else { 0.3 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v650_health_fail_mix_k(dark).to_bits(), v650_health_fail_mix_k(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v650_health_fail_mix_k(true).to_bits(), 0x3e61_47ae);
+            assert_eq!(v650_health_fail_mix_k(false).to_bits(), 0x3e99_999a);
+        }
+        assert_eq!(v650_health_fail_mix_k(false), 0.3f32);
+    }
+    // ---- v0.2.650：ops tile 热态确认底色透明度抽离 v650_ops_hot_face_a ----
+    #[test]
+    fn v650_ops_hot_face_a_branches() {
+        use super::v650_ops_hot_face_a;
+        // v650_ops_hot_face_a：旧内联 `if dark { 0.26 } else { 0.13 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.26（0x3e85_1eb8）、浅色恒 0.13（0x3e05_1eb8）；无浮点输入、无退化分支。
+        assert_eq!(v650_ops_hot_face_a(true).to_bits(), 0x3e85_1eb8);
+        assert_eq!(v650_ops_hot_face_a(false).to_bits(), 0x3e05_1eb8);
+        assert!(v650_ops_hot_face_a(true).is_finite());
+        assert!(v650_ops_hot_face_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v650_ops_hot_face_a(dark);
+            assert!(got >= 0.13f32 && got <= 0.26f32);
+            let old: f32 = if dark { 0.26 } else { 0.13 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v650_ops_hot_face_a(dark).to_bits(), v650_ops_hot_face_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v650_ops_hot_face_a(true).to_bits(), 0x3e85_1eb8);
+            assert_eq!(v650_ops_hot_face_a(false).to_bits(), 0x3e05_1eb8);
+        }
+        assert_eq!(v650_ops_hot_face_a(false), 0.13f32);
+    }
+    // ---- v0.2.650：ops tile 热态第二层暗色投影透明度抽离 v650_ops_hot_shadow_u8 ----
+    #[test]
+    fn v650_ops_hot_shadow_u8_branches() {
+        use super::v650_ops_hot_shadow_u8;
+        // v650_ops_hot_shadow_u8：旧内联 `if dark { 40 } else { 13 }`（u8，Color32::from_rgba_unmultiplied 透明度入参）：
+        // 深色恒 40（0x28）、浅色恒 13（0x0d）；无浮点输入、无退化分支。
+        assert_eq!(v650_ops_hot_shadow_u8(true), 40u8);
+        assert_eq!(v650_ops_hot_shadow_u8(false), 13u8);
+        for dark in [true, false] {
+            let got = v650_ops_hot_shadow_u8(dark);
+            assert!(got >= 13u8 && got <= 40u8);
+            let old: u8 = if dark { 40 } else { 13 };
+            assert_eq!(got, old);
+            assert_eq!(v650_ops_hot_shadow_u8(dark), v650_ops_hot_shadow_u8(dark));
+        }
+        for _ in 0..3 {
+            assert_eq!(v650_ops_hot_shadow_u8(true), 40u8);
+            assert_eq!(v650_ops_hot_shadow_u8(false), 13u8);
+        }
+        assert_eq!(v650_ops_hot_shadow_u8(false), 13u8);
+    }
+    // ---- v0.2.650：ops tile 热态图标徽章底色透明度抽离 v650_ops_hot_badge_face_a ----
+    #[test]
+    fn v650_ops_hot_badge_face_a_branches() {
+        use super::v650_ops_hot_badge_face_a;
+        // v650_ops_hot_badge_face_a：旧内联 `if dark { 0.3 } else { 0.17 }`（f32，Python struct 精确位型）：
+        // 深色恒 0.3（0x3e99_999a）、浅色恒 0.17（0x3e2e_147b）；无浮点输入、无退化分支。
+        assert_eq!(v650_ops_hot_badge_face_a(true).to_bits(), 0x3e99_999a);
+        assert_eq!(v650_ops_hot_badge_face_a(false).to_bits(), 0x3e2e_147b);
+        assert!(v650_ops_hot_badge_face_a(true).is_finite());
+        assert!(v650_ops_hot_badge_face_a(false).is_finite());
+        for dark in [true, false] {
+            let got = v650_ops_hot_badge_face_a(dark);
+            assert!(got >= 0.17f32 && got <= 0.3f32);
+            let old: f32 = if dark { 0.3 } else { 0.17 };
+            assert_eq!(got.to_bits(), old.to_bits());
+            assert_eq!(v650_ops_hot_badge_face_a(dark).to_bits(), v650_ops_hot_badge_face_a(dark).to_bits());
+        }
+        for _ in 0..3 {
+            assert_eq!(v650_ops_hot_badge_face_a(true).to_bits(), 0x3e99_999a);
+            assert_eq!(v650_ops_hot_badge_face_a(false).to_bits(), 0x3e2e_147b);
+        }
+        assert_eq!(v650_ops_hot_badge_face_a(false), 0.17f32);
     }
 }

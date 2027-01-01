@@ -1,4 +1,7 @@
 //! M3: AES-256-GCM 口令加密配置备份包 + WebDAV / S3 / GitHub Gist 云端同步（按需执行，零常驻开销）。
+//!
+//! v0.2.650：导入/导出两侧共用的口令长度下限判定 `passphrase.len() < 4` 抽成纯函数
+//! `v650_passphrase_too_short`（按 UTF-8 字节数 `< 4`），常规口令逐值不变。
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -53,11 +56,17 @@ struct EncryptedEnvelope {
     ciphertext_b64: String,
 }
 
+/// v0.2.650：备份口令是否过短 —— `passphrase.len() < 4` 抽成纯函数（按 UTF-8 字节数）。
+/// 与旧内联式 `passphrase.len() < 4` 对任意字节长度逐值一致（含 `usize::MAX`）。
+pub fn v650_passphrase_too_short(n: usize) -> bool {
+    n < 4
+}
+
 /// 将核心配置文件打包 + Gzip 压缩 + AES-256-GCM 加密成可携带的 Base64 JSON 信封。
 pub fn export_encrypted_bundle(cfg_dir: &Path, passphrase: &str) -> Result<String, String> {
     // v0.2.573：与导入侧同口径先归一（去空白 + 仅剥一层前导 BOM），常规口令逐字节不变。
     let passphrase = trim_backup_passphrase(passphrase);
-    if passphrase.len() < 4 {
+    if v650_passphrase_too_short(passphrase.len()) {
         return Err("备份口令长度至少 4 个字符".into());
     }
     let mut files = BTreeMap::new();
@@ -136,7 +145,7 @@ pub fn import_encrypted_bundle(
     // v0.2.528：导入侧与导出侧同口径校验并 trim 口令（空白口令此前会直接参与派生）。
     // v0.2.573：口令先走 trim_backup_passphrase（去空白 + 仅剥一层前导 BOM）。
     let passphrase = trim_backup_passphrase(passphrase);
-    if passphrase.len() < 4 {
+    if v650_passphrase_too_short(passphrase.len()) {
         return Err("备份口令长度至少 4 个字符".into());
     }
     // v0.2.565：云端/Gist 转发的备份 JSON 可能带 UTF-8 BOM（U+FEFF），只剥一层再解析；
@@ -717,5 +726,51 @@ mod tests {
         }
         let obj = json!({ "take": v595_bundle_take_limit(CAP16) });
         assert_eq!(obj["take"].as_u64(), Some(CAP16 + 1));
+    }
+
+    // ---------- v0.2.650：备份口令长度下限 len < 4 抽成纯函数 v650_passphrase_too_short ----------
+    #[test]
+    fn v650_passphrase_too_short_matches_inline_and_edges() {
+        use super::v650_passphrase_too_short;
+        // 旧内联式 `n < 4` 对照：浅常量逐值一致。
+        for n in [0usize, 1, 2, 3, 4, 5, 100] {
+            assert_eq!(v650_passphrase_too_short(n), n < 4, "n={n}");
+        }
+        // 阈值两侧：3 为过短 true，4 为 false。
+        let short: usize = 3;
+        let enough: usize = 4;
+        assert!(v650_passphrase_too_short(short));
+        assert!(!v650_passphrase_too_short(enough));
+        // 深常量：usize::MAX 与 usize::MAX - 1 均为 false（18446744073709551615 / ...614）。
+        let max = usize::MAX;
+        assert!(!v650_passphrase_too_short(max));
+        assert!(!v650_passphrase_too_short(max - 1));
+        assert_eq!(v650_passphrase_too_short(max), max < 4);
+        assert_eq!(v650_passphrase_too_short(max - 1), (max - 1) < 4);
+        // 实际口令按 UTF-8 字节长度走同一判定：空/单字节/双字节/三字节中文均过短。
+        for s in ["", "a", "ab", "abc", "密", "密码"] {
+            assert_eq!(
+                v650_passphrase_too_short(s.len()),
+                s.len() < 4,
+                "s={s:?} len={}",
+                s.len()
+            );
+            assert_eq!(v650_passphrase_too_short(s.len()), s.len() < 4);
+        }
+        assert_eq!("密".len(), 3);
+        assert!(v650_passphrase_too_short("密".len()));
+        assert!(!v650_passphrase_too_short("a密".len()));
+        assert!(!v650_passphrase_too_short("abcd".len()));
+        // json 侧验证：数值/布尔放入对象后按字段断言。
+        let obj = serde_json::json!({
+            "short": v650_passphrase_too_short(short),
+            "enough": v650_passphrase_too_short(enough),
+            "max": v650_passphrase_too_short(max),
+            "max_value": max,
+        });
+        assert_eq!(obj["short"].as_bool(), Some(true));
+        assert_eq!(obj["enough"].as_bool(), Some(false));
+        assert_eq!(obj["max"].as_bool(), Some(false));
+        assert_eq!(obj["max_value"].as_u64(), Some(18_446_744_073_709_551_615));
     }
 }

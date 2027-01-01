@@ -186,12 +186,12 @@ pub(super) fn head(
         // v0.2.573：滑块高走纯函数 v573_thumb_h（常规 30 / 3 → 24 逐像素一致，非有限 / 负内缩 / 极扁轨不再产出 NaN 或反转高）。
         let thumb_r = Rect::from_min_size(Pos2::new(cur_tx, track.min.y + inset), Vec2::new(cur_tw, v573_thumb_h(track.height(), inset)));
         let thumb_bg = if dark { pt::mix(col.surface, col.accent, 0.14) } else { col.surface };
-        pt::glow(p, thumb_r, pt::R_SMALL, col.accent, if dark { 0.28 } else { 0.18 }, 9);
+        pt::glow(p, thumb_r, pt::R_SMALL, col.accent, v650_slider_glow_a(dark), 9);
         // v0.2.551：投影色改语义阴影色（深色近黑 / 浅色 slate），与通用卡片口径一致。
         pt::shadow(p, thumb_r, pt::R_SMALL, [0, 1], 4, col.shadow_ink(v646_thumb_amb_u8(dark)));
         // v0.2.550：滑块补顶部受光面（纸白 / 强调色轻染）+ 底缘反光线 + 强调色描边，选中态更有分量。
         let t_hi = if dark { pt::mix(thumb_bg, col.accent, 0.16_f32) } else { pt::mix(thumb_bg, col.surface_hi(), 0.85_f32) };
-        pt::boxed(p, thumb_r, pt::R_SMALL, t_hi, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.52_f32), if dark { 0.94 } else { 0.90 })));
+        pt::boxed(p, thumb_r, pt::R_SMALL, t_hi, Stroke::new(1.0, pt::a(pt::mix(col.border, col.accent, 0.52_f32), v650_slider_thumb_ring_a(dark))));
         p.hline(egui::Rangef::new(thumb_r.min.x + 5.0, thumb_r.max.x - 5.0), thumb_r.max.y - 1.2, Stroke::new(1.0, Color32::from_white_alpha(v648_thumb_top_hl_u8(dark))));
         pt::top_hl(p, thumb_r, pt::R_SMALL, dark, 0.95);
         let mut ix = track.min.x + inset;
@@ -1519,7 +1519,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.562：拇指内受光高光高度走纯函数 v562_thumb_lit_h（旧版拇指高 0 时仍画 1px 高光越出拇指，现退化为不画；常规高度不变）。
         let lit_h = v562_thumb_lit_h(thumb_h);
         if lit_h > 0.0 {
-            p.rect_filled(Rect::from_min_size(Pos2::new(thumb.min.x + 0.5, thumb.min.y + 1.0), Vec2::new(1.0, lit_h)), CornerRadius::same(1), Color32::from_white_alpha(if dark { 60 } else { 120 }));
+            p.rect_filled(Rect::from_min_size(Pos2::new(thumb.min.x + 0.5, thumb.min.y + 1.0), Vec2::new(1.0, lit_h)), CornerRadius::same(1), Color32::from_white_alpha(v650_calls_thumb_lit_u8(dark)));
         }
     }
 }
@@ -3828,6 +3828,27 @@ fn v649_fail_box_top_hl_u8(dark: bool) -> u8 {
 /// （to_bits：dark=true → 0x3edc_28f6；dark=false → 0x3f17_0a3d）。入参仅 bool，无非有限输入。
 fn v649_ck_bar_cap_a(dark: bool) -> f32 {
     if dark { 0.43_f32 } else { 0.59_f32 }
+}
+
+/// v0.2.650：模式切换滑块拇指强调色柔光 alpha（f32，作为 `pt::glow(...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.28 / 浅色 0.18 常量（无缓动），按旧内联 `if dark { 0.28 } else { 0.18 }` 逐位一致
+/// （to_bits：dark=true → 0x3e8f_5c29；dark=false → 0x3e38_51ec）。入参仅 bool，无非有限输入。
+fn v650_slider_glow_a(dark: bool) -> f32 {
+    if dark { 0.28_f32 } else { 0.18_f32 }
+}
+
+/// v0.2.650：模式切换滑块拇指强调混色描边 alpha（f32，作为 `pt::a(..., ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.94 / 浅色 0.90 常量（无缓动），按旧内联 `if dark { 0.94 } else { 0.90 }` 逐位一致
+/// （to_bits：dark=true → 0x3f70_a3d7；dark=false → 0x3f66_6666）。入参仅 bool，无非有限输入。
+fn v650_slider_thumb_ring_a(dark: bool) -> f32 {
+    if dark { 0.94_f32 } else { 0.90_f32 }
+}
+
+/// v0.2.650：最近调用右侧迷你滚动条拇指内受光白高光 alpha（u8，作为 `Color32::from_white_alpha(...)` 的 alpha 入参，1 处调用）——
+/// 深色 60 / 浅色 120 常量（无缓动），按旧内联 `if dark { 60 } else { 120 }` 逐值一致
+/// （u8：dark=true → 60 / 0x3c；dark=false → 120 / 0x78）。入参仅 bool，无非有限输入。
+fn v650_calls_thumb_lit_u8(dark: bool) -> u8 {
+    if dark { 60 } else { 120 }
 }
 
 #[cfg(test)]
@@ -7522,5 +7543,81 @@ mod tests {
             assert_eq!(v649_ck_bar_cap_a(false).to_bits(), 0x3f17_0a3d);
         }
         assert!(v649_ck_bar_cap_a(true).to_bits() == 0x3edc_28f6 && v649_ck_bar_cap_a(false).to_bits() == 0x3f17_0a3d);
+    }
+
+    #[test]
+    fn v650_slider_glow_a_branches() {
+        use super::v650_slider_glow_a;
+        assert_eq!(v650_slider_glow_a(true).to_bits(), 0x3e8f_5c29);
+        assert_eq!(v650_slider_glow_a(false).to_bits(), 0x3e38_51ec);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.28 } else { 0.18 };
+            assert_eq!(v650_slider_glow_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v650_slider_glow_a(true).min(v650_slider_glow_a(false));
+        let hi = v650_slider_glow_a(true).max(v650_slider_glow_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v650_slider_glow_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v650_slider_glow_a(true).to_bits(), 0x3e8f_5c29);
+            assert_eq!(v650_slider_glow_a(false).to_bits(), 0x3e38_51ec);
+        }
+        assert!(v650_slider_glow_a(true).to_bits() == 0x3e8f_5c29 && v650_slider_glow_a(false).to_bits() == 0x3e38_51ec);
+    }
+
+    #[test]
+    fn v650_slider_thumb_ring_a_branches() {
+        use super::v650_slider_thumb_ring_a;
+        assert_eq!(v650_slider_thumb_ring_a(true).to_bits(), 0x3f70_a3d7);
+        assert_eq!(v650_slider_thumb_ring_a(false).to_bits(), 0x3f66_6666);
+        for &dark in &[true, false] {
+            let old: f32 = if dark { 0.94 } else { 0.90 };
+            assert_eq!(v650_slider_thumb_ring_a(dark).to_bits(), old.to_bits());
+        }
+        let lo = v650_slider_thumb_ring_a(true).min(v650_slider_thumb_ring_a(false));
+        let hi = v650_slider_thumb_ring_a(true).max(v650_slider_thumb_ring_a(false));
+        assert!(lo > 0.0 && hi <= 1.0 && lo < hi);
+        for &dark in &[true, false] {
+            let v = v650_slider_thumb_ring_a(dark);
+            assert!(v >= lo && v <= hi);
+            assert!(v.is_finite());
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v650_slider_thumb_ring_a(true).to_bits(), 0x3f70_a3d7);
+            assert_eq!(v650_slider_thumb_ring_a(false).to_bits(), 0x3f66_6666);
+        }
+        assert!(v650_slider_thumb_ring_a(true).to_bits() == 0x3f70_a3d7 && v650_slider_thumb_ring_a(false).to_bits() == 0x3f66_6666);
+    }
+
+    #[test]
+    fn v650_calls_thumb_lit_u8_branches() {
+        use super::v650_calls_thumb_lit_u8;
+        assert_eq!(v650_calls_thumb_lit_u8(true), 60);
+        assert_eq!(v650_calls_thumb_lit_u8(false), 120);
+        assert_eq!(v650_calls_thumb_lit_u8(true), 0x3c);
+        assert_eq!(v650_calls_thumb_lit_u8(false), 0x78);
+        for &dark in &[true, false] {
+            let old: u8 = if dark { 60 } else { 120 };
+            assert_eq!(v650_calls_thumb_lit_u8(dark), old);
+        }
+        let lo = v650_calls_thumb_lit_u8(true).min(v650_calls_thumb_lit_u8(false));
+        let hi = v650_calls_thumb_lit_u8(true).max(v650_calls_thumb_lit_u8(false));
+        assert!(lo == 60 && hi == 120);
+        for &dark in &[true, false] {
+            let v = v650_calls_thumb_lit_u8(dark);
+            assert!(v >= lo && v <= hi && v <= 255);
+        }
+        // 重复调用稳定性（3 次一致）。
+        for _ in 0..3 {
+            assert_eq!(v650_calls_thumb_lit_u8(true), 60);
+            assert_eq!(v650_calls_thumb_lit_u8(false), 120);
+        }
+        assert!(v650_calls_thumb_lit_u8(true) != v650_calls_thumb_lit_u8(false));
     }
 }

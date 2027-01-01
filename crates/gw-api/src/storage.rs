@@ -12,6 +12,9 @@
 //! v0.2.597：报告与清理两处共用的过期截止时刻内联式
 //! `now.saturating_sub(hours.saturating_mul(3600))` 抽成纯函数 `v597_stale_cutoff_sat`
 //! （常规 u64 逐位一致，乘法/减法溢出饱和不 panic）。
+//!
+//! v0.2.650：备份保留份数下限内联式 `keep.max(1)` 抽成纯函数
+//! `v650_keep_at_least_one`（0 抬到 1，其余原值返回）。
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -204,9 +207,15 @@ fn want_in_config_dir(name: &str) -> bool {
     is_backup_name(name) || is_db_name(name)
 }
 
+/// v0.2.650：备份保留份数下限 —— `keep.max(1)` 抽成纯函数（`keep == 0` 时抬到 1，其余原值返回）。
+/// 与旧内联式 `keep.max(1)` 对任意 `usize` 逐值一致（含 `usize::MAX`）。
+pub fn v650_keep_at_least_one(keep: usize) -> usize {
+    keep.max(1)
+}
+
 /// 按前缀分组后，选出会被删除的那些（每组保留最新 `keep` 份）。
 fn backup_victims<'a>(files: &'a [Entry], keep: usize) -> Vec<&'a Entry> {
-    let keep = keep.max(1);
+    let keep = v650_keep_at_least_one(keep);
     let mut by_prefix: std::collections::BTreeMap<String, Vec<&Entry>> = Default::default();
     for e in files.iter().filter(|e| is_backup_name(&e.name)) {
         by_prefix
@@ -359,7 +368,7 @@ pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
 /// 删除历史备份，每个前缀保留最新 `keep_latest` 份。
 pub fn purge_backups(config_dir: &Path, keep_latest: usize) -> Value {
     let files = list_files_where(config_dir, is_backup_name);
-    let keep = keep_latest.max(1);
+    let keep = v650_keep_at_least_one(keep_latest);
     let victims = backup_victims(&files, keep);
     let (n, bytes) = remove_files(&victims);
     json!({
@@ -737,5 +746,41 @@ mod tests {
         // json! 侧验证同函数结果可序列化为预期数值（56800）。
         let v = json!({"hours": v597_stale_cutoff_sat(100_000, 12)});
         assert_eq!(v["hours"].as_u64(), Some(56_800));
+    }
+
+    // ---------- v0.2.650：备份保留份数下限 keep.max(1) 抽成纯函数 v650_keep_at_least_one ----------
+    #[test]
+    fn v650_keep_at_least_one_matches_inline_and_edges() {
+        use super::v650_keep_at_least_one;
+        // 旧内联式 `keep.max(1)` 对照：常规份数逐值一致。
+        for keep in [0usize, 1, 2, 3, 7, 100, 65_535] {
+            assert_eq!(v650_keep_at_least_one(keep), keep.max(1), "keep={keep}");
+        }
+        // 浅常量：0 抬到 1；1 保持 1；2 保持 2。
+        let zero: usize = 0;
+        let one: usize = 1;
+        let two: usize = 2;
+        assert_eq!(v650_keep_at_least_one(zero), 1);
+        assert_eq!(v650_keep_at_least_one(one), 1);
+        assert_eq!(v650_keep_at_least_one(two), 2);
+        // 深常量：usize::MAX 与 usize::MAX - 1 原值返回（不回绕、不抬升）。
+        let max = usize::MAX;
+        assert_eq!(v650_keep_at_least_one(max), max);
+        assert_eq!(v650_keep_at_least_one(max - 1), max - 1);
+        assert_eq!(
+            v650_keep_at_least_one(max),
+            18_446_744_073_709_551_615usize
+        );
+        assert_eq!(
+            v650_keep_at_least_one(max - 1),
+            18_446_744_073_709_551_614usize
+        );
+        // json 侧验证：数值放入对象后按字段断言。
+        let obj = serde_json::json!({
+            "keep_zero": v650_keep_at_least_one(zero),
+            "keep_max": v650_keep_at_least_one(max),
+        });
+        assert_eq!(obj["keep_zero"].as_u64(), Some(1));
+        assert_eq!(obj["keep_max"].as_u64(), Some(18_446_744_073_709_551_615));
     }
 }
