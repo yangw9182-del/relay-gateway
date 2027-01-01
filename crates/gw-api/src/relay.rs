@@ -187,6 +187,22 @@
 //!   `v664_guard_eof_error_and_fail_open_edges`、
 //!   `v664_decision_handles_length_tools_non_sse_and_duplicate_done`、
 //!   `v664_backfill_headers_and_repeated_done_are_single`。
+//!
+//! v0.2.665：
+//! - 修复非流式请求遇到强制 SSE 上游时的检测缺口：上游返回 200 且正文以 `data:`
+//!   开头时，`upstream.rs` 非流式分支会按 JSON 解析失败报「上游返回的不是合法 JSON」；
+//!   `relay_any` 的失败分支用纯函数 `v665_sse_nonjson_detail` /
+//!   `v665_should_upgrade_nonstream_sse` 识别该形态，不计账号失败，改为同一账号以流式
+//!   解析重试；`UpstreamOutcome::Stream` 且客户端 `stream=false` 时由
+//!   `v665_aggregate_sse` 聚合为 Chat 非流式 JSON（兼容 reasoning_content/reasoning、
+//!   tool_calls、旧版 `delta.function_call`、finish_reason=length、usage、重复 `[DONE]`），
+//!   再走既有 `MaskMap` 还原与 `encode_nonstream_response` 编码出口；
+//! - 正常正文流（`stream=true`）仍走 `v663_guard_stream_prefix` 的 Visible 原 head/rest
+//!   零拷贝 200 路径；非流式正常 JSON 成功路径不变；
+//! - 新增单测 `v665_sse_nonjson_detection_and_retry_plan`、
+//!   `v665_aggregate_sse_tools_legacy_length_dup_done`、
+//!   `v665_nonstream_sse_mask_unmask_headers_and_wire_encode`、
+//!   `v665_stream_guard_zero_copy_fail_open_and_collect_edges`。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -1068,6 +1084,195 @@ fn v664_backfill_headers(origin: Option<(&str, &str)>) -> Vec<(&'static str, Str
         }
     }
     out
+}
+
+/// v0.2.665：`upstream.rs` 非流式 JSON 解析失败时的固定前缀。
+const V665_NONJSON_PREFIX: &str = "上游返回的不是合法 JSON：";
+
+/// v0.2.665：判断失败详情是否为「非流式请求收到 SSE 响应」导致的非 JSON 报错。
+/// 只认固定前缀后的 SSE 行首（`data:` / `event:` / `id:` / `retry:` / 注释 `:`），
+/// 其它非法 JSON（HTML、截断 JSON、纯文本）保持原有失败语义。
+fn v665_sse_nonjson_detail(detail: &str) -> bool {
+    let Some(rest) = detail.strip_prefix(V665_NONJSON_PREFIX) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('\u{feff}').map(str::trim_start).unwrap_or(rest);
+    rest.starts_with("data:")
+        || rest.starts_with("event:")
+        || rest.starts_with("id:")
+        || rest.starts_with("retry:")
+        || rest.starts_with(':')
+}
+
+/// v0.2.665：非流式请求遇到 SSE 非 JSON 失败时，是否应改为流式解析重试同一账号。
+/// 仅非流式、尚未对该账号升级过、且失败详情符合 SSE 形态时成立，避免重复升级循环。
+fn v665_should_upgrade_nonstream_sse(stream: bool, detail: &str, already_upgraded: bool) -> bool {
+    !stream && !already_upgraded && v665_sse_nonjson_detail(detail)
+}
+
+/// v0.2.665：把强制 SSE 上游返回的非流式回复聚合为 `chat.completion` JSON。
+/// 合并 content / reasoning_content（兼容 reasoning）/ tool_calls，并兼容旧版
+/// `delta.function_call`、finish_reason=length、usage 与重复 `[DONE]`；无可解析事件时
+/// 返回带默认空正文的结构，供调用方沿用既有空壳/重试判断。
+fn v665_aggregate_sse(raw_sse: &str, model_hint: &str) -> Value {
+    let mut id = String::from("chatcmpl-wb");
+    let mut model = model_hint.to_string();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason = String::from("stop");
+    let mut usage: Option<Value> = None;
+    let mut tool_calls: std::collections::BTreeMap<usize, Value> = std::collections::BTreeMap::new();
+    let mut legacy_name = String::new();
+    let mut legacy_args = String::new();
+
+    for line in raw_sse.lines() {
+        let l = line.trim();
+        let Some(data) = l.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(s) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            id = s.to_string();
+        }
+        if let Some(s) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            model = s.to_string();
+        }
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+            usage = Some(u.clone());
+        }
+        let Some(choice) = v.pointer("/choices/0") else {
+            continue;
+        };
+        if let Some(fr) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            finish_reason = fr.to_string();
+        }
+        let delta = choice.get("delta").unwrap_or(&Value::Null);
+        if let Some(c) = delta.get("content").and_then(Value::as_str) {
+            content.push_str(c);
+        }
+        if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+            reasoning.push_str(r);
+        }
+        if let Some(r) = delta.get("reasoning").and_then(Value::as_str) {
+            reasoning.push_str(r);
+        }
+        if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
+            for (fallback_i, tc) in tcs.iter().enumerate() {
+                let idx = tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(fallback_i);
+                let entry = tool_calls.entry(idx).or_insert_with(|| {
+                    json!({
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""}
+                    })
+                });
+                if let Some(tid) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    entry["id"] = json!(tid);
+                }
+                if let Some(name) = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry["function"]["name"] = json!(name);
+                }
+                if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                    let prev = entry["function"]["arguments"].as_str().unwrap_or("");
+                    let combined = format!("{prev}{args}");
+                    entry["function"]["arguments"] = json!(combined);
+                }
+            }
+        }
+        if let Some(fc) = delta.get("function_call").filter(|v| v.is_object()) {
+            if let Some(name) = fc.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                legacy_name = name.to_string();
+            }
+            if let Some(args) = fc.get("arguments").and_then(Value::as_str) {
+                legacy_args.push_str(args);
+            }
+        }
+    }
+
+    let has_legacy_fc = !legacy_name.is_empty() || !legacy_args.is_empty();
+    let mut msg = Map::new();
+    msg.insert("role".into(), json!("assistant"));
+    if content.is_empty() && (!tool_calls.is_empty() || has_legacy_fc) {
+        msg.insert("content".into(), Value::Null);
+    } else {
+        msg.insert("content".into(), Value::String(content));
+    }
+    if !reasoning.is_empty() {
+        msg.insert("reasoning_content".into(), json!(reasoning));
+    }
+    if !tool_calls.is_empty() {
+        msg.insert(
+            "tool_calls".into(),
+            Value::Array(tool_calls.into_values().collect()),
+        );
+    }
+    if has_legacy_fc {
+        msg.insert(
+            "function_call".into(),
+            json!({"name": legacy_name, "arguments": legacy_args}),
+        );
+    }
+    let mut out = json!({
+        "id": id,
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": Value::Object(msg),
+            "finish_reason": finish_reason,
+        }]
+    });
+    if let Some(u) = usage {
+        out["usage"] = u;
+    }
+    out
+}
+
+/// v0.2.665：非流式聚合强制 SSE 回复时的最大收集字节，与 `sub_relay` 同量级，防止坏上游
+/// 无上限吐流把内存吃穿；超限后只保留已收前缀交给聚合器。
+const V665_AGG_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// v0.2.665：收集（已被预头守卫放行的）head + rest 为完整字节，限制总字节上限。
+async fn v665_collect_stream_bytes(
+    head: Bytes,
+    mut rest: gw_runtime::upstream::BoxStream,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(head.len().min(V665_AGG_MAX_BYTES).saturating_add(1024));
+    let head_take = head.len().min(V665_AGG_MAX_BYTES);
+    out.extend_from_slice(&head[..head_take]);
+    while out.len() < V665_AGG_MAX_BYTES {
+        match rest.next().await {
+            Some(Ok(chunk)) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let remain = V665_AGG_MAX_BYTES - out.len();
+                let take = chunk.len().min(remain);
+                out.extend_from_slice(&chunk[..take]);
+            }
+            Some(Err(e)) => return Err(e),
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 /// v0.2.663：流式预头保护结果。
@@ -2950,6 +3155,8 @@ pub async fn relay_any(
         let mut v663_reasoning_candidate = String::new();
         // v0.2.664：记录最近一次产生推理候选的分组/账号，供补发出口补齐响应头。
         let mut v663_reasoning_origin: Option<(String, String)> = None;
+        // v0.2.665：非流式请求曾遇到「上游返回 SSE 非 JSON」的账号，下一轮同一账号改按流式读取。
+        let mut v665_force_stream_acct: Option<(String, usize)> = None;
         // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
         // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
         let shape = body_shape(wire);
@@ -3424,7 +3631,11 @@ pub async fn relay_any(
                 None
             };
 
-            let upstream_stream = stream && !use_pseudo_stream;
+            let v665_force_stream_here = !stream
+                && v665_force_stream_acct
+                    .as_ref()
+                    .is_some_and(|(gid, idx)| gid == &picked.gid && *idx == picked.acct_idx);
+            let upstream_stream = (stream && !use_pseudo_stream) || v665_force_stream_here;
             // v0.2.620：跨组兜底超时缺省回落抽离为纯函数 v620_fallback_timeout_secs（逐位一致）。
             let timeout = v620_fallback_timeout_secs(g.cfg.fallback_timeout, upstream_stream);
             // ---- 首字竞速对冲（P3）：仅首个尝试、纯流式、小包、且能拿到换号备选时生效 ----
@@ -3603,6 +3814,22 @@ pub async fn relay_any(
                     retry_after,
                     raw,
                 } => {
+                    // v0.2.665：非流式请求收到 SSE（data: 开头）被 upstream.rs 判为非 JSON 时，
+                    // 这不是账号失败而是上游强制流式；放回账号并让同一账号下一轮按流式读取，
+                    // 由 Stream 分支聚合为非流式 JSON 返回，不计失败/不推失败调用记录。
+                    if v665_should_upgrade_nonstream_sse(
+                        stream,
+                        &detail,
+                        v665_force_stream_here,
+                    ) {
+                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                        v665_force_stream_acct = Some((picked.gid.clone(), picked.acct_idx));
+                        tracing::warn!(
+                            gid = %picked.gid, acct = %picked.acct_name, model = %picked.real_model,
+                            "上游对非流式请求返回 SSE（data: 开头），改为流式解析重试并聚合"
+                        );
+                        continue;
+                    }
                     // §4.239：上游拒的是「这一份请求的字节数」时，先拟合重发，不惩罚账号。
                     // 模型上下文窗口满（ErrKind::Model）不算字节上限，直接走原路径。
                     if !matches!(kind, ErrKind::Model) {
@@ -4021,12 +4248,149 @@ pub async fn relay_any(
                         .body(Body::from(final_bytes))
                         .unwrap_or_else(|_| v662_build_failed_response(wire));
                 }
-                gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
+                gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, status, .. } => {
                     // v0.2.663：流式预头保护——先扣住响应头/事件直到出现可见正文；
                     // 仅 reasoning（stream-reasononly-prehdr）或空流（stream-empty-prehdr）
                     // 不发 200 头、丢弃上游流后走现有重试/换号逻辑。
                     match v663_guard_stream_prefix(head, rest).await {
                         V663PreHeaderOutcome::Visible { head, rest } => {
+                            // v0.2.665：客户端要非流式（最初被强制 SSE 上游判非 JSON 后改流式重试）
+                            // 时，把整条 SSE 收齐并聚合为 Chat JSON，再按既有非流式出口编码返回。
+                            if !stream {
+                                let collected = match v665_collect_stream_bytes(head, rest).await {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        last_kind = ErrKind::Net;
+                                        picker::report_fail(&ctx.state, &mut ctxp, &picked, last_kind);
+                                        ctx.hist.record(&picked.gid, &ctxp.model, false);
+                                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                                        attempts.push(format!(
+                                            "{}#{}: SSE 聚合读取失败：{e}",
+                                            picked.gid, picked.acct_name
+                                        ));
+                                        continue;
+                                    }
+                                };
+                                let raw_sse = String::from_utf8_lossy(&collected);
+                                let mut chat_val = v665_aggregate_sse(&raw_sse, &model);
+                                if wants_json {
+                                    unfence_reply_when_asked(&mut chat_val, wants_json);
+                                }
+                                chat::whole_calls_repaired(&mut chat_val);
+                                crate::routing_policy::rescue_antml_text_tool_calls(&mut chat_val);
+                                ctx.compact_guard.done(&compact_key);
+                                picker::report_ok(&ctx.state, &ctxp, &picked, ms);
+                                ctx.hist.record(&picked.gid, &ctxp.model, true);
+                                let pt = chat_val
+                                    .pointer("/usage/prompt_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let ct = chat_val
+                                    .pointer("/usage/completion_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let cached_t = chat_val
+                                    .pointer("/usage/prompt_tokens_details/cached_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let tk = v628_usage_total_or_sum(
+                                    chat_val.pointer("/usage/total_tokens").and_then(Value::as_u64),
+                                    pt,
+                                    ct,
+                                );
+                                ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
+                                let total_ms = t_req.elapsed().as_millis() as u64;
+                                let gen_ms = total_ms;
+                                let gen_tps = v598_gen_tps(ct, gen_ms);
+                                let finish_reason = chat_val
+                                    .pointer("/choices/0/finish_reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                ctx.hist.record_route(
+                                    &ctxp.model,
+                                    &crate::history::RouteSample {
+                                        primary: is_primary,
+                                        ok: true,
+                                        ms,
+                                        stream: false,
+                                        ttft_ms: 0,
+                                        total_ms,
+                                        gen_ms,
+                                        attempt: attempt_u8(attempt),
+                                        completion_tokens: ct,
+                                    },
+                                );
+                                ctx.ledger.record(crate::ledger::UsageEntry {
+                                    ts: 0,
+                                    provider: picked.gid.clone(),
+                                    account: picked.acct_name.clone(),
+                                    model: ctxp.model.clone(),
+                                    protocol: wire.as_str().into(),
+                                    prompt_tokens: pt,
+                                    completion_tokens: ct,
+                                    cached_tokens: cached_t,
+                                    ttft_ms: 0,
+                                    total_ms,
+                                    ok: true,
+                                    cost_usd: 0.0,
+                                    extra: Some(ledger_extra(
+                                        &model,
+                                        &picked.real_model,
+                                        &client_key_label,
+                                        proxy.as_deref(),
+                                        attempt,
+                                        "",
+                                        false,
+                                        is_primary,
+                                        status,
+                                        hedge_used,
+                                        finish_reason,
+                                        purpose,
+                                    )),
+                                });
+                                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                                ctx.state.note_http_result(true);
+                                crate::callhist::push(
+                                    ctx,
+                                    gw_runtime::state::CallRecord {
+                                        ts: gw_runtime::state::now_millis(),
+                                        gid: picked.gid.clone(),
+                                        model: ctxp.model.clone(),
+                                        account: picked.acct_name.clone(),
+                                        stream: false,
+                                        ms: total_ms,
+                                        ok: true,
+                                        note: "sse-aggregated".into(),
+                                        protocol: wire.as_str().into(),
+                                        req_model: model.clone(),
+                                        real_model: picked.real_model.clone(),
+                                        status,
+                                        ttft_ms: 0,
+                                        prompt_tokens: pt,
+                                        completion_tokens: ct,
+                                        cached_tokens: cached_t,
+                                        client_key: client_key_label.clone(),
+                                        proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
+                                        attempt: attempt_u8(attempt),
+                                        total_ms,
+                                        gen_ms,
+                                        gen_tps,
+                                        recovered: attempt > 0,
+                                        ..Default::default()
+                                    },
+                                );
+                                if let Some(m) = mask_map.as_ref() {
+                                    m.unmask_value(&mut chat_val);
+                                }
+                                let encoded = encode_nonstream_response(wire, &chat_val, &model);
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .header("x-gateway-group", &picked.gid)
+                                    .header("x-gateway-account", &picked.acct_name)
+                                    .body(Body::from(encoded.to_string()))
+                                    .unwrap_or_else(|_| v662_build_failed_response(wire));
+                            }
                             // §4.244：流式摘要同样算成功，清掉失败计数。
                             ctx.compact_guard.done(&compact_key);
                             picker::report_ok(&ctx.state, &ctxp, &picked, ms);
@@ -8280,5 +8644,266 @@ mod tests {
             assert!(!bytes.is_empty(), "wire={:?}", wire);
             assert!(shown.contains("fallback-answer"), "wire={:?}", wire);
         }
+    }
+
+    #[test]
+    fn v665_sse_nonjson_detection_and_retry_plan() {
+        use super::{v665_should_upgrade_nonstream_sse, v665_sse_nonjson_detail};
+
+        // 真实报错形态：固定前缀后接 SSE 行首，截断到 200 字符也保持可识别。
+        assert!(v665_sse_nonjson_detail(
+            "上游返回的不是合法 JSON：data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"
+        ));
+        assert!(v665_sse_nonjson_detail(
+            "上游返回的不是合法 JSON：event: message\ndata: {}"
+        ));
+        assert!(v665_sse_nonjson_detail("上游返回的不是合法 JSON：id: 1"));
+        assert!(v665_sse_nonjson_detail("上游返回的不是合法 JSON：retry: 5000"));
+        assert!(v665_sse_nonjson_detail("上游返回的不是合法 JSON：: keepalive"));
+        assert!(v665_sse_nonjson_detail(
+            "上游返回的不是合法 JSON：  \u{feff}data: x"
+        ));
+        let truncated = format!(
+            "上游返回的不是合法 JSON：data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}",
+            "x".repeat(300)
+        );
+        assert!(v665_sse_nonjson_detail(&truncated));
+
+        // 其它非法 JSON / HTML / 非固定前缀不得误升级流式。
+        assert!(!v665_sse_nonjson_detail("上游返回的不是合法 JSON：<html>login</html>"));
+        assert!(!v665_sse_nonjson_detail("上游返回的不是合法 JSON：{\"choices\":"));
+        assert!(!v665_sse_nonjson_detail("上游返回的不是合法 JSON：plain text"));
+        assert!(!v665_sse_nonjson_detail("上游返回的不是合法 JSON: data: {}"));
+        assert!(!v665_sse_nonjson_detail("假成功：上游返回 HTML 页面"));
+        assert!(!v665_sse_nonjson_detail(""));
+
+        // 升级条件：仅非流式 + 未升级过 + 详情为 SSE 非 JSON。
+        let detail = "上游返回的不是合法 JSON：data: {}";
+        assert!(v665_should_upgrade_nonstream_sse(false, detail, false));
+        assert!(!v665_should_upgrade_nonstream_sse(true, detail, false));
+        assert!(!v665_should_upgrade_nonstream_sse(false, detail, true));
+        assert!(!v665_should_upgrade_nonstream_sse(
+            false,
+            "上游返回的不是合法 JSON：<html>",
+            false
+        ));
+    }
+
+    #[test]
+    fn v665_aggregate_sse_tools_legacy_length_dup_done() {
+        use super::v665_aggregate_sse;
+
+        // 正常内容 + reasoning_content + 工具调用分片 + usage + 重复 [DONE]。
+        let main_sse = concat!(
+            r#"data: {"id":"cmpl-1","model":"up-m","choices":[{"delta":{"role":"assistant","content":"你"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"content":"好","reasoning_content":"想"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+            "data: [DONE]\n\n",
+        );
+        let main = v665_aggregate_sse(main_sse, "fallback");
+        assert_eq!(main["id"], "cmpl-1");
+        assert_eq!(main["model"], "up-m");
+        assert_eq!(main["object"], "chat.completion");
+        assert_eq!(main["choices"][0]["message"]["content"], "你好");
+        assert_eq!(main["choices"][0]["message"]["reasoning_content"], "想");
+        assert_eq!(main["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(main["choices"][0]["message"]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            main["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            main["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"q":"x"}"#
+        );
+        assert!(main["choices"][0]["message"].get("function_call").is_none());
+        assert_eq!(main["usage"]["prompt_tokens"], 3);
+        assert_eq!(main["usage"]["completion_tokens"], 4);
+        assert_eq!(main["usage"]["total_tokens"], 7);
+
+        // 旧版 delta.function_call + finish_reason=length：合并成 message.function_call，
+        // 无可见正文时 content 为 null（与 OpenAI 非流式旧格式一致）。
+        let legacy_sse = concat!(
+            r#"data: {"id":"legacy-1","choices":[{"delta":{"function_call":{"name":"old_fn","arguments":"{\"a\":"}}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"function_call":{"arguments":"1}"}},"finish_reason":"length"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let legacy = v665_aggregate_sse(legacy_sse, "hint");
+        assert_eq!(legacy["id"], "legacy-1");
+        assert_eq!(legacy["model"], "hint");
+        assert_eq!(legacy["choices"][0]["finish_reason"], "length");
+        assert_eq!(legacy["choices"][0]["message"]["content"], Value::Null);
+        assert_eq!(
+            legacy["choices"][0]["message"]["function_call"]["name"],
+            "old_fn"
+        );
+        assert_eq!(
+            legacy["choices"][0]["message"]["function_call"]["arguments"],
+            r#"{"a":1}"#
+        );
+        assert!(legacy["choices"][0]["message"].get("tool_calls").is_none());
+
+        // reasoning / reasoning_content 两种字段都并入 reasoning_content；仅推理仍保留空串。
+        let reason_sse = concat!(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"思"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"reasoning":"考"},"finish_reason":"length"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let reason = v665_aggregate_sse(reason_sse, "hint");
+        assert_eq!(reason["id"], "chatcmpl-wb");
+        assert_eq!(reason["model"], "hint");
+        assert_eq!(reason["choices"][0]["message"]["content"], "");
+        assert_eq!(reason["choices"][0]["message"]["reasoning_content"], "思考");
+        assert_eq!(reason["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn v665_nonstream_sse_mask_unmask_headers_and_wire_encode() {
+        use super::{v664_backfill_headers, v665_aggregate_sse};
+        use crate::mask::MaskMap;
+
+        // MaskMap 占位符经聚合后由 unmask_value 还原，再交给五种线协议非流式编码器。
+        let mut mm = MaskMap::new([9u8; 32], false);
+        let masked = mm.mask_str("alice@example.com");
+        assert_eq!(masked, "{{EMAIL_42a63cda}}");
+        let sse = format!(
+            "data: {{\"id\":\"m1\",\"choices\":[{{\"delta\":{{\"content\":\"leak {masked}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let mut val = v665_aggregate_sse(&sse, "m");
+        assert_eq!(
+            val["choices"][0]["message"]["content"],
+            format!("leak {masked}")
+        );
+        mm.unmask_value(&mut val);
+        assert_eq!(
+            val["choices"][0]["message"]["content"],
+            "leak alice@example.com"
+        );
+        let chat = encode_nonstream_response(Wire::Chat, &val, "m");
+        assert_eq!(
+            chat["choices"][0]["message"]["content"],
+            "leak alice@example.com"
+        );
+        for wire in [
+            Wire::Chat,
+            Wire::Completions,
+            Wire::Anthropic,
+            Wire::Gemini,
+            Wire::Responses,
+        ] {
+            let out = encode_nonstream_response(wire, &val, "m");
+            let text = out.to_string();
+            assert!(!text.is_empty(), "wire={wire:?}");
+            assert!(text.contains("alice@example.com"), "wire={wire:?} out={text}");
+            assert!(!text.contains("{{EMAIL_"), "wire={wire:?} 占位符未还原: {text}");
+        }
+
+        // [推理候选] 补发出口响应头仍按来源补齐、空白省略。
+        assert_eq!(
+            v664_backfill_headers(Some(("g1", "acct-1"))),
+            vec![
+                ("x-gateway-group", "g1".to_string()),
+                ("x-gateway-account", "acct-1".to_string()),
+            ]
+        );
+        assert_eq!(
+            v664_backfill_headers(Some(("", "acct-1"))),
+            vec![("x-gateway-account", "acct-1".to_string())]
+        );
+        assert!(v664_backfill_headers(None).is_empty());
+    }
+
+    #[test]
+    fn v665_stream_guard_zero_copy_fail_open_and_collect_edges() {
+        use super::{
+            v663_guard_stream_prefix, v664_preheader_fail_open, v664_preheader_limit_reached,
+            v665_collect_stream_bytes, V663PreHeaderDecision, V663PreHeaderOutcome,
+            V663_PREHDR_MAX_BYTES, V665_AGG_MAX_BYTES,
+        };
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+
+        // 正常可见正文流：head 原字节零拷贝直通，rest 尾部事件不丢。
+        let visible = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        );
+        let orig_ptr = visible.as_ptr();
+        let tail = Bytes::from_static(b"data: [DONE]\n\n");
+        let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+            tail.clone(),
+        )]));
+        match v664_block_on(v663_guard_stream_prefix(visible, rest)) {
+            V663PreHeaderOutcome::Visible { head, mut rest } => {
+                assert_eq!(head.as_ptr(), orig_ptr, "可见正文头应零拷贝直通");
+                let next = v664_block_on(rest.next()).expect("尾部事件").expect("ok");
+                assert_eq!(next, tail);
+                assert!(v664_block_on(rest.next()).is_none());
+            }
+            V663PreHeaderOutcome::Retry { exit, .. } => panic!("可见正文不应重试: {exit}"),
+        }
+        // v0.2.664 的旧版 function_call 可见性边界保持：真实增量 Visible，空增量待续。
+        let legacy_inc = b"data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":\"}}}]}\n\n";
+        assert_eq!(
+            super::v663_preheader_decision(legacy_inc),
+            V663PreHeaderDecision::Visible
+        );
+        let legacy_empty = b"data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"\",\"arguments\":\"\"}}}]}\n\n";
+        assert_eq!(
+            super::v663_preheader_decision(legacy_empty),
+            V663PreHeaderDecision::Pending
+        );
+
+        // fail-open 上限边界与策略不变：16383 不触发，16384 / usize::MAX 触发并放行原头。
+        assert_eq!(v664_preheader_fail_open(), V663PreHeaderDecision::Visible);
+        assert!(!v664_preheader_limit_reached(V663_PREHDR_MAX_BYTES - 1));
+        assert!(v664_preheader_limit_reached(V663_PREHDR_MAX_BYTES));
+        assert!(v664_preheader_limit_reached(usize::MAX));
+        let pad = "x".repeat(17_000);
+        let big = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"role\":\"assistant\",\"pad\":\"{pad}\"}}}}]}}\n\n"
+        );
+        let big_head = Bytes::from(big.clone());
+        let late = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n");
+        let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+            late.clone(),
+        )]));
+        match v664_block_on(v663_guard_stream_prefix(big_head, rest)) {
+            V663PreHeaderOutcome::Visible { head, mut rest } => {
+                assert_eq!(&head[..], big.as_bytes());
+                let next = v664_block_on(rest.next()).expect("限流放行后 rest").expect("ok");
+                assert_eq!(next, late);
+            }
+            V663PreHeaderOutcome::Retry { .. } => panic!("超上限应 fail-open 放行"),
+        }
+
+        // 非流式 SSE 聚合收集：head + 多块按顺序拼接、忽略空块、读错误原样上抛。
+        assert_eq!(V665_AGG_MAX_BYTES, 32 * 1024 * 1024);
+        let rest = Box::pin(futures_util::stream::iter(vec![
+            Ok::<Bytes, String>(Bytes::from_static(b"cd")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"ef")),
+        ]));
+        let got = v664_block_on(v665_collect_stream_bytes(Bytes::from_static(b"ab"), rest))
+            .expect("收集成功");
+        assert_eq!(got, b"abcdef");
+        let rest = Box::pin(futures_util::stream::iter(vec![
+            Ok::<Bytes, String>(Bytes::from_static(b"part")),
+            Err::<Bytes, String>("reset".into()),
+        ]));
+        let err = v664_block_on(v665_collect_stream_bytes(Bytes::new(), rest))
+            .expect_err("读错误应上抛");
+        assert_eq!(err, "reset");
     }
 }
