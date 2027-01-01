@@ -8742,7 +8742,7 @@ mod tests {
         assert_eq!(legacy["id"], "legacy-1");
         assert_eq!(legacy["model"], "hint");
         assert_eq!(legacy["choices"][0]["finish_reason"], "length");
-        assert_eq!(legacy["choices"][0]["message"]["content"], Value::Null);
+        assert!(legacy["choices"][0]["message"]["content"].is_null());
         assert_eq!(
             legacy["choices"][0]["message"]["function_call"]["name"],
             "old_fn"
