@@ -41,6 +41,17 @@ fn ov_refresh_ttl(focused: bool) -> f64 {
     if focused { OV_TTL_FOCUSED } else { OV_TTL_UNFOCUSED }
 }
 
+/// v0.2.669：刷新按钮强制重拉 `ov_calls` 的纯条件 —— 仅当需要调用流水、当前可轮询
+/// （未隐藏 / 未最小化）且没有在途请求时才发；避免隐藏或最小化状态下被强制请求穿透。
+fn ov_should_force_calls(need_calls: bool, poll: bool, inflight: bool) -> bool {
+    need_calls && poll && !inflight
+}
+
+/// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
+fn ov_stats_has_calls(stats: &Value) -> bool {
+    stats.get("calls").map_or(false, Value::is_array)
+}
+
 /// v0.2.667：stats 是否比 ov_calls 更晚返回（用于避免写操作 / 托盘动作刷新 stats 后仍展示陈旧 ov_calls）。
 fn ov_stats_is_newer(stats_at: Option<Instant>, own_at: Option<Instant>) -> bool {
     match (stats_at, own_at) {
@@ -58,17 +69,22 @@ fn ov_stats_is_newer(stats_at: Option<Instant>, own_at: Option<Instant>) -> bool
 /// 不再优先展示陈旧的 ov_calls 快照；常规轮询同帧先发 stats 后发 ov_calls，仍优先 ov_calls。
 fn ov_pick_calls(own: &Value, stats: &Value, legacy: &Value, stats_newer: bool) -> Vec<Value> {
     let a = jarr(own, "calls");
-    let stats_loaded = !stats.is_null();
-    // v0.2.668：stats 已加载且更新鲜时直接采用 stats.calls（即使为空也不再回退陈旧快照）；
-    // 否则 own 非空优先，own 为空时 stats 已加载仍以 stats 为准，仅在 stats 未返回时退回 legacy。
-    if stats_newer && stats_loaded {
+    let stats_arrived = !stats.is_null();
+    // v0.2.669：只有 stats 确实携带数组形式的 calls 才算有效载荷；空数组仍视为有效（权威空结果），
+    // 但缺失 calls / calls 非数组 / 顶层非对象的畸形载荷不再被当成「stats 说没有调用」。
+    let stats_valid = ov_stats_has_calls(stats);
+    // v0.2.668：stats 已到达、载荷有效且更新鲜时直接采用 stats.calls（即使为空也不再回退陈旧快照）；
+    // v0.2.669：畸形 stats 更新鲜时不丢弃已有的有效 ov_calls 行。
+    if stats_arrived && stats_valid && stats_newer {
         return jarr(stats, "calls").to_vec();
     }
     if !a.is_empty() {
         return a.to_vec();
     }
-    if stats_loaded {
-        return jarr(stats, "calls").to_vec();
+    if stats_arrived {
+        // stats 已到达：有效载荷以 stats.calls 为准（可为空）；畸形载荷返回空，且不回退 legacy，
+        // 避免展示可能被日志页筛选污染的共享 calls 缓存。
+        return if stats_valid { jarr(stats, "calls").to_vec() } else { Vec::new() };
     }
     jarr(legacy, "calls").to_vec()
 }
@@ -1251,7 +1267,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     if out.force {
         app.force_all();
         // v0.2.666：刷新按钮同时强制重拉概览专属调用流水；若 ui.rs 的 wants 已纳入 ov_calls 则避免重复投递。
-        if ov_need_calls && !app.api.inflight.contains_key(OV_CALLS_KEY) {
+        // v0.2.669：隐藏 / 最小化时也不强制发请求。
+        if ov_should_force_calls(ov_need_calls, ov_poll, app.api.inflight.contains_key(OV_CALLS_KEY)) {
             app.fail_at.remove(OV_CALLS_KEY);
             app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
         }
@@ -1629,6 +1646,52 @@ mod tests {
         assert!(ov_stats_is_newer(Some(t1), None));
         assert!(!ov_stats_is_newer(None, Some(t0)));
         assert!(!ov_stats_is_newer(None, None));
+    }
+
+    #[test]
+    fn v669_ov_pick_calls_malformed_stats_keeps_valid_own() {
+        let own = serde_json::json!({"calls": [{"id": "own-60"}]});
+        let legacy = serde_json::json!({"calls": [{"id": "legacy"}]});
+        // stats 更新鲜但载荷畸形（calls 非数组 / 缺失 / 顶层非对象）：不丢弃有效的 ov_calls 行。
+        for bad_stats in [
+            serde_json::json!({"calls": "not-an-array"}),
+            serde_json::json!({"calls": {"oops": 1}}),
+            serde_json::json!({"calls": null}),
+            serde_json::json!({"error": "bad gateway"}),
+            serde_json::json!(["not", "an", "object"]),
+            serde_json::json!("oops"),
+        ] {
+            let got = ov_pick_calls(&own, &bad_stats, &legacy, true);
+            assert_eq!(got.len(), 1);
+            assert_eq!(call_id(&got[0]), Some("own-60"));
+        }
+        // 有效的 stats.calls（含空数组）仍是权威结果：更新鲜时覆盖 own。
+        let valid_empty = serde_json::json!({"calls": []});
+        assert!(ov_pick_calls(&own, &valid_empty, &legacy, true).is_empty());
+        let valid_rows = serde_json::json!({"calls": [{"id": "stats"}]});
+        let got = ov_pick_calls(&own, &valid_rows, &legacy, true);
+        assert_eq!(call_id(&got[0]), Some("stats"));
+        // own 畸形且 stats 畸形：返回空，且 stats 已到达时不回退 legacy。
+        let bad_own = serde_json::json!({"calls": "not-an-array"});
+        let bad_stats = serde_json::json!({"calls": {"oops": 1}});
+        assert!(ov_pick_calls(&bad_own, &bad_stats, &legacy, false).is_empty());
+        assert!(ov_pick_calls(&bad_own, &bad_stats, &legacy, true).is_empty());
+        // stats 未返回（null）时才退回 legacy。
+        let got = ov_pick_calls(&bad_own, &Value::Null, &legacy, false);
+        assert_eq!(call_id(&got[0]), Some("legacy"));
+    }
+
+    #[test]
+    fn v669_ov_should_force_calls_requires_need_poll_and_no_inflight() {
+        assert!(ov_should_force_calls(true, true, false));
+        // 隐藏 / 最小化（poll=false）不强制发请求。
+        assert!(!ov_should_force_calls(true, false, false));
+        // 无消费模块不发。
+        assert!(!ov_should_force_calls(false, true, false));
+        // 已有在途请求不重复投递。
+        assert!(!ov_should_force_calls(true, true, true));
+        assert!(!ov_should_force_calls(true, false, true));
+        assert!(!ov_should_force_calls(false, false, false));
     }
 }
 

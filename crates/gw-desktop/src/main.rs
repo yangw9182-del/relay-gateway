@@ -35,6 +35,13 @@ const APP_USER_MODEL_ID: &str = "com.relaygateway.desktop";
 /// v0.2.668：Shell 要求显式 AppUserModelID 少于 128 个 UTF-16 单元（含结尾 NUL）。
 const APP_USER_MODEL_ID_LIMIT_UTF16: usize = 128;
 
+/// v0.2.669：严格校验 AUMID 缓冲满足 Shell 上限 —— 长度必须「小于」128 个 UTF-16 单元
+/// （含结尾 NUL，即最多 127 个单元 / 126 个可见单元 + NUL），且末位必须是 NUL。
+/// 旧版按 `len > 128` 放行，会误放行 len == 128（127 单元 + NUL）这一 Shell 必然拒绝的边界。
+fn aumid_fits_limit(wide: &[u16]) -> bool {
+    wide.len() < APP_USER_MODEL_ID_LIMIT_UTF16 && wide.last().copied() == Some(0)
+}
+
 /// v0.2.667：AUMID 的 UTF-16 零结尾缓冲抽成纯函数，便于单测校验结尾与内容。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn aumid_wide() -> Vec<u16> {
@@ -42,7 +49,7 @@ fn aumid_wide() -> Vec<u16> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    debug_assert!(wide.len() <= APP_USER_MODEL_ID_LIMIT_UTF16);
+    debug_assert!(aumid_fits_limit(&wide));
     wide
 }
 
@@ -52,8 +59,8 @@ fn aumid_wide() -> Vec<u16> {
 fn set_app_user_model_id() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let wide = aumid_wide();
-    // v0.2.668：超长直接跳过，避免必然失败的 Shell 调用。
-    if wide.len() > APP_USER_MODEL_ID_LIMIT_UTF16 {
+    // v0.2.669：超长 / 未正确零结尾直接跳过，避免必然失败的 Shell 调用。
+    if !aumid_fits_limit(&wide) {
         return;
     }
     // HRESULT < 0 表示失败：此时不阻塞启动，窗口仍会回退到 with_icon / exe 资源图标。
@@ -638,5 +645,24 @@ mod tests {
             conf.get("identifier").and_then(|v| v.as_str()),
             Some(APP_USER_MODEL_ID)
         );
+    }
+
+    #[test]
+    fn v669_aumid_limit_is_strictly_less_than_128_including_nul() {
+        // 126 个可见单元 + NUL = 127：合法边界。
+        let mut ok = vec![b'a' as u16; 126];
+        ok.push(0);
+        assert_eq!(ok.len(), APP_USER_MODEL_ID_LIMIT_UTF16 - 1);
+        assert!(aumid_fits_limit(&ok));
+        // 127 个可见单元 + NUL = 128：旧版 `len > 128` 会误放行，现必须拒绝。
+        let mut too_long = vec![b'a' as u16; 127];
+        too_long.push(0);
+        assert_eq!(too_long.len(), APP_USER_MODEL_ID_LIMIT_UTF16);
+        assert!(!aumid_fits_limit(&too_long));
+        // 空缓冲 / 缺少结尾 NUL 一律拒绝。
+        assert!(!aumid_fits_limit(&[]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, b'b' as u16]));
+        // 当前常量对应的缓冲仍然通过。
+        assert!(aumid_fits_limit(&aumid_wide()));
     }
 }

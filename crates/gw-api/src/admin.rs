@@ -2602,7 +2602,8 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
             normal_balance += bal;
         }
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
-        let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
+        // v0.2.669：脏 last_run 先 trim/剥 BOM 再解析，避免掉出近期记录。
+        let ts = parse_local_secs(gw_runtime::checkin::trim_day_input(v.last_run.as_str())).unwrap_or(0);
         // v0.2.609：7 天窗口判定走纯函数 v609_recent_checkin_ts（逐位一致）。
         if v609_recent_checkin_ts(ts, now_s) {
             // 面板要按「今天」标记，得把 day 一起给出去，否则跨零点后
@@ -2850,7 +2851,8 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
         if !v667_last_run_is_today(v.last_run.as_str(), &today) {
             continue;
         }
-        let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
+        // v0.2.669：脏 last_run（首尾空白/BOM）先归一再解析，避免 ts 落成 0。
+        let ts = parse_local_secs(gw_runtime::checkin::trim_day_input(v.last_run.as_str())).unwrap_or(0);
         recent_checkins.push(json!({
             "name": name,
             "ok": v.ok,
@@ -4284,7 +4286,9 @@ fn v667_last_run_is_today(last_run: &str, today: &str) -> bool {
     if today.is_empty() {
         return false;
     }
-    last_run.get(..10) == Some(today)
+    // v0.2.669：与 checkin::parse_day_secs 同口径先 trim/剥 BOM，脏 last_run 不丢今天记录。
+    let s = gw_runtime::checkin::trim_day_input(last_run);
+    s.get(..10) == Some(today)
 }
 
 /// v0.2.668：单站失败是否值得外层重试。
@@ -12727,8 +12731,8 @@ mod v661_tests {
     // ---------- v0.2.667：签到排序保留 pending 队尾 + 用量最近签到按本地日期过滤 ----------
     #[test]
     fn v667_checkin_order_keeps_pending_tail_and_usage_today_filter() {
-        use super::{v667_checkin_order_key, v667_last_run_is_today};
-        use gw_runtime::checkin::{CheckinSite, SiteState};
+        use super::{parse_local_secs, v667_checkin_order_key, v667_last_run_is_today};
+        use gw_runtime::checkin::{trim_day_input, CheckinSite, SiteState};
 
         // 本地日期前缀判定：今天任意时刻为 true，昨天/明天/空串/坏格式为 false。
         assert!(v667_last_run_is_today("2027-01-02 00:00:00", "2027-01-02"));
@@ -12741,6 +12745,16 @@ mod v661_tests {
         // 非 ASCII / 短串不 panic。
         assert!(!v667_last_run_is_today("中文日期前缀超过十个字符", "2027-01-02"));
         assert!(!v667_last_run_is_today("2027-01", "2027-01-02"));
+        // v0.2.669：首尾空白 / 前导 BOM 的脏 last_run 先归一再比日期前缀。
+        assert!(v667_last_run_is_today(" 2027-01-02 09:00:00", "2027-01-02"));
+        assert!(v667_last_run_is_today("\u{feff}2027-01-02 09:00:00", "2027-01-02"));
+        assert!(v667_last_run_is_today(" \u{feff}2027-01-02 ", "2027-01-02"));
+        assert!(!v667_last_run_is_today(" 2027-01-01 09:00:00", "2027-01-02"));
+        // 同一归一函数让脏 last_run 的 ts 解析与干净串一致。
+        assert_eq!(
+            parse_local_secs(trim_day_input(" \u{feff}2027-01-02 09:00:00 \r\n")),
+            parse_local_secs("2027-01-02 09:00:00")
+        );
 
         let base = CheckinSite {
             name: "普通小站".into(),

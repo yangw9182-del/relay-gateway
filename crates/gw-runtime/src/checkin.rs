@@ -542,8 +542,8 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
     if v.cred_n >= 3 && v.msg.contains("登录失败") && !is_login_failure_transient(&v.msg) {
         return true;
     }
-    // 今天已失败 3 次：当天不再打扰上游
-    let last_day = day_prefix(v.last_run.as_str());
+    // 今天已失败 3 次：当天不再打扰上游（v0.2.669：先 trim/剥 BOM，脏 last_run 不丢当天判定）
+    let last_day = day_prefix(trim_day_input(v.last_run.as_str()));
     if last_day == today && v.fail_n >= 3 {
         return true;
     }
@@ -567,7 +567,8 @@ fn day_prefix(s: &str) -> &str {
 
 /// v0.2.572：日期文本解析前归一 —— 去首尾空白并剥掉一个前导 UTF-8 BOM
 /// （Windows 记事本写回的 `_ck_*.json` / `humi.json` 常见），常规输入逐字节不变。
-fn trim_day_input(s: &str) -> &str {
+/// v0.2.669：开放给 gw-api 的 `last_run` 日期前缀判定共用。
+pub fn trim_day_input(s: &str) -> &str {
     let t = s.trim();
     t.strip_prefix('\u{feff}').unwrap_or(t).trim()
 }
@@ -765,7 +766,8 @@ impl SkipAux {
             return true;
         }
         let msg = v.msg.as_str();
-        let last_day = day_prefix(v.last_run.as_str());
+        // v0.2.669：与 parse_day_secs 同口径归一，脏 last_run 的日期前缀/7 天窗口判定才一致。
+        let last_day = day_prefix(trim_day_input(v.last_run.as_str()));
         let last_ts = parse_day_secs(last_day);
         // 7 天内确认站点本身不支持签到的
         if ["签到功能未启用", "Check-in feature is not enabled", "非NewAPI系"]
@@ -4295,6 +4297,55 @@ mod v668_tests {
         assert!(aux.should_skip(&skip_state, "real_cred", now, &today));
         assert!(aux.should_skip(&skip_state, "bare_cred", now, &today));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v669_dirty_last_run_trimmed_in_skip_checks() {
+        // v0.2.669：last_run 带首尾空白/前导 BOM 时，skip 判定仍按归一后的日期前缀比较。
+        let mut state = CheckinState::default();
+        for (name, lr) in [
+            ("ws", " 2026-12-20 09:00:00 "),
+            ("bom", "\u{feff}2026-12-20 09:00:00"),
+            ("tab", "\t2026-12-20"),
+        ] {
+            state.sites.insert(
+                name.into(),
+                SiteState {
+                    last_run: Text(Some(lr.into())),
+                    fail_n: 3,
+                    msg: "http429 Too Many Requests".into(),
+                    ..SiteState::default()
+                },
+            );
+        }
+        let today = "2026-12-20";
+        let aux = SkipAux::default();
+        for name in ["ws", "bom", "tab"] {
+            assert!(
+                should_skip_site(&state, name, 0, today),
+                "should_skip_site 应跳过脏 last_run 的今日三败站 {name}"
+            );
+            assert!(
+                aux.should_skip(&state, name, 0, today),
+                "SkipAux 应跳过脏 last_run 的今日三败站 {name}"
+            );
+            assert!(!should_skip_site(&state, name, 0, "2026-12-21"));
+            assert!(!aux.should_skip(&state, name, 0, "2026-12-21"));
+        }
+        // 7 天不支持窗口同样受益：脏 last_run 的日期前缀能解析出 last_ts。
+        let mut aux_state = CheckinState::default();
+        aux_state.sites.insert(
+            "nodaily".into(),
+            SiteState {
+                last_run: Text(Some(" 2026-12-20 09:00:00".into())),
+                msg: "签到功能未启用".into(),
+                ..SiteState::default()
+            },
+        );
+        let t = parse_day_secs(today).expect("valid date");
+        // 跨日后靠 last_ts 的 7 天窗口：窗口内跳过、过期放行。
+        assert!(aux.should_skip(&aux_state, "nodaily", (t + 3600) as u64, "2026-12-21"));
+        assert!(!aux.should_skip(&aux_state, "nodaily", (t + 8 * 86400) as u64, "2026-12-28"));
     }
 }
 

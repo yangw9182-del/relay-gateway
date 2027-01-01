@@ -826,9 +826,6 @@ impl NativeApp {
             View::Overview => {
                 v.push(("checkin_status".into(), "/api/checkin/status".into(), 10.0));
                 let d = &self.dash;
-                if d.has("tiers") || d.has("hot") {
-                    v.push(("groups_full".into(), "/api/groups?offset=0&limit=2000&enabled=1".into(), 15.0));
-                }
                 if d.has("freeQuota") {
                     v.push(("models_list".into(), "/api/models".into(), 60.0));
                 }
@@ -869,6 +866,17 @@ impl NativeApp {
                 }
             }
             _ => {}
+        }
+        // v0.2.669：站点列（监控流水 / 调用历史 / 签到与使用统计卡 / 登录反代顶部统计）与概览 calls 卡片
+        // 都依赖 groups_full 缓存（分组 name/path）；此前仅在概览 tiers/hot 卡片存在时拉取，直接进入其余页
+        // 或概览只保留 calls 卡片时分组缓存为空，站点列只能回退 gid。统一由 v669_groups_needed 决定，避免重复 push。
+        if v669_groups_needed(
+            self.view.id(),
+            self.dash.has("tiers"),
+            self.dash.has("hot"),
+            self.dash.has("calls"),
+        ) {
+            v.push(("groups_full".into(), "/api/groups?offset=0&limit=2000&enabled=1".into(), 15.0));
         }
         if matches!(self.view, View::Subscriptions | View::Plugins) {
             v.push(("providers".into(), "/api/providers".into(), 10.0));
@@ -8268,12 +8276,11 @@ impl NativeApp {
                         let a_on = jbool(a, "enabled");
                         let has_ref = jbool(a, "has_refresh");
                         let relog = jbool(a, "needs_relogin");
-                        let label = a
-                            .get("label")
-                            .and_then(|x| x.as_str())
-                            .or_else(|| a.get("name").and_then(|x| x.as_str()))
-                            .unwrap_or("-")
-                            .to_string();
+                        // v0.2.669：与重登提醒合并共用显示名口径 —— label 为空串 / 空白时回退 name，全空显示「-」。
+                        let label = {
+                            let s = v669_acct_label(a);
+                            if s.is_empty() { "-".to_string() } else { s.to_string() }
+                        };
                         let armed = self
                             .sub_confirm
                             .as_ref()
@@ -9901,45 +9908,46 @@ impl NativeApp {
         let ut = cu.get("usage_today").cloned().unwrap_or(Value::Null);
         let has_ut = !ut.is_null();
         let loaded = has_ut || !ck.is_null();
-        let points_bal = if ut.get("points_balance").is_some() {
+        // v0.2.669：多级回退改走 v669_present（非 null 才算存在）—— 键存在但值为 null 时继续回退下一来源。
+        let points_bal = if v669_present(&ut, "points_balance") {
             jf(&ut, "points_balance")
-        } else if ut.get("balance").is_some() {
+        } else if v669_present(&ut, "balance") {
             jf(&ut, "balance")
         } else if !ck.is_null() {
             jf(&ck, "normal_balance") + jf(&ck, "big_balance")
         } else {
             0.0
         };
-        let spent = if ut.get("points_spent").is_some() {
+        let spent = if v669_present(&ut, "points_spent") {
             jf(&ut, "points_spent")
-        } else if ut.get("spend_points").is_some() {
+        } else if v669_present(&ut, "spend_points") {
             jf(&ut, "spend_points")
-        } else if ut.get("used_points").is_some() {
+        } else if v669_present(&ut, "used_points") {
             jf(&ut, "used_points")
-        } else if ledger.get("points_spent").is_some() {
+        } else if v669_present(&ledger, "points_spent") {
             jf(&ledger, "points_spent")
         } else {
             0.0
         };
-        let calls_today = if ut.get("calls_today").is_some() {
+        let calls_today = if v669_present(&ut, "calls_today") {
             jint(&ut, "calls_today")
-        } else if ut.get("calls").is_some() {
+        } else if v669_present(&ut, "calls") {
             jint(&ut, "calls")
         } else {
             jint(&ck, "calls_today")
         };
-        let checked = if ut.get("checked_in_today").is_some() {
+        let checked = if v669_present(&ut, "checked_in_today") {
             jbool(&ut, "checked_in_today")
-        } else if ut.get("checkin_ok_today").is_some() {
+        } else if v669_present(&ut, "checkin_ok_today") {
             jint(&ut, "checkin_ok_today") > 0
-        } else if ut.get("checkin_ran_today").is_some() {
+        } else if v669_present(&ut, "checkin_ran_today") {
             jint(&ut, "checkin_ran_today") > 0
         } else {
             jint(&ck, "ok_today") > 0 || jint(&ck, "ran_today") > 0
         };
-        let points_today = if ut.get("points_today").is_some() {
+        let points_today = if v669_present(&ut, "points_today") {
             jf(&ut, "points_today")
-        } else if ut.get("today_in").is_some() {
+        } else if v669_present(&ut, "today_in") {
             jf(&ut, "today_in")
         } else {
             jf(&ck, "today_in")
@@ -14321,6 +14329,37 @@ pub fn v668_site_label_groups(row: &Value, groups: &[Value]) -> String {
     v666_site_label(jstr(row, "site_host"), jstr(row, "site"), &gname, &gpath, &gid)
 }
 
+/// v0.2.669：是否需要拉取 `groups_full`（分组 name/path 供站点列展示）——
+/// 监控流水 / 调用历史 / 签到中心 / 登录反代（顶部「签到与使用统计」卡）恒需要；
+/// 概览仅在 tiers / hot / calls 任一卡片存在时需要（这些卡片会读取分组数据）；其余视图不需要。
+pub fn v669_groups_needed(view_id: &str, has_tiers: bool, has_hot: bool, has_calls: bool) -> bool {
+    match view_id {
+        "overview" => has_tiers || has_hot || has_calls,
+        "logs" | "callhistory" | "checkin" | "subscriptions" => true,
+        _ => false,
+    }
+}
+
+/// v0.2.669：账号显示名取首个非空字段（逐项 trim，空串跳过）：label → name；
+/// 全部缺失 / 空白时返回空串（调用方自行兜底）。
+pub fn v669_acct_label(a: &Value) -> &str {
+    for k in ["label", "name"] {
+        if let Some(s) = a.get(k).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    ""
+}
+
+/// v0.2.669：JSON 字段「有效存在」（非 null）判定 —— 用于签到与使用统计卡多级回退，
+/// 键存在但值为 null 时视为缺失并继续回退下一来源；false / 0 / 空串仍视为存在。
+pub fn v669_present(v: &Value, key: &str) -> bool {
+    matches!(v.get(key), Some(x) if !x.is_null())
+}
+
 /// v0.2.666：账号可用性统计核对 —— 返回（账号总数, 可用数, 需重登数）：
 /// 可用 = enabled 且非 needs_relogin 且未过期（expires_at <= 1000 视为无过期 / 永久，expires_at <= now_s 视为已过期）；
 /// 需重登 = needs_relogin=true（无论是否启用）；非对象元素忽略。
@@ -14387,12 +14426,8 @@ pub fn v667_relogin_merge(
         }
         *total += 1;
         let id = jstr(a, "id").trim();
-        let lab = a
-            .get("label")
-            .and_then(|x| x.as_str())
-            .or_else(|| a.get("name").and_then(|x| x.as_str()))
-            .unwrap_or("")
-            .trim();
+        // v0.2.669：label 存在但为空串 / 纯空白时继续回退 name（原逻辑 Some("") 不触发 or_else）。
+        let lab = v669_acct_label(a);
         let base = if !id.is_empty() {
             id.to_string()
         } else if !lab.is_empty() {
@@ -19611,5 +19646,59 @@ mod tests {
         // gid 先 trim 再查组；空 groups 时回退 gid；空 id 分组不会被空 gid 误命中。
         assert_eq!(v668_site_label_groups(&json!({"gid":" g1 "}), &groups), "主力组");
         assert_eq!(v668_site_label_groups(&json!({"gid":"g1"}), &[]), "g1");
+    }
+
+    #[test]
+    fn v669_review_fixes_branches() {
+        use super::{v667_relogin_clear, v667_relogin_merge, v669_acct_label, v669_groups_needed, v669_present};
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        // 1) groups_full 拉取视图判定：四页恒需要；概览仅 tiers / hot / calls 任一卡片存在时需要；
+        //    其余视图即使概览卡片标志为真也不额外拉取（避免空转请求）。
+        assert!(!v669_groups_needed("overview", false, false, false));
+        assert!(v669_groups_needed("overview", true, false, false));
+        assert!(v669_groups_needed("overview", false, true, false));
+        assert!(v669_groups_needed("overview", false, false, true));
+        assert!(v669_groups_needed("overview", true, true, true));
+        for id in ["logs", "callhistory", "checkin", "subscriptions"] {
+            assert!(v669_groups_needed(id, false, false, false), "{id} 应拉取 groups_full");
+            assert!(v669_groups_needed(id, true, true, true), "{id} 应拉取 groups_full");
+        }
+        for id in ["groups", "accounts", "clients", "models", "pool", "ecosystem", "plugins", "settings", "unknown", ""] {
+            assert!(!v669_groups_needed(id, true, true, true), "{id} 不应额外拉取 groups_full");
+        }
+
+        // 2) 账号显示名：label 为空串 / 纯空白时继续回退 name，并逐项 trim；全部缺失 / 空白返回空串。
+        assert_eq!(v669_acct_label(&json!({"label":"主号","name":"备用"})), "主号");
+        assert_eq!(v669_acct_label(&json!({"label":" 主号 "})), "主号");
+        assert_eq!(v669_acct_label(&json!({"label":"","name":"备号"})), "备号");
+        assert_eq!(v669_acct_label(&json!({"label":"  ","name":"  备用名 "})), "备用名");
+        assert_eq!(v669_acct_label(&json!({"label":123,"name":"N"})), "N");
+        assert_eq!(v669_acct_label(&json!({"label":"  ","name":"  "})), "");
+        assert_eq!(v669_acct_label(&json!({})), "");
+        // 重登合并：label 为空串但 name 非空时取 trim 后的 name 作为键尾后缀，显示名仍为 id，按 name 可精确清除。
+        let mut rem: HashSet<String> = HashSet::new();
+        let v = json!({"providers":[{"id":"wb","accounts":[
+            {"id":"a1","label":"","name":" 备用名 ","needs_relogin":true}
+        ]}]});
+        assert_eq!(v667_relogin_merge(&mut rem, "subscriptions", &v), vec!["a1".to_string()]);
+        assert!(rem.contains("subs:wb:a1|备用名"));
+        v667_relogin_clear(&mut rem, "备用名");
+        assert!(rem.is_empty());
+        // 无 id 且 label 为空串时用 name 作为 base，仍可提醒与清除。
+        let v2 = json!({"providers":[{"id":"wb","accounts":[{"label":"","name":"无id备号","needs_relogin":true}]}]});
+        assert_eq!(v667_relogin_merge(&mut rem, "subscriptions", &v2), vec!["无id备号".to_string()]);
+        assert!(rem.contains("subs:wb:无id备号"));
+        v667_relogin_clear(&mut rem, "无id备号");
+        assert!(rem.is_empty());
+
+        // 3) 统计卡字段有效存在判定：null 视为缺失，false / 0 / 0.0 / 空串仍视为存在。
+        assert!(!v669_present(&json!({"a":null}), "a"));
+        assert!(!v669_present(&json!({}), "a"));
+        assert!(v669_present(&json!({"a":false}), "a"));
+        assert!(v669_present(&json!({"a":0}), "a"));
+        assert!(v669_present(&json!({"a":0.0}), "a"));
+        assert!(v669_present(&json!({"a":""}), "a"));
     }
 }

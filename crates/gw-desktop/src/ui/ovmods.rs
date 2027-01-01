@@ -4808,7 +4808,8 @@ fn traffic_call_detail(ui: &Ui, col: &Colors, band: &egui::TextureHandle, calls:
         let ms_present = ms_opt.is_some();
         let ms = ms_opt.unwrap_or(0.0);
         let ts = jint(c, "ts");
-        let time_val = if ts > 0 { fmt_hm(ts) } else { "—".to_string() };
+        // v0.2.669：真实调用流水 ts 为毫秒时间戳（/api/calls 行与 stats.calls 的 CallRecord.ts），先经 v669_call_ts_sec 归一到秒再交给 fmt_hm。
+        let time_val = if ts > 0 { fmt_hm(v669_call_ts_sec(ts)) } else { "—".to_string() };
         let model_raw = {
             let m = jstr(c, "model");
             if m.is_empty() { jstr(c, "req_model") } else { m }
@@ -5937,13 +5938,13 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     // 主站优先 sla.primary_success_pct（需有主站尝试）→ routes[].primary_success_pct 汇总 → sla.success_pct → req.success_pct。
     let sla_h = stats.get("sla").unwrap_or(&null_v);
     let routes_h = jarr(stats, "routes");
-    let overall_pct: Option<f64> = if fin_or_zero(jf(sla_h, "attempts")) > 0.0 && sla_h.get("success_pct").is_some() {
-        Some(pct_clamp(jf(sla_h, "success_pct")))
-    } else if req_total > 0.0 {
-        Some(req_rate)
-    } else {
-        None
-    };
+    // v0.2.669：overall_pct 走 v669_overall_pct —— success_pct 为 null / 非数值 / 非有限时不再变成 0.0% 假读数，回落请求口径。
+    let overall_pct = v669_overall_pct(
+        jf(sla_h, "attempts"),
+        sla_h.get("success_pct").and_then(Value::as_f64),
+        req_total,
+        req_rate,
+    );
     let primary_metric: Option<(f64, f64, f64, &'static str)> = {
         let p_att = fin_or_zero(jf(sla_h, "primary_attempts"));
         let p_ok = fin_or_zero(jf(sla_h, "primary_ok"));
@@ -5992,17 +5993,14 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         (Tone::Rose.c500(), Tone::Rose.c600())
     };
     // v0.2.666：头部语义胶囊同时呈现主站成功率与整体成功率；缺主站口径时保留旧文案。
-    let pill_txt = if let Some((p_pct, _, _, _)) = primary_metric {
-        if req_total > 0.0 {
-            format!("主站 {p_pct:.1}% · 整体 {rate:.1}%")
-        } else {
-            format!("主站 {p_pct:.1}%")
-        }
-    } else if req_total > 0.0 {
-        format!("成功 {rate:.1}%")
-    } else {
-        format!("站点 {site_ratio:.0}%")
-    };
+    // v0.2.669：胶囊「整体」改走 overall_pct（与条形 / 明细视图「整体 X%」同口径），不再用请求口径 rate 造成同屏两个「整体」值不一致。
+    let pill_txt = v669_health_pill_txt(
+        primary_metric.map(|(p, _, _, _)| p),
+        overall_pct,
+        req_total > 0.0,
+        rate,
+        site_ratio,
+    );
     // v0.2.429：头部重做 —— 语义胶囊居中于 30 高轨道；右侧三种视图模式合并为同风格分段轨道（与流量卡一致）。
     let pf = pt::ui_font(11.0);
     let pill_w = pt::tw(p, &pill_txt, &pf) + 20.0;
@@ -15121,6 +15119,55 @@ pub fn v668_call_ms(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64()).filter(|f| f.is_finite())
 }
 
+/// v0.2.669：traffic 调用明细时间戳归一（毫秒 → 秒）——真实调用流水的 ts 为毫秒时间戳
+/// （/api/calls 行与 stats.calls 的 CallRecord.ts 均为 now_millis），而 fmt_hm 按秒计。
+/// ≥ 100_000_000_000（1e11，约公元 5138 年之前的秒级最大值远小于此）视为毫秒并整除 1000；更小值视为已是秒原样返回
+/// （兼容旧后端 / 测试注入的秒级值）；0 / 负值与旧式一致仍由调用点 `ts > 0` 门控为占位「—」。
+/// 调用点：traffic_call_detail 数据行时间列；测试：v669_call_ts_sec_ms_and_seconds。
+pub fn v669_call_ts_sec(ts: i64) -> i64 {
+    if ts >= 100_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
+/// v0.2.669：health「整体成功率」口径（纯逻辑）—— 有 SLA 尝试且 success_pct 为有限数值时取夹紧后的 SLA 整体成功率；
+/// SLA 缺失 / 非数值 / 非有限（null / NaN / ±Inf）时不再经 pct_clamp 变成 0.0% 假读数，回落请求口径：req_total > 0 时 req_rate，否则 None。
+/// 常规有限 SLA 值与旧内联逐位一致。
+/// 调用点：health overall_pct；测试：v669_overall_pct_finite_fallback。
+pub fn v669_overall_pct(sla_attempts: f64, sla_pct: Option<f64>, req_total: f64, req_rate: f64) -> Option<f64> {
+    if fin_or_zero(sla_attempts) > 0.0 {
+        if let Some(v) = sla_pct {
+            if v.is_finite() {
+                return Some(pct_clamp(v));
+            }
+        }
+    }
+    if req_total > 0.0 {
+        Some(req_rate)
+    } else {
+        None
+    }
+}
+
+/// v0.2.669：health 头部语义胶囊文案（纯逻辑）——主站口径存在时用 overall（与条形 / 明细视图「整体 X%」同一 overall_pct 口径）
+/// 组合「主站 p% · 整体 o%」，overall 缺失仅「主站 p%」；无主站口径时保留旧文案：有请求总量（has_req）给「成功 rate%」，
+/// 否则「站点 x%」（site_ratio 取整）。
+/// 调用点：health 头部 pill_txt；测试：v669_health_pill_txt_consistent_overall。
+pub fn v669_health_pill_txt(primary: Option<f64>, overall: Option<f64>, has_req: bool, rate: f64, site_ratio: f64) -> String {
+    if let Some(p) = primary {
+        match overall {
+            Some(o) => format!("主站 {p:.1}% · 整体 {o:.1}%"),
+            None => format!("主站 {p:.1}%"),
+        }
+    } else if has_req {
+        format!("成功 {rate:.1}%")
+    } else {
+        format!("站点 {site_ratio:.0}%")
+    }
+}
+
 #[cfg(test)]
 mod v666_tests {
     use super::{v666_call_detail_row_h, v666_call_detail_status, v666_primary_success_pct};
@@ -15251,5 +15298,73 @@ mod v668_tests {
             assert_eq!(v668_call_ms(v.get("ms")), None);
         }
         assert_eq!(v668_call_ms(None), None);
+    }
+}
+
+#[cfg(test)]
+mod v669_tests {
+    use super::{fmt_hm, v669_call_ts_sec, v669_health_pill_txt, v669_overall_pct};
+
+    #[test]
+    fn v669_call_ts_sec_ms_and_seconds() {
+        // 毫秒时间戳（/api/calls 行 / stats.calls 的 CallRecord.ts）→ 秒后 fmt_hm 给出正确本地时间。
+        assert_eq!(v669_call_ts_sec(1_700_000_060_000), 1_700_000_060);
+        assert_eq!(fmt_hm(v669_call_ts_sec(1_700_000_060_000)), "06:14");
+        assert_eq!(fmt_hm(v669_call_ts_sec(1_700_000_060_000)), fmt_hm(1_700_000_060));
+        // 旧式直接把毫秒传 fmt_hm 会得到错误时刻（同一时刻 06:14 被画成 22:53），确认修复非空转。
+        assert_eq!(fmt_hm(1_700_000_060_000), "22:53");
+        // 已是秒级的普通值原样返回（兼容旧后端 / 测试注入的秒级 ts）。
+        for s in [0i64, 1, 999, 86_400, 1_700_000_060, 99_999_999_999] {
+            assert_eq!(v669_call_ts_sec(s), s);
+        }
+        // 阈值边界：1e11 − 1 仍按秒；1e11 起按毫秒整除截断。
+        assert_eq!(v669_call_ts_sec(100_000_000_000), 100_000_000);
+        assert_eq!(v669_call_ts_sec(100_000_000_999), 100_000_000);
+        // 极大毫秒值不溢出；负值不进入毫秒分支（调用点另有 ts > 0 门控为占位「—」）。
+        assert_eq!(v669_call_ts_sec(i64::MAX), i64::MAX / 1000);
+        assert_eq!(v669_call_ts_sec(-1_700_000_060_000), -1_700_000_060_000);
+    }
+
+    #[test]
+    fn v669_overall_pct_finite_fallback() {
+        // 常规有限 SLA：逐位等同旧内联 pct_clamp。
+        assert_eq!(v669_overall_pct(100.0, Some(88.36), 200.0, 86.0), Some(88.36));
+        assert_eq!(v669_overall_pct(100.0, Some(150.0), 200.0, 86.0), Some(100.0));
+        assert_eq!(v669_overall_pct(100.0, Some(-5.0), 200.0, 86.0), Some(0.0));
+        assert_eq!(v669_overall_pct(100.0, Some(-0.0), 200.0, 86.0).map(f64::to_bits), Some(0u64));
+        // 旧式 null / 非有限 success_pct（JSON null 经 jf 得 0.0 且 is_some 为真）会显示 0.0%；新式回落请求口径。
+        assert_eq!(v669_overall_pct(100.0, None, 200.0, 86.0), Some(86.0));
+        assert_eq!(v669_overall_pct(100.0, Some(f64::NAN), 200.0, 86.0), Some(86.0));
+        assert_eq!(v669_overall_pct(100.0, Some(f64::INFINITY), 200.0, 86.0), Some(86.0));
+        assert_eq!(v669_overall_pct(100.0, Some(f64::NEG_INFINITY), 200.0, 86.0), Some(86.0));
+        // 无请求总量时也不产生 Some(0.0) 假读数，返回 None（各视图显示占位）。
+        assert_eq!(v669_overall_pct(100.0, None, 0.0, 0.0), None);
+        assert_eq!(v669_overall_pct(100.0, Some(f64::NAN), 0.0, 0.0), None);
+        // SLA 无尝试 / attempts 非有限：不走 SLA 分支，直接回落请求口径。
+        assert_eq!(v669_overall_pct(0.0, Some(99.0), 10.0, 70.0), Some(70.0));
+        assert_eq!(v669_overall_pct(f64::NAN, Some(99.0), 10.0, 70.0), Some(70.0));
+        assert_eq!(v669_overall_pct(0.0, Some(99.0), 0.0, 0.0), None);
+        // 确认旧式对 NaN / null 的实际输出是 Some(0.0)，新值与之不同（修复非空转）。
+        let old = Some(super::pct_clamp(f64::NAN));
+        assert_eq!(old, Some(0.0));
+        assert_ne!(v669_overall_pct(100.0, Some(f64::NAN), 200.0, 86.0), old);
+    }
+
+    #[test]
+    fn v669_health_pill_txt_consistent_overall() {
+        // 主站 + 整体都有：整体走 overall_pct（与条形 / 明细「整体 X%」同口径），SLA 整体与请求率不同时不再显示两个值。
+        assert_eq!(v669_health_pill_txt(Some(91.24), Some(88.36), true, 86.0, 95.0), "主站 91.2% · 整体 88.4%");
+        // 无请求总量但 SLA 已给出整体：补全「整体 X%」，与行内备注一致。
+        assert_eq!(v669_health_pill_txt(Some(90.0), Some(87.5), false, 0.0, 95.0), "主站 90.0% · 整体 87.5%");
+        // 整体缺失：仅主站。
+        assert_eq!(v669_health_pill_txt(Some(90.0), None, false, 0.0, 95.0), "主站 90.0%");
+        // 无主站口径：保留旧文案（有请求总量「成功 rate%」，否则「站点 x%」）。
+        assert_eq!(v669_health_pill_txt(None, Some(70.0), true, 70.0, 95.0), "成功 70.0%");
+        assert_eq!(v669_health_pill_txt(None, None, true, 73.26, 95.0), "成功 73.3%");
+        assert_eq!(v669_health_pill_txt(None, Some(70.0), false, 0.0, 95.4), "站点 95%");
+        assert_eq!(v669_health_pill_txt(None, None, false, 0.0, 0.0), "站点 0%");
+        // 旧胶囊主站分支用请求口径 rate 拼「整体」；SLA 整体不同时新值与之不同（确认口径切换生效）。
+        let old = format!("主站 {:.1}% · 整体 {:.1}%", 91.24, 86.0);
+        assert_ne!(v669_health_pill_txt(Some(91.24), Some(88.36), true, 86.0, 95.0), old);
     }
 }

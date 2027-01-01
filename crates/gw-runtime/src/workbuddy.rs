@@ -376,23 +376,27 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
             "invalid_grant" | "invalid_token" | "access_denied" | "expired_token"
         )
         || (status < 500 && v666_wb_refresh_is_fatal(None, &msg));
-    if pending_status && !fatal_early {
-        for pending in [
-            "pending",
-            "waiting",
-            "not scan",
-            "not_scan",
-            "slow_down",
-            "authorization_pending",
-            "未扫码",
-            "未授权",
-            "等待",
-            "授权中",
-        ] {
-            if lower.contains(pending) {
-                return None;
-            }
-        }
+    // v0.2.669：标准 OAuth 设备流把 pending 状态放在 `error` 字段（如 `authorization_pending` /
+    // `slow_down`）且可能没有 message；旧逻辑只检查 message，导致把仍在等待授权的响应当成
+    // retryable 错误并中止登录轮询。致命 error 字段已由 fatal_early 优先拦下。
+    const PENDING_WORDS: [&str; 10] = [
+        "pending",
+        "waiting",
+        "not scan",
+        "not_scan",
+        "slow_down",
+        "authorization_pending",
+        "未扫码",
+        "未授权",
+        "等待",
+        "授权中",
+    ];
+    if pending_status
+        && !fatal_early
+        && (PENDING_WORDS.iter().any(|p| lower.contains(p))
+            || PENDING_WORDS.iter().any(|p| err_lower.contains(p)))
+    {
+        return None;
     }
     let status_bad = !(200..300).contains(&status);
     let code_bad = code.is_some_and(|c| c != 0 && c != 200);
@@ -1422,5 +1426,22 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         // 普通 pending（无致命信号）仍返回 None，不影响继续轮询。
         assert!(v666_wb_poll_error(200, &json!({"code": 0, "message": "等待扫码"})).is_none());
         assert!(v666_wb_poll_error(404, &json!({"message": "未授权"})).is_none());
+
+        // v0.2.669：pending 状态只放在 `error` 字段且无 message 时也必须继续轮询，不误报失败。
+        for v in [
+            json!({"error": "authorization_pending"}),
+            json!({"error": "slow_down", "data": {}}),
+            json!({"code": 0, "error": "Authorization_Pending", "message": ""}),
+        ] {
+            assert!(v666_wb_poll_error(200, &v).is_none(), "v={v}");
+        }
+        assert!(v666_wb_poll_error(404, &json!({"error": "authorization_pending"})).is_none());
+        // 显式致命 error 字段仍优先于 pending 文案（v0.2.668 语义不回退）。
+        let e = v666_wb_poll_error(200, &json!({"error": "expired_token", "message": "等待"}))
+            .expect("expired_token must stay fatal");
+        assert!(e.contains("[fatal]"), "{e}");
+        // 普通非 pending 的 error 字段仍返回 retryable 错误，不静默吞掉。
+        let e = v666_wb_poll_error(200, &json!({"error": "server_error"})).unwrap();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
     }
 }

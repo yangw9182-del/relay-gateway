@@ -747,6 +747,10 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
         "refresh token invalid",
         "invalid refresh token",
         "invalid_grant",
+        "invalid_token",
+        "expired_token",
+        "token_expired",
+        "refresh_token_expired",
         "invalid token",
         "token invalid",
         "refresh token expired",
@@ -4011,6 +4015,35 @@ mod tests {
         // 普通 2xx 且无任何错误信息 -> None。
         assert!(v666_trae_response_error(200, &json!({"Result": {"Token": "tok2"}})).is_none());
         assert!(v666_trae_response_error(404, &json!({"message": "not found"})).is_some());
+    }
+
+    #[test]
+    fn v669_trae_response_error_treats_oauth_token_errors_as_fatal_on_4xx() {
+        // v0.2.669：OAuth 标准错误码 invalid_token / expired_token / token_expired 在 2xx/4xx
+        // 下与既有 invalid_grant 同口径判 fatal，避免 refresh_trae_token 重试后仍返回
+        // [retryable] 而漏标 needs_relogin。
+        for (st, msg) in [
+            (200u16, "invalid_token"),
+            (400, "expired_token"),
+            (401, "token_expired"),
+            (400, "refresh_token_expired"),
+        ] {
+            let v = json!({"ResponseMetadata": {"Error": {"Code": "AUTH_FAILED", "Message": msg}}});
+            let (fatal, err) = v666_trae_response_error(st, &v).unwrap();
+            assert!(fatal && err.contains("[fatal]"), "st={st} msg={msg} err={err}");
+        }
+        // 5xx 仍优先归 retryable（除非显式 20101 业务码）。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "500", "Message": "invalid_token"}}});
+        let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
+        // 显式 20101 在 5xx 仍 fatal，既有语义保持不变。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "20101", "Message": "x"}}});
+        let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(fatal && err.contains("[fatal]"), "{err}");
+        // 非 token 失效类消息在 4xx 仍是 retryable。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "400", "Message": "invalid_request"}}});
+        let (fatal, err) = v666_trae_response_error(400, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
     }
 
     #[test]

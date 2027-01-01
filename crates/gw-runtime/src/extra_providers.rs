@@ -737,6 +737,22 @@ pub(crate) fn v668_qoder_refresh_error(status: u16, op: &str, detail: &str) -> S
     format!("Qoder {op} 失败 (status={status}, [{tag}]): {clipped}")
 }
 
+/// v0.2.669：从 Qoder 换票/刷新响应中校验 HTTP 状态并提取非空 token。
+/// 旧逻辑不检查状态码且接受空字符串：错误响应里若恰好带 `token` 键，或 200 返回
+/// `{"token":""}`，都会被当成刷新成功，写入空 access_token 并清掉错误态。
+pub(crate) fn v669_qoder_token_from_response(status: u16, op: &str, v: &Value) -> Result<String, String> {
+    if !(200..300).contains(&status) {
+        return Err(v668_qoder_refresh_error(status, op, &v.to_string()));
+    }
+    ["token", "access_token", "device_token"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| v668_qoder_refresh_error(status, op, &v.to_string()))
+}
+
 pub async fn qoder_refresh_with_rt(
     client: &Client,
     refresh_or_pat: &str,
@@ -761,13 +777,7 @@ pub async fn qoder_refresh_with_rt(
             .json()
             .await
             .map_err(|e| v668_qoder_refresh_error(st.as_u16(), "PAT 解析", &e.to_string()))?;
-        let tok = v
-            .get("token")
-            .or_else(|| v.get("access_token"))
-            .or_else(|| v.get("device_token"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| v668_qoder_refresh_error(st.as_u16(), "PAT 换票", &v.to_string()))?
-            .to_string();
+        let tok = v669_qoder_token_from_response(st.as_u16(), "PAT 换票", &v)?;
         // v0.2.666：上游未给过期时间时保守回落 3600s（旧值 86_000s 过长）。
         let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
         return Ok((tok, Some(refresh_or_pat.to_string()), Some(exp)));
@@ -791,13 +801,7 @@ pub async fn qoder_refresh_with_rt(
         .await
         .map_err(|e| v668_qoder_refresh_error(st.as_u16(), "刷新解析", &e.to_string()))?;
     // 真实响应：{device_token, refresh_token, token_type, expires_at(RFC3339), ...}
-    let tok = v
-        .get("token")
-        .or_else(|| v.get("access_token"))
-        .or_else(|| v.get("device_token"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| v668_qoder_refresh_error(st.as_u16(), "刷新", &v.to_string()))?
-        .to_string();
+    let tok = v669_qoder_token_from_response(st.as_u16(), "刷新", &v)?;
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
     // v0.2.666：刷新响应缺失过期时间时保守回落 3600s，避免 expires_at 永久为空。
     let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
@@ -2953,5 +2957,48 @@ mod qoder_err_tests {
         let long = "x".repeat(1000);
         let e = v668_qoder_refresh_error(400, "刷新", &long);
         assert!(e.chars().count() < 300, "len={}", e.chars().count());
+    }
+
+    #[test]
+    fn v669_qoder_token_from_response_checks_status_and_non_empty() {
+        // 正常 2xx：兼容 token / access_token / device_token，并 trim 首尾空白。
+        assert_eq!(
+            v669_qoder_token_from_response(200, "刷新", &json!({"device_token": " dt "})).unwrap(),
+            "dt"
+        );
+        assert_eq!(
+            v669_qoder_token_from_response(200, "PAT 换票", &json!({"access_token": "at"})).unwrap(),
+            "at"
+        );
+        assert_eq!(
+            v669_qoder_token_from_response(201, "刷新", &json!({"token": "t"})).unwrap(),
+            "t"
+        );
+        // 200 但 token 为空/空白/缺失 -> 结构化错误，不再当成功写空 access_token。
+        for v in [
+            json!({"token": ""}),
+            json!({"device_token": "   "}),
+            json!({"access_token": null}),
+            json!({}),
+        ] {
+            let e = v669_qoder_token_from_response(200, "刷新", &v).unwrap_err();
+            assert!(e.contains("[retryable]") && e.contains("刷新"), "v={v} e={e}");
+        }
+        // 401/403 即使响应里带 token 键也必须返回 fatal 错误。
+        for st in [401u16, 403] {
+            let e = v669_qoder_token_from_response(st, "刷新", &json!({"token": "stale"})).unwrap_err();
+            assert!(e.contains("[fatal]"), "st={st} e={e}");
+        }
+        // 400 + invalid_grant 即使带 access_token 键也判 fatal，不回退为成功。
+        let e = v669_qoder_token_from_response(
+            400,
+            "PAT 换票",
+            &json!({"error": "invalid_grant", "access_token": "stale"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("[fatal]") && e.contains("PAT 换票"), "{e}");
+        // 普通 4xx 仍 retryable。
+        let e = v669_qoder_token_from_response(400, "刷新", &json!({"error": "invalid_request"})).unwrap_err();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
     }
 }
