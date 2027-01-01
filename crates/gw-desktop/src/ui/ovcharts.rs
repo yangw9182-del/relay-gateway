@@ -14815,3 +14815,318 @@ mod tests {
         }
     }
 }
+
+/// v0.2.664：图表坐标轴刻度间距（px）——暗色基 26.0 / 亮色基 24.0，窄体乘 0.80，再加总宽 2%，
+/// 夹紧到 16..=44；非有限或宽度 <= 0 回落 24.0。
+/// 调用点：无（轴刻度间距旋钮）；测试：v664_ov_tick_step_px_bounds。
+pub fn v664_ov_tick_step_px(w: f32, dark: bool, narrow: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 {
+        return 24.0f32;
+    }
+    let base = if dark { 26.0f32 } else { 24.0f32 };
+    let scaled = if narrow { base * 0.80f32 } else { base };
+    let frac = w * 0.02f32;
+    if !frac.is_finite() {
+        return 24.0f32;
+    }
+    (scaled + frac).clamp(16.0f32, 44.0f32)
+}
+/// v0.2.664：图表浮层纵向裁剪（px）——以锚点为中心摆放高 tip_h 的浮层，并夹紧到面板 [min+4, max-4] 内；
+/// 面板非法或 max <= min 回落 0.0，锚点 / 浮层高非法或 tip_h < 0 回落 min+4，放不下时同样回落 min+4。
+/// 调用点：无（浮层纵向裁剪助手）；测试：v664_ov_tip_clamp_y_bounds。
+pub fn v664_ov_tip_clamp_y(anchor_y: f32, tip_h: f32, panel_min_y: f32, panel_max_y: f32) -> f32 {
+    let margin = 4.0f32;
+    if !panel_min_y.is_finite() || !panel_max_y.is_finite() || panel_max_y <= panel_min_y {
+        return 0.0f32;
+    }
+    let lo = panel_min_y + margin;
+    if !anchor_y.is_finite() || !tip_h.is_finite() || tip_h < 0.0f32 {
+        return lo;
+    }
+    let hi = panel_max_y - margin - tip_h;
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return lo;
+    }
+    let want = anchor_y - tip_h * 0.5f32;
+    if !want.is_finite() {
+        return lo;
+    }
+    want.clamp(lo, hi)
+}
+/// v0.2.664：图表纵向悬停命中判定——单元格 [cell_y, cell_y + cell_h] 向上下外扩 min(pad, 8)，
+/// 边界闭区间命中；任一参数非有限、cell_h <= 0 或 pad < 0 返回 false。
+/// 调用点：无（纵向悬停命中助手）；测试：v664_ov_hover_hit_y_edges。
+pub fn v664_ov_hover_hit_y(hp_y: f32, cell_y: f32, cell_h: f32, pad: f32) -> bool {
+    if !hp_y.is_finite() || !cell_y.is_finite() || !cell_h.is_finite() || !pad.is_finite() {
+        return false;
+    }
+    if cell_h <= 0.0f32 || pad < 0.0f32 {
+        return false;
+    }
+    let p = pad.min(8.0f32);
+    let y0 = cell_y - p;
+    let y1 = cell_y + cell_h + p;
+    if !y0.is_finite() || !y1.is_finite() {
+        return false;
+    }
+    hp_y >= y0 && hp_y <= y1
+}
+/// v0.2.664：图表空数据透明度——暗色基 0.64 / 亮色基 0.76，空数据乘 0.58，窄体再叠加 0.04，
+/// 夹紧到 0.18..=0.90（常量入参无回落分支）。
+/// 调用点：无（空数据透明度旋钮）；测试：v664_ov_empty_alpha_a_bounds。
+pub fn v664_ov_empty_alpha_a(dark: bool, empty: bool, narrow: bool) -> f32 {
+    let base = if dark { 0.64f32 } else { 0.76f32 };
+    let dimmed = if empty { base * 0.58f32 } else { base };
+    let raw = if narrow { dimmed + 0.04f32 } else { dimmed };
+    raw.clamp(0.18f32, 0.90f32)
+}
+/// v0.2.664：图表单点 / 极值退化带内边距归一——lo / hi 非有限、hi <= lo（含单点平线）、
+/// 跨度溢出或 v 非法返回 0.5；否则按 (v - lo) / (hi - lo) 夹紧到 0..=1，再映射到 [0.06, 0.94]。
+/// 调用点：无（单点带内边距归一旋钮）；测试：v664_ov_single_point_inset_t_bounds。
+pub fn v664_ov_single_point_inset_t(v: f64, lo: f64, hi: f64) -> f32 {
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return 0.5f32;
+    }
+    let span = hi - lo;
+    if !span.is_finite() {
+        return 0.5f32;
+    }
+    let raw = ((v - lo) / span) as f32;
+    if !raw.is_finite() {
+        return 0.5f32;
+    }
+    let r = raw.clamp(0.0f32, 1.0f32);
+    let t = 0.06f32 + r * 0.88f32;
+    t.clamp(0.06f32, 0.94f32)
+}
+/// v0.2.664：图表窄宽（260–420px）列间距（px）——列数 <= 2 暗色 10.0 / 亮色 8.5，
+/// <= 4 暗色 7.0 / 亮色 6.0，其余暗色 4.5 / 亮色 4.0，再叠加宽度 1%，夹紧到 2..=14；
+/// 非有限、宽度 <= 0 或列数 0 回落 6.0。
+/// 调用点：无（列间距旋钮）；测试：v664_ov_column_gap_px_bounds。
+pub fn v664_ov_column_gap_px(w: f32, cols: usize, dark: bool) -> f32 {
+    if !w.is_finite() || w <= 0.0f32 || cols == 0usize {
+        return 6.0f32;
+    }
+    let base = if cols <= 2usize {
+        if dark {
+            10.0f32
+        } else {
+            8.5f32
+        }
+    } else if cols <= 4usize {
+        if dark {
+            7.0f32
+        } else {
+            6.0f32
+        }
+    } else if dark {
+        4.5f32
+    } else {
+        4.0f32
+    };
+    let frac = w * 0.01f32;
+    if !frac.is_finite() {
+        return 6.0f32;
+    }
+    (base + frac).clamp(2.0f32, 14.0f32)
+}
+
+#[cfg(test)]
+mod v664_tests {
+    use super::{
+        v664_ov_column_gap_px, v664_ov_empty_alpha_a, v664_ov_hover_hit_y,
+        v664_ov_single_point_inset_t, v664_ov_tick_step_px, v664_ov_tip_clamp_y,
+    };
+
+    #[test]
+    fn v664_ov_tick_step_px_bounds() {
+        assert_eq!(v664_ov_tick_step_px(260.0f32, true, true).to_bits(), 0x41d00000u32);
+        assert_eq!(v664_ov_tick_step_px(260.0f32, false, true).to_bits(), 0x41c33334u32);
+        assert_eq!(v664_ov_tick_step_px(260.0f32, false, false).to_bits(), 0x41e9999au32);
+        assert_eq!(v664_ov_tick_step_px(200.0f32, true, true).to_bits(), 0x41c66667u32);
+        assert_eq!(v664_ov_tick_step_px(200.0f32, true, false).to_bits(), 0x41f00000u32);
+        assert_eq!(v664_ov_tick_step_px(320.0f32, true, true).to_bits(), 0x41d9999au32);
+        assert_eq!(v664_ov_tick_step_px(320.0f32, false, false).to_bits(), 0x41f33333u32);
+        assert_eq!(v664_ov_tick_step_px(420.0f32, true, true).to_bits(), 0x41e9999au32);
+        assert_eq!(v664_ov_tick_step_px(420.0f32, false, true).to_bits(), 0x41dccccdu32);
+        assert_eq!(v664_ov_tick_step_px(420.0f32, true, false).to_bits(), 0x4209999au32);
+        assert_eq!(v664_ov_tick_step_px(50.0f32, true, true).to_bits(), 0x41ae6667u32);
+        assert_eq!(v664_ov_tick_step_px(50.0f32, false, true).to_bits(), 0x41a1999au32);
+        assert_eq!(v664_ov_tick_step_px(2000.0f32, true, true).to_bits(), 0x42300000u32);
+        for w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0f32, -5.0f32] {
+            assert_eq!(v664_ov_tick_step_px(w, true, true).to_bits(), 0x41c00000u32);
+            assert_eq!(v664_ov_tick_step_px(w, false, false).to_bits(), 0x41c00000u32);
+        }
+        for w in [260.0f32, 280.0, 300.0, 320.0, 360.0, 400.0, 420.0] {
+            for narrow in [true, false] {
+                let dk: f32 = v664_ov_tick_step_px(w, true, narrow);
+                let lt: f32 = v664_ov_tick_step_px(w, false, narrow);
+                assert!(dk >= 16.0f32 && dk <= 44.0f32);
+                assert!(lt >= 16.0f32 && lt <= 44.0f32);
+                assert!(lt <= dk);
+            }
+            for dark in [true, false] {
+                let nar: f32 = v664_ov_tick_step_px(w, dark, true);
+                let wide: f32 = v664_ov_tick_step_px(w, dark, false);
+                assert!(nar >= 16.0f32 && nar <= 44.0f32);
+                assert!(nar <= wide);
+            }
+        }
+    }
+    #[test]
+    fn v664_ov_tip_clamp_y_bounds() {
+        assert_eq!(v664_ov_tip_clamp_y(f32::NAN, 80.0f32, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(f32::INFINITY, 80.0f32, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, f32::NAN, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, f32::INFINITY, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, f32::NAN, 300.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, 0.0f32, f32::NAN).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, f32::INFINITY, 300.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, 0.0f32, f32::NEG_INFINITY).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, 0.0f32, 0.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, 100.0f32, 100.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 80.0f32, 200.0f32, 100.0f32).to_bits(), 0x00000000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, -1.0f32, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 380.0f32, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(80.0f32, 100.0f32, 0.0f32, 300.0f32).to_bits(), 0x41f00000u32);
+        assert_eq!(v664_ov_tip_clamp_y(10.0f32, 80.0f32, 0.0f32, 300.0f32).to_bits(), 0x40800000u32);
+        assert_eq!(v664_ov_tip_clamp_y(200.0f32, 80.0f32, 0.0f32, 300.0f32).to_bits(), 0x43200000u32);
+        assert_eq!(v664_ov_tip_clamp_y(296.0f32, 80.0f32, 0.0f32, 300.0f32).to_bits(), 0x43580000u32);
+        assert_eq!(v664_ov_tip_clamp_y(400.0f32, 80.0f32, 0.0f32, 300.0f32).to_bits(), 0x43580000u32);
+        assert_eq!(v664_ov_tip_clamp_y(100.0f32, 40.0f32, 0.0f32, 300.0f32).to_bits(), 0x42a00000u32);
+        assert_eq!(v664_ov_tip_clamp_y(120.0f32, 60.0f32, 20.0f32, 260.0f32).to_bits(), 0x42b40000u32);
+        assert_eq!(v664_ov_tip_clamp_y(25.0f32, 30.0f32, 10.0f32, 50.0f32).to_bits(), 0x41600000u32);
+        assert_eq!(v664_ov_tip_clamp_y(30.0f32, 20.0f32, 10.0f32, 40.0f32).to_bits(), 0x41800000u32);
+        for ph in [260.0f32, 300.0, 320.0, 360.0, 400.0, 420.0] {
+            for tip_h in [48.0f32, 80.0, 120.0] {
+                for anchor in [20.0f32, ph * 0.5f32, ph - 10.0f32] {
+                    let y: f32 = v664_ov_tip_clamp_y(anchor, tip_h, 0.0f32, ph);
+                    assert!(y >= 4.0f32);
+                    assert!(y <= ph - 4.0f32 - tip_h);
+                }
+            }
+        }
+    }
+    #[test]
+    fn v664_ov_hover_hit_y_edges() {
+        assert!(v664_ov_hover_hit_y(-1.0f32, 0.0f32, 10.0f32, 2.0f32));
+        assert!(v664_ov_hover_hit_y(0.0f32, 0.0f32, 10.0f32, 2.0f32));
+        assert!(v664_ov_hover_hit_y(-2.0f32, 0.0f32, 10.0f32, 2.0f32));
+        assert!(v664_ov_hover_hit_y(2.0f32, 0.0f32, 10.0f32, 2.0f32));
+        assert!(v664_ov_hover_hit_y(12.0f32, 0.0f32, 10.0f32, 2.0f32));
+        assert!(!v664_ov_hover_hit_y(13.0f32, 0.0f32, 10.0f32, 2.0f32));
+        assert!(v664_ov_hover_hit_y(12.0f32, 0.0f32, 10.0f32, 4.0f32));
+        assert!(v664_ov_hover_hit_y(14.0f32, 0.0f32, 10.0f32, 4.0f32));
+        assert!(!v664_ov_hover_hit_y(15.0f32, 0.0f32, 10.0f32, 4.0f32));
+        assert!(v664_ov_hover_hit_y(18.0f32, 0.0f32, 10.0f32, 20.0f32));
+        assert!(!v664_ov_hover_hit_y(19.0f32, 0.0f32, 10.0f32, 20.0f32));
+        assert!(!v664_ov_hover_hit_y(5.0f32, 10.0f32, 0.0f32, 2.0f32));
+        assert!(!v664_ov_hover_hit_y(5.0f32, 10.0f32, -3.0f32, 2.0f32));
+        assert!(!v664_ov_hover_hit_y(5.0f32, 10.0f32, 0.0f32, -1.0f32));
+        assert!(!v664_ov_hover_hit_y(5.0f32, f32::NAN, 10.0f32, 2.0f32));
+        assert!(!v664_ov_hover_hit_y(f32::NAN, 0.0f32, 10.0f32, 2.0f32));
+        assert!(!v664_ov_hover_hit_y(5.0f32, 0.0f32, f32::NAN, 2.0f32));
+        assert!(!v664_ov_hover_hit_y(5.0f32, 0.0f32, 10.0f32, f32::NAN));
+        assert!(!v664_ov_hover_hit_y(f32::INFINITY, 0.0f32, 10.0f32, 2.0f32));
+        for pad in [0.0f32, 2.0, 4.0, 8.0, 20.0] {
+            let p: f32 = if pad > 8.0f32 { 8.0f32 } else { pad };
+            assert!(v664_ov_hover_hit_y(0.0f32 - p, 0.0f32, 10.0f32, pad));
+            assert!(v664_ov_hover_hit_y(10.0f32 + p, 0.0f32, 10.0f32, pad));
+            assert!(!v664_ov_hover_hit_y(0.0f32 - p - 0.5f32, 0.0f32, 10.0f32, pad));
+            assert!(!v664_ov_hover_hit_y(10.0f32 + p + 0.5f32, 0.0f32, 10.0f32, pad));
+        }
+    }
+    #[test]
+    fn v664_ov_empty_alpha_a_bounds() {
+        assert_eq!(v664_ov_empty_alpha_a(true, true, true).to_bits(), 0x3ed288ceu32);
+        assert_eq!(v664_ov_empty_alpha_a(true, true, false).to_bits(), 0x3ebe0dedu32);
+        assert_eq!(v664_ov_empty_alpha_a(true, false, true).to_bits(), 0x3f2e147bu32);
+        assert_eq!(v664_ov_empty_alpha_a(true, false, false).to_bits(), 0x3f23d70au32);
+        assert_eq!(v664_ov_empty_alpha_a(false, true, true).to_bits(), 0x3ef62b6au32);
+        assert_eq!(v664_ov_empty_alpha_a(false, true, false).to_bits(), 0x3ee1b089u32);
+        assert_eq!(v664_ov_empty_alpha_a(false, false, true).to_bits(), 0x3f4ccccdu32);
+        assert_eq!(v664_ov_empty_alpha_a(false, false, false).to_bits(), 0x3f428f5cu32);
+        for empty in [true, false] {
+            for narrow in [true, false] {
+                let dk: f32 = v664_ov_empty_alpha_a(true, empty, narrow);
+                let lt: f32 = v664_ov_empty_alpha_a(false, empty, narrow);
+                assert!(dk >= 0.18f32 && dk <= 0.90f32);
+                assert!(lt >= 0.18f32 && lt <= 0.90f32);
+                assert!(lt >= dk);
+            }
+        }
+        for dark in [true, false] {
+            let e: f32 = v664_ov_empty_alpha_a(dark, true, false);
+            let n: f32 = v664_ov_empty_alpha_a(dark, false, false);
+            let nw: f32 = v664_ov_empty_alpha_a(dark, false, true);
+            assert!(e <= n);
+            assert!(n <= nw);
+            assert!(nw <= 0.90f32);
+        }
+    }
+    #[test]
+    fn v664_ov_single_point_inset_t_bounds() {
+        assert_eq!(v664_ov_single_point_inset_t(0.0f64, 0.0f64, 10.0f64).to_bits(), 0x3d75c28fu32);
+        assert_eq!(v664_ov_single_point_inset_t(5.0f64, 0.0f64, 10.0f64).to_bits(), 0x3f000000u32);
+        assert_eq!(v664_ov_single_point_inset_t(10.0f64, 0.0f64, 10.0f64).to_bits(), 0x3f70a3d7u32);
+        assert_eq!(v664_ov_single_point_inset_t(-5.0f64, 0.0f64, 10.0f64).to_bits(), 0x3d75c28fu32);
+        assert_eq!(v664_ov_single_point_inset_t(15.0f64, 0.0f64, 10.0f64).to_bits(), 0x3f70a3d7u32);
+        assert_eq!(v664_ov_single_point_inset_t(3.0f64, 0.0f64, 10.0f64).to_bits(), 0x3ea5e354u32);
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v664_ov_single_point_inset_t(v, 0.0f64, 10.0f64).to_bits(), 0x3f000000u32);
+        }
+        for (lo, hi) in [
+            (5.0f64, 5.0f64),
+            (10.0f64, 0.0f64),
+            (f64::NAN, 10.0f64),
+            (0.0f64, f64::NAN),
+            (0.0f64, f64::INFINITY),
+            (-1.0e308f64, 1.0e308f64),
+        ] {
+            assert_eq!(v664_ov_single_point_inset_t(5.0f64, lo, hi).to_bits(), 0x3f000000u32);
+        }
+        let a: f32 = v664_ov_single_point_inset_t(0.0f64, 0.0f64, 10.0f64);
+        let b: f32 = v664_ov_single_point_inset_t(3.0f64, 0.0f64, 10.0f64);
+        let c: f32 = v664_ov_single_point_inset_t(5.0f64, 0.0f64, 10.0f64);
+        let d: f32 = v664_ov_single_point_inset_t(10.0f64, 0.0f64, 10.0f64);
+        assert!(a >= 0.06f32 && d <= 0.94f32);
+        assert!(a <= b && b <= c && c <= d);
+    }
+    #[test]
+    fn v664_ov_column_gap_px_bounds() {
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 2usize, true).to_bits(), 0x4149999au32);
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 2usize, false).to_bits(), 0x4131999au32);
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 3usize, true).to_bits(), 0x4119999au32);
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 3usize, false).to_bits(), 0x4109999au32);
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 5usize, true).to_bits(), 0x40e33333u32);
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 5usize, false).to_bits(), 0x40d33333u32);
+        assert_eq!(v664_ov_column_gap_px(300.0f32, 2usize, true).to_bits(), 0x41500000u32);
+        assert_eq!(v664_ov_column_gap_px(320.0f32, 2usize, false).to_bits(), 0x413b3333u32);
+        assert_eq!(v664_ov_column_gap_px(420.0f32, 2usize, true).to_bits(), 0x41600000u32);
+        assert_eq!(v664_ov_column_gap_px(420.0f32, 2usize, false).to_bits(), 0x414b3333u32);
+        assert_eq!(v664_ov_column_gap_px(420.0f32, 5usize, true).to_bits(), 0x410b3333u32);
+        assert_eq!(v664_ov_column_gap_px(50.0f32, 5usize, true).to_bits(), 0x40a00000u32);
+        assert_eq!(v664_ov_column_gap_px(50.0f32, 5usize, false).to_bits(), 0x40900000u32);
+        assert_eq!(v664_ov_column_gap_px(2000.0f32, 5usize, true).to_bits(), 0x41600000u32);
+        for w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0f32, -5.0f32] {
+            assert_eq!(v664_ov_column_gap_px(w, 3usize, true).to_bits(), 0x40c00000u32);
+        }
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 0usize, true).to_bits(), 0x40c00000u32);
+        assert_eq!(v664_ov_column_gap_px(260.0f32, 0usize, false).to_bits(), 0x40c00000u32);
+        let cols = [1usize, 2, 3, 4, 5, 8, 64, usize::MAX];
+        for w in [260.0f32, 280.0, 300.0, 320.0, 360.0, 400.0, 420.0] {
+            for dark in [true, false] {
+                let mut prev = f32::INFINITY;
+                for c in cols {
+                    let gap: f32 = v664_ov_column_gap_px(w, c, dark);
+                    assert!(gap >= 2.0f32 && gap <= 14.0f32);
+                    assert!(gap <= prev);
+                    prev = gap;
+                }
+                let dk: f32 = v664_ov_column_gap_px(w, 2usize, true);
+                let lt: f32 = v664_ov_column_gap_px(w, 2usize, false);
+                assert!(lt <= dk);
+            }
+        }
+    }
+}

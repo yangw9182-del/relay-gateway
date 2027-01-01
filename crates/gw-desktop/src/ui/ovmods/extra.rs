@@ -105,6 +105,7 @@
 //! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 统计胶囊玻璃底面墨色淡染混比（2 处调用）抽为纯函数 `v644_glass_ink_wash_f`：深色 0.04 / 浅色 0.025（to_bits：true → 0x3d23_d70a；false → 0x3ccc_cccd）；环形图例表头 / 明细表头 / 最近调用表头 muted 向 ink 轻靠混比（3 处调用）抽为纯函数 `v644_head_ink_mix_f`：深色 0.30 / 浅色 0.30（to_bits：true → 0x3e99_999a；false → 0x3e99_999a）。两函数共用测试 `v644_glass_ink_and_head_mix_f_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / 子盐 / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.658：低风险纯重构（3 处，2027-01-01，第 162 轮）—— 徽章 / 芯片深浅主题字面量抽为 v658_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 最近调用失败行「失败」徽章描边玫瑰 alpha `v658_fail_badge_ring_a`：深色 0.46 / 浅色 0.36（to_bits：true → 0x3eeb_851f；false → 0x3eb8_51ec），旧内联 `if dark { 0.46 } else { 0.36 }`；② 最近调用失败行耗时芯片玫瑰淡染底 alpha `v658_fail_time_fill_a`：深色 0.14 / 浅色 0.085（to_bits：true → 0x3e0f_5c29；false → 0x3dae_147b），旧内联 `if dark { 0.14 } else { 0.085 }`；③ 签到概览脚注「普通约 N tok」徽章紫罗兰淡染底 alpha `v658_ck_tok_badge_fill_a`：深色 0.16 / 浅色 0.12（to_bits：true → 0x3e23_d70a；false → 0x3df5_c28f），旧内联 `if dark { 0.16 } else { 0.12 }`。沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.662：低风险纯重构（6 处，2027-01-02，第 166 轮）—— 图表 / 概览徽章深浅主题字面量抽为 v662_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 最近调用「今日」折线图强调色柔光 alpha `v662_ov_chart_glow_a`：深色 0.14 / 浅色 0.10（to_bits：true → 0x3e0f_5c29；false → 0x3dcc_cccd），旧内联 `if dark { 0.14 } else { 0.10 }`；② 环形图图例行悬停左刻度向白高光混比 `v662_donut_col_hl_mix_f`：深色 0.18 / 浅色 0.0（to_bits：true → 0x3e38_51ec；false → 0x0000_0000），旧内联 `if dark { 0.18 } else { 0.0 }`；③ 明细视图前三名玻璃序号徽章描边 alpha `v662_rank_ring_a`：深色 0.46 / 浅色 0.34（to_bits：true → 0x3eeb_851f；false → 0x3eae_147b），旧内联 `if dark { 0.46 } else { 0.34 }`；④ 明细视图峰值徽章描边 alpha `v662_peak_ring_a`：深色 0.44 / 浅色 0.32（to_bits：true → 0x3ee1_47ae；false → 0x3ea3_d70a），旧内联 `if dark { 0.44 } else { 0.32 }`；⑤ 最近调用失败行耗时芯片玫瑰描边 alpha `v662_fail_time_ring_a`：深色 0.32 / 浅色 0.24（to_bits：true → 0x3ea3_d70a；false → 0x3e75_c28f），旧内联 `if dark { 0.32 } else { 0.24 }`；⑥ 最近调用卡滚动条拇指强调色填充 alpha `v662_thumb_fill_a`：深色 0.52 / 浅色 0.42（to_bits：true → 0x3f05_1eb8；false → 0x3ed7_0a3d），旧内联 `if dark { 0.52 } else { 0.42 }`。六函数共用测试 `v662_extra_ov_branches`（mod tests 末尾，新增 1 个 #[test]：141 → 142）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.664：低风险纯重构（3 处，2027-01-02，第 168 轮）—— 明细行占比条渐变 / 只看失败开关边线深浅主题字面量抽为 v664_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 明细行占比条渐变左端向表面色淡化混比 `v664_detail_bar_grad_l_f`：深色 0.35 / 浅色 0.22（to_bits：true → 0x3eb3_3333；false → 0x3e61_47ae），旧内联 `if dark { 0.35 } else { 0.22 }`；② 明细行占比条渐变右端向白高光混比 `v664_detail_bar_grad_r_f`：深色 0.20 / 浅色 0.04（to_bits：true → 0x3e4c_cccd；false → 0x3d23_d70a），旧内联 `if dark { 0.20 } else { 0.04 }`；③ 「只看失败」开关选中态方框描边玫瑰 alpha `v664_failonly_bd_a`：深色 0.46 / 浅色 0.32（to_bits：true → 0x3eeb_851f；false → 0x3ea3_d70a），旧内联 `if dark { 0.46 } else { 0.32 }`。
 //! - v0.2.663：低风险纯重构（3 处，2027-01-02，第 167 轮）—— 最近调用统计胶囊强调色柔光 / 顶部渐隐 / 描边混比深浅主题字面量抽为 v663_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 统计胶囊强调色柔光 alpha `v663_ov_card_glow_a`：深色 0.16 / 浅色 0.10（to_bits：true → 0x3e23_d70a；false → 0x3dcc_cccd），旧内联 `if dark { 0.16 } else { 0.10 }`；② 统计胶囊顶部强调色渐隐 alpha `v663_ov_card_grad_a`：深色 0.10 / 浅色 0.05（to_bits：true → 0x3dcc_cccd；false → 0x3d4c_cccd），旧内联 `if dark { 0.10 } else { 0.05 }`；③ 统计胶囊描边向语义色轻靠混比 `v663_ov_card_bd_mix_f`：深色 0.62 / 浅色 0.70（to_bits：true → 0x3f1e_b852；false → 0x3f33_3333），旧内联 `if dark { 0.62 } else { 0.70 }`。三函数共用测试 `v663_extra_ov_branches`（mod tests 末尾，新增 1 个 #[test]：142 → 143）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
@@ -743,7 +744,8 @@ fn mode_chart(p: &Painter, col: &Colors, band: &egui::TextureHandle, mode: &str,
                     if frac > 0.0 {
                         // v0.2.572：填充宽走纯函数 v572_detail_bar_fill_w（常规宽度逐像素一致，非有限 / 非正归 0，极窄条夹到条宽）。
                         let fr = Rect::from_min_size(br.min, Vec2::new(v572_detail_bar_fill_w(bw, frac), 2.6));
-                        pt::grad_rect_h(p, fr, pt::mix(r.color, col.surface, if dark { 0.35 } else { 0.22 }), pt::mix(r.color, Color32::WHITE, if dark { 0.20 } else { 0.04 }));
+                        // v0.2.664：明细行占比条渐变两端混比走纯函数 v664_detail_bar_grad_l_f / v664_detail_bar_grad_r_f（深 / 浅逐位一致）。
+                        pt::grad_rect_h(p, fr, pt::mix(r.color, col.surface, v664_detail_bar_grad_l_f(dark)), pt::mix(r.color, Color32::WHITE, v664_detail_bar_grad_r_f(dark)));
                         // v0.2.510：占比条端头补一枚高光光点（悬停略亮），与环形图例迷你占比条收口语言一致。
                         if fr.width() > 7.0 {
                             let cap_a = v601_bar_cap_a(dark, hv);
@@ -1216,7 +1218,8 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             // v0.2.599：「只看失败」未选中态按住向 ink 轻压混比走纯函数 v599_press_mix_f（常规逐位一致，非有限归 0）。
             if fprs > v641_hov_eps_f(dark) { pt::mix(hv_fill, col.ink, v599_press_mix_f(dark, fprs)) } else { hv_fill }
         };
-        pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), if dark { 0.46 } else { 0.32 }) } else { pt::a(col.accent, v616_fail_ring_f(fh)) }));
+        // v0.2.664：「只看失败」选中态方框描边玫瑰 alpha 走纯函数 v664_failonly_bd_a（深 0.46 / 浅 0.32 逐位一致）。
+        pt::boxed(p, tr, 7, base_fill, Stroke::new(1.0, if on { pt::a(Tone::Rose.c500(), v664_failonly_bd_a(dark)) } else { pt::a(col.accent, v616_fail_ring_f(fh)) }));
         // 玻璃渐隐：上沿贴色、下沿透明，配合渐隐顶部高光。
         pt::grad_rect_v(
             p,
@@ -4128,6 +4131,27 @@ pub fn v663_ov_card_grad_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3f1e_b852；dark=false → 0x3f33_3333）。入参仅 bool，无非有限输入。
 pub fn v663_ov_card_bd_mix_f(dark: bool) -> f32 {
     if dark { 0.62_f32 } else { 0.70_f32 }
+}
+
+/// v0.2.664：明细行占比条渐变左端向表面色淡化混比（f32，作为 `pt::mix(r.color, col.surface, ...)` 的混比入参，1 处调用）——
+/// 深色 0.35 / 浅色 0.22 常量（无缓动），按旧内联 `if dark { 0.35 } else { 0.22 }` 逐位一致
+/// （to_bits：dark=true → 0x3eb3_3333；dark=false → 0x3e61_47ae）。入参仅 bool，无非有限输入。
+pub fn v664_detail_bar_grad_l_f(dark: bool) -> f32 {
+    if dark { 0.35_f32 } else { 0.22_f32 }
+}
+
+/// v0.2.664：明细行占比条渐变右端向白高光（辉光端）混比（f32，作为 `pt::mix(r.color, Color32::WHITE, ...)` 的混比入参，1 处调用）——
+/// 深色 0.20 / 浅色 0.04 常量（无缓动），按旧内联 `if dark { 0.20 } else { 0.04 }` 逐位一致
+/// （to_bits：dark=true → 0x3e4c_cccd；dark=false → 0x3d23_d70a）。入参仅 bool，无非有限输入。
+pub fn v664_detail_bar_grad_r_f(dark: bool) -> f32 {
+    if dark { 0.20_f32 } else { 0.04_f32 }
+}
+
+/// v0.2.664：「只看失败」开关选中态方框描边玫瑰 alpha（f32，作为 `pt::a(Tone::Rose.c500(), ...)` 的 alpha 入参，1 处调用）——
+/// 深色 0.46 / 浅色 0.32 常量（无缓动），按旧内联 `if dark { 0.46 } else { 0.32 }` 逐位一致
+/// （to_bits：dark=true → 0x3eeb_851f；dark=false → 0x3ea3_d70a）。入参仅 bool，无非有限输入。
+pub fn v664_failonly_bd_a(dark: bool) -> f32 {
+    if dark { 0.46_f32 } else { 0.32_f32 }
 }
 
 #[cfg(test)]
@@ -8684,5 +8708,43 @@ mod tests {
         assert!(v663_ov_card_glow_a(true) > v663_ov_card_glow_a(false));
         assert!(v663_ov_card_grad_a(true) > v663_ov_card_grad_a(false));
         assert!(v663_ov_card_bd_mix_f(true) < v663_ov_card_bd_mix_f(false));
+    }
+
+    #[test]
+    fn v664_extra_ov_branches() {
+        use super::{v664_detail_bar_grad_l_f, v664_detail_bar_grad_r_f, v664_failonly_bd_a};
+        // 明细行占比条渐变左端混比：深色 0.35（0x3eb3_3333）/ 浅色 0.22（0x3e61_47ae）。
+        assert_eq!(v664_detail_bar_grad_l_f(true).to_bits(), 0x3eb3_3333);
+        assert_eq!(v664_detail_bar_grad_l_f(false).to_bits(), 0x3e61_47ae);
+        // 明细行占比条渐变右端白高光混比：深色 0.20（0x3e4c_cccd）/ 浅色 0.04（0x3d23_d70a）。
+        assert_eq!(v664_detail_bar_grad_r_f(true).to_bits(), 0x3e4c_cccd);
+        assert_eq!(v664_detail_bar_grad_r_f(false).to_bits(), 0x3d23_d70a);
+        // 「只看失败」选中态方框描边玫瑰 alpha：深色 0.46（0x3eeb_851f）/ 浅色 0.32（0x3ea3_d70a）。
+        assert_eq!(v664_failonly_bd_a(true).to_bits(), 0x3eeb_851f);
+        assert_eq!(v664_failonly_bd_a(false).to_bits(), 0x3ea3_d70a);
+        // 与旧内联公式逐位一致，覆盖深 / 浅双分支、重复调用稳定性。
+        for &dark in &[true, false] {
+            let old_l: f32 = if dark { 0.35_f32 } else { 0.22_f32 };
+            let old_r: f32 = if dark { 0.20_f32 } else { 0.04_f32 };
+            let old_bd: f32 = if dark { 0.46_f32 } else { 0.32_f32 };
+            for _ in 0..3 {
+                assert_eq!(v664_detail_bar_grad_l_f(dark).to_bits(), old_l.to_bits());
+                assert_eq!(v664_detail_bar_grad_r_f(dark).to_bits(), old_r.to_bits());
+                assert_eq!(v664_failonly_bd_a(dark).to_bits(), old_bd.to_bits());
+            }
+            // 边界：三项均有限、非负、不超 1、非 NaN，且落在 (0, 1) 合法 alpha / 混比区间。
+            let vals = [
+                v664_detail_bar_grad_l_f(dark),
+                v664_detail_bar_grad_r_f(dark),
+                v664_failonly_bd_a(dark),
+            ];
+            for &v in &vals {
+                assert!(v.is_finite() && v > 0.0 && v < 1.0);
+                assert_eq!(v.clamp(0.0, 1.0).to_bits(), v.to_bits());
+            }
+        }
+        assert!(v664_detail_bar_grad_l_f(true) > v664_detail_bar_grad_l_f(false));
+        assert!(v664_detail_bar_grad_r_f(true) > v664_detail_bar_grad_r_f(false));
+        assert!(v664_failonly_bd_a(true) > v664_failonly_bd_a(false));
     }
 }

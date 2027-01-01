@@ -172,6 +172,21 @@
 //!   `v663_preheader_exit_labels_match_8787`、
 //!   `v663_backfill_sse_emits_content_finish_and_done_when_exhausted`、
 //!   `v663_exhaustion_retains_reasoning_candidate_and_backfills`。
+//!
+//! v0.2.664：
+//! - 流式预头边界加固（低风险加性）：① 兼容旧版 `delta.function_call` 工具调用增量，
+//!   避免合法工具调用流被误判为空流重试；② 预头扣留上限 / 20s 无新块 fail-open 策略抽成
+//!   纯函数 `v664_preheader_limit_reached` / `v664_preheader_fail_open`，边界行为不变；
+//! ③ `[推理候选]` 补发出口补齐 `x-gateway-group` / `x-gateway-account` 响应头（纯函数
+//!   `v664_backfill_headers`，来源记录最近一次产生推理候选的账号），并按 `MaskMap` 还原
+//!   占位符；④ 重复 `[DONE]`、跨 chunk JSON、EOF/读错误、finish_reason=length、非 SSE 响应体
+//!   与工具调用增量均补单测锁定；
+//! - 正常可见正文流仍走 `V663PreHeaderOutcome::Visible` 原 head/rest 零拷贝 200；非流式路径与
+//!   调度/重试语义不变；
+//! - 新增单测 `v664_guard_reassembles_cross_chunk_and_preserves_zero_copy`、
+//!   `v664_guard_eof_error_and_fail_open_edges`、
+//!   `v664_decision_handles_length_tools_non_sse_and_duplicate_done`、
+//!   `v664_backfill_headers_and_repeated_done_are_single`。
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -778,9 +793,15 @@ fn v662_message_visible(m: &Value) -> bool {
     if m.get("content").is_some_and(v662_text_nonempty) {
         return true;
     }
-    m.get("tool_calls")
+    if m.get("tool_calls")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    // v0.2.664：兼容旧版 OpenAI `delta.function_call` 工具调用增量（name/arguments 非空），
+    // 防止合法工具调用流因无 content 被误判为空流重试。
+    m.get("function_call").is_some_and(v662_text_nonempty)
 }
 
 fn v662_message_reasoning(m: &Value) -> bool {
@@ -1023,6 +1044,32 @@ fn v663_should_backfill(stream: bool, candidate: &str) -> bool {
     stream && !candidate.trim().is_empty()
 }
 
+/// v0.2.664：预头扣留字节上限判定（纯函数，含边界）：达到/超过 16 KiB 即 fail-open。
+fn v664_preheader_limit_reached(len: usize) -> bool {
+    len >= V663_PREHDR_MAX_BYTES
+}
+
+/// v0.2.664：预头保护 fail-open 策略（纯函数）：超过扣留上限或 20s 窗口内无新块时按既有
+/// 200 流式语义放行，避免卡住正常慢思考长流。
+fn v664_preheader_fail_open() -> V663PreHeaderDecision {
+    V663PreHeaderDecision::Visible
+}
+
+/// v0.2.664：[推理候选] 补发出口响应头（纯函数）：记录最近一次产生推理候选的
+/// 分组/账号，出口补齐 `x-gateway-group` / `x-gateway-account`；空白或缺失则省略。
+fn v664_backfill_headers(origin: Option<(&str, &str)>) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some((group, account)) = origin {
+        if !group.trim().is_empty() {
+            out.push(("x-gateway-group", group.to_string()));
+        }
+        if !account.trim().is_empty() {
+            out.push(("x-gateway-account", account.to_string()));
+        }
+    }
+    out
+}
+
 /// v0.2.663：流式预头保护结果。
 enum V663PreHeaderOutcome {
     Visible {
@@ -1064,9 +1111,9 @@ async fn v663_guard_stream_prefix(
         if cur != V663PreHeaderDecision::Pending {
             break cur;
         }
-        if buf.len() >= V663_PREHDR_MAX_BYTES {
+        if v664_preheader_limit_reached(buf.len()) {
             // 扣留上限 fail-open：按既有 200 语义放行，避免无限扣住正常长流。
-            break V663PreHeaderDecision::Visible;
+            break v664_preheader_fail_open();
         }
         match tokio::time::timeout(Duration::from_secs(V663_PREHDR_READ_SECS), rest.next()).await {
             Ok(Some(Ok(chunk))) => {
@@ -1079,7 +1126,7 @@ async fn v663_guard_stream_prefix(
             }
             Err(_) => {
                 // 预读窗口内暂无新块（可能仍在慢思考）：fail-open 按既有 200 放行。
-                break V663PreHeaderDecision::Visible;
+                break v664_preheader_fail_open();
             }
         }
     };
@@ -2901,6 +2948,8 @@ pub async fn relay_any(
         let mut pushed_call = false;
         // v0.2.663：流式预头改判期间暂存最新一次纯 reasoning，全部账号/节点耗尽时补发。
         let mut v663_reasoning_candidate = String::new();
+        // v0.2.664：记录最近一次产生推理候选的分组/账号，供补发出口补齐响应头。
+        let mut v663_reasoning_origin: Option<(String, String)> = None;
         // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
         // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
         let shape = body_shape(wire);
@@ -4072,6 +4121,10 @@ pub async fn relay_any(
                                 &mut v663_reasoning_candidate,
                                 &reasoning,
                             ) {
+                                v663_reasoning_origin = Some((
+                                    picked.gid.clone(),
+                                    picked.acct_name.clone(),
+                                ));
                                 tracing::info!(
                                     gid = %picked.gid,
                                     acct = %picked.acct_name,
@@ -4152,7 +4205,12 @@ pub async fn relay_any(
         // v0.2.663：[推理候选] 全部账号/节点耗尽但已暂存推理文本时，整段补发为可见
         // content 并补 finish=stop + [DONE]，避免客户端收到 200 空回复或最终失败错误。
         if v663_should_backfill(stream, &v663_reasoning_candidate) {
-            let bytes = v663_encode_backfill_sse(wire, &model, &v663_reasoning_candidate);
+            // v0.2.664：脱敏请求补发前按 MaskMap 还原占位符，避免推理候选里的占位符漏解敏。
+            let backfill_content = match mask_map.as_ref() {
+                Some(m) => m.unmask_str(&v663_reasoning_candidate),
+                None => v663_reasoning_candidate.clone(),
+            };
+            let bytes = v663_encode_backfill_sse(wire, &model, &backfill_content);
             tracing::info!(
                 chars = v663_reasoning_candidate.chars().count(),
                 wire = wire.as_str(),
@@ -4165,11 +4223,18 @@ pub async fn relay_any(
                 }
             }
             ctx.state.note_http_result(true);
-            return Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
-                .header("x-accel-buffering", "no")
+                .header("x-accel-buffering", "no");
+            let origin = v663_reasoning_origin
+                .as_ref()
+                .map(|(gid, acct)| (gid.as_str(), acct.as_str()));
+            for (key, value) in v664_backfill_headers(origin) {
+                builder = builder.header(key, value.as_str());
+            }
+            return builder
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| v662_build_failed_response(wire));
         }
@@ -7835,5 +7900,385 @@ mod tests {
         assert!(text.ends_with("data: [DONE]\n\n"));
         // 没有任何推理候选时仍走原有失败出口，不误补发。
         assert!(!v663_should_backfill(true, ""));
+    }
+
+    fn v664_block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(fut)
+    }
+
+    #[test]
+    fn v664_guard_reassembles_cross_chunk_and_preserves_zero_copy() {
+        use super::{v663_guard_stream_prefix, V663PreHeaderOutcome};
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+
+        // 正常可见正文头：原 head/rest 零拷贝直通，后续事件仍在 rest 中不丢。
+        let visible_bytes =
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
+        let visible_head = Bytes::from_static(visible_bytes);
+        let orig_ptr = visible_head.as_ptr();
+        let tail = Bytes::from_static(b"data: [DONE]\n\n");
+        let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+            tail.clone(),
+        )]));
+        match v664_block_on(v663_guard_stream_prefix(visible_head, rest)) {
+            V663PreHeaderOutcome::Visible { head, rest } => {
+                assert_eq!(head.as_ptr(), orig_ptr, "可见正文头应原 head 零拷贝直通");
+                assert_eq!(&head[..], visible_bytes);
+                let mut rest = rest;
+                let next = v664_block_on(rest.next()).expect("尾部事件").expect("ok");
+                assert_eq!(next, tail);
+                assert!(v664_block_on(rest.next()).is_none());
+            }
+            V663PreHeaderOutcome::Retry { .. } => panic!("可见正文不应重试"),
+        }
+
+        // 任意单字节切分点（含 data: 前缀、JSON 花括号、UTF-8 汉字中间）都能无丢字节拼接，
+        // 分类为 Visible 并完整保留前缀。
+        let full = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\xe4\xbd\xa0\xe5\xa5\xbd\"}}]}\n\ndata: [DONE]\n\n";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        for cut in 0..=full.len() {
+            let head = Bytes::copy_from_slice(&full[..cut]);
+            let rest_bytes = Bytes::copy_from_slice(&full[cut..]);
+            let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+                rest_bytes,
+            )]));
+            match rt.block_on(v663_guard_stream_prefix(head, rest)) {
+                V663PreHeaderOutcome::Visible { head, mut rest } => {
+                    let mut got = head.to_vec();
+                    while let Some(chunk) = rt.block_on(rest.next()) {
+                        got.extend_from_slice(&chunk.expect("chunk"));
+                    }
+                    assert_eq!(got, full, "cut={cut} 拼接后应与原始字节一致");
+                }
+                V663PreHeaderOutcome::Retry { exit, .. } => {
+                    panic!("cut={cut} 可见正文被误判重试: {exit}")
+                }
+            }
+        }
+
+        // 仅推理流在任意切分点都判 RetryReasonOnly，且完整重组推理文本。
+        let reason = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\xe6\x80\x9d\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\xe8\x80\x83\"}}]}\n\ndata: [DONE]\n\n";
+        for cut in 0..=reason.len() {
+            let head = Bytes::copy_from_slice(&reason[..cut]);
+            let rest_bytes = Bytes::copy_from_slice(&reason[cut..]);
+            let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+                rest_bytes,
+            )]));
+            match rt.block_on(v663_guard_stream_prefix(head, rest)) {
+                V663PreHeaderOutcome::Retry {
+                    exit,
+                    detail,
+                    reasoning,
+                } => {
+                    assert_eq!(exit, "stream-reasononly-prehdr", "cut={cut}");
+                    assert_eq!(detail, "仅 reasoning 无可见正文");
+                    assert_eq!(reasoning, "思考", "cut={cut}");
+                }
+                V663PreHeaderOutcome::Visible { .. } => {
+                    panic!("cut={cut} 仅推理流不应下发 200")
+                }
+            }
+        }
+
+        // EOF 尾行无换行：仍能解析最后一条完整 JSON 推理事件。
+        let head = Bytes::new();
+        let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+            Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"eof-tail\"}}]}",
+            ),
+        )]));
+        match v664_block_on(v663_guard_stream_prefix(head, rest)) {
+            V663PreHeaderOutcome::Retry {
+                exit, reasoning, ..
+            } => {
+                assert_eq!(exit, "stream-reasononly-prehdr");
+                assert_eq!(reasoning, "eof-tail");
+            }
+            V663PreHeaderOutcome::Visible { .. } => panic!("EOF 仅推理应重试"),
+        }
+    }
+
+    #[test]
+    fn v664_guard_eof_error_and_fail_open_edges() {
+        use super::{
+            v663_guard_stream_prefix, v664_preheader_fail_open, v664_preheader_limit_reached,
+            V663PreHeaderDecision, V663PreHeaderOutcome, V663_PREHDR_MAX_BYTES,
+        };
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+
+        // 空流（零块 EOF）→ stream-empty-prehdr。
+        let rest = Box::pin(futures_util::stream::empty::<Result<Bytes, String>>());
+        match v664_block_on(v663_guard_stream_prefix(Bytes::new(), rest)) {
+            V663PreHeaderOutcome::Retry { exit, reasoning, .. } => {
+                assert_eq!(exit, "stream-empty-prehdr");
+                assert!(reasoning.is_empty());
+            }
+            V663PreHeaderOutcome::Visible { .. } => panic!("空流不应下发 200"),
+        }
+
+        // 仅空正文/空白块后 EOF → 仍判空流重试。
+        let rest = Box::pin(futures_util::stream::iter(vec![
+            Ok::<Bytes, String>(Bytes::from_static(b"   \n")),
+            Ok(Bytes::from_static(b"\t\r\n")),
+        ]));
+        match v664_block_on(v663_guard_stream_prefix(Bytes::new(), rest)) {
+            V663PreHeaderOutcome::Retry { exit, .. } => assert_eq!(exit, "stream-empty-prehdr"),
+            V663PreHeaderOutcome::Visible { .. } => panic!("空白流不应下发 200"),
+        }
+
+        // 读错误（无任何数据）→ 按 EOF 语义判空流重试。
+        let rest = Box::pin(futures_util::stream::iter(vec![Err::<Bytes, String>(
+            "reset".into(),
+        )]));
+        match v664_block_on(v663_guard_stream_prefix(Bytes::new(), rest)) {
+            V663PreHeaderOutcome::Retry { exit, .. } => assert_eq!(exit, "stream-empty-prehdr"),
+            V663PreHeaderOutcome::Visible { .. } => panic!("读错误空缓冲不应下发 200"),
+        }
+
+        // 推理块后读错误（无终态）→ 按已缓冲推理判 RetryReasonOnly。
+        let rest = Box::pin(futures_util::stream::iter(vec![
+            Ok::<Bytes, String>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"partial\"}}]}\n\n",
+            )),
+            Err("boom".into()),
+        ]));
+        match v664_block_on(v663_guard_stream_prefix(Bytes::new(), rest)) {
+            V663PreHeaderOutcome::Retry {
+                exit, reasoning, ..
+            } => {
+                assert_eq!(exit, "stream-reasononly-prehdr");
+                assert_eq!(reasoning, "partial");
+            }
+            V663PreHeaderOutcome::Visible { .. } => panic!("仅推理后读错误不应下发 200"),
+        }
+
+        // 可见正文块后读错误：正文块已提交 200，错误不能被守卫吞掉，rest 仍透传 Err。
+        let rest = Box::pin(futures_util::stream::iter(vec![
+            Ok::<Bytes, String>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            )),
+            Err("after-visible".into()),
+        ]));
+        match v664_block_on(v663_guard_stream_prefix(Bytes::new(), rest)) {
+            V663PreHeaderOutcome::Visible { head, mut rest } => {
+                assert!(head.windows(2).any(|w| w == b"ok".as_slice()));
+                let err = v664_block_on(rest.next()).expect("错误块");
+                assert_eq!(err, Err("after-visible".to_string()));
+            }
+            V663PreHeaderOutcome::Retry { .. } => panic!("可见正文后读错误不应重试"),
+        }
+
+        // fail-open 策略纯函数与 16 KiB 边界：16383 不触发、16384 / usize::MAX 触发。
+        assert_eq!(v664_preheader_fail_open(), V663PreHeaderDecision::Visible);
+        assert!(!v664_preheader_limit_reached(0));
+        assert!(!v664_preheader_limit_reached(V663_PREHDR_MAX_BYTES - 1));
+        assert!(v664_preheader_limit_reached(V663_PREHDR_MAX_BYTES));
+        assert!(v664_preheader_limit_reached(usize::MAX));
+
+        // 超过扣留上限且仍无可见正文/终态：立即 fail-open，原样保留已缓冲 head 与 rest。
+        let pad = "x".repeat(17_000);
+        let big = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"role\":\"assistant\",\"pad\":\"{pad}\"}}}}]}}\n\n"
+        );
+        assert_eq!(
+            super::v663_preheader_decision(big.as_bytes()),
+            V663PreHeaderDecision::Pending
+        );
+        let big_head = Bytes::from(big.clone());
+        let tail = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n");
+        let rest = Box::pin(futures_util::stream::iter(vec![Ok::<Bytes, String>(
+            tail.clone(),
+        )]));
+        match v664_block_on(v663_guard_stream_prefix(big_head, rest)) {
+            V663PreHeaderOutcome::Visible { head, mut rest } => {
+                assert_eq!(head.len(), big.len());
+                assert_eq!(&head[..], big.as_bytes());
+                let next = v664_block_on(rest.next()).expect("限流放行后 rest").expect("ok");
+                assert_eq!(next, tail);
+            }
+            V663PreHeaderOutcome::Retry { .. } => panic!("超上限应 fail-open 放行"),
+        }
+    }
+
+    #[test]
+    fn v664_decision_handles_length_tools_non_sse_and_duplicate_done() {
+        use super::{
+            v663_extract_reasoning_prefix, v663_preheader_decision, v663_preheader_eof_decision,
+            V663PreHeaderDecision,
+        };
+
+        // finish_reason=length：有可见正文仍立即 200；空白/空壳与仅推理均判重试（即使无 [DONE]）。
+        let visible_len = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            v663_preheader_decision(visible_len),
+            V663PreHeaderDecision::Visible
+        );
+        let blank_len = b"data: {\"choices\":[{\"delta\":{\"content\":\" \\n\\t \"},\"finish_reason\":\"length\"}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(blank_len),
+            V663PreHeaderDecision::RetryEmpty
+        );
+        let reason_len = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"R\"},\"finish_reason\":\"length\"}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(reason_len),
+            V663PreHeaderDecision::RetryReasonOnly
+        );
+        // finish_reason=null 未收尾时继续扣留，EOF 后再按仅推理改判。
+        let reason_null = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"R\"},\"finish_reason\":null}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(reason_null),
+            V663PreHeaderDecision::Pending
+        );
+        assert_eq!(
+            v663_preheader_eof_decision(reason_null),
+            V663PreHeaderDecision::RetryReasonOnly
+        );
+
+        // 工具调用增量：空 tool_calls 数组/空 function_call 仍待续读；真实增量立即 Visible。
+        let empty_tools = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[]}}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(empty_tools),
+            V663PreHeaderDecision::Pending
+        );
+        let tools_inc = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(tools_inc),
+            V663PreHeaderDecision::Visible
+        );
+        let legacy_inc = b"data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":\"}}}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(legacy_inc),
+            V663PreHeaderDecision::Visible
+        );
+        let legacy_empty = b"data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"\",\"arguments\":\"\"}}}]}\n\n";
+        assert_eq!(
+            v663_preheader_decision(legacy_empty),
+            V663PreHeaderDecision::Pending
+        );
+        let whole_tools = br#"{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+        assert_eq!(
+            v663_preheader_decision(whole_tools),
+            V663PreHeaderDecision::Visible
+        );
+
+        // 非 SSE 响应体：HTML / 200 JSON 错误对象 / 纯空白都不得误判可见，EOF 后按空流重试。
+        let html = b"<html><body>please login</body></html>";
+        assert_eq!(
+            v663_preheader_decision(html),
+            V663PreHeaderDecision::Pending
+        );
+        assert_eq!(
+            v663_preheader_eof_decision(html),
+            V663PreHeaderDecision::RetryEmpty
+        );
+        let err_json = br#"{"error":{"type":"insufficient_quota","message":"no quota"}}"#;
+        assert_eq!(
+            v663_preheader_decision(err_json),
+            V663PreHeaderDecision::Pending
+        );
+        assert_eq!(
+            v663_preheader_eof_decision(err_json),
+            V663PreHeaderDecision::RetryEmpty
+        );
+        assert_eq!(
+            v663_preheader_eof_decision(b" \r\n\t "),
+            V663PreHeaderDecision::RetryEmpty
+        );
+        let partial_whole = br#"{"choices":[{"message":{"content":"hel"#;
+        assert_eq!(
+            v663_preheader_decision(partial_whole),
+            V663PreHeaderDecision::Pending
+        );
+        let whole_visible = br#"{"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}"#;
+        assert_eq!(
+            v663_preheader_decision(whole_visible),
+            V663PreHeaderDecision::Visible
+        );
+        let whole_reason = br#"{"choices":[{"message":{"reasoning_content":"only"},"finish_reason":"length"}]}"#;
+        assert_eq!(
+            v663_preheader_decision(whole_reason),
+            V663PreHeaderDecision::RetryReasonOnly
+        );
+
+        // 重复 [DONE]：不改变终态判定，推理只提取一次。
+        let dup_done = b"data: [DONE]\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            v663_preheader_decision(dup_done),
+            V663PreHeaderDecision::RetryEmpty
+        );
+        let reason_dup = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"twice\"}}]}\n\ndata: [DONE]\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            v663_preheader_decision(reason_dup),
+            V663PreHeaderDecision::RetryReasonOnly
+        );
+        assert_eq!(v663_extract_reasoning_prefix(reason_dup), "twice");
+    }
+
+    #[test]
+    fn v664_backfill_headers_and_repeated_done_are_single() {
+        use super::{v663_encode_backfill_sse, v664_backfill_headers};
+
+        // [推理候选] 出口响应头：有来源则补齐 group/account，空白/缺失省略。
+        assert!(v664_backfill_headers(None).is_empty());
+        assert_eq!(
+            v664_backfill_headers(Some(("g1", "acct-1"))),
+            vec![
+                ("x-gateway-group", "g1".to_string()),
+                ("x-gateway-account", "acct-1".to_string()),
+            ]
+        );
+        assert_eq!(
+            v664_backfill_headers(Some(("", "acct-1"))),
+            vec![("x-gateway-account", "acct-1".to_string())]
+        );
+        assert_eq!(
+            v664_backfill_headers(Some(("g1", "  "))),
+            vec![("x-gateway-group", "g1".to_string())]
+        );
+        assert!(v664_backfill_headers(Some(("  ", "\t"))).is_empty());
+
+        // 推理文本自带 [DONE] 时也只作为 content 字符串转义，补发仍只有一条 [DONE]。
+        let tricky = "line1\n[DONE]\nline3";
+        let chat = v663_encode_backfill_sse(Wire::Chat, "glm-4.6-free", tricky);
+        let text = std::str::from_utf8(&chat).expect("utf-8");
+        let data_lines: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(data_lines.len(), 3);
+        assert_eq!(data_lines[2], "[DONE]");
+        assert_eq!(text.matches("data: [DONE]").count(), 1);
+        let first: serde_json::Value = serde_json::from_str(data_lines[0]).unwrap();
+        assert_eq!(first["choices"][0]["delta"]["content"], tricky);
+
+        // Completions 转换后同样只有一条 [DONE]。
+        let conv = v663_encode_backfill_sse(Wire::Completions, "glm-4.6-free", "fallback-answer");
+        let conv_text = String::from_utf8_lossy(&conv);
+        assert_eq!(conv_text.matches("[DONE]").count(), 1);
+        assert!(conv_text.contains("fallback-answer"));
+
+        // 五种线协议都有非空补发并包含推理文本。
+        for wire in [
+            Wire::Chat,
+            Wire::Completions,
+            Wire::Anthropic,
+            Wire::Gemini,
+            Wire::Responses,
+        ] {
+            let bytes = v663_encode_backfill_sse(wire, "glm-4.6-free", "fallback-answer");
+            let shown = String::from_utf8_lossy(&bytes);
+            assert!(!bytes.is_empty(), "wire={:?}", wire);
+            assert!(shown.contains("fallback-answer"), "wire={:?}", wire);
+        }
     }
 }

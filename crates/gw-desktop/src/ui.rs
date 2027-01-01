@@ -111,6 +111,7 @@
 //! - v0.2.644：低风险纯重构（2 处，2027-01-01）—— 面板 / 输入框 / 预览卡常态落影 alpha（7 处调用）抽为纯函数 `v644_panel_amb_u8`：深色 40 / 浅色 12（u8：true → 40；false → 12）；选项行 / 刻度条淡染底 alpha（6 处调用）抽为纯函数 `v644_accent_soft_u8`：深色 40 / 浅色 26（u8：true → 40；false → 26）；卡片顶部受光白高光 alpha（5 处调用）抽为纯函数 `v644_card_top_hl_u8`：深色 16 / 浅色 60（u8：true → 16；false → 60，作为 `Color32::from_white_alpha` 的 alpha 入参，旧内联 `if col.dark { 16 } else { 60 }`）。三函数共用测试 `v644_panel_amb_accent_soft_and_card_hl_branches`（mod tests 末尾），入参仅 bool，无非有限输入；不改既有 Id / tooltip 文案 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.658：低风险纯重构（3 处，2027-01-01，第 162 轮）—— 控件深浅主题字面量抽为 v658_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 顶栏工具按钮选中态底强调淡染字节 `v658_tool_sel_soft_u8`：深色 46 / 浅色 30（u8：true → 46；false → 30），旧内联 `if dark { 46 } else { 30 }`；② 空态光环图标顶白色发丝线 alpha 字节 `v658_empty_halo_glint_u8`：深色 26 / 浅色 150（u8：true → 26；false → 150），旧内联 `if dark { 26 } else { 150 }`；③ 下拉弹层选中项内描边强调色 alpha `v658_dd_sel_ring_a`：深色 0.34 / 浅色 0.24（to_bits：true → 0x3eae_147b；false → 0x3e75_c28f），旧内联 `if dark { 0.34 } else { 0.24 }`。沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.662：低风险纯重构（6 处，2027-01-02，第 166 轮）—— 控件 / 表单 / 弹窗深浅主题字面量抽为 v662_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致）：① 搜索框与单行文本输入框悬停描边 alpha 底值 `v662_field_base_bd_a`：深色 0.86 / 浅色 0.90（to_bits：true → 0x3f5c_28f6；false → 0x3f66_6666），旧内联 `if dark { 0.86 } else { 0.90 }`（2 处调用）；② 下拉控件外发光底值 `v662_dd_glow_a`：展开深 0.26 / 浅 0.16、收起悬停深 0.14 / 浅 0.08（to_bits：展开 true → 0x3e85_1eb8 / false → 0x3e23_d70a；收起 true → 0x3e0f_5c29 / false → 0x3da3_d70a），旧内联 `if open { if dark { 0.26 } else { 0.16 } } else { if dark { 0.14 } else { 0.08 } }`；③ 下拉底缘受光线基准 `v662_dd_light_base_a`：选中深 0.26 / 浅 0.18、未选中深 0.12 / 浅 0.08（to_bits：选中 true → 0x3e85_1eb8 / false → 0x3e38_51ec；未选中 true → 0x3df5_c28f / false → 0x3da3_d70a）；④ 下拉底缘受光线激活值 `v662_dd_light_act_a`：深 0.42 / 浅 0.32（to_bits：true → 0x3ed7_0a3d；false → 0x3ea3_d70a）；⑤ 下拉弹层底面混比 `v662_dd_pop_fill_mix_f`：深 0.040 / 浅 0.020（to_bits：true → 0x3d23_d70a；false → 0x3ca3_d70a）；⑥ 下拉弹层描边混比 `v662_dd_pop_bd_mix_f`：深 0.24 / 浅 0.14（to_bits：true → 0x3e75_c28f；false → 0x3e0f_5c29）。测试 `v662_ui_details_branches`（mod tests 末尾，新增 1 个 #[test]：142 → 143）。入参仅 bool（含 open / selected 布尔），无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.664：低风险纯重构（3 处，2027-01-02，第 168 轮）—— 调用历史窄宽表格截断 / OAuth 授权地址 tooltip 缓冲 / 空态近距落影深浅主题字面量抽为 v664_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 调用历史表模型名芯片截断字符数 `v664_hist_model_trunc_chars`：深色 30 / 浅色 30（usize：true → 30；false → 30），旧内联常量 `30`；② OAuth 授权地址截断字符数 `v664_oauth_url_trunc_chars`：深色 110 / 浅色 110（usize：true → 110；false → 110），旧内联常量 `110`；③ 空态卡近距落影 alpha 字节 `v664_empty_near_shadow_u8`：深色 24 / 浅色 11（u8：true → 24；false → 11），旧内联 `if dark { 24 } else { 11 }`。
 //! - v0.2.663：低风险纯重构（3 处，2027-01-02，第 167 轮）—— 弹窗 / 表格窄宽截断 / 空态光影深浅主题字面量抽为 v663_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 下拉弹层选中项淡染底强调色字节 `v663_dd_sel_soft_u8`：深色 52 / 浅色 34（u8：true → 52；false → 34），旧内联 `if dark { 52 } else { 34 }`；② 最近调用表模型名芯片截断字符数 `v663_calls_model_trunc_chars`：深色 36 / 浅色 36（usize：true → 36；false → 36），旧内联常量 `36`；③ 空态卡远距落影 alpha 字节 `v663_empty_far_shadow_u8`：深色 28 / 浅色 10（u8：true → 28；false → 10），旧内联 `if dark { 28 } else { 10 }`。三函数共用测试 `v663_ui_details_branches`（mod tests 末尾，新增 1 个 #[test]：143 → 144）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1739,7 +1740,8 @@ impl NativeApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             let show = if fl.url.is_empty() { &fl.verification_uri } else { &fl.url };
-                            ui.label(RichText::new(format!("授权地址：{}", trunc(show, 110))).size(11.4).color(col.info()).monospace()).on_hover_text(show);
+                            // v0.2.664：授权地址 tooltip 缓冲截断字符数走纯函数 v664_oauth_url_trunc_chars（深 / 浅 110 逐值一致）。
+                            ui.label(RichText::new(format!("授权地址：{}", trunc(show, v664_oauth_url_trunc_chars(col.dark)))).size(11.4).color(col.info()).monospace()).on_hover_text(show);
                             if btn_small(ui, col, "重新打开浏览器").on_hover_text("重新在系统浏览器中打开 OAuth 授权地址").clicked() {
                                 reopen = true;
                             }
@@ -5146,12 +5148,13 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
         }
         .as_shape(r, cr)),
     );
+    // v0.2.664：空态卡近距落影 alpha 字节走纯函数 v664_empty_near_shadow_u8（深 24 / 浅 11 逐值一致）。
     back.push(egui::Shape::Rect(
         egui::Shadow {
             offset: [0, 1],
             blur: if dark { 4 } else { 3 },
             spread: 0,
-            color: col.shadow_ink(if dark { 24 } else { 11 }),
+            color: col.shadow_ink(v664_empty_near_shadow_u8(dark)),
         }
         .as_shape(r, cr)),
     );
@@ -9610,7 +9613,8 @@ impl NativeApp {
                                 color: col.shadow_ink(v646_chip_shadow_soft_u8(col.dark)),
                             })
                             .show(ui, |ui| {
-                                ui.label(RichText::new(trunc(h_model, 30)).size(11.2).strong().color(col.ink).monospace()).on_hover_text(h_model);
+                                // v0.2.664：调用历史表模型名芯片截断字符数走纯函数 v664_hist_model_trunc_chars（深 / 浅 30 逐值一致）。
+                                ui.label(RichText::new(trunc(h_model, v664_hist_model_trunc_chars(col.dark))).size(11.2).strong().color(col.ink).monospace()).on_hover_text(h_model);
                             });
                         chip_lit(ui.painter(), hm_chip.response.rect, 6, col.dark);
                         ui.label(RichText::new(trunc(h_acc, 18)).size(12.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(h_acc);
@@ -13821,6 +13825,27 @@ fn v663_calls_model_trunc_chars(dark: bool) -> usize {
 /// （u8：dark=true → 28；dark=false → 10）。入参仅 bool，无非有限输入。
 fn v663_empty_far_shadow_u8(dark: bool) -> u8 {
     if dark { 28 } else { 10 }
+}
+
+/// v0.2.664：调用历史表格模型名芯片截断字符数（usize，作为 `trunc(h_model, ...)` 的字符上限入参，1 处调用）——
+/// 深色 30 / 浅色 30 常量（无缓动），按旧内联常量 `30`（深 / 浅同值）逐值一致
+/// （usize：dark=true → 30；dark=false → 30）。入参仅 bool，无非有限输入。
+fn v664_hist_model_trunc_chars(dark: bool) -> usize {
+    if dark { 30 } else { 30 }
+}
+
+/// v0.2.664：OAuth 授权地址行截断字符数（usize，作为 `trunc(show, ...)` 的字符上限入参，配合 `on_hover_text(show)` 全文 tooltip 缓冲，1 处调用）——
+/// 深色 110 / 浅色 110 常量（无缓动），按旧内联常量 `110`（深 / 浅同值）逐值一致
+/// （usize：dark=true → 110；dark=false → 110）。入参仅 bool，无非有限输入。
+fn v664_oauth_url_trunc_chars(dark: bool) -> usize {
+    if dark { 110 } else { 110 }
+}
+
+/// v0.2.664：空态卡近距落影 alpha 字节（u8，作为 `col.shadow_ink(...)` 的 alpha 字节入参，1 处调用）——
+/// 深色 24 / 浅色 11 常量（无缓动），按旧内联 `if dark { 24 } else { 11 }` 逐值一致
+/// （u8：dark=true → 24；dark=false → 11）。入参仅 bool，无非有限输入。
+fn v664_empty_near_shadow_u8(dark: bool) -> u8 {
+    if dark { 24 } else { 11 }
 }
 
 #[cfg(test)]
@@ -18664,6 +18689,64 @@ mod tests {
             }
             let n = v663_calls_model_trunc_chars(dark);
             assert!(n > 0 && n <= 96);
+        }
+    }
+
+    #[test]
+    fn v664_ui_details_branches() {
+        use super::{v664_empty_near_shadow_u8, v664_hist_model_trunc_chars, v664_oauth_url_trunc_chars};
+        // 调用历史表模型名截断字符数：深 / 浅均为 30（0x1e）。
+        assert_eq!(v664_hist_model_trunc_chars(true), 30usize);
+        assert_eq!(v664_hist_model_trunc_chars(false), 30usize);
+        assert_eq!(v664_hist_model_trunc_chars(true), 0x1e);
+        assert_eq!(v664_hist_model_trunc_chars(false), 0x1e);
+        // OAuth 授权地址 tooltip 缓冲截断字符数：深 / 浅均为 110（0x6e）。
+        assert_eq!(v664_oauth_url_trunc_chars(true), 110usize);
+        assert_eq!(v664_oauth_url_trunc_chars(false), 110usize);
+        assert_eq!(v664_oauth_url_trunc_chars(true), 0x6e);
+        assert_eq!(v664_oauth_url_trunc_chars(false), 0x6e);
+        // 空态卡近距落影 alpha 字节：dark=true → 24（0x18），dark=false → 11（0x0b）。
+        assert_eq!(v664_empty_near_shadow_u8(true), 24u8);
+        assert_eq!(v664_empty_near_shadow_u8(false), 11u8);
+        assert_eq!(v664_empty_near_shadow_u8(true), 0x18);
+        assert_eq!(v664_empty_near_shadow_u8(false), 0x0b);
+        // 与旧内联公式逐值一致，并覆盖深 / 浅双分支与重复调用稳定性。
+        for &dark in &[true, false] {
+            for _ in 0..3 {
+                let old_hist: usize = if dark { 30 } else { 30 };
+                let old_oauth: usize = if dark { 110 } else { 110 };
+                let old_shadow: u8 = if dark { 24 } else { 11 };
+                assert_eq!(v664_hist_model_trunc_chars(dark), old_hist);
+                assert_eq!(v664_oauth_url_trunc_chars(dark), old_oauth);
+                assert_eq!(v664_empty_near_shadow_u8(dark), old_shadow);
+            }
+        }
+        // 截断语义：阈值内原样保留，超出时保留阈值字符 + 省略号，与旧内联常量一致。
+        for &dark in &[true, false] {
+            let n_hist = v664_hist_model_trunc_chars(dark);
+            let exact_hist = "m".repeat(30);
+            let over_hist = "m".repeat(34);
+            assert_eq!(trunc(&exact_hist, n_hist), exact_hist);
+            assert_eq!(trunc(&over_hist, n_hist), trunc(&over_hist, 30));
+            assert_eq!(trunc(&over_hist, n_hist), format!("{}…", "m".repeat(30)));
+            let n_oauth = v664_oauth_url_trunc_chars(dark);
+            let exact_oauth = "u".repeat(110);
+            let over_oauth = "u".repeat(120);
+            assert_eq!(trunc(&exact_oauth, n_oauth), exact_oauth);
+            assert_eq!(trunc(&over_oauth, n_oauth), trunc(&over_oauth, 110));
+            assert_eq!(trunc(&over_oauth, n_oauth), format!("{}…", "u".repeat(110)));
+        }
+        // 边界：u8 在合法字节范围内且深浅有序；截断阈值恒正且深浅同值。
+        assert!(v664_empty_near_shadow_u8(true) > v664_empty_near_shadow_u8(false));
+        assert_eq!(v664_hist_model_trunc_chars(true), v664_hist_model_trunc_chars(false));
+        assert_eq!(v664_oauth_url_trunc_chars(true), v664_oauth_url_trunc_chars(false));
+        for &dark in &[true, false] {
+            let v = v664_empty_near_shadow_u8(dark);
+            assert!(v > 0 && v <= 28);
+            let n_hist = v664_hist_model_trunc_chars(dark);
+            let n_oauth = v664_oauth_url_trunc_chars(dark);
+            assert!(n_hist > 0 && n_hist <= 36);
+            assert!(n_oauth > 0 && n_oauth <= 160);
         }
     }
 }
