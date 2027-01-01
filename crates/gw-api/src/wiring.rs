@@ -940,7 +940,7 @@ mod tests {
         assert!(!v652_scheme_slash_guard(usize::MAX, Some(usize::MAX - 1)));
         assert!(!v652_scheme_slash_guard(usize::MAX, Some(5)));
         // 与旧内联表达式逐值一致（调用点 while end > 0 保证 end >= 1）。
-        for se in [None, 0, 1, 4, 5, 7, usize::MAX] {
+        for se in [None, Some(0), Some(1), Some(4), Some(5), Some(7), Some(usize::MAX)] {
             for end in [1usize, 2, 3, 4, 5, 6, 7, 8, 10, 64] {
                 let old = se.is_some_and(|p| end - 1 < p);
                 assert_eq!(v652_scheme_slash_guard(end, se), old, "end={end} se={se:?}");
