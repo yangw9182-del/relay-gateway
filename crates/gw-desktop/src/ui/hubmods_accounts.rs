@@ -1430,7 +1430,7 @@ pub fn hmacct_account_stats(rows: &[HmAccount], scope: Option<HmScope>) -> HmAcc
         st.calls = st.calls.saturating_add(a.calls);
         st.attempts = st.attempts.saturating_add(a.attempts);
         st.inflight = st.inflight.saturating_add(a.inflight);
-        if a.is_hard_cooled() || a.cooling {
+        if a.is_hard_cooled() || a.is_rate_limited() || a.cooling || a.rate_limited {
             st.cooling = st.cooling.saturating_add(1);
         }
         if a.is_hard_cooled() {
@@ -4374,7 +4374,9 @@ mod tests {
         assert_eq!((stats.gateway, stats.relay), (1, 1));
         assert_eq!(stats.hard_cooled, 1);
         assert_eq!(stats.rate_limited, 1);
-        let gw_only = hmacct_cooldown_rows(&[mk_acc(HmScope::Gateway, "SenseNova", "g"), mk_acc(HmScope::Relay, "relay", "r")], HmScope::Gateway);
+        let mut gw_cool = mk_acc(HmScope::Gateway, "SenseNova", "g");
+        gw_cool.cool_left_s = 5.0;
+        let gw_only = hmacct_cooldown_rows(&[gw_cool, mk_acc(HmScope::Relay, "relay", "r")], HmScope::Gateway);
         assert_eq!(gw_only.len(), 1);
         assert_eq!(gw_only[0].name, "SenseNova");
         // 今日调用单池成功/失败加总只作用于自身，不混用另一池。
