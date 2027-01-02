@@ -1365,7 +1365,9 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         }
         drawn_rows = ri + 1;
         let ok = jbool(c, "ok");
-        let ts = jint(c, "ts");
+        // v0.2.671：CallRecord.ts 为毫秒时间戳，fmt_hm 按秒计；先归一到秒（兼容秒级旧数据），
+        // 避免毫秒直接取模导致时间列 / 悬停提示显示错时。
+        let hm = v671_calls_hm(jint(c, "ts"));
         let ms = jint(c, "ms");
         let tone = if ok { Tone::Green } else { Tone::Rose };
         let row_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, yy - 10.5), Pos2::new(body.max.x - 1.0, yy + 10.5));
@@ -1399,7 +1401,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.529：徽章宽度文案改按 fail_badge_txt 计算（状态 >0 时与原「HTTP N」完全一致）。
         let status_txt = fail_badge_txt.clone();
         let row_hint = if ok {
-            let mut h = format!("{} · {} · 成功 · {} ms", fmt_hm(ts), mfull, ms);
+            let mut h = format!("{} · {} · 成功 · {} ms", hm, mfull, ms);
             let ttft = jf(c, "ttft_ms");
             if jbool(c, "stream") && ttft > 0.0 {
                 h.push_str(&format!(" · 首字 {:.0}ms", ttft));
@@ -1413,10 +1415,10 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
             }
             h
         } else if status > 0 {
-            format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
+            format!("{} · {} · 失败 HTTP {} · {} ms", hm, mfull, status, ms)
         } else {
             // v0.2.529：状态缺失时不再展示「HTTP 0」，改用失败类别文案。
-            format!("{} · {} · 失败（{}） · {} ms", fmt_hm(ts), mfull, status_txt, ms)
+            format!("{} · {} · 失败（{}） · {} ms", hm, mfull, status_txt, ms)
         };
         let rresp = ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
         // v0.2.499：行悬停改为语义色玻璃态 —— 左侧实色右侧渐隐底 + 渐隐顶部高光 + 语义内描边 +
@@ -1455,7 +1457,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         // v0.2.522：复核 —— 深色主题静止行（rhv=0）时间色为 muted@0.86，比表头 hcol（muted→ink 0.30）明显更暗，
         // 同列上下基线不齐；静止态向表头口径对齐（深色混 ink 0.18，浅色保留 muted），悬停仍过渡到 ink。
         let t_base = if dark { pt::mix(col.muted, col.ink, 0.18) } else { col.muted };
-        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
+        p.text(Pos2::new(body.min.x + 21.0, yy), Align2::LEFT_CENTER, hm, mf.clone(), pt::a(pt::mix(t_base, col.ink, rhv), 0.90));
         // v0.2.666：站点 / 域名列（site_host → site → groups 按 gid 查 name/path → gid），按列宽裁剪。
         if site_w > 0.0 {
             let site_txt = v666_calls_site_label(c, &d.groups);
@@ -4190,6 +4192,13 @@ pub fn v665_detail_foot_rule_a(dark: bool) -> f32 {
 /// （to_bits：dark=true → 0x3d4c_cccd；dark=false → 0x3cf5_c28f）。入参仅 bool，无非有限输入。
 pub fn v665_fail_box_mix_f(dark: bool) -> f32 {
     if dark { 0.05_f32 } else { 0.03_f32 }
+}
+
+/// v0.2.671：最近调用（calls）行时间展示（HH:MM）—— CallRecord.ts 为毫秒时间戳，fmt_hm 按秒计；
+/// 先经 v669_call_ts_sec 归一到秒（兼容秒级旧数据）；避免毫秒直接取模导致时间列 / 悬停提示显示错时。
+/// 调用点：calls() 行时间列与三处悬停提示；测试：v671_calls_hm_ms_and_seconds。
+pub fn v671_calls_hm(ts: i64) -> String {
+    fmt_hm(v669_call_ts_sec(ts))
 }
 
 /// v0.2.666：最近调用（calls）站点列展示文本 —— site_host → site → groups 按 gid 匹配的 name → path → gid；
@@ -9140,5 +9149,23 @@ mod tests {
             v666_calls_site_label(&json!({"site_host":" api.example.com ","gid":"g1"}), &groups),
             "api.example.com"
         );
+    }
+
+    #[test]
+    fn v671_calls_hm_ms_and_seconds() {
+        use super::v671_calls_hm;
+        use crate::paint::fmt_hm;
+        // 毫秒时间戳先经 v669_call_ts_sec 归一到秒，与秒级同值输出一致（旧式直接 fmt_hm(毫秒) 会取模错时）。
+        let ms = 1_700_000_060_000i64;
+        let sec = 1_700_000_060i64;
+        assert_eq!(v671_calls_hm(ms), fmt_hm(sec));
+        assert_eq!(v671_calls_hm(ms), "06:14");
+        assert_ne!(fmt_hm(ms), fmt_hm(sec));
+        // 秒级旧数据 / 边界值：原样输出；0 与负数沿用 fmt_hm 口径。
+        assert_eq!(v671_calls_hm(sec), fmt_hm(sec));
+        assert_eq!(v671_calls_hm(99_999_999_999), fmt_hm(99_999_999_999));
+        assert_eq!(v671_calls_hm(100_000_000_000), fmt_hm(100_000_000));
+        assert_eq!(v671_calls_hm(0), fmt_hm(0));
+        assert_eq!(v671_calls_hm(-1000), fmt_hm(-1000));
     }
 }

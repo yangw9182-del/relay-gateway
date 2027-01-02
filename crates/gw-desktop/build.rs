@@ -2,7 +2,7 @@
 //! 让 relay-gateway.exe 自身带图标资源（任务栏 / 资源管理器不再显示默认空白图标）。
 //! 仅用 std：优先调用 Windows SDK 的 rc.exe；找不到或失败时静默跳过，不阻塞构建。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// v0.2.668：剥掉环境变量路径首尾空白与成对引号（支持双引号 / 单引号，可多层嵌套）。
@@ -47,6 +47,16 @@ fn resolve_rc_exe(raw: &str) -> Option<PathBuf> {
     Some(absolute_or_cwd(p))
 }
 
+/// v0.2.671：在指定 SDK 目录下按架构拼 rc.exe，命中后统一绝对化。
+fn rc_in_dir(dir: &Path, arch: &str) -> Option<PathBuf> {
+    let cand = dir.join(arch).join("rc.exe");
+    if cand.is_file() {
+        Some(absolute_or_cwd(cand))
+    } else {
+        None
+    }
+}
+
 /// 在 PATH 与 Windows Kits 目录中查找 rc.exe（按 SDK 版本号倒序取最新）。
 fn find_rc() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RC_EXE") {
@@ -86,6 +96,16 @@ fn find_rc() -> Option<PathBuf> {
         Ok("x86") => "x86",
         _ => "x64",
     };
+    // v0.2.671：vcvars 的 WindowsSdkVerBinPath 直接指向 ...\bin\10.0.xxxxx.0\，
+    // 无需再枚举版本目录；同样剥引号并返回绝对路径。
+    if let Ok(ver_bin) = std::env::var("WindowsSdkVerBinPath") {
+        let cleaned = strip_quotes(&ver_bin);
+        if !cleaned.is_empty() {
+            if let Some(p) = rc_in_dir(Path::new(cleaned), arch) {
+                return Some(p);
+            }
+        }
+    }
     for root in roots {
         let Ok(rd) = std::fs::read_dir(&root) else {
             continue;
@@ -98,10 +118,9 @@ fn find_rc() -> Option<PathBuf> {
         versions.sort();
         versions.reverse();
         for v in versions {
-            let cand = v.join(arch).join("rc.exe");
-            if cand.is_file() {
-                // v0.2.670：SDK 根目录来自环境变量，可能是相对路径，返回前同样绝对化。
-                return Some(absolute_or_cwd(cand));
+            // v0.2.670：SDK 根目录来自环境变量，可能是相对路径，返回前同样绝对化。
+            if let Some(p) = rc_in_dir(&v, arch) {
+                return Some(p);
             }
         }
     }
@@ -112,7 +131,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-env-changed=RC_EXE");
-    for key in ["WindowsSdkDir", "ProgramFiles(x86)", "ProgramFiles"] {
+    for key in [
+        "WindowsSdkDir",
+        "WindowsSdkVerBinPath",
+        "ProgramFiles(x86)",
+        "ProgramFiles",
+    ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -158,7 +182,11 @@ fn main() {
         .arg("relay_gateway_icon.rc")
         .status();
     if let Ok(s) = status {
-        if s.success() && res_file.is_file() {
+        // v0.2.671：除成功退出外还要求 .res 非空，避免 0 字节产物交给链接器导致链接失败。
+        let res_ready = std::fs::metadata(&res_file)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if s.success() && res_ready {
             // link.exe 接受 .res 作为输入；cargo 将每个 link-arg 作为独立参数交给 rustc/链接器，
             // 路径含空格也无需拆分或加引号。
             let path = res_file.to_string_lossy().replace('\\', "/");

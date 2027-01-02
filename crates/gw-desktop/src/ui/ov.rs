@@ -64,6 +64,13 @@ fn ov_should_refresh_calls_after_post(
     pending && need_calls && poll && !write_inflight
 }
 
+/// v0.2.671：写操作完成后的补刷还需避让在途的 `ov_calls` GET —— 若已有请求在飞
+/// （可能是写操作前发出的旧快照），先保留待补刷标记，等该请求返回并唤醒下一帧后再强制重拉，
+/// 避免同一 key 重复投递与旧响应覆盖新结果。
+fn ov_should_issue_calls_refresh(refresh: bool, calls_inflight: bool) -> bool {
+    refresh && !calls_inflight
+}
+
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
 fn ov_stats_has_calls(stats: &Value) -> bool {
     stats.get("calls").map_or(false, Value::is_array)
@@ -1304,7 +1311,12 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         .inflight
         .keys()
         .any(|k| ov_is_write_inflight_key(k));
-    if ov_should_refresh_calls_after_post(post_pending, ov_need_calls, ov_poll, write_inflight) {
+    // v0.2.671：已有 ov_calls GET 在飞时先保留待补刷标记，等该请求返回（worker 会唤醒重绘）再补拉。
+    let calls_inflight = app.api.inflight.contains_key(OV_CALLS_KEY);
+    if ov_should_issue_calls_refresh(
+        ov_should_refresh_calls_after_post(post_pending, ov_need_calls, ov_poll, write_inflight),
+        calls_inflight,
+    ) {
         app.fail_at.remove(OV_CALLS_KEY);
         app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
         post_pending = false;
@@ -1765,5 +1777,25 @@ mod tests {
         assert!(!ov_is_write_inflight_key("stats"));
         assert!(!ov_is_write_inflight_key("ov_calls"));
         assert!(!ov_is_write_inflight_key("POSTS"));
+    }
+
+    #[test]
+    fn v671_ov_post_refresh_defers_while_calls_inflight() {
+        let ready = ov_should_refresh_calls_after_post(true, true, true, false);
+        assert!(ready);
+        // 无在途 ov_calls：立即补刷。
+        assert!(ov_should_issue_calls_refresh(ready, false));
+        // 已有 ov_calls GET 在飞（可能是写前旧快照）：保留待补刷标记，等响应唤醒后再补拉。
+        assert!(!ov_should_issue_calls_refresh(ready, true));
+        // 本就不该补刷时，无论是否在途都不发请求。
+        assert!(!ov_should_issue_calls_refresh(false, false));
+        assert!(!ov_should_issue_calls_refresh(false, true));
+        // 隐藏 / 最小化、写操作仍在途时，即使没有在途 calls 也不补刷。
+        let hidden = ov_should_refresh_calls_after_post(true, true, false, false);
+        assert!(!ov_should_issue_calls_refresh(hidden, false));
+        let writing = ov_should_refresh_calls_after_post(true, true, true, true);
+        assert!(!ov_should_issue_calls_refresh(writing, false));
+        let no_need = ov_should_refresh_calls_after_post(true, false, true, false);
+        assert!(!ov_should_issue_calls_refresh(no_need, false));
     }
 }

@@ -101,6 +101,43 @@ pub fn v666_qps_interval_ms(qps: f64) -> u64 {
     }
 }
 
+/// v0.2.671：`automation.json` 顶层对象逐字段容错解析：单个字段类型非法只让该字段
+/// 回落默认值，保留其它合法字段，避免一个脏字段把 `auto_checkin_enabled=false` 等
+/// 用户设置一并重置。顶层不是对象返回 `None`（由调用方回落整套默认）。
+fn v671_automation_from_value(v: &serde_json::Value) -> Option<AutomationSettings> {
+    let obj = v.as_object()?;
+    let mut s = AutomationSettings::default();
+    if let Some(x) = obj.get("auto_checkin_enabled") {
+        if let Some(b) = x.as_bool() {
+            s.auto_checkin_enabled = b;
+        } else {
+            tracing::warn!(field = "auto_checkin_enabled", "automation.json 字段类型非法，使用默认值");
+        }
+    }
+    if let Some(x) = obj.get("auto_renew_enabled") {
+        if let Some(b) = x.as_bool() {
+            s.auto_renew_enabled = b;
+        } else {
+            tracing::warn!(field = "auto_renew_enabled", "automation.json 字段类型非法，使用默认值");
+        }
+    }
+    if let Some(x) = obj.get("workers") {
+        if let Some(n) = x.as_u64().and_then(|u| usize::try_from(u).ok()) {
+            s.workers = n;
+        } else {
+            tracing::warn!(field = "workers", "automation.json 字段类型非法，使用默认值");
+        }
+    }
+    if let Some(x) = obj.get("qps") {
+        if let Some(q) = x.as_f64() {
+            s.qps = q;
+        } else {
+            tracing::warn!(field = "qps", "automation.json 字段类型非法，使用默认值");
+        }
+    }
+    Some(s.normalized())
+}
+
 impl AutomationSettings {
     pub fn normalized(mut self) -> Self {
         self.workers = v666_clamp_workers(self.workers);
@@ -109,16 +146,24 @@ impl AutomationSettings {
     }
 
     /// 读取 `dir/automation.json`：不存在/损坏/字段非法时回落默认值，绝不让任务 panic。
+    /// v0.2.671：JSON 顶层对象内的单个非法字段不再连累其它合法字段。
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("automation.json");
         let Ok(raw) = std::fs::read(&path) else {
             return Self::default();
         };
         let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-        match serde_json::from_slice::<AutomationSettings>(raw) {
-            Ok(s) => s.normalized(),
+        let value: serde_json::Value = match serde_json::from_slice(raw) {
+            Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, path = %path.display(), "automation.json 解析失败，使用默认自动化设置");
+                return Self::default();
+            }
+        };
+        match v671_automation_from_value(&value) {
+            Some(s) => s,
+            None => {
+                tracing::warn!(path = %path.display(), "automation.json 顶层不是对象，使用默认自动化设置");
                 Self::default()
             }
         }
@@ -1294,6 +1339,62 @@ mod tests {
         std::fs::write(dir.join("automation.json"), b"{not json").unwrap();
         let fallback = AutomationSettings::load(&dir);
         assert_eq!(fallback, AutomationSettings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.671：automation.json 单字段非法不连累其它字段 ----------
+    #[test]
+    fn v671_automation_settings_load_tolerates_bad_fields() {
+        use super::AutomationSettings;
+        let dir = std::env::temp_dir().join(format!(
+            "gw_tasks_automation_v671_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("automation.json");
+
+        // workers 类型非法 → 仅 workers 回落默认 24，其它合法字段保留。
+        std::fs::write(
+            &path,
+            r#"{"auto_checkin_enabled":false,"auto_renew_enabled":false,"workers":"many","qps":8}"#,
+        )
+        .unwrap();
+        let s = AutomationSettings::load(&dir);
+        assert!(!s.auto_checkin_enabled);
+        assert!(!s.auto_renew_enabled);
+        assert_eq!(s.workers, 24);
+        assert_eq!(s.qps, 8.0);
+
+        // auto_renew_enabled/qps 非法 → 各自回落默认；合法 workers 仍归一（999→32）。
+        std::fs::write(
+            &path,
+            r#"{"auto_checkin_enabled":false,"auto_renew_enabled":"oops","workers":999,"qps":"fast"}"#,
+        )
+        .unwrap();
+        let s = AutomationSettings::load(&dir);
+        assert!(!s.auto_checkin_enabled);
+        assert!(s.auto_renew_enabled);
+        assert_eq!(s.workers, 32);
+        assert_eq!(s.qps, 0.0);
+
+        // 非 bool/非数字/非对象顶层：非法字段按默认，顶层非对象整套默认。
+        std::fs::write(
+            &path,
+            r#"{"auto_checkin_enabled":0,"auto_renew_enabled":false,"workers":-3,"qps":-2}"#,
+        )
+        .unwrap();
+        let s = AutomationSettings::load(&dir);
+        assert!(s.auto_checkin_enabled);
+        assert!(!s.auto_renew_enabled);
+        assert_eq!(s.workers, 24);
+        assert_eq!(s.qps, 0.0);
+
+        std::fs::write(&path, b"[1,2,3]").unwrap();
+        assert_eq!(AutomationSettings::load(&dir), AutomationSettings::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

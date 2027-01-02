@@ -9746,8 +9746,11 @@ impl NativeApp {
                     row_end(ui);
                     for r in rows {
                         let ok = jbool(r, "ok");
-                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
-                            .on_hover_text(format!("相对时间：{}", ago(jint(r, "ts"))));
+                        // v0.2.671：调用历史 ts 为毫秒时间戳，先归一到秒再交给 ago()（否则恒显示「刚刚」）。
+                        let hts = v671_call_ts_sec(jint(r, "ts"));
+                        let hts_txt = ago(hts);
+                        ui.label(RichText::new(hts_txt.clone()).size(11.8).color(pt::a(col.muted, 0.92)).monospace())
+                            .on_hover_text(format!("相对时间：{}", hts_txt));
                         // v0.2.527：与监控流水 / 总览 calls 同口径 —— model 为空时回退 req_model，避免模型芯片留白。
                         let h_model_raw = {
                             let m = jstr(r, "model");
@@ -10027,9 +10030,12 @@ impl NativeApp {
                         }
                         row_end(ui);
                         for c in recent.iter().take(6) {
-                            let ts = jint(c, "ts");
+                            // v0.2.671：recent_calls / ov_calls / logs_calls 的 ts 均为 CallRecord.ts（毫秒），
+                            // 归一到秒后再交给 ago()；悬停仍展示原始时间戳。
+                            let ts_raw = jint(c, "ts");
+                            let ts = v671_call_ts_sec(ts_raw);
                             ui.label(RichText::new(ago(ts)).size(11.0).color(pt::a(col.muted, 0.92)).monospace())
-                                .on_hover_text(format!("调用时间戳：{ts}"));
+                                .on_hover_text(format!("调用时间戳：{ts_raw}"));
                             // v0.2.668：与监控流水 / 调用历史 / 总览最近调用共用同一站点展示口径。
                             let site = v668_site_label_groups(c, &grows);
                             ui.label(RichText::new(trunc(&site, 20)).size(11.0).color(pt::a(col.muted, 0.92)).monospace())
@@ -13443,10 +13449,11 @@ impl NativeApp {
                                 if switched && en {
                                     let mut p = policy.clone();
                                     let mut v: Vec<String> = rev_dis.clone();
-                                    if let Some(pos) = v.iter().position(|d| d == id) {
+                                    // v0.2.671：与 v666_rev_group 同口径 trim 后匹配 / 写入，避免空白 id 重复入列。
+                                    if let Some(pos) = v.iter().position(|d| d.trim() == id.trim()) {
                                         v.remove(pos);
                                     } else {
-                                        v.push(id.to_string());
+                                        v.push(id.trim().to_string());
                                     }
                                     p["reverse_disabled"] = json!(v);
                                     ops.push((
@@ -14371,6 +14378,14 @@ pub fn v670_acct_dup(label: &str, providers: &[Value]) -> bool {
     false
 }
 
+/// v0.2.671：调用记录时间戳归一（毫秒 → 秒）—— 调用历史行 / 签到与使用统计卡「调用历史」
+/// 的 ts 为 CallRecord.ts（毫秒），而 ago() 按秒计；经 ovmods::v669_call_ts_sec 归一（兼容秒级旧数据），
+/// 避免毫秒时间戳让相对时间恒显示「刚刚」。
+/// 调用点：view_callhist 时间列、usage_stats_card 调用历史时间列；测试：v671_review_fixes_branches。
+pub fn v671_call_ts_sec(ts: i64) -> i64 {
+    ovmods::v669_call_ts_sec(ts)
+}
+
 /// v0.2.670：反代通道口径统计 —— 返回（可承接数, 实际已禁用数）：
 /// 仅统计 reverse 列表内存在的通道；可承接 = v666_rev_group == 0，已禁用 = v666_rev_group == 1
 /// （enabled 且 id 在 reverse_disabled）；后端未启用通道与已不存在于列表的禁用 id 均不计入。
@@ -14418,10 +14433,12 @@ pub fn v666_acct_avail(accounts: &[Value], now_s: i64) -> (usize, usize, usize) 
 
 /// v0.2.666：反代通道用途分组 —— 0 可承接（enabled 且不在 reverse_disabled）；1 已禁用（enabled 但在 reverse_disabled）；
 /// 2 未启用（id 为空或 enabled=false）。
+/// v0.2.671：通道 id 与禁用列表项同口径 trim 后比较（空白 id 视为未启用，与站点列分组 id trim 一致）。
 pub fn v666_rev_group(enabled: bool, id: &str, disabled: &[String]) -> u8 {
+    let id = id.trim();
     if id.is_empty() || !enabled {
         2
-    } else if disabled.iter().any(|d| d == id) {
+    } else if disabled.iter().any(|d| d.trim() == id) {
         1
     } else {
         0
@@ -19786,5 +19803,36 @@ mod tests {
         assert_eq!(v668_site_label_groups(&json!({"gid":" g2 "}), &groups), "普通组");
         assert_eq!(v668_site_label_groups(&json!({"gid":"g3"}), &groups), "g3");
         assert_eq!(v668_site_label_groups(&json!({"gid":"   "}), &groups), "未知站点");
+    }
+
+    #[test]
+    fn v671_review_fixes_branches() {
+        use super::{v666_rev_group, v670_rev_counts, v671_call_ts_sec};
+        use serde_json::json;
+
+        // 1) 调用记录时间戳归一：毫秒 → 秒（与 ovmods::v669_call_ts_sec 同口径），秒级旧数据原样保留。
+        assert_eq!(v671_call_ts_sec(1_700_000_060_000), 1_700_000_060);
+        assert_eq!(v671_call_ts_sec(1_700_000_060), 1_700_000_060);
+        assert_eq!(v671_call_ts_sec(0), 0);
+        assert_eq!(v671_call_ts_sec(-1_700_000_060_000), -1_700_000_060_000);
+        assert_eq!(v671_call_ts_sec(99_999_999_999), 99_999_999_999);
+        assert_eq!(v671_call_ts_sec(100_000_000_000), 100_000_000);
+        // 旧式直接 ago(毫秒) 因 now_s − ts 恒负而显示「刚刚」；归一后 2023 年时间戳不再误报「刚刚」。
+        assert_eq!(super::ago(1_700_000_060_000), "刚刚");
+        assert_ne!(super::ago(v671_call_ts_sec(1_700_000_060_000)), "刚刚");
+
+        // 2) 反代通道 id / 禁用列表 trim 同口径：带空白 id 仍按已禁用分组，纯空白 id 视为未启用。
+        let dis = vec![" rev-b ".to_string()];
+        assert_eq!(v666_rev_group(true, "rev-b", &dis), 1);
+        assert_eq!(v666_rev_group(true, " rev-b ", &["rev-b".to_string()]), 1);
+        assert_eq!(v666_rev_group(true, "   ", &dis), 2);
+        assert_eq!(v666_rev_group(true, " rev-a ", &dis), 0);
+        let reverse = vec![
+            json!({"id":" r1 ","enabled":true}),
+            json!({"id":"r2","enabled":true}),
+            json!({"id":"r3","enabled":true}),
+        ];
+        let disabled: Vec<String> = vec![" r1 ".into(), "r2".into(), "stale".into()];
+        assert_eq!(v670_rev_counts(&reverse, &disabled), (1, 2));
     }
 }

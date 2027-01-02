@@ -5920,20 +5920,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     // req_total 异常（NaN / Inf）时旧式会把 NaN 写进 req_rate / req_fail_pct，进而使 score 比较全部走 Rose、头部胶囊读出「成功 NaN%」；
     // 改为有限且夹紧 0–100、非有限回落 0.0；常规 0–100 有限值逐位不变。
     // v0.2.554：pct_clamp 提升为模块内纯函数（并补 -0.0 归 +0.0），调用点不变。
-    let req_rate = if req.get("success_pct").is_some() {
-        pct_clamp(jf(&req, "success_pct"))
-    } else if req_total.is_finite() && req_total > 0.0 {
-        pct_clamp(req_ok / req_total * 100.0)
-    } else {
-        0.0
-    };
-    let req_fail_pct = if req.get("fail_pct").is_some() {
-        pct_clamp(jf(&req, "fail_pct"))
-    } else if req_total.is_finite() && req_total > 0.0 {
-        pct_clamp(req_fail / req_total * 100.0)
-    } else {
-        0.0
-    };
+    // v0.2.671：req.success_pct / fail_pct 为 null / 非数值 / 非有限时改走 v671_json_pct_or_ratio 回落本地 ok / fail 比值，不再成 0.0% 假读数。
+    let req_rate = v671_json_pct_or_ratio(req.get("success_pct"), req_ok, req_total);
+    let req_fail_pct = v671_json_pct_or_ratio(req.get("fail_pct"), req_fail, req_total);
     // v0.2.666：主站成功率 / 整体成功率口径（health 各视图共用；无数据显示占位）。
     // 主站优先 sla.primary_success_pct（需有主站尝试）→ routes[].primary_success_pct 汇总 → sla.success_pct → req.success_pct。
     let sla_h = stats.get("sla").unwrap_or(&null_v);
@@ -15176,8 +15165,14 @@ pub fn v670_health_primary_metric(stats: &Value, req_total: f64, req_rate: f64) 
             r_ok = fin_or_zero(r_ok + fin_or_zero(jf(r, "primary_ok")));
         }
         if let Some(rp) = v670_json_finite(r.get("primary_success_pct")) {
-            pct_sum = fin_or_zero(pct_sum + pct_clamp(rp));
-            pct_n += 1;
+            // v0.2.671：真实后端 RouteMetric::pct 在 primary_attempts == 0 时仍输出有限占位 0.0，
+            // 无主站尝试的路由不得把占位 0.0% 计入路由均值（否则仅有他站尝试时 r_att == 0 却由占位值产生「路由汇总 0.0%」假读数）；
+            // 仅当路由确有主站尝试，或旧后端未提供 primary_attempts 字段时才计入。
+            let zero_att = matches!(v670_json_finite(r.get("primary_attempts")), Some(a) if a <= 0.0);
+            if !zero_att {
+                pct_sum = fin_or_zero(pct_sum + pct_clamp(rp));
+                pct_n += 1;
+            }
         }
     }
     if r_att > 0.0 {
@@ -15192,7 +15187,12 @@ pub fn v670_health_primary_metric(stats: &Value, req_total: f64, req_rate: f64) 
         }
     }
     if let Some(v) = v670_json_finite(stats.get("req").and_then(|r| r.get("success_pct"))) {
-        return Some((pct_clamp(v), 0.0, 0.0, "请求回退"));
+        // v0.2.671：真实后端 request_stats_json 在无请求（total == 0）时仍输出有限占位 req.success_pct = 0.0，
+        // 空载首屏不再把它当作有效 0.0% 主站读数（旧式显示「主站 0.0%」而非「暂无数据」）；
+        // 有请求总量（真实 0.0% 由下方 req_total > 0 分支兜底）或非零合成值仍照旧采用。
+        if req_total > 0.0 || v != 0.0 {
+            return Some((pct_clamp(v), 0.0, 0.0, "请求回退"));
+        }
     }
     if req_total > 0.0 {
         return Some((req_rate, 0.0, 0.0, "请求回退"));
@@ -15206,6 +15206,19 @@ pub fn v670_health_primary_metric(stats: &Value, req_total: f64, req_rate: f64) 
 /// 调用点：health bar sla_rate_b / detail sla_rate；测试：v670_sla_rate_matches_overall_pct。
 pub fn v670_sla_rate_pct(sla_attempts: f64, sla_pct: Option<f64>, req_total: f64, req_rate: f64) -> f64 {
     v669_overall_pct(sla_attempts, sla_pct, req_total, req_rate).unwrap_or(0.0)
+}
+
+/// v0.2.671：health 请求口径百分比（req.success_pct / req.fail_pct）纯逻辑 —— 字段为有限 JSON 数值时取 pct_clamp（含越界夹紧与负零归一，常规值逐位不变）；
+/// 字段缺失 / null / 非数值 / 非有限时不再经 jf 回落成 0.0% 假读数，改由本地 ok / fail 与 total 现算（total 非有限或 ≤ 0 时回落 0.0）。
+/// 调用点：health req_rate / req_fail_pct；测试：v671_health_placeholders_and_req_pct。
+pub fn v671_json_pct_or_ratio(v: Option<&Value>, part: f64, total: f64) -> f64 {
+    if let Some(x) = v670_json_finite(v) {
+        pct_clamp(x)
+    } else if total.is_finite() && total > 0.0 {
+        pct_clamp(part / total * 100.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -15496,5 +15509,78 @@ mod v670_tests {
         assert_eq!(v670_sla_rate_pct(0.0, Some(99.0), 200.0, 86.0), 86.0);
         assert_eq!(v670_sla_rate_pct(f64::NAN, Some(99.0), 200.0, 86.0), 86.0);
         assert_eq!(v670_sla_rate_pct(100.0, None, 0.0, 0.0), v669_overall_pct(100.0, None, 0.0, 0.0).unwrap_or(0.0));
+    }
+}
+
+#[cfg(test)]
+mod v671_tests {
+    use super::{pct_clamp, v670_health_primary_metric, v671_json_pct_or_ratio};
+    use serde_json::json;
+
+    #[test]
+    fn v671_health_placeholders_and_req_pct() {
+        // 真实后端：路由 primary_attempts == 0 时 primary_success_pct 仍输出有限占位 0.0；仅他站尝试时不得产生「路由汇总 0.0%」假读数。
+        let stats = json!({
+            "sla": {"attempts": 10, "ok": 9, "success_pct": 90.0, "primary_attempts": 0, "primary_ok": 0, "primary_success_pct": 0.0},
+            "routes": [
+                {"primary_attempts": 0, "primary_ok": 0, "primary_success_pct": 0.0},
+                {"primary_attempts": 0, "primary_ok": 0, "primary_success_pct": 0.0}
+            ],
+            "req": {"ok": 10, "fail": 0, "total": 10, "success_pct": 100.0}
+        });
+        let got = v670_health_primary_metric(&stats, 10.0, 100.0);
+        assert_eq!(got, Some((90.0, 0.0, 0.0, "整体回退")));
+        assert_ne!(got, Some((0.0, 0.0, 0.0, "路由汇总")));
+        // 混合路由：有主站尝试的路由仍按尝试数加权汇总（占位 0.0 路由不参与均值 / 计数）。
+        let stats = json!({
+            "sla": {"primary_attempts": 4, "primary_ok": 3, "primary_success_pct": 75.0},
+            "routes": [
+                {"primary_attempts": 4, "primary_ok": 3, "primary_success_pct": 75.0},
+                {"primary_attempts": 0, "primary_ok": 0, "primary_success_pct": 0.0}
+            ]
+        });
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((75.0, 3.0, 4.0, "总览主站")));
+        // 旧后端路由缺 primary_attempts 字段但给出 primary_success_pct：仍按有限值均值纳入。
+        let stats = json!({"routes": [{"primary_success_pct": 80.0}, {"primary_success_pct": 90.0}]});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((85.0, 0.0, 0.0, "路由汇总")));
+        // 显式 primary_attempts 为 0 且仅有占位 0.0：不纳入均值。
+        let stats = json!({"routes": [{"primary_attempts": 0, "primary_success_pct": 0.0}]});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), None);
+
+        // 真实后端空载：req = {ok:0, fail:0, total:0, success_pct:0.0} 占位不得显示「主站 0.0%」。
+        let stats = json!({
+            "sla": {"attempts": 0, "ok": 0, "success_pct": 0.0, "primary_attempts": 0, "primary_ok": 0, "primary_success_pct": 0.0},
+            "routes": [],
+            "req": {"ok": 0, "fail": 0, "total": 0, "success_pct": 0.0, "fail_pct": 0.0}
+        });
+        let got = v670_health_primary_metric(&stats, 0.0, 0.0);
+        assert_eq!(got, None);
+        assert_ne!(got, Some((0.0, 0.0, 0.0, "请求回退")));
+        // 有请求总量时有限 0.0%（全失败）仍照常采用；合成非零值也照旧（保持 v670 既有测试口径）。
+        let stats = json!({"sla": {}, "req": {"success_pct": 0.0}});
+        assert_eq!(v670_health_primary_metric(&stats, 10.0, 0.0), Some((0.0, 0.0, 0.0, "请求回退")));
+        let stats = json!({"sla": {}, "req": {"success_pct": 60.0}});
+        assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((60.0, 0.0, 0.0, "请求回退")));
+
+        // req.success_pct / fail_pct：有限值走 pct_clamp（逐位不变，含越界 / 负零）。
+        let v = json!({"s": 88.36, "f": 150.0, "z": -0.0, "n": null, "t": "80"});
+        assert_eq!(v671_json_pct_or_ratio(v.get("s"), 8.0, 10.0).to_bits(), pct_clamp(88.36).to_bits());
+        assert_eq!(v671_json_pct_or_ratio(v.get("f"), 0.0, 10.0), 100.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("z"), 8.0, 10.0).to_bits(), 0u64);
+        // null / 字符串 / 缺失：回落本地 part / total 比值（旧式 jf(null) → 0.0 假读数）。
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), 8.0, 10.0), 80.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("t"), 8.0, 10.0), 80.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("missing"), 1.0, 4.0), 25.0);
+        // total 非有限 / ≤ 0 回落 0.0；比值非有限经 pct_clamp 回落 0.0。
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), 8.0, 0.0), 0.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), 8.0, -1.0), 0.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), 8.0, f64::NAN), 0.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), 8.0, f64::INFINITY), 0.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), f64::NAN, 10.0), 0.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), 15.0, 10.0), 100.0);
+        assert_eq!(v671_json_pct_or_ratio(v.get("n"), -1.0, 10.0), 0.0);
+        assert_eq!(v671_json_pct_or_ratio(None, 0.0, 0.0), 0.0);
+        // 确认修复非空转：旧式 pct_clamp(jf(null)) 恒为 0.0。
+        assert_ne!(v671_json_pct_or_ratio(v.get("n"), 8.0, 10.0), pct_clamp(0.0));
     }
 }

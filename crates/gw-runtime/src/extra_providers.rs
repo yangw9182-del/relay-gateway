@@ -702,7 +702,8 @@ pub async fn qoder_poll_device_flow(
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
     // v0.2.666：统一解析 expires_at / expires_in（原仅 expires_in），上层缺失时回落 3600s。
-    let exp = qoder_exp_from(&v);
+    // v0.2.671：已过期 / 0 的绝对时间视为无效，交上层回落 3600s，避免登录完成即临期。
+    let exp = qoder_exp_valid(&v, qoder_now_unix());
     let uid = v.get("user_id").and_then(Value::as_str).map(str::to_string);
     let label = v
         .get("name")
@@ -735,8 +736,10 @@ pub(crate) fn v668_qoder_refresh_error(status: u16, op: &str, detail: &str) -> S
         "refresh_token expired",
         "revoked",
         "access_denied",
+        "unauthorized",
         "已失效",
         "已过期",
+        "已被撤销",
     ]
     .iter()
     .any(|p| lower.contains(p));
@@ -789,7 +792,9 @@ pub async fn qoder_refresh_with_rt(
             .map_err(|e| v668_qoder_refresh_error(st.as_u16(), "PAT 解析", &e.to_string()))?;
         let tok = v669_qoder_token_from_response(st.as_u16(), "PAT 换票", &v)?;
         // v0.2.666：上游未给过期时间时保守回落 3600s（旧值 86_000s 过长）。
-        let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
+        // v0.2.671：已过期 / 0 的绝对时间同样回落 3600s。
+        let now = qoder_now_unix();
+        let exp = qoder_exp_valid(&v, now).unwrap_or_else(|| now.saturating_add(3600));
         return Ok((tok, Some(refresh_or_pat.to_string()), Some(exp)));
     }
     let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/refresh");
@@ -814,7 +819,9 @@ pub async fn qoder_refresh_with_rt(
     let tok = v669_qoder_token_from_response(st.as_u16(), "刷新", &v)?;
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
     // v0.2.666：刷新响应缺失过期时间时保守回落 3600s，避免 expires_at 永久为空。
-    let exp = qoder_exp_from(&v).unwrap_or_else(|| qoder_now_unix().saturating_add(3600));
+    // v0.2.671：已过期 / 0 的绝对时间同样回落 3600s，避免刷新完成后立刻再次临期。
+    let now = qoder_now_unix();
+    let exp = qoder_exp_valid(&v, now).unwrap_or_else(|| now.saturating_add(3600));
     Ok((tok, rt, Some(exp)))
 }
 
@@ -858,6 +865,13 @@ fn qoder_exp_from(v: &Value) -> Option<u64> {
     }
     v.get("expires_in")
         .and_then(|x| expires_in_unix(x, qoder_now_unix()))
+}
+
+/// v0.2.671：只接受严格晚于 `now` 的绝对过期时间。
+/// 上游返回 `expires_at = 0` / 过去时间（或 `expires_in = 0`）时返回 None，
+/// 由调用方回落 3600s，避免登录/刷新完成后 token 立刻被判定临期而反复刷新。
+fn qoder_exp_valid(v: &Value, now: u64) -> Option<u64> {
+    qoder_exp_from(v).filter(|e| *e > now)
 }
 
 /// v0.2.528：当前 Unix 秒（1970 前系统时钟不再 `as u64` 回卷成极大值）。
@@ -3028,6 +3042,39 @@ mod qoder_err_tests {
         // 瞬态状态仍优先归 retryable，即使正文回显 expired_token。
         for st in [0u16, 429, 500, 502, 503] {
             let e = v668_qoder_refresh_error(st, "刷新", "expired_token invalid_grant");
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+        }
+    }
+
+    #[test]
+    fn v671_qoder_exp_valid_rejects_expired_times_and_keywords_aligned() {
+        let now = 1_700_000_000u64;
+        // 严格晚于 now 的绝对过期时间保留。
+        assert_eq!(
+            qoder_exp_valid(&json!({"expires_at": "2027-01-01T00:00:00Z"}), now),
+            Some(1_798_761_600)
+        );
+        assert_eq!(
+            qoder_exp_valid(&json!({"expires_at": 1_798_675_200u64}), now),
+            Some(1_798_675_200)
+        );
+        // 缺失 / 0 / 过去时间 / 等于 now 均视为无效，交调用方回落 3600s。
+        for v in [
+            json!({}),
+            json!({"expires_at": "1970-01-01T00:00:01Z"}),
+            json!({"expires_at": "10000000001"}),
+            json!({"expires_at": 1u64}),
+            json!({"expires_at": 1_700_000_000u64}),
+        ] {
+            assert_eq!(qoder_exp_valid(&v, now), None, "v={v}");
+        }
+        // 新增致命关键词（unauthorized / 已被撤销）：4xx 判 fatal，瞬态状态仍 retryable。
+        for body in ["unauthorized", "token 已被撤销", "已被撤销"] {
+            let e = v668_qoder_refresh_error(400, "刷新", body);
+            assert!(e.contains("[fatal]"), "body={body} e={e}");
+        }
+        for st in [0u16, 429, 500, 502] {
+            let e = v668_qoder_refresh_error(st, "刷新", "unauthorized 已被撤销");
             assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
         }
     }

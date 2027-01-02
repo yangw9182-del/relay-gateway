@@ -15646,4 +15646,25 @@ mod v670_tests {
         let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
         assert_eq!((s.success_pct, s.error_pct), (77.5, 22.5));
     }
+
+    #[test]
+    fn v671_series_summary_null_pct_falls_back_to_overridden_totals() {
+        // summary 覆盖 ok/fail/total，但 success_pct / error_pct 为 JSON null：按覆盖后的 out.ok / out.fail / out.total 现算。
+        let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 10.0, "success_pct": null, "error_pct": null}});
+        let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+        assert_eq!((s.ok, s.fail, s.total), (8.0, 2.0, 10.0));
+        assert_eq!((s.success_pct, s.error_pct), (80.0, 20.0));
+        // 旧式 pct(out.ok) 闭包捕获本地旧和 total=1 → 800% / 200%，确认修复非空转。
+        assert_ne!((s.success_pct, s.error_pct), (pct_of(8.0, 1.0), pct_of(2.0, 1.0)));
+        // 字段存在但非数值（字符串 / 布尔 / 对象）同样回落现算口径。
+        for bad in [json!("80"), json!(true), json!({})] {
+            let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 10.0, "success_pct": bad, "error_pct": bad}});
+            let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+            assert_eq!((s.success_pct, s.error_pct), (80.0, 20.0));
+        }
+        // 覆盖后 total 为 0：pct_of 回落 0.0，不产生 NaN / Inf。
+        let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 0.0}});
+        let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+        assert_eq!((s.success_pct, s.error_pct), (0.0, 0.0));
+    }
 }

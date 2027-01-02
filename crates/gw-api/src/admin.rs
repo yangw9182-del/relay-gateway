@@ -4259,7 +4259,8 @@ fn v666_checkin_priority(
         if st.cred_n > 0 {
             score += 30;
         }
-        if !st.last_run.as_str().is_empty() && !st.ok {
+        // v0.2.671：与 v669/v670 同口径归一 last_run，空白/BOM-only 不算「跑过」。
+        if !gw_runtime::checkin::trim_day_input(st.last_run.as_str()).is_empty() && !st.ok {
             score += 20;
         }
         if !st.msg.is_empty()
@@ -12973,5 +12974,36 @@ mod v670_tests {
             v667_checkin_order_key(&site, Some(&clean), false),
             v667_checkin_order_key(&site, Some(&dirty_bom), false)
         );
+    }
+}
+
+#[cfg(test)]
+mod v671_tests {
+    use super::v666_checkin_priority;
+    use gw_runtime::checkin::{CheckinSite, SiteState};
+
+    #[test]
+    fn v671_priority_ignores_whitespace_only_last_run() {
+        let site = CheckinSite {
+            name: "普通站".into(),
+            ..CheckinSite::default()
+        };
+        let st = |v: serde_json::Value| -> SiteState { serde_json::from_value(v).unwrap() };
+        let never = st(serde_json::json!({}));
+        let blank = st(serde_json::json!({"last_run": " \t\u{feff} "}));
+        let clean = st(serde_json::json!({
+            "last_run": "2027-01-01 08:00:00",
+            "ok": false
+        }));
+        let dirty = st(serde_json::json!({
+            "last_run": " 2027-01-01 08:00:00 ",
+            "ok": false
+        }));
+        // 空白/BOM-only last_run 视为未跑过，不再平白 +20 排到队尾。
+        assert_eq!(v666_checkin_priority(&site, Some(&never)), 0);
+        assert_eq!(v666_checkin_priority(&site, Some(&blank)), 0);
+        // 有实质 last_run 且上次失败仍 +20，带空白与干净一致。
+        assert_eq!(v666_checkin_priority(&site, Some(&clean)), 20);
+        assert_eq!(v666_checkin_priority(&site, Some(&dirty)), 20);
     }
 }

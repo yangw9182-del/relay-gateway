@@ -822,7 +822,14 @@ impl SubStore {
             if blank_opt(&acct.project_id) {
                 acct.project_id = existing.project_id.clone();
             }
-            if acct.device.is_none() {
+            // v0.2.671：新值未携带 device 或仅携带关键字段缺失的残缺 DeviceCredential 时保留旧设备，
+            // 避免局部导入/回调把已有可用设备覆盖成无法签名的空壳（Trae 刷新依赖完整 DeviceCredential）。
+            if acct
+                .device
+                .as_ref()
+                .is_none_or(trae_auth::v666_device_credential_missing)
+                && existing.device.is_some()
+            {
                 acct.device = existing.device.clone();
             }
             if acct.tags.is_empty() {
@@ -2699,7 +2706,8 @@ impl SubStore {
             "codex" => refresh_codex_token(&client, acct, &rt, now).await,
             "gemini" => refresh_google_token(&client, acct, &rt, now).await,
             "qoder" => {
-                let mid = acct.account_id.clone().unwrap_or_else(extra_providers::uuid_v4_hyphenated);
+                // v0.2.671：空白 account_id 也视为缺失，生成 UUID 而不是把空串写进 Cosy-MachineId。
+                let mid = v671_qoder_machine_id(acct.account_id.as_deref());
                 match extra_providers::qoder_refresh_with_rt(&client, &rt, &mid).await {
                     Ok((at, new_rt, exp)) => {
                         acct.access_token = at;
@@ -2713,9 +2721,7 @@ impl SubStore {
                             acct.expires_at = Some(expires_at_after(now, 3600));
                         }
                         // v0.2.634：把本次使用的 machine_id 回写到 account_id，后续刷新复用同一设备。
-                        if acct.account_id.as_deref().map_or(true, str::is_empty) {
-                            acct.account_id = Some(mid.clone());
-                        }
+                        acct.account_id = Some(mid.clone());
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -2917,6 +2923,17 @@ impl SubStore {
     }
 }
 
+/// v0.2.671：Qoder 刷新使用的 machine_id 归一（纯函数）。
+/// 复用已有非空白 account_id（去首尾空白）；缺失/空白时生成新的 UUID，
+/// 避免把空字符串写进 `Cosy-MachineId` 并回写成空 account_id。
+pub(crate) fn v671_qoder_machine_id(existing: Option<&str>) -> String {
+    existing
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(extra_providers::uuid_v4_hyphenated)
+}
+
 /// v0.2.666：该 provider 是否已接入自动刷新（供 `ensure_valid_token` 区分不支持自动刷新的池）。
 pub(crate) fn v666_provider_has_auto_refresh(provider: &str) -> bool {
     matches!(
@@ -2990,7 +3007,7 @@ pub(crate) fn refresh_error_is_fatal(err: &str) -> bool {
     if lower.contains("[retryable]") {
         return false;
     }
-    const FATAL_PHRASES: [&str; 19] = [
+    const FATAL_PHRASES: [&str; 22] = [
         "invalid_grant",
         "invalid_token",
         "expired_token",
@@ -3002,6 +3019,10 @@ pub(crate) fn refresh_error_is_fatal(err: &str) -> bool {
         "refresh_token expired",
         "refresh_token_expired",
         "access_denied",
+        // v0.2.671：与 WorkBuddy / Trae / Qoder 致命词表对齐。
+        "invalid token",
+        "token invalid",
+        "已被撤销",
         "设备凭据",
         "refresh_token 已失效",
         "refresh token 已失效",
@@ -5814,6 +5835,81 @@ mod tests {
             let e = extra_providers::v668_qoder_refresh_error(st, "轮询", body);
             assert!(e.contains("[retryable]"), "st={st} e={e}");
             assert!(!refresh_error_is_fatal(&e), "st={st} e={e}");
+        }
+    }
+
+    #[test]
+    fn v671_apply_upsert_preserves_device_when_incoming_incomplete() {
+        let mut data = SubStoreFile::default();
+        let dev = DeviceCredential {
+            device_id: "dev-1".into(),
+            machine_id: "mach-1".into(),
+            private_key_pem: "pem-1".into(),
+            app_version: "1.0.0".into(),
+            source_app: "Trae".into(),
+        };
+        let first = SubAccount {
+            id: "acc-dev".into(),
+            label: "dev@example.com".into(),
+            access_token: "at1".into(),
+            device: Some(dev.clone()),
+            renewed_at: Some(100),
+            ..Default::default()
+        };
+        SubStore::apply_upsert(&mut data, "trae", first, true);
+
+        // 新值携带残缺 DeviceCredential（任一关键字段空白）时保留旧的有效设备。
+        for bad in [
+            DeviceCredential { device_id: "  ".into(), ..dev.clone() },
+            DeviceCredential { machine_id: String::new(), ..dev.clone() },
+            DeviceCredential { private_key_pem: String::new(), ..dev.clone() },
+        ] {
+            let relogin = SubAccount {
+                label: "dev@example.com".into(),
+                access_token: "at2".into(),
+                device: Some(bad),
+                renewed_at: Some(200),
+                ..Default::default()
+            };
+            let merged = SubStore::apply_upsert(&mut data, "trae", relogin, false);
+            assert_eq!(merged.id, "acc-dev");
+            assert_eq!(merged.device.as_ref().map(|d| d.device_id.as_str()), Some("dev-1"));
+            assert_eq!(merged.device.as_ref().map(|d| d.machine_id.as_str()), Some("mach-1"));
+            assert_eq!(merged.device.as_ref().map(|d| d.private_key_pem.as_str()), Some("pem-1"));
+        }
+
+        // 完整新设备仍以新值为准。
+        let dev2 = DeviceCredential { device_id: "dev-2".into(), ..dev.clone() };
+        let relogin2 = SubAccount {
+            label: "dev@example.com".into(),
+            access_token: "at3".into(),
+            device: Some(dev2),
+            renewed_at: Some(300),
+            ..Default::default()
+        };
+        let merged2 = SubStore::apply_upsert(&mut data, "trae", relogin2, false);
+        assert_eq!(merged2.device.as_ref().map(|d| d.device_id.as_str()), Some("dev-2"));
+        assert_eq!(data.providers["trae"].accounts.len(), 1);
+    }
+
+    #[test]
+    fn v671_qoder_machine_id_and_fatal_keywords_aligned() {
+        // 非空白 account_id 去首尾空白后复用。
+        assert_eq!(v671_qoder_machine_id(Some("  abc-123 ")), "abc-123");
+        // 缺失 / 空白时生成合法 UUID，不再把空串写进 Cosy-MachineId。
+        for raw in [None, Some(""), Some("   ")] {
+            let id = v671_qoder_machine_id(raw);
+            assert_eq!(id.len(), 36, "raw={raw:?} id={id}");
+            assert_eq!(id.chars().filter(|c| *c == '-').count(), 4, "id={id}");
+            assert!(id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "id={id}");
+        }
+        assert_ne!(v671_qoder_machine_id(None), v671_qoder_machine_id(None));
+        // 致命词表补齐 invalid token / token invalid / 已被撤销；[retryable] 与裸 expired 不回退。
+        for msg in ["invalid token", "token invalid", "token 已被撤销", "access_denied"] {
+            assert!(refresh_error_is_fatal(msg), "msg={msg}");
+        }
+        for msg in ["access token expired", "[retryable] invalid token", "connection reset"] {
+            assert!(!refresh_error_is_fatal(msg), "msg={msg}");
         }
     }
 }

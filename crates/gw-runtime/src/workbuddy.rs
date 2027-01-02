@@ -295,6 +295,10 @@ pub fn v666_wb_refresh_is_fatal(code: Option<i64>, message: &str) -> bool {
         "已失效",
         "已过期",
         "已被撤销",
+        // v0.2.671：与 subscriptions.rs 致命词表对齐（401 文案 / 本地缺 refresh_token 提示）。
+        "unauthorized",
+        "缺少 refresh_token",
+        "未携带 refresh_token",
     ] {
         if lower.contains(needle) {
             return true;
@@ -377,12 +381,13 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
     let pending_status = (200..300).contains(&status) || status == 404;
     // v0.2.668：显式致命业务码/错误字段优先于 pending 文案判定，
     // 避免如 `code=12153` 且文案含「未授权」时被当成仍在等待扫码而吞掉错误。
+    // v0.2.671：`error` 字段与 message 共用同一张致命关键词表（token_expired / refresh_token_expired /
+    // revoked / unauthorized 等），避免 200 回包只在 error 字段带致命词时被当成可重试继续等待；
+    // 5xx 仍优先归 retryable（与 v0.2.666 语义一致）。
     let fatal_early = matches!(code, Some(12153))
-        || matches!(
-            err_lower.as_str(),
-            "invalid_grant" | "invalid_token" | "access_denied" | "expired_token"
-        )
-        || (status < 500 && v666_wb_refresh_is_fatal(None, &msg));
+        || (status < 500
+            && (v666_wb_refresh_is_fatal(None, &err_field)
+                || v666_wb_refresh_is_fatal(None, &msg)));
     // v0.2.669：标准 OAuth 设备流把 pending 状态放在 `error` 字段（如 `authorization_pending` /
     // `slow_down`）且可能没有 message；旧逻辑只检查 message，导致把仍在等待授权的响应当成
     // retryable 错误并中止登录轮询。致命 error 字段已由 fatal_early 优先拦下。
@@ -1479,5 +1484,34 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         for msg in ["too many requests", "temporary busy", "server_error"] {
             assert!(!v666_wb_refresh_is_fatal(Some(429), msg), "msg={msg}");
         }
+    }
+
+    #[test]
+    fn v671_wb_poll_error_fatal_error_field_and_keywords_aligned() {
+        // v0.2.671：error 字段与 message 共用同一张致命词表，200 回包带致命词必须结束轮询。
+        for err in [
+            "token_expired",
+            "refresh_token_expired",
+            "invalid_token",
+            "access_denied",
+            "expired_token",
+            "invalid_grant",
+            "revoked",
+            "unauthorized",
+        ] {
+            let e = v666_wb_poll_error(200, &json!({"error": err, "message": "等待"}))
+                .unwrap_or_else(|| panic!("error={err} must be fatal"));
+            assert!(e.contains("[fatal]"), "err={err} e={e}");
+        }
+        // 标准 pending 的 error 字段仍继续等待。
+        assert!(v666_wb_poll_error(200, &json!({"error": "authorization_pending", "message": "等待"})).is_none());
+        // 5xx 即使 error 字段含致命词也归 retryable。
+        let e = v666_wb_poll_error(502, &json!({"error": "expired_token"})).unwrap();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+        // 刷新判定表补齐 unauthorized / 缺 refresh_token 文案，仍不误判普通限流文案。
+        for msg in ["unauthorized", "缺少 refresh_token", "未携带 refresh_token"] {
+            assert!(v666_wb_refresh_is_fatal(None, msg), "msg={msg}");
+        }
+        assert!(!v666_wb_refresh_is_fatal(Some(429), "too many requests"));
     }
 }

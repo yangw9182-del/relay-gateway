@@ -986,7 +986,8 @@ pub fn write_login_why(root_dir: &Path, state: &CheckinState, today: &str) {
             continue;
         }
         if let Some(old) = wy.get(n) {
-            if old.is_object() && old.get("day").and_then(Value::as_str) == Some(today) {
+            let old_day = old.get("day").and_then(Value::as_str).unwrap_or("");
+            if old.is_object() && same_day(old_day, today) {
                 continue;
             }
         }
@@ -4462,6 +4463,59 @@ mod v668_tests {
         assert_eq!(snap.sites["f"].today_in, 7.0);
         assert_eq!(snap.sites["c"].cred_n, 1);
         assert!(same_day(snap.sites["c"].day.as_str(), &day));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v671_write_login_why_recognizes_dirty_same_day_record() {
+        let dir = ck_tmp("v671whydirty");
+        let path = dir.join("_ck_login_why.json");
+        let original = r#"{
+  "s": {
+    "day": " 2026-12-20 ",
+    "kind": "turnstile",
+    "msg": "旧消息"
+  }
+}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut st = CheckinState::default();
+        st.sites.insert(
+            "s".into(),
+            SiteState {
+                hum_day: Text(Some("\u{feff}2026-12-20".into())),
+                msg: "新消息".into(),
+                ..SiteState::default()
+            },
+        );
+        write_login_why(&dir, &st, "2026-12-20");
+        // 已是同一天（day 带空白经 same_day 归一）：不重复写盘，旧记录保持原样。
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // 跨天记录仍会被当天记录覆盖。
+        std::fs::write(
+            &path,
+            r#"{"s":{"day":" 2026-12-19 ","kind":"turnstile","msg":"旧消息"}}"#,
+        )
+        .unwrap();
+        write_login_why(&dir, &st, "2026-12-20");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["s"]["day"], "2026-12-20");
+        assert_eq!(v["s"]["msg"], "新消息");
+        assert_eq!(v["s"]["kind"], "turnstile");
+
+        // 今天成功（脏 day）应从表里摘掉。
+        let mut okst = CheckinState::default();
+        okst.sites.insert(
+            "s".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some(" 2026-12-20 ".into())),
+                ..SiteState::default()
+            },
+        );
+        write_login_why(&dir, &okst, "2026-12-20");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v.get("s").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

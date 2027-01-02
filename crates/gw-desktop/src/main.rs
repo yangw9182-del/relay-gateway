@@ -39,11 +39,20 @@ const APP_USER_MODEL_ID_LIMIT_UTF16: usize = 128;
 /// （含结尾 NUL，即最多 127 个单元 / 126 个可见单元 + NUL），且末位必须是 NUL。
 /// 旧版按 `len > 128` 放行，会误放行 len == 128（127 单元 + NUL）这一 Shell 必然拒绝的边界。
 /// v0.2.670：进一步要求至少 1 个可见单元且可见段不含内嵌 NUL，避免空 AUMID / 截断串误调 Shell。
+/// v0.2.671：Shell 还要求 AUMID 不含空格 / 控制字符；可见段出现任意 ASCII 空白或控制码直接拒绝。
 fn aumid_fits_limit(wide: &[u16]) -> bool {
-    wide.len() >= 2
-        && wide.len() < APP_USER_MODEL_ID_LIMIT_UTF16
-        && wide.last().copied() == Some(0)
-        && !wide[..wide.len() - 1].contains(&0)
+    if wide.len() < 2
+        || wide.len() >= APP_USER_MODEL_ID_LIMIT_UTF16
+        || wide.last().copied() != Some(0)
+    {
+        return false;
+    }
+    let visible = &wide[..wide.len() - 1];
+    !visible.is_empty()
+        && !visible.contains(&0)
+        && !visible
+            .iter()
+            .any(|&u| u <= 0x20 || (0x7f..=0x9f).contains(&u))
 }
 
 /// v0.2.667：AUMID 的 UTF-16 零结尾缓冲抽成纯函数，便于单测校验结尾与内容。
@@ -680,6 +689,24 @@ mod tests {
         // 最短合法 AUMID：1 个可见单元 + NUL。
         assert!(aumid_fits_limit(&[b'a' as u16, 0]));
         // 当前常量仍满足全部约束。
+        assert!(aumid_fits_limit(&aumid_wide()));
+    }
+
+    #[test]
+    fn v671_aumid_limit_rejects_spaces_and_controls() {
+        // v0.2.671：空格 / 制表 / 换行 / DEL / C1 控制码：Shell 不接受，直接拒绝。
+        assert!(!aumid_fits_limit(&[b'a' as u16, b' ' as u16, b'b' as u16, 0]));
+        assert!(!aumid_fits_limit(&[b' ' as u16, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, b'\t' as u16, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, b'\n' as u16, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0x7f, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0x85, 0]));
+        // 合法点分 ASCII AUMID 与当前常量仍通过。
+        let valid: Vec<u16> = "com.relaygateway.desktop"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert!(aumid_fits_limit(&valid));
         assert!(aumid_fits_limit(&aumid_wide()));
     }
 }

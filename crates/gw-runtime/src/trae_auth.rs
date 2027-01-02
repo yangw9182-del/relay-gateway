@@ -756,6 +756,7 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
         "refresh token expired",
         "refresh_token expired",
         "revoked",
+        "access_denied",
         "已失效",
         "已过期",
         "已被撤销",
@@ -4084,5 +4085,19 @@ mod tests {
         // 手算：共 10 个请求头键，且不含 refresh token / authorization。
         assert_eq!(hs.len(), 10);
         assert!(!hs.iter().any(|(k, _)| k.contains("refresh") || *k == "authorization"));
+    }
+
+    #[test]
+    fn v671_trae_response_error_access_denied_fatal_on_4xx() {
+        // v0.2.671：access_denied 与 subscriptions / WorkBuddy / Qoder 致命词表对齐。
+        for st in [200u16, 400, 401, 403] {
+            let v = json!({"ResponseMetadata": {"Error": {"Code": "AUTH_FAILED", "Message": "access_denied"}}});
+            let (fatal, err) = v666_trae_response_error(st, &v).unwrap();
+            assert!(fatal && err.contains("[fatal]"), "st={st} err={err}");
+        }
+        // 5xx 仍优先归 retryable（除非显式 20101）。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "500", "Message": "access_denied"}}});
+        let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
     }
 }
