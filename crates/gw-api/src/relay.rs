@@ -4650,7 +4650,7 @@ pub async fn relay_any(
                                 &mut ctxp,
                                 &picked,
                                 last_kind,
-                                Some(detail.as_str()),
+                                Some(detail),
                             );
                             ctx.hist.record(&picked.gid, &ctxp.model, false);
                             ctx.hist.record_route(
