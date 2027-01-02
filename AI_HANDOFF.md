@@ -74045,3 +74045,47 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
   - 主会话复核：全部改动 rs 文件通过 `chk71.py` 的 rustfmt 检查，UTF-8、LF、CR 0、无 BOM、末尾换行；`fx492.py` 与 `hd_facts.py` 本地差异被 ghdif675 识别后排除，未触碰禁改文件；未在本机运行 cargo build 或 release，云端 CI 完成构建与测试。
 - 验收截图：screen325.png 已用工具截取并目视检查，v0.2.675 界面主题、读数条、图表与页面布局正常。
 - 回滚：恢复工作树到 v0.2.674 回填提交 `b7f1552676add23f84eeb9a190a40387e545caff`（tree `0a378ed952e83d4df3445f7cb4ff2fa383897ce9`，tag v0.2.674 对象 `6b6e32193cae2a798c8d6b2b5c1a78549dc5ff21`，Release 507149842）即可整体撤销本轮代码；运行配置与 v0.2.674 保持一致。
+
+## 4.779 v0.2.676：非 ASCII 响应头修复、非流式 SSE 升级持久化、商汤独立短冷却与文案纠正
+
+### 4.779.1 背景
+
+本轮直接针对 8790 真实流量的 deepseek-flash 连续失败与用户反馈的问题做修复，并叠加桌面外壳、签到与刷新细节加固。复核发现四类根因：其一，商汤主力账号名含中文（如 `DSG66665 两块钱的`、`DSG66666 爸`），`relay.rs` 直接把账号名和分组名写入 `x-gateway-account`、`x-gateway-group` 响应头，`http::Response::builder()` 拒绝非 ASCII 值后落入兜底分支，成功响应变成 HTTP 500「网关内部响应构建失败」。其二，非流式请求收到上游 SSE 数据流（`data: {...}`）时，旧的 v0.2.665 逻辑只对「同一账号」升级流式重试，picker 下一轮往往选到别的账号，导致每个账号反复按非流式解析失败并记 `kind=fake`，最终全部失败。其三，`picker.rs` 对主力共享池账号的 429 也套用 15 秒冷却，且 `tried` 账号在睡醒后没有放回，空候选时统一输出「全池没有任何可用账号」误导文案，最终失败详情重复拼接相同消息。其四，对照 8787 网关，主力 sensenova 的 429 是每账号独立短冷却 2 秒、冷却中仍可垫底兜底、请求内醒来会释放已尝试账号；Rust 侧未体现这一语义。此外，子智能体在签到、刷新、构建脚本与页面组件上补充了低风险加性修复。
+
+### 4.779.2 改动
+
+- 响应头与失败详情（gw-api `relay.rs`）：新增纯函数 `v676_header_safe`，只保留可见 ASCII `' '..='~'`，其余字符替换为 `?`，应用到全部 `x-gateway-group` 与 `x-gateway-account` 响应头以及 `v664_backfill_headers`，中文账号名不再触发响应构建失败与 500。新增纯函数 `v676_unique_attempts` 按首次出现顺序去重并裁剪最终失败详情，最多保留 6 条，避免同一句选号错误重复刷屏，同时保留各账号真实 429、首字节超时与 SSE 解析失败原因。新增单测 `v676_header_safe_and_unique_attempts`。
+- 非流式 SSE 升级持久化（gw-api `relay.rs`）：把一次性 `v665_force_stream_acct` 改为请求级 `v665_force_stream_mode` 布尔开关；任意账号在非流式请求中命中 `v665_sse_nonjson_detail` 后释放该账号并把开关置为 true，后续所有尝试统一走上游流式分支并用 `v665_aggregate_sse` 聚合成非流式 JSON 返回，不再因换号而重复把 SSE 误记假成功。保留 `v665_should_upgrade_nonstream_sse` 防重复升级与错误裁剪。
+- 商汤独立短冷却与文案纠正（gw-runtime `picker.rs`、`state.rs`）：`AcctState` 新增 `cap_rate_cooldown_ms`，`report_fail` 在 Rate 分支对 `pool_shared` 或 `pace` 账号把 15 秒冷却压回每账号独立 2 秒，普通组仍保持 15 秒；选号等待分支睡醒后清空 `tried` 与节流状态再重试，对齐 8787 醒来释放已尝试账号的行为。候选为空时区分主力节流等待、短冷却剩余时间、本轮已尝试账号独立限速冷却、以及真正未部署或本轮均已尝试等情形，删除误导性的「全池没有任何可用账号（未部署/全部冷却/全部被摘除）」措辞。新增 `v676_rate_cooldown_cap_and_tried_cooling_message` 与 `v676_cap_rate_cooldown_ms_shortens_rate_until` 测试。
+- 刷新与登录（gw-runtime `subscriptions.rs`）：新增 `v676_oauth_exchange_non_json` 与 `v676_oauth_exchange_result`，Codex OAuth 回调交换统一校验 HTTP 状态、非 JSON 响应、2xx 显式业务错误与 trim 后非空 `access_token`，缺失 `refresh_token` 时按空值处理且不覆盖旧有效 token；`upsert_account` 保留 v0.2.676 的空白 token 不覆盖已有有效 token 逻辑；新增回调校验测试。`random_checkin.rs` 通过 `v676_day_and_minute` 与 `v676_failed_recently_at` 使用同一时刻快照，修正跨午夜日期与失败时间窗口边界并删除未使用局部变量；新增 `v676_single_now_day_minute_and_failed_recently_at_boundaries` 测试。
+- 签到与调度（gw-runtime `checkin.rs`、gw-api `tasks.rs`、`admin.rs`）：`checkin.rs` 新增 `v676_cred_skip_active`，凭据失败跳过只对当日有效，超过 7 天的旧凭据失败日期不再长期拦截站点，新增 `v676_stale_cred_day_expires_in_should_skip_site` 测试；`tasks.rs` 新增 `v676_try_days_init` 保留启动轮已有当日进度与续跑延迟，新增 `v676_try_days_init_preserves_startup_partial_delay` 测试；`admin.rs` 新增 `v676_dedupe_targets` 按站点名保持原顺序去重，新增 `v676_dedupe_targets_keeps_first_and_drops_duplicate_names` 测试。
+- 桌面外壳（`build.rs`、`main.rs`、`ui/ov.rs`）：`build.rs` 对 where 输出支持 UTF-8 与 OEM 代码页解码、行拆分与 BOM 剥离，新增 4 个测试；`main.rs` 拒绝 `--port 0` 回退默认端口、清洗 `LOCALAPPDATA` 引号与空白、日志候选目录优先配置目录再到数据目录、清洗 pending 配置路径，新增 4 个 v676 测试；`ui/ov.rs` 加固写操作在途时强制刷新仍需等待并补刷的判定，新增 v676 测试。
+- 页面与组件（`ui.rs`）：新增 `v676_fmt_money_signed`、`v676_group_num`、`v676_usage_recent_ms` 等纯函数，统一今日入账带正号和非法数值退化、千分位分组以及调用历史耗时缺失或非数值时的稳定显示，保留既有文案与布局语义。
+- 测试与格式：全部改动 rs 文件通过 `chk71.py` 的 rustfmt 检查，UTF-8、LF、CR 0、无 BOM、末尾换行；离线 `cargo test --offline -p gw-runtime --lib` 647 passed、0 failed（基线 643），`cargo test --offline -p gw-api --lib` 511 passed、0 failed（基线 508）；桌面离线 `cargo check -p gw-desktop --offline` 因本地缓存缺少 accesskit v0.25.2 报错退出 1，如实记录，最终以云端 CI 编译测试为准；保留 19 套主题 ID、既有 egui::Id、tooltip 与布局语义，未新增常驻 request_repaint。
+
+### 4.779.3 风险与回滚
+
+- 响应头清洗只影响响应头中的非 ASCII 字符，映射为问号后账号名诊断信息略有损失，但正文与业务不受影响；去重失败详情可能少显示重复的同一句错误，各账号真实原因仍在。
+- 非流式 SSE 升级为请求级后，命中一次的请求后续账号都走流式聚合并返回非流式 JSON，增加少量内存聚合与首包延迟；正常 JSON 响应路径不变。
+- 主力共享池 429 冷却压到 2 秒提高账号轮转速度，可能更快再次撞到上游配额窗口，但不再长时间熄灯；普通组仍保持 15 秒。睡醒清空 `tried` 也由重试次数上限与首字节超时约束，避免无限空转。
+- 桌面与签到细节为加性修复，不改变既有配置键与默认值。
+- 回滚基准 v0.2.675：远端 main 回填提交 `dcc98dbf07e59a5ca14b43de2ef14f85528f5d30`（tree `1391b35113f3329c243d71fe3329563cc0120b09`，Release `507172116`，tag 对象 `812879640bcada41595274468669effd55384913`），恢复该提交即可整体撤销本轮。
+- 教训：响应头只能写入可见 ASCII，任何用户可控名称入头前必须清洗；一次性账号级降级在会换号的选号器里不可靠，应提升为请求级状态；主力共享池 429 应保持每账号独立短冷却并在请求内择机回血；用户可见错误文案必须准确描述实际状态。
+
+### 4.779.4 发布与验收
+
+- 发布提交：功能 main e5563dc08861d3f4013643eb3931c849e78926b5（tree fbb5d0214f8b5f6bddd47f4de654dc87b2b69228，push 5158，12 个文件：gw-api admin.rs / relay.rs / tasks.rs，gw-desktop build.rs / main.rs / ui.rs / ui/ov.rs，gw-runtime checkin.rs / picker.rs / random_checkin.rs / state.rs / subscriptions.rs；blob 分别为 admin 7ce75d6a 559018、relay 7e6111b4 441895、tasks 52ff75f4 74975、build.rs c01e0ee4 24455、main.rs 7254b704 56246、ui.rs d0abab8e 1278400、ov.rs d06091ce 104921、checkin 3a71e9d6 202472、picker dd5c7cc2 114078、random_checkin 0dd069ec 59157、state 802b969d 190177、subscriptions dbafb3e3 266864）；版本 main 9e9fd4ead75bf59ec453890eb37843ddc4b2fe63（tree f9a15e3158044b3a7ffaa621e11b07d6c5bcbc4d，push 5159，4 个版本文件 0.2.675 到 0.2.676）；本轮 CI run 53273612753 success；回填提交（push 5160）；标签 v0.2.676（tag 对象 dad2d9dc20825c50475a5bf6e971da3a3525f9df）。
+- GitHub Actions：CI run 53273612753 — success，cargo test、cargo build --release 与 NSIS 安装程序打包全部由云端完成并附加产物到 Release。
+- Release 507414325：Setup 15662891 B（asset id 988617325，sha256 845A5560E7849A70FC108A9CC841237FFBE63E0348F1CAA7FBCE7560757545FE）；zip 36656067 B（asset id 988617326，sha256 451946533A2DDAC13BA16113D069C12708EBC0A0E3627596E543DE0474965A36）。
+- 本机安装：旧进程 pid 7184（v0.2.675，子进程 8888、3212、7440、8732）→ 新进程 pid 9864，启动 2027-01-02 16:53:40，WorkingSet 启动瞬间 33.3、验收时 140.1、验收后 185.1、seed500 期间 270.9，窗口句柄 458820（验收时；安装后进程 MainWindowHandle 458820），端口 8790；health version 0.2.676；安装后 exe 26431488 B，mtime 2027-01-02 16:50:24，sha256 D41E22732ADE8F961B47178ED081C8E4B7DA07B236FA2401E38288821171E055。
+- verify_0331.py：verify_0331 全部通过，FAIL 0：UI_HAS_MARKET True、UI_HAS_PAGE_BUTTON True；插件市场 161 个插件（page 22/middleware 29/agent 33/provider 66/tools 11）已装 10 启用 10、runtime node、worker_alive true、last_error null；MCP /api/mcp 与 /mcp 均 8 工具，calc_eval 返回精确 101/14，calc_add 返回 isError，无鉴权 401；页面 HTML 200、CSS/JS/图标/桥均 200、traversal 404、options/usage 200、middleware test ok 且 changed model deepseek-chat；CPU 采样可见 24.8、最小化 0.3、恢复 1.6（relay-gateway 进程分别 21.9/22.0/22.6，单位百分比），HWND 458820。
+- chk_391.py：health version 0.2.676；checkin sites 31784 / state_sites 30722 / ok_today 1578 / failing 50 / ran_today 7438 / degraded 0；日志最近 400 行异常 0；chk_exe_576.py 通过（exe 大小、mtime 与 sha256 一致；relay-gateway pid 9864 以 --port 8790 运行，watcher pid 1728 存活，禁杀与外来进程均未干扰）。
+- 运行配置与双会话网关测试（发布安装前后由主会话执行）：客户端仍指向 8790，未改客户端配置，未重启 8787，未开启 GW_CHECKIN_AUTO，未干扰任何用户 Python 或外来 node。8790 安装后由新进程以 `--port 8790` 运行，watcher `watch_sessions.py` 重启为 pid 1728 并写入 `session_watch.pid`。
+- 本轮改动摘要：
+  - 主会话核心修复（gw-api `relay.rs`、gw-runtime `picker.rs` / `state.rs`）：用户反馈 deepseek-flash 连续失败与 500 的根因均已修复。`v676_header_safe` 清洗 `x-gateway-group`、`x-gateway-account` 响应头与 `v664_backfill_headers` 中的非 ASCII 字符，中文账号名不再让成功响应变成 HTTP 500「网关内部响应构建失败」；`v665_force_stream_mode` 升级为请求级开关，非流式请求一旦收到 SSE `data:` 响应，后续所有账号统一走流式分支并聚合成非流式 JSON 返回，不再逐账号重复误记假成功；`v676_unique_attempts` 对最终失败详情按首次出现去重并最多保留 6 条，保留各账号真实 429、首字节超时与 SSE 原因。`AcctState::cap_rate_cooldown_ms` 在 `report_fail` 的 Rate 分支把主力共享池或节流账号的 429 冷却压回每账号独立 2 秒（普通组仍 15 秒），`relay.rs` 睡醒后清空 `tried` 与节流状态再重试；`picker.rs` 候选为空时区分主力节流等待、短冷却剩余时间、本轮已尝试账号独立限速冷却与真正未部署，根除「模型 deepseek-flash 在全池没有任何可用账号（未部署/全部冷却/全部被摘除）」误导文案并按账号独立冷却表述。离线 `cargo test --offline -p gw-api --lib` 511 passed、0 failed（基线 508），`-p gw-runtime --lib` 647 passed、0 failed（基线 643）。
+  - 刷新与签到（gw-runtime `subscriptions.rs` / `random_checkin.rs` / `checkin.rs`，gw-api `tasks.rs` / `admin.rs`）：`v676_oauth_exchange_non_json` 与 `v676_oauth_exchange_result` 统一 Codex OAuth 交换的非 JSON、非 2xx、2xx 业务错误与空白 token 校验，缺失 `refresh_token` 按空值处理且不覆盖有效 token；`random_checkin.rs` 使用同一时刻快照计算日期与分钟并删除未用变量，新增 `v676_single_now_day_minute_and_failed_recently_at_boundaries` 测试；`checkin.rs` 新增 `v676_cred_skip_active` 让凭据失败跳过只对 7 天内有效；`tasks.rs` 新增 `v676_try_days_init` 保留启动轮已有进度与续跑延迟；`admin.rs` 新增 `v676_dedupe_targets` 按站点名保序去重。以上均补单测。
+  - 桌面外壳与页面（`build.rs` / `main.rs` / `ui/ov.rs` / `ui.rs`）：`build.rs` 对 where 输出支持 UTF-8 与 OEM 代码页解码、行拆分与 BOM 剥离并补 4 个测试；`main.rs` 拒绝 `--port 0` 回退默认端口、清洗 `LOCALAPPDATA` 引号与空白、日志候选目录优先配置目录再到数据目录、清洗 pending 配置路径，补 4 个 v676 测试；`ui/ov.rs` 加固写操作在途强制刷新仍需等待并补刷的判定；`ui.rs` 新增 `v676_fmt_money_signed`、`v676_group_num`、`v676_usage_recent_ms` 等纯函数稳定金额符号、千分位分组与调用历史耗时显示。
+  - 验收截图：screen326.png 已截取并目视检查：浅色主题，顶部 Rust Gateway 127.0.0.1:8790 与左下 Rust 引擎在线 v0.2.676，运行概览核心指标五项、请求吞吐趋势 30 分钟折线/柱状切换与健康度环形图读数正常，无布局回归。
+  - 补充：本轮开始时的 5 路子智能体因 OpenCode Free usage limit 中途退出无最终报告，主会话逐文件复核其已写盘改动、补齐 `subscriptions.rs` 缺失函数与 `relay.rs`/`picker.rs`/`state.rs` 核心修复并自行运行全部离线测试；全部改动 rs 文件通过 `chk71.py` 的 rustfmt 检查、UTF-8、LF、CR 0、无 BOM、末尾换行；桌面离线 cargo 因本地缓存缺少 accesskit v0.25.2 退出 1，最终以云端 CI 编译测试为准；保留 19 套主题 ID、既有 egui::Id、tooltip 与布局语义，未新增常驻 request_repaint。
+- 验收截图：screen326.png 已用工具截取并目视检查，v0.2.676 界面主题、读数条、图表与页面布局正常。
+- 回滚：恢复工作树到 v0.2.675 回填提交 `dcc98dbf07e59a5ca14b43de2ef14f85528f5d30`（tree `1391b35113f3329c243d71fe3329563cc0120b09`，tag v0.2.675 对象 `812879640bcada41595274468669effd55384913`，Release `507172116`）即可整体撤销本轮代码；运行配置与 v0.2.675 保持一致。
