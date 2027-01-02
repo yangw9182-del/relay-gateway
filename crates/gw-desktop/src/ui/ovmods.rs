@@ -6740,10 +6740,80 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
 
 // ---------------------------------------------------------------- 常用运维（ops）
 
+/// v0.2.678：冷却面板预格式化显示缓存（标题 / 最近调用文案在快照刷新时生成一次，
+/// 避免每帧重复 format! 与脱敏；配合线程局部快照缓存，不新增 egui Id、零新增重绘 / 轮询）。
+#[derive(Clone)]
+struct V676Disp {
+    title: String,
+    latest: String,
+}
+
+struct V676PaintCache {
+    sig: (u64, u64, u64, u64, u64, u64, u64, u64, u64, i64),
+    snap: ch::V676Snapshot,
+    disp_groups: Vec<V676Disp>,
+    disp_reverse: Vec<V676Disp>,
+}
+
+thread_local! {
+    /// 冷却面板上一帧快照（签名一致直接复用；UI 单线程绘制，thread_local 无需锁、不占 egui Id）。
+    static V676_PAINT_CACHE: std::cell::RefCell<Option<V676PaintCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// v0.2.678：冷却面板快照缓存签名 —— 内容源（stats ts/uptime、groups/calls 长度、
+/// 最近调用时间戳、accounts_cooled / subscriptions 缓存年龄与模型库数据版本）或 0.1s 倒计时桶
+/// 变化时才重算；未变化时整帧复用快照与预格式化文案。
+fn v676_paint_sig(
+    app: &NativeApp,
+    d: &OvData,
+    accounts: Option<&Value>,
+    subs: Option<&Value>,
+    bucket: i64,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, i64) {
+    let stats_ts = d.stats.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
+    let stats_up = d.stats.get("uptime_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    let calls_last = d
+        .calls
+        .last()
+        .and_then(|c| c.get("ts"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let acc_n = accounts
+        .and_then(|v| v.get("data"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len() as u64)
+        .unwrap_or(0);
+    let acc_age = app
+        .at
+        .get("accounts_cooled")
+        .map(|t| t.elapsed().as_secs())
+        .unwrap_or(0);
+    let subs_age = app
+        .at
+        .get("subscriptions")
+        .map(|t| t.elapsed().as_secs())
+        .unwrap_or(0);
+    (
+        stats_ts,
+        stats_up,
+        d.groups.len() as u64,
+        d.calls.len() as u64,
+        calls_last,
+        acc_n,
+        acc_age,
+        subs_age | (subs.is_some() as u64) << 32,
+        app.ovmods_ver,
+        bucket,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-/// v0.2.677：账号冷却总览面板（纯绘制，不新增 egui Id、不请求重绘）——
+/// v0.2.677：账号冷却总览面板（纯绘制，不新增交互 egui Id、不请求重绘）——
 /// 占据 ops 瓦片网格下方剩余空间；宽度 ≥ 620px 左右双栏并列「8787 分组」与「反代账号」，
 /// 更窄时单栏顺序展示；高度不足 28px 或没有任何账号 / 分组数据时自动隐藏，不影响既有瓦片布局。
+/// v0.2.678：提取 / 排序 / JSON 解析 / 脱敏结果按 0.1s 桶缓存在线程局部快照中（不新增 egui Id），
+/// 每帧仅绘制可见行（≤64 行、裁剪区外跳过），降低高负载下的 CPU 开销。
 fn cooldown_panel(app: &NativeApp, col: &Colors, d: &OvData, r: Rect, p: &Painter, tiles_bottom: f32) {
     let top = tiles_bottom + 5.0;
     let avail_h = r.max.y - top;
@@ -6764,46 +6834,92 @@ fn cooldown_panel(app: &NativeApp, col: &Colors, d: &OvData, r: Rect, p: &Painte
         .get("accounts_cooled")
         .map(|t| now_s - t.elapsed().as_secs_f64().max(0.0))
         .filter(|v| v.is_finite());
-    let snap = ch::v676_extract_with_accounts(
-        &d.groups,
-        &d.stats,
-        &d.calls,
-        subs_doc.as_ref(),
-        accounts_doc.as_ref(),
-        accounts_snap_s,
-        now_s,
-    );
-    let total = snap.groups.len() + snap.reverse.len();
-    if total == 0 {
-        return;
-    }
-    let panel = Rect::from_min_max(Pos2::new(r.min.x, top), Pos2::new(r.max.x, r.max.y));
-    if split {
-        let gap = 12.0;
-        let cw = ((panel.width() - gap) * 0.5).max(120.0);
-        let left = Rect::from_min_size(panel.min, Vec2::new(cw, panel.height()));
-        let right = Rect::from_min_size(
-            Pos2::new(panel.min.x + cw + gap, panel.min.y),
-            Vec2::new(cw, panel.height()),
-        );
-        cooldown_section(col, &snap.groups, left, "8787 分组", rows_per, p);
-        cooldown_section(col, &snap.reverse, right, "反代账号", rows_per, p);
-        let mid_x = panel.min.x + cw + gap * 0.5;
-        p.vline(
-            mid_x,
-            egui::Rangef::new(panel.min.y + 2.0, panel.max.y - 2.0),
-            Stroke::new(1.0, pt::a(col.border, 0.55)),
-        );
-    } else {
-        cooldown_single(col, &snap.groups, &snap.reverse, panel, rows_per, p);
-    }
+    let bucket = (now_s * 10.0).floor() as i64;
+    let sig = v676_paint_sig(app, d, accounts_doc.as_ref(), subs_doc.as_ref(), bucket);
+    V676_PAINT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let stale = slot.as_ref().map(|c| c.sig != sig).unwrap_or(true);
+        if stale {
+            let snap = ch::v676_extract_with_accounts(
+                &d.groups,
+                &d.stats,
+                &d.calls,
+                subs_doc.as_ref(),
+                accounts_doc.as_ref(),
+                accounts_snap_s,
+                now_s,
+            );
+            let disp_groups: Vec<V676Disp> = snap
+                .groups
+                .iter()
+                .map(|row| V676Disp {
+                    title: ch::v676_row_title(row),
+                    latest: ch::v676_row_latest_text(row),
+                })
+                .collect();
+            let disp_reverse: Vec<V676Disp> = snap
+                .reverse
+                .iter()
+                .map(|row| V676Disp {
+                    title: ch::v676_row_title(row),
+                    latest: ch::v676_row_latest_text(row),
+                })
+                .collect();
+            *slot = Some(V676PaintCache {
+                sig,
+                snap,
+                disp_groups,
+                disp_reverse,
+            });
+        }
+        let Some(cache) = slot.as_ref() else {
+            return;
+        };
+        let snap = &cache.snap;
+        let total = snap.groups.len() + snap.reverse.len();
+        if total == 0 {
+            return;
+        }
+        let panel = Rect::from_min_max(Pos2::new(r.min.x, top), Pos2::new(r.max.x, r.max.y));
+        if split {
+            let gap = 12.0;
+            let cw = ((panel.width() - gap) * 0.5).max(120.0);
+            let left = Rect::from_min_size(panel.min, Vec2::new(cw, panel.height()));
+            let right = Rect::from_min_size(
+                Pos2::new(panel.min.x + cw + gap, panel.min.y),
+                Vec2::new(cw, panel.height()),
+            );
+            cooldown_section(col, &snap.groups, &cache.disp_groups, left, "8787 分组", rows_per, p);
+            cooldown_section(col, &snap.reverse, &cache.disp_reverse, right, "反代账号", rows_per, p);
+            let mid_x = panel.min.x + cw + gap * 0.5;
+            p.vline(
+                mid_x,
+                egui::Rangef::new(panel.min.y + 2.0, panel.max.y - 2.0),
+                Stroke::new(1.0, pt::a(col.border, 0.55)),
+            );
+        } else {
+            cooldown_single(
+                col,
+                &snap.groups,
+                &snap.reverse,
+                &cache.disp_groups,
+                &cache.disp_reverse,
+                panel,
+                rows_per,
+                p,
+            );
+        }
+    });
 }
 
 /// v0.2.677：单栏冷却面板 —— 顶部一行总计，随后 8787 分组行，空间允许时再接「反代账号」子标题与反代行。
+#[allow(clippy::too_many_arguments)]
 fn cooldown_single(
     col: &Colors,
     groups: &[ch::V676Row],
     reverse: &[ch::V676Row],
+    disp_groups: &[V676Disp],
+    disp_reverse: &[V676Disp],
     panel: Rect,
     rows_per: usize,
     p: &Painter,
@@ -6815,36 +6931,55 @@ fn cooldown_single(
     pt::tl(p, &head_fit, panel.min.x + 2.0, hy, 10.5, true, col.muted);
     let mut y = panel.min.y + 13.0;
     let mut used = 0usize;
-    for row in groups.iter().take(rows_per) {
+    // v0.2.678：单栏窄宽时若反代分区非空，为「反代账号」子标题 + 至少 1 行预留空间，
+    // 避免 8787 分组行占满高度把反代账号整段挤出可视区（空间不足时仍保持原行为）。
+    let group_cap = if reverse.is_empty() || rows_per < 3 {
+        rows_per
+    } else {
+        rows_per.saturating_sub(2).max(1)
+    };
+    let clip = p.clip_rect();
+    for (idx, row) in groups.iter().take(group_cap).enumerate() {
         if y + 15.0 > panel.max.y + 0.5 {
             break;
         }
         let rr = Rect::from_min_size(Pos2::new(panel.min.x, y), Vec2::new(panel.width(), 15.0));
-        cooldown_row(col, row, rr, p, used);
+        // 裁剪区（视口）外的行完全跳过绘制，只保留 15px 步进。
+        if clip.intersects(rr) {
+            if let Some(disp) = disp_groups.get(idx) {
+                cooldown_row(col, row, disp, rr, p, used);
+            }
+        }
         y += 15.0;
         used += 1;
     }
-    if reverse.is_empty() || y + 12.0 > panel.max.y + 0.5 {
+    if reverse.is_empty() || y + 12.0 > panel.max.y + 0.5 || !clip.intersects(Rect::from_min_size(Pos2::new(panel.min.x, y), Vec2::new(panel.width(), 12.0))) {
         return;
     }
     let rlab = format!("反代账号 · {}", reverse.len());
     let rfit = fit_text(p, &rlab, (panel.width() - 4.0).max(20.0), &hf);
     pt::tl(p, &rfit, panel.min.x + 2.0, y + 6.0, 10.5, true, col.muted);
     y += 12.0;
-    for row in reverse.iter().take(rows_per) {
+    for (idx, row) in reverse.iter().take(rows_per).enumerate() {
         if y + 15.0 > panel.max.y + 0.5 {
             break;
         }
         let rr = Rect::from_min_size(Pos2::new(panel.min.x, y), Vec2::new(panel.width(), 15.0));
-        cooldown_row(col, row, rr, p, 0);
+        if clip.intersects(rr) {
+            if let Some(disp) = disp_reverse.get(idx) {
+                cooldown_row(col, row, disp, rr, p, 0);
+            }
+        }
         y += 15.0;
     }
 }
 
 /// v0.2.677：双栏时的单栏子区 —— 标题行（含总数与截断后的「+N 更多」提示）+ 可见行（高度上限 / 分页边界）。
+#[allow(clippy::too_many_arguments)]
 fn cooldown_section(
     col: &Colors,
     rows: &[ch::V676Row],
+    disp: &[V676Disp],
     rect: Rect,
     title: &str,
     rows_per: usize,
@@ -6876,15 +7011,23 @@ fn cooldown_section(
         pt::tl(p, &empty, rect.min.x + 2.0, y + 7.5, 10.5, false, col.muted);
         return;
     }
+    let clip = p.clip_rect();
     for (i, row) in rows[s..e].iter().enumerate() {
+        if y + 15.0 > rect.max.y + 0.5 {
+            break;
+        }
         let rr = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(rect.width(), 15.0));
-        cooldown_row(col, row, rr, p, i);
+        if clip.intersects(rr) {
+            if let Some(dp) = disp.get(s + i) {
+                cooldown_row(col, row, dp, rr, p, i);
+            }
+        }
         y += 15.0;
     }
 }
 
 /// v0.2.677：单行绘制 —— 前置商汤 ★ / 状态圆点、组名 + 掩码账号、最近调用（宽屏）、状态与冷却读数。
-fn cooldown_row(col: &Colors, row: &ch::V676Row, rr: Rect, p: &Painter, idx: usize) {
+fn cooldown_row(col: &Colors, row: &ch::V676Row, dp: &V676Disp, rr: Rect, p: &Painter, idx: usize) {
     let dark = col.dark;
     let cy = rr.center().y;
     if idx % 2 == 1 {
@@ -6929,9 +7072,9 @@ fn cooldown_row(col: &Colors, row: &ch::V676Row, rr: Rect, p: &Painter, idx: usi
     let (name_w, latest_w) = ch::v676_row_budget(rr.width());
     let left = x0 + 13.0;
     let name_budget = (name_w - 13.0).max(10.0);
-    let title = ch::v676_row_title(row);
+    let title = &dp.title;
     let nf = pt::ui_font(10.5);
-    let name_fit = fit_text(p, &title, name_budget, &nf);
+    let name_fit = fit_text(p, title, name_budget, &nf);
     p.text(
         Pos2::new(left, cy),
         Align2::LEFT_CENTER,
@@ -6940,10 +7083,10 @@ fn cooldown_row(col: &Colors, row: &ch::V676Row, rr: Rect, p: &Painter, idx: usi
         if row.pinned { col.ink } else if row.aggregate { col.muted } else { col.ink },
     );
     if latest_w > 4.0 {
-        let latest = ch::v676_row_latest_text(row);
+        let latest = &dp.latest;
         if latest != "—" {
             let lf = pt::ui_font(10.0);
-            let fit = fit_text(p, &latest, (latest_w - 4.0).max(10.0), &lf);
+            let fit = fit_text(p, latest, (latest_w - 4.0).max(10.0), &lf);
             p.text(
                 Pos2::new(x0 + name_w + 4.0, cy),
                 Align2::LEFT_CENTER,

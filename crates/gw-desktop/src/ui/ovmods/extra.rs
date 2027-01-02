@@ -1148,7 +1148,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         if tc_src == "sqlite" {
             "后端今日调用统计（/api/checkin/usage today_calls，来源 call_history.db，gateway / relay 分池）"
         } else if tc_src == "hot_ring" {
-            "后端今日调用统计（/api/checkin/usage today_calls，来源内存热环，gateway / relay 分池）"
+            "后端今日调用统计（/api/checkin/usage today_calls，来源内存热环最近 200 条样本；调用历史 SQLite 未启用/不可用，0 样本≠今日无调用，gateway / relay 分池）"
         } else {
             "后端今日调用统计（/api/checkin/usage today_calls，gateway / relay 分池）"
         }
@@ -1747,6 +1747,38 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(bw, 19.0));
             ckb_fx(ui, p, br, Tone::Blue, egui::Id::new(("ovm", key, "ckb", 0))).on_hover_text("签到任务正在后台分批执行，完成后自动刷新");
             nx += bw + 6.0;
+        }
+    }
+    // v0.2.679：反代今日签到独立徽章（独立口径，不混入站点签到；默认关闭时明确标注「未开启」/ 待签数）。
+    if let Some((rv_enabled, rv_ok, rv_fail, rv_risk, rv_pending)) =
+        app.cached("checkin_usage").and_then(|cu| super::super::v678_rev_ck_summary(&cu))
+    {
+        let (rv_txt, rv_tone, rv_tip) = if rv_enabled <= 0 {
+            (
+                "反代签到 未开启".to_string(),
+                Tone::Violet,
+                "反代今日签到默认关闭（随机签到 / 反代签到未开启）；开启后此处显示今日成功 / 失败 / 待签，独立口径不混入站点签到".to_string(),
+            )
+        } else {
+            (
+                format!("反代签到 待{}", fmt_int(rv_pending)),
+                if rv_pending > 0 { Tone::Amber } else { Tone::Green },
+                format!(
+                    "反代今日签到独立口径：已启用 {} · 成功 {} · 失败 {} · 风控跳过 {} · 待签 {}（与站点签到分开统计，不混加）",
+                    fmt_int(rv_enabled),
+                    fmt_int(rv_ok),
+                    fmt_int(rv_fail),
+                    fmt_int(rv_risk),
+                    fmt_int(rv_pending)
+                ),
+            )
+        };
+        let rv_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
+        let rv_w = ch::badge_max(p, nx, fy, rv_avail, &rv_txt, v642_tone_fg(dark, rv_tone), pt::a(rv_tone.c500(), v639_badge_bg_a(dark)));
+        if rv_w > 0.0 {
+            let rv_br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(rv_w, 19.0));
+            ckb_fx(ui, p, rv_br, rv_tone, egui::Id::new(("ovm", key, "ckb", 3))).on_hover_text(rv_tip);
+            nx += rv_w + 6.0;
         }
     }
     if let Some((d_txt, d_tip)) = deg_badge {
@@ -4649,13 +4681,21 @@ fn v678_dual_stats_line(rows: &[Value], day_start_ms: u64, now_s: u64) -> Option
 /// v0.2.678：签到概览副标题里的反代今日签到摘要（独立口径，不加进站点签到数字）。
 /// 优先读取 /api/checkin/usage 的 `checkin_today.relay`，旧响应回退 `subs` 计数。
 fn v678_rev_ck_sub(cu: &Value) -> Option<String> {
-    let (_, ok, fail, _, pending) = super::super::v678_rev_ck_summary(cu)?;
-    Some(format!(
+    let (enabled, ok, fail, risk, pending) = super::super::v678_rev_ck_summary(cu)?;
+    // v0.2.679：反代签到默认关闭（enabled = 0）时明确显示未开启，不再伪装成「成0 败0 待0」。
+    if enabled <= 0 {
+        return Some("反代签到 未开启（默认关闭，独立口径）".to_string());
+    }
+    let mut line = format!(
         "反代签到今日 成{} 败{} 待{}（独立口径）",
         fmt_int(ok),
         fmt_int(fail),
         fmt_int(pending)
-    ))
+    );
+    if risk > 0 {
+        line.push_str(&format!(" 风控{}", fmt_int(risk)));
+    }
+    Some(line)
 }
 
 /// v0.2.678：后端 `/api/checkin/usage` 的 `today_calls`（gateway/8787 与 relay 分池）→ 最近调用卡双口径行。
@@ -4669,9 +4709,19 @@ fn v678_today_calls_line(tc: &Value) -> Option<String> {
     if !gw.is_object() || !rl.is_object() {
         return None;
     }
+    // v0.2.679：区分「真的 0 次」与「没有样本」（热环最近 200 条被单通道占满导致另一通道恒 0）。
+    let hot = jstr(tc, "source") == "hot_ring";
     let part = |o: &Value| {
+        let attempts = jint(o, "attempts").max(jint(o, "calls")).max(0);
         let ok = jint(o, "ok").max(0);
         let fail = jint(o, "fail").max(0);
+        if attempts == 0 && ok == 0 && fail == 0 {
+            return if hot {
+                "暂无样本（热环无样本）".to_string()
+            } else {
+                "暂无样本".to_string()
+            };
+        }
         let sp = jf(o, "success_pct");
         let sp = if sp.is_finite() { sp.clamp(0.0, 100.0) } else { 0.0 };
         let rpm = jf(o, "req_per_min");
@@ -4684,7 +4734,12 @@ fn v678_today_calls_line(tc: &Value) -> Option<String> {
             fmt_int(fail)
         )
     };
-    Some(format!("8787 {} ｜ 反代 {}", part(gw), part(rl)))
+    let line = format!("8787 {} ｜ 反代 {}", part(gw), part(rl));
+    if hot {
+        Some(format!("{line}（热环样本）"))
+    } else {
+        Some(line)
+    }
 }
 
 #[cfg(test)]
@@ -9676,5 +9731,26 @@ mod tests {
         assert!(v678_today_calls_line(&json!({})).is_none());
         assert!(v678_today_calls_line(&json!({"gateway": {}, "relay": null})).is_none());
         assert!(v678_today_calls_line(&json!({"gateway": []})).is_none());
+        // v0.2.679：反代签到默认关闭 → 明确「未开启」；风控数有值时补充显示且不改既有前缀。
+        let cu3 = json!({"checkin_today": {"relay": {"enabled": 0, "ok_today": 0, "failed_today": 0, "risk_today": 0, "pending": 0}}});
+        assert!(v678_rev_ck_sub(&cu3).unwrap().contains("反代签到 未开启"));
+        let cu4 = json!({"subs": {"enabled": 10, "ok_today": 3, "failed_today": 1, "risk_today": 2}});
+        let rs4 = v678_rev_ck_sub(&cu4).unwrap();
+        assert!(rs4.contains("反代签到今日 成3 败1 待4（独立口径）"));
+        assert!(rs4.contains("风控2"));
+        // v0.2.679：0 样本 / 热环样本 → 暂无样本（不显示 0% / 0ms 误导读数）。
+        let tc_zero = json!({"source": "sqlite", "gateway": {"attempts": 0, "ok": 0, "fail": 0}, "relay": {"attempts": 0, "ok": 0, "fail": 0}});
+        let tz = v678_today_calls_line(&tc_zero).unwrap();
+        assert!(tz.contains("8787 暂无样本 ｜ 反代 暂无样本"));
+        assert!(!tz.contains("成功率"));
+        let tc_hot = json!({"source": "hot_ring", "gateway": {"attempts": 0, "ok": 0, "fail": 0}, "relay": {"attempts": 2, "ok": 2, "fail": 0, "success_pct": 100.0, "req_per_min": 1.5, "avg_ms": 50.0}});
+        let th = v678_today_calls_line(&tc_hot).unwrap();
+        assert!(th.contains("8787 暂无样本（热环无样本）"));
+        assert!(th.contains("反代 成2 败0 成功率100%"));
+        assert!(th.contains("热环样本"));
+        // 仅 8787 有样本、反代空白 → 反代显示暂无样本而非 0%。
+        let tc_gw_only = json!({"source": "hot_ring", "gateway": {"calls": 5, "ok": 5, "fail": 0, "success_pct": 100.0, "req_per_min": 3.0, "avg_ms": 20.0}, "relay": {"calls": 0, "ok": 0, "fail": 0}});
+        let tg = v678_today_calls_line(&tc_gw_only).unwrap();
+        assert!(tg.contains("反代 暂无样本（热环无样本）"));
     }
 }

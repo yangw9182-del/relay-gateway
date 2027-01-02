@@ -744,6 +744,10 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             Pos2::new(origin_x + gx as f32 * (colw + GAP), origin_y + gy as f32 * ROW_H),
             Vec2::new(gw as f32 * colw + (gw - 1) as f32 * GAP, gh as f32 * ROW_H - GAP),
         );
+        // v0.2.679：视口裁剪 —— 滚动到屏幕外的卡片直接跳过绘制与动效，保留可用区当帧成本。
+        if !ui.clip_rect().expand2(Vec2::new(24.0, 48.0)).intersects(card) {
+            continue;
+        }
         // —— 入场动效（只有开了相应动效才会跑动画；否则 a=1，不产生重绘）
         let enter_on = inst0.fx_on(&motion, "scrollReveal") || inst0.fx_on(&motion, "stagger") || inst0.fx_on(&motion, "easing") || inst0.fx_on(&motion, "spring") || inst0.fx_on(&motion, "scrolltelling");
         let a = if enter_on {

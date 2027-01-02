@@ -304,12 +304,14 @@ impl ProviderHost {
         crate::registry::atomic_write(&runner, RUNNER_MJS.as_bytes())
             .map_err(|e| format!("写入 provider_runner.mjs 失败：{e}"))?;
         let specs_json = serde_json::to_string(&specs).map_err(|e| e.to_string())?;
-        let mut child = Command::new(&runtime)
-            .arg(&runner)
+        let mut cmd = Command::new(&runtime);
+        cmd.arg(&runner)
             .env("RG_PROVIDER_SPECS", specs_json)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        crate::plugin_market::v679_hide_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 provider 运行时 {runtime} 失败：{e}"))?;
         let stdin = child.stdin.take();

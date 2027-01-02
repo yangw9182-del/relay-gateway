@@ -6603,11 +6603,32 @@ pub async fn subs_import_token(
         Ok(p) => p,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_import", e),
     };
-    let tok = body.access_token.trim().to_string();
+    let mut tok = body.access_token.trim().to_string();
     if tok.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "subs_import", "access_token 不能为空");
     }
-    let (jwt_exp, jwt_account_id) = import_token_claims(&tok);
+    // v0.2.679：豆包「手动导入 Token」实际粘贴的是 Cookie：这里就统一归一/校验并落盘，
+    // 不再把裸 sessionid、`Cookie:` 前缀或 Set-Cookie 原样写进账号，避免后续签到/查额度 400。
+    let mut doubao_label: Option<String> = None;
+    let mut doubao_domain: Option<String> = None;
+    if provider == "doubao" {
+        match gw_runtime::extra_providers::doubao_import_cookie_string(
+            &tok,
+            body.label.as_deref(),
+        ) {
+            Ok(t) => {
+                tok = t.access_token;
+                doubao_label = Some(t.label);
+                doubao_domain = t.domain;
+            }
+            Err(e) => return api_error(StatusCode::BAD_REQUEST, "subs_import", e),
+        }
+    }
+    let (jwt_exp, jwt_account_id) = if provider == "doubao" {
+        (None, None)
+    } else {
+        import_token_claims(&tok)
+    };
     let base_url_override = match clean_opt_string(body.base_url_override) {
         Some(raw) => match clean_base_url(&raw) {
             Ok(v) => v,
@@ -6615,12 +6636,14 @@ pub async fn subs_import_token(
         },
         None => None,
     };
-    let label = body
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let label = doubao_label
+        .or_else(|| {
+            body.label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| format!("{provider} manual"));
     let acct = gw_runtime::subscriptions::SubAccount {
         id: String::new(),
@@ -6632,7 +6655,7 @@ pub async fn subs_import_token(
         user_id: clean_opt_string(body.user_id),
         account_id: jwt_account_id,
         enterprise_id: clean_opt_string(body.enterprise_id),
-        domain: clean_opt_string(body.domain),
+        domain: doubao_domain.or_else(|| clean_opt_string(body.domain)),
         project_id: clean_opt_string(body.project_id),
         device: None,
         proxy: None,
@@ -7264,6 +7287,12 @@ pub async fn subs_doubao_action(
             "Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）",
         );
     };
+    // v0.2.679：先做本地 Cookie 校验/归一，格式问题才是 400；
+    // 归一后发给上游的失败一律算上游错误（502），不再让客户端误以为本地请求 400。
+    let cookie = match gw_runtime::extra_providers::doubao_cookie_norm(&cookie) {
+        Ok(c) => c,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "doubao", e),
+    };
     let client = ctx.http.client(None);
     let res = match action.as_str() {
         "quota" => gw_runtime::extra_providers::doubao_query_quota(&client, &cookie).await,
@@ -7272,7 +7301,7 @@ pub async fn subs_doubao_action(
     };
     match res {
         Ok(v) => Json(json!({"ok": true, "data": v})).into_response(),
-        Err(e) => api_error(StatusCode::BAD_REQUEST, "doubao", e),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, "doubao", e),
     }
 }
 

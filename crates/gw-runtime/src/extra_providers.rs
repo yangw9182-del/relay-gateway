@@ -3,7 +3,7 @@
 //!
 //! 本模块保持按需执行、零后台常驻开销。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use aes_gcm::aead::Aead;
@@ -1411,8 +1411,19 @@ pub const DOUBAO_BUILTIN_MODELS: &[&str] = &[
 ];
 
 const DOUBAO_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.27.12";
+/// v0.2.679：签到/活动接口走豆包工作客户端 UA（服务端会从 UA 读取客户端标识）。
+const DOUBAO_WORK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/2.42.17";
+const DOUBAO_SITE_ORIGIN: &str = "https://www.doubao.com";
 const DOUBAO_QUOTA_URL: &str = "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/";
-const DOUBAO_CHECKIN_URL: &str = "https://www.doubao.com/alice/ug/campaign/landing/checkin?version_code=20800&language=zh&device_platform=web&aid=497858&real_aid=497858&pc_version=2.33.5&samantha_web=1&web_platform=desktop&use-olympus-account=1";
+/// v0.2.679：旧 `landing/checkin` 已废弃（真号上也常直接 HTTP 400），改为
+/// 详情查询 + 奖励领取 + 复查详情三步，契约与实测参考实现一致。
+const DOUBAO_CHECKIN_DETAIL_PATH: &str = "/alice/ug/campaign/v3/detail/";
+const DOUBAO_CHECKIN_CLAIM_PATH: &str = "/alice/ug/campaign/item/reward/claim/";
+const DOUBAO_CAMPAIGN_GROUP: &str = "pc_incentive_task_mvp_v3";
+const DOUBAO_DAILY_SIGNIN_ITEM: &str = "daily_signin";
+/// v0.2.679：活动详情/领取要求页面同款 Web 形态 query（缺少
+/// `doubao_device_platform=web` / `aid=497858` 会被上游判为异常会话或 400）。
+const DOUBAO_CAMPAIGN_QUERY: &str = "?version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&real_aid=497858&pkg_type=release_version&pc_version=2.40.19&region=CN&sys_region=CN&samantha_web=1&web_platform=work_desktop&use-olympus-account=1&runtime=web";
 const DOUBAO_HTTP_TIMEOUT_SECS: u64 = 20;
 
 /// v0.2.678：把可能回显在错误里的 Cookie / Token 字段统一替换成 `***`。
@@ -1666,9 +1677,46 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     let Some(local) = dirs::data_local_dir() else {
         return Err("无法定位 LocalAppData 目录".into());
     };
-    let ud = local.join("Doubao").join("User Data");
+    // v0.2.679：豆包桌面端现分为个人版（Doubao）与豆包工作（DoubaoWork），
+    // 两者都是 Chromium/Electron 形态，User Data 下都有 Local State + Cookies；
+    // 旧实现只认 `LocalAppData/Doubao/User Data`，豆包工作用户点一键本机导入必 400。
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for name in ["DoubaoWork", "Doubao", "DoubaoLinkRouter", "DoubaoLink"] {
+        let p = local.join(name).join("User Data");
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if dirs.is_empty() {
+        return Err(
+            "未安装或未登录豆包桌面端（缺少 LocalAppData/Doubao/User Data 或 DoubaoWork/User Data）"
+                .into(),
+        );
+    }
+    let now_unix = chrono::Utc::now().timestamp();
+    let mut first_err: Option<String> = None;
+    for ud in dirs {
+        match doubao_import_from_user_data(&ud, now_unix) {
+            Ok(tok) => return Ok(tok),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| {
+        "未在豆包桌面端检测到已登录的 sessionid，请先登录后导入 Cookie".into()
+    }))
+}
+
+/// v0.2.679：从单个 Chromium `User Data` 目录（Doubao / DoubaoWork）导入豆包 Cookie。
+fn doubao_import_from_user_data(
+    ud: &Path,
+    now_unix: i64,
+) -> Result<LocalImportedToken, String> {
     if !ud.exists() {
-        return Err("未安装或未登录豆包桌面端（缺少 LocalAppData/Doubao/User Data）".into());
+        return Err("未安装或未登录豆包桌面端（缺少 User Data）".into());
     }
     let mut profile: Option<String> = None;
     let mut local_state: Option<Value> = None;
@@ -1703,23 +1751,39 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
         }
     }
     let os_key = doubao_os_crypt_key(local_state.as_ref());
-    let now_unix = chrono::Utc::now().timestamp();
     let mut profiles: Vec<String> = Vec::new();
     if let Some(p) = profile {
         profiles.push(p);
+    }
+    // v0.2.679：Local State 的 profiles_order 里含嵌套子档案（aha\users\...），
+    // 以及老版本把 Cookies 直接放档案根目录；统一归一成相对 User Data 的路径。
+    if let Some(order) = local_state
+        .as_ref()
+        .and_then(|v| v.pointer("/profile/profiles_order"))
+        .and_then(Value::as_array)
+    {
+        for p in order {
+            if let Some(s) = p.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let norm = s.replace('\\', "/");
+                if !norm.contains("..") && !profiles.iter().any(|x| x == &norm) {
+                    profiles.push(norm);
+                }
+            }
+        }
     }
     for p in ["Default", "Profile 1"] {
         if !profiles.iter().any(|x| x == p) {
             profiles.push(p.to_string());
         }
     }
-    if let Ok(rd) = std::fs::read_dir(&ud) {
+    if let Ok(rd) = std::fs::read_dir(ud) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
             if ent.path().is_dir()
                 && !name.starts_with('.')
                 && !profiles.iter().any(|x| x == &name)
-                && ent.path().join("Network").join("Cookies").is_file()
+                && (ent.path().join("Network").join("Cookies").is_file()
+                    || ent.path().join("Cookies").is_file())
             {
                 profiles.push(name);
             }
@@ -1728,7 +1792,15 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     let mut saw_db = false;
     let mut last_hint = String::new();
     for prof in profiles {
-        let cookie_db = ud.join(&prof).join("Network").join("Cookies");
+        let prof_dir = ud.join(&prof);
+        let cookie_db = {
+            let net = prof_dir.join("Network").join("Cookies");
+            if net.is_file() {
+                net
+            } else {
+                prof_dir.join("Cookies")
+            }
+        };
         if !cookie_db.is_file() {
             continue;
         }
@@ -2046,18 +2118,116 @@ pub fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
     Ok(pairs.join("; "))
 }
 
-fn doubao_checkin_body() -> Value {
+/// v0.2.679：活动详情请求体（`v3/detail/`）。
+fn doubao_detail_body() -> Value {
     json!({
-        "aid": 497858,
-        "real_aid": 497858,
-        "version_code": "20800",
-        "language": "zh",
-        "device_platform": "web",
-        "pc_version": "2.33.5",
-        "samantha_web": 1,
-        "web_platform": "desktop",
-        "use_olympus_account": 1,
+        "campaign_group_code": DOUBAO_CAMPAIGN_GROUP,
     })
+}
+
+/// v0.2.679：领取每日签到奖励请求体（`item/reward/claim/`）。
+/// 字段必须是 `campaign_item_code`（误写 `campaign_code` 上游回 710010202）。
+fn doubao_claim_body() -> Value {
+    json!({
+        "task_id": "",
+        "campaign_group_code": DOUBAO_CAMPAIGN_GROUP,
+        "campaign_item_code": DOUBAO_DAILY_SIGNIN_ITEM,
+    })
+}
+
+/// v0.2.679：活动详情外层业务码是否成功（`code` 缺省按成功，数字/字符串 0 或 200 成功）。
+fn doubao_outer_code_ok(v: &Value) -> bool {
+    let Some(code) = v.get("code") else {
+        return true;
+    };
+    let ok_num = |n: i64| n == 0 || n == 200;
+    if let Some(n) = code.as_i64() {
+        return ok_num(n);
+    }
+    if let Some(s) = code.as_str() {
+        let t = s.trim();
+        return t.is_empty() || t == "0" || t == "200";
+    }
+    if let Some(f) = code.as_f64() {
+        return f == 0.0 || f == 200.0;
+    }
+    true
+}
+
+/// v0.2.679：从 `v3/detail/` 解析 `daily_signin` 是否今日已签到。
+/// 兼容 `daily_checkin.checked_in_today` 与 `task_status == 3`（已领取）两种字段。
+fn doubao_detail_checked_today(detail: &Value) -> Option<bool> {
+    let tasks = detail.pointer("/data/tasks")?.as_array()?;
+    for t in tasks {
+        let is_daily = ["campaign_code", "task_kind", "campaign_item_code", "item_code"]
+            .iter()
+            .any(|k| {
+                t.get(*k)
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().eq_ignore_ascii_case(DOUBAO_DAILY_SIGNIN_ITEM))
+                    .unwrap_or(false)
+            });
+        if !is_daily {
+            continue;
+        }
+        if let Some(b) = t
+            .pointer("/daily_checkin/checked_in_today")
+            .and_then(Value::as_bool)
+        {
+            return Some(b);
+        }
+        if let Some(st) = t.get("task_status").and_then(Value::as_i64) {
+            return Some(st == 3);
+        }
+        return Some(false);
+    }
+    None
+}
+
+/// v0.2.679：提取领取响应里的 `biz_error.code`（字符串/数字都归一为字符串）。
+fn doubao_claim_biz_code(claim: &Value) -> Option<String> {
+    let err = claim
+        .pointer("/data/biz_error")
+        .or_else(|| claim.pointer("/data/bizError"))
+        .or_else(|| claim.pointer("/biz_error"))?;
+    let code = err.get("code")?;
+    if let Some(n) = code.as_i64() {
+        return Some(n.to_string());
+    }
+    if let Some(s) = code.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// v0.2.679：领取响应里的 `biz_error.code` 是否属于前端成功码表 `0/4/6`。
+/// 缺省（无 biz_error）视为可继续复查；`2` 暂不符合、`3` 确认中、其它均非成功。
+fn doubao_claim_biz_ok(claim: &Value) -> bool {
+    match doubao_claim_biz_code(claim) {
+        None => true,
+        Some(c) => matches!(c.as_str(), "0" | "4" | "6"),
+    }
+}
+
+/// v0.2.679：领取 biz_error 文案（附码），供失败时展示。
+fn doubao_claim_biz_msg(claim: &Value) -> String {
+    let code = doubao_claim_biz_code(claim).unwrap_or_else(|| "unknown".into());
+    let msg = claim
+        .pointer("/data/biz_error/msg")
+        .or_else(|| claim.pointer("/data/biz_error/message"))
+        .or_else(|| claim.pointer("/data/bizError/msg"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if msg.is_empty() {
+        format!("豆包签到领取失败（biz_error={code}）")
+    } else {
+        format!("豆包签到领取失败（biz_error={code}）：{msg}")
+    }
 }
 
 fn doubao_cookie_csrf(cookie: &str) -> Option<String> {
@@ -2114,11 +2284,16 @@ pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Val
     let mut req = client
         .post(DOUBAO_QUOTA_URL)
         .timeout(std::time::Duration::from_secs(DOUBAO_HTTP_TIMEOUT_SECS));
-    for (k, v) in doubao_request_headers(&cookie, "https://www.doubao.com", "https://www.doubao.com/") {
+    // v0.2.679：额度汇总接口契约只带 `product_line=membership`（带 aid 会被真号判 400）。
+    for (k, v) in doubao_request_headers(
+        &cookie,
+        "https://www.doubao.com",
+        "https://www.doubao.com/member/quota-management",
+    ) {
         req = req.header(k, v);
     }
     let resp = req
-        .json(&json!({"product_line": "membership", "aid": 497858}))
+        .json(&json!({"product_line": "membership"}))
         .send()
         .await
         .map_err(|e| format!("豆包额度请求失败: {}", doubao_crop_text(&e.to_string(), 160)))?;
@@ -2208,26 +2383,42 @@ fn doubao_body_summary(v: &Value) -> String {
     doubao_crop_text(&v.to_string(), 160)
 }
 
-pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Value, String> {
-    let cookie = doubao_cookie_norm(cookie_str)?;
+/// v0.2.679：活动接口专用请求头（在统一豆包头基础上换成豆包工作客户端 UA + `/chat/` Referer）。
+fn doubao_campaign_headers(cookie: &str) -> Vec<(&'static str, String)> {
+    let mut hs = doubao_request_headers(
+        cookie,
+        DOUBAO_SITE_ORIGIN,
+        "https://www.doubao.com/chat/",
+    );
+    for (k, v) in hs.iter_mut() {
+        if *k == "User-Agent" {
+            *v = DOUBAO_WORK_UA.to_string();
+        }
+    }
+    hs
+}
+
+/// v0.2.679：POST 一个豆包活动 JSON 接口并返回解析后的对象。
+/// 非 2xx、空响应、非 JSON、非对象都返回带 HTTP 状态码的明确错误。
+async fn doubao_campaign_post(
+    client: &Client,
+    cookie: &str,
+    path: &str,
+    body: &Value,
+) -> Result<(u16, Value), String> {
+    let url = format!("{DOUBAO_SITE_ORIGIN}{path}{DOUBAO_CAMPAIGN_QUERY}");
     let mut req = client
-        .post(DOUBAO_CHECKIN_URL)
+        .post(&url)
         .timeout(std::time::Duration::from_secs(DOUBAO_HTTP_TIMEOUT_SECS));
-    for (k, v) in doubao_request_headers(
-        &cookie,
-        "https://www.doubao.com",
-        "https://www.doubao.com/pc/agent-explore",
-    ) {
+    for (k, v) in doubao_campaign_headers(cookie) {
         req = req.header(k, v);
     }
     let resp = req
-        .json(&doubao_checkin_body())
+        .json(body)
         .send()
         .await
         .map_err(|e| format!("豆包签到请求失败: {}", doubao_crop_text(&e.to_string(), 160)))?;
     let st = resp.status();
-    // v0.2.634：限长读取；非 2xx（含 401 登录态失效、5xx 上游异常）直接报错，
-    // 不再把错误响应当成 Ok 让上层恒判成功。
     let raw = crate::upstream::read_limited(resp, DOUBAO_BODY_LIMIT).await;
     let text = String::from_utf8_lossy(&raw).into_owned();
     if !st.is_success() {
@@ -2243,21 +2434,89 @@ pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Val
             st.as_u16()
         ));
     }
-    let body: Value = serde_json::from_str(trimmed).map_err(|_| {
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
         format!(
             "豆包签到失败 (HTTP {}): 响应不是 JSON: {}",
             st.as_u16(),
             doubao_crop_text(trimmed, 160)
         )
     })?;
-    if !body.is_object() {
+    if !parsed.is_object() {
         return Err(format!(
             "豆包签到失败 (HTTP {}): 响应 JSON 不是对象: {}",
             st.as_u16(),
-            doubao_body_summary(&body)
+            doubao_body_summary(&parsed)
         ));
     }
-    Ok(json!({ "status": st.as_u16(), "body": body }))
+    Ok((st.as_u16(), parsed))
+}
+
+/// v0.2.679：豆包每日签到（旧 `landing/checkin` 已废弃）：
+/// 1) `v3/detail/` 查 `daily_signin` 今日状态，已签直接返回 `already` 文案；
+/// 2) `item/reward/claim/` 领取（`campaign_item_code=daily_signin`），检查 `biz_error` 码；
+/// 3) 复查 `v3/detail/`，只有 `checked_in_today` 翻 `true` 才算成功。
+pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Value, String> {
+    let cookie = doubao_cookie_norm(cookie_str)?;
+    let (_, detail1) = doubao_campaign_post(
+        client,
+        &cookie,
+        DOUBAO_CHECKIN_DETAIL_PATH,
+        &doubao_detail_body(),
+    )
+    .await?;
+    if !doubao_outer_code_ok(&detail1) {
+        return Ok(json!({ "status": 200, "body": detail1, "step": "detail" }));
+    }
+    if doubao_detail_checked_today(&detail1) == Some(true) {
+        return Ok(json!({
+            "status": 200,
+            "body": { "code": 0, "msg": "今日已签到" },
+            "step": "detail",
+            "detail": detail1,
+        }));
+    }
+    let (_, claim) = doubao_campaign_post(
+        client,
+        &cookie,
+        DOUBAO_CHECKIN_CLAIM_PATH,
+        &doubao_claim_body(),
+    )
+    .await?;
+    if !doubao_outer_code_ok(&claim) {
+        return Ok(json!({ "status": 200, "body": claim, "step": "claim" }));
+    }
+    if !doubao_claim_biz_ok(&claim) {
+        let msg = doubao_claim_biz_msg(&claim);
+        return Ok(json!({
+            "status": 200,
+            "body": { "code": 0, "msg": msg },
+            "step": "claim",
+            "claim": claim,
+        }));
+    }
+    let (_, detail2) = doubao_campaign_post(
+        client,
+        &cookie,
+        DOUBAO_CHECKIN_DETAIL_PATH,
+        &doubao_detail_body(),
+    )
+    .await?;
+    if doubao_outer_code_ok(&detail2) && doubao_detail_checked_today(&detail2) == Some(true) {
+        return Ok(json!({
+            "status": 200,
+            "body": { "code": 0, "msg": "签到成功" },
+            "step": "claim",
+            "detail": detail2,
+            "claim": claim,
+        }));
+    }
+    Ok(json!({
+        "status": 200,
+        "body": { "code": 0, "msg": "豆包签到失败：领取后复查详情未显示今日已签到" },
+        "step": "verify",
+        "detail": detail2,
+        "claim": claim,
+    }))
 }
 
 /// CodeArts 账密/OAuth 凭证与 Qoder 免费/OpenAI-compat 转发助手共用小工具。
@@ -3864,13 +4123,29 @@ mod qoder_err_tests {
 
     #[test]
     fn v678_doubao_checkin_body_headers_and_cookie_expiry() {
-        let body = doubao_checkin_body();
-        assert_eq!(body["aid"], 497858);
-        assert_eq!(body["real_aid"], 497858);
-        assert_eq!(body["device_platform"], "web");
-        assert_eq!(body["version_code"], "20800");
-        assert_eq!(body["samantha_web"], 1);
-        assert_eq!(body["use_olympus_account"], 1);
+        // v0.2.679：旧 landing/checkin 请求体已替换为详情/领取两步请求体。
+        let detail = doubao_detail_body();
+        assert_eq!(detail["campaign_group_code"], "pc_incentive_task_mvp_v3");
+        let claim = doubao_claim_body();
+        assert_eq!(claim["task_id"], "");
+        assert_eq!(claim["campaign_group_code"], "pc_incentive_task_mvp_v3");
+        assert_eq!(claim["campaign_item_code"], "daily_signin");
+        assert!(claim.get("campaign_code").is_none());
+        assert!(DOUBAO_CAMPAIGN_QUERY.contains("doubao_device_platform=web"));
+        assert!(DOUBAO_CAMPAIGN_QUERY.contains("aid=497858"));
+        assert!(DOUBAO_CAMPAIGN_QUERY.contains("device_platform=web"));
+        assert!(DOUBAO_CHECKIN_DETAIL_PATH.ends_with("/v3/detail/"));
+        assert!(DOUBAO_CHECKIN_CLAIM_PATH.ends_with("/item/reward/claim/"));
+        let chs = doubao_campaign_headers("sessionid=abc");
+        let cua = chs
+            .iter()
+            .find(|(k, _)| *k == "User-Agent")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(cua.contains("SamanthaDoubaoWork/2.42.17"));
+        assert!(chs
+            .iter()
+            .any(|(k, v)| *k == "Referer" && v == "https://www.doubao.com/chat/"));
 
         let hs = doubao_request_headers(
             "sessionid=abc; passport_csrf_token=csrf123",
@@ -3904,5 +4179,118 @@ mod qoder_err_tests {
             doubao_decrypt_cookie_value(b"plain-session", None).as_deref(),
             Some("plain-session")
         );
+    }
+
+    // ---------- v0.2.679：活动详情/领取响应解析（detail → claim → detail 复查） ----------
+    #[test]
+    fn v679_doubao_detail_checked_today_and_outer_code() {
+        // 外层 code：缺省、0、200、字符串 "0"/"200"/空串均成功；其它失败。
+        assert!(doubao_outer_code_ok(&json!({})));
+        assert!(doubao_outer_code_ok(&json!({"code": 0})));
+        assert!(doubao_outer_code_ok(&json!({"code": 200})));
+        assert!(doubao_outer_code_ok(&json!({"code": "0"})));
+        assert!(doubao_outer_code_ok(&json!({"code": " 200 "})));
+        assert!(doubao_outer_code_ok(&json!({"code": ""})));
+        assert!(!doubao_outer_code_ok(&json!({"code": 710012001})));
+        assert!(!doubao_outer_code_ok(&json!({"code": "710010202"})));
+        assert!(!doubao_outer_code_ok(&json!({"code": -1})));
+        assert!(doubao_outer_code_ok(&json!({"code": 0.0})));
+        assert!(!doubao_outer_code_ok(&json!({"code": 1.5})));
+
+        // daily_signin 未签：checked_in_today=false。
+        let not_yet = json!({"data": {"tasks": [
+            {"campaign_code": "other_task", "daily_checkin": {"checked_in_today": true}},
+            {"campaign_code": "daily_signin", "task_status": 1,
+             "daily_checkin": {"checked_in_today": false}}
+        ]}});
+        assert_eq!(doubao_detail_checked_today(&not_yet), Some(false));
+
+        // 已签：checked_in_today=true 优先于 task_status。
+        let done = json!({"data": {"tasks": [
+            {"task_kind": "daily_signin", "task_status": 1,
+             "daily_checkin": {"checked_in_today": true}}
+        ]}});
+        assert_eq!(doubao_detail_checked_today(&done), Some(true));
+
+        // 无 daily_checkin 字段时回落 task_status：3=已领取，其余未签。
+        let st3 = json!({"data": {"tasks": [
+            {"campaign_item_code": "daily_signin", "task_status": 3}
+        ]}});
+        assert_eq!(doubao_detail_checked_today(&st3), Some(true));
+        let st1 = json!({"data": {"tasks": [
+            {"item_code": "daily_signin", "task_status": 1}
+        ]}});
+        assert_eq!(doubao_detail_checked_today(&st1), Some(false));
+        let st_none = json!({"data": {"tasks": [
+            {"campaign_code": "daily_signin"}
+        ]}});
+        assert_eq!(doubao_detail_checked_today(&st_none), Some(false));
+
+        // 缺 tasks / 非数组 / 没有 daily_signin 任务 → None（不误判已签）。
+        assert_eq!(doubao_detail_checked_today(&json!({})), None);
+        assert_eq!(doubao_detail_checked_today(&json!({"data": {}})), None);
+        assert_eq!(
+            doubao_detail_checked_today(&json!({"data": {"tasks": {}}})),
+            None
+        );
+        assert_eq!(
+            doubao_detail_checked_today(&json!({"data": {"tasks": [
+                {"campaign_code": "other", "task_status": 3}
+            ]}})),
+            None
+        );
+    }
+
+    #[test]
+    fn v679_doubao_claim_biz_code_ok_and_msg() {
+        // 无 biz_error / biz_error.code 缺省 → 可继续复查（ok）。
+        assert_eq!(doubao_claim_biz_code(&json!({})), None);
+        assert_eq!(doubao_claim_biz_code(&json!({"data": {}})), None);
+        assert_eq!(doubao_claim_biz_code(&json!({"data": {"biz_error": {}}})), None);
+        assert!(doubao_claim_biz_ok(&json!({})));
+        assert!(doubao_claim_biz_ok(&json!({"data": {"biz_error": {}}})));
+
+        // 前端成功码表 0/4/6（数字与字符串都要识别）。
+        for c in [0, 4, 6] {
+            let v = json!({"data": {"biz_error": {"code": c, "msg": "ok"}}});
+            assert_eq!(doubao_claim_biz_code(&v).as_deref(), Some(c.to_string().as_str()));
+            assert!(doubao_claim_biz_ok(&v), "code={c}");
+        }
+        for c in ["0", "4", " 6 "] {
+            let v = json!({"data": {"biz_error": {"code": c}}});
+            assert!(doubao_claim_biz_ok(&v), "code={c}");
+        }
+
+        // 非成功码：2（暂不符合）/3（确认中）/其它数字或字符串 → 失败。
+        for c in [2, 3, 5, 710010202] {
+            let v = json!({"data": {"biz_error": {"code": c}}});
+            assert!(!doubao_claim_biz_ok(&v), "code={c}");
+        }
+        for c in ["2", "3", "710010202", "ERR"] {
+            let v = json!({"data": {"biz_error": {"code": c}}});
+            assert!(!doubao_claim_biz_ok(&v), "code={c}");
+        }
+        // bizError 驼峰 / 顶层 biz_error 兼容。
+        assert_eq!(
+            doubao_claim_biz_code(&json!({"data": {"bizError": {"code": 4}}})).as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            doubao_claim_biz_code(&json!({"biz_error": {"code": "2"}})).as_deref(),
+            Some("2")
+        );
+
+        // 文案：带 msg 附码；缺 msg 给兜底文案；空白 msg 也走兜底。
+        let with_msg = json!({"data": {"biz_error": {"code": 2, "msg": " 今日奖励已领完 "}}});
+        let m = doubao_claim_biz_msg(&with_msg);
+        assert!(m.contains("biz_error=2"), "{m}");
+        assert!(m.contains("今日奖励已领完"), "{m}");
+        let no_msg = json!({"data": {"biz_error": {"code": 3}}});
+        let m2 = doubao_claim_biz_msg(&no_msg);
+        assert!(m2.contains("biz_error=3"), "{m2}");
+        let blank_msg = json!({"data": {"biz_error": {"code": 5, "msg": "   "}}});
+        assert!(doubao_claim_biz_msg(&blank_msg).contains("biz_error=5"));
+        let no_code = json!({});
+        assert!(doubao_claim_biz_msg(&no_code).contains("biz_error=unknown"));
     }
 }

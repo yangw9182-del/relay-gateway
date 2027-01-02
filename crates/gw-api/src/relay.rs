@@ -304,6 +304,30 @@ fn v601_retry_after_until(now_ms: u64, secs: u64) -> u64 {
     now_ms.saturating_add(secs.min(3600).saturating_mul(1000))
 }
 
+/// v0.2.679：上游 `Retry-After` 是否写入硬冷却 `cool_until`。
+/// 8787 口径：普通 429 不使用 Retry-After；尤其主力/锁组/节流组（入口或 `main=true`、
+/// `pin_group`、`pace_acct`）的 429 已由 `picker::report_fail_msg` 压到 2s 账号短冷却，
+/// 不能再被 Retry-After 拉成硬冷却。其它错误（NoBalance/Upstream/Net 及普通组 429）
+/// 维持原行为，不影响 401/额度/其它硬冷却。
+fn v679_retry_after_extends_cool(
+    kind: ErrKind,
+    short_rate: bool,
+    secs: Option<u64>,
+) -> Option<u64> {
+    let secs = secs?;
+    if kind == ErrKind::Rate && short_rate {
+        return None;
+    }
+    if matches!(
+        kind,
+        ErrKind::Rate | ErrKind::NoBalance | ErrKind::Upstream | ErrKind::Net
+    ) {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
 /// v0.2.602：流式首字节超时（`first_byte_timeout`）秒数的首字回落计算：
 /// `ttft_fallback_secs == 0` 回落 20 秒，否则取 `min(20)`（即 1..=19 原值、`>= 20` 含 `u64::MAX`
 /// 封顶 20）。与旧内联式 `if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }`
@@ -4053,21 +4077,19 @@ pub async fn relay_any(
                     }
                     // 上游显式给了 Retry-After：以它为准延长冷却（上限 1 小时），
                     // 避免按固定 RATE_COOL(15s) 提前再打一次，白烧配额与 CPU。
-                    if let Some(secs) = retry_after {
-                        if matches!(
-                            kind,
-                            ErrKind::Rate | ErrKind::NoBalance | ErrKind::Upstream | ErrKind::Net
-                        ) {
-                            let st = ctx.state.acct(&picked.gid, &picked.acct_name);
-                            // v0.2.601：截止毫秒走纯函数 v601_retry_after_until（饱和加，逐位一致）。
-                            let until = v601_retry_after_until(
-                                gw_runtime::state::now_millis(),
-                                secs,
-                            );
-                            let cur = st.cool_until.load(Ordering::Relaxed);
-                            if until > cur {
-                                st.cool_until.store(until, Ordering::Relaxed);
-                            }
+                    // v0.2.679：主力/锁组/节流组的普通 429 保留 2s 短冷却，不被 Retry-After 覆盖。
+                    let short_rate = matches!(kind, ErrKind::Rate)
+                        && (picked.pace || picked.is_main || picked.pin_group);
+                    if let Some(secs) =
+                        v679_retry_after_extends_cool(kind, short_rate, retry_after)
+                    {
+                        let st = ctx.state.acct(&picked.gid, &picked.acct_name);
+                        // v0.2.601：截止毫秒走纯函数 v601_retry_after_until（饱和加，逐位一致）。
+                        let until =
+                            v601_retry_after_until(gw_runtime::state::now_millis(), secs);
+                        let cur = st.cool_until.load(Ordering::Relaxed);
+                        if until > cur {
+                            st.cool_until.store(until, Ordering::Relaxed);
                         }
                     }
                     ctx.hist.record(&picked.gid, &ctxp.model, false);
@@ -9186,5 +9208,36 @@ mod tests {
         assert_eq!(v677_terminal_error(ErrKind::Auth, 1, "m").0, StatusCode::UNAUTHORIZED);
         assert_eq!(v677_terminal_error(ErrKind::NoBalance, 1, "m").0, StatusCode::PAYMENT_REQUIRED);
         assert_eq!(v677_terminal_error(ErrKind::Refusal, 1, "m").0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // ---------- v0.2.679：Retry-After 不覆盖主力/锁组/节流组 429 的 2s 短冷却 ----------
+    #[test]
+    fn v679_retry_after_skips_short_rate_but_keeps_other_hard_cools() {
+        use super::v679_retry_after_extends_cool;
+        // 主力/锁组/节流组普通 429：不吃 Retry-After。
+        assert_eq!(
+            v679_retry_after_extends_cool(ErrKind::Rate, true, Some(120)),
+            None
+        );
+        // 普通组 429：维持原有 Retry-After 延长硬冷却行为。
+        assert_eq!(
+            v679_retry_after_extends_cool(ErrKind::Rate, false, Some(120)),
+            Some(120)
+        );
+        // 非 429：额度/上游/网络保持原行为；401/模型/客户端等本来就不写。
+        for k in [ErrKind::NoBalance, ErrKind::Upstream, ErrKind::Net] {
+            assert_eq!(v679_retry_after_extends_cool(k, true, Some(60)), Some(60));
+            assert_eq!(v679_retry_after_extends_cool(k, true, None), None);
+        }
+        for k in [
+            ErrKind::Auth,
+            ErrKind::Model,
+            ErrKind::Client,
+            ErrKind::Refusal,
+            ErrKind::FakeSuccess,
+        ] {
+            assert_eq!(v679_retry_after_extends_cool(k, true, Some(60)), None);
+            assert_eq!(v679_retry_after_extends_cool(k, false, Some(60)), None);
+        }
     }
 }

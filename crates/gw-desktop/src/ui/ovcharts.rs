@@ -16069,6 +16069,12 @@ pub struct V676Row {
     pub last_ok: Option<bool>,
     pub last_ms: Option<f64>,
     pub last_ts: Option<i64>,
+    /// v0.2.678：连续失败次数（来自 stats.account_health；用于递增短冷却 / 退避展示）。
+    pub consec_fail: u32,
+    /// v0.2.678：限速剩余秒数（来自 stats.account_health.rate_left_s；与账号短冷却独立）。
+    pub rate_left_s: f64,
+    /// v0.2.678：连续 429 计数（来自 stats.account_health.rate_hits；驱动线性递增冷却）。
+    pub rate_hits: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16264,6 +16270,9 @@ fn v676_status_of(enabled: bool, cooling: bool, failed: bool) -> V676Status {
 pub fn v676_row_cool_text(row: &V676Row) -> String {
     if row.cool_left_s > 0.0 {
         v676_fmt_cooldown(row.cool_left_s)
+    } else if row.rate_left_s > 0.0 {
+        // v0.2.678：仅限速（无硬冷却）时单独展示限速剩余秒数，不冒充账号冷却。
+        format!("限{}", v676_fmt_cooldown(row.rate_left_s))
     } else if row.status == V676Status::Cooling {
         if row.cooled > 0 {
             format!("{} 号", row.cooled)
@@ -16300,6 +16309,16 @@ pub fn v676_row_latest_text(row: &V676Row) -> String {
             out.push_str(" · ");
         }
         out.push_str(&format!("成{ok}/败{fail}"));
+    }
+    // v0.2.678：连续失败 / 连续 429 时追加退避读数（递增短冷却可见）。
+    if row.consec_fail > 0 || row.rate_hits >= 2 {
+        if !out.is_empty() {
+            out.push_str(" · ");
+        }
+        out.push_str(&format!("连败{}", row.consec_fail));
+        if row.rate_hits >= 2 {
+            out.push_str(&format!(" 429×{}", row.rate_hits));
+        }
     }
     if out.is_empty() {
         if row.aggregate {
@@ -16485,6 +16504,9 @@ fn v676_push_group_rows(
                 last_ok,
                 last_ms,
                 last_ts,
+                consec_fail: 0,
+                rate_left_s: 0.0,
+                rate_hits: 0,
             });
             made += 1;
         }
@@ -16549,6 +16571,9 @@ fn v676_push_group_rows(
         last_ok: call.map(|c| c.ok),
         last_ms,
         last_ts: call.map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 }).filter(|t| *t > 0),
+        consec_fail: 0,
+        rate_left_s: 0.0,
+        rate_hits: 0,
     });
     *agg_mode = true;
 }
@@ -16636,6 +16661,9 @@ fn v676_push_reverse_provider(p: &Value, now_s: f64, calls: &[V676Call], out: &m
                 last_ok,
                 last_ms,
                 last_ts,
+                consec_fail: 0,
+                rate_left_s: 0.0,
+                rate_hits: 0,
             });
             made += 1;
         }
@@ -16676,6 +16704,9 @@ fn v676_push_reverse_provider(p: &Value, now_s: f64, calls: &[V676Call], out: &m
         last_ok: None,
         last_ms: None,
         last_ts: None,
+        consec_fail: 0,
+        rate_left_s: 0.0,
+        rate_hits: 0,
     });
 }
 
@@ -16729,6 +16760,9 @@ fn v676_push_reverse_flat(it: &Value, now_s: f64, calls: &[V676Call], out: &mut 
             .and_then(|c| c.ms)
             .or_else(|| v676_first_f64(it, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0)),
         last_ts: call.map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 }).filter(|t| *t > 0),
+        consec_fail: 0,
+        rate_left_s: 0.0,
+        rate_hits: 0,
     });
 }
 
@@ -16756,6 +16790,124 @@ fn v676_collect_reverse_doc(doc: &Value, now_s: f64, calls: &[V676Call], out: &m
             || doc.get("accts").map_or(false, |v| v.is_array()))
     {
         v676_push_reverse_provider(doc, now_s, calls, out);
+    }
+}
+
+/// v0.2.678：把 `/api/stats.account_health`（首页 `stats` lite 响应内已含，5s 刷新）合并进冷却面板快照。
+/// `scope=gateway` → 8787 分组分区，`scope=relay` → 反代账号分区；携带实时 `cool_left_s`（按
+/// `generated_ms` 快照年龄扣减）、`rate_left_s`、`consec_fail`、`pinned`（商汤置顶）。
+/// 与已有逐账号行（stats.groups accts / subs providers / accounts_cooled）按 (分区, 组, 账号) 去重，
+/// 不覆盖更详细的数据源。纯逻辑、无副作用；调用点：v676_extract_accounts。
+fn v676_apply_account_health(
+    stats: &Value,
+    calls: &[V676Call],
+    now_s: f64,
+    snap: &mut V676Snapshot,
+) {
+    let Some(ah) = stats.get("account_health") else {
+        return;
+    };
+    let Some(arr) = ah.get("accounts").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let snap_s = v676_first_f64(ah, &["generated_ms", "ts"])
+        .and_then(v676_epoch_secs)
+        .or_else(|| v676_first_f64(stats, &["ts", "now"]).and_then(v676_epoch_secs));
+    for a in arr {
+        if !a.is_object() {
+            continue;
+        }
+        let scope_raw = v676_first_str(a, &["scope"]).to_ascii_lowercase();
+        let is_relay = matches!(scope_raw.as_str(), "relay" | "reverse" | "sub" | "subs");
+        let gid = v676_first_str(a, &["gid", "group_id", "provider", "provider_id"]).to_string();
+        let provider = v676_first_str(a, &["provider"]).to_string();
+        let raw = v676_first_str(a, &["name", "label", "account"]).to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        let group_key = if gid.is_empty() {
+            if is_relay && !provider.is_empty() {
+                provider.clone()
+            } else {
+                continue;
+            }
+        } else {
+            gid.clone()
+        };
+        let group_name = if is_relay && !provider.is_empty() {
+            provider.clone()
+        } else {
+            group_key.clone()
+        };
+        // 去重：已有逐账号行（来源更详细）优先，仅补缺失账号。
+        let dup = if is_relay {
+            snap.reverse
+                .iter()
+                .any(|r| !r.aggregate && r.group_id == group_key && r.account_raw == raw)
+        } else {
+            snap.groups
+                .iter()
+                .any(|r| !r.aggregate && r.group_id == group_key && r.account_raw == raw)
+        };
+        if dup {
+            continue;
+        }
+        let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let cool_raw = v676_first_f64(a, &["cool_left_s", "cool_left"]).unwrap_or(0.0);
+        let rate_raw = v676_first_f64(a, &["rate_left_s", "rate_left"]).unwrap_or(0.0);
+        let cool = v676_sanitize_secs(v676_effective_cool(cool_raw, snap_s, now_s));
+        let rate_left = v676_sanitize_secs(v676_effective_cool(rate_raw, snap_s, now_s));
+        let consec_fail = v676_json_u64(a.get("consec_fail")).unwrap_or(0).min(u32::MAX as u64) as u32;
+        let rate_hits = v676_json_u64(a.get("rate_hits")).unwrap_or(0).min(u32::MAX as u64) as u32;
+        let failed_flag = a.get("needs_relogin").and_then(|v| v.as_bool()).unwrap_or(false)
+            || a.get("failed").and_then(|v| v.as_bool()).unwrap_or(false)
+            || a
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "failed" | "error" | "dead"))
+                .unwrap_or(false);
+        let cooling = cool > 0.0 || rate_left > 0.0;
+        let status = v676_status_of(enabled, cooling, failed_flag);
+        let call = v676_latest_call(calls, &group_key, &raw, "", false);
+        let pinned = a.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false)
+            || v676_is_sensenova_text(&group_key)
+            || v676_is_sensenova_text(&group_name)
+            || v676_is_sensenova_text(&provider)
+            || v676_is_sensenova_text(&raw);
+        let disp = v676_mask_account(&raw);
+        let last_ms = call
+            .and_then(|c| c.ms)
+            .or_else(|| v676_first_f64(a, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0));
+        let row = V676Row {
+            section: if is_relay { V676Section::Reverse } else { V676Section::Groups8787 },
+            group_id: group_key,
+            group_name,
+            account: disp,
+            account_raw: raw,
+            pinned,
+            aggregate: false,
+            status,
+            cool_left_s: cool,
+            cooled: if status == V676Status::Cooling { 1 } else { 0 },
+            accounts: 1,
+            enabled_accounts: if enabled { 1 } else { 0 },
+            alive_accounts: if enabled && status == V676Status::Available { 1 } else { 0 },
+            ok_count: v676_json_u64(a.get("ok").or_else(|| a.get("ok_count"))),
+            fail_count: v676_json_u64(a.get("fail").or_else(|| a.get("fail_count"))),
+            last_ok: call.map(|c| c.ok),
+            last_ms,
+            last_ts: call
+                .map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 })
+                .filter(|t| *t > 0),
+            consec_fail,
+            rate_left_s: rate_left,
+            rate_hits,
+        };
+        if is_relay {
+            snap.reverse.push(row);
+        } else {
+            snap.groups.push(row);
+        }
     }
 }
 
@@ -16857,6 +17009,9 @@ pub fn v676_extract_accounts(
             }
         }
     }
+    // v0.2.678：/api/stats.account_health 是首页 lite stats 内的实时账号健康数据（gateway + relay
+    // 分池、商汤置顶、剩余冷却秒数），用于首页冷却面板的实时逐账号展示（无需额外请求）。
+    v676_apply_account_health(stats, &calls_parsed, now_s, &mut snap);
     v676_sort_rows(&mut snap.groups);
     v676_sort_rows(&mut snap.reverse);
     snap
@@ -16968,6 +17123,9 @@ pub fn v676_extract_with_accounts(
             last_ts: call
                 .map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 })
                 .filter(|t| *t > 0),
+            consec_fail: 0,
+            rate_left_s: 0.0,
+            rate_hits: 0,
         });
     }
     v676_sort_rows(&mut snap.groups);
@@ -17139,6 +17297,9 @@ mod v676_tests {
             last_ok: None,
             last_ms: None,
             last_ts: None,
+            consec_fail: 0,
+            rate_left_s: 0.0,
+            rate_hits: 0,
         };
         let mut rows = vec![
             mk("z", "a", false, V676Status::Available, 0.0),
@@ -17527,6 +17688,106 @@ mod v676_tests {
         let absolute = abs.groups.iter().find(|r| r.account_raw == "绝对号").unwrap();
         assert!((absolute.cool_left_s - 3.0).abs() < 1e-9);
         assert_eq!(v676_row_cool_text(absolute), "3s");
+    }
+
+    #[test]
+    fn v676_extract_account_health_realtime_dual_scope() {
+        // v0.2.678：/api/stats?lite=1 的 account_health → 8787 分组 / 反代分区独立展示，
+        // 快照扣减、商汤置顶、0.1s 短冷却、限速读数、连败 / 429 退避、去重。
+        let stats = json!({
+            "ts": 1_700_000_000_000i64, // ms 级快照时间（1_700_000_000.0s）
+            "account_health": {
+                "generated_ms": 1_700_000_000_000i64,
+                "accounts": [
+                    {
+                        "scope": "gateway", "gid": "sensenova", "provider": "",
+                        "name": "16794088915 hreeege", "enabled": true,
+                        "ok": 1, "fail": 4, "last_ms": 956, "consec_fail": 2,
+                        "cool_left_s": 1.8, "rate_left_s": 0, "rate_hits": 3,
+                        "cooling": true, "needs_relogin": false, "pinned": true
+                    },
+                    {
+                        "scope": "gateway", "gid": "normal_g", "provider": "",
+                        "name": "alice@example.com", "enabled": true,
+                        "ok": 0, "fail": 0, "cool_left_s": 0, "rate_left_s": 0.7,
+                        "rate_hits": 1, "cooling": true, "pinned": false
+                    },
+                    {
+                        "scope": "gateway", "gid": "normal_g", "provider": "",
+                        "name": "dup_acct", "enabled": true, "cool_left_s": 9.0, "pinned": false
+                    },
+                    {
+                        "scope": "relay", "gid": "trae", "provider": "trae",
+                        "name": "Trae 妈 6400", "enabled": true, "ok": 4, "fail": 58,
+                        "needs_relogin": true, "cooling": false, "pinned": false
+                    },
+                    {
+                        "scope": "relay", "gid": "sensenova", "provider": "sensenova",
+                        "name": "sensenova-relay", "enabled": true,
+                        "cool_left_s": 0.35, "pinned": true
+                    }
+                ]
+            }
+        });
+        let groups = vec![json!({
+            "id": "normal_g", "name": "普通组", "enabled": true,
+            "accts": [{"name": "dup_acct", "enabled": true, "cool_left_s": 9.0}]
+        })];
+        let calls = vec![json!({
+            "gid": "sensenova", "account": "16794088915 hreeege", "ok": false, "ms": 956.0, "ts": 99
+        })];
+        // 快照 1_700_000_000.0s，现在 1_700_000_000.5s：1.8 → 1.3s；0.7 → 0.2s；0.35 → 0.0（已过期）。
+        let snap =
+            v676_extract_with_accounts(&groups, &stats, &calls, None, None, None, 1_700_000_000.5);
+        // 商汤置顶最前，其余置顶 relay 冷却中，再按状态排序。
+        assert!(snap.groups[0].pinned);
+        assert_eq!(snap.groups[0].group_id, "sensenova");
+        assert_eq!(snap.groups[0].section, V676Section::Groups8787);
+        assert_eq!(snap.groups[0].status, V676Status::Cooling);
+        assert!((snap.groups[0].cool_left_s - 1.3).abs() < 1e-9);
+        assert_eq!(v676_row_cool_text(&snap.groups[0]), "1.3s");
+        assert_eq!(snap.groups[0].consec_fail, 2);
+        assert_eq!(snap.groups[0].rate_hits, 3);
+        assert_eq!(snap.groups[0].last_ok, Some(false));
+        assert_eq!(snap.groups[0].last_ms, Some(956.0));
+        let latest = v676_row_latest_text(&snap.groups[0]);
+        assert!(latest.contains("最近失败"));
+        assert!(latest.contains("连败2") && latest.contains("429×3"));
+        // 限速但无硬冷却：仍为 Cooling，冷却列显示「限0.2s」。
+        let alice = snap
+            .groups
+            .iter()
+            .find(|r| !r.aggregate && r.account_raw == "alice@example.com")
+            .unwrap();
+        assert_eq!(alice.status, V676Status::Cooling);
+        assert_eq!(alice.cool_left_s, 0.0);
+        assert!((alice.rate_left_s - 0.2).abs() < 1e-9);
+        assert_eq!(v676_row_cool_text(alice), "限0.2s");
+        // 已有逐账号行去重：dup_acct 仅出现一次（保留 groups 源）。
+        let dup_hits = snap
+            .groups
+            .iter()
+            .filter(|r| !r.aggregate && r.account_raw == "dup_acct")
+            .count();
+        assert_eq!(dup_hits, 1);
+        // 反代分区独立：不混入 8787 groups；trae 需重登 → Failed；sensenova relay 置顶且冷却已过期。
+        assert!(snap.groups.iter().all(|r| r.section == V676Section::Groups8787));
+        assert_eq!(snap.reverse.len(), 2);
+        assert!(snap.reverse.iter().all(|r| r.section == V676Section::Reverse));
+        assert!(snap.reverse[0].pinned);
+        assert_eq!(snap.reverse[0].group_id, "sensenova");
+        assert_eq!(snap.reverse[0].status, V676Status::Available);
+        let trae = snap.reverse.iter().find(|r| r.account_raw == "Trae 妈 6400").unwrap();
+        assert_eq!(trae.status, V676Status::Failed);
+        assert_eq!(trae.group_name, "trae");
+        assert_eq!(trae.ok_count, Some(4));
+        assert_eq!(trae.fail_count, Some(58));
+        assert!(v676_row_latest_text(trae).contains("成4/败58"));
+        // 无 account_health / 畸形结构安全。
+        let plain = v676_extract_accounts(&[], &json!({"account_health": {"accounts": "bad"}}), &[], None, 1.0);
+        assert!(plain.groups.is_empty() && plain.reverse.is_empty());
+        let noarr = v676_extract_accounts(&[], &json!({"account_health": {}}), &[], None, 1.0);
+        assert!(noarr.groups.is_empty() && noarr.reverse.is_empty());
     }
 
     #[test]

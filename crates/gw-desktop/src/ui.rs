@@ -137,6 +137,15 @@ mod ovcharts;
 mod ovcmd;
 mod ovmods;
 mod ovpanels;
+// v0.2.679：hubmods 独立模块库（核心 KPI / 统计图表 / 账号冷却签到调用），首屏核心速览直接复用。
+#[allow(dead_code)]
+mod hubmods_core;
+#[allow(dead_code)]
+mod hubmods_stats;
+#[allow(dead_code)]
+mod hubmods_accounts;
+#[allow(dead_code)]
+mod perf_guard;
 use ov::OvDrag;
 use crate::dash;
 
@@ -445,6 +454,13 @@ pub struct NativeApp {
     // —— §4.439 积木总览 / 动效 / 命令面板 ——
     dash: dash::Dash,
     motion: dash::Motion,
+    // —— v0.2.679 首页自选模块库（本地持久化 overview_modules.json）——
+    ovmods: OvModState,
+    ovmods_manage: bool,
+    /// v0.2.679：模块库派生快照缓存版本（缓存响应更新时递增，避免每帧解析大 JSON）。
+    ovmods_ver: u64,
+    /// v0.2.679：模块库派生快照 + 已构建模块模型缓存（仅数据版本变化时重建）。
+    ovm_memo: Option<OvMemo>,
     cmd_open: bool,
     cmd_query: String,
     cmd_sel: usize,
@@ -644,6 +660,10 @@ impl NativeApp {
             grads,
             dash: dash0,
             motion: motion0,
+            ovmods: ovmods_load_state(),
+            ovmods_manage: false,
+            ovmods_ver: 0,
+            ovm_memo: None,
             cmd_open: false,
             cmd_query: String::new(),
             cmd_sel: 0,
@@ -838,9 +858,9 @@ impl NativeApp {
                 // v0.2.678：首页最近调用 / 签到概览补独立只读数据 `/api/checkin/usage`：
                 // `today_calls`（8787 网关 vs 反代今日调用分池统计）、`checkin_today.relay`（反代今日签到，
                 // 独立于站点签到概览）。
-                if d.has("calls") || d.has("checkinCal") {
-                    v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 15.0));
-                }
+                // v0.2.679：首页自选模块库固定复用该快照（含 usage_today / 今日调用 / 签到 / 账号健康），
+                // 只拉一次、各模块共享，不按模块数量发额外请求。
+                v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 15.0));
             }
             View::Logs => {
                 v.push(("logs_calls".into(), p, 4.0));
@@ -934,6 +954,8 @@ impl NativeApp {
                     // v0.2.666：账号过期 / needs_relogin 首次出现时主动 toast 提醒（按账号 id 记录已提醒集合）。
                     self.note_relogin_reminders(&key, &v, now);
                     self.cache.insert(key.clone(), v);
+                    // v0.2.679：缓存响应更新 → 递增模块库快照版本（下一帧按需重建派生快照与模型）。
+                    self.ovmods_ver = self.ovmods_ver.wrapping_add(1);
                     self.at.insert(key.clone(), now);
                     self.fail_at.remove(&key);
                 }
@@ -2945,7 +2967,11 @@ impl eframe::App for NativeApp {
                             ui.ctx().request_repaint();
                         }
                         match self.view {
-                            View::Overview => self.view_overview(ui, &col),
+                            View::Overview => {
+                                self.view_overview_modules(ui, &col);
+                                ui.add_space(10.0);
+                                self.view_overview(ui, &col);
+                            }
                             View::Groups => self.view_groups(ui, &col),
                             View::Accounts => self.view_accounts(ui, &col),
                             View::Subscriptions => self.view_subs(ui, &col),
@@ -5257,7 +5283,8 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     }
                     ui.add_space(4.0);
                     ui.label(RichText::new("加载中…").size(11.8).color(col.muted));
-                    ui.ctx().request_repaint();
+                    // v0.2.679：加载骨架不再每帧 60fps 重绘，节流到 120ms，显著降低失败/加载态的 CPU 占用。
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                 } else {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
                     let ic_c = ir.center();
@@ -7945,14 +7972,15 @@ impl NativeApp {
             let mut form = self.sub_token.clone();
             let mut save = false;
             let mut cancel = false;
+            let is_doubao = pid == "doubao";
             card(ui, col, |ui| {
                 ui.horizontal(|ui| {
                     // v0.2.392：标题刻度 + Token 胶囊，与提供商卡片同一视觉语言
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                     ui.painter().rect_filled(tk, CornerRadius::same(1), col.accent);
-                    ui.label(RichText::new(format!("导入 {pname} 凭证")).size(13.5).strong().color(col.ink));
-                    pill(ui, col, "手动 Token", col.info());
+                    ui.label(RichText::new(format!("导入 {pname} {}", if is_doubao { "Cookie" } else { "凭证" })).size(13.5).strong().color(col.ink));
+                    pill(ui, col, if is_doubao { "粘贴 Cookie" } else { "手动 Token" }, col.info());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let b_cancel = btn_ghost(ui, col, "取消")
                             .on_hover_text("关闭手动 Token 导入表单（已填写内容将被丢弃）");
@@ -7962,51 +7990,85 @@ impl NativeApp {
                     });
                 });
                 ui.add_space(6.0);
-                egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
-                    // v0.2.505：表单行标签补强调色刻度（带柔光晕），与卡片标题 / 路由选项行标签统一。
-                    let fl = |ui: &mut Ui, t: &str| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (ftk, _) = ui.allocate_exact_size(Vec2::new(2.5, 10.0), Sense::hover());
-                            pt::glow(ui.painter(), ftk, 1, col.accent, v641_stroke_mid_a(col.dark), 4);
-                            ui.painter().rect_filled(ftk, CornerRadius::same(1), pt::a(col.accent, 0.74));
-                            ui.label(RichText::new(t).size(11.6).strong().color(pt::mix(col.muted, col.ink, 0.16)));
-                        });
-                    };
-                    fl(ui, "账号备注名");
-                    text_input(ui, col, &mut form.label, "账号备注名（如 主号 / 团队号）", 340.0, 28.0, false, 12.0);
-                    ui.end_row();
-                    fl(ui, "user_id");
-                    text_input(ui, col, &mut form.user_id, "可选", 340.0, 28.0, false, 12.0);
-                    ui.end_row();
-                    fl(ui, "enterprise_id");
-                    text_input(ui, col, &mut form.enterprise_id, "可选（企业号）", 340.0, 28.0, false, 12.0);
-                    ui.end_row();
-                    fl(ui, "domain");
-                    text_input(ui, col, &mut form.domain, "可选（私有化域名）", 340.0, 28.0, false, 12.0);
-                    ui.end_row();
-                    fl(ui, "project_id");
-                    text_input(ui, col, &mut form.project_id, "可选", 340.0, 28.0, false, 12.0);
-                    ui.end_row();
-                    fl(ui, "base_url_override");
-                    text_input(ui, col, &mut form.base_url_override, "可选（自定义 API 基址）", 340.0, 28.0, false, 12.0);
-                    ui.end_row();
-                });
-                ui.add_space(6.0);
-                ui.label(RichText::new("access_token").size(11.6).strong().color(col.ink));
-                ui.label(RichText::new("必填").size(10.8).color(col.bad()));
-                text_area(ui, col, &mut form.access_token, "access_token / Cloud-IDE-JWT / sk-ant-oat...", 3, true, 11.5, false);
-                ui.add_space(4.0);
-                ui.label(RichText::new("refresh_token（可选，用于自动续期）").size(11.6).strong().color(col.muted));
-                text_input(ui, col, &mut form.refresh_token, "refresh_token（可选）", ui.available_width().max(300.0), 30.0, true, 11.5);
+                if is_doubao {
+                    // v0.2.679：豆包仅支持粘贴 Cookie 登录（POST /api/subs/doubao/login），不再要求无效的 access_token。
+                    egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                        let fl = |ui: &mut Ui, t: &str| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (ftk, _) = ui.allocate_exact_size(Vec2::new(2.5, 10.0), Sense::hover());
+                                pt::glow(ui.painter(), ftk, 1, col.accent, v641_stroke_mid_a(col.dark), 4);
+                                ui.painter().rect_filled(ftk, CornerRadius::same(1), pt::a(col.accent, 0.74));
+                                ui.label(RichText::new(t).size(11.6).strong().color(pt::mix(col.muted, col.ink, 0.16)));
+                            });
+                        };
+                        fl(ui, "账号备注名");
+                        text_input(ui, col, &mut form.label, "账号备注名（如 主号 / 团队号）", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                        fl(ui, "user_id");
+                        text_input(ui, col, &mut form.user_id, "可选", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cookie").size(11.6).strong().color(col.ink));
+                        ui.label(RichText::new("必填").size(10.8).color(col.bad()));
+                    });
+                    text_area(ui, col, &mut form.access_token, "sessionid=...; sid_guard=...（支持从请求头直接复制，或带 Set-Cookie 前缀）", 3, true, 11.5, false);
+                    ui.add_space(3.0);
+                    ui.label(RichText::new("从已登录豆包的浏览器开发者工具 → 请求头 Cookie 复制完整值；本机 Chromium v10/v11 Cookie 也可用「一键本机导入」。v20 App-Bound 加密 Cookie 无法自动解密，请手动复制 Cookie。").size(10.6).color(col.muted));
+                } else {
+                    egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                        // v0.2.505：表单行标签补强调色刻度（带柔光晕），与卡片标题 / 路由选项行标签统一。
+                        let fl = |ui: &mut Ui, t: &str| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (ftk, _) = ui.allocate_exact_size(Vec2::new(2.5, 10.0), Sense::hover());
+                                pt::glow(ui.painter(), ftk, 1, col.accent, v641_stroke_mid_a(col.dark), 4);
+                                ui.painter().rect_filled(ftk, CornerRadius::same(1), pt::a(col.accent, 0.74));
+                                ui.label(RichText::new(t).size(11.6).strong().color(pt::mix(col.muted, col.ink, 0.16)));
+                            });
+                        };
+                        fl(ui, "账号备注名");
+                        text_input(ui, col, &mut form.label, "账号备注名（如 主号 / 团队号）", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                        fl(ui, "user_id");
+                        text_input(ui, col, &mut form.user_id, "可选", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                        fl(ui, "enterprise_id");
+                        text_input(ui, col, &mut form.enterprise_id, "可选（企业号）", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                        fl(ui, "domain");
+                        text_input(ui, col, &mut form.domain, "可选（私有化域名）", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                        fl(ui, "project_id");
+                        text_input(ui, col, &mut form.project_id, "可选", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                        fl(ui, "base_url_override");
+                        text_input(ui, col, &mut form.base_url_override, "可选（自定义 API 基址）", 340.0, 28.0, false, 12.0);
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("access_token").size(11.6).strong().color(col.ink));
+                    ui.label(RichText::new("必填").size(10.8).color(col.bad()));
+                    text_area(ui, col, &mut form.access_token, "access_token / Cloud-IDE-JWT / sk-ant-oat...", 3, true, 11.5, false);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("refresh_token（可选，用于自动续期）").size(11.6).strong().color(col.muted));
+                    text_input(ui, col, &mut form.refresh_token, "refresh_token（可选）", ui.available_width().max(300.0), 30.0, true, 11.5);
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let can = !form.access_token.trim().is_empty();
-                    if btn_primary_enabled(ui, col, can, "保存并导入", "保存并导入：校验并导入该 access_token 为账号") {
+                    let (blabel, btip) = if is_doubao {
+                        ("校验并导入 Cookie", "校验并导入：调用豆包活动接口验证登录态，成功后保存为账号")
+                    } else {
+                        ("保存并导入", "保存并导入：校验并导入该 access_token 为账号")
+                    };
+                    if btn_primary_enabled(ui, col, can, blabel, btip) {
                         save = true;
                     }
                     if !can {
-                        ui.label(RichText::new("请先填写 access_token").size(11.4).color(col.muted));
+                        ui.label(RichText::new(if is_doubao { "请先粘贴 Cookie" } else { "请先填写 access_token" }).size(11.4).color(col.muted));
                     }
                 });
             });
@@ -8017,26 +8079,41 @@ impl NativeApp {
             } else if save {
                 let f = &self.sub_token;
                 let mut body = serde_json::Map::new();
-                for (k, v) in [
-                    ("access_token", &f.access_token),
-                    ("refresh_token", &f.refresh_token),
-                    ("label", &f.label),
-                    ("user_id", &f.user_id),
-                    ("enterprise_id", &f.enterprise_id),
-                    ("domain", &f.domain),
-                    ("project_id", &f.project_id),
-                    ("base_url_override", &f.base_url_override),
-                ] {
-                    let t = v.trim();
-                    if !t.is_empty() {
-                        body.insert(k.to_string(), Value::String(t.to_string()));
+                if is_doubao {
+                    body.insert("cookie".to_string(), Value::String(f.access_token.trim().to_string()));
+                    if !f.label.trim().is_empty() {
+                        body.insert("label".to_string(), Value::String(f.label.trim().to_string()));
                     }
+                    if !f.user_id.trim().is_empty() {
+                        body.insert("user_id".to_string(), Value::String(f.user_id.trim().to_string()));
+                    }
+                    ops.push((
+                        "/api/subs/doubao/login".to_string(),
+                        Some(Value::Object(body)),
+                        format!("已校验并导入 {pname} Cookie 账号"),
+                    ));
+                } else {
+                    for (k, v) in [
+                        ("access_token", &f.access_token),
+                        ("refresh_token", &f.refresh_token),
+                        ("label", &f.label),
+                        ("user_id", &f.user_id),
+                        ("enterprise_id", &f.enterprise_id),
+                        ("domain", &f.domain),
+                        ("project_id", &f.project_id),
+                        ("base_url_override", &f.base_url_override),
+                    ] {
+                        let t = v.trim();
+                        if !t.is_empty() {
+                            body.insert(k.to_string(), Value::String(t.to_string()));
+                        }
+                    }
+                    ops.push((
+                        format!("/api/subs/{}/import-token", enc(&pid)),
+                        Some(Value::Object(body)),
+                        format!("已导入并启用 {pname} 账号"),
+                    ));
                 }
-                ops.push((
-                    format!("/api/subs/{}/import-token", enc(&pid)),
-                    Some(Value::Object(body)),
-                    format!("已导入并启用 {pname} 账号"),
-                ));
                 self.sub_token_pkg = None;
                 self.sub_token = SubTokenForm::default();
             }
@@ -8348,8 +8425,12 @@ impl NativeApp {
                             logins.push((id.clone(), "device".to_string()));
                         }
                     }
-                    let b_manual = btn_small(ui, col, "手动导入 Token")
-                        .on_hover_text("手动粘贴 access_token / refresh_token 导入账号");
+                    let b_manual = btn_small(ui, col, if id == "doubao" { "粘贴 Cookie 导入" } else { "手动导入 Token" })
+                        .on_hover_text(if id == "doubao" {
+                            "粘贴豆包浏览器请求头中的 Cookie 导入账号（支持 sessionid / sessionid_ss / sid_guard）"
+                        } else {
+                            "手动粘贴 access_token / refresh_token 导入账号"
+                        });
                     if b_manual.clicked() {
                         token_sel = Some((id.clone(), name.clone()));
                     }
@@ -12091,6 +12172,72 @@ impl NativeApp {
                 self.target_in = t.to_string();
             }
         }
+        // v0.2.679：错误拦截开关提到设置页首屏显眼卡片（后端 settings.intercept_errors /
+        // POST /api/settings/intercept_errors 已完整提供）；保留本地配置回退仅用于旧后端响应缺失字段的情况。
+        let intercept_be = settings.get("intercept_errors").map(|v| v.is_boolean()).unwrap_or(false);
+        let local_id = egui::Id::new("v678_intercept_errors_local");
+        let mut intercept = if intercept_be {
+            jbool(&settings, "intercept_errors")
+        } else {
+            let cur = ui.ctx().data(|d| d.get_temp::<bool>(local_id));
+            match cur {
+                Some(v) => v,
+                None => {
+                    let v = v678_local_intercept(&self.config_path).unwrap_or(true);
+                    ui.ctx().data_mut(|d| d.insert_temp(local_id, v));
+                    v
+                }
+            }
+        };
+        card(ui, col, |ui| {
+            let sub = if settings_loaded {
+                "实时生效 · 持久化到网关配置（/api/settings/intercept_errors）"
+            } else {
+                "设置加载中…"
+            };
+            card_title(ui, col, "错误拦截（终端错误代码）", sub);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if toggle_tip(
+                    ui,
+                    col,
+                    &mut intercept,
+                    "拦截错误代码（错误响应拦截）",
+                    "拦截错误：命中终端错误时返回中性错误响应（429 / 401 / 402 / 422 / 503），对齐 8787；开启或关闭均立即写入网关配置并生效",
+                ) {
+                    if settings_loaded {
+                        ops.push((
+                            "/api/settings/intercept_errors".into(),
+                            Some(json!({"on": intercept})),
+                            if intercept { "已开启错误拦截".into() } else { "已关闭错误拦截".into() },
+                        ));
+                    } else {
+                        self.toast = Some(("设置加载中，暂不可切换错误拦截".into(), Instant::now()));
+                    }
+                }
+                pill_tip(
+                    ui,
+                    col,
+                    if intercept { "当前：已开启" } else { "当前：已关闭" },
+                    if intercept { col.ok() } else { col.muted },
+                    "stats.settings.intercept_errors：true = 终端错误按中性错误码拦截返回；false = 透传上游错误响应",
+                );
+                pill_tip(
+                    ui,
+                    col,
+                    "对齐 8787 中性错误码",
+                    col.info(),
+                    "终端错误映射：429 / 401 / 402 / 422 / 503，避免把上游站点原始错误暴露给客户端",
+                );
+            });
+            let desc = if settings_loaded {
+                "开启后：账号失效 / 无额度 / 限速 / 上游不可用等终端错误统一返回中性错误响应；关闭后：原始上游错误直接透传。"
+            } else {
+                "等待 /api/stats 返回后读取当前开关状态；加载完成前不会误写配置。"
+            };
+            ui.label(RichText::new(desc).size(11.0).color(col.muted));
+        });
+        ui.add_space(10.0);
         // 外观
         card(ui, col, |ui| {
             card_title(ui, col, "外观主题", &format!("{} 套高星开源配色，点击即切换并记住", theme::THEMES.len()));
@@ -12827,8 +12974,8 @@ impl NativeApp {
                     }
                 }
                 // v0.2.678：错误拦截开关（对齐 8787 的终端错误拦截）。后端 settings 已下发 boolean
-                // `intercept_errors` 时走既有设置接口保存；尚未提供时仅在本帧本地临时显示，不发请求、
-                // 不影响同页其它设置保存，并在开关下方明确标注。
+                // `intercept_errors`，走设置接口保存；v0.2.679 在设置页顶部新增同源显眼卡片，
+                // 此处保留原位置与既有 Id/tooltip，仅清理过时的「后端未提供」回退文案。
                 let intercept_be = settings.get("intercept_errors").map(|v| v.is_boolean()).unwrap_or(false);
                 let local_id = egui::Id::new("v678_intercept_errors_local");
                 let mut intercept = if intercept_be {
@@ -12838,7 +12985,7 @@ impl NativeApp {
                     match cur {
                         Some(v) => v,
                         None => {
-                            let v = v678_local_intercept(&self.config_path).unwrap_or(false);
+                            let v = v678_local_intercept(&self.config_path).unwrap_or(true);
                             ui.ctx().data_mut(|d| d.insert_temp(local_id, v));
                             v
                         }
@@ -12849,7 +12996,7 @@ impl NativeApp {
                     col,
                     &mut intercept,
                     "拦截错误（错误响应拦截）",
-                    "拦截错误：命中终端错误时返回中性错误响应（429/401/402/422/503），对齐 8787；后端未提供 intercept_errors 字段时读取本地配置 / 临时本地状态，不写配置、不影响其它设置保存",
+                    "拦截错误：命中终端错误时返回中性错误响应（429/401/402/422/503），对齐 8787；开启或关闭均立即写入网关配置并生效（/api/settings/intercept_errors）",
                 ) {
                     if settings_loaded {
                         if intercept_be {
@@ -12861,7 +13008,7 @@ impl NativeApp {
                         } else {
                             ui.ctx().data_mut(|d| d.insert_temp(local_id, intercept));
                             self.toast = Some((
-                                "后端尚未提供 intercept_errors：已本地临时显示（未持久化），不影响其它设置保存".into(),
+                                "后端响应缺少 intercept_errors，已本地临时显示（未持久化），不影响其它设置保存".into(),
                                 Instant::now(),
                             ));
                         }
@@ -12871,7 +13018,7 @@ impl NativeApp {
                 }
                 if settings_loaded && !intercept_be {
                     ui.label(
-                        RichText::new("本地配置回退：后端 settings 暂无 intercept_errors 字段，当前开关取本地配置（若有）或临时本地状态；切换仅本地显示、不写配置，不影响同页其它设置保存")
+                        RichText::new("兼容回退：当前 /api/stats 响应未携带 intercept_errors，开关暂取本地配置 / 临时状态；升级网关后自动改为实时读写配置")
                             .size(10.8)
                             .color(col.muted),
                     );
@@ -15136,6 +15283,5248 @@ fn v678_sub_ck_pending(enabled: i64, ok: i64, fail: i64, risk: i64) -> i64 {
         .saturating_add(fail.max(0))
         .saturating_add(risk.max(0));
     enabled.max(0).saturating_sub(done).max(0)
+}
+
+// =====================================================================
+// v0.2.679 首页自选模块库（可勾选 / 选尺寸 / 选形态 / 调顺序 / 持久化）
+// 设计要点：
+// - 只读现有缓存（stats / checkin_usage / series / checkin_status / groups_full / ov_calls），
+//   不新增接口请求；`checkin_usage` 在 wants() 中固定拉取一次、所有模块共享。
+// - 派生快照按 `ovmods_ver` 记忆化（仅后台响应更新时重建一次），模块展示模型按
+//   (数据版本, 总速率口径) 懒构建并缓存；帧内只读缓存字符串，避免每帧解析大 JSON / 重复格式化。
+// - 卡片使用精确矩形 + 裁剪子 UI：滚动视口外整行跳过（不构建模型、不布局、不绘制），
+//   无阴影模糊 / 无悬停缓动动画，不新增常驻 request_repaint。
+// =====================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OvModSize {
+    S,
+    M,
+    L,
+    Xl,
+}
+
+impl OvModSize {
+    fn id(self) -> &'static str {
+        match self {
+            OvModSize::S => "S",
+            OvModSize::M => "M",
+            OvModSize::L => "L",
+            OvModSize::Xl => "XL",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "S" => Some(OvModSize::S),
+            "M" => Some(OvModSize::M),
+            "L" => Some(OvModSize::L),
+            "XL" => Some(OvModSize::Xl),
+            _ => None,
+        }
+    }
+    fn span4(self) -> usize {
+        match self {
+            OvModSize::S => 1,
+            OvModSize::M => 2,
+            OvModSize::L => 3,
+            OvModSize::Xl => 4,
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            OvModSize::S => OvModSize::M,
+            OvModSize::M => OvModSize::L,
+            OvModSize::L => OvModSize::Xl,
+            OvModSize::Xl => OvModSize::S,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum OvModForm {
+    Readout,
+    Bars,
+    Ring,
+    Trend,
+    List,
+    Compare,
+    Grid,
+}
+
+impl OvModForm {
+    fn id(self) -> &'static str {
+        match self {
+            OvModForm::Readout => "readout",
+            OvModForm::Bars => "bars",
+            OvModForm::Ring => "ring",
+            OvModForm::Trend => "trend",
+            OvModForm::List => "list",
+            OvModForm::Compare => "compare",
+            OvModForm::Grid => "grid",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            OvModForm::Readout => "读数",
+            OvModForm::Bars => "条形",
+            OvModForm::Ring => "环形",
+            OvModForm::Trend => "趋势",
+            OvModForm::List => "清单",
+            OvModForm::Compare => "对比",
+            OvModForm::Grid => "网格",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "readout" => Some(OvModForm::Readout),
+            "bars" => Some(OvModForm::Bars),
+            "ring" => Some(OvModForm::Ring),
+            "trend" => Some(OvModForm::Trend),
+            "list" => Some(OvModForm::List),
+            "compare" => Some(OvModForm::Compare),
+            "grid" => Some(OvModForm::Grid),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OvModInst {
+    id: String,
+    size: OvModSize,
+    form: OvModForm,
+    on: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OvModState {
+    /// 总速率口径：0 合并（8787 + 反代）/ 1 仅 8787 / 2 仅反代
+    rate_scope: u8,
+    mods: Vec<OvModInst>,
+}
+
+#[derive(Clone, Copy)]
+struct OvModDef {
+    id: &'static str,
+    cat: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    forms: &'static [OvModForm],
+    def_form: OvModForm,
+    def_size: OvModSize,
+    def_on: bool,
+}
+
+const OV_MODS: &[OvModDef] = &[
+    // —— 核心 ——
+    OvModDef {
+        id: "total_rate",
+        cat: "核心",
+        title: "总速率",
+        desc: "今日每分钟请求速率，可切换 合并 / 仅 8787 / 仅反代 口径（独立持久化）",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Trend, OvModForm::Compare],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::Xl,
+        def_on: true,
+    },
+    OvModDef {
+        id: "merge_success",
+        cat: "核心",
+        title: "合并成功率",
+        desc: "8787 与反代成功/尝试合并重算（不混用单通道口径）",
+        forms: &[OvModForm::Ring, OvModForm::Readout, OvModForm::Bars],
+        def_form: OvModForm::Ring,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "total_calls",
+        cat: "核心",
+        title: "今日总请求",
+        desc: "8787 + 反代今日尝试总量、成功/失败与已过时长",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "attempt_rate",
+        cat: "核心",
+        title: "尝试成功率",
+        desc: "SLA 尝试级成功率（含重试），与 8787/反代最终成功率并列",
+        forms: &[OvModForm::Bars, OvModForm::Compare, OvModForm::Readout],
+        def_form: OvModForm::Bars,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    // —— 调用（8787 / 反代 独立统计）——
+    OvModDef {
+        id: "gw_calls",
+        cat: "调用",
+        title: "8787 网关今日调用",
+        desc: "8787 通道独立统计：成功 / 失败 / 成功率 / 速率 / 均耗时 / TTFT",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Compare, OvModForm::Grid],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: true,
+    },
+    OvModDef {
+        id: "relay_calls",
+        cat: "调用",
+        title: "反代今日调用",
+        desc: "反代通道独立统计：成功 / 失败 / 成功率 / 速率 / 均耗时 / TTFT",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Compare, OvModForm::Grid],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: true,
+    },
+    OvModDef {
+        id: "compare_calls",
+        cat: "调用",
+        title: "8787 vs 反代 并列",
+        desc: "双栏并列展示两个通道今日调用，各自独立口径不混算",
+        forms: &[OvModForm::Compare, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::Compare,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "gw_latency",
+        cat: "调用",
+        title: "8787 延迟 / TTFT",
+        desc: "8787 通道平均耗时、成功均耗时与流式首字延迟",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "relay_latency",
+        cat: "调用",
+        title: "反代延迟 / TTFT",
+        desc: "反代通道平均耗时、成功均耗时与流式首字延迟",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "latency_compare",
+        cat: "调用",
+        title: "延迟对比 8787 vs 反代",
+        desc: "两通道平均耗时 / 成功均耗时 / TTFT 并列对比",
+        forms: &[OvModForm::Compare, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Compare,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    // —— 签到 ——
+    OvModDef {
+        id: "rev_checkin",
+        cat: "签到",
+        title: "反代今日签到",
+        desc: "反代账号今日签到：成功 / 失败 / 风险跳过 / 待签 / 成功率",
+        forms: &[OvModForm::Readout, OvModForm::Ring, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: true,
+    },
+    OvModDef {
+        id: "site_checkin",
+        cat: "签到",
+        title: "站点今日签到",
+        desc: "普通站点签到：成功 / 失败 / 待签 / 成功率 / 今日入账",
+        forms: &[OvModForm::Readout, OvModForm::Ring, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: true,
+    },
+    OvModDef {
+        id: "checkin_compare",
+        cat: "签到",
+        title: "签到双通道对比",
+        desc: "普通站点签到 vs 反代签到 并列，独立口径不混算",
+        forms: &[OvModForm::Compare, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::Compare,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "checkin_failing",
+        cat: "签到",
+        title: "签到失败 / 待签诊断",
+        desc: "今日失败站点与待签数量、最近失败原因",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "checkin_income",
+        cat: "签到",
+        title: "签到今日入账",
+        desc: "今日签到入账与积分、余额概览",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    // —— 账号（实时冷却 / 健康）——
+    OvModDef {
+        id: "realtime_cool",
+        cat: "账号",
+        title: "账号实时冷却（商汤置顶）",
+        desc: "实时冷却/限速账号清单：商汤置顶、剩余秒数；主力/商汤 429 短冷却 2s，其余 15s×连续次数（封顶 300s）",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Grid, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::Xl,
+        def_on: true,
+    },
+    OvModDef {
+        id: "sensenova_cool",
+        cat: "账号",
+        title: "商汤账号专项",
+        desc: "商汤（sensenova / 日日新）账号冷却、失败与成功率，始终置顶",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "acct_health",
+        cat: "账号",
+        title: "账号健康分布",
+        desc: "账号总数、正常 / 冷却 / 限速 / 需重登 / 连续失败分布",
+        forms: &[OvModForm::Ring, OvModForm::Bars, OvModForm::Grid, OvModForm::Readout],
+        def_form: OvModForm::Ring,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "acct_scope",
+        cat: "账号",
+        title: "8787 vs 反代 账号分池",
+        desc: "8787 网关账号与反代账号数量、冷却、限速独立对比",
+        forms: &[OvModForm::Compare, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::Compare,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "acct_failing",
+        cat: "账号",
+        title: "异常账号 Top",
+        desc: "连续失败 / 需重登 / 冷却中的异常账号排行",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "acct_speed",
+        cat: "账号",
+        title: "账号并发与速度",
+        desc: "实时并发 inflight、速度系数与最近耗时",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    // —— 趋势 ——
+    OvModDef {
+        id: "series_trend",
+        cat: "趋势",
+        title: "请求趋势",
+        desc: "最近窗口成功 / 失败请求趋势折线与柱状分布",
+        forms: &[OvModForm::Trend, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::Trend,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "series_peak",
+        cat: "趋势",
+        title: "峰值与 P95",
+        desc: "窗口峰值、P95、平均与活跃桶摘要",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Trend],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "series_fail",
+        cat: "趋势",
+        title: "失败趋势与错误率",
+        desc: "窗口失败桶数量、最大失败与错误率趋势",
+        forms: &[OvModForm::Trend, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::Trend,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    // —— 模型 / 用量 ——
+    OvModDef {
+        id: "total_tokens",
+        cat: "模型",
+        title: "今日 Token",
+        desc: "输入 / 输出 / 缓存命中 Token 与合计",
+        forms: &[OvModForm::Bars, OvModForm::Readout, OvModForm::Ring],
+        def_form: OvModForm::Bars,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "today_cost",
+        cat: "模型",
+        title: "今日入账与消费",
+        desc: "今日入账、消费金额与积分余额",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "model_hot",
+        cat: "模型",
+        title: "模型热度 Top",
+        desc: "按尝试次数排序的模型调用量、成功率与速率份额",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::List,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "model_latency",
+        cat: "模型",
+        title: "模型延迟与 TTFT",
+        desc: "各模型平均耗时、成功均耗时与首字延迟",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Compare],
+        def_form: OvModForm::List,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "model_share",
+        cat: "模型",
+        title: "模型主备份额",
+        desc: "各模型主通道占比、主/备成功率与 Token 份额",
+        forms: &[OvModForm::Bars, OvModForm::List, OvModForm::Ring],
+        def_form: OvModForm::Bars,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "route_p95",
+        cat: "模型",
+        title: "延迟分位 P50 / P90 / P95 / P99",
+        desc: "按模型查看 T2S 延迟分位与 P95 排名",
+        forms: &[OvModForm::Bars, OvModForm::List, OvModForm::Readout],
+        def_form: OvModForm::Bars,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "tps_gen",
+        cat: "模型",
+        title: "生成 TPS / 端到端 TPS",
+        desc: "各模型生成吞吐与端到端吞吐对比",
+        forms: &[OvModForm::Bars, OvModForm::List, OvModForm::Readout],
+        def_form: OvModForm::Bars,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "recovery",
+        cat: "模型",
+        title: "重试恢复率",
+        desc: "重试恢复次数、最终失败与恢复率",
+        forms: &[OvModForm::Ring, OvModForm::Readout, OvModForm::Bars],
+        def_form: OvModForm::Ring,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    // —— 站点 / 诊断 / 资源 ——
+    OvModDef {
+        id: "site_tiers",
+        cat: "站点",
+        title: "站点分级分布",
+        desc: "站点 tier 分级数量、存活与账号覆盖",
+        forms: &[OvModForm::Bars, OvModForm::Ring, OvModForm::Grid],
+        def_form: OvModForm::Bars,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "site_hot",
+        cat: "站点",
+        title: "站点热度 Top",
+        desc: "按 120s 速率排序的站点、成功/失败与并发",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Grid],
+        def_form: OvModForm::List,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "site_inflight",
+        cat: "站点",
+        title: "站点并发与账号存活",
+        desc: "实时并发、存活/启用账号与站点调用累计",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "fail_diag",
+        cat: "诊断",
+        title: "失败诊断",
+        desc: "最近失败调用、错误类型与失败模型分布",
+        forms: &[OvModForm::List, OvModForm::Bars, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "recent_calls",
+        cat: "诊断",
+        title: "最近调用",
+        desc: "最近调用流水：模型、站点、耗时、状态",
+        forms: &[OvModForm::List, OvModForm::Grid, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::L,
+        def_on: false,
+    },
+    OvModDef {
+        id: "recent_checkins",
+        cat: "诊断",
+        title: "最近签到记录",
+        desc: "今日最近站点签到结果与入账",
+        forms: &[OvModForm::List, OvModForm::Readout],
+        def_form: OvModForm::List,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+    OvModDef {
+        id: "uptime_engine",
+        cat: "资源",
+        title: "运行与引擎",
+        desc: "网关运行时长、引擎、请求速率与配置规模",
+        forms: &[OvModForm::Readout, OvModForm::Grid, OvModForm::Bars],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::S,
+        def_on: false,
+    },
+    OvModDef {
+        id: "resource_quota",
+        cat: "资源",
+        title: "额度与余额",
+        desc: "普通/大额余额、估算 token 与签到入账",
+        forms: &[OvModForm::Readout, OvModForm::Bars, OvModForm::List],
+        def_form: OvModForm::Readout,
+        def_size: OvModSize::M,
+        def_on: false,
+    },
+];
+
+fn v679_cat_rank(cat: &str) -> usize {
+    match cat {
+        "核心" => 0,
+        "调用" => 1,
+        "签到" => 2,
+        "账号" => 3,
+        "趋势" => 4,
+        "模型" => 5,
+        "站点" => 6,
+        "诊断" => 7,
+        "资源" => 8,
+        _ => 9,
+    }
+}
+
+fn v679_def(id: &str) -> Option<&'static OvModDef> {
+    OV_MODS.iter().find(|d| d.id == id)
+}
+
+/// v0.2.679：总速率口径字符串 → 内部编号（未知归 0 合并）。
+fn v679_scope_parse(s: &str) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "gw" | "8787" | "gateway" => 1,
+        "relay" | "reverse" => 2,
+        _ => 0,
+    }
+}
+
+fn v679_scope_id(scope: u8) -> &'static str {
+    match scope {
+        1 => "gw",
+        2 => "relay",
+        _ => "merge",
+    }
+}
+
+fn v679_scope_label(scope: u8) -> &'static str {
+    match scope {
+        1 => "仅 8787",
+        2 => "仅反代",
+        _ => "合并 8787+反代",
+    }
+}
+
+fn v679_default_state() -> OvModState {
+    OvModState {
+        rate_scope: 0,
+        mods: OV_MODS
+            .iter()
+            .map(|d| OvModInst {
+                id: d.id.to_string(),
+                size: d.def_size,
+                form: d.def_form,
+                on: d.def_on,
+            })
+            .collect(),
+    }
+}
+
+/// v0.2.679：净化 / 合并模块库状态（纯函数）：
+/// - 未知 id 忽略；重复 id 只保留首条；
+/// - 尺寸 / 形态非法或形态不在该模块支持列表内 → 回落默认；
+/// - 目录中缺失的模块按默认追加；输出顺序 = 存档顺序 + 缺失模块的目录顺序。
+fn v679_sanitize_state(mut st: OvModState) -> OvModState {
+    let mut seen: Vec<String> = Vec::with_capacity(st.mods.len());
+    let mut out: Vec<OvModInst> = Vec::with_capacity(OV_MODS.len());
+    for mut m in st.mods.drain(..) {
+        let Some(def) = v679_def(&m.id) else { continue };
+        if seen.iter().any(|x| x == &m.id) {
+            continue;
+        }
+        if !def.forms.contains(&m.form) {
+            m.form = def.def_form;
+        }
+        seen.push(m.id.clone());
+        out.push(m);
+    }
+    for d in OV_MODS {
+        if !seen.iter().any(|x| x == d.id) {
+            out.push(OvModInst {
+                id: d.id.to_string(),
+                size: d.def_size,
+                form: d.def_form,
+                on: d.def_on,
+            });
+        }
+    }
+    st.mods = out;
+    st
+}
+
+/// v0.2.679：解析持久化 JSON（损坏 / 非对象 / 无 mods 数组返回 None → 调用方回退默认）。
+fn v679_parse_state(raw: &str) -> Option<OvModState> {
+    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let obj = v.as_object()?;
+    let rate_scope = match obj.get("rate_scope") {
+        Some(Value::String(s)) => v679_scope_parse(s),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let arr = obj.get("mods")?.as_array()?;
+    let mut mods: Vec<OvModInst> = Vec::new();
+    for it in arr {
+        let Some(o) = it.as_object() else { continue };
+        let Some(id) = o.get("id").and_then(Value::as_str) else { continue };
+        let Some(def) = v679_def(id) else { continue };
+        let size = o
+            .get("size")
+            .and_then(Value::as_str)
+            .and_then(OvModSize::parse)
+            .unwrap_or(def.def_size);
+        let mut form = o
+            .get("form")
+            .and_then(Value::as_str)
+            .and_then(OvModForm::parse)
+            .unwrap_or(def.def_form);
+        if !def.forms.contains(&form) {
+            form = def.def_form;
+        }
+        let on = o.get("on").and_then(Value::as_bool).unwrap_or(def.def_on);
+        mods.push(OvModInst {
+            id: id.to_string(),
+            size,
+            form,
+            on,
+        });
+    }
+    Some(v679_sanitize_state(OvModState { rate_scope, mods }))
+}
+
+fn v679_state_json(st: &OvModState) -> String {
+    let mods: Vec<Value> = st
+        .mods
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "size": m.size.id(),
+                "form": m.form.id(),
+                "on": m.on,
+            })
+        })
+        .collect();
+    json!({
+        "version": 1,
+        "rate_scope": v679_scope_id(st.rate_scope),
+        "mods": mods,
+    })
+    .to_string()
+}
+
+fn ovmods_path() -> PathBuf {
+    crate::default_data_dir().join("overview_modules.json")
+}
+
+fn ovmods_load_state() -> OvModState {
+    let raw = std::fs::read_to_string(ovmods_path()).ok();
+    raw.as_deref()
+        .and_then(v679_parse_state)
+        .unwrap_or_else(v679_default_state)
+}
+
+fn ovmods_save_state(st: &OvModState) {
+    let dir = crate::default_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let body = v679_state_json(st);
+    let _ = gw_runtime::registry::atomic_write(&dir.join("overview_modules.json"), body.as_bytes());
+}
+
+/// v0.2.679：模块库响应式逻辑列数（宽 ≥ 980 → 4 列；≥ 640 → 2 列；其余 1 列）。
+fn v679_grid_cols(width: f32) -> usize {
+    if !width.is_finite() || width < 640.0 {
+        1
+    } else if width < 980.0 {
+        2
+    } else {
+        4
+    }
+}
+
+/// v0.2.679：模块尺寸在给定逻辑列数下的占列数（窄宽自动铺满，内部密度仍按尺寸区分）。
+fn v679_span(size: OvModSize, cols: usize) -> usize {
+    match cols {
+        4 => size.span4(),
+        2 => match size {
+            OvModSize::S => 1,
+            _ => 2,
+        },
+        _ => 1,
+    }
+}
+
+/// v0.2.679：卡片估算 / 固定高度（按尺寸与形态确定，保证行内对齐与视口外整行裁剪）。
+fn v679_card_h(size: OvModSize, form: OvModForm) -> f32 {
+    let base = match size {
+        OvModSize::S => 108.0,
+        OvModSize::M => 152.0,
+        OvModSize::L => 204.0,
+        OvModSize::Xl => 252.0,
+    };
+    let extra = match form {
+        OvModForm::List | OvModForm::Compare | OvModForm::Grid => 12.0,
+        OvModForm::Trend => 10.0,
+        _ => 0.0,
+    };
+    base + extra
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OvTone {
+    Neutral,
+    Ok,
+    Warn,
+    Bad,
+    Accent,
+}
+
+impl OvTone {
+    fn color(self, col: &Colors) -> Color32 {
+        match self {
+            OvTone::Neutral => col.ink,
+            OvTone::Ok => col.ok(),
+            OvTone::Warn => col.warn(),
+            OvTone::Bad => col.bad(),
+            OvTone::Accent => col.accent,
+        }
+    }
+}
+
+/// v0.2.679：模块操作（渲染后统一应用到 NativeApp 并持久化）。
+enum OvModAction {
+    ToggleManage,
+    SetRateScope(u8),
+    ToggleMod(String),
+    SetSize(String, OvModSize),
+    SetForm(String, OvModForm),
+    Move(String, i32),
+    ResetDefault,
+    EnableCore,
+    DisableAll,
+}
+
+impl NativeApp {
+    fn apply_ovmod_action(&mut self, a: OvModAction) {
+        let mut save = true;
+        match a {
+            OvModAction::ToggleManage => {
+                self.ovmods_manage = !self.ovmods_manage;
+                save = false;
+            }
+            OvModAction::SetRateScope(s) => {
+                self.ovmods.rate_scope = s.min(2);
+            }
+            OvModAction::ToggleMod(id) => {
+                if let Some(m) = self.ovmods.mods.iter_mut().find(|m| m.id == id) {
+                    m.on = !m.on;
+                }
+            }
+            OvModAction::SetSize(id, sz) => {
+                if let Some(m) = self.ovmods.mods.iter_mut().find(|m| m.id == id) {
+                    m.size = sz;
+                }
+            }
+            OvModAction::SetForm(id, f) => {
+                if let Some(m) = self.ovmods.mods.iter_mut().find(|m| m.id == id) {
+                    if v679_def(&id).map(|d| d.forms.contains(&f)).unwrap_or(false) {
+                        m.form = f;
+                    }
+                }
+            }
+            OvModAction::Move(id, dir) => {
+                if let Some(i) = self.ovmods.mods.iter().position(|m| m.id == id) {
+                    let j = i as i32 + dir;
+                    if j >= 0 && (j as usize) < self.ovmods.mods.len() {
+                        self.ovmods.mods.swap(i, j as usize);
+                    }
+                }
+            }
+            OvModAction::ResetDefault => {
+                self.ovmods = v679_default_state();
+            }
+            OvModAction::EnableCore => {
+                let core = v679_default_state();
+                for m in self.ovmods.mods.iter_mut() {
+                    if let Some(c) = core.mods.iter().find(|x| x.id == m.id) {
+                        m.on = c.on;
+                    }
+                }
+                self.ovmods.rate_scope = 0;
+            }
+            OvModAction::DisableAll => {
+                for m in self.ovmods.mods.iter_mut() {
+                    m.on = false;
+                }
+            }
+        }
+        if save {
+            ovmods_save_state(&self.ovmods);
+        }
+    }
+}
+
+// ---------- v0.2.679：模块库派生快照（按数据版本缓存，一次解析供全部模块复用） ----------
+
+#[derive(Clone, Default, Debug)]
+struct OvChan {
+    attempts: f64,
+    ok: f64,
+    fail: f64,
+    success_pct: f64,
+    avg_ms: f64,
+    ok_avg_ms: f64,
+    ttft_avg_ms: f64,
+    req_per_min: f64,
+    qps: f64,
+    elapsed_secs: f64,
+}
+
+fn v679_fin(v: f64, default: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        default
+    }
+}
+
+fn v679_nonneg(v: f64) -> f64 {
+    let x = v679_fin(v, 0.0);
+    if x > 0.0 {
+        x
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.679：百分比（分母 ≤ 0 / 非有限归 0，结果夹在 0..=100）。
+fn v679_pct(part: f64, total: f64) -> f64 {
+    if !part.is_finite() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let p = part.clamp(0.0, total) * 100.0 / total;
+    v679_fin(p, 0.0).clamp(0.0, 100.0)
+}
+
+fn v679_chan(v: Option<&Value>) -> OvChan {
+    let Some(o) = v.filter(|x| x.is_object()) else {
+        return OvChan::default();
+    };
+    let attempts = if o.get("attempts").map(|x| x.is_number()).unwrap_or(false) {
+        v679_nonneg(jf(o, "attempts"))
+    } else {
+        v679_nonneg(jf(o, "calls"))
+    };
+    let ok = v679_nonneg(jf(o, "ok"));
+    let fail = if o.get("fail").map(|x| x.is_number()).unwrap_or(false) {
+        v679_nonneg(jf(o, "fail"))
+    } else {
+        (attempts - ok).max(0.0)
+    };
+    let sp = if o.get("success_pct").map(|x| x.is_number()).unwrap_or(false) {
+        v679_fin(jf(o, "success_pct"), 0.0).clamp(0.0, 100.0)
+    } else {
+        v679_pct(ok, attempts)
+    };
+    OvChan {
+        attempts,
+        ok,
+        fail,
+        success_pct: sp,
+        avg_ms: v679_nonneg(jf(o, "avg_ms")),
+        ok_avg_ms: v679_nonneg(jf(o, "ok_avg_ms")),
+        ttft_avg_ms: v679_nonneg(jf(o, "ttft_avg_ms")),
+        req_per_min: v679_nonneg(jf(o, "req_per_min")),
+        qps: v679_nonneg(jf(o, "qps")),
+        elapsed_secs: v679_nonneg(jf(o, "elapsed_secs")),
+    }
+}
+
+fn v679_chan_add(a: &OvChan, b: &OvChan) -> OvChan {
+    let attempts = a.attempts + b.attempts;
+    let ok = a.ok + b.ok;
+    let fail = a.fail + b.fail;
+    OvChan {
+        attempts,
+        ok,
+        fail,
+        success_pct: v679_pct(ok, attempts),
+        avg_ms: if attempts > 0.0 {
+            (a.avg_ms * a.attempts + b.avg_ms * b.attempts) / attempts
+        } else {
+            0.0
+        },
+        ok_avg_ms: if ok > 0.0 {
+            (a.ok_avg_ms * a.ok + b.ok_avg_ms * b.ok) / ok
+        } else {
+            0.0
+        },
+        ttft_avg_ms: 0.0,
+        req_per_min: a.req_per_min + b.req_per_min,
+        qps: a.qps + b.qps,
+        elapsed_secs: a.elapsed_secs.max(b.elapsed_secs),
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvCkNormal {
+    total: f64,
+    ran: f64,
+    ok: f64,
+    failed: f64,
+    pending: f64,
+    failing: f64,
+    success_pct: f64,
+    today_in: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvCkRelay {
+    accounts: f64,
+    enabled: f64,
+    checked: f64,
+    ok: f64,
+    failed: f64,
+    risk_skip: f64,
+    pending: f64,
+    relay_sites: f64,
+    platform: f64,
+    success_pct: f64,
+    checked_in_today: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvUsage {
+    calls: f64,
+    errors: f64,
+    ok: f64,
+    input_tokens: f64,
+    output_tokens: f64,
+    cached_tokens: f64,
+    spend_usd: f64,
+    spend_cny: f64,
+    points_spent: f64,
+    balance: f64,
+    normal_balance: f64,
+    big_balance: f64,
+    big_count: f64,
+    today_in: f64,
+    points_today: f64,
+    checkin_ok_today: f64,
+    checkin_ran_today: f64,
+    failing: f64,
+    checked_in_today: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvHealthSum {
+    total: f64,
+    gateway: f64,
+    relay: f64,
+    cooling: f64,
+    hard_cooled: f64,
+    rate_limited: f64,
+    needs_relogin: f64,
+    pinned: f64,
+    failing: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvAcct {
+    scope: String,
+    gid: String,
+    provider: String,
+    name: String,
+    enabled: bool,
+    ok: f64,
+    fail: f64,
+    attempts: f64,
+    success_pct: f64,
+    health: f64,
+    last_ms: f64,
+    speed_factor: f64,
+    inflight: f64,
+    consec_fail: f64,
+    cool_left_s: f64,
+    rate_left_s: f64,
+    rate_hits: f64,
+    models_blocked: f64,
+    cooling: bool,
+    rate_limited: bool,
+    needs_relogin: bool,
+    last_error: String,
+    pinned: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvSeries {
+    pts: Vec<(f64, f64, f64)>,
+    ok: f64,
+    fail: f64,
+    total: f64,
+    success_pct: f64,
+    error_pct: f64,
+    peak: f64,
+    peak_ts: f64,
+    max_fail: f64,
+    p95: f64,
+    peak_avg: f64,
+    avg: f64,
+    active_buckets: f64,
+    ok_buckets: f64,
+    fail_buckets: f64,
+    bucket_secs: f64,
+    minutes: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvRoute {
+    model: String,
+    attempts: f64,
+    ok: f64,
+    fail: f64,
+    success_pct: f64,
+    avg_ms: f64,
+    ok_avg_ms: f64,
+    ttft_avg_ms: f64,
+    ttft_n: f64,
+    p50: f64,
+    p90: f64,
+    p95: f64,
+    p99: f64,
+    gen_tps: f64,
+    e2e_tps: f64,
+    completion_tokens: f64,
+    recovered: f64,
+    final_fail: f64,
+    recovery_rate_pct: f64,
+    primary_attempts: f64,
+    other_attempts: f64,
+    primary_success_pct: f64,
+    other_success_pct: f64,
+    primary_share_pct: f64,
+    primary_token_share_pct: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvSla {
+    attempts: f64,
+    ok: f64,
+    fail: f64,
+    success_pct: f64,
+    avg_ms: f64,
+    ok_avg_ms: f64,
+    ttft_avg_ms: f64,
+    ttft_n: f64,
+    p50: f64,
+    p90: f64,
+    p95: f64,
+    p99: f64,
+    gen_tps: f64,
+    e2e_tps: f64,
+    completion_tokens: f64,
+    recovered: f64,
+    final_fail: f64,
+    recovery_rate_pct: f64,
+    primary_attempts: f64,
+    other_attempts: f64,
+    primary_success_pct: f64,
+    other_success_pct: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvCall {
+    ts: f64,
+    model: String,
+    gid: String,
+    ok: bool,
+    ms: f64,
+    ttft_ms: f64,
+    completion_tokens: f64,
+    status: i64,
+    err_kind: String,
+    note: String,
+    recovered: bool,
+    gen_tps: f64,
+    stream: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvSiteCk {
+    name: String,
+    ok: bool,
+    message: String,
+    ts: f64,
+    today_in: f64,
+    today: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvGrp {
+    name: String,
+    path: String,
+    tier: String,
+    alive: f64,
+    enabled: f64,
+    accounts: f64,
+    inflight: f64,
+    ok: f64,
+    fail: f64,
+    rate_120s: f64,
+    weight: f64,
+    speed: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+struct OvTier {
+    name: String,
+    groups: f64,
+    alive: f64,
+    accounts: f64,
+}
+
+struct OvSnap {
+    has_stats: bool,
+    has_usage: bool,
+    has_series: bool,
+    has_ck: bool,
+    has_groups: bool,
+    has_calls: bool,
+    ts: f64,
+    gw: OvChan,
+    relay: OvChan,
+    all: OvChan,
+    ck_normal: OvCkNormal,
+    ck_relay: OvCkRelay,
+    usage: OvUsage,
+    health_sum: OvHealthSum,
+    accounts: Vec<OvAcct>,
+    series: OvSeries,
+    routes: Vec<OvRoute>,
+    sla: OvSla,
+    calls: Vec<OvCall>,
+    recent_ck: Vec<OvSiteCk>,
+    groups_top: Vec<OvGrp>,
+    tiers: Vec<OvTier>,
+    grp_total: f64,
+    grp_alive: f64,
+    grp_enabled: f64,
+    grp_accounts: f64,
+    grp_alive_accounts: f64,
+    grp_inflight: f64,
+    grp_ok: f64,
+    grp_fail: f64,
+    uptime_ms: f64,
+    stats_groups: f64,
+    stats_groups_enabled: f64,
+    stats_groups_alive: f64,
+    stats_accounts: f64,
+    stats_models: f64,
+    stats_ck_sites: f64,
+    stats_ck_running: bool,
+    stats_ck_degraded: bool,
+    engine: String,
+    req_total: f64,
+    req_ok: f64,
+    req_fail: f64,
+}
+
+fn v679_is_sensenova(acct: &OvAcct) -> bool {
+    acct.pinned
+        || v678_is_sensetime(&acct.gid, &acct.name)
+        || v678_is_sensetime(&acct.provider, &acct.name)
+}
+
+/// v0.2.679：账号列表确定性排序：商汤置顶 → 冷却/限速中优先 → 8787 先于反代 → 连续失败多优先 → 名称。
+fn v679_sort_accounts(rows: &mut [OvAcct]) {
+    rows.sort_by(|a, b| {
+        let pa = v679_is_sensenova(a);
+        let pb = v679_is_sensenova(b);
+        let ca = a.cooling || a.cool_left_s > 0.0 || a.rate_left_s > 0.0;
+        let cb = b.cooling || b.cool_left_s > 0.0 || b.rate_left_s > 0.0;
+        let sa = if a.scope == "gateway" { 0u8 } else { 1u8 };
+        let sb = if b.scope == "gateway" { 0u8 } else { 1u8 };
+        pb.cmp(&pa)
+            .then_with(|| cb.cmp(&ca))
+            .then_with(|| sa.cmp(&sb))
+            .then_with(|| b.consec_fail.total_cmp(&a.consec_fail))
+            .then_with(|| a.health.total_cmp(&b.health))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.gid.cmp(&b.gid))
+    });
+}
+
+impl OvSnap {
+    fn build(cache: &HashMap<String, Value>) -> OvSnap {
+        let stats = cache.get("stats").filter(|v| v.is_object());
+        let usage = cache.get("checkin_usage").filter(|v| v.is_object());
+        let series_v = cache.get("series").filter(|v| v.is_object());
+        let ck = cache.get("checkin_status").filter(|v| v.is_object());
+        let groups_v = cache
+            .get("groups_full")
+            .filter(|v| v.is_object())
+            .or_else(|| cache.get("groups").filter(|v| v.is_object()));
+        let calls_v = cache
+            .get("ov_calls")
+            .filter(|v| v.is_object())
+            .or_else(|| cache.get("calls").filter(|v| v.is_object()));
+
+        let mut snap = OvSnap {
+            has_stats: stats.is_some(),
+            has_usage: usage.is_some(),
+            has_series: series_v.is_some(),
+            has_ck: ck.is_some(),
+            has_groups: groups_v.is_some(),
+            has_calls: calls_v.is_some() || usage.is_some(),
+            ts: stats.map(|s| jf(s, "ts")).unwrap_or(0.0),
+            gw: OvChan::default(),
+            relay: OvChan::default(),
+            all: OvChan::default(),
+            ck_normal: OvCkNormal::default(),
+            ck_relay: OvCkRelay::default(),
+            usage: OvUsage::default(),
+            health_sum: OvHealthSum::default(),
+            accounts: Vec::new(),
+            series: OvSeries::default(),
+            routes: Vec::new(),
+            sla: OvSla::default(),
+            calls: Vec::new(),
+            recent_ck: Vec::new(),
+            groups_top: Vec::new(),
+            tiers: Vec::new(),
+            grp_total: 0.0,
+            grp_alive: 0.0,
+            grp_enabled: 0.0,
+            grp_accounts: 0.0,
+            grp_alive_accounts: 0.0,
+            grp_inflight: 0.0,
+            grp_ok: 0.0,
+            grp_fail: 0.0,
+            uptime_ms: 0.0,
+            stats_groups: 0.0,
+            stats_groups_enabled: 0.0,
+            stats_groups_alive: 0.0,
+            stats_accounts: 0.0,
+            stats_models: 0.0,
+            stats_ck_sites: 0.0,
+            stats_ck_running: false,
+            stats_ck_degraded: false,
+            engine: String::new(),
+            req_total: 0.0,
+            req_ok: 0.0,
+            req_fail: 0.0,
+        };
+
+        // —— 今日调用：8787（gateway）与反代（relay）独立分池，total 仅作合并口径 ——
+        let tc = stats
+            .and_then(|s| s.get("today_calls"))
+            .filter(|x| x.is_object())
+            .or_else(|| usage.and_then(|u| u.get("today_calls")).filter(|x| x.is_object()));
+        if let Some(tc) = tc {
+            snap.gw = v679_chan(tc.get("gateway").or_else(|| tc.get("gateway_8787")));
+            snap.relay = v679_chan(tc.get("relay"));
+            snap.all = v679_chan(tc.get("total").or_else(|| tc.get("all")));
+            if snap.all.attempts <= 0.0 && (snap.gw.attempts > 0.0 || snap.relay.attempts > 0.0) {
+                snap.all = v679_chan_add(&snap.gw, &snap.relay);
+            }
+        }
+
+        // —— 签到：普通站点签到 vs 反代签到（独立字段）——
+        let ct = stats
+            .and_then(|s| s.get("checkin_today"))
+            .filter(|x| x.is_object())
+            .or_else(|| usage.and_then(|u| u.get("checkin_today")).filter(|x| x.is_object()));
+        if let Some(ct) = ct {
+            if let Some(n) = ct
+                .get("normal")
+                .or_else(|| ct.get("normal_checkin"))
+                .filter(|x| x.is_object())
+            {
+                let total = v679_nonneg(jf(n, "total").max(jf(n, "sites")));
+                let ran = v679_nonneg(jf(n, "ran").max(jf(n, "ran_today")));
+                let ok = v679_nonneg(jf(n, "ok").max(jf(n, "ok_today")));
+                let failed = v679_nonneg(jf(n, "failed").max(jf(n, "failed_today")));
+                let pending = if n.get("pending").map(|x| x.is_number()).unwrap_or(false) {
+                    v679_nonneg(jf(n, "pending"))
+                } else {
+                    (total - ran).max(0.0)
+                };
+                snap.ck_normal = OvCkNormal {
+                    total,
+                    ran,
+                    ok,
+                    failed,
+                    pending,
+                    failing: v679_nonneg(jf(n, "failing")),
+                    success_pct: if n.get("success_pct").map(|x| x.is_number()).unwrap_or(false) {
+                        v679_fin(jf(n, "success_pct"), 0.0).clamp(0.0, 100.0)
+                    } else {
+                        v679_pct(ok, ran)
+                    },
+                    today_in: v679_fin(jf(n, "today_in"), 0.0),
+                };
+            }
+            if let Some(r) = ct
+                .get("relay")
+                .or_else(|| ct.get("relay_checkin"))
+                .filter(|x| x.is_object())
+            {
+                let accounts = v679_nonneg(jf(r, "accounts").max(jf(r, "accounts_total")));
+                let enabled = v679_nonneg(jf(r, "enabled").max(jf(r, "accounts_enabled")));
+                let ok = v679_nonneg(jf(r, "ok").max(jf(r, "ok_today")));
+                let failed = v679_nonneg(jf(r, "failed").max(jf(r, "failed_today")));
+                let checked = v679_nonneg(jf(r, "checked"));
+                let pending = if r.get("pending").map(|x| x.is_number()).unwrap_or(false) {
+                    v679_nonneg(jf(r, "pending"))
+                } else {
+                    (enabled - checked).max(0.0)
+                };
+                snap.ck_relay = OvCkRelay {
+                    accounts,
+                    enabled,
+                    checked,
+                    ok,
+                    failed,
+                    risk_skip: v679_nonneg(jf(r, "risk_skip").max(jf(r, "risk_today"))),
+                    pending,
+                    relay_sites: v679_nonneg(jf(r, "relay_sites")),
+                    platform: v679_nonneg(jf(r, "platform")),
+                    success_pct: if r.get("success_pct").map(|x| x.is_number()).unwrap_or(false) {
+                        v679_fin(jf(r, "success_pct"), 0.0).clamp(0.0, 100.0)
+                    } else {
+                        v679_pct(ok, ok + failed)
+                    },
+                    checked_in_today: jbool(r, "checked_in_today") || ok > 0.0,
+                };
+            }
+        } else if let Some(s) = stats {
+            if let Some(c) = s.get("checkin").filter(|x| x.is_object()) {
+                let total = v679_nonneg(jf(c, "sites"));
+                let ran = v679_nonneg(jf(c, "ran_today"));
+                let ok = v679_nonneg(jf(c, "ok_today"));
+                snap.ck_normal = OvCkNormal {
+                    total,
+                    ran,
+                    ok,
+                    failed: (ran - ok).max(0.0),
+                    pending: (total - ran).max(0.0),
+                    failing: v679_nonneg(jf(c, "failing")),
+                    success_pct: v679_pct(ok, ran),
+                    today_in: v679_fin(jf(c, "today_in"), 0.0),
+                };
+                snap.stats_ck_sites = total;
+                snap.stats_ck_running = jbool(c, "running");
+                snap.stats_ck_degraded = jbool(c, "degraded");
+            }
+        }
+
+        // —— 今日用量（token / 入账 / 余额，仅 /api/checkin/usage 提供）——
+        if let Some(u) = usage.and_then(|x| x.get("usage_today")).filter(|x| x.is_object()) {
+            let calls = v679_nonneg(jf(u, "calls").max(jf(u, "calls_today")));
+            let errors = v679_nonneg(jf(u, "errors"));
+            snap.usage = OvUsage {
+                calls,
+                errors,
+                ok: if u.get("ok").map(|x| x.is_number()).unwrap_or(false) {
+                    v679_nonneg(jf(u, "ok"))
+                } else {
+                    (calls - errors).max(0.0)
+                },
+                input_tokens: v679_nonneg(jf(u, "input_tokens")),
+                output_tokens: v679_nonneg(jf(u, "output_tokens")),
+                cached_tokens: v679_nonneg(jf(u, "cached_tokens")),
+                spend_usd: v679_nonneg(jf(u, "spend_usd").max(jf(u, "cost"))),
+                spend_cny: v679_nonneg(jf(u, "spend_cny")),
+                points_spent: v679_nonneg(jf(u, "points_spent").max(jf(u, "spend_points"))),
+                balance: v679_fin(jf(u, "balance"), 0.0),
+                normal_balance: v679_fin(jf(u, "normal_balance"), 0.0),
+                big_balance: v679_fin(jf(u, "big_balance"), 0.0),
+                big_count: v679_nonneg(jf(u, "big_count")),
+                today_in: v679_fin(jf(u, "today_in"), 0.0),
+                points_today: v679_fin(jf(u, "points_today"), 0.0),
+                checkin_ok_today: v679_nonneg(jf(u, "checkin_ok_today")),
+                checkin_ran_today: v679_nonneg(jf(u, "checkin_ran_today")),
+                failing: v679_nonneg(jf(u, "failing")),
+                checked_in_today: jbool(u, "checked_in_today"),
+            };
+        }
+
+        // —— 账号实时健康（商汤置顶 + 冷却优先）——
+        let ah = stats
+            .and_then(|s| s.get("account_health"))
+            .filter(|x| x.is_object())
+            .or_else(|| usage.and_then(|u| u.get("account_health")).filter(|x| x.is_object()));
+        if let Some(ah) = ah {
+            if let Some(sm) = ah.get("summary").filter(|x| x.is_object()) {
+                snap.health_sum = OvHealthSum {
+                    total: v679_nonneg(jf(sm, "total")),
+                    gateway: v679_nonneg(jf(sm, "gateway")),
+                    relay: v679_nonneg(jf(sm, "relay")),
+                    cooling: v679_nonneg(jf(sm, "cooling")),
+                    hard_cooled: v679_nonneg(jf(sm, "hard_cooled")),
+                    rate_limited: v679_nonneg(jf(sm, "rate_limited")),
+                    needs_relogin: v679_nonneg(jf(sm, "needs_relogin")),
+                    pinned: v679_nonneg(jf(sm, "pinned")),
+                    failing: v679_nonneg(jf(sm, "failing")),
+                };
+            }
+            for a in jarr(ah, "accounts").iter().take(400) {
+                if !a.is_object() {
+                    continue;
+                }
+                let cool_left_s = v679_nonneg(jf(a, "cool_left_s"));
+                let rate_left_s = v679_nonneg(jf(a, "rate_left_s"));
+                let cooling = jbool(a, "cooling") || cool_left_s > 0.0 || rate_left_s > 0.0;
+                let provider = jstr(a, "provider").to_string();
+                let gid = jstr(a, "gid").to_string();
+                let name = jstr(a, "name").to_string();
+                let pinned = jbool(a, "pinned")
+                    || v678_is_sensetime(&gid, &name)
+                    || v678_is_sensetime(&provider, &name);
+                snap.accounts.push(OvAcct {
+                    scope: jstr(a, "scope").to_string(),
+                    gid,
+                    provider,
+                    name,
+                    enabled: a.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    ok: v679_nonneg(jf(a, "ok")),
+                    fail: v679_nonneg(jf(a, "fail")),
+                    attempts: v679_nonneg(jf(a, "calls").max(jf(a, "attempts"))),
+                    success_pct: v679_fin(jf(a, "success_pct"), 0.0).clamp(0.0, 100.0),
+                    health: v679_fin(jf(a, "health"), 0.6),
+                    last_ms: v679_nonneg(jf(a, "last_ms")),
+                    speed_factor: v679_fin(jf(a, "speed_factor"), 1.0),
+                    inflight: v679_nonneg(jf(a, "inflight")),
+                    consec_fail: v679_nonneg(jf(a, "consec_fail")),
+                    cool_left_s,
+                    rate_left_s,
+                    rate_hits: v679_nonneg(jf(a, "rate_hits")),
+                    models_blocked: v679_nonneg(jf(a, "models_blocked")),
+                    cooling,
+                    rate_limited: jbool(a, "rate_limited") || rate_left_s > 0.0,
+                    needs_relogin: jbool(a, "needs_relogin"),
+                    last_error: jstr(a, "last_error").to_string(),
+                    pinned,
+                });
+            }
+            if snap.health_sum.total <= 0.0 {
+                let n = snap.accounts.len() as f64;
+                let cooling = snap.accounts.iter().filter(|a| a.cooling).count() as f64;
+                let gateway = snap.accounts.iter().filter(|a| a.scope == "gateway").count() as f64;
+                snap.health_sum = OvHealthSum {
+                    total: n,
+                    gateway,
+                    relay: (n - gateway).max(0.0),
+                    cooling,
+                    hard_cooled: snap.accounts.iter().filter(|a| a.cool_left_s > 0.0).count() as f64,
+                    rate_limited: snap.accounts.iter().filter(|a| a.rate_limited).count() as f64,
+                    needs_relogin: snap.accounts.iter().filter(|a| a.needs_relogin).count() as f64,
+                    pinned: snap.accounts.iter().filter(|a| v679_is_sensenova(a)).count() as f64,
+                    failing: snap.accounts.iter().filter(|a| a.consec_fail > 0.0 || a.fail > a.ok).count() as f64,
+                };
+            }
+            v679_sort_accounts(&mut snap.accounts);
+        }
+
+        // —— 趋势（/api/series）——
+        if let Some(sv) = series_v {
+            let bucket_secs = v679_nonneg(jf(sv, "bucket_secs"));
+            let minutes = v679_nonneg(jf(sv, "minutes"));
+            let arr = jarr(sv, "series");
+            let skip = arr.len().saturating_sub(120);
+            for p in arr.iter().skip(skip) {
+                if !p.is_object() {
+                    continue;
+                }
+                let ts = v679_nonneg(jf(p, "ts"));
+                let ok = v679_nonneg(jf(p, "ok"));
+                let fail = v679_nonneg(jf(p, "fail"));
+                snap.series.pts.push((ts, ok, fail));
+            }
+            snap.series.bucket_secs = bucket_secs;
+            snap.series.minutes = minutes;
+            if let Some(sm) = sv.get("summary").filter(|x| x.is_object()) {
+                let ok = v679_nonneg(jf(sm, "ok"));
+                let fail = v679_nonneg(jf(sm, "fail"));
+                let total = v679_nonneg(jf(sm, "total").max(ok + fail));
+                snap.series.ok = ok;
+                snap.series.fail = fail;
+                snap.series.total = total;
+                snap.series.success_pct = v679_fin(jf(sm, "success_pct"), 0.0).clamp(0.0, 100.0);
+                snap.series.error_pct = v679_fin(jf(sm, "error_pct"), 0.0).clamp(0.0, 100.0);
+                snap.series.peak = v679_nonneg(jf(sm, "peak"));
+                snap.series.peak_ts = v679_nonneg(jf(sm, "peak_ts"));
+                snap.series.max_fail = v679_nonneg(jf(sm, "max_fail"));
+                snap.series.p95 = v679_nonneg(jf(sm, "p95"));
+                snap.series.peak_avg = v679_nonneg(jf(sm, "peak_avg"));
+                snap.series.avg = v679_nonneg(jf(sm, "avg"));
+                snap.series.active_buckets = v679_nonneg(jf(sm, "active_buckets"));
+                snap.series.ok_buckets = v679_nonneg(jf(sm, "ok_buckets"));
+                snap.series.fail_buckets = v679_nonneg(jf(sm, "fail_buckets"));
+            } else {
+                let mut ok = 0.0;
+                let mut fail = 0.0;
+                let mut peak = 0.0;
+                let mut max_fail = 0.0;
+                let mut active = 0.0;
+                for &(_, o, f) in &snap.series.pts {
+                    ok += o;
+                    fail += f;
+                    let t = o + f;
+                    if t > peak {
+                        peak = t;
+                    }
+                    if f > max_fail {
+                        max_fail = f;
+                    }
+                    if t > 0.0 {
+                        active += 1.0;
+                    }
+                }
+                let total = ok + fail;
+                snap.series.ok = ok;
+                snap.series.fail = fail;
+                snap.series.total = total;
+                snap.series.success_pct = v679_pct(ok, total);
+                snap.series.error_pct = v679_pct(fail, total);
+                snap.series.peak = peak;
+                snap.series.max_fail = max_fail;
+                snap.series.active_buckets = active;
+                snap.series.avg = if !snap.series.pts.is_empty() {
+                    total / snap.series.pts.len() as f64
+                } else {
+                    0.0
+                };
+            }
+        }
+
+        // —— SLA 聚合与按模型路由指标 ——
+        if let Some(s) = stats {
+            if let Some(sl) = s.get("sla").filter(|x| x.is_object()) {
+                snap.sla = v679_parse_sla(sl);
+            }
+            for r in jarr(s, "routes").iter().take(32) {
+                if !r.is_object() {
+                    continue;
+                }
+                snap.routes.push(v679_parse_route(r));
+            }
+            snap.uptime_ms = v679_nonneg(jf(s, "uptime_ms"));
+            snap.engine = jstr(s, "engine").to_string();
+            if let Some(t) = s.get("totals").filter(|x| x.is_object()) {
+                snap.stats_groups = v679_nonneg(jf(t, "groups"));
+                snap.stats_groups_enabled = v679_nonneg(jf(t, "groups_enabled"));
+                snap.stats_groups_alive = v679_nonneg(jf(t, "groups_alive"));
+                snap.stats_accounts = v679_nonneg(jf(t, "accounts"));
+                snap.stats_models = v679_nonneg(jf(t, "models"));
+            }
+            if let Some(rq) = s.get("req").filter(|x| x.is_object()) {
+                snap.req_total = v679_nonneg(jf(rq, "total"));
+                snap.req_ok = v679_nonneg(jf(rq, "ok"));
+                snap.req_fail = v679_nonneg(jf(rq, "fail"));
+            }
+        }
+
+        // —— 最近调用（优先 checkin_usage 今日最近 20 条，其次 ov_calls / stats.calls）——
+        let mut push_call = |snap: &mut OvSnap, c: &Value| {
+            if !c.is_object() || snap.calls.len() >= 24 {
+                return;
+            }
+            let ts_raw = jf(c, "ts");
+            let ts = if ts_raw > 1.0e11 { ts_raw } else { ts_raw * 1000.0 };
+            snap.calls.push(OvCall {
+                ts: v679_nonneg(ts),
+                model: {
+                    let m = jstr(c, "model");
+                    if m.is_empty() {
+                        let rm = jstr(c, "req_model");
+                        if rm.is_empty() {
+                            jstr(c, "real_model").to_string()
+                        } else {
+                            rm.to_string()
+                        }
+                    } else {
+                        m.to_string()
+                    }
+                },
+                gid: jstr(c, "gid").to_string(),
+                ok: jbool(c, "ok"),
+                ms: v679_nonneg(jf(c, "ms")),
+                ttft_ms: v679_nonneg(jf(c, "ttft_ms")),
+                completion_tokens: v679_nonneg(jf(c, "completion_tokens")),
+                status: jint(c, "status"),
+                err_kind: jstr(c, "err_kind").to_string(),
+                note: jstr(c, "note").to_string(),
+                recovered: jbool(c, "recovered"),
+                gen_tps: v679_nonneg(jf(c, "gen_tps")),
+                stream: jbool(c, "stream"),
+            });
+        };
+        if let Some(u) = usage.and_then(|x| x.get("usage_today")).filter(|x| x.is_object()) {
+            let rc = jarr(u, "recent_calls");
+            if !rc.is_empty() {
+                for c in rc.iter().take(24) {
+                    push_call(&mut snap, c);
+                }
+            }
+        }
+        if snap.calls.is_empty() {
+            if let Some(cv) = calls_v {
+                for c in jarr(cv, "calls").iter().take(24) {
+                    push_call(&mut snap, c);
+                }
+            }
+            if snap.calls.is_empty() {
+                if let Some(s) = stats {
+                    for c in jarr(s, "calls").iter().take(24) {
+                        push_call(&mut snap, c);
+                    }
+                }
+            }
+        }
+
+        // —— 最近签到（今日）——
+        let mut push_ck = |snap: &mut OvSnap, c: &Value, only_today: bool| {
+            if !c.is_object() || snap.recent_ck.len() >= 16 {
+                return;
+            }
+            let today = jbool(c, "today") || jstr(c, "day").is_empty();
+            if only_today && !today {
+                return;
+            }
+            snap.recent_ck.push(OvSiteCk {
+                name: jstr(c, "name").to_string(),
+                ok: jbool(c, "ok"),
+                message: jstr(c, "message").to_string(),
+                ts: v679_nonneg(jf(c, "ts")),
+                today_in: v679_fin(jf(c, "today_in"), 0.0),
+                today,
+            });
+        };
+        if let Some(cv) = ck {
+            let rc = jarr(cv, "recent");
+            if !rc.is_empty() {
+                for c in rc.iter().take(16) {
+                    push_ck(&mut snap, c, true);
+                }
+            }
+        }
+        if snap.recent_ck.is_empty() {
+            if let Some(u) = usage.and_then(|x| x.get("usage_today")).filter(|x| x.is_object()) {
+                for c in jarr(u, "recent_checkins").iter().take(16) {
+                    push_ck(&mut snap, c, true);
+                }
+            }
+        }
+
+        // —— 站点分组（全量聚合 + 热度 Top 8，单次遍历）——
+        if let Some(gv) = groups_v {
+            let rows = if gv.get("data").map(|x| x.is_array()).unwrap_or(false) {
+                jarr(gv, "data")
+            } else if gv.get("groups").map(|x| x.is_array()).unwrap_or(false) {
+                jarr(gv, "groups")
+            } else {
+                &[]
+            };
+            for g in rows {
+                if !g.is_object() {
+                    continue;
+                }
+                let accounts = v679_nonneg(jf(g, "accounts"));
+                let alive = v679_nonneg(jf(g, "accounts_alive"));
+                let enabled = v679_nonneg(jf(g, "accounts_enabled"));
+                let ok = v679_nonneg(jf(g, "ok"));
+                let fail = v679_nonneg(jf(g, "fail"));
+                let inflight = v679_nonneg(jf(g, "inflight"));
+                let rate = v679_nonneg(jf(g, "rate_120s"));
+                snap.grp_total += 1.0;
+                if jbool(g, "enabled") {
+                    snap.grp_enabled += 1.0;
+                }
+                if alive > 0.0 {
+                    snap.grp_alive += 1.0;
+                }
+                snap.grp_accounts += accounts;
+                snap.grp_alive_accounts += alive;
+                snap.grp_inflight += inflight;
+                snap.grp_ok += ok;
+                snap.grp_fail += fail;
+                let tier = {
+                    let t = jstr(g, "tier");
+                    if t.is_empty() {
+                        "未分级".to_string()
+                    } else {
+                        t.to_string()
+                    }
+                };
+                if let Some(t) = snap.tiers.iter_mut().find(|x| x.name == tier) {
+                    t.groups += 1.0;
+                    if alive > 0.0 {
+                        t.alive += 1.0;
+                    }
+                    t.accounts += accounts;
+                } else {
+                    snap.tiers.push(OvTier {
+                        name: tier.clone(),
+                        groups: 1.0,
+                        alive: if alive > 0.0 { 1.0 } else { 0.0 },
+                        accounts,
+                    });
+                }
+                // 热度 Top 8 插入（保持按 rate_120s 降序、ok 降序）
+                let gr = OvGrp {
+                    name: {
+                        let n = jstr(g, "name");
+                        if n.is_empty() {
+                            let p = jstr(g, "path");
+                            if p.is_empty() {
+                                jstr(g, "id").to_string()
+                            } else {
+                                p.to_string()
+                            }
+                        } else {
+                            n.to_string()
+                        }
+                    },
+                    path: jstr(g, "path").to_string(),
+                    tier,
+                    alive,
+                    enabled,
+                    accounts,
+                    inflight,
+                    ok,
+                    fail,
+                    rate_120s: rate,
+                    weight: v679_fin(jf(g, "weight"), 0.0),
+                    speed: v679_fin(jf(g, "speed"), 0.0),
+                };
+                if snap.groups_top.len() < 8 || gr.rate_120s > snap.groups_top.last().map(|x| x.rate_120s).unwrap_or(-1.0) {
+                    let pos = snap
+                        .groups_top
+                        .iter()
+                        .position(|x| gr.rate_120s > x.rate_120s || (gr.rate_120s == x.rate_120s && gr.ok > x.ok))
+                        .unwrap_or(snap.groups_top.len());
+                    snap.groups_top.insert(pos, gr);
+                    if snap.groups_top.len() > 8 {
+                        snap.groups_top.pop();
+                    }
+                }
+            }
+            snap.tiers.sort_by(|a, b| b.groups.total_cmp(&a.groups).then_with(|| a.name.cmp(&b.name)));
+        }
+
+        snap
+    }
+}
+
+fn v679_parse_sla(o: &Value) -> OvSla {
+    OvSla {
+        attempts: v679_nonneg(jf(o, "attempts")),
+        ok: v679_nonneg(jf(o, "ok")),
+        fail: v679_nonneg(jf(o, "fail")),
+        success_pct: v679_fin(jf(o, "success_pct"), 0.0).clamp(0.0, 100.0),
+        avg_ms: v679_nonneg(jf(o, "avg_ms")),
+        ok_avg_ms: v679_nonneg(jf(o, "ok_avg_ms")),
+        ttft_avg_ms: v679_nonneg(jf(o, "ttft_avg_ms")),
+        ttft_n: v679_nonneg(jf(o, "ttft_n")),
+        p50: v679_nonneg(jf(o, "t2s_p50_ms")),
+        p90: v679_nonneg(jf(o, "t2s_p90_ms")),
+        p95: v679_nonneg(jf(o, "t2s_p95_ms")),
+        p99: v679_nonneg(jf(o, "t2s_p99_ms")),
+        gen_tps: v679_nonneg(jf(o, "gen_tps")),
+        e2e_tps: v679_nonneg(jf(o, "e2e_tps")),
+        completion_tokens: v679_nonneg(jf(o, "completion_tokens")),
+        recovered: v679_nonneg(jf(o, "recovered")),
+        final_fail: v679_nonneg(jf(o, "final_fail")),
+        recovery_rate_pct: v679_fin(jf(o, "recovery_rate_pct"), 0.0).clamp(0.0, 100.0),
+        primary_attempts: v679_nonneg(jf(o, "primary_attempts")),
+        other_attempts: v679_nonneg(jf(o, "other_attempts")),
+        primary_success_pct: v679_fin(jf(o, "primary_success_pct"), 0.0).clamp(0.0, 100.0),
+        other_success_pct: v679_fin(jf(o, "other_success_pct"), 0.0).clamp(0.0, 100.0),
+    }
+}
+
+fn v679_parse_route(o: &Value) -> OvRoute {
+    OvRoute {
+        model: jstr(o, "model").to_string(),
+        attempts: v679_nonneg(jf(o, "attempts")),
+        ok: v679_nonneg(jf(o, "ok")),
+        fail: v679_nonneg(jf(o, "fail")),
+        success_pct: v679_fin(jf(o, "success_pct"), 0.0).clamp(0.0, 100.0),
+        avg_ms: v679_nonneg(jf(o, "avg_ms")),
+        ok_avg_ms: v679_nonneg(jf(o, "ok_avg_ms")),
+        ttft_avg_ms: v679_nonneg(jf(o, "ttft_avg_ms")),
+        ttft_n: v679_nonneg(jf(o, "ttft_n")),
+        p50: v679_nonneg(jf(o, "t2s_p50_ms")),
+        p90: v679_nonneg(jf(o, "t2s_p90_ms")),
+        p95: v679_nonneg(jf(o, "t2s_p95_ms")),
+        p99: v679_nonneg(jf(o, "t2s_p99_ms")),
+        gen_tps: v679_nonneg(jf(o, "gen_tps")),
+        e2e_tps: v679_nonneg(jf(o, "e2e_tps")),
+        completion_tokens: v679_nonneg(jf(o, "completion_tokens")),
+        recovered: v679_nonneg(jf(o, "recovered")),
+        final_fail: v679_nonneg(jf(o, "final_fail")),
+        recovery_rate_pct: v679_fin(jf(o, "recovery_rate_pct"), 0.0).clamp(0.0, 100.0),
+        primary_attempts: v679_nonneg(jf(o, "primary_attempts")),
+        other_attempts: v679_nonneg(jf(o, "other_attempts")),
+        primary_success_pct: v679_fin(jf(o, "primary_success_pct"), 0.0).clamp(0.0, 100.0),
+        other_success_pct: v679_fin(jf(o, "other_success_pct"), 0.0).clamp(0.0, 100.0),
+        primary_share_pct: v679_fin(jf(o, "primary_share_pct"), 0.0).clamp(0.0, 100.0),
+        primary_token_share_pct: v679_fin(jf(o, "primary_token_share_pct"), 0.0).clamp(0.0, 100.0),
+    }
+}
+
+// ---------- v0.2.679：模块展示模型（数据版本变化时懒构建一次，帧内复用缓存字符串） ----------
+
+#[derive(Clone)]
+struct OvMetric {
+    k: String,
+    v: String,
+    tone: OvTone,
+    tip: String,
+}
+
+#[derive(Clone)]
+struct OvRow {
+    label: String,
+    sub: String,
+    value: String,
+    frac: f32,
+    tone: OvTone,
+    tip: String,
+}
+
+#[derive(Clone)]
+struct OvSeg {
+    label: String,
+    value: f32,
+    text: String,
+    tone: OvTone,
+}
+
+#[derive(Clone)]
+struct OvSide {
+    title: String,
+    head: String,
+    unit: String,
+    tone: OvTone,
+    metrics: Vec<OvMetric>,
+    note: String,
+}
+
+#[derive(Clone)]
+struct OvModel {
+    headline: String,
+    unit: String,
+    head_tone: OvTone,
+    delta: String,
+    metrics: Vec<OvMetric>,
+    rows: Vec<OvRow>,
+    ring: Vec<OvSeg>,
+    ring_center: String,
+    series: Vec<(f32, f32)>,
+    series_line: bool,
+    series_ok: String,
+    series_fail: String,
+    cmp: Option<(OvSide, OvSide)>,
+    note: String,
+    tip: String,
+    loading: bool,
+}
+
+impl OvModel {
+    fn base(headline: impl Into<String>, unit: &str, head_tone: OvTone, delta: impl Into<String>) -> Self {
+        OvModel {
+            headline: headline.into(),
+            unit: unit.to_string(),
+            head_tone,
+            delta: delta.into(),
+            metrics: Vec::new(),
+            rows: Vec::new(),
+            ring: Vec::new(),
+            ring_center: String::new(),
+            series: Vec::new(),
+            series_line: false,
+            series_ok: String::new(),
+            series_fail: String::new(),
+            cmp: None,
+            note: String::new(),
+            tip: String::new(),
+            loading: false,
+        }
+    }
+    fn m(mut self, k: &str, v: String, tone: OvTone, tip: &str) -> Self {
+        self.metrics.push(OvMetric {
+            k: k.to_string(),
+            v,
+            tone,
+            tip: tip.to_string(),
+        });
+        self
+    }
+    fn r(mut self, label: impl Into<String>, sub: impl Into<String>, value: impl Into<String>, frac: f32, tone: OvTone, tip: impl Into<String>) -> Self {
+        self.rows.push(OvRow {
+            label: label.into(),
+            sub: sub.into(),
+            value: value.into(),
+            frac: if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 },
+            tone,
+            tip: tip.into(),
+        });
+        self
+    }
+    fn seg(mut self, label: &str, value: f32, text: String, tone: OvTone) -> Self {
+        if value.is_finite() && value > 0.0 {
+            self.ring.push(OvSeg {
+                label: label.to_string(),
+                value,
+                text,
+                tone,
+            });
+        }
+        self
+    }
+    fn note(mut self, s: impl Into<String>) -> Self {
+        self.note = s.into();
+        self
+    }
+    fn with_tip(mut self, s: impl Into<String>) -> Self {
+        self.tip = s.into();
+        self
+    }
+}
+
+fn ovm_int(n: f64) -> String {
+    if !n.is_finite() || n <= 0.0 {
+        "0".to_string()
+    } else {
+        fmt_int(n.round() as i64)
+    }
+}
+
+fn ovm_pct_s(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    format!("{:.1}%", v.clamp(0.0, 100.0))
+}
+
+fn ovm_rate_s(v: f64) -> String {
+    let x = v679_nonneg(v);
+    if x >= 100.0 {
+        format!("{x:.0}")
+    } else if x >= 10.0 {
+        format!("{x:.1}")
+    } else {
+        format!("{x:.2}")
+    }
+}
+
+fn ovm_ms_s(v: f64) -> String {
+    let x = v679_nonneg(v);
+    if x <= 0.0 {
+        "—".to_string()
+    } else if x >= 1000.0 {
+        format!("{:.2}s", x / 1000.0)
+    } else {
+        format!("{x:.0}ms")
+    }
+}
+
+fn ovm_tps_s(v: f64) -> String {
+    let x = v679_nonneg(v);
+    if x <= 0.0 {
+        "—".to_string()
+    } else {
+        format!("{x:.1}")
+    }
+}
+
+fn ovm_short(s: &str, max: usize) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(max).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn ovm_ok_tone(pct: f64, has: bool) -> OvTone {
+    if !has {
+        OvTone::Neutral
+    } else if pct >= 99.0 {
+        OvTone::Ok
+    } else if pct >= 95.0 {
+        OvTone::Warn
+    } else {
+        OvTone::Bad
+    }
+}
+
+fn ovm_scope_short(scope: &str) -> &'static str {
+    if scope == "gateway" {
+        "8787"
+    } else {
+        "反代"
+    }
+}
+
+fn ovm_metric(k: &str, v: String, tone: OvTone, tip: &str) -> OvMetric {
+    OvMetric {
+        k: k.to_string(),
+        v,
+        tone,
+        tip: tip.to_string(),
+    }
+}
+
+fn ovm_chan_metrics(c: &OvChan) -> Vec<OvMetric> {
+    let has = c.attempts > 0.0;
+    vec![
+        ovm_metric("成功率", ovm_pct_s(c.success_pct), ovm_ok_tone(c.success_pct, has), "该通道今日成功 / 尝试"),
+        ovm_metric("速率", format!("{}/分", ovm_rate_s(c.req_per_min)), OvTone::Accent, "今日每分钟请求速率（尝试数 × 60 / 已过秒数）"),
+        ovm_metric("平均耗时", ovm_ms_s(c.avg_ms), OvTone::Neutral, "该通道今日平均耗时"),
+        ovm_metric("成功均耗时", ovm_ms_s(c.ok_avg_ms), OvTone::Neutral, "仅成功请求的平均耗时"),
+        ovm_metric("首字 TTFT", ovm_ms_s(c.ttft_avg_ms), OvTone::Neutral, "流式请求首字延迟均值"),
+        ovm_metric("QPS", format!("{:.2}", c.qps), OvTone::Neutral, "今日每秒请求数"),
+        ovm_metric("失败", ovm_int(c.fail), if c.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "该通道今日失败调用"),
+        ovm_metric("尝试", ovm_int(c.attempts), OvTone::Neutral, "该通道今日尝试调用总数"),
+    ]
+}
+
+fn ovm_chan_rows(c: &OvChan) -> Vec<OvRow> {
+    let total = c.attempts.max(1.0);
+    let ok_pct = c.success_pct / 100.0;
+    let fail_pct = (c.fail / total) as f32;
+    let rpm_max = c.req_per_min.max(1.0);
+    vec![
+        OvRow {
+            label: "成功".into(),
+            sub: format!("成功率 {}", ovm_pct_s(c.success_pct)),
+            value: ovm_int(c.ok),
+            frac: ok_pct as f32,
+            tone: OvTone::Ok,
+            tip: format!("成功 {} · 尝试 {}", ovm_int(c.ok), ovm_int(c.attempts)),
+        },
+        OvRow {
+            label: "失败".into(),
+            sub: format!("占比 {}", ovm_pct_s(c.fail * 100.0 / total)),
+            value: ovm_int(c.fail),
+            frac: fail_pct,
+            tone: if c.fail > 0.0 { OvTone::Bad } else { OvTone::Ok },
+            tip: "该通道今日失败调用数".into(),
+        },
+        OvRow {
+            label: "速率".into(),
+            sub: "每分钟".into(),
+            value: format!("{}/分", ovm_rate_s(c.req_per_min)),
+            frac: (c.req_per_min / rpm_max) as f32,
+            tone: OvTone::Accent,
+            tip: "今日每分钟请求速率".into(),
+        },
+        OvRow {
+            label: "平均耗时".into(),
+            sub: "成功均耗时".into(),
+            value: ovm_ms_s(c.avg_ms),
+            frac: (c.avg_ms / 5000.0).clamp(0.0, 1.0) as f32,
+            tone: OvTone::Neutral,
+            tip: format!("平均 {} · 成功均 {}", ovm_ms_s(c.avg_ms), ovm_ms_s(c.ok_avg_ms)),
+        },
+    ]
+}
+
+fn ovm_side_chan(title: &str, c: &OvChan, extra_title: &str) -> OvSide {
+    let has = c.attempts > 0.0;
+    let mut ms = Vec::new();
+    ms.push(ovm_metric("失败", ovm_int(c.fail), if c.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "失败调用"));
+    ms.push(ovm_metric("尝试", ovm_int(c.attempts), OvTone::Neutral, "尝试总数"));
+    ms.push(ovm_metric("成功率", ovm_pct_s(c.success_pct), ovm_ok_tone(c.success_pct, has), "成功 / 尝试"));
+    ms.push(ovm_metric("速率", format!("{}/分", ovm_rate_s(c.req_per_min)), OvTone::Accent, "每分钟请求速率"));
+    ms.push(ovm_metric("均耗时", ovm_ms_s(c.avg_ms), OvTone::Neutral, "平均耗时"));
+    ms.push(ovm_metric("TTFT", ovm_ms_s(c.ttft_avg_ms), OvTone::Neutral, "首字延迟"));
+    OvSide {
+        title: if extra_title.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} · {extra_title}")
+        },
+        head: ovm_int(c.ok),
+        unit: "成功".into(),
+        tone: OvTone::Ok,
+        metrics: ms,
+        note: format!(
+            "成功 {} · 失败 {} · 尝试 {} · 速率 {}/分",
+            ovm_int(c.ok),
+            ovm_int(c.fail),
+            ovm_int(c.attempts),
+            ovm_rate_s(c.req_per_min)
+        ),
+    }
+}
+
+fn ovm_chan_model(s: &OvSnap, c: &OvChan, other: &OvChan, is_gw: bool, loading: bool) -> OvModel {
+    let label = if is_gw { "8787 网关" } else { "反代" };
+    let has = c.attempts > 0.0;
+    let tone = ovm_ok_tone(c.success_pct, has);
+    let mut model = OvModel::base(
+        ovm_int(c.ok),
+        "成功",
+        OvTone::Ok,
+        format!("失败 {} · 尝试 {}", ovm_int(c.fail), ovm_int(c.attempts)),
+    )
+    .m("成功率", ovm_pct_s(c.success_pct), tone, "该通道今日成功 / 尝试")
+    .m("速率", format!("{}/分", ovm_rate_s(c.req_per_min)), OvTone::Accent, "该通道今日每分钟请求速率")
+    .m("平均耗时", ovm_ms_s(c.avg_ms), OvTone::Neutral, "该通道平均耗时")
+    .m("成功均耗时", ovm_ms_s(c.ok_avg_ms), OvTone::Neutral, "仅成功请求平均耗时")
+    .m("首字 TTFT", ovm_ms_s(c.ttft_avg_ms), OvTone::Neutral, "流式首字延迟均值")
+    .m("QPS", format!("{:.2}", c.qps), OvTone::Neutral, "该通道今日每秒请求数")
+    .m("失败", ovm_int(c.fail), if c.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "该通道今日失败数")
+    .m("尝试", ovm_int(c.attempts), OvTone::Neutral, "该通道今日尝试数")
+    .note(format!("{label} 独立口径：不并入另一通道，不混算"))
+    .with_tip(format!("{label}今日调用：成功 {} / 尝试 {}（{}），失败 {}，速率 {}/分", ovm_int(c.ok), ovm_int(c.attempts), ovm_pct_s(c.success_pct), ovm_int(c.fail), ovm_rate_s(c.req_per_min)));
+    model.rows = ovm_chan_rows(c);
+    let other_label = if is_gw { "反代" } else { "8787 网关" };
+    model.cmp = Some((
+        ovm_side_chan(label, c, "本模块"),
+        ovm_side_chan(other_label, other, "对照"),
+    ));
+    model.loading = loading;
+    model
+}
+
+fn ovm_build_model(id: &str, s: &OvSnap, rate_scope: u8) -> OvModel {
+    let no_stats = !s.has_stats && !s.has_usage;
+    let no_usage = !s.has_usage;
+    let merged = if s.all.attempts > 0.0 || s.all.ok > 0.0 || s.all.fail > 0.0 {
+        s.all.clone()
+    } else {
+        v679_chan_add(&s.gw, &s.relay)
+    };
+    let m = match id {
+        "total_rate" => {
+            let scope = rate_scope.min(2);
+            let (c, label) = match scope {
+                1 => (&s.gw, "仅 8787"),
+                2 => (&s.relay, "仅反代"),
+                _ => (&merged, "合并 8787+反代"),
+            };
+            let mut model = OvModel::base(
+                ovm_rate_s(c.req_per_min),
+                "次/分",
+                OvTone::Accent,
+                format!("{} · QPS {:.2} · 今日尝试 {}", label, c.qps, ovm_int(c.attempts)),
+            )
+            .m("口径", label.to_string(), OvTone::Accent, "总速率口径可在卡片标题栏或管理面板切换，独立持久化")
+            .m("当前速率", format!("{}/分", ovm_rate_s(c.req_per_min)), OvTone::Accent, "当前口径每分钟请求数")
+            .m("当前 QPS", format!("{:.2}", c.qps), OvTone::Neutral, "当前口径每秒请求数")
+            .m("8787 速率", format!("{}/分", ovm_rate_s(s.gw.req_per_min)), OvTone::Neutral, "8787 通道独立速率")
+            .m("反代速率", format!("{}/分", ovm_rate_s(s.relay.req_per_min)), OvTone::Neutral, "反代通道独立速率")
+            .m("合并速率", format!("{}/分", ovm_rate_s(merged.req_per_min)), OvTone::Accent, "8787 + 反代 合并速率")
+            .m("合并成功率", ovm_pct_s(merged.success_pct), ovm_ok_tone(merged.success_pct, merged.attempts > 0.0), "合并 ok / 合并 attempts 重算，不混用单通道成功率")
+            .m("今日尝试", ovm_int(c.attempts), OvTone::Neutral, "当前口径今日尝试数")
+            .note("总速率可分开 8787 / 反代独立统计，也可合并 8787+反代一起统计")
+            .with_tip("总速率：支持 合并 / 仅 8787 / 仅反代 三种口径；合并口径为两通道速率之和，成功率按合并成功/尝试重算");
+            let mx = s
+                .gw
+                .req_per_min
+                .max(s.relay.req_per_min)
+                .max(merged.req_per_min)
+                .max(1.0);
+            model.rows.push(OvRow {
+                label: "合并 8787+反代".into(),
+                sub: format!("成功率 {}", ovm_pct_s(merged.success_pct)),
+                value: format!("{}/分", ovm_rate_s(merged.req_per_min)),
+                frac: (merged.req_per_min / mx) as f32,
+                tone: if scope == 0 { OvTone::Accent } else { OvTone::Neutral },
+                tip: "两通道合并速率".into(),
+            });
+            model.rows.push(OvRow {
+                label: "仅 8787".into(),
+                sub: format!("尝试 {}", ovm_int(s.gw.attempts)),
+                value: format!("{}/分", ovm_rate_s(s.gw.req_per_min)),
+                frac: (s.gw.req_per_min / mx) as f32,
+                tone: if scope == 1 { OvTone::Accent } else { OvTone::Neutral },
+                tip: "8787 网关独立速率".into(),
+            });
+            model.rows.push(OvRow {
+                label: "仅反代".into(),
+                sub: format!("尝试 {}", ovm_int(s.relay.attempts)),
+                value: format!("{}/分", ovm_rate_s(s.relay.req_per_min)),
+                frac: (s.relay.req_per_min / mx) as f32,
+                tone: if scope == 2 { OvTone::Accent } else { OvTone::Neutral },
+                tip: "反代通道独立速率".into(),
+            });
+            model.cmp = Some((ovm_side_chan("8787 网关", &s.gw, ""), ovm_side_chan("反代", &s.relay, "")));
+            model.series = s
+                .series
+                .pts
+                .iter()
+                .map(|&(_, o, f)| (o as f32, f as f32))
+                .collect();
+            model.series_line = true;
+            model.series_ok = format!("成功 {}", ovm_int(s.series.ok));
+            model.series_fail = format!("失败 {}", ovm_int(s.series.fail));
+            model.loading = no_stats;
+            model
+        }
+        "merge_success" => {
+            let has = merged.attempts > 0.0;
+            let tone = ovm_ok_tone(merged.success_pct, has);
+            let mut model = OvModel::base(
+                ovm_pct_s(merged.success_pct),
+                "合并成功率",
+                tone,
+                format!("合并成功 {} / 尝试 {}", ovm_int(merged.ok), ovm_int(merged.attempts)),
+            )
+            .m("成功", ovm_int(merged.ok), OvTone::Ok, "8787 + 反代 合并成功数")
+            .m("失败", ovm_int(merged.fail), if merged.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "8787 + 反代 合并失败数")
+            .m("尝试", ovm_int(merged.attempts), OvTone::Neutral, "合并尝试总数")
+            .m("8787 成功率", ovm_pct_s(s.gw.success_pct), ovm_ok_tone(s.gw.success_pct, s.gw.attempts > 0.0), "8787 独立成功率（不混算）")
+            .m("反代成功率", ovm_pct_s(s.relay.success_pct), ovm_ok_tone(s.relay.success_pct, s.relay.attempts > 0.0), "反代独立成功率（不混算）")
+            .m("合并均耗时", ovm_ms_s(merged.avg_ms), OvTone::Neutral, "按尝试数加权的合并平均耗时")
+            .m("合并速率", format!("{}/分", ovm_rate_s(merged.req_per_min)), OvTone::Accent, "合并每分钟速率")
+            .note("合并成功率由 合并 ok / 合并 attempts 重算，不复用单通道百分比")
+            .with_tip("合并成功率：8787 与反代 ok 相加 / attempts 相加 × 100");
+            model.ring_center = ovm_pct_s(merged.success_pct);
+            model = model
+                .seg("成功", merged.ok as f32, ovm_int(merged.ok), OvTone::Ok)
+                .seg("失败", merged.fail as f32, ovm_int(merged.fail), OvTone::Bad);
+            model.rows = vec![
+                OvRow {
+                    label: "8787 成功率".into(),
+                    sub: format!("{} / {}", ovm_int(s.gw.ok), ovm_int(s.gw.attempts)),
+                    value: ovm_pct_s(s.gw.success_pct),
+                    frac: (s.gw.success_pct / 100.0) as f32,
+                    tone: ovm_ok_tone(s.gw.success_pct, s.gw.attempts > 0.0),
+                    tip: "8787 独立成功率".into(),
+                },
+                OvRow {
+                    label: "反代成功率".into(),
+                    sub: format!("{} / {}", ovm_int(s.relay.ok), ovm_int(s.relay.attempts)),
+                    value: ovm_pct_s(s.relay.success_pct),
+                    frac: (s.relay.success_pct / 100.0) as f32,
+                    tone: ovm_ok_tone(s.relay.success_pct, s.relay.attempts > 0.0),
+                    tip: "反代独立成功率".into(),
+                },
+                OvRow {
+                    label: "合并成功率".into(),
+                    sub: format!("{} / {}", ovm_int(merged.ok), ovm_int(merged.attempts)),
+                    value: ovm_pct_s(merged.success_pct),
+                    frac: (merged.success_pct / 100.0) as f32,
+                    tone,
+                    tip: "合并重算成功率".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "total_calls" => {
+            let mut model = OvModel::base(
+                ovm_int(merged.attempts),
+                "次尝试",
+                OvTone::Accent,
+                format!("成功 {} · 失败 {}", ovm_int(merged.ok), ovm_int(merged.fail)),
+            )
+            .m("成功", ovm_int(merged.ok), OvTone::Ok, "合并成功数")
+            .m("失败", ovm_int(merged.fail), if merged.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "合并失败数")
+            .m("成功率", ovm_pct_s(merged.success_pct), ovm_ok_tone(merged.success_pct, merged.attempts > 0.0), "合并成功率")
+            .m("速率", format!("{}/分", ovm_rate_s(merged.req_per_min)), OvTone::Accent, "合并速率")
+            .m("8787 尝试", ovm_int(s.gw.attempts), OvTone::Neutral, "8787 独立尝试数")
+            .m("反代尝试", ovm_int(s.relay.attempts), OvTone::Neutral, "反代独立尝试数")
+            .m("已过时长", fmt_uptime((merged.elapsed_secs * 1000.0) as i64), OvTone::Neutral, "今日已过时长")
+            .m("均耗时", ovm_ms_s(merged.avg_ms), OvTone::Neutral, "合并平均耗时")
+            .with_tip("今日总请求：8787 与反代尝试数合并；明细仍分通道独立");
+            let total = merged.attempts.max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "8787 尝试".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(s.gw.success_pct)),
+                    value: ovm_int(s.gw.attempts),
+                    frac: (s.gw.attempts / total) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "8787 独立尝试数".into(),
+                },
+                OvRow {
+                    label: "反代尝试".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(s.relay.success_pct)),
+                    value: ovm_int(s.relay.attempts),
+                    frac: (s.relay.attempts / total) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "反代独立尝试数".into(),
+                },
+                OvRow {
+                    label: "合并成功".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(merged.success_pct)),
+                    value: ovm_int(merged.ok),
+                    frac: (merged.ok / total) as f32,
+                    tone: OvTone::Ok,
+                    tip: "合并成功数".into(),
+                },
+                OvRow {
+                    label: "合并失败".into(),
+                    sub: format!("失败率 {}", ovm_pct_s(merged.fail * 100.0 / total)),
+                    value: ovm_int(merged.fail),
+                    frac: (merged.fail / total) as f32,
+                    tone: OvTone::Bad,
+                    tip: "合并失败数".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "attempt_rate" => {
+            let sla_has = s.sla.attempts > 0.0;
+            let sla_pct = if sla_has {
+                if s.sla.success_pct > 0.0 || s.sla.ok <= 0.0 {
+                    s.sla.success_pct
+                } else {
+                    v679_pct(s.sla.ok, s.sla.attempts)
+                }
+            } else {
+                0.0
+            };
+            let tone = ovm_ok_tone(sla_pct, sla_has);
+            let mut model = OvModel::base(
+                if sla_has { ovm_pct_s(sla_pct) } else { "—".into() },
+                "SLA 尝试成功率",
+                tone,
+                format!("尝试 {} · 成功 {}", ovm_int(s.sla.attempts), ovm_int(s.sla.ok)),
+            )
+            .m("SLA 尝试", ovm_int(s.sla.attempts), OvTone::Neutral, "上游尝试级总次数（含重试）")
+            .m("SLA 成功", ovm_int(s.sla.ok), OvTone::Ok, "尝试级成功次数")
+            .m("SLA 失败", ovm_int(s.sla.fail), if s.sla.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "尝试级失败次数")
+            .m("恢复次数", ovm_int(s.sla.recovered), OvTone::Ok, "重试后恢复成功")
+            .m("最终失败", ovm_int(s.sla.final_fail), if s.sla.final_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "重试后仍失败")
+            .m("恢复率", ovm_pct_s(s.sla.recovery_rate_pct), OvTone::Accent, "恢复 / (恢复 + 最终失败)")
+            .m("8787 最终成功率", ovm_pct_s(s.gw.success_pct), ovm_ok_tone(s.gw.success_pct, s.gw.attempts > 0.0), "8787 通道最终成功 / 尝试")
+            .m("反代最终成功率", ovm_pct_s(s.relay.success_pct), ovm_ok_tone(s.relay.success_pct, s.relay.attempts > 0.0), "反代通道最终成功 / 尝试")
+            .note("尝试成功率来自 SLA（含重试）；通道最终成功率来自今日调用分池")
+            .with_tip("尝试成功率：SLA ok / SLA attempts × 100，反映含重试后的上游尝试成功率");
+            model.rows = vec![
+                OvRow {
+                    label: "SLA 尝试成功率".into(),
+                    sub: format!("{} / {}", ovm_int(s.sla.ok), ovm_int(s.sla.attempts)),
+                    value: if sla_has { ovm_pct_s(sla_pct) } else { "—".into() },
+                    frac: (sla_pct / 100.0) as f32,
+                    tone,
+                    tip: "尝试级成功率".into(),
+                },
+                OvRow {
+                    label: "8787 最终成功率".into(),
+                    sub: format!("{} / {}", ovm_int(s.gw.ok), ovm_int(s.gw.attempts)),
+                    value: ovm_pct_s(s.gw.success_pct),
+                    frac: (s.gw.success_pct / 100.0) as f32,
+                    tone: ovm_ok_tone(s.gw.success_pct, s.gw.attempts > 0.0),
+                    tip: "8787 最终成功率".into(),
+                },
+                OvRow {
+                    label: "反代最终成功率".into(),
+                    sub: format!("{} / {}", ovm_int(s.relay.ok), ovm_int(s.relay.attempts)),
+                    value: ovm_pct_s(s.relay.success_pct),
+                    frac: (s.relay.success_pct / 100.0) as f32,
+                    tone: ovm_ok_tone(s.relay.success_pct, s.relay.attempts > 0.0),
+                    tip: "反代最终成功率".into(),
+                },
+            ];
+            model.cmp = Some((ovm_side_chan("8787 网关", &s.gw, ""), ovm_side_chan("反代", &s.relay, "")));
+            model.loading = no_stats;
+            model
+        }
+        "gw_calls" => ovm_chan_model(s, &s.gw, &s.relay, true, no_stats),
+        "relay_calls" => ovm_chan_model(s, &s.relay, &s.gw, false, no_stats),
+        "compare_calls" => {
+            let mut model = OvModel::base(
+                ovm_rate_s(merged.req_per_min),
+                "合并次/分",
+                OvTone::Accent,
+                format!("8787 成功 {} ｜ 反代 成功 {}", ovm_int(s.gw.ok), ovm_int(s.relay.ok)),
+            )
+            .m("8787 成功率", ovm_pct_s(s.gw.success_pct), ovm_ok_tone(s.gw.success_pct, s.gw.attempts > 0.0), "8787 独立成功率")
+            .m("反代成功率", ovm_pct_s(s.relay.success_pct), ovm_ok_tone(s.relay.success_pct, s.relay.attempts > 0.0), "反代独立成功率")
+            .m("8787 速率", format!("{}/分", ovm_rate_s(s.gw.req_per_min)), OvTone::Neutral, "8787 独立速率")
+            .m("反代速率", format!("{}/分", ovm_rate_s(s.relay.req_per_min)), OvTone::Neutral, "反代独立速率")
+            .m("8787 尝试", ovm_int(s.gw.attempts), OvTone::Neutral, "8787 独立尝试")
+            .m("反代尝试", ovm_int(s.relay.attempts), OvTone::Neutral, "反代独立尝试")
+            .note("双栏并列：8787 与反代各自独立统计，不混算")
+            .with_tip("8787 网关 vs 反代：两套独立调用统计并列展示");
+            let total = (s.gw.attempts + s.relay.attempts).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "8787 尝试".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(s.gw.success_pct)),
+                    value: ovm_int(s.gw.attempts),
+                    frac: (s.gw.attempts / total) as f32,
+                    tone: OvTone::Accent,
+                    tip: "8787 独立尝试".into(),
+                },
+                OvRow {
+                    label: "反代尝试".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(s.relay.success_pct)),
+                    value: ovm_int(s.relay.attempts),
+                    frac: (s.relay.attempts / total) as f32,
+                    tone: OvTone::Accent,
+                    tip: "反代独立尝试".into(),
+                },
+                OvRow {
+                    label: "8787 成功".into(),
+                    sub: format!("均耗时 {}", ovm_ms_s(s.gw.avg_ms)),
+                    value: ovm_int(s.gw.ok),
+                    frac: (s.gw.ok / total) as f32,
+                    tone: OvTone::Ok,
+                    tip: "8787 成功数".into(),
+                },
+                OvRow {
+                    label: "反代成功".into(),
+                    sub: format!("均耗时 {}", ovm_ms_s(s.relay.avg_ms)),
+                    value: ovm_int(s.relay.ok),
+                    frac: (s.relay.ok / total) as f32,
+                    tone: OvTone::Ok,
+                    tip: "反代成功数".into(),
+                },
+            ];
+            model.cmp = Some((ovm_side_chan("8787 网关", &s.gw, ""), ovm_side_chan("反代", &s.relay, "")));
+            model.loading = no_stats;
+            model
+        }
+        "gw_latency" => ovm_latency_model(s, &s.gw, true, no_stats),
+        "relay_latency" => ovm_latency_model(s, &s.relay, false, no_stats),
+        "latency_compare" => {
+            let max_ms = s
+                .gw
+                .avg_ms
+                .max(s.gw.ok_avg_ms)
+                .max(s.gw.ttft_avg_ms)
+                .max(s.relay.avg_ms)
+                .max(s.relay.ok_avg_ms)
+                .max(s.relay.ttft_avg_ms)
+                .max(1.0);
+            let mut model = OvModel::base(
+                ovm_ms_s(s.gw.avg_ms),
+                "8787 平均耗时",
+                OvTone::Neutral,
+                format!("反代 {} · 差 {}", ovm_ms_s(s.relay.avg_ms), ovm_ms_s((s.gw.avg_ms - s.relay.avg_ms).abs())),
+            )
+            .m("8787 均耗时", ovm_ms_s(s.gw.avg_ms), OvTone::Neutral, "8787 平均耗时")
+            .m("反代均耗时", ovm_ms_s(s.relay.avg_ms), OvTone::Neutral, "反代平均耗时")
+            .m("8787 成功均耗时", ovm_ms_s(s.gw.ok_avg_ms), OvTone::Neutral, "8787 成功请求平均耗时")
+            .m("反代成功均耗时", ovm_ms_s(s.relay.ok_avg_ms), OvTone::Neutral, "反代成功请求平均耗时")
+            .m("8787 TTFT", ovm_ms_s(s.gw.ttft_avg_ms), OvTone::Neutral, "8787 首字延迟")
+            .m("反代 TTFT", ovm_ms_s(s.relay.ttft_avg_ms), OvTone::Neutral, "反代首字延迟")
+            .note("延迟对比：两通道独立均值，不混算")
+            .with_tip("8787 vs 反代 延迟对比：平均 / 成功均 / TTFT");
+            model.rows = vec![
+                OvRow {
+                    label: "8787 平均".into(),
+                    sub: format!("成功均 {}", ovm_ms_s(s.gw.ok_avg_ms)),
+                    value: ovm_ms_s(s.gw.avg_ms),
+                    frac: (s.gw.avg_ms / max_ms) as f32,
+                    tone: OvTone::Accent,
+                    tip: "8787 平均耗时".into(),
+                },
+                OvRow {
+                    label: "反代 平均".into(),
+                    sub: format!("成功均 {}", ovm_ms_s(s.relay.ok_avg_ms)),
+                    value: ovm_ms_s(s.relay.avg_ms),
+                    frac: (s.relay.avg_ms / max_ms) as f32,
+                    tone: OvTone::Accent,
+                    tip: "反代平均耗时".into(),
+                },
+                OvRow {
+                    label: "8787 TTFT".into(),
+                    sub: "首字延迟".into(),
+                    value: ovm_ms_s(s.gw.ttft_avg_ms),
+                    frac: (s.gw.ttft_avg_ms / max_ms) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "8787 首字延迟".into(),
+                },
+                OvRow {
+                    label: "反代 TTFT".into(),
+                    sub: "首字延迟".into(),
+                    value: ovm_ms_s(s.relay.ttft_avg_ms),
+                    frac: (s.relay.ttft_avg_ms / max_ms) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "反代首字延迟".into(),
+                },
+            ];
+            model.cmp = Some((
+                ovm_side_latency("8787 网关", &s.gw),
+                ovm_side_latency("反代", &s.relay),
+            ));
+            model.loading = no_stats;
+            model
+        }
+        "rev_checkin" => {
+            let c = &s.ck_relay;
+            let denom = c.enabled.max(c.ok + c.failed + c.pending + c.risk_skip).max(1.0);
+            let has = c.ok + c.failed > 0.0;
+            let mut model = OvModel::base(
+                ovm_int(c.ok),
+                "成功",
+                OvTone::Ok,
+                format!("失败 {} · 待签 {} · 风险跳过 {}", ovm_int(c.failed), ovm_int(c.pending), ovm_int(c.risk_skip)),
+            )
+            .m("成功率", ovm_pct_s(c.success_pct), ovm_ok_tone(c.success_pct, has), "反代今日签到成功 / (成功 + 失败)")
+            .m("成功", ovm_int(c.ok), OvTone::Ok, "反代账号今日签到成功数")
+            .m("失败", ovm_int(c.failed), if c.failed > 0.0 { OvTone::Bad } else { OvTone::Ok }, "反代账号今日签到失败数")
+            .m("待签", ovm_int(c.pending), if c.pending > 0.0 { OvTone::Warn } else { OvTone::Ok }, "启用账号中尚未签到")
+            .m("风险跳过", ovm_int(c.risk_skip), OvTone::Warn, "风控/风险跳过次数")
+            .m("已签 / 启用", format!("{} / {}", ovm_int(c.checked), ovm_int(c.enabled)), OvTone::Neutral, "已执行签到 / 启用账号数")
+            .m("启用 / 账号总数", format!("{} / {}", ovm_int(c.enabled), ovm_int(c.accounts)), OvTone::Neutral, "启用账号 / 反代账号总数")
+            .m("站点 / 平台", format!("{} / {}", ovm_int(c.relay_sites), ovm_int(c.platform)), OvTone::Neutral, "反代站点任务 / 平台任务记录数")
+            .note("反代签到独立口径：只统计订阅池/反代账号，不混入站点签到")
+            .with_tip("反代今日签到：成功/失败/待签/成功率独立统计");
+            model.ring_center = ovm_pct_s(c.success_pct);
+            model = model
+                .seg("成功", c.ok as f32, ovm_int(c.ok), OvTone::Ok)
+                .seg("失败", c.failed as f32, ovm_int(c.failed), OvTone::Bad)
+                .seg("待签", c.pending as f32, ovm_int(c.pending), OvTone::Warn)
+                .seg("风险跳过", c.risk_skip as f32, ovm_int(c.risk_skip), OvTone::Neutral);
+            model.rows = vec![
+                OvRow {
+                    label: "成功".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(c.success_pct)),
+                    value: ovm_int(c.ok),
+                    frac: (c.ok / denom) as f32,
+                    tone: OvTone::Ok,
+                    tip: "反代签到成功".into(),
+                },
+                OvRow {
+                    label: "失败".into(),
+                    sub: "今日失败".into(),
+                    value: ovm_int(c.failed),
+                    frac: (c.failed / denom) as f32,
+                    tone: OvTone::Bad,
+                    tip: "反代签到失败".into(),
+                },
+                OvRow {
+                    label: "待签".into(),
+                    sub: format!("启用 {}", ovm_int(c.enabled)),
+                    value: ovm_int(c.pending),
+                    frac: (c.pending / denom) as f32,
+                    tone: OvTone::Warn,
+                    tip: "尚未签到的启用账号".into(),
+                },
+                OvRow {
+                    label: "风险跳过".into(),
+                    sub: format!("已签 {}", ovm_int(c.checked)),
+                    value: ovm_int(c.risk_skip),
+                    frac: (c.risk_skip / denom) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "风控跳过".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "site_checkin" => {
+            let n = &s.ck_normal;
+            let denom = n.total.max(n.ok + n.failed + n.pending).max(1.0);
+            let has = n.ran > 0.0;
+            let mut model = OvModel::base(
+                ovm_int(n.ok),
+                "成功",
+                OvTone::Ok,
+                format!("失败 {} · 待签 {} · 已跑 {}/{}", ovm_int(n.failed), ovm_int(n.pending), ovm_int(n.ran), ovm_int(n.total)),
+            )
+            .m("成功率", ovm_pct_s(n.success_pct), ovm_ok_tone(n.success_pct, has), "站点今日签到成功 / 已跑")
+            .m("成功", ovm_int(n.ok), OvTone::Ok, "站点今日签到成功")
+            .m("失败", ovm_int(n.failed), if n.failed > 0.0 { OvTone::Bad } else { OvTone::Ok }, "站点今日签到失败")
+            .m("待签", ovm_int(n.pending), if n.pending > 0.0 { OvTone::Warn } else { OvTone::Ok }, "今日尚未签到的站点")
+            .m("连续失败站点", ovm_int(n.failing), if n.failing > 0.0 { OvTone::Warn } else { OvTone::Ok }, "连续失败计数站点")
+            .m("今日入账", format!("{:.2}", n.today_in), OvTone::Accent, "站点签到今日入账")
+            .m("已跑 / 站点", format!("{} / {}", ovm_int(n.ran), ovm_int(n.total)), OvTone::Neutral, "今日已执行 / 站点总数")
+            .with_tip("站点今日签到：成功/失败/待签/成功率独立统计");
+            model.ring_center = ovm_pct_s(n.success_pct);
+            model = model
+                .seg("成功", n.ok as f32, ovm_int(n.ok), OvTone::Ok)
+                .seg("失败", n.failed as f32, ovm_int(n.failed), OvTone::Bad)
+                .seg("待签", n.pending as f32, ovm_int(n.pending), OvTone::Warn);
+            model.rows = vec![
+                OvRow {
+                    label: "成功".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(n.success_pct)),
+                    value: ovm_int(n.ok),
+                    frac: (n.ok / denom) as f32,
+                    tone: OvTone::Ok,
+                    tip: "站点签到成功".into(),
+                },
+                OvRow {
+                    label: "失败".into(),
+                    sub: format!("连续失败站点 {}", ovm_int(n.failing)),
+                    value: ovm_int(n.failed),
+                    frac: (n.failed / denom) as f32,
+                    tone: OvTone::Bad,
+                    tip: "站点签到失败".into(),
+                },
+                OvRow {
+                    label: "待签".into(),
+                    sub: format!("站点总数 {}", ovm_int(n.total)),
+                    value: ovm_int(n.pending),
+                    frac: (n.pending / denom) as f32,
+                    tone: OvTone::Warn,
+                    tip: "待签站点".into(),
+                },
+                OvRow {
+                    label: "今日入账".into(),
+                    sub: "站点签到".into(),
+                    value: format!("{:.2}", n.today_in),
+                    frac: 1.0,
+                    tone: OvTone::Accent,
+                    tip: "签到今日入账".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "checkin_compare" => {
+            let n = &s.ck_normal;
+            let r = &s.ck_relay;
+            let mut model = OvModel::base(
+                format!("{} / {}", ovm_int(n.ok), ovm_int(r.ok)),
+                "成功（站点 / 反代）",
+                OvTone::Ok,
+                format!("站点成功率 {} ｜ 反代成功率 {}", ovm_pct_s(n.success_pct), ovm_pct_s(r.success_pct)),
+            )
+            .m("站点成功率", ovm_pct_s(n.success_pct), ovm_ok_tone(n.success_pct, n.ran > 0.0), "普通站点签到成功率")
+            .m("反代成功率", ovm_pct_s(r.success_pct), ovm_ok_tone(r.success_pct, r.ok + r.failed > 0.0), "反代签到成功率")
+            .m("站点待签", ovm_int(n.pending), OvTone::Warn, "站点待签数")
+            .m("反代待签", ovm_int(r.pending), OvTone::Warn, "反代待签数")
+            .note("两套签到口径独立并列，不混合计算")
+            .with_tip("签到双通道对比：普通站点签到 vs 反代签到");
+            let sn = OvSide {
+                title: "站点签到".into(),
+                head: ovm_int(n.ok),
+                unit: "成功".into(),
+                tone: OvTone::Ok,
+                metrics: vec![
+                    ovm_metric("失败", ovm_int(n.failed), OvTone::Bad, "站点失败"),
+                    ovm_metric("待签", ovm_int(n.pending), OvTone::Warn, "站点待签"),
+                    ovm_metric("已跑", format!("{}/{}", ovm_int(n.ran), ovm_int(n.total)), OvTone::Neutral, "已跑/总数"),
+                    ovm_metric("成功率", ovm_pct_s(n.success_pct), ovm_ok_tone(n.success_pct, n.ran > 0.0), "站点成功率"),
+                    ovm_metric("今日入账", format!("{:.2}", n.today_in), OvTone::Accent, "站点今日入账"),
+                    ovm_metric("连续失败", ovm_int(n.failing), OvTone::Warn, "连续失败站点"),
+                ],
+                note: "普通站点签到（独立口径）".into(),
+            };
+            let sr = OvSide {
+                title: "反代签到".into(),
+                head: ovm_int(r.ok),
+                unit: "成功".into(),
+                tone: OvTone::Ok,
+                metrics: vec![
+                    ovm_metric("失败", ovm_int(r.failed), OvTone::Bad, "反代失败"),
+                    ovm_metric("待签", ovm_int(r.pending), OvTone::Warn, "反代待签"),
+                    ovm_metric("已签/启用", format!("{}/{}", ovm_int(r.checked), ovm_int(r.enabled)), OvTone::Neutral, "已签/启用"),
+                    ovm_metric("成功率", ovm_pct_s(r.success_pct), ovm_ok_tone(r.success_pct, r.ok + r.failed > 0.0), "反代成功率"),
+                    ovm_metric("风险跳过", ovm_int(r.risk_skip), OvTone::Neutral, "风险跳过"),
+                    ovm_metric("账号总数", ovm_int(r.accounts), OvTone::Neutral, "反代账号总数"),
+                ],
+                note: "反代账号签到（独立口径）".into(),
+            };
+            model.cmp = Some((sn, sr));
+            let mx = n.ok.max(n.failed).max(n.pending).max(r.ok).max(r.failed).max(r.pending).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "站点成功".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(n.success_pct)),
+                    value: ovm_int(n.ok),
+                    frac: (n.ok / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "站点签到成功".into(),
+                },
+                OvRow {
+                    label: "反代成功".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(r.success_pct)),
+                    value: ovm_int(r.ok),
+                    frac: (r.ok / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "反代签到成功".into(),
+                },
+                OvRow {
+                    label: "站点失败".into(),
+                    sub: "普通签到".into(),
+                    value: ovm_int(n.failed),
+                    frac: (n.failed / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "站点签到失败".into(),
+                },
+                OvRow {
+                    label: "反代失败".into(),
+                    sub: "反代签到".into(),
+                    value: ovm_int(r.failed),
+                    frac: (r.failed / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "反代签到失败".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "checkin_failing" => {
+            let n = &s.ck_normal;
+            let r = &s.ck_relay;
+            let pending_total = n.pending + r.pending;
+            let mut model = OvModel::base(
+                ovm_int(n.failing),
+                "连续失败站点",
+                if n.failing > 0.0 { OvTone::Warn } else { OvTone::Ok },
+                format!("今日失败 {} · 待签 {} · 反代失败 {}", ovm_int(n.failed), ovm_int(pending_total), ovm_int(r.failed)),
+            )
+            .m("连续失败站点", ovm_int(n.failing), if n.failing > 0.0 { OvTone::Warn } else { OvTone::Ok }, "站点连续失败计数")
+            .m("今日失败", ovm_int(n.failed), if n.failed > 0.0 { OvTone::Bad } else { OvTone::Ok }, "站点今日失败")
+            .m("站点待签", ovm_int(n.pending), OvTone::Warn, "站点待签")
+            .m("反代失败", ovm_int(r.failed), if r.failed > 0.0 { OvTone::Bad } else { OvTone::Ok }, "反代签到失败")
+            .m("反代待签", ovm_int(r.pending), OvTone::Warn, "反代待签")
+            .m("待处理合计", ovm_int(n.failed + n.failing + pending_total + r.failed), OvTone::Accent, "失败 + 待签合计")
+            .note("签到失败/待签诊断：站点与反代分列，不混合")
+            .with_tip("签到失败 / 待签诊断：站点与反代独立口径");
+            let mx = n.failed.max(n.pending).max(n.failing).max(r.failed).max(r.pending).max(1.0);
+            model.rows.push(OvRow {
+                label: "站点失败".into(),
+                sub: format!("连续失败站点 {}", ovm_int(n.failing)),
+                value: ovm_int(n.failed),
+                frac: (n.failed / mx) as f32,
+                tone: OvTone::Bad,
+                tip: "站点今日签到失败".into(),
+            });
+            model.rows.push(OvRow {
+                label: "站点待签".into(),
+                sub: format!("已跑/总数 {}/{}", ovm_int(n.ran), ovm_int(n.total)),
+                value: ovm_int(n.pending),
+                frac: (n.pending / mx) as f32,
+                tone: OvTone::Warn,
+                tip: "站点待签".into(),
+            });
+            model.rows.push(OvRow {
+                label: "反代失败".into(),
+                sub: format!("启用 {}", ovm_int(r.enabled)),
+                value: ovm_int(r.failed),
+                frac: (r.failed / mx) as f32,
+                tone: OvTone::Bad,
+                tip: "反代签到失败".into(),
+            });
+            model.rows.push(OvRow {
+                label: "反代待签".into(),
+                sub: format!("已签 {}", ovm_int(r.checked)),
+                value: ovm_int(r.pending),
+                frac: (r.pending / mx) as f32,
+                tone: OvTone::Warn,
+                tip: "反代待签".into(),
+            });
+            for ck in s.recent_ck.iter().filter(|c| !c.ok).take(8) {
+                let msg = if ck.message.is_empty() { "签到失败".to_string() } else { ovm_short(&ck.message, 28) };
+                model.rows.push(OvRow {
+                    label: ovm_short(&ck.name, 22),
+                    sub: msg.clone(),
+                    value: "失败".into(),
+                    frac: 1.0,
+                    tone: OvTone::Bad,
+                    tip: format!("站点 {}：{}", ck.name, ck.message),
+                });
+            }
+            if s.recent_ck.iter().all(|c| c.ok) {
+                model = model.note("最近签到记录均为成功；待签/连续失败统计见上方");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "checkin_income" => {
+            let n = &s.ck_normal;
+            let u = &s.usage;
+            let mut model = OvModel::base(
+                format!("{:.2}", n.today_in),
+                "今日入账",
+                OvTone::Accent,
+                format!("站点成功 {} · 失败 {} · 待签 {}", ovm_int(n.ok), ovm_int(n.failed), ovm_int(n.pending)),
+            )
+            .m("今日入账", format!("{:.2}", n.today_in), OvTone::Accent, "站点签到今日入账")
+            .m("积分今日", format!("{:.2}", u.points_today), OvTone::Accent, "usage_today.points_today")
+            .m("普通余额", format!("{:.2}", u.normal_balance), OvTone::Neutral, "普通站点余额合计")
+            .m("大额余额", format!("{:.2}", u.big_balance), OvTone::Neutral, "大额站点余额合计")
+            .m("总余额", format!("{:.2}", u.balance), OvTone::Neutral, "普通 + 大额余额")
+            .m("大额站点数", ovm_int(u.big_count), OvTone::Neutral, "大额余额站点数")
+            .m("已签 / 已跑", format!("{} / {}", ovm_int(n.ok), ovm_int(n.ran)), OvTone::Neutral, "今日签到成功 / 已跑")
+            .note("签到入账与余额来自 /api/checkin/usage 的 usage_today 与 checkin_today")
+            .with_tip("签到今日入账：站点签到入账 + 积分 + 余额概览");
+            let mx = n.today_in.abs().max(u.balance.abs()).max(u.normal_balance.abs()).max(u.big_balance.abs()).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "今日入账".into(),
+                    sub: "站点签到".into(),
+                    value: format!("{:.2}", n.today_in),
+                    frac: (n.today_in.abs() / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "今日入账".into(),
+                },
+                OvRow {
+                    label: "普通余额".into(),
+                    sub: "站点余额".into(),
+                    value: format!("{:.2}", u.normal_balance),
+                    frac: (u.normal_balance.abs() / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "普通余额".into(),
+                },
+                OvRow {
+                    label: "大额余额".into(),
+                    sub: format!("{} 站", ovm_int(u.big_count)),
+                    value: format!("{:.2}", u.big_balance),
+                    frac: (u.big_balance.abs() / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "大额余额".into(),
+                },
+                OvRow {
+                    label: "积分今日".into(),
+                    sub: "usage_today".into(),
+                    value: format!("{:.2}", u.points_today),
+                    frac: (u.points_today.abs() / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "今日积分".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "realtime_cool" => ovm_cool_model(s, false),
+        "sensenova_cool" => ovm_cool_model(s, true),
+        "acct_health" => {
+            let h = &s.health_sum;
+            let normal = (h.total - h.cooling - h.needs_relogin).max(0.0);
+            let mut model = OvModel::base(
+                ovm_int(h.total),
+                "账号",
+                OvTone::Accent,
+                format!("冷却 {} · 限速 {} · 需重登 {} · 异常 {}", ovm_int(h.cooling), ovm_int(h.rate_limited), ovm_int(h.needs_relogin), ovm_int(h.failing)),
+            )
+            .m("8787 账号", ovm_int(h.gateway), OvTone::Neutral, "8787 网关账号数")
+            .m("反代账号", ovm_int(h.relay), OvTone::Neutral, "反代账号数")
+            .m("冷却中", ovm_int(h.cooling), if h.cooling > 0.0 { OvTone::Warn } else { OvTone::Ok }, "硬冷却或限速中的账号数")
+            .m("硬冷却", ovm_int(h.hard_cooled), if h.hard_cooled > 0.0 { OvTone::Bad } else { OvTone::Ok }, "cool_left_s > 0")
+            .m("限速中", ovm_int(h.rate_limited), if h.rate_limited > 0.0 { OvTone::Warn } else { OvTone::Ok }, "rate_left_s > 0")
+            .m("需重登", ovm_int(h.needs_relogin), if h.needs_relogin > 0.0 { OvTone::Bad } else { OvTone::Ok }, "needs_relogin 账号")
+            .m("异常账号", ovm_int(h.failing), if h.failing > 0.0 { OvTone::Warn } else { OvTone::Ok }, "连续失败或失败多于成功")
+            .m("商汤置顶", ovm_int(h.pinned), OvTone::Accent, "商汤账号数（列表始终置顶）")
+            .note("账号健康分布来自实时 account_health 汇总")
+            .with_tip("账号健康分布：正常 / 冷却 / 限速 / 需重登 / 异常");
+            model.ring_center = ovm_int(h.total);
+            model = model
+                .seg("正常", normal as f32, ovm_int(normal), OvTone::Ok)
+                .seg("冷却", h.cooling as f32, ovm_int(h.cooling), OvTone::Warn)
+                .seg("需重登", h.needs_relogin as f32, ovm_int(h.needs_relogin), OvTone::Bad);
+            let mx = h.total.max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "正常".into(),
+                    sub: format!("{} / {}", ovm_int(normal), ovm_int(h.total)),
+                    value: ovm_int(normal),
+                    frac: (normal / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "正常账号".into(),
+                },
+                OvRow {
+                    label: "冷却中".into(),
+                    sub: format!("硬冷却 {} · 限速 {}", ovm_int(h.hard_cooled), ovm_int(h.rate_limited)),
+                    value: ovm_int(h.cooling),
+                    frac: (h.cooling / mx) as f32,
+                    tone: OvTone::Warn,
+                    tip: "冷却/限速账号".into(),
+                },
+                OvRow {
+                    label: "需重登".into(),
+                    sub: "needs_relogin".into(),
+                    value: ovm_int(h.needs_relogin),
+                    frac: (h.needs_relogin / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "需要重新登录".into(),
+                },
+                OvRow {
+                    label: "异常账号".into(),
+                    sub: "连续失败或失败多于成功".into(),
+                    value: ovm_int(h.failing),
+                    frac: (h.failing / mx) as f32,
+                    tone: OvTone::Warn,
+                    tip: "异常账号".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "acct_scope" => {
+            let h = &s.health_sum;
+            let gw: Vec<&OvAcct> = s.accounts.iter().filter(|a| a.scope == "gateway").collect();
+            let rl: Vec<&OvAcct> = s.accounts.iter().filter(|a| a.scope != "gateway").collect();
+            let stat = |rows: &[&OvAcct]| -> (f64, f64, f64, f64, f64) {
+                let cool = rows.iter().filter(|a| a.cooling).count() as f64;
+                let rate = rows.iter().filter(|a| a.rate_limited).count() as f64;
+                let relogin = rows.iter().filter(|a| a.needs_relogin).count() as f64;
+                let fail = rows.iter().filter(|a| a.consec_fail > 0.0 || a.fail > a.ok).count() as f64;
+                let ok = rows.iter().map(|a| a.ok).sum::<f64>();
+                let att = rows.iter().map(|a| a.attempts).sum::<f64>();
+                (cool, rate, relogin, fail, v679_pct(ok, att))
+            };
+            let (gc, gr, gl, gf, gp) = stat(&gw);
+            let (rc, rr, rl, rf, rp) = stat(&rl);
+            let mut model = OvModel::base(
+                format!("{} / {}", ovm_int(h.gateway), ovm_int(h.relay)),
+                "8787 / 反代账号",
+                OvTone::Accent,
+                format!("8787 冷却 {} ｜ 反代 冷却 {}", ovm_int(gc), ovm_int(rc)),
+            )
+            .m("8787 账号", ovm_int(h.gateway), OvTone::Neutral, "8787 网关账号数")
+            .m("反代账号", ovm_int(h.relay), OvTone::Neutral, "反代账号数")
+            .m("8787 冷却", ovm_int(gc), if gc > 0.0 { OvTone::Warn } else { OvTone::Ok }, "8787 冷却账号")
+            .m("反代冷却", ovm_int(rc), if rc > 0.0 { OvTone::Warn } else { OvTone::Ok }, "反代冷却账号")
+            .m("8787 需重登", ovm_int(gl), if gl > 0.0 { OvTone::Bad } else { OvTone::Ok }, "8787 需重登")
+            .m("反代需重登", ovm_int(rl), if rl > 0.0 { OvTone::Bad } else { OvTone::Ok }, "反代需重登")
+            .m("8787 成功率", ovm_pct_s(gp), ovm_ok_tone(gp, true), "8787 账号累计成功/尝试")
+            .m("反代成功率", ovm_pct_s(rp), ovm_ok_tone(rp, true), "反代账号累计成功/尝试")
+            .note("8787 与反代账号分池独立统计")
+            .with_tip("8787 vs 反代 账号分池：数量 / 冷却 / 限速 / 需重登独立对比");
+            model.cmp = Some((
+                OvSide {
+                    title: "8787 账号".into(),
+                    head: ovm_int(h.gateway),
+                    unit: "个".into(),
+                    tone: OvTone::Accent,
+                    metrics: vec![
+                        ovm_metric("冷却", ovm_int(gc), if gc > 0.0 { OvTone::Warn } else { OvTone::Ok }, "8787 冷却"),
+                        ovm_metric("限速", ovm_int(gr), if gr > 0.0 { OvTone::Warn } else { OvTone::Ok }, "8787 限速"),
+                        ovm_metric("需重登", ovm_int(gl), if gl > 0.0 { OvTone::Bad } else { OvTone::Ok }, "8787 需重登"),
+                        ovm_metric("异常", ovm_int(gf), if gf > 0.0 { OvTone::Warn } else { OvTone::Ok }, "8787 异常账号"),
+                        ovm_metric("成功率", ovm_pct_s(gp), ovm_ok_tone(gp, true), "8787 累计成功率"),
+                    ],
+                    note: "8787 网关账号池".into(),
+                },
+                OvSide {
+                    title: "反代账号".into(),
+                    head: ovm_int(h.relay),
+                    unit: "个".into(),
+                    tone: OvTone::Accent,
+                    metrics: vec![
+                        ovm_metric("冷却", ovm_int(rc), if rc > 0.0 { OvTone::Warn } else { OvTone::Ok }, "反代冷却"),
+                        ovm_metric("限速", ovm_int(rr), if rr > 0.0 { OvTone::Warn } else { OvTone::Ok }, "反代限速"),
+                        ovm_metric("需重登", ovm_int(rl), if rl > 0.0 { OvTone::Bad } else { OvTone::Ok }, "反代需重登"),
+                        ovm_metric("异常", ovm_int(rf), if rf > 0.0 { OvTone::Warn } else { OvTone::Ok }, "反代异常账号"),
+                        ovm_metric("成功率", ovm_pct_s(rp), ovm_ok_tone(rp, true), "反代累计成功率"),
+                    ],
+                    note: "订阅池 / 反代账号池".into(),
+                },
+            ));
+            let mx = h.gateway.max(h.relay).max(gc).max(rc).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "8787 账号".into(),
+                    sub: format!("冷却 {} · 需重登 {}", ovm_int(gc), ovm_int(gl)),
+                    value: ovm_int(h.gateway),
+                    frac: (h.gateway / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "8787 账号".into(),
+                },
+                OvRow {
+                    label: "反代账号".into(),
+                    sub: format!("冷却 {} · 需重登 {}", ovm_int(rc), ovm_int(rl)),
+                    value: ovm_int(h.relay),
+                    frac: (h.relay / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "反代账号".into(),
+                },
+                OvRow {
+                    label: "8787 冷却".into(),
+                    sub: "独立账号池".into(),
+                    value: ovm_int(gc),
+                    frac: (gc / mx) as f32,
+                    tone: OvTone::Warn,
+                    tip: "8787 冷却".into(),
+                },
+                OvRow {
+                    label: "反代冷却".into(),
+                    sub: "独立账号池".into(),
+                    value: ovm_int(rc),
+                    frac: (rc / mx) as f32,
+                    tone: OvTone::Warn,
+                    tip: "反代冷却".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "acct_failing" => {
+            let h = &s.health_sum;
+            let mut model = OvModel::base(
+                ovm_int(h.failing),
+                "异常账号",
+                if h.failing > 0.0 { OvTone::Warn } else { OvTone::Ok },
+                format!("需重登 {} · 冷却 {}", ovm_int(h.needs_relogin), ovm_int(h.cooling)),
+            )
+            .m("异常账号", ovm_int(h.failing), if h.failing > 0.0 { OvTone::Warn } else { OvTone::Ok }, "连续失败或失败多于成功")
+            .m("需重登", ovm_int(h.needs_relogin), if h.needs_relogin > 0.0 { OvTone::Bad } else { OvTone::Ok }, "needs_relogin")
+            .m("冷却中", ovm_int(h.cooling), if h.cooling > 0.0 { OvTone::Warn } else { OvTone::Ok }, "冷却/限速")
+            .m("硬冷却", ovm_int(h.hard_cooled), OvTone::Warn, "cool_left_s > 0")
+            .m("限速中", ovm_int(h.rate_limited), OvTone::Warn, "rate_left_s > 0")
+            .m("账号总数", ovm_int(h.total), OvTone::Neutral, "账号总数")
+            .note("异常账号 Top：连续失败 / 需重登 / 冷却优先")
+            .with_tip("异常账号 Top：来自实时 account_health");
+            for a in s
+                .accounts
+                .iter()
+                .filter(|a| a.consec_fail > 0.0 || a.needs_relogin || a.cooling)
+                .take(12)
+            {
+                let sub = if a.needs_relogin {
+                    if a.last_error.is_empty() {
+                        "需重新登录".to_string()
+                    } else {
+                        format!("需重登：{}", ovm_short(&a.last_error, 24))
+                    }
+                } else if a.cooling {
+                    format!("冷却 {}s · 限速 {}s", a.cool_left_s as i64, a.rate_left_s as i64)
+                } else if !a.last_error.is_empty() {
+                    ovm_short(&a.last_error, 28)
+                } else {
+                    format!("连续失败 {} · 成功率 {}", ovm_int(a.consec_fail), ovm_pct_s(a.success_pct))
+                };
+                let value = if a.needs_relogin {
+                    "重登".to_string()
+                } else if a.consec_fail > 0.0 {
+                    format!("连败{}", ovm_int(a.consec_fail))
+                } else {
+                    format!("{}s", (a.cool_left_s.max(a.rate_left_s)) as i64)
+                };
+                let tone = if a.needs_relogin { OvTone::Bad } else { OvTone::Warn };
+                model.rows.push(OvRow {
+                    label: format!("{} · {}", ovm_short(&a.name, 18), ovm_scope_short(&a.scope)),
+                    sub,
+                    value,
+                    frac: (a.consec_fail / 10.0).clamp(0.0, 1.0) as f32,
+                    tone,
+                    tip: format!(
+                        "{}（{} / {}）：成功 {} 失败 {} 连续失败 {} 健康 {:.0}% {}",
+                        a.name,
+                        a.scope,
+                        a.gid,
+                        ovm_int(a.ok),
+                        ovm_int(a.fail),
+                        ovm_int(a.consec_fail),
+                        a.health * 100.0,
+                        a.last_error
+                    ),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("当前没有异常 / 冷却账号");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "acct_speed" => {
+            let mut idx: Vec<usize> = (0..s.accounts.len()).collect();
+            idx.sort_by(|&a, &b| {
+                s.accounts[b]
+                    .inflight
+                    .total_cmp(&s.accounts[a].inflight)
+                    .then_with(|| s.accounts[b].last_ms.total_cmp(&s.accounts[a].last_ms))
+            });
+            let inflight: f64 = s.accounts.iter().map(|a| a.inflight).sum();
+            let active = s.accounts.iter().filter(|a| a.inflight > 0.0).count() as f64;
+            let avg_speed = if !s.accounts.is_empty() {
+                s.accounts.iter().map(|a| a.speed_factor).sum::<f64>() / s.accounts.len() as f64
+            } else {
+                0.0
+            };
+            let avg_health = if !s.accounts.is_empty() {
+                s.accounts.iter().map(|a| a.health).sum::<f64>() / s.accounts.len() as f64
+            } else {
+                0.0
+            };
+            let max_ms = s.accounts.iter().map(|a| a.last_ms).fold(0.0f64, f64::max);
+            let max_inflight = s.accounts.iter().map(|a| a.inflight).fold(0.0f64, f64::max).max(1.0);
+            let mut model = OvModel::base(
+                ovm_int(inflight),
+                "实时并发",
+                OvTone::Accent,
+                format!("活跃账号 {} · 平均速度系数 {:.2} · 平均健康 {:.0}%", ovm_int(active), avg_speed, avg_health * 100.0),
+            )
+            .m("并发合计", ovm_int(inflight), OvTone::Accent, "所有账号 inflight 合计")
+            .m("活跃账号", ovm_int(active), OvTone::Neutral, "inflight > 0 的账号数")
+            .m("平均速度系数", format!("{:.2}", avg_speed), OvTone::Neutral, "speed_factor 均值")
+            .m("平均健康", ovm_pct_s(avg_health * 100.0), ovm_ok_tone(avg_health * 100.0, true), "health 均值")
+            .m("最慢最近耗时", ovm_ms_s(max_ms), OvTone::Neutral, "账号最近耗时最大值")
+            .m("账号总数", ovm_int(s.accounts.len() as f64), OvTone::Neutral, "实时健康列表账号数")
+            .note("并发与速度来自实时 account_health")
+            .with_tip("账号并发与速度：inflight / speed_factor / last_ms");
+            for &i in idx.iter().take(12) {
+                let a = &s.accounts[i];
+                model.rows.push(OvRow {
+                    label: format!("{} · {}", ovm_short(&a.name, 18), ovm_scope_short(&a.scope)),
+                    sub: format!("速度 {:.2} · 健康 {:.0}% · 成功率 {}", a.speed_factor, a.health * 100.0, ovm_pct_s(a.success_pct)),
+                    value: if a.inflight > 0.0 {
+                        format!("并发{}", ovm_int(a.inflight))
+                    } else {
+                        ovm_ms_s(a.last_ms)
+                    },
+                    frac: if a.inflight > 0.0 {
+                        (a.inflight / max_inflight) as f32
+                    } else {
+                        (a.last_ms / max_ms.max(1.0)) as f32
+                    },
+                    tone: if a.inflight > 0.0 { OvTone::Accent } else { OvTone::Neutral },
+                    tip: format!("{}：inflight {} · last_ms {} · speed_factor {:.2}", a.name, ovm_int(a.inflight), ovm_ms_s(a.last_ms), a.speed_factor),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无账号实时数据");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "series_trend" => {
+            let se = &s.series;
+            let mut model = OvModel::base(
+                ovm_int(se.total),
+                "窗口请求",
+                OvTone::Accent,
+                format!("成功 {} · 失败 {} · 成功率 {}", ovm_int(se.ok), ovm_int(se.fail), ovm_pct_s(se.success_pct)),
+            )
+            .m("成功率", ovm_pct_s(se.success_pct), ovm_ok_tone(se.success_pct, se.total > 0.0), "窗口成功 / 总请求")
+            .m("错误率", ovm_pct_s(se.error_pct), if se.error_pct > 5.0 { OvTone::Bad } else { OvTone::Ok }, "窗口失败 / 总请求")
+            .m("峰值", format!("{}/桶", ovm_int(se.peak)), OvTone::Accent, "单桶最大请求数")
+            .m("P95", ovm_int(se.p95), OvTone::Neutral, "桶请求 P95")
+            .m("平均/桶", format!("{:.1}", se.avg), OvTone::Neutral, "平均每桶请求")
+            .m("活跃桶", ovm_int(se.active_buckets), OvTone::Neutral, "有请求的桶数")
+            .m("窗口", format!("{} 分钟", se.minutes as i64), OvTone::Neutral, "趋势窗口分钟")
+            .m("桶宽", format!("{} 秒", se.bucket_secs as i64), OvTone::Neutral, "单桶秒数")
+            .note("趋势来自 /api/series（分钟桶）")
+            .with_tip("请求趋势：成功/失败按桶折线，窗口摘要见指标");
+            model.series = se.pts.iter().map(|&(_, o, f)| (o as f32, f as f32)).collect();
+            model.series_line = true;
+            model.series_ok = format!("成功 {}", ovm_int(se.ok));
+            model.series_fail = format!("失败 {}", ovm_int(se.fail));
+            let mx = se.peak.max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "成功".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(se.success_pct)),
+                    value: ovm_int(se.ok),
+                    frac: (se.ok / se.total.max(1.0)) as f32,
+                    tone: OvTone::Ok,
+                    tip: "窗口成功数".into(),
+                },
+                OvRow {
+                    label: "失败".into(),
+                    sub: format!("错误率 {}", ovm_pct_s(se.error_pct)),
+                    value: ovm_int(se.fail),
+                    frac: (se.fail / se.total.max(1.0)) as f32,
+                    tone: OvTone::Bad,
+                    tip: "窗口失败数".into(),
+                },
+                OvRow {
+                    label: "峰值".into(),
+                    sub: "单桶最大".into(),
+                    value: format!("{}/桶", ovm_int(se.peak)),
+                    frac: 1.0,
+                    tone: OvTone::Accent,
+                    tip: "单桶峰值".into(),
+                },
+                OvRow {
+                    label: "P95".into(),
+                    sub: "桶请求".into(),
+                    value: ovm_int(se.p95),
+                    frac: (se.p95 / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "P95".into(),
+                },
+            ];
+            model.loading = !s.has_series && !s.has_stats;
+            model
+        }
+        "series_peak" => {
+            let se = &s.series;
+            let mx = se.peak.max(1.0);
+            let mut model = OvModel::base(
+                format!("{}/桶", ovm_int(se.peak)),
+                "峰值请求",
+                OvTone::Accent,
+                format!("P95 {} · 平均/桶 {:.1} · 最大失败 {}", ovm_int(se.p95), se.avg, ovm_int(se.max_fail)),
+            )
+            .m("峰值", ovm_int(se.peak), OvTone::Accent, "单桶最大请求")
+            .m("P95", ovm_int(se.p95), OvTone::Neutral, "桶请求 P95")
+            .m("平均/桶", format!("{:.1}", se.avg), OvTone::Neutral, "平均每桶")
+            .m("峰值均值", format!("{:.1}", se.peak_avg), OvTone::Neutral, "peak_avg")
+            .m("最大失败", ovm_int(se.max_fail), OvTone::Bad, "单桶最大失败")
+            .m("活跃桶", ovm_int(se.active_buckets), OvTone::Neutral, "有请求桶数")
+            .m("成功桶", ovm_int(se.ok_buckets), OvTone::Ok, "成功桶数")
+            .m("失败桶", ovm_int(se.fail_buckets), OvTone::Bad, "失败桶数")
+            .with_tip("峰值与 P95：来自 /api/series summary");
+            model.series = se.pts.iter().map(|&(_, o, f)| (o as f32, f as f32)).collect();
+            model.series_line = false;
+            model.series_ok = format!("成功 {}", ovm_int(se.ok));
+            model.series_fail = format!("失败 {}", ovm_int(se.fail));
+            model.rows = vec![
+                OvRow {
+                    label: "峰值".into(),
+                    sub: "单桶最大".into(),
+                    value: format!("{}/桶", ovm_int(se.peak)),
+                    frac: 1.0,
+                    tone: OvTone::Accent,
+                    tip: "峰值".into(),
+                },
+                OvRow {
+                    label: "P95".into(),
+                    sub: "桶请求".into(),
+                    value: ovm_int(se.p95),
+                    frac: (se.p95 / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "P95".into(),
+                },
+                OvRow {
+                    label: "平均/桶".into(),
+                    sub: "窗口平均".into(),
+                    value: format!("{:.1}", se.avg),
+                    frac: (se.avg / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "平均/桶".into(),
+                },
+                OvRow {
+                    label: "最大失败".into(),
+                    sub: "单桶最大失败".into(),
+                    value: ovm_int(se.max_fail),
+                    frac: (se.max_fail / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "最大失败".into(),
+                },
+            ];
+            model.loading = !s.has_series && !s.has_stats;
+            model
+        }
+        "series_fail" => {
+            let se = &s.series;
+            let mut model = OvModel::base(
+                ovm_pct_s(se.error_pct),
+                "窗口错误率",
+                if se.error_pct > 5.0 { OvTone::Bad } else if se.error_pct > 1.0 { OvTone::Warn } else { OvTone::Ok },
+                format!("失败 {} · 最大失败/桶 {} · 失败桶 {}", ovm_int(se.fail), ovm_int(se.max_fail), ovm_int(se.fail_buckets)),
+            )
+            .m("失败总数", ovm_int(se.fail), if se.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "窗口失败总数")
+            .m("错误率", ovm_pct_s(se.error_pct), if se.error_pct > 5.0 { OvTone::Bad } else { OvTone::Ok }, "失败 / 总请求")
+            .m("最大失败", ovm_int(se.max_fail), OvTone::Bad, "单桶最大失败")
+            .m("失败桶", ovm_int(se.fail_buckets), OvTone::Bad, "存在失败的桶数")
+            .m("成功桶", ovm_int(se.ok_buckets), OvTone::Ok, "存在成功的桶数")
+            .m("活跃桶", ovm_int(se.active_buckets), OvTone::Neutral, "有请求桶数")
+            .m("成功率", ovm_pct_s(se.success_pct), ovm_ok_tone(se.success_pct, se.total > 0.0), "窗口成功率")
+            .m("窗口", format!("{} 分钟", se.minutes as i64), OvTone::Neutral, "趋势窗口")
+            .with_tip("失败趋势与错误率：来自 /api/series");
+            model.series = se.pts.iter().map(|&(_, o, f)| (o as f32, f as f32)).collect();
+            model.series_line = true;
+            model.series_ok = format!("成功 {}", ovm_int(se.ok));
+            model.series_fail = format!("失败 {}", ovm_int(se.fail));
+            let mx = se.fail.max(se.max_fail).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "失败总数".into(),
+                    sub: format!("错误率 {}", ovm_pct_s(se.error_pct)),
+                    value: ovm_int(se.fail),
+                    frac: 1.0,
+                    tone: OvTone::Bad,
+                    tip: "失败总数".into(),
+                },
+                OvRow {
+                    label: "最大失败/桶".into(),
+                    sub: "单桶峰值".into(),
+                    value: ovm_int(se.max_fail),
+                    frac: (se.max_fail / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "最大失败/桶".into(),
+                },
+                OvRow {
+                    label: "失败桶".into(),
+                    sub: format!("活跃桶 {}", ovm_int(se.active_buckets)),
+                    value: ovm_int(se.fail_buckets),
+                    frac: (se.fail_buckets / se.active_buckets.max(1.0)) as f32,
+                    tone: OvTone::Warn,
+                    tip: "失败桶数".into(),
+                },
+                OvRow {
+                    label: "成功总数".into(),
+                    sub: format!("成功率 {}", ovm_pct_s(se.success_pct)),
+                    value: ovm_int(se.ok),
+                    frac: (se.ok / se.total.max(1.0)) as f32,
+                    tone: OvTone::Ok,
+                    tip: "成功总数".into(),
+                },
+            ];
+            model.loading = !s.has_series && !s.has_stats;
+            model
+        }
+        "total_tokens" => {
+            let u = &s.usage;
+            let total = u.input_tokens + u.output_tokens;
+            let cache_pct = v679_pct(u.cached_tokens, u.input_tokens + u.cached_tokens);
+            let mx = u.input_tokens.max(u.output_tokens).max(u.cached_tokens).max(1.0);
+            let mut model = OvModel::base(
+                fmt_compact(total),
+                "Token (入+出)",
+                OvTone::Accent,
+                format!("输入 {} · 输出 {} · 缓存 {}", fmt_compact(u.input_tokens), fmt_compact(u.output_tokens), fmt_compact(u.cached_tokens)),
+            )
+            .m("输入", fmt_compact(u.input_tokens), OvTone::Neutral, "今日输入 Token")
+            .m("输出", fmt_compact(u.output_tokens), OvTone::Ok, "今日输出 Token")
+            .m("缓存命中", fmt_compact(u.cached_tokens), OvTone::Accent, "今日缓存读取 Token")
+            .m("缓存占比", ovm_pct_s(cache_pct), OvTone::Accent, "缓存 / (输入 + 缓存)")
+            .m("合计", fmt_compact(total), OvTone::Accent, "输入 + 输出")
+            .m("今日调用", ovm_int(u.calls), OvTone::Neutral, "usage_today.calls")
+            .m("错误", ovm_int(u.errors), if u.errors > 0.0 { OvTone::Bad } else { OvTone::Ok }, "usage_today.errors")
+            .m("已签", if u.checked_in_today { "是".into() } else { "否".into() }, if u.checked_in_today { OvTone::Ok } else { OvTone::Warn }, "今日是否已签到")
+            .note("Token 用量来自 /api/checkin/usage 的 usage_today")
+            .with_tip("今日 Token：输入 / 输出 / 缓存命中");
+            model.ring_center = fmt_compact(total);
+            model = model
+                .seg("输入", u.input_tokens as f32, fmt_compact(u.input_tokens), OvTone::Accent)
+                .seg("输出", u.output_tokens as f32, fmt_compact(u.output_tokens), OvTone::Ok)
+                .seg("缓存", u.cached_tokens as f32, fmt_compact(u.cached_tokens), OvTone::Neutral);
+            model.rows = vec![
+                OvRow {
+                    label: "输入".into(),
+                    sub: "prompt tokens".into(),
+                    value: fmt_compact(u.input_tokens),
+                    frac: (u.input_tokens / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "输入 Token".into(),
+                },
+                OvRow {
+                    label: "输出".into(),
+                    sub: "completion tokens".into(),
+                    value: fmt_compact(u.output_tokens),
+                    frac: (u.output_tokens / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "输出 Token".into(),
+                },
+                OvRow {
+                    label: "缓存命中".into(),
+                    sub: format!("占比 {}", ovm_pct_s(cache_pct)),
+                    value: fmt_compact(u.cached_tokens),
+                    frac: (u.cached_tokens / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "缓存命中 Token".into(),
+                },
+                OvRow {
+                    label: "今日调用".into(),
+                    sub: format!("错误 {}", ovm_int(u.errors)),
+                    value: ovm_int(u.calls),
+                    frac: (u.calls / u.calls.max(1.0)) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "今日调用数".into(),
+                },
+            ];
+            model.loading = no_usage;
+            model
+        }
+        "today_cost" => {
+            let u = &s.usage;
+            let mx = u.spend_cny.abs().max(u.today_in.abs()).max(u.points_spent.abs()).max(u.balance.abs()).max(1.0);
+            let mut model = OvModel::base(
+                fmt_money(u.spend_cny),
+                "今日消费 ¥",
+                OvTone::Accent,
+                format!("${:.4} · 积分 {:.2} · 入账 {}", u.spend_usd, u.points_spent, u.today_in),
+            )
+            .m("消费 CNY", format!("¥{}", fmt_money(u.spend_cny)), OvTone::Accent, "cost × 7.2 汇率折算")
+            .m("消费 USD", format!("${:.4}", u.spend_usd), OvTone::Neutral, "usage_today.spend_usd")
+            .m("积分消耗", format!("{:.2}", u.points_spent), OvTone::Neutral, "points_spent")
+            .m("今日入账", format!("{:.2}", u.today_in), OvTone::Ok, "签到今日入账")
+            .m("积分余额", format!("{:.2}", u.balance), OvTone::Accent, "points_balance")
+            .m("普通余额", format!("{:.2}", u.normal_balance), OvTone::Neutral, "normal_balance")
+            .m("大额余额", format!("{:.2}", u.big_balance), OvTone::Neutral, "big_balance")
+            .m("大额站点", ovm_int(u.big_count), OvTone::Neutral, "big_count")
+            .note("消费与入账来自 /api/checkin/usage 的 usage_today")
+            .with_tip("今日入账与消费：入账 / 消费 / 余额概览");
+            model.rows = vec![
+                OvRow {
+                    label: "今日消费".into(),
+                    sub: format!("${:.4}", u.spend_usd),
+                    value: format!("¥{}", fmt_money(u.spend_cny)),
+                    frac: (u.spend_cny.abs() / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "今日消费".into(),
+                },
+                OvRow {
+                    label: "今日入账".into(),
+                    sub: "签到入账".into(),
+                    value: format!("{:.2}", u.today_in),
+                    frac: (u.today_in.abs() / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "今日入账".into(),
+                },
+                OvRow {
+                    label: "积分消耗".into(),
+                    sub: "points_spent".into(),
+                    value: format!("{:.2}", u.points_spent),
+                    frac: (u.points_spent.abs() / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "积分消耗".into(),
+                },
+                OvRow {
+                    label: "积分余额".into(),
+                    sub: format!("普通 {:.2} · 大额 {:.2}", u.normal_balance, u.big_balance),
+                    value: format!("{:.2}", u.balance),
+                    frac: (u.balance.abs() / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "积分余额".into(),
+                },
+            ];
+            model.loading = no_usage;
+            model
+        }
+        "model_hot" => {
+            let mut rs: Vec<&OvRoute> = s.routes.iter().collect();
+            rs.sort_by(|a, b| b.attempts.total_cmp(&a.attempts).then_with(|| b.ok.total_cmp(&a.ok)));
+            let total_att: f64 = s.routes.iter().map(|r| r.attempts).sum();
+            let total_ok: f64 = s.routes.iter().map(|r| r.ok).sum();
+            let top = rs.first();
+            let top_share = top.map(|r| v679_pct(r.attempts, total_att)).unwrap_or(0.0);
+            let mut model = OvModel::base(
+                ovm_int(total_att),
+                "模型尝试合计",
+                OvTone::Accent,
+                format!("覆盖 {} 个模型 · Top1 占比 {}", rs.len(), ovm_pct_s(top_share)),
+            )
+            .m("模型数", ovm_int(rs.len() as f64), OvTone::Neutral, "路由表中的模型数")
+            .m("总尝试", ovm_int(total_att), OvTone::Neutral, "所有模型尝试合计")
+            .m("成功", ovm_int(total_ok), OvTone::Ok, "所有模型成功合计")
+            .m("失败", ovm_int(s.routes.iter().map(|r| r.fail).sum::<f64>()), OvTone::Bad, "所有模型失败合计")
+            .m("平均成功率", ovm_pct_s(v679_pct(total_ok, total_att)), ovm_ok_tone(v679_pct(total_ok, total_att), total_att > 0.0), "成功 / 尝试")
+            .m("Top1 模型", top.map(|r| ovm_short(&r.model, 20)).unwrap_or_else(|| "—".into()), OvTone::Accent, "尝试数最高的模型")
+            .m("Top1 尝试", top.map(|r| ovm_int(r.attempts)).unwrap_or_else(|| "—".into()), OvTone::Neutral, "Top1 模型尝试数")
+            .note("模型热度来自 stats.routes（按尝试次数排序）")
+            .with_tip("模型热度 Top：按尝试次数排序，展示成功率与占比");
+            let mx = rs.first().map(|r| r.attempts).unwrap_or(1.0).max(1.0);
+            for r in rs.iter().take(12) {
+                let name = if r.model.is_empty() { "（未知模型）" } else { r.model.as_str() };
+                model.rows.push(OvRow {
+                    label: ovm_short(name, 26),
+                    sub: format!("成功 {} · 失败 {} · 成功率 {}", ovm_int(r.ok), ovm_int(r.fail), ovm_pct_s(r.success_pct)),
+                    value: ovm_int(r.attempts),
+                    frac: (r.attempts / mx) as f32,
+                    tone: ovm_ok_tone(r.success_pct, r.attempts > 0.0),
+                    tip: format!("{}：尝试 {} · 成功 {} · 失败 {} · 成功率 {} · 均耗时 {}", name, ovm_int(r.attempts), ovm_int(r.ok), ovm_int(r.fail), ovm_pct_s(r.success_pct), ovm_ms_s(r.avg_ms)),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无模型路由指标（stats.routes 为空）");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "model_latency" => {
+            let mut rs: Vec<&OvRoute> = s.routes.iter().filter(|r| r.attempts > 0.0 || r.avg_ms > 0.0).collect();
+            rs.sort_by(|a, b| b.avg_ms.total_cmp(&a.avg_ms));
+            let mx = rs.first().map(|r| r.avg_ms).unwrap_or(1.0).max(1.0);
+            let top = rs.first();
+            let mut model = OvModel::base(
+                top.map(|r| ovm_ms_s(r.avg_ms)).unwrap_or_else(|| "—".into()),
+                "最慢模型均耗时",
+                OvTone::Neutral,
+                format!("总体均耗时 {} · 成功均 {} · TTFT {}", ovm_ms_s(s.sla.avg_ms), ovm_ms_s(s.sla.ok_avg_ms), ovm_ms_s(s.sla.ttft_avg_ms)),
+            )
+            .m("总体均耗时", ovm_ms_s(s.sla.avg_ms), OvTone::Neutral, "SLA 平均耗时")
+            .m("成功均耗时", ovm_ms_s(s.sla.ok_avg_ms), OvTone::Neutral, "成功请求平均耗时")
+            .m("首字 TTFT", ovm_ms_s(s.sla.ttft_avg_ms), OvTone::Neutral, "首字延迟均值")
+            .m("P95", ovm_ms_s(s.sla.p95), OvTone::Neutral, "T2S P95")
+            .m("P99", ovm_ms_s(s.sla.p99), OvTone::Neutral, "T2S P99")
+            .m("模型数", ovm_int(rs.len() as f64), OvTone::Neutral, "有调用的模型数")
+            .m("最慢模型", top.map(|r| ovm_short(&r.model, 20)).unwrap_or_else(|| "—".into()), OvTone::Warn, "平均耗时最高模型")
+            .note("模型延迟来自 stats.routes / stats.sla")
+            .with_tip("模型延迟与 TTFT：按平均耗时降序");
+            for r in rs.iter().take(12) {
+                let name = if r.model.is_empty() { "（未知模型）" } else { r.model.as_str() };
+                model.rows.push(OvRow {
+                    label: ovm_short(name, 26),
+                    sub: format!("TTFT {} · 成功率 {} · 尝试 {}", ovm_ms_s(r.ttft_avg_ms), ovm_pct_s(r.success_pct), ovm_int(r.attempts)),
+                    value: ovm_ms_s(r.avg_ms),
+                    frac: (r.avg_ms / mx) as f32,
+                    tone: if r.avg_ms > 10000.0 { OvTone::Bad } else if r.avg_ms > 5000.0 { OvTone::Warn } else { OvTone::Neutral },
+                    tip: format!("{}：平均 {} · 成功均 {} · TTFT {} · P95 {}", name, ovm_ms_s(r.avg_ms), ovm_ms_s(r.ok_avg_ms), ovm_ms_s(r.ttft_avg_ms), ovm_ms_s(r.p95)),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无模型延迟指标");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "model_share" => {
+            let mut rs: Vec<&OvRoute> = s.routes.iter().filter(|r| r.attempts > 0.0).collect();
+            rs.sort_by(|a, b| b.primary_share_pct.total_cmp(&a.primary_share_pct));
+            let p_tot = s.sla.primary_attempts + s.sla.other_attempts;
+            let p_share = v679_pct(s.sla.primary_attempts, p_tot);
+            let mut model = OvModel::base(
+                if p_tot > 0.0 { ovm_pct_s(p_share) } else { "—".into() },
+                "主通道占比",
+                OvTone::Accent,
+                format!("主尝试 {} · 备尝试 {}", ovm_int(s.sla.primary_attempts), ovm_int(s.sla.other_attempts)),
+            )
+            .m("主尝试", ovm_int(s.sla.primary_attempts), OvTone::Accent, "主通道尝试数")
+            .m("备尝试", ovm_int(s.sla.other_attempts), OvTone::Neutral, "备用通道尝试数")
+            .m("主成功率", ovm_pct_s(s.sla.primary_success_pct), ovm_ok_tone(s.sla.primary_success_pct, s.sla.primary_attempts > 0.0), "主通道成功率")
+            .m("备成功率", ovm_pct_s(s.sla.other_success_pct), ovm_ok_tone(s.sla.other_success_pct, s.sla.other_attempts > 0.0), "备用通道成功率")
+            .m("主 Token 占比", rs.first().map(|r| ovm_pct_s(r.primary_token_share_pct)).unwrap_or_else(|| "—".into()), OvTone::Accent, "Top 模型主通道 Token 占比")
+            .m("模型数", ovm_int(rs.len() as f64), OvTone::Neutral, "有尝试的模型数")
+            .m("主/备份额", format!("{} / {}", ovm_int(s.sla.primary_attempts), ovm_int(s.sla.other_attempts)), OvTone::Neutral, "主备尝试数")
+            .note("主备份额来自 stats.sla 与 stats.routes")
+            .with_tip("模型主备份额：主通道占比、主/备成功率与 Token 份额");
+            for r in rs.iter().take(12) {
+                let name = if r.model.is_empty() { "（未知模型）" } else { r.model.as_str() };
+                model.rows.push(OvRow {
+                    label: ovm_short(name, 26),
+                    sub: format!("主成功率 {} · 备成功率 {}", ovm_pct_s(r.primary_success_pct), ovm_pct_s(r.other_success_pct)),
+                    value: format!("主 {:.0}%", r.primary_share_pct),
+                    frac: (r.primary_share_pct / 100.0) as f32,
+                    tone: OvTone::Accent,
+                    tip: format!("{}：主尝试 {} · 备尝试 {} · 主占比 {:.1}% · Token 主占比 {:.1}%", name, ovm_int(r.primary_attempts), ovm_int(r.other_attempts), r.primary_share_pct, r.primary_token_share_pct),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无主备份额数据");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "route_p95" => {
+            let mut rs: Vec<&OvRoute> = s.routes.iter().filter(|r| r.p95 > 0.0 || r.attempts > 0.0).collect();
+            rs.sort_by(|a, b| b.p95.total_cmp(&a.p95));
+            let mx = rs.first().map(|r| r.p95).unwrap_or(1.0).max(1.0);
+            let mut model = OvModel::base(
+                ovm_ms_s(s.sla.p95),
+                "总体 P95",
+                OvTone::Neutral,
+                format!("P50 {} · P90 {} · P99 {}", ovm_ms_s(s.sla.p50), ovm_ms_s(s.sla.p90), ovm_ms_s(s.sla.p99)),
+            )
+            .m("P50", ovm_ms_s(s.sla.p50), OvTone::Neutral, "T2S P50")
+            .m("P90", ovm_ms_s(s.sla.p90), OvTone::Neutral, "T2S P90")
+            .m("P95", ovm_ms_s(s.sla.p95), OvTone::Accent, "T2S P95")
+            .m("P99", ovm_ms_s(s.sla.p99), OvTone::Warn, "T2S P99")
+            .m("平均耗时", ovm_ms_s(s.sla.avg_ms), OvTone::Neutral, "平均耗时")
+            .m("成功均耗时", ovm_ms_s(s.sla.ok_avg_ms), OvTone::Neutral, "成功请求平均耗时")
+            .m("首字 TTFT", ovm_ms_s(s.sla.ttft_avg_ms), OvTone::Neutral, "首字延迟")
+            .m("模型数", ovm_int(rs.len() as f64), OvTone::Neutral, "有分位数据的模型数")
+            .note("延迟分位来自 stats.routes / stats.sla 的 T2S 分位")
+            .with_tip("延迟分位 P50 / P90 / P95 / P99：按模型 P95 降序");
+            for r in rs.iter().take(12) {
+                let name = if r.model.is_empty() { "（未知模型）" } else { r.model.as_str() };
+                model.rows.push(OvRow {
+                    label: ovm_short(name, 26),
+                    sub: format!("P50 {} · P90 {} · P99 {}", ovm_ms_s(r.p50), ovm_ms_s(r.p90), ovm_ms_s(r.p99)),
+                    value: ovm_ms_s(r.p95),
+                    frac: (r.p95 / mx) as f32,
+                    tone: if r.p95 > 15000.0 { OvTone::Bad } else if r.p95 > 8000.0 { OvTone::Warn } else { OvTone::Neutral },
+                    tip: format!("{}：P50 {} · P90 {} · P95 {} · P99 {}", name, ovm_ms_s(r.p50), ovm_ms_s(r.p90), ovm_ms_s(r.p95), ovm_ms_s(r.p99)),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无延迟分位数据");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "tps_gen" => {
+            let mut rs: Vec<&OvRoute> = s.routes.iter().filter(|r| r.gen_tps > 0.0 || r.completion_tokens > 0.0).collect();
+            rs.sort_by(|a, b| b.gen_tps.total_cmp(&a.gen_tps));
+            let mx = rs.first().map(|r| r.gen_tps).unwrap_or(1.0).max(1.0);
+            let mut model = OvModel::base(
+                ovm_tps_s(s.sla.gen_tps),
+                "生成 tok/s",
+                OvTone::Accent,
+                format!("端到端 {} tok/s · 完成 {}", ovm_tps_s(s.sla.e2e_tps), fmt_compact(s.sla.completion_tokens)),
+            )
+            .m("生成 TPS", ovm_tps_s(s.sla.gen_tps), OvTone::Accent, "gen_tps 均值")
+            .m("端到端 TPS", ovm_tps_s(s.sla.e2e_tps), OvTone::Neutral, "e2e_tps 均值")
+            .m("完成 Token", fmt_compact(s.sla.completion_tokens), OvTone::Neutral, "completion_tokens")
+            .m("平均耗时", ovm_ms_s(s.sla.avg_ms), OvTone::Neutral, "平均耗时")
+            .m("成功率", ovm_pct_s(s.sla.success_pct), ovm_ok_tone(s.sla.success_pct, s.sla.attempts > 0.0), "SLA 尝试成功率")
+            .m("首字 TTFT", ovm_ms_s(s.sla.ttft_avg_ms), OvTone::Neutral, "首字延迟")
+            .m("模型数", ovm_int(rs.len() as f64), OvTone::Neutral, "有 TPS 数据的模型数")
+            .note("TPS 来自 stats.sla / stats.routes")
+            .with_tip("生成 TPS / 端到端 TPS：按生成吞吐降序");
+            for r in rs.iter().take(12) {
+                let name = if r.model.is_empty() { "（未知模型）" } else { r.model.as_str() };
+                model.rows.push(OvRow {
+                    label: ovm_short(name, 26),
+                    sub: format!("端到端 {} tok/s · 完成 {}", ovm_tps_s(r.e2e_tps), fmt_compact(r.completion_tokens)),
+                    value: ovm_tps_s(r.gen_tps),
+                    frac: (r.gen_tps / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: format!("{}：生成 {} tok/s · 端到端 {} tok/s · 完成 {} tok", name, ovm_tps_s(r.gen_tps), ovm_tps_s(r.e2e_tps), fmt_compact(r.completion_tokens)),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无 TPS 数据");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "recovery" => {
+            let sl = &s.sla;
+            let one_ok = (sl.ok - sl.recovered).max(0.0);
+            let mut model = OvModel::base(
+                ovm_pct_s(sl.recovery_rate_pct),
+                "重试恢复率",
+                if sl.recovered > 0.0 { OvTone::Ok } else { OvTone::Neutral },
+                format!("恢复 {} 次 · 最终失败 {} · 尝试 {}", ovm_int(sl.recovered), ovm_int(sl.final_fail), ovm_int(sl.attempts)),
+            )
+            .m("尝试", ovm_int(sl.attempts), OvTone::Neutral, "SLA 尝试数")
+            .m("成功", ovm_int(sl.ok), OvTone::Ok, "SLA 成功数")
+            .m("恢复次数", ovm_int(sl.recovered), OvTone::Ok, "重试后恢复")
+            .m("最终失败", ovm_int(sl.final_fail), if sl.final_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "重试后仍失败")
+            .m("恢复率", ovm_pct_s(sl.recovery_rate_pct), OvTone::Accent, "恢复 / (恢复 + 最终失败)")
+            .m("最终失败率", ovm_pct_s(v679_pct(sl.final_fail, sl.recovered + sl.final_fail)), if sl.final_fail > 0.0 { OvTone::Warn } else { OvTone::Ok }, "最终失败 / (恢复 + 最终失败)")
+            .m("尝试成功率", ovm_pct_s(sl.success_pct), ovm_ok_tone(sl.success_pct, sl.attempts > 0.0), "SLA 尝试成功率")
+            .note("恢复率来自 stats.sla.recovered / final_fail")
+            .with_tip("重试恢复率：恢复次数 / (恢复 + 最终失败)");
+            model.ring_center = ovm_pct_s(sl.recovery_rate_pct);
+            model = model
+                .seg("一次成功", one_ok as f32, ovm_int(one_ok), OvTone::Ok)
+                .seg("重试恢复", sl.recovered as f32, ovm_int(sl.recovered), OvTone::Accent)
+                .seg("最终失败", sl.final_fail as f32, ovm_int(sl.final_fail), OvTone::Bad);
+            let mx = one_ok.max(sl.recovered).max(sl.final_fail).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "重试恢复".into(),
+                    sub: format!("恢复率 {}", ovm_pct_s(sl.recovery_rate_pct)),
+                    value: ovm_int(sl.recovered),
+                    frac: (sl.recovered / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "重试恢复次数".into(),
+                },
+                OvRow {
+                    label: "最终失败".into(),
+                    sub: "重试后仍失败".into(),
+                    value: ovm_int(sl.final_fail),
+                    frac: (sl.final_fail / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "最终失败次数".into(),
+                },
+                OvRow {
+                    label: "一次成功".into(),
+                    sub: "未触发重试".into(),
+                    value: ovm_int(one_ok),
+                    frac: (one_ok / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "一次成功数".into(),
+                },
+                OvRow {
+                    label: "尝试总数".into(),
+                    sub: "SLA attempts".into(),
+                    value: ovm_int(sl.attempts),
+                    frac: (sl.attempts / (sl.ok + sl.final_fail).max(1.0)).min(1.0) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "尝试总数".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "site_tiers" => {
+            let mut model = OvModel::base(
+                ovm_int(s.grp_total),
+                "站点分组",
+                OvTone::Accent,
+                format!("启用 {} · 存活 {} · 账号 {}（存活 {}）", ovm_int(s.grp_enabled), ovm_int(s.grp_alive), ovm_int(s.grp_accounts), ovm_int(s.grp_alive_accounts)),
+            )
+            .m("分组总数", ovm_int(s.grp_total), OvTone::Neutral, "groups_full 分组数")
+            .m("启用", ovm_int(s.grp_enabled), OvTone::Ok, "enabled 分组")
+            .m("存活", ovm_int(s.grp_alive), OvTone::Ok, "存活分组")
+            .m("账号总数", ovm_int(s.grp_accounts), OvTone::Neutral, "分组账号合计")
+            .m("存活账号", ovm_int(s.grp_alive_accounts), OvTone::Ok, "accounts_alive 合计")
+            .m("实时并发", ovm_int(s.grp_inflight), OvTone::Accent, "inflight 合计")
+            .m("站点成功", ovm_int(s.grp_ok), OvTone::Ok, "分组 ok 合计")
+            .m("站点失败", ovm_int(s.grp_fail), if s.grp_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "分组 fail 合计")
+            .note("站点分级来自 /api/groups 全量聚合")
+            .with_tip("站点分级分布：按 tier 聚合分组 / 存活 / 账号");
+            model.ring_center = ovm_int(s.grp_total);
+            let mx = s.tiers.first().map(|t| t.groups).unwrap_or(1.0).max(1.0);
+            let tones = [OvTone::Accent, OvTone::Ok, OvTone::Warn, OvTone::Neutral, OvTone::Bad];
+            for (i, t) in s.tiers.iter().take(10).enumerate() {
+                let tone = tones[i % tones.len()];
+                model = model.seg(&t.name, t.groups as f32, ovm_int(t.groups), tone);
+                model.rows.push(OvRow {
+                    label: ovm_short(&t.name, 22),
+                    sub: format!("存活 {} · 账号 {}", ovm_int(t.alive), ovm_int(t.accounts)),
+                    value: ovm_int(t.groups),
+                    frac: (t.groups / mx) as f32,
+                    tone,
+                    tip: format!("分级 {}：分组 {} · 存活 {} · 账号 {}", t.name, ovm_int(t.groups), ovm_int(t.alive), ovm_int(t.accounts)),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无站点分组数据");
+            }
+            model.loading = no_stats && !s.has_groups;
+            model
+        }
+        "site_hot" => {
+            let max_rate = s.groups_top.first().map(|g| g.rate_120s).unwrap_or(0.0).max(1.0);
+            let mut model = OvModel::base(
+                format!("{:.2}", s.groups_top.first().map(|g| g.rate_120s).unwrap_or(0.0)),
+                "峰值站点速率 /s",
+                OvTone::Accent,
+                format!("Top {} 站点 · 并发合计 {}", s.groups_top.len(), ovm_int(s.grp_inflight)),
+            )
+            .m("分组总数", ovm_int(s.grp_total), OvTone::Neutral, "站点分组数")
+            .m("存活分组", ovm_int(s.grp_alive), OvTone::Ok, "存活分组")
+            .m("账号存活", format!("{} / {}", ovm_int(s.grp_alive_accounts), ovm_int(s.grp_accounts)), OvTone::Neutral, "存活账号 / 账号总数")
+            .m("实时并发", ovm_int(s.grp_inflight), OvTone::Accent, "inflight 合计")
+            .m("站点成功", ovm_int(s.grp_ok), OvTone::Ok, "分组 ok 合计")
+            .m("站点失败", ovm_int(s.grp_fail), if s.grp_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "分组 fail 合计")
+            .m("成功率", ovm_pct_s(v679_pct(s.grp_ok, s.grp_ok + s.grp_fail)), ovm_ok_tone(v679_pct(s.grp_ok, s.grp_ok + s.grp_fail), s.grp_ok + s.grp_fail > 0.0), "分组成功 / (成功+失败)")
+            .m("Top1 站点", s.groups_top.first().map(|g| ovm_short(&g.name, 18)).unwrap_or_else(|| "—".into()), OvTone::Accent, "120s 速率最高站点")
+            .note("站点热度来自 /api/groups 的 rate_120s（Top 8）")
+            .with_tip("站点热度 Top：按 120s 速率排序");
+            for g in s.groups_top.iter().take(8) {
+                model.rows.push(OvRow {
+                    label: ovm_short(&g.name, 22),
+                    sub: format!("tier {} · 存活 {}/{} · 并发 {}", ovm_short(&g.tier, 8), ovm_int(g.alive), ovm_int(g.accounts), ovm_int(g.inflight)),
+                    value: format!("{:.2}/s", g.rate_120s),
+                    frac: (g.rate_120s / max_rate) as f32,
+                    tone: if g.rate_120s > 0.0 { OvTone::Accent } else { OvTone::Neutral },
+                    tip: format!("{}（{}）：rate_120s {:.2}/s · 成功 {} · 失败 {} · 并发 {} · 权重 {} · 速度 {}", g.name, g.path, g.rate_120s, ovm_int(g.ok), ovm_int(g.fail), ovm_int(g.inflight), g.weight, g.speed),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无站点热度数据（groups_full 未加载）");
+            }
+            model.loading = no_stats && !s.has_groups;
+            model
+        }
+        "site_inflight" => {
+            let max_inf = s.groups_top.iter().map(|g| g.inflight).fold(0.0f64, f64::max).max(1.0);
+            let mut model = OvModel::base(
+                ovm_int(s.grp_inflight),
+                "实时并发",
+                OvTone::Accent,
+                format!("分组 {} · 存活 {} · 账号 {}/{}", ovm_int(s.grp_total), ovm_int(s.grp_alive), ovm_int(s.grp_alive_accounts), ovm_int(s.grp_accounts)),
+            )
+            .m("实时并发", ovm_int(s.grp_inflight), OvTone::Accent, "分组 inflight 合计")
+            .m("分组总数", ovm_int(s.grp_total), OvTone::Neutral, "站点分组数")
+            .m("存活分组", ovm_int(s.grp_alive), OvTone::Ok, "存活分组")
+            .m("账号总数", ovm_int(s.grp_accounts), OvTone::Neutral, "分组账号合计")
+            .m("存活账号", ovm_int(s.grp_alive_accounts), OvTone::Ok, "存活账号合计")
+            .m("站点成功", ovm_int(s.grp_ok), OvTone::Ok, "分组 ok 合计")
+            .m("站点失败", ovm_int(s.grp_fail), if s.grp_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "分组 fail 合计")
+            .m("成功率", ovm_pct_s(v679_pct(s.grp_ok, s.grp_ok + s.grp_fail)), ovm_ok_tone(v679_pct(s.grp_ok, s.grp_ok + s.grp_fail), s.grp_ok + s.grp_fail > 0.0), "站点成功 / (成功+失败)")
+            .note("站点并发与账号存活来自 /api/groups 聚合")
+            .with_tip("站点并发与账号存活：inflight / alive / accounts");
+            let mut gs: Vec<&OvGrp> = s.groups_top.iter().collect();
+            gs.sort_by(|a, b| b.inflight.total_cmp(&a.inflight).then_with(|| b.rate_120s.total_cmp(&a.rate_120s)));
+            for g in gs.iter().take(10) {
+                model.rows.push(OvRow {
+                    label: ovm_short(&g.name, 22),
+                    sub: format!("账号 {}/{} · rate {:.2}/s", ovm_int(g.alive), ovm_int(g.accounts), g.rate_120s),
+                    value: format!("并发{}", ovm_int(g.inflight)),
+                    frac: (g.inflight / max_inf) as f32,
+                    tone: if g.inflight > 0.0 { OvTone::Accent } else { OvTone::Neutral },
+                    tip: format!("{}：inflight {} · 存活 {}/{} · rate_120s {:.2}/s", g.name, ovm_int(g.inflight), ovm_int(g.alive), ovm_int(g.accounts), g.rate_120s),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无站点并发数据");
+            }
+            model.loading = no_stats && !s.has_groups;
+            model
+        }
+        "fail_diag" => {
+            let total_fail = s.gw.fail + s.relay.fail;
+            let mut model = OvModel::base(
+                ovm_int(total_fail),
+                "今日失败调用",
+                if total_fail > 0.0 { OvTone::Bad } else { OvTone::Ok },
+                format!("最终失败 {} · 恢复 {} · 窗口失败 {}", ovm_int(s.sla.final_fail), ovm_int(s.sla.recovered), ovm_int(s.series.fail)),
+            )
+            .m("8787 失败", ovm_int(s.gw.fail), if s.gw.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "8787 今日失败")
+            .m("反代失败", ovm_int(s.relay.fail), if s.relay.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "反代今日失败")
+            .m("最终失败", ovm_int(s.sla.final_fail), if s.sla.final_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "重试后最终失败")
+            .m("重试恢复", ovm_int(s.sla.recovered), OvTone::Ok, "重试恢复次数")
+            .m("恢复率", ovm_pct_s(s.sla.recovery_rate_pct), OvTone::Accent, "重试恢复率")
+            .m("窗口失败", ovm_int(s.series.fail), if s.series.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "series 窗口失败")
+            .m("错误率", ovm_pct_s(s.series.error_pct), if s.series.error_pct > 5.0 { OvTone::Bad } else { OvTone::Ok }, "series 窗口错误率")
+            .m("8787 失败率", ovm_pct_s(100.0 - s.gw.success_pct), if s.gw.fail > 0.0 { OvTone::Warn } else { OvTone::Ok }, "8787 失败 / 尝试")
+            .note("失败诊断：通道失败分池 + SLA 恢复 + 最近失败调用")
+            .with_tip("失败诊断：8787/反代失败、SLA 最终失败与最近失败调用");
+            let mut nfail = 0usize;
+            for c in s.calls.iter().filter(|c| !c.ok).take(10) {
+                nfail += 1;
+                let kind = if !c.err_kind.is_empty() {
+                    c.err_kind.as_str()
+                } else if !c.note.is_empty() {
+                    c.note.as_str()
+                } else {
+                    "失败"
+                };
+                let gid = if c.gid.is_empty() { "—" } else { c.gid.as_str() };
+                model.rows.push(OvRow {
+                    label: format!("{} · {}", ovm_short(if c.model.is_empty() { "（未知模型）" } else { &c.model }, 20), gid),
+                    sub: format!("status {} · {} · {}", c.status, ovm_short(kind, 22), ovm_ms_s(c.ms)),
+                    value: "失败".into(),
+                    frac: 1.0,
+                    tone: OvTone::Bad,
+                    tip: format!("{} / {}：status {} · {} · {}ms · note {}", c.model, gid, c.status, kind, c.ms, c.note),
+                });
+            }
+            if nfail == 0 {
+                let mut rs: Vec<&OvRoute> = s.routes.iter().filter(|r| r.fail > 0.0).collect();
+                rs.sort_by(|a, b| b.fail.total_cmp(&a.fail));
+                for r in rs.iter().take(10) {
+                    let name = if r.model.is_empty() { "（未知模型）" } else { r.model.as_str() };
+                    model.rows.push(OvRow {
+                        label: ovm_short(name, 24),
+                        sub: format!("成功率 {} · 最终失败 {}", ovm_pct_s(r.success_pct), ovm_int(r.final_fail)),
+                        value: format!("失败{}", ovm_int(r.fail)),
+                        frac: (r.fail / r.attempts.max(1.0)) as f32,
+                        tone: OvTone::Bad,
+                        tip: format!("{}：失败 {} · 尝试 {} · 成功率 {} · 最终失败 {}", name, ovm_int(r.fail), ovm_int(r.attempts), ovm_pct_s(r.success_pct), ovm_int(r.final_fail)),
+                    });
+                }
+            }
+            if model.rows.is_empty() {
+                model = model.note("最近窗口暂无失败记录");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "recent_calls" => {
+            let ok_n = s.calls.iter().filter(|c| c.ok).count();
+            let fail_n = s.calls.len().saturating_sub(ok_n);
+            let sum_ms: f64 = s.calls.iter().map(|c| c.ms).sum();
+            let sum_ttft: f64 = s.calls.iter().filter(|c| c.ttft_ms > 0.0).map(|c| c.ttft_ms).sum();
+            let ttft_n = s.calls.iter().filter(|c| c.ttft_ms > 0.0).count();
+            let tokens: f64 = s.calls.iter().map(|c| c.completion_tokens).sum();
+            let tps: Vec<f64> = s.calls.iter().filter(|c| c.gen_tps > 0.0).map(|c| c.gen_tps).collect();
+            let avg_tps = if tps.is_empty() { 0.0 } else { tps.iter().sum::<f64>() / tps.len() as f64 };
+            let mut model = OvModel::base(
+                ovm_int(s.calls.len() as f64),
+                "最近调用",
+                OvTone::Accent,
+                format!("成功 {} · 失败 {}", ok_n, fail_n),
+            )
+            .m("成功", ok_n.to_string(), OvTone::Ok, "最近调用成功数")
+            .m("失败", fail_n.to_string(), if fail_n > 0 { OvTone::Bad } else { OvTone::Ok }, "最近调用失败数")
+            .m("平均耗时", ovm_ms_s(if s.calls.is_empty() { 0.0 } else { sum_ms / s.calls.len() as f64 }), OvTone::Neutral, "最近调用平均耗时")
+            .m("平均 TTFT", ovm_ms_s(if ttft_n > 0 { sum_ttft / ttft_n as f64 } else { 0.0 }), OvTone::Neutral, "最近流式调用平均首字延迟")
+            .m("完成 Token", fmt_compact(tokens), OvTone::Neutral, "最近调用完成 Token 合计")
+            .m("平均生成 TPS", ovm_tps_s(avg_tps), OvTone::Accent, "最近调用 gen_tps 均值")
+            .m("恢复次数", s.calls.iter().filter(|c| c.recovered).count().to_string(), OvTone::Ok, "重试恢复的调用数")
+            .m("流式调用", s.calls.iter().filter(|c| c.stream).count().to_string(), OvTone::Neutral, "stream=true 的调用数")
+            .note("最近调用来自 checkin_usage.usage_today.recent_calls（今日最新 20 条）或 ov_calls")
+            .with_tip("最近调用：模型 / 站点 / 状态 / 耗时 / 首字 / 生成速度");
+            let max_ms = s.calls.iter().map(|c| c.ms).fold(0.0f64, f64::max).max(1.0);
+            for c in s.calls.iter().take(16) {
+                let model_name = if c.model.is_empty() { "（未知模型）" } else { c.model.as_str() };
+                let gid = if c.gid.is_empty() { "—" } else { c.gid.as_str() };
+                let sub = if c.ok {
+                    let mut bits = vec![ovm_ms_s(c.ms)];
+                    if c.ttft_ms > 0.0 {
+                        bits.push(format!("首字 {}", ovm_ms_s(c.ttft_ms)));
+                    }
+                    if c.completion_tokens > 0.0 {
+                        bits.push(format!("{} tok", fmt_compact(c.completion_tokens)));
+                    }
+                    if c.gen_tps > 0.0 {
+                        bits.push(format!("{:.1} tok/s", c.gen_tps));
+                    }
+                    if c.recovered {
+                        bits.push("重试恢复".into());
+                    }
+                    bits.join(" · ")
+                } else {
+                    format!("失败 · {} · {}", ovm_ms_s(c.ms), ovm_short(if c.err_kind.is_empty() { &c.note } else { &c.err_kind }, 16))
+                };
+                model.rows.push(OvRow {
+                    label: format!("{} · {}", ovm_short(model_name, 22), gid),
+                    sub,
+                    value: if c.ok {
+                        if c.gen_tps > 0.0 {
+                            format!("{:.1} tok/s", c.gen_tps)
+                        } else {
+                            ovm_ms_s(c.ms)
+                        }
+                    } else {
+                        "失败".into()
+                    },
+                    frac: (c.ms / max_ms) as f32,
+                    tone: if c.ok { OvTone::Ok } else { OvTone::Bad },
+                    tip: format!(
+                        "{} / {}：{} · {}ms · 首字 {}ms · 完成 {} tok · status {} · {}",
+                        model_name,
+                        gid,
+                        if c.ok { "成功" } else { "失败" },
+                        c.ms,
+                        c.ttft_ms,
+                        c.completion_tokens,
+                        c.status,
+                        if c.note.is_empty() { c.err_kind.as_str() } else { c.note.as_str() }
+                    ),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("暂无最近调用记录（等待 checkin_usage / ov_calls 返回）");
+            }
+            model.loading = !s.has_usage && !s.has_calls && !s.has_stats;
+            model
+        }
+        "recent_checkins" => {
+            let ok_n = s.recent_ck.iter().filter(|c| c.ok).count();
+            let fail_n = s.recent_ck.len().saturating_sub(ok_n);
+            let income: f64 = s.recent_ck.iter().map(|c| c.today_in).sum();
+            let mut model = OvModel::base(
+                ovm_int(s.recent_ck.len() as f64),
+                "今日签到记录",
+                OvTone::Accent,
+                format!("成功 {} · 失败 {} · 入账合计 {:.2}", ok_n, fail_n, income),
+            )
+            .m("成功", ok_n.to_string(), OvTone::Ok, "今日最近签到成功数")
+            .m("失败", fail_n.to_string(), if fail_n > 0 { OvTone::Bad } else { OvTone::Ok }, "今日最近签到失败数")
+            .m("入账合计", format!("{:.2}", income), OvTone::Accent, "最近签到入账合计")
+            .m("成功率", ovm_pct_s(v679_pct(ok_n as f64, s.recent_ck.len() as f64)), ovm_ok_tone(v679_pct(ok_n as f64, s.recent_ck.len() as f64), !s.recent_ck.is_empty()), "最近签到成功 / 记录数")
+            .m("记录数", s.recent_ck.len().to_string(), OvTone::Neutral, "今日最近签到记录条数")
+            .m("连续失败站点", ovm_int(s.ck_normal.failing), if s.ck_normal.failing > 0.0 { OvTone::Warn } else { OvTone::Ok }, "连续失败站点数")
+            .note("最近签到记录来自 checkin_status.recent（今日）或 usage_today.recent_checkins")
+            .with_tip("最近签到记录：今日站点签到结果与入账");
+            let mx = s.recent_ck.iter().map(|c| c.today_in.abs()).fold(0.0f64, f64::max).max(1.0);
+            for c in s.recent_ck.iter().take(12) {
+                let msg = if c.message.is_empty() {
+                    if c.ok { "签到成功".into() } else { "签到失败".into() }
+                } else {
+                    ovm_short(&c.message, 26)
+                };
+                model.rows.push(OvRow {
+                    label: ovm_short(&c.name, 22),
+                    sub: format!("{} · 入账 {:.2}", msg, c.today_in),
+                    value: if c.ok { "成功".into() } else { "失败".into() },
+                    frac: if c.ok { (c.today_in.abs() / mx) as f32 } else { 1.0 },
+                    tone: if c.ok { OvTone::Ok } else { OvTone::Bad },
+                    tip: format!("{}：{} · {} · 入账 {:.2}", c.name, if c.ok { "成功" } else { "失败" }, c.message, c.today_in),
+                });
+            }
+            if model.rows.is_empty() {
+                model = model.note("今日暂无最近签到记录");
+            }
+            model.loading = no_stats;
+            model
+        }
+        "uptime_engine" => {
+            let req_rate = if s.uptime_ms > 0.0 {
+                s.req_total * 60_000.0 / s.uptime_ms
+            } else {
+                0.0
+            };
+            let mut model = OvModel::base(
+                fmt_uptime(s.uptime_ms as i64),
+                "运行时长",
+                OvTone::Accent,
+                if s.engine.is_empty() {
+                    "引擎信息加载中…".to_string()
+                } else {
+                    format!("引擎 {}", ovm_short(&s.engine, 22))
+                },
+            )
+            .m("引擎", if s.engine.is_empty() { "—".into() } else { s.engine.clone() }, OvTone::Neutral, "stats.engine")
+            .m("运行时长", fmt_uptime(s.uptime_ms as i64), OvTone::Accent, "stats.uptime_ms")
+            .m("请求总数", ovm_int(s.req_total), OvTone::Neutral, "进程累计请求数")
+            .m("请求成功", ovm_int(s.req_ok), OvTone::Ok, "进程累计成功")
+            .m("请求失败", ovm_int(s.req_fail), if s.req_fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "进程累计失败")
+            .m("进程速率", format!("{}/分", ovm_rate_s(req_rate)), OvTone::Accent, "req_total × 60000 / uptime_ms")
+            .m("分组 / 账号", format!("{} / {}", ovm_int(s.stats_groups), ovm_int(s.stats_accounts)), OvTone::Neutral, "配置规模")
+            .m("模型数", ovm_int(s.stats_models), OvTone::Neutral, "模型总数")
+            .note("运行与引擎来自 /api/stats")
+            .with_tip("运行与引擎：运行时长、引擎、进程请求速率与配置规模");
+            let mx = s.req_total.max(s.stats_groups).max(1.0);
+            model.rows = vec![
+                OvRow {
+                    label: "请求总数".into(),
+                    sub: format!("成功 {} · 失败 {}", ovm_int(s.req_ok), ovm_int(s.req_fail)),
+                    value: ovm_int(s.req_total),
+                    frac: (s.req_total / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "进程累计请求".into(),
+                },
+                OvRow {
+                    label: "请求成功".into(),
+                    sub: "进程累计".into(),
+                    value: ovm_int(s.req_ok),
+                    frac: (s.req_ok / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "进程累计成功".into(),
+                },
+                OvRow {
+                    label: "请求失败".into(),
+                    sub: "进程累计".into(),
+                    value: ovm_int(s.req_fail),
+                    frac: (s.req_fail / mx) as f32,
+                    tone: OvTone::Bad,
+                    tip: "进程累计失败".into(),
+                },
+                OvRow {
+                    label: "分组".into(),
+                    sub: format!("启用 {} · 存活 {}", ovm_int(s.stats_groups_enabled), ovm_int(s.stats_groups_alive)),
+                    value: ovm_int(s.stats_groups),
+                    frac: (s.stats_groups / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "配置分组数".into(),
+                },
+            ];
+            model.loading = no_stats;
+            model
+        }
+        "resource_quota" => {
+            let u = &s.usage;
+            let mx = u.balance.abs().max(u.normal_balance.abs()).max(u.big_balance.abs()).max(u.today_in.abs()).max(u.spend_cny.abs()).max(1.0);
+            let mut model = OvModel::base(
+                fmt_money(u.balance),
+                "总余额",
+                OvTone::Accent,
+                format!("普通 {} · 大额 {}（{} 站）", fmt_money(u.normal_balance), fmt_money(u.big_balance), ovm_int(u.big_count)),
+            )
+            .m("总余额", fmt_money(u.balance), OvTone::Accent, "normal + big 余额")
+            .m("普通余额", fmt_money(u.normal_balance), OvTone::Neutral, "normal_balance")
+            .m("大额余额", fmt_money(u.big_balance), OvTone::Neutral, "big_balance")
+            .m("大额站点", ovm_int(u.big_count), OvTone::Neutral, "big_count")
+            .m("今日入账", format!("{:.2}", u.today_in), OvTone::Ok, "签到今日入账")
+            .m("今日消费", format!("¥{}", fmt_money(u.spend_cny)), OvTone::Neutral, "今日消费 CNY")
+            .m("已签 / 已跑", format!("{} / {}", ovm_int(u.checkin_ok_today), ovm_int(u.checkin_ran_today)), OvTone::Neutral, "今日签到成功 / 已跑")
+            .m("失败站点", ovm_int(u.failing), if u.failing > 0.0 { OvTone::Warn } else { OvTone::Ok }, "今日签到失败站点")
+            .note("额度与余额来自 /api/checkin/usage 的 usage_today")
+            .with_tip("额度与余额：普通/大额余额、今日入账与消费");
+            model.rows = vec![
+                OvRow {
+                    label: "普通余额".into(),
+                    sub: "站点余额合计".into(),
+                    value: fmt_money(u.normal_balance),
+                    frac: (u.normal_balance.abs() / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "普通余额".into(),
+                },
+                OvRow {
+                    label: "大额余额".into(),
+                    sub: format!("{} 站", ovm_int(u.big_count)),
+                    value: fmt_money(u.big_balance),
+                    frac: (u.big_balance.abs() / mx) as f32,
+                    tone: OvTone::Neutral,
+                    tip: "大额余额".into(),
+                },
+                OvRow {
+                    label: "今日入账".into(),
+                    sub: "签到入账".into(),
+                    value: format!("{:.2}", u.today_in),
+                    frac: (u.today_in.abs() / mx) as f32,
+                    tone: OvTone::Ok,
+                    tip: "今日入账".into(),
+                },
+                OvRow {
+                    label: "今日消费".into(),
+                    sub: format!("${:.4}", u.spend_usd),
+                    value: format!("¥{}", fmt_money(u.spend_cny)),
+                    frac: (u.spend_cny.abs() / mx) as f32,
+                    tone: OvTone::Accent,
+                    tip: "今日消费".into(),
+                },
+            ];
+            model.loading = no_usage;
+            model
+        }
+        _ => OvModel::base("—", "", OvTone::Neutral, ""),
+    };
+    m
+}
+
+fn ovm_side_latency(title: &str, c: &OvChan) -> OvSide {
+    let has = c.attempts > 0.0;
+    OvSide {
+        title: title.to_string(),
+        head: ovm_ms_s(c.avg_ms),
+        unit: "平均耗时".into(),
+        tone: OvTone::Neutral,
+        metrics: vec![
+            ovm_metric("成功均耗时", ovm_ms_s(c.ok_avg_ms), OvTone::Neutral, "仅成功请求平均耗时"),
+            ovm_metric("首字 TTFT", ovm_ms_s(c.ttft_avg_ms), OvTone::Neutral, "流式首字延迟"),
+            ovm_metric("成功率", ovm_pct_s(c.success_pct), ovm_ok_tone(c.success_pct, has), "成功 / 尝试"),
+            ovm_metric("尝试", ovm_int(c.attempts), OvTone::Neutral, "尝试数"),
+            ovm_metric("速率", format!("{}/分", ovm_rate_s(c.req_per_min)), OvTone::Accent, "每分钟速率"),
+        ],
+        note: format!("平均 {} · 成功均 {} · TTFT {}", ovm_ms_s(c.avg_ms), ovm_ms_s(c.ok_avg_ms), ovm_ms_s(c.ttft_avg_ms)),
+    }
+}
+
+fn ovm_latency_model(s: &OvSnap, c: &OvChan, is_gw: bool, loading: bool) -> OvModel {
+    let _ = s;
+    let label = if is_gw { "8787 网关" } else { "反代" };
+    let has = c.attempts > 0.0;
+    let max_ms = c.avg_ms.max(c.ok_avg_ms).max(c.ttft_avg_ms).max(1.0);
+    let mut model = OvModel::base(
+        ovm_ms_s(c.avg_ms),
+        "平均耗时",
+        if c.avg_ms > 10000.0 { OvTone::Bad } else if c.avg_ms > 5000.0 { OvTone::Warn } else { OvTone::Neutral },
+        format!("成功均耗时 {} · 首字 TTFT {}", ovm_ms_s(c.ok_avg_ms), ovm_ms_s(c.ttft_avg_ms)),
+    )
+    .m("平均耗时", ovm_ms_s(c.avg_ms), OvTone::Neutral, "全部尝试平均耗时")
+    .m("成功均耗时", ovm_ms_s(c.ok_avg_ms), OvTone::Neutral, "仅成功请求平均耗时")
+    .m("首字 TTFT", ovm_ms_s(c.ttft_avg_ms), OvTone::Neutral, "流式首字延迟均值")
+    .m("成功率", ovm_pct_s(c.success_pct), ovm_ok_tone(c.success_pct, has), "成功 / 尝试")
+    .m("尝试", ovm_int(c.attempts), OvTone::Neutral, "尝试数")
+    .m("速率", format!("{}/分", ovm_rate_s(c.req_per_min)), OvTone::Accent, "每分钟速率")
+    .m("失败", ovm_int(c.fail), if c.fail > 0.0 { OvTone::Bad } else { OvTone::Ok }, "失败数")
+    .m("QPS", format!("{:.2}", c.qps), OvTone::Neutral, "每秒请求数")
+    .note(format!("{label} 独立延迟口径，不并入另一通道"))
+    .with_tip(format!("{label} 延迟 / TTFT：平均 {} · 成功均 {} · 首字 {}", ovm_ms_s(c.avg_ms), ovm_ms_s(c.ok_avg_ms), ovm_ms_s(c.ttft_avg_ms)));
+    model.rows = vec![
+        OvRow {
+            label: "平均耗时".into(),
+            sub: "全部尝试".into(),
+            value: ovm_ms_s(c.avg_ms),
+            frac: (c.avg_ms / max_ms) as f32,
+            tone: OvTone::Accent,
+            tip: "平均耗时".into(),
+        },
+        OvRow {
+            label: "成功均耗时".into(),
+            sub: "仅成功".into(),
+            value: ovm_ms_s(c.ok_avg_ms),
+            frac: (c.ok_avg_ms / max_ms) as f32,
+            tone: OvTone::Ok,
+            tip: "成功均耗时".into(),
+        },
+        OvRow {
+            label: "首字 TTFT".into(),
+            sub: "流式".into(),
+            value: ovm_ms_s(c.ttft_avg_ms),
+            frac: (c.ttft_avg_ms / max_ms) as f32,
+            tone: OvTone::Neutral,
+            tip: "首字延迟".into(),
+        },
+        OvRow {
+            label: "成功率".into(),
+            sub: format!("尝试 {}", ovm_int(c.attempts)),
+            value: ovm_pct_s(c.success_pct),
+            frac: (c.success_pct / 100.0) as f32,
+            tone: ovm_ok_tone(c.success_pct, has),
+            tip: "成功率".into(),
+        },
+    ];
+    model.loading = loading;
+    model
+}
+
+/// v0.2.679：账号实时冷却模块（sensenova_only=true 时只统计商汤账号）。
+fn ovm_cool_model(s: &OvSnap, sensenova_only: bool) -> OvModel {
+    let no_stats = !s.has_stats && !s.has_usage;
+    let all: Vec<&OvAcct> = if sensenova_only {
+        s.accounts.iter().filter(|a| v679_is_sensenova(a)).collect()
+    } else {
+        s.accounts.iter().collect()
+    };
+    let total = if sensenova_only {
+        all.len() as f64
+    } else {
+        s.health_sum.total.max(s.accounts.len() as f64)
+    };
+    let cooling = all
+        .iter()
+        .filter(|a| a.cooling || a.cool_left_s > 0.0 || a.rate_left_s > 0.0)
+        .count() as f64;
+    let hard = all.iter().filter(|a| a.cool_left_s > 0.0).count() as f64;
+    let rate = all.iter().filter(|a| a.rate_limited || a.rate_left_s > 0.0).count() as f64;
+    let relogin = all.iter().filter(|a| a.needs_relogin).count() as f64;
+    let pinned = all.iter().filter(|a| v679_is_sensenova(a)).count() as f64;
+    let gw_n = all.iter().filter(|a| a.scope == "gateway").count() as f64;
+    let rl_n = (all.len() as f64 - gw_n).max(0.0);
+    let title = if sensenova_only { "商汤账号" } else { "冷却/限速中" };
+    let mut model = OvModel::base(
+        ovm_int(cooling),
+        title,
+        if cooling > 0.0 { OvTone::Warn } else { OvTone::Ok },
+        if sensenova_only {
+            format!("商汤 {} 个 · 冷却 {} · 限速 {} · 需重登 {}", ovm_int(total), ovm_int(cooling), ovm_int(rate), ovm_int(relogin))
+        } else {
+            format!("账号 {} · 8787 {} · 反代 {} · 商汤 {} · 需重登 {}", ovm_int(total), ovm_int(gw_n), ovm_int(rl_n), ovm_int(pinned), ovm_int(relogin))
+        },
+    )
+    .m("冷却中", ovm_int(cooling), if cooling > 0.0 { OvTone::Warn } else { OvTone::Ok }, "硬冷却或限速中的账号数")
+    .m("硬冷却", ovm_int(hard), if hard > 0.0 { OvTone::Bad } else { OvTone::Ok }, "cool_left_s > 0")
+    .m("限速中", ovm_int(rate), if rate > 0.0 { OvTone::Warn } else { OvTone::Ok }, "rate_left_s > 0")
+    .m("需重登", ovm_int(relogin), if relogin > 0.0 { OvTone::Bad } else { OvTone::Ok }, "needs_relogin")
+    .m("商汤置顶", ovm_int(pinned), OvTone::Accent, "商汤账号始终置顶显示")
+    .m("8787 账号", ovm_int(gw_n), OvTone::Neutral, "8787 账号数")
+    .m("反代账号", ovm_int(rl_n), OvTone::Neutral, "反代账号数")
+    .m("账号总数", ovm_int(total), OvTone::Neutral, "账号总数")
+    .note("冷却说明：主力/商汤 429 短冷却 2s；其余 429 按 15s×连续次数递增（封顶 300s）；剩余秒数随 stats 刷新")
+    .with_tip("账号实时冷却：商汤置顶；主力/商汤 429 短冷却 2s，其余 429 按 15s×连续次数线性递增（封顶 300s），剩余秒数随 stats 刷新（不额外请求）");
+    let normal = (total - cooling - relogin).max(0.0);
+    model.ring_center = ovm_int(total);
+    model = model
+        .seg("正常", normal as f32, ovm_int(normal), OvTone::Ok)
+        .seg("冷却", cooling as f32, ovm_int(cooling), OvTone::Warn)
+        .seg("需重登", relogin as f32, ovm_int(relogin), OvTone::Bad);
+    // 行：商汤始终置顶（即使未冷却），随后冷却/限速账号，再异常账号
+    let mut rows_n = 0usize;
+    for a in all.iter().filter(|a| v679_is_sensenova(a)) {
+        if rows_n >= 16 {
+            break;
+        }
+        rows_n += 1;
+        let rem = a.cool_left_s.max(a.rate_left_s);
+        let is_cool = a.cooling || rem > 0.0;
+        let sub = if is_cool {
+            format!(
+                "商汤 · {} · 冷却 {}s · 限速 {}s · hits {}",
+                ovm_scope_short(&a.scope),
+                a.cool_left_s as i64,
+                a.rate_left_s as i64,
+                ovm_int(a.rate_hits)
+            )
+        } else if a.needs_relogin {
+            format!("商汤 · {} · 需重新登录", ovm_scope_short(&a.scope))
+        } else {
+            format!(
+                "商汤 · {} · 健康 {:.0}% · 成功率 {} · 连败 {}",
+                ovm_scope_short(&a.scope),
+                a.health * 100.0,
+                ovm_pct_s(a.success_pct),
+                ovm_int(a.consec_fail)
+            )
+        };
+        model.rows.push(OvRow {
+            label: format!("商汤 · {}", ovm_short(&a.name, 20)),
+            sub,
+            value: if is_cool {
+                format!("{}s", rem as i64)
+            } else {
+                ovm_pct_s(a.success_pct)
+            },
+            frac: if is_cool {
+                (rem / 300.0).clamp(0.0, 1.0) as f32
+            } else {
+                (a.success_pct / 100.0) as f32
+            },
+            tone: if is_cool {
+                if a.cool_left_s > 0.0 { OvTone::Bad } else { OvTone::Warn }
+            } else if a.needs_relogin {
+                OvTone::Bad
+            } else {
+                OvTone::Accent
+            },
+            tip: format!(
+                "{}（{} / {}）：商汤置顶 · 冷却剩余 {}s · 限速剩余 {}s · 连续 429 {} 次 · 成功率 {} · 健康 {:.0}% · 错误 {}",
+                a.name,
+                a.scope,
+                a.gid,
+                a.cool_left_s as i64,
+                a.rate_left_s as i64,
+                ovm_int(a.rate_hits),
+                ovm_pct_s(a.success_pct),
+                a.health * 100.0,
+                a.last_error
+            ),
+        });
+    }
+    for a in all.iter().filter(|a| {
+        !v679_is_sensenova(a) && (a.cooling || a.cool_left_s > 0.0 || a.rate_left_s > 0.0 || a.consec_fail > 0.0 || a.needs_relogin)
+    }) {
+        if rows_n >= 16 {
+            break;
+        }
+        rows_n += 1;
+        let rem = a.cool_left_s.max(a.rate_left_s);
+        let is_cool = a.cooling || rem > 0.0;
+        let sub = if is_cool {
+            format!(
+                "{} · 冷却 {}s · 限速 {}s · hits {}",
+                ovm_scope_short(&a.scope),
+                a.cool_left_s as i64,
+                a.rate_left_s as i64,
+                ovm_int(a.rate_hits)
+            )
+        } else if a.needs_relogin {
+            format!("{} · 需重新登录", ovm_scope_short(&a.scope))
+        } else {
+            format!(
+                "{} · 连续失败 {} · 成功率 {}",
+                ovm_scope_short(&a.scope),
+                ovm_int(a.consec_fail),
+                ovm_pct_s(a.success_pct)
+            )
+        };
+        model.rows.push(OvRow {
+            label: ovm_short(&a.name, 24),
+            sub,
+            value: if is_cool {
+                format!("{}s", rem as i64)
+            } else if a.needs_relogin {
+                "重登".into()
+            } else {
+                format!("连败{}", ovm_int(a.consec_fail))
+            },
+            frac: if is_cool {
+                (rem / 300.0).clamp(0.0, 1.0) as f32
+            } else {
+                (a.consec_fail / 10.0).clamp(0.0, 1.0) as f32
+            },
+            tone: if is_cool {
+                if a.cool_left_s > 0.0 { OvTone::Bad } else { OvTone::Warn }
+            } else {
+                OvTone::Warn
+            },
+            tip: format!(
+                "{}（{} / {}）：冷却剩余 {}s · 限速剩余 {}s · 连续 429 {} 次 · 连续失败 {} · 成功率 {} · 健康 {:.0}% · 错误 {}",
+                a.name,
+                a.scope,
+                a.gid,
+                a.cool_left_s as i64,
+                a.rate_left_s as i64,
+                ovm_int(a.rate_hits),
+                ovm_int(a.consec_fail),
+                ovm_pct_s(a.success_pct),
+                a.health * 100.0,
+                a.last_error
+            ),
+        });
+    }
+    if model.rows.is_empty() {
+        model = model.note(if sensenova_only {
+            "未发现商汤账号（sensenova / 日日新），或商汤账号当前均正常"
+        } else {
+            "当前没有冷却 / 限速 / 异常账号"
+        });
+    }
+    model.loading = no_stats;
+    model
+}
+
+
+// ---------- v0.2.679：模块库缓存、渲染器、管理面板与首屏接入 ----------
+
+struct OvMemo {
+    ver: u64,
+    rate_scope: u8,
+    snap: Arc<OvSnap>,
+    models: HashMap<&'static str, Arc<OvModel>>,
+    hm_core: hubmods_core::HmCoreInput,
+}
+
+fn ovm_hm_core(snap: &OvSnap) -> hubmods_core::HmCoreInput {
+    let mk = |c: &OvChan| hubmods_core::HmSide {
+        ok: c.ok.round().max(0.0) as u64,
+        fail: c.fail.round().max(0.0) as u64,
+        attempts: c.attempts.round().max(0.0) as u64,
+        success_rate_pct: if c.attempts > 0.0 { c.success_pct } else { f64::NAN },
+        rate_per_min: c.req_per_min,
+        avg_ms: c.avg_ms,
+    };
+    let gw = mk(&snap.gw);
+    let rl = mk(&snap.relay);
+    let trend: Vec<f32> = snap.series.pts.iter().map(|&(_, o, f)| (o + f) as f32).collect();
+    hubmods_core::HmCoreInput::new(gw, rl).with_trend(trend.clone(), trend)
+}
+
+fn ovm_fit(p: &Painter, text: &str, font: &FontId, max_w: f32) -> String {
+    if max_w <= 2.0 || text.is_empty() {
+        return String::new();
+    }
+    if pt::tw(p, text, font) <= max_w {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.len() > 1 {
+        chars.pop();
+        let cand: String = chars.iter().collect::<String>() + "…";
+        if pt::tw(p, &cand, font) <= max_w {
+            return cand;
+        }
+    }
+    "…".to_string()
+}
+
+fn ovm_btn(ui: &mut Ui, col: &Colors, text: &str, active: bool, id: egui::Id) -> bool {
+    let f = pt::bold_font(11.0);
+    let tw = pt::tw(ui.painter(), text, &f) + 20.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(tw.max(34.0), 26.0), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
+    let hv = resp.hovered();
+    let fill = if active {
+        pt::a(col.accent, if col.dark { 0.22 } else { 0.14 })
+    } else if hv {
+        pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 })
+    } else {
+        pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 })
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if active { pt::a(col.accent, 0.68) } else { pt::a(col.border, 0.90) },
+    );
+    pt::boxed(ui.painter(), rect, 13, fill, stroke);
+    pt::top_hl(ui.painter(), rect, 13, col.dark, 0.65);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        f,
+        if active { col.accent } else { col.ink },
+    );
+    if hv {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn ovm_header(ui: &mut Ui, col: &Colors, st: &OvModState, manage: bool, actions: &mut Vec<OvModAction>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("首页模块").size(15.0).strong().color(col.ink));
+        let enabled = st.mods.iter().filter(|m| m.on).count();
+        ui.label(
+            RichText::new(format!("{}/{} 已启用", enabled, OV_MODS.len()))
+                .size(10.5)
+                .color(col.muted),
+        );
+        if ovm_btn(ui, col, if manage { "收起管理" } else { "管理模块" }, manage, egui::Id::new(("ovm_hdr", "manage"))) {
+            actions.push(OvModAction::ToggleManage);
+        }
+        ui.label(RichText::new("总速率口径").size(10.5).color(col.muted));
+        for (n, label) in [(0u8, "合并 8787+反代"), (1u8, "仅 8787"), (2u8, "仅反代")] {
+            if ovm_btn(ui, col, label, st.rate_scope == n, egui::Id::new(("ovm_hdr", label))) {
+                actions.push(OvModAction::SetRateScope(n));
+            }
+        }
+    });
+}
+
+fn ovm_manager(ui: &mut Ui, col: &Colors, st: &OvModState, actions: &mut Vec<OvModAction>) {
+    let bg = pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 });
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("自选模块库").size(13.0).strong().color(col.ink));
+                ui.label(
+                    RichText::new("勾选显示 / 尺寸 S→M→L→XL / 形态循环切换 / ↑↓ 调顺序；自动保存到 overview_modules.json")
+                        .size(10.2)
+                        .color(col.muted),
+                );
+                if ui.small_button("恢复默认").clicked() {
+                    actions.push(OvModAction::ResetDefault);
+                }
+                if ui.small_button("仅启用核心").clicked() {
+                    actions.push(OvModAction::EnableCore);
+                }
+                if ui.small_button("全部隐藏").clicked() {
+                    actions.push(OvModAction::DisableAll);
+                }
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("ovm_mgr_scroll")
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for def in OV_MODS {
+                        let inst = st.mods.iter().find(|m| m.id == def.id);
+                        let mut on = inst.map(|m| m.on).unwrap_or(def.def_on);
+                        let size = inst.map(|m| m.size).unwrap_or(def.def_size);
+                        let form = inst.map(|m| m.form).unwrap_or(def.def_form);
+                        ui.push_id(("ovm_mgr_row", def.id), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui.checkbox(&mut on, "").changed() {
+                                    actions.push(OvModAction::ToggleMod(def.id.to_string()));
+                                }
+                                ui.label(RichText::new(def.title).size(11.5).color(if on { col.ink } else { col.muted }));
+                                ui.label(RichText::new(def.cat).size(9.5).color(col.muted));
+                                if ui
+                                    .small_button(format!("尺寸 {}", size.id()))
+                                    .on_hover_text("点击切换尺寸：S → M → L → XL")
+                                    .clicked()
+                                {
+                                    actions.push(OvModAction::SetSize(def.id.to_string(), size.next()));
+                                }
+                                let forms = def.forms;
+                                let pos = forms.iter().position(|f| *f == form).unwrap_or(0);
+                                let next = forms[(pos + 1) % forms.len()];
+                                if ui
+                                    .small_button(format!("形态 {}", form.label()))
+                                    .on_hover_text("点击切换该模块支持的展示形态")
+                                    .clicked()
+                                {
+                                    actions.push(OvModAction::SetForm(def.id.to_string(), next));
+                                }
+                                if ui.small_button("↑").on_hover_text("上移").clicked() {
+                                    actions.push(OvModAction::Move(def.id.to_string(), -1));
+                                }
+                                if ui.small_button("↓").on_hover_text("下移").clicked() {
+                                    actions.push(OvModAction::Move(def.id.to_string(), 1));
+                                }
+                            });
+                        });
+                    }
+                });
+        });
+    ui.add_space(8.0);
+}
+
+fn ovm_draw_rows(p: &Painter, col: &Colors, rect: Rect, rows: &[OvRow], size: OvModSize) {
+    if rows.is_empty() || rect.height() < 12.0 || rect.width() < 40.0 {
+        return;
+    }
+    let row_h = match size {
+        OvModSize::S => 24.0,
+        OvModSize::M => 26.0,
+        OvModSize::L => 30.0,
+        OvModSize::Xl => 32.0,
+    };
+    let n = ((rect.height() / row_h).floor() as usize).max(1).min(rows.len());
+    let lf = pt::ui_font(match size {
+        OvModSize::S => 10.0,
+        OvModSize::M => 10.6,
+        OvModSize::L => 11.2,
+        OvModSize::Xl => 11.8,
+    });
+    let sf = pt::ui_font(match size {
+        OvModSize::S => 8.8,
+        OvModSize::M => 9.2,
+        OvModSize::L => 9.6,
+        OvModSize::Xl => 10.0,
+    });
+    let vf = pt::bold_font(match size {
+        OvModSize::S => 10.5,
+        OvModSize::M => 11.2,
+        OvModSize::L => 12.0,
+        OvModSize::Xl => 12.8,
+    });
+    for (i, row) in rows.iter().take(n).enumerate() {
+        let y = rect.min.y + i as f32 * row_h;
+        let vw = pt::tw(p, &row.value, &vf);
+        let max_label_w = (rect.width() - vw - 12.0).max(10.0);
+        p.text(
+            Pos2::new(rect.min.x, y + 1.0),
+            Align2::LEFT_TOP,
+            ovm_fit(p, &row.label, &lf, max_label_w),
+            lf.clone(),
+            col.ink,
+        );
+        if row_h >= 28.0 && !row.sub.is_empty() {
+            p.text(
+                Pos2::new(rect.min.x, y + 13.5),
+                Align2::LEFT_TOP,
+                ovm_fit(p, &row.sub, &sf, max_label_w),
+                sf.clone(),
+                col.muted,
+            );
+        }
+        p.text(
+            Pos2::new(rect.max.x - 2.0, y + 1.0),
+            Align2::RIGHT_TOP,
+            &row.value,
+            vf.clone(),
+            row.tone.color(col),
+        );
+        let bar_y = y + row_h - 5.0;
+        let track = Rect::from_min_size(Pos2::new(rect.min.x, bar_y), Vec2::new(rect.width(), 3.0));
+        p.rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.07 }));
+        let fw = rect.width() * row.frac.clamp(0.0, 1.0);
+        if fw > 0.5 {
+            let fr = Rect::from_min_size(track.min, Vec2::new(fw.max(2.0).min(rect.width()), 3.0));
+            p.rect_filled(fr, CornerRadius::same(2), row.tone.color(col));
+        }
+    }
+}
+
+fn ovm_draw_metrics(p: &Painter, col: &Colors, rect: Rect, metrics: &[OvMetric], size: OvModSize) {
+    if metrics.is_empty() || rect.height() < 16.0 || rect.width() < 50.0 {
+        return;
+    }
+    let cols = if rect.width() >= 300.0 {
+        3
+    } else if rect.width() >= 150.0 {
+        2
+    } else {
+        1
+    };
+    let cell_h = match size {
+        OvModSize::S => 30.0,
+        OvModSize::M => 33.0,
+        OvModSize::L => 36.0,
+        OvModSize::Xl => 38.0,
+    };
+    let max_rows = ((rect.height() / cell_h).floor() as usize).max(1);
+    let max_n = (max_rows * cols).min(metrics.len());
+    let cell_w = rect.width() / cols as f32;
+    let kf = pt::ui_font(9.4);
+    let vf = pt::bold_font(if size == OvModSize::S { 11.5 } else { 13.0 });
+    for i in 0..max_n {
+        let m = &metrics[i];
+        let cx = rect.min.x + (i % cols) as f32 * cell_w;
+        let cy = rect.min.y + (i / cols) as f32 * cell_h;
+        p.text(
+            Pos2::new(cx, cy + 1.0),
+            Align2::LEFT_TOP,
+            ovm_fit(p, &m.k, &kf, cell_w - 8.0),
+            kf.clone(),
+            col.muted,
+        );
+        p.text(
+            Pos2::new(cx, cy + 12.0),
+            Align2::LEFT_TOP,
+            ovm_fit(p, &m.v, &vf, cell_w - 8.0),
+            vf.clone(),
+            m.tone.color(col),
+        );
+    }
+}
+
+fn ovm_draw_side(p: &Painter, col: &Colors, rect: Rect, side: &OvSide, size: OvModSize) {
+    let tf = pt::bold_font(if size == OvModSize::S { 10.0 } else { 11.0 });
+    let hf = pt::bold_font(match size {
+        OvModSize::S => 15.0,
+        OvModSize::M => 18.0,
+        OvModSize::L => 22.0,
+        OvModSize::Xl => 25.0,
+    });
+    let uf = pt::ui_font(9.4);
+    let kf = pt::ui_font(9.8);
+    let vf = pt::bold_font(11.0);
+    let mut y = rect.min.y;
+    p.text(
+        Pos2::new(rect.min.x, y),
+        Align2::LEFT_TOP,
+        ovm_fit(p, &side.title, &tf, rect.width()),
+        tf.clone(),
+        pt::mix(col.muted, side.tone.color(col), 0.65),
+    );
+    y += 15.0;
+    let hw = pt::tw(p, &side.head, &hf);
+    p.text(
+        Pos2::new(rect.min.x, y),
+        Align2::LEFT_TOP,
+        ovm_fit(p, &side.head, &hf, rect.width() - 46.0),
+        hf.clone(),
+        side.tone.color(col),
+    );
+    p.text(
+        Pos2::new((rect.min.x + hw + 5.0).min(rect.max.x - 24.0), y + 7.0),
+        Align2::LEFT_TOP,
+        ovm_fit(p, &side.unit, &uf, 44.0),
+        uf,
+        col.muted,
+    );
+    y += match size {
+        OvModSize::S => 20.0,
+        OvModSize::M => 23.0,
+        OvModSize::L => 27.0,
+        OvModSize::Xl => 30.0,
+    };
+    let line_h = 17.0;
+    for m in &side.metrics {
+        if y + line_h > rect.max.y - 2.0 {
+            break;
+        }
+        p.text(
+            Pos2::new(rect.min.x, y + 2.0),
+            Align2::LEFT_TOP,
+            ovm_fit(p, &m.k, &kf, rect.width() * 0.48),
+            kf.clone(),
+            col.muted,
+        );
+        p.text(
+            Pos2::new(rect.max.x, y + 1.0),
+            Align2::RIGHT_TOP,
+            ovm_fit(p, &m.v, &vf, rect.width() * 0.52),
+            vf.clone(),
+            m.tone.color(col),
+        );
+        y += line_h;
+    }
+    if !side.note.is_empty() && y + 12.0 <= rect.max.y {
+        let nf = pt::ui_font(9.0);
+        p.text(
+            Pos2::new(rect.min.x, y + 1.0),
+            Align2::LEFT_TOP,
+            ovm_fit(p, &side.note, &nf, rect.width()),
+            nf,
+            col.muted,
+        );
+    }
+}
+
+fn ovm_draw_compare(p: &Painter, col: &Colors, rect: Rect, a: &OvSide, b: &OvSide, size: OvModSize) {
+    let gap = 10.0;
+    let w = (rect.width() - gap) / 2.0;
+    if w < 40.0 {
+        return;
+    }
+    let mid = rect.min.x + w + gap * 0.5;
+    p.vline(mid, rect.min.y..=rect.max.y, Stroke::new(1.0, pt::a(col.border, 0.70)));
+    let la = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
+    let lb = Rect::from_min_size(Pos2::new(rect.min.x + w + gap, rect.min.y), Vec2::new(w, rect.height()));
+    ovm_draw_side(p, col, la, a, size);
+    ovm_draw_side(p, col, lb, b, size);
+}
+
+fn ovm_draw_ring(p: &Painter, col: &Colors, center: Pos2, radius: f32, thick: f32, segs: &[OvSeg]) {
+    let track_col = pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.07 });
+    p.circle_stroke(center, radius, Stroke::new(thick, track_col));
+    let total: f32 = segs.iter().map(|s| s.value.max(0.0)).sum();
+    if total <= 0.0 {
+        return;
+    }
+    let mut start = -std::f32::consts::FRAC_PI_2;
+    for seg in segs {
+        let v = seg.value.max(0.0);
+        if v <= 0.0 {
+            continue;
+        }
+        let sweep = v / total * std::f32::consts::TAU;
+        let steps = ((sweep / 0.14).ceil() as usize).max(2);
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let a = start + sweep * i as f32 / steps as f32;
+                Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+            })
+            .collect();
+        if pts.len() >= 2 {
+            p.add(egui::Shape::line(pts, Stroke::new(thick, seg.tone.color(col))));
+        }
+        start += sweep;
+    }
+}
+
+fn ovm_draw_ring_block(p: &Painter, col: &Colors, rect: Rect, model: &OvModel, size: OvModSize) {
+    if model.ring.is_empty() || rect.height() < 24.0 || rect.width() < 50.0 {
+        return;
+    }
+    let block_h = match size {
+        OvModSize::M => 64.0f32,
+        OvModSize::L => 84.0,
+        OvModSize::Xl => 92.0,
+        OvModSize::S => 40.0,
+    }
+    .min(rect.height());
+    let d = block_h.min(rect.width() * 0.45).max(24.0);
+    let center = Pos2::new(rect.min.x + d * 0.5, rect.min.y + block_h * 0.5);
+    let radius = (d * 0.5 - 5.0).max(6.0);
+    ovm_draw_ring(p, col, center, radius, (d * 0.12).clamp(3.5, 8.0), &model.ring);
+    let cf = pt::bold_font((d * 0.24).clamp(9.5, 15.0));
+    let ctxt = if model.ring_center.is_empty() {
+        model.headline.as_str()
+    } else {
+        model.ring_center.as_str()
+    };
+    p.text(center, Align2::CENTER_CENTER, ovm_fit(p, ctxt, &cf, d - 14.0), cf, col.ink);
+    // 图例
+    let lx = rect.min.x + d + 10.0;
+    let lw = (rect.max.x - lx).max(0.0);
+    if lw > 40.0 {
+        let mut ly = rect.min.y + 2.0;
+        let lf = pt::ui_font(9.8);
+        let vf = pt::bold_font(10.4);
+        for seg in &model.ring {
+            if ly + 14.0 > rect.min.y + block_h + 2.0 {
+                break;
+            }
+            let c = seg.tone.color(col);
+            p.circle_filled(Pos2::new(lx + 4.0, ly + 6.0), 3.2, c);
+            p.text(
+                Pos2::new(lx + 12.0, ly + 6.0),
+                Align2::LEFT_CENTER,
+                ovm_fit(p, &seg.label, &lf, lw - 54.0),
+                lf.clone(),
+                col.muted,
+            );
+            p.text(
+                Pos2::new(rect.max.x, ly + 6.0),
+                Align2::RIGHT_CENTER,
+                ovm_fit(p, &seg.text, &vf, 48.0),
+                vf.clone(),
+                c,
+            );
+            ly += 15.0;
+        }
+    }
+    // 剩余空间绘制明细行
+    let top = rect.min.y + block_h + 6.0;
+    if rect.max.y - top >= 22.0 && !model.rows.is_empty() {
+        let rr = Rect::from_min_max(Pos2::new(rect.min.x, top), rect.max);
+        ovm_draw_rows(p, col, rr, &model.rows, size);
+    }
+}
+
+fn ovm_draw_trend(p: &Painter, col: &Colors, rect: Rect, model: &OvModel, size: OvModSize) {
+    if model.series.len() < 2 || rect.height() < 28.0 || rect.width() < 60.0 {
+        return;
+    }
+    let chart_h = match size {
+        OvModSize::M => (rect.height() * 0.68).clamp(30.0, 60.0),
+        OvModSize::L => (rect.height() * 0.58).clamp(38.0, 78.0),
+        OvModSize::Xl => (rect.height() * 0.48).clamp(42.0, 84.0),
+        OvModSize::S => 30.0,
+    }
+    .min(rect.height());
+    let chart = Rect::from_min_size(rect.min, Vec2::new(rect.width(), chart_h));
+    p.rect_filled(chart, CornerRadius::same(6), pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.04 }));
+    let inner = chart.shrink2(Vec2::new(4.0, 4.0));
+    let max_v = model
+        .series
+        .iter()
+        .map(|&(o, f)| o.max(f).max(o + f))
+        .fold(1.0f32, f32::max);
+    for k in 1..=2 {
+        let gy = inner.min.y + inner.height() * k as f32 / 3.0;
+        p.hline(inner.min.x..=inner.max.x, gy, Stroke::new(1.0, pt::a(col.border, 0.35)));
+    }
+    let ok_c = col.ok();
+    let bad_c = col.bad();
+    let n = model.series.len();
+    if model.series_line {
+        let map_pts = |sel: u8| -> Vec<Pos2> {
+            model
+                .series
+                .iter()
+                .enumerate()
+                .map(|(i, &(o, f))| {
+                    let v = if sel == 0 { o } else { f };
+                    let x = inner.min.x + inner.width() * i as f32 / (n - 1) as f32;
+                    let y = inner.max.y - (v.max(0.0) / max_v).clamp(0.0, 1.0) * inner.height();
+                    Pos2::new(x, y)
+                })
+                .collect()
+        };
+        let ok_pts = map_pts(0);
+        let bad_pts = map_pts(1);
+        if ok_pts.len() >= 2 {
+            p.add(egui::Shape::line(ok_pts, Stroke::new(1.6, ok_c)));
+        }
+        if bad_pts.len() >= 2 {
+            p.add(egui::Shape::line(bad_pts, Stroke::new(1.2, bad_c)));
+        }
+    } else {
+        let slot = inner.width() / n as f32;
+        let bw = (slot * 0.62).clamp(1.5, 14.0);
+        for (i, &(o, f)) in model.series.iter().enumerate() {
+            let x = inner.min.x + slot * i as f32 + (slot - bw) * 0.5;
+            let oh = (o.max(0.0) / max_v).clamp(0.0, 1.0) * inner.height();
+            let fh = (f.max(0.0) / max_v).clamp(0.0, 1.0) * inner.height();
+            if oh > 0.5 {
+                p.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, inner.max.y - oh), Vec2::new(bw, oh)),
+                    CornerRadius::same(1),
+                    ok_c,
+                );
+            }
+            if fh > 0.5 {
+                let top = (inner.max.y - oh - fh).max(inner.min.y);
+                p.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, top), Vec2::new(bw, (inner.max.y - oh - top).max(0.0))),
+                    CornerRadius::same(1),
+                    bad_c,
+                );
+            }
+        }
+    }
+    // 图例
+    let mut ly = chart.max.y + 4.0;
+    if ly + 12.0 <= rect.max.y {
+        let lf = pt::ui_font(9.2);
+        let mut lx = rect.min.x + 2.0;
+        p.circle_filled(Pos2::new(lx + 3.0, ly + 5.0), 2.8, ok_c);
+        p.text(Pos2::new(lx + 9.0, ly + 5.0), Align2::LEFT_CENTER, &model.series_ok, lf.clone(), col.muted);
+        lx += pt::tw(p, &model.series_ok, &lf) + 22.0;
+        p.circle_filled(Pos2::new(lx + 3.0, ly + 5.0), 2.8, bad_c);
+        p.text(Pos2::new(lx + 9.0, ly + 5.0), Align2::LEFT_CENTER, &model.series_fail, lf.clone(), col.muted);
+        ly += 13.0;
+    }
+    if rect.max.y - ly >= 22.0 && !model.rows.is_empty() {
+        let rr = Rect::from_min_max(Pos2::new(rect.min.x, ly), rect.max);
+        ovm_draw_rows(p, col, rr, &model.rows, size);
+    }
+}
+
+fn ovm_draw_card(
+    ui: &mut Ui,
+    rect: Rect,
+    col: &Colors,
+    grads: &Grads,
+    def: &OvModDef,
+    inst: &OvModInst,
+    model: &OvModel,
+) {
+    let p = ui.painter().with_clip_rect(rect);
+    let r = rect.shrink(0.5);
+    pt::paint_tex(&p, &grads.card, r, pt::R_CARD, Stroke::new(1.0, pt::a(col.border, 0.85)));
+    pt::top_hl(&p, r, pt::R_CARD, col.dark, 0.55);
+    let pad = match inst.size {
+        OvModSize::S => 8.0,
+        OvModSize::M => 10.0,
+        OvModSize::L => 12.0,
+        OvModSize::Xl => 14.0,
+    };
+    // 标题与尺寸/形态角标
+    let tf = pt::bold_font(match inst.size {
+        OvModSize::S => 11.2,
+        OvModSize::M => 12.2,
+        OvModSize::L => 13.0,
+        OvModSize::Xl => 13.8,
+    });
+    let badge = format!("{} · {}", inst.size.id(), inst.form.label());
+    let bf = pt::ui_font(9.0);
+    let bw = pt::tw(&p, &badge, &bf) + 12.0;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(r.max.x - pad - bw, r.min.y + pad - 1.0),
+        Vec2::new(bw, 17.0),
+    );
+    pt::boxed(
+        &p,
+        badge_rect,
+        6,
+        pt::a(col.accent, if col.dark { 0.14 } else { 0.09 }),
+        Stroke::new(1.0, pt::a(col.accent, 0.28)),
+    );
+    p.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        &badge,
+        bf,
+        pt::mix(col.muted, col.accent, 0.55),
+    );
+    let title_max = (badge_rect.min.x - 6.0 - (r.min.x + pad)).max(0.0);
+    let title = ovm_fit(&p, def.title, &tf, title_max);
+    p.text(
+        Pos2::new(r.min.x + pad, r.min.y + pad + 8.0),
+        Align2::LEFT_CENTER,
+        title,
+        tf,
+        col.ink,
+    );
+    let mut y = r.min.y + pad + 20.0;
+    // 主读数
+    let loading = model.loading;
+    let head_txt: &str = if loading { "…" } else { model.headline.as_str() };
+    let unit_txt: &str = if loading { "加载中" } else { model.unit.as_str() };
+    let head_sz = match inst.size {
+        OvModSize::S => 19.0,
+        OvModSize::M => 24.0,
+        OvModSize::L => 31.0,
+        OvModSize::Xl => 38.0,
+    };
+    let hf = pt::bold_font(head_sz);
+    let hc = if loading { col.muted } else { model.head_tone.color(col) };
+    let head_shown = ovm_fit(&p, head_txt, &hf, (r.width() - pad * 2.0 - 54.0).max(24.0));
+    let hw = pt::tw(&p, &head_shown, &hf);
+    p.text(Pos2::new(r.min.x + pad, y), Align2::LEFT_TOP, head_shown, hf, hc);
+    let uf = pt::ui_font(if inst.size == OvModSize::S { 9.4 } else { 10.4 });
+    let ux = (r.min.x + pad + hw + 6.0).min(r.max.x - pad - 18.0);
+    let unit_shown = ovm_fit(&p, unit_txt, &uf, (r.max.x - pad - ux).max(0.0));
+    p.text(
+        Pos2::new(ux, y + head_sz * 0.64),
+        Align2::LEFT_CENTER,
+        unit_shown,
+        uf,
+        col.muted,
+    );
+    y += head_sz + 1.0;
+    // 副读数
+    let delta_txt = if loading { "等待 stats / checkin_usage 返回…" } else { model.delta.as_str() };
+    if !delta_txt.is_empty() {
+        let df = pt::ui_font(if inst.size == OvModSize::S { 9.2 } else { 10.0 });
+        let dcol = pt::mix(col.muted, col.ink, if col.dark { 0.18 } else { 0.08 });
+        let dtxt = ovm_fit(&p, delta_txt, &df, r.width() - pad * 2.0);
+        p.text(Pos2::new(r.min.x + pad, y), Align2::LEFT_TOP, dtxt, df, dcol);
+        y += 14.0;
+    }
+    let body = Rect::from_min_max(
+        Pos2::new(r.min.x + pad, y + 3.0),
+        Pos2::new(r.max.x - pad, r.max.y - pad),
+    );
+    if body.height() >= 8.0 {
+        if inst.size == OvModSize::S {
+            if !model.rows.is_empty() {
+                ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+            } else {
+                ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+            }
+        } else {
+            match inst.form {
+                OvModForm::Compare => {
+                    if let Some((a, b)) = &model.cmp {
+                        ovm_draw_compare(&p, col, body, a, b, inst.size);
+                    } else if !model.metrics.is_empty() {
+                        ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+                    } else {
+                        ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+                    }
+                }
+                OvModForm::Ring => {
+                    if !model.ring.is_empty() {
+                        ovm_draw_ring_block(&p, col, body, model, inst.size);
+                    } else if !model.metrics.is_empty() {
+                        ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+                    } else {
+                        ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+                    }
+                }
+                OvModForm::Trend => {
+                    if model.series.len() >= 2 {
+                        ovm_draw_trend(&p, col, body, model, inst.size);
+                    } else if !model.metrics.is_empty() {
+                        ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+                    } else {
+                        ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+                    }
+                }
+                OvModForm::Bars | OvModForm::List => {
+                    if !model.rows.is_empty() {
+                        ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+                    } else {
+                        ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+                    }
+                }
+                OvModForm::Grid => {
+                    if !model.rows.is_empty() && body.height() >= 84.0 {
+                        let mh = (body.height() * 0.42).max(34.0);
+                        let top = Rect::from_min_size(body.min, Vec2::new(body.width(), mh));
+                        ovm_draw_metrics(&p, col, top, &model.metrics, inst.size);
+                        let bot = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + mh + 3.0), body.max);
+                        ovm_draw_rows(&p, col, bot, &model.rows, inst.size);
+                    } else if !model.metrics.is_empty() {
+                        ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+                    } else {
+                        ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+                    }
+                }
+                OvModForm::Readout => {
+                    if !model.rows.is_empty() && body.height() >= 78.0 && !model.metrics.is_empty() {
+                        let mh = (body.height() * 0.46).max(34.0);
+                        let top = Rect::from_min_size(body.min, Vec2::new(body.width(), mh));
+                        ovm_draw_metrics(&p, col, top, &model.metrics, inst.size);
+                        let bot = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + mh + 3.0), body.max);
+                        ovm_draw_rows(&p, col, bot, &model.rows, inst.size);
+                    } else if !model.metrics.is_empty() {
+                        ovm_draw_metrics(&p, col, body, &model.metrics, inst.size);
+                    } else {
+                        ovm_draw_rows(&p, col, body, &model.rows, inst.size);
+                    }
+                }
+            }
+        }
+    }
+    let resp = ui.interact(rect, egui::Id::new(("ovm_card", def.id)), Sense::hover());
+    if resp.hovered() {
+        let tip = if !model.tip.is_empty() { &model.tip } else { &model.note };
+        if !tip.is_empty() {
+            let _ = resp.on_hover_text(tip);
+        }
+    }
+}
+
+fn ovm_grid(
+    ui: &mut Ui,
+    col: &Colors,
+    grads: &Grads,
+    st: &OvModState,
+    memo: &mut OvMemo,
+    actions: &mut Vec<OvModAction>,
+) {
+    let avail = ui.available_width();
+    let cols = v679_grid_cols(avail);
+    let gap = 10.0;
+    let col_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(60.0);
+    let enabled: Vec<&OvModInst> = st
+        .mods
+        .iter()
+        .filter(|m| m.on && v679_def(&m.id).is_some())
+        .collect();
+    if enabled.is_empty() {
+        let bg = pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 });
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("首页模块已全部隐藏").size(12.0).strong().color(col.ink));
+                    ui.label(RichText::new("点击上方「管理模块」勾选要显示的模块，或点「恢复默认」").size(10.5).color(col.muted));
+                    if ui.small_button("恢复默认").clicked() {
+                        actions.push(OvModAction::ResetDefault);
+                    }
+                });
+            });
+        return;
+    }
+    let clip = ui.clip_rect();
+    let mut idx = 0usize;
+    while idx < enabled.len() {
+        let mut row: Vec<(&OvModInst, &OvModDef, usize)> = Vec::new();
+        let mut used = 0usize;
+        while idx < enabled.len() {
+            let m = enabled[idx];
+            let def = v679_def(&m.id).unwrap();
+            let sp = v679_span(m.size, cols).clamp(1, cols);
+            if !row.is_empty() && used + sp > cols {
+                break;
+            }
+            row.push((m, def, sp));
+            used += sp;
+            idx += 1;
+            if used >= cols {
+                break;
+            }
+        }
+        let row_h = row
+            .iter()
+            .map(|(m, _, _)| v679_card_h(m.size, m.form))
+            .fold(0.0f32, f32::max);
+        let y0 = ui.cursor().top();
+        let visible = y0 + row_h >= clip.top() - 8.0 && y0 <= clip.bottom() + 8.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (m, def, sp) in row {
+                let w = sp as f32 * col_w + sp.saturating_sub(1) as f32 * gap;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                if !visible {
+                    continue;
+                }
+                let model = if let Some(md) = memo.models.get(def.id) {
+                    md.clone()
+                } else {
+                    let md = Arc::new(ovm_build_model(def.id, &memo.snap, memo.rate_scope));
+                    memo.models.insert(def.id, md.clone());
+                    md
+                };
+                ovm_draw_card(ui, rect, col, grads, def, m, &model);
+            }
+        });
+    }
+}
+
+impl NativeApp {
+    fn view_overview_modules(&mut self, ui: &mut Ui, col: &Colors) {
+        let ver = self.ovmods_ver;
+        let rate_scope = self.ovmods.rate_scope;
+        let mut memo = self.ovm_memo.take();
+        let need = match &memo {
+            Some(m) => m.ver != ver || m.rate_scope != rate_scope,
+            None => true,
+        };
+        if need {
+            let snap = Arc::new(OvSnap::build(&self.cache));
+            let hm_core = ovm_hm_core(&snap);
+            memo = Some(OvMemo {
+                ver,
+                rate_scope,
+                snap,
+                models: HashMap::new(),
+                hm_core,
+            });
+        }
+        let mut memo = memo.unwrap();
+        let mut actions: Vec<OvModAction> = Vec::new();
+        ovm_header(ui, col, &self.ovmods, self.ovmods_manage, &mut actions);
+        ui.add_space(6.0);
+        if self.ovmods_manage {
+            ovm_manager(ui, col, &self.ovmods, &mut actions);
+        }
+        // hubmods 核心速览（独立模块库 hubmods_core）：首屏直接可见，随数据版本缓存输入。
+        {
+            let vis = ui.visuals().clone();
+            let input = memo.hm_core.clone();
+            let w = ui.available_width();
+            if w >= 760.0 {
+                ui.columns(3, |cols| {
+                    hubmods_core::hmcore_kpi(&mut cols[0], &vis, &input, hubmods_core::HmSize::M);
+                    hubmods_core::hmcore_rate(&mut cols[1], &vis, &input, hubmods_core::HmSize::M);
+                    hubmods_core::hmcore_merged(&mut cols[2], &vis, &input, hubmods_core::HmSize::M);
+                });
+            } else if w >= 480.0 {
+                ui.columns(2, |cols| {
+                    hubmods_core::hmcore_kpi(&mut cols[0], &vis, &input, hubmods_core::HmSize::M);
+                    hubmods_core::hmcore_rate(&mut cols[1], &vis, &input, hubmods_core::HmSize::M);
+                });
+            } else {
+                hubmods_core::hmcore_kpi(ui, &vis, &input, hubmods_core::HmSize::S);
+            }
+            ui.add_space(8.0);
+        }
+        ovm_grid(ui, col, &self.grads, &self.ovmods, &mut memo, &mut actions);
+        self.ovm_memo = Some(memo);
+        for a in actions {
+            self.apply_ovmod_action(a);
+        }
+    }
 }
 
 #[cfg(test)]

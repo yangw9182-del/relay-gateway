@@ -65,8 +65,12 @@ pub struct Pick {
     pub pool_shared: bool,
     /// 共享池发车槽：发请求前需要先睡这么久（毫秒，0 = 直接发）
     pub gate_wait_ms: u64,
-    /// v0.2.677：入口/主力/显式 main 组（429 走 8787 固定 2s 短冷却）
+    /// 主力/入口/tier=fast 组（路由排序与溢出用）
     pub primary: bool,
+    /// v0.2.679：8787 `_is_main` 口径 = 入口组或显式 `main=true`（429 固定 2s）
+    pub is_main: bool,
+    /// v0.2.679：锁组（`pin_group=true`）无别组兜底，429 同样固定 2s
+    pub pin_group: bool,
 }
 
 /// 选号失败的原因，直接回给客户端，不让人面对无解释的 502。
@@ -210,6 +214,10 @@ struct Cand {
     entry: bool,
     /// v0.2.666：是否当日免费模型（免费后缀 / 当日库存清单 / 上游免费标记）
     free_today: bool,
+    /// v0.2.679：是否 8787 `_is_main`（入口组 / 显式 main=true）
+    is_main: bool,
+    /// v0.2.679：是否锁组 `pin_group=true`
+    pin_group: bool,
 }
 
 /// 挑一个账号。返回 None 表示没有可用账号，错误里带原因。
@@ -465,6 +473,8 @@ pub fn pick(
             PACE_TRY_CAP
         };
         let primary_group = protected_group;
+        let is_main_group = Some(gi) == snap.entry_gid || explicit_main;
+        let pin_group = pace::flag(&g.cfg.extra, "pin_group");
         let is_entry_group = Some(gi) == snap.entry_gid;
         // 溢出白名单：入口组 / 实测出过字 / 站方清单里有该模型
         let group_ok = gs.ok.load(std::sync::atomic::Ordering::Relaxed) > 0;
@@ -554,7 +564,9 @@ pub fn pick(
                 if st.is_hard_cooled(now) {
                     // 主力组的"垫底接棒"：冷却没冷透就留着，以极低权重排队
                     let hard_until = st.cool_until.load(std::sync::atomic::Ordering::Relaxed);
-                    if primary_group && hard_until.saturating_sub(now) <= ttl::FUNNEL_SOFT * 1000
+                    // v0.2.679：锁组（pin_group）同样无别组兜底，保留垫底接棒资格。
+                    if (primary_group || pin_group)
+                        && hard_until.saturating_sub(now) <= ttl::FUNNEL_SOFT * 1000
                     {
                         soft = true;
                     } else {
@@ -647,6 +659,8 @@ pub fn pick(
                 pool_shared,
                 entry: is_entry_group,
                 free_today,
+                is_main: is_main_group,
+                pin_group,
             });
             if cands.len() >= CAND_CAP {
                 break 'grp;
@@ -938,6 +952,8 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
         pool_shared: c.pool_shared,
         gate_wait_ms,
         primary: c.primary,
+        is_main: c.is_main,
+        pin_group: c.pin_group,
     }
 }
 
@@ -1024,10 +1040,10 @@ pub fn report_fail_msg(
     }
     if matches!(kind, gw_core::ErrKind::Rate) {
         state.group(&pick.gid).note_rate();
-        // v0.2.677：对齐 8787：入口/主力/显式 main/节流/共享池账号的 429 是
-        // 账号实例级限速，固定 2 秒独立短冷却；普通组按 15s×连续次数递增（封顶 300s，
-        // 由 `state::AcctState::apply_penalty` 计算并已记入该账号自身）。
-        if pick.primary || pick.pace || pick.pool_shared {
+        // v0.2.679：对齐 8787 冷却 2s 的准确口径：`_paced`（pace_acct）、
+        // `_is_main`（入口组或显式 main=true）、锁组 pin_group 三类才固定 2 秒；
+        // 普通 tier=fast 非入口组不再被误算作主力，仍走 15s 递增（封顶 300s）。
+        if pick.pace || pick.is_main || pick.pin_group {
             st.cap_rate_cooldown_ms(ttl::RATE_COOL_SHORT.saturating_mul(1000));
         }
         // 节流状态与冷却语义分开记：429 之后这个号的问题不是"坏了"，
@@ -1313,7 +1329,11 @@ pub fn explain(
             if let Some(st) = st.as_ref() {
                 if st.is_hard_cooled(now) {
                     let hard_until = st.cool_until.load(std::sync::atomic::Ordering::Relaxed);
-                    if primary_group && hard_until.saturating_sub(now) <= ttl::FUNNEL_SOFT * 1000 {
+                    // v0.2.679：explain 与 pick 同步，pin_group 锁组也享受垫底接棒说明。
+                    let pin_group_x = pace::flag(&g.cfg.extra, "pin_group");
+                    if (primary_group || pin_group_x)
+                        && hard_until.saturating_sub(now) <= ttl::FUNNEL_SOFT * 1000
+                    {
                         soft = true;
                         notes.push("硬冷却未冷透，主力垫底接棒".into());
                     } else {
@@ -2740,6 +2760,107 @@ mod tests {
             gw_pool > 900,
             "池级 429 应抬共享池组闸门（约 1.1s 起）: {gw_pool}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.679：429 短冷却 2s 精确对齐 8787（_is_main / pin_group / pace_acct） ----------
+    #[test]
+    fn v679_rate_short_cooldown_matches_8787_main_pin_pace_classes() {
+        const CFG_CLASSES: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "sensenova": {
+              "path": "/sen", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "a1", "key": "k1", "models": ["m1"]}]
+            },
+            "fast_other": {
+              "path": "/fo", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "f1", "key": "k2", "models": ["m1"]}]
+            },
+            "main_slow": {
+              "path": "/ms", "tier": "slow", "base_url": "http://127.0.0.1:1", "main": true,
+              "accounts": [{"name": "m1a", "key": "k3", "models": ["m1"]}]
+            },
+            "pin_slow": {
+              "path": "/ps", "tier": "slow", "base_url": "http://127.0.0.1:1", "pin_group": true,
+              "accounts": [{"name": "p1a", "key": "k4", "models": ["m1"]}]
+            },
+            "plain_slow": {
+              "path": "/pl", "tier": "slow", "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "q1", "key": "k5", "models": ["m1"]}]
+            },
+            "pool_no_pace": {
+              "path": "/pnp", "tier": "slow", "base_url": "http://127.0.0.1:1",
+              "pool_shared": true,
+              "accounts": [{"name": "n1", "key": "k6", "models": ["m1"]}]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_v679_classes_{}_{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG_CLASSES).expect("写测试配置");
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+
+        let check = |gid: &str, expect_short: bool| {
+            let state = State::new();
+            let mut ctx = PickCtx::new("m1", &format!("t679|{gid}"));
+            ctx.restrict_gid = Some(gid.to_string());
+            let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+            assert_eq!(p.gid, gid);
+            report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+            let st = state.acct(gid, &p.acct_name);
+            let rem = st.rate_wait_ms(now_millis());
+            if expect_short {
+                assert!(rem > 0 && rem <= 2_100, "{gid} 应固定 2s 短冷却: {rem}");
+            } else {
+                assert!(rem > 14_000 && rem <= 15_000, "{gid} 应走 15s 递增冷却: {rem}");
+            }
+            release(&state, gid, &p.acct_name);
+        };
+
+        // 入口组（sensenova）、显式 main=true、pin_group=true 均 2s。
+        check("sensenova", true);
+        check("main_slow", true);
+        check("pin_slow", true);
+        // tier=fast 但既非入口也非 main 的组、普通 slow 组、裸 pool_shared（未 pace）不再误吃 2s。
+        check("fast_other", false);
+        check("plain_slow", false);
+        check("pool_no_pace", false);
+        // 裸 pool_shared 组确认确实没有 pace/main/pin 标记。
+        {
+            let state = State::new();
+            let mut ctx = PickCtx::new("m1", "t679|pool-no-pace");
+            ctx.restrict_gid = Some("pool_no_pace".to_string());
+            let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+            assert!(p.pool_shared && !p.pace && !p.is_main && !p.pin_group && !p.primary);
+            release(&state, &p.gid, &p.acct_name);
+        }
+
+        // pin_group 组连续 429 仍固定 2s，不随 rate_hits 递增。
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t679|pin-repeat");
+        ctx.restrict_gid = Some("pin_slow".to_string());
+        let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        for _ in 0..3 {
+            report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+        }
+        let st_pin = state.acct(&p.gid, &p.acct_name);
+        let rem = st_pin.rate_wait_ms(now_millis());
+        assert!(rem > 0 && rem <= 2_100, "pin_group 连续 429 仍 2s: {rem}");
+        assert_eq!(st_pin.rate_hits(), 3);
+        // 成功一次即清零 rate_hits，下一次 429 仍从 2s 起。
+        st_pin.record_ok(0);
+        assert_eq!(st_pin.rate_hits(), 0);
+        report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+        let rem_after_ok = st_pin.rate_wait_ms(now_millis());
+        assert!(rem_after_ok > 0 && rem_after_ok <= 2_100);
+        release(&state, &p.gid, &p.acct_name);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -609,13 +609,29 @@ pub fn parse_registry(text: &str) -> Result<Vec<MarketPlugin>, String> {
     Ok(out)
 }
 
+/// v0.2.679：Windows 下隐藏子进程控制台窗口，避免插件/Provider/Bun 宿主
+/// 拉起 `node.exe` 时反复闪出终端窗口遮挡用户。
+pub(crate) fn v679_hide_console(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 pub fn detect_runtime() -> Option<String> {
+    // v0.2.679：运行时探测结果缓存，避免 UI 状态轮询反复拉起 `node --version`。
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(detect_runtime_uncached).clone()
+}
+
+fn detect_runtime_uncached() -> Option<String> {
     for c in ["bun", "node"] {
-        if Command::new(c)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
+        let mut cmd = Command::new(c);
+        cmd.arg("--version");
+        v679_hide_console(&mut cmd);
+        if cmd.output().is_ok_and(|o| o.status.success()) {
             return Some(c.to_string());
         }
     }
@@ -1267,12 +1283,14 @@ impl PluginMarket {
         crate::registry::atomic_write(&runner, RUNNER_MJS.as_bytes())
             .map_err(|e| format!("写入 mw_runner.mjs 失败：{e}"))?;
         let specs_json = serde_json::to_string(&specs).map_err(|e| e.to_string())?;
-        let mut child = Command::new(&runtime)
-            .arg(&runner)
+        let mut cmd = Command::new(&runtime);
+        cmd.arg(&runner)
             .env("RG_MW_SPECS", specs_json)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        v679_hide_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动插件运行时 {runtime} 失败：{e}"))?;
         let stdin = child.stdin.take();

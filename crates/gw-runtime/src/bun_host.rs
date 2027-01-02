@@ -171,7 +171,10 @@ impl BunPluginHost {
             if c.is_empty() {
                 continue;
             }
-            if Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let mut cmd = Command::new(c);
+            cmd.arg("--version");
+            crate::plugin_market::v679_hide_console(&mut cmd);
+            if cmd.output().is_ok_and(|o| o.status.success()) {
                 return Some(c.to_string());
             }
         }
@@ -279,12 +282,14 @@ impl BunPluginHost {
         crate::registry::atomic_write(&runner_path, RUNNER_JS.as_bytes())
             .map_err(|e| format!("写入 bun_runner.mjs 失败: {e}"))?;
         let plugins_json = serde_json::to_string(&cfg.plugins).unwrap_or_else(|_| "[]".into());
-        let mut child = Command::new(&bin)
-            .arg(&runner_path)
+        let mut cmd = Command::new(&bin);
+        cmd.arg(&runner_path)
             .env("RG_PLUGINS_JSON", plugins_json)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        crate::plugin_market::v679_hide_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 `{bin}` 插件宿主失败: {e}"))?;
         let stdin = child.stdin.take().ok_or("获取 stdin 失败")?;

@@ -1167,7 +1167,18 @@ pub(crate) fn v678_call_channel(gid: &str, provider: &str) -> CallChannel {
                 .iter()
                 .any(|p| t.eq_ignore_ascii_case(p))
     };
-    if is_provider(gid) || is_provider(provider) {
+    // v0.2.679：第三方 provider 插件（zcode / copilot / minimax-design 等）在
+    // sub_relay::try_dispatch_provider 写调用记录时 `gid` 为插件 key
+    // （形如 `@scope/pkg|zcode` 或 `pkg|provider`），不在 ALL_PROVIDERS 里。
+    // 其 `|` 后缀为插件 provider id，归反代通道，避免把插件调用混进 8787 统计。
+    let is_plugin_key = |raw: &str| {
+        let t = raw.trim();
+        let Some((head, tail)) = t.rsplit_once('|') else {
+            return false;
+        };
+        !head.trim().is_empty() && !tail.trim().is_empty()
+    };
+    if is_provider(gid) || is_provider(provider) || is_plugin_key(gid) || is_plugin_key(provider) {
         CallChannel::Relay
     } else {
         CallChannel::Gateway
@@ -2786,6 +2797,35 @@ mod v678_tests {
                 "gid={gid} provider={provider}"
             );
         }
+    }
+
+    #[test]
+    fn v679_provider_plugin_keys_classify_as_relay() {
+        for key in [
+            "@magpie-community/opencode-zcode-auth|zcode",
+            "pkg|provider",
+            " PKG | minimax-design ",
+        ] {
+            assert_eq!(v678_call_channel(key, ""), CallChannel::Relay, "key={key}");
+            assert_eq!(v678_call_channel("", key), CallChannel::Relay, "key={key}");
+            assert_eq!(
+                v678_call_channel(key, key),
+                CallChannel::Relay,
+                "key={key}"
+            );
+        }
+        for key in ["|", "a|", "|b", "a | ", " sensenova ", "g1"] {
+            assert_eq!(
+                v678_call_channel(key, ""),
+                CallChannel::Gateway,
+                "key={key}"
+            );
+        }
+        let mut acc = TodayCallAcc::default();
+        acc.add_record("@magpie-community/opencode-zcode-auth|zcode", "", true, 320, false, 0);
+        assert_eq!(acc.gateway.attempts, 0);
+        assert_eq!(acc.relay.ok, 1);
+        assert_eq!(acc.relay.ms_sum, 320);
     }
 
     #[test]
