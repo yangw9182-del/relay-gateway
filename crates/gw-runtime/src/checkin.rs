@@ -1293,10 +1293,13 @@ impl StateStore {
     pub fn summary(&self) -> TodaySummary {
         self.maybe_reload();
         let now = now_secs();
+        // v0.2.673：缓存只认「同一本地自然日内」的 5 秒窗口，跨零点立即重算，
+        // 避免把昨天的汇总（ran_today/ok_today/today_in）返回给新一天。
+        let day_start = v673_local_day_start(now);
         {
             let g = self.summary.lock();
             if let Some((at, s)) = g.as_ref() {
-                if v646_summary_cache_fresh(now, *at) {
+                if v673_summary_cache_valid(now, *at, day_start) {
                     return s.clone();
                 }
             }
@@ -1447,25 +1450,40 @@ impl StateStore {
                 }
                 // 当日入账（Python r639 新口径）：msg 里的「入账+N」累加 与
                 // 余额增量×rate 二者取大（单调取大，多轮不虚增）。
-                let rate = r.rate.filter(|v| *v != 0.0).unwrap_or(500_000.0);
+                // v0.2.673：非有限 rate/balance 不得污染余额与基线；入账先按既有
+                // round4 口径取整（溢出回落 0.0）再与 today_in 比较，保证单调取大，
+                // 溢出或非有限值绝不把已有当日入账归零。历史脏 today_in 先归零。
+                if !st.today_in.is_finite() {
+                    st.today_in = 0.0;
+                }
+                let rate = r
+                    .rate
+                    .filter(|v| v.is_finite() && *v != 0.0)
+                    .unwrap_or(500_000.0);
                 let msg_in = parse_msg_in(&r.message);
-                if let Some(bal) = r.balance {
-                    let prev = st.balance;
+                if let Some(bal) = r.balance.filter(|v| v.is_finite()) {
+                    let prev = st.balance.filter(|v| v.is_finite());
+                    if st.bal_base.is_some_and(|v| !v.is_finite()) {
+                        st.bal_base = None;
+                    }
                     if st.bal_base.is_none() {
                         st.bal_base = Some(prev.unwrap_or(bal));
                     }
                     st.balance = Some(bal);
                     if r.ok {
-                        if let Some(base) = st.bal_base {
-                            let gain = (bal - base) * rate;
-                            if gain > st.today_in {
-                                st.today_in = round4(gain);
+                        if let Some(base) = st.bal_base.filter(|v| v.is_finite()) {
+                            let gain = round4((bal - base) * rate);
+                            if gain.is_finite() && gain > st.today_in {
+                                st.today_in = gain;
                             }
                         }
                     }
                 }
-                if r.ok && msg_in > st.today_in {
-                    st.today_in = round4(msg_in);
+                if r.ok {
+                    let gain = round4(msg_in);
+                    if gain.is_finite() && gain > st.today_in {
+                        st.today_in = gain;
+                    }
                 }
                 if let Some(m) = r.session_mode.as_deref() {
                     if !m.is_empty() {
@@ -2403,6 +2421,25 @@ pub fn round4(v: f64) -> f64 {
 /// - 极值：MAX - (MAX - 4) = 4 → true；MAX - (MAX - 5) = 5 → false。
 fn v646_summary_cache_fresh(now: u64, at: u64) -> bool {
     now.saturating_sub(at) < 5
+}
+
+/// v0.2.673：今日汇总缓存有效判定 = 仍在 5 秒窗口内，且缓存时刻不早于当前本地零点。
+/// 跨零点后哪怕 5 秒窗口未过（23:59:58 缓存、00:00:01 查询）也必须失效重算。
+fn v673_summary_cache_valid(now: u64, at: u64, day_start: u64) -> bool {
+    v646_summary_cache_fresh(now, at) && at >= day_start
+}
+
+/// v0.2.673：当前本地零点 epoch 秒；夏令时/异常时区导致零点解析失败时用
+/// 「now - 今日已过秒数」近似（饱和不减成负数），不回落 0。
+fn v673_local_day_start(now: u64) -> u64 {
+    let local = chrono::Local::now();
+    let secs_today = chrono::Timelike::num_seconds_from_midnight(&local.time()) as u64;
+    local
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+        .and_then(|d| u64::try_from(d.timestamp()).ok())
+        .unwrap_or_else(|| now.saturating_sub(secs_today))
 }
 
 #[cfg(test)]
@@ -4572,6 +4609,99 @@ mod v668_tests {
         let sum = store.summary();
         assert!(sum.today_in.is_finite());
         assert_eq!(sum.today_in, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.673：入账数值有限数/溢出硬化 + 汇总缓存跨零点失效 ----
+    #[test]
+    fn v673_apply_guards_non_finite_balance_rate_and_overflow() {
+        use super::v673_summary_cache_valid;
+        let dir = ck_tmp("v673apply");
+        let store = StateStore::open(dir.join("apply.json"));
+        let day = today_str();
+        // 1) 非有限 balance/rate 不得写入余额或污染基线，也不能把已有入账归零。
+        {
+            let mut s = CheckinState::default();
+            s.sites.insert(
+                "s".into(),
+                SiteState {
+                    ok: true,
+                    day: Text(Some(day.clone())),
+                    balance: Some(10.0),
+                    bal_base: Some(10.0),
+                    today_in: 1.5,
+                    ..SiteState::default()
+                },
+            );
+            *store.state.lock() = Arc::new(s);
+            store.invalidate_summary();
+        }
+        let mut bad = ck_res("s", true, "入账+NaN 不解析", 1);
+        bad.1.balance = Some(f64::NAN);
+        bad.1.rate = Some(f64::INFINITY);
+        store.apply(&[bad]).unwrap();
+        let st = store.snapshot();
+        let site = st.sites.get("s").unwrap();
+        assert_eq!(site.balance, Some(10.0), "非有限余额不得覆盖已有余额");
+        assert_eq!(site.bal_base, Some(10.0));
+        assert_eq!(site.today_in, 1.5, "非有限 rate 不得把已有入账归零");
+
+        // 2) 余额增量×rate 溢出 +Inf 且 msg 两笔有限大额累加溢出 +Inf：
+        //    取整后回落 0，不得把已有 today_in 降成 0。
+        let mut huge = ck_res("s", true, "", 2);
+        let mut msg = String::from("入账+1");
+        msg.push_str(&"0".repeat(308));
+        msg.push_str(" 入账+1");
+        msg.push_str(&"0".repeat(308));
+        huge.1.message = msg;
+        huge.1.balance = Some(1.0e308);
+        huge.1.rate = Some(1.0e308);
+        store.apply(&[huge]).unwrap();
+        let st = store.snapshot();
+        let site = st.sites.get("s").unwrap();
+        assert!(site.today_in.is_finite());
+        assert_eq!(site.today_in, 1.5, "溢出不得把已有 today_in 归零");
+
+        // 3) 正常有限入账仍照常生效（单调取大）。
+        let mut okr = ck_res("s", true, "入账+2.5", 3);
+        okr.1.balance = Some(10.000005);
+        okr.1.rate = Some(500_000.0);
+        store.apply(&[okr]).unwrap();
+        assert_eq!(store.snapshot().sites.get("s").unwrap().today_in, 2.5);
+
+        // 4) 脏 today_in=NaN 遇今日入账先归零再按新值重算，不永久卡死。
+        {
+            let mut s = CheckinState::default();
+            s.sites.insert(
+                "n".into(),
+                SiteState {
+                    ok: true,
+                    day: Text(Some(day.clone())),
+                    today_in: f64::NAN,
+                    ..SiteState::default()
+                },
+            );
+            *store.state.lock() = Arc::new(s);
+        }
+        let okn = ck_res("n", true, "入账+3.25", 4);
+        store.apply(&[okn]).unwrap();
+        assert_eq!(store.snapshot().sites.get("n").unwrap().today_in, 3.25);
+
+        // 5) 汇总缓存跨零点失效纯函数：5 秒窗口内且缓存不早于本地零点才有效。
+        assert!(v673_summary_cache_valid(100, 96, 90));
+        assert!(v673_summary_cache_valid(92, 90, 90), "恰在零点缓存仍有效");
+        assert!(v673_summary_cache_valid(100, 96, 96));
+        assert!(!v673_summary_cache_valid(92, 89, 90), "跨零点必须失效");
+        assert!(
+            !v673_summary_cache_valid(100, 97, 98),
+            "缓存时刻早于零点必须失效"
+        );
+        assert!(!v673_summary_cache_valid(100, 95, 95), "5 秒边界仍按旧口径失效");
+        assert!(
+            v673_summary_cache_valid(100, 101, 90),
+            "时钟回拨仍按旧口径新鲜"
+        );
+        assert!(v673_summary_cache_valid(0, 0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

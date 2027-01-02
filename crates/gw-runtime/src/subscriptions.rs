@@ -773,6 +773,8 @@ impl SubStore {
         if auto_enable {
             entry.enabled = true;
         }
+        // v0.2.673：0 是无效过期时间（会让账号一登录就落入临期窗口），归一为 None 后走旧值/回落逻辑。
+        acct.expires_at = v673_sanitize_expires_at(acct.expires_at);
         let new_uid = acct
             .user_id
             .as_deref()
@@ -2633,7 +2635,8 @@ impl SubStore {
             return Ok(());
         }
 
-        let Some(rt) = acct.refresh_token.clone().filter(|s| !s.is_empty()) else {
+        // v0.2.673：仅空白字符的 refresh_token 同样视为缺失，避免拿空令牌反复请求上游。
+        let Some(rt) = acct.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
             if force {
                 acct.needs_relogin = true;
                 acct.relogin_reason = Some("缺少 refresh_token，需重新登录或粘贴 Token 导入".into());
@@ -2957,7 +2960,7 @@ pub(crate) fn account_due_for_refresh(a: &SubAccount, now: u64) -> bool {
     if a.expires_at.is_some_and(|exp| exp <= now.saturating_add(300)) {
         return true;
     }
-    let has_rt = a.refresh_token.as_ref().is_some_and(|s| !s.is_empty());
+    let has_rt = a.refresh_token.as_ref().is_some_and(|s| !s.trim().is_empty());
     if has_rt && a.renewed_at.is_none_or(|t| now.saturating_sub(t) >= 6 * 3600) {
         return true;
     }
@@ -3146,6 +3149,34 @@ pub(crate) fn v666_login_expires_at(v: &Value, now: u64) -> u64 {
     expires_at_after(now, FALLBACK_IN)
 }
 
+/// v0.2.673：从 JSON 提取非空字符串（trim 后非空）。用于 refresh_token / access_token 等凭据字段，
+/// 空白值一律视为缺失，避免写入空令牌或覆盖已有可用令牌。
+pub(crate) fn v673_pick_nonempty_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// v0.2.673：OAuth 刷新响应解析失败（非 JSON）时的结构化错误。
+/// 401/403 标 `[fatal]`，其余（网络抖动/5xx/HTML 错误页等）标 `[retryable]`；保留状态码并裁剪细节。
+pub(crate) fn v673_oauth_refresh_parse_error(status: u16, op: &str, err: &str) -> String {
+    let tag = if status == 401 || status == 403 {
+        "fatal"
+    } else {
+        "retryable"
+    };
+    let clipped: String = err.trim().chars().take(160).collect();
+    format!("{op} refresh 响应非 JSON ({status}, [{tag}]): {clipped}")
+}
+
+/// v0.2.673：过期时间归一 —— `Some(0)` 是无效值（会导致登录后立即临期），归一为 None。
+/// 其余值原样保留，不改变既有过期判定语义。
+pub(crate) fn v673_sanitize_expires_at(exp: Option<u64>) -> Option<u64> {
+    exp.filter(|e| *e > 0)
+}
+
 /// Codex OAuth refresh_token 换新 access_token。
 async fn refresh_codex_token(
     client: &reqwest::Client,
@@ -3172,18 +3203,19 @@ async fn refresh_codex_token(
         .await
         .map_err(|e| format!("Codex refresh 失败: {e}"))?;
     let status = resp.status();
-    let v: Value = resp.json().await.map_err(|e| format!("Codex refresh 非 JSON: {e}"))?;
+    // v0.2.673：非 JSON 响应（如 401/403 HTML 错误页）保留状态码并标注 [fatal]/[retryable]，
+    // 避免 401 被当成可重试错误无限重试。
+    let v: Value = resp.json().await.map_err(|e| {
+        v673_oauth_refresh_parse_error(status.as_u16(), "Codex", &e.to_string())
+    })?;
     if !status.is_success() {
         return Err(format!("Codex refresh 被拒绝 ({status}): {v}"));
     }
-    acct.access_token = v
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?
-        .to_string();
-    if let Some(nr) = v.get("refresh_token").and_then(Value::as_str) {
-        acct.refresh_token = Some(nr.to_string());
+    acct.access_token = v673_pick_nonempty_str(&v, "access_token")
+        .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?;
+    // v0.2.673：空/空白 refresh_token 不覆盖已有值，避免把可用轮换令牌抹成空串。
+    if let Some(nr) = v673_pick_nonempty_str(&v, "refresh_token") {
+        acct.refresh_token = Some(nr);
     }
     // v0.2.666：`expires_in` / `expiresIn` 统一解析（缺失按 3600s 兜底，饱和加法）。
     acct.expires_at = Some(v666_login_expires_at(&v, now));
@@ -3214,16 +3246,19 @@ async fn refresh_google_token(
         .await
         .map_err(|e| format!("Google refresh 失败: {e}"))?;
     let status = resp.status();
-    let v: Value = resp.json().await.map_err(|e| format!("Google refresh 非 JSON: {e}"))?;
+    // v0.2.673：同 Codex 分支，非 JSON 响应保留状态码并做 fatal/retryable 分类。
+    let v: Value = resp.json().await.map_err(|e| {
+        v673_oauth_refresh_parse_error(status.as_u16(), "Google", &e.to_string())
+    })?;
     if !status.is_success() {
         return Err(format!("Google refresh 被拒绝 ({status}): {v}"));
     }
-    acct.access_token = v
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?
-        .to_string();
+    acct.access_token = v673_pick_nonempty_str(&v, "access_token")
+        .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?;
+    // v0.2.673：上游若轮换 refresh_token 则保留新值；缺失/空白时保持旧值。
+    if let Some(nr) = v673_pick_nonempty_str(&v, "refresh_token") {
+        acct.refresh_token = Some(nr);
+    }
     // v0.2.666：同 Codex 分支，统一解析 expires_in / expiresIn（缺失 3600s 兜底）。
     acct.expires_at = Some(v666_login_expires_at(&v, now));
     if acct.project_id.is_none() {
@@ -5911,5 +5946,62 @@ mod tests {
         for msg in ["access token expired", "[retryable] invalid token", "connection reset"] {
             assert!(!refresh_error_is_fatal(msg), "msg={msg}");
         }
+    }
+
+    #[test]
+    fn v673_oauth_refresh_parse_error_and_nonempty_token_helpers() {
+        // 401/403 的非 JSON 响应必须标 fatal，避免被当成可重试错误无限重试。
+        for st in [401u16, 403] {
+            let e = v673_oauth_refresh_parse_error(st, "Codex", "unexpected EOF");
+            assert!(e.contains("[fatal]"), "st={st} e={e}");
+            assert!(e.contains(&st.to_string()), "st={st} e={e}");
+            assert!(e.contains("Codex refresh"), "e={e}");
+            assert!(refresh_error_is_fatal(&e), "st={st} e={e}");
+        }
+        // 其余状态（网络错误 0、429、5xx、普通 4xx）标 retryable；超长细节裁剪。
+        for st in [0u16, 400, 429, 500, 502] {
+            let e = v673_oauth_refresh_parse_error(st, "Google", &"x".repeat(500));
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+            assert!(!refresh_error_is_fatal(&e), "st={st} e={e}");
+            assert!(e.chars().count() < 260, "len={}", e.chars().count());
+        }
+        // 凭据提取：trim 后非空才返回；空白/非字符串/缺失一律 None。
+        let v = json!({"refresh_token": "  rt_new  ", "access_token": "   ", "token": 123});
+        assert_eq!(v673_pick_nonempty_str(&v, "refresh_token").as_deref(), Some("rt_new"));
+        assert_eq!(v673_pick_nonempty_str(&v, "access_token"), None);
+        assert_eq!(v673_pick_nonempty_str(&v, "token"), None);
+        assert_eq!(v673_pick_nonempty_str(&v, "missing"), None);
+        // 过期时间：0 视为无效归一为 None，正常值与 None 不变。
+        assert_eq!(v673_sanitize_expires_at(Some(0)), None);
+        assert_eq!(v673_sanitize_expires_at(None), None);
+        assert_eq!(v673_sanitize_expires_at(Some(1_700_000_000)), Some(1_700_000_000));
+        // apply_upsert：incoming expires_at=Some(0) 不覆盖旧的有效过期时间。
+        let mut data = SubStoreFile::default();
+        let first = SubAccount {
+            id: "acc-exp".into(),
+            label: "exp@example.com".into(),
+            access_token: "t1".into(),
+            expires_at: Some(9_999),
+            ..Default::default()
+        };
+        SubStore::apply_upsert(&mut data, "codex", first, true);
+        let partial = SubAccount {
+            label: "exp@example.com".into(),
+            access_token: "t2".into(),
+            expires_at: Some(0),
+            ..Default::default()
+        };
+        let merged = SubStore::apply_upsert(&mut data, "codex", partial, false);
+        assert_eq!(merged.id, "acc-exp");
+        assert_eq!(merged.expires_at, Some(9_999));
+        // 新账号 Some(0) 归一为 None，而不是写入 0。
+        let fresh = SubAccount {
+            label: "new@example.com".into(),
+            access_token: "t3".into(),
+            expires_at: Some(0),
+            ..Default::default()
+        };
+        let saved = SubStore::apply_upsert(&mut data, "codex", fresh, false);
+        assert_eq!(saved.expires_at, None);
     }
 }

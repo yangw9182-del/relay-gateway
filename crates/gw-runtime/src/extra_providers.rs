@@ -700,7 +700,8 @@ pub async fn qoder_poll_device_flow(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| v668_qoder_refresh_error(status, "轮询", &format!("响应缺少 token: {v}")))?
         .to_string();
-    let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+    // v0.2.673：空白 refresh_token 视为缺失，不写入账号。
+    let rt = v673_qoder_rotated_rt(&v);
     // v0.2.666：统一解析 expires_at / expires_in（原仅 expires_in），上层缺失时回落 3600s。
     // v0.2.671：已过期 / 0 的绝对时间视为无效，交上层回落 3600s，避免登录完成即临期。
     let exp = qoder_exp_valid(&v, qoder_now_unix());
@@ -824,7 +825,8 @@ pub async fn qoder_refresh_with_rt(
         .map_err(|e| v668_qoder_refresh_error(st.as_u16(), "刷新解析", &e.to_string()))?;
     // 真实响应：{device_token, refresh_token, token_type, expires_at(RFC3339), ...}
     let tok = v669_qoder_token_from_response(st.as_u16(), "刷新", &v)?;
-    let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+    // v0.2.673：上游未轮换或返回空白 refresh_token 时回传 None，由上层保留旧 refresh_token。
+    let rt = v673_qoder_rotated_rt(&v);
     // v0.2.666：刷新响应缺失过期时间时保守回落 3600s，避免 expires_at 永久为空。
     // v0.2.671：已过期 / 0 的绝对时间同样回落 3600s，避免刷新完成后立刻再次临期。
     let now = qoder_now_unix();
@@ -884,6 +886,17 @@ fn qoder_exp_from_at(v: &Value, now: u64) -> Option<u64> {
 /// 由调用方回落 3600s，避免登录/刷新完成后 token 立刻被判定临期而反复刷新。
 fn qoder_exp_valid(v: &Value, now: u64) -> Option<u64> {
     qoder_exp_from_at(v, now).filter(|e| *e > now)
+}
+
+/// v0.2.673：从 Qoder 响应提取非空 refresh_token（trim 后非空）。
+/// 上游轮换响应里 `refresh_token: ""` / 纯空白 / 非字符串一律视为未轮换（None），
+/// 避免上层把已有可用 refresh_token 覆盖成空串。
+pub(crate) fn v673_qoder_rotated_rt(v: &Value) -> Option<String> {
+    v.get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// v0.2.528：当前 Unix 秒（1970 前系统时钟不再 `as u64` 回卷成极大值）。
@@ -3113,6 +3126,29 @@ mod qoder_err_tests {
         for st in [0u16, 429, 502] {
             let e = v668_qoder_refresh_error(st, "刷新", "设备凭据");
             assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+        }
+    }
+
+    #[test]
+    fn v673_qoder_rotated_rt_ignores_blank_and_trims_valid() {
+        // 正常轮换：trim 后返回新 refresh_token。
+        assert_eq!(
+            v673_qoder_rotated_rt(&json!({"refresh_token": "  rt_new  "})).as_deref(),
+            Some("rt_new")
+        );
+        assert_eq!(
+            v673_qoder_rotated_rt(&json!({"token": "t", "refresh_token": "rt2"})).as_deref(),
+            Some("rt2")
+        );
+        // 空白 / 空串 / null / 数字 / 缺失 -> None（上层保留旧 refresh_token，不覆盖成空串）。
+        for v in [
+            json!({"refresh_token": ""}),
+            json!({"refresh_token": "   \t "}),
+            json!({"refresh_token": null}),
+            json!({"refresh_token": 123}),
+            json!({"token": "t"}),
+        ] {
+            assert_eq!(v673_qoder_rotated_rt(&v), None, "v={v}");
         }
     }
 }

@@ -7186,7 +7186,7 @@ impl NativeApp {
                     empty_hint(ui, col, data.is_null(), if !gfiltered { "暂无接入站点" } else { "没有匹配的站点" });
                 }
             } else {
-                egui::Grid::new("tbl_groups").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_groups").num_columns(v673_grid_cols(8)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "路径", "账号", "存活", "模型", "成功/失败", "状态", "操作"] {
                         th(ui, col, h);
                     }
@@ -7452,7 +7452,7 @@ impl NativeApp {
                     empty_hint(ui, col, data.is_null(), if self.accounts_status.min(4) != 0 { "没有匹配的账号" } else { "暂无托管账号" });
                 }
             } else {
-                egui::Grid::new("tbl_accounts").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_accounts").num_columns(v673_grid_cols(9)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "账号", "层级", "模型", "健康", "成功/失败", "延迟", "代理", "操作"] {
                         th(ui, col, h);
                     }
@@ -8943,7 +8943,7 @@ impl NativeApp {
                 ui.label(RichText::new(format!("当前显示前 {} 个 · 共匹配 {} 个", group_num(shown as i64), group_num(filtered.len() as i64))).size(11.2).color(col.muted))
                     .on_hover_text("列表较长时默认只渲染前 150 个，点下方「显示更多」逐批展开");
             }
-            egui::Grid::new("tbl_models").num_columns(6).with_row_color(tbl_rows(col)).spacing([14.0, 7.0]).show(ui, |ui| {
+            egui::Grid::new("tbl_models").num_columns(v673_grid_cols(5)).with_row_color(tbl_rows(col)).spacing([14.0, 7.0]).show(ui, |ui| {
                 for h in ["模型键", "模型名", "拼写数", "存活账号", "状态"] {
                     th(ui, col, h);
                 }
@@ -9262,8 +9262,8 @@ impl NativeApp {
                 }
             } else {
                 // v0.2.666：新增「站点」列（site_host → site → groups name/path → gid），表头 / 单元格各 8 列（原 7 列 → 8 列）。
-                // v0.2.668：列数 9 → 8，与表头数组和每行实际单元格数一致（旧值多算 1 列）。
-                egui::Grid::new("tbl_calls").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                // v0.2.673：恢复隐形填充列（v673_grid_cols(8)=9），与 row_end 配套；v0.2.668 误删填充列会让表头带 / 斑马纹不再铺满卡片。
+                egui::Grid::new("tbl_calls").num_columns(v673_grid_cols(8)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["模型", "账号", "站点", "耗时", "首字", "速率", "Token", "状态"] {
                         th(ui, col, h);
                     }
@@ -9379,7 +9379,7 @@ impl NativeApp {
             if recent.is_empty() {
                 empty_hint(ui, col, ck.is_null(), "暂无签到流水");
             } else {
-                egui::Grid::new("tbl_ck_recent").num_columns(6).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_ck_recent").num_columns(v673_grid_cols(5)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "结果", "入账", "余额", "时间"] {
                         th(ui, col, h);
                     }
@@ -9738,8 +9738,8 @@ impl NativeApp {
                 }
             } else {
                 // v0.2.666：新增「站点」列（site_host → site → groups name/path → gid），表头 / 单元格各 10 列（原 9 列 → 10 列）。
-                // v0.2.668：列数 11 → 10，与表头数组和每行实际单元格数一致（旧值多算 1 列）。
-                egui::Grid::new("tbl_callhist").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                // v0.2.673：恢复隐形填充列（v673_grid_cols(10)=11），与 row_end 配套；v0.2.668 误删填充列会让表头带 / 斑马纹不再铺满卡片。
+                egui::Grid::new("tbl_callhist").num_columns(v673_grid_cols(10)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["时间", "模型", "账号", "站点", "耗时", "速率", "Token", "费用($)", "状态", "备注"] {
                         th(ui, col, h);
                     }
@@ -10020,8 +10020,9 @@ impl NativeApp {
                 );
             });
             if !recent.is_empty() {
+                // v0.2.673：补回隐形填充列（5 数据列 + 1 填充列 = v673_grid_cols(5) = 6），与 row_end 配套。
                 egui::Grid::new("tbl_usage_recent")
-                    .num_columns(5)
+                    .num_columns(v673_grid_cols(5))
                     .with_row_color(tbl_rows(col))
                     .spacing([10.0, 5.0])
                     .show(ui, |ui| {
@@ -10079,7 +10080,9 @@ impl NativeApp {
             kpi(&mut cols[0], col, "站点 / 今日成功", &ck0_val, &ck0_sub, ck0_tint);
             let ck_fail = jint(&ck, "failing");
             let ck_running = jbool(&ck, "running");
-            let ck_deg = jbool(&ck, "degraded");
+            // v0.2.673：degraded 后端为 u64 时间戳（0 未降级 / 非 0 最近降级时刻），兼容 bool；
+            // 旧版 jbool 把数字时间戳判为 false，导致 KPI「降级」恒为「否」且色调不转警示。
+            let ck_deg = v673_ck_degraded(&ck);
             let ck_tint = if ck.is_null() {
                 col.muted
             } else if ck_fail == 0 && !ck_running && !ck_deg {
@@ -10178,7 +10181,7 @@ impl NativeApp {
                     empty_hint(ui, col, data.is_null(), "暂无签到站点");
                 }
             } else {
-                egui::Grid::new("tbl_sites").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_sites").num_columns(v673_grid_cols(8)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "类型", "账号", "今日", "余额", "估算 Token", "最近运行", "状态"] {
                         th(ui, col, h);
                     }
@@ -10187,15 +10190,16 @@ impl NativeApp {
                         // v0.2.453：站点名左侧加状态刻度，便于在长表里定位待签 / 失败站点。
                         let s_done = jbool(s, "done_today");
                         let s_skip = jbool(s, "skip");
-                        let s_fail = !s_done && !s_skip && jstr(s, "msg").contains("失败");
-                        let tick_col = if s_done {
-                            col.ok()
-                        } else if s_fail {
-                            col.bad()
-                        } else if s_skip {
-                            col.muted
-                        } else {
-                            col.accent
+                        // v0.2.673：左侧状态刻度与右侧状态徽标统一走 v673_checkin_state（同一优先级），
+                        // 失败（msg 含「失败」）先于「未签」，不再出现刻度红「失败」而徽标灰「未签」的口径分裂。
+                        let s_lr = jstr(s, "last_run");
+                        let (s_state, s_label) = v673_checkin_state(s_done, s_skip, jbool(s, "ok"), jstr(s, "msg"), s_lr.is_empty());
+                        let s_fail = s_state == 1;
+                        let tick_col = match s_state {
+                            0 => col.ok(),
+                            1 => col.bad(),
+                            2 => col.muted,
+                            _ => col.accent,
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -10315,17 +10319,14 @@ impl NativeApp {
                             ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(pt::a(col.muted, 0.92)).monospace())
                                 .on_hover_text(format!("最近运行：{}", lr));
                         }
-                        if jbool(s, "done_today") {
-                            pill(ui, col, "已签", col.ok());
-                        } else if jbool(s, "skip") {
-                            pill(ui, col, "跳过", col.muted);
-                        } else if !jbool(s, "ok") && !jstr(s, "msg").is_empty() && jstr(s, "last_run").is_empty() {
-                            pill(ui, col, "未签", col.muted);
-                        } else if jstr(s, "msg").contains("失败") {
-                            pill(ui, col, "失败", col.bad());
-                        } else {
-                            pill(ui, col, "待签", col.warn());
-                        }
+                        // v0.2.673：状态徽标与左侧刻度共用 v673_checkin_state 的状态码与文案。
+                        let s_pill_col = match s_state {
+                            0 => col.ok(),
+                            1 => col.bad(),
+                            2 | 3 => col.muted,
+                            _ => col.warn(),
+                        };
+                        pill(ui, col, s_label, s_pill_col);
                         row_end(ui);
                     }
                 });
@@ -10525,7 +10526,7 @@ impl NativeApp {
                     let cap = if self.pool_c_all { cvis.len() } else { 24 };
                     let maxn = cvis.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
                     let sumn: f32 = countries_all.iter().map(|x| jint(x, "n") as f32).sum::<f32>().max(1.0);
-                    egui::Grid::new("tbl_countries").num_columns(5).with_row_color(tbl_rows_data(col)).spacing([12.0, 5.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_countries").num_columns(v673_grid_cols(4)).with_row_color(tbl_rows_data(col)).spacing([12.0, 5.0]).show(ui, |ui| {
                         let bar_w = 160.0;
                         for c in cvis.iter().take(cap) {
                             let c_code = jstr(c, "code");
@@ -10590,7 +10591,7 @@ impl NativeApp {
                 } else if svis.is_empty() {
                     empty_hint(ui, col, false, "没有符合当前筛选条件的出口样本（可点「清空筛选」恢复）");
                 } else {
-                    egui::Grid::new("tbl_samples").num_columns(6).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_samples").num_columns(v673_grid_cols(5)).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["出口", "地区", "国家", "延迟", "状态"] {
                             th(ui, col, h);
                         }
@@ -10790,7 +10791,7 @@ impl NativeApp {
                     if filtered.is_empty() {
                         empty_hint(ui, col, false, "没有匹配该关键字的模型价格（可点「清空筛选」恢复）");
                     } else {
-                    egui::Grid::new("tbl_pricing").num_columns(5).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_pricing").num_columns(v673_grid_cols(4)).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["模型", "输入/1M", "输出/1M", "缓存读/1M"] {
                             th(ui, col, h);
                         }
@@ -13488,7 +13489,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, keys.is_null(), "还没有子密钥");
             } else {
-                egui::Grid::new("tbl_keys").num_columns(7).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_keys").num_columns(v673_grid_cols(6)).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["名称", "密钥", "今日/总请求", "限额", "状态", "操作"] {
                         th(ui, col, h);
                     }
@@ -14578,6 +14579,45 @@ pub fn v667_recent_calls(ut: &Value, ov: Option<&Value>, logs: Option<&Value>, l
         }
     }
     Vec::new()
+}
+
+/// v0.2.673：签到站点展示状态统一口径（纯逻辑）—— 返回（状态码, 徽标文案）：
+/// 0 已签 / 1 失败 / 2 跳过 / 3 未签 / 4 待签。
+/// 优先级：done_today 已签 > skip 跳过 > msg 含「失败」失败 > 从未运行且带历史消息
+/// （!ok && msg 非空 && last_run 为空）未签 > 待签。
+/// 修复旧版左侧状态刻度与右侧徽标对同一站点判定不一致：msg 含「失败」且无 last_run 时刻度红「失败」、
+/// 徽标却因「未签」分支排在前面而显示灰「未签」。刻度颜色 / 徽标颜色均由调用方按同一状态码映射。
+pub fn v673_checkin_state(done: bool, skip: bool, ok: bool, msg: &str, last_run_empty: bool) -> (u8, &'static str) {
+    if done {
+        (0, "已签")
+    } else if skip {
+        (2, "跳过")
+    } else if msg.contains("失败") {
+        (1, "失败")
+    } else if !ok && !msg.is_empty() && last_run_empty {
+        (3, "未签")
+    } else {
+        (4, "待签")
+    }
+}
+
+/// v0.2.673：签到快照 degraded 判定（纯逻辑）—— 后端 `degraded` 为 u64 时间戳
+/// （0 = 未降级，非 0 = 最近一次拒绝写入 / 降级时刻），同时兼容旧版 / 测试中的 bool。
+/// 旧版 UI 直接用 jbool(&ck, "degraded")，数字时间戳经 as_bool 返回 None 被误判为 false，
+/// 导致签到 KPI「降级」恒显示「否」且色调不转警示。null / 缺失 / 非正数 / 其它类型均视为未降级。
+pub fn v673_ck_degraded(ck: &Value) -> bool {
+    match ck.get("degraded") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f > 0.0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// v0.2.673：数据表 Grid 列数 = 数据列数 + 1 隐形填充列（与 row_end 配套：row_end 必须在真正的最后一列，
+/// available_width() 才会返回「到网格右缘的剩余宽度」让表头带 / 斑马纹铺满整张卡片）。
+/// 旧版 tbl_calls / tbl_callhist 被误减为数据列数、tbl_usage_recent 漏加填充列，row_end 落到列外。
+pub fn v673_grid_cols(data_cols: usize) -> usize {
+    data_cols.saturating_add(1)
 }
 
 #[cfg(test)]
@@ -19887,5 +19927,56 @@ mod tests {
         // 含空白项 " r1 " 的列表按 trim 后匹配，启用时也全部移除。
         let ws = vec!["   ".to_string(), " r1 ".to_string()];
         assert_eq!(v672_rev_toggle_disabled(&ws, "r1", true).unwrap(), vec!["   ".to_string()]);
+    }
+
+    #[test]
+    fn v673_review_fixes_branches() {
+        use super::{v673_checkin_state, v673_ck_degraded, v673_grid_cols};
+        use serde_json::json;
+
+        // 1) 签到站点状态统一：优先级 done > skip > 失败 > 未签 > 待签，刻度与徽标共用同一状态码与文案。
+        assert_eq!(v673_checkin_state(true, false, false, "失败：超时", true), (0, "已签"));
+        assert_eq!(v673_checkin_state(true, true, false, "失败", false), (0, "已签"));
+        assert_eq!(v673_checkin_state(false, true, false, "失败", true), (2, "跳过"));
+        // 冲突用例：msg 含「失败」且从未运行 / ok=false —— 旧版刻度红「失败」而徽标灰「未签」，现统一为失败。
+        assert_eq!(v673_checkin_state(false, false, false, "签到失败：网络错误", true), (1, "失败"));
+        assert_eq!(v673_checkin_state(false, false, false, "失败", false), (1, "失败"));
+        // 未签：带历史消息、非 ok、从未运行（last_run 为空）且消息不含「失败」。
+        assert_eq!(v673_checkin_state(false, false, false, "未检测到账号", true), (3, "未签"));
+        assert_eq!(v673_checkin_state(false, false, false, "cookie 失效", true), (3, "未签"));
+        // 待签：无消息 / ok=true / 已有 last_run 的常规未签站点（旧版口径逐项一致）。
+        assert_eq!(v673_checkin_state(false, false, false, "", true), (4, "待签"));
+        assert_eq!(v673_checkin_state(false, false, true, "今日已处理", true), (4, "待签"));
+        assert_eq!(v673_checkin_state(false, false, false, "未检测到账号", false), (4, "待签"));
+        assert_eq!(v673_checkin_state(false, false, false, "失败", false), (1, "失败"));
+
+        // 2) degraded 判定：u64 时间戳 / bool 均能识别；0 / false / null / 缺失均未降级。
+        assert!(v673_ck_degraded(&json!({"degraded": 1_700_000_000u64})));
+        assert!(v673_ck_degraded(&json!({"degraded": 1})));
+        assert!(v673_ck_degraded(&json!({"degraded": true})));
+        assert!(!v673_ck_degraded(&json!({"degraded": 0})));
+        assert!(!v673_ck_degraded(&json!({"degraded": -1})));
+        assert!(!v673_ck_degraded(&json!({"degraded": false})));
+        assert!(!v673_ck_degraded(&json!({"degraded": null})));
+        assert!(!v673_ck_degraded(&json!({})));
+        assert!(!v673_ck_degraded(&json!(null)));
+        // 旧版 jbool 对数字时间戳误判为 false（修复前 KPI「降级」恒为否）。
+        assert!(!jbool(&json!({"degraded": 1_700_000_000u64}), "degraded"));
+        assert!(v673_ck_degraded(&json!({"degraded": 1_700_000_000u64})));
+
+        // 3) Grid 列数 = 数据列 + 1 填充列（row_end 配套）：tbl_calls 8→9 / tbl_callhist 10→11 / tbl_usage_recent 5→6，
+        //    其余数据表（4/5/6/8/9 数据列）折算结果与 v0.2.360 起的既有填充列列数一致。
+        assert_eq!(v673_grid_cols(0), 1);
+        assert_eq!(v673_grid_cols(4), 5);
+        assert_eq!(v673_grid_cols(5), 6);
+        assert_eq!(v673_grid_cols(6), 7);
+        assert_eq!(v673_grid_cols(8), 9);
+        assert_eq!(v673_grid_cols(9), 10);
+        assert_eq!(v673_grid_cols(10), 11);
+        assert_eq!(v673_grid_cols(usize::MAX), usize::MAX);
+        // 旧版误改成数据列数会让 row_end 落到列外（三处回归点都严格大于数据列数）。
+        assert!(v673_grid_cols(8) > 8);
+        assert!(v673_grid_cols(10) > 10);
+        assert!(v673_grid_cols(5) > 5);
     }
 }

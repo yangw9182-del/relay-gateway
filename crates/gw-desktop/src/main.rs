@@ -13,6 +13,7 @@ mod paint;
 mod theme;
 mod ui;
 
+use std::ffi::OsString;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,14 @@ use gw_api::{App, AppConfig, Ctx};
 
 pub(crate) const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
+/// v0.2.673：默认 / 最小窗口尺寸（逻辑点），供启动尺寸与几何恢复纯函数共用。
+const DEFAULT_WIN_W: f32 = 1340.0;
+const DEFAULT_WIN_H: f32 = 860.0;
+const MIN_WIN_W: f32 = 960.0;
+const MIN_WIN_H: f32 = 620.0;
+/// v0.2.673：原地重启子进程等待父进程退出的参数名与上限，避免与单实例互斥竞争。
+const RESTART_WAIT_PID_ARG: &str = "--restart-wait-pid";
+const RESTART_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// v0.2.666：Windows 任务栏分组 / 图标归属用的显式 AppUserModelID。
 /// 与 tauri.conf.json 的 identifier 保持一致，安装版快捷方式与运行中窗口可归为同一任务栏项。
@@ -401,10 +410,130 @@ pub(crate) fn open_config_dir(config_path: &Path) {
     }
 }
 
+/// v0.2.673：启动参数解析纯函数 —— 取出 `--restart-wait-pid <pid>` / `--restart-wait-pid=<pid>`
+/// （原地重启时由父进程注入），并把其余参数原样保留给后续逻辑 / 下一次重启。
+/// 非法 / 缺失的 pid 视作普通位置参数保留，不影响既有 `--config` / `--hidden` 解析。
+fn split_restart_wait_arg(args: Vec<OsString>) -> (Option<u32>, Vec<OsString>) {
+    let mut wait = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == RESTART_WAIT_PID_ARG {
+            if let Some(v) = it.next() {
+                if let Some(pid) = v.to_str().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    wait = Some(pid);
+                    continue;
+                }
+                rest.push(v);
+            }
+            continue;
+        }
+        if let Some(s) = a.to_str() {
+            if let Some(pid) = s
+                .strip_prefix("--restart-wait-pid=")
+                .and_then(|t| t.trim().parse::<u32>().ok())
+            {
+                wait = Some(pid);
+                continue;
+            }
+        }
+        rest.push(a);
+    }
+    (wait, rest)
+}
+
+/// v0.2.673：原地重启时构造子进程参数：先等父进程退出，再带原参数启动，
+/// 避免子进程先于父进程释放单实例互斥导致新实例误判「已有实例」并直接退出。
+fn restart_child_args(parent_pid: u32, original: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(original.len() + 2);
+    out.push(OsString::from(RESTART_WAIT_PID_ARG));
+    out.push(OsString::from(parent_pid.to_string()));
+    out.extend(original.iter().cloned());
+    out
+}
+
+/// v0.2.673：等待父进程退出（最多 `timeout`）；进程已不存在 / 打开失败立即返回。
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let _ = unsafe { WaitForSingleObject(handle, ms) };
+    let _ = unsafe { CloseHandle(handle) };
+}
+
+#[cfg(not(windows))]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    let _ = (pid, timeout);
+}
+
+/// v0.2.673：`--hidden` 参数识别（大小写不敏感），抽成纯函数便于单测覆盖。
+fn has_hidden_flag(args: &[OsString]) -> bool {
+    args.iter()
+        .any(|a| a.to_string_lossy().eq_ignore_ascii_case("--hidden"))
+}
+
+/// v0.2.673：默认窗口尺寸（逻辑点）按工作区收缩，但不低于最小可读尺寸。
+fn default_window_size(wa: Option<(f32, f32, f32, f32)>) -> (f32, f32) {
+    let mut w = DEFAULT_WIN_W;
+    let mut h = DEFAULT_WIN_H;
+    if let Some((_wx, _wy, ww, wh)) = wa {
+        if ww.is_finite() && wh.is_finite() && ww > 0.0 && wh > 0.0 {
+            w = w.min((ww - 24.0).max(MIN_WIN_W));
+            h = h.min((wh - 24.0).max(MIN_WIN_H));
+        }
+    }
+    (w, h)
+}
+
+/// v0.2.673：把恢复的窗口几何收进可见工作区（纯逻辑）。
+/// 非有限宽高回退默认尺寸；定位坐标非有限则放弃定位交给窗口居中；其余边界与旧版 clamp 语义一致。
+fn fit_window_geom(
+    w: f32,
+    h: f32,
+    x: f32,
+    y: f32,
+    has_pos: bool,
+    wa: Option<(f32, f32, f32, f32)>,
+) -> (f32, f32, f32, f32, bool) {
+    let mut w = if w.is_finite() { w.max(MIN_WIN_W) } else { DEFAULT_WIN_W };
+    let mut h = if h.is_finite() { h.max(MIN_WIN_H) } else { DEFAULT_WIN_H };
+    let mut x = x;
+    let mut y = y;
+    let hp = has_pos && x.is_finite() && y.is_finite();
+    if let Some((wx, wy, ww, wh)) = wa {
+        if wx.is_finite() && wy.is_finite() && ww.is_finite() && wh.is_finite() && ww > 0.0 && wh > 0.0 {
+            w = w.min((ww - 16.0).max(MIN_WIN_W)).max(MIN_WIN_W);
+            h = h.min((wh - 16.0).max(MIN_WIN_H)).max(MIN_WIN_H);
+            if hp {
+                x = x.clamp(wx - 60.0, (wx + ww - w).max(wx));
+                y = y.clamp(wy, (wy + wh - h).max(wy));
+            }
+        }
+    }
+    if !hp {
+        x = 0.0;
+        y = 0.0;
+    }
+    (w, h, x, y, hp)
+}
+
 fn main() -> anyhow::Result<()> {
+    // v0.2.673：先解析启动参数（取出重启等待标记），再声明 AUMID / 等待父进程退出 / 抢单实例。
+    let (restart_parent, cli_args) =
+        split_restart_wait_arg(std::env::args_os().skip(1).collect());
     // v0.2.666：最早处声明进程 AppUserModelID（早于单实例互斥、窗口与托盘创建）。
     set_app_user_model_id();
     tune_mimalloc();
+    if let Some(pid) = restart_parent {
+        wait_for_pid_exit(pid, RESTART_WAIT_TIMEOUT);
+    }
     // 单实例：已有实例在跑就直接唤醒它并退出本进程。
     if !api::claim_single_instance() {
         return Ok(());
@@ -530,7 +659,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let start_hidden = std::env::args().any(|a| a.eq_ignore_ascii_case("--hidden"));
+    let start_hidden = has_hidden_flag(&cli_args);
     WINDOW_VISIBLE.store(!start_hidden, Ordering::Relaxed);
     #[cfg(windows)]
     std::thread::spawn(|| loop {
@@ -553,21 +682,16 @@ fn main() -> anyhow::Result<()> {
     // v0.2.356：高分屏（如 125% DPI）下默认 1340×860 逻辑点会超出工作区导致窗口被裁切。
     // 启动前读取系统工作区（换算为 egui 逻辑点），把默认尺寸与恢复的窗口几何都收进可见区域。
     let wa = work_area_pt();
-    let mut def_w = 1340.0_f32;
-    let mut def_h = 860.0_f32;
-    if let Some((_wx, _wy, ww, wh)) = wa {
-        def_w = def_w.min((ww - 24.0).max(960.0));
-        def_h = def_h.min((wh - 24.0).max(620.0));
-    }
+    let (def_w, def_h) = default_window_size(wa);
     let geom = ui::load_geom().map(|mut g| {
-        if let Some((wx, wy, ww, wh)) = wa {
-            g.w = g.w.min((ww - 16.0).max(960.0)).max(960.0);
-            g.h = g.h.min((wh - 16.0).max(620.0)).max(620.0);
-            if g.has_pos {
-                g.x = g.x.clamp(wx - 60.0, (wx + ww - g.w).max(wx));
-                g.y = g.y.clamp(wy, (wy + wh - g.h).max(wy));
-            }
-        }
+        // v0.2.673：几何清洗抽成纯函数，非有限值回退默认尺寸 / 居中，避免把 NaN/Inf 交给视口。
+        let (w, h, x, y, has_pos) =
+            fit_window_geom(g.w, g.h, g.x, g.y, g.has_pos, wa);
+        g.w = w;
+        g.h = h;
+        g.x = x;
+        g.y = y;
+        g.has_pos = has_pos;
         g
     });
     let mut builder = egui::ViewportBuilder::default()
@@ -621,10 +745,16 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if *restart.lock().unwrap() {
-        // 切换配置文件后原地重启：重新拉起同参数的新进程，本进程退出。
-        let _ = std::process::Command::new(std::env::current_exe()?)
-            .args(std::env::args_os().skip(1))
-            .spawn();
+        // 切换配置文件后原地重启：v0.2.673 子进程先等本进程退出再抢单实例互斥，避免新实例被误判已有实例而退出。
+        let child_args = restart_child_args(std::process::id(), &cli_args);
+        match std::env::current_exe() {
+            Ok(exe) => {
+                if let Err(e) = std::process::Command::new(exe).args(&child_args).spawn() {
+                    tracing::error!("原地重启失败：{e}");
+                }
+            }
+            Err(e) => tracing::error!("原地重启失败：{e}"),
+        }
         std::process::exit(0);
     }
     Ok(())
@@ -735,5 +865,109 @@ mod tests {
         assert!(aumid_fits_limit(&emoji));
         // 现有常量仍满足全部约束。
         assert!(aumid_fits_limit(&aumid_wide()));
+    }
+
+    #[test]
+    fn v673_restart_wait_arg_split_and_child_roundtrip() {
+        let os = |v: &[&str]| -> Vec<OsString> {
+            v.iter().map(OsString::from).collect()
+        };
+        // 分离形式：取出父进程 pid，其余启动参数顺序不变。
+        let (pid, rest) = split_restart_wait_arg(os(&[
+            "--restart-wait-pid",
+            "4321",
+            "--config",
+            "a b.json",
+            "--hidden",
+        ]));
+        assert_eq!(pid, Some(4321));
+        assert_eq!(rest, os(&["--config", "a b.json", "--hidden"]));
+        // 等号形式同样识别，且允许出现在末尾。
+        let (pid, rest) = split_restart_wait_arg(os(&["--hidden", "--restart-wait-pid=77"]));
+        assert_eq!(pid, Some(77));
+        assert_eq!(rest, os(&["--hidden"]));
+        // 非法 pid / 缺失值：不 panic，不吞掉后续正常参数。
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid", "--hidden"]));
+        assert_eq!(pid, None);
+        assert_eq!(rest, os(&["--hidden"]));
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid=abc", "--config", "x"]));
+        assert_eq!(pid, None);
+        assert_eq!(rest, os(&["--restart-wait-pid=abc", "--config", "x"]));
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid"]));
+        assert_eq!(pid, None);
+        assert!(rest.is_empty());
+        // 无标记时原样返回。
+        let (pid, rest) = split_restart_wait_arg(os(&["--hidden", "--port", "9000"]));
+        assert_eq!(pid, None);
+        assert_eq!(rest, os(&["--hidden", "--port", "9000"]));
+        // 重启参数构造：首部注入等待标记 + pid，再拼接原参数；再次解析可还原 pid 与原参数。
+        let original = os(&["--hidden", "--config", "中文 路径.json"]);
+        let child = restart_child_args(9876, &original);
+        let (pid, rest) = split_restart_wait_arg(child.clone());
+        assert_eq!(pid, Some(9876));
+        assert_eq!(rest, original);
+        assert_eq!(child[0], OsString::from(RESTART_WAIT_PID_ARG));
+        // --hidden 识别大小写不敏感，且不会被重启标记干扰。
+        assert!(has_hidden_flag(&os(&["--HIDDEN"])));
+        assert!(has_hidden_flag(&os(&["x", "--hidden"])));
+        assert!(!has_hidden_flag(&os(&["--hidden=1"])));
+    }
+
+    #[test]
+    fn v673_default_window_size_shrinks_to_work_area() {
+        assert_eq!(default_window_size(None), (1340.0, 860.0));
+        // 工作区充足：保持默认尺寸。
+        assert_eq!(
+            default_window_size(Some((0.0, 0.0, 1920.0, 1040.0))),
+            (1340.0, 860.0)
+        );
+        // 工作区偏小：收缩到工作区减去 24pt 留白。
+        assert_eq!(
+            default_window_size(Some((0.0, 0.0, 1000.0, 700.0))),
+            (976.0, 676.0)
+        );
+        // 极小 / 非法工作区：不低于最小可读尺寸。
+        assert_eq!(
+            default_window_size(Some((0.0, 0.0, 500.0, 400.0))),
+            (960.0, 620.0)
+        );
+        assert_eq!(
+            default_window_size(Some((0.0, 0.0, f32::NAN, f32::INFINITY))),
+            (1340.0, 860.0)
+        );
+    }
+
+    #[test]
+    fn v673_fit_window_geom_clamps_and_rejects_non_finite() {
+        let wa = Some((0.0, 0.0, 1920.0, 1040.0));
+        // 完全在工作区内：保持原值。
+        assert_eq!(
+            fit_window_geom(1200.0, 800.0, 100.0, 80.0, true, wa),
+            (1200.0, 800.0, 100.0, 80.0, true)
+        );
+        // 超宽超高：收进工作区（减 16pt 留白）。
+        let (w, h, x, y, hp) = fit_window_geom(5000.0, 5000.0, 100.0, 100.0, true, wa);
+        assert_eq!((w, h), (1904.0, 1024.0));
+        // 窗口已占满工作区，仅剩 16pt 余量：原坐标一并收进新的右 / 下边界。
+        assert_eq!((x, y, hp), (16.0, 16.0, true));
+        // 右上越界：x 收进右边界，y 不允许压到顶部之上。
+        let (_, _, x, y, hp) = fit_window_geom(1200.0, 800.0, 1900.0, -500.0, true, wa);
+        assert_eq!((x, y, hp), (720.0, 0.0, true));
+        // 左上越界：x 允许保留 60pt 可见边缘，y 回收到工作区顶部。
+        let (_, _, x, y, hp) = fit_window_geom(1200.0, 800.0, -900.0, 5.0, true, wa);
+        assert_eq!((x, y, hp), (-60.0, 5.0, true));
+        // 低于最小尺寸：提升到最小尺寸。
+        let (w, h, _, _, _) = fit_window_geom(400.0, 200.0, 0.0, 0.0, false, wa);
+        assert_eq!((w, h), (960.0, 620.0));
+        // 非有限宽高回退默认尺寸；非有限坐标放弃定位并归零，避免 NaN 进入视口。
+        let (w, h, x, y, hp) =
+            fit_window_geom(f32::NAN, f32::INFINITY, f32::NAN, 10.0, true, wa);
+        assert_eq!((w, h), (1340.0, 860.0));
+        assert_eq!((x, y, hp), (0.0, 0.0, false));
+        // 工作区非法时不做越界裁剪，但有限输入仍保持原值。
+        assert_eq!(
+            fit_window_geom(1200.0, 800.0, 50.0, 60.0, true, Some((0.0, 0.0, 0.0, f32::NAN))),
+            (1200.0, 800.0, 50.0, 60.0, true)
+        );
     }
 }

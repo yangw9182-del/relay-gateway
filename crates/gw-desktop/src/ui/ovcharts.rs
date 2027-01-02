@@ -1289,12 +1289,19 @@ fn v_dash(p: &Painter, x: f32, y0: f32, y1: f32, color: Color32, dash: f32, gap:
     }
 }
 
+/// v0.2.673：耗时单位切换阈值（纯逻辑，便于舍入边界单测）—— 有限正值 ≥ 999.5ms 时走秒读数，
+/// 避免 999.5–999.9ms 经 `{:.0} ms` 舍入成「1000 ms」；常规 < 999.5 走毫秒、≥ 1000 走秒逐位不变。
+/// 调用点：fmt_ms；测试：v673_fmt_ms_rounding_unit_boundary。
+pub fn v673_ms_uses_seconds(v: f64) -> bool {
+    v.is_finite() && v >= 999.5
+}
+
 /// 耗时展示：≥ 1 s 用秒（两位小数），否则整数毫秒；0 / 非数显示 "—"。
 pub(super) fn fmt_ms(v: f64) -> String {
     if !v.is_finite() || v <= 0.0 {
         return "—".to_string();
     }
-    if v >= 1000.0 {
+    if v673_ms_uses_seconds(v) {
         format!("{:.2} s", v / 1000.0)
     } else {
         format!("{:.0} ms", v)
@@ -1310,6 +1317,30 @@ pub(super) fn fmt_pct_auto(v: f64) -> String {
         format!("{v:.0}%")
     } else {
         format!("{v:.1}%")
+    }
+}
+
+/// v0.2.673：summary 覆盖计数字段非负清洗（纯逻辑）—— 有限负值归 +0.0（与本地桶 clean() 同口径），
+/// 有限正值逐位保留，非有限仍走 v666_summary_finite_or 回落 fallback；常规非负有限值逐位不变。
+/// 调用点：SeriesSummary::parse summary.ok / fail / total / peak / max_fail / p95 / peak_avg / avg；
+/// 测试：v673_summary_overrides_nonneg_and_pct_clamped。
+pub fn v673_summary_nonneg(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        if v > 0.0 { v } else { 0.0 }
+    } else {
+        v666_summary_finite_or(v, fallback)
+    }
+}
+
+/// v0.2.673：summary 显式百分比字段夹紧（纯逻辑）—— 有限值夹在 0–100 并把 ±0 归 +0.0；
+/// 非有限仍走 v666_summary_finite_or 回落 fallback（保留既有非有限回落现算口径，计算值不被二次夹紧）。
+/// 调用点：SeriesSummary::parse summary.success_pct / error_pct；测试：v673_summary_overrides_nonneg_and_pct_clamped。
+pub fn v673_summary_pct(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        let c = v.clamp(0.0, 100.0);
+        if c == 0.0 { 0.0 } else { c }
+    } else {
+        v666_summary_finite_or(v, fallback)
     }
 }
 
@@ -1420,9 +1451,16 @@ impl SeriesSummary {
             // v0.2.548：summary 覆盖值非有限兜底 —— 字段缺失或为非有限值（NaN / Inf）时回落本地推算默认值 d，
             // 不再把非有限值透传给 out.ok / total / peak / p95 等读数；有限值逐位不变。
             // v0.2.667：summary 字段非有限回落改走 v666_summary_finite_or（字段缺失 / 非数值仍用本地推算 d）。
+            // v0.2.673：计数 / 峰值 / 延迟类覆盖字段走 v673_summary_nonneg（有限负值归 +0.0，非有限仍回落 d）。
             let num = |k: &str, d: f64| -> f64 {
                 match s.get(k).and_then(|x| x.as_f64()) {
-                    Some(v) => v666_summary_finite_or(v, d),
+                    Some(v) => v673_summary_nonneg(v, d),
+                    None => d,
+                }
+            };
+            let pct_num = |k: &str, d: f64| -> f64 {
+                match s.get(k).and_then(|x| x.as_f64()) {
+                    Some(v) => v673_summary_pct(v, d),
                     None => d,
                 }
             };
@@ -1433,13 +1471,14 @@ impl SeriesSummary {
             // summary 覆盖了 ok / fail / total 时口径不一致）；字段缺失分支与常规有限值逐位不变。
             // v0.2.670：字段缺失分支同样按覆盖后的 out.ok / out.fail / out.total 现算（与字段存在但非有限回落分支同口径）；
             // 旧式 pct(out.ok) 闭包捕获本地旧和 total，summary 覆盖 ok / fail / total 但缺 pct 字段时会得到与覆盖值不一致的读数。
+            // v0.2.673：显式 success_pct / error_pct 有限值走 v673_summary_pct 夹紧 0–100；非有限仍回落现算值。
             out.success_pct = if s.get("success_pct").is_some() {
-                num("success_pct", pct_of(out.ok, out.total))
+                pct_num("success_pct", pct_of(out.ok, out.total))
             } else {
                 pct_of(out.ok, out.total)
             };
             out.error_pct = if s.get("error_pct").is_some() {
-                num("error_pct", pct_of(out.fail, out.total))
+                pct_num("error_pct", pct_of(out.fail, out.total))
             } else {
                 pct_of(out.fail, out.total)
             };
@@ -15746,5 +15785,76 @@ mod v672_tests {
         assert_eq!((s.active_buckets, s.empty_buckets, s.ok_buckets, s.fail_buckets), (2, 1, 2, 1));
         // 旧式 as_i64 对浮点返回 None → peak_ts 回落本地最大桶时间 1_800_000_060，确认修复非空转。
         assert_ne!(s.peak_ts, 1_800_000_060);
+    }
+}
+
+#[cfg(test)]
+mod v673_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v673_summary_overrides_nonneg_and_pct_clamped() {
+        // 常规非负有限 summary 覆盖逐位不变。
+        let root = json!({"summary": {
+            "ok": 8.0, "fail": 2.0, "total": 10.0, "peak": 6.0, "max_fail": 1.5,
+            "p95": 4.0, "peak_avg": 3.0, "avg": 2.5,
+            "success_pct": 80.0, "error_pct": 20.0
+        }});
+        let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+        assert_eq!((s.ok, s.fail, s.total), (8.0, 2.0, 10.0));
+        assert_eq!((s.success_pct, s.error_pct), (80.0, 20.0));
+        assert_eq!((s.peak, s.max_fail, s.p95, s.peak_avg, s.avg), (6.0, 1.5, 4.0, 3.0, 2.5));
+        // 负值覆盖：计数 / 峰值 / 延迟读数归 +0.0，显式百分比夹在 0–100。
+        let root = json!({"summary": {
+            "ok": -5.0, "fail": -2.0, "total": -10.0, "peak": -3.0, "max_fail": -1.0,
+            "p95": -4.0, "peak_avg": -5.0, "avg": -6.0,
+            "success_pct": -12.5, "error_pct": 120.0
+        }});
+        let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
+        assert_eq!((s.ok, s.fail, s.total), (0.0, 0.0, 0.0));
+        assert_eq!((s.peak, s.max_fail, s.p95, s.peak_avg, s.avg), (0.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!((s.success_pct, s.error_pct), (0.0, 100.0));
+        assert!(s.peak_idx.is_none());
+        // 旧式会把负计数 / 越界百分比原样写进 summary 覆盖字段，确认修复非空转。
+        assert_ne!(s.ok, -5.0);
+        assert_ne!(s.error_pct, 120.0);
+        // 辅助函数直接分支：非有限回落 fallback，负零归一 +0.0；非有限 fallback 的现算值不被二次夹紧。
+        assert_eq!(v673_summary_nonneg(f64::NAN, 4.0), 4.0);
+        assert_eq!(v673_summary_nonneg(f64::INFINITY, 4.0), 4.0);
+        assert_eq!(v673_summary_nonneg(-0.0, 4.0).to_bits(), 0u64);
+        assert_eq!(v673_summary_nonneg(-3.0, 4.0), 0.0);
+        assert_eq!(v673_summary_nonneg(7.0, 4.0), 7.0);
+        assert_eq!(v673_summary_pct(f64::NAN, 225.0), 225.0);
+        assert_eq!(v673_summary_pct(f64::INFINITY, 80.0), 80.0);
+        assert_eq!(v673_summary_pct(-0.0, 80.0).to_bits(), 0u64);
+        assert_eq!(v673_summary_pct(-0.5, 80.0), 0.0);
+        assert_eq!(v673_summary_pct(150.0, 80.0), 100.0);
+        assert_eq!(v673_summary_pct(77.5, 80.0), 77.5);
+        // 缺字段 / 部分覆盖的现算口径不回退（9 / 4 = 225.0 仍由 pct_of 给出）。
+        let root = json!({"summary": {"ok": 9.0}});
+        let s = SeriesSummary::parse(&root, &[0], &[3.0], &[1.0]);
+        assert_eq!((s.ok, s.total, s.success_pct), (9.0, 4.0, 225.0));
+    }
+
+    #[test]
+    fn v673_fmt_ms_rounding_unit_boundary() {
+        assert_eq!(fmt_ms(0.0), "—");
+        assert_eq!(fmt_ms(f64::NAN), "—");
+        assert_eq!(fmt_ms(999.0), "999 ms");
+        assert_eq!(fmt_ms(999.4), "999 ms");
+        assert_eq!(fmt_ms(999.5), "1.00 s");
+        assert_eq!(fmt_ms(999.6), "1.00 s");
+        assert_eq!(fmt_ms(1000.0), "1.00 s");
+        assert_eq!(fmt_ms(1500.0), "1.50 s");
+        assert!(!v673_ms_uses_seconds(999.4));
+        assert!(v673_ms_uses_seconds(999.5));
+        assert!(v673_ms_uses_seconds(999.6));
+        assert!(v673_ms_uses_seconds(1000.0));
+        assert!(!v673_ms_uses_seconds(f64::NAN));
+        assert!(!v673_ms_uses_seconds(f64::INFINITY));
+        // 旧式 999.6 经 {:.0} ms 输出「1000 ms」，新式切换秒读数避免单位边界矛盾。
+        assert_eq!(format!("{:.0} ms", 999.6), "1000 ms");
+        assert_ne!(fmt_ms(999.6), "1000 ms");
     }
 }

@@ -48,13 +48,52 @@ fn resolve_rc_exe(raw: &str) -> Option<PathBuf> {
 }
 
 /// v0.2.672：把机器名 / Rust 目标架构统一映射为 Windows SDK bin 下的工具目录名。
+/// v0.2.673：忽略首尾空白与大小写，兼容环境变量里手写的大写架构名。
 fn arch_dir_for_machine(machine: &str) -> Option<&'static str> {
-    match machine {
-        "x86_64" | "x64" => Some("x64"),
+    let m = machine.trim().to_ascii_lowercase();
+    match m.as_str() {
+        "x86_64" | "x64" | "amd64" => Some("x64"),
         "i686" | "i586" | "i386" | "x86" => Some("x86"),
         "aarch64" | "arm64" => Some("arm64"),
         _ => None,
     }
+}
+
+/// v0.2.673：把 SDK 版本目录名（如 `10.0.22621.0`）转成数值键。
+/// 旧版按字符串字典序倒排，会把 `10.0.9999.0` 排在更新的 `10.0.10000.0` 前面；
+/// 非纯数字版本目录返回 None，排在所有合法版本之后。
+fn version_sort_key(name: &str) -> Option<Vec<u64>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut key = Vec::new();
+    for part in name.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        key.push(part.parse::<u64>().ok()?);
+    }
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+/// v0.2.673：按版本号数值倒序排列 SDK bin 下的版本目录（无法解析的目录排最后，路径名兜底保证稳定）。
+fn sort_sdk_versions_desc(dirs: &mut [PathBuf]) {
+    dirs.sort_by(|a, b| {
+        let ka = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(version_sort_key);
+        let kb = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(version_sort_key);
+        kb.cmp(&ka).then_with(|| b.cmp(a))
+    });
 }
 
 /// v0.2.672：rc.exe 是宿主工具，SDK 的 bin\<ver>\<arch>\ 子目录按宿主架构选择。
@@ -147,8 +186,8 @@ fn find_rc() -> Option<PathBuf> {
             .map(|e| e.path())
             .filter(|p| p.is_dir())
             .collect();
-        versions.sort();
-        versions.reverse();
+        // v0.2.673：按版本号数值倒序，避免字典序误选旧 SDK。
+        sort_sdk_versions_desc(&mut versions);
         for v in versions {
             // v0.2.670：SDK 根目录来自环境变量，可能是相对路径，返回前同样绝对化。
             if let Some(p) = rc_in_dir(&v, &archs) {
@@ -224,5 +263,75 @@ fn main() {
             let path = res_file.to_string_lossy().replace('\\', "/");
             println!("cargo:rustc-link-arg-bins={path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v673_sdk_versions_sort_numerically_desc() {
+        // 字典序会把 10.0.9999.0 排在 10.0.10000.0 前面；数值序应选更新的大版本。
+        let mut dirs: Vec<PathBuf> = [
+            "C:/sdk/bin/10.0.22621.0",
+            "C:/sdk/bin/10.0.10000.0",
+            "C:/sdk/bin/10.0.9999.0",
+            "C:/sdk/bin/not-a-version",
+            "C:/sdk/bin/10.0.26100.0",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        sort_sdk_versions_desc(&mut dirs);
+        let names: Vec<String> = dirs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "10.0.26100.0",
+                "10.0.22621.0",
+                "10.0.10000.0",
+                "10.0.9999.0",
+                "not-a-version",
+            ]
+        );
+    }
+
+    #[test]
+    fn v673_version_key_and_arch_helpers() {
+        assert_eq!(version_sort_key("10.0.22621.0"), Some(vec![10, 0, 22621, 0]));
+        assert_eq!(version_sort_key(" 8.1 "), Some(vec![8, 1]));
+        assert_eq!(version_sort_key(""), None);
+        assert_eq!(version_sort_key("10..22621"), None);
+        assert_eq!(version_sort_key("10.0.x.0"), None);
+        assert_eq!(version_sort_key("-1"), None);
+
+        assert_eq!(arch_dir_for_machine("x86_64"), Some("x64"));
+        assert_eq!(arch_dir_for_machine("X64"), Some("x64"));
+        assert_eq!(arch_dir_for_machine(" amd64 "), Some("x64"));
+        assert_eq!(arch_dir_for_machine("ARM64"), Some("arm64"));
+        assert_eq!(arch_dir_for_machine("x86"), Some("x86"));
+        assert_eq!(arch_dir_for_machine("riscv64"), None);
+
+        // 宿主架构优先，其次目标架构，再回退 x64 / x86，且去重。
+        assert_eq!(
+            rc_arch_candidates("aarch64-pc-windows-msvc", "x86_64"),
+            vec!["arm64", "x64", "x86"]
+        );
+        assert_eq!(
+            rc_arch_candidates("x86_64-pc-windows-msvc", "x86_64"),
+            vec!["x64", "x86"]
+        );
+        assert_eq!(rc_arch_candidates("", ""), vec!["x64", "x86"]);
+
+        // 引号剥离与路径绝对化辅助保持原有语义。
+        assert_eq!(strip_quotes("  \"C:\\Program Files\\rc.exe\"  "), "C:\\Program Files\\rc.exe");
+        assert_eq!(strip_quotes("'\"C:\\a\"'"), "C:\\a");
+        assert_eq!(strip_quotes("plain"), "plain");
+        assert!(resolve_rc_exe("   ").is_none());
+        assert!(resolve_rc_exe("\"\"").is_none());
     }
 }

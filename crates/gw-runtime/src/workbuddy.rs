@@ -372,11 +372,6 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
     let data = v.get("data").unwrap_or(v);
     let status_ok = (200..300).contains(&status);
     let has_token = pick_str(data, &["accessToken", "access_token", "token"]).is_some();
-    // v0.2.672：仅 2xx 响应里的 token 才算授权成功；非 2xx（401/403/5xx/4xx）
-    // 即使响应体残留 token 键也不能短路成 pending/成功，必须交给下面的错误分类。
-    if has_token && status_ok {
-        return None;
-    }
     let code = v666_wb_code(v);
     let msg = v666_wb_message(v);
     let lower = msg.to_ascii_lowercase();
@@ -387,7 +382,7 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     let err_lower = err_field.to_ascii_lowercase();
-    let pending_status = (200..300).contains(&status) || status == 404;
+    let code_bad = code.is_some_and(|c| c != 0 && c != 200);
     // v0.2.668：显式致命业务码/错误字段优先于 pending 文案判定，
     // 避免如 `code=12153` 且文案含「未授权」时被当成仍在等待扫码而吞掉错误。
     // v0.2.671：`error` 字段与 message 共用同一张致命关键词表（token_expired / refresh_token_expired /
@@ -397,6 +392,14 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
         || (status < 500
             && (v666_wb_refresh_is_fatal(None, &err_field)
                 || v666_wb_refresh_is_fatal(None, &msg)));
+    // v0.2.672：仅 2xx 响应里的 token 才算授权成功；非 2xx（401/403/5xx/4xx）
+    // 即使响应体残留 token 键也不能短路成 pending/成功，必须交给下面的错误分类。
+    // v0.2.673：2xx 带 token 也要求业务码正常、无 error 字段且无致命词，避免 200 残留 token
+    // 掩盖 code=12153 / access_denied 等失败回包。
+    if has_token && status_ok && !code_bad && err_field.is_empty() && !fatal_early {
+        return None;
+    }
+    let pending_status = (200..300).contains(&status) || status == 404;
     // v0.2.669：标准 OAuth 设备流把 pending 状态放在 `error` 字段（如 `authorization_pending` /
     // `slow_down`）且可能没有 message；旧逻辑只检查 message，导致把仍在等待授权的响应当成
     // retryable 错误并中止登录轮询。致命 error 字段已由 fatal_early 优先拦下。
@@ -420,7 +423,6 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
         return None;
     }
     let status_bad = !(200..300).contains(&status);
-    let code_bad = code.is_some_and(|c| c != 0 && c != 200);
     let explicit = code_bad
         || !err_field.is_empty()
         || !msg.is_empty()
@@ -1552,6 +1554,31 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         }
         // 5xx 仍保持 retryable，不受新增词影响。
         let e = v666_wb_refresh_result(502, &json!({"message": "设备凭据"})).unwrap_err();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+    }
+
+    #[test]
+    fn v673_wb_poll_error_2xx_token_with_business_error_not_success() {
+        // 2xx 带 token 且业务码/错误字段正常 -> 仍是成功路径(None)。
+        assert!(v666_wb_poll_error(200, &json!({"code": 0, "data": {"accessToken": "at"}})).is_none());
+        assert!(v666_wb_poll_error(200, &json!({"data": {"access_token": "at"}, "message": "ok"})).is_none());
+        assert!(v666_wb_poll_error(201, &json!({"data": {"token": "at"}})).is_none());
+        // 2xx 带残留 token 但 code=12153 / 致命 error / 致命文案 -> 必须判 fatal，不能短路成成功。
+        for v in [
+            json!({"code": 12153, "message": "refresh token invalid", "data": {"accessToken": "stale"}}),
+            json!({"error": "access_denied", "data": {"accessToken": "stale"}}),
+            json!({"code": 0, "message": "expired_token", "data": {"accessToken": "stale"}}),
+        ] {
+            let e = v666_wb_poll_error(200, &v).unwrap_or_else(|| panic!("must be error: {v}"));
+            assert!(e.contains("[fatal]"), "v={v} e={e}");
+            assert!(v666_wb_refresh_is_fatal(None, &e), "v={v} e={e}");
+        }
+        // 2xx 带 token 但普通业务错误码 -> retryable，不误当成功也不误标重登。
+        let e = v666_wb_poll_error(
+            200,
+            &json!({"code": 500, "message": "temporary busy", "data": {"accessToken": "stale"}}),
+        )
+        .unwrap();
         assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
     }
 }

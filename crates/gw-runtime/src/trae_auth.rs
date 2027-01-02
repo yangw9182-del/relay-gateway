@@ -789,6 +789,16 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
     ))
 }
 
+/// v0.2.673：回调走 refreshToken 分支时选择最终 refresh_token（纯函数）。
+/// 刷新响应若轮换出新 refresh_token（trim 后非空）则以新值为准；否则保留回调里的原值，
+/// 避免把轮换后的新令牌丢弃、继续用可能已失效的旧令牌。
+pub fn v673_trae_callback_refresh_token(query_rt: &str, rotated: Option<String>) -> String {
+    rotated
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| query_rt.to_string())
+}
+
 /// 解析 Trae OAuth 回调并按需完成 AuthCode -> Token 交换。
 /// v0.2.666：返回 `(access_token, refresh_token, user_id, label, expires_in)`。
 pub async fn complete_trae_oauth_callback(
@@ -822,14 +832,16 @@ pub async fn complete_trae_oauth_callback(
             .find_map(|k| params.get(*k))
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|n| *n > 0);
-        let (token, exp) = match at {
-            Some(t) => (canonical_cloud_ide_jwt(&t), query_exp),
+        let (token, final_rt, exp) = match at {
+            Some(t) => (canonical_cloud_ide_jwt(&t), rt.clone(), query_exp),
             None => {
-                let (new_at, _, _, exp) = refresh_trae_token(http, rt, cred).await?;
-                (new_at, exp.or(query_exp))
+                let (new_at, new_rt, _, exp) = refresh_trae_token(http, rt, cred).await?;
+                // v0.2.673：保留刷新响应轮换出的新 refresh_token，而不是丢弃后回写旧值。
+                let final_rt = v673_trae_callback_refresh_token(rt, new_rt);
+                (new_at, final_rt, exp.or(query_exp))
             }
         };
-        return Ok((token, Some(rt.clone()), uid, label, exp));
+        return Ok((token, Some(final_rt), uid, label, exp));
     }
 
     let code = params
@@ -4136,5 +4148,24 @@ mod tests {
         let v = json!({"ResponseMetadata": {"Error": {"Code": "400", "Message": "invalid_request"}}});
         let (fatal, err) = v666_trae_response_error(400, &v).unwrap();
         assert!(!fatal && err.contains("[retryable]"), "{err}");
+    }
+
+    #[test]
+    fn v673_trae_callback_refresh_token_prefers_rotated_nonempty() {
+        // 刷新响应轮换出新 refresh_token：优先采用 trim 后的新值。
+        assert_eq!(
+            v673_trae_callback_refresh_token("rt_query", Some("  rt_rotated  ".into())),
+            "rt_rotated"
+        );
+        // 未轮换（None）或空白串：保留回调里的原 refresh_token，逐字节不变。
+        assert_eq!(v673_trae_callback_refresh_token("rt_query", None), "rt_query");
+        assert_eq!(
+            v673_trae_callback_refresh_token("rt_query", Some(String::new())),
+            "rt_query"
+        );
+        assert_eq!(
+            v673_trae_callback_refresh_token("rt_query", Some("   \t ".into())),
+            "rt_query"
+        );
     }
 }

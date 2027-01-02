@@ -1966,6 +1966,20 @@ fn sla_share_rest(share_pct: f64) -> f64 {
     pct_clamp(100.0 - share_pct)
 }
 
+/// v0.2.673：health 明细视图「他站」占比读数（纯逻辑）—— 复用 pct_clamp 夹紧 0–100、
+/// 非有限回落 0.0 并归 +0.0，避免后端 other_share_pct 越界 / 负零直接写进明细读数；常规 0–100 逐位不变。
+/// 调用点：health detail sla_detail_share；测试：v673_sla_other_pct_and_bucket_total。
+pub fn v673_sla_other_pct(v: f64) -> f64 {
+    pct_clamp(v)
+}
+
+/// v0.2.673：traffic 折线读数条「活跃桶 / 总桶」分母（纯逻辑）—— active + empty 饱和加法，
+/// 异常 summary 极大计数不再在 debug 下溢出 panic / release 下回绕成小数；常规计数逐位不变。
+/// 调用点：traffic line 活跃桶读数；测试：v673_sla_other_pct_and_bucket_total。
+pub fn v673_bucket_total(active: usize, empty: usize) -> usize {
+    active.saturating_add(empty)
+}
+
 /// v0.2.558：health 明细 SLA 失败率读数（纯逻辑，便于单测）—— fail_pct 有限且 > 0 时优先取它，否则取 100 − success_pct 兜底；
 /// 两者统一走 pct_clamp（夹紧 0–100、非有限回落 0.0、负零归 +0.0）。常规 0–100 读数与旧式逐位一致；
 /// 旧式 fail_pct > 0 未夹紧（如 250 → 读出 250.0%）且兜底仅 .max(0)（success_pct = −50 → 读出 150.0%）的越界不再出现。
@@ -5809,7 +5823,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 ("P95 桶".to_string(), if sum.p95 > 0.0 { fmt_compact(sum.p95) } else { "—".to_string() }, Tone::Violet.c500()),
                 ("活跃均值".to_string(), if sum.peak_avg > 0.0 { format!("{}/桶", fmt_compact(sum.peak_avg)) } else { "—".to_string() }, Tone::Amber.c500()),
                 // v0.2.511：活跃桶先于成功桶 / 失败桶 —— 窄宽省略从尾部开始，优先舍弃本轮新增的桶计数，核心读数不被挤出视口。
-                ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, sum.active_buckets + sum.empty_buckets), col.muted),
+                ("活跃桶".to_string(), format!("{}/{}", sum.active_buckets, v673_bucket_total(sum.active_buckets, sum.empty_buckets)), col.muted),
                 // v0.2.510：成功桶 / 失败桶（有成功 / 有失败的分钟桶数；缺 summary 时由桶序列推算）
                 // v0.2.512：窄卡（< 430px）紧凑读数「√N」「×N」，与柱状 / 条形视图同一阈值。
                 ("成功桶".to_string(), bucket_ok_txt.clone(), bucket_ok_c),
@@ -6261,7 +6275,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 None => "暂无数据".to_string(),
             };
             let sla_detail_share = if sla_ok > 0.0 {
-                format!("{sla_share:.1}%（主力 {} 次 · 他站 {:.1}%）", fmt_compact(sla_pok), fin_or_zero(jf(&sla, "other_share_pct")))
+                // v0.2.673：「他站」占比走 v673_sla_other_pct（与主力份额同口径夹紧 0–100、非有限 / 负零归 +0.0）。
+                format!("{sla_share:.1}%（主力 {} 次 · 他站 {:.1}%）", fmt_compact(sla_pok), v673_sla_other_pct(jf(&sla, "other_share_pct")))
             } else {
                 "暂无数据".to_string()
             };
@@ -15652,5 +15667,31 @@ mod v672_tests {
         assert_ne!(v670_health_primary_metric(&stats, 0.0, 0.0), Some((v588_ratio_pct(11.0, 20.0), 11.0, 20.0, "路由汇总")));
         // 越界比例仍与 pct_clamp 同口径（既有行为不回退）。
         assert_eq!(v670_health_primary_metric(&stats, 0.0, 0.0).map(|m| m.0), Some(pct_clamp(50.0)));
+    }
+}
+
+#[cfg(test)]
+mod v673_tests {
+    use super::*;
+
+    #[test]
+    fn v673_sla_other_pct_and_bucket_total() {
+        // 常规 0–100 逐位不变。
+        assert_eq!(v673_sla_other_pct(33.3), 33.3);
+        assert_eq!(v673_sla_other_pct(0.0), 0.0);
+        assert_eq!(v673_sla_other_pct(100.0), 100.0);
+        // 越界 / 非有限 / 负零与 pct_clamp 同口径，旧式 fin_or_zero 会透传 -5 / 150。
+        assert_eq!(v673_sla_other_pct(-5.0), 0.0);
+        assert_eq!(v673_sla_other_pct(150.0), 100.0);
+        assert_eq!(v673_sla_other_pct(f64::NAN), 0.0);
+        assert_eq!(v673_sla_other_pct(f64::INFINITY), 0.0);
+        assert_eq!(v673_sla_other_pct(-0.0).to_bits(), 0u64);
+        assert_ne!(v673_sla_other_pct(-5.0), fin_or_zero(-5.0));
+        assert_ne!(v673_sla_other_pct(150.0), fin_or_zero(150.0));
+        // 活跃桶 + 空桶：常规逐位不变；极大值饱和不溢出（旧式 debug 下会 panic）。
+        assert_eq!(v673_bucket_total(3, 2), 5);
+        assert_eq!(v673_bucket_total(0, 0), 0);
+        assert_eq!(v673_bucket_total(usize::MAX, 1), usize::MAX);
+        assert_eq!(v673_bucket_total(usize::MAX, usize::MAX), usize::MAX);
     }
 }

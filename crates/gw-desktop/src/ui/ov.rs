@@ -83,6 +83,13 @@ fn ov_force_covers_post_pending(force_issued: bool, write_inflight: bool) -> boo
     force_issued && !write_inflight
 }
 
+/// v0.2.673：刷新按钮点下时若已有 `ov_calls` GET 在飞，`ov_should_force_calls` 会因去重放弃投递；
+/// 此时把这次强制刷新记为待补刷，等旧请求返回唤醒下一帧（且写操作已清空）后再补拉一次，
+/// 避免刷新点击被吞掉、只剩写前旧快照。
+fn ov_defer_force_calls(need_calls: bool, poll: bool, calls_inflight: bool) -> bool {
+    need_calls && poll && calls_inflight
+}
+
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
 fn ov_stats_has_calls(stats: &Value) -> bool {
     stats.get("calls").map_or(false, Value::is_array)
@@ -1319,14 +1326,14 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         app.force_all();
         // v0.2.666：刷新按钮同时强制重拉概览专属调用流水；若 ui.rs 的 wants 已纳入 ov_calls 则避免重复投递。
         // v0.2.669：隐藏 / 最小化时也不强制发请求。
-        let force_calls_issued = ov_should_force_calls(
-            ov_need_calls,
-            ov_poll,
-            app.api.inflight.contains_key(OV_CALLS_KEY),
-        );
+        let calls_busy = app.api.inflight.contains_key(OV_CALLS_KEY);
+        let force_calls_issued = ov_should_force_calls(ov_need_calls, ov_poll, calls_busy);
         if force_calls_issued {
             app.fail_at.remove(OV_CALLS_KEY);
             app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
+        } else if ov_defer_force_calls(ov_need_calls, ov_poll, calls_busy) {
+            // v0.2.673：已有 ov_calls 在飞导致本次强制刷新被去重：记待补刷，等旧请求返回后补拉。
+            post_pending = true;
         }
         // v0.2.672：写已完成且刷新按钮已投递新的 ov_calls GET 时，该请求即覆盖待补刷，清除标记避免重复拉取。
         if ov_force_covers_post_pending(force_calls_issued, write_inflight) {
@@ -1857,5 +1864,34 @@ mod tests {
         let no_need = ov_should_force_calls(false, true, false);
         assert!(!no_need);
         assert!(!ov_force_covers_post_pending(no_need, false));
+    }
+
+    #[test]
+    fn v673_ov_force_refresh_defers_when_calls_inflight() {
+        // v0.2.673：刷新按钮点下时 ov_calls 已在飞 → 不强发重复 GET，但转记待补刷。
+        let busy = ov_should_force_calls(true, true, true);
+        assert!(!busy);
+        assert!(ov_defer_force_calls(true, true, true));
+        // 旧请求返回、标记仍为待补刷且无写操作在途 → 下一帧补拉一次。
+        let ready = ov_should_refresh_calls_after_post(true, true, true, false);
+        assert!(ov_should_issue_calls_refresh(ready, false));
+        // 待补刷期间常规轮询继续让位，避免与补拉重复。
+        assert!(!ov_should_poll_calls(true, true, true));
+        // 无在途请求时刷新按钮直接投递，不需要转待补刷。
+        let issued = ov_should_force_calls(true, true, false);
+        assert!(issued);
+        assert!(!ov_defer_force_calls(true, true, false));
+        assert!(ov_force_covers_post_pending(issued, false));
+        // 隐藏 / 最小化 / 无消费模块：既不投递也不转待补刷（不穿透空闲零轮询）。
+        assert!(!ov_should_force_calls(true, false, true));
+        assert!(!ov_defer_force_calls(true, false, true));
+        assert!(!ov_defer_force_calls(false, true, true));
+        assert!(!ov_defer_force_calls(false, false, true));
+        // 写操作仍在途时即使转记待补刷，补刷逻辑也要等写完成。
+        assert!(ov_defer_force_calls(true, true, true));
+        assert!(!ov_should_issue_calls_refresh(
+            ov_should_refresh_calls_after_post(true, true, true, true),
+            false,
+        ));
     }
 }

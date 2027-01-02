@@ -2601,7 +2601,8 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         v666_balance_totals(state.sites.values().map(|v| (v.balance, v.today_in)));
     let mut recent: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
-        let bal = v.balance.unwrap_or(0.0);
+        // v0.2.673：行级余额先净化非有限值，别让脏状态混进估算 token。
+        let bal = v673_finite_opt(v.balance).unwrap_or(0.0);
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
         // v0.2.669：脏 last_run 先 trim/剥 BOM 再解析，避免掉出近期记录。
         let ts = parse_local_secs(gw_runtime::checkin::trim_day_input(v.last_run.as_str())).unwrap_or(0);
@@ -2620,8 +2621,9 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
                 "last_run": v.last_run.as_str(),
                 "day": day,
                 "today": v670_checkin_day_is_today(day, &today),
-                "today_in": v.today_in,
-                "balance": v.balance,
+                // v0.2.673：行级非有限入账归 0、非有限余额输出 null。
+                "today_in": v673_finite_or_zero(v.today_in),
+                "balance": v673_finite_opt(v.balance),
                 "est_tokens": est_tokens,
                 "need_manual": gw_runtime::checkin::is_captcha(&v.msg),
             }));
@@ -2650,9 +2652,49 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     Json(val)
 }
 
+/// v0.2.673：行级有限数净化：非有限余额视作无余额（JSON null），非有限入账归 0.0。
+fn v673_finite_opt(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+}
+
+fn v673_finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.673：有限数饱和累加：非有限加数忽略；相加溢出为 ±Inf 时保留已有合计，
+/// 避免单个极端脏值/溢出把整列汇总变成 Inf 后又被 round2 抹成 0。
+fn v673_fin_add(acc: f64, x: f64) -> f64 {
+    if !x.is_finite() {
+        return if acc.is_finite() { acc } else { 0.0 };
+    }
+    if !acc.is_finite() {
+        return x;
+    }
+    let s = acc + x;
+    if s.is_finite() {
+        s
+    } else {
+        acc
+    }
+}
+
+/// v0.2.673：本地零点 epoch 回退：夏令时/异常时区导致零点解析失败时用
+/// 「now - 今日已过秒数」近似（饱和不减），绝不回落 0 把全部历史算进今日用量。
+fn v673_day_start_epoch(now_s: u64, secs_since_midnight: u32, local_midnight: Option<i64>) -> u64 {
+    match local_midnight {
+        Some(t) if t >= 0 => t as u64,
+        _ => now_s.saturating_sub(secs_since_midnight as u64),
+    }
+}
+
 /// v0.2.666：签到余额/今日入账聚合（大额阈值 500_000 与 `/api/checkin/status` 一致）。
 ///
 /// 非有限余额/入账按 0 计，防止外部写入 NaN/Inf 污染 JSON 输出。
+/// v0.2.673：有限项相加溢出不再变 Inf，保留既有合计（饱和累加）。
 fn v666_balance_totals<'a, I>(items: I) -> (f64, f64, usize, f64)
 where
     I: IntoIterator<Item = (Option<f64>, f64)>,
@@ -2661,13 +2703,13 @@ where
     for (bal, tin) in items {
         let b = bal.filter(|v| v.is_finite()).unwrap_or(0.0);
         if b > 500_000.0 {
-            big += b;
+            big = v673_fin_add(big, b);
             big_n += 1;
         } else if b > 0.0 {
-            normal += b;
+            normal = v673_fin_add(normal, b);
         }
         if tin.is_finite() && tin > 0.0 {
-            today_in += tin;
+            today_in = v673_fin_add(today_in, tin);
         }
     }
     (normal, big, big_n, today_in)
@@ -2760,13 +2802,15 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
     let now_ms = now_millis();
     let now_s = now_ms / 1000;
     let today = gw_runtime::checkin::today_str();
-    let day_start_s = chrono::Local::now()
+    // v0.2.673：零点解析失败（夏令时/异常时区）不再回落 0，改为按今日已过秒数回推。
+    let local_now = chrono::Local::now();
+    let secs_today = chrono::Timelike::num_seconds_from_midnight(&local_now.time());
+    let local_midnight = local_now
         .date_naive()
         .and_hms_opt(0, 0, 0)
-        .and_then(|d| d.and_local_timezone(chrono::Local).single())
-        .map(|d| d.timestamp())
-        .unwrap_or(0)
-        .max(0) as u64;
+        .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+        .map(|d| d.timestamp());
+    let day_start_s = v673_day_start_epoch(now_s, secs_today, local_midnight);
     let day_start_ms = day_start_s.saturating_mul(1000);
 
     let state = ctx.checkin_state.all();
@@ -2777,7 +2821,8 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
             .values()
             .map(|v| (v.balance, v.today_in)),
     );
-    let total_balance = normal_balance + big_balance;
+    // v0.2.673：有限的两项相加溢出时保留普通余额合计，不产出 Inf。
+    let total_balance = v673_fin_add(normal_balance, big_balance);
     let today_in = if sum.today_in.is_finite() {
         sum.today_in
     } else {
@@ -2862,8 +2907,9 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
             "last_run": v.last_run.as_str(),
             "day": v.day.as_str(),
             "today": v670_checkin_day_is_today(v.day.as_str(), &today),
-            "today_in": v.today_in,
-            "balance": v.balance,
+            // v0.2.673：行级非有限入账归 0、非有限余额输出 null（与 status 同口径）。
+            "today_in": v673_finite_or_zero(v.today_in),
+            "balance": v673_finite_opt(v.balance),
         }));
     }
     recent_checkins.sort_by(|a, b| b["ts"].as_u64().cmp(&a["ts"].as_u64()));
@@ -13021,5 +13067,62 @@ mod v671_tests {
         // 有实质 last_run 且上次失败仍 +20，带空白与干净一致。
         assert_eq!(v666_checkin_priority(&site, Some(&clean)), 20);
         assert_eq!(v666_checkin_priority(&site, Some(&dirty)), 20);
+    }
+}
+
+#[cfg(test)]
+mod v673_tests {
+    use super::{
+        v582_round2, v666_balance_totals, v673_day_start_epoch, v673_fin_add, v673_finite_opt,
+        v673_finite_or_zero,
+    };
+
+    #[test]
+    fn v673_balance_totals_stay_finite_on_overflow_and_sanitize_rows() {
+        // 有限大额累加溢出时保留已有合计，不再变成 +Inf 后被 round2 抹成 0。
+        let (n, b, bn, t) = v666_balance_totals([
+            (Some(1.0e308), 1.0e308),
+            (Some(1.0e308), 1.0e308),
+            (Some(12.5), 0.25),
+        ]);
+        assert!(n.is_finite() && b.is_finite() && t.is_finite());
+        assert_eq!(n, 12.5, "普通余额照常累计");
+        assert_eq!(b, 1.0e308, "大额溢出保留第一笔，不产出 Inf");
+        assert_eq!(bn, 2, "大额计数仍按真实大额站点个数");
+        assert_eq!(t, 1.0e308, "今日入账溢出保留已有合计");
+        assert!(v582_round2(b).is_finite());
+        // normal + big 合计也走饱和加法，结果仍是有限数。
+        let total = v673_fin_add(n, b);
+        assert_eq!(total, 1.0e308);
+        assert!(v582_round2(total).is_finite());
+
+        // 饱和加法边界：非有限加数忽略；acc 非有限时取有限加数；常规相加逐位不变。
+        assert_eq!(v673_fin_add(1.0, 2.0), 3.0);
+        assert_eq!(v673_fin_add(1.0, f64::NAN), 1.0);
+        assert_eq!(v673_fin_add(1.0, f64::INFINITY), 1.0);
+        assert_eq!(v673_fin_add(f64::NAN, 2.0), 2.0);
+        assert_eq!(v673_fin_add(1.0e308, 1.0e308), 1.0e308);
+        assert_eq!(v673_fin_add(0.0, 1.0e308), 1.0e308);
+
+        // 行级净化：非有限余额 → None（JSON null），非有限入账 → 0.0。
+        assert_eq!(v673_finite_opt(Some(1.5)), Some(1.5));
+        assert_eq!(v673_finite_opt(Some(f64::NAN)), None);
+        assert_eq!(v673_finite_opt(Some(f64::INFINITY)), None);
+        assert_eq!(v673_finite_opt(None), None);
+        assert_eq!(v673_finite_or_zero(2.5), 2.5);
+        assert_eq!(v673_finite_or_zero(f64::NAN), 0.0);
+        assert_eq!(v673_finite_or_zero(f64::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v673_day_start_epoch_falls_back_to_elapsed_seconds_not_zero() {
+        // 正常本地零点直接用。
+        assert_eq!(v673_day_start_epoch(1_000_000, 3600, Some(996_400)), 996_400);
+        // 零点解析失败（夏令时缺口/异常时区）：按今日已过秒数回推，不回落 0。
+        assert_eq!(v673_day_start_epoch(1_000_000, 3600, None), 996_400);
+        assert_eq!(v673_day_start_epoch(1_000_000, 3600, Some(-1)), 996_400);
+        // 极端 now 小于今日已过秒数：饱和为 0，不 panic / 不回转。
+        assert_eq!(v673_day_start_epoch(10, 3600, None), 0);
+        assert_eq!(v673_day_start_epoch(u64::MAX, 0, None), u64::MAX);
     }
 }

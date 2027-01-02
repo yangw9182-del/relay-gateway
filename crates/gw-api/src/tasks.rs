@@ -309,6 +309,22 @@ fn v647_checkin_workers_clamp(raw: usize) -> usize {
     raw.clamp(1, 32)
 }
 
+/// v0.2.673：调度 marker 的「今日已跑/已补漏」判定：与 `checkin::same_day`
+/// 同口径（去首尾空白并剥前导 BOM），脏标记文件不再被当成昨天而重复全量轮。
+fn v673_marker_is_today(raw: &str, today: &str) -> bool {
+    gw_runtime::checkin::same_day(raw, today)
+}
+
+/// v0.2.673：部分覆盖续跑计数按自然日隔离（纯函数）：
+/// `partial_day` 与 `today` 同日（容忍空白/BOM）保留计数，否则归零并把日期置为 `today`。
+fn v673_partial_state(count: u32, partial_day: &str, today: &str) -> (u32, String) {
+    if gw_runtime::checkin::same_day(partial_day, today) {
+        (count, partial_day.to_string())
+    } else {
+        (0, today.to_string())
+    }
+}
+
 /// v0.2.596：能力快照补测是否让路给客户端流量（纯函数）。
 ///
 /// 旧内联式：`now.saturating_sub(last) < 180 && fresh_any && last != 0`。
@@ -641,8 +657,16 @@ fn spawn_checkin(ctx: Ctx) {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         };
-        let day_done = |today: &str| marker_read(&mk) == today || marker_read(&py_dm) == today;
-        let topup_done = |today: &str| marker_read(&tpk) == today || marker_read(&py_tp) == today;
+        // v0.2.673：marker 同日判定统一走 same_day（去首尾空白 + 剥前导 BOM），
+        // 脏标记文件（Windows 记事本 BOM 等）不再导致每日轮重复跑。
+        let day_done = |today: &str| {
+            v673_marker_is_today(&marker_read(&mk), today)
+                || v673_marker_is_today(&marker_read(&py_dm), today)
+        };
+        let topup_done = |today: &str| {
+            v673_marker_is_today(&marker_read(&tpk), today)
+                || v673_marker_is_today(&marker_read(&py_tp), today)
+        };
         let mark = |p: &std::path::Path, today: &str| {
             // 原子写：半截日期会让「今日已跑」判定错乱，可能重复轮或永不轮
             let _ = gw_runtime::registry::atomic_write(p, today.as_bytes());
@@ -653,7 +677,7 @@ fn spawn_checkin(ctx: Ctx) {
         let mut start_partial = false;
         if day_done(&today0) {
             tracing::info!("启动签到今日已跑过，跳过（防每次重启全量重跑）");
-            if marker_read(&mk) != today0 {
+            if !v673_marker_is_today(&marker_read(&mk), &today0) {
                 mark(&mk, &today0);
             }
         } else if !load_automation(&ctx).auto_checkin_enabled {
@@ -688,11 +712,17 @@ fn spawn_checkin(ctx: Ctx) {
             tokio::time::Instant::now()
         };
         let mut partial_count = 0u32;
+        let mut partial_day = String::new();
         let mut tp_try_day = String::new();
         let mut tp_try = 0u32;
         let mut tp_next = tokio::time::Instant::now();
         loop {
             let today = gw_runtime::checkin::today_str();
+            // v0.2.673：部分覆盖续跑计数按自然日隔离——昨天用满 8 次额度后
+            // 今天首片 Partial 不得沿用旧计数直接放弃。
+            let (pc, pd) = v673_partial_state(partial_count, &partial_day, &today);
+            partial_count = pc;
+            partial_day = pd;
             if daily_try_day != today {
                 daily_try_day = today.clone();
                 daily_try_count = 0;
@@ -1430,5 +1460,46 @@ mod tests {
         // 恰在边界附近：1000/1e-5 = 1e8 > CAP → CAP；1000/0.01 = 100000 原样。
         assert_eq!(v666_qps_interval_ms(1e-5), CAP);
         assert_eq!(v666_qps_interval_ms(0.01), 100_000);
+    }
+
+    // ---------- v0.2.673：调度 marker 脏日期归一 + 部分覆盖计数跨日重置 ----------
+    #[test]
+    fn v673_marker_day_and_partial_count_reset_across_days() {
+        use super::{v673_marker_is_today, v673_partial_state};
+        let today = "2027-01-02";
+        // 干净日期、带首尾空白、带前导 BOM 均判为今天。
+        assert!(v673_marker_is_today(today, today));
+        assert!(v673_marker_is_today(" 2027-01-02 \n", today));
+        assert!(v673_marker_is_today("\u{feff}2027-01-02", today));
+        // 昨天 / 空串 / 只有空白或 BOM / 非法日期均不是今天。
+        assert!(!v673_marker_is_today("2027-01-01", today));
+        assert!(!v673_marker_is_today("", today));
+        assert!(!v673_marker_is_today("   ", today));
+        assert!(!v673_marker_is_today("\u{feff}", today));
+        assert!(!v673_marker_is_today("2027-01-02 09:00:00", today));
+        assert!(!v673_marker_is_today(today, ""));
+
+        // 同日（含脏日期）保留计数；跨日/空日期归零并把日期归一为今天。
+        assert_eq!(
+            v673_partial_state(5, "2027-01-02", today),
+            (5, today.to_string())
+        );
+        assert_eq!(
+            v673_partial_state(8, " \u{feff}2027-01-02 ", today),
+            (8, " \u{feff}2027-01-02 ".to_string())
+        );
+        assert_eq!(
+            v673_partial_state(9, "2027-01-01", today),
+            (0, today.to_string()),
+            "跨日必须清零，昨天用满 8 次不得影响今天"
+        );
+        assert_eq!(
+            v673_partial_state(3, "", today),
+            (0, today.to_string())
+        );
+        assert_eq!(
+            v673_partial_state(3, "2027-01-02", ""),
+            (0, String::new())
+        );
     }
 }
