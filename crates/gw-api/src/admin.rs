@@ -686,6 +686,26 @@ fn v661_site_toggle_result(
     (e, g)
 }
 
+/// v0.2.676：按站点名保序去重（纯函数，`name_of` 取身份键）。
+///
+/// 保留每个名字第一次出现的条目，丢弃后续重复项（空名同样只保留首个）。
+/// 用于 `run_checkin_limited` 收集分片目标后：`checkin_config.json` 数组里若
+/// 重复出现同名站点，旧实现会把同一站放进同一分片并发请求多次并覆盖状态；
+/// 去重后只跑首个通过过滤的条目，无重复配置时输出与输入逐项一致。
+fn v676_dedupe_targets<T, F>(items: Vec<T>, name_of: F) -> Vec<T>
+where
+    F: Fn(&T) -> &str,
+{
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<T> = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(name_of(&item).to_string()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// v0.2.581：成功/失败百分比（0–100，保留 1 位小数）的共享纯函数。
 /// 分母为 0 返回 0；非 0 分母与旧内联式 `((n as f64) * 1000.0 / den as f64).round() / 10.0`
 /// 逐位一致（`/api/series` 的桶/汇总与 `/api/stats.req` 同口径）。
@@ -4477,6 +4497,10 @@ pub async fn run_checkin_limited(
         }
         targets.push(site.clone());
     }
+    // v0.2.676：配置数组里重复的同名站点只保留首个已通过过滤的条目，避免同一站被并发跑多次。
+    let before_dedupe = targets.len();
+    targets = v676_dedupe_targets(targets, |s| s.name.as_str());
+    skipped += before_dedupe.saturating_sub(targets.len());
     // 上一轮超时没跑完的站排到队尾：其中可能混有会卡死并发的坏站，让正常站先跑。
     let pend = gw_runtime::checkin::load_pending(&root);
     if !pend.is_empty() {
@@ -12896,6 +12920,35 @@ mod v661_tests {
         assert!(!v667_last_run_is_today("2027-01-02 09:00:00", "\u{feff}"));
         // 脏 today 但日期不同仍 false。
         assert!(!v667_last_run_is_today("2027-01-02 09:00:00", " 2027-01-03 "));
+    }
+
+    // ---------- v0.2.676：run_checkin_limited 分片目标同名去重（保留首个） ----------
+    #[test]
+    fn v676_dedupe_targets_keeps_first_and_drops_duplicate_names() {
+        use super::v676_dedupe_targets;
+        let mk = |items: &[&str]| -> Vec<String> {
+            v676_dedupe_targets(items.iter().map(|s| s.to_string()).collect(), |s| s.as_str())
+        };
+        // 无重复：顺序与内容逐项不变。
+        assert_eq!(mk(&["a", "b", "c"]), vec!["a", "b", "c"]);
+        // 重复同名：保留首个、丢弃后续；不影响其它名称的相对顺序。
+        assert_eq!(mk(&["a", "b", "a", "c", "b", "a"]), vec!["a", "b", "c"]);
+        // 空名（异常配置）同样只保留首个；全空只留一条。
+        assert_eq!(mk(&["", "a", "", "b", ""]), vec!["", "a", "b"]);
+        assert_eq!(mk(&["", "", ""]), vec![""]);
+        // 空输入 / 单元素边界。
+        assert!(mk(&[]).is_empty());
+        assert_eq!(mk(&["only"]), vec!["only"]);
+        // 模拟 run_checkin_limited 的 skipped 增量：重复 3 条（总 5 → 去重后 2）。
+        let before = 5usize;
+        let deduped = mk(&["s1", "s2", "s1", "s2", "s1"]);
+        let skipped_add = before.saturating_sub(deduped.len());
+        assert_eq!(deduped, vec!["s1", "s2"]);
+        assert_eq!(skipped_add, 3);
+        // 泛型负载保留首个对象本身而非仅名字（用 (name, payload) 验证）。
+        let items = vec![("x", 1u8), ("y", 2), ("x", 3)];
+        let kept = v676_dedupe_targets(items, |t| t.0);
+        assert_eq!(kept, vec![("x", 1u8), ("y", 2)]);
     }
 
     // ---------- v0.2.666：豆包 login 粘贴 Cookie 导入字段解析与助手 ----------

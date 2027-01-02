@@ -703,8 +703,12 @@ fn spawn_checkin(ctx: Ctx) {
         }
 
         // ---- 主循环状态（与 Python `_daily_checkin` 的循环变量一一对应）----
+        // v0.2.676：尝试日先用启动日初始化；旧实现留空串，主循环首轮
+        // `daily_try_day != today` 必定成立并把启动轮 Partial/Busy 设置的 600s
+        // 续跑延迟覆盖回 now，启动轮失败后会立刻重跑。
+        let (daily_try_day_init, tp_try_day_init) = v676_try_days_init(&today0);
         let mut last_day = String::new();
-        let mut daily_try_day = String::new();
+        let mut daily_try_day = daily_try_day_init;
         let mut daily_try_count = 0u32;
         let mut daily_next_try: tokio::time::Instant = if start_partial {
             tokio::time::Instant::now() + Duration::from_secs(600)
@@ -713,7 +717,7 @@ fn spawn_checkin(ctx: Ctx) {
         };
         let mut partial_count = 0u32;
         let mut partial_day = String::new();
-        let mut tp_try_day = String::new();
+        let mut tp_try_day = tp_try_day_init;
         let mut tp_try = 0u32;
         let mut tp_next = tokio::time::Instant::now();
         loop {
@@ -822,6 +826,16 @@ fn spawn_checkin(ctx: Ctx) {
             tokio::time::sleep(Duration::from_secs(300)).await;
         }
     });
+}
+
+/// v0.2.676：主循环两个尝试日（`daily_try_day` / `tp_try_day`）的初值（纯函数）。
+///
+/// 启动轮已取得 `today0`；若初值留空串，主循环首轮 `*_try_day != today` 必然成立，
+/// 会把 `start_partial` 时设置的 `daily_next_try = now + 600s` 覆盖回 `now`，
+/// 令启动轮 Partial/Busy 的 10 分钟续跑延迟失效。用启动日初始化后首轮不触发
+/// 跨日重置，次日（today != today0）仍按原逻辑归零计数并重置下一轮时间。
+fn v676_try_days_init(today0: &str) -> (String, String) {
+    (today0.to_string(), today0.to_string())
 }
 
 /// 全量轮结果。
@@ -1605,5 +1619,26 @@ mod tests {
         assert!(v675_topup_can_mark(usize::MAX, usize::MAX - 1, 0, 0));
         assert!(!v675_topup_can_mark(0, 0, usize::MAX, usize::MAX));
         assert!(v675_topup_can_mark(0, 0, usize::MAX, usize::MAX - 1));
+    }
+
+    // ---------- v0.2.676：启动轮续跑延迟不被主循环首轮尝试日初始化覆盖 ----------
+    #[test]
+    fn v676_try_days_init_preserves_startup_partial_delay() {
+        use super::v676_try_days_init;
+        let today0 = "2027-01-02";
+        let (d, t) = v676_try_days_init(today0);
+        assert_eq!(d, today0);
+        assert_eq!(t, today0);
+        // 模拟主循环首轮：新初值与今日相同，不触发跨日重置
+        // （旧空串初值会触发并把 start_partial 的 600s 延迟覆盖成 now）。
+        assert!(d == today0, "daily_try_day 不得触发首轮重置");
+        assert!(t == today0, "tp_try_day 不得触发首轮重置");
+        assert!(String::new() != today0, "旧空串初值首轮必然触发重置");
+        // 跨日（次日）仍必须触发重置。
+        assert!(d != "2027-01-03");
+        assert!(t != "2027-01-03");
+        // 空 today0 透传，不 panic。
+        let (ed, et) = v676_try_days_init("");
+        assert_eq!((ed.as_str(), et.as_str()), ("", ""));
     }
 }

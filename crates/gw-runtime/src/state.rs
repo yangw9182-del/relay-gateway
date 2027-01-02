@@ -829,6 +829,14 @@ impl AcctState {
         }
         false
     }
+
+    /// v0.2.676：主力/共享池（商汤）429 按账号独立短冷却（对齐 8787 主力 cool=2s），
+    /// 把刚由 `apply_penalty` 拉长的 `rate_until` 压回 `now + ms`，避免整组熄灯 15 秒。
+    pub fn cap_rate_cooldown_ms(&self, ms: u64) {
+        let now = now_ms();
+        let target = now.saturating_add(ms);
+        let _ = self.rate_until.fetch_min(target, Ordering::Relaxed);
+    }
 }
 
 /// 近 10 分钟的成功/失败滚动窗口。
@@ -3770,5 +3778,28 @@ mod tests {
         }
         assert_eq!(over, 220);
         assert_eq!(keep, 181);
+    }
+
+    #[test]
+    fn v676_cap_rate_cooldown_ms_shortens_rate_until() {
+        let a = crate::state::AcctState::new("acct-a");
+        a.apply_penalty(gw_core::ErrKind::Rate);
+        let now = crate::state::now_ms();
+        assert!(
+            a.rate_until
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= now.saturating_add(14_000)
+        );
+        a.cap_rate_cooldown_ms(2_000);
+        let after = a
+            .rate_until
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after <= crate::state::now_ms().saturating_add(2_000) + 50);
+        assert!(a.is_rate_cooled(crate::state::now_ms()));
+        assert!(
+            a.last_429
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
     }
 }

@@ -145,6 +145,68 @@ fn rc_in_dir(dir: &Path, archs: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// v0.2.676：`where rc.exe` 被重定向到管道时按控制台 OEM 代码页输出字节（中文系统为 GBK/CP936），
+/// 旧版 `from_utf8_lossy` 会把非 ASCII 路径替换成 U+FFFD，导致位于中文等目录下的 rc.exe 校验失败被跳过。
+/// Windows 宿主上用 GetOEMCP + MultiByteToWideChar 还原真实路径；纯 ASCII 走快速路径，
+/// API 失败或非 Windows 宿主退回 UTF-8 有损解码，不 panic。
+#[cfg(windows)]
+fn decode_console_output(bytes: &[u8]) -> String {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetOEMCP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let len = bytes.len().min(i32::MAX as usize) as i32;
+    unsafe {
+        let cp = GetOEMCP();
+        let need = MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if need > 0 {
+            let mut wide = vec![0u16; need as usize];
+            let n = MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), need);
+            if n > 0 {
+                wide.truncate(n as usize);
+                return std::ffi::OsString::from_wide(&wide)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(windows))]
+fn decode_console_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// v0.2.676：把 `where` 的原始 stdout 拆成候选路径行：按 CR / LF 切分并丢弃空行，
+/// 行首可能带的 UTF-8 BOM 先剥离再按控制台代码页解码，最后裁剪首尾空白。
+fn where_output_lines(stdout: &[u8]) -> Vec<String> {
+    stdout
+        .split(|&b| b == b'\n' || b == b'\r')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+            decode_console_output(line).trim().to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 /// 在 PATH 与 Windows Kits 目录中查找 rc.exe（按 SDK 版本号倒序取最新）。
 fn find_rc() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RC_EXE") {
@@ -155,10 +217,11 @@ fn find_rc() -> Option<PathBuf> {
     }
     if let Ok(out) = Command::new("where").arg("rc.exe").output() {
         if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                // v0.2.670：where 的输出同样走 resolve_rc_exe（trim / 剥引号 / 绝对化），
-                // 避免相对或带引号的结果在切换工作目录后找不到文件。
-                if let Some(p) = resolve_rc_exe(line) {
+            // v0.2.670：where 的输出同样走 resolve_rc_exe（trim / 剥引号 / 绝对化），
+            // 避免相对或带引号的结果在切换工作目录后找不到文件。
+            // v0.2.676：先按控制台 OEM 代码页解码，再逐行解析（中文等非 ASCII 路径不再被有损解码破坏）。
+            for line in where_output_lines(&out.stdout) {
+                if let Some(p) = resolve_rc_exe(&line) {
                     return Some(p);
                 }
             }
@@ -441,5 +504,100 @@ mod tests {
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(uniq.len(), RERUN_ENV_KEYS.len());
+    }
+
+    #[test]
+    fn v676_where_output_lines_split_decode_and_strip_bom() {
+        // CRLF / LF / CR 混用、空行与首尾空白：一律切成非空候选行，保持原有顺序。
+        let raw = b"C:\\a\\rc.exe\r\nC:\\b c\\rc.exe\n\r\n  C:\\d\\rc.exe  \r";
+        assert_eq!(
+            where_output_lines(raw),
+            vec!["C:\\a\\rc.exe", "C:\\b c\\rc.exe", "C:\\d\\rc.exe"]
+        );
+        // 首行 UTF-8 BOM 在解码前剥离，不进入路径。
+        let with_bom = b"\xEF\xBB\xBFC:\\sdk\\bin\\rc.exe\r\n";
+        assert_eq!(where_output_lines(with_bom), vec!["C:\\sdk\\bin\\rc.exe"]);
+        // 空输出 / 仅空白 / 仅 BOM：不产生候选。
+        assert!(where_output_lines(b"").is_empty());
+        assert!(where_output_lines(b" \r\n\t\n").is_empty());
+        assert!(where_output_lines(b"\xEF\xBB\xBF\r\n").is_empty());
+        // 纯 ASCII 快速路径与空输入保持原样；任意非 UTF-8 字节不 panic。
+        assert_eq!(decode_console_output(b"where.exe"), "where.exe");
+        assert_eq!(decode_console_output(b""), "");
+        let _ = decode_console_output(&[0xFF, 0xFE, 0x80]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v676_decode_console_output_roundtrips_oem_code_page() {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetOEMCP() -> u32;
+            fn WideCharToMultiByte(
+                code_page: u32,
+                flags: u32,
+                wide_char_str: *const u16,
+                cch_wide_char: i32,
+                multi_byte_str: *mut u8,
+                cb_multi_byte: i32,
+                default_char: *const u8,
+                used_default_char: *mut i32,
+            ) -> i32;
+        }
+        // 把字符串按当前控制台 OEM 代码页编码；不可表示（会触发替换字符）时返回 None。
+        let encode_oem = |s: &str| -> Option<Vec<u8>> {
+            const WC_NO_BEST_FIT_CHARS: u32 = 0x0000_0400;
+            let wide: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
+            let def: u8 = b'?';
+            unsafe {
+                let cp = GetOEMCP();
+                let mut used_default: i32 = 0;
+                let need = WideCharToMultiByte(
+                    cp,
+                    WC_NO_BEST_FIT_CHARS,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                    &def,
+                    &mut used_default,
+                );
+                if need <= 0 || used_default != 0 {
+                    return None;
+                }
+                let mut buf = vec![0u8; need as usize];
+                let mut used_default: i32 = 0;
+                let n = WideCharToMultiByte(
+                    cp,
+                    WC_NO_BEST_FIT_CHARS,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    buf.as_mut_ptr(),
+                    need,
+                    &def,
+                    &mut used_default,
+                );
+                if n <= 0 || used_default != 0 {
+                    return None;
+                }
+                buf.truncate(n as usize);
+                Some(buf)
+            }
+        };
+        // 当前 OEM 代码页能表示的含非 ASCII 路径（中文系统 CP936 下的中文目录）：
+        // 解码后必须原样还原，而不是被 from_utf8_lossy 换成 U+FFFD。
+        let sample = "C:\\工具\\rc.exe";
+        if let Some(bytes) = encode_oem(sample) {
+            assert_eq!(decode_console_output(&bytes), sample);
+            if !bytes.is_ascii() {
+                // 旧实现把非 UTF-8 字节直接按 UTF-8 有损解码会得到带 U+FFFD 的错误路径；
+                // 新实现经 where_output_lines 仍能准确还原原始路径。
+                assert!(String::from_utf8_lossy(&bytes).contains('\u{FFFD}'));
+                assert_eq!(where_output_lines(&bytes), vec![sample.to_string()]);
+            }
+        }
+        // 带空格路径与纯 ASCII 路径在任何代码页下都保持逐字节一致。
+        assert_eq!(where_output_lines(b"C:\\b c\\rc.exe\r\n"), vec!["C:\\b c\\rc.exe"]);
     }
 }

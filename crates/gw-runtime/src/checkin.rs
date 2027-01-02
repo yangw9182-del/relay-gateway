@@ -523,6 +523,26 @@ impl<'de> Deserialize<'de> for CheckinState {
     }
 }
 
+/// v0.2.676：凭据失败 7 天跳过窗口（纯函数）。
+///
+/// `cred_n >= 3`、消息含「登录失败」且非瞬时原因时，仅当 `cred_day` 可解析且
+/// 距 `now` 已满 7 天才不再跳过（过期凭据失败不再永久拉黑活站，与
+/// `SkipAux::should_skip` 的 7 天窗口对齐）；保留旧 `should_skip_site` 对缺失/
+/// 非法 `cred_day` 的兼容口径（仍视为窗口内，不改变无日期历史状态的行为）。
+/// 未来日期/时钟回拨下饱和为 0 仍视为窗口内，不溢出 panic。
+fn v676_cred_skip_active(cred_n: u32, msg: &str, cred_day: &str, now: u64) -> bool {
+    if cred_n < 3 || !msg.contains("登录失败") || is_login_failure_transient(msg) {
+        return false;
+    }
+    match parse_day_secs(cred_day) {
+        Some(t) => {
+            let now_i = now.min(i64::MAX as u64) as i64;
+            now_i.saturating_sub(t) < 7 * 86_400
+        }
+        None => true,
+    }
+}
+
 /// 是否应在自动轮里跳过该站（与 Python 版 `run_all` 的 skip 判定同口径）。
 ///
 /// 做成自由函数是为了让只读路径（面板扫描 2.9 万站）拿着快照直接判，
@@ -539,7 +559,8 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
     }
     // 凭据/域名已死：连续 3 天登录失败（v0.2.668：当前消息若是 429/限流/网络等瞬时原因，
     // 不得沿用历史 cred_n 把活站拉黑 7 天；历史状态里有 178 站携带 cred_n>=3 + http429）
-    if v.cred_n >= 3 && v.msg.contains("登录失败") && !is_login_failure_transient(&v.msg) {
+    // v0.2.676：补上 cred_day 7 天窗口，过期凭据失败不再永久拉黑活站。
+    if v676_cred_skip_active(v.cred_n, &v.msg, v.cred_day.as_str(), now) {
         return true;
     }
     // 今天已失败 3 次：当天不再打扰上游（v0.2.669：先 trim/剥 BOM，脏 last_run 不丢当天判定）
@@ -4844,6 +4865,81 @@ mod v668_tests {
         assert_eq!(clean.bal_base, Some(12.5), "有限余额跨日照旧作为基线");
         assert_eq!(clean.today_in, 0.5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.676：凭据失败 7 天窗口过期后不再永久跳过 ----
+    #[test]
+    fn v676_stale_cred_day_expires_in_should_skip_site() {
+        use super::v676_cred_skip_active;
+        let today = today_str();
+        let now = now_secs();
+        let cred_msg = "登录失败(http200 Username or password is incorrect, or user has been banned)";
+        let mk = |cred_n: u32, msg: &str, cred_day: &str| SiteState {
+            cred_n,
+            msg: msg.into(),
+            cred_day: Text(Some(cred_day.into())),
+            ..SiteState::default()
+        };
+        let mut st = CheckinState::default();
+        st.sites.insert("fresh".into(), mk(3, cred_msg, &today));
+        st.sites.insert(
+            "old_default".into(),
+            SiteState {
+                cred_n: 3,
+                msg: "登录失败".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&st, "fresh", now, &today));
+        assert!(
+            should_skip_site(&st, "old_default", now, &today),
+            "缺失 cred_day 沿用旧口径"
+        );
+        // 过期（>= 7 天前）的真实凭据失败不再跳过；计数不足/瞬时消息仍不跳过。
+        let mut expired = CheckinState::default();
+        expired.sites.insert("stale".into(), mk(3, cred_msg, "2020-01-01"));
+        expired.sites.insert("stale_today".into(), mk(3, cred_msg, &today));
+        expired.sites.insert("few".into(), mk(2, cred_msg, "2020-01-01"));
+        expired.sites.insert("rl".into(), mk(3, "登录失败(http429)", "2020-01-01"));
+        assert!(!should_skip_site(&expired, "stale", now, &today));
+        assert!(should_skip_site(&expired, "stale_today", now, &today));
+        assert!(!should_skip_site(&expired, "few", now, &today));
+        assert!(!should_skip_site(&expired, "rl", now, &today));
+        // 纯函数窗口边界：< 7 天跳过，== 7 天过期；时钟回拨/极端 now 不 panic。
+        let base = parse_day_secs("2027-01-02").expect("日期可解析");
+        assert!(v676_cred_skip_active(
+            3,
+            cred_msg,
+            "2027-01-02",
+            base as u64 + 7 * 86_400 - 1
+        ));
+        assert!(!v676_cred_skip_active(
+            3,
+            cred_msg,
+            "2027-01-02",
+            base as u64 + 7 * 86_400
+        ));
+        assert!(
+            v676_cred_skip_active(3, cred_msg, "2027-01-02", 0),
+            "时钟回拨饱和为 0 仍在窗口内"
+        );
+        assert!(!v676_cred_skip_active(
+            3,
+            cred_msg,
+            "2027-01-02",
+            u64::MAX
+        ));
+        assert!(!v676_cred_skip_active(2, cred_msg, "2027-01-02", base as u64));
+        assert!(!v676_cred_skip_active(
+            3,
+            "登录失败(http429)",
+            "2027-01-02",
+            base as u64
+        ));
+        assert!(
+            v676_cred_skip_active(3, cred_msg, "", base as u64),
+            "非法/空 cred_day 沿用旧口径"
+        );
     }
 }
 

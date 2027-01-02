@@ -234,10 +234,26 @@ pub(crate) fn pick_config_file_dialog() -> Option<PathBuf> {
     None
 }
 
+/// v0.2.676：解析 LOCALAPPDATA 根目录 —— 去首尾空白与成对双引号；缺失 / 空串 / 纯空白 / 仅引号
+/// 一律返回 None，由 default_data_dir 回退到 exe 所在目录，避免数据目录退化成相对当前工作目录的
+/// `RelayGateway`（导致窗口几何 / 偏好 / 日志写错位置）。
+fn localappdata_root(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let raw = raw?.to_string_lossy();
+    let s = raw.trim();
+    let s = match s.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')) {
+        Some(inner) => inner.trim(),
+        None => s,
+    };
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
 /// 用户数据目录：`%LOCALAPPDATA%\RelayGateway`。
 pub(crate) fn default_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
+    localappdata_root(std::env::var_os("LOCALAPPDATA").as_deref())
         .unwrap_or_else(base_dir)
         .join("RelayGateway")
 }
@@ -267,7 +283,19 @@ pub(crate) fn write_pending_config(p: &Path) {
     remember_config_path(p);
 }
 
+/// v0.2.676：监听端口解析纯函数 —— 去首尾空白，拒绝 0（`--port 0` 会让系统随机分配端口，
+/// 而监听串 / base_url 仍写成 `127.0.0.1:0`，桌面窗口与 Web 面板都连不上）以及非数字 / 溢出值，
+/// 统一回退默认端口；`fallback` 自身为 0 时同样兜底到默认端口。
+fn parse_listen_port(raw: Option<&str>, fallback: u16) -> u16 {
+    let fb = if fallback == 0 { DEFAULT_PORT } else { fallback };
+    raw.and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p != 0)
+        .unwrap_or(fb)
+}
+
 fn free_port(preferred: u16) -> u16 {
+    // v0.2.676：直接调用方传入 0 时同样回退默认端口，避免把 0 号端口当成已占用探测结果返回。
+    let preferred = if preferred == 0 { DEFAULT_PORT } else { preferred };
     for offset in 0..20u16 {
         let port = preferred.saturating_add(offset);
         if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -295,16 +323,45 @@ fn show_fatal(msg: &str) {
     }
 }
 
-fn init_logging(config_path: &Path) {
-    let log_path = config_path
+/// v0.2.676：日志文件候选路径 —— 首选配置文件同目录的 `rust_gateway.log`（保持既有位置）；
+/// 该目录只读 / 不可写（如 Program Files 下的安装目录）时回退到数据目录同名日志；两处相同则只保留一份，
+/// 不重复尝试打开同一文件。
+fn log_file_candidates(config_path: &Path, data_dir: &Path) -> Vec<PathBuf> {
+    let primary = match config_path
         .parent()
-        .map(|p| p.join("rust_gateway.log"))
-        .unwrap_or_else(|| PathBuf::from("rust_gateway.log"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .ok();
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(dir) => dir.join("rust_gateway.log"),
+        None => PathBuf::from("rust_gateway.log"),
+    };
+    let fallback = data_dir.join("rust_gateway.log");
+    if fallback == primary {
+        vec![primary]
+    } else {
+        vec![primary, fallback]
+    }
+}
+
+fn init_logging(config_path: &Path) {
+    // v0.2.676：配置目录写不了日志时回退数据目录，避免 GUI 子系统下日志直接丢失到不可见的标准输出。
+    let data_dir = default_data_dir();
+    let mut file = None;
+    for (i, log_path) in log_file_candidates(config_path, &data_dir)
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            let _ = std::fs::create_dir_all(&data_dir);
+        }
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            file = Some(f);
+            break;
+        }
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into());
     if let Some(f) = file {
@@ -598,6 +655,22 @@ fn fit_window_geom(
     (w, h, x, y, hp)
 }
 
+/// v0.2.676：解析 `pending_config.txt` 内容 —— 剥离 UTF-8 BOM、首尾空白与成对双引号（用户手改 /
+/// 复制路径时常见）；剥完为空或含 NUL 返回 None，调用方保留文件并走常规配置发现，避免把 BOM /
+/// 引号带进路径导致一次性配置找不到。
+fn parse_pending_config_path(raw: &str) -> Option<PathBuf> {
+    let s = raw.trim_start_matches('\u{feff}').trim();
+    let s = match s.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')) {
+        Some(inner) => inner.trim(),
+        None => s,
+    };
+    if s.is_empty() || s.contains('\0') {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // v0.2.673：先解析启动参数（取出重启等待标记），再声明 AUMID / 等待父进程退出 / 抢单实例。
     let (restart_parent, cli_args) =
@@ -616,12 +689,16 @@ fn main() -> anyhow::Result<()> {
     let data_dir = default_data_dir();
     // 顺序：一次性待生效路径 → 命令行 --config → 自动发现 → 数据目录 → 老用户弹窗手选 → 全新安装自动生成
     let pending_path = data_dir.join("pending_config.txt");
-    let mut config_path = match std::fs::read_to_string(&pending_path) {
-        Ok(s) if !s.trim().is_empty() => {
+    // v0.2.676：pending_config.txt 经 parse_pending_config_path 清洗（BOM / 空白 / 成对引号）；空白内容保留文件不消费。
+    let mut config_path = match std::fs::read_to_string(&pending_path)
+        .ok()
+        .and_then(|s| parse_pending_config_path(&s))
+    {
+        Some(p) => {
             let _ = std::fs::remove_file(&pending_path);
-            PathBuf::from(s.trim())
+            p
         }
-        _ => discover_config_path(arg("config"), &exe_dir),
+        None => discover_config_path(arg("config"), &exe_dir),
     };
     if !config_path.is_file() {
         let candidate = data_dir.join("gateway_config.json");
@@ -663,9 +740,8 @@ fn main() -> anyhow::Result<()> {
     }
     init_logging(&config_path);
 
-    let port = arg("port")
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_PORT);
+    // v0.2.676：`--port 0` / 非法值统一回退默认端口，不再把 0 号端口写进 listen / base_url。
+    let port = parse_listen_port(arg("port").as_deref(), DEFAULT_PORT);
     let port = free_port(port);
     let listen = format!("127.0.0.1:{port}");
 
@@ -1152,5 +1228,113 @@ mod tests {
         assert!(!pick_own_window_iconic(&[], 100));
         // 同进程出现多个同名窗口时以第一个为准（与主窗口唯一的既有假设一致）。
         assert!(pick_own_window_iconic(&[(100, true), (100, false)], 100));
+    }
+
+    #[test]
+    fn v676_listen_port_rejects_zero_and_falls_back() {
+        // 正常端口去首尾空白后原样采用，边界 1 / 65535 可用。
+        assert_eq!(parse_listen_port(Some("8790"), DEFAULT_PORT), 8790);
+        assert_eq!(parse_listen_port(Some(" 9000 "), DEFAULT_PORT), 9000);
+        assert_eq!(parse_listen_port(Some("1"), DEFAULT_PORT), 1);
+        assert_eq!(parse_listen_port(Some("65535"), DEFAULT_PORT), 65535);
+        // 0 / 非数字 / 溢出 / 负数 / 空值：不再返回 0 号端口，统一回退默认端口。
+        for bad in ["0", "000", "65536", "-1", "abc", "", "  ", "87 90"] {
+            assert_eq!(
+                parse_listen_port(Some(bad), DEFAULT_PORT),
+                DEFAULT_PORT,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(parse_listen_port(None, DEFAULT_PORT), DEFAULT_PORT);
+        // 自定义 fallback 生效；fallback 自身为 0 时仍兜底到默认端口。
+        assert_eq!(parse_listen_port(Some("0"), 9000), 9000);
+        assert_eq!(parse_listen_port(None, 9000), 9000);
+        assert_eq!(parse_listen_port(None, 0), DEFAULT_PORT);
+        assert_eq!(parse_listen_port(Some("0"), 0), DEFAULT_PORT);
+        assert_ne!(DEFAULT_PORT, 0);
+    }
+
+    #[test]
+    fn v676_localappdata_root_rejects_blank_and_unquotes() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            localappdata_root(Some(OsStr::new(r"C:\Users\a\AppData\Local"))),
+            Some(PathBuf::from(r"C:\Users\a\AppData\Local"))
+        );
+        // 成对双引号与首尾空白剥离，路径中间的空格保留。
+        assert_eq!(
+            localappdata_root(Some(OsStr::new("  \"C:\\Local AppData\"  "))),
+            Some(PathBuf::from(r"C:\Local AppData"))
+        );
+        assert_eq!(localappdata_root(None), None);
+        for blank in ["", "   ", "\"\"", " \" \" ", "\t", "\r\n"] {
+            assert_eq!(localappdata_root(Some(OsStr::new(blank))), None, "{blank:?}");
+        }
+        // 非 ASCII 路径与末尾统一追加的 RelayGateway 子目录保持既有语义。
+        let dir = localappdata_root(Some(OsStr::new("\"D:\\数据\"")))
+            .unwrap()
+            .join("RelayGateway");
+        assert_eq!(dir, PathBuf::from(r"D:\数据").join("RelayGateway"));
+    }
+
+    #[test]
+    fn v676_pending_config_path_strips_bom_quotes_and_rejects_blank() {
+        assert_eq!(
+            parse_pending_config_path("  D:\\cfg\\gateway_config.json \r\n"),
+            Some(PathBuf::from(r"D:\cfg\gateway_config.json"))
+        );
+        // UTF-8 BOM + 成对双引号（Windows 复制路径常见）：还原成干净路径。
+        assert_eq!(
+            parse_pending_config_path("\u{feff}\"D:\\配置 目录\\gateway_config.json\"\n"),
+            Some(PathBuf::from(r"D:\配置 目录\gateway_config.json"))
+        );
+        assert_eq!(
+            parse_pending_config_path("\"  D:\\a.json  \""),
+            Some(PathBuf::from(r"D:\a.json"))
+        );
+        // 单侧引号不配对：不误删路径首尾字符，按普通内容保留。
+        assert_eq!(
+            parse_pending_config_path("\"D:\\a.json"),
+            Some(PathBuf::from("\"D:\\a.json"))
+        );
+        // 空白 / 仅 BOM / 空引号 / 含 NUL：一律 None（调用方不消费文件，走常规发现）。
+        for blank in [
+            "",
+            "   ",
+            "\r\n",
+            "\u{feff}",
+            "\u{feff}  ",
+            "\"\"",
+            "\"  \"",
+            "a\0b",
+        ] {
+            assert_eq!(parse_pending_config_path(blank), None, "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn v676_log_candidates_prefer_config_dir_then_data_dir() {
+        let data = Path::new(r"C:\Users\a\AppData\Local\RelayGateway");
+        // 配置在其它目录：首选配置同目录日志（保持既有位置），失败再回退数据目录同名日志。
+        let c = log_file_candidates(Path::new(r"D:\cfg\gateway_config.json"), data);
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from(r"D:\cfg\rust_gateway.log"),
+                data.join("rust_gateway.log"),
+            ]
+        );
+        // 配置就在数据目录：两候选相同，去重后只尝试一次，不重复打开同一文件。
+        let c = log_file_candidates(&data.join("gateway_config.json"), data);
+        assert_eq!(c, vec![data.join("rust_gateway.log")]);
+        // 无父目录的相对文件名：保留旧的相对日志名，并附数据目录回退。
+        let c = log_file_candidates(Path::new("gateway_config.json"), data);
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("rust_gateway.log"),
+                data.join("rust_gateway.log"),
+            ]
+        );
     }
 }

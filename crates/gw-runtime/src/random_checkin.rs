@@ -148,7 +148,6 @@ pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(S
     // v0.2.544：`n - eve_n` 用饱和减，结构上杜绝任何情况下下溢（正常 n>=5 时结果与旧写法一致）。
     // v0.2.648：走纯函数 v648_day_slot_count（逐值一致，晚间槽阈值 5 不变）。
     let day_n = v648_day_slot_count(n);
-    let day_len = DAY_END_MIN - DAY_START_MIN;
     let eve_len = EVE_END_MIN - EVE_START_MIN;
 
     // v0.2.523：错峰递推统一走纯函数 `spread_minute`（正常输入与原内联写法逐位等价）：
@@ -243,15 +242,32 @@ pub fn looks_like_permanent_auth_failure(msg: &str) -> bool {
 /// `at` 缺失或解析失败时一律**不节流**（宁多勿漏）；时间戳在未来（时钟回拨）
 /// 也不节流，避免一次系统时间跳变把账号锁死一整天。
 pub fn failed_recently(rec: &RandomCheckinDayRecord) -> bool {
+    v676_failed_recently_at(rec, Local::now().naive_local())
+}
+
+/// v0.2.676：失败节流判定的时钟注入版（纯函数，便于单测与同一时刻快照复用）。
+/// 判定口径不变：`status == "failed"`、`at` 解析为本地 naive 时间、
+/// `0 <= now - at < 冷却秒数`；`at` 缺失/解析失败/未来时间戳均不节流。
+fn v676_failed_recently_at(rec: &RandomCheckinDayRecord, now: chrono::NaiveDateTime) -> bool {
     if rec.status != "failed" || rec.at.is_empty() {
         return false;
     }
     let Ok(t) = chrono::NaiveDateTime::parse_from_str(&rec.at, "%Y-%m-%d %H:%M:%S") else {
         return false;
     };
-    let elapsed = (Local::now().naive_local() - t).num_seconds();
+    let elapsed = (now - t).num_seconds();
     // v0.2.591：冷却秒数改走 v591_cooldown_secs（常规 1800 逐位一致，边界饱和）。
     elapsed >= 0 && elapsed < v591_cooldown_secs(FAIL_RETRY_COOLDOWN_MIN as i64)
+}
+
+/// v0.2.676：从同一本地时刻快照同时得出今日日期与当日分钟数（纯函数）。
+/// 旧实现分别多次调用 `Local::now()`；零点边界前后两次取时可能日期与分钟错位
+/// （昨天的日期配今天的分钟或反之），导致今日记录查询或错峰窗口判定跨日错位。
+fn v676_day_and_minute(now: chrono::NaiveDateTime) -> (String, u32) {
+    (
+        now.format("%Y-%m-%d").to_string(),
+        now.hour() * 60 + now.minute(),
+    )
 }
 
 impl RandomCheckinStore {
@@ -412,7 +428,9 @@ impl RandomCheckinStore {
         if !self.is_enabled() {
             return None;
         }
-        let today = Local::now().format("%Y-%m-%d").to_string();
+        // v0.2.676：日期、分钟与节流判定共用同一时刻快照，避免零点前后跨日错位。
+        let now_local = Local::now().naive_local();
+        let (today, now_min) = v676_day_and_minute(now_local);
         let cfg = self.get();
         if let Some(rec) = cfg
             .records
@@ -434,12 +452,11 @@ impl RandomCheckinStore {
             // 失败重试节流：30 分钟内不再重试。结果表无法分类失败原因的平台
             // （如 trae 没有 message）此前会在「仍有账号未到随机时刻」期间被
             // 每个 tick 反复拉起来，这条冷却把它们压回 30 分钟一次。
-            if failed_recently(rec) {
+            if v676_failed_recently_at(rec, now_local) {
                 return Some(format!("失败冷却中，稍后重试 ({})", rec.hhmm));
             }
         }
         if enforce_window {
-            let now_min = Local::now().hour() * 60 + Local::now().minute();
             let sched = plan_today_minutes(platform, all_uids, &today);
             // v0.2.596：目标分钟查找改走纯函数 v596_first_slot_min（逐位等价）。
             if let Some(target_min) = v596_first_slot_min(&sched, uid) {
@@ -452,8 +469,9 @@ impl RandomCheckinStore {
     }
 
     pub fn due_relay_sites(&self, site_ids: &[String], enforce_window: bool) -> HashSet<String> {
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        let now_min = Local::now().hour() * 60 + Local::now().minute();
+        // v0.2.676：同一时刻快照同时得出日期/分钟，节流判断也复用该时间。
+        let now_local = Local::now().naive_local();
+        let (today, now_min) = v676_day_and_minute(now_local);
         let cfg = self.get();
         let today_map = cfg.records.get(&today);
         let sched: HashMap<String, u32> = if enforce_window {
@@ -471,7 +489,7 @@ impl RandomCheckinStore {
                 if rec.fail_kind == "permanent_auth" {
                     continue;
                 }
-                if enforce_window && failed_recently(rec) {
+                if enforce_window && v676_failed_recently_at(rec, now_local) {
                     continue;
                 }
             }
@@ -1287,5 +1305,49 @@ mod tests {
         }
         assert_eq!(small, 5);
         assert_eq!(big, 96);
+    }
+
+    // ---------- v0.2.676：同一时刻快照算日期/分钟 + failed_recently_at 边界 ----------
+    #[test]
+    fn v676_single_now_day_minute_and_failed_recently_at_boundaries() {
+        use super::{v676_day_and_minute, v676_failed_recently_at};
+        use chrono::NaiveDate;
+        let at = |y, m, d, hh, mm, ss| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(hh, mm, ss)
+                .unwrap()
+        };
+        // 零点边界：23:59:59 → 当天 1439 分；00:00:00 → 次日 0 分，日期与分钟同源。
+        assert_eq!(
+            v676_day_and_minute(at(2027, 1, 2, 23, 59, 59)),
+            ("2027-01-02".to_string(), 1439)
+        );
+        assert_eq!(
+            v676_day_and_minute(at(2027, 1, 3, 0, 0, 0)),
+            ("2027-01-03".to_string(), 0)
+        );
+        assert_eq!(
+            v676_day_and_minute(at(2027, 1, 2, 9, 30, 0)),
+            ("2027-01-02".to_string(), 570)
+        );
+        let mk = |status: &str, at_str: &str| RandomCheckinDayRecord {
+            status: status.into(),
+            message: "m".into(),
+            hhmm: "09:00".into(),
+            at: at_str.into(),
+            fail_kind: String::new(),
+        };
+        let now = at(2027, 1, 3, 0, 0, 0);
+        // 30 分钟冷却边界：恰 1800s 放行（false），1799s 仍节流（true），同秒 elapsed=0 节流。
+        assert!(!v676_failed_recently_at(&mk("failed", "2027-01-02 23:30:00"), now));
+        assert!(v676_failed_recently_at(&mk("failed", "2027-01-02 23:30:01"), now));
+        assert!(v676_failed_recently_at(&mk("failed", "2027-01-03 00:00:00"), now));
+        // 未来时间戳（时钟回拨）不节流；非 failed / 空 at / 非法 at 均不节流。
+        assert!(!v676_failed_recently_at(&mk("failed", "2027-01-03 00:00:01"), now));
+        assert!(!v676_failed_recently_at(&mk("ok", "2027-01-02 23:59:00"), now));
+        assert!(!v676_failed_recently_at(&mk("risk_skip", "2027-01-02 23:59:00"), now));
+        assert!(!v676_failed_recently_at(&mk("failed", ""), now));
+        assert!(!v676_failed_recently_at(&mk("failed", "not-a-time"), now));
     }
 }

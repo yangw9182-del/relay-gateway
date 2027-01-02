@@ -809,6 +809,11 @@ impl SubStore {
             // 避免重新登录/局部导入（如上游未轮换 refresh_token、回调缺 account_id/device）
             // 把已有可用凭据与设备/项目信息抹掉；新值非空时仍以新值为准。
             let blank_opt = |o: &Option<String>| o.as_deref().map_or(true, |s| s.trim().is_empty());
+            // v0.2.676：新值 access_token 缺失/空白时保留旧的有效 access_token，
+            // 避免局部导入或空字段写回把可用凭据抹成空串（与 refresh_token 同口径）。
+            if acct.access_token.trim().is_empty() && !existing.access_token.trim().is_empty() {
+                acct.access_token = existing.access_token.clone();
+            }
             if blank_opt(&acct.refresh_token) {
                 acct.refresh_token = existing.refresh_token.clone();
             }
@@ -1877,13 +1882,13 @@ impl SubStore {
                     .send()
                     .await
                     .map_err(|e| format!("Codex OAuth 交换失败: {e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("解析 Codex token 失败: {e}"))?;
-                let at = v
-                    .get("access_token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("Codex 未返回 access_token: {v}"))?
-                    .to_string();
-                let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+                // v0.2.676：回调交换统一校验 HTTP 状态 / 非 JSON / 2xx 业务错误，
+                // 并只接受 trim 后非空的 access_token / refresh_token。
+                let status = resp.status().as_u16();
+                let v: Value = resp.json().await.map_err(|e| {
+                    v676_oauth_exchange_non_json(status, "Codex OAuth 交换", &e.to_string())
+                })?;
+                let (at, rt) = v676_oauth_exchange_result(status, "Codex OAuth 交换", &v)?;
                 let aid = v
                     .get("id_token")
                     .and_then(Value::as_str)
@@ -1902,7 +1907,7 @@ impl SubStore {
                         label: email,
                         enabled: true,
                         access_token: at,
-                        refresh_token: rt,
+                        refresh_token: if rt.is_empty() { None } else { Some(rt) },
                         expires_at: Some(exp),
                         user_id: None,
                         account_id: aid,
@@ -2636,7 +2641,14 @@ impl SubStore {
         }
 
         // v0.2.673：仅空白字符的 refresh_token 同样视为缺失，避免拿空令牌反复请求上游。
-        let Some(rt) = acct.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
+        // v0.2.676：实际使用的 refresh_token 先去首尾空白，避免粘贴导入带空白被原样发给上游。
+        let Some(rt) = acct
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
             if force {
                 acct.needs_relogin = true;
                 acct.relogin_reason = Some("缺少 refresh_token，需重新登录或粘贴 Token 导入".into());
@@ -2950,7 +2962,8 @@ pub(crate) fn v666_provider_has_auto_refresh(provider: &str) -> bool {
 /// - `expires_at` 已进入 300s 窗口；
 /// - 带 `refresh_token` 且从未续期（`renewed_at == None`）或距上次续期已满 6 小时。
 pub(crate) fn account_due_for_refresh(a: &SubAccount, now: u64) -> bool {
-    if !a.enabled || a.access_token.is_empty() || a.needs_relogin {
+    // v0.2.676：仅空白字符的 access_token 同样视为缺失，避免为空凭据反复触发刷新。
+    if !a.enabled || a.access_token.trim().is_empty() || a.needs_relogin {
         return false;
     }
     // v0.2.634：已标记「临期且不支持自动刷新」的账号不再每轮重复扫描。
@@ -3237,6 +3250,28 @@ pub(crate) fn v675_oauth_refresh_success_token(status: u16, op: &str, v: &Value)
         let clipped: String = body.trim().chars().take(200).collect();
         format!("{op} refresh 未返回 access_token ({status}, [retryable]): {clipped}")
     })
+}
+
+/// v0.2.676：OAuth 登录回调交换收到非 JSON 响应时的结构化错误（保留状态码与致命性标签）。
+pub(crate) fn v676_oauth_exchange_non_json(status: u16, op: &str, err: &str) -> String {
+    let body = Value::String(err.to_string());
+    v674_oauth_refresh_http_error(status, op, &body)
+}
+
+/// v0.2.676：OAuth 登录回调交换结果的统一校验（纯函数）：
+/// 非 2xx 按 HTTP 业务错误分类；2xx 带 error 字段不当成功；access_token 必须 trim 后非空；
+/// 返回 `(access_token, refresh_token)`，缺省 refresh_token 时返回空字符串。
+pub(crate) fn v676_oauth_exchange_result(
+    status: u16,
+    op: &str,
+    v: &Value,
+) -> Result<(String, String), String> {
+    if !(200..300).contains(&status) {
+        return Err(v674_oauth_refresh_http_error(status, op, v));
+    }
+    let at = v675_oauth_refresh_success_token(status, op, v)?;
+    let rt = v673_pick_nonempty_str(v, "refresh_token").unwrap_or_default();
+    Ok((at, rt))
 }
 
 /// Codex OAuth refresh_token 换新 access_token。

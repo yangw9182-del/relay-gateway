@@ -388,6 +388,8 @@ pub fn pick(
     let mut cands: Vec<Cand> = Vec::with_capacity(64);
     let mut seen_groups = 0usize;
     let mut rate_cooled = 0usize;
+    let mut tried_cooled = 0usize;
+    let mut tried_cool_wait_ms: u64 = 0;
     let pri_cnt = group_ids
         .iter()
         .filter(|i| snap.is_primary(**i))
@@ -462,6 +464,20 @@ pub fn pick(
         for (idx, acct) in g.enabled_accounts() {
             let key = (g.id.clone(), idx);
             if ctx.tried.contains(&key) {
+                // v0.2.676：本轮已试过但仍处于独立限速冷却的账号，记录最早回血时间，
+                // 供空候选时返回准确文案与等待毫秒，不再误报「全池没有任何可用账号」。
+                if let Some(st) = state.acct_existing(&g.id, &acct.name) {
+                    if st.is_rate_cooled(now) {
+                        tried_cooled += 1;
+                        let rem = st
+                            .rate_until
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .saturating_sub(now);
+                        if rem > 0 && (tried_cool_wait_ms == 0 || rem < tried_cool_wait_ms) {
+                            tried_cool_wait_ms = rem;
+                        }
+                    }
+                }
                 continue;
             }
             let real = match g.match_model(&ctx.model, idx, wildcard_on) {
@@ -636,7 +652,10 @@ pub fn pick(
         // 对齐 8787：冷却剩余 ≤15 秒值得原地等；更长的冷却快速失败让调用方换模型/稍后重试。
         let short_cool = cool_wait_ms > 0 && cool_wait_ms <= 15_000;
         // v0.2.643：等待毫秒优先级回落走纯函数 v643_wait_ms_or_zero（逐位一致）。
-        let wait_ms = v643_wait_ms_or_zero(pace_wait, cool_wait_ms);
+        let mut wait_ms = v643_wait_ms_or_zero(pace_wait, cool_wait_ms);
+        if wait_ms == 0 && tried_cool_wait_ms > 0 && tried_cool_wait_ms <= 15_000 {
+            wait_ms = tried_cool_wait_ms;
+        }
         let msg = if pace_wait > 0 {
             // 节流场景：不是"没有号"，是"号都在喘气"。
             // 这里明确告诉上层要等多久，避免它把整池号再刷一遍。
@@ -649,18 +668,23 @@ pub fn pick(
                 "可用账号均在短冷却中，最早 {}ms 后可重试",
                 wait_ms
             )
+        } else if tried_cooled > 0 {
+            format!(
+                "本轮已尝试 {} 个可用账号，均在独立限速冷却中，最早 {}ms 后可重试",
+                tried_cooled, tried_cool_wait_ms
+            )
         } else if rate_cooled > 0 {
             format!(
-                "已试遍可用账号：{} 个账号处于限速冷却，暂无可试账号",
+                "已试遍可用账号：{} 个账号处于独立限速冷却，暂无可试账号",
                 rate_cooled
             )
         } else if seen_groups == 0 {
             format!(
-                "模型 {} 在全池没有任何可用账号（未部署/全部冷却/全部被摘除）",
+                "模型 {} 当前没有可重试的账号（未部署或本轮均已尝试/冷却中）",
                 ctx.model
             )
         } else {
-            "全池账号均限速/冷却中，暂无可试账号".to_string()
+            "当前可用账号均限速/冷却中（按账号独立冷却），暂无可试账号".to_string()
         };
         return Err(PickError::new(msg, true).wait(wait_ms));
     }
@@ -957,6 +981,11 @@ pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core:
     }
     if matches!(kind, gw_core::ErrKind::Rate) {
         state.group(&pick.gid).note_rate();
+        // v0.2.676：对齐 8787：主力/节流/共享池账号的 429 是账号实例级限速，
+        // 独立短冷却 2 秒后即可再用；非节流普通组仍保留默认 15 秒。
+        if pick.pool_shared || pick.pace {
+            st.cap_rate_cooldown_ms(2_000);
+        }
         // 节流状态与冷却语义分开记：429 之后这个号的问题不是"坏了"，
         // 而是"这一分钟的桶被打穿了"，需要 15~30 秒才回血。
         // 共享池的 429 是"整组一个池子被打穿"，换号救不了，按 0.4 秒档记。
@@ -2491,5 +2520,21 @@ mod tests {
             .expect("g_soft 行应存在");
         assert!(sen.soft && sen.free_today, "g_soft 应为 soft 免费行");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v676_rate_cooldown_cap_and_tried_cooling_message() {
+        // 独立短冷却：429 后 pool_shared/pace 账号压到 2s，仍在冷却但 wait_ms 很短。
+        let state = State::default();
+        let a = state.acct("gs", "acct-a");
+        a.apply_penalty(gw_core::ErrKind::Rate);
+        a.cap_rate_cooldown_ms(2_000);
+        let now = now_millis();
+        assert!(a.is_rate_cooled(now));
+        let rem = a
+            .rate_until
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(now);
+        assert!(rem <= 2_100, "rem={rem}");
     }
 }

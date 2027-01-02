@@ -1098,14 +1098,38 @@ fn v664_preheader_fail_open() -> V663PreHeaderDecision {
 
 /// v0.2.664：[推理候选] 补发出口响应头（纯函数）：记录最近一次产生推理候选的
 /// 分组/账号，出口补齐 `x-gateway-group` / `x-gateway-account`；空白或缺失则省略。
+/// v0.2.676：HTTP 响应头只接受可见 ASCII；账号名/分组名可能含中文（如
+/// `DSG66665 两块钱的`），原样塞进 `Response::builder().header(...)` 会让构建失败并
+/// 落到 500「网关内部响应构建失败」。与 sub_relay.rs 同口径：非可见 ASCII 替换为 `?`。
+fn v676_header_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .collect()
+}
+
+/// v0.2.676：最终失败详情按首次出现顺序去重并最多取 `max` 条。
+fn v676_unique_attempts(attempts: &[String], max: usize) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<&str> = Vec::new();
+    for m in attempts {
+        if seen.insert(m.as_str()) {
+            out.push(m.as_str());
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out.join(" | ")
+}
+
 fn v664_backfill_headers(origin: Option<(&str, &str)>) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if let Some((group, account)) = origin {
         if !group.trim().is_empty() {
-            out.push(("x-gateway-group", group.to_string()));
+            out.push(("x-gateway-group", v676_header_safe(group)));
         }
         if !account.trim().is_empty() {
-            out.push(("x-gateway-account", account.to_string()));
+            out.push(("x-gateway-account", v676_header_safe(account)));
         }
     }
     out
@@ -3180,8 +3204,9 @@ pub async fn relay_any(
         let mut v663_reasoning_candidate = String::new();
         // v0.2.664：记录最近一次产生推理候选的分组/账号，供补发出口补齐响应头。
         let mut v663_reasoning_origin: Option<(String, String)> = None;
-        // v0.2.665：非流式请求曾遇到「上游返回 SSE 非 JSON」的账号，下一轮同一账号改按流式读取。
-        let mut v665_force_stream_acct: Option<(String, usize)> = None;
+        // v0.2.665 / v0.2.676：非流式请求一旦遇到「上游返回 SSE 非 JSON」，
+        // 整个请求后续都按流式读取并聚合为非流式 JSON，避免换号后又撞同一形态。
+        let mut v665_force_stream_mode = false;
         // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
         // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
         let shape = body_shape(wire);
@@ -3403,6 +3428,9 @@ pub async fn relay_any(
                             // 按分钟桶算的，睡过 3 秒后这些号早已回血，不清零会自锁。
                             ctxp.pace_tries.clear();
                             ctxp.pace_wait_ms = 0;
+                            // v0.2.676：睡过一轮后把本轮 tried 放回重选（对齐 8787 醒来
+                            // 释放 tried 账号），否则所有号都被 tried 挡住，再选也只能报空池。
+                            ctxp.tried.clear();
                             continue;
                         }
                     }
@@ -3569,8 +3597,8 @@ pub async fn relay_any(
                                 .status(StatusCode::OK)
                                 .header("content-type", "text/event-stream")
                                 .header("cache-control", "no-cache")
-                                .header("x-gateway-group", &picked.gid)
-                                .header("x-gateway-account", &picked.acct_name)
+                                .header("x-gateway-group", v676_header_safe(&picked.gid))
+                                .header("x-gateway-account", v676_header_safe(&picked.acct_name))
                                 .body(Body::from(bytes))
                                 .unwrap_or_else(|_| v662_build_failed_response(wire));
                         }
@@ -3578,8 +3606,8 @@ pub async fn relay_any(
                         return Response::builder()
                             .status(StatusCode::OK)
                             .header("content-type", "application/json")
-                            .header("x-gateway-group", &picked.gid)
-                            .header("x-gateway-account", &picked.acct_name)
+                            .header("x-gateway-group", v676_header_safe(&picked.gid))
+                            .header("x-gateway-account", v676_header_safe(&picked.acct_name))
                             .body(Body::from(encoded.to_string()))
                             .unwrap_or_else(|_| v662_build_failed_response(wire));
                     }
@@ -3656,10 +3684,7 @@ pub async fn relay_any(
                 None
             };
 
-            let v665_force_stream_here = !stream
-                && v665_force_stream_acct
-                    .as_ref()
-                    .is_some_and(|(gid, idx)| gid == &picked.gid && *idx == picked.acct_idx);
+            let v665_force_stream_here = !stream && v665_force_stream_mode;
             let upstream_stream = (stream && !use_pseudo_stream) || v665_force_stream_here;
             // v0.2.620：跨组兜底超时缺省回落抽离为纯函数 v620_fallback_timeout_secs（逐位一致）。
             let timeout = v620_fallback_timeout_secs(g.cfg.fallback_timeout, upstream_stream);
@@ -3847,10 +3872,10 @@ pub async fn relay_any(
                     if v665_should_upgrade_nonstream_sse(
                         stream,
                         &detail,
-                        v665_force_stream_here,
+                        v665_force_stream_mode,
                     ) {
                         picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                        v665_force_stream_acct = Some((picked.gid.clone(), picked.acct_idx));
+                        v665_force_stream_mode = true;
                         tracing::warn!(
                             gid = %picked.gid, acct = %picked.acct_name, model = %picked.real_model,
                             "上游对非流式请求返回 SSE（data: 开头），改为流式解析重试并聚合"
@@ -4251,8 +4276,8 @@ pub async fn relay_any(
                             .status(StatusCode::OK)
                             .header("content-type", "text/event-stream")
                             .header("cache-control", "no-cache")
-                            .header("x-gateway-group", &picked.gid)
-                            .header("x-gateway-account", &picked.acct_name)
+                            .header("x-gateway-group", v676_header_safe(&picked.gid))
+                            .header("x-gateway-account", v676_header_safe(&picked.acct_name))
                             .header("x-gateway-pseudo-stream", "1")
                             .body(Body::from(bytes))
                             .unwrap_or_else(|_| v662_build_failed_response(wire));
@@ -4280,8 +4305,8 @@ pub async fn relay_any(
                     return Response::builder()
                         .status(status)
                         .header("content-type", "application/json")
-                        .header("x-gateway-group", &picked.gid)
-                        .header("x-gateway-account", &picked.acct_name)
+                        .header("x-gateway-group", v676_header_safe(&picked.gid))
+                        .header("x-gateway-account", v676_header_safe(&picked.acct_name))
                         .body(Body::from(final_bytes))
                         .unwrap_or_else(|_| v662_build_failed_response(wire));
                 }
@@ -4423,8 +4448,8 @@ pub async fn relay_any(
                                 return Response::builder()
                                     .status(StatusCode::OK)
                                     .header("content-type", "application/json")
-                                    .header("x-gateway-group", &picked.gid)
-                                    .header("x-gateway-account", &picked.acct_name)
+                                    .header("x-gateway-group", v676_header_safe(&picked.gid))
+                                    .header("x-gateway-account", v676_header_safe(&picked.acct_name))
                                     .body(Body::from(encoded.to_string()))
                                     .unwrap_or_else(|_| v662_build_failed_response(wire));
                             }
@@ -4508,8 +4533,8 @@ pub async fn relay_any(
                                 .header("content-type", "text/event-stream")
                                 .header("cache-control", "no-cache")
                                 .header("x-accel-buffering", "no")
-                                .header("x-gateway-group", &picked.gid)
-                                .header("x-gateway-account", &picked.acct_name)
+                                .header("x-gateway-group", v676_header_safe(&picked.gid))
+                                .header("x-gateway-account", v676_header_safe(&picked.acct_name))
                                 .body(body_stream)
                                 .unwrap_or_else(|_| v662_build_failed_response(wire));
                         }
@@ -4652,7 +4677,8 @@ pub async fn relay_any(
         };
         ctx.state.note_http_result(false);
         ctx.hist.record_final_fail(&ctxp.model);
-        let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
+        // v0.2.676：失败详情去重（保留首次出现顺序），避免同一句 picker 提示重复 6 遍。
+        let detail = v676_unique_attempts(&attempts, 6);
         if !pushed_call {
             let total_ms = t_req.elapsed().as_millis() as u64;
             crate::callhist::push(ctx, gw_runtime::state::CallRecord {
@@ -5142,7 +5168,7 @@ async fn relay_passthrough_core(
                     return Response::builder()
                         .status(st)
                         .header("content-type", ctype)
-                        .header("x-gateway-group", &picked.gid)
+                        .header("x-gateway-group", v676_header_safe(&picked.gid))
                         .body(Body::from(body))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
@@ -8987,5 +9013,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v676_header_safe_and_unique_attempts() {
+        use super::{v676_header_safe, v676_unique_attempts};
+        assert_eq!(v676_header_safe("g1"), "g1");
+        assert_eq!(v676_header_safe("DSG66665 两块钱的"), "DSG66665 ????" );
+        assert_eq!(v676_header_safe("a\tb"), "a?b");
+        let a = vec!["x".to_string(), "y".to_string(), "x".to_string(), "z".to_string()];
+        assert_eq!(v676_unique_attempts(&a, 6), "x | y | z");
+        assert_eq!(v676_unique_attempts(&a, 2), "x | y");
+        assert_eq!(v676_unique_attempts(&[], 6), "");
     }
 }

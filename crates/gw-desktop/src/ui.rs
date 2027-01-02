@@ -4196,14 +4196,39 @@ fn fmt_lat(ms: i64) -> String {
     }
 }
 
-/// 金额千分位格式化（保留 2 位小数）
-fn fmt_money(v: f64) -> String {
+/// v0.2.676：金额千分位格式化（纯逻辑）—— 常规有限且 |v| < 2^63 的值沿用旧版 `fmt_money`
+/// 逐字输出（1234.56 → 「1,234.56」、-12.5 → 「-12.50」、0.999 → 「1.00」、-0.0 → 「0.00」）；
+/// 非有限（NaN / ±∞）或 |v| ≥ 2^63（旧版 floor 饱和到 i64::MAX 后 `whole + 1` 溢出 panic，
+/// 负数 / 超大值经 group_num 溢出）时统一返回占位「—」，与 v594_cny_txt 非有限口径一致。
+/// `plus=true` 时正数前补「+」（对应「今日入账」KPI），负值仍为「-」，退化占位不加前缀。
+pub fn v676_fmt_money_signed(v: f64, plus: bool) -> String {
+    const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if !v.is_finite() || v.abs() >= I64_LIMIT {
+        return "—".to_string();
+    }
     let neg = v < 0.0;
     let a = v.abs();
     let whole = a.floor() as i64;
     let frac = ((a - whole as f64) * 100.0).round() as i64;
     let (whole, frac) = if frac >= 100 { (whole + 1, 0) } else { (whole, frac) };
-    format!("{}{}.{:02}", if neg { "-" } else { "" }, group_num(whole), frac)
+    let sign = if neg {
+        "-"
+    } else if plus {
+        "+"
+    } else {
+        ""
+    };
+    format!("{sign}{}.{:02}", group_num(whole), frac)
+}
+
+/// v0.2.676：无前缀金额格式化（纯逻辑），供 `fmt_money` 及单测直接调用。
+pub fn v676_fmt_money(v: f64) -> String {
+    v676_fmt_money_signed(v, false)
+}
+
+/// 金额千分位格式化（保留 2 位小数）
+fn fmt_money(v: f64) -> String {
+    v676_fmt_money(v)
 }
 
 /// v0.2.560：规格行值列预算（行宽 × 66% 与 行宽 − 键宽 − 10 取小，下限 0）；非有限输入归 0。
@@ -6065,9 +6090,12 @@ fn ago(ts: i64) -> String {
     }
 }
 
-fn group_num(n: i64) -> String {
+/// v0.2.676：整数千分位格式化（i64 全域安全）—— 常规值沿用旧版 `group_num` 逐字输出；
+/// 旧版 `n.abs()` 对 i64::MIN 会溢出 panic（debug）/ 错显（release），改用 `unsigned_abs()`
+/// 后正确输出「-9,223,372,036,854,775,808」，其余输入逐字不变。
+pub fn v676_group_num(n: i64) -> String {
     let neg = n < 0;
-    let s = n.abs().to_string();
+    let s = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
         if i > 0 && (s.len() - i).is_multiple_of(3) {
@@ -6080,6 +6108,10 @@ fn group_num(n: i64) -> String {
     } else {
         out
     }
+}
+
+fn group_num(n: i64) -> String {
+    v676_group_num(n)
 }
 
 /// v0.2.553：模型芯片流式换行 —— 按每枚实测宽度与可用行宽把下标分到各行（放不下即换行；单枚超宽独占一行）。
@@ -10097,7 +10129,8 @@ impl NativeApp {
             let ck_today = jf(&ck, "today_in");
             let ck_today_tint = if ck_today > 0.0 { col.ok() } else { col.muted };
             // v0.2.534：未加载时今日入账主数字显示「—」、副标题标加载中，不再显示「+¥0.00 · 普通余额 ¥0.00」假读数（已加载零值口径不变）。
-            let ck2_val = if ck.is_null() { "—".to_string() } else { format!("+{}", fmt_money(ck_today)) };
+            // v0.2.676：今日入账走 v676_fmt_money_signed（常规 +金额 不变；非有限 / 超 i64 范围回退「—」且不拼 +）。
+            let ck2_val = if ck.is_null() { "—".to_string() } else { v676_fmt_money_signed(ck_today, true) };
             let ck2_sub = if ck.is_null() {
                 "签到快照加载中…".to_string()
             } else {
@@ -14701,16 +14734,39 @@ pub fn v675_usage_kpi_subs(ut: &Value, ck: &Value) -> [&'static str; 5] {
     [bal, "缺失字段按 0 显示", calls, checked, today]
 }
 
-/// v0.2.675：「签到与使用统计」卡调用历史耗时文本（纯逻辑）——
-/// `ms` 字段存在且为数值时沿用旧版 `format!("{} ms", group_num(ms))` 逐字一致（0 → 「0 ms」）；
-/// 缺失 / null / 非数值时显示「— ms」，不再把缺失耗时伪装成「0 ms」。
-pub fn v675_usage_recent_ms(row: &Value) -> String {
-    let numeric = matches!(row.get("ms"), Some(v) if !v.is_null() && v.as_f64().is_some());
-    if numeric {
+/// v0.2.676：调用历史耗时文本边界加固（纯逻辑）—— 数值字段在 i64 可表示范围内沿用 v0.2.675 口径
+/// （0 → 「0 ms」、-5 → 「-5 ms」、12.9 → 「12 ms」、1234 → 「1,234 ms」）；
+/// 超出 i64 范围（±1e30、u64 > i64::MAX、f64 ≥ 2^63）时旧版 jint 会饱和到 i64::MAX / i64::MIN
+/// 误显 9.2e18 级读数，现与缺失 / null / 非数值统一显示「— ms」。
+pub fn v676_usage_recent_ms(row: &Value) -> String {
+    const MIN_F: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_F: f64 = 9_223_372_036_854_775_808.0;
+    let in_range = match row.get("ms") {
+        Some(Value::Number(n)) => {
+            if n.as_i64().is_some() {
+                true
+            } else if n.as_u64().is_some() {
+                // u64 且 as_i64 为 None：超出 i64 上界。
+                false
+            } else {
+                n.as_f64().map(|f| f.is_finite() && f >= MIN_F && f < MAX_F).unwrap_or(false)
+            }
+        }
+        _ => false,
+    };
+    if in_range {
         format!("{} ms", group_num(jint(row, "ms")))
     } else {
         "— ms".to_string()
     }
+}
+
+/// v0.2.675：「签到与使用统计」卡调用历史耗时文本（纯逻辑）——
+/// `ms` 字段存在且为数值时沿用旧版 `format!("{} ms", group_num(ms))` 逐字一致（0 → 「0 ms」）；
+/// 缺失 / null / 非数值时显示「— ms」，不再把缺失耗时伪装成「0 ms」。
+/// v0.2.676：内部委托 v676_usage_recent_ms 增加超出 i64 范围的退化防护。
+pub fn v675_usage_recent_ms(row: &Value) -> String {
+    v676_usage_recent_ms(row)
 }
 
 #[cfg(test)]

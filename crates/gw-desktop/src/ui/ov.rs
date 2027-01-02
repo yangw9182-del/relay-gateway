@@ -92,14 +92,23 @@ fn ov_defer_force_calls(need_calls: bool, poll: bool, calls_inflight: bool) -> b
 
 /// v0.2.674：待补刷标记在「已无消费模块」时可清除；但若仍有写操作在途则先保留 ——
 /// 用户写操作途中临时移除、随后又勾回调用卡片时，写完成后仍能补拉一次最新调用流水，而不是等 TTL。
-fn ov_should_clear_post_pending(need_calls: bool, write_inflight: bool) -> bool {
-    !need_calls && !write_inflight
+/// v0.2.676：若还有 `ov_calls` GET 在途（可能是写完成前的旧快照）也暂缓清除：等该响应返回唤醒下一帧后，
+/// 卡片仍移除则清除，卡片已勾回则立即强制补拉，避免写前旧响应落在新 stats 之后被误当成新鲜快照。
+fn ov_should_clear_post_pending(need_calls: bool, write_inflight: bool, calls_inflight: bool) -> bool {
+    !need_calls && !write_inflight && !calls_inflight
 }
 
 /// v0.2.675：写操作仍在途时刷新按钮已投递的 `ov_calls` GET 可能是写完成前的旧快照；
 /// 即使本次强制请求成功发出也要重新记上待补刷标记，等写操作完成后再补拉一次最新流水。
 fn ov_force_requeues_during_write(force_issued: bool, write_inflight: bool) -> bool {
     force_issued && write_inflight
+}
+
+/// v0.2.676：帧内登记待补刷标记的纯条件 —— 本页刚投递了写操作，或观察到任意写操作仍在途
+/// （顶栏 / 命令面板 / 托盘等直接投递的写操作不经过 out.posts，v670 的 `!posts.is_empty()` 覆盖不到）；
+/// 写完成且无消费模块 / 无在途 `ov_calls` GET 时仍由 ov_should_clear_post_pending 回收，不残留。
+fn ov_should_mark_post_pending(posts_dispatched: bool, write_inflight: bool) -> bool {
+    posts_dispatched || write_inflight
 }
 
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
@@ -1315,10 +1324,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         ctx.copy_text(t);
     }
     let posts = std::mem::take(&mut out.posts);
-    if !posts.is_empty() {
-        // v0.2.670：记录待补刷标记；等写操作完成（ui.rs 处理 Done 并入队 after 刷新）后再补拉 ov_calls。
-        post_pending = true;
-    }
+    let posts_dispatched = !posts.is_empty();
     for (path, body, toast) in posts {
         // v0.2.666：附带 "ov_calls"（B 将 ov_calls 纳入 ui.rs::wants() 后，写操作完成会自动强刷首页调用流水；未纳入时 ui.rs 安全忽略）。
         app.api.post(path, body, Some(toast), vec!["stats", "series", "view", "ov_calls"]);
@@ -1329,6 +1335,12 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         .inflight
         .keys()
         .any(|k| ov_is_write_inflight_key(k));
+    // v0.2.670：记录待补刷标记；等写操作完成（ui.rs 处理 Done 并入队 after 刷新）后再补拉 ov_calls。
+    // v0.2.676：本页 out.posts 之外的任意在途写操作（顶栏 / 命令面板 / 托盘直接投递）同样登记，
+    // 写完成后立即补拉一次最新调用流水，不必等 5s / 15s TTL。
+    if ov_should_mark_post_pending(posts_dispatched, write_inflight) {
+        post_pending = true;
+    }
     if let Some(m) = out.new_min {
         app.series_min = m;
         app.fail_at.remove("series");
@@ -1365,7 +1377,9 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         app.fail_at.remove(OV_CALLS_KEY);
         app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
         post_pending = false;
-    } else if post_pending && ov_should_clear_post_pending(ov_need_calls, write_inflight) {
+    } else if post_pending
+        && ov_should_clear_post_pending(ov_need_calls, write_inflight, calls_inflight)
+    {
         post_pending = false;
     }
     if post_pending {
@@ -1914,19 +1928,22 @@ mod tests {
     #[test]
     fn v674_ov_pending_survives_card_removed_during_write() {
         // v0.2.674：写操作在途时即使用户暂时移除调用卡片（need_calls=false）也保留待补刷标记。
-        assert!(!ov_should_clear_post_pending(false, true));
+        assert!(!ov_should_clear_post_pending(false, true, false));
         // 写完成且仍无消费模块：与旧版一致清除标记，不残留。
-        assert!(ov_should_clear_post_pending(false, false));
+        assert!(ov_should_clear_post_pending(false, false, false));
         // 有消费模块时永远不清除，交给补刷逻辑统一拉取后清除。
-        assert!(!ov_should_clear_post_pending(true, false));
-        assert!(!ov_should_clear_post_pending(true, true));
+        assert!(!ov_should_clear_post_pending(true, false, false));
+        assert!(!ov_should_clear_post_pending(true, true, false));
+        // v0.2.676：仍有 ov_calls GET 在途时暂缓清除，等响应返回唤醒下一帧再判定。
+        assert!(!ov_should_clear_post_pending(false, false, true));
+        assert!(!ov_should_clear_post_pending(false, true, true));
         // 端到端组合：写中移除 → 保留；写完成前勾回 → 立即补刷一次并清除。
-        let pending_after_removed = !ov_should_clear_post_pending(false, true);
+        let pending_after_removed = !ov_should_clear_post_pending(false, true, false);
         assert!(pending_after_removed);
         let ready = ov_should_refresh_calls_after_post(pending_after_removed, true, true, false);
         assert!(ov_should_issue_calls_refresh(ready, false));
         // 若写完成后卡片仍未勾回，则清除标记，之后勾回走常规 TTL 轮询即可。
-        assert!(ov_should_clear_post_pending(false, false));
+        assert!(ov_should_clear_post_pending(false, false, false));
         assert!(ov_should_poll_calls(true, true, false));
     }
 
@@ -1961,9 +1978,43 @@ mod tests {
             ov_should_refresh_calls_after_post(requeued, true, false, false),
             false
         ));
-        assert!(!ov_should_clear_post_pending(true, false));
+        assert!(!ov_should_clear_post_pending(true, false, false));
         // 写完成后卡片已被移除且无写操作在途：清除标记，之后勾回走常规轮询。
-        assert!(ov_should_clear_post_pending(false, false));
+        assert!(ov_should_clear_post_pending(false, false, false));
+        assert!(ov_should_poll_calls(true, true, false));
+    }
+
+    #[test]
+    fn v676_ov_pending_covers_external_writes_and_waits_for_inflight_calls() {
+        // v0.2.676：任何在途写操作（顶栏 / 命令面板 / 托盘直接投递）都登记待补刷，本页未投递 posts 也一样。
+        assert!(ov_should_mark_post_pending(false, true));
+        assert!(ov_should_mark_post_pending(true, false));
+        assert!(ov_should_mark_post_pending(true, true));
+        // 无写操作且本页未投递：不无端置位。
+        assert!(!ov_should_mark_post_pending(false, false));
+        // 外部写操作在途 → 登记后写未完成前不补刷、常规轮询也让位；写完成后立即补拉一次并清除。
+        let pending = ov_should_mark_post_pending(false, true);
+        assert!(!ov_should_refresh_calls_after_post(pending, true, true, true));
+        assert!(!ov_should_poll_calls(true, true, pending));
+        let ready = ov_should_refresh_calls_after_post(pending, true, true, false);
+        assert!(ov_should_issue_calls_refresh(ready, false));
+        // 隐藏 / 最小化期间写完成：有消费模块时不提前清除，恢复可见后再补拉。
+        assert!(!ov_should_clear_post_pending(true, false, false));
+        assert!(!ov_should_issue_calls_refresh(
+            ov_should_refresh_calls_after_post(pending, true, false, false),
+            false
+        ));
+        // 写前旧 ov_calls GET 仍在飞且卡片已被移除：不提前清除标记（v0.2.676 新条件）。
+        assert!(!ov_should_clear_post_pending(false, false, true));
+        // 旧 GET 返回后（calls_inflight=false）：卡片仍移除 → 清除；卡片已勾回 → 强制补拉一次。
+        assert!(ov_should_clear_post_pending(false, false, false));
+        let ready_again = ov_should_refresh_calls_after_post(pending, true, true, false);
+        assert!(!ov_should_issue_calls_refresh(ready_again, true));
+        assert!(ov_should_issue_calls_refresh(ready_again, false));
+        // 写操作本身仍在途时，即使没有在途 GET 也不清除。
+        assert!(!ov_should_clear_post_pending(false, true, false));
+        // 端到端：外部写完成 → 立即强制补拉并清标记 → 常规轮询恢复。
+        assert!(ov_should_issue_calls_refresh(ready_again, false));
         assert!(ov_should_poll_calls(true, true, false));
     }
 }
