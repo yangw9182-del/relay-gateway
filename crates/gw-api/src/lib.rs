@@ -89,6 +89,10 @@ pub fn router(ctx: Ctx) -> Router {
             "/settings/automation",
             get(admin::get_automation_settings).post(admin::set_automation_settings),
         )
+        .route(
+            "/settings/intercept_errors",
+            get(admin::get_intercept_errors).post(admin::set_intercept_errors),
+        )
         .route("/keys", get(admin::keys_list))
         .route("/keys/new", post(admin::create_key))
         .route("/keys/{id}/toggle", post(admin::toggle_key))

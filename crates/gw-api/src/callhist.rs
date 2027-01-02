@@ -1147,6 +1147,288 @@ pub fn record_call(
     store.record(rec, provider, cost);
 }
 
+/// v0.2.678：调用通道拆分：网关直连（8787 / 普通组）与反代（订阅池）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallChannel {
+    Gateway,
+    Relay,
+}
+
+/// v0.2.678：按记录 `gid` / `provider` 归类调用通道（纯函数）。
+///
+/// 订阅池反代记录在 `callhist::push` 写入时 `gid=provider id` 且 `provider=provider id`；
+/// 任一字段（trim 后、ASCII 忽略大小写）命中 `ALL_PROVIDERS` 即视为 `Relay`，其余归
+/// `Gateway`（8787 网关直连）。空串 / 非 provider 原样归网关，不 panic、无算术溢出。
+pub(crate) fn v678_call_channel(gid: &str, provider: &str) -> CallChannel {
+    let is_provider = |raw: &str| {
+        let t = raw.trim();
+        !t.is_empty()
+            && gw_runtime::subscriptions::ALL_PROVIDERS
+                .iter()
+                .any(|p| t.eq_ignore_ascii_case(p))
+    };
+    if is_provider(gid) || is_provider(provider) {
+        CallChannel::Relay
+    } else {
+        CallChannel::Gateway
+    }
+}
+
+/// v0.2.678：单通道今日调用累计（整数累加，最后统一舍入，避免浮点累积误差）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CallChannelAcc {
+    pub attempts: u64,
+    pub ok: u64,
+    pub fail: u64,
+    pub ms_sum: u128,
+    pub ok_ms_sum: u128,
+    pub ttft_stream_ms_sum: u128,
+    pub ttft_stream_n: u64,
+}
+
+impl CallChannelAcc {
+    fn add_one(&mut self, ok: bool, ms: u64, stream: bool, ttft_ms: u64) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.ms_sum = self.ms_sum.saturating_add(ms as u128);
+        if ok {
+            self.ok = self.ok.saturating_add(1);
+            self.ok_ms_sum = self.ok_ms_sum.saturating_add(ms as u128);
+            // 与 `/api/calls` summary 的 `ttft_stream_avg_ms` 同口径：
+            // 只统计成功、流式、ttft_ms>0 的样本。
+            if stream && ttft_ms > 0 {
+                self.ttft_stream_ms_sum =
+                    self.ttft_stream_ms_sum.saturating_add(ttft_ms as u128);
+                self.ttft_stream_n = self.ttft_stream_n.saturating_add(1);
+            }
+        } else {
+            self.fail = self.fail.saturating_add(1);
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.attempts = self.attempts.saturating_add(other.attempts);
+        self.ok = self.ok.saturating_add(other.ok);
+        self.fail = self.fail.saturating_add(other.fail);
+        self.ms_sum = self.ms_sum.saturating_add(other.ms_sum);
+        self.ok_ms_sum = self.ok_ms_sum.saturating_add(other.ok_ms_sum);
+        self.ttft_stream_ms_sum = self
+            .ttft_stream_ms_sum
+            .saturating_add(other.ttft_stream_ms_sum);
+        self.ttft_stream_n = self.ttft_stream_n.saturating_add(other.ttft_stream_n);
+    }
+}
+
+/// v0.2.678：今日调用双通道累计（gateway/8787 与 relay 分池，不混算）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TodayCallAcc {
+    pub gateway: CallChannelAcc,
+    pub relay: CallChannelAcc,
+}
+
+impl TodayCallAcc {
+    /// 加入一条调用记录；通道由 `v678_call_channel` 判定。
+    pub(crate) fn add_record(
+        &mut self,
+        gid: &str,
+        provider: &str,
+        ok: bool,
+        ms: u64,
+        stream: bool,
+        ttft_ms: u64,
+    ) {
+        match v678_call_channel(gid, provider) {
+            CallChannel::Gateway => self.gateway.add_one(ok, ms, stream, ttft_ms),
+            CallChannel::Relay => self.relay.add_one(ok, ms, stream, ttft_ms),
+        }
+    }
+
+    /// 两通道合并合计（只用于 `total` 展示，不反向污染 gateway/relay 字段）。
+    pub(crate) fn total(&self) -> CallChannelAcc {
+        let mut all = self.gateway.clone();
+        all.merge_from(&self.relay);
+        all
+    }
+
+    /// 输出今日调用统计 JSON：`gateway` / `gateway_8787` 与 `relay` / `total` 分字段。
+    pub(crate) fn to_json(
+        &self,
+        date: &str,
+        day_start_ms: u64,
+        now_ms: u64,
+        source: &str,
+    ) -> Value {
+        let elapsed_secs = now_ms.saturating_sub(day_start_ms) / 1000;
+        let total = self.total();
+        let gateway =
+            v678_channel_call_json("gateway", "gateway_8787", &self.gateway, elapsed_secs);
+        let relay = v678_channel_call_json("relay", "relay", &self.relay, elapsed_secs);
+        let all = v678_channel_call_json("all", "all", &total, elapsed_secs);
+        json!({
+            "date": date,
+            "day_start_ms": day_start_ms,
+            "generated_ms": now_ms,
+            "elapsed_secs": elapsed_secs,
+            "source": source,
+            "gateway": gateway.clone(),
+            "gateway_8787": gateway,
+            "relay": relay.clone(),
+            "total": all.clone(),
+            "all": all,
+        })
+    }
+}
+
+/// v0.2.678：求和均值保留 1 位小数；分母 0 或非有限结果回落 0.0。
+pub(crate) fn v678_avg_1dp(sum: u128, n: u64) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let v = ((sum as f64) / (n as f64) * 10.0).round() / 10.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.678：速率换算 `count * window_secs / elapsed_secs`，保留 2 位小数；
+/// 已过秒数或窗口为 0 时回落 0.0，非有限结果回落 0.0。
+pub(crate) fn v678_rate_per(count: u64, elapsed_secs: u64, window_secs: u64) -> f64 {
+    if elapsed_secs == 0 || window_secs == 0 {
+        return 0.0;
+    }
+    let v = ((count as f64) * (window_secs as f64) / (elapsed_secs as f64) * 100.0).round()
+        / 100.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v0.2.678：单通道调用统计 JSON（`calls`/`attempts` 别名并存，命名与既有调用历史一致）。
+pub(crate) fn v678_channel_call_json(
+    scope: &str,
+    label: &str,
+    acc: &CallChannelAcc,
+    elapsed_secs: u64,
+) -> Value {
+    json!({
+        "scope": scope,
+        "label": label,
+        "calls": acc.attempts,
+        "attempts": acc.attempts,
+        "ok": acc.ok,
+        "fail": acc.fail,
+        "success_pct": crate::history::RouteMetric::pct(acc.ok, acc.attempts),
+        "fail_pct": crate::history::RouteMetric::pct(acc.fail, acc.attempts),
+        "avg_ms": v678_avg_1dp(acc.ms_sum, acc.attempts),
+        "ok_avg_ms": v678_avg_1dp(acc.ok_ms_sum, acc.ok),
+        "ttft_avg_ms": v678_avg_1dp(acc.ttft_stream_ms_sum, acc.ttft_stream_n),
+        "ttft_stream_n": acc.ttft_stream_n,
+        "req_per_min": v678_rate_per(acc.attempts, elapsed_secs, 60),
+        "qps": v678_rate_per(acc.attempts, elapsed_secs, 1),
+        "elapsed_secs": elapsed_secs,
+    })
+}
+
+type TodayCallCacheEntry = (String, i64, u64, TodayCallAcc);
+
+fn v678_today_cache() -> &'static std::sync::Mutex<Option<TodayCallCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<TodayCallCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// v0.2.678：只读查询 `call_history.db` 今日记录并按通道累计（2 秒微缓存）。
+///
+/// 旧库缺 `stream` / `ttft_ms` / `provider` 列时逐级降级到最少列，保证不因缺列整块为空。
+pub(crate) fn today_call_acc_from_db(
+    db_path: &Path,
+    since_ms: i64,
+    now_ms: u64,
+) -> Option<TodayCallAcc> {
+    let key_path = db_path.to_string_lossy().into_owned();
+    let bucket = now_ms / 2000;
+    if let Ok(g) = v678_today_cache().lock() {
+        if let Some((p, s, b, acc)) = g.as_ref() {
+            if *p == key_path && *s == since_ms && *b == bucket {
+                return Some(acc.clone());
+            }
+        }
+    }
+    let acc = v678_read_today_call_acc(db_path, since_ms)?;
+    if let Ok(mut g) = v678_today_cache().lock() {
+        *g = Some((key_path, since_ms, bucket, acc.clone()));
+    }
+    Some(acc)
+}
+
+fn v678_read_today_call_acc(db_path: &Path, since_ms: i64) -> Option<TodayCallAcc> {
+    let conn = open_ro(db_path).ok()?;
+    let since = since_ms.max(0);
+    let mut acc = TodayCallAcc::default();
+    // 首选完整列（stream/ttft_ms 决定 ttft 口径）。
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ts,gid,provider,ok,ms,stream,ttft_ms FROM call_history WHERE ts >= ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map([since], |r| {
+            Ok((
+                r.get::<_, i64>(0).unwrap_or(0),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, i64>(3).unwrap_or(0),
+                r.get::<_, i64>(4).unwrap_or(0),
+                r.get::<_, i64>(5).unwrap_or(0),
+                r.get::<_, i64>(6).unwrap_or(0),
+            ))
+        }) {
+            for (ts, gid, provider, ok, ms, stream, ttft) in rows.flatten() {
+                if ts < since {
+                    continue;
+                }
+                acc.add_record(
+                    &gid,
+                    &provider,
+                    ok != 0,
+                    if ms > 0 { ms as u64 } else { 0 },
+                    stream != 0,
+                    if ttft > 0 { ttft as u64 } else { 0 },
+                );
+            }
+            return Some(acc);
+        }
+    }
+    // 旧库兜底：仅按 ts/gid/ok/ms 聚合（无 provider 时仍可按 gid 归属反代）。
+    let mut stmt = conn
+        .prepare("SELECT ts,gid,ok,ms FROM call_history WHERE ts >= ?1")
+        .ok()?;
+    let rows = stmt
+        .query_map([since], |r| {
+            Ok((
+                r.get::<_, i64>(0).unwrap_or(0),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, i64>(2).unwrap_or(0),
+                r.get::<_, i64>(3).unwrap_or(0),
+            ))
+        })
+        .ok()?;
+    for (ts, gid, ok, ms) in rows.flatten() {
+        if ts < since {
+            continue;
+        }
+        acc.add_record(
+            &gid,
+            "",
+            ok != 0,
+            if ms > 0 { ms as u64 } else { 0 },
+            false,
+            0,
+        );
+    }
+    Some(acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2458,6 +2740,216 @@ mod tests {
         let csv = store.export_csv(&CallHistQuery::default());
         assert!(csv.contains("legacyg"), "{csv}");
         store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod v678_tests {
+    use super::{
+        today_call_acc_from_db, v678_avg_1dp, v678_call_channel, v678_rate_per, CallChannel,
+        TodayCallAcc,
+    };
+
+    #[test]
+    fn v678_call_channel_splits_gateway_and_relay() {
+        // 订阅池 provider 命中（含大小写/空白）归 relay。
+        for p in [
+            "workbuddy",
+            "workbuddy_intl",
+            "trae",
+            "codex",
+            "copilot",
+            "gemini",
+            "claude",
+            "qoder",
+            "codearts",
+            "doubao",
+            " TRAE ",
+            "Claude",
+        ] {
+            assert_eq!(v678_call_channel(p, ""), CallChannel::Relay, "gid={p}");
+            assert_eq!(v678_call_channel("", p), CallChannel::Relay, "provider={p}");
+            assert_eq!(v678_call_channel("g1", p), CallChannel::Relay, "provider={p}");
+        }
+        // 普通网关组 / 空串归 gateway。
+        for (gid, provider) in [
+            ("sensenova", "api.openai.com"),
+            ("hms_100milionseek", "openai.example.com"),
+            ("", ""),
+            ("  ", "  "),
+            ("trae2", "not-a-provider"),
+        ] {
+            assert_eq!(
+                v678_call_channel(gid, provider),
+                CallChannel::Gateway,
+                "gid={gid} provider={provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn v678_accumulation_keeps_channels_separate_and_saturates() {
+        let mut acc = TodayCallAcc::default();
+        // gateway：一条成功流式（ttft=200）+ 一条失败（ttft 不计）
+        acc.add_record("sensenova", "api.example.com", true, 1000, true, 200);
+        acc.add_record("sensenova", "api.example.com", false, 500, true, 100);
+        // relay：一条成功非流式（ttft 不计）
+        acc.add_record("trae", "trae", true, 300, false, 50);
+        acc.add_record("trae", "trae", true, 700, true, 0);
+
+        assert_eq!(acc.gateway.attempts, 2);
+        assert_eq!(acc.gateway.ok, 1);
+        assert_eq!(acc.gateway.fail, 1);
+        assert_eq!(acc.gateway.ms_sum, 1500);
+        assert_eq!(acc.gateway.ok_ms_sum, 1000);
+        assert_eq!(acc.gateway.ttft_stream_n, 1);
+        assert_eq!(acc.gateway.ttft_stream_ms_sum, 200);
+
+        assert_eq!(acc.relay.attempts, 2);
+        assert_eq!(acc.relay.ok, 2);
+        assert_eq!(acc.relay.fail, 0);
+        assert_eq!(acc.relay.ms_sum, 1000);
+        assert_eq!(acc.relay.ok_ms_sum, 1000);
+        assert_eq!(acc.relay.ttft_stream_n, 0);
+
+        let total = acc.total();
+        assert_eq!(total.attempts, 4);
+        assert_eq!(total.ok, 3);
+        assert_eq!(total.fail, 1);
+        assert_eq!(total.ms_sum, 2500);
+        assert_eq!(total.ttft_stream_n, 1);
+        // total 不污染两通道自身。
+        assert_eq!(acc.gateway.attempts, 2);
+        assert_eq!(acc.relay.attempts, 2);
+
+        // 极端累计不 panic、不回绕。
+        for _ in 0..4 {
+            acc.add_record("trae", "trae", true, u64::MAX, true, u64::MAX);
+        }
+        assert!(acc.relay.attempts >= 5);
+        assert!(acc.relay.ms_sum >= (u64::MAX as u128) * 4);
+        let _ = acc.total();
+    }
+
+    #[test]
+    fn v678_to_json_separates_fields_and_guards_zero_denominators() {
+        let acc = TodayCallAcc::default();
+        let v = acc.to_json("2027-01-02", 1_000_000, 1_000_000, "sqlite");
+        assert_eq!(v["source"], "sqlite");
+        assert_eq!(v["elapsed_secs"], 0);
+        assert_eq!(v["gateway"]["scope"], "gateway");
+        assert_eq!(v["gateway"]["label"], "gateway_8787");
+        assert_eq!(v["gateway_8787"]["calls"], 0);
+        assert_eq!(v["relay"]["scope"], "relay");
+        for ch in ["gateway", "relay", "total", "all"] {
+            assert_eq!(v[ch]["calls"], 0, "{ch}");
+            assert_eq!(v[ch]["success_pct"], 0.0, "{ch}");
+            assert_eq!(v[ch]["avg_ms"], 0.0, "{ch}");
+            assert_eq!(v[ch]["qps"], 0.0, "{ch}");
+            assert!(v[ch]["success_pct"].is_number(), "{ch}");
+        }
+
+        let mut acc = TodayCallAcc::default();
+        acc.add_record("g1", "api.example.com", true, 100, true, 40);
+        acc.add_record("g1", "api.example.com", false, 300, false, 0);
+        acc.add_record("g1", "api.example.com", true, 200, true, 0);
+        acc.add_record("gemini", "gemini", true, 600, true, 100);
+        // 60 秒已过：3 条 gateway / 60s = 3 rpm；1 条 relay。
+        let v = acc.to_json("2027-01-02", 0, 60_000, "sqlite");
+        assert_eq!(v["elapsed_secs"], 60);
+        assert_eq!(v["gateway"]["calls"], 3);
+        assert_eq!(v["gateway"]["ok"], 2);
+        assert_eq!(v["gateway"]["fail"], 1);
+        assert_eq!(v["gateway"]["success_pct"], 66.7);
+        assert_eq!(v["gateway"]["fail_pct"], 33.3);
+        assert_eq!(v["gateway"]["avg_ms"], 200.0);
+        assert_eq!(v["gateway"]["ok_avg_ms"], 150.0);
+        assert_eq!(v["gateway"]["ttft_avg_ms"], 40.0);
+        assert_eq!(v["gateway"]["ttft_stream_n"], 1);
+        assert_eq!(v["gateway"]["req_per_min"], 3.0);
+        assert_eq!(v["gateway"]["qps"], 0.05);
+        // relay 与 gateway 独立：只有 1 条且 100% 成功。
+        assert_eq!(v["relay"]["calls"], 1);
+        assert_eq!(v["relay"]["success_pct"], 100.0);
+        assert_eq!(v["relay"]["avg_ms"], 600.0);
+        assert_eq!(v["relay"]["ttft_avg_ms"], 100.0);
+        // total 正确合并两通道。
+        assert_eq!(v["total"]["calls"], 4);
+        assert_eq!(v["total"]["ok"], 3);
+        assert_eq!(v["total"]["fail"], 1);
+        assert_eq!(v["all"]["calls"], 4);
+
+        // 纯函数边界：分母 0、窗口 0、超大值。
+        assert_eq!(v678_avg_1dp(0, 0), 0.0);
+        assert_eq!(v678_avg_1dp(10, 2), 5.0);
+        assert_eq!(v678_avg_1dp(1, 3), 0.3);
+        assert_eq!(v678_rate_per(10, 0, 60), 0.0);
+        assert_eq!(v678_rate_per(10, 60, 0), 0.0);
+        assert_eq!(v678_rate_per(10, 30, 60), 20.0);
+        assert!(v678_rate_per(u64::MAX, 1, u64::MAX).is_finite());
+    }
+
+    #[test]
+    fn v678_today_acc_from_db_filters_by_day_and_falls_back_on_legacy_schema() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gwcallhist_678_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("call_history.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE call_history (
+                    ts INTEGER NOT NULL, gid TEXT NOT NULL, provider TEXT NOT NULL,
+                    ok INTEGER NOT NULL, ms INTEGER NOT NULL, stream INTEGER NOT NULL,
+                    ttft_ms INTEGER NOT NULL
+                );
+                INSERT INTO call_history VALUES (1000,'sensenova','api.example.com',1,100,1,20);
+                INSERT INTO call_history VALUES (2000,'trae','trae',0,50,1,10);
+                INSERT INTO call_history VALUES (2000,'trae','trae',1,150,1,30);
+                INSERT INTO call_history VALUES (999,'sensenova','api.example.com',1,999,1,99);",
+            )
+            .unwrap();
+        }
+        let acc = today_call_acc_from_db(&db, 1000, 200_000).unwrap();
+        assert_eq!(acc.gateway.attempts, 1);
+        assert_eq!(acc.gateway.ok, 1);
+        assert_eq!(acc.gateway.ms_sum, 100);
+        assert_eq!(acc.gateway.ttft_stream_n, 1);
+        assert_eq!(acc.relay.attempts, 2);
+        assert_eq!(acc.relay.ok, 1);
+        assert_eq!(acc.relay.fail, 1);
+        assert_eq!(acc.relay.ms_sum, 200);
+        assert_eq!(acc.relay.ttft_stream_n, 1);
+        // 同一 db/时间桶再查走缓存，结果一致。
+        let acc2 = today_call_acc_from_db(&db, 1000, 200_100).unwrap();
+        assert_eq!(acc, acc2);
+
+        // 旧库只有 ts/gid/ok/ms 也能读出，不缺整块。
+        let legacy = dir.join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&legacy).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE call_history (ts INTEGER, gid TEXT, ok INTEGER, ms INTEGER);
+                 INSERT INTO call_history VALUES (1000,'sensenova',1,100);
+                 INSERT INTO call_history VALUES (1000,'doubao',0,30);",
+            )
+            .unwrap();
+        }
+        let lacc = today_call_acc_from_db(&legacy, 1000, 200_000).unwrap();
+        assert_eq!(lacc.gateway.attempts, 1);
+        assert_eq!(lacc.gateway.ok, 1);
+        assert_eq!(lacc.relay.attempts, 1);
+        assert_eq!(lacc.relay.fail, 1);
+        // 文件不存在 → None（调用方回落热环）。
+        assert!(today_call_acc_from_db(&dir.join("missing.db"), 1000, 200_000).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

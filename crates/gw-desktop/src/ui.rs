@@ -114,6 +114,7 @@
 //! - v0.2.664：低风险纯重构（3 处，2027-01-02，第 168 轮）—— 调用历史窄宽表格截断 / OAuth 授权地址 tooltip 缓冲 / 空态近距落影深浅主题字面量抽为 v664_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 调用历史表模型名芯片截断字符数 `v664_hist_model_trunc_chars`：深色 30 / 浅色 30（usize：true → 30；false → 30），旧内联常量 `30`；② OAuth 授权地址截断字符数 `v664_oauth_url_trunc_chars`：深色 110 / 浅色 110（usize：true → 110；false → 110），旧内联常量 `110`；③ 空态卡近距落影 alpha 字节 `v664_empty_near_shadow_u8`：深色 24 / 浅色 11（u8：true → 24；false → 11），旧内联 `if dark { 24 } else { 11 }`。
 //! - v0.2.665：低风险纯重构（3 处，2027-01-02，第 169 轮）—— 顶栏搜索框 / 单行文本输入框 / 下拉弹层深浅主题字面量抽为 v665_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 顶栏搜索框悬停底面强调色淡染混比 `v665_search_fill_mix_f`：深色 0.10 / 浅色 0.05（to_bits：true → 0x3dcc_cccd；false → 0x3d4c_cccd），旧内联 `if dark { 0.10 } else { 0.05 }`；② 单行文本输入框按住态底面向墨色轻压混比 `v665_ti_prs_ink_mix_f`：深色 0.07 / 浅色 0.04（to_bits：true → 0x3d8f_5c29；false → 0x3d23_d70a），旧内联 `if dark { 0.07 } else { 0.04 }`；③ 下拉弹层远距柔影墨色 alpha 字节 `v665_dd_pop_far_shadow_u8`：深色 88 / 浅色 30（u8：true → 88；false → 30），旧内联 `if dark { 88 } else { 30 }`。三函数共用测试 `v665_ui_details_branches`（mod tests 末尾，新增 1 个测试：145 → 146）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.663：低风险纯重构（3 处，2027-01-02，第 167 轮）—— 弹窗 / 表格窄宽截断 / 空态光影深浅主题字面量抽为 v663_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 下拉弹层选中项淡染底强调色字节 `v663_dd_sel_soft_u8`：深色 52 / 浅色 34（u8：true → 52；false → 34），旧内联 `if dark { 52 } else { 34 }`；② 最近调用表模型名芯片截断字符数 `v663_calls_model_trunc_chars`：深色 36 / 浅色 36（usize：true → 36；false → 36），旧内联常量 `36`；③ 空态卡远距落影 alpha 字节 `v663_empty_far_shadow_u8`：深色 28 / 浅色 10（u8：true → 28；false → 10），旧内联 `if dark { 28 } else { 10 }`。三函数共用测试 `v663_ui_details_branches`（mod tests 末尾，新增 1 个 #[test]：143 → 144）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.678：页面组件补齐（第 182 轮，2027-01-02）—— 首页/概览：最近调用统计胶囊新增请求成功率 / 尝试成功率（SLA）/ 速率（请求/分），并在胶囊下方以独立一行并列展示「8787 网关 vs 反代」今日双口径统计（成/败/成功率/速率/均耗时，右侧固定「不混算」标注，tooltip 注明来源与独立口径）；签到概览副标题追加反代今日签到摘要（独立口径，不混入站点签到数字）；账号运维页新增账号实时表现摘要卡（冷却数 / 剩余秒数清单 / 商汤账号置顶 / 短冷却 2s 独立计时与数据驱动退避说明）；设置页新增错误拦截开关（后端提供 intercept_errors 时走设置接口，未提供时读取本地配置回退并明确标注，不写配置、不破坏其它设置保存）。新增纯函数 v678_* 与对应单测；沿用既有主题 / Id / tooltip / 布局，不新增常驻重绘。
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -834,6 +835,12 @@ impl NativeApp {
                 }
                 // v0.2.666：移除旧的 ("calls", "/api/calls?limit=60", 5.0) —— ov.rs 已用专属 `ov_calls` key 拉取，
                 // 避免与日志页共享 key 互相覆盖。
+                // v0.2.678：首页最近调用 / 签到概览补独立只读数据 `/api/checkin/usage`：
+                // `today_calls`（8787 网关 vs 反代今日调用分池统计）、`checkin_today.relay`（反代今日签到，
+                // 独立于站点签到概览）。
+                if d.has("calls") || d.has("checkinCal") {
+                    v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 15.0));
+                }
             }
             View::Logs => {
                 v.push(("logs_calls".into(), p, 4.0));
@@ -846,6 +853,14 @@ impl NativeApp {
             }
             View::Subscriptions => {
                 v.push(("checkin_usage".into(), "/api/checkin/usage".into(), 10.0));
+            }
+            View::Accounts => {
+                // v0.2.678：账号实时表现摘要用全量冷却账号清单（与当前页筛选解耦，最多 500 条）。
+                v.push((
+                    "accounts_cooled".into(),
+                    "/api/accounts?offset=0&limit=500&status=cooled".into(),
+                    15.0,
+                ));
             }
             View::Ecosystem => {
                 v.push(("https".into(), "/api/https".into(), 20.0));
@@ -7434,6 +7449,90 @@ impl NativeApp {
             });
             ui.add_space(6.0);
         }
+        // v0.2.678：账号实时表现摘要（独立紧凑模块）—— 冷却账号数 + 剩余秒数清单（数据存在时），
+        // 商汤（sensenova / 商汤）账号置顶；并给出与 8787 对齐的短冷却说明（2s 独立计时，
+        // 连续失败升级按数据开关指数退避措辞）。不改原 KPI / 筛选 / 表格语义。
+        {
+            let summary = data.get("summary").cloned().unwrap_or(Value::Null);
+            let loaded = !data.is_null();
+            let cooled_n = jint(&summary, "cooled").max(0);
+            let rows_now = jarr(&data, "data");
+            // v0.2.678：冷却清单优先取全量冷却账号缓存（accounts_cooled，account view 独立拉取），
+            // 缓存未就绪 / 为空时回退当前页账号行。
+            let cool_cache = self.cached("accounts_cooled").unwrap_or(Value::Null);
+            let cool_rows = jarr(&cool_cache, "data");
+            let using_all_cool = !cool_rows.is_empty();
+            let repeat_fail = rows_now
+                .iter()
+                .any(|a| jint(a, "cool_left_s") > 2 && jint(a, "fail") > jint(a, "ok"))
+                || (using_all_cool
+                    && cool_rows.iter().any(|a| {
+                        jint(a, "cool_left_s") > 2 && jint(a, "fail") > jint(a, "ok")
+                    }));
+            let list = v678_cool_list(if using_all_cool { cool_rows } else { rows_now });
+            let st_n = rows_now
+                .iter()
+                .filter(|a| v678_is_sensetime(jstr(a, "gid"), jstr(a, "group_name")))
+                .count();
+            card(ui, col, |ui| {
+                card_title(
+                    ui,
+                    col,
+                    "账号实时表现",
+                    &if loaded {
+                        format!(
+                            "冷却 {} 个 · 当前页 {} 个 · 本页商汤账号 {} 个",
+                            group_num(cooled_n),
+                            group_num(rows_now.len() as i64),
+                            group_num(st_n as i64)
+                        )
+                    } else {
+                        "账号列表加载中…".to_string()
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    pill_tip(
+                        ui,
+                        col,
+                        &format!("冷却中 {}", group_num(cooled_n)),
+                        if cooled_n > 0 { col.warn() } else { col.muted },
+                        "当前启用且处于冷却中的账号总数（/api/accounts summary.cooled）",
+                    );
+                    if !loaded {
+                        pill(ui, col, "剩余秒数加载中…", col.muted);
+                    } else if list.is_empty() {
+                        pill_tip(
+                            ui,
+                            col,
+                            "当前无冷却账号",
+                            col.muted,
+                            "全量冷却清单与当前页均无 cool_left_s > 0 的账号（若冷却总数 > 0，可稍后刷新或切换「冷却中」筛选查看）",
+                        );
+                    } else {
+                        let list_txt = v678_cool_list_text(&list);
+                        pill_tip(
+                            ui,
+                            col,
+                            &list_txt,
+                            col.info(),
+                            if using_all_cool {
+                                "冷却剩余秒数（商汤账号置顶；取全量冷却账号 /api/accounts?status=cooled 中 cool_left_s > 0 的账号，按剩余时间降序，最多展示 8 个）"
+                            } else {
+                                "冷却剩余秒数（商汤账号置顶；全量冷却清单加载中，先取当前页 cool_left_s > 0 的账号，按剩余时间降序，最多展示 8 个）"
+                            },
+                        );
+                    }
+                });
+                let note_txt = if loaded {
+                    v678_cooldown_note(cooled_n, repeat_fail)
+                } else {
+                    "短冷却：429 按账号独立计时 2s（对齐 8787）".to_string()
+                };
+                ui.label(RichText::new(note_txt).size(11.0).color(col.muted));
+            });
+            ui.add_space(8.0);
+        }
         let mut q = self.q_accounts.clone();
         let mut q_changed = false;
         let mut status = self.accounts_status;
@@ -7619,6 +7718,8 @@ impl NativeApp {
         );
         // v0.2.666：页面顶部「签到与使用统计」卡片。
         self.usage_stats_card(ui, col);
+        // v0.2.678：反代今日签到独立模块（与「站点签到概览」分开统计，不混入站点签到计数）。
+        self.subs_ck_today_card(ui, col);
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         if data.is_null() {
             empty_hint(ui, col, true, "暂无数据");
@@ -10087,6 +10188,54 @@ impl NativeApp {
                         }
                     });
             }
+        });
+        ui.add_space(8.0);
+    }
+
+    /// v0.2.678：反代今日签到模块 —— 数据取自 `/api/checkin/usage` 的 `checkin_today.relay`（兼容旧 `subs`，
+    /// random_checkin 今日记录），与站点签到（`/api/checkin/status`：sites / ok_today / failing）完全独立展示，不混合统计。
+    fn subs_ck_today_card(&self, ui: &mut Ui, col: &Colors) {
+        let cu = self.cached("checkin_usage").unwrap_or(Value::Null);
+        // v0.2.678：优先读取后端加性字段 checkin_today.relay（/api/checkin/usage），旧响应回退 subs 计数。
+        let rev = v678_rev_ck_summary(&cu);
+        let loaded = !cu.is_null() && rev.is_some();
+        let (_, ok, fail, risk, pending) = match rev {
+            Some((en, o, f, r, p)) => (en, o, f, r, p),
+            None => (0, 0, 0, 0, 0),
+        };
+        let date_txt = cu.get("date").and_then(|x| x.as_str()).unwrap_or("今日");
+        card(ui, col, |ui| {
+            card_title(
+                ui,
+                col,
+                "反代今日签到",
+                &if loaded {
+                    format!(
+                        "{} · 成功 {} · 失败 {} · 待签 {} · 与站点签到概览独立统计，不混合",
+                        date_txt,
+                        group_num(ok),
+                        group_num(fail),
+                        group_num(pending)
+                    )
+                } else {
+                    "反代签到数据加载中…（与站点签到概览独立统计）".to_string()
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                let val = |v: i64| if loaded { group_num(v) } else { "—".to_string() };
+                pill_tip(ui, col, &format!("成功 {}", val(ok)), col.ok(), "反代账号今日签到成功数（checkin_usage.checkin_today.relay.ok_today / subs.ok_today）");
+                pill_tip(ui, col, &format!("失败 {}", val(fail)), col.bad(), "反代账号今日签到失败数（checkin_usage.checkin_today.relay.failed_today / subs.failed_today）");
+                pill_tip(ui, col, &format!("待签 {}", val(pending)), if pending > 0 { col.warn() } else { col.muted }, "已启用反代账号中今日尚未签到的数量（后端 checkin_today.relay.pending；旧响应按 enabled − 成功 − 失败 − 风控 饱和推算）");
+                if risk > 0 {
+                    pill_tip(ui, col, &format!("风控跳过 {}", val(risk)), col.warn(), "今日因风控跳过签到的反代账号数（checkin_usage.checkin_today.relay.risk_today / subs.risk_today）");
+                }
+            });
+            ui.label(
+                RichText::new("口径说明：仅统计登录反代 / 订阅池账号今日签到（random_checkin），不计入站点签到概览的成功 / 失败 / 未签到")
+                    .size(11.0)
+                    .color(col.muted),
+            );
         });
         ui.add_space(8.0);
     }
@@ -12677,6 +12826,56 @@ impl NativeApp {
                         self.toast = Some(("设置加载中，暂不可切换隐私伪装".into(), Instant::now()));
                     }
                 }
+                // v0.2.678：错误拦截开关（对齐 8787 的终端错误拦截）。后端 settings 已下发 boolean
+                // `intercept_errors` 时走既有设置接口保存；尚未提供时仅在本帧本地临时显示，不发请求、
+                // 不影响同页其它设置保存，并在开关下方明确标注。
+                let intercept_be = settings.get("intercept_errors").map(|v| v.is_boolean()).unwrap_or(false);
+                let local_id = egui::Id::new("v678_intercept_errors_local");
+                let mut intercept = if intercept_be {
+                    jbool(&settings, "intercept_errors")
+                } else {
+                    let cur = ui.ctx().data(|d| d.get_temp::<bool>(local_id));
+                    match cur {
+                        Some(v) => v,
+                        None => {
+                            let v = v678_local_intercept(&self.config_path).unwrap_or(false);
+                            ui.ctx().data_mut(|d| d.insert_temp(local_id, v));
+                            v
+                        }
+                    }
+                };
+                if toggle_tip(
+                    ui,
+                    col,
+                    &mut intercept,
+                    "拦截错误（错误响应拦截）",
+                    "拦截错误：命中终端错误时返回中性错误响应（429/401/402/422/503），对齐 8787；后端未提供 intercept_errors 字段时读取本地配置 / 临时本地状态，不写配置、不影响其它设置保存",
+                ) {
+                    if settings_loaded {
+                        if intercept_be {
+                            ops.push((
+                                "/api/settings/intercept_errors".into(),
+                                Some(json!({"on": intercept})),
+                                if intercept { "已开启错误拦截".into() } else { "已关闭错误拦截".into() },
+                            ));
+                        } else {
+                            ui.ctx().data_mut(|d| d.insert_temp(local_id, intercept));
+                            self.toast = Some((
+                                "后端尚未提供 intercept_errors：已本地临时显示（未持久化），不影响其它设置保存".into(),
+                                Instant::now(),
+                            ));
+                        }
+                    } else {
+                        self.toast = Some(("设置加载中，暂不可切换错误拦截".into(), Instant::now()));
+                    }
+                }
+                if settings_loaded && !intercept_be {
+                    ui.label(
+                        RichText::new("本地配置回退：后端 settings 暂无 intercept_errors 字段，当前开关取本地配置（若有）或临时本地状态；切换仅本地显示、不写配置，不影响同页其它设置保存")
+                            .size(10.8)
+                            .color(col.muted),
+                    );
+                }
                 routing_row(
                     ui,
                     col,
@@ -14767,6 +14966,176 @@ pub fn v676_usage_recent_ms(row: &Value) -> String {
 /// v0.2.676：内部委托 v676_usage_recent_ms 增加超出 i64 范围的退化防护。
 pub fn v675_usage_recent_ms(row: &Value) -> String {
     v676_usage_recent_ms(row)
+}
+
+/// v0.2.678：公历日期 → 距 1970-01-01 的天数（Howard Hinnant days_from_civil，纯整数运算）。
+/// 非法年月日（含 2 月 30 日等）返回 None；中间计算用 i128，极端年份不溢出，超出 i64 范围归 None。
+fn v678_days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mdays: u32 = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d == 0 || d > mdays {
+        return None;
+    }
+    let y = y as i128 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i128 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i128 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    i64::try_from(days).ok()
+}
+
+/// v0.2.678：`YYYY-MM-DD`（日期）→ 该日期 UTC 零点毫秒时间戳；解析失败返回 0。
+/// 仅作旧后端缺少 `today_calls` 时的最近样本回退过滤（按 UTC 日界近似，不处理本地时区偏移）。
+fn v678_day_start_ms(date: &str) -> u64 {
+    let mut it = date.trim().split('-');
+    let (Some(y), Some(m), Some(d), None) = (
+        it.next().and_then(|s| s.parse::<i64>().ok()),
+        it.next().and_then(|s| s.parse::<u32>().ok()),
+        it.next().and_then(|s| s.parse::<u32>().ok()),
+        it.next(),
+    ) else {
+        return 0;
+    };
+    let Some(days) = v678_days_from_civil(y, m, d) else {
+        return 0;
+    };
+    if days < 0 {
+        return 0;
+    }
+    (days as u64)
+        .saturating_mul(86_400)
+        .saturating_mul(1000)
+}
+
+/// v0.2.678：是否商汤账号（gid / 站点名含 sensenova 或「商汤」；ASCII 大小写无关，trim 后判断）。
+fn v678_is_sensetime(gid: &str, group_name: &str) -> bool {
+    let hit = |s: &str| {
+        let low = s.trim().to_ascii_lowercase();
+        low.contains("sensenova") || s.contains("商汤")
+    };
+    hit(gid) || hit(group_name)
+}
+
+/// v0.2.678：当前页冷却账号剩余秒数清单（纯函数）—— 仅保留 cool_left_s > 0；
+/// 商汤账号置顶，其余按剩余秒数降序、再按账号名升序；最多返回 8 条，格式「名 冷却 Ns」。
+fn v678_cool_list(rows: &[Value]) -> Vec<String> {
+    let mut items: Vec<(bool, i64, String)> = rows
+        .iter()
+        .filter_map(|a| {
+            let s = jint(a, "cool_left_s");
+            if s <= 0 {
+                return None;
+            }
+            let name = jstr(a, "name");
+            let gname = jstr(a, "group_name");
+            let gid = jstr(a, "gid");
+            let label = if gname.is_empty() {
+                name.to_string()
+            } else {
+                format!("{gname}/{name}")
+            };
+            Some((!v678_is_sensetime(gid, gname), -s, label))
+        })
+        .collect();
+    items.sort();
+    items
+        .into_iter()
+        .take(8)
+        .map(|(st, neg, label)| {
+            format!("{}{} 冷却 {}s", if st { "" } else { "★" }, label, -neg)
+        })
+        .collect()
+}
+
+/// v0.2.678：冷却清单单行文案（超长由调用处 fit / 截断；空清单返回「—」）。
+fn v678_cool_list_text(list: &[String]) -> String {
+    if list.is_empty() {
+        "—".to_string()
+    } else {
+        list.join(" · ")
+    }
+}
+
+/// v0.2.678：短冷却说明文案（数据驱动）—— 对齐 8787：429 按账号独立短冷却 2s；
+/// 当当前页存在「冷却中且失败多于成功」的账号时，才追加「连续失败指数退避」措辞。
+fn v678_cooldown_note(cooled: i64, repeat_fail: bool) -> String {
+    let n = cooled.max(0);
+    if n == 0 {
+        "短冷却：429 按账号独立计时 2s（对齐 8787）；当前无账号冷却".to_string()
+    } else if repeat_fail {
+        format!("短冷却：冷却中 {n} 个；429 按账号独立计时 2s（对齐 8787），连续失败账号按指数退避")
+    } else {
+        format!("短冷却：冷却中 {n} 个；429 按账号独立计时 2s（对齐 8787），暂未出现连续失败退避")
+    }
+}
+
+/// v0.2.678：从本地网关配置 JSON 读取 `intercept_errors`（后端 settings 暂未下发该字段时的回退）：
+/// 依次查找顶层 `intercept_errors` → `extra.intercept_errors` → `settings.intercept_errors`（仅接受 bool）。
+fn v678_local_intercept_from_json(raw: &str) -> Option<bool> {
+    let v: Value = serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()?;
+    fn pick(o: &Value) -> Option<bool> {
+        o.get("intercept_errors").and_then(|x| x.as_bool())
+    }
+    pick(&v)
+        .or_else(|| v.get("extra").and_then(pick))
+        .or_else(|| v.get("settings").and_then(pick))
+}
+
+/// v0.2.678：读取本地配置文件中的 `intercept_errors`（文件缺失 / 非 JSON / 无字段均返回 None；只读不改文件）。
+fn v678_local_intercept(path: &std::path::Path) -> Option<bool> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    v678_local_intercept_from_json(&raw)
+}
+
+/// v0.2.678：读取反代今日签到统计 (enabled, ok, fail, risk, pending)。
+/// 优先取后端加性字段 `checkin_today.relay`（兼容 `relay_checkin`），缺失时回退旧 `subs` 计数并饱和推算待签。
+fn v678_rev_ck_summary(cu: &Value) -> Option<(i64, i64, i64, i64, i64)> {
+    let pick = |o: &Value| -> Option<(i64, i64, i64, i64, i64)> {
+        if !o.is_object() {
+            return None;
+        }
+        let ok = jint(o, "ok_today").max(0);
+        let fail = jint(o, "failed_today").max(0);
+        let risk = jint(o, "risk_today").max(0);
+        let enabled = jint(o, "enabled").max(0);
+        let pending = if o.get("pending").is_some() {
+            jint(o, "pending").max(0)
+        } else {
+            v678_sub_ck_pending(enabled, ok, fail, risk)
+        };
+        Some((enabled, ok, fail, risk, pending))
+    };
+    if let Some(v) = cu.get("checkin_today").and_then(|ct| ct.get("relay")).and_then(|x| pick(x)) {
+        return Some(v);
+    }
+    if let Some(v) = cu.get("relay_checkin").and_then(|x| pick(x)) {
+        return Some(v);
+    }
+    cu.get("subs").and_then(|x| pick(x))
+}
+
+/// v0.2.678：反代今日待签数 = 已启用 − 成功 − 失败 − 风控跳过（饱和减法，结果不小于 0）。
+fn v678_sub_ck_pending(enabled: i64, ok: i64, fail: i64, risk: i64) -> i64 {
+    let done = ok.max(0)
+        .saturating_add(fail.max(0))
+        .saturating_add(risk.max(0));
+    enabled.max(0).saturating_sub(done)
 }
 
 #[cfg(test)]
@@ -20244,5 +20613,91 @@ mod tests {
         assert_eq!(v675_usage_recent_ms(&json!({"ms": null})), "— ms");
         assert_eq!(v675_usage_recent_ms(&json!({"ms": "250"})), "— ms");
         assert_eq!(v675_usage_recent_ms(&json!({"ms": true})), "— ms");
+    }
+
+    #[test]
+    fn v678_day_start_and_realtime_helpers() {
+        // day_start_ms：已知日期与非法输入。
+        assert_eq!(v678_day_start_ms("1970-01-01"), 0);
+        assert_eq!(v678_day_start_ms("2000-01-01"), 10_957 * 86_400_000);
+        assert_eq!(v678_day_start_ms(" 2027-01-02 "), 20_820 * 86_400_000);
+        assert_eq!(v678_day_start_ms("2028-02-29"), 21_243 * 86_400_000);
+        assert_eq!(v678_days_from_civil(2000, 2, 29), Some(11_016));
+        for bad in [
+            "",
+            "2027-13-01",
+            "2027-00-01",
+            "2027-01",
+            "2027/01/02",
+            "x-y-z",
+            "1969-01-01",
+            "2027-02-29",
+            "2027-02-30",
+            "2027-04-31",
+            "2028-02-30",
+            "2027-01-00",
+            "999999999999999999999999-01-01",
+        ] {
+            assert_eq!(v678_day_start_ms(bad), 0, "bad={bad:?}");
+        }
+        // 商汤账号识别（gid / 站点名，大小写无关 + 中文）。
+        assert!(v678_is_sensetime("sensenova", ""));
+        assert!(v678_is_sensetime("g1", "商汤主力"));
+        assert!(v678_is_sensetime(" SenSeNova ", ""));
+        assert!(v678_is_sensetime("", "sensenova 主力"));
+        assert!(!v678_is_sensetime("g1", "普通站点"));
+        assert!(!v678_is_sensetime("", ""));
+        // 冷却清单：过滤 cool_left_s <= 0，商汤置顶，其余按剩余秒数降序。
+        let rows = vec![
+            json!({"gid": "g1", "group_name": "普通", "name": "a", "cool_left_s": 5}),
+            json!({"gid": "g2", "group_name": "普通", "name": "b", "cool_left_s": 30}),
+            json!({"gid": "sensenova", "group_name": "商汤", "name": "s1", "cool_left_s": 3}),
+            json!({"gid": "x", "group_name": "普通", "name": "ok", "cool_left_s": 0}),
+        ];
+        let list = v678_cool_list(&rows);
+        assert_eq!(list.len(), 3);
+        assert!(list[0].starts_with("★商汤/s1 冷却 3s"));
+        assert_eq!(list[1], "普通/b 冷却 30s");
+        assert_eq!(list[2], "普通/a 冷却 5s");
+        assert_eq!(v678_cool_list_text(&[]), "—");
+        assert_eq!(v678_cool_list_text(&list[..1]), "★商汤/s1 冷却 3s");
+        // 短冷却说明：数据驱动措辞。
+        let z = v678_cooldown_note(0, true);
+        assert!(z.contains("2s") && z.contains("8787") && z.contains("无账号冷却"));
+        let a = v678_cooldown_note(2, false);
+        assert!(a.contains("2s") && a.contains("8787") && a.contains("暂未出现连续失败"));
+        let b = v678_cooldown_note(2, true);
+        assert!(b.contains("2s") && b.contains("8787") && b.contains("指数退避"));
+        assert_eq!(v678_cooldown_note(-5, false), z);
+        // 反代今日待签数：饱和减法，不出现负数。
+        assert_eq!(v678_sub_ck_pending(10, 3, 2, 1), 4);
+        assert_eq!(v678_sub_ck_pending(10, 8, 5, 4), 0);
+        assert_eq!(v678_sub_ck_pending(0, 0, 0, 0), 0);
+        assert_eq!(v678_sub_ck_pending(i64::MIN, -1, -2, -3), 0);
+        assert_eq!(v678_sub_ck_pending(i64::MAX, i64::MAX, i64::MAX, 0), 0);
+        // 本地 intercept_errors 回退：顶层 / extra / settings 三处布尔，非法 JSON / 缺失 / 非 bool 归 None。
+        assert_eq!(v678_local_intercept_from_json(r#"{"intercept_errors": true}"#), Some(true));
+        assert_eq!(v678_local_intercept_from_json(r#"{"extra":{"intercept_errors":false}}"#), Some(false));
+        assert_eq!(v678_local_intercept_from_json(r#"{"settings":{"intercept_errors":true}}"#), Some(true));
+        assert_eq!(v678_local_intercept_from_json("\u{feff}{\"intercept_errors\":true}"), Some(true));
+        assert_eq!(v678_local_intercept_from_json(r#"{"intercept_errors":"yes"}"#), None);
+        assert_eq!(v678_local_intercept_from_json(r#"{"extra":{},"settings":{}}"#), None);
+        assert_eq!(v678_local_intercept_from_json("not json"), None);
+        assert_eq!(v678_local_intercept(std::path::Path::new("")), None);
+        assert_eq!(v678_local_intercept_from_json(r#"{"intercept_errors":true,"extra":{"intercept_errors":false}}"#), Some(true));
+        // 反代今日签到统计：优先后端 checkin_today.relay（含 pending），缺失回退 relay_checkin / subs。
+        let cu_new = json!({
+            "date": "2027-01-02",
+            "subs": {"enabled": 4, "ok_today": 1, "failed_today": 0, "risk_today": 0},
+            "checkin_today": {"relay": {"enabled": 10, "ok_today": 4, "failed_today": 2, "risk_today": 1, "pending": 3}}
+        });
+        assert_eq!(v678_rev_ck_summary(&cu_new), Some((10, 4, 2, 1, 3)));
+        let cu_alt = json!({"relay_checkin": {"enabled": 8, "ok_today": 2, "failed_today": 1, "risk_today": 0}});
+        assert_eq!(v678_rev_ck_summary(&cu_alt), Some((8, 2, 1, 0, 5)));
+        assert_eq!(v678_rev_ck_summary(&json!({"subs": {"enabled": 10, "ok_today": 3, "failed_today": 2, "risk_today": 1}})), Some((10, 3, 2, 1, 4)));
+        assert_eq!(v678_rev_ck_summary(&json!(null)), None);
+        assert_eq!(v678_rev_ck_summary(&json!({"subs": null})), None);
+        assert_eq!(v678_rev_ck_summary(&json!({"checkin_today": {"relay": null}, "subs": {"enabled": 2}})), Some((2, 0, 0, 0, 2)));
+        assert_eq!(v678_rev_ck_summary(&json!({"checkin_today": {"relay": {"enabled": 5, "ok_today": 9, "failed_today": 4, "risk_today": 2}}})), Some((5, 9, 4, 2, 0)));
     }
 }

@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 
 use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use aes_gcm::aead::Aead;
+use aes_gcm::Aes256Gcm;
 use base64::Engine as _;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -1195,7 +1197,7 @@ pub fn sign_codearts_request(
         "SDK-HMAC-SHA256\n{sdk_date}\n{}",
         hex_lower(&Sha256::digest(canonical_req.as_bytes()))
     );
-    let mut mac = Hmac::<Sha256>::new_from_slice(sk.trim().as_bytes())
+    let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(sk.trim().as_bytes())
         .map_err(|_| "CodeArts HMAC 初始化失败".to_string())?;
     mac.update(string_to_sign.as_bytes());
     let sig = hex_lower(&mac.finalize().into_bytes());
@@ -1411,10 +1413,255 @@ pub const DOUBAO_BUILTIN_MODELS: &[&str] = &[
 const DOUBAO_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.27.12";
 const DOUBAO_QUOTA_URL: &str = "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/";
 const DOUBAO_CHECKIN_URL: &str = "https://www.doubao.com/alice/ug/campaign/landing/checkin?version_code=20800&language=zh&device_platform=web&aid=497858&real_aid=497858&pc_version=2.33.5&samantha_web=1&web_platform=desktop&use-olympus-account=1";
+const DOUBAO_HTTP_TIMEOUT_SECS: u64 = 20;
+
+/// v0.2.678：把可能回显在错误里的 Cookie / Token 字段统一替换成 `***`。
+/// 纯字符扫描实现（ASCII 小写折叠不改变字节边界），绝不打印原始 Cookie 值。
+pub(crate) fn doubao_redact_sensitive(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "sessionid_ss",
+        "sessionid",
+        "sid_guard",
+        "uid_tt_ss",
+        "uid_tt",
+        "passport_csrf_token_default",
+        "passport_csrf_token",
+        "odin_tt",
+        "ttwid",
+        "s_v_web_id",
+        "sid_tt",
+    ];
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut line_start = 0usize;
+    while line_start <= input.len() {
+        let line_end = input[line_start..]
+            .find('\n')
+            .map(|rel| line_start + rel)
+            .unwrap_or(input.len());
+        let line = &input[line_start..line_end];
+        let line_lower = &lower[line_start..line_end];
+        let mut redacted_line = line.to_string();
+        for header in ["cookie:", "set-cookie:"] {
+            if let Some(pos) = line_lower.find(header) {
+                redacted_line = format!("{}Cookie: ***", &line[..pos]);
+                break;
+            }
+        }
+        out.push_str(&redacted_line);
+        if line_end >= input.len() {
+            break;
+        }
+        out.push('\n');
+        line_start = line_end + 1;
+    }
+    for key in KEYS {
+        out = doubao_redact_kv(&out, key);
+    }
+    out
+}
+
+fn doubao_redact_kv(input: &str, key: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if lower[i..].starts_with(key) {
+            let before_ok = i == 0 || {
+                let b = bytes[i - 1];
+                !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            };
+            let after = i + key.len();
+            let mut j = after;
+            while j < input.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if before_ok && j < input.len() && bytes[j] == b'=' {
+                out.push_str(&input[i..=j]);
+                j += 1;
+                let mut k = j;
+                while k < input.len() && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                out.push_str(&input[j..k]);
+                let mut end = k;
+                while end < input.len() {
+                    let b = bytes[end];
+                    if matches!(
+                        b,
+                        b';' | b'&' | b'\n' | b'\r' | b' ' | b'\t' | b'"' | b'\'' | b'<' | b'>' | b',' | b'}'
+                    ) {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end > k {
+                    out.push_str("***");
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8().max(1);
+    }
+    out
+}
+
+/// v0.2.678：错误摘要统一脱敏 + 折叠空白 + 按字符数裁剪（末尾省略号计入上限）。
+pub(crate) fn doubao_crop_text(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = doubao_redact_sensitive(&collapsed);
+    if redacted.chars().count() <= max_chars {
+        return redacted;
+    }
+    let take = max_chars.saturating_sub(1).max(1);
+    let mut out: String = redacted.chars().take(take).collect();
+    out.push('…');
+    out
+}
+
+/// v0.2.678：Chromium/Electron Windows DPAPI 最小 FFI（仅解密本机 Local State 的 os_crypt key）。
+#[cfg(windows)]
+mod doubao_dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn unprotect(input: &[u8]) -> Option<Vec<u8>> {
+        if input.is_empty() || input.len() > u32::MAX as usize {
+            return None;
+        }
+        let in_blob = DataBlob {
+            cb_data: input.len() as u32,
+            pb_data: input.as_ptr() as *mut u8,
+        };
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pb_data.is_null() || out.cb_data == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
+        unsafe {
+            LocalFree(out.pb_data as *mut c_void);
+        }
+        Some(bytes)
+    }
+}
+
+#[cfg(windows)]
+fn doubao_dpapi_unprotect(input: &[u8]) -> Option<Vec<u8>> {
+    doubao_dpapi::unprotect(input)
+}
+
+#[cfg(not(windows))]
+fn doubao_dpapi_unprotect(_input: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// 从 Local State 的 `os_crypt.encrypted_key` 解出 AES-256-GCM Cookie 主密钥。
+fn doubao_os_crypt_key(local_state: Option<&Value>) -> Option<[u8; 32]> {
+    let b64 = local_state?
+        .pointer("/os_crypt/encrypted_key")?
+        .as_str()?
+        .trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let blob = raw.strip_prefix(b"DPAPI")?;
+    let key = doubao_dpapi_unprotect(blob)?;
+    if key.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&key);
+    Some(out)
+}
+
+/// 解密 Chromium/Electron `v10` / `v11`（Windows DPAPI + AES-256-GCM）Cookie；
+/// 明文直接按 UTF-8 读取；`v20`（App-Bound）不尝试绕过，返回 None 由调用方给出导入提示。
+fn doubao_decrypt_cookie_value(bytes: &[u8], key: Option<&[u8; 32]>) -> Option<String> {
+    let decrypted = if bytes.starts_with(b"v10") || bytes.starts_with(b"v11") {
+        let key = key?;
+        let payload = bytes.get(3..)?;
+        if payload.len() < 12 + 16 {
+            return None;
+        }
+        let cipher = <Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key).ok()?;
+        let nonce = aes_gcm::Nonce::from_slice(&payload[..12]);
+        let plain = cipher.decrypt(nonce, &payload[12..]).ok()?;
+        // Chromium 130+ / 新版 Electron 会在明文头附加 32 字节 host_key SHA256，兼容两种格式。
+        if let Ok(s) = String::from_utf8(plain.clone()) {
+            s
+        } else if plain.len() > 32 {
+            String::from_utf8(plain[32..].to_vec()).ok()?
+        } else {
+            return None;
+        }
+    } else if bytes.starts_with(b"v20") {
+        return None;
+    } else {
+        String::from_utf8(bytes.to_vec()).ok()?
+    };
+    let trimmed = decrypted.trim_matches('\0').trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Chromium Cookies 的 `expires_utc` 为 1601-01-01 起的微秒数；0 表示会话 Cookie 不按时间过期。
+fn doubao_chromium_expired(expires_utc: i64, now_unix_secs: i64) -> bool {
+    if expires_utc <= 0 {
+        return false;
+    }
+    let now_chromium_us =
+        (now_unix_secs.max(0) as i128 + 11_644_473_600i128).saturating_mul(1_000_000i128);
+    expires_utc as i128 <= now_chromium_us
+}
 
 /// 扫描本机 Doubao Desktop `Cookies` SQLite 表检验 `sessionid` 状态或导入 Cookie。
-/// v0.2.666：支持从 Local State / Cookies 读取明文 sessionid（非 v10/v11 加密值），
-/// 并对数据库占用、SQLite 读取失败、Chromium DPAPI 加密等情况给出可操作的解密/导入提示。
+/// v0.2.666：支持从 Local State / Cookies 读取明文 sessionid（非 v10/v11 加密值）。
+/// v0.2.678：支持 Windows DPAPI + AES-256-GCM 解密 Chromium v10/v11 Cookie、识别过期 Cookie、
+/// 优先 `sessionid` 并兼容 `sessionid_ss` 及同域附属字段（sid_guard 等），错误提示统一脱敏裁剪。
 pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
     let Some(local) = dirs::data_local_dir() else {
         return Err("无法定位 LocalAppData 目录".into());
@@ -1424,6 +1671,7 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
         return Err("未安装或未登录豆包桌面端（缺少 LocalAppData/Doubao/User Data）".into());
     }
     let mut profile: Option<String> = None;
+    let mut local_state: Option<Value> = None;
     if let Ok(raw) = std::fs::read_to_string(ud.join("Local State")) {
         if let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
             if let Some(p) = v
@@ -1435,22 +1683,27 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
                 profile = Some(p.to_string());
             }
             if let Some(tok) = find_first_str(&v, &["sessionid"]) {
-                let uid = find_first_str(&v, &["user_id", "uid"]);
-                return Ok(LocalImportedToken {
-                    label: uid
-                        .as_ref()
-                        .map(|u| format!("Doubao {u}"))
-                        .unwrap_or_else(|| "Doubao Desktop".into()),
-                    access_token: format!("sessionid={tok}"),
-                    refresh_token: None,
-                    expires_at: None,
-                    user_id: uid,
-                    account_id: None,
-                    domain: Some("www.doubao.com".into()),
-                });
+                if let Ok(norm) = doubao_cookie_norm(&format!("sessionid={tok}")) {
+                    let uid = find_first_str(&v, &["user_id", "uid"]);
+                    return Ok(LocalImportedToken {
+                        label: uid
+                            .as_ref()
+                            .map(|u| format!("Doubao {u}"))
+                            .unwrap_or_else(|| "Doubao Desktop".into()),
+                        access_token: norm,
+                        refresh_token: None,
+                        expires_at: None,
+                        user_id: uid,
+                        account_id: None,
+                        domain: Some("www.doubao.com".into()),
+                    });
+                }
             }
+            local_state = Some(v);
         }
     }
+    let os_key = doubao_os_crypt_key(local_state.as_ref());
+    let now_unix = chrono::Utc::now().timestamp();
     let mut profiles: Vec<String> = Vec::new();
     if let Some(p) = profile {
         profiles.push(p);
@@ -1483,66 +1736,132 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
         let tmp = std::env::temp_dir().join(format!("rg_doubao_cookies_{}.db", random_hex(4)));
         if let Err(e) = std::fs::copy(&cookie_db, &tmp) {
             last_hint = format!(
-                "检测到豆包 Cookies 数据库 ({}) 但复制失败: {e}；可能正被桌面端占用，请完全退出豆包后重试，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`)",
-                cookie_db.display()
+                "检测到豆包 Cookies 数据库 ({}) 但复制失败: {}；可能正被桌面端占用，请完全退出豆包后重试，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...`)",
+                cookie_db.display(),
+                doubao_crop_text(&e.to_string(), 120)
             );
             continue;
         }
-        let mut plain: Option<String> = None;
-        let mut count: i64 = 0;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut session_rows: i64 = 0;
+        let mut expired_session = false;
+        let mut encrypted_unreadable = false;
         let mut read_err: Option<String> = None;
         match rusqlite::Connection::open_with_flags(
             &tmp,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         ) {
             Ok(conn) => {
-                match conn.query_row(
-                    "SELECT count(*) FROM cookies WHERE host_key LIKE '%doubao.com' AND name='sessionid'",
-                    [],
-                    |r| r.get(0),
-                ) {
-                    Ok(c) => count = c,
-                    Err(e) => read_err = Some(e.to_string()),
-                }
-                if count > 0 {
-                    if let Ok(mut stmt) = conn.prepare(
-                        "SELECT value FROM cookies WHERE host_key LIKE '%doubao.com' AND name='sessionid' AND length(value) > 0 LIMIT 1",
-                    ) {
-                        if let Ok(mut rows) = stmt.query([]) {
-                            if let Ok(Some(row)) = rows.next() {
-                                // SQLite 里 value 可能是 TEXT 或 BLOB：用 ValueRef 同时兼容，避免类型不匹配。
-                                if let Ok(raw) = row.get_ref(0) {
-                                    let bytes: Option<&[u8]> = match raw {
-                                        rusqlite::types::ValueRef::Text(b)
-                                        | rusqlite::types::ValueRef::Blob(b) => Some(b),
-                                        _ => None,
+                let query = conn.prepare(
+                    "SELECT host_key, name, value, encrypted_value, expires_utc FROM cookies WHERE host_key LIKE '%doubao.com'",
+                );
+                match query {
+                    Ok(mut stmt) => {
+                        let rows = stmt.query([]);
+                        match rows {
+                            Ok(mut rows) => {
+                                while let Ok(Some(row)) = rows.next() {
+                                    let name = row
+                                        .get::<_, String>(1)
+                                        .ok()
+                                        .map(|s| s.trim().to_string())
+                                        .unwrap_or_default();
+                                    if name.is_empty()
+                                        || !name
+                                            .chars()
+                                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                                    {
+                                        continue;
+                                    }
+                                    let name_lower = name.to_ascii_lowercase();
+                                    let is_session =
+                                        name_lower == "sessionid" || name_lower == "sessionid_ss";
+                                    if is_session {
+                                        session_rows += 1;
+                                    }
+                                    let host = row.get::<_, String>(0).unwrap_or_default();
+                                    let expires_utc = row.get::<_, i64>(4).unwrap_or(0);
+                                    if doubao_chromium_expired(expires_utc, now_unix) {
+                                        if is_session {
+                                            expired_session = true;
+                                        }
+                                        continue;
+                                    }
+                                    let read_col = |idx: usize| -> Option<Vec<u8>> {
+                                        match row.get_ref(idx).ok()? {
+                                            rusqlite::types::ValueRef::Text(b)
+                                            | rusqlite::types::ValueRef::Blob(b) => {
+                                                Some(b.to_vec())
+                                            }
+                                            _ => None,
+                                        }
                                     };
-                                    if let Some(bytes) = bytes {
-                                        // Chromium Windows 加密值以 v10/v11 开头；非加密明文可直接导入。
-                                        let encrypted =
-                                            bytes.starts_with(b"v10") || bytes.starts_with(b"v11");
-                                        if !encrypted {
-                                            if let Ok(s) = std::str::from_utf8(bytes) {
-                                                let s = s.trim();
-                                                if !s.is_empty() {
-                                                    plain = Some(s.to_string());
-                                                }
+                                    let mut val: Option<String> = None;
+                                    if let Some(raw) = read_col(2).filter(|b| !b.is_empty()) {
+                                        val = doubao_decrypt_cookie_value(&raw, os_key.as_ref());
+                                    }
+                                    if val.is_none() {
+                                        if let Some(enc) = read_col(3).filter(|b| !b.is_empty()) {
+                                            val = doubao_decrypt_cookie_value(&enc, os_key.as_ref());
+                                            if val.is_none() && (enc.starts_with(b"v10") || enc.starts_with(b"v11")) {
+                                                encrypted_unreadable = true;
                                             }
                                         }
                                     }
+                                    let Some(value) = val else { continue };
+                                    // 只接收能通过统一 Cookie 校验的键值，避免把损坏值写入账号。
+                                    let Ok(norm) = doubao_cookie_norm(&format!("{name}={value}")) else {
+                                        continue;
+                                    };
+                                    let Some((k, v)) = norm.split_once('=') else { continue };
+                                    if let Some(slot) = pairs.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                                        *slot = (k.to_string(), v.to_string());
+                                    } else {
+                                        // 记录 host 供排序：主域 www.doubao.com 优先。
+                                        let _ = host;
+                                        pairs.push((k.to_string(), v.to_string()));
+                                    }
                                 }
                             }
+                            Err(e) => read_err = Some(e.to_string()),
                         }
                     }
+                    Err(e) => read_err = Some(e.to_string()),
                 }
             }
             Err(e) => read_err = Some(e.to_string()),
         }
         let _ = std::fs::remove_file(&tmp);
-        if let Some(tok) = plain {
+        let has_session = pairs.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("sessionid") || k.eq_ignore_ascii_case("sessionid_ss")
+        });
+        if has_session {
+            // sessionid 优先，其次 sessionid_ss，再其余附属字段。
+            pairs.sort_by_key(|(k, _)| {
+                if k.eq_ignore_ascii_case("sessionid") {
+                    0
+                } else if k.eq_ignore_ascii_case("sessionid_ss") {
+                    1
+                } else {
+                    2
+                }
+            });
+            let cookie = match doubao_cookie_norm(
+                &pairs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_hint = format!("豆包本机 Cookie 无效: {}", doubao_crop_text(&e, 120));
+                    continue;
+                }
+            };
             return Ok(LocalImportedToken {
                 label: "Doubao Desktop".into(),
-                access_token: format!("sessionid={tok}"),
+                access_token: cookie,
                 refresh_token: None,
                 expires_at: None,
                 user_id: None,
@@ -1552,13 +1871,18 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
         }
         if let Some(e) = read_err {
             last_hint = format!(
-                "读取豆包 Cookies 数据库 ({}) 失败: {e}；请退出豆包后重试，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`) 或通过内置 MITM 代理自动抓取",
-                cookie_db.display()
+                "读取豆包 Cookies 数据库 ({}) 失败: {}；请退出豆包后重试，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...`) 或通过内置 MITM 代理自动抓取",
+                cookie_db.display(),
+                doubao_crop_text(&e, 120)
             );
             continue;
         }
-        if count > 0 {
-            last_hint = "检测到豆包 Chromium 存在加密 sessionid（Windows DPAPI / Local State os_crypt 无法直接解密）：请退出豆包后从浏览器复制 Cookie 用「手动导入」粘贴 `sessionid=...; sid_guard=...`，或通过内置 MITM 代理自动抓取".into();
+        if expired_session {
+            last_hint = "检测到豆包 sessionid 已过期：请在豆包桌面端重新登录后导入，或从浏览器复制新的 Cookie 用「手动导入」粘贴 `sessionid=...`".into();
+            continue;
+        }
+        if session_rows > 0 || encrypted_unreadable {
+            last_hint = "检测到豆包 Chromium 加密 sessionid 但无法用本机 DPAPI 密钥解密（可能为 v20 App-Bound 加密或 Local State 不可用）：请退出豆包后从浏览器复制 Cookie 用「手动导入」粘贴 `sessionid=...`，或通过内置 MITM 代理自动抓取".into();
             break;
         }
     }
@@ -1566,7 +1890,7 @@ pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
         return Err(last_hint);
     }
     if saw_db {
-        return Err("检测到豆包 Cookies 数据库但未找到 doubao.com 的 sessionid，请先在豆包桌面端登录，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`)".into());
+        return Err("检测到豆包 Cookies 数据库但未找到有效的 doubao.com sessionid/sessionid_ss，请先在豆包桌面端登录，或用「手动导入」粘贴浏览器 Cookie (`sessionid=...`)；若桌面端已退出，旧 Cookie 可能已过期".into());
     }
     Err("未在豆包桌面端检测到已登录的 sessionid，请先登录后导入 Cookie".into())
 }
@@ -1601,47 +1925,110 @@ const DOUBAO_BODY_LIMIT: usize = 1024 * 1024;
 /// v0.2.634：归一豆包 Cookie；空串/纯空白直接拒绝，不再把空值拼成 `sessionid=` 发上游。
 /// v0.2.666：支持 `Cookie:` 前缀、多行/分号分隔归一、裸 token 补 `sessionid=`，
 /// 并拒绝缺 `=` 的脏片段、空 Cookie 名与空 `sessionid` 值。
+/// v0.2.678：兼容 `Set-Cookie:`（自动剔除 Path/Domain/HttpOnly 等属性）、外层/值引号，
+/// 支持 `sessionid_ss` 作为备用会话 Cookie，拒绝控制字符与损坏的 sessionid 空白，
+/// 所有错误提示不再回显原始 Cookie/Token 内容。
 pub fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
-    let mut raw = cookie_str.trim();
-    // 用 `get(..7)` 保证多字节字符开头时不会在非字符边界切片 panic。
-    if raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
-        raw = raw[7..].trim();
+    let mut raw = cookie_str
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let mut set_cookie = false;
+    for _ in 0..2 {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("set-cookie:") {
+            set_cookie = true;
+            raw = raw["set-cookie:".len()..].trim();
+        } else if lower.starts_with("cookie:") {
+            raw = raw["cookie:".len()..].trim();
+        } else {
+            break;
+        }
+    }
+    raw = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        raw = raw[1..raw.len() - 1].trim();
     }
     if raw.is_empty() {
         return Err("豆包 Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）或先用本机导入".into());
     }
+    if raw
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        return Err("豆包 Cookie 包含非法控制字符（可能复制不完整或已损坏），请重新复制".into());
+    }
     if !raw.contains('=') {
-        if raw.chars().any(|c| c == ';' || c == '\n' || c == '\r' || c.is_whitespace()) {
+        if raw
+            .chars()
+            .any(|c| c == ';' || c == '\n' || c == '\r' || c == '\t' || c.is_whitespace())
+        {
             return Err("豆包 Cookie 格式不正确：应为 `sessionid=...; sid_guard=...`，或直接粘贴纯 sessionid".into());
         }
         return Ok(format!("sessionid={raw}"));
     }
     let mut pairs: Vec<String> = Vec::new();
-    let mut has_sessionid = false;
+    let mut has_session = false;
     for seg in raw.split(|c| c == ';' || c == '\n' || c == '\r') {
         let seg = seg.trim();
         if seg.is_empty() {
             continue;
         }
         let Some((k, val)) = seg.split_once('=') else {
-            return Err(format!(
-                "豆包 Cookie 格式不正确（片段缺少 `=`）: {}",
-                seg.chars().take(40).collect::<String>()
-            ));
+            if set_cookie {
+                // Set-Cookie 的 HttpOnly / Secure / Partitioned 等无值属性直接忽略。
+                continue;
+            }
+            return Err("豆包 Cookie 格式不正确（存在缺少 `=` 的片段，内容已隐藏）".into());
         };
         let k = k.trim();
-        let val = val.trim();
+        let mut val = val.trim();
+        if set_cookie
+            && [
+                "path",
+                "domain",
+                "expires",
+                "max-age",
+                "samesite",
+                "priority",
+                "partitioned",
+                "secure",
+                "httponly",
+                "version",
+                "comment",
+            ]
+            .iter()
+            .any(|a| k.eq_ignore_ascii_case(a))
+        {
+            continue;
+        }
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = val[1..val.len() - 1].trim();
+        }
         if k.is_empty() {
             return Err("豆包 Cookie 格式不正确：存在空 Cookie 名（应形如 `sessionid=...`）".into());
         }
-        if k.eq_ignore_ascii_case("sessionid") {
+        if k.chars().any(|c| c.is_control() || c.is_whitespace() || c == ';' || c == '=') {
+            return Err("豆包 Cookie 格式不正确：Cookie 名包含非法字符（内容已隐藏）".into());
+        }
+        if val.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err("豆包 Cookie 片段值包含非法控制字符（可能已损坏，内容已隐藏）".into());
+        }
+        if k.eq_ignore_ascii_case("sessionid") || k.eq_ignore_ascii_case("sessionid_ss") {
             if val.is_empty() {
                 return Err(
                     "豆包 Cookie 的 sessionid 为空，请重新复制浏览器 Cookie（`sessionid=...; sid_guard=...`）"
                         .into(),
                 );
             }
-            has_sessionid = true;
+            if val.chars().any(|c| c.is_whitespace()) {
+                return Err("豆包 Cookie 的 sessionid 含非法空白（可能复制不完整或已损坏），请重新复制 `sessionid=...`".into());
+            }
+            has_session = true;
         }
         pairs.push(format!("{k}={val}"));
     }
@@ -1649,70 +2036,226 @@ pub fn doubao_cookie_norm(cookie_str: &str) -> Result<String, String> {
         return Err("豆包 Cookie 不能为空，请粘贴浏览器 Cookie（sessionid=...）或先用本机导入".into());
     }
     // v0.2.667：必须包含非空 sessionid，避免只有 sid_guard 等附属字段的 Cookie 被导入成不可用账号。
-    if !has_sessionid {
+    // v0.2.678：兼容部分浏览器只保留 `sessionid_ss` 的情况。
+    if !has_session {
         return Err(
-            "豆包 Cookie 缺少 sessionid，请粘贴包含 `sessionid=...` 的完整浏览器 Cookie（如 `sessionid=...; sid_guard=...`）"
+            "豆包 Cookie 缺少 sessionid（或 sessionid_ss），请粘贴包含 `sessionid=...` 的完整浏览器 Cookie（如 `sessionid=...; sid_guard=...`）"
                 .into(),
         );
     }
     Ok(pairs.join("; "))
 }
 
+fn doubao_checkin_body() -> Value {
+    json!({
+        "aid": 497858,
+        "real_aid": 497858,
+        "version_code": "20800",
+        "language": "zh",
+        "device_platform": "web",
+        "pc_version": "2.33.5",
+        "samantha_web": 1,
+        "web_platform": "desktop",
+        "use_olympus_account": 1,
+    })
+}
+
+fn doubao_cookie_csrf(cookie: &str) -> Option<String> {
+    for seg in cookie.split(';') {
+        let Some((k, v)) = seg.trim().split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        if k.eq_ignore_ascii_case("passport_csrf_token")
+            || k.eq_ignore_ascii_case("passport_csrf_token_default")
+        {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// v0.2.678：豆包 Web 接口统一请求头（Cookie / UA / Accept / Origin / Referer / Client-Hints / CSRF）。
+fn doubao_request_headers(
+    cookie: &str,
+    origin: &str,
+    referer: &str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Cookie", cookie.to_string()),
+        ("User-Agent", DOUBAO_UA.to_string()),
+        ("Accept", "application/json, text/plain, */*".to_string()),
+        ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
+        ("Origin", origin.to_string()),
+        ("Referer", referer.to_string()),
+        (
+            "sec-ch-ua",
+            "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"147\""
+                .to_string(),
+        ),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", "\"Windows\"".to_string()),
+        ("sec-fetch-site", "same-origin".to_string()),
+        ("sec-fetch-mode", "cors".to_string()),
+        ("sec-fetch-dest", "empty".to_string()),
+    ];
+    if let Some(csrf) = doubao_cookie_csrf(cookie) {
+        headers.push(("x-csrf-token", csrf.clone()));
+        headers.push(("x-tt-passport-csrf-token", csrf));
+    }
+    headers
+}
+
 pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Value, String> {
     let cookie = doubao_cookie_norm(cookie_str)?;
-    let resp = client
+    let mut req = client
         .post(DOUBAO_QUOTA_URL)
-        .header("Cookie", cookie)
-        .header("User-Agent", DOUBAO_UA)
-        .header("Referer", "https://www.doubao.com/")
-        .json(&json!({"product_line": "membership"}))
+        .timeout(std::time::Duration::from_secs(DOUBAO_HTTP_TIMEOUT_SECS));
+    for (k, v) in doubao_request_headers(&cookie, "https://www.doubao.com", "https://www.doubao.com/") {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .json(&json!({"product_line": "membership", "aid": 497858}))
         .send()
         .await
-        .map_err(|e| format!("豆包额度请求失败: {e}"))?;
+        .map_err(|e| format!("豆包额度请求失败: {}", doubao_crop_text(&e.to_string(), 160)))?;
     let st = resp.status();
     // v0.2.634：限长读取，避免异常回包无限增长。
     let raw = crate::upstream::read_limited(resp, DOUBAO_BODY_LIMIT).await;
-    let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("豆包额度响应解析失败 ({st}): {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
     if !st.is_success() {
-        return Err(format!("豆包额度查询失败 (HTTP {}): {}", st.as_u16(), doubao_body_summary(&v)));
+        let summary = serde_json::from_str::<Value>(&text)
+            .map(|v| doubao_body_summary(&v))
+            .unwrap_or_else(|_| doubao_crop_text(&text, 160));
+        return Err(format!("豆包额度查询失败 (HTTP {}): {}", st.as_u16(), summary));
+    }
+    let trimmed = text.trim();
+    let v: Value = serde_json::from_str(trimmed).map_err(|_| {
+        format!(
+            "豆包额度响应解析失败 (HTTP {}，非 JSON): {}",
+            st.as_u16(),
+            doubao_crop_text(trimmed, 160)
+        )
+    })?;
+    if !v.is_object() {
+        return Err(format!(
+            "豆包额度响应格式异常 (HTTP {}): {}",
+            st.as_u16(),
+            doubao_body_summary(&v)
+        ));
     }
     Ok(v)
 }
 
+fn doubao_find_msg(v: &Value) -> Option<String> {
+    fn walk(v: &Value, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        match v {
+            Value::Object(map) => {
+                for key in [
+                    "msg",
+                    "message",
+                    "error_msg",
+                    "err_msg",
+                    "errmsg",
+                    "status_msg",
+                    "error",
+                    "toast",
+                    "tip",
+                ] {
+                    if let Some(s) = map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(s.to_string());
+                    }
+                }
+                for key in ["data", "result", "body"] {
+                    if let Some(child) = map.get(key) {
+                        if let Some(s) = walk(child, depth + 1) {
+                            return Some(s);
+                        }
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => arr.iter().find_map(|item| walk(item, depth + 1)),
+            _ => None,
+        }
+    }
+    walk(v, 0)
+}
+
 /// v0.2.634：从豆包响应 JSON 提炼一段简短摘要（优先 msg/message，其次原文截断）。
+/// v0.2.678：递归读取 data/result 中的消息，脱敏 Cookie/Token 并裁剪到 160 字符以内。
 fn doubao_body_summary(v: &Value) -> String {
-    for key in ["msg", "message", "error_msg", "status_msg"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            return s.chars().take(160).collect();
+    if let Some(s) = doubao_find_msg(v) {
+        let c = doubao_crop_text(&s, 160);
+        if !c.is_empty() {
+            return c;
         }
     }
     if let Some(s) = v.get("raw").and_then(Value::as_str) {
-        return s.trim().chars().take(160).collect();
+        return doubao_crop_text(s, 160);
     }
-    let s = v.to_string();
-    s.chars().take(160).collect()
+    doubao_crop_text(&v.to_string(), 160)
 }
 
 pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Value, String> {
     let cookie = doubao_cookie_norm(cookie_str)?;
-    let resp = client
+    let mut req = client
         .post(DOUBAO_CHECKIN_URL)
-        .header("Cookie", cookie)
-        .header("User-Agent", DOUBAO_UA)
-        .header("Origin", "https://www.doubao.com")
-        .header("Referer", "https://www.doubao.com/pc/agent-explore")
-        .json(&json!({}))
+        .timeout(std::time::Duration::from_secs(DOUBAO_HTTP_TIMEOUT_SECS));
+    for (k, v) in doubao_request_headers(
+        &cookie,
+        "https://www.doubao.com",
+        "https://www.doubao.com/pc/agent-explore",
+    ) {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .json(&doubao_checkin_body())
         .send()
         .await
-        .map_err(|e| format!("豆包签到请求失败: {e}"))?;
+        .map_err(|e| format!("豆包签到请求失败: {}", doubao_crop_text(&e.to_string(), 160)))?;
     let st = resp.status();
     // v0.2.634：限长读取；非 2xx（含 401 登录态失效、5xx 上游异常）直接报错，
     // 不再把错误响应当成 Ok 让上层恒判成功。
     let raw = crate::upstream::read_limited(resp, DOUBAO_BODY_LIMIT).await;
     let text = String::from_utf8_lossy(&raw).into_owned();
-    let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
     if !st.is_success() {
-        return Err(format!("豆包签到失败 (HTTP {}): {}", st.as_u16(), doubao_body_summary(&body)));
+        let summary = serde_json::from_str::<Value>(&text)
+            .map(|v| doubao_body_summary(&v))
+            .unwrap_or_else(|_| doubao_crop_text(&text, 160));
+        return Err(format!("豆包签到失败 (HTTP {}): {}", st.as_u16(), summary));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "豆包签到失败 (HTTP {}): 响应为空（非 JSON）",
+            st.as_u16()
+        ));
+    }
+    let body: Value = serde_json::from_str(trimmed).map_err(|_| {
+        format!(
+            "豆包签到失败 (HTTP {}): 响应不是 JSON: {}",
+            st.as_u16(),
+            doubao_crop_text(trimmed, 160)
+        )
+    })?;
+    if !body.is_object() {
+        return Err(format!(
+            "豆包签到失败 (HTTP {}): 响应 JSON 不是对象: {}",
+            st.as_u16(),
+            doubao_body_summary(&body)
+        ));
     }
     Ok(json!({ "status": st.as_u16(), "body": body }))
 }
@@ -3234,5 +3777,132 @@ mod qoder_err_tests {
             let e = v669_qoder_token_from_response(200, "刷新", &v).unwrap_err();
             assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "v={v} e={e}");
         }
+    }
+
+    // ---- v0.2.678：豆包 Cookie 兼容解析 / 损坏拒绝 / 错误脱敏裁剪 / 请求头与过期判定 ----
+    #[test]
+    fn v678_doubao_cookie_norm_accepts_set_cookie_quotes_and_sessionid_ss() {
+        // Set-Cookie 头：自动剔除 Path/Domain/HttpOnly/Secure 等属性，只保留 Cookie 键值。
+        assert_eq!(
+            doubao_cookie_norm(
+                "Set-Cookie: sessionid=abc; Path=/; Domain=.doubao.com; HttpOnly; Secure; SameSite=Lax"
+            )
+            .unwrap(),
+            "sessionid=abc"
+        );
+        // 整段引号 / 值引号 / 多余空白均可归一。
+        assert_eq!(
+            doubao_cookie_norm("  \"sessionid=abc; sid_guard=xyz\"  ").unwrap(),
+            "sessionid=abc; sid_guard=xyz"
+        );
+        assert_eq!(
+            doubao_cookie_norm("Cookie: sessionid=\"abc\"; sid_guard='x y'").unwrap(),
+            "sessionid=abc; sid_guard=x y"
+        );
+        // 只保留 sessionid_ss 的浏览器 Cookie 也可导入（保留原键名）。
+        assert_eq!(
+            doubao_cookie_norm("sessionid_ss=secure123; sid_guard=xyz").unwrap(),
+            "sessionid_ss=secure123; sid_guard=xyz"
+        );
+        assert_eq!(
+            doubao_cookie_norm("SessionID_SS=secure123").unwrap(),
+            "SessionID_SS=secure123"
+        );
+        // 裸 sessionid_ss 也可作为 token 导入。
+        let t = doubao_import_cookie_string("sessionid_ss=secure123", Some("豆包")).unwrap();
+        assert_eq!(t.access_token, "sessionid_ss=secure123");
+        assert_eq!(t.domain.as_deref(), Some("www.doubao.com"));
+        // 损坏/控制字符/空白 sessionid 必须拒绝，且错误信息不回显敏感值。
+        for bad in [
+            "sessionid=abc def; sid_guard=xyz",
+            "sessionid=abc\u{0007}def",
+            "Cookie: sessionid=abc\nsecret-token-without-equals",
+            "Cookie: sessionid=abc; =value",
+            "Cookie: sessionid=; sid_guard=sec",
+            "foo=SECRETVALUE",
+        ] {
+            let err = doubao_cookie_norm(bad).unwrap_err();
+            assert!(!err.contains("SECRETVALUE"), "bad={bad:?} err={err}");
+            assert!(!err.contains("abc def"), "bad={bad:?} err={err}");
+            assert!(!err.contains("secret-token-without-equals"), "bad={bad:?} err={err}");
+        }
+    }
+
+    #[test]
+    fn v678_doubao_body_summary_redacts_tokens_and_crops() {
+        let v = json!({
+            "code": 1001,
+            "msg": "登录失效 sessionid=supersecret123; sid_guard=guardsecret456 Cookie: sessionid=cookiesecret789",
+            "data": {"detail": "ignored"}
+        });
+        let s = doubao_body_summary(&v);
+        assert!(!s.contains("supersecret123"), "{s}");
+        assert!(!s.contains("guardsecret456"), "{s}");
+        assert!(!s.contains("cookiesecret789"), "{s}");
+        assert!(s.contains("登录失效"), "{s}");
+        assert!(s.contains("sessionid=***"), "{s}");
+        assert!(s.chars().count() <= 160, "len={}", s.chars().count());
+
+        // 嵌套 data.msg 提取 + 纯文本 HTML 折叠空白裁剪。
+        let nested = json!({"data": {"msg": "风控拦截 captcha", "sessionid": "hidden"}});
+        assert!(doubao_body_summary(&nested).contains("风控拦截"));
+        let html = format!("<html>\n  <body>{}</body></html>", "x".repeat(500));
+        let raw = json!({"raw": html});
+        let s2 = doubao_body_summary(&raw);
+        assert!(s2.chars().count() <= 160, "len={}", s2.chars().count());
+        assert!(!s2.contains('\n'), "{s2}");
+
+        // 直接调用脱敏函数：Cookie 整行与各类键值均不可见原值。
+        let red = doubao_redact_sensitive(
+            "Cookie: sessionid=line-secret; sid_guard=line-guard\nbody sessionid=kv-secret; passport_csrf_token=csrf-secret",
+        );
+        for secret in ["line-secret", "line-guard", "kv-secret", "csrf-secret"] {
+            assert!(!red.contains(secret), "secret={secret} red={red}");
+        }
+        assert!(red.contains("***"), "{red}");
+    }
+
+    #[test]
+    fn v678_doubao_checkin_body_headers_and_cookie_expiry() {
+        let body = doubao_checkin_body();
+        assert_eq!(body["aid"], 497858);
+        assert_eq!(body["real_aid"], 497858);
+        assert_eq!(body["device_platform"], "web");
+        assert_eq!(body["version_code"], "20800");
+        assert_eq!(body["samantha_web"], 1);
+        assert_eq!(body["use_olympus_account"], 1);
+
+        let hs = doubao_request_headers(
+            "sessionid=abc; passport_csrf_token=csrf123",
+            "https://www.doubao.com",
+            "https://www.doubao.com/pc/agent-explore",
+        );
+        let kv = |k: &str| hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(kv("Cookie"), Some("sessionid=abc; passport_csrf_token=csrf123"));
+        assert!(kv("User-Agent").unwrap().contains("SamanthaDoubao"));
+        assert_eq!(kv("Accept"), Some("application/json, text/plain, */*"));
+        assert_eq!(kv("Origin"), Some("https://www.doubao.com"));
+        assert_eq!(kv("x-csrf-token"), Some("csrf123"));
+        assert_eq!(kv("x-tt-passport-csrf-token"), Some("csrf123"));
+        // 没有 csrf cookie 时不发送伪造 CSRF 头。
+        let hs2 = doubao_request_headers("sessionid=abc", "o", "r");
+        assert!(!hs2.iter().any(|(k, _)| k.contains("csrf")));
+
+        // Chromium expires_utc：0=会话 Cookie 未过期；1601 纪元换算后过去/未来判定。
+        let now = 1_800_000_000i64;
+        assert!(!doubao_chromium_expired(0, now));
+        let expired = (now + 11_644_473_600 - 10) * 1_000_000;
+        let future = (now + 11_644_473_600 + 3600) * 1_000_000;
+        assert!(doubao_chromium_expired(expired, now));
+        assert!(!doubao_chromium_expired(future, now));
+        assert!(doubao_chromium_expired(1, now));
+
+        // 损坏/加密但无密钥的值不得被当成明文 Cookie。
+        assert!(doubao_decrypt_cookie_value(&[0xff, 0xfe, 0x00], None).is_none());
+        assert!(doubao_decrypt_cookie_value(b"v10short", None).is_none());
+        assert_eq!(
+            doubao_decrypt_cookie_value(b"plain-session", None).as_deref(),
+            Some("plain-session")
+        );
     }
 }

@@ -16009,3 +16009,1557 @@ mod v675_tests {
         assert_eq!(format!("高 {:.0}%", (f64::INFINITY - 1.0) * 100.0), "高 inf%");
     }
 }
+
+// ============================================================================
+// v676：账号冷却总览（纯逻辑：数据提取 / 置顶排序 / 脱敏 / 状态 / 2 秒级倒计时）
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V676Section {
+    Groups8787,
+    Reverse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V676Status {
+    Available,
+    Cooling,
+    Disabled,
+    Failed,
+}
+
+impl V676Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            V676Status::Available => "可用",
+            V676Status::Cooling => "冷却中",
+            V676Status::Disabled => "停用",
+            V676Status::Failed => "失败",
+        }
+    }
+    pub fn rank(self) -> u8 {
+        match self {
+            V676Status::Cooling => 0,
+            V676Status::Failed => 1,
+            V676Status::Available => 2,
+            V676Status::Disabled => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct V676Row {
+    pub section: V676Section,
+    pub group_id: String,
+    pub group_name: String,
+    /// 账显展示名（已脱敏；组聚合行固定为「组聚合」）。
+    pub account: String,
+    /// 账号原始键（仅用于排序 / 最近调用匹配，不直接展示）。
+    pub account_raw: String,
+    pub pinned: bool,
+    pub aggregate: bool,
+    pub status: V676Status,
+    pub cool_left_s: f64,
+    pub cooled: u64,
+    pub accounts: u64,
+    pub enabled_accounts: u64,
+    pub alive_accounts: u64,
+    pub ok_count: Option<u64>,
+    pub fail_count: Option<u64>,
+    pub last_ok: Option<bool>,
+    pub last_ms: Option<f64>,
+    pub last_ts: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct V676Snapshot {
+    pub groups: Vec<V676Row>,
+    pub reverse: Vec<V676Row>,
+    /// 分组数据只有聚合字段（无 accts 明细）时为 true，便于 UI 标注「组聚合」。
+    pub aggregate_mode: bool,
+}
+
+fn v676_first_str<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    ""
+}
+
+fn v676_first_f64(v: &Value, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(x) = v.get(*k).and_then(v676_json_f64) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+fn v676_json_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn v676_json_u64(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Some(u)
+            } else {
+                let f = n.as_f64()?;
+                if f.is_finite() && f >= 0.0 {
+                    Some(f.min(u64::MAX as f64) as u64)
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if let Ok(u) = t.parse::<u64>() {
+                Some(u)
+            } else {
+                let f = t.parse::<f64>().ok()?;
+                if f.is_finite() && f >= 0.0 {
+                    Some(f.min(u64::MAX as f64) as u64)
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// v676：冷却秒数安全清洗（纯逻辑）—— NaN / ±Inf / 负数 / -0.0 一律归 0，有限正值原样保留
+/// （不在此处封顶，格式化阶段再防止极大值写出超长文本）。
+pub fn v676_sanitize_secs(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// v676：2 秒级独立冷却倒计时文案（纯逻辑）——
+/// ≤ 2s 的短冷却按 0.1s 精度（正数至少显示 0.1s，不出现 0.0s 仍在冷却的歧义）；
+/// > 2s 且 ≤ 9999s 按整数秒；> 9999s（含 f64::MAX）退化「>9999s」避免超长数字；
+/// 非有限 / ≤ 0 一律「0s」。
+pub fn v676_fmt_cooldown(secs: f64) -> String {
+    let s = v676_sanitize_secs(secs);
+    if s <= 0.0 {
+        return "0s".to_string();
+    }
+    if s <= 2.0 {
+        let r = (s * 10.0).round() / 10.0;
+        if !r.is_finite() || r < 0.1 {
+            "0.1s".to_string()
+        } else {
+            format!("{r:.1}s")
+        }
+    } else if s <= 9999.0 {
+        format!("{s:.0}s")
+    } else {
+        ">9999s".to_string()
+    }
+}
+
+/// v676：账号名脱敏（纯逻辑、按 Unicode 字符切分，中文 / emoji 安全）——
+/// 空串回落「—」；1–2 字保留首字符 + ***；3–5 字保留首尾各 1 字；6–10 字保留首尾各 2 字；
+/// > 10 字保留首尾各 3 字；中间统一 ***。
+pub fn v676_mask_account(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return "—".to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n <= 2 {
+        return format!("{}***", chars[0]);
+    }
+    if n <= 5 {
+        return format!("{}***{}", chars[0], chars[n - 1]);
+    }
+    let keep = if n <= 10 { 2 } else { 3 };
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[n - keep..].iter().collect();
+    format!("{head}***{tail}")
+}
+
+/// v676：商汤 / sensenova 识别（纯逻辑）—— 大小写不敏感匹配 sensenova，或包含中文「商汤」。
+pub fn v676_is_sensenova_text(s: &str) -> bool {
+    if s.contains("商汤") {
+        return true;
+    }
+    s.to_lowercase().contains("sensenova")
+}
+
+fn v676_epoch_secs(v: f64) -> Option<f64> {
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    // 兼容秒级与毫秒级时间戳：大于 1e11 视为毫秒。
+    Some(if v > 1e11 { v / 1000.0 } else { v })
+}
+
+/// v676：按快照时间扣减后的剩余冷却秒数（纯逻辑）—— 原始值先清洗；若快照时间与当前时间均有限且
+/// 当前时间晚于快照时间，则扣减经过秒数并夹到 ≥ 0；否则保留原值。
+/// 调用点：v676_extract_accounts 处理 stats.groups 内的 cool_left_s；测试：v676_extract_accounts_and_fallback。
+pub fn v676_effective_cool(raw: f64, snapshot_s: Option<f64>, now_s: f64) -> f64 {
+    let s = v676_sanitize_secs(raw);
+    if s <= 0.0 {
+        return 0.0;
+    }
+    if let Some(snap) = snapshot_s {
+        if snap.is_finite() && now_s.is_finite() && now_s > snap {
+            let elapsed = now_s - snap;
+            if elapsed.is_finite() && elapsed > 0.0 {
+                return (s - elapsed).max(0.0);
+            }
+        }
+    }
+    s
+}
+
+/// v676：对象冷却秒数提取（纯逻辑）—— 相对字段 `cool_left_s` 走快照扣减 v676_effective_cool；
+/// 绝对截止时间字段 `cool_until / cooldown_until` 直接按 now_s 计算，不重复扣减快照年龄。
+fn v676_cool_secs(
+    obj: &Value,
+    direct_keys: &[&str],
+    until_keys: &[&str],
+    snapshot_s: Option<f64>,
+    now_s: f64,
+) -> f64 {
+    if let Some(v) = v676_first_f64(obj, direct_keys) {
+        return v676_sanitize_secs(v676_effective_cool(v, snapshot_s, now_s));
+    }
+    if let Some(u) = v676_first_f64(obj, until_keys).and_then(v676_epoch_secs) {
+        return v676_sanitize_secs((u - now_s).max(0.0));
+    }
+    0.0
+}
+
+fn v676_status_of(enabled: bool, cooling: bool, failed: bool) -> V676Status {
+    if !enabled {
+        V676Status::Disabled
+    } else if cooling {
+        V676Status::Cooling
+    } else if failed {
+        V676Status::Failed
+    } else {
+        V676Status::Available
+    }
+}
+
+/// v676：行冷却文案（纯逻辑）—— 有秒数显示 2 秒级倒计时；组聚合仅知冷却账号数时显示「N 号」；
+/// 其余「—」。
+pub fn v676_row_cool_text(row: &V676Row) -> String {
+    if row.cool_left_s > 0.0 {
+        v676_fmt_cooldown(row.cool_left_s)
+    } else if row.status == V676Status::Cooling {
+        if row.cooled > 0 {
+            format!("{} 号", row.cooled)
+        } else {
+            "—".to_string()
+        }
+    } else {
+        "—".to_string()
+    }
+}
+
+/// v676：行「最近」列文案（纯逻辑）—— 优先最近一次调用成功 / 失败与耗时，其次成功 / 失败计数；
+/// 均缺失时「—」。耗时复用 fmt_ms（< 999.5ms 整数 ms，以上秒读数；0 / 非有限为「—」）。
+pub fn v676_row_latest_text(row: &V676Row) -> String {
+    let mut out = String::new();
+    match row.last_ok {
+        Some(true) => out.push_str("最近成功"),
+        Some(false) => out.push_str("最近失败"),
+        None => {}
+    }
+    if let Some(ms) = row.last_ms {
+        if ms.is_finite() && ms >= 0.0 {
+            let t = fmt_ms(ms);
+            if t != "—" {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&t);
+            }
+        }
+    }
+    if let (Some(ok), Some(fail)) = (row.ok_count, row.fail_count) {
+        if !out.is_empty() {
+            out.push_str(" · ");
+        }
+        out.push_str(&format!("成{ok}/败{fail}"));
+    }
+    if out.is_empty() {
+        if row.aggregate {
+            // 组聚合行没有调用与计数时退回「活/总」摘要，避免空列。
+            format!("活{}/{}", row.alive_accounts, row.accounts)
+        } else {
+            "—".to_string()
+        }
+    } else {
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct V676Call {
+    gid: String,
+    account: String,
+    ok: bool,
+    ms: Option<f64>,
+    ts: f64,
+}
+
+fn v676_parse_calls(calls: &[Value]) -> Vec<V676Call> {
+    let mut out = Vec::new();
+    for c in calls {
+        if !c.is_object() {
+            continue;
+        }
+        let gid = v676_first_str(c, &["gid", "group_id", "group"]).to_string();
+        let account = v676_first_str(c, &["account", "acct", "label", "account_name"]).to_string();
+        if gid.is_empty() && account.is_empty() {
+            continue;
+        }
+        let ok = c.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ms = c
+            .get("ms")
+            .or_else(|| c.get("last_ms"))
+            .and_then(v676_json_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let ts = c
+            .get("ts")
+            .or_else(|| c.get("last_ts"))
+            .and_then(v676_json_f64)
+            .unwrap_or(0.0);
+        out.push(V676Call {
+            gid,
+            account,
+            ok,
+            ms,
+            ts,
+        });
+    }
+    out
+}
+
+fn v676_latest_call<'a>(
+    calls: &'a [V676Call],
+    gid: &str,
+    account: &str,
+    account_alt: &str,
+    group_only: bool,
+) -> Option<&'a V676Call> {
+    let mut best: Option<&V676Call> = None;
+    for c in calls {
+        if c.gid != gid {
+            continue;
+        }
+        let matches_acct = group_only
+            || account.is_empty()
+            || c.account == account
+            || (!account_alt.is_empty() && c.account == account_alt);
+        if !matches_acct {
+            continue;
+        }
+        if best.map_or(true, |b| c.ts >= b.ts) {
+            best = Some(c);
+        }
+    }
+    best
+}
+
+fn v676_push_group_rows(
+    g: &Value,
+    snapshot_s: Option<f64>,
+    now_s: f64,
+    calls: &[V676Call],
+    out: &mut Vec<V676Row>,
+    agg_mode: &mut bool,
+) {
+    if !g.is_object() {
+        return;
+    }
+    let gid = v676_first_str(g, &["id", "gid", "group_id"]).to_string();
+    let name = v676_first_str(g, &["name", "group_name"]).to_string();
+    let group_name = if name.is_empty() {
+        if gid.is_empty() {
+            return;
+        }
+        gid.clone()
+    } else {
+        name.clone()
+    };
+    let group_key = if gid.is_empty() {
+        group_name.clone()
+    } else {
+        gid.clone()
+    };
+    let group_enabled = g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let group_pinned = v676_is_sensenova_text(&gid) || v676_is_sensenova_text(&name);
+    let accts = g
+        .get("accts")
+        .and_then(|v| v.as_array())
+        .or_else(|| g.get("accounts_detail").and_then(|v| v.as_array()))
+        .or_else(|| g.get("accounts_list").and_then(|v| v.as_array()))
+        .or_else(|| g.get("accounts").and_then(|v| v.as_array()));
+    if let Some(arr) = accts {
+        let mut made = 0usize;
+        for (idx, a) in arr.iter().enumerate() {
+            if !a.is_object() {
+                continue;
+            }
+            let raw = v676_first_str(a, &["name", "label", "account", "id"]).to_string();
+            let aid = v676_first_str(a, &["id", "account_id", "idx"]).to_string();
+            let acct_key = if raw.is_empty() { aid.clone() } else { raw.clone() };
+            let disp = if raw.is_empty() {
+                if aid.is_empty() {
+                    format!("账号#{}", idx + 1)
+                } else {
+                    v676_mask_account(&aid)
+                }
+            } else {
+                v676_mask_account(&raw)
+            };
+            let enabled = group_enabled
+                && a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let cool = v676_cool_secs(
+                a,
+                &["cool_left_s", "cool_left", "cooldown_left_s", "left_s"],
+                &["cool_until", "cooldown_until"],
+                snapshot_s,
+                now_s,
+            );
+            let failed_flag = a.get("failed").and_then(|v| v.as_bool()).unwrap_or(false)
+                || a.get("needs_relogin").and_then(|v| v.as_bool()).unwrap_or(false)
+                || a
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "failed" | "error" | "dead"
+                        )
+                    })
+                    .unwrap_or(false);
+            let status = v676_status_of(enabled, cool > 0.0, failed_flag);
+            let call = v676_latest_call(calls, &group_key, &acct_key, &aid, false);
+            let ok_count = v676_json_u64(a.get("ok").or_else(|| a.get("ok_count")));
+            let fail_count = v676_json_u64(a.get("fail").or_else(|| a.get("fail_count")));
+            let last_ms = call
+                .and_then(|c| c.ms)
+                .or_else(|| v676_first_f64(a, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0));
+            let last_ok = call.map(|c| c.ok);
+            let last_ts = call
+                .map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 })
+                .filter(|t| *t > 0);
+            let pinned = group_pinned || v676_is_sensenova_text(&raw) || v676_is_sensenova_text(&name);
+            out.push(V676Row {
+                section: V676Section::Groups8787,
+                group_id: group_key.clone(),
+                group_name: group_name.clone(),
+                account: disp,
+                account_raw: acct_key,
+                pinned,
+                aggregate: false,
+                status,
+                cool_left_s: cool,
+                cooled: if status == V676Status::Cooling { 1 } else { 0 },
+                accounts: 1,
+                enabled_accounts: if enabled { 1 } else { 0 },
+                alive_accounts: if enabled && status == V676Status::Available { 1 } else { 0 },
+                ok_count,
+                fail_count,
+                last_ok,
+                last_ms,
+                last_ts,
+            });
+            made += 1;
+        }
+        if made > 0 {
+            return;
+        }
+    }
+    // —— 组级聚合兜底（/api/groups 只给 accounts/alive/cooled 等计数）——
+    let num_accounts = v676_json_u64(g.get("accounts"));
+    let mut total = v676_json_u64(g.get("accounts_total"))
+        .or_else(|| v676_json_u64(g.get("account_count")))
+        .or(num_accounts)
+        .unwrap_or(0);
+    let enabled_acc = v676_json_u64(g.get("accounts_enabled"))
+        .or_else(|| v676_json_u64(g.get("enabled_accounts")))
+        .or(num_accounts)
+        .unwrap_or(0);
+    let alive_field = v676_json_u64(g.get("accounts_alive")).or_else(|| v676_json_u64(g.get("alive")));
+    let alive = alive_field.unwrap_or(enabled_acc);
+    let cooled_field = v676_json_u64(g.get("cooled")).or_else(|| v676_json_u64(g.get("cooling")));
+    let cooled = cooled_field.unwrap_or_else(|| enabled_acc.saturating_sub(alive.min(enabled_acc)));
+    total = total.max(enabled_acc).max(alive).max(cooled);
+    if total == 0 && !group_pinned {
+        return;
+    }
+    let cool = v676_cool_secs(
+        g,
+        &["cool_left_s", "cool_left", "cooldown_left_s"],
+        &[],
+        snapshot_s,
+        now_s,
+    );
+    let failed_flag = g.get("failed").and_then(|v| v.as_bool()).unwrap_or(false)
+        || (enabled_acc > 0 && alive_field.is_some() && alive == 0 && cooled == 0);
+    let status = if total == 0 {
+        V676Status::Disabled
+    } else {
+        v676_status_of(group_enabled, cool > 0.0 || (group_enabled && cooled > 0), failed_flag)
+    };
+    let call = v676_latest_call(calls, &group_key, "", "", true);
+    let ok_count = v676_json_u64(g.get("ok")).or_else(|| v676_json_u64(g.get("ok_count")));
+    let fail_count = v676_json_u64(g.get("fail")).or_else(|| v676_json_u64(g.get("fail_count")));
+    let last_ms = call
+        .and_then(|c| c.ms)
+        .or_else(|| v676_first_f64(g, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0));
+    out.push(V676Row {
+        section: V676Section::Groups8787,
+        group_id: group_key,
+        group_name,
+        account: "组聚合".to_string(),
+        account_raw: String::new(),
+        pinned: group_pinned,
+        aggregate: true,
+        status,
+        cool_left_s: cool,
+        cooled,
+        accounts: total,
+        enabled_accounts: enabled_acc.min(total),
+        alive_accounts: alive.min(total),
+        ok_count,
+        fail_count,
+        last_ok: call.map(|c| c.ok),
+        last_ms,
+        last_ts: call.map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 }).filter(|t| *t > 0),
+    });
+    *agg_mode = true;
+}
+
+fn v676_push_reverse_provider(p: &Value, now_s: f64, calls: &[V676Call], out: &mut Vec<V676Row>) {
+    if !p.is_object() {
+        return;
+    }
+    let pid = v676_first_str(p, &["id", "provider", "pid", "provider_id"]).to_string();
+    let pname = v676_first_str(p, &["name", "provider_name", "label"]).to_string();
+    let group_name = if pname.is_empty() {
+        if pid.is_empty() {
+            "反代".to_string()
+        } else {
+            pid.clone()
+        }
+    } else {
+        pname.clone()
+    };
+    let group_key = if pid.is_empty() { group_name.clone() } else { pid.clone() };
+    let group_enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let group_pinned = v676_is_sensenova_text(&pid) || v676_is_sensenova_text(&pname);
+    let accts = p
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .or_else(|| p.get("accts").and_then(|v| v.as_array()));
+    if let Some(arr) = accts {
+        let mut made = 0usize;
+        for (idx, a) in arr.iter().enumerate() {
+            if !a.is_object() {
+                continue;
+            }
+            let raw = v676_first_str(a, &["label", "name", "account", "id"]).to_string();
+            let aid = v676_first_str(a, &["id", "account_id"]).to_string();
+            let acct_key = if raw.is_empty() { aid.clone() } else { raw.clone() };
+            let disp = if raw.is_empty() {
+                let tail = v676_first_str(a, &["token_tail"]);
+                if !tail.is_empty() {
+                    format!("尾号{}", v676_mask_account(tail))
+                } else if !aid.is_empty() {
+                    v676_mask_account(&aid)
+                } else {
+                    format!("账号#{}", idx + 1)
+                }
+            } else {
+                v676_mask_account(&raw)
+            };
+            let enabled = group_enabled
+                && a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let raw_cool = v676_first_f64(a, &["cooldown_until", "cool_until"])
+                .and_then(v676_epoch_secs)
+                .map(|u| (u - now_s).max(0.0))
+                .or_else(|| v676_first_f64(a, &["cool_left_s", "cool_left", "cooldown_left_s"]))
+                .unwrap_or(0.0);
+            let cool = v676_sanitize_secs(raw_cool);
+            let failed_flag = a.get("needs_relogin").and_then(|v| v.as_bool()).unwrap_or(false)
+                || a.get("failed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let status = v676_status_of(enabled, cool > 0.0, failed_flag);
+            let call = v676_latest_call(calls, &group_key, &acct_key, &aid, false);
+            let ok_count = v676_json_u64(a.get("ok_count").or_else(|| a.get("ok")));
+            let fail_count = v676_json_u64(a.get("fail_count").or_else(|| a.get("fail")));
+            let last_ms = call
+                .and_then(|c| c.ms)
+                .or_else(|| v676_first_f64(a, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0));
+            let last_ok = call.map(|c| c.ok);
+            let last_ts = call
+                .map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 })
+                .filter(|t| *t > 0);
+            out.push(V676Row {
+                section: V676Section::Reverse,
+                group_id: group_key.clone(),
+                group_name: group_name.clone(),
+                account: disp,
+                account_raw: acct_key,
+                pinned: group_pinned || v676_is_sensenova_text(&raw),
+                aggregate: false,
+                status,
+                cool_left_s: cool,
+                cooled: if status == V676Status::Cooling { 1 } else { 0 },
+                accounts: 1,
+                enabled_accounts: if enabled { 1 } else { 0 },
+                alive_accounts: if enabled && status == V676Status::Available { 1 } else { 0 },
+                ok_count,
+                fail_count,
+                last_ok,
+                last_ms,
+                last_ts,
+            });
+            made += 1;
+        }
+        if made > 0 {
+            return;
+        }
+    }
+    let total = v676_json_u64(p.get("account_count"))
+        .or_else(|| v676_json_u64(p.get("accounts_total")))
+        .unwrap_or(0);
+    let active = v676_json_u64(p.get("active_count")).unwrap_or(0);
+    if total == 0 && !group_pinned {
+        return;
+    }
+    let status = if total == 0 || !group_enabled {
+        V676Status::Disabled
+    } else if active == 0 {
+        V676Status::Failed
+    } else {
+        V676Status::Available
+    };
+    out.push(V676Row {
+        section: V676Section::Reverse,
+        group_id: group_key,
+        group_name,
+        account: "组聚合".to_string(),
+        account_raw: String::new(),
+        pinned: group_pinned,
+        aggregate: true,
+        status,
+        cool_left_s: 0.0,
+        cooled: 0,
+        accounts: total,
+        enabled_accounts: total,
+        alive_accounts: active.min(total),
+        ok_count: None,
+        fail_count: None,
+        last_ok: None,
+        last_ms: None,
+        last_ts: None,
+    });
+}
+
+fn v676_push_reverse_flat(it: &Value, now_s: f64, calls: &[V676Call], out: &mut Vec<V676Row>) {
+    if !it.is_object() {
+        return;
+    }
+    if it.get("accounts").map_or(false, |v| v.is_array())
+        || it.get("accts").map_or(false, |v| v.is_array())
+    {
+        v676_push_reverse_provider(it, now_s, calls, out);
+        return;
+    }
+    let group_id = v676_first_str(it, &["provider_id", "provider", "group_id", "group", "id"]).to_string();
+    let group_name = v676_first_str(it, &["provider_name", "group_name", "provider", "group", "name"]).to_string();
+    let group_name = if group_name.is_empty() { group_id.clone() } else { group_name };
+    let raw = v676_first_str(it, &["label", "account", "name", "id"]).to_string();
+    if group_id.is_empty() && raw.is_empty() {
+        return;
+    }
+    let disp = if raw.is_empty() { "组聚合".to_string() } else { v676_mask_account(&raw) };
+    let enabled = it.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let raw_cool = v676_first_f64(it, &["cooldown_until", "cool_until"])
+        .and_then(v676_epoch_secs)
+        .map(|u| (u - now_s).max(0.0))
+        .or_else(|| v676_first_f64(it, &["cool_left_s", "cool_left", "cooldown_left_s"]))
+        .unwrap_or(0.0);
+    let cool = v676_sanitize_secs(raw_cool);
+    let failed_flag = it.get("needs_relogin").and_then(|v| v.as_bool()).unwrap_or(false)
+        || it.get("failed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let status = v676_status_of(enabled, cool > 0.0, failed_flag);
+    let call = v676_latest_call(calls, &group_id, &raw, "", raw.is_empty());
+    out.push(V676Row {
+        section: V676Section::Reverse,
+        group_id: group_id.clone(),
+        group_name: group_name.clone(),
+        account: disp,
+        account_raw: raw.clone(),
+        pinned: v676_is_sensenova_text(&group_id) || v676_is_sensenova_text(&group_name) || v676_is_sensenova_text(&raw),
+        aggregate: raw.is_empty(),
+        status,
+        cool_left_s: cool,
+        cooled: if status == V676Status::Cooling { 1 } else { 0 },
+        accounts: 1,
+        enabled_accounts: if enabled { 1 } else { 0 },
+        alive_accounts: if enabled && status == V676Status::Available { 1 } else { 0 },
+        ok_count: v676_json_u64(it.get("ok_count").or_else(|| it.get("ok"))),
+        fail_count: v676_json_u64(it.get("fail_count").or_else(|| it.get("fail"))),
+        last_ok: call.map(|c| c.ok),
+        last_ms: call
+            .and_then(|c| c.ms)
+            .or_else(|| v676_first_f64(it, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0)),
+        last_ts: call.map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 }).filter(|t| *t > 0),
+    });
+}
+
+fn v676_collect_reverse_doc(doc: &Value, now_s: f64, calls: &[V676Call], out: &mut Vec<V676Row>) {
+    if let Some(providers) = doc.get("providers").and_then(|v| v.as_array()) {
+        for p in providers {
+            v676_push_reverse_provider(p, now_s, calls, out);
+        }
+        return;
+    }
+    if let Some(arr) = doc.as_array() {
+        for it in arr {
+            if it.get("accounts").map_or(false, |v| v.is_array())
+                || it.get("accts").map_or(false, |v| v.is_array())
+            {
+                v676_push_reverse_provider(it, now_s, calls, out);
+            } else {
+                v676_push_reverse_flat(it, now_s, calls, out);
+            }
+        }
+        return;
+    }
+    if doc.is_object()
+        && (doc.get("accounts").map_or(false, |v| v.is_array())
+            || doc.get("accts").map_or(false, |v| v.is_array()))
+    {
+        v676_push_reverse_provider(doc, now_s, calls, out);
+    }
+}
+
+fn v676_sort_rows(rows: &mut Vec<V676Row>) {
+    rows.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| a.status.rank().cmp(&b.status.rank()))
+            .then_with(|| a.group_name.to_lowercase().cmp(&b.group_name.to_lowercase()))
+            .then_with(|| a.group_id.to_lowercase().cmp(&b.group_id.to_lowercase()))
+            .then_with(|| a.account.to_lowercase().cmp(&b.account.to_lowercase()))
+    });
+}
+
+/// v676：账号冷却总览数据提取（纯逻辑，安全容忍字段不匹配 / 非对象 / 空数据）——
+/// 8787 分组来源：优先 `stats.groups`（完整 /api/stats，可能携带 accts 账号明细），再补 `groups`
+/// （groups_full 的组级聚合）；存在 `accts` / `accounts_detail` / `accounts_list` / 数组形式 `accounts`
+/// 时输出逐账号行（掩码账号名、冷却秒数、最近调用 / 计数），否则输出组聚合行。
+/// 反代来源：`subs`（/api/subs 的 providers[].accounts[] 或数组）与 `stats.reverse_accounts` /
+/// `stats.subs_accounts` / `stats.reverse` 中可识别结构；与 8787 分组完全隔离到 `reverse`。
+/// 最近成功 / 失败 / 延迟通过 `calls`（gid + account）匹配最新一条；所有行按置顶（商汤 / sensenova）
+/// → 冷却中 → 失败 → 可用 → 停用排序，置顶账号 / 组始终在最前。
+pub fn v676_extract_accounts(
+    groups: &[Value],
+    stats: &Value,
+    calls: &[Value],
+    subs: Option<&Value>,
+    now_s: f64,
+) -> V676Snapshot {
+    let calls_parsed = v676_parse_calls(calls);
+    let stats_snap_s = v676_first_f64(stats, &["ts", "now", "snapshot_ts"])
+        .and_then(v676_epoch_secs);
+    let mut snap = V676Snapshot::default();
+    let mut seen: Vec<String> = Vec::new();
+    let stats_groups = stats
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    for g in stats_groups {
+        let id = v676_first_str(g, &["id", "gid", "group_id"]).to_string();
+        if !id.is_empty() {
+            if seen.iter().any(|x| x == &id) {
+                continue;
+            }
+            seen.push(id);
+        }
+        v676_push_group_rows(
+            g,
+            stats_snap_s,
+            now_s,
+            &calls_parsed,
+            &mut snap.groups,
+            &mut snap.aggregate_mode,
+        );
+    }
+    for g in groups {
+        let id = v676_first_str(g, &["id", "gid", "group_id"]).to_string();
+        if !id.is_empty() {
+            if seen.iter().any(|x| x == &id) {
+                continue;
+            }
+            seen.push(id);
+        }
+        v676_push_group_rows(
+            g,
+            None,
+            now_s,
+            &calls_parsed,
+            &mut snap.groups,
+            &mut snap.aggregate_mode,
+        );
+    }
+    if let Some(s) = subs {
+        v676_collect_reverse_doc(s, now_s, &calls_parsed, &mut snap.reverse);
+    }
+    for key in ["reverse_accounts", "subs_accounts"] {
+        if let Some(arr) = stats.get(key).and_then(|v| v.as_array()) {
+            for it in arr {
+                v676_push_reverse_flat(it, now_s, &calls_parsed, &mut snap.reverse);
+            }
+        }
+    }
+    if let Some(obj) = stats.get("subs").or_else(|| stats.get("subscriptions")) {
+        v676_collect_reverse_doc(obj, now_s, &calls_parsed, &mut snap.reverse);
+    }
+    if let Some(arr) = stats.get("reverse").and_then(|v| v.as_array()) {
+        for it in arr {
+            if it.get("accounts").map_or(false, |v| v.is_array())
+                || it.get("accts").map_or(false, |v| v.is_array())
+            {
+                v676_push_reverse_provider(it, now_s, &calls_parsed, &mut snap.reverse);
+            } else if it.get("cool_left_s").is_some()
+                || it.get("cooldown_until").is_some()
+                || it.get("account").is_some()
+                || it.get("label").is_some()
+            {
+                v676_push_reverse_flat(it, now_s, &calls_parsed, &mut snap.reverse);
+            }
+        }
+    }
+    v676_sort_rows(&mut snap.groups);
+    v676_sort_rows(&mut snap.reverse);
+    snap
+}
+
+/// v676：带 `/api/accounts`（如 `/api/accounts?status=cooled` 的 `accounts_cooled` 缓存）的扩展提取。
+/// 在基础快照之上追加逐账号行（与 stats.groups 的 accts 明细按 gid + name 去重）：
+/// 兼容 `data[]` 数组与裸数组；行字段 `gid/group_name/name/enabled/group_enabled/cool_left_s/ok/fail/last_ms`。
+/// 追加行同样走 8787 分组分区、掩码、状态分类与置顶排序；不改变基础快照的组聚合兜底语义。
+/// 调用点：ovmods::cooldown_overview；测试：v676_extract_accounts_cooled_merge。
+pub fn v676_extract_with_accounts(
+    groups: &[Value],
+    stats: &Value,
+    calls: &[Value],
+    subs: Option<&Value>,
+    accounts_doc: Option<&Value>,
+    accounts_snap_s: Option<f64>,
+    now_s: f64,
+) -> V676Snapshot {
+    let mut snap = v676_extract_accounts(groups, stats, calls, subs, now_s);
+    let Some(doc) = accounts_doc else {
+        return snap;
+    };
+    if doc.is_null() {
+        return snap;
+    }
+    let rows: &[Value] = doc
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .or_else(|| doc.as_array().map(|a| a.as_slice()))
+        .unwrap_or(&[]);
+    let calls_parsed = v676_parse_calls(calls);
+    for a in rows {
+        if !a.is_object() {
+            continue;
+        }
+        let gid = v676_first_str(a, &["gid", "group_id"]).to_string();
+        let raw = v676_first_str(a, &["name", "account", "label"]).to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        let gname = v676_first_str(a, &["group_name", "group"]).to_string();
+        let group_name = if gname.is_empty() {
+            if gid.is_empty() {
+                "未分组".to_string()
+            } else {
+                gid.clone()
+            }
+        } else {
+            gname.clone()
+        };
+        let group_key = if gid.is_empty() { group_name.clone() } else { gid.clone() };
+        if snap.groups.iter().any(|r| {
+            r.section == V676Section::Groups8787
+                && !r.aggregate
+                && r.group_id == group_key
+                && r.account_raw == raw
+        }) {
+            continue;
+        }
+        let group_enabled = a.get("group_enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let enabled = group_enabled && a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let cool = v676_cool_secs(
+            a,
+            &["cool_left_s", "cool_left", "cooldown_left_s"],
+            &["cool_until", "cooldown_until"],
+            accounts_snap_s,
+            now_s,
+        );
+        let failed_flag = a.get("failed").and_then(|v| v.as_bool()).unwrap_or(false)
+            || a.get("needs_relogin").and_then(|v| v.as_bool()).unwrap_or(false)
+            || a
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "failed" | "error" | "dead"
+                    )
+                })
+                .unwrap_or(false);
+        let status = v676_status_of(enabled, cool > 0.0, failed_flag);
+        let call = v676_latest_call(&calls_parsed, &group_key, &raw, "", false);
+        let disp = v676_mask_account(&raw);
+        let pinned = v676_is_sensenova_text(&group_key)
+            || v676_is_sensenova_text(&group_name)
+            || v676_is_sensenova_text(&raw);
+        snap.groups.push(V676Row {
+            section: V676Section::Groups8787,
+            group_id: group_key,
+            group_name,
+            account: disp,
+            account_raw: raw,
+            pinned,
+            aggregate: false,
+            status,
+            cool_left_s: cool,
+            cooled: if status == V676Status::Cooling { 1 } else { 0 },
+            accounts: 1,
+            enabled_accounts: if enabled { 1 } else { 0 },
+            alive_accounts: if enabled && status == V676Status::Available { 1 } else { 0 },
+            ok_count: v676_json_u64(a.get("ok").or_else(|| a.get("ok_count"))),
+            fail_count: v676_json_u64(a.get("fail").or_else(|| a.get("fail_count"))),
+            last_ok: call.map(|c| c.ok),
+            last_ms: call
+                .and_then(|c| c.ms)
+                .or_else(|| v676_first_f64(a, &["last_ms", "ms"]).filter(|v| v.is_finite() && *v > 0.0)),
+            last_ts: call
+                .map(|c| if c.ts.is_finite() { c.ts as i64 } else { 0 })
+                .filter(|t| *t > 0),
+        });
+    }
+    v676_sort_rows(&mut snap.groups);
+    snap
+}
+
+/// v676：行标题（纯逻辑）—— 分组 + 掩码账号；组聚合行显示「组名 · 组聚合」。
+pub fn v676_row_title(row: &V676Row) -> String {
+    if row.aggregate {
+        format!("{} · 组聚合", row.group_name)
+    } else {
+        format!("{} · {}", row.group_name, row.account)
+    }
+}
+
+/// v676：置顶标记（纯逻辑）—— 商汤 / sensenova 行返回 ★，其余空串（UI 以强调色单独绘制）。
+pub fn v676_pin_marker(row: &V676Row) -> &'static str {
+    if row.pinned {
+        "★"
+    } else {
+        ""
+    }
+}
+
+/// v676：面板行单元格预算（纯逻辑，便于窄宽回归）—— 返回 (名称列宽, 最近调用列宽)。
+/// 固定占用：前置标记 14 + 状态 40 + 冷却 44 + 间隙 12 = 110px。
+/// 宽 < 360 或极窄时隐藏最近调用列（latest_w = 0）；宽 ≥ 360 时最近调用列取可用宽 38%
+/// 并夹在 [64, 160]，名称列吃剩余宽度（下限 40）；非有限 / 非正宽回落 (20, 0)。
+pub fn v676_row_budget(width: f32) -> (f32, f32) {
+    const FIXED: f32 = 110.0;
+    if !width.is_finite() || width <= 0.0 {
+        return (20.0, 0.0);
+    }
+    if width < 360.0 {
+        return ((width - FIXED).max(20.0), 0.0);
+    }
+    let avail = (width - FIXED).max(40.0);
+    let latest = (avail * 0.38).clamp(64.0, 160.0).min((avail - 40.0).max(0.0));
+    (avail - latest, latest)
+}
+
+/// v676：冷却面板布局（纯逻辑，便于高度封顶 / 窄宽回归）—— 返回 (是否左右双栏, 每栏可见行数)。
+/// 面板头部占 13px，每行 15px；总高不足 28px 返回 (false, 0)（不绘制）。
+/// 宽 ≥ 620px 左右双栏并列 8787 分组与反代两个子区；否则单栏顺序展示。
+/// 行数 = floor((高 − 13) ÷ 15)，夹在 [1, 64]；非有限 / 退化输入安全回落。
+pub fn v676_panel_plan(width: f32, height: f32) -> (bool, usize) {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height < 28.0 {
+        return (false, 0);
+    }
+    let n = ((height - 13.0) / 15.0).floor();
+    if !n.is_finite() || n < 1.0 {
+        return (false, 0);
+    }
+    let rows = (n as usize).min(64);
+    (width >= 620.0, rows)
+}
+
+/// v676：分页边界（纯逻辑）—— 返回 (夹紧后的页码, start, end, 总页数)；per_page=0 按 1 计；
+/// total=0 / 越界页码均安全回落（页数至少 1）。
+pub fn v676_page_bounds(total: usize, per_page: usize, page: usize) -> (usize, usize, usize, usize) {
+    let per = per_page.max(1);
+    // 先除后补余数，避免 total + (per − 1) 在 usize::MAX 附近饱和丢尾页。
+    let pages = if total == 0 {
+        1
+    } else {
+        total / per + usize::from(total % per != 0)
+    };
+    let p = page.min(pages.saturating_sub(1));
+    let start = p.saturating_mul(per).min(total);
+    let end = start.saturating_add(per).min(total);
+    (p, start, end, pages)
+}
+
+/// v676：可见行数 / 高度封顶（纯逻辑）—— 非有限 / 非正输入回落 0；结果夹在 [0, max_rows]，
+/// 且硬上限 64 行，避免超大卡片一次性铺满整页。
+pub fn v676_visible_rows(avail_h: f32, row_h: f32, max_rows: usize) -> usize {
+    if !avail_h.is_finite() || !row_h.is_finite() || avail_h <= 0.0 || row_h <= 0.0 {
+        return 0;
+    }
+    let n = (avail_h / row_h).floor();
+    if !n.is_finite() || n <= 0.0 {
+        return 0;
+    }
+    (n as usize).min(max_rows.min(64))
+}
+
+#[cfg(test)]
+mod v676_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v676_cooldown_format_and_sanitize() {
+        // 非有限 / 负数 / -0.0 全部清洗为 0 -> "0s"。
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(v676_sanitize_secs(bad), 0.0);
+            assert_eq!(v676_fmt_cooldown(bad), "0s");
+        }
+        // ≤ 2s：0.1s 精度，正数最小显示 0.1s，避免 0.0s 歧义。
+        assert_eq!(v676_fmt_cooldown(0.01), "0.1s");
+        assert_eq!(v676_fmt_cooldown(0.04), "0.1s");
+        assert_eq!(v676_fmt_cooldown(0.05), "0.1s");
+        assert_eq!(v676_fmt_cooldown(0.5), "0.5s");
+        assert_eq!(v676_fmt_cooldown(1.34), "1.3s");
+        assert_eq!(v676_fmt_cooldown(1.96), "2.0s");
+        assert_eq!(v676_fmt_cooldown(2.0), "2.0s");
+        // > 2s：整数秒；极大值封顶为 >9999s。
+        assert_eq!(v676_fmt_cooldown(2.01), "2s");
+        assert_eq!(v676_fmt_cooldown(2.6), "3s");
+        assert_eq!(v676_fmt_cooldown(59.4), "59s");
+        assert_eq!(v676_fmt_cooldown(9999.0), "9999s");
+        assert_eq!(v676_fmt_cooldown(9999.5), ">9999s");
+        assert_eq!(v676_fmt_cooldown(1e9), ">9999s");
+        assert_eq!(v676_fmt_cooldown(f64::MAX), ">9999s");
+        // 快照扣减：有限正 elapsed 扣减并夹 0；非有限 / 未来快照不扣减。
+        assert_eq!(v676_effective_cool(1.8, Some(100.0), 100.5), 1.3);
+        assert_eq!(v676_effective_cool(0.4, Some(100.0), 100.5), 0.0);
+        assert_eq!(v676_effective_cool(3.5, None, 100.5), 3.5);
+        assert_eq!(v676_effective_cool(3.5, Some(101.0), 100.5), 3.5);
+        assert_eq!(v676_effective_cool(f64::NAN, Some(100.0), 100.5), 0.0);
+        assert_eq!(v676_effective_cool(1.2, Some(f64::NAN), 100.5), 1.2);
+        assert_eq!(v676_effective_cool(1.2, Some(100.0), f64::INFINITY), 1.2);
+    }
+
+    #[test]
+    fn v676_mask_account_chinese_safe() {
+        assert_eq!(v676_mask_account(""), "—");
+        assert_eq!(v676_mask_account("   "), "—");
+        assert_eq!(v676_mask_account("a"), "a***");
+        assert_eq!(v676_mask_account("ab"), "a***");
+        assert_eq!(v676_mask_account("张三丰"), "张***丰");
+        assert_eq!(v676_mask_account("一二三四五"), "一***五");
+        assert_eq!(v676_mask_account("alice"), "a***e");
+        assert_eq!(v676_mask_account("alice@example.com"), "ali***com");
+        assert_eq!(v676_mask_account("一二三四五六七八九十"), "一二***九十");
+        assert_eq!(v676_mask_account("超长中文账号名称示例九八七六五四三二一"), "超长中***三二一");
+        // 按字符而非字节切分：不应 panic 且保留完整 UTF-8。
+        assert_eq!(v676_mask_account("😀😀😀😀😀😀😀"), "😀😀***😀😀");
+        assert!(!v676_mask_account("alice@example.com").contains("alice@example"));
+        // 手机号 / 邮箱中部料被遮蔽。
+        assert_eq!(v676_mask_account("13800138000"), "138***000");
+    }
+
+    #[test]
+    fn v676_pin_and_sort_helpers() {
+        assert!(v676_is_sensenova_text("sensenova"));
+        assert!(v676_is_sensenova_text("SenseNova-主力"));
+        assert!(v676_is_sensenova_text("商汤主力"));
+        assert!(v676_is_sensenova_text("x商汤y"));
+        assert!(!v676_is_sensenova_text("openai"));
+        assert!(!v676_is_sensenova_text(""));
+
+        let mk = |group: &str, acct: &str, pinned: bool, status: V676Status, cool: f64| V676Row {
+            section: V676Section::Groups8787,
+            group_id: group.to_string(),
+            group_name: group.to_string(),
+            account: acct.to_string(),
+            account_raw: acct.to_string(),
+            pinned,
+            aggregate: false,
+            status,
+            cool_left_s: cool,
+            cooled: if status == V676Status::Cooling { 1 } else { 0 },
+            accounts: 1,
+            enabled_accounts: 1,
+            alive_accounts: if status == V676Status::Available { 1 } else { 0 },
+            ok_count: None,
+            fail_count: None,
+            last_ok: None,
+            last_ms: None,
+            last_ts: None,
+        };
+        let mut rows = vec![
+            mk("z", "a", false, V676Status::Available, 0.0),
+            mk("b", "b", false, V676Status::Cooling, 1.5),
+            mk("a", "c", false, V676Status::Failed, 0.0),
+            mk("z", "d", true, V676Status::Available, 0.0),
+            mk("a", "e", true, V676Status::Cooling, 0.8),
+            mk("a", "f", false, V676Status::Disabled, 0.0),
+        ];
+        v676_sort_rows(&mut rows);
+        let order: Vec<(String, String)> = rows.iter().map(|r| (r.group_name.clone(), r.account.clone())).collect();
+        // 置顶优先（其中冷却中排在可用前）；非置顶按 冷却中 -> 失败 -> 可用 -> 停用。
+        assert_eq!(
+            order,
+            vec![
+                ("a".to_string(), "e".to_string()),
+                ("z".to_string(), "d".to_string()),
+                ("b".to_string(), "b".to_string()),
+                ("a".to_string(), "c".to_string()),
+                ("z".to_string(), "a".to_string()),
+                ("a".to_string(), "f".to_string()),
+            ]
+        );
+        assert!(rows[0].pinned && rows[1].pinned);
+        assert!(!rows[2].pinned);
+    }
+
+    #[test]
+    fn v676_extract_accounts_and_fallback() {
+        // 1) stats.groups 携带 accts 明细：快照扣减 + 状态 + 最近调用匹配 + 置顶排序。
+        let stats = json!({
+            "ts": 100000.0, // 秒级 100.0s
+            "groups": [
+                {
+                    "id": "normal_g", "name": "普通组", "enabled": true,
+                    "accts": [
+                        {"idx": 0, "name": "alice@example.com", "enabled": true, "cool_left_s": 1.8, "ok": 3, "fail": 1},
+                        {"idx": 1, "name": "停用号", "enabled": false},
+                        {"idx": 2, "name": "故障号", "enabled": true, "failed": true},
+                        {"idx": 3, "name": "负冷号", "enabled": true, "cool_left_s": -9, "needs_relogin": true}
+                    ]
+                },
+                {
+                    "id": "sensenova", "name": "商汤", "enabled": true,
+                    "accts": [
+                        {"idx": 0, "name": "商汤主号sensenova-key", "enabled": true, "cool_left_s": 3.5, "ok": 10, "fail": 0},
+                        {"idx": 1, "name": "普通号", "enabled": true, "cool_left_s": "NaN"}
+                    ]
+                }
+            ]
+        });
+        let calls = vec![
+            json!({"gid": "normal_g", "account": "alice@example.com", "ok": false, "ms": 250.0, "ts": 90}),
+            json!({"gid": "normal_g", "account": "alice@example.com", "ok": true, "ms": 120.0, "ts": 95}),
+            json!({"gid": "sensenova", "account": "普通号", "ok": true, "ms": 999.6, "ts": 98}),
+        ];
+        let snap = v676_extract_accounts(&[], &stats, &calls, None, 100000.5);
+        assert!(!snap.aggregate_mode);
+        assert_eq!(snap.groups.len(), 6);
+        // 置顶：sensenova 组全部在最前（冷却中 1.3s 的 alice 不在置顶组，应排在置顶之后）。
+        // 置顶组内按状态排序：冷却中的商汤主号排在可用的普通号之前。
+        assert!(snap.groups[0].pinned);
+        assert_eq!(snap.groups[0].group_id, "sensenova");
+        assert_eq!(snap.groups[0].account, "商汤主***key"); // 17 字符保留首尾 3 字符
+        assert_eq!(snap.groups[0].status, V676Status::Cooling); // 3.5 - 0.5 = 3.0s
+        assert_eq!(snap.groups[0].cool_left_s, 3.0);
+        assert_eq!(snap.groups[0].last_ok, None);
+        assert_eq!(snap.groups[0].last_ms, None);
+        assert_eq!(v676_row_latest_text(&snap.groups[0]), "成10/败0");
+        assert_eq!(snap.groups[1].account, "普***号"); // 3 字中文
+        assert_eq!(snap.groups[1].status, V676Status::Available);
+        assert_eq!(snap.groups[1].last_ok, Some(true));
+        assert_eq!(snap.groups[1].last_ms, Some(999.6));
+        assert_eq!(v676_row_latest_text(&snap.groups[1]), "最近成功 1.00 s");
+        let alice = snap.groups.iter().find(|r| r.account_raw == "alice@example.com").unwrap();
+        assert_eq!(alice.status, V676Status::Cooling);
+        assert!((alice.cool_left_s - 1.3).abs() < 1e-9);
+        assert_eq!(v676_row_cool_text(alice), "1.3s");
+        assert_eq!(alice.last_ok, Some(true));
+        assert_eq!(alice.last_ms, Some(120.0));
+        assert_eq!(v676_row_latest_text(alice), "最近成功 120 ms · 成3/败1");
+        let disabled = snap.groups.iter().find(|r| r.account_raw == "停用号").unwrap();
+        assert_eq!(disabled.status, V676Status::Disabled);
+        let failed = snap.groups.iter().find(|r| r.account_raw == "故障号").unwrap();
+        assert_eq!(failed.status, V676Status::Failed);
+        let neg = snap.groups.iter().find(|r| r.account_raw == "负冷号").unwrap();
+        // needs_relogin 且无冷却 -> 失败；负冷冷却归 0。
+        assert_eq!(neg.status, V676Status::Failed);
+        assert_eq!(neg.cool_left_s, 0.0);
+
+        // 2) groups_full 只有聚合字段：输出组聚合行，cooled 推导 / 置顶 / 最近调用。
+        let groups = vec![
+            json!({"id": "g1", "name": "分组一", "enabled": true, "accounts": 3, "alive": 1, "cooled": 2, "ok": 12, "fail": 4}),
+            json!({"id": "g2", "name": "全挂组", "enabled": true, "accounts": 2, "alive": 0, "cooled": 0}),
+            json!({"id": "g3", "name": "停用组", "enabled": false, "accounts": 2, "alive": 2}),
+            json!({"id": "g4", "name": "空组", "enabled": true, "accounts": 0, "alive": 0}),
+            json!({"id": "sensenova", "name": "商汤", "enabled": true, "accounts": 2, "alive": 1}),
+            json!({"id": null, "bad": true}),
+            json!(42),
+        ];
+        let snap2 = v676_extract_accounts(&groups, &json!({}), &[json!({"gid": "g1", "ok": true, "ms": 88.0, "ts": 7})], None, 100.0);
+        assert!(snap2.aggregate_mode);
+        // 空组跳过；sensenova 置顶；g1 冷却中；g2 失败；g3 停用。
+        assert_eq!(snap2.groups.len(), 4);
+        assert!(snap2.groups[0].pinned);
+        assert_eq!(snap2.groups[0].group_id, "sensenova");
+        assert_eq!(snap2.groups[0].status, V676Status::Cooling);
+        assert_eq!(snap2.groups[0].cooled, 1);
+        assert!(snap2.groups[0].aggregate);
+        assert_eq!(v676_row_cool_text(&snap2.groups[0]), "1 号");
+        let g1 = snap2.groups.iter().find(|r| r.group_id == "g1").unwrap();
+        assert_eq!(g1.status, V676Status::Cooling);
+        assert_eq!(g1.account, "组聚合");
+        assert_eq!(g1.accounts, 3);
+        assert_eq!(g1.enabled_accounts, 3);
+        assert_eq!(g1.alive_accounts, 1);
+        assert_eq!(g1.cooled, 2);
+        assert_eq!(g1.ok_count, Some(12));
+        assert_eq!(g1.fail_count, Some(4));
+        assert_eq!(v676_row_cool_text(g1), "2 号");
+        assert_eq!(v676_row_latest_text(g1), "最近成功 88 ms · 成12/败4");
+        let g2 = snap2.groups.iter().find(|r| r.group_id == "g2").unwrap();
+        assert_eq!(g2.status, V676Status::Failed);
+        let g3 = snap2.groups.iter().find(|r| r.group_id == "g3").unwrap();
+        assert_eq!(g3.status, V676Status::Disabled);
+
+        // 3) 字段不匹配 / 非对象 / 非数组 / 字符串数值与异常冷却安全回落。
+        let weird = json!({
+            "groups": [
+                {"id": 123, "name": ["not", "str"], "accounts": "4", "accounts_alive": "1", "cool_left_s": "1.5", "enabled": "yes"},
+                "not-an-object",
+                {"id": "s", "name": "SenseNova", "accounts": 1, "alive": 1, "accts": "not-array"}
+            ]
+        });
+        let snap3 = v676_extract_accounts(&[], &weird, &[], None, 10.0);
+        // id=123 非字符串 -> 丢弃；sensenova 组聚合置顶。
+        assert_eq!(snap3.groups.len(), 1);
+        assert_eq!(snap3.groups[0].group_name, "SenseNova");
+        assert!(snap3.groups[0].pinned);
+        let bad_calls = vec![json!({"gid": "s", "account": "x", "ok": true, "ms": "bad", "ts": 1}), json!("junk")];
+        let snap4 = v676_extract_accounts(&[], &json!({"groups": [{"id": "s2", "name": "S2", "accounts": 1, "alive": 1}]}), &bad_calls, None, 1.0);
+        assert_eq!(snap4.groups.len(), 1);
+        assert_eq!(snap4.groups[0].status, V676Status::Available);
+        // 组聚合 accts 非数组时回落聚合；字符串 cooled / 非有限字符串安全。
+        let agg_weird = json!({"id": "w", "name": "怪组", "accounts": "5", "alive": "2", "cooled": "3", "cool_left_s": "inf"});
+        let snap5 = v676_extract_accounts(&[agg_weird], &json!({}), &[], None, 1.0);
+        assert_eq!(snap5.groups.len(), 1);
+        assert_eq!(snap5.groups[0].accounts, 5);
+        assert_eq!(snap5.groups[0].cooled, 3);
+        assert_eq!(snap5.groups[0].status, V676Status::Cooling);
+        assert_eq!(snap5.groups[0].cool_left_s, 0.0);
+    }
+
+    #[test]
+    fn v676_extract_reverse_subs_and_split() {
+        let subs = json!({
+            "providers": [
+                {
+                    "id": "openai", "name": "OpenAI 反代", "enabled": true,
+                    "accounts": [
+                        {"id": "a1", "label": "user@example.com", "enabled": true, "cooldown_until": 110, "ok_count": 4, "fail_count": 0},
+                        {"id": "a2", "label": "备用号", "enabled": true, "cooldown_until": 99, "ok_count": 1, "fail_count": 2, "needs_relogin": true},
+                        {"id": "a3", "label": "停用号", "enabled": false},
+                        {"id": "a4", "label": "短冷号", "enabled": true, "cooldown_until": 101.5, "token_tail": "abcd1234"}
+                    ]
+                },
+                {
+                    "id": "sensenova_rev", "name": "商汤反代", "enabled": true,
+                    "accounts": [
+                        {"id": "s1", "label": "sensenova-main", "enabled": true, "cool_left_s": 0.7}
+                    ]
+                }
+            ]
+        });
+        let calls = vec![
+            json!({"gid": "openai", "account": "user@example.com", "ok": false, "ms": 400.0, "ts": 10}),
+            json!({"gid": "openai", "account": "备用号", "ok": true, "ms": 50.0, "ts": 20}),
+        ];
+        let snap = v676_extract_accounts(&[], &json!({}), &calls, Some(&subs), 100.0);
+        assert!(snap.groups.is_empty());
+        assert_eq!(snap.reverse.len(), 5);
+        // sensenova 反代账号置顶，短冷 0.7s 按 0.1s 精度。
+        assert!(snap.reverse[0].pinned);
+        assert_eq!(snap.reverse[0].group_id, "sensenova_rev");
+        assert_eq!(snap.reverse[0].status, V676Status::Cooling);
+        assert_eq!(v676_row_cool_text(&snap.reverse[0]), "0.7s");
+        let a1 = snap.reverse.iter().find(|r| r.account_raw == "user@example.com").unwrap();
+        assert_eq!(a1.status, V676Status::Cooling);
+        assert_eq!(a1.cool_left_s, 10.0);
+        assert_eq!(a1.last_ok, Some(false));
+        assert_eq!(a1.last_ms, Some(400.0));
+        assert_eq!(a1.section, V676Section::Reverse);
+        assert_eq!(a1.account, "use***com");
+        let a2 = snap.reverse.iter().find(|r| r.account_raw == "备用号").unwrap();
+        // 冷却已过期但 needs_relogin -> 失败优先于可用。
+        assert_eq!(a2.status, V676Status::Failed);
+        assert_eq!(a2.cool_left_s, 0.0);
+        assert_eq!(a2.last_ok, Some(true));
+        let a3 = snap.reverse.iter().find(|r| r.account_raw == "停用号").unwrap();
+        assert_eq!(a3.status, V676Status::Disabled);
+        let a4 = snap.reverse.iter().find(|r| r.account_raw == "短冷号").unwrap();
+        assert_eq!(v676_row_cool_text(a4), "1.5s");
+        // 8787 分组与反代完全隔离：同一个 snap 内分组行只在 groups，section 不串。
+        let groups = vec![json!({"id": "g1", "name": "8787 组", "accounts": 1, "alive": 1})];
+        let snap2 = v676_extract_accounts(&groups, &json!({}), &[], Some(&subs), 100.0);
+        assert_eq!(snap2.groups.len(), 1);
+        assert_eq!(snap2.groups[0].section, V676Section::Groups8787);
+        assert_eq!(snap2.reverse.len(), 5);
+        assert!(snap2.reverse.iter().all(|r| r.section == V676Section::Reverse));
+        // 反代文档: stats.reverse_accounts 扁平数组与空 / 畸形 subs 安全。
+        let stats = json!({
+            "reverse_accounts": [
+                {"provider": "revA", "provider_name": "反代A", "account": "acc1", "enabled": true, "cool_left_s": 1.2, "ok": 2, "fail": 1},
+                {"provider": "revB", "provider_name": "反代B", "account": "acc2", "enabled": false}
+            ]
+        });
+        let snap3 = v676_extract_accounts(&[], &stats, &[], Some(&json!("bad")), 50.0);
+        assert_eq!(snap3.reverse.len(), 2);
+        assert_eq!(snap3.reverse[0].group_name, "反代A");
+        assert_eq!(snap3.reverse[0].status, V676Status::Cooling);
+        assert_eq!(snap3.reverse[0].cool_left_s, 1.2);
+        assert_eq!(snap3.reverse[1].status, V676Status::Disabled);
+        let empty = v676_extract_accounts(&[], &json!({}), &[], None, 0.0);
+        assert!(empty.groups.is_empty() && empty.reverse.is_empty());
+    }
+
+    #[test]
+    fn v676_page_and_visible_rows_bounds() {
+        assert_eq!(v676_page_bounds(0, 5, 0), (0, 0, 0, 1));
+        assert_eq!(v676_page_bounds(0, 0, 99), (0, 0, 0, 1));
+        assert_eq!(v676_page_bounds(12, 5, 0), (0, 0, 5, 3));
+        assert_eq!(v676_page_bounds(12, 5, 2), (2, 10, 12, 3));
+        assert_eq!(v676_page_bounds(12, 5, 99), (2, 10, 12, 3));
+        // 极大值饱和：不溢出、页码夹紧到最后一页、区间不越界。
+        let (p, s, e, pages) = v676_page_bounds(usize::MAX, 10, usize::MAX);
+        assert_eq!(pages, usize::MAX / 10 + 1);
+        assert_eq!(p, pages - 1);
+        assert_eq!(s, (pages - 1) * 10);
+        assert_eq!(e, usize::MAX);
+        assert_eq!(v676_page_bounds(usize::MAX, usize::MAX, 0), (0, 0, usize::MAX, 1));
+        for total in 0..40usize {
+            for per in 0..8usize {
+                for page in 0..12usize {
+                    let (p, s, e, pages) = v676_page_bounds(total, per, page);
+                    assert!(p < pages || total == 0);
+                    assert!(s <= e && e <= total);
+                    assert!(pages >= 1);
+                }
+            }
+        }
+        assert_eq!(v676_visible_rows(100.0, 20.0, 8), 5);
+        assert_eq!(v676_visible_rows(100.0, 20.0, 3), 3);
+        assert_eq!(v676_visible_rows(19.9, 20.0, 8), 0);
+        assert_eq!(v676_visible_rows(-10.0, 20.0, 8), 0);
+        assert_eq!(v676_visible_rows(f32::NAN, 20.0, 8), 0);
+        assert_eq!(v676_visible_rows(f32::INFINITY, 20.0, 8), 0);
+        assert_eq!(v676_visible_rows(100.0, 0.0, 8), 0);
+        assert_eq!(v676_visible_rows(100.0, f32::NAN, 8), 0);
+        assert_eq!(v676_visible_rows(1e9, 20.0, 999), 64);
+    }
+
+    #[test]
+    fn v676_extract_accounts_cooled_merge() {
+        let groups = vec![
+            json!({"id": "g1", "name": "普通组", "accounts": 2, "alive": 1, "cooled": 1, "ok": 5, "fail": 2}),
+            json!({"id": "g2", "name": "无冷组", "accounts": 1, "alive": 1}),
+        ];
+        let accounts_doc = json!({
+            "total": 3,
+            "summary": {"all": 4, "alive": 2, "cooled": 2, "disabled": 0},
+            "data": [
+                {
+                    "gid": "g1", "group_name": "普通组", "name": "cool@example.com",
+                    "enabled": true, "group_enabled": true, "cool_left_s": 1.8,
+                    "ok": 3, "fail": 1, "last_ms": 120, "inflight": 0, "health": 0.8
+                },
+                {
+                    "gid": "g1", "group_name": "普通组", "name": "停用号",
+                    "enabled": false, "group_enabled": true, "cool_left_s": 0
+                },
+                {
+                    "gid": "sensenova", "group_name": "商汤", "name": "商汤主号",
+                    "enabled": true, "group_enabled": true, "cool_left_s": 0.7,
+                    "ok": 9, "fail": 0, "last_ms": 0
+                },
+                "not-an-object",
+                {"gid": "g1", "name": ""},
+            ]
+        });
+        let calls = vec![
+            json!({"gid": "g1", "account": "cool@example.com", "ok": false, "ms": 300.0, "ts": 10}),
+            json!({"gid": "g1", "account": "cool@example.com", "ok": true, "ms": 250.0, "ts": 20}),
+        ];
+        // 缓存响应生成于 100.0s（1.8s 冷却），当前 100.5s：扣减 0.5s → 1.3s。
+        let snap = v676_extract_with_accounts(
+            &groups,
+            &json!({}),
+            &calls,
+            None,
+            Some(&accounts_doc),
+            Some(100.0),
+            100.5,
+        );
+        // 基础快照的 2 个组聚合行 + 追加的 3 个账号行（空名 / 非对象跳过）。
+        assert!(snap.aggregate_mode);
+        assert_eq!(snap.groups.len(), 5);
+        // 置顶：sensenova 组聚合 + sensenova 账号行（均为置顶；冷却中排在非冷却前）。
+        assert!(snap.groups[0].pinned);
+        assert_eq!(snap.groups[0].group_id, "sensenova");
+        assert!(snap.groups.iter().any(|r| r.pinned && r.group_id == "sensenova" && !r.aggregate));
+        let acc = snap
+            .groups
+            .iter()
+            .find(|r| !r.aggregate && r.account_raw == "cool@example.com")
+            .unwrap();
+        assert_eq!(acc.section, V676Section::Groups8787);
+        assert_eq!(acc.account, "coo***com");
+        assert_eq!(acc.status, V676Status::Cooling);
+        assert!((acc.cool_left_s - 1.3).abs() < 1e-9);
+        assert_eq!(v676_row_cool_text(acc), "1.3s");
+        assert_eq!(acc.ok_count, Some(3));
+        assert_eq!(acc.fail_count, Some(1));
+        assert_eq!(acc.last_ok, Some(true));
+        assert_eq!(acc.last_ms, Some(250.0));
+        assert_eq!(v676_row_latest_text(acc), "最近成功 250 ms · 成3/败1");
+        assert_eq!(v676_row_title(acc), "普通组 · coo***com");
+        assert_eq!(v676_pin_marker(acc), "");
+        let dis = snap
+            .groups
+            .iter()
+            .find(|r| !r.aggregate && r.account_raw == "停用号")
+            .unwrap();
+        assert_eq!(dis.status, V676Status::Disabled);
+        // 组聚合行仍保留；无调用与计数时「最近」列回落「活/总」摘要。
+        let agg = snap.groups.iter().find(|r| r.aggregate && r.group_id == "g1").unwrap();
+        assert_eq!(v676_row_title(agg), "普通组 · 组聚合");
+        assert_eq!(v676_row_latest_text(agg), "最近成功 250 ms · 成5/败2");
+        let agg2 = snap.groups.iter().find(|r| r.aggregate && r.group_id == "g2").unwrap();
+        assert_eq!(v676_row_latest_text(agg2), "活1/1");
+        let pinned_acc = snap
+            .groups
+            .iter()
+            .find(|r| !r.aggregate && r.group_id == "sensenova")
+            .unwrap();
+        assert!(pinned_acc.pinned);
+        assert_eq!(v676_pin_marker(pinned_acc), "★");
+        assert!((pinned_acc.cool_left_s - 0.2).abs() < 1e-9);
+        assert_eq!(v676_row_cool_text(pinned_acc), "0.2s");
+
+        // 去重：stats.groups 已带同名 accts 明细时，不再追加同账号行。
+        let stats = json!({
+            "groups": [{
+                "id": "g1", "name": "普通组", "enabled": true,
+                "accts": [{"name": "cool@example.com", "enabled": true, "cool_left_s": 1.8}]
+            }]
+        });
+        let snap2 =
+            v676_extract_with_accounts(&[], &stats, &[], None, Some(&accounts_doc), None, 100.0);
+        let hits = snap2
+            .groups
+            .iter()
+            .filter(|r| !r.aggregate && r.account_raw == "cool@example.com")
+            .count();
+        assert_eq!(hits, 1);
+        // 空 / 畸形文档安全回落。
+        let none =
+            v676_extract_with_accounts(&[], &json!({}), &[], None, Some(&json!("bad")), None, 1.0);
+        assert!(none.groups.is_empty());
+        let null_doc =
+            v676_extract_with_accounts(&[], &json!({}), &[], None, Some(&Value::Null), None, 1.0);
+        assert!(null_doc.groups.is_empty());
+
+        // 绝对截止时间 cool_until 已按 now 换算，不能再扣减快照年龄（否则会双扣）。
+        let abs_stats = json!({
+            "ts": 90.0,
+            "groups": [{
+                "id": "abs", "name": "绝对截止", "accts": [
+                    {"name": "相对号", "cool_left_s": 5.0},
+                    {"name": "绝对号", "cool_until": 103.0}
+                ]
+            }]
+        });
+        let abs = v676_extract_accounts(&[], &abs_stats, &[], None, 100.0);
+        let rel = abs.groups.iter().find(|r| r.account_raw == "相对号").unwrap();
+        assert_eq!(rel.cool_left_s, 0.0); // 5 − (100 − 90) < 0
+        let absolute = abs.groups.iter().find(|r| r.account_raw == "绝对号").unwrap();
+        assert!((absolute.cool_left_s - 3.0).abs() < 1e-9);
+        assert_eq!(v676_row_cool_text(absolute), "3s");
+    }
+
+    #[test]
+    fn v676_row_budget_and_panel_plan() {
+        // 窄宽隐藏最近调用列；宽屏给最近调用列并按比例分配；名称列恒有下限。
+        assert_eq!(v676_row_budget(f32::NAN), (20.0, 0.0));
+        assert_eq!(v676_row_budget(0.0), (20.0, 0.0));
+        assert_eq!(v676_row_budget(f32::INFINITY), (20.0, 0.0));
+        assert_eq!(v676_row_budget(-5.0), (20.0, 0.0));
+        assert_eq!(v676_row_budget(200.0), (90.0, 0.0));
+        assert_eq!(v676_row_budget(100.0), (20.0, 0.0));
+        assert_eq!(v676_row_budget(359.0), (249.0, 0.0));
+        let (n360, l360) = v676_row_budget(360.0);
+        assert!(l360 >= 64.0);
+        assert!((n360 + l360 - 250.0).abs() < 1e-3);
+        let (n1000, l1000) = v676_row_budget(1000.0);
+        assert_eq!(l1000, 160.0);
+        assert!((n1000 + l1000 - 890.0).abs() < 1e-3);
+        for w in 0..40 {
+            let (n, l) = v676_row_budget(w as f32 * 20.0);
+            assert!(n >= 20.0);
+            assert!(l == 0.0 || l >= 64.0);
+            assert!(n.is_finite() && l.is_finite());
+        }
+
+        // 面板布局：不足 28px 不绘制；否则按 (高 − 13) / 15 得行数并封顶 64；宽 ≥ 620 双栏。
+        assert_eq!(v676_panel_plan(800.0, 27.9), (false, 0));
+        assert_eq!(v676_panel_plan(f32::NAN, 80.0), (false, 0));
+        assert_eq!(v676_panel_plan(800.0, f32::INFINITY), (false, 0));
+        assert_eq!(v676_panel_plan(800.0, 28.0), (true, 1));
+        assert_eq!(v676_panel_plan(619.9, 43.0), (false, 2));
+        assert_eq!(v676_panel_plan(620.0, 43.0), (true, 2));
+        assert_eq!(v676_panel_plan(900.0, 13.0 + 15.0 * 5.0), (true, 5));
+        assert_eq!(v676_panel_plan(900.0, 5000.0), (true, 64));
+    }
+}

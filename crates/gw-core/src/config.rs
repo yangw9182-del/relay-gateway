@@ -86,6 +86,10 @@ pub struct GatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wildcard_fallback: Option<bool>,
 
+    /// v0.2.678：终态错误拦截开关（默认开启；环境变量 GW_INTERCEPT_ERRORS 优先）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intercept_errors: Option<bool>,
+
     /// 对外暴露的精选模型清单。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposed_models: Option<Vec<String>>,

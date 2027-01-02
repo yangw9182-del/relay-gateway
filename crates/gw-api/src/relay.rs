@@ -1131,13 +1131,21 @@ fn v677_intercept_enabled_from(raw: Option<&str>) -> bool {
     }
 }
 
+/// v0.2.678：环境变量显式设置时优先；未设置时读取配置开关（默认开启）。
+pub(crate) fn v677_intercept_enabled_with(raw: Option<&str>, configured: Option<bool>) -> bool {
+    match raw {
+        Some(v) => v677_intercept_enabled_from(Some(v)),
+        None => configured.unwrap_or(true),
+    }
+}
+
 fn v677_intercept_enabled() -> bool {
     let raw = std::env::var("GW_INTERCEPT_ERRORS").ok();
-    v677_intercept_enabled_from(raw.as_deref())
+    v677_intercept_enabled_with(raw.as_deref(), None)
 }
 
 /// v0.2.677：对齐 8787 的终态错误拦截：对客户端只回网关中性文案与 429/401/402/422/503，
-/// 不再透传上游 429 原文、账号名、首字节超时或 picker 内部提示；内部日志与调用历史仍保留详情。
+/// 不再透传上游原文、状态码字样、账号名、首字节超时或 picker 内部提示；内部日志与调用历史仍保留详情。
 fn v677_terminal_error(
     kind: gw_core::ErrKind,
     shown_attempts: usize,
@@ -1147,27 +1155,27 @@ fn v677_terminal_error(
         gw_core::ErrKind::Rate => (
             StatusCode::TOO_MANY_REQUESTS,
             Some(5),
-            format!("上游限速（429）：本轮已尝试 {shown_attempts} 个账号，账号正在独立冷却中，请稍后重试（模型 {model}）"),
+            format!("网关繁忙：本轮已尝试 {shown_attempts} 个账号，均处于独立冷却，请稍后重试（模型 {model}）"),
         ),
         gw_core::ErrKind::Auth => (
             StatusCode::UNAUTHORIZED,
             None,
-            format!("上游鉴权失败（401）：本轮已尝试 {shown_attempts} 个账号，请检查账号登录状态后重试（模型 {model}）"),
+            format!("账号暂不可用：本轮已尝试 {shown_attempts} 个账号，请检查登录状态后重试（模型 {model}）"),
         ),
         gw_core::ErrKind::NoBalance => (
             StatusCode::PAYMENT_REQUIRED,
             None,
-            format!("上游余额不足（402）：本轮已尝试 {shown_attempts} 个账号，请检查额度或切换账号后重试（模型 {model}）"),
+            format!("额度暂不可用：本轮已尝试 {shown_attempts} 个账号，请检查额度或切换账号后重试（模型 {model}）"),
         ),
         gw_core::ErrKind::Refusal => (
             StatusCode::UNPROCESSABLE_ENTITY,
             None,
-            format!("上游拒绝处理该请求（422）：本轮已尝试 {shown_attempts} 个账号（模型 {model}）"),
+            format!("请求未被处理：本轮已尝试 {shown_attempts} 个账号（模型 {model}）"),
         ),
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
             Some(2),
-            format!("上游服务暂不可用（503）：本轮已尝试 {shown_attempts} 个账号，请稍后重试（模型 {model}）"),
+            format!("服务暂不可用：本轮已尝试 {shown_attempts} 个账号，请稍后重试（模型 {model}）"),
         ),
     }
 }
@@ -3663,7 +3671,14 @@ pub async fn relay_any(
                     }
                     Err(err) => {
                         let cli_ms = t_req.elapsed().as_millis() as u64;
-                        picker::report_fail(&ctx.state, &mut ctxp, &picked, ErrKind::Upstream);
+                        let err_msg = err.to_string();
+                        picker::report_fail_msg(
+                            &ctx.state,
+                            &mut ctxp,
+                            &picked,
+                            ErrKind::Upstream,
+                            Some(err_msg.as_str()),
+                        );
                         picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                         pushed_call = true;
                         crate::callhist::push(ctx, gw_runtime::state::CallRecord {
@@ -4019,7 +4034,13 @@ pub async fn relay_any(
                         model = %picked.real_model, wire = wire.as_str(), retry_after,
                         "上游尝试失败"
                     );
-                    picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
+                    picker::report_fail_msg(
+                        &ctx.state,
+                        &mut ctxp,
+                        &picked,
+                        kind,
+                        Some(detail.as_str()),
+                    );
                     // v0.2.666：模型不支持（含 404）时，本请求内不再尝试同组其它账号。
                     // 入口/主力组受保护不因 gm_dead 跳过，这里补请求级过滤，避免
                     // 同一站十几个账号逐个 404 白烧时间与成功率。
@@ -4373,7 +4394,14 @@ pub async fn relay_any(
                                     Ok(b) => b,
                                     Err(e) => {
                                         last_kind = ErrKind::Net;
-                                        picker::report_fail(&ctx.state, &mut ctxp, &picked, last_kind);
+                                        let agg_err = e.to_string();
+                                        picker::report_fail_msg(
+                                            &ctx.state,
+                                            &mut ctxp,
+                                            &picked,
+                                            last_kind,
+                                            Some(agg_err.as_str()),
+                                        );
                                         ctx.hist.record(&picked.gid, &ctxp.model, false);
                                         picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                                         attempts.push(format!(
@@ -4617,7 +4645,13 @@ pub async fn relay_any(
                                 "流式预头改判：未下发 200 头，按现有重试/换号逻辑继续"
                             );
                             last_kind = ErrKind::FakeSuccess;
-                            picker::report_fail(&ctx.state, &mut ctxp, &picked, last_kind);
+                            picker::report_fail_msg(
+                                &ctx.state,
+                                &mut ctxp,
+                                &picked,
+                                last_kind,
+                                Some(detail.as_str()),
+                            );
                             ctx.hist.record(&picked.gid, &ctxp.model, false);
                             ctx.hist.record_route(
                                 &ctxp.model,
@@ -4716,7 +4750,11 @@ pub async fn relay_any(
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| v662_build_failed_response(wire));
         }
-        let intercept = v677_intercept_enabled();
+        let intercept = {
+            let env_raw = std::env::var("GW_INTERCEPT_ERRORS").ok();
+            let configured = ctx.registry.snapshot().cfg.intercept_errors;
+            v677_intercept_enabled_with(env_raw.as_deref(), configured)
+        };
         let (neutral_status, neutral_retry_after, neutral_msg) =
             v677_terminal_error(last_kind, v610_attempts_shown(attempts.len()), &model);
         let status = if intercept {
@@ -9100,7 +9138,7 @@ mod tests {
     #[test]
     fn v677_terminal_error_intercepts_upstream_and_toggle() {
         use super::{
-            v677_intercept_enabled_from, v677_terminal_error,
+            v677_intercept_enabled_from, v677_intercept_enabled_with, v677_terminal_error,
         };
         use axum::http::StatusCode;
         use gw_core::ErrKind;
@@ -9111,16 +9149,36 @@ mod tests {
         assert!(!v677_intercept_enabled_from(Some(" false ")));
         assert!(!v677_intercept_enabled_from(Some("OFF")));
         assert!(!v677_intercept_enabled_from(Some("no")));
+        assert!(v677_intercept_enabled_with(None, None));
+        assert!(!v677_intercept_enabled_with(None, Some(false)));
+        assert!(v677_intercept_enabled_with(Some("1"), Some(false)));
+        assert!(!v677_intercept_enabled_with(Some("0"), Some(true)));
 
         let (st, ra, msg) = v677_terminal_error(ErrKind::Rate, 19, "deepseek-flash");
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(ra, Some(5));
-        assert!(msg.contains("429"));
         assert!(msg.contains("19"));
         assert!(msg.contains("deepseek-flash"));
+        assert!(msg.contains("冷却"));
+        assert!(!msg.contains("429"));
+        assert!(!msg.contains("限速"));
+        assert!(!msg.contains("上游"));
         assert!(!msg.contains("quota_exceeded_error"));
         assert!(!msg.contains("全池"));
         assert!(!msg.contains("sensenova"));
+        for k in [
+            ErrKind::Auth,
+            ErrKind::NoBalance,
+            ErrKind::Refusal,
+            ErrKind::Upstream,
+        ] {
+            let (_, _, m) = v677_terminal_error(k, 2, "m");
+            assert!(!m.contains("上游"), "{m}");
+            assert!(!m.contains("401"), "{m}");
+            assert!(!m.contains("402"), "{m}");
+            assert!(!m.contains("422"), "{m}");
+            assert!(!m.contains("503"), "{m}");
+        }
 
         let (st, ra, _) = v677_terminal_error(ErrKind::Upstream, 3, "m");
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);

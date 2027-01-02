@@ -157,6 +157,10 @@ pub mod ttl {
     pub const AUTH_COOL: u64 = 180;
     /// 429 限速冷却（限速通常是短窗口，长了白废账号）
     pub const RATE_COOL: u64 = 15;
+    /// 主力/入口/锁组/节流/共享池账号 429 固定短冷却（秒，对齐 8787 cool=2s）
+    pub const RATE_COOL_SHORT: u64 = 2;
+    /// 非主力非锁组 429 按连续次数线性递增的上限（秒，对齐 8787 min(300, 15×hits)）
+    pub const RATE_COOL_MAX: u64 = 300;
     /// 429 后的静默期：这期间不排除，只排到队尾
     pub const RATE_QUIET: u64 = 10;
     /// 账号×模型 判定"没有该模型"的静默期
@@ -187,6 +191,8 @@ pub struct AcctState {
     pub rate_until: AtomicU64,
     /// 最近一次 429 的时间（用于"排到队尾"而不是排除）
     pub last_429: AtomicU64,
+    /// v0.2.677：连续 429 次数（成功清零），驱动 8787 口径的 15s×次数 线性递增冷却
+    pub rate_hits: AtomicU32,
     /// 窗口内的成功/失败（每 60 秒一个桶，共 10 桶 = 近 10 分钟成功率）
     pub window: Mutex<HealthWindow>,
     /// 账号×模型 黑名单：归一模型 key → (截止毫秒, 连续次数)
@@ -626,6 +632,17 @@ fn v616_health_ratio(ok: f64, fail: f64) -> f64 {
     }
 }
 
+/// v0.2.677：非主力/非锁组账号的 429 冷却（毫秒）= `min(300s, 15s × 连续 429 次数)`，
+/// 对齐 8787 `cool = min(300, RATE_COOLDOWN * st["rate_hits"])` 的线性递增；
+/// `rate_hits == 0` 按第 1 次计（15s）。纯函数，饱和乘法无溢出。
+pub fn rate_cooldown_ms(rate_hits: u32) -> u64 {
+    let hits = rate_hits.max(1) as u64;
+    ttl::RATE_COOL
+        .saturating_mul(1000)
+        .saturating_mul(hits)
+        .min(ttl::RATE_COOL_MAX.saturating_mul(1000))
+}
+
 impl AcctState {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -637,6 +654,7 @@ impl AcctState {
             cool_until: AtomicU64::new(0),
             rate_until: AtomicU64::new(0),
             last_429: AtomicU64::new(0),
+            rate_hits: AtomicU32::new(0),
             window: Mutex::new(HealthWindow::default()),
             model_bad: Mutex::new(HashMap::new()),
             picks: AtomicU64::new(0),
@@ -669,6 +687,16 @@ impl AcctState {
     pub fn is_rate_cooled(&self, now: u64) -> bool {
         // v0.2.612：冷却截止判定走纯函数 v612_cooldown_active（逐位一致）。
         v612_cooldown_active(self.rate_until.load(Ordering::Relaxed), now)
+    }
+
+    /// v0.2.677：当前账号独立限速冷却剩余毫秒（0 = 不在冷却；供首页/解释展示）。
+    pub fn rate_wait_ms(&self, now: u64) -> u64 {
+        self.rate_until.load(Ordering::Relaxed).saturating_sub(now)
+    }
+
+    /// v0.2.677：当前账号连续 429 次数（成功即清零，驱动线性递增冷却）。
+    pub fn rate_hits(&self) -> u32 {
+        self.rate_hits.load(Ordering::Relaxed)
     }
 
     /// 近 10 分钟成功率（拉普拉斯平滑，新账号按 0.6 起）。
@@ -750,6 +778,8 @@ impl AcctState {
         self.consec_fail.store(0, Ordering::Relaxed);
         self.cool_until.store(0, Ordering::Relaxed);
         self.rate_until.store(0, Ordering::Relaxed);
+        // v0.2.677：成功后清零连续 429 计数，恢复短冷却（对齐 8787 report ok）。
+        self.rate_hits.store(0, Ordering::Relaxed);
         self.window.lock().record(true);
     }
 
@@ -775,6 +805,18 @@ impl AcctState {
             return false;
         }
         let now = now_ms();
+        // v0.2.677：429 对齐 8787：只做账号独立短冷却，连续 429 按 15s×次数 线性递增
+        // （封顶 300s），不累加 consec_fail、不触发摘除（8787 的摘除只针对确定性错误；
+        // 429 不消耗额度，不应把主力号长期摘掉）。
+        if matches!(kind, gw_core::ErrKind::Rate) {
+            let hits = saturating_inc(&self.rate_hits);
+            self.last_429.store(now, Ordering::Relaxed);
+            self.rate_until.fetch_max(
+                now.saturating_add(rate_cooldown_ms(hits)),
+                Ordering::Relaxed,
+            );
+            return false;
+        }
         // v0.2.506：饱和自增，consec_fail 在 u32::MAX 时不回绕成 1/0（debug 下 fetch_add 也会 panic）。
         let cf = saturating_inc(&self.consec_fail);
         match kind {
@@ -782,11 +824,7 @@ impl AcctState {
                 self.cool_until
                     .fetch_max(now.saturating_add(ttl::AUTH_COOL.saturating_mul(1000)), Ordering::Relaxed);
             }
-            gw_core::ErrKind::Rate => {
-                self.last_429.store(now, Ordering::Relaxed);
-                self.rate_until
-                    .fetch_max(now.saturating_add(ttl::RATE_COOL.saturating_mul(1000)), Ordering::Relaxed);
-            }
+            gw_core::ErrKind::Rate => {}
             gw_core::ErrKind::NoBalance => {
                 // 无余额是确定性失败：长冷却，避免每轮都去撞。
                 self.cool_until
@@ -1196,6 +1234,7 @@ impl State {
             st.cool_until.store(0, Ordering::Relaxed);
             st.rate_until.store(0, Ordering::Relaxed);
             st.last_429.store(0, Ordering::Relaxed);
+            st.rate_hits.store(0, Ordering::Relaxed);
             st.consec_fail.store(0, Ordering::Relaxed);
             st.model_bad.lock().clear();
             if was {
@@ -3801,5 +3840,72 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 > 0
         );
+    }
+
+    #[test]
+    fn v677_rate_cooldown_ms_is_linear_and_caps_at_300s() {
+        use super::rate_cooldown_ms;
+        assert_eq!(rate_cooldown_ms(0), 15_000, "0 次按第 1 次 15s 计");
+        assert_eq!(rate_cooldown_ms(1), 15_000);
+        assert_eq!(rate_cooldown_ms(2), 30_000);
+        assert_eq!(rate_cooldown_ms(3), 45_000);
+        assert_eq!(rate_cooldown_ms(20), 300_000);
+        assert_eq!(rate_cooldown_ms(21), 300_000, "封顶 300s");
+        assert_eq!(rate_cooldown_ms(u32::MAX), 300_000, "极值不溢出");
+    }
+
+    #[test]
+    fn v677_rate_hits_drive_cooldown_per_account_and_reset_on_ok() {
+        use super::{now_ms, AcctState, State};
+        use std::sync::atomic::Ordering;
+
+        let st = State::new();
+        let a = st.acct("g-ind", "a");
+        let b = st.acct("g-ind", "b");
+        assert_eq!(a.rate_hits(), 0);
+        assert_eq!(a.rate_wait_ms(now_ms()), 0);
+
+        // 第 1 次 429：15s；只影响 a，b 完全不受影响。
+        assert!(!a.apply_penalty(gw_core::ErrKind::Rate));
+        assert_eq!(a.rate_hits(), 1);
+        let w1 = a.rate_wait_ms(now_ms());
+        assert!(w1 > 14_000 && w1 <= 15_000, "w1={w1}");
+        assert_eq!(b.rate_wait_ms(now_ms()), 0);
+        assert!(!b.is_rate_cooled(now_ms()));
+        assert_eq!(a.cool_until.load(Ordering::Relaxed), 0, "429 不触发硬冷却/摘除");
+
+        // 第 2 次：线性递增到 30s。
+        assert!(!a.apply_penalty(gw_core::ErrKind::Rate));
+        assert_eq!(a.rate_hits(), 2);
+        let w2 = a.rate_wait_ms(now_ms());
+        assert!(w2 > 29_000 && w2 <= 30_000, "w2={w2}");
+
+        // 连续 429 不触发摘除（consec_fail 不因 429 累加）。
+        for _ in 0..8 {
+            assert!(!a.apply_penalty(gw_core::ErrKind::Rate));
+        }
+        assert_eq!(a.rate_hits(), 10);
+        assert_eq!(a.consec_fail.load(Ordering::Relaxed), 0);
+        assert_eq!(a.cool_until.load(Ordering::Relaxed), 0);
+        assert!(a.rate_wait_ms(now_ms()) <= 300_000);
+
+        // 成功清零连续 429 次数并清掉限速冷却。
+        a.record_ok(0);
+        assert_eq!(a.rate_hits(), 0);
+        assert_eq!(a.rate_wait_ms(now_ms()), 0);
+        assert!(!a.is_rate_cooled(now_ms()));
+
+        // recheck/clear_penalties 也重置计数。
+        a.apply_penalty(gw_core::ErrKind::Rate);
+        assert_eq!(a.rate_hits(), 1);
+        assert_eq!(st.clear_penalties(), 1);
+        assert_eq!(a.rate_hits(), 0);
+        assert_eq!(a.rate_wait_ms(now_ms()), 0);
+
+        // 新账号恢复第 1 次 15s。
+        let c = AcctState::new("c");
+        c.apply_penalty(gw_core::ErrKind::Rate);
+        let wc = c.rate_wait_ms(now_ms());
+        assert!(wc > 14_000 && wc <= 15_000, "wc={wc}");
     }
 }

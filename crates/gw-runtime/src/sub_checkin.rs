@@ -13,9 +13,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::extra_providers::{
-    codearts_parse_creds, decode_jwt_claims, doubao_run_checkin, sign_codearts_request,
-    CODEARTS_OPS_CLAIM_PATH, CODEARTS_OPS_CONFIRM_PATH, CODEARTS_OPS_DELIVERY_PATH,
-    CODEARTS_SNAP_HOST,
+    codearts_parse_creds, decode_jwt_claims, doubao_crop_text, doubao_redact_sensitive,
+    doubao_run_checkin, sign_codearts_request, CODEARTS_OPS_CLAIM_PATH, CODEARTS_OPS_CONFIRM_PATH,
+    CODEARTS_OPS_DELIVERY_PATH, CODEARTS_SNAP_HOST,
 };
 use crate::subscriptions::SubAccount;
 use crate::trae_auth::{random_hex, DeviceCredential};
@@ -1473,32 +1473,38 @@ pub async fn run_account_checkin_and_activities(
         "doubao" => match doubao_run_checkin(client, &acct.access_token).await {
             Ok(v) => {
                 // v0.2.634：按响应体业务码/文案判定 success / already / fail，不再恒判成功。
+                // v0.2.678：细分登录失效（needs_refresh）、风控、非 JSON/空响应失败。
                 let (status, msg) = v634_doubao_checkin_verdict(&v);
                 let risk = crate::random_checkin::looks_like_risk_control(&msg);
-                let needs_refresh = v.get("status").and_then(Value::as_u64) == Some(401);
+                let needs_refresh = status == "fail" && doubao_is_login_failure_text(&msg);
                 AccountCheckinResult {
                     provider: "doubao".into(),
                     account_id: acct.id.clone(),
                     account: acct.label.clone(),
                     status: status.to_string(),
-                    message: msg,
+                    message: doubao_crop_text(&msg, 220),
                     reward: None,
                     activities: Vec::new(),
                     risk_control: risk,
                     needs_refresh,
                 }
             }
-            Err(e) => AccountCheckinResult {
-                provider: "doubao".into(),
-                account_id: acct.id.clone(),
-                account: acct.label.clone(),
-                risk_control: crate::random_checkin::looks_like_risk_control(&e),
-                status: "fail".into(),
-                message: e,
-                reward: None,
-                activities: Vec::new(),
-                needs_refresh: false,
-            },
+            Err(e) => {
+                let clean = doubao_crop_text(&e, 220);
+                let risk = crate::random_checkin::looks_like_risk_control(&clean);
+                let needs_refresh = doubao_is_login_failure_text(&e);
+                AccountCheckinResult {
+                    provider: "doubao".into(),
+                    account_id: acct.id.clone(),
+                    account: acct.label.clone(),
+                    risk_control: risk,
+                    status: "fail".into(),
+                    message: clean,
+                    reward: None,
+                    activities: Vec::new(),
+                    needs_refresh,
+                }
+            }
         },
         _ => AccountCheckinResult {
             provider: provider.to_string(),
@@ -1514,31 +1520,413 @@ pub async fn run_account_checkin_and_activities(
     }
 }
 
+/// v0.2.678：豆包错误/文案是否指向登录态失效（需要用户重新登录/重新导入 Cookie）。
+fn doubao_is_login_failure_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const WORDS: &[&str] = &[
+        "未登录",
+        "未登陆",
+        "请登录",
+        "请先登录",
+        "重新登录",
+        "登录失效",
+        "登录已失效",
+        "登录过期",
+        "登录已过期",
+        "登录状态失效",
+        "登录状态异常",
+        "登录信息已失效",
+        "账号已下线",
+        "未授权",
+        "unauthorized",
+        "not logged",
+        "not login",
+        "login required",
+        "session expired",
+        "session invalid",
+        "invalid session",
+        "sessionid expired",
+        "invalid sessionid",
+        "sessionid 为空",
+        "sessionid为空",
+        "sessionid 已过期",
+        "sessionid 含非法",
+        "缺少 sessionid",
+        "控制字符",
+        "cookie 包含非法",
+        "cookie 格式不正确",
+        "cookie 无效或已损坏",
+        "cookie expired",
+        "cookie 失效",
+        "cookie失效",
+        "cookie 过期",
+        "cookie 无效",
+        "cookie无效",
+        "cookie 已失效",
+        "cookie已失效",
+        "session 失效",
+        "session失效",
+    ];
+    if WORDS.iter().any(|w| lower.contains(w)) {
+        return true;
+    }
+    // 仅把独立的 401 当作登录失效，避免误伤含 401 数字的普通错误。
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|tok| tok == "401")
+}
+
+fn doubao_extract_msg(v: &Value) -> Option<String> {
+    fn walk(v: &Value, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        match v {
+            Value::Object(map) => {
+                for key in [
+                    "msg",
+                    "message",
+                    "error_msg",
+                    "err_msg",
+                    "errmsg",
+                    "status_msg",
+                    "error",
+                    "toast",
+                    "tip",
+                ] {
+                    if let Some(s) = map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(s.to_string());
+                    }
+                }
+                for key in ["data", "result", "body"] {
+                    if let Some(child) = map.get(key) {
+                        if let Some(s) = walk(child, depth + 1) {
+                            return Some(s);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    walk(v, 0)
+}
+
+fn doubao_code_is_ok(v: &Value) -> Option<bool> {
+    match v {
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| f == 0.0 || f == 200.0),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(f) = t.parse::<f64>() {
+                Some(f == 0.0 || f == 200.0)
+            } else {
+                let l = t.to_ascii_lowercase();
+                Some(matches!(l.as_str(), "ok" | "success" | "true"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn doubao_collect_codes(body: &Value, include_status: bool) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let keys = ["code", "status_code", "err_no", "error_code", "err_code"];
+    let mut found_top = false;
+    for key in keys {
+        if let Some(val) = body.get(key) {
+            if let Some(ok) = doubao_code_is_ok(val) {
+                out.push((key.to_string(), ok));
+                found_top = true;
+            }
+        }
+    }
+    if include_status {
+        if let Some(val) = body.get("status") {
+            if let Some(ok) = doubao_code_is_ok(val) {
+                out.push(("status".to_string(), ok));
+                found_top = true;
+            }
+        }
+    }
+    if !found_top {
+        for container in ["data", "result"] {
+            if let Some(obj) = body.get(container).and_then(Value::as_object) {
+                for key in keys {
+                    if let Some(val) = obj.get(key) {
+                        if let Some(ok) = doubao_code_is_ok(val) {
+                            out.push((format!("{container}.{key}"), ok));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn doubao_bool_is_false(body: &Value, key: &str) -> bool {
+    match body.get(key) {
+        Some(Value::Bool(false)) => true,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("false"),
+        Some(Value::Number(n)) => n.as_i64() == Some(0),
+        _ => false,
+    }
+}
+
+fn doubao_bool_is_true(body: &Value, key: &str) -> bool {
+    match body.get(key) {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+fn doubao_error_field_set(body: &Value) -> bool {
+    match body.get("error") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                false
+            } else {
+                !matches!(t.to_ascii_lowercase().as_str(), "0" | "ok" | "success" | "none")
+            }
+        }
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+    }
+}
+
 /// v0.2.634：按豆包签到响应体判定结果 `(status, message)`，不再恒判 success。
-///
-/// 判定顺序：
-/// 1. 业务码非 0（`code`/`status_code`/`err_no`/`error_code` 任一为数字且非 0）或
-///    `success == false` → fail；
-/// 2. 文案含已签到/已领取/已完成类关键词 → already；
-/// 3. 其余 2xx 且无错误码 → success。
+/// v0.2.678：修复真实响应误判：
+/// - 成功业务码同时接受 `0` 与 `200`（数字/字符串），并检查 `code`/`status_code`/`err_no`/
+///   `error_code`/`err_code` 及嵌套 `data.code`；
+/// - 登录失效 / 风控 / 业务失败关键词优先判 fail，绝不把失败判成功；
+/// - 明确 `success=false` / `ok=false` / 非空 `error` 判 fail；
+/// - 非 JSON 原始响应（`{"raw":...}`）、空对象、无任何成功证据的对象判 fail；
+/// - 已签到/重复签到/already/今日已签判定为 already；
+/// - 返回消息只包含服务端文案并统一脱敏裁剪，不回显整段 JSON。
 fn v634_doubao_checkin_verdict(v: &Value) -> (&'static str, String) {
+    let wrapped = v.get("body").is_some();
+    let http_status = if wrapped {
+        v.get("status").and_then(Value::as_u64).map(|n| n as u16)
+    } else {
+        None
+    };
     let body = v.get("body").unwrap_or(v);
-    let msg = body.to_string();
-    let lowered = msg.to_ascii_lowercase();
-    let bad_code = ["code", "status_code", "err_no", "error_code"].iter().any(|k| {
-        body.get(*k)
-            .and_then(Value::as_i64)
-            .is_some_and(|n| n != 0)
+    if let Some(st) = http_status {
+        if !(200..300).contains(&st) {
+            let detail = doubao_extract_msg(body).unwrap_or_default();
+            let msg = if detail.is_empty() {
+                format!("豆包签到失败 (HTTP {st})")
+            } else {
+                format!("HTTP {st}: {detail}")
+            };
+            return ("fail", doubao_crop_text(&msg, 160));
+        }
+    }
+    let Some(obj) = body.as_object() else {
+        return ("fail", "豆包签到响应格式异常（非 JSON 对象）".into());
+    };
+    if obj.len() == 1 && obj.contains_key("raw") {
+        let raw = obj.get("raw").and_then(Value::as_str).unwrap_or("");
+        let msg = format!("豆包签到响应非 JSON: {}", doubao_crop_text(raw, 120));
+        return ("fail", doubao_crop_text(&msg, 160));
+    }
+
+    let msg_opt = doubao_extract_msg(body);
+    let msg_raw = msg_opt.unwrap_or_default();
+    let msg_clean = doubao_redact_sensitive(msg_raw.trim());
+    let msg_lower = msg_raw.to_ascii_lowercase();
+
+    // 1) 登录失效 / 风控 / 通用失败文案优先，任何业务码都不能覆盖失败信号。
+    if doubao_is_login_failure_text(&msg_lower) {
+        let out = if msg_clean.is_empty() {
+            "豆包登录已失效，请重新登录或重新导入 Cookie".to_string()
+        } else {
+            msg_clean.clone()
+        };
+        return ("fail", doubao_crop_text(&out, 160));
+    }
+    const FAIL_WORDS: &[&str] = &[
+        "风控",
+        "风险",
+        "验证码",
+        "安全验证",
+        "人机",
+        "异常",
+        "失败",
+        "错误",
+        "无效",
+        "不支持",
+        "缺少",
+        "不存在",
+        "已结束",
+        "未开始",
+        "未达成",
+        "未满足",
+        "无资格",
+        "上限",
+        "繁忙",
+        "稍后",
+        "重试",
+        "频繁",
+        "限流",
+        "封禁",
+        "违规",
+        "禁止",
+        "拒绝",
+        "拦截",
+        "无法",
+        "不能",
+        "captcha",
+        "risk",
+        "verify",
+        "blocked",
+        "failed",
+        "failure",
+        "error",
+        "invalid",
+        "denied",
+        "forbidden",
+        "not found",
+        "not allowed",
+        "too many",
+        "rate limit",
+        "try again",
+        "busy",
+        "unavailable",
+        "timeout",
+        "limit",
+    ];
+    if FAIL_WORDS.iter().any(|w| msg_lower.contains(*w)) {
+        let out = if msg_clean.is_empty() {
+            "豆包签到失败".to_string()
+        } else {
+            msg_clean.clone()
+        };
+        return ("fail", doubao_crop_text(&out, 160));
+    }
+
+    // 2) 显式失败布尔/error 字段。
+    if doubao_bool_is_false(body, "success")
+        || doubao_bool_is_false(body, "ok")
+        || doubao_error_field_set(body)
+    {
+        let out = if msg_clean.is_empty() {
+            "豆包签到失败（服务端返回失败标记）".to_string()
+        } else {
+            msg_clean.clone()
+        };
+        return ("fail", doubao_crop_text(&out, 160));
+    }
+
+    // 3) 已签到/重复签到关键词（放在业务码判定前：部分接口重复签到会返回非 0 业务码）。
+    const ALREADY_WORDS: &[&str] = &[
+        "已签到",
+        "重复签到",
+        "今日已签",
+        "今日已",
+        "已签",
+        "已领取",
+        "已领取过",
+        "已完成",
+        "已参与",
+        "已经签到",
+        "already",
+        "already signed",
+        "already checked",
+        "signed today",
+        "checked in",
+        "checkin done",
+    ];
+    if ALREADY_WORDS.iter().any(|w| msg_lower.contains(w)) {
+        let out = if msg_clean.is_empty() {
+            "豆包今日已签到".to_string()
+        } else {
+            msg_clean.clone()
+        };
+        return ("already", doubao_crop_text(&out, 160));
+    }
+
+    // 4) 业务码：0 / 200 视为成功；其它数值/字符串业务码一律失败。
+    let codes = doubao_collect_codes(body, !wrapped);
+    if let Some((key, _)) = codes.iter().find(|(_, ok)| !*ok) {
+        let raw_val = if key.starts_with("data.") || key.starts_with("result.") {
+            let (_, rest) = key.split_once('.').unwrap_or(("", key.as_str()));
+            body.get(key.split('.').next().unwrap_or("data"))
+                .and_then(|c| c.get(rest))
+                .map(|x| x.to_string())
+                .unwrap_or_default()
+        } else {
+            body.get(key).map(|x| x.to_string()).unwrap_or_default()
+        };
+        let code_txt = doubao_crop_text(&raw_val, 40);
+        let out = if msg_clean.is_empty() {
+            format!("豆包签到失败（{key}={code_txt}）")
+        } else {
+            format!("{msg_clean}（{key}={code_txt}）")
+        };
+        return ("fail", doubao_crop_text(&out, 160));
+    }
+
+    // 5) 成功证据：成功业务码 / success=true / 成功关键词 / 非空 data。
+    let has_good_code = codes.iter().any(|(_, ok)| *ok);
+    let success_word = [
+        "成功",
+        "完成",
+        "已签",
+        "已领",
+        "领取",
+        "获得",
+        "ok",
+        "success",
+        "done",
+        "checked in",
+        "signed in",
+        "thanks",
+        "谢谢",
+    ]
+    .iter()
+    .any(|w| msg_lower.contains(w));
+    let has_data = ["data", "result"].iter().any(|k| {
+        body.get(*k).is_some_and(|d| match d {
+            Value::Object(m) => !m.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Bool(b) => *b,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Number(_) => true,
+            Value::Null => false,
+        })
     });
-    let success_false = body.get("success").and_then(Value::as_bool) == Some(false);
-    if bad_code || success_false {
-        return ("fail", msg);
+    let success_signal = has_good_code
+        || doubao_bool_is_true(body, "success")
+        || doubao_bool_is_true(body, "ok")
+        || success_word
+        || has_data;
+    if success_signal {
+        let out = if msg_clean.is_empty() {
+            "豆包签到成功".to_string()
+        } else {
+            msg_clean.clone()
+        };
+        return ("success", doubao_crop_text(&out, 160));
     }
-    let already_words = ["已签到", "已领取", "已完成", "重复签到", "already", "今日已", "已参与"];
-    if already_words.iter().any(|w| lowered.contains(*w)) {
-        return ("already", msg);
-    }
-    ("success", msg)
+    ("fail", "豆包签到响应缺少业务码或成功结果，无法判定为成功".into())
 }
 
 #[cfg(test)]
@@ -2267,5 +2655,143 @@ mod tests {
         // 状态字符数核对（Chars 无 .len()，用 .chars().count()）。
         assert_eq!("ELIGIBLE".chars().count(), 8);
         assert_eq!("合".chars().count(), 1);
+    }
+
+    // ---- v0.2.678：豆包签到响应分类（成功/已签到/登录失效/风控/非 JSON/业务失败） ----
+    #[test]
+    fn v678_doubao_checkin_verdict_classifies_success_and_already() {
+        for v in [
+            json!({"status": 200, "body": {"code": 0, "msg": "ok"}}),
+            json!({"status": 200, "body": {"code": 200, "msg": "success"}}),
+            json!({"status": 200, "body": {"code": "0"}}),
+            json!({"status": 200, "body": {"code": "200", "msg": "ok"}}),
+            json!({"status": 200, "body": {"status_code": 0, "status_msg": ""}}),
+            json!({"status": 200, "body": {"status_code": 200, "status_msg": ""}}),
+            json!({"status": 200, "body": {"err_no": 0, "msg": "签到成功"}}),
+            json!({"status": 200, "body": {"error_code": 0, "message": "成功"}}),
+            json!({"status": 200, "body": {"success": true, "msg": "领取成功"}}),
+            json!({"status": 200, "body": {"ok": true}}),
+            json!({"status": 200, "body": {"msg": "签到成功"}}),
+            json!({"status": 200, "body": {"code": 0, "data": {"reward": 1}}}),
+            json!({"status": 200, "body": {"data": {"code": 0, "msg": "ok"}}}),
+            json!({"code": 0, "msg": "ok"}),
+            json!({"status": 200, "msg": "ok"}),
+        ] {
+            let (st, msg) = v634_doubao_checkin_verdict(&v);
+            assert_eq!(st, "success", "v={v} msg={msg}");
+            assert!(msg.chars().count() <= 160, "v={v} len={}", msg.chars().count());
+        }
+        for v in [
+            json!({"status": 200, "body": {"code": 0, "msg": "今日已签到"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "重复签到"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "今日已签"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "Already checked in"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "signed today"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "已领取"}}),
+            json!({"status": 200, "body": {"code": 10002, "msg": "已签到"}}),
+        ] {
+            let (st, msg) = v634_doubao_checkin_verdict(&v);
+            assert_eq!(st, "already", "v={v} msg={msg}");
+        }
+    }
+
+    #[test]
+    fn v678_doubao_checkin_verdict_rejects_failures_and_non_json() {
+        for v in [
+            json!({"status": 200, "body": {"code": 1001, "msg": "未登录"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "请先登录"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "登录已失效"}}),
+            json!({"status": 200, "body": {"msg": "风控拦截"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "需要验证码"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "too many requests"}}),
+            json!({"status": 200, "body": {"code": 0, "msg": "系统繁忙"}}),
+            json!({"status": 200, "body": {"code": 500, "msg": "ok"}}),
+            json!({"status": 200, "body": {"code": "1001", "msg": ""}}),
+            json!({"status": 200, "body": {"status_code": 1}}),
+            json!({"status": 200, "body": {"success": false}}),
+            json!({"status": 200, "body": {"success": "false"}}),
+            json!({"status": 200, "body": {"ok": false}}),
+            json!({"status": 200, "body": {"error": "boom"}}),
+            json!({"status": 200, "body": {"success": false, "msg": "今日已签到"}}),
+            json!({"status": 401, "body": {"code": 0, "msg": "ok"}}),
+            json!({"status": 403, "body": {"code": 0}}),
+            json!({"status": 200, "body": {"raw": "<html>login page</html>"}}),
+            json!({"status": 200, "body": {}}),
+            json!({"status": 200, "body": {"foo": "bar"}}),
+            json!({"status": 200, "body": "<html>not object</html>"}),
+            json!({"status": 200, "body": {"data": {"code": 500}}}),
+        ] {
+            let (st, msg) = v634_doubao_checkin_verdict(&v);
+            assert_eq!(st, "fail", "v={v} msg={msg}");
+            assert!(!msg.is_empty(), "v={v}");
+            assert!(msg.chars().count() <= 160, "v={v} len={}", msg.chars().count());
+        }
+        // 登录失效文案保留关键词供 needs_refresh 判定；敏感 Cookie/Token 不得回显。
+        let leak = json!({
+            "status": 200,
+            "body": {"code": 1001, "msg": "登录失效 sessionid=SECRETSID123; sid_guard=SECRETGUARD456"}
+        });
+        let (st, msg) = v634_doubao_checkin_verdict(&leak);
+        assert_eq!(st, "fail");
+        assert!(msg.contains("登录失效"), "{msg}");
+        assert!(!msg.contains("SECRETSID123"), "{msg}");
+        assert!(!msg.contains("SECRETGUARD456"), "{msg}");
+        // 长 HTML 错误页只保留裁剪后的摘要。
+        let long = json!({"status": 200, "body": {"raw": format!("<html>{}</html>", "x".repeat(1000))}});
+        let (st, msg) = v634_doubao_checkin_verdict(&long);
+        assert_eq!(st, "fail");
+        assert!(msg.chars().count() <= 160, "len={}", msg.chars().count());
+    }
+
+    #[test]
+    fn v678_doubao_login_failure_detector_precise() {
+        for s in [
+            "HTTP 401",
+            "未登录",
+            "登录已失效",
+            "豆包 Cookie 的 sessionid 为空",
+            "sessionid 已过期",
+            "响应不是 JSON: 请登录",
+            "unauthorized",
+        ] {
+            assert!(doubao_is_login_failure_text(s), "s={s}");
+        }
+        for s in [
+            "HTTP 500",
+            "服务繁忙",
+            "今日已签到",
+            "sessionid=abc123",
+            "code=4010",
+            "风控拦截",
+        ] {
+            assert!(!doubao_is_login_failure_text(s), "s={s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v678_doubao_checkin_invalid_cookie_fails_with_needs_refresh_no_leak() {
+        let client = Client::new();
+        let cfg = CheckinActivitiesConfig::default();
+        for (tok, needle) in [
+            ("sessionid=", "sessionid"),
+            ("sessionid=bad value", "空白"),
+            ("sessionid=abc\u{0007}def", "控制字符"),
+            ("sid_guard=only-guard", "缺少 sessionid"),
+        ] {
+            let acct = SubAccount {
+                id: "doubao-1".into(),
+                label: "豆包测试".into(),
+                access_token: tok.into(),
+                ..Default::default()
+            };
+            let r = run_account_checkin_and_activities(&client, "doubao", &acct, None, &cfg).await;
+            assert_eq!(r.status, "fail", "tok={tok}");
+            assert!(r.needs_refresh, "tok={tok} msg={}", r.message);
+            assert!(!r.risk_control, "tok={tok} msg={}", r.message);
+            assert!(r.message.contains(needle), "tok={tok} msg={}", r.message);
+            assert!(!r.message.contains("bad value"), "tok={tok} msg={}", r.message);
+            assert!(!r.message.contains("only-guard"), "tok={tok} msg={}", r.message);
+            assert!(!r.message.contains('\u{0007}'), "tok={tok}");
+        }
     }
 }

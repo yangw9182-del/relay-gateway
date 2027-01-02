@@ -768,6 +768,256 @@ impl HistStore {
     }
 }
 
+/// v0.2.678：首页实时账号健康列表的一行（gateway/8787 与 relay 分池，字段统一）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AccountHealthRow {
+    /// `"gateway"`（8787 网关直连）或 `"relay"`（订阅池反代）。
+    pub scope: &'static str,
+    /// gateway：组 id；relay：provider id。
+    pub gid: String,
+    /// relay：provider id；gateway：空串（保留统一字段）。
+    pub provider: String,
+    /// gateway：账号名；relay：账号 label（空则 id），不含任何令牌。
+    pub name: String,
+    pub enabled: bool,
+    pub ok: u64,
+    pub fail: u64,
+    pub attempts: u64,
+    pub success_pct: f64,
+    /// 0..1 健康度（与 `AcctState::health()` 同口径的拉普拉斯平滑）。
+    pub health: f64,
+    pub last_ms: u64,
+    pub speed_factor: f64,
+    pub inflight: u32,
+    pub consec_fail: u32,
+    pub cool_left_s: u64,
+    pub rate_left_s: u64,
+    pub rate_hits: u32,
+    pub models_blocked: usize,
+    pub needs_relogin: bool,
+    pub last_error: String,
+}
+
+/// v0.2.678：账号是否属于 sensenova（大小写不敏感，去首尾空白及前导 `/`）。
+pub(crate) fn v678_is_sensenova(gid: &str, provider: &str) -> bool {
+    let hit = |raw: &str| {
+        let t = raw.trim().trim_start_matches('/');
+        !t.is_empty() && t.eq_ignore_ascii_case("sensenova")
+    };
+    hit(gid) || hit(provider)
+}
+
+/// v0.2.678：由成功/失败计数计算 0..1 健康度（拉普拉斯平滑 `(ok + 1.8) / (ok + fail + 3.0)`，
+/// 保留两位小数；溢出/非有限回落中性 0.6）。与 gateway 侧 `AcctState::health()` 同公式。
+pub(crate) fn v678_health_ratio(ok: u64, fail: u64) -> f64 {
+    let num = ok as f64 + 1.8;
+    let den = ok as f64 + fail as f64 + 3.0;
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return 0.6;
+    }
+    let v = (num / den * 100.0).round() / 100.0;
+    if v.is_finite() {
+        v
+    } else {
+        0.6
+    }
+}
+
+/// v0.2.678：由 ok/fail 计数构造统一健康行（纯函数；attempts/success_pct 在此一次算好）。
+pub(crate) fn v678_account_health_row(
+    scope: &'static str,
+    gid: &str,
+    provider: &str,
+    name: &str,
+    enabled: bool,
+    ok: u64,
+    fail: u64,
+    health: f64,
+    last_ms: u64,
+    speed_factor: f64,
+    inflight: u32,
+    consec_fail: u32,
+    cool_left_s: u64,
+    rate_left_s: u64,
+    rate_hits: u32,
+    models_blocked: usize,
+    needs_relogin: bool,
+    last_error: &str,
+) -> AccountHealthRow {
+    let attempts = ok.saturating_add(fail);
+    let health = if health.is_finite() {
+        ((health * 100.0).round() / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.6
+    };
+    AccountHealthRow {
+        scope,
+        gid: gid.to_string(),
+        provider: provider.to_string(),
+        name: name.to_string(),
+        enabled,
+        ok,
+        fail,
+        attempts,
+        success_pct: RouteMetric::pct(ok, attempts),
+        health,
+        last_ms,
+        speed_factor: if speed_factor.is_finite() {
+            speed_factor
+        } else {
+            1.0
+        },
+        inflight,
+        consec_fail,
+        cool_left_s,
+        rate_left_s,
+        rate_hits,
+        models_blocked,
+        needs_relogin,
+        last_error: last_error.to_string(),
+    }
+}
+
+fn v678_scope_rank(scope: &str) -> u8 {
+    match scope {
+        "gateway" => 0,
+        "relay" => 1,
+        _ => 2,
+    }
+}
+
+fn v678_row_cooling(r: &AccountHealthRow) -> bool {
+    r.cool_left_s > 0 || r.rate_left_s > 0
+}
+
+/// v0.2.678：账号健康列表确定性排序：
+/// 1. sensenova 置顶；2. 冷却/限速中优先；3. gateway 在 relay 前；
+/// 4. 连续失败多优先；5. 健康度低优先；6. 失败多优先；7. gid/name/provider/scope 全序兜底。
+pub(crate) fn v678_account_health_sort(rows: &mut [AccountHealthRow]) {
+    rows.sort_by(|a, b| {
+        let pa = v678_is_sensenova(&a.gid, &a.provider);
+        let pb = v678_is_sensenova(&b.gid, &b.provider);
+        pb.cmp(&pa)
+            .then_with(|| v678_row_cooling(b).cmp(&v678_row_cooling(a)))
+            .then_with(|| v678_scope_rank(a.scope).cmp(&v678_scope_rank(b.scope)))
+            .then_with(|| b.consec_fail.cmp(&a.consec_fail))
+            .then_with(|| a.health.total_cmp(&b.health))
+            .then_with(|| b.fail.cmp(&a.fail))
+            .then_with(|| a.gid.cmp(&b.gid))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.scope.cmp(b.scope))
+    });
+}
+
+/// v0.2.678：账号健康列表汇总（对全量行统计，截断前口径）。
+pub(crate) fn v678_account_health_summary(rows: &[AccountHealthRow]) -> Value {
+    let mut gateway = 0u64;
+    let mut relay = 0u64;
+    let mut cooling = 0u64;
+    let mut rate_limited = 0u64;
+    let mut hard_cooled = 0u64;
+    let mut needs_relogin = 0u64;
+    let mut pinned = 0u64;
+    let mut failing = 0u64;
+    for r in rows {
+        match r.scope {
+            "gateway" => gateway = gateway.saturating_add(1),
+            "relay" => relay = relay.saturating_add(1),
+            _ => {}
+        }
+        if r.cool_left_s > 0 {
+            hard_cooled = hard_cooled.saturating_add(1);
+        }
+        if r.rate_left_s > 0 {
+            rate_limited = rate_limited.saturating_add(1);
+        }
+        if v678_row_cooling(r) {
+            cooling = cooling.saturating_add(1);
+        }
+        if r.needs_relogin {
+            needs_relogin = needs_relogin.saturating_add(1);
+        }
+        if v678_is_sensenova(&r.gid, &r.provider) {
+            pinned = pinned.saturating_add(1);
+        }
+        if r.consec_fail > 0 || r.fail > r.ok {
+            failing = failing.saturating_add(1);
+        }
+    }
+    json!({
+        "total": rows.len(),
+        "gateway": gateway,
+        "relay": relay,
+        "cooling": cooling,
+        "hard_cooled": hard_cooled,
+        "rate_limited": rate_limited,
+        "needs_relogin": needs_relogin,
+        "pinned": pinned,
+        "failing": failing,
+    })
+}
+
+/// v0.2.678：单行健康 JSON（非有限数回落有限值，保证输出 number 不是 null）。
+pub(crate) fn v678_account_health_row_json(r: &AccountHealthRow) -> Value {
+    let success_pct = if r.success_pct.is_finite() {
+        r.success_pct
+    } else {
+        0.0
+    };
+    let health = if r.health.is_finite() { r.health } else { 0.6 };
+    let speed_factor = if r.speed_factor.is_finite() {
+        r.speed_factor
+    } else {
+        1.0
+    };
+    json!({
+        "scope": r.scope,
+        "gid": r.gid,
+        "provider": r.provider,
+        "name": r.name,
+        "enabled": r.enabled,
+        "ok": r.ok,
+        "fail": r.fail,
+        "calls": r.attempts,
+        "attempts": r.attempts,
+        "success_pct": success_pct,
+        "health": health,
+        "last_ms": r.last_ms,
+        "speed_factor": speed_factor,
+        "inflight": r.inflight,
+        "consec_fail": r.consec_fail,
+        "cool_left_s": r.cool_left_s,
+        "rate_left_s": r.rate_left_s,
+        "rate_hits": r.rate_hits,
+        "models_blocked": r.models_blocked,
+        "cooling": v678_row_cooling(r),
+        "rate_limited": r.rate_left_s > 0,
+        "needs_relogin": r.needs_relogin,
+        "last_error": r.last_error,
+        "pinned": v678_is_sensenova(&r.gid, &r.provider),
+    })
+}
+
+/// v0.2.678：实时账号健康列表 JSON：排序 → 汇总（全量口径）→ 截断（limit=0 不截断）。
+pub(crate) fn v678_account_health_json(mut rows: Vec<AccountHealthRow>, limit: usize, now_ms: u64) -> Value {
+    v678_account_health_sort(&mut rows);
+    let summary = v678_account_health_summary(&rows);
+    let total = rows.len();
+    if limit > 0 && rows.len() > limit {
+        rows.truncate(limit);
+    }
+    let accounts: Vec<Value> = rows.iter().map(v678_account_health_row_json).collect();
+    json!({
+        "generated_ms": now_ms,
+        "total": total,
+        "returned": accounts.len(),
+        "limit": limit,
+        "summary": summary,
+        "accounts": accounts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HistStore, RouteMetric, RouteSample};
@@ -1532,5 +1782,152 @@ mod tests {
         // 丢弃/保留计数经 Python 逐组实算核对：224 组中丢弃 143 组、保留 81 组。
         assert_eq!(dropped, 143);
         assert_eq!(cases - dropped, 81);
+    }
+}
+
+#[cfg(test)]
+mod v678_account_health_tests {
+    use super::{
+        v678_account_health_json, v678_account_health_row, v678_account_health_sort,
+        v678_account_health_summary, v678_health_ratio, v678_is_sensenova, AccountHealthRow,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        scope: &'static str,
+        gid: &str,
+        provider: &str,
+        name: &str,
+        ok: u64,
+        fail: u64,
+        health: f64,
+        cool_left_s: u64,
+        rate_left_s: u64,
+    ) -> AccountHealthRow {
+        v678_account_health_row(
+            scope,
+            gid,
+            provider,
+            name,
+            true,
+            ok,
+            fail,
+            health,
+            0,
+            1.0,
+            0,
+            0,
+            cool_left_s,
+            rate_left_s,
+            0,
+            0,
+            false,
+            "",
+        )
+    }
+
+    #[test]
+    fn v678_health_ratio_matches_laplace_and_guards_edges() {
+        assert_eq!(v678_health_ratio(0, 0), 0.6);
+        assert_eq!(v678_health_ratio(10, 0), 0.91); // 11.8 / 13 = 0.9077
+        assert_eq!(v678_health_ratio(0, 10), 0.14); // 1.8 / 13 = 0.1385
+        assert_eq!(v678_health_ratio(u64::MAX, u64::MAX), 0.5);
+        assert!(v678_health_ratio(u64::MAX, 0).is_finite());
+        assert!(v678_health_ratio(0, u64::MAX).is_finite());
+    }
+
+    #[test]
+    fn v678_sensenova_pin_is_case_insensitive_and_trimmed() {
+        assert!(v678_is_sensenova("sensenova", ""));
+        assert!(v678_is_sensenova(" SensEnova ", ""));
+        assert!(v678_is_sensenova("/sensenova", ""));
+        assert!(v678_is_sensenova("g1", "sensenova"));
+        assert!(!v678_is_sensenova("sensenova2", ""));
+        assert!(!v678_is_sensenova("", ""));
+        assert!(!v678_is_sensenova("relay", "trae"));
+    }
+
+    #[test]
+    fn v678_sort_pins_sensenova_then_cooling_then_gateway_and_is_total_order() {
+        let mut rows = vec![
+            row("relay", "trae", "trae", "acc1", 5, 0, 0.9, 0, 0),
+            row("gateway", "zeta", "", "a1", 1, 9, 0.2, 0, 0),
+            row("gateway", "beta", "", "a1", 0, 0, 0.6, 30, 0),
+            row("gateway", "sensenova", "", "acc_b", 0, 1, 0.3, 0, 0),
+            row("gateway", "sensenova", "", "acc_a", 0, 1, 0.3, 0, 0),
+            row("relay", "claude", "claude", "x", 2, 2, 0.5, 0, 15),
+            row("gateway", "alpha", "", "a0", 3, 0, 0.8, 0, 0),
+        ];
+        v678_account_health_sort(&mut rows);
+        let keys: Vec<(String, String, String)> = rows
+            .iter()
+            .map(|r| (r.scope.to_string(), r.gid.clone(), r.name.clone()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                // sensenova 置顶（即使未冷却/健康度非最低），按 name 升序稳定。
+                ("gateway".into(), "sensenova".into(), "acc_a".into()),
+                ("gateway".into(), "sensenova".into(), "acc_b".into()),
+                // 冷却/限速中优先于未冷却（即 relay claude 排在未冷却 gateway 之前）。
+                ("gateway".into(), "beta".into(), "a1".into()),
+                ("relay".into(), "claude".into(), "x".into()),
+                // 未冷却段：gateway 在 relay 前；gateway 内健康度低者先（zeta 0.2 < alpha 0.8）。
+                ("gateway".into(), "zeta".into(), "a1".into()),
+                ("gateway".into(), "alpha".into(), "a0".into()),
+                ("relay".into(), "trae".into(), "acc1".into()),
+            ]
+        );
+        // 重复排序结果逐字节一致。
+        let again = rows.clone();
+        v678_account_health_sort(&mut rows);
+        assert_eq!(rows, again);
+    }
+
+    #[test]
+    fn v678_summary_and_json_cap_and_sanitize() {
+        let rows = vec![
+            row("gateway", "sensenova", "", "a", 10, 0, 1.0, 0, 0),
+            row("gateway", "sensenova", "", "b", 0, 5, 0.1, 20, 0),
+            row("gateway", "g1", "", "c", 0, 0, f64::NAN, 0, 9),
+            row("relay", "trae", "trae", "d", 1, 2, 0.5, 0, 0),
+        ];
+        let summary = v678_account_health_summary(&rows);
+        assert_eq!(summary["total"], 4);
+        assert_eq!(summary["gateway"], 3);
+        assert_eq!(summary["relay"], 1);
+        assert_eq!(summary["cooling"], 2);
+        assert_eq!(summary["hard_cooled"], 1);
+        assert_eq!(summary["rate_limited"], 1);
+        assert_eq!(summary["pinned"], 2);
+        // failing：fail > ok 的行（b、d 两行）。
+        assert_eq!(summary["failing"], 2);
+        let v = v678_account_health_json(rows.clone(), 2, 1234);
+        assert_eq!(v["generated_ms"], 1234);
+        assert_eq!(v["total"], 4);
+        assert_eq!(v["returned"], 2);
+        assert_eq!(v["limit"], 2);
+        assert_eq!(v["summary"]["total"], 4);
+        let list = v["accounts"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        // 同为 sensenova 置顶时冷却中的排在前面。
+        assert_eq!(list[0]["pinned"], true);
+        assert_eq!(list[0]["gid"], "sensenova");
+        assert_eq!(list[0]["cooling"], true);
+        assert_eq!(list[1]["pinned"], true);
+        assert_eq!(list[1]["gid"], "sensenova");
+        assert_eq!(list[1]["cooling"], false);
+        // 全量（limit=0）里 NaN health 被净化为有限 number。
+        let all = v678_account_health_json(rows.clone(), 0, 0);
+        assert_eq!(all["returned"], 4);
+        for r in all["accounts"].as_array().unwrap() {
+            assert!(r["health"].is_number(), "{r}");
+            assert!(r["success_pct"].is_number(), "{r}");
+        }
+        // 空列表。
+        let empty = v678_account_health_json(Vec::new(), 10, 7);
+        assert_eq!(empty["total"], 0);
+        assert_eq!(empty["returned"], 0);
+        assert_eq!(empty["summary"]["cooling"], 0);
     }
 }

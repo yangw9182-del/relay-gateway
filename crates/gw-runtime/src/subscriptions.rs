@@ -1453,8 +1453,12 @@ impl SubStore {
                     SubAccount {
                         label: loc.label,
                         access_token: loc.access_token,
+                        refresh_token: loc.refresh_token,
+                        expires_at: loc.expires_at,
                         user_id: loc.user_id,
+                        account_id: loc.account_id,
                         domain: loc.domain,
+                        enabled: true,
                         ..Default::default()
                     },
                     true,
@@ -1770,6 +1774,10 @@ impl SubStore {
                 self.spawn_loopback_waiter(http.clone(), flow_id, listener);
                 Ok(status)
             }
+            ("doubao", _) => Err(
+                "豆包不支持浏览器 OAuth 登录：请使用「本机一键导入」或调用 POST /api/subs/doubao/login 粘贴 Cookie（sessionid=...）"
+                    .to_string(),
+            ),
             _ => Err(format!("提供商 {provider} 请使用「本机一键导入」或「粘贴 Token 导入」")),
         }
     }
@@ -2628,6 +2636,47 @@ impl SubStore {
             return Ok(());
         }
 
+        // v0.2.678：豆包 Cookie 账号没有 OAuth refresh_token，但「强制刷新」不应当作
+        // 未接入而直接标红 needs_relogin；改为本地校验/归一 Cookie 并清掉旧的失效标记。
+        if provider == "doubao" && v678_doubao_is_cookie_credential(&acct.access_token) {
+            match extra_providers::doubao_cookie_norm(&acct.access_token) {
+                Ok(norm) => {
+                    let changed = acct.access_token != norm
+                        || acct.needs_relogin
+                        || acct.relogin_reason.is_some()
+                        || acct.last_error.is_some()
+                        || acct.refresh_fails != 0
+                        || acct.cooldown_until != 0
+                        || (force && acct.renewed_at != Some(now));
+                    acct.access_token = norm;
+                    acct.needs_relogin = false;
+                    acct.relogin_reason = None;
+                    acct.last_error = None;
+                    acct.refresh_fails = 0;
+                    acct.cooldown_until = 0;
+                    if force {
+                        acct.renewed_at = Some(now);
+                    }
+                    if changed {
+                        let _ = self.upsert_account(provider, acct.clone(), false);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let reason = format!(
+                        "豆包 Cookie 无效或已损坏，请重新登录或重新粘贴 Cookie 导入: {}",
+                        extra_providers::doubao_crop_text(&e, 120)
+                    );
+                    acct.needs_relogin = true;
+                    acct.relogin_reason = Some(reason.clone());
+                    acct.last_error = Some(reason.clone());
+                    acct.refresh_fails = acct.refresh_fails.saturating_add(1);
+                    let _ = self.upsert_account(provider, acct.clone(), false);
+                    return Err(reason);
+                }
+            }
+        }
+
         // v0.2.666：不支持自动刷新的 provider 即使未临期也继续走下面的分支，
         // 以便写入显式 relogin_reason（提示用户到期需重新登录/导入）。
         if !force && !near_exp && v666_provider_has_auto_refresh(provider) {
@@ -2955,6 +3004,31 @@ pub(crate) fn v666_provider_has_auto_refresh(provider: &str) -> bool {
         provider,
         "workbuddy" | "workbuddy_intl" | "trae" | "codex" | "gemini" | "qoder" | "copilot"
     )
+}
+
+/// v0.2.678：判断豆包账号凭据是否为 Cookie 会话（含 sessionid/sessionid_ss 或分号多字段）。
+/// 裸 token（旧版 `tok-...` 测试样本）不算 Cookie，仍走「不支持自动刷新」旧分支保持兼容。
+pub(crate) fn v678_doubao_is_cookie_credential(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    let body = lower
+        .strip_prefix("cookie:")
+        .map(str::trim)
+        .unwrap_or(lower.as_str());
+    if body.contains("sessionid=") || body.contains("sessionid_ss=") || body.split(';').count() > 1 {
+        return true;
+    }
+    body.split(';').any(|seg| {
+        seg.trim()
+            .split_once('=')
+            .is_some_and(|(k, _)| {
+                let k = k.trim();
+                k == "sessionid" || k == "sessionid_ss"
+            })
+    })
 }
 
 /// 后台续期目标判定（纯函数，便于单测）：
@@ -6188,5 +6262,108 @@ mod tests {
         let big = json!({"access_token": "", "padding": "x".repeat(2000)});
         let e = v675_oauth_refresh_success_token(200, "Codex", &big).unwrap_err();
         assert!(e.chars().count() < 260, "len={}", e.chars().count());
+    }
+
+    // ---- v0.2.678：豆包 Cookie 账号强制刷新不再被当成「暂未接入」，损坏 Cookie 明确标重登 ----
+    #[test]
+    fn v678_doubao_cookie_credential_detection() {
+        for good in [
+            "sessionid=abc",
+            "Cookie: sessionid=abc",
+            "cookie: sessionid_ss=abc; sid_guard=xyz",
+            "sid_guard=x; sessionid=abc",
+            "sessionid = abc",
+        ] {
+            assert!(v678_doubao_is_cookie_credential(good), "good={good}");
+        }
+        for bad in ["", "   ", "tok-doubao-123456", "plain-token"] {
+            assert!(!v678_doubao_is_cookie_credential(bad), "bad={bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v678_doubao_cookie_force_refresh_validates_and_clears_relogin() {
+        let (store, dir) = temp_sub_store("v678doubao");
+        let http = HttpPool::new().unwrap();
+        let saved = store
+            .upsert_account(
+                "doubao",
+                SubAccount {
+                    id: "doubao-cookie-1".into(),
+                    label: "豆包 Cookie".into(),
+                    access_token: "Cookie: sessionid=abc; sid_guard=xyz".into(),
+                    refresh_token: None,
+                    enabled: true,
+                    needs_relogin: true,
+                    relogin_reason: Some("旧错误".into()),
+                    last_error: Some("旧错误".into()),
+                    refresh_fails: 2,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let mut acct = saved.clone();
+        store
+            .ensure_valid_token(&http, "doubao", &mut acct, true)
+            .await
+            .expect("valid doubao cookie force refresh should succeed");
+        assert_eq!(acct.access_token, "sessionid=abc; sid_guard=xyz");
+        assert!(!acct.needs_relogin);
+        assert!(acct.relogin_reason.is_none());
+        assert!(acct.last_error.is_none());
+        assert_eq!(acct.refresh_fails, 0);
+        assert!(acct.renewed_at.is_some());
+        let reopened = SubStore::open_lazy(&dir);
+        let view = reopened
+            .list_views()
+            .into_iter()
+            .find(|p| p.id == "doubao")
+            .and_then(|p| p.accounts.into_iter().find(|a| a.id == saved.id))
+            .unwrap();
+        assert!(!view.needs_relogin);
+        assert!(view.relogin_reason.is_none());
+        assert_eq!(view.refresh_fails, 0);
+        assert!(view.renewed_at.is_some());
+
+        // 损坏 Cookie（空 sessionid）强制刷新：Err + needs_relogin，且错误不回显/不泄露原值。
+        let bad = store
+            .upsert_account(
+                "doubao",
+                SubAccount {
+                    id: "doubao-cookie-2".into(),
+                    label: "豆包坏 Cookie".into(),
+                    access_token: "sessionid=SECRETVALUE".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let mut acct_bad = bad.clone();
+        // 先正常强制刷新应成功（合法 cookie）。
+        store
+            .ensure_valid_token(&http, "doubao", &mut acct_bad, true)
+            .await
+            .unwrap();
+        assert_eq!(acct_bad.access_token, "sessionid=SECRETVALUE");
+
+        // 写入真正损坏的 Cookie 后再强刷。
+        let mut broken = bad.clone();
+        broken.access_token = "sessionid=bad value".into();
+        let mut broken = store.upsert_account("doubao", broken, true).unwrap();
+        let err = store
+            .ensure_valid_token(&http, "doubao", &mut broken, true)
+            .await
+            .expect_err("broken cookie must fail refresh");
+        assert!(err.contains("Cookie"), "{err}");
+        assert!(!err.contains("bad value"), "error leaked raw cookie: {err}");
+        assert!(broken.needs_relogin);
+        assert!(broken
+            .relogin_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Cookie")));
+        assert_eq!(broken.refresh_fails, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

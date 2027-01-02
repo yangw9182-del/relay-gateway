@@ -995,7 +995,7 @@ pub(super) fn draw_body(
         "traffic" => traffic(app, ui, col, d, out, key, mode, body, p),
         "health" => health(app, ui, col, d, out, key, mode, body, p),
         "connect" => connect(app, ui, col, d, out, key, body, p),
-        "ops" => ops(app, ui, col, out, body, p),
+        "ops" => ops(app, ui, col, d, out, body, p),
         _ => extra::draw(app, ui, col, d, out, key, tpl_id, mode, body, p),
     }
 }
@@ -6741,7 +6741,242 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
 // ---------------------------------------------------------------- 常用运维（ops）
 
 #[allow(clippy::too_many_arguments)]
-fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect, p: &Painter) {
+/// v0.2.677：账号冷却总览面板（纯绘制，不新增 egui Id、不请求重绘）——
+/// 占据 ops 瓦片网格下方剩余空间；宽度 ≥ 620px 左右双栏并列「8787 分组」与「反代账号」，
+/// 更窄时单栏顺序展示；高度不足 28px 或没有任何账号 / 分组数据时自动隐藏，不影响既有瓦片布局。
+fn cooldown_panel(app: &NativeApp, col: &Colors, d: &OvData, r: Rect, p: &Painter, tiles_bottom: f32) {
+    let top = tiles_bottom + 5.0;
+    let avail_h = r.max.y - top;
+    let (split, rows_per) = ch::v676_panel_plan(r.width(), avail_h);
+    if rows_per == 0 {
+        return;
+    }
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_secs_f64())
+        .unwrap_or(0.0);
+    let accounts_doc = app.cached("accounts_cooled");
+    let subs_doc = app.cached("subscriptions");
+    // v0.2.677：accounts_cooled 缓存 TTL 15s，直接展示 cool_left_s 会滞后；用缓存写入时刻的
+    // 年龄（app.at，不新增请求 / 不重绘）抵扣快照冷却秒数，任意重绘帧都得到当前剩余秒数。
+    let accounts_snap_s = app
+        .at
+        .get("accounts_cooled")
+        .map(|t| now_s - t.elapsed().as_secs_f64().max(0.0))
+        .filter(|v| v.is_finite());
+    let snap = ch::v676_extract_with_accounts(
+        &d.groups,
+        &d.stats,
+        &d.calls,
+        subs_doc.as_ref(),
+        accounts_doc.as_ref(),
+        accounts_snap_s,
+        now_s,
+    );
+    let total = snap.groups.len() + snap.reverse.len();
+    if total == 0 {
+        return;
+    }
+    let panel = Rect::from_min_max(Pos2::new(r.min.x, top), Pos2::new(r.max.x, r.max.y));
+    if split {
+        let gap = 12.0;
+        let cw = ((panel.width() - gap) * 0.5).max(120.0);
+        let left = Rect::from_min_size(panel.min, Vec2::new(cw, panel.height()));
+        let right = Rect::from_min_size(
+            Pos2::new(panel.min.x + cw + gap, panel.min.y),
+            Vec2::new(cw, panel.height()),
+        );
+        cooldown_section(col, &snap.groups, left, "8787 分组", rows_per, p);
+        cooldown_section(col, &snap.reverse, right, "反代账号", rows_per, p);
+        let mid_x = panel.min.x + cw + gap * 0.5;
+        p.vline(
+            mid_x,
+            egui::Rangef::new(panel.min.y + 2.0, panel.max.y - 2.0),
+            Stroke::new(1.0, pt::a(col.border, 0.55)),
+        );
+    } else {
+        cooldown_single(col, &snap.groups, &snap.reverse, panel, rows_per, p);
+    }
+}
+
+/// v0.2.677：单栏冷却面板 —— 顶部一行总计，随后 8787 分组行，空间允许时再接「反代账号」子标题与反代行。
+fn cooldown_single(
+    col: &Colors,
+    groups: &[ch::V676Row],
+    reverse: &[ch::V676Row],
+    panel: Rect,
+    rows_per: usize,
+    p: &Painter,
+) {
+    let hf = pt::ui_font(10.5);
+    let hy = panel.min.y + 6.5;
+    let head = format!("账号冷却 · 8787 分组 {} · 反代 {}", groups.len(), reverse.len());
+    let head_fit = fit_text(p, &head, (panel.width() - 4.0).max(20.0), &hf);
+    pt::tl(p, &head_fit, panel.min.x + 2.0, hy, 10.5, true, col.muted);
+    let mut y = panel.min.y + 13.0;
+    let mut used = 0usize;
+    for row in groups.iter().take(rows_per) {
+        if y + 15.0 > panel.max.y + 0.5 {
+            break;
+        }
+        let rr = Rect::from_min_size(Pos2::new(panel.min.x, y), Vec2::new(panel.width(), 15.0));
+        cooldown_row(col, row, rr, p, used);
+        y += 15.0;
+        used += 1;
+    }
+    if reverse.is_empty() || y + 12.0 > panel.max.y + 0.5 {
+        return;
+    }
+    let rlab = format!("反代账号 · {}", reverse.len());
+    let rfit = fit_text(p, &rlab, (panel.width() - 4.0).max(20.0), &hf);
+    pt::tl(p, &rfit, panel.min.x + 2.0, y + 6.0, 10.5, true, col.muted);
+    y += 12.0;
+    for row in reverse.iter().take(rows_per) {
+        if y + 15.0 > panel.max.y + 0.5 {
+            break;
+        }
+        let rr = Rect::from_min_size(Pos2::new(panel.min.x, y), Vec2::new(panel.width(), 15.0));
+        cooldown_row(col, row, rr, p, 0);
+        y += 15.0;
+    }
+}
+
+/// v0.2.677：双栏时的单栏子区 —— 标题行（含总数与截断后的「+N 更多」提示）+ 可见行（高度上限 / 分页边界）。
+fn cooldown_section(
+    col: &Colors,
+    rows: &[ch::V676Row],
+    rect: Rect,
+    title: &str,
+    rows_per: usize,
+    p: &Painter,
+) {
+    let hf = pt::ui_font(10.5);
+    let hy = rect.min.y + 6.5;
+    let head = format!("{title} · {}", rows.len());
+    let more = rows.len().saturating_sub(rows_per);
+    let more_txt = if more > 0 { format!("+{more} 更多") } else { String::new() };
+    let more_w = if more_txt.is_empty() { 0.0 } else { pt::tw(p, &more_txt, &hf) + 6.0 };
+    let head_budget = (rect.width() - 4.0 - more_w).max(20.0);
+    let head_fit = fit_text(p, &head, head_budget, &hf);
+    let hc = if rows.iter().any(|r| r.pinned) { col.accent } else { col.muted };
+    pt::tl(p, &head_fit, rect.min.x + 2.0, hy, 10.5, true, hc);
+    if !more_txt.is_empty() {
+        p.text(
+            Pos2::new(rect.max.x - 2.0, hy),
+            Align2::RIGHT_CENTER,
+            &more_txt,
+            hf.clone(),
+            col.muted,
+        );
+    }
+    let (_, s, e, _) = ch::v676_page_bounds(rows.len(), rows_per, 0);
+    let mut y = rect.min.y + 13.0;
+    if rows.is_empty() {
+        let empty = fit_text(p, "暂无数据", (rect.width() - 4.0).max(20.0), &hf);
+        pt::tl(p, &empty, rect.min.x + 2.0, y + 7.5, 10.5, false, col.muted);
+        return;
+    }
+    for (i, row) in rows[s..e].iter().enumerate() {
+        let rr = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(rect.width(), 15.0));
+        cooldown_row(col, row, rr, p, i);
+        y += 15.0;
+    }
+}
+
+/// v0.2.677：单行绘制 —— 前置商汤 ★ / 状态圆点、组名 + 掩码账号、最近调用（宽屏）、状态与冷却读数。
+fn cooldown_row(col: &Colors, row: &ch::V676Row, rr: Rect, p: &Painter, idx: usize) {
+    let dark = col.dark;
+    let cy = rr.center().y;
+    if idx % 2 == 1 {
+        p.rect_filled(rr, CornerRadius::same(4), pt::a(col.muted, 0.045));
+    }
+    let status_c = match row.status {
+        ch::V676Status::Cooling => {
+            if dark {
+                Tone::Amber.c500()
+            } else {
+                Tone::Amber.c600()
+            }
+        }
+        ch::V676Status::Failed => {
+            if dark {
+                Tone::Rose.c500()
+            } else {
+                Tone::Rose.c600()
+            }
+        }
+        ch::V676Status::Available => {
+            if dark {
+                Tone::Green.c500()
+            } else {
+                Tone::Green.c600()
+            }
+        }
+        ch::V676Status::Disabled => col.muted,
+    };
+    let x0 = rr.min.x + 2.0;
+    if row.pinned {
+        p.text(
+            Pos2::new(x0, cy),
+            Align2::LEFT_CENTER,
+            "★",
+            pt::bold_font(10.5),
+            col.accent,
+        );
+    } else {
+        p.circle_filled(Pos2::new(x0 + 4.0, cy), 2.2, status_c);
+    }
+    let (name_w, latest_w) = ch::v676_row_budget(rr.width());
+    let left = x0 + 13.0;
+    let name_budget = (name_w - 13.0).max(10.0);
+    let title = ch::v676_row_title(row);
+    let nf = pt::ui_font(10.5);
+    let name_fit = fit_text(p, &title, name_budget, &nf);
+    p.text(
+        Pos2::new(left, cy),
+        Align2::LEFT_CENTER,
+        &name_fit,
+        nf.clone(),
+        if row.pinned { col.ink } else if row.aggregate { col.muted } else { col.ink },
+    );
+    if latest_w > 4.0 {
+        let latest = ch::v676_row_latest_text(row);
+        if latest != "—" {
+            let lf = pt::ui_font(10.0);
+            let fit = fit_text(p, &latest, (latest_w - 4.0).max(10.0), &lf);
+            p.text(
+                Pos2::new(x0 + name_w + 4.0, cy),
+                Align2::LEFT_CENTER,
+                &fit,
+                lf,
+                col.muted,
+            );
+        }
+    }
+    let right = rr.max.x - 2.0;
+    let cool_txt = ch::v676_row_cool_text(row);
+    let cool_c = if row.status == ch::V676Status::Cooling {
+        status_c
+    } else {
+        col.muted
+    };
+    p.text(
+        Pos2::new(right, cy),
+        Align2::RIGHT_CENTER,
+        &cool_txt,
+        pt::bold_font(10.5),
+        cool_c,
+    );
+    p.text(
+        Pos2::new(right - 48.0, cy),
+        Align2::RIGHT_CENTER,
+        row.status.label(),
+        pt::ui_font(10.5),
+        status_c,
+    );
+}
+
+fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, r: Rect, p: &Painter) {
     let dark = col.dark;
     let armed = app.ov_arm_rebind.map(|t| t.elapsed() < Duration::from_millis(3200)).unwrap_or(false);
     let items: [(&str, Icon, Tone, bool); 6] = [
@@ -6772,6 +7007,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
     // （cols 3 / 6 档按 avail_w 算得宽度本就 ≥ 140，与旧式逐像素一致）。
     // v0.2.561：瓦片宽 / 高走纯函数 ops_tile_geom（常规逐位一致；非有限 available 回落 16 / 26 下限）。
     let (bw, bh) = ops_tile_geom(avail_w, avail_h, cols, rows, gap);
+    let mut tiles_bottom = gy0;
     for (i, (label, icon, tone, hot)) in items.iter().enumerate() {
         let bx = gx0 + (i % cols) as f32 * (bw + gap);
         let by = gy0 + (i / cols) as f32 * (bh + gap);
@@ -6779,6 +7015,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         if br.max.y > r.max.y + 1.0 {
             continue;
         }
+        tiles_bottom = tiles_bottom.max(br.max.y);
         let resp = ui.interact(br, egui::Id::new(("ovm", "ops", i)), Sense::click())
             .on_hover_text(ops_hint[i]);
         let hov = resp.hovered();
@@ -6899,6 +7136,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
             }
         }
     }
+    cooldown_panel(app, col, d, r, p, tiles_bottom);
 }
 
 /// v0.2.660: modules KPI tile height in px from view width (base dark 54.0f32 / light 50.0f32;

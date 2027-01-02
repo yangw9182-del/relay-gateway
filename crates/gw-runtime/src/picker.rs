@@ -65,6 +65,8 @@ pub struct Pick {
     pub pool_shared: bool,
     /// 共享池发车槽：发请求前需要先睡这么久（毫秒，0 = 直接发）
     pub gate_wait_ms: u64,
+    /// v0.2.677：入口/主力/显式 main 组（429 走 8787 固定 2s 短冷却）
+    pub primary: bool,
 }
 
 /// 选号失败的原因，直接回给客户端，不让人面对无解释的 502。
@@ -433,7 +435,15 @@ pub fn pick(
         }
         let gs = state.group(&g.id);
         // v0.2.662：入口/主力组不因 gm_dead 跳过（对齐 8787 仅非入口组 gm_blocked）。
-        let protected_group = snap.is_primary(gi) || Some(gi) == snap.entry_gid;
+        // v0.2.677：配置里显式 `main=true` 的组也按 8787 `_is_main` 视为主力。
+        let explicit_main = g
+            .cfg
+            .extra
+            .get("main")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let protected_group =
+            snap.is_primary(gi) || Some(gi) == snap.entry_gid || explicit_main;
         if v662_should_skip_gm_dead(protected_group, gs.is_gm_dead(&ctx.mkey)) {
             continue;
         }
@@ -927,6 +937,7 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
         pace: c.pace,
         pool_shared: c.pool_shared,
         gate_wait_ms,
+        primary: c.primary,
     }
 }
 
@@ -971,8 +982,40 @@ fn v662_should_mark_gm_dead(kind: gw_core::ErrKind, _quarantined: bool) -> bool 
     matches!(kind, gw_core::ErrKind::Model)
 }
 
+/// v0.2.677：429 文案是否为池级（整组共享资源池被打穿），对齐 8787：
+/// 实例级 = `instance`（排除含 `resource pool` 的文案）或 `EndpointTPMExceeded` /
+/// `EndpointRPMExceeded` / `rpm exhausted` / `rps exhausted`；其余带文案的 429 视为池级。
+/// 无文案时按账号实例级处理，避免一条不明 429 把整组闸门抬起来。
+fn v677_pool_level_429(err_msg: Option<&str>) -> bool {
+    let Some(msg) = err_msg else {
+        return false;
+    };
+    if msg.trim().is_empty() {
+        return false;
+    }
+    let l = msg.to_ascii_lowercase();
+    let instance_level = (l.contains("instance") && !l.contains("resource pool"))
+        || l.contains("endpointtpmexceeded")
+        || l.contains("endpointrpmexceeded")
+        || l.contains("rpm exhausted")
+        || l.contains("rps exhausted");
+    !instance_level
+}
+
 /// 记录一次失败并施加冷却。
 pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core::ErrKind) {
+    report_fail_msg(state, ctx, pick, kind, None);
+}
+
+/// v0.2.677：带上游错误文案的失败上报；429 时用于区分实例级与共享池池级，
+/// 只有池级 429 才抬组闸门。旧调用方仍走 `report_fail`（默认实例级）。
+pub fn report_fail_msg(
+    state: &State,
+    ctx: &mut PickCtx,
+    pick: &Pick,
+    kind: gw_core::ErrKind,
+    err_msg: Option<&str>,
+) {
     let st = state.acct(&pick.gid, &pick.acct_name);
     st.record_fail();
     let quarantined = st.apply_penalty(kind);
@@ -981,21 +1024,22 @@ pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core:
     }
     if matches!(kind, gw_core::ErrKind::Rate) {
         state.group(&pick.gid).note_rate();
-        // v0.2.676：对齐 8787：主力/节流/共享池账号的 429 是账号实例级限速，
-        // 独立短冷却 2 秒后即可再用；非节流普通组仍保留默认 15 秒。
-        if pick.pool_shared || pick.pace {
-            st.cap_rate_cooldown_ms(2_000);
+        // v0.2.677：对齐 8787：入口/主力/显式 main/节流/共享池账号的 429 是
+        // 账号实例级限速，固定 2 秒独立短冷却；普通组按 15s×连续次数递增（封顶 300s，
+        // 由 `state::AcctState::apply_penalty` 计算并已记入该账号自身）。
+        if pick.primary || pick.pace || pick.pool_shared {
+            st.cap_rate_cooldown_ms(ttl::RATE_COOL_SHORT.saturating_mul(1000));
         }
         // 节流状态与冷却语义分开记：429 之后这个号的问题不是"坏了"，
         // 而是"这一分钟的桶被打穿了"，需要 15~30 秒才回血。
-        // 共享池的 429 是"整组一个池子被打穿"，换号救不了，按 0.4 秒档记。
+        // 共享池：仅池级 429 才抬整组闸门；单账号实例级 429 只冷却该账号（2s），
+        // 不再让整个商汤组跟着冷却/排队。
+        let pool_level = pick.pool_shared && v677_pool_level_429(err_msg);
+        let now = crate::state::now_ms();
         if pick.pace {
-            pace::note_rate(
-                &pick.gid,
-                &pick.acct_name,
-                crate::state::now_ms(),
-                pick.pool_shared,
-            );
+            pace::note_rate(&pick.gid, &pick.acct_name, now, pool_level);
+        } else if pool_level {
+            pace::gate_rate(&pick.gid, now);
         }
     }
     let gs = state.group(&pick.gid);
@@ -1211,7 +1255,14 @@ pub fn explain(
         }
         let gs = state.group(&g.id);
         // v0.2.662：explain 与 pick 同步，入口/主力组不因 gm_dead 消失。
-        let protected_group = snap.is_primary(gi) || Some(gi) == snap.entry_gid;
+        let explicit_main = g
+            .cfg
+            .extra
+            .get("main")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let protected_group =
+            snap.is_primary(gi) || Some(gi) == snap.entry_gid || explicit_main;
         if v662_should_skip_gm_dead(protected_group, gs.is_gm_dead(&ctx.mkey)) {
             continue;
         }
@@ -2536,5 +2587,159 @@ mod tests {
             .load(std::sync::atomic::Ordering::Relaxed)
             .saturating_sub(now);
         assert!(rem <= 2_100, "rem={rem}");
+    }
+
+    // ---------- v0.2.677：429 递增冷却 / 账号独立 / 共享池仅池级抬闸门 ----------
+    #[test]
+    fn v677_pool_level_429_classifier_matches_8787() {
+        assert!(!v677_pool_level_429(None));
+        assert!(!v677_pool_level_429(Some("")));
+        // 实例级：instance（不含 resource pool）/ EndpointTPM/RPM / rpm/rps exhausted
+        assert!(!v677_pool_level_429(Some("instance tpm exhausted")));
+        assert!(!v677_pool_level_429(Some("EndpointTPMExceeded")));
+        assert!(!v677_pool_level_429(Some("EndpointRPMExceeded")));
+        assert!(!v677_pool_level_429(Some("rpm exhausted")));
+        assert!(!v677_pool_level_429(Some("RPS EXHAUSTED")));
+        // 池级：resource pool + instance 互斥 resource pool；或普通池级文案
+        assert!(v677_pool_level_429(Some(
+            "resource pool instance tpm exhausted"
+        )));
+        assert!(v677_pool_level_429(Some("resource pool exhausted")));
+        assert!(v677_pool_level_429(Some("pool quota exhausted")));
+    }
+
+    #[test]
+    fn v677_main_group_429_is_short_2s_and_account_independent() {
+        let (dir, snap) = snapshot_for("v677-main");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t677|main-429");
+        ctx.restrict_gid = Some("sensenova".to_string());
+        let first = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        assert!(first.primary, "入口/主力组应标记 primary");
+        report_fail(&state, &mut ctx, &first, gw_core::ErrKind::Rate);
+        let a = state.acct(&first.gid, &first.acct_name);
+        let now = now_millis();
+        assert_eq!(a.rate_hits(), 1);
+        let rem = a.rate_wait_ms(now);
+        assert!(rem > 0 && rem <= 2_100, "主力组 429 固定 2s: rem={rem}");
+        assert!(a.is_rate_cooled(now));
+        assert_eq!(a.cool_until.load(Ordering::Relaxed), 0, "429 不硬冷却");
+        // 同组另一账号完全不受影响，下一次选号应落到健康账号而不是继续用刚 429 的号。
+        let other = if first.acct_name == "a1" { "a2" } else { "a1" };
+        let b = state.acct(&first.gid, other);
+        assert_eq!(b.rate_hits(), 0);
+        assert_eq!(b.rate_wait_ms(now), 0);
+        assert!(!b.is_rate_cooled(now));
+        let mut ctx2 = PickCtx::new("m1", "t677|main-429-next");
+        ctx2.restrict_gid = Some("sensenova".to_string());
+        let next = pick(&snap, &state, &mut ctx2).unwrap().unwrap();
+        assert_eq!(next.acct_name, other, "一个账号 429 不得让同组好号一起冷却");
+        // 连续 429 仍固定 2s，不递增。
+        report_fail(&state, &mut ctx, &first, gw_core::ErrKind::Rate);
+        let rem2 = a.rate_wait_ms(now_millis());
+        assert!(rem2 > 0 && rem2 <= 2_100, "连续 429 仍 2s: rem2={rem2}");
+        release(&state, &first.gid, &first.acct_name);
+        release(&state, &next.gid, &next.acct_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v677_non_main_group_429_escalates_15s_30s_capped_300s() {
+        let (dir, snap) = snapshot_for("v677-slow");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t677|slow-429");
+        ctx.restrict_gid = Some("zz_slow".to_string());
+        let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        assert_eq!(p.gid, "zz_slow");
+        assert!(!p.primary && !p.pace && !p.pool_shared);
+        let st = state.acct("zz_slow", &p.acct_name);
+        report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+        let now = now_millis();
+        let w1 = st.rate_wait_ms(now);
+        assert!(w1 > 14_000 && w1 <= 15_000, "第 1 次 429 = 15s: {w1}");
+        report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+        let w2 = st.rate_wait_ms(now_millis());
+        assert!(w2 > 29_000 && w2 <= 30_000, "第 2 次 429 = 30s: {w2}");
+        for _ in 0..18 {
+            report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+        }
+        let w20 = st.rate_wait_ms(now_millis());
+        assert!(w20 > 299_000 && w20 <= 300_000, "封顶 300s: {w20}");
+        assert_eq!(st.cool_until.load(Ordering::Relaxed), 0, "429 不触发摘除");
+        // 成功清零后回到 15s。
+        st.record_ok(0);
+        assert_eq!(st.rate_hits(), 0);
+        report_fail(&state, &mut ctx, &p, gw_core::ErrKind::Rate);
+        let wr = st.rate_wait_ms(now_millis());
+        assert!(wr > 14_000 && wr <= 15_000, "成功后重新 15s: {wr}");
+        release(&state, &p.gid, &p.acct_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v677_pool_shared_instance_429_does_not_gate_group_but_pool_429_does() {
+        const CFG_POOL: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "v677_pool_shared": {
+              "path": "/pl", "tier": "fast", "base_url": "http://127.0.0.1:1",
+              "pace_acct": true, "pool_shared": true,
+              "accounts": [
+                {"name": "p1", "key": "k1", "models": ["m1"]},
+                {"name": "p2", "key": "k2", "models": ["m1"]}
+              ]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_v677_pool_{}_{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG_POOL).expect("写测试配置");
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t677|pool-429");
+        let p = pick(&snap, &state, &mut ctx).unwrap().unwrap();
+        assert_eq!(p.gid, "v677_pool_shared");
+        assert!(p.pace && p.pool_shared);
+
+        // 账号实例级 429：只冷却该账号 2s，不抬组闸门。
+        report_fail_msg(
+            &state,
+            &mut ctx,
+            &p,
+            gw_core::ErrKind::Rate,
+            Some("EndpointTPMExceeded: instance tpm"),
+        );
+        let st = state.acct(&p.gid, &p.acct_name);
+        let rem = st.rate_wait_ms(now_millis());
+        assert!(rem > 0 && rem <= 2_100, "池组账号 429 仍固定 2s: {rem}");
+        let gw_inst = group_gate_wait(&p.gid);
+        assert!(
+            gw_inst < 100,
+            "实例级 429 不得把整个共享池组闸门抬起来（仅剩 reserve 槽宽）: {gw_inst}"
+        );
+        // 另一账号仍无冷却计数。
+        let other = state.acct(&p.gid, "p2");
+        assert_eq!(other.rate_hits(), 0);
+
+        // resource pool 文案按池级处理：抬组闸门（约 1.1s 起），并仍只压该账号。
+        report_fail_msg(
+            &state,
+            &mut ctx,
+            &p,
+            gw_core::ErrKind::Rate,
+            Some("resource pool instance tpm exhausted"),
+        );
+        let gw_pool = group_gate_wait(&p.gid);
+        assert!(
+            gw_pool > 900,
+            "池级 429 应抬共享池组闸门（约 1.1s 起）: {gw_pool}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

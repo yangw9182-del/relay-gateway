@@ -2038,6 +2038,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             "proxy_scope": ctx.pool.scope(),
             "pool_cn_target": snap.cfg.pool_cn_target.unwrap_or(20),
             "wildcard_fallback": snap.cfg.wildcard_fallback.unwrap_or(true),
+            "intercept_errors": snap.cfg.intercept_errors.unwrap_or(true),
             "privacy_masking": ctx.masking_enabled(),
             "entry_key_set": snap.cfg.entry_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             "listen": ctx.listen,
@@ -2167,6 +2168,32 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         });
         body["groups"] = json!(out);
     }
+    // v0.2.678：首页统计（仅新增字段，旧字段逐字段保持不变）：
+    // - today_calls：今日 gateway/8787 与 relay 调用统计分池；
+    // - checkin_today：普通签到 / 反代签到今日统计分池；
+    // - account_health：实时账号冷却/性能列表（sensenova 置顶）。
+    let now_ms = now;
+    let day_start_ms = v678_day_start_ms(now_ms);
+    let today = gw_runtime::checkin::today_str();
+    let today_calls = v678_today_calls_body(ctx, now_ms, day_start_ms, &today);
+    let normal_today = v678_normal_checkin_today(
+        ctx.checkin_state.count() as u64,
+        ck_sum.ran_today as u64,
+        ck_sum.ok_today as u64,
+        ck_sum.failing as u64,
+        ck_sum.today_in,
+    );
+    let subs_snap = ctx.subs.export_snapshot();
+    let (subs_total, subs_enabled) = v678_subs_counts(&subs_snap);
+    let rck = ctx.random_checkin.get();
+    let relay_today = v678_relay_checkin_today(subs_total, subs_enabled, rck.records.get(&today));
+    let checkin_today = v678_checkin_today_json(&today, &normal_today, &relay_today);
+    let account_health = v678_account_health_body(ctx, now_ms, &snap, &subs_snap);
+    body["today_calls"] = today_calls;
+    body["checkin_today"] = checkin_today;
+    body["account_health"] = account_health;
+    body["checkin"]["normal_today"] = normal_today.to_json();
+    body["checkin"]["relay_today"] = relay_today.to_json();
     body
 }
 
@@ -2600,7 +2627,8 @@ pub async fn checkin_status(State(ctx): State<Ctx>) -> Response {
 
 fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     // 站点数 2.8 万+：4 秒微缓存 + 零分配时间戳解析，避免每轮请求重算最近记录。
-    let now_s = now_millis() / 1000;
+    let now_ms = now_millis();
+    let now_s = now_ms / 1000;
     let bucket = now_s / 4;
     let is_running = ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed);
     {
@@ -2651,7 +2679,7 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     }
     recent.sort_by(|a, b| b["ts"].as_u64().cmp(&a["ts"].as_u64()));
     recent.truncate(300);
-    let val = json!({
+    let mut val = json!({
         "sites": sites,
         "state_sites": state.total(),
         "ok_today": sum.ok_today,
@@ -2668,6 +2696,25 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
         "recent": recent,
     });
+    // v0.2.678：加性字段：今日调用（gateway/8787 与 relay 分池）、普通/反代签到今日统计、实时账号健康。
+    let day_start_ms = v678_day_start_ms(now_ms);
+    let today_calls = v678_today_calls_body(ctx, now_ms, day_start_ms, &today);
+    let normal_today = v678_normal_checkin_today(
+        ctx.checkin_state.count() as u64,
+        sum.ran_today as u64,
+        sum.ok_today as u64,
+        sum.failing as u64,
+        sum.today_in,
+    );
+    let subs_snap = ctx.subs.export_snapshot();
+    let (subs_total, subs_enabled) = v678_subs_counts(&subs_snap);
+    let rck = ctx.random_checkin.get();
+    let relay_today = v678_relay_checkin_today(subs_total, subs_enabled, rck.records.get(&today));
+    let snap_groups = ctx.registry.snapshot();
+    let account_health = v678_account_health_body(ctx, now_ms, &snap_groups, &subs_snap);
+    val["today_calls"] = today_calls;
+    val["checkin_today"] = v678_checkin_today_json(&today, &normal_today, &relay_today);
+    val["account_health"] = account_health;
     *ctx.checkin_status_cache.lock() = Some((bucket, is_running, val.clone()));
     Json(val)
 }
@@ -2709,6 +2756,301 @@ fn v673_day_start_epoch(now_s: u64, secs_since_midnight: u32, local_midnight: Op
         Some(t) if t >= 0 => t as u64,
         _ => now_s.saturating_sub(secs_since_midnight as u64),
     }
+}
+
+/// v0.2.678：本地零点毫秒时间戳（复用 v673_day_start_epoch 的解析失败回退口径）。
+fn v678_day_start_ms(now_ms: u64) -> u64 {
+    let now_s = now_ms / 1000;
+    let local_now = chrono::Local::now();
+    let secs_today = chrono::Timelike::num_seconds_from_midnight(&local_now.time());
+    let local_midnight = local_now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+        .map(|d| d.timestamp());
+    v673_day_start_epoch(now_s, secs_today, local_midnight).saturating_mul(1000)
+}
+
+/// v0.2.678：普通签到今日统计（由 summary 的今日计数派生，避免 lite 心跳重扫 2.8 万站）。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct NormalCheckinToday {
+    total: u64,
+    ran: u64,
+    ok: u64,
+    failed: u64,
+    pending: u64,
+    failing: u64,
+    success_pct: f64,
+    today_in: f64,
+}
+
+/// v0.2.678：普通签到今日统计纯函数（0 分母/越界/非有限值安全）。
+fn v678_normal_checkin_today(
+    total: u64,
+    ran: u64,
+    ok: u64,
+    failing: u64,
+    today_in: f64,
+) -> NormalCheckinToday {
+    let ok = ok.min(ran);
+    let failed = ran.saturating_sub(ok);
+    let pending = total.saturating_sub(ran);
+    let today_in = if today_in.is_finite() {
+        v582_round2(today_in)
+    } else {
+        0.0
+    };
+    NormalCheckinToday {
+        total,
+        ran,
+        ok,
+        failed,
+        pending,
+        failing,
+        success_pct: v581_pct_1dp(ok, ran),
+        today_in,
+    }
+}
+
+impl NormalCheckinToday {
+    fn to_json(&self) -> Value {
+        json!({
+            "scope": "normal",
+            "label": "普通签到",
+            "total": self.total,
+            "sites": self.total,
+            "ran": self.ran,
+            "ran_today": self.ran,
+            "ok": self.ok,
+            "ok_today": self.ok,
+            "failed": self.failed,
+            "failed_today": self.failed,
+            "pending": self.pending,
+            "pending_today": self.pending,
+            "failing": self.failing,
+            "success_pct": self.success_pct,
+            "today_in": self.today_in,
+        })
+    }
+}
+
+/// v0.2.678：反代（订阅池 / random_checkin）今日签到统计。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RelayCheckinToday {
+    accounts_total: u64,
+    accounts_enabled: u64,
+    checked: u64,
+    ok: u64,
+    failed: u64,
+    risk_skip: u64,
+    pending: u64,
+    relay_sites: u64,
+    platform: u64,
+    success_pct: f64,
+    checked_in_today: bool,
+}
+
+/// v0.2.678：反代签到今日统计纯函数：按 `status` 分类 ok / risk_skip / failed，
+/// 按记录 key 前缀区分 relay 站点（`relay:`）与平台任务。
+fn v678_relay_checkin_today(
+    accounts_total: usize,
+    accounts_enabled: usize,
+    records: Option<&HashMap<String, gw_runtime::random_checkin::RandomCheckinDayRecord>>,
+) -> RelayCheckinToday {
+    let mut out = RelayCheckinToday {
+        accounts_total: accounts_total as u64,
+        accounts_enabled: accounts_enabled as u64,
+        ..Default::default()
+    };
+    if let Some(map) = records {
+        for (key, r) in map {
+            out.checked = out.checked.saturating_add(1);
+            match r.status.as_str() {
+                "ok" => out.ok = out.ok.saturating_add(1),
+                "risk_skip" => out.risk_skip = out.risk_skip.saturating_add(1),
+                _ => out.failed = out.failed.saturating_add(1),
+            }
+            if key.trim().starts_with("relay:") {
+                out.relay_sites = out.relay_sites.saturating_add(1);
+            } else {
+                out.platform = out.platform.saturating_add(1);
+            }
+        }
+    }
+    out.pending = out.accounts_enabled.saturating_sub(out.checked);
+    out.success_pct = v581_pct_1dp(out.ok, out.ok.saturating_add(out.failed));
+    out.checked_in_today = out.ok > 0;
+    out
+}
+
+impl RelayCheckinToday {
+    fn to_json(&self) -> Value {
+        json!({
+            "scope": "relay",
+            "label": "反代签到",
+            "accounts": self.accounts_total,
+            "accounts_total": self.accounts_total,
+            "enabled": self.accounts_enabled,
+            "accounts_enabled": self.accounts_enabled,
+            "checked": self.checked,
+            "ok": self.ok,
+            "ok_today": self.ok,
+            "failed": self.failed,
+            "failed_today": self.failed,
+            "risk_skip": self.risk_skip,
+            "risk_today": self.risk_skip,
+            "pending": self.pending,
+            "pending_today": self.pending,
+            "relay_sites": self.relay_sites,
+            "platform": self.platform,
+            "success_pct": self.success_pct,
+            "checked_in_today": self.checked_in_today,
+        })
+    }
+}
+
+/// v0.2.678：订阅池账号计数（总量 / 启用数；与 v666_subs_summary 同口径只算账号 enabled）。
+fn v678_subs_counts(snap: &gw_runtime::subscriptions::SubStoreFile) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut enabled = 0usize;
+    for p in snap.providers.values() {
+        total = total.saturating_add(p.accounts.len());
+        enabled = enabled.saturating_add(p.accounts.iter().filter(|a| a.enabled).count());
+    }
+    (total, enabled)
+}
+
+/// v0.2.678：普通签到 + 反代签到今日统计 JSON（两套字段完全分开、保留镜像别名）。
+fn v678_checkin_today_json(date: &str, normal: &NormalCheckinToday, relay: &RelayCheckinToday) -> Value {
+    let n = normal.to_json();
+    let r = relay.to_json();
+    json!({
+        "date": date,
+        "normal": n.clone(),
+        "relay": r.clone(),
+        "normal_checkin": n,
+        "relay_checkin": r,
+    })
+}
+
+/// v0.2.678：热环（最近 200 条调用）今日调用累计回退路径。
+fn v678_hot_ring_today_calls(
+    state: &gw_runtime::state::State,
+    day_start_ms: u64,
+) -> crate::callhist::TodayCallAcc {
+    let mut acc = crate::callhist::TodayCallAcc::default();
+    let guard = state.calls.lock();
+    for c in guard.iter() {
+        if c.ts < day_start_ms {
+            continue;
+        }
+        // 热环 CallRecord 不带 provider；relay 记录 gid 即 provider id，按 gid 归类即可。
+        acc.add_record(&c.gid, "", c.ok, c.ms, c.stream, c.ttft_ms);
+    }
+    acc
+}
+
+/// v0.2.678：今日调用统计 JSON：gateway/8787 与 relay 两套字段分开。
+/// 优先只读 `call_history.db`（static 2 秒微缓存），不可用时回落内存热环并标注 source。
+fn v678_today_calls_body(ctx: &Ctx, now_ms: u64, day_start_ms: u64, today: &str) -> Value {
+    let ch_db = ctx.config_dir().join("call_history.db");
+    let (acc, source) = if ctx.callhist.is_enabled() && ch_db.is_file() {
+        match crate::callhist::today_call_acc_from_db(&ch_db, day_start_ms as i64, now_ms) {
+            Some(a) => (a, "sqlite"),
+            None => (v678_hot_ring_today_calls(&ctx.state, day_start_ms), "hot_ring"),
+        }
+    } else {
+        (v678_hot_ring_today_calls(&ctx.state, day_start_ms), "hot_ring")
+    };
+    acc.to_json(today, day_start_ms, now_ms, source)
+}
+
+const V678_ACCOUNT_HEALTH_LIMIT: usize = 400;
+
+/// v0.2.678：首页实时账号冷却/性能列表：gateway/8787 与 relay 分行，sensenova 置顶。
+fn v678_account_health_body(
+    ctx: &Ctx,
+    now_ms: u64,
+    snap: &gw_runtime::registry::Snapshot,
+    subs: &gw_runtime::subscriptions::SubStoreFile,
+) -> Value {
+    use std::sync::atomic::Ordering as O;
+    let mut rows: Vec<crate::history::AccountHealthRow> = Vec::new();
+    let now_s = now_ms / 1000;
+    // gateway / 8787：只列已经建立运行时状态的账号（不主动创建状态）。
+    for (gid, name, st) in ctx.state.all_accounts() {
+        let enabled = snap
+            .group(&gid)
+            .and_then(|g| {
+                g.cfg
+                    .accounts
+                    .iter()
+                    .find(|a| a.name == name)
+                    .map(|a| a.is_enabled())
+            })
+            .unwrap_or(true);
+        rows.push(crate::history::v678_account_health_row(
+            "gateway",
+            &gid,
+            "",
+            &name,
+            enabled,
+            st.ok.load(O::Relaxed),
+            st.fail.load(O::Relaxed),
+            st.health(),
+            st.last_ms.load(O::Relaxed),
+            st.speed_factor(),
+            st.inflight.load(O::Relaxed),
+            st.consec_fail.load(O::Relaxed),
+            v602_cool_left_secs(st.cool_until.load(O::Relaxed), now_ms),
+            v602_cool_left_secs(st.rate_until.load(O::Relaxed), now_ms),
+            st.rate_hits.load(O::Relaxed),
+            st.model_bad.lock().len(),
+            false,
+            "",
+        ));
+    }
+    // relay 订阅池账号：仅计数/状态/错误摘要，绝不输出 access_token / refresh_token。
+    for (pid, p) in &subs.providers {
+        for a in &p.accounts {
+            let label = if a.label.trim().is_empty() {
+                a.id.as_str()
+            } else {
+                a.label.as_str()
+            };
+            let last_error = a
+                .last_error
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    a.relogin_reason
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_default();
+            rows.push(crate::history::v678_account_health_row(
+                "relay",
+                pid,
+                pid,
+                label,
+                p.enabled && a.enabled,
+                a.ok_count,
+                a.fail_count,
+                crate::history::v678_health_ratio(a.ok_count, a.fail_count),
+                0,
+                1.0,
+                0,
+                0,
+                a.cooldown_until.saturating_sub(now_s),
+                0,
+                0,
+                0,
+                a.needs_relogin,
+                &last_error,
+            ));
+        }
+    }
+    crate::history::v678_account_health_json(rows, V678_ACCOUNT_HEALTH_LIMIT, now_ms)
 }
 
 /// v0.2.666：签到余额/今日入账聚合（大额阈值 500_000 与 `/api/checkin/status` 一致）。
@@ -2942,7 +3284,7 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
     // v0.2.672：极端有限 cost 乘汇率溢出为非有限时回落 0.0，避免 JSON 输出 null。
     let spend_cny = finite_usage_f64(cost * 7.2);
     let checked_in_today = sum.ran_today > 0 || sum.ok_today > 0;
-    Json(json!({
+    let mut out = json!({
         "ok": true,
         "date": today,
         "ts": now_s,
@@ -2979,8 +3321,22 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
             "recent_calls": recent_calls,
             "recent_checkins": recent_checkins,
         },
-    }))
-    .into_response()
+    });
+    // v0.2.678：加性字段：今日调用（gateway/8787 与 relay 分池）、普通/反代签到今日统计、实时账号健康。
+    out["today_calls"] = v678_today_calls_body(&ctx, now_ms, day_start_ms, &today);
+    let normal_today = v678_normal_checkin_today(
+        ctx.checkin_state.count() as u64,
+        sum.ran_today as u64,
+        sum.ok_today as u64,
+        sum.failing as u64,
+        sum.today_in,
+    );
+    let (subs_total, subs_enabled) = v678_subs_counts(&snap);
+    let relay_today = v678_relay_checkin_today(subs_total, subs_enabled, records_today);
+    out["checkin_today"] = v678_checkin_today_json(&today, &normal_today, &relay_today);
+    let snap_groups = ctx.registry.snapshot();
+    out["account_health"] = v678_account_health_body(&ctx, now_ms, &snap_groups, &snap);
+    Json(out).into_response()
 }
 
 /// `GET /api/checkin/manual` — 今天还没签到、且卡在验证码上的站点。
@@ -3748,6 +4104,53 @@ pub async fn set_scope(
 #[derive(Deserialize)]
 pub struct WildcardBody {
     pub on: bool,
+}
+
+/// `GET /api/settings/intercept_errors`（v0.2.678）：读取终态错误拦截开关与生效值。
+pub async fn get_intercept_errors(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let snap = ctx.registry.snapshot();
+    let configured = snap.cfg.intercept_errors.unwrap_or(true);
+    let env_raw = std::env::var("GW_INTERCEPT_ERRORS").ok();
+    let env_override = env_raw.is_some();
+    let effective = crate::relay::v677_intercept_enabled_with(env_raw.as_deref(), Some(configured));
+    Json(json!({
+        "ok": true,
+        "intercept_errors": configured,
+        "env_override": env_override,
+        "effective": effective,
+    }))
+    .into_response()
+}
+
+/// `POST /api/settings/intercept_errors`（v0.2.678）：持久化终态错误拦截开关。
+pub async fn set_intercept_errors(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<WildcardBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let on = b.on;
+    match ctx.registry.mutate(move |c| {
+        c.intercept_errors = Some(on);
+    }) {
+        Ok(()) => {
+            let env_raw = std::env::var("GW_INTERCEPT_ERRORS").ok();
+            let effective = crate::relay::v677_intercept_enabled_with(env_raw.as_deref(), Some(on));
+            Json(json!({
+                "ok": true,
+                "intercept_errors": on,
+                "env_override": env_raw.is_some(),
+                "effective": effective,
+            }))
+            .into_response()
+        }
+        Err(e) => write_failed(e),
+    }
 }
 
 /// `POST /api/settings/wildcard`
@@ -13221,5 +13624,190 @@ mod v673_tests {
                 assert_eq!(v674_sat_add_u64(a, b), old, "a={a} b={b}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v678_tests {
+    use super::{
+        v678_checkin_today_json, v678_day_start_ms, v678_hot_ring_today_calls,
+        v678_normal_checkin_today, v678_relay_checkin_today, v678_subs_counts,
+    };
+    use gw_runtime::random_checkin::RandomCheckinDayRecord;
+    use gw_runtime::state::{CallRecord, State};
+    use gw_runtime::subscriptions::{SubAccount, SubProviderConfig, SubStoreFile};
+    use std::collections::HashMap;
+
+    #[test]
+    fn v678_normal_checkin_today_handles_zero_and_clamps() {
+        let v = v678_normal_checkin_today(100, 10, 7, 2, 12.345);
+        assert_eq!(v.total, 100);
+        assert_eq!(v.ran, 10);
+        assert_eq!(v.ok, 7);
+        assert_eq!(v.failed, 3);
+        assert_eq!(v.pending, 90);
+        assert_eq!(v.failing, 2);
+        assert_eq!(v.success_pct, 70.0);
+        assert_eq!(v.today_in, 12.35);
+        let j = v.to_json();
+        assert_eq!(j["scope"], "normal");
+        assert_eq!(j["ok"], 7);
+        assert_eq!(j["ok_today"], 7);
+        assert_eq!(j["ran"], 10);
+        assert_eq!(j["failed"], 3);
+        assert_eq!(j["pending"], 90);
+
+        // ok > ran（异常状态）钳到 ran，failed 不为负。
+        let v = v678_normal_checkin_today(5, 2, 9, 0, f64::NAN);
+        assert_eq!(v.ok, 2);
+        assert_eq!(v.failed, 0);
+        assert_eq!(v.pending, 3);
+        assert_eq!(v.success_pct, 100.0);
+        assert_eq!(v.today_in, 0.0);
+        // total < ran → pending 饱和为 0；非有限入账归 0。
+        let v = v678_normal_checkin_today(1, 4, 1, 0, f64::INFINITY);
+        assert_eq!(v.pending, 0);
+        assert_eq!(v.failed, 3);
+        assert_eq!(v.today_in, 0.0);
+        // 0 分母安全。
+        let v = v678_normal_checkin_today(0, 0, 0, 0, 0.0);
+        assert_eq!(v.success_pct, 0.0);
+        assert_eq!(v.failed, 0);
+        // 极端值不 panic。
+        let v = v678_normal_checkin_today(u64::MAX, u64::MAX, u64::MAX, u64::MAX, 1e308);
+        assert_eq!(v.failed, 0);
+        assert_eq!(v.pending, 0);
+        assert!(v.success_pct.is_finite());
+        assert!(v.today_in.is_finite());
+    }
+
+    #[test]
+    fn v678_relay_checkin_today_classifies_status_and_keys() {
+        let mut recs: HashMap<String, RandomCheckinDayRecord> = HashMap::new();
+        let mk = |status: &str| RandomCheckinDayRecord {
+            status: status.to_string(),
+            message: String::new(),
+            hhmm: String::new(),
+            at: String::new(),
+            fail_kind: String::new(),
+        };
+        recs.insert("relay:siteA".into(), mk("ok"));
+        recs.insert("relay:siteB".into(), mk("failed"));
+        recs.insert("workbuddy:u1".into(), mk("ok"));
+        recs.insert("trae:u2".into(), mk("risk_skip"));
+        recs.insert("other:x".into(), mk("weird"));
+        let v = v678_relay_checkin_today(10, 4, Some(&recs));
+        assert_eq!(v.accounts_total, 10);
+        assert_eq!(v.accounts_enabled, 4);
+        assert_eq!(v.checked, 5);
+        assert_eq!(v.ok, 2);
+        assert_eq!(v.failed, 2);
+        assert_eq!(v.risk_skip, 1);
+        // enabled(4) - checked(5) 饱和为 0。
+        assert_eq!(v.pending, 0);
+        assert_eq!(v.relay_sites, 2);
+        assert_eq!(v.platform, 3);
+        assert_eq!(v.success_pct, 50.0);
+        assert!(v.checked_in_today);
+        let j = v.to_json();
+        assert_eq!(j["scope"], "relay");
+        assert_eq!(j["ok_today"], 2);
+        assert_eq!(j["risk_today"], 1);
+        assert_eq!(j["relay_sites"], 2);
+
+        // 无记录：全 0、pending=启用数、0 分母 0%。
+        let none = v678_relay_checkin_today(6, 3, None);
+        assert_eq!(none.checked, 0);
+        assert_eq!(none.pending, 3);
+        assert_eq!(none.success_pct, 0.0);
+        assert!(!none.checked_in_today);
+
+        // 仅 1 条 ok：pending 9；成功 100%。
+        let mut one = HashMap::new();
+        one.insert("relay:a".into(), mk("ok"));
+        let v1 = v678_relay_checkin_today(10, 10, Some(&one));
+        assert_eq!(v1.pending, 9);
+        assert_eq!(v1.success_pct, 100.0);
+    }
+
+    #[test]
+    fn v678_subs_counts_and_checkin_today_json_separate_fields() {
+        let mut store = SubStoreFile::default();
+        let mut p = SubProviderConfig {
+            enabled: true,
+            base_url_override: None,
+            accounts: vec![],
+        };
+        let mut a1 = SubAccount::default();
+        a1.id = "a1".into();
+        a1.enabled = true;
+        let mut a2 = SubAccount::default();
+        a2.id = "a2".into();
+        a2.enabled = false;
+        p.accounts.push(a1);
+        p.accounts.push(a2);
+        store.providers.insert("trae".into(), p);
+        assert_eq!(v678_subs_counts(&store), (2, 1));
+        assert_eq!(v678_subs_counts(&SubStoreFile::default()), (0, 0));
+
+        let normal = v678_normal_checkin_today(20, 8, 6, 1, 3.0);
+        let relay = v678_relay_checkin_today(2, 1, None);
+        let j = v678_checkin_today_json("2027-01-02", &normal, &relay);
+        assert_eq!(j["date"], "2027-01-02");
+        assert_eq!(j["normal"]["scope"], "normal");
+        assert_eq!(j["relay"]["scope"], "relay");
+        assert_eq!(j["normal"]["ok"], 6);
+        assert_eq!(j["relay"]["ok"], 0);
+        assert_eq!(j["normal_checkin"], j["normal"]);
+        assert_eq!(j["relay_checkin"], j["relay"]);
+        // 两套字段完全分开：普通签到结果不混入 relay 的计数。
+        assert_eq!(j["normal"]["failed"], 2);
+        assert_eq!(j["relay"]["failed"], 0);
+    }
+
+    #[test]
+    fn v678_hot_ring_today_calls_filters_day_and_splits_channels() {
+        let state = State::new();
+        let mk = |ts: u64, gid: &str, ok: bool, ms: u64| {
+            let mut r = CallRecord::default();
+            r.ts = ts;
+            r.gid = gid.into();
+            r.ok = ok;
+            r.ms = ms;
+            r.stream = true;
+            r.ttft_ms = if ok { 50 } else { 0 };
+            r
+        };
+        {
+            let mut q = state.calls.lock();
+            q.push_back(mk(999, "sensenova", true, 100)); // 昨日，忽略
+            q.push_back(mk(1000, "sensenova", true, 200));
+            q.push_back(mk(1500, "sensenova", false, 400));
+            q.push_back(mk(2000, "trae", true, 600));
+        }
+        let acc = v678_hot_ring_today_calls(&state, 1000);
+        assert_eq!(acc.gateway.attempts, 2);
+        assert_eq!(acc.gateway.ok, 1);
+        assert_eq!(acc.gateway.fail, 1);
+        assert_eq!(acc.gateway.ms_sum, 600);
+        assert_eq!(acc.gateway.ttft_stream_n, 1);
+        assert_eq!(acc.relay.attempts, 1);
+        assert_eq!(acc.relay.ok, 1);
+        assert_eq!(acc.relay.ms_sum, 600);
+
+        let empty = v678_hot_ring_today_calls(&State::new(), 1000);
+        assert_eq!(empty.gateway.attempts, 0);
+        assert_eq!(empty.relay.attempts, 0);
+    }
+
+    #[test]
+    fn v678_day_start_ms_is_local_midnight_floor() {
+        let now = super::now_millis();
+        let start = v678_day_start_ms(now);
+        assert_eq!(start % 1000, 0);
+        assert!(start <= now);
+        // 同一时刻重复调用结果稳定。
+        assert_eq!(v678_day_start_ms(now), start);
+        assert!(now.saturating_sub(start) < 36 * 3600 * 1000);
     }
 }

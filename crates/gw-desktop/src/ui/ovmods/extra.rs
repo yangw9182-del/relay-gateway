@@ -108,6 +108,7 @@
 //! - v0.2.664：低风险纯重构（3 处，2027-01-02，第 168 轮）—— 明细行占比条渐变 / 只看失败开关边线深浅主题字面量抽为 v664_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 明细行占比条渐变左端向表面色淡化混比 `v664_detail_bar_grad_l_f`：深色 0.35 / 浅色 0.22（to_bits：true → 0x3eb3_3333；false → 0x3e61_47ae），旧内联 `if dark { 0.35 } else { 0.22 }`；② 明细行占比条渐变右端向白高光混比 `v664_detail_bar_grad_r_f`：深色 0.20 / 浅色 0.04（to_bits：true → 0x3e4c_cccd；false → 0x3d23_d70a），旧内联 `if dark { 0.20 } else { 0.04 }`；③ 「只看失败」开关选中态方框描边玫瑰 alpha `v664_failonly_bd_a`：深色 0.46 / 浅色 0.32（to_bits：true → 0x3eeb_851f；false → 0x3ea3_d70a），旧内联 `if dark { 0.46 } else { 0.32 }`。
 //! - v0.2.665：低风险纯重构（3 处，2027-01-02，第 169 轮）—— 环形图非峰值行数值 / 明细底部汇总条分隔线 / 「只看失败」未选中方框深浅主题字面量抽为 v665_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 环形图非峰值行数值向 info 语义色轻靠混比 `v665_donut_nonpeak_val_mix_f`：深色 0.22 / 浅色 0.30（to_bits：true → 0x3e61_47ae；false → 0x3e99_999a），旧内联 `if dark { 0.22 } else { 0.30 }`；② 明细底部汇总条分隔线 border alpha `v665_detail_foot_rule_a`：深色 0.44 / 浅色 0.34（to_bits：true → 0x3ee1_47ae；false → 0x3eae_147b），旧内联 `if dark { 0.44 } else { 0.34 }`；③ 「只看失败」未选中态方框底面墨色淡染混比 `v665_fail_box_mix_f`：深色 0.05 / 浅色 0.03（to_bits：true → 0x3d4c_cccd；false → 0x3cf5_c28f），旧内联 `if dark { 0.05 } else { 0.03 }`。三函数共用测试 `v665_extra_ov_branches`（mod tests 末尾，新增 1 个测试：144 → 145）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
 //! - v0.2.663：低风险纯重构（3 处，2027-01-02，第 167 轮）—— 最近调用统计胶囊强调色柔光 / 顶部渐隐 / 描边混比深浅主题字面量抽为 v663_ 前缀模块级纯函数（与旧内联逐值 / 逐位一致，各 1 处调用点）：① 统计胶囊强调色柔光 alpha `v663_ov_card_glow_a`：深色 0.16 / 浅色 0.10（to_bits：true → 0x3e23_d70a；false → 0x3dcc_cccd），旧内联 `if dark { 0.16 } else { 0.10 }`；② 统计胶囊顶部强调色渐隐 alpha `v663_ov_card_grad_a`：深色 0.10 / 浅色 0.05（to_bits：true → 0x3dcc_cccd；false → 0x3d4c_cccd），旧内联 `if dark { 0.10 } else { 0.05 }`；③ 统计胶囊描边向语义色轻靠混比 `v663_ov_card_bd_mix_f`：深色 0.62 / 浅色 0.70（to_bits：true → 0x3f1e_b852；false → 0x3f33_3333），旧内联 `if dark { 0.62 } else { 0.70 }`。三函数共用测试 `v663_extra_ov_branches`（mod tests 末尾，新增 1 个 #[test]：142 → 143）。入参仅 bool，无非有限输入；沿用既有 Id 子盐 / tooltip 文案 / 19 套主题 / 布局尺寸语义，不新增 Id / 常驻重绘。
+//! - v0.2.678：页面组件补齐（第 182 轮，2027-01-02）—— 首页/概览：最近调用统计胶囊新增请求成功率 / 尝试成功率（SLA）/ 速率（请求/分），并在胶囊下方以独立一行并列展示「8787 网关 vs 反代」今日双口径统计（成/败/成功率/速率/均耗时，右侧固定「不混算」标注，tooltip 注明来源与独立口径）；签到概览副标题追加反代今日签到摘要（独立口径，不混入站点签到数字）；账号运维页新增账号实时表现摘要卡（冷却数 / 剩余秒数清单 / 商汤账号置顶 / 短冷却 2s 独立计时与数据驱动退避说明）；设置页新增错误拦截开关（后端提供 intercept_errors 时走设置接口，未提供时读取本地配置回退并明确标注，不写配置、不破坏其它设置保存）。新增纯函数 v678_* 与对应单测；沿用既有主题 / Id / tooltip / 布局，不新增常驻重绘。
 use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
 use super::super::ovcharts as ch;
 use super::*;
@@ -1073,17 +1074,48 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // 从右往左画，卡片太窄时循环自动截断。
     let sla = d.stats.get("sla").cloned().unwrap_or(Value::Null);
     let sla_ok = jf(&sla, "ok");
-    let sla_att = jf(&sla, "attempts");
+    // v0.2.678：成功率（请求口径）/ 尝试成功率（SLA 尝试口径）/ 速率（请求/分）三枚统计胶囊。
+    // 失败数 = 总数 − 成功数；成功率 stale / 0 请求时显示「—」，不伪造 0.0%。
+    let req_pct_txt = if calls_loaded && total > 0 {
+        format!("成功率 {:.1}%", v678_pct(ok_n as u64, total as u64))
+    } else if calls_loaded {
+        "成功率 —".to_string()
+    } else {
+        "成功率 —".to_string()
+    };
+    let att_pct_txt = if calls_loaded {
+        match v678_attempt_pct(&d.stats) {
+            Some(p) => format!("尝试成功率 {p:.1}%"),
+            None => "尝试成功率 —".to_string(),
+        }
+    } else {
+        "尝试成功率 —".to_string()
+    };
+    let req_val = d.stats.get("req").cloned().unwrap_or(Value::Null);
+    let req_total = jint(&req_val, "total").max(0) as u64;
+    let uptime_ms = jint(&d.stats, "uptime_ms").max(0) as u64;
+    let rate_val = v678_req_rate_per_min(req_total, uptime_ms);
+    let rate_txt = if calls_loaded {
+        format!("速率 {rate_val:.1}/分")
+    } else {
+        "速率 —".to_string()
+    };
     let mut items: Vec<(String, Tone)> = if calls_loaded {
         vec![
             (format!("成功 {ok_n}"), Tone::Green),
             (format!("失败 {fail_n}"), Tone::Rose),
+            (req_pct_txt, Tone::Blue),
+            (att_pct_txt, Tone::Violet),
+            (rate_txt, Tone::Amber),
             (avg_txt, Tone::Blue),
         ]
     } else {
         vec![
             ("成功 —".to_string(), Tone::Green),
             ("失败 —".to_string(), Tone::Rose),
+            ("成功率 —".to_string(), Tone::Blue),
+            ("尝试成功率 —".to_string(), Tone::Violet),
+            ("速率 —".to_string(), Tone::Amber),
             ("均 —".to_string(), Tone::Blue),
         ]
     };
@@ -1100,8 +1132,30 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     if tps > 0.0 {
         items.push((format!("{tps:.1} tok/s"), Tone::Blue));
     }
-    let _ = sla_att;
     let f = pt::bold_font(10.8);
+    // v0.2.678：今日「8787 网关 vs 反代」双口径统计行（分离展示、右侧固定「不混算」标注）。
+    // 优先使用后端 /api/checkin/usage 的加性字段 `today_calls`（gateway/8787 与 relay 各自汇总，
+    // 来源为 call_history.db 或内存热环）；字段缺失时回退最近调用样本按调用归属分类聚合，tooltip 注明来源。
+    let cu_val = app.cached("checkin_usage").unwrap_or(Value::Null);
+    let tc_val = cu_val.get("today_calls").cloned().unwrap_or(Value::Null);
+    let tc_line = v678_today_calls_line(&tc_val);
+    let tc_ok = tc_line.is_some();
+    let day_ms = super::super::v678_day_start_ms(gw_runtime::checkin::today_str().as_str());
+    let fallback_line = v678_dual_stats_line(arr, day_ms, super::super::now_secs().max(0) as u64);
+    let dual_line = tc_line.or(fallback_line);
+    let tc_src = jstr(&tc_val, "source");
+    let dual_src_note = if tc_ok {
+        if tc_src == "sqlite" {
+            "后端今日调用统计（/api/checkin/usage today_calls，来源 call_history.db，gateway / relay 分池）"
+        } else if tc_src == "hot_ring" {
+            "后端今日调用统计（/api/checkin/usage today_calls，来源内存热环，gateway / relay 分池）"
+        } else {
+            "后端今日调用统计（/api/checkin/usage today_calls，gateway / relay 分池）"
+        }
+    } else {
+        "最近调用样本（后端未返回 today_calls，按 gid / 模型前缀分类聚合，按 UTC 日界近似过滤今日，仅供速览）"
+    };
+    let dual_drawn = dual_line.is_some() && r.width() > 90.0;
     // v0.2.555：+N 读数改按「实际已绘制枚数」反推（总枚数 − 已画枚数）。旧版按后续各项各自宽度逐一判定，
     // 若被截断的那枚较宽、而其后的较窄胶囊单看宽度仍放得下时 +N 会少计；循环一旦 break 后续都不会绘制。
     let mut drawn_chips = 0usize;
@@ -1177,6 +1231,37 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
                 f.clone(),
                 pt::a(pt::mix(col.ink, col.muted, 0.30), 0.94),
             );
+        }
+    }
+    if let Some(txt) = &dual_line {
+        if r.width() > 90.0 {
+            let df = pt::ui_font(9.6);
+            let nf = pt::bold_font(9.4);
+            let note_txt = "不混算";
+            let note_w = pt::tw(p, note_txt, &nf);
+            let note_x = r.max.x - 4.0;
+            p.text(
+                Pos2::new(note_x, r.min.y + 33.0),
+                Align2::RIGHT_CENTER,
+                note_txt,
+                nf.clone(),
+                pt::a(col.accent, if dark { 0.92 } else { 0.85 }),
+            );
+            let left_w = (note_x - note_w - 8.0 - (r.min.x + 4.0)).max(0.0);
+            let shown = fit_text(p, txt, left_w, &df);
+            p.text(
+                Pos2::new(r.min.x + 4.0, r.min.y + 33.0),
+                Align2::LEFT_CENTER,
+                shown,
+                df,
+                pt::mix(col.muted, col.ink, if dark { 0.28 } else { 0.10 }),
+            );
+            let tip = format!("{txt}\n两套口径独立统计、互不混算（8787 网关分组 与 反代/订阅通道 分别汇总）\n来源：{dual_src_note}");
+            ui.interact(
+                Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 26.0), Pos2::new(r.max.x - 2.0, r.min.y + 40.0)),
+                egui::Id::new(("ovm", key, "dual")),
+                Sense::hover(),
+            ).on_hover_text(tip);
         }
     }
     // 只看失败开关
@@ -1281,7 +1366,10 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "全部流水 →") {
         out.go_view = Some(View::Logs);
     }
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 26.0), Pos2::new(r.max.x - 2.0, r.max.y - 20.0));
+    let body = Rect::from_min_max(
+        Pos2::new(r.min.x + 2.0, r.min.y + 26.0 + if dual_drawn { 16.0 } else { 0.0 }),
+        Pos2::new(r.max.x - 2.0, r.max.y - 20.0),
+    );
     if body.height() < 16.0 {
         return;
     }
@@ -1576,6 +1664,12 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         format!("成功 {} · 失败 {} · 今日入账 {} · 签到率 {:.0}%", fmt_int(ok_today as i64), fmt_int(failing as i64), fmt_compact(today_in), rate)
     } else {
         format!("今日入账 {} · 等待站点签到状态", fmt_compact(today_in))
+    };
+    // v0.2.678：副标题追加「反代今日签到」摘要（checkin_usage.subs，独立口径；站点签到计数原样保留、不混加）。
+    let sub = if let Some(rev) = app.cached("checkin_usage").and_then(|cu| v678_rev_ck_sub(&cu)) {
+        format!("{sub} ｜ {rev}")
+    } else {
+        sub
     };
     let body_top = head(app, ui, col, p, r, key, "签到概览", &sub, &["donut", "bar", "detail"], mode, out);
     // v0.2.561：内容区走纯函数 v561_ov_body（有限输入逐像素不变，非有限输入退化为零矩形）。
@@ -4403,6 +4497,194 @@ pub fn v666_calls_head_cols(body_min_x: f32, body_max_x: f32, model_x: f32, mode
     } else {
         (true, true, false)
     }
+}
+
+/// v0.2.678：百分比（0..=100，分母 ≤ 0 / 非有限归 0，结果保留 1 位由调用处格式化）。
+fn v678_pct(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let p = (part.min(total) as f64) * 100.0 / (total as f64);
+    if p.is_finite() { p.clamp(0.0, 100.0) } else { 0.0 }
+}
+
+/// v0.2.678：每分钟速率（total × 60 / elapsed_secs；elapsed 为 0 / 非有限归 0）。
+fn v678_rate_per_min(total: u64, elapsed_secs: u64) -> f64 {
+    if elapsed_secs == 0 {
+        return 0.0;
+    }
+    let r = (total as f64) * 60.0 / (elapsed_secs as f64);
+    if r.is_finite() && r > 0.0 { r } else { 0.0 }
+}
+
+/// v0.2.678：调用时间戳归一为毫秒（>= 1e11 视为毫秒，旧版秒级 ×1000；非法 / 非正归 0）。
+fn v678_ts_ms(ts: i64) -> u64 {
+    if ts <= 0 {
+        return 0;
+    }
+    let t = ts as u64;
+    if t >= 100_000_000_000 {
+        t
+    } else {
+        t.saturating_mul(1000)
+    }
+}
+
+/// v0.2.678：尝试成功率（SLA 尝试级）—— `sla.ok / sla.attempts × 100`；无尝试 / 非有限归 None。
+fn v678_attempt_pct(stats: &Value) -> Option<f64> {
+    let sla = stats.get("sla")?;
+    let att = jf(sla, "attempts");
+    let ok = jf(sla, "ok");
+    if !att.is_finite() || att <= 0.0 || !ok.is_finite() || ok < 0.0 {
+        return None;
+    }
+    let p = (ok.min(att) * 100.0 / att).clamp(0.0, 100.0);
+    if p.is_finite() { Some(p) } else { None }
+}
+
+/// v0.2.678：进程请求速率（requests / 分钟）= req_total × 60000 / uptime_ms。
+fn v678_req_rate_per_min(req_total: u64, uptime_ms: u64) -> f64 {
+    if uptime_ms == 0 {
+        return 0.0;
+    }
+    let r = (req_total as f64) * 60_000.0 / (uptime_ms as f64);
+    if r.is_finite() && r > 0.0 { r } else { 0.0 }
+}
+
+/// v0.2.678：调用记录是否反代（订阅 / 插件 provider）通道 —— 与 8787 分组调用分开归类。
+/// 依据：反代 CallRecord 的 gid 为 provider id；或模型带显式反代前缀（wb/、trae/、codex/ 等）。
+fn v678_is_reverse_call(gid: &str, model: &str) -> bool {
+    const SUB_GIDS: [&str; 10] = [
+        "workbuddy",
+        "workbuddy_intl",
+        "trae",
+        "codex",
+        "copilot",
+        "gemini",
+        "claude",
+        "qoder",
+        "codearts",
+        "doubao",
+    ];
+    let g = gid.trim().to_ascii_lowercase();
+    if SUB_GIDS.contains(&g.as_str()) {
+        return true;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    const PFX: [&str; 11] = [
+        "wb/",
+        "wb-intl/",
+        "trae/",
+        "codex/",
+        "copilot/",
+        "antigravity/",
+        "gemini/",
+        "claude/",
+        "qoder/",
+        "codearts/",
+        "doubao/",
+    ];
+    PFX.iter().any(|p| m.starts_with(*p))
+}
+
+/// v0.2.678：按今日零点（毫秒）过滤后聚合某一类通道：返回 (成功数, 失败数, 平均耗时 ms, 总数)。
+/// `reverse=true` 仅统计反代通道，`false` 仅统计 8787 网关分组；两类互不混合。
+fn v678_traffic_summary(rows: &[Value], day_start_ms: u64, reverse: bool) -> (u64, u64, f64, u64) {
+    let (mut ok_n, mut fail_n, mut sum_ms, mut total) = (0u64, 0u64, 0.0f64, 0u64);
+    for c in rows {
+        let ts = v678_ts_ms(jint(c, "ts"));
+        if day_start_ms > 0 && ts < day_start_ms {
+            continue;
+        }
+        let gid = jstr(c, "gid");
+        let model = {
+            let m = jstr(c, "model");
+            if m.is_empty() {
+                let rm = jstr(c, "req_model");
+                if rm.is_empty() { jstr(c, "real_model") } else { rm }
+            } else {
+                m
+            }
+        };
+        if v678_is_reverse_call(gid, model) != reverse {
+            continue;
+        }
+        total = total.saturating_add(1);
+        if jbool(c, "ok") {
+            ok_n = ok_n.saturating_add(1);
+        } else {
+            fail_n = fail_n.saturating_add(1);
+        }
+        let ms = jf(c, "ms");
+        if ms.is_finite() && ms > 0.0 {
+            sum_ms += ms;
+        }
+    }
+    let avg = if total > 0 && sum_ms.is_finite() {
+        sum_ms / (total as f64)
+    } else {
+        0.0
+    };
+    (ok_n, fail_n, avg, total)
+}
+
+/// v0.2.678：最近调用卡片的「8787 网关 vs 反代」今日双口径统计行（两套口径分开汇总，不混合）。
+/// 无可用行 / 当日零点缺失返回 None（不绘制）。
+fn v678_dual_stats_line(rows: &[Value], day_start_ms: u64, now_s: u64) -> Option<String> {
+    if rows.is_empty() || day_start_ms == 0 {
+        return None;
+    }
+    let elapsed = now_s.saturating_sub(day_start_ms / 1000).max(1);
+    let (gok, gfail, gavg, gtot) = v678_traffic_summary(rows, day_start_ms, false);
+    let (rok, rfail, ravg, rtot) = v678_traffic_summary(rows, day_start_ms, true);
+    let g_pct = v678_pct(gok, gtot);
+    let r_pct = v678_pct(rok, rtot);
+    Some(format!(
+        "8787 成{gok} 败{gfail} 成功率{g_pct:.0}% 速率{:.1}/分 均{gavg:.0}ms ｜ 反代 成{rok} 败{rfail} 成功率{r_pct:.0}% 速率{:.1}/分 均{ravg:.0}ms",
+        v678_rate_per_min(gtot, elapsed),
+        v678_rate_per_min(rtot, elapsed)
+    ))
+}
+
+/// v0.2.678：签到概览副标题里的反代今日签到摘要（独立口径，不加进站点签到数字）。
+/// 优先读取 /api/checkin/usage 的 `checkin_today.relay`，旧响应回退 `subs` 计数。
+fn v678_rev_ck_sub(cu: &Value) -> Option<String> {
+    let (_, ok, fail, _, pending) = super::super::v678_rev_ck_summary(cu)?;
+    Some(format!(
+        "反代签到今日 成{} 败{} 待{}（独立口径）",
+        fmt_int(ok),
+        fmt_int(fail),
+        fmt_int(pending)
+    ))
+}
+
+/// v0.2.678：后端 `/api/checkin/usage` 的 `today_calls`（gateway/8787 与 relay 分池）→ 最近调用卡双口径行。
+/// 两套通道独立取各自计数，不合并、不互算；字段缺失 / 非对象返回 None（调用处回退调用历史聚合）。
+fn v678_today_calls_line(tc: &Value) -> Option<String> {
+    if !tc.is_object() {
+        return None;
+    }
+    let gw = tc.get("gateway").or_else(|| tc.get("gateway_8787"))?;
+    let rl = tc.get("relay")?;
+    if !gw.is_object() || !rl.is_object() {
+        return None;
+    }
+    let part = |o: &Value| {
+        let ok = jint(o, "ok").max(0);
+        let fail = jint(o, "fail").max(0);
+        let sp = jf(o, "success_pct");
+        let sp = if sp.is_finite() { sp.clamp(0.0, 100.0) } else { 0.0 };
+        let rpm = jf(o, "req_per_min");
+        let rpm = if rpm.is_finite() && rpm > 0.0 { rpm } else { 0.0 };
+        let avg = jf(o, "avg_ms");
+        let avg = if avg.is_finite() && avg > 0.0 { avg } else { 0.0 };
+        format!(
+            "成{} 败{} 成功率{sp:.0}% 速率{rpm:.1}/分 均{avg:.0}ms",
+            fmt_int(ok),
+            fmt_int(fail)
+        )
+    };
+    Some(format!("8787 {} ｜ 反代 {}", part(gw), part(rl)))
 }
 
 #[cfg(test)]
@@ -9295,5 +9577,104 @@ mod tests {
         assert!(!tip.contains("站"));
         assert!(v674_ck_degraded_badge(&json!({"degraded": -0.5})).is_none());
         assert!(v674_ck_degraded_badge(&json!({"degraded": 0.0})).is_none());
+    }
+
+    #[test]
+    fn v678_calls_rates_and_dual_channel_stats() {
+        use super::{
+            v678_attempt_pct, v678_dual_stats_line, v678_is_reverse_call, v678_pct, v678_req_rate_per_min,
+            v678_rev_ck_sub, v678_traffic_summary, v678_ts_ms,
+        };
+        use serde_json::json;
+        // 时间戳归一：毫秒原样、旧秒级 ×1000、非法 / 负值归 0。
+        assert_eq!(v678_ts_ms(1_700_000_060_000), 1_700_000_060_000);
+        assert_eq!(v678_ts_ms(1_700_000_060), 1_700_000_060_000);
+        assert_eq!(v678_ts_ms(0), 0);
+        assert_eq!(v678_ts_ms(-1_700_000_060_000), 0);
+        assert_eq!(v678_ts_ms(99_999_999_999), 99_999_999_999_000);
+        assert_eq!(v678_ts_ms(100_000_000_000), 100_000_000_000);
+        // 百分比：分母 0 归 0，超出分母夹到 100。
+        assert_eq!(v678_pct(0, 0), 0.0);
+        assert_eq!(v678_pct(3, 4), 75.0);
+        assert_eq!(v678_pct(5, 4), 100.0);
+        assert_eq!(v678_pct(0, 4), 0.0);
+        // 尝试成功率：SLA attempts > 0 才算，缺失 / 0 尝试 / 非法归 None。
+        assert_eq!(v678_attempt_pct(&json!({"sla": {"attempts": 8, "ok": 6}})), Some(75.0));
+        assert_eq!(v678_attempt_pct(&json!({"sla": {"attempts": 4, "ok": 9}})), Some(100.0));
+        assert_eq!(v678_attempt_pct(&json!({"sla": {"attempts": 0, "ok": 0}})), None);
+        assert_eq!(v678_attempt_pct(&json!({"sla": {"attempts": "x", "ok": 1}})), None);
+        assert_eq!(v678_attempt_pct(&json!({})), None);
+        // 速率：60 秒 60 请求 = 60/分；60000ms 30 请求 = 30/分；uptime 0 / 极端输入不产 NaN。
+        assert_eq!(v678_req_rate_per_min(60, 60_000), 60.0);
+        assert_eq!(v678_req_rate_per_min(30, 60_000), 30.0);
+        assert_eq!(v678_req_rate_per_min(10, 0), 0.0);
+        assert_eq!(v678_req_rate_per_min(0, 120_000), 0.0);
+        assert!(v678_req_rate_per_min(u64::MAX, 1).is_finite());
+        // 反代归属：provider gid（trim + 大小写无关）与显式前缀模型；普通 8787 组不算反代。
+        assert!(v678_is_reverse_call("workbuddy", ""));
+        assert!(v678_is_reverse_call(" WORKBUDDY_INTL ", ""));
+        assert!(v678_is_reverse_call("g1", "wb-intl/claude"));
+        assert!(v678_is_reverse_call("", "antigravity/gemini-2.5"));
+        assert!(!v678_is_reverse_call("hms_100milionseek", "deepseek-chat"));
+        assert!(!v678_is_reverse_call("g1", "gpt-4o"));
+        // 双口径聚合：今日（ms 与秒级混合）+ 昨日（应过滤），8787 与反代分别统计、互不混算。
+        let day_ms = 1_700_000_000_000u64; // 2023-11-14 22:13:20 UTC
+        let rows = vec![
+            json!({"ts": day_ms + 60_000, "gid": "g1", "model": "deepseek-chat", "ok": true, "ms": 100}),
+            json!({"ts": (day_ms / 1000) + 120, "gid": "g1", "model": "deepseek-chat", "ok": false, "ms": 300}),
+            json!({"ts": day_ms + 180_000, "gid": "workbuddy", "model": "wb/glm", "ok": true, "ms": 200}),
+            json!({"ts": day_ms + 240_000, "gid": "trae", "model": "solo", "ok": true, "ms": 400}),
+            json!({"ts": day_ms - 1, "gid": "g1", "model": "old", "ok": true, "ms": 999}),
+            json!({"ts": day_ms - 1000, "gid": "codex", "model": "codex/x", "ok": false, "ms": 999}),
+        ];
+        let (gok, gfail, gavg, gtot) = v678_traffic_summary(&rows, day_ms, false);
+        assert_eq!((gok, gfail, gtot), (1, 1, 2));
+        assert!((gavg - 200.0).abs() < 1e-9);
+        let (rok, rfail, ravg, rtot) = v678_traffic_summary(&rows, day_ms, true);
+        assert_eq!((rok, rfail, rtot), (2, 0, 2));
+        assert!((ravg - 300.0).abs() < 1e-9);
+        let line = v678_dual_stats_line(&rows, day_ms, day_ms / 1000 + 600).unwrap();
+        assert!(line.contains("8787 成1 败1 成功率50%"));
+        assert!(line.contains("反代 成2 败0 成功率100%"));
+        assert!(line.contains("速率"));
+        assert!(line.contains("均200ms") && line.contains("均300ms"));
+        // 今日无记录但样本非空：输出双 0 口径而非 None；空样本 / 零点缺失返回 None。
+        let none_today = vec![json!({"ts": day_ms - 10_000, "gid": "g1", "model": "m", "ok": true, "ms": 50})];
+        let z = v678_dual_stats_line(&none_today, day_ms, day_ms / 1000 + 60).unwrap();
+        assert!(z.contains("8787 成0 败0") && z.contains("反代 成0 败0"));
+        assert!(v678_dual_stats_line(&[], day_ms, day_ms / 1000 + 60).is_none());
+        assert!(v678_dual_stats_line(&rows, 0, day_ms / 1000 + 60).is_none());
+        // 反代今日签到摘要：独立口径，待签 = enabled − 成 − 败 − 风控（饱和不小于 0）。
+        let cu = json!({"subs": {"enabled": 10, "ok_today": 3, "failed_today": 1, "risk_today": 1}});
+        let rs = v678_rev_ck_sub(&cu).unwrap();
+        assert!(rs.contains("反代签到今日 成3 败1 待5"));
+        assert!(rs.contains("独立口径"));
+        let cu_over = json!({"subs": {"enabled": 2, "ok_today": 3, "failed_today": 2, "risk_today": 1}});
+        assert!(v678_rev_ck_sub(&cu_over).unwrap().contains("待0"));
+        assert!(v678_rev_ck_sub(&json!({"subs": null})).is_none());
+        assert!(v678_rev_ck_sub(&json!({})).is_none());
+        // 后端 checkin_today.relay 优先：路径与旧 subs 一致，待签直接采用后端 pending。
+        let cu2 = json!({"subs": {"enabled": 4, "ok_today": 1}, "checkin_today": {"relay": {"enabled": 10, "ok_today": 4, "failed_today": 2, "risk_today": 1, "pending": 3}}});
+        let rs2 = v678_rev_ck_sub(&cu2).unwrap();
+        assert!(rs2.contains("反代签到今日 成4 败2 待3（独立口径）"));
+        // 后端 today_calls 双口径行：gateway / relay 分列，不混算；缺字段 / 非对象回落 None。
+        use super::v678_today_calls_line;
+        let tc = json!({
+            "source": "sqlite",
+            "gateway": {"ok": 5, "fail": 1, "success_pct": 83.33, "req_per_min": 2.5, "avg_ms": 123.4},
+            "relay": {"ok": 2, "fail": 2, "success_pct": 50.0, "req_per_min": 1.0, "avg_ms": 80.0}
+        });
+        let tl = v678_today_calls_line(&tc).unwrap();
+        assert!(tl.contains("8787 成5 败1 成功率83% 速率2.5/分 均123ms"));
+        assert!(tl.contains("反代 成2 败2 成功率50% 速率1.0/分 均80ms"));
+        // 仅 gateway_8787 别名也可；非法数值归 0，不产出 NaN。
+        let tc2 = json!({"gateway_8787": {"ok": 1, "fail": 0, "success_pct": -5, "req_per_min": "x", "avg_ms": null}, "relay": {"ok": 0, "fail": 1}});
+        let tl2 = v678_today_calls_line(&tc2).unwrap();
+        assert!(tl2.contains("8787 成1 败0 成功率0% 速率0.0/分 均0ms"));
+        assert!(tl2.contains("反代 成0 败1"));
+        assert!(v678_today_calls_line(&json!(null)).is_none());
+        assert!(v678_today_calls_line(&json!({})).is_none());
+        assert!(v678_today_calls_line(&json!({"gateway": {}, "relay": null})).is_none());
+        assert!(v678_today_calls_line(&json!({"gateway": []})).is_none());
     }
 }
