@@ -1564,7 +1564,9 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let running = jbool(ck, "running");
     let today_in = jf(ck, "today_in");
     let normal_tokens = jf(ck, "normal_tokens");
-    let degraded = jf(ck, "degraded");
+    // v0.2.674：degraded 后端为 u64 时间戳（0 未降级 / 非 0 最近降级时刻），旧版 jf 会把它当「降级站数」
+    // 渲染成「降级 1700000000 站」；改走纯函数 v674_ck_degraded_badge（兼容旧版小整数站数与 bool）。
+    let deg_badge = v674_ck_degraded_badge(ck);
     // v0.2.576：签到率走纯函数 v576_ck_rate_pct（常规数值一致，非有限 / 站点 ≤ 0 归 0）。
     let rate = v576_ck_rate_pct(ok_today, sites);
     // v0.2.533：签到快照尚未返回（ck 为空）时副标题直接标加载中，不再拼「今日入账 0 · 等待站点签到状态」这类看似真实的读数（与监控页签到状态 KPI 同口径）。
@@ -1609,7 +1611,7 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     // v0.2.564：普通 Token 徽章容纳判据抽为纯函数 v564_ck_tok_fits —— 发丝线预检与下方实际绘制共用同一判据（旧两式等价，防漂移），
     // 非有限坐标 / 文字宽视为放不下。
     let has_foot = running
-        || degraded > 0.0
+        || deg_badge.is_some()
         || sites > 0.0
         || (normal_tokens > 0.0
             && v564_ck_tok_fits(r.min.x + 2.0, r.max.x, pt::tw(p, &format!("普通约 {} tok", fmt_compact(normal_tokens)), &pt::bold_font(10.5))));
@@ -1653,15 +1655,15 @@ fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             nx += bw + 6.0;
         }
     }
-    if degraded > 0.0 {
+    if let Some((d_txt, d_tip)) = deg_badge {
         // v0.2.545：降级徽章同走 ch::badge_max 右缘收敛，悬停提示仍为完整站数与说明。
         // v0.2.570：同走纯函数 v570_ck_badge_avail。
+        // v0.2.674：徽章文案 / 提示走 v674_ck_degraded_badge（时间戳不再显示为假站数）。
         let r_avail: f32 = v570_ck_badge_avail(r.max.x, nx);
-        let d_txt = format!("降级 {degraded:.0} 站");
         let w = ch::badge_max(p, nx, fy, r_avail, &d_txt, v642_tone_fg(dark, Tone::Amber), pt::a(Tone::Amber.c500(), v639_badge_bg_a(dark)));
         if w > 0.0 {
             let br = Rect::from_min_size(Pos2::new(nx, fy - 9.5), Vec2::new(w, 19.0));
-            ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", degraded as i64));
+            ckb_fx(ui, p, br, Tone::Amber, egui::Id::new(("ovm", key, "ckb", 1))).on_hover_text(d_tip);
             nx += w + 6.0;
         }
     }
@@ -4199,6 +4201,32 @@ pub fn v665_fail_box_mix_f(dark: bool) -> f32 {
 /// 调用点：calls() 行时间列与三处悬停提示；测试：v671_calls_hm_ms_and_seconds。
 pub fn v671_calls_hm(ts: i64) -> String {
     fmt_hm(v669_call_ts_sec(ts))
+}
+
+/// v0.2.674：签到概览脚注降级徽章文案（纯逻辑）—— 返回 (徽章文案, 悬停提示)，未降级返回 None。
+/// 后端 `degraded` 为 u64 时间戳（0 = 未降级，非 0 = 最近一次拒绝写入 / 降级时刻），旧版 jf 会把时间戳
+/// 当作站数渲染成「降级 1700000000 站」。兼容旧版小整数站数（1..=9999 保留「降级 N 站」与旧提示文案）
+/// 与 bool；时间戳 / bool true 显示不带假站数的「降级」徽章。负数 / 0 / null / 缺失 / 非数值均视为未降级。
+pub fn v674_ck_degraded_badge(ck: &Value) -> Option<(String, String)> {
+    match ck.get("degraded") {
+        Some(Value::Bool(true)) => Some(("降级".to_string(), "签到状态写入触发降级保护：本次签到未能按常规路径完成，已使用备用方案".to_string())),
+        Some(Value::Number(n)) => {
+            let f = n.as_f64()?;
+            if !f.is_finite() || f <= 0.0 {
+                return None;
+            }
+            if f.fract() == 0.0 && f <= 9999.0 {
+                let cnt = f as i64;
+                Some((format!("降级 {} 站", cnt), format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", cnt)))
+            } else if f.fract() == 0.0 {
+                let ts = format!("{:.0}", f);
+                Some(("降级".to_string(), format!("签到状态写入触发降级保护（最近降级时间戳 {}）：本次签到未能按常规路径完成，已使用备用方案", ts)))
+            } else {
+                Some(("降级".to_string(), "签到状态写入触发降级保护：本次签到未能按常规路径完成，已使用备用方案".to_string()))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// v0.2.666：最近调用（calls）站点列展示文本 —— site_host → site → groups 按 gid 匹配的 name → path → gid；
@@ -9167,5 +9195,36 @@ mod tests {
         assert_eq!(v671_calls_hm(100_000_000_000), fmt_hm(100_000_000));
         assert_eq!(v671_calls_hm(0), fmt_hm(0));
         assert_eq!(v671_calls_hm(-1000), fmt_hm(-1000));
+    }
+
+    #[test]
+    fn v674_ck_degraded_badge_timestamp_and_legacy_count() {
+        use super::v674_ck_degraded_badge;
+        use serde_json::json;
+        // 未降级：0 / 负数 / false / null / 缺失 / 非数值均返回 None。
+        assert!(v674_ck_degraded_badge(&json!(null)).is_none());
+        assert!(v674_ck_degraded_badge(&json!({})).is_none());
+        assert!(v674_ck_degraded_badge(&json!({"degraded": 0})).is_none());
+        assert!(v674_ck_degraded_badge(&json!({"degraded": -1})).is_none());
+        assert!(v674_ck_degraded_badge(&json!({"degraded": false})).is_none());
+        assert!(v674_ck_degraded_badge(&json!({"degraded": null})).is_none());
+        assert!(v674_ck_degraded_badge(&json!({"degraded": "1"})).is_none());
+        // 旧版小整数站数：保留原徽章与 tooltip 文案。
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 2})).unwrap();
+        assert_eq!(txt, "降级 2 站");
+        assert_eq!(tip, "降级 2 站：本次签到未能按常规路径完成，已使用备用方案");
+        assert_eq!(v674_ck_degraded_badge(&json!({"degraded": 9999})).unwrap().0, "降级 9999 站");
+        // 新后端 u64 时间戳：不再把时间戳渲染成假站数，提示保留时间戳便于排查。
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 1_700_000_000u64})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(!txt.contains("1700000000"));
+        assert!(!txt.contains("站"));
+        assert!(tip.contains("降级保护"));
+        assert!(tip.contains("1700000000"));
+        assert!(!tip.contains("站"));
+        // bool true 兼容旧数据。
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": true})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(tip.contains("降级保护"));
     }
 }

@@ -5699,10 +5699,10 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let bt = fin_or_zero(ok_b + fail_b);
                 // v0.2.596：成功率读数走纯函数 v596_tip_ok_pct_f32（常规有限 / 退化输入与旧内联完全等价）。
                 let ok_p = v596_tip_ok_pct_f32(ok_b, bt);
-                // v0.2.552：成功 / 失败两行共用 fmt_pct1 舍入口径（失败按 fail_b / bt * 100 现算而非 100 - 未舍入 ok_p），
+                // v0.2.552：成功 / 失败两行共用 fmt_pct1 舍入口径（失败按 fail_b / bt * 100 现算而非 100 - 未舍入 ok_p）。
+                // v0.2.674：两行成对舍入走 v674_detail_pct_pair —— .x5 边界（如 1 / 16）不再出现 6.3% + 93.8% = 100.1%，
                 // 保证两行显示值互补为 100.0%；bt == 0 两行均为 0.0%。
-                let ok_pct_s: String = fmt_pct1(if bt > 0.0 { ok_b / bt * 100.0 } else { 0.0 });
-                let fail_pct_s: String = fmt_pct1(if bt > 0.0 { fail_b / bt * 100.0 } else { 0.0 });
+                let (ok_pct_s, fail_pct_s): (String, String) = v674_detail_pct_pair(ok_b, fail_b, bt);
                 // v0.2.505：浮层宽度改为 clamp(96, body.width-4, 208)，极窄卡片下也不再越出内容区左 / 右边界。
                 // v0.2.511：极窄卡（内容宽 < 100px）不再被 96px 下限撑出容器，宽度直接受 (body.width - 4) 约束。
                 // v0.2.515：49–51px 极窄内容区时 48px 下限仍会越出右缘 ~4px，下限放宽到 24px（最小 3 字 + 省略号仍可读）。
@@ -14979,25 +14979,27 @@ mod v665_tests {
 /// v0.2.666：traffic 明细真实调用流水右列文案——字段缺失（无 ok / 无 ms / status ≤ 0）给「—」；
 /// 成功给「N ms」；失败有 HTTP 状态给「HTTP 状态 · N ms」或「HTTP 状态」；无状态给「失败 · N ms」或「失败」；
 /// ms 非有限按缺失处理（v0.2.667：ms_present 但非有限且无 ok / status 时同样给「—」，与文档口径一致），负值夹到 0。
-/// 调用点：traffic_call_detail 数据行；测试：v666_call_detail_status_branches。
+/// v0.2.674：耗时读数改走 v674_call_ms_text —— ≥ 999.5ms 切换秒读数（如「1.00 s」），与 ovcharts::fmt_ms 同口径，
+/// 不再把 999.5–999.9ms 舍入成「1000 ms」；常规 < 999.5ms 读数逐字不变。
+/// 调用点：traffic_call_detail 数据行；测试：v666_call_detail_status_branches / v674_call_detail_ms_unit_boundary。
 pub fn v666_call_detail_status(ok_present: bool, ok: bool, status: i64, ms_present: bool, ms: f64) -> String {
     let ms_ok = ms_present && ms.is_finite();
     if !ok_present && !ms_ok && status <= 0 {
         "—".to_string()
     } else if ok {
         if ms_ok {
-            format!("{:.0} ms", ms.max(0.0))
+            v674_call_ms_text(ms)
         } else {
             "— ms".to_string()
         }
     } else if status > 0 {
         if ms_ok {
-            format!("HTTP {status} · {:.0} ms", ms.max(0.0))
+            format!("HTTP {status} · {}", v674_call_ms_text(ms))
         } else {
             format!("HTTP {status}")
         }
     } else if ms_ok {
-        format!("失败 · {:.0} ms", ms.max(0.0))
+        format!("失败 · {}", v674_call_ms_text(ms))
     } else {
         "失败".to_string()
     }
@@ -15693,5 +15695,106 @@ mod v673_tests {
         assert_eq!(v673_bucket_total(0, 0), 0);
         assert_eq!(v673_bucket_total(usize::MAX, 1), usize::MAX);
         assert_eq!(v673_bucket_total(usize::MAX, usize::MAX), usize::MAX);
+    }
+}
+
+/// v0.2.674：traffic 明细调用耗时读数（纯逻辑）—— 非有限回落 0ms，负值夹到 0；
+/// 有限正值 ≥ 999.5ms 时切换秒读数（两位小数，与 ovcharts::fmt_ms / v673_ms_uses_seconds 同阈值 / 同格式），
+/// 避免 999.5–999.9ms 经 `{:.0} ms` 舍入成「1000 ms」；常规 < 999.5ms 逐位不变。
+/// 调用点：v666_call_detail_status 成功 / HTTP 失败 / 无状态失败三处；测试：v674_call_detail_ms_unit_boundary。
+pub fn v674_call_ms_text(ms: f64) -> String {
+    let v = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    if ch::v673_ms_uses_seconds(v) {
+        format!("{:.2} s", v / 1000.0)
+    } else {
+        format!("{:.0} ms", v)
+    }
+}
+
+/// v0.2.674：traffic 明细悬停浮层成功 / 失败占比成对读数（纯逻辑）—— 两行先按既有 fmt_pct1 口径各自舍入到 0.1%；
+/// 当成功 / 失败原始占比互补（和 = 100%）但独立舍入后的显示值偏离 100.0%（如 1 / 16：6.25→6.3%、93.75→93.8%），
+/// 失败行改用 100 − 已舍入成功值，保证显示值恒和为 100.0%；非 .x5 边界常规值逐字不变；
+/// bt 非有限 / ≤ 0 或输入非有限回落 ("0.0", "0.0")。
+/// 调用点：traffic 明细悬停浮层 ok_pct_s / fail_pct_s；测试：v674_detail_pct_pair_sums_to_100。
+pub fn v674_detail_pct_pair(ok_b: f64, fail_b: f64, bt: f64) -> (String, String) {
+    if !bt.is_finite() || !(bt > 0.0) || !ok_b.is_finite() || !fail_b.is_finite() {
+        return ("0.0".to_string(), "0.0".to_string());
+    }
+    let ok_raw = ok_b / bt * 100.0;
+    let fail_raw = fail_b / bt * 100.0;
+    let ok_r = v593_pct1_round(ok_raw);
+    let fail_r = v593_pct1_round(fail_raw);
+    let complementary = ok_raw.is_finite() && fail_raw.is_finite() && (ok_raw + fail_raw - 100.0).abs() <= 1e-6;
+    let fail_final = if complementary && (ok_r + fail_r - 100.0).abs() > 1e-9 {
+        v593_pct1_round(100.0 - ok_r)
+    } else {
+        fail_r
+    };
+    (fmt_pct1(ok_raw), fmt_pct1(fail_final))
+}
+
+#[cfg(test)]
+mod v674_tests {
+    use super::*;
+
+    #[test]
+    fn v674_call_detail_ms_unit_boundary() {
+        // < 999.5ms 维持整数毫秒（与既有 v666 断言一致）。
+        assert_eq!(v674_call_ms_text(0.0), "0 ms");
+        assert_eq!(v674_call_ms_text(-5.0), "0 ms");
+        assert_eq!(v674_call_ms_text(999.4), "999 ms");
+        // 999.5ms 起切换秒读数，与 ovcharts::fmt_ms / v673_ms_uses_seconds 同口径。
+        assert_eq!(v674_call_ms_text(999.5), "1.00 s");
+        assert_eq!(v674_call_ms_text(999.6), "1.00 s");
+        assert_eq!(v674_call_ms_text(1000.0), "1.00 s");
+        assert_eq!(v674_call_ms_text(1500.0), "1.50 s");
+        assert_eq!(v674_call_ms_text(f64::NAN), "0 ms");
+        assert_eq!(v674_call_ms_text(f64::INFINITY), "0 ms");
+        // 三个分支均接入：成功 / HTTP 状态 · 耗时 / 失败 · 耗时。
+        assert_eq!(v666_call_detail_status(true, true, 200, true, 999.6), "1.00 s");
+        assert_eq!(v666_call_detail_status(true, false, 502, true, 1500.0), "HTTP 502 · 1.50 s");
+        assert_eq!(v666_call_detail_status(true, false, 0, true, 999.6), "失败 · 1.00 s");
+        // 旧式 {:.0} ms 会把 999.6 舍入成「1000 ms」，确认修复非空转。
+        assert_eq!(format!("{:.0} ms", 999.6), "1000 ms");
+        assert_ne!(v666_call_detail_status(true, true, 200, true, 999.6), "1000 ms");
+        // 常规毫秒读数逐字不变。
+        assert_eq!(v666_call_detail_status(true, true, 200, true, 123.4), "123 ms");
+        assert_eq!(v666_call_detail_status(true, false, 502, true, 250.0), "HTTP 502 · 250 ms");
+    }
+
+    #[test]
+    fn v674_detail_pct_pair_sums_to_100() {
+        // 常规分桶逐字不变且互补。
+        assert_eq!(v674_detail_pct_pair(7.0, 3.0, 10.0), ("70.0".to_string(), "30.0".to_string()));
+        assert_eq!(v674_detail_pct_pair(1.0, 1.0, 2.0), ("50.0".to_string(), "50.0".to_string()));
+        assert_eq!(v674_detail_pct_pair(0.0, 0.0, 0.0), ("0.0".to_string(), "0.0".to_string()));
+        // .x5 边界：旧式独立舍入 1 / 16 → 6.3% + 93.8% = 100.1%，成对舍入后失败行 93.7，和为 100.0。
+        let (ok_s, fl_s) = v674_detail_pct_pair(1.0, 15.0, 16.0);
+        assert_eq!(ok_s, "6.3");
+        assert_eq!(fl_s, "93.7");
+        let sum: f64 = ok_s.parse::<f64>().unwrap() + fl_s.parse::<f64>().unwrap();
+        assert!((sum - 100.0).abs() < 1e-9);
+        // 旧式独立舍入输出确实不同（确认修复非空转）。
+        let old_ok = fmt_pct1(1.0 / 16.0 * 100.0);
+        let old_fl = fmt_pct1(15.0 / 16.0 * 100.0);
+        assert_eq!((old_ok.as_str(), old_fl.as_str()), ("6.3", "93.8"));
+        assert_ne!(fl_s, old_fl);
+        // 多组边界分桶：显示值之和恒为 100.0。
+        for total in 1..=64u32 {
+            for ok in 0..=total {
+                let fail = total - ok;
+                let (a, b) = v674_detail_pct_pair(ok as f64, fail as f64, total as f64);
+                let s: f64 = a.parse::<f64>().unwrap() + b.parse::<f64>().unwrap();
+                assert!((s - 100.0).abs() < 1e-6, "ok={ok} fail={fail}: {a} + {b}");
+            }
+        }
+        // 退化输入：bt 非有限 / 非正、分量非有限回落 0.0；越界按 0–100 夹紧。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -3.0] {
+            assert_eq!(v674_detail_pct_pair(1.0, 2.0, bad), ("0.0".to_string(), "0.0".to_string()));
+        }
+        assert_eq!(v674_detail_pct_pair(f64::NAN, 2.0, 3.0), ("0.0".to_string(), "0.0".to_string()));
+        assert_eq!(v674_detail_pct_pair(1.0, 2.0, 3.0), ("33.3".to_string(), "66.7".to_string()));
+        assert_eq!(v674_detail_pct_pair(200.0, 0.0, 100.0), ("100.0".to_string(), "0.0".to_string()));
+        assert_eq!(v674_detail_pct_pair(0.0, 200.0, 100.0), ("0.0".to_string(), "100.0".to_string()));
     }
 }

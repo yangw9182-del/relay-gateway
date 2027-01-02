@@ -81,6 +81,19 @@ fn version_sort_key(name: &str) -> Option<Vec<u64>> {
     }
 }
 
+/// v0.2.674：`WindowsSDKVersion`（vcvars 通常设成 `10.0.22621.0\`）转成 SDK bin 下的版本目录名。
+/// 剥掉首尾空白 / 成对引号 / 末尾路径分隔符；非纯数值点分版本返回 None，交给数值倒序扫描兜底。
+fn pinned_sdk_version(raw: &str) -> Option<&str> {
+    let s = strip_quotes(raw)
+        .trim_end_matches(['\\', '/'])
+        .trim();
+    if s.is_empty() {
+        return None;
+    }
+    version_sort_key(s)?;
+    Some(s)
+}
+
 /// v0.2.673：按版本号数值倒序排列 SDK bin 下的版本目录（无法解析的目录排最后，路径名兜底保证稳定）。
 fn sort_sdk_versions_desc(dirs: &mut [PathBuf]) {
     dirs.sort_by(|a, b| {
@@ -177,6 +190,20 @@ fn find_rc() -> Option<PathBuf> {
             }
         }
     }
+    // v0.2.674：vcvars 环境会同时设置 WindowsSDKVersion；优先精确使用该版本目录，
+    // 避免本机装了更新 SDK 时数值倒序扫描选到与当前编译环境不一致的 rc.exe。
+    if let Ok(pinned_raw) = std::env::var("WindowsSDKVersion") {
+        if let Some(ver) = pinned_sdk_version(&pinned_raw) {
+            for root in &roots {
+                let dir = root.join(ver);
+                if dir.is_dir() {
+                    if let Some(p) = rc_in_dir(&dir, &archs) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
     for root in roots {
         let Ok(rd) = std::fs::read_dir(&root) else {
             continue;
@@ -205,6 +232,7 @@ fn main() {
     for key in [
         "WindowsSdkDir",
         "WindowsSdkVerBinPath",
+        "WindowsSDKVersion",
         "ProgramFiles(x86)",
         "ProgramFiles",
     ] {
@@ -333,5 +361,26 @@ mod tests {
         assert_eq!(strip_quotes("plain"), "plain");
         assert!(resolve_rc_exe("   ").is_none());
         assert!(resolve_rc_exe("\"\"").is_none());
+    }
+
+    #[test]
+    fn v674_pinned_sdk_version_normalizes_and_validates() {
+        // vcvars 典型值带尾随反斜杠；也兼容正斜杠 / 空白 / 成对引号。
+        assert_eq!(pinned_sdk_version("10.0.22621.0\\"), Some("10.0.22621.0"));
+        assert_eq!(pinned_sdk_version(" 10.0.26100.0/ "), Some("10.0.26100.0"));
+        assert_eq!(pinned_sdk_version("\"10.0.10000.0\""), Some("10.0.10000.0"));
+        assert_eq!(pinned_sdk_version("8.1"), Some("8.1"));
+        // 非纯数值版本 / 空值一律拒绝，find_rc 回退到数值倒序扫描。
+        assert_eq!(pinned_sdk_version(""), None);
+        assert_eq!(pinned_sdk_version("   "), None);
+        assert_eq!(pinned_sdk_version("\\"), None);
+        assert_eq!(pinned_sdk_version("10.0.x.0"), None);
+        assert_eq!(pinned_sdk_version("latest"), None);
+        assert_eq!(pinned_sdk_version("10.0.22621.0-beta"), None);
+        // 固定版本本身仍是合法数值版本键，排序兜底语义不受影响。
+        assert_eq!(
+            version_sort_key(pinned_sdk_version("10.0.22621.0\\").unwrap()),
+            Some(vec![10, 0, 22621, 0])
+        );
     }
 }

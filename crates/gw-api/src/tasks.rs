@@ -801,6 +801,8 @@ fn spawn_checkin(ctx: Ctx) {
             if last_day == today && tokio::time::Instant::now() >= tp_next {
                 if !topup_done(&today) {
                     if run_topup(&ctx).await {
+                        // v0.2.674：补漏成功后落今日标记，避免完成后仍反复空跑。
+                        v674_topup_mark(&today, &tpk, true);
                         tp_try = 0;
                         tp_next = tokio::time::Instant::now();
                     } else {
@@ -982,6 +984,16 @@ async fn run_topup_chunks(
         }
     }
     ran
+}
+
+/// v0.2.674：自动补漏成功后写 `checkin_rust_topup_last.txt` 今日标记（仅 `ok` 时写）。
+/// 旧实现只读不写该标记，导致补漏完成后看门狗仍每 5 分钟重新跑 `run_topup`
+/// 做一遍空的 `topup_plan`；写入后 `topup_done` 当天即命中，与每日轮 marker 同口径。
+fn v674_topup_mark(today: &str, path: &Path, ok: bool) -> bool {
+    if !ok {
+        return false;
+    }
+    gw_runtime::registry::atomic_write(path, today.as_bytes()).is_ok()
 }
 
 /// 自动补漏（`_auto_topup.py` + 网关 `_auto_topup` 的 Rust 版）。
@@ -1501,5 +1513,35 @@ mod tests {
             v673_partial_state(3, "2027-01-02", ""),
             (0, String::new())
         );
+    }
+
+    // ---------- v0.2.674：自动补漏成功写今日标记 ----------
+    #[test]
+    fn v674_topup_mark_writes_today_only_on_success() {
+        use super::{v673_marker_is_today, v674_topup_mark};
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_tasks_v674_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let marker = dir.join("checkin_rust_topup_last.txt");
+        let today = "2027-01-02";
+
+        // 未成功不得写标记文件。
+        assert!(!v674_topup_mark(today, &marker, false));
+        assert!(!marker.exists(), "失败分支不得创建补漏标记");
+
+        // 成功：原子写入今日日期，topup_done 的同口径判定命中。
+        assert!(v674_topup_mark(today, &marker, true));
+        let text = std::fs::read_to_string(&marker).expect("应写入标记");
+        assert_eq!(text, today);
+        assert!(v673_marker_is_today(&text, today));
+        assert!(!v673_marker_is_today(&text, "2027-01-03"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

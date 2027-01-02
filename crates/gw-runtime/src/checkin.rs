@@ -1446,7 +1446,8 @@ impl StateStore {
                 if !same_day(st.day.as_str(), &day) {
                     st.today_in = 0.0;
                     st.day = Text(Some(day.clone()));
-                    st.bal_base = st.balance;
+                    // v0.2.674：跨日基线只接有限余额，脏状态的 NaN/±Inf 不得写入 bal_base。
+                    st.bal_base = st.balance.filter(|v| v.is_finite());
                 }
                 // 当日入账（Python r639 新口径）：msg 里的「入账+N」累加 与
                 // 余额增量×rate 二者取大（单调取大，多轮不虚增）。
@@ -2349,6 +2350,23 @@ pub fn counts_as_failing(msg: &str) -> bool {
     !is_transient(msg)
 }
 
+/// v0.2.674：有限数累加（文案多笔入账求和用）：非有限加数忽略；有限项相加溢出为
+/// ±Inf 时保留已有合计，保证返回值恒为有限数。常规有限输入与 `total += v` 逐位一致。
+fn v674_finite_sum_add(acc: f64, x: f64) -> f64 {
+    if !x.is_finite() {
+        return if acc.is_finite() { acc } else { 0.0 };
+    }
+    if !acc.is_finite() {
+        return x;
+    }
+    let s = acc + x;
+    if s.is_finite() {
+        s
+    } else {
+        acc
+    }
+}
+
 /// 从站点文案里抠奖励额度：`入账+500000` / `奖励 +1.5`。
 pub fn parse_reward(msg: &str) -> f64 {
     let mut total: f64 = 0.0;
@@ -2362,9 +2380,8 @@ pub fn parse_reward(msg: &str) -> f64 {
             .collect();
         if let Ok(v) = num.parse::<f64>() {
             // v0.2.522：上游文案可注入 `入账+999…`（f64 溢出为 +Inf）；非有限值不计入。
-            if v.is_finite() {
-                total += v;
-            }
+            // v0.2.674：多笔有限大额累加溢出时同样保持合计有限（饱和保留已有值）。
+            total = v674_finite_sum_add(total, v);
         }
     }
     total
@@ -2386,9 +2403,8 @@ pub fn parse_msg_in(msg: &str) -> f64 {
             if j > start {
                 if let Ok(v) = msg[start..j].parse::<f64>() {
                     // v0.2.522：与 parse_reward 同口径，非有限值不计入。
-                    if v.is_finite() {
-                        total += v;
-                    }
+                    // v0.2.674：多笔有限大额累加溢出时保持合计有限（饱和保留已有值）。
+                    total = v674_finite_sum_add(total, v);
                 }
             }
             i = j;
@@ -4702,6 +4718,85 @@ mod v668_tests {
             "时钟回拨仍按旧口径新鲜"
         );
         assert!(v673_summary_cache_valid(0, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.674：文案多笔入账有限和饱和 + 跨日基线净化 ----
+    #[test]
+    fn v674_parse_sums_stay_finite_and_cross_day_bal_base_sanitized() {
+        use super::{parse_msg_in, parse_reward, v674_finite_sum_add};
+        // 纯函数常规值与溢出边界。
+        assert_eq!(v674_finite_sum_add(1.0, 2.0), 3.0);
+        assert_eq!(v674_finite_sum_add(1.0, f64::NAN), 1.0);
+        assert_eq!(v674_finite_sum_add(f64::NAN, 2.0), 2.0);
+        assert_eq!(v674_finite_sum_add(1.0e308, 1.0e308), 1.0e308);
+        assert!(v674_finite_sum_add(1.0e308, 1.0e308).is_finite());
+
+        // 两笔有限的 1e308 累加：旧写法溢出为 +Inf，现保留第一笔且恒有限。
+        let huge = format!("入账+1{} 入账+1{}", "0".repeat(308), "0".repeat(308));
+        let got = parse_msg_in(&huge);
+        assert!(got.is_finite(), "parse_msg_in 必须有限: {got}");
+        assert_eq!(got, 1.0e308);
+        let reward = format!("奖励入账+1{} 入账+1{}", "0".repeat(308), "0".repeat(308));
+        assert!(parse_reward(&reward).is_finite());
+        assert_eq!(parse_reward(&reward), 1.0e308);
+        // 常规多笔仍逐位累加。
+        assert_eq!(parse_msg_in("入账+1.5 入账+2.5"), 4.0);
+        assert_eq!(parse_reward("入账+1.5 入账+2.5"), 4.0);
+
+        // 跨日：脏余额非有限时 bal_base 进化为 None（不得写入 NaN/Inf 基线）；
+        // 有限余额跨日仍照旧作为今日基线。
+        let dir = ck_tmp("v674crossday");
+        let store = StateStore::open(dir.join("state.json"));
+        let day = today_str();
+        let mut st = CheckinState::default();
+        st.sites.insert(
+            "dirty".into(),
+            SiteState {
+                day: Text(Some("1999-01-01".into())),
+                balance: Some(f64::NAN),
+                bal_base: Some(f64::INFINITY),
+                today_in: 9.5,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "clean".into(),
+            SiteState {
+                day: Text(Some("1999-01-01".into())),
+                balance: Some(12.5),
+                bal_base: Some(1.0),
+                today_in: 3.0,
+                ..SiteState::default()
+            },
+        );
+        *store.state.lock() = Arc::new(st);
+        store.apply_in_memory(&[ck_res("dirty", false, "上游异常", 1)]);
+        let snap = store.snapshot();
+        let dirty = snap.sites.get("dirty").unwrap();
+        assert_eq!(dirty.bal_base, None, "非有限余额不得写成跨日基线");
+        assert_eq!(dirty.today_in, 0.0, "跨日当日入账归零");
+        assert!(same_day(dirty.day.as_str(), &day));
+        // 另一站同日清洗：未跑到的仍保持原状态，确认只影响本轮应用站点。
+        assert_eq!(snap.sites.get("clean").unwrap().balance, Some(12.5));
+        // 直接对 clean 应用一条跨日成功结果：基线取原余额（有限）。
+        let mut st2 = CheckinState::default();
+        st2.sites.insert(
+            "clean".into(),
+            SiteState {
+                day: Text(Some("1999-01-01".into())),
+                balance: Some(12.5),
+                bal_base: Some(1.0),
+                today_in: 3.0,
+                ..SiteState::default()
+            },
+        );
+        *store.state.lock() = Arc::new(st2);
+        store.apply_in_memory(&[ck_res("clean", true, "入账+0.5", 1)]);
+        let snap2 = store.snapshot();
+        let clean = snap2.sites.get("clean").unwrap();
+        assert_eq!(clean.bal_base, Some(12.5), "有限余额跨日照旧作为基线");
+        assert_eq!(clean.today_in, 0.5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -326,18 +326,27 @@ pub fn v666_wb_refresh_result(
     let msg = v666_wb_message(v);
     let status_ok = (200..300).contains(&status);
     let business_bad = code.is_some_and(|c| c != 0 && c != 200);
+    let err_field = v
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    // v0.2.674：2xx 带 token 但显式 error 字段或致命文案时同样不能当成功
+    //（与 v0.2.673 轮询判定对齐，避免 200 残留 token 掩盖 access_denied 等失败回包）。
+    let fatal_msg = status < 500
+        && (v666_wb_refresh_is_fatal(None, &msg) || v666_wb_refresh_is_fatal(None, err_field));
     // v0.2.666：5xx 优先归为可重试（网络/上游临时故障），仅 12153 业务码例外；
     // 其余 2xx/4xx 业务错误按 code/message 判定 fatal。
-    let fatal = matches!(code, Some(12153))
-        || status == 401
-        || status == 403
-        || (status < 500 && v666_wb_refresh_is_fatal(None, &msg));
-    if !status_ok || business_bad {
+    let fatal = matches!(code, Some(12153)) || status == 401 || status == 403 || fatal_msg;
+    if !status_ok || business_bad || !err_field.is_empty() || fatal_msg {
         let tag = if fatal { "fatal" } else { "retryable" };
-        let detail = if msg.is_empty() {
-            v.to_string().chars().take(200).collect::<String>()
-        } else {
+        let detail = if !msg.is_empty() {
             msg
+        } else if !err_field.is_empty() {
+            err_field.to_string()
+        } else {
+            v.to_string().chars().take(200).collect::<String>()
         };
         return Err(format!(
             "WorkBuddy 刷新失败 ({status}, [{tag}], code={}): {detail}",
@@ -1579,6 +1588,44 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
             &json!({"code": 500, "message": "temporary busy", "data": {"accessToken": "stale"}}),
         )
         .unwrap();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+    }
+
+    #[test]
+    fn v674_workbuddy_refresh_result_2xx_token_with_business_error_not_success() {
+        // 正常 2xx + token（含普通 message / 空 error 字段）仍成功。
+        assert_eq!(
+            v666_wb_refresh_result(
+                200,
+                &json!({"code": 0, "message": "ok", "error": "", "data": {"accessToken": "at", "refreshToken": "rt"}})
+            )
+            .unwrap(),
+            ("at".to_string(), Some("rt".to_string()), None)
+        );
+        // 2xx 带残留 token 但致命 error 字段 / 致命文案 / 业务码 -> 必须报错并标 fatal。
+        for v in [
+            json!({"code": 0, "error": "access_denied", "data": {"accessToken": "stale"}}),
+            json!({"code": 0, "message": "expired_token", "data": {"accessToken": "stale"}}),
+            json!({"code": 12153, "message": "refresh token invalid", "data": {"accessToken": "stale"}}),
+        ] {
+            let e = v666_wb_refresh_result(200, &v).unwrap_err();
+            assert!(e.contains("[fatal]"), "v={v} e={e}");
+            assert!(v666_wb_refresh_is_fatal(None, &e), "v={v} e={e}");
+        }
+        // 2xx 带 token 但非致命显式 error 字段 -> retryable 错误，不当成功也不误标重登。
+        let e = v666_wb_refresh_result(
+            200,
+            &json!({"error": "server_error", "data": {"accessToken": "stale"}}),
+        )
+        .unwrap_err();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+        assert!(e.contains("server_error"), "{e}");
+        // 5xx 即使带致命 error 字段仍保持 retryable（既有 5xx 语义）。
+        let e = v666_wb_refresh_result(
+            502,
+            &json!({"error": "expired_token", "data": {"accessToken": "stale"}}),
+        )
+        .unwrap_err();
         assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
     }
 }

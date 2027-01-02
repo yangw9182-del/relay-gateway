@@ -2853,13 +2853,14 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
         {
             let guard = ctx.state.calls.lock();
             for c in guard.iter().filter(|c| c.ts >= day_start_ms) {
-                calls += 1;
+                // v0.2.674：热环回退汇总同样饱和累加，异常大 token 计数不回绕/不 panic。
+                calls = v674_sat_add_u64(calls, 1);
                 if !c.ok {
-                    errors += 1;
+                    errors = v674_sat_add_u64(errors, 1);
                 }
-                input += c.prompt_tokens;
-                output += c.completion_tokens;
-                cache_read += c.cached_tokens;
+                input = v674_sat_add_u64(input, c.prompt_tokens);
+                output = v674_sat_add_u64(output, c.completion_tokens);
+                cache_read = v674_sat_add_u64(cache_read, c.cached_tokens);
             }
         }
         json!({
@@ -8693,6 +8694,12 @@ fn sqlite_usage_summary(path: &std::path::Path, ts_min: i64, ts_is_ms: bool) -> 
     }))
 }
 
+/// v0.2.674：`u64` 饱和累加（热环用量回退汇总用）：常规输入与 `a + b` 逐位一致，
+/// 溢出时封顶 `u64::MAX` 而不在 debug 下 panic / release 下回绕。
+fn v674_sat_add_u64(acc: u64, x: u64) -> u64 {
+    acc.saturating_add(x)
+}
+
 /// v0.2.514：SQLite 聚合浮点值归一为有限数（NaN / ±Inf → 0.0）；有限值原样返回。
 fn finite_usage_f64(v: f64) -> f64 {
     if v.is_finite() {
@@ -13124,5 +13131,22 @@ mod v673_tests {
         // 极端 now 小于今日已过秒数：饱和为 0，不 panic / 不回转。
         assert_eq!(v673_day_start_epoch(10, 3600, None), 0);
         assert_eq!(v673_day_start_epoch(u64::MAX, 0, None), u64::MAX);
+    }
+
+    // ---- v0.2.674：热环用量票数/错误数饱和累加 ----
+    #[test]
+    fn v674_sat_add_u64_matches_inline_and_saturates() {
+        use super::v674_sat_add_u64;
+        assert_eq!(v674_sat_add_u64(0, 0), 0);
+        assert_eq!(v674_sat_add_u64(1, 2), 3);
+        assert_eq!(v674_sat_add_u64(u64::MAX - 2, 2), u64::MAX);
+        assert_eq!(v674_sat_add_u64(u64::MAX, 1), u64::MAX);
+        assert_eq!(v674_sat_add_u64(u64::MAX, u64::MAX), u64::MAX);
+        for a in [0u64, 1, 12345, u64::MAX - 1, u64::MAX] {
+            for b in [0u64, 1, 999, u64::MAX - 1, u64::MAX] {
+                let old = u128::from(a).saturating_add(u128::from(b)).min(u128::from(u64::MAX)) as u64;
+                assert_eq!(v674_sat_add_u64(a, b), old, "a={a} b={b}");
+            }
+        }
     }
 }

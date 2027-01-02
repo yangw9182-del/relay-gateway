@@ -10006,17 +10006,14 @@ impl NativeApp {
                 );
             });
             ui.add_space(6.0);
-            let shown = recent.len().min(6);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("调用历史").size(12.2).strong().color(col.ink));
+                // v0.2.674：尚未加载完成且无记录时改标「调用记录加载中…」，不再误称「暂无调用记录」；
+                // 已加载空态与有记录时的文案走纯函数 v674_usage_recent_sub（与旧版逐字一致）。
                 ui.label(
-                    RichText::new(if recent.is_empty() {
-                        "暂无调用记录".to_string()
-                    } else {
-                        format!("最近 {} 条（按时间倒序）", shown)
-                    })
-                    .size(11.0)
-                    .color(col.muted),
+                    RichText::new(v674_usage_recent_sub(loaded, recent.len()))
+                        .size(11.0)
+                        .color(col.muted),
                 );
             });
             if !recent.is_empty() {
@@ -10068,6 +10065,8 @@ impl NativeApp {
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
+        // v0.2.674：签到运行中标志提升到工具条作用域，供 KPI 与「立即签到 / 试运行」按钮防重复提交共用。
+        let ck_running = jbool(&ck, "running");
         ui.columns(4, |cols| {
             // v0.2.528：与调用历史 KPI 同口径 —— 数据未加载或计数为零时降为 muted，避免空态仍亮强调色。
             let ck_sites = jint(&ck, "sites");
@@ -10079,7 +10078,6 @@ impl NativeApp {
             let ck0_sub = if ck.is_null() { "签到快照加载中…".to_string() } else { format!("状态站点 {}", group_num(jint(&ck, "state_sites"))) };
             kpi(&mut cols[0], col, "站点 / 今日成功", &ck0_val, &ck0_sub, ck0_tint);
             let ck_fail = jint(&ck, "failing");
-            let ck_running = jbool(&ck, "running");
             // v0.2.673：degraded 后端为 u64 时间戳（0 未降级 / 非 0 最近降级时刻），兼容 bool；
             // 旧版 jbool 把数字时间戳判为 false，导致 KPI「降级」恒为「否」且色调不转警示。
             let ck_deg = v673_ck_degraded(&ck);
@@ -10128,19 +10126,21 @@ impl NativeApp {
                 }
             }
             // v0.2.540：签到数据尚未返回（站点列表 data 或快照 ck 为空）时点击「立即签到 / 试运行」不再静默发 POST，改给校验 toast（已加载后行为不变）。
+            // v0.2.674：快照 running=true 时同样拦截重复提交（走纯函数 v674_checkin_run_gate），避免连点重复触发签到 / 试运行。
             let ck_ready = !data.is_null() && !ck.is_null();
+            let ck_run_gate = v674_checkin_run_gate(ck_ready, ck_running);
             if btn_primary(ui, col, "立即签到").on_hover_text("立即签到：对全部启用站点执行真实签到（POST /api/checkin/run）").clicked() {
-                if ck_ready {
-                    ops.push(("/api/checkin/run".into(), Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 4})), "已触发签到任务".into()));
-                } else {
-                    self.toast = Some(("签到数据加载中，暂不可触发签到".into(), Instant::now()));
+                match ck_run_gate {
+                    2 => ops.push(("/api/checkin/run".into(), Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 4})), "已触发签到任务".into())),
+                    1 => self.toast = Some(("签到任务运行中，暂不可重复触发签到".into(), Instant::now())),
+                    _ => self.toast = Some(("签到数据加载中，暂不可触发签到".into(), Instant::now())),
                 }
             }
             if btn_soft(ui, col, "试运行").on_hover_text("试运行：只演练不真正提交签到，用于检查站点与路径").clicked() {
-                if ck_ready {
-                    ops.push(("/api/checkin/run".into(), Some(json!({"dry": true, "force": false, "only_names": [], "concurrency": 4})), "已触发试运行".into()));
-                } else {
-                    self.toast = Some(("签到数据加载中，暂不可触发试运行".into(), Instant::now()));
+                match ck_run_gate {
+                    2 => ops.push(("/api/checkin/run".into(), Some(json!({"dry": true, "force": false, "only_names": [], "concurrency": 4})), "已触发试运行".into())),
+                    1 => self.toast = Some(("签到任务运行中，暂不可重复触发试运行".into(), Instant::now())),
+                    _ => self.toast = Some(("签到数据加载中，暂不可触发试运行".into(), Instant::now())),
                 }
             }
             if !data.is_null() {
@@ -14618,6 +14618,33 @@ pub fn v673_ck_degraded(ck: &Value) -> bool {
 /// 旧版 tbl_calls / tbl_callhist 被误减为数据列数、tbl_usage_recent 漏加填充列，row_end 落到列外。
 pub fn v673_grid_cols(data_cols: usize) -> usize {
     data_cols.saturating_add(1)
+}
+
+/// v0.2.674：签到「立即签到 / 试运行」按钮提交门控（纯逻辑）—— 返回 0 = 数据加载中（校验 toast）、
+/// 1 = 签到任务运行中（防重复提交 toast）、2 = 允许提交 POST /api/checkin/run。
+/// 优先级：数据未就绪先拦截，其次运行中拦截，与既有加载态提示口径一致。
+pub fn v674_checkin_run_gate(ready: bool, running: bool) -> u8 {
+    if !ready {
+        0
+    } else if running {
+        1
+    } else {
+        2
+    }
+}
+
+/// v0.2.674：「签到与使用统计」卡片调用历史副标题（纯逻辑）—— 无记录时区分已加载「暂无调用记录」
+/// 与未加载「调用记录加载中…」；有记录时沿用旧版「最近 N 条（按时间倒序）」（最多显示 6 条）。
+pub fn v674_usage_recent_sub(loaded: bool, n: usize) -> String {
+    if n == 0 {
+        if loaded {
+            "暂无调用记录".to_string()
+        } else {
+            "调用记录加载中…".to_string()
+        }
+    } else {
+        format!("最近 {} 条（按时间倒序）", n.min(6))
+    }
 }
 
 #[cfg(test)]
@@ -19978,5 +20005,26 @@ mod tests {
         assert!(v673_grid_cols(8) > 8);
         assert!(v673_grid_cols(10) > 10);
         assert!(v673_grid_cols(5) > 5);
+    }
+
+    #[test]
+    fn v674_checkin_gate_and_usage_recent_sub() {
+        use super::{v674_checkin_run_gate, v674_usage_recent_sub};
+
+        // 1) 签到提交门控：数据未就绪优先拦截（0），其次运行中防重复提交（1），就绪且空闲允许提交（2）。
+        assert_eq!(v674_checkin_run_gate(false, false), 0);
+        assert_eq!(v674_checkin_run_gate(false, true), 0);
+        assert_eq!(v674_checkin_run_gate(true, true), 1);
+        assert_eq!(v674_checkin_run_gate(true, false), 2);
+
+        // 2) 使用统计调用历史副标题：未加载无记录标加载中，已加载无记录保留旧文案，有记录按 min(n, 6) 展示。
+        assert_eq!(v674_usage_recent_sub(false, 0), "调用记录加载中…");
+        assert_eq!(v674_usage_recent_sub(true, 0), "暂无调用记录");
+        assert_eq!(v674_usage_recent_sub(false, 1), "最近 1 条（按时间倒序）");
+        assert_eq!(v674_usage_recent_sub(true, 1), "最近 1 条（按时间倒序）");
+        assert_eq!(v674_usage_recent_sub(true, 6), "最近 6 条（按时间倒序）");
+        assert_eq!(v674_usage_recent_sub(false, 6), "最近 6 条（按时间倒序）");
+        assert_eq!(v674_usage_recent_sub(true, 99), "最近 6 条（按时间倒序）");
+        assert_eq!(v674_usage_recent_sub(false, 99), "最近 6 条（按时间倒序）");
     }
 }

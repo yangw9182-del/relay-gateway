@@ -1485,7 +1485,8 @@ impl SeriesSummary {
             out.peak = num("peak", out.peak);
             // v0.2.672：整数字段读取走 v672_json_*_integral —— 整数 JSON 逐位不变，整数形式的有限浮点（如 1800000060.0）同样归一采用，
             // 不再被 as_i64 / as_u64 静默忽略而回落本地推算。
-            out.peak_ts = v672_json_i64_integral(s.get("peak_ts")).unwrap_or(out.peak_ts);
+            // v0.2.674：负 peak_ts 视为无效并回落本地峰值时间戳（与缺字段 / 非整数形式的回落口径一致）。
+            out.peak_ts = v674_summary_peak_ts(v672_json_i64_integral(s.get("peak_ts")), out.peak_ts);
             out.max_fail = num("max_fail", out.max_fail);
             out.p95 = num("p95", out.p95);
             out.peak_avg = num("peak_avg", out.peak_avg);
@@ -1506,11 +1507,8 @@ impl SeriesSummary {
         }
         // 峰值桶定位：优先按后端 peak_ts（秒）精确匹配桶时间戳；旧后端 / 时间戳缺失时按 total 最大且并列取最早。
         if out.peak > 0.0 {
-            let ts_peak = if out.peak_ts > 0 {
-                ts.iter().position(|&t| t == out.peak_ts)
-            } else {
-                None
-            };
+            // v0.2.674：时间戳匹配限制在有效桶范围 [0, n) 内，ts 比 ok / fail 长时不再返回越界下标。
+            let ts_peak = v674_peak_ts_idx(ts, n, out.peak_ts);
             out.peak_idx = ts_peak.or_else(|| {
                 let mut best: Option<(usize, f64)> = None;
                 for i in 0..n {
@@ -15856,5 +15854,71 @@ mod v673_tests {
         // 旧式 999.6 经 {:.0} ms 输出「1000 ms」，新式切换秒读数避免单位边界矛盾。
         assert_eq!(format!("{:.0} ms", 999.6), "1000 ms");
         assert_ne!(fmt_ms(999.6), "1000 ms");
+    }
+}
+
+/// v0.2.674：summary 峰值桶时间戳下标定位（纯逻辑）—— 仅在有效桶范围 [0, n) 内按秒精确匹配，
+/// 且 peak_ts > 0 才查找；n 超过 ts 长度时按 ts 长度截断。旧式扫描整个 ts，当 ts 长于 ok / fail
+/// 时会返回越界下标（后续按桶下标索引会错位或 panic）。未命中返回 None 由本地峰值回退。
+/// 调用点：SeriesSummary::parse 峰值桶定位；测试：v674_summary_peak_index_within_valid_buckets。
+pub fn v674_peak_ts_idx(ts: &[i64], n: usize, peak_ts: i64) -> Option<usize> {
+    if peak_ts <= 0 {
+        return None;
+    }
+    let end = n.min(ts.len());
+    ts[..end].iter().position(|&t| t == peak_ts)
+}
+
+/// v0.2.674：summary peak_ts 清洗（纯逻辑）—— 整数形式的有限负值时间戳视为无效（回落 fallback 本地推算值，
+/// 与缺字段 / 非整数形式的回落口径一致）；0 与非负有限值逐位保留。
+/// 调用点：SeriesSummary::parse summary.peak_ts；测试：v674_summary_peak_index_within_valid_buckets。
+pub fn v674_summary_peak_ts(raw: Option<i64>, fallback: i64) -> i64 {
+    match raw {
+        Some(v) if v >= 0 => v,
+        _ => fallback,
+    }
+}
+
+#[cfg(test)]
+mod v674_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v674_summary_peak_index_within_valid_buckets() {
+        // 纯函数：peak_ts <= 0 不匹配；仅在 [0, n) 查找；n 超过 ts 长度按 ts 截断。
+        let ts = [100i64, 200, 300];
+        assert_eq!(v674_peak_ts_idx(&ts, 3, 200), Some(1));
+        assert_eq!(v674_peak_ts_idx(&ts, 2, 300), None);
+        assert_eq!(v674_peak_ts_idx(&ts, 2, 200), Some(1));
+        assert_eq!(v674_peak_ts_idx(&ts, 0, 100), None);
+        assert_eq!(v674_peak_ts_idx(&ts, 9, 300), Some(2));
+        assert_eq!(v674_peak_ts_idx(&ts, 3, 0), None);
+        assert_eq!(v674_peak_ts_idx(&ts, 3, -5), None);
+        // SeriesSummary::parse：ts 比 ok / fail 长且 summary.peak_ts 指向尾部无效时间戳时，
+        // 旧式在整个 ts 中定位到越界下标 2；新式限制在有效桶 [0, 2) → 回退本地峰值桶下标 1。
+        let root = json!({"summary": {"peak": 9.0, "peak_ts": 300}});
+        let s = SeriesSummary::parse(&root, &[100, 200, 300], &[1.0, 9.0], &[0.0, 0.0]);
+        assert_eq!(s.peak_idx, Some(1));
+        assert_ne!(s.peak_idx, Some(2));
+        assert!(s.peak_idx.map(|i| i < 2).unwrap_or(false));
+        // 有效桶内时间戳仍精确命中（常规路径逐位不变）。
+        let root = json!({"summary": {"peak": 1.0, "peak_ts": 100}});
+        let s = SeriesSummary::parse(&root, &[100, 200, 300], &[1.0, 9.0], &[0.0, 0.0]);
+        assert_eq!(s.peak_idx, Some(0));
+        // 负 peak_ts 清洗：无效负值回落本地推算时间戳，0 / 非负保留。
+        assert_eq!(v674_summary_peak_ts(Some(-5), 200), 200);
+        assert_eq!(v674_summary_peak_ts(Some(0), 200), 0);
+        assert_eq!(v674_summary_peak_ts(Some(123), 200), 123);
+        assert_eq!(v674_summary_peak_ts(None, 200), 200);
+        let root = json!({"summary": {"peak_ts": -5}});
+        let s = SeriesSummary::parse(&root, &[100, 200], &[1.0, 9.0], &[0.0, 0.0]);
+        assert_eq!(s.peak_ts, 200);
+        assert_eq!(s.peak_idx, Some(1));
+        assert_ne!(s.peak_ts, -5);
+        // 常规 summary 峰值时间戳仍按原值精确命中。
+        let root = json!({"summary": {"peak": 9.0, "peak_ts": 200}});
+        let s = SeriesSummary::parse(&root, &[100, 200], &[1.0, 9.0], &[0.0, 0.0]);
+        assert_eq!((s.peak_ts, s.peak_idx), (200, Some(1)));
     }
 }

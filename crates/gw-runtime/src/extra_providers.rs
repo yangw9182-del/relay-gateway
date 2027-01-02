@@ -758,11 +758,54 @@ pub(crate) fn v668_qoder_refresh_error(status: u16, op: &str, detail: &str) -> S
     format!("Qoder {op} 失败 (status={status}, [{tag}]): {clipped}")
 }
 
+/// v0.2.674：2xx 响应中的显式业务错误判定（纯函数）。
+/// `error` / `errMsg` 等字段非空，或 `code` / `errcode` / `errorCode` 存在且不是成功值
+/// （0 / 200 / "0" / "200" / "ok" / "success"）时视为业务失败，
+/// 避免 2xx + 残留 token 被当成刷新/换票成功。
+fn v674_qoder_business_error(v: &Value) -> bool {
+    for key in ["error", "errMsg", "errmsg", "error_description"] {
+        let Some(raw) = v.get(key) else {
+            continue;
+        };
+        let present = match raw {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(m) => !m.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            _ => false,
+        };
+        if present {
+            return true;
+        }
+    }
+    for key in ["code", "errcode", "errCode", "errorCode", "error_code"] {
+        let Some(raw) = v.get(key) else {
+            continue;
+        };
+        if raw.is_null() {
+            continue;
+        }
+        let ok = match raw {
+            Value::Number(n) => n.as_i64().is_some_and(|c| c == 0 || c == 200),
+            Value::String(s) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "200" | "ok" | "success"
+            ),
+            _ => false,
+        };
+        if !ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// v0.2.669：从 Qoder 换票/刷新响应中校验 HTTP 状态并提取非空 token。
 /// 旧逻辑不检查状态码且接受空字符串：错误响应里若恰好带 `token` 键，或 200 返回
 /// `{"token":""}`，都会被当成刷新成功，写入空 access_token 并清掉错误态。
+/// v0.2.674：2xx 响应带显式业务错误码/error 字段时同样判失败，不因残留 token 短路成成功。
 pub(crate) fn v669_qoder_token_from_response(status: u16, op: &str, v: &Value) -> Result<String, String> {
-    if !(200..300).contains(&status) {
+    if !(200..300).contains(&status) || v674_qoder_business_error(v) {
         return Err(v668_qoder_refresh_error(status, op, &v.to_string()));
     }
     ["token", "access_token", "device_token"]
@@ -3149,6 +3192,47 @@ mod qoder_err_tests {
             json!({"token": "t"}),
         ] {
             assert_eq!(v673_qoder_rotated_rt(&v), None, "v={v}");
+        }
+    }
+
+    #[test]
+    fn v674_qoder_token_from_response_rejects_2xx_business_error() {
+        // 2xx + token + 成功业务码 / 空 error 字段 -> 成功。
+        assert_eq!(
+            v669_qoder_token_from_response(
+                200,
+                "刷新",
+                &json!({"code": 0, "error": "", "device_token": " dt "})
+            )
+            .unwrap(),
+            "dt"
+        );
+        assert_eq!(
+            v669_qoder_token_from_response(
+                200,
+                "PAT 换票",
+                &json!({"code": "200", "error": null, "token": "t"})
+            )
+            .unwrap(),
+            "t"
+        );
+        // 2xx + 残留 token + 致命 error / 业务文案 -> [fatal]。
+        for v in [
+            json!({"error": "access_denied", "token": "stale"}),
+            json!({"code": 40001, "message": "invalid_grant", "token": "stale"}),
+            json!({"errcode": "401", "error": "unauthorized", "device_token": "stale"}),
+        ] {
+            let e = v669_qoder_token_from_response(200, "刷新", &v).unwrap_err();
+            assert!(e.contains("[fatal]"), "v={v} e={e}");
+            assert!(e.contains("刷新"), "v={v} e={e}");
+        }
+        // 2xx + 残留 token + 普通业务错误码 -> [retryable]，不当成功也不误标重登。
+        for v in [
+            json!({"code": 500, "message": "temporary busy", "token": "stale"}),
+            json!({"error": "server_error", "access_token": "stale"}),
+        ] {
+            let e = v669_qoder_token_from_response(200, "刷新", &v).unwrap_err();
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "v={v} e={e}");
         }
     }
 }

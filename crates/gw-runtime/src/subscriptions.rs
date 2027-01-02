@@ -3177,6 +3177,46 @@ pub(crate) fn v673_sanitize_expires_at(exp: Option<u64>) -> Option<u64> {
     exp.filter(|e| *e > 0)
 }
 
+/// v0.2.674：Codex / Google OAuth 刷新收到非 2xx JSON 响应时的结构化错误。
+/// 0 / 429 / 5xx 一律 `[retryable]`（即使正文回显 invalid_grant 也不误标需重登）；
+/// 401/403 或正文含 refresh token 失效关键词时 `[fatal]`；正文裁剪到 200 字符。
+pub(crate) fn v674_oauth_refresh_http_error(status: u16, op: &str, v: &Value) -> String {
+    let body = v.to_string();
+    let lower = body.to_ascii_lowercase();
+    const FATAL_PHRASES: [&str; 24] = [
+        "invalid_grant",
+        "invalid_token",
+        "expired_token",
+        "token_expired",
+        "refresh_token_expired",
+        "invalid token",
+        "token invalid",
+        "invalid refresh token",
+        "refresh token invalid",
+        "refresh_token invalid",
+        "refresh token expired",
+        "refresh_token expired",
+        "revoked",
+        "access_denied",
+        "unauthorized",
+        "已失效",
+        "已过期",
+        "已被撤销",
+        "设备凭据",
+        "devicecredential",
+        "device_credential",
+        "device credential",
+        "缺少 refresh_token",
+        "未携带 refresh_token",
+    ];
+    let transient = status == 0 || status == 429 || (500..600).contains(&status);
+    let fatal = !transient
+        && (status == 401 || status == 403 || FATAL_PHRASES.iter().any(|p| lower.contains(p)));
+    let tag = if fatal { "fatal" } else { "retryable" };
+    let clipped: String = body.trim().chars().take(200).collect();
+    format!("{op} refresh 被拒绝 ({status}, [{tag}]): {clipped}")
+}
+
 /// Codex OAuth refresh_token 换新 access_token。
 async fn refresh_codex_token(
     client: &reqwest::Client,
@@ -3209,7 +3249,7 @@ async fn refresh_codex_token(
         v673_oauth_refresh_parse_error(status.as_u16(), "Codex", &e.to_string())
     })?;
     if !status.is_success() {
-        return Err(format!("Codex refresh 被拒绝 ({status}): {v}"));
+        return Err(v674_oauth_refresh_http_error(status.as_u16(), "Codex", &v));
     }
     acct.access_token = v673_pick_nonempty_str(&v, "access_token")
         .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?;
@@ -3251,7 +3291,7 @@ async fn refresh_google_token(
         v673_oauth_refresh_parse_error(status.as_u16(), "Google", &e.to_string())
     })?;
     if !status.is_success() {
-        return Err(format!("Google refresh 被拒绝 ({status}): {v}"));
+        return Err(v674_oauth_refresh_http_error(status.as_u16(), "Google", &v));
     }
     acct.access_token = v673_pick_nonempty_str(&v, "access_token")
         .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?;
@@ -6003,5 +6043,38 @@ mod tests {
         };
         let saved = SubStore::apply_upsert(&mut data, "codex", fresh, false);
         assert_eq!(saved.expires_at, None);
+    }
+
+    #[test]
+    fn v674_oauth_refresh_http_error_classifies_and_clips() {
+        // 401/403 与 4xx 致命关键词 -> [fatal]。
+        for (st, body) in [
+            (401u16, json!({})),
+            (403, json!({"error": "forbidden"})),
+            (400, json!({"error": "invalid_grant"})),
+            (400, json!({"error": "expired_token"})),
+            (200, json!({"error": "access_denied"})),
+        ] {
+            let e = v674_oauth_refresh_http_error(st, "Google", &body);
+            assert!(e.contains("[fatal]"), "st={st} e={e}");
+            assert!(refresh_error_is_fatal(&e), "st={st} e={e}");
+            assert!(e.contains("Google refresh 被拒绝"), "e={e}");
+        }
+        // 0 / 429 / 5xx 与普通 4xx -> [retryable]，即使正文回显 invalid_grant。
+        for (st, body) in [
+            (0u16, json!({"error": "invalid_grant"})),
+            (429, json!({"error": "invalid_token"})),
+            (500, json!({"error": "invalid_grant"})),
+            (502, json!({"error": "invalid_token"})),
+            (400, json!({"error": "invalid_request"})),
+        ] {
+            let e = v674_oauth_refresh_http_error(st, "Codex", &body);
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+            assert!(!refresh_error_is_fatal(&e), "st={st} e={e}");
+        }
+        // 超长正文裁剪，错误文本长度受控。
+        let big = json!({"error": "invalid_request", "detail": "x".repeat(1000)});
+        let e = v674_oauth_refresh_http_error(400, "Codex", &big);
+        assert!(e.chars().count() < 280, "len={}", e.chars().count());
     }
 }

@@ -90,6 +90,12 @@ fn ov_defer_force_calls(need_calls: bool, poll: bool, calls_inflight: bool) -> b
     need_calls && poll && calls_inflight
 }
 
+/// v0.2.674：待补刷标记在「已无消费模块」时可清除；但若仍有写操作在途则先保留 ——
+/// 用户写操作途中临时移除、随后又勾回调用卡片时，写完成后仍能补拉一次最新调用流水，而不是等 TTL。
+fn ov_should_clear_post_pending(need_calls: bool, write_inflight: bool) -> bool {
+    !need_calls && !write_inflight
+}
+
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
 fn ov_stats_has_calls(stats: &Value) -> bool {
     stats.get("calls").map_or(false, Value::is_array)
@@ -1349,7 +1355,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         app.fail_at.remove(OV_CALLS_KEY);
         app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
         post_pending = false;
-    } else if post_pending && !ov_need_calls {
+    } else if post_pending && ov_should_clear_post_pending(ov_need_calls, write_inflight) {
         post_pending = false;
     }
     if post_pending {
@@ -1893,5 +1899,24 @@ mod tests {
             ov_should_refresh_calls_after_post(true, true, true, true),
             false,
         ));
+    }
+
+    #[test]
+    fn v674_ov_pending_survives_card_removed_during_write() {
+        // v0.2.674：写操作在途时即使用户暂时移除调用卡片（need_calls=false）也保留待补刷标记。
+        assert!(!ov_should_clear_post_pending(false, true));
+        // 写完成且仍无消费模块：与旧版一致清除标记，不残留。
+        assert!(ov_should_clear_post_pending(false, false));
+        // 有消费模块时永远不清除，交给补刷逻辑统一拉取后清除。
+        assert!(!ov_should_clear_post_pending(true, false));
+        assert!(!ov_should_clear_post_pending(true, true));
+        // 端到端组合：写中移除 → 保留；写完成前勾回 → 立即补刷一次并清除。
+        let pending_after_removed = !ov_should_clear_post_pending(false, true);
+        assert!(pending_after_removed);
+        let ready = ov_should_refresh_calls_after_post(pending_after_removed, true, true, false);
+        assert!(ov_should_issue_calls_refresh(ready, false));
+        // 若写完成后卡片仍未勾回，则清除标记，之后勾回走常规 TTL 轮询即可。
+        assert!(ov_should_clear_post_pending(false, false));
+        assert!(ov_should_poll_calls(true, true, false));
     }
 }

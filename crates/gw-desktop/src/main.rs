@@ -420,7 +420,12 @@ fn split_restart_wait_arg(args: Vec<OsString>) -> (Option<u32>, Vec<OsString>) {
     while let Some(a) = it.next() {
         if a == RESTART_WAIT_PID_ARG {
             if let Some(v) = it.next() {
-                if let Some(pid) = v.to_str().and_then(|s| s.trim().parse::<u32>().ok()) {
+                // v0.2.674：pid 0 不是合法父进程，按非法值处理保留原参数，避免后续无意义等待。
+                if let Some(pid) = v
+                    .to_str()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p != 0)
+                {
                     wait = Some(pid);
                     continue;
                 }
@@ -432,6 +437,7 @@ fn split_restart_wait_arg(args: Vec<OsString>) -> (Option<u32>, Vec<OsString>) {
             if let Some(pid) = s
                 .strip_prefix("--restart-wait-pid=")
                 .and_then(|t| t.trim().parse::<u32>().ok())
+                .filter(|&p| p != 0)
             {
                 wait = Some(pid);
                 continue;
@@ -450,6 +456,39 @@ fn restart_child_args(parent_pid: u32, original: &[OsString]) -> Vec<OsString> {
     out.push(OsString::from(parent_pid.to_string()));
     out.extend(original.iter().cloned());
     out
+}
+
+/// v0.2.674：真正需要等待的父进程 pid —— 拒绝 0（非法 / 无进程）与自身 pid
+/// （等待自己只会白等满超时并拖慢启动）。
+fn restart_wait_target(pid: Option<u32>, self_pid: u32) -> Option<u32> {
+    pid.filter(|&p| p != 0 && p != self_pid)
+}
+
+/// v0.2.674：原地重启子进程拉起结果 —— 成功返回 None 让旧进程立即退出释放单实例互斥；
+/// 失败返回给用户看的提示，不再静默 `exit(0)` 让应用无声消失。
+fn restart_after_spawn(result: Result<(), String>) -> Option<String> {
+    result.err().map(|e| {
+        format!("原地重启失败：{e}\n\n请手动重新打开 {APP_TITLE}。")
+    })
+}
+
+/// v0.2.674：隐藏到托盘或最小化到任务栏时都应回收空闲工作集；可见且未最小化时不回收。
+fn should_trim_idle(hidden: bool, minimized: bool) -> bool {
+    hidden || minimized
+}
+
+/// v0.2.674：主窗口当前是否最小化（按窗口标题查找，与单实例唤醒同一口径）。
+#[cfg(windows)]
+fn main_window_minimized() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic};
+    let title: Vec<u16> = format!("{APP_TITLE}\0").encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    !hwnd.is_null() && unsafe { IsIconic(hwnd) } != 0
+}
+
+#[cfg(not(windows))]
+fn main_window_minimized() -> bool {
+    false
 }
 
 /// v0.2.673：等待父进程退出（最多 `timeout`）；进程已不存在 / 打开失败立即返回。
@@ -531,7 +570,7 @@ fn main() -> anyhow::Result<()> {
     // v0.2.666：最早处声明进程 AppUserModelID（早于单实例互斥、窗口与托盘创建）。
     set_app_user_model_id();
     tune_mimalloc();
-    if let Some(pid) = restart_parent {
+    if let Some(pid) = restart_wait_target(restart_parent, std::process::id()) {
         wait_for_pid_exit(pid, RESTART_WAIT_TIMEOUT);
     }
     // 单实例：已有实例在跑就直接唤醒它并退出本进程。
@@ -664,7 +703,9 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
-        if !WINDOW_VISIBLE.load(Ordering::Relaxed) {
+        // v0.2.674：最小化到任务栏时同样空闲（ui.rs 已停止轮询），一并回收工作集。
+        let hidden = !WINDOW_VISIBLE.load(Ordering::Relaxed);
+        if should_trim_idle(hidden, main_window_minimized()) {
             gw_api::app::trim_working_set();
         }
     });
@@ -747,13 +788,19 @@ fn main() -> anyhow::Result<()> {
     if *restart.lock().unwrap() {
         // 切换配置文件后原地重启：v0.2.673 子进程先等本进程退出再抢单实例互斥，避免新实例被误判已有实例而退出。
         let child_args = restart_child_args(std::process::id(), &cli_args);
-        match std::env::current_exe() {
-            Ok(exe) => {
-                if let Err(e) = std::process::Command::new(exe).args(&child_args).spawn() {
-                    tracing::error!("原地重启失败：{e}");
-                }
-            }
-            Err(e) => tracing::error!("原地重启失败：{e}"),
+        let spawned = match std::env::current_exe() {
+            Ok(exe) => std::process::Command::new(exe)
+                .args(&child_args)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        // v0.2.674：仅当子进程确实拉起后才 exit(0)；失败时给出可见提示而不是静默消失。
+        if let Some(msg) = restart_after_spawn(spawned) {
+            tracing::error!("{msg}");
+            show_fatal(&msg);
+            return Ok(());
         }
         std::process::exit(0);
     }
@@ -969,5 +1016,37 @@ mod tests {
             fit_window_geom(1200.0, 800.0, 50.0, 60.0, true, Some((0.0, 0.0, 0.0, f32::NAN))),
             (1200.0, 800.0, 50.0, 60.0, true)
         );
+    }
+
+    #[test]
+    fn v674_restart_wait_rejects_zero_and_self_and_reports_spawn_failure() {
+        let os = |v: &[&str]| -> Vec<OsString> {
+            v.iter().map(OsString::from).collect()
+        };
+        // pid 0 不是合法父进程：分离形式与等号形式都不应被识别为等待目标。
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid", "0", "--hidden"]));
+        assert_eq!(pid, None);
+        assert_eq!(rest, os(&["0", "--hidden"]));
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid=0", "--hidden"]));
+        assert_eq!(pid, None);
+        assert_eq!(rest, os(&["--restart-wait-pid=0", "--hidden"]));
+        // 正常 pid 仍可解析；等待目标过滤掉 0 与自身 pid，其余原样透传。
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid=4321"]));
+        assert_eq!(pid, Some(4321));
+        assert!(rest.is_empty());
+        assert_eq!(restart_wait_target(Some(4321), 100), Some(4321));
+        assert_eq!(restart_wait_target(Some(100), 100), None);
+        assert_eq!(restart_wait_target(Some(0), 100), None);
+        assert_eq!(restart_wait_target(None, 100), None);
+        // 重启子进程拉起成功：返回 None（旧进程立即退出）；失败：返回含原因与标题的可见提示。
+        assert_eq!(restart_after_spawn(Ok(())), None);
+        let msg = restart_after_spawn(Err("拒绝访问 (os error 5)".into())).expect("失败应有提示");
+        assert!(msg.contains("拒绝访问 (os error 5)"));
+        assert!(msg.contains(APP_TITLE));
+        // 隐藏到托盘 / 最小化任一成立即视为空闲回收时机；正常可见不回收。
+        assert!(should_trim_idle(true, false));
+        assert!(should_trim_idle(false, true));
+        assert!(should_trim_idle(true, true));
+        assert!(!should_trim_idle(false, false));
     }
 }

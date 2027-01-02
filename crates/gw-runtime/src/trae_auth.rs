@@ -730,19 +730,7 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
         .as_deref()
         .is_some_and(|c| !matches!(c.to_ascii_lowercase().as_str(), "0" | "200" | "ok" | "success"));
     let status_bad = !(200..300).contains(&status);
-    let explicit = code_bad
-        || std_bad
-        || status == 401
-        || status == 403
-        || status >= 500
-        || (!msg.is_empty() && !has_result_token)
-        || (status_bad && !has_result_token)
-        || (err_obj.is_some() && !has_result_token);
-    if !explicit || (has_result_token && !code_bad && !std_bad && !status_bad) {
-        return None;
-    }
     let lower = msg.to_ascii_lowercase();
-    let fatal_code = matches!(code.as_deref(), Some("20101")) || matches!(std_code.as_deref(), Some("20101"));
     let fatal_msg = [
         "refresh token invalid",
         "invalid refresh token",
@@ -771,6 +759,21 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
     ]
     .iter()
     .any(|n| lower.contains(n));
+    // v0.2.674：2xx 带 token 但携带致命错误文案（如 invalid_grant / access_denied）时
+    // 不能短路成成功，避免残留 token 掩盖失败回包。
+    let explicit = code_bad
+        || std_bad
+        || status == 401
+        || status == 403
+        || status >= 500
+        || fatal_msg
+        || (!msg.is_empty() && !has_result_token)
+        || (status_bad && !has_result_token)
+        || (err_obj.is_some() && !has_result_token);
+    if !explicit || (has_result_token && !code_bad && !std_bad && !status_bad && !fatal_msg) {
+        return None;
+    }
+    let fatal_code = matches!(code.as_deref(), Some("20101")) || matches!(std_code.as_deref(), Some("20101"));
     // v0.2.666：5xx 归可重试（除非显式 20101 业务码）；2xx/4xx 业务错误按消息判定。
     let fatal = fatal_code || status == 401 || status == 403 || (status < 500 && fatal_msg);
     let tag = if fatal { "fatal" } else { "retryable" };
@@ -4167,5 +4170,42 @@ mod tests {
             v673_trae_callback_refresh_token("rt_query", Some("   \t ".into())),
             "rt_query"
         );
+    }
+
+    #[test]
+    fn v674_trae_response_error_2xx_token_with_fatal_message_is_error() {
+        // 2xx + token + 非致命普通 message -> 仍视为成功（不误伤正常回包）。
+        assert!(v666_trae_response_error(
+            200,
+            &json!({"Result": {"Token": "tok"}, "message": "ok"})
+        )
+        .is_none());
+        // 2xx + token + 致命错误文案（顶层 / ResponseMetadata.Error.Message）-> 必须报错并标 fatal。
+        for v in [
+            json!({"Result": {"Token": "stale"}, "message": "invalid_grant"}),
+            json!({"Result": {"Token": "stale"}, "ResponseMetadata": {"Error": {"Message": "access_denied"}}}),
+            json!({
+                "Result": {"Token": "stale"},
+                "ResponseMetadata": {"Error": {"Code": "AUTH_FAILED", "Message": "refresh token invalid"}}
+            }),
+        ] {
+            let (fatal, err) =
+                v666_trae_response_error(200, &v).unwrap_or_else(|| panic!("must be error: {v}"));
+            assert!(fatal && err.contains("[fatal]"), "v={v} err={err}");
+        }
+        // 2xx + token + 业务码 20101 -> fatal。
+        let v = json!({
+            "Result": {"Token": "stale"},
+            "ResponseMetadata": {"StandardCode": "20101", "Message": "x"}
+        });
+        let (fatal, err) = v666_trae_response_error(200, &v).unwrap();
+        assert!(fatal && err.contains("[fatal]"), "{err}");
+        // 5xx + token + 致命文案仍归 retryable（除非显式 20101）。
+        let v = json!({
+            "Result": {"Token": "stale"},
+            "ResponseMetadata": {"Error": {"Code": "500", "Message": "invalid_grant"}}
+        });
+        let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
     }
 }
