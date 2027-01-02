@@ -15135,7 +15135,7 @@ fn v678_sub_ck_pending(enabled: i64, ok: i64, fail: i64, risk: i64) -> i64 {
     let done = ok.max(0)
         .saturating_add(fail.max(0))
         .saturating_add(risk.max(0));
-    enabled.max(0).saturating_sub(done)
+    enabled.max(0).saturating_sub(done).max(0)
 }
 
 #[cfg(test)]
