@@ -410,37 +410,39 @@ pub(crate) fn open_config_dir(config_path: &Path) {
     }
 }
 
+/// v0.2.675：单个等待参数的 pid 解析 —— 裁剪首尾空白、拒绝 0（非法父进程），抽成纯函数供
+/// 分离形式与等号形式共用；非 UTF-8 / 非数字 / 溢出值一律返回 None。
+fn parse_restart_wait_pid(raw: &std::ffi::OsStr) -> Option<u32> {
+    raw.to_str()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&p| p != 0)
+}
+
 /// v0.2.673：启动参数解析纯函数 —— 取出 `--restart-wait-pid <pid>` / `--restart-wait-pid=<pid>`
 /// （原地重启时由父进程注入），并把其余参数原样保留给后续逻辑 / 下一次重启。
 /// 非法 / 缺失的 pid 视作普通位置参数保留，不影响既有 `--config` / `--hidden` 解析。
 fn split_restart_wait_arg(args: Vec<OsString>) -> (Option<u32>, Vec<OsString>) {
     let mut wait = None;
     let mut rest = Vec::with_capacity(args.len());
-    let mut it = args.into_iter();
+    let mut it = args.into_iter().peekable();
     while let Some(a) = it.next() {
         if a == RESTART_WAIT_PID_ARG {
-            if let Some(v) = it.next() {
-                // v0.2.674：pid 0 不是合法父进程，按非法值处理保留原参数，避免后续无意义等待。
-                if let Some(pid) = v
-                    .to_str()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .filter(|&p| p != 0)
-                {
-                    wait = Some(pid);
-                    continue;
-                }
-                rest.push(v);
+            // v0.2.675：只有紧随其后的参数本身是合法 pid 时才消费它；非法值 / 另一个等待标记 /
+            // 缺失值都不吞掉后续参数，而是留给循环按普通参数继续处理。这样连续重复写标记
+            // （如 `--restart-wait-pid --restart-wait-pid 4321`）时后一个合法值仍能被识别，
+            // 不再把第二个标记误当成非法 pid 值塞进剩余参数。
+            if let Some(pid) = it.peek().and_then(|v| parse_restart_wait_pid(v)) {
+                it.next();
+                wait = Some(pid);
             }
             continue;
         }
         if let Some(s) = a.to_str() {
-            if let Some(pid) = s
-                .strip_prefix("--restart-wait-pid=")
-                .and_then(|t| t.trim().parse::<u32>().ok())
-                .filter(|&p| p != 0)
-            {
-                wait = Some(pid);
-                continue;
+            if let Some(raw) = s.strip_prefix("--restart-wait-pid=") {
+                if let Some(pid) = parse_restart_wait_pid(std::ffi::OsStr::new(raw)) {
+                    wait = Some(pid);
+                    continue;
+                }
             }
         }
         rest.push(a);
@@ -477,13 +479,46 @@ fn should_trim_idle(hidden: bool, minimized: bool) -> bool {
     hidden || minimized
 }
 
+/// v0.2.675：从同名顶层窗口候选 `(进程号, 是否最小化)` 中只认属于当前进程的主窗口 ——
+/// 其它进程（旧版 Tauri 壳 / 其它用户会话）的同名窗口既不能触发也不能阻止空闲裁剪；
+/// 找不到本进程窗口时保守返回 false。
+fn pick_own_window_iconic(candidates: &[(u32, bool)], self_pid: u32) -> bool {
+    candidates
+        .iter()
+        .find(|(pid, _)| *pid == self_pid)
+        .map(|(_, iconic)| *iconic)
+        .unwrap_or(false)
+}
+
 /// v0.2.674：主窗口当前是否最小化（按窗口标题查找，与单实例唤醒同一口径）。
+/// v0.2.675：改用 `FindWindowExW` 枚举同名顶层窗口并校验进程号，避免把其它进程的同名窗口
+/// 误当成自己的主窗口；隐藏到托盘或尚未创建窗口时一律视为未最小化。
 #[cfg(windows)]
 fn main_window_minimized() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, IsIconic,
+    };
     let title: Vec<u16> = format!("{APP_TITLE}\0").encode_utf16().collect();
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    !hwnd.is_null() && unsafe { IsIconic(hwnd) } != 0
+    let self_pid = std::process::id();
+    let mut candidates: Vec<(u32, bool)> = Vec::new();
+    let mut after = std::ptr::null_mut();
+    loop {
+        let hwnd = unsafe {
+            FindWindowExW(std::ptr::null_mut(), after, std::ptr::null(), title.as_ptr())
+        };
+        if hwnd.is_null() {
+            break;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let iconic = unsafe { IsIconic(hwnd) } != 0;
+        candidates.push((pid, iconic));
+        if pid == self_pid {
+            break;
+        }
+        after = hwnd;
+    }
+    pick_own_window_iconic(&candidates, self_pid)
 }
 
 #[cfg(not(windows))]
@@ -1048,5 +1083,74 @@ mod tests {
         assert!(should_trim_idle(false, true));
         assert!(should_trim_idle(true, true));
         assert!(!should_trim_idle(false, false));
+    }
+
+    #[test]
+    fn v675_restart_wait_skips_duplicate_flag_and_parses_pid() {
+        let os = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
+        // 连续重复写等待标记：第一个标记后面跟的不是合法 pid，不再把第二个标记吞进剩余参数，
+        // 后一个标记携带的合法 pid 仍能被识别。
+        let (pid, rest) =
+            split_restart_wait_arg(os(&["--restart-wait-pid", "--restart-wait-pid", "4321", "--hidden"]));
+        assert_eq!(pid, Some(4321));
+        assert_eq!(rest, os(&["--hidden"]));
+        // 分离形式后面直接跟等号形式：等号形式同样生效。
+        let (pid, rest) = split_restart_wait_arg(os(&["--restart-wait-pid", "--restart-wait-pid=77"]));
+        assert_eq!(pid, Some(77));
+        assert!(rest.is_empty());
+        // 非法 / 0 值不消费，交由循环原样按普通参数保留；后续合法标记仍生效。
+        let (pid, rest) = split_restart_wait_arg(os(&[
+            "--restart-wait-pid",
+            "0",
+            "--restart-wait-pid=88",
+            "--config",
+            "x.json",
+        ]));
+        assert_eq!(pid, Some(88));
+        assert_eq!(rest, os(&["0", "--config", "x.json"]));
+        let (pid, rest) =
+            split_restart_wait_arg(os(&["--restart-wait-pid", "abc", "--hidden"]));
+        assert_eq!(pid, None);
+        assert_eq!(rest, os(&["abc", "--hidden"]));
+        // 上次已解析到合法 pid、后面又出现非法值时保留已解析的合法值，不把参数吞掉。
+        let (pid, rest) = split_restart_wait_arg(os(&[
+            "--restart-wait-pid",
+            "123",
+            "--restart-wait-pid",
+            "nope",
+            "--port",
+            "9000",
+        ]));
+        assert_eq!(pid, Some(123));
+        assert_eq!(rest, os(&["nope", "--port", "9000"]));
+        // 合并解析器：裁剪空白、拒绝 0 / 非数字 / 溢出 / 空值，正常 pid 原样通过。
+        assert_eq!(parse_restart_wait_pid(std::ffi::OsStr::new(" 4321 ")), Some(4321));
+        assert_eq!(parse_restart_wait_pid(std::ffi::OsStr::new("0")), None);
+        assert_eq!(parse_restart_wait_pid(std::ffi::OsStr::new("-7")), None);
+        assert_eq!(parse_restart_wait_pid(std::ffi::OsStr::new("abc")), None);
+        assert_eq!(parse_restart_wait_pid(std::ffi::OsStr::new("")), None);
+        assert_eq!(
+            parse_restart_wait_pid(std::ffi::OsStr::new("4294967296")),
+            None
+        );
+        assert_eq!(
+            parse_restart_wait_pid(std::ffi::OsStr::new("4294967295")),
+            Some(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn v675_minimized_detection_only_trusts_own_process_window() {
+        // 只有本进程的同名窗口被最小化时才算最小化。
+        assert!(pick_own_window_iconic(&[(100, true)], 100));
+        assert!(!pick_own_window_iconic(&[(100, false)], 100));
+        // 其它进程的同名窗口无论是否最小化都不影响判断：排在本进程窗口前面也跳过。
+        assert!(!pick_own_window_iconic(&[(200, true), (100, false)], 100));
+        assert!(pick_own_window_iconic(&[(200, false), (100, true)], 100));
+        assert!(!pick_own_window_iconic(&[(200, true)], 100));
+        // 尚未创建窗口 / 没有候选：保守返回 false，不触发误裁剪。
+        assert!(!pick_own_window_iconic(&[], 100));
+        // 同进程出现多个同名窗口时以第一个为准（与主窗口唯一的既有假设一致）。
+        assert!(pick_own_window_iconic(&[(100, true), (100, false)], 100));
     }
 }

@@ -996,6 +996,28 @@ fn v674_topup_mark(today: &str, path: &Path, ok: bool) -> bool {
     gw_runtime::registry::atomic_write(path, today.as_bytes()).is_ok()
 }
 
+/// v0.2.675：自动补漏轮结束是否可写今日补漏标记（纯函数）。
+///
+/// - 站点级：`names` 非空且 `left >= names`（一个都没补齐）→ `false`（忙碌/超时无进展）；
+/// - 账号级：`names` 为空（本轮只剩账号级补口）且 `partial` 非空、补口后未减少
+///   （`partial_left >= partial_len`）→ `false`，避免部分账号持续失败时仍写今日标记
+///   导致看门狗当天不再重试；
+/// - 其余（无事可做 / 全部补完 / 站点级有进展等旧口径）→ `true`，与旧行为逐位一致。
+fn v675_topup_can_mark(
+    names_len: usize,
+    left_len: usize,
+    partial_len: usize,
+    partial_left: usize,
+) -> bool {
+    if names_len > 0 && left_len >= names_len {
+        return false;
+    }
+    if names_len == 0 && partial_len > 0 && partial_left >= partial_len {
+        return false;
+    }
+    true
+}
+
 /// 自动补漏（`_auto_topup.py` + 网关 `_auto_topup` 的 Rust 版）。
 ///
 /// 返回 `true` = 可以写今日补漏标记（全部补完或无事可做 / 有进展）；
@@ -1065,6 +1087,7 @@ async fn run_topup(ctx: &Ctx) -> bool {
         }
     }
     // 账号级补口：站点已成功、个别账号因会话/网络失败；主补漏超过 10 分钟则跳过。
+    let mut partial_left = 0usize;
     if t0.elapsed().as_secs() < 600 {
         let st_mid = ctx.checkin_state.snapshot();
         let (_, p2) =
@@ -1073,6 +1096,14 @@ async fn run_topup(ctx: &Ctx) -> bool {
         if !partial.is_empty() {
             tracing::info!(partial = partial.len(), "自动补漏账号级补口");
             run_topup_chunks(ctx, &partial, 4, 2, 150, deadline, "partial").await;
+            // v0.2.675：回查原 partial 名单中仍待补口的站数，用于判断本轮是否有进展。
+            let st_after = ctx.checkin_state.snapshot();
+            let (_, p3) =
+                gw_runtime::checkin::topup_plan(&st_after, &cfg.sites, &aux, &today, now);
+            partial_left = p3
+                .iter()
+                .filter(|n| partial.iter().any(|x| x == *n))
+                .count();
         }
     }
     let left = topup_remaining(ctx, &names, &today);
@@ -1087,9 +1118,10 @@ async fn run_topup(ctx: &Ctx) -> bool {
         targets = names.len(),
         revived,
         left = left.len(),
+        partial_left,
         "自动补漏结束"
     );
-    if !names.is_empty() && left.len() == names.len() {
+    if !v675_topup_can_mark(names.len(), left.len(), partial.len(), partial_left) {
         tracing::warn!("自动补漏无进展（忙碌/超时），稍后重试");
         return false;
     }
@@ -1543,5 +1575,35 @@ mod tests {
         assert!(v673_marker_is_today(&text, today));
         assert!(!v673_marker_is_today(&text, "2027-01-03"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.675：账号级补口全失败不得写今日补漏标记 ----------
+    #[test]
+    fn v675_topup_can_mark_blocks_partial_only_no_progress() {
+        use super::v675_topup_can_mark;
+        // 无事可做：names/partial 均为空 → true。
+        assert!(v675_topup_can_mark(0, 0, 0, 0));
+        // 站点级：全部补齐（left=0）或有进展（left<names）→ true；一个没补齐 → false。
+        assert!(v675_topup_can_mark(3, 0, 0, 0));
+        assert!(v675_topup_can_mark(3, 1, 0, 0));
+        assert!(v675_topup_can_mark(3, 2, 0, 0));
+        assert!(!v675_topup_can_mark(3, 3, 0, 0));
+        assert!(!v675_topup_can_mark(3, 4, 0, 0));
+        // 账号级独有（names 为空）：partial 全失败无进展 → false（旧实现误判 true）；
+        // 有任一账号级补口成功（partial_left < partial_len）→ true。
+        assert!(!v675_topup_can_mark(0, 0, 2, 2));
+        assert!(!v675_topup_can_mark(0, 0, 2, 3));
+        assert!(!v675_topup_can_mark(0, 0, 1, 1));
+        assert!(v675_topup_can_mark(0, 0, 2, 1));
+        assert!(v675_topup_can_mark(0, 0, 2, 0));
+        // 旧口径保留：站点级有进展时即使 partial 未减少仍可写标记。
+        assert!(v675_topup_can_mark(3, 2, 2, 2));
+        // 站点级无进展时即使 partial 有进展也仍按旧口径 false。
+        assert!(!v675_topup_can_mark(3, 3, 2, 0));
+        // 极值不溢出：usize::MAX 边界照常比较。
+        assert!(!v675_topup_can_mark(usize::MAX, usize::MAX, 0, 0));
+        assert!(v675_topup_can_mark(usize::MAX, usize::MAX - 1, 0, 0));
+        assert!(!v675_topup_can_mark(0, 0, usize::MAX, usize::MAX));
+        assert!(v675_topup_can_mark(0, 0, usize::MAX, usize::MAX - 1));
     }
 }

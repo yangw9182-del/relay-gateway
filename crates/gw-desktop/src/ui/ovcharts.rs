@@ -2288,18 +2288,11 @@ pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f
             // v0.2.508：百分比行第二行补充「较均值」对比（仅当存在有效同口径均值 > 0 时），
             // 计数行仍显示「占峰值 %」，不改变既有行悬停文案。
             if let Some(m) = mean_ref {
-                let v0 = clean(r.value);
-                let delta = (v0 - m) / m * 100.0;
-                let add = if delta.abs() < 1.0 {
-                    format!("  ·  接近均值 {}", fmt_pct_auto(m))
-                } else if delta > 0.0 {
-                    format!("  ·  较均值 +{delta:.0}%")
-                } else {
-                    format!("  ·  较均值 {delta:.0}%")
-                };
+                // v0.2.675：较均值对比文案与溢出守护走纯函数 v675_hbar_mean_cmp（常规有限输入逐字不变）。
+                let add = v675_hbar_mean_cmp(clean(r.value), m);
                 // 仅当主读数 + 对比文案能放进卡片宽度时追加，避免窄卡片下把原有数值读数挤掉。
                 let vf_probe = pt::bold_font(11.0);
-                if pt::tw(p, &shown, &vf_probe) + pt::tw(p, &add, &vf_probe) <= (rect.width() - 24.0).max(0.0) {
+                if !add.is_empty() && pt::tw(p, &shown, &vf_probe) + pt::tw(p, &add, &vf_probe) <= (rect.width() - 24.0).max(0.0) {
                     out.push_str(&add);
                 }
             }
@@ -4413,22 +4406,11 @@ fn line_chart2_impl(
             let want = if empty_bucket { 96.0 } else if narrow_tip { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 18.0 } else { pt::tw(p, &t1, &f).max(pt::tw(p, &t2, &f)) + 26.0 };
             // v0.2.508：非空桶且 summary 提供有效活跃均值时，浮层第三行补「较活跃均值」高低对比，
             // 高度 38→52；宽度按第三行文案一并纳入并受 rect 约束，窄卡片 fit_text 截断。
+            // v0.2.675：第三行「较活跃均值」文案与商 / 百分比溢出守护走纯函数 v675_line2_cmp_text（常规有限输入逐字不变）。
             let cmp_txt: Option<String> = if empty_bucket {
                 None
             } else if let Some(s) = sum {
-                let bt = okv + flv;
-                if bt > 0.0 && s.peak_avg > 0.0 {
-                    let ratio = bt / s.peak_avg;
-                    Some(if ratio >= 1.05 {
-                        format!("较活跃均值 {} 高 {:.0}%", crate::paint::fmt_compact(s.peak_avg), (ratio - 1.0) * 100.0)
-                    } else if ratio <= 0.95 {
-                        format!("较活跃均值 {} 低 {:.0}%", crate::paint::fmt_compact(s.peak_avg), (1.0 - ratio) * 100.0)
-                    } else {
-                        format!("接近活跃均值 {}", crate::paint::fmt_compact(s.peak_avg))
-                    })
-                } else {
-                    None
-                }
+                v675_line2_cmp_text(okv + flv, s.peak_avg)
             } else {
                 None
             };
@@ -15920,5 +15902,110 @@ mod v674_tests {
         let root = json!({"summary": {"peak": 9.0, "peak_ts": 200}});
         let s = SeriesSummary::parse(&root, &[100, 200], &[1.0, 9.0], &[0.0, 0.0]);
         assert_eq!((s.peak_ts, s.peak_idx), (200, Some(1)));
+    }
+}
+
+/// v0.2.675：hbar 百分比行悬停浮层「较均值」对比文案（纯逻辑）—— 口径与旧内联一致：
+/// delta = (v0 − m) ÷ m × 100；|delta| < 1 给「接近均值 {m}」，delta > 0 给「较均值 +N%」，否则「较均值 N%」；
+/// 常规有限输入（m > 0、v0 ≥ 0）逐字不变；输入非有限、m ≤ 0 或商 / 百分比溢出为非有限时返回空串
+/// （旧式会写出「+inf%」/「-inf%」对比）。
+/// 调用点：hbar 百分比行悬停浮层第二行；测试：v675_hbar_mean_cmp_branches。
+fn v675_hbar_mean_cmp(v0: f64, m: f64) -> String {
+    if !v0.is_finite() || !m.is_finite() || m <= 0.0 {
+        return String::new();
+    }
+    let delta = (v0 - m) / m * 100.0;
+    if !delta.is_finite() {
+        return String::new();
+    }
+    if delta.abs() < 1.0 {
+        format!("  ·  接近均值 {}", fmt_pct_auto(m))
+    } else if delta > 0.0 {
+        format!("  ·  较均值 +{delta:.0}%")
+    } else {
+        format!("  ·  较均值 {delta:.0}%")
+    }
+}
+
+/// v0.2.675：双折线时间桶悬停浮层第三行「较活跃均值」文案（纯逻辑）—— 口径与旧内联一致：
+/// bt > 0 且 peak_avg > 0 时 ratio = bt ÷ peak_avg；ratio ≥ 1.05 →「较活跃均值 {avg} 高 N%」，
+/// ratio ≤ 0.95 →「较活跃均值 {avg} 低 N%」，其余 →「接近活跃均值 {avg}」，avg 走 fmt_compact；
+/// 常规有限输入逐字不变；输入非有限 / 非正、ratio 非有限或百分比溢出时返回 None
+/// （旧式会写出「高 inf%」或把 NaN 归入「接近活跃均值」）。
+/// 调用点：line_chart2_impl 悬停浮层第三行；测试：v675_line2_cmp_text_branches。
+fn v675_line2_cmp_text(bt: f64, peak_avg: f64) -> Option<String> {
+    if !bt.is_finite() || !peak_avg.is_finite() || bt <= 0.0 || peak_avg <= 0.0 {
+        return None;
+    }
+    let ratio = bt / peak_avg;
+    if !ratio.is_finite() {
+        return None;
+    }
+    if ratio >= 1.05 {
+        let d = (ratio - 1.0) * 100.0;
+        if d.is_finite() {
+            Some(format!("较活跃均值 {} 高 {:.0}%", crate::paint::fmt_compact(peak_avg), d))
+        } else {
+            None
+        }
+    } else if ratio <= 0.95 {
+        let d = (1.0 - ratio) * 100.0;
+        if d.is_finite() {
+            Some(format!("较活跃均值 {} 低 {:.0}%", crate::paint::fmt_compact(peak_avg), d))
+        } else {
+            None
+        }
+    } else {
+        Some(format!("接近活跃均值 {}", crate::paint::fmt_compact(peak_avg)))
+    }
+}
+
+#[cfg(test)]
+mod v675_tests {
+    use super::*;
+
+    #[test]
+    fn v675_hbar_mean_cmp_branches() {
+        // 接近均值：|delta| < 1（含恰好相等），百分比读数沿用 fmt_pct_auto。
+        assert_eq!(v675_hbar_mean_cmp(10.0, 10.0), "  ·  接近均值 10%");
+        assert_eq!(v675_hbar_mean_cmp(12.5, 12.5), "  ·  接近均值 12.5%");
+        // 高 / 低：与旧内联逐字一致。
+        assert_eq!(v675_hbar_mean_cmp(12.0, 10.0), "  ·  较均值 +20%");
+        assert_eq!(v675_hbar_mean_cmp(8.0, 10.0), "  ·  较均值 -20%");
+        assert_eq!(v675_hbar_mean_cmp(50.0, 25.0), "  ·  较均值 +100%");
+        // 接近区边界：delta = +0.5 / -0.5 仍为接近。
+        assert_eq!(v675_hbar_mean_cmp(10.05, 10.0), "  ·  接近均值 10%");
+        assert_eq!(v675_hbar_mean_cmp(9.95, 10.0), "  ·  接近均值 10%");
+        // 溢出 / 退化输入：旧式会格式化出 +inf%，新式回落空串。
+        assert_eq!(v675_hbar_mean_cmp(f64::MAX, 1e-300), String::new());
+        assert_eq!(v675_hbar_mean_cmp(10.0, 0.0), String::new());
+        assert_eq!(v675_hbar_mean_cmp(10.0, -5.0), String::new());
+        assert_eq!(v675_hbar_mean_cmp(f64::NAN, 10.0), String::new());
+        assert_eq!(v675_hbar_mean_cmp(10.0, f64::NAN), String::new());
+        assert_eq!(v675_hbar_mean_cmp(10.0, f64::INFINITY), String::new());
+        assert_eq!(format!("{:.0}", f64::INFINITY), "inf");
+        assert!(v675_hbar_mean_cmp(f64::MAX, 1e-300).is_empty());
+    }
+
+    #[test]
+    fn v675_line2_cmp_text_branches() {
+        // 接近 / 高 / 低三档与旧内联逐字一致（含 1.05 / 0.95 阈值与 1.04 / 0.96 接近区）。
+        assert_eq!(v675_line2_cmp_text(10.0, 10.0), Some("接近活跃均值 10".to_string()));
+        assert_eq!(v675_line2_cmp_text(10.4, 10.0), Some("接近活跃均值 10".to_string()));
+        assert_eq!(v675_line2_cmp_text(9.6, 10.0), Some("接近活跃均值 10".to_string()));
+        assert_eq!(v675_line2_cmp_text(12.0, 10.0), Some("较活跃均值 10 高 20%".to_string()));
+        assert_eq!(v675_line2_cmp_text(10.5, 10.0), Some("较活跃均值 10 高 5%".to_string()));
+        assert_eq!(v675_line2_cmp_text(8.0, 10.0), Some("较活跃均值 10 低 20%".to_string()));
+        assert_eq!(v675_line2_cmp_text(9.5, 10.0), Some("较活跃均值 10 低 5%".to_string()));
+        // 非正 / 非有限 / 商或百分比溢出：一律 None（旧式会写出「高 inf%」）。
+        assert_eq!(v675_line2_cmp_text(0.0, 10.0), None);
+        assert_eq!(v675_line2_cmp_text(10.0, 0.0), None);
+        assert_eq!(v675_line2_cmp_text(-1.0, 10.0), None);
+        assert_eq!(v675_line2_cmp_text(f64::NAN, 10.0), None);
+        assert_eq!(v675_line2_cmp_text(10.0, f64::INFINITY), None);
+        assert_eq!(v675_line2_cmp_text(f64::MAX, 1e-300), None);
+        assert_eq!(v675_line2_cmp_text(f64::INFINITY, 10.0), None);
+        // 确认旧式分支确实会写出 inf%，修复非空转。
+        assert_eq!(format!("高 {:.0}%", (f64::INFINITY - 1.0) * 100.0), "高 inf%");
     }
 }

@@ -9955,6 +9955,8 @@ impl NativeApp {
         let groups_doc = self.cached("groups_full").or_else(|| self.cached("groups")).unwrap_or(Value::Null);
         let grows: Vec<Value> = jarr(&groups_doc, "data").to_vec();
         let date_txt = cu.get("date").and_then(|x| x.as_str()).unwrap_or("今日").to_string();
+        // v0.2.675：KPI 来源副标题改走纯函数 v675_usage_kpi_subs —— 仅在真正回退时改标实际来源。
+        let kpi_subs = v675_usage_kpi_subs(&ut, &ck);
         card(ui, col, |ui| {
             let sub = if !loaded {
                 "数据加载中…".to_string()
@@ -9969,7 +9971,7 @@ impl NativeApp {
                     col,
                     "当前积分",
                     &val(format!("{:.2}", points_bal)),
-                    if has_ut { "usage_today.points_balance" } else { "回退签到快照余额" },
+                    kpi_subs[0],
                     if points_bal > 0.0 { col.accent } else { col.muted },
                 );
                 kpi(
@@ -9977,7 +9979,7 @@ impl NativeApp {
                     col,
                     "今日消耗积分",
                     &val(format!("{:.2}", spent)),
-                    "缺失字段按 0 显示",
+                    kpi_subs[1],
                     if spent > 0.0 { col.warn() } else { col.muted },
                 );
                 kpi(
@@ -9985,7 +9987,7 @@ impl NativeApp {
                     col,
                     "今日调用次数",
                     &val(group_num(calls_today)),
-                    if has_ut { "usage_today.calls_today" } else { "调用缓存今日调用" },
+                    kpi_subs[2],
                     if calls_today > 0 { col.info() } else { col.muted },
                 );
                 kpi(
@@ -9993,7 +9995,7 @@ impl NativeApp {
                     col,
                     "今日是否签到",
                     &val(if checked { "是".to_string() } else { "否".to_string() }),
-                    if has_ut { "usage_today.checked_in_today" } else { "签到快照回退" },
+                    kpi_subs[3],
                     if checked { col.ok() } else { col.muted },
                 );
                 kpi(
@@ -10001,7 +10003,7 @@ impl NativeApp {
                     col,
                     "今日签到所得积分",
                     &val(format!("{:.2}", points_today)),
-                    "usage_today.points_today / today_in",
+                    kpi_subs[4],
                     if points_today > 0.0 { col.ok() } else { col.muted },
                 );
             });
@@ -10045,8 +10047,8 @@ impl NativeApp {
                             let mshow = if mraw.is_empty() { "（未知模型）" } else { mraw };
                             ui.label(RichText::new(trunc(mshow, 28)).size(11.0).color(col.ink).monospace())
                                 .on_hover_text(mshow);
-                            let ms = jint(c, "ms");
-                            ui.label(RichText::new(format!("{} ms", group_num(ms))).size(11.0).color(pt::a(col.muted, 0.92)).monospace());
+                            // v0.2.675：耗时缺失 / null / 非数值显示「— ms」，不再伪装成「0 ms」；数值耗时文案不变。
+                            ui.label(RichText::new(v675_usage_recent_ms(c)).size(11.0).color(pt::a(col.muted, 0.92)).monospace());
                             let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                             pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                             row_end(ui);
@@ -14644,6 +14646,70 @@ pub fn v674_usage_recent_sub(loaded: bool, n: usize) -> String {
         }
     } else {
         format!("最近 {} 条（按时间倒序）", n.min(6))
+    }
+}
+
+/// v0.2.675：「签到与使用统计」卡五枚 KPI 的来源副标题（纯逻辑）——
+/// 直接字段命中时沿用旧版文案；仅在真正回退到备用字段 / 签到快照或字段全缺失时改标实际来源，
+/// 避免 `usage_today` 存在但目标字段为 null / 缺失时仍误称来自 `usage_today.points_balance` 等。
+/// 顺序：当前积分 / 今日消耗积分 / 今日调用次数 / 今日是否签到 / 今日签到所得积分。
+pub fn v675_usage_kpi_subs(ut: &Value, ck: &Value) -> [&'static str; 5] {
+    let has_ut = !ut.is_null();
+    let has_ck = !ck.is_null();
+    let bal = if v669_present(ut, "points_balance") {
+        "usage_today.points_balance"
+    } else if v669_present(ut, "balance") {
+        "usage_today.balance"
+    } else if has_ck {
+        "回退签到快照余额"
+    } else if has_ut {
+        "缺失字段按 0 显示"
+    } else {
+        "回退签到快照余额"
+    };
+    let calls = if v669_present(ut, "calls_today") {
+        "usage_today.calls_today"
+    } else if v669_present(ut, "calls") {
+        "usage_today.calls"
+    } else if has_ck {
+        "调用缓存今日调用"
+    } else if has_ut {
+        "缺失字段按 0 显示"
+    } else {
+        "调用缓存今日调用"
+    };
+    let checked = if v669_present(ut, "checked_in_today") {
+        "usage_today.checked_in_today"
+    } else if v669_present(ut, "checkin_ok_today") || v669_present(ut, "checkin_ran_today") {
+        "usage_today.checkin_ok_today / checkin_ran_today"
+    } else if has_ck {
+        "签到快照回退"
+    } else if has_ut {
+        "缺失字段按 0 显示"
+    } else {
+        "签到快照回退"
+    };
+    let today = if v669_present(ut, "points_today") || v669_present(ut, "today_in") {
+        "usage_today.points_today / today_in"
+    } else if has_ck {
+        "签到快照 today_in"
+    } else if has_ut {
+        "缺失字段按 0 显示"
+    } else {
+        "usage_today.points_today / today_in"
+    };
+    [bal, "缺失字段按 0 显示", calls, checked, today]
+}
+
+/// v0.2.675：「签到与使用统计」卡调用历史耗时文本（纯逻辑）——
+/// `ms` 字段存在且为数值时沿用旧版 `format!("{} ms", group_num(ms))` 逐字一致（0 → 「0 ms」）；
+/// 缺失 / null / 非数值时显示「— ms」，不再把缺失耗时伪装成「0 ms」。
+pub fn v675_usage_recent_ms(row: &Value) -> String {
+    let numeric = matches!(row.get("ms"), Some(v) if !v.is_null() && v.as_f64().is_some());
+    if numeric {
+        format!("{} ms", group_num(jint(row, "ms")))
+    } else {
+        "— ms".to_string()
     }
 }
 
@@ -20026,5 +20092,101 @@ mod tests {
         assert_eq!(v674_usage_recent_sub(false, 6), "最近 6 条（按时间倒序）");
         assert_eq!(v674_usage_recent_sub(true, 99), "最近 6 条（按时间倒序）");
         assert_eq!(v674_usage_recent_sub(false, 99), "最近 6 条（按时间倒序）");
+    }
+
+    #[test]
+    fn v675_usage_kpi_subs_and_recent_ms_fallback() {
+        use super::{v675_usage_kpi_subs, v675_usage_recent_ms};
+        use serde_json::json;
+
+        // 1) KPI 来源副标题：直接字段命中与旧版逐字一致。
+        let ut_full = json!({
+            "points_balance": 12.5,
+            "calls_today": 7,
+            "checked_in_today": true,
+            "points_today": 1.25
+        });
+        let ck = json!({"normal_balance": 3.0, "big_balance": 4.0, "today_in": 1.25});
+        assert_eq!(
+            v675_usage_kpi_subs(&ut_full, &ck),
+            [
+                "usage_today.points_balance",
+                "缺失字段按 0 显示",
+                "usage_today.calls_today",
+                "usage_today.checked_in_today",
+                "usage_today.points_today / today_in",
+            ]
+        );
+
+        // 2) usage_today 存在但目标字段缺失：副标题改标实际回退字段，不误称旧字段。
+        let ut_alt = json!({
+            "balance": 9.0,
+            "calls": 4,
+            "checkin_ok_today": 1,
+            "today_in": 2.5
+        });
+        assert_eq!(
+            v675_usage_kpi_subs(&ut_alt, &ck),
+            [
+                "usage_today.balance",
+                "缺失字段按 0 显示",
+                "usage_today.calls",
+                "usage_today.checkin_ok_today / checkin_ran_today",
+                "usage_today.points_today / today_in",
+            ]
+        );
+        // null 字段按 v669_present 口径继续回退到下一来源。
+        let ut_null_fields = json!({"points_balance": null, "balance": 1.0, "calls_today": null, "calls": 2});
+        let subs_null = v675_usage_kpi_subs(&ut_null_fields, &ck);
+        assert_eq!(subs_null[0], "usage_today.balance");
+        assert_eq!(subs_null[2], "usage_today.calls");
+        assert_eq!(subs_null[3], "签到快照回退");
+        assert_eq!(subs_null[4], "签到快照 today_in");
+
+        // 3) usage_today 所有字段均缺失且签到快照已就绪：四项回退来源文案与旧版回退口径一致。
+        assert_eq!(
+            v675_usage_kpi_subs(&json!({}), &ck),
+            [
+                "回退签到快照余额",
+                "缺失字段按 0 显示",
+                "调用缓存今日调用",
+                "签到快照回退",
+                "签到快照 today_in",
+            ]
+        );
+        // 4) 加载中（usage_today 与签到快照均为 null）：保留旧版占位文案。
+        assert_eq!(
+            v675_usage_kpi_subs(&json!(null), &json!(null)),
+            [
+                "回退签到快照余额",
+                "缺失字段按 0 显示",
+                "调用缓存今日调用",
+                "签到快照回退",
+                "usage_today.points_today / today_in",
+            ]
+        );
+        // usage_today 存在但无任何可用字段且无签到快照：统一标缺失按 0。
+        assert_eq!(
+            v675_usage_kpi_subs(&json!({}), &json!(null)),
+            [
+                "缺失字段按 0 显示",
+                "缺失字段按 0 显示",
+                "缺失字段按 0 显示",
+                "缺失字段按 0 显示",
+                "缺失字段按 0 显示",
+            ]
+        );
+
+        // 5) 调用历史耗时：数值（含 0 / 负数 / 小数截断）沿用旧文案；缺失退化显示「— ms」。
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": 0})), "0 ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": 250})), "250 ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": 1234})), "1,234 ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": -5})), "-5 ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": 12.9})), "12 ms");
+        assert_eq!(v675_usage_recent_ms(&json!({})), "— ms");
+        assert_eq!(v675_usage_recent_ms(&json!(null)), "— ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": null})), "— ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": "250"})), "— ms");
+        assert_eq!(v675_usage_recent_ms(&json!({"ms": true})), "— ms");
     }
 }

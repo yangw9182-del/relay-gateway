@@ -886,9 +886,15 @@ pub fn topup_plan(
             }
         }
     }
+    // v0.2.675：配置里重复出现的同名新站只补一次（state.sites 是映射天然去重，
+    // 配置数组不会），避免同一站被排进多个补漏块重复请求上游。
+    let mut seen_cfg: BTreeSet<&str> = BTreeSet::new();
     for s in sites {
         let n = s.name.as_str();
         if n.is_empty() || state.sites.contains_key(n) || state.empty.contains(n) {
+            continue;
+        }
+        if !seen_cfg.insert(n) {
             continue;
         }
         if skip_names.contains(n) || blocked(n) {
@@ -4137,6 +4143,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---------- v0.2.675：topup_plan 配置重复站去重 ----------
+    #[test]
+    fn v675_topup_plan_dedupes_duplicate_config_sites() {
+        use super::topup_plan;
+        let today = "2027-01-02";
+        let now = 1_800_000_000u64;
+        let st = CheckinState::default();
+        let sites = vec![
+            CheckinSite {
+                name: "new_a".into(),
+                base_url: "https://a".into(),
+                ..Default::default()
+            },
+            CheckinSite {
+                name: "new_a".into(),
+                base_url: "https://a2".into(),
+                ..Default::default()
+            },
+            CheckinSite {
+                name: "new_b".into(),
+                base_url: "https://b".into(),
+                ..Default::default()
+            },
+            CheckinSite {
+                name: "new_a".into(),
+                base_url: "https://a3".into(),
+                ..Default::default()
+            },
+            CheckinSite {
+                name: "new_b".into(),
+                base_url: "https://b2".into(),
+                ..Default::default()
+            },
+        ];
+        let (names, partial) = topup_plan(&st, &sites, &SkipAux::default(), today, now);
+        // 配置里重复出现的同名新站只补一次，顺序按首次出现。
+        assert_eq!(names, vec!["new_a".to_string(), "new_b".to_string()]);
+        assert!(partial.is_empty());
     }
 }
 

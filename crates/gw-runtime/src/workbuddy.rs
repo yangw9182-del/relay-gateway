@@ -341,10 +341,11 @@ pub fn v666_wb_refresh_result(
     let fatal = matches!(code, Some(12153)) || status == 401 || status == 403 || fatal_msg;
     if !status_ok || business_bad || !err_field.is_empty() || fatal_msg {
         let tag = if fatal { "fatal" } else { "retryable" };
-        let detail = if !msg.is_empty() {
-            msg
+        // v0.2.675：错误详情统一裁剪到 240 字符，避免超长上游 message 写进账号状态。
+        let detail: String = if !msg.is_empty() {
+            msg.chars().take(240).collect()
         } else if !err_field.is_empty() {
-            err_field.to_string()
+            err_field.chars().take(240).collect()
         } else {
             v.to_string().chars().take(200).collect::<String>()
         };
@@ -359,10 +360,11 @@ pub fn v666_wb_refresh_result(
         } else {
             "retryable"
         };
-        let detail = if msg.is_empty() {
+        let detail: String = if msg.is_empty() {
             format!("缺少 accessToken: {}", v.to_string().chars().take(200).collect::<String>())
         } else {
-            msg
+            // v0.2.675：同错误裁剪口径（240 字符）。
+            msg.chars().take(240).collect()
         };
         return Err(format!(
             "WorkBuddy 刷新失败 ({status}, [{tag}], code={}): {detail}",
@@ -444,10 +446,11 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
     }
     let fatal = fatal_early || status == 401 || status == 403;
     let tag = if fatal { "fatal" } else { "retryable" };
-    let detail = if !msg.is_empty() {
-        msg
+    // v0.2.675：错误详情统一裁剪到 240 字符。
+    let detail: String = if !msg.is_empty() {
+        msg.chars().take(240).collect()
     } else if !err_field.is_empty() {
-        err_field.to_string()
+        err_field.chars().take(240).collect()
     } else if status_bad {
         format!("HTTP {status}")
     } else {
@@ -1627,5 +1630,27 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
         )
         .unwrap_err();
         assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
+    }
+
+    #[test]
+    fn v675_workbuddy_error_detail_clipped_in_refresh_and_poll() {
+        // 刷新失败：超长 message / error 字段裁剪到 240 字符以内，前缀与 code 仍保留。
+        let long = "m".repeat(2000);
+        let fatal_long = format!("invalid_grant {}", "f".repeat(2000));
+        let e = v666_wb_refresh_result(400, &json!({"code": 1001, "message": fatal_long})).unwrap_err();
+        assert!(e.contains("[fatal]") && e.contains("code=1001"), "e={e}");
+        assert!(e.chars().count() < 340, "len={}", e.chars().count());
+        let e = v666_wb_refresh_result(400, &json!({"error": long})).unwrap_err();
+        assert!(e.chars().count() < 340, "len={}", e.chars().count());
+        // 2xx 缺 token 且带超长 message：同样裁剪。
+        let e = v666_wb_refresh_result(200, &json!({"code": 0, "message": long})).unwrap_err();
+        assert!(e.contains("[retryable]"), "e={e}");
+        assert!(e.chars().count() < 340, "len={}", e.chars().count());
+        // 轮询失败：超长 message / error 字段同样裁剪。
+        let e = v666_wb_poll_error(200, &json!({"error": long})).unwrap();
+        assert!(e.contains("[retryable]") && e.contains("WorkBuddy token 轮询失败"), "e={e}");
+        assert!(e.chars().count() < 340, "len={}", e.chars().count());
+        let e = v666_wb_poll_error(400, &json!({"code": 1001, "message": long})).unwrap();
+        assert!(e.chars().count() < 340, "len={}", e.chars().count());
     }
 }

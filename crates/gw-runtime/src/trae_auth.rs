@@ -730,6 +730,21 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
         .as_deref()
         .is_some_and(|c| !matches!(c.to_ascii_lowercase().as_str(), "0" | "200" | "ok" | "success"));
     let status_bad = !(200..300).contains(&status);
+    // v0.2.675：显式业务错误信号 —— 顶层 error/error_description 非空，或 ResponseMetadata.Error
+    // 为非空对象/字符串（带 Message/Code/StandardCode）。即使 2xx 残留 token 也不能当成功。
+    let err_field_present = ["error", "error_description"].iter().any(|k| match v.get(*k) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        _ => false,
+    });
+    let err_obj_bad = err_obj.is_some_and(|e| {
+        e.as_str().is_some_and(|s| !s.trim().is_empty())
+            || e.get("Message").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || e.get("Code").is_some_and(|c| !c.is_null())
+            || e.get("StandardCode").is_some_and(|c| !c.is_null())
+    });
+    let business_err = err_field_present || err_obj_bad;
     let lower = msg.to_ascii_lowercase();
     let fatal_msg = [
         "refresh token invalid",
@@ -769,18 +784,22 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
         || fatal_msg
         || (!msg.is_empty() && !has_result_token)
         || (status_bad && !has_result_token)
-        || (err_obj.is_some() && !has_result_token);
-    if !explicit || (has_result_token && !code_bad && !std_bad && !status_bad && !fatal_msg) {
+        || (err_obj.is_some() && !has_result_token)
+        || business_err;
+    if !explicit
+        || (has_result_token && !code_bad && !std_bad && !status_bad && !fatal_msg && !business_err)
+    {
         return None;
     }
     let fatal_code = matches!(code.as_deref(), Some("20101")) || matches!(std_code.as_deref(), Some("20101"));
     // v0.2.666：5xx 归可重试（除非显式 20101 业务码）；2xx/4xx 业务错误按消息判定。
     let fatal = fatal_code || status == 401 || status == 403 || (status < 500 && fatal_msg);
     let tag = if fatal { "fatal" } else { "retryable" };
+    // v0.2.675：错误详情统一裁剪到 240 字符，避免把超长上游回包写进账号状态。
     let detail = if msg.is_empty() {
         v.to_string().chars().take(200).collect::<String>()
     } else {
-        msg
+        msg.chars().take(240).collect::<String>()
     };
     Some((
         fatal,
@@ -790,6 +809,19 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
             std_code.as_deref().unwrap_or("none")
         ),
     ))
+}
+
+/// v0.2.675：Trae ExchangeToken / refresh 收到非 JSON 响应时的结构化错误（纯函数）。
+/// 401/403 标 `[fatal]`（避免被当成可重试错误无限重试），其余（网络/5xx/HTML 错误页）标 `[retryable]`；
+/// 保留状态码与操作名，细节裁剪到 160 字符。
+pub fn v675_trae_non_json_error(status: u16, op: &str, err: &str) -> String {
+    let tag = if status == 401 || status == 403 {
+        "fatal"
+    } else {
+        "retryable"
+    };
+    let clipped: String = err.trim().chars().take(160).collect();
+    format!("{op} 响应非 JSON ({status}, [{tag}]): {clipped}")
 }
 
 /// v0.2.673：回调走 refreshToken 分支时选择最终 refresh_token（纯函数）。
@@ -893,7 +925,7 @@ pub async fn complete_trae_oauth_callback(
     let v: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Trae ExchangeToken 解析失败 ({status}, [retryable]): {e}"))?;
+        .map_err(|e| v675_trae_non_json_error(status, "Trae ExchangeToken", &e.to_string()))?;
     if let Some((_, err)) = v666_trae_response_error(status, &v) {
         return Err(err);
     }
@@ -953,8 +985,8 @@ pub async fn refresh_trae_token(
         let v: Value = match resp.json::<Value>().await {
             Ok(v) => v,
             Err(e) => {
-                let tag = if status == 401 || status == 403 { "fatal" } else { "retryable" };
-                last_err = format!("{url} 响应非 JSON ({status}, [{tag}]): {e}");
+                // v0.2.675：统一走结构化非 JSON 错误助手（401/403 fatal、细节裁剪）。
+                last_err = v675_trae_non_json_error(status, &url, &e.to_string());
                 continue;
             }
         };
@@ -4207,5 +4239,57 @@ mod tests {
         });
         let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
         assert!(!fatal && err.contains("[retryable]"), "{err}");
+    }
+
+    #[test]
+    fn v675_trae_response_error_2xx_token_with_business_error_and_non_json_fatal() {
+        // 2xx + token + 非致命显式 error 字段 / ResponseMetadata.Error 对象 -> 不能短路成成功。
+        for v in [
+            json!({"Result": {"Token": "stale"}, "error": "server_error"}),
+            json!({"Result": {"Token": "stale"}, "error": {"code": "temporarily_unavailable"}}),
+            json!({"Result": {"Token": "stale"}, "ResponseMetadata": {"Error": {"Message": "server busy"}}}),
+            json!({"Result": {"Token": "stale"}, "ResponseMetadata": {"Error": {"Code": "500", "Message": "busy"}}}),
+        ] {
+            let (fatal, err) =
+                v666_trae_response_error(200, &v).unwrap_or_else(|| panic!("must be error: {v}"));
+            assert!(!fatal && err.contains("[retryable]") && !err.contains("[fatal]"), "v={v} err={err}");
+        }
+        // 2xx + token + 显式致命 error 字段 -> fatal。
+        for v in [
+            json!({"Result": {"Token": "stale"}, "error": "invalid_grant"}),
+            json!({"Result": {"Token": "stale"}, "ResponseMetadata": {"Error": {"Message": "access_denied"}}}),
+        ] {
+            let (fatal, err) =
+                v666_trae_response_error(200, &v).unwrap_or_else(|| panic!("must be error: {v}"));
+            assert!(fatal && err.contains("[fatal]"), "v={v} err={err}");
+        }
+        // 正常 2xx + token + 普通 message（无 error 字段）仍为成功，不误伤。
+        assert!(v666_trae_response_error(
+            200,
+            &json!({"Result": {"Token": "tok"}, "message": "ok", "error": null})
+        )
+        .is_none());
+        assert!(v666_trae_response_error(
+            200,
+            &json!({"Result": {"Token": "tok"}, "ResponseMetadata": {"Error": null, "StandardCode": "0"}})
+        )
+        .is_none());
+        // 超长错误消息裁剪到 240 字符以内。
+        let long_msg = format!("invalid_grant {}", "e".repeat(1000));
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "AUTH_FAILED", "Message": long_msg}}});
+        let (fatal, err) = v666_trae_response_error(400, &v).unwrap();
+        assert!(fatal && err.contains("[fatal]"), "err={err}");
+        assert!(err.chars().count() < 360, "len={}", err.chars().count());
+        // 非 JSON 响应：401/403 标 fatal，其余（网络/5xx/4xx）标 retryable，细节裁剪。
+        for st in [401u16, 403] {
+            let e = v675_trae_non_json_error(st, "Trae ExchangeToken", "unexpected EOF");
+            assert!(e.contains("[fatal]") && e.contains(&st.to_string()), "st={st} e={e}");
+            assert!(e.contains("Trae ExchangeToken") && e.contains("unexpected EOF"), "e={e}");
+        }
+        for st in [0u16, 400, 429, 500, 502] {
+            let e = v675_trae_non_json_error(st, "https://api.trae.com.cn/x", &"x".repeat(500));
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+            assert!(e.chars().count() < 260, "st={st} len={}", e.chars().count());
+        }
     }
 }

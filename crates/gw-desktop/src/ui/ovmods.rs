@@ -5397,14 +5397,12 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let narrow_d = body.width() < 230.0;
                 // v0.2.520：脚注成功率按 100 - fail_pct 推导，与同行的失败率互补为 100%，不改动 rate 本身（环形中心 / 读数条阈值仍用 rate）。
                 // v0.2.572：脚注成功率走纯函数 foot_rate_pct（常规有限输入逐位不变；非有限回落 0）。
-                let foot_rate = foot_rate_pct(fail_pct);
-                let seg_ok = if narrow_d { format!("成 {:.0}%", foot_rate) } else { format!("成功 {:.1}%", foot_rate) };
+                // v0.2.675：成功 / 失败占比成对格式化走纯函数 v675_foot_pct_pair —— .x5 边界（如 0.05%）不再出现
+                // 成功 100.0% + 失败 0.1% = 100.1% 的互补漂移，保证两行显示值恒和为 100.0%；常规值逐字不变。
+                let (foot_ok_s, foot_fail_s) = v675_foot_pct_pair(fail_pct, narrow_d, false);
+                let seg_ok = if narrow_d { format!("成 {foot_ok_s}%") } else { format!("成功 {foot_ok_s}%") };
                 // v0.2.519：脚注失败率与读数条共用 fail_pct（已有 100 - rate 兜底，并对 0–100 夹紧）。
-                let seg_fail = if narrow_d {
-                    format!("败 {:.0}%", fail_pct)
-                } else {
-                    format!("失败 {:.1}%", fail_pct)
-                };
+                let seg_fail = if narrow_d { format!("败 {foot_fail_s}%") } else { format!("失败 {foot_fail_s}%") };
                 // 双色小信标 + 读数 + 总请求右对齐
                 let mut x = body.min.x + 4.0;
                 let cyf = fy;
@@ -5864,11 +5862,13 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
                 let narrow_foot = body.width() < 300.0;
                 // v0.2.520：脚注成功率按 100 - fail_pct 推导，与失败率互补为 100%（旧后端 success_pct / error_pct 不同源时不再自相矛盾）。
                 // v0.2.572：脚注成功率走纯函数 foot_rate_pct（常规有限输入逐位不变；非有限回落 0）。
-                let foot_rate = foot_rate_pct(fail_pct);
+                // v0.2.675：成功率 / 失败率成对读数走纯函数 v675_foot_pct_pair（失败率沿用 fmt_pct_auto 省末尾 .0 口径），
+                // .x5 边界不再出现两行相加 100.1% / 99.9% 的互补漂移；常规值逐字不变。
+                let (foot_ok_s, foot_fail_s) = v675_foot_pct_pair(fail_pct, false, true);
                 let full_left = if narrow_foot {
-                    format!("成功率 {foot_rate:.1}% · 共 {} 次", fmt_int(total as i64))
+                    format!("成功率 {foot_ok_s}% · 共 {} 次", fmt_int(total as i64))
                 } else {
-                    format!("成功率 {foot_rate:.1}% · 失败率 {} · 共 {} 次 · 活跃均值 {}/桶", ch::fmt_pct_auto(fail_pct), fmt_int(total as i64), fmt_compact(sum.peak_avg))
+                    format!("成功率 {foot_ok_s}% · 失败率 {foot_fail_s}% · 共 {} 次 · 活跃均值 {}/桶", fmt_int(total as i64), fmt_compact(sum.peak_avg))
                 };
                 // v0.2.526：极窄卡（宽 < 最新点宽 + 50px）下旧式 `max(40.0)` 下限会让左侧脚注与右对齐「最新点」叠字；
                 // 空间不足时放弃右侧最新点，左侧文案独占整行（常规宽度照常双列显示）。
@@ -15796,5 +15796,83 @@ mod v674_tests {
         assert_eq!(v674_detail_pct_pair(1.0, 2.0, 3.0), ("33.3".to_string(), "66.7".to_string()));
         assert_eq!(v674_detail_pct_pair(200.0, 0.0, 100.0), ("100.0".to_string(), "0.0".to_string()));
         assert_eq!(v674_detail_pct_pair(0.0, 200.0, 100.0), ("0.0".to_string(), "100.0".to_string()));
+    }
+}
+
+/// v0.2.675：traffic 脚注成功 / 失败占比成对读数（纯逻辑）—— 沿用既有格式（narrow 整数百分比、auto_fail 走 fmt_pct_auto 省末尾 .0）；
+/// 常规取值与旧内联逐字一致；当 fail_pct 为 [0, 100] 内有限值但两行独立舍入后的显示值不再相加为 100%
+/// （如 fail_pct = 0.05：成功 100.0% + 失败 0.1% = 100.1%；1.15：98.8% + 1.1% = 99.9%），
+/// 失败行改用 100 − 已显示成功值按同口径重排，保证两行显示恒互补为 100.0%；
+/// fail_pct 非有限或越界时保持旧式逐字输出（不做互补修正）。
+/// 调用点：traffic 环形脚注 seg_ok / seg_fail 与折线宽脚注 full_left；测试：v675_foot_pct_pair_complements_100。
+pub fn v675_foot_pct_pair(fail_pct: f64, narrow: bool, auto_fail: bool) -> (String, String) {
+    let ok_raw = foot_rate_pct(fail_pct);
+    let ok_s = if narrow { format!("{ok_raw:.0}") } else { format!("{ok_raw:.1}") };
+    let fail_s = if auto_fail {
+        ch::fmt_pct_auto(fail_pct).trim_end_matches('%').to_string()
+    } else if narrow {
+        format!("{fail_pct:.0}")
+    } else {
+        format!("{fail_pct:.1}")
+    };
+    if !fail_pct.is_finite() || !(0.0..=100.0).contains(&fail_pct) {
+        return (ok_s, fail_s);
+    }
+    let ok_v: f64 = ok_s.parse().unwrap_or(0.0);
+    let fail_v: f64 = fail_s.parse().unwrap_or(0.0);
+    if (ok_v + fail_v - 100.0).abs() <= 1e-9 {
+        return (ok_s, fail_s);
+    }
+    let fix_v = 100.0 - ok_v;
+    let fixed = if auto_fail {
+        ch::fmt_pct_auto(fix_v).trim_end_matches('%').to_string()
+    } else if narrow {
+        format!("{fix_v:.0}")
+    } else {
+        format!("{fix_v:.1}")
+    };
+    (ok_s, fixed)
+}
+
+#[cfg(test)]
+mod v675_tests {
+    use super::*;
+
+    #[test]
+    fn v675_foot_pct_pair_complements_100() {
+        // 常规值逐字不变（环形宽 / 环形窄 / 折线宽 auto_fail 三种口径）。
+        assert_eq!(v675_foot_pct_pair(30.0, false, false), ("70.0".to_string(), "30.0".to_string()));
+        assert_eq!(v675_foot_pct_pair(30.0, true, false), ("70".to_string(), "30".to_string()));
+        assert_eq!(v675_foot_pct_pair(30.0, false, true), ("70.0".to_string(), "30".to_string()));
+        assert_eq!(v675_foot_pct_pair(0.0, false, false), ("100.0".to_string(), "0.0".to_string()));
+        assert_eq!(v675_foot_pct_pair(100.0, false, false), ("0.0".to_string(), "100.0".to_string()));
+        // .x5 边界：旧式独立舍入 0.05 → 成功 100.0 + 失败 0.1 = 100.1；成对后失败行归 0.0。
+        assert_eq!(v675_foot_pct_pair(0.05, false, false), ("100.0".to_string(), "0.0".to_string()));
+        assert_eq!(v675_foot_pct_pair(1.15, false, false), ("98.8".to_string(), "1.2".to_string()));
+        assert_eq!(format!("{:.1}", 100.0 - 1.15), "98.8");
+        assert_eq!(format!("{:.1}", 1.15), "1.1");
+        // 折线宽脚注 auto_fail 口径同样修正（100 − 100.0 = 0 走 fmt_pct_auto 的整数省略）。
+        assert_eq!(v675_foot_pct_pair(0.05, false, true), ("100.0".to_string(), "0".to_string()));
+        assert_eq!(v675_foot_pct_pair(1.15, false, true), ("98.8".to_string(), "1.2".to_string()));
+        // 常规非 .x5 但失败值接近整数时仍是 fmt_pct_auto 原格式。
+        assert_eq!(v675_foot_pct_pair(33.0, false, true), ("67.0".to_string(), "33".to_string()));
+        // 全 0.01% 网格扫描：两行显示值恒和为 100.0（宽 / 窄 / auto_fail 三口径）。
+        for k in 0..=10000i32 {
+            let e = k as f64 / 100.0;
+            for &(narrow, auto_fail) in &[(false, false), (true, false), (false, true)] {
+                let (a, b) = v675_foot_pct_pair(e, narrow, auto_fail);
+                let s: f64 = a.parse::<f64>().unwrap() + b.parse::<f64>().unwrap();
+                assert!((s - 100.0).abs() < 1e-6, "e={e} narrow={narrow} auto={auto_fail}: {a} + {b}");
+            }
+        }
+        // 退化 / 越界：保持旧式逐字输出（不越界改写）。
+        let (a, b) = v675_foot_pct_pair(f64::NAN, false, false);
+        assert_eq!((a.as_str(), b.as_str()), ("0.0", "NaN"));
+        let (a, b) = v675_foot_pct_pair(f64::NAN, false, true);
+        assert_eq!((a.as_str(), b.as_str()), ("0.0", "0"));
+        let (a, b) = v675_foot_pct_pair(120.0, false, false);
+        assert_eq!((a.as_str(), b.as_str()), ("0.0", "120.0"));
+        let (a, b) = v675_foot_pct_pair(-5.0, false, false);
+        assert_eq!((a.as_str(), b.as_str()), ("100.0", "-5.0"));
     }
 }

@@ -96,6 +96,12 @@ fn ov_should_clear_post_pending(need_calls: bool, write_inflight: bool) -> bool 
     !need_calls && !write_inflight
 }
 
+/// v0.2.675：写操作仍在途时刷新按钮已投递的 `ov_calls` GET 可能是写完成前的旧快照；
+/// 即使本次强制请求成功发出也要重新记上待补刷标记，等写操作完成后再补拉一次最新流水。
+fn ov_force_requeues_during_write(force_issued: bool, write_inflight: bool) -> bool {
+    force_issued && write_inflight
+}
+
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
 fn ov_stats_has_calls(stats: &Value) -> bool {
     stats.get("calls").map_or(false, Value::is_array)
@@ -1342,7 +1348,11 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             post_pending = true;
         }
         // v0.2.672：写已完成且刷新按钮已投递新的 ov_calls GET 时，该请求即覆盖待补刷，清除标记避免重复拉取。
-        if ov_force_covers_post_pending(force_calls_issued, write_inflight) {
+        // v0.2.675：写操作仍在途时刚发出的 ov_calls GET 可能是写前快照，改为保留 / 置位待补刷标记，
+        // 写完成后由下方补刷逻辑再强制拉取一次，避免刷新点击被写前旧结果覆盖后不再更新。
+        if ov_force_requeues_during_write(force_calls_issued, write_inflight) {
+            post_pending = true;
+        } else if ov_force_covers_post_pending(force_calls_issued, write_inflight) {
             post_pending = false;
         }
     }
@@ -1916,6 +1926,43 @@ mod tests {
         let ready = ov_should_refresh_calls_after_post(pending_after_removed, true, true, false);
         assert!(ov_should_issue_calls_refresh(ready, false));
         // 若写完成后卡片仍未勾回，则清除标记，之后勾回走常规 TTL 轮询即可。
+        assert!(ov_should_clear_post_pending(false, false));
+        assert!(ov_should_poll_calls(true, true, false));
+    }
+
+    #[test]
+    fn v675_ov_force_during_write_requeues_post_refresh() {
+        // v0.2.675：写操作仍在途时刷新按钮投递了 GET → 视为可能过期，重新记待补刷。
+        let issued = ov_should_force_calls(true, true, false);
+        assert!(issued);
+        assert!(ov_force_requeues_during_write(issued, true));
+        // 写已清空时不需要二次补刷，直接由本次 GET 覆盖（原有语义不变）。
+        assert!(!ov_force_requeues_during_write(issued, false));
+        assert!(ov_force_covers_post_pending(issued, false));
+        // 本次未能投递（隐藏 / 最小化 / 已有在途 / 无消费模块）时不适用「已发出再补刷」，交给延后逻辑。
+        assert!(!ov_force_requeues_during_write(false, true));
+        assert!(!ov_force_requeues_during_write(false, false));
+        // 端到端：写中刷新已发出 → 标记保留；写完成后等旧 GET 返回（若仍在途继续等），
+        // 无在途时立即补拉一次并清除标记。
+        let requeued = ov_force_requeues_during_write(issued, true);
+        assert!(requeued);
+        assert!(!ov_should_issue_calls_refresh(
+            ov_should_refresh_calls_after_post(requeued, true, true, true),
+            false
+        ));
+        let ready = ov_should_refresh_calls_after_post(requeued, true, true, false);
+        assert!(ready);
+        assert!(!ov_should_issue_calls_refresh(ready, true));
+        assert!(ov_should_issue_calls_refresh(ready, false));
+        // 待补刷期间常规轮询继续让位，避免与补拉重复。
+        assert!(!ov_should_poll_calls(true, true, requeued));
+        // 隐藏 / 最小化时补拉不穿透空闲零轮询，标记保留到恢复可见后再补。
+        assert!(!ov_should_issue_calls_refresh(
+            ov_should_refresh_calls_after_post(requeued, true, false, false),
+            false
+        ));
+        assert!(!ov_should_clear_post_pending(true, false));
+        // 写完成后卡片已被移除且无写操作在途：清除标记，之后勾回走常规轮询。
         assert!(ov_should_clear_post_pending(false, false));
         assert!(ov_should_poll_calls(true, true, false));
     }

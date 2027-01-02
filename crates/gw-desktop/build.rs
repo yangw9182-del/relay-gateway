@@ -55,6 +55,9 @@ fn arch_dir_for_machine(machine: &str) -> Option<&'static str> {
         "x86_64" | "x64" | "amd64" => Some("x64"),
         "i686" | "i586" | "i386" | "x86" => Some("x86"),
         "aarch64" | "arm64" => Some("arm64"),
+        // v0.2.675：32 位 ARM 宿主 / 目标（arm / thumbv7a 等）映射到 Windows SDK 的 arm 工具目录，
+        // 旧版漏映射会导致 ARM32 环境下宿主架构候选被跳过、回退到无法运行的 x64 / x86 rc.exe。
+        "arm" | "armv7" | "armv7a" | "thumbv7a" => Some("arm"),
         _ => None,
     }
 }
@@ -225,17 +228,25 @@ fn find_rc() -> Option<PathBuf> {
     None
 }
 
+/// v0.2.675：构建脚本需要监听的环境变量 —— 在原有 rc.exe / SDK 路径变量之外补齐宿主与目标三元组，
+/// 交叉编译或切换工具链后不会复用上一次的 rc.exe 架构选择结果。
+const RERUN_ENV_KEYS: &[&str] = &[
+    "RC_EXE",
+    "WindowsSdkDir",
+    "WindowsSdkVerBinPath",
+    "WindowsSDKVersion",
+    "ProgramFiles(x86)",
+    "ProgramFiles",
+    "HOST",
+    "CARGO_CFG_TARGET_ARCH",
+    "CARGO_CFG_TARGET_OS",
+    "CARGO_CFG_TARGET_ENV",
+];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icons/icon.ico");
-    println!("cargo:rerun-if-env-changed=RC_EXE");
-    for key in [
-        "WindowsSdkDir",
-        "WindowsSdkVerBinPath",
-        "WindowsSDKVersion",
-        "ProgramFiles(x86)",
-        "ProgramFiles",
-    ] {
+    for key in RERUN_ENV_KEYS {
         println!("cargo:rerun-if-env-changed={key}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -382,5 +393,53 @@ mod tests {
             version_sort_key(pinned_sdk_version("10.0.22621.0\\").unwrap()),
             Some(vec![10, 0, 22621, 0])
         );
+    }
+
+    #[test]
+    fn v675_arm32_machine_maps_to_sdk_arm_dir_and_env_rerun_list() {
+        // v0.2.675：ARM32 宿主 / 目标的常见三元组写法都映射到 SDK 的 arm 工具目录。
+        for name in ["arm", "armv7", "armv7a", "thumbv7a", "ARM", " armv7 "] {
+            assert_eq!(arch_dir_for_machine(name), Some("arm"), "{name}");
+        }
+        // ARM32 宿主优先选 arm，再回退目标架构与通用目录；ARM64 宿主编 ARM32 目标时先 arm64 再 arm。
+        assert_eq!(
+            rc_arch_candidates("arm-pc-windows-msvc", "arm"),
+            vec!["arm", "x64", "x86"]
+        );
+        assert_eq!(
+            rc_arch_candidates("thumbv7a-pc-windows-msvc", "armv7"),
+            vec!["arm", "x64", "x86"]
+        );
+        assert_eq!(
+            rc_arch_candidates("aarch64-pc-windows-msvc", "arm"),
+            vec!["arm64", "arm", "x64", "x86"]
+        );
+        // 无法识别的机器名仍返回 None，不影响既有回退语义。
+        assert_eq!(arch_dir_for_machine("mips64"), None);
+        assert_eq!(arch_dir_for_machine(""), None);
+
+        // 环境变量监听清单：保留全部既有 SDK 变量，补齐宿主 / 目标三元组，且不允许重复项。
+        for key in [
+            "RC_EXE",
+            "WindowsSdkDir",
+            "WindowsSdkVerBinPath",
+            "WindowsSDKVersion",
+            "ProgramFiles(x86)",
+            "ProgramFiles",
+        ] {
+            assert!(RERUN_ENV_KEYS.contains(&key), "missing {key}");
+        }
+        for key in [
+            "HOST",
+            "CARGO_CFG_TARGET_ARCH",
+            "CARGO_CFG_TARGET_OS",
+            "CARGO_CFG_TARGET_ENV",
+        ] {
+            assert!(RERUN_ENV_KEYS.contains(&key), "missing {key}");
+        }
+        let mut uniq = RERUN_ENV_KEYS.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), RERUN_ENV_KEYS.len());
     }
 }

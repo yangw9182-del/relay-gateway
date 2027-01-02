@@ -3217,6 +3217,28 @@ pub(crate) fn v674_oauth_refresh_http_error(status: u16, op: &str, v: &Value) ->
     format!("{op} refresh 被拒绝 ({status}, [{tag}]): {clipped}")
 }
 
+/// v0.2.675：Codex / Google OAuth 刷新收到 2xx JSON 响应时的统一解析（纯函数）。
+/// - 响应带显式 `error` / `error_description` 字段（即使残留 access_token）时不当成功，
+///   复用 `v674_oauth_refresh_http_error` 的致命词分类：命中致命词 `[fatal]`，其余 `[retryable]`；
+/// - 缺少 access_token（缺失 / 空白 / 非字符串）时返回带 `[retryable]` 的结构化错误并裁剪正文；
+/// - 正常返回 trim 后的 access_token。
+pub(crate) fn v675_oauth_refresh_success_token(status: u16, op: &str, v: &Value) -> Result<String, String> {
+    let err_present = ["error", "error_description"].iter().any(|k| match v.get(*k) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        _ => false,
+    });
+    if err_present {
+        return Err(v674_oauth_refresh_http_error(status, op, v));
+    }
+    v673_pick_nonempty_str(v, "access_token").ok_or_else(|| {
+        let body = v.to_string();
+        let clipped: String = body.trim().chars().take(200).collect();
+        format!("{op} refresh 未返回 access_token ({status}, [retryable]): {clipped}")
+    })
+}
+
 /// Codex OAuth refresh_token 换新 access_token。
 async fn refresh_codex_token(
     client: &reqwest::Client,
@@ -3251,8 +3273,8 @@ async fn refresh_codex_token(
     if !status.is_success() {
         return Err(v674_oauth_refresh_http_error(status.as_u16(), "Codex", &v));
     }
-    acct.access_token = v673_pick_nonempty_str(&v, "access_token")
-        .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?;
+    // v0.2.675：2xx 带显式 error 字段或缺失 access_token 时统一结构化报错并裁剪正文。
+    acct.access_token = v675_oauth_refresh_success_token(status.as_u16(), "Codex", &v)?;
     // v0.2.673：空/空白 refresh_token 不覆盖已有值，避免把可用轮换令牌抹成空串。
     if let Some(nr) = v673_pick_nonempty_str(&v, "refresh_token") {
         acct.refresh_token = Some(nr);
@@ -3293,8 +3315,8 @@ async fn refresh_google_token(
     if !status.is_success() {
         return Err(v674_oauth_refresh_http_error(status.as_u16(), "Google", &v));
     }
-    acct.access_token = v673_pick_nonempty_str(&v, "access_token")
-        .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?;
+    // v0.2.675：同 Codex 分支，2xx 业务错误 / 缺 token 统一结构化分类。
+    acct.access_token = v675_oauth_refresh_success_token(status.as_u16(), "Google", &v)?;
     // v0.2.673：上游若轮换 refresh_token 则保留新值；缺失/空白时保持旧值。
     if let Some(nr) = v673_pick_nonempty_str(&v, "refresh_token") {
         acct.refresh_token = Some(nr);
@@ -6076,5 +6098,60 @@ mod tests {
         let big = json!({"error": "invalid_request", "detail": "x".repeat(1000)});
         let e = v674_oauth_refresh_http_error(400, "Codex", &big);
         assert!(e.chars().count() < 280, "len={}", e.chars().count());
+    }
+
+    #[test]
+    fn v675_oauth_refresh_success_token_handles_2xx_business_error_and_missing_token() {
+        // 正常 2xx：返回 trim 后的 access_token，error: null / "" 不误判。
+        assert_eq!(
+            v675_oauth_refresh_success_token(
+                200,
+                "Codex",
+                &json!({"access_token": "  at_new  ", "error": null, "error_description": ""})
+            )
+            .unwrap(),
+            "at_new"
+        );
+        assert_eq!(
+            v675_oauth_refresh_success_token(200, "Google", &json!({"access_token": "g_at", "error": ""}))
+                .unwrap(),
+            "g_at"
+        );
+        // 2xx 带残留 token 但显式致命 error 字段 -> [fatal]。
+        for (op, v) in [
+            ("Google", json!({"error": "invalid_grant", "access_token": "stale"})),
+            ("Codex", json!({"error": "access_denied", "access_token": "stale"})),
+            ("Google", json!({"error_description": "refresh_token expired", "access_token": "stale"})),
+        ] {
+            let e = v675_oauth_refresh_success_token(200, op, &v).unwrap_err();
+            assert!(e.contains("[fatal]"), "op={op} v={v} e={e}");
+            assert!(refresh_error_is_fatal(&e), "op={op} v={v} e={e}");
+            assert!(e.contains(op), "e={e}");
+        }
+        // 2xx 带残留 token 但非致命 error 字段 -> [retryable]，不当成功也不误标重登。
+        for v in [
+            json!({"error": "server_error", "access_token": "stale"}),
+            json!({"error": {"code": "temporarily_unavailable"}, "access_token": "stale"}),
+        ] {
+            let e = v675_oauth_refresh_success_token(200, "Codex", &v).unwrap_err();
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "v={v} e={e}");
+            assert!(!refresh_error_is_fatal(&e), "v={v} e={e}");
+        }
+        // 2xx 缺失 / 空白 / 非字符串 access_token -> 结构化 [retryable]，不再裸拼整段 JSON。
+        for v in [
+            json!({}),
+            json!({"access_token": ""}),
+            json!({"access_token": "   "}),
+            json!({"access_token": 123}),
+        ] {
+            let e = v675_oauth_refresh_success_token(200, "Google", &v).unwrap_err();
+            assert!(e.contains("[retryable]") && e.contains("未返回 access_token"), "v={v} e={e}");
+            assert!(!refresh_error_is_fatal(&e), "v={v} e={e}");
+            assert!(e.chars().count() < 260, "v={v} len={}", e.chars().count());
+        }
+        // 超长正文裁剪，错误文本长度受控。
+        let big = json!({"access_token": "", "padding": "x".repeat(2000)});
+        let e = v675_oauth_refresh_success_token(200, "Codex", &big).unwrap_err();
+        assert!(e.chars().count() < 260, "len={}", e.chars().count());
     }
 }

@@ -4207,25 +4207,60 @@ pub fn v671_calls_hm(ts: i64) -> String {
 /// 后端 `degraded` 为 u64 时间戳（0 = 未降级，非 0 = 最近一次拒绝写入 / 降级时刻），旧版 jf 会把时间戳
 /// 当作站数渲染成「降级 1700000000 站」。兼容旧版小整数站数（1..=9999 保留「降级 N 站」与旧提示文案）
 /// 与 bool；时间戳 / bool true 显示不带假站数的「降级」徽章。负数 / 0 / null / 缺失 / 非数值均视为未降级。
+/// v0.2.675：整数先按 u64 / i64 原值判定并格式化，避免经 f64 丢精度（超过 2^53 的时间戳不再显示成四舍五入值）。
 pub fn v674_ck_degraded_badge(ck: &Value) -> Option<(String, String)> {
+    let generic = || {
+        (
+            "降级".to_string(),
+            "签到状态写入触发降级保护：本次签到未能按常规路径完成，已使用备用方案".to_string(),
+        )
+    };
     match ck.get("degraded") {
-        Some(Value::Bool(true)) => Some(("降级".to_string(), "签到状态写入触发降级保护：本次签到未能按常规路径完成，已使用备用方案".to_string())),
+        Some(Value::Bool(true)) => Some(generic()),
         Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 {
+                    return None;
+                }
+                return Some(v675_ck_degraded_badge_num(u));
+            }
+            if let Some(i) = n.as_i64() {
+                if i <= 0 {
+                    return None;
+                }
+                return Some(v675_ck_degraded_badge_num(i as u64));
+            }
             let f = n.as_f64()?;
             if !f.is_finite() || f <= 0.0 {
                 return None;
             }
             if f.fract() == 0.0 && f <= 9999.0 {
-                let cnt = f as i64;
-                Some((format!("降级 {} 站", cnt), format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", cnt)))
-            } else if f.fract() == 0.0 {
-                let ts = format!("{:.0}", f);
-                Some(("降级".to_string(), format!("签到状态写入触发降级保护（最近降级时间戳 {}）：本次签到未能按常规路径完成，已使用备用方案", ts)))
-            } else {
-                Some(("降级".to_string(), "签到状态写入触发降级保护：本次签到未能按常规路径完成，已使用备用方案".to_string()))
+                return Some(v675_ck_degraded_badge_num(f as u64));
             }
+            if f.fract() == 0.0 {
+                return Some((
+                    "降级".to_string(),
+                    format!("签到状态写入触发降级保护（最近降级时间戳 {:.0}）：本次签到未能按常规路径完成，已使用备用方案", f),
+                ));
+            }
+            Some(generic())
         }
         _ => None,
+    }
+}
+
+/// v0.2.675：降级整数原值 → (徽章文案, 悬停提示)。1..=9999 按旧版站数兼容；其余正整数按原始时间戳展示。
+fn v675_ck_degraded_badge_num(n: u64) -> (String, String) {
+    if n <= 9999 {
+        (
+            format!("降级 {} 站", n),
+            format!("降级 {} 站：本次签到未能按常规路径完成，已使用备用方案", n),
+        )
+    } else {
+        (
+            "降级".to_string(),
+            format!("签到状态写入触发降级保护（最近降级时间戳 {}）：本次签到未能按常规路径完成，已使用备用方案", n),
+        )
     }
 }
 
@@ -9226,5 +9261,39 @@ mod tests {
         let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": true})).unwrap();
         assert_eq!(txt, "降级");
         assert!(tip.contains("降级保护"));
+    }
+
+    #[test]
+    fn v675_ck_degraded_badge_exact_integer_and_float_edges() {
+        use super::v674_ck_degraded_badge;
+        use serde_json::json;
+        // 超过 2^53 的整数时间戳必须保持精确十进制，不经 f64 四舍五入。
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 9_007_199_254_740_993u64})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(tip.contains("9007199254740993"));
+        assert!(!tip.contains("9007199254740992"));
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": u64::MAX})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(tip.contains("18446744073709551615"));
+        assert!(!tip.contains("18446744073709551616"));
+        // 边界：9999 仍按旧站数，10000 起按时间戳。
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 9999u64})).unwrap();
+        assert_eq!(txt, "降级 9999 站");
+        assert!(tip.starts_with("降级 9999 站："));
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 10000u64})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(tip.contains("最近降级时间戳 10000"));
+        // 浮点：整值小站数 / 整值时间戳保留旧行为，正小数走通用提示，负数与零视为未降级。
+        let (txt, _) = v674_ck_degraded_badge(&json!({"degraded": 2.0})).unwrap();
+        assert_eq!(txt, "降级 2 站");
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 10000.0})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(tip.contains("最近降级时间戳 10000"));
+        let (txt, tip) = v674_ck_degraded_badge(&json!({"degraded": 2.5})).unwrap();
+        assert_eq!(txt, "降级");
+        assert!(!txt.contains("站"));
+        assert!(!tip.contains("站"));
+        assert!(v674_ck_degraded_badge(&json!({"degraded": -0.5})).is_none());
+        assert!(v674_ck_degraded_badge(&json!({"degraded": 0.0})).is_none());
     }
 }

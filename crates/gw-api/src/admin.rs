@@ -4338,12 +4338,15 @@ fn v667_checkin_order_key<'a>(
 /// 本地日期 `today`。`parse_local_secs` 把本地 naive 时间按 UTC 计秒，直接与本地零点
 /// epoch 比较会在非 UTC 时区漏掉或混入跨日记录；这里改为日期前缀精确比较。
 fn v667_last_run_is_today(last_run: &str, today: &str) -> bool {
-    if today.is_empty() {
+    // v0.2.675：today 同样按 trim_day_input 归一（首尾空白/前导 BOM），与
+    // v670_checkin_day_is_today 的脏日期口径对齐；干净输入逐字节不变。
+    let t = gw_runtime::checkin::trim_day_input(today);
+    if t.is_empty() {
         return false;
     }
     // v0.2.669：与 checkin::parse_day_secs 同口径先 trim/剥 BOM，脏 last_run 不丢今天记录。
     let s = gw_runtime::checkin::trim_day_input(last_run);
-    s.get(..10) == Some(today)
+    s.get(..10) == Some(t)
 }
 
 /// v0.2.668：单站失败是否值得外层重试。
@@ -12876,6 +12879,23 @@ mod v661_tests {
         });
         targets.truncate(1);
         assert_eq!(targets[0].0.name, "普通小站");
+    }
+
+    // ---------- v0.2.675：v667_last_run_is_today 对脏 today 同样归一 ----------
+    #[test]
+    fn v675_last_run_is_today_normalizes_dirty_today() {
+        use super::v667_last_run_is_today;
+        // 脏 today（首尾空白 / 前导 BOM）归一后与干净日期同判。
+        assert!(v667_last_run_is_today("2027-01-02 09:00:00", " 2027-01-02 "));
+        assert!(v667_last_run_is_today(" 2027-01-02 09:00:00 ", "\u{feff}2027-01-02"));
+        assert!(v667_last_run_is_today("\u{feff}2027-01-02", " \u{feff}2027-01-02\r\n"));
+        assert!(v667_last_run_is_today("2027-01-02", " 2027-01-02\t"));
+        // 纯空白 / 纯 BOM today 仍判 false，不把空日期当成今天。
+        assert!(!v667_last_run_is_today("2027-01-02 09:00:00", ""));
+        assert!(!v667_last_run_is_today("2027-01-02 09:00:00", "   "));
+        assert!(!v667_last_run_is_today("2027-01-02 09:00:00", "\u{feff}"));
+        // 脏 today 但日期不同仍 false。
+        assert!(!v667_last_run_is_today("2027-01-02 09:00:00", " 2027-01-03 "));
     }
 
     // ---------- v0.2.666：豆包 login 粘贴 Cookie 导入字段解析与助手 ----------
