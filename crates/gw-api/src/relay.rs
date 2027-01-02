@@ -1122,6 +1122,56 @@ fn v676_unique_attempts(attempts: &[String], max: usize) -> String {
     out.join(" | ")
 }
 
+/// v0.2.677：终态错误拦截开关（默认开启）。设置 `GW_INTERCEPT_ERRORS=0/false/off/no`
+/// 可关闭终态脱敏，恢复旧版透传上游/选号详情的排障行为。
+fn v677_intercept_enabled_from(raw: Option<&str>) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "false" | "off" | "no") => false,
+        _ => true,
+    }
+}
+
+fn v677_intercept_enabled() -> bool {
+    let raw = std::env::var("GW_INTERCEPT_ERRORS").ok();
+    v677_intercept_enabled_from(raw.as_deref())
+}
+
+/// v0.2.677：对齐 8787 的终态错误拦截：对客户端只回网关中性文案与 429/401/402/422/503，
+/// 不再透传上游 429 原文、账号名、首字节超时或 picker 内部提示；内部日志与调用历史仍保留详情。
+fn v677_terminal_error(
+    kind: gw_core::ErrKind,
+    shown_attempts: usize,
+    model: &str,
+) -> (StatusCode, Option<u64>, String) {
+    match kind {
+        gw_core::ErrKind::Rate => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(5),
+            format!("上游限速（429）：本轮已尝试 {shown_attempts} 个账号，账号正在独立冷却中，请稍后重试（模型 {model}）"),
+        ),
+        gw_core::ErrKind::Auth => (
+            StatusCode::UNAUTHORIZED,
+            None,
+            format!("上游鉴权失败（401）：本轮已尝试 {shown_attempts} 个账号，请检查账号登录状态后重试（模型 {model}）"),
+        ),
+        gw_core::ErrKind::NoBalance => (
+            StatusCode::PAYMENT_REQUIRED,
+            None,
+            format!("上游余额不足（402）：本轮已尝试 {shown_attempts} 个账号，请检查额度或切换账号后重试（模型 {model}）"),
+        ),
+        gw_core::ErrKind::Refusal => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            None,
+            format!("上游拒绝处理该请求（422）：本轮已尝试 {shown_attempts} 个账号（模型 {model}）"),
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(2),
+            format!("上游服务暂不可用（503）：本轮已尝试 {shown_attempts} 个账号，请稍后重试（模型 {model}）"),
+        ),
+    }
+}
+
 fn v664_backfill_headers(origin: Option<(&str, &str)>) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if let Some((group, account)) = origin {
@@ -3146,7 +3196,7 @@ pub async fn relay_any(
         if !any_available {
             let suggestions = snap.suggest(&model, 6);
             let mut body = wire.error_body(
-                &format!("模型 {model} 在全池没有任何可用账号（未部署 / 全部冷却 / 全部被摘除）"),
+                &format!("模型 {model} 未在任何已配置分组部署，或分组已全部停用"),
                 "model_not_found",
             );
             if !suggestions.is_empty() && wire == Wire::Chat {
@@ -4666,14 +4716,21 @@ pub async fn relay_any(
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| v662_build_failed_response(wire));
         }
-        let status = match last_kind {
-            ErrKind::Rate => StatusCode::TOO_MANY_REQUESTS,
-            ErrKind::Auth => StatusCode::UNAUTHORIZED,
-            ErrKind::NoBalance => StatusCode::PAYMENT_REQUIRED,
-            // 内容安全拒答：请求本身合法，是内容被站方拦了。回 422 而不是 502，
-            // 免得客户端把它当成"网关挂了"去无脑重试整条链路。
-            ErrKind::Refusal => StatusCode::UNPROCESSABLE_ENTITY,
-            _ => StatusCode::BAD_GATEWAY,
+        let intercept = v677_intercept_enabled();
+        let (neutral_status, neutral_retry_after, neutral_msg) =
+            v677_terminal_error(last_kind, v610_attempts_shown(attempts.len()), &model);
+        let status = if intercept {
+            neutral_status
+        } else {
+            match last_kind {
+                ErrKind::Rate => StatusCode::TOO_MANY_REQUESTS,
+                ErrKind::Auth => StatusCode::UNAUTHORIZED,
+                ErrKind::NoBalance => StatusCode::PAYMENT_REQUIRED,
+                // 内容安全拒答：请求本身合法，是内容被站方拦了。回 422 而不是 502，
+                // 免得客户端把它当成"网关挂了"去无脑重试整条链路。
+                ErrKind::Refusal => StatusCode::UNPROCESSABLE_ENTITY,
+                _ => StatusCode::BAD_GATEWAY,
+            }
         };
         ctx.state.note_http_result(false);
         ctx.hist.record_final_fail(&ctxp.model);
@@ -4707,24 +4764,37 @@ pub async fn relay_any(
         // 拒绝说出来（`x-should-retry: false` + 按线协议改好的错误体），这一轮立刻结束，
         // 而不是让客户端照着 Retry-After 干等（Codex 真会睡满）。没有这种证据时走原来的
         // `wire_error`，响应体与头逐字节不变。
-        if let Some((wait, body)) = far {
-            let codex_header = headers
-                .keys()
-                .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-codex-"));
-            let now_unix = (gw_runtime::state::now_millis() / 1000) as i64;
-            let said = farreset::end_turn_said(shape, &body, wait, now_unix, codex_header);
-            tracing::warn!(
-                wait, wire = wire.as_str(), "远 429（额度耗尽）：按结束本轮的说法回，不再让客户端按 Retry-After 干等"
-            );
-            let mut b = Response::builder()
-                .status(status)
-                .header("content-type", "application/json");
-            for (k, v) in &said.headers {
-                b = b.header(*k, v);
+        if !intercept {
+            if let Some((wait, body)) = far {
+                let codex_header = headers
+                    .keys()
+                    .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-codex-"));
+                let now_unix = (gw_runtime::state::now_millis() / 1000) as i64;
+                let said = farreset::end_turn_said(shape, &body, wait, now_unix, codex_header);
+                tracing::warn!(
+                    wait,
+                    wire = wire.as_str(),
+                    "远 429（额度耗尽）：按结束本轮的说法回，不再让客户端按 Retry-After 干等"
+                );
+                let mut b = Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json");
+                for (k, v) in &said.headers {
+                    b = b.header(*k, v);
+                }
+                return b
+                    .body(Body::from(said.body))
+                    .unwrap_or_else(|_| v662_build_failed_response(wire));
             }
-            return b
-                .body(Body::from(said.body))
-                .unwrap_or_else(|_| v662_build_failed_response(wire));
+        }
+        if intercept {
+            let mut resp = wire_error(wire, status, last_kind.as_str(), neutral_msg);
+            if let Some(ra) = neutral_retry_after {
+                if let Ok(v) = axum::http::HeaderValue::from_str(&ra.to_string()) {
+                    resp.headers_mut().insert("retry-after", v);
+                }
+            }
+            return resp;
         }
         wire_error(
             wire,
@@ -9025,5 +9095,38 @@ mod tests {
         assert_eq!(v676_unique_attempts(&a, 6), "x | y | z");
         assert_eq!(v676_unique_attempts(&a, 2), "x | y");
         assert_eq!(v676_unique_attempts(&[], 6), "");
+    }
+
+    #[test]
+    fn v677_terminal_error_intercepts_upstream_and_toggle() {
+        use super::{
+            v677_intercept_enabled_from, v677_terminal_error,
+        };
+        use axum::http::StatusCode;
+        use gw_core::ErrKind;
+
+        assert!(v677_intercept_enabled_from(None));
+        assert!(v677_intercept_enabled_from(Some("1")));
+        assert!(!v677_intercept_enabled_from(Some("0")));
+        assert!(!v677_intercept_enabled_from(Some(" false ")));
+        assert!(!v677_intercept_enabled_from(Some("OFF")));
+        assert!(!v677_intercept_enabled_from(Some("no")));
+
+        let (st, ra, msg) = v677_terminal_error(ErrKind::Rate, 19, "deepseek-flash");
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(ra, Some(5));
+        assert!(msg.contains("429"));
+        assert!(msg.contains("19"));
+        assert!(msg.contains("deepseek-flash"));
+        assert!(!msg.contains("quota_exceeded_error"));
+        assert!(!msg.contains("全池"));
+        assert!(!msg.contains("sensenova"));
+
+        let (st, ra, _) = v677_terminal_error(ErrKind::Upstream, 3, "m");
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ra, Some(2));
+        assert_eq!(v677_terminal_error(ErrKind::Auth, 1, "m").0, StatusCode::UNAUTHORIZED);
+        assert_eq!(v677_terminal_error(ErrKind::NoBalance, 1, "m").0, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(v677_terminal_error(ErrKind::Refusal, 1, "m").0, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
