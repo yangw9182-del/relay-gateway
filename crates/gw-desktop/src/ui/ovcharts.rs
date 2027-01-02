@@ -1444,30 +1444,24 @@ impl SeriesSummary {
                 pct_of(out.fail, out.total)
             };
             out.peak = num("peak", out.peak);
-            out.peak_ts = s.get("peak_ts").and_then(|x| x.as_i64()).unwrap_or(out.peak_ts);
+            // v0.2.672：整数字段读取走 v672_json_*_integral —— 整数 JSON 逐位不变，整数形式的有限浮点（如 1800000060.0）同样归一采用，
+            // 不再被 as_i64 / as_u64 静默忽略而回落本地推算。
+            out.peak_ts = v672_json_i64_integral(s.get("peak_ts")).unwrap_or(out.peak_ts);
             out.max_fail = num("max_fail", out.max_fail);
             out.p95 = num("p95", out.p95);
             out.peak_avg = num("peak_avg", out.peak_avg);
             out.avg = num("avg", out.avg);
-            out.active_buckets = s
-                .get("active_buckets")
-                .and_then(|x| x.as_u64())
+            out.active_buckets = v672_json_u64_integral(s.get("active_buckets"))
                 .map(|v| v as usize)
                 .unwrap_or(out.active_buckets);
-            out.empty_buckets = s
-                .get("empty_buckets")
-                .and_then(|x| x.as_u64())
+            out.empty_buckets = v672_json_u64_integral(s.get("empty_buckets"))
                 .map(|v| v as usize)
                 .unwrap_or(out.empty_buckets);
             // v0.2.510：ok_buckets / fail_buckets 为后端加性字段，缺失时保留本地推算值。
-            out.ok_buckets = s
-                .get("ok_buckets")
-                .and_then(|x| x.as_u64())
+            out.ok_buckets = v672_json_u64_integral(s.get("ok_buckets"))
                 .map(|v| v as usize)
                 .unwrap_or(out.ok_buckets);
-            out.fail_buckets = s
-                .get("fail_buckets")
-                .and_then(|x| x.as_u64())
+            out.fail_buckets = v672_json_u64_integral(s.get("fail_buckets"))
                 .map(|v| v as usize)
                 .unwrap_or(out.fail_buckets);
         }
@@ -15485,6 +15479,40 @@ pub fn v666_hover_dot_alpha(dark: bool, hovered: bool, narrow: bool) -> f32 {
     raw.clamp(0.0f32, 1.0f32)
 }
 
+/// v0.2.672：summary 整数字段读取（纯逻辑）—— JSON 整数直接采用；整数形式的有限浮点（如 1800000060.0）按精确整数区间
+/// [−2^53, 2^53] 归一为 i64（超出 2^53 的浮点无法精确表示整数时间戳）；非整数 / 非有限 / 非数值 / 越界一律 None 回落本地推算。
+/// 调用点：SeriesSummary::parse summary.peak_ts；测试：v672_summary_integral_floats_normalized。
+pub fn v672_json_i64_integral(v: Option<&Value>) -> Option<i64> {
+    let x = v?;
+    if let Some(i) = x.as_i64() {
+        return Some(i);
+    }
+    let f = x.as_f64()?;
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if f.is_finite() && f.fract() == 0.0 && f >= -MAX_EXACT && f <= MAX_EXACT {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+/// v0.2.672：summary 无符号整数字段读取（纯逻辑）—— JSON 整数直接采用；非负整数形式的有限浮点（≤ 2^53）归一为 u64；
+/// 负数 / 非整数 / 非有限 / 非数值 / 越界一律 None 回落本地推算。
+/// 调用点：SeriesSummary::parse summary.active_buckets / empty_buckets / ok_buckets / fail_buckets；测试：v672_summary_integral_floats_normalized。
+pub fn v672_json_u64_integral(v: Option<&Value>) -> Option<u64> {
+    let x = v?;
+    if let Some(u) = x.as_u64() {
+        return Some(u);
+    }
+    let f = x.as_f64()?;
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= MAX_EXACT {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod v666_tests {
     use super::{v666_hover_dot_alpha, v666_smooth_capacity, v666_summary_finite_or};
@@ -15666,5 +15694,57 @@ mod v670_tests {
         let root = json!({"summary": {"ok": 8.0, "fail": 2.0, "total": 0.0}});
         let s = SeriesSummary::parse(&root, &[0], &[1.0], &[0.0]);
         assert_eq!((s.success_pct, s.error_pct), (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod v672_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v672_summary_integral_floats_normalized() {
+        // 整数 JSON 逐位不变。
+        assert_eq!(v672_json_i64_integral(Some(&json!(1_800_000_060))), Some(1_800_000_060));
+        assert_eq!(v672_json_u64_integral(Some(&json!(3))), Some(3));
+        // 整数形式的有限浮点（JS / 其他序列化器常见输出）归一为整数。
+        assert_eq!(v672_json_i64_integral(Some(&json!(1_800_000_060.0))), Some(1_800_000_060));
+        assert_eq!(v672_json_u64_integral(Some(&json!(2.0))), Some(2));
+        // 非整数 / 负数 / 非有限 / 非数值一律 None。
+        for bad in [json!(1.5), json!("3"), json!(null), json!(true), json!([1]), json!({})] {
+            assert_eq!(v672_json_i64_integral(Some(&bad)), None);
+            assert_eq!(v672_json_u64_integral(Some(&bad)), None);
+        }
+        assert_eq!(v672_json_i64_integral(None), None);
+        assert_eq!(v672_json_u64_integral(None), None);
+        assert_eq!(v672_json_u64_integral(Some(&json!(-1.0))), None);
+        assert_eq!(v672_json_u64_integral(Some(&json!(-1))), None);
+        // 2^53 边界：恰好可精确表示接受，超出回落 None。
+        assert_eq!(v672_json_i64_integral(Some(&json!(9_007_199_254_740_992.0))), Some(9_007_199_254_740_992));
+        assert_eq!(v672_json_i64_integral(Some(&json!(9_007_199_254_740_994.0))), None);
+        // 确认旧式 as_i64 / as_u64 对整数形式浮点返回 None（修复非空转）。
+        assert_eq!(json!(1_800_000_060.0).as_i64(), None);
+        assert_eq!(json!(2.0).as_u64(), None);
+
+        // SeriesSummary::parse：summary.peak_ts 为整数形式浮点 1800000060.0 时仍按桶时间戳精确匹配峰值桶。
+        let ts = [1_800_000_000i64, 1_800_000_060, 1_800_000_120];
+        let ok = [1.0, 9.0, 2.0];
+        let fail = [0.0, 1.0, 0.0];
+        // summary 峰值桶指向第 0 桶（与本地最大桶第 1 桶不同），确认 peak_ts 归一实际生效而非回退本地最大桶。
+        let root = json!({"summary": {
+            "peak": 9.0,
+            "peak_ts": 1_800_000_000.0,
+            "active_buckets": 2.0,
+            "empty_buckets": 1.0,
+            "ok_buckets": 2.0,
+            "fail_buckets": 1.0
+        }});
+        let s = SeriesSummary::parse(&root, &ts, &ok, &fail);
+        assert_eq!(s.peak_ts, 1_800_000_000);
+        assert_eq!(s.peak_idx, Some(0));
+        // 本地推算为 (3, 0, 3, 1)，summary 浮点计数覆盖后为 (2, 1, 2, 1)。
+        assert_eq!((s.active_buckets, s.empty_buckets, s.ok_buckets, s.fail_buckets), (2, 1, 2, 1));
+        // 旧式 as_i64 对浮点返回 None → peak_ts 回落本地最大桶时间 1_800_000_060，确认修复非空转。
+        assert_ne!(s.peak_ts, 1_800_000_060);
     }
 }

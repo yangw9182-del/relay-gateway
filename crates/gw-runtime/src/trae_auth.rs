@@ -760,6 +760,14 @@ pub fn v666_trae_response_error(status: u16, v: &Value) -> Option<(bool, String)
         "已失效",
         "已过期",
         "已被撤销",
+        // v0.2.672：与 subscriptions.rs 致命词表补齐 unauthorized / 缺 refresh_token / 设备凭据。
+        "unauthorized",
+        "缺少 refresh_token",
+        "未携带 refresh_token",
+        "设备凭据",
+        "devicecredential",
+        "device_credential",
+        "device credential",
     ]
     .iter()
     .any(|n| lower.contains(n));
@@ -4098,6 +4106,35 @@ mod tests {
         // 5xx 仍优先归 retryable（除非显式 20101）。
         let v = json!({"ResponseMetadata": {"Error": {"Code": "500", "Message": "access_denied"}}});
         let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
+    }
+
+    #[test]
+    fn v672_trae_response_error_keywords_aligned_with_subscription_table() {
+        for msg in [
+            "unauthorized",
+            "缺少 refresh_token",
+            "未携带 refresh_token",
+            "缺少设备凭据",
+            "DeviceCredential missing",
+            "device_credential empty",
+            "device credential gone",
+            "refresh_token 已失效",
+            "刷新令牌已失效",
+        ] {
+            for st in [200u16, 400] {
+                let v = json!({"ResponseMetadata": {"Error": {"Code": "AUTH_FAILED", "Message": msg}}});
+                let (fatal, err) = v666_trae_response_error(st, &v).unwrap();
+                assert!(fatal && err.contains("[fatal]"), "st={st} msg={msg} err={err}");
+            }
+        }
+        // 5xx 仍优先 retryable（除非显式 20101 业务码）。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "500", "Message": "unauthorized"}}});
+        let (fatal, err) = v666_trae_response_error(502, &v).unwrap();
+        assert!(!fatal && err.contains("[retryable]"), "{err}");
+        // 非致命普通 4xx 文案不误判。
+        let v = json!({"ResponseMetadata": {"Error": {"Code": "400", "Message": "invalid_request"}}});
+        let (fatal, err) = v666_trae_response_error(400, &v).unwrap();
         assert!(!fatal && err.contains("[retryable]"), "{err}");
     }
 }

@@ -2595,18 +2595,13 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     let state = ctx.checkin_state.all();
     let today = gw_runtime::checkin::today_str();
     let sum = ctx.checkin_state.summary();
-    let mut normal_balance = 0.0_f64;
-    let mut big_balance = 0.0_f64;
-    let mut big_count = 0usize;
+    // v0.2.672：与 /api/checkin/usage 共用 v666_balance_totals，脏状态里的
+    // NaN/±Inf 余额不再污染 normal/big 汇总或误计 big_count。
+    let (normal_balance, big_balance, big_count, _) =
+        v666_balance_totals(state.sites.values().map(|v| (v.balance, v.today_in)));
     let mut recent: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
         let bal = v.balance.unwrap_or(0.0);
-        if bal > 500_000.0 {
-            big_balance += bal;
-            big_count += 1;
-        } else if bal > 0.0 {
-            normal_balance += bal;
-        }
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
         // v0.2.669：脏 last_run 先 trim/剥 BOM 再解析，避免掉出近期记录。
         let ts = parse_local_secs(gw_runtime::checkin::trim_day_input(v.last_run.as_str())).unwrap_or(0);
@@ -2877,6 +2872,8 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
     let calls = usage.get("calls").and_then(Value::as_u64).unwrap_or(0);
     let errors = usage.get("errors").and_then(Value::as_u64).unwrap_or(0);
     let cost = usage.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+    // v0.2.672：极端有限 cost 乘汇率溢出为非有限时回落 0.0，避免 JSON 输出 null。
+    let spend_cny = finite_usage_f64(cost * 7.2);
     let checked_in_today = sum.ran_today > 0 || sum.ok_today > 0;
     Json(json!({
         "ok": true,
@@ -2894,7 +2891,7 @@ pub async fn checkin_usage(State(ctx): State<Ctx>) -> Response {
             "cached_tokens": usage.get("cacheRead").cloned().unwrap_or(json!(0)),
             "spend_usd": cost,
             "cost": cost,
-            "spend_cny": cost * 7.2,
+            "spend_cny": spend_cny,
             // v0.2.666：前端 usage_stats_card 读取 points_spent / spend_points / used_points
             // 作为「今日消耗积分」；当前数据源只有费用口径（call_history/usage_ledger.cost_usd），
             // 三字段统一镜像该费用值（有限数、两位小数），无数据时为 0。
@@ -4472,6 +4469,11 @@ pub async fn run_checkin_limited(
             &cfg.sites,
         ))
     };
+    // v0.2.672：节拍器与间隔提升到重试循环可见，失败重试复用同一 qps 限速。
+    let mut throttle_retry: Option<
+        std::sync::Arc<tokio::sync::Mutex<tokio::time::Instant>>,
+    > = None;
+    let mut qps_interval_retry = std::time::Duration::from_millis(1);
     if dry {
         results = ctx.checkin.run(&targets, true, concurrency).await;
     } else if let Some(eng) = eng.as_ref() {
@@ -4488,6 +4490,9 @@ pub async fn run_checkin_limited(
             None
         };
         let qps_interval = std::time::Duration::from_millis(qps_ms.max(1));
+        // v0.2.672：重试轮复用同一节拍器，限速配置下失败重试也不得齐发绕过 qps。
+        throttle_retry = throttle.clone();
+        qps_interval_retry = qps_interval;
         // 惰性流：同时最多只构造/驱动 width 个站任务，避免 7000 个 future 一起占内存；
         // 站点在流的 map 里逐个 clone（原来先 `targets.clone()` 整份深拷贝一遍）。
         let eng_for_map = eng.clone();
@@ -4595,7 +4600,18 @@ pub async fn run_checkin_limited(
                         for site in chunk {
                             let eng = eng.clone();
                             let site = site.clone();
+                            let throttle = throttle_retry.clone();
+                            let qps_interval = qps_interval_retry;
                             batch.push(tokio::spawn(async move {
+                                // v0.2.672：重试发车同样经过共享节拍器。
+                                if let Some(th) = throttle {
+                                    let mut next = th.lock().await;
+                                    let now = tokio::time::Instant::now();
+                                    if *next > now {
+                                        tokio::time::sleep_until(*next).await;
+                                    }
+                                    *next = tokio::time::Instant::now() + qps_interval;
+                                }
                                 let uname = site.username.clone().unwrap_or_default();
                                 let pass = site.password.clone().unwrap_or_default();
                                 let r = eng.run_one(&site, &uname, &pass, true).await;

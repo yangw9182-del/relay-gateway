@@ -71,6 +71,18 @@ fn ov_should_issue_calls_refresh(refresh: bool, calls_inflight: bool) -> bool {
     refresh && !calls_inflight
 }
 
+/// v0.2.672：常规轮询是否应拉取 `ov_calls`。待补刷标记存在时由下方补刷逻辑统一强制拉取一次；
+/// 此前若先走常规 `want`（TTL 恰好过期），会让随后的补刷因「已有在途」再延后一帧并重复请求。
+fn ov_should_poll_calls(need_calls: bool, poll: bool, post_pending: bool) -> bool {
+    need_calls && poll && !post_pending
+}
+
+/// v0.2.672：刷新按钮在写完成后已成功投递新的 `ov_calls` GET 且没有写操作仍在途时，
+/// 该请求已覆盖待补刷需求，可清除标记避免响应返回后下一帧再重复强制拉取。
+fn ov_force_covers_post_pending(force_issued: bool, write_inflight: bool) -> bool {
+    force_issued && !write_inflight
+}
+
 /// v0.2.669：stats 载荷是否带有可用的 `calls` 数组（即使为空数组也算有效载荷）。
 fn ov_stats_has_calls(stats: &Value) -> bool {
     stats.get("calls").map_or(false, Value::is_array)
@@ -611,7 +623,8 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
     let ov_need_calls = ov_calls_wanted(app.dash.has("calls"), app.dash.has("failRank"));
     if ov_poll {
         app.want(OV_STATS_KEY, OV_STATS_PATH, ov_ttl);
-        if ov_need_calls {
+        // v0.2.672：待补刷期间跳过常规 ov_calls 轮询，避免 TTL 恰过期时先投递普通 GET 再被补刷逻辑重复拉取。
+        if ov_should_poll_calls(ov_need_calls, ov_poll, post_pending) {
             app.want(OV_CALLS_KEY, OV_CALLS_PATH, ov_ttl);
         }
     }
@@ -1291,6 +1304,12 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         // v0.2.666：附带 "ov_calls"（B 将 ov_calls 纳入 ui.rs::wants() 后，写操作完成会自动强刷首页调用流水；未纳入时 ui.rs 安全忽略）。
         app.api.post(path, body, Some(toast), vec!["stats", "series", "view", "ov_calls"]);
     }
+    // v0.2.670：写操作是否仍在途（含上一帧遗留与刚投递的写请求）；提前到刷新按钮前计算供补刷去重。
+    let write_inflight = app
+        .api
+        .inflight
+        .keys()
+        .any(|k| ov_is_write_inflight_key(k));
     if let Some(m) = out.new_min {
         app.series_min = m;
         app.fail_at.remove("series");
@@ -1300,17 +1319,20 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         app.force_all();
         // v0.2.666：刷新按钮同时强制重拉概览专属调用流水；若 ui.rs 的 wants 已纳入 ov_calls 则避免重复投递。
         // v0.2.669：隐藏 / 最小化时也不强制发请求。
-        if ov_should_force_calls(ov_need_calls, ov_poll, app.api.inflight.contains_key(OV_CALLS_KEY)) {
+        let force_calls_issued = ov_should_force_calls(
+            ov_need_calls,
+            ov_poll,
+            app.api.inflight.contains_key(OV_CALLS_KEY),
+        );
+        if force_calls_issued {
             app.fail_at.remove(OV_CALLS_KEY);
             app.api.get_force(OV_CALLS_KEY, OV_CALLS_PATH);
         }
+        // v0.2.672：写已完成且刷新按钮已投递新的 ov_calls GET 时，该请求即覆盖待补刷，清除标记避免重复拉取。
+        if ov_force_covers_post_pending(force_calls_issued, write_inflight) {
+            post_pending = false;
+        }
     }
-    // v0.2.670：写操作完成后的 ov_calls 补刷（隐藏 / 最小化时保留标记，恢复可见后再补拉）。
-    let write_inflight = app
-        .api
-        .inflight
-        .keys()
-        .any(|k| ov_is_write_inflight_key(k));
     // v0.2.671：已有 ov_calls GET 在飞时先保留待补刷标记，等该请求返回（worker 会唤醒重绘）再补拉。
     let calls_inflight = app.api.inflight.contains_key(OV_CALLS_KEY);
     if ov_should_issue_calls_refresh(
@@ -1797,5 +1819,43 @@ mod tests {
         assert!(!ov_should_issue_calls_refresh(writing, false));
         let no_need = ov_should_refresh_calls_after_post(true, false, true, false);
         assert!(!ov_should_issue_calls_refresh(no_need, false));
+    }
+
+    #[test]
+    fn v672_ov_pending_skips_regular_calls_poll() {
+        // v0.2.672：待补刷期间不发起常规 ov_calls 轮询，避免 TTL 恰好过期时先发普通 GET 再重复强制拉取。
+        assert!(!ov_should_poll_calls(true, true, true));
+        assert!(ov_should_poll_calls(true, true, false));
+        // 无消费模块 / 隐藏或最小化时始终不常规轮询。
+        assert!(!ov_should_poll_calls(false, true, false));
+        assert!(!ov_should_poll_calls(false, true, true));
+        assert!(!ov_should_poll_calls(true, false, false));
+        assert!(!ov_should_poll_calls(true, false, true));
+        assert!(!ov_should_poll_calls(false, false, false));
+        assert!(!ov_should_poll_calls(false, false, true));
+        // 恢复可见且写完成（无待补刷）后，常规轮询按 TTL 正常恢复。
+        assert!(ov_should_poll_calls(true, true, false));
+    }
+
+    #[test]
+    fn v672_ov_force_refresh_clears_pending_only_when_issued_and_idle() {
+        // v0.2.672：写已完成、刷新按钮成功投递新的 ov_calls GET → 覆盖待补刷，清除标记。
+        let issued = ov_should_force_calls(true, true, false);
+        assert!(issued);
+        assert!(ov_force_covers_post_pending(issued, false));
+        // 写操作仍在途：即使刷新按钮投递了 GET，也可能是写完成前的快照，保留待补刷标记。
+        assert!(!ov_force_covers_post_pending(issued, true));
+        // 刷新按钮未能投递（隐藏 / 最小化 / 已有在途 / 无消费模块）：保留待补刷标记。
+        assert!(!ov_force_covers_post_pending(false, false));
+        assert!(!ov_force_covers_post_pending(false, true));
+        let hidden = ov_should_force_calls(true, false, false);
+        assert!(!hidden);
+        assert!(!ov_force_covers_post_pending(hidden, false));
+        let busy = ov_should_force_calls(true, true, true);
+        assert!(!busy);
+        assert!(!ov_force_covers_post_pending(busy, false));
+        let no_need = ov_should_force_calls(false, true, false);
+        assert!(!no_need);
+        assert!(!ov_force_covers_post_pending(no_need, false));
     }
 }

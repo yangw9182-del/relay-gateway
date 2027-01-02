@@ -740,6 +740,13 @@ pub(crate) fn v668_qoder_refresh_error(status: u16, op: &str, detail: &str) -> S
         "已失效",
         "已过期",
         "已被撤销",
+        // v0.2.672：与 subscriptions.rs 设备凭据 / 缺 refresh_token 致命词对齐。
+        "设备凭据",
+        "devicecredential",
+        "device_credential",
+        "device credential",
+        "缺少 refresh_token",
+        "未携带 refresh_token",
     ]
     .iter()
     .any(|p| lower.contains(p));
@@ -847,6 +854,12 @@ fn f64_to_u64_sat(f: f64) -> u64 {
 
 /// 从 Qoder 令牌响应里解析过期时间（expires_at RFC3339 / 毫秒时间戳 / expires_in 秒）。
 fn qoder_exp_from(v: &Value) -> Option<u64> {
+    qoder_exp_from_at(v, qoder_now_unix())
+}
+
+/// v0.2.672：可注入 `now` 的解析版本，保证 `expires_in` 相对秒数与 `qoder_exp_valid`
+/// 使用同一个基准时钟（旧写法在单测/边界时刻下会与传入的 now 不一致）。
+fn qoder_exp_from_at(v: &Value, now: u64) -> Option<u64> {
     if let Some(e) = v.get("expires_at") {
         if let Some(raw) = e.as_str() {
             // v0.2.552：先 trim 再试 RFC3339 / 整数，避免带首尾空白的合法时间被丢弃。
@@ -863,15 +876,14 @@ fn qoder_exp_from(v: &Value) -> Option<u64> {
             return Some(if n > 10_000_000_000 { n / 1000 } else { n });
         }
     }
-    v.get("expires_in")
-        .and_then(|x| expires_in_unix(x, qoder_now_unix()))
+    v.get("expires_in").and_then(|x| expires_in_unix(x, now))
 }
 
 /// v0.2.671：只接受严格晚于 `now` 的绝对过期时间。
 /// 上游返回 `expires_at = 0` / 过去时间（或 `expires_in = 0`）时返回 None，
 /// 由调用方回落 3600s，避免登录/刷新完成后 token 立刻被判定临期而反复刷新。
 fn qoder_exp_valid(v: &Value, now: u64) -> Option<u64> {
-    qoder_exp_from(v).filter(|e| *e > now)
+    qoder_exp_from_at(v, now).filter(|e| *e > now)
 }
 
 /// v0.2.528：当前 Unix 秒（1970 前系统时钟不再 `as u64` 回卷成极大值）。
@@ -1253,11 +1265,9 @@ pub async fn codearts_exchange_code(
     let rt = find_first_str(&v, &["refresh_token"]);
     // v0.2.528：与 Qoder 同口径解析 expires_in（兼容字符串 / 浮点 / 毫秒，饱和防溢出）。
     // v0.2.666：上游缺 expires_in 时保守回落 3600s，确保登录完成后 expires_at 必定写入。
+    // v0.2.672：expires_in = 0 / 无效值同样回落 3600s，避免登录完成即被标记临期。
     let now = qoder_now_unix();
-    let exp = v
-        .get("expires_in")
-        .and_then(|e| expires_in_unix(e, now))
-        .unwrap_or_else(|| now.saturating_add(3600));
+    let exp = qoder_exp_valid(&v, now).unwrap_or_else(|| now.saturating_add(3600));
     let packed_tok = json!({"ak": ak, "sk": sk, "security_token": sec.unwrap_or_default()}).to_string();
     let label = find_first_str(&v, &["user_name", "user_id"]).unwrap_or_else(|| "CodeArts OAuth".into());
     Ok((packed_tok, rt, Some(exp), label))
@@ -3075,6 +3085,33 @@ mod qoder_err_tests {
         }
         for st in [0u16, 429, 500, 502] {
             let e = v668_qoder_refresh_error(st, "刷新", "unauthorized 已被撤销");
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+        }
+    }
+
+    #[test]
+    fn v672_qoder_exp_valid_uses_injected_now_and_codearts_keywords_aligned() {
+        let now = 1_700_000_000u64;
+        // expires_in 相对秒数以传入 now 为基准校验（旧实现内部取真实时钟）。
+        assert_eq!(qoder_exp_valid(&json!({"expires_in": 1800}), now), Some(now + 1800));
+        assert_eq!(qoder_exp_valid(&json!({"expires_in": " 60 "}), now), Some(now + 60));
+        // 0 / 负数 / 非数字视为无效，交调用方（Qoder/CodeArts）回落 3600s，不再写入 now 立即临期。
+        for v in [
+            json!({"expires_in": 0}),
+            json!({"expires_in": "0"}),
+            json!({"expires_in": -1}),
+            json!({"expires_in": "abc"}),
+            json!({"expires_in": null}),
+        ] {
+            assert_eq!(qoder_exp_valid(&v, now), None, "v={v}");
+        }
+        // 设备凭据 / 缺 refresh_token 致命词与 subscriptions 对齐；瞬态仍 retryable。
+        for body in ["设备凭据缺失", "DeviceCredential empty", "缺少 refresh_token", "未携带 refresh_token"] {
+            let e = v668_qoder_refresh_error(400, "刷新", body);
+            assert!(e.contains("[fatal]"), "body={body} e={e}");
+        }
+        for st in [0u16, 429, 502] {
+            let e = v668_qoder_refresh_error(st, "刷新", "设备凭据");
             assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
         }
     }

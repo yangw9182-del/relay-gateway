@@ -1307,7 +1307,10 @@ impl StateStore {
         for v in st.sites.values() {
             if same_day(v.day.as_str(), &today) {
                 out.ran_today += 1;
-                out.today_in += v.today_in;
+                // v0.2.672：外部脏状态里的非有限 today_in 不得污染今日入账汇总。
+                if v.today_in.is_finite() {
+                    out.today_in += v.today_in;
+                }
                 if v.ok {
                     out.ok_today += 1;
                 }
@@ -1322,7 +1325,9 @@ impl StateStore {
                 out.failing += 1;
             }
         }
-        out.today_in = (out.today_in * 100.0).round() / 100.0;
+        // v0.2.672：累加溢出为非有限时回落 0.0，避免 JSON 输出 null。
+        let rounded = (out.today_in * 100.0).round() / 100.0;
+        out.today_in = if rounded.is_finite() { rounded } else { 0.0 };
         drop(st);
         *self.summary.lock() = Some((now, out.clone()));
         out
@@ -4516,6 +4521,57 @@ mod v668_tests {
         write_login_why(&dir, &okst, "2026-12-20");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(v.get("s").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.672：summary 忽略脏状态里的非有限 today_in，避免汇总变 NaN/Inf ----
+    #[test]
+    fn v672_summary_ignores_non_finite_today_in() {
+        let dir = ck_tmp("v672sum");
+        let store = StateStore::open(dir.join("state.json"));
+        let day = today_str();
+        let mut st = CheckinState::default();
+        for (name, val) in [
+            ("nan", f64::NAN),
+            ("inf", f64::INFINITY),
+            ("neg_inf", f64::NEG_INFINITY),
+            ("ok", 12.345),
+        ] {
+            st.sites.insert(
+                name.into(),
+                SiteState {
+                    ok: true,
+                    day: Text(Some(day.clone())),
+                    today_in: val,
+                    ..SiteState::default()
+                },
+            );
+        }
+        *store.state.lock() = Arc::new(st);
+        let sum = store.summary();
+        assert_eq!(sum.ran_today, 4);
+        assert_eq!(sum.ok_today, 4);
+        assert!(sum.today_in.is_finite(), "today_in 必须有限: {}", sum.today_in);
+        assert_eq!(sum.today_in, 12.35);
+
+        // 有限但累加/舍入溢出的极端值同样回落 0.0，不输出非有限数。
+        let mut st = CheckinState::default();
+        for name in ["a", "b"] {
+            st.sites.insert(
+                name.into(),
+                SiteState {
+                    ok: true,
+                    day: Text(Some(day.clone())),
+                    today_in: 1e308,
+                    ..SiteState::default()
+                },
+            );
+        }
+        *store.state.lock() = Arc::new(st);
+        store.invalidate_summary();
+        let sum = store.summary();
+        assert!(sum.today_in.is_finite());
+        assert_eq!(sum.today_in, 0.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

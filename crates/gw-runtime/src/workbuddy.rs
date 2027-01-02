@@ -299,6 +299,11 @@ pub fn v666_wb_refresh_is_fatal(code: Option<i64>, message: &str) -> bool {
         "unauthorized",
         "缺少 refresh_token",
         "未携带 refresh_token",
+        // v0.2.672：与 subscriptions.rs 的设备凭据致命词对齐。
+        "设备凭据",
+        "devicecredential",
+        "device_credential",
+        "device credential",
     ] {
         if lower.contains(needle) {
             return true;
@@ -365,7 +370,11 @@ pub fn v666_wb_refresh_result(
 /// 返回 `None` 表示仍在等待授权或已拿到 token。常见 pending 文案不误判为失败。
 pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
     let data = v.get("data").unwrap_or(v);
-    if pick_str(data, &["accessToken", "access_token", "token"]).is_some() {
+    let status_ok = (200..300).contains(&status);
+    let has_token = pick_str(data, &["accessToken", "access_token", "token"]).is_some();
+    // v0.2.672：仅 2xx 响应里的 token 才算授权成功；非 2xx（401/403/5xx/4xx）
+    // 即使响应体残留 token 键也不能短路成 pending/成功，必须交给下面的错误分类。
+    if has_token && status_ok {
         return None;
     }
     let code = v666_wb_code(v);
@@ -412,7 +421,13 @@ pub fn v666_wb_poll_error(status: u16, v: &Value) -> Option<String> {
     }
     let status_bad = !(200..300).contains(&status);
     let code_bad = code.is_some_and(|c| c != 0 && c != 200);
-    let explicit = code_bad || !err_field.is_empty() || !msg.is_empty() || status >= 500 || status == 401 || status == 403;
+    let explicit = code_bad
+        || !err_field.is_empty()
+        || !msg.is_empty()
+        || status >= 500
+        || status == 401
+        || status == 403
+        || (has_token && !status_ok);
     if !explicit {
         return None;
     }
@@ -1513,5 +1528,30 @@ data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"f
             assert!(v666_wb_refresh_is_fatal(None, msg), "msg={msg}");
         }
         assert!(!v666_wb_refresh_is_fatal(Some(429), "too many requests"));
+    }
+
+    #[test]
+    fn v672_wb_poll_error_non_2xx_with_token_is_not_success() {
+        // 2xx 带 token 仍是成功路径（继续走 poll 提取 token）。
+        assert!(v666_wb_poll_error(200, &json!({"data": {"accessToken": "at"}})).is_none());
+        // 401/403 即使回包残留 token 键也必须判 fatal，不能当成成功。
+        for st in [401u16, 403] {
+            let e = v666_wb_poll_error(st, &json!({"data": {"accessToken": "at"}}))
+                .unwrap_or_else(|| panic!("st={st} must be error"));
+            assert!(e.contains("[fatal]"), "st={st} e={e}");
+        }
+        // 5xx / 普通 4xx 带 token 键归 retryable，避免误当已授权或一直 pending。
+        for st in [400u16, 404, 500, 502] {
+            let e = v666_wb_poll_error(st, &json!({"access_token": "at"}))
+                .unwrap_or_else(|| panic!("st={st} must be error"));
+            assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "st={st} e={e}");
+        }
+        // 设备凭据类致命词与 subscriptions 对齐（4xx/2xx 缺 token 文案）。
+        for msg in ["设备凭据缺失", "DeviceCredential missing", "device_credential empty", "device credential gone"] {
+            assert!(v666_wb_refresh_is_fatal(None, msg), "msg={msg}");
+        }
+        // 5xx 仍保持 retryable，不受新增词影响。
+        let e = v666_wb_refresh_result(502, &json!({"message": "设备凭据"})).unwrap_err();
+        assert!(e.contains("[retryable]") && !e.contains("[fatal]"), "{e}");
     }
 }

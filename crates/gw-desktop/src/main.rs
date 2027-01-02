@@ -40,6 +40,8 @@ const APP_USER_MODEL_ID_LIMIT_UTF16: usize = 128;
 /// 旧版按 `len > 128` 放行，会误放行 len == 128（127 单元 + NUL）这一 Shell 必然拒绝的边界。
 /// v0.2.670：进一步要求至少 1 个可见单元且可见段不含内嵌 NUL，避免空 AUMID / 截断串误调 Shell。
 /// v0.2.671：Shell 还要求 AUMID 不含空格 / 控制字符；可见段出现任意 ASCII 空白或控制码直接拒绝。
+/// v0.2.672：按 Unicode 码点复核可见段，拒绝孤立代理项（非法 UTF-16）以及 NBSP / 全角空格 / 行分隔符等
+/// 非 ASCII 空白与控制码；正常 ASCII 点分 AUMID 与当前常量行为完全不变。
 fn aumid_fits_limit(wide: &[u16]) -> bool {
     if wide.len() < 2
         || wide.len() >= APP_USER_MODEL_ID_LIMIT_UTF16
@@ -48,11 +50,16 @@ fn aumid_fits_limit(wide: &[u16]) -> bool {
         return false;
     }
     let visible = &wide[..wide.len() - 1];
-    !visible.is_empty()
-        && !visible.contains(&0)
-        && !visible
-            .iter()
-            .any(|&u| u <= 0x20 || (0x7f..=0x9f).contains(&u))
+    if visible.is_empty() || visible.contains(&0) {
+        return false;
+    }
+    for decoded in char::decode_utf16(visible.iter().copied()) {
+        match decoded {
+            Ok(c) if c != '\0' && !c.is_whitespace() && !c.is_control() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// v0.2.667：AUMID 的 UTF-16 零结尾缓冲抽成纯函数，便于单测校验结尾与内容。
@@ -707,6 +714,26 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         assert!(aumid_fits_limit(&valid));
+        assert!(aumid_fits_limit(&aumid_wide()));
+    }
+
+    #[test]
+    fn v672_aumid_limit_rejects_unpaired_surrogates_and_unicode_space() {
+        // v0.2.672：孤立 UTF-16 代理项（非法字符串）必须拒绝，不能交给 Shell。
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0xD800, 0]));
+        assert!(!aumid_fits_limit(&[0xDC00, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0xD800, b'b' as u16, 0]));
+        // 非 ASCII 空白 / 行分隔符同样拒绝：NBSP、全角空格、行分隔符、段分隔符。
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0x00A0, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0x3000, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0x2028, 0]));
+        assert!(!aumid_fits_limit(&[b'a' as u16, 0x2029, 0]));
+        // 合法 CJK 与合法代理对（emoji）不属于空白 / 控制码，应继续通过。
+        let cjk: Vec<u16> = "com.网关".encode_utf16().chain(std::iter::once(0)).collect();
+        assert!(aumid_fits_limit(&cjk));
+        let emoji: Vec<u16> = "com.😀".encode_utf16().chain(std::iter::once(0)).collect();
+        assert!(aumid_fits_limit(&emoji));
+        // 现有常量仍满足全部约束。
         assert!(aumid_fits_limit(&aumid_wide()));
     }
 }

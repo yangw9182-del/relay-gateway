@@ -87,14 +87,24 @@ pub fn v666_clamp_qps(raw: f64) -> f64 {
 }
 
 /// v0.2.666：由 qps 推出发车最小间隔毫秒（0 或非有限 → 0=不节流）。
+/// v0.2.672：极小正 qps（如 1e-300）使 1000/q 溢出 +Inf 时，旧写法回落 0
+/// 反而变成「不节流」；现钳到 24 小时上限，保证任何正 qps 都至少被限速。
 pub fn v666_qps_interval_ms(qps: f64) -> u64 {
+    const MAX_INTERVAL_MS: u64 = 86_400_000;
     let q = v666_clamp_qps(qps);
     if q <= 0.0 {
         0
     } else {
         let ms = 1000.0 / q;
         if ms.is_finite() && ms > 0.0 {
-            ms.ceil() as u64
+            let ceil = ms.ceil();
+            if ceil >= MAX_INTERVAL_MS as f64 {
+                MAX_INTERVAL_MS
+            } else {
+                ceil as u64
+            }
+        } else if ms.is_infinite() && ms > 0.0 {
+            MAX_INTERVAL_MS
         } else {
             0
         }
@@ -1396,5 +1406,29 @@ mod tests {
         std::fs::write(&path, b"[1,2,3]").unwrap();
         assert_eq!(AutomationSettings::load(&dir), AutomationSettings::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- v0.2.672：极小正 qps 不得因 1000/q 溢出回落成「不节流」 ----------
+    #[test]
+    fn v672_qps_interval_caps_tiny_positive_qps() {
+        use super::v666_qps_interval_ms;
+        const CAP: u64 = 86_400_000;
+        // 常规值逐位不变。
+        assert_eq!(v666_qps_interval_ms(4.0), 250);
+        assert_eq!(v666_qps_interval_ms(3.0), 334);
+        assert_eq!(v666_qps_interval_ms(0.5), 2000);
+        // 0 / 非有限仍为 0=不节流。
+        assert_eq!(v666_qps_interval_ms(0.0), 0);
+        assert_eq!(v666_qps_interval_ms(f64::NAN), 0);
+        assert_eq!(v666_qps_interval_ms(f64::NEG_INFINITY), 0);
+        // 极小正 qps：1000/q 溢出 +Inf 或超上限，一律钳到 24h 上限而不是 0。
+        for q in [1e-300, f64::MIN_POSITIVE, 1e-12] {
+            let ms = v666_qps_interval_ms(q);
+            assert_eq!(ms, CAP, "q={q}");
+            assert!(ms > 0, "正 qps 不得被当作不节流: q={q}");
+        }
+        // 恰在边界附近：1000/1e-5 = 1e8 > CAP → CAP；1000/0.01 = 100000 原样。
+        assert_eq!(v666_qps_interval_ms(1e-5), CAP);
+        assert_eq!(v666_qps_interval_ms(0.01), 100_000);
     }
 }

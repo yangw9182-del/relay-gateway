@@ -13447,20 +13447,17 @@ impl NativeApp {
                                 let mut sw = on;
                                 let switched = toggle_tip(ui, col, &mut sw, if name.is_empty() { id } else { name }, &tip);
                                 if switched && en {
-                                    let mut p = policy.clone();
-                                    let mut v: Vec<String> = rev_dis.clone();
-                                    // v0.2.671：与 v666_rev_group 同口径 trim 后匹配 / 写入，避免空白 id 重复入列。
-                                    if let Some(pos) = v.iter().position(|d| d.trim() == id.trim()) {
-                                        v.remove(pos);
-                                    } else {
-                                        v.push(id.trim().to_string());
+                                    // v0.2.672：写回逻辑抽到纯函数 v672_rev_toggle_disabled ——
+                                    // 空白 id 不写回；启用时移除全部 trim 后匹配项（防重复项残留仍禁用）；禁用时去重后追加。
+                                    if let Some(v) = v672_rev_toggle_disabled(&rev_dis, id, sw) {
+                                        let mut p = policy.clone();
+                                        p["reverse_disabled"] = json!(v);
+                                        ops.push((
+                                            "/api/settings/schedule".into(),
+                                            Some(json!({"policy": p})),
+                                            format!("反代通道 {name} 已{}", if sw { "启用" } else { "禁用" }),
+                                        ));
                                     }
-                                    p["reverse_disabled"] = json!(v);
-                                    ops.push((
-                                        "/api/settings/schedule".into(),
-                                        Some(json!({"policy": p})),
-                                        format!("反代通道 {name} 已{}", if on { "禁用" } else { "启用" }),
-                                    ));
                                 }
                                 ui.label(
                                     RichText::new(format!(
@@ -14376,6 +14373,22 @@ pub fn v670_acct_dup(label: &str, providers: &[Value]) -> bool {
         }
     }
     false
+}
+
+/// v0.2.672：反代通道启用开关对 `reverse_disabled` 的写回（纯逻辑）——
+/// `enable=true`（启用通道）：移除全部 trim 后与 id 匹配的项（修复旧逻辑仅 remove 首个匹配导致重复项残留、
+/// 通道仍被判禁用但 toast 报已启用）；`enable=false`（禁用通道）：先清理同 id 重复项再追加一个 trim 后的 id；
+/// `id.trim()` 为空时返回 None（调用方不提交 ops，避免把空串写入禁用列表）。
+pub fn v672_rev_toggle_disabled(disabled: &[String], id: &str, enable: bool) -> Option<Vec<String>> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut v: Vec<String> = disabled.iter().filter(|d| d.trim() != id).cloned().collect();
+    if !enable {
+        v.push(id.to_string());
+    }
+    Some(v)
 }
 
 /// v0.2.671：调用记录时间戳归一（毫秒 → 秒）—— 调用历史行 / 签到与使用统计卡「调用历史」
@@ -19834,5 +19847,45 @@ mod tests {
         ];
         let disabled: Vec<String> = vec![" r1 ".into(), "r2".into(), "stale".into()];
         assert_eq!(v670_rev_counts(&reverse, &disabled), (1, 2));
+    }
+
+    #[test]
+    fn v672_review_fixes_branches() {
+        use super::{v666_rev_group, v670_rev_counts, v672_rev_toggle_disabled};
+
+        // 1) 启用通道（enable=true）：移除全部 trim 后匹配项，重复项 / 带空白项一并清掉，其余禁用项与顺序保留。
+        let dup = vec!["r1".to_string(), "r2".to_string(), " r1 ".to_string(), "r3".to_string()];
+        let enabled = v672_rev_toggle_disabled(&dup, " r1 ", true).unwrap();
+        assert_eq!(enabled, vec!["r2".to_string(), "r3".to_string()]);
+        // 重复项全部移除后，v666_rev_group 不再判为已禁用（旧逻辑只 remove 首个匹配，仍残留 " r1 " → 仍禁用）。
+        assert_eq!(v666_rev_group(true, "r1", &dup), 1);
+        assert_eq!(v666_rev_group(true, "r1", &enabled), 0);
+        // 不在禁用列表中的 id 启用时保持列表不变（不新增项）。
+        let keep = v672_rev_toggle_disabled(&enabled, "r9", true).unwrap();
+        assert_eq!(keep, enabled);
+        // 空禁用列表启用 → 仍为空。
+        assert!(v672_rev_toggle_disabled(&[], "r1", true).unwrap().is_empty());
+
+        // 2) 禁用通道（enable=false）：先清理同 id 的重复 / 带空白项，再追加一个 trim 后的 id，列表唯一。
+        let disabled = v672_rev_toggle_disabled(&dup, " r1 ", false).unwrap();
+        assert_eq!(disabled, vec!["r2".to_string(), "r3".to_string(), "r1".to_string()]);
+        assert_eq!(v666_rev_group(true, "r1", &disabled), 1);
+        // 对已启用 id 追加禁用后，v670_rev_counts 的已禁用数随之 +1。
+        let reverse = vec![
+            serde_json::json!({"id":"r1","enabled":true}),
+            serde_json::json!({"id":"r2","enabled":true}),
+            serde_json::json!({"id":"r3","enabled":true}),
+        ];
+        assert_eq!(v670_rev_counts(&reverse, &enabled), (1, 2));
+        assert_eq!(v670_rev_counts(&reverse, &disabled), (0, 3));
+
+        // 3) 空白 / 纯空白 id：不写回（返回 None），避免空串被 push 进 reverse_disabled。
+        assert!(v672_rev_toggle_disabled(&dup, "", true).is_none());
+        assert!(v672_rev_toggle_disabled(&dup, "   ", true).is_none());
+        assert!(v672_rev_toggle_disabled(&dup, "", false).is_none());
+        assert!(v672_rev_toggle_disabled(&dup, " \t ", false).is_none());
+        // 含空白项 " r1 " 的列表按 trim 后匹配，启用时也全部移除。
+        let ws = vec!["   ".to_string(), " r1 ".to_string()];
+        assert_eq!(v672_rev_toggle_disabled(&ws, "r1", true).unwrap(), vec!["   ".to_string()]);
     }
 }

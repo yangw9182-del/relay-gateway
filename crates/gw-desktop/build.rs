@@ -47,14 +47,47 @@ fn resolve_rc_exe(raw: &str) -> Option<PathBuf> {
     Some(absolute_or_cwd(p))
 }
 
-/// v0.2.671：在指定 SDK 目录下按架构拼 rc.exe，命中后统一绝对化。
-fn rc_in_dir(dir: &Path, arch: &str) -> Option<PathBuf> {
-    let cand = dir.join(arch).join("rc.exe");
-    if cand.is_file() {
-        Some(absolute_or_cwd(cand))
-    } else {
-        None
+/// v0.2.672：把机器名 / Rust 目标架构统一映射为 Windows SDK bin 下的工具目录名。
+fn arch_dir_for_machine(machine: &str) -> Option<&'static str> {
+    match machine {
+        "x86_64" | "x64" => Some("x64"),
+        "i686" | "i586" | "i386" | "x86" => Some("x86"),
+        "aarch64" | "arm64" => Some("arm64"),
+        _ => None,
     }
+}
+
+/// v0.2.672：rc.exe 是宿主工具，SDK 的 bin\<ver>\<arch>\ 子目录按宿主架构选择。
+/// 交叉编译（如 x64 宿主编 aarch64 目标）时旧版按目标架构取 arm64\rc.exe 无法在 x64 上运行，
+/// 导致静默跳过图标资源。这里优先宿主架构、再目标架构，最后回退 x64 / x86 通用宿主工具。
+fn rc_arch_candidates(host_triple: &str, target_arch: &str) -> Vec<&'static str> {
+    let host_machine = host_triple.split('-').next().unwrap_or("");
+    let mut out: Vec<&'static str> = Vec::new();
+    for candidate in [
+        arch_dir_for_machine(host_machine),
+        arch_dir_for_machine(target_arch),
+        Some("x64"),
+        Some("x86"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// v0.2.671：在指定 SDK 目录下按候选架构拼 rc.exe，命中后统一绝对化。
+fn rc_in_dir(dir: &Path, archs: &[&str]) -> Option<PathBuf> {
+    for arch in archs {
+        let cand = dir.join(arch).join("rc.exe");
+        if cand.is_file() {
+            return Some(absolute_or_cwd(cand));
+        }
+    }
+    None
 }
 
 /// 在 PATH 与 Windows Kits 目录中查找 rc.exe（按 SDK 版本号倒序取最新）。
@@ -91,17 +124,16 @@ fn find_rc() -> Option<PathBuf> {
             }
         }
     }
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
-    };
+    // v0.2.672：rc.exe 属于宿主工具，优先宿主架构（HOST），再回退目标架构与通用工具目录。
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let host = std::env::var("HOST").unwrap_or_default();
+    let archs = rc_arch_candidates(&host, &target_arch);
     // v0.2.671：vcvars 的 WindowsSdkVerBinPath 直接指向 ...\bin\10.0.xxxxx.0\，
     // 无需再枚举版本目录；同样剥引号并返回绝对路径。
     if let Ok(ver_bin) = std::env::var("WindowsSdkVerBinPath") {
         let cleaned = strip_quotes(&ver_bin);
         if !cleaned.is_empty() {
-            if let Some(p) = rc_in_dir(Path::new(cleaned), arch) {
+            if let Some(p) = rc_in_dir(Path::new(cleaned), &archs) {
                 return Some(p);
             }
         }
@@ -119,7 +151,7 @@ fn find_rc() -> Option<PathBuf> {
         versions.reverse();
         for v in versions {
             // v0.2.670：SDK 根目录来自环境变量，可能是相对路径，返回前同样绝对化。
-            if let Some(p) = rc_in_dir(&v, arch) {
+            if let Some(p) = rc_in_dir(&v, &archs) {
                 return Some(p);
             }
         }

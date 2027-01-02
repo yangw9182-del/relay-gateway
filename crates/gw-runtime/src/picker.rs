@@ -769,10 +769,12 @@ pub fn pick(
     idxs.sort_by(|a, b| {
         let (ca, cb) = (&cands[*a], &cands[*b]);
         // v0.2.666：free_first 时「当日免费」为同层第一排序键（同层内先白嫖）。
+        // v0.2.672：soft（限速冷却/垫底接棒）候选不得因免费标记压过健康候选，
+        // 先按 soft 升序（健康在前）再按免费降序；关闭 free_first 时保持原排序。
         let free_ord = if ctx.free_first {
-            let fa = ca.free_today;
-            let fb = cb.free_today;
-            fb.cmp(&fa)
+            ca.soft
+                .cmp(&cb.soft)
+                .then_with(|| cb.free_today.cmp(&ca.free_today))
         } else {
             std::cmp::Ordering::Equal
         };
@@ -1378,8 +1380,11 @@ pub fn explain(
         let sa = v597_picker_sort_score(a.score);
         let sb = v597_picker_sort_score(b.score);
         // v0.2.666：free_first 时当日免费为第一排序键（与 pick 同口径）。
+        // v0.2.672：与 pick 同步，soft 候选排在健康候选之后再比较免费标记。
         let free_ord = if ctx.free_first {
-            b.free_today.cmp(&a.free_today)
+            a.soft
+                .cmp(&b.soft)
+                .then_with(|| b.free_today.cmp(&a.free_today))
         } else {
             std::cmp::Ordering::Equal
         };
@@ -2418,6 +2423,73 @@ mod tests {
         let rows_off = explain(&snap, &state_ex, &mut ctx_ex_off, 10);
         let ga_off = rows_off.iter().find(|r| r.gid == "ga").expect("ga 行应存在");
         assert_eq!(ga_off.free_source, "none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.2.672：free_first 下 soft 候选不得因免费标记压过健康候选 ----
+    #[test]
+    fn v672_free_first_keeps_soft_candidate_behind_healthy() {
+        const CFG_SOFT_FREE: &str = r#"{
+          "wildcard_fallback": false,
+          "groups": {
+            "sensenova": {
+              "path": "/sen",
+              "tier": "fast",
+              "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "a1", "key": "k1", "models": ["other"]}]
+            },
+            "g_soft": {
+              "path": "/soft",
+              "tier": "slow",
+              "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "s1", "key": "k2", "models": ["m1:free"]}]
+            },
+            "ga": {
+              "path": "/ga",
+              "tier": "slow",
+              "base_url": "http://127.0.0.1:1",
+              "accounts": [{"name": "g1", "key": "k3", "models": ["m1"]}]
+            }
+          }
+        }"#;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_v672_{}_{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG_SOFT_FREE).expect("写测试配置");
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+        let state = State::new();
+        // 非主力免费组账号被限速（soft）；入口组无 m1 候选，ga 是唯一健康候选。
+        state
+            .acct("g_soft", "s1")
+            .apply_penalty(gw_core::ErrKind::Rate);
+
+        let mut ctx = PickCtx::new("m1", "t672|soft-free");
+        ctx.free_first = true;
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应可选号")
+            .expect("应有候选");
+        assert_eq!(
+            picked.gid, "ga",
+            "soft 的免费候选不得压过健康非免费候选"
+        );
+        assert_eq!(picked.real_model, "m1");
+        release(&state, &picked.gid, &picked.acct_name);
+
+        let mut ctx_ex = PickCtx::new("m1", "t672|soft-free-explain");
+        ctx_ex.free_first = true;
+        let rows = explain(&snap, &state, &mut ctx_ex, 10);
+        assert!(rows.len() >= 2, "explain 应包含两个候选");
+        assert_eq!(rows[0].gid, "ga", "explain 首行应为健康候选");
+        let sen = rows
+            .iter()
+            .find(|r| r.gid == "g_soft")
+            .expect("g_soft 行应存在");
+        assert!(sen.soft && sen.free_today, "g_soft 应为 soft 免费行");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
